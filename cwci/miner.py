@@ -1386,12 +1386,13 @@ def window(repo, week):
     return len(out)
 
 
-def fast_repo_scan(repo):
-    """Repo-level 90-day scan using `/repos/{repo}/actions/runs` (3-4 API calls total vs ~160 per-workflow-week).
+def fast_repo_scan(repo, *, chunk=None, chunk_days=15):
+    """Repo-level fast scan using `/repos/{repo}/actions/runs` (3-4 API calls per slice vs ~160 per-workflow-week).
 
-    Aligned with ci-bench-test: pulls recent completed runs across ALL workflows in one pass,
-    sorts fail->pass pairs by `(fail_streak DESC, created_at DESC)`, and inspects the top
-    `max_pairs_to_inspect_per_repo` highest-value pairs (plus seesaw and Path B fix PRs).
+    When `chunk` is None, scans the latest runs in the rolling 90-day window (`fast90`).
+    When `chunk` is an integer 0..5, scans the 15-day slice `[now - (chunk+1)*15 + 1 .. now - chunk*15]`
+    so high-traffic flagship repos (polars, gitea, duckdb, grafana, etcd, etc.) are excavated across
+    the full 90-day GitHub log retention window instead of stopping after the most recent 1-2 days.
     """
     out = workflows(repo)
     if not out:
@@ -1400,8 +1401,15 @@ def fast_repo_scan(repo):
     default_branch = cached(repo, lambda: api("repos/" + repo)).get("default_branch", "")
     rolling_days = int((MINING_CONFIG.get("window") or {}).get("rolling_days", 90))
     now = datetime.now(timezone.utc).date()
-    start = now - timedelta(days=max(1, rolling_days - 1))
-    end = now
+    oldest = now - timedelta(days=max(1, rolling_days - 1))
+    if chunk is None:
+        start = oldest
+        end = now
+    else:
+        end = now - timedelta(days=chunk * chunk_days)
+        start = max(oldest, end - timedelta(days=chunk_days - 1))
+        if end < oldest:
+            return len(out)
     mining_cfg = MINING_CONFIG.get("mining") or {}
     prefer_first = bool(mining_cfg.get("prefer_first_fail_on_streak", True))
     max_inspect = int(mining_cfg.get("max_pairs_to_inspect_per_repo", 16) or 16)
@@ -1479,7 +1487,8 @@ def fast_repo_scan(repo):
                 for wid in f2:
                     inspect_pair(repo, w_by_id[wid], m2[wid], m3[wid], meta=dict(seesaw=True, mining_path="path_c_seesaw"))
 
-    mine_fix_prs(repo, out, start.isoformat())
+    if chunk in (None, 0):
+        mine_fix_prs(repo, out, oldest.isoformat())
     return len(out)
 
 
@@ -1494,6 +1503,12 @@ def work(item):
             return
         if week == "fast90":
             n = fast_repo_scan(repo)
+            save(eligibility, dict(policy=COVERAGE_POLICY, workflows=n))
+            save(dest, dict(done=True, policy=COVERAGE_POLICY, replayable_workflows=n))
+            return
+        if isinstance(week, str) and week.startswith("fast15-"):
+            chunk_idx = int(week.split("-", 1)[1])
+            n = fast_repo_scan(repo, chunk=chunk_idx, chunk_days=15)
             save(eligibility, dict(policy=COVERAGE_POLICY, workflows=n))
             save(dest, dict(done=True, policy=COVERAGE_POLICY, replayable_workflows=n))
             return
@@ -1954,78 +1969,44 @@ def schedule(progress, now, polling):
 
     fast_refresh_sec = max(3600, int((MINING_CONFIG.get("mining") or {}).get("fast_scan_refresh_sec", 86400) or 86400))
 
-    def _enqueue_fast90(repos_list, refresh_sec=fast_refresh_sec):
-        for repo in repos_list:
-            rcf = repo.casefold()
-            if rcf in queued_repos or rcf in flaky_blocked or rcf in EXCLUDE_REPOS:
-                continue
-            cov_path = HARVEST_STORE / "coverage" / (repo.replace("/", "__", 1) + ".json")
-            cov = read(cov_path, {})
-            if cov.get("policy") == COVERAGE_POLICY and cov.get("workflows") == 0:
-                continue
-            slug = repo.replace("/", "__", 1)
-            mark_path = HARVEST_STORE / "windows" / (slug + "-fast90.json")
-            mark = read(mark_path, {})
-            if mark.get("retry", 0) <= now and (
-                    not mark.get("done")
-                    or mark.get("policy") != COVERAGE_POLICY
-                    or now - mark_path.stat().st_mtime >= refresh_sec):
-                prioritized_jobs.append(("window", repo, "fast90"))
-                queued_repos.add(rcf)
-            if len(prioritized_jobs) >= WORKERS * 6:
-                return
+    def _enqueue_fast15(repos_list, chunks=range(6), refresh_sec=fast_refresh_sec):
+        for chunk_idx in chunks:
+            tag = f"fast15-{chunk_idx}"
+            # Refresh slice 0 (most recent 15 days) daily; older historical slices refresh weekly.
+            eff_refresh = refresh_sec if chunk_idx == 0 else max(refresh_sec, 7 * 86400)
+            for repo in repos_list:
+                rcf = repo.casefold()
+                if rcf in queued_repos or rcf in flaky_blocked or rcf in EXCLUDE_REPOS:
+                    continue
+                cov_path = HARVEST_STORE / "coverage" / (repo.replace("/", "__", 1) + ".json")
+                cov = read(cov_path, {})
+                if cov.get("policy") == COVERAGE_POLICY and cov.get("workflows") == 0:
+                    continue
+                slug = repo.replace("/", "__", 1)
+                mark_path = HARVEST_STORE / "windows" / (slug + f"-{tag}.json")
+                mark = read(mark_path, {})
+                if mark.get("retry", 0) <= now and (
+                        not mark.get("done")
+                        or mark.get("policy") != COVERAGE_POLICY
+                        or now - mark_path.stat().st_mtime >= eff_refresh):
+                    prioritized_jobs.append(("window", repo, tag))
+                    queued_repos.add(rcf)
+                if len(prioritized_jobs) >= WORKERS * 6:
+                    return
 
-    # Priority 1: Ultra-fast repo-level 90-day scan (3-4 API calls/repo) across all ~73 flagship heavy repos,
-    # then all remaining ~167 curated seed repos (all 240 repos across 90 days in ~1 single API hour!).
-    _enqueue_fast90(flagship_repos)
+    # Priority 1: True full 90-day repo-level excavation (6 x 15-day slices, 3-4 API calls/slice)
+    # across all ~73 flagship heavy repos first (polars, gitea, duckdb, grafana, etcd, sqlx, etc.).
+    _enqueue_fast15(flagship_repos, chunks=range(6))
+
+    # Priority 2: True full 90-day repo-level excavation (6 x 15-day slices) across remaining ~167 curated seeds.
     if len(prioritized_jobs) < WORKERS * 6:
-        _enqueue_fast90(other_seed_repos)
+        _enqueue_fast15(other_seed_repos, chunks=range(6))
 
-    # Priority 2: Fresh topic-discovered hot repos (fast 90-day repo-level scan) once all 240 seeds finish fast90.
+    # Priority 3: Deep per-workflow weekly sweeps strictly across our 240 curated seed repos (never legacy junk repos).
     if len(prioritized_jobs) < WORKERS * 4:
-        discovered_repos = read(HARVEST_STORE / "repositories.json", {}).get("repos", [])
-        _enqueue_fast90([r for r in reversed(discovered_repos) if r.casefold() not in seed_set])
-
-    # Priority 3: Deep per-workflow weekly sweeps (week 0 -> 7 flagship, then remaining seeds) as fallback.
+        _enqueue_tier(flagship_repos, range(13))
     if len(prioritized_jobs) < WORKERS * 4:
-        _enqueue_tier(flagship_repos, range(8))
-    if len(prioritized_jobs) < WORKERS * 4:
-        _enqueue_tier(other_seed_repos, range(4))
-
-    # Priority 3: Deeper weeks (8..12 flagship, 4..12 remaining curated seeds) with replayable workflows.
-    if len(prioritized_jobs) < WORKERS * 4:
-        deep_curated = []
-        for repo in seed_repos:
-            rcf = repo.casefold()
-            if rcf in queued_repos or rcf in flaky_blocked or rcf in EXCLUDE_REPOS:
-                continue
-            cov = read(HARVEST_STORE / "coverage" / (repo.replace("/", "__", 1) + ".json"), {})
-            if cov.get("policy") == COVERAGE_POLICY and not cov.get("workflows"):
-                continue
-            job = next(work_for(repo, max_week=13), None)
-            if job:
-                deep_curated.append(job)
-                queued_repos.add(rcf)
-            if len(deep_curated) >= WORKERS * 4:
-                break
-        prioritized_jobs.extend(sorted(deep_curated, key=lambda job: job[2]))
-
-    # Priority 3: Only after all 240 curated seed repos are saturated, pull fresh topic-discovered repos (newest first).
-    if len(prioritized_jobs) < WORKERS * 2:
-        discovered_repos = read(HARVEST_STORE / "repositories.json", {}).get("repos", [])
-        for repo in reversed(discovered_repos):
-            rcf = repo.casefold()
-            if rcf in seed_set or rcf in queued_repos or rcf in flaky_blocked or rcf in EXCLUDE_REPOS:
-                continue
-            cov = read(HARVEST_STORE / "coverage" / (repo.replace("/", "__", 1) + ".json"), {})
-            if cov.get("policy") == COVERAGE_POLICY and not cov.get("workflows"):
-                continue
-            job = next(work_for(repo, max_week=4), None)
-            if job:
-                prioritized_jobs.append(job)
-                queued_repos.add(rcf)
-            if len(prioritized_jobs) >= WORKERS * 4:
-                break
+        _enqueue_tier(other_seed_repos, range(13))
 
     return [], deque(prioritized_jobs)
 
