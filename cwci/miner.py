@@ -2214,6 +2214,14 @@ def schedule(progress, now, polling):
     if len(prioritized_jobs) < WORKERS * 4:
         _enqueue_tier(other_seed_repos, range(13))
 
+    # Priority 4: once the curated seeds are fully excavated, spend idle quota on search-discovered
+    # active repositories (stars >= 500, recently pushed), most-recent 15-day slice first.
+    discovered_limit = max(0, int(os.environ.get("HARDCI_DISCOVERED_LIMIT", "3000")))
+    if discovered_limit and len(prioritized_jobs) < WORKERS * 2:
+        discovered = [r for r in read(HARVEST_STORE / "repositories.json", {}).get("repos", [])
+                      if isinstance(r, str) and r.casefold() not in seed_set][:discovered_limit]
+        _enqueue_fast15(discovered, chunks=range(6))
+
     return [], deque(prioritized_jobs)
 
 
