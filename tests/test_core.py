@@ -166,15 +166,21 @@ class Tier1GatesAndPathsTest(unittest.TestCase):
                 lambda p: {},
             ),
         )
-        # 5-8 commits rejected by default (<= 4), accepted on multi-failure streak (<= 8)
+        # Up to 8 commits accepted by default (aligned with ci-bench-test), > 8 rejected
         cmp_7 = {
             "status": "ahead",
             "files": [{"changes": 20}],
             "total_commits": 7,
             "commits": [{"sha": str(i), "parents": [{}]} for i in range(7)],
         }
-        self.assertEqual(commit_range.compare_reason(cmp_7, lambda p: {}), "commit range exceeds 4 commits")
-        self.assertIsNone(commit_range.compare_reason(cmp_7, lambda p: {}, max_commits=commit_range.MAX_COMMITS_STREAK))
+        cmp_9 = {
+            "status": "ahead",
+            "files": [{"changes": 20}],
+            "total_commits": 9,
+            "commits": [{"sha": str(i), "parents": [{}]} for i in range(9)],
+        }
+        self.assertIsNone(commit_range.compare_reason(cmp_7, lambda p: {}))
+        self.assertEqual(commit_range.compare_reason(cmp_9, lambda p: {}), "commit range exceeds 8 commits")
 
     def test_substantive_patch_summary_and_runner_label_classification(self):
         patch = (

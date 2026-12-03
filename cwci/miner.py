@@ -599,6 +599,7 @@ RECHECK_REASONS = {
     "insufficient substantive changes",
     "missing actionable matching failure",
     "commit range changes zero or more than 25 files",
+    "commit range exceeds 4 commits",
 }
 FIX_PR_TITLE_RE = re.compile(
     r"(?:^fix\s*\((?:ci|build|docker|workflow|actions|test|deps)\)|"
