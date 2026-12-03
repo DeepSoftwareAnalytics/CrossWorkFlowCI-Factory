@@ -1419,6 +1419,10 @@ def job_inventory(wf, historical, contexts, changed, read_blob, repository=None,
                 reason = "Non-failing trivial lint/format/docs/spell/changelog sibling job skipped"
             else:
                 reason = job_exclusion(job, contexts, changed, read_blob, wf)
+                if not reason:
+                    sib_unrunnable, _ = _job_unrunnable_reason(wf or {}, name, job)
+                    if sib_unrunnable:
+                        reason = f"Non-failing sibling job requires online or unrunnable environment: {sib_unrunnable}"
         record["disposition"] = "exclude" if reason else "retain"
         if reason:
             record["reason"] = reason
@@ -1794,9 +1798,16 @@ def runtime_env(job):
             result.extend(["export GOROOT="+prefix,"export GOTOOLCHAIN=local",
                            "export GOMODCACHE=/opt/go-mod", "export GOCACHE=/opt/go-build-cache"])
         if tool=="node":
-            result.extend(["export npm_package_config_node_gyp_nodedir="+prefix,
-                           "export npm_config_cache=/opt/npm-cache",
-                           'if [[ -f /opt/harbor-cgroup-cpus.cjs ]]; then export NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--require /opt/harbor-cgroup-cpus.cjs"; fi'])
+            from cwci.config import mirror_settings
+            node_env = [
+                "export npm_package_config_node_gyp_nodedir=" + prefix,
+                "export npm_config_cache=/opt/npm-cache",
+            ]
+            npm_reg = mirror_settings().get("npm_registry")
+            if npm_reg:
+                node_env.append("export npm_config_registry=" + shlex.quote(npm_reg))
+            node_env.append('if [[ -f /opt/harbor-cgroup-cpus.cjs ]]; then export NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--require /opt/harbor-cgroup-cpus.cjs"; fi')
+            result.extend(node_env)
 
         if tool=="java":
             result.append("export JAVA_HOME="+prefix)

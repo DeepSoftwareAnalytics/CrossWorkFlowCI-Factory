@@ -666,6 +666,46 @@ class ImageQueueTest(unittest.TestCase):
         cmds = [s["command"] for s in plan[0]["steps"] if s.get("kind") == "run"]
         self.assertEqual(cmds, ["cargo check", "cargo test --workspace"])
 
+    def test_online_sibling_job_excluded_and_npm_registry_matches_warm_cache(self):
+        import os
+        from unittest.mock import patch
+        # 1. Online-fetching sibling job (like curl antlr.jar) excluded while failing target & offline sibling retained
+        wf = {
+            "on": "pull_request",
+            "jobs": {
+                "build": {
+                    "name": "Build",
+                    "runs-on": "ubuntu-latest",
+                    "steps": [
+                        {"uses": "actions/checkout@v4"},
+                        {"run": "curl -o /tmp/antlr.jar https://www.antlr.org/download/antlr-4.13.2-complete.jar && make compile"},
+                    ],
+                },
+                "security": {
+                    "name": "Security Tests",
+                    "runs-on": "ubuntu-latest",
+                    "steps": [{"uses": "actions/checkout@v4"}, {"run": "go test ./test/security/..."}],
+                },
+                "race": {
+                    "name": "Race Tests",
+                    "runs-on": "ubuntu-latest",
+                    "steps": [{"uses": "actions/checkout@v4"}, {"run": "go test -race ./..."}],
+                },
+            },
+        }
+        inv = job_inventory(wf, {"Race Tests"}, [], [], lambda _: None)
+        self.assertEqual(inv["build"]["disposition"], "exclude")
+        self.assertEqual(inv["security"]["disposition"], "retain")
+        self.assertEqual(inv["race"]["disposition"], "retain")
+
+        # 2. runtime_env exports matching npm_config_registry in cn mirror profile to prevent ENOTCACHED
+        with patch.dict(os.environ, {"HARDCI_MIRROR_PROFILE": "cn"}, clear=False):
+            env_lines = "\n".join(runtime_env({"tools": {"node": "22"}, "steps": []}))
+            self.assertIn("npm_config_registry=https://registry.npmmirror.com", env_lines)
+        with patch.dict(os.environ, {"HARDCI_MIRROR_PROFILE": "default", "HARDCI_NPM_REGISTRY": ""}, clear=False):
+            env_lines = "\n".join(runtime_env({"tools": {"node": "22"}, "steps": []}))
+            self.assertNotIn("npm_config_registry=", env_lines)
+
 
 
 if __name__ == "__main__":
