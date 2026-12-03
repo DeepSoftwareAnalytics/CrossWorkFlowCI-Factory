@@ -1,0 +1,514 @@
+"""Unified CPU / Disk I/O / Container / DinD RAM-Disk Garbage Collector for HardCI + Harbor.
+
+Safely reaps leaked resources strictly inside the current user's isolated HardCI state & DinD daemon:
+1. Stopped or timed-out probe (`hardci-probe-*` / `/probe` mounts) & orphaned Harbor trial containers.
+2. Orphaned (`ppid == 1`) runaway `git fetch` / `git index-pack` / `git-remote-https` subprocesses & stale `shallow.lock` files.
+3. Stale `probe-tmp/hardci-probe-*` and `TMPDIR/tmp*` directories not mounted by any live container.
+4. Unused `<none>` layers, finished `hb__*` / `*__env-main:*` wrapper images, inactive `hardci-probe-cache:*` images, and duplicate exact-patch base images.
+5. Adaptive DinD BuildKit cache pruning when `/dind-ram` usage exceeds target headroom.
+"""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import time
+
+EXACT_PATCH_TAG_RE = re.compile(
+    r"^(golang|python|node|php):(\d+\.\d+)\.(\d+)(-.*)$"
+)
+
+
+def _read_json(path: Path, default):
+    if not path.is_file():
+        return default
+    try:
+        return json.loads(path.read_text())
+    except Exception:
+        return default
+
+
+def _parse_iso_age(raw: str, now: float | None = None) -> float:
+    now = time.time() if now is None else now
+    raw = (raw or "").strip()
+    if not raw:
+        return 0.0
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    if "." in raw:
+        head, _, tail = raw.partition(".")
+        frac, tz_sep, tz = tail.partition("+")
+        if not tz_sep:
+            frac, tz_sep, tz = tail.partition("-")
+        raw = f"{head}.{frac[:6]}{tz_sep}{tz}"
+    try:
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return max(0.0, now - dt.timestamp())
+    except ValueError:
+        return 0.0
+
+
+def live_proc_harbor_prefixes(proc: Path = Path("/proc")) -> set[str]:
+    """Collect task/trial prefixes for ALL live `harbor run` processes (including external benchmark runs)."""
+    prefixes: set[str] = set()
+    uid = os.getuid()
+    for entry in proc.iterdir() if proc.is_dir() else ():
+        if not entry.name.isdecimal():
+            continue
+        try:
+            if entry.stat().st_uid != uid:
+                continue
+            argv = os.fsdecode((entry / "cmdline").read_bytes()).split("\0")
+        except OSError:
+            continue
+        if not any(Path(a).name == "harbor" and argv[i + 1 : i + 2] == ["run"] for i, a in enumerate(argv[:4])):
+            continue
+        for idx, arg in enumerate(argv[:-1]):
+            if arg in ("-p", "--path") and argv[idx + 1]:
+                prefixes.add(Path(argv[idx + 1]).name.lower())
+            elif arg in ("-o", "--output-dir", "--jobs-dir") and argv[idx + 1]:
+                out_p = Path(argv[idx + 1])
+                if out_p.is_dir():
+                    for sub in out_p.rglob("*"):
+                        if sub.is_dir() and "__" in sub.name:
+                            prefixes.add(sub.name.lower())
+    return prefixes
+
+
+def active_harbor_trial_prefixes(state_dir: Path) -> set[str]:
+    ev = _read_json(state_dir / "harbor-intake" / "campaign-100" / "evaluation-status.json", {})
+    prefixes: set[str] = live_proc_harbor_prefixes()
+    for item in ev.get("active", []):
+        jobs_dir = item.get("jobs")
+        role = item.get("role")
+        if not jobs_dir or not role:
+            continue
+        role_dir = Path(jobs_dir) / role
+        if role_dir.is_dir():
+            for child in role_dir.iterdir():
+                if child.is_dir():
+                    prefixes.add(child.name.lower())
+    return prefixes
+
+
+def active_backport_slugs(state_dir: Path) -> set[str]:
+    st = _read_json(state_dir / "harvest" / "pr-backport" / "status.json", {})
+    return {
+        re.sub(r"[^a-z0-9]+", "-", r.lower()).strip("-")[:28]
+        for r in st.get("active_repos", [])
+        if isinstance(r, str)
+    }
+
+
+def reap_containers(
+    state_dir: Path,
+    *,
+    max_probe_age: int = 240,
+    harbor_grace_sec: int = 240,
+    max_eval_age: int = 1500,
+    dry_run: bool = False,
+) -> tuple[list[str], set[str]]:
+    """Reap stopped, leaked probe, and orphaned Harbor containers; return (reaped_names, mounted_host_paths)."""
+    ps = subprocess.run(["docker", "ps", "-aq"], capture_output=True, text=True)
+    if ps.returncode != 0 or not ps.stdout.strip():
+        return [], set()
+    cids = [c.strip() for c in ps.stdout.splitlines() if c.strip()]
+    insp = subprocess.run(["docker", "inspect", *cids], capture_output=True, text=True)
+    if insp.returncode != 0:
+        return [], set()
+    try:
+        docs = json.loads(insp.stdout)
+    except Exception:
+        return [], set()
+
+    active_trials = active_harbor_trial_prefixes(state_dir)
+    now = time.time()
+    to_reap: list[tuple[str, str]] = []
+    live_mounts: set[str] = set()
+
+    for doc in docs:
+        cid = doc.get("Id", "")[:12]
+        name = (doc.get("Name") or "").lstrip("/")
+        lname = name.lower()
+        state = doc.get("State") or {}
+        status = str(state.get("Status") or "").lower()
+        created_age = _parse_iso_age(str(doc.get("Created") or ""), now)
+        cfg = doc.get("Config") or {}
+        image = str(cfg.get("Image") or "")
+        mounts = doc.get("Mounts") or []
+        mount_srcs = [str(m.get("Source") or "") for m in mounts if m.get("Source")]
+        mount_dsts = {str(m.get("Destination") or "") for m in mounts}
+
+        is_probe = (
+            lname.startswith("hardci-probe-")
+            or image.startswith("hardci-probe-cache:")
+            or "/probe" in mount_dsts
+            or any("/probe-tmp/" in s for s in mount_srcs)
+        )
+        is_harbor = (
+            "__env-" in lname
+            or lname.endswith(("-main-1", "-egress-1"))
+            or image.startswith("hb__")
+            or "__env-main:" in image
+        )
+
+        reap = False
+        if status in ("exited", "dead", "created") and created_age >= 60:
+            reap = True
+        elif is_probe and created_age >= max_probe_age:
+            reap = True
+        elif is_harbor:
+            state_resolved = str(state_dir.resolve())
+            external_eval_mount = bool(mount_srcs) and not any(state_resolved in s for s in mount_srcs)
+            trial_match = external_eval_mount or any(
+                lname == t
+                or lname.startswith(t + "-")
+                or lname.startswith(t + "_")
+                or lname.startswith(t + "__")
+                or t in lname
+                for t in active_trials
+            )
+            if not trial_match and created_age >= harbor_grace_sec:
+                reap = True
+            elif not external_eval_mount and created_age >= max_eval_age and not any(t in lname for t in live_proc_harbor_prefixes()):
+                reap = True
+
+        if reap and cid:
+            to_reap.append((cid, name or cid))
+        else:
+            live_mounts.update(mount_srcs)
+
+    if to_reap and not dry_run:
+        subprocess.run(["docker", "rm", "-f", *[cid for cid, _ in to_reap]], capture_output=True)
+        subprocess.run(["docker", "network", "prune", "-f"], capture_output=True)
+    return [n for _, n in to_reap], live_mounts
+
+
+def reap_orphan_git_io(
+    state_dir: Path,
+    *,
+    max_git_age: int = 240,
+    dry_run: bool = False,
+) -> tuple[list[int], int]:
+    """Kill orphaned (ppid == 1) runaway git fetch / index-pack processes owned by current UID in state_dir."""
+    my_uid = os.getuid()
+    state_str = str(state_dir.resolve())
+    ps = subprocess.run(
+        ["ps", "-u", str(my_uid), "-o", "pid=,ppid=,etimes=,comm=,args="],
+        capture_output=True,
+        text=True,
+    )
+    killed_pids: list[int] = []
+    live_repo_Refs: set[str] = set()
+    if ps.returncode == 0:
+        for line in ps.stdout.splitlines():
+            parts = line.strip().split(None, 4)
+            if len(parts) < 5:
+                continue
+            try:
+                pid, ppid, etimes = int(parts[0]), int(parts[1]), int(parts[2])
+            except ValueError:
+                continue
+            comm, args = parts[3], parts[4]
+            if not comm.startswith("git"):
+                continue
+            in_state = state_str in args
+            if not in_state:
+                try:
+                    cwd = os.readlink(f"/proc/{pid}/cwd")
+                    in_state = cwd.startswith(state_str)
+                except OSError:
+                    in_state = False
+            if not in_state:
+                continue
+            if ppid == 1 and etimes >= max_git_age:
+                killed_pids.append(pid)
+                if not dry_run:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+            else:
+                live_repo_Refs.add(args)
+
+    locks_removed = 0
+    repos_dir = state_dir / "harvest" / "pr-backport" / "repos"
+    now = time.time()
+    if repos_dir.is_dir():
+        for lock_file in repos_dir.glob("*.git/shallow.lock"):
+            try:
+                age = now - lock_file.stat().st_mtime
+            except OSError:
+                continue
+            repo_dir_str = str(lock_file.parent)
+            if age >= 300 and not any(repo_dir_str in a for a in live_repo_Refs):
+                locks_removed += 1
+                if not dry_run:
+                    lock_file.unlink(missing_ok=True)
+    return killed_pids, locks_removed
+
+
+def clean_temp_dirs(
+    state_dir: Path,
+    live_mounts: set[str],
+    *,
+    probe_tmp_max_age: int = 600,
+    tmpdir_max_age: int = 1800,
+    dry_run: bool = False,
+) -> tuple[int, int]:
+    """Remove unmounted stale probe-tmp and TMPDIR directories; return (dirs_removed, bytes_freed_approx)."""
+    now = time.time()
+    removed = 0
+    freed = 0
+
+    def _dir_size(p: Path) -> int:
+        total = 0
+        for root, _, files in os.walk(p):
+            for fn in files:
+                try:
+                    total += os.path.getsize(os.path.join(root, fn))
+                except OSError:
+                    pass
+        return total
+
+    probe_tmp = state_dir / "harvest" / "pr-backport" / "probe-tmp"
+    if probe_tmp.is_dir():
+        for child in probe_tmp.iterdir():
+            if not child.is_dir() or not child.name.startswith("hardci-probe-"):
+                continue
+            c_str = str(child.resolve())
+            if any(m.startswith(c_str) for m in live_mounts):
+                continue
+            try:
+                age = now - child.stat().st_mtime
+            except OSError:
+                continue
+            if age >= probe_tmp_max_age:
+                freed += _dir_size(child)
+                removed += 1
+                if not dry_run:
+                    shutil.rmtree(child, ignore_errors=True)
+
+    tmp_env = os.environ.get("TMPDIR")
+    if tmp_env:
+        troot = Path(tmp_env)
+        if troot.is_dir() and "CrossWorkflowCIBench" in str(troot.resolve()):
+            for child in troot.iterdir():
+                if not child.is_dir() or not child.name.startswith(("tmp", "hardci-")):
+                    continue
+                c_str = str(child.resolve())
+                if any(m.startswith(c_str) for m in live_mounts):
+                    continue
+                try:
+                    age = now - child.stat().st_mtime
+                except OSError:
+                    continue
+                if age >= tmpdir_max_age:
+                    freed += _dir_size(child)
+                    removed += 1
+                    if not dry_run:
+                        shutil.rmtree(child, ignore_errors=True)
+    return removed, freed
+
+
+def select_removable_images(
+    images: list[tuple[str, str]],
+    used_by_containers: set[str],
+    protected_env_tags: set[str],
+    active_probe_slugs: set[str],
+) -> list[str]:
+    """Pure selector returning image refs/IDs safe to delete from DinD."""
+    all_tags = {rt for rt, _ in images if rt != "<none>:<none>"}
+    to_remove: list[str] = []
+    seen_targets: set[str] = set()
+
+    for repo_tag, img_id in images:
+        if repo_tag in used_by_containers or img_id in used_by_containers:
+            continue
+        target = None
+        if repo_tag == "<none>:<none>":
+            target = img_id
+        elif repo_tag.startswith("hb__") or "__env-main:" in repo_tag:
+            target = repo_tag
+        elif repo_tag.startswith("hardci-probe-cache:"):
+            tag_part = repo_tag.split(":", 1)[1]
+            if not any(tag_part.startswith(slug + "-") for slug in active_probe_slugs):
+                target = repo_tag
+        elif repo_tag.startswith("hardci-env:"):
+            if repo_tag not in protected_env_tags:
+                target = repo_tag
+        else:
+            m = EXACT_PATCH_TAG_RE.match(repo_tag)
+            if m:
+                fam, maj_min, _, suffix = m.groups()
+                floating_minor = f"{fam}:{maj_min}{suffix}"
+                if floating_minor in all_tags:
+                    target = repo_tag
+        if target and target not in seen_targets:
+            seen_targets.add(target)
+            to_remove.append(target)
+    return to_remove
+
+
+def protected_hardci_env_tags(state_dir: Path) -> set[str]:
+    """Keep hardci-env:* tags for any task that does not yet have a finished admission.json."""
+    campaign = state_dir / "harbor-intake" / "campaign-100"
+    tasks_dir = campaign / "tasks"
+    keep: set[str] = set()
+    if not tasks_dir.is_dir():
+        return keep
+    for lock_file in tasks_dir.glob("*/environment.lock.json"):
+        cfg = _read_json(lock_file, {})
+        tag = cfg.get("image_tag")
+        if not tag:
+            continue
+        task_slug = lock_file.parent.name
+        ev_dir = campaign / "evidence" / task_slug / "evaluations"
+        adm_files = list(ev_dir.glob("*/admission.json")) if ev_dir.is_dir() else []
+        if not adm_files or any(_read_json(a, {}).get("status") == "evaluating" for a in adm_files):
+            keep.add(tag)
+    # Also keep any recently built (< 30m) image_ready tag not yet published to tasks/
+    builds_dir = state_dir / "harbor-intake" / "builds"
+    now = time.time()
+    if builds_dir.is_dir():
+        for st_file in builds_dir.glob("*/*/workflow-build/status.json"):
+            st = _read_json(st_file, {})
+            if st.get("state") == "image_ready" and st.get("tag") and (now - float(st.get("finished") or st.get("updated") or 0)) < 1800:
+                keep.add(st["tag"])
+    return keep
+
+
+def dind_root_used_percent() -> int:
+    res = subprocess.run(
+        ["docker", "run", "--rm", "--network", "none", "debian:bookworm", "df", "-P", "/"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if res.returncode != 0:
+        return -1
+    lines = [ln for ln in res.stdout.splitlines() if ln.strip()]
+    if len(lines) < 2:
+        return -1
+    cols = lines[-1].split()
+    for col in cols:
+        if col.endswith("%") and col[:-1].isdigit():
+            return int(col[:-1])
+    return -1
+
+
+def prune_dind_images_and_cache(
+    state_dir: Path,
+    *,
+    builder_threshold_pct: int = 65,
+    dry_run: bool = False,
+) -> dict:
+    ps = subprocess.run(["docker", "ps", "-a", "--format", "{{.Image}}"], capture_output=True, text=True)
+    used_imgs = set(ps.stdout.splitlines()) if ps.returncode == 0 else set()
+    imgs_out = subprocess.run(
+        ["docker", "images", "--format", "{{.Repository}}:{{.Tag}}\t{{.ID}}"],
+        capture_output=True,
+        text=True,
+    )
+    images: list[tuple[str, str]] = []
+    if imgs_out.returncode == 0:
+        for line in imgs_out.stdout.splitlines():
+            parts = line.split("\t")
+            if len(parts) == 2:
+                images.append((parts[0], parts[1]))
+
+    keep_env = protected_hardci_env_tags(state_dir)
+    active_slugs = active_backport_slugs(state_dir)
+    candidates = select_removable_images(images, used_imgs, keep_env, active_slugs)
+
+    removed_imgs = 0
+    if candidates and not dry_run:
+        for ref in candidates:
+            r = subprocess.run(["docker", "image", "rm", ref], capture_output=True)
+            if r.returncode == 0:
+                removed_imgs += 1
+        subprocess.run(["docker", "image", "prune", "-f"], capture_output=True)
+    elif candidates and dry_run:
+        removed_imgs = len(candidates)
+
+    used_before = dind_root_used_percent()
+    builder_pruned = False
+    if used_before >= builder_threshold_pct and not dry_run:
+        if used_before >= 75:
+            subprocess.run(["docker", "builder", "prune", "--all", "-f"], capture_output=True)
+        else:
+            subprocess.run(["docker", "builder", "prune", "-f", "--keep-storage", "2GB"], capture_output=True)
+        builder_pruned = True
+    used_after = dind_root_used_percent() if builder_pruned else used_before
+    return {
+        "removed_images": removed_imgs,
+        "dind_used_pct_before": used_before,
+        "dind_used_pct_after": used_after,
+        "builder_pruned": builder_pruned,
+    }
+
+
+def run_gc_cycle(state_dir: Path, *, dry_run: bool = False) -> dict:
+    reaped_containers, live_mounts = reap_containers(state_dir, dry_run=dry_run)
+    killed_git_pids, removed_locks = reap_orphan_git_io(state_dir, dry_run=dry_run)
+    removed_dirs, freed_bytes = clean_temp_dirs(state_dir, live_mounts, dry_run=dry_run)
+    dind_stats = prune_dind_images_and_cache(state_dir, dry_run=dry_run)
+    return {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "dry_run": dry_run,
+        "reaped_containers": reaped_containers,
+        "killed_orphan_git_pids": killed_git_pids,
+        "removed_shallow_locks": removed_locks,
+        "removed_temp_dirs": removed_dirs,
+        "freed_temp_mb": round(freed_bytes / (1024 * 1024), 2),
+        **dind_stats,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--state-dir", default=os.environ.get("HARDCI_STATE_DIR", str(Path(__file__).resolve().parents[1] / "state")))
+    parser.add_argument("--follow", "--daemon", dest="follow", action="store_true", help="Run continuously every --interval seconds")
+    parser.add_argument("--interval", type=int, default=90, help="Seconds between GC sweeps in --follow mode")
+    parser.add_argument("--dry-run", action="store_true", help="Report reclaimable resources without deleting")
+    args = parser.parse_args()
+
+    try:
+        os.nice(10)
+    except OSError:
+        pass
+
+    state_dir = Path(args.state_dir).resolve()
+    if not args.follow:
+        report = run_gc_cycle(state_dir, dry_run=args.dry_run)
+        print(json.dumps(report, ensure_ascii=False, indent=2), flush=True)
+        return
+
+    lock_path = state_dir / "harbor-intake" / "resource-gc.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        while True:
+            report = run_gc_cycle(state_dir, dry_run=args.dry_run)
+            if (
+                report["reaped_containers"]
+                or report["killed_orphan_git_pids"]
+                or report["removed_temp_dirs"]
+                or report["removed_images"]
+                or report["builder_pruned"]
+            ):
+                print(json.dumps(report, ensure_ascii=False), flush=True)
+            time.sleep(max(15, args.interval))
+
+
+if __name__ == "__main__":
+    main()

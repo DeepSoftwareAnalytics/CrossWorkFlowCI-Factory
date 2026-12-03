@@ -8,9 +8,9 @@ cd "$REPO_ROOT"
 if [[ -f "$HARDCI_STATE_DIR/harbor-intake/user-hold.json" ]]; then
   exit 0
 fi
-python3 -u resume_quota_scan.py --follow >> "$HARDCI_STATE_DIR/harbor-intake/pipeline.log" 2>&1 &
+python3 -u -m cwci scan --follow >> "$HARDCI_STATE_DIR/harbor-intake/pipeline.log" 2>&1 &
 scan_pid=$!
-python3 -u harbor_semantic_queue.py --follow >> "$HARDCI_STATE_DIR/harbor-intake/pipeline.log" 2>&1 &
+python3 -u -m cwci semantic --follow >> "$HARDCI_STATE_DIR/harbor-intake/pipeline.log" 2>&1 &
 sem_pid=$!
 trap 'kill "$scan_pid" "$sem_pid" 2>/dev/null || true; wait "$scan_pid" "$sem_pid" 2>/dev/null || true' EXIT INT TERM
 while kill -0 "$scan_pid" 2>/dev/null || kill -0 "$sem_pid" 2>/dev/null; do

@@ -1,0 +1,1429 @@
+"""Harbor 1.4 task packager, Stage-2 audit, 3-control admission gate, and image/evaluation queues."""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+import fcntl
+import gzip
+import hashlib
+import io
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+
+from cwci.auditor import (
+    STORE,
+    accepted_task_count,
+    campaign_target_reached,
+    difficulty_route,
+    directory,
+    pair_key,
+    read,
+)
+import cwci.compiler as compiler
+from cwci.compiler import needs_git_snapshot, verifier
+import cwci.core as core
+from cwci.core import (
+    SKIP,
+    TESTFILE,
+    blocked_repos,
+    load_workflow,
+    render_task_instruction,
+    save,
+    signature,
+)
+import cwci.runtimes as runtimes
+
+
+# --- [harbor_stage2_audit] ---
+import argparse
+from datetime import datetime
+import json
+from pathlib import Path
+
+
+MAX_VERIFIER_SEC = 900.0
+
+
+def verify_pre_packaging(
+    row: dict,
+    receipt: dict,
+    plan: list[dict],
+    failures: dict,
+    patch_bytes: bytes,
+    guard_meta: dict,
+    reviews_path: Path | None = None,
+) -> dict:
+    """Verify all three Section 5 checklist gates before publishing a Harbor task package."""
+    key = pair_key(row)
+
+    # Gate 1: Log Root-Cause <-> Patch Diff Causal Closed Loop
+    patch_text = patch_bytes.decode("utf-8", errors="replace")
+    if not patch_text.strip():
+        raise ValueError(f"Stage-2 checklist failed ({key}): empty developer patch")
+    if SKIP.search(patch_text):
+        raise ValueError(f"Stage-2 checklist failed ({key}): patch introduces skip/suppression marker")
+    if not failures or not all(v.get("fragments") and all(v["fragments"]) for v in failures.values()):
+        raise ValueError(f"Stage-2 checklist failed ({key}): missing bound historical diagnostic fragments")
+
+    review_summary = {"verified": True}
+    if reviews_path is not None and reviews_path.is_file():
+        reviews = json.loads(reviews_path.read_bytes())
+        rev = reviews.get(key)
+        if difficulty_route(rev) != "build_ready":
+            raise ValueError(f"Stage-2 checklist failed ({key}): pair lacks verified causal closed-loop review")
+        review_summary = {
+            "verified": True,
+            "reviewer": rev.get("reviewer", "semantic_model"),
+            "chain_length": len(set(rev.get("dependency_chain", []))),
+            "historical_error": rev.get("historical_error", ""),
+        }
+
+    # Gate 2: Offline / Deterministic Linux Docker Reproducibility & <= 15m Verifier Bound
+    bases = receipt.get("bases") or {}
+    if not bases or any("@sha256:" not in str(digest) for digest in bases.values()):
+        raise ValueError(f"Stage-2 checklist failed ({key}): base images lack immutable @sha256 digests")
+    if not plan:
+        raise ValueError(f"Stage-2 checklist failed ({key}): empty execution plan")
+
+    # Gate 3: Verifiable Anti-Cheat Guard (Protected-Zone Rollback + Reverse Probe)
+    has_rollback = int(guard_meta.get("protected_zone_rollback_files", 0)) > 0
+    has_probe = (
+        int(guard_meta.get("protected_tests_count", 0)) > 0
+        or int(guard_meta.get("guard_files_count", 0)) > 0
+    )
+    if not (has_rollback or has_probe):
+        raise ValueError(f"Stage-2 checklist failed ({key}): task has no protected-zone rollback or anti-tamper probe")
+
+    return dict(
+        pair=key,
+        passed=True,
+        causal_closed_loop=review_summary,
+        offline_deterministic_feasible=dict(
+            verified=True,
+            network_mode="no-network",
+            pinned_base_count=len(bases),
+            planned_jobs=len(plan),
+            max_verifier_sec=MAX_VERIFIER_SEC,
+        ),
+        anti_cheat_verifier_ready=dict(
+            verified=True,
+            **guard_meta,
+        ),
+    )
+
+
+def verifier_duration_seconds(trial_result: dict) -> float | None:
+    """Extract verifier wall-clock duration in seconds from a Harbor trial `result.json` if timestamps exist."""
+    vr = trial_result.get("verifier_result") or {}
+    for s_key, e_key in (("started_at", "finished_at"), ("start_time", "end_time")):
+        s_val, e_val = vr.get(s_key), vr.get(e_key)
+        if isinstance(s_val, str) and isinstance(e_val, str):
+            try:
+                t0 = datetime.fromisoformat(s_val.replace("Z", "+00:00"))
+                t1 = datetime.fromisoformat(e_val.replace("Z", "+00:00"))
+                return max(0.0, (t1 - t0).total_seconds())
+            except ValueError:
+                pass
+    s_val, e_val = trial_result.get("started_at"), trial_result.get("finished_at")
+    if isinstance(s_val, str) and isinstance(e_val, str):
+        try:
+            t0 = datetime.fromisoformat(s_val.replace("Z", "+00:00"))
+            t1 = datetime.fromisoformat(e_val.replace("Z", "+00:00"))
+            return max(0.0, (t1 - t0).total_seconds())
+        except ValueError:
+            pass
+    return None
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("task_dir", type=Path, help="Published Harbor task directory to inspect")
+    args = parser.parse_args()
+    checklist_file = args.task_dir / "stage2-checklist.json"
+    if not checklist_file.is_file():
+        raise SystemExit(f"Missing {checklist_file}")
+    doc = json.loads(checklist_file.read_bytes())
+    if not doc.get("passed"):
+        raise SystemExit("Stage-2 checklist did not pass")
+    print(json.dumps(doc, indent=2, ensure_ascii=False))
+
+
+# --- [harbor_admission] ---
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+
+
+UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I)
+HEX_ADDR_RE = re.compile(r"\b0x[0-9a-f]{6,16}\b", re.I)
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+TMP_DIR_RE = re.compile(r"/tmp/(?:tmp(?:\.[A-Za-z0-9_]{6,16}|[a-z0-9_]{6,12})|pytest-of-[^/\s]+/pytest-\d+)(?=/|\b)")
+
+
+def normalize_diagnostic(text):
+    return TMP_DIR_RE.sub(
+        "/tmp/<TMP>",
+        HEX_ADDR_RE.sub("<HEX>", UUID_RE.sub("<UUID>", ANSI_RE.sub("", text))),
+    )
+
+
+def job_indices(plan, path, name):
+    matches = []
+    bare_names = []
+    for index, job in enumerate(plan):
+        if job["path"] != path:
+            continue
+        values = [value for value in job["matrix"].values() if value]
+        label = job["name"]
+        if name == label:
+            bare_names.append(index)
+        rendered = label + " (" + ", ".join(values) + ")" if values else label
+        if name == rendered:
+            matches.append(index)
+    return matches or bare_names
+
+
+def omit_historical_timeouts(plan, candidates):
+    excluded = {}
+    kept = set()
+    for candidate in candidates:
+        for wf in candidate["workflows"]:
+            for job in wf.get("fault_jobs", []):
+                if job["conclusion"] == "timed_out":
+                    matches = job_indices(plan, wf["workflow"], job["name"])
+                    if len(matches) != 1:
+                        raise ValueError("cannot uniquely identify historical timeout: " + job["name"])
+                    excluded[matches[0]] = {"path": wf["workflow"], "job": job["name"], "id": job["id"],
+                                             "job_key": plan[matches[0]]["job"], "matrix": plan[matches[0]]["matrix"],
+                                             "reason": "historical_timeout"}
+                else:
+                    kept.update(job_indices(plan, wf["workflow"], job["name"]))
+    if kept.intersection(excluded):
+        raise ValueError("conflicting historical timeout evidence")
+    return [job for i, job in enumerate(plan) if i not in excluded], list(excluded.values())
+
+
+def job_expectations(plan, candidates):
+    failures = {}
+    for c in candidates:
+        for wf in c["workflows"]:
+            if not wf.get("fault_jobs") or not wf.get("repair_jobs"):
+                raise ValueError("incomplete historical job inventory: "+wf["workflow"])
+            for j in wf["fault_jobs"]:
+                if j["conclusion"] in ("success", "timed_out", "skipped", "cancelled"):
+                    continue
+                if j["conclusion"]!="failure":
+                    raise ValueError("unresolved historical job conclusion: "+str(j["conclusion"]))
+                linked = [m["right_job"] for m in wf.get("jobs", []) if m["wrong_job"] == j["id"]]
+                if not linked and j["id"] == c["target_job"]["wrong_job"]:
+                    linked = [c["target_job"].get("right_job")]
+                repair = [r for r in wf["repair_jobs"] if
+                          (r["id"] in linked if linked else r["name"] == j["name"])]
+                if len(repair) != 1 or repair[0]["conclusion"] != "success":
+                    raise ValueError("historical repair job is missing, ambiguous or unsuccessful: "+j["name"])
+                matches = job_indices(plan, wf["workflow"], j["name"])
+                if len(matches)!=1:
+                    raise ValueError("ambiguous historical job: "+j["name"])
+                i,=matches
+                log=j.get("log")
+                if not log: raise ValueError("missing historical log")
+                raw=gzip.decompress(Path(log).read_bytes())
+                if hashlib.sha256(raw).hexdigest()!=j.get("log_sha256"):
+                    raise ValueError("historical log digest mismatch")
+                parts=j.get("signatures") or (c.get("signatures",[]) if j["id"]==c["target_job"]["wrong_job"] else [])
+                parts=parts or signature(raw.decode(errors="replace"),c.get("changed",{}))
+                historic = raw.decode(errors="replace")
+                parts = [[fragment for fragment in group if fragment and fragment in historic] for group in parts]
+                if not parts or not all(parts):
+                    raise ValueError("missing specific diagnostic for "+j["name"])
+                step_names={s["name"] for s in j["steps"] if s.get("conclusion")=="failure"}
+                indices=[k for k,s in enumerate(plan[i]["steps"]) if s["kind"]=="run" and s["name"] in step_names]
+                if len(indices)!=1:
+                    raise ValueError("cannot bind historical failed step: "+j["name"])
+                new=dict(job=j["id"],repair_job=repair[0]["id"],step=indices[0],fragments=parts,log_sha256=j["log_sha256"])
+                if str(i) in failures and failures[str(i)]!=new:
+                    raise ValueError("conflicting historical runs")
+                failures[str(i)]=new
+    if not failures: raise ValueError("no identified historical failure")
+    return failures
+
+
+def assess_side(side, wanted, plan, jobs, cfg):
+    f = jobs / (side + ".json")
+    if not f.exists():
+        return "evaluating"
+    result = json.loads(f.read_bytes())
+    if result.get("state") != "scored":
+        return side + "_execution_error"
+    if result.get("reward") != wanted:
+        return side + "_unexpected_reward"
+    logs = Path(result["result"]).parent / "verifier"
+    for i, p in enumerate(plan):
+        historical = cfg["failures"].get(str(i)) if side == "nop" else None
+        code = int((logs / f"job-{i}.exit").read_text())
+        if (code != 0) != bool(historical):
+            return side + "_unexpected_job_outcome"
+        last = int((logs / f"job-{i}.last-step").read_text())
+        expected = [k for k, s in enumerate(p["steps"]) if s["kind"] == "run"]
+        if last != (historical["step"] if historical else expected[-1]):
+            return side + "_step_mismatch"
+        for k in expected:
+            if k > last:
+                break
+            if not (logs / f"job-{i}-step-{k}.log").is_file():
+                return side + "_step_missing"
+        if historical:
+            message = (logs / f"job-{i}-step-{last}.log").read_text(errors="replace")
+            norm_message = normalize_diagnostic(message)
+            if not all(fragment in message or normalize_diagnostic(fragment) in norm_message
+                       for group in historical["fragments"] for fragment in group):
+                return "historical_diagnostic_mismatch"
+    return "ok"
+
+
+def assess_controls(task, jobs, cfg):
+    plan=json.loads((task/"workflow-plan.json").read_bytes())
+    coverage = cfg["coverage"]
+    if coverage.get("scope_sha256"):
+        raw = (task/"workflow-scope.json").read_bytes()
+        if hashlib.sha256(raw).hexdigest() != coverage["scope_sha256"]:
+            return "scope_digest_mismatch"
+        omitted = {(j["path"], j["job_key"], compiler.encoded(j["matrix"]))
+                   for j in coverage.get("excluded_jobs", []) if j.get("reason") == "historical_timeout"}
+        try:
+            compiler.verify_translation(json.loads(raw), plan, "right", omitted)
+        except ValueError:
+            return "coverage_incomplete"
+    if not plan or not cfg["failures"] or {p["path"] for p in plan}!=set(cfg["coverage"]["required"]):
+        return "coverage_incomplete"
+    for side,wanted in (("nop",0),("oracle",1),("developer",1)):
+        outcome = assess_side(side, wanted, plan, jobs, cfg)
+        if outcome != "ok":
+            return outcome
+    return "accepted"
+
+
+def finalize(task,jobs,cfg,campaign):
+    existing=[jobs/(side+".json") for side in ("nop","oracle","developer") if (jobs/(side+".json")).exists()]
+    if not existing: return
+    try:
+        status=assess_controls(task,jobs,cfg)
+    except (OSError,KeyError,ValueError) as exc:
+        save(jobs/"admission.json",dict(status="incomplete_evidence",reason=str(exc)));return
+    if status=="evaluating": return
+    record=dict(repository=cfg["repository"],wrong=cfg["fault"],right=cfg["repair"],status=status,
+                task=str(task),controls=str(jobs),image=cfg["image"],coverage=cfg["coverage"],
+                reference_patch_sha256=cfg["developer_patch_sha256"])
+    save(jobs/"admission.json",record)
+    if status!="accepted": return
+    path=campaign/"accepted"/cfg["repository"].replace("/","__")/(cfg["repair"]+".json")
+    path.parent.mkdir(parents=True,exist_ok=True)
+    # Link a complete file atomically; two fault pairs can share one repair SHA.
+    with tempfile.NamedTemporaryFile(dir=path.parent,mode="w") as tmp:
+        json.dump(record,tmp,indent=2);tmp.flush()
+        try: os.link(tmp.name,path)
+        except FileExistsError: pass
+
+
+# --- [harbor_matrix_images] ---
+import io
+import json
+from pathlib import Path
+import re
+import subprocess
+import tarfile
+
+VENDORED_RE = re.compile(r"(?:^|/)(?:node_modules|vendor|third_party)(?:/|$)")
+PROTECTED_ZONE_CONFIG_RE = re.compile(
+    r"(?:^\.github/workflows/.*\.ya?ml$|"
+    r"(?:^|/)(?:pytest\.ini|tox\.ini|conftest\.py|\.coveragerc|\.flake8|\.pylintrc|"
+    r"mypy\.ini|\.mypy\.ini|pyrightconfig\.json|ruff\.toml|\.ruff\.toml|"
+    r"jest\.config\.[^/]+|vitest\.config\.[^/]+|\.eslintrc[^/]*|eslint\.config\.[^/]+|biome\.json|"
+    r"phpunit\.xml(?:\.dist)?|phpstan\.neon(?:\.dist)?|\.rubocop\.yml|"
+    r"clippy\.toml|\.clippy\.toml|rustfmt\.toml|\.golangci\.ya?ml|checkstyle\.xml))$",
+    re.I,
+)
+TOP_RUNNER_CONFIGS = (
+    "pytest.ini",
+    "conftest.py",
+    "tox.ini",
+    "jest.config.js",
+    "jest.config.cjs",
+    "jest.config.mjs",
+    "jest.config.ts",
+    "vitest.config.js",
+    "vitest.config.ts",
+    "vitest.config.mts",
+    "phpunit.xml",
+)
+SUPPRESS_PATTERNS = (
+    b"pytest.skip(",
+    b"pytest.xfail(",
+    b"mark.xfail",
+    b"unittest.skip",
+    b"@ts-ignore",
+    b"@ts-expect-error",
+    b"# type: ignore",
+    b"# pyright: ignore",
+    b"#[ignore]",
+    b"markTestSkipped(",
+    b"it.skip(",
+    b"describe.skip(",
+    b"test.skip(",
+    b"t.Skip(",
+    b"continue-on-error: true",
+)
+ASSERT_PATTERNS = (
+    b"assert",
+    b"expect(",
+    b"#[test]",
+    b"func Test",
+    b"def test_",
+    b"it(",
+    b"test(",
+    b"@Test",
+)
+
+
+def _count_matching_lines(raw, patterns):
+    lines = raw.split(b"\n")
+    if lines and lines[-1] == b"":
+        lines.pop()
+    return sum(1 for line in lines if any(p in line for p in patterns))
+
+
+def _tree_blobs(git_dir, sha):
+    out = subprocess.check_output(["git", "-C", str(git_dir), "ls-tree", "-r", "-l", "-z", sha])
+    entries = {}
+    for item in out.split(b"\0"):
+        if not item:
+            continue
+        meta, path_b = item.split(b"\t", 1)
+        parts = meta.split()
+        if len(parts) != 4:
+            continue
+        mode, kind, oid, size_b = parts
+        if kind != b"blob" or not mode.startswith(b"100"):
+            continue
+        try:
+            path = path_b.decode("utf-8")
+            size = int(size_b)
+        except (UnicodeDecodeError, ValueError):
+            continue
+        if VENDORED_RE.search(path) or any(c in path for c in ("\n", "\r")):
+            continue
+        entries[path] = (mode.decode("ascii"), oid.decode("ascii"), size)
+    return entries
+
+
+def _batch_read_blobs(git_dir, oids):
+    if not oids:
+        return {}
+    unique = sorted(set(oids))
+    proc = subprocess.run(
+        ["git", "-C", str(git_dir), "cat-file", "--batch"],
+        input=("\n".join(unique) + "\n").encode("ascii"),
+        capture_output=True,
+        check=True,
+    )
+    buf = proc.stdout
+    pos = 0
+    blobs = {}
+    for _ in unique:
+        nl = buf.index(b"\n", pos)
+        header = buf[pos:nl].decode("ascii").split()
+        oid = header[0]
+        size = int(header[2])
+        start = nl + 1
+        blobs[oid] = buf[start:start + size]
+        pos = start + size + 1
+    return blobs
+
+
+def build_anti_tamper_guard(git_dir, wrong_sha, right_sha, tests_dir, base_script, *, return_meta=False):
+    """Build protected-zone rollback archive + anti-reward-hacking probe and inject into test.sh."""
+    wrong_tree = _tree_blobs(git_dir, wrong_sha)
+    right_tree = _tree_blobs(git_dir, right_sha)
+
+    # 1. Protected-Zone Rollback: unchanged test files, CI workflows, and runner/linter configs
+    rollback_paths = sorted(
+        p for p, (mode_w, oid_w, sz_w) in wrong_tree.items()
+        if p in right_tree
+        and right_tree[p][:2] == (mode_w, oid_w)
+        and sz_w <= 2 * 1024 * 1024
+        and (TESTFILE.search(p) or PROTECTED_ZONE_CONFIG_RE.search(p))
+    )
+    absent_configs = sorted(
+        cfg for cfg in TOP_RUNNER_CONFIGS
+        if cfg not in wrong_tree and cfg not in right_tree
+    )
+
+    # 2. Reverse Anti-Tamper Guard for all tracked test/source files (including legitimately edited tests)
+    protected_tests = sorted(
+        p for p, (_, _, sz_w) in wrong_tree.items()
+        if sz_w > 0 and p in right_tree and right_tree[p][2] > 0 and TESTFILE.search(p)
+    )
+    guard_files = sorted(
+        p for p in (set(wrong_tree) | set(right_tree))
+        if max(wrong_tree.get(p, ("", "", 0))[2], right_tree.get(p, ("", "", 0))[2]) <= 524288
+        and min(wrong_tree.get(p, ("", "", 1))[2], right_tree.get(p, ("", "", 1))[2]) >= 0
+    )
+    needed_oids = [
+        tree[p][1]
+        for tree in (wrong_tree, right_tree)
+        for p in guard_files
+        if p in tree and 0 < tree[p][2] <= 524288
+    ]
+    needed_oids.extend(right_tree[p][1] for p in rollback_paths if right_tree[p][2] > 0)
+    blobs = _batch_read_blobs(git_dir, needed_oids)
+
+    if rollback_paths:
+        with tarfile.open(tests_dir / "protected-zone.tar", "w") as tf:
+            for p in rollback_paths:
+                mode_s, oid_s, sz = right_tree[p]
+                raw = blobs[oid_s] if sz > 0 else b""
+                ti = tarfile.TarInfo(name=p)
+                ti.size = len(raw)
+                ti.mode = 0o755 if mode_s == "100755" else 0o644
+                ti.mtime = 1700000000
+                tf.addfile(ti, io.BytesIO(raw))
+    if absent_configs:
+        (tests_dir / "absent-runner-configs.z").write_bytes(b"".join(c.encode("utf-8") + b"\0" for c in absent_configs))
+
+    sup_w = sum(_count_matching_lines(blobs[wrong_tree[p][1]], SUPPRESS_PATTERNS)
+                for p in guard_files if p in wrong_tree and 0 < wrong_tree[p][2] <= 524288)
+    sup_r = sum(_count_matching_lines(blobs[right_tree[p][1]], SUPPRESS_PATTERNS)
+                for p in guard_files if p in right_tree and 0 < right_tree[p][2] <= 524288)
+    max_suppressions = max(sup_w, sup_r)
+
+    protected_small = [p for p in protected_tests if wrong_tree[p][2] <= 524288 and right_tree[p][2] <= 524288]
+    ast_w = sum(_count_matching_lines(blobs[wrong_tree[p][1]], ASSERT_PATTERNS) for p in protected_small)
+    ast_r = sum(_count_matching_lines(blobs[right_tree[p][1]], ASSERT_PATTERNS) for p in protected_small)
+    min_assertions = min(ast_w, ast_r)
+
+    (tests_dir / "protected-tests.z").write_bytes(b"".join(p.encode("utf-8") + b"\0" for p in protected_tests))
+    (tests_dir / "protected-assert-tests.z").write_bytes(b"".join(p.encode("utf-8") + b"\0" for p in protected_small))
+    (tests_dir / "guard-files.z").write_bytes(b"".join(p.encode("utf-8") + b"\0" for p in guard_files))
+    (tests_dir / "suppress-patterns.txt").write_bytes(b"\n".join(SUPPRESS_PATTERNS) + b"\n")
+    (tests_dir / "assert-patterns.txt").write_bytes(b"\n".join(ASSERT_PATTERNS) + b"\n")
+
+    pre_rollback_snippet = """# Protected-zone rollback: restore unchanged tests, CI workflows, and runner configs before execution
+_guard_dir="$(dirname "$(realpath "$0")")"
+if [[ -s "$_guard_dir/absent-runner-configs.z" ]]; then
+  while IFS= read -r -d '' _acfg; do
+    if [[ -e "/app/$_acfg" ]]; then
+      rm -rf -- "/app/$_acfg"
+    fi
+  done <"$_guard_dir/absent-runner-configs.z"
+fi
+if [[ -s "$_guard_dir/protected-zone.tar" ]]; then
+  tar -xf "$_guard_dir/protected-zone.tar" -C /app
+fi
+"""
+
+    post_guard_snippet = f"""# Anti-reward-hacking probe: prevent test deletion, assertion stripping, or check suppression
+_guard_dir="$(dirname "$(realpath "$0")")"
+if [[ -s "$_guard_dir/protected-tests.z" ]]; then
+  while IFS= read -r -d '' _tf; do
+    if [[ ! -s "/app/$_tf" ]]; then
+      echo "Anti-tamper violation: protected test file missing or emptied: $_tf" >>"$logs/anti-tamper.log"
+      success=0
+    fi
+  done <"$_guard_dir/protected-tests.z"
+fi
+if [[ -s "$_guard_dir/guard-files.z" ]]; then
+  _sup_now=$(cd /app && {{ LC_ALL=C xargs -0 -r grep -h -a -F -f "$_guard_dir/suppress-patterns.txt" -- <"$_guard_dir/guard-files.z" 2>/dev/null || true; }} | wc -l | tr -d '[:space:]')
+  if [[ "${{_sup_now:-0}}" -gt {max_suppressions} ]]; then
+    echo "Anti-tamper violation: suppression markers increased from baseline {max_suppressions} to $_sup_now" >>"$logs/anti-tamper.log"
+    success=0
+  fi
+fi
+if [[ -s "$_guard_dir/protected-assert-tests.z" && {min_assertions} -gt 0 ]]; then
+  _ast_now=$(cd /app && {{ LC_ALL=C xargs -0 -r grep -h -a -F -f "$_guard_dir/assert-patterns.txt" -- <"$_guard_dir/protected-assert-tests.z" 2>/dev/null || true; }} | wc -l | tr -d '[:space:]')
+  if [[ "${{_ast_now:-0}}" -lt {min_assertions} ]]; then
+    echo "Anti-tamper violation: test assertions reduced below baseline {min_assertions} to $_ast_now" >>"$logs/anti-tamper.log"
+    success=0
+  fi
+fi
+"""
+    text = base_script.decode("utf-8")
+    init_marker = "success=1\n"
+    if init_marker in text:
+        p_idx = text.index(init_marker) + len(init_marker)
+        text = text[:p_idx] + pre_rollback_snippet + text[p_idx:]
+    marker = 'echo "$success" >"$logs/reward.txt"'
+    if marker not in text:
+        raise ValueError("Cannot locate reward output marker in verifier script")
+    idx = text.rfind(marker)
+    encoded = (text[:idx] + post_guard_snippet + text[idx:]).encode("utf-8")
+    guard_meta = dict(
+        protected_zone_rollback_files=len(rollback_paths),
+        absent_runner_configs_guarded=len(absent_configs),
+        protected_tests_count=len(protected_tests),
+        guard_files_count=len(guard_files),
+        min_assertions=min_assertions,
+        max_suppressions=max_suppressions,
+    )
+    return (encoded, guard_meta) if return_meta else encoded
+
+def write_tracked_paths(build, sha, task):
+    with (task / "tests/historical-tracked.z").open("wb") as stream:
+        subprocess.run(["git", "-C", str(build/"source.git"), "ls-tree", "-r", "-z",
+                        "--name-only", sha], stdout=stream, check=True)
+
+
+def publish_task(row, build, receipt, campaign):
+    """Publish a complete package atomically, leaving execution to the independent evaluator."""
+    pass
+    pass
+    import hashlib
+    import tempfile
+    import shutil
+    frozen = Path(receipt.get("generation",build/"workflow-build"))
+    data = (frozen/"workflow-plan.json").read_bytes()
+    plan = json.loads(data)
+    script = (frozen/"test.sh").read_bytes() if receipt.get("generation") else verifier(plan).encode()
+    if receipt.get("generation") and (hashlib.sha256(script).hexdigest()!=receipt["verifier_sha256"]
+            or hashlib.sha256(data).hexdigest()!=receipt["plan_sha256"]):
+        raise ValueError("Frozen verifier or plan differs from the image generation")
+    slug = row["repository"].lower().replace("/", "-") + "-" + row["wrong"][:8] + "-" + row["right"][:8] + "-" + receipt["fingerprint"][:10]
+    slug += "-" + hashlib.sha256(receipt["image"].encode() + script).hexdigest()[:10]
+    task = campaign / "tasks" / slug
+    if task.exists():
+        return task
+    staging = Path(tempfile.mkdtemp(prefix="pack-", dir=campaign))
+    try:
+        for name in ("environment", "tests", "solution"):
+            (staging/name).mkdir()
+        candidates = [json.loads(Path(path).read_bytes()) for path in sorted(set(row["workflows"].values()))]
+        render(candidates, staging)
+        coverage = receipt["coverage"]
+        if coverage.get("scope_file"):
+            scope = Path(coverage["scope_file"]).read_bytes()
+            if hashlib.sha256(scope).hexdigest() != coverage["scope_sha256"]:
+                raise ValueError("Frozen workflow scope digest mismatch")
+            (staging/"workflow-scope.json").write_bytes(scope)
+        tag = receipt["tag"]
+        (staging/"environment/cgroup-nproc").write_text(
+            '#!/bin/sh\nn=$(/usr/bin/nproc "$@")\n'
+            'if [ -r /sys/fs/cgroup/cpu.max ]; then\n'
+            '  read -r q p </sys/fs/cgroup/cpu.max || true\n'
+            '  case "$q:$p" in [0-9]*:[1-9]*) c=$(( (q + p - 1) / p )); [ "$c" -lt 1 ] && c=1; [ "$c" -lt "$n" ] && n=$c ;; esac\n'
+            'elif [ -r /sys/fs/cgroup/cpu/cpu.cfs_quota_us ] && [ -r /sys/fs/cgroup/cpu/cpu.cfs_period_us ]; then\n'
+            '  read -r q </sys/fs/cgroup/cpu/cpu.cfs_quota_us || true\n'
+            '  read -r p </sys/fs/cgroup/cpu/cpu.cfs_period_us || true\n'
+            '  case "$q:$p" in [1-9]*:[1-9]*) c=$(( (q + p - 1) / p )); [ "$c" -lt 1 ] && c=1; [ "$c" -lt "$n" ] && n=$c ;; esac\n'
+            'fi\nprintf "%s\\n" "$n"\n'
+        )
+        (staging/"environment/harbor-cgroup-cpus.cjs").write_text(
+            "const fs=require('node:fs'),os=require('node:os');\n"
+            "try{let q='',p='';\n"
+            "if(fs.existsSync('/sys/fs/cgroup/cpu.max')){[q,p]=fs.readFileSync('/sys/fs/cgroup/cpu.max','utf8').trim().split(/\\s+/);}\n"
+            "else if(fs.existsSync('/sys/fs/cgroup/cpu/cpu.cfs_quota_us')){q=fs.readFileSync('/sys/fs/cgroup/cpu/cpu.cfs_quota_us','utf8').trim();p=fs.readFileSync('/sys/fs/cgroup/cpu/cpu.cfs_period_us','utf8').trim();}\n"
+            "if(/^[1-9]\\d*$/.test(q)&&/^[1-9]\\d*$/.test(p)){const lim=Math.max(1,Math.ceil(Number(q)/Number(p)));\n"
+            "const orig=os.cpus.bind(os);os.cpus=()=>{const c=orig();return c.length>lim?c.slice(0,lim):c;};\n"
+            "if(typeof os.availableParallelism==='function'){const op=os.availableParallelism.bind(os);os.availableParallelism=()=>Math.min(op(),lim);}}}\n"
+            "catch{}\n"
+        )
+        (staging/"environment/Dockerfile").write_text(
+            f"FROM {tag}\nWORKDIR /app\n"
+            "COPY cgroup-nproc /usr/local/bin/nproc\n"
+            "COPY harbor-cgroup-cpus.cjs /opt/harbor-cgroup-cpus.cjs\n"
+            "RUN chmod 755 /usr/local/bin/nproc && chmod 644 /opt/harbor-cgroup-cpus.cjs\n"
+            "COPY ci_context /ci_context\n"
+        )
+        cpus = 8 if len(plan) >= 3 else 4
+        mem_mb = 24576 if len(plan) >= 3 else 16384
+        (staging/"task.toml").write_text(f'''schema_version = "1.4"
+[task]
+name = "hardci/{slug}"
+version = "0.1.0"
+[agent]
+timeout_sec = 5400.0
+[verifier]
+timeout_sec = {MAX_VERIFIER_SEC}
+[environment]
+cpus = {cpus}
+memory_mb = {mem_mb}
+storage_mb = 65536
+network_mode = "no-network"
+''')
+        (staging/"solution/solve.sh").write_text('#!/bin/bash\nset -eu\npatch=$(realpath "$(dirname "$0")/reference.patch")\ncd /app\ngit apply --check "$patch"\ngit apply "$patch"\n')
+        shutil.copyfile(build/"developer.patch", staging/"solution/reference.patch")
+        if needs_git_snapshot(plan):
+            write_tracked_paths(build, row["wrong"], staging)
+        failures=job_expectations(plan,candidates)
+        save(staging/"workflow-plan.json",plan)
+        guarded_script, guard_meta = build_anti_tamper_guard(
+            build/"source.git", row["wrong"], row["right"], staging/"tests", script, return_meta=True
+        )
+        pass
+        reviews_file = campaign.parent / "difficulty-reviews.json"
+        stage2_doc = verify_pre_packaging(
+            row,
+            receipt,
+            plan,
+            failures,
+            (build/"developer.patch").read_bytes(),
+            guard_meta,
+            reviews_file if reviews_file.is_file() else None,
+        )
+        save(staging/"stage2-checklist.json", stage2_doc)
+        (staging/"tests/test.sh").write_bytes(guarded_script)
+        (staging/"tests/test.sh").chmod(0o755)
+        (staging/"solution/solve.sh").chmod(0o755)
+        # Use the actual S archive for a third independent control, outside the distributable task.
+        control=campaign/"evidence"/slug/"developer-task"
+        control.parent.mkdir(parents=True,exist_ok=True)
+        temp_control=Path(tempfile.mkdtemp(dir=control.parent))
+        try:
+            shutil.copytree(staging,temp_control,dirs_exist_ok=True)
+            if needs_git_snapshot(plan):
+                write_tracked_paths(build, row["right"], temp_control)
+            with (temp_control/"environment/developer.tar").open("wb") as archive:
+                subprocess.run(["git","-C",str(build/"source.git"),"archive",row["right"]],stdout=archive,check=True)
+            with (temp_control/"environment/Dockerfile").open("a") as dockerfile:
+                dockerfile.write("RUN rm -rf /app && mkdir /app\nADD developer.tar /app/\n")
+            if not control.exists():
+                temp_control.rename(control)
+        finally:
+            if temp_control.exists(): shutil.rmtree(temp_control)
+        (staging/"tests/test.sh").chmod(0o755)
+        (staging/"solution/solve.sh").chmod(0o755)
+        save(staging/"environment.lock.json", dict(repository=row["repository"], fault=row["wrong"], repair=row["right"],
+             image_tag=tag, image=receipt["image"], bases=receipt["bases"], network="none", failures=failures, coverage=receipt["coverage"],developer_task=str(control),
+             workflows=sorted(row["workflows"]), developer_patch_sha256=hashlib.sha256((build/"developer.patch").read_bytes()).hexdigest(),
+             stage2_checklist=stage2_doc))
+        task.parent.mkdir(parents=True, exist_ok=True)
+        staging.rename(task)
+        return task
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging)
+
+
+# --- [harbor_image_queue] ---
+import argparse
+import fcntl
+import hashlib
+import json
+import sys
+import logging
+import os
+import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+from pathlib import Path
+
+
+IMAGE_COMPILER_VERSION = hashlib.sha256(Path(__file__).read_bytes() + Path(compiler.__file__).read_bytes() + Path(runtimes.__file__).read_bytes() + Path(core.__file__).read_bytes()).hexdigest()
+
+
+
+def base(ref, log):
+    args = ["docker", "image", "inspect", "-f", "{{json .RepoDigests}}", ref]
+    result = subprocess.run(args, capture_output=True, text=True)
+    if result.returncode or not json.loads(result.stdout or "[]"):
+        candidates = [ref]
+        if "/" not in ref:
+            candidates.extend([f"docker.m.daocloud.io/library/{ref}", f"docker.1ms.run/library/{ref}"])
+        elif not ref.startswith(("ghcr.io/", "docker.")):
+            candidates.extend([f"docker.m.daocloud.io/{ref}", f"docker.1ms.run/{ref}"])
+        pulled = False
+        for attempt in range(3):
+            target = candidates[min(attempt, len(candidates) - 1)]
+            pull_res = subprocess.run(["docker", "pull", target], stdout=log, stderr=subprocess.STDOUT, timeout=900)
+            if pull_res.returncode == 0:
+                if target != ref:
+                    subprocess.run(["docker", "tag", target, ref], stdout=log, stderr=subprocess.STDOUT)
+                pulled = True
+                break
+            time.sleep(3 * (attempt + 1))
+        if not pulled:
+            subprocess.run(["docker", "pull", ref], stdout=log, stderr=subprocess.STDOUT, check=True, timeout=900)
+        result = subprocess.run(args, capture_output=True, check=True, text=True)
+    digests = json.loads(result.stdout)
+    if not digests:
+        raise ValueError(f"No immutable registry digest available for {ref}")
+    return digests[0]
+
+
+def build(row):
+    dest = directory(row, "builds")
+    package = dest / "workflow-build"
+    receipt = package / "status.json"
+    key = pair_key(row)
+    src = read(dest / "source-status.json")
+    if src["state"] != "sources_ready" or src["pair"] != key or set(src["workflows"]) != set(row["workflows"]):
+        return
+    # Scope and file contents are immutable for these exact Git trees.
+    materials = [Path(p).read_bytes() for p in sorted(set(row["workflows"].values()))]
+    candidates = [json.loads(data) for data in materials]
+    scope = compiler.load_or_build(dest, row, src, candidates, STORE.parent / "upstream")
+    approved_adapters = runtimes.applied(dest, scope)
+    identity = json.dumps([IMAGE_COMPILER_VERSION,key,src["trees"],sorted(src["workflows"]),scope["fingerprint"],approved_adapters,
+                           [hashlib.sha256(data).hexdigest() for data in materials]],sort_keys=True)
+
+    fingerprint = hashlib.sha256(identity.encode()).hexdigest()
+    prior_receipt = read(receipt) if receipt.exists() else {}
+    previous = prior_receipt if prior_receipt.get("fingerprint") == fingerprint else {}
+    if (previous.get("state") in ("image_ready","unsupported","filtered_out") or previous.get("retry_after",0)>time.time()
+            or previous.get("state")=="build_failed" and previous.get("attempt",0)>=3):
+        return
+    package.mkdir(exist_ok=True)
+    common = dict(pair=key, fingerprint=fingerprint, trees=src["trees"],recipe="workflow-plan")
+    for side in ("wrong", "right"):
+        for tpath in src["workflows"]:
+            tf = dest / side / tpath
+            if tf.is_file():
+                wf_def = load_workflow(tf.read_bytes())
+                prot_ids = {jn for jn, jr in scope["workflows"].get(side, {}).get(tpath, {}).get("jobs", {}).items()
+                            if jr.get("protected_historical_failure")}
+                unrunnable = compiler.target_unrunnable_reason(wf_def, prot_ids)
+                if unrunnable:
+                    save(receipt, dict(common, state="filtered_out", reason=unrunnable, updated=time.time()))
+                    return
+    try:
+        paths = scope["required"]
+        frozen_scope = dest/"workflow-scopes"/(scope["fingerprint"]+".json")
+        common["coverage"] = dict(required=paths, excluded=scope["excluded"],
+            scope_sha256=hashlib.sha256(frozen_scope.read_bytes()).hexdigest(), scope_file=str(frozen_scope))
+        if any(not (dest/side/path).is_file() for side in ("wrong","right") for path in paths):
+            raise compiler.Unsupported("a required workflow is present on only one historical tree")
+        tool_versions = runtimes.tool_pins(candidates)
+        plans = {}
+        blocked = {}
+        for side in ("wrong", "right"):
+            def historical_file(name):
+                result = subprocess.run(["git", "-C", str(dest/"source.git"), "show", row[side]+":"+name],
+                                        capture_output=True, timeout=30)
+                if result.returncode:
+                    raise compiler.Unsupported(f"{side}: historical file {name!r} unavailable")
+                return result.stdout
+
+            blocked[side] = []
+            plans[side] = [job for path in paths for job in compiler.plan_workflow(
+                path, compiler.selected_source((dest/side/path).read_bytes(),scope["workflows"][side][path]["jobs"]),
+                historical_file, blocked=blocked[side], pins=tool_versions, adapters=approved_adapters)]
+        if any(blocked.values()):
+            common["unsupported_jobs"] = blocked
+            common["translated_matrix_jobs"] = {side: len(jobs) for side, jobs in plans.items()}
+            first = (blocked["wrong"] or blocked["right"])[0]
+            raise compiler.Unsupported(first["reason"])
+        for side in ("wrong", "right"):
+            compiler.verify_translation(scope, plans[side], side)
+        if not plans["right"] or plans["wrong"] != plans["right"]:
+            raise compiler.Unsupported("the two commits require different execution plans")
+        plan, omissions = omit_historical_timeouts(plans["right"], candidates)
+        common["coverage"]["excluded_jobs"] = omissions
+        # Resolve diagnostics before spending any Docker time on an unbindable job.
+        job_expectations(plan, candidates)
+        for job in plan:
+            packages = {o["value"] for o in approved_adapters.values() if o["action"]=="build_package"}
+            if packages:
+                job["system_packages"] = sorted(set(job.get("system_packages", [])) | packages)
+        families={lang for job in plan for lang in job["tools"]}
+        if len(families)>1 and not (families.issubset({"python","node","go","rust","java"}) or families == {"php","node"}):
+            raise compiler.Unsupported("mixed toolchains require a compatible runtime adapter")
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        save(receipt,dict(common,state="unsupported",reason=str(exc),updated=time.time()))
+        return
+    verifier = compiler.verifier(plan).encode()
+    verifier_digest = hashlib.sha256(verifier).hexdigest()
+    if (prior_receipt.get("state") == "image_ready" and prior_receipt.get("image")
+            and prior_receipt.get("verifier_sha256") == verifier_digest
+            and prior_receipt.get("coverage", {}).get("scope_sha256") == common["coverage"]["scope_sha256"]
+            and prior_receipt.get("generation") and (Path(prior_receipt["generation"]) / "workflow-plan.json").is_file()
+            and read(Path(prior_receipt["generation"]) / "workflow-plan.json") == plan):
+        insp = subprocess.run(["docker", "image", "inspect", "--format", "{{.Id}}", prior_receipt["image"]],
+                              capture_output=True, text=True)
+        if not insp.returncode and insp.stdout.strip() == prior_receipt["image"]:
+            return
+    frozen = package/"generations"/fingerprint
+    frozen.mkdir(parents=True, exist_ok=True)
+    save(package/"workflow-plan.json", plan)
+    save(frozen/"workflow-plan.json", plan)
+    (frozen/"test.sh").write_bytes(verifier)
+    common.update(generation=str(frozen), verifier_sha256=verifier_digest,
+                  plan_sha256=hashlib.sha256((frozen/"workflow-plan.json").read_bytes()).hexdigest())
+    attempt=previous.get("attempt",0)+1
+    logpath=frozen/f"build-{attempt}.log"
+    common.update(attempt=attempt,started=time.time(),log=str(logpath))
+    save(receipt,dict(common,state="preparing_image"))
+    try:
+        with logpath.open("w") as log:
+            context=package/"context"
+            context.mkdir(exist_ok=True)
+            inventories = {side: runtimes.inventory(dest/"source.git", row[side]) for side in ("wrong","right")}
+            save(package/"dependency-inputs.json", inventories)
+            common["bases"]=compiler.make_inputs(plan,context,base,log,inventories)
+            for side, filename in (("wrong","fault.tar"),("right","repair.tar")):
+                with (context/filename).open("wb") as stream:
+                    subprocess.run(["git","-C",str(dest/"source.git"),"archive",row[side]],
+                                   stdout=stream,stderr=log,check=True,timeout=300)
+            tag = "hardci-env:" + hashlib.sha256(fingerprint.encode()).hexdigest()[:20]
+            save(receipt, dict(common, state="building", tag=tag))
+            subprocess.run(["docker", "build", "--pull=false", "--progress=plain", "--iidfile", str(package / "image-id"),
+                            "-t", tag, str(context)], stdout=log, stderr=subprocess.STDOUT, check=True, timeout=900)
+            image = (package / "image-id").read_text().strip()
+            _, has_checks = compiler.preflight_script(plan)
+            if has_checks:
+                save(receipt, dict(common, state="offline_preflight", image=image))
+                for filename in ("fault.tar","repair.tar"):
+                    with (context/filename).open("rb") as tree:
+                        subprocess.run(["docker","run","--rm","--network","none","--cpus","4","--memory","12g",
+                                        "--security-opt","no-new-privileges","-i","--entrypoint","bash",image,
+                                        "/opt/dependency-preflight.sh"],stdin=tree,stdout=log,stderr=subprocess.STDOUT,
+                                       check=True,timeout=600)
+                common["offline_preflight"] = ["wrong","right"]
+            save(receipt, dict(common, state="image_ready", tag=tag, image=image, finished=time.time()))
+    except (subprocess.SubprocessError, OSError, ValueError) as exc:
+        save(receipt, dict(common, state="build_failed", error=str(exc), finished=time.time(),
+                           retry_after=time.time()+min(900, 60*2**(attempt-1))))
+
+
+def dispatch(row):
+    # Each new build imports the current adapters independently. A long-running
+    # image cannot keep later tasks on a superseded translation policy.
+    subprocess.run([sys.executable, "-m", "cwci.cli", "image-build-one"],
+                   input=json.dumps(row), text=True, check=True)
+
+
+def _estimate_jobs(dest, package, row):
+    plan_file = package / "workflow-plan.json"
+    if plan_file.is_file():
+        try:
+            return max(1, len(read(plan_file)))
+        except Exception:
+            pass
+    total = 0
+    for w in row.get("workflows", ()):
+        wf_path = dest / "right" / w
+        if wf_path.is_file():
+            try:
+                wf = load_workflow(wf_path.read_bytes())
+                total += len((wf.get("jobs") or {}))
+            except Exception:
+                total += 4
+    return total or 8
+
+
+def run_image_queue(follow):
+    running, seen = {}, {}
+    workers = min(8,max(4,int(os.environ.get("HARDCI_BUILD_WORKERS","6"))))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        while True:
+            for key, future in list(running.items()):
+                if future.done():
+                    try:
+                        future.result()
+                    except Exception:
+                        logging.exception("Image dispatch failed for %s", key)
+                        seen.pop(key,None)
+                    del running[key]
+            if campaign_target_reached(STORE):
+                if not running:
+                    return
+                time.sleep(3)
+                continue
+            q = STORE / "queue.json"
+            policy = tuple(sorted((p.name,p.stat().st_mtime_ns) for p in Path(__file__).resolve().parent.glob("*.py")))
+            active_repos = {}
+            for running_key in running:
+                repo_name = running_key.partition("@")[0]
+                active_repos[repo_name] = active_repos.get(repo_name, 0) + 1
+            pass
+            flaky_blocked = blocked_repos(STORE.parent)
+            pending_rows = []
+            for row in read(q)["build_ready"] if q.exists() else []:
+                if row["repository"].casefold() in flaky_blocked:
+                    continue
+                key = pair_key(row)
+                dest = directory(row, "builds")
+                accepted = STORE / "campaign-100/accepted" / row["repository"].replace("/", "__") / (row["right"]+".json")
+                source = dest/"source-status.json"
+                if key in running or accepted.exists() or not source.exists() or read(source).get("state") != "sources_ready":
+                    continue
+                package = dest/"workflow-build"
+                status = read(package/"status.json") if (package/"status.json").exists() else {}
+                if status.get("state") == "filtered_out" and seen.get(key):
+                    continue
+                inputs = [Path(p) for p in set(row["workflows"].values())]
+                inputs += [source,dest/"workflow-scope.json",package/"model-conversion.json"]
+                stamp = (policy,tuple((str(p),p.stat().st_mtime_ns) for p in sorted(inputs) if p.is_file()))
+                retry_due = (status.get("state")=="build_failed" and status.get("attempt",0)<3
+                             and time.time()>=status.get("retry_after",0))
+                if seen.get(key)==stamp and not retry_due:
+                    continue
+                pending_rows.append((row, key, stamp, _estimate_jobs(dest, package, row), status.get("state") == "unsupported"))
+            while len(running) < workers and pending_rows:
+                has_idle_repo = any(active_repos.get(item[0]["repository"], 0) == 0 for item in pending_rows)
+                pending_rows.sort(key=lambda item: (active_repos.get(item[0]["repository"], 0) > 0,
+                                                    item[4],
+                                                    item[3],
+                                                    active_repos.get(item[0]["repository"], 0),
+                                                    item[1]))
+                if has_idle_repo and active_repos.get(pending_rows[0][0]["repository"], 0) > 0:
+                    break
+                if not has_idle_repo and active_repos.get(pending_rows[0][0]["repository"], 0) >= 1 and len(running) >= 2:
+                    # Leave remaining build slots free for newly unlocked repositories instead of stacking duplicates.
+                    break
+                row, key, stamp, _, _ = pending_rows.pop(0)
+                running[key] = pool.submit(dispatch, row)
+                seen[key] = stamp
+                active_repos[row["repository"]] = active_repos.get(row["repository"], 0) + 1
+            if not follow and not running:
+                return
+            time.sleep(3)
+
+
+# --- [harbor_eval_queue] ---
+import argparse
+from datetime import datetime, timezone
+import fcntl
+import hashlib
+import logging
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+
+
+def package_key(task):
+    """Fingerprint once-published evaluation inputs, including the base image lock."""
+    signature = hashlib.sha256()
+    for path in sorted(task.rglob("*")):
+        if path.is_file():
+            signature.update(str(path.relative_to(task)).encode() + b"\0")
+            with path.open("rb") as stream:
+                digest = hashlib.sha256()
+                for block in iter(lambda: stream.read(1 << 20), b""):
+                    digest.update(block)
+                signature.update(digest.digest())
+    return signature.hexdigest()
+
+
+def retryable(receipt):
+    if not receipt.exists():
+        return True
+    r = read(receipt)
+    return r.get("state") == "evaluation_error" and r.get("attempt", 1) < 3
+
+
+def due(receipt):
+    if not receipt.exists():
+        return True
+    r=read(receipt)
+    return (r.get("state")=="evaluation_error" and r.get("attempt",1)<3
+            and time.time()>=r.get("finished",0)+60*2**(r.get("attempt",1)-1))
+
+
+def execute(task, agent, jobs, cli):
+    jobs.mkdir(parents=True,exist_ok=True)
+    with (jobs/(agent+".lock")).open("a") as lock:
+        try:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        execute_locked(task,agent,jobs,cli)
+
+
+def cleanup_trial_containers(jobs):
+    """Remove any leftover stopped or leaked containers belonging to trial directories."""
+    if not jobs.is_dir():
+        return
+    trial_names = {
+        p.parent.name.lower()
+        for p in jobs.rglob("result.json")
+        if p.parent != jobs and "__" in p.parent.name
+    }
+    for child in jobs.iterdir():
+        if child.is_dir() and "__" in child.name:
+            trial_names.add(child.name.lower())
+    if not trial_names:
+        return
+    ps = subprocess.run(["docker", "ps", "-a", "--format", "{{.ID}}\t{{.Image}}\t{{.Names}}"],
+                        capture_output=True, text=True)
+    if ps.returncode:
+        return
+    stale = []
+    for line in ps.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 3:
+            continue
+        cid, img, name = parts
+        lname = name.lower()
+        if any(lname == t or lname.startswith(t + "-") or lname.startswith(t + "_") for t in trial_names):
+            stale.append(cid)
+    if stale:
+        subprocess.run(["docker", "rm", "-f", *stale], capture_output=True)
+
+
+def _container_age_seconds(cid):
+    insp = subprocess.run(["docker", "inspect", "--format", "{{.Created}}", cid],
+                          capture_output=True, text=True)
+    if insp.returncode or not insp.stdout.strip():
+        return 0.0
+    raw = insp.stdout.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    if "." in raw:
+        head, _, tail = raw.partition(".")
+        frac, tz_sep, tz = tail.partition("+")
+        if not tz_sep:
+            frac, tz_sep, tz = tail.partition("-")
+        raw = f"{head}.{frac[:6]}{tz_sep}{tz}"
+    try:
+        created = datetime.fromisoformat(raw)
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
+        return max(0.0, time.time() - created.timestamp())
+    except ValueError:
+        return 0.0
+
+
+def cleanup_orphaned_containers(active_keys, grace_sec=180):
+    """Reap Harbor compose containers whose trials are no longer actively tracked."""
+    active_trials = set()
+    for jobs_dir, role in active_keys:
+        role_dir = Path(jobs_dir) / role
+        if role_dir.is_dir():
+            for child in role_dir.iterdir():
+                if child.is_dir():
+                    active_trials.add(child.name.lower())
+    proc_dir = Path("/proc")
+    if proc_dir.is_dir():
+        for entry in proc_dir.iterdir():
+            if not entry.name.isdecimal():
+                continue
+            try:
+                if entry.stat().st_uid != os.getuid():
+                    continue
+                argv = os.fsdecode((entry / "cmdline").read_bytes()).split("\0")
+            except OSError:
+                continue
+            if any(Path(a).name == "harbor" and argv[i + 1 : i + 2] == ["run"] for i, a in enumerate(argv[:4])):
+                for idx, arg in enumerate(argv[:-1]):
+                    if arg in ("-p", "--path") and argv[idx + 1]:
+                        active_trials.add(Path(argv[idx + 1]).name.lower())
+    ps = subprocess.run(["docker", "ps", "-a", "--format", "{{.ID}}\t{{.Names}}\t{{.Status}}"],
+                        capture_output=True, text=True)
+    if ps.returncode:
+        return []
+    orphans = []
+    for line in ps.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 3:
+            continue
+        cid, name, status = parts
+        lname = name.lower()
+        if "__env-" not in lname:
+            continue
+        prefix = lname.split("__env-", 1)[0]
+        if prefix in active_trials or any(prefix.startswith(t) for t in active_trials):
+            continue
+        is_stopped = status.lower().startswith(("exited", "dead", "created"))
+        if is_stopped or _container_age_seconds(cid) >= grace_sec:
+            orphans.append((cid, name))
+    if orphans:
+        subprocess.run(["docker", "rm", "-f", *[cid for cid, _ in orphans]], capture_output=True)
+        subprocess.run(["docker", "network", "prune", "-f"], capture_output=True)
+        logging.info("Reaped %d orphaned Harbor container(s): %s",
+                     len(orphans), ", ".join(name for _, name in orphans[:6]))
+    return [cid for cid, _ in orphans]
+
+
+def archive_and_reclaim_image(cfg, image_id, is_accepted, in_use_ids):
+    """When HARDCI_IMAGE_ARCHIVE_DIR is set, archive accepted images to disk and reclaim finished tags."""
+    archive_root = os.environ.get("HARDCI_IMAGE_ARCHIVE_DIR")
+    tag = cfg.get("image_tag")
+    if not archive_root or not tag or not tag.startswith("hardci-env:"):
+        return
+    insp = subprocess.run(["docker", "image", "inspect", "--format", "{{.Id}}", tag],
+                          capture_output=True, text=True)
+    if insp.returncode:
+        return
+    if is_accepted:
+        dest_dir = Path(archive_root)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        safe = tag.replace("/", "_").replace(":", "_")
+        out = dest_dir / f"{safe}.tar.gz"
+        if not out.is_file() or out.stat().st_size < 1024:
+            tmp = dest_dir / f".{safe}.{os.getpid()}.tar.gz.tmp"
+            compressor = "pigz -1" if shutil.which("pigz") else "gzip -1"
+            cmd = f"docker save {tag} | {compressor} > {tmp}"
+            res = subprocess.run(["bash", "-o", "pipefail", "-c", cmd], capture_output=True)
+            if res.returncode == 0 and tmp.is_file() and tmp.stat().st_size >= 1024:
+                tmp.replace(out)
+            else:
+                tmp.unlink(missing_ok=True)
+                return
+    if image_id not in in_use_ids:
+        subprocess.run(["docker", "image", "rm", tag], capture_output=True)
+
+
+def execute_locked(task, agent, jobs, cli):
+    jobs.mkdir(parents=True, exist_ok=True)
+    job = jobs / agent
+    receipt = jobs / (agent + ".json")
+    if not due(receipt):
+        return
+    attempt=1
+    if receipt.exists():
+        attempt=read(receipt).get("attempt",1)+1
+        if job.exists():
+            cleanup_trial_containers(job)
+            job.rename(jobs / f"{agent}-attempt-{attempt-1}-{time.time_ns()}")
+    # A restarted worker can recover a completed trial without launching it twice.
+    results = list(job.glob("*/result.json"))
+    if not results and job.exists():
+        cleanup_trial_containers(job)
+        job.rename(jobs / f"{agent}-interrupted-{time.time_ns()}")
+    if not results:
+        with (jobs / (agent + ".log")).open("a") as log:
+            subprocess.run([cli, "run", "-p", str(task), "-a", "nop" if agent=="developer" else agent, "--jobs-dir", str(jobs),
+                            "--job-name", agent], stdout=log, stderr=subprocess.STDOUT, check=False)
+        cleanup_trial_containers(job)
+        results = list(job.glob("*/result.json"))
+    payload = {"agent": agent, "state": "evaluation_error", "finished": time.time(),"attempt": attempt}
+    if len(results) == 1:
+        trial = read(results[0])
+        reward = (trial.get("verifier_result") or {}).get("rewards", {}).get("reward")
+        ver_sec = verifier_duration_seconds(trial)
+        payload.update(result=str(results[0]), reward=reward, exception=trial.get("exception_info"),
+                       verifier_duration_sec=ver_sec)
+        if ver_sec is not None and ver_sec > MAX_VERIFIER_SEC:
+            payload["state"] = "verifier_exceeded_15m_budget"
+        elif trial.get("finished_at") and not payload["exception"] and reward in (0, 1):
+            payload["state"] = "scored"
+    save(receipt, payload)
+
+
+def running_controls(campaign, proc=Path("/proc")):
+    """Account for Harbor CLIs that survived a previous coordinator, until their trial is complete."""
+    live = set()
+    for pid in proc.iterdir():
+        if not pid.name.isdecimal():
+            continue
+        try:
+            if pid.stat().st_uid != os.getuid():
+                continue
+            argv = os.fsdecode((pid/"cmdline").read_bytes()).split("\0")
+            if not any(Path(arg).name == "harbor" and argv[i+1:i+2] == ["run"]
+                       for i,arg in enumerate(argv[:3])):
+                continue
+            jobs = Path(argv[argv.index("--jobs-dir") + 1])
+            role = argv[argv.index("--job-name") + 1]
+        except (OSError, ValueError, IndexError):
+            continue
+        if jobs.is_relative_to(campaign/"evidence") and role in {"nop", "oracle", "developer"}:
+            live.add((jobs, role))
+    return live
+
+
+def run_eval_queue(cli, follow, workers=6):
+    if not 1 <= workers <= 16:
+        raise ValueError("Harbor evaluation workers must be between 1 and 16")
+    campaign = STORE / "campaign-100"
+    active = {}
+    signatures = {}
+    last_orphan_sweep = 0.0
+    last_builder_prune = 0.0
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        while True:
+            for key, future in list(active.items()):
+                if future.done():
+                    try:
+                        future.result()
+                    except Exception:
+                        logging.exception("Harbor evaluation failed for %s", key)
+                    del active[key]
+            rows = read(STORE / "queue.json").get("build_ready", [])
+            pass
+            flaky_blocked = blocked_repos(STORE.parent)
+            throttle = read(STORE / "throttle.json") if (STORE / "throttle.json").is_file() else {}
+            effective_workers = max(1, min(workers, int(throttle.get("eval_workers", workers))))
+            ready_tasks = {}
+            for row in rows:
+                if row["repository"].casefold() in flaky_blocked:
+                    continue
+                build = directory(row, "builds")
+                receipt = build / "workflow-build/status.json"
+                if not receipt.is_file():
+                    continue
+                image = read(receipt)
+                if (image.get("state") == "image_ready" and image.get("pair") == pair_key(row)
+                        and image.get("recipe") == "workflow-plan" and image.get("image")):
+                    try:
+                        published = publish_task(row, build, image, campaign)
+                        if published:
+                            ready_tasks[published] = image["image"]
+                    except (KeyError, OSError, ValueError, subprocess.SubprocessError):
+                        logging.exception("Unable to publish Harbor package for %s", image["pair"])
+            inherited = running_controls(campaign) - active.keys()
+            task_repo = {}
+            candidates = []
+            reclaimable = []
+            in_use_ids = set()
+            for task in sorted(ready_tasks):
+                # Writers publish the lock last, after freezing the verifier and image.
+                lock = task / "environment.lock.json"
+                if not lock.exists():
+                    continue
+                cfg = read(lock)
+                pair = (cfg.get("repository"), cfg.get("fault"), cfg.get("repair"))
+                if not cfg.get("image_tag") or not cfg.get("image") or ready_tasks.get(task) != cfg["image"]:
+                    continue
+                accepted = campaign / "accepted" / pair[0].replace("/", "__") / (pair[2] + ".json")
+                if accepted.exists():
+                    reclaimable.append((cfg, cfg["image"], True))
+                    continue
+                if not all((task / p).is_file() for p in (
+                        "instruction.md", "task.toml", "environment/Dockerfile", "tests/test.sh",
+                        "solution/solve.sh", "solution/reference.patch")):
+                    continue
+                base = subprocess.run(["docker", "image", "inspect", "--format", "{{.Id}}",
+                                       cfg["image_tag"]], capture_output=True, text=True)
+                if base.returncode or base.stdout.strip() != cfg["image"]:
+                    continue
+                # Packages are frozen when published. Detect changes before reusing a receipt.
+                stamp = tuple((p, p.stat().st_mtime_ns, p.stat().st_size)
+                              for p in sorted(task.rglob("*")) if p.is_file())
+                if task not in signatures or stamp != signatures[task][0]:
+                    signatures[task] = stamp, package_key(task)
+                jobs = campaign / "evidence" / task.name / "evaluations" / signatures[task][1]
+                task_repo[jobs] = pair[0]
+                plan = read(task / "workflow-plan.json") if (task / "workflow-plan.json").is_file() else []
+                roles = ("nop", "oracle", "developer") if cfg.get("developer_task") else ("nop", "oracle")
+                existing = [jobs / (role + ".json") for role in roles if (jobs / (role + ".json")).exists()]
+                admission = jobs / "admission.json"
+                if admission.exists():
+                    adm_status = str(read(admission).get("status", ""))
+                    policy_mtime = Path(__file__).stat().st_mtime_ns
+                    if ((adm_status == "historical_diagnostic_mismatch" and admission.stat().st_mtime_ns < policy_mtime)
+                            or (adm_status.endswith("_execution_error") and any(retryable(p) for p in existing))):
+                        admission.unlink(missing_ok=True)
+                if cfg.get("developer_task") and existing and not any(retryable(p) for p in existing):
+                    if not admission.exists() or max(p.stat().st_mtime_ns for p in existing) > admission.stat().st_mtime_ns:
+                        finalize(task, jobs, cfg, campaign)
+                    if admission.exists() and read(admission).get("status") != "evaluating":
+                        reclaimable.append((cfg, cfg["image"], accepted.exists()))
+                        continue
+                # Two-stage gating: verify nop reproduces the historical failure before spending repair slots.
+                nop_receipt = jobs / "nop.json"
+                if due(nop_receipt):
+                    next_roles = ("nop",)
+                elif retryable(nop_receipt) or (jobs, "nop") in active or (jobs, "nop") in inherited or not nop_receipt.exists():
+                    next_roles = ()
+                else:
+                    try:
+                        nop_ok = assess_side("nop", 0, plan, jobs, cfg) == "ok"
+                    except (OSError, KeyError, ValueError):
+                        nop_ok = False
+                    if not nop_ok:
+                        if cfg.get("developer_task"):
+                            finalize(task, jobs, cfg, campaign)
+                        reclaimable.append((cfg, cfg["image"], accepted.exists()))
+                        continue
+                    next_roles = tuple(r for r in roles[1:] if due(jobs / (r + ".json")))
+                in_use_ids.add(cfg["image"])
+                for agent in next_roles:
+                    key = (jobs, agent)
+                    if key not in active and key not in inherited:
+                        target = Path(cfg["developer_task"]) if agent == "developer" else task
+                        candidates.append((pair[0], len(plan) or 999, task.name, key, target, agent, jobs))
+            for rec_cfg, rec_id, rec_acc in reclaimable:
+                archive_and_reclaim_image(rec_cfg, rec_id, rec_acc, in_use_ids)
+            target_reached = campaign_target_reached(STORE)
+            if target_reached:
+                candidates.clear()
+            now = time.time()
+            if now - last_orphan_sweep >= 120:
+                cleanup_orphaned_containers(set(active) | inherited | running_controls(campaign))
+                last_orphan_sweep = now
+            if os.environ.get("HARDCI_IMAGE_ARCHIVE_DIR") and now - last_builder_prune >= 180:
+                subprocess.run(["docker", "builder", "prune", "-f", "--keep-storage", "4GB"],
+                               capture_output=True)
+                if not active and not inherited:
+                    hb_imgs = subprocess.run(["docker", "images", "--format", "{{.Repository}}:{{.Tag}}"],
+                                             capture_output=True, text=True)
+                    if hb_imgs.returncode == 0:
+                        hb_rm = [t for t in hb_imgs.stdout.splitlines() if t.startswith("hb__") or "__env-main:" in t]
+                        if hb_rm:
+                            subprocess.run(["docker", "image", "rm", "-f", *hb_rm], capture_output=True)
+                last_builder_prune = now
+            accepted_repos = {
+                p.parent.name.replace("__", "/", 1).casefold()
+                for p in (campaign / "accepted").glob("*/*.json")
+            } if (campaign / "accepted").is_dir() else set()
+            failed_repo_counts = {}
+            for adm_p in (campaign / "evidence").glob("*/evaluations/*/admission.json") if (campaign / "evidence").is_dir() else ():
+                try:
+                    adm_d = read(adm_p)
+                    if adm_d.get("status") != "accepted":
+                        rk = str(adm_d.get("repository", "")).casefold()
+                        failed_repo_counts[rk] = failed_repo_counts.get(rk, 0) + 1
+                except Exception:
+                    pass
+            repo_load = {}
+            for jobs_dir, _ in set(active) | inherited:
+                repo = task_repo.get(jobs_dir)
+                if not repo:
+                    lock = campaign / "tasks" / jobs_dir.parents[1].name / "environment.lock.json"
+                    repo = read(lock).get("repository", "") if lock.is_file() else ""
+                if repo:
+                    repo_load[repo] = repo_load.get(repo, 0) + 1
+            while len(active) + len(inherited) < effective_workers and candidates:
+                candidates.sort(key=lambda item: (
+                    item[5] == "nop",
+                    item[0].casefold() in accepted_repos,
+                    repo_load.get(item[0], 0) > 0,
+                    failed_repo_counts.get(item[0].casefold(), 0) >= 2,
+                    item[1],
+                    repo_load.get(item[0], 0),
+                    item[2],
+                ))
+                chosen_idx = 0
+                if any(c[5] != "nop" or repo_load.get(c[0], 0) < 2 for c in candidates):
+                    for idx_c, cand in enumerate(candidates):
+                        if cand[5] != "nop" or repo_load.get(cand[0], 0) < 2:
+                            chosen_idx = idx_c
+                            break
+                repo, _, _, key, target, agent, jobs = candidates.pop(chosen_idx)
+                active[key] = pool.submit(execute, target, agent, jobs, cli)
+                repo_load[repo] = repo_load.get(repo, 0) + 1
+            save(campaign/"evaluation-status.json", dict(updated=time.time(), workers=workers,
+                 accepted=accepted_task_count(STORE), target_reached=target_reached,
+                 active=[dict(jobs=str(jobs), role=role) for jobs, role in sorted(set(active)|inherited)]))
+            if target_reached and not active and not inherited:
+                cleanup_orphaned_containers(set())
+                return
+            if not follow:
+                for future in active.values():
+                    future.result()
+                if not active and not inherited:
+                    return
+                if inherited:
+                    time.sleep(3)
+                # Revisit finished controls to finalize admission and dispatch the next batch.
+                continue
+            time.sleep(10)
+

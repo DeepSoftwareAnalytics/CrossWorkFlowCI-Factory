@@ -25,43 +25,35 @@ This repository includes:
 
 ```text
 CrossWorkFlowCI-Factory/
-├── README.md                        # Framework overview, quickstart & benchmark summary
+├── pyproject.toml                   # Package metadata & unified `cwci` CLI entrypoint
 ├── requirements.txt                 # Minimal Python dependencies (PyYAML, Jinja2)
-├── run.sh                           # Unified multi-worker Harbor pipeline supervisor
+├── run.sh                           # Multi-worker Harbor pipeline supervisor
+├── README.md                        # Overview, architecture & quickstart
+├── cwci/                            # Unified Python package (consolidated from 40 modules)
+│   ├── cli.py                       # Unified CLI (`cwci <subcommand>` / `python3 -m cwci`)
+│   ├── core.py                      # State, GitHub API, patch/range checks & failure signatures
+│   ├── miner.py                     # Real Tier-1 GitHub Actions multi-workflow scanner & indexer
+│   ├── auditor.py                   # 12-category router, citations & agy+Carbon causal reviewer
+│   ├── runtimes.py                  # Multiarch Linux, PHP, WASM/musl ecosystems & 7-DB/broker services
+│   ├── compiler.py                  # Multi-workflow scope analyzer, planner & Dockerfile synthesizer
+│   ├── packager.py                  # Zero-spoiler Harbor 1.4 packager, 3-control gate & queues
+│   ├── backport.py                  # Optional Tier-2 6-gate PR backport & bump-shock constructor
+│   └── gc.py                        # Adaptive container, git-fetch & BuildKit cache GC daemon
 ├── configs/
-│   └── policy.json                  # Intake policy (Path-A strictness & >=20 effective lines)
+│   └── policy.json                  # Intake policy (>=3 files, >=45 effective lines, >=300 stars)
 ├── scripts/
 │   ├── start_harbor_pipeline.sh     # End-to-end collection & synthesis daemon launcher
-│   ├── start_backport_only.sh       # Dedicated Tier-2 6-gate PR backport worker launcher
-│   ├── start_image_only.sh          # Dedicated offline Docker image compiler launcher
-│   ├── start_eval_only.sh           # Dedicated 3-control Harbor evaluation worker launcher
-│   ├── start_scan_sem.sh            # Dedicated multi-hop causal semantic review launcher
 │   ├── start_resource_gc.sh         # Low-CPU/IO container & BuildKit garbage collector daemon
-│   ├── build_harbor_images.py       # Rebuilds `hardci-env:<hash>` base images from task recipes
+│   ├── build_harbor_images.sh       # Rebuilds `hardci-env:<hash>` base images from task recipes
 │   └── verify_harbor_tasks.sh       # Runs mandatory Harbor `nop=0` & `oracle=1` verification
-├── Core Pipeline Modules (*.py)
-│   ├── scan_workflow_runs.py        # GitHub Actions history scanner with core quota guard
-│   ├── index_history.py             # Path-A / Streak / Cross-workflow seesaw pair indexer
-│   ├── harvest.py                   # Log diagnostic extractor & flake/triviality filter
-│   ├── pr_backport_harvester.py     # Tier-2 6-gate PR test-backport & bump-shock constructor
-│   ├── harbor_intake.py             # Queue router & `HARDCI_TARGET_ACCEPTED` auto-stop guard
-│   ├── harbor_semantic_queue.py     # Citation-verified multi-hop causal difficulty reviewer
-│   ├── workflow_scope.py            # Multi-workflow & transitive sibling-job scope compiler
-│   ├── workflow_plan.py             # GitHub Actions matrix/step-to-offline-Linux planner
-│   ├── workflow_environment.py      # `@sha256:` pinned multi-toolchain Dockerfile synthesizer
-│   ├── harbor_image_queue.py        # Bounded Docker image builder & offline preflight runner
-│   ├── harbor_matrix_images.py      # Zero-spoiler Harbor 1.4 packager & protected-zone builder
-│   ├── harbor_admission.py          # 3-control (`nop`/`oracle`/`developer`) diagnostic gate
-│   ├── harbor_eval_queue.py         # Parallel Harbor trial scheduler & image archiver
-│   └── harbor_resource_gc.py        # Adaptive container, temp-dir & BuildKit cache GC daemon
 ├── templates/harbor/                # Jinja2 zero-spoiler Harbor instruction templates
-├── tests/                           # 97 unit tests covering gates, compilers, queues & GC
+├── tests/                           # 6 domain test suites (99 unit tests)
 ├── harbor_tasks/                    # 55 QA-verified pure-Linux offline Harbor 1.4 tasks
 ├── docs/
-│   ├── MINING_CRITERIA.md           # Dual-tier acquisition & 6 anti-invalid-task gates
+│   ├── MINING_CRITERIA.md           # Acquisition rules, 12 hard categories & anti-flake gates
 │   ├── HARBOR_PACKAGING_AND_EVAL.md # Multi-workflow compiler, anti-cheat & 3-control spec
 │   └── BENCHMARK_CATALOG.md         # Full catalog of all 55 accepted Harbor tasks
-└── old/                             # Archived previous version of CrossWorkFlowCI-Factory
+└── old/                             # Archived legacy version of CrossWorkFlowCI-Factory
 ```
 
 ---
@@ -75,7 +67,8 @@ Requires Linux, Bash, Docker, Git, Python 3.10+, authenticated `gh` CLI, and `ha
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+pip install -e .
+cwci --help
 
 # Run the full 97-test unit test suite
 python3 -m unittest discover -s tests -q
@@ -99,7 +92,7 @@ Each task in [`harbor_tasks/`](harbor_tasks) ships its complete Harbor 1.4 defin
 
 ```bash
 # Rebuild base image(s) from upstream repair commit + reverse reference patch
-python3 scripts/build_harbor_images.py <task-slug>
+bash scripts/build_harbor_images.sh <task-slug>
 
 # Verify nop == 0.0 and oracle == 1.0 under Harbor (`network_mode = "no-network"`)
 bash scripts/verify_harbor_tasks.sh <task-slug>
