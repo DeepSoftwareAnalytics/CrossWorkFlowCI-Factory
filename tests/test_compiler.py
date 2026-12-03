@@ -642,6 +642,30 @@ class ImageQueueTest(unittest.TestCase):
         self.assertIn("npm install --ignore-scripts --no-audit --no-fund", warm)
         self.assertIn("plugins/app", warm)
 
+    def test_common_rust_retry_cargo_disk_and_report_actions(self):
+        rust_wf = {
+            "on": "pull_request",
+            "jobs": {
+                "build": {
+                    "runs-on": "ubuntu-latest",
+                    "steps": [
+                        {"uses": "jlumbroso/free-disk-space@main"},
+                        {"uses": "actions/checkout@v4"},
+                        {"uses": "hecrj/setup-rust-action@v1", "with": {"rust-version": "1.85"}},
+                        {"uses": "actions/cache@v4", "with": {"path": "~/.cache/sccache", "key": "k"}},
+                        {"uses": "nick-fields/retry@v3", "with": {"max_attempts": 3, "command": "cargo check"}},
+                        {"uses": "actions-rs/cargo@v1", "with": {"command": "test", "args": "--workspace"}},
+                        {"uses": "dorny/test-reporter@v1", "with": {"name": "Tests", "path": "report.xml"}},
+                    ],
+                }
+            },
+        }
+        plan = plan_workflow(".github/workflows/rust.yml", yaml.safe_dump(rust_wf))
+        self.assertEqual(len(plan), 1)
+        self.assertEqual(plan[0]["tools"]["rust"], "1.85.0")
+        cmds = [s["command"] for s in plan[0]["steps"] if s.get("kind") == "run"]
+        self.assertEqual(cmds, ["cargo check", "cargo test --workspace"])
+
 
 
 if __name__ == "__main__":

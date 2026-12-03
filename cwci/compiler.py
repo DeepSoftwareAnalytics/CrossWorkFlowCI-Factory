@@ -82,16 +82,33 @@ DOWNLOAD_CACHE = {
     "~/.cache/pip": r"(?:python(?:3)? -m pip|pip3?|uv pip) install\s+",
     "~/.cache/uv": r"\buv (?:sync|pip|run|venv)\b",
     ".uv-cache": r"\buv (?:sync|pip|run|venv)\b",
+    "~/.cache/poetry": r"\bpoetry\s+",
+    "~/.cache/pdm": r"\bpdm\s+",
     "~/.cache/pnpm": r"\bpnpm (?:install|i|test|build)\b",
     "~/.local/share/pnpm": r"\bpnpm (?:install|i|test|build)\b",
+    "~/.pnpm-store": r"\bpnpm (?:install|i|test|build)\b",
     "~/.cache/yarn": r"\byarn(?:\s|$)",
+    "~/.yarn": r"\byarn(?:\s|$)",
     "~/.composer/cache": r"\bcomposer (?:install|update)\b",
     "~/.cache/composer": r"\bcomposer (?:install|update)\b",
     "~/.cargo": r"\bcargo (?:build|test|check|clippy|nextest)\b",
     "~/.cargo/registry": r"\bcargo (?:build|test|check|clippy|nextest)\b",
     "~/.cargo/git": r"\bcargo (?:build|test|check|clippy|nextest)\b",
+    "~/.rustup": r"\b(?:cargo|rustc|rustup)\b",
+    "target": r"\bcargo (?:build|test|check|clippy|nextest)\b",
     "~/.gradle/caches": r"(?:gradle|\./gradlew)\s+",
+    "~/.gradle": r"(?:gradle|\./gradlew)\s+",
+    "~/.sbt": r"\bsbt\b",
+    "~/.ivy2": r"\bsbt\b",
     "~/.cache/pre-commit": r"\bpre-commit\b",
+    "~/.cache/ccache": r"\b(?:cmake|make|ninja|meson|cc|gcc|clang|g\+\+|cargo|ctest)\b",
+    "~/.cache/sccache": r"\b(?:cmake|make|ninja|meson|cargo|rustc)\b",
+    "~/.cache/bazel": r"\bbazel\b",
+    "~/.cache/turborepo": r"\b(?:turbo|pnpm|npm|yarn)\b",
+    ".turbo": r"\b(?:turbo|pnpm|npm|yarn)\b",
+    ".pytest_cache": r"\bpytest\b",
+    ".mypy_cache": r"\bmypy\b",
+    ".ruff_cache": r"\bruff\b",
     "~/go/pkg/mod": r"\bgo (?:mod download|build|test|vet)\b",
     "~/.cache/go-build": r"\bgo (?:build|test|vet)\b",
 }
@@ -100,6 +117,17 @@ HARMLESS_BUILD_CACHE_ACTIONS = {
     "Swatinem/rust-cache",
     "mozilla-actions/sccache-action",
     "hendrikmuhs/ccache-action",
+    "jlumbroso/free-disk-space",
+    "easimon/maximize-build-space",
+    "endersonmenezes/free-disk-space",
+}
+
+HARMLESS_REPORT_ACTIONS = {
+    "coverallsapp/github-action",
+    "dorny/test-reporter",
+    "EnricoMi/publish-unit-test-result-action",
+    "mikepenz/action-junit-reporter",
+    "phoenix-actions/test-reporting",
 }
 
 
@@ -127,15 +155,28 @@ def download_cache(wf, job, index):
             return False
     paths = [p.strip().rstrip("/") for p in opts.get("path","").splitlines() if p.strip()]
     remaining = job["steps"][:index] if step["uses"].startswith("actions/cache/save@") else job["steps"][index+1:]
+    def _step_cmd(s):
+        if s.get("run"):
+            return str(s["run"])
+        u = str(s.get("uses", "")).partition("@")[0]
+        w = s.get("with") or {}
+        if u in ("nick-fields/retry", "wandalen/wretry.action"):
+            return str(w.get("command", ""))
+        if u == "actions-rs/cargo":
+            return f"cargo {w.get('command', '')} {w.get('args', '')}"
+        return ""
+
     def populated(p):
         if p in DOWNLOAD_CACHE:
             return any(not s.get("if") and not s.get("continue-on-error")
-                       and re.search(DOWNLOAD_CACHE[p], s.get("run", "")) for s in remaining)
+                       and re.search(DOWNLOAD_CACHE[p], _step_cmd(s)) for s in remaining)
         if p.startswith("~/.cache/huggingface"):
             return any(not s.get("if") and not s.get("continue-on-error")
-                       and re.search(r"\b(?:pytest|python(?:3)? -m (?:pytest|unittest)|uv run\b[^\n]*pytest|make[ \t]+test(?:-[\w-]+)?)\b", s.get("run", "")) for s in remaining)
+                       and re.search(r"\b(?:pytest|python(?:3)? -m (?:pytest|unittest)|uv run\b[^\n]*pytest|make[ \t]+test(?:-[\w-]+)?)\b", _step_cmd(s)) for s in remaining)
+        if p.startswith("~/.cache/") or p.startswith("$HOME/.cache/"):
+            return any(not s.get("if") and not s.get("continue-on-error") and _step_cmd(s) for s in remaining)
         if p == ".venv" or p.endswith("/.venv"):
-            unconditional = "\n".join(s.get("run", "") for s in remaining
+            unconditional = "\n".join(_step_cmd(s) for s in remaining
                                       if not s.get("if") and not s.get("continue-on-error"))
             return bool(re.search(r"\b(?:(?:venv|virtualenv)\s+\.venv|uv\s+(?:venv|sync))\b", unconditional)
                         and re.search(r"\b(?:pip3?\s+install|uv\s+(?:pip\s+install|sync))\b", unconditional))
@@ -557,15 +598,41 @@ def plan_plain_job(wf, path, job_id, job, read_file, *, tool_pins=None, adapters
                     raise Unsupported(f"{path}/{job_id}/{name}: checkout needs additional source or history")
                 checkout=True
                 steps.append(dict(name=name,kind="checkout",uses=step["uses"]));continue
+            if action in HARMLESS_REPORT_ACTIONS and "id" not in step:
+                r_opts = step.get("with", {})
+                if str(r_opts.get("fail-on-error", "false")).lower() != "true":
+                    steps.append(dict(name=name, kind="excluded", reason="external test/coverage report upload", uses=step["uses"]))
+                    continue
+            if action in {"nick-fields/retry", "wandalen/wretry.action"} and "id" not in step:
+                r_opts = step.get("with", {})
+                rcmd = r_opts.get("command") or r_opts.get("action")
+                if isinstance(rcmd, str) and rcmd.strip() and "action" not in r_opts:
+                    unwrapped = {k: v for k, v in step.items() if k not in ("uses", "with")}
+                    unwrapped["run"] = rcmd
+                    if r_opts.get("shell"):
+                        unwrapped["shell"] = r_opts["shell"]
+                    if r_opts.get("command_working_directory"):
+                        unwrapped["working-directory"] = r_opts["command_working_directory"]
+                    step = unwrapped
+                    action = ""
+            if action == "actions-rs/cargo" and "id" not in step:
+                c_opts = step.get("with", {})
+                ccmd = str(c_opts.get("command", "") or "").strip()
+                cargs = str(c_opts.get("args", "") or "").strip()
+                if ccmd and re.fullmatch(r"[a-zA-Z0-9_-]+", ccmd) and not c_opts.get("use-cross"):
+                    unwrapped = {k: v for k, v in step.items() if k not in ("uses", "with")}
+                    unwrapped["run"] = f"cargo {ccmd} {cargs}".strip()
+                    step = unwrapped
+                    action = ""
             if action in SETUP:
                 tool,key=SETUP[action]
                 opts=step.get("with",{})
-                allowed={key,"cache","cache-dependency-path","check-latest","architecture"}
+                allowed={key,"cache","cache-dependency-path","check-latest","architecture","token","github-token"}
                 if tool=="node": allowed.update({"node-version-file", "registry-url", "always-auth", "scope"})
                 if tool=="python": allowed.update({"update-environment", "allow-prereleases"})
                 if tool=="go": allowed.add("go-version-file")
-                if tool=="java": allowed.update({"distribution", "java-package", "server-id", "server-username", "server-password"})
-                if tool=="php": allowed.update({"coverage", "extensions", "tools"})
+                if tool=="java": allowed.update({"distribution", "java-package", "server-id", "server-username", "server-password", "overwrite-settings", "job-status"})
+                if tool=="php": allowed.update({"coverage", "extensions", "tools", "ini-values"})
                 if ((commands and tool_already_invoked(tool)) or set(opts)-allowed
                         or tool=="java" and opts.get("distribution","temurin") not in {"temurin","zulu","adopt","liberica","corretto","microsoft","oracle"}
                         or tool=="php" and opts.get("coverage","none")!="none"):

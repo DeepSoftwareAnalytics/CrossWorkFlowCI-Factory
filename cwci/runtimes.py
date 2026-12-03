@@ -448,7 +448,7 @@ def setup_ecosystem(step, read_file, pins, resolve):
     bootstrap = re.fullmatch(r"pipx install uv(?:==(\d+\.\d+\.\d+))?", raw)
     if bootstrap or action == "astral-sh/setup-uv":
         if set(opts) - {"version", "version-file", "enable-cache", "cache-dependency-glob", "python-version",
-                        "activate-environment", "prune-cache", "working-directory",
+                        "activate-environment", "prune-cache", "working-directory", "ignore-nothing-to-cache",
                         "cache-suffix", "cache-local-path", "github-token", "ignore-empty-workdir", "checksum"}:
             raise Unsupported("unsupported uv setup inputs")
         name = "uv"
@@ -466,7 +466,7 @@ def setup_ecosystem(step, read_file, pins, resolve):
                     raise Unsupported("unsupported uv working-directory")
                 details["activate_venv"] = work_dir
     elif action == "pnpm/action-setup":
-        if set(opts) - {"version", "package_json_file", "run_install"} or opts.get("run_install", "false") != "false":
+        if set(opts) - {"version", "package_json_file", "run_install", "dest", "standalone"} or str(opts.get("run_install", "false")).lower() != "false":
             raise Unsupported("pnpm setup includes install or unknown options")
         name = "pnpm"
         version = resolve(opts.get("version", ""))
@@ -483,12 +483,20 @@ def setup_ecosystem(step, read_file, pins, resolve):
                         raise Unsupported("unsupported pnpm archive integrity format")
                     details["sha512"] = integrity.split(".")[1]
         version = version or pins.get(name)
-    elif action == "dtolnay/rust-toolchain" or action == "actions-rs/toolchain":
-        if set(opts) - {"toolchain", "components", "targets", "profile", "override", "default"}:
+    elif action in {"dtolnay/rust-toolchain", "actions-rs/toolchain", "hecrj/setup-rust-action", "actions-rust-lang/setup-rust-toolchain"}:
+        if set(opts) - {
+            "toolchain", "rust-version", "components", "targets", "target", "profile",
+            "override", "default", "cache", "cache-key", "cache-on-failure",
+            "cache-directories", "cache-shared-key", "rustflags", "matcher",
+        }:
             raise Unsupported("unsupported Rust toolchain inputs")
         name = "rust"
-        version = resolve(opts.get("toolchain", revision))
-        if version in ("stable", "master", ""):
+        default_tc = revision if action == "dtolnay/rust-toolchain" else ""
+        raw_tc = opts.get("toolchain") if "toolchain" in opts else opts.get("rust-version", default_tc)
+        version = resolve(raw_tc)
+        if re.fullmatch(r"\d+\.\d+", version):
+            version = version + ".0"
+        if version in ("stable", "master", "main", "beta", "nightly", "default", "") or re.fullmatch(r"v\d+", version):
             version = pins.get(name)
             if not version and read_file:
                 for rfile in ("rust-toolchain.toml", "rust-toolchain", "Cargo.toml"):
@@ -506,8 +514,10 @@ def setup_ecosystem(step, read_file, pins, resolve):
             if not version:
                 version = "1.86.0"
         details = {}
-        for key in ("components", "targets"):
-            values = [v for v in re.split(r"[,\s]+", resolve(opts.get(key, ""))) if v]
+        comp_vals = [v for v in re.split(r"[,\s]+", resolve(opts.get("components", ""))) if v]
+        targ_raw = " ".join(filter(None, [resolve(opts.get("targets", "")), resolve(opts.get("target", ""))]))
+        targ_vals = [v for v in re.split(r"[,\s]+", targ_raw) if v]
+        for key, values in (("components", comp_vals), ("targets", targ_vals)):
             if any(not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", v) for v in values):
                 raise Unsupported("nonliteral Rust " + key)
             details[key] = sorted(set(values))
