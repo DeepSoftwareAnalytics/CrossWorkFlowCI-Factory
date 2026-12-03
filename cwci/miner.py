@@ -1626,7 +1626,7 @@ from urllib.parse import urlencode
 
 STORE = ROOT / "harvest" / "readonly-scan"
 ACCOUNT = OWNER
-RESERVE = 100
+RESERVE = max(100, int(os.environ.get("HARDCI_API_RESERVE", "200")))
 WORKERS = max(1, min(16, int(os.environ.get("HARDCI_SCAN_WORKERS", "6"))))
 REFRESH = 15 * 60
 BALANCE_CHECK = 120

@@ -73,9 +73,14 @@ class QuotaResumeTest(unittest.TestCase):
             self.assertEqual(responses, [False, False])
             self.assertEqual(json.loads(pause.read_bytes())["reason"], "user hold")
 
-    def test_capacity_never_spends_the_last_hundred(self):
-        from cwci.miner import capacity
-        self.assertEqual([capacity(n) for n in (99,100,101,105,107)],[0,0,1,5,6])
+    def test_capacity_never_spends_the_last_reserve(self):
+        from cwci import miner
+        r = miner.RESERVE
+        self.assertGreaterEqual(r, 200)
+        self.assertEqual(
+            [miner.capacity(n) for n in (r - 1, r, r + 1, r + 5, r + miner.WORKERS + 1)],
+            [0, 0, 1, min(5, miner.WORKERS), miner.WORKERS],
+        )
 
     def test_offline_workflow_vet_allows_mixed_os_docker_and_rejects_macos_only(self):
         mixed_wf = """
