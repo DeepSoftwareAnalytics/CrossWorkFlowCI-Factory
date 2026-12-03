@@ -253,8 +253,77 @@ def go_version_from_file(name, read_file):
     raise Unsupported(f"no numeric Go version in {name}")
 
 
+def _resolve_inputs_expr(obj, inputs_map):
+    """Recursively substitute static ${{ inputs.<name> }} expressions inside a local reusable workflow."""
+    if isinstance(obj, str):
+        def _sub(match):
+            key = match.group(1)
+            if key not in inputs_map:
+                raise Unsupported(f"unresolved reusable workflow input {key!r}")
+            return str(inputs_map[key])
+        return re.sub(r"\$\{\{\s*inputs\.([\w-]+)\s*\}\}", _sub, obj)
+    if isinstance(obj, list):
+        return [_resolve_inputs_expr(x, inputs_map) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _resolve_inputs_expr(v, inputs_map) for k, v in obj.items()}
+    return obj
+
+
+def _expand_local_reusable_jobs(wf, read_file):
+    """Statically inline same-repo reusable workflows (`uses: ./.github/workflows/...`) when read_file is available."""
+    if read_file is None or not isinstance(wf, dict) or not isinstance(wf.get("jobs"), dict):
+        return wf
+    expanded_jobs = {}
+    changed = False
+    for job_id, job in wf["jobs"].items():
+        if not isinstance(job, dict):
+            expanded_jobs[job_id] = job
+            continue
+        uses = str(job.get("uses", "") or "").strip()
+        if not uses.startswith("./.github/workflows/") or "steps" in job:
+            expanded_jobs[job_id] = job
+            continue
+        if job.get("secrets") and job.get("secrets") != "inherit":
+            expanded_jobs[job_id] = job
+            continue
+        rel_path = uses.removeprefix("./")
+        try:
+            raw = read_file(rel_path)
+            callee = load_workflow(raw) if raw else None
+        except Exception:
+            callee = None
+        if not isinstance(callee, dict) or not isinstance(callee.get("jobs"), dict):
+            expanded_jobs[job_id] = job
+            continue
+        wf_call = callee.get("on", {}).get("workflow_call", {}) if isinstance(callee.get("on"), dict) else {}
+        input_defs = (wf_call.get("inputs") or {}) if isinstance(wf_call, dict) else {}
+        inputs_map = {}
+        for k, spec in input_defs.items():
+            if isinstance(spec, dict) and "default" in spec and spec["default"] is not None:
+                val = spec["default"]
+                inputs_map[k] = ("true" if val else "false") if isinstance(val, bool) else str(val)
+        for k, v in (job.get("with") or {}).items():
+            if v is not None:
+                inputs_map[k] = ("true" if v else "false") if isinstance(v, bool) else str(v)
+        caller_env = {**(callee.get("env") or {}), **(job.get("env") or {})}
+        try:
+            for sub_id, sub_job in callee["jobs"].items():
+                if not isinstance(sub_job, dict):
+                    continue
+                resolved_sub = _resolve_inputs_expr(sub_job, inputs_map)
+                if caller_env:
+                    resolved_sub = {**resolved_sub, "env": {**caller_env, **(resolved_sub.get("env") or {})}}
+                if "strategy" in job and "strategy" not in resolved_sub:
+                    resolved_sub["strategy"] = job["strategy"]
+                expanded_jobs[f"{job_id}__{sub_id}"] = resolved_sub
+            changed = True
+        except Unsupported:
+            expanded_jobs[job_id] = job
+    return {**wf, "jobs": expanded_jobs} if changed else wf
+
+
 def plan_workflow(path, source, read_file=None, *, blocked=None, pins=None, adapters=None):
-    wf = load_workflow(source)
+    wf = _expand_local_reusable_jobs(load_workflow(source), read_file)
     if not isinstance(wf, dict) or not isinstance(wf.get("jobs"), dict):
         raise Unsupported(f"{path}: missing jobs")
     plans = []
@@ -451,6 +520,15 @@ def plan_plain_job(wf, path, job_id, job, read_file, *, tool_pins=None, adapters
                 else:
                     steps.append(dict(kind="tool", name=name, tool=tool, version=options["version"],uses=step["uses"]))
                 continue
+            if action in {"gradle/actions/setup-gradle", "gradle/gradle-build-action"} and "id" not in step:
+                g_opts = step.get("with", {})
+                if (set(g_opts) <= {"gradle-version", "cache-read-only", "cache-disabled", "cache-write-only",
+                                    "gradle-home-cache-cleanup", "dependency-graph", "add-job-summary",
+                                    "arguments", "build-root-directory"}
+                        and not g_opts.get("arguments")
+                        and str(g_opts.get("gradle-version", "")).strip() in ("", "wrapper")):
+                    steps.append(dict(name=name, kind="excluded", reason="gradle wrapper cache setup", uses=step["uses"]))
+                    continue
             if (action == "awalsh128/cache-apt-pkgs-action" and "id" not in step
                     and set(step.get("with", {})) <= {"packages", "version", "execute_install_scripts", "refresh", "debug", "cache_tag"}):
                 apt_pkgs = [p for p in re.split(r"[\s,]+", resolve(step.get("with", {}).get("packages", ""), values, step_static_env)) if p]
@@ -993,6 +1071,7 @@ EXTERNAL_STEP_ACTIONS = (
 )
 AUX_WORKFLOW_NAME_RE = re.compile(
     r"(?:^|/)(?:deploy|release|publish|docker|codeql|semgrep|gitleaks|sentinel|zizmor|"
+    r"govulncheck|vulncheck|trivy|snyk|osv[-_]?scanner|"
     r"benchmark|drift|citation|pr-title|pr-quality|code-review|claude[-_]?(?:code[-_]?)?review|"
     r"codspeed|cache-cleanup|unreleased|stale|label|scorecard|ci?fuzz|dependency-review)[\w.-]*\.ya?ml$",
     re.I,
@@ -1161,6 +1240,26 @@ def auxiliary_exclusion_reason(path, wf):
     return None
 
 
+def _is_eol_matrix_variant(values):
+    """Identify EOL runtime matrix variants lacking modern official Debian bookworm base images."""
+    if not isinstance(values, dict):
+        return False
+    floors = (
+        (("php", "php-version", "php_version", "php-versions"), (7, 4)),
+        (("node", "node-version", "node_version", "nodejs"), (14, 0)),
+        (("python", "python-version", "python_version"), (3, 8)),
+        (("go", "go-version", "go_version", "golang"), (1, 18)),
+    )
+    for k, raw in values.items():
+        lk = str(k).lower()
+        for names, floor in floors:
+            if lk in names:
+                m = re.match(r"^\s*v?(\d+)\.(\d+)", str(raw))
+                if m and (int(m.group(1)), int(m.group(2))) < floor:
+                    return True
+    return False
+
+
 def _unmapped_historical(wf, historical):
     if historical is None:
         return True
@@ -1280,9 +1379,16 @@ def job_inventory(wf, historical, contexts, changed, read_blob, repository=None,
                     re.fullmatch(r"(?:windows|macos)-(?:latest|[\w.\-]+)", runner))
             pypy_omit = (not variant_protect and name not in dependents and
                          any(str(v).startswith("pypy") for v in values.values()))
+            eol_omit = (not variant_protect and name not in dependents and _is_eol_matrix_variant(values))
             record["matrix"].append(dict(values=values, runner=runner,
-                disposition="exclude" if reason or omit or pypy_omit else "retain",
-                reason=reason or ("Non-Linux runner "+runner if omit else ("PyPy optional matrix variant" if pypy_omit else None))))
+                disposition="exclude" if reason or omit or pypy_omit or eol_omit else "retain",
+                reason=reason or (
+                    "Non-Linux runner "+runner if omit else (
+                        "PyPy optional matrix variant" if pypy_omit else (
+                            "EOL non-target runtime matrix variant" if eol_omit else None
+                        )
+                    )
+                )))
         if record["matrix"] and all(m["disposition"] == "exclude" for m in record["matrix"]):
             record.update(disposition="exclude",reason=reason or "All historical matrix variants require non-Linux runners")
         inventory[name] = record
@@ -1698,11 +1804,22 @@ def warm_script(plan, inputs):
     for job in plan:
         commands = []
         if "node" in job["tools"]:
-            for directory in directories(inputs, {"package-lock.json", "npm-shrinkwrap.json"}):
-                cmd = "(cd -- " + shlex.quote(directory) + " && npm ci --ignore-scripts --no-audit --no-fund)"
+            locked_dirs = set(directories(inputs, {"package-lock.json", "npm-shrinkwrap.json"}))
+            for directory in sorted(locked_dirs):
+                cmd = (
+                    "(cd -- " + shlex.quote(directory)
+                    + " && (npm ci --ignore-scripts --no-audit --no-fund"
+                    + " || npm install --ignore-scripts --no-audit --no-fund))"
+                )
                 if directory != ".":
                     cmd = "(" + cmd + " || true)"
                 commands.append(cmd)
+            for directory in directories(inputs, {"package.json"}):
+                if directory not in locked_dirs:
+                    commands.append(
+                        "(cd -- " + shlex.quote(directory)
+                        + " && npm install --ignore-scripts --no-audit --no-fund || true)"
+                    )
         if "python" in job["tools"]:
             for directory in directories(inputs, {"pyproject.toml"}):
                 py_extras = (

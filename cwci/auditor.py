@@ -1080,16 +1080,47 @@ def stage(row):
             if old.get("state") == "sources_ready" or old.get("retry_after", 0) > time.time():
                 return
     repo = dest / "source.git"
-    def git(*args):
-        return subprocess.check_output(["git", "-C", str(repo), *args], stderr=subprocess.STDOUT, timeout=180)
+    def git(*args, repo_dir=repo, timeout=300):
+        return subprocess.check_output(["git", "-C", str(repo_dir), *args], stderr=subprocess.STDOUT, timeout=timeout)
     try:
         if not repo.is_dir():
             subprocess.run(["git", "init", "-q", "--bare", str(repo)], check=True)
         missing = [row[s] for s in ("wrong", "right") if subprocess.run(
             ["git", "-C", str(repo), "cat-file", "-e", row[s] + "^{commit}"], capture_output=True).returncode]
         if missing:
-            git("-c", "credential.helper=", "fetch", "--no-tags", "--depth=1",
-                "https://github.com/" + row["repository"] + ".git", *missing)
+            # Share a per-repo bare object mirror so repeated pairs on giant repos reuse cached blobs locally.
+            slug = row["repository"].replace("/", "__")
+            mirrors_dir = STORE / "git-mirrors"
+            mirrors_dir.mkdir(parents=True, exist_ok=True)
+            mirror = mirrors_dir / (slug + ".git")
+            lock_path = mirrors_dir / (slug + ".lock")
+            fetched_via_mirror = False
+            try:
+                import fcntl
+                with lock_path.open("a") as lockf:
+                    fcntl.flock(lockf, fcntl.LOCK_EX)
+                    if not mirror.is_dir():
+                        subprocess.run(["git", "init", "-q", "--bare", str(mirror)], check=True)
+                    mirror_missing = [sha for sha in missing if subprocess.run(
+                        ["git", "-C", str(mirror), "cat-file", "-e", sha + "^{commit}"], capture_output=True).returncode]
+                    if mirror_missing:
+                        git("-c", "credential.helper=", "fetch", "--no-tags", "--depth=1",
+                            "https://github.com/" + row["repository"] + ".git", *mirror_missing,
+                            repo_dir=mirror, timeout=300)
+                alt_file = repo / "objects" / "info" / "alternates"
+                alt_file.parent.mkdir(parents=True, exist_ok=True)
+                alt_target = str((mirror / "objects").resolve())
+                existing_alts = alt_file.read_text().splitlines() if alt_file.is_file() else []
+                if alt_target not in existing_alts:
+                    alt_file.write_text("\n".join([*existing_alts, alt_target]) + "\n")
+                # Materialize only the tiny commit/tree metadata refs locally while sharing blobs via alternates.
+                git("fetch", "--no-tags", "--depth=1", str(mirror), *missing, repo_dir=repo, timeout=120)
+                fetched_via_mirror = True
+            except Exception:
+                fetched_via_mirror = False
+            if not fetched_via_mirror:
+                git("-c", "credential.helper=", "fetch", "--no-tags", "--depth=1",
+                    "https://github.com/" + row["repository"] + ".git", *missing)
         trees = {}
         configs = {}
         for side in ("wrong", "right"):

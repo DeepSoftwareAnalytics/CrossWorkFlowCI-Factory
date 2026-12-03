@@ -1780,8 +1780,32 @@ def head_poll_interval(previous, rows, found):
     return {"revision": revision, "interval": interval}
 
 
+def _load_flagship_repos():
+    """Load top heavy flagship repos (systems_60d core + top multi-service DB/infra heavyweights)."""
+    sys_cfg_path = Path(__file__).resolve().parents[1] / "configs" / "mining.systems_60d.json"
+    sys_seeds = []
+    if sys_cfg_path.is_file():
+        try:
+            sys_seeds = list((json.loads(sys_cfg_path.read_text()).get("repo_selection") or {}).get("seed_repos") or [])
+        except Exception:
+            sys_seeds = []
+    extra_flagships = [
+        "launchbadge/sqlx", "diesel-rs/diesel", "go-gorm/gorm", "ent/ent", "jackc/pgx",
+        "redis/go-redis", "redis/redis-py", "go-gitea/gitea", "grafana/grafana",
+        "langfuse/langfuse", "directus/directus", "immich-app/immich",
+        "temporalio/temporal", "temporalio/sdk-go", "temporalio/sdk-python",
+        "ClickHouse/clickhouse-go", "meilisearch/meilisearch", "minio/minio",
+        "helm/helm", "opentofu/opentofu", "containerd/containerd",
+        "cilium/cilium", "envoyproxy/envoy",
+    ]
+    return list(dict.fromkeys([*sys_seeds, *extra_flagships]))
+
+
+FLAGSHIP_REPOS = _load_flagship_repos()
+
+
 def schedule(progress, now, polling):
-    """Schedule ONLY curated seed repos (configs/mining.*.json) + topic-discovered repos; never scan legacy repos."""
+    """Schedule flagship heavy repos across 60 days (weeks 0..7) first, then remaining curated seed repos."""
     def work_for(repo, *, max_week=13):
         slug = repo.replace("/", "__", 1)
         indexed = HARVEST_STORE / "cached-pairs" / (slug + ".json")
@@ -1800,36 +1824,45 @@ def schedule(progress, now, polling):
                 yield ("window", repo, week)
 
     flaky_blocked = blocked_repos(ROOT)
-    seed_repos = list(dict.fromkeys(REPOS))
+    flagship_repos = list(dict.fromkeys(FLAGSHIP_REPOS))
+    flagship_set = {r.casefold() for r in flagship_repos}
+    seed_repos = list(dict.fromkeys([*flagship_repos, *REPOS]))
     seed_set = {r.casefold() for r in seed_repos}
+    other_seed_repos = [r for r in seed_repos if r.casefold() not in flagship_set]
 
-    # Priority 1: Horizontal sweep (week 0 -> 1 -> 2 -> 3) strictly across the 240 curated seed repos first.
     prioritized_jobs = []
     queued_repos = set()
-    for target_week in range(4):
-        for repo in seed_repos:
-            rcf = repo.casefold()
-            if rcf in queued_repos or rcf in flaky_blocked or rcf in EXCLUDE_REPOS:
-                continue
-            cov_path = HARVEST_STORE / "coverage" / (repo.replace("/", "__", 1) + ".json")
-            cov = read(cov_path, {})
-            if cov.get("policy") == COVERAGE_POLICY and cov.get("workflows") == 0:
-                continue
-            slug = repo.replace("/", "__", 1)
-            mark_path = HARVEST_STORE / "windows" / (slug + "-" + str(target_week) + ".json")
-            mark = read(mark_path, {})
-            if mark.get("retry", 0) <= now and (
-                    not mark.get("done")
-                    or mark.get("policy") != COVERAGE_POLICY
-                    or now - mark_path.stat().st_mtime >= 7 * 86400):
-                prioritized_jobs.append(("window", repo, target_week))
-                queued_repos.add(rcf)
-            if len(prioritized_jobs) >= WORKERS * 6:
-                break
-        if len(prioritized_jobs) >= WORKERS * 6:
-            break
 
-    # Priority 2: Deeper weeks (4..12) of the 240 curated seed repos with replayable workflows under COVERAGE_POLICY=4.
+    def _enqueue_tier(repos_list, weeks_range):
+        for target_week in weeks_range:
+            for repo in repos_list:
+                rcf = repo.casefold()
+                if rcf in queued_repos or rcf in flaky_blocked or rcf in EXCLUDE_REPOS:
+                    continue
+                cov_path = HARVEST_STORE / "coverage" / (repo.replace("/", "__", 1) + ".json")
+                cov = read(cov_path, {})
+                if cov.get("policy") == COVERAGE_POLICY and cov.get("workflows") == 0:
+                    continue
+                slug = repo.replace("/", "__", 1)
+                mark_path = HARVEST_STORE / "windows" / (slug + "-" + str(target_week) + ".json")
+                mark = read(mark_path, {})
+                if mark.get("retry", 0) <= now and (
+                        not mark.get("done")
+                        or mark.get("policy") != COVERAGE_POLICY
+                        or now - mark_path.stat().st_mtime >= 7 * 86400):
+                    prioritized_jobs.append(("window", repo, target_week))
+                    queued_repos.add(rcf)
+                if len(prioritized_jobs) >= WORKERS * 6:
+                    return
+
+    # Priority 1: Horizontal 60-day sweep (week 0 -> 7) across ~73 flagship heavy repos first (systems_60d + DB/infra).
+    _enqueue_tier(flagship_repos, range(8))
+
+    # Priority 2: Horizontal 30-day sweep (week 0 -> 3) across remaining curated seed repos.
+    if len(prioritized_jobs) < WORKERS * 6:
+        _enqueue_tier(other_seed_repos, range(4))
+
+    # Priority 3: Deeper weeks (8..12 flagship, 4..12 remaining curated seeds) with replayable workflows.
     if len(prioritized_jobs) < WORKERS * 4:
         deep_curated = []
         for repo in seed_repos:

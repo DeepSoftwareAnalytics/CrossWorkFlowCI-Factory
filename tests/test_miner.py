@@ -146,6 +146,11 @@ jobs:
         }
         self.assertIsNone(harvest._scan_target_unrunnable_reason(wf_ok, ["Linux Test"]))
 
+    def test_flagship_heavy_repos_loaded_for_60d_priority(self):
+        self.assertGreaterEqual(len(harvest.FLAGSHIP_REPOS), 60)
+        for repo in ("etcd-io/etcd", "pola-rs/polars", "launchbadge/sqlx", "go-gitea/gitea"):
+            self.assertIn(repo, harvest.FLAGSHIP_REPOS)
+
 
 if __name__ == "__main__":
     import unittest

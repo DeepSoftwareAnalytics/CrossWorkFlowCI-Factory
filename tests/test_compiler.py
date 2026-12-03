@@ -585,6 +585,63 @@ class ImageQueueTest(unittest.TestCase):
         self.assertTrue(download_cache(uv_wf, uv_job, 1))
         self.assertTrue(download_cache(uv_wf, uv_job, 2))
 
+    def test_eol_matrix_pruning_local_reusable_gradle_and_npm_warm_fallback(self):
+        from cwci.compiler import auxiliary_exclusion_reason
+        # 1. EOL non-target PHP 5.6 pruned while target PHP 8.5 retained
+        php_wf = {
+            "on": "pull_request",
+            "jobs": {
+                "tests": {
+                    "runs-on": "ubuntu-latest",
+                    "strategy": {"matrix": {"php": ["5.6", "7.3", "8.5"]}},
+                    "steps": [{"uses": "actions/checkout@v4"}, {"run": "composer test"}],
+                }
+            },
+        }
+        inv = job_inventory(php_wf, {"tests (8.5)"}, [], [], lambda _: None)
+        mat = {m["values"]["php"]: m["disposition"] for m in inv["tests"]["matrix"]}
+        self.assertEqual(mat, {"5.6": "exclude", "7.3": "exclude", "8.5": "retain"})
+
+        # 2. Local reusable workflow expansion + gradle/actions/setup-gradle
+        caller = {
+            "on": "pull_request",
+            "jobs": {
+                "ci": {
+                    "uses": "./.github/workflows/reusable-java.yml",
+                    "with": {"java_ver": "21"},
+                }
+            },
+        }
+        callee = {
+            "on": {"workflow_call": {"inputs": {"java_ver": {"type": "string", "default": "17"}}}},
+            "jobs": {
+                "build": {
+                    "runs-on": "ubuntu-latest",
+                    "steps": [
+                        {"uses": "actions/checkout@v4"},
+                        {"uses": "actions/setup-java@v4", "with": {"java-version": "${{ inputs.java_ver }}"}},
+                        {"uses": "gradle/actions/setup-gradle@v4"},
+                        {"run": "./gradlew test"},
+                    ],
+                }
+            },
+        }
+        files = {".github/workflows/reusable-java.yml": yaml.safe_dump(callee).encode()}
+        plan = plan_workflow(".github/workflows/ci.yml", yaml.safe_dump(caller), read_file=lambda p: files[p])
+        self.assertEqual(len(plan), 1)
+        self.assertEqual(plan[0]["job"], "ci__build")
+        self.assertEqual(plan[0]["tools"]["java"], "21")
+
+        # 3. govulncheck auxiliary exclusion + subdir npm install fallback
+        from cwci.compiler import warm_script
+        self.assertIsNotNone(auxiliary_exclusion_reason(".github/workflows/govulncheck.yml", {"on": "pull_request", "jobs": {}}))
+        warm = warm_script(
+            [{"tools": {"node": "22"}, "ecosystems": {}, "steps": []}],
+            {"files": {"frontend/package-lock.json": "a", "frontend/package.json": "b", "plugins/app/package.json": "c"}},
+        )
+        self.assertIn("npm install --ignore-scripts --no-audit --no-fund", warm)
+        self.assertIn("plugins/app", warm)
+
 
 
 if __name__ == "__main__":
