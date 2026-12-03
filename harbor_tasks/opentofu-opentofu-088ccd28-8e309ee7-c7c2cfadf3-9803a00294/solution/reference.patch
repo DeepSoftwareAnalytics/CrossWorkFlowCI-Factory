@@ -1,0 +1,596 @@
+diff --git a/internal/engine/planning/plan_context.go b/internal/engine/planning/plan_context.go
+index c8a71bf..a857caa 100644
+--- a/internal/engine/planning/plan_context.go
++++ b/internal/engine/planning/plan_context.go
+@@ -44,7 +44,7 @@ type planContext struct {
+ 	forceReplace []addrs.AbsResourceInstance
+ 
+ 	moveMu        sync.Mutex
+-	recordedMoves addrs.Map[addrs.AbsResourceInstance, addrs.AbsResourceInstance]
++	recordedMoves addrs.Map[addrs.AbsResourceInstance, *moveStep]
+ 	blockedMoves  addrs.Map[addrs.AbsResourceInstance, addrs.AbsResourceInstance]
+ 
+ 	// prevRoundState MUST be treated as immutable
+@@ -77,7 +77,7 @@ func newPlanContext(evalCtx *eval.EvalContext, prevRoundState *states.State, pro
+ 		resourceInstObjs: newResourceInstanceObjectsBuilder(),
+ 		deferred:         addrs.MakeMap[addrs.AbsResourceInstance, struct{}](),
+ 		forceReplace:     opts.ForceReplace,
+-		recordedMoves:    addrs.MakeMap[addrs.AbsResourceInstance, addrs.AbsResourceInstance](),
++		recordedMoves:    addrs.MakeMap[addrs.AbsResourceInstance, *moveStep](),
+ 		blockedMoves:     addrs.MakeMap[addrs.AbsResourceInstance, addrs.AbsResourceInstance](),
+ 		prevRoundState:   prevRoundState,
+ 		refreshedState:   refreshedState.SyncWrapper(),
+diff --git a/internal/engine/planning/plan_managed.go b/internal/engine/planning/plan_managed.go
+index fcd8e11..9d588a3 100644
+--- a/internal/engine/planning/plan_managed.go
++++ b/internal/engine/planning/plan_managed.go
+@@ -691,10 +691,14 @@ func (p *planGlue) planUnwantedManagedResourceInstanceObject(
+ 		return ret, diags
+ 	}
+ 	if movedToAddr != nil {
++		movedObj := movedToAddr.Object(addr.DeposedKey)
++		//addr = movedObj
+ 		// Discover true configMeta based on state moves
+-		configMeta = p.oracle.ResourceInstanceObjectMeta(ctx, addr)
+-		meta = exec.BuildResourceInstanceObjectMeta(addr, configMeta, stateSrc)
++		configMeta = p.oracle.ResourceInstanceObjectMeta(ctx, movedObj)
++		meta = exec.BuildResourceInstanceObjectMeta(movedObj, configMeta, stateSrc)
++		//ret.Addr = movedObj
+ 		ret.Provider = meta.Provider
++		currentRunAddr = movedObj.InstanceAddr
+ 	}
+ 
+ 	// FIXME: Currently this fails if the only mention of a particular provider
+diff --git a/internal/engine/planning/plan_mode_destroy.go b/internal/engine/planning/plan_mode_destroy.go
+index 8061765..1ddbda4 100644
+--- a/internal/engine/planning/plan_mode_destroy.go
++++ b/internal/engine/planning/plan_mode_destroy.go
+@@ -91,6 +91,9 @@ func destroyPlan(ctx context.Context, opts *PlanOpts, prevRoundState *states.Sta
+ 		panic(fmt.Sprintf("%T.DrivePlanning returned nil result without any error diagnostics", configInst))
+ 	}
+ 
++	// We also need to handle any blocked moves here
++	diags = diags.Append(planCtx.BlockedMoveDiags())
++
+ 	// We also need to deal with any "deposed" resource instances that were
+ 	// in the previous round state. We do this separately afterwards because
+ 	// these have no direct representation in the configuration at all and
+@@ -200,7 +203,13 @@ func (p *planGlueDestroy) PlanDesiredResourceInstance(ctx context.Context, inst
+ 	// runtime's handling of this situation and mimic it as closely as we can
+ 	// for backward-compatibility.
+ 
+-	prevState := p.normalGlue.planCtx.prevRoundState.SyncWrapper().ResourceInstanceObjectFull(inst.Addr.CurrentObject())
++	prevStateInfo, moveDiags := p.normalGlue.LocatePreviousState(ctx, inst.Addr)
++	diags = diags.Append(moveDiags)
++	if diags.HasErrors() {
++		return cty.DynamicVal, diags
++	}
++	prevState := prevStateInfo.State
++
+ 	if prevState == nil {
+ 		// If this is something that didn't exist at all in the prior state
+ 		// then we have nothing reasonable to return here, so we'll return
+diff --git a/internal/engine/planning/plan_moved.go b/internal/engine/planning/plan_moved.go
+index f184df7..02faefb 100644
+--- a/internal/engine/planning/plan_moved.go
++++ b/internal/engine/planning/plan_moved.go
+@@ -9,8 +9,10 @@ import (
+ 	"bytes"
+ 	"context"
+ 	"fmt"
+-	"iter"
+ 	"log"
++	"slices"
++	"sort"
++	"strings"
+ 
+ 	"github.com/hashicorp/hcl/v2"
+ 	"github.com/opentofu/opentofu/internal/addrs"
+@@ -32,7 +34,14 @@ type moveStep struct {
+ 	Statement refactoring.MoveStatement
+ }
+ 
+-func (p *planGlue) locateMovesFor(ctx context.Context, addr addrs.AbsResourceInstance, forward bool) ([]*moveStep, tfdiags.Diagnostics) {
++func (m *moveStep) FinalTo() addrs.AbsResourceInstance {
++	if m.To == nil {
++		return m.From
++	}
++	return m.To.FinalTo()
++}
++
++func (p *planGlue) locateExplicitMovesFor(ctx context.Context, addr addrs.AbsResourceInstance, forward bool) ([]*moveStep, tfdiags.Diagnostics) {
+ 	// Build simple lookup for move statements that have spidering traversals
+ 	moveStatementsCache := map[string][]refactoring.MoveStatement{}
+ 	getMoveStatementsFor := func(addr addrs.AbsResourceInstance) []refactoring.MoveStatement {
+@@ -71,12 +80,50 @@ func (p *planGlue) locateMovesFor(ctx context.Context, addr addrs.AbsResourceIns
+ 					to, from = from, to
+ 				}
+ 				if prevAddr, moved := addr.MoveDestination(to, from); moved {
++					if prevAddr.Equal(addr) {
++						diags = diags.Append(&hcl.Diagnostic{
++							Severity: hcl.DiagError,
++							Summary:  "Redundant move statement",
++							Detail: fmt.Sprintf(
++								"This statement declares a move from %s to the same address, which is the same as not declaring this move at all.",
++								prevAddr,
++							),
++							Subject: move.DeclRange.ToHCL().Ptr(),
++						})
++						continue
++					}
++
+ 					_, ok := potentialAddresses.GetOk(prevAddr)
+ 					if ok {
+ 						// Detect if this is a duplicate path or a true cycle
++
++						// Reporting cycles is awkward because there isn't any definitive
++						// way to decide which of the objects in the cycle is the cause of
++						// the problem. Therefore we'll just list them all out and leave
++						// the user to figure it out. :(
++						var stmtStrs []string
++
+ 						for step := potentialAddresses.Get(addr); step != nil; step = step.To {
++							// move statement graph nodes are pointers to move statements
++							stmt := step.Statement
++							stmtStrs = append(stmtStrs, fmt.Sprintf(
++								"\n  - %s: %s → %s",
++								stmt.DeclRange.StartString(),
++								stmt.From.String(),
++								stmt.To.String(),
++							))
++
+ 							if step.From.Equal(prevAddr) {
+-								diags = diags.Append(fmt.Errorf("CYCLE TODO"))
++								sort.Strings(stmtStrs) // just to make the order deterministic
++
++								diags = diags.Append(tfdiags.Sourceless(
++									tfdiags.Error,
++									"Cyclic dependency in move statements",
++									fmt.Sprintf(
++										"The following chained move statements form a cycle, and so there is no final location to move objects to:%s\n\nA chain of move statements must end with an address that doesn't appear in any other statements, and which typically also refers to an object still declared in the configuration.",
++										strings.Join(stmtStrs, ""),
++									),
++								))
+ 								break
+ 							}
+ 						}
+@@ -99,25 +146,6 @@ func (p *planGlue) locateMovesFor(ctx context.Context, addr addrs.AbsResourceIns
+ 		clear(nextIteration)
+ 	}
+ 
+-	// Add implicit entries to the graph, we only do this at the starting address
+-	for implicitAddr := range implicitAddrsFor(addr) {
+-		if potentialAddresses.Has(implicitAddr) {
+-			// We only want to use an implicit move if there is no explicit move already defined
+-			continue
+-		}
+-		var approxSrcRange tfdiags.SourceRange // TODO
+-		addStep(&moveStep{
+-			From: implicitAddr,
+-			To:   potentialAddresses.Get(addr),
+-			Statement: refactoring.MoveStatement{
+-				From:      addrs.ImpliedMoveStatementEndpoint(implicitAddr, approxSrcRange),
+-				To:        addrs.ImpliedMoveStatementEndpoint(addr, approxSrcRange),
+-				Implied:   true,
+-				DeclRange: approxSrcRange,
+-			},
+-		})
+-	}
+-
+ 	return ret, diags
+ }
+ 
+@@ -130,12 +158,30 @@ func (p *planGlue) LocatePreviousState(ctx context.Context, addr addrs.AbsResour
+ 		To:   addr,
+ 	}
+ 
+-	potentialMoves, moveDiags := p.locateMovesFor(ctx, addr, true)
++	potentialMoves, moveDiags := p.locateExplicitMovesFor(ctx, addr, true)
+ 	diags = diags.Append(moveDiags)
+ 	if diags.HasErrors() {
+ 		return ret, diags
+ 	}
+ 
++	// Add implicit move
++	if implicitAddr := p.planCtx.DetectImplicitStateMoveForAddress(addr); implicitAddr != nil {
++		// TODO We only want to use an implicit move if there is no explicit move already defined
++		if todo := true; todo {
++			var approxSrcRange tfdiags.SourceRange // TODO
++			potentialMoves = append(potentialMoves, &moveStep{
++				From: *implicitAddr,
++				To:   potentialMoves[0], // NOP is always first
++				Statement: refactoring.MoveStatement{
++					From:      addrs.ImpliedMoveStatementEndpoint(implicitAddr, approxSrcRange),
++					To:        addrs.ImpliedMoveStatementEndpoint(addr, approxSrcRange),
++					Implied:   true,
++					DeclRange: approxSrcRange,
++				},
++			})
++		}
++	}
++
+ 	type statefulMove struct {
+ 		*moveStep
+ 		state *states.ResourceInstanceObjectFullSrc
+@@ -153,20 +199,46 @@ func (p *planGlue) LocatePreviousState(ctx context.Context, addr addrs.AbsResour
+ 		}
+ 	}
+ 
++	// Assertions:
++	// * NOP move (self -> self) detection is always first (if state exists)
++	// * Implicit moves are always last
++	// * Order is deterministic
++	var stepTaken *moveStep
+ 	for _, move := range statefulMoves {
+ 		if ret.State != nil {
+-			log.Printf("[TRACE] ConflictingMove: (%s || %s) -> %s", move.From, ret.From, ret.To)
+-			p.planCtx.moveMu.Lock()
+-			p.planCtx.blockedMoves.Put(move.From, ret.To)
+-			p.planCtx.moveMu.Unlock()
++			if ret.From.Equal(ret.To) {
++				log.Printf("[TRACE] BlockedMove: (%s || %s) -> %s", move.From, ret.From, ret.To)
++				p.planCtx.moveMu.Lock()
++				p.planCtx.blockedMoves.Put(move.From, ret.To)
++				p.planCtx.moveMu.Unlock()
++			} else {
++				log.Printf("[TRACE] AmbiguousMove: (%s || %s) -> %s", move.From, ret.From, ret.To)
++				absFrom := move.Statement.From.InModuleInstance(move.From.Module)
++				absTo := move.Statement.To.InModuleInstance(move.From.Module)
++				absOtherFrom := stepTaken.Statement.From.InModuleInstance(stepTaken.From.Module)
++
++				diags = diags.Append(&hcl.Diagnostic{
++					Severity: hcl.DiagError,
++					Summary:  "Ambiguous move statements",
++					Detail: fmt.Sprintf(
++						"A statement at %s declared that %s moved to %s, but this statement instead declares that %s moved there.\n\nEach %s can have moved from only one source %s.",
++						move.Statement.DeclRange.StartString(), absFrom, absTo, absOtherFrom,
++						absFrom.Noun(), absFrom.ShortNoun(),
++					),
++					Subject: stepTaken.Statement.DeclRange.ToHCL().Ptr(),
++				})
++			}
+ 			continue
+ 		}
+ 		ret.From = move.From
+ 		ret.State = move.state
+ 		ret.Moved = move.To != nil
+ 		ret.ImplicitMove = move.Statement.Implied
++		stepTaken = move.moveStep
++	}
+ 
+-		for step := move.moveStep; step.To != nil; step = move.To {
++	if stepTaken != nil {
++		for step := stepTaken; step.To != nil; step = step.To {
+ 			if p.oracle.HasAddress(ctx, step.From) {
+ 				move := step.Statement
+ 				absFrom := move.From.InModuleInstance(addr.Module)
+@@ -187,17 +259,29 @@ func (p *planGlue) LocatePreviousState(ctx context.Context, addr addrs.AbsResour
+ 					Subject: move.DeclRange.ToHCL().Ptr(),
+ 				})
+ 			}
+-
+ 		}
+ 	}
+ 
+ 	if !ret.To.Equal(ret.From) {
+ 		// Active move
+ 		p.planCtx.moveMu.Lock()
+-		if p.planCtx.recordedMoves.Has(ret.From) {
+-			diags = diags.Append(fmt.Errorf("Ambiguous Move!"))
++		if first, ok := p.planCtx.recordedMoves.GetOk(ret.From); ok {
++			absFrom := first.Statement.From.InModuleInstance(first.From.Module)
++			absTo := first.Statement.To.InModuleInstance(first.From.Module)
++			absOtherTo := stepTaken.Statement.To.InModuleInstance(stepTaken.From.Module)
++
++			diags = diags.Append(&hcl.Diagnostic{
++				Severity: hcl.DiagError,
++				Summary:  "Ambiguous move statements",
++				Detail: fmt.Sprintf(
++					"A statement at %s declared that %s moved to %s, but this statement instead declares that it moved to %s.\n\nEach %s can move to only one destination %s.",
++					first.Statement.DeclRange.StartString(), absFrom, absTo, absOtherTo,
++					absFrom.Noun(), absFrom.ShortNoun(),
++				),
++				Subject: stepTaken.Statement.DeclRange.ToHCL().Ptr(),
++			})
+ 		}
+-		p.planCtx.recordedMoves.Put(ret.From, ret.To)
++		p.planCtx.recordedMoves.Put(ret.From, stepTaken)
+ 		p.planCtx.moveMu.Unlock()
+ 	}
+ 
+@@ -205,28 +289,41 @@ func (p *planGlue) LocatePreviousState(ctx context.Context, addr addrs.AbsResour
+ }
+ 
+ func (p *planGlue) LocateExecutedMove(addr addrs.AbsResourceInstance) *addrs.AbsResourceInstance {
+-	to, ok := p.planCtx.recordedMoves.GetOk(addr)
++	step, ok := p.planCtx.recordedMoves.GetOk(addr)
+ 	if ok {
+-		return &to
++		return new(step.FinalTo())
+ 	}
+ 	return nil
+ }
+ 
+ func (p *planGlue) LocateUnexecutedMove(ctx context.Context, addr addrs.AbsResourceInstance) (*addrs.AbsResourceInstance, tfdiags.Diagnostics) {
+-	potentialMoves, diags := p.locateMovesFor(ctx, addr, false)
++	potentialMoves, diags := p.locateExplicitMovesFor(ctx, addr, false)
+ 	if diags.HasErrors() {
+ 		return nil, diags
+ 	}
+ 
++	// Add implicit move
++	if implicitAddr := p.oracle.DetectImplicitMoveForAddress(ctx, addr); implicitAddr != nil {
++		// TODO We only want to use an implicit move if there is no explicit move already defined
++		if todo := true; todo {
++			var approxSrcRange tfdiags.SourceRange // TODO
++			potentialMoves = append(potentialMoves, &moveStep{
++				From: *implicitAddr,
++				To:   potentialMoves[0], //NOP is always first
++				Statement: refactoring.MoveStatement{
++					From:      addrs.ImpliedMoveStatementEndpoint(implicitAddr, approxSrcRange),
++					To:        addrs.ImpliedMoveStatementEndpoint(addr, approxSrcRange),
++					Implied:   true,
++					DeclRange: approxSrcRange,
++				},
++			})
++		}
++	}
++
+ 	// Calculate the potential end addresses
+ 	toAddresses := addrs.MakeSet[addrs.AbsResourceInstance]()
+ 
+ 	for _, move := range potentialMoves {
+-		if move.Statement.Implied {
+-			// TODO TestContext2Apply_scaleInMultivarRef
+-			// Implicit moves should apply here, but ony when the resource block exists
+-			continue
+-		}
+ 		if move.From.Equal(addr) {
+ 			// Ignore nop move
+ 			continue
+@@ -239,9 +336,13 @@ func (p *planGlue) LocateUnexecutedMove(ctx context.Context, addr addrs.AbsResou
+ 		return nil, diags
+ 	}
+ 	if len(toAddresses) == 1 {
+-		for _, addr := range toAddresses {
+-			return &addr, diags
++		toAddr := slices.Collect(toAddresses.All())[0]
++		// Check if this move was previously blocked
++		if p.planCtx.blockedMoves.Has(addr) {
++			return nil, diags
+ 		}
++
++		return &toAddr, diags
+ 	}
+ 	panic("TODO untested")
+ 	return nil, diags.Append(fmt.Errorf("Multiple destinations!"))
+@@ -270,70 +371,72 @@ func (p *planContext) BlockedMoveDiags() tfdiags.Diagnostics {
+ 	)}
+ }
+ 
+-func invertInstanceKey(key addrs.InstanceKey) addrs.InstanceKey {
+-	if key == addrs.NoKey {
+-		return addrs.IntKey(0)
+-	}
+-	if ik, ok := key.(addrs.IntKey); ok && ik == 0 {
+-		return addrs.NoKey
+-	}
+-	return key
+-}
+-
+-func implicitAddrsFor(addr addrs.AbsResourceInstance) iter.Seq[addrs.AbsResourceInstance] {
+-	return func(yield func(addrs.AbsResourceInstance) bool) {
+-		for implicit := range implicitAddrsForInternal(addr) {
+-			if implicit.Equal(addr) {
+-				continue
++func (p *planContext) DetectImplicitStateMoveForAddress(addr addrs.AbsResourceInstance) *addrs.AbsResourceInstance {
++	var currentStep []addrs.ModuleInstance
++	var nextStep []addrs.ModuleInstance
++
++	// Start with the root module
++	currentStep = append(currentStep, addrs.RootModuleInstance)
++	for _, part := range addr.Module {
++		for _, currentAddr := range currentStep {
++			// Add alternate
++			if part.InstanceKey == addrs.NoKey {
++				nextStep = append(nextStep, currentAddr.Child(part.Name, addrs.IntKey(0)))
+ 			}
+-			if !yield(implicit) {
+-				return
++			if ik, ok := part.InstanceKey.(addrs.IntKey); ok && ik == 0 {
++				nextStep = append(nextStep, currentAddr.Child(part.Name, addrs.NoKey))
+ 			}
++
++			// Add standard
++			nextStep = append(nextStep, currentAddr.Child(part.Name, part.InstanceKey))
+ 		}
++		// Swap and clear next
++		currentStep, nextStep = nextStep, currentStep
++		nextStep = nextStep[:0]
+ 	}
+-}
+-func implicitAddrsForInternal(addr addrs.AbsResourceInstance) iter.Seq[addrs.AbsResourceInstance] {
+-	// TODO should this validate that enabled/count/for_each is available given the configuration?
+-	if len(addr.Module) > 0 {
+-		part := addr.Module[0]
+-		rest := addr.Module[1:]
+-		partInvert := addrs.ModuleInstanceStep{
+-			Name:        part.Name,
+-			InstanceKey: invertInstanceKey(part.InstanceKey),
+-		}
+-		subImplicit := implicitAddrsForInternal(addrs.AbsResourceInstance{
+-			Resource: addr.Resource,
+-			Module:   rest,
+-		})
+-		return func(yield func(addrs.AbsResourceInstance) bool) {
+-			for implicit := range subImplicit {
+-				if !yield(addrs.AbsResourceInstance{
+-					Resource: implicit.Resource,
+-					Module:   append([]addrs.ModuleInstanceStep{part}, implicit.Module...),
+-				}) {
+-					return
+-				}
+-				if part.InstanceKey == partInvert.InstanceKey {
+-					continue
+-				}
+-				if !yield(addrs.AbsResourceInstance{
+-					Resource: implicit.Resource,
+-					Module:   append([]addrs.ModuleInstanceStep{partInvert}, implicit.Module...),
+-				}) {
+-					return
+-				}
+-			}
++
++	var modAddr addrs.ModuleInstance
++	for _, modAddr = range currentStep {
++		if p.prevRoundState.Module(modAddr) != nil {
++			// Found it!
++			break
+ 		}
+-	} else {
+-		return func(yield func(addrs.AbsResourceInstance) bool) {
+-			if !yield(addr) {
+-				return
+-			}
+-			inverted := addrs.AbsResourceInstance{Resource: addrs.ResourceInstance{Resource: addr.Resource.Resource, Key: invertInstanceKey(addr.Resource.Key)}}
+-			if inverted.Resource.Key == addr.Resource.Key {
+-				return
+-			}
+-			_ = yield(inverted)
++	}
++
++	mod := p.prevRoundState.Module(modAddr)
++	if mod == nil {
++		return nil
++	}
++	resource := mod.Resource(addr.Resource.Resource)
++
++	if resource == nil {
++		return nil
++	}
++
++	// Find potential instances
++	normal := addr.Resource
++	invert := addr.Resource
++
++	if invert.Key == addrs.NoKey {
++		// Try NoKey -> 0
++		// TODO check iteration type
++		invert.Key = addrs.IntKey(0)
++	} else if ik, ok := invert.Key.(addrs.IntKey); ok && ik == 0 {
++		// Try 0 -> NoKey
++		// TODO check iteration type
++		invert.Key = addrs.NoKey
++	}
++
++	instances := resource.Instances
++	if _, ok := instances[invert.Key]; ok {
++		return new(resource.Addr.Instance(invert.Key))
++	}
++	if _, ok := instances[normal.Key]; ok {
++		newAddr := resource.Addr.Instance(normal.Key)
++		if !newAddr.Equal(addr) {
++			return &newAddr
+ 		}
+ 	}
++
++	return nil
+ }
+diff --git a/internal/lang/eval/config_plan_oracle.go b/internal/lang/eval/config_plan_oracle.go
+index d63e5ab..c5ab462 100644
+--- a/internal/lang/eval/config_plan_oracle.go
++++ b/internal/lang/eval/config_plan_oracle.go
+@@ -56,6 +56,10 @@ func (o *PlanningOracle) MoveStatementsFor(ctx context.Context, addr addrs.AbsRe
+ 	return results
+ }
+ 
++func (o *PlanningOracle) DetectImplicitMoveForAddress(ctx context.Context, addr addrs.AbsResourceInstance) *addrs.AbsResourceInstance {
++	return o.root.DetectImplicitMoveForAddress(ctx, addr)
++}
++
+ // ResourceInstanceObjectMeta returns whatever metadata applies to the
+ // given resource instance object based only on information available in
+ // the configuration.
+diff --git a/internal/lang/eval/internal/evalglue/module_instance.go b/internal/lang/eval/internal/evalglue/module_instance.go
+index 992ecad..ca9dee1 100644
+--- a/internal/lang/eval/internal/evalglue/module_instance.go
++++ b/internal/lang/eval/internal/evalglue/module_instance.go
+@@ -183,6 +183,8 @@ type CompiledModuleInstance interface {
+ 	// resource.
+ 	ResourceInstancesForResource(ctx context.Context, addr addrs.Resource) iter.Seq[*configgraph.ResourceInstance]
+ 
++	DetectImplicitMoveForAddress(ctx context.Context, addr addrs.AbsResourceInstance) *addrs.AbsResourceInstance
++
+ 	// ProviderInstances returns a sequence of all of the provider instances
+ 	// declared in the module.
+ 	//
+diff --git a/internal/lang/eval/internal/tofu2024/module_instance.go b/internal/lang/eval/internal/tofu2024/module_instance.go
+index fcc4625..a23dd54 100644
+--- a/internal/lang/eval/internal/tofu2024/module_instance.go
++++ b/internal/lang/eval/internal/tofu2024/module_instance.go
+@@ -390,3 +390,65 @@ func (c *CompiledModuleInstance) AnnounceAllGraphevalRequests(announce func(work
+ func (c *CompiledModuleInstance) GetMoveStatements() []refactoring.MoveStatement {
+ 	return c.moveStatements
+ }
++
++func (c *CompiledModuleInstance) DetectImplicitMoveForAddress(ctx context.Context, addr addrs.AbsResourceInstance) *addrs.AbsResourceInstance {
++	if len(c.moduleInstanceNode.Addr) < len(addr.Module) {
++		// Find child module and recurse
++		childStep := addr.Module[len(c.moduleInstanceNode.Addr)]
++		childCall := addrs.ModuleCall{Name: childStep.Name}
++
++		if instance := c.ChildModuleInstance(ctx, addrs.ModuleCallInstance{Call: childCall, Key: childStep.InstanceKey}); instance != nil {
++			return instance.DetectImplicitMoveForAddress(ctx, addr)
++		}
++
++		if childStep.InstanceKey == addrs.NoKey {
++			// Try NoKey -> 0
++			// TODO check iteration type
++			if instance := c.ChildModuleInstance(ctx, addrs.ModuleCallInstance{Call: childCall, Key: addrs.IntKey(0)}); instance != nil {
++				return instance.DetectImplicitMoveForAddress(ctx, addr)
++			}
++		} else if ik, ok := childStep.InstanceKey.(addrs.IntKey); ok && ik == 0 {
++			// Try 0 -> NoKey
++			// TODO check iteration type
++			if instance := c.ChildModuleInstance(ctx, addrs.ModuleCallInstance{Call: childCall, Key: addrs.NoKey}); instance != nil {
++				return instance.DetectImplicitMoveForAddress(ctx, addr)
++			}
++		}
++		// No child instance found
++		return nil
++	}
++
++	resource := c.Resource(ctx, addr.Resource.Resource)
++	if resource == nil {
++		return nil
++	}
++
++	// Find potential instances
++	normal := addr.Resource
++	invert := addr.Resource
++
++	if invert.Key == addrs.NoKey {
++		// Try NoKey -> 0
++		// TODO check iteration type
++		invert.Key = addrs.IntKey(0)
++	} else if ik, ok := invert.Key.(addrs.IntKey); ok && ik == 0 {
++		// Try 0 -> NoKey
++		// TODO check iteration type
++		invert.Key = addrs.NoKey
++	}
++
++	instances := resource.Instances(ctx)
++	if len(instances) == 0 && invert.Key != normal.Key {
++		// count == 0 || enabled == false
++		return new(resource.Addr.Instance(invert.Key))
++	}
++
++	if ri, ok := instances[normal.Key]; ok {
++		return new(ri.Addr)
++	}
++	if ri, ok := instances[invert.Key]; ok {
++		return new(ri.Addr)
++	}
++
++	return nil
++}
