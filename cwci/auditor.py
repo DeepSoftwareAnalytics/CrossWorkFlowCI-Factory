@@ -1459,6 +1459,8 @@ RUBRIC += """Use evidence IDs to prevent transcription errors. In historical_err
 diagnostic, in witness_lines select D IDs of necessary changed lines, and in edge.quote select the D or S ID of
 the supporting source line. Copy IDs without brackets. For changed evidence cite the same D ID in both fields.
 Path, side and the causal explanation are still required. Use an exact log substring only if no diagnostic ID fits.
+Use concise matching node names in dependency_chain and edges (with len(edges) == len(dependency_chain) - 1 so
+edge i connects dependency_chain[i] -> dependency_chain[i+1]).
 When decision is insufficient because an unchanged intermediate component, caller, dispatcher or specific file:line
 range is missing from source_context, list up to 3 exact file paths, path:line anchors, or symbol identifiers in
 missing_queries; otherwise return [] for missing_queries.
@@ -1518,6 +1520,19 @@ def semantic_packet_evidence(row, minimum):
     return None, None
 
 
+def _edge_node_anchored(label, chain_nodes, chain_tokens, peer_nodes):
+    norm = label.strip().casefold()
+    if not norm:
+        return False
+    if norm in peer_nodes:
+        return True
+    for node in chain_nodes:
+        if norm in node or node in norm:
+            return True
+    toks = {t for t in re.findall(r"[a-z0-9_]{3,}", norm) if t not in {"the", "and", "for", "with", "from", "that", "this"}}
+    return bool(toks and (toks & chain_tokens))
+
+
 def check_result(result, packet, files):
     decision = result["decision"]
     if decision not in ("hard","simple"):
@@ -1536,16 +1551,36 @@ def check_result(result, packet, files):
         chain = [node.strip() for node in result["dependency_chain"]]
         edges = result["edges"]
         if (len(set(chain)) != len(chain) or len(chain)<2 or not all(chain) or
-            len(edges)!=len(chain)-1 or not result["regression_constraint"].strip()):
+            not edges or not result["regression_constraint"].strip()):
             return None, "incomplete_chain"
+        exact_linear = (
+            len(edges) == len(chain) - 1
+            and all((e.get("producer"), e.get("consumer")) == (p, c) for p, c, e in zip(chain, chain[1:], edges))
+        )
+        chain_lower = [n.casefold() for n in chain]
+        chain_tokens = {
+            t for n in chain_lower for t in re.findall(r"[a-z0-9_]{3,}", n)
+            if t not in {"the", "and", "for", "with", "from", "that", "this"}
+        }
         anchors = set()
         cited_change = False
         canonical = []
-        for producer, consumer, edge in zip(chain, chain[1:], edges):
+        for idx, edge in enumerate(edges):
+            prod = (edge.get("producer") or "").strip()
+            cons = (edge.get("consumer") or "").strip()
             path, side = edge["path"], edge["side"]
             quote = citations.resolve(edge["quote"], path=path, side=side)
-            if ((edge["producer"], edge["consumer"]) != (producer, consumer) or not edge["effect"].strip()
-                    or side not in ("wrong", "right") or not quote or (path, quote) in anchors):
+            if not prod or not cons or prod.casefold() == cons.casefold() or not edge["effect"].strip():
+                return None, "unverified_edge"
+            if not exact_linear:
+                other_nodes = {
+                    (other.get(role) or "").strip().casefold()
+                    for j, other in enumerate(edges) if j != idx for role in ("producer", "consumer")
+                }
+                if not (_edge_node_anchored(prod, chain_lower, chain_tokens, other_nodes)
+                        and _edge_node_anchored(cons, chain_lower, chain_tokens, other_nodes)):
+                    return None, "unverified_edge"
+            if side not in ("wrong", "right") or not quote or (path, quote) in anchors:
                 return None, "unverified_edge"
             canonical.append(dict(edge, quote=quote))
             anchors.add((path,quote))

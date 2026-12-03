@@ -111,6 +111,15 @@ class ReviewTests(unittest.TestCase):
         two_node = dict(verdict, dependency_chain=["alias", "deserializer"], edges=[verdict["edges"][0]])
         self.assertIsNotNone(verified(two_node, packet, {}))
         self.assertIsNone(verified(dict(two_node, dependency_chain=["alias", "alias"]), packet, {}))
+        descriptive_chain = dict(
+            verdict,
+            dependency_chain=[
+                "alias (legacy key mapping in load.py)",
+                "deserializer (resolves identifier)",
+                "message (asserted by test_load.py)",
+            ],
+        )
+        self.assertIsNotNone(verified(descriptive_chain, packet, {}))
         for field, value in (("path", "missing.py"), ("consumer", "elsewhere"), ("side", "right"), ("quote", "unrelated line")):
             bad = copy.deepcopy(verdict)
             bad["edges"][1][field] = value
