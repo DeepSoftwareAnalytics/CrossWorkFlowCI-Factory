@@ -95,70 +95,211 @@ def _scrub_host_paths_in_lock(dst_task: Path) -> None:
         lock_path.write_text(json.dumps(lock, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def _extract_task_row(task_dir: Path) -> dict[str, Any]:
+def _lookup_harvest_meta(state_dir: Path | None, repo: str, right: str) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    if not state_dir or not repo or not right:
+        return out
+    acc_dir = state_dir / "harbor-intake" / "campaign-100" / "accepted" / repo.replace("/", "__")
+    acc_file = acc_dir / f"{right}.json"
+    if acc_file.is_file():
+        try:
+            ad = json.loads(acc_file.read_bytes())
+            if ad.get("wrong"):
+                out["wrong"] = str(ad["wrong"])
+            if ad.get("right"):
+                out["right"] = str(ad["right"])
+        except Exception:
+            pass
+    pdir = state_dir / "harvest" / "pairs" / repo.replace("/", "__")
+    if pdir.is_dir():
+        for c in pdir.glob("*/candidate.json"):
+            try:
+                cd = json.loads(c.read_bytes())
+            except Exception:
+                continue
+            if cd.get("right") == right:
+                if cd.get("wrong"):
+                    out.setdefault("wrong", str(cd["wrong"]))
+                out["streak"] = max(int(out.get("streak", 1)), int(cd.get("fail_streak", 1) or 1))
+                out["num_commits"] = max(int(out.get("num_commits", 1)), int(cd.get("num_commits", 1) or 1))
+                wfs = cd.get("workflows") or []
+                if wfs and wfs[0].get("wrong_run"):
+                    out.setdefault("fail_run", str(wfs[0]["wrong_run"]))
+                break
+    return out
+
+
+def _extract_task_row(task_dir: Path, *, state_dir: Path | None = None, prior_rows: dict[str, dict[str, str]] | None = None) -> dict[str, Any]:
     slug = task_dir.name
     lock = json.loads((task_dir / "environment.lock.json").read_bytes()) if (task_dir / "environment.lock.json").is_file() else {}
     plan = json.loads((task_dir / "workflow-plan.json").read_bytes()) if (task_dir / "workflow-plan.json").is_file() else []
     ck = json.loads((task_dir / "stage2-checklist.json").read_bytes()) if (task_dir / "stage2-checklist.json").is_file() else {}
+    ws = json.loads((task_dir / "workflow-scope.json").read_bytes()) if (task_dir / "workflow-scope.json").is_file() else {}
     repo = str(lock.get("repository") or "")
-    pair_str = str(ck.get("pair") or "")
-    if not repo and "@" in pair_str:
-        repo = pair_str.split("@", 1)[0]
+    wrong = str(lock.get("wrong") or "")
     right = str(lock.get("right") or "")
-    if not right and ".." in pair_str:
-        right = pair_str.rsplit("..", 1)[1]
+    for pair_src in (ck.get("pair"), ws.get("pair")):
+        pair_str = str(pair_src or "")
+        if "@" in pair_str:
+            r_part, rng = pair_str.split("@", 1)
+            repo = repo or r_part
+            if ".." in rng:
+                w_part, rt_part = rng.split("..", 1)
+                wrong = wrong or w_part
+                right = right or rt_part
+    if state_dir and (not repo or not right or not wrong):
+        acc_dir = state_dir / "harbor-intake" / "campaign-100" / "accepted"
+        if acc_dir.is_dir():
+            for p in acc_dir.glob("*/*.json"):
+                try:
+                    ad = json.loads(p.read_bytes())
+                except Exception:
+                    continue
+                if Path(str(ad.get("task") or "")).name == slug:
+                    repo = str(ad.get("repository") or "")
+                    wrong = wrong or str(ad.get("wrong") or "")
+                    right = right or str(ad.get("right") or "")
+                    break
+    hmeta = _lookup_harvest_meta(state_dir, repo, right)
+    wrong = wrong or hmeta.get("wrong", "")
+    right = right or hmeta.get("right", "")
+    fail_run = hmeta.get("fail_run", "")
+    streak = int(hmeta.get("streak", 1) or 1)
+    num_commits = int(hmeta.get("num_commits", 1) or 1)
+    prior = (prior_rows or {}).get(slug) or {}
+    if not fail_run and prior.get("fail_run"):
+        fail_run = prior["fail_run"]
+    if not wrong and prior.get("wrong"):
+        wrong = prior["wrong"]
+    if not right and prior.get("right"):
+        right = prior["right"]
+
     tools = sorted({
-        t for job in (plan if isinstance(plan, list) else [])
-        for t in (job.get("tools") or {}).keys()
+        f"{t.capitalize()} {v}" if v else t.capitalize()
+        for job in (plan if isinstance(plan, list) else [])
+        for t, v in (job.get("tools") or {}).items()
         if t != "system"
     })
-    stack = ", ".join(tools) if tools else "linux"
+    svcs = sorted({
+        str(s.get("image") or s.get("kind"))
+        for job in (plan if isinstance(plan, list) else [])
+        for s in (job.get("services") or ())
+    })
+    wfs_cnt = len({j.get("path") for j in (plan if isinstance(plan, list) else []) if j.get("path")}) or len(lock.get("workflows") or ())
     jobs_cnt = len(plan) if isinstance(plan, list) else 0
+    topo_parts = []
+    if tools:
+        topo_parts.append(" + ".join(tools))
+    else:
+        topo_parts.append("Linux Offline CI")
+    if svcs:
+        topo_parts.append("**" + " + ".join(svcs) + "**")
+    if wfs_cnt >= 2:
+        topo_parts.append(f"**{wfs_cnt} Workflows / {jobs_cnt} Jobs**")
+    elif jobs_cnt >= 2:
+        topo_parts.append(f"{jobs_cnt} Jobs")
+
     patch_path = task_dir / "solution" / "reference.patch"
     files_cnt = 0
     eff_lines = 0
     if patch_path.is_file():
         ptxt = patch_path.read_text(encoding="utf-8", errors="replace")
         summary = core.substantive_patch_summary(ptxt)
-        files_cnt = len(summary)
+        raw_files = [ln.partition(" b/")[2].strip() for ln in ptxt.splitlines() if ln.startswith("diff --git ")]
+        files_cnt = max(len(summary), len(set(raw_files)))
         eff_lines = core.effective_lines(summary)
-    hops = int(((ck.get("checks") or {}).get("causal_review") or {}).get("chain_nodes") or 3)
     return {
         "slug": slug,
         "repo": repo or slug,
-        "paradigm": "new_upstream_actions",
-        "stack": stack,
-        "jobs": jobs_cnt,
+        "topology": " + ".join(topo_parts),
+        "wrong": wrong,
+        "right": right,
+        "fail_run": fail_run,
+        "streak": streak,
+        "num_commits": num_commits,
         "files": files_cnt,
         "eff_lines": eff_lines,
-        "hops": hops,
-        "right": right,
+        "jobs": jobs_cnt,
+        "wfs": wfs_cnt,
     }
 
 
-def regenerate_catalog(repo_dir: Path) -> tuple[int, int]:
-    """Regenerate docs/BENCHMARK_CATALOG.md and update counts in README.md from harbor_tasks/."""
-    tasks_dir = repo_dir / "harbor_tasks"
-    task_dirs = sorted(p for p in tasks_dir.iterdir() if p.is_dir() and not p.name.startswith(".")) if tasks_dir.is_dir() else []
-    rows = [_extract_task_row(td) for td in task_dirs]
-    repos = {r["repo"].casefold() for r in rows}
+def _parse_prior_catalog_links(catalog_path: Path) -> dict[str, dict[str, str]]:
+    prior: dict[str, dict[str, str]] = {}
+    if not catalog_path.is_file():
+        return prior
+    for ln in catalog_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not ln.startswith("|"):
+            continue
+        m_slug = re.search(r"\|\s*\d+\s*\|\s*`([^`]+)`\s*\|", ln)
+        if not m_slug:
+            continue
+        slug = m_slug.group(1)
+        entry: dict[str, str] = {}
+        m_run = re.search(r"\[Fail Run\]\((https://github\.com/[^)]+/actions/runs/\d+)\)", ln)
+        if m_run:
+            entry["fail_run"] = m_run.group(1)
+        m_cmp = re.search(r"\[Compare\]\(https://github\.com/[^)]+/compare/([0-9a-f]+)\.\.\.([0-9a-f]+)\)", ln)
+        if m_cmp:
+            entry["wrong"] = m_cmp.group(1)
+            entry["right"] = m_cmp.group(2)
+        if entry:
+            prior[slug] = entry
+    return prior
 
-    lines = [
-        f"# Benchmark Catalog ({len(rows)} QA-Verified Real GitHub Actions CI Tasks)",
-        "",
-        f"All **{len(rows)}** tasks in [`harbor_tasks/`](../harbor_tasks) come strictly from **real upstream GitHub Actions CI failure → developer fix → success episodes** (`new_upstream_actions`, zero synthetic/constructed PR backports) across **{len(repos)}** public repositories. Every task passed causal audit (`stage2-checklist.json`) plus offline 3-control Harbor verification (`nop == 0`, `oracle == 1`, `developer == 1`, exact normalized historical diagnostic match).",
-        "",
-        "| # | Task Slug | Repository | Paradigm | Stack | Jobs | Files | Eff. Lines | Causal Hops | Repair Commit |",
-        "|---:|---|---|---|---|---:|---:|---:|---:|---|",
+
+def _format_catalog_table_rows(rows: list[dict[str, Any]]) -> list[str]:
+    table = [
+        "| # | Task Slug | 仓库 & 架构拓扑 | 失败 → 修复范围 | GitHub Actions 失败 Run & Compare | QA (`nop`/`oracle`/`developer`) |",
+        "|---|---|---|---|---|---|",
     ]
     for idx, r in enumerate(rows, 1):
-        commit_col = f"[`{r['right'][:8]}`](https://github.com/{r['repo']}/commit/{r['right']})" if r["right"] else "—"
-        files_col = str(r["files"]) if r["files"] else "—"
-        lines.append(
-            f"| {idx} | `{r['slug']}` | `{r['repo']}` | `{r['paradigm']}` | `{r['stack']}` | "
-            f"{r['jobs']} | {files_col} | {r['eff_lines']} | {r['hops']} | {commit_col} |"
-        )
-    (repo_dir / "docs" / "BENCHMARK_CATALOG.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        repo_cell = f"`{r['repo']}`<br>{r['topology']}"
+        scope_parts = []
+        if r["num_commits"] >= 2:
+            scope_parts.append(f"{r['num_commits']} commits")
+        if r["files"] > 0:
+            scope_parts.append(f"{r['files']} files")
+        if r["eff_lines"] > 0:
+            scope_parts.append(f"{r['eff_lines']}L")
+        scope_text = "**" + " / ".join(scope_parts) + "**" if scope_parts else "—"
+        if r["streak"] >= 2:
+            scope_text += f"（`streak={r['streak']}`）"
+        links = []
+        if r["fail_run"]:
+            links.append(f"[Fail Run]({r['fail_run']})")
+        if r["wrong"] and r["right"] and "/" in r["repo"]:
+            links.append(f"[Compare](https://github.com/{r['repo']}/compare/{r['wrong'][:12]}...{r['right'][:12]})")
+        elif r["right"] and "/" in r["repo"]:
+            links.append(f"[Commit](https://github.com/{r['repo']}/commit/{r['right'][:12]})")
+        link_cell = " · ".join(links) if links else "—"
+        table.append(f"| {idx} | `{r['slug']}` | {repo_cell} | {scope_text} | {link_cell} | `0.0` / `1.0` / `1.0` |")
+    return table
+
+
+def regenerate_catalog(repo_dir: Path, *, state_dir: Path | None = None) -> tuple[int, int]:
+    """Regenerate docs/BENCHMARK_CATALOG.md and README.md task table in the clean 6-column catalog format."""
+    tasks_dir = repo_dir / "harbor_tasks"
+    catalog_path = repo_dir / "docs" / "BENCHMARK_CATALOG.md"
+    prior_links = _parse_prior_catalog_links(catalog_path)
+    task_dirs = sorted(p for p in tasks_dir.iterdir() if p.is_dir() and not p.name.startswith(".")) if tasks_dir.is_dir() else []
+    rows = [_extract_task_row(td, state_dir=state_dir, prior_rows=prior_links) for td in task_dirs]
+    repos = {r["repo"].casefold() for r in rows}
+    table_lines = _format_catalog_table_rows(rows)
+
+    lines = [
+        "# CrossWorkFlowCI-Factory Pure-Linux Harbor Benchmark Catalog",
+        "",
+        "> 存储路径：`harbor_tasks/`",
+        '> 统一规范：Harbor `0.27.0`（`schema_version = "1.4"`）、**100% 真实 GitHub Actions CI 错误**（零构造题）、**零剧透 `instruction.md`**、**完整未删减原始 GHA 失败日志**（只读 `/ci_context/logs/`）、剥离 git history（`orphan baseline`）、**支持内核级 `[agent] network_mode = "allowlist"`**（配合 `scripts/egress_bridge_override.yaml`）、**`[verifier] network_mode = "no-network"`**、全部通过 `cwci lint-tasks` 与 **`nop=0.0` / `oracle=1.0` / `developer=1.0`** 三端 QA 门禁。',
+        "",
+        "---",
+        "",
+        f"## 高难纯 Linux CI/CD 题目清单（{len(rows)} 题 / {len(repos)} 仓库 · 多容器 / 级联多提交 / 多 Workflow 回归）",
+        "",
+        *table_lines,
+    ]
+    catalog_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     readme_path = repo_dir / "README.md"
     if readme_path.is_file():
@@ -178,16 +319,18 @@ def regenerate_catalog(repo_dir: Path) -> tuple[int, int]:
             f"# {len(rows)} QA-verified pure real-CI offline Harbor 1.4 tasks",
             txt,
         )
-        txt = re.sub(
-            r"## Benchmark Tasks Overview \(\d+ Real CI Tasks Across \d+ Repositories\)",
+        overview_block = "\n".join([
             f"## Benchmark Tasks Overview ({len(rows)} Real CI Tasks Across {len(repos)} Repositories)",
-            txt,
-        )
-        txt = re.sub(
-            r"- \*\*Real Upstream GitHub Actions CI Failures \(`new_upstream_actions`\)\*\*: `\d+` tasks",
-            f"- **Real Upstream GitHub Actions CI Failures (`new_upstream_actions`)**: `{len(rows)}` tasks",
-            txt,
-        )
+            "",
+            f"- **Real Upstream GitHub Actions CI Failures (`new_upstream_actions`)**: `{len(rows)}` tasks (all synthetic/constructed Tier-2 backport tasks removed; collection continues strictly on real CI episodes)",
+            "",
+            "See [`docs/BENCHMARK_CATALOG.md`](docs/BENCHMARK_CATALOG.md) for the full catalog:",
+            "",
+            *table_lines,
+            "",
+        ])
+        if "## Benchmark Tasks Overview" in txt:
+            txt = txt[:txt.index("## Benchmark Tasks Overview")] + overview_block
         readme_path.write_text(txt, encoding="utf-8")
     return len(rows), len(repos)
 
@@ -253,7 +396,7 @@ def publish_once(
         if not newly_added:
             return []
 
-        regenerate_catalog(repo_dir)
+        regenerate_catalog(repo_dir, state_dir=state_dir)
         paths_to_add = [f"harbor_tasks/{slug}" for slug, _ in newly_added] + [
             "docs/BENCHMARK_CATALOG.md",
             "README.md",
