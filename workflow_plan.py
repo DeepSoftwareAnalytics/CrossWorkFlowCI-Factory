@@ -75,7 +75,13 @@ def download_cache(wf, job, index):
     """A cold download cache is possible only when its consumer can populate it."""
     step = job["steps"][index]
     opts = step.get("with", {})
-    if (step.get("uses","").partition("@")[0] not in {"actions/cache","actions/cache/restore","actions/cache/save"}
+    action_name = step.get("uses", "").partition("@")[0]
+    if action_name == "Swatinem/rust-cache":
+        sid = step.get("id")
+        if sid and re.search(r"\bsteps\s*(?:\[|\*|\)|\.\s*(?:" + re.escape(sid) + r"\b|\*))", str(wf), re.I):
+            return False
+        return set(step) <= {"name", "uses", "id", "with", "if", "continue-on-error"}
+    if (action_name not in {"actions/cache","actions/cache/restore","actions/cache/save"}
             or set(step) - {"name","uses","id","with"} or set(opts) - {"path","key","restore-keys"}
             or not opts.get("key")):
         return False
@@ -103,28 +109,46 @@ def download_cache(wf, job, index):
     return bool(paths) and all(populated(p) for p in paths)
 
 
+def _matrix_scalar(val):
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, (int, float)):
+        return str(val)
+    return val
+
+
 def expand(matrix):
     if not isinstance(matrix, dict):
         raise Unsupported("dynamic matrix")
-    axes = {k:v for k,v in matrix.items() if k not in ("include","exclude")}
-    if any(not isinstance(v,list) or not v or any(not isinstance(x,str) for x in v) for v in axes.values()):
-        raise Unsupported("dynamic or nested matrix axis")
+    axes = {}
+    for k, v in matrix.items():
+        if k in ("include", "exclude"):
+            continue
+        if not isinstance(v, list) or not v:
+            raise Unsupported("dynamic or nested matrix axis")
+        norm_v = [_matrix_scalar(x) for x in v]
+        if any(not isinstance(x, str) for x in norm_v):
+            raise Unsupported("dynamic or nested matrix axis")
+        axes[k] = norm_v
     original = [dict(zip(axes,values)) for values in product(*axes.values())] if axes else ([{}] if not matrix.get("include") else [])
     def matching(item, row):
-        return all(row.get(k)==v for k,v in item.items())
+        return all(isinstance(v, (str, int, float, bool)) and row.get(k)==_matrix_scalar(v) for k,v in item.items())
     excluded = matrix.get("exclude",[])
-    original = [x for x in original if not any(matching(item,x) for item in excluded)]
+    original = [x for x in original if isinstance(x, dict) and not any(isinstance(item, dict) and matching(item,x) for item in excluded)]
     rows = [dict(x) for x in original]
     for item in matrix.get("include",[]):
-        if not isinstance(item,dict) or any(not isinstance(v,str) for v in item.values()):
+        if not isinstance(item,dict):
+            raise Unsupported("dynamic matrix include")
+        norm_item = {k: _matrix_scalar(v) for k, v in item.items()}
+        if any(not isinstance(v, str) for v in norm_item.values()):
             raise Unsupported("dynamic matrix include")
         matched=False
         for base,row in zip(original,rows):
-            if all(k not in base or base[k]==v for k,v in item.items()):
-                row.update(item)
+            if all(k not in base or base[k]==v for k,v in norm_item.items()):
+                row.update(norm_item)
                 matched=True
         if not matched:
-            rows.append(dict(item))
+            rows.append(dict(norm_item))
     if not rows or len(rows)>256:
         raise Unsupported("empty or oversized matrix")
     return rows

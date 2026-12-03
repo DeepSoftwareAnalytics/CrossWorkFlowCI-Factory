@@ -36,14 +36,17 @@ SCHEMA = object_schema(dict(
     incidental_changes=STRING, missing_queries=ARRAY))
 RUBRIC = """Assess the difficulty of the repair needed for the archived failure. Isolate the necessary
 changes from refactors, formatting, generated output and unrelated features. Explain incidental_changes.
-Hard requires a causal chain with at least three different named states, components or contracts.
+Hard requires LOW SIGNAL LOCALITY (the failure log does not hand the solver an obvious single-site mechanical fix)
+AND a verified causal chain with at least three different named states, components, passes, or contracts across
+multiple modules/layers (including database/broker/storage protocols, compiler/planner/typecheck passes, WASM/musl/32-bit
+ABI targets, polyglot FFI/IDL boundaries, memory-safety/race sanitizers, stateful property machines, or multi-package monorepos).
 For EACH adjacent edge specify its producer, consumer, the value/condition transmitted and how it
 causes the next observable behavior. Cite an exact substantive source line at its path and side,
 from an authenticated snippet or a diff hunk on that side. Cite distinct lines for distinct edges.
 At least one edge must cite a necessary changed line verbatim from witness_lines.
 An existing unchanged test is valid evidence. Data, configuration, dispatch and lifecycle dependencies
-need not be direct function calls. Explain the regression constraint and why one mechanical fix is
-insufficient. Size alone proves nothing. Quote at least one necessary changed line in witness_lines
+need not be direct function calls. Explain the regression constraint and why a localized 1-hop symptom patch
+fails or violates invariants. Size alone proves nothing. Quote at least one necessary changed line in witness_lines
 and one specific historical diagnostic in historical_error. For simple, identify the sufficient local
 change that explains the diagnostic independently of any unrelated churn. If evidence is insufficient
 for either verdict, say insufficient. Do not invent connections. Exclude suppressed checks, exploit

@@ -22,6 +22,8 @@ KINDS = {
     "mariadb": ("mariadb", 3306),
     "clickhouse": ("clickhouse", 9000),
     "clickhouse/clickhouse-server": ("clickhouse", 9000),
+    "rabbitmq": ("rabbitmq", 5672),
+    "memcached": ("memcached", 11211),
 }
 ENV_KEYS = {
     "postgres": {"POSTGRES_DB", "POSTGRES_USER", "POSTGRES_PASSWORD", "POSTGRES_HOST_AUTH_METHOD",
@@ -35,6 +37,8 @@ ENV_KEYS = {
                 "MYSQL_ROOT_HOST", "MYSQL_ALLOW_EMPTY_PASSWORD"},
     "clickhouse": {"CLICKHOUSE_DB", "CLICKHOUSE_USER", "CLICKHOUSE_PASSWORD",
                    "CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT"},
+    "rabbitmq": {"RABBITMQ_DEFAULT_USER", "RABBITMQ_DEFAULT_PASS", "RABBITMQ_DEFAULT_VHOST"},
+    "memcached": set(),
 }
 DEFAULT_PROBES = {
     "postgres": ["pg_isready"],
@@ -42,6 +46,8 @@ DEFAULT_PROBES = {
     "mysql": ["mysqladmin", "ping"],
     "mariadb": ["mariadb-admin", "ping"],
     "clickhouse": ["clickhouse-client", "-q", "SELECT 1"],
+    "rabbitmq": ["rabbitmq-diagnostics", "-q", "ping"],
+    "memcached": ["memcached", "-V"],
 }
 PORT = re.compile(r"\$\{\{\s*job\.services\.([\w-]+)\.ports\[(['\"]?)(\d+)\2\]\s*\}\}")
 
@@ -77,6 +83,15 @@ def health_config(options, kind):
             joined))
     elif kind == "clickhouse":
         supported = command in (["clickhouse-client", "-q", "SELECT 1"], ["clickhouse-client", "--query", "SELECT 1"])
+    elif kind == "rabbitmq":
+        supported = command in (
+            ["rabbitmq-diagnostics", "-q", "ping"],
+            ["rabbitmq-diagnostics", "ping"],
+            ["rabbitmq-diagnostics", "check_port_connectivity"],
+            ["rabbitmqctl", "status"],
+        )
+    elif kind == "memcached":
+        supported = command in (["memcached", "-V"], ["memcached", "--version"])
     else:
         supported = False
     if not supported:
@@ -157,6 +172,8 @@ def image_layers(plan, context, base, log):
             "mysql": ("mysqld",),
             "mariadb": ("mysqld", "mariadbd"),
             "clickhouse": ("/entrypoint.sh", ""),
+            "rabbitmq": ("rabbitmq-server",),
+            "memcached": ("memcached",),
         }[kind]
         valid_entry = entry[0] in (
             "docker-entrypoint.sh", "/usr/local/bin/docker-entrypoint.sh", "/entrypoint.sh"
@@ -171,8 +188,10 @@ def image_layers(plan, context, base, log):
             "mysql": ("/var/lib/mysql",),
             "mariadb": ("/var/lib/mysql",),
             "clickhouse": ("/var/lib/clickhouse",),
+            "rabbitmq": ("/var/lib/rabbitmq",),
+            "memcached": (),
         }
-        if not volumes or not all(v in accepted[kind] or (kind == "clickhouse" and v == "/var/log/clickhouse-server") for v in volumes):
+        if kind != "memcached" and (not volumes or not all(v in accepted[kind] or (kind == "clickhouse" and v == "/var/log/clickhouse-server") for v in volumes)):
             raise Unsupported("unrecognized service image data volume: " + ref)
         if cfg.get("WorkingDir", "") not in ("", "/", volumes[0]):
             raise Unsupported("unrecognized service image working directory: " + ref)
@@ -232,6 +251,8 @@ service_start() {
       redis) identity=$(awk -F: '$1=="valkey"||$1=="redis" {print $1; exit}' "$root/etc/passwd"); sockets= ;;
       mysql|mariadb) identity=mysql; sockets=/var/run/mysqld ;;
       clickhouse) identity=clickhouse; sockets=/var/run/clickhouse-server ;;
+      rabbitmq) identity=rabbitmq; sockets= ;;
+      memcached) identity=memcache; sockets= ;;
     esac
     # Fail on overlap instead of accepting a probe answered by another service.
     if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then echo "service port $port in use"; return 1; fi

@@ -309,7 +309,7 @@ def make_inputs(plan, context, base, log, inventories=None):
     copies.extend(cli_copies)
     pins.update(cli_pins)
     families={tool for tool,_ in runtimes if tool != "system"}
-    if len(families)>1 and not (families.issubset({"python","node","go","rust"}) or families == {"java","node"}):
+    if len(families)>1 and not (families.issubset({"python","node","go","rust","java"}) or families == {"php","node"}):
         raise Unsupported("mixed base images require a compatible runtime adapter")
     lint_versions = {step["lint_ref"] for job in plan for step in job["steps"] if step.get("lint_ref")}
     if len(lint_versions)>1:

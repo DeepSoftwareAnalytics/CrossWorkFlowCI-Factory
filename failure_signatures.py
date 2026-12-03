@@ -19,7 +19,7 @@ def signature(log,changed=()):
         line=lines[i]
         if len(line)>3500 or not re.search(r"error|mismatch|argument|incompatible|cannot|coercion|undefined|provides package|could not import|return values?|context",line,re.I):
             continue
-        m=re.search(r"([\w./\\-]{1,350}\.(?:php|pyi?|[cm]?[jt]sx?|go|java|cs|cpp|cc|rs))(?::\d+(?::\d+)?|\(\d+,\d+\)|:\[\d+,\d+\])[:, ]+\s*(.{12,350})",line)
+        m=re.search(r"([\w./\\-]{1,350}\.(?:php|pyi?|[cm]?[jt]sx?|go|java|cs|cpp|cc|cxx|c|h|hpp|rs|proto))(?::\d+(?::\d+)?|\(\d+,\d+\)|:\[\d+,\d+\])[:, ]+\s*(.{12,350})",line)
         if not m:
             continue
         name=m[1].replace("\\","/").split("/")[-1]
@@ -78,6 +78,49 @@ def signature(log,changed=()):
         loc = re.search(r"([\w.-]+_test\.go:\d+(?::\s*[^\n]{1,120})?)", before)
         if loc and not re.search(r"0x[a-f\d]{7,}|timed out|connection refused|\x1b|\d\d:\d\d:\d\d", loc[1], re.I):
             return [[m[1]], [loc[1].strip()]]
+    # Rustc / Cargo structured compiler error: error[E0xxx]: ... --> path.rs:line:col
+    for m in re.finditer(r"(?m)^(error\[E\d{4}\]:\s+[^\n]{8,140})\s*\n\s*-->\s*([\w./\\-]+\.rs:\d+)", log):
+        fname = Path(m[2].split(":")[0].replace("\\", "/")).name
+        if not stems or fname in stems:
+            return [[m[1].strip()], [m[2].split(":")[0].replace("\\", "/")]]
+    # Sanitizers: UBSan (`file.c:line:col: runtime error: ...`), ASan, TSan, and Go `-race` (`WARNING: DATA RACE`)
+    for m in re.finditer(r"(?m)([\w./\\-]+\.(?:c|cc|cpp|cxx|h|hpp|rs):\d+):\d+:\s*(runtime error:\s+[^\n]{8,140})", log):
+        clean_ub = re.sub(r"0x[0-9a-fA-F]+", "", m[2]).strip()
+        if clean_ub:
+            return [[m[1].replace("\\", "/").split("/")[-1]], [clean_ub[:120]]]
+    for m in re.finditer(r"SUMMARY:\s+(AddressSanitizer|UndefinedBehaviorSanitizer|ThreadSanitizer):\s+([a-zA-Z0-9_-]+)\s+([^\n]{4,140})", log):
+        loc = re.search(r"([\w.-]+\.(?:c|cc|cpp|cxx|h|hpp|rs):\d+)", m[3])
+        if loc:
+            return [[f"SUMMARY: {m[1]}: {m[2]}"], [loc[1]]]
+    if "WARNING: DATA RACE" in log:
+        idx = log.find("WARNING: DATA RACE")
+        win = log[idx:idx + 3000]
+        fn = re.search(r"((?:Test|Fuzz)[\w/.-]+|[\w.-]+\.go:\d+)", win)
+        if fn:
+            return [["WARNING: DATA RACE"], [fn[1]]]
+    # GoogleTest (`[  FAILED  ] Suite.Test`) & CTest (`The following tests FAILED:`)
+    for m in re.finditer(r"(?m)^\[\s*FAILED\s*\]\s+([A-Za-z0-9_./]+\.[A-Za-z0-9_]+)", log):
+        before = log[max(0, m.start() - 2000):m.start()]
+        err = re.search(r"((?:Expected equality|Value of:|Failure|[\w.-]+\.(?:cc|cpp|cxx|c|h):\d+:).{4,120})", before)
+        if err and "0x" not in err[1]:
+            return [[f"[  FAILED  ] {m[1]}"], [err[1].strip()]]
+    if "The following tests FAILED:" in log:
+        idx = log.rfind("The following tests FAILED:")
+        win = log[idx:idx + 1500]
+        ct = re.search(r"\b\d+\s+-\s+([\w./:-]+)\s+\((Failed|Subprocess aborted|SEGFAULT|BAD_COMMAND)\)", win)
+        if ct:
+            return [["The following tests FAILED:"], [f"- {ct[1]} ({ct[2]})"]]
+    # Property-based & stateful testing (`Hypothesis`, `proptest`, `fast-check`)
+    for m in re.finditer(r"Falsifying example:\s+(test_[\w]+)\(", log):
+        after = log[m.end():m.end() + 2000]
+        err = re.search(r"((?:[\w.]+(?:Error|Exception):|assert\s+).{6,130})", after)
+        if err and "0x" not in err[1]:
+            return [[f"Falsifying example: {m[1]}("], [err[1].strip()]]
+    for m in re.finditer(r"(Property failed after \d+ tests)", log):
+        after = log[m.end():m.end() + 1500]
+        err = re.search(r"((?:Counterexample:|Error:|AssertionError:).{4,120})", after)
+        if err:
+            return [["Property failed after"], [err[1].split("\n")[0][:100].strip()]]
     patterns=[
         (r"thread '([^']+)' .*panicked",r"(assertion .{6,130}|left: .{4,120}|panicked at [^\n]{6,120})"),
         (r"(?:\d+\) |\[ERROR\] )([\w\\.$]+(?:::|\.)test[\w.$]+)",r"((?:[\w.]+(?:Error|Exception): |Failed asserting that ).{12,140})"),

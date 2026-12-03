@@ -22,14 +22,21 @@ from replay import ROOT, SOURCE, api as github_api, clean, save
 
 from patch_size import patch_summary, patch_line_ceiling, SKIP
 
-REPOS="""launchbadge/sqlx python/mypy go-gorm/gorm ClickHouse/clickhouse-go temporalio/sdk-go
+REPOS="""bytecodealliance/wasmtime wasmerio/wasmer tetratelabs/wazero extism/extism
+apache/datafusion pola-rs/polars duckdb/duckdb swc-project/swc oxc-project/oxc biomejs/biome
+open-policy-agent/opa cue-lang/cue google/cel-go bufbuild/buf bufbuild/protovalidate
+fluent/fluent-bit simdjson/simdjson fmtlib/fmt nlohmann/json facebook/zstd google/googletest libuv/libuv
+PyO3/pyo3 PyO3/maturin pybind/pybind11 wjakob/nanobind napi-rs/napi-rs apache/arrow-rs apache/arrow-go
+nats-io/nats-server nats-io/nats.go rabbitmq/amqp091-go etcd-io/raft hashicorp/raft tikv/raft-rs
+HypothesisWorks/hypothesis AltSysRq/proptest dubzzz/fast-check
+launchbadge/sqlx python/mypy go-gorm/gorm ClickHouse/clickhouse-go temporalio/sdk-go
 rollup/rollup promptfoo/promptfoo sqlalchemy/sqlalchemy astral-sh/ruff tokio-rs/tokio
 BerriAI/litellm DataDog/dd-trace-py open-telemetry/opentelemetry-go open-telemetry/opentelemetry-python
-prisma/prisma vitejs/vite grafana/k6 hashicorp/terraform-plugin-framework apache/datafusion
+prisma/prisma vitejs/vite grafana/k6 hashicorp/terraform-plugin-framework
 vectordotdev/vector BoundaryML/baml tiangolo/sqlmodel encode/django-rest-framework celery/celery
 psycopg/psycopg redis/go-redis jackc/pgx ent/ent golang-migrate/migrate pressly/goose
 seaql/sea-orm diesel-rs/diesel tonic-rs/tonic hyperium/tonic actix/actix-web tower-rs/tower
-pyo3/pyo3 PyO3/maturin cython/cython mypy/mypyc-wheels pydantic/pydantic pydantic/pydantic-core
+cython/cython mypy/mypyc-wheels pydantic/pydantic pydantic/pydantic-core
 narwhals-dev/narwhals python-attrs/attrs pypa/packaging pypa/wheel""".split() + """
 pallets/click pallets/werkzeug pallets/flask pytest-dev/pluggy pytest-dev/pytest httpie/cli
 encode/httpx encode/httpcore encode/starlette aio-libs/aiohttp python-jsonschema/jsonschema
@@ -56,7 +63,7 @@ date-fns/date-fns colinhacks/zod immerjs/immer vuejs/core zloirock/core-js
 munificent/craftinginterpreters unicode-org/icu4x json-c/json-c catchorg/Catch2
 lark-parser/lark pydantic/pydantic numpy/numpy scipy/scipy sympy/sympy""".split()
 STORE=ROOT/"harvest"
-STOP_WORDS=re.compile(r"coverage|dependabot|doc[s-]|label|fuzz|publish|stale|benchmark|codecov|codespell|typos|changelog|commitlint|markdownlint",re.I)
+STOP_WORDS=re.compile(r"coverage|dependabot|doc[s-]|label|oss-fuzz|publish|stale|benchmark|codecov|codespell|typos|changelog|commitlint|markdownlint",re.I)
 DEFAULT_BRANCHES={"main","master","trunk","develop","dev","staging","production","next","canary","gh-pages"}
 SUBSTANTIVE_CHECK_RE=re.compile(
     r"\b(?:test|tests|pytest|unittest|jest|vitest|mocha|ava|cargo\s+test|go\s+test|mvn\s+test|"

@@ -39,8 +39,24 @@ VERSION = hashlib.sha256(Path(__file__).read_bytes() + b"".join(
 def base(ref, log):
     args = ["docker", "image", "inspect", "-f", "{{json .RepoDigests}}", ref]
     result = subprocess.run(args, capture_output=True, text=True)
-    if result.returncode:
-        subprocess.run(["docker", "pull", ref], stdout=log, stderr=subprocess.STDOUT, check=True, timeout=900)
+    if result.returncode or not json.loads(result.stdout or "[]"):
+        candidates = [ref]
+        if "/" not in ref:
+            candidates.extend([f"docker.m.daocloud.io/library/{ref}", f"docker.1ms.run/library/{ref}"])
+        elif not ref.startswith(("ghcr.io/", "docker.")):
+            candidates.extend([f"docker.m.daocloud.io/{ref}", f"docker.1ms.run/{ref}"])
+        pulled = False
+        for attempt in range(3):
+            target = candidates[min(attempt, len(candidates) - 1)]
+            pull_res = subprocess.run(["docker", "pull", target], stdout=log, stderr=subprocess.STDOUT, timeout=900)
+            if pull_res.returncode == 0:
+                if target != ref:
+                    subprocess.run(["docker", "tag", target, ref], stdout=log, stderr=subprocess.STDOUT)
+                pulled = True
+                break
+            time.sleep(3 * (attempt + 1))
+        if not pulled:
+            subprocess.run(["docker", "pull", ref], stdout=log, stderr=subprocess.STDOUT, check=True, timeout=900)
         result = subprocess.run(args, capture_output=True, check=True, text=True)
     digests = json.loads(result.stdout)
     if not digests:
@@ -123,7 +139,7 @@ def build(row):
             if packages:
                 job["system_packages"] = sorted(set(job.get("system_packages", [])) | packages)
         families={lang for job in plan for lang in job["tools"]}
-        if len(families)>1 and not (families.issubset({"python","node","go","rust"}) or families == {"java","node"}):
+        if len(families)>1 and not (families.issubset({"python","node","go","rust","java"}) or families == {"php","node"}):
             raise workflow_plan.Unsupported("mixed toolchains require a compatible runtime adapter")
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
         save(receipt,dict(common,state="unsupported",reason=str(exc),updated=time.time()))

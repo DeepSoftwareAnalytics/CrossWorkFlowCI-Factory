@@ -127,11 +127,39 @@ def is_path_a_candidate(task, *, strict=False):
 
 
 COMPILER_CODEGEN_RE = re.compile(
-    r"(?:\.(?:c|cc|cpp|cxx|h|hpp|pyx|pxd|proto|s|asm)$|build\.rs$|mypyc|codegen|irbuild|bytecode|compiler|abi|i686|32bit)",
+    r"(?:mypyc|codegen|irbuild|bytecode|abi|i686|32bit|multilib|llvm|jit)",
+    re.I,
+)
+SANITIZER_SYSTEMS_RE = re.compile(
+    r"(?:\.(?:c|cc|cpp|cxx|h|hpp|s|asm)$|CMakeLists\.txt$|\.cmake$|asan|ubsan|tsan|sanitizer|valgrind|simd|allocator)",
+    re.I | re.M,
+)
+WASM_CROSS_RE = re.compile(
+    r"(?:\.wat$|\.wit$|wasm|wasi|musl|cross|embedded|no_std|target/)",
+    re.I | re.M,
+)
+POLYGLOT_FFI_IDL_RE = re.compile(
+    r"(?:\.(?:pyx|pxd|proto|thrift|fbs|avsc)$|build\.rs$|pyo3|maturin|pybind|nanobind|napi|cgo|ffi|jni|grpc|arrow)",
+    re.I | re.M,
+)
+PLANNER_SOLVER_RE = re.compile(
+    r"(?:optimizer|planner|pushdown|typecheck|inference|binder|checker|solver|ssa|cfg|ast/|parser/|lexer/|rego|cue|cel)",
+    re.I,
+)
+PROPERTY_SIM_RE = re.compile(
+    r"(?:hypothesis|proptest|quickcheck|fast[-_]?check|stateful|fuzz|corpus|shrink|simulation)",
+    re.I,
+)
+PROTOCOL_CONCURRENCY_RE = re.compile(
+    r"(?:raft|consensus|crdt|deadlock|race|mutex|semaphore|channel|stream|handshake|tls|http2|quic|pool|lease)",
     re.I,
 )
 SERVICE_DB_RE = re.compile(
     r"(?:\.sql$|/migrations?/|/migrator/|/schema/|postgres|mariadb|mysql|clickhouse|redis|valkey|docker-compose)",
+    re.I | re.M,
+)
+MESSAGING_STORAGE_RE = re.compile(
+    r"(?:rabbitmq|amqp|nats|kafka|memcached|minio|s3|broker|pubsub|queue)",
     re.I,
 )
 
@@ -142,8 +170,22 @@ def detect_hard_categories(task: dict) -> list[str]:
     joined = "\n".join(changed)
     if SERVICE_DB_RE.search(joined):
         cats.append("multi_service_topology")
+    if MESSAGING_STORAGE_RE.search(joined):
+        cats.append("messaging_storage_sidecar")
     if COMPILER_CODEGEN_RE.search(joined):
         cats.append("compiler_abi_codegen")
+    if SANITIZER_SYSTEMS_RE.search(joined):
+        cats.append("sanitizer_memory_safety")
+    if WASM_CROSS_RE.search(joined):
+        cats.append("wasm_cross_target")
+    if POLYGLOT_FFI_IDL_RE.search(joined):
+        cats.append("polyglot_ffi_idl")
+    if PLANNER_SOLVER_RE.search(joined):
+        cats.append("compiler_planner_solver")
+    if PROPERTY_SIM_RE.search(joined):
+        cats.append("property_stateful_simulation")
+    if PROTOCOL_CONCURRENCY_RE.search(joined):
+        cats.append("protocol_concurrency_state")
     pkg_roots = {
         "/".join(Path(p).parts[:2])
         for p in changed

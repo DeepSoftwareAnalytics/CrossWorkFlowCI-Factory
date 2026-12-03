@@ -250,6 +250,84 @@ class ResourceGcTests(unittest.TestCase):
         self.assertIn("monorepo_multi_module", cats)
         self.assertIn("cascading_repair_streak", cats)
 
+    def test_beyond_cibench_categories_signatures_and_compilers(self):
+        import failure_signatures
+        import harbor_intake
+        import harbor_services
+        from workflow_plan import plan_workflow
+
+        # 1. Rust Swatinem/rust-cache + wasm32/musl cross-targets + numeric/boolean matrix scalars
+        rust_wasm_wf = """jobs:
+  wasm-musl:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        target: [wasm32-wasip1, x86_64-unknown-linux-musl]
+        opt_level: [2]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.86.0
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --target ${{ matrix.target }}
+"""
+        jobs = plan_workflow(".github/workflows/wasm.yml", rust_wasm_wf)
+        self.assertEqual(len(jobs), 2)
+        self.assertEqual(jobs[0]["ecosystems"]["rust"]["targets"], ["wasm32-wasip1"])
+        self.assertEqual(jobs[1]["ecosystems"]["rust"]["targets"], ["x86_64-unknown-linux-musl"])
+
+        # 2. Message broker & distributed cache sidecars (RabbitMQ + Memcached)
+        brokers = harbor_services.service_plan(
+            {
+                "mq": {"image": "rabbitmq:3.13", "ports": ["5672:5672"], "env": {"RABBITMQ_DEFAULT_USER": "guest"}},
+                "mem": {"image": "memcached:1.6", "ports": ["11211:11211"]},
+            }
+        )
+        self.assertEqual([b["kind"] for b in brokers], ["rabbitmq", "memcached"])
+
+        # 3. Sanitizer, Go -race, Rustc E0xxx, GoogleTest, and Hypothesis stateful counterexample signatures
+        self.assertEqual(
+            failure_signatures.signature("src/parser.c:142:9: runtime error: signed integer overflow: 2147483647 + 1\n"),
+            [["parser.c:142"], ["runtime error: signed integer overflow: 2147483647 + 1"]],
+        )
+        self.assertEqual(
+            failure_signatures.signature("==================\nWARNING: DATA RACE\nWrite at 0x00c0001 by goroutine 7:\n  pkg.TestRaftLease()\n"),
+            [["WARNING: DATA RACE"], ["TestRaftLease"]],
+        )
+        self.assertEqual(
+            failure_signatures.signature("error[E0502]: cannot borrow `ctx` as mutable\n  --> crates/planner/src/opt.rs:88:12\n", changed=["crates/planner/src/opt.rs"]),
+            [["error[E0502]: cannot borrow `ctx` as mutable"], ["crates/planner/src/opt.rs"]],
+        )
+        self.assertEqual(
+            failure_signatures.signature("Falsifying example: test_stateful_wal_recovery(state=WalMachine())\nAssertionError: committed lsn lost\n"),
+            [["Falsifying example: test_stateful_wal_recovery("], ["AssertionError: committed lsn lost"]],
+        )
+
+        # 4. Extended 12-category detection
+        ext_cats = harbor_intake.detect_hard_categories(
+            {
+                "changed": {
+                    "src/allocator_asan.cc": {},
+                    "crates/wasm-runtime/build.rs": {},
+                    "proto/raft_consensus.proto": {},
+                    "planner/optimizer/pushdown.rs": {},
+                    "tests/proptest_stateful.rs": {},
+                    "broker/rabbitmq_consumer.go": {},
+                }
+            }
+        )
+        for expected_cat in (
+            "sanitizer_memory_safety",
+            "wasm_cross_target",
+            "polyglot_ffi_idl",
+            "protocol_concurrency_state",
+            "compiler_planner_solver",
+            "property_stateful_simulation",
+            "messaging_storage_sidecar",
+        ):
+            self.assertIn(expected_cat, ext_cats)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,7 +4,7 @@
 
 This repository includes:
 1. **End-to-End Collection & Synthesis Pipeline** (`*.py`, `scripts/`, `configs/`, `tests/`): Dual-tier acquisition combining multi-workflow Actions commit-pair mining (`Path A / B / C`) with a 6-gate PR backport & toolchain-bump constructor (`pr_backport_harvester.py`), offline multi-runtime Docker synthesis, 3-control Harbor admission (`nop=0, oracle=1, developer=1`), automatic campaign target stopping (`HARDCI_TARGET_ACCEPTED=100`), and a low-overhead DinD resource garbage collector (`harbor_resource_gc.py`).
-2. **53 QA-Verified Harbor Tasks** ([`harbor_tasks/`](harbor_tasks)): Spanning **33** distinct open-source repositories across Python, Go, TypeScript/Node.js, Rust, and PHP, each verified under `network_mode = "no-network"`.
+2. **55 QA-Verified Harbor Tasks** ([`harbor_tasks/`](harbor_tasks)): Spanning **34** distinct open-source repositories across Python, Go, TypeScript/Node.js, Rust, and PHP, each verified under `network_mode = "no-network"`.
 3. **Archived Legacy Collector** ([`old/`](old)): Previous repository snapshot preserved for reference.
 
 ---
@@ -56,11 +56,11 @@ CrossWorkFlowCI-Factory/
 │   └── harbor_resource_gc.py        # Adaptive container, temp-dir & BuildKit cache GC daemon
 ├── templates/harbor/                # Jinja2 zero-spoiler Harbor instruction templates
 ├── tests/                           # 97 unit tests covering gates, compilers, queues & GC
-├── harbor_tasks/                    # 53 QA-verified pure-Linux offline Harbor 1.4 tasks
+├── harbor_tasks/                    # 55 QA-verified pure-Linux offline Harbor 1.4 tasks
 ├── docs/
 │   ├── MINING_CRITERIA.md           # Dual-tier acquisition & 6 anti-invalid-task gates
 │   ├── HARBOR_PACKAGING_AND_EVAL.md # Multi-workflow compiler, anti-cheat & 3-control spec
-│   └── BENCHMARK_CATALOG.md         # Full catalog of all 53 accepted Harbor tasks
+│   └── BENCHMARK_CATALOG.md         # Full catalog of all 55 accepted Harbor tasks
 └── old/                             # Archived previous version of CrossWorkFlowCI-Factory
 ```
 
@@ -107,13 +107,13 @@ bash scripts/verify_harbor_tasks.sh <task-slug>
 
 ---
 
-## Benchmark Tasks Overview (53 Tasks Across 33 Repositories)
+## Benchmark Tasks Overview (55 Tasks Across 34 Repositories)
 
 - **Tier-2 Regression Test / Gate Backport (`pr_test_gate_backport`)**: `47` tasks
 - **Tier-1 Multi-Workflow PR Commit-Pairs (`path_a_pr`)**: `0` tasks
 - **Tier-2 Toolchain / Strictness Bump (`pr_toolchain_bump`)**: `2` tasks
 
-Sample tasks (see [`docs/BENCHMARK_CATALOG.md`](docs/BENCHMARK_CATALOG.md) for all **53** tasks):
+Sample tasks (see [`docs/BENCHMARK_CATALOG.md`](docs/BENCHMARK_CATALOG.md) for all **55** tasks):
 
 | Task Slug | Source Repo | Paradigm | Stack & Scope |
 |---|---|---|---|

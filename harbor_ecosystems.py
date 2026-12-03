@@ -91,8 +91,8 @@ def setup(step, read_file, pins, resolve):
                         raise Unsupported("unsupported pnpm archive integrity format")
                     details["sha512"] = integrity.split(".")[1]
         version = version or pins.get(name)
-    elif action == "dtolnay/rust-toolchain":
-        if set(opts) - {"toolchain", "components", "targets"}:
+    elif action == "dtolnay/rust-toolchain" or action == "actions-rs/toolchain":
+        if set(opts) - {"toolchain", "components", "targets", "profile", "override", "default"}:
             raise Unsupported("unsupported Rust toolchain inputs")
         name = "rust"
         version = resolve(opts.get("toolchain", revision))
@@ -116,7 +116,7 @@ def setup(step, read_file, pins, resolve):
         details = {}
         for key in ("components", "targets"):
             values = [v for v in re.split(r"[,\s]+", resolve(opts.get(key, ""))) if v]
-            if any(not re.fullmatch(r"[a-z0-9][a-z0-9-]*", v) for v in values):
+            if any(not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", v) for v in values):
                 raise Unsupported("nonliteral Rust " + key)
             details[key] = sorted(set(values))
     else:

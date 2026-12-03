@@ -15,6 +15,30 @@ CARBON_ALIASES = {
 }
 
 
+def _sanitize_schema(node):
+    """Gemini structured output forbids empty string '' inside JSON Schema enum arrays."""
+    if isinstance(node, dict):
+        out = {}
+        for k, v in node.items():
+            if k == "enum" and isinstance(v, list):
+                cleaned = ["__EMPTY__" if x == "" else x for x in v]
+                out[k] = list(dict.fromkeys(cleaned))
+            else:
+                out[k] = _sanitize_schema(v)
+        return out
+    if isinstance(node, list):
+        return [_sanitize_schema(x) for x in node]
+    return node
+
+
+def _restore_empty_enums(payload):
+    if isinstance(payload, dict):
+        return {k: ("" if v == "__EMPTY__" else _restore_empty_enums(v)) for k, v in payload.items()}
+    if isinstance(payload, list):
+        return ["" if x == "__EMPTY__" else _restore_empty_enums(x) for x in payload]
+    return payload
+
+
 def resolve_review_model() -> str:
     raw = (os.environ.get("HARDCI_REVIEW_MODEL") or "gemini-4-carbon-high").strip()
     return CARBON_ALIASES.get(raw.lower(), raw)
@@ -41,7 +65,7 @@ def ask(prompt, schema):
             with tempfile.TemporaryDirectory(prefix="harbor-model-") as folder:
                 work = Path(folder)
                 spec = work / "schema.json"
-                spec.write_text(json.dumps(schema))
+                spec.write_text(json.dumps(_sanitize_schema(schema)))
                 cmd = [
                     cli,
                     "--disable-slash-commands",
@@ -65,11 +89,11 @@ def ask(prompt, schema):
                     )
                 envelope = json.loads(result.stdout)
                 if isinstance(envelope, dict) and isinstance(envelope.get("structured_output"), dict):
-                    return envelope["structured_output"]
+                    return _restore_empty_enums(envelope["structured_output"])
                 if isinstance(envelope, dict) and isinstance(envelope.get("response"), str):
-                    return json.loads(envelope["response"])
+                    return _restore_empty_enums(json.loads(envelope["response"]))
                 if isinstance(envelope, dict):
-                    return envelope
+                    return _restore_empty_enums(envelope)
                 raise RuntimeError("agy review CLI returned unexpected payload type")
         except (subprocess.TimeoutExpired, RuntimeError, json.JSONDecodeError) as exc:
             last_err = exc
