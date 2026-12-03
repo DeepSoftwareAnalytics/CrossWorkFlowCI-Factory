@@ -3,9 +3,9 @@
 **CrossWorkFlowCI-Factory** is an automated mining, zero-invalid-task ("零错题") synthesis, and offline environment compilation framework for **high-difficulty, pure-Linux-container-reproducible GitHub Actions CI/CD repair benchmarks** built on **Harbor (`schema_version = "1.4"`)**.
 
 This repository includes:
-1. **End-to-End Collection & Synthesis Pipeline** (`*.py`, `scripts/`, `configs/`, `tests/`): Dual-tier acquisition combining multi-workflow Actions commit-pair mining (`Path A / B / C`) with a 6-gate PR backport & toolchain-bump constructor (`pr_backport_harvester.py`), offline multi-runtime Docker synthesis, 3-control Harbor admission (`nop=0, oracle=1, developer=1`), automatic campaign target stopping (`HARDCI_TARGET_ACCEPTED=100`), and a low-overhead DinD resource garbage collector (`harbor_resource_gc.py`).
-2. **55 QA-Verified Harbor Tasks** ([`harbor_tasks/`](harbor_tasks)): Spanning **34** distinct open-source repositories across Python, Go, TypeScript/Node.js, Rust, and PHP, each verified under `network_mode = "no-network"`.
-3. **Archived Legacy Collector** ([`old/`](old)): Previous repository snapshot preserved for reference.
+1. **End-to-End Real-CI Collection & Compilation Pipeline** (`cwci/`, `configs/`, `scripts/`, `tests/`): Declarative multi-path GitHub Actions mining (`Path A` PR/feature-branch single & cascading first-fail streaks, `Path B` `fix(ci)/build/docker/workflow` PRs, `Path C` cross-workflow seesaws), extensible 13+ category registry & two-axis quota-aware priority scoring, citation-verified Gemini 4 Neon causal review, multi-workflow offline Docker compilation (with pre-installed Node/curl/git, orphan baseline, Rust/Go build-cache pre-warming, and 10 service backends incl. MinIO & Kafka), 3-layer anti-cheat + static `cwci lint-tasks` hygiene gate, 3-control Harbor admission (`nop=0, oracle=1, developer=1`), and adaptive resource GC.
+2. **6 QA-Verified Real GitHub Actions CI Tasks** ([`harbor_tasks/`](harbor_tasks)): Pure real upstream CI failures (`new_upstream_actions`, zero synthetic/constructed backports) across **5** public repositories, each verified under `network_mode = "no-network"`.
+3. **Archived Legacy Collector** ([`old/`](old)): Previous repository snapshot preserved untouched for reference.
 
 ---
 
@@ -29,30 +29,37 @@ CrossWorkFlowCI-Factory/
 ├── requirements.txt                 # Minimal Python dependencies (PyYAML, Jinja2)
 ├── run.sh                           # Multi-worker Harbor pipeline supervisor
 ├── README.md                        # Overview, architecture & quickstart
-├── cwci/                            # Unified Python package (consolidated from 40 modules)
+├── cwci/                            # Unified Python package (13 modules)
 │   ├── cli.py                       # Unified CLI (`cwci <subcommand>` / `python3 -m cwci`)
-│   ├── core.py                      # State, GitHub API, patch/range checks & failure signatures
-│   ├── miner.py                     # Real Tier-1 GitHub Actions multi-workflow scanner & indexer
-│   ├── auditor.py                   # 12-category router, citations & agy+Neon causal reviewer
-│   ├── runtimes.py                  # Multiarch Linux, PHP, WASM/musl ecosystems & 7-DB/broker services
-│   ├── compiler.py                  # Multi-workflow scope analyzer, planner & Dockerfile synthesizer
-│   ├── packager.py                  # Zero-spoiler Harbor 1.4 packager, 3-control gate & queues
-│   ├── backport.py                  # Optional Tier-2 6-gate PR backport & bump-shock constructor
+│   ├── config.py                    # Declarative config, category registry & two-axis scoring
+│   ├── core.py                      # State, GitHub API, patch/range checks, runner classifier & signatures
+│   ├── miner.py                     # Real GitHub Actions multi-workflow scanner (Path A / B / C)
+│   ├── auditor.py                   # Quota-aware router, citations & agy+Neon causal reviewer
+│   ├── runtimes.py                  # Multiarch Linux, PHP, WASM/musl & 10 service backends (incl. MinIO/Kafka)
+│   ├── compiler.py                  # Multi-workflow scope analyzer, sibling cap & Dockerfile synthesizer
+│   ├── packager.py                  # Zero-spoiler Harbor 1.4 packager, 3-layer anti-cheat & 3-control eval
+│   ├── linter.py                    # Post-packaging static compliance & anti-leak linter (`cwci lint-tasks`)
+│   ├── backport.py                  # Legacy optional Tier-2 PR backport module (disabled by default)
 │   └── gc.py                        # Adaptive container, git-fetch & BuildKit cache GC daemon
 ├── configs/
-│   └── policy.json                  # Intake policy (>1 file / >=2 files, >=25 effective lines)
+│   ├── mining.default.json          # Default mining pool, regex filters & scoring weights
+│   ├── mining.systems_60d.json      # 60-day deep systems/DB/compiler preset
+│   ├── categories.json              # Extensible 13+ hard-category registry & quota targets
+│   └── policy.json                  # Real-CI-only intake policy (>=2 files, >=25 eff. lines, score >=10)
 ├── scripts/
-│   ├── start_harbor_pipeline.sh     # End-to-end collection & synthesis daemon launcher
+│   ├── start_harbor_pipeline.sh     # End-to-end collection & evaluation daemon launcher
 │   ├── start_resource_gc.sh         # Low-CPU/IO container & BuildKit garbage collector daemon
 │   ├── build_harbor_images.sh       # Rebuilds `hardci-env:<hash>` base images from task recipes
-│   └── verify_harbor_tasks.sh       # Runs mandatory Harbor `nop=0` & `oracle=1` verification
+│   ├── verify_harbor_tasks.sh       # Runs mandatory Harbor `nop=0` & `oracle=1` verification
+│   ├── egress_bridge_override.yaml  # Docker 20.10.x Harbor egress-sidecar bridge compatibility override
+│   └── eval_agent_allowlist.sh      # Live agent evaluation wrapper (allowlist + verifier no-network)
 ├── templates/harbor/                # Jinja2 zero-spoiler Harbor instruction templates
-├── tests/                           # 6 domain test suites (99 unit tests)
-├── harbor_tasks/                    # 55 QA-verified pure-Linux offline Harbor 1.4 tasks
+├── tests/                           # 7 domain test suites (115 unit tests)
+├── harbor_tasks/                    # 6 QA-verified pure real-CI offline Harbor 1.4 tasks
 ├── docs/
-│   ├── MINING_CRITERIA.md           # Acquisition rules, 12 hard categories & anti-flake gates
-│   ├── HARBOR_PACKAGING_AND_EVAL.md # Multi-workflow compiler, anti-cheat & 3-control spec
-│   └── BENCHMARK_CATALOG.md         # Full catalog of all 55 accepted Harbor tasks
+│   ├── MINING_CRITERIA.md           # Acquisition rules, hard categories & anti-flake gates
+│   ├── HARBOR_PACKAGING_AND_EVAL.md # Multi-workflow compiler, anti-cheat, egress & 3-control spec
+│   └── BENCHMARK_CATALOG.md         # Catalog of all accepted real-CI Harbor tasks
 └── old/                             # Archived legacy version of CrossWorkFlowCI-Factory
 ```
 
@@ -70,7 +77,7 @@ source .venv/bin/activate
 pip install -e .
 cwci --help
 
-# Run the full 97-test unit test suite
+# Run the full 115-test unit test suite
 python3 -m unittest discover -s tests -q
 ```
 
@@ -100,23 +107,17 @@ bash scripts/verify_harbor_tasks.sh <task-slug>
 
 ---
 
-## Benchmark Tasks Overview (55 Tasks Across 34 Repositories)
+## Benchmark Tasks Overview (6 Real CI Tasks Across 5 Repositories)
 
-- **Tier-2 Regression Test / Gate Backport (`pr_test_gate_backport`)**: `47` tasks
-- **Tier-1 Multi-Workflow PR Commit-Pairs (`path_a_pr`)**: `0` tasks
-- **Tier-2 Toolchain / Strictness Bump (`pr_toolchain_bump`)**: `2` tasks
+- **Real Upstream GitHub Actions CI Failures (`new_upstream_actions`)**: `6` tasks (all synthetic/constructed Tier-2 backport tasks removed; collection continues strictly on real CI episodes)
 
-Sample tasks (see [`docs/BENCHMARK_CATALOG.md`](docs/BENCHMARK_CATALOG.md) for all **55** tasks):
+See [`docs/BENCHMARK_CATALOG.md`](docs/BENCHMARK_CATALOG.md) for full details:
 
 | Task Slug | Source Repo | Paradigm | Stack & Scope |
 |---|---|---|---|
-| `atoms-co-splitter-ae00916a-96dec80a-1c06c8a81e-fdae6c1c85` | `atoms-co/splitter` | `pr_toolchain_bump` | `go` (1 jobs, 11 files, 100 lines) |
-| `boostsecurityio-bagel-dd54ec58-13142136-994cebec59-c90e2fccac` | `boostsecurityio/bagel` | `pr_test_gate_backport` | `go` (1 jobs, 9 files, 156 lines) |
-| `datarhei-gosrt-bbad0f0f-d7fe54d2-0cf0b3567b-409df24727` | `datarhei/gosrt` | `pr_test_gate_backport` | `go` (1 jobs, 4 files, 28 lines) |
-| `jnosql-807` | `eclipse-jnosql/jnosql` | `new_upstream_actions` | `linux` (0 jobs, 1 files, 16 lines) |
-| `elementalsouls-claude-bughunter-0a108dc2-e5f97040-830de61765-a7250ad8ae` | `elementalsouls/Claude-BugHunter` | `pr_test_gate_backport` | `python` (3 jobs, 1 files, 24 lines) |
-| `elementalsouls-claude-bughunter-0a57fbcf-845ddad4-9b9345154f-7f799bc4ff` | `elementalsouls/Claude-BugHunter` | `pr_test_gate_backport` | `python` (3 jobs, 3 files, 51 lines) |
-| `elementalsouls-claude-bughunter-28561985-8b488595-edfab03c16-d36505d2c7` | `elementalsouls/Claude-BugHunter` | `pr_test_gate_backport` | `python` (3 jobs, 3 files, 68 lines) |
-| `elementalsouls-claude-bughunter-2ca8b358-9d64390b-110910a22f-898b490ddf` | `elementalsouls/Claude-BugHunter` | `pr_test_gate_backport` | `python` (3 jobs, 1 files, 28 lines) |
-| `elementalsouls-claude-bughunter-8c6d126f-17201bdc-284098923d-8198edef86` | `elementalsouls/Claude-BugHunter` | `pr_test_gate_backport` | `python` (4 jobs, 1 files, 31 lines) |
-| `elementalsouls-claude-bughunter-b93248c7-1bc177b0-5550818527-52b87e7249` | `elementalsouls/Claude-BugHunter` | `pr_test_gate_backport` | `python` (3 jobs, 2 files, 21 lines) |
+| `infisical-gateway` | `Infisical/infisical` | `new_upstream_actions` | `linux` (21 eff. lines) |
+| `jnosql-807` | `eclipse-jnosql/jnosql` | `new_upstream_actions` | `java` (16 eff. lines) |
+| `linuxfoundation-insights-76481363-e8a7f055-2c7dc34ac2-c1f42506e0` | `linuxfoundation/insights` | `new_upstream_actions` | `node` (4 jobs, 9 files, 57 lines) |
+| `mng-dev-ai-agentrove-648724a1-75614505-fe832da422-9b906c4d0c` | `Mng-dev-ai/agentrove` | `new_upstream_actions` | `python` (2 jobs, 5 files, 59 lines) |
+| `mng-dev-ai-agentrove-a34f0b00-c016e573-4ac9ceaba4-1c0a40bdf9` | `Mng-dev-ai/agentrove` | `new_upstream_actions` | `node` (3 jobs, 4 files, 53 lines) |
+| `tencentcloud-cubesandbox-fa21ae21-ff813eef-8ebbf832e3-63927c8754` | `TencentCloud/CubeSandbox` | `new_upstream_actions` | `node` (2 jobs, 13 files, 103 lines) |
