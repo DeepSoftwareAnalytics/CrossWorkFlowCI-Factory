@@ -1747,7 +1747,7 @@ def schedule(progress, now, polling):
     for path in (ROOT / "plans").glob("*.json"):
         if path.stem in recipes:
             repos.add(read(path)["repository"])
-    def work_for(repo):
+    def work_for(repo, *, max_week=13):
         slug = repo.replace("/", "__", 1)
         indexed = HARVEST_STORE / "cached-pairs" / (slug + ".json")
         mark = read(HARVEST_STORE / "windows" / (slug + "--1.json"), {})
@@ -1755,7 +1755,7 @@ def schedule(progress, now, polling):
             cursor = mark.get("cursor", 0) if mark.get("range_policy") in CURSOR_POLICIES else 0
             if cursor < len(read(indexed)["leads"]):
                 yield ("archive", repo, -1)
-        for week in range(13):
+        for week in range(max_week):
             mark_path = HARVEST_STORE / "windows" / (slug + "-" + str(week) + ".json")
             mark = read(mark_path, {})
             if mark.get("retry", 0) <= now and (
@@ -1764,65 +1764,94 @@ def schedule(progress, now, polling):
                     or now - mark_path.stat().st_mtime >= 7 * 86400):
                 yield ("window", repo, week)
 
-    pass
-    pass
     flaky_blocked = blocked_repos(ROOT)
     curated_set = {r.casefold() for r in REPOS}
     harbor_acc_dir = ROOT / "harbor-intake" / "campaign-100" / "accepted"
     harbor_accepted = {p.parent.name.replace("__", "/", 1).casefold()
                        for p in harbor_acc_dir.glob("*/*.json")} if harbor_acc_dir.is_dir() else set()
 
+    # Priority 1: Horizontal sweep (week 0 -> 1 -> 2 -> 3) across all 240 curated seed repos first,
+    # so COVERAGE_POLICY=4 immediately mines high-difficulty DB/compiler/monorepo/container repos
+    # instead of burning GitHub API quota on 13-week backfills of legacy low-yield repos.
+    prioritized_jobs = []
+    queued_repos = set()
+    discovered_repos = read(HARVEST_STORE / "repositories.json", {}).get("repos", [])
+    curated_order = list(dict.fromkeys(REPOS + discovered_repos))
+    for target_week in range(4):
+        for repo in curated_order:
+            rcf = repo.casefold()
+            if rcf in queued_repos or rcf in flaky_blocked or rcf in EXCLUDE_REPOS:
+                continue
+            cov_path = HARVEST_STORE / "coverage" / (repo.replace("/", "__", 1) + ".json")
+            cov = read(cov_path, {})
+            if cov.get("policy") == COVERAGE_POLICY and cov.get("workflows") == 0:
+                continue
+            slug = repo.replace("/", "__", 1)
+            mark_path = HARVEST_STORE / "windows" / (slug + "-" + str(target_week) + ".json")
+            mark = read(mark_path, {})
+            if mark.get("retry", 0) <= now and (
+                    not mark.get("done")
+                    or mark.get("policy") != COVERAGE_POLICY
+                    or now - mark_path.stat().st_mtime >= 7 * 86400):
+                prioritized_jobs.append(("window", repo, target_week))
+                queued_repos.add(rcf)
+            if len(prioritized_jobs) >= WORKERS * 6:
+                break
+        if len(prioritized_jobs) >= WORKERS * 6:
+            break
+
+    # Priority 2: Deeper weeks (4..12) of curated repos that have proven replayable workflows under COVERAGE_POLICY=4.
+    if len(prioritized_jobs) < WORKERS * 4:
+        deep_curated = []
+        for repo in curated_order:
+            rcf = repo.casefold()
+            if rcf in queued_repos or rcf in flaky_blocked or rcf in EXCLUDE_REPOS:
+                continue
+            cov = read(HARVEST_STORE / "coverage" / (repo.replace("/", "__", 1) + ".json"), {})
+            if cov.get("policy") == COVERAGE_POLICY and not cov.get("workflows"):
+                continue
+            job = next(work_for(repo, max_week=13), None)
+            if job:
+                deep_curated.append(job)
+                queued_repos.add(rcf)
+            if len(deep_curated) >= WORKERS * 4:
+                break
+        prioritized_jobs.extend(sorted(deep_curated, key=lambda job: job[2]))
+
+    # Priority 3: Head polling + legacy primary/coverage repos only after curated frontier is saturated.
     primary = []
     for repo in sorted(repos):
-        if repo.casefold() in flaky_blocked or repo.casefold() in EXCLUDE_REPOS:
+        rcf = repo.casefold()
+        if rcf in queued_repos or rcf in flaky_blocked or rcf in EXCLUDE_REPOS:
             continue
         coverage = read(HARVEST_STORE / "coverage" / (repo.replace("/", "__") + ".json"), {})
         if coverage.get("policy") != COVERAGE_POLICY or coverage.get("workflows") != 0:
-            primary.extend(work_for(repo))
-    jobs.extend(sorted(primary, key=lambda job: job[2]))
+            job = next(work_for(repo, max_week=6), None)
+            if job:
+                primary.append(job)
+                queued_repos.add(rcf)
+    jobs = prioritized_jobs + jobs + sorted(primary, key=lambda job: job[2])
 
-    # Keep spare repositories in the queue before a worker finishes its last primary job.
-    # Skip circuit-broken flaky repos and exclude_repos; prioritize curated/proven-good repos.
-    known = {repo.casefold() for repo in repos}
-    coverage_files = sorted((HARVEST_STORE / "coverage").glob("*.json"))
-    if coverage_files:
-        offset = (int(now // 30) * WORKERS) % len(coverage_files)
-        rotated = coverage_files[offset:] + coverage_files[:offset]
-        rotated.sort(key=lambda p: not (p.stem.replace("__", "/", 1).casefold() in (harbor_accepted | curated_set)))
-        spare = 0
-        for path in rotated:
-            repo = path.stem.replace("__", "/", 1)
-            if repo.casefold() in known or repo.casefold() in flaky_blocked or repo.casefold() in EXCLUDE_REPOS:
-                continue
-            coverage = read(path, {})
-            if coverage.get("policy") == COVERAGE_POLICY and not coverage.get("workflows"):
-                continue
-            job = next(work_for(repo), None)
-            if job:
-                jobs.append(job)
-                known.add(repo.casefold())
-                spare += 1
-                if spare >= WORKERS * 4:
+    if len(jobs) < WORKERS * 4:
+        coverage_files = sorted((HARVEST_STORE / "coverage").glob("*.json"))
+        if coverage_files:
+            offset = (int(now // 30) * WORKERS) % len(coverage_files)
+            rotated = coverage_files[offset:] + coverage_files[:offset]
+            rotated.sort(key=lambda p: not (p.stem.replace("__", "/", 1).casefold() in (harbor_accepted | curated_set)))
+            for path in rotated:
+                repo = path.stem.replace("__", "/", 1)
+                rcf = repo.casefold()
+                if rcf in queued_repos or rcf in flaky_blocked or rcf in EXCLUDE_REPOS:
+                    continue
+                coverage = read(path, {})
+                if coverage.get("policy") == COVERAGE_POLICY and not coverage.get("workflows"):
+                    continue
+                job = next(work_for(repo, max_week=6), None)
+                if job:
+                    jobs.append(job)
+                    queued_repos.add(rcf)
+                if len(jobs) >= WORKERS * 4:
                     break
-    # Probe curated repositories first (including ones previously marked workflows=0 under policy=3).
-    if len({job[1] for job in jobs}) < WORKERS * 4:
-        sources = list(dict.fromkeys(REPOS + read(HARVEST_STORE / "repositories.json", {}).get("repos", [])))
-        busy = {j[1].casefold() for j in jobs}
-        for repo in sources:
-            coverage = HARVEST_STORE / "coverage" / (repo.replace("/", "__", 1) + ".json")
-            if (
-                repo.casefold() in busy
-                or repo.casefold() in flaky_blocked
-                or repo.casefold() in EXCLUDE_REPOS
-                or (coverage.exists() and read(coverage, {}).get("policy") == COVERAGE_POLICY)
-            ):
-                continue
-            job = next(work_for(repo), None)
-            if job:
-                jobs.append(job)
-                busy.add(repo.casefold())
-            if len(busy) >= WORKERS * 4:
-                break
     return heads, deque(jobs)
 
 

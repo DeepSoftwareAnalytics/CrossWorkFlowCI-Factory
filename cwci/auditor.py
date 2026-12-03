@@ -935,10 +935,28 @@ def collect(*, publish=True):
     )
     review_path = store / "difficulty-reviews.json"
     reviews = json.loads(review_path.read_bytes()) if review_path.is_file() else {}
-    queues = {name: [] for name in ("build_ready", "excluded_simple", "excluded_coverage_removed", "pending_causal_review")}
+    queues = {
+        name: []
+        for name in (
+            "build_ready",
+            "excluded_simple",
+            "excluded_coverage_removed",
+            "excluded_outside_scope",
+            "pending_causal_review",
+        )
+    }
     for row in rows:
         key = pair_key(row)
         queue = difficulty_route(reviews.get(key))
+        if queue == "pending_causal_review":
+            sem_file = store / "review-packets" / row["repository"].replace("/", "__") / f"{row['wrong']}..{row['right']}" / "semantic.json"
+            if sem_file.is_file():
+                try:
+                    sem_state = json.loads(sem_file.read_bytes()).get("state")
+                except Exception:
+                    sem_state = None
+                if sem_state in ("outside_scope", "incomplete_evidence", "below_developer_minimum"):
+                    queue = "excluded_outside_scope"
         queues[queue].append(row)
     build_ready_by_cat = Counter(c for row in queues["build_ready"] for c in (row.get("hard_categories") or ()))
     pending_by_cat = Counter(c for row in queues["pending_causal_review"] for c in (row.get("hard_categories") or ()))

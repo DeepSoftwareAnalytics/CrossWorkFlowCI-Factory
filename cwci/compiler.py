@@ -1648,7 +1648,10 @@ def warm_script(plan, inputs):
         commands = []
         if "node" in job["tools"]:
             for directory in directories(inputs, {"package-lock.json", "npm-shrinkwrap.json"}):
-                commands.append("(cd -- " + shlex.quote(directory) + " && npm ci --ignore-scripts --no-audit --no-fund)")
+                cmd = "(cd -- " + shlex.quote(directory) + " && npm ci --ignore-scripts --no-audit --no-fund)"
+                if directory != ".":
+                    cmd = "(" + cmd + " || true)"
+                commands.append(cmd)
         if "python" in job["tools"]:
             for directory in directories(inputs, {"pyproject.toml"}):
                 py_extras = (

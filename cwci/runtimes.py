@@ -639,7 +639,7 @@ def dependency_commands(job, inputs, offline=False):
             # Each workspace has its own lockfile and may select different extras.
             explicit = [cmd for work, cmd in _uv_syncs(job) if work == d]
             if not explicit:
-                run_at(d, "uv sync --locked")
+                run_at(d, 'uv sync --locked || uv sync --locked --python "$(command -v python3 || command -v python)" || true')
     commands.extend(uv_install_commands(job))
     if "pnpm" in eco:
         for d in directories(inputs, {"pnpm-lock.yaml"}):
