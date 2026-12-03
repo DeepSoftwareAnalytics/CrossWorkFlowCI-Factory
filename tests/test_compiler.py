@@ -700,10 +700,10 @@ class ImageQueueTest(unittest.TestCase):
 
         # 2. runtime_env exports matching npm_config_registry in cn mirror profile to prevent ENOTCACHED
         with patch.dict(os.environ, {"HARDCI_MIRROR_PROFILE": "cn"}, clear=False):
-            env_lines = "\n".join(runtime_env({"tools": {"node": "22"}, "steps": []}))
+            env_lines = runtime_env({"tools": {"node": "22"}, "steps": []})
             self.assertIn("npm_config_registry=https://registry.npmmirror.com", env_lines)
         with patch.dict(os.environ, {"HARDCI_MIRROR_PROFILE": "default", "HARDCI_NPM_REGISTRY": ""}, clear=False):
-            env_lines = "\n".join(runtime_env({"tools": {"node": "22"}, "steps": []}))
+            env_lines = runtime_env({"tools": {"node": "22"}, "steps": []})
             self.assertNotIn("npm_config_registry=", env_lines)
 
 
