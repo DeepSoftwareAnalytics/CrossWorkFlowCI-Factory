@@ -438,7 +438,7 @@ from pathlib import Path
 def signature(log,changed=()):
     lines=log.splitlines()
     for line in reversed(lines):
-        m=re.search(r"\bFAILED\s+(\S+::test_[^ ]+)\s+-\s+((?:[\w.]+(?:Error|Warning|Exception): |assert |Failed: DID NOT RAISE ).+)",line)
+        m=re.search(r"\bFAILED\s+(\S+::\S+)\s+-\s+((?:[\w.]+(?:Error|Warning|Exception): |assert |Failed: DID NOT RAISE ).+)",line)
         if m:
             message=m[2].strip()
             if re.search(r"(?:Connection|HTTP|URL|MaxRetry|ConnectTimeout|ReadTimeout|Fetch|Proxy|SSL)[\w]*Error.*https?://|timed out|Connection refused|^OSError: \[Errno 28|worker.*crashed",message,re.I):
@@ -553,11 +553,28 @@ def signature(log,changed=()):
         err = re.search(r"((?:Counterexample:|Error:|AssertionError:).{4,120})", after)
         if err:
             return [["Property failed after"], [err[1].split("\n")[0][:100].strip()]]
+    # Cargo nextest (`FAIL [ 0.123s] crate::module::test_name`) & Cargo test (`test mod::fn ... FAILED`)
+    for m in re.finditer(r"(?m)^[ \t]*FAIL[ \t]+\[[ \t]*[\d.]+s\][ \t]+([\w:./-]+(?:[ \t]+[\w:./-]+)?)", log):
+        after = log[m.end():m.end() + 2000]
+        err = re.search(r"(assertion [^\n]{6,130}|panicked at [^\n]{6,130}|Error:\s+[^\n]{6,130}|left:\s+[^\n]{4,120})", after, re.I)
+        if err and not re.search(r"0x[a-f\d]{7,}|timed out|connection refused|\x1b", err[1], re.I):
+            return [[m[1].strip()], [err[1].strip()]]
+    for m in re.finditer(r"(?m)^test\s+([\w:./-]+)\s+\.\.\.\s+FAILED\s*$", log):
+        tname = m[1].strip()
+        idx = log.find(f"---- {tname} stdout ----")
+        chunk = log[idx:idx + 2000] if idx != -1 else log[max(0, m.start() - 1200):m.end() + 1200]
+        err = re.search(r"(assertion [^\n]{6,130}|panicked at [^\n]{6,130}|Error:\s+[^\n]{6,130}|left:\s+[^\n]{4,120})", chunk, re.I)
+        if err and not re.search(r"0x[a-f\d]{7,}|timed out|connection refused|\x1b", err[1], re.I):
+            return [[f"test {tname} ... FAILED"], [err[1].strip()]]
+    # Redis / Valkey Tcl test runner (`[err]: <desc> in tests/<path>`)
+    for m in re.finditer(r"\[err\]:\s+([^\n]{8,140})\s+in\s+(tests/[\w./-]+)", log):
+        if not re.search(r"0x[a-f\d]{7,}|timed out|connection refused|\x1b", m[1], re.I):
+            return [[m[2].strip()], [m[1].strip()]]
     patterns=[
         (r"thread '([^']+)' .*panicked",r"(assertion .{6,130}|left: .{4,120}|panicked at [^\n]{6,120})"),
-        (r"(?:\d+\) |\[ERROR\] )([\w\\.$]+(?:::|\.)test[\w.$]+)",r"((?:[\w.]+(?:Error|Exception): |Failed asserting that ).{12,140})"),
-        (r"(?:FAIL\s+|❯\s+)([^\n]{2,110}\.(?:test|spec)\.[cm]?[jt]sx?)(?:\s|$)",r"((?:AssertionError:|TypeError:|ReferenceError:|Error: expected|Expected:).{12,135})"),
-        (r"\[ERROR\]\s+([\w.$]+\.[\w$]+)\s+.*?<<< (?:FAILURE|ERROR)",r"((?:[\w.]+(?:Error|Exception):|expected:|expected\s+<).{12,150})"),
+        (r"(?:\d+\) |\[ERROR\] )([\w\\.$]+(?:::|\.)test[\w.$]+)",r"((?:[\w.]+(?:Error|Exception): |Failed asserting that ).{8,140})"),
+        (r"(?:FAIL\s+|❯\s+)([^\n]{2,110}\.(?:test|spec)\.[cm]?[jt]sx?)(?:\s|$)",r"((?:AssertionError:|TypeError:|ReferenceError:|Error: expected|Expected:|Received:).{6,135})"),
+        (r"\[ERROR\]\s+([\w.$]+\.[\w$]+)\s+.*?<<< (?:FAILURE|ERROR)",r"((?:[\w.]+(?:Error|Exception):|expected:|expected\s+<).{8,150})"),
         (r"(?:FAIL|ERROR): (test[\w]*) \([\w.<>]+\)",r"((?:[\w.]+(?:Error|Exception)):(?:[^\n]{4,140}|\s*\n[^\n]{6,140}))"),
     ]
     for namere,errre in patterns:

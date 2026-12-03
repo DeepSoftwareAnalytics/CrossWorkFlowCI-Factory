@@ -600,6 +600,7 @@ RECHECK_REASONS = {
     "missing actionable matching failure",
     "commit range changes zero or more than 25 files",
     "commit range exceeds 4 commits",
+    "historical failed job lacks a usable diagnostic",
 }
 FIX_PR_TITLE_RE = re.compile(
     r"(?:^fix\s*\((?:ci|build|docker|workflow|actions|test|deps)\)|"
@@ -1172,8 +1173,9 @@ def inspect_pair(repo, w, bad, good, fetch=api, meta=None):
         if is_unrunnable_dind_or_gui_log(log_text, j_name, j_steps):
             saw_unrunnable_env = True
             continue
-        if not has_causal_diff_overlap(log_text, changed, patch, workflow_changed):
-            continue
+        # Do NOT hard-drop on `not has_causal_diff_overlap`: low-signal-locality multi-hop bugs
+        # frequently fail in downstream modules whose filename doesn't literally appear in the diff.
+        # Full causal verification is performed with verbatim citations by Gemini 4 Neon (High).
         sig = signature(log_text, changed)
         if not sig or silenced_type_error(log_text, sig, patch):
             continue
@@ -1383,6 +1385,102 @@ def window(repo, week):
     return len(out)
 
 
+def fast_repo_scan(repo):
+    """Repo-level 90-day scan using `/repos/{repo}/actions/runs` (3-4 API calls total vs ~160 per-workflow-week).
+
+    Aligned with ci-bench-test: pulls recent completed runs across ALL workflows in one pass,
+    sorts fail->pass pairs by `(fail_streak DESC, created_at DESC)`, and inspects the top
+    `max_pairs_to_inspect_per_repo` highest-value pairs (plus seesaw and Path B fix PRs).
+    """
+    out = workflows(repo)
+    if not out:
+        return 0
+    w_by_id = {w["id"]: w for w in out}
+    default_branch = cached(repo, lambda: api("repos/" + repo)).get("default_branch", "")
+    rolling_days = int((MINING_CONFIG.get("window") or {}).get("rolling_days", 90))
+    now = datetime.now(timezone.utc).date()
+    start = now - timedelta(days=max(1, rolling_days - 1))
+    end = now
+    mining_cfg = MINING_CONFIG.get("mining") or {}
+    prefer_first = bool(mining_cfg.get("prefer_first_fail_on_streak", True))
+    max_inspect = int(mining_cfg.get("max_pairs_to_inspect_per_repo", 16) or 16)
+    events = list(mining_cfg.get("events") or ["pull_request"])
+    if mining_cfg.get("include_non_default_branch_push", True) and "push" not in events:
+        events.append("push")
+
+    groups = defaultdict(dict)
+    by_branch = defaultdict(lambda: defaultdict(dict))
+    for ev in events:
+        max_pages = 1 if ev == "push" else 3
+        for page in range(1, max_pages + 1):
+            ep = f"repos/{repo}/actions/runs?event={ev}&status=completed&created={start}..{end}&per_page=100&page={page}"
+            batch = cached(ep, lambda e=ep: api(e)).get("workflow_runs") or []
+            for r in batch:
+                wid = r.get("workflow_id")
+                if wid not in w_by_id:
+                    continue
+                origin = (r.get("head_repository") or {}).get("full_name") or repo
+                branch = r.get("head_branch") or ""
+                if r.get("event") != ev or not branch:
+                    continue
+                is_def = branch.lower() in DEFAULT_BRANCHES or (default_branch and branch == default_branch) or branch.startswith(("release/", "hotfix/"))
+                if ev == "push" and is_def:
+                    continue
+                if ev == "pull_request" and is_def and not r.get("pull_requests"):
+                    continue
+                prs = tuple(sorted(p["number"] for p in r.get("pull_requests", [])))
+                k = (wid, r["event"], origin, branch, prs)
+                groups[k].setdefault(r["head_sha"], r)
+            if len(batch) < 100:
+                break
+
+    raw_pairs = []
+    for (wid, ev, origin, branch, prs), group in groups.items():
+        w = w_by_id[wid]
+        runs = sorted(group.values(), key=lambda x: (x["created_at"], x["id"]))
+        streak = []
+        for r in runs:
+            by_branch[(origin, branch, prs)][r["head_sha"]][wid] = r
+            if r["conclusion"] == "failure":
+                streak.append(r)
+            elif r["conclusion"] == "success" and streak:
+                if int(r.get("run_attempt") or 1) != 1:
+                    streak = []
+                    continue
+                raw_pairs.append((len(streak), r.get("created_at") or "", w, streak[0], streak[-1], r))
+                streak = []
+            else:
+                streak = []
+
+    raw_pairs.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    for streak_len, _ts, w, first_f, last_f, good_r in raw_pairs[:max_inspect]:
+        if prefer_first and streak_len >= 2 and first_f["head_sha"] != last_f["head_sha"]:
+            ok_span = inspect_pair(repo, w, first_f, good_r, meta=dict(fail_streak=streak_len, mining_path="path_b_streak_span"))
+            if not ok_span:
+                inspect_pair(repo, w, last_f, good_r, meta=dict(fail_streak=streak_len, mining_path="path_a_pr_step"))
+        else:
+            inspect_pair(repo, w, last_f, good_r, meta=dict(fail_streak=streak_len, mining_path="path_a_pr_step"))
+
+    for sha_map in by_branch.values():
+        ordered_shas = sorted(sha_map.keys(), key=lambda s: min(r["created_at"] for r in sha_map[s].values()))
+        for idx in range(len(ordered_shas) - 2):
+            s1, s2, s3 = ordered_shas[idx], ordered_shas[idx + 1], ordered_shas[idx + 2]
+            m1, m2, m3 = sha_map[s1], sha_map[s2], sha_map[s3]
+            common = set(m1).intersection(m2).intersection(m3)
+            if len(common) < 2:
+                continue
+            f1 = [wid for wid in common if m1[wid]["conclusion"] == "failure" and m2[wid]["conclusion"] == "success" and m3[wid]["conclusion"] == "success"]
+            f2 = [wid for wid in common if m1[wid]["conclusion"] == "success" and m2[wid]["conclusion"] == "failure" and m3[wid]["conclusion"] == "success"]
+            if f1 and f2:
+                for wid in f1:
+                    inspect_pair(repo, w_by_id[wid], m1[wid], m3[wid], meta=dict(seesaw=True, mining_path="path_c_seesaw"))
+                for wid in f2:
+                    inspect_pair(repo, w_by_id[wid], m2[wid], m3[wid], meta=dict(seesaw=True, mining_path="path_c_seesaw"))
+
+    mine_fix_prs(repo, out, start.isoformat())
+    return len(out)
+
+
 def work(item):
     repo, week = item
     dest = HARVEST_STORE / "windows" / (repo.replace("/", "__") + f"-{week}.json")
@@ -1391,6 +1489,11 @@ def work(item):
         prior = read(eligibility, {})
         if prior.get("policy") == COVERAGE_POLICY and prior.get("workflows") == 0:
             save(dest, dict(done=True, policy=COVERAGE_POLICY, replayable_workflows=0))
+            return
+        if week == "fast90":
+            n = fast_repo_scan(repo)
+            save(eligibility, dict(policy=COVERAGE_POLICY, workflows=n))
+            save(dest, dict(done=True, policy=COVERAGE_POLICY, replayable_workflows=n))
             return
         if week == -1:
             data = read(HARVEST_STORE / "cached-pairs" / (repo.replace("/", "__") + ".json"))
@@ -1855,11 +1958,42 @@ def schedule(progress, now, polling):
                 if len(prioritized_jobs) >= WORKERS * 6:
                     return
 
-    # Priority 1: Horizontal 60-day sweep (week 0 -> 7) across ~73 flagship heavy repos first (systems_60d + DB/infra).
-    _enqueue_tier(flagship_repos, range(8))
+    def _enqueue_fast90(repos_list, refresh_sec=86400):
+        for repo in repos_list:
+            rcf = repo.casefold()
+            if rcf in queued_repos or rcf in flaky_blocked or rcf in EXCLUDE_REPOS:
+                continue
+            cov_path = HARVEST_STORE / "coverage" / (repo.replace("/", "__", 1) + ".json")
+            cov = read(cov_path, {})
+            if cov.get("policy") == COVERAGE_POLICY and cov.get("workflows") == 0:
+                continue
+            slug = repo.replace("/", "__", 1)
+            mark_path = HARVEST_STORE / "windows" / (slug + "-fast90.json")
+            mark = read(mark_path, {})
+            if mark.get("retry", 0) <= now and (
+                    not mark.get("done")
+                    or mark.get("policy") != COVERAGE_POLICY
+                    or now - mark_path.stat().st_mtime >= refresh_sec):
+                prioritized_jobs.append(("window", repo, "fast90"))
+                queued_repos.add(rcf)
+            if len(prioritized_jobs) >= WORKERS * 6:
+                return
 
-    # Priority 2: Horizontal 30-day sweep (week 0 -> 3) across remaining curated seed repos.
+    # Priority 1: Ultra-fast repo-level 90-day scan (3-4 API calls/repo) across all ~73 flagship heavy repos,
+    # then all remaining ~167 curated seed repos (all 240 repos across 90 days in ~1 single API hour!).
+    _enqueue_fast90(flagship_repos)
     if len(prioritized_jobs) < WORKERS * 6:
+        _enqueue_fast90(other_seed_repos)
+
+    # Priority 2: Fresh topic-discovered hot repos (fast 90-day repo-level scan) once all 240 seeds finish fast90.
+    if len(prioritized_jobs) < WORKERS * 4:
+        discovered_repos = read(HARVEST_STORE / "repositories.json", {}).get("repos", [])
+        _enqueue_fast90([r for r in reversed(discovered_repos) if r.casefold() not in seed_set])
+
+    # Priority 3: Deep per-workflow weekly sweeps (week 0 -> 7 flagship, then remaining seeds) as fallback.
+    if len(prioritized_jobs) < WORKERS * 4:
+        _enqueue_tier(flagship_repos, range(8))
+    if len(prioritized_jobs) < WORKERS * 4:
         _enqueue_tier(other_seed_repos, range(4))
 
     # Priority 3: Deeper weeks (8..12 flagship, 4..12 remaining curated seeds) with replayable workflows.

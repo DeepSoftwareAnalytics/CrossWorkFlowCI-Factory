@@ -187,6 +187,28 @@ class Tier1GatesAndPathsTest(unittest.TestCase):
         self.assertIsNone(commit_range.compare_reason(cmp_7, lambda p: {}))
         self.assertEqual(commit_range.compare_reason(cmp_9, lambda p: {}), "commit range exceeds 8 commits")
 
+    def test_signature_extracts_nextest_cargo_and_redis_tcl(self):
+        nextest_log = (
+            "    FAIL [   0.412s] qdrant::segment::tests::test_payload_index\n"
+            "assertion `left == right` failed: expected 42\n"
+        )
+        sig_nx = commit_range.signature(nextest_log)
+        self.assertTrue(sig_nx)
+        self.assertIn("qdrant::segment::tests::test_payload_index", sig_nx[0][0])
+
+        cargo_log = (
+            "test runtime::scheduler::test_steal_order ... FAILED\n"
+            "---- runtime::scheduler::test_steal_order stdout ----\n"
+            "thread 'runtime::scheduler::test_steal_order' panicked at src/runtime.rs:42:\n"
+            "assertion failed: queue.is_empty()\n"
+        )
+        sig_cg = commit_range.signature(cargo_log)
+        self.assertTrue(sig_cg)
+
+        redis_log = "[err]: Replica should reconnect after PSYNC partial resync in tests/integration/replication-psync.tcl\n"
+        sig_rd = commit_range.signature(redis_log)
+        self.assertEqual(sig_rd, [["tests/integration/replication-psync.tcl"], ["Replica should reconnect after PSYNC partial resync"]])
+
     def test_substantive_patch_summary_and_runner_label_classification(self):
         patch = (
             "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n"
