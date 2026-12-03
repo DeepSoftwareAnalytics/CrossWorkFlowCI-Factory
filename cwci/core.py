@@ -1578,9 +1578,9 @@ def evaluate_flaky_repos(root: Path | None = None) -> dict[str, str]:
         outside = sem_counts[rkey]["outside_scope"]
         hard = sem_counts[rkey]["hard"]
         efails = eval_fails[rkey]
-        if outside >= 3 and hard == 0:
+        if outside >= 10 and hard == 0:
             tripped[rkey] = f"flaky_semantic(outside_scope={outside},hard=0)"
-        elif outside >= 8 and outside >= 2 * hard:
+        elif outside >= 25 and outside >= 5 * hard:
             tripped[rkey] = f"flaky_semantic_ratio(outside_scope={outside},hard={hard})"
         elif efails >= 3:
             tripped[rkey] = f"repeated_eval_failures(failed_pairs={efails},accepted=0)"

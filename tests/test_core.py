@@ -68,15 +68,19 @@ class HarborRepoHealthTest(unittest.TestCase):
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text(json.dumps({"repository": repo, "wrong": f"w{idx}", "right": f"r{idx}", "status": status}))
 
-            # 1. Pure flaky semantic sink: 3 outside_scope, 0 hard -> blocked
-            for i in range(3):
+            # 1. Pure flaky semantic sink: 10 outside_scope, 0 hard -> blocked
+            for i in range(10):
                 put_sem("org/flaky-only", i, "outside_scope")
 
-            # 2. High-ratio flaky repo: 8 outside_scope, 2 hard -> blocked
-            for i in range(8):
+            # 2. Extreme-ratio flaky repo: 25 outside_scope, 2 hard -> blocked
+            for i in range(25):
                 put_sem("org/mteb-like", i, "outside_scope")
             for i in range(2):
-                put_sem("org/mteb-like", 10 + i, "hard")
+                put_sem("org/mteb-like", 30 + i, "hard")
+
+            # 2b. Normal curated repo with 3 outside_scope, 0 hard -> NOT blocked
+            for i in range(3):
+                put_sem("redis/go-redis", i, "outside_scope")
 
             # 3. Repeated offline eval failure repo: 3 failed pairs, 0 accepted -> blocked
             for i in range(3):
@@ -107,6 +111,7 @@ class HarborRepoHealthTest(unittest.TestCase):
             self.assertNotIn("org/eval-broken", tripped)   # allowed by override
             self.assertNotIn("org/proven-good", tripped)   # protected by accepted >= 1
             self.assertNotIn("org/healthy", tripped)
+            self.assertNotIn("redis/go-redis", tripped)
             self.assertTrue((hi / "flaky-repo-breaker.json").is_file())
 
 

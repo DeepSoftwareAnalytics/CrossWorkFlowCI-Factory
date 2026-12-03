@@ -1008,7 +1008,8 @@ def run_image_queue(follow):
             flaky_blocked = blocked_repos(STORE.parent)
             pending_rows = []
             for row in read(q)["build_ready"] if q.exists() else []:
-                if row["repository"].casefold() in flaky_blocked:
+                block_reason = flaky_blocked.get(row["repository"].casefold(), "")
+                if block_reason and not block_reason.startswith("flaky_semantic"):
                     continue
                 key = pair_key(row)
                 dest = directory(row, "builds")
