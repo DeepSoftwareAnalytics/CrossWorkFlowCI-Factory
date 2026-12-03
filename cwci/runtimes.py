@@ -492,6 +492,10 @@ def setup_ecosystem(step, read_file, pins, resolve):
             raise Unsupported("unsupported Rust toolchain inputs")
         name = "rust"
         default_tc = revision if action == "dtolnay/rust-toolchain" else ""
+        # A pinned commit SHA (`dtolnay/rust-toolchain@<40-hex>`) selects the action code, not the toolchain;
+        # without an explicit `toolchain:` it installs stable, same as `@stable`.
+        if re.fullmatch(r"[0-9a-f]{40}", default_tc or ""):
+            default_tc = "stable"
         raw_tc = opts.get("toolchain") if "toolchain" in opts else opts.get("rust-version", default_tc)
         version = resolve(raw_tc)
         if re.fullmatch(r"\d+\.\d+", version):

@@ -708,6 +708,40 @@ class ImageQueueTest(unittest.TestCase):
 
 
 
+class UnsupportedReductionTest(unittest.TestCase):
+    def test_pure_dependency_cache_with_script_consumer_is_excluded(self):
+        from cwci.compiler import download_cache
+        for path, cmd in (("~/go/pkg/mod", "GORM_DIALECT=sqlite ./tests/tests_all.sh"),
+                          ("~/.m2", "./mvnw test -q")):
+            job = {"steps": [{"uses": "actions/cache@v4", "with": {"path": path, "key": "k"}},
+                             {"name": "Tests", "run": cmd}]}
+            self.assertTrue(download_cache({"jobs": {"t": job}}, job, 0), path)
+        # A conditional consumer cannot prove the cache is populated.
+        job = {"steps": [{"uses": "actions/cache@v4", "with": {"path": "~/go/pkg/mod", "key": "k"}},
+                         {"if": "false", "run": "go test ./..."}]}
+        self.assertFalse(download_cache({"jobs": {"t": job}}, job, 0))
+
+    def test_git_diff_exit_code_with_pathspec_is_snapshot_safe(self):
+        from cwci.compiler import uses_git_snapshot
+        self.assertTrue(uses_git_snapshot("npm run build\ngit diff --exit-code -- src/web/assets\n"))
+        with self.assertRaises(Unsupported):
+            uses_git_snapshot("git log --no-merges -1 --oneline")
+
+    def test_pinned_sha_rust_toolchain_means_stable(self):
+        from cwci.runtimes import setup_ecosystem
+        step = {"uses": "dtolnay/rust-toolchain@" + "a" * 40}
+        name, opts = setup_ecosystem(step, None, {"rust": "1.88.0"}, lambda v: v)
+        self.assertEqual((name, opts["version"]), ("rust", "1.88.0"))
+
+    def test_failing_windows_peer_omitted_when_linux_target_failed(self):
+        wf = {"on": "pull_request", "jobs": {
+            "test": {"runs-on": "ubuntu-latest", "steps": [{"run": "cargo test"}]},
+            "windows": {"name": "win", "runs-on": "windows-latest", "steps": [{"run": "cargo test"}]}}}
+        inv = job_inventory(wf, {"test", "win"}, [], [], lambda n: None)
+        self.assertEqual(inv["test"]["disposition"], "retain")
+        self.assertEqual(inv["windows"]["disposition"], "exclude")
+
+
 if __name__ == "__main__":
     import unittest
     unittest.main()

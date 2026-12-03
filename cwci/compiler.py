@@ -111,6 +111,17 @@ DOWNLOAD_CACHE = {
     ".ruff_cache": r"\bruff\b",
     "~/go/pkg/mod": r"\bgo (?:mod download|build|test|vet)\b",
     "~/.cache/go-build": r"\bgo (?:build|test|vet)\b",
+    "~/.m2": r"(?:mvn|\./mvnw)\s+",
+}
+
+# On-demand dependency caches: Go, Maven, Gradle, Cargo and sbt fetch missing modules automatically
+# whenever they build, so restored content only saves download time and never changes semantics
+# (the offline image pre-warms them). A cold cache is safe whenever an unconditional command runs
+# after it, even through a wrapper script (e.g. `./tests/tests_all.sh`).
+PURE_DEPENDENCY_CACHES = {
+    "~/go/pkg/mod", "~/.cache/go-build", "~/.m2", "~/.m2/repository",
+    "~/.cargo/registry", "~/.cargo/git", "~/.gradle/caches", "~/.gradle/wrapper",
+    "~/.ivy2", "~/.sbt",
 }
 
 HARMLESS_BUILD_CACHE_ACTIONS = {
@@ -167,9 +178,13 @@ def download_cache(wf, job, index):
         return ""
 
     def populated(p):
+        if p in DOWNLOAD_CACHE and any(not s.get("if") and not s.get("continue-on-error")
+                                       and re.search(DOWNLOAD_CACHE[p], _step_cmd(s)) for s in remaining):
+            return True
+        if p in PURE_DEPENDENCY_CACHES:
+            return any(not s.get("if") and not s.get("continue-on-error") and s.get("run") for s in remaining)
         if p in DOWNLOAD_CACHE:
-            return any(not s.get("if") and not s.get("continue-on-error")
-                       and re.search(DOWNLOAD_CACHE[p], _step_cmd(s)) for s in remaining)
+            return False
         if p.startswith("~/.cache/huggingface"):
             return any(not s.get("if") and not s.get("continue-on-error")
                        and re.search(r"\b(?:pytest|python(?:3)? -m (?:pytest|unittest)|uv run\b[^\n]*pytest|make[ \t]+test(?:-[\w-]+)?)\b", _step_cmd(s)) for s in remaining)
@@ -384,7 +399,9 @@ GIT_CALL = re.compile(r"\bgit[ \t]+")
 SNAPSHOT_CALL = re.compile(
     r"(?:--no-pager[ \t]+)?(?:status(?:[ \t]+(?:--porcelain(?:=v1)?|--short|-s))*"
     r"|diff(?:[ \t]+(?:--exit-code|--quiet|--stat|--name-only|--cached))*"
-    r"|ls-files(?:[ \t]+(?:--cached|-z))*)[ \t]*(?=$|[;|&)\n])"
+    r"|ls-files(?:[ \t]+(?:--cached|-z))*)"
+    # Optional working-tree pathspec, e.g. `git diff --exit-code -- src/web/assets`.
+    r"(?:[ \t]+--(?:[ \t]+[A-Za-z0-9_./*-]+)+)?[ \t]*(?=$|[;|&)\n])"
 )
 
 
@@ -1353,6 +1370,35 @@ def job_inventory(wf, historical, contexts, changed, read_blob, repository=None,
     for job in wf.get("jobs", {}).values():
         needs = job.get("needs", [])
         dependents.update([needs] if isinstance(needs, str) else needs)
+    # A historically failing non-Linux job (Windows/macOS) cannot be reproduced offline; when the same
+    # workflow also has a historically failing hosted-Ubuntu job variant, keep it and omit the peer.
+    def _variant_protected(jname, jdef, vals):
+        if jname not in protected_ids:
+            return False
+        if protect_all_variants or historical is None:
+            return True
+        try:
+            label = resolve(jdef.get("name", jname), vals)
+            opts = [v for v in vals.values() if v]
+            return bool({label, label + " (" + ", ".join(opts) + ")" if opts else label} & set(historical))
+        except Unsupported:
+            return True
+
+    has_protected_linux = False
+    for _pname, _pjob in wf.get("jobs", {}).items():
+        if _pname not in protected_ids or not isinstance(_pjob, dict):
+            continue
+        try:
+            _pvariants = expand(_pjob.get("strategy", {}).get("matrix", {}))
+        except (Unsupported, TypeError, AttributeError, KeyError):
+            continue
+        for _pv in _pvariants:
+            try:
+                if (re.fullmatch(r"ubuntu-[\w.\-]+", str(resolve(_pjob.get("runs-on"), _pv)))
+                        and _variant_protected(_pname, _pjob, _pv)):
+                    has_protected_linux = True
+            except Unsupported:
+                pass
     for name, job in wf.get("jobs", {}).items():
         protect = name in protected_ids
         record = {"steps": [], "protected_historical_failure": protect}
@@ -1446,17 +1492,23 @@ def job_inventory(wf, historical, contexts, changed, read_blob, repository=None,
                     variant_protect = bool(v_cands & set(historical))
                 except Unsupported:
                     variant_protect = True
-            omit = ((not variant_protect or protect_all_variants) and name not in dependents and runner and
+            omit = (((not variant_protect or protect_all_variants) or has_protected_linux)
+                    and name not in dependents and runner and
                     re.fullmatch(r"(?:windows|macos)-(?:latest|[\w.\-]+)", runner))
             pypy_omit = (not variant_protect and name not in dependents and
                          any(str(v).startswith("pypy") for v in values.values()))
             eol_omit = (not variant_protect and name not in dependents and _is_eol_matrix_variant(values))
+            # `oldstable` aliases have no historical version evidence when only another variant failed.
+            alias_omit = (not variant_protect and name not in dependents and
+                          any(str(v) == "oldstable" for v in values.values()))
             record["matrix"].append(dict(values=values, runner=runner,
-                disposition="exclude" if reason or omit or pypy_omit or eol_omit else "retain",
+                disposition="exclude" if reason or omit or pypy_omit or eol_omit or alias_omit else "retain",
                 reason=reason or (
                     "Non-Linux runner "+runner if omit else (
                         "PyPy optional matrix variant" if pypy_omit else (
-                            "EOL non-target runtime matrix variant" if eol_omit else None
+                            "EOL non-target runtime matrix variant" if eol_omit else (
+                                "Non-failing oldstable alias variant without historical version" if alias_omit else None
+                            )
                         )
                     )
                 )))
