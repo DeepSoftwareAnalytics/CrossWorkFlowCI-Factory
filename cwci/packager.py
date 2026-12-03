@@ -1023,8 +1023,13 @@ def run_image_queue(follow):
                 inputs = [Path(p) for p in set(row["workflows"].values())]
                 inputs += [source,dest/"workflow-scope.json",package/"model-conversion.json"]
                 stamp = (policy,tuple((str(p),p.stat().st_mtime_ns) for p in sorted(inputs) if p.is_file()))
-                retry_due = (status.get("state")=="build_failed" and status.get("attempt",0)<3
-                             and time.time()>=status.get("retry_after",0))
+                retry_due = (
+                    status.get("state") == "build_failed"
+                    and (
+                        (status.get("attempt", 0) < 3 and time.time() >= status.get("retry_after", 0))
+                        or status.get("compiler") != IMAGE_COMPILER_VERSION
+                    )
+                )
                 if seen.get(key)==stamp and not retry_due:
                     continue
                 pending_rows.append((row, key, stamp, _estimate_jobs(dest, package, row), status.get("state") == "unsupported"))
@@ -1082,14 +1087,14 @@ def retryable(receipt):
     if not receipt.exists():
         return True
     r = read(receipt)
-    return r.get("state") == "evaluation_error" and r.get("attempt", 1) < 3
+    return r.get("state") == "evaluation_error" and r.get("attempt", 1) < 2
 
 
 def due(receipt):
     if not receipt.exists():
         return True
     r=read(receipt)
-    return (r.get("state")=="evaluation_error" and r.get("attempt",1)<3
+    return (r.get("state")=="evaluation_error" and r.get("attempt",1)<2
             and time.time()>=r.get("finished",0)+60*2**(r.get("attempt",1)-1))
 
 
@@ -1384,6 +1389,21 @@ def run_eval_queue(cli, follow, workers=6):
                     if admission.exists() and read(admission).get("status") != "evaluating":
                         reclaimable.append((cfg, cfg["image"], accepted.exists()))
                         continue
+                # Circuit-breaker: stop re-running tasks that repeatedly fail nop execution across generations
+                prior_exec_errs = 0
+                ev_root = campaign / "evidence"
+                pair_prefix = pair[0].lower().replace("/", "-") + "-" + pair[1][:8] + "-" + pair[2][:8]
+                if ev_root.is_dir():
+                    for adm_old in ev_root.glob(f"{pair_prefix}*/evaluations/*/admission.json"):
+                        try:
+                            st_old = str(read(adm_old).get("status", ""))
+                            if st_old in ("nop_execution_error", "verifier_exceeded_15m_budget"):
+                                prior_exec_errs += 1
+                        except Exception:
+                            pass
+                if prior_exec_errs >= 3:
+                    reclaimable.append((cfg, cfg["image"], False))
+                    continue
                 # Two-stage gating: verify nop reproduces the historical failure before spending repair slots.
                 nop_receipt = jobs / "nop.json"
                 if due(nop_receipt):
