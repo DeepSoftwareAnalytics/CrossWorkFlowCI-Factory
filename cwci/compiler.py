@@ -745,8 +745,10 @@ def plan_plain_job(wf, path, job_id, job, read_file, *, tool_pins=None, adapters
             except Unsupported as exc:
                 raise Unsupported(f"{path}/{job_id}/{name}: {exc}") from exc
             detected_ctx = sorted(set(model_ops.get("linux_context", [])) |
-                                  set(re.findall(r"\bGITHUB_(?:ENV|PATH|STEP_SUMMARY)\b", cmd)))
-            remaining_ctx = set(re.findall(r"\bGITHUB_(?:OUTPUT|WORKSPACE|EVENT|REF|SHA|TOKEN)\b|\bRUNNER_(?:TEMP|OS|ARCH)\b", cmd))
+                                  set(re.findall(r"\bGITHUB_(?:ENV|PATH|STEP_SUMMARY|OUTPUT|WORKSPACE)\b|\bRUNNER_(?:TEMP|OS|ARCH)\b", cmd)))
+            # Deterministic runner context (workspace, temp dir, OS/arch, scratch output files) is exported
+            # by the verifier; event/ref/SHA/token context remains unavailable offline.
+            remaining_ctx = set(re.findall(r"\bGITHUB_(?:EVENT|REF|SHA|TOKEN)\b", cmd))
             if not model_ops.get("private_cache_output"):
                 remaining_ctx -= set(model_ops.get("linux_context", []))
             else:
@@ -1900,6 +1902,8 @@ def runtime_env(job):
         result.append('export GITHUB_PATH="$(mktemp)"')
     if "GITHUB_STEP_SUMMARY" in context:
         result.append('export GITHUB_STEP_SUMMARY="$(mktemp)"')
+    if "GITHUB_OUTPUT" in context:
+        result.append('export GITHUB_OUTPUT="$(mktemp)"')
     for tool,version in job["tools"].items():
         if tool == "system":
             continue
