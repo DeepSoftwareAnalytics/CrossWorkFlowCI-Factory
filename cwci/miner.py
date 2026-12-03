@@ -2158,9 +2158,12 @@ def release_pause(reset):
             or record["remaining"] > record.get("reserve", RESERVE) or "预留线" not in record.get("reason", "")):
         raise SystemExit("Pause requires separate review")
     if record["remaining"] > RESERVE:
-        live = json.loads(subprocess.check_output(["gh","api","rate_limit"],timeout=40))["resources"]["core"]
-        reset = 0 if live["remaining"] > RESERVE else live["reset"]
-    for attempt in range(3):
+        try:
+            live = json.loads(subprocess.check_output(["gh","api","rate_limit"],timeout=40))["resources"]["core"]
+            reset = 0 if live["remaining"] > RESERVE else live["reset"]
+        except (subprocess.SubprocessError, OSError, ValueError, KeyError):
+            reset = time.time() + 15
+    for attempt in range(12):
         time.sleep(max(0, reset + 5 - time.time()))
         if not pause.exists() or pause.read_bytes() != snapshot:
             return
@@ -2170,10 +2173,15 @@ def release_pause(reset):
             if until > time.time():
                 reset = max(reset, until)
                 continue
-        raw = subprocess.check_output(["gh", "api", "--include", "user"], timeout=40)
-        head, _, body = raw.replace(b"\r\n", b"\n").partition(b"\n\n")
-        headers = dict(line.lower().split(b": ", 1) for line in head.splitlines() if b": " in line)
-        if json.loads(body)["login"] != ACCOUNT or headers.get(b"x-ratelimit-resource") != b"core":
+        try:
+            raw = subprocess.check_output(["gh", "api", "--include", "user"], timeout=40)
+            head, _, body = raw.replace(b"\r\n", b"\n").partition(b"\n\n")
+            headers = dict(line.lower().split(b": ", 1) for line in head.splitlines() if b": " in line)
+            login = json.loads(body)["login"]
+        except (subprocess.SubprocessError, OSError, ValueError, KeyError):
+            reset = time.time() + min(60, 10 * (attempt + 1))
+            continue
+        if login != ACCOUNT or headers.get(b"x-ratelimit-resource") != b"core":
             return
         remaining = int(headers[b"x-ratelimit-remaining"])
         reset = int(headers[b"x-ratelimit-reset"])
