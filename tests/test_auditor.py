@@ -57,6 +57,8 @@ class HarborDifficultyTest(unittest.TestCase):
             for review_key, record, expected in (
                 (key + "other", review, "pending_causal_review"),
                 (key, dict(review, dependency_chain=["mapper"] * 3), "pending_causal_review"),
+                (key, dict(review, dependency_chain=["mapper"]), "pending_causal_review"),
+                (key, dict(review, dependency_chain=["mapper", "query"]), "build_ready"),
                 (key, dict(review, decision="simple", sufficient_change="Mock one dependency"), "excluded_simple"),
                 (key, review, "build_ready"),
             ):
@@ -106,6 +108,9 @@ class ReviewTests(unittest.TestCase):
                            dict(producer="deserializer", consumer="message", side="wrong", path="tests/test_load.py",
                                 quote=TEST, effect="the result must be the original message")])
         self.assertIsNotNone(verified(verdict, packet, {}))
+        two_node = dict(verdict, dependency_chain=["alias", "deserializer"], edges=[verdict["edges"][0]])
+        self.assertIsNotNone(verified(two_node, packet, {}))
+        self.assertIsNone(verified(dict(two_node, dependency_chain=["alias", "alias"]), packet, {}))
         for field, value in (("path", "missing.py"), ("consumer", "elsewhere"), ("side", "right"), ("quote", "unrelated line")):
             bad = copy.deepcopy(verdict)
             bad["edges"][1][field] = value
