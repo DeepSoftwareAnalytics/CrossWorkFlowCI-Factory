@@ -1559,6 +1559,24 @@ def load_or_build(dest, row, src, candidates, cache):
         return _load_or_build_locked(dest, row, src, candidates, cache)
 
 
+def apply_offline_pruning(jobs, path, pruned):
+    """Exclude evidence-proven offline-broken sibling variants (never the historical failure itself)."""
+    for item in pruned or ():
+        if item.get("path") != path or item.get("job") not in jobs:
+            continue
+        rec = jobs[item["job"]]
+        target = encoded(item.get("matrix") or {})
+        hit = False
+        for variant in rec.get("matrix", []):
+            if encoded(variant.get("values") or {}) == target and variant.get("disposition") == "retain":
+                variant["disposition"] = "exclude"
+                variant["reason"] = "Non-target sibling passed historically but fails in the offline container (nop evidence)"
+                hit = True
+        if hit and rec.get("matrix") and all(v["disposition"] == "exclude" for v in rec["matrix"]):
+            rec["disposition"] = "exclude"
+            rec["reason"] = "Non-target sibling passed historically but fails in the offline container (nop evidence)"
+
+
 def _load_or_build_locked(dest, row, src, candidates, cache):
     pass
     scope_path = dest/"workflow-scope.json"
@@ -1566,11 +1584,19 @@ def _load_or_build_locked(dest, row, src, candidates, cache):
     key = pair_key(row)
     prior = old if old.get("pair") == key else {}
     manual = prior.get("reviewed_exclusions", {}) if prior.get("schema") else prior.get("excluded", {})
+    # Sibling job variants that historically passed on the faulty commit but fail in the offline
+    # container (proved by a nop run where the target reproduced exactly) cannot carry regression signal.
+    pruned_file = dest / "offline-pruned.json"
+    try:
+        offline_pruned = json.loads(pruned_file.read_bytes()).get("jobs", []) if pruned_file.is_file() else []
+    except (OSError, ValueError):
+        offline_pruned = []
     inputs = digest(encoded([key, src["trees"], sorted(src["workflows"]), manual,
                              [(wf.get("wrong_run"), wf.get("right_run"), wf.get("wrong_context"), wf.get("right_context"),
                                [(j.get("name"), j.get("conclusion")) for j in wf.get("fault_jobs", [])])
                               for c in candidates for wf in c.get("workflows", [])],
-                             {"implementation": SCOPE_IMPLEMENTATION}]))
+                             {"implementation": SCOPE_IMPLEMENTATION}]
+                            + ([{"offline_pruned": offline_pruned}] if offline_pruned else [])))
     if old.get("inputs") == inputs:
         if all(c is not None for cs in old["context"].values() for c in cs) or (
                 time.time()-scope_path.stat().st_mtime < 3600):
@@ -1654,6 +1680,7 @@ def _load_or_build_locked(dest, row, src, candidates, cache):
                                 changed_disp = True
                     if not changed_disp:
                         break
+            apply_offline_pruning(jobs, path, offline_pruned)
             reason = implicit.get(side+"/"+path)
             if not protected and not reason and path not in changed:
                 reason = ref_exclusion(wf, context[side]) or auxiliary_exclusion_reason(path, wf)

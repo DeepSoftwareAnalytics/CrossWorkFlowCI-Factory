@@ -324,6 +324,61 @@ def assess_controls(task, jobs, cfg):
     return "accepted"
 
 
+def offline_broken_siblings(plan, jobs, cfg):
+    """Return non-target plan rows that failed in nop while every historical target reproduced exactly.
+
+    These siblings passed on the faulty commit in real GitHub Actions, so an offline failure on the same
+    commit is an environment artifact (registry/proxy/network/runner differences), not regression signal.
+    """
+    receipt = jobs / "nop.json"
+    if not receipt.is_file():
+        return []
+    result = json.loads(receipt.read_bytes())
+    if result.get("state") != "scored" or not result.get("result"):
+        return []
+    logs = Path(result["result"]).parent / "verifier"
+    broken = []
+    failures = cfg.get("failures") or {}
+    if not failures:
+        return []
+    for i, p in enumerate(plan):
+        exit_file = logs / f"job-{i}.exit"
+        if not exit_file.is_file():
+            return []
+        code = int(exit_file.read_text())
+        historical = failures.get(str(i))
+        if historical:
+            last_file = logs / f"job-{i}.last-step"
+            if code == 0 or not last_file.is_file() or int(last_file.read_text()) != historical["step"]:
+                return []
+            message = (logs / f"job-{i}-step-{historical['step']}.log").read_text(errors="replace")
+            norm = normalize_diagnostic(message)
+            if not all(fr in message or normalize_diagnostic(fr) in norm
+                       for group in historical["fragments"] for fr in group):
+                return []
+        elif code != 0:
+            broken.append(dict(path=p["path"], job=p["job"], matrix=p.get("matrix") or {}, name=p.get("name")))
+    if not broken or len(broken) >= len(plan):
+        return []
+    return broken
+
+
+def record_offline_pruning(cfg, broken):
+    """Persist pruned sibling variants beside the build so the next scope/image excludes them."""
+    row = dict(repository=cfg["repository"], wrong=cfg["fault"], right=cfg["repair"])
+    dest = directory(row, "builds")
+    path = dest / "offline-pruned.json"
+    current = read(path).get("jobs", []) if path.is_file() else []
+    seen = {(j["path"], j["job"], compiler.encoded(j["matrix"])) for j in current}
+    added = [b for b in broken if (b["path"], b["job"], compiler.encoded(b["matrix"])) not in seen]
+    if not added:
+        return False
+    save(path, dict(jobs=current + added, updated=time.time()))
+    logging.warning("Pruned %d offline-broken sibling job(s) for %s: %s", len(added), cfg["repository"],
+                    ", ".join(str(b.get("name")) for b in added))
+    return True
+
+
 def finalize(task,jobs,cfg,campaign):
     existing=[jobs/(side+".json") for side in ("nop","oracle","developer") if (jobs/(side+".json")).exists()]
     if not existing: return
@@ -1401,6 +1456,13 @@ def run_eval_queue(cli, follow, workers=6):
                     if not admission.exists() or max(p.stat().st_mtime_ns for p in existing) > admission.stat().st_mtime_ns:
                         finalize(task, jobs, cfg, campaign)
                     if admission.exists() and read(admission).get("status") != "evaluating":
+                        if read(admission).get("status") == "nop_unexpected_job_outcome":
+                            try:
+                                broken = offline_broken_siblings(plan, jobs, cfg)
+                                if broken:
+                                    record_offline_pruning(cfg, broken)
+                            except (OSError, KeyError, ValueError):
+                                logging.exception("Offline sibling pruning failed for %s", task.name)
                         reclaimable.append((cfg, cfg["image"], accepted.exists()))
                         continue
                 # Circuit-breaker: stop re-running tasks that repeatedly fail nop execution across generations
@@ -1430,6 +1492,12 @@ def run_eval_queue(cli, follow, workers=6):
                     except (OSError, KeyError, ValueError):
                         nop_ok = False
                     if not nop_ok:
+                        try:
+                            broken = offline_broken_siblings(plan, jobs, cfg)
+                            if broken:
+                                record_offline_pruning(cfg, broken)
+                        except (OSError, KeyError, ValueError):
+                            logging.exception("Offline sibling pruning failed for %s", task.name)
                         if cfg.get("developer_task"):
                             finalize(task, jobs, cfg, campaign)
                         reclaimable.append((cfg, cfg["image"], accepted.exists()))

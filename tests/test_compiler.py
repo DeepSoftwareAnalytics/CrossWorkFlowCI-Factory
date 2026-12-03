@@ -742,6 +742,23 @@ class UnsupportedReductionTest(unittest.TestCase):
         self.assertEqual(inv["windows"]["disposition"], "exclude")
 
 
+class OfflinePruningTest(unittest.TestCase):
+    def test_prunes_only_listed_non_target_variant(self):
+        from cwci.compiler import apply_offline_pruning
+        wf = {"on": "pull_request", "jobs": {
+            "php": {"runs-on": "ubuntu-latest", "strategy": {"matrix": {"v": ["8.2", "8.5"]}},
+                    "steps": [{"run": "phpunit"}]},
+            "maps": {"runs-on": "ubuntu-latest", "steps": [{"run": "npm run gen-maps"}]}}}
+        inv = job_inventory(wf, {"php (8.2)"}, [], [], lambda n: None)
+        apply_offline_pruning(inv, "ci.yml", [
+            {"path": "ci.yml", "job": "php", "matrix": {"v": "8.5"}},
+            {"path": "ci.yml", "job": "maps", "matrix": {}},
+            {"path": "other.yml", "job": "php", "matrix": {"v": "8.2"}}])
+        self.assertEqual([m["disposition"] for m in inv["php"]["matrix"]], ["retain", "exclude"])
+        self.assertEqual(inv["php"]["disposition"], "retain")
+        self.assertEqual(inv["maps"]["disposition"], "exclude")
+
+
 if __name__ == "__main__":
     import unittest
     unittest.main()
