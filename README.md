@@ -4,7 +4,7 @@
 
 This repository includes:
 1. **End-to-End Real-CI Collection & Compilation Pipeline** (`cwci/`, `configs/`, `scripts/`, `tests/`): Declarative multi-path GitHub Actions mining (`Path A` PR/feature-branch single & cascading first-fail streaks, `Path B` `fix(ci)/build/docker/workflow` PRs, `Path C` cross-workflow seesaws), extensible 13+ category registry & two-axis quota-aware priority scoring, citation-verified Gemini 4 Neon causal review, multi-workflow offline Docker compilation (with pre-installed Node/curl/git, orphan baseline, Rust/Go build-cache pre-warming, and 10 service backends incl. MinIO & Kafka), 3-layer anti-cheat + static `cwci lint-tasks` hygiene gate, 3-control Harbor admission (`nop=0, oracle=1, developer=1`), and adaptive resource GC.
-2. **6 QA-Verified Real GitHub Actions CI Tasks** ([`harbor_tasks/`](harbor_tasks)): Pure real upstream CI failures (`new_upstream_actions`, zero synthetic/constructed backports) across **5** public repositories, each verified under `network_mode = "no-network"`.
+2. **7 QA-Verified Real GitHub Actions CI Tasks** ([`harbor_tasks/`](harbor_tasks)): Pure real upstream CI failures (`new_upstream_actions`, zero synthetic/constructed backports) across **6** public repositories, each verified under `network_mode = "no-network"`.
 3. **Archived Legacy Collector** ([`old/`](old)): Previous repository snapshot preserved untouched for reference.
 
 ---
@@ -58,7 +58,7 @@ CrossWorkFlowCI-Factory/
 │   └── eval_agent_allowlist.sh      # Live agent evaluation wrapper (allowlist + verifier no-network)
 ├── templates/harbor/                # Jinja2 zero-spoiler Harbor instruction templates
 ├── tests/                           # 7 domain test suites (115 unit tests)
-├── harbor_tasks/                    # 6 QA-verified pure real-CI offline Harbor 1.4 tasks
+├── harbor_tasks/                    # 7 QA-verified pure real-CI offline Harbor 1.4 tasks
 ├── docs/
 │   ├── MINING_CRITERIA.md           # Acquisition rules, hard categories & anti-flake gates
 │   ├── HARBOR_PACKAGING_AND_EVAL.md # Multi-workflow compiler, anti-cheat, egress & 3-control spec
@@ -110,17 +110,18 @@ bash scripts/verify_harbor_tasks.sh <task-slug>
 
 ---
 
-## Benchmark Tasks Overview (6 Real CI Tasks Across 5 Repositories)
+## Benchmark Tasks Overview (7 Real CI Tasks Across 6 Repositories)
 
-- **Real Upstream GitHub Actions CI Failures (`new_upstream_actions`)**: `6` tasks (all synthetic/constructed Tier-2 backport tasks removed; collection continues strictly on real CI episodes)
+- **Real Upstream GitHub Actions CI Failures (`new_upstream_actions`)**: `7` tasks (all synthetic/constructed Tier-2 backport tasks removed; collection continues strictly on real CI episodes)
 
 See [`docs/BENCHMARK_CATALOG.md`](docs/BENCHMARK_CATALOG.md) for the full catalog:
 
 | # | Task Slug | 仓库 & 架构拓扑 | 失败 → 修复范围 | GitHub Actions 失败 Run & Compare | QA (`nop`/`oracle`/`developer`) |
 |---|---|---|---|---|---|
-| 1 | `infisical-gateway` | `Infisical/infisical`<br>Linux Offline CI | **4 files / 21L** | [Fail Run](https://github.com/Infisical/infisical/actions/runs/34163729813) · [Compare](https://github.com/Infisical/infisical/compare/b2c403e3264f...1d1bb13e10fa) | `0.0` / `1.0` / `1.0` |
-| 2 | `jnosql-807` | `eclipse-jnosql/jnosql`<br>Linux Offline CI | **1 files / 16L** | [Fail Run](https://github.com/eclipse-jnosql/jnosql/actions/runs/38084743110) · [Compare](https://github.com/eclipse-jnosql/jnosql/compare/61eb6bb2618e...f9bdf9cea2f2) | `0.0` / `1.0` / `1.0` |
-| 3 | `linuxfoundation-insights-76481363-e8a7f055-2c7dc34ac2-c1f42506e0` | `linuxfoundation/insights`<br>Node 24 + **4 Workflows / 4 Jobs** | **9 files / 57L** | [Fail Run](https://github.com/linuxfoundation/insights/actions/runs/46642606734) · [Compare](https://github.com/linuxfoundation/insights/compare/76481363cd2c...e8a7f055518f) | `0.0` / `1.0` / `1.0` |
-| 4 | `mng-dev-ai-agentrove-648724a1-75614505-fe832da422-9b906c4d0c` | `Mng-dev-ai/agentrove`<br>Python 3.12 + 2 Jobs | **5 files / 59L** | [Fail Run](https://github.com/Mng-dev-ai/agentrove/actions/runs/42457580122) · [Compare](https://github.com/Mng-dev-ai/agentrove/compare/648724a14e42...756145052929) | `0.0` / `1.0` / `1.0` |
-| 5 | `mng-dev-ai-agentrove-a34f0b00-c016e573-4ac9ceaba4-1c0a40bdf9` | `Mng-dev-ai/agentrove`<br>Node 20 + 3 Jobs | **4 files / 53L** | [Fail Run](https://github.com/Mng-dev-ai/agentrove/actions/runs/40588247517) · [Compare](https://github.com/Mng-dev-ai/agentrove/compare/a34f0b00eb42...c016e573a9ee) | `0.0` / `1.0` / `1.0` |
-| 6 | `tencentcloud-cubesandbox-fa21ae21-ff813eef-8ebbf832e3-63927c8754` | `TencentCloud/CubeSandbox`<br>Node 22 + **2 Workflows / 2 Jobs** | **13 files / 103L** | [Fail Run](https://github.com/TencentCloud/CubeSandbox/actions/runs/43697272425) · [Compare](https://github.com/TencentCloud/CubeSandbox/compare/fa21ae21262f...ff813eef8a4f) | `0.0` / `1.0` / `1.0` |
+| 1 | `fyne-io-fyne-2f356175-54999eb5-2bbd6347a9-5de83c718f` | `fyne-io/fyne`<br>Go 1.22.0 + Go 1.27.2 + **2 Workflows / 3 Jobs** | **4 files / 21L** | [Fail Run](https://github.com/fyne-io/fyne/actions/runs/38071475677) · [Compare](https://github.com/fyne-io/fyne/compare/2f35617573df...54999eb5f1e8) | `0.0` / `1.0` / `1.0` |
+| 2 | `infisical-gateway` | `Infisical/infisical`<br>Linux Offline CI | **4 files / 21L** | [Fail Run](https://github.com/Infisical/infisical/actions/runs/34163729813) · [Compare](https://github.com/Infisical/infisical/compare/b2c403e3264f...1d1bb13e10fa) | `0.0` / `1.0` / `1.0` |
+| 3 | `jnosql-807` | `eclipse-jnosql/jnosql`<br>Linux Offline CI | **1 files / 16L** | [Fail Run](https://github.com/eclipse-jnosql/jnosql/actions/runs/38084743110) · [Compare](https://github.com/eclipse-jnosql/jnosql/compare/61eb6bb2618e...f9bdf9cea2f2) | `0.0` / `1.0` / `1.0` |
+| 4 | `linuxfoundation-insights-76481363-e8a7f055-2c7dc34ac2-c1f42506e0` | `linuxfoundation/insights`<br>Node 24 + **4 Workflows / 4 Jobs** | **9 files / 57L** | [Fail Run](https://github.com/linuxfoundation/insights/actions/runs/46642606734) · [Compare](https://github.com/linuxfoundation/insights/compare/76481363cd2c...e8a7f055518f) | `0.0` / `1.0` / `1.0` |
+| 5 | `mng-dev-ai-agentrove-648724a1-75614505-fe832da422-9b906c4d0c` | `Mng-dev-ai/agentrove`<br>Python 3.12 + 2 Jobs | **5 files / 59L** | [Fail Run](https://github.com/Mng-dev-ai/agentrove/actions/runs/42457580122) · [Compare](https://github.com/Mng-dev-ai/agentrove/compare/648724a14e42...756145052929) | `0.0` / `1.0` / `1.0` |
+| 6 | `mng-dev-ai-agentrove-a34f0b00-c016e573-4ac9ceaba4-1c0a40bdf9` | `Mng-dev-ai/agentrove`<br>Node 20 + 3 Jobs | **4 files / 53L** | [Fail Run](https://github.com/Mng-dev-ai/agentrove/actions/runs/40588247517) · [Compare](https://github.com/Mng-dev-ai/agentrove/compare/a34f0b00eb42...c016e573a9ee) | `0.0` / `1.0` / `1.0` |
+| 7 | `tencentcloud-cubesandbox-fa21ae21-ff813eef-8ebbf832e3-63927c8754` | `TencentCloud/CubeSandbox`<br>Node 22 + **2 Workflows / 2 Jobs** | **13 files / 103L** | [Fail Run](https://github.com/TencentCloud/CubeSandbox/actions/runs/43697272425) · [Compare](https://github.com/TencentCloud/CubeSandbox/compare/fa21ae21262f...ff813eef8a4f) | `0.0` / `1.0` / `1.0` |
