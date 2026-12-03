@@ -1990,16 +1990,21 @@ def warm_script(plan, inputs):
                     "p=pathlib.Path(\"pyproject.toml\")\n"
                     "if not p.is_file(): sys.exit(0)\n"
                     "d=tomllib.loads(p.read_text(errors=\"replace\"))\n"
-                    "reqs=list((d.get(\"build-system\") or {}).get(\"requires\") or [])\n"
+                    "build=list((d.get(\"build-system\") or {}).get(\"requires\") or [])\n"
+                    "reqs=[]\n"
                     "proj=d.get(\"project\") or {}\n"
                     "reqs+=list(proj.get(\"dependencies\") or [])\n"
                     "for v in (proj.get(\"optional-dependencies\") or {}).values():\n"
                     " if isinstance(v,list): reqs+=[x for x in v if isinstance(x,str)]\n"
                     "for v in (d.get(\"dependency-groups\") or {}).values():\n"
                     " if isinstance(v,list): reqs+=[x for x in v if isinstance(x,str)]\n"
-                    "clean=[r.strip() for r in reqs if isinstance(r,str) and r.strip() and \"git+\" not in r and \"@ file:\" not in r]\n"
-                    "if clean:\n"
-                    " subprocess.run([sys.executable,\"-m\",\"pip\",\"download\",\"-d\",\"/opt/wheels\",*clean],check=False)\n"
+                    "ok=lambda r: isinstance(r,str) and r.strip() and \"git+\" not in r and \"@ file:\" not in r\n"
+                    "dl=lambda items: subprocess.run([sys.executable,\"-m\",\"pip\",\"download\",\"-d\",\"/opt/wheels\",*items],check=False).returncode==0\n"
+                    # PEP 517 build requirements are fetched on their own so one unresolvable runtime
+                    # dependency cannot drop them; on a bulk failure retry each requirement separately.
+                    "for group in ([r.strip() for r in build if ok(r)], [r.strip() for r in reqs if ok(r)]):\n"
+                    " if group and not dl(group):\n"
+                    "  [dl([r]) for r in group]\n"
                     "' || true"
                 )
                 commands.append("(cd -- " + shlex.quote(directory) + " && " + py_extras + ")")
