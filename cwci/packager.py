@@ -656,6 +656,7 @@ def publish_task(row, build, receipt, campaign):
             "COPY harbor-cgroup-cpus.cjs /opt/harbor-cgroup-cpus.cjs\n"
             "RUN chmod 755 /usr/local/bin/nproc && chmod 644 /opt/harbor-cgroup-cpus.cjs\n"
             "COPY ci_context /ci_context\n"
+            "RUN chmod -R a-w /ci_context\n"
         )
         cpus = 8 if len(plan) >= 3 else 4
         mem_mb = 24576 if len(plan) >= 3 else 16384

@@ -402,6 +402,50 @@ class LinterZeroTestProbeAndServicesTests(unittest.TestCase):
             self.assertEqual(res["excluded_low_score"], 1)
             self.assertEqual([r["repository"] for r in res["pending_causal_review"]], ["org/high"])
 
+    def test_dockerfile_preinstalls_agent_node_orphan_baseline_and_build_caches(self):
+        with tempfile.TemporaryDirectory() as td:
+            ctx = Path(td)
+            plan = [
+                {
+                    "path": ".github/workflows/ci.yml",
+                    "job": "test",
+                    "matrix": {},
+                    "tools": {"go": "1.24.4"},
+                    "ecosystems": {"rust": {"version": "1.85.0", "source": "toolchain"}},
+                    "system_packages": [],
+                    "steps": [],
+                }
+            ]
+            inventories = {
+                "wrong": {
+                    "files": {"go.mod": "module x\n", "Cargo.toml": "[package]\n", "Cargo.lock": ""},
+                    "native": [],
+                }
+            }
+            pins = compiler.make_inputs(
+                plan,
+                ctx,
+                lambda ref, _log: f"{ref}@sha256:" + "a" * 64,
+                None,
+                inventories,
+            )
+            df = (ctx / "Dockerfile").read_text()
+            self.assertIn("node:20-bookworm-slim", pins)
+            self.assertIn("AS agent_node", df)
+            self.assertIn("/usr/local/bin/npm", df)
+            self.assertIn("procps", df)
+            self.assertIn("curl", df)
+            self.assertIn("git", df)
+            self.assertIn("commit -qm baseline --allow-empty", df)
+            self.assertIn("COPY --from=warm /opt/go-build-cache/ /opt/go-build-cache/", df)
+            self.assertIn("COPY --from=warm /opt/cargo-target/ /opt/cargo-target/", df)
+            warm = (ctx / "warm-wrong.sh").read_text()
+            self.assertIn("GOCACHE=/opt/go-build-cache go test -run=^$ ./...", warm)
+            self.assertIn("CARGO_TARGET_DIR=/opt/cargo-target cargo test --no-run --offline", warm)
+            env_sh = compiler.runtime_env(plan[0])
+            self.assertIn("export GOCACHE=/opt/go-build-cache", env_sh)
+            self.assertIn('export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/opt/cargo-target}"', env_sh)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1566,7 +1566,9 @@ def runtime_env(job):
         if tool=="python":
             result.extend(['export LD_LIBRARY_PATH='+prefix+'/lib:"${LD_LIBRARY_PATH:-}"',
                            'export PRE_COMMIT_HOME=/opt/eco-cache/pre-commit-' + version])
-        if tool=="go": result.extend(["export GOROOT="+prefix,"export GOTOOLCHAIN=local", "export GOMODCACHE=/opt/go-mod"])
+        if tool=="go":
+            result.extend(["export GOROOT="+prefix,"export GOTOOLCHAIN=local",
+                           "export GOMODCACHE=/opt/go-mod", "export GOCACHE=/opt/go-build-cache"])
         if tool=="node":
             result.extend(["export npm_package_config_node_gyp_nodedir="+prefix,
                            "export npm_config_cache=/opt/npm-cache",
@@ -1576,6 +1578,8 @@ def runtime_env(job):
             result.append("export JAVA_HOME="+prefix)
             if job.get("maven_version"):
                 result.append('export PATH=/opt/maven-'+job["maven_version"]+'/bin:"$PATH"')
+    if "rust" in job["tools"] or "rust" in job.get("ecosystems", {}):
+        result.append('export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/opt/cargo-target}"')
     result.extend(_runtimes.exports(job))
     result.extend(_runtimes.runtime_lines(job))
     return "\n".join(result)
@@ -1692,7 +1696,12 @@ def warm_script(plan, inputs):
                     commands.append("mkdir -p "+folder+" && GOBIN="+folder+" go install "+shlex.quote(module))
             for directory in directories(inputs, {"go.mod"}):
                 commands.append("(cd -- "+shlex.quote(directory)+" && go mod download all && go mod verify)")
+                commands.append("(cd -- "+shlex.quote(directory)+" && GOCACHE=/opt/go-build-cache go test -run=^$ ./... >/dev/null 2>&1 || true)")
         commands.extend(_runtimes.dependency_commands(job, inputs))
+        if "rust" in job["tools"] or "rust" in job.get("ecosystems", {}):
+            for directory in directories(inputs, {"Cargo.lock"}):
+                if (Path(directory)/"Cargo.toml").as_posix() in inputs.get("files", {}):
+                    commands.append("(cd -- "+shlex.quote(directory)+" && CARGO_TARGET_DIR=/opt/cargo-target cargo test --no-run --offline >/dev/null 2>&1 || true)")
         if "php" in job["tools"]:
             for directory in directories(inputs, {"composer.lock"}):
                 commands.append("(cd -- " + shlex.quote(directory) + " && composer install --download-only "
@@ -1795,8 +1804,15 @@ def make_inputs(plan, context, base, log, inventories=None):
     copies.extend(cli_copies)
     pins.update(cli_pins)
     families={tool for tool,_ in runtimes if tool != "system"}
+    has_rust = ("rust" in families) or any("rust" in job.get("ecosystems", {}) for job in plan)
     if len(families)>1 and not (families.issubset({"python","node","go","rust","java"}) or families == {"php","node"}):
         raise Unsupported("mixed base images require a compatible runtime adapter")
+    if "node" not in families:
+        agent_node_ref = "node:20-bookworm-slim"
+        pins[agent_node_ref] = base(agent_node_ref, log)
+        stages.append(f"FROM {pins[agent_node_ref]} AS agent_node")
+        copies.append("COPY --from=agent_node /usr/local/bin/node /opt/agent-node/bin/node")
+        copies.append("COPY --from=agent_node /usr/local/lib/node_modules /opt/agent-node/lib/node_modules")
     lint_versions = {step["lint_ref"] for job in plan for step in job["steps"] if step.get("lint_ref")}
     if len(lint_versions)>1:
         raise Unsupported("multiple lint versions require isolated runners")
@@ -1807,7 +1823,16 @@ def make_inputs(plan, context, base, log, inventories=None):
         copies.append("COPY --from=lint_runtime /usr/bin/golangci-lint /usr/local/bin/golangci-lint")
     inputs = inventories or {"wrong":{"files":{}, "native":[]}}
     common = ["FROM runtime0 AS toolchains", *copies, "WORKDIR /app",
-              "RUN mkdir -p /opt/frozen-go /opt/wheels /opt/go-mod /opt/npm-cache /opt/eco-cache /root/.m2 /root/.npm"]
+              "RUN mkdir -p /opt/frozen-go /opt/wheels /opt/go-mod /opt/go-build-cache /opt/cargo-target /opt/npm-cache /opt/eco-cache /root/.m2 /root/.npm"]
+    if "node" not in families:
+        common.append(
+            "RUN ln -sf /opt/agent-node/lib/node_modules/npm/bin/npm-cli.js /opt/agent-node/bin/npm && "
+            "ln -sf /opt/agent-node/lib/node_modules/npm/bin/npx-cli.js /opt/agent-node/bin/npx && "
+            "chmod 755 /opt/agent-node/bin/node /opt/agent-node/bin/npm /opt/agent-node/bin/npx && "
+            "([ -x /usr/local/bin/node ] || ln -sf /opt/agent-node/bin/node /usr/local/bin/node) && "
+            "([ -x /usr/local/bin/npm ] || ln -sf /opt/agent-node/bin/npm /usr/local/bin/npm) && "
+            "([ -x /usr/local/bin/npx ] || ln -sf /opt/agent-node/bin/npx /usr/local/bin/npx)"
+        )
     for tool, ver in runtimes:
         if tool == "python":
             interp = "pypy3" if ver.startswith("pypy") else "python3"
@@ -1819,7 +1844,7 @@ def make_inputs(plan, context, base, log, inventories=None):
             )
     common.extend("RUN "+node_header_cache("/opt/runtime/node-"+ver) for tool,ver in runtimes if tool=="node")
     packages = {package for job in plan for package in job.get("system_packages", [])}
-    packages.update(("jq", "bc", "zip", "unzip", "file", "procps"))
+    packages.update(("jq", "bc", "zip", "unzip", "file", "procps", "curl", "git", "ca-certificates"))
     if service_stages:
         packages.update(("proot", "util-linux", "coreutils"))
     apt_mirror = _runtimes.APT_MIRROR
@@ -1855,6 +1880,10 @@ def make_inputs(plan, context, base, log, inventories=None):
     dockerfile += ["FROM toolchains"]
     for folder in ["/opt/frozen-go","/opt/wheels","/opt/go-mod","/opt/npm-cache","/opt/eco-cache","/root/.m2"]:
         dockerfile.append(f"COPY --from=warm {folder}/ {folder}/")
+    if "go" in families:
+        dockerfile.append("COPY --from=warm /opt/go-build-cache/ /opt/go-build-cache/")
+    if has_rust:
+        dockerfile.append("COPY --from=warm /opt/cargo-target/ /opt/cargo-target/")
     if "php" in families:
         dockerfile.append("COPY --from=warm /opt/composer-cache/ /opt/composer-cache/")
     preflight, _ = preflight_script(plan)
@@ -1896,7 +1925,12 @@ def make_inputs(plan, context, base, log, inventories=None):
                    "COPY harbor-sudo /opt/harbor-sudo",
                    "RUN chmod 755 /usr/local/bin/nproc /opt/harbor-sudo && chmod 644 /opt/harbor-cgroup-cpus.cjs "
                    "&& ([ -x /usr/bin/sudo ] || ln -sf /opt/harbor-sudo /usr/local/bin/sudo)",
-                   "ADD fault.tar /app/", "COPY dependency-preflight.sh /opt/dependency-preflight.sh"]
+                   "ADD fault.tar /app/",
+                   "RUN cd /app && rm -rf .git && git init -q --template= . && "
+                   "git -c core.hooksPath=/dev/null add -A && "
+                   "git -c core.hooksPath=/dev/null -c commit.gpgSign=false "
+                   "-c user.name=Baseline -c user.email=baseline@localhost commit -qm baseline --allow-empty",
+                   "COPY dependency-preflight.sh /opt/dependency-preflight.sh"]
     (context/"Dockerfile").write_text("\n".join(dockerfile)+"\n")
     return pins
 
