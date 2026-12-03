@@ -40,7 +40,7 @@ CrossWorkFlowCI-Factory/
 │   ├── backport.py                  # Optional Tier-2 6-gate PR backport & bump-shock constructor
 │   └── gc.py                        # Adaptive container, git-fetch & BuildKit cache GC daemon
 ├── configs/
-│   └── policy.json                  # Intake policy (>=3 files, >=45 effective lines, >=300 stars)
+│   └── policy.json                  # Intake policy (>1 file / >=2 files, >=25 effective lines)
 ├── scripts/
 │   ├── start_harbor_pipeline.sh     # End-to-end collection & synthesis daemon launcher
 │   ├── start_resource_gc.sh         # Low-CPU/IO container & BuildKit garbage collector daemon

@@ -32,4 +32,4 @@ Every Tier-2 candidate must pass **all 6 Anti-Invalid-Task Gates**:
 
 - **Triviality Exclusion**: Rejects lint-only, formatting, spellcheck, changelog, label, coverage-upload, and single-hop mechanical edits.
 - **Infrastructure Flake Exclusion**: Rejects HTTP 5xx/rate-limit errors, runner shutdowns, DNS/network timeouts, artifact upload/delete failures, and out-of-disk errors.
-- **Patch & Multi-File Floor**: Requires `minimum_changed_files >= 3` and `minimum_developer_effective_lines >= 45` non-comment, non-blank production/config lines in industrial-scale repositories (`stargazers >= 300`, `size >= 1500 KB`), reviewed via `agy` + `gemini-4-carbon-high` (`harbor_model.py`).
+- **Patch & Multi-File Floor**: Requires `minimum_changed_files >= 2` (`> 1` file) and `minimum_developer_effective_lines >= 25` (~35+ raw diff lines) in industrial-scale repositories (`stargazers >= 300`, `size >= 1500 KB`), reviewed via `agy` + `gemini-4-carbon-high` (`cwci/auditor.py`).

@@ -810,6 +810,7 @@ def collect(*, publish=True):
         grouped.values(),
         key=lambda row: (
             -len(row.get("hard_categories", ())),
+            row.get("mining_path") != "path_b_streak_span",
             -len(row["workflows"]),
             not row.get("seesaw", False),
             not row.get("cross_layer_edit", False),
