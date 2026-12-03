@@ -594,7 +594,12 @@ CI_BUILD_CONFIG_RE = FILTERS["ci_build"]
 LOG_LIMIT = 12_000_000
 SCREEN_POLICY = f"{POLICY}-lines-{MIN_EFFECTIVE_LINES}-renames-v2"
 CURSOR_POLICIES = {SCREEN_POLICY, f"{POLICY}-lines-3-renames-v1", f"{POLICY}-lines-{MIN_EFFECTIVE_LINES}-renames-v1"}
-RECHECK_REASONS = {OLD_RANGE_REASON, "insufficient substantive changes", "missing actionable matching failure"}
+RECHECK_REASONS = {
+    OLD_RANGE_REASON,
+    "insufficient substantive changes",
+    "missing actionable matching failure",
+    "commit range changes zero or more than 25 files",
+}
 FIX_PR_TITLE_RE = re.compile(
     r"(?:^fix\s*\((?:ci|build|docker|workflow|actions|test|deps)\)|"
     r"\bfix(?:es|ed)?\b.*\b(?:ci|build|docker|workflow|actions|pipeline|matrix|migration|compile)\b)",
