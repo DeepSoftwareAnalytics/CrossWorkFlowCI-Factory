@@ -28,6 +28,7 @@ from cwci.config import (
     match_categories,
 )
 from cwci.core import (
+    CAMPAIGN_NAME,
     MAX_COMMITS_DEFAULT,
     MAX_COMMITS_STREAK,
     MIN_EFFECTIVE_LINES,
@@ -852,7 +853,7 @@ DISCOVERY_QUERIES = list((MINING_CONFIG.get("repo_selection") or {}).get("discov
 
 def _accepted_category_counts():
     counts = Counter()
-    accepted_dir = ROOT / "harbor-intake" / "campaign-100" / "accepted"
+    accepted_dir = ROOT / "harbor-intake" / CAMPAIGN_NAME / "accepted"
     if not accepted_dir.is_dir():
         return counts
     for p in accepted_dir.glob("*/*.json"):
@@ -1408,10 +1409,11 @@ def fast_repo_scan(repo):
     if mining_cfg.get("include_non_default_branch_push", True) and "push" not in events:
         events.append("push")
 
+    max_pr_pages = max(1, int(mining_cfg.get("pages_per_event", 3) or 3))
     groups = defaultdict(dict)
     by_branch = defaultdict(lambda: defaultdict(dict))
     for ev in events:
-        max_pages = 1 if ev == "push" else 3
+        max_pages = 1 if ev == "push" else max_pr_pages
         for page in range(1, max_pages + 1):
             ep = f"repos/{repo}/actions/runs?event={ev}&status=completed&created={start}..{end}&per_page=100&page={page}"
             batch = cached(ep, lambda e=ep: api(e)).get("workflow_runs") or []
@@ -1884,7 +1886,7 @@ def head_poll_interval(previous, rows, found):
 
 
 def _load_flagship_repos():
-    """Load top heavy flagship repos (systems_60d core + top multi-service DB/infra heavyweights)."""
+    """Load flagship heavy repos declaratively from configs/mining.*.json (zero repo names hardcoded in Python)."""
     sys_cfg_path = Path(__file__).resolve().parents[1] / "configs" / "mining.systems_60d.json"
     sys_seeds = []
     if sys_cfg_path.is_file():
@@ -1892,16 +1894,8 @@ def _load_flagship_repos():
             sys_seeds = list((json.loads(sys_cfg_path.read_text()).get("repo_selection") or {}).get("seed_repos") or [])
         except Exception:
             sys_seeds = []
-    extra_flagships = [
-        "launchbadge/sqlx", "diesel-rs/diesel", "go-gorm/gorm", "ent/ent", "jackc/pgx",
-        "redis/go-redis", "redis/redis-py", "go-gitea/gitea", "grafana/grafana",
-        "langfuse/langfuse", "directus/directus", "immich-app/immich",
-        "temporalio/temporal", "temporalio/sdk-go", "temporalio/sdk-python",
-        "ClickHouse/clickhouse-go", "meilisearch/meilisearch", "minio/minio",
-        "helm/helm", "opentofu/opentofu", "containerd/containerd",
-        "cilium/cilium", "envoyproxy/envoy",
-    ]
-    return list(dict.fromkeys([*sys_seeds, *extra_flagships]))
+    cfg_flagships = list((MINING_CONFIG.get("repo_selection") or {}).get("flagship_repos") or [])
+    return list(dict.fromkeys([*sys_seeds, *cfg_flagships]))
 
 
 FLAGSHIP_REPOS = _load_flagship_repos()
@@ -1958,7 +1952,9 @@ def schedule(progress, now, polling):
                 if len(prioritized_jobs) >= WORKERS * 6:
                     return
 
-    def _enqueue_fast90(repos_list, refresh_sec=86400):
+    fast_refresh_sec = max(3600, int((MINING_CONFIG.get("mining") or {}).get("fast_scan_refresh_sec", 86400) or 86400))
+
+    def _enqueue_fast90(repos_list, refresh_sec=fast_refresh_sec):
         for repo in repos_list:
             rcf = repo.casefold()
             if rcf in queued_repos or rcf in flaky_blocked or rcf in EXCLUDE_REPOS:

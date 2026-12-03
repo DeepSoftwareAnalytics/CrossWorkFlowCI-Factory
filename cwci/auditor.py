@@ -26,6 +26,7 @@ from cwci.config import (
     match_categories,
 )
 from cwci.core import (
+    CAMPAIGN_NAME,
     CODE,
     GENERATED,
     ROOT,
@@ -95,10 +96,11 @@ def resolve_review_model() -> str:
 
 
 def ask(prompt, schema):
+    local_agy = Path.home() / ".local" / "bin" / "agy"
     cli = (
         os.environ.get("HARDCI_MODEL_CLI")
         or shutil.which("agy")
-        or ("/home/jiangty9/.local/bin/agy" if Path("/home/jiangty9/.local/bin/agy").is_file() else None)
+        or (str(local_agy) if local_agy.is_file() else None)
     )
     if not cli:
         raise RuntimeError("agy CLI unavailable")
@@ -566,7 +568,7 @@ from pathlib import Path
 def accepted_task_count(store: Path | None = None) -> int:
     """Count distinct accepted Harbor receipts in campaign-100."""
     base = (ROOT / "harbor-intake") if store is None else store
-    acc_dir = base / "campaign-100" / "accepted"
+    acc_dir = base / CAMPAIGN_NAME / "accepted"
     if not acc_dir.is_dir():
         return 0
     return sum(1 for _ in acc_dir.glob("*/*.json"))
@@ -588,7 +590,7 @@ def campaign_target_reached(store: Path | None = None, target: int | None = None
                 accepted=count,
                 updated=time.time(),
             )
-            receipt = base / "campaign-100" / "target-reached.json"
+            receipt = base / CAMPAIGN_NAME / "target-reached.json"
             if not receipt.exists():
                 save(receipt, payload)
             if not hold_path.exists():
@@ -783,7 +785,7 @@ def collect(*, publish=True):
     max_per_repo = int(policy.get("max_accepted_per_repo", 0) or 0)
     include_cats = set(policy.get("include_categories") or ())
     exclude_cats = set(policy.get("exclude_categories") or ())
-    accepted_paths = list((store / "campaign-100" / "accepted").glob("*/*.json")) if (store / "campaign-100" / "accepted").is_dir() else []
+    accepted_paths = list((store / CAMPAIGN_NAME / "accepted").glob("*/*.json")) if (store / CAMPAIGN_NAME / "accepted").is_dir() else []
     accepted_keys = {
         p.parent.name.replace("__", "/", 1).casefold() + "@" + p.stem
         for p in accepted_paths
@@ -982,7 +984,7 @@ def collect(*, publish=True):
     if publish:
         save(store / "queue.json", result)
         index = collected_tasks(queues["build_ready"], reviews)
-        save(store / "campaign-100" / "collected.json", dict(updated=result["updated"], **index))
+        save(store / CAMPAIGN_NAME / "collected.json", dict(updated=result["updated"], **index))
     return result
 
 

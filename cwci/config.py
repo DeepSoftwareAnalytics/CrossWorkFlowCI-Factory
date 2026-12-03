@@ -335,6 +335,63 @@ def compute_priority_score(
     }
 
 
+def mirror_profile() -> str:
+    """Return active regional mirror profile ('default' for upstream registries, 'cn' for China mirrors).
+
+    Honors HARDCI_MIRROR_PROFILE explicitly; when unset, stays on 'default' unless the host environment
+    already configures CN mirror hosts in no_proxy/NO_PROXY for backward compatibility with running workers.
+    """
+    explicit = (os.environ.get("HARDCI_MIRROR_PROFILE") or "").strip().lower()
+    if explicit in ("cn", "china"):
+        return "cn"
+    if explicit in ("default", "upstream", "global", "off", "none"):
+        return "default"
+    no_proxy = (os.environ.get("no_proxy") or os.environ.get("NO_PROXY") or "").lower()
+    if any(host in no_proxy for host in ("mirrors.aliyun.com", "goproxy.cn", "docker.m.daocloud.io")):
+        return "cn"
+    return "default"
+
+
+def mirror_settings() -> dict[str, Any]:
+    """Return configurable registry and package mirror settings for Docker/apt/npm/pip/Go/Maven."""
+    profile = mirror_profile()
+    raw_docker = (os.environ.get("HARDCI_DOCKER_MIRRORS") or "").strip()
+    if raw_docker:
+        docker_mirrors = [m.strip().rstrip("/") for m in raw_docker.split(",") if m.strip()]
+    elif profile == "cn":
+        docker_mirrors = ["docker.m.daocloud.io", "docker.1ms.run"]
+    else:
+        docker_mirrors = []
+    if profile == "cn":
+        apt_cmd = (
+            "sed -i 's|http://deb.debian.org/debian-security|http://mirrors.aliyun.com/debian-security|g; "
+            "s|http://deb.debian.org/debian|http://mirrors.aliyun.com/debian|g; "
+            "s|https://deb.debian.org/debian-security|http://mirrors.aliyun.com/debian-security|g; "
+            "s|https://deb.debian.org/debian|http://mirrors.aliyun.com/debian|g' "
+            "/etc/apt/sources.list /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list 2>/dev/null || true"
+        )
+        return {
+            "profile": "cn",
+            "docker_mirrors": docker_mirrors,
+            "npm_registry": os.environ.get("HARDCI_NPM_REGISTRY", "https://registry.npmmirror.com"),
+            "goproxy": os.environ.get("HARDCI_GOPROXY", "https://goproxy.cn,https://proxy.golang.org,direct"),
+            "pip_index_url": os.environ.get("HARDCI_PIP_INDEX_URL", "https://pypi.tuna.tsinghua.edu.cn/simple"),
+            "pip_extra_index_url": os.environ.get("HARDCI_PIP_EXTRA_INDEX_URL", "https://mirrors.aliyun.com/pypi/simple/"),
+            "maven_mirror_url": os.environ.get("HARDCI_MAVEN_MIRROR_URL", "https://maven.aliyun.com/repository/public"),
+            "apt_mirror_cmd": os.environ.get("HARDCI_APT_MIRROR_CMD", apt_cmd),
+        }
+    return {
+        "profile": "default",
+        "docker_mirrors": docker_mirrors,
+        "npm_registry": os.environ.get("HARDCI_NPM_REGISTRY", ""),
+        "goproxy": os.environ.get("HARDCI_GOPROXY", ""),
+        "pip_index_url": os.environ.get("HARDCI_PIP_INDEX_URL", ""),
+        "pip_extra_index_url": os.environ.get("HARDCI_PIP_EXTRA_INDEX_URL", ""),
+        "maven_mirror_url": os.environ.get("HARDCI_MAVEN_MIRROR_URL", ""),
+        "apt_mirror_cmd": os.environ.get("HARDCI_APT_MIRROR_CMD", "true"),
+    }
+
+
 MINING_CONFIG = load_mining_config()
 FILTERS = compile_filters(MINING_CONFIG)
 EXCLUDE_REPOS = {r.casefold() for r in (MINING_CONFIG.get("repo_selection") or {}).get("exclude_repos", [])}

@@ -1778,26 +1778,31 @@ def warm_commands(step):
 
 
 def warm_script(plan, inputs):
+    from cwci.config import mirror_settings
+    mirrors = mirror_settings()
     extra_env = ""
     if any("node" in job["tools"] or "pnpm" in job.get("ecosystems", {}) for job in plan):
-        extra_env += " npm_config_registry=https://registry.npmmirror.com npm_config_ignore_scripts=true"
-    if any("go" in job["tools"] for job in plan):
-        extra_env += " GOPROXY=https://goproxy.cn,https://proxy.golang.org,direct"
+        if mirrors["npm_registry"]:
+            extra_env += f" npm_config_registry={shlex.quote(mirrors['npm_registry'])}"
+        extra_env += " npm_config_ignore_scripts=true"
+    if any("go" in job["tools"] for job in plan) and mirrors["goproxy"]:
+        extra_env += f" GOPROXY={shlex.quote(mirrors['goproxy'])}"
     if any("python" in job["tools"] or "uv" in job.get("ecosystems", {}) for job in plan):
-        extra_env += (" PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple"
-                      " PIP_EXTRA_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/"
-                      " PIP_DEFAULT_TIMEOUT=180"
-                      " UV_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple"
-                      " UV_EXTRA_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/"
-                      " UV_HTTP_TIMEOUT=180")
+        if mirrors["pip_index_url"]:
+            extra_env += f" PIP_INDEX_URL={shlex.quote(mirrors['pip_index_url'])}"
+            extra_env += f" UV_INDEX_URL={shlex.quote(mirrors['pip_index_url'])}"
+        if mirrors["pip_extra_index_url"]:
+            extra_env += f" PIP_EXTRA_INDEX_URL={shlex.quote(mirrors['pip_extra_index_url'])}"
+            extra_env += f" UV_EXTRA_INDEX_URL={shlex.quote(mirrors['pip_extra_index_url'])}"
+        extra_env += " PIP_DEFAULT_TIMEOUT=180 UV_HTTP_TIMEOUT=180"
     lines = ["#!/bin/bash", "set -eu",
              "export npm_config_fetch_retries=5 npm_config_fetch_retry_maxtimeout=30000 PIP_RETRIES=5 CARGO_NET_RETRY=5" + extra_env]
     has_java = any("java" in job["tools"] for job in plan)
-    if has_java:
+    if has_java and mirrors["maven_mirror_url"]:
         lines.append(
             "mkdir -p /root/.m2 && cat >/root/.m2/settings.xml <<'EOF'\n"
-            "<settings><mirrors><mirror><id>aliyunmaven</id><mirrorOf>central</mirrorOf>"
-            "<name>aliyun</name><url>https://maven.aliyun.com/repository/public</url></mirror></mirrors></settings>\n"
+            "<settings><mirrors><mirror><id>custommaven</id><mirrorOf>central</mirrorOf>"
+            f"<name>mirror</name><url>{mirrors['maven_mirror_url']}</url></mirror></mirrors></settings>\n"
             "EOF"
         )
     groups = set()

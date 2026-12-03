@@ -641,6 +641,7 @@ from pathlib import Path
 
 ROOT = Path(os.environ.get("HARDCI_STATE_DIR", Path(__file__).resolve().parents[1] / "state")).expanduser().resolve()
 SOURCE = Path(os.environ.get("HARDCI_ARCHIVE_DIR", ROOT / "archive")).expanduser().resolve()
+CAMPAIGN_NAME = (os.environ.get("HARDCI_CAMPAIGN_NAME") or "campaign-100").strip() or "campaign-100"
 STATE = ROOT / "runs"
 OWNER = os.environ.get("HARDCI_OWNER", "")
 # Installed only by the hosted verifier; local evidence readers also import this module.
@@ -1530,7 +1531,7 @@ def evaluate_flaky_repos(root: Path | None = None) -> dict[str, str]:
     """
     base = Path(root) if root is not None else ROOT
     hi = base / "harbor-intake"
-    c100 = hi / "campaign-100"
+    c100 = hi / CAMPAIGN_NAME
 
     override = _read_json(hi / "blocked-repos.json", {})
     if isinstance(override, list):

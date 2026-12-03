@@ -99,7 +99,7 @@ def _lookup_harvest_meta(state_dir: Path | None, repo: str, right: str) -> dict[
     out: dict[str, Any] = {}
     if not state_dir or not repo or not right:
         return out
-    acc_dir = state_dir / "harbor-intake" / "campaign-100" / "accepted" / repo.replace("/", "__")
+    acc_dir = state_dir / "harbor-intake" / core.CAMPAIGN_NAME / "accepted" / repo.replace("/", "__")
     acc_file = acc_dir / f"{right}.json"
     if acc_file.is_file():
         try:
@@ -148,7 +148,7 @@ def _extract_task_row(task_dir: Path, *, state_dir: Path | None = None, prior_ro
                 wrong = wrong or w_part
                 right = right or rt_part
     if state_dir and (not repo or not right or not wrong):
-        acc_dir = state_dir / "harbor-intake" / "campaign-100" / "accepted"
+        acc_dir = state_dir / "harbor-intake" / core.CAMPAIGN_NAME / "accepted"
         if acc_dir.is_dir():
             for p in acc_dir.glob("*/*.json"):
                 try:
@@ -345,7 +345,7 @@ def publish_once(
     """Export any newly accepted real-CI tasks from state_dir into repo_dir/harbor_tasks and push immediately."""
     state_dir = Path(state_dir)
     repo_dir = Path(repo_dir)
-    accepted_dir = state_dir / "harbor-intake" / "campaign-100" / "accepted"
+    accepted_dir = state_dir / "harbor-intake" / core.CAMPAIGN_NAME / "accepted"
     if not accepted_dir.is_dir():
         return []
 

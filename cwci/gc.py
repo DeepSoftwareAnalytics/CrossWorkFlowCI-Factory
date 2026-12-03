@@ -15,6 +15,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+from cwci.core import CAMPAIGN_NAME
 import re
 import shutil
 import signal
@@ -85,7 +86,7 @@ def live_proc_harbor_prefixes(proc: Path = Path("/proc")) -> set[str]:
 
 
 def active_harbor_trial_prefixes(state_dir: Path) -> set[str]:
-    ev = _read_json(state_dir / "harbor-intake" / "campaign-100" / "evaluation-status.json", {})
+    ev = _read_json(state_dir / "harbor-intake" / CAMPAIGN_NAME / "evaluation-status.json", {})
     prefixes: set[str] = live_proc_harbor_prefixes()
     for item in ev.get("active", []):
         jobs_dir = item.get("jobs")
@@ -361,7 +362,7 @@ def select_removable_images(
 
 def protected_hardci_env_tags(state_dir: Path) -> set[str]:
     """Keep hardci-env:* tags for any task that does not yet have a finished admission.json."""
-    campaign = state_dir / "harbor-intake" / "campaign-100"
+    campaign = state_dir / "harbor-intake" / CAMPAIGN_NAME
     tasks_dir = campaign / "tasks"
     keep: set[str] = set()
     if not tasks_dir.is_dir():

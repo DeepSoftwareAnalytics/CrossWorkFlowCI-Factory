@@ -33,6 +33,7 @@ import cwci.compiler as compiler
 from cwci.compiler import needs_git_snapshot, verifier
 import cwci.core as core
 from cwci.core import (
+    CAMPAIGN_NAME,
     SKIP,
     TESTFILE,
     blocked_repos,
@@ -794,11 +795,15 @@ def base(ref, log):
     args = ["docker", "image", "inspect", "-f", "{{json .RepoDigests}}", ref]
     result = subprocess.run(args, capture_output=True, text=True)
     if result.returncode or not json.loads(result.stdout or "[]"):
-        candidates = [ref]
-        if "/" not in ref:
-            candidates.extend([f"docker.m.daocloud.io/library/{ref}", f"docker.1ms.run/library/{ref}"])
-        elif not ref.startswith(("ghcr.io/", "docker.")):
-            candidates.extend([f"docker.m.daocloud.io/{ref}", f"docker.1ms.run/{ref}"])
+        from cwci.config import mirror_settings
+        docker_mirrors = mirror_settings()["docker_mirrors"]
+        candidates = []
+        if docker_mirrors:
+            if "/" not in ref:
+                candidates.extend(f"{m}/library/{ref}" for m in docker_mirrors)
+            elif not ref.startswith(("ghcr.io/", "docker.", "localhost/")):
+                candidates.extend(f"{m}/{ref}" for m in docker_mirrors)
+        candidates.append(ref)
         pulled = False
         for attempt in range(3):
             target = candidates[min(attempt, len(candidates) - 1)]
@@ -1013,7 +1018,7 @@ def run_image_queue(follow):
                     continue
                 key = pair_key(row)
                 dest = directory(row, "builds")
-                accepted = STORE / "campaign-100/accepted" / row["repository"].replace("/", "__") / (row["right"]+".json")
+                accepted = STORE / CAMPAIGN_NAME / "accepted" / row["repository"].replace("/", "__") / (row["right"]+".json")
                 source = dest/"source-status.json"
                 if key in running or accepted.exists() or not source.exists() or read(source).get("state") != "sources_ready":
                     continue
@@ -1307,7 +1312,7 @@ def running_controls(campaign, proc=Path("/proc")):
 def run_eval_queue(cli, follow, workers=6):
     if not 1 <= workers <= 16:
         raise ValueError("Harbor evaluation workers must be between 1 and 16")
-    campaign = STORE / "campaign-100"
+    campaign = STORE / CAMPAIGN_NAME
     active = {}
     signatures = {}
     last_orphan_sweep = 0.0

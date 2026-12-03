@@ -18,7 +18,7 @@ import urllib.error
 import urllib.request
 
 from cwci.auditor import STORE, ask, directory, read
-from cwci.core import Unsupported, load_workflow, save, step_shell
+from cwci.core import CAMPAIGN_NAME, Unsupported, load_workflow, save, step_shell
 
 
 # --- [harbor_dependencies] ---
@@ -334,13 +334,8 @@ def php_image_ref(version):
     return "php:" + (max(releases)[1] if releases else norm+"-cli-bookworm")
 
 
-APT_MIRROR = (
-    "sed -i 's|http://deb.debian.org/debian-security|http://mirrors.aliyun.com/debian-security|g; "
-    "s|http://deb.debian.org/debian|http://mirrors.aliyun.com/debian|g; "
-    "s|https://deb.debian.org/debian-security|http://mirrors.aliyun.com/debian-security|g; "
-    "s|https://deb.debian.org/debian|http://mirrors.aliyun.com/debian|g' "
-    "/etc/apt/sources.list /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list 2>/dev/null || true"
-)
+from cwci.config import mirror_settings as _mirror_settings
+APT_MIRROR = _mirror_settings()["apt_mirror_cmd"]
 APT_DIRECT = "env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY "
 EXTENSIONS = (
     "RUN " + APT_MIRROR + " && "
@@ -1473,7 +1468,7 @@ def run_model_build(follow):
             queue = STORE/"queue.json"
             for row in read(queue).get("build_ready",[]) if queue.exists() else []:
                 build = directory(row,"builds")
-                accepted = STORE/"campaign-100/accepted"/row["repository"].replace("/","__")/(row["right"]+".json")
+                accepted = STORE / CAMPAIGN_NAME / "accepted" / row["repository"].replace("/", "__") / (row["right"] + ".json")
                 if not accepted.exists() and build not in running:
                     running[build] = pool.submit(plan_blocked,build,ask)
             if not follow:

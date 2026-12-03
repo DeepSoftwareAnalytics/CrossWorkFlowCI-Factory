@@ -555,6 +555,23 @@ class LinterZeroTestProbeAndServicesTests(unittest.TestCase):
             self.assertIn("org/real", (repo_dir / "docs/BENCHMARK_CATALOG.md").read_text())
             self.assertIn("**1 QA-Verified Real GitHub Actions CI Tasks**", (repo_dir / "README.md").read_text())
 
+    def test_mirror_settings_default_and_cn_profiles(self):
+        import os
+        from unittest.mock import patch
+        from cwci import config as cfg
+        with patch.dict(os.environ, {"HARDCI_MIRROR_PROFILE": "default", "HARDCI_DOCKER_MIRRORS": ""}, clear=False):
+            m = cfg.mirror_settings()
+            self.assertEqual(m["profile"], "default")
+            self.assertEqual(m["docker_mirrors"], [])
+            self.assertEqual(m["npm_registry"], "")
+            self.assertEqual(m["apt_mirror_cmd"], "true")
+        with patch.dict(os.environ, {"HARDCI_MIRROR_PROFILE": "cn", "HARDCI_DOCKER_MIRRORS": ""}, clear=False):
+            m = cfg.mirror_settings()
+            self.assertEqual(m["profile"], "cn")
+            self.assertEqual(m["docker_mirrors"][0], "docker.m.daocloud.io")
+            self.assertIn("npmmirror.com", m["npm_registry"])
+            self.assertIn("mirrors.aliyun.com", m["apt_mirror_cmd"])
+
 
 if __name__ == "__main__":
     unittest.main()
