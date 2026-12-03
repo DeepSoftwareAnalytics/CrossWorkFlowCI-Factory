@@ -1801,12 +1801,105 @@ class AccessDenied(Exception):
     pass
 
 
-def request(endpoint, *, diff=False):
+_UNSET = object()
+_TOKEN_RE = re.compile(r"(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)")
+_AMBIENT_TOKEN_LOADED = False
+_AMBIENT_TOKEN_VALUE: str | None = None
+_TOKEN_POOL_CACHE: tuple[tuple, list[tuple[str, str | None]]] | None = None
+
+
+def _ambient_gh_token() -> str | None:
+    """Read the ambient `gh auth token` once in memory for deduplication (never logged or persisted)."""
+    global _AMBIENT_TOKEN_LOADED, _AMBIENT_TOKEN_VALUE
+    if not _AMBIENT_TOKEN_LOADED:
+        _AMBIENT_TOKEN_LOADED = True
+        try:
+            res = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True, timeout=10)
+            if res.returncode == 0 and res.stdout.strip():
+                _AMBIENT_TOKEN_VALUE = res.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            _AMBIENT_TOKEN_VALUE = None
+    return _AMBIENT_TOKEN_VALUE
+
+
+def _extract_token(line: str) -> str | None:
+    text = line.strip()
+    if not text or text.startswith("#"):
+        return None
+    m = _TOKEN_RE.search(text)
+    if m:
+        return m.group(0)
+    # Fallback for custom/test tokens: allow `name=token`, `name: token`, or bare token (no whitespace)
+    for sep in ("=", ":"):
+        if sep in text:
+            text = text.split(sep, 1)[1].strip()
+            break
+    text = text.strip("\"' ")
+    if not text or any(ch.isspace() for ch in text):
+        return None
+    return text
+
+
+def _load_token_pool() -> list[tuple[str, str | None]]:
+    """Return [(token_id, token_or_None), ...] combining ambient gh auth + configured extra tokens.
+
+    Supports hot-reloading whenever HARDCI_GH_TOKENS_FILE changes on disk.
+    Never logs or persists raw token strings; IDs are 'default' or 'tok_<sha256[:10]>'.
+    """
+    global _TOKEN_POOL_CACHE
+    tokens_file = os.environ.get("HARDCI_GH_TOKENS_FILE", "").strip()
+    tokens_env = os.environ.get("HARDCI_GH_TOKENS", "").strip()
+    file_stamp = None
+    if tokens_file:
+        p = Path(tokens_file).expanduser()
+        try:
+            st = p.stat()
+            file_stamp = (str(p), st.st_mtime_ns, st.st_size)
+        except OSError:
+            file_stamp = (str(p), None, None)
+    cache_key = (file_stamp, tokens_env)
+    if _TOKEN_POOL_CACHE is not None and _TOKEN_POOL_CACHE[0] == cache_key:
+        return _TOKEN_POOL_CACHE[1]
+
+    pool: list[tuple[str, str | None]] = [("default", None)]
+    seen: set[str] = set()
+    raw_extras: list[str] = []
+    if tokens_env:
+        for part in re.split(r"[\s,]+", tokens_env):
+            tok = _extract_token(part)
+            if tok:
+                raw_extras.append(tok)
+    if tokens_file:
+        p = Path(tokens_file).expanduser()
+        if p.is_file():
+            try:
+                for line in p.read_text(errors="replace").splitlines():
+                    tok = _extract_token(line)
+                    if tok:
+                        raw_extras.append(tok)
+            except OSError:
+                pass
+    if raw_extras:
+        ambient = _ambient_gh_token()
+        if ambient:
+            seen.add(ambient)
+        for tok in raw_extras:
+            if tok in seen:
+                continue
+            seen.add(tok)
+            tid = "tok_" + hashlib.sha256(tok.encode()).hexdigest()[:10]
+            pool.append((tid, tok))
+    _TOKEN_POOL_CACHE = (cache_key, pool)
+    return pool
+
+
+def request(endpoint, *, diff=False, token=_UNSET):
+    tok = core.get_active_gh_token() if token is _UNSET else token
     args = ["gh", "api", "--include", endpoint]
     if diff:
         args += ["-H", "Accept: application/vnd.github.diff"]
-    proc = subprocess.run(args, capture_output=True,
-                          timeout=40)
+    env = dict(os.environ, GH_TOKEN=tok) if tok else None
+    proc = subprocess.run(args, capture_output=True, timeout=40, env=env)
     raw = proc.stdout.replace(b"\r\n", b"\n")
     header, _, body = raw.partition(b"\n\n")
     fields = dict(line.split(": ", 1) for line in header.decode(errors="replace").lower().splitlines()
@@ -1857,8 +1950,7 @@ def scan(target, cutoff):
 
 
 def reserve_request(endpoint):
-    """Coordinate core quota reservations across the scanner and verifier."""
-    pass
+    """Coordinate core quota reservations across the scanner and verifier, with multi-token rotation."""
     STORE.mkdir(parents=True, exist_ok=True)
     with (STORE / "budget.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -1869,27 +1961,86 @@ def reserve_request(endpoint):
         path = STORE / "budget.json"
         budget = read(path, {})
         now = time.time()
-        # Near the floor, reconcile every reservation with GitHub. The account
-        # can also be used by clients outside our cross-process ledger.
-        near_floor = budget.get("remaining", 0) <= RESERVE + 64
-        if near_floor or now - budget.get("sampled", 0) >= 15 or now >= budget.get("reset", 0):
-            try:
-                fresh = request("rate_limit")[0]["resources"]["core"]
-            except AccessDenied as exc:
-                pause(str(exc), None, os.environ.get("HARDCI_NOTIFY_SESSION"))
-                raise
-            remaining = fresh["remaining"]
-            if budget.get("reset") == fresh["reset"]:
-                remaining = min(remaining, budget["remaining"])
-            budget = dict(remaining=remaining, reset=fresh["reset"], sampled=now)
-        if budget["remaining"] <= RESERVE:
+        pool = _load_token_pool()
+        token_budgets = dict(budget.get("tokens") or {})
+        if not token_budgets and "remaining" in budget:
+            token_budgets["default"] = {
+                "remaining": budget.get("remaining", 0),
+                "reset": budget.get("reset", 0),
+                "sampled": budget.get("sampled", 0),
+            }
+
+        best_tid = None
+        best_tok = None
+        best_rem = -1
+        for tid, tok in pool:
+            tb = dict(token_budgets.get(tid) or {})
+            if tb.get("retry_after", 0) > now:
+                token_budgets[tid] = tb
+                continue
+            near_floor = tb.get("remaining", 0) <= RESERVE + 64
+            if not tb or near_floor or now - tb.get("sampled", 0) >= 15 or now >= tb.get("reset", 0):
+                try:
+                    fresh = request("rate_limit", token=tok)[0]["resources"]["core"]
+                except AccessDenied as exc:
+                    if len(pool) == 1:
+                        pause(str(exc), None, os.environ.get("HARDCI_NOTIFY_SESSION"))
+                        raise
+                    tb["remaining"] = 0
+                    tb["retry_after"] = now + 300
+                    tb["error"] = str(exc)[:120]
+                    token_budgets[tid] = tb
+                    continue
+                except Exception as exc:
+                    if len(pool) == 1:
+                        raise
+                    tb["retry_after"] = now + 60
+                    tb["error"] = str(exc)[:120]
+                    token_budgets[tid] = tb
+                    continue
+                remaining = int(fresh["remaining"])
+                if tb.get("reset") == fresh["reset"] and "remaining" in tb:
+                    remaining = min(remaining, int(tb["remaining"]))
+                tb = dict(remaining=remaining, reset=int(fresh["reset"]), sampled=now)
+            token_budgets[tid] = tb
+            if tb.get("remaining", 0) > best_rem:
+                best_rem = tb.get("remaining", 0)
+                best_tid = tid
+                best_tok = tok
+
+        # Keep only currently configured tokens in summary calculations
+        active_ids = {tid for tid, _ in pool}
+        active_entries = [token_budgets[tid] for tid in active_ids if tid in token_budgets and "reset" in token_budgets[tid]]
+        earliest_reset = min((int(e["reset"]) for e in active_entries if e.get("reset", 0) > 0), default=int(now + 60))
+        spendable_total = sum(max(0, int(e.get("remaining", 0)) - RESERVE) for e in active_entries)
+
+        if best_tid is None or best_rem <= RESERVE:
+            budget = dict(
+                remaining=max(0, best_rem),
+                reset=earliest_reset,
+                sampled=now,
+                active_token=best_tid or "default",
+                token_count=len(pool),
+                tokens={tid: token_budgets[tid] for tid in active_ids if tid in token_budgets},
+            )
             save(path, budget)
-            pause(f"远程采集已到 {RESERVE} 次核心 API 预留线，本地工作继续。",
+            pause(f"远程采集已到 {RESERVE} 次核心 API 预留线（全部 {len(pool)} 个账号），本地工作继续。",
                   budget["remaining"], os.environ.get("HARDCI_NOTIFY_SESSION"))
             raise AccessDenied("核心 API 额度到达预留线")
+
         if endpoint not in ("rate_limit", "graphql") and not endpoint.startswith("search/"):
-            budget["remaining"] -= 1
+            token_budgets[best_tid]["remaining"] -= 1
+            spendable_total = max(0, spendable_total - 1)
+        budget = dict(
+            remaining=RESERVE + spendable_total if len(pool) > 1 else token_budgets[best_tid]["remaining"],
+            reset=earliest_reset,
+            sampled=now,
+            active_token=best_tid,
+            token_count=len(pool),
+            tokens={tid: token_budgets[tid] for tid in active_ids if tid in token_budgets},
+        )
         save(path, budget)
+        core.set_active_gh_token(best_tok)
 
 
 def head_poll_interval(previous, rows, found):
@@ -2045,7 +2196,7 @@ def run_scanner():
                         raise AccessDenied("当前 CLI 账号与指定账号不符")
                     if not refresh_at:
                         reserve_request("user")
-                        if request("user")[0]["login"] != ACCOUNT:
+                        if request("user", token=None)[0]["login"] != ACCOUNT:
                             raise AccessDenied("GitHub API 身份与指定账号不符")
                     heads, queue = schedule(progress, now, polling)
                     active_jobs = set(outstanding.values())
@@ -2144,8 +2295,14 @@ def release_pause(reset):
             reset = 0 if live["remaining"] > RESERVE else live["reset"]
         except (subprocess.SubprocessError, OSError, ValueError, KeyError):
             reset = time.time() + 15
-    for attempt in range(12):
-        time.sleep(max(0, reset + 5 - time.time()))
+    errors = 0
+    while True:
+        pool = _load_token_pool()
+        wait_sec = max(0, reset + 5 - time.time())
+        if len(pool) > 1 or os.environ.get("HARDCI_GH_TOKENS_FILE"):
+            # Poll at most every 30s so hot-adding a fresh token resumes without waiting for reset.
+            wait_sec = min(wait_sec, 30)
+        time.sleep(wait_sec)
         if not pause.exists() or pause.read_bytes() != snapshot:
             return
         backoff = ROOT / "api-backoff.json"
@@ -2154,29 +2311,54 @@ def release_pause(reset):
             if until > time.time():
                 reset = max(reset, until)
                 continue
-        try:
-            raw = subprocess.check_output(["gh", "api", "--include", "user"], timeout=40)
-            head, _, body = raw.replace(b"\r\n", b"\n").partition(b"\n\n")
-            headers = dict(line.lower().split(b": ", 1) for line in head.splitlines() if b": " in line)
-            login = json.loads(body)["login"]
-        except (subprocess.SubprocessError, OSError, ValueError, KeyError):
-            reset = time.time() + min(60, 10 * (attempt + 1))
+        pool = _load_token_pool()
+        best = None
+        earliest = None
+        for tid, tok in pool:
+            try:
+                kwargs = {"timeout": 40}
+                if tok:
+                    kwargs["env"] = dict(os.environ, GH_TOKEN=tok)
+                raw = subprocess.check_output(["gh", "api", "--include", "user"], **kwargs)
+                head, _, body = raw.replace(b"\r\n", b"\n").partition(b"\n\n")
+                headers = dict(line.lower().split(b": ", 1) for line in head.splitlines() if b": " in line)
+                login = json.loads(body)["login"]
+            except (subprocess.SubprocessError, OSError, ValueError, KeyError):
+                continue
+            if tid == "default" and login != ACCOUNT:
+                if len(pool) == 1:
+                    return
+                continue
+            if headers.get(b"x-ratelimit-resource") != b"core":
+                if len(pool) == 1:
+                    return
+                continue
+            rem = int(headers[b"x-ratelimit-remaining"])
+            rst = int(headers[b"x-ratelimit-reset"])
+            earliest = rst if earliest is None else min(earliest, rst)
+            if best is None or rem > best[0]:
+                best = (rem, rst, tid, login)
+        if best is None:
+            errors += 1
+            if errors >= 12:
+                return
+            reset = time.time() + min(60, 10 * errors)
             continue
-        if login != ACCOUNT or headers.get(b"x-ratelimit-resource") != b"core":
-            return
-        remaining = int(headers[b"x-ratelimit-remaining"])
-        reset = int(headers[b"x-ratelimit-reset"])
+        errors = 0
+        remaining, tok_reset, tid, login = best
+        reset = earliest or tok_reset
         if remaining <= RESERVE:
-            if reset <= time.time():
+            if reset <= time.time() and len(pool) == 1 and not os.environ.get("HARDCI_GH_TOKENS_FILE"):
                 return
             continue
         with (STORE / "budget.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             if not pause.exists() or pause.read_bytes() != snapshot:
                 return
-            save(STORE / "budget.json", dict(remaining=remaining, reset=reset, sampled=time.time()))
+            save(STORE / "budget.json", dict(remaining=remaining, reset=reset, sampled=time.time(),
+                                             active_token=tid, token_count=len(pool)))
             pause.rename(STORE / f"quota-pause-{time.time_ns()}.record")
-        print(f"Resuming {ACCOUNT}, {remaining} core requests at last check", flush=True)
+        print(f"Resuming {login} ({tid}), {remaining} core requests at last check", flush=True)
         return True
 
 

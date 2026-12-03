@@ -151,6 +151,54 @@ jobs:
         for repo in ("etcd-io/etcd", "pola-rs/polars", "launchbadge/sqlx", "go-gitea/gitea"):
             self.assertIn(repo, harvest.FLAGSHIP_REPOS)
 
+    def test_multi_token_rotation_switches_without_pausing(self):
+        import os
+        from cwci import core
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp)
+            tok_file = store / "tokens.txt"
+            tok2 = "ghp_" + "B" * 36
+            tok_file.write_text(f"# comment\nsecond={tok2}\n")
+            quotas = {
+                None: {"remaining": harvest.RESERVE, "reset": 9999999999},
+                tok2: {"remaining": 4800, "reset": 9999999999},
+            }
+            def fake_req(endpoint, *, diff=False, token=harvest._UNSET):
+                t = None if token is harvest._UNSET else token
+                return {"resources": {"core": quotas[t]}}, quotas[t]["remaining"]
+
+            with (
+                patch.dict(os.environ, {"HARDCI_GH_TOKENS_FILE": str(tok_file)}, clear=False),
+                patch.object(harvest, "STORE", store),
+                patch.object(harvest, "ROOT", store),
+                patch.object(harvest, "_TOKEN_POOL_CACHE", None),
+                patch.object(harvest, "_ambient_gh_token", return_value="gho_" + "A" * 36),
+                patch.object(harvest, "request", side_effect=fake_req),
+            ):
+                pool = harvest._load_token_pool()
+                self.assertEqual(len(pool), 2)
+                self.assertEqual(pool[0], ("default", None))
+                self.assertTrue(pool[1][0].startswith("tok_"))
+                self.assertNotIn(tok2, pool[1][0])
+
+                # Default token is at RESERVE, so reserve_request rotates to tok2 without pausing
+                harvest.reserve_request("repos/org/repo/actions/runs")
+                self.assertEqual(core.get_active_gh_token(), tok2)
+                self.assertFalse((store / "pause.json").exists())
+                budget = json.loads((store / "budget.json").read_bytes())
+                self.assertEqual(budget["token_count"], 2)
+                self.assertEqual(budget["active_token"], pool[1][0])
+                self.assertNotIn(tok2, json.dumps(budget))
+
+                # When BOTH tokens hit RESERVE, it pauses cleanly
+                quotas[tok2]["remaining"] = harvest.RESERVE
+                budget["tokens"][pool[1][0]]["remaining"] = harvest.RESERVE
+                (store / "budget.json").write_text(json.dumps(budget))
+                with self.assertRaises(harvest.AccessDenied):
+                    harvest.reserve_request("repos/org/repo/actions/runs")
+                self.assertTrue((store / "pause.json").exists())
+                core.set_active_gh_token(None)
+
 
 if __name__ == "__main__":
     import unittest

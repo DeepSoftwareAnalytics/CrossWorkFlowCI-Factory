@@ -646,6 +646,18 @@ STATE = ROOT / "runs"
 OWNER = os.environ.get("HARDCI_OWNER", "")
 # Installed only by the hosted verifier; local evidence readers also import this module.
 before_api_request = None
+import threading as _threading
+_ACTIVE_GH_TOKEN = _threading.local()
+
+
+def set_active_gh_token(token: str | None) -> None:
+    """Bind a per-thread GitHub token (None uses the ambient gh CLI login)."""
+    _ACTIVE_GH_TOKEN.value = token
+
+
+def get_active_gh_token() -> str | None:
+    """Return the per-thread GitHub token selected by reserve_request(), or None."""
+    return getattr(_ACTIVE_GH_TOKEN, "value", None)
 
 
 def save(path, obj):
@@ -686,8 +698,10 @@ def api(endpoint, data=None, method=None, raw=False, missing=False, accept=None)
     for n in range(4):
         if before_api_request is not None:
             before_api_request(endpoint)
+        tok = get_active_gh_token()
+        env = dict(os.environ, GH_TOKEN=tok) if tok else None
         res = subprocess.run(args, input=json.dumps(data).encode() if data is not None else None,
-                             capture_output=True, timeout=100)
+                             capture_output=True, timeout=100, env=env)
         if res.returncode == 0:
             return res.stdout if raw else json.loads(res.stdout or b"null")
         error = res.stderr.decode(errors="replace")
