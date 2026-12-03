@@ -1949,8 +1949,20 @@ def scan(target, cutoff):
     return rows, remaining
 
 
+def _is_full_reset(remaining: int, limit: int = 5000) -> bool:
+    """Return True only when an account's hourly core quota has genuinely reset to full (~5000)."""
+    cap = max(RESERVE + 100, int(limit or 5000))
+    return remaining >= cap - 50
+
+
 def reserve_request(endpoint):
-    """Coordinate core quota reservations across the scanner and verifier, with multi-token rotation."""
+    """Coordinate core quota reservations across the scanner and verifier, with multi-token rotation.
+
+    Safety invariant per account:
+    - Never spend below RESERVE (200) on any account.
+    - Once an account reaches <= RESERVE, lock it in cooldown until its hourly window resets
+      back to full (~5000) before dispatching any further requests on that account.
+    """
     STORE.mkdir(parents=True, exist_ok=True)
     with (STORE / "budget.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -1968,18 +1980,31 @@ def reserve_request(endpoint):
                 "remaining": budget.get("remaining", 0),
                 "reset": budget.get("reset", 0),
                 "sampled": budget.get("sampled", 0),
+                "limit": budget.get("limit", 5000),
             }
 
-        best_tid = None
-        best_tok = None
-        best_rem = -1
+        candidates: list[tuple[int, int, str, str | None]] = []
+        best_rem = 0
+        best_any_tid = "default"
         for tid, tok in pool:
             tb = dict(token_budgets.get(tid) or {})
             if tb.get("retry_after", 0) > now:
                 token_budgets[tid] = tb
                 continue
+            cooldown_until = int(tb.get("cooldown_until") or 0)
+            if cooldown_until > now:
+                # Account hit RESERVE (200): strictly locked until hourly reset to 5000.
+                token_budgets[tid] = tb
+                continue
             near_floor = tb.get("remaining", 0) <= RESERVE + 64
-            if not tb or near_floor or now - tb.get("sampled", 0) >= 15 or now >= tb.get("reset", 0):
+            needs_refresh = (
+                not tb
+                or cooldown_until > 0
+                or near_floor
+                or now - tb.get("sampled", 0) >= 15
+                or now >= tb.get("reset", 0)
+            )
+            if needs_refresh:
                 try:
                     fresh = request("rate_limit", token=tok)[0]["resources"]["core"]
                 except AccessDenied as exc:
@@ -1999,38 +2024,68 @@ def reserve_request(endpoint):
                     token_budgets[tid] = tb
                     continue
                 remaining = int(fresh["remaining"])
-                if tb.get("reset") == fresh["reset"] and "remaining" in tb:
+                limit = int(fresh.get("limit") or tb.get("limit") or 5000)
+                reset_ts = int(fresh["reset"])
+                if tb.get("reset") == reset_ts and "remaining" in tb and not cooldown_until:
                     remaining = min(remaining, int(tb["remaining"]))
-                tb = dict(remaining=remaining, reset=int(fresh["reset"]), sampled=now)
-            token_budgets[tid] = tb
-            if tb.get("remaining", 0) > best_rem:
-                best_rem = tb.get("remaining", 0)
-                best_tid = tid
-                best_tok = tok
+                if cooldown_until > 0 and not _is_full_reset(remaining, limit):
+                    # Still waiting for full reset to 5000; keep locked.
+                    tb = dict(
+                        remaining=remaining,
+                        limit=limit,
+                        reset=reset_ts,
+                        sampled=now,
+                        cooldown_until=max(reset_ts, int(now) + 15),
+                    )
+                    token_budgets[tid] = tb
+                    continue
+                tb = dict(remaining=remaining, limit=limit, reset=reset_ts, sampled=now)
 
-        # Keep only currently configured tokens in summary calculations
+            if tb.get("remaining", 0) <= RESERVE:
+                tb["cooldown_until"] = int(tb.get("reset") or (now + 60))
+                token_budgets[tid] = tb
+                if tb.get("remaining", 0) >= best_rem:
+                    best_rem = tb.get("remaining", 0)
+                    best_any_tid = tid
+                continue
+
+            token_budgets[tid] = tb
+            if tb["remaining"] >= best_rem:
+                best_rem = tb["remaining"]
+                best_any_tid = tid
+            # Drain earliest-resetting ready account first (tie-break by highest remaining)
+            candidates.append((int(tb.get("reset") or 0), -int(tb["remaining"]), tid, tok))
+
         active_ids = {tid for tid, _ in pool}
         active_entries = [token_budgets[tid] for tid in active_ids if tid in token_budgets and "reset" in token_budgets[tid]]
         earliest_reset = min((int(e["reset"]) for e in active_entries if e.get("reset", 0) > 0), default=int(now + 60))
-        spendable_total = sum(max(0, int(e.get("remaining", 0)) - RESERVE) for e in active_entries)
+        spendable_total = sum(
+            max(0, int(e.get("remaining", 0)) - RESERVE)
+            for e in active_entries
+            if not e.get("cooldown_until")
+        )
 
-        if best_tid is None or best_rem <= RESERVE:
+        if not candidates:
             budget = dict(
                 remaining=max(0, best_rem),
                 reset=earliest_reset,
                 sampled=now,
-                active_token=best_tid or "default",
+                active_token=best_any_tid,
                 token_count=len(pool),
                 tokens={tid: token_budgets[tid] for tid in active_ids if tid in token_budgets},
             )
             save(path, budget)
-            pause(f"远程采集已到 {RESERVE} 次核心 API 预留线（全部 {len(pool)} 个账号），本地工作继续。",
+            pause(f"远程采集已到 {RESERVE} 次核心 API 预留线（全部 {len(pool)} 个账号均已锁定等待重置至 5000），本地工作继续。",
                   budget["remaining"], os.environ.get("HARDCI_NOTIFY_SESSION"))
             raise AccessDenied("核心 API 额度到达预留线")
 
+        candidates.sort()
+        _, _, best_tid, best_tok = candidates[0]
         if endpoint not in ("rate_limit", "graphql") and not endpoint.startswith("search/"):
             token_budgets[best_tid]["remaining"] -= 1
             spendable_total = max(0, spendable_total - 1)
+            if token_budgets[best_tid]["remaining"] <= RESERVE:
+                token_budgets[best_tid]["cooldown_until"] = int(token_budgets[best_tid].get("reset") or (now + 60))
         budget = dict(
             remaining=RESERVE + spendable_total if len(pool) > 1 else token_budgets[best_tid]["remaining"],
             reset=earliest_reset,
@@ -2312,8 +2367,11 @@ def release_pause(reset):
                 reset = max(reset, until)
                 continue
         pool = _load_token_pool()
+        prev_budget = read(STORE / "budget.json", {})
+        prev_tokens = dict(prev_budget.get("tokens") or {})
         best = None
         earliest = None
+        new_tokens = {}
         for tid, tok in pool:
             try:
                 kwargs = {"timeout": 40}
@@ -2334,29 +2392,36 @@ def release_pause(reset):
                     return
                 continue
             rem = int(headers[b"x-ratelimit-remaining"])
+            lim = int(headers.get(b"x-ratelimit-limit") or 5000)
             rst = int(headers[b"x-ratelimit-reset"])
             earliest = rst if earliest is None else min(earliest, rst)
-            if best is None or rem > best[0]:
+            was_cooled = bool((prev_tokens.get(tid) or {}).get("cooldown_until")) or (tid in prev_tokens)
+            ready = _is_full_reset(rem, lim) if was_cooled else (rem > RESERVE)
+            tb = dict(remaining=rem, limit=lim, reset=rst, sampled=time.time())
+            if not ready:
+                tb["cooldown_until"] = rst
+            new_tokens[tid] = tb
+            if ready and (best is None or rem > best[0]):
                 best = (rem, rst, tid, login)
-        if best is None:
+        if not new_tokens:
             errors += 1
             if errors >= 12:
                 return
             reset = time.time() + min(60, 10 * errors)
             continue
         errors = 0
-        remaining, tok_reset, tid, login = best
-        reset = earliest or tok_reset
-        if remaining <= RESERVE:
+        reset = earliest or (time.time() + 30)
+        if best is None:
             if reset <= time.time() and len(pool) == 1 and not os.environ.get("HARDCI_GH_TOKENS_FILE"):
                 return
             continue
+        remaining, tok_reset, tid, login = best
         with (STORE / "budget.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             if not pause.exists() or pause.read_bytes() != snapshot:
                 return
             save(STORE / "budget.json", dict(remaining=remaining, reset=reset, sampled=time.time(),
-                                             active_token=tid, token_count=len(pool)))
+                                             active_token=tid, token_count=len(pool), tokens=new_tokens))
             pause.rename(STORE / f"quota-pause-{time.time_ns()}.record")
         print(f"Resuming {login} ({tid}), {remaining} core requests at last check", flush=True)
         return True

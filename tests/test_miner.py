@@ -181,22 +181,37 @@ jobs:
                 self.assertTrue(pool[1][0].startswith("tok_"))
                 self.assertNotIn(tok2, pool[1][0])
 
-                # Default token is at RESERVE, so reserve_request rotates to tok2 without pausing
+                # Default token is at RESERVE, so reserve_request locks default in cooldown and rotates to tok2
                 harvest.reserve_request("repos/org/repo/actions/runs")
                 self.assertEqual(core.get_active_gh_token(), tok2)
                 self.assertFalse((store / "pause.json").exists())
                 budget = json.loads((store / "budget.json").read_bytes())
                 self.assertEqual(budget["token_count"], 2)
                 self.assertEqual(budget["active_token"], pool[1][0])
+                self.assertTrue(budget["tokens"]["default"].get("cooldown_until"))
                 self.assertNotIn(tok2, json.dumps(budget))
 
-                # When BOTH tokens hit RESERVE, it pauses cleanly
-                quotas[tok2]["remaining"] = harvest.RESERVE
+                # Even if default's cooldown time passes, it must NOT unlock until reset to ~5000
+                budget["tokens"]["default"]["cooldown_until"] = 1
+                quotas[None] = {"remaining": 600, "limit": 5000, "reset": 9999999999}
+                quotas[tok2] = {"remaining": harvest.RESERVE, "limit": 5000, "reset": 9999999999}
                 budget["tokens"][pool[1][0]]["remaining"] = harvest.RESERVE
                 (store / "budget.json").write_text(json.dumps(budget))
                 with self.assertRaises(harvest.AccessDenied):
                     harvest.reserve_request("repos/org/repo/actions/runs")
                 self.assertTrue((store / "pause.json").exists())
+
+                # Once default genuinely resets to 5000 (and pause is cleared), default unlocks while tok2 stays cooled
+                (store / "pause.json").unlink()
+                budget = json.loads((store / "budget.json").read_bytes())
+                budget["tokens"]["default"]["cooldown_until"] = 1
+                (store / "budget.json").write_text(json.dumps(budget))
+                quotas[None] = {"remaining": 5000, "limit": 5000, "reset": 9999999999}
+                harvest.reserve_request("repos/org/repo/actions/runs")
+                self.assertIsNone(core.get_active_gh_token())
+                budget = json.loads((store / "budget.json").read_bytes())
+                self.assertNotIn("cooldown_until", budget["tokens"]["default"])
+                self.assertTrue(budget["tokens"][pool[1][0]].get("cooldown_until"))
                 core.set_active_gh_token(None)
 
 
