@@ -29,7 +29,8 @@ CrossWorkFlowCI-Factory/
 ├── requirements.txt                 # Minimal Python dependencies (PyYAML, Jinja2)
 ├── run.sh                           # Multi-worker Harbor pipeline supervisor
 ├── README.md                        # Overview, architecture & quickstart
-├── cwci/                            # Unified Python package (13 modules)
+├── SKILL.md                         # Operational agent skill (also mirrored in .agents/skills/cwci-mine/)
+├── cwci/                            # Unified Python package (14 modules)
 │   ├── cli.py                       # Unified CLI (`cwci <subcommand>` / `python3 -m cwci`)
 │   ├── config.py                    # Declarative config, category registry & two-axis scoring
 │   ├── core.py                      # State, GitHub API, patch/range checks, runner classifier & signatures
@@ -39,6 +40,7 @@ CrossWorkFlowCI-Factory/
 │   ├── compiler.py                  # Multi-workflow scope analyzer, sibling cap & Dockerfile synthesizer
 │   ├── packager.py                  # Zero-spoiler Harbor 1.4 packager, 3-layer anti-cheat & 3-control eval
 │   ├── linter.py                    # Post-packaging static compliance & anti-leak linter (`cwci lint-tasks`)
+│   ├── publisher.py                 # Immediate GitHub auto-publisher for accepted real-CI tasks
 │   ├── backport.py                  # Legacy optional Tier-2 PR backport module (disabled by default)
 │   └── gc.py                        # Adaptive container, git-fetch & BuildKit cache GC daemon
 ├── configs/
@@ -49,6 +51,7 @@ CrossWorkFlowCI-Factory/
 ├── scripts/
 │   ├── start_harbor_pipeline.sh     # End-to-end collection & evaluation daemon launcher
 │   ├── start_resource_gc.sh         # Low-CPU/IO container & BuildKit garbage collector daemon
+│   ├── start_auto_publish.sh        # Continuous GitHub auto-publisher for newly accepted real-CI tasks
 │   ├── build_harbor_images.sh       # Rebuilds `hardci-env:<hash>` base images from task recipes
 │   ├── verify_harbor_tasks.sh       # Runs mandatory Harbor `nop=0` & `oracle=1` verification
 │   ├── egress_bridge_override.yaml  # Docker 20.10.x Harbor egress-sidecar bridge compatibility override

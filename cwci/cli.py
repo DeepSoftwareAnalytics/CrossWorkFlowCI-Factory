@@ -220,6 +220,20 @@ def cmd_lint_tasks(args: argparse.Namespace) -> None:
         raise SystemExit(1)
 
 
+def cmd_publish_accepted(args: argparse.Namespace) -> None:
+    from cwci import core, publisher
+
+    state_dir = Path(args.state_dir) if args.state_dir else core.ROOT
+    repo_dir = Path(args.repo_dir).resolve()
+    publisher.run_publisher(
+        state_dir,
+        repo_dir,
+        follow=args.follow,
+        interval=args.interval,
+        push=not args.no_push,
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="cwci", description="CrossWorkFlowCI-Factory unified CLI")
     sub = p.add_subparsers(dest="command", required=True)
@@ -298,6 +312,14 @@ def build_parser() -> argparse.ArgumentParser:
     s_lt.add_argument("--strict", action="store_true", help="Treat warnings as errors")
     s_lt.add_argument("--json", action="store_true", help="Output JSON report")
     s_lt.set_defaults(func=cmd_lint_tasks)
+
+    s_pub = sub.add_parser("publish-accepted", help="Auto-export, lint, catalog, and git-push newly accepted real-CI tasks")
+    s_pub.add_argument("--state-dir", default=os.environ.get("HARDCI_STATE_DIR"))
+    s_pub.add_argument("--repo-dir", default=str(Path(__file__).resolve().parents[1]))
+    s_pub.add_argument("--follow", action="store_true", help="Poll continuously and push each newly accepted task immediately")
+    s_pub.add_argument("--interval", type=int, default=30, help="Polling interval in seconds")
+    s_pub.add_argument("--no-push", action="store_true", help="Commit locally without pushing to origin")
+    s_pub.set_defaults(func=cmd_publish_accepted)
 
     return p
 

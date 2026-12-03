@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from cwci import auditor, compiler, config, linter, miner, packager, runtimes
+from cwci import auditor, compiler, config, linter, miner, packager, publisher, runtimes
 
 
 class DeclarativeCategoryAndScoringTests(unittest.TestCase):
@@ -507,6 +507,53 @@ class LinterZeroTestProbeAndServicesTests(unittest.TestCase):
             subprocess.run([str(diff_sh), str(l3)], check=True)
             self.assertEqual((l3 / "reward.txt").read_text().strip(), "0")
             self.assertIn("--locked", (l3 / "anti-tamper.log").read_text())
+
+    def test_auto_publisher_exports_real_ci_skips_backport_and_commits(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / "state"
+            repo_dir = root / "repo"
+            for sub in ("docs", "harbor_tasks"):
+                (repo_dir / sub).mkdir(parents=True)
+            (repo_dir / "README.md").write_text(
+                "**0 QA-Verified Real GitHub Actions CI Tasks** across **0** public repositories\n"
+            )
+            subprocess.run(["git", "init", "-q", str(repo_dir)], check=True)
+            subprocess.run(["git", "-C", str(repo_dir), "config", "user.email", "t@t.com"], check=True)
+            subprocess.run(["git", "-C", str(repo_dir), "config", "user.name", "t"], check=True)
+            subprocess.run(["git", "-C", str(repo_dir), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo_dir), "commit", "-q", "-m", "init"], check=True)
+
+            # Create a real accepted task and a synthetic backport task
+            tasks_src = state_dir / "harbor-intake/campaign-100/tasks"
+            real_src = self._make_valid_task(tasks_src)
+            (real_src / "environment.lock.json").write_text(
+                json.dumps({"repository": "org/real", "right": "b" * 40, "developer_task": "/home/alice/dev"})
+            )
+            (real_src / "workflow-plan.json").write_text(json.dumps([{"tools": {"go": "1.24"}}]))
+            acc_real = state_dir / "harbor-intake/campaign-100/accepted/org__real"
+            acc_real.mkdir(parents=True)
+            (acc_real / ("b" * 40 + ".json")).write_text(
+                json.dumps({"repository": "org/real", "wrong": "a" * 40, "right": "b" * 40, "task": str(real_src)})
+            )
+
+            bp_src = tasks_src / "bp-task"
+            bp_src.mkdir(parents=True)
+            acc_bp = state_dir / "harbor-intake/campaign-100/accepted/org__bp"
+            acc_bp.mkdir(parents=True)
+            (acc_bp / ("c" * 40 + ".json")).write_text(
+                json.dumps({"repository": "org/bp", "right": "c" * 40, "source_type": "pr_test_gate_backport", "task": str(bp_src)})
+            )
+
+            published = publisher.publish_once(state_dir, repo_dir, push=False)
+            self.assertEqual(published, ["sample-task"])
+            self.assertTrue((repo_dir / "harbor_tasks/sample-task/task.toml").is_file())
+            self.assertFalse((repo_dir / "harbor_tasks/bp-task").exists())
+            lock_out = json.loads((repo_dir / "harbor_tasks/sample-task/environment.lock.json").read_text())
+            self.assertNotIn("developer_task", lock_out)
+            self.assertIn("org/real", (repo_dir / "docs/BENCHMARK_CATALOG.md").read_text())
+            self.assertIn("**1 QA-Verified Real GitHub Actions CI Tasks**", (repo_dir / "README.md").read_text())
 
 
 if __name__ == "__main__":
