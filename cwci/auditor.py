@@ -1188,9 +1188,11 @@ def run_review_queue(follow):
     staged = set()
     packet_job = None
     packet_version = None
-    source_workers = max(1, min(6, int(os.environ.get("HARDCI_SOURCE_WORKERS", "5"))))
-    with (ThreadPoolExecutor(max_workers=source_workers) as sources, ThreadPoolExecutor(max_workers=1) as packets,
-          ThreadPoolExecutor(max_workers=3) as scope_workers):
+    source_workers = max(1, min(12, int(os.environ.get("HARDCI_SOURCE_WORKERS", "6"))))
+    packet_workers = max(2, min(8, int(os.environ.get("HARDCI_PACKET_WORKERS", "4"))))
+    scope_worker_count = max(3, min(8, int(os.environ.get("HARDCI_SCOPE_WORKERS", "6"))))
+    with (ThreadPoolExecutor(max_workers=source_workers) as sources, ThreadPoolExecutor(max_workers=packet_workers) as packets,
+          ThreadPoolExecutor(max_workers=scope_worker_count) as scope_workers):
         scopes = ScopeQueue(scope_workers)
         while True:
             for key, future in list(running.items()):
@@ -1342,7 +1344,8 @@ DIFFICULTY_VERSION = hashlib.sha256(Path(__file__).read_bytes() + Path(core.__fi
 
 
 def run_difficulty_worker(follow):
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    diff_workers = max(2, min(16, int(os.environ.get("HARDCI_DIFFICULTY_WORKERS", "10"))))
+    with ThreadPoolExecutor(max_workers=diff_workers) as pool:
         while True:
             q = STORE / "queue.json"
             if q.exists():
@@ -1356,10 +1359,10 @@ def run_difficulty_worker(follow):
                     except Exception as exc:
                         errors[key] = str(exc)
                         logging.exception("Could not review %s", key)
-                save(STORE/"difficulty-worker-status.json", dict(updated=time.time(), workers=6, states=states, errors=errors))
+                save(STORE/"difficulty-worker-status.json", dict(updated=time.time(), workers=diff_workers, states=states, errors=errors))
             if not follow:
                 return
-            time.sleep(10)
+            time.sleep(4)
 
 
 # --- [harbor_semantic_queue] ---
@@ -1651,5 +1654,5 @@ def run_semantic_queue(follow,workers):
             save(status,dict(updated=time.time(),workers=workers,active=list(active)))
             if not active and not follow:
                 return
-            time.sleep(3)
+            time.sleep(2)
 

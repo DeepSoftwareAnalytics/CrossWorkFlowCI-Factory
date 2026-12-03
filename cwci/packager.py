@@ -982,7 +982,7 @@ def _estimate_jobs(dest, package, row):
 
 def run_image_queue(follow):
     running, seen = {}, {}
-    workers = min(8,max(2,int(os.environ.get("HARDCI_BUILD_WORKERS","4"))))
+    workers = min(12, max(2, int(os.environ.get("HARDCI_BUILD_WORKERS", "6"))))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         while True:
             for key, future in list(running.items()):
@@ -1045,8 +1045,8 @@ def run_image_queue(follow):
                                                     item[1]))
                 if has_idle_repo and active_repos.get(pending_rows[0][0]["repository"], 0) > 0:
                     break
-                if not has_idle_repo and active_repos.get(pending_rows[0][0]["repository"], 0) >= 1 and len(running) >= 2:
-                    # Leave remaining build slots free for newly unlocked repositories instead of stacking duplicates.
+                if not has_idle_repo and active_repos.get(pending_rows[0][0]["repository"], 0) >= 2 and len(running) >= max(2, workers - 2):
+                    # Keep up to 2 concurrent builds per repo while saturating remaining build slots.
                     break
                 row, key, stamp, _, _ = pending_rows.pop(0)
                 running[key] = pool.submit(dispatch, row)
@@ -1054,7 +1054,7 @@ def run_image_queue(follow):
                 active_repos[row["repository"]] = active_repos.get(row["repository"], 0) + 1
             if not follow and not running:
                 return
-            time.sleep(3)
+            time.sleep(2)
 
 
 # --- [harbor_eval_queue] ---

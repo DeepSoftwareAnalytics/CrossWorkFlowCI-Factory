@@ -1460,7 +1460,8 @@ def plan_blocked(build, ask, *, now=None):
 def run_model_build(follow):
     pass
     pass
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    model_workers = max(2, min(8, int(os.environ.get("HARDCI_MODEL_BUILD_WORKERS", "4"))))
+    with ThreadPoolExecutor(max_workers=model_workers) as pool:
         running = {}
         while True:
             for path, future in list(running.items()):
