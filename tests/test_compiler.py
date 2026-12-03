@@ -759,6 +759,27 @@ class OfflinePruningTest(unittest.TestCase):
         self.assertEqual(inv["maps"]["disposition"], "exclude")
 
 
+class GateJobTest(unittest.TestCase):
+    def test_failed_job_drops_pure_change_detection_gate(self):
+        from cwci.compiler import required_needs
+        wf = {"on": "pull_request", "jobs": {
+            "changes": {"runs-on": "ubuntu-latest", "outputs": {"backend": "x"},
+                        "steps": [{"uses": "dorny/paths-filter@v3", "id": "f", "with": {"filters": "a"}}]},
+            "test": {"runs-on": "ubuntu-latest", "needs": "changes",
+                     "if": "${{ needs.changes.outputs.backend == 'true' }}", "steps": [
+                         {"uses": "actions/checkout@v4"},
+                         {"uses": "actions/setup-go@v5", "with": {"go-version": "~1.22.3"}},
+                         {"run": "go test ./..."}]}}}
+        self.assertEqual(required_needs(wf["jobs"]["test"], True), set())
+        self.assertEqual(required_needs(wf["jobs"]["test"], False), {"changes"})
+        inv = job_inventory(wf, {"test"}, [], [], lambda n: None)
+        self.assertEqual(inv["test"]["historical_ran_condition"]["expression"], wf["jobs"]["test"]["if"])
+        inv["changes"]["disposition"] = "exclude"
+        out = selected_source(yaml.safe_dump(wf).encode(), inv)
+        plan = plan_workflow("ci.yml", out)
+        self.assertEqual([p["job"] for p in plan], ["test"])
+
+
 if __name__ == "__main__":
     import unittest
     unittest.main()

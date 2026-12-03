@@ -655,6 +655,9 @@ def plan_plain_job(wf, path, job_id, job, read_file, *, tool_pins=None, adapters
                         or tool=="php" and opts.get("coverage","none")!="none"):
                     raise Unsupported(f"{name}: unsupported tool setup options")
                 ver=resolve(opts.get(key,""),values,static_env)
+                # A tilde/caret range (`~1.27.4`, `^20.11.0`) is satisfied by its lower bound.
+                if re.fullmatch(r"[~^]\d+(?:\.\d+){1,2}", ver):
+                    ver = ver[1:]
                 if not ver and tool=="node" and "node-version-file" in opts:
                     ver=node_version_from_file(resolve(opts["node-version-file"],values,static_env), read_file)
                 if ver.endswith(".x") and VERSION.fullmatch(ver[:-2]):
@@ -1362,14 +1365,31 @@ def _unmapped_historical(wf, historical):
     return any(len(labels.get(label, [])) != 1 for label in historical)
 
 
+def required_needs(job, protected=False):
+    """Dependencies a job truly consumes; a historically executed job does not need pure gating jobs.
+
+    A `needs` edge whose outputs are referenced only by the job-level `if` (e.g. a dorny/paths-filter
+    change-detection job) only decided whether the job runs; history proves it ran, so the gate is optional.
+    """
+    if not isinstance(job, dict):
+        return set()
+    needs = job.get("needs", [])
+    needs = [needs] if isinstance(needs, str) else list(needs or [])
+    if not protected:
+        return set(needs)
+    body = json.dumps({k: v for k, v in job.items() if k not in ("if", "needs")})
+    if "download-artifact" in body:
+        return set(needs)
+    return {n for n in needs if re.search(r"needs\s*(?:\.\s*" + re.escape(n) + r"\b|\[\s*['\"]" + re.escape(n) + r"['\"]\s*\])", body)}
+
+
 def job_inventory(wf, historical, contexts, changed, read_blob, repository=None, path=None):
     inventory = {}
     protected_ids = fault_job_ids(wf, historical)
     protect_all_variants = _unmapped_historical(wf, historical)
     dependents = set()
-    for job in wf.get("jobs", {}).values():
-        needs = job.get("needs", [])
-        dependents.update([needs] if isinstance(needs, str) else needs)
+    for jname_, job in wf.get("jobs", {}).items():
+        dependents.update(required_needs(job, jname_ in protected_ids))
     # A historically failing non-Linux job (Windows/macOS) cannot be reproduced offline; when the same
     # workflow also has a historically failing hosted-Ubuntu job variant, keep it and omit the peer.
     def _variant_protected(jname, jdef, vals):
@@ -1403,6 +1423,10 @@ def job_inventory(wf, historical, contexts, changed, read_blob, repository=None,
         protect = name in protected_ids
         record = {"steps": [], "protected_historical_failure": protect}
         condition = str(job.get("if","")).strip()
+        if protect and condition and re.search(r"\bneeds\s*[.\[]", condition):
+            # The job failed historically, so it executed: its job-level change-detection gate
+            # (e.g. `needs.changes.outputs.backend == 'true'`) evaluated to true.
+            record["historical_ran_condition"] = dict(expression=job["if"])
         if condition.startswith("${{") and condition.endswith("}}"):
             condition = condition[3:-2].strip()
         repo_condition = re.fullmatch(r"github\.repository\s*(==|!=)\s*'([\w.-]+/[\w.-]+)'",condition)
@@ -1536,6 +1560,18 @@ def selected_source(content, inventory):
                 raise ValueError("historical job event guard changed after scope review")
             wf["jobs"][name].pop("if")
             changed = True
+        elif record.get("historical_ran_condition") and record["disposition"] != "exclude":
+            if wf["jobs"][name].get("if") != record["historical_ran_condition"]["expression"]:
+                raise ValueError("historical job guard changed after scope review")
+            wf["jobs"][name].pop("if")
+            needs = wf["jobs"][name].get("needs")
+            if needs is not None:
+                kept = sorted(n for n in required_needs(wf["jobs"][name], True) if n in wf["jobs"])
+                if kept:
+                    wf["jobs"][name]["needs"] = kept
+                else:
+                    wf["jobs"][name].pop("needs")
+            changed = True
         if record["disposition"] != "exclude":
             for entry in record["steps"]:
                 if "event_condition" in entry:
@@ -1636,8 +1672,7 @@ def _load_or_build_locked(dest, row, src, candidates, cache):
                     dependents = set()
                     for jn_dep, jdef in (wf.get("jobs") or {}).items():
                         if jobs.get(jn_dep, {}).get("disposition") == "retain" and isinstance(jdef, dict):
-                            nds = jdef.get("needs", [])
-                            dependents.update([nds] if isinstance(nds, str) else nds)
+                            dependents.update(required_needs(jdef, jobs[jn_dep].get("protected_historical_failure", False)))
                     changed_disp = False
                     for jname, rec in jobs.items():
                         if rec["disposition"] == "retain" and not rec["protected_historical_failure"] and jname not in dependents:
