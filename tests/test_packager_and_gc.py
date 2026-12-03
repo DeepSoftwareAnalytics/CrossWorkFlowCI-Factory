@@ -609,9 +609,14 @@ class ResourceGcTests(unittest.TestCase):
         from cwci import runtimes as harbor_services
         from cwci.compiler import plan_workflow
 
-        # 1. agy + Carbon reviewer invocation & structured_output parsing
-        with mock.patch.dict("os.environ", {"HARDCI_MODEL_CLI": "/usr/local/bin/agy", "HARDCI_REVIEW_MODEL": "carbon"}):
-            self.assertEqual(harbor_model.resolve_review_model(), "gemini-4-carbon-high")
+        # 1. agy + Neon default reviewer invocation & structured_output parsing
+        with mock.patch.dict("os.environ", {"HARDCI_MODEL_CLI": "/usr/local/bin/agy"}, clear=False):
+            os_env = dict(__import__("os").environ)
+            os_env.pop("HARDCI_REVIEW_MODEL", None)
+            with mock.patch.dict("os.environ", os_env, clear=True):
+                self.assertEqual(harbor_model.resolve_review_model(), "gemini-4-neon-high")
+        with mock.patch.dict("os.environ", {"HARDCI_MODEL_CLI": "/usr/local/bin/agy", "HARDCI_REVIEW_MODEL": "neon"}):
+            self.assertEqual(harbor_model.resolve_review_model(), "gemini-4-neon-high")
             fake_out = json.dumps({"status": "SUCCESS", "structured_output": {"decision": "hard", "ok": True}})
             with mock.patch.object(
                 harbor_model.subprocess,
@@ -622,7 +627,7 @@ class ResourceGcTests(unittest.TestCase):
             self.assertEqual(ans, {"decision": "hard", "ok": True})
             called_cmd = run_mock.call_args[0][0]
             self.assertEqual(called_cmd[0], "/usr/local/bin/agy")
-            self.assertIn("gemini-4-carbon-high", called_cmd)
+            self.assertIn("gemini-4-neon-high", called_cmd)
 
         # 2. Multi-DB sidecars (MariaDB + ClickHouse + Valkey + default health probe)
         svcs = harbor_services.service_plan(

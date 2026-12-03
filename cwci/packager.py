@@ -559,6 +559,16 @@ if [[ -s "$_guard_dir/protected-assert-tests.z" && {min_assertions} -gt 0 ]]; th
     success=0
   fi
 fi
+if [[ "$success" -eq 1 ]]; then
+  _zero_hits=$(find "$logs" -maxdepth 2 -type f -name '*.log' ! -name 'anti-tamper.log' -exec grep -h -a -E 'collected 0 items|no tests ran|Ran 0 tests in|0 tests run|Test Files[[:space:]]+0' {{}} + 2>/dev/null | wc -l | tr -d '[:space:]')
+  if [[ "${{_zero_hits:-0}}" -gt 0 ]]; then
+    _pos_hits=$(find "$logs" -maxdepth 2 -type f -name '*.log' ! -name 'anti-tamper.log' -exec grep -h -a -E '[1-9][0-9]* passed|test result: ok\\. [1-9][0-9]* passed|--- PASS:|ok[[:space:]]+[^[:space:]]+[[:space:]]+[0-9]|Ran [1-9][0-9]* tests? in|Tests:.*[1-9][0-9]* passed|[1-9][0-9]* passing|OK \\([1-9][0-9]* tests?' {{}} + 2>/dev/null | wc -l | tr -d '[:space:]')
+    if [[ "${{_pos_hits:-0}}" -eq 0 ]]; then
+      echo "Anti-tamper violation: zero-test execution detected in verifier logs (vacuous 0-test pass)" >>"$logs/anti-tamper.log"
+      success=0
+    fi
+  fi
+fi
 """
     text = base_script.decode("utf-8")
     init_marker = "success=1\n"
@@ -577,6 +587,7 @@ fi
         guard_files_count=len(guard_files),
         min_assertions=min_assertions,
         max_suppressions=max_suppressions,
+        zero_test_probe_enabled=True,
     )
     return (encoded, guard_meta) if return_meta else encoded
 
@@ -610,7 +621,7 @@ def publish_task(row, build, receipt, campaign):
         for name in ("environment", "tests", "solution"):
             (staging/name).mkdir()
         candidates = [json.loads(Path(path).read_bytes()) for path in sorted(set(row["workflows"].values()))]
-        render(candidates, staging)
+        render_task_instruction(candidates, staging)
         coverage = receipt["coverage"]
         if coverage.get("scope_file"):
             scope = Path(coverage["scope_file"]).read_bytes()
@@ -686,6 +697,11 @@ network_mode = "no-network"
         (staging/"tests/test.sh").write_bytes(guarded_script)
         (staging/"tests/test.sh").chmod(0o755)
         (staging/"solution/solve.sh").chmod(0o755)
+        from cwci import linter as _linter
+        _lint_errors, _lint_warnings = _linter.lint_task(staging)
+        save(staging/"lint-report.json", dict(errors=_lint_errors, warnings=_lint_warnings))
+        if _lint_errors:
+            raise ValueError(f"Static task lint failed ({slug}): " + "; ".join(_lint_errors))
         # Use the actual S archive for a third independent control, outside the distributable task.
         control=campaign/"evidence"/slug/"developer-task"
         control.parent.mkdir(parents=True,exist_ok=True)
@@ -878,8 +894,10 @@ def build(row):
                                    stdout=stream,stderr=log,check=True,timeout=300)
             tag = "hardci-env:" + hashlib.sha256(fingerprint.encode()).hexdigest()[:20]
             save(receipt, dict(common, state="building", tag=tag))
+            build_env = {**os.environ, "DOCKER_BUILDKIT": "1"}
             subprocess.run(["docker", "build", "--pull=false", "--progress=plain", "--iidfile", str(package / "image-id"),
-                            "-t", tag, str(context)], stdout=log, stderr=subprocess.STDOUT, check=True, timeout=900)
+                            "-t", tag, str(context)], stdout=log, stderr=subprocess.STDOUT, check=True, timeout=900,
+                           env=build_env)
             image = (package / "image-id").read_text().strip()
             _, has_checks = compiler.preflight_script(plan)
             if has_checks:
@@ -925,7 +943,7 @@ def _estimate_jobs(dest, package, row):
 
 def run_image_queue(follow):
     running, seen = {}, {}
-    workers = min(8,max(4,int(os.environ.get("HARDCI_BUILD_WORKERS","6"))))
+    workers = min(8,max(2,int(os.environ.get("HARDCI_BUILD_WORKERS","4"))))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         while True:
             for key, future in list(running.items()):
@@ -1395,10 +1413,10 @@ def run_eval_queue(cli, follow, workers=6):
                 candidates.sort(key=lambda item: (
                     item[5] == "nop",
                     item[0].casefold() in accepted_repos,
-                    repo_load.get(item[0], 0) > 0,
+                    item[5] == "nop" and repo_load.get(item[0], 0) > 0,
                     failed_repo_counts.get(item[0].casefold(), 0) >= 2,
                     item[1],
-                    repo_load.get(item[0], 0),
+                    repo_load.get(item[0], 0) if item[5] == "nop" else 0,
                     item[2],
                 ))
                 chosen_idx = 0

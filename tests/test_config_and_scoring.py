@@ -1,0 +1,407 @@
+"""Tests for declarative category registry, two-axis capped scoring, quota routing, and 6.2 anti-patterns."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+from cwci import auditor, compiler, config, linter, miner, packager, runtimes
+
+
+class DeclarativeCategoryAndScoringTests(unittest.TestCase):
+    def test_default_categories_registry_has_all_13_categories(self):
+        ids = {c["id"] for c in config.COMPILED_CATEGORIES}
+        self.assertEqual(len(ids), 13)
+        self.assertIn("cascading_repair_streak", ids)
+        self.assertIn("compiler_abi_codegen", ids)
+        self.assertIn("multi_service_topology", ids)
+        self.assertIn("cross_workflow_seesaw", ids)
+
+    def test_extensible_14th_category_without_code_changes(self):
+        custom_cfg = {
+            "category_bonus_cap": 8,
+            "scarcity_boost_max": 4,
+            "over_quota_penalty": -6,
+            "categories": [
+                {
+                    "id": "nix_flake_repro",
+                    "name": "Nix Flake 确定性构建",
+                    "enabled": True,
+                    "weight": 5,
+                    "target_quota": 5,
+                    "max_quota": 10,
+                    "match_mode": "all",
+                    "match": {
+                        "paths": ["flake\\.nix$"],
+                        "logs": ["hash mismatch in fixed-output derivation"],
+                    },
+                    "discovery_queries": ["topic:nix stars:>500"],
+                    "rubric_hint": "Verify flake lock/derivation causality.",
+                }
+            ],
+        }
+        compiled = config.compile_categories(custom_cfg)
+        self.assertEqual(
+            config.match_categories({"paths": ["flake.nix"], "log_text": "normal failure"}, compiled),
+            [],
+        )
+        matched = config.match_categories(
+            {"paths": ["flake.nix"], "log_text": "error: hash mismatch in fixed-output derivation"},
+            compiled,
+        )
+        self.assertEqual(matched, ["nix_flake_repro"])
+        self.assertEqual(config.category_discovery_queries({"nix_flake_repro": 0}, compiled), ["topic:nix stars:>500"])
+        self.assertTrue(config.category_rubric_hints(matched, compiled)[0].startswith("[nix_flake_repro]"))
+
+    def test_two_axis_scoring_caps_domain_bonus_and_applies_scarcity(self):
+        signals = {
+            "paths": [".github/workflows/ci.yml", "src/db/migrate.sql", "src/core/query.rs", "tests/it.rs"],
+            "num_files": 4,
+            "total_changes": 95,
+            "num_commits": 3,
+            "fail_streak": 4,
+            "used_first_fail": True,
+            "partial_matrix_failure": True,
+            "multi_failed_jobs": True,
+            "has_service_sidecar": True,
+            "all_linux_failed": True,
+            "signal_indirection": "indirect_high_value",
+        }
+        many_cats = [
+            "cascading_repair_streak",
+            "multi_service_topology",
+            "cross_layer_architecture",
+            "compiler_abi_codegen",
+        ]
+        score_empty, bd_empty = config.compute_priority_score(signals, many_cats, accepted_by_category={})
+        self.assertEqual(bd_empty["domain_bonus"], 8.0)  # capped at category_bonus_cap=8
+        self.assertGreater(bd_empty["raw_domain_bonus"], 8.0)
+        self.assertEqual(bd_empty["scarcity_boost"], 4.0)
+        self.assertEqual(bd_empty["over_quota_penalty"], 0.0)
+
+        saturated = {cid: 50 for cid in many_cats}
+        score_sat, bd_sat = config.compute_priority_score(signals, many_cats, accepted_by_category=saturated)
+        self.assertEqual(bd_sat["scarcity_boost"], 0.0)
+        self.assertEqual(bd_sat["over_quota_penalty"], -6.0)
+        self.assertGreater(score_empty, score_sat)
+
+    def test_section_6_2_antipattern_filters_in_miner_and_compiler(self):
+        # #3: early-return test skip
+        skip_diff = (
+            "diff --git a/tests/indexer_test.rs b/tests/indexer_test.rs\n"
+            "@@ -10,2 +10,5 @@\n"
+            "+if legacy_indexer { return; }\n"
+        )
+        self.assertTrue(miner.is_suspected_test_skip_patch(skip_diff, ["tests/indexer_test.rs"]))
+        normal_prod_diff = (
+            "diff --git a/src/server.go b/src/server.go\n"
+            "@@ -10,2 +10,5 @@\n"
+            "+if err != nil { return err }\n"
+        )
+        self.assertFalse(miner.is_suspected_test_skip_patch(normal_prod_diff, ["src/server.go"]))
+
+        # #6: DinD / heavy GUI vs explicit sidecar bypass
+        self.assertTrue(miner.is_unrunnable_dind_or_gui_log("Mounting /var/run/docker.sock for testcontainers"))
+        self.assertTrue(miner.is_unrunnable_dind_or_gui_log("Running playwright test --headed"))
+        self.assertFalse(
+            miner.is_unrunnable_dind_or_gui_log("CLICKHOUSE_USE_DOCKER=false go test ./... using testcontainers")
+        )
+
+        # #5 & #6 in compiler.target_unrunnable_reason
+        wf_upgrade = {
+            "jobs": {
+                "test": {
+                    "runs-on": "ubuntu-24.04",
+                    "steps": [{"run": "go get -u -t ./... && go test ./..."}],
+                }
+            }
+        }
+        self.assertIn("auto-upgrade", compiler.target_unrunnable_reason(wf_upgrade, {"test"}) or "")
+
+        wf_dind = {
+            "jobs": {
+                "test": {
+                    "runs-on": "ubuntu-24.04",
+                    "services": {"docker": {"image": "docker:dind"}},
+                    "steps": [{"run": "go test ./..."}],
+                }
+            }
+        }
+        self.assertIn("DinD", compiler.target_unrunnable_reason(wf_dind, {"test"}) or "")
+
+        wf_sidecar_bypass = {
+            "jobs": {
+                "test": {
+                    "runs-on": "ubuntu-24.04",
+                    "env": {"CLICKHOUSE_USE_DOCKER": "false"},
+                    "steps": [{"run": "go test ./... # testcontainers bypassed"}],
+                }
+            }
+        }
+        self.assertIsNone(compiler.target_unrunnable_reason(wf_sidecar_bypass, {"test"}))
+
+    def test_auditor_collect_priority_score_and_category_filtering(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = root / "harbor-intake"
+            store.mkdir(parents=True)
+            policy = {
+                "existing_pairs": [],
+                "minimum_developer_effective_lines": 25,
+                "minimum_changed_files": 2,
+                "require_path_a_pr": True,
+                "include_categories": ["multi_service_topology"],
+            }
+            (store / "policy.json").write_text(json.dumps(policy))
+
+            def write_cand(slug, repo, right, changed, extra=None):
+                d = root / "harvest" / "pairs" / repo.replace("/", "__") / slug
+                d.mkdir(parents=True)
+                doc = {
+                    "repository": repo,
+                    "wrong": "a" * 40,
+                    "right": right,
+                    "changed": changed,
+                    "developer_effective_line_ceiling": 60,
+                    "source_type": "new_upstream_actions",
+                    "workflows": [{
+                        "workflow": ".github/workflows/ci.yml",
+                        "right_attempt": 1,
+                        "wrong_context": {"event": "pull_request", "head_branch": "feat"},
+                        "right_context": {"event": "pull_request", "head_branch": "feat"},
+                    }],
+                }
+                if extra:
+                    doc.update(extra)
+                (d / "candidate.json").write_text(json.dumps(doc))
+
+            # Excluded by include_categories (no DB/service signal)
+            write_cand("c1", "org/plain", "1" * 40, {"src/a.py": 30, "src/b.py": 30})
+            # Included, moderate score
+            write_cand("c2", "org/db-small", "2" * 40, {"db/postgres.go": 30, "db/query.go": 30})
+            # Included, high cascading cross-layer score
+            write_cand(
+                "c3",
+                "org/db-hard",
+                "3" * 40,
+                {".github/workflows/ci.yml": 15, "db/migrations/001.sql": 30, "db/postgres.go": 35, "tests/it.go": 20},
+                extra={
+                    "fail_streak": 4,
+                    "mining_path": "path_b_streak_span",
+                    "multi_failed_jobs": True,
+                    "has_service_sidecar": True,
+                    "signal_indirection": "indirect_high_value",
+                },
+            )
+            with mock.patch.object(auditor, "ROOT", root):
+                res = auditor.collect(publish=False)
+            self.assertEqual(res["excluded_category_filter"], 1)
+            pending = res["pending_causal_review"]
+            self.assertEqual([r["repository"] for r in pending], ["org/db-hard", "org/db-small"])
+            self.assertGreater(pending[0]["priority_score"], pending[1]["priority_score"])
+            self.assertIn("multi_service_topology", res["category_summary"])
+            self.assertEqual(res["category_summary"]["multi_service_topology"]["pending"], 2)
+
+
+class LinterZeroTestProbeAndServicesTests(unittest.TestCase):
+    def _make_valid_task(self, td: Path) -> Path:
+        task = td / "sample-task"
+        for sub in ("environment/ci_context/logs", "solution", "tests"):
+            (task / sub).mkdir(parents=True)
+        (task / "task.toml").write_text(
+            'schema_version = "1.4"\n[environment]\nnetwork_mode = "no-network"\n[verifier]\nnetwork_mode = "no-network"\n'
+        )
+        (task / "instruction.md").write_text("Fix the failing CI workflow in /app. See /ci_context/logs/.\n")
+        (task / "environment/Dockerfile").write_text("FROM hardci-env:abc\nWORKDIR /app\n")
+        (task / "environment/ci_context/logs/1.log").write_text("FAIL test_a\n")
+        (task / "solution/reference.patch").write_text(
+            "diff --git a/src/widget_engine.py b/src/widget_engine.py\n@@ -1 +1 @@\n-a\n+b\n"
+        )
+        solve = task / "solution/solve.sh"
+        solve.write_text("#!/bin/bash\ngit apply reference.patch\n")
+        solve.chmod(0o755)
+        test_sh = task / "tests/test.sh"
+        test_sh.write_text(
+            "#!/bin/bash\n# protected-zone.tar anti-tamper.log zero-test execution\necho 1 >reward.txt\n"
+        )
+        test_sh.chmod(0o755)
+        (task / "stage2-checklist.json").write_text(json.dumps({"pair": "org/repo@" + "a" * 40 + ".." + "b" * 40}))
+        return task
+
+    def test_static_task_linter_pass_and_leak_detection(self):
+        with tempfile.TemporaryDirectory() as td:
+            task = self._make_valid_task(Path(td))
+            errs, warns = linter.lint_task(task)
+            self.assertEqual(errs, [])
+            self.assertEqual(warns, [])
+
+            # Inject host path leak, pass_sha spoiler, and .git leak
+            (task / "instruction.md").write_text("Fix commit bbbbbbbb using /home/alice/secret\n")
+            (task / "environment/.git").mkdir()
+            errs2, _ = linter.lint_task(task)
+            joined = "\n".join(errs2)
+            self.assertIn("SPOILER", joined)
+            self.assertIn("Host path or secret leaked", joined)
+            self.assertIn("Git metadata leaked", joined)
+
+    def test_zero_test_execution_probe_in_packager_guard(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "source.git"
+            work = root / "work"
+            work.mkdir()
+            subprocess.run(["git", "init", "-q", str(work)], check=True)
+            subprocess.run(["git", "-C", str(work), "config", "user.email", "t@t.com"], check=True)
+            subprocess.run(["git", "-C", str(work), "config", "user.name", "t"], check=True)
+            (work / "tests").mkdir()
+            (work / "tests/test_app.py").write_text("def test_ok():\n    assert 1 == 1\n")
+            subprocess.run(["git", "-C", str(work), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(work), "commit", "-q", "-m", "w"], check=True)
+            wrong = subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], text=True).strip()
+            (work / "app.py").write_text("x = 1\n")
+            subprocess.run(["git", "-C", str(work), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(work), "commit", "-q", "-m", "r"], check=True)
+            right = subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], text=True).strip()
+            subprocess.run(["git", "clone", "-q", "--bare", str(work), str(repo)], check=True)
+
+            tests_dir = root / "tests_out"
+            tests_dir.mkdir()
+            base_script = b'#!/bin/bash\nset -eu\nlogs="$TEST_LOGS"\nmkdir -p "$logs"\nsuccess=1\necho "$success" >"$logs/reward.txt"\n'
+            guarded, meta = packager.build_anti_tamper_guard(repo, wrong, right, tests_dir, base_script, return_meta=True)
+            self.assertTrue(meta["zero_test_probe_enabled"])
+            self.assertIn(b"zero-test execution detected", guarded)
+
+            # Execute only the post-guard zero-test snippet against a vacuous 0-test log vs a real mixed log
+            snippet_start = guarded.decode().index('if [[ "$success" -eq 1 ]]; then')
+            snippet = '#!/bin/bash\nset -eu\nlogs="$1"\nsuccess=1\n' + guarded.decode()[snippet_start:]
+            probe_sh = root / "probe.sh"
+            probe_sh.write_text(snippet)
+            probe_sh.chmod(0o755)
+
+            vacuous_logs = root / "vacuous"
+            vacuous_logs.mkdir()
+            (vacuous_logs / "job1.log").write_text("collected 0 items\n")
+            subprocess.run([str(probe_sh), str(vacuous_logs)], check=True)
+            self.assertEqual((vacuous_logs / "reward.txt").read_text().strip(), "0")
+            self.assertIn("zero-test execution", (vacuous_logs / "anti-tamper.log").read_text())
+
+            mixed_logs = root / "mixed"
+            mixed_logs.mkdir()
+            (mixed_logs / "job1.log").write_text("collected 0 items\n")
+            (mixed_logs / "job2.log").write_text("test result: ok. 12 passed; 0 failed\n")
+            subprocess.run([str(probe_sh), str(mixed_logs)], check=True)
+            self.assertEqual((mixed_logs / "reward.txt").read_text().strip(), "1")
+
+    def test_minio_and_kafka_service_plans_and_compose_sidecars(self):
+        services = runtimes.service_plan({
+            "minio": {
+                "image": "minio/minio:RELEASE.2025-01-01T00-00-00Z",
+                "ports": ["9000:9000"],
+                "env": {"MINIO_ROOT_USER": "minioadmin", "MINIO_ROOT_PASSWORD": "minioadmin"},
+                "options": "--health-cmd 'mc ready local' --health-interval 5s --health-timeout 5s --health-retries 5",
+            },
+            "kafka": {
+                "image": "apache/kafka:3.9.0",
+                "ports": ["9092:9092"],
+                "env": {"KAFKA_NODE_ID": "1", "KAFKA_PROCESS_ROLES": "broker,controller"},
+                "options": "--health-cmd 'kafka-broker-api-versions.sh --bootstrap-server localhost:9092'",
+            },
+        })
+        self.assertEqual({s["kind"] for s in services}, {"minio", "kafka"})
+        compose_yaml = runtimes.render_compose_sidecars([{"services": services}])
+        self.assertIsNotNone(compose_yaml)
+        self.assertIn("depends_on:", compose_yaml)
+        self.assertIn("minio/minio:", compose_yaml)
+        self.assertIn("apache/kafka:", compose_yaml)
+        self.assertNotIn("\nnetworks:", compose_yaml)
+
+    def test_compiler_trivial_sibling_job_pruning_and_sibling_wf_ranking(self):
+        self.assertTrue(
+            compiler.is_trivial_sibling_job(
+                "lint",
+                {"name": "Lint & Format", "steps": [{"name": "ruff check", "run": "ruff check ."}]},
+            )
+        )
+        self.assertTrue(
+            compiler.is_trivial_sibling_job(
+                "docs-check",
+                {"name": "Docs & Spell Check", "steps": [{"name": "codespell", "run": "codespell"}]},
+            )
+        )
+        self.assertFalse(
+            compiler.is_trivial_sibling_job(
+                "lint-and-test",
+                {"name": "Lint and Unit Tests", "steps": [{"name": "pytest", "run": "pytest tests/"}]},
+            )
+        )
+        # Sibling workflow with matching trigger paths + test name outranks generic workflow
+        s_high = compiler._sibling_regression_score(
+            ".github/workflows/integration-tests.yml",
+            {"name": "Integration Tests", "on": {"pull_request": {"paths": ["db/**"]}}},
+            {"db_test": {"disposition": "retain"}},
+            ["db/migrate.sql"],
+        )
+        s_low = compiler._sibling_regression_score(
+            ".github/workflows/misc.yml",
+            {"name": "Misc Checks", "on": {"push": {}}},
+            {"j1": {"disposition": "retain"}, "j2": {"disposition": "retain"}, "j3": {"disposition": "retain"}},
+            ["db/migrate.sql"],
+        )
+        self.assertGreater(s_high, s_low)
+
+    def test_auditor_minimum_priority_score_gate(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = root / "harbor-intake"
+            store.mkdir(parents=True)
+            policy = {
+                "existing_pairs": [],
+                "minimum_developer_effective_lines": 25,
+                "minimum_changed_files": 2,
+                "minimum_priority_score": 10,
+                "require_path_a_pr": True,
+            }
+            (store / "policy.json").write_text(json.dumps(policy))
+
+            def write_cand(slug, repo, right, changed, extra=None):
+                d = root / "harvest" / "pairs" / repo.replace("/", "__") / slug
+                d.mkdir(parents=True)
+                doc = {
+                    "repository": repo,
+                    "wrong": "a" * 40,
+                    "right": right,
+                    "changed": changed,
+                    "developer_effective_line_ceiling": 30,
+                    "source_type": "new_upstream_actions",
+                    "workflows": [{
+                        "workflow": ".github/workflows/ci.yml",
+                        "right_attempt": 1,
+                        "wrong_context": {"event": "pull_request", "head_branch": "feat"},
+                        "right_context": {"event": "pull_request", "head_branch": "feat"},
+                    }],
+                }
+                if extra:
+                    doc.update(extra)
+                (d / "candidate.json").write_text(json.dumps(doc))
+
+            # Low-score plain 2-file test-only diff -> excluded by minimum_priority_score=10
+            write_cand("low", "org/low", "1" * 40, {"tests/a_test.py": 15, "tests/b_test.py": 15})
+            # High-score cross-layer multi-file cascade -> kept
+            write_cand(
+                "high",
+                "org/high",
+                "2" * 40,
+                {".github/workflows/ci.yml": 10, "src/core.py": 30, "src/db.sql": 20},
+                extra={"fail_streak": 3, "mining_path": "path_b_streak_span", "has_service_sidecar": True},
+            )
+            with mock.patch.object(auditor, "ROOT", root):
+                res = auditor.collect(publish=False)
+            self.assertEqual(res["excluded_low_score"], 1)
+            self.assertEqual([r["repository"] for r in res["pending_causal_review"]], ["org/high"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -33,7 +33,7 @@ CrossWorkFlowCI-Factory/
 │   ├── cli.py                       # Unified CLI (`cwci <subcommand>` / `python3 -m cwci`)
 │   ├── core.py                      # State, GitHub API, patch/range checks & failure signatures
 │   ├── miner.py                     # Real Tier-1 GitHub Actions multi-workflow scanner & indexer
-│   ├── auditor.py                   # 12-category router, citations & agy+Carbon causal reviewer
+│   ├── auditor.py                   # 12-category router, citations & agy+Neon causal reviewer
 │   ├── runtimes.py                  # Multiarch Linux, PHP, WASM/musl ecosystems & 7-DB/broker services
 │   ├── compiler.py                  # Multi-workflow scope analyzer, planner & Dockerfile synthesizer
 │   ├── packager.py                  # Zero-spoiler Harbor 1.4 packager, 3-control gate & queues

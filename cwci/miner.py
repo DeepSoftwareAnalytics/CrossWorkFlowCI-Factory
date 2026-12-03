@@ -19,6 +19,14 @@ from urllib.parse import urlencode
 import yaml
 
 import cwci.core as core
+from cwci.config import (
+    EXCLUDE_REPOS,
+    FILTERS,
+    MINING_CONFIG,
+    category_discovery_queries,
+    compute_priority_score,
+    match_categories,
+)
 from cwci.core import (
     MAX_COMMITS_DEFAULT,
     MAX_COMMITS_STREAK,
@@ -35,6 +43,7 @@ from cwci.core import (
     assess,
     attempt_jobs,
     blocked_repos,
+    classify_runner_labels,
     clean,
     collected_before_change,
     compare_reason,
@@ -44,6 +53,7 @@ from cwci.core import (
     file_reason,
     freeze,
     inspect,
+    is_gate_only_job,
     line_minimum,
     load_workflow,
     next_submission,
@@ -56,6 +66,8 @@ from cwci.core import (
     silenced_type_error,
     submission_recipe,
     submit,
+    substantive_line_ceiling,
+    substantive_patch_summary,
 )
 
 
@@ -112,12 +124,20 @@ def local_range(repo, wrong, right):
     return folder, {}
 
 
-def github_range(repo, wrong, right, fetch, *, max_commits=MAX_COMMITS_DEFAULT):
+def github_range(repo, wrong, right, fetch, *, max_commits=MAX_COMMITS_DEFAULT, head_repo=None):
     endpoint = f"repos/{repo}/compare/{wrong}...{right}"
     key = repo+wrong+right+"/files"
-    compare = cached(key, lambda: fetch(endpoint))
+    try:
+        compare = cached(key, lambda: fetch(endpoint))
+        active_endpoint = endpoint
+    except RuntimeError as exc:
+        if "HTTP 404" in str(exc) and head_repo and head_repo.casefold() != repo.casefold():
+            active_endpoint = f"repos/{head_repo}/compare/{wrong}...{right}"
+            compare = cached(head_repo+wrong+right+"/files", lambda: fetch(active_endpoint))
+        else:
+            raise
     def page(n):
-        path = f"{endpoint}?per_page=100&page={n}"
+        path = f"{active_endpoint}?per_page=100&page={n}"
         return cached(path, lambda: fetch(path))
     return compare, compare_reason(compare, page, max_commits=max_commits)
 
@@ -183,6 +203,69 @@ def vet(text):
     if count>12:
         raise Ineligible("full current matrix exceeds batch capacity")
     return count
+
+
+def vet_workflow_offline(text: str) -> int:
+    """Offline-Linux workflow screen aligned with ci-bench-test.
+
+    Unlike legacy online-fork `vet()`, this does NOT reject mixed-OS matrices
+    (ubuntu + macos/windows), Docker/Buildx/Gradle/local actions, >12-job
+    matrices, or sibling jobs mentioning GITHUB_TOKEN/github.event. It only
+    requires valid YAML, a CI trigger, and at least one job targeting hosted Ubuntu.
+    """
+    cfg = load_workflow(text)
+    if not isinstance(cfg, dict) or not cfg.get("jobs"):
+        raise Ineligible("unusable workflow")
+    events = cfg.get("on", [])
+    if isinstance(events, str):
+        events = [events]
+    elif isinstance(events, dict):
+        events = list(events.keys())
+    if not set(events).intersection({"pull_request", "push", "workflow_call"}):
+        raise Ineligible("no program CI trigger")
+
+    ubuntu_re = FILTERS["allowed_ubuntu"]
+    self_hosted = FILTERS["self_hosted"]
+    linux_jobs = 0
+    for job_name, job in cfg["jobs"].items():
+        if not isinstance(job, dict) or not job.get("steps"):
+            continue
+        raw_os = job.get("runs-on")
+        runners: list[str] = []
+        if isinstance(raw_os, str):
+            val = raw_os.strip()
+            m_mat = re.fullmatch(r"\$\{\{\s*matrix\.([\w-]+)\s*\}\}", val)
+            if m_mat:
+                mat = (job.get("strategy") or {}).get("matrix") or {}
+                dim = mat.get(m_mat.group(1))
+                if isinstance(dim, list):
+                    runners.extend(str(v) for v in dim if isinstance(v, str))
+                for inc in mat.get("include") or ():
+                    if isinstance(inc, dict) and isinstance(inc.get(m_mat.group(1)), str):
+                        runners.append(inc[m_mat.group(1)])
+                if not runners and "ubuntu" in json.dumps(mat).lower():
+                    runners.append("ubuntu-latest")
+            elif "${{" in val:
+                if "ubuntu" in val.lower() or "linux" in val.lower():
+                    runners.append("ubuntu-latest")
+            else:
+                runners.append(val)
+        elif isinstance(raw_os, list):
+            runners.extend(str(v) for v in raw_os if isinstance(v, str))
+        else:
+            continue
+
+        has_ubuntu = any(
+            ubuntu_re.match(r.strip())
+            and not any(p in r.lower() for p in self_hosted)
+            for r in runners
+        )
+        if has_ubuntu:
+            linux_jobs += 1
+
+    if linux_jobs == 0:
+        raise Ineligible("no hosted Ubuntu Linux jobs in workflow")
+    return linux_jobs
 
 
 def prepare(t,explicit):
@@ -458,81 +541,39 @@ from urllib.parse import urlencode
 import yaml
 
 
-REPOS="""bytecodealliance/wasmtime wasmerio/wasmer tetratelabs/wazero extism/extism
-apache/datafusion pola-rs/polars duckdb/duckdb swc-project/swc oxc-project/oxc biomejs/biome
-open-policy-agent/opa cue-lang/cue google/cel-go bufbuild/buf bufbuild/protovalidate
-fluent/fluent-bit simdjson/simdjson fmtlib/fmt nlohmann/json facebook/zstd google/googletest libuv/libuv
-PyO3/pyo3 PyO3/maturin pybind/pybind11 wjakob/nanobind napi-rs/napi-rs apache/arrow-rs apache/arrow-go
-nats-io/nats-server nats-io/nats.go rabbitmq/amqp091-go etcd-io/raft hashicorp/raft tikv/raft-rs
-HypothesisWorks/hypothesis AltSysRq/proptest dubzzz/fast-check
-launchbadge/sqlx python/mypy go-gorm/gorm ClickHouse/clickhouse-go temporalio/sdk-go
-rollup/rollup promptfoo/promptfoo sqlalchemy/sqlalchemy astral-sh/ruff tokio-rs/tokio
-BerriAI/litellm DataDog/dd-trace-py open-telemetry/opentelemetry-go open-telemetry/opentelemetry-python
-prisma/prisma vitejs/vite grafana/k6 hashicorp/terraform-plugin-framework
-vectordotdev/vector BoundaryML/baml tiangolo/sqlmodel encode/django-rest-framework celery/celery
-psycopg/psycopg redis/go-redis jackc/pgx ent/ent golang-migrate/migrate pressly/goose
-seaql/sea-orm diesel-rs/diesel tonic-rs/tonic hyperium/tonic actix/actix-web tower-rs/tower
-cython/cython mypy/mypyc-wheels pydantic/pydantic pydantic/pydantic-core
-narwhals-dev/narwhals python-attrs/attrs pypa/packaging pypa/wheel""".split() + """
-pallets/click pallets/werkzeug pallets/flask pytest-dev/pluggy pytest-dev/pytest httpie/cli
-encode/httpx encode/httpcore encode/starlette aio-libs/aiohttp python-jsonschema/jsonschema
-python-trio/trio agronholm/anyio jmespath/jmespath.py asg017/sqlite-vec
-more-itertools/more-itertools dateutil/dateutil python-hyper/h11 python-hyper/h2
-python-semver/python-semver python-poetry/poetry-core hynek/structlog prompt-toolkit/python-prompt-toolkit
-PyCQA/astroid PyCQA/isort pyparsing/pyparsing sqlfluff/sqlfluff sqlglot/sqlglot
-go-yaml/yaml go-git/go-billy go-git/go-git BurntSushi/toml pelletier/go-toml
-stretchr/testify gorilla/mux gorilla/schema spf13/pflag spf13/cobra spf13/viper
-Masterminds/semver tidwall/gjson tidwall/btree klauspost/compress
-hashicorp/go-version hashicorp/golang-lru hashicorp/go-multierror joho/godotenv
-benbjohnson/clock prometheus/client_golang rs/zerolog go-chi/chi etcd-io/bbolt
-apache/arrow-go parquet-go/parquet-go google/go-cmp go-sql-driver/mysql
-tokio-rs/bytes tokio-rs/slab tokio-rs/tracing rust-lang/regex rust-lang/glob
-rust-lang/flate2-rs rust-lang/semver rust-lang/log rust-lang/cfg-if
-serde-rs/json serde-rs/serde dtolnay/syn clap-rs/clap rayon-rs/rayon
-indexmap-rs/indexmap rust-itertools/itertools time-rs/time chronotope/chrono
-getredash/sqlparse ruby/bigdecimal ruby/strscan ruby/csv ruby/psych rspec/rspec-core
-ruby-concurrency/concurrent-ruby guzzle/psr7 doctrine/collections doctrine/lexer
-symfony/console sebastianbergmann/phpunit phpstan/phpdoc-parser
-chalk/chalk sindresorhus/execa sindresorhus/globby isaacs/node-semver minimatch/minimatch
-ljharb/qs postcss/postcss npm/node-semver webpack/enhanced-resolve
-date-fns/date-fns colinhacks/zod immerjs/immer vuejs/core zloirock/core-js
-munificent/craftinginterpreters unicode-org/icu4x json-c/json-c catchorg/Catch2
-lark-parser/lark pydantic/pydantic numpy/numpy scipy/scipy sympy/sympy""".split()
+REPOS = list(dict.fromkeys((MINING_CONFIG.get("repo_selection") or {}).get("seed_repos") or []))
+COVERAGE_POLICY = 4
 HARVEST_STORE = ROOT / "harvest"
-STOP_WORDS=re.compile(r"coverage|dependabot|doc[s-]|label|oss-fuzz|publish|stale|benchmark|codecov|codespell|typos|changelog|commitlint|markdownlint",re.I)
-DEFAULT_BRANCHES={"main","master","trunk","develop","dev","staging","production","next","canary","gh-pages"}
-SUBSTANTIVE_CHECK_RE=re.compile(
+STOP_WORDS = FILTERS["trivial_wf"]
+DEFAULT_BRANCHES = FILTERS["default_branches"]
+SUBSTANTIVE_CHECK_RE = re.compile(
     r"\b(?:test|tests|pytest|unittest|jest|vitest|mocha|ava|cargo\s+test|go\s+test|mvn\s+test|"
     r"gradle\s+test|phpunit|rspec|ctest|build|compile|package|bundle|docker|migration|migrate|"
     r"schema|architecture|integration|e2e|codegen|proto|mypyc|cibuildwheel)\b",
     re.I,
 )
-TRIVIAL_CHECK_RE=re.compile(
-    r"\b(?:lint(?:er|ing)?|format(?:ter|ting)?|style(?:-?check)?|prettier|black|isort|flake8|ruff|"
-    r"pylint|eslint|stylelint|biome|gofmt|gofumpt|golangci-lint|rustfmt|clippy|clang-format|clang-tidy|"
-    r"checkstyle|spotless|pmd|php-cs-fixer|phpcs|rubocop|codespell|cspell|typos|spell(?:-?check)?|"
-    r"markdownlint|remark|commitlint|pr-title|semantic-pr|label(?:er)?|changelog|changeset|"
-    r"docs?(?:-?check|-?lint|-?build)?|codecov|coverage|coveralls|alls[- ]green|ci[- ]gate|all[- ]checks)\b",
+TRIVIAL_CHECK_RE = FILTERS["trivial_job"]
+TRIVIAL_COMMIT_RE = FILTERS["trivial_commit"]
+HARD_INFRA_LOG_RE = FILTERS["flake_log"]
+TRANSIENT_NET_LOG_RE = FILTERS["transient_net"]
+SECRET_LOG_RE = FILTERS["secret_log"]
+RUNTIME_DEP_UPGRADE_RE = FILTERS["runtime_dep_upgrade"]
+DIND_OR_HEAVY_GUI_RE = FILTERS["dind_or_heavy_gui"]
+DIND_BYPASS_RE = FILTERS["dind_bypass"]
+TEST_FILE_RE = re.compile(
+    r"(?:^|/)tests?/|__tests__|_test\.go$|\.test\.[cm]?[jt]sx?$|\.spec\.[cm]?[jt]sx?$|test-data/",
     re.I,
 )
-HARD_INFRA_LOG_RE=re.compile(
-    r"Failed to (?:DeleteArtifact|CreateArtifact|UploadArtifact)|"
-    r"The hosted runner[: ]+.*lost communication|"
-    r"The runner has received a shutdown signal|"
-    r"Runner\.Worker.*terminated unexpectedly|"
-    r"No space left on device|"
-    r"API rate limit exceeded|You have exceeded a secondary rate limit|"
-    r"Could not resolve host: (?:github\.com|pypi\.org|registry\.npmjs\.org|crates\.io|index\.crates\.io)|"
-    r"TLS handshake timeout",
-    re.I,
+EXPLICIT_SKIP_EXTRA_RE = re.compile(
+    r"^\+(?!\+\+).*(?:pytest\.skip\(|\bmark\.xfail\b|\bit\.skip\(|\btest\.skip\(|\bmarkTestSkipped\(|skip\s+the\s+test)",
+    re.I | re.M,
 )
-TRANSIENT_NET_LOG_RE=re.compile(
-    r"HTTP/\d(?:\.\d)? 50[234]\b|\b50[234] (?:Bad Gateway|Service Unavailable|Gateway Time-?out)\b|"
-    r"\b(?:ETIMEDOUT|ECONNRESET|EAI_AGAIN)\b|Temporary failure in name resolution|"
-    r"dial tcp .*: i/o timeout|read: connection reset by peer|"
-    r"CypressError: Timed out retrying|TimeoutError: (?:page\.|Waiting for )|"
-    r"Playwright.*Timeout \d+ms exceeded|EADDRINUSE: address already in use|"
-    r"SQLITE_BUSY: database is locked|test timed out after \d+[ms]",
+CONDITIONAL_SKIP_RETURN_RE = re.compile(
+    r"^\+(?!\+\+).*(?:if\b[^\n]*(?:legacy|skip|flaky|disable|workaround|ci_only|skip_test)[^\n]*\breturn\b|\breturn\s*;\s*(?://.*)?$)",
+    re.I | re.M,
+)
+SERVICE_HINT_RE = re.compile(
+    r"(?:postgres|pg_|psql|redis|valkey|mysql|mariadb|mongo|kafka|nats|minio|clickhouse|elastic|opensearch|rabbitmq|memcached|compose|service|migration)",
     re.I,
 )
 GENERIC_STEMS = {
@@ -549,21 +590,21 @@ GENERIC_CODE_WORDS = {
     "boolean", "false", "true", "assert", "expect", "error", "value", "result",
     "default", "interface", "object", "context", "options", "params",
 }
-CI_BUILD_CONFIG_RE=re.compile(
-    r"(?:^\.github/workflows/|Dockerfile|docker-compose|Makefile|CMakeLists\.txt|\.cmake$|"
-    r"Cargo\.toml$|pyproject\.toml$|setup\.(?:py|cfg)$|package\.json$|pnpm-workspace\.yaml$|"
-    r"tsconfig.*\.json$|go\.mod$|pom\.xml$|build\.gradle|meson\.build|WORKSPACE|BUILD(?:\.bazel)?$|"
-    r"\.sql$|/migrations?/|/schema/)",
+CI_BUILD_CONFIG_RE = FILTERS["ci_build"]
+LOG_LIMIT = 12_000_000
+SCREEN_POLICY = f"{POLICY}-lines-{MIN_EFFECTIVE_LINES}-renames-v2"
+CURSOR_POLICIES = {SCREEN_POLICY, f"{POLICY}-lines-3-renames-v1", f"{POLICY}-lines-{MIN_EFFECTIVE_LINES}-renames-v1"}
+RECHECK_REASONS = {OLD_RANGE_REASON, "insufficient substantive changes", "missing actionable matching failure"}
+FIX_PR_TITLE_RE = re.compile(
+    r"(?:^fix\s*\((?:ci|build|docker|workflow|actions|test|deps)\)|"
+    r"\bfix(?:es|ed)?\b.*\b(?:ci|build|docker|workflow|actions|pipeline|matrix|migration|compile)\b)",
     re.I,
 )
-LOG_LIMIT=12_000_000
-SCREEN_POLICY = f"{POLICY}-lines-{MIN_EFFECTIVE_LINES}-renames-v1"
-# Tightening the size threshold does not reopen any previously rejected range.
-CURSOR_POLICIES = {SCREEN_POLICY, f"{POLICY}-lines-3-renames-v1"}
-RECHECK_REASONS = {OLD_RANGE_REASON, "insufficient substantive changes", "missing actionable matching failure"}
 
 
 def is_trivial_only_failure(job_name, step_names):
+    if is_gate_only_job(job_name, step_names):
+        return True
     steps_text = " ".join(step_names or ())
     if steps_text and TRIVIAL_CHECK_RE.search(steps_text) and not SUBSTANTIVE_CHECK_RE.search(steps_text):
         return True
@@ -572,7 +613,7 @@ def is_trivial_only_failure(job_name, step_names):
 
 
 def is_transient_infra_log(log_text, patch_text=""):
-    if HARD_INFRA_LOG_RE.search(log_text):
+    if HARD_INFRA_LOG_RE.search(log_text) or SECRET_LOG_RE.search(log_text):
         return True
     m = TRANSIENT_NET_LOG_RE.search(log_text)
     if m and m.group(0) not in (patch_text or ""):
@@ -580,9 +621,63 @@ def is_transient_infra_log(log_text, patch_text=""):
     return False
 
 
+def is_suspected_test_skip_patch(patch_text, paths=()):
+    """Reject patches that make CI green by skipping/disabling tests (including early-return bypasses)."""
+    if not patch_text:
+        return False
+    if SKIP.search(patch_text) or EXPLICIT_SKIP_EXTRA_RE.search(patch_text):
+        return True
+    test_only = bool(paths) and all(TEST_FILE_RE.search(p) for p in paths)
+    if test_only and CONDITIONAL_SKIP_RETURN_RE.search(patch_text):
+        return True
+    if re.search(
+        r"^\+(?!\+\+).*if\b[^\n]*(?:legacy_indexer|skip_test|skip_ci|flaky)[^\n]*(?:\{\s*return\b|:\s*return\b)",
+        patch_text,
+        re.I | re.M,
+    ):
+        return True
+    return False
+
+
+def is_unrunnable_dind_or_gui_log(log_text, job_name="", step_names=()):
+    """Detect DinD / testcontainers / Android SDK / heavy browser E2E unless sidecar bypass is configured."""
+    combined = f"{job_name}\n{' '.join(step_names or ())}\n{log_text or ''}"
+    if DIND_BYPASS_RE.search(combined):
+        return False
+    return bool(DIND_OR_HEAVY_GUI_RE.search(combined))
+
+
+def cached_workflow_services(repo, snapshot_sha, wf_path):
+    """Inspect cached workflow YAML for declared `services:` images without issuing extra API requests."""
+    if not (repo and snapshot_sha and wf_path):
+        return []
+    key = repo + snapshot_sha + wf_path
+    cache_path = CACHE / (hashlib.sha256(key.encode()).hexdigest() + ".json")
+    if not cache_path.is_file():
+        return []
+    try:
+        payload = json.loads(cache_path.read_bytes())
+        raw = base64.b64decode(payload["content"]).decode(errors="replace")
+        wf = yaml.safe_load(raw)
+    except Exception:
+        return []
+    if not isinstance(wf, dict) or not isinstance(wf.get("jobs"), dict):
+        return []
+    found = []
+    for job in wf["jobs"].values():
+        if not isinstance(job, dict) or not isinstance(job.get("services"), dict):
+            continue
+        for svc_name, svc_spec in job["services"].items():
+            if isinstance(svc_spec, dict) and svc_spec.get("image"):
+                found.append(f"{svc_name}:{svc_spec['image']}")
+            else:
+                found.append(str(svc_name))
+    return sorted(set(found))
+
+
 def has_causal_diff_overlap(log_text, changed, patch_text, workflow_changed=False):
     """Reject intra-PR flaky failures whose error log has zero module/file/symbol overlap with the repair diff."""
-    if workflow_changed:
+    if workflow_changed or any(CI_BUILD_CONFIG_RE.search(p) for p in (changed or {})):
         return True
     lower_log = (log_text or "").lower()
     for raw_path in (changed or {}):
@@ -607,18 +702,78 @@ def has_causal_diff_overlap(log_text, changed, patch_text, workflow_changed=Fals
     return any(tok in log_text for tok in idents)
 
 
-def classify_difficulty_signals(changed, fault_jobs, before, meta=None):
+def classify_difficulty_signals(
+    changed,
+    fault_jobs,
+    before,
+    meta=None,
+    raw_paths=(),
+    log_text="",
+    *,
+    workflow_name="",
+    non_trivial_failures=(),
+    runner_types=None,
+    total_changes=None,
+    num_commits=1,
+    services=(),
+):
     info = meta or {}
-    paths = list((changed or {}).keys())
+    paths = list(dict.fromkeys([*(changed or {}).keys(), *(raw_paths or ())]))
     has_ci_or_build = any(CI_BUILD_CONFIG_RE.search(p) for p in paths)
-    has_code = any(not CI_BUILD_CONFIG_RE.search(p) for p in paths)
-    return dict(
+    has_code = any(not CI_BUILD_CONFIG_RE.search(p) for p in (changed or {}).keys())
+    basenames = {Path(p).name for p in paths if len(Path(p).name) >= 4}
+    direct_hit = bool(log_text and any(bn in log_text for bn in basenames))
+    failed_jobs_count = len(non_trivial_failures) if non_trivial_failures else len(before or ())
+    multi_failed_jobs = failed_jobs_count >= 2
+    runner_vals = list((runner_types or {}).values())
+    all_linux_failed = bool(runner_vals) and all(rt == "hosted_ubuntu" for rt in runner_vals)
+    wf_and_job_names = [workflow_name] + [j.get("name", "") for j, _ in (non_trivial_failures or ())]
+    wf_and_job_names = [s for s in wf_and_job_names if s]
+    service_blob = " ".join([*wf_and_job_names, *paths, *services])
+    has_service_sidecar = bool(services) or bool(SERVICE_HINT_RE.search(service_blob))
+    pure_test_only = bool(paths) and not has_ci_or_build and all(TEST_FILE_RE.search(p) for p in paths)
+    used_first_fail = bool(info.get("mining_path") == "path_b_streak_span")
+    runtime_dep_upgrade = bool(log_text and RUNTIME_DEP_UPGRADE_RE.search(log_text))
+
+    inferred_changes = sum(
+        int(v) if isinstance(v, (int, float)) else len(v)
+        for v in (changed or {}).values()
+    )
+    base_signals = dict(
         mining_path=info.get("mining_path", "path_a_pr_step"),
         fail_streak=max(1, int(info.get("fail_streak", 1))),
         seesaw=bool(info.get("seesaw", False)),
         cross_layer_edit=bool(has_ci_or_build and has_code),
         partial_matrix_failure=bool(before and any(j.get("conclusion") == "success" for j in fault_jobs)),
+        multi_failed_jobs=multi_failed_jobs,
+        failed_jobs_count=failed_jobs_count,
+        has_service_sidecar=has_service_sidecar,
+        services=list(services or ()),
+        all_linux_failed=all_linux_failed,
+        used_first_fail=used_first_fail,
+        num_files=len(paths),
+        total_changes=int(total_changes if total_changes is not None else inferred_changes),
+        num_commits=max(1, int(num_commits or 1)),
+        pure_test_only=pure_test_only,
+        runtime_dep_upgrade_detected=runtime_dep_upgrade,
+        signal_indirection="indirect_high_value" if (log_text and not direct_hit) else "direct_file_mentioned",
     )
+    cat_ctx = dict(
+        base_signals,
+        paths=paths,
+        workflows_or_jobs=wf_and_job_names,
+        log_text=log_text,
+        workflows_count=1,
+    )
+    matched_cats = match_categories(cat_ctx)
+    score, breakdown = compute_priority_score(
+        dict(base_signals, paths=paths),
+        matched_cats,
+    )
+    base_signals["hard_categories"] = matched_cats
+    base_signals["complexity_score"] = score
+    base_signals["score_breakdown"] = breakdown
+    return base_signals
 def archived_response(endpoint):
     # Immutable commits and numbered attempts share the same identity across collectors.
     if re.fullmatch(r"repos/[\w.-]+/[\w.-]+/(?:compare/[0-9a-f]{40}\.\.\.[0-9a-f]{40}|actions/runs/\d+/attempts/\d+/jobs\?per_page=100)",endpoint):
@@ -652,31 +807,70 @@ def api(endpoint,*args,**kwargs):
         if value is not None:
             return value
     return github_api(endpoint,*args,**kwargs)
-LANGUAGES=["Rust","Go","Python","TypeScript","Java","C++","Ruby","PHP","JavaScript","C#","Kotlin","Scala","C","Swift","R"]
+LANGUAGES = list((MINING_CONFIG.get("repo_selection") or {}).get("discovery_languages") or [
+    "Rust", "Go", "Python", "TypeScript", "Java", "C++", "Ruby", "PHP",
+    "JavaScript", "C#", "Kotlin", "Scala", "C", "Swift", "R",
+])
+DISCOVERY_QUERIES = list((MINING_CONFIG.get("repo_selection") or {}).get("discovery_queries") or [])
+
+
+def _accepted_category_counts():
+    counts = Counter()
+    accepted_dir = ROOT / "harbor-intake" / "campaign-100" / "accepted"
+    if not accepted_dir.is_dir():
+        return counts
+    for p in accepted_dir.glob("*/*.json"):
+        try:
+            doc = json.loads(p.read_bytes())
+        except Exception:
+            continue
+        for cid in doc.get("hard_categories") or ():
+            counts[cid] += 1
+    return counts
 
 
 def expand():
-    path=HARVEST_STORE/"repositories.json"
-    state=read(path,{"repos":[],"cursor":0})
-    cursor=state["cursor"]
-    # Separate language and star buckets so the search endpoint's 1,000-row cap
-    # never limits the entire campaign to one dominant ecosystem.
-    stars=[">10000","2000..10000","500..1999"]
-    if cursor>=len(LANGUAGES)*len(stars)*10:
-        return False
-    lang=LANGUAGES[cursor%len(LANGUAGES)]
-    bucket=stars[(cursor//len(LANGUAGES))%len(stars)]
-    page=1+cursor//(len(LANGUAGES)*len(stars))
-    active=(datetime.now(timezone.utc).date()-timedelta(days=21)).isoformat()
-    query=f'language:"{lang}" stars:{bucket} size:>=2000 pushed:>={active} fork:false archived:false is:public'
-    ep="search/repositories?"+urlencode(dict(q=query,sort="updated",order="desc",per_page=60,page=page))
-    found=api(ep)
-    for r in found["items"]:
-        if not r.get("disabled") and not re.search(r"exploit|pentest|malware|offensive|cve-\d",r["full_name"],re.I):
-            state["repos"].append(r["full_name"])
-    state["repos"]=list(dict.fromkeys(state["repos"]))
-    state["cursor"]+=1
-    save(path,state)
+    path = HARVEST_STORE / "repositories.json"
+    state = read(path, {"repos": [], "cursor": 0})
+    cursor = state["cursor"]
+    active = (datetime.now(timezone.utc).date() - timedelta(days=21)).isoformat()
+    # First prioritize under-quota category queries + topic-based heavy CI queries
+    # (from configs/categories.json + configs/mining.default.json), then interleave language x star buckets.
+    merged_queries = list(dict.fromkeys([
+        *category_discovery_queries(_accepted_category_counts()),
+        *DISCOVERY_QUERIES,
+    ]))
+    stars = [">10000", "2000..10000", "500..1999"]
+    topic_slots = len(merged_queries) * 2
+    if cursor < topic_slots:
+        q_idx = cursor % len(merged_queries)
+        page = 1 + cursor // len(merged_queries)
+        query = f"{merged_queries[q_idx]} pushed:>={active}"
+        ep = "search/repositories?" + urlencode(dict(q=query, sort="stars", order="desc", per_page=30, page=page))
+    else:
+        lang_cursor = cursor - topic_slots
+        if lang_cursor >= len(LANGUAGES) * len(stars) * 10:
+            return False
+        lang = LANGUAGES[lang_cursor % len(LANGUAGES)]
+        bucket = stars[(lang_cursor // len(LANGUAGES)) % len(stars)]
+        page = 1 + lang_cursor // (len(LANGUAGES) * len(stars))
+        query = f'language:"{lang}" stars:{bucket} size:>=2000 pushed:>={active} fork:false archived:false is:public'
+        ep = "search/repositories?" + urlencode(dict(q=query, sort="updated", order="desc", per_page=60, page=page))
+    found = api(ep)
+    for r in found.get("items") or []:
+        full_name = r.get("full_name") or ""
+        if (
+            full_name
+            and full_name.casefold() not in EXCLUDE_REPOS
+            and not r.get("disabled")
+            and not r.get("fork")
+            and not r.get("archived")
+            and not re.search(r"exploit|pentest|malware|offensive|cve-\d", full_name, re.I)
+        ):
+            state["repos"].append(full_name)
+    state["repos"] = list(dict.fromkeys(state["repos"]))
+    state["cursor"] += 1
+    save(path, state)
     return True
 
 
@@ -706,29 +900,48 @@ def batched_workflows(repo,snapshot,workflows):
         yield from group
 
 
-def workflows(repo,wanted=None):
-    md=cached(repo,lambda:api("repos/"+repo))
-    if md["archived"] or md["fork"] or md["stargazers_count"]<300 or int(md.get("size", 2000) or 0)<1500:
+def workflows(repo, wanted=None):
+    if repo.casefold() in EXCLUDE_REPOS:
         return []
-    repo=md["full_name"]
-    snap=cached(repo+"/snapshot",lambda:api("repos/"+repo+"/commits/"+md["default_branch"])["sha"])
-    workflows=cached(repo+snap+"/workflows",lambda:api(f"repos/{repo}/actions/workflows?per_page=100")["workflows"])
+    sel_cfg = MINING_CONFIG.get("repo_selection") or {}
+    min_stars = int(sel_cfg.get("min_stars", 300))
+    min_size_kb = int(sel_cfg.get("min_size_kb", 1500))
+    max_wfs = int((MINING_CONFIG.get("mining") or {}).get("max_workflows_per_repo", 10))
+    md = cached(repo, lambda: api("repos/" + repo))
+    if (
+        md["archived"]
+        or md["fork"]
+        or md["stargazers_count"] < min_stars
+        or int(md.get("size", 2000) or 0) < min_size_kb
+    ):
+        return []
+    repo = md["full_name"]
+    if repo.casefold() in EXCLUDE_REPOS:
+        return []
+    snap = cached(repo + "/snapshot", lambda: api("repos/" + repo + "/commits/" + md["default_branch"])["sha"])
+    all_workflows = cached(repo + snap + "/workflows", lambda: api(f"repos/{repo}/actions/workflows?per_page=100")["workflows"])
     def rank(w):
-        return (not re.search("test|^ci$|verify|build",w["name"],re.I),w["path"])
-    out=[]
-    known={t["workflows"][0]["workflow"] for t in read(ROOT/"inventory.json",[])
-           if t["repository"].lower()==repo.lower()}
-    eligible=[w for w in workflows if w["state"]=="active" and w["path"].startswith(".github/workflows/")
-              and not STOP_WORDS.search(w["path"]) and (wanted is None or (w["id"],w["path"]) in wanted)]
-    ordered=sorted(eligible,key=lambda v:(v["path"] not in known,rank(v)))
-    for w in batched_workflows(repo,snap,ordered):
+        return (not re.search("test|^ci$|verify|build|integ|docker|e2e", w["name"], re.I), w["path"])
+    out = []
+    known = {t["workflows"][0]["workflow"] for t in read(ROOT / "inventory.json", [])
+             if t["repository"].lower() == repo.lower()}
+    eligible = [
+        w for w in all_workflows
+        if w["state"] == "active"
+        and w["path"].startswith(".github/workflows/")
+        and not STOP_WORDS.search(w["path"])
+        and not STOP_WORDS.search(w.get("name") or "")
+        and (wanted is None or (w["id"], w["path"]) in wanted)
+    ]
+    ordered = sorted(eligible, key=lambda v: (v["path"] not in known, rank(v)))
+    for w in batched_workflows(repo, snap, ordered):
         try:
-            c=cached(repo+snap+w["path"],lambda:api(f"repos/{repo}/contents/{w['path']}?ref={snap}"))
+            c = cached(repo + snap + w["path"], lambda: api(f"repos/{repo}/contents/{w['path']}?ref={snap}"))
             invalid = HARVEST_STORE / "unparseable-workflows" / (c["sha"] + ".json")
             if invalid.is_file():
                 continue
             try:
-                cost=vet(base64.b64decode(c["content"]).decode())
+                cost = vet_workflow_offline(base64.b64decode(c["content"]).decode())
             except yaml.YAMLError as exc:
                 save(invalid, dict(repository=repo, path=w["path"], sha=c["sha"], reason=str(exc)))
                 continue
@@ -738,56 +951,78 @@ def workflows(repo,wanted=None):
             if "HTTP 404" in str(e):
                 continue
             raise
-        out.append((cost,w))
-        if wanted is None and len(out)>=(6 if known else 3):
+        out.append((cost, w))
+        if wanted is None and len(out) >= max_wfs:
             break
-    return [w for _,w in sorted(out,key=lambda p:p[0])]
+    return [w for _, w in sorted(out, key=lambda p: p[0])]
 
 
-def inspect_pair(repo,w,bad,good,fetch=api,meta=None):
-    a,b=bad["head_sha"],good["head_sha"]
-    if a==b:
-        return
-    dest=HARVEST_STORE/"pairs"/repo.replace("/","__")/(a+"_"+b+"_"+str(w["id"]))
-    previous = read(dest/"assessment.json", {})
+def inspect_pair(repo, w, bad, good, fetch=api, meta=None):
+    if repo.casefold() in EXCLUDE_REPOS:
+        return False
+    a, b = bad["head_sha"], good["head_sha"]
+    if a == b:
+        return False
+    dest = HARVEST_STORE / "pairs" / repo.replace("/", "__") / (a + "_" + b + "_" + str(w["id"]))
+    previous = read(dest / "assessment.json", {})
     if previous and previous.get("reason") not in RECHECK_REASONS:
-        return
+        m_prev = re.fullmatch(r"fewer than (\d+) effective lines", str(previous.get("reason") or ""))
+        if not m_prev:
+            return bool(previous.get("eligible"))
+        cur_policy = read(ROOT / "harbor-intake/policy.json", {})
+        cur_min = int(cur_policy.get("minimum_developer_effective_lines", MIN_EFFECTIVE_LINES))
+        if int(m_prev.group(1)) <= cur_min:
+            return False
     def skip(reason):
-        save(dest/"assessment.json",dict(eligible=False,reason=reason))
+        save(dest / "assessment.json", dict(eligible=False, reason=reason))
+        return False
     if int(good.get("run_attempt") or 1) != 1:
         return skip("passing run required re-run attempt > 1 (flaky)")
-    for run_side in (bad, good):
-        ev = run_side.get("event")
-        br = run_side.get("head_branch") or ""
-        if ev == "push" and (br in DEFAULT_BRANCHES or br.startswith(("release/", "hotfix/"))):
-            return skip("default-branch push excluded under Path A")
+    is_fix_pr_path_b = (meta or {}).get("mining_path") == "path_b_fix_pr"
+    if not is_fix_pr_path_b:
+        for run_side in (bad, good):
+            ev = run_side.get("event")
+            br = run_side.get("head_branch") or ""
+            if ev == "push" and (br.lower() in DEFAULT_BRANCHES or br.startswith(("release/", "hotfix/"))):
+                return skip("default-branch push excluded under Path A")
     max_commits = MAX_COMMITS_STREAK if ((meta or {}).get("fail_streak", 1) >= 2 or (meta or {}).get("seesaw")) else MAX_COMMITS_DEFAULT
     files = None
+    compare = None
+    head_repo = ((good.get("head_repository") or {}).get("full_name")) or ((bad.get("head_repository") or {}).get("full_name"))
     source, record = local_range(repo, a, b)
     if record and (file_reason(record["files"], record["has_merge"], total_changes=record.get("total_changes"), total_commits=record.get("total_commits"), max_commits=max_commits) or record.get("diff_sha256")):
         reason = file_reason(record["files"], record["has_merge"], total_changes=record.get("total_changes"), total_commits=record.get("total_commits"), max_commits=max_commits)
         if reason:
             return skip(reason)
-        raw_patch=(source/"developer.diff").read_bytes()
-        if hashlib.sha256(raw_patch).hexdigest()!=record["diff_sha256"]:
+        raw_patch = (source / "developer.diff").read_bytes()
+        if hashlib.sha256(raw_patch).hexdigest() != record["diff_sha256"]:
             raise ValueError("local Git diff digest mismatch")
-        patch=raw_patch.decode(errors="replace")
+        patch = raw_patch.decode(errors="replace")
     else:
-        compare, reason = github_range(repo, a, b, fetch, max_commits=max_commits)
+        compare, reason = github_range(repo, a, b, fetch, max_commits=max_commits, head_repo=head_repo)
         if reason:
             return skip(reason)
-        files=compare["files"]
-        patch="".join("diff --git a/{0} b/{0}\n{1}\n".format(f["filename"],f.get("patch","")) for f in files)
-    changed=patch_summary(patch)
-    if SKIP.search(patch) or re.search(r"^\+[^+].*(?:pytest\.skip\(|\bmark\.xfail\b|\bit\.skip\(|\btest\.skip\(|\bmarkTestSkipped\()",patch,re.M):
-        return skip("patch adds a skip or failure-suppression marker")
-    policy = read(ROOT/"harbor-intake/policy.json", {})
+        commits = compare.get("commits") or []
+        commit_msgs = [((c.get("commit") or {}).get("message") or "").splitlines()[0].strip() for c in commits]
+        if commit_msgs and all(TRIVIAL_COMMIT_RE.search(m) for m in commit_msgs if m):
+            return skip("trivial lint/format/docs/merge-only commits")
+        files = compare["files"]
+        patch = "".join("diff --git a/{0} b/{0}\n{1}\n".format(f["filename"], f.get("patch", "")) for f in files)
+    raw_changed_files = list(dict.fromkeys(
+        line.partition(" b/")[2].strip()
+        for line in patch.splitlines()
+        if line.startswith("diff --git ") and line.partition(" b/")[2].strip()
+    ))
+    changed = substantive_patch_summary(patch)
+    if is_suspected_test_skip_patch(patch, raw_changed_files or list(changed.keys())):
+        return skip("patch adds a skip, early-return bypass, or failure-suppression marker")
+    policy = read(ROOT / "harbor-intake/policy.json", {})
     pair_id = f"{repo.casefold()}@{a}..{b}"
-    ceiling = patch_line_ceiling(changed, files)
+    ceiling = substantive_line_ceiling(changed, files)
     if policy and (pair_id not in policy["existing_pairs"] or pair_id in policy.get("reopened_pairs", [])):
         minimum = policy["minimum_developer_effective_lines"]
     else:
-        prior_pairs = read(ROOT/"collection-policy-history.json", {}).get("prior_pairs", [])
+        prior_pairs = read(ROOT / "collection-policy-history.json", {}).get("prior_pairs", [])
         minimum = line_minimum(repo, a, b, prior_pairs)
     if ceiling is not None and ceiling < minimum:
         return skip(f"fewer than {minimum} effective lines")
@@ -805,8 +1040,33 @@ def inspect_pair(repo,w,bad,good,fetch=api,meta=None):
     actionable_failures = [(j, steps) for j, steps in failures if steps]
     if not actionable_failures:
         return skip("no actionable historical failed step")
-    if all(is_trivial_only_failure(j["name"], steps) for j, steps in actionable_failures):
+    non_trivial_failures = [(j, steps) for j, steps in actionable_failures if not is_trivial_only_failure(j["name"], steps)]
+    if not non_trivial_failures:
         return skip("trivial static/format/doc/spell/gate-only failure")
+
+    # Enforce hosted-Ubuntu Linux runner gate directly at scan time (aligned with ci-bench-test).
+    mining_cfg = MINING_CONFIG.get("mining") or {}
+    require_linux = bool(mining_cfg.get("require_linux_reproducible", True))
+    exclude_self_hosted = bool(mining_cfg.get("exclude_non_linux_only_failures", True))
+    runner_types = {}
+    for j, _steps in non_trivial_failures:
+        labels = j.get("labels")
+        if labels:
+            runner_types[j["id"]] = classify_runner_labels(labels)
+        else:
+            # Backward-compatible fallback for archived test fixtures lacking job labels.
+            jname = (j.get("name") or "").lower()
+            if re.search(r"\b(?:windows|macos|darwin|ios|android|cuda|gpu|self-hosted)\b", jname):
+                runner_types[j["id"]] = "non_linux_by_name"
+            else:
+                runner_types[j["id"]] = "hosted_ubuntu"
+    if exclude_self_hosted and any(rt.startswith("self_hosted") for rt in runner_types.values()):
+        return skip("failed job requires self-hosted or GPU runner")
+    linux_failures = [(j, steps) for j, steps in non_trivial_failures if runner_types.get(j["id"]) == "hosted_ubuntu"]
+    if require_linux and not linux_failures:
+        return skip("no non-trivial failed job on hosted Ubuntu runner")
+    target_failures = linux_failures if linux_failures else non_trivial_failures
+
     good_jobs = jobs(good)
     name_counts = Counter(j["name"] for j in good_jobs)
     after = [j for j in good_jobs if j["conclusion"] == "success" and name_counts[j["name"]] == 1]
@@ -819,13 +1079,13 @@ def inspect_pair(repo,w,bad,good,fetch=api,meta=None):
             for sha in (a, b):
                 path = w["path"]
                 try:
-                    content = cached(repo+sha+path, lambda: fetch(f"repos/{repo}/contents/{path}?ref={sha}"))
+                    content = cached(repo + sha + path, lambda: fetch(f"repos/{repo}/contents/{path}?ref={sha}"))
                 except RuntimeError as exc:
                     if "HTTP 404" in str(exc) or "HTTP 410" in str(exc):
                         return None
                     raise
                 raw = base64.b64decode(content["content"])
-                oid = hashlib.sha1(b"blob "+str(len(raw)).encode()+b"\0"+raw).hexdigest()
+                oid = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
                 if oid != content["sha"]:
                     raise ValueError("historical workflow blob mismatch")
                 try:
@@ -835,9 +1095,7 @@ def inspect_pair(repo,w,bad,good,fetch=api,meta=None):
             definitions.extend(pair_definitions)
         return definitions
     matches = []
-    for j, steps in failures:
-        if not steps:
-            continue
+    for j, steps in target_failures:
         if sum(peer["name"] == j["name"] for peer in fault_jobs) != 1:
             return skip("ambiguous historical failed job")
         match = pair_failed_job(j, steps, after, historical_definitions) if after else None
@@ -845,25 +1103,63 @@ def inspect_pair(repo,w,bad,good,fetch=api,meta=None):
             return skip("failed job or verification step has no unique successful counterpart")
         matches.append(match)
     saw_transient_infra = False
+    saw_unrunnable_env = False
+    job_steps_by_id = {j["id"]: (j.get("name") or "", steps) for j, steps in target_failures}
+    total_changes_val = (
+        record.get("total_changes")
+        if record and record.get("total_changes") is not None
+        else (
+            sum(int(f.get("changes", int(f.get("additions", 0)) + int(f.get("deletions", 0)))) for f in files)
+            if files is not None
+            else sum(changed.values())
+        )
+    )
+    num_commits_val = (
+        record.get("total_commits", 1)
+        if record
+        else int((compare or {}).get("total_commits", 1) or 1)
+    )
+    min_score_keep = float((MINING_CONFIG.get("scoring") or {}).get("min_score_to_keep", 0) or 0)
     for job in matches:
         try:
-            raw=fetch(f"repos/{repo}/actions/jobs/{job['wrong_job']}/logs",raw=True)
+            raw = fetch(f"repos/{repo}/actions/jobs/{job['wrong_job']}/logs", raw=True)
         except RuntimeError as e:
             if "HTTP 410" in str(e) or "HTTP 404" in str(e):
                 continue
             raise
-        if len(raw)>LOG_LIMIT:
+        if len(raw) > LOG_LIMIT:
             continue
-        log_text=clean(raw.decode(errors="replace"))
+        log_text = clean(raw.decode(errors="replace"))
         if is_transient_infra_log(log_text, patch):
             saw_transient_infra = True
             continue
+        j_name, j_steps = job_steps_by_id.get(job["wrong_job"], ("", ()))
+        if is_unrunnable_dind_or_gui_log(log_text, j_name, j_steps):
+            saw_unrunnable_env = True
+            continue
         if not has_causal_diff_overlap(log_text, changed, patch, workflow_changed):
             continue
-        sig=signature(log_text,changed)
-        if not sig or silenced_type_error(log_text,sig,patch):
+        sig = signature(log_text, changed)
+        if not sig or silenced_type_error(log_text, sig, patch):
             continue
-        dest.mkdir(parents=True,exist_ok=True)
+        wf_services = cached_workflow_services(repo, a, w["path"]) or cached_workflow_services(repo, b, w["path"])
+        signals = classify_difficulty_signals(
+            changed,
+            fault_jobs,
+            before,
+            meta,
+            raw_paths=raw_changed_files,
+            log_text=log_text,
+            workflow_name=w.get("name") or w["path"],
+            non_trivial_failures=non_trivial_failures,
+            runner_types=runner_types,
+            total_changes=total_changes_val,
+            num_commits=num_commits_val,
+            services=wf_services,
+        )
+        if min_score_keep > 0 and signals["complexity_score"] < min_score_keep:
+            return skip(f"complexity score {signals['complexity_score']} below threshold {min_score_keep}")
+        dest.mkdir(parents=True, exist_ok=True)
         target_id = job["wrong_job"]
         def log_fetch(endpoint, raw=False):
             if endpoint == f"repos/{repo}/actions/jobs/{target_id}/logs":
@@ -878,75 +1174,149 @@ def inspect_pair(repo,w,bad,good,fetch=api,meta=None):
                 return skip("incomplete historical failed job logs")
             raise
         log = next(Path(item["log"]) for item in fault_archive if item["id"] == target_id)
-        (dest/"comparison-excerpts.diff").write_text(patch)
-        hist=dict(workflow=w["path"],wrong_run=bad["html_url"],right_run=good["html_url"],jobs=matches,
-                  wrong_attempt=bad["run_attempt"],right_attempt=good["run_attempt"],
-                  fault_jobs=fault_archive,repair_jobs=repair_archive)
+        (dest / "comparison-excerpts.diff").write_text(patch)
+        hist = dict(workflow=w["path"], wrong_run=bad["html_url"], right_run=good["html_url"], jobs=matches,
+                    wrong_attempt=bad["run_attempt"], right_attempt=good["run_attempt"],
+                    fault_jobs=fault_archive, repair_jobs=repair_archive)
         for side, run in (("wrong", bad), ("right", good)):
             if run.get("path", w["path"]) == w["path"] and run.get("event") and run.get("head_branch"):
-                hist[side+"_context"] = {"id": run.get("id"), "head_sha": run.get("head_sha"),
-                                         "event": run.get("event"), "head_branch": run.get("head_branch"),
-                                         "path": w["path"]}
-                hist[side+"_context"].update(repository={"full_name": (run.get("repository") or {}).get("full_name") or repo},
-                    pull_requests=[{"base":{"ref": pr["base"]["ref"]}} for pr in run.get("pull_requests", [])
-                                   if pr.get("base",{}).get("ref")])
-        signals = classify_difficulty_signals(changed, fault_jobs, before, meta)
-        task=dict(repository=repo,wrong=a,right=b,title=good["display_title"],changed=changed,
-                  level="difficulty_review_required",signatures=sig,target_job=job,workflows=[hist],
-                  developer_effective_line_ceiling=ceiling,original_log=str(log),patch=str(dest/"comparison-excerpts.diff"),
-                  source_type="new_upstream_actions",**signals)
-        save(dest/"candidate.json",task)
-        (HARVEST_STORE/"queue-updated").touch()
-        save(dest/"assessment.json",dict(eligible=True,reason="queued for live replay"))
+                hist[side + "_context"] = {"id": run.get("id"), "head_sha": run.get("head_sha"),
+                                           "event": run.get("event"), "head_branch": run.get("head_branch"),
+                                           "path": w["path"]}
+                hist[side + "_context"].update(repository={"full_name": (run.get("repository") or {}).get("full_name") or repo},
+                    pull_requests=[{"base": {"ref": pr["base"]["ref"]}} for pr in run.get("pull_requests", [])
+                                   if pr.get("base", {}).get("ref")])
+        task = dict(repository=repo, wrong=a, right=b, title=good.get("display_title") or (meta or {}).get("pr_title") or "",
+                    changed=changed, raw_changed_files=raw_changed_files,
+                    runner_types=sorted(set(runner_types.values())),
+                    level="difficulty_review_required", signatures=sig, target_job=job, workflows=[hist],
+                    developer_effective_line_ceiling=ceiling, original_log=str(log), patch=str(dest / "comparison-excerpts.diff"),
+                    source_type="new_upstream_actions", **signals)
+        save(dest / "candidate.json", task)
+        (HARVEST_STORE / "queue-updated").touch()
+        save(dest / "assessment.json", dict(eligible=True, reason="queued for live replay"))
+        return True
+    if saw_unrunnable_env:
+        return skip("failed job requires DinD, Android SDK, or heavy browser GUI")
+    return skip("transient runner or infrastructure failure" if saw_transient_infra else "historical failed job lacks a usable diagnostic")
+
+
+def mine_fix_prs(repo, allowed_workflows, cutoff_date):
+    """Path B: recently merged fix(ci)/fix(build)/fix(docker)/fix(workflow) PRs whose base.sha failed on Ubuntu and head.sha passed."""
+    if not (MINING_CONFIG.get("mining") or {}).get("enable_fix_pr_path_b", True):
         return
-    skip("transient runner or infrastructure failure" if saw_transient_infra else "historical failed job lacks a usable diagnostic")
+    if not allowed_workflows:
+        return
+    w_by_id = {w["id"]: w for w in allowed_workflows}
+    try:
+        ep = f"repos/{repo}/pulls?state=closed&sort=updated&direction=desc&per_page=30"
+        prs = cached(ep, lambda: api(ep))
+    except RuntimeError:
+        return
+    if not isinstance(prs, list):
+        return
+    inspected = 0
+    for pr in prs:
+        if inspected >= 6:
+            break
+        merged_at = pr.get("merged_at") or ""
+        if not merged_at or merged_at[:10] < cutoff_date:
+            continue
+        title = pr.get("title") or ""
+        if not FIX_PR_TITLE_RE.search(title):
+            continue
+        base_sha = (pr.get("base") or {}).get("sha")
+        head_sha = (pr.get("head") or {}).get("sha")
+        if not base_sha or not head_sha or base_sha == head_sha:
+            continue
+        inspected += 1
+        try:
+            base_runs = cached(
+                f"repos/{repo}/actions/runs?head_sha={base_sha}&status=completed&per_page=30",
+                lambda bs=base_sha: api(f"repos/{repo}/actions/runs?head_sha={bs}&status=completed&per_page=30"),
+            ).get("workflow_runs") or []
+            head_runs = cached(
+                f"repos/{repo}/actions/runs?head_sha={head_sha}&status=completed&per_page=30",
+                lambda hs=head_sha: api(f"repos/{repo}/actions/runs?head_sha={hs}&status=completed&per_page=30"),
+            ).get("workflow_runs") or []
+        except RuntimeError:
+            continue
+        failed_by_wf = {r["workflow_id"]: r for r in base_runs if r.get("conclusion") == "failure" and r.get("workflow_id") in w_by_id}
+        passed_by_wf = {
+            r["workflow_id"]: r for r in head_runs
+            if r.get("conclusion") == "success" and int(r.get("run_attempt") or 1) == 1 and r.get("workflow_id") in failed_by_wf
+        }
+        for wid, good_run in passed_by_wf.items():
+            inspect_pair(
+                repo,
+                w_by_id[wid],
+                failed_by_wf[wid],
+                good_run,
+                meta=dict(fail_streak=1, mining_path="path_b_fix_pr", pr_title=title),
+            )
 
 
-def window(repo,week):
-    out=workflows(repo)
+def window(repo, week):
+    out = workflows(repo)
     if not out:
         return 0
-    default_branch = cached(repo, lambda: api("repos/"+repo)).get("default_branch", "")
-    now=datetime.now(timezone.utc).date()
-    end=now-timedelta(days=7*week)
-    start=max(now-timedelta(days=89),end-timedelta(days=6))
+    default_branch = cached(repo, lambda: api("repos/" + repo)).get("default_branch", "")
+    rolling_days = int((MINING_CONFIG.get("window") or {}).get("rolling_days", 90))
+    now = datetime.now(timezone.utc).date()
+    end = now - timedelta(days=7 * week)
+    start = max(now - timedelta(days=max(1, rolling_days - 1)), end - timedelta(days=6))
+    mining_cfg = MINING_CONFIG.get("mining") or {}
+    prefer_first = bool(mining_cfg.get("prefer_first_fail_on_streak", True))
+    events = list(mining_cfg.get("events") or ["pull_request"])
+    if mining_cfg.get("include_non_default_branch_push", True) and "push" not in events:
+        events.append("push")
     by_branch = defaultdict(lambda: defaultdict(dict))
     w_by_id = {w["id"]: w for w in out}
     for w in out:
-        groups=defaultdict(dict)
-        for page in range(1,5):
-            ep=f"repos/{repo}/actions/workflows/{w['id']}/runs?event=pull_request&status=completed&created={start}..{end}&per_page=100&page={page}"
-            batch=cached(ep,lambda:api(ep))["workflow_runs"]
-            for r in batch:
-                origin=(r.get("head_repository") or {}).get("full_name")
-                branch=r.get("head_branch")
-                if r.get("event") != "pull_request" or not origin or not branch:
-                    continue
-                if (branch in DEFAULT_BRANCHES or branch == default_branch) and not r.get("pull_requests"):
-                    continue
-                prs=tuple(sorted(p["number"] for p in r.get("pull_requests",[])))
-                k=(r["event"],origin,branch,prs)
-                groups[k].setdefault(r["head_sha"],r)
-            if len(batch)<100:
-                break
+        groups = defaultdict(dict)
+        for ev in events:
+            max_pages = 1 if ev == "push" else 4
+            for page in range(1, max_pages + 1):
+                ep = f"repos/{repo}/actions/workflows/{w['id']}/runs?event={ev}&status=completed&created={start}..{end}&per_page=100&page={page}"
+                batch = cached(ep, lambda e=ep: api(e))["workflow_runs"]
+                for r in batch:
+                    origin = (r.get("head_repository") or {}).get("full_name") or repo
+                    branch = r.get("head_branch") or ""
+                    if r.get("event") != ev or not branch:
+                        continue
+                    is_def = branch.lower() in DEFAULT_BRANCHES or (default_branch and branch == default_branch) or branch.startswith(("release/", "hotfix/"))
+                    if ev == "push" and is_def:
+                        continue
+                    if ev == "pull_request" and is_def and not r.get("pull_requests"):
+                        continue
+                    prs = tuple(sorted(p["number"] for p in r.get("pull_requests", [])))
+                    k = (r["event"], origin, branch, prs)
+                    groups[k].setdefault(r["head_sha"], r)
+                if len(batch) < 100:
+                    break
         for k, group in groups.items():
-            runs=sorted(group.values(),key=lambda x:(x["created_at"],x["id"]))
-            streak=[]
+            runs = sorted(group.values(), key=lambda x: (x["created_at"], x["id"]))
+            streak = []
             for r in runs:
                 by_branch[(k[1], k[2], k[3])][r["head_sha"]][w["id"]] = r
                 if r["conclusion"] == "failure":
                     streak.append(r)
                 elif r["conclusion"] == "success" and streak:
                     if int(r.get("run_attempt") or 1) != 1:
-                        streak=[]
+                        streak = []
                         continue
                     last_f = streak[-1]
-                    inspect_pair(repo, w, last_f, r, meta=dict(fail_streak=len(streak), mining_path="path_a_pr_step"))
-                    if len(streak) >= 2 and streak[0]["head_sha"] != last_f["head_sha"]:
-                        inspect_pair(repo, w, streak[0], r, meta=dict(fail_streak=len(streak), mining_path="path_b_streak_span"))
-                    streak=[]
+                    if prefer_first and len(streak) >= 2 and streak[0]["head_sha"] != last_f["head_sha"]:
+                        ok_span = inspect_pair(repo, w, streak[0], r, meta=dict(fail_streak=len(streak), mining_path="path_b_streak_span"))
+                        if not ok_span:
+                            inspect_pair(repo, w, last_f, r, meta=dict(fail_streak=len(streak), mining_path="path_a_pr_step"))
+                    else:
+                        inspect_pair(repo, w, last_f, r, meta=dict(fail_streak=len(streak), mining_path="path_a_pr_step"))
+                        if len(streak) >= 2 and streak[0]["head_sha"] != last_f["head_sha"]:
+                            inspect_pair(repo, w, streak[0], r, meta=dict(fail_streak=len(streak), mining_path="path_b_streak_span"))
+                    streak = []
                 else:
-                    streak=[]
+                    streak = []
     for sha_map in by_branch.values():
         ordered_shas = sorted(sha_map.keys(), key=lambda s: min(r["created_at"] for r in sha_map[s].values()))
         for idx in range(len(ordered_shas) - 2):
@@ -962,43 +1332,46 @@ def window(repo,week):
                     inspect_pair(repo, w_by_id[wid], m1[wid], m3[wid], meta=dict(seesaw=True, mining_path="path_c_seesaw"))
                 for wid in f2:
                     inspect_pair(repo, w_by_id[wid], m2[wid], m3[wid], meta=dict(seesaw=True, mining_path="path_c_seesaw"))
+    if week == 0:
+        cutoff_date = (now - timedelta(days=max(1, rolling_days - 1))).isoformat()
+        mine_fix_prs(repo, out, cutoff_date)
     return len(out)
 
 
 def work(item):
-    repo,week=item
-    dest=HARVEST_STORE/"windows"/(repo.replace("/","__")+f"-{week}.json")
+    repo, week = item
+    dest = HARVEST_STORE / "windows" / (repo.replace("/", "__") + f"-{week}.json")
     try:
-        eligibility=HARVEST_STORE/"coverage"/(repo.replace("/","__")+".json")
-        prior=read(eligibility,{})
-        if prior.get("policy")==3 and prior.get("workflows")==0:
-            save(dest,dict(done=True,policy=3,replayable_workflows=0))
+        eligibility = HARVEST_STORE / "coverage" / (repo.replace("/", "__") + ".json")
+        prior = read(eligibility, {})
+        if prior.get("policy") == COVERAGE_POLICY and prior.get("workflows") == 0:
+            save(dest, dict(done=True, policy=COVERAGE_POLICY, replayable_workflows=0))
             return
-        if week==-1:
-            data=read(HARVEST_STORE/"cached-pairs"/(repo.replace("/","__")+".json"))
-            progress=read(dest,{})
-            start=progress.get("cursor",0) if progress.get("range_policy") in CURSOR_POLICIES else 0
-            rows=data["leads"][start:start+12]
-            wanted={(v["workflow"]["id"],v["workflow"]["path"]) for v in rows}
-            permitted={w["id"]:w["path"] for w in workflows(repo,wanted)}
-            cutoff=(datetime.now(timezone.utc)-timedelta(days=90)).isoformat()[:10]
-            for i,row in enumerate(rows,start):
-                w=row["workflow"]
-                if permitted.get(w["id"])==w["path"] and row["wrong"]["created_at"][:10]>=cutoff:
+        if week == -1:
+            data = read(HARVEST_STORE / "cached-pairs" / (repo.replace("/", "__") + ".json"))
+            progress = read(dest, {})
+            start = progress.get("cursor", 0) if progress.get("range_policy") in CURSOR_POLICIES else 0
+            rows = data["leads"][start:start + 12]
+            wanted = {(v["workflow"]["id"], v["workflow"]["path"]) for v in rows}
+            permitted = {w["id"]: w["path"] for w in workflows(repo, wanted)}
+            cutoff = (datetime.now(timezone.utc) - timedelta(days=90)).isoformat()[:10]
+            for i, row in enumerate(rows, start):
+                w = row["workflow"]
+                if permitted.get(w["id"]) == w["path"] and row["wrong"]["created_at"][:10] >= cutoff:
                     try:
-                        inspect_pair(repo,w,row["wrong"],row["right"],meta=row)
+                        inspect_pair(repo, w, row["wrong"], row["right"], meta=row)
                     except RuntimeError as e:
                         if "HTTP 404" not in str(e) and "HTTP 410" not in str(e):
                             raise
-                save(dest,dict(done=i+1==len(data["leads"]),policy=3,range_policy=SCREEN_POLICY,cursor=i+1))
+                save(dest, dict(done=i + 1 == len(data["leads"]), policy=COVERAGE_POLICY, range_policy=SCREEN_POLICY, cursor=i + 1))
             return
-        n=window(repo,week)
-        save(eligibility,dict(policy=3,workflows=n))
-        save(dest,dict(done=True,policy=3,replayable_workflows=n))
+        n = window(repo, week)
+        save(eligibility, dict(policy=COVERAGE_POLICY, workflows=n))
+        save(dest, dict(done=True, policy=COVERAGE_POLICY, replayable_workflows=n))
     except Exception as exc:
-        txt=str(exc)
-        progress=read(dest,{})
-        save(dest,dict(progress,done=week!=-1 and "HTTP 404" in txt,error=txt[:350],retry=time.time()+600))
+        txt = str(exc)
+        progress = read(dest, {})
+        save(dest, dict(progress, done=week != -1 and "HTTP 404" in txt, error=txt[:350], retry=time.time() + 600))
 
 
 # --- [index_history] ---
@@ -1386,7 +1759,9 @@ def schedule(progress, now, polling):
             mark_path = HARVEST_STORE / "windows" / (slug + "-" + str(week) + ".json")
             mark = read(mark_path, {})
             if mark.get("retry", 0) <= now and (
-                    not mark.get("done") or now - mark_path.stat().st_mtime >= 7 * 86400):
+                    not mark.get("done")
+                    or mark.get("policy") != COVERAGE_POLICY
+                    or now - mark_path.stat().st_mtime >= 7 * 86400):
                 yield ("window", repo, week)
 
     pass
@@ -1399,15 +1774,15 @@ def schedule(progress, now, polling):
 
     primary = []
     for repo in sorted(repos):
-        if repo.casefold() in flaky_blocked:
+        if repo.casefold() in flaky_blocked or repo.casefold() in EXCLUDE_REPOS:
             continue
         coverage = read(HARVEST_STORE / "coverage" / (repo.replace("/", "__") + ".json"), {})
-        if coverage.get("policy") != 3 or coverage.get("workflows") != 0:
+        if coverage.get("policy") != COVERAGE_POLICY or coverage.get("workflows") != 0:
             primary.extend(work_for(repo))
     jobs.extend(sorted(primary, key=lambda job: job[2]))
 
     # Keep spare repositories in the queue before a worker finishes its last primary job.
-    # Skip circuit-broken flaky repos and prioritize curated/proven-good repos.
+    # Skip circuit-broken flaky repos and exclude_repos; prioritize curated/proven-good repos.
     known = {repo.casefold() for repo in repos}
     coverage_files = sorted((HARVEST_STORE / "coverage").glob("*.json"))
     if coverage_files:
@@ -1417,10 +1792,10 @@ def schedule(progress, now, polling):
         spare = 0
         for path in rotated:
             repo = path.stem.replace("__", "/", 1)
-            if repo.casefold() in known or repo.casefold() in flaky_blocked:
+            if repo.casefold() in known or repo.casefold() in flaky_blocked or repo.casefold() in EXCLUDE_REPOS:
                 continue
             coverage = read(path, {})
-            if coverage.get("policy") != 3 or not coverage.get("workflows"):
+            if coverage.get("policy") == COVERAGE_POLICY and not coverage.get("workflows"):
                 continue
             job = next(work_for(repo), None)
             if job:
@@ -1429,14 +1804,18 @@ def schedule(progress, now, polling):
                 spare += 1
                 if spare >= WORKERS * 4:
                     break
-    # A fresh checkout has no learned coverage. Probe established public CI repositories
-    # through the same eligibility checks, and give learned work priority on later scans.
+    # Probe curated repositories first (including ones previously marked workflows=0 under policy=3).
     if len({job[1] for job in jobs}) < WORKERS * 4:
         sources = list(dict.fromkeys(REPOS + read(HARVEST_STORE / "repositories.json", {}).get("repos", [])))
         busy = {j[1].casefold() for j in jobs}
         for repo in sources:
             coverage = HARVEST_STORE / "coverage" / (repo.replace("/", "__", 1) + ".json")
-            if repo.casefold() in busy or repo.casefold() in flaky_blocked or coverage.exists():
+            if (
+                repo.casefold() in busy
+                or repo.casefold() in flaky_blocked
+                or repo.casefold() in EXCLUDE_REPOS
+                or (coverage.exists() and read(coverage, {}).get("policy") == COVERAGE_POLICY)
+            ):
                 continue
             job = next(work_for(repo), None)
             if job:

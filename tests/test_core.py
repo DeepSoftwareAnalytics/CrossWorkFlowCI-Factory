@@ -144,31 +144,66 @@ class Tier1GatesAndPathsTest(unittest.TestCase):
                 lambda p: {},
             ),
         )
-        # > 25 files rejected
-        self.assertIn(
-            "more than 25 files",
+        # > 30 files rejected (while 29-file cascading streaks like sqlx are allowed)
+        self.assertIsNone(
             commit_range.compare_reason(
-                {"status": "ahead", "files": [{"changes": 5} for _ in range(26)], "total_commits": 1, "commits": [{"sha": "a", "parents": [{}]}]},
+                {"status": "ahead", "files": [{"changes": 5} for _ in range(29)], "total_commits": 1, "commits": [{"sha": "a", "parents": [{}]}]},
                 lambda p: {},
             ),
         )
-        # > 1200 line changes rejected
+        self.assertIn(
+            "more than 30 files",
+            commit_range.compare_reason(
+                {"status": "ahead", "files": [{"changes": 5} for _ in range(31)], "total_commits": 1, "commits": [{"sha": "a", "parents": [{}]}]},
+                lambda p: {},
+            ),
+        )
+        # > 1500 line changes rejected
         self.assertIn(
             "total line changes outside",
             commit_range.compare_reason(
-                {"status": "ahead", "files": [{"changes": 1201}], "total_commits": 1, "commits": [{"sha": "a", "parents": [{}]}]},
+                {"status": "ahead", "files": [{"changes": 1501}], "total_commits": 1, "commits": [{"sha": "a", "parents": [{}]}]},
                 lambda p: {},
             ),
         )
-        # 5 commits rejected by default (<= 4), accepted on multi-failure streak (<= 6)
-        cmp_5 = {
+        # 5-8 commits rejected by default (<= 4), accepted on multi-failure streak (<= 8)
+        cmp_7 = {
             "status": "ahead",
             "files": [{"changes": 20}],
-            "total_commits": 5,
-            "commits": [{"sha": str(i), "parents": [{}]} for i in range(5)],
+            "total_commits": 7,
+            "commits": [{"sha": str(i), "parents": [{}]} for i in range(7)],
         }
-        self.assertEqual(commit_range.compare_reason(cmp_5, lambda p: {}), "commit range exceeds 4 commits")
-        self.assertIsNone(commit_range.compare_reason(cmp_5, lambda p: {}, max_commits=commit_range.MAX_COMMITS_STREAK))
+        self.assertEqual(commit_range.compare_reason(cmp_7, lambda p: {}), "commit range exceeds 4 commits")
+        self.assertIsNone(commit_range.compare_reason(cmp_7, lambda p: {}, max_commits=commit_range.MAX_COMMITS_STREAK))
+
+    def test_substantive_patch_summary_and_runner_label_classification(self):
+        patch = (
+            "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n"
+            "@@ -1,2 +1,3 @@\n"
+            "-      run: cargo test\n"
+            "+      run: cargo test --workspace --all-features\n"
+            "+      env:\n"
+            "diff --git a/Dockerfile b/Dockerfile\n"
+            "@@ -1 +1,2 @@\n"
+            "-FROM rust:1.80\n"
+            "+FROM rust:1.94\n"
+            "+RUN apt-get update && apt-get install -y libpq-dev\n"
+            "diff --git a/README.md b/README.md\n"
+            "@@ -1 +1 @@\n"
+            "-old docs\n"
+            "+new docs\n"
+        )
+        counts = commit_range.substantive_patch_summary(patch)
+        self.assertEqual(set(counts), {".github/workflows/ci.yml", "Dockerfile"})
+        self.assertGreaterEqual(commit_range.effective_lines(counts), 4)
+
+        self.assertEqual(commit_range.classify_runner_labels(["ubuntu-24.04"]), "hosted_ubuntu")
+        self.assertEqual(commit_range.classify_runner_labels(["ubuntu-26.04"]), "hosted_ubuntu")
+        self.assertEqual(commit_range.classify_runner_labels(["macos-14"]), "hosted_macos")
+        self.assertEqual(commit_range.classify_runner_labels(["windows-latest"]), "hosted_windows")
+        self.assertEqual(commit_range.classify_runner_labels(["self-hosted", "linux", "gpu"]), "self_hosted_or_custom")
+        self.assertTrue(commit_range.is_gate_only_job("CI Summary Gate", ["Check required status"]))
+        self.assertFalse(commit_range.is_gate_only_job("Integration Tests", ["Run pytest -q"]))
 
     def test_default_branch_push_excluded_and_paths_a_b_c_indexed(self):
         groups = defaultdict(dict)

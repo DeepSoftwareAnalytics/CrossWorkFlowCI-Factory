@@ -5,12 +5,14 @@ from fnmatch import fnmatchcase
 import hashlib
 from itertools import product
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import shlex
 import subprocess
 
 from cwci.auditor import pair_key
+from cwci.config import FILTERS
 from cwci.core import Unsupported, load_workflow, save, step_shell
 import cwci.runtimes as _runtimes
 from cwci.runtimes import compile_job, directories
@@ -984,6 +986,57 @@ LIVE_EXTERNAL_FETCH_RE = re.compile(
     r"\b(?:curl|wget)\b[^\n;|&]*https?://(?!(?:127\.0\.0\.1|localhost|0\.0\.0\.0|rustwasm\.github\.io/wasm-pack)\b)[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}",
     re.I,
 )
+SUBSTANTIVE_SIBLING_JOB_RE = re.compile(
+    r"\b(?:test|tests|pytest|unittest|jest|vitest|mocha|ava|cargo\s+test|go\s+test|mvn\s+test|"
+    r"gradle\s+test|phpunit|rspec|ctest|build|compile|package|bundle|docker|migration|migrate|"
+    r"schema|architecture|integration|e2e|codegen|proto|mypyc|typecheck|mypy|tsc)\b",
+    re.I,
+)
+MAX_SIBLING_REGRESSION_WORKFLOWS = max(0, int(os.environ.get("HARDCI_MAX_SIBLING_WORKFLOWS", "3")))
+
+
+def is_trivial_sibling_job(job_name, job_def):
+    """Return True for non-failing pure lint/format/docs/spell/changelog sibling jobs."""
+    if not isinstance(job_def, dict):
+        return False
+    display_name = str(job_def.get("name") or job_name or "")
+    step_names = [str(s.get("name") or "") for s in (job_def.get("steps") or ()) if isinstance(s, dict)]
+    run_cmds = [str(s.get("run") or "") for s in (job_def.get("steps") or ()) if isinstance(s, dict) and s.get("run")]
+    header = f"{job_name} {display_name} {' '.join(step_names)}"
+    body = f"{header} {' '.join(run_cmds)}"
+    return bool(FILTERS["trivial_job"].search(header) and not SUBSTANTIVE_SIBLING_JOB_RE.search(body))
+
+
+def _sibling_regression_score(path, wf_obj, jobs_inv, changed):
+    """Rank non-failing sibling workflows by likelihood of catching regressions."""
+    score = 0.0
+    if isinstance(wf_obj, dict):
+        trig = wf_obj.get("on")
+        if isinstance(trig, dict):
+            for ev in ("pull_request", "push"):
+                ev_cfg = trig.get(ev)
+                if isinstance(ev_cfg, dict) and isinstance(ev_cfg.get("paths"), list):
+                    for pat in ev_cfg["paths"]:
+                        if isinstance(pat, str) and any(fnmatchcase(c, pat) for c in (changed or ())):
+                            score += 4.0
+                            break
+    wf_name = f"{Path(path).stem} {(wf_obj or {}).get('name', '') if isinstance(wf_obj, dict) else ''}"
+    if re.search(r"\b(?:ci|test|tests|build|verify|integ|integration|e2e|check|matrix|regression)\b", wf_name, re.I):
+        score += 3.0
+    changed_tokens = set()
+    for p in (changed or ()):
+        parts = Path(p).parts
+        if len(parts) >= 2 and len(parts[0]) >= 3:
+            changed_tokens.add(parts[0].lower())
+        ext = Path(p).suffix.lstrip(".").lower()
+        if ext in ("py", "rs", "go", "ts", "tsx", "js", "java", "cpp", "c", "php", "sql"):
+            changed_tokens.add(ext)
+    job_blob = (wf_name + " " + " ".join((jobs_inv or {}).keys())).lower()
+    if any(tok in job_blob for tok in changed_tokens):
+        score += 2.0
+    retained_jobs = sum(1 for j in (jobs_inv or {}).values() if j.get("disposition") == "retain")
+    score -= 0.1 * retained_jobs
+    return (score, -retained_jobs, path)
 
 
 def target_unrunnable_reason(wf, protected_ids):
@@ -1007,6 +1060,14 @@ def target_unrunnable_reason(wf, protected_ids):
                 return f"target failing job {name!r} has only non-Linux runners: {runners[0]!r}"
         except Exception:
             pass
+        job_dump = json.dumps(job)
+        has_dind_bypass = bool(FILTERS["dind_bypass"].search(job_dump))
+        services = job.get("services")
+        if isinstance(services, dict):
+            for svc_name, svc_spec in services.items():
+                svc_image = str(svc_spec.get("image", "") if isinstance(svc_spec, dict) else "")
+                if not has_dind_bypass and FILTERS["dind_or_heavy_gui"].search(f"{svc_name} {svc_image}"):
+                    return f"target failing job {name!r} requires nested Docker (DinD) or heavy GUI service {svc_image or svc_name!r}"
         for step in job.get("steps", []):
             uses = step.get("uses", "")
             if any(uses.startswith(prefix) for prefix in ("aws-actions/", "google-github-actions/", "appleboy/ssh-action")):
@@ -1014,6 +1075,10 @@ def target_unrunnable_reason(wf, protected_ids):
             cmd = step.get("run", "")
             if re.search(r"\bgit\s+clone\s+https?://", cmd):
                 return f"target failing job {name!r} clones external remote repository at test time"
+            if not has_dind_bypass and FILTERS["dind_or_heavy_gui"].search(cmd):
+                return f"target failing job {name!r} requires nested Docker (DinD), Android SDK, or heavy browser GUI"
+            if step.get("continue-on-error") != "true" and FILTERS["runtime_dep_upgrade"].search(cmd):
+                return f"target failing job {name!r} runs live runtime dependency auto-upgrade (offline drift risk)"
             if (step.get("continue-on-error") != "true" and not slack_report(wf, job, step)
                     and LIVE_EXTERNAL_FETCH_RE.search(cmd)):
                 return f"target failing job {name!r} fetches live external URL at runtime"
@@ -1133,6 +1198,8 @@ def job_inventory(wf, historical, contexts, changed, read_blob, repository=None,
                 reason = "Historical upstream repository condition evaluates to false"
             elif known_job_event is False:
                 reason = "Historical event condition on job evaluates to false"
+            elif is_trivial_sibling_job(name, job):
+                reason = "Non-failing trivial lint/format/docs/spell/changelog sibling job skipped"
             else:
                 reason = job_exclusion(job, contexts, changed, read_blob, wf)
         record["disposition"] = "exclude" if reason else "retain"
@@ -1334,6 +1401,34 @@ def _load_or_build_locked(dest, row, src, candidates, cache):
             records[side][path] = dict(sha256=digest(data), disposition="exclude" if reason else "retain",
                 reason=reason or ("Archived failing workflow; required" if protected else "Potential program regression check"),
                 jobs=jobs)
+    protected_set = set(src["workflows"])
+    sibling_retained = sorted(p for p in retained if p not in protected_set)
+    if len(sibling_retained) > MAX_SIBLING_REGRESSION_WORKFLOWS:
+        ranked_siblings = sorted(
+            sibling_retained,
+            key=lambda p: _sibling_regression_score(
+                p,
+                load_workflow((dest / "right" / p).read_bytes()) if (dest / "right" / p).is_file() else (
+                    load_workflow((dest / "wrong" / p).read_bytes()) if (dest / "wrong" / p).is_file() else {}
+                ),
+                (records["right"].get(p) or records["wrong"].get(p) or {}).get("jobs"),
+                changed,
+            ),
+            reverse=True,
+        )
+        keep_siblings = set(ranked_siblings[:MAX_SIBLING_REGRESSION_WORKFLOWS])
+        drop_reason = (
+            f"Exceeded sibling regression workflow cap ({MAX_SIBLING_REGRESSION_WORKFLOWS}); "
+            "kept top regression-relevant workflows"
+        )
+        for p in sibling_retained:
+            if p not in keep_siblings:
+                retained.discard(p)
+                for side in SIDES:
+                    if p in records[side] and records[side][p].get("disposition") == "retain":
+                        records[side][p]["disposition"] = "exclude"
+                        records[side][p]["reason"] = drop_reason
+                        exclusions[side + "/" + p] = drop_reason
     retained.update(src["workflows"])
     scope = dict(schema=SCHEMA,pair=key,inputs=inputs,reviewed_exclusions=manual,context=context,
                  required=sorted(retained),excluded=exclusions,workflows=records)

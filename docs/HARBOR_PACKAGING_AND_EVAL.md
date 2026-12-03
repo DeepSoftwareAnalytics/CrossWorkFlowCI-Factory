@@ -27,3 +27,12 @@ A candidate is admitted into `campaign-100/accepted` (and `harbor_tasks/`) **if 
 - **`nop` (`reward == 0`)**: Fails at the exact historical failing job & step AND reproduces the normalized historical failure diagnostic signature(s).
 - **`oracle` (`reward == 1`)**: Passes 100% of retained workflows, jobs, steps, and anti-cheat guards when `solution/solve.sh` applies `solution/reference.patch`.
 - **`developer` (`reward == 1`)**: Passes 100% of retained workflows, jobs, and steps on the upstream `right` tree.
+
+---
+
+## 4. Kernel-Level Agent Egress Isolation (`scripts/egress_bridge_override.yaml`)
+
+During live coding-agent evaluation (e.g., Claude Code + GLM-5.3), leaving general internet access open allows strong agents to query `github.com`, `raw.githubusercontent.com`, or `api.github.com` to inspect the upstream fix PR.
+
+- **Verifier phase**: Always enforces `network_mode = "no-network"` (`deny-all`) for deterministic offline replay.
+- **Agent phase**: Use [scripts/eval_agent_allowlist.sh](../scripts/eval_agent_allowlist.sh) with [scripts/egress_bridge_override.yaml](../scripts/egress_bridge_override.yaml) (`--extra-docker-compose`) so Harbor's `nftables + gost SNI` egress sidecar allows only the inference API domain (e.g. `open.bigmodel.cn`) while blocking GitHub and host proxies at the kernel layer—including on Docker 20.10.x hosts.

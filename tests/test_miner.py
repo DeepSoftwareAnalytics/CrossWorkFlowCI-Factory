@@ -77,6 +77,44 @@ class QuotaResumeTest(unittest.TestCase):
         from cwci.miner import capacity
         self.assertEqual([capacity(n) for n in (99,100,101,105,107)],[0,0,1,5,6])
 
+    def test_offline_workflow_vet_allows_mixed_os_docker_and_rejects_macos_only(self):
+        mixed_wf = """
+name: CI
+on: [push, pull_request]
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, macos-14, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - if: github.event_name == 'pull_request'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: cargo test --workspace
+"""
+        self.assertEqual(harvest.vet_workflow_offline(mixed_wf), 1)
+        macos_only = """
+name: macOS
+on: [pull_request]
+jobs:
+  ios:
+    runs-on: macos-14
+    steps:
+      - run: xcodebuild test
+"""
+        with self.assertRaises(harvest.Ineligible):
+            harvest.vet_workflow_offline(macos_only)
+
+    def test_secret_and_six_trap_log_filters_and_exclude_repos(self):
+        self.assertTrue(harvest.is_transient_infra_log("HTTP 401 Unauthorized fetching private registry"))
+        self.assertTrue(harvest.is_transient_infra_log("error: ptrace appears to be blocked by seccomp"))
+        self.assertTrue(harvest.is_transient_infra_log("failed to verify SHA256SUMS.sig"))
+        self.assertTrue(harvest.is_transient_infra_log("This pull request changes the public API, and its description"))
+        self.assertIn("torvalds/linux", harvest.EXCLUDE_REPOS)
+        self.assertEqual(harvest.workflows("torvalds/linux"), [])
 
 
 if __name__ == "__main__":

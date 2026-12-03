@@ -810,6 +810,13 @@ KINDS = {
     "clickhouse/clickhouse-server": ("clickhouse", 9000),
     "rabbitmq": ("rabbitmq", 5672),
     "memcached": ("memcached", 11211),
+    "minio/minio": ("minio", 9000),
+    "quay.io/minio/minio": ("minio", 9000),
+    "apache/kafka": ("kafka", 9092),
+    "confluentinc/cp-kafka": ("kafka", 9092),
+    "bitnami/kafka": ("kafka", 9092),
+    "redpandadata/redpanda": ("kafka", 9092),
+    "docker.redpanda.com/redpandadata/redpanda": ("kafka", 9092),
 }
 ENV_KEYS = {
     "postgres": {"POSTGRES_DB", "POSTGRES_USER", "POSTGRES_PASSWORD", "POSTGRES_HOST_AUTH_METHOD",
@@ -825,6 +832,16 @@ ENV_KEYS = {
                    "CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT"},
     "rabbitmq": {"RABBITMQ_DEFAULT_USER", "RABBITMQ_DEFAULT_PASS", "RABBITMQ_DEFAULT_VHOST"},
     "memcached": set(),
+    "minio": {"MINIO_ROOT_USER", "MINIO_ROOT_PASSWORD", "MINIO_ACCESS_KEY", "MINIO_SECRET_KEY",
+              "MINIO_REGION", "MINIO_DOMAIN"},
+    "kafka": {"KAFKA_NODE_ID", "KAFKA_PROCESS_ROLES", "KAFKA_LISTENERS", "KAFKA_ADVERTISED_LISTENERS",
+              "KAFKA_CONTROLLER_LISTENER_NAMES", "KAFKA_LISTENER_SECURITY_PROTOCOL_MAP",
+              "KAFKA_CONTROLLER_QUORUM_VOTERS", "KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR",
+              "KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR", "KAFKA_TRANSACTION_STATE_LOG_MIN_ISR",
+              "KAFKA_AUTO_CREATE_TOPICS_ENABLE", "CLUSTER_ID", "KAFKA_CFG_NODE_ID",
+              "KAFKA_CFG_PROCESS_ROLES", "KAFKA_CFG_LISTENERS", "KAFKA_CFG_ADVERTISED_LISTENERS",
+              "KAFKA_CFG_CONTROLLER_LISTENER_NAMES", "KAFKA_CFG_LISTENER_SECURITY_PROTOCOL_MAP",
+              "KAFKA_CFG_CONTROLLER_QUORUM_VOTERS", "ALLOW_PLAINTEXT_LISTENER"},
 }
 DEFAULT_PROBES = {
     "postgres": ["pg_isready"],
@@ -834,6 +851,8 @@ DEFAULT_PROBES = {
     "clickhouse": ["clickhouse-client", "-q", "SELECT 1"],
     "rabbitmq": ["rabbitmq-diagnostics", "-q", "ping"],
     "memcached": ["memcached", "-V"],
+    "minio": ["minio", "--version"],
+    "kafka": ["true"],
 }
 PORT = re.compile(r"\$\{\{\s*job\.services\.([\w-]+)\.ports\[(['\"]?)(\d+)\2\]\s*\}\}")
 
@@ -878,6 +897,16 @@ def health_config(options, kind):
         )
     elif kind == "memcached":
         supported = command in (["memcached", "-V"], ["memcached", "--version"])
+    elif kind == "minio":
+        supported = bool(re.fullmatch(
+            r"(?:mc ready local|minio --version|curl -f(?:sS)? http://(?:127\.0\.0\.1|localhost):9000/minio/health/(?:live|ready))",
+            joined,
+        ))
+    elif kind == "kafka":
+        supported = bool(re.fullmatch(
+            r"(?:rpk cluster health|(?:/opt/kafka/bin/|/opt/bitnami/kafka/bin/)?kafka-broker-api-versions(?:\.sh)? --bootstrap-server (?:127\.0\.0\.1|localhost):9092|true)",
+            joined,
+        ))
     else:
         supported = False
     if not supported:
@@ -960,12 +989,22 @@ def service_image_layers(plan, context, base, log):
             "clickhouse": ("/entrypoint.sh", ""),
             "rabbitmq": ("rabbitmq-server",),
             "memcached": ("memcached",),
+            "minio": ("minio", "server"),
+            "kafka": ("/etc/kafka/docker/run", "redpanda", "start", ""),
         }[kind]
         valid_entry = entry[0] in (
-            "docker-entrypoint.sh", "/usr/local/bin/docker-entrypoint.sh", "/entrypoint.sh"
+            "docker-entrypoint.sh", "/usr/local/bin/docker-entrypoint.sh", "/entrypoint.sh",
+            "/usr/bin/docker-entrypoint.sh", "/__cacert_entrypoint.sh", "/etc/kafka/docker/run",
+            "/opt/bitnami/scripts/kafka/entrypoint.sh",
         ) if entry else False
-        valid_cmd = (len(cmd) == 1 and cmd[0] in expected) or (kind == "clickhouse" and not cmd)
-        if not valid_entry or not valid_cmd or cfg.get("User", "") not in ("", "0", "root"):
+        valid_cmd = (
+            (len(cmd) == 1 and cmd[0] in expected)
+            or (kind == "clickhouse" and not cmd)
+            or (kind == "minio" and (not cmd or cmd[0] in ("minio", "server")))
+            or (kind == "kafka" and (not cmd or cmd[0] in expected or "kafka" in cmd[0] or "redpanda" in cmd[0]))
+        )
+        valid_user = cfg.get("User", "") in ("", "0", "root") or (kind in ("kafka", "minio") and bool(re.fullmatch(r"[\w:-]+", str(cfg.get("User", "")))))
+        if not valid_entry or not valid_cmd or not valid_user:
             raise Unsupported("unrecognized service image entrypoint, command or user: " + ref)
         volumes = list(cfg.get("Volumes") or {})
         accepted = {
@@ -976,14 +1015,19 @@ def service_image_layers(plan, context, base, log):
             "clickhouse": ("/var/lib/clickhouse",),
             "rabbitmq": ("/var/lib/rabbitmq",),
             "memcached": (),
+            "minio": ("/data",),
+            "kafka": ("/var/lib/kafka/data", "/bitnami/kafka", "/var/lib/redpanda/data", "/tmp/kraft-combined-logs", "/mnt/shared/config"),
         }
-        if kind != "memcached" and (not volumes or not all(v in accepted[kind] or (kind == "clickhouse" and v == "/var/log/clickhouse-server") for v in volumes)):
+        if kind not in ("memcached", "minio", "kafka") and (not volumes or not all(v in accepted[kind] or (kind == "clickhouse" and v == "/var/log/clickhouse-server") for v in volumes)):
             raise Unsupported("unrecognized service image data volume: " + ref)
-        if cfg.get("WorkingDir", "") not in ("", "/", volumes[0]):
+        if kind in ("minio", "kafka") and volumes and not all(v in accepted[kind] for v in volumes):
+            raise Unsupported("unrecognized service image data volume: " + ref)
+        primary_vol = volumes[0] if volumes else ("/data" if kind == "minio" else ("/var/lib/kafka/data" if kind == "kafka" else "/tmp"))
+        if cfg.get("WorkingDir", "") not in ("", "/", primary_vol):
             raise Unsupported("unrecognized service image working directory: " + ref)
         root = prefix(ref)
         config = {"guest_env": cfg.get("Env", []), "guest_command": entry + cmd,
-                  "guest_cwd": cfg.get("WorkingDir") or "/", "guest_volume": volumes[0]}
+                  "guest_cwd": cfg.get("WorkingDir") or "/", "guest_volume": primary_vol}
         data = []
         for name, value in config.items():
             if isinstance(value, list):
@@ -1039,12 +1083,14 @@ service_start() {
       clickhouse) identity=clickhouse; sockets=/var/run/clickhouse-server ;;
       rabbitmq) identity=rabbitmq; sockets= ;;
       memcached) identity=memcache; sockets= ;;
+      minio) identity=$(awk -F: '$1=="minio"||$1=="root" {print $1; exit}' "$root/etc/passwd"); sockets= ;;
+      kafka) identity=$(awk -F: '$1=="appuser"||$1=="kafka"||$1=="redpanda"||$1=="root" {print $1; exit}' "$root/etc/passwd"); sockets= ;;
     esac
     # Fail on overlap instead of accepting a probe answered by another service.
     if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then echo "service port $port in use"; return 1; fi
     uid=$(awk -F: -v u="$identity" '$1==u {print $3}' "$root/etc/passwd")
     gid=$(awk -F: -v u="$identity" '$1==u {print $4}' "$root/etc/passwd")
-    [[ $uid =~ ^[1-9][0-9]*$ && $gid =~ ^[0-9]+$ ]] || return 1
+    [[ $uid =~ ^[0-9]+$ && $gid =~ ^[0-9]+$ ]] || return 1
     mkdir -p "$state"/{data,run,tmp}
     chmod 1777 "$state/tmp"
     chown -R "$uid:$gid" "$state"
@@ -1092,6 +1138,46 @@ def service_startup(job, *, workspace=False):
                 *(k + "=" + v for k, v in service["env"].items()), *health["command"]]
         result.append("service_start " + shlex.join(args))
     return result
+
+
+def render_compose_sidecars(plan, pins=None):
+    """Render an optional Harbor-compatible docker-compose.yaml (shared egress netns, no explicit networks:)."""
+    import yaml as _yaml
+
+    pins = pins or {}
+    services_doc = {}
+    for job in plan or ():
+        for svc in job.get("services") or ():
+            name = svc["name"]
+            if name in services_doc:
+                continue
+            ref = pins.get(svc["image"], svc["image"])
+            entry = {"image": ref}
+            if svc.get("env"):
+                entry["environment"] = dict(svc["env"])
+            if svc.get("kind") == "minio":
+                entry["command"] = ["server", "/data"]
+            health = svc.get("health") or {}
+            if health.get("command"):
+                entry["healthcheck"] = {
+                    "test": ["CMD", *health["command"]],
+                    "interval": f"{health.get('interval', 5)}s",
+                    "timeout": f"{health.get('timeout', 10)}s",
+                    "retries": int(health.get("retries", 15)),
+                }
+            services_doc[name] = entry
+    if not services_doc:
+        return None
+    compose = {
+        "services": {
+            "main": {
+                "build": {"context": "."},
+                "depends_on": {name: {"condition": "service_healthy"} for name in services_doc},
+            },
+            **services_doc,
+        }
+    }
+    return _yaml.safe_dump(compose, sort_keys=False)
 
 
 # --- [harbor_model_build] ---

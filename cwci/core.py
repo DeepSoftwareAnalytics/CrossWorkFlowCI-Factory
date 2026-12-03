@@ -48,13 +48,16 @@ def load_workflow(source):
     return yaml.load(source, Loader=yaml.BaseLoader)
 
 
+from cwci.config import FILTERS, MINING_CONFIG
+
 # --- [commit_range] ---
-MAX_FILES = 25
-MERGE_FILE_LIMIT = 8
-MIN_TOTAL_CHANGES = 3
-MAX_TOTAL_CHANGES = 1200
-MAX_COMMITS_DEFAULT = 4
-MAX_COMMITS_STREAK = 6
+_DIFF_LIMITS = (MINING_CONFIG.get("mining") or {}).get("diff_limits") or {}
+MAX_FILES = int(_DIFF_LIMITS.get("max_files", 30))
+MERGE_FILE_LIMIT = int(_DIFF_LIMITS.get("max_merge_files", 8))
+MIN_TOTAL_CHANGES = int(_DIFF_LIMITS.get("min_changes", 3))
+MAX_TOTAL_CHANGES = int(_DIFF_LIMITS.get("max_changes", 1500))
+MAX_COMMITS_DEFAULT = int(_DIFF_LIMITS.get("max_commits", 4))
+MAX_COMMITS_STREAK = int(_DIFF_LIMITS.get("max_commits_streak", 8))
 POLICY = f"linear-{MAX_FILES}-merge-{MERGE_FILE_LIMIT}-commits-{MAX_COMMITS_DEFAULT}-changes-{MAX_TOTAL_CHANGES}"
 OLD_RANGE_REASON = "unrelated or oversized diff"
 
@@ -186,6 +189,109 @@ def patch_line_ceiling(changed, files=None):
         visible = sum(line.startswith(("+", "-")) for line in (entry.get("patch") or "").splitlines())
         total += max(0, entry["additions"] + entry["deletions"] - visible)
     return total
+
+
+CI_BUILD_CONFIG = FILTERS["ci_build"]
+
+
+def is_substantive_path(path: str) -> bool:
+    """True for production/test source code OR CI/Docker/build/dependency configuration files."""
+    if not path or GENERATED.search(path) or EXTRA_GENERATED.search(path):
+        return False
+    return bool(CODE.search(path) or CI_BUILD_CONFIG.search(path))
+
+
+def substantive_patch_summary(text: str) -> dict[str, int]:
+    """Count effective non-comment changed lines across BOTH code files AND CI/Docker/build configs."""
+    bodies = defaultdict(list)
+    lines = text.splitlines()
+    file = None
+    remaining = 0
+    for i, line in enumerate(lines):
+        if line.startswith("diff --git "):
+            file = line.partition(" b/")[2]
+            remaining = 0
+        elif remaining == 0 and line.startswith("--- ") and i + 1 < len(lines) and lines[i + 1].startswith("+++ "):
+            old = header_path(line)
+            new = header_path(lines[i + 1])
+            if (old.startswith("a/") or old == "/dev/null") and (new.startswith("b/") or new == "/dev/null"):
+                old, new = old.removeprefix("a/"), new.removeprefix("b/")
+            file = old if new == "/dev/null" else new
+        elif line.startswith("@@ "):
+            hunk = HUNK.match(line)
+            if hunk:
+                remaining = sum(int(n) if n is not None else 1 for n in hunk.groups())
+        elif remaining and line.startswith(" "):
+            remaining -= 2
+        elif remaining and line.startswith(("+", "-")):
+            remaining -= 1
+            if file and is_substantive_path(file):
+                s = line[1:].strip()
+                if MEANING.search(s) and not s.startswith(("# ", "//", "* ", "/*", "import ", "from ")):
+                    bodies[file].append(line)
+    changed = {}
+    for f, flines in bodies.items():
+        plus = {re.sub(r"\s+", "", s[1:]) for s in flines if s.startswith("+")}
+        minus = {re.sub(r"\s+", "", s[1:]) for s in flines if s.startswith("-")}
+        if plus ^ minus:
+            changed[f] = len(plus ^ minus)
+    return changed
+
+
+def substantive_line_ceiling(changed: dict[str, int], files=None) -> int | None:
+    """Upper bound on effective lines across both code and CI/Docker/build configuration files."""
+    total = effective_lines(changed)
+    for entry in files or ():
+        path = entry["filename"]
+        if not is_substantive_path(path):
+            continue
+        if "additions" not in entry or "deletions" not in entry:
+            return None
+        visible = sum(line.startswith(("+", "-")) for line in (entry.get("patch") or "").splitlines())
+        total += max(0, entry["additions"] + entry["deletions"] - visible)
+    return total
+
+
+GATE_ONLY_JOB_RE = re.compile(
+    r"(?:ci[-_ ]?ok|ci[-_ ]?pass|required|summary|gate|aggregate|all[-_ ]?pass|alls[-_ ]?green|check[-_ ]?status|completed)",
+    re.IGNORECASE,
+)
+GATE_ONLY_STEP_RE = re.compile(
+    r"(?:check|fail if|exit|status|required|report|gate|summary|verify\s+all)",
+    re.IGNORECASE,
+)
+
+
+def classify_runner_labels(
+    labels: list[str] | tuple[str, ...] | None,
+    self_hosted_patterns: list[str] | None = None,
+    allowed_ubuntu: re.Pattern[str] | None = None,
+) -> str:
+    """Classify GitHub Actions job runner labels into hosted_ubuntu / macos / windows / self_hosted."""
+    if not labels:
+        return "unknown"
+    pats = FILTERS["self_hosted"] if self_hosted_patterns is None else [p.lower() for p in self_hosted_patterns]
+    ubuntu_re = FILTERS["allowed_ubuntu"] if allowed_ubuntu is None else allowed_ubuntu
+    lower = [str(l).lower().strip() for l in labels if str(l).strip()]
+    if not lower:
+        return "unknown"
+    if any(any(p in lbl for p in pats) for lbl in lower):
+        return "self_hosted_or_custom"
+    if any(ubuntu_re.match(lbl) for lbl in lower):
+        return "hosted_ubuntu"
+    if any(lbl.startswith("macos") for lbl in lower):
+        return "hosted_macos"
+    if any(lbl.startswith("windows") for lbl in lower):
+        return "hosted_windows"
+    return "custom:" + ",".join(lower[:2])
+
+
+def is_gate_only_job(job_name: str, failed_steps: list[str] | tuple[str, ...] | None) -> bool:
+    """True for aggregator/summary gate jobs that only fail because an upstream job failed."""
+    if not GATE_ONLY_JOB_RE.search(job_name or ""):
+        return False
+    steps = [s for s in (failed_steps or ()) if s]
+    return not steps or all(GATE_ONLY_STEP_RE.search(s) for s in steps)
 
 
 # --- [job_matching] ---

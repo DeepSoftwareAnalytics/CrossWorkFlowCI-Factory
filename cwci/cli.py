@@ -200,6 +200,26 @@ def cmd_build_task_images(args: argparse.Namespace) -> None:
             subprocess.run(["docker", "build", "--progress=plain", "-t", tag, str(ctx_dir)], check=True)
 
 
+def cmd_lint_tasks(args: argparse.Namespace) -> None:
+    from cwci import linter
+
+    report = linter.lint_tasks(args.path, strict=args.strict)
+    if args.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        for slug, item in report["results"].items():
+            errs, warns = item["errors"], item["warnings"]
+            status = "FAIL" if (errs or (args.strict and warns)) else ("WARN" if warns else "PASS")
+            print(f"[{status}] {slug}: {len(errs)} error(s), {len(warns)} warning(s)")
+            for e in errs:
+                print(f"  ERROR: {e}")
+            for w in warns:
+                print(f"  WARN:  {w}")
+        print(f"Summary: {report['tasks']} task(s) checked, {report['failed']} failed.")
+    if not report["ok"]:
+        raise SystemExit(1)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="cwci", description="CrossWorkFlowCI-Factory unified CLI")
     sub = p.add_subparsers(dest="command", required=True)
@@ -230,7 +250,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_df.add_argument("--follow", action="store_true")
     s_df.set_defaults(func=cmd_difficulty)
 
-    s_sem = sub.add_parser("semantic", help="Run agy + Carbon citation-verified causal reviewer")
+    s_sem = sub.add_parser("semantic", help="Run agy + Neon citation-verified causal reviewer")
     s_sem.add_argument("--follow", action="store_true")
     s_sem.add_argument("--workers", type=int, default=int(os.environ.get("HARDCI_SEMANTIC_WORKERS", "6")))
     s_sem.set_defaults(func=cmd_semantic)
@@ -272,6 +292,12 @@ def build_parser() -> argparse.ArgumentParser:
     s_bti.add_argument("slugs", nargs="*")
     s_bti.add_argument("--tasks-dir", type=Path, default=Path("harbor_tasks"))
     s_bti.set_defaults(func=cmd_build_task_images)
+
+    s_lt = sub.add_parser("lint-tasks", help="Run static compliance, zero-spoiler, and secret-hygiene lint on Harbor tasks")
+    s_lt.add_argument("path", type=Path, nargs="?", default=Path("harbor_tasks"))
+    s_lt.add_argument("--strict", action="store_true", help="Treat warnings as errors")
+    s_lt.add_argument("--json", action="store_true", help="Output JSON report")
+    s_lt.set_defaults(func=cmd_lint_tasks)
 
     return p
 

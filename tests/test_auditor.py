@@ -296,6 +296,61 @@ class SourceScopeTest(unittest.TestCase):
                 queue.run_review_queue(False)
             scope.assert_called_once()
 
+    def test_multi_file_and_cross_layer_ci_bench_threshold(self):
+        with TemporaryDirectory() as tmp, patch.object(queue, "ROOT", Path(tmp)):
+            root = Path(tmp)
+            store = root / "harbor-intake"
+            store.mkdir()
+            (store / "policy.json").write_text(json.dumps({
+                "existing_pairs": [],
+                "minimum_developer_effective_lines": 25,
+                "minimum_changed_files": 2,
+                "require_path_a_pr": False,
+                "exclude_tier2_backport": True,
+            }))
+
+            def put(idx, changed, diff_files_list):
+                pdir = root / "harvest" / "pairs" / "org__repo" / f"p{idx}"
+                pdir.mkdir(parents=True)
+                diff_path = pdir / "comparison-excerpts.diff"
+                diff_path.write_text("".join(f"diff --git a/{f} b/{f}\n@@ -1 +1 @@\n-old\n+new\n" for f in diff_files_list))
+                (pdir / "candidate.json").write_text(json.dumps({
+                    "repository": "org/repo",
+                    "wrong": f"{idx:040x}",
+                    "right": f"{idx + 100:040x}",
+                    "changed": changed,
+                    "patch": str(diff_path),
+                    "developer_effective_line_ceiling": 35,
+                    "workflows": [{"workflow": ".github/workflows/ci.yml", "right_attempt": 1}],
+                }))
+
+            # 1) 0 substantive files (.gitignore + README.md) -> excluded
+            put(1, {}, [".gitignore", "README.md"])
+            # 2) 1 code file + README.md -> still single-file -> excluded
+            put(2, {"src/app.py": 30}, ["src/app.py", "README.md"])
+            # 3) 1 code file + pyproject.toml (cross-layer >1 file) -> admitted & cross_layer_edit=True
+            put(3, {"src/app.py": 30}, ["src/app.py", "pyproject.toml"])
+            # 4) 2 code files -> admitted
+            put(4, {"src/a.py": 15, "src/b.py": 20}, ["src/a.py", "src/b.py"])
+
+            res = queue.collect(publish=False)
+            self.assertEqual(res["excluded_few_files"], 2)
+            self.assertEqual(res["new_pairs"], 2)
+            by_right = {row["right"]: row for row in res["pending_causal_review"]}
+            self.assertTrue(by_right[f"{103:040x}"]["cross_layer_edit"])
+            self.assertEqual(by_right[f"{103:040x}"]["changed_files_count"], 2)
+
+            # Verify max_accepted_per_repo diversity cap stops admitting extra pairs from saturated repos
+            acc_dir = store / "campaign-100" / "accepted" / "org__repo"
+            acc_dir.mkdir(parents=True)
+            (acc_dir / f"{900:040x}.json").write_text("{}")
+            (acc_dir / f"{901:040x}.json").write_text("{}")
+            pol = json.loads((store / "policy.json").read_text())
+            pol["max_accepted_per_repo"] = 2
+            (store / "policy.json").write_text(json.dumps(pol))
+            capped = queue.collect(publish=False)
+            self.assertEqual(capped["new_pairs"], 0)
+            self.assertEqual(capped["excluded_repo_cap"], 4)
 
 
 if __name__ == "__main__":
