@@ -1058,7 +1058,7 @@ def inspect_pair(repo, w, bad, good, fetch=api, meta=None):
     else:
         prior_pairs = read(ROOT / "collection-policy-history.json", {}).get("prior_pairs", [])
         minimum = line_minimum(repo, a, b, prior_pairs)
-    if ceiling is not None and ceiling < minimum:
+    if minimum > 0 and ceiling is not None and ceiling < minimum:
         return skip(f"fewer than {minimum} effective lines")
     workflow_changed = any(line.startswith("diff --git ") and line.partition(" b/")[2] == w["path"]
                            for line in patch.splitlines())

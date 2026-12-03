@@ -777,7 +777,8 @@ def collect(*, publish=True):
     policy = json.loads((store / "policy.json").read_bytes())
     strict_path_a = bool(policy.get("require_path_a_pr", False))
     exclude_tier2 = bool(policy.get("exclude_tier2_backport", os.environ.get("HARDCI_DISABLE_TIER2", "0") == "1"))
-    min_files = int(policy.get("minimum_changed_files", 1))
+    min_files = int(policy.get("minimum_changed_files", 0) or 0)
+    min_eff_lines = int(policy.get("minimum_developer_effective_lines", 0) or 0)
     min_priority_score = float(policy.get("minimum_priority_score", 0) or 0)
     max_per_repo = int(policy.get("max_accepted_per_repo", 0) or 0)
     include_cats = set(policy.get("include_categories") or ())
@@ -829,7 +830,7 @@ def collect(*, publish=True):
             if not is_path_a_candidate(task, strict=strict_path_a):
                 excluded_non_path_a += 1
                 continue
-            if (min_files >= 2 or has_file_metadata) and len(substantive_files) < min_files:
+            if min_files > 0 and (min_files >= 2 or has_file_metadata) and len(substantive_files) < min_files:
                 excluded_few_files += 1
                 continue
         ceiling = task.get("developer_effective_line_ceiling")
@@ -839,7 +840,7 @@ def collect(*, publish=True):
             if cached.is_file():
                 files = json.loads(cached.read_bytes())["files"]
                 ceiling = substantive_line_ceiling(task["changed"], files)
-        if repair_id not in accepted_keys and ceiling is not None and ceiling < policy["minimum_developer_effective_lines"]:
+        if min_eff_lines > 0 and repair_id not in accepted_keys and ceiling is not None and ceiling < min_eff_lines:
             excluded[key] = ceiling
             continue
         cats = detect_hard_categories(task)
@@ -1268,7 +1269,7 @@ def decide_static_difficulty(row, packet, minimum):
             raise ValueError("candidate identity mismatch")
         patch = Path(t["patch"])
         diff = patch.read_text(errors="replace")
-        if effective_lines(substantive_patch_summary(diff)) < minimum:
+        if minimum > 0 and effective_lines(substantive_patch_summary(diff)) < minimum:
             continue  # A short excerpt is insufficient to decide the full patch size.
         if SKIP.search(diff) or assess(t).get("level") == "suppression_review_required":
             continue
@@ -1455,7 +1456,7 @@ def semantic_packet_evidence(row, minimum):
             reader = Sources(row["repository"], directory(row,"builds")/"source.git",
                                      STORE/"semantic-source-cache"/row["repository"].replace("/", "__"))
             visible = effective_lines(substantive_patch_summary(diff))
-            if visible < minimum:
+            if minimum > 0 and visible < minimum:
                 diff = reader.complete_diff(row["wrong"], row["right"], directory(row, "review-packets"))
                 visible = effective_lines(substantive_patch_summary(diff))
                 if visible < minimum:
@@ -1530,7 +1531,7 @@ def process_semantic_review(row, folder, fingerprint):
         return
     reader = files.pop("_reader", None) if files else None
     changed_paths = files.pop("_changed_paths", []) if files else []
-    if packet["visible_effective_lines"] < minimum:
+    if minimum > 0 and packet["visible_effective_lines"] < minimum:
         save(path,dict(signature=fingerprint,state="below_developer_minimum",updated=time.time()))
         return
     packet_digest = hashlib.sha256(json.dumps(packet, sort_keys=True).encode()).hexdigest()
