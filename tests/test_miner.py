@@ -121,6 +121,31 @@ jobs:
         self.assertIn("torvalds/linux", harvest.EXCLUDE_REPOS)
         self.assertEqual(harvest.workflows("torvalds/linux"), [])
 
+    def test_scan_target_unrunnable_reason_rejects_gpu_container_early(self):
+        wf_gpu = {
+            "on": "pull_request",
+            "jobs": {
+                "python_native_tests": {
+                    "name": "Python Native Tests",
+                    "runs-on": "ubuntu-latest",
+                    "container": {"image": "pytorch/pytorch:2.4-cuda12.1"},
+                    "steps": [{"run": "pytest"}],
+                }
+            },
+        }
+        reason = harvest._scan_target_unrunnable_reason(wf_gpu, ["Python Native Tests"])
+        self.assertIsNotNone(reason)
+        self.assertIn("custom or GPU container", reason)
+
+        wf_ok = {
+            "on": "pull_request",
+            "jobs": {
+                "linux_test": {"name": "Linux Test", "runs-on": "ubuntu-latest", "steps": [{"run": "pytest"}]},
+                "win_test": {"name": "Win Test", "runs-on": "windows-latest", "steps": [{"run": "pytest"}]},
+            },
+        }
+        self.assertIsNone(harvest._scan_target_unrunnable_reason(wf_ok, ["Linux Test"]))
+
 
 if __name__ == "__main__":
     import unittest

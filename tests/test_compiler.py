@@ -532,6 +532,59 @@ class ImageQueueTest(unittest.TestCase):
             (root/"right"/path).write_bytes(original + b"# new version\n")
             self.assertIn(path, required())
 
+    def test_multi_os_target_retains_linux_and_rejects_gpu_only_or_windows_only(self):
+        from cwci.compiler import target_unrunnable_reason
+        mixed = {
+            "on": "pull_request",
+            "jobs": {
+                "interpreter": {"runs-on": "ubuntu-latest", "steps": [{"run": "pytest"}]},
+                "windows": {"runs-on": "windows-2025", "steps": [{"run": "pytest"}]},
+            },
+        }
+        self.assertIsNone(target_unrunnable_reason(mixed, {"interpreter", "windows"}))
+        win_only = {
+            "on": "pull_request",
+            "jobs": {
+                "windows": {"runs-on": "windows-2025", "steps": [{"run": "pytest"}]},
+            },
+        }
+        self.assertIn("windows-2025", target_unrunnable_reason(win_only, {"windows"}))
+        gpu_only = {
+            "on": "pull_request",
+            "jobs": {
+                "cuda": {"runs-on": "ubuntu-latest", "container": "nvidia/cuda:12.4", "steps": [{"run": "pytest"}]},
+            },
+        }
+        self.assertIn("custom or GPU container", target_unrunnable_reason(gpu_only, {"cuda"}))
+
+    def test_cache_apt_pkgs_refresh_and_modern_download_caches(self):
+        apt_wf = {
+            "on": "pull_request",
+            "jobs": {
+                "tests": {
+                    "runs-on": "ubuntu-latest",
+                    "steps": [
+                        {"uses": "actions/checkout@v4"},
+                        {"name": "Install ghostscript", "uses": "awalsh128/cache-apt-pkgs-action@master",
+                         "with": {"packages": "ghostscript", "version": "1.0", "refresh": True}},
+                        {"uses": "shivammathur/setup-php@v2", "with": {"php-version": "8.4", "coverage": "none"}},
+                        {"run": "composer test"},
+                    ],
+                }
+            },
+        }
+        plan = plan_workflow(".github/workflows/snapshots.yml", yaml.safe_dump(apt_wf), pins={"php-8.4": "8.4.1"})
+        self.assertIn("ghostscript", plan[0]["system_packages"])
+
+        uv_wf, uv_job = as_workflow([
+            {"uses": "actions/checkout@v4"},
+            {"uses": "actions/cache@v4", "with": {"path": "~/.cache/uv\n", "key": "uv-k", "save-always": True}},
+            {"uses": "mozilla-actions/sccache-action@v0.0.6"},
+            {"run": "cd sub && uv sync --locked && uv run pytest"},
+        ])
+        self.assertTrue(download_cache(uv_wf, uv_job, 1))
+        self.assertTrue(download_cache(uv_wf, uv_job, 2))
+
 
 
 if __name__ == "__main__":

@@ -841,7 +841,7 @@ def build(row):
             or previous.get("state")=="build_failed" and previous.get("attempt",0)>=3):
         return
     package.mkdir(exist_ok=True)
-    common = dict(pair=key, fingerprint=fingerprint, trees=src["trees"],recipe="workflow-plan")
+    common = dict(pair=key, fingerprint=fingerprint, compiler=IMAGE_COMPILER_VERSION, trees=src["trees"], recipe="workflow-plan")
     for side in ("wrong", "right"):
         for tpath in src["workflows"]:
             tf = dest / side / tpath
@@ -1018,16 +1018,18 @@ def run_image_queue(follow):
                     continue
                 package = dest/"workflow-build"
                 status = read(package/"status.json") if (package/"status.json").exists() else {}
-                if status.get("state") == "filtered_out" and seen.get(key):
+                if status.get("state") == "filtered_out" and status.get("compiler") == IMAGE_COMPILER_VERSION and seen.get(key):
                     continue
                 inputs = [Path(p) for p in set(row["workflows"].values())]
                 inputs += [source,dest/"workflow-scope.json",package/"model-conversion.json"]
                 stamp = (policy,tuple((str(p),p.stat().st_mtime_ns) for p in sorted(inputs) if p.is_file()))
+                compiler_upgraded = status.get("state") in ("build_failed", "unsupported", "filtered_out") and status.get("compiler") != IMAGE_COMPILER_VERSION
                 retry_due = (
-                    status.get("state") == "build_failed"
-                    and (
-                        (status.get("attempt", 0) < 3 and time.time() >= status.get("retry_after", 0))
-                        or status.get("compiler") != IMAGE_COMPILER_VERSION
+                    compiler_upgraded
+                    or (
+                        status.get("state") == "build_failed"
+                        and status.get("attempt", 0) < 3
+                        and time.time() >= status.get("retry_after", 0)
                     )
                 )
                 if seen.get(key)==stamp and not retry_due:

@@ -652,6 +652,35 @@ def is_unrunnable_dind_or_gui_log(log_text, job_name="", step_names=()):
     return bool(DIND_OR_HEAVY_GUI_RE.search(combined))
 
 
+def fetch_workflow_yaml_cached(repo, snapshot_sha, wf_path):
+    """Fetch and parse a historical workflow YAML at snapshot_sha using the shared disk cache."""
+    if not (repo and snapshot_sha and wf_path):
+        return None
+    key = repo + snapshot_sha + wf_path
+    try:
+        payload = cached(key, lambda: fetch(f"repos/{repo}/contents/{wf_path}?ref={snapshot_sha}"))
+    except RuntimeError as exc:
+        if "HTTP 404" in str(exc) or "HTTP 410" in str(exc):
+            return None
+        raise
+    try:
+        raw = base64.b64decode(payload["content"])
+        return load_workflow(raw)
+    except Exception:
+        return None
+
+
+def _scan_target_unrunnable_reason(wf_def, failed_job_names):
+    """Run compiler's target_unrunnable_reason early at scan time to avoid wasting audit/build cycles."""
+    if not isinstance(wf_def, dict) or not isinstance(wf_def.get("jobs"), dict):
+        return None
+    from . import compiler as _compiler
+    prot_ids = _compiler.fault_job_ids(wf_def, list(failed_job_names))
+    if not prot_ids:
+        return None
+    return _compiler.target_unrunnable_reason(wf_def, prot_ids)
+
+
 def cached_workflow_services(repo, snapshot_sha, wf_path):
     """Inspect cached workflow YAML for declared `services:` images without issuing extra API requests."""
     if not (repo and snapshot_sha and wf_path):
@@ -1164,6 +1193,16 @@ def inspect_pair(repo, w, bad, good, fetch=api, meta=None):
         )
         if min_score_keep > 0 and signals["complexity_score"] < min_score_keep:
             return skip(f"complexity score {signals['complexity_score']} below threshold {min_score_keep}")
+        # Early scan-time unrunnable check (GPU/custom container, non-Linux-only, DinD, live URL, dep auto-upgrade).
+        # Runs only on pairs that passed all diff/log/score gates and uses the shared workflow cache.
+        try:
+            wf_def = fetch_workflow_yaml_cached(repo, a, w["path"])
+        except Exception:
+            wf_def = None
+        if wf_def:
+            unrunnable = _scan_target_unrunnable_reason(wf_def, [m["name"] for m in matches if m.get("name")])
+            if unrunnable:
+                return skip(f"unrunnable target workflow at scan time: {unrunnable}")
         dest.mkdir(parents=True, exist_ok=True)
         target_id = job["wrong_job"]
         def log_fetch(endpoint, raw=False):

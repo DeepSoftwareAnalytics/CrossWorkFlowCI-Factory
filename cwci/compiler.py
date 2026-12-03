@@ -78,10 +78,28 @@ def slack_report(wf, job, step):
 
 DOWNLOAD_CACHE = {
     "~/.m2/repository": r"(?:mvn|\./mvnw)\s+",
-    "~/.npm": r"npm ci(?:\s|$)",
-    "~/.cache/pip": r"(?:python(?:3)? -m pip|pip3?) install\s+",
-    "~/go/pkg/mod": r"go (?:mod download|build|test|vet)\b",
-    "~/.cache/go-build": r"go (?:build|test|vet)\b",
+    "~/.npm": r"npm (?:ci|install)\b",
+    "~/.cache/pip": r"(?:python(?:3)? -m pip|pip3?|uv pip) install\s+",
+    "~/.cache/uv": r"\buv (?:sync|pip|run|venv)\b",
+    ".uv-cache": r"\buv (?:sync|pip|run|venv)\b",
+    "~/.cache/pnpm": r"\bpnpm (?:install|i|test|build)\b",
+    "~/.local/share/pnpm": r"\bpnpm (?:install|i|test|build)\b",
+    "~/.cache/yarn": r"\byarn(?:\s|$)",
+    "~/.composer/cache": r"\bcomposer (?:install|update)\b",
+    "~/.cache/composer": r"\bcomposer (?:install|update)\b",
+    "~/.cargo": r"\bcargo (?:build|test|check|clippy|nextest)\b",
+    "~/.cargo/registry": r"\bcargo (?:build|test|check|clippy|nextest)\b",
+    "~/.cargo/git": r"\bcargo (?:build|test|check|clippy|nextest)\b",
+    "~/.gradle/caches": r"(?:gradle|\./gradlew)\s+",
+    "~/.cache/pre-commit": r"\bpre-commit\b",
+    "~/go/pkg/mod": r"\bgo (?:mod download|build|test|vet)\b",
+    "~/.cache/go-build": r"\bgo (?:build|test|vet)\b",
+}
+
+HARMLESS_BUILD_CACHE_ACTIONS = {
+    "Swatinem/rust-cache",
+    "mozilla-actions/sccache-action",
+    "hendrikmuhs/ccache-action",
 }
 
 
@@ -90,13 +108,15 @@ def download_cache(wf, job, index):
     step = job["steps"][index]
     opts = step.get("with", {})
     action_name = step.get("uses", "").partition("@")[0]
-    if action_name == "Swatinem/rust-cache":
+    if action_name in HARMLESS_BUILD_CACHE_ACTIONS:
         sid = step.get("id")
         if sid and re.search(r"\bsteps\s*(?:\[|\*|\)|\.\s*(?:" + re.escape(sid) + r"\b|\*))", str(wf), re.I):
             return False
         return set(step) <= {"name", "uses", "id", "with", "if", "continue-on-error"}
     if (action_name not in {"actions/cache","actions/cache/restore","actions/cache/save"}
-            or set(step) - {"name","uses","id","with"} or set(opts) - {"path","key","restore-keys"}
+            or set(step) - {"name","uses","id","with","if","continue-on-error"}
+            or set(opts) - {"path","key","restore-keys","lookup-only","enableCrossOsArchive","save-always","fail-on-cache-miss"}
+            or str(opts.get("fail-on-cache-miss", "false")).lower() == "true"
             or not opts.get("key")):
         return False
     sid = step.get("id")
@@ -105,20 +125,20 @@ def download_cache(wf, job, index):
         if re.search(r"\bsteps\s*(?:\[|\*|\)|\.\s*(?:"+re.escape(sid)+r"\b|\*))",
                      str(wf),re.I):
             return False
-    paths = [p.strip() for p in opts.get("path","").splitlines() if p.strip()]
+    paths = [p.strip().rstrip("/") for p in opts.get("path","").splitlines() if p.strip()]
     remaining = job["steps"][:index] if step["uses"].startswith("actions/cache/save@") else job["steps"][index+1:]
     def populated(p):
         if p in DOWNLOAD_CACHE:
             return any(not s.get("if") and not s.get("continue-on-error")
-                       and re.match(DOWNLOAD_CACHE[p], s.get("run", "").strip()) for s in remaining)
+                       and re.search(DOWNLOAD_CACHE[p], s.get("run", "")) for s in remaining)
         if p.startswith("~/.cache/huggingface"):
             return any(not s.get("if") and not s.get("continue-on-error")
-                       and re.search(r"\b(?:pytest|python(?:3)? -m (?:pytest|unittest)|make[ \t]+test(?:-[\w-]+)?)\b", s.get("run", "")) for s in remaining)
+                       and re.search(r"\b(?:pytest|python(?:3)? -m (?:pytest|unittest)|uv run\b[^\n]*pytest|make[ \t]+test(?:-[\w-]+)?)\b", s.get("run", "")) for s in remaining)
         if p == ".venv" or p.endswith("/.venv"):
             unconditional = "\n".join(s.get("run", "") for s in remaining
                                       if not s.get("if") and not s.get("continue-on-error"))
-            return bool(re.search(r"\b(?:venv|virtualenv)\s+\.venv\b", unconditional)
-                        and re.search(r"\bpip3?\s+install\s+-r\b", unconditional))
+            return bool(re.search(r"\b(?:(?:venv|virtualenv)\s+\.venv|uv\s+(?:venv|sync))\b", unconditional)
+                        and re.search(r"\b(?:pip3?\s+install|uv\s+(?:pip\s+install|sync))\b", unconditional))
         return False
     return bool(paths) and all(populated(p) for p in paths)
 
@@ -432,7 +452,7 @@ def plan_plain_job(wf, path, job_id, job, read_file, *, tool_pins=None, adapters
                     steps.append(dict(kind="tool", name=name, tool=tool, version=options["version"],uses=step["uses"]))
                 continue
             if (action == "awalsh128/cache-apt-pkgs-action" and "id" not in step
-                    and set(step.get("with", {})) <= {"packages", "version", "execute_install_scripts"}):
+                    and set(step.get("with", {})) <= {"packages", "version", "execute_install_scripts", "refresh", "debug", "cache_tag"}):
                 apt_pkgs = [p for p in re.split(r"[\s,]+", resolve(step.get("with", {}).get("packages", ""), values, step_static_env)) if p]
                 if not apt_pkgs or any(not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.+:-]*", p) for p in apt_pkgs):
                     raise Unsupported(f"{path}/{job_id}/{name}: invalid cache-apt-pkgs packages")
@@ -1039,49 +1059,80 @@ def _sibling_regression_score(path, wf_obj, jobs_inv, changed):
     return (score, -retained_jobs, path)
 
 
+def _job_unrunnable_reason(wf, name, job):
+    """Return (reason, is_non_linux_only) for a single workflow job definition."""
+    if not isinstance(job, dict):
+        return (None, False)
+    if "container" in job:
+        return (f"target failing job {name!r} requires a custom or GPU container", False)
+    runs_on = str(job.get("runs-on", ""))
+    if "${{" not in runs_on and runs_on and not re.fullmatch(r"ubuntu-(?:latest|\d{2}\.\d{2})", runs_on):
+        is_os = bool(re.fullmatch(r"(?:windows|macos)-(?:latest|[\w.\-]+)", runs_on, re.I))
+        return (f"target failing job {name!r} requires non-Linux or specialized runner {runs_on!r}", is_os)
+    try:
+        variants = expand(job.get("strategy", {}).get("matrix", {}))
+        runners = [resolve(job.get("runs-on", ""), v) for v in variants]
+        if runners and not any(re.fullmatch(r"ubuntu-(?:latest|\d{2}\.\d{2})", r) for r in runners):
+            is_os = all(re.fullmatch(r"(?:windows|macos)-(?:latest|[\w.\-]+)", r, re.I) for r in runners)
+            return (f"target failing job {name!r} has only non-Linux runners: {runners[0]!r}", is_os)
+    except Exception:
+        pass
+    job_dump = json.dumps(job)
+    has_dind_bypass = bool(FILTERS["dind_bypass"].search(job_dump))
+    services = job.get("services")
+    if isinstance(services, dict):
+        for svc_name, svc_spec in services.items():
+            svc_image = str(svc_spec.get("image", "") if isinstance(svc_spec, dict) else "")
+            if not has_dind_bypass and FILTERS["dind_or_heavy_gui"].search(f"{svc_name} {svc_image}"):
+                return (f"target failing job {name!r} requires nested Docker (DinD) or heavy GUI service {svc_image or svc_name!r}", False)
+    for step in job.get("steps", []):
+        uses = step.get("uses", "")
+        if any(uses.startswith(prefix) for prefix in ("aws-actions/", "google-github-actions/", "appleboy/ssh-action")):
+            return (f"target failing job {name!r} depends on external cloud/SSH action {uses}", False)
+        cmd = step.get("run", "")
+        if re.search(r"\bgit\s+clone\s+https?://", cmd):
+            return (f"target failing job {name!r} clones external remote repository at test time", False)
+        if not has_dind_bypass and FILTERS["dind_or_heavy_gui"].search(cmd):
+            return (f"target failing job {name!r} requires nested Docker (DinD), Android SDK, or heavy browser GUI", False)
+        if step.get("continue-on-error") != "true" and FILTERS["runtime_dep_upgrade"].search(cmd):
+            return (f"target failing job {name!r} runs live runtime dependency auto-upgrade (offline drift risk)", False)
+        if (step.get("continue-on-error") != "true" and not slack_report(wf, job, step)
+                and LIVE_EXTERNAL_FETCH_RE.search(cmd)):
+            return (f"target failing job {name!r} fetches live external URL at runtime", False)
+    return (None, False)
+
+
 def target_unrunnable_reason(wf, protected_ids):
-    """Identify target failing jobs that inherently require non-Linux OS, GPU/custom containers, or live cloud access."""
+    """Identify target failing jobs that inherently require non-Linux OS, GPU/custom containers, or live cloud access.
+
+    Multi-OS workflows that include both hosted-Ubuntu Linux failing jobs and Windows/macOS peers
+    are retained so the Linux failing jobs can still be replayed while non-Linux peers are omitted.
+    """
     jobs = wf.get("jobs", {})
     if not isinstance(jobs, dict):
         return None
-    for name in protected_ids:
+    runnable = []
+    non_linux_reasons = []
+    hard_reasons = []
+    for name in sorted(protected_ids):
         job = jobs.get(name)
         if not isinstance(job, dict):
             continue
-        if "container" in job:
-            return f"target failing job {name!r} requires a custom or GPU container"
-        runs_on = str(job.get("runs-on", ""))
-        if "${{" not in runs_on and runs_on and not re.fullmatch(r"ubuntu-(?:latest|\d{2}\.\d{2})", runs_on):
-            return f"target failing job {name!r} requires non-Linux or specialized runner {runs_on!r}"
-        try:
-            variants = expand(job.get("strategy", {}).get("matrix", {}))
-            runners = [resolve(job.get("runs-on", ""), v) for v in variants]
-            if runners and not any(re.fullmatch(r"ubuntu-(?:latest|\d{2}\.\d{2})", r) for r in runners):
-                return f"target failing job {name!r} has only non-Linux runners: {runners[0]!r}"
-        except Exception:
-            pass
-        job_dump = json.dumps(job)
-        has_dind_bypass = bool(FILTERS["dind_bypass"].search(job_dump))
-        services = job.get("services")
-        if isinstance(services, dict):
-            for svc_name, svc_spec in services.items():
-                svc_image = str(svc_spec.get("image", "") if isinstance(svc_spec, dict) else "")
-                if not has_dind_bypass and FILTERS["dind_or_heavy_gui"].search(f"{svc_name} {svc_image}"):
-                    return f"target failing job {name!r} requires nested Docker (DinD) or heavy GUI service {svc_image or svc_name!r}"
-        for step in job.get("steps", []):
-            uses = step.get("uses", "")
-            if any(uses.startswith(prefix) for prefix in ("aws-actions/", "google-github-actions/", "appleboy/ssh-action")):
-                return f"target failing job {name!r} depends on external cloud/SSH action {uses}"
-            cmd = step.get("run", "")
-            if re.search(r"\bgit\s+clone\s+https?://", cmd):
-                return f"target failing job {name!r} clones external remote repository at test time"
-            if not has_dind_bypass and FILTERS["dind_or_heavy_gui"].search(cmd):
-                return f"target failing job {name!r} requires nested Docker (DinD), Android SDK, or heavy browser GUI"
-            if step.get("continue-on-error") != "true" and FILTERS["runtime_dep_upgrade"].search(cmd):
-                return f"target failing job {name!r} runs live runtime dependency auto-upgrade (offline drift risk)"
-            if (step.get("continue-on-error") != "true" and not slack_report(wf, job, step)
-                    and LIVE_EXTERNAL_FETCH_RE.search(cmd)):
-                return f"target failing job {name!r} fetches live external URL at runtime"
+        reason, is_non_linux_only = _job_unrunnable_reason(wf, name, job)
+        if reason is None:
+            runnable.append(name)
+        elif is_non_linux_only:
+            non_linux_reasons.append(reason)
+        else:
+            hard_reasons.append(reason)
+    if runnable:
+        # Non-Linux peers (e.g. windows/macos jobs in a multi-OS workflow) are excluded on Linux;
+        # only fail if a Linux protected job itself has a hard blocker and zero runnable jobs remain.
+        return None
+    if hard_reasons:
+        return hard_reasons[0]
+    if non_linux_reasons:
+        return non_linux_reasons[0]
     return None
 
 
@@ -1225,7 +1276,7 @@ def job_inventory(wf, historical, contexts, changed, read_blob, repository=None,
                     variant_protect = bool(v_cands & set(historical))
                 except Unsupported:
                     variant_protect = True
-            omit = (not variant_protect and name not in dependents and runner and
+            omit = ((not variant_protect or protect_all_variants) and name not in dependents and runner and
                     re.fullmatch(r"(?:windows|macos)-(?:latest|[\w.\-]+)", runner))
             pypy_omit = (not variant_protect and name not in dependents and
                          any(str(v).startswith("pypy") for v in values.values()))
