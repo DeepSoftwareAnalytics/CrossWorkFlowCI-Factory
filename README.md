@@ -1,40 +1,129 @@
 # CrossWorkFlowCI-Factory
 
-从公开仓库的 GitHub Actions 历史中采集有难度的 CI 修复任务。每题由一个故障提交和一个修复提交组成，按修复提交 SHA 去重。一个目标 workflow 即可成题。验收范围是这个 workflow 中的所有 job。
+**CrossWorkFlowCI-Factory** is an automated mining, zero-invalid-task ("零错题") synthesis, and offline environment compilation framework for **high-difficulty, pure-Linux-container-reproducible GitHub Actions CI/CD repair benchmarks** built on **Harbor (`schema_version = "1.4"`)**.
 
-## 运行
+This repository includes:
+1. **End-to-End Collection & Synthesis Pipeline** (`*.py`, `scripts/`, `configs/`, `tests/`): Dual-tier acquisition combining multi-workflow Actions commit-pair mining (`Path A / B / C`) with a 6-gate PR backport & toolchain-bump constructor (`pr_backport_harvester.py`), offline multi-runtime Docker synthesis, 3-control Harbor admission (`nop=0, oracle=1, developer=1`), automatic campaign target stopping (`HARDCI_TARGET_ACCEPTED=100`), and a low-overhead DinD resource garbage collector (`harbor_resource_gc.py`).
+2. **53 QA-Verified Harbor Tasks** ([`harbor_tasks/`](harbor_tasks)): Spanning **33** distinct open-source repositories across Python, Go, TypeScript/Node.js, Rust, and PHP, each verified under `network_mode = "no-network"`.
+3. **Archived Legacy Collector** ([`old/`](old)): Previous repository snapshot preserved for reference.
 
-需要 Linux、Bash、Python 3.10 及以上和已登录的 GitHub CLI。运行账号需要能读取公开运行日志，在自己的账号下创建评测 fork、启用 Actions 并推送 workflow。评测 fork 的默认 workflow 权限应为只读。
+---
+
+## Key Properties
+
+- **Dual-Tier High-Difficulty Acquisition**:
+  - **Tier 1 (Multi-Workflow Actions Commit-Pairs)**: Strict PR/feature-branch `failure -> fix -> success` pairs (`Path A`), multi-attempt failure streaks (`Path B`), and cross-workflow seesaw regressions (`Path C`).
+  - **Tier 2 (6-Gate Zero-Invalid-Task PR Synthesis)**: Partitions merged bugfix PRs (`pr_test_gate_backport`) and toolchain/dependency upgrades (`pr_toolchain_bump`) with exact Git tree commutativity (`wrong ⊕ Δ_fix == right^{tree}`), zero leaked symbols/flags, offline dual-tree Docker probing, and multi-hop causal chain verification (`len(dependency_chain) >= 3`).
+- **Repository-Wide Multi-Workflow Compilation**: Compiles all applicable `.github/workflows/*.yml` into deterministic Linux execution plans (`workflow_scope.py`, `workflow_plan.py`) with `@sha256:` pinned runtime digests and pre-warmed offline dependency caches.
+- **3-Layer Anti-Cheat Verifiers**: Combines Protected-Zone Rollback (`protected-zone.tar` + runner-config guards), full multi-job offline CI execution (`MAX_VERIFIER_SEC = 900s`), and assertion-floor / suppression-ceiling checks (`protected-tests.z`).
+- **Mandatory 3-Control Admission Gate**: Every accepted task passes `nop == 0` (matching the normalized historical failure signature at the exact failing step), `oracle == 1`, and `developer == 1` offline.
+- **Bounded Resource Governance**: Automatic campaign stop at `HARDCI_TARGET_ACCEPTED` (default `100`) plus `harbor_resource_gc.py` for reaping orphaned trial/probe containers, runaway `git fetch` process groups, and redundant BuildKit/base image layers.
+
+---
+
+## Repository Structure
+
+```text
+CrossWorkFlowCI-Factory/
+├── README.md                        # Framework overview, quickstart & benchmark summary
+├── requirements.txt                 # Minimal Python dependencies (PyYAML, Jinja2)
+├── run.sh                           # Unified multi-worker Harbor pipeline supervisor
+├── configs/
+│   └── policy.json                  # Intake policy (Path-A strictness & >=20 effective lines)
+├── scripts/
+│   ├── start_harbor_pipeline.sh     # End-to-end collection & synthesis daemon launcher
+│   ├── start_backport_only.sh       # Dedicated Tier-2 6-gate PR backport worker launcher
+│   ├── start_image_only.sh          # Dedicated offline Docker image compiler launcher
+│   ├── start_eval_only.sh           # Dedicated 3-control Harbor evaluation worker launcher
+│   ├── start_scan_sem.sh            # Dedicated multi-hop causal semantic review launcher
+│   ├── start_resource_gc.sh         # Low-CPU/IO container & BuildKit garbage collector daemon
+│   ├── build_harbor_images.py       # Rebuilds `hardci-env:<hash>` base images from task recipes
+│   └── verify_harbor_tasks.sh       # Runs mandatory Harbor `nop=0` & `oracle=1` verification
+├── Core Pipeline Modules (*.py)
+│   ├── scan_workflow_runs.py        # GitHub Actions history scanner with core quota guard
+│   ├── index_history.py             # Path-A / Streak / Cross-workflow seesaw pair indexer
+│   ├── harvest.py                   # Log diagnostic extractor & flake/triviality filter
+│   ├── pr_backport_harvester.py     # Tier-2 6-gate PR test-backport & bump-shock constructor
+│   ├── harbor_intake.py             # Queue router & `HARDCI_TARGET_ACCEPTED` auto-stop guard
+│   ├── harbor_semantic_queue.py     # Citation-verified multi-hop causal difficulty reviewer
+│   ├── workflow_scope.py            # Multi-workflow & transitive sibling-job scope compiler
+│   ├── workflow_plan.py             # GitHub Actions matrix/step-to-offline-Linux planner
+│   ├── workflow_environment.py      # `@sha256:` pinned multi-toolchain Dockerfile synthesizer
+│   ├── harbor_image_queue.py        # Bounded Docker image builder & offline preflight runner
+│   ├── harbor_matrix_images.py      # Zero-spoiler Harbor 1.4 packager & protected-zone builder
+│   ├── harbor_admission.py          # 3-control (`nop`/`oracle`/`developer`) diagnostic gate
+│   ├── harbor_eval_queue.py         # Parallel Harbor trial scheduler & image archiver
+│   └── harbor_resource_gc.py        # Adaptive container, temp-dir & BuildKit cache GC daemon
+├── templates/harbor/                # Jinja2 zero-spoiler Harbor instruction templates
+├── tests/                           # 97 unit tests covering gates, compilers, queues & GC
+├── harbor_tasks/                    # 53 QA-verified pure-Linux offline Harbor 1.4 tasks
+├── docs/
+│   ├── MINING_CRITERIA.md           # Dual-tier acquisition & 6 anti-invalid-task gates
+│   ├── HARBOR_PACKAGING_AND_EVAL.md # Multi-workflow compiler, anti-cheat & 3-control spec
+│   └── BENCHMARK_CATALOG.md         # Full catalog of all 53 accepted Harbor tasks
+└── old/                             # Archived previous version of CrossWorkFlowCI-Factory
+```
+
+---
+
+## Quickstart
+
+### 1. Setup & Unit Tests
+
+Requires Linux, Bash, Docker, Git, Python 3.10+, authenticated `gh` CLI, and `harbor` CLI.
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install -r requirements.txt
-gh auth login
-./run.sh
+pip install -r requirements.txt
+
+# Run the full 97-test unit test suite
+python3 -m unittest discover -s tests -q
 ```
 
-启动器从 GitHub CLI 读取账号，同时运行在线扫描、本地证据检查和 Actions 验证。首次启动会从内置公开仓库开始。重启时使用同一状态目录继续工作。可通过 `HARDCI_STATE_DIR` 指定数据目录，默认是项目下的 `state/`。在终端用 Ctrl-C 停止本次启动的进程。
+### 2. Run the Automated Collection & Synthesis Pipeline
 
-## 筛选与验证
+By default, the pipeline collects continuously into `HARDCI_STATE_DIR` (default `./state`) and **automatically halts all workers** (`user-hold.json` + `campaign-100/target-reached.json`) once accepted tasks reach `HARDCI_TARGET_ACCEPTED` (default `100`):
 
-1. 筛选超过 100 stars 的公开仓库，检查最近 90 天同一 workflow 的失败与成功运行。故障提交必须是修复提交的祖先。两端净差异允许 1–30 个文件，区间包含合并提交时最多 8 个。整个补丁至少需要 3 行有效手写变更。
-2. 用失败 job 的日志提取原始报错，并匹配成功端的验证步骤。job 或步骤改名时，只有 workflow 定义能唯一对应才保留。难度审查结合补丁、原始诊断以及修复涉及的代码约束。
-3. 选取并记录上游 workflow 快照和 Git blob。标准流程使用首次选定的默认分支快照，在同一评测 fork 对两个提交运行相同的 job、步骤和矩阵，触发条件统一为评测分支的 push。
-4. 先运行故障端。只有匹配到历史报错才提交修复端。修复端必须通过对应步骤及所选 workflow 的全部 job。通过难度复核并归档证据后才计入 300 题目标。
+```bash
+# Launch the full pipeline (stops automatically at 100 accepted tasks)
+HARDCI_TARGET_ACCEPTED=100 bash scripts/start_harbor_pipeline.sh
 
-扫描上限为 6 个不同仓库，验证上限为 6 对提交。GitHub 的 runner 分配决定实际执行的 job 数。两个队列共用核心 API 预算，剩余 300 次时写入暂停标记。收到短期限流时按退避时间重试。
+# Launch the low-CPU/IO Docker & temp-directory garbage collector alongside it
+bash scripts/start_resource_gc.sh
+```
 
-## 查看进度与证据
+### 3. Rebuild Base Images & Verify Packaged Tasks in `harbor_tasks/`
 
-| 默认路径 | 内容 |
-| --- | --- |
-| `state/harvest/readonly-scan/status.json` | 扫描中的仓库、实际并发和额度 |
-| `state/status.json` | 候选、在途验证、正式验收和排除数 |
-| `state/TASKS.md`、`state/accepted.json` | 正式验收清单和两端运行链接 |
-| `state/runs/<修复 SHA>/` | 提交回执、复跑 workflow、逐端和逐 job 结果 |
-| `state/runs/<修复 SHA>/evidence/` | 历史 workflow、原始故障日志、开发者差异和校验摘要 |
+Each task in [`harbor_tasks/`](harbor_tasks) ships its complete Harbor 1.4 definition plus `environment/base_recipe/` (`Dockerfile`, `warm-wrong.sh`, `dependency-preflight.sh`) so frozen `hardci-env:<hash>` base images can be reconstructed on any Docker host:
 
-需要人工判断难度时，可在 `state/difficulty-reviews.json` 中以完整修复 SHA 为键，记录 `wrong`、`decision`（`reviewed` 或 `excluded`）、`category` 和 `reason`。调度器会重新读取复核结果。
+```bash
+# Rebuild base image(s) from upstream repair commit + reverse reference patch
+python3 scripts/build_harbor_images.py <task-slug>
 
-到达额度预留线后，可查看 `state/harvest/readonly-scan/pause.json`。确认同一账号的额度恢复后，移除此标记并重新启动。需要将验收变化发到现有 tmux 会话时，可另外运行 `python watch_accepted.py <会话名>`。
+# Verify nop == 0.0 and oracle == 1.0 under Harbor (`network_mode = "no-network"`)
+bash scripts/verify_harbor_tasks.sh <task-slug>
+```
+
+---
+
+## Benchmark Tasks Overview (53 Tasks Across 33 Repositories)
+
+- **Tier-2 Regression Test / Gate Backport (`pr_test_gate_backport`)**: `47` tasks
+- **Tier-1 Multi-Workflow PR Commit-Pairs (`path_a_pr`)**: `0` tasks
+- **Tier-2 Toolchain / Strictness Bump (`pr_toolchain_bump`)**: `2` tasks
+
+Sample tasks (see [`docs/BENCHMARK_CATALOG.md`](docs/BENCHMARK_CATALOG.md) for all **53** tasks):
+
+| Task Slug | Source Repo | Paradigm | Stack & Scope |
+|---|---|---|---|
+| `atoms-co-splitter-ae00916a-96dec80a-1c06c8a81e-fdae6c1c85` | `atoms-co/splitter` | `pr_toolchain_bump` | `go` (1 jobs, 11 files, 100 lines) |
+| `boostsecurityio-bagel-dd54ec58-13142136-994cebec59-c90e2fccac` | `boostsecurityio/bagel` | `pr_test_gate_backport` | `go` (1 jobs, 9 files, 156 lines) |
+| `datarhei-gosrt-bbad0f0f-d7fe54d2-0cf0b3567b-409df24727` | `datarhei/gosrt` | `pr_test_gate_backport` | `go` (1 jobs, 4 files, 28 lines) |
+| `jnosql-807` | `eclipse-jnosql/jnosql` | `new_upstream_actions` | `linux` (0 jobs, 1 files, 16 lines) |
+| `elementalsouls-claude-bughunter-0a108dc2-e5f97040-830de61765-a7250ad8ae` | `elementalsouls/Claude-BugHunter` | `pr_test_gate_backport` | `python` (3 jobs, 1 files, 24 lines) |
+| `elementalsouls-claude-bughunter-0a57fbcf-845ddad4-9b9345154f-7f799bc4ff` | `elementalsouls/Claude-BugHunter` | `pr_test_gate_backport` | `python` (3 jobs, 3 files, 51 lines) |
+| `elementalsouls-claude-bughunter-28561985-8b488595-edfab03c16-d36505d2c7` | `elementalsouls/Claude-BugHunter` | `pr_test_gate_backport` | `python` (3 jobs, 3 files, 68 lines) |
+| `elementalsouls-claude-bughunter-2ca8b358-9d64390b-110910a22f-898b490ddf` | `elementalsouls/Claude-BugHunter` | `pr_test_gate_backport` | `python` (3 jobs, 1 files, 28 lines) |
+| `elementalsouls-claude-bughunter-8c6d126f-17201bdc-284098923d-8198edef86` | `elementalsouls/Claude-BugHunter` | `pr_test_gate_backport` | `python` (4 jobs, 1 files, 31 lines) |
+| `elementalsouls-claude-bughunter-b93248c7-1bc177b0-5550818527-52b87e7249` | `elementalsouls/Claude-BugHunter` | `pr_test_gate_backport` | `python` (3 jobs, 2 files, 21 lines) |

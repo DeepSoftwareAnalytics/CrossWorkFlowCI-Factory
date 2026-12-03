@@ -1,0 +1,133 @@
+diff --git a/cbh/scope_import.py b/cbh/scope_import.py
+index be0b2c3..6a69ddc 100644
+--- a/cbh/scope_import.py
++++ b/cbh/scope_import.py
+@@ -485,6 +485,22 @@ def _text_label(line):
+     return None
+ 
+ 
++# Header labels and asset-type columns are not identifiers. Program pages write
++# the same table in both column orders ("Asset | Type" and "Type | Asset"), so the
++# identifier is the first cell that is neither a header word nor a type word (#235).
++_TABLE_META = {
++    "type", "asset", "assets", "target", "targets", "domain", "domains",
++    "identifier", "identifiers", "name", "category", "program", "severity",
++    "max severity", "max-severity", "description", "notes", "status", "bounty", "web",
++    "host", "hostname", "ip-address", "ip-range",
++    *(t.replace("_", "-") for t in HOST_TYPES | NON_HOST_TYPES),
++}
++
++
++def _table_meta(cell):
++    return re.sub(r"[\s*_]+", "-", cell.strip().lower()).strip("-") in _TABLE_META
++
++
+ def _first_cell(line):
+     s = line.strip()
+     s = re.sub(r"^(?:[-*•+]|\d+[.)])\s+", "", s)               # bullet / numbered list
+@@ -492,10 +508,24 @@ def _first_cell(line):
+         cells = [c.strip() for c in s.strip("|").split("|")]
+         if all(re.fullmatch(r":?-{2,}:?", c) for c in cells if c):
+             return ""                                          # table separator row
+-        s = next((c for c in cells if c), "")
++        s = next((c for c in cells if c and not _table_meta(c)), "")
+     elif "\t" in s:
+-        s = s.split("\t", 1)[0]
+-    return s.strip().strip("`")
++        s = next((c for c in s.split("\t") if c.strip() and not _table_meta(c)), "")
++    s = s.strip().strip("`")
++    for mark in ("**", "__"):                                  # strip markdown emphasis
++        if s.startswith(mark) and s.endswith(mark) and len(s) > 2 * len(mark):
++            s = s[len(mark):-len(mark)]
++            break
++    return s.strip()
++
++
++def _host_prefixed(cell):
++    """True when a free-text line starts with a host/IP then adds a description.
++    On the out-of-scope side such a line must fail closed — classify() sends it to
++    manual review instead of filing it as a free-text exclusion note (#235)."""
++    parts = cell.split()
++    token = parts[0].strip("*_`)[] ,;:").rstrip(".").lower() if parts else ""
++    return bool(token) and bool(_valid_host(token) or _ip_rules(token))
+ 
+ 
+ def program_from_text(text, name="program"):
+@@ -522,6 +552,8 @@ def program_from_text(text, name="program"):
+         looks_like_asset = not re.search(r"\s", cell.split(" (")[0]) and "." in cell
+         if looks_like_asset or _IP_RANGE.match(cell):
+             p.entries.append(classify(cell, "", section, host_typed=True))
++        elif section == "out" and _host_prefixed(cell):
++            p.entries.append(classify(cell, "", "out", host_typed=True))
+         elif section == "out":
+             p.exclusions.append(_one_line(cell, 160))
+         else:
+diff --git a/engine/engine.py b/engine/engine.py
+index 72f145c..a2f48a5 100644
+--- a/engine/engine.py
++++ b/engine/engine.py
+@@ -78,7 +78,16 @@ class Engine:
+                f"- SCOPE: ONLY these hosts are in scope: {hosts}. NEVER send a request to ANY other host "
+                "(no third-party APIs / CDNs / SaaS such as emailjs, salesforce, google, etc.), even to 'prove' a "
+                "finding. If proof would require touching an out-of-scope host/service, DO NOT do it — report the "
+-               "finding but set proof_note='would require out-of-scope action (NOT performed)'.\n")
++               "finding but set proof_note='would require out-of-scope action (NOT performed)'.\n"
++               "- A bare domain rule (example.com) covers that domain AND all its subdomains; *.example.com "
++               "covers subdomains only; re: rules are regexes matched against the host.\n")
++        if self.scope.out_of_scope:
++            # The code gate denies these (deny wins), but the agent follows links and builds its
++            # own requests — it must be told the exclusions, or a host under an in-scope bare domain
++            # (admin.example.com under example.com) looks fair game and is only caught after the fact.
++            roe += (f"- EXCLUDED: these hosts are explicitly OUT of scope even when an in-scope rule above "
++                    f"would cover them (exclusions win): {', '.join(self.scope.out_of_scope)}. "
++                    "NEVER send any request to them.\n")
+         if not self.allow_intrusive:
+             roe += ("- READ-ONLY / NON-DESTRUCTIVE: do NOT perform any state-changing or intrusive action — no sending "
+                     "emails, no writes/updates/deletes, no cache purge/revalidate, no account creation, no spam, no "
+diff --git a/engine/scope.py b/engine/scope.py
+index 0a36846..cb4b4cd 100644
+--- a/engine/scope.py
++++ b/engine/scope.py
+@@ -29,15 +29,31 @@ def _regex(pattern):
+     return re.compile(pattern, re.IGNORECASE)
+ 
+ 
++def _to_alabel(host):
++    """Canonicalize an IDN host to its IDNA A-label (punycode). ASCII passes
++    through byte-identical; an un-encodable host returns None so callers can
++    fail closed (CWE-176: a Unicode host and its punycode spelling are one host,
++    so a punycode deny rule must also reject the Unicode spelling)."""
++    if not host or host.isascii():
++        return host
++    try:
++        return host.encode("idna").decode("ascii")
++    except UnicodeError:
++        return None
++
++
+ def _host_of(target):
+     t = target.strip()
+     if "://" not in t:
+         t = "//" + t
+     try:
+         parsed = urlparse(t)
+-        return (parsed.hostname or "").lower().rstrip(".")
++        host = (parsed.hostname or "").lower().rstrip(".")
+     except ValueError:
+         return ""
++    # Fail closed: an un-encodable IDN host is dropped so it matches nothing and
++    # default-deny keeps it out of scope.
++    return _to_alabel(host) or ""
+ 
+ 
+ def _match(pattern, host):
+@@ -104,6 +120,9 @@ def _normalize_rule(rule):
+     except ValueError:
+         host = ""
+     host = (host or core.split("/")[0].split(":")[0]).rstrip(".")
++    # Same A-label canonicalization as _host_of so a Unicode rule and a punycode
++    # rule for the same host normalize to one form. Keep as-written on invalid IDNA.
++    host = _to_alabel(host) or host
+     return ("*." + host) if wild else host
+ 
+ 

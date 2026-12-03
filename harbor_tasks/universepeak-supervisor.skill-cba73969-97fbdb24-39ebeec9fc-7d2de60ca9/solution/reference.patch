@@ -1,0 +1,121 @@
+diff --git a/tools/path_safety.py b/tools/path_safety.py
+index 966fbeb..b6f8ffe 100644
+--- a/tools/path_safety.py
++++ b/tools/path_safety.py
+@@ -6,6 +6,7 @@ import os
+ import re
+ import tempfile
+ from pathlib import Path
++from typing import Optional
+ 
+ 
+ SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$")
+@@ -24,6 +25,12 @@ def validate_version(value: str) -> str:
+     return value
+ 
+ 
++def version_number(label: str) -> Optional[int]:
++    """Return the numeric part of a vN label, or None when the label carries none."""
++    match = re.match(r"v(\d+)", str(label or ""))
++    return int(match.group(1)) if match else None
++
++
+ def ensure_within(base_dir: Path, candidate: Path) -> Path:
+     base = base_dir.expanduser().resolve()
+     resolved = candidate.expanduser().resolve()
+diff --git a/tools/skill_writer.py b/tools/skill_writer.py
+index 9b8065b..443e4e5 100644
+--- a/tools/skill_writer.py
++++ b/tools/skill_writer.py
+@@ -22,9 +22,9 @@ from pathlib import Path
+ from typing import Optional
+ 
+ try:
+-    from .path_safety import atomic_write_text, safe_child, validate_slug, validate_version
++    from .path_safety import atomic_write_text, safe_child, validate_slug, validate_version, version_number
+ except ImportError:
+-    from path_safety import atomic_write_text, safe_child, validate_slug, validate_version
++    from path_safety import atomic_write_text, safe_child, validate_slug, validate_version, version_number
+ 
+ 
+ CORE_FILES = ("SKILL.md", "method_core.md", "academic.md", "persona.md", "playbook.md", "meta.json")
+@@ -282,21 +282,18 @@ def create_skill(
+     meta.setdefault("created_at", now_iso())
+     meta["updated_at"] = now_iso()
+     meta["version"] = "v1"
++    meta["version_ceiling"] = "v1"
+ 
+     atomic_write_text(skill_dir / "meta.json", json.dumps(meta, ensure_ascii=False, indent=2))
+ 
+     return skill_dir
+ 
+ 
+-def _next_version(current_version: str, skill_dir: Path) -> str:
+-    versions = [current_version]
++def _next_version(current_version: str, skill_dir: Path, ceiling: Optional[str] = None) -> str:
++    versions = [current_version, ceiling or ""]
+     versions.extend(path.name for path in (skill_dir / "versions").iterdir() if path.is_dir())
+-    numbers = []
+-    for version in versions:
+-        m = re.match(r"v(\d+)", version)
+-        if m:
+-            numbers.append(int(m.group(1)))
+-    return f"v{max(numbers, default=1) + 1}"
++    numbers = [version_number(version) for version in versions]
++    return f"v{max((n for n in numbers if n is not None), default=1) + 1}"
+ 
+ 
+ def _backup_current(skill_dir: Path, version: str) -> Path:
+@@ -455,8 +452,9 @@ def update_skill(
+     )
+     atomic_write_text(skill_dir / "SKILL.md", regenerated)
+ 
+-    new_version = _next_version(current_version, skill_dir)
++    new_version = _next_version(current_version, skill_dir, meta.get("version_ceiling"))
+     meta["version"] = new_version
++    meta["version_ceiling"] = new_version
+     meta["updated_at"] = now_iso()
+     meta["schema_version"] = 2
+     atomic_write_text(meta_path, json.dumps(meta, ensure_ascii=False, indent=2))
+diff --git a/tools/version_manager.py b/tools/version_manager.py
+index 41c04a7..b52f5fc 100644
+--- a/tools/version_manager.py
++++ b/tools/version_manager.py
+@@ -20,9 +20,9 @@ from pathlib import Path
+ from typing import Optional
+ 
+ try:
+-    from .path_safety import atomic_write_text, safe_child, validate_slug, validate_version
++    from .path_safety import atomic_write_text, safe_child, validate_slug, validate_version, version_number
+ except ImportError:
+-    from path_safety import atomic_write_text, safe_child, validate_slug, validate_version
++    from path_safety import atomic_write_text, safe_child, validate_slug, validate_version, version_number
+ 
+ 
+ DEFAULT_MAX_KEEP = 15
+@@ -91,6 +91,16 @@ def rollback(skill_dir: Path, target_version: str) -> None:
+     if not target_dir.exists():
+         raise FileNotFoundError(f"找不到版本：{target_version}")
+ 
++    # The label that was current before the rollback is about to disappear from
++    # meta.json, so remember it: a later update must not hand the same label to
++    # different content, even when no snapshot directory carries it.
++    previous_meta = load_meta(skill_dir)
++    issued = [
++        version_number(label)
++        for label in (previous_meta.get("version"), previous_meta.get("version_ceiling"), target_version)
++    ]
++    ceiling = max((number for number in issued if number is not None), default=None)
++
+     # 回滚前自动备份当前状态
+     backup(skill_dir, explicit_version=f"before_rollback_{datetime.now().strftime('%Y%m%d%H%M%S')}")
+ 
+@@ -103,6 +113,8 @@ def rollback(skill_dir: Path, target_version: str) -> None:
+ 
+     meta = load_meta(skill_dir)
+     meta["version"] = f"{target_version}_restored"
++    if ceiling is not None:
++        meta["version_ceiling"] = f"v{ceiling}"
+     meta["updated_at"] = utc_now()
+     meta["rollback_from"] = target_version
+     save_meta(skill_dir, meta)

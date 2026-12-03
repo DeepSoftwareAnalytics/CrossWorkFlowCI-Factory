@@ -1,0 +1,151 @@
+diff --git a/codex_shim/server.py b/codex_shim/server.py
+index e5113ed..ff12957 100644
+--- a/codex_shim/server.py
++++ b/codex_shim/server.py
+@@ -29,6 +29,7 @@ from .translate import (
+     anthropic_to_response,
+     chat_completion_to_response,
+     chat_to_anthropic,
++    normalize_responses_usage,
+     responses_to_anthropic,
+     responses_to_chat,
+ )
+@@ -640,7 +641,7 @@ class ResponsesStreamState:
+     async def write_chat_delta(self, response: web.StreamResponse, chunk: dict[str, Any]) -> None:
+         usage = chunk.get("usage")
+         if isinstance(usage, dict):
+-            self.usage = usage
++            self.usage = normalize_responses_usage(usage)
+         choice = (chunk.get("choices") or [{}])[0]
+         delta = choice.get("delta") or {}
+         reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+@@ -699,6 +700,11 @@ class ResponsesStreamState:
+     # ------------------------------------------------------------------
+     async def write_anthropic_delta(self, response: web.StreamResponse, event: dict[str, Any]) -> None:
+         event_type = event.get("type")
++        if event_type == "message_start":
++            message = event.get("message") or {}
++            usage = message.get("usage")
++            if isinstance(usage, dict):
++                self.usage = normalize_responses_usage(usage)
+         if event_type == "content_block_start":
+             block = event.get("content_block") or {}
+             idx = int(event.get("index", 0))
+@@ -769,7 +775,19 @@ class ResponsesStreamState:
+         elif event_type == "message_delta":
+             usage = event.get("usage")
+             if isinstance(usage, dict):
+-                self.usage = usage
++                if self.usage is None or any(
++                    key in usage for key in ("input_tokens", "prompt_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
++                ):
++                    normalized = normalize_responses_usage(usage)
++                    if normalized is not None:
++                        self.usage = normalized if self.usage is None else {**self.usage, **normalized}
++                output_tokens = usage.get("output_tokens")
++                if isinstance(output_tokens, int) and not isinstance(output_tokens, bool):
++                    if self.usage is None:
++                        self.usage = normalize_responses_usage(usage)
++                    else:
++                        self.usage["output_tokens"] = output_tokens
++                        self.usage["total_tokens"] = int(self.usage.get("input_tokens") or 0) + output_tokens
+         elif event_type == "content_block_stop":
+             idx = int(event.get("index", 0))
+             tool_state = self.tool_calls.get(("anthropic", idx))
+@@ -1058,6 +1076,8 @@ class ResponsesStreamState:
+         }
+         if self.usage is not None:
+             payload["usage"] = self.usage
++        elif final:
++            payload["usage"] = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+         return payload
+ 
+ 
+diff --git a/codex_shim/translate.py b/codex_shim/translate.py
+index 65a7daa..cda169b 100644
+--- a/codex_shim/translate.py
++++ b/codex_shim/translate.py
+@@ -263,12 +263,81 @@ def chat_completion_to_response(payload: dict[str, Any], requested_model: str) -
+         "status": "completed",
+         "model": requested_model,
+         "output": output,
+-        "usage": payload.get("usage"),
++        "usage": normalize_responses_usage(payload.get("usage")),
+     }
+ 
+ 
+ def anthropic_to_response(payload: dict[str, Any], requested_model: str) -> dict[str, Any]:
+-    return chat_completion_to_response(anthropic_to_chat_response(payload, requested_model), requested_model)
++    response = chat_completion_to_response(anthropic_to_chat_response(payload, requested_model), requested_model)
++    response["usage"] = normalize_responses_usage(payload.get("usage"))
++    return response
++
++
++def normalize_responses_usage(usage: Any) -> dict[str, Any] | None:
++    if not isinstance(usage, dict):
++        return None
++
++    input_tokens = _int_token(usage.get("input_tokens"))
++    if input_tokens is None:
++        input_tokens = _int_token(usage.get("prompt_tokens"))
++
++    output_tokens = _int_token(usage.get("output_tokens"))
++    if output_tokens is None:
++        output_tokens = _int_token(usage.get("completion_tokens"))
++
++    total_tokens = _int_token(usage.get("total_tokens"))
++    if total_tokens is None and input_tokens is not None and output_tokens is not None:
++        total_tokens = input_tokens + output_tokens
++
++    if input_tokens is None:
++        input_tokens = max(total_tokens - output_tokens, 0) if total_tokens is not None and output_tokens is not None else 0
++    if output_tokens is None:
++        output_tokens = max(total_tokens - input_tokens, 0) if total_tokens is not None else 0
++    if total_tokens is None:
++        total_tokens = input_tokens + output_tokens
++
++    normalized: dict[str, Any] = {
++        "input_tokens": input_tokens,
++        "output_tokens": output_tokens,
++        "total_tokens": total_tokens,
++    }
++
++    input_details: dict[str, Any] = {}
++    if isinstance(usage.get("input_tokens_details"), dict):
++        input_details.update(usage["input_tokens_details"])
++    if isinstance(usage.get("prompt_tokens_details"), dict):
++        input_details.update(usage["prompt_tokens_details"])
++
++    cache_read = _int_token(usage.get("cache_read_input_tokens"))
++    if cache_read is not None:
++        input_details.setdefault("cached_tokens", cache_read)
++        input_details.setdefault("cache_read_input_tokens", cache_read)
++    cache_created = _int_token(usage.get("cache_creation_input_tokens"))
++    if cache_created is not None:
++        input_details.setdefault("cache_creation_input_tokens", cache_created)
++
++    if input_details:
++        normalized["input_tokens_details"] = input_details
++
++    output_details: dict[str, Any] = {}
++    if isinstance(usage.get("output_tokens_details"), dict):
++        output_details.update(usage["output_tokens_details"])
++    if isinstance(usage.get("completion_tokens_details"), dict):
++        output_details.update(usage["completion_tokens_details"])
++    if output_details:
++        normalized["output_tokens_details"] = output_details
++
++    return normalized
++
++
++def _int_token(value: Any) -> int | None:
++    if isinstance(value, bool):
++        return None
++    if isinstance(value, int):
++        return value
++    if isinstance(value, float) and value.is_integer():
++        return int(value)
++    return None
+ 
+ 
+ def strip_think(text: str) -> str:

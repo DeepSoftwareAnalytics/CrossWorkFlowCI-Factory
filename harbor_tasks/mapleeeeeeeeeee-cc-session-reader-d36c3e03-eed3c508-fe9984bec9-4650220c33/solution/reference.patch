@@ -1,0 +1,349 @@
+diff --git a/cmd/cc-session/benchmark.go b/cmd/cc-session/benchmark.go
+index 49f697c..890d987 100644
+--- a/cmd/cc-session/benchmark.go
++++ b/cmd/cc-session/benchmark.go
+@@ -15,6 +15,7 @@ import (
+ 	"github.com/Mapleeeeeeeeeee/cc-session-reader/internal/models"
+ 	"github.com/Mapleeeeeeeeeee/cc-session-reader/internal/parser"
+ 	"github.com/Mapleeeeeeeeeee/cc-session-reader/internal/session"
++	"github.com/Mapleeeeeeeeeee/cc-session-reader/internal/tokens"
+ )
+ 
+ func cmdBenchmark(args []string, reader session.TranscriptReader) {
+@@ -32,8 +33,8 @@ func runBenchmark(args []string, out io.Writer, errOut io.Writer, store parser.S
+ 	minKB := fs.Int("min-kb", 100, "minimum JSONL file size in KB")
+ 	maxN := fs.Int("n", 10, "max sessions to include")
+ 	model := fs.String("model", models.DefaultBenchmark.Alias(), "model: "+models.Usage())
+-	overhead := fs.Int("overhead", 0, "session overhead tokens (system+tools+CLAUDE.md); measure with a 1-turn session")
+-	isNoAPI := fs.Bool("no-api", false, "skip API calls; estimate filtered-text tokens with chars/2 (offline fallback)")
++	overhead := fs.Int("overhead", 0, bm.OverheadFlagUsage)
++	isNoAPI := fs.Bool("no-api", false, "skip API calls; estimate tokens from character counts (offline fallback)")
+ 	if err := fs.Parse(reorderArgs(args)); err != nil {
+ 		return err
+ 	}
+@@ -43,10 +44,7 @@ func runBenchmark(args []string, out io.Writer, errOut io.Writer, store parser.S
+ 
+ 	logUsageAsync("benchmark", "")
+ 
+-	overheadToks := *overhead
+-	if overheadToks <= 0 {
+-		overheadToks = bm.DefaultOverhead
+-	}
++	overheadToks := bm.ResolveOverhead(*overhead)
+ 
+ 	modelConfig, err := models.Resolve(*model)
+ 	if err != nil {
+@@ -120,7 +118,7 @@ func runBenchmark(args []string, out io.Writer, errOut io.Writer, store parser.S
+ 
+ 		var filteredToks int
+ 		if *isNoAPI {
+-			filteredToks = stats.FilteredChars / bm.CharsPerToken
++			filteredToks = tokens.Estimate(stats.FilteredText)
+ 		} else {
+ 			if tokenCounter == nil {
+ 				tokenCounter, err = newCountTokensFn(tokenCountModel)
+@@ -133,7 +131,7 @@ func runBenchmark(args []string, out io.Writer, errOut io.Writer, store parser.S
+ 				return fmt.Errorf("count filtered tokens for %s: %w", session.ShortID(c.entry.SessionID, 8), err)
+ 			}
+ 		}
+-		newContextToks := overheadToks + filteredToks
++		newContextToks := bm.NewContextTokens(overheadToks, filteredToks)
+ 		fullText, err := inject.RenderFullOutput(c.path, reader)
+ 		if err != nil {
+ 			return fmt.Errorf("render inject output for %s: %w", session.ShortID(c.entry.SessionID, 8), err)
+@@ -147,19 +145,19 @@ func runBenchmark(args []string, out io.Writer, errOut io.Writer, store parser.S
+ 			cpt = float64(stats.APICallCount) / float64(stats.UserTurnCount)
+ 		}
+ 
+-		// Derive perCallToolIO from actual PerTool data (chars → tokens).
+-		// PerTool.InputChars = tool_use JSON, PerTool.ResultChars = tool_result text.
+-		// Empirically measured weighted average: ~1.86 chars/token; chars/2 is the best
+-		// estimate without sending raw tool text to the API.
++		// Derive perCallToolIO from actual PerTool data. The raw tool text is not
++		// kept, so its tokens are estimated from character counts, never sent to the API.
+ 		toolIO := bm.PerCallToolIO // fallback to constant
+ 		totalToolChars := 0
++		totalToolCJKChars := 0
+ 		totalToolCalls := 0
+ 		for _, ts := range stats.PerTool {
+ 			totalToolChars += ts.InputChars + ts.ResultChars
++			totalToolCJKChars += ts.CJKChars
+ 			totalToolCalls += ts.CallCount
+ 		}
+ 		if totalToolCalls > 0 {
+-			toolIO = totalToolChars / totalToolCalls / bm.CharsPerToken
++			toolIO = tokens.EstimateFromRuneCounts(totalToolCJKChars, totalToolChars-totalToolCJKChars) / totalToolCalls
+ 			if toolIO < 500 {
+ 				toolIO = 500
+ 			}
+diff --git a/cmd/cc-session/stats.go b/cmd/cc-session/stats.go
+index 9f085f9..c1fe156 100644
+--- a/cmd/cc-session/stats.go
++++ b/cmd/cc-session/stats.go
+@@ -8,6 +8,7 @@ import (
+ 	"sync"
+ 
+ 	"github.com/Mapleeeeeeeeeee/cc-session-reader/internal/analyzer"
++	bm "github.com/Mapleeeeeeeeeee/cc-session-reader/internal/benchmark"
+ 	"github.com/Mapleeeeeeeeeee/cc-session-reader/internal/parser"
+ 	"github.com/Mapleeeeeeeeeee/cc-session-reader/internal/session"
+ )
+@@ -20,6 +21,7 @@ func runStats(args []string, out io.Writer, errOut io.Writer, store parser.Store
+ 	fs := flag.NewFlagSet("stats", flag.ContinueOnError)
+ 	fs.SetOutput(errOut)
+ 	isNoTokens := fs.Bool("no-tokens", false, "skip token counting")
++	overhead := fs.Int("overhead", 0, bm.OverheadFlagUsage)
+ 	if err := fs.Parse(reorderArgs(args)); err != nil {
+ 		return err
+ 	}
+@@ -58,6 +60,8 @@ func runStats(args []string, out io.Writer, errOut io.Writer, store parser.Store
+ 			} else {
+ 				filtAPI, errFilt := countTokens(result.FilteredText)
+ 				opts.FilteredTokens = filtAPI
++				opts.OverheadTokens = bm.ResolveOverhead(*overhead)
++				opts.NewContextTokens = bm.NewContextTokens(opts.OverheadTokens, filtAPI)
+ 				opts.TokenErr = errFilt
+ 			}
+ 		} else {
+diff --git a/internal/analyzer/render.go b/internal/analyzer/render.go
+index 4e38201..fd12e1c 100644
+--- a/internal/analyzer/render.go
++++ b/internal/analyzer/render.go
+@@ -18,10 +18,15 @@ type RenderOptions struct {
+ 	TranscriptKB   float64
+ 	SessionID      string
+ 	FilteredTokens int
+-	RawTokens      int
+-	TokenErr       error
+-	HasAPIData     bool // true when the caller had context token data from the API
+-	SkipTokens     bool // true when -no-tokens was requested
++	// OverheadTokens and NewContextTokens describe the new session that the
++	// filtered history is injected into; they are only read when HasAPIData is
++	// true, and NewContextTokens is the overhead plus FilteredTokens.
++	OverheadTokens   int
++	NewContextTokens int
++	RawTokens        int
++	TokenErr         error
++	HasAPIData       bool // true when the caller had context token data from the API
++	SkipTokens       bool // true when -no-tokens was requested
+ }
+ 
+ // RenderStats writes the formatted stats report to out.
+@@ -102,10 +107,12 @@ func RenderStats(out io.Writer, errOut io.Writer, result StatsResult, opts Rende
+ 	fmt.Fprintln(out)
+ 	if opts.HasAPIData {
+ 		if opts.TokenErr == nil {
+-			saved := result.LastContextTokens - opts.FilteredTokens
++			saved := result.LastContextTokens - opts.NewContextTokens
+ 			fmt.Fprintln(out, "=== Token Savings ===")
+ 			fmt.Fprintf(out, "  Original context: %10s\n", FormatNumber(result.LastContextTokens))
+ 			fmt.Fprintf(out, "  CLI filtered:     %10s\n", FormatNumber(opts.FilteredTokens))
++			fmt.Fprintf(out, "  Overhead:         %10s\n", FormatNumber(opts.OverheadTokens))
++			fmt.Fprintf(out, "  New context:      %10s\n", FormatNumber(opts.NewContextTokens))
+ 			if result.LastContextTokens > 0 {
+ 				pct := float64(saved) * 100.0 / float64(result.LastContextTokens)
+ 				fmt.Fprintf(out, "  Saved:            %10s (%.1f%%)\n", FormatNumber(saved), pct)
+diff --git a/internal/analyzer/stats.go b/internal/analyzer/stats.go
+index 71873b0..14746d4 100644
+--- a/internal/analyzer/stats.go
++++ b/internal/analyzer/stats.go
+@@ -7,6 +7,7 @@ import (
+ 
+ 	"github.com/Mapleeeeeeeeeee/cc-session-reader/internal/formatter"
+ 	"github.com/Mapleeeeeeeeeee/cc-session-reader/internal/session"
++	"github.com/Mapleeeeeeeeeee/cc-session-reader/internal/tokens"
+ )
+ 
+ // ToolStats tracks per-tool usage metrics accumulated during ComputeStats.
+@@ -14,6 +15,9 @@ type ToolStats struct {
+ 	CallCount   int
+ 	InputChars  int
+ 	ResultChars int
++	// CJKChars is how many of InputChars + ResultChars are CJK runes, which
++	// cost more tokens per character than the rest.
++	CJKChars int
+ }
+ 
+ type StatsResult struct {
+@@ -177,6 +181,7 @@ func ComputeStats(events []session.Event) StatsResult {
+ 				}
+ 				ts.CallCount++
+ 				ts.InputChars += utf8.RuneCountInString(rawJSON)
++				ts.CJKChars += tokens.CountCJKRunes(rawJSON)
+ 			}
+ 
+ 		case session.EventToolResult:
+@@ -206,6 +211,7 @@ func ComputeStats(events []session.Event) StatsResult {
+ 				perTool[toolName] = ts
+ 			}
+ 			ts.ResultChars += utf8.RuneCountInString(event.Tool.Text)
++			ts.CJKChars += tokens.CountCJKRunes(event.Tool.Text)
+ 		}
+ 	}
+ 
+diff --git a/internal/benchmark/context.go b/internal/benchmark/context.go
+new file mode 100644
+index 0000000..4ab6dee
+--- /dev/null
++++ b/internal/benchmark/context.go
+@@ -0,0 +1,20 @@
++package benchmark
++
++// OverheadFlagUsage is the help text of the -overhead flag of every command
++// that measures a new session's context.
++const OverheadFlagUsage = "session overhead tokens (system+tools+CLAUDE.md); measure with a 1-turn session"
++
++// ResolveOverhead returns the -overhead flag value, or DefaultOverhead when the
++// flag is unset (zero or negative).
++func ResolveOverhead(flagValue int) int {
++	if flagValue <= 0 {
++		return DefaultOverhead
++	}
++	return flagValue
++}
++
++// NewContextTokens returns the context size of a new session that starts with
++// the session overhead and then holds the injected filtered history.
++func NewContextTokens(overhead int, filteredTokens int) int {
++	return overhead + filteredTokens
++}
+diff --git a/internal/benchmark/cost.go b/internal/benchmark/cost.go
+index 32d18b3..c069f95 100644
+--- a/internal/benchmark/cost.go
++++ b/internal/benchmark/cost.go
+@@ -47,9 +47,9 @@ import "github.com/Mapleeeeeeeeeee/cc-session-reader/internal/models"
+ // Per-session derived values (from real session data):
+ //
+ //	K (callsPerTurn):  APICallCount / UserTurnCount
+-//	toolIOPerCall:     Σ(PerTool.InputChars + ResultChars) / Σ(CallCount) / 2 chars-per-token
+-//	                   (empirically ~1.86 chars/token weighted average; only char counts
+-//	                   available — raw tool text not stored — so API call not applicable here)
++//	toolIOPerCall:     estimated tokens of Σ(PerTool.InputChars + ResultChars) / Σ(CallCount)
++//	                   (only char counts are available — raw tool text not stored — so the
++//	                   count is estimated with tokens.EstimateFromRuneCounts, not the API)
+ //	avgResponse:       TotalOutputTokens / APICallCount (includes thinking tokens)
+ //
+ // Assumptions (not derivable from session data):
+@@ -63,14 +63,12 @@ const (
+ 	PerTurnPrompt   = 10000 // assumption: same for A and B, cancels in comparison
+ 	PerTurnResponse = 2000  // fallback when TotalOutputTokens unavailable
+ 	PerCallToolIO   = 3000  // fallback when PerTool data unavailable
+-	// empirically measured ~1.86 chars/token weighted avg across 16 content types
+-	CharsPerToken = 2
+ )
+ 
+ // CostParams bundles per-session derived values for cost functions.
+ type CostParams struct {
+ 	K             float64 // API calls per user turn (derived: APICallCount / UserTurnCount)
+-	ToolIOPerCall int     // tokens per intra-turn API call (derived: PerTool chars / calls / 2)
++	ToolIOPerCall int     // tokens per intra-turn API call (derived: estimated PerTool tokens / calls)
+ 	AvgResponse   int     // avg output tokens per API call (derived: TotalOutputTokens / APICallCount)
+ 	Prompt        int     // avg user prompt tokens per turn (derived from context growth)
+ 	Growth        int     // cross-turn cache write = avgResponse + prompt
+diff --git a/internal/benchmark/render.go b/internal/benchmark/render.go
+index ffd087c..37d6bf3 100644
+--- a/internal/benchmark/render.go
++++ b/internal/benchmark/render.go
+@@ -92,13 +92,17 @@ func printCostSection(out io.Writer, results []Result, modelName string, fields
+ 	}
+ 	fmt.Fprintln(out)
+ 
+-	breakEvens := make([]float64, 0, len(results))
++	breakEvens := make([]float64, len(results))
++	neverCount := 0
+ 	saving10s := make([]float64, len(results))
+ 	saving100s := make([]float64, len(results))
+ 	for i, r := range results {
+ 		breakEven, saving10, saving100 := fields(r)
++		breakEvens[i] = math.Inf(1)
+ 		if breakEven > 0 {
+-			breakEvens = append(breakEvens, float64(breakEven))
++			breakEvens[i] = float64(breakEven)
++		} else {
++			neverCount++
+ 		}
+ 		saving10s[i] = saving10
+ 		saving100s[i] = saving100
+@@ -108,9 +112,13 @@ func printCostSection(out io.Writer, results []Result, modelName string, fields
+ 	sort.Float64s(saving10s)
+ 	sort.Float64s(saving100s)
+ 
++	// A session that never breaks even counts as infinitely late, so it stays in the median.
+ 	beMedian := "never"
+-	if len(breakEvens) > 0 {
+-		beMedian = formatMedianTurn(MedianFloat64(breakEvens))
++	if median := MedianFloat64(breakEvens); !math.IsInf(median, 1) {
++		beMedian = formatMedianTurn(median)
++	}
++	if neverCount > 0 {
++		beMedian += fmt.Sprintf(" (%d of %d sessions never break even)", neverCount, len(results))
+ 	}
+ 
+ 	fmt.Fprintf(out, "Median break-even: %s | 10-turn saving: %.0f%% | 100-turn saving: %.0f%%\n",
+diff --git a/internal/tokens/estimate.go b/internal/tokens/estimate.go
+new file mode 100644
+index 0000000..bed4f7e
+--- /dev/null
++++ b/internal/tokens/estimate.go
+@@ -0,0 +1,61 @@
++package tokens
++
++import (
++	"math"
++	"unicode"
++	"unicode/utf8"
++)
++
++// Offline token estimate for callers that cannot reach count_tokens.
++//
++// A single characters-per-token constant cannot fit Chinese-heavy sessions: one
++// CJK character costs more than one token, while a character of Claude Code
++// transcript text (code, paths, JSON, timestamps) costs about 0.45. Characters
++// of the two kinds are therefore estimated separately.
++//
++// The two rates are fitted to count_tokens (claude-opus-5-5 and claude-fable-5-2
++// returned identical counts) on the filtered text of 40 recent sessions, whose
++// CJK share ranged from 1% to 44%. Against those sessions the estimate is off
++// by 2.6% on average and 8.7% at worst; characters / 2 was off by 15.7% on
++// average and 40% at worst, always low for the Chinese-heavy ones. The rates
++// describe transcript text, so plain English prose is overestimated by about
++// 50% (it runs near 3.2 characters per token).
++const (
++	cjkTokensPerChar   = 1.4
++	otherCharsPerToken = 2.2
++)
++
++var cjkPunctuationAndFullwidthForms = &unicode.RangeTable{
++	R16: []unicode.Range16{
++		{Lo: 0x3000, Hi: 0x303F, Stride: 1}, // CJK Symbols and Punctuation
++		{Lo: 0xFF00, Hi: 0xFFEF, Stride: 1}, // Halfwidth and Fullwidth Forms
++	},
++}
++
++// CountCJKRunes returns how many runes of text are Han, Hiragana, Katakana,
++// Hangul, CJK punctuation or fullwidth forms.
++func CountCJKRunes(text string) int {
++	count := 0
++	for _, r := range text {
++		if isCJK(r) {
++			count++
++		}
++	}
++	return count
++}
++
++func isCJK(r rune) bool {
++	return unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul, cjkPunctuationAndFullwidthForms)
++}
++
++// EstimateFromRuneCounts estimates the token count of text made of cjkRunes
++// CJK runes (see CountCJKRunes) and otherRunes other runes.
++func EstimateFromRuneCounts(cjkRunes int, otherRunes int) int {
++	return int(math.Round(float64(cjkRunes)*cjkTokensPerChar + float64(otherRunes)/otherCharsPerToken))
++}
++
++// Estimate estimates the token count of text without calling the API.
++func Estimate(text string) int {
++	cjkRunes := CountCJKRunes(text)
++	return EstimateFromRuneCounts(cjkRunes, utf8.RuneCountInString(text)-cjkRunes)
++}

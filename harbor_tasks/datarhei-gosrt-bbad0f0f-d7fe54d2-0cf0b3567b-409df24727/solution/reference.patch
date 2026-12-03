@@ -1,0 +1,167 @@
+diff --git a/conn_request.go b/conn_request.go
+index a814627..26c595b 100644
+--- a/conn_request.go
++++ b/conn_request.go
+@@ -264,24 +264,24 @@ func newConnRequest(ln *listener, p packet.Packet) *connRequest {
+ 		}
+ 
+ 		ln.lock.Lock()
+-		_, exists := ln.connReqs[cif.SRTSocketId]
+-		if !exists {
+-			ln.connReqs[cif.SRTSocketId] = req
+-		}
+-		ln.lock.Unlock()
+ 
+ 		// We received a duplicate request: reject silently
++		_, exists := ln.connsByPeer[cif.SRTSocketId]
+ 		if exists {
++			ln.lock.Unlock()
+ 			return nil
+ 		}
+ 
++		// Already fill connsByPeer for this connection
++		ln.connsByPeer[cif.SRTSocketId] = nil
++
+ 		// Already reserve a socketId for this connection
+-		ln.lock.Lock()
+ 		socketId, err := req.generateSocketId()
+ 		if err == nil {
+ 			ln.conns[socketId] = nil
+ 			req.socketId = socketId
+ 		}
++
+ 		ln.lock.Unlock()
+ 
+ 		// We couldn't create a socketId: reject silently
+@@ -350,7 +350,7 @@ func (req *connRequest) Reject(reason RejectionReason) {
+ 	req.ln.lock.Lock()
+ 	defer req.ln.lock.Unlock()
+ 
+-	if _, hasReq := req.ln.connReqs[req.peerSocketId]; !hasReq {
++	if cr, hasReq := req.ln.connsByPeer[req.peerSocketId]; !hasReq || cr != nil {
+ 		return
+ 	}
+ 
+@@ -367,8 +367,8 @@ func (req *connRequest) Reject(reason RejectionReason) {
+ 	req.ln.log("handshake:send:cif", func() string { return req.handshake.String() })
+ 	req.ln.send(p)
+ 
+-	delete(req.ln.connReqs, req.peerSocketId)
+ 	delete(req.ln.conns, req.socketId)
++	delete(req.ln.connsByPeer, req.peerSocketId)
+ }
+ 
+ // generateSocketId generates an SRT SocketID that can be used for this connection
+@@ -397,7 +397,7 @@ func (req *connRequest) Accept() (Conn, error) {
+ 	req.ln.lock.Lock()
+ 	defer req.ln.lock.Unlock()
+ 
+-	if _, hasReq := req.ln.connReqs[req.peerSocketId]; !hasReq {
++	if cr, hasReq := req.ln.connsByPeer[req.peerSocketId]; !hasReq || cr != nil {
+ 		return nil, fmt.Errorf("connection already accepted")
+ 	}
+ 
+@@ -472,7 +472,7 @@ func (req *connRequest) Accept() (Conn, error) {
+ 	req.ln.send(p)
+ 
+ 	req.ln.conns[req.socketId] = conn
+-	delete(req.ln.connReqs, req.peerSocketId)
++	req.ln.connsByPeer[req.peerSocketId] = conn
+ 
+ 	return conn, nil
+ }
+diff --git a/connection.go b/connection.go
+index 532e6ec..26901f0 100644
+--- a/connection.go
++++ b/connection.go
+@@ -191,7 +191,7 @@ type srtConn struct {
+ 	readBuffer bytes.Buffer
+ 
+ 	onSend     func(p packet.Packet)
+-	onShutdown func(socketId uint32)
++	onShutdown func(*srtConn)
+ 
+ 	tick time.Duration
+ 
+@@ -234,7 +234,7 @@ type srtConnConfig struct {
+ 	crypto                      crypto.Crypto
+ 	keyBaseEncryption           packet.PacketEncryption
+ 	onSend                      func(p packet.Packet)
+-	onShutdown                  func(socketId uint32)
++	onShutdown                  func(*srtConn)
+ 	logger                      Logger
+ }
+ 
+@@ -264,7 +264,7 @@ func newSRTConn(config srtConnConfig) *srtConn {
+ 	}
+ 
+ 	if c.onShutdown == nil {
+-		c.onShutdown = func(socketId uint32) {}
++		c.onShutdown = func(*srtConn) {}
+ 	}
+ 
+ 	c.nextACKNumber = circular.New(1, packet.MAX_TIMESTAMP)
+@@ -1415,7 +1415,7 @@ func (c *srtConn) close() {
+ 		c.log("connection:close", func() string { return "shutdown" })
+ 
+ 		go func() {
+-			c.onShutdown(c.socketId)
++			c.onShutdown(c)
+ 		}()
+ 	})
+ }
+diff --git a/dial.go b/dial.go
+index 902edc5..09ca9d7 100644
+--- a/dial.go
++++ b/dial.go
+@@ -513,7 +513,7 @@ func (dl *dialer) handleHandshake(p packet.Packet) {
+ 			crypto:                      dl.crypto,
+ 			keyBaseEncryption:           packet.EvenKeyEncrypted,
+ 			onSend:                      dl.send,
+-			onShutdown:                  func(socketId uint32) { dl.Close() },
++			onShutdown:                  func(*srtConn) { dl.Close() },
+ 			logger:                      dl.config.Logger,
+ 		})
+ 
+diff --git a/listen.go b/listen.go
+index cac138c..ce6f70d 100644
+--- a/listen.go
++++ b/listen.go
+@@ -121,10 +121,10 @@ type listener struct {
+ 
+ 	config Config
+ 
+-	backlog  chan packet.Packet
+-	connReqs map[uint32]*connRequest
+-	conns    map[uint32]*srtConn
+-	lock     sync.RWMutex
++	backlog     chan packet.Packet
++	conns       map[uint32]*srtConn
++	connsByPeer map[uint32]*srtConn
++	lock        sync.RWMutex
+ 
+ 	start time.Time
+ 
+@@ -190,8 +190,8 @@ func Listen(network, address string, config Config) (Listener, error) {
+ 		return nil, fmt.Errorf("listen: no local address")
+ 	}
+ 
+-	ln.connReqs = make(map[uint32]*connRequest)
+ 	ln.conns = make(map[uint32]*srtConn)
++	ln.connsByPeer = make(map[uint32]*srtConn)
+ 
+ 	ln.backlog = make(chan packet.Packet, 128)
+ 
+@@ -326,9 +326,10 @@ func (ln *listener) error() error {
+ 	return ln.doneErr
+ }
+ 
+-func (ln *listener) handleShutdown(socketId uint32) {
++func (ln *listener) handleShutdown(c *srtConn) {
+ 	ln.lock.Lock()
+-	delete(ln.conns, socketId)
++	delete(ln.conns, c.socketId)
++	delete(ln.connsByPeer, c.peerSocketId)
+ 	ln.lock.Unlock()
+ }
+ 

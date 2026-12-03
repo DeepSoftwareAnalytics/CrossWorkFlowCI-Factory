@@ -11,12 +11,12 @@ import re
 import time
 from pathlib import Path
 
-import yaml
+from workflow_yaml import load_workflow
 from replay import OWNER, ROOT, SOURCE, STATE, api, inspect, next_submission, save, submission_recipe, submit
 from difficulty import assess
 from evidence import freeze
-from commit_range import compare_reason, file_reason
-from patch_size import MIN_EFFECTIVE_LINES, effective_lines
+from commit_range import MAX_COMMITS_DEFAULT, MAX_COMMITS_STREAK, compare_reason, file_reason
+from patch_size import collected_before_change, effective_lines, line_minimum
 
 TARGET=300
 MAX_ACTIVE=6
@@ -52,29 +52,33 @@ def local_range(repo, wrong, right):
     return folder, {}
 
 
-def github_range(repo, wrong, right, fetch):
+def github_range(repo, wrong, right, fetch, *, max_commits=MAX_COMMITS_DEFAULT):
     endpoint = f"repos/{repo}/compare/{wrong}...{right}"
     key = repo+wrong+right+"/files"
     compare = cached(key, lambda: fetch(endpoint))
     def page(n):
         path = f"{endpoint}?per_page=100&page={n}"
         return cached(path, lambda: fetch(path))
-    return compare, compare_reason(compare, page)
+    return compare, compare_reason(compare, page, max_commits=max_commits)
 
 
 def check_range(task):
     repo, wrong, right = task["repository"], task["wrong"], task["right"]
+    max_commits = MAX_COMMITS_STREAK if (task.get("fail_streak", 1) >= 2 or task.get("seesaw")) else MAX_COMMITS_DEFAULT
     _, record = local_range(repo, wrong, right)
     if record:
-        reason = file_reason(record["files"], record["has_merge"])
+        reason = file_reason(record["files"], record["has_merge"],
+                             total_changes=record.get("total_changes"),
+                             total_commits=record.get("total_commits"),
+                             max_commits=max_commits)
     else:
-        _, reason = github_range(repo, wrong, right, api)
+        _, reason = github_range(repo, wrong, right, api, max_commits=max_commits)
     if reason:
         raise Ineligible(reason)
 
 
 def vet(text):
-    cfg=yaml.load(text,Loader=yaml.BaseLoader)
+    cfg=load_workflow(text)
     if not isinstance(cfg,dict) or not cfg.get("jobs"):
         raise Ineligible("unusable workflow")
     if re.search(r"secrets\s*[.\[]|\bid-token\b|self-hosted|pull_request_target|\bdeploy\b|\bpublish\b|gh\s+(?:pr|release)|git\s+push|github\.token|GH_TOKEN|GITHUB_TOKEN|schedule.*cron|\brandom versions\b",text,re.I):
@@ -178,7 +182,7 @@ def foreign_receipts(receipts):
 
 def cycle():
     from scan_workflow_runs import STORE
-    if (STORE / "pause.json").exists():
+    if (STORE / "pause.json").exists() or (ROOT / "harbor-intake" / "policy.json").exists():
         return 60
     if api("user")["login"].casefold() != OWNER.casefold():
         raise RuntimeError("Active GitHub account differs from verifier owner")
@@ -207,13 +211,25 @@ def cycle():
             if v.get("decision")=="excluded":
                 tasks.pop(sha)
             elif v.get("decision")=="reviewed":
-                tasks[sha].update(level="reviewed",category=v["category"],difficulty_evidence=v["reason"])
+                tasks[sha].update(level="reviewed",category=v["category"],difficulty_evidence=v["reason"],
+                                  dependency_chain=v.get("dependency_chain", []))
                 if v.get("suppression_review"):
                     tasks[sha]["suppression_review"]=v["suppression_review"]
-    tasks={s:assess(t) for s,t in tasks.items() if effective_lines(t["changed"]) >= MIN_EFFECTIVE_LINES
+    prior_pairs = set(read(ROOT/"collection-policy-history.json", {}).get("prior_pairs", []))
+    def meets_size(t):
+        return effective_lines(t["changed"]) >= line_minimum(t["repository"], t["wrong"], t["right"], prior_pairs)
+    tasks={s:assess(t) for s,t in tasks.items() if meets_size(t)
            if not re.search(r"\bexploit\b|\bCVE-\d|\bvulnerabilit(?:y|ies)\b|\bsecurity (?:fix(?:es)?|patch(?:es)?|advisory)\b|authentication bypass",
                             (t.get("title") or "")+" "+str(t.get("changed",{})),re.I)}
     reviewed={"reviewed","evidence_rule_reviewed"}
+    for t in tasks.values():
+        if collected_before_change(t["repository"], t["wrong"], t["right"], prior_pairs):
+            continue
+        chain = t.get("dependency_chain", [])
+        if t.get("level") in reviewed and not (
+                isinstance(chain, list) and all(isinstance(node, str) and node.strip() for node in chain)
+                and len({node.strip().casefold() for node in chain}) >= 3):
+            t["level"] = "dependency_review_required"
     outcomes=read(ROOT/"decisions.json",{})
     recipes=read(ROOT/"recipes.json",{})
     done={}; active=[]; blocked=[]; pending=[]
@@ -264,11 +280,13 @@ def cycle():
                 last=None
                 for task in [tasks[sha],*options.get(sha,[])]:
                     try:
+                        if not meets_size(task):
+                            raise Ineligible("below effective line threshold for this commit pair")
                         if task["wrong"] != tasks[sha]["wrong"]:
                             check_range(task)
                         recipes[sha]=prepare(task,explicit)
                         chosen=dict(task)
-                        for field in ("level","category","difficulty_evidence"):
+                        for field in ("level","category","difficulty_evidence","dependency_chain"):
                             if tasks[sha].get(field) is not None:
                                 chosen[field]=tasks[sha][field]
                         tasks[sha]=chosen

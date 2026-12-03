@@ -1,0 +1,176 @@
+import base64
+import copy
+import hashlib
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from harbor_semantic_evidence import Sources, contexts, diff_files, priority
+from harbor_semantic_queue import verified
+
+
+DIFF = """diff --git a/load.py b/load.py
+@@ -1 +1 @@
+-value = ids[key]
++value = aliases.resolve(key)
+"""
+TEST = "assert deserialize(legacy_id) == message"
+DIAG = "AssertionError: legacy_id did not resolve"
+ROW = dict(wrong="a"*40, right="b"*40)
+
+
+class ReviewTests(unittest.TestCase):
+    def test_unchanged_test_can_prove_a_dependency(self):
+        packet = dict(ROW, diff=DIFF, diff_clipped=False, logs=[DIAG], source_context=[dict(
+            side="wrong", commit=ROW["wrong"], path="tests/test_load.py", lines=[TEST])])
+        verdict = dict(decision="hard", reason="legacy identifiers flow through the resolver",
+                       witness_lines=["value = aliases.resolve(key)"], historical_error=DIAG,
+                       dependency_chain=["alias", "deserializer", "message"],
+                       regression_constraint="current identifiers must keep working", edges=[
+                           dict(producer="alias", consumer="deserializer", side="right", path="load.py",
+                                quote="value = aliases.resolve(key)", effect="maps the old identifier"),
+                           dict(producer="deserializer", consumer="message", side="wrong", path="tests/test_load.py",
+                                quote=TEST, effect="the result must be the original message")])
+        self.assertIsNotNone(verified(verdict, packet, {}))
+        for field, value in (("path", "missing.py"), ("consumer", "elsewhere"), ("side", "right"), ("quote", "unrelated line")):
+            bad = copy.deepcopy(verdict)
+            bad["edges"][1][field] = value
+            self.assertIsNone(verified(bad, packet, {}))
+        unrelated = "diff --git a/ui.py b/ui.py\n@@ -0,0 +1 @@\n+paint_unrelated_widget()\n"
+        self.assertIsNone(verified(dict(verdict, witness_lines=["paint_unrelated_widget()"]),
+                                   dict(packet, diff=DIFF+unrelated), {}))
+        self.assertIsNone(verified(dict(verdict, historical_error="a different assertion"), packet, {}))
+        self.assertIsNone(verified(dict(verdict, decision="simple", sufficient_change="mechanical"),
+                                  dict(packet, diff_clipped=True), {}))
+
+    def test_repository_shape_is_only_a_scheduling_signal(self):
+        self.assertTrue(priority({"load.py": 14, "map.py": 6}))
+        self.assertFalse(priority({"tests/test_load.py": 123, "map.py": 8}))
+        self.assertFalse(priority({"generated.pb.go": 100, "map.go": 19}))
+
+    def test_exact_commit_context_contains_unchanged_failure_test(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("harbor_semantic_evidence.fetch", side_effect=AssertionError("network")):
+            root = Path(tmp)
+            def git(*args):
+                return subprocess.check_output(["git", "-C", tmp, *args]).decode().strip()
+            git("init", "-q")
+            git("config", "user.name", "fixture")
+            git("config", "user.email", "fixture@example.invalid")
+            (root/"tests").mkdir()
+            (root/"tests/test_load.py").write_text(TEST+"\n")
+            (root/"load.py").write_text("value = ids[key]\n")
+            git("add", ".")
+            git("commit", "-qm", "wrong")
+            wrong = git("rev-parse", "HEAD")
+            (root/"load.py").write_text("value = aliases.resolve(key)\n")
+            git("commit", "-qam", "fixed")
+            right = git("rev-parse", "HEAD")
+            (root/"load.py").write_text("dirty worktree must never enter evidence")
+            reader = Sources("org/repo", root/".git", root/"cache")
+            row = dict(wrong=wrong, right=right)
+            ctx = contexts(row, reader, diff_files(DIFF), "tests/test_load.py\n"+DIAG)
+            self.assertEqual(len(ctx), 4)
+            self.assertEqual({item["lines"][0] for item in ctx if item["path"].startswith("tests/")}, {TEST})
+            self.assertEqual([item["lines"] for item in ctx if item["path"]=="load.py"],
+                             [["value = ids[key]"], ["value = aliases.resolve(key)"]])
+            self.assertIn("+value = aliases.resolve(key)", reader.complete_diff(wrong,right,root))
+
+    def test_remote_evidence_is_cached_by_git_object_and_verified(self):
+        data = b"existing regression assertion\n"
+        oid = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
+        blob = dict(sha=oid,encoding="base64",content=base64.b64encode(data).decode())
+        with tempfile.TemporaryDirectory() as tmp:
+            reader = Sources("org/repo", Path(tmp)/"absent", Path(tmp)/"cache")
+            with patch("harbor_semantic_evidence.fetch", return_value=blob) as fetch:
+                self.assertEqual(reader.blob(oid), reader.blob(oid))
+                fetch.assert_called_once()
+            with patch("harbor_semantic_evidence.fetch", return_value=dict(blob,sha="0"*40)):
+                with self.assertRaisesRegex(ValueError, "checksum"):
+                    reader.blob("0"*40)
+
+    def test_static_positive_is_only_a_suggestion(self):
+        import json
+        import harbor_difficulty_worker as worker
+        row = dict(ROW, repository="org/repo", workflows={"ci.yml":"sample"})
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder/"evidence.json").write_text(json.dumps(dict(inputs={})))
+            with patch.object(worker, "directory", return_value=folder), patch.object(
+                    worker, "decide", return_value=("hard", {"decision":"hard"})):
+                self.assertEqual(worker.process(row, 20), "static_chain_found")
+            self.assertEqual(json.loads((folder/"difficulty.json").read_text())["suggested_chain"]["decision"], "hard")
+
+    def test_manual_hold_exits_before_contacting_github_or_starting_workers(self):
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/"harbor-intake").mkdir()
+            (root/"harbor-intake/user-hold.json").write_text("{}")
+            for name in ("gh","python3"):
+                executable = root/name
+                executable.write_text("#!/bin/sh\ntouch \"$HARDCI_STATE_DIR/started\"\nexit 1\n")
+                executable.chmod(0o755)
+            env = dict(os.environ, HARDCI_STATE_DIR=tmp, PATH=f"{tmp}:{os.environ['PATH']}")
+            subprocess.run(["bash", str(Path(__file__).resolve().parents[1]/"run.sh")], env=env,
+                           check=True, capture_output=True, timeout=5)
+            self.assertFalse((root/"started").exists())
+
+    def test_numbered_diagnostic_and_source_ids_bind_to_originals(self):
+        from harbor_citations import Citations
+        from harbor_semantic_queue import check_result
+        packet = dict(ROW, diff=DIFF, diff_clipped=False, logs=[DIAG], diagnostics=[DIAG,"not in the log"],
+                      source_context=[dict(side="wrong", commit=ROW["wrong"], path="tests/test_load.py",
+                                           first_line=55, lines=[TEST])])
+        refs = Citations(packet)
+        self.assertEqual(refs.prompt_packet()["diagnostics"], {"L1":DIAG})
+        self.assertEqual(refs.resolve("D4", path="load.py", side="right", changed=True),"value = aliases.resolve(key)")
+        self.assertIsNone(refs.resolve("D4", side="wrong"))
+        self.assertEqual(refs.resolve("S1.55", side="wrong"), TEST)
+        self.assertIsNone(refs.resolve("S1.55", changed=True))
+        self.assertEqual(refs.resolve("aliases.resolve(key)",path="load.py",side="right"),"value = aliases.resolve(key)")
+        simple = dict(decision="simple",historical_error="L1",reason="bad map",witness_lines=["D4"],
+                      sufficient_change="resolve legacy keys")
+        verdict, issue = check_result(simple,packet,{})
+        self.assertIsNone(issue)
+        self.assertEqual((verdict["historical_error"], verdict["witness_lines"]), (DIAG,["value = aliases.resolve(key)"]))
+        self.assertEqual(check_result(dict(simple,historical_error="L2"),packet,{})[1],"unverified_historical_error")
+        self.assertEqual(check_result(dict(simple,witness_lines=["S1.55"]),packet,{})[1],"unverified_changed_line")
+        packet["diff"] += "+another_value = aliases.resolve(key)\n"
+        self.assertIsNone(Citations(packet).resolve("aliases.resolve(key)",side="right"))
+
+    def test_disjoint_source_windows_do_not_drop_later_hunk(self):
+        from unittest.mock import Mock
+        src = Mock()
+        src.tree.return_value = {f"module{i}.py":"blob" for i in range(8)}
+        src.blob.return_value = "\n".join(f"return function_{i}(arg)" for i in range(200))
+        files = {p:["@@ -4 +4 @@", "@@ -155 +155 @@"] for p in src.tree.return_value}
+        snippets = contexts(ROW, src, files, "historical exception")
+        self.assertEqual(len({s["path"] for s in snippets}),8)
+        for side in ("right","wrong"):
+            self.assertTrue(any("return function_154(arg)" in s["lines"] for s in snippets if s["side"]==side))
+
+    def test_missing_remote_quota_preserves_local_evidence_without_repeated_requests(self):
+        from scan_workflow_runs import AccessDenied
+        with tempfile.TemporaryDirectory() as tmp, patch("harbor_semantic_evidence.fetch", side_effect=AccessDenied("paused")) as remote:
+            reader = Sources("org/repo", Path(tmp)/"missing", Path(tmp)/"cache")
+            self.assertEqual(reader.tree(ROW["wrong"]), {})
+            self.assertEqual(reader.tree(ROW["right"]), {})
+            self.assertTrue(reader.remote_deferred)
+            remote.assert_called_once()
+
+    def test_file_line_anchor_and_followup_contexts_recover_missing_hop(self):
+        from unittest.mock import Mock
+        from harbor_semantic_evidence import followup_contexts
+        src = Mock()
+        src.tree.return_value = {"src/test_verify.ts": "b1", "src/dispatcher.ts": "b2"}
+        blobs = {
+            "b1": "\n".join(f"const line_{i} = {i};" for i in range(1, 320)),
+            "b2": "\n".join(["export function dispatchAggregate(x) {", "  return computeMin(x);", "}"]),
+        }
+        src.blob.side_effect = lambda oid: blobs[oid]
+        excerpts = contexts(ROW, src, {}, "AssertionError at src/test_verify.ts:250:12")
+        self.assertTrue(any("const line_250 = 250;" in e["lines"] for e in excerpts if e["path"] == "src/test_verify.ts"))
+        extra = followup_contexts(ROW, src, ["dispatchAggregate"], excerpts, ["src/min.ts"])
+        self.assertTrue(any(e["path"] == "src/dispatcher.ts" for e in extra))

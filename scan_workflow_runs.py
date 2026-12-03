@@ -16,8 +16,8 @@ from replay import OWNER, ROOT, record_backoff, save
 
 STORE = ROOT / "harvest" / "readonly-scan"
 ACCOUNT = OWNER
-RESERVE = 300
-WORKERS = 6
+RESERVE = 100
+WORKERS = max(1, min(16, int(os.environ.get("HARDCI_SCAN_WORKERS", "6"))))
 REFRESH = 15 * 60
 BALANCE_CHECK = 120
 
@@ -26,8 +26,11 @@ class AccessDenied(Exception):
     pass
 
 
-def request(endpoint):
-    proc = subprocess.run(["gh", "api", "--include", endpoint], capture_output=True,
+def request(endpoint, *, diff=False):
+    args = ["gh", "api", "--include", endpoint]
+    if diff:
+        args += ["-H", "Accept: application/vnd.github.diff"]
+    proc = subprocess.run(args, capture_output=True,
                           timeout=40)
     raw = proc.stdout.replace(b"\r\n", b"\n")
     header, _, body = raw.partition(b"\n\n")
@@ -48,7 +51,7 @@ def request(endpoint):
         if any(code in status for code in ("401", "403", "429")):
             raise AccessDenied(f"GitHub 返回 {status}，请查看账号状态或限流提示。")
         raise RuntimeError(status or "GitHub connection failed")
-    return json.loads(body), remaining
+    return (body if diff else json.loads(body)), remaining
 
 
 def pause(reason, remaining, session):
@@ -70,7 +73,7 @@ def scan(target, cutoff):
     repo, workflow = target
     endpoint = f"repos/{repo}/actions/workflows/{Path(workflow).name}/runs?"
     reserve_request(endpoint)
-    page, remaining = request(endpoint + urlencode({"per_page": 50, "created": ">=" + cutoff}))
+    page, remaining = request(endpoint + urlencode({"event": "pull_request", "status": "completed", "per_page": 100, "created": ">=" + cutoff}))
     rows = page["workflow_runs"]
     if any(r["repository"]["full_name"].casefold() != repo.casefold() or
            r["path"] != workflow for r in rows):
@@ -91,7 +94,10 @@ def reserve_request(endpoint):
         path = STORE / "budget.json"
         budget = read(path, {})
         now = time.time()
-        if now - budget.get("sampled", 0) >= 15 or now >= budget.get("reset", 0):
+        # Near the floor, reconcile every reservation with GitHub. The account
+        # can also be used by clients outside our cross-process ledger.
+        near_floor = budget.get("remaining", 0) <= RESERVE + 64
+        if near_floor or now - budget.get("sampled", 0) >= 15 or now >= budget.get("reset", 0):
             try:
                 fresh = request("rate_limit")[0]["resources"]["core"]
             except AccessDenied as exc:
@@ -102,7 +108,8 @@ def reserve_request(endpoint):
                 remaining = min(remaining, budget["remaining"])
             budget = dict(remaining=remaining, reset=fresh["reset"], sampled=now)
         if budget["remaining"] <= RESERVE:
-            pause(f"扫描和验收已到 {RESERVE} 次核心 API 预留线。",
+            save(path, budget)
+            pause(f"远程采集已到 {RESERVE} 次核心 API 预留线，本地工作继续。",
                   budget["remaining"], os.environ.get("HARDCI_NOTIFY_SESSION"))
             raise AccessDenied("核心 API 额度到达预留线")
         if endpoint not in ("rate_limit", "graphql") and not endpoint.startswith("search/"):
@@ -110,13 +117,21 @@ def reserve_request(endpoint):
         save(path, budget)
 
 
-def schedule(progress, now):
+def head_poll_interval(previous, rows, found):
+    # A new run or an updated attempt restores the fast cadence even if no pair formed.
+    revision = [[r["id"], r.get("run_attempt"), r["updated_at"], r.get("conclusion")] for r in rows]
+    unchanged = not found and previous.get("revision") == revision
+    interval = min(4 * REFRESH, previous.get("interval", REFRESH) * 2) if unchanged else REFRESH
+    return {"revision": revision, "interval": interval}
+
+
+def schedule(progress, now, polling):
     from campaign import read
-    from harvest import SCREEN_POLICY, STORE as harvest_store
+    from harvest import CURSOR_POLICIES, STORE as harvest_store
     tasks = read(ROOT / "accepted.json", [])
     heads = sorted({(t["repository"], w["workflow"]) for t in tasks for w in t["workflows"]})
     jobs = [("head", repo, workflow) for repo, workflow in heads
-            if now - progress.get("/".join((repo, workflow)), 0) >= REFRESH]
+            if now - progress.get(repo + "/" + workflow, 0) >= polling.get(repo + "/" + workflow, {}).get("interval", REFRESH)]
     repos = {repo for repo, _ in heads}
     recipes = read(ROOT / "recipes.json", {})
     for path in (ROOT / "plans").glob("*.json"):
@@ -127,7 +142,7 @@ def schedule(progress, now):
         indexed = harvest_store / "cached-pairs" / (slug + ".json")
         mark = read(harvest_store / "windows" / (slug + "--1.json"), {})
         if indexed.exists() and mark.get("retry", 0) <= now:
-            cursor = mark.get("cursor", 0) if mark.get("range_policy") == SCREEN_POLICY else 0
+            cursor = mark.get("cursor", 0) if mark.get("range_policy") in CURSOR_POLICIES else 0
             if cursor < len(read(indexed)["leads"]):
                 yield ("archive", repo, -1)
         for week in range(13):
@@ -137,22 +152,35 @@ def schedule(progress, now):
                     not mark.get("done") or now - mark_path.stat().st_mtime >= 7 * 86400):
                 yield ("window", repo, week)
 
+    from harbor_repo_health import blocked_repos
+    from harvest import REPOS as CURATED_REPOS
+    flaky_blocked = blocked_repos(ROOT)
+    curated_set = {r.casefold() for r in CURATED_REPOS}
+    harbor_acc_dir = ROOT / "harbor-intake" / "campaign-100" / "accepted"
+    harbor_accepted = {p.parent.name.replace("__", "/", 1).casefold()
+                       for p in harbor_acc_dir.glob("*/*.json")} if harbor_acc_dir.is_dir() else set()
+
     primary = []
     for repo in sorted(repos):
+        if repo.casefold() in flaky_blocked:
+            continue
         coverage = read(harvest_store / "coverage" / (repo.replace("/", "__") + ".json"), {})
         if coverage.get("policy") != 3 or coverage.get("workflows") != 0:
             primary.extend(work_for(repo))
     jobs.extend(sorted(primary, key=lambda job: job[2]))
 
     # Keep spare repositories in the queue before a worker finishes its last primary job.
+    # Skip circuit-broken flaky repos and prioritize curated/proven-good repos.
     known = {repo.casefold() for repo in repos}
     coverage_files = sorted((harvest_store / "coverage").glob("*.json"))
     if coverage_files:
         offset = (int(now // 30) * WORKERS) % len(coverage_files)
+        rotated = coverage_files[offset:] + coverage_files[:offset]
+        rotated.sort(key=lambda p: not (p.stem.replace("__", "/", 1).casefold() in (harbor_accepted | curated_set)))
         spare = 0
-        for path in coverage_files[offset:] + coverage_files[:offset]:
+        for path in rotated:
             repo = path.stem.replace("__", "/", 1)
-            if repo.casefold() in known:
+            if repo.casefold() in known or repo.casefold() in flaky_blocked:
                 continue
             coverage = read(path, {})
             if coverage.get("policy") != 3 or not coverage.get("workflows"):
@@ -167,12 +195,11 @@ def schedule(progress, now):
     # A fresh checkout has no learned coverage. Probe established public CI repositories
     # through the same eligibility checks, and give learned work priority on later scans.
     if len({job[1] for job in jobs}) < WORKERS * 4:
-        from harvest import REPOS
-        sources = list(dict.fromkeys(REPOS + read(harvest_store / "repositories.json", {}).get("repos", [])))
+        sources = list(dict.fromkeys(CURATED_REPOS + read(harvest_store / "repositories.json", {}).get("repos", [])))
         busy = {j[1].casefold() for j in jobs}
         for repo in sources:
             coverage = harvest_store / "coverage" / (repo.replace("/", "__", 1) + ".json")
-            if repo.casefold() in busy or coverage.exists():
+            if repo.casefold() in busy or repo.casefold() in flaky_blocked or coverage.exists():
                 continue
             job = next(work_for(repo), None)
             if job:
@@ -190,14 +217,20 @@ def run():
     session = os.environ.get("HARDCI_NOTIFY_SESSION")
     progress_file = STORE / "progress.json"
     progress = read(progress_file, {})
+    polling_file = STORE / "head-polling.json"
+    polling = read(polling_file, {})
     replay.before_api_request = reserve_request
     refresh_at = 0
     search_at = 0
+    discovery_job = ("discover", "", None)
     outstanding = {}
     retry_at = {}
     heads, queue = [], deque()
+    from harbor_intake import campaign_target_reached
     with ThreadPoolExecutor(max_workers=WORKERS) as pool:
         while not (STORE / "pause.json").exists():
+            if campaign_target_reached():
+                return
             try:
                 now = time.time()
                 backoff = read(ROOT / "api-backoff.json", {}).get("until", 0) - now
@@ -213,7 +246,7 @@ def run():
                         reserve_request("user")
                         if request("user")[0]["login"] != ACCOUNT:
                             raise AccessDenied("GitHub API 身份与指定账号不符")
-                    heads, queue = schedule(progress, now)
+                    heads, queue = schedule(progress, now, polling)
                     active_jobs = set(outstanding.values())
                     queue = deque(job for job in queue if job not in active_jobs)
                     refresh_at = now + 30
@@ -222,13 +255,21 @@ def run():
                     kind, repo, item = outstanding.pop(future)
                     try:
                         result = future.result()
-                        if kind == "head":
+                        if kind == "discover":
+                            if result:
+                                refresh_at = now
+                            else:
+                                search_at = now + REFRESH
+                        elif kind == "head":
                             rows, _ = result
                             groups = defaultdict(dict)
                             for row in rows:
                                 add_run(groups, repo, cutoff, row)
                             found = append_leads(repo, groups)
-                            progress[repo + "/" + item] = now
+                            key = repo + "/" + item
+                            polling[key] = head_poll_interval(polling.get(key, {}), rows, found)
+                            save(polling_file, polling)
+                            progress[key] = now
                             save(progress_file, progress)
                             print(f"head {repo} {item}; new run pairs {found}", flush=True)
                     except AccessDenied:
@@ -247,12 +288,17 @@ def run():
                         continue
                     if retry_at.get(job, 0) > now:
                         continue
-                    if kind == "head" and now - progress.get(repo + "/" + item, 0) < REFRESH:
+                    if kind == "head" and now - progress.get(repo + "/" + item, 0) < polling.get(repo + "/" + item, {}).get("interval", REFRESH):
                         continue
                     future = (pool.submit(scan, (repo, item), cutoff) if kind == "head"
                               else pool.submit(work, (repo, item)))
                     outstanding[future] = job
                     busy.add(repo)
+                # Existing repo work has priority. A single search may use one spare slot.
+                if (len(outstanding) < WORKERS and discovery_job not in outstanding.values()
+                        and now >= max(search_at, retry_at.get(discovery_job, 0))):
+                    outstanding[pool.submit(expand)] = discovery_job
+                    search_at = now + 60
                 budget = read(STORE / "budget.json", {})
                 if not (STORE / "pause.json").exists():
                     save(STORE / "status.json", dict(account=ACCOUNT, state="running", workers=WORKERS,
@@ -263,10 +309,6 @@ def run():
                     wait(outstanding, timeout=5, return_when=FIRST_COMPLETED)
                 else:
                     reserve_request("rate_limit")
-                    if now >= search_at:
-                        search_at = now + REFRESH
-                        if expand():
-                            refresh_at = now
                     time.sleep(5)
             except AccessDenied as exc:
                 if not (STORE / "pause.json").exists():

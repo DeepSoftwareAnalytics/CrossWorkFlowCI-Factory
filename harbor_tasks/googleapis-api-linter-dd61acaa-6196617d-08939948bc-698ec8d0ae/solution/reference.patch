@@ -1,0 +1,83 @@
+diff --git a/rules/aip0133/response_message_name.go b/rules/aip0133/response_message_name.go
+index 5dad6e2..f7f6c23 100644
+--- a/rules/aip0133/response_message_name.go
++++ b/rules/aip0133/response_message_name.go
+@@ -30,12 +30,14 @@ var outputName = &lint.MethodRule{
+ 	LintMethod: func(m *desc.MethodDescriptor) []lint.Problem {
+ 		want := utils.GetResourceMessageName(m, "Create")
+ 
+-		// If this is an LRO, then use the annotated response type instead of
+-		// the actual RPC return type.
+-		got := m.GetOutputType().GetName()
+-		if utils.IsOperation(m.GetOutputType()) {
+-			got = utils.GetOperationInfo(m).GetResponseType()
++		// Load the response type, resolving the
++		// `google.longrunning.OperationInfo.response_type` if necessary.
++		resp := utils.GetResponseType(m)
++		if resp == nil {
++			// If we can't resolve it, let the AIP-151 rule warn about this.
++			return nil
+ 		}
++		got := resp.GetName()
+ 
+ 		// Rule check: Establish that for methods such as `CreateFoo`, the response
+ 		// message should be named `Foo`
+diff --git a/rules/aip0134/response_message_name.go b/rules/aip0134/response_message_name.go
+index dcdc378..caa2c7f 100644
+--- a/rules/aip0134/response_message_name.go
++++ b/rules/aip0134/response_message_name.go
+@@ -32,12 +32,15 @@ var responseMessageName = &lint.MethodRule{
+ 		// Rule check: Establish that for methods such as `UpdateFoo`, the response
+ 		// message is `Foo` or `google.longrunning.Operation`.
+ 		want := strings.Replace(m.GetName(), "Update", "", 1)
+-		got := m.GetOutputType().GetName()
+ 
+-		// If the return type is an LRO, use the annotated response type instead.
+-		if utils.IsOperation(m.GetOutputType()) {
+-			got = utils.GetOperationInfo(m).GetResponseType()
++		// Load the response type, resolving the
++		// `google.longrunning.OperationInfo.response_type` if necessary.
++		resp := utils.GetResponseType(m)
++		if resp == nil {
++			// If we can't resolve it, let the AIP-151 rule warn about this.
++			return nil
+ 		}
++		got := resp.GetName()
+ 
+ 		// Return a problem if we did not get the expected return name.
+ 		//
+diff --git a/rules/internal/utils/find.go b/rules/internal/utils/find.go
+index b932e3c..4620259 100644
+--- a/rules/internal/utils/find.go
++++ b/rules/internal/utils/find.go
+@@ -25,10 +25,19 @@ import (
+ // FindMessage looks for a message in a file and all imports within the
+ // same package.
+ func FindMessage(f *desc.FileDescriptor, name string) *desc.MessageDescriptor {
++	// Default to using the current file's package.
++	pkg := f.GetPackage()
++
+ 	// FileDescriptor.FindMessage requires fully-qualified message names;
+ 	// attempt to infer that.
+-	if !strings.Contains(name, ".") && f.GetPackage() != "" {
+-		name = f.GetPackage() + "." + name
++	if !strings.Contains(name, ".") {
++		if pkg != "" {
++			name = pkg + "." + name
++		}
++	} else if !strings.HasPrefix(name, pkg+".") {
++		// If value is fully qualified, but from a different package,
++		// accommodate that.
++		pkg = name[:strings.LastIndex(name, ".")]
+ 	}
+ 
+ 	// Attempt to find the message in the file provided.
+@@ -39,7 +48,7 @@ func FindMessage(f *desc.FileDescriptor, name string) *desc.MessageDescriptor {
+ 	// Attempt to find the message in any dependency files if they are in the
+ 	// same package.
+ 	for _, dep := range f.GetDependencies() {
+-		if f.GetPackage() == dep.GetPackage() {
++		if pkg == dep.GetPackage() {
+ 			if m := FindMessage(dep, name); m != nil {
+ 				return m
+ 			}

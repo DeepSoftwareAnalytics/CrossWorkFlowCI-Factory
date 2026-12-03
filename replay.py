@@ -10,11 +10,11 @@ import subprocess
 import time
 from pathlib import Path
 
-import yaml
+from workflow_yaml import load_workflow
 from job_matching import descriptors, replay_target
 
 ROOT = Path(os.environ.get("HARDCI_STATE_DIR", Path(__file__).resolve().parent / "state")).expanduser().resolve()
-SOURCE = ROOT / "archive"
+SOURCE = Path(os.environ.get("HARDCI_ARCHIVE_DIR", ROOT / "archive")).expanduser().resolve()
 STATE = ROOT / "runs"
 OWNER = os.environ.get("HARDCI_OWNER", "")
 # Installed only by the hosted verifier; local evidence readers also import this module.
@@ -136,7 +136,7 @@ def submit(task, recipe, folder, verified_fork=None):
     # Replace only the event stanza. Both source trees run exactly the same jobs.
     new, count = re.subn(r"(?m)^on:[^\n]*\n(?:[ \t]+[^\n]*\n|\n)*",
                          'on:\n  push:\n    branches: ["hardci300-*"]\n\n', yml, count=1)
-    parsed, actual = [yaml.load(t, Loader=yaml.BaseLoader) for t in (yml,new)]
+    parsed, actual = [load_workflow(t) for t in (yml,new)]
     assert count == 1 and {k:v for k,v in parsed.items() if k!="on"} == {k:v for k,v in actual.items() if k!="on"}
     assert actual["on"] == {"push":{"branches":["hardci300-*"]}}
     folder.mkdir(parents=True, exist_ok=True)
@@ -304,7 +304,7 @@ def other_failures(task,row,job,all_jobs,directory):
         item=dict(job=current["name"],matched=False)
         details.append(item)
         if current["conclusion"]=="cancelled":
-            workflow=yaml.load((directory.parents[1]/"replay.yml").read_text(),Loader=yaml.BaseLoader)
+            workflow=load_workflow((directory.parents[1]/"replay.yml").read_text())
             cause=matrix_cause(workflow,job["name"],current["name"])
             if cause:
                 annotations=directory/f"annotations-{current['id']}.json"
@@ -429,7 +429,7 @@ def inspect(task, recipe, folder, recent=None):
     has_renames = any(j.get("rename_proof") for j in wf["jobs"])
     replay_jobs = wf["jobs"]
     if has_renames:
-        frozen = yaml.load((folder/"replay.yml").read_bytes(), Loader=yaml.BaseLoader)
+        frozen = load_workflow((folder/"replay.yml").read_bytes())
         definitions = descriptors(frozen)
     proof_version = 4 if has_renames else 3
     needles=recipe["diagnostics"][task["right"]]
@@ -490,7 +490,7 @@ def inspect(task, recipe, folder, recent=None):
             continue
         job=expected[0]
         if side=="wrong" and job["conclusion"]=="cancelled":
-            wf=yaml.load((folder/"replay.yml").read_text(),Loader=yaml.BaseLoader)
+            wf=load_workflow((folder/"replay.yml").read_text())
             siblings=[j for j in js["jobs"] if j["conclusion"]=="failure" and matrix_cause(wf,j["name"],job["name"])]
             original_block=unittest_failure_block(original,needles)
             pytest_blocks=pytest_exception_evidence(original,task["changed"]) if needles[0][0]=="FAILED" else {}
