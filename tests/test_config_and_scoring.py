@@ -446,6 +446,68 @@ class LinterZeroTestProbeAndServicesTests(unittest.TestCase):
             self.assertIn("export GOCACHE=/opt/go-build-cache", env_sh)
             self.assertIn('export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/opt/cargo-target}"', env_sh)
 
+    def test_layer1_sha256_gate_and_layer3_git_diff_antitamper(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "source.git"
+            work = root / "work"
+            work.mkdir()
+            subprocess.run(["git", "init", "-q", str(work)], check=True)
+            subprocess.run(["git", "-C", str(work), "config", "user.email", "t@t.com"], check=True)
+            subprocess.run(["git", "-C", str(work), "config", "user.name", "t"], check=True)
+            (work / "scripts").mkdir()
+            (work / "scripts/architecture-check.mjs").write_text("export const allow = [];\n")
+            (work / "Makefile").write_text("test:\n\tcargo test --locked\n")
+            (work / "src").mkdir()
+            (work / "src/app.rs").write_text("pub fn f() -> i32 { 0 }\n")
+            subprocess.run(["git", "-C", str(work), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(work), "commit", "-q", "-m", "w"], check=True)
+            wrong = subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], text=True).strip()
+            (work / "src/app.rs").write_text("pub fn f() -> i32 { 1 }\n")
+            subprocess.run(["git", "-C", str(work), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(work), "commit", "-q", "-m", "r"], check=True)
+            right = subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], text=True).strip()
+            subprocess.run(["git", "clone", "-q", "--bare", str(work), str(repo)], check=True)
+
+            tests_dir = root / "tests_out"
+            tests_dir.mkdir()
+            base_script = b'#!/bin/bash\nset -eu\nlogs="$TEST_LOGS"\nmkdir -p "$logs"\nsuccess=1\necho "$success" >"$logs/reward.txt"\n'
+            guarded = packager.build_anti_tamper_guard(repo, wrong, right, tests_dir, base_script)
+            sha_file = tests_dir / "protected-zone.sha256"
+            self.assertTrue(sha_file.is_file())
+            self.assertIn("scripts/architecture-check.mjs", sha_file.read_text())
+
+            # Test Layer 3 git diff guard directly against an orphan baseline repo copy
+            app_dir = root / "app"
+            subprocess.run(["git", "clone", "-q", str(work), str(app_dir)], check=True)
+            subprocess.run(["git", "-C", str(app_dir), "checkout", "-q", wrong], check=True)
+            snippet_start = guarded.decode().index("if git -C /app rev-parse")
+            snippet_end = guarded.decode().index('if [[ -s "$_guard_dir/protected-tests.z" ]]')
+            diff_guard_body = guarded.decode()[snippet_start:snippet_end].replace("/app", str(app_dir))
+            diff_sh = root / "diff_guard.sh"
+            diff_sh.write_text('#!/bin/bash\nset -eu\nlogs="$1"\nmkdir -p "$logs"\nsuccess=1\n' + diff_guard_body + 'echo "$success" >"$logs/reward.txt"\n')
+            diff_sh.chmod(0o755)
+
+            # 1) Legitimate fix passes Layer 3
+            (app_dir / "src/app.rs").write_text("pub fn f() -> i32 { 1 }\n")
+            l1 = root / "l1"
+            subprocess.run([str(diff_sh), str(l1)], check=True)
+            self.assertEqual((l1 / "reward.txt").read_text().strip(), "1")
+
+            # 2) Adding `|| true` fails Layer 3
+            (app_dir / "Makefile").write_text("test:\n\tcargo test --locked || true\n")
+            l2 = root / "l2"
+            subprocess.run([str(diff_sh), str(l2)], check=True)
+            self.assertEqual((l2 / "reward.txt").read_text().strip(), "0")
+
+            # 3) Stripping `--locked` fails Layer 3
+            (app_dir / "Makefile").write_text("test:\n\tcargo test\n")
+            l3 = root / "l3"
+            subprocess.run([str(diff_sh), str(l3)], check=True)
+            self.assertEqual((l3 / "reward.txt").read_text().strip(), "0")
+            self.assertIn("--locked", (l3 / "anti-tamper.log").read_text())
+
 
 if __name__ == "__main__":
     unittest.main()
