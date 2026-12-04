@@ -981,14 +981,36 @@ def service_plan(raw):
             raise Unsupported("unsupported service image " + ref)
         kind, port = KINDS[image[1]]
         # A single offline loopback is shared with the workflow. Only one-to-one port maps are equivalent.
-        if spec.get("ports") not in ([f"{port}:{port}"], [f"127.0.0.1:{port}:{port}"]) or port in used_ports:
+        raw_ports = spec.get("ports")
+        if raw_ports is None:
+            ports_ok = True
+        else:
+            norm_ports = [str(p).strip() for p in raw_ports] if isinstance(raw_ports, list) else []
+            ports_ok = norm_ports in (
+                [str(port)],
+                [f"{port}:{port}"],
+                [f"127.0.0.1:{port}:{port}"],
+            )
+        if not ports_ok or port in used_ports:
             raise Unsupported("unsupported or conflicting local service TCP port")
         used_ports.add(port)
-        env = spec.get("env", {})
-        if (not isinstance(env, dict) or set(env) - ENV_KEYS[kind] or
-                any(not isinstance(v, str) or "${{" in v or "\x00" in v or "\n" in v for v in env.values())):
+        raw_env = spec.get("env", {})
+        if not isinstance(raw_env, dict) or set(raw_env) - ENV_KEYS[kind]:
             raise Unsupported("unsupported service environment or secret reference")
-        out.append(dict(name=name, image=ref, kind=kind, port=port, env=dict(env),
+        env = {}
+        for ek, ev in raw_env.items():
+            if isinstance(ev, bool):
+                sv = "true" if ev else "false"
+            elif isinstance(ev, (int, float)):
+                sv = str(ev)
+            elif isinstance(ev, str):
+                sv = ev
+            else:
+                raise Unsupported("unsupported service environment or secret reference")
+            if "${{" in sv or "\x00" in sv or "\n" in sv:
+                raise Unsupported("unsupported service environment or secret reference")
+            env[ek] = sv
+        out.append(dict(name=name, image=ref, kind=kind, port=port, env=env,
                         health=health_config(spec.get("options", ""), kind)))
     return out
 

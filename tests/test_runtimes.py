@@ -443,6 +443,19 @@ class ModelBuildTest(unittest.TestCase):
 
 
 
+    def test_service_plan_accepts_bare_or_omitted_ports_and_typed_env(self):
+        from cwci.runtimes import service_plan
+        plans = service_plan({
+            "db": {"image": "mariadb:11", "env": {"MYSQL_ALLOW_EMPTY_PASSWORD": True, "MYSQL_DATABASE": "ci"}},
+            "cache": {"image": "valkey/valkey:8", "ports": [6379]},
+            "broker": {"image": "apache/kafka:3.8", "ports": ["9092:9092"], "env": {"KAFKA_NODE_ID": 1}},
+        })
+        by_name = {p["name"]: p for p in plans}
+        self.assertEqual(by_name["db"]["env"]["MYSQL_ALLOW_EMPTY_PASSWORD"], "true")
+        self.assertEqual(by_name["cache"]["port"], 6379)
+        self.assertEqual(by_name["broker"]["env"]["KAFKA_NODE_ID"], "1")
+
+
 if __name__ == "__main__":
     import unittest
     unittest.main()

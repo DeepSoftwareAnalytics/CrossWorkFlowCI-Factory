@@ -1696,14 +1696,20 @@ def append_leads(repo,groups):
                     # Passing run required manual re-run (run_attempt > 1) -> flaky workflow!
                     streak=[]
                     continue
-                # Path A: immediate failure -> success transition
                 last_f = streak[-1]
-                leads.append(dict(workflow=dict(id=wid,path=wpath),wrong=last_f,right=r,
-                                  fail_streak=len(streak),mining_path="path_a_pr_step"))
-                # Path B: full multi-failure streak span F_1 -> S when developer struggled >= 2 attempts
-                if len(streak) >= 2 and streak[0]["head_sha"] != last_f["head_sha"]:
+                prefer_first = bool((MINING_CONFIG.get("mining") or {}).get("prefer_first_fail_on_streak", True))
+                # Prefer first failure on streak (`prefer_first_fail_on_streak`) before falling back to last hop.
+                if prefer_first and len(streak) >= 2 and streak[0]["head_sha"] != last_f["head_sha"]:
                     leads.append(dict(workflow=dict(id=wid,path=wpath),wrong=streak[0],right=r,
                                       fail_streak=len(streak),mining_path="path_b_streak_span"))
+                    leads.append(dict(workflow=dict(id=wid,path=wpath),wrong=last_f,right=r,
+                                      fail_streak=len(streak),mining_path="path_a_pr_step"))
+                else:
+                    leads.append(dict(workflow=dict(id=wid,path=wpath),wrong=last_f,right=r,
+                                      fail_streak=len(streak),mining_path="path_a_pr_step"))
+                    if len(streak) >= 2 and streak[0]["head_sha"] != last_f["head_sha"]:
+                        leads.append(dict(workflow=dict(id=wid,path=wpath),wrong=streak[0],right=r,
+                                          fail_streak=len(streak),mining_path="path_b_streak_span"))
                 streak=[]
             else:
                 streak=[]

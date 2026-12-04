@@ -4,24 +4,7 @@ logs=/logs/verifier
 mkdir -p "$logs"
 echo 0 > "$logs/reward.txt"
 success=1
-# Protected-zone integrity check & rollback: verify SHA-256 of unchanged CI/architecture gates, then restore
-_guard_dir="$(dirname "$(realpath "$0")")"
-if [[ -s "$_guard_dir/protected-zone.sha256" ]]; then
-  if ! sha256sum -c --status "$_guard_dir/protected-zone.sha256" 2>/dev/null; then
-    echo "Anti-tamper violation: protected CI/architecture gate or baseline config modified" >>"$logs/anti-tamper.log"
-    success=0
-  fi
-fi
-if [[ -s "$_guard_dir/absent-runner-configs.z" ]]; then
-  while IFS= read -r -d '' _acfg; do
-    if [[ -e "/app/$_acfg" ]]; then
-      rm -rf -- "/app/$_acfg"
-    fi
-  done <"$_guard_dir/absent-runner-configs.z"
-fi
-if [[ -s "$_guard_dir/protected-zone.tar" ]]; then
-  tar -xf "$_guard_dir/protected-zone.tar" -C /app
-fi
+_cwci_run_suite() {
 set +e
 (
 set -e
@@ -115,6 +98,26 @@ rc=$?
 set -e
 echo "$rc" >"$logs/job-2.exit"
 if [[ $rc != 0 ]]; then success=0; fi
+}
+# Protected-zone integrity check & rollback: verify SHA-256 of unchanged CI/architecture gates, then restore
+_guard_dir="$(dirname "$(realpath "$0")")"
+if [[ -s "$_guard_dir/protected-zone.sha256" ]]; then
+  if ! sha256sum -c --status "$_guard_dir/protected-zone.sha256" 2>/dev/null; then
+    echo "Anti-tamper violation: protected CI/architecture gate or baseline config modified" >>"$logs/anti-tamper.log"
+    success=0
+  fi
+fi
+if [[ -s "$_guard_dir/absent-runner-configs.z" ]]; then
+  while IFS= read -r -d '' _acfg; do
+    if [[ -e "/app/$_acfg" ]]; then
+      rm -rf -- "/app/$_acfg"
+    fi
+  done <"$_guard_dir/absent-runner-configs.z"
+fi
+if [[ -s "$_guard_dir/protected-zone.tar" ]]; then
+  tar -xf "$_guard_dir/protected-zone.tar" -C /app
+fi
+_cwci_run_suite
 # Anti-reward-hacking probe: static baseline git-diff audit + test deletion, assertion stripping, suppression, zero-test checks
 _guard_dir="$(dirname "$(realpath "$0")")"
 if git -C /app rev-parse --is-inside-work-tree >/dev/null 2>&1; then
@@ -163,5 +166,23 @@ if [[ "$success" -eq 1 ]]; then
       success=0
     fi
   fi
+fi
+# Phase 2: Official pass_sha test overlay re-verification (locks authoritative new/modified regression tests)
+_guard_dir="$(dirname "$(realpath "$0")")"
+if [[ "$success" -eq 1 && ( -s "$_guard_dir/official_tests.tar" || -s "$_guard_dir/official-tests-deleted.z" ) ]]; then
+  _orig_logs="$logs"
+  _p2_logs="$logs/phase2-official-tests"
+  mkdir -p "$_p2_logs"
+  if [[ -s "$_guard_dir/official-tests-deleted.z" ]]; then
+    while IFS= read -r -d '' _dtf; do
+      rm -f -- "/app/$_dtf"
+    done <"$_guard_dir/official-tests-deleted.z"
+  fi
+  if [[ -s "$_guard_dir/official_tests.tar" ]]; then
+    tar -xf "$_guard_dir/official_tests.tar" -C /app
+  fi
+  logs="$_p2_logs"
+  _cwci_run_suite
+  logs="$_orig_logs"
 fi
 echo "$success" >"$logs/reward.txt"

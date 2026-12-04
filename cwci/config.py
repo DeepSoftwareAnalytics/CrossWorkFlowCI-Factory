@@ -278,7 +278,13 @@ def compute_priority_score(
     if signals.get("signal_indirection") == "indirect_high_value":
         add(w.get("indirect_signal_bonus", 3), "indirect_signal")
     if signals.get("has_service_sidecar"):
-        add(w.get("service_sidecar_bonus", 4), "service_sidecar")
+        add(w.get("service_sidecar_bonus", 6), "service_sidecar")
+    if signals.get("cross_arch_or_multimod"):
+        add(w.get("cross_arch_multimod_bonus", 3), "cross_arch_multimod")
+    stars = int(signals.get("stars", 0) or 0)
+    if stars >= 1000:
+        star_pts = float(w.get("high_star_bonus", 2))
+        add(star_pts * (2 if stars >= 10000 else 1), f"stars:{stars}")
     if int(signals.get("num_commits", 1) or 1) >= 2:
         add(w.get("multi_commit_fix", 2), "multi_commit_fix")
 

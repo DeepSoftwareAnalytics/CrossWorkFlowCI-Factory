@@ -401,6 +401,16 @@ class AntiRewardHackingVerifierTest(unittest.TestCase):
                 guard_meta,
             )
             self.assertTrue(checklist["passed"])
+            # Compile-only plan with official_tests.tar must be rejected by Stage-2 checklist
+            with self.assertRaisesRegex(ValueError, "executes no test suite"):
+                stage2.verify_pre_packaging(
+                    {"repository": "org/repo", "wrong": wrong_sha, "right": right_sha},
+                    {"bases": {"python:3.12-bookworm": "python@sha256:" + "a" * 64}},
+                    [{"name": "build", "steps": [{"kind": "run", "name": "Build", "command": "make install-mock-balances"}]}],
+                    {"0": {"fragments": [["error"]]}},
+                    patch_bytes,
+                    guard_meta,
+                )
             self.assertEqual(checklist["offline_deterministic_feasible"]["max_verifier_sec"], 900.0)
             self.assertAlmostEqual(
                 stage2.verifier_duration_seconds({

@@ -376,6 +376,54 @@ class SourceScopeTest(unittest.TestCase):
             self.assertEqual(capped["new_pairs"], 0)
             self.assertEqual(capped["excluded_repo_cap"], 6)
 
+    def test_first_fail_streak_dedup_non_test_lines_and_hard_score_bonuses(self):
+        with TemporaryDirectory() as tmp, patch.object(queue, "ROOT", Path(tmp)):
+            root = Path(tmp)
+            store = root / "harbor-intake"
+            store.mkdir()
+            (store / "policy.json").write_text(json.dumps({
+                "existing_pairs": [],
+                "minimum_developer_effective_lines": 5,
+                "minimum_non_test_files": 1,
+                "minimum_non_test_lines": 10,
+                "require_path_a_pr": False,
+                "exclude_tier2_backport": True,
+            }))
+
+            def write_pair(slug, wrong, right, changed, extra=None):
+                pdir = root / "harvest" / "pairs" / "org__repo" / slug
+                pdir.mkdir(parents=True)
+                doc = {
+                    "repository": "org/repo",
+                    "wrong": wrong,
+                    "right": right,
+                    "changed": changed,
+                    "developer_effective_line_ceiling": sum(changed.values()),
+                    "workflows": [{"workflow": ".github/workflows/ci.yml", "right_attempt": 1}],
+                }
+                if extra:
+                    doc.update(extra)
+                (pdir / "candidate.json").write_text(json.dumps(doc))
+
+            # 1) 2-line source + 80-line test -> blocked by minimum_non_test_lines=10
+            write_pair("tiny_src", "1" * 40, "a" * 40, {"src/a.go": 2, "src/a_test.go": 80})
+            # 2) Same repair commit with both path_a_pr_step (last hop) and path_b_streak_span (first fail)
+            write_pair("last_hop", "2" * 40, "b" * 40, {"src/core.go": 20},
+                       {"fail_streak": 3, "mining_path": "path_a_pr_step"})
+            write_pair("first_fail", "3" * 40, "b" * 40, {"src/core.go": 25, "sub/go.mod": 5, "go.mod": 5},
+                       {"fail_streak": 3, "mining_path": "path_b_streak_span", "has_service_sidecar": True, "stars": 15000})
+
+            res = queue.collect(publish=False)
+            pending = res["pending_causal_review"]
+            self.assertEqual(len(pending), 1)
+            self.assertEqual(pending[0]["wrong"], "3" * 40)
+            self.assertEqual(pending[0]["mining_path"], "path_b_streak_span")
+            reasons = " ".join(pending[0]["score_breakdown"]["reasons"])
+            self.assertIn("service_sidecar", reasons)
+            self.assertIn("cross_arch_multimod", reasons)
+            self.assertIn("stars:15000", reasons)
+            self.assertEqual(pending[0]["hard_score"], pending[0]["priority_score"])
+
 
 if __name__ == "__main__":
     import unittest

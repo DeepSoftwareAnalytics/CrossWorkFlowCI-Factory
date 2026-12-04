@@ -874,9 +874,20 @@ def collect(*, publish=True):
     exclude_tier2 = bool(policy.get("exclude_tier2_backport", os.environ.get("HARDCI_DISABLE_TIER2", "0") == "1"))
     min_files = int(policy.get("minimum_changed_files", 0) or 0)
     min_non_test_files = int(policy.get("minimum_non_test_files", 1) if "minimum_non_test_files" in policy else 1)
+    min_non_test_lines = int(policy.get("minimum_non_test_lines", 0) or 0)
     min_eff_lines = int(policy.get("minimum_developer_effective_lines", 0) or 0)
     min_priority_score = float(policy.get("minimum_priority_score", 0) or 0)
     max_per_repo = int(policy.get("max_accepted_per_repo", 0) or 0)
+    repo_stars: dict[str, int] = {}
+    disc_path = ROOT / "harvest" / "readonly-scan" / "discovered.json"
+    if disc_path.is_file():
+        try:
+            disc_data = json.loads(disc_path.read_bytes())
+            for ritem in (disc_data.get("repos") or disc_data.get("items") or (disc_data if isinstance(disc_data, list) else [])):
+                if isinstance(ritem, dict) and ritem.get("full_name"):
+                    repo_stars[str(ritem["full_name"]).casefold()] = int(ritem.get("stargazers_count") or ritem.get("stars") or 0)
+        except Exception:
+            pass
     include_cats = set(policy.get("include_categories") or ())
     exclude_cats = set(policy.get("exclude_categories") or ())
     accepted_paths = list((store / CAMPAIGN_NAME / "accepted").glob("*/*.json")) if (store / CAMPAIGN_NAME / "accepted").is_dir() else []
@@ -933,6 +944,13 @@ def collect(*, publish=True):
             if min_non_test_files > 0 and has_file_metadata and len(non_test_changed_files(task)) < min_non_test_files:
                 excluded_test_only += 1
                 continue
+            if min_non_test_lines > 0 and changed_map:
+                nt_files = non_test_changed_files(task)
+                nt_lines = sum(int(v) for p, v in changed_map.items() if p in nt_files)
+                has_multi_complex = bool(task.get("has_service_sidecar") or len(task.get("workflows") or ()) >= 2)
+                if nt_lines < min_non_test_lines and not has_multi_complex:
+                    excluded[key] = nt_lines
+                    continue
         ceiling = task.get("developer_effective_line_ceiling")
         if "developer_effective_line_ceiling" not in task:
             cache_key = task["repository"] + task["wrong"] + task["right"] + "/files"
@@ -981,6 +999,7 @@ def collect(*, publish=True):
         item["partial_matrix_failure"] = bool(item.get("partial_matrix_failure", False) or task.get("partial_matrix_failure", False))
         item["multi_failed_jobs"] = bool(item.get("multi_failed_jobs", False) or task.get("multi_failed_jobs", False))
         item["has_service_sidecar"] = bool(item.get("has_service_sidecar", False) or task.get("has_service_sidecar", False))
+        item["stars"] = max(int(item.get("stars", 0) or 0), int(task.get("stars") or repo_stars.get(repo_cf, 0) or 0))
         item["num_commits"] = max(int(item.get("num_commits", 1) or 1), int(task.get("num_commits", 1) or 1))
         total_chg = int(task.get("total_changes", 0) or sum(changed_map.values()) or (ceiling or 0))
         item["total_changes"] = max(int(item.get("total_changes", 0) or 0), total_chg)
@@ -997,6 +1016,13 @@ def collect(*, publish=True):
         paths_list = sorted(item.pop("_paths", ()))
         if len(item["workflows"]) >= 2 and "cross_workflow_seesaw" not in item["hard_categories"]:
             item["hard_categories"] = sorted(set(item["hard_categories"]) | {"cross_workflow_seesaw"})
+        paths_blob = "\n".join(paths_list)
+        cross_arch_or_multimod = bool(
+            WASM_CROSS_RE.search(paths_blob)
+            or POLYGLOT_FFI_IDL_RE.search(paths_blob)
+            or re.search(r"\b(?:i686|i386|32[-_]?bit|arm64|aarch64)\b", " ".join([paths_blob, *item["workflows"].keys()]), re.I)
+            or sum(1 for p in paths_list if Path(p).name in ("go.mod", "Cargo.toml", "package.json", "pyproject.toml")) >= 2
+        )
         score_signals = dict(
             paths=paths_list,
             num_files=item["changed_files_count"],
@@ -1010,6 +1036,8 @@ def collect(*, publish=True):
             partial_matrix_failure=item["partial_matrix_failure"],
             multi_failed_jobs=item["multi_failed_jobs"],
             has_service_sidecar=item["has_service_sidecar"],
+            cross_arch_or_multimod=cross_arch_or_multimod,
+            stars=int(item.get("stars", 0) or 0),
             signal_indirection=item.get("signal_indirection", ""),
         )
         if "all_linux_failed" in item:
@@ -1020,12 +1048,27 @@ def collect(*, publish=True):
             accepted_by_category=accepted_by_category,
         )
         item["priority_score"] = total_score
+        item["hard_score"] = total_score
         item["score_breakdown"] = breakdown
         repair_id = item["repository"].casefold() + "@" + item["right"]
         if min_priority_score > 0 and repair_id not in accepted_keys and total_score < min_priority_score:
             excluded_low_score += 1
             continue
         kept_rows.append(item)
+    # Prefer first-fail streak span (`path_b_streak_span`) over last-hop `path_a_pr_step` when both target the same repair commit.
+    streak_repairs = {
+        r["repository"].casefold() + "@" + r["right"]
+        for r in kept_rows
+        if r.get("mining_path") == "path_b_streak_span" and int(r.get("fail_streak", 1)) >= 2
+    }
+    kept_rows = [
+        r for r in kept_rows
+        if not (
+            r.get("mining_path") == "path_a_pr_step"
+            and (r["repository"].casefold() + "@" + r["right"]) in streak_repairs
+            and (r["repository"].casefold() + "@" + r["right"]) not in accepted_keys
+        )
+    ]
     rows = sorted(
         kept_rows,
         key=lambda row: (

@@ -55,6 +55,31 @@ from pathlib import Path
 MAX_VERIFIER_SEC = 900.0
 
 
+TEST_EXEC_RE = re.compile(
+    r"(?:\b(?:pytest|py\.test|unittest|nosetests|tox|go\s+test|cargo\s+(?:test|nextest)|"
+    r"npm\s+(?:test|run\s+test[\w:-]*)|pnpm\s+(?:test|vitest|run\s+test[\w:-]*|exec\s+(?:vitest|jest|turbo\s+test))|"
+    r"yarn\s+(?:test|run\s+test[\w:-]*)|bun\s+test|deno\s+test|vitest|jest|mocha|ava|tap\b|"
+    r"phpunit|artisan\s+test|composer\s+test|mvn\s+(?:[^\n]*\b)?(?:test|verify|check)\b|"
+    r"gradlew?\s+(?:[^\n]*\b)?(?:test|check)\b|ctest|rspec|mix\s+test|dotnet\s+test|"
+    r"make\s+(?:[^\n]*\b)?(?:test|check)[\w-]*|tests?_all\.sh)\b)",
+    re.I,
+)
+
+
+def _plan_executes_tests(plan: list[dict]) -> bool:
+    """True when at least one retained workflow job/step executes a test suite (not compile-only)."""
+    for job in plan or ():
+        if not isinstance(job, dict):
+            continue
+        for step in job.get("steps") or ():
+            if not isinstance(step, dict) or step.get("kind") != "run":
+                continue
+            blob = f"{step.get('command', '')}\n{step.get('name', '')}"
+            if TEST_EXEC_RE.search(blob):
+                return True
+    return False
+
+
 def verify_pre_packaging(
     row: dict,
     receipt: dict,
@@ -104,6 +129,10 @@ def verify_pre_packaging(
     )
     if not (has_rollback or has_probe):
         raise ValueError(f"Stage-2 checklist failed ({key}): task has no protected-zone rollback or anti-tamper probe")
+    if int(guard_meta.get("official_tests_overlay_files", 0)) > 0 and not _plan_executes_tests(plan):
+        raise ValueError(
+            f"Stage-2 checklist failed ({key}): official_tests.tar present but workflow-plan executes no test suite (compile-only bypass risk)"
+        )
 
     return dict(
         pair=key,
@@ -1245,6 +1274,8 @@ def run_image_queue(follow):
                 has_idle_repo = any(active_repos.get(item[0]["repository"], 0) == 0 for item in pending_rows)
                 pending_rows.sort(key=lambda item: (active_repos.get(item[0]["repository"], 0) > 0,
                                                     item[4],
+                                                    -float(item[0].get("hard_score", item[0].get("priority_score", 0.0))),
+                                                    -min(int(item[0].get("fail_streak", 1) or 1), 6),
                                                     item[3],
                                                     active_repos.get(item[0]["repository"], 0),
                                                     item[1]))

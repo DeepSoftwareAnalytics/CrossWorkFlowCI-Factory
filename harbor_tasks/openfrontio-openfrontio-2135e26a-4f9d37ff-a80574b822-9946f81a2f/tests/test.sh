@@ -4,24 +4,8 @@ logs=/logs/verifier
 mkdir -p "$logs"
 echo 0 > "$logs/reward.txt"
 success=1
-# Protected-zone integrity check & rollback: verify SHA-256 of unchanged CI/architecture gates, then restore
-_guard_dir="$(dirname "$(realpath "$0")")"
-if [[ -s "$_guard_dir/protected-zone.sha256" ]]; then
-  if ! sha256sum -c --status "$_guard_dir/protected-zone.sha256" 2>/dev/null; then
-    echo "Anti-tamper violation: protected CI/architecture gate or baseline config modified" >>"$logs/anti-tamper.log"
-    success=0
-  fi
-fi
-if [[ -s "$_guard_dir/absent-runner-configs.z" ]]; then
-  while IFS= read -r -d '' _acfg; do
-    if [[ -e "/app/$_acfg" ]]; then
-      rm -rf -- "/app/$_acfg"
-    fi
-  done <"$_guard_dir/absent-runner-configs.z"
-fi
-if [[ -s "$_guard_dir/protected-zone.tar" ]]; then
-  tar -xf "$_guard_dir/protected-zone.tar" -C /app
-fi
+_cwci_run_suite() {
+tracked_paths="$(dirname "$(realpath "$0")")/historical-tracked.z"
 set +e
 (
 set -e
@@ -35,7 +19,6 @@ _q=""; _p=""; if [[ -r /sys/fs/cgroup/cpu.max ]]; then read -r _q _p </sys/fs/cg
 export PATH=/opt/runtime/node-24/bin:"$PATH"
 export npm_package_config_node_gyp_nodedir=/opt/runtime/node-24
 export npm_config_cache=/opt/npm-cache
-export npm_config_registry=https://registry.npmmirror.com
 if [[ -f /opt/harbor-cgroup-cpus.cjs ]]; then export NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--require /opt/harbor-cgroup-cpus.cjs"; fi
 export PIP_NO_INDEX=1 PIP_FIND_LINKS=/opt/wheels npm_config_offline=true GOPROXY=off GOSUMDB=off
 echo 2 > "$logs/job-0.last-step"
@@ -62,32 +45,104 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 cp -a /app/. "$work/"
 cd "$work"
+rm -rf -- .git
+git init -q --template= .
+git -c core.hooksPath=/dev/null update-index --add --remove -z --stdin < "$tracked_paths"
+git -c core.hooksPath=/dev/null add -A
+git -c core.hooksPath=/dev/null -c commit.gpgSign=false -c user.name=Harbor -c user.email=verifier@localhost commit -qm evaluated-tree --allow-empty
+export CI=true
+_q=""; _p=""; if [[ -r /sys/fs/cgroup/cpu.max ]]; then read -r _q _p </sys/fs/cgroup/cpu.max || true; elif [[ -r /sys/fs/cgroup/cpu/cpu.cfs_quota_us && -r /sys/fs/cgroup/cpu/cpu.cfs_period_us ]]; then read -r _q </sys/fs/cgroup/cpu/cpu.cfs_quota_us || true; read -r _p </sys/fs/cgroup/cpu/cpu.cfs_period_us || true; fi; if [[ "$_q" =~ ^[1-9][0-9]*$ && "$_p" =~ ^[1-9][0-9]*$ ]]; then _cpus=$(( (_q + _p - 1) / _p )); (( _cpus < 1 )) && _cpus=1; export OMP_THREAD_LIMIT=${OMP_THREAD_LIMIT:-$_cpus} PYTEST_XDIST_AUTO_NUM_WORKERS=${PYTEST_XDIST_AUTO_NUM_WORKERS:-$_cpus} CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$_cpus} CMAKE_BUILD_PARALLEL_LEVEL=${CMAKE_BUILD_PARALLEL_LEVEL:-$_cpus} GOMAXPROCS=${GOMAXPROCS:-$_cpus}; fi
+export PATH=/opt/runtime/node-24/bin:"$PATH"
+export npm_package_config_node_gyp_nodedir=/opt/runtime/node-24
+export npm_config_cache=/opt/npm-cache
+if [[ -f /opt/harbor-cgroup-cpus.cjs ]]; then export NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--require /opt/harbor-cgroup-cpus.cjs"; fi
+export PATH=/opt/runtime/go-1.24.4/bin:"$PATH"
+export GOROOT=/opt/runtime/go-1.24.4
+export GOTOOLCHAIN=local
+export GOMODCACHE=/opt/go-mod
+export GOCACHE=/opt/go-build-cache
+export PIP_NO_INDEX=1 PIP_FIND_LINKS=/opt/wheels npm_config_offline=true GOPROXY=off GOSUMDB=off
+echo 3 > "$logs/job-1.last-step"
+(
+set -e
+cd -- .
+bash -e -c 'npm ci'
+) >"$logs/job-1-step-3.log" 2>&1
+echo 4 > "$logs/job-1.last-step"
+(
+set -e
+cd -- .
+bash -e -c 'npm run gen-maps'
+) >"$logs/job-1-step-4.log" 2>&1
+echo 5 > "$logs/job-1.last-step"
+(
+set -e
+cd -- .
+bash -e -c 'if [ -n "$(git status --porcelain)" ]; then
+  echo "::error::Generated maps are out of date — run '"'"'npm run gen-maps'"'"' and commit the result."
+  git status --short
+  git --no-pager diff
+  exit 1
+fi
+'
+) >"$logs/job-1-step-5.log" 2>&1
+) >"$logs/job-1.log" 2>&1
+rc=$?
+set -e
+echo "$rc" >"$logs/job-1.exit"
+if [[ $rc != 0 ]]; then success=0; fi
+set +e
+(
+set -e
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+cp -a /app/. "$work/"
+cd "$work"
 if [ ! -d .git ] && command -v git >/dev/null 2>&1; then git init -q --template= . && git -c core.hooksPath=/dev/null -c commit.gpgSign=false -c user.name=Harbor -c user.email=verifier@localhost commit -qm evaluated-tree --allow-empty >/dev/null 2>&1 || true; fi
 export CI=true
 _q=""; _p=""; if [[ -r /sys/fs/cgroup/cpu.max ]]; then read -r _q _p </sys/fs/cgroup/cpu.max || true; elif [[ -r /sys/fs/cgroup/cpu/cpu.cfs_quota_us && -r /sys/fs/cgroup/cpu/cpu.cfs_period_us ]]; then read -r _q </sys/fs/cgroup/cpu/cpu.cfs_quota_us || true; read -r _p </sys/fs/cgroup/cpu/cpu.cfs_period_us || true; fi; if [[ "$_q" =~ ^[1-9][0-9]*$ && "$_p" =~ ^[1-9][0-9]*$ ]]; then _cpus=$(( (_q + _p - 1) / _p )); (( _cpus < 1 )) && _cpus=1; export OMP_THREAD_LIMIT=${OMP_THREAD_LIMIT:-$_cpus} PYTEST_XDIST_AUTO_NUM_WORKERS=${PYTEST_XDIST_AUTO_NUM_WORKERS:-$_cpus} CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$_cpus} CMAKE_BUILD_PARALLEL_LEVEL=${CMAKE_BUILD_PARALLEL_LEVEL:-$_cpus} GOMAXPROCS=${GOMAXPROCS:-$_cpus}; fi
 export PATH=/opt/runtime/node-24/bin:"$PATH"
 export npm_package_config_node_gyp_nodedir=/opt/runtime/node-24
 export npm_config_cache=/opt/npm-cache
-export npm_config_registry=https://registry.npmmirror.com
 if [[ -f /opt/harbor-cgroup-cpus.cjs ]]; then export NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--require /opt/harbor-cgroup-cpus.cjs"; fi
 export PIP_NO_INDEX=1 PIP_FIND_LINKS=/opt/wheels npm_config_offline=true GOPROXY=off GOSUMDB=off
-echo 2 > "$logs/job-1.last-step"
+echo 2 > "$logs/job-2.last-step"
 (
 set -e
 cd -- .
 bash -e -c 'npm ci'
-) >"$logs/job-1-step-2.log" 2>&1
-echo 3 > "$logs/job-1.last-step"
+) >"$logs/job-2-step-2.log" 2>&1
+echo 3 > "$logs/job-2.last-step"
 (
 set -e
 cd -- .
 bash -e -c 'npm run test:coverage'
-) >"$logs/job-1-step-3.log" 2>&1
-) >"$logs/job-1.log" 2>&1
+) >"$logs/job-2-step-3.log" 2>&1
+) >"$logs/job-2.log" 2>&1
 rc=$?
 set -e
-echo "$rc" >"$logs/job-1.exit"
+echo "$rc" >"$logs/job-2.exit"
 if [[ $rc != 0 ]]; then success=0; fi
+}
+# Protected-zone integrity check & rollback: verify SHA-256 of unchanged CI/architecture gates, then restore
+_guard_dir="$(dirname "$(realpath "$0")")"
+if [[ -s "$_guard_dir/protected-zone.sha256" ]]; then
+  if ! sha256sum -c --status "$_guard_dir/protected-zone.sha256" 2>/dev/null; then
+    echo "Anti-tamper violation: protected CI/architecture gate or baseline config modified" >>"$logs/anti-tamper.log"
+    success=0
+  fi
+fi
+if [[ -s "$_guard_dir/absent-runner-configs.z" ]]; then
+  while IFS= read -r -d '' _acfg; do
+    if [[ -e "/app/$_acfg" ]]; then
+      rm -rf -- "/app/$_acfg"
+    fi
+  done <"$_guard_dir/absent-runner-configs.z"
+fi
+if [[ -s "$_guard_dir/protected-zone.tar" ]]; then
+  tar -xf "$_guard_dir/protected-zone.tar" -C /app
+fi
+_cwci_run_suite
 # Anti-reward-hacking probe: static baseline git-diff audit + test deletion, assertion stripping, suppression, zero-test checks
 _guard_dir="$(dirname "$(realpath "$0")")"
 if git -C /app rev-parse --is-inside-work-tree >/dev/null 2>&1; then
@@ -136,5 +191,23 @@ if [[ "$success" -eq 1 ]]; then
       success=0
     fi
   fi
+fi
+# Phase 2: Official pass_sha test overlay re-verification (locks authoritative new/modified regression tests)
+_guard_dir="$(dirname "$(realpath "$0")")"
+if [[ "$success" -eq 1 && ( -s "$_guard_dir/official_tests.tar" || -s "$_guard_dir/official-tests-deleted.z" ) ]]; then
+  _orig_logs="$logs"
+  _p2_logs="$logs/phase2-official-tests"
+  mkdir -p "$_p2_logs"
+  if [[ -s "$_guard_dir/official-tests-deleted.z" ]]; then
+    while IFS= read -r -d '' _dtf; do
+      rm -f -- "/app/$_dtf"
+    done <"$_guard_dir/official-tests-deleted.z"
+  fi
+  if [[ -s "$_guard_dir/official_tests.tar" ]]; then
+    tar -xf "$_guard_dir/official_tests.tar" -C /app
+  fi
+  logs="$_p2_logs"
+  _cwci_run_suite
+  logs="$_orig_logs"
 fi
 echo "$success" >"$logs/reward.txt"
