@@ -326,7 +326,7 @@ def php_image_ref(version):
     """Prefer an official locally cached release satisfying the workflow's numeric constraint."""
     norm = "8.4" if version.startswith("8.5") else version
     parts = [int(p) for p in norm.split(".")[:2] if p.isdigit()]
-    default_distro = "bullseye" if (len(parts) >= 2 and (parts[0], parts[1]) < (8, 0)) else "bookworm"
+    default_distro = "bullseye" if (len(parts) >= 2 and (parts[0], parts[1]) <= (8, 0)) else "bookworm"
     images = subprocess.check_output(["docker","image","ls","php","--format","{{.Tag}}"],text=True)
     releases = []
     for tag in images.splitlines():
@@ -581,7 +581,8 @@ def ecosystem_image_layers(plan, base, log):
         else:
             for key, command in (("components","component"), ("targets","target")):
                 if spec[key]:
-                    stages.append("RUN rustup " + command + " add " + " ".join(sorted(spec[key])))
+                    rcmd = "rustup " + command + " add " + " ".join(sorted(spec[key]))
+                    stages.append(f'RUN _ok=0; for _i in 1 2 3; do if {rcmd}; then _ok=1; break; fi; sleep 3; done; test "$_ok" -eq 1')
             copies.extend([f"COPY --from={stage} /usr/local/rustup/ {prefix}/rustup/",
                            f"COPY --from={stage} /usr/local/cargo/bin/ {prefix}/bin/"])
     return stages, copies, pins

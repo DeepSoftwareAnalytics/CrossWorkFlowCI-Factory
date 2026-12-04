@@ -926,9 +926,10 @@ runs:
         wcmds = warm_commands({"workdir": ".", "command": "npm install -g npm@11"})
         self.assertTrue(any("npm install -g" in c and "npm@11" in c for c in wcmds))
 
-        # 4. PHP < 8.0 defaults to bullseye, >= 8.0 defaults to bookworm
+        # 4. PHP <= 8.0 defaults to bullseye, >= 8.1 defaults to bookworm
         with patch.object(runtimes.subprocess, "check_output", return_value=""):
             self.assertEqual(runtimes.php_image_ref("7.4"), "php:7.4-cli-bullseye")
+            self.assertEqual(runtimes.php_image_ref("8.0"), "php:8.0-cli-bullseye")
             self.assertEqual(runtimes.php_image_ref("8.3"), "php:8.3-cli-bookworm")
 
 
