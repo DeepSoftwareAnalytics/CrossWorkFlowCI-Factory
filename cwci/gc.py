@@ -399,12 +399,15 @@ def protected_hardci_env_tags(state_dir: Path) -> set[str]:
 
 
 def dind_root_used_percent() -> int:
-    res = subprocess.run(
-        ["docker", "run", "--rm", "--network", "none", "debian:bookworm", "df", "-P", "/"],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
+    try:
+        res = subprocess.run(
+            ["docker", "run", "--rm", "--network", "none", "debian:bookworm", "df", "-P", "/"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return -1
     if res.returncode != 0:
         return -1
     lines = [ln for ln in res.stdout.splitlines() if ln.strip()]
