@@ -793,6 +793,31 @@ def strip_test_hunks_from_patch(patch_text: str) -> str:
     return "".join(kept)
 
 
+def merge_workflow_env_case_insensitive(
+    existing: Any,
+    overrides: dict[str, str],
+) -> dict[str, Any]:
+    """Merge workflow `env:` keys case-insensitively (actions/runner rejects case-colliding keys)."""
+    merged: dict[str, Any] = {}
+    lower_to_key: dict[str, str] = {}
+    if isinstance(existing, dict):
+        for k, v in existing.items():
+            ks = str(k)
+            kl = ks.lower()
+            if kl in lower_to_key:
+                del merged[lower_to_key[kl]]
+            merged[ks] = v
+            lower_to_key[kl] = ks
+    for k, v in overrides.items():
+        ks = str(k)
+        kl = ks.lower()
+        if kl in lower_to_key:
+            del merged[lower_to_key[kl]]
+        merged[ks] = v
+        lower_to_key[kl] = ks
+    return merged
+
+
 def record_once_freeze_image(
     row: dict[str, Any],
     dest: Path,
@@ -868,28 +893,26 @@ def record_once_freeze_image(
 
         # Override offline flags in norm_wf back to online & inject step-level proxy for Record-Once
         # (so Runner.Client itself runs with proxy unset to register locally, while every workflow step has internet!)
+        # Note: GitHub Actions YAML `env:` keys are CASE-INSENSITIVE in actions/runner TemplateEvaluator,
+        # so we MUST deduplicate case-insensitively (never emit both `http_proxy` and `HTTP_PROXY`!).
+        overrides: dict[str, str] = {
+            "CARGO_NET_OFFLINE": "false",
+            "NPM_CONFIG_OFFLINE": "false",
+            "UV_OFFLINE": "0",
+            "PIP_NO_INDEX": "0",
+            "GOPROXY": ms.get("goproxy") or "https://goproxy.cn,direct",
+            "GOTOOLCHAIN": "auto",
+            "no_proxy": no_proxy,
+        }
+        if proxy_url:
+            overrides["http_proxy"] = proxy_url
+            overrides["https_proxy"] = proxy_url
         for wf_f in sorted(norm_wf.glob("*.y*ml")):
             wf_doc = yaml.safe_load(wf_f.read_text(encoding="utf-8", errors="replace"))
             if isinstance(wf_doc, dict):
                 if True in wf_doc and "on" not in wf_doc:
                     wf_doc["on"] = wf_doc.pop(True)
-                wenv = dict(wf_doc.get("env") or {})
-                wenv.update({
-                    "CARGO_NET_OFFLINE": "false",
-                    "NPM_CONFIG_OFFLINE": "false",
-                    "UV_OFFLINE": "0",
-                    "PIP_NO_INDEX": "0",
-                    "GOPROXY": ms.get("goproxy") or "https://goproxy.cn,direct",
-                    "GOTOOLCHAIN": "auto",
-                    "NO_PROXY": no_proxy,
-                    "no_proxy": no_proxy,
-                })
-                if proxy_url:
-                    wenv["http_proxy"] = proxy_url
-                    wenv["https_proxy"] = proxy_url
-                    wenv["HTTP_PROXY"] = proxy_url
-                    wenv["HTTPS_PROXY"] = proxy_url
-                wf_doc["env"] = wenv
+                wf_doc["env"] = merge_workflow_env_case_insensitive(wf_doc.get("env"), overrides)
                 wf_f.write_text(yaml.safe_dump(wf_doc, sort_keys=False), encoding="utf-8")
         shutil.copy2(context / "fault.tar", stage_dir / "fault.tar")
         shutil.copy2(context / "repair.tar", stage_dir / "repair.tar")
@@ -952,7 +975,7 @@ tar -xf /_cwci_stage/repair.tar -C /_rec/repo
 git -C /_rec/repo init -q --template= .
 git -C /_rec/repo symbolic-ref HEAD refs/heads/main
 git -C /_rec/repo -c core.hooksPath=/dev/null add -f -A
-git -C /_rec/repo -c core.hooksPath=/dev/null -c commit.gpgSign=false -c user.name=rec -c user.email=rec@local commit -qm rec --allow-empty
+git -C /_rec/repo -c core.hooksPath=/dev/null -c commit.gpgSign=false -c gc.auto=0 -c user.name=rec -c user.email=rec@local commit -qm rec --allow-empty
 
 # Pre-install standalone pnpm@<pinned> (avoiding Corepack online shim) & warm caches BEFORE Runner.Client
 if find /_rec/repo -maxdepth 3 -name pnpm-lock.yaml 2>/dev/null | grep -q .; then
@@ -1018,10 +1041,10 @@ rm -rf .git
 git init -q --template= .
 git symbolic-ref HEAD refs/heads/main
 git -c core.hooksPath=/dev/null add -f -A
-git -c core.hooksPath=/dev/null -c commit.gpgSign=false -c user.name=Baseline -c user.email=baseline@localhost commit -qm baseline --allow-empty
+git -c core.hooksPath=/dev/null -c commit.gpgSign=false -c gc.auto=0 -c user.name=Baseline -c user.email=baseline@localhost commit -qm baseline --allow-empty
 git remote | xargs -r -n1 git remote remove 2>/dev/null || true
 git reflog expire --expire=now --all
-git gc --prune=now --quiet
+git gc --force --prune=now --quiet
 
 # Mandatory fail-closed zero-leak assertions before docker commit
 COMMIT_CNT=$(git -C /app rev-list --count HEAD)

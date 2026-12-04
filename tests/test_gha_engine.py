@@ -345,6 +345,39 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             self.assertEqual(len(sanitize_cmd), 1)
             self.assertIn("222222222222", sanitize_cmd[0][-1])
             self.assertIn("git reflog expire", sanitize_cmd[0][-1])
+            self.assertIn("-c gc.auto=0", sanitize_cmd[0][-1])
+            self.assertIn("git gc --force --prune=now", sanitize_cmd[0][-1])
+
+    def test_merge_workflow_env_case_insensitive_deduplicates_proxy_keys(self):
+        merged = gha_packager.merge_workflow_env_case_insensitive(
+            {"HTTP_PROXY": "http://old", "NO_PROXY": "old", "CARGO_HOME": "/root/.cargo", "FOO": "bar"},
+            {"http_proxy": "http://192.168.227.1:17896", "https_proxy": "http://192.168.227.1:17896", "no_proxy": "localhost"},
+        )
+        lower_keys = [k.lower() for k in merged]
+        self.assertEqual(len(lower_keys), len(set(lower_keys)))
+        self.assertEqual(merged["http_proxy"], "http://192.168.227.1:17896")
+        self.assertEqual(merged["no_proxy"], "localhost")
+        self.assertNotIn("HTTP_PROXY", merged)
+        self.assertNotIn("NO_PROXY", merged)
+        self.assertEqual(merged["FOO"], "bar")
+
+    def test_gc_removes_verifier_wrapper_and_duplicate_mirror_images(self):
+        imgs = [
+            ("cwci/gha-verifier:v1", "sha256:1"),
+            ("qdrant__mkasnca__verifier__trial-main:latest", "sha256:2"),
+            ("golang:1.24-bookworm", "sha256:3"),
+            ("docker.1ms.run/library/golang:1.24-bookworm", "sha256:3"),
+            ("docker.m.daocloud.io/pgvector/pgvector:pg17", "sha256:4"),
+            ("pgvector/pgvector:pg17", "sha256:4"),
+            ("docker.1ms.run/only/mirror:v1", "sha256:5"),
+        ]
+        rm = gc.select_removable_images(imgs, set(), set(), set())
+        self.assertIn("qdrant__mkasnca__verifier__trial-main:latest", rm)
+        self.assertIn("docker.1ms.run/library/golang:1.24-bookworm", rm)
+        self.assertIn("docker.m.daocloud.io/pgvector/pgvector:pg17", rm)
+        self.assertNotIn("cwci/gha-verifier:v1", rm)
+        self.assertNotIn("golang:1.24-bookworm", rm)
+        self.assertNotIn("docker.1ms.run/only/mirror:v1", rm)
 
 
 if __name__ == "__main__":

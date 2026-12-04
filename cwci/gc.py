@@ -85,6 +85,26 @@ def live_proc_harbor_prefixes(proc: Path = Path("/proc")) -> set[str]:
     return prefixes
 
 
+def live_proc_cwci_rec_names(proc: Path = Path("/proc")) -> set[str]:
+    """Collect active `cwci-rec-<hex>` container names currently referenced by live host processes."""
+    names: set[str] = set()
+    uid = os.getuid()
+    pat = re.compile(r"cwci-rec-[0-9a-f]{8,24}")
+    for entry in proc.iterdir() if proc.is_dir() else ():
+        if not entry.name.isdecimal():
+            continue
+        try:
+            if entry.stat().st_uid != uid:
+                continue
+            cmdline = os.fsdecode((entry / "cmdline").read_bytes())
+        except OSError:
+            continue
+        if "cwci-rec-" in cmdline:
+            for m in pat.findall(cmdline):
+                names.add(m.lower())
+    return names
+
+
 def active_harbor_trial_prefixes(state_dir: Path) -> set[str]:
     ev = _read_json(state_dir / "harbor-intake" / CAMPAIGN_NAME / "evaluation-status.json", {})
     prefixes: set[str] = live_proc_harbor_prefixes()
@@ -132,6 +152,7 @@ def reap_containers(
         return [], set()
 
     active_trials = active_harbor_trial_prefixes(state_dir)
+    active_recs = live_proc_cwci_rec_names()
     now = time.time()
     to_reap: list[tuple[str, str]] = []
     live_mounts: set[str] = set()
@@ -150,6 +171,7 @@ def reap_containers(
         mount_dsts = {str(m.get("Destination") or "") for m in mounts}
 
         labels = cfg.get("Labels") or {}
+        is_gha_record = str(labels.get("cwci.gha.record") or "") == "1" or lname.startswith("cwci-rec-")
         is_gha_child = str(labels.get("cwci.gha") or "") == "1"
         is_probe = (
             lname.startswith("hardci-probe-")
@@ -159,13 +181,20 @@ def reap_containers(
         )
         is_harbor = (
             "__env-" in lname
+            or "__verifier__" in lname
             or lname.endswith(("-main-1", "-egress-1"))
             or image.startswith("hb__")
             or "__env-main:" in image
+            or "__verifier__" in image
         )
 
         reap = False
         if status in ("exited", "dead", "created") and created_age >= 60:
+            reap = True
+        elif is_gha_record and (
+            (created_age >= 120 and lname not in active_recs)
+            or created_age >= max_eval_age
+        ):
             reap = True
         elif is_gha_child and created_age >= max_eval_age:
             reap = True
@@ -350,8 +379,13 @@ def select_removable_images(
         target = None
         if repo_tag == "<none>:<none>":
             target = img_id
-        elif repo_tag.startswith("hb__") or "__env-main:" in repo_tag:
+        elif repo_tag.startswith("hb__") or "__env-main:" in repo_tag or "__verifier__" in repo_tag:
             target = repo_tag
+        elif repo_tag.startswith(("docker.1ms.run/", "docker.m.daocloud.io/")):
+            stripped = repo_tag.split("/", 1)[1]
+            canon = stripped[len("library/"):] if stripped.startswith("library/") else stripped
+            if canon in all_tags or stripped in all_tags:
+                target = repo_tag
         elif repo_tag.startswith("hardci-probe-cache:"):
             tag_part = repo_tag.split(":", 1)[1]
             if not any(tag_part.startswith(slug + "-") for slug in active_probe_slugs):

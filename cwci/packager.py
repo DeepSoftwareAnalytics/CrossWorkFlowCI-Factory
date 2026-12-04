@@ -1386,7 +1386,7 @@ def build(row):
     identity_parts = [IMAGE_COMPILER_VERSION, key, src["trees"], sorted(src["workflows"]), scope["fingerprint"], approved_adapters,
                       [hashlib.sha256(data).hexdigest() for data in materials]]
     if engine_mode in ("gha", "hybrid"):
-        identity_parts.append(f"engine:{engine_mode}:v2")
+        identity_parts.append(f"engine:{engine_mode}:v3")
     identity = json.dumps(identity_parts, sort_keys=True)
 
     fingerprint = hashlib.sha256(identity.encode()).hexdigest()
