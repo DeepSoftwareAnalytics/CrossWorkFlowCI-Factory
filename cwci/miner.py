@@ -2220,6 +2220,38 @@ def _load_flagship_repos():
 FLAGSHIP_REPOS = _load_flagship_repos()
 
 
+HIGH_CONVERT_LANGUAGES = {"go", "python", "rust", "typescript", "javascript", "java", "php"}
+LOW_CONVERT_LANGUAGES = {"swift", "objective-c", "dart", "c#", "kotlin", "html", "css", "scss", "shell", "powershell", "jupyter notebook", "hcl", "tex"}
+
+
+def _rank_discovered_repos(repos_list):
+    """Prioritize high-compilability languages & higher stars using pure local metadata cache (0 API calls)."""
+    ranked = []
+    for idx, repo in enumerate(repos_list):
+        md_path = CACHE / (hashlib.sha256(repo.encode()).hexdigest() + ".json")
+        if md_path.is_file():
+            try:
+                md = json.loads(md_path.read_bytes())
+                if isinstance(md, dict):
+                    if md.get("archived") or md.get("fork"):
+                        continue
+                    lang = str(md.get("language") or "").strip().casefold()
+                    stars = int(md.get("stargazers_count") or 0)
+                    if lang in HIGH_CONVERT_LANGUAGES:
+                        tier = 0
+                    elif lang in LOW_CONVERT_LANGUAGES:
+                        tier = 2
+                    else:
+                        tier = 1
+                    ranked.append((tier, -stars, idx, repo))
+                    continue
+            except Exception:
+                pass
+        ranked.append((1, 0, idx, repo))
+    ranked.sort()
+    return [r for _, _, _, r in ranked]
+
+
 def schedule(progress, now, polling):
     """Schedule flagship heavy repos across 60 days (weeks 0..7) first, then remaining curated seed repos."""
     def work_for(repo, *, max_week=13):
@@ -2307,11 +2339,12 @@ def schedule(progress, now, polling):
         _enqueue_fast15(other_seed_repos, chunks=range(6))
 
     # Priority 3: Fast 15-day repo-level excavation across search-discovered active repositories
-    # (runs-first lazy scan: 2-3 API calls for empty repos, zero wasted workflow YAML downloads!).
+    # (runs-first lazy scan, ranked by high-compilability language + stars from local metadata cache).
     discovered_limit = max(0, int(os.environ.get("HARDCI_DISCOVERED_LIMIT", "3000")))
     if discovered_limit and len(prioritized_jobs) < WORKERS * 6:
-        discovered = [r for r in read(HARVEST_STORE / "repositories.json", {}).get("repos", [])
-                      if isinstance(r, str) and r.casefold() not in seed_set][:discovered_limit]
+        raw_discovered = [r for r in read(HARVEST_STORE / "repositories.json", {}).get("repos", [])
+                          if isinstance(r, str) and r.casefold() not in seed_set][:discovered_limit]
+        discovered = _rank_discovered_repos(raw_discovered)
         _enqueue_fast15(discovered, chunks=range(6))
 
     # Priority 4: Fallback deep per-workflow weekly sweeps across curated seeds only when fast15 queue is empty.

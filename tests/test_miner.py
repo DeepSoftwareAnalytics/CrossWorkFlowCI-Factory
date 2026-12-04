@@ -310,6 +310,22 @@ jobs:
                 self.assertEqual(probed, [], "Neither active (<60s) nor idle (<600s) tokens should be re-probed at 25s")
                 core.set_active_gh_token(None)
 
+    def test_rank_discovered_repos_prefers_high_convert_languages_and_drops_archived(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp)
+            meta = {
+                "org/ios-app": {"language": "Swift", "stargazers_count": 50000, "archived": False, "fork": False},
+                "org/old-go": {"language": "Go", "stargazers_count": 9000, "archived": True, "fork": False},
+                "org/mid-py": {"language": "Python", "stargazers_count": 2000, "archived": False, "fork": False},
+                "org/top-rs": {"language": "Rust", "stargazers_count": 15000, "archived": False, "fork": False},
+            }
+            for repo, doc in meta.items():
+                (cache / (hashlib.sha256(repo.encode()).hexdigest() + ".json")).write_text(json.dumps(doc))
+            with patch.object(harvest, "CACHE", cache):
+                ranked = harvest._rank_discovered_repos(["org/ios-app", "org/old-go", "org/unknown", "org/mid-py", "org/top-rs"])
+            self.assertEqual(ranked, ["org/top-rs", "org/mid-py", "org/unknown", "org/ios-app"])
+
 
 if __name__ == "__main__":
     import unittest

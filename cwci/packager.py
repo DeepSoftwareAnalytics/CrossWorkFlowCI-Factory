@@ -1141,7 +1141,12 @@ def run_image_queue(follow):
                 )
                 last_cap = effective_workers
             q = STORE / "queue.json"
-            policy = tuple(sorted((p.name,p.stat().st_mtime_ns) for p in Path(__file__).resolve().parent.glob("*.py")))
+            pkg_dir = Path(__file__).resolve().parent
+            policy = tuple(
+                (name, (pkg_dir / name).stat().st_mtime_ns)
+                for name in ("compiler.py", "core.py", "packager.py", "runtimes.py")
+                if (pkg_dir / name).is_file()
+            )
             active_repos = {}
             for running_key in running:
                 repo_name = running_key.partition("@")[0]
