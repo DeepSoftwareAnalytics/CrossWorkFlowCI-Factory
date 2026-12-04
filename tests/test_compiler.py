@@ -1152,6 +1152,39 @@ runs:
         splan = plan_workflow("ci.yml", selected_source(yaml.safe_dump(scope_wf).encode(), sinv))
         self.assertEqual(sorted(j["job"] for j in splan), ["lint", "unit"])
 
+    def test_warm_snapshot_corepack_yarn_pnpm_make_and_uv_python(self):
+        from cwci.compiler import warm_script, warm_commands
+        # Corepack + Yarn + pnpm + make frontend-install + uv automatic python download in warm
+        plan = [
+            {
+                "tools": {"node": "22"},
+                "ecosystems": {"pnpm": {"version": "10.0.0"}},
+                "steps": [
+                    {"kind": "run", "workdir": ".", "command": "make frontend-install && yarn test"},
+                ],
+            },
+            {
+                "tools": {"python": "3.13"},
+                "ecosystems": {"uv": {"version": "0.6.0"}},
+                "steps": [
+                    {"kind": "run", "workdir": ".", "command": "uv sync --locked"},
+                ],
+            },
+        ]
+        ws = warm_script(plan, {"files": {"package.json": "a", "yarn.lock": "b", "pnpm-lock.yaml": "c", "uv.lock": "d"}})
+        self.assertIn("COREPACK_HOME=/opt/eco-cache/corepack", ws)
+        self.assertIn("YARN_CACHE_FOLDER=/opt/npm-cache/yarn", ws)
+        self.assertIn("corepack prepare --activate", ws)
+        self.assertIn("pnpm install --frozen-lockfile --ignore-scripts", ws)
+        self.assertIn("make frontend-install", ws)
+        self.assertIn("UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python", ws)
+        self.assertIn("export UV_PYTHON_DOWNLOADS=automatic", ws)
+        # Runtime env keeps offline UV_PYTHON_DOWNLOADS=never
+        renv = runtime_env(plan[1])
+        self.assertIn("UV_PYTHON_DOWNLOADS=never", renv)
+        self.assertIn("UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python", renv)
+        self.assertTrue(any("make frontend-install" in c for c in warm_commands(plan[0]["steps"][0])))
+
 
 if __name__ == "__main__":
     import unittest

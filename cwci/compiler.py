@@ -2620,6 +2620,8 @@ def runtime_env(job, *, multi_go=False):
             node_env = [
                 "export npm_package_config_node_gyp_nodedir=" + prefix,
                 "export npm_config_cache=/opt/npm-cache",
+                "export COREPACK_HOME=/opt/eco-cache/corepack",
+                "export YARN_CACHE_FOLDER=/opt/npm-cache/yarn",
             ]
             npm_reg = mirror_settings().get("npm_registry")
             if npm_reg:
@@ -2651,6 +2653,14 @@ def warm_commands(step):
             elif re.fullmatch(r"npm (?:install|i) (?:-g|--global)(?: (?:--no-audit|--no-fund|--prefer-offline|--no-progress|--silent))* [a-zA-Z0-9@._/+-]+", line):
                 pkg_tok = line.split()[-1]
                 result.append("(cd "+work+" && npm install -g --ignore-scripts --no-audit --no-fund "+shlex.quote(pkg_tok)+" || true)")
+            elif re.match(r"npm (?:install|i)(?: |$)", line) and not re.search(r"[;|&`$()<>]", line):
+                result.append("(cd "+work+" && timeout 240 " + line + " --ignore-scripts --no-audit --no-fund || true)")
+            elif re.match(r"pnpm install(?: |$)", line) and not re.search(r"[;|&`$()<>]", line):
+                result.append("(cd "+work+" && timeout 240 " + line + " --ignore-scripts || true)")
+            elif re.match(r"yarn(?: install)?(?: |$)", line) and not re.search(r"[;|&`$()<>]", line) and not re.match(r"yarn (?:test|lint|build|check|typecheck|fmt|format)\b", line):
+                result.append("(cd "+work+" && timeout 240 (command -v corepack >/dev/null 2>&1 && corepack enable && corepack prepare --activate || true) && timeout 240 yarn install --ignore-scripts || true)")
+            elif re.fullmatch(r"make [a-zA-Z0-9_.-]*(?:install|deps)[a-zA-Z0-9_.-]*", line):
+                result.append("(cd "+work+" && timeout 240 " + line + " || true)")
             elif re.match(r"(?:[\w./-]*python[\w.-]* -m |[\w./-]+/)?pip(?:3)? install\b", line):
                 for req_m in re.finditer(r"(?:^|\s)-r\s+([\w./-]+)", line):
                     name = req_m.group(1)
@@ -2719,10 +2729,18 @@ def warm_script(plan, inputs):
                 if directory != ".":
                     cmd = "(" + cmd + " || true)"
                 commands.append(cmd)
+            yarn_dirs = set(directories(inputs, {"yarn.lock"}))
+            for directory in sorted(yarn_dirs):
+                commands.append(
+                    "(cd -- " + shlex.quote(directory)
+                    + " && (command -v corepack >/dev/null 2>&1 && (corepack enable && corepack prepare --activate) || true)"
+                    + " && timeout 240 (yarn install --immutable --ignore-scripts || yarn install --ignore-scripts) || true)"
+                )
             for directory in directories(inputs, {"package.json"}):
-                if directory not in locked_dirs:
+                if directory not in locked_dirs and directory not in yarn_dirs:
                     commands.append(
                         "(cd -- " + shlex.quote(directory)
+                        + " && (grep -q '\"packageManager\"' package.json 2>/dev/null && command -v corepack >/dev/null 2>&1 && (corepack enable && corepack prepare --activate) || true)"
                         + " && npm install --ignore-scripts --no-audit --no-fund || true)"
                     )
         if "python" in job["tools"]:
@@ -2818,7 +2836,8 @@ def warm_script(plan, inputs):
             key = (tuple(sorted(job["tools"].items())), json.dumps(job.get("ecosystems", {}), sort_keys=True), command)
             if key not in groups:
                 groups.add(key)
-                lines.extend(["(", runtime_env(job, multi_go=multi_go), command, ")"])
+                uv_online = ["export UV_PYTHON_DOWNLOADS=automatic"] if "uv" in job.get("ecosystems", {}) else []
+                lines.extend(["(", runtime_env(job, multi_go=multi_go), *uv_online, command, ")"])
     if has_java:
         lines.append("rm -f /root/.m2/settings.xml && find /root/.m2/repository -name '_remote.repositories' -delete 2>/dev/null || true")
     return "\n".join(lines) + "\n"

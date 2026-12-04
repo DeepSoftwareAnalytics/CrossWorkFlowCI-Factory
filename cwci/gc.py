@@ -361,25 +361,35 @@ def select_removable_images(
 
 
 def protected_hardci_env_tags(state_dir: Path) -> set[str]:
-    """Keep hardci-env:* tags for any task that does not yet have a finished admission.json."""
+    """Keep hardci-env:* tags only for recent or actively evaluating tasks (prevent stale RAM-disk ENOSPC leaks)."""
     campaign = state_dir / "harbor-intake" / CAMPAIGN_NAME
     tasks_dir = campaign / "tasks"
     keep: set[str] = set()
-    if not tasks_dir.is_dir():
-        return keep
-    for lock_file in tasks_dir.glob("*/environment.lock.json"):
-        cfg = _read_json(lock_file, {})
-        tag = cfg.get("image_tag")
-        if not tag:
-            continue
-        task_slug = lock_file.parent.name
-        ev_dir = campaign / "evidence" / task_slug / "evaluations"
-        adm_files = list(ev_dir.glob("*/admission.json")) if ev_dir.is_dir() else []
-        if not adm_files or any(_read_json(a, {}).get("status") == "evaluating" for a in adm_files):
-            keep.add(tag)
+    now = time.time()
+    if tasks_dir.is_dir():
+        for lock_file in tasks_dir.glob("*/environment.lock.json"):
+            cfg = _read_json(lock_file, {})
+            tag = cfg.get("image_tag")
+            if not tag:
+                continue
+            task_slug = lock_file.parent.name
+            ev_dir = campaign / "evidence" / task_slug / "evaluations"
+            adm_files = list(ev_dir.glob("*/admission.json")) if ev_dir.is_dir() else []
+            try:
+                lock_age = now - lock_file.stat().st_mtime
+            except OSError:
+                lock_age = 999999.0
+            if not adm_files:
+                # Only protect recently published packages (< 60m) awaiting their first evaluation.
+                if lock_age < 3600:
+                    keep.add(tag)
+            elif any(
+                _read_json(a, {}).get("status") == "evaluating" and (now - a.stat().st_mtime) < 1800
+                for a in adm_files
+            ):
+                keep.add(tag)
     # Also keep any recently built (< 30m) image_ready tag not yet published to tasks/
     builds_dir = state_dir / "harbor-intake" / "builds"
-    now = time.time()
     if builds_dir.is_dir():
         for st_file in builds_dir.glob("*/*/workflow-build/status.json"):
             st = _read_json(st_file, {})
@@ -410,7 +420,7 @@ def dind_root_used_percent() -> int:
 def prune_dind_images_and_cache(
     state_dir: Path,
     *,
-    builder_threshold_pct: int = 65,
+    builder_threshold_pct: int = 55,
     dry_run: bool = False,
 ) -> dict:
     ps = subprocess.run(["docker", "ps", "-a", "--format", "{{.Image}}"], capture_output=True, text=True)

@@ -313,6 +313,37 @@ def job_expectations(plan, candidates):
     return failures
 
 
+OFFLINE_ENV_ERROR_RE = re.compile(
+    r"(?:ENOTCACHED|EAI_AGAIN|ERR_PNPM_NO_OFFLINE_TARBALL|No space left on device|"
+    r"could not resolve host|Temporary failure in name resolution|no such host|"
+    r"No interpreter found for Python|getaddrinfo\s+(?:ENOTFOUND|EAI_AGAIN))",
+    re.I,
+)
+SPECIFIC_ANCHOR_RE = re.compile(
+    r"(?:::|\btest_[A-Za-z0-9_]+|\bTest[A-Z][A-Za-z0-9_]+|error\[E\d+\]|error TS\d+|"
+    r"[A-Za-z0-9_/-]+\.(?:py|go|rs|ts|tsx|js|jsx|java|php|c|cc|cpp):\d+)",
+)
+
+
+def _matches_historical_diagnostic(message: str, fragments: list[list[str]]) -> bool:
+    """Verify historical failure diagnostic match with strict anti-offline-error guardrails."""
+    norm_message = normalize_diagnostic(message)
+    if all(
+        fragment in message or normalize_diagnostic(fragment) in norm_message
+        for group in fragments for fragment in group
+    ):
+        return True
+    # Guarded primary-anchor match: when >= 2 fragment groups exist (e.g. test name + verbose assertion line
+    # whose formatting/truncation drifted), allow matching ONLY if zero offline/env errors occurred AND
+    # the primary group contains a concrete test/symbol/file:line anchor that matched verbatim/normalized.
+    if len(fragments) >= 2 and fragments[0] and not OFFLINE_ENV_ERROR_RE.search(message):
+        primary = fragments[0]
+        if all(f in message or normalize_diagnostic(f) in norm_message for f in primary):
+            if any(len(f.strip()) >= 16 and SPECIFIC_ANCHOR_RE.search(f) for f in primary):
+                return True
+    return False
+
+
 def assess_side(side, wanted, plan, jobs, cfg):
     f = jobs / (side + ".json")
     if not f.exists():
@@ -339,9 +370,7 @@ def assess_side(side, wanted, plan, jobs, cfg):
                 return side + "_step_missing"
         if historical:
             message = (logs / f"job-{i}-step-{last}.log").read_text(errors="replace")
-            norm_message = normalize_diagnostic(message)
-            if not all(fragment in message or normalize_diagnostic(fragment) in norm_message
-                       for group in historical["fragments"] for fragment in group):
+            if not _matches_historical_diagnostic(message, historical["fragments"]):
                 return "historical_diagnostic_mismatch"
     return "ok"
 

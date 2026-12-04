@@ -791,6 +791,48 @@ class ResourceGcTests(unittest.TestCase):
         self.assertEqual(reaped, [1001])
         kill_mock.assert_called_once_with(1001, gc_mod.signal.SIGKILL)
 
+    def test_protected_hardci_env_tags_expires_stale_abandoned_locks_and_guarded_diagnostic(self):
+        import json, os, tempfile, time
+        from pathlib import Path
+        from cwci import gc as gc_mod, packager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tasks = root / "harbor-intake" / "campaign-100" / "tasks"
+            fresh = tasks / "fresh-task"
+            stale = tasks / "stale-abandoned-task"
+            fresh.mkdir(parents=True)
+            stale.mkdir(parents=True)
+            (fresh / "environment.lock.json").write_text(json.dumps({"image_tag": "hardci-env:fresh"}))
+            stale_lock = stale / "environment.lock.json"
+            stale_lock.write_text(json.dumps({"image_tag": "hardci-env:stale"}))
+            old_ts = time.time() - 7200
+            os.utime(stale_lock, (old_ts, old_ts))
+            kept = gc_mod.protected_hardci_env_tags(root)
+            self.assertIn("hardci-env:fresh", kept)
+            self.assertNotIn("hardci-env:stale", kept)
+
+        # Guarded primary-anchor diagnostic matcher:
+        frags = [
+            ["test_build_refuses_a_failed_requested_proof_and_records_it"],
+            ["AssertionError: Lists differ: ['snapshot'] != ['snapshot', 'link', 'audit']"],
+        ]
+        # 1) Exact primary test anchor matched, zero offline errors -> True
+        self.assertTrue(packager._matches_historical_diagnostic(
+            "test_build_refuses_a_failed_requested_proof_and_records_it (suite) ... FAIL\n", frags
+        ))
+        # 2) Offline/network error present alongside anchor -> MUST reject (False)
+        self.assertFalse(packager._matches_historical_diagnostic(
+            "test_build_refuses_a_failed_requested_proof_and_records_it\nError: getaddrinfo EAI_AGAIN repo.yarnpkg.com\n", frags
+        ))
+        # 3) Wrong test name -> MUST reject (False)
+        self.assertFalse(packager._matches_historical_diagnostic(
+            "--- FAIL: TestResolversFileReadErrorPreservation\n",
+            [["--- FAIL: TestEmpirical_RecheckRevokesStandby"], ["empirical_challenge_test.go:1314"]],
+        ))
+        # 4) Generic short fragment without anchor -> MUST reject (False)
+        self.assertFalse(packager._matches_historical_diagnostic("FAIL\n", [["FAIL"], ["missing line"]]))
+
 
 if __name__ == "__main__":
     import unittest

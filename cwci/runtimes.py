@@ -442,8 +442,8 @@ LOG_VERSIONS = {
     "rust": re.compile(r"\brustc (\d+\.\d+\.\d+) \([a-f0-9]+ \d{4}-\d\d-\d\d\)"),
 }
 CACHE_ENV = {
-    "uv": "export UV_CACHE_DIR=/opt/eco-cache/uv UV_PYTHON_DOWNLOADS=never UV_VENV_CLEAR=1",
-    "pnpm": "export npm_config_store_dir=/opt/eco-cache/pnpm",
+    "uv": "export UV_CACHE_DIR=/opt/eco-cache/uv UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python UV_PYTHON_DOWNLOADS=never UV_VENV_CLEAR=1",
+    "pnpm": "export npm_config_store_dir=/opt/eco-cache/pnpm PNPM_HOME=/opt/eco-cache/pnpm-home",
     "rust": "export CARGO_HOME=/opt/eco-cache/cargo",
 }
 
@@ -688,7 +688,12 @@ def dependency_commands(job, inputs, offline=False):
     commands.extend(uv_install_commands(job))
     if "pnpm" in eco:
         for d in directories(inputs, {"pnpm-lock.yaml"}):
-            run_at(d, "pnpm install --offline --frozen-lockfile" if offline else "pnpm fetch --frozen-lockfile")
+            run_at(
+                d,
+                "pnpm install --offline --frozen-lockfile"
+                if offline
+                else "(pnpm fetch --frozen-lockfile && (pnpm install --frozen-lockfile --ignore-scripts || true) || pnpm install --frozen-lockfile --ignore-scripts)",
+            )
     if "rust" in eco:
         for d in directories(inputs, {"Cargo.lock"}):
             if (Path(d)/"Cargo.toml").as_posix() in inputs["files"]:

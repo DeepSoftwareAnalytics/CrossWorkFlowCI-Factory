@@ -130,7 +130,8 @@ class EcosystemTest(unittest.TestCase):
                            "examples/pnpm-lock.yaml":"z"}, "native":[]}
         commands = " ".join(dependency_commands(job, inputs))
         self.assertIn("crates/a && cargo fetch --locked", commands)
-        self.assertIn("examples && pnpm fetch --frozen-lockfile", commands)
+        self.assertIn("examples && (pnpm fetch --frozen-lockfile", commands)
+        self.assertIn("pnpm install --frozen-lockfile --ignore-scripts", commands)
         with tempfile.TemporaryDirectory() as tmp:
             make_inputs([job], Path(tmp), lambda ref,_:ref+"@sha256:fixture", None, {"wrong":inputs})
             file=(Path(tmp)/"Dockerfile").read_text()
