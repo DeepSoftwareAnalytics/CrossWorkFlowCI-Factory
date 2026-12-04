@@ -230,6 +230,51 @@ jobs:
         self.assertEqual(res, 0)
         self.assertFalse(any("/contents/" in ep or "/actions/workflows" in ep or "/commits/" in ep or "event=push" in ep for ep in called))
 
+    def test_tokens_only_mode_excludes_ambient_default_account(self):
+        import os
+        from cwci import core
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp)
+            tok_file = store / "tokens.txt"
+            tok1 = "ghp_" + "C" * 36
+            tok2 = "ghp_" + "D" * 36
+            tok_file.write_text(f"{tok1}\n{tok2}\n")
+            quotas = {
+                tok1: {"remaining": 4500, "limit": 5000, "reset": 9999999900},
+                tok2: {"remaining": 4900, "limit": 5000, "reset": 9999999999},
+            }
+            def fake_req(endpoint, *, diff=False, token=harvest._UNSET):
+                t = None if token is harvest._UNSET else token
+                self.assertIsNotNone(t, "Ambient default account must NEVER be called when HARDCI_GH_TOKENS_ONLY=1")
+                return {"resources": {"core": quotas[t]}}, quotas[t]["remaining"]
+
+            with (
+                patch.dict(os.environ, {"HARDCI_GH_TOKENS_FILE": str(tok_file), "HARDCI_GH_TOKENS_ONLY": "1"}, clear=False),
+                patch.object(harvest, "STORE", store),
+                patch.object(harvest, "ROOT", store),
+                patch.object(harvest, "_TOKEN_POOL_CACHE", None),
+                patch.object(harvest, "request", side_effect=fake_req),
+            ):
+                pool = harvest._load_token_pool()
+                self.assertEqual(len(pool), 2)
+                self.assertTrue(all(tid != "default" and tok is not None for tid, tok in pool))
+                harvest.reserve_request("repos/org/repo/actions/runs")
+                self.assertEqual(core.get_active_gh_token(), tok1)
+                budget = json.loads((store / "budget.json").read_bytes())
+                self.assertEqual(budget["token_count"], 2)
+                self.assertNotIn("default", budget["tokens"])
+                core.set_active_gh_token(None)
+
+            # Empty token file under HARDCI_GH_TOKENS_ONLY=1 must refuse rather than fall back to ambient gh login
+            empty_file = store / "empty.txt"
+            empty_file.write_text("# no tokens\n")
+            with (
+                patch.dict(os.environ, {"HARDCI_GH_TOKENS_FILE": str(empty_file), "HARDCI_GH_TOKENS_ONLY": "1"}, clear=False),
+                patch.object(harvest, "_TOKEN_POOL_CACHE", None),
+            ):
+                with self.assertRaises(harvest.AccessDenied):
+                    harvest._load_token_pool()
+
 
 if __name__ == "__main__":
     import unittest

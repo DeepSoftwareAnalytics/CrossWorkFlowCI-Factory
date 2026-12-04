@@ -1913,8 +1913,13 @@ def _extract_token(line: str) -> str | None:
     return text
 
 
+def _tokens_only_mode() -> bool:
+    """When HARDCI_GH_TOKENS_ONLY=1, use ONLY configured extra tokens and never touch the ambient `gh` login."""
+    return os.environ.get("HARDCI_GH_TOKENS_ONLY", "0").strip().lower() in ("1", "true", "yes")
+
+
 def _load_token_pool() -> list[tuple[str, str | None]]:
-    """Return [(token_id, token_or_None), ...] combining ambient gh auth + configured extra tokens.
+    """Return [(token_id, token_or_None), ...] from ambient gh auth (unless tokens-only) + configured extra tokens.
 
     Supports hot-reloading whenever HARDCI_GH_TOKENS_FILE changes on disk.
     Never logs or persists raw token strings; IDs are 'default' or 'tok_<sha256[:10]>'.
@@ -1922,6 +1927,7 @@ def _load_token_pool() -> list[tuple[str, str | None]]:
     global _TOKEN_POOL_CACHE
     tokens_file = os.environ.get("HARDCI_GH_TOKENS_FILE", "").strip()
     tokens_env = os.environ.get("HARDCI_GH_TOKENS", "").strip()
+    tokens_only = _tokens_only_mode()
     file_stamp = None
     if tokens_file:
         p = Path(tokens_file).expanduser()
@@ -1930,11 +1936,11 @@ def _load_token_pool() -> list[tuple[str, str | None]]:
             file_stamp = (str(p), st.st_mtime_ns, st.st_size)
         except OSError:
             file_stamp = (str(p), None, None)
-    cache_key = (file_stamp, tokens_env)
+    cache_key = (file_stamp, tokens_env, tokens_only)
     if _TOKEN_POOL_CACHE is not None and _TOKEN_POOL_CACHE[0] == cache_key:
         return _TOKEN_POOL_CACHE[1]
 
-    pool: list[tuple[str, str | None]] = [("default", None)]
+    pool: list[tuple[str, str | None]] = [] if tokens_only else [("default", None)]
     seen: set[str] = set()
     raw_extras: list[str] = []
     if tokens_env:
@@ -1953,21 +1959,26 @@ def _load_token_pool() -> list[tuple[str, str | None]]:
             except OSError:
                 pass
     if raw_extras:
-        ambient = _ambient_gh_token()
-        if ambient:
-            seen.add(ambient)
+        if not tokens_only:
+            ambient = _ambient_gh_token()
+            if ambient:
+                seen.add(ambient)
         for tok in raw_extras:
             if tok in seen:
                 continue
             seen.add(tok)
             tid = "tok_" + hashlib.sha256(tok.encode()).hexdigest()[:10]
             pool.append((tid, tok))
+    if tokens_only and not pool:
+        raise AccessDenied("HARDCI_GH_TOKENS_ONLY=1 已启用，但未从 HARDCI_GH_TOKENS_FILE / HARDCI_GH_TOKENS 读取到有效 token。")
     _TOKEN_POOL_CACHE = (cache_key, pool)
     return pool
 
 
 def request(endpoint, *, diff=False, token=_UNSET):
     tok = core.get_active_gh_token() if token is _UNSET else token
+    if tok is None and _tokens_only_mode():
+        raise AccessDenied("HARDCI_GH_TOKENS_ONLY=1 已启用，禁止回退到默认 gh 账号。")
     args = ["gh", "api", "--include", endpoint]
     if diff:
         args += ["-H", "Accept: application/vnd.github.diff"]
@@ -1996,7 +2007,8 @@ def request(endpoint, *, diff=False, token=_UNSET):
 
 
 def pause(reason, remaining, session):
-    record = dict(account=ACCOUNT, timestamp=time.time(), remaining=remaining,
+    acct = "token-pool" if _tokens_only_mode() else ACCOUNT
+    record = dict(account=acct, timestamp=time.time(), remaining=remaining,
                   reserve=RESERVE, reason=reason, state="paused")
     save(STORE / "pause.json", record)
     save(STORE / "status.json", record)
@@ -2048,7 +2060,7 @@ def reserve_request(endpoint):
         now = time.time()
         pool = _load_token_pool()
         token_budgets = dict(budget.get("tokens") or {})
-        if not token_budgets and "remaining" in budget:
+        if not token_budgets and "remaining" in budget and not _tokens_only_mode():
             token_budgets["default"] = {
                 "remaining": budget.get("remaining", 0),
                 "reset": budget.get("reset", 0),
@@ -2058,7 +2070,7 @@ def reserve_request(endpoint):
 
         candidates: list[tuple[int, int, str, str | None]] = []
         best_rem = 0
-        best_any_tid = "default"
+        best_any_tid = pool[0][0]
         for tid, tok in pool:
             tb = dict(token_budgets.get(tid) or {})
             if tb.get("retry_after", 0) > now:
@@ -2333,14 +2345,17 @@ def run_scanner():
                     time.sleep(min(30, backoff))
                     continue
                 if now >= refresh_at:
-                    login = subprocess.check_output(["gh", "config", "get", "user", "--host", "github.com"],
-                                                    text=True, timeout=10).strip()
-                    if login != ACCOUNT:
-                        raise AccessDenied("当前 CLI 账号与指定账号不符")
-                    if not refresh_at:
-                        reserve_request("user")
-                        if request("user", token=None)[0]["login"] != ACCOUNT:
-                            raise AccessDenied("GitHub API 身份与指定账号不符")
+                    if _tokens_only_mode():
+                        _load_token_pool()
+                    else:
+                        login = subprocess.check_output(["gh", "config", "get", "user", "--host", "github.com"],
+                                                        text=True, timeout=10).strip()
+                        if login != ACCOUNT:
+                            raise AccessDenied("当前 CLI 账号与指定账号不符")
+                        if not refresh_at:
+                            reserve_request("user")
+                            if request("user", token=None)[0]["login"] != ACCOUNT:
+                                raise AccessDenied("GitHub API 身份与指定账号不符")
                     heads, queue = schedule(progress, now, polling)
                     active_jobs = set(outstanding.values())
                     queue = deque(job for job in queue if job not in active_jobs)
@@ -2396,7 +2411,8 @@ def run_scanner():
                     search_at = now + 60
                 budget = read(STORE / "budget.json", {})
                 if not (STORE / "pause.json").exists():
-                    save(STORE / "status.json", dict(account=ACCOUNT, state="running", workers=WORKERS,
+                    acct = "token-pool" if _tokens_only_mode() else ACCOUNT
+                    save(STORE / "status.json", dict(account=acct, state="running", workers=WORKERS,
                          active=len(outstanding), tasks=[list(t) for t in outstanding.values()],
                          timestamp=now, remaining=budget.get("remaining"), reserve=RESERVE,
                          targets=len(heads), scanned_targets=len(progress), refresh_seconds=REFRESH))
@@ -2429,10 +2445,11 @@ def release_pause(reset):
     pause = STORE / "pause.json"
     snapshot = pause.read_bytes()
     record = json.loads(snapshot)
-    if (record.get("account") != ACCOUNT or not isinstance(record.get("remaining"), int)
+    allowed_accounts = {ACCOUNT, "token-pool"} if _tokens_only_mode() else {ACCOUNT}
+    if (record.get("account") not in allowed_accounts or not isinstance(record.get("remaining"), int)
             or record["remaining"] > record.get("reserve", RESERVE) or "预留线" not in record.get("reason", "")):
         raise SystemExit("Pause requires separate review")
-    if record["remaining"] > RESERVE:
+    if record["remaining"] > RESERVE and not _tokens_only_mode() and not os.environ.get("HARDCI_GH_TOKENS_FILE"):
         try:
             live = json.loads(subprocess.check_output(["gh","api","rate_limit"],timeout=40))["resources"]["core"]
             reset = 0 if live["remaining"] > RESERVE else live["reset"]
@@ -2531,7 +2548,7 @@ def release_pause(reset):
 
 
 def supervise(reset=None):
-    if not ACCOUNT:
+    if not ACCOUNT and not _tokens_only_mode():
         raise SystemExit("Set HARDCI_OWNER to the authenticated GitHub account.")
     STORE.mkdir(parents=True, exist_ok=True)
     with (STORE / "scanner.lock").open("a") as lock:
