@@ -131,7 +131,59 @@ HARMLESS_BUILD_CACHE_ACTIONS = {
     "jlumbroso/free-disk-space",
     "easimon/maximize-build-space",
     "endersonmenezes/free-disk-space",
+    "step-security/harden-runner",
 }
+
+TAIKI_TOOL_ALIASES = {
+    "nextest": "cargo-nextest",
+    "cargo-nextest": "cargo-nextest",
+    "hack": "cargo-hack",
+    "cargo-hack": "cargo-hack",
+    "deny": "cargo-deny",
+    "cargo-deny": "cargo-deny",
+    "llvm-cov": "cargo-llvm-cov",
+    "cargo-llvm-cov": "cargo-llvm-cov",
+    "audit": "cargo-audit",
+    "cargo-audit": "cargo-audit",
+    "taplo": "taplo-cli",
+    "taplo-cli": "taplo-cli",
+    "just": "just",
+    "cargo-expand": "cargo-expand",
+    "cargo-semver-checks": "cargo-semver-checks",
+    "cargo-msrv": "cargo-msrv",
+    "cargo-make": "cargo-make",
+    "cargo-binstall": "cargo-binstall",
+    "wasm-pack": "wasm-pack",
+    "wasm-bindgen-cli": "wasm-bindgen-cli",
+    "mdbook": "mdbook",
+    "cbindgen": "cbindgen",
+    "sqlx-cli": "sqlx-cli",
+}
+
+
+def _parse_taiki_tools(step, resolve_fn):
+    ref = str(step.get("uses", "") or "")
+    action, _, rev = ref.partition("@")
+    if action != "taiki-e/install-action" or "id" in step:
+        return None
+    opts = step.get("with") or {}
+    if set(opts) - {"tool", "checksum"}:
+        return None
+    raw = resolve_fn(opts["tool"]) if "tool" in opts else rev
+    if not raw or re.fullmatch(r"v\d+(?:\.\d+)*|[0-9a-f]{40}", raw):
+        return None
+    tools = []
+    for item in re.split(r"[\s,]+", raw.strip()):
+        if not item:
+            continue
+        name, _, ver = item.partition("@")
+        crate = TAIKI_TOOL_ALIASES.get(name.strip().lower())
+        if not crate:
+            return None
+        if ver and not re.fullmatch(r"\d+(?:\.\d+){0,2}", ver):
+            return None
+        tools.append(f"{crate}@{ver}" if ver else crate)
+    return tools or None
 
 HARMLESS_REPORT_ACTIONS = {
     "coverallsapp/github-action",
@@ -181,7 +233,9 @@ def download_cache(wf, job, index):
         if p in DOWNLOAD_CACHE and any(not s.get("if") and not s.get("continue-on-error")
                                        and re.search(DOWNLOAD_CACHE[p], _step_cmd(s)) for s in remaining):
             return True
-        if p in PURE_DEPENDENCY_CACHES:
+        if (p in PURE_DEPENDENCY_CACHES
+                or p.startswith(("~/.cargo/", "$HOME/.cargo/", "~/.m2/", "$HOME/.m2/", "~/go/pkg/mod", "~/.gradle/"))
+                or p == "target" or p.endswith("/target")):
             return any(not s.get("if") and not s.get("continue-on-error") and s.get("run") for s in remaining)
         if p in DOWNLOAD_CACHE:
             return False
@@ -479,6 +533,7 @@ def plan_plain_job(wf, path, job_id, job, read_file, *, tool_pins=None, adapters
         maven_version = None
         inherited = {}
         packages = set()
+        taiki_installs = []
         for i,step in enumerate(job.get("steps",[])):
             step_static_env = dict(static_env)
             for k, v in (step.get("env") or {}).items():
@@ -615,6 +670,13 @@ def plan_plain_job(wf, path, job_id, job, read_file, *, tool_pins=None, adapters
                     raise Unsupported(f"{path}/{job_id}/{name}: checkout needs additional source or history")
                 checkout=True
                 steps.append(dict(name=name,kind="checkout",uses=step["uses"]));continue
+            if action == "taiki-e/install-action":
+                t_tools = _parse_taiki_tools(step, lambda v: resolve(v, values, step_static_env))
+                if t_tools:
+                    taiki_installs.extend(t_tools)
+                    steps.append(dict(name=name, kind="excluded",
+                                      reason="preinstalled CLI tool from taiki-e/install-action", uses=step["uses"]))
+                    continue
             if action in HARMLESS_REPORT_ACTIONS and "id" not in step:
                 r_opts = step.get("with", {})
                 if str(r_opts.get("fail-on-error", "false")).lower() != "true":
@@ -782,10 +844,17 @@ def plan_plain_job(wf, path, job_id, job, read_file, *, tool_pins=None, adapters
             tools["system"] = "bookworm"
             steps.append(dict(kind="tool", name="Linux system toolchain", tool="system", version="bookworm",
                               uses="debian:bookworm"))
+        all_run_cmds = "\n".join(s.get("command", "") for s in steps if s.get("kind") == "run")
+        if ("system" in tools
+                or re.search(r"(?:^|[;&|\s])(?:make|gmake|gcc|g\+\+|clang|pkg-config|autoconf|automake|autoreconf)\b", all_run_cmds, re.M)):
+            packages.update({"build-essential", "pkg-config"})
+            if re.search(r"\b(?:BUILD_TLS=yes|libssl|openssl)\b", all_run_cmds):
+                packages.add("libssl-dev")
         if not checkout or not commands or not tools:
             raise Unsupported(f"{path}/{job_id}: missing checkout, versioned runtime or commands")
         plans.append(dict(path=path,job=job_id,name=resolve(job.get("name",job_id),values,static_env),matrix=values,
-                          runner=runner,tools=tools,maven_version=maven_version,steps=steps,system_packages=sorted(packages),ecosystems=ecosystems))
+                          runner=runner,tools=tools,maven_version=maven_version,steps=steps,system_packages=sorted(packages),
+                          ecosystems=ecosystems,taiki_installs=sorted(set(taiki_installs))))
     return plans
 
 
@@ -1385,12 +1454,35 @@ def required_needs(job, protected=False):
     return {n for n in needs if re.search(r"needs\s*(?:\.\s*" + re.escape(n) + r"\b|\[\s*['\"]" + re.escape(n) + r"['\"]\s*\])", body)}
 
 
+def _is_aggregator_gate_job(jname, jdef):
+    """True for summary/gate jobs (e.g. ci-gate, alls-green) that have no checkout and only check `needs.*`."""
+    if not isinstance(jdef, dict) or not jdef.get("needs"):
+        return False
+    steps = jdef.get("steps") or []
+    if not steps:
+        return False
+    if any(str(s.get("uses", "")).startswith("actions/checkout") for s in steps if isinstance(s, dict)):
+        return False
+    body = json.dumps(steps)
+    return bool(
+        re.search(r"\bneeds\s*[.\[]|re-actors/alls-green", body)
+        or re.search(r"(?:^|[-_ ])(?:gate|ci[-_ ]?result|ci[-_ ]?gate|all[-_ ]?checks?|alls[-_ ]?green|merge[-_ ]?gate|status[-_ ]?check|summary)(?:$|[-_ ])",
+                     str(jdef.get("name") or jname), re.I)
+    )
+
+
 def job_inventory(wf, historical, contexts, changed, read_blob, repository=None, path=None):
     inventory = {}
-    protected_ids = fault_job_ids(wf, historical)
+    raw_protected = fault_job_ids(wf, historical)
+    gate_ids = {jn for jn, jd in wf.get("jobs", {}).items() if _is_aggregator_gate_job(jn, jd)}
+    non_gate_protected = raw_protected - gate_ids
+    # Drop pure aggregator/summary gate jobs whenever a real failing job is already protected in this workflow.
+    protected_ids = non_gate_protected if non_gate_protected else raw_protected
     protect_all_variants = _unmapped_historical(wf, historical)
     dependents = set()
     for jname_, job in wf.get("jobs", {}).items():
+        if jname_ in gate_ids and non_gate_protected:
+            continue
         dependents.update(required_needs(job, jname_ in protected_ids))
     # A historically failing non-Linux job (Windows/macOS) cannot be reproduced offline; when the same
     # workflow also has a historically failing hosted-Ubuntu job variant, keep it and omit the peer.
@@ -1465,6 +1557,9 @@ def job_inventory(wf, historical, contexts, changed, read_blob, repository=None,
                     outcomes = {(e == test[2]) == (test[1] == "==") for e in events}
                     if len(outcomes) == 1:
                         entry["event_condition"] = dict(events=sorted(events),value=outcomes.pop())
+                elif (re.fullmatch(r"startsWith\(\s*github\.ref\s*,\s*'refs/tags/[^']*'\s*\)|github\.ref_type\s*==\s*'tag'", event_expr)
+                      and contexts and all(c and c.get("event") == "pull_request" for c in contexts)):
+                    entry["event_condition"] = dict(events=["pull_request"], value=False)
             if "continue-on-error" in step:
                 entry["continue_on_error"] = step["continue-on-error"]
             if "uses" in step:
@@ -1482,7 +1577,9 @@ def job_inventory(wf, historical, contexts, changed, read_blob, repository=None,
                     entry["exact_program_command"] = True
             record["steps"].append(entry)
         reason = None
-        if not protect and name not in dependents:
+        if name in gate_ids and non_gate_protected:
+            reason = "Aggregator summary/gate job skipped; underlying failing target job is retained directly"
+        elif not protect and name not in dependents:
             if known_condition is False:
                 reason = "Historical upstream repository condition evaluates to false"
             elif known_job_event is False:
@@ -1904,6 +2001,8 @@ def runtime_env(job):
         result.append('export GITHUB_STEP_SUMMARY="$(mktemp)"')
     if "GITHUB_OUTPUT" in context:
         result.append('export GITHUB_OUTPUT="$(mktemp)"')
+    if job.get("taiki_installs"):
+        result.append('export PATH="/opt/eco-cache/bin:$PATH"')
     for tool,version in job["tools"].items():
         if tool == "system":
             continue
@@ -2075,6 +2174,19 @@ def warm_script(plan, inputs):
                 commands.append("(cd -- "+shlex.quote(directory)+" && go mod download all && go mod verify)")
                 commands.append("(cd -- "+shlex.quote(directory)+" && GOCACHE=/opt/go-build-cache go test -run=^$ ./... >/dev/null 2>&1 || true)")
         commands.extend(_runtimes.dependency_commands(job, inputs))
+        for tool_spec in job.get("taiki_installs", []):
+            crate, _, ver = tool_spec.partition("@")
+            ver_flag = f" --version {shlex.quote(ver)}" if ver else ""
+            if crate == "cargo-nextest" and not ver:
+                commands.append(
+                    "mkdir -p /opt/eco-cache/bin && "
+                    "(curl -LsSf --retry 3 https://get.nexte.st/latest/linux | tar zxf - -C /opt/eco-cache/bin "
+                    "|| cargo install --locked cargo-nextest --root /opt/eco-cache)"
+                )
+            else:
+                commands.append(
+                    f"mkdir -p /opt/eco-cache/bin && cargo install --locked {shlex.quote(crate)}{ver_flag} --root /opt/eco-cache"
+                )
         if "rust" in job["tools"] or "rust" in job.get("ecosystems", {}):
             for directory in directories(inputs, {"Cargo.lock"}):
                 if (Path(directory)/"Cargo.toml").as_posix() in inputs.get("files", {}):

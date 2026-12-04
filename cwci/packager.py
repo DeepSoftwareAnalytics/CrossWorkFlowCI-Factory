@@ -237,12 +237,18 @@ def job_expectations(plan, candidates):
                 if len(repair) != 1 or repair[0]["conclusion"] != "success":
                     raise ValueError("historical repair job is missing, ambiguous or unsuccessful: "+j["name"])
                 matches = job_indices(plan, wf["workflow"], j["name"])
-                if not matches and j.get("log") and Path(j["log"]).is_file():
-                    # A historically failing Windows/macOS peer cannot run offline; the hosted-Ubuntu
-                    # failing job in the same run remains the bound target (at least one is required below).
-                    head = gzip.decompress(Path(j["log"]).read_bytes())[:20000].decode(errors="replace")
-                    if re.search(r"\bImage: (?:windows|macos)-|\bMicrosoft Windows Server\b", head):
+                if not matches:
+                    # Pure aggregator/gate summary jobs (e.g. ci-gate, alls-green) fail only because an
+                    # upstream job failed; skip them when excluded from plan (real target still required below).
+                    failed_step_names = [s["name"] for s in j.get("steps", []) if s.get("conclusion") == "failure"]
+                    if core.is_gate_only_job(j["name"], failed_step_names):
                         continue
+                    if j.get("log") and Path(j["log"]).is_file():
+                        # A historically failing Windows/macOS peer cannot run offline; the hosted-Ubuntu
+                        # failing job in the same run remains the bound target (at least one is required below).
+                        head = gzip.decompress(Path(j["log"]).read_bytes())[:20000].decode(errors="replace")
+                        if re.search(r"\bImage: (?:windows|macos)-|\bMicrosoft Windows Server\b", head):
+                            continue
                 if len(matches)!=1:
                     raise ValueError("ambiguous historical job: "+j["name"])
                 i,=matches

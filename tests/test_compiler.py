@@ -779,6 +779,42 @@ class GateJobTest(unittest.TestCase):
         plan = plan_workflow("ci.yml", out)
         self.assertEqual([p["job"] for p in plan], ["test"])
 
+    def test_taiki_harden_build_essential_and_aggregator_gate(self):
+        from cwci.compiler import download_cache, _is_aggregator_gate_job
+        wf = {
+            "on": "pull_request",
+            "jobs": {
+                "backend": {
+                    "runs-on": "ubuntu-latest",
+                    "steps": [
+                        {"uses": "step-security/harden-runner@v2", "with": {"egress-policy": "audit"}},
+                        {"uses": "actions/checkout@v4"},
+                        {"uses": "dtolnay/rust-toolchain@stable"},
+                        {"uses": "actions/cache@v4", "with": {"path": "~/.cargo/registry\nwindows/target\n", "key": "k"}},
+                        {"uses": "taiki-e/install-action@nextest"},
+                        {"uses": "taiki-e/install-action@v2", "with": {"tool": "cargo-deny"}},
+                        {"run": "make && cargo nextest run"},
+                    ],
+                },
+                "ci-gate": {
+                    "name": "CI gate",
+                    "runs-on": "ubuntu-latest",
+                    "needs": ["backend"],
+                    "if": "always()",
+                    "steps": [{"run": "echo ${{ join(needs.*.result, ' ') }}"}],
+                },
+            },
+        }
+        self.assertTrue(_is_aggregator_gate_job("ci-gate", wf["jobs"]["ci-gate"]))
+        self.assertTrue(download_cache(wf, wf["jobs"]["backend"], 3))
+        inv = job_inventory(wf, {"backend", "CI gate"}, [], [], lambda n: None)
+        self.assertEqual(inv["backend"]["disposition"], "retain")
+        self.assertEqual(inv["ci-gate"]["disposition"], "exclude")
+        plan = plan_workflow("ci.yml", selected_source(yaml.safe_dump(wf).encode(), inv))
+        self.assertEqual(len(plan), 1)
+        self.assertEqual(plan[0]["taiki_installs"], ["cargo-deny", "cargo-nextest"])
+        self.assertIn("build-essential", plan[0]["system_packages"])
+
 
 if __name__ == "__main__":
     import unittest
