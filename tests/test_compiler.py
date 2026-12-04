@@ -815,6 +815,51 @@ class GateJobTest(unittest.TestCase):
         self.assertEqual(plan[0]["taiki_installs"], ["cargo-deny", "cargo-nextest"])
         self.assertIn("build-essential", plan[0]["system_packages"])
 
+    def test_local_composite_action_and_github_workspace_preserve_step_order(self):
+        from cwci.core import step_shell
+        wf = {
+            "on": "pull_request",
+            "env": {"CARGO_TARGET_DIR": "${{ github.workspace }}/target"},
+            "jobs": {
+                "test": {
+                    "runs-on": "ubuntu-latest",
+                    "steps": [
+                        {"uses": "actions/checkout@v4"},
+                        {"name": "Setup Go", "uses": "./.github/actions/go-setup", "with": {"cache": "true"}},
+                        {"name": "Run tests", "run": "go test ./... && ls ${{ github.workspace }}"},
+                    ],
+                }
+            },
+        }
+        files = {
+            ".github/actions/go-setup/action.yml": b"""
+name: go-setup
+inputs:
+  cache:
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - uses: jlumbroso/free-disk-space@v1
+    - uses: actions/setup-go@v5
+      with:
+        go-version: '1.22.5'
+    - if: ${{ inputs.cache == 'true' }}
+      uses: actions/cache@v4
+      with:
+        path: ~/go/pkg/mod
+        key: k
+""",
+        }
+        inv = job_inventory(wf, {"test"}, [], [], lambda n: files.get(n))
+        plan = plan_workflow("ci.yml", selected_source(yaml.safe_dump(wf).encode(), inv), lambda n: files[n])
+        verify_translation({"required": ["ci.yml"], "workflows": {"right": {"ci.yml": {"jobs": inv}}}}, plan, "right")
+        self.assertEqual(plan[0]["tools"]["go"], "1.22.5")
+        self.assertEqual(len(plan[0]["steps"]), 3)
+        run_step = plan[0]["steps"][2]
+        self.assertIn("GITHUB_WORKSPACE", run_step["runner_context"])
+        self.assertIn('export CARGO_TARGET_DIR="$GITHUB_WORKSPACE"/target', step_shell(run_step))
+
 
 if __name__ == "__main__":
     import unittest

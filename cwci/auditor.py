@@ -1742,6 +1742,32 @@ def process_semantic_review(row, folder, fingerprint):
                    packet_sha256=packet_digest,verification_issue=reason,response=result,updated=time.time()))
 
 
+def _demoted_uncompilable_repos() -> set[str]:
+    """Identify repos repeatedly failing as unsupported under the current compiler with zero ready images."""
+    builds_dir = STORE / "builds"
+    if not builds_dir.is_dir():
+        return set()
+    try:
+        from cwci.packager import IMAGE_COMPILER_VERSION
+    except Exception:
+        IMAGE_COMPILER_VERSION = None
+    unsup = Counter()
+    ready = Counter()
+    for sf in builds_dir.glob("*/*/workflow-build/status.json"):
+        repo_cf = sf.parents[2].name.replace("__", "/", 1).casefold()
+        try:
+            d = json.loads(sf.read_bytes())
+        except Exception:
+            continue
+        st = d.get("state")
+        if st == "image_ready":
+            ready[repo_cf] += 1
+        elif st in ("unsupported", "filtered_out"):
+            if IMAGE_COMPILER_VERSION is None or d.get("compiler") == IMAGE_COMPILER_VERSION:
+                unsup[repo_cf] += 1
+    return {r for r, cnt in unsup.items() if cnt >= 2 and ready[r] == 0}
+
+
 def run_semantic_queue(follow,workers):
     active={}
     dispatched=0
@@ -1765,7 +1791,8 @@ def run_semantic_queue(follow,workers):
             q=read(queue)
             pass
             flaky_blocked = blocked_repos(STORE.parent)
-            eligible = [[], []]
+            demoted_repos = _demoted_uncompilable_repos()
+            eligible = [[], [], []]
             for row in q["pending_causal_review"]:
                 if row["repository"].casefold() in flaky_blocked:
                     continue
@@ -1784,12 +1811,19 @@ def run_semantic_queue(follow,workers):
                 old=read(report) if report.exists() else {}
                 if old.get("signature")==fp and (old.get("state") not in ("review_error","awaiting_source") or old.get("retry_after",0)>time.time()):
                     continue
-                preferred = row.get("semantic_priority") or source["state"] == "static_chain_found"
-                eligible[0 if preferred else 1].append((row,key,folder,fp,old.get("attempt",0)+1))
+                if row["repository"].casefold() in demoted_repos:
+                    bucket = 2
+                else:
+                    preferred = row.get("semantic_priority") or source["state"] == "static_chain_found"
+                    bucket = 0 if preferred else 1
+                eligible[bucket].append((row,key,folder,fp,old.get("attempt",0)+1))
             while len(active)<workers and any(eligible):
-                # Reserve every sixth dispatch for single-file, test-only and other candidates.
-                preferred = int(dispatched % 6 == 5)
-                row,key,folder,fp,attempt = (eligible[preferred] or eligible[1-preferred]).pop(0)
+                # Reserve every sixth dispatch for single-file/test-only candidates; deprioritize known-uncompilable repos.
+                if eligible[0] or eligible[1]:
+                    preferred = int(dispatched % 6 == 5)
+                    row,key,folder,fp,attempt = (eligible[preferred] or eligible[1-preferred]).pop(0)
+                else:
+                    row,key,folder,fp,attempt = eligible[2].pop(0)
                 active[key]=(pool.submit(process_semantic_review,row,folder,fp),folder,fp,attempt)
                 dispatched += 1
             save(status,dict(updated=time.time(),workers=workers,active=list(active)))

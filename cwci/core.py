@@ -23,12 +23,19 @@ class Unsupported(ValueError):
     """Raised when a workflow construct cannot be deterministically compiled into an offline Linux plan."""
 
 
+def _quote_env_value(value: str) -> str:
+    if "$GITHUB_WORKSPACE" in value:
+        parts = value.split("$GITHUB_WORKSPACE")
+        return '"$GITHUB_WORKSPACE"'.join(shlex.quote(p) if p else "" for p in parts)
+    return shlex.quote(value)
+
+
 def step_shell(step: dict) -> str:
     opts = " -eo pipefail" if step["shell"] == "bash" and step["explicit_shell"] else " -e"
     cmd = step["shell"] + opts + " -c " + shlex.quote(step["command"])
     if step.get("timeout_minutes"):
         cmd = "timeout --kill-after=10s " + str(step["timeout_minutes"] * 60) + "s " + cmd
-    exports = ["export " + k + "=" + shlex.quote(v) for k, v in step["env"].items()]
+    exports = ["export " + k + "=" + _quote_env_value(v) for k, v in step["env"].items()]
     if step.get("private_cache_output"):
         exports.append('export GITHUB_OUTPUT="$(mktemp)"')
     return "\n".join(["(", "set -e", "cd -- " + shlex.quote(step["workdir"]), *exports, cmd, ")"])

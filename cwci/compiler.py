@@ -40,6 +40,7 @@ MATRIX_CHOICE = re.compile(
     r"\$\{\{\s*matrix\.([\w-]+)\s*(==|!=)\s*'([^']*)'\s*&&\s*'([^']*)'\s*\|\|\s*'([^']*)'\s*\}\}"
 )
 ENV_REF = re.compile(r"\$\{\{\s*env\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
+GITHUB_WORKSPACE_REF = re.compile(r"\$\{\{\s*github\.workspace\s*\}\}")
 SHELL = {"bash", "sh"}
 TOOL_BINARIES = {
     "node": ("node", "npm", "npx", "yarn", "pnpm"),
@@ -323,6 +324,7 @@ def resolve(value, matrix, env_map=None):
         return env_map[match[1]]
 
     result = MATRIX.sub(replace, MATRIX_DEFAULT.sub(replace_default, MATRIX_CHOICE.sub(choose, value)))
+    result = GITHUB_WORKSPACE_REF.sub("$GITHUB_WORKSPACE", result)
     if env_map is not None:
         result = ENV_REF.sub(replace_env, result)
     if "${{" in result or "\x00" in result:
@@ -377,6 +379,92 @@ def _resolve_inputs_expr(obj, inputs_map):
     if isinstance(obj, dict):
         return {k: _resolve_inputs_expr(v, inputs_map) for k, v in obj.items()}
     return obj
+
+
+def _eval_composite_if(expr, values):
+    """Evaluate simple static step conditions inside a local composite action after inputs substitution."""
+    text = str(expr).strip()
+    if text.startswith("${{") and text.endswith("}}"):
+        text = text[3:-2].strip()
+    if text in ("true", "false"):
+        return text == "true"
+    lit = re.fullmatch(r"(['\"])([^'\"]*)\1\s*(==|!=)\s*(['\"])([^'\"]*)\4", text)
+    if lit:
+        same = lit.group(2).casefold() == lit.group(5).casefold()
+        return same if lit.group(3) == "==" else not same
+    bare = re.fullmatch(r"([A-Za-z0-9_.-]+)\s*(==|!=)\s*(['\"])([^'\"]*)\3", text)
+    if bare:
+        same = bare.group(1).casefold() == bare.group(4).casefold()
+        return same if bare.group(2) == "==" else not same
+    return _runtimes.linux_condition(expr, values)
+
+
+def _expand_local_composite_steps(step, read_file, values, static_env, *, depth=0):
+    """Recursively expand a local composite action (`uses: ./.github/actions/...`) into flat sub-steps."""
+    if read_file is None or depth >= 3 or "id" in step:
+        return None
+    uses = str(step.get("uses", "") or "").strip()
+    if not uses.startswith("./"):
+        return None
+    rel = uses.removeprefix("./").rstrip("/")
+    if not rel or ".." in PurePosixPath(rel).parts:
+        return None
+    raw = None
+    for cand in (f"{rel}/action.yml", f"{rel}/action.yaml"):
+        try:
+            raw = read_file(cand)
+            if raw:
+                break
+        except Exception:
+            continue
+    if not raw:
+        return None
+    try:
+        meta = load_workflow(raw)
+    except Exception:
+        return None
+    runs = meta.get("runs") if isinstance(meta, dict) else None
+    if not isinstance(runs, dict) or str(runs.get("using", "")).strip() != "composite" or not isinstance(runs.get("steps"), list):
+        return None
+    inputs_map = {}
+    for k, spec in (meta.get("inputs") or {}).items():
+        if isinstance(spec, dict) and "default" in spec and spec["default"] is not None:
+            val = spec["default"]
+            inputs_map[k] = ("true" if val else "false") if isinstance(val, bool) else str(val)
+        elif isinstance(spec, dict):
+            inputs_map[k] = ""
+    for k, v in (step.get("with") or {}).items():
+        if v is not None:
+            if isinstance(v, bool):
+                inputs_map[k] = "true" if v else "false"
+            else:
+                try:
+                    inputs_map[k] = resolve(v, values, static_env)
+                except Unsupported:
+                    inputs_map[k] = str(v)
+    parent_env = dict(step.get("env") or {})
+    flat = []
+    for raw_sub in runs["steps"]:
+        if not isinstance(raw_sub, dict):
+            continue
+        sub = _resolve_inputs_expr(raw_sub, inputs_map)
+        if "if" in sub:
+            cond = _eval_composite_if(sub["if"], values)
+            if cond is False:
+                continue
+            if cond is True:
+                sub = {k: v for k, v in sub.items() if k != "if"}
+        if parent_env:
+            sub = {**sub, "env": {**parent_env, **(sub.get("env") or {})}}
+        sub_uses = str(sub.get("uses", "") or "").strip()
+        if sub_uses.startswith("./"):
+            nested = _expand_local_composite_steps(sub, read_file, values, static_env, depth=depth + 1)
+            if nested is None:
+                return None
+            flat.extend(nested)
+        else:
+            flat.append(sub)
+    return flat
 
 
 def _expand_local_reusable_jobs(wf, read_file):
@@ -670,6 +758,10 @@ def plan_plain_job(wf, path, job_id, job, read_file, *, tool_pins=None, adapters
                     raise Unsupported(f"{path}/{job_id}/{name}: checkout needs additional source or history")
                 checkout=True
                 steps.append(dict(name=name,kind="checkout",uses=step["uses"]));continue
+            if action == "rui314/setup-mold" and "id" not in step:
+                packages.update({"mold", "clang"})
+                steps.append(dict(name=name, kind="excluded", reason="mold linker installed via system_packages", uses=step["uses"]))
+                continue
             if action == "taiki-e/install-action":
                 t_tools = _parse_taiki_tools(step, lambda v: resolve(v, values, step_static_env))
                 if t_tools:
@@ -754,6 +846,133 @@ def plan_plain_job(wf, path, job_id, job, read_file, *, tool_pins=None, adapters
                 # Do NOT run `golangci-lint config verify`: v2 fetches https://golangci-lint.run/jsonschema/... online.
                 step = {**step, "run":("golangci-lint run " + " ".join(flags)).strip()}
                 action = ""
+            if action.startswith("./") and read_file is not None and "id" not in step:
+                comp_steps = _expand_local_composite_steps(step, read_file, values, step_static_env)
+                if comp_steps is not None:
+                    comp_runs = []
+                    comp_tool = None
+                    comp_checkout = False
+                    comp_ctx = set()
+                    comp_go_installs = []
+                    comp_env = {**env(wf), **env(job), **inherited, **env(step)}
+                    comp_snapshot = False
+                    comp_defaults = {**wf.get("defaults", {}).get("run", {}), **job.get("defaults", {}).get("run", {})}
+                    comp_shell = resolve(comp_defaults.get("shell", "bash"), values, step_static_env)
+                    comp_work = resolve(comp_defaults.get("working-directory", "."), values, step_static_env)
+                    if comp_shell not in SHELL or PurePosixPath(comp_work).is_absolute() or ".." in PurePosixPath(comp_work).parts:
+                        raise Unsupported("unsupported shell or working-directory")
+                    for sub in comp_steps:
+                        if "if" in sub:
+                            raise Unsupported(f"{path}/{job_id}/{name}: conditional step inside local composite action")
+                        sub_action = str(sub.get("uses", "") or "").split("@")[0]
+                        if sub_action in HARMLESS_BUILD_CACHE_ACTIONS or sub_action in HARMLESS_REPORT_ACTIONS:
+                            continue
+                        if sub_action in {"actions/cache", "actions/cache/restore", "actions/cache/save", "actions/upload-artifact"}:
+                            if str((sub.get("with") or {}).get("fail-on-cache-miss", "false")).lower() == "true":
+                                raise Unsupported(f"{path}/{job_id}/{name}: fail-on-cache-miss cache in composite action")
+                            continue
+                        if sub_action == "taiki-e/install-action":
+                            t_tools = _parse_taiki_tools(sub, lambda v: resolve(v, values, step_static_env))
+                            if not t_tools:
+                                raise Unsupported(f"{path}/{job_id}/{name}: unsupported taiki-e/install-action in composite action")
+                            taiki_installs.extend(t_tools)
+                            continue
+                        if sub_action == "awalsh128/cache-apt-pkgs-action":
+                            apt_pkgs = [p for p in re.split(r"[\s,]+", resolve((sub.get("with") or {}).get("packages", ""), values, step_static_env)) if p]
+                            if not apt_pkgs or any(not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.+:-]*", p) for p in apt_pkgs):
+                                raise Unsupported(f"{path}/{job_id}/{name}: invalid cache-apt-pkgs packages")
+                            packages.update(apt_pkgs)
+                            continue
+                        if sub_action == "actions/checkout":
+                            opts = sub.get("with", {})
+                            depth = str(opts.get("fetch-depth", "1")).strip()
+                            if (checkout or commands or not re.fullmatch(r"\d+", depth)
+                                    or str(opts.get("submodules", "false")).lower() != "false"
+                                    or str(opts.get("lfs", "false")).lower() != "false"):
+                                raise Unsupported(f"{path}/{job_id}/{name}: checkout in composite action needs additional source")
+                            checkout = True
+                            comp_checkout = True
+                            continue
+                        sub_eco = _runtimes.setup_ecosystem(sub, read_file, tool_pins or {}, lambda v: resolve(v, values, static_env))
+                        if sub_eco:
+                            tool, options = sub_eco
+                            if tool in ecosystems or (commands and tool_already_invoked(tool)):
+                                raise Unsupported(f"{path}/{job_id}/{name}: a tool changes after commands have started")
+                            ecosystems[tool] = options
+                            if tool == "rust":
+                                tools[tool] = options["version"]
+                            if tool == "uv" and options.get("python_version"):
+                                py_ver = options["python_version"]
+                                if not VERSION.fullmatch(py_ver) or ("python" in tools and tools["python"] != py_ver):
+                                    raise Unsupported(f"{path}/{job_id}/{name}: unresolved or conflicting uv python-version {py_ver!r}")
+                                tools["python"] = py_ver
+                            comp_tool = (tool, options["version"], sub.get("uses", step["uses"]))
+                            continue
+                        if sub_action in SETUP:
+                            tool, key = SETUP[sub_action]
+                            opts = sub.get("with", {})
+                            ver = resolve(opts.get(key, ""), values, static_env)
+                            if re.fullmatch(r"[~^]\d+(?:\.\d+){1,2}", ver):
+                                ver = ver[1:]
+                            if not ver and tool == "node" and "node-version-file" in opts:
+                                ver = node_version_from_file(resolve(opts["node-version-file"], values, static_env), read_file)
+                            if ver.endswith(".x") and VERSION.fullmatch(ver[:-2]):
+                                ver = ver[:-2]
+                            if tool == "php":
+                                ver = (tool_pins or {}).get("php-" + ver, ver)
+                            if ver == "stable" and tool == "go":
+                                ver = (tool_pins or {}).get("go-stable", "")
+                                if not ver:
+                                    raise Unsupported("no historical Go stable version in failed job log")
+                            if not ver and tool == "go" and "go-version-file" in opts:
+                                ver = go_version_from_file(resolve(opts["go-version-file"], values, static_env), read_file)
+                            if not VERSION.fullmatch(ver):
+                                raise Unsupported(f"{name}: unresolved {tool} version {ver!r}")
+                            if tool in tools and tools[tool] != ver:
+                                raise Unsupported(f"{name}: unsupported tool setup options")
+                            tools[tool] = ver
+                            comp_tool = (tool, ver, sub["uses"])
+                            continue
+                        if sub_action or "run" not in sub:
+                            raise Unsupported(f"{path}/{job_id}/{name}: unsupported action {sub_action} in composite action")
+                        sub_raw = GITHUB_WORKSPACE_REF.sub("$GITHUB_WORKSPACE", str(sub["run"]))
+                        sub_env = {**comp_env, **env(sub)}
+                        if "${{" in MATRIX.sub("", sub_raw):
+                            raise Unsupported(f"{path}/{job_id}/{name}: unresolved expression in composite action run")
+                        sub_cmd = resolve(sub_raw, values, step_static_env)
+                        sub_cmd, req_pkgs, sub_updates = _runtimes.runner_setup(sub_cmd)
+                        packages.update(req_pkgs)
+                        inherited.update(sub_updates)
+                        comp_env.update(sub_env)
+                        comp_env.update(sub_updates)
+                        if uses_git_snapshot(sub_cmd):
+                            comp_snapshot = True
+                        comp_ctx.update(re.findall(r"\bGITHUB_(?:ENV|PATH|STEP_SUMMARY|OUTPUT|WORKSPACE)\b|\bRUNNER_(?:TEMP|OS|ARCH)\b", sub_cmd))
+                        if re.search(r"\bGITHUB_(?:EVENT|REF|SHA|TOKEN)\b", sub_cmd):
+                            raise Unsupported("Actions runtime context required")
+                        sub_wd = resolve(sub.get("working-directory", comp_work), values, step_static_env)
+                        if PurePosixPath(sub_wd).is_absolute() or ".." in PurePosixPath(sub_wd).parts:
+                            raise Unsupported("unsupported working-directory in composite action")
+                        if sub_wd != comp_work:
+                            sub_cmd = f"(cd -- {shlex.quote(sub_wd)} && {sub_cmd})"
+                        comp_runs.append(sub_cmd)
+                    if any("$GITHUB_WORKSPACE" in v for v in comp_env.values()):
+                        comp_ctx.add("GITHUB_WORKSPACE")
+                    if comp_runs:
+                        joined = "\n".join(comp_runs)
+                        commands = True
+                        steps.append(dict(kind="run", name=name, command=joined, original_command=joined, registry_cli=None,
+                                          advisory=advisory, timeout_minutes=model_ops.get("step_timeout"),
+                                          runner_context=sorted(comp_ctx), private_cache_output=False, lint_ref=None,
+                                          go_installs=comp_go_installs, git_snapshot=comp_snapshot, shell=comp_shell,
+                                          explicit_shell=True, workdir=comp_work, env=comp_env))
+                    elif comp_tool is not None:
+                        steps.append(dict(kind="tool", name=name, tool=comp_tool[0], version=comp_tool[1], uses=comp_tool[2]))
+                    elif comp_checkout:
+                        steps.append(dict(kind="checkout", name=name, uses=step["uses"]))
+                    else:
+                        steps.append(dict(kind="excluded", name=name, reason="inlined local composite action (setup/cache only)", uses=step["uses"]))
+                    continue
             if action or "run" not in step:
                 raise Unsupported(f"{path}/{job_id}/{name}: unsupported action {action}")
             defaults={**wf.get("defaults",{}).get("run",{}),**job.get("defaults",{}).get("run",{})}
@@ -769,6 +988,7 @@ def plan_plain_job(wf, path, job_id, job, read_file, *, tool_pins=None, adapters
                     raise Unsupported("nonliteral environment interpolation")
                 return value
             raw = re.sub(r"\$\{\{\s*env\.([A-Za-z_][A-Za-z_0-9]*)\s*\}\}", env_literal, raw)
+            raw = GITHUB_WORKSPACE_REF.sub("$GITHUB_WORKSPACE", raw)
             if "${{" in MATRIX.sub("", raw) or any(not re.fullmatch(r"[a-zA-Z0-9_.,= /+-]+",values.get(m[1],"")) for m in MATRIX.finditer(raw)):
                 raise Unsupported("nonliteral matrix interpolation in command")
             cmd=resolve(raw,values)
@@ -806,8 +1026,10 @@ def plan_plain_job(wf, path, job_id, job, read_file, *, tool_pins=None, adapters
                 snapshot = uses_git_snapshot(cmd)
             except Unsupported as exc:
                 raise Unsupported(f"{path}/{job_id}/{name}: {exc}") from exc
+            step_env = {**env(wf), **env(job), **inherited, **env(step)}
             detected_ctx = sorted(set(model_ops.get("linux_context", [])) |
-                                  set(re.findall(r"\bGITHUB_(?:ENV|PATH|STEP_SUMMARY|OUTPUT|WORKSPACE)\b|\bRUNNER_(?:TEMP|OS|ARCH)\b", cmd)))
+                                  set(re.findall(r"\bGITHUB_(?:ENV|PATH|STEP_SUMMARY|OUTPUT|WORKSPACE)\b|\bRUNNER_(?:TEMP|OS|ARCH)\b", cmd)) |
+                                  ({"GITHUB_WORKSPACE"} if any("$GITHUB_WORKSPACE" in v for v in step_env.values()) else set()))
             # Deterministic runner context (workspace, temp dir, OS/arch, scratch output files) is exported
             # by the verifier; event/ref/SHA/token context remains unavailable offline.
             remaining_ctx = set(re.findall(r"\bGITHUB_(?:EVENT|REF|SHA|TOKEN)\b", cmd))
@@ -819,7 +1041,7 @@ def plan_plain_job(wf, path, job_id, job, read_file, *, tool_pins=None, adapters
                 raise Unsupported("Actions runtime context required")
             commands=True
             steps.append(dict(kind="run",name=name,command=cmd,original_command=original,registry_cli=cli,advisory=advisory,timeout_minutes=model_ops.get("step_timeout"),runner_context=detected_ctx,private_cache_output=model_ops.get("private_cache_output",False),lint_ref=lint_ref,go_installs=go_installs,git_snapshot=snapshot or "pre-commit run" in cmd,shell=shell,explicit_shell="shell" in step or "shell" in defaults,
-                              workdir=work,env={**env(wf),**env(job),**inherited,**env(step)}))
+                              workdir=work,env=step_env))
             inherited.update(updates)
         if "pnpm" in ecosystems and "node" not in tools:
             inferred_node = None
