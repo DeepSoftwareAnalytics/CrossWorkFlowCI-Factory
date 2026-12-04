@@ -234,8 +234,13 @@ def detect_repo_ecosystems(
 
     if has_node:
         nd_ver = None
+        if "package.json" in fset:
+            pj_txt = _git_show_text(repo_git, sha, "package.json", 8192)
+            m_eng = re.search(r'"engines"\s*:\s*\{[^}]*"node"\s*:\s*"[^"]*?(24|22|20|18)\b', pj_txt, re.S)
+            if m_eng:
+                nd_ver = m_eng.group(1)
         m_wf = re.search(r"node-version:\s*['\"]?(\d+)", wf_blob)
-        if m_wf:
+        if not nd_ver and m_wf:
             nd_ver = m_wf.group(1)
         tools["node"] = _pick_cached_or_pinned_version("node", nd_ver, pins)
 
@@ -267,8 +272,12 @@ def detect_repo_ecosystems(
     apt_pkgs = set(_extract_apt_packages_from_workflows(wf_texts))
     if has_cpp or has_rust or has_python:
         apt_pkgs.update(("build-essential", "pkg-config"))
+    if has_rust:
+        apt_pkgs.add("clang")
     if has_cpp:
         apt_pkgs.update(("cmake", "ninja-build"))
+    if "redis-cli" in wf_blob or "setup-redis" in wf_blob:
+        apt_pkgs.add("redis-tools")
     if "setup-mold" in wf_blob or re.search(r"\bmold\b", wf_blob):
         apt_pkgs.add("mold")
     if has_rust:
@@ -452,7 +461,7 @@ def generate_gha_dockerfile(
 
     dedup_path = ":".join(dict.fromkeys(path_parts))
 
-    base_pkgs = {"git", "bash", "curl", "ca-certificates", "procps", "jq", "zip", "unzip", "make"}
+    base_pkgs = {"git", "bash", "curl", "ca-certificates", "procps", "jq", "zip", "unzip", "make", "iproute2"}
     base_pkgs.update(eco.get("apt_packages") or ())
     apt_mirror = runtimes.APT_MIRROR
     apt_direct = runtimes.APT_DIRECT
@@ -495,7 +504,10 @@ def generate_gha_dockerfile(
         "ENV npm_config_store_dir=/opt/npm-cache/pnpm-store",
         "ENV npm_config_cache=/opt/npm-cache",
         "ENV npm_config_manage_package_manager_versions=false",
+        "ENV PNPM_MANAGE_PACKAGE_MANAGER_VERSIONS=false",
+        "ENV npm_config_engine_strict=false",
         "ENV COREPACK_ENABLE_STRICT=0",
+        "ENV PIP_CACHE_DIR=/opt/pip-cache",
         "ENV UV_CACHE_DIR=/opt/eco-cache/uv",
         "ENV UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python",
         "ENV PIP_FIND_LINKS=/opt/wheels",
@@ -671,6 +683,7 @@ def build_auto_test_probe(
     eco: dict[str, Any],
     historical_fragments: list[list[str]] | None = None,
     workflow_texts: dict[str, str] | None = None,
+    jobs_map: dict[str, list[str]] | None = None,
 ) -> dict[str, Any] | None:
     """Automatically construct a compile-clean runtime failing test_execution_probe for the repo."""
     files = _git_ls_tree(repo_git, wrong_sha)
@@ -721,9 +734,24 @@ def build_auto_test_probe(
             if (f.endswith("/src/lib.rs") or f == "src/lib.rs" or f.endswith("/src/main.rs") or f == "src/main.rs")
         ]
         if rs_targets:
-            # Prefer crate explicitly targeted by `cargo test -p <crate>` / `--manifest-path <dir>/Cargo.toml`,
-            # and always prefer `lib.rs` over `main.rs` (since `cargo test --lib` skips main.rs).
-            wf_blob = "\n".join((workflow_texts or {}).values())
+            # Prefer crate explicitly targeted by `cargo test -p <crate>` / `--manifest-path <dir>/Cargo.toml`
+            # scoped to the target job(s) when `jobs_map` is known, and always prefer `lib.rs` over `main.rs`.
+            scoped_chunks: list[str] = []
+            for wf_rel, wtxt in (workflow_texts or {}).items():
+                wf_base = Path(wf_rel).name
+                allowed = (jobs_map or {}).get(wf_base) or (jobs_map or {}).get(wf_rel)
+                if allowed:
+                    try:
+                        wdoc = yaml.safe_load(wtxt) or {}
+                        wjobs = wdoc.get("jobs") or {}
+                        for jid in allowed:
+                            if jid in wjobs:
+                                scoped_chunks.append(yaml.safe_dump(wjobs[jid], sort_keys=False))
+                        continue
+                    except Exception:
+                        pass
+                scoped_chunks.append(wtxt)
+            wf_blob = "\n".join(scoped_chunks)
             targeted_crates = {
                 m.group(1).strip().strip("'\"").removeprefix("./").removesuffix("/Cargo.toml")
                 for m in re.finditer(r"cargo\s+(?:test|nextest\s+run)[^\n]*?(?:-p|--package|--manifest-path)\s+([A-Za-z0-9_./-]+)", wf_blob)
@@ -970,7 +998,10 @@ def record_once_freeze_image(
             "-e", "PNPM_STORE_DIR=/opt/npm-cache/pnpm-store",
             "-e", "npm_config_store_dir=/opt/npm-cache/pnpm-store",
             "-e", "npm_config_manage_package_manager_versions=false",
+            "-e", "PNPM_MANAGE_PACKAGE_MANAGER_VERSIONS=false",
+            "-e", "npm_config_engine_strict=false",
             "-e", "COREPACK_ENABLE_STRICT=0",
+            "-e", "PIP_CACHE_DIR=/opt/pip-cache",
             "-e", "CARGO_NET_OFFLINE=false",
             "-e", "NPM_CONFIG_OFFLINE=false",
             "-e", "UV_OFFLINE=0",
@@ -1015,6 +1046,15 @@ if find /_rec/repo -maxdepth 3 -name pnpm-lock.yaml 2>/dev/null | grep -q .; the
     (cd "$pdir" && timeout 240 pnpm install --frozen-lockfile --ignore-scripts || timeout 240 pnpm install --ignore-scripts || true)
   done
 fi
+# Pre-install cargo-nextest binary if referenced by repo workflows
+if grep -rqE 'cargo-nextest|cargo nextest' /_cwci_stage/norm_wf /_rec/repo/.github/workflows 2>/dev/null && ! command -v cargo-nextest >/dev/null 2>&1; then
+  timeout 120 bash -lc 'curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C /usr/local/bin' || true
+fi
+# Pre-populate PEP 517 build-backend wheels into /opt/wheels when Python is present
+if command -v python3 >/dev/null 2>&1 && find /_rec/repo -maxdepth 3 \\( -name pyproject.toml -o -name requirements.txt -o -name setup.py \\) 2>/dev/null | grep -q .; then
+  mkdir -p /opt/wheels /opt/pip-cache
+  timeout 180 python3 -m pip download -d /opt/wheels setuptools wheel hatchling flit-core poetry-core 2>/dev/null || true
+fi
 (cd /_rec/repo && bash /_cwci_stage/warm-gha.sh) || true
 mkdir -p /_rec/wrong_warm && tar -xf /_cwci_stage/fault.tar -C /_rec/wrong_warm
 (cd /_rec/wrong_warm && bash /_cwci_stage/warm-gha.sh) || true
@@ -1039,11 +1079,18 @@ env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \\
   --var system.runner.server.allow_dind=false \\
   push || true
 
-# Promote tools installed by setup actions (pnpm, uv, golangci-lint, cargo-nextest, etc.) onto /usr/local/bin
+# Promote tools installed by setup actions (pnpm, bun, uv, golangci-lint, cargo-nextest, etc.) onto /usr/local/bin
 if [ -d /_rec/run/_tool ]; then
   cp -a /_rec/run/_tool/. /opt/cwci-toolcache/ 2>/dev/null || true
 fi
-for bindir in /opt/cwci-toolcache/*/*/*/bin /opt/cwci-toolcache/*/*/bin /root/setup-pnpm/node_modules/.bin /root/.local/share/pnpm /root/.local/bin /root/.cargo/bin /go/bin /opt/eco-cache/pnpm; do
+# Harvest any wheels downloaded into pip caches during Record-Once into /opt/wheels for offline PIP_FIND_LINKS
+mkdir -p /opt/wheels
+for pcache in /opt/pip-cache /root/.cache/pip; do
+  if [ -d "$pcache" ]; then
+    find "$pcache" -type f \\( -name '*.whl' -o -name '*.tar.gz' \\) -exec cp -n {{}} /opt/wheels/ \\; 2>/dev/null || true
+  fi
+done
+for bindir in /opt/cwci-toolcache/*/*/*/bin /opt/cwci-toolcache/*/*/bin /root/setup-pnpm/node_modules/.bin /root/.local/share/pnpm /root/.bun/bin /root/.local/bin /root/.cargo/bin /go/bin /opt/eco-cache/pnpm; do
   if [ -d "$bindir" ]; then
     for exe in "$bindir"/*; do
       [ -f "$exe" ] && [ -x "$exe" ] || continue
@@ -1121,7 +1168,11 @@ echo "[cwci-record-once] Zero-leak assertions PASSED (orphan baseline commit=1, 
             "--change", "ENV npm_config_store_dir=/opt/npm-cache/pnpm-store",
             "--change", "ENV npm_config_cache=/opt/npm-cache",
             "--change", "ENV npm_config_manage_package_manager_versions=false",
+            "--change", "ENV PNPM_MANAGE_PACKAGE_MANAGER_VERSIONS=false",
+            "--change", "ENV npm_config_engine_strict=false",
             "--change", "ENV COREPACK_ENABLE_STRICT=0",
+            "--change", "ENV PIP_FIND_LINKS=/opt/wheels",
+            *(["--change", f"ENV npm_config_registry={ms['npm_registry']}"] if ms.get("npm_registry") else []),
             "--change", "ENV http_proxy=",
             "--change", "ENV https_proxy=",
             "--change", "ENV HTTP_PROXY=",
@@ -1482,6 +1533,7 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
             eco,
             historical_fragments=receipt.get("historical_fragments") or [],
             workflow_texts=wf_texts_for_probe,
+            jobs_map=receipt.get("gha_jobs") or {},
         )
         all_wrong_tests = [f for f in _git_ls_tree(build / "source.git", row["wrong"]) if test_path(f)]
         changed_test_set = set(test_files_changed)
@@ -1499,7 +1551,7 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
             "always_run_test_probe": bool(probe),
             "test_execution_probe": probe,
             "parallel": 4,
-            "timeout_sec": 600,
+            "timeout_sec": 900,
         }
         if ot_count > 0:
             verify_spec["official_tests_tar"] = "/tests/official_tests.tar"

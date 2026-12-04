@@ -136,7 +136,7 @@ class TaskVerifySpec:
     protected_test_files: list[str] | None = None
     official_tests_tar: str | None = None
     parallel: int = 4
-    timeout_sec: int = 600
+    timeout_sec: int = 900
 
     @classmethod
     def from_json(cls, path: Path) -> "TaskVerifySpec":
@@ -159,7 +159,7 @@ class TaskVerifySpec:
             "protected_test_files": raw.get("protected_test_files"),
             "official_tests_tar": raw.get("official_tests_tar"),
             "parallel": raw.get("parallel", 4),
-            "timeout_sec": raw.get("timeout_sec", 600),
+            "timeout_sec": raw.get("timeout_sec", 900),
         }
         return cls(**norm)
 

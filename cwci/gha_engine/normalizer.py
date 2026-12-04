@@ -54,6 +54,7 @@ CLOUD_ONLY_ACTIONS = {
     "docker/metadata-action",
     "docker/setup-buildx-action",
     "docker/setup-qemu-action",
+    "jlumbroso/free-disk-space",
 }
 
 LOCAL_MIRRORED_ACTIONS = {
@@ -304,6 +305,21 @@ def _normalize_steps(
             continue
 
         base = uses.split("@")[0]
+        if base == "awalsh128/cache-apt-pkgs-action":
+            pkgs = str(((step.get("with") or {}).get("packages") or "")).strip()
+            if online_record_mode and pkgs:
+                rule_notes.append(f"R4-online: expanded `{uses}` into real apt-get install during Record-Once")
+                out_steps.append({
+                    "name": step.get("name") or f"[record-once-apt] {base}",
+                    "run": f"sudo apt-get -o Acquire::Retries=5 update -qq && DEBIAN_FRONTEND=noninteractive sudo apt-get install -y --no-install-recommends {pkgs}",
+                })
+            else:
+                rule_notes.append(f"R4: pre-baked apt packages step `{uses}`")
+                out_steps.append({
+                    "name": step.get("name") or f"[hermetic-apt] {base}",
+                    "run": f"echo '[cwci offline normalizer R4] using pre-baked apt packages for {uses}'",
+                })
+            continue
         if base in CLOUD_ONLY_ACTIONS or any(base.startswith(p + "/") for p in CLOUD_ONLY_ACTIONS):
             rule_notes.append(f"R3: neutralized offline cloud/cache step `{uses}`")
             out_steps.append({
@@ -447,6 +463,8 @@ def normalize_repo_workflows(
         if "PNPM_STORE_DIR" not in img_env:
             wf_env.setdefault("PNPM_STORE_DIR", "/opt/npm-cache/pnpm-store")
         wf_env.setdefault("npm_config_manage_package_manager_versions", "false")
+        wf_env.setdefault("PNPM_MANAGE_PACKAGE_MANAGER_VERSIONS", "false")
+        wf_env.setdefault("npm_config_engine_strict", "false")
         wf_env.setdefault("COREPACK_ENABLE_STRICT", "0")
         wf_env.setdefault("NPM_CONFIG_AUDIT", "false")
         wf_env.setdefault("NPM_CONFIG_FUND", "false")

@@ -310,7 +310,7 @@ def run_workflows_airgapped(
     extra_workflows: dict[str, str] | None = None,
     post_normalize_hook: Callable[[Path], None] | None = None,
     parallel: int = 4,
-    timeout_sec: int = 600,
+    timeout_sec: int = 900,
     cleanup_image: str = DEFAULT_CLEANUP_IMAGE,
 ) -> GhaRunResult:
     """Execute normalized real `.github/workflows/*.yml` for `repo_dir` on air-gapped Engine B."""

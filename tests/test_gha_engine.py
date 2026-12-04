@@ -453,6 +453,34 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
                 reaped, _ = gc.reap_containers(Path(td), dry_run=True)
             self.assertEqual(reaped, ["cwci-rec-deadbeef1234"])
 
+    def test_normalizer_expands_cache_apt_pkgs_online_and_neutralizes_free_disk_space(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            (repo / ".github" / "workflows").mkdir(parents=True)
+            (repo / ".github" / "workflows" / "ci.yml").write_text(
+                "name: CI\non: [push]\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - uses: jlumbroso/free-disk-space@v1.3.1\n"
+                "      - uses: awalsh128/cache-apt-pkgs-action@v1\n"
+                "        with:\n"
+                "          packages: libfoo-dev libbar-dev\n",
+                encoding="utf-8",
+            )
+            out_online = Path(td) / "out_online"
+            normalize_repo_workflows(
+                repo, out_online, runner_label="ci-runner", use_prebaked_toolchains=True, online_record_mode=True
+            )
+            txt_online = (out_online / "ci.yml").read_text(encoding="utf-8")
+            self.assertIn("sudo apt-get install -y --no-install-recommends libfoo-dev libbar-dev", txt_online)
+            self.assertIn("skipped cloud/cache action: jlumbroso/free-disk-space@v1.3.1", txt_online)
+            self.assertIn("npm_config_engine_strict: 'false'", txt_online)
+
+            out_offline = Path(td) / "out_offline"
+            normalize_repo_workflows(
+                repo, out_offline, runner_label="ci-runner", use_prebaked_toolchains=True, online_record_mode=False
+            )
+            txt_offline = (out_offline / "ci.yml").read_text(encoding="utf-8")
+            self.assertIn("using pre-baked apt packages for awalsh128/cache-apt-pkgs-action@v1", txt_offline)
+
 
 if __name__ == "__main__":
     unittest.main()
