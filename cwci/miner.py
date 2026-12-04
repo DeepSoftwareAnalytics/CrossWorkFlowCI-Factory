@@ -2139,6 +2139,11 @@ def reserve_request(endpoint):
         )
 
         if not candidates:
+            has_transient_retry = any(
+                int(token_budgets.get(tid, {}).get("retry_after") or 0) > now
+                and not token_budgets.get(tid, {}).get("cooldown_until")
+                for tid in active_ids
+            )
             budget = dict(
                 remaining=max(0, best_rem),
                 reset=earliest_reset,
@@ -2148,6 +2153,8 @@ def reserve_request(endpoint):
                 tokens={tid: token_budgets[tid] for tid in active_ids if tid in token_budgets},
             )
             save(path, budget)
+            if has_transient_retry:
+                raise RuntimeError("GitHub rate_limit refresh transiently unavailable; retrying")
             pause(f"远程采集已到 {RESERVE} 次核心 API 预留线（全部 {len(pool)} 个账号均已锁定等待重置至 5000），本地工作继续。",
                   budget["remaining"], os.environ.get("HARDCI_NOTIFY_SESSION"))
             raise AccessDenied("核心 API 额度到达预留线")
@@ -2458,6 +2465,21 @@ def release_pause(reset):
                 kwargs = {"timeout": 40}
                 if tok:
                     kwargs["env"] = dict(os.environ, GH_TOKEN=tok)
+                was_cooled = bool((prev_tokens.get(tid) or {}).get("cooldown_until"))
+                # Probe free `rate_limit` (0 core quota!) first so cooled accounts at 200 never leak calls while polling.
+                rl_raw = subprocess.check_output(["gh", "api", "rate_limit"], **kwargs)
+                if b"\n\n" not in rl_raw.replace(b"\r\n", b"\n") and rl_raw.lstrip().startswith(b"{"):
+                    rl_core = json.loads(rl_raw)["resources"]["core"]
+                    rem = int(rl_core["remaining"])
+                    lim = int(rl_core.get("limit") or 5000)
+                    rst = int(rl_core["reset"])
+                    earliest = rst if earliest is None else min(earliest, rst)
+                    ready = _is_full_reset(rem, lim) if was_cooled else (rem > RESERVE)
+                    tb = dict(remaining=rem, limit=lim, reset=rst, sampled=time.time())
+                    if not ready:
+                        tb["cooldown_until"] = rst
+                        new_tokens[tid] = tb
+                        continue
                 raw = subprocess.check_output(["gh", "api", "--include", "user"], **kwargs)
                 head, _, body = raw.replace(b"\r\n", b"\n").partition(b"\n\n")
                 headers = dict(line.lower().split(b": ", 1) for line in head.splitlines() if b": " in line)
@@ -2476,7 +2498,7 @@ def release_pause(reset):
             lim = int(headers.get(b"x-ratelimit-limit") or 5000)
             rst = int(headers[b"x-ratelimit-reset"])
             earliest = rst if earliest is None else min(earliest, rst)
-            was_cooled = bool((prev_tokens.get(tid) or {}).get("cooldown_until")) or (tid in prev_tokens)
+            was_cooled = bool((prev_tokens.get(tid) or {}).get("cooldown_until"))
             ready = _is_full_reset(rem, lim) if was_cooled else (rem > RESERVE)
             tb = dict(remaining=rem, limit=lim, reset=rst, sampled=time.time())
             if not ready:
