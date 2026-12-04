@@ -213,6 +213,9 @@ def lint_task(task_dir: Path) -> tuple[list[str], list[str]]:
         "environment/docker-compose.yaml",
         "solution/solve.sh",
         "tests/test.sh",
+        "tests/Dockerfile",
+        "tests/docker-compose.yaml",
+        "tests/verify_spec.json",
         "workflow-plan.json",
     )
     for rel in scan_files:
@@ -236,7 +239,35 @@ def lint_task(task_dir: Path) -> tuple[list[str], list[str]]:
             errors.append(f"environment/Dockerfile references missing context path: {src}")
 
     test_sh = task_dir / "tests/test.sh"
-    if test_sh.is_file():
+    is_separate_gha = (
+        isinstance(cfg if toml_path.is_file() else None, dict)
+        and ((cfg.get("verifier") or {}).get("environment_mode") == "separate")
+        and (task_dir / "tests/verify_spec.json").is_file()
+    )
+    if is_separate_gha:
+        for req_gha in ("tests/Dockerfile", "tests/docker-compose.yaml", "tests/verify_spec.json"):
+            if not (task_dir / req_gha).is_file():
+                errors.append(f"Separate-Verifier GHA task missing required file: {req_gha}")
+        try:
+            vs = json.loads((task_dir / "tests/verify_spec.json").read_text(encoding="utf-8"))
+            if not vs.get("runner_image") or not vs.get("workflows"):
+                errors.append("tests/verify_spec.json missing required 'runner_image' or 'workflows'")
+            if not vs.get("test_execution_probe"):
+                warnings.append("tests/verify_spec.json lacks runtime test_execution_probe")
+            if "protected_test_files" not in vs:
+                warnings.append("tests/verify_spec.json lacks protected_test_files anti-tamper guard")
+        except Exception as exc:
+            errors.append(f"Invalid JSON in tests/verify_spec.json: {exc}")
+        if test_sh.is_file():
+            t_txt = test_sh.read_text(encoding="utf-8", errors="replace")
+            if "cwci.gha_engine.verifier" not in t_txt and "reward.txt" not in t_txt:
+                errors.append("Separate-Verifier tests/test.sh must invoke cwci.gha_engine.verifier or emit reward.txt")
+        if toml_path.is_file():
+            if not (cfg.get("verifier") or {}).get("collect"):
+                errors.append("Separate-Verifier task.toml missing [[verifier.collect]]")
+            if not cfg.get("artifacts"):
+                errors.append("Separate-Verifier task.toml missing top-level artifacts = [...]")
+    elif test_sh.is_file():
         t_txt = test_sh.read_text(encoding="utf-8", errors="replace")
         if "reward.txt" not in t_txt:
             errors.append("tests/test.sh does not emit reward.txt")

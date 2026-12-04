@@ -1,0 +1,476 @@
+#!/usr/bin/env python3
+"""Self-Contained Air-Gapped GitHub Actions Engine (Official MS actions/runner via runner.server).
+
+Zero persistent daemons, zero Forgejo, strict `/mnt/sda` or portable workdir support:
+  - Ephemeral in-process `LocalActionServer` (127.0.0.1:0) serves pre-archived Action tarballs
+  - `airgap_docker_shim` enforces Docker `--internal` networks, blocks online `docker pull`,
+    tags child containers & networks with `cwci.gha=1` + `cwci.gha.run=<id>` for leak-free cleanup,
+    caps CPU/memory per job container, bridges Harbor Separate Verifier networks (DooD),
+    and mounts `fast_innodb.cnf` for MariaDB/MySQL
+  - Cleans up container-created UID-0 files and ephemeral networks/containers automatically
+"""
+from __future__ import annotations
+
+import os
+import shutil
+import stat
+import subprocess
+import tempfile
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+import yaml
+
+from .local_action_server import LocalActionServer
+from .normalizer import normalize_repo_workflows
+
+DEFAULT_CONTAINER_RUNTIME_ROOT = Path("/opt/cwci_gha")
+DEFAULT_HOST_RUNTIME_ROOT = Path("/mnt/sda/home/jiangty9/CrossWorkflowCIBench/gha-runtime")
+DEFAULT_CLEANUP_IMAGE = os.environ.get("CWCI_GHA_CLEANUP_IMAGE", "debian:bookworm")
+
+FAST_INNODB_CNF = """[mysqld]
+innodb_flush_log_at_trx_commit = 0
+innodb_doublewrite = 0
+sync_binlog = 0
+"""
+
+
+@dataclass
+class EnginePaths:
+    runner_client: Path
+    tarballs_dir: Path
+    mirrors_dir: Path
+    shim_dir: Path
+    fast_innodb_shared_path: Path
+    shared_work_root: Path
+    node20_dir: Path
+
+    @classmethod
+    def from_env(
+        cls,
+        root: Path | None = None,
+        shared_work_root: Path | None = None,
+    ) -> "EnginePaths":
+        env_root = os.environ.get("CWCI_GHA_ROOT") or os.environ.get("CI_BENCH_GHA_ROOT")
+        if root is not None:
+            r = Path(root)
+        elif env_root:
+            r = Path(env_root)
+        elif DEFAULT_CONTAINER_RUNTIME_ROOT.is_dir():
+            r = DEFAULT_CONTAINER_RUNTIME_ROOT
+        else:
+            r = DEFAULT_HOST_RUNTIME_ROOT
+
+        env_work = os.environ.get("CWCI_GHA_WORK_ROOT") or os.environ.get("CI_BENCH_GHA_WORK_ROOT")
+        sw = Path(shared_work_root or env_work or "/tmp/cwci_gha_work")
+        sw.mkdir(parents=True, exist_ok=True)
+        shim_dir = r / "bin" / "airgap_docker_shim"
+        shim_dir.mkdir(parents=True, exist_ok=True)
+        fast_cnf = sw / "fast_innodb.cnf"
+        if not fast_cnf.exists():
+            fast_cnf.write_text(FAST_INNODB_CNF, encoding="utf-8")
+            fast_cnf.chmod(0o644)
+        node20_cand = r / "bin" / "node20"
+        try:
+            if not (node20_cand / "bin" / "node").exists():
+                alt_node20 = Path("/root/.local/share/runner.server/node20")
+                if (alt_node20 / "bin" / "node").exists():
+                    node20_cand = alt_node20
+        except OSError:
+            pass
+        return cls(
+            runner_client=r / "bin" / "runner_server" / "Runner.Client",
+            tarballs_dir=r / "mirrors" / "tarballs",
+            mirrors_dir=r / "mirrors" / "actions",
+            shim_dir=shim_dir,
+            fast_innodb_shared_path=fast_cnf,
+            shared_work_root=sw,
+            node20_dir=node20_cand,
+        )
+
+
+def ensure_airgap_docker_shim(paths: EnginePaths) -> Path:
+    """Write hardened airgap_docker_shim enforcing --internal networks, offline pulls, resource caps, and labels."""
+    shim = paths.shim_dir / "docker"
+    script = f"""#!/usr/bin/env bash
+# Hermetic Air-Gap Docker Shim for Official Microsoft actions/runner (CrossWorkFlowCI Engine B)
+REAL_DOCKER="/usr/bin/docker"
+FAST_INNODB_CNF="{paths.fast_innodb_shared_path}"
+RUN_LABEL="${{CWCI_GHA_RUN_ID:-unknown}}"
+JOB_CPUS="${{CWCI_GHA_JOB_CPUS:-4}}"
+JOB_MEM="${{CWCI_GHA_JOB_MEMORY:-12g}}"
+
+if [ "${{1:-}}" = "pull" ]; then
+  img=""
+  for a in "${{@:2}}"; do
+    case "$a" in -*) ;; *) img="$a" ;; esac
+  done
+  if [ -n "$img" ] && "$REAL_DOCKER" image inspect "$img" >/dev/null 2>&1; then
+    echo "[airgap-docker-shim] offline local image present: $img (skipping pull)"
+    exit 0
+  fi
+  echo "[airgap-docker-shim] BLOCKED online docker pull for missing image: $img" >&2
+  exit 1
+
+elif [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "create" ]; then
+  shift 2
+  exec "$REAL_DOCKER" network create --internal --label cwci.gha=1 --label "cwci.gha.run=$RUN_LABEL" "$@"
+
+elif [ "${{1:-}}" = "create" ]; then
+  is_mysql_db=0
+  for a in "${{@:2}}"; do
+    case "$a" in
+      mariadb:*|mysql:*|*/mariadb:*|*/mysql:*) is_mysql_db=1 ;;
+    esac
+  done
+  shift 1
+  extra_args=(--label cwci.gha=1 --label "cwci.gha.run=$RUN_LABEL" --cpus "$JOB_CPUS" --memory "$JOB_MEM" --sysctl net.ipv6.conf.lo.disable_ipv6=0)
+  if [ "$is_mysql_db" = "1" ] && [ -f "$FAST_INNODB_CNF" ]; then
+    extra_args+=(-v "${{FAST_INNODB_CNF}}:/etc/mysql/conf.d/zz-ci-fast.cnf:ro")
+  fi
+  cid=$("$REAL_DOCKER" create "${{extra_args[@]}}" "$@")
+  rc=$?
+  VNET="${{CWCI_VERIFIER_NETWORK:-${{CI_BENCH_VERIFIER_NETWORK:-}}}}"
+  if [ $rc -eq 0 ] && [ -n "$VNET" ] && [ -n "$cid" ]; then
+    "$REAL_DOCKER" network connect "$VNET" "$cid" >/dev/null 2>&1 || true
+  fi
+  printf '%s\\n' "$cid"
+  exit $rc
+
+else
+  exec "$REAL_DOCKER" "$@"
+fi
+"""
+    shim.write_text(script, encoding="utf-8")
+    shim.chmod(shim.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return shim
+
+
+def _cleanup_run_docker_resources(run_id: str) -> None:
+    """Reap any child containers and --internal networks left over from a single run_id."""
+    try:
+        cids = subprocess.run(
+            ["/usr/bin/docker", "ps", "-aq", "--filter", f"label=cwci.gha.run={run_id}"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        if cids.returncode == 0 and cids.stdout.strip():
+            subprocess.run(
+                ["/usr/bin/docker", "rm", "-f", *cids.stdout.split()],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+            )
+    except Exception:
+        pass
+    try:
+        nids = subprocess.run(
+            ["/usr/bin/docker", "network", "ls", "-q", "--filter", f"label=cwci.gha.run={run_id}"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        if nids.returncode == 0 and nids.stdout.strip():
+            subprocess.run(
+                ["/usr/bin/docker", "network", "rm", *nids.stdout.split()],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+            )
+    except Exception:
+        pass
+
+
+def _apply_seed_artifacts_job(
+    wf_dir: Path,
+    seed_cfg: dict[str, Any],
+    runner_label: str,
+) -> None:
+    """Declaratively replace a heavy cross-compile build job with a Warm-Snapshot artifact seed job."""
+    wf_file = wf_dir / seed_cfg["workflow"]
+    if not wf_file.exists():
+        return
+    doc = yaml.safe_load(wf_file.read_text(encoding="utf-8"))
+    if True in doc and "on" not in doc:
+        doc["on"] = doc.pop(True)
+
+    seed_job_id = seed_cfg.get("seed_job_id", "build")
+    steps: list[dict[str, Any]] = [{"uses": "actions/checkout@v4"}]
+    if seed_cfg.get("prepare_command"):
+        steps.append({"name": "Stage prebuilt Warm-Snapshot artifacts", "run": seed_cfg["prepare_command"]})
+    for art in seed_cfg.get("artifacts", []):
+        steps.append({
+            "uses": "actions/upload-artifact@v4",
+            "with": {"name": art["name"], "path": art["path"]},
+        })
+
+    doc["jobs"][seed_job_id] = {
+        "name": seed_cfg.get("seed_job_name", "Seed Warm-Snapshot Build Artifacts"),
+        "runs-on": runner_label,
+        "steps": steps,
+    }
+    for consumer in seed_cfg.get("consumer_jobs", []):
+        if consumer in doc["jobs"]:
+            doc["jobs"][consumer]["needs"] = [seed_job_id]
+    wf_file.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+
+
+@dataclass
+class GhaRunResult:
+    all_passed: bool
+    exit_code: int
+    elapsed_sec: float
+    workflows_run: list[str] = field(default_factory=list)
+    workflow_outcomes: list[str] = field(default_factory=list)
+    job_outcomes: list[str] = field(default_factory=list)
+    artifacts_produced: list[str] = field(default_factory=list)
+    normalization_report: dict[str, Any] = field(default_factory=dict)
+    raw_log: str = ""
+    timed_out: bool = False
+
+    def to_dict(self, include_log: bool = False) -> dict[str, Any]:
+        d = {
+            "all_passed": self.all_passed,
+            "exit_code": self.exit_code,
+            "elapsed_sec": self.elapsed_sec,
+            "timed_out": self.timed_out,
+            "workflows_run": self.workflows_run,
+            "workflow_outcomes": self.workflow_outcomes,
+            "job_outcomes": self.job_outcomes,
+            "artifacts_produced": self.artifacts_produced,
+            "normalization_summary": {
+                "kept_workflows": [
+                    w["file"] for w in self.normalization_report.get("workflows", []) if w.get("status") == "kept"
+                ],
+                "service_images": self.normalization_report.get("discovered_service_images", []),
+                "external_actions": self.normalization_report.get("discovered_external_actions", []),
+            },
+        }
+        if include_log:
+            d["raw_log"] = self.raw_log
+        return d
+
+
+def _inspect_image_env(image: str) -> dict[str, str]:
+    """Read ENV key=value pairs baked into a Docker image so R4 doesn't clobber them."""
+    try:
+        res = subprocess.run(
+            ["/usr/bin/docker", "image", "inspect", "--format", "{{range .Config.Env}}{{println .}}{{end}}", image],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if res.returncode != 0:
+            return {}
+        out: dict[str, str] = {}
+        for line in res.stdout.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                out[k] = v
+        return out
+    except Exception:
+        return {}
+
+
+def _stage_node20_on_shared_work(epaths: EnginePaths) -> Path:
+    """Ensure Runner.Server's node20 runtime lives on shared_work_root so DooD child mounts succeed."""
+    xdg_data = epaths.shared_work_root / "xdg_data"
+    rs_node20 = xdg_data / "runner.server" / "node20"
+    if not (rs_node20 / "bin" / "node").exists() and (epaths.node20_dir / "bin" / "node").exists():
+        rs_node20.parent.mkdir(parents=True, exist_ok=True)
+        tmp_dst = xdg_data / "runner.server" / f".node20_tmp_{os.getpid()}_{uuid.uuid4().hex[:6]}"
+        try:
+            shutil.copytree(epaths.node20_dir, tmp_dst, dirs_exist_ok=True)
+            try:
+                tmp_dst.rename(rs_node20)
+            except OSError:
+                # Another concurrent worker already staged rs_node20
+                shutil.rmtree(tmp_dst, ignore_errors=True)
+        except Exception:
+            shutil.rmtree(tmp_dst, ignore_errors=True)
+    return xdg_data
+
+
+def run_workflows_airgapped(
+    repo_dir: Path,
+    *,
+    repo_slug: str,
+    runner_label: str,
+    runner_image: str,
+    paths: EnginePaths | None = None,
+    allowed_workflows: list[str] | None = None,
+    allowed_jobs: dict[str, list[str]] | None = None,
+    service_image_overrides: dict[str, str] | None = None,
+    matrix_pin: dict[str, list[Any]] | None = None,
+    seed_artifacts: dict[str, Any] | None = None,
+    extra_workflows: dict[str, str] | None = None,
+    post_normalize_hook: Callable[[Path], None] | None = None,
+    parallel: int = 4,
+    timeout_sec: int = 600,
+    cleanup_image: str = DEFAULT_CLEANUP_IMAGE,
+) -> GhaRunResult:
+    """Execute normalized real `.github/workflows/*.yml` for `repo_dir` on air-gapped Engine B."""
+    epaths = paths or EnginePaths.from_env()
+    ensure_airgap_docker_shim(epaths)
+
+    t0 = time.time()
+    run_id = uuid.uuid4().hex[:12]
+    td = tempfile.mkdtemp(prefix=f"cwci_gha_{run_id}_", dir=str(epaths.shared_work_root))
+    try:
+        td_path = Path(td)
+        work = td_path / "repo"
+        art_dir = td_path / "artifacts"
+        log_dir = td_path / "logs"
+        runner_dir = td_path / "runner_work"
+        art_dir.mkdir()
+        log_dir.mkdir()
+        runner_dir.mkdir()
+
+        shutil.copytree(repo_dir, work, symlinks=True)
+        norm_out = td_path / "norm_wf"
+        image_env = _inspect_image_env(runner_image)
+        rep = normalize_repo_workflows(
+            work,
+            norm_out,
+            action_mirror_mode="passthrough",
+            runner_label=runner_label,
+            use_prebaked_toolchains=True,
+            allowed_workflows=allowed_workflows,
+            allowed_jobs=allowed_jobs,
+            service_image_overrides=service_image_overrides,
+            matrix_pin=matrix_pin,
+            normalize_local_actions_in_place=True,
+            image_env=image_env,
+        )
+
+        wf_dst = norm_out
+        if seed_artifacts:
+            _apply_seed_artifacts_job(wf_dst, seed_artifacts, runner_label)
+        if extra_workflows:
+            for wname, wcontent in extra_workflows.items():
+                (wf_dst / wname).write_text(wcontent, encoding="utf-8")
+        if post_normalize_hook:
+            post_normalize_hook(work)
+
+        wf_names = sorted([f.name for f in wf_dst.glob("*.yml")] + [f.name for f in wf_dst.glob("*.yaml")])
+        if not wf_names:
+            return GhaRunResult(
+                all_passed=False,
+                exit_code=2,
+                elapsed_sec=round(time.time() - t0, 1),
+                normalization_report=rep,
+                raw_log="ERROR: zero workflows remained after normalization",
+            )
+
+        with LocalActionServer(epaths.tarballs_dir) as srv:
+            base_url = srv.base_url
+            cmd = [
+                str(epaths.runner_client),
+                "-C", str(work),
+                "-W", str(wf_dst),
+                "-P", f"{runner_label}={runner_image}",
+                "--repository", repo_slug,
+                "--git-api-server-url", f"{base_url}/api/v1",
+                "--git-tarball-url", f"{base_url}/{{0}}/archive/{{1}}.tar.gz",
+                "--git-zipball-url", f"{base_url}/{{0}}/archive/{{1}}.zip",
+                "--artifact-output-dir", str(art_dir),
+                "--log-output-dir", str(log_dir),
+                "--runner-directory", str(runner_dir),
+                "--parallel", str(parallel),
+                "--var", "system.runner.server.allow_dind=true",
+            ]
+            local_maps = (
+                ("actions/checkout@v4", "actions__checkout__v4"),
+                ("actions/upload-artifact@v4", "actions__upload-artifact__v4"),
+                ("actions/download-artifact@v4", "actions__download-artifact__v4"),
+                ("actions/cache@v4", "actions__cache__v4"),
+                ("actions/cache/restore@v4", "actions__cache__v4"),
+                ("actions/cache/save@v4", "actions__cache__v4"),
+            )
+            for ref_name, folder_name in local_maps:
+                local_dir = epaths.mirrors_dir / folder_name
+                if local_dir.is_dir():
+                    cmd.extend(["--local-repository", f"{ref_name}={local_dir}"])
+            cmd.append("push")
+
+            env = os.environ.copy()
+            env["PATH"] = f"{epaths.shim_dir}:{env.get('PATH', '')}"
+            env["SYSTEM_RUNNER_SERVER_ALLOW_DIND"] = "true"
+            env["DOTNET_SYSTEM_GLOBALIZATION_INVARIANT"] = "1"
+            env["CWCI_GHA_RUN_ID"] = run_id
+
+            xdg_data = _stage_node20_on_shared_work(epaths)
+            env["XDG_DATA_HOME"] = str(xdg_data)
+
+            if Path("/.dockerenv").exists():
+                if not env.get("CWCI_VERIFIER_NETWORK") and not env.get("CI_BENCH_VERIFIER_NETWORK"):
+                    try:
+                        hn = subprocess.check_output(["hostname"], text=True).strip()
+                        nets = subprocess.check_output(
+                            ["/usr/bin/docker", "inspect", "--format",
+                             "{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}", hn],
+                            text=True,
+                        ).strip().split()
+                        if nets:
+                            env["CWCI_VERIFIER_NETWORK"] = nets[0]
+                    except Exception:
+                        pass
+
+            timed_out = False
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    timeout=timeout_sec,
+                )
+                rc = proc.returncode
+                out_txt = proc.stdout or ""
+            except subprocess.TimeoutExpired as e:
+                timed_out = True
+                rc = -1
+                raw_out = e.stdout
+                out_txt = raw_out.decode("utf-8", errors="replace") if isinstance(raw_out, bytes) else (raw_out or "")
+                out_txt += f"\n[CWCI TIMEOUT after {timeout_sec}s]\n"
+
+        elapsed = round(time.time() - t0, 1)
+        job_outcomes: list[str] = []
+        wf_outcomes: list[str] = []
+        for ln in out_txt.splitlines():
+            if "Job Completed with Status:" in ln:
+                job_outcomes.append(ln.strip())
+            elif "Workflow " in ln and "Completed with Status:" in ln:
+                wf_outcomes.append(ln.strip())
+
+        artifacts_produced = [str(p.relative_to(art_dir)) for p in art_dir.rglob("*") if p.is_file()]
+        return GhaRunResult(
+            all_passed=(rc == 0 and not timed_out and len(job_outcomes) > 0),
+            exit_code=rc,
+            elapsed_sec=elapsed,
+            workflows_run=wf_names,
+            workflow_outcomes=wf_outcomes,
+            job_outcomes=job_outcomes,
+            artifacts_produced=artifacts_produced,
+            normalization_report=rep,
+            raw_log=out_txt,
+            timed_out=timed_out,
+        )
+    finally:
+        _cleanup_run_docker_resources(run_id)
+        try:
+            subprocess.run(
+                ["/usr/bin/docker", "run", "--rm", "--network", "none", "-v", f"{td}:/cleanup", cleanup_image,
+                 "sh", "-c", "rm -rf /cleanup/* /cleanup/.[!.]* 2>/dev/null || true"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+            )
+        except Exception:
+            pass
+        shutil.rmtree(td, ignore_errors=True)

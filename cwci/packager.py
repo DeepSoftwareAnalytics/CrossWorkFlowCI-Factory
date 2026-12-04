@@ -649,6 +649,13 @@ def assess_side(side, wanted, plan, jobs, cfg):
 
 
 def assess_controls(task, jobs, cfg):
+    if cfg.get("engine") == "gha-runner":
+        from cwci import gha_packager
+        for side, wanted in (("nop", 0), ("oracle", 1), ("developer", 1)):
+            outcome = gha_packager.assess_gha_side(side, wanted, jobs, cfg)
+            if outcome != "ok":
+                return outcome
+        return "accepted"
     plan=json.loads((task/"workflow-plan.json").read_bytes())
     coverage = cfg["coverage"]
     if coverage.get("scope_sha256"):
@@ -1145,8 +1152,9 @@ def write_tracked_paths(build, sha, task):
 
 def publish_task(row, build, receipt, campaign):
     """Publish a complete package atomically, leaving execution to the independent evaluator."""
-    pass
-    pass
+    if receipt.get("recipe") == "gha-runner":
+        from cwci import gha_packager
+        return gha_packager.publish_gha_task(row, build, receipt, campaign)
     import hashlib
     import tempfile
     import shutil
@@ -1374,8 +1382,12 @@ def build(row):
     candidates = [json.loads(data) for data in materials]
     scope = compiler.load_or_build(dest, row, src, candidates, STORE.parent / "upstream")
     approved_adapters = runtimes.applied(dest, scope)
-    identity = json.dumps([IMAGE_COMPILER_VERSION,key,src["trees"],sorted(src["workflows"]),scope["fingerprint"],approved_adapters,
-                           [hashlib.sha256(data).hexdigest() for data in materials]],sort_keys=True)
+    engine_mode = os.environ.get("HARDCI_ENGINE", "workflow-plan").strip().lower()
+    identity_parts = [IMAGE_COMPILER_VERSION, key, src["trees"], sorted(src["workflows"]), scope["fingerprint"], approved_adapters,
+                      [hashlib.sha256(data).hexdigest() for data in materials]]
+    if engine_mode in ("gha", "hybrid"):
+        identity_parts.append(f"engine:{engine_mode}")
+    identity = json.dumps(identity_parts, sort_keys=True)
 
     fingerprint = hashlib.sha256(identity.encode()).hexdigest()
     prior_receipt = read(receipt) if receipt.exists() else {}
@@ -1396,6 +1408,10 @@ def build(row):
                 if unrunnable:
                     save(receipt, dict(common, state="filtered_out", reason=unrunnable, updated=time.time()))
                     return
+    if engine_mode == "gha":
+        from cwci import gha_packager
+        gha_packager.build_gha_image(row, dest, src, candidates, scope, base, fingerprint, IMAGE_COMPILER_VERSION)
+        return
     try:
         paths = scope["required"]
         frozen_scope = dest/"workflow-scopes"/(scope["fingerprint"]+".json")
@@ -1439,6 +1455,10 @@ def build(row):
         if len(families)>1 and not (families.issubset({"python","node","go","rust","java"}) or families == {"php","node"}):
             raise compiler.Unsupported("mixed toolchains require a compatible runtime adapter")
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        if engine_mode == "hybrid":
+            from cwci import gha_packager
+            gha_packager.build_gha_image(row, dest, src, candidates, scope, base, fingerprint, IMAGE_COMPILER_VERSION)
+            return
         save(receipt,dict(common,state="unsupported",reason=str(exc),updated=time.time()))
         return
     verifier = compiler.verifier(plan, repository=row.get("repository")).encode()
@@ -1901,8 +1921,10 @@ def execute_locked(task, agent, jobs, cli):
         cleanup_trial_containers(job)
         job.rename(jobs / f"{agent}-interrupted-{time.time_ns()}")
     if not results:
+        is_gha_task = (Path(task) / "tests" / "verify_spec.json").is_file()
+        harbor_agent = ("oracle" if is_gha_task else "nop") if agent == "developer" else agent
         with (jobs / (agent + ".log")).open("a") as log:
-            subprocess.run([cli, "run", "-p", str(task), "-a", "nop" if agent=="developer" else agent, "--jobs-dir", str(jobs),
+            subprocess.run([cli, "run", "-p", str(task), "-a", harbor_agent, "--jobs-dir", str(jobs),
                             "--job-name", agent], stdout=log, stderr=subprocess.STDOUT, check=False)
         cleanup_trial_containers(job)
         results = list(job.glob("*/result.json"))
@@ -1990,7 +2012,7 @@ def run_eval_queue(cli, follow, workers=6):
                     continue
                 image = read(receipt)
                 if (image.get("state") == "image_ready" and image.get("pair") == pair_key(row)
-                        and image.get("recipe") == "workflow-plan" and image.get("image")):
+                        and image.get("recipe") in ("workflow-plan", "gha-runner") and image.get("image")):
                     pub_key = (image["pair"], image["image"])
                     if pub_key in skipped_publish:
                         continue
@@ -2080,16 +2102,21 @@ def run_eval_queue(cli, follow, workers=6):
                     next_roles = ()
                 else:
                     try:
-                        nop_ok = assess_side("nop", 0, plan, jobs, cfg) == "ok"
+                        if cfg.get("engine") == "gha-runner":
+                            from cwci import gha_packager
+                            nop_ok = gha_packager.assess_gha_side("nop", 0, jobs, cfg) == "ok"
+                        else:
+                            nop_ok = assess_side("nop", 0, plan, jobs, cfg) == "ok"
                     except (OSError, KeyError, ValueError):
                         nop_ok = False
                     if not nop_ok:
-                        try:
-                            broken = offline_broken_siblings(plan, jobs, cfg)
-                            if broken:
-                                record_offline_pruning(cfg, broken)
-                        except (OSError, KeyError, ValueError):
-                            logging.exception("Offline sibling pruning failed for %s", task.name)
+                        if cfg.get("engine") != "gha-runner":
+                            try:
+                                broken = offline_broken_siblings(plan, jobs, cfg)
+                                if broken:
+                                    record_offline_pruning(cfg, broken)
+                            except (OSError, KeyError, ValueError):
+                                logging.exception("Offline sibling pruning failed for %s", task.name)
                         if cfg.get("developer_task"):
                             finalize(task, jobs, cfg, campaign)
                         reclaimable.append((cfg, cfg["image"], accepted.exists()))

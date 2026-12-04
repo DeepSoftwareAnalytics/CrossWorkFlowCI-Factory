@@ -149,6 +149,8 @@ def reap_containers(
         mount_srcs = [str(m.get("Source") or "") for m in mounts if m.get("Source")]
         mount_dsts = {str(m.get("Destination") or "") for m in mounts}
 
+        labels = cfg.get("Labels") or {}
+        is_gha_child = str(labels.get("cwci.gha") or "") == "1"
         is_probe = (
             lname.startswith("hardci-probe-")
             or image.startswith("hardci-probe-cache:")
@@ -164,6 +166,8 @@ def reap_containers(
 
         reap = False
         if status in ("exited", "dead", "created") and created_age >= 60:
+            reap = True
+        elif is_gha_child and created_age >= max_eval_age:
             reap = True
         elif is_probe and created_age >= max_probe_age:
             reap = True
@@ -191,6 +195,14 @@ def reap_containers(
     if to_reap and not dry_run:
         subprocess.run(["docker", "rm", "-f", *[cid for cid, _ in to_reap]], capture_output=True)
         subprocess.run(["docker", "network", "prune", "-f"], capture_output=True)
+    elif not dry_run:
+        # Prune any dangling --internal networks leaked by timed-out Runner.Client runs
+        gha_nets = subprocess.run(
+            ["docker", "network", "ls", "-q", "--filter", "label=cwci.gha=1"],
+            capture_output=True, text=True,
+        )
+        if gha_nets.returncode == 0 and gha_nets.stdout.strip():
+            subprocess.run(["docker", "network", "prune", "-f", "--filter", "label=cwci.gha=1"], capture_output=True)
     return [n for _, n in to_reap], live_mounts
 
 
@@ -344,7 +356,7 @@ def select_removable_images(
             tag_part = repo_tag.split(":", 1)[1]
             if not any(tag_part.startswith(slug + "-") for slug in active_probe_slugs):
                 target = repo_tag
-        elif repo_tag.startswith("hardci-env:"):
+        elif repo_tag.startswith(("hardci-env:", "hardci-gha:", "hardci-gha-base:")):
             if repo_tag not in protected_env_tags:
                 target = repo_tag
         else:

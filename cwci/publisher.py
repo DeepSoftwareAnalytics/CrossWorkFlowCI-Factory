@@ -62,15 +62,20 @@ def _copy_base_recipe(state_dir: Path, doc: dict[str, Any], dst_task: Path) -> N
     right = str(doc.get("right") or "")
     if not (repo and wrong and right):
         return
-    ctx = state_dir / "harbor-intake" / "builds" / repo.replace("/", "__") / f"{wrong}..{right}" / "package" / "context"
-    if not ctx.is_dir():
+    base_b = state_dir / "harbor-intake" / "builds" / repo.replace("/", "__") / f"{wrong}..{right}"
+    ctx = None
+    for cand in (base_b / "package" / "context", base_b / "workflow-build" / "gha-context", base_b / "workflow-build" / "context"):
+        if cand.is_dir():
+            ctx = cand
+            break
+    if ctx is None:
         return
     recipe_dir = dst_task / "environment" / "base_recipe"
     recipe_dir.mkdir(parents=True, exist_ok=True)
     for item in ctx.iterdir():
         if not item.is_file():
             continue
-        if item.name in RECIPE_FILES or re.fullmatch(r"(?:warm-[a-z]+\.sh|service-\d+\.env)", item.name):
+        if item.name in RECIPE_FILES or item.name in ("cgroup-nproc", "harbor-cgroup-cpus.cjs") or re.fullmatch(r"(?:warm-[a-z]+\.sh|service-\d+\.env)", item.name):
             shutil.copy2(item, recipe_dir / item.name)
 
 
@@ -185,11 +190,18 @@ def _extract_task_row(task_dir: Path, *, state_dir: Path | None = None, prior_ro
         for job in (plan if isinstance(plan, list) else [])
         for s in (job.get("services") or ())
     })
-    wfs_cnt = len({j.get("path") for j in (plan if isinstance(plan, list) else []) if j.get("path")}) or len(lock.get("workflows") or ())
-    jobs_cnt = len(plan) if isinstance(plan, list) else 0
+    vspec = json.loads((task_dir / "tests" / "verify_spec.json").read_bytes()) if (task_dir / "tests" / "verify_spec.json").is_file() else {}
+    wfs_cnt = (
+        len({j.get("path") for j in (plan if isinstance(plan, list) else []) if j.get("path")})
+        or len(vspec.get("workflows") or ())
+        or len(lock.get("workflows") or ())
+    )
+    jobs_cnt = len(plan) if (isinstance(plan, list) and plan) else sum(len(v) for v in (vspec.get("jobs") or {}).values())
     topo_parts = []
     if tools:
         topo_parts.append(" + ".join(tools))
+    elif vspec:
+        topo_parts.append("Runner.Client (Separate-Verifier)")
     else:
         topo_parts.append("Linux Offline CI")
     if svcs:
