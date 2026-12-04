@@ -78,7 +78,7 @@ class DeclarativeCategoryAndScoringTests(unittest.TestCase):
         score_empty, bd_empty = config.compute_priority_score(signals, many_cats, accepted_by_category={})
         self.assertEqual(bd_empty["domain_bonus"], 8.0)  # capped at category_bonus_cap=8
         self.assertGreater(bd_empty["raw_domain_bonus"], 8.0)
-        self.assertEqual(bd_empty["scarcity_boost"], 4.0)
+        self.assertEqual(bd_empty["scarcity_boost"], 6.0)
         self.assertEqual(bd_empty["over_quota_penalty"], 0.0)
 
         saturated = {cid: 50 for cid in many_cats}
@@ -591,6 +591,74 @@ class LinterZeroTestProbeAndServicesTests(unittest.TestCase):
             self.assertEqual(m["docker_mirrors"][0], "docker.m.daocloud.io")
             self.assertIn("npmmirror.com", m["npm_registry"])
             self.assertIn("mirrors.aliyun.com", m["apt_mirror_cmd"])
+
+    def test_two_axis_log_patch_disjoint_and_diverse_category_interleaving(self):
+        from cwci import auditor, config as cfg
+
+        # 1) Vertical axis: log_patch_disjoint_ratio calculation & scoring
+        cs_log = (
+            "src/pages/Versions.tsx(405,12): error TS18048: 'row.versions' is possibly 'undefined'.\n"
+            "web/src/api/client.ts:88: error TS2339: Property 'versions' does not exist.\n"
+        )
+        cs_ratio = auditor.compute_log_patch_disjoint_ratio(
+            ["CubeAPI/src/models/mod.rs", "CubeAPI/openapi.yml", "web/src/api/generated/schema.ts", "CubeMaster/pkg/service/sandbox/info.go"],
+            cs_log,
+        )
+        self.assertEqual(cs_ratio, 1.0)
+        s_high, b_high = cfg.compute_priority_score(
+            {"paths": ["a.rs", "b.yml", "c.ts"], "non_test_files_count": 4, "fail_streak": 1, "log_patch_disjoint_ratio": cs_ratio}
+        )
+        self.assertIn("log_patch_disjoint:1.00(+5)", b_high["reasons"])
+        self.assertIn("log_patch_disjoint_high:1.00(+2)", b_high["reasons"])
+
+        mid_ratio = auditor.compute_log_patch_disjoint_ratio(["src/pages/Versions.tsx", "CubeAPI/openapi.yml"], cs_log)
+        self.assertEqual(mid_ratio, 0.5)
+        _, b_mid = cfg.compute_priority_score(
+            {"paths": ["src/pages/Versions.tsx", "CubeAPI/openapi.yml"], "non_test_files_count": 2, "fail_streak": 1, "log_patch_disjoint_ratio": mid_ratio}
+        )
+        self.assertIn("log_patch_disjoint:0.50(+5)", b_mid["reasons"])
+        self.assertFalse(any("log_patch_disjoint_high" in r for r in b_mid["reasons"]))
+
+        pin_log = "panic: nil pointer dereference\n  logic/peers.go:123 +0x42\n"
+        pin_ratio = auditor.compute_log_patch_disjoint_ratio(["logic/peers.go"], pin_log)
+        self.assertEqual(pin_ratio, 0.0)
+        _, b_pin = cfg.compute_priority_score(
+            {"paths": ["logic/peers.go"], "non_test_files_count": 1, "fail_streak": 1, "log_patch_disjoint_ratio": pin_ratio}
+        )
+        self.assertIn("direct_pinpointed_files(-4)", b_pin["reasons"])
+        self.assertGreater(s_high, b_pin["total"])
+
+        # 2) Horizontal axis: all 6 domain categories populated, scarcity_boost_max==6, polyglot_ffi_idl matches OpenAPI/schema.ts
+        cats_cfg = cfg.load_categories_config()
+        self.assertEqual(cats_cfg["scarcity_boost_max"], 6)
+        by_id = {c["id"]: c for c in cats_cfg["categories"]}
+        for cid in (
+            "sanitizer_memory_safety",
+            "compiler_planner_solver",
+            "property_stateful_simulation",
+            "protocol_concurrency_state",
+            "cross_layer_architecture",
+            "polyglot_ffi_idl",
+        ):
+            self.assertTrue(by_id[cid]["discovery_queries"], f"missing discovery_queries for {cid}")
+        self.assertEqual(by_id["polyglot_ffi_idl"]["target_quota"], 8)
+        self.assertEqual(by_id["polyglot_ffi_idl"]["max_quota"], 18)
+        matched = cfg.match_categories({"paths": ["CubeAPI/openapi.yml", "web/src/api/generated/schema.ts"]})
+        self.assertIn("polyglot_ffi_idl", matched)
+
+        # 3) Diverse interleaving prevents same-repo / same-category monopolization at the top of build_ready
+        sample_rows = [
+            {"repository": "org/a", "right": "1", "priority_score": 40.0, "hard_categories": ["polyglot_ffi_idl"]},
+            {"repository": "org/a", "right": "2", "priority_score": 39.5, "hard_categories": ["polyglot_ffi_idl"]},
+            {"repository": "org/b", "right": "3", "priority_score": 39.0, "hard_categories": ["polyglot_ffi_idl"]},
+            {"repository": "org/c", "right": "4", "priority_score": 38.0, "hard_categories": ["compiler_planner_solver"]},
+            {"repository": "org/d", "right": "5", "priority_score": 37.5, "hard_categories": ["protocol_concurrency_state"]},
+        ]
+        interleaved = auditor.interleave_diverse_rows(sample_rows)
+        top3_cats = {c for r in interleaved[:3] for c in r["hard_categories"]}
+        top3_repos = {r["repository"] for r in interleaved[:3]}
+        self.assertEqual(len(top3_repos), 3)
+        self.assertGreaterEqual(len(top3_cats), 3)
 
 
 if __name__ == "__main__":

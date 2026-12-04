@@ -1568,7 +1568,7 @@ def _adaptive_worker_cap(
 
 
 def run_image_queue(follow):
-    running, seen = {}, {}
+    running, running_cats, seen = {}, {}, {}
     workers = min(24, max(2, int(os.environ.get("HARDCI_BUILD_WORKERS", "6"))))
     prev_cpu = _read_proc_stat_cpu()
     last_cap = workers
@@ -1582,6 +1582,7 @@ def run_image_queue(follow):
                         logging.exception("Image dispatch failed for %s", key)
                         seen.pop(key,None)
                     del running[key]
+                    running_cats.pop(key, None)
             if campaign_target_reached(STORE):
                 if not running:
                     return
@@ -1610,9 +1611,12 @@ def run_image_queue(follow):
                 if (pkg_dir / name).is_file()
             )
             active_repos = {}
+            active_cats = {}
             for running_key in running:
                 repo_name = running_key.partition("@")[0]
                 active_repos[repo_name] = active_repos.get(repo_name, 0) + 1
+                for cat_id in running_cats.get(running_key) or ():
+                    active_cats[cat_id] = active_cats.get(cat_id, 0) + 1
             pass
             flaky_blocked = blocked_repos(STORE.parent)
             pending_rows = []
@@ -1647,22 +1651,34 @@ def run_image_queue(follow):
                 pending_rows.append((row, key, stamp, _estimate_jobs(dest, package, row), status.get("state") == "unsupported"))
             while len(running) < effective_workers and pending_rows:
                 has_idle_repo = any(active_repos.get(item[0]["repository"], 0) == 0 for item in pending_rows)
-                pending_rows.sort(key=lambda item: (active_repos.get(item[0]["repository"], 0) > 0,
-                                                    item[4],
-                                                    -float(item[0].get("hard_score", item[0].get("priority_score", 0.0))),
-                                                    -min(int(item[0].get("fail_streak", 1) or 1), 6),
-                                                    item[3],
-                                                    active_repos.get(item[0]["repository"], 0),
-                                                    item[1]))
-                if has_idle_repo and active_repos.get(pending_rows[0][0]["repository"], 0) > 0:
+                def _dispatch_sort_key(item):
+                    r = item[0]
+                    cats = r.get("hard_categories") or ()
+                    min_cat_active = min((active_cats.get(c, 0) for c in cats), default=0) if cats else 0
+                    return (
+                        active_repos.get(r["repository"], 0) >= 2,
+                        active_repos.get(r["repository"], 0) > 0,
+                        item[4],
+                        min_cat_active,
+                        -float(r.get("hard_score", r.get("priority_score", 0.0))),
+                        -min(int(r.get("fail_streak", 1) or 1), 6),
+                        item[3],
+                        active_repos.get(r["repository"], 0),
+                        item[1],
+                    )
+                pending_rows.sort(key=_dispatch_sort_key)
+                if active_repos.get(pending_rows[0][0]["repository"], 0) >= 2:
+                    # Strictly cap at most 2 concurrent builds per repository.
                     break
-                if not has_idle_repo and active_repos.get(pending_rows[0][0]["repository"], 0) >= 2 and len(running) >= max(2, effective_workers - 2):
-                    # Keep up to 2 concurrent builds per repo while saturating remaining build slots.
+                if has_idle_repo and active_repos.get(pending_rows[0][0]["repository"], 0) > 0:
                     break
                 row, key, stamp, _, _ = pending_rows.pop(0)
                 running[key] = pool.submit(dispatch, row)
+                running_cats[key] = list(row.get("hard_categories") or ())
                 seen[key] = stamp
                 active_repos[row["repository"]] = active_repos.get(row["repository"], 0) + 1
+                for cat_id in running_cats[key]:
+                    active_cats[cat_id] = active_cats.get(cat_id, 0) + 1
             save(
                 STORE / "image-build-status.json",
                 dict(

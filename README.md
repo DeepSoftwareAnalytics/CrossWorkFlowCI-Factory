@@ -66,7 +66,7 @@ CrossWorkFlowCI-Factory/
 │   ├── egress_bridge_override.yaml  # Docker 20.10.x Harbor egress-sidecar bridge compatibility override
 │   └── eval_agent_allowlist.sh      # Live agent evaluation wrapper (allowlist + verifier no-network)
 ├── templates/harbor/                # Jinja2 zero-spoiler Harbor instruction templates
-├── tests/                           # 7 domain test suites (150 unit tests)
+├── tests/                           # 7 domain test suites (151 unit tests)
 ├── harbor_tasks/                    # 9 QA-verified pure real-CI offline Harbor 1.4 tasks
 ├── docs/
 │   ├── MINING_CRITERIA.md           # Acquisition rules, hard categories & anti-flake gates
@@ -89,7 +89,7 @@ source .venv/bin/activate
 pip install -e .
 cwci --help
 
-# Run the full 150-test unit test suite
+# Run the full 151-test unit test suite
 python3 -W error::SyntaxWarning -m unittest discover -s tests -p "test_*.py"
 
 # Lint all packaged Harbor 1.4 tasks

@@ -875,6 +875,143 @@ CORE_ENGINE_PATH_RE = re.compile(
 )
 
 
+DIAG_LINE_RE = re.compile(
+    r"(?:error\b|fail(?:ed|ure)?\b|exception\b|traceback|panic:|assertion|--- fail:|-->\s+\S|"
+    r"file\s+\"[^\"]+\"|:[0-9]+(?::[0-9]+)?\b|\([0-9]+,[0-9]+\))",
+    re.I,
+)
+LOG_SOURCE_FILE_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])([A-Za-z0-9_.@/-]{1,180}\."
+    r"(?:go|ts|tsx|js|jsx|mjs|cjs|py|rs|java|kt|scala|c|cc|cpp|cxx|h|hpp|php|rb|cs|swift|"
+    r"sql|proto|fbs|yml|yaml|toml|json|xml|sh|bash|cmake|mk|hcl|tf)|"
+    r"[A-Za-z0-9_.@/-]{0,160}(?:^|/)?(?:Makefile|Dockerfile|CMakeLists\.txt|Cargo\.toml|go\.mod|package\.json|pyproject\.toml))"
+    r"(?=[:()\"',\s]|$)",
+    re.I,
+)
+GENERIC_BASENAMES = {
+    "index.ts", "index.tsx", "index.js", "index.jsx", "mod.rs", "lib.rs", "main.rs",
+    "main.go", "doc.go", "__init__.py", "__main__.py", "utils.py", "types.ts",
+    "types.go", "config.go", "config.py", "config.ts", "errors.go", "error.go",
+    "package.json", "cargo.toml", "go.mod", "pyproject.toml", "makefile", "dockerfile",
+}
+
+
+def extract_logged_source_files(log_text: str) -> set[str]:
+    """Extract normalized source file paths mentioned in diagnostic/error/stack lines of a failure log."""
+    found: set[str] = set()
+    if len(log_text or "") > 327680:
+        log_text = log_text[:65536] + "\n" + log_text[-262144:]
+    for ln in (log_text or "").splitlines():
+        if len(ln) > 1200 or not DIAG_LINE_RE.search(ln):
+            continue
+        for m in LOG_SOURCE_FILE_RE.finditer(ln):
+            raw = m.group(1).strip().replace("\\", "/")
+            raw = re.sub(r"^(?:\./|/app/|/github/workspace/|/workspace/|/home/runner/work/[^/]+/[^/]+/)", "", raw)
+            raw = raw.lstrip("/")
+            if raw:
+                found.add(raw.casefold())
+    return found
+
+
+def compute_log_patch_disjoint_ratio(
+    non_test_files: list[str] | set[str],
+    log_text: str,
+) -> float | None:
+    """Compute fraction of patched non-test core files NOT directly pinpointed in failure diagnostics."""
+    patched = [str(p).strip().replace("\\", "/").lstrip("./") for p in (non_test_files or ()) if str(p).strip()]
+    if not patched or not (log_text or "").strip():
+        return None
+    logged = extract_logged_source_files(log_text)
+    if not logged:
+        # Failure log printed no repository source paths at all -> maximally indirect (disjoint)
+        return 1.0
+    logged_basenames = {
+        Path(lp).name.casefold()
+        for lp in logged
+        if len(Path(lp).name) >= 6 and Path(lp).name.casefold() not in GENERIC_BASENAMES
+    }
+    pinpointed = 0
+    for p in patched:
+        pcf = p.casefold()
+        bname = Path(p).name.casefold()
+        if (
+            pcf in logged
+            or any(lp.endswith("/" + pcf) or pcf.endswith("/" + lp) for lp in logged if "/" in lp or "/" in pcf)
+            or (bname in logged_basenames)
+        ):
+            pinpointed += 1
+    return round((len(patched) - pinpointed) / float(len(patched)), 4)
+
+
+def _candidate_failure_log_text(task: dict, log_cache: dict[str, str]) -> str:
+    """Read local failure log text for a candidate (cached by path) with fallback to signatures."""
+    candidates_paths: list[str] = []
+    if task.get("original_log"):
+        candidates_paths.append(str(task["original_log"]))
+    for wf in task.get("workflows") or ():
+        for j in wf.get("fault_jobs") or ():
+            if j.get("conclusion") == "failure" and j.get("log"):
+                candidates_paths.append(str(j["log"]))
+    for lp in candidates_paths:
+        if lp in log_cache:
+            if log_cache[lp]:
+                return log_cache[lp]
+            continue
+        p = Path(lp)
+        txt = ""
+        if p.is_file():
+            try:
+                raw = p.read_bytes()
+                if p.suffix == ".gz" or raw[:2] == b"\x1f\x8b":
+                    raw = gzip.decompress(raw)
+                txt = raw.decode("utf-8", errors="replace")
+            except Exception:
+                txt = ""
+        log_cache[lp] = txt
+        if txt:
+            return txt
+    sigs = [str(s) for grp in (task.get("signatures") or ()) for s in grp if isinstance(s, str)]
+    return "\n".join(sigs)
+
+
+def interleave_diverse_rows(rows: list[dict]) -> list[dict]:
+    """Reorder build_ready rows to interleave underrepresented categories & avoid repo clustering."""
+    if len(rows) <= 2:
+        return list(rows)
+    remaining = list(rows)
+    ordered: list[dict] = []
+    cat_counts: Counter = Counter()
+    repo_counts: Counter = Counter()
+    while remaining:
+        best_idx = 0
+        best_key = None
+        for idx, r in enumerate(remaining):
+            score = float(r.get("priority_score", r.get("hard_score", 0.0)) or 0.0)
+            rcf = str(r.get("repository", "")).casefold()
+            cats = [c for c in (r.get("hard_categories") or ()) if isinstance(c, str)]
+            min_cat_cnt = min((cat_counts[c] for c in cats), default=0) if cats else 0
+            eff_score = score - 3.5 * min_cat_cnt - 6.0 * repo_counts[rcf]
+            key = (
+                -eff_score,
+                repo_counts[rcf],
+                min_cat_cnt,
+                -score,
+                -min(int(r.get("fail_streak", 1) or 1), 6),
+                r.get("repository", ""),
+                r.get("right", ""),
+            )
+            if best_key is None or key < best_key:
+                best_key = key
+                best_idx = idx
+        chosen = remaining.pop(best_idx)
+        ordered.append(chosen)
+        repo_counts[str(chosen.get("repository", "")).casefold()] += 1
+        for c in (chosen.get("hard_categories") or ()):
+            if isinstance(c, str):
+                cat_counts[c] += 1
+    return ordered
+
+
 def lookup_repo_stars(
     repo: str,
     *,
@@ -948,6 +1085,7 @@ def collect(*, publish=True):
     existing = set(policy["existing_pairs"]).difference(policy.get("reopened_pairs", []))
     grouped = {}
     excluded = {}
+    log_text_cache: dict[str, str] = {}
     excluded_non_path_a = 0
     excluded_tier2 = 0
     excluded_few_files = 0
@@ -1067,6 +1205,13 @@ def collect(*, publish=True):
         if nt_lines is not None:
             item["non_test_lines_count"] = max(int(item.get("non_test_lines_count", 0) or 0), int(nt_lines))
         item["single_file_core"] = bool(item.get("single_file_core", False) or single_file_core_ok)
+        item.setdefault("_nt_files", set()).update(nt_files)
+        log_txt = _candidate_failure_log_text(task, log_text_cache)
+        if log_txt:
+            dr = compute_log_patch_disjoint_ratio(nt_files, log_txt)
+            if dr is not None:
+                prev_dr = item.get("log_patch_disjoint_ratio")
+                item["log_patch_disjoint_ratio"] = dr if prev_dr is None else max(float(prev_dr), float(dr))
         item["num_commits"] = max(int(item.get("num_commits", 1) or 1), int(task.get("num_commits", 1) or 1))
         total_chg = int(task.get("total_changes", 0) or sum(changed_map.values()) or (ceiling or 0))
         item["total_changes"] = max(int(item.get("total_changes", 0) or 0), total_chg)
@@ -1081,6 +1226,7 @@ def collect(*, publish=True):
     kept_rows = []
     for item in grouped.values():
         paths_list = sorted(item.pop("_paths", ()))
+        nt_files_list = sorted(item.pop("_nt_files", ()))
         if len(item["workflows"]) >= 2 and "cross_workflow_seesaw" not in item["hard_categories"]:
             item["hard_categories"] = sorted(set(item["hard_categories"]) | {"cross_workflow_seesaw"})
         paths_blob = "\n".join(paths_list)
@@ -1093,6 +1239,7 @@ def collect(*, publish=True):
         score_signals = dict(
             paths=paths_list,
             num_files=item["changed_files_count"],
+            non_test_files_count=max(int(item.get("non_test_files_count", 0) or 0), len(nt_files_list)),
             total_changes=item["total_changes"],
             num_commits=item["num_commits"],
             fail_streak=item["fail_streak"],
@@ -1106,6 +1253,7 @@ def collect(*, publish=True):
             cross_arch_or_multimod=cross_arch_or_multimod,
             stars=int(item.get("stars", 0) or 0),
             signal_indirection=item.get("signal_indirection", ""),
+            log_patch_disjoint_ratio=item.get("log_patch_disjoint_ratio"),
         )
         if "all_linux_failed" in item:
             score_signals["all_linux_failed"] = item["all_linux_failed"]
@@ -1176,6 +1324,7 @@ def collect(*, publish=True):
                 if sem_state in ("outside_scope", "incomplete_evidence", "below_developer_minimum"):
                     queue = "excluded_outside_scope"
         queues[queue].append(row)
+    queues["build_ready"] = interleave_diverse_rows(queues["build_ready"])
     build_ready_by_cat = Counter(c for row in queues["build_ready"] for c in (row.get("hard_categories") or ()))
     pending_by_cat = Counter(c for row in queues["pending_causal_review"] for c in (row.get("hard_categories") or ()))
     category_summary = {

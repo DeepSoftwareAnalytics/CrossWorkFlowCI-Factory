@@ -277,6 +277,20 @@ def compute_priority_score(
         add(w.get("seesaw_bonus", 4), "cross_workflow_seesaw")
     if signals.get("signal_indirection") == "indirect_high_value":
         add(w.get("indirect_signal_bonus", 3), "indirect_signal")
+    disjoint_ratio = signals.get("log_patch_disjoint_ratio")
+    if disjoint_ratio is not None:
+        disjoint_ratio = float(disjoint_ratio)
+        nt_files_cnt = signals.get("non_test_files_count")
+        if nt_files_cnt is None:
+            nt_files_cnt = sum(1 for p in paths if not re.search(r"(?:^|/)(?:tests?|specs?|__tests__)/|(?:_test\.|\.test\.|\.spec\.)", p, re.I))
+        else:
+            nt_files_cnt = int(nt_files_cnt or 0)
+        if disjoint_ratio >= 0.5 and nt_files_cnt >= 2:
+            add(w.get("log_patch_disjoint_bonus", 5), f"log_patch_disjoint:{disjoint_ratio:.2f}")
+            if disjoint_ratio >= 0.75:
+                add(w.get("log_patch_disjoint_high_bonus", 2), f"log_patch_disjoint_high:{disjoint_ratio:.2f}")
+        elif nt_files_cnt >= 1 and disjoint_ratio == 0.0 and fail_streak == 1:
+            add(w.get("direct_pinpointed_files_penalty", -4), "direct_pinpointed_files")
     if signals.get("has_service_sidecar"):
         add(w.get("service_sidecar_bonus", 6), "service_sidecar")
     if signals.get("cross_arch_or_multimod"):
@@ -316,7 +330,7 @@ def compute_priority_score(
     scarcity_boost = 0.0
     over_quota_penalty = 0.0
     if accepted_by_category is not None and matched_objs:
-        boost_max = float(ccfg.get("scarcity_boost_max", 4))
+        boost_max = float(ccfg.get("scarcity_boost_max", 6))
         under_ratios = [
             max(0.0, 1.0 - (int(accepted_by_category.get(c["id"], 0)) / float(c["target_quota"])))
             for c in matched_objs
