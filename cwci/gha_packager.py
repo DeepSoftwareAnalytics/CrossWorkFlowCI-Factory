@@ -269,6 +269,8 @@ def detect_repo_ecosystems(
         apt_pkgs.update(("build-essential", "pkg-config"))
     if has_cpp:
         apt_pkgs.update(("cmake", "ninja-build"))
+    if "setup-mold" in wf_blob or re.search(r"\bmold\b", wf_blob):
+        apt_pkgs.add("mold")
 
     return {
         "tools": tools,
@@ -276,6 +278,7 @@ def detect_repo_ecosystems(
         "order": order,
         "has_pnpm": "pnpm-lock.yaml" in basenames or "pnpm" in wf_blob,
         "has_yarn": "yarn.lock" in basenames or "yarn " in wf_blob,
+        "has_bun": "bun.lock" in basenames or "bun.lockb" in basenames or "setup-bun" in wf_blob or bool(re.search(r"\bbun\s+(?:install|test|run)\b", wf_blob)),
         "has_uv": "uv.lock" in basenames or "setup-uv" in wf_blob or "uv " in wf_blob,
         "has_golangci": "golangci-lint" in wf_blob,
         "has_nextest": "cargo-nextest" in wf_blob or "cargo nextest" in wf_blob,
@@ -348,6 +351,10 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
                          "(corepack enable || true); "
                          "(timeout 300 yarn install --immutable --mode=skip-build || timeout 300 yarn install --frozen-lockfile --ignore-scripts || timeout 300 yarn install --ignore-scripts || true); fi")
         lines.append("if [ -f package-lock.json ]; then (timeout 300 npm ci --ignore-scripts || timeout 300 npm install --ignore-scripts || true); fi")
+    if eco.get("has_bun"):
+        lines.append("echo '[cwci-gha-warm] Installing Bun and warming bun cache...'")
+        lines.append("if ! command -v bun >/dev/null 2>&1; then (npm install -g bun || true); fi")
+        lines.append("if command -v bun >/dev/null 2>&1 && ([ -f bun.lock ] || [ -f bun.lockb ]); then (timeout 240 bun install --frozen-lockfile || timeout 240 bun install || true); fi")
     if "php" in tools:
         lines.append("if [ -f composer.json ] && command -v composer >/dev/null 2>&1; then "
                      "(timeout 300 composer install --no-interaction --no-progress || true); fi")
@@ -651,6 +658,7 @@ def build_auto_test_probe(
     historical_logs_text: str,
     eco: dict[str, Any],
     historical_fragments: list[list[str]] | None = None,
+    workflow_texts: dict[str, str] | None = None,
 ) -> dict[str, Any] | None:
     """Automatically construct a compile-clean runtime failing test_execution_probe for the repo."""
     files = _git_ls_tree(repo_git, wrong_sha)
@@ -701,7 +709,19 @@ def build_auto_test_probe(
             if (f.endswith("/src/lib.rs") or f == "src/lib.rs" or f.endswith("/src/main.rs") or f == "src/main.rs")
         ]
         if rs_targets:
-            best = sorted(rs_targets, key=_rank)[0]
+            # Prefer crate explicitly targeted by `cargo test -p <crate>` / `--manifest-path <dir>/Cargo.toml`,
+            # and always prefer `lib.rs` over `main.rs` (since `cargo test --lib` skips main.rs).
+            wf_blob = "\n".join((workflow_texts or {}).values())
+            targeted_crates = {
+                m.group(1).strip().strip("'\"").removeprefix("./").removesuffix("/Cargo.toml")
+                for m in re.finditer(r"cargo\s+(?:test|nextest\s+run)[^\n]*?(?:-p|--package|--manifest-path)\s+([A-Za-z0-9_./-]+)", wf_blob)
+            }
+            def _rs_rank(path: str):
+                parts = Path(path).parts
+                in_crate = 0 if (targeted_crates and any(c in parts[:-2] or path.startswith(c + "/") for c in targeted_crates)) else 1
+                is_main = 1 if path.endswith("main.rs") else 0
+                return (in_crate, is_main, *_rank(path))
+            best = sorted(rs_targets, key=_rs_rank)[0]
             return {
                 "append_files": {
                     best: (
@@ -1392,6 +1412,11 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
 
         # Auto-generated verify_spec.json + protected fail_sha test files + compile-clean test_execution_probe
         eco = receipt.get("ecosystems") or {}
+        wf_texts_for_probe: dict[str, str] = {}
+        for wf_rel in sorted(set(row["workflows"].keys())):
+            wf_f = build / "wrong" / wf_rel
+            if wf_f.is_file():
+                wf_texts_for_probe[wf_rel] = wf_f.read_text(encoding="utf-8", errors="replace")
         probe = build_auto_test_probe(
             build / "source.git",
             row["wrong"],
@@ -1399,6 +1424,7 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
             historical_logs_text,
             eco,
             historical_fragments=receipt.get("historical_fragments") or [],
+            workflow_texts=wf_texts_for_probe,
         )
         all_wrong_tests = [f for f in _git_ls_tree(build / "source.git", row["wrong"]) if test_path(f)]
         changed_test_set = set(test_files_changed)

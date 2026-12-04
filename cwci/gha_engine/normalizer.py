@@ -78,6 +78,13 @@ PREBAKED_SETUP_ACTIONS = {
     "actions-rust-lang/setup-rust-toolchain",
     "actions-rs/toolchain",
     "taiki-e/install-action",
+    "btaiki/install-action",
+    "rui314/setup-mold",
+    "Vampire/setup-wsl",
+    "msys2/setup-msys2",
+    "ilammy/msvc-dev-cmd",
+    "DeterminateSystems/nix-installer-action",
+    "cachix/install-nix-action",
     "gabrielfalcao/pyenv-action",
     "astral-sh/setup-uv",
     "snok/install-poetry",
@@ -92,6 +99,7 @@ PREBAKED_SETUP_ACTIONS = {
     "mozilla-actions/sccache-action",
     "golangci/golangci-lint-action",
     "EmbarkStudios/cargo-deny-action",
+    "EmbarkStudios/cargo-about",
 }
 
 
@@ -304,7 +312,9 @@ def _normalize_steps(
             continue
 
         if use_prebaked_toolchains and (
-            base in PREBAKED_SETUP_ACTIONS or any(base.startswith(p + "/") for p in PREBAKED_SETUP_ACTIONS)
+            base in PREBAKED_SETUP_ACTIONS
+            or any(base.startswith(p + "/") for p in PREBAKED_SETUP_ACTIONS)
+            or (base not in LOCAL_MIRRORED_ACTIONS and re.search(r"/(?:setup|install)-", base, re.I))
         ):
             rule_notes.append(f"R4: pre-baked toolchain step `{uses}` (using frozen runner image toolchain)")
             out_steps.append({
