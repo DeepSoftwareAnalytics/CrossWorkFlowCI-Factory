@@ -940,6 +940,8 @@ def collect(*, publish=True):
             if cached.is_file():
                 files = json.loads(cached.read_bytes())["files"]
                 ceiling = substantive_line_ceiling(task["changed"], files)
+        if ceiling is None and changed_map:
+            ceiling = sum(int(v) for p, v in changed_map.items() if not GENERATED.search(p))
         if min_eff_lines > 0 and repair_id not in accepted_keys and ceiling is not None and ceiling < min_eff_lines:
             excluded[key] = ceiling
             continue

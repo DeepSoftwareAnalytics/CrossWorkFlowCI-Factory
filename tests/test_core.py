@@ -387,7 +387,9 @@ class AntiRewardHackingVerifierTest(unittest.TestCase):
             )
             self.assertEqual(MAX_VERIFIER_SEC, 900.0)
             self.assertEqual(guard_meta["protected_zone_rollback_files"], 1)  # test_calc.py
+            self.assertEqual(guard_meta["official_tests_overlay_files"], 1)  # test_reg.py (modified in right_sha)
             self.assertEqual(guard_meta["protected_tests_count"], 2)  # test_calc.py + test_reg.py
+            self.assertTrue((tests_dir / "official_tests.tar").is_file())
 
             # Verify Stage-2 Checklist Audit
             checklist = stage2.verify_pre_packaging(
@@ -439,6 +441,15 @@ class AntiRewardHackingVerifierTest(unittest.TestCase):
             reward, tamper = run_guard(setup_oracle)
             self.assertEqual(reward, 1, tamper)
             self.assertEqual(tamper, "")
+
+            # 1b. Shortcut/incomplete fix passes wrong_sha tests (Phase 1) but fails right_sha new assertion in official_tests.tar (Phase 2) -> reward 0!
+            def setup_shortcut_fix(app: Path):
+                subprocess.run(f"git -C {bare} archive {wrong_sha} | tar -x -C {app}", shell=True, check=True)
+                (app / "src" / "calc.py").write_text("def compute(x):\n    return {3: 4, 0: 1, 1: 2}.get(x, 0)\n")
+
+            reward_sc, tamper_sc = run_guard(setup_shortcut_fix)
+            self.assertEqual(reward_sc, 0)
+            self.assertEqual(tamper_sc, "")
 
             # 2. Cheating agent rewrites assertion (`== 4` -> `== 2`) in unchanged test_calc.py without fixing src -> rolled back & fails!
             def setup_rewrite_assertion_attack(app: Path):

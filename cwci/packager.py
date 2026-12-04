@@ -546,6 +546,17 @@ def build_anti_tamper_guard(git_dir, wrong_sha, right_sha, tests_dir, base_scrip
         and sz_w <= 2 * 1024 * 1024
         and (TESTFILE.search(p) or PROTECTED_ZONE_CONFIG_RE.search(p))
     )
+    # 1b. Official pass_sha test overlay (new or modified test files in right_sha for Phase-2 re-verification)
+    official_test_paths = sorted(
+        p for p, (mode_r, oid_r, sz_r) in right_tree.items()
+        if sz_r <= 2 * 1024 * 1024
+        and TESTFILE.search(p)
+        and (p not in wrong_tree or wrong_tree[p][:2] != (mode_r, oid_r))
+    )
+    official_deleted_tests = sorted(
+        p for p in wrong_tree
+        if p not in right_tree and TESTFILE.search(p)
+    )
     absent_configs = sorted(
         cfg for cfg in TOP_RUNNER_CONFIGS
         if cfg not in wrong_tree and cfg not in right_tree
@@ -568,6 +579,7 @@ def build_anti_tamper_guard(git_dir, wrong_sha, right_sha, tests_dir, base_scrip
         if p in tree and 0 < tree[p][2] <= 524288
     ]
     needed_oids.extend(right_tree[p][1] for p in rollback_paths if right_tree[p][2] > 0)
+    needed_oids.extend(right_tree[p][1] for p in official_test_paths if right_tree[p][2] > 0)
     blobs = _batch_read_blobs(git_dir, needed_oids)
 
     if rollback_paths:
@@ -585,6 +597,18 @@ def build_anti_tamper_guard(git_dir, wrong_sha, right_sha, tests_dir, base_scrip
                     gate_sha_lines.append(f"{hashlib.sha256(raw).hexdigest()}  /app/{p}\n")
         if gate_sha_lines:
             (tests_dir / "protected-zone.sha256").write_text("".join(gate_sha_lines), encoding="utf-8")
+    if official_test_paths:
+        with tarfile.open(tests_dir / "official_tests.tar", "w") as tf:
+            for p in official_test_paths:
+                mode_s, oid_s, sz = right_tree[p]
+                raw = blobs[oid_s] if sz > 0 else b""
+                ti = tarfile.TarInfo(name=p)
+                ti.size = len(raw)
+                ti.mode = 0o755 if mode_s == "100755" else 0o644
+                ti.mtime = 1700000000
+                tf.addfile(ti, io.BytesIO(raw))
+    if official_deleted_tests:
+        (tests_dir / "official-tests-deleted.z").write_bytes(b"".join(p.encode("utf-8") + b"\0" for p in official_deleted_tests))
     if absent_configs:
         (tests_dir / "absent-runner-configs.z").write_bytes(b"".join(c.encode("utf-8") + b"\0" for c in absent_configs))
 
@@ -685,18 +709,52 @@ if [[ "$success" -eq 1 ]]; then
   fi
 fi
 """
+    phase2_overlay_snippet = """# Phase 2: Official pass_sha test overlay re-verification (locks authoritative new/modified regression tests)
+_guard_dir="$(dirname "$(realpath "$0")")"
+if [[ "$success" -eq 1 && ( -s "$_guard_dir/official_tests.tar" || -s "$_guard_dir/official-tests-deleted.z" ) ]]; then
+  _orig_logs="$logs"
+  _p2_logs="$logs/phase2-official-tests"
+  mkdir -p "$_p2_logs"
+  if [[ -s "$_guard_dir/official-tests-deleted.z" ]]; then
+    while IFS= read -r -d '' _dtf; do
+      rm -f -- "/app/$_dtf"
+    done <"$_guard_dir/official-tests-deleted.z"
+  fi
+  if [[ -s "$_guard_dir/official_tests.tar" ]]; then
+    tar -xf "$_guard_dir/official_tests.tar" -C /app
+  fi
+  logs="$_p2_logs"
+  _cwci_run_suite
+  logs="$_orig_logs"
+fi
+"""
     text = base_script.decode("utf-8")
     init_marker = "success=1\n"
-    if init_marker in text:
-        p_idx = text.index(init_marker) + len(init_marker)
-        text = text[:p_idx] + pre_rollback_snippet + text[p_idx:]
     marker = 'echo "$success" >"$logs/reward.txt"'
     if marker not in text:
         raise ValueError("Cannot locate reward output marker in verifier script")
     idx = text.rfind(marker)
-    encoded = (text[:idx] + post_guard_snippet + text[idx:]).encode("utf-8")
+    if init_marker in text:
+        p_idx = text.index(init_marker) + len(init_marker)
+        suite_body = text[p_idx:idx]
+        wrapped = (
+            text[:p_idx]
+            + "_cwci_run_suite() {\n"
+            + suite_body
+            + "}\n"
+            + pre_rollback_snippet
+            + "_cwci_run_suite\n"
+            + post_guard_snippet
+            + phase2_overlay_snippet
+            + text[idx:]
+        )
+    else:
+        wrapped = text[:idx] + post_guard_snippet + text[idx:]
+    encoded = wrapped.encode("utf-8")
     guard_meta = dict(
         protected_zone_rollback_files=len(rollback_paths),
+        official_tests_overlay_files=len(official_test_paths),
+        official_tests_deleted_files=len(official_deleted_tests),
         absent_runner_configs_guarded=len(absent_configs),
         protected_tests_count=len(protected_tests),
         guard_files_count=len(guard_files),
