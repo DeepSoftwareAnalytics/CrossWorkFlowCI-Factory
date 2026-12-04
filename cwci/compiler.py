@@ -41,6 +41,7 @@ MATRIX_CHOICE = re.compile(
 )
 ENV_REF = re.compile(r"\$\{\{\s*env\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
 GITHUB_WORKSPACE_REF = re.compile(r"\$\{\{\s*github\.workspace\s*\}\}")
+RUNNER_TEMP_REF = re.compile(r"\$\{\{\s*runner\.temp\s*\}\}")
 SHELL = {"bash", "sh"}
 TOOL_BINARIES = {
     "node": ("node", "npm", "npx", "yarn", "pnpm"),
@@ -325,6 +326,7 @@ def resolve(value, matrix, env_map=None):
 
     result = MATRIX.sub(replace, MATRIX_DEFAULT.sub(replace_default, MATRIX_CHOICE.sub(choose, value)))
     result = GITHUB_WORKSPACE_REF.sub("$GITHUB_WORKSPACE", result)
+    result = RUNNER_TEMP_REF.sub("$RUNNER_TEMP", result)
     if env_map is not None:
         result = ENV_REF.sub(replace_env, result)
     if "${{" in result or "\x00" in result:
@@ -669,13 +671,9 @@ def plan_plain_job(wf, path, job_id, job, read_file, *, tool_pins=None, adapters
                 continue
             # A report upload without outputs or a CI failure gate has
             # no downstream consumer. Keep the preceding coverage commands.
-            if (action == "codecov/codecov-action" and commands and "id" not in step
-                    and set(step) <= {"name", "uses", "with", "env", "continue-on-error"}
-                    and set(step.get("with", {})) <= {
-                        "fail_ci_if_error", "files", "file", "flags", "name", "token",
-                        "directory", "slug", "verbose", "env_vars", "os", "disable_search",
-                        "root_dir", "working-directory", "version", "use_oidc", "binary",
-                    }
+            if (action.casefold() in ("codecov/codecov-action", "coverallsapp/github-action")
+                    and commands and "id" not in step
+                    and set(step) <= {"name", "uses", "with", "env", "continue-on-error", "if"}
                     and str(step.get("with", {}).get("fail_ci_if_error", "false")).lower() != "true"):
                 steps.append(dict(name=name, kind="excluded", reason="external coverage report upload", uses=step["uses"]))
                 continue
@@ -936,7 +934,7 @@ def plan_plain_job(wf, path, job_id, job, read_file, *, tool_pins=None, adapters
                             continue
                         if sub_action or "run" not in sub:
                             raise Unsupported(f"{path}/{job_id}/{name}: unsupported action {sub_action} in composite action")
-                        sub_raw = GITHUB_WORKSPACE_REF.sub("$GITHUB_WORKSPACE", str(sub["run"]))
+                        sub_raw = RUNNER_TEMP_REF.sub("$RUNNER_TEMP", GITHUB_WORKSPACE_REF.sub("$GITHUB_WORKSPACE", str(sub["run"])))
                         sub_env = {**comp_env, **env(sub)}
                         if "${{" in MATRIX.sub("", sub_raw):
                             raise Unsupported(f"{path}/{job_id}/{name}: unresolved expression in composite action run")
@@ -959,6 +957,8 @@ def plan_plain_job(wf, path, job_id, job, read_file, *, tool_pins=None, adapters
                         comp_runs.append(sub_cmd)
                     if any("$GITHUB_WORKSPACE" in v for v in comp_env.values()):
                         comp_ctx.add("GITHUB_WORKSPACE")
+                    if any("$RUNNER_TEMP" in v for v in comp_env.values()):
+                        comp_ctx.add("RUNNER_TEMP")
                     if comp_runs:
                         joined = "\n".join(comp_runs)
                         commands = True
@@ -990,6 +990,7 @@ def plan_plain_job(wf, path, job_id, job, read_file, *, tool_pins=None, adapters
                 return value
             raw = re.sub(r"\$\{\{\s*env\.([A-Za-z_][A-Za-z_0-9]*)\s*\}\}", env_literal, raw)
             raw = GITHUB_WORKSPACE_REF.sub("$GITHUB_WORKSPACE", raw)
+            raw = RUNNER_TEMP_REF.sub("$RUNNER_TEMP", raw)
             if "${{" in MATRIX.sub("", raw) or any(not re.fullmatch(r"[a-zA-Z0-9_.,= /+-]+",values.get(m[1],"")) for m in MATRIX.finditer(raw)):
                 raise Unsupported("nonliteral matrix interpolation in command")
             cmd=resolve(raw,values)
@@ -1030,7 +1031,8 @@ def plan_plain_job(wf, path, job_id, job, read_file, *, tool_pins=None, adapters
             step_env = {**env(wf), **env(job), **inherited, **env(step)}
             detected_ctx = sorted(set(model_ops.get("linux_context", [])) |
                                   set(re.findall(r"\bGITHUB_(?:ENV|PATH|STEP_SUMMARY|OUTPUT|WORKSPACE)\b|\bRUNNER_(?:TEMP|OS|ARCH)\b", cmd)) |
-                                  ({"GITHUB_WORKSPACE"} if any("$GITHUB_WORKSPACE" in v for v in step_env.values()) else set()))
+                                  ({"GITHUB_WORKSPACE"} if any("$GITHUB_WORKSPACE" in v for v in step_env.values()) else set()) |
+                                  ({"RUNNER_TEMP"} if any("$RUNNER_TEMP" in v for v in step_env.values()) else set()))
             # Deterministic runner context (workspace, temp dir, OS/arch, scratch output files) is exported
             # by the verifier; event/ref/SHA/token context remains unavailable offline.
             remaining_ctx = set(re.findall(r"\bGITHUB_(?:EVENT|REF|SHA|TOKEN)\b", cmd))
@@ -1770,10 +1772,6 @@ def job_inventory(wf, historical, contexts, changed, read_blob, repository=None,
         protect = name in protected_ids
         record = {"steps": [], "protected_historical_failure": protect}
         condition = str(job.get("if","")).strip()
-        if protect and condition and re.search(r"\bneeds\s*[.\[]", condition):
-            # The job failed historically, so it executed: its job-level change-detection gate
-            # (e.g. `needs.changes.outputs.backend == 'true'`) evaluated to true.
-            record["historical_ran_condition"] = dict(expression=job["if"])
         if condition.startswith("${{") and condition.endswith("}}"):
             condition = condition[3:-2].strip()
         repo_condition = re.fullmatch(r"github\.repository\s*(==|!=)\s*'([\w.-]+/[\w.-]+)'",condition)
@@ -1790,6 +1788,12 @@ def job_inventory(wf, historical, contexts, changed, read_blob, repository=None,
             if len(outcomes) == 1:
                 known_job_event = outcomes.pop()
                 record["job_event_condition"] = dict(expression=job["if"], events=sorted(events), value=known_job_event)
+        if protect and condition and not repo_condition and known_job_event is None and (
+            re.search(r"\bneeds\s*[.\[]", condition)
+            or re.search(r"\b(?:github\.(?:repository|repository_owner|event_name|event\.pull_request|ref|actor)|contains\(|startsWith\(|endsWith\()", condition)
+        ):
+            # The job failed historically, so it executed: its job-level gating condition evaluated to true.
+            record["historical_ran_condition"] = dict(expression=job["if"])
         for index, step in enumerate(job.get("steps", [])):
             entry = {"index": index, "name": step.get("name") or step.get("uses") or
                      ("Run "+str(step.get("run", "")).strip().split("\n")[0])}

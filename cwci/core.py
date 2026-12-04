@@ -23,10 +23,13 @@ class Unsupported(ValueError):
     """Raised when a workflow construct cannot be deterministically compiled into an offline Linux plan."""
 
 
+_SAFE_ENV_VARS_RE = re.compile(r"(\$GITHUB_WORKSPACE|\$RUNNER_TEMP)")
+
+
 def _quote_env_value(value: str) -> str:
-    if "$GITHUB_WORKSPACE" in value:
-        parts = value.split("$GITHUB_WORKSPACE")
-        return '"$GITHUB_WORKSPACE"'.join(shlex.quote(p) if p else "" for p in parts)
+    if _SAFE_ENV_VARS_RE.search(value):
+        tokens = _SAFE_ENV_VARS_RE.split(value)
+        return "".join(f'"{t}"' if _SAFE_ENV_VARS_RE.fullmatch(t) else (shlex.quote(t) if t else "") for t in tokens)
     return shlex.quote(value)
 
 

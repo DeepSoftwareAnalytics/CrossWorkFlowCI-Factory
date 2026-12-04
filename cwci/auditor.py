@@ -1619,11 +1619,11 @@ def check_result(result, packet, files):
     if decision not in ("hard","simple"):
         return None, "no_verdict"
     citations = Citations(packet)
-    witnesses = [citations.resolve(q, changed=True) for q in result["witness_lines"]]
+    witnesses = [w for q in result["witness_lines"] if (w := citations.resolve(q, changed=True))]
     error = citations.error(result["historical_error"])
     if not error:
         return None, "unverified_historical_error"
-    if not witnesses or not all(witnesses):
+    if not witnesses:
         return None, "unverified_changed_line"
     result = dict(result, historical_error=error, witness_lines=witnesses)
     if not result["reason"].strip():

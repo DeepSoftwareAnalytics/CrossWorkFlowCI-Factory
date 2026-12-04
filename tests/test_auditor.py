@@ -223,6 +223,9 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual((verdict["historical_error"], verdict["witness_lines"]), (DIAG,["value = aliases.resolve(key)"]))
         self.assertEqual(check_result(dict(simple,historical_error="L2"),packet,{})[1],"unverified_historical_error")
         self.assertEqual(check_result(dict(simple,witness_lines=["S1.55"]),packet,{})[1],"unverified_changed_line")
+        mixed_verdict, mixed_issue = check_result(dict(simple,witness_lines=["D4","S1.55"]),packet,{})
+        self.assertIsNone(mixed_issue)
+        self.assertEqual(mixed_verdict["witness_lines"],["value = aliases.resolve(key)"])
         packet["diff"] += "+another_value = aliases.resolve(key)\n"
         self.assertIsNone(Citations(packet).resolve("aliases.resolve(key)",side="right"))
 

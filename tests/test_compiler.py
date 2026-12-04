@@ -932,6 +932,38 @@ runs:
             self.assertEqual(runtimes.php_image_ref("8.0"), "php:8.0-cli-bullseye")
             self.assertEqual(runtimes.php_image_ref("8.3"), "php:8.3-cli-bookworm")
 
+    def test_runner_temp_coverage_noop_and_protected_job_pr_gate(self):
+        from cwci.core import step_shell
+        wf = {
+            "on": "pull_request",
+            "env": {"TMP_CACHE": "${{ runner.temp }}/cache"},
+            "jobs": {
+                "unit": {
+                    "runs-on": "ubuntu-latest",
+                    "if": "github.event.pull_request.draft == false && !contains(github.event.pull_request.title, '[skip]')",
+                    "steps": [
+                        {"uses": "actions/checkout@v4"},
+                        {"uses": "actions/setup-python@v5", "with": {"python-version": "3.12"}},
+                        {"name": "Run", "run": "mkdir -p ${{ runner.temp }}/out && pytest"},
+                        {"uses": "codecov/codecov-action@v4", "if": "always()", "with": {"files": "coverage.xml", "handle_no_reports_found": True}},
+                        {"uses": "coverallsapp/github-action@v2"},
+                    ],
+                }
+            },
+        }
+        inv = job_inventory(wf, {"unit"}, [], [], lambda _: None)
+        self.assertEqual(inv["unit"]["disposition"], "retain")
+        self.assertIn("historical_ran_condition", inv["unit"])
+        plan = plan_workflow("ci.yml", selected_source(yaml.safe_dump(wf).encode(), inv))
+        self.assertEqual(len(plan), 1)
+        run_step = [s for s in plan[0]["steps"] if s.get("kind") == "run"][0]
+        self.assertIn("$RUNNER_TEMP/out", run_step["command"])
+        self.assertIn("RUNNER_TEMP", run_step["runner_context"])
+        self.assertIn('export TMP_CACHE="$RUNNER_TEMP"/cache', step_shell(run_step))
+        excluded_uses = {s.get("uses") for s in plan[0]["steps"] if s.get("kind") == "excluded"}
+        self.assertIn("codecov/codecov-action@v4", excluded_uses)
+        self.assertIn("coverallsapp/github-action@v2", excluded_uses)
+
 
 if __name__ == "__main__":
     import unittest
