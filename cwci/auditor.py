@@ -134,7 +134,17 @@ def ask(prompt, schema):
                     "-p",
                     full_prompt,
                 ]
-                result = subprocess.run(cmd, cwd=work, text=True, capture_output=True, timeout=review_timeout + 30)
+                sub_env = dict(os.environ)
+                sub_env.pop("GODEBUG", None)
+                model_proxy = os.environ.get("HARDCI_MODEL_PROXY", "").strip()
+                if model_proxy:
+                    sub_env["http_proxy"] = model_proxy
+                    sub_env["https_proxy"] = model_proxy
+                    sub_env["HTTP_PROXY"] = model_proxy
+                    sub_env["HTTPS_PROXY"] = model_proxy
+                result = subprocess.run(
+                    cmd, cwd=work, text=True, capture_output=True, timeout=review_timeout + 30, env=sub_env
+                )
                 if result.returncode or not result.stdout.strip():
                     diagnostic = [l for l in (result.stderr or result.stdout).splitlines() if l.strip()]
                     raise RuntimeError(
