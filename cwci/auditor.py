@@ -322,9 +322,15 @@ class Sources:
         if self.mirror is None or sha in self._mirror_failed:
             return False
         if self.mirror.is_dir():
-            if subprocess.run(["git", "--git-dir", str(self.mirror), "cat-file", "-e", sha + "^{commit}"],
-                              capture_output=True).returncode == 0:
-                return True
+            try:
+                if subprocess.run(
+                    ["git", "--git-dir", str(self.mirror), "-c", "remote.origin.promisor=false",
+                     "cat-file", "-e", sha + "^{commit}"],
+                    capture_output=True, timeout=10,
+                ).returncode == 0:
+                    return True
+            except (OSError, subprocess.SubprocessError):
+                pass
         lock_path = self.mirror.with_suffix(".lock")
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -339,8 +345,11 @@ class Sources:
                                    check=True, capture_output=True, timeout=10)
                     subprocess.run(["git", "--git-dir", str(self.mirror), "config", "remote.origin.partialclonefilter", "blob:none"],
                                    check=True, capture_output=True, timeout=10)
-                if subprocess.run(["git", "--git-dir", str(self.mirror), "cat-file", "-e", sha + "^{commit}"],
-                                  capture_output=True).returncode == 0:
+                if subprocess.run(
+                    ["git", "--git-dir", str(self.mirror), "-c", "remote.origin.promisor=false",
+                     "cat-file", "-e", sha + "^{commit}"],
+                    capture_output=True, timeout=10,
+                ).returncode == 0:
                     return True
                 subprocess.run(
                     ["git", "--git-dir", str(self.mirror), "-c", "credential.helper=",
