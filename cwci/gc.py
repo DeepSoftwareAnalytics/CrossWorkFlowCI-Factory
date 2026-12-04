@@ -171,8 +171,13 @@ def reap_containers(
         mount_dsts = {str(m.get("Destination") or "") for m in mounts}
 
         labels = cfg.get("Labels") or {}
-        is_gha_record = str(labels.get("cwci.gha.record") or "") == "1" or lname.startswith("cwci-rec-")
-        is_gha_child = str(labels.get("cwci.gha") or "") == "1"
+        # Only match recording containers strictly by name prefix `cwci-rec-`!
+        # Do NOT match `labels["cwci.gha.record"]` because `docker commit` inherits
+        # container labels into frozen `hardci-gha:*` images, which would otherwise
+        # cause live Runner.Client evaluation containers to be misclassified as
+        # orphaned recording containers and SIGKILLed at 120s!
+        is_gha_record = lname.startswith("cwci-rec-")
+        is_gha_child = str(labels.get("cwci.gha") or "") == "1" and not is_gha_record
         is_probe = (
             lname.startswith("hardci-probe-")
             or image.startswith("hardci-probe-cache:")

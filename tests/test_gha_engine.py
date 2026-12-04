@@ -405,6 +405,54 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             txt_offline = (out_offline / "ci.yml").read_text(encoding="utf-8")
             self.assertIn("[cwci offline R4] pre-baked toolchain/pkg skipped: sudo apt-get install", txt_offline)
 
+    def test_gc_reap_containers_never_kills_eval_container_with_inherited_record_label(self):
+        from datetime import datetime, timezone, timedelta
+        created_180s_ago = (datetime.now(timezone.utc) - timedelta(seconds=180)).isoformat()
+        fake_docs = [
+            {
+                "Id": "111111111111aaaa",
+                "Name": "/1bc2213b_hardcigha6399a62ba77ad8149182_6d6e35",
+                "Created": created_180s_ago,
+                "State": {"Status": "running"},
+                "Config": {
+                    "Image": "hardci-gha:6399a62ba77ad8149182",
+                    "Labels": {"cwci.gha": "1", "cwci.gha.record": "1"},
+                },
+                "Mounts": [],
+            },
+            {
+                "Id": "222222222222bbbb",
+                "Name": "/cwci-rec-deadbeef1234",
+                "Created": created_180s_ago,
+                "State": {"Status": "running"},
+                "Config": {
+                    "Image": "hardci-gha-base:deadbeef",
+                    "Labels": {"cwci.gha": "1", "cwci.gha.record": "1"},
+                },
+                "Mounts": [],
+            },
+        ]
+
+        def fake_run(cmd, **kwargs):
+            class R:
+                returncode = 0
+                stdout = ""
+            r = R()
+            if cmd[:2] == ["docker", "ps"]:
+                r.stdout = "111111111111\n222222222222\n"
+            elif cmd[:2] == ["docker", "inspect"]:
+                r.stdout = json.dumps(fake_docs)
+            return r
+
+        with tempfile.TemporaryDirectory() as td:
+            with (
+                patch("cwci.gc.subprocess.run", side_effect=fake_run),
+                patch("cwci.gc.live_proc_cwci_rec_names", return_value=set()),
+                patch("cwci.gc.active_harbor_trial_prefixes", return_value=set()),
+            ):
+                reaped, _ = gc.reap_containers(Path(td), dry_run=True)
+            self.assertEqual(reaped, ["cwci-rec-deadbeef1234"])
+
 
 if __name__ == "__main__":
     unittest.main()
