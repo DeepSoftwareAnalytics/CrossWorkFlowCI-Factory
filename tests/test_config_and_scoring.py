@@ -407,8 +407,8 @@ class LinterZeroTestProbeAndServicesTests(unittest.TestCase):
                     doc.update(extra)
                 (d / "candidate.json").write_text(json.dumps(doc))
 
-            # Low-score plain 2-file test-only diff -> excluded by minimum_priority_score=10
-            write_cand("low", "org/low", "1" * 40, {"tests/a_test.py": 15, "tests/b_test.py": 15})
+            # Low-score plain 2-file source diff -> excluded by minimum_priority_score=10
+            write_cand("low", "org/low", "1" * 40, {"src/a.py": 5, "src/b.py": 5})
             # High-score cross-layer multi-file cascade -> kept
             write_cand(
                 "high",

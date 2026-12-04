@@ -349,13 +349,20 @@ class SourceScopeTest(unittest.TestCase):
             put(3, {"src/app.py": 30}, ["src/app.py", "pyproject.toml"])
             # 4) 2 code files -> admitted
             put(4, {"src/a.py": 15, "src/b.py": 20}, ["src/a.py", "src/b.py"])
+            # 5) 2 test-only files (non_test_files == 0) -> excluded as test_only
+            put(5, {"tests/test_a.py": 15, "tests/test_b.py": 20}, ["tests/test_a.py", "tests/test_b.py"])
+            # 6) 1 source file + 1 test file (non_test_files == 1) -> admitted
+            put(6, {"src/core.py": 20, "tests/test_core.py": 15}, ["src/core.py", "tests/test_core.py"])
 
             res = queue.collect(publish=False)
             self.assertEqual(res["excluded_few_files"], 2)
-            self.assertEqual(res["new_pairs"], 2)
+            self.assertEqual(res["excluded_test_only"], 1)
+            self.assertEqual(res["new_pairs"], 3)
             by_right = {row["right"]: row for row in res["pending_causal_review"]}
             self.assertTrue(by_right[f"{103:040x}"]["cross_layer_edit"])
             self.assertEqual(by_right[f"{103:040x}"]["changed_files_count"], 2)
+            self.assertIn(f"{106:040x}", by_right)
+            self.assertNotIn(f"{105:040x}", by_right)
 
             # Verify max_accepted_per_repo diversity cap stops admitting extra pairs from saturated repos
             acc_dir = store / "campaign-100" / "accepted" / "org__repo"
@@ -367,7 +374,7 @@ class SourceScopeTest(unittest.TestCase):
             (store / "policy.json").write_text(json.dumps(pol))
             capped = queue.collect(publish=False)
             self.assertEqual(capped["new_pairs"], 0)
-            self.assertEqual(capped["excluded_repo_cap"], 4)
+            self.assertEqual(capped["excluded_repo_cap"], 6)
 
 
 if __name__ == "__main__":

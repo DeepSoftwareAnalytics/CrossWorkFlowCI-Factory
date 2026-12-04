@@ -799,6 +799,11 @@ MESSAGING_STORAGE_RE = re.compile(
     re.I,
 )
 CI_BUILD_CONFIG_RE = FILTERS["ci_build"]
+TEST_OR_DATA_PATH_RE = re.compile(
+    r"(^|/)tests?/|__tests__|_test\.go$|\.test\.[jt]sx?$|\.spec\.[jt]sx?$|test-data/",
+    re.I,
+)
+DOC_FILE_EXTS = (".md", ".mdx", ".rst", ".txt")
 
 
 def substantive_changed_files(task: dict) -> set[str]:
@@ -820,6 +825,14 @@ def substantive_changed_files(task: dict) -> set[str]:
         if not GENERATED.search(p) and (CODE.search(p) or CI_BUILD_CONFIG_RE.search(p)):
             files.add(p)
     return files
+
+
+def non_test_changed_files(task: dict) -> set[str]:
+    """Return modified non-test, non-doc files (aligned with ci-bench-test `test_or_docs_only_diff`)."""
+    return {
+        p for p in substantive_changed_files(task)
+        if not TEST_OR_DATA_PATH_RE.search(p) and not p.lower().endswith(DOC_FILE_EXTS)
+    }
 
 
 def detect_hard_categories(task: dict, *, categories=None) -> list[str]:
@@ -860,6 +873,7 @@ def collect(*, publish=True):
     strict_path_a = bool(policy.get("require_path_a_pr", False))
     exclude_tier2 = bool(policy.get("exclude_tier2_backport", os.environ.get("HARDCI_DISABLE_TIER2", "0") == "1"))
     min_files = int(policy.get("minimum_changed_files", 0) or 0)
+    min_non_test_files = int(policy.get("minimum_non_test_files", 1) if "minimum_non_test_files" in policy else 1)
     min_eff_lines = int(policy.get("minimum_developer_effective_lines", 0) or 0)
     min_priority_score = float(policy.get("minimum_priority_score", 0) or 0)
     max_per_repo = int(policy.get("max_accepted_per_repo", 0) or 0)
@@ -886,6 +900,7 @@ def collect(*, publish=True):
     excluded_non_path_a = 0
     excluded_tier2 = 0
     excluded_few_files = 0
+    excluded_test_only = 0
     excluded_repo_cap = 0
     excluded_category_filter = 0
     excluded_low_score = 0
@@ -914,6 +929,9 @@ def collect(*, publish=True):
                 continue
             if min_files > 0 and (min_files >= 2 or has_file_metadata) and len(substantive_files) < min_files:
                 excluded_few_files += 1
+                continue
+            if min_non_test_files > 0 and has_file_metadata and len(non_test_changed_files(task)) < min_non_test_files:
+                excluded_test_only += 1
                 continue
         ceiling = task.get("developer_effective_line_ceiling")
         if "developer_effective_line_ceiling" not in task:
@@ -1057,6 +1075,7 @@ def collect(*, publish=True):
     }
     result = dict(updated=time.time(), new_pairs=len(rows), excluded_non_path_a=excluded_non_path_a,
                   excluded_tier2=excluded_tier2, excluded_few_files=excluded_few_files,
+                  excluded_test_only=excluded_test_only,
                   excluded_repo_cap=excluded_repo_cap, excluded_category_filter=excluded_category_filter,
                   excluded_low_score=excluded_low_score,
                   category_summary=category_summary,
