@@ -806,6 +806,12 @@ class GateJobTest(unittest.TestCase):
             },
         }
         self.assertTrue(_is_aggregator_gate_job("ci-gate", wf["jobs"]["ci-gate"]))
+        self.assertTrue(_is_aggregator_gate_job("tests-pass", {
+            "name": "All Tests Passed",
+            "needs": ["changes", "tests"],
+            "if": "always()",
+            "steps": [{"env": {"NEEDS_JSON": "${{ toJson(needs) }}"}, "run": "jq . <<< \"$NEEDS_JSON\""}],
+        }))
         self.assertTrue(download_cache(wf, wf["jobs"]["backend"], 3))
         inv = job_inventory(wf, {"backend", "CI gate"}, [], [], lambda n: None)
         self.assertEqual(inv["backend"]["disposition"], "retain")

@@ -1820,18 +1820,22 @@ def required_needs(job, protected=False, change_gate_ids=None):
 
 
 def _is_aggregator_gate_job(jname, jdef):
-    """True for summary/gate jobs (e.g. ci-gate, alls-green) that have no checkout and only check `needs.*`."""
+    """True for summary/gate jobs (e.g. ci-gate, alls-green, tests-pass) that only aggregate `needs` results."""
     if not isinstance(jdef, dict) or not jdef.get("needs"):
         return False
     steps = jdef.get("steps") or []
     if not steps:
         return False
-    if any(str(s.get("uses", "")).startswith("actions/checkout") for s in steps if isinstance(s, dict)):
-        return False
+    for s in steps:
+        if isinstance(s, dict) and str(s.get("uses", "")).startswith("actions/checkout"):
+            # Allow sparse-checkout of `.github/` helper scripts inside an `if: always()` aggregator gate.
+            sc = str((s.get("with") or {}).get("sparse-checkout", "")).strip()
+            if not (sc.startswith(".github") and str(jdef.get("if", "")).strip() in ("always()", "${{ always() }}")):
+                return False
     body = json.dumps(steps)
     return bool(
-        re.search(r"\bneeds\s*[.\[]|re-actors/alls-green", body)
-        or re.search(r"(?:^|[-_ ])(?:gate|ci[-_ ]?result|ci[-_ ]?gate|all[-_ ]?checks?|alls[-_ ]?green|merge[-_ ]?gate|status[-_ ]?check|summary)(?:$|[-_ ])",
+        re.search(r"\bneeds\s*[.\[]|\btoJson\s*\(\s*needs\s*\)|re-actors/alls-green", body, re.I)
+        or re.search(r"(?:^|[-_ ])(?:gate|ci[-_ ]?result|ci[-_ ]?gate|ci[-_ ]?required|all[-_ ]?checks?|all[-_ ]?tests?[-_ ]?passed|tests?[-_ ]?pass|alls[-_ ]?green|merge[-_ ]?gate|status[-_ ]?check|summary)(?:$|[-_ ])",
                      str(jdef.get("name") or jname), re.I)
     )
 

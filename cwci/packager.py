@@ -1557,6 +1557,7 @@ def run_eval_queue(cli, follow, workers=6):
     campaign = STORE / CAMPAIGN_NAME
     active = {}
     signatures = {}
+    skipped_publish = set()
     last_orphan_sweep = 0.0
     last_builder_prune = 0.0
     prev_cpu = _read_proc_stat_cpu()
@@ -1599,12 +1600,16 @@ def run_eval_queue(cli, follow, workers=6):
                 image = read(receipt)
                 if (image.get("state") == "image_ready" and image.get("pair") == pair_key(row)
                         and image.get("recipe") == "workflow-plan" and image.get("image")):
+                    pub_key = (image["pair"], image["image"])
+                    if pub_key in skipped_publish:
+                        continue
                     try:
                         published = publish_task(row, build, image, campaign)
                         if published:
                             ready_tasks[published] = image["image"]
-                    except (KeyError, OSError, ValueError, subprocess.SubprocessError):
-                        logging.exception("Unable to publish Harbor package for %s", image["pair"])
+                    except (KeyError, OSError, ValueError, subprocess.SubprocessError) as exc:
+                        skipped_publish.add(pub_key)
+                        logging.warning("Skipping Harbor package for %s: %s", image["pair"], exc)
             inherited = running_controls(campaign) - active.keys()
             task_repo = {}
             candidates = []
