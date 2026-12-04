@@ -770,6 +770,11 @@ class ResourceGcTests(unittest.TestCase):
         self.assertEqual(packager._adaptive_worker_cap(14, 1.0, 1.40, min_workers=4), 4)
         self.assertEqual(packager._compute_iowait_pct((100, 1000), (125, 1100)), 25.0)
 
+        self.assertEqual(
+            packager.normalize_diagnostic("2026-04-12T10:15:33.123Z FAIL TestX (0.03s) at /home/runner/work/org/repo/a.go on 127.0.0.1:43219"),
+            "<TS> FAIL TestX (<DUR>) at /tmp/<TMP>/a.go on localhost:<PORT>",
+        )
+
 
 if __name__ == "__main__":
     import unittest

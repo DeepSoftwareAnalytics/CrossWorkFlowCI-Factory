@@ -325,13 +325,15 @@ def composer_preflight(command):
 def php_image_ref(version):
     """Prefer an official locally cached release satisfying the workflow's numeric constraint."""
     norm = "8.4" if version.startswith("8.5") else version
+    parts = [int(p) for p in norm.split(".")[:2] if p.isdigit()]
+    default_distro = "bullseye" if (len(parts) >= 2 and (parts[0], parts[1]) < (8, 0)) else "bookworm"
     images = subprocess.check_output(["docker","image","ls","php","--format","{{.Tag}}"],text=True)
     releases = []
     for tag in images.splitlines():
-        label = re.fullmatch(r"(\d+\.\d+\.\d+)-cli-bookworm",tag)
+        label = re.fullmatch(r"(\d+\.\d+\.\d+)-cli-(?:bookworm|bullseye)",tag)
         if label and (label[1] == norm or label[1].startswith(norm + ".")):
             releases.append((tuple(map(int,label[1].split("."))), tag))
-    return "php:" + (max(releases)[1] if releases else norm+"-cli-bookworm")
+    return "php:" + (max(releases)[1] if releases else f"{norm}-cli-{default_distro}")
 
 
 from cwci.config import mirror_settings as _mirror_settings

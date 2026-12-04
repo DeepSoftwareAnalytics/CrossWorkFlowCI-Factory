@@ -173,13 +173,22 @@ UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 HEX_ADDR_RE = re.compile(r"\b0x[0-9a-f]{6,16}\b", re.I)
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 TMP_DIR_RE = re.compile(r"/tmp/(?:tmp(?:\.[A-Za-z0-9_]{6,16}|[a-z0-9_]{6,12})|pytest-of-[^/\s]+/pytest-\d+)(?=/|\b)")
+RUNNER_WORK_RE = re.compile(r"/home/runner/work/[^/\s]+/[^/\s]+(?=/|\b)")
+ISO_TS_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b")
+EPHEMERAL_PORT_RE = re.compile(r"\b(?:127\.0\.0\.1|localhost|\[::1\]):(\d{4,5})\b")
+DURATION_PAREN_RE = re.compile(r"\(\d+(?:\.\d+)?\s*(?:ms|s)\)")
 
 
 def normalize_diagnostic(text):
-    return TMP_DIR_RE.sub(
-        "/tmp/<TMP>",
-        HEX_ADDR_RE.sub("<HEX>", UUID_RE.sub("<UUID>", ANSI_RE.sub("", text))),
-    )
+    out = ANSI_RE.sub("", text)
+    out = UUID_RE.sub("<UUID>", out)
+    out = HEX_ADDR_RE.sub("<HEX>", out)
+    out = RUNNER_WORK_RE.sub("/tmp/<TMP>", out)
+    out = TMP_DIR_RE.sub("/tmp/<TMP>", out)
+    out = ISO_TS_RE.sub("<TS>", out)
+    out = EPHEMERAL_PORT_RE.sub("localhost:<PORT>", out)
+    out = DURATION_PAREN_RE.sub("(<DUR>)", out)
+    return out
 
 
 def job_indices(plan, path, name):
@@ -713,7 +722,7 @@ def publish_task(row, build, receipt, campaign):
     frozen = Path(receipt.get("generation",build/"workflow-build"))
     data = (frozen/"workflow-plan.json").read_bytes()
     plan = json.loads(data)
-    script = (frozen/"test.sh").read_bytes() if receipt.get("generation") else verifier(plan).encode()
+    script = (frozen/"test.sh").read_bytes() if receipt.get("generation") else verifier(plan, repository=row.get("repository")).encode()
     if receipt.get("generation") and (hashlib.sha256(script).hexdigest()!=receipt["verifier_sha256"]
             or hashlib.sha256(data).hexdigest()!=receipt["plan_sha256"]):
         raise ValueError("Frozen verifier or plan differs from the image generation")
@@ -970,7 +979,7 @@ def build(row):
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
         save(receipt,dict(common,state="unsupported",reason=str(exc),updated=time.time()))
         return
-    verifier = compiler.verifier(plan).encode()
+    verifier = compiler.verifier(plan, repository=row.get("repository")).encode()
     verifier_digest = hashlib.sha256(verifier).hexdigest()
     if (prior_receipt.get("state") == "image_ready" and prior_receipt.get("image")
             and prior_receipt.get("verifier_sha256") == verifier_digest

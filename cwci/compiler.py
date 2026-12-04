@@ -738,9 +738,10 @@ def plan_plain_job(wf, path, job_id, job, read_file, *, tool_pins=None, adapters
                 packages.update(apt_pkgs)
                 steps.append(dict(name=name, kind="excluded", reason="apt package cache translated to system_packages", uses=step["uses"]))
                 continue
-            if action == "Swatinem/rust-cache" and "id" not in step and set(step.get("with", {})) <= {
+            if action.casefold() == "swatinem/rust-cache" and "id" not in step and set(step.get("with", {})) <= {
                     "workspaces", "cache-on-failure", "shared-key", "key", "cache-all-crates",
-                    "save-if", "cache-targets", "cache-provider", "prefix-key"}:
+                    "save-if", "cache-targets", "cache-provider", "prefix-key",
+                    "cache-directories", "lookup-only", "cache-workspaces"}:
                 steps.append(dict(name=name,kind="excluded",reason="shared cargo download and build cache"))
                 continue
             if action=="actions/checkout":
@@ -840,7 +841,7 @@ def plan_plain_job(wf, path, job_id, job, read_file, *, tool_pins=None, adapters
                 if (set(options) - {"args","version","working-directory","only-new-issues"} or
                         any(flag not in {"--verbose","-v"} for flag in flags) or "go" not in tools):
                     raise Unsupported(f"{path}/{job_id}/{name}: additional lint-action capabilities required")
-                lint_ref = options.get("version","latest")
+                lint_ref = resolve(str(options.get("version","latest")), values, step_static_env).strip()
                 if not re.fullmatch(r"latest|v[0-9]+(?:\.[0-9]+){0,2}",lint_ref):
                     raise Unsupported(f"unresolved lint runtime: {lint_ref}")
                 # Do NOT run `golangci-lint config verify`: v2 fetches https://golangci-lint.run/jsonschema/... online.
@@ -1658,22 +1659,30 @@ def _unmapped_historical(wf, historical):
     return any(len(labels.get(label, [])) != 1 for label in historical)
 
 
-def required_needs(job, protected=False):
-    """Dependencies a job truly consumes; a historically executed job does not need pure gating jobs.
+def required_needs(job, protected=False, change_gate_ids=None):
+    """Dependencies a job truly consumes; pure change-detection gate jobs are optional.
 
     A `needs` edge whose outputs are referenced only by the job-level `if` (e.g. a dorny/paths-filter
-    change-detection job) only decided whether the job runs; history proves it ran, so the gate is optional.
+    change-detection job) only decided whether the job runs; history proves the target ran, so the gate is optional.
     """
     if not isinstance(job, dict):
         return set()
     needs = job.get("needs", [])
     needs = [needs] if isinstance(needs, str) else list(needs or [])
-    if not protected:
-        return set(needs)
+    if not needs:
+        return set()
     body = json.dumps({k: v for k, v in job.items() if k not in ("if", "needs")})
     if "download-artifact" in body:
         return set(needs)
-    return {n for n in needs if re.search(r"needs\s*(?:\.\s*" + re.escape(n) + r"\b|\[\s*['\"]" + re.escape(n) + r"['\"]\s*\])", body)}
+    gate_set = set(change_gate_ids or ())
+    kept = set()
+    for n in needs:
+        if protected or n in gate_set:
+            if re.search(r"needs\s*(?:\.\s*" + re.escape(n) + r"\b|\[\s*['\"]" + re.escape(n) + r"['\"]\s*\])", body):
+                kept.add(n)
+        else:
+            kept.add(n)
+    return kept
 
 
 def _is_aggregator_gate_job(jname, jdef):
@@ -1693,10 +1702,32 @@ def _is_aggregator_gate_job(jname, jdef):
     )
 
 
+def _is_change_detection_gate_job(jname, jdef):
+    """True for pure path/change-detection gate jobs (e.g. dorny/paths-filter, detect-changes)."""
+    if not isinstance(jdef, dict) or not jdef.get("outputs"):
+        return False
+    steps = jdef.get("steps") or []
+    if not steps:
+        return False
+    has_filter = False
+    for s in steps:
+        if not isinstance(s, dict):
+            continue
+        uses = str(s.get("uses") or "").split("@", 1)[0].casefold()
+        if uses == "actions/checkout":
+            continue
+        if uses in ("dorny/paths-filter", "tj-actions/changed-files") or "detect-changes" in uses or "paths-filter" in uses:
+            has_filter = True
+            continue
+        return False
+    return has_filter
+
+
 def job_inventory(wf, historical, contexts, changed, read_blob, repository=None, path=None):
     inventory = {}
     raw_protected = fault_job_ids(wf, historical)
     gate_ids = {jn for jn, jd in wf.get("jobs", {}).items() if _is_aggregator_gate_job(jn, jd)}
+    change_gate_ids = {jn for jn, jd in wf.get("jobs", {}).items() if _is_change_detection_gate_job(jn, jd)}
     non_gate_protected = raw_protected - gate_ids
     # Drop pure aggregator/summary gate jobs whenever a real failing job is already protected in this workflow.
     protected_ids = non_gate_protected if non_gate_protected else raw_protected
@@ -1705,7 +1736,7 @@ def job_inventory(wf, historical, contexts, changed, read_blob, repository=None,
     for jname_, job in wf.get("jobs", {}).items():
         if jname_ in gate_ids and non_gate_protected:
             continue
-        dependents.update(required_needs(job, jname_ in protected_ids))
+        dependents.update(required_needs(job, jname_ in protected_ids, change_gate_ids=change_gate_ids))
     # A historically failing non-Linux job (Windows/macOS) cannot be reproduced offline; when the same
     # workflow also has a historically failing hosted-Ubuntu job variant, keep it and omit the peer.
     def _variant_protected(jname, jdef, vals):
@@ -1808,6 +1839,8 @@ def job_inventory(wf, historical, contexts, changed, read_blob, repository=None,
                 reason = "Historical event condition on job evaluates to false"
             elif is_trivial_sibling_job(name, job):
                 reason = "Non-failing trivial lint/format/docs/spell/changelog sibling job skipped"
+            elif _is_change_detection_gate_job(name, job):
+                reason = "Pure change-detection gate job skipped; downstream target job ran historically"
             else:
                 reason = job_exclusion(job, contexts, changed, read_blob, wf)
                 if not reason:
@@ -2191,7 +2224,7 @@ def image_spec(tool, version):
     raise Unsupported("unknown toolchain "+tool)
 
 
-def runtime_env(job):
+def runtime_env(job, *, multi_go=False):
     result=[
         "export CI=true",
         '_q=""; _p=""; '
@@ -2234,8 +2267,9 @@ def runtime_env(job):
             result.extend(['export LD_LIBRARY_PATH='+prefix+'/lib:"${LD_LIBRARY_PATH:-}"',
                            'export PRE_COMMIT_HOME=/opt/eco-cache/pre-commit-' + version])
         if tool=="go":
+            gocache = f"/opt/go-build-cache/{version}" if multi_go else "/opt/go-build-cache"
             result.extend(["export GOROOT="+prefix,"export GOTOOLCHAIN=local",
-                           "export GOMODCACHE=/opt/go-mod", "export GOCACHE=/opt/go-build-cache"])
+                           "export GOMODCACHE=/opt/go-mod", "export GOCACHE="+gocache])
         if tool=="node":
             from cwci.config import mirror_settings
             node_env = [
@@ -2269,6 +2303,9 @@ def warm_commands(step):
             # Unrecognised/local install commands will execute only in offline controls.
             if re.fullmatch(r"npm ci(?: (?:--no-audit|--no-fund|--prefer-offline|--no-progress|--silent))*",line):
                 result.append("(cd "+work+" && npm ci --ignore-scripts --no-audit --no-fund)")
+            elif re.fullmatch(r"npm (?:install|i) (?:-g|--global)(?: (?:--no-audit|--no-fund|--prefer-offline|--no-progress|--silent))* [a-zA-Z0-9@._/+-]+", line):
+                pkg_tok = line.split()[-1]
+                result.append("(cd "+work+" && npm install -g --ignore-scripts --no-audit --no-fund "+shlex.quote(pkg_tok)+" || true)")
             elif re.match(r"(?:[\w./-]*python[\w.-]* -m |[\w./-]+/)?pip(?:3)? install\b", line):
                 for req_m in re.finditer(r"(?:^|\s)-r\s+([\w./-]+)", line):
                     name = req_m.group(1)
@@ -2322,6 +2359,7 @@ def warm_script(plan, inputs):
             f"<name>mirror</name><url>{mirrors['maven_mirror_url']}</url></mirror></mirrors></settings>\n"
             "EOF"
         )
+    multi_go = len({j["tools"]["go"] for j in plan if "go" in j.get("tools", {})}) > 1
     groups = set()
     for job in plan:
         commands = []
@@ -2393,8 +2431,9 @@ def warm_script(plan, inputs):
                     folder = "/opt/frozen-go/" + job["tools"]["go"]
                     commands.append("mkdir -p "+folder+" && GOBIN="+folder+" go install "+shlex.quote(module))
             for directory in directories(inputs, {"go.mod"}):
+                gocache = f"/opt/go-build-cache/{job['tools']['go']}" if multi_go else "/opt/go-build-cache"
                 commands.append("(cd -- "+shlex.quote(directory)+" && go mod download all && go mod verify)")
-                commands.append("(cd -- "+shlex.quote(directory)+" && mkdir -p /opt/go-build-cache && timeout 180 env GOCACHE=/opt/go-build-cache go test -run=^$ ./... >/dev/null 2>&1 || true)")
+                commands.append("(cd -- "+shlex.quote(directory)+" && mkdir -p "+gocache+" && timeout 180 env GOCACHE="+gocache+" go test -run=^$ ./... >/dev/null 2>&1 || true)")
         commands.extend(_runtimes.dependency_commands(job, inputs))
         for tool_spec in job.get("taiki_installs", []):
             crate, _, ver = tool_spec.partition("@")
@@ -2434,7 +2473,7 @@ def warm_script(plan, inputs):
             key = (tuple(sorted(job["tools"].items())), json.dumps(job.get("ecosystems", {}), sort_keys=True), command)
             if key not in groups:
                 groups.add(key)
-                lines.extend(["(", runtime_env(job), command, ")"])
+                lines.extend(["(", runtime_env(job, multi_go=multi_go), command, ")"])
     if has_java:
         lines.append("rm -f /root/.m2/settings.xml && find /root/.m2/repository -name '_remote.repositories' -delete 2>/dev/null || true")
     return "\n".join(lines) + "\n"
@@ -2671,13 +2710,30 @@ def initialize_git_snapshot():
     ]
 
 
-def verifier(plan):
+def verifier(plan, *, repository=None):
     lines=["#!/bin/bash","set -eu","logs=/logs/verifier","mkdir -p \"$logs\"","echo 0 > \"$logs/reward.txt\"","success=1"]
+    multi_go = len({j["tools"]["go"] for j in plan if "go" in j.get("tools", {})}) > 1
+    repo_short = re.sub(r"[^A-Za-z0-9._-]", "_", (repository or "").rsplit("/", 1)[-1]).strip("._")
     if needs_git_snapshot(plan):
         lines.append('tracked_paths="$(dirname "$(realpath "$0")")/historical-tracked.z"')
     for i,job in enumerate(plan):
-        lines+=["set +e","(","set -e","work=$(mktemp -d)", """trap 'rm -rf -- "$work"' EXIT""",
-                'cp -a /app/. "$work/"','cd "$work"']
+        if repo_short:
+            work_setup = [
+                "work_root=$(mktemp -d)",
+                """trap 'rm -rf -- "$work_root"' EXIT""",
+                f'work="$work_root/{repo_short}"',
+                'mkdir -p "$work"',
+                'cp -a /app/. "$work/"',
+                'cd "$work"',
+            ]
+        else:
+            work_setup = [
+                "work=$(mktemp -d)",
+                """trap 'rm -rf -- "$work"' EXIT""",
+                'cp -a /app/. "$work/"',
+                'cd "$work"',
+            ]
+        lines+=["set +e","(","set -e",*work_setup]
         if needs_git_snapshot([job]):
             # Only replace Git metadata in the disposable job copy.
             lines += ['rm -rf -- .git', *initialize_git_snapshot()]
@@ -2693,7 +2749,7 @@ def verifier(plan):
             ]
         if any(s.get("go_installs") or s.get("registry_cli") for s in job["steps"]):
             lines += ['export CI_JOB_BIN="$(mktemp -d)"', 'mkdir -p "$CI_JOB_BIN"', 'export PATH="$CI_JOB_BIN:$PATH"']
-        lines += [runtime_env(job), *_runtimes.exports(job, offline=True),
+        lines += [runtime_env(job, multi_go=multi_go), *_runtimes.exports(job, offline=True),
                 "export PIP_NO_INDEX=1 PIP_FIND_LINKS=/opt/wheels npm_config_offline=true "
                 "GOPROXY=file:///opt/go-mod/cache/download GOSUMDB=off"]
         if "php" in job["tools"]:

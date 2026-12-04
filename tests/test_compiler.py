@@ -860,6 +860,77 @@ runs:
         self.assertIn("GITHUB_WORKSPACE", run_step["runner_context"])
         self.assertIn('export CARGO_TARGET_DIR="$GITHUB_WORKSPACE"/target', step_shell(run_step))
 
+    def test_p0_compiler_fixes_rust_cache_env_lint_paths_filter_multi_gocache_and_repo_workdir(self):
+        from unittest.mock import patch
+        from cwci import runtimes
+
+        # 1. Lowercase swatinem/rust-cache + dorny/paths-filter gate job + env-expanded golangci-lint version
+        wf = {
+            "on": "pull_request",
+            "env": {"GOLANGCI_LINT_VERSION": "v1.64.5"},
+            "jobs": {
+                "changes": {
+                    "runs-on": "ubuntu-latest",
+                    "outputs": {"backend": "${{ steps.f.outputs.backend }}"},
+                    "steps": [
+                        {"uses": "actions/checkout@v4"},
+                        {"id": "f", "uses": "dorny/paths-filter@v3", "with": {"filters": "backend:\n  - 'src/**'"}},
+                    ],
+                },
+                "backend": {
+                    "needs": "changes",
+                    "if": "needs.changes.outputs.backend == 'true'",
+                    "runs-on": "ubuntu-latest",
+                    "steps": [
+                        {"uses": "actions/checkout@v4"},
+                        {"uses": "actions/setup-go@v5", "with": {"go-version": "1.24.0"}},
+                        {"uses": "dtolnay/rust-toolchain@stable"},
+                        {"uses": "swatinem/rust-cache@v2", "with": {"cache-directories": "target"}},
+                        {"uses": "golangci/golangci-lint-action@v6", "with": {"version": "${{ env.GOLANGCI_LINT_VERSION }}"}},
+                        {"run": "go test ./..."},
+                    ],
+                },
+            },
+        }
+        inv = job_inventory(wf, {"backend"}, [], [], lambda _: None)
+        self.assertEqual(inv["changes"]["disposition"], "exclude")
+        self.assertEqual(inv["backend"]["disposition"], "retain")
+        plan = plan_workflow("ci.yml", selected_source(yaml.safe_dump(wf).encode(), inv))
+        self.assertEqual(len(plan), 1)
+        self.assertEqual(plan[0]["steps"][4]["lint_ref"], "v1.64.5")
+
+        # 2. Multi-Go version-scoped GOCACHE + repo-named verifier workdir + npm install -g warming
+        multi_go_wf = {
+            "on": "pull_request",
+            "jobs": {
+                "test": {
+                    "runs-on": "ubuntu-latest",
+                    "strategy": {"matrix": {"go": ["1.24.0", "1.25.0"]}},
+                    "steps": [
+                        {"uses": "actions/checkout@v4"},
+                        {"uses": "actions/setup-go@v5", "with": {"go-version": "${{ matrix.go }}"}},
+                        {"run": "go test ./..."},
+                    ],
+                }
+            },
+        }
+        mplan = plan_workflow("go.yml", yaml.safe_dump(multi_go_wf))
+        v = verifier(mplan, repository="go-gorm/gorm")
+        self.assertIn('work="$work_root/gorm"', v)
+        self.assertIn("export GOCACHE=/opt/go-build-cache/1.24.0", v)
+        self.assertIn("export GOCACHE=/opt/go-build-cache/1.25.0", v)
+        self.assertIn("GOPROXY=file:///opt/go-mod/cache/download", v)
+
+        # 3. npm install -g warming
+        from cwci.compiler import warm_commands
+        wcmds = warm_commands({"workdir": ".", "command": "npm install -g npm@11"})
+        self.assertTrue(any("npm install -g" in c and "npm@11" in c for c in wcmds))
+
+        # 4. PHP < 8.0 defaults to bullseye, >= 8.0 defaults to bookworm
+        with patch.object(runtimes.subprocess, "check_output", return_value=""):
+            self.assertEqual(runtimes.php_image_ref("7.4"), "php:7.4-cli-bullseye")
+            self.assertEqual(runtimes.php_image_ref("8.3"), "php:8.3-cli-bookworm")
+
 
 if __name__ == "__main__":
     import unittest

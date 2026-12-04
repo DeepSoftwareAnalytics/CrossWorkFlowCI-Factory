@@ -1768,9 +1768,95 @@ def _demoted_uncompilable_repos() -> set[str]:
     return {r for r, cnt in unsup.items() if cnt >= 2 and ready[r] == 0}
 
 
+def _static_compilability_status(row: dict, cache: dict[str, str]) -> str:
+    """Fast (<5ms, 0-Docker) static compilability check using locally cached workflow YAML.
+
+    Returns:
+      - "compilable": target workflow(s) compile cleanly right now -> highest Neon priority!
+      - "unknown": workflow YAML not cached locally yet, or requires repo file read (local composite/version-file).
+      - "uncompilable": definitely unsupported by the current compiler -> defer to bucket 2 (never drop).
+    """
+    key = pair_key(row)
+    if key in cache:
+        return cache[key]
+    wfs = row.get("workflows") or {}
+    if not wfs:
+        cache[key] = "unknown"
+        return "unknown"
+    try:
+        import base64
+        from cwci import compiler
+    except Exception:
+        cache[key] = "unknown"
+        return "unknown"
+    cache_dir = ROOT / "upstream"
+    repo = row.get("repository", "")
+    snap = None
+    snap_p = cache_dir / (hashlib.sha256((repo + "/snapshot").encode()).hexdigest() + ".json")
+    if snap_p.is_file():
+        try:
+            s_val = json.loads(snap_p.read_bytes())
+            if isinstance(s_val, str) and s_val:
+                snap = s_val
+        except Exception:
+            pass
+    checked = False
+    for wf_name, cand_path in wfs.items():
+        raw = None
+        keys = [repo + row.get("wrong", "") + wf_name, repo + row.get("right", "") + wf_name]
+        if snap:
+            keys.append(repo + snap + wf_name)
+        for ck in keys:
+            cp = cache_dir / (hashlib.sha256(ck.encode()).hexdigest() + ".json")
+            if cp.is_file():
+                try:
+                    doc = json.loads(cp.read_bytes())
+                    if isinstance(doc, dict) and doc.get("content"):
+                        raw = base64.b64decode(doc["content"])
+                        break
+                except Exception:
+                    pass
+        if raw is None:
+            continue
+        checked = True
+        hist = None
+        cp_cand = Path(cand_path)
+        if cp_cand.is_file():
+            try:
+                cand = json.loads(cp_cand.read_bytes())
+                wfe = next((w for w in cand.get("workflows", []) if w.get("workflow") == wf_name), None)
+                if wfe:
+                    hist = [j["name"] for j in wfe.get("fault_jobs", []) if j.get("conclusion") == "failure"] or None
+            except Exception:
+                pass
+        try:
+            wf = compiler.load_workflow(raw)
+            inv = compiler.job_inventory(wf, hist, None, None, None, repository=repo, path=wf_name)
+            sel = compiler.selected_source(raw, inv)
+            plan = compiler.plan_workflow(wf_name, sel)
+            if not plan:
+                cache[key] = "uncompilable"
+                return "uncompilable"
+        except compiler.Unsupported as exc:
+            msg = str(exc)
+            # Local composite actions or repo version-files need the git checkout; keep as unknown, not uncompilable.
+            if "./.github/" in msg or "version-file" in msg or "unresolved" in msg and "version" in msg:
+                cache[key] = "unknown"
+                return "unknown"
+            cache[key] = "uncompilable"
+            return "uncompilable"
+        except Exception:
+            cache[key] = "unknown"
+            return "unknown"
+    result = "compilable" if checked else "unknown"
+    cache[key] = result
+    return result
+
+
 def run_semantic_queue(follow,workers):
     active={}
     dispatched=0
+    compilability_cache: dict[str, str] = {}
     status=STORE/"semantic-worker-status.json"
     with ThreadPoolExecutor(max_workers=workers) as pool:
         while True:
@@ -1811,8 +1897,11 @@ def run_semantic_queue(follow,workers):
                 old=read(report) if report.exists() else {}
                 if old.get("signature")==fp and (old.get("state") not in ("review_error","awaiting_source") or old.get("retry_after",0)>time.time()):
                     continue
-                if row["repository"].casefold() in demoted_repos:
+                comp_status = _static_compilability_status(row, compilability_cache)
+                if row["repository"].casefold() in demoted_repos or comp_status == "uncompilable":
                     bucket = 2
+                elif comp_status == "compilable":
+                    bucket = 0
                 else:
                     preferred = row.get("semantic_priority") or source["state"] == "static_chain_found"
                     bucket = 0 if preferred else 1
