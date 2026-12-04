@@ -3,21 +3,30 @@
 **CrossWorkFlowCI-Factory** is an automated mining, zero-invalid-task ("零错题") synthesis, and offline environment compilation framework for **high-difficulty, pure-Linux-container-reproducible GitHub Actions CI/CD repair benchmarks** built on **Harbor (`schema_version = "1.4"`)**.
 
 This repository includes:
-1. **End-to-End Real-CI Collection & Compilation Pipeline** (`cwci/`, `configs/`, `scripts/`, `tests/`): Declarative multi-path GitHub Actions mining (`Path A` PR/feature-branch single & cascading first-fail streaks, `Path B` `fix(ci)/build/docker/workflow` PRs, `Path C` cross-workflow seesaws), extensible 13+ category registry & two-axis quota-aware priority scoring, citation-verified Gemini 4 Neon causal review, multi-workflow offline Docker compilation (with pre-installed Node/curl/git, orphan baseline, Rust/Go build-cache pre-warming, and 10 service backends incl. MinIO & Kafka), 3-layer anti-cheat + static `cwci lint-tasks` hygiene gate, 3-control Harbor admission (`nop=0, oracle=1, developer=1`), and adaptive resource GC.
-2. **9 QA-Verified Real GitHub Actions CI Tasks** ([`harbor_tasks/`](harbor_tasks)): Pure real upstream CI failures (`new_upstream_actions`, zero synthetic/constructed backports) across **9** public repositories, each verified under `network_mode = "no-network"`.
+1. **End-to-End Hard-Only Real-CI Collection & Compilation Pipeline** (`cwci/`, `configs/`, `scripts/`, `tests/`): Declarative multi-path GitHub Actions mining (`Path A` PR/feature-branch single & cascading first-fail streaks, `Path B` `fix(ci)/build/docker/workflow` PRs, `Path C` cross-workflow seesaws) targeting **high-star industrial repositories (`>= 1000★`; curated systems/compiler kernels `>= 500★`)**, extensible 13+ category registry & two-axis quota-aware priority scoring, citation-verified Gemini 4 Neon causal review with Hard-Only `RUBRIC` & `no_piggyback_feature` filtering, multi-workflow offline Docker compilation (Warm-Snapshot offline caches for Node/Corepack/Yarn Berry/pnpm, Go, Rust, Python/`uv`, PHP, Java, Make, plus 10 digest-pinned service backends incl. MinIO & Kafka), two-phase `official_tests.tar` + 3-layer anti-cheat + runtime `.db`/`.sqlite*` sandbox cleanup + static `cwci lint-tasks` hygiene gate, 3-control Harbor admission (`nop=0, oracle=1, developer=1`), and TTL-bounded `/dind-ram` resource GC.
+2. **9 QA-Verified Real GitHub Actions CI Tasks** ([`harbor_tasks/`](harbor_tasks)): Pure real upstream CI failures (`new_upstream_actions`, zero synthetic/constructed backports) across **9** public repositories, each verified under `network_mode = "no-network"` and passing `cwci lint-tasks` with 0 errors.
 3. **Archived Legacy Collector** ([`old/`](old)): Previous repository snapshot preserved untouched for reference.
 
 ---
 
 ## Key Properties
 
-- **Dual-Tier High-Difficulty Acquisition**:
-  - **Tier 1 (Multi-Workflow Actions Commit-Pairs)**: Strict PR/feature-branch `failure -> fix -> success` pairs (`Path A`), multi-attempt failure streaks (`Path B`), and cross-workflow seesaw regressions (`Path C`).
-  - **Tier 2 (6-Gate Zero-Invalid-Task PR Synthesis)**: Partitions merged bugfix PRs (`pr_test_gate_backport`) and toolchain/dependency upgrades (`pr_toolchain_bump`) with exact Git tree commutativity (`wrong ⊕ Δ_fix == right^{tree}`), zero leaked symbols/flags, offline dual-tree Docker probing, and multi-hop causal chain verification (`len(dependency_chain) >= 3`).
-- **Repository-Wide Multi-Workflow Compilation**: Compiles all applicable `.github/workflows/*.yml` into deterministic Linux execution plans (`workflow_scope.py`, `workflow_plan.py`) with `@sha256:` pinned runtime digests and pre-warmed offline dependency caches.
-- **3-Layer Anti-Cheat Verifiers**: Combines Protected-Zone Rollback (`protected-zone.tar` + runner-config guards), full multi-job offline CI execution (`MAX_VERIFIER_SEC = 900s`), and assertion-floor / suppression-ceiling checks (`protected-tests.z`).
-- **Mandatory 3-Control Admission Gate**: Every accepted task passes `nop == 0` (matching the normalized historical failure signature at the exact failing step), `oracle == 1`, and `developer == 1` offline.
-- **Bounded Resource Governance**: Automatic campaign stop at `HARDCI_TARGET_ACCEPTED` (default `100`) plus `harbor_resource_gc.py` for reaping orphaned trial/probe containers, runaway `git fetch` process groups, and redundant BuildKit/base image layers.
+- **100% Real-CI Hard-Only Industrial Acquisition (`cwci/miner.py`, `cwci/auditor.py`)**:
+  - **High-Star Industrial Floor**: Real GitHub `stargazers_count` resolved O(1) from `upstream/` metadata (`min_stars >= 1000` default; `>= 500` exclusively for curated systems/compiler/DB kernel seed repos) with hard `excluded_low_stars` intake routing.
+  - **Substantive Hard-Only Gates**: Enforces `minimum_non_test_files >= 2`, `minimum_non_test_lines >= 25`, and `minimum_developer_effective_lines >= 25` (with a narrow single-file deep-core exception at `>= 60L` and causal chain `>= 3` hops). Upgraded `RUBRIC` explicitly rejects compiler-guided interface forwarding, 1–10L local nil guards, pure type narrowing, and lint refactors (`no-nested-ternary`).
+  - **First-Fail Cascading Streaks & Multi-Workflow Seesaws**: Prefers `first_fail_sha -> pass_sha` (`path_b_streak_span`) over last-hop pairs, plus `fix(ci)/build/docker` PRs (`Path B`) and cross-workflow seesaws (`Path C`). Synthetic Tier-2 backports are disabled by default (`exclude_tier2_backport: true`).
+- **3-Tier Funnel for New Requirements (`cwci/auditor.py`, `cwci/packager.py`, `cwci/linter.py`)**:
+  1. **Tier 1 (`no_piggyback_feature`)**: Rejects candidates that tack unrelated new features or brittle white-box internal mocks (e.g. `redis.multi().exec()`) onto an unrelated CI failure.
+  2. **Tier 2 (Private-Symbol Static Ban)**: Scans `official_tests.tar` diffs and blocks tests binding newly added unexported/private helpers (Go lowercase funcs, Python `_helper`, Rust non-`pub fn`, TS non-`export`, Java `private`).
+  3. **Tier 3 (Zero-Spoiler `## Behavioral Requirements`)**: When same-root-cause black-box invariants are stated in `instruction.md`, strictly enforces the zero-spoiler rule (no file paths, no internal function names, no implementation/library hints, no repair steps; optional bare exported identifier declarations only).
+- **Repository-Wide Multi-Workflow Offline Compilation (`cwci/compiler.py`, `cwci/runtimes.py`)**:
+  - Compiles all applicable `.github/workflows/*.yml` into deterministic Linux execution plans with `@sha256:` pinned runtime digests, 10 offline PRoot/compose service backends, and Warm-Snapshot offline caches (Corepack + Yarn v1/Berry `YARN_GLOBAL_FOLDER`, `pnpm fetch && install`, `uv` managed Python `UV_PYTHON_INSTALL_DIR`, `make <install/deps>`, Go/Rust build caches).
+- **Two-Phase `official_tests.tar` + 3-Layer Anti-Cheat & Sandbox Cleanup (`cwci/packager.py`, `cwci/linter.py`, `cwci/publisher.py`)**:
+  - Phase 1 runs full multi-job offline CI on `/app` (after `_cwci_clean_runtime_artifacts` strips agent self-test `.db`/`.sqlite*`/`.wal`/`.shm`/`.pid` debris without touching warm caches or baseline fixtures); anti-tamper guards verify `protected-zone.sha256`, `git diff HEAD`, assertion floors, and zero-test probes; Phase 2 overlays authoritative `tests/official_tests.tar` and re-runs the suite (gated by `_plan_executes_tests()` against compile-only bypasses).
+  - `cwci lint-tasks` enforces self-contained `Dockerfile` `ADD`/`COPY` context files (e.g. `source.tar`), non-empty `tests/historical-tracked.z`, zero-spoiler `instruction.md`, and secret hygiene; `cwci/publisher.py` force-tracks all required task archives.
+- **Mandatory 3-Control Admission Gate & Bounded `/dind-ram` GC (`cwci/packager.py`, `cwci/gc.py`)**:
+  - Every accepted task passes `nop == 0` (exact failing step + guarded historical diagnostic matching with strict `OFFLINE_ENV_ERROR_RE` rejection), `oracle == 1`, and `developer == 1` offline.
+  - Automatic campaign stop at `HARDCI_TARGET_ACCEPTED` plus `cwci/gc.py` with TTL-bounded `protected_hardci_env_tags()` and 55% BuildKit cache pruning to prevent `/dind-ram` `ENOSPC`.
 
 ---
 
@@ -44,10 +53,10 @@ CrossWorkFlowCI-Factory/
 │   ├── backport.py                  # Legacy optional Tier-2 PR backport module (disabled by default)
 │   └── gc.py                        # Adaptive container, git-fetch & BuildKit cache GC daemon
 ├── configs/
-│   ├── mining.default.json          # Default mining pool, regex filters & scoring weights
-│   ├── mining.systems_60d.json      # 60-day deep systems/DB/compiler preset
+│   ├── mining.default.json          # Default high-star (>=1000★) mining pool, filters & scoring weights
+│   ├── mining.systems_60d.json      # 60-day deep systems/DB/compiler preset (>=500★ seed repos)
 │   ├── categories.json              # Extensible 13+ hard-category registry & quota targets
-│   └── policy.json                  # Real-CI-only intake policy (>=2 files, >=25 eff. lines, score >=10)
+│   └── policy.json                  # Hard-Only intake policy (>=1000★, >=2 non-test files, >=25L, score >=10)
 ├── scripts/
 │   ├── start_harbor_pipeline.sh     # End-to-end collection & evaluation daemon launcher
 │   ├── start_resource_gc.sh         # Low-CPU/IO container & BuildKit garbage collector daemon
@@ -57,7 +66,7 @@ CrossWorkFlowCI-Factory/
 │   ├── egress_bridge_override.yaml  # Docker 20.10.x Harbor egress-sidecar bridge compatibility override
 │   └── eval_agent_allowlist.sh      # Live agent evaluation wrapper (allowlist + verifier no-network)
 ├── templates/harbor/                # Jinja2 zero-spoiler Harbor instruction templates
-├── tests/                           # 7 domain test suites (115 unit tests)
+├── tests/                           # 7 domain test suites (149 unit tests)
 ├── harbor_tasks/                    # 9 QA-verified pure real-CI offline Harbor 1.4 tasks
 ├── docs/
 │   ├── MINING_CRITERIA.md           # Acquisition rules, hard categories & anti-flake gates
@@ -80,8 +89,11 @@ source .venv/bin/activate
 pip install -e .
 cwci --help
 
-# Run the full 115-test unit test suite
-python3 -m unittest discover -s tests -q
+# Run the full 149-test unit test suite
+python3 -W error::SyntaxWarning -m unittest discover -s tests -p "test_*.py"
+
+# Lint all packaged Harbor 1.4 tasks
+python3 -m cwci lint-tasks harbor_tasks
 ```
 
 ### 2. Run the Automated Collection & Synthesis Pipeline

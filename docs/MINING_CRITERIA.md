@@ -8,9 +8,12 @@ CrossWorkFlowCI-Factory collects **100% real upstream GitHub Actions CI/CD failu
 
 All repository pools, exclusion blacklists, discovery queries, diff gates, filter regexes, and scoring weights live declaratively in [`configs/mining.default.json`](../configs/mining.default.json) and [`configs/mining.systems_60d.json`](../configs/mining.systems_60d.json) (loaded via `cwci/config.py` / `HARDCI_MINING_CONFIG`):
 
-- **Repository Discovery**:
-  - 240 curated multi-stack seed repositories (Rust, Go, Python, TypeScript/Node, C/C++, Java, PHP, DB/storage, compilers, monorepos, containers) + dynamic topic-based `discovery_queries` (prioritizing under-quota categories first) + rotating language × star buckets.
-  - Industrial scale floor: `stargazers >= 300`, `size >= 1500 KB`, non-fork, non-archived, excluding ultra-heavy/docs repos (`exclude_repos`).
+- **Repository Discovery & High-Star Industrial Floor**:
+  - Curated multi-stack seed repositories (Rust, Go, Python, TypeScript/Node, C/C++, Java, PHP, DB/storage, compilers, monorepos, containers) + dynamic topic-based `discovery_queries` (prioritizing under-quota categories first) + rotating language × high-star buckets (`>10000`, `2000..10000`, `1000..1999`).
+  - **Hard Industrial Scale Floor (`cwci/config.py`, `cwci/miner.py`, `cwci/auditor.py`)**:
+    - Default repositories require **`stargazers >= 1000`** (`min_stars: 1000`), `size >= 1500 KB`, non-fork, non-archived, excluding ultra-heavy/docs/hobby repos (`exclude_repos`).
+    - Curated systems, compiler, and database kernel seed repositories (`SYSTEM_SEED_REPOS` in `configs/mining.systems_60d.json` / `mining.default.json`) are eligible at **`stargazers >= 500`** (`systems_seed_min_stars: 500`).
+    - Every `candidate.json` stamps real `stars`, and `auditor.collect()` performs an O(1) `lookup_repo_stars()` lookup against `upstream/` metadata with secondary hard routing (`excluded_low_stars`) so zero `stars == 0` or `< 500★` repos can ever enter `build_ready` or `pending_causal_review`.
 - **Offline Workflow Vetting (`vet_workflow_offline`)**:
   - Allows mixed-OS matrices (non-Linux cells are pruned at compile time), Docker/Buildx/Gradle/local composite actions, large matrices, and standard `GITHUB_TOKEN` / `github.event`.
   - Rejects trivial workflows (`lint`, `format`, `docs`, `coverage`, `release`, `publish`, `deploy`, `codeql`, `scorecard`, `zizmor`, `copilot`, `post-tag`, `label`, `changelog`, `dco`, `cla`).
@@ -24,9 +27,12 @@ All repository pools, exclusion blacklists, discovery queries, diff gates, filte
 
 ## 2. Hard Causality, Pure-Linux & Anti-Trap Gates (Section 6.2)
 
-- **Linear Causality & Substantive Size**:
+- **Linear Causality & Hard-Only Substantive Size**:
   - Strict `compare.status == "ahead"` (rejects force-push / diverged history), `run_attempt == 1` (rejects rerun-induced passes), unique repair-side job/step counterpart (`pair_failed_job`), and external Fork PR fallback.
-  - Cross-layer accounting (`substantive_patch_summary` in `cwci/core.py`): counts **both source code AND CI/build configuration files** (`.github/workflows/*`, `Dockerfile`, `docker-compose*`, `CMakeLists.txt`, `Makefile`, `Cargo.toml`, `pyproject.toml`, `go.mod`, `package.json`, `pom.xml`, `build.gradle*`). Hard floors on `minimum_changed_files` and `minimum_developer_effective_lines` are disabled (`0` in `configs/policy.json`, aligned with `ci-bench-test`), while retaining diff range bounds (`min_changes >= 3`, `<= 30` files, `<= 1500` total lines, `<= 8` commits), score gates, and full causal audit.
+  - **First-Fail Streak Deduplication**: When both `path_b_streak_span` (`first_fail_sha -> pass_sha`, `fail_streak >= 2`) and `path_a_pr_step` (`last_fail_sha -> pass_sha`) target the same `(repo, right_sha)`, `auditor.collect()` deduplicates in favor of the cascading `first_fail_sha` span.
+  - **Cross-Layer Accounting & Hard-Only Size Floor** (`substantive_patch_summary` in `cwci/core.py`, `configs/policy.json`): counts **both production source code AND CI/build configuration files** (`.github/workflows/*`, `Dockerfile`, `docker-compose*`, `CMakeLists.txt`, `Makefile`, `Cargo.toml`, `pyproject.toml`, `go.mod`, `package.json`, `pom.xml`, `build.gradle*`), while strictly excluding pure test-only patches (`excluded_test_only`).
+  - Default Hard-Only floors: **`minimum_non_test_files >= 2`**, **`minimum_non_test_lines >= 25`**, **`minimum_developer_effective_lines >= 25`**, and diff range bounds (`min_changes >= 25`, `<= 30` files, `<= 1500` total lines, `<= 8` commits).
+  - **Single-File Deep-Core Exception**: A 1-file production fix is admitted ONLY when `non_test_lines >= 60` in a core compiler/planner/storage/runtime path (`CORE_ENGINE_PATH_RE`) or curated systems seed repo AND its verified causal chain has `>= 3` distinct nodes.
 - **Scan-Time Pure-Linux Hosted Runner Gate**:
   - Requires at least one non-trivial, non-gate-only (`alls-green` / `ci-gate`) failed job on a GitHub-hosted Ubuntu runner (`ubuntu-latest`, `ubuntu-22.04`, `ubuntu-24.04`, `ubuntu-26.04`, etc.). Rejects self-hosted, GPU/CUDA/ROCm, and Windows/macOS-only failures immediately.
 - **Six False-Causality / Flake Anti-Patterns Blocked Automatically**:
@@ -48,15 +54,19 @@ All repository pools, exclusion blacklists, discovery queries, diff gates, filte
   - **Zero-Code Extensibility**: Adding Category #14+ only requires appending one JSON block to `configs/categories.json`. Existing local candidates are re-tagged on the next `cwci intake` with zero GitHub API calls. Uncategorized complex tasks are **never blocked** — they still qualify via universal structural difficulty.
 - **Two-Axis Capped Priority Score (`compute_priority_score` in `cwci/config.py`)**:
   $$\text{PriorityScore} = \text{StructuralScore} + \min(\sum w_{\text{cat}},\ \text{category\_bonus\_cap}) + \text{ScarcityBoost} - \text{Penalties}$$
-  - **Axis A (`StructuralScore`)**: Cross-layer edit, workflow/Docker/build-dep edits, multi-extension, `>= 3` & `>= 5` files, `>= 25` & `>= 80` lines, partial matrix, `multi_failed_jobs`, `fail_streak`, cascading first-fail start, cross-workflow seesaw, real `services:` sidecar, indirect failure signal (`indirect_high_value`), pure hosted Ubuntu bonus, and pure-test-only / mixed-OS penalties.
+  - **Axis A (`StructuralScore`)**: Cross-layer edit, workflow/Docker/build-dep edits, multi-extension, `>= 3` & `>= 5` files, `>= 25` & `>= 80` lines, partial matrix, `multi_failed_jobs`, `fail_streak`, cascading first-fail start, cross-workflow seesaw, real `services:` sidecar (`service_sidecar_bonus: +6`), cross-arch/multi-module (`cross_arch_multimod_bonus: +3`), high-star industrial weight (`high_star_bonus: +2`, `2x` for `>= 10k★`), indirect failure signal (`indirect_high_value`), pure hosted Ubuntu bonus, and pure-test-only / mixed-OS penalties.
   - **Axis B (`DomainBonus`, capped at `+8`) + `ScarcityBoost` (up to `+4`)**: Prevents keyword-inflation while prioritizing under-quota categories and demoting saturated ones (`over_quota_penalty: -6`).
-  - **Score Gates**: `min_score_to_keep = 8` at mining (`configs/mining.default.json`) and `minimum_priority_score = 10` + `max_accepted_per_repo = 3` at intake (`configs/policy.json`).
+  - **Score Gates & Dispatch Order**: `min_score_to_keep = 8` at mining (`configs/mining.default.json`), `minimum_priority_score = 10` + `max_accepted_per_repo = 3` at intake (`configs/policy.json`), and `image-build` dispatches candidates sorted by descending `hard_score` and `fail_streak`.
 
 ---
 
-## 4. Citation-Verified Causal Audit (`cwci/auditor.py`)
+## 4. Citation-Verified Hard-Only Causal Audit (`cwci/auditor.py`)
 
 Every queued pair is reviewed by **`agy` + `gemini-4-neon-high` (Gemini 4 Neon High)** with matched category `rubric_hint`s injected:
-- Must prove **low signal locality** (failure log does not hand over a mechanical single-site fix), a verified **`>= 3` distinct-node causal chain** with verbatim source/diff line citations (`D`/`S`/`L` IDs), and an explicit **regression constraint** explaining why a 1-hop symptom patch fails.
-- Automatically runs follow-up file/symbol context retrieval when `decision == "insufficient"`.
-- One-vote rejection (`outside_scope`) for test-skipping early returns, external download failures, runtime dependency drift, or non-causal flakes.
+- **Hard Target Profile**: Observable CI failure occurs in downstream consumers, integration/E2E tests, or architectural boundary checks, while the true root cause spans at least **2 subsystems or contract layers** (e.g. cross-language IDL/OpenAPI/Protobuf codegen contracts, multi-module `go.mod`/workspace dependency graphs, planner/compiler IR state machines, multi-container real DB/cache protocol recovery, concurrency/race lifecycle), backed by a verified causal chain with verbatim `D`/`S`/`L` evidence IDs and an explicit **regression constraint**.
+- **Explicit `simple` Disqualifications (High-Signal Local Fixes)**:
+  1. Compiler/typechecker errors (TS/Go/Rust/Java) directly naming a missing interface method/field where the fix is a mechanical forwarding wrapper delegating to an existing method (e.g. `return this._map.neighbors8(...)`).
+  2. Stack traces pointing directly to a nil/null dereference line fixed by a local 1–10 line guard (e.g. `if x != nil` / `if node.IsRelayed`).
+  3. Pure type narrowing, exhaustive enum branch additions, lint/formatting refactors (e.g. `no-nested-ternary`), typos, or pure test-only expectation tweaks.
+- **Tier-1 `no_piggyback_feature` Gate (`outside_scope`)**: One-vote rejection whenever the repair commit or newly added tests bundle unrelated new features, CLI/API capabilities, or gratuitous internal refactors (e.g. forcing a passing `redis.incr()` to switch to `redis.multi()` pipeline, or tacking new routing/ACL features onto a local nil guard).
+- Automatically runs follow-up file/symbol context retrieval when `decision == "insufficient"`, and rejects test-skipping early returns, external download failures, runtime dependency drift, or non-causal flakes.
