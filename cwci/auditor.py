@@ -354,7 +354,7 @@ class Sources:
                 subprocess.run(
                     ["git", "--git-dir", str(self.mirror), "-c", "credential.helper=",
                      "fetch", "-q", "--no-tags", "--depth=1", "--filter=blob:none", "origin", sha],
-                    check=True, capture_output=True, timeout=45,
+                    check=True, capture_output=True, timeout=90,
                 )
                 return True
         except (OSError, subprocess.SubprocessError):

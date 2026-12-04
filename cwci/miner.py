@@ -1865,7 +1865,7 @@ from urllib.parse import urlencode
 STORE = ROOT / "harvest" / "readonly-scan"
 ACCOUNT = OWNER
 RESERVE = max(100, int(os.environ.get("HARDCI_API_RESERVE", "200")))
-WORKERS = max(1, min(16, int(os.environ.get("HARDCI_SCAN_WORKERS", "6"))))
+WORKERS = max(1, min(32, int(os.environ.get("HARDCI_SCAN_WORKERS", "6"))))
 REFRESH = 15 * 60
 BALANCE_CHECK = 120
 
@@ -2071,6 +2071,8 @@ def reserve_request(endpoint):
         candidates: list[tuple[int, int, str, str | None]] = []
         best_rem = 0
         best_any_tid = pool[0][0]
+        prev_active = budget.get("active_token")
+        refreshed_idle = False
         for tid, tok in pool:
             tb = dict(token_budgets.get(tid) or {})
             if tb.get("retry_after", 0) > now:
@@ -2082,14 +2084,18 @@ def reserve_request(endpoint):
                 token_budgets[tid] = tb
                 continue
             near_floor = tb.get("remaining", 0) <= RESERVE + 64
+            stale_limit = 60 if tid == prev_active else 600
+            is_stale = (now - tb.get("sampled", 0)) >= stale_limit
             needs_refresh = (
                 not tb
                 or cooldown_until > 0
                 or near_floor
-                or now - tb.get("sampled", 0) >= 15
                 or now >= tb.get("reset", 0)
+                or (is_stale and (tid == prev_active or not refreshed_idle))
             )
             if needs_refresh:
+                if tb and tid != prev_active and not near_floor and cooldown_until <= 0 and now < tb.get("reset", 0):
+                    refreshed_idle = True
                 try:
                     fresh = request("rate_limit", token=tok)[0]["resources"]["core"]
                 except AccessDenied as exc:

@@ -275,6 +275,41 @@ jobs:
                 with self.assertRaises(harvest.AccessDenied):
                     harvest._load_token_pool()
 
+    def test_reserve_request_avoids_thundering_herd_refresh_on_idle_tokens(self):
+        import os, time
+        from cwci import core
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp)
+            tok_file = store / "tokens.txt"
+            toks = [f"ghp_{chr(65+i)}" + "X" * 35 for i in range(6)]
+            tok_file.write_text("\n".join(toks) + "\n")
+            probed = []
+            def fake_req(endpoint, *, diff=False, token=harvest._UNSET):
+                probed.append(token)
+                return {"resources": {"core": {"remaining": 4800, "limit": 5000, "reset": int(time.time()) + 3000}}}, 4800
+
+            with (
+                patch.dict(os.environ, {"HARDCI_GH_TOKENS_FILE": str(tok_file), "HARDCI_GH_TOKENS_ONLY": "1"}, clear=False),
+                patch.object(harvest, "STORE", store),
+                patch.object(harvest, "ROOT", store),
+                patch.object(harvest, "_TOKEN_POOL_CACHE", None),
+                patch.object(harvest, "request", side_effect=fake_req),
+            ):
+                # Initial bootstrap probes each unknown token once
+                harvest.reserve_request("repos/org/r/actions/runs")
+                self.assertEqual(len(probed), 6)
+                probed.clear()
+
+                # Simulate 25 seconds passing (previously refreshed ALL 6 tokens every 15s!)
+                b = json.loads((store / "budget.json").read_bytes())
+                for tb in b["tokens"].values():
+                    tb["sampled"] -= 25
+                (store / "budget.json").write_text(json.dumps(b))
+
+                harvest.reserve_request("repos/org/r/actions/runs")
+                self.assertEqual(probed, [], "Neither active (<60s) nor idle (<600s) tokens should be re-probed at 25s")
+                core.set_active_gh_token(None)
+
 
 if __name__ == "__main__":
     import unittest
