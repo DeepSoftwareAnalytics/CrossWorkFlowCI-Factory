@@ -326,6 +326,67 @@ jobs:
                 ranked = harvest._rank_discovered_repos(["org/ios-app", "org/old-go", "org/unknown", "org/mid-py", "org/top-rs"])
             self.assertEqual(ranked, ["org/top-rs", "org/mid-py", "org/unknown", "org/ios-app"])
 
+    def test_window_accepts_default_include_push_without_name_error(self):
+        called_eps = []
+        def fake_cached(key, fn):
+            if key == "org/demo":
+                return {"default_branch": "main"}
+            called_eps.append(key)
+            return {"workflow_runs": []}
+
+        with (
+            patch.object(harvest, "workflows", return_value=[{"id": 101, "path": ".github/workflows/ci.yml"}]),
+            patch.object(harvest, "cached", side_effect=fake_cached),
+        ):
+            n = harvest.window("org/demo", 1)
+        self.assertEqual(n, 1)
+        self.assertTrue(any("event=pull_request" in ep for ep in called_eps))
+
+    def test_fetch_workflow_yaml_cached_uses_injected_fetch(self):
+        import base64
+        wf_b64 = base64.b64encode(b"name: CI\non: [push]\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n").decode()
+        seen = []
+        def fake_fetch(ep):
+            seen.append(ep)
+            return {"content": wf_b64}
+
+        with patch.object(harvest, "cached", side_effect=lambda key, fn: fn()):
+            doc = harvest.fetch_workflow_yaml_cached("org/demo", "abc123", ".github/workflows/ci.yml", fetch=fake_fetch)
+        self.assertIsInstance(doc, dict)
+        self.assertIn("jobs", doc)
+        self.assertEqual(seen, ["repos/org/demo/contents/.github/workflows/ci.yml?ref=abc123"])
+
+    def test_all_cwci_modules_have_no_undefined_names(self):
+        import builtins
+        import symtable
+        pkg_dir = Path(harvest.__file__).resolve().parent
+        builtin_names = set(dir(builtins)) | {"__file__", "__name__", "__doc__", "__package__", "__spec__"}
+        undefined = []
+        for py in sorted(pkg_dir.glob("*.py")):
+            st = symtable.symtable(py.read_text(encoding="utf-8"), str(py), "exec")
+            mod_def = {
+                s.get_name() for s in st.get_symbols()
+                if s.is_assigned() or s.is_imported() or s.is_namespace()
+            } | builtin_names
+
+            def walk(tbl, parent_names):
+                local_def = {
+                    s.get_name() for s in tbl.get_symbols()
+                    if s.is_assigned() or s.is_imported() or s.is_parameter() or s.is_namespace()
+                }
+                scope_names = parent_names | local_def
+                for s in tbl.get_symbols():
+                    if s.is_referenced() and not (
+                        s.is_assigned() or s.is_imported() or s.is_parameter() or s.is_namespace()
+                    ):
+                        if s.get_name() not in scope_names:
+                            undefined.append(f"{py.name}:{tbl.get_name()}:{s.get_name()}")
+                for child in tbl.get_children():
+                    walk(child, scope_names)
+
+            walk(st, mod_def)
+        self.assertEqual(undefined, [])
+
 
 if __name__ == "__main__":
     import unittest

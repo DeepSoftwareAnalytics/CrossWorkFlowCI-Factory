@@ -657,13 +657,14 @@ def is_unrunnable_dind_or_gui_log(log_text, job_name="", step_names=()):
     return bool(DIND_OR_HEAVY_GUI_RE.search(combined))
 
 
-def fetch_workflow_yaml_cached(repo, snapshot_sha, wf_path):
+def fetch_workflow_yaml_cached(repo, snapshot_sha, wf_path, fetch=None):
     """Fetch and parse a historical workflow YAML at snapshot_sha using the shared disk cache."""
     if not (repo and snapshot_sha and wf_path):
         return None
+    fetcher = fetch or api
     key = repo + snapshot_sha + wf_path
     try:
-        payload = cached(key, lambda: fetch(f"repos/{repo}/contents/{wf_path}?ref={snapshot_sha}"))
+        payload = cached(key, lambda: fetcher(f"repos/{repo}/contents/{wf_path}?ref={snapshot_sha}"))
     except RuntimeError as exc:
         if "HTTP 404" in str(exc) or "HTTP 410" in str(exc):
             return None
@@ -1208,7 +1209,7 @@ def inspect_pair(repo, w, bad, good, fetch=api, meta=None):
         # Early scan-time unrunnable check (GPU/custom container, non-Linux-only, DinD, live URL, dep auto-upgrade).
         # Runs only on pairs that passed all diff/log/score gates and uses the shared workflow cache.
         try:
-            wf_def = fetch_workflow_yaml_cached(repo, a, w["path"])
+            wf_def = fetch_workflow_yaml_cached(repo, a, w["path"], fetch=fetch)
         except Exception:
             wf_def = None
         if wf_def:
@@ -1324,7 +1325,7 @@ def mine_fix_prs(repo, allowed_workflows, cutoff_date):
             )
 
 
-def window(repo, week):
+def window(repo, week, *, include_push=None):
     out = workflows(repo)
     if not out:
         return 0
