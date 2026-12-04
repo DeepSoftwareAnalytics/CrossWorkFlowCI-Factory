@@ -470,7 +470,10 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
                 repo, out_online, runner_label="ci-runner", use_prebaked_toolchains=True, online_record_mode=True
             )
             txt_online = (out_online / "ci.yml").read_text(encoding="utf-8")
-            self.assertIn("sudo apt-get install -y --no-install-recommends libfoo-dev libbar-dev", txt_online)
+            import yaml as _yaml
+            doc_online = _yaml.safe_load(txt_online)
+            apt_run = doc_online["jobs"]["t"]["steps"][1]["run"]
+            self.assertIn("sudo apt-get install -y --no-install-recommends libfoo-dev libbar-dev", apt_run)
             self.assertIn("skipped cloud/cache action: jlumbroso/free-disk-space@v1.3.1", txt_online)
             self.assertIn("npm_config_engine_strict: 'false'", txt_online)
 
