@@ -25,6 +25,7 @@ from cwci.config import (
     MINING_CONFIG,
     category_discovery_queries,
     compute_priority_score,
+    effective_min_stars,
     match_categories,
 )
 from cwci.core import (
@@ -273,8 +274,9 @@ def prepare(t,explicit):
     wf=t["workflows"][0]["workflow"]
     meta=cached(t["repository"],lambda:github_api("repos/"+t["repository"]))
     slug=meta["full_name"]
-    if meta.get("private") or meta.get("archived") or meta.get("stargazers_count",0)<=100:
-        raise Ineligible("requires an active public repository with over 100 stars")
+    req_stars=effective_min_stars(slug)
+    if meta.get("private") or meta.get("archived") or meta.get("stargazers_count",0)<req_stars:
+        raise Ineligible(f"requires an active public repository with at least {req_stars} stars")
     if t["right"] in explicit:
         return explicit[t["right"]]
     snap=cached(slug+"/snapshot",lambda:github_api("repos/"+slug+"/commits/"+meta["default_branch"])["sha"])
@@ -877,7 +879,11 @@ def expand():
         *category_discovery_queries(_accepted_category_counts()),
         *DISCOVERY_QUERIES,
     ]))
-    stars = [">10000", "2000..10000", "500..1999"]
+    sel_cfg = MINING_CONFIG.get("repo_selection") or {}
+    base_min_stars = int(sel_cfg.get("min_stars", 1000))
+    stars = [">10000", "2000..10000", "1000..1999"]
+    if base_min_stars < 1000:
+        stars.append(f"{base_min_stars}..999")
     topic_slots = len(merged_queries) * 2
     if cursor < topic_slots:
         q_idx = cursor % len(merged_queries)
@@ -902,6 +908,7 @@ def expand():
             and not r.get("disabled")
             and not r.get("fork")
             and not r.get("archived")
+            and int(r.get("stargazers_count", 0) or 0) >= effective_min_stars(full_name)
             and not re.search(r"exploit|pentest|malware|offensive|cve-\d", full_name, re.I)
         ):
             state["repos"].append(full_name)
@@ -941,14 +948,15 @@ def workflows(repo, wanted=None):
     if repo.casefold() in EXCLUDE_REPOS:
         return []
     sel_cfg = MINING_CONFIG.get("repo_selection") or {}
-    min_stars = int(sel_cfg.get("min_stars", 300))
+    min_stars = effective_min_stars(repo)
     min_size_kb = int(sel_cfg.get("min_size_kb", 1500))
     max_wfs = int((MINING_CONFIG.get("mining") or {}).get("max_workflows_per_repo", 10))
     md = cached(repo, lambda: api("repos/" + repo))
+    min_stars = effective_min_stars(md.get("full_name") or repo)
     if (
         md["archived"]
         or md["fork"]
-        or md["stargazers_count"] < min_stars
+        or int(md.get("stargazers_count", 0) or 0) < min_stars
         or int(md.get("size", 2000) or 0) < min_size_kb
     ):
         return []
@@ -1234,7 +1242,19 @@ def inspect_pair(repo, w, bad, good, fetch=api, meta=None):
                 hist[side + "_context"].update(repository={"full_name": (run.get("repository") or {}).get("full_name") or repo},
                     pull_requests=[{"base": {"ref": pr["base"]["ref"]}} for pr in run.get("pull_requests", [])
                                    if pr.get("base", {}).get("ref")])
+        repo_stars_val = 0
+        for _rk in (repo, repo.lower()):
+            _mp = CACHE / (hashlib.sha256(_rk.encode()).hexdigest() + ".json")
+            if _mp.is_file():
+                try:
+                    _md = read(_mp)
+                    if isinstance(_md, dict) and _md.get("stargazers_count") is not None:
+                        repo_stars_val = int(_md.get("stargazers_count") or 0)
+                        break
+                except Exception:
+                    pass
         task = dict(repository=repo, wrong=a, right=b, title=good.get("display_title") or (meta or {}).get("pr_title") or "",
+                    stars=repo_stars_val,
                     changed=changed, raw_changed_files=raw_changed_files,
                     runner_types=sorted(set(runner_types.values())),
                     level="difficulty_review_required", signatures=sig, target_job=job, workflows=[hist],
@@ -1424,9 +1444,9 @@ def fast_repo_scan(repo, *, chunk=None, chunk_days=15, include_fix_prs=False, in
     if repo.casefold() in EXCLUDE_REPOS:
         return 0
     sel_cfg = MINING_CONFIG.get("repo_selection") or {}
-    min_stars = int(sel_cfg.get("min_stars", 300))
     min_size_kb = int(sel_cfg.get("min_size_kb", 1500))
     md = cached(repo, lambda: api("repos/" + repo))
+    min_stars = effective_min_stars((md.get("full_name") if isinstance(md, dict) else None) or repo)
     if (
         not isinstance(md, dict)
         or md.get("archived")

@@ -4,7 +4,7 @@
 
 This repository includes:
 1. **End-to-End Real-CI Collection & Compilation Pipeline** (`cwci/`, `configs/`, `scripts/`, `tests/`): Declarative multi-path GitHub Actions mining (`Path A` PR/feature-branch single & cascading first-fail streaks, `Path B` `fix(ci)/build/docker/workflow` PRs, `Path C` cross-workflow seesaws), extensible 13+ category registry & two-axis quota-aware priority scoring, citation-verified Gemini 4 Neon causal review, multi-workflow offline Docker compilation (with pre-installed Node/curl/git, orphan baseline, Rust/Go build-cache pre-warming, and 10 service backends incl. MinIO & Kafka), 3-layer anti-cheat + static `cwci lint-tasks` hygiene gate, 3-control Harbor admission (`nop=0, oracle=1, developer=1`), and adaptive resource GC.
-2. **9 QA-Verified Real GitHub Actions CI Tasks** ([`harbor_tasks/`](harbor_tasks)): Pure real upstream CI failures (`new_upstream_actions`, zero synthetic/constructed backports) across **9** public repositories, each verified under `network_mode = "no-network"`.
+2. **2 QA-Verified Real GitHub Actions CI Tasks** ([`harbor_tasks/`](harbor_tasks)): Pure real upstream CI failures (`new_upstream_actions`, zero synthetic/constructed backports) across **2** public repositories, each verified under `network_mode = "no-network"`.
 3. **Archived Legacy Collector** ([`old/`](old)): Previous repository snapshot preserved untouched for reference.
 
 ---
@@ -58,7 +58,7 @@ CrossWorkFlowCI-Factory/
 │   └── eval_agent_allowlist.sh      # Live agent evaluation wrapper (allowlist + verifier no-network)
 ├── templates/harbor/                # Jinja2 zero-spoiler Harbor instruction templates
 ├── tests/                           # 7 domain test suites (115 unit tests)
-├── harbor_tasks/                    # 9 QA-verified pure real-CI offline Harbor 1.4 tasks
+├── harbor_tasks/                    # 2 QA-verified pure real-CI offline Harbor 1.4 tasks
 ├── docs/
 │   ├── MINING_CRITERIA.md           # Acquisition rules, hard categories & anti-flake gates
 │   ├── HARBOR_PACKAGING_AND_EVAL.md # Multi-workflow compiler, anti-cheat, egress & 3-control spec
@@ -110,20 +110,13 @@ bash scripts/verify_harbor_tasks.sh <task-slug>
 
 ---
 
-## Benchmark Tasks Overview (9 Real CI Tasks Across 9 Repositories)
+## Benchmark Tasks Overview (2 Real CI Tasks Across 2 Repositories)
 
-- **Real Upstream GitHub Actions CI Failures (`new_upstream_actions`)**: `9` tasks (all synthetic/constructed Tier-2 backport tasks removed; collection continues strictly on real CI episodes)
+- **Real Upstream GitHub Actions CI Failures (`new_upstream_actions`)**: `2` tasks (all synthetic/constructed Tier-2 backport tasks removed; collection continues strictly on real CI episodes)
 
 See [`docs/BENCHMARK_CATALOG.md`](docs/BENCHMARK_CATALOG.md) for the full catalog:
 
 | # | Task Slug | 仓库 & 架构拓扑 | 失败 → 修复范围 | GitHub Actions 失败 Run & Compare | QA (`nop`/`oracle`/`developer`) |
 |---|---|---|---|---|---|
-| 1 | `gravitl-netmaker-091a4a8a-54697ba8-f131da4502-5b72c7f866` | `gravitl/netmaker`<br>Go 1.26.0 + 3 Jobs | **6 files / 109L** | [Fail Run](https://github.com/gravitl/netmaker/actions/runs/37571721634) · [Compare](https://github.com/gravitl/netmaker/compare/091a4a8aeff2...54697ba89a9a) | `0.0` / `1.0` / `1.0` |
-| 2 | `infisical-gateway` | `Infisical/infisical`<br>Linux Offline CI | **4 files / 21L** | [Fail Run](https://github.com/Infisical/infisical/actions/runs/34163729813) · [Compare](https://github.com/Infisical/infisical/compare/b2c403e3264f...1d1bb13e10fa) | `0.0` / `1.0` / `1.0` |
-| 3 | `jnosql-807` | `eclipse-jnosql/jnosql`<br>Linux Offline CI | **1 files / 16L** | [Fail Run](https://github.com/eclipse-jnosql/jnosql/actions/runs/38084743110) · [Compare](https://github.com/eclipse-jnosql/jnosql/compare/61eb6bb2618e...f9bdf9cea2f2) | `0.0` / `1.0` / `1.0` |
-| 4 | `linuxfoundation-insights-76481363-e8a7f055-2c7dc34ac2-c1f42506e0` | `linuxfoundation/insights`<br>Node 24 + **4 Workflows / 4 Jobs** | **9 files / 57L** | [Fail Run](https://github.com/linuxfoundation/insights/actions/runs/46642606734) · [Compare](https://github.com/linuxfoundation/insights/compare/76481363cd2c...e8a7f055518f) | `0.0` / `1.0` / `1.0` |
-| 5 | `openfrontio-openfrontio-2135e26a-4f9d37ff-a80574b822-9946f81a2f` | `openfrontio/OpenFrontIO`<br>Node 24 + 2 Jobs | **7 files / 97L** | [Fail Run](https://github.com/openfrontio/OpenFrontIO/actions/runs/35416209591) · [Compare](https://github.com/openfrontio/OpenFrontIO/compare/2135e26ae6fc...4f9d37ffecbd) | `0.0` / `1.0` / `1.0` |
-| 6 | `opentofu-opentofu-088ccd28-8e309ee7-c7c2cfadf3-9803a00294` | `opentofu/opentofu`<br>Go 1.27.1 | **6 commits / 7 files / 197L** | [Fail Run](https://github.com/opentofu/opentofu/actions/runs/35895999134) · [Compare](https://github.com/opentofu/opentofu/compare/088ccd28d5eb...8e309ee757e6) | `0.0` / `1.0` / `1.0` |
-| 7 | `sei-protocol-sei-chain-0ada2eba-6d8f4ad5-abaa57bda2-ad4d14144b` | `sei-protocol/sei-chain`<br>Go 1.27.4 | **5 files / 59L** | [Fail Run](https://github.com/sei-protocol/sei-chain/actions/runs/44114842784) · [Compare](https://github.com/sei-protocol/sei-chain/compare/0ada2eba9c83...6d8f4ad549f1) | `0.0` / `1.0` / `1.0` |
-| 8 | `tencentcloud-cubesandbox-fa21ae21-ff813eef-8ebbf832e3-63927c8754` | `TencentCloud/CubeSandbox`<br>Node 22 + **2 Workflows / 2 Jobs** | **13 files / 103L** | [Fail Run](https://github.com/TencentCloud/CubeSandbox/actions/runs/43697272425) · [Compare](https://github.com/TencentCloud/CubeSandbox/compare/fa21ae21262f...ff813eef8a4f) | `0.0` / `1.0` / `1.0` |
-| 9 | `tornadoweb-tornado-271542a3-a3e5ef67-30a092ade8-36a52c907e` | `tornadoweb/tornado`<br>Python 3.13 + **2 Workflows / 3 Jobs** | **3 files / 3L** | [Fail Run](https://github.com/tornadoweb/tornado/actions/runs/45422068277) · [Compare](https://github.com/tornadoweb/tornado/compare/271542a3e438...a3e5ef6754a2) | `0.0` / `1.0` / `1.0` |
+| 1 | `opentofu-opentofu-088ccd28-8e309ee7-c7c2cfadf3-9803a00294` | `opentofu/opentofu`<br>Go 1.27.1 | **6 commits / 7 files / 197L** | [Fail Run](https://github.com/opentofu/opentofu/actions/runs/35895999134) · [Compare](https://github.com/opentofu/opentofu/compare/088ccd28d5eb...8e309ee757e6) | `0.0` / `1.0` / `1.0` |
+| 2 | `tencentcloud-cubesandbox-fa21ae21-ff813eef-8ebbf832e3-63927c8754` | `TencentCloud/CubeSandbox`<br>Node 22 + **2 Workflows / 2 Jobs** | **13 files / 103L** | [Fail Run](https://github.com/TencentCloud/CubeSandbox/actions/runs/43697272425) · [Compare](https://github.com/TencentCloud/CubeSandbox/compare/fa21ae21262f...ff813eef8a4f) | `0.0` / `1.0` / `1.0` |

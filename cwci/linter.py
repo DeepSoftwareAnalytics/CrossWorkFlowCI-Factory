@@ -5,8 +5,11 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import tomllib
 from typing import Any
+
+from cwci import core
 
 
 SECRET_OR_LOCAL_RE = re.compile(
@@ -31,6 +34,82 @@ def extract_patch_filenames(patch_text: str) -> list[str]:
             if rhs:
                 files.append(rhs)
     return list(dict.fromkeys(files))
+
+
+def _dockerfile_local_sources(dockerfile_path: Path) -> list[str]:
+    """Return local build-context source paths referenced by ADD/COPY instructions in a Dockerfile."""
+    sources: list[str] = []
+    if not dockerfile_path.is_file():
+        return sources
+    raw_lines = dockerfile_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    joined: list[str] = []
+    buf = ""
+    for ln in raw_lines:
+        stripped = ln.strip()
+        if not stripped or stripped.startswith("#"):
+            if buf:
+                joined.append(buf)
+                buf = ""
+            continue
+        if stripped.endswith("\\"):
+            buf += stripped[:-1] + " "
+        else:
+            joined.append(buf + stripped)
+            buf = ""
+    if buf:
+        joined.append(buf)
+    for stmt in joined:
+        m = re.match(r"^(ADD|COPY)\s+(.+)$", stmt, re.I)
+        if not m:
+            continue
+        rest = m.group(2).strip()
+        if rest.startswith("["):
+            try:
+                toks = json.loads(rest)
+                if isinstance(toks, list) and len(toks) >= 2:
+                    args = [str(t) for t in toks[:-1]]
+                else:
+                    continue
+            except Exception:
+                continue
+            flags = []
+        else:
+            try:
+                parts = shlex.split(rest)
+            except ValueError:
+                parts = rest.split()
+            flags = [p for p in parts if p.startswith("--")]
+            pos = [p for p in parts if not p.startswith("--")]
+            if len(pos) < 2:
+                continue
+            args = pos[:-1]
+        if any(f.startswith("--from=") for f in flags):
+            continue
+        for src in args:
+            if src.startswith(("http://", "https://")):
+                continue
+            sources.append(src)
+    return sources
+
+
+def _lint_behavioral_requirements_block(instr_txt: str) -> list[str]:
+    """Validate any ## Behavioral Requirements block in instruction.md against the Tier-3 zero-spoiler rule."""
+    m = re.search(r"^##\s+Behavioral Requirements\s*\n(.*?)(?=^##\s+|\Z)", instr_txt, re.M | re.S)
+    if not m:
+        return []
+    reqs: list[str] = []
+    idents: list[str] = []
+    for ln in m.group(1).splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        s = re.sub(r"^[-*]\s+", "", s).strip()
+        m_id = re.fullmatch(r"Expected exported identifier:\s*`([^`]+)`", s)
+        if m_id:
+            idents.append(m_id.group(1).strip())
+        else:
+            reqs.append(s)
+    return core.validate_behavioral_requirements(reqs, idents)
 
 
 def lint_task(task_dir: Path) -> tuple[list[str], list[str]]:
@@ -114,6 +193,8 @@ def lint_task(task_dir: Path) -> tuple[list[str], list[str]]:
             errors.append(f"SPOILER: instruction.md mentions pass/right SHA prefix '{pass_sha[:8]}'")
         if "diff --git a/" in instr_txt or "solution/reference.patch" in instr_txt:
             errors.append("SPOILER: instruction.md leaks raw patch diff or solution path")
+        for br_err in _lint_behavioral_requirements_block(instr_txt):
+            errors.append(f"SPOILER: {br_err}")
         if patch_path.is_file():
             changed = extract_patch_filenames(patch_path.read_text(encoding="utf-8", errors="replace"))
             for fn in changed:
@@ -143,12 +224,26 @@ def lint_task(task_dir: Path) -> tuple[list[str], list[str]]:
         if m:
             errors.append(f"Host path or secret leaked in {rel}: {m.group(0)!r}")
 
-    # 5. Anti-cheat guard & execution probe check in tests/test.sh
+    # 5. Anti-cheat guard, historical-tracked.z, and Dockerfile context self-containment checks
+    env_dir = task_dir / "environment"
+    dockerfile = env_dir / "Dockerfile"
+    for src in _dockerfile_local_sources(dockerfile):
+        # Support glob patterns like *.sh or direct file/dir paths
+        if any(ch in src for ch in "*?["):
+            if not list(env_dir.glob(src)):
+                errors.append(f"environment/Dockerfile references missing context glob: {src}")
+        elif not (env_dir / src).exists():
+            errors.append(f"environment/Dockerfile references missing context path: {src}")
+
     test_sh = task_dir / "tests/test.sh"
     if test_sh.is_file():
         t_txt = test_sh.read_text(encoding="utf-8", errors="replace")
         if "reward.txt" not in t_txt:
             errors.append("tests/test.sh does not emit reward.txt")
+        if "historical-tracked.z" in t_txt:
+            ht_path = task_dir / "tests/historical-tracked.z"
+            if not ht_path.is_file() or ht_path.stat().st_size == 0:
+                errors.append("tests/test.sh references historical-tracked.z but tests/historical-tracked.z is missing or empty")
         if "anti-tamper.log" not in t_txt and "protected-zone.tar" not in t_txt:
             warnings.append("tests/test.sh lacks anti-tamper protected-zone or assertion guard")
         if "zero-test execution" not in t_txt:

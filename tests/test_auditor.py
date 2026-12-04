@@ -424,6 +424,79 @@ class SourceScopeTest(unittest.TestCase):
             self.assertIn("stars:15000", reasons)
             self.assertEqual(pending[0]["hard_score"], pending[0]["priority_score"])
 
+    def test_hard_only_star_gates_size_gates_single_file_core_exception_and_rubric(self):
+        import hashlib
+        from unittest.mock import patch
+        from tempfile import TemporaryDirectory
+
+        self.assertIn("no_piggyback_feature", queue.RUBRIC)
+        self.assertIn("neighbors8", queue.RUBRIC)
+        self.assertIn("if node.IsRelayed", queue.RUBRIC)
+
+        with TemporaryDirectory() as tmp, patch.object(queue, "ROOT", Path(tmp)):
+            root = Path(tmp)
+            store = root / "harbor-intake"
+            up = root / "upstream"
+            store.mkdir()
+            up.mkdir()
+            (store / "policy.json").write_text(json.dumps({
+                "existing_pairs": [],
+                "minimum_stars": 1000,
+                "minimum_systems_stars": 500,
+                "minimum_non_test_files": 2,
+                "minimum_non_test_lines": 25,
+                "minimum_developer_effective_lines": 25,
+                "require_path_a_pr": False,
+                "exclude_tier2_backport": True,
+            }))
+
+            def cache_stars(repo, stars):
+                p = up / (hashlib.sha256(repo.encode()).hexdigest() + ".json")
+                p.write_text(json.dumps({"full_name": repo, "stargazers_count": stars}))
+
+            def write_pair(repo, slug, wrong, right, changed):
+                pdir = root / "harvest" / "pairs" / repo.replace("/", "__") / slug
+                pdir.mkdir(parents=True)
+                doc = {
+                    "repository": repo,
+                    "wrong": wrong,
+                    "right": right,
+                    "changed": changed,
+                    "developer_effective_line_ceiling": sum(changed.values()),
+                    "workflows": [{"workflow": ".github/workflows/ci.yml", "right_attempt": 1}],
+                }
+                (pdir / "candidate.json").write_text(json.dumps(doc))
+
+            cache_stars("small/hobby", 420)
+            cache_stars("mid/nonseed", 750)
+            cache_stars("DataDog/dd-trace-py", 655)  # curated seed repo -> >=500 allowed
+            cache_stars("big/engine", 15000)
+
+            # 1) <500 stars -> excluded_low_stars
+            write_pair("small/hobby", "p1", "1" * 40, "a" * 40, {"src/a.go": 20, "src/b.go": 20})
+            # 2) 750 stars non-seed -> excluded_low_stars
+            write_pair("mid/nonseed", "p2", "2" * 40, "b" * 40, {"src/a.go": 20, "src/b.go": 20})
+            # 3) 655 stars curated seed repo + 2 files/30L -> ALLOWED & real stars backfilled
+            write_pair("DataDog/dd-trace-py", "p3", "3" * 40, "c" * 40, {"ddtrace/a.py": 15, "ddtrace/b.py": 15})
+            # 4) 15000 stars, 1 non-test file with 30L (not >=60L core) -> excluded_few_files
+            write_pair("big/engine", "p4", "4" * 40, "d" * 40, {"src/util.go": 30})
+            # 5) 15000 stars, 1 non-test file in planner/ with 70L -> ALLOWED via single-file core exception
+            write_pair("big/engine", "p5", "5" * 40, "e" * 40, {"internal/planner/state.go": 70})
+            # 6) 15000 stars, 2 non-test files with 10L total -> excluded_below_minimum
+            write_pair("big/engine", "p6", "6" * 40, "f" * 40, {"src/a.go": 5, "src/b.go": 5})
+
+            res = queue.collect(publish=False)
+            self.assertEqual(res["excluded_low_stars"], 2)
+            self.assertEqual(res["excluded_few_files"], 1)
+            kept_repos = {(r["repository"], r["stars"], r["wrong"][:4]) for r in res["pending_causal_review"]}
+            self.assertEqual(
+                kept_repos,
+                {
+                    ("DataDog/dd-trace-py", 655, "3333"),
+                    ("big/engine", 15000, "5555"),
+                },
+            )
+
 
 if __name__ == "__main__":
     import unittest

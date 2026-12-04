@@ -1792,11 +1792,61 @@ def populate(path, fetch):
     return task
 
 
-def render_task_instruction(tasks, output):
+BEHAVIORAL_SPOILER_PATH_RE = re.compile(
+    r"(?:(?<!https:)(?<!http:)\b[\w.-]+/[\w./-]+|\b[\w.-]+\.(?:go|ts|tsx|js|jsx|py|rs|java|kt|cpp|cc|c|h|hpp|yml|yaml|json|toml|xml|sql|proto|php|rb)\b|"
+    r"\b[a-zA-Z_][a-zA-Z0-9_]*\([^)]*\)|::|->)"
+)
+BEHAVIORAL_SPOILER_IMPL_RE = re.compile(
+    r"\b(?:modify|edit|change\s+line|add\s+if|insert\s+if|call\s+|use\s+(?:redis|multi|pipeline|mutex|lock|channel|map|hashmap|slice)|"
+    r"step\s+\d+|first[, ]+.*then[, ]+|replace\s+with|refactor\s+to|set\s+required|openapi\.ya?ml)\b",
+    re.I,
+)
+BARE_EXPORTED_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def validate_behavioral_requirements(
+    behavioral_requirements: list[str] | tuple[str, ...] = (),
+    expected_exported_identifiers: list[str] | tuple[str, ...] = (),
+) -> list[str]:
+    """Enforce the Tier-3 '三不写' zero-spoiler iron law on optional Behavioral Requirements."""
+    errors: list[str] = []
+    reqs = [str(r).strip() for r in (behavioral_requirements or ()) if str(r).strip()]
+    idents = [str(i).strip() for i in (expected_exported_identifiers or ()) if str(i).strip()]
+    if len(reqs) > 2:
+        errors.append(f"Behavioral Requirements must contain at most 2 concise black-box sentences (got {len(reqs)})")
+    for req in reqs:
+        m_path = BEHAVIORAL_SPOILER_PATH_RE.search(req)
+        if m_path:
+            errors.append(
+                f"Behavioral Requirements violates zero-spoiler rule (file path, module, or function reference {m_path.group(0)!r})"
+            )
+        m_impl = BEHAVIORAL_SPOILER_IMPL_RE.search(req)
+        if m_impl:
+            errors.append(
+                f"Behavioral Requirements violates zero-spoiler rule (implementation hint or step prescription {m_impl.group(0)!r})"
+            )
+    for ident in idents:
+        if not BARE_EXPORTED_IDENT_RE.fullmatch(ident):
+            errors.append(f"Expected exported identifier must be a bare identifier name, got {ident!r}")
+    return errors
+
+
+def render_task_instruction(
+    tasks,
+    output,
+    *,
+    behavioral_requirements: list[str] | tuple[str, ...] = (),
+    expected_exported_identifiers: list[str] | tuple[str, ...] = (),
+):
     from jinja2 import Environment, StrictUndefined
     identity = {(t["repository"], t["wrong"], t["right"]) for t in tasks}
     if len(identity) != 1:
         raise ValueError("A task must describe one repository and one commit pair")
+    reqs = [str(r).strip() for r in (behavioral_requirements or ()) if str(r).strip()]
+    idents = [str(i).strip() for i in (expected_exported_identifiers or ()) if str(i).strip()]
+    br_errors = validate_behavioral_requirements(reqs, idents)
+    if br_errors:
+        raise ValueError("Invalid Behavioral Requirements: " + "; ".join(br_errors))
     rows = {}
     logs = {}
     for task in tasks:
@@ -1820,7 +1870,11 @@ def render_task_instruction(tasks, output):
         (context / f"{job_id}.log").write_bytes(raw)
     template = Path(__file__).resolve().parents[1] / "templates/harbor/instruction.md.j2"
     engine = Environment(undefined=StrictUndefined, keep_trailing_newline=True)
-    prompt = engine.from_string(template.read_text()).render(repository=tasks[0]["repository"],
-                 jobs=sorted(rows.values(), key=lambda j: (j["workflow_path"], j["id"])))
+    prompt = engine.from_string(template.read_text()).render(
+        repository=tasks[0]["repository"],
+        jobs=sorted(rows.values(), key=lambda j: (j["workflow_path"], j["id"])),
+        behavioral_requirements=reqs,
+        expected_exported_identifiers=idents,
+    )
     (output / "instruction.md").write_text(prompt)
 

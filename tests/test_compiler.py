@@ -1176,6 +1176,8 @@ runs:
         subprocess.run(["bash", "-n"], input=ws, text=True, check=True)
         self.assertIn("COREPACK_HOME=/opt/eco-cache/corepack", ws)
         self.assertIn("YARN_CACHE_FOLDER=/opt/npm-cache/yarn", ws)
+        self.assertIn("YARN_ENABLE_GLOBAL_CACHE=true", ws)
+        self.assertIn("YARN_GLOBAL_FOLDER=/opt/npm-cache/yarn", ws)
         self.assertIn("corepack prepare --activate", ws)
         self.assertIn("pnpm install --frozen-lockfile --ignore-scripts", ws)
         self.assertIn("make frontend-install", ws)
@@ -1186,6 +1188,20 @@ runs:
         self.assertIn("UV_PYTHON_DOWNLOADS=never", renv)
         self.assertIn("UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python", renv)
         self.assertTrue(any("make frontend-install" in c for c in warm_commands(plan[0]["steps"][0])))
+        # Verifier includes dirty runtime artifact cleanup (.db/.sqlite*/.wal/.shm/.pid) and valid bash syntax
+        v_script = verifier([
+            {
+                "job": "unit",
+                "name": "unit",
+                "path": ".github/workflows/ci.yml",
+                "tools": {"node": "22"},
+                "steps": [{"kind": "run", "name": "test", "workdir": ".", "command": "yarn test", "shell": "bash", "explicit_shell": False, "env": {}}],
+            }
+        ], repository="org/demo")
+        subprocess.run(["bash", "-n"], input=v_script, text=True, check=True)
+        self.assertIn("_cwci_clean_runtime_artifacts", v_script)
+        self.assertIn("*.sqlite", v_script)
+        self.assertIn("-name node_modules", v_script)
 
 
 if __name__ == "__main__":

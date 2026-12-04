@@ -833,6 +833,89 @@ class ResourceGcTests(unittest.TestCase):
         # 4) Generic short fragment without anchor -> MUST reject (False)
         self.assertFalse(packager._matches_historical_diagnostic("FAIL\n", [["FAIL"], ["missing line"]]))
 
+    def test_private_symbol_piggyback_behavioral_requirements_and_linter_assets(self):
+        import tempfile
+        from pathlib import Path
+        from cwci import core, linter, packager
+
+        # 1) Private symbol extraction + official_tests.tar quality scan (sei-chain newestAccountState & insights redis.multi)
+        go_patch = (
+            "diff --git a/x/bank/keeper.go b/x/bank/keeper.go\n"
+            "--- a/x/bank/keeper.go\n+++ b/x/bank/keeper.go\n"
+            "@@ -1,2 +1,5 @@\n"
+            "+func newestAccountState(ctx Context) State {\n"
+            "+    return State{}\n"
+            "+}\n"
+            "+func PublicExportedHelper() {}\n"
+        )
+        priv = packager.extract_new_private_symbols(go_patch)
+        self.assertIn("newestAccountState", priv)
+        self.assertNotIn("PublicExportedHelper", priv)
+
+        kept, priv_v, wb_v = packager.scan_official_tests_quality(
+            ["x/bank/keeper_test.go", "api/chat-quota.test.ts", "api/public_test.go"],
+            {
+                "x/bank/keeper_test.go": b"func TestOld(t *testing.T) {}\n",
+                "api/chat-quota.test.ts": b"const r = { incr: vi.fn() };\n",
+                "api/public_test.go": b"",
+            },
+            {
+                "x/bank/keeper_test.go": b"func TestNew(t *testing.T) { newestAccountState(ctx) }\n",
+                "api/chat-quota.test.ts": b"const r = { multi: vi.fn().mockReturnValue({ exec: vi.fn() }) };\n",
+                "api/public_test.go": b"func TestPub(t *testing.T) { PublicExportedHelper() }\n",
+            },
+            priv,
+        )
+        self.assertEqual(kept, ["api/public_test.go"])
+        self.assertIn("x/bank/keeper_test.go", priv_v)
+        self.assertIn("api/chat-quota.test.ts", wb_v)
+
+        # 2) Tier-3 zero-spoiler Behavioral Requirements validation
+        self.assertEqual(
+            core.validate_behavioral_requirements(
+                ["Concurrent quota requests must remain atomic without double-counting."],
+                ["MAX_CHART_ROW_BYTES"],
+            ),
+            [],
+        )
+        bad_br = core.validate_behavioral_requirements(
+            ["Modify src/api/quota.ts to call redis.multi() before returning."],
+            ["bad ident!"],
+        )
+        self.assertTrue(any("zero-spoiler" in e for e in bad_br))
+        self.assertTrue(any("bare identifier" in e for e in bad_br))
+
+        # 3) Linter enforces Dockerfile ADD/COPY asset presence, historical-tracked.z, and Behavioral Requirements zero-spoiler
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp) / "sample"
+            (td / "environment/ci_context/logs").mkdir(parents=True)
+            (td / "solution").mkdir(parents=True)
+            (td / "tests").mkdir(parents=True)
+            (td / "task.toml").write_text('schema_version = "1.4"\n[environment]\nnetwork_mode = "no-network"\n')
+            (td / "environment/ci_context/logs/1.log").write_text("FAIL\n")
+            (td / "environment/Dockerfile").write_text("FROM alpine:3\nADD source.tar /app/\nCOPY ci_context /ci_context\n")
+            (td / "solution/reference.patch").write_text("diff --git a/a.go b/a.go\n")
+            (td / "solution/solve.sh").write_text("#!/bin/bash\n")
+            (td / "solution/solve.sh").chmod(0o755)
+            (td / "tests/test.sh").write_text("#!/bin/bash\n# uses historical-tracked.z\necho 1 >/logs/verifier/reward.txt\n")
+            (td / "tests/test.sh").chmod(0o755)
+            (td / "instruction.md").write_text(
+                "# Repair\n\n## Behavioral Requirements\n- Edit openapi.yml to set required on versions.\n"
+            )
+            errs, _ = linter.lint_task(td)
+            self.assertTrue(any("source.tar" in e for e in errs), errs)
+            self.assertTrue(any("historical-tracked.z" in e for e in errs), errs)
+            self.assertTrue(any("zero-spoiler" in e for e in errs), errs)
+
+            # Once fixed, lint passes cleanly
+            (td / "environment/source.tar").write_bytes(b"tar")
+            (td / "tests/historical-tracked.z").write_bytes(b"a.go\0")
+            (td / "instruction.md").write_text(
+                "# Repair\n\n## Behavioral Requirements\n- All downstream consumers must receive non-optional version arrays.\n- Expected exported identifier: `VERSION_LIST`\n"
+            )
+            errs2, _ = linter.lint_task(td)
+            self.assertEqual(errs2, [])
+
 
 if __name__ == "__main__":
     import unittest

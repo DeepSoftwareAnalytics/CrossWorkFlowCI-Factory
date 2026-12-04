@@ -174,13 +174,13 @@ class Tier1GatesAndPathsTest(unittest.TestCase):
         # Up to 8 commits accepted by default (aligned with ci-bench-test), > 8 rejected
         cmp_7 = {
             "status": "ahead",
-            "files": [{"changes": 20}],
+            "files": [{"changes": 30}],
             "total_commits": 7,
             "commits": [{"sha": str(i), "parents": [{}]} for i in range(7)],
         }
         cmp_9 = {
             "status": "ahead",
-            "files": [{"changes": 20}],
+            "files": [{"changes": 30}],
             "total_commits": 9,
             "commits": [{"sha": str(i), "parents": [{}]} for i in range(9)],
         }

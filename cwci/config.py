@@ -401,5 +401,50 @@ def mirror_settings() -> dict[str, Any]:
 MINING_CONFIG = load_mining_config()
 FILTERS = compile_filters(MINING_CONFIG)
 EXCLUDE_REPOS = {r.casefold() for r in (MINING_CONFIG.get("repo_selection") or {}).get("exclude_repos", [])}
+
+
+def load_system_seed_repos(*, mining_cfg: dict[str, Any] | None = None) -> set[str]:
+    """Return lowercased curated systems/compiler/db kernel seed repos eligible for >=500 stars floor."""
+    repos: set[str] = set()
+    cfg = MINING_CONFIG if mining_cfg is None else mining_cfg
+    sel = cfg.get("repo_selection") or {}
+    for key in ("seed_repos", "flagship_repos"):
+        for r in sel.get(key) or ():
+            if isinstance(r, str) and r.strip():
+                repos.add(r.strip().casefold())
+    sys_cfg_path = REPO_ROOT / "configs" / "mining.systems_60d.json"
+    if sys_cfg_path.is_file():
+        try:
+            scfg = json.loads(sys_cfg_path.read_text(encoding="utf-8"))
+            for r in (scfg.get("repo_selection") or {}).get("seed_repos") or ():
+                if isinstance(r, str) and r.strip():
+                    repos.add(r.strip().casefold())
+        except Exception:
+            pass
+    return repos
+
+
+SYSTEM_SEED_REPOS = load_system_seed_repos(mining_cfg=MINING_CONFIG)
+
+
+def effective_min_stars(
+    repo: str,
+    *,
+    mining_cfg: dict[str, Any] | None = None,
+    min_stars: int | None = None,
+    systems_min_stars: int | None = None,
+    system_seeds: set[str] | None = None,
+) -> int:
+    """Return required minimum GitHub stars for a repo (default >=1000; curated systems/compiler seeds >=500)."""
+    cfg = MINING_CONFIG if mining_cfg is None else mining_cfg
+    sel = cfg.get("repo_selection") or {}
+    base = int(sel.get("min_stars", 1000) if min_stars is None else min_stars)
+    sys_floor = int(sel.get("systems_seed_min_stars", 500) if systems_min_stars is None else systems_min_stars)
+    seeds = SYSTEM_SEED_REPOS if system_seeds is None else system_seeds
+    if str(repo or "").strip().casefold() in seeds:
+        return min(base, sys_floor)
+    return base
+
+
 CATEGORIES_CONFIG = load_categories_config(mining_cfg=MINING_CONFIG)
 COMPILED_CATEGORIES = compile_categories(CATEGORIES_CONFIG)

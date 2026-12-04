@@ -402,6 +402,18 @@ def publish_once(
             "README.md",
         ]
         subprocess.run(["git", "-C", str(repo_dir), "add", "--", *paths_to_add], check=True)
+        # Ensure no Dockerfile ADD/COPY archive (e.g. source.tar) or test archive was silently ignored by .gitignore
+        for slug, _ in newly_added:
+            td = tasks_out / slug
+            required_assets: list[str] = []
+            for src in linter._dockerfile_local_sources(td / "environment" / "Dockerfile"):
+                if not any(ch in src for ch in "*?[") and (td / "environment" / src).is_file():
+                    required_assets.append(f"harbor_tasks/{slug}/environment/{src}")
+            for rel in ("tests/official_tests.tar", "tests/protected-zone.tar", "tests/historical-tracked.z"):
+                if (td / rel).is_file():
+                    required_assets.append(f"harbor_tasks/{slug}/{rel}")
+            if required_assets:
+                subprocess.run(["git", "-C", str(repo_dir), "add", "-f", "--", *required_assets], check=True)
         diff_check = subprocess.run(["git", "-C", str(repo_dir), "diff", "--cached", "--quiet"])
         if diff_check.returncode == 0:
             return []

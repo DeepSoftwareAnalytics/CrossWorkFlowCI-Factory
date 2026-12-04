@@ -21,8 +21,10 @@ from cwci.config import (
     COMPILED_CATEGORIES,
     EXCLUDE_REPOS,
     FILTERS,
+    SYSTEM_SEED_REPOS,
     category_rubric_hints,
     compute_priority_score,
+    effective_min_stars,
     match_categories,
 )
 from cwci.core import (
@@ -866,6 +868,41 @@ def detect_hard_categories(task: dict, *, categories=None) -> list[str]:
     return sorted(set(matched) | set(prior)) if categories is None else matched
 
 
+CORE_ENGINE_PATH_RE = re.compile(
+    r"(?:^|/)(?:compiler|planner|scheduler|optimizer|ir|ast|parser|typecheck|storage|engine|"
+    r"raft|wal|btree|mvcc|consensus|vm|runtime|executor|codegen|resolver|solver|kernel)/",
+    re.I,
+)
+
+
+def lookup_repo_stars(
+    repo: str,
+    *,
+    repo_stars_cache: dict[str, int] | None = None,
+    root: Path | None = None,
+) -> int:
+    """Resolve real GitHub stargazers_count from in-memory map or O(1) upstream metadata cache."""
+    if not repo:
+        return 0
+    rcf = str(repo).strip().casefold()
+    if repo_stars_cache is not None and rcf in repo_stars_cache and repo_stars_cache[rcf] > 0:
+        return int(repo_stars_cache[rcf])
+    up_dir = (root or ROOT) / "upstream"
+    for key in (str(repo).strip(), rcf):
+        md_path = up_dir / (hashlib.sha256(key.encode()).hexdigest() + ".json")
+        if md_path.is_file():
+            try:
+                md = json.loads(md_path.read_bytes())
+                if isinstance(md, dict) and md.get("stargazers_count") is not None:
+                    val = int(md.get("stargazers_count") or 0)
+                    if repo_stars_cache is not None and val > 0:
+                        repo_stars_cache[rcf] = val
+                    return val
+            except Exception:
+                pass
+    return int((repo_stars_cache or {}).get(rcf, 0) or 0)
+
+
 def collect(*, publish=True):
     pass
     store = ROOT / "harbor-intake"
@@ -876,8 +913,11 @@ def collect(*, publish=True):
     min_non_test_files = int(policy.get("minimum_non_test_files", 1) if "minimum_non_test_files" in policy else 1)
     min_non_test_lines = int(policy.get("minimum_non_test_lines", 0) or 0)
     min_eff_lines = int(policy.get("minimum_developer_effective_lines", 0) or 0)
+    min_stars = int(policy.get("minimum_stars", 0) or 0)
+    min_systems_stars = int(policy.get("minimum_systems_stars", 500) or 500)
     min_priority_score = float(policy.get("minimum_priority_score", 0) or 0)
     max_per_repo = int(policy.get("max_accepted_per_repo", 0) or 0)
+    policy_exclude_repos = EXCLUDE_REPOS | {str(r).casefold() for r in (policy.get("exclude_repos") or ())}
     repo_stars: dict[str, int] = {}
     disc_path = ROOT / "harvest" / "readonly-scan" / "discovered.json"
     if disc_path.is_file():
@@ -912,6 +952,7 @@ def collect(*, publish=True):
     excluded_tier2 = 0
     excluded_few_files = 0
     excluded_test_only = 0
+    excluded_low_stars = 0
     excluded_repo_cap = 0
     excluded_category_filter = 0
     excluded_low_score = 0
@@ -926,9 +967,30 @@ def collect(*, publish=True):
         changed_map = task.get("changed") or {}
         substantive_files = substantive_changed_files(task)
         has_file_metadata = ("changed" in task) or ("raw_changed_files" in task) or bool(task.get("patch"))
+        resolved_stars = max(
+            int(task.get("stars", 0) or 0),
+            lookup_repo_stars(task["repository"], repo_stars_cache=repo_stars, root=ROOT),
+        )
+        nt_files = non_test_changed_files(task)
+        nt_lines = sum(int(v) for p, v in changed_map.items() if p in nt_files) if changed_map else None
+        single_file_core_ok = bool(
+            len(nt_files) == 1
+            and nt_lines is not None
+            and nt_lines >= 60
+            and (repo_cf in SYSTEM_SEED_REPOS or any(CORE_ENGINE_PATH_RE.search(p) for p in nt_files))
+        )
         if repair_id not in accepted_keys:
-            if repo_cf in EXCLUDE_REPOS:
+            if repo_cf in policy_exclude_repos:
                 continue
+            if min_stars > 0:
+                req_stars = effective_min_stars(
+                    task["repository"],
+                    min_stars=min_stars,
+                    systems_min_stars=min_systems_stars,
+                )
+                if resolved_stars < min(500, req_stars) or resolved_stars < req_stars:
+                    excluded_low_stars += 1
+                    continue
             if max_per_repo > 0 and accepted_by_repo.get(repo_cf, 0) >= max_per_repo:
                 excluded_repo_cap += 1
                 continue
@@ -941,14 +1003,15 @@ def collect(*, publish=True):
             if min_files > 0 and (min_files >= 2 or has_file_metadata) and len(substantive_files) < min_files:
                 excluded_few_files += 1
                 continue
-            if min_non_test_files > 0 and has_file_metadata and len(non_test_changed_files(task)) < min_non_test_files:
-                excluded_test_only += 1
-                continue
-            if min_non_test_lines > 0 and changed_map:
-                nt_files = non_test_changed_files(task)
-                nt_lines = sum(int(v) for p, v in changed_map.items() if p in nt_files)
-                has_multi_complex = bool(task.get("has_service_sidecar") or len(task.get("workflows") or ()) >= 2)
-                if nt_lines < min_non_test_lines and not has_multi_complex:
+            if min_non_test_files > 0 and has_file_metadata:
+                if len(nt_files) == 0:
+                    excluded_test_only += 1
+                    continue
+                if len(nt_files) < min_non_test_files and not single_file_core_ok:
+                    excluded_few_files += 1
+                    continue
+            if min_non_test_lines > 0 and changed_map and nt_lines is not None:
+                if nt_lines < min_non_test_lines:
                     excluded[key] = nt_lines
                     continue
         ceiling = task.get("developer_effective_line_ceiling")
@@ -999,7 +1062,11 @@ def collect(*, publish=True):
         item["partial_matrix_failure"] = bool(item.get("partial_matrix_failure", False) or task.get("partial_matrix_failure", False))
         item["multi_failed_jobs"] = bool(item.get("multi_failed_jobs", False) or task.get("multi_failed_jobs", False))
         item["has_service_sidecar"] = bool(item.get("has_service_sidecar", False) or task.get("has_service_sidecar", False))
-        item["stars"] = max(int(item.get("stars", 0) or 0), int(task.get("stars") or repo_stars.get(repo_cf, 0) or 0))
+        item["stars"] = max(int(item.get("stars", 0) or 0), resolved_stars)
+        item["non_test_files_count"] = max(int(item.get("non_test_files_count", 0) or 0), len(nt_files))
+        if nt_lines is not None:
+            item["non_test_lines_count"] = max(int(item.get("non_test_lines_count", 0) or 0), int(nt_lines))
+        item["single_file_core"] = bool(item.get("single_file_core", False) or single_file_core_ok)
         item["num_commits"] = max(int(item.get("num_commits", 1) or 1), int(task.get("num_commits", 1) or 1))
         total_chg = int(task.get("total_changes", 0) or sum(changed_map.values()) or (ceiling or 0))
         item["total_changes"] = max(int(item.get("total_changes", 0) or 0), total_chg)
@@ -1093,7 +1160,12 @@ def collect(*, publish=True):
     }
     for row in rows:
         key = pair_key(row)
-        queue = difficulty_route(reviews.get(key))
+        rev = reviews.get(key)
+        queue = difficulty_route(rev)
+        if queue == "build_ready" and row.get("single_file_core") and int(row.get("non_test_files_count", 2) or 0) == 1:
+            chain_len = len(set((rev or {}).get("dependency_chain") or ()))
+            if chain_len < 3:
+                queue = "excluded_simple"
         if queue == "pending_causal_review":
             sem_file = store / "review-packets" / row["repository"].replace("/", "__") / f"{row['wrong']}..{row['right']}" / "semantic.json"
             if sem_file.is_file():
@@ -1120,7 +1192,7 @@ def collect(*, publish=True):
     }
     result = dict(updated=time.time(), new_pairs=len(rows), excluded_non_path_a=excluded_non_path_a,
                   excluded_tier2=excluded_tier2, excluded_few_files=excluded_few_files,
-                  excluded_test_only=excluded_test_only,
+                  excluded_test_only=excluded_test_only, excluded_low_stars=excluded_low_stars,
                   excluded_repo_cap=excluded_repo_cap, excluded_category_filter=excluded_category_filter,
                   excluded_low_score=excluded_low_score,
                   category_summary=category_summary,
@@ -1572,17 +1644,25 @@ SCHEMA = object_schema(dict(
     incidental_changes=STRING, missing_queries=ARRAY))
 RUBRIC = """Assess the difficulty of the repair needed for the archived failure. Isolate the necessary
 changes from refactors, formatting, generated output and unrelated features. Explain incidental_changes.
-Hard requires a genuine non-trivial engineering repair of production, library, runtime, protocol, concurrency,
-memory-layout, type/compiler/planner, or build/configuration logic AND a verified causal chain with at least
-two different named states, functions, components, invariants, or contracts (producer -> consumer) connecting
-the root-cause change to the failing check or invariant.
-Do NOT reject a substantive engineering bug as simple merely because the stack trace or CI log names the
-failing test, module, or symbol. A bug IS hard when solving it requires understanding non-obvious domain logic,
-data/protocol/serialization semantics, async/concurrency lifecycle, memory layout or ABI invariants, state
-transitions, cross-module/config contracts, or preserving existing regression invariants (regression_constraint).
-Reserve simple for genuinely mechanical or trivial fixes: 1-line typos/i18n keys, pure test-only expectation
-updates with no substantive production fix, lint/formatting/import tweaks, trivial constant/version bumps, or
-obvious single-line missing null/syntax guards directly dictated by a compiler error message.
+Hard requires a genuine non-trivial engineering repair where the observable CI failure appears in downstream
+consumers, integration/E2E tests, or architectural boundary checks, while the true root cause spans at least
+two subsystems or contract layers (e.g. cross-language IDL/OpenAPI/Protobuf codegen contracts, multi-module
+go.mod/workspace dependency graphs, planner/compiler IR state machines, multi-container real DB/cache protocol
+recovery, or concurrency/race lifecycle) AND a verified causal chain with at least two different named states,
+functions, components, invariants, or contracts (producer -> consumer) connecting the root-cause change to
+the failing check or invariant.
+Return simple (DO NOT mark hard) whenever ANY of the following high-signal local patterns apply:
+1. A TS/Go/Rust/Java compiler or typechecker error directly names a missing interface method/field and the fix
+   is a mechanical forwarding wrapper delegating to an existing underlying method (e.g. `return this._map.neighbors8(...)`).
+2. A stack trace directly points to a nil/null dereference line and a local 1-10 line null/flag guard
+   (e.g. `if x != nil` or `if node.IsRelayed`) eliminates the crash.
+3. Pure type narrowing, exhaustive enum branch additions, lint/formatting refactors (e.g. `no-nested-ternary`),
+   1-line typos/i18n keys, pure test-only expectation updates, or trivial constant/version bumps.
+CRITICAL `no_piggyback_feature` RULE: If the repair commit or newly added/modified tests bundle unrelated new
+features, new CLI/API capabilities, or gratuitous internal refactors unrelated to closing the archived
+historical_error (for example: forcing a passing `redis.incr()` call to be rewritten into a `redis.multi()`
+pipeline, or tacking new routing/ACL features onto a 3-line nil guard), return decision="outside_scope" and
+document the piggybacked feature in incidental_changes.
 For EACH adjacent edge specify its producer, consumer, the value/condition transmitted and how it
 causes the next observable behavior. Cite an exact substantive source line at its path and side,
 from an authenticated snippet or a diff hunk on that side. Cite distinct lines for distinct edges.

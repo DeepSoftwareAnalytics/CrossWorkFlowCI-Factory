@@ -80,6 +80,132 @@ def _plan_executes_tests(plan: list[dict]) -> bool:
     return False
 
 
+PRIVATE_GO_DEF_RE = re.compile(
+    r"^\+\s*(?:func\s+(?:\([^)]*\)\s*)?([a-z][A-Za-z0-9_]{3,})\s*\(|(?:type|var|const)\s+([a-z][A-Za-z0-9_]{3,})\b)"
+)
+PRIVATE_PY_DEF_RE = re.compile(r"^\+\s*(?:async\s+)?(?:def|class)\s+(_[a-zA-Z][a-zA-Z0-9_]{2,})\b")
+PRIVATE_RUST_DEF_RE = re.compile(r"^\+\s*(?:async\s+)?fn\s+([a-z][a-z0-9_]{3,})\s*[<(]")
+PRIVATE_TS_DEF_RE = re.compile(r"^\+\s*(?:private\s+(?:async\s+)?|async\s+)?function\s+([a-zA-Z_][A-Za-z0-9_]{3,})\s*\(")
+PRIVATE_JAVA_DEF_RE = re.compile(r"^\+\s*private\s+(?:static\s+)?[\w<>\[\], ?]+\s+([a-z][A-Za-z0-9_]{3,})\s*\(")
+WHITEBOX_INTERNAL_MOCK_RE = re.compile(
+    r"(?:multi\s*:\s*(?:vi|jest)\.fn|\.mockReturnValue\([^)]*\bmulti\b|"
+    r"expect\([^)]*\.multi\)\.toHaveBeenCalled|expect\([^)]*\.exec\)\.toHaveBeenCalled)",
+    re.I,
+)
+PRIVATE_SYMBOL_STOPWORDS = {
+    "main", "init", "test", "setup", "teardown", "helper", "error", "string",
+    "close", "start", "stop", "reset", "parse", "format", "encode", "decode",
+}
+
+
+def extract_new_private_symbols(patch_text: str) -> set[str]:
+    """Extract newly added unexported/private function or type names from production hunks in a unified diff."""
+    added: set[str] = set()
+    removed_blob_parts: list[str] = []
+    cur_file = ""
+    in_test = False
+    for ln in (patch_text or "").splitlines():
+        if ln.startswith("diff --git "):
+            cur_file = ln.partition(" b/")[2].strip()
+            in_test = bool(TESTFILE.search(cur_file))
+            continue
+        if in_test or not cur_file:
+            continue
+        if ln.startswith("-") and not ln.startswith("---"):
+            removed_blob_parts.append(ln[1:])
+            continue
+        if not ln.startswith("+") or ln.startswith("+++"):
+            continue
+        ext = Path(cur_file).suffix.lower()
+        sym = None
+        if ext == ".go":
+            m = PRIVATE_GO_DEF_RE.match(ln)
+            if m:
+                sym = m.group(1) or m.group(2)
+        elif ext == ".py":
+            m = PRIVATE_PY_DEF_RE.match(ln)
+            if m and not m.group(1).startswith("__"):
+                sym = m.group(1)
+        elif ext == ".rs":
+            if not re.match(r"^\+\s*pub\b", ln):
+                m = PRIVATE_RUST_DEF_RE.match(ln)
+                if m:
+                    sym = m.group(1)
+        elif ext in (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"):
+            if not re.match(r"^\+\s*export\b", ln):
+                m = PRIVATE_TS_DEF_RE.match(ln)
+                if m:
+                    sym = m.group(1)
+        elif ext == ".java":
+            m = PRIVATE_JAVA_DEF_RE.match(ln)
+            if m:
+                sym = m.group(1)
+        if sym and sym.lower() not in PRIVATE_SYMBOL_STOPWORDS:
+            added.add(sym)
+    removed_blob = "\n".join(removed_blob_parts)
+    return {s for s in added if not re.search(rf"\b{re.escape(s)}\b", removed_blob)}
+
+
+def scan_official_tests_quality(
+    official_test_paths: list[str],
+    wrong_blobs: dict[str, bytes],
+    right_blobs: dict[str, bytes],
+    new_private_symbols: set[str],
+) -> tuple[list[str], dict[str, list[str]], dict[str, list[str]]]:
+    """Filter out official_tests.tar entries binding newly added unexported/private symbols or white-box mocks."""
+    kept: list[str] = []
+    private_violations: dict[str, list[str]] = {}
+    whitebox_violations: dict[str, list[str]] = {}
+    for p in official_test_paths:
+        r_txt = right_blobs.get(p, b"").decode("utf-8", errors="replace")
+        w_txt = wrong_blobs.get(p, b"").decode("utf-8", errors="replace")
+        w_lines = set(w_txt.splitlines())
+        added_lines = [ln for ln in r_txt.splitlines() if ln not in w_lines]
+        added_blob = "\n".join(added_lines)
+
+        priv_hits = sorted(
+            sym for sym in new_private_symbols
+            if re.search(rf"\b{re.escape(sym)}\b", added_blob)
+            and not re.search(rf"\b{re.escape(sym)}\b", w_txt)
+        )
+        wb_hits = sorted({
+            m.group(0) for m in WHITEBOX_INTERNAL_MOCK_RE.finditer(added_blob)
+            if m.group(0) not in w_txt
+        })
+        if priv_hits:
+            private_violations[p] = priv_hits
+        if wb_hits:
+            whitebox_violations[p] = wb_hits
+        if not priv_hits and not wb_hits:
+            kept.append(p)
+    return kept, private_violations, whitebox_violations
+
+
+def check_no_piggyback_feature(
+    patch_text: str,
+    failures: dict,
+    guard_meta: dict,
+    review: dict | None = None,
+) -> str | None:
+    """Return a rejection reason if the candidate violates Tier-1 no_piggyback_feature or Tier-2 private-symbol rules."""
+    wb = guard_meta.get("whitebox_mock_violations") or {}
+    if wb:
+        preview = ", ".join(f"{p} ({', '.join(v[:2])})" for p, v in sorted(wb.items())[:3])
+        return f"no_piggyback_feature: official_tests.tar introduces white-box internal mock assertions: {preview}"
+    priv = guard_meta.get("private_symbol_violations") or {}
+    if priv:
+        preview = ", ".join(f"{p} -> {', '.join(v[:3])}" for p, v in sorted(priv.items())[:3])
+        return f"official_tests.tar binds newly added unexported/private symbol(s): {preview}"
+    if isinstance(review, dict):
+        if review.get("decision") == "outside_scope":
+            return f"no_piggyback_feature: causal review marked outside_scope ({str(review.get('reason') or '')[:120]})"
+        inc = str(review.get("incidental_changes") or "")
+        if re.search(r"\b(?:piggyback|unrelated\s+(?:new\s+)?feature|unrelated\s+refactor)\b", inc, re.I):
+            if int(guard_meta.get("official_tests_overlay_files", 0)) > 0:
+                return f"no_piggyback_feature: review flags unrelated piggybacked feature alongside official_tests.tar ({inc[:120]})"
+    return None
+
+
 def verify_pre_packaging(
     row: dict,
     receipt: dict,
@@ -102,6 +228,7 @@ def verify_pre_packaging(
         raise ValueError(f"Stage-2 checklist failed ({key}): missing bound historical diagnostic fragments")
 
     review_summary = {"verified": True}
+    rev = None
     if reviews_path is not None and reviews_path.is_file():
         reviews = json.loads(reviews_path.read_bytes())
         rev = reviews.get(key)
@@ -133,6 +260,9 @@ def verify_pre_packaging(
         raise ValueError(
             f"Stage-2 checklist failed ({key}): official_tests.tar present but workflow-plan executes no test suite (compile-only bypass risk)"
         )
+    piggyback_err = check_no_piggyback_feature(patch_text, failures, guard_meta, review=rev)
+    if piggyback_err:
+        raise ValueError(f"Stage-2 checklist failed ({key}): {piggyback_err}")
 
     return dict(
         pair=key,
@@ -591,7 +721,7 @@ def _batch_read_blobs(git_dir, oids):
     return blobs
 
 
-def build_anti_tamper_guard(git_dir, wrong_sha, right_sha, tests_dir, base_script, *, return_meta=False):
+def build_anti_tamper_guard(git_dir, wrong_sha, right_sha, tests_dir, base_script, *, return_meta=False, patch_bytes=None):
     """Build protected-zone rollback archive + anti-reward-hacking probe and inject into test.sh."""
     wrong_tree = _tree_blobs(git_dir, wrong_sha)
     right_tree = _tree_blobs(git_dir, right_sha)
@@ -605,7 +735,7 @@ def build_anti_tamper_guard(git_dir, wrong_sha, right_sha, tests_dir, base_scrip
         and (TESTFILE.search(p) or PROTECTED_ZONE_CONFIG_RE.search(p))
     )
     # 1b. Official pass_sha test overlay (new or modified test files in right_sha for Phase-2 re-verification)
-    official_test_paths = sorted(
+    raw_official_test_paths = sorted(
         p for p, (mode_r, oid_r, sz_r) in right_tree.items()
         if sz_r <= 2 * 1024 * 1024
         and TESTFILE.search(p)
@@ -637,8 +767,34 @@ def build_anti_tamper_guard(git_dir, wrong_sha, right_sha, tests_dir, base_scrip
         if p in tree and 0 < tree[p][2] <= 524288
     ]
     needed_oids.extend(right_tree[p][1] for p in rollback_paths if right_tree[p][2] > 0)
-    needed_oids.extend(right_tree[p][1] for p in official_test_paths if right_tree[p][2] > 0)
+    needed_oids.extend(right_tree[p][1] for p in raw_official_test_paths if right_tree[p][2] > 0)
+    needed_oids.extend(wrong_tree[p][1] for p in raw_official_test_paths if p in wrong_tree and wrong_tree[p][2] > 0)
     blobs = _batch_read_blobs(git_dir, needed_oids)
+
+    # Tier-2 static scan on official_tests.tar: reject tests binding newly added unexported/private symbols or white-box mocks
+    if patch_bytes is not None:
+        diff_text = patch_bytes.decode("utf-8", errors="replace")
+    else:
+        diff_proc = subprocess.run(
+            ["git", "-C", str(git_dir), "diff", wrong_sha, right_sha],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            check=False,
+        )
+        diff_text = diff_proc.stdout if diff_proc.returncode == 0 else ""
+    new_private_syms = extract_new_private_symbols(diff_text)
+    official_right_blobs = {
+        p: (blobs[right_tree[p][1]] if right_tree[p][2] > 0 else b"")
+        for p in raw_official_test_paths
+    }
+    official_wrong_blobs = {
+        p: (blobs[wrong_tree[p][1]] if p in wrong_tree and wrong_tree[p][2] > 0 else b"")
+        for p in raw_official_test_paths
+    }
+    official_test_paths, private_symbol_violations, whitebox_mock_violations = scan_official_tests_quality(
+        raw_official_test_paths, official_wrong_blobs, official_right_blobs, new_private_syms
+    )
 
     if rollback_paths:
         gate_sha_lines = []
@@ -813,6 +969,8 @@ fi
         protected_zone_rollback_files=len(rollback_paths),
         official_tests_overlay_files=len(official_test_paths),
         official_tests_deleted_files=len(official_deleted_tests),
+        private_symbol_violations=private_symbol_violations,
+        whitebox_mock_violations=whitebox_mock_violations,
         absent_runner_configs_guarded=len(absent_configs),
         protected_tests_count=len(protected_tests),
         guard_files_count=len(guard_files),
@@ -888,6 +1046,9 @@ def publish_task(row, build, receipt, campaign):
             "RUN chmod 755 /usr/local/bin/nproc && chmod 644 /opt/harbor-cgroup-cpus.cjs\n"
             "COPY ci_context /ci_context\n"
             "RUN chmod -R a-w /ci_context\n"
+            "RUN find /app \\( -name node_modules -o -name target -o -name .venv -o -name venv -o -name .nuxt -o -name .next -o -name vendor -o -name .git \\) -prune "
+            "-o -type f \\( -name '*.db' -o -name '*.db-wal' -o -name '*.db-shm' -o -name '*.db-journal' -o -name '*.sqlite*' -o -name '*.wal' -o -name '*.shm' -o -name '*.pid' \\) -print 2>/dev/null "
+            "| sed 's|^/app/||' | sort > /opt/.cwci-initial-artifacts.txt || true\n"
         )
         cpus = 8 if len(plan) >= 3 else 4
         mem_mb = 24576 if len(plan) >= 3 else 16384
@@ -907,13 +1068,18 @@ network_mode = "no-network"
 ''')
         (staging/"solution/solve.sh").write_text('#!/bin/bash\nset -eu\npatch=$(realpath "$(dirname "$0")/reference.patch")\ncd /app\ngit apply --check "$patch"\ngit apply "$patch"\n')
         shutil.copyfile(build/"developer.patch", staging/"solution/reference.patch")
-        if needs_git_snapshot(plan):
-            write_tracked_paths(build, row["wrong"], staging)
+        patch_bytes = (build/"developer.patch").read_bytes()
         failures=job_expectations(plan,candidates)
         save(staging/"workflow-plan.json",plan)
         guarded_script, guard_meta = build_anti_tamper_guard(
-            build/"source.git", row["wrong"], row["right"], staging/"tests", script, return_meta=True
+            build/"source.git", row["wrong"], row["right"], staging/"tests", script,
+            return_meta=True, patch_bytes=patch_bytes,
         )
+        if needs_git_snapshot(plan) or b"historical-tracked.z" in script or b"historical-tracked.z" in guarded_script:
+            write_tracked_paths(build, row["wrong"], staging)
+            ht_path = staging / "tests/historical-tracked.z"
+            if not ht_path.is_file() or ht_path.stat().st_size == 0:
+                raise ValueError(f"Failed to materialize non-empty historical-tracked.z for {slug}")
         pass
         reviews_file = campaign.parent / "difficulty-reviews.json"
         stage2_doc = verify_pre_packaging(
@@ -921,7 +1087,7 @@ network_mode = "no-network"
             receipt,
             plan,
             failures,
-            (build/"developer.patch").read_bytes(),
+            patch_bytes,
             guard_meta,
             reviews_file if reviews_file.is_file() else None,
         )
