@@ -886,6 +886,13 @@ def expand():
     if base_min_stars < 1000:
         stars.append(f"{base_min_stars}..999")
     topic_slots = len(merged_queries) * 2
+    max_lang_slots = len(LANGUAGES) * len(stars) * 10
+    if cursor >= topic_slots + max_lang_slots:
+        # Wrap cleanly into a new discovery epoch so new category queries & freshly active
+        # high-star repos continue to be discovered instead of stalling permanently.
+        cursor = 0
+        state["cursor"] = 0
+        state["epoch"] = int(state.get("epoch", 0) or 0) + 1
     if cursor < topic_slots:
         q_idx = cursor % len(merged_queries)
         page = 1 + cursor // len(merged_queries)
@@ -893,8 +900,6 @@ def expand():
         ep = "search/repositories?" + urlencode(dict(q=query, sort="stars", order="desc", per_page=30, page=page))
     else:
         lang_cursor = cursor - topic_slots
-        if lang_cursor >= len(LANGUAGES) * len(stars) * 10:
-            return False
         lang = LANGUAGES[lang_cursor % len(LANGUAGES)]
         bucket = stars[(lang_cursor // len(LANGUAGES)) % len(stars)]
         page = 1 + lang_cursor // (len(LANGUAGES) * len(stars))
@@ -2367,11 +2372,13 @@ def schedule(progress, now, polling):
 
     # Priority 3: Fast 15-day repo-level excavation across search-discovered active repositories
     # (runs-first lazy scan, ranked by high-compilability language + stars from local metadata cache).
-    discovered_limit = max(0, int(os.environ.get("HARDCI_DISCOVERED_LIMIT", "3000")))
+    # Rank ALL discovered repos BEFORE applying limit so newly discovered repos past index 3000
+    # are never permanently starved behind already-scanned repos.
+    discovered_limit = max(0, int(os.environ.get("HARDCI_DISCOVERED_LIMIT", "25000")))
     if discovered_limit and len(prioritized_jobs) < WORKERS * 6:
         raw_discovered = [r for r in read(HARVEST_STORE / "repositories.json", {}).get("repos", [])
-                          if isinstance(r, str) and r.casefold() not in seed_set][:discovered_limit]
-        discovered = _rank_discovered_repos(raw_discovered)
+                          if isinstance(r, str) and r.casefold() not in seed_set]
+        discovered = _rank_discovered_repos(raw_discovered)[:discovered_limit]
         _enqueue_fast15(discovered, chunks=range(6))
 
     # Priority 4: Fallback deep per-workflow weekly sweeps across curated seeds only when fast15 queue is empty.

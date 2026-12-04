@@ -387,6 +387,23 @@ jobs:
             walk(st, mod_def)
         self.assertEqual(undefined, [])
 
+    def test_expand_wraps_into_next_epoch_instead_of_stalling(self):
+        with tempfile.TemporaryDirectory() as td:
+            hstore = Path(td)
+            (hstore / "repositories.json").write_text(json.dumps({"repos": ["a/b"], "cursor": 99999}))
+            fake_found = {"items": [{"full_name": "fresh/repo", "stargazers_count": 5000, "fork": False, "archived": False, "disabled": False}]}
+            with (
+                patch.object(harvest, "HARVEST_STORE", hstore),
+                patch.object(harvest, "api", return_value=fake_found),
+                patch.object(harvest, "_accepted_category_counts", return_value={}),
+            ):
+                ok = harvest.expand()
+            self.assertTrue(ok)
+            st = json.loads((hstore / "repositories.json").read_text())
+            self.assertEqual(st["cursor"], 1)
+            self.assertEqual(st["epoch"], 1)
+            self.assertIn("fresh/repo", st["repos"])
+
 
 if __name__ == "__main__":
     import unittest
