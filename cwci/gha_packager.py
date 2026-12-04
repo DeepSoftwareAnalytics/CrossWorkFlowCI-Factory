@@ -830,23 +830,8 @@ def record_once_freeze_image(
                 "UV_PYTHON_INSTALL_DIR": "/opt/eco-cache/uv-python",
             },
         )
-        # Override offline flags in norm_wf back to online for the Record-Once pass
-        for wf_f in sorted(norm_wf.glob("*.y*ml")):
-            wtxt = wf_f.read_text(encoding="utf-8", errors="replace")
-            wtxt = (
-                wtxt.replace("CARGO_NET_OFFLINE: 'true'", "CARGO_NET_OFFLINE: 'false'")
-                    .replace("NPM_CONFIG_OFFLINE: 'true'", "NPM_CONFIG_OFFLINE: 'false'")
-                    .replace("UV_OFFLINE: '1'", "UV_OFFLINE: '0'")
-                    .replace("PIP_NO_INDEX: '1'", "PIP_NO_INDEX: '0'")
-            )
-            wf_f.write_text(wtxt, encoding="utf-8")
-        shutil.copy2(context / "fault.tar", stage_dir / "fault.tar")
-        shutil.copy2(context / "repair.tar", stage_dir / "repair.tar")
-        shutil.copy2(context / "warm-gha.sh", stage_dir / "warm-gha.sh")
-
         proxy_url = os.environ.get("CWCI_GHA_RECORD_PROXY") or os.environ.get("https_proxy") or os.environ.get("http_proxy") or ""
         if "127.0.0.1" in proxy_url or "localhost" in proxy_url:
-            # Inside DinD containers, host 127.0.0.1 is unreachable; auto-resolve DinD's gateway proxy if present.
             for djson in (
                 Path("/mnt/sda/home/jiangty9/CrossWorkflowCIBench/dind/etc/daemon.json"),
                 Path("/etc/docker/daemon.json"),
@@ -860,6 +845,36 @@ def record_once_freeze_image(
                     except Exception:
                         pass
         no_proxy = os.environ.get("no_proxy") or "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,goproxy.cn,mirrors.aliyun.com,registry.npmmirror.com"
+
+        # Override offline flags in norm_wf back to online & inject step-level proxy for Record-Once
+        # (so Runner.Client itself runs with proxy unset to register locally, while every workflow step has internet!)
+        for wf_f in sorted(norm_wf.glob("*.y*ml")):
+            wf_doc = yaml.safe_load(wf_f.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(wf_doc, dict):
+                if True in wf_doc and "on" not in wf_doc:
+                    wf_doc["on"] = wf_doc.pop(True)
+                wenv = dict(wf_doc.get("env") or {})
+                wenv.update({
+                    "CARGO_NET_OFFLINE": "false",
+                    "NPM_CONFIG_OFFLINE": "false",
+                    "UV_OFFLINE": "0",
+                    "PIP_NO_INDEX": "0",
+                    "GOPROXY": ms.get("goproxy") or "https://goproxy.cn,direct",
+                    "GOTOOLCHAIN": "auto",
+                    "NO_PROXY": no_proxy,
+                    "no_proxy": no_proxy,
+                })
+                if proxy_url:
+                    wenv["http_proxy"] = proxy_url
+                    wenv["https_proxy"] = proxy_url
+                    wenv["HTTP_PROXY"] = proxy_url
+                    wenv["HTTPS_PROXY"] = proxy_url
+                wf_doc["env"] = wenv
+                wf_f.write_text(yaml.safe_dump(wf_doc, sort_keys=False), encoding="utf-8")
+        shutil.copy2(context / "fault.tar", stage_dir / "fault.tar")
+        shutil.copy2(context / "repair.tar", stage_dir / "repair.tar")
+        shutil.copy2(context / "warm-gha.sh", stage_dir / "warm-gha.sh")
+
         pass_prefix = str(row["right"])[:12]
 
         # Extract pinned pnpm major/exact version from original workflow YAML (e.g. pnpm/action-setup with version: 10)
@@ -935,10 +950,8 @@ cp -a /_cwci_rt/bin/runner_server /_rec/rs
 ln -sfn /_cwci_rt/bin/node20 /_rec/xdg/runner.server/node20
 
 echo "[cwci-record-once] Starting online Runner.Client pass for {row['repository']}..."
-_MY_IPS=$(hostname -I 2>/dev/null | tr ' ' ',' | sed 's/,$//')
-export NO_PROXY="${{NO_PROXY:-localhost,127.0.0.1}},${{_MY_IPS}}"
-export no_proxy="$NO_PROXY"
-XDG_DATA_HOME=/_rec/xdg timeout {int(timeout_sec)} /_rec/rs/Runner.Client \\
+env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \\
+  XDG_DATA_HOME=/_rec/xdg timeout {int(timeout_sec)} /_rec/rs/Runner.Client \\
   -C /_rec/repo \\
   -W /_cwci_stage/norm_wf \\
   -P ci-runner=-self-hosted \\
