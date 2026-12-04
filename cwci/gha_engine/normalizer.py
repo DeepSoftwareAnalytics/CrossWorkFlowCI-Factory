@@ -250,6 +250,7 @@ def _normalize_steps(
     use_prebaked_toolchains: bool,
     discovered_actions: set[str],
     rule_notes: list[str],
+    online_record_mode: bool = False,
 ) -> list[Any]:
     out_steps = []
     for step in steps:
@@ -266,12 +267,12 @@ def _normalize_steps(
                 skip_continuation = False
                 for ln in rtxt.splitlines():
                     s = ln.strip()
-                    if skip_continuation:
+                    if not online_record_mode and skip_continuation:
                         lines.append(f"# [cwci offline R4] skipped continuation: {s}")
                         skip_continuation = s.endswith("\\")
                         changed = True
                         continue
-                    if re.match(
+                    if not online_record_mode and re.match(
                         r"^(rustup\s+(show active-toolchain \|\||toolchain install|component add|override|update)"
                         r"|cargo \+beta\b"
                         r"|sudo\s+apt-get\s+(update|install)\b|apt-get\s+(update|install)\b"
@@ -314,7 +315,7 @@ def _normalize_steps(
         if use_prebaked_toolchains and (
             base in PREBAKED_SETUP_ACTIONS
             or any(base.startswith(p + "/") for p in PREBAKED_SETUP_ACTIONS)
-            or (base not in LOCAL_MIRRORED_ACTIONS and re.search(r"/(?:setup|install)-", base, re.I))
+            or (base not in LOCAL_MIRRORED_ACTIONS and re.search(r"/(?:actions-)?(?:setup|install)-", base, re.I))
         ):
             rule_notes.append(f"R4: pre-baked toolchain step `{uses}` (using frozen runner image toolchain)")
             out_steps.append({
@@ -353,6 +354,7 @@ def normalize_repo_workflows(
     matrix_pin: dict[str, list[Any]] | None = None,
     normalize_local_actions_in_place: bool = True,
     image_env: dict[str, str] | None = None,
+    online_record_mode: bool = False,
 ) -> dict[str, Any]:
     """Deterministically normalize all CI workflows in repo_dir into out_wf_dir."""
     src_wf_dir = repo_dir / ".github" / "workflows"
@@ -442,6 +444,10 @@ def normalize_repo_workflows(
             wf_env.setdefault("NPM_CONFIG_CACHE", "/root/.npm")
         if "npm_config_store_dir" not in img_env:
             wf_env.setdefault("npm_config_store_dir", "/opt/npm-cache/pnpm-store")
+        if "PNPM_STORE_DIR" not in img_env:
+            wf_env.setdefault("PNPM_STORE_DIR", "/opt/npm-cache/pnpm-store")
+        wf_env.setdefault("npm_config_manage_package_manager_versions", "false")
+        wf_env.setdefault("COREPACK_ENABLE_STRICT", "0")
         wf_env.setdefault("NPM_CONFIG_AUDIT", "false")
         wf_env.setdefault("NPM_CONFIG_FUND", "false")
         wf_env.setdefault("NPM_CONFIG_UPDATE_NOTIFIER", "false")
@@ -548,6 +554,7 @@ def normalize_repo_workflows(
                     use_prebaked_toolchains=use_prebaked_toolchains,
                     discovered_actions=discovered_actions,
                     rule_notes=jrep["notes"],
+                    online_record_mode=online_record_mode,
                 )
                 if service_port_forwards:
                     fw_json = json.dumps(service_port_forwards)
@@ -640,6 +647,7 @@ def normalize_repo_workflows(
                     use_prebaked_toolchains=use_prebaked_toolchains,
                     discovered_actions=discovered_actions,
                     rule_notes=anotes,
+                    online_record_mode=online_record_mode,
                 )
                 act_file.write_text(_yaml_dump(adoc), encoding="utf-8")
                 report.setdefault("local_composite_actions", []).append({

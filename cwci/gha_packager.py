@@ -271,6 +271,16 @@ def detect_repo_ecosystems(
         apt_pkgs.update(("cmake", "ninja-build"))
     if "setup-mold" in wf_blob or re.search(r"\bmold\b", wf_blob):
         apt_pkgs.add("mold")
+    if has_rust:
+        for cc_path in (".cargo/config.toml", ".cargo/config"):
+            if cc_path in fset:
+                cc_txt = _git_show_text(repo_git, sha, cc_path, 8192)
+                if "clang" in cc_txt:
+                    apt_pkgs.add("clang")
+                if "lld" in cc_txt:
+                    apt_pkgs.add("lld")
+                if "mold" in cc_txt:
+                    apt_pkgs.add("mold")
 
     return {
         "tools": tools,
@@ -484,6 +494,8 @@ def generate_gha_dockerfile(
         "ENV PNPM_STORE_DIR=/opt/npm-cache/pnpm-store",
         "ENV npm_config_store_dir=/opt/npm-cache/pnpm-store",
         "ENV npm_config_cache=/opt/npm-cache",
+        "ENV npm_config_manage_package_manager_versions=false",
+        "ENV COREPACK_ENABLE_STRICT=0",
         "ENV UV_CACHE_DIR=/opt/eco-cache/uv",
         "ENV UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python",
         "ENV PIP_FIND_LINKS=/opt/wheels",
@@ -864,6 +876,7 @@ def record_once_freeze_image(
             allowed_workflows=kept_wfs,
             allowed_jobs=jobs_map or None,
             normalize_local_actions_in_place=False,
+            online_record_mode=True,
             image_env={
                 "CARGO_HOME": "/root/.cargo",
                 "GOPROXY": ms.get("goproxy") or "https://goproxy.cn,direct",
@@ -902,6 +915,12 @@ def record_once_freeze_image(
             "PIP_NO_INDEX": "0",
             "GOPROXY": ms.get("goproxy") or "https://goproxy.cn,direct",
             "GOTOOLCHAIN": "auto",
+            "DEBIAN_FRONTEND": "noninteractive",
+            "CI": "true",
+            "PNPM_STORE_DIR": "/opt/npm-cache/pnpm-store",
+            "npm_config_store_dir": "/opt/npm-cache/pnpm-store",
+            "npm_config_manage_package_manager_versions": "false",
+            "COREPACK_ENABLE_STRICT": "0",
             "no_proxy": no_proxy,
         }
         if proxy_url:
@@ -920,16 +939,22 @@ def record_once_freeze_image(
 
         pass_prefix = str(row["right"])[:12]
 
-        # Extract pinned pnpm major/exact version from original workflow YAML (e.g. pnpm/action-setup with version: 10)
+        # Extract pinned pnpm exact/major version from package.json `packageManager` or workflow YAML
         pnpm_ver = "10"
-        orig_wf_dir = dest / "right" / ".github" / "workflows"
-        if orig_wf_dir.is_dir():
-            for wf_f in sorted(orig_wf_dir.glob("*.y*ml")):
-                wtxt = wf_f.read_text(encoding="utf-8", errors="replace")
-                m_pv = re.search(r"pnpm/action-setup[^\n]*\n(?:[ \t]+[^\n]*\n){0,4}?[ \t]+version:\s*['\"]?(\d+(?:\.\d+)*)", wtxt)
-                if m_pv:
-                    pnpm_ver = m_pv.group(1)
-                    break
+        pkg_json = dest / "right" / "package.json"
+        if pkg_json.is_file():
+            m_pm = re.search(r'"packageManager"\s*:\s*"pnpm@(\d+(?:\.\d+)*)', pkg_json.read_text(encoding="utf-8", errors="replace"))
+            if m_pm:
+                pnpm_ver = m_pm.group(1)
+        if pnpm_ver == "10":
+            orig_wf_dir = dest / "right" / ".github" / "workflows"
+            if orig_wf_dir.is_dir():
+                for wf_f in sorted(orig_wf_dir.glob("*.y*ml")):
+                    wtxt = wf_f.read_text(encoding="utf-8", errors="replace")
+                    m_pv = re.search(r"pnpm/action-setup[^\n]*\n(?:[ \t]+[^\n]*\n){0,4}?[ \t]+version:\s*['\"]?(\d+(?:\.\d+)*)", wtxt)
+                    if m_pv:
+                        pnpm_ver = m_pv.group(1)
+                        break
 
         docker_cmd = [
             "docker", "run", "-d",
@@ -941,6 +966,12 @@ def record_once_freeze_image(
             "--memory", os.environ.get("CWCI_GHA_JOB_MEMORY", "12g"),
             "-e", "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1",
             "-e", "RUNNER_ALLOW_RUNASROOT=1",
+            "-e", "DEBIAN_FRONTEND=noninteractive",
+            "-e", "CI=true",
+            "-e", "PNPM_STORE_DIR=/opt/npm-cache/pnpm-store",
+            "-e", "npm_config_store_dir=/opt/npm-cache/pnpm-store",
+            "-e", "npm_config_manage_package_manager_versions=false",
+            "-e", "COREPACK_ENABLE_STRICT=0",
             "-e", "CARGO_NET_OFFLINE=false",
             "-e", "NPM_CONFIG_OFFLINE=false",
             "-e", "UV_OFFLINE=0",
@@ -1088,6 +1119,8 @@ echo "[cwci-record-once] Zero-leak assertions PASSED (orphan baseline commit=1, 
             "--change", "ENV PNPM_STORE_DIR=/opt/npm-cache/pnpm-store",
             "--change", "ENV npm_config_store_dir=/opt/npm-cache/pnpm-store",
             "--change", "ENV npm_config_cache=/opt/npm-cache",
+            "--change", "ENV npm_config_manage_package_manager_versions=false",
+            "--change", "ENV COREPACK_ENABLE_STRICT=0",
             "--change", "ENV http_proxy=",
             "--change", "ENV https_proxy=",
             "--change", "ENV HTTP_PROXY=",

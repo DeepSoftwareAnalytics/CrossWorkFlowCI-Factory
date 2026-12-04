@@ -379,6 +379,32 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         self.assertNotIn("golang:1.24-bookworm", rm)
         self.assertNotIn("docker.1ms.run/only/mirror:v1", rm)
 
+    def test_normalizer_online_record_mode_preserves_apt_and_neutralizes_actions_setup(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            (repo / ".github" / "workflows").mkdir(parents=True)
+            (repo / ".github" / "workflows" / "ci.yml").write_text(
+                "name: CI\non: [push]\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - uses: shogo82148/actions-setup-redis@v1\n"
+                "      - run: |\n          sudo apt-get update -qq\n          sudo apt-get install -y libgtk-3-dev clang\n",
+                encoding="utf-8",
+            )
+            out_online = Path(td) / "out_online"
+            normalize_repo_workflows(
+                repo, out_online, runner_label="ci-runner", use_prebaked_toolchains=True, online_record_mode=True
+            )
+            txt_online = (out_online / "ci.yml").read_text(encoding="utf-8")
+            self.assertIn("sudo apt-get install -y libgtk-3-dev clang", txt_online)
+            self.assertNotIn("actions-setup-redis@v1\n", txt_online)
+            self.assertIn("npm_config_manage_package_manager_versions: 'false'", txt_online)
+
+            out_offline = Path(td) / "out_offline"
+            normalize_repo_workflows(
+                repo, out_offline, runner_label="ci-runner", use_prebaked_toolchains=True, online_record_mode=False
+            )
+            txt_offline = (out_offline / "ci.yml").read_text(encoding="utf-8")
+            self.assertIn("[cwci offline R4] pre-baked toolchain/pkg skipped: sudo apt-get install", txt_offline)
+
 
 if __name__ == "__main__":
     unittest.main()
