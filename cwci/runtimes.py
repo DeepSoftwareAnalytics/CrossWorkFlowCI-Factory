@@ -1163,10 +1163,26 @@ def render_compose_sidecars(plan, pins=None):
                 continue
             ref = pins.get(svc["image"], svc["image"])
             entry = {"image": ref}
-            if svc.get("env"):
-                entry["environment"] = dict(svc["env"])
-            if svc.get("kind") == "minio":
+            svc_env = dict(svc.get("env") or {})
+            kind = svc.get("kind")
+            if kind == "postgres":
+                svc_env.setdefault("POSTGRES_INITDB_ARGS", "--nosync")
+                entry["command"] = [
+                    "postgres",
+                    "-c", "fsync=off",
+                    "-c", "synchronous_commit=off",
+                    "-c", "full_page_writes=off",
+                ]
+            elif kind in ("mysql", "mariadb"):
+                entry["command"] = [
+                    "--innodb-flush-log-at-trx-commit=0",
+                    "--sync-binlog=0",
+                    "--innodb-doublewrite=0",
+                ]
+            elif kind == "minio":
                 entry["command"] = ["server", "/data"]
+            if svc_env:
+                entry["environment"] = svc_env
             health = svc.get("health") or {}
             if health.get("command"):
                 entry["healthcheck"] = {

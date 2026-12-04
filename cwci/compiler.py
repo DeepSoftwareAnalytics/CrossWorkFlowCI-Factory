@@ -2394,7 +2394,7 @@ def warm_script(plan, inputs):
                     commands.append("mkdir -p "+folder+" && GOBIN="+folder+" go install "+shlex.quote(module))
             for directory in directories(inputs, {"go.mod"}):
                 commands.append("(cd -- "+shlex.quote(directory)+" && go mod download all && go mod verify)")
-                commands.append("(cd -- "+shlex.quote(directory)+" && GOCACHE=/opt/go-build-cache go test -run=^$ ./... >/dev/null 2>&1 || true)")
+                commands.append("(cd -- "+shlex.quote(directory)+" && mkdir -p /opt/go-build-cache && timeout 180 env GOCACHE=/opt/go-build-cache go test -run=^$ ./... >/dev/null 2>&1 || true)")
         commands.extend(_runtimes.dependency_commands(job, inputs))
         for tool_spec in job.get("taiki_installs", []):
             crate, _, ver = tool_spec.partition("@")
@@ -2410,9 +2410,18 @@ def warm_script(plan, inputs):
                     f"mkdir -p /opt/eco-cache/bin && cargo install --locked {shlex.quote(crate)}{ver_flag} --root /opt/eco-cache"
                 )
         if "rust" in job["tools"] or "rust" in job.get("ecosystems", {}):
-            for directory in directories(inputs, {"Cargo.lock"}):
-                if (Path(directory)/"Cargo.toml").as_posix() in inputs.get("files", {}):
-                    commands.append("(cd -- "+shlex.quote(directory)+" && CARGO_TARGET_DIR=/opt/cargo-target cargo test --no-run --offline >/dev/null 2>&1 || true)")
+            rust_dirs = [
+                d for d in directories(inputs, {"Cargo.lock"})
+                if (Path(d) / "Cargo.toml").as_posix() in inputs.get("files", {})
+            ]
+            if not rust_dirs and "Cargo.toml" in inputs.get("files", {}):
+                rust_dirs = ["."]
+            for directory in rust_dirs:
+                commands.append(
+                    "(cd -- " + shlex.quote(directory)
+                    + " && (timeout 240 env CARGO_TARGET_DIR=/opt/cargo-target cargo test --workspace --no-run --offline"
+                    + " || timeout 240 env CARGO_TARGET_DIR=/opt/cargo-target cargo test --no-run --offline) >/dev/null 2>&1 || true)"
+                )
         if "php" in job["tools"]:
             for directory in directories(inputs, {"composer.lock"}):
                 commands.append("(cd -- " + shlex.quote(directory) + " && composer install --download-only "
@@ -2685,7 +2694,8 @@ def verifier(plan):
         if any(s.get("go_installs") or s.get("registry_cli") for s in job["steps"]):
             lines += ['export CI_JOB_BIN="$(mktemp -d)"', 'mkdir -p "$CI_JOB_BIN"', 'export PATH="$CI_JOB_BIN:$PATH"']
         lines += [runtime_env(job), *_runtimes.exports(job, offline=True),
-                "export PIP_NO_INDEX=1 PIP_FIND_LINKS=/opt/wheels npm_config_offline=true GOPROXY=off GOSUMDB=off"]
+                "export PIP_NO_INDEX=1 PIP_FIND_LINKS=/opt/wheels npm_config_offline=true "
+                "GOPROXY=file:///opt/go-mod/cache/download GOSUMDB=off"]
         if "php" in job["tools"]:
             lines.extend(["export COMPOSER_DISABLE_NETWORK=1", *_runtimes.job_setup(job)])
         lines.extend(_runtimes.service_startup(job, workspace=True))

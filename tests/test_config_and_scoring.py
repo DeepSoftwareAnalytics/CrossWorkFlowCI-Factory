@@ -318,6 +318,26 @@ class LinterZeroTestProbeAndServicesTests(unittest.TestCase):
         self.assertIn("apache/kafka:", compose_yaml)
         self.assertNotIn("\nnetworks:", compose_yaml)
 
+        db_services = runtimes.service_plan({
+            "pg": {
+                "image": "postgres:16-alpine",
+                "ports": ["5432:5432"],
+                "env": {"POSTGRES_PASSWORD": "pw"},
+                "options": "--health-cmd 'pg_isready' --health-interval 5s --health-timeout 5s --health-retries 5",
+            },
+            "db": {
+                "image": "mariadb:11.4",
+                "ports": ["3306:3306"],
+                "env": {"MARIADB_ROOT_PASSWORD": "pw"},
+                "options": "--health-cmd 'mariadb-admin ping' --health-interval 5s --health-timeout 5s --health-retries 5",
+            },
+        })
+        db_compose = runtimes.render_compose_sidecars([{"services": db_services}])
+        self.assertIn("fsync=off", db_compose)
+        self.assertIn("POSTGRES_INITDB_ARGS: --nosync", db_compose)
+        self.assertIn("--innodb-flush-log-at-trx-commit=0", db_compose)
+        self.assertIn("--innodb-doublewrite=0", db_compose)
+
     def test_compiler_trivial_sibling_job_pruning_and_sibling_wf_ranking(self):
         self.assertTrue(
             compiler.is_trivial_sibling_job(
