@@ -196,6 +196,84 @@ HARMLESS_REPORT_ACTIONS = {
 }
 
 
+def _is_cache_miss_guard(expr, cache_id):
+    """True iff `expr` strictly gates a step on a cold cache miss (`steps.<id>.outputs.cache-hit != 'true'`)."""
+    text = str(expr or "").strip()
+    if text.startswith("${{") and text.endswith("}}"):
+        text = text[3:-2].strip()
+    pat = re.escape(cache_id)
+    return bool(re.fullmatch(
+        rf"steps\.{pat}\.outputs\.cache-hit\s*(?:!=\s*['\"]true['\"]|==\s*['\"]false['\"])",
+        text,
+        re.I,
+    ))
+
+
+def _is_readonly_diagnostic_step(step):
+    """True for pure read-only host diagnostic steps gated on `always()` or `failure()` (e.g. `df -h`, `du -sh`)."""
+    if not isinstance(step, dict) or "uses" in step or "id" in step or "run" not in step or "if" not in step:
+        return False
+    cond = str(step.get("if") or "").strip()
+    if cond.startswith("${{") and cond.endswith("}}"):
+        cond = cond[3:-2].strip()
+    if cond not in ("always()", "failure()"):
+        return False
+    cmd = str(step.get("run") or "").strip()
+    if not cmd:
+        return False
+    # Reject any file writes/redirections other than `/dev/null` and any command substitution.
+    cleaned = re.sub(r"(?:\d?>|&>)\s*/dev/null", "", cmd)
+    if re.search(r"[<>`]|[$]\(", cleaned):
+        return False
+    allowed_bins = {
+        "df", "du", "free", "ls", "echo", "env", "printenv", "uname", "uptime",
+        "ps", "lscpu", "nproc", "true", "cat", "head", "tail", "sort", "grep",
+        "awk", "wc", "pwd", "id", "whoami", "date",
+    }
+    saw_cmd = False
+    for line in cleaned.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        for seg in re.split(r"\s*(?:&&|\|\||[;|])\s*", line):
+            seg = seg.strip().lstrip("(").rstrip(")").strip()
+            if not seg:
+                continue
+            try:
+                toks = shlex.split(seg)
+            except ValueError:
+                return False
+            if not toks:
+                continue
+            idx = 0
+            while idx < len(toks) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", toks[idx]):
+                idx += 1
+            if idx < len(toks) and toks[idx] == "sudo":
+                idx += 1
+            if idx >= len(toks):
+                return False
+            head = toks[idx]
+            if head not in allowed_bins:
+                return False
+            if head == "cat" and any(not a.startswith(("/proc/", "/sys/", "-")) for a in toks[idx + 1:]):
+                return False
+            saw_cmd = True
+    return saw_cmd
+
+
+def _parse_step_timeout(step, values, static_env):
+    """Parse static positive integer `timeout-minutes` on a step (1..360)."""
+    raw = step.get("timeout-minutes")
+    if raw is None or isinstance(raw, bool):
+        return None
+    val = resolve(str(raw), values, static_env).strip()
+    if re.fullmatch(r"\d+", val):
+        mins = int(val)
+        if 1 <= mins <= 360:
+            return mins
+    return None
+
+
 def download_cache(wf, job, index):
     """A cold download cache is possible only when its consumer can populate it."""
     step = job["steps"][index]
@@ -206,7 +284,14 @@ def download_cache(wf, job, index):
         if sid and re.search(r"\bsteps\s*(?:\[|\*|\)|\.\s*(?:" + re.escape(sid) + r"\b|\*))", str(wf), re.I):
             return False
         return set(step) <= {"name", "uses", "id", "with", "if", "continue-on-error"}
-    if (action_name not in {"actions/cache","actions/cache/restore","actions/cache/save"}
+    if action_name == "actions/cache/save":
+        # Write-only cache uploads never produce artifacts consumed by the current job.
+        return (
+            "id" not in step
+            and set(step) <= {"name", "uses", "with", "if", "continue-on-error"}
+            and str(opts.get("fail-on-cache-miss", "false")).lower() != "true"
+        )
+    if (action_name not in {"actions/cache","actions/cache/restore"}
             or set(step) - {"name","uses","id","with","if","continue-on-error"}
             or set(opts) - {"path","key","restore-keys","lookup-only","enableCrossOsArchive","save-always","fail-on-cache-miss"}
             or str(opts.get("fail-on-cache-miss", "false")).lower() == "true"
@@ -214,12 +299,30 @@ def download_cache(wf, job, index):
         return False
     sid = step.get("id")
     if sid:
-        # An indirect/whole-context consumer cannot be proven independent of the cache.
-        if re.search(r"\bsteps\s*(?:\[|\*|\)|\.\s*(?:"+re.escape(sid)+r"\b|\*))",
-                     str(wf),re.I):
-            return False
+        sid_re = re.compile(r"\bsteps\s*(?:\[|\*|\)|\.\s*(?:" + re.escape(sid) + r"\b|\*))", re.I)
+        # Allow `sid` only when every non-`actions/cache/save` reference in the workflow is a
+        # cold-cache-miss step guard (`if: steps.<sid>.outputs.cache-hit != 'true'`) in this job.
+        for jn, jd in (wf.get("jobs") or {}).items():
+            if not isinstance(jd, dict):
+                continue
+            other_meta = {k: v for k, v in jd.items() if k != "steps"}
+            if sid_re.search(str(other_meta)):
+                return False
+            for idx2, s2 in enumerate(jd.get("steps") or []):
+                if not isinstance(s2, dict):
+                    continue
+                if jd is job and idx2 == index:
+                    continue
+                if str(s2.get("uses", "")).partition("@")[0] == "actions/cache/save":
+                    continue
+                s2_no_if = {k: v for k, v in s2.items() if k != "if"}
+                if sid_re.search(str(s2_no_if)):
+                    return False
+                if "if" in s2 and sid_re.search(str(s2["if"])):
+                    if jd is not job or not _is_cache_miss_guard(s2["if"], sid):
+                        return False
     paths = [p.strip().rstrip("/") for p in opts.get("path","").splitlines() if p.strip()]
-    remaining = job["steps"][:index] if step["uses"].startswith("actions/cache/save@") else job["steps"][index+1:]
+    remaining = job["steps"][index+1:]
     def _step_cmd(s):
         if s.get("run"):
             return str(s["run"])
@@ -231,24 +334,34 @@ def download_cache(wf, job, index):
             return f"cargo {w.get('command', '')} {w.get('args', '')}"
         return ""
 
+    def _runs_on_cold_cache(s):
+        if s.get("continue-on-error"):
+            return False
+        if not s.get("if"):
+            return True
+        return bool(sid and _is_cache_miss_guard(s["if"], sid))
+
     def populated(p):
-        if p in DOWNLOAD_CACHE and any(not s.get("if") and not s.get("continue-on-error")
+        if p in DOWNLOAD_CACHE and any(_runs_on_cold_cache(s)
                                        and re.search(DOWNLOAD_CACHE[p], _step_cmd(s)) for s in remaining):
             return True
         if (p in PURE_DEPENDENCY_CACHES
                 or p.startswith(("~/.cargo/", "$HOME/.cargo/", "~/.m2/", "$HOME/.m2/", "~/go/pkg/mod", "~/.gradle/"))
                 or p == "target" or p.endswith("/target")):
-            return any(not s.get("if") and not s.get("continue-on-error") and s.get("run") for s in remaining)
+            return any(_runs_on_cold_cache(s) and s.get("run") for s in remaining)
+        if p == "node_modules" or p.endswith("/node_modules"):
+            return any(_runs_on_cold_cache(s)
+                       and re.search(r"\b(?:npm\s+(?:ci|install)|pnpm\s+install|yarn\s+install|bun\s+install)\b", _step_cmd(s))
+                       for s in remaining)
         if p in DOWNLOAD_CACHE:
             return False
         if p.startswith("~/.cache/huggingface"):
-            return any(not s.get("if") and not s.get("continue-on-error")
+            return any(_runs_on_cold_cache(s)
                        and re.search(r"\b(?:pytest|python(?:3)? -m (?:pytest|unittest)|uv run\b[^\n]*pytest|make[ \t]+test(?:-[\w-]+)?)\b", _step_cmd(s)) for s in remaining)
         if p.startswith("~/.cache/") or p.startswith("$HOME/.cache/"):
-            return any(not s.get("if") and not s.get("continue-on-error") and _step_cmd(s) for s in remaining)
+            return any(_runs_on_cold_cache(s) and _step_cmd(s) for s in remaining)
         if p == ".venv" or p.endswith("/.venv"):
-            unconditional = "\n".join(_step_cmd(s) for s in remaining
-                                      if not s.get("if") and not s.get("continue-on-error"))
+            unconditional = "\n".join(_step_cmd(s) for s in remaining if _runs_on_cold_cache(s))
             return bool(re.search(r"\b(?:(?:venv|virtualenv)\s+\.venv|uv\s+(?:venv|sync))\b", unconditional)
                         and re.search(r"\b(?:pip3?\s+install|uv\s+(?:pip\s+install|sync))\b", unconditional))
         return False
@@ -624,6 +737,7 @@ def plan_plain_job(wf, path, job_id, job, read_file, *, tool_pins=None, adapters
         inherited = {}
         packages = set()
         taiki_installs = []
+        excluded_cache_ids = set()
         for i,step in enumerate(job.get("steps",[])):
             step_static_env = dict(static_env)
             for k, v in (step.get("env") or {}).items():
@@ -642,6 +756,8 @@ def plan_plain_job(wf, path, job_id, job, read_file, *, tool_pins=None, adapters
                     continue
             model_ops = _runtimes.step_ops(adapters,path,job_id,i,step)
             if download_cache(wf,job,i):
+                if step.get("id"):
+                    excluded_cache_ids.add(step["id"])
                 steps.append(dict(kind="excluded",name=resolve(step.get("name",step["uses"]), values, step_static_env),
                                   uses=step["uses"],reason="remote dependency cache; an unconditional historical command populates the selected paths"))
                 continue
@@ -654,9 +770,16 @@ def plan_plain_job(wf, path, job_id, job, read_file, *, tool_pins=None, adapters
                 continue
             if model_ops.get("default_success"):
                 step = {k:v for k,v in step.items() if k != "if"}
+            if _is_readonly_diagnostic_step(step):
+                steps.append(dict(kind="excluded", name=resolve(step.get("name") or "diagnostic step", values, step_static_env),
+                                  reason="read-only host diagnostic step gated on always()/failure()"))
+                continue
             if "if" in step:
                 expr = str(step["if"]).strip()
-                condition = expr == "true" if expr in {"true","false"} else _runtimes.linux_condition(expr, values)
+                if any(_is_cache_miss_guard(expr, cid) for cid in excluded_cache_ids):
+                    condition = True
+                else:
+                    condition = expr == "true" if expr in {"true","false"} else _runtimes.linux_condition(expr, values)
                 if condition is False:
                     steps.append(dict(name=step.get("name", "conditional step"), kind="excluded",
                                       reason="historical condition is false in the retained event or Linux matrix context"))
@@ -692,7 +815,10 @@ def plan_plain_job(wf, path, job_id, job, read_file, *, tool_pins=None, adapters
                     steps.append(dict(name=name, kind="excluded", reason="optional host cleanup before checkout"))
                     continue
             advisory = (step.get("continue-on-error") == "true" and "run" in step and "id" not in step)
-            if "if" in step or ("continue-on-error" in step and not advisory) or ("timeout-minutes" in step and not model_ops.get("step_timeout")):
+            step_timeout = model_ops.get("step_timeout")
+            if "timeout-minutes" in step and not step_timeout:
+                step_timeout = _parse_step_timeout(step, values, step_static_env)
+            if "if" in step or ("continue-on-error" in step and not advisory) or ("timeout-minutes" in step and not step_timeout):
                 raise Unsupported(f"{path}/{job_id}/{name}: conditional or timed step")
             ecological_setup = _runtimes.setup_ecosystem(step, read_file, tool_pins or {}, lambda v: resolve(v, values, static_env))
             if ecological_setup:
@@ -745,12 +871,18 @@ def plan_plain_job(wf, path, job_id, job, read_file, *, tool_pins=None, adapters
             if action=="actions/checkout":
                 opts=step.get("with",{})
                 depth = str(opts.get("fetch-depth", "1")).strip()
+                ref_val = str(opts.get("ref", "")).strip()
+                ref_ok = (not ref_val) or bool(re.fullmatch(
+                    r"\$\{\{\s*(?:github\.sha|github\.event\.pull_request\.head\.sha(?:\s*\|\|\s*github\.sha)?)\s*\}\}",
+                    ref_val,
+                ))
                 if (checkout or commands
                         or set(opts) - {
                             "persist-credentials", "fetch-depth", "submodules",
                             "sparse-checkout", "sparse-checkout-cone-mode",
-                            "token", "clean", "lfs", "show-progress", "filter",
+                            "token", "clean", "lfs", "show-progress", "filter", "ref",
                         }
+                        or not ref_ok
                         or not re.fullmatch(r"\d+", depth)
                         or str(opts.get("submodules", "false")).lower() != "false"
                         or str(opts.get("lfs", "false")).lower() != "false"):
@@ -963,7 +1095,7 @@ def plan_plain_job(wf, path, job_id, job, read_file, *, tool_pins=None, adapters
                         joined = "\n".join(comp_runs)
                         commands = True
                         steps.append(dict(kind="run", name=name, command=joined, original_command=joined, registry_cli=None,
-                                          advisory=advisory, timeout_minutes=model_ops.get("step_timeout"),
+                                          advisory=advisory, timeout_minutes=step_timeout,
                                           runner_context=sorted(comp_ctx), private_cache_output=False, lint_ref=None,
                                           go_installs=comp_go_installs, git_snapshot=comp_snapshot, shell=comp_shell,
                                           explicit_shell=True, workdir=comp_work, env=comp_env))
@@ -991,7 +1123,7 @@ def plan_plain_job(wf, path, job_id, job, read_file, *, tool_pins=None, adapters
             raw = re.sub(r"\$\{\{\s*env\.([A-Za-z_][A-Za-z_0-9]*)\s*\}\}", env_literal, raw)
             raw = GITHUB_WORKSPACE_REF.sub("$GITHUB_WORKSPACE", raw)
             raw = RUNNER_TEMP_REF.sub("$RUNNER_TEMP", raw)
-            if "${{" in MATRIX.sub("", raw) or any(not re.fullmatch(r"[a-zA-Z0-9_.,= /+-]+",values.get(m[1],"")) for m in MATRIX.finditer(raw)):
+            if "${{" in MATRIX.sub("", raw) or any(not re.fullmatch(r"[a-zA-Z0-9_.,= /+:@~-]*",values.get(m[1],"")) for m in MATRIX.finditer(raw)):
                 raise Unsupported("nonliteral matrix interpolation in command")
             cmd=resolve(raw,values)
             if re.search(r"(?:^|[;&|]\s*|\n\s*)mvn(?:\s|$)", cmd):
@@ -1043,7 +1175,7 @@ def plan_plain_job(wf, path, job_id, job, read_file, *, tool_pins=None, adapters
             if remaining_ctx:
                 raise Unsupported("Actions runtime context required")
             commands=True
-            steps.append(dict(kind="run",name=name,command=cmd,original_command=original,registry_cli=cli,advisory=advisory,timeout_minutes=model_ops.get("step_timeout"),runner_context=detected_ctx,private_cache_output=model_ops.get("private_cache_output",False),lint_ref=lint_ref,go_installs=go_installs,git_snapshot=snapshot or "pre-commit run" in cmd,shell=shell,explicit_shell="shell" in step or "shell" in defaults,
+            steps.append(dict(kind="run",name=name,command=cmd,original_command=original,registry_cli=cli,advisory=advisory,timeout_minutes=step_timeout,runner_context=detected_ctx,private_cache_output=model_ops.get("private_cache_output",False),lint_ref=lint_ref,go_installs=go_installs,git_snapshot=snapshot or "pre-commit run" in cmd,shell=shell,explicit_shell="shell" in step or "shell" in defaults,
                               workdir=work,env=step_env))
             inherited.update(updates)
         if "pnpm" in ecosystems and "node" not in tools:
@@ -1725,11 +1857,194 @@ def _is_change_detection_gate_job(jname, jdef):
     return has_filter
 
 
+def _is_pure_event_scope_gate_job(jname, jdef):
+    """True for pure metadata/event-scope gate jobs (no checkout, outputs only, reads GITHUB_EVENT_* -> GITHUB_OUTPUT)."""
+    if not isinstance(jdef, dict) or not jdef.get("outputs"):
+        return False
+    steps = jdef.get("steps") or []
+    if not steps:
+        return False
+    saw_output = False
+    for s in steps:
+        if not isinstance(s, dict):
+            continue
+        if s.get("uses"):
+            return False
+        run_cmd = str(s.get("run") or "")
+        if not run_cmd:
+            return False
+        if re.search(r"\b(?:pytest|unittest|go\s+test|cargo\s+test|npm\s+test|pnpm\s+test|phpunit|mvn\s+test|gradle\s+test)\b", run_cmd):
+            return False
+        if "GITHUB_OUTPUT" in run_cmd and ("GITHUB_EVENT" in run_cmd or "event." in run_cmd or "pull_request" in run_cmd):
+            saw_output = True
+        else:
+            return False
+    return saw_output
+
+
+def _glob_to_regex(pat):
+    """Convert a dorny/paths-filter glob pattern (`**`, `*`, `?`) into a compiled regex."""
+    i, n = 0, len(pat)
+    out = ["^"]
+    while i < n:
+        c = pat[i]
+        if c == "*":
+            if i + 1 < n and pat[i + 1] == "*":
+                if i + 2 < n and pat[i + 2] == "/":
+                    out.append("(?:.*/)?")
+                    i += 3
+                else:
+                    out.append(".*")
+                    i += 2
+            else:
+                out.append("[^/]*")
+                i += 1
+        elif c == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(c))
+            i += 1
+    out.append("$")
+    return re.compile("".join(out))
+
+
+def _eval_paths_filter_outputs(jname, jdef, changed):
+    """Deterministically evaluate inline `dorny/paths-filter` rules against `changed` paths."""
+    if not changed:
+        return {}
+    steps = jdef.get("steps") or []
+    filter_step = None
+    for s in steps:
+        if isinstance(s, dict) and str(s.get("uses", "")).split("@", 1)[0].casefold() == "dorny/paths-filter":
+            filter_step = s
+            break
+    if not filter_step:
+        return {}
+    opts = filter_step.get("with") or {}
+    raw_filters = opts.get("filters")
+    if not isinstance(raw_filters, str) or "\n" not in raw_filters and ":" not in raw_filters:
+        return {}
+    try:
+        parsed = yaml.safe_load(raw_filters)
+    except Exception:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    quantifier = str(opts.get("predicate-quantifier", "some")).strip().lower()
+    step_results = {}
+    for fkey, rules in parsed.items():
+        if isinstance(rules, str):
+            rules = [rules]
+        if not isinstance(rules, list) or not all(isinstance(r, str) for r in rules):
+            continue
+        # Skip extended glob syntax (`!(...)`) we don't parse statically to stay conservative.
+        if any(re.search(r"[!@+*?]\(", r) for r in rules):
+            continue
+        matched_any = False
+        for path in changed:
+            if quantifier == "every":
+                ok = True
+                for r in rules:
+                    neg = r.startswith("!")
+                    rx = _glob_to_regex(r[1:] if neg else r)
+                    hit = bool(rx.match(path))
+                    if (neg and hit) or (not neg and not hit):
+                        ok = False
+                        break
+                if ok:
+                    matched_any = True
+                    break
+            else:
+                state = False
+                for r in rules:
+                    neg = r.startswith("!")
+                    rx = _glob_to_regex(r[1:] if neg else r)
+                    if rx.match(path):
+                        state = not neg
+                if state:
+                    matched_any = True
+                    break
+        step_results[str(fkey)] = matched_any
+    sid = filter_step.get("id")
+    out_map = {}
+    for out_k, out_expr in (jdef.get("outputs") or {}).items():
+        if not isinstance(out_expr, str):
+            continue
+        m = re.search(r"steps\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+)", out_expr)
+        if m and (not sid or m.group(1) == sid) and m.group(2) in step_results:
+            out_map[(jname, str(out_k))] = step_results[m.group(2)]
+    return out_map
+
+
+def _eval_gate_condition(expr, gate_outputs, pure_gate_ids, event_scope_gate_ids, contexts):
+    """Evaluate a job-level `if:` gating on pure gate jobs (`needs.<gate>.outputs.<key>`)."""
+    text = str(expr or "").strip()
+    if text.startswith("${{") and text.endswith("}}"):
+        text = text[3:-2].strip()
+    if not text or not re.search(r"\bneeds\s*[.\[]", text):
+        return None
+    if "&&" in text and "||" in text:
+        return None
+    combiner = all if "||" not in text else any
+    parts = text.split("&&") if "||" not in text else text.split("||")
+    events = {c["event"] for c in (contexts or ()) if c and c.get("event")}
+    saw_gate = False
+    terms = []
+    for raw_part in parts:
+        part = raw_part.strip()
+        if part in ("always()", "success()", "!cancelled()", "true"):
+            terms.append(True)
+            continue
+        if part in ("false", "cancelled()"):
+            terms.append(False)
+            continue
+        gm = re.fullmatch(
+            r"needs\.([A-Za-z0-9_-]+)\.outputs\.([A-Za-z0-9_-]+)\s*(==|!=)\s*['\"](true|false)['\"]",
+            part,
+        )
+        if gm:
+            gname, okey, op, expected = gm.groups()
+            if gname not in pure_gate_ids:
+                return None
+            saw_gate = True
+            if (gname, okey) in gate_outputs:
+                val = gate_outputs[(gname, okey)]
+                want = expected == "true"
+                terms.append((val == want) if op == "==" else (val != want))
+                continue
+            if gname in event_scope_gate_ids and op == "==" and expected == "true":
+                # Pure event-scope gate (e.g. validation_scope): conservatively retain sibling tests.
+                terms.append(True)
+                continue
+            return None
+        ev = re.fullmatch(r"github\.event_name\s*(==|!=)\s*'([a-z_]+)'", part)
+        if ev and events:
+            op, ename = ev.groups()
+            outcomes = {(e == ename) == (op == "==") for e in events}
+            if len(outcomes) == 1:
+                terms.append(outcomes.pop())
+                continue
+        return None
+    if not saw_gate or not terms:
+        return None
+    return combiner(terms)
+
+
 def job_inventory(wf, historical, contexts, changed, read_blob, repository=None, path=None):
     inventory = {}
     raw_protected = fault_job_ids(wf, historical)
     gate_ids = {jn for jn, jd in wf.get("jobs", {}).items() if _is_aggregator_gate_job(jn, jd)}
-    change_gate_ids = {jn for jn, jd in wf.get("jobs", {}).items() if _is_change_detection_gate_job(jn, jd)}
+    change_gate_ids = {
+        jn for jn, jd in wf.get("jobs", {}).items()
+        if _is_change_detection_gate_job(jn, jd) or _is_pure_event_scope_gate_job(jn, jd)
+    }
+    event_scope_gate_ids = {
+        jn for jn, jd in wf.get("jobs", {}).items() if _is_pure_event_scope_gate_job(jn, jd)
+    }
+    gate_outputs = {}
+    for jn in change_gate_ids:
+        gate_outputs.update(_eval_paths_filter_outputs(jn, wf["jobs"][jn], changed))
     non_gate_protected = raw_protected - gate_ids
     # Drop pure aggregator/summary gate jobs whenever a real failing job is already protected in this workflow.
     protected_ids = non_gate_protected if non_gate_protected else raw_protected
@@ -1794,6 +2109,11 @@ def job_inventory(wf, historical, contexts, changed, read_blob, repository=None,
         ):
             # The job failed historically, so it executed: its job-level gating condition evaluated to true.
             record["historical_ran_condition"] = dict(expression=job["if"])
+        known_gate_cond = None
+        if not protect and condition and change_gate_ids:
+            known_gate_cond = _eval_gate_condition(condition, gate_outputs, change_gate_ids, event_scope_gate_ids, contexts)
+            if known_gate_cond is not None:
+                record["gate_condition"] = dict(expression=job["if"], value=known_gate_cond)
         for index, step in enumerate(job.get("steps", [])):
             entry = {"index": index, "name": step.get("name") or step.get("uses") or
                      ("Run "+str(step.get("run", "")).strip().split("\n")[0])}
@@ -1841,10 +2161,12 @@ def job_inventory(wf, historical, contexts, changed, read_blob, repository=None,
                 reason = "Historical upstream repository condition evaluates to false"
             elif known_job_event is False:
                 reason = "Historical event condition on job evaluates to false"
+            elif known_gate_cond is False:
+                reason = "Change-detection gate condition evaluates to false for the changed files"
             elif is_trivial_sibling_job(name, job):
                 reason = "Non-failing trivial lint/format/docs/spell/changelog sibling job skipped"
-            elif _is_change_detection_gate_job(name, job):
-                reason = "Pure change-detection gate job skipped; downstream target job ran historically"
+            elif name in change_gate_ids:
+                reason = "Pure change-detection/scope gate job skipped; downstream jobs evaluated directly"
             else:
                 reason = job_exclusion(job, contexts, changed, read_blob, wf)
                 if not reason:
@@ -1905,9 +2227,12 @@ def selected_source(content, inventory):
     wf = load_workflow(content)
     changed = False
     for name, record in inventory.items():
-        if record["disposition"] == "exclude":
+        if record["disposition"] == "exclude" and name in wf["jobs"]:
             del wf["jobs"][name]
             changed = True
+    for name, record in inventory.items():
+        if record["disposition"] == "exclude":
+            continue
         elif (record.get("repository_condition") or {}).get("value") is True:
             if wf["jobs"][name].get("if") != record["repository_condition"]["expression"]:
                 raise ValueError("historical repository guard changed after scope review")
@@ -1918,8 +2243,9 @@ def selected_source(content, inventory):
                 raise ValueError("historical job event guard changed after scope review")
             wf["jobs"][name].pop("if")
             changed = True
-        elif record.get("historical_ran_condition") and record["disposition"] != "exclude":
-            if wf["jobs"][name].get("if") != record["historical_ran_condition"]["expression"]:
+        elif record.get("historical_ran_condition") or (record.get("gate_condition") or {}).get("value") is True:
+            expected_expr = (record.get("historical_ran_condition") or record.get("gate_condition"))["expression"]
+            if wf["jobs"][name].get("if") != expected_expr:
                 raise ValueError("historical job guard changed after scope review")
             wf["jobs"][name].pop("if")
             needs = wf["jobs"][name].get("needs")
@@ -1931,6 +2257,17 @@ def selected_source(content, inventory):
                     wf["jobs"][name].pop("needs")
             changed = True
         if record["disposition"] != "exclude":
+            # Prune excluded pure gate jobs from `needs` even when the job had no `if:`.
+            needs = wf["jobs"][name].get("needs")
+            if needs is not None:
+                nlist = [needs] if isinstance(needs, str) else list(needs or [])
+                kept = [n for n in nlist if n in wf["jobs"]]
+                if len(kept) != len(nlist):
+                    if kept:
+                        wf["jobs"][name]["needs"] = kept
+                    else:
+                        wf["jobs"][name].pop("needs")
+                    changed = True
             for entry in record["steps"]:
                 if "event_condition" in entry:
                     step = wf["jobs"][name]["steps"][entry["index"]]

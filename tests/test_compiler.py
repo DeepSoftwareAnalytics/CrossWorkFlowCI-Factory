@@ -964,6 +964,188 @@ runs:
         self.assertIn("codecov/codecov-action@v4", excluded_uses)
         self.assertIn("coverallsapp/github-action@v2", excluded_uses)
 
+    def test_guardrailed_timeout_diag_cache_checkout_matrix_and_paths_filter_eval(self):
+        # 1. Step timeout-minutes, static Linux/macOS if, read-only always()/failure() diagnostics,
+        #    cold-cache miss guard, actions/cache/save, checkout current-commit ref, and safe matrix literals.
+        wf = {
+            "on": "pull_request",
+            "jobs": {
+                "test": {
+                    "runs-on": "ubuntu-latest",
+                    "strategy": {"matrix": {"pkg": ["@scope/pkg:v1"], "extra": [""]}},
+                    "steps": [
+                        {"uses": "actions/checkout@v4", "with": {
+                            "ref": "${{ github.event.pull_request.head.sha || github.sha }}",
+                            "fetch-depth": 0,
+                        }},
+                        {"uses": "actions/setup-node@v4", "with": {"node-version": "22"}},
+                        {"id": "nm", "uses": "actions/cache@v5", "with": {"path": "node_modules", "key": "nm-k"}},
+                        {"name": "Install", "if": "steps.nm.outputs.cache-hit != 'true'", "timeout-minutes": 10, "run": "npm ci"},
+                        {"name": "Linux only", "if": "runner.os == 'Linux' && !cancelled()", "run": "echo ${{ matrix.pkg }} ${{ matrix.extra }}"},
+                        {"name": "macOS skip", "if": "runner.os == 'macOS'", "run": "brew install foo"},
+                        {"name": "Disk diag", "if": "always()", "run": 'df -h / | tail -n 1 && (du -sh target 2>/dev/null || echo "none")'},
+                        {"name": "Failure diag", "if": "failure()", "run": "df -h\nsudo du -xh --max-depth=2 / 2>/dev/null | head -n 10 || true"},
+                        {"uses": "actions/cache/save@v4", "if": "always()", "with": {"path": "node_modules", "key": "nm-k"}},
+                    ],
+                }
+            },
+        }
+        plan = plan_workflow("ci.yml", yaml.safe_dump(wf))
+        self.assertEqual(len(plan), 1)
+        run_steps = [s for s in plan[0]["steps"] if s.get("kind") == "run"]
+        self.assertEqual([s["name"] for s in run_steps], ["Install", "Linux only"])
+        self.assertEqual(run_steps[0]["timeout_minutes"], 10)
+        self.assertIn("timeout --kill-after=10s 600s", verifier(plan))
+        self.assertIn("@scope/pkg:v1", run_steps[1]["command"])
+
+        # Negative guardrails:
+        # a) non-diagnostic failure() step must still be rejected
+        bad_fail = {
+            "on": "pull_request",
+            "jobs": {"t": {"runs-on": "ubuntu-latest", "steps": [
+                {"uses": "actions/checkout@v4"},
+                {"uses": "actions/setup-node@v4", "with": {"node-version": "22"}},
+                {"name": "Bad fail", "if": "failure()", "run": "npm test"},
+            ]}},
+        }
+        with self.assertRaises(Unsupported):
+            plan_workflow("ci.yml", yaml.safe_dump(bad_fail))
+
+        # b) cache-hit == 'true' consumer must still be rejected
+        bad_cache_hit = {
+            "on": "pull_request",
+            "jobs": {"t": {"runs-on": "ubuntu-latest", "steps": [
+                {"uses": "actions/checkout@v4"},
+                {"uses": "actions/setup-node@v4", "with": {"node-version": "22"}},
+                {"id": "nm", "uses": "actions/cache@v5", "with": {"path": "node_modules", "key": "nm-k"}},
+                {"name": "Assume hit", "if": "steps.nm.outputs.cache-hit == 'true'", "run": "npm test"},
+            ]}},
+        }
+        with self.assertRaises(Unsupported):
+            plan_workflow("ci.yml", yaml.safe_dump(bad_cache_hit))
+
+        # c) checkout ref: main and shell-metacharacter matrix values must still be rejected
+        bad_ref = {
+            "on": "pull_request",
+            "jobs": {"t": {"runs-on": "ubuntu-latest", "steps": [
+                {"uses": "actions/checkout@v4", "with": {"ref": "main"}},
+                {"uses": "actions/setup-node@v4", "with": {"node-version": "22"}},
+                {"run": "npm test"},
+            ]}},
+        }
+        with self.assertRaises(Unsupported):
+            plan_workflow("ci.yml", yaml.safe_dump(bad_ref))
+
+        bad_mat = {
+            "on": "pull_request",
+            "jobs": {"t": {
+                "runs-on": "ubuntu-latest",
+                "strategy": {"matrix": {"arg": ["ok; rm -rf /"]}},
+                "steps": [
+                    {"uses": "actions/checkout@v4"},
+                    {"uses": "actions/setup-node@v4", "with": {"node-version": "22"}},
+                    {"run": "echo ${{ matrix.arg }}"},
+                ],
+            }},
+        }
+        with self.assertRaises(Unsupported):
+            plan_workflow("ci.yml", yaml.safe_dump(bad_mat))
+
+        # 2. Faithful dorny/paths-filter evaluation: retains matching sibling test, excludes non-matching sibling, drops pure gate
+        pf_wf = {
+            "on": "pull_request",
+            "jobs": {
+                "changes": {
+                    "runs-on": "ubuntu-latest",
+                    "outputs": {
+                        "server": "${{ steps.filter.outputs.server }}",
+                        "web": "${{ steps.filter.outputs.web }}",
+                    },
+                    "steps": [
+                        {"uses": "actions/checkout@v4"},
+                        {"id": "filter", "uses": "dorny/paths-filter@v3", "with": {
+                            "filters": "server:\n  - 'server/**'\nweb:\n  - 'web/**'\n",
+                        }},
+                    ],
+                },
+                "go-test": {
+                    "runs-on": "ubuntu-latest",
+                    "needs": "changes",
+                    "if": "needs.changes.outputs.server == 'true'",
+                    "steps": [
+                        {"uses": "actions/checkout@v4"},
+                        {"uses": "actions/setup-go@v5", "with": {"go-version": "1.24.0"}},
+                        {"run": "go test ./..."},
+                    ],
+                },
+                "go-race": {
+                    "runs-on": "ubuntu-latest",
+                    "needs": "changes",
+                    "if": "needs.changes.outputs.server == 'true'",
+                    "steps": [
+                        {"uses": "actions/checkout@v4"},
+                        {"uses": "actions/setup-go@v5", "with": {"go-version": "1.24.0"}},
+                        {"run": "go test -race ./..."},
+                    ],
+                },
+                "web-test": {
+                    "runs-on": "ubuntu-latest",
+                    "needs": "changes",
+                    "if": "needs.changes.outputs.web == 'true'",
+                    "steps": [
+                        {"uses": "actions/checkout@v4"},
+                        {"uses": "actions/setup-node@v4", "with": {"node-version": "22"}},
+                        {"run": "npm test"},
+                    ],
+                },
+            },
+        }
+        inv = job_inventory(pf_wf, {"go-test"}, [{"event": "pull_request"}], ["server/handler.go"], lambda _: None)
+        self.assertEqual(inv["changes"]["disposition"], "exclude")
+        self.assertEqual(inv["go-test"]["disposition"], "retain")
+        self.assertEqual(inv["go-race"]["disposition"], "retain")
+        self.assertEqual(inv["web-test"]["disposition"], "exclude")
+        pf_plan = plan_workflow("ci.yml", selected_source(yaml.safe_dump(pf_wf).encode(), inv))
+        self.assertEqual(sorted(j["job"] for j in pf_plan), ["go-race", "go-test"])
+
+        # 3. Pure event-scope gate job (no checkout, reads GITHUB_EVENT_PATH -> GITHUB_OUTPUT) pruned while sibling test retained
+        scope_wf = {
+            "on": "pull_request",
+            "jobs": {
+                "validation_scope": {
+                    "runs-on": "ubuntu-latest",
+                    "outputs": {"full": "${{ steps.scope.outputs.full }}"},
+                    "steps": [{"id": "scope", "run": 'echo "full=true" >> "$GITHUB_OUTPUT" # reads $GITHUB_EVENT_PATH'}],
+                },
+                "unit": {
+                    "runs-on": "ubuntu-latest",
+                    "needs": "validation_scope",
+                    "if": "needs.validation_scope.outputs.full == 'true'",
+                    "steps": [
+                        {"uses": "actions/checkout@v4"},
+                        {"uses": "actions/setup-python@v5", "with": {"python-version": "3.12"}},
+                        {"run": "pytest"},
+                    ],
+                },
+                "lint": {
+                    "runs-on": "ubuntu-latest",
+                    "needs": "validation_scope",
+                    "if": "needs.validation_scope.outputs.full == 'true'",
+                    "steps": [
+                        {"uses": "actions/checkout@v4"},
+                        {"uses": "actions/setup-python@v5", "with": {"python-version": "3.12"}},
+                        {"run": "python -m unittest discover"},
+                    ],
+                },
+            },
+        }
+        sinv = job_inventory(scope_wf, {"unit"}, [{"event": "pull_request"}], ["src/a.py"], lambda _: None)
+        self.assertEqual(sinv["validation_scope"]["disposition"], "exclude")
+        self.assertEqual(sinv["unit"]["disposition"], "retain")
+        self.assertEqual(sinv["lint"]["disposition"], "retain")
+        splan = plan_workflow("ci.yml", selected_source(yaml.safe_dump(scope_wf).encode(), sinv))
+        self.assertEqual(sorted(j["job"] for j in splan), ["lint", "unit"])
+
 
 if __name__ == "__main__":
     import unittest

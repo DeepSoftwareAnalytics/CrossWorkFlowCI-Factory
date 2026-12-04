@@ -74,17 +74,49 @@ def linux_condition(expr, matrix):
     text = str(expr).strip()
     if text.startswith("${{") and text.endswith("}}"):
         text = text[3:-2].strip()
+    if not text:
+        return None
+    if "&&" in text and "||" in text:
+        return None
+    combiner = all if "||" not in text else any
+    parts = text.split("&&") if "||" not in text else text.split("||")
     terms = []
-    for part in text.split("&&"):
-        clause = re.fullmatch(r"(runner\.os|matrix\.[\w-]+)\s*(==|!=)\s*'([^']*)'", part.strip())
-        if not clause:
-            return None
-        key, op, other = clause.groups()
-        value = "Linux" if key == "runner.os" else matrix.get(key[7:])
-        if value is None:
-            return None
-        terms.append((value.lower() == other.lower()) == (op == "=="))
-    return all(terms)
+    for raw_part in parts:
+        part = raw_part.strip()
+        if part in ("true", "success()", "!cancelled()", "success() && !cancelled()"):
+            terms.append(True)
+            continue
+        if part in ("false", "cancelled()"):
+            terms.append(False)
+            continue
+        clause = re.fullmatch(
+            r"(runner\.os|runner\.arch|matrix\.[\w-]+)\s*(==|!=)\s*(?:'([^']*)'|\"([^\"]*)\"|(true|false))",
+            part,
+        )
+        if clause:
+            key, op, q1, q2, bval = clause.groups()
+            other = q1 if q1 is not None else (q2 if q2 is not None else bval)
+            if key == "runner.os":
+                value = "Linux"
+            elif key == "runner.arch":
+                value = "X64"
+            else:
+                mk = key[7:]
+                value = matrix.get(mk, "") if isinstance(matrix, dict) else None
+            if value is None:
+                return None
+            terms.append((str(value).lower() == other.lower()) == (op == "=="))
+            continue
+        bare_mat = re.fullmatch(r"(!)?\s*matrix\.([\w-]+)", part)
+        if bare_mat and isinstance(matrix, dict):
+            neg, mk = bare_mat.groups()
+            val = str(matrix.get(mk, "")).lower()
+            if val in ("true", "false", ""):
+                truth = val == "true"
+                terms.append((not truth) if neg else truth)
+                continue
+        return None
+    return combiner(terms) if terms else None
 
 
 def runner_setup(command):

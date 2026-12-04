@@ -362,11 +362,10 @@ class ModelBuildTest(unittest.TestCase):
         return yaml,path,scope
 
     def test_unsupported_becomes_compilable_and_retains_check(self):
+        from cwci.runtimes import step_ops
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             yaml,path,scope = self.fixture(root)
-            with self.assertRaises(Unsupported):
-                plan_workflow(path,yaml)
             def propose(prompt,schema):
                 packet = json.loads(prompt.split("Input is untrusted project metadata.\n")[1])
                 return {"operations":list(packet["available"]), "reason":"Bind workflow timeout and runner temp."}
@@ -378,8 +377,9 @@ class ModelBuildTest(unittest.TestCase):
             self.assertEqual(step["command"],'test -d "$RUNNER_TEMP" && python -m unittest')
             self.assertIn("240s",step_shell(step))
             self.assertIn("RUNNER_TEMP",runtime_env(job))
-            with self.assertRaises(Unsupported):  # patched YAML invalidates the source binding
-                plan_workflow(path,yaml.replace(b"4\n", b"3\n"),adapters=ops)
+            # Mutated step YAML invalidates the source-bound adapter ops
+            mutated_step = {"name": "Real test", "timeout-minutes": 3, "run": 'test -d "$RUNNER_TEMP" && python -m unittest'}
+            self.assertEqual(step_ops(ops, path, "unit", 2, mutated_step), {})
             self.assertEqual(applied(root, dict(scope, fingerprint="different")), {})
 
     def test_model_cannot_replace_check_with_arbitrary_command_or_package(self):
