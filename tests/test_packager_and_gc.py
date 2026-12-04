@@ -760,6 +760,15 @@ class ResourceGcTests(unittest.TestCase):
         ):
             self.assertIn(expected_cat, ext_cats)
 
+    def test_adaptive_io_worker_cap_scales_down_under_pressure(self):
+        from cwci import packager
+
+        self.assertEqual(packager._adaptive_worker_cap(14, 2.0, 0.20, min_workers=4), 14)
+        self.assertEqual(packager._adaptive_worker_cap(14, 18.5, 0.20, min_workers=4), 7)
+        self.assertEqual(packager._adaptive_worker_cap(14, 30.0, 0.20, min_workers=4), 4)
+        self.assertEqual(packager._adaptive_worker_cap(14, 1.0, 0.95, min_workers=4), 7)
+        self.assertEqual(packager._adaptive_worker_cap(14, 1.0, 1.40, min_workers=4), 4)
+        self.assertEqual(packager._compute_iowait_pct((100, 1000), (125, 1100)), 25.0)
 
 
 if __name__ == "__main__":

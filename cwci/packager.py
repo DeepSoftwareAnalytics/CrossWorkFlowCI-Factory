@@ -1052,9 +1052,55 @@ def _estimate_jobs(dest, package, row):
     return total or 8
 
 
+def _read_proc_stat_cpu() -> tuple[int, int] | None:
+    """Return (iowait_ticks, total_ticks) from Linux /proc/stat without spawning subprocesses."""
+    try:
+        first = Path("/proc/stat").read_text().splitlines()[0].split()
+        if not first or first[0] != "cpu" or len(first) < 6:
+            return None
+        vals = [int(x) for x in first[1:]]
+        return vals[4], sum(vals)
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _compute_iowait_pct(prev: tuple[int, int] | None, curr: tuple[int, int] | None) -> float:
+    if not prev or not curr:
+        return 0.0
+    dt = curr[1] - prev[1]
+    if dt <= 0:
+        return 0.0
+    return round(100.0 * max(0, curr[0] - prev[0]) / dt, 1)
+
+
+def _load_per_cpu() -> float:
+    try:
+        return round(os.getloadavg()[0] / max(1, os.cpu_count() or 1), 2)
+    except (OSError, AttributeError):
+        return 0.0
+
+
+def _adaptive_worker_cap(
+    base_workers: int,
+    iowait_pct: float,
+    load_per_cpu: float,
+    *,
+    min_workers: int = 4,
+) -> int:
+    """Dynamically scale down build/eval concurrency under high disk I/O wait or host load."""
+    floor = min(base_workers, max(1, min_workers))
+    if iowait_pct >= 28.0 or load_per_cpu >= 1.25:
+        return floor
+    if iowait_pct >= 15.0 or load_per_cpu >= 0.85:
+        return max(floor, base_workers // 2)
+    return base_workers
+
+
 def run_image_queue(follow):
     running, seen = {}, {}
-    workers = min(12, max(2, int(os.environ.get("HARDCI_BUILD_WORKERS", "6"))))
+    workers = min(24, max(2, int(os.environ.get("HARDCI_BUILD_WORKERS", "6"))))
+    prev_cpu = _read_proc_stat_cpu()
+    last_cap = workers
     with ThreadPoolExecutor(max_workers=workers) as pool:
         while True:
             for key, future in list(running.items()):
@@ -1070,6 +1116,21 @@ def run_image_queue(follow):
                     return
                 time.sleep(3)
                 continue
+            curr_cpu = _read_proc_stat_cpu()
+            iowait_pct = _compute_iowait_pct(prev_cpu, curr_cpu)
+            if curr_cpu is not None:
+                prev_cpu = curr_cpu
+            lpc = _load_per_cpu()
+            throttle = read(STORE / "throttle.json") if (STORE / "throttle.json").is_file() else {}
+            manual_cap = max(1, min(workers, int(throttle.get("build_workers", workers))))
+            effective_workers = min(manual_cap, _adaptive_worker_cap(workers, iowait_pct, lpc, min_workers=4))
+            if effective_workers != last_cap:
+                print(
+                    f"[io-throttle] image-build workers {last_cap} -> {effective_workers} "
+                    f"(iowait={iowait_pct}%, load/cpu={lpc})",
+                    flush=True,
+                )
+                last_cap = effective_workers
             q = STORE / "queue.json"
             policy = tuple(sorted((p.name,p.stat().st_mtime_ns) for p in Path(__file__).resolve().parent.glob("*.py")))
             active_repos = {}
@@ -1108,7 +1169,7 @@ def run_image_queue(follow):
                 if seen.get(key)==stamp and not retry_due:
                     continue
                 pending_rows.append((row, key, stamp, _estimate_jobs(dest, package, row), status.get("state") == "unsupported"))
-            while len(running) < workers and pending_rows:
+            while len(running) < effective_workers and pending_rows:
                 has_idle_repo = any(active_repos.get(item[0]["repository"], 0) == 0 for item in pending_rows)
                 pending_rows.sort(key=lambda item: (active_repos.get(item[0]["repository"], 0) > 0,
                                                     item[4],
@@ -1117,13 +1178,24 @@ def run_image_queue(follow):
                                                     item[1]))
                 if has_idle_repo and active_repos.get(pending_rows[0][0]["repository"], 0) > 0:
                     break
-                if not has_idle_repo and active_repos.get(pending_rows[0][0]["repository"], 0) >= 2 and len(running) >= max(2, workers - 2):
+                if not has_idle_repo and active_repos.get(pending_rows[0][0]["repository"], 0) >= 2 and len(running) >= max(2, effective_workers - 2):
                     # Keep up to 2 concurrent builds per repo while saturating remaining build slots.
                     break
                 row, key, stamp, _, _ = pending_rows.pop(0)
                 running[key] = pool.submit(dispatch, row)
                 seen[key] = stamp
                 active_repos[row["repository"]] = active_repos.get(row["repository"], 0) + 1
+            save(
+                STORE / "image-build-status.json",
+                dict(
+                    updated=time.time(),
+                    workers=workers,
+                    effective_workers=effective_workers,
+                    iowait_pct=iowait_pct,
+                    load_per_cpu=lpc,
+                    active=sorted(running.keys()),
+                ),
+            )
             if not follow and not running:
                 return
             time.sleep(2)
@@ -1377,13 +1449,15 @@ def running_controls(campaign, proc=Path("/proc")):
 
 
 def run_eval_queue(cli, follow, workers=6):
-    if not 1 <= workers <= 16:
-        raise ValueError("Harbor evaluation workers must be between 1 and 16")
+    if not 1 <= workers <= 24:
+        raise ValueError("Harbor evaluation workers must be between 1 and 24")
     campaign = STORE / CAMPAIGN_NAME
     active = {}
     signatures = {}
     last_orphan_sweep = 0.0
     last_builder_prune = 0.0
+    prev_cpu = _read_proc_stat_cpu()
+    last_cap = workers
     with ThreadPoolExecutor(max_workers=workers) as pool:
         while True:
             for key, future in list(active.items()):
@@ -1396,8 +1470,21 @@ def run_eval_queue(cli, follow, workers=6):
             rows = read(STORE / "queue.json").get("build_ready", [])
             pass
             flaky_blocked = blocked_repos(STORE.parent)
+            curr_cpu = _read_proc_stat_cpu()
+            iowait_pct = _compute_iowait_pct(prev_cpu, curr_cpu)
+            if curr_cpu is not None:
+                prev_cpu = curr_cpu
+            lpc = _load_per_cpu()
             throttle = read(STORE / "throttle.json") if (STORE / "throttle.json").is_file() else {}
-            effective_workers = max(1, min(workers, int(throttle.get("eval_workers", workers))))
+            manual_cap = max(1, min(workers, int(throttle.get("eval_workers", workers))))
+            effective_workers = min(manual_cap, _adaptive_worker_cap(workers, iowait_pct, lpc, min_workers=4))
+            if effective_workers != last_cap:
+                print(
+                    f"[io-throttle] eval workers {last_cap} -> {effective_workers} "
+                    f"(iowait={iowait_pct}%, load/cpu={lpc})",
+                    flush=True,
+                )
+                last_cap = effective_workers
             ready_tasks = {}
             for row in rows:
                 if row["repository"].casefold() in flaky_blocked:
@@ -1576,6 +1663,7 @@ def run_eval_queue(cli, follow, workers=6):
                 active[key] = pool.submit(execute, target, agent, jobs, cli)
                 repo_load[repo] = repo_load.get(repo, 0) + 1
             save(campaign/"evaluation-status.json", dict(updated=time.time(), workers=workers,
+                 effective_workers=effective_workers, iowait_pct=iowait_pct, load_per_cpu=lpc,
                  accepted=accepted_task_count(STORE), target_reached=target_reached,
                  active=[dict(jobs=str(jobs), role=role) for jobs, role in sorted(set(active)|inherited)]))
             if target_reached and not active and not inherited:
