@@ -458,9 +458,40 @@ def prune_dind_images_and_cache(
     }
 
 
+def reap_orphan_sandbox_agy(*, max_age: int = 600, dry_run: bool = False) -> list[int]:
+    """Kill orphaned (ppid == 1) stale headless `agy --disable-slash-commands --sandbox` workers."""
+    my_uid = os.getuid()
+    ps = subprocess.run(
+        ["ps", "-u", str(my_uid), "-o", "pid=,ppid=,etimes=,args="],
+        capture_output=True,
+        text=True,
+    )
+    killed: list[int] = []
+    if ps.returncode != 0:
+        return killed
+    for line in ps.stdout.splitlines():
+        parts = line.strip().split(None, 3)
+        if len(parts) < 4:
+            continue
+        try:
+            pid, ppid, etimes = int(parts[0]), int(parts[1]), int(parts[2])
+        except ValueError:
+            continue
+        args = parts[3]
+        if ppid == 1 and etimes >= max_age and "--disable-slash-commands" in args and "--sandbox" in args:
+            killed.append(pid)
+            if not dry_run:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+    return killed
+
+
 def run_gc_cycle(state_dir: Path, *, dry_run: bool = False) -> dict:
     reaped_containers, live_mounts = reap_containers(state_dir, dry_run=dry_run)
     killed_git_pids, removed_locks = reap_orphan_git_io(state_dir, dry_run=dry_run)
+    killed_agy_pids = reap_orphan_sandbox_agy(dry_run=dry_run)
     removed_dirs, freed_bytes = clean_temp_dirs(state_dir, live_mounts, dry_run=dry_run)
     dind_stats = prune_dind_images_and_cache(state_dir, dry_run=dry_run)
     return {
@@ -468,6 +499,7 @@ def run_gc_cycle(state_dir: Path, *, dry_run: bool = False) -> dict:
         "dry_run": dry_run,
         "reaped_containers": reaped_containers,
         "killed_orphan_git_pids": killed_git_pids,
+        "killed_orphan_agy_pids": killed_agy_pids,
         "removed_shallow_locks": removed_locks,
         "removed_temp_dirs": removed_dirs,
         "freed_temp_mb": round(freed_bytes / (1024 * 1024), 2),
@@ -503,6 +535,7 @@ def main() -> None:
             if (
                 report["reaped_containers"]
                 or report["killed_orphan_git_pids"]
+                or report.get("killed_orphan_agy_pids")
                 or report["removed_temp_dirs"]
                 or report["removed_images"]
                 or report["builder_pruned"]

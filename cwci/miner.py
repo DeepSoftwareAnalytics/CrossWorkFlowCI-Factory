@@ -1983,7 +1983,7 @@ def request(endpoint, *, diff=False, token=_UNSET):
     if diff:
         args += ["-H", "Accept: application/vnd.github.diff"]
     env = dict(os.environ, GH_TOKEN=tok) if tok else None
-    proc = subprocess.run(args, capture_output=True, timeout=40, env=env)
+    proc = subprocess.run(args, capture_output=True, timeout=90, env=env)
     raw = proc.stdout.replace(b"\r\n", b"\n")
     header, _, body = raw.partition(b"\n\n")
     fields = dict(line.split(": ", 1) for line in header.decode(errors="replace").lower().splitlines()

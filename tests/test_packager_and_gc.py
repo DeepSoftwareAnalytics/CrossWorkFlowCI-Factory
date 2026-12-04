@@ -775,6 +775,22 @@ class ResourceGcTests(unittest.TestCase):
             "<TS> FAIL TestX (<DUR>) at /tmp/<TMP>/a.go on localhost:<PORT>",
         )
 
+    def test_reap_orphan_sandbox_agy_only_targets_stale_ppid1_sandbox(self):
+        from unittest import mock
+        from cwci import gc as gc_mod
+
+        fake_ps = (
+            "1001 1 720 /home/u/.local/bin/agy --disable-slash-commands --sandbox --model gemini-4-neon-high\n"
+            "1002 999 900 /home/u/.local/bin/agy --disable-slash-commands --sandbox --model gemini-4-neon-high\n"
+            "1003 1 900 /home/u/.local/bin/agy --conversation=abc\n"
+            "1004 1 120 /home/u/.local/bin/agy --disable-slash-commands --sandbox\n"
+        )
+        with mock.patch.object(gc_mod.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=fake_ps)):
+            with mock.patch.object(gc_mod.os, "kill") as kill_mock:
+                reaped = gc_mod.reap_orphan_sandbox_agy(max_age=600, dry_run=False)
+        self.assertEqual(reaped, [1001])
+        kill_mock.assert_called_once_with(1001, gc_mod.signal.SIGKILL)
+
 
 if __name__ == "__main__":
     import unittest
