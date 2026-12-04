@@ -297,9 +297,9 @@ def diff_files(diff):
     return files
 
 
-def _git(repo, *args):
-    return subprocess.run(["git", "--git-dir", str(repo), *args], capture_output=True, check=True,
-                          timeout=30).stdout
+def _git(repo, *args, timeout=30):
+    return subprocess.run(["git", "--git-dir", str(repo), "-c", "credential.helper=", *args],
+                          capture_output=True, check=True, timeout=timeout).stdout
 
 
 def fetch(endpoint):
@@ -308,12 +308,49 @@ def fetch(endpoint):
 
 
 class Sources:
-    def __init__(self, repository, repo, cache):
+    def __init__(self, repository, repo, cache, *, mirror=None):
         self.repository = repository
         self.repo = repo
         self.cache = cache
+        self.mirror = Path(mirror) if mirror is not None else None
         self.trees = {}
         self.remote_deferred = False
+        self._mirror_failed = set()
+
+    def _ensure_mirror_commit(self, sha):
+        """Fetch only commit+tree metadata (--filter=blob:none --depth=1) over Git protocol (0 GitHub API calls)."""
+        if self.mirror is None or sha in self._mirror_failed:
+            return False
+        if self.mirror.is_dir():
+            if subprocess.run(["git", "--git-dir", str(self.mirror), "cat-file", "-e", sha + "^{commit}"],
+                              capture_output=True).returncode == 0:
+                return True
+        lock_path = self.mirror.with_suffix(".lock")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with lock_path.open("a") as lockf:
+                fcntl.flock(lockf, fcntl.LOCK_EX)
+                if not self.mirror.is_dir():
+                    subprocess.run(["git", "init", "-q", "--bare", str(self.mirror)], check=True, capture_output=True, timeout=15)
+                    url = f"https://github.com/{self.repository}.git"
+                    subprocess.run(["git", "--git-dir", str(self.mirror), "config", "remote.origin.url", url],
+                                   check=True, capture_output=True, timeout=10)
+                    subprocess.run(["git", "--git-dir", str(self.mirror), "config", "remote.origin.promisor", "true"],
+                                   check=True, capture_output=True, timeout=10)
+                    subprocess.run(["git", "--git-dir", str(self.mirror), "config", "remote.origin.partialclonefilter", "blob:none"],
+                                   check=True, capture_output=True, timeout=10)
+                if subprocess.run(["git", "--git-dir", str(self.mirror), "cat-file", "-e", sha + "^{commit}"],
+                                  capture_output=True).returncode == 0:
+                    return True
+                subprocess.run(
+                    ["git", "--git-dir", str(self.mirror), "-c", "credential.helper=",
+                     "fetch", "-q", "--no-tags", "--depth=1", "--filter=blob:none", "origin", sha],
+                    check=True, capture_output=True, timeout=45,
+                )
+                return True
+        except (OSError, subprocess.SubprocessError):
+            self._mirror_failed.add(sha)
+            return False
 
     def fetch_optional(self, endpoint):
         if self.remote_deferred:
@@ -369,6 +406,21 @@ class Sources:
         path = self.cache / "trees" / (sha + ".json")
         if path.is_file():
             return json.loads(path.read_bytes())
+        if self._ensure_mirror_commit(sha):
+            try:
+                listing = _git(self.mirror, "ls-tree", "-rz", sha)
+            except subprocess.SubprocessError:
+                pass
+            else:
+                result = {}
+                for record in listing.split(b"\0"):
+                    if record:
+                        header, rpath = record.split(b"\t", 1)
+                        mode, kind, blob = header.split()
+                        if kind == b"blob" and mode.startswith(b"100"):
+                            result[rpath.decode(errors="surrogateescape")] = blob.decode()
+                save(path, result)
+                return result
         reply = self.fetch_optional(f"repos/{self.repository}/git/trees/{sha}?recursive=1")
         if reply is None:
             return {}
@@ -390,6 +442,14 @@ class Sources:
                         return ""
                     data = _git(self.repo, "cat-file", "blob", oid)
                 except subprocess.CalledProcessError:
+                    pass
+            if data is None and self.mirror is not None and self.mirror.is_dir():
+                try:
+                    raw_blob = _git(self.mirror, "cat-file", "blob", oid, timeout=45)
+                    if len(raw_blob) > 1024 * 1024:
+                        return ""
+                    data = raw_blob
+                except subprocess.SubprocessError:
                     pass
             if data is None:
                 reply = self.fetch_optional(f"repos/{self.repository}/git/blobs/{oid}")
@@ -1501,7 +1561,8 @@ def semantic_packet_evidence(row, minimum):
                 i=logs.rfind(fragment)
                 snippets.append(logs[max(0,i-350):i+650])
             reader = Sources(row["repository"], directory(row,"builds")/"source.git",
-                                     STORE/"semantic-source-cache"/row["repository"].replace("/", "__"))
+                                     STORE/"semantic-source-cache"/row["repository"].replace("/", "__"),
+                                     mirror=STORE/"semantic-git-mirrors"/(row["repository"].replace("/", "__")+".git"))
             visible = effective_lines(substantive_patch_summary(diff))
             if minimum > 0 and visible < minimum:
                 diff = reader.complete_diff(row["wrong"], row["right"], directory(row, "review-packets"))

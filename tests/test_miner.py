@@ -226,9 +226,9 @@ jobs:
 
         with tempfile.TemporaryDirectory() as tmp:
             with patch.object(harvest, "CACHE", Path(tmp)), patch.object(harvest, "api", side_effect=fake_api):
-                res = harvest.fast_repo_scan("org/empty", chunk=0)
+                res = harvest.fast_repo_scan("org/empty", chunk=0, include_push=False)
         self.assertEqual(res, 0)
-        self.assertFalse(any("/contents/" in ep or "/actions/workflows" in ep or "/commits/" in ep for ep in called))
+        self.assertFalse(any("/contents/" in ep or "/actions/workflows" in ep or "/commits/" in ep or "event=push" in ep for ep in called))
 
 
 if __name__ == "__main__":

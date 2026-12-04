@@ -1316,7 +1316,8 @@ def window(repo, week):
     mining_cfg = MINING_CONFIG.get("mining") or {}
     prefer_first = bool(mining_cfg.get("prefer_first_fail_on_streak", True))
     events = list(mining_cfg.get("events") or ["pull_request"])
-    if mining_cfg.get("include_non_default_branch_push", True) and "push" not in events:
+    want_push = mining_cfg.get("include_non_default_branch_push", True) if include_push is None else bool(include_push)
+    if want_push and "push" not in events:
         events.append("push")
     by_branch = defaultdict(lambda: defaultdict(dict))
     w_by_id = {w["id"]: w for w in out}
@@ -1413,7 +1414,7 @@ def _vet_single_workflow(repo, ref, w_id, w_path, w_name):
         raise
 
 
-def fast_repo_scan(repo, *, chunk=None, chunk_days=15, include_fix_prs=False):
+def fast_repo_scan(repo, *, chunk=None, chunk_days=15, include_fix_prs=False, include_push=None):
     """Runs-first repo-level fast scan using `/repos/{repo}/actions/runs`.
 
     Queries `/actions/runs` FIRST before fetching any `.github/workflows/*.yml` blobs so repos
@@ -1453,7 +1454,8 @@ def fast_repo_scan(repo, *, chunk=None, chunk_days=15, include_fix_prs=False):
     prefer_first = bool(mining_cfg.get("prefer_first_fail_on_streak", True))
     max_inspect = int(mining_cfg.get("max_pairs_to_inspect_per_repo", 16) or 16)
     events = list(mining_cfg.get("events") or ["pull_request"])
-    if mining_cfg.get("include_non_default_branch_push", True) and "push" not in events:
+    want_push = mining_cfg.get("include_non_default_branch_push", True) if include_push is None else bool(include_push)
+    if want_push and "push" not in events:
         events.append("push")
 
     max_pr_pages = max(1, int(mining_cfg.get("pages_per_event", 3) or 3))
@@ -1578,7 +1580,8 @@ def work(item):
             return
         if isinstance(week, str) and week.startswith("fast15-"):
             chunk_idx = int(week.split("-", 1)[1])
-            n = fast_repo_scan(repo, chunk=chunk_idx, chunk_days=15)
+            is_seed = repo.casefold() in {r.casefold() for r in (*FLAGSHIP_REPOS, *REPOS)}
+            n = fast_repo_scan(repo, chunk=chunk_idx, chunk_days=15, include_push=is_seed)
             save(eligibility, dict(policy=COVERAGE_POLICY, workflows=n))
             save(dest, dict(done=True, policy=COVERAGE_POLICY, replayable_workflows=n))
             return
