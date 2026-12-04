@@ -5,7 +5,7 @@
 
 ---
 
-## 高难纯 Linux CI/CD 题目清单（11 题 / 10 仓库 · 多容器 / 级联多提交 / 多 Workflow 回归）
+## 高难纯 Linux CI/CD 题目清单（12 题 / 11 仓库 · 多容器 / 级联多提交 / 多 Workflow 回归）
 
 | # | Task Slug | 仓库 & 架构拓扑 | 失败 → 修复范围 | GitHub Actions 失败 Run & Compare | QA (`nop`/`oracle`/`developer`) |
 |---|---|---|---|---|---|
@@ -20,3 +20,4 @@
 | 9 | `opentofu-opentofu-088ccd28-8e309ee7-c7c2cfadf3-9803a00294` | `opentofu/opentofu`<br>Go 1.27.1 | **6 commits / 7 files / 197L** | [Fail Run](https://github.com/opentofu/opentofu/actions/runs/35895999134) · [Compare](https://github.com/opentofu/opentofu/compare/088ccd28d5eb...8e309ee757e6) | `0.0` / `1.0` / `1.0` |
 | 10 | `sei-protocol-sei-chain-0ada2eba-6d8f4ad5-abaa57bda2-ad4d14144b` | `sei-protocol/sei-chain`<br>Go 1.27.4 | **5 files / 59L** | [Fail Run](https://github.com/sei-protocol/sei-chain/actions/runs/44114842784) · [Compare](https://github.com/sei-protocol/sei-chain/compare/0ada2eba9c83...6d8f4ad549f1) | `0.0` / `1.0` / `1.0` |
 | 11 | `tencentcloud-cubesandbox-fa21ae21-ff813eef-8ebbf832e3-63927c8754` | `TencentCloud/CubeSandbox`<br>Node 22 + **2 Workflows / 2 Jobs** | **13 files / 103L** | [Fail Run](https://github.com/TencentCloud/CubeSandbox/actions/runs/43697272425) · [Compare](https://github.com/TencentCloud/CubeSandbox/compare/fa21ae21262f...ff813eef8a4f) | `0.0` / `1.0` / `1.0` |
+| 12 | `tornadoweb-tornado-271542a3-a3e5ef67-30a092ade8-36a52c907e` | `tornadoweb/tornado`<br>Python 3.13 + **2 Workflows / 3 Jobs** | **3 files / 3L** | [Fail Run](https://github.com/tornadoweb/tornado/actions/runs/45422068277) · [Compare](https://github.com/tornadoweb/tornado/compare/271542a3e438...a3e5ef6754a2) | `0.0` / `1.0` / `1.0` |
