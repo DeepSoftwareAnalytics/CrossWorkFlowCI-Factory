@@ -916,6 +916,150 @@ class ResourceGcTests(unittest.TestCase):
             errs2, _ = linter.lint_task(td)
             self.assertEqual(errs2, [])
 
+    def test_publish_task_wires_behavioral_requirements_and_exported_identifiers_end_to_end(self):
+        import gzip, hashlib, json, subprocess, tempfile
+        from pathlib import Path
+        from cwci import auditor, linter, packager
+
+        # 1) Signature-changed private Go func & hand-written multi/exec white-box mock detection
+        sig_patch = (
+            "diff --git a/giga/evmonly/early_speculation.go b/giga/evmonly/early_speculation.go\n"
+            "--- a/giga/evmonly/early_speculation.go\n+++ b/giga/evmonly/early_speculation.go\n"
+            "@@ -1,3 +1,3 @@\n"
+            "-func newestAccountState(blocks []int, addr string) bool {\n"
+            "+func newestAccountState(blocks []int, addr string, prior int) bool {\n"
+        )
+        self.assertIn("newestAccountState", packager.extract_new_private_symbols(sig_patch))
+        kept_wb, _, wb_v = packager.scan_official_tests_quality(
+            ["server/utils/chat-quota.test.ts"],
+            {"server/utils/chat-quota.test.ts": b"const r = { incr: () => 1 };\n"},
+            {"server/utils/chat-quota.test.ts": b"const r = {\n  multi: () => {\n    return { exec: async () => [1] };\n  }\n};\n"},
+            set(),
+        )
+        self.assertEqual(kept_wb, [])
+        self.assertIn("server/utils/chat-quota.test.ts", wb_v)
+
+        # 2) End-to-end publish_task() wiring: exported constant + review behavioral_requirements -> instruction.md -> lint_task()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hi = root / "harbor-intake"
+            campaign = hi / "campaign-100"
+            build = hi / "builds" / "org__demo" / "pair"
+            git_dir = build / "source.git"
+            frozen = build / "workflow-build"
+            for d in (campaign, git_dir, frozen):
+                d.mkdir(parents=True)
+
+            # Create real local git repo with wrong_sha and right_sha
+            work = root / "work"
+            work.mkdir()
+            def _git(cwd, *args):
+                return subprocess.check_output(["git", "-C", str(cwd), *args], text=True).strip()
+            _git(work, "init", "-q")
+            _git(work, "config", "user.name", "Test")
+            _git(work, "config", "user.email", "test@example.com")
+            (work / "src").mkdir()
+            (work / "tests").mkdir()
+            (work / "src/chart.ts").write_text("export function parseChart(x: string) { return x; }\n")
+            (work / "tests/chart.test.ts").write_text("import { parseChart } from '../src/chart';\nexpect(parseChart('a')).toBe('a');\n")
+            _git(work, "add", "-A")
+            _git(work, "commit", "-qm", "wrong")
+            wrong_sha = _git(work, "rev-parse", "HEAD")
+
+            (work / "src/chart.ts").write_text(
+                "export const MAX_CHART_ROW_BYTES = 16384;\n"
+                "export function parseChart(x: string) { return x.slice(0, MAX_CHART_ROW_BYTES); }\n"
+            )
+            (work / "tests/chart.test.ts").write_text(
+                "import { parseChart, MAX_CHART_ROW_BYTES } from '../src/chart';\n"
+                "expect(MAX_CHART_ROW_BYTES).toBeGreaterThan(0);\n"
+                "expect(parseChart('a')).toBe('a');\n"
+            )
+            _git(work, "add", "-A")
+            _git(work, "commit", "-qm", "right")
+            right_sha = _git(work, "rev-parse", "HEAD")
+            patch_txt = _git(work, "diff", wrong_sha, right_sha)
+            subprocess.run(["git", "clone", "--bare", "-q", str(work), str(git_dir)], check=True)
+            (build / "developer.patch").write_text(patch_txt)
+
+            raw_log = b"FAIL tests/chart.test.ts\nAssertionError: payload overflow\n"
+            log_gz = root / "101.log.gz"
+            log_gz.write_bytes(gzip.compress(raw_log))
+            cand_path = root / "candidate.json"
+            cand = {
+                "repository": "org/demo",
+                "wrong": wrong_sha,
+                "right": right_sha,
+                "signatures": [["AssertionError: payload overflow"]],
+                "target_job": {"wrong_job": 101, "right_job": 202},
+                "workflows": [{
+                    "workflow": ".github/workflows/ci.yml",
+                    "fault_jobs": [{"id": 101, "name": "test", "conclusion": "failure",
+                                    "steps": [{"name": "Run vitest", "conclusion": "failure"}],
+                                    "log": str(log_gz), "log_sha256": hashlib.sha256(raw_log).hexdigest()}],
+                    "repair_jobs": [{"id": 202, "name": "test", "conclusion": "success"}],
+                }],
+            }
+            cand_path.write_text(json.dumps(cand))
+
+            plan = [{
+                "path": ".github/workflows/ci.yml",
+                "job": "test",
+                "name": "test",
+                "matrix": {},
+                "tools": {"node": "22"},
+                "steps": [{"kind": "run", "name": "Run vitest", "workdir": ".", "command": "npx vitest run",
+                           "shell": "bash", "explicit_shell": False, "env": {}}],
+            }]
+            plan_bytes = json.dumps(plan).encode()
+            (frozen / "workflow-plan.json").write_bytes(plan_bytes)
+            base_test_sh = b"#!/bin/bash\nset -eu\nlogs=/logs/verifier\nsuccess=1\necho 0 >\"$logs/reward.txt\"\necho \"$success\" >\"$logs/reward.txt\"\n"
+            (frozen / "test.sh").write_bytes(base_test_sh)
+
+            row = {
+                "repository": "org/demo",
+                "wrong": wrong_sha,
+                "right": right_sha,
+                "workflows": {".github/workflows/ci.yml": str(cand_path)},
+            }
+            pair_k = packager.pair_key(row)
+            (hi / "difficulty-reviews.json").write_text(json.dumps({
+                pair_k: {
+                    "decision": "hard",
+                    "reviewer": "semantic_model",
+                    "reason": "Cross-layer payload validation contract fix.",
+                    "regression_constraint": "Must preserve existing chart parsing behavior.",
+                    "evidence": {"failure": str(log_gz), "repair": str(build / "developer.patch")},
+                    "dependency_chain": ["A", "B", "C"],
+                    "edges": [{"producer": "A", "consumer": "B"}, {"producer": "B", "consumer": "C"}],
+                    "historical_error": "AssertionError: payload overflow",
+                    "behavioral_requirements": [
+                        "Oversized chart row payloads must be rejected cleanly.",
+                        "Modify src/chart.ts to add MAX_CHART_ROW_BYTES.",  # spoiler -> MUST be stripped!
+                    ],
+                }
+            }))
+
+            receipt = {
+                "generation": str(frozen),
+                "verifier_sha256": hashlib.sha256(base_test_sh).hexdigest(),
+                "plan_sha256": hashlib.sha256(plan_bytes).hexdigest(),
+                "fingerprint": "abcdef1234567890",
+                "image": "sha256:" + "1" * 64,
+                "tag": "hardci-env:test",
+                "bases": {"node:22-bookworm": "node:22-bookworm@sha256:" + "2" * 64},
+                "coverage": {"required": [".github/workflows/ci.yml"], "excluded": {}},
+            }
+
+            task_dir = packager.publish_task(row, build, receipt, campaign)
+            instr = (task_dir / "instruction.md").read_text(encoding="utf-8")
+            self.assertIn("## Behavioral Requirements", instr)
+            self.assertIn("Oversized chart row payloads must be rejected cleanly.", instr)
+            self.assertNotIn("Modify src/chart.ts", instr)
+            self.assertIn("Expected exported identifier: `MAX_CHART_ROW_BYTES`", instr)
+            errs, _ = linter.lint_task(task_dir)
+            self.assertEqual(errs, [], errs)
+
 
 if __name__ == "__main__":
     import unittest

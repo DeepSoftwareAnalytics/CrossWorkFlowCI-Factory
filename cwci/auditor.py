@@ -1641,7 +1641,7 @@ SCHEMA = object_schema(dict(
     decision={"type":"string","enum":["hard","simple","insufficient","outside_scope"]},
     reason=STRING, dependency_chain=ARRAY, edges={"type":"array","items":EDGE},
     regression_constraint=STRING, witness_lines=ARRAY, historical_error=STRING, sufficient_change=STRING,
-    incidental_changes=STRING, missing_queries=ARRAY))
+    incidental_changes=STRING, missing_queries=ARRAY, behavioral_requirements=ARRAY))
 RUBRIC = """Assess the difficulty of the repair needed for the archived failure. Isolate the necessary
 changes from refactors, formatting, generated output and unrelated features. Explain incidental_changes.
 Hard requires a genuine non-trivial engineering repair where the observable CI failure appears in downstream
@@ -1688,6 +1688,11 @@ edge i connects dependency_chain[i] -> dependency_chain[i+1]).
 When decision is insufficient because an unchanged intermediate component, caller, dispatcher or specific file:line
 range is missing from source_context, list up to 3 exact file paths, path:line anchors, or symbol identifiers in
 missing_queries; otherwise return [] for missing_queries.
+For behavioral_requirements: return [] in the vast majority of cases where the archived CI failure log and existing
+tests already fully specify the required behavior. ONLY when a hard fix legitimately involves a same-root-cause
+extended public behavioral invariant not printed directly in the failure log (e.g., cross-transport consistency or
+request boundary rejection semantics), return 1-2 concise purely black-box system-level invariant sentences; NEVER
+mention file paths, module/class/function names, concrete library APIs (such as multi()), or repair steps.
 """
 RUBRIC_VERSION = hashlib.sha256(RUBRIC.encode()).hexdigest()[:16]
 NON_LINUX_JOB_RE = re.compile(r"\b(?:windows|macos|darwin|ios|iphone|android|cuda|win32|win64)\b", re.I)
@@ -1769,7 +1774,16 @@ def check_result(result, packet, files):
         return None, "unverified_historical_error"
     if not witnesses:
         return None, "unverified_changed_line"
-    result = dict(result, historical_error=error, witness_lines=witnesses)
+    raw_br = result.get("behavioral_requirements") or []
+    clean_br = []
+    if isinstance(raw_br, list):
+        for s in raw_br:
+            txt = str(s or "").strip()
+            if txt and not core.validate_behavioral_requirements([txt]):
+                clean_br.append(txt)
+            if len(clean_br) >= 2:
+                break
+    result = dict(result, historical_error=error, witness_lines=witnesses, behavioral_requirements=clean_br)
     if not result["reason"].strip():
         return None, "missing_reason"
     if decision == "hard":

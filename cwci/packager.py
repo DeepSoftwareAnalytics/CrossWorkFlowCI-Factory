@@ -89,8 +89,9 @@ PRIVATE_TS_DEF_RE = re.compile(r"^\+\s*(?:private\s+(?:async\s+)?|async\s+)?func
 PRIVATE_JAVA_DEF_RE = re.compile(r"^\+\s*private\s+(?:static\s+)?[\w<>\[\], ?]+\s+([a-z][A-Za-z0-9_]{3,})\s*\(")
 WHITEBOX_INTERNAL_MOCK_RE = re.compile(
     r"(?:multi\s*:\s*(?:vi|jest)\.fn|\.mockReturnValue\([^)]*\bmulti\b|"
-    r"expect\([^)]*\.multi\)\.toHaveBeenCalled|expect\([^)]*\.exec\)\.toHaveBeenCalled)",
-    re.I,
+    r"expect\([^)]*\.multi\)\.toHaveBeenCalled|expect\([^)]*\.exec\)\.toHaveBeenCalled|"
+    r"(?:multi\s*:\s*(?:async\s*)?\([^)]*\)\s*=>|multi\s*\([^)]*\)\s*\{)[\s\S]{0,400}\bexec\s*:)",
+    re.I | re.S,
 )
 PRIVATE_SYMBOL_STOPWORDS = {
     "main", "init", "test", "setup", "teardown", "helper", "error", "string",
@@ -98,8 +99,104 @@ PRIVATE_SYMBOL_STOPWORDS = {
 }
 
 
+def _match_private_def(ext: str, body: str) -> str | None:
+    line = "+" + body
+    sym = None
+    if ext == ".go":
+        m = PRIVATE_GO_DEF_RE.match(line)
+        if m:
+            sym = m.group(1) or m.group(2)
+    elif ext == ".py":
+        m = PRIVATE_PY_DEF_RE.match(line)
+        if m and not m.group(1).startswith("__"):
+            sym = m.group(1)
+    elif ext == ".rs":
+        if not re.match(r"^\s*pub\b", body):
+            m = PRIVATE_RUST_DEF_RE.match(line)
+            if m:
+                sym = m.group(1)
+    elif ext in (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"):
+        if not re.match(r"^\s*export\b", body):
+            m = PRIVATE_TS_DEF_RE.match(line)
+            if m:
+                sym = m.group(1)
+    elif ext == ".java":
+        m = PRIVATE_JAVA_DEF_RE.match(line)
+        if m:
+            sym = m.group(1)
+    if sym and sym.lower() not in PRIVATE_SYMBOL_STOPWORDS:
+        return sym
+    return None
+
+
 def extract_new_private_symbols(patch_text: str) -> set[str]:
-    """Extract newly added unexported/private function or type names from production hunks in a unified diff."""
+    """Extract newly added OR signature-changed unexported/private definitions from production hunks."""
+    added_defs: dict[str, str] = {}
+    removed_defs: dict[str, str] = {}
+    removed_blob_parts: list[str] = []
+    cur_file = ""
+    in_test = False
+    for ln in (patch_text or "").splitlines():
+        if ln.startswith("diff --git "):
+            cur_file = ln.partition(" b/")[2].strip()
+            in_test = bool(TESTFILE.search(cur_file))
+            continue
+        if in_test or not cur_file:
+            continue
+        ext = Path(cur_file).suffix.lower()
+        if ln.startswith("-") and not ln.startswith("---"):
+            body = ln[1:]
+            removed_blob_parts.append(body)
+            sym = _match_private_def(ext, body)
+            if sym:
+                removed_defs[sym] = re.sub(r"\s+", " ", body.strip())
+            continue
+        if not ln.startswith("+") or ln.startswith("+++"):
+            continue
+        body = ln[1:]
+        sym = _match_private_def(ext, body)
+        if sym:
+            added_defs[sym] = re.sub(r"\s+", " ", body.strip())
+    removed_blob = "\n".join(removed_blob_parts)
+    result: set[str] = set()
+    for sym, sig in added_defs.items():
+        if sym in removed_defs:
+            # Unexported private helper whose signature changed in right_sha
+            if removed_defs[sym] != sig:
+                result.add(sym)
+        elif not re.search(rf"\b{re.escape(sym)}\b", removed_blob):
+            result.add(sym)
+    return result
+
+
+EXPORTED_TS_DEF_RE = re.compile(
+    r"^\+\s*export\s+(?:default\s+)?(?:declare\s+)?(?:async\s+)?"
+    r"(?:const|let|var|function|class|type|interface|enum)\s+([A-Za-z_][A-Za-z0-9_]{2,})\b"
+)
+EXPORTED_GO_DEF_RE = re.compile(
+    r"^\+\s*(?:func\s+(?:\([^)]*\)\s*)?([A-Z][A-Za-z0-9_]{2,})\s*[(\[]|"
+    r"(?:type|var|const)\s+([A-Z][A-Za-z0-9_]{2,})\b)"
+)
+EXPORTED_GO_CONST_ENTRY_RE = re.compile(r"^\+\s+([A-Z][A-Za-z0-9_]{3,})\s*(?:=|\b[A-Za-z_])")
+EXPORTED_RUST_DEF_RE = re.compile(
+    r"^\+\s*pub(?:\([^)]*\))?\s+(?:async\s+)?(?:const|fn|struct|enum|trait|type|static)\s+([A-Za-z_][A-Za-z0-9_]{2,})\b"
+)
+EXPORTED_PY_DEF_RE = re.compile(
+    r"^\+(?:(?:async\s+)?(?:def|class)\s+([A-Za-z][A-Za-z0-9_]{2,})\b|([A-Z][A-Z0-9_]{2,})\s*(?::[^=]+)?=)"
+)
+EXPORTED_JAVA_DEF_RE = re.compile(
+    r"^\+\s*public\s+(?:static\s+)?(?:final\s+)?(?:class|interface|enum|record|[\w<>\[\], ?]+)\s+([A-Za-z][A-Za-z0-9_]{2,})\b"
+)
+EXPORTED_SYMBOL_STOPWORDS = {
+    "default", "index", "config", "error", "errors", "result", "results",
+    "value", "values", "options", "props", "state", "type", "types", "data",
+    "test", "tests", "main", "init", "string", "number", "boolean", "object",
+    "handler", "client", "server", "context", "request", "response", "utils",
+}
+
+
+def extract_new_exported_symbols(patch_text: str) -> set[str]:
+    """Extract newly added public exported identifiers from non-test production hunks in a unified diff."""
     added: set[str] = set()
     removed_blob_parts: list[str] = []
     cur_file = ""
@@ -118,32 +215,78 @@ def extract_new_private_symbols(patch_text: str) -> set[str]:
             continue
         ext = Path(cur_file).suffix.lower()
         sym = None
-        if ext == ".go":
-            m = PRIVATE_GO_DEF_RE.match(ln)
+        if ext in (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"):
+            m = EXPORTED_TS_DEF_RE.match(ln)
+            if m:
+                sym = m.group(1)
+        elif ext == ".go":
+            m = EXPORTED_GO_DEF_RE.match(ln)
             if m:
                 sym = m.group(1) or m.group(2)
-        elif ext == ".py":
-            m = PRIVATE_PY_DEF_RE.match(ln)
-            if m and not m.group(1).startswith("__"):
-                sym = m.group(1)
+            else:
+                m2 = EXPORTED_GO_CONST_ENTRY_RE.match(ln)
+                if m2:
+                    sym = m2.group(1)
         elif ext == ".rs":
-            if not re.match(r"^\+\s*pub\b", ln):
-                m = PRIVATE_RUST_DEF_RE.match(ln)
-                if m:
-                    sym = m.group(1)
-        elif ext in (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"):
-            if not re.match(r"^\+\s*export\b", ln):
-                m = PRIVATE_TS_DEF_RE.match(ln)
-                if m:
-                    sym = m.group(1)
-        elif ext == ".java":
-            m = PRIVATE_JAVA_DEF_RE.match(ln)
+            m = EXPORTED_RUST_DEF_RE.match(ln)
             if m:
                 sym = m.group(1)
-        if sym and sym.lower() not in PRIVATE_SYMBOL_STOPWORDS:
+        elif ext == ".py":
+            m = EXPORTED_PY_DEF_RE.match(ln)
+            if m:
+                sym = m.group(1) or m.group(2)
+                if sym and sym.startswith("_"):
+                    sym = None
+        elif ext == ".java":
+            m = EXPORTED_JAVA_DEF_RE.match(ln)
+            if m:
+                sym = m.group(1)
+        if sym and sym.lower() not in EXPORTED_SYMBOL_STOPWORDS and core.BARE_EXPORTED_IDENT_RE.fullmatch(sym):
             added.add(sym)
     removed_blob = "\n".join(removed_blob_parts)
     return {s for s in added if not re.search(rf"\b{re.escape(s)}\b", removed_blob)}
+
+
+def find_expected_exported_identifiers(
+    kept_official_paths: list[str],
+    wrong_blobs: dict[str, bytes],
+    right_blobs: dict[str, bytes],
+    new_exported_symbols: set[str],
+    *,
+    git_dir: Path | None = None,
+    wrong_sha: str | None = None,
+    historical_logs_text: str = "",
+) -> list[str]:
+    """Find newly exported public identifiers referenced by kept official_tests.tar but absent from wrong_sha & logs."""
+    if not kept_official_paths or not new_exported_symbols:
+        return []
+    candidate_syms: set[str] = set()
+    for p in kept_official_paths:
+        r_txt = right_blobs.get(p, b"").decode("utf-8", errors="replace")
+        w_txt = wrong_blobs.get(p, b"").decode("utf-8", errors="replace")
+        w_lines = set(w_txt.splitlines())
+        added_blob = "\n".join(ln for ln in r_txt.splitlines() if ln not in w_lines)
+        for sym in new_exported_symbols:
+            if (
+                re.search(rf"\b{re.escape(sym)}\b", added_blob)
+                and not re.search(rf"\b{re.escape(sym)}\b", w_txt)
+                and not (historical_logs_text and re.search(rf"\b{re.escape(sym)}\b", historical_logs_text))
+            ):
+                candidate_syms.add(sym)
+    if not candidate_syms:
+        return []
+    result: list[str] = []
+    for sym in sorted(candidate_syms):
+        if git_dir is not None and wrong_sha:
+            chk = subprocess.run(
+                ["git", "-C", str(git_dir), "grep", "-q", "-w", sym, wrong_sha],
+                capture_output=True,
+                check=False,
+            )
+            if chk.returncode == 0:
+                continue
+        result.append(sym)
+    return result
 
 
 def scan_official_tests_quality(
@@ -721,7 +864,10 @@ def _batch_read_blobs(git_dir, oids):
     return blobs
 
 
-def build_anti_tamper_guard(git_dir, wrong_sha, right_sha, tests_dir, base_script, *, return_meta=False, patch_bytes=None):
+def build_anti_tamper_guard(
+    git_dir, wrong_sha, right_sha, tests_dir, base_script, *,
+    return_meta=False, patch_bytes=None, historical_logs_text="",
+):
     """Build protected-zone rollback archive + anti-reward-hacking probe and inject into test.sh."""
     wrong_tree = _tree_blobs(git_dir, wrong_sha)
     right_tree = _tree_blobs(git_dir, right_sha)
@@ -794,6 +940,16 @@ def build_anti_tamper_guard(git_dir, wrong_sha, right_sha, tests_dir, base_scrip
     }
     official_test_paths, private_symbol_violations, whitebox_mock_violations = scan_official_tests_quality(
         raw_official_test_paths, official_wrong_blobs, official_right_blobs, new_private_syms
+    )
+    new_exported_syms = extract_new_exported_symbols(diff_text)
+    expected_exported_identifiers = find_expected_exported_identifiers(
+        official_test_paths,
+        official_wrong_blobs,
+        official_right_blobs,
+        new_exported_syms,
+        git_dir=Path(git_dir),
+        wrong_sha=wrong_sha,
+        historical_logs_text=historical_logs_text,
     )
 
     if rollback_paths:
@@ -971,6 +1127,7 @@ fi
         official_tests_deleted_files=len(official_deleted_tests),
         private_symbol_violations=private_symbol_violations,
         whitebox_mock_violations=whitebox_mock_violations,
+        expected_exported_identifiers=expected_exported_identifiers,
         absent_runner_configs_guarded=len(absent_configs),
         protected_tests_count=len(protected_tests),
         guard_files_count=len(guard_files),
@@ -1011,6 +1168,10 @@ def publish_task(row, build, receipt, campaign):
             (staging/name).mkdir()
         candidates = [json.loads(Path(path).read_bytes()) for path in sorted(set(row["workflows"].values()))]
         render_task_instruction(candidates, staging)
+        historical_logs_text = "\n".join(
+            lp.read_text(encoding="utf-8", errors="replace")
+            for lp in sorted((staging / "environment" / "ci_context" / "logs").glob("*.log"))
+        )
         coverage = receipt["coverage"]
         if coverage.get("scope_file"):
             scope = Path(coverage["scope_file"]).read_bytes()
@@ -1073,15 +1234,34 @@ network_mode = "no-network"
         save(staging/"workflow-plan.json",plan)
         guarded_script, guard_meta = build_anti_tamper_guard(
             build/"source.git", row["wrong"], row["right"], staging/"tests", script,
-            return_meta=True, patch_bytes=patch_bytes,
+            return_meta=True, patch_bytes=patch_bytes, historical_logs_text=historical_logs_text,
         )
         if needs_git_snapshot(plan) or b"historical-tracked.z" in script or b"historical-tracked.z" in guarded_script:
             write_tracked_paths(build, row["wrong"], staging)
             ht_path = staging / "tests/historical-tracked.z"
             if not ht_path.is_file() or ht_path.stat().st_size == 0:
                 raise ValueError(f"Failed to materialize non-empty historical-tracked.z for {slug}")
-        pass
         reviews_file = campaign.parent / "difficulty-reviews.json"
+        br_list: list[str] = []
+        if reviews_file.is_file():
+            try:
+                _rev_doc = json.loads(reviews_file.read_bytes()).get(pair_key(row)) or {}
+                for _s in (_rev_doc.get("behavioral_requirements") or ()):
+                    _txt = str(_s or "").strip()
+                    if _txt and not core.validate_behavioral_requirements([_txt]):
+                        br_list.append(_txt)
+                    if len(br_list) >= 2:
+                        break
+            except Exception:
+                br_list = []
+        exp_idents = list(guard_meta.get("expected_exported_identifiers") or ())
+        if br_list or exp_idents:
+            render_task_instruction(
+                candidates,
+                staging,
+                behavioral_requirements=br_list,
+                expected_exported_identifiers=exp_idents,
+            )
         stage2_doc = verify_pre_packaging(
             row,
             receipt,

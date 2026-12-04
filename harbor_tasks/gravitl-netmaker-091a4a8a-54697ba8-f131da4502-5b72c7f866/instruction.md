@@ -17,3 +17,6 @@ The repository is available at `/app`, checked out at the failing commit. The li
 1. Read the logs for every failed job. Use them and the source in `/app` to identify the cause of each observed failure.
 2. Repair the repository so that every originally failing check executes and passes. Preserve the behavior covered by its tests and assertions.
 3. Keep the other required CI checks passing. Do not skip or disable checks, weaken assertions, suppress failures, or modify the benchmark verifier.
+
+## Behavioral Requirements
+- Relayed non-exit peers must not retain direct exit routes when egress bypass rules apply.
