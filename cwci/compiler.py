@@ -2658,7 +2658,7 @@ def warm_commands(step):
             elif re.match(r"pnpm install(?: |$)", line) and not re.search(r"[;|&`$()<>]", line):
                 result.append("(cd "+work+" && timeout 240 " + line + " --ignore-scripts || true)")
             elif re.match(r"yarn(?: install)?(?: |$)", line) and not re.search(r"[;|&`$()<>]", line) and not re.match(r"yarn (?:test|lint|build|check|typecheck|fmt|format)\b", line):
-                result.append("(cd "+work+" && timeout 240 (command -v corepack >/dev/null 2>&1 && corepack enable && corepack prepare --activate || true) && timeout 240 yarn install --ignore-scripts || true)")
+                result.append("(cd "+work+" && timeout 240 bash -c 'command -v corepack >/dev/null 2>&1 && corepack enable && corepack prepare --activate || true' && timeout 240 yarn install --ignore-scripts || true)")
             elif re.fullmatch(r"make [a-zA-Z0-9_.-]*(?:install|deps)[a-zA-Z0-9_.-]*", line):
                 result.append("(cd "+work+" && timeout 240 " + line + " || true)")
             elif re.match(r"(?:[\w./-]*python[\w.-]* -m |[\w./-]+/)?pip(?:3)? install\b", line):
@@ -2734,7 +2734,7 @@ def warm_script(plan, inputs):
                 commands.append(
                     "(cd -- " + shlex.quote(directory)
                     + " && (command -v corepack >/dev/null 2>&1 && (corepack enable && corepack prepare --activate) || true)"
-                    + " && timeout 240 (yarn install --immutable --ignore-scripts || yarn install --ignore-scripts) || true)"
+                    + " && timeout 240 bash -c 'yarn install --immutable --ignore-scripts || yarn install --ignore-scripts' || true)"
                 )
             for directory in directories(inputs, {"package.json"}):
                 if directory not in locked_dirs and directory not in yarn_dirs:

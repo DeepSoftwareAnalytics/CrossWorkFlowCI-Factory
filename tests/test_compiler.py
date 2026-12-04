@@ -1172,6 +1172,8 @@ runs:
             },
         ]
         ws = warm_script(plan, {"files": {"package.json": "a", "yarn.lock": "b", "pnpm-lock.yaml": "c", "uv.lock": "d"}})
+        import subprocess
+        subprocess.run(["bash", "-n"], input=ws, text=True, check=True)
         self.assertIn("COREPACK_HOME=/opt/eco-cache/corepack", ws)
         self.assertIn("YARN_CACHE_FOLDER=/opt/npm-cache/yarn", ws)
         self.assertIn("corepack prepare --activate", ws)
