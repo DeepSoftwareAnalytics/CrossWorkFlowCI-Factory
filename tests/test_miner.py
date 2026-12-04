@@ -214,6 +214,22 @@ jobs:
                 self.assertTrue(budget["tokens"][pool[1][0]].get("cooldown_until"))
                 core.set_active_gh_token(None)
 
+    def test_fast_repo_scan_is_runs_first_and_skips_workflow_yaml_fetches_when_empty(self):
+        called = []
+        def fake_api(ep):
+            called.append(ep)
+            if ep == "repos/org/empty":
+                return {"full_name": "org/empty", "archived": False, "fork": False, "stargazers_count": 1000, "size": 5000, "default_branch": "main"}
+            if ep.startswith("repos/org/empty/actions/runs"):
+                return {"workflow_runs": []}
+            raise AssertionError("Unexpected expensive API call on empty repo: " + ep)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(harvest, "CACHE", Path(tmp)), patch.object(harvest, "api", side_effect=fake_api):
+                res = harvest.fast_repo_scan("org/empty", chunk=0)
+        self.assertEqual(res, 0)
+        self.assertFalse(any("/contents/" in ep or "/actions/workflows" in ep or "/commits/" in ep for ep in called))
+
 
 if __name__ == "__main__":
     import unittest

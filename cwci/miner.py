@@ -1386,19 +1386,58 @@ def window(repo, week):
     return len(out)
 
 
-def fast_repo_scan(repo, *, chunk=None, chunk_days=15):
-    """Repo-level fast scan using `/repos/{repo}/actions/runs` (3-4 API calls per slice vs ~160 per-workflow-week).
+def _vet_single_workflow(repo, ref, w_id, w_path, w_name):
+    """Lazily fetch and offline-vet a single workflow YAML only after it yields a fail->pass pair."""
+    if not w_path or not w_path.startswith(".github/workflows/"):
+        return None
+    if STOP_WORDS.search(w_path) or STOP_WORDS.search(w_name or ""):
+        return None
+    try:
+        c = cached(repo + ref + w_path, lambda: api(f"repos/{repo}/contents/{w_path}?ref={ref}"))
+        if not isinstance(c, dict) or not c.get("content") or not c.get("sha"):
+            return None
+        invalid = HARVEST_STORE / "unparseable-workflows" / (c["sha"] + ".json")
+        if invalid.is_file():
+            return None
+        try:
+            cost = vet_workflow_offline(base64.b64decode(c["content"]).decode())
+        except yaml.YAMLError as exc:
+            save(invalid, dict(repository=repo, path=w_path, sha=c["sha"], reason=str(exc)))
+            return None
+        return dict(id=w_id, path=w_path, name=w_name or w_path, cost=cost)
+    except Ineligible:
+        return None
+    except RuntimeError as e:
+        if "HTTP 404" in str(e):
+            return None
+        raise
 
-    When `chunk` is None, scans the latest runs in the rolling 90-day window (`fast90`).
-    When `chunk` is an integer 0..5, scans the 15-day slice `[now - (chunk+1)*15 + 1 .. now - chunk*15]`
-    so high-traffic flagship repos (polars, gitea, duckdb, grafana, etcd, etc.) are excavated across
-    the full 90-day GitHub log retention window instead of stopping after the most recent 1-2 days.
+
+def fast_repo_scan(repo, *, chunk=None, chunk_days=15, include_fix_prs=False):
+    """Runs-first repo-level fast scan using `/repos/{repo}/actions/runs`.
+
+    Queries `/actions/runs` FIRST before fetching any `.github/workflows/*.yml` blobs so repos
+    with zero fail->pass PR pairs in a 15-day slice cost only 2-3 API calls instead of 15-25.
+    Workflow YAML files are fetched lazily ONLY for workflows that actually produced candidate pairs.
     """
-    out = workflows(repo)
-    if not out:
+    if repo.casefold() in EXCLUDE_REPOS:
         return 0
-    w_by_id = {w["id"]: w for w in out}
-    default_branch = cached(repo, lambda: api("repos/" + repo)).get("default_branch", "")
+    sel_cfg = MINING_CONFIG.get("repo_selection") or {}
+    min_stars = int(sel_cfg.get("min_stars", 300))
+    min_size_kb = int(sel_cfg.get("min_size_kb", 1500))
+    md = cached(repo, lambda: api("repos/" + repo))
+    if (
+        not isinstance(md, dict)
+        or md.get("archived")
+        or md.get("fork")
+        or int(md.get("stargazers_count", 0) or 0) < min_stars
+        or int(md.get("size", 2000) or 0) < min_size_kb
+    ):
+        return 0
+    repo = md["full_name"]
+    if repo.casefold() in EXCLUDE_REPOS:
+        return 0
+    default_branch = md.get("default_branch", "") or "main"
     rolling_days = int((MINING_CONFIG.get("window") or {}).get("rolling_days", 90))
     now = datetime.now(timezone.utc).date()
     oldest = now - timedelta(days=max(1, rolling_days - 1))
@@ -1409,7 +1448,7 @@ def fast_repo_scan(repo, *, chunk=None, chunk_days=15):
         end = now - timedelta(days=chunk * chunk_days)
         start = max(oldest, end - timedelta(days=chunk_days - 1))
         if end < oldest:
-            return len(out)
+            return 1
     mining_cfg = MINING_CONFIG.get("mining") or {}
     prefer_first = bool(mining_cfg.get("prefer_first_fail_on_streak", True))
     max_inspect = int(mining_cfg.get("max_pairs_to_inspect_per_repo", 16) or 16)
@@ -1420,15 +1459,24 @@ def fast_repo_scan(repo, *, chunk=None, chunk_days=15):
     max_pr_pages = max(1, int(mining_cfg.get("pages_per_event", 3) or 3))
     groups = defaultdict(dict)
     by_branch = defaultdict(lambda: defaultdict(dict))
+    wf_meta: dict[int, tuple[str, str]] = {}
+    saw_any_run = False
     for ev in events:
         max_pages = 1 if ev == "push" else max_pr_pages
         for page in range(1, max_pages + 1):
             ep = f"repos/{repo}/actions/runs?event={ev}&status=completed&created={start}..{end}&per_page=100&page={page}"
             batch = cached(ep, lambda e=ep: api(e)).get("workflow_runs") or []
+            if batch:
+                saw_any_run = True
             for r in batch:
                 wid = r.get("workflow_id")
-                if wid not in w_by_id:
+                wpath = r.get("path") or ""
+                wname = r.get("name") or ""
+                if not wid or not wpath.startswith(".github/workflows/"):
                     continue
+                if STOP_WORDS.search(wpath) or STOP_WORDS.search(wname):
+                    continue
+                wf_meta.setdefault(wid, (wpath, wname))
                 origin = (r.get("head_repository") or {}).get("full_name") or repo
                 branch = r.get("head_branch") or ""
                 if r.get("event") != ev or not branch:
@@ -1446,7 +1494,6 @@ def fast_repo_scan(repo, *, chunk=None, chunk_days=15):
 
     raw_pairs = []
     for (wid, ev, origin, branch, prs), group in groups.items():
-        w = w_by_id[wid]
         runs = sorted(group.values(), key=lambda x: (x["created_at"], x["id"]))
         streak = []
         for r in runs:
@@ -1457,20 +1504,12 @@ def fast_repo_scan(repo, *, chunk=None, chunk_days=15):
                 if int(r.get("run_attempt") or 1) != 1:
                     streak = []
                     continue
-                raw_pairs.append((len(streak), r.get("created_at") or "", w, streak[0], streak[-1], r))
+                raw_pairs.append((len(streak), r.get("created_at") or "", wid, streak[0], streak[-1], r))
                 streak = []
             else:
                 streak = []
 
-    raw_pairs.sort(key=lambda item: (item[0], item[1]), reverse=True)
-    for streak_len, _ts, w, first_f, last_f, good_r in raw_pairs[:max_inspect]:
-        if prefer_first and streak_len >= 2 and first_f["head_sha"] != last_f["head_sha"]:
-            ok_span = inspect_pair(repo, w, first_f, good_r, meta=dict(fail_streak=streak_len, mining_path="path_b_streak_span"))
-            if not ok_span:
-                inspect_pair(repo, w, last_f, good_r, meta=dict(fail_streak=streak_len, mining_path="path_a_pr_step"))
-        else:
-            inspect_pair(repo, w, last_f, good_r, meta=dict(fail_streak=streak_len, mining_path="path_a_pr_step"))
-
+    seesaw_pairs = []
     for sha_map in by_branch.values():
         ordered_shas = sorted(sha_map.keys(), key=lambda s: min(r["created_at"] for r in sha_map[s].values()))
         for idx in range(len(ordered_shas) - 2):
@@ -1483,13 +1522,44 @@ def fast_repo_scan(repo, *, chunk=None, chunk_days=15):
             f2 = [wid for wid in common if m1[wid]["conclusion"] == "success" and m2[wid]["conclusion"] == "failure" and m3[wid]["conclusion"] == "success"]
             if f1 and f2:
                 for wid in f1:
-                    inspect_pair(repo, w_by_id[wid], m1[wid], m3[wid], meta=dict(seesaw=True, mining_path="path_c_seesaw"))
+                    seesaw_pairs.append((wid, m1[wid], m3[wid]))
                 for wid in f2:
-                    inspect_pair(repo, w_by_id[wid], m2[wid], m3[wid], meta=dict(seesaw=True, mining_path="path_c_seesaw"))
+                    seesaw_pairs.append((wid, m2[wid], m3[wid]))
 
-    if chunk in (None, 0):
-        mine_fix_prs(repo, out, oldest.isoformat())
-    return len(out)
+    # Lazily fetch & vet ONLY the workflow YAML files that actually produced candidate pairs!
+    vetted: dict[int, dict | None] = {}
+    def get_vetted(wid):
+        if wid not in vetted:
+            wpath, wname = wf_meta[wid]
+            vetted[wid] = _vet_single_workflow(repo, default_branch, wid, wpath, wname)
+        return vetted[wid]
+
+    raw_pairs.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    for streak_len, _ts, wid, first_f, last_f, good_r in raw_pairs[:max_inspect]:
+        w = get_vetted(wid)
+        if not w:
+            continue
+        if prefer_first and streak_len >= 2 and first_f["head_sha"] != last_f["head_sha"]:
+            ok_span = inspect_pair(repo, w, first_f, good_r, meta=dict(fail_streak=streak_len, mining_path="path_b_streak_span"))
+            if not ok_span:
+                inspect_pair(repo, w, last_f, good_r, meta=dict(fail_streak=streak_len, mining_path="path_a_pr_step"))
+        else:
+            inspect_pair(repo, w, last_f, good_r, meta=dict(fail_streak=streak_len, mining_path="path_a_pr_step"))
+
+    for wid, bad_r, good_r in seesaw_pairs:
+        w = get_vetted(wid)
+        if w:
+            inspect_pair(repo, w, bad_r, good_r, meta=dict(seesaw=True, mining_path="path_c_seesaw"))
+
+    if include_fix_prs and chunk in (None, 0):
+        out = workflows(repo)
+        if out:
+            mine_fix_prs(repo, out, oldest.isoformat())
+            return len(out)
+    # Return 0 only if the repo has zero Actions runs at all in chunk 0 (avoids scanning empty repos across 6 slices).
+    if not saw_any_run and chunk in (None, 0):
+        return 0
+    return max(1, sum(1 for v in vetted.values() if v))
 
 
 def work(item):
@@ -2208,19 +2278,19 @@ def schedule(progress, now, polling):
     if len(prioritized_jobs) < WORKERS * 6:
         _enqueue_fast15(other_seed_repos, chunks=range(6))
 
-    # Priority 3: Deep per-workflow weekly sweeps strictly across our 240 curated seed repos (never legacy junk repos).
-    if len(prioritized_jobs) < WORKERS * 4:
-        _enqueue_tier(flagship_repos, range(13))
-    if len(prioritized_jobs) < WORKERS * 4:
-        _enqueue_tier(other_seed_repos, range(13))
-
-    # Priority 4: once the curated seeds are fully excavated, spend idle quota on search-discovered
-    # active repositories (stars >= 500, recently pushed), most-recent 15-day slice first.
+    # Priority 3: Fast 15-day repo-level excavation across search-discovered active repositories
+    # (runs-first lazy scan: 2-3 API calls for empty repos, zero wasted workflow YAML downloads!).
     discovered_limit = max(0, int(os.environ.get("HARDCI_DISCOVERED_LIMIT", "3000")))
-    if discovered_limit and len(prioritized_jobs) < WORKERS * 2:
+    if discovered_limit and len(prioritized_jobs) < WORKERS * 6:
         discovered = [r for r in read(HARVEST_STORE / "repositories.json", {}).get("repos", [])
                       if isinstance(r, str) and r.casefold() not in seed_set][:discovered_limit]
         _enqueue_fast15(discovered, chunks=range(6))
+
+    # Priority 4: Fallback deep per-workflow weekly sweeps across curated seeds only when fast15 queue is empty.
+    if len(prioritized_jobs) < WORKERS * 2:
+        _enqueue_tier(flagship_repos, range(13))
+    if len(prioritized_jobs) < WORKERS * 2:
+        _enqueue_tier(other_seed_repos, range(13))
 
     return [], deque(prioritized_jobs)
 
