@@ -1514,6 +1514,26 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             self.assertIn("cargo test", txt)
         self.assertGreaterEqual(gha_packager.MAX_VERIFIER_SEC, 1200.0)
 
+    def test_v634_matrix_pin_never_overwrites_disjoint_job_axis(self) -> None:
+        import yaml
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            (repo / ".github" / "workflows").mkdir(parents=True)
+            (repo / ".github" / "workflows" / "tests.yml").write_text(
+                "name: tests\non: [push]\njobs:\n"
+                "  mysql:\n    runs-on: ubuntu-latest\n    strategy:\n      matrix:\n        dbversion: ['mysql:8', 'mysql:9']\n    steps:\n      - run: echo mysql\n"
+                "  mariadb:\n    runs-on: ubuntu-latest\n    strategy:\n      matrix:\n        dbversion: ['mariadb:10.11', 'mariadb:11.4']\n    steps:\n      - run: echo mariadb\n",
+                encoding="utf-8",
+            )
+            out = Path(td) / "out"
+            normalize_repo_workflows(
+                repo, out, runner_label="ci-runner",
+                matrix_pin={"dbversion": ["mysql:9", "postgres:latest"]},
+            )
+            doc = yaml.safe_load((out / "tests.yml").read_text(encoding="utf-8"))
+            self.assertEqual(doc["jobs"]["mysql"]["strategy"]["matrix"]["dbversion"], ["mysql:9"])
+            self.assertEqual(doc["jobs"]["mariadb"]["strategy"]["matrix"]["dbversion"], ["mariadb:10.11"])
+
 
 if __name__ == "__main__":
     unittest.main()

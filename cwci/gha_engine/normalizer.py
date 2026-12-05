@@ -348,7 +348,12 @@ def _filter_matrix_non_linux(
             if pk in matrix:
                 if pk != "include" and isinstance(matrix[pk], list) and isinstance(pv, list):
                     inter = [v for v in matrix[pk] if v in pv]
-                    matrix[pk] = inter if inter else copy.deepcopy(pv)
+                    if inter:
+                        matrix[pk] = inter
+                    elif len(matrix[pk]) > 1:
+                        # Disjoint axis across sibling jobs (e.g. mariadb/tidb vs mysql/postgres `dbversion`):
+                        # NEVER inject foreign job values; pin to this job's own first value instead.
+                        matrix[pk] = [matrix[pk][0]]
                 else:
                     matrix[pk] = copy.deepcopy(pv)
         if "include" in matrix and "include" not in matrix_pin and isinstance(matrix["include"], list):

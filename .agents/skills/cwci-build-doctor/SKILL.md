@@ -224,6 +224,10 @@ Whenever you see one of these signatures (or a close variant), fix it structural
 38. **Heavy multi-workflow DB `services:` suites cut off at 85–90% completion by 840s/900s Verifier cap (`grokability/snipe-it` `mysql:5.7` + `sqlite` reached `6,344 / 7,169` PHPUnit tests at 840s!)**:
     - **Fix**: Raise Engine B `gha_packager.MAX_VERIFIER_SEC` from `900.0 -> 1200.0` (20m) and `verify_spec.json` `timeout_sec` from `840 -> 1140` (19m), wired via `eff_max_ver_sec` in `packager.py` without changing legacy Engine A `MAX_VERIFIER_SEC` (`v6.33`).
 
+39. **`matrix_pin` overwrites disjoint sibling-job matrix axes with foreign DB images (`go-gorm/gorm` `mariadb` & `tidb` given `postgres:latest` and `mysql:9`!)**:
+    - **Cause**: `_normalize_matrix` did `matrix[pk] = inter if inter else copy.deepcopy(pv)`. When `mysql` & `postgres` jobs shared the axis name `dbversion` with `mariadb` & `tidb`, empty intersection replaced `mariadb`/`tidb`'s images with `mysql:9` & `postgres:latest`.
+    - **Fix**: When `inter` is empty, NEVER overwrite with foreign `pv`; keep `[matrix[pk][0]]` (the job's own first valid value) (`v6.34`).
+
 ---
 
 ## 4. Safe Reset & Rebuild Procedure (After Deploying a Code Fix)
