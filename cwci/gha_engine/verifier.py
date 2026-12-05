@@ -238,7 +238,7 @@ def _apply_patch(repo_dir: Path, patch_text: str) -> tuple[bool, str]:
     if not patch_text.strip():
         return True, "empty patch (nop)"
     proc = subprocess.run(
-        ["git", "apply", "--whitespace=nowarn", "-"],
+        ["git", "-c", "core.autocrlf=false", "apply", "--whitespace=nowarn", "-"],
         cwd=repo_dir,
         input=patch_text,
         stdout=subprocess.PIPE,
@@ -246,7 +246,18 @@ def _apply_patch(repo_dir: Path, patch_text: str) -> tuple[bool, str]:
         text=True,
     )
     if proc.returncode != 0:
-        return False, proc.stdout or ""
+        # Fallback for CRLF/line-ending drift on Windows-authored files (e.g. .sql fixtures)
+        proc2 = subprocess.run(
+            ["git", "-c", "core.autocrlf=false", "apply", "--ignore-space-change", "--ignore-whitespace", "-"],
+            cwd=repo_dir,
+            input=patch_text,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        if proc2.returncode != 0:
+            return False, proc.stdout or proc2.stdout or ""
+        proc = proc2
     _commit_if_dirty(repo_dir, "agent-patch")
     return True, proc.stdout or ""
 

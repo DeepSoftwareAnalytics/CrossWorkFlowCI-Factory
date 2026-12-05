@@ -1805,6 +1805,9 @@ def record_once_freeze_image(
             "--cpus", os.environ.get("CWCI_GHA_JOB_CPUS", "8"),
             "--memory", os.environ.get("CWCI_GHA_JOB_MEMORY", "16g"),
             "-e", "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1",
+            "-e", "DOTNET_gcServer=0",
+            "-e", "DOTNET_GCHeapCount=4",
+            "-e", "DOTNET_EnableDiagnostics=0",
             "-e", "RUNNER_ALLOW_RUNASROOT=1",
             "-e", "DEBIAN_FRONTEND=noninteractive",
             "-e", "CI=true",
@@ -1831,7 +1834,10 @@ def record_once_freeze_image(
             "-v", f"{stage_dir}:/_cwci_stage:ro",
         ]
         if enable_rec_dood:
-            docker_cmd.extend(["-v", "/var/run/docker.sock:/var/run/docker.sock"])
+            docker_cmd.extend([
+                "-v", "/var/run/docker.sock:/var/run/docker.sock",
+                "-e", "SYSTEM_RUNNER_SERVER_ALLOW_DIND=true",
+            ])
         if proxy_url:
             docker_cmd.extend([
                 "-e", f"http_proxy={proxy_url}",
@@ -1948,8 +1954,8 @@ env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY PATH="$REC_PATH" \
   --artifact-output-dir /_rec/art \\
   --log-output-dir /_rec/logs \\
   --runner-directory /_rec/run \\
-  --var system.runner.server.allow_dind=false \\
-  push 2>&1 | tee /_cwci_stage/rc_out.log /_rec/rc_out.log || true
+  --var system.runner.server.allow_dind={'true' if enable_rec_dood else 'false'} \\
+  push 2>&1 | tee /_rec/rc_out.log || true
 [ -n "${{LAS_PID:-}}" ] && kill "$LAS_PID" 2>/dev/null || true
 
 if [ -d /_rec/run/_tool ]; then
@@ -1982,13 +1988,11 @@ echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitiz
             _reap_record_service_resources(run_id, cname)
 
         rc_log_host = stage_dir / "rc_out.log"
+        subprocess.run(
+            ["docker", "cp", f"{cname}:/_rec/rc_out.log", str(rc_log_host)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=30,
+        )
         rc_txt = rc_log_host.read_text(encoding="utf-8", errors="replace") if rc_log_host.is_file() else ""
-        if not rc_txt and aux_wfs and out_meta is not None:
-            rc_res = subprocess.run(
-                ["docker", "exec", cname, "sh", "-c", "cat /_rec/rc_out.log 2>/dev/null || true"],
-                capture_output=True, text=True, timeout=30,
-            )
-            rc_txt = rc_res.stdout or ""
 
         # Fail-fast BEFORE expensive sanitize + 15GB `docker commit` + Harbor `nop`/`oracle` if the primary
         # workflow on `right_sha` (`repair.tar`) already failed online without a repairable missing-lib/tool error.

@@ -560,6 +560,9 @@ def run_workflows_airgapped(
             env["PATH"] = f"{epaths.shim_dir}:{env.get('PATH', '')}"
             env["SYSTEM_RUNNER_SERVER_ALLOW_DIND"] = "true"
             env["DOTNET_SYSTEM_GLOBALIZATION_INVARIANT"] = "1"
+            env["DOTNET_gcServer"] = "0"
+            env["DOTNET_GCHeapCount"] = "4"
+            env["DOTNET_EnableDiagnostics"] = "0"
             env["CWCI_GHA_RUN_ID"] = run_id
 
             xdg_data = _stage_node20_on_shared_work(epaths)

@@ -1272,6 +1272,35 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             df = (ctx / "Dockerfile").read_text(encoding="utf-8")
             self.assertIn("golangci-lint /go/bin/golangci-lint", df)
 
+    def test_v625_gh_cache_delete_neutralized_and_crlf_apply_patch(self) -> None:
+        from cwci.gha_engine.verifier import _apply_patch
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            (repo / ".github" / "workflows").mkdir(parents=True)
+            (repo / ".github" / "workflows" / "ci.yml").write_text(
+                "name: CI\non: [push]\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - run: |\n          gh cache delete ci-build-1-node-24\n          echo ok\n",
+                encoding="utf-8",
+            )
+            out = Path(td) / "out"
+            normalize_repo_workflows(repo, out, runner_label="ci-runner", online_record_mode=True)
+            txt = (out / "ci.yml").read_text(encoding="utf-8")
+            self.assertIn("[cwci offline R3] skipped GitHub cloud cache API command", txt)
+            self.assertIn("echo ok", txt)
+
+            # CRLF-safe _apply_patch fallback
+            gdir = Path(td) / "git_crlf"
+            gdir.mkdir()
+            (gdir / "a.sql").write_bytes(b"line1\r\nline2\r\nline3\r\n")
+            subprocess.run(["git", "init", "-q"], cwd=gdir, check=True)
+            subprocess.run(["git", "add", "a.sql"], cwd=gdir, check=True)
+            subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"], cwd=gdir, check=True)
+            lf_patch = "--- a/a.sql\n+++ b/a.sql\n@@ -1,3 +1,3 @@\n line1\n-line2\n+line2_fixed\n line3\n"
+            ok, msg = _apply_patch(gdir, lf_patch)
+            self.assertTrue(ok, msg)
+            self.assertIn("line2_fixed", (gdir / "a.sql").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

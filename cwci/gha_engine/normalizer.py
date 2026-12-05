@@ -447,6 +447,14 @@ def _normalize_steps(
                         skip_continuation = s.endswith("\\")
                         changed = True
                         continue
+                    if re.match(
+                        r"^(?:gh\s+cache\s+(?:delete|list)\b|gh\s+api\s+[^\n]*/actions/caches\b)",
+                        s,
+                    ):
+                        lines.append(f"echo '[cwci offline R3] skipped GitHub cloud cache API command: {s.replace(chr(39), '')}'")
+                        skip_continuation = s.endswith("\\")
+                        changed = True
+                        continue
                     if not online_record_mode and re.match(
                         r"^(rustup\s+(show active-toolchain \|\||toolchain install|component add|override|update)"
                         r"|cargo \+beta\b"

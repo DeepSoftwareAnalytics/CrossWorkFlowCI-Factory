@@ -155,6 +155,20 @@ Whenever you see one of these signatures (or a close variant), fix it structural
     - **Cause**: High-difficulty bugs in flagship DB/compiler/bundler repos often change 4–21 production lines (e.g. `rollup-config-reload`, `gorm` migrator) or run 1200–1700s on GitHub's 2-core cold runner (but only 3–6m on our 8-core Warm-Snapshot runner).
     - **Fix**: Raise `CWCI_MAX_CI_JOB_DURATION_SEC` / `maximum_ci_job_duration_sec` to `1800s`, allow curated `SYSTEM_SEED_REPOS` down to 1 non-test file / 4 lines when carrying structural hardness, and boost their dispatch bonus by `+8.0` (`v6.24`).
 
+20. **`.NET 8` `Runner.Client` instant `Out of memory.` crash on 128-core host (`loopx`, `xilinx/brevitas`) & `rc_out.log` `:ro` mount bug**:
+    - **Cause**: `.NET` Server GC allocates 1 heap per host CPU core (`128` heaps on `108.205`!), crashing immediately inside 16g cgroups. Separately, `tee /_cwci_stage/rc_out.log` failed silently because `/_cwci_stage` is mounted `:ro`.
+    - **Fix**: Export `DOTNET_gcServer=0`, `DOTNET_GCHeapCount=4`, `DOTNET_EnableDiagnostics=0` in both `record_once` and `runner_engine.py`, and read `/_rec/rc_out.log` directly (`v6.25`).
+
+21. **`Runner.Client` rejects `services:` inside `cwci-rec` with `Container feature is not supported when runner is already running inside container` (`mautic/mautic`)**:
+    - **Cause**: `record_once` passed `--var system.runner.server.allow_dind=false` even when `enable_rec_dood=True`.
+    - **Fix**: Pass BOTH `-e SYSTEM_RUNNER_SERVER_ALLOW_DIND=true` and `--var system.runner.server.allow_dind=true` whenever `enable_rec_dood=True` (`v6.25`).
+
+22. **`gh cache delete` / `gh api .../actions/caches` fails with `HTTP 401: Bad credentials` (`verdaccio/verdaccio`)**:
+    - **Fix**: Neutralize GitHub Cloud cache API cleanup commands under Rule R3 in `normalizer.py` (`v6.25`).
+
+23. **CRLF patch mismatch causes `oracle` / `developer` `git apply failed` on Windows-authored files (`owasp/securityshepherd` `coreSchema.sql`)**:
+    - **Fix**: Use `git -c core.autocrlf=false apply --whitespace=nowarn` with `--ignore-space-change --ignore-whitespace` fallback in `verifier.py:_apply_patch` (`v6.25`).
+
 ---
 
 ## 4. Safe Reset & Rebuild Procedure (After Deploying a Code Fix)
