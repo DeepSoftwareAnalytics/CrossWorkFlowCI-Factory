@@ -151,9 +151,16 @@ GHA_MISSING_LIB_OR_TOOL_RE = re.compile(
     r"cannot find -l[A-Za-z0-9_+-]+|"
     r"fatal error:\s*[A-Za-z0-9_./+-]+\.h:\s*No such file or directory|"
     r"(?:/bin/bash|/bin/sh|bash|sh):[^\n]*command not found|"
+    r"make:\s*\*\*\*[^\n]*Error 127\b|"
     r"ImportError:\s*lib[A-Za-z0-9_.+-]+\.so[^\n]*cannot open shared object file)",
     re.I,
 )
+
+
+class PrimaryRecordFailedError(RuntimeError):
+    """Raised when the repaired (`right_sha`) primary workflow fails online during Record-Once without a repairable missing tool/lib."""
+
+
 GHA_REPAIRABLE_STATUSES = {
     "nop_offline_env_error",
     "nop_zero_jobs_executed",
@@ -164,8 +171,8 @@ GHA_REPAIRABLE_STATUSES = {
     "developer_unexpected_reward",
     "historical_diagnostic_mismatch",
 }
-MAX_GHA_REPAIR_ROUNDS = int(os.environ.get("CWCI_MAX_GHA_REPAIR_ROUNDS", "8") or 8)
-MAX_GHA_SAME_SIG_RETRIES = 2
+MAX_GHA_REPAIR_ROUNDS = int(os.environ.get("CWCI_MAX_GHA_REPAIR_ROUNDS", "3") or 3)
+MAX_GHA_SAME_SIG_RETRIES = 1
 
 GHA_REPAIR_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -1625,6 +1632,11 @@ if find /_rec/repo -maxdepth 3 -name pnpm-lock.yaml 2>/dev/null | grep -q .; the
     (cd "$pdir" && timeout 240 pnpm install --frozen-lockfile --ignore-scripts || timeout 240 pnpm install --ignore-scripts || true)
   done
 fi
+if find /_rec/repo -maxdepth 3 -name package-lock.json -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
+  for ndir in $(find /_rec/repo -maxdepth 3 -name package-lock.json -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null); do
+    (cd "$ndir" && timeout 240 npm ci --ignore-scripts --cache /opt/npm-cache --prefer-online || true)
+  done
+fi
 if grep -rqE 'cargo-nextest|cargo nextest' /_cwci_stage/norm_wf /_rec/repo/.github/workflows 2>/dev/null && ! command -v cargo-nextest >/dev/null 2>&1; then
   timeout 120 bash -lc 'curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C /usr/local/bin' || true
 fi
@@ -1665,7 +1677,7 @@ env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \\
   --log-output-dir /_rec/logs \\
   --runner-directory /_rec/run \\
   --var system.runner.server.allow_dind=false \\
-  push 2>&1 | tee /_rec/rc_out.log || true
+  push 2>&1 | tee /_cwci_stage/rc_out.log /_rec/rc_out.log || true
 [ -n "${{LAS_PID:-}}" ] && kill "$LAS_PID" 2>/dev/null || true
 
 if [ -d /_rec/run/_tool ]; then
@@ -1695,13 +1707,37 @@ echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitiz
             stdout=log, stderr=subprocess.STDOUT, check=False, timeout=timeout_sec + 900,
         )
 
-        # Plan B+ fail-open check: auto-drop any opportunistic auxiliary workflow that failed on `right` during Record-Once
-        if aux_wfs and out_meta is not None:
+        rc_log_host = stage_dir / "rc_out.log"
+        rc_txt = rc_log_host.read_text(encoding="utf-8", errors="replace") if rc_log_host.is_file() else ""
+        if not rc_txt and aux_wfs and out_meta is not None:
             rc_res = subprocess.run(
                 ["docker", "exec", cname, "sh", "-c", "cat /_rec/rc_out.log 2>/dev/null || true"],
                 capture_output=True, text=True, timeout=30,
             )
             rc_txt = rc_res.stdout or ""
+
+        # Fail-fast BEFORE expensive sanitize + 15GB `docker commit` + Harbor `nop`/`oracle` if the primary
+        # workflow on `right_sha` (`repair.tar`) already failed online without a repairable missing-lib/tool error.
+        if rc_txt.strip():
+            aux_set = set(aux_wfs or ())
+            prim_wfs = [w for w in workflows if w not in aux_set]
+            prim_failed = False
+            if "TemplateValidationException" in rc_txt or "Workflow " not in rc_txt:
+                prim_failed = True
+            else:
+                for pwf in prim_wfs:
+                    pwf_doc = load_workflow((dest / "right" / ".github" / "workflows" / pwf).read_bytes()) if (dest / "right" / ".github" / "workflows" / pwf).is_file() else {}
+                    p_disp = str(pwf_doc.get("name") or pwf)
+                    for ln in rc_txt.splitlines():
+                        if "Workflow " in ln and "Completed with Status:" in ln and (pwf in ln or p_disp in ln):
+                            if "Status: Succeeded" not in ln:
+                                prim_failed = True
+            if prim_failed and not GHA_MISSING_LIB_OR_TOOL_RE.search(rc_txt):
+                err_tail = " | ".join(l.strip() for l in rc_txt.splitlines()[-8:] if l.strip())[:360]
+                raise PrimaryRecordFailedError(f"Primary workflow failed online on right_sha during Record-Once: {err_tail}")
+
+        # Auto-drop any opportunistic auxiliary workflow that failed on `right` during Record-Once
+        if aux_wfs and out_meta is not None and rc_txt:
             dropped_aux: list[str] = []
             for awf in aux_wfs:
                 awf_doc = load_workflow((dest / "right" / ".github" / "workflows" / awf).read_bytes()) if (dest / "right" / ".github" / "workflows" / awf).is_file() else {}
@@ -1790,7 +1826,6 @@ echo "[cwci-record-once] Zero-leak assertions PASSED (orphan baseline commit=1, 
             "--change", "ENV npm_config_engine_strict=false",
             "--change", "ENV COREPACK_ENABLE_STRICT=0",
             "--change", "ENV PIP_FIND_LINKS=/opt/wheels",
-            *(["--change", f"ENV npm_config_registry={ms['npm_registry']}"] if ms.get("npm_registry") else []),
             "--change", "ENV http_proxy=",
             "--change", "ENV https_proxy=",
             "--change", "ENV HTTP_PROXY=",
@@ -2627,6 +2662,17 @@ def build_gha_image(
             done_doc = dict(common, state="image_ready", tag=tag, image=image_id, warm_mode=warm_mode, finished=time.time())
             save(receipt, done_doc)
             return done_doc
+    except PrimaryRecordFailedError as exc:
+        filt_doc = dict(
+            common,
+            state="filtered_out",
+            gha_prefiltered_v6=True,
+            reason=str(exc)[:500],
+            finished=time.time(),
+            updated=time.time(),
+        )
+        save(receipt, filt_doc)
+        return filt_doc
     except (subprocess.SubprocessError, OSError, ValueError) as exc:
         fail_doc = dict(
             common,

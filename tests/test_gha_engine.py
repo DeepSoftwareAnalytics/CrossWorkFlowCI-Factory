@@ -779,7 +779,7 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         from cwci import auditor
         from cwci.gha_packager import MAX_GHA_REPAIR_ROUNDS, plan_gha_incremental_repair
 
-        self.assertEqual(MAX_GHA_REPAIR_ROUNDS, 8)
+        self.assertEqual(MAX_GHA_REPAIR_ROUNDS, 3)
         with tempfile.TemporaryDirectory() as td:
             store = Path(td) / "store"
             build = store / "builds" / "org__repo" / ("a" * 40 + ".." + "b" * 40)
