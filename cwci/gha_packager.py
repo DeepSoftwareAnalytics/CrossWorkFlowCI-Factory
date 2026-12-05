@@ -1027,7 +1027,7 @@ def select_auxiliary_workflows(
             continue
         if CLOUD_WORKFLOW_FILE_RE.search(wf_base) or CLOUD_JOB_NAME_RE.search(wf_f.stem):
             continue
-        if re.search(r"dependency[-_ ]?range|lowest[-_ ]?direct|minimum[-_ ]?direct|flatpak|appimage|zizmor", wf_base, re.I):
+        if re.search(r"dependency[-_ ]?range|lowest[-_ ]?direct|minimum[-_ ]?direct|flatpak|appimage|zizmor|emscripten|pyodide", wf_base, re.I):
             continue
         wtxt = wf_f.read_text(encoding="utf-8", errors="replace")
         if check_workflow_offline_infeasible(wtxt):
@@ -1981,6 +1981,16 @@ fi
 git -C /_rec/repo checkout -- . 2>/dev/null || true
 mkdir -p /_rec/wrong_warm && tar -xf /_cwci_stage/fault.tar -C /_rec/wrong_warm
 (cd /_rec/wrong_warm && bash /_cwci_stage/warm-gha.sh) || true
+if find /_rec/wrong_warm -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' 2>/dev/null | grep -q . && command -v pnpm >/dev/null 2>&1; then
+  for pdir in $(find /_rec/wrong_warm -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null); do
+    (cd "$pdir" && timeout 180 pnpm fetch --frozen-lockfile || timeout 180 pnpm fetch || true)
+  done
+fi
+if find /_rec/wrong_warm -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
+  for ndir in $(find /_rec/wrong_warm -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null); do
+    (cd "$ndir" && timeout 180 npm ci --ignore-scripts --cache /opt/npm-cache --prefer-online || true)
+  done
+fi
 
 cp -a /_cwci_rt/bin/runner_server /_rec/rs
 ln -sfn /_cwci_rt/bin/node20 /_rec/xdg/runner.server/node20

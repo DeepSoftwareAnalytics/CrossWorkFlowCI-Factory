@@ -252,6 +252,10 @@ Whenever you see one of these signatures (or a close variant), fix it structural
 46. **`zizmor` GHA security linter sibling job (`PyO3/pyo3`) and `lowest-direct` / `minimum-direct` dependency-resolution sibling jobs (`PrefectHQ/fastmcp`) poison offline builds**:
     - **Fix**: Exclude `zizmor`, `lowest[-_ ]?direct`, and `minimum[-_ ]?direct` in `_is_job_offline_sibling_candidate` and `zizmor` in `select_auxiliary_workflows` (`cwci/gha_packager.py`, `v6.40`).
 
+47. **Lockfile diff between `wrong_sha` (`fault.tar`) and `right_sha` (`repair.tar`) causes guaranteed `npm ci ENOTCACHED` on `nop` (`umbraco/Umbraco-CMS` `diff@9.0.0`), and `emscripten`/`pyodide` WASM aux workflows poison Python builds (`sympy/sympy`)**:
+    - **Cause**: `record_script` ran `npm ci --cache /opt/npm-cache` and `pnpm fetch` only on `/_rec/repo` (`right_sha`), never on `/_rec/wrong_warm` (`wrong_sha`), leaving any package version unique to `wrong_sha`'s lockfile absent from `/opt/npm-cache`.
+    - **Fix**: Also warm `package-lock.json` and `pnpm-lock.yaml` (up to `-maxdepth 5`) inside `/_rec/wrong_warm` in `record_script`, and exclude `emscripten|pyodide` from `select_auxiliary_workflows` (`cwci/gha_packager.py`, `v6.41`).
+
 ---
 
 ## 4. Safe Reset & Rebuild Procedure (After Deploying a Code Fix)
