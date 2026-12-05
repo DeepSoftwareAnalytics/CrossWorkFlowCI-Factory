@@ -188,6 +188,17 @@ Whenever you see one of these signatures (or a close variant), fix it structural
     - **Cause**: `_normalize_matrix` only checked `os`/`platform`/`runner`/`runs-on`/`host`/`target`/`package` keys in `matrix.include` dicts, missing rows keyed by `name`, `toolset`, `compiler`, `msvc_arch`, `osx_arch`, `xcode`, `arch`.
     - **Fix**: Inspect those additional keys in `_normalize_matrix` (`cwci/gha_engine/normalizer.py`, `v6.27`).
 
+29. **`image-build` / `image-build-v2` infinite-loop starvation on `filtered_out` rows after any `core.py` edit (starved 6/6 remote slots & 4/6 local slots!)**:
+    - **Cause**: When `core.py`/`compiler.py` changed `cur_comp_ver`, `run_image_queue` saw `status["compiler"] != cur_comp_ver` and re-dispatched high-score `gha_prefiltered_v6` `filtered_out` rows every 2s, while `build_gha_image` early-returned `previous` without updating `status["compiler"]`.
+    - **Fix**: Stamp `previous["compiler"] = compiler_version` on early-return in `build_gha_image` AND skip `gha_prefiltered_v6` `filtered_out` rows unconditionally in `run_image_queue` (`v6.28`).
+
+30. **`grokability/snipe-it` (MySQL `services:`) fails `FATAL ZERO-LEAK ASSERTION: forbidden recording dir still exists: /_rec` & `getkin/kin-openapi` fails `git diff --exit-code`**:
+    - **Cause**: `sanitize_script` deleted `/app` without `cd /` first and ran `rm -rf /_rec` while lingering background processes (`local_action_server`, `Runner.Worker`, `phpunit`) held open handles/CWDs under `/_rec`; `warm-gha.sh` dirtied `go.sum` inside `/_rec/repo` before `Runner.Client` ran.
+    - **Fix**: `cd /` first, kill lingering recording/worker procs before `rm -rf` with 1s retry, bump default `HARDCI_GHA_RECORD_TIMEOUT` to `1200s`, and run `git -C /_rec/repo checkout -- .` right after `warm-gha.sh` (`v6.28`).
+
+31. **`.NET 8` `Runner.Client` still OOM-cores on 503GB/128-core hosts (`verdaccio`) & `incremental_overlay` container exits during slow `pip download` (`loopx`)**:
+    - **Fix**: Export `DOTNET_GCHeapHardLimit=0x100000000` (4GB) + `DOTNET_EnableWriteXorExecute=0` in both `record_once` and `runner_engine.py`, extend `incremental_overlay` `sleep` to `max(1800, timeout_sec + 600)`, and add `timeout 300` per `extra_build_cmds` command (`v6.28`).
+
 ---
 
 ## 4. Safe Reset & Rebuild Procedure (After Deploying a Code Fix)

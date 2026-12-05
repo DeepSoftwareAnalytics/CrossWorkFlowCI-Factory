@@ -1675,14 +1675,21 @@ def run_image_queue(follow, *, workers_override=None, boost=False):
                 ).hexdigest()
                 if (
                     status.get("state") == "filtered_out"
-                    and status.get("compiler") == cur_comp_ver
-                    and (seen.get(key) or status.get("gha_prefiltered_v6"))
+                    and (
+                        status.get("gha_prefiltered_v6")
+                        or (status.get("compiler") == cur_comp_ver and seen.get(key))
+                    )
                 ):
+                    seen[key] = (policy, ())
                     continue
                 inputs = [Path(p) for p in set(row["workflows"].values())]
                 inputs += [source, dest / "workflow-scope.json", package / "model-conversion.json", package / "gha-model-repair.json"]
                 stamp = (policy,tuple((str(p),p.stat().st_mtime_ns) for p in sorted(inputs) if p.is_file()))
-                compiler_upgraded = status.get("state") in ("build_failed", "unsupported", "filtered_out") and status.get("compiler") != cur_comp_ver
+                compiler_upgraded = (
+                    status.get("state") in ("build_failed", "unsupported", "filtered_out")
+                    and not status.get("gha_prefiltered_v6")
+                    and status.get("compiler") != cur_comp_ver
+                )
                 max_attempts = 2 if (status.get("engine_v6") or os.environ.get("HARDCI_ENGINE") == "gha") else 3
                 retry_due = (
                     compiler_upgraded

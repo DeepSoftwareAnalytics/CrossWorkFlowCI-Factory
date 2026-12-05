@@ -1811,6 +1811,8 @@ def record_once_freeze_image(
             "-e", "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1",
             "-e", "DOTNET_gcServer=0",
             "-e", "DOTNET_GCHeapCount=4",
+            "-e", "DOTNET_GCHeapHardLimit=0x100000000",
+            "-e", "DOTNET_EnableWriteXorExecute=0",
             "-e", "DOTNET_EnableDiagnostics=0",
             "-e", "RUNNER_ALLOW_RUNASROOT=1",
             "-e", "DEBIAN_FRONTEND=noninteractive",
@@ -1923,6 +1925,7 @@ if ! ls /var/lib/apt/lists/*_Packages >/dev/null 2>&1; then
   apt-get -o Acquire::Retries=3 update -qq >/dev/null 2>&1 || true
 fi
 (cd /_rec/repo && bash /_cwci_stage/warm-gha.sh) || true
+git -C /_rec/repo checkout -- . 2>/dev/null || true
 mkdir -p /_rec/wrong_warm && tar -xf /_cwci_stage/fault.tar -C /_rec/wrong_warm
 (cd /_rec/wrong_warm && bash /_cwci_stage/warm-gha.sh) || true
 
@@ -2078,7 +2081,24 @@ echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitiz
 
         # Phase 2: STRICT ZERO-LEAK SANITIZATION + RESET TO CLEAN `fail_sha` + FAIL-CLOSED ASSERTIONS
         sanitize_script = f"""set -euo pipefail
+cd /
+for p in /proc/[0-9]*; do
+  pid="${{p#/proc/}}"
+  [ "$pid" = "1" ] || [ "$pid" = "$$" ] || [ "$pid" = "$PPID" ] && continue
+  cmd=$(tr '\\0' ' ' < "$p/cmdline" 2>/dev/null || true)
+  cwd=$(readlink "$p/cwd" 2>/dev/null || true)
+  case "$cmd:$cwd" in
+    *Runner.Client*|*Runner.Worker*|*runner_server*|*local_action_server*|*phpunit*|*:/_rec*|*:/_work*|*:/app*)
+      kill -9 "$pid" 2>/dev/null || true
+      ;;
+  esac
+done
+sleep 0.5
 rm -rf /app /_rec /_work /github /tmp/* /tmp/.[!.]* /var/tmp/* /root/.bash_history /root/.gitconfig /root/.aspnet /var/cache/apt/archives/* 2>/dev/null || true
+if [ -e /_rec ] || [ -e /_work ] || [ -e /github ]; then
+  sleep 1
+  rm -rf /_rec /_work /github 2>/dev/null || true
+fi
 git config --system --add safe.directory '*' || true
 mkdir -p /app
 tar -xf /_cwci_stage/fault.tar -C /app
@@ -2287,7 +2307,7 @@ def build_gha_incremental_overlay(
             docker_cmd.extend(["-e", f"PIP_INDEX_URL={ms['pypi_index']}", "-e", f"UV_DEFAULT_INDEX={ms['pypi_index']}"])
         if ms.get("npm_registry"):
             docker_cmd.extend(["-e", f"npm_config_registry={ms['npm_registry']}"])
-        docker_cmd.extend([prev_tag, "sleep", str(timeout_sec + 180)])
+        docker_cmd.extend([prev_tag, "sleep", str(max(1800, timeout_sec + 600))])
         subprocess.run(docker_cmd, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=60)
 
         apt_pkgs = repair_spec.get("extra_apt_packages") or []
@@ -2309,7 +2329,7 @@ def build_gha_incremental_overlay(
                 "apt-get -o Acquire::Retries=3 update -qq >/dev/null 2>&1 || true; fi"
             )
         for cmd_str in extra_cmds:
-            script_lines.append(f"({cmd_str}) || true")
+            script_lines.append(f"timeout 300 bash -c {shlex.quote(cmd_str)} || true")
         script_lines.extend([
             "for pcache in /opt/pip-cache /root/.cache/pip; do",
             "  if [ -d \"$pcache\" ]; then",
@@ -2332,6 +2352,7 @@ def build_gha_incremental_overlay(
         )
 
         sanitize_script = f"""set -euo pipefail
+cd /
 rm -rf /app /_rec /_work /github /tmp/* /tmp/.[!.]* /var/tmp/* /root/.bash_history /root/.gitconfig /var/cache/apt/archives/* 2>/dev/null || true
 git config --system --add safe.directory '*' || true
 mkdir -p /app
@@ -2671,6 +2692,37 @@ def plan_gha_incremental_repair(
     # Rule 6.3: Optional sibling jobs inside a primary workflow MUST NEVER poison a healthy required target job!
     # Deterministically prune only failing offline-broken optional sibling jobs (0 LLM cost, 0 burned rounds).
     opt_sibs = receipt.get("optional_siblings") or {}
+    if not opt_sibs and (build / "workflow-scope.json").is_file():
+        # Backward-compat reconstruction for pre-v6.27 status.json receipts lacking `optional_siblings`
+        try:
+            scope_doc = read(build / "workflow-scope.json")
+            reconstructed: dict[str, list[str]] = {}
+            for pwf in (receipt.get("primary_workflows") or ()):
+                cur_j = list((receipt.get("gha_jobs") or {}).get(pwf) or ())
+                if len(cur_j) <= 1:
+                    continue
+                wf_rel = f".github/workflows/{pwf}"
+                s_jobs = ((scope_doc.get("workflows") or {}).get("wrong") or {}).get(wf_rel, {}).get("jobs") or {}
+                prot = {jid for jid, ji in s_jobs.items() if isinstance(ji, dict) and ji.get("protected_historical_failure")}
+                if prot:
+                    wf_p = build / "wrong" / wf_rel
+                    wdoc = load_workflow(wf_p.read_bytes()) if wf_p.is_file() else {}
+                    all_j = (wdoc.get("jobs") or {}) if isinstance(wdoc, dict) else {}
+                    req_cl = set(prot)
+                    stk = list(prot)
+                    while stk:
+                        c = stk.pop()
+                        nd = (all_j.get(c) or {}).get("needs") if isinstance(all_j.get(c), dict) else None
+                        for dep in ([nd] if isinstance(nd, str) else (list(nd) if isinstance(nd, list) else [])):
+                            if dep in all_j and dep not in req_cl:
+                                req_cl.add(dep)
+                                stk.append(dep)
+                    opts = [j for j in cur_j if j not in req_cl]
+                    if opts and len(opts) < len(cur_j):
+                        reconstructed[pwf] = opts
+            opt_sibs = reconstructed
+        except Exception:
+            opt_sibs = {}
     failed_opt_sibs = _detect_failed_optional_sibling_jobs(
         build,
         opt_sibs,
@@ -2857,6 +2909,9 @@ def build_gha_image(
         or previous.get("retry_after", 0) > time.time()
         or (previous.get("state") == "build_failed" and previous.get("attempt", 0) >= 2)
     ):
+        if previous.get("compiler") != compiler_version:
+            previous["compiler"] = compiler_version
+            save(receipt, previous)
         return previous
 
     repair_file = package / "gha-model-repair.json"
@@ -3144,7 +3199,7 @@ def build_gha_image(
                     rec_meta: dict[str, Any] = {}
                     image_id = record_once_freeze_image(
                         row, dest, context, base_tag, tag, kept_wfs, common["gha_jobs"], log,
-                        timeout_sec=int(os.environ.get("HARDCI_GHA_RECORD_TIMEOUT", "900")),
+                        timeout_sec=int(os.environ.get("HARDCI_GHA_RECORD_TIMEOUT", "1200")),
                         matrix_pin=matrix_pin or None,
                         aux_wfs=kept_aux_wfs,
                         optional_siblings=optional_siblings or None,

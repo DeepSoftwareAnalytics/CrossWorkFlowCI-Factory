@@ -1402,6 +1402,28 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             )
             self.assertEqual(pruned, {"test-rust.yml": ["check-dsl-schema", "check-features"]})
 
+    def test_v628_no_filtered_out_infinite_loop_and_sanitize_kills_lingering_procs(self) -> None:
+        import inspect
+        from cwci import gha_packager, packager
+        from cwci.gha_engine import runner_engine
+
+        # 1. packager.run_image_queue never loops on gha_prefiltered_v6 filtered_out rows after compiler hash updates
+        q_src = inspect.getsource(packager.run_image_queue)
+        self.assertIn('and not status.get("gha_prefiltered_v6")', q_src)
+        b_src = inspect.getsource(gha_packager.build_gha_image)
+        self.assertIn('previous["compiler"] = compiler_version', b_src)
+
+        # 2. record_once sanitize_script switches to `/` and kills lingering /_rec procs before rm -rf; restores clean repo after warm-gha.sh
+        rec_src = inspect.getsource(gha_packager.record_once_freeze_image)
+        self.assertIn("git -C /_rec/repo checkout -- .", rec_src)
+        self.assertIn("DOTNET_GCHeapHardLimit=0x100000000", rec_src)
+        self.assertIn("cd /", rec_src)
+        self.assertIn("local_action_server", rec_src)
+
+        # 3. runner_engine also caps .NET 8 virtual heap on 500GB/128-core hosts
+        re_src = inspect.getsource(runner_engine)
+        self.assertIn('env["DOTNET_GCHeapHardLimit"] = "0x100000000"', re_src)
+
 
 if __name__ == "__main__":
     unittest.main()
