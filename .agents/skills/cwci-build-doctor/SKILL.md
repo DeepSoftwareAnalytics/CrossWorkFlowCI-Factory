@@ -210,6 +210,10 @@ Whenever you see one of these signatures (or a close variant), fix it structural
 34. **`shogo82148/actions-setup-redis` / `supercharge/redis-github-action` neutralized to no-op `echo` without starting `redis-server` (`livekit/livekit`)**:
     - **Fix**: Add `redis-server` alongside `redis-tools` in `detect_repo_ecosystems` and rewrite Redis setup actions to `redis-server --daemonize yes && redis-cli ping` in `normalizer.py`; also bump `build_gha_incremental_overlay` container memory `12g -> 16g` (`v6.30`).
 
+35. **`linter.py` `SECRET_OR_LOCAL_RE` false-positives on relative repo paths containing `/Users/` or `/home/` (`grokability/snipe-it` `tests/Feature/Users/Api/...`)**:
+    - **Cause**: Unanchored `/Users/[A-Za-z0-9._-]+/` matched the substring `/Users/Api/` inside `protected_test_files` in `verify_spec.json`, silently blocking `publish_gha_task` from ever dispatching `snipe-it` (`mysql:5.7` + `sqlite`) to Harbor Verifier!
+    - **Fix**: Prefix host-path patterns with negative lookbehind `(?<![A-Za-z0-9._/-])` in `cwci/linter.py` (`v6.31`).
+
 ---
 
 ## 4. Safe Reset & Rebuild Procedure (After Deploying a Code Fix)

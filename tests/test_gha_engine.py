@@ -1481,6 +1481,13 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             txt = (out / "test.yml").read_text(encoding="utf-8")
             self.assertIn("redis-server --daemonize yes", txt)
 
+            # Verify linter SECRET_OR_LOCAL_RE blocks real host paths but allows relative repo paths like tests/Feature/Users/Api/
+            from cwci.linter import SECRET_OR_LOCAL_RE
+            self.assertIsNotNone(SECRET_OR_LOCAL_RE.search('"/Users/alice/work"'))
+            self.assertIsNotNone(SECRET_OR_LOCAL_RE.search('"/home/jiangty9/foo"'))
+            self.assertIsNone(SECRET_OR_LOCAL_RE.search('"tests/Feature/Users/Api/CreateUsersTest.php"'))
+            self.assertIsNone(SECRET_OR_LOCAL_RE.search('"src/home/dashboard/index.test.ts"'))
+
 
 if __name__ == "__main__":
     unittest.main()
