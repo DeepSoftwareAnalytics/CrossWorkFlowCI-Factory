@@ -1,0 +1,245 @@
+diff --git a/giga/evmonly/early_speculation.go b/giga/evmonly/early_speculation.go
+index ea91e00..38917dc 100644
+--- a/giga/evmonly/early_speculation.go
++++ b/giga/evmonly/early_speculation.go
+@@ -272,7 +272,7 @@ func rebaseCredits(result occTxExecution, blocks []*pendingIndex) occTxExecution
+ 		if _, ok := result.writeSet[stateAccessKey{kind: stateAccessBalance, address: change.Address}]; ok {
+ 			continue
+ 		}
+-		latest, ok := newestAccountState(blocks, change.Address)
++		latest, ok := newestAccountState(blocks, change.Address, change.Prior.Balance)
+ 		if !ok {
+ 			continue
+ 		}
+@@ -292,14 +292,26 @@ func rebaseCredits(result occTxExecution, blocks []*pendingIndex) occTxExecution
+ 	return result
+ }
+ 
+-// newestAccountState returns addr's state after the last of blocks that changed it.
+-func newestAccountState(blocks []*pendingIndex, addr common.Address) (AccountState, bool) {
++// newestAccountState returns addr's state after the last of blocks that changed it, and false when
++// none did. Its balance is the one the last block that wrote the balance left, or prior when none did.
++func newestAccountState(blocks []*pendingIndex, addr common.Address, prior *big.Int) (AccountState, bool) {
++	var state AccountState
++	found := false
+ 	for i := len(blocks) - 1; i >= 0; i-- {
+-		if state, ok := blocks[i].accounts[addr]; ok {
++		account, ok := blocks[i].accounts[addr]
++		if !ok {
++			continue
++		}
++		if !found {
++			state, found = account.state, true
++		}
++		if account.balanceChanged {
++			state.Balance = account.state.Balance
+ 			return state, true
+ 		}
+ 	}
+-	return AccountState{}, false
++	state.Balance = prior
++	return state, found
+ }
+ 
+ // sameBlockContext reports whether a and b give execution the same block constants.
+diff --git a/giga/evmonly/early_speculation_test.go b/giga/evmonly/early_speculation_test.go
+index 6fd8e70..07b928e 100644
+--- a/giga/evmonly/early_speculation_test.go
++++ b/giga/evmonly/early_speculation_test.go
+@@ -285,3 +285,30 @@ func TestEarlySpeculationTreatsABeginBlockerWriteAsAChange(t *testing.T) {
+ 	results := make([]occTxExecution, 2)
+ 	require.Equal(t, []bool{false, true}, executor.reuseEarlySpeculation(t.Context(), block, begin, results))
+ }
++
++// A block that touched an account without writing its balance records whatever balance it read,
++// which can be the missing-account fallback, so a credit is rebased onto the balance the last
++// balance-writing block left, or onto the one the speculation read.
++func TestNewestAccountStateTakesTheBalanceFromTheLastBlockThatWroteIt(t *testing.T) {
++	addr := common.HexToAddress("0x1000000000000000000000000000000000000001")
++	fallback := new(big.Int).Lsh(big.NewInt(1), 200)
++	block := func(account overlayAccount) *pendingIndex {
++		return &pendingIndex{accounts: map[common.Address]overlayAccount{addr: account}}
++	}
++	wroteBalance := block(overlayAccount{state: AccountState{Balance: big.NewInt(50), Nonce: 1}, balanceChanged: true})
++	nonceOnly := block(overlayAccount{state: AccountState{Balance: fallback, Nonce: 2}})
++	prior := big.NewInt(10)
++
++	got, ok := newestAccountState([]*pendingIndex{wroteBalance, nonceOnly}, addr, prior)
++	require.True(t, ok)
++	require.Equal(t, big.NewInt(50), got.Balance)
++	require.Equal(t, uint64(2), got.Nonce)
++
++	got, ok = newestAccountState([]*pendingIndex{nonceOnly}, addr, prior)
++	require.True(t, ok)
++	require.Equal(t, prior, got.Balance)
++	require.Equal(t, uint64(2), got.Nonce)
++
++	_, ok = newestAccountState([]*pendingIndex{block(overlayAccount{})}, common.HexToAddress("0x2"), prior)
++	require.False(t, ok)
++}
+diff --git a/giga/metrics/autobahn_loop.go b/giga/metrics/autobahn_loop.go
+index 53fa4bd..24d42e0 100644
+--- a/giga/metrics/autobahn_loop.go
++++ b/giga/metrics/autobahn_loop.go
+@@ -16,7 +16,7 @@ const (
+ 	timerName        = "autobahn_main_loop"
+ 	storageTimerName = "autobahn_storage_tail"
+ 
+-	// PhaseConsensus is time spent waiting for the next committed Autobahn block.
++	// PhaseConsensus is time between one block's commit and the next block's execution.
+ 	PhaseConsensus = "consensus"
+ 	// PhaseExecution is time spent executing that block's transactions.
+ 	PhaseExecution = "execution"
+@@ -25,18 +25,16 @@ const (
+ 
+ 	// StoragePhaseAppCommit is the app's Commit call.
+ 	StoragePhaseAppCommit = "app_commit"
+-	// StoragePhaseBookkeeping is the loop's own work after Commit: the gas counter and the
+-	// executed-block window.
+-	StoragePhaseBookkeeping = "bookkeeping"
+ )
+ 
+ var (
+ 	setupOnce sync.Once
+ 	setupErr  error
+ 
+-	loopOnce sync.Once
+-	loop     *seidbmetrics.PhaseTimer
+-	loopMu   sync.Mutex
++	loopOnce  sync.Once
++	loop      *seidbmetrics.PhaseTimer
++	loopMu    sync.Mutex
++	loopPhase string
+ 
+ 	storageOnce sync.Once
+ 	storage     *seidbmetrics.PhaseTimer
+@@ -69,10 +67,17 @@ func MainLoop() *seidbmetrics.PhaseTimer {
+ 	return loop
+ }
+ 
+-// SetPhase records a transition on Autobahn's execute-loop timer.
++// SetPhase records a transition on Autobahn's execute-loop timer. Leaving PhaseStorage closes the
++// storage tail's current phase.
+ func SetPhase(phase string) {
+ 	loopMu.Lock()
+ 	defer loopMu.Unlock()
++	if loopPhase == PhaseStorage && phase != PhaseStorage {
++		storageMu.Lock()
++		StorageTail().Reset()
++		storageMu.Unlock()
++	}
++	loopPhase = phase
+ 	MainLoop().SetPhase(phase)
+ }
+ 
+@@ -91,11 +96,3 @@ func SetStoragePhase(phase string) {
+ 	defer storageMu.Unlock()
+ 	StorageTail().SetPhase(phase)
+ }
+-
+-// EndStoragePhase closes the storage tail's current phase, so the time until
+-// the next block's tail is charged to none of them.
+-func EndStoragePhase() {
+-	storageMu.Lock()
+-	defer storageMu.Unlock()
+-	StorageTail().Reset()
+-}
+diff --git a/sei-tendermint/internal/autobahn/execution/execution.go b/sei-tendermint/internal/autobahn/execution/execution.go
+index 0312011..d99158d 100644
+--- a/sei-tendermint/internal/autobahn/execution/execution.go
++++ b/sei-tendermint/internal/autobahn/execution/execution.go
+@@ -54,11 +54,11 @@ func (e *Executor) ExecutedBlocks() utils.AtomicRecv[atypes.ExecutedBlocks] {
+ 	return e.executed.Subscribe()
+ }
+ 
+-// pendingExec is one in-flight executeBlock. done receives the gas the block used once it is
+-// committed.
++// pendingExec is one in-flight executeBlock. gasUsed resolves to the gas the block used once it
++// is committed.
+ type pendingExec struct {
+-	height atypes.RoadIndex
+-	done   chan int64
++	height  atypes.RoadIndex
++	gasUsed scope.JoinHandle[int64]
+ }
+ 
+ // Run initializes the app, then executes the durable blocks after its tip in
+@@ -91,29 +91,25 @@ func (e *Executor) Run(ctx context.Context) error {
+ 					return fmt.Errorf("AppHashBuilder.ReportBlockHash(%v): %w", b.Height, err)
+ 				}
+ 				req := e.makeFinalizeRequest(b)
+-				done := make(chan int64, 1)
+-				s.Spawn(func() error {
++				gasUsed := scope.Spawn1(s, func() (int64, error) {
+ 					defer release()
+ 					gasUsed, err := e.executeBlock(ctx, b, req)
+ 					if err != nil {
+-						return fmt.Errorf("executeBlock(%v): %w", b.Height, err)
++						return 0, fmt.Errorf("executeBlock(%v): %w", b.Height, err)
+ 					}
+-					done <- gasUsed
+-					return nil
++					return gasUsed, nil
+ 				})
+-				if err := utils.Send(ctx, results, pendingExec{height: b.Height, done: done}); err != nil {
++				if err := utils.Send(ctx, results, pendingExec{height: b.Height, gasUsed: gasUsed}); err != nil {
+ 					return err
+ 				}
+ 			}
+ 		})
+ 		for {
+-			gigametrics.SetPhase(gigametrics.PhaseConsensus)
+ 			p, err := utils.Recv(ctx, results)
+ 			if err != nil {
+ 				return err
+ 			}
+-			gigametrics.SetPhase(gigametrics.PhaseExecution)
+-			gasUsed, err := utils.Recv(ctx, p.done)
++			gasUsed, err := p.gasUsed.Join(ctx)
+ 			if err != nil {
+ 				return err
+ 			}
+@@ -125,13 +121,11 @@ func (e *Executor) Run(ctx context.Context) error {
+ // publishExecuted records a committed block in the executed-block window and the gas metric.
+ // It must be called in road order: the window indexes blocks by their offset from the oldest.
+ func (e *Executor) publishExecuted(height atypes.RoadIndex, gasUsed int64) {
+-	gigametrics.SetStoragePhase(gigametrics.StoragePhaseBookkeeping)
+ 	metrics.GasUsed.Add(gasUsed)
+ 	e.executed.Store(e.executed.Load().Push(atypes.ExecutedBlock{
+ 		Number:  height,
+ 		GasUsed: utils.Clamp[uint64](gasUsed),
+ 	}))
+-	gigametrics.EndStoragePhase()
+ }
+ 
+ // makeFinalizeRequest builds the FinalizeBlock request for a superblock, except for
+@@ -222,6 +216,8 @@ func (e *Executor) executeBlock(ctx context.Context, b *atypes.SuperBlock, req *
+ 	if err != nil {
+ 		return 0, fmt.Errorf("app.FinalizeBlock(): %w", err)
+ 	}
++	// Still inside the block's turn: the next block executes only after this Commit, so these
++	// phases cannot interleave with another block's.
+ 	gigametrics.SetPhase(gigametrics.PhaseStorage)
+ 	gasUsed := finalizeBlockGasUsed(resp)
+ 
+diff --git a/sei-tendermint/internal/evmonlyapp/app.go b/sei-tendermint/internal/evmonlyapp/app.go
+index 0e7cc6a..a17b025 100644
+--- a/sei-tendermint/internal/evmonlyapp/app.go
++++ b/sei-tendermint/internal/evmonlyapp/app.go
+@@ -28,6 +28,7 @@ import (
+ 	"github.com/sei-protocol/sei-chain/giga/evmonly"
+ 	"github.com/sei-protocol/sei-chain/giga/evmonly/precompiles"
+ 	"github.com/sei-protocol/sei-chain/giga/evmonly/precompiles/upgrade"
++	gigametrics "github.com/sei-protocol/sei-chain/giga/metrics"
+ 	"github.com/sei-protocol/sei-chain/sei-db/bootstrap"
+ 	seidbmetrics "github.com/sei-protocol/sei-chain/sei-db/common/metrics"
+ 	gigatypes "github.com/sei-protocol/sei-chain/sei-db/state_db/giga/types"
+@@ -1200,6 +1201,8 @@ func (a *evmOnlyApplication) Commit(context.Context) (*proxy.ResponseCommit, err
+ 		state.lastBlockTime = state.pendingBlockTime
+ 		state.pending = utils.None[evmOnlyCursor]()
+ 		committed = state.committed.height
++		// Under the cursor lock, so it precedes the next block's turn and its PhaseExecution.
++		gigametrics.SetPhase(gigametrics.PhaseConsensus)
+ 		ctrl.Updated()
+ 	}
+ 	a.pruneBlockHashes(committed)
