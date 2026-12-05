@@ -1538,6 +1538,31 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         self.assertGreaterEqual(gha_packager.MAX_VERIFIER_SEC, 1500.0)
         self.assertIn("existing_pairs", inspect.getsource(publisher))
 
+    def test_v636_prebuild_drops_infeasible_optional_sibling_instead_of_rejecting_repo(self) -> None:
+        from cwci import gha_packager
+        wf_text = (
+            "name: CI\non: [push]\njobs:\n"
+            "  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: pytest tests/\n"
+            "  benchmark:\n    runs-on: ubuntu-latest\n    steps:\n      - run: sudo modprobe tls && pytest bench/\n"
+        )
+        jobs_map = {"ci-cd.yml": ["benchmark", "test"]}
+        opt_siblings = {"ci-cd.yml": ["benchmark"]}
+        infeas = gha_packager._filter_infeasible_optional_siblings(
+            wf_text, "aio-libs/aiohttp", "ci-cd.yml", jobs_map, opt_siblings
+        )
+        self.assertIsNone(infeas)
+        self.assertEqual(jobs_map["ci-cd.yml"], ["test"])
+        self.assertNotIn("ci-cd.yml", opt_siblings)
+
+        # Required failing job that itself runs modprobe tls must still be rejected
+        jobs_map_req = {"ci-cd.yml": ["benchmark"]}
+        opt_none: dict[str, list[str]] = {}
+        infeas2 = gha_packager._filter_infeasible_optional_siblings(
+            wf_text, "aio-libs/aiohttp", "ci-cd.yml", jobs_map_req, opt_none
+        )
+        self.assertIsNotNone(infeas2)
+        self.assertIn("kernel_priv_or_ebpf:benchmark", infeas2 or "")
+
 
 if __name__ == "__main__":
     unittest.main()

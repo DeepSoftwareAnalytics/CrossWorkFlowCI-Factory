@@ -234,6 +234,10 @@ Whenever you see one of these signatures (or a close variant), fix it structural
 41. **Cross-shard duplicate publish of identical `(repo, wrong, right)` pair under two fingerprints (`tencentcloud-cubesandbox-fa21ae21-ff813eef-{10ea937fa1,65a5f5a733}`) & legacy Engine A `unsupported` rows starving Engine B**:
     - **Fix**: Deduplicate `harbor_tasks/` by `(repository.casefold(), wrong[:12], right[:12])` in `cwci/publisher.py` (`v6.35`), and wipe legacy Engine A `state=="unsupported"` (`recipe!="gha-runner"`) `status.json` files so Engine B builds them fresh.
 
+42. **`prebuild_offline_infeasible` rejects entire repo when only an optional non-target sibling job triggers kernel/GUI/GPU/secret filter (`aio-libs/aiohttp` `benchmark:modprobe tls`)**:
+    - **Cause**: `build_gha_image` passed the full `jobs_map[wf_base]` (which includes both required target jobs AND `optional_siblings`) into `check_workflow_offline_infeasible`, which returns infeasible if ANY job in `target_job_names` matches.
+    - **Fix**: Add `_filter_infeasible_optional_siblings` in `cwci/gha_packager.py` to test each optional sibling job individually, silently drop offline-infeasible optional siblings from `jobs_map`/`optional_siblings`, and only reject the repo if the repo itself or a **required** target job is infeasible (`v6.36`).
+
 ---
 
 ## 4. Safe Reset & Rebuild Procedure (After Deploying a Code Fix)

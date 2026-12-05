@@ -2932,6 +2932,41 @@ def plan_gha_incremental_repair(
     return out_doc
 
 
+def _filter_infeasible_optional_siblings(
+    wf_text: str,
+    repo_slug: str,
+    wf_base: str,
+    jobs_map: dict[str, list[str]],
+    optional_siblings: dict[str, list[str]],
+) -> str | None:
+    """Drop offline-infeasible optional sibling jobs instead of rejecting the whole repo, then check required jobs."""
+    opt_list = list(optional_siblings.get(wf_base) or [])
+    if opt_list and wf_base in jobs_map:
+        bad_opts: set[str] = set()
+        for opt_j in opt_list:
+            infeas_opt = check_workflow_offline_infeasible(
+                wf_text,
+                repo_slug=repo_slug,
+                target_job_names=[opt_j],
+            )
+            if infeas_opt and not infeas_opt.startswith("infeasible_repo:"):
+                bad_opts.add(opt_j)
+        if bad_opts:
+            rem = [j for j in jobs_map[wf_base] if j not in bad_opts]
+            if rem:
+                jobs_map[wf_base] = rem
+                rem_opt = [j for j in opt_list if j not in bad_opts]
+                if rem_opt:
+                    optional_siblings[wf_base] = rem_opt
+                else:
+                    optional_siblings.pop(wf_base, None)
+    return check_workflow_offline_infeasible(
+        wf_text,
+        repo_slug=repo_slug,
+        target_job_names=jobs_map.get(wf_base),
+    )
+
+
 def build_gha_image(
     row: dict[str, Any],
     dest: Path,
@@ -3024,10 +3059,12 @@ def build_gha_image(
             wtxt = wf_file.read_text(encoding="utf-8", errors="replace")
             wf_texts[wf_rel] = wtxt
             wf_base = Path(wf_rel).name
-            infeas = check_workflow_offline_infeasible(
+            infeas = _filter_infeasible_optional_siblings(
                 wtxt,
                 repo_slug=row["repository"],
-                target_job_names=jobs_map.get(wf_base),
+                wf_base=wf_base,
+                jobs_map=jobs_map,
+                optional_siblings=optional_siblings,
             )
             if infeas:
                 out = dict(
