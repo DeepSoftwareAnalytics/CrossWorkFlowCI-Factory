@@ -256,6 +256,9 @@ Whenever you see one of these signatures (or a close variant), fix it structural
     - **Cause**: `record_script` ran `npm ci --cache /opt/npm-cache` and `pnpm fetch` only on `/_rec/repo` (`right_sha`), never on `/_rec/wrong_warm` (`wrong_sha`), leaving any package version unique to `wrong_sha`'s lockfile absent from `/opt/npm-cache`.
     - **Fix**: Also warm `package-lock.json` and `pnpm-lock.yaml` (up to `-maxdepth 5`) inside `/_rec/wrong_warm` in `record_script`, and exclude `emscripten|pyodide` from `select_auxiliary_workflows` (`cwci/gha_packager.py`, `v6.41`).
 
+48. **`rustup could not choose a version of cargo to run, because one wasn't specified explicitly, and no default is configured` (`seaql/sea-orm` Postgres+MySQL+MariaDB!) & `dependency-review` cloud sibling job**:
+    - **Fix**: In `record_script`, ensure `rustup show active-toolchain` succeeds by defaulting to the first installed toolchain (`rustup default "$_rt"`) before `rustup component add` / `Runner.Client`, and filter `dependency-review` in `_is_job_offline_sibling_candidate` (`cwci/gha_packager.py`, `v6.42`).
+
 ---
 
 ## 4. Safe Reset & Rebuild Procedure (After Deploying a Code Fix)

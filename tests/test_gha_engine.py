@@ -1599,6 +1599,7 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         import inspect
         self.assertIn("rustup component add rustfmt clippy", inspect.getsource(gha_packager.record_once_freeze_image))
         rec_src = inspect.getsource(gha_packager.record_once_freeze_image)
+        self.assertIn("rustup show active-toolchain", rec_src)
         self.assertIn("-maxdepth 5 -name package-lock.json", rec_src)
         self.assertIn("find /_rec/wrong_warm -maxdepth 5 -name package-lock.json", rec_src)
         inc_src = inspect.getsource(gha_packager.build_gha_incremental_overlay)
