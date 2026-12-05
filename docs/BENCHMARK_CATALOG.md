@@ -5,12 +5,13 @@
 
 ---
 
-## 高难纯 Linux CI/CD 题目清单（5 题 / 5 仓库 · 多容器 / 级联多提交 / 多 Workflow 回归）
+## 高难纯 Linux CI/CD 题目清单（6 题 / 5 仓库 · 多容器 / 级联多提交 / 多 Workflow 回归）
 
 | # | Task Slug | 仓库 & 架构拓扑 | 失败 → 修复范围 | GitHub Actions 失败 Run & Compare | QA (`nop`/`oracle`/`developer`) |
 |---|---|---|---|---|---|
-| 1 | `beclab-olares-5e4f9b11-f82c07dc-edf3b318a9-gha` | `beclab/Olares`<br>Runner.Client (Separate-Verifier) | **7 files / 36L** | [Fail Run](https://github.com/beclab/Olares/actions/runs/34451315547) · [Compare](https://github.com/beclab/Olares/compare/5e4f9b115603...f82c07dc1fe2) | `0.0` / `1.0` / `1.0` |
+| 1 | `beclab-olares-5e4f9b11-f82c07dc-edf3b318a9-gha` | `beclab/Olares`<br>Runner.Client (Separate-Verifier) | **7 files / 36L**（`streak=2`） | [Fail Run](https://github.com/beclab/Olares/actions/runs/34451315547) · [Compare](https://github.com/beclab/Olares/compare/5e4f9b115603...f82c07dc1fe2) | `0.0` / `1.0` / `1.0` |
 | 2 | `gnolang-gno-ae92badc-5f478585-392c4213d5-gha` | `gnolang/gno`<br>Runner.Client (Separate-Verifier) | **12 files / 50L** | [Fail Run](https://github.com/gnolang/gno/actions/runs/44673356472) · [Compare](https://github.com/gnolang/gno/compare/ae92badc96c8...5f478585d0f9) | `0.0` / `1.0` / `1.0` |
-| 3 | `haivision-srt-dacf3845-c25a91f5-35e3033a06-gha` | `Haivision/srt`<br>Runner.Client (Separate-Verifier) | **7 files / 44L** | [Fail Run](https://github.com/Haivision/srt/actions/runs/47329549789) · [Compare](https://github.com/Haivision/srt/compare/dacf384556cc...c25a91f565da) | `0.0` / `1.0` / `1.0` |
-| 4 | `opentofu-opentofu-d54ac27b-b1ee70bf-62bdbbfb04-gha` | `opentofu/opentofu`<br>Runner.Client (Separate-Verifier) | **4 files / 115L** | [Fail Run](https://github.com/opentofu/opentofu/actions/runs/40941253743) · [Compare](https://github.com/opentofu/opentofu/compare/d54ac27b2f72...b1ee70bfff18) | `0.0` / `1.0` / `1.0` |
-| 5 | `uiua-lang-uiua-2cc8f585-fa6a2565-e51c1919f8-gha` | `uiua-lang/uiua`<br>Runner.Client (Separate-Verifier) | **5 files / 119L** | [Fail Run](https://github.com/uiua-lang/uiua/actions/runs/45730757171) · [Compare](https://github.com/uiua-lang/uiua/compare/2cc8f585e1c0...fa6a256509ec) | `0.0` / `1.0` / `1.0` |
+| 3 | `haivision-srt-dacf3845-c25a91f5-35e3033a06-gha` | `Haivision/srt`<br>Runner.Client (Separate-Verifier) | **3 commits / 7 files / 44L**（`streak=2`） | [Fail Run](https://github.com/Haivision/srt/actions/runs/47329549789) · [Compare](https://github.com/Haivision/srt/compare/dacf384556cc...c25a91f565da) | `0.0` / `1.0` / `1.0` |
+| 4 | `opentofu-opentofu-088ccd28-8e309ee7-0568d12013-gha` | `opentofu/opentofu`<br>Runner.Client (Separate-Verifier) | **6 commits / 7 files / 197L** | [Fail Run](https://github.com/opentofu/opentofu/actions/runs/35895999134) · [Compare](https://github.com/opentofu/opentofu/compare/088ccd28d5eb...8e309ee757e6) | `0.0` / `1.0` / `1.0` |
+| 5 | `opentofu-opentofu-d54ac27b-b1ee70bf-62bdbbfb04-gha` | `opentofu/opentofu`<br>Runner.Client (Separate-Verifier) | **4 files / 115L** | [Fail Run](https://github.com/opentofu/opentofu/actions/runs/40941253743) · [Compare](https://github.com/opentofu/opentofu/compare/d54ac27b2f72...b1ee70bfff18) | `0.0` / `1.0` / `1.0` |
+| 6 | `uiua-lang-uiua-2cc8f585-fa6a2565-e51c1919f8-gha` | `uiua-lang/uiua`<br>Runner.Client (Separate-Verifier) | **5 files / 119L** | [Fail Run](https://github.com/uiua-lang/uiua/actions/runs/45730757171) · [Compare](https://github.com/uiua-lang/uiua/compare/2cc8f585e1c0...fa6a256509ec) | `0.0` / `1.0` / `1.0` |
