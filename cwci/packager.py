@@ -1964,8 +1964,8 @@ def execute_locked(task, agent, jobs, cli):
     if not results and job.exists():
         cleanup_trial_containers(job)
         job.rename(jobs / f"{agent}-interrupted-{time.time_ns()}")
+    is_gha_task = (Path(task) / "tests" / "verify_spec.json").is_file()
     if not results:
-        is_gha_task = (Path(task) / "tests" / "verify_spec.json").is_file()
         harbor_agent = ("oracle" if is_gha_task else "nop") if agent == "developer" else agent
         with (jobs / (agent + ".log")).open("a") as log:
             subprocess.run([cli, "run", "-p", str(task), "-a", harbor_agent, "--jobs-dir", str(jobs),
@@ -1979,7 +1979,12 @@ def execute_locked(task, agent, jobs, cli):
         ver_sec = verifier_duration_seconds(trial)
         payload.update(result=str(results[0]), reward=reward, exception=trial.get("exception_info"),
                        verifier_duration_sec=ver_sec)
-        if ver_sec is not None and ver_sec > MAX_VERIFIER_SEC:
+        if is_gha_task:
+            from cwci import gha_packager as _gha_pkg
+            eff_max_ver_sec = _gha_pkg.MAX_VERIFIER_SEC
+        else:
+            eff_max_ver_sec = MAX_VERIFIER_SEC
+        if ver_sec is not None and ver_sec > eff_max_ver_sec:
             payload["state"] = "verifier_exceeded_15m_budget"
         elif trial.get("finished_at") and not payload["exception"] and reward in (0, 1):
             payload["state"] = "scored"

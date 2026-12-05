@@ -221,6 +221,9 @@ Whenever you see one of these signatures (or a close variant), fix it structural
 37. **`rustup target add wasm32-unknown-unknown` fails offline in Verifier (`foxglove/mcap`)**:
     - **Fix**: Pre-install any `rustup target add <target>` referenced in `.github/workflows` online during `record_script` and add `target add` to offline Rule R4 `rustup` neutralization in `normalizer.py` (`v6.32`).
 
+38. **Heavy multi-workflow DB `services:` suites cut off at 85–90% completion by 840s/900s Verifier cap (`grokability/snipe-it` `mysql:5.7` + `sqlite` reached `6,344 / 7,169` PHPUnit tests at 840s!)**:
+    - **Fix**: Raise Engine B `gha_packager.MAX_VERIFIER_SEC` from `900.0 -> 1200.0` (20m) and `verify_spec.json` `timeout_sec` from `840 -> 1140` (19m), wired via `eff_max_ver_sec` in `packager.py` without changing legacy Engine A `MAX_VERIFIER_SEC` (`v6.33`).
+
 ---
 
 ## 4. Safe Reset & Rebuild Procedure (After Deploying a Code Fix)

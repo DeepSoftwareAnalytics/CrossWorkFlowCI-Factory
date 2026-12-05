@@ -43,7 +43,7 @@ UBUNTU_2404_APT_MIRROR = (
     "/etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list 2>/dev/null || true"
 )
 
-MAX_VERIFIER_SEC = float(os.environ.get("HARDCI_MAX_VERIFIER_SEC", "900.0"))
+MAX_VERIFIER_SEC = float(os.environ.get("HARDCI_MAX_VERIFIER_SEC", "1200.0"))
 
 
 def test_path(path: str) -> bool:
@@ -3490,7 +3490,7 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
             "always_run_test_probe": always_run_probe,
             "test_execution_probe": probe,
             "parallel": 4,
-            "timeout_sec": 840,
+            "timeout_sec": int(max(840, MAX_VERIFIER_SEC - 60)),
         }
         if receipt.get("matrix_pin"):
             verify_spec["matrix_pin"] = receipt["matrix_pin"]

@@ -1512,6 +1512,7 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             txt = (out / "ci.yml").read_text(encoding="utf-8")
             self.assertIn("pre-baked toolchain/pkg skipped: rustup target add wasm32-unknown-unknown", txt)
             self.assertIn("cargo test", txt)
+        self.assertGreaterEqual(gha_packager.MAX_VERIFIER_SEC, 1200.0)
 
 
 if __name__ == "__main__":
