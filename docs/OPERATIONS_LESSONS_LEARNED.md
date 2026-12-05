@@ -1,0 +1,86 @@
+# CrossWorkFlowCI-Factory 运维踩坑与防复发手册（Local `108.205` & Remote `156.15`）
+
+> 记录双机（Engine B / Harbor 1.4 Separate-Verifier + Codex CLI / GLM-5.3 自动评测）运行过程中真实发生过的故障、根因与硬性规避措施，避免本地或远端再次踩坑。
+
+---
+
+## 1. Engine B 环境变量丢失导致误退回 Engine A（`hardci-env:`）
+
+- **事故现象**：重启远端 `image-build-v2` / `image-build-boost` 时，若从 `eval` 等进程拷贝环境变量，漏带 `HARDCI_ENGINE=gha` 和 `HARDCI_GHA_WARM_MODE=record_once`，全部 12 路会静默退回旧版 Engine A（从头 `docker build -t hardci-env:...` + `apt-get install`，慢且产出非 `-gha` 题）。
+- **硬性规避**：
+  1. 任何时候拉起本地或远端 `image-build` / `image-build --boost`，**必须显式 export**：
+     - `HARDCI_ENGINE=gha`
+     - `HARDCI_GHA_WARM_MODE=record_once`
+     - `HARDCI_STATE_DIR=...`
+     - `CWCI_GHA_ROOT=...`、`CWCI_GHA_WORK_ROOT=...`、`CWCI_GHA_WORK_HOST_DIR=...`
+     - `CWCI_GHA_RECORD_PROXY=...`（本地 `http://192.168.251.1:17896`，远端 `http://192.168.227.1:17896`）
+     - `HARDCI_IMAGE_ARCHIVE_DIR=...`、`HARDCI_MIRROR_PROFILE=cn`
+  2. 巡检时检查 `ps -ef | grep "docker build"`，若出现 `hardci-env:` 且非明确跑 Engine A，立即告警并修正。
+
+---
+
+## 2. `image-build` 进程“假活僵死”（`active` 有值但 0 子进程、0 容器）
+
+- **事故现象**：本地旧版 `image-build` 进程长时间运行后，工作线程卡死在已结束或超时的旧任务上；`image-build-status.json` 仍显示 `active = 4`，但实际 `image-build-one` 子进程为 `0`、`cwci-rec-*` 容器为 `0`、`load_per_cpu ≈ 0.05`，整机白白空转 1 小时以上。
+- **硬性规避**：
+  1. 每次 10 分钟巡检**不能只看进程 PID 活着**，必须交叉核对三项：`active` 列表 + 实际 `image-build-one` 子进程数 + 实际 `cwci-rec-*` / `verifier` 容器数；
+  2. 若 `active > 0` 但持续无 `image-build-one` 子进程且最新 `build-gha-*.log` 停更 `> 30 分钟`，判定为线程池僵死，立即无损重启 `image-build`。
+
+---
+
+## 3. Verifier 子容器意外连外网（掩盖离线依赖缺失）
+
+- **事故现象**：旧版 `airgap_docker_shim` 把 `Runner.Client` 创建的作业子容器 `$cid` 直接 `docker network connect` 到了 Harbor 的非 `--internal` 默认桥，导致 Verifier 子容器拥有外网路由（例如 `Haivision/srt` 评测时 Verifier 自己偷偷从 GitHub 拉了 `googletest` 通过了准入，但真正断网的 Agent 容器却跑不了 `ctest`）。
+- **硬性规避（已代码固化于 `v6.12` + `auto_eval_new_gha.py`）**：
+  1. `runner_engine.py` 为每次 Verifier 运行创建独立 `--internal` 内网桥（`cwci_airgap_<run_id>`），临时断开非 `--internal` 桥并在 `airgap_docker_shim` 层硬拒绝任何非 `--internal` 网络；
+  2. 修改 `runner_engine.py` 后必须同步重建三处的 `cwci/gha-verifier:v1`：**本地 Docker、远端 collection `dind`、远端 `eval-dind`**（注意本地重建必须显式传 `DOCKER_HOST=unix:///var/run/docker.sock`，否则脚本默认指向远端 socket）；
+  3. 评测前必须通过 `run_offline_repo_test_preflight()`（`--network=none` 纯断网验证单 commit 干净 `/app` + 对应生态离线测试探针无联网报错），否则禁止启动 Agent 评测。
+
+---
+
+## 4. `auditor.py` 循环变量复写 + 本地漏起 `intake` 导致快反馈排序未生效
+
+- **事故现象**：
+  1. `v6.12` 在 `auditor.py` 第二个循环里误用了第一个循环残留的 `cand_ci_dur`，导致所有候选都被写成同一个时长（`445s`），快反馈加分未拉开差距（已在 `v6.13` 改读 `item["ci_job_duration_sec"]` 修复）；
+  2. 本地 `cwci-local` 曾缺少 `intake` 窗口，导致本地 `queue.json` 长期未按新策略刷新；
+  3. 修改排序/过滤代码后若未热重载 `intake` 与 `image-build`，旧进程会继续消化老队列里的重型慢库。
+- **硬性规避**：
+  1. 确认双边 `intake` 窗口常驻运行（重拉远端 `intake-v2` 前若遇 `BlockingIOError`，先 `fuser -k .../intake-worker.lock`）；
+  2. 每次改动 `auditor.py` 后抽查 `queue.json` 的 `ci_job_duration_sec` 分布（min/median/max 不能全相等）。
+
+---
+
+## 5. 双机并发 `publish` 撞上 `README.md` / `docs/BENCHMARK_CATALOG.md` 合并冲突
+
+- **事故现象**：本地和远端几乎同时发布新题时（如 `umbraco` 与 `gnolang-gno` 相差 3 分钟），后推的一侧 `git pull --rebase` 会在 `README.md` 和 `docs/BENCHMARK_CATALOG.md` 报 `UU` 冲突，导致新题卡在暂存区未推上 `origin/main`，进而 `auto-eval` 拉不到新题。
+- **硬性规避**：
+  1. 10 分钟巡检增加双边 `git status --short` 检查；
+  2. 一旦发现 `UU README.md` / `UU docs/BENCHMARK_CATALOG.md`，用 `git checkout --ours` + `cwci.publisher.regenerate_catalog()` 重建目录后 `git rebase --continue && git push`。
+
+---
+
+## 6. 本地 `/mnt/sdc` 机械盘空间告急与并发 `docker commit` 拥堵
+
+- **事故现象**：本地 Docker `data-root`（`/data/docker` → `/mnt/sdc/data/docker`）落在 7.3T 公共机械盘上；并发 8–10 路同时做 `docker commit` 时，剩余空间一度跌至 `49G` 且单个 commit 卡顿 15–30 分钟。
+- **硬性规避**：
+  1. 本地并发通过 `/var/tmp/huangy956-cwci-state/harbor-intake/throttle.json` 动态控流（`/mnt/sdc < 80G` 时限 `4` 路，充足时 `<= 6` 路），无需重启进程；
+  2. 巡检发现 `/mnt/sdc < 60G` 时，仅清理**未在 `harbor_tasks/` 引用且未被运行容器占用**的旧 `hardci-gha:*` / `hardci-env:*` / `<none>` 悬空层及 30 分钟前 build cache（严禁碰 k8s 容器与已发布题镜像）；
+  3. 禁止在 7TB 机械盘上执行 `du -sh /mnt/sdc/*` 或无过滤 `docker system df`（会严重卡死 I/O）。
+
+---
+
+## 7. 评测外层超时短于 Agent 超时导致误杀孤儿容器 + 重复重跑
+
+- **事故现象**：`auto_eval_new_gha.py` 原写死 `subprocess.run(..., timeout=4200)`（70m），短于 `task.toml` 的 `5400s`（90m），导致 `Haivision/srt` 第 2 轮在 70m 时被外层强杀，留下孤儿容器且未写 `summary.json`，随后又自动重跑了重复第 3 轮。
+- **硬性规避**：
+  1. 统一采用**「200 步硬上限 + 不限时间」**策略：`codex-stepcap-wrapper.py` 在达到 `CWCI_MAX_STEPS=200`（非 `reasoning` 动作步）时干净终止 `codex-real` 进程组并返回 0，直接进入 Verifier；
+  2. `[agent] timeout_sec = 86400.0`，外层 `subprocess.run(..., timeout=None)`，彻底杜绝外层提前误杀。
+
+---
+
+## 8. 代理、Python 版本与敏感信息红线
+
+- **Python 版本**：系统默认 `python3`（3.10）缺少 `tomllib`，本地必须用 `/home/huangy956/swebench-pro-v2-runtime/bin/python3`，远端用 `/mnt/sda/home/jiangty9/CrossWorkflowCIBench/swebench-pro-v2-runtime/bin/python3`。
+- **DashScope 探活与 Codex 调用**：执行前必须 `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY`，直连 `dashscope.aliyuncs.com`（否则会被本地 Clash 代理干扰报错）。
+- **SSH 别名**：远端主机 SSH 别名为 `jiangty9-156-15`（不是 `156.15`）。
+- **零泄密与隔离**：绝不打印 `api_info.txt` 或 `github_tokens*.txt`；Agent 评测严格隔离在远端 `hardci-eval-dind`，严禁混用采集 `dind`；绝不改动只读参考库 `ci-bench-test`。
