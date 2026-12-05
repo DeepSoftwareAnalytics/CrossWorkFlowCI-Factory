@@ -1,0 +1,171 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index dca93b7..297c16f 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -91,6 +91,8 @@ set (FEATURE_REPORT "FEAT: ")
+ if(WIN32)
+ 	message(STATUS "DETECTED SYSTEM: WINDOWS;  WIN32=1; PTW32_STATIC_LIB=1")
+ 	add_definitions(-DWIN32=1 -DPTW32_STATIC_LIB=1)
++	# Avoid min/max and other short macros from rarely used parts of <windows.h>
++	add_definitions(-DWIN32_LEAN_AND_MEAN -DNOMINMAX)
+ elseif(DARWIN)
+ 	message(STATUS "DETECTED SYSTEM: DARWIN (no macro added)")
+ elseif(BSD)
+diff --git a/apps/apputil.hpp b/apps/apputil.hpp
+index 96a37fb..ab2aee0 100644
+--- a/apps/apputil.hpp
++++ b/apps/apputil.hpp
+@@ -37,7 +37,6 @@ namespace srt
+ //#endif
+ 
+ #include <winsock2.h>
+-#include <windows.h>
+ #include <ws2tcpip.h>
+ // WIN32 API does not have sleep() and usleep(), Although MINGW does.
+ #ifdef __MINGW32__
+diff --git a/logging/hvu_compat.cpp b/logging/hvu_compat.cpp
+index f5a8742..e732f56 100644
+--- a/logging/hvu_compat.cpp
++++ b/logging/hvu_compat.cpp
+@@ -28,7 +28,9 @@ written by
+ #endif
+ 
+ #if defined(_WIN32)
++#ifndef WIN32_LEAN_AND_MEAN
+ #define WIN32_LEAN_AND_MEAN
++#endif
+ #include <windows.h>
+ #endif
+ 
+diff --git a/srtcore/core.cpp b/srtcore/core.cpp
+index 111f8ac..c0fae14 100644
+--- a/srtcore/core.cpp
++++ b/srtcore/core.cpp
+@@ -5021,6 +5021,21 @@ EConnectStatus CUDT::postConnect(const CPacket* pResponse, bool rendezvous, CUDT
+ 
+     if (!have_group)
+     {
++        // If the socket was a group member when the buffers were prepared,
++        // the receiver buffer was not created. If the group has been closed
++        // in the meantime, it has cut this socket off and set it closing,
++        // so the connection cannot be continued.
++        if (!m_pRcvBuffer)
++        {
++            LOGC(cnlog.Warn, log << CONID() << "postConnect: group membership lost during connection, rejecting");
++            m_RejectReason = SRT_REJ_CLOSE;
++            if (eout)
++            {
++                *eout = CUDTException(MJ_SETUP, MN_REJECTED, 0);
++            }
++            return CONN_REJECT;
++        }
++
+         // This function will be called internally inside
+         // synchronizeWithGroup(). This is just more complicated.
+         updateAfterSrtHandshake();
+diff --git a/srtcore/platform_sys.h b/srtcore/platform_sys.h
+index 5f292a5..c0e135c 100644
+--- a/srtcore/platform_sys.h
++++ b/srtcore/platform_sys.h
+@@ -38,6 +38,17 @@
+    #include <stdint.h>
+    #include <inttypes.h>
+ 
++   // Keep <windows.h> from defining min/max and pulling in rarely used
++   // headers (such as <dlgs.h>) with short macro names that clash with
++   // ordinary identifiers. Effective only if no Windows header was included
++   // earlier, so the build also defines them for all targets.
++   #ifndef WIN32_LEAN_AND_MEAN
++      #define WIN32_LEAN_AND_MEAN
++   #endif
++   #ifndef NOMINMAX
++      #define NOMINMAX
++   #endif
++
+    #include <winsock2.h>
+    #include <ws2tcpip.h>
+    #include <ws2ipdef.h>
+diff --git a/srtcore/srt.h b/srtcore/srt.h
+index abe6885..47c993a 100644
+--- a/srtcore/srt.h
++++ b/srtcore/srt.h
+@@ -71,8 +71,33 @@ influence the ABI layouts:
+ 
+ #ifdef _WIN32
+ // Defines SOCKET, struct sockaddr and sockaddr_storage (via ws2def.h).
+-// Must not be preceded by windows.h, which would pull in winsock.h.
++// <winsock2.h> includes <windows.h>. If your application needs <windows.h>
++// configured its own way, include it (or <winsock2.h>) before this header;
++// note that <windows.h> without WIN32_LEAN_AND_MEAN pulls in <winsock.h>,
++// which conflicts with <winsock2.h>. Otherwise WIN32_LEAN_AND_MEAN and
++// NOMINMAX are defined here just for this inclusion, so that <windows.h>
++// does not define min/max and macros with short names (such as those in
++// <dlgs.h>) that would pollute the code including this header. Their
++// defined/undefined state is restored afterwards.
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#define SRT_PRIV_DEFINED_WIN32_LEAN_AND_MEAN
++#endif
++#ifndef NOMINMAX
++#define NOMINMAX
++#define SRT_PRIV_DEFINED_NOMINMAX
++#endif
++
+ #include <winsock2.h>
++
++#ifdef SRT_PRIV_DEFINED_WIN32_LEAN_AND_MEAN
++#undef WIN32_LEAN_AND_MEAN
++#undef SRT_PRIV_DEFINED_WIN32_LEAN_AND_MEAN
++#endif
++#ifdef SRT_PRIV_DEFINED_NOMINMAX
++#undef NOMINMAX
++#undef SRT_PRIV_DEFINED_NOMINMAX
++#endif
+ #else
+ #include <sys/types.h>
+ #include <sys/socket.h>
+diff --git a/test/test_bonding.cpp b/test/test_bonding.cpp
+index 2afed43..f40b0cc 100644
+--- a/test/test_bonding.cpp
++++ b/test/test_bonding.cpp
+@@ -2400,18 +2400,18 @@ TEST(Bonding, IdGeneratorRollover)
+     TestGroupIdentity::getGenerator((saved_gen), (saved_init));
+ 
+     MAKE_UNIQUE_SOCK(sock1, "Sock1", srt_create_socket());
+-    MAKE_UNIQUE_SOCK(grp1, "Grp1", srt_create_group(SRT_GTYPE_BROADCAST));
++    MAKE_UNIQUE_SOCK(group1, "Grp1", srt_create_group(SRT_GTYPE_BROADCAST));
+ 
+     TestGroupIdentity::forceRollover(sock1);
+     MAKE_UNIQUE_SOCK(sock2, "Sock2", srt_create_socket());
+     EXPECT_NE(sock2, SRT_INVALID_SOCK);
+     EXPECT_NE(sock2, sock1);
+ 
+-    TestGroupIdentity::forceRollover(grp1);
+-    MAKE_UNIQUE_SOCK(grp2, "Grp2", srt_create_group(SRT_GTYPE_BROADCAST));
+-    EXPECT_NE(grp2, SRT_INVALID_SOCK);
+-    EXPECT_NE(grp2, grp1);
+-    EXPECT_EQ(grp2 & SRTGROUP_MASK, SRTGROUP_MASK);
++    TestGroupIdentity::forceRollover(group1);
++    MAKE_UNIQUE_SOCK(group2, "Grp2", srt_create_group(SRT_GTYPE_BROADCAST));
++    EXPECT_NE(group2, SRT_INVALID_SOCK);
++    EXPECT_NE(group2, group1);
++    EXPECT_EQ(group2 & SRTGROUP_MASK, SRTGROUP_MASK);
+ 
+     // Restore the "not rolled over" state, but keep the current position
+     // so that IDs of the sockets just closed aren't reused.
+@@ -2430,11 +2430,11 @@ TEST(Bonding, PeerGroupInstanceMatch)
+ 
+     EXPECT_NE(TestGroupIdentity::glob().instanceID(), uint64_t(0));
+ 
+-    MAKE_UNIQUE_SOCK(grp1, "Grp1", srt_create_group(SRT_GTYPE_BROADCAST));
+-    MAKE_UNIQUE_SOCK(grp2, "Grp2", srt_create_group(SRT_GTYPE_BROADCAST));
++    MAKE_UNIQUE_SOCK(group1, "Grp1", srt_create_group(SRT_GTYPE_BROADCAST));
++    MAKE_UNIQUE_SOCK(group2, "Grp2", srt_create_group(SRT_GTYPE_BROADCAST));
+ 
+-    CUDTGroup* g1 = TestGroupIdentity::group(grp1);
+-    CUDTGroup* g2 = TestGroupIdentity::group(grp2);
++    CUDTGroup* g1 = TestGroupIdentity::group(group1);
++    CUDTGroup* g2 = TestGroupIdentity::group(group2);
+     ASSERT_NE(g1, (CUDTGroup*)NULL);
+     ASSERT_NE(g2, (CUDTGroup*)NULL);
+ 
