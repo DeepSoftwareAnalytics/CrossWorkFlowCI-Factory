@@ -781,7 +781,7 @@ def _is_job_offline_sibling_candidate(jid: str, jdef: Any) -> bool:
         r"\b(?:docker\s+(?:buildx?|run|push|compose)\b|docker-compose\b|docker/build-push-action\b)"
         r"|build[-_ ]?(?:docker|test[-_ ]?image)|docker[-_ ]?(?:image|smoke)"
         r"|\bcontainer[-_ ]?(?:arm64|riscv64|s390x|ppc64le|amd64|build|push)\b"
-        r"|\b(?:gitleaks|trivy|codeql|sonarcloud|sonarqube|snyk|cargo[-_ ]?audit|codspeed)\b"
+        r"|\b(?:gitleaks|trivy|codeql|sonarcloud|sonarqube|snyk|cargo[-_ ]?audit|codspeed|flatpak|appimage)\b"
         r"|windows[-_ ]?cross|cross[-_ ]?build.*msvc|\b(?:cypress|playwright|e2e[-_ ]?ui|avx512)\b",
         mini_wf,
         re.I,
@@ -1026,7 +1026,7 @@ def select_auxiliary_workflows(
             continue
         if CLOUD_WORKFLOW_FILE_RE.search(wf_base) or CLOUD_JOB_NAME_RE.search(wf_f.stem):
             continue
-        if re.search(r"dependency[-_ ]?range|lowest[-_ ]?direct|minimum[-_ ]?direct", wf_base, re.I):
+        if re.search(r"dependency[-_ ]?range|lowest[-_ ]?direct|minimum[-_ ]?direct|flatpak|appimage", wf_base, re.I):
             continue
         wtxt = wf_f.read_text(encoding="utf-8", errors="replace")
         if check_workflow_offline_infeasible(wtxt):
@@ -1930,6 +1930,10 @@ if grep -rqE 'cargo-nextest|cargo nextest' /_cwci_stage/norm_wf /_rec/repo/.gith
   timeout 120 bash -lc 'curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C /usr/local/bin' || true
 fi
 if command -v rustup >/dev/null 2>&1; then
+  timeout 180 rustup component add rustfmt clippy || true
+  for rcomp in $(grep -rhoE 'rustup component add [a-zA-Z0-9._-]+' /_cwci_stage/norm_wf /_rec/repo/.github/workflows 2>/dev/null | awk '{{print $4}}' | sort -u); do
+    timeout 180 rustup component add "$rcomp" || true
+  done
   for rtgt in $(grep -rhoE 'rustup target add [a-zA-Z0-9._-]+' /_cwci_stage/norm_wf /_rec/repo/.github/workflows 2>/dev/null | awk '{{print $4}}' | sort -u); do
     timeout 180 rustup target add "$rtgt" || true
   done

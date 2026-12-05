@@ -242,6 +242,10 @@ Whenever you see one of these signatures (or a close variant), fix it structural
     - **Cause**: (a) `select_target_workflows_and_jobs` ran `re.search(r"\btest\b", yaml.safe_dump(jdef))`, matching `needs: [test, ...]` on `aiohttp`'s fan-in `check` job so `check` was never dropped; (b) `_is_job_offline_sibling_candidate` didn't filter `container-arm64`/`container-riscv64`/`codspeed`; (c) `record_once` checked `f"/ {jid}]"` which missed matrix suffixes like `[CI / Unit-Tests (1-4)]`.
     - **Fix**: Inspect only `jdef.get("steps")` in the fan-in aggregator heuristic, filter `container-{arm64,riscv64,s390x,ppc64le,amd64,build,push}` and `codspeed` in `_is_job_offline_sibling_candidate`, and match matrix job suffixes `f"/ {jid} ("` / `${{` prefixes in `record_once` auto-drop (`v6.37`).
 
+44. **Rust `oracle` fails `cargo fmt --check` (`help: run rustup component add rustfmt`) after `dtolnay/rust-toolchain` neutralization (`foxglove/mcap`), and `flatpak`/`AppImage` packaging jobs leak into sibling/aux workflows (`VocaHQ/vocalinux`)**:
+    - **Cause**: `rust:*-bookworm` images ship without `rustfmt`/`clippy`, and `record_script` only pre-installed `rustup target add` without `rustup component add rustfmt clippy`.
+    - **Fix**: Always run `rustup component add rustfmt clippy` + workflow-referenced `rustup component add <comp>` online in `record_script`, and exclude `flatpak`/`appimage` from `_is_job_offline_sibling_candidate` & `select_auxiliary_workflows` (`v6.38`).
+
 ---
 
 ## 4. Safe Reset & Rebuild Procedure (After Deploying a Code Fix)

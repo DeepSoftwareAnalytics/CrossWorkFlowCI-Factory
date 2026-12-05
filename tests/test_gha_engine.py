@@ -1593,6 +1593,9 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             self.assertNotIn("check", jmap["ci-cd.yml"])
         self.assertFalse(gha_packager._is_job_offline_sibling_candidate("container-arm64", {"runs-on": "ubuntu-latest", "steps": [{"run": "echo hi"}]}))
         self.assertFalse(gha_packager._is_job_offline_sibling_candidate("container-riscv64", {"runs-on": "ubuntu-latest", "steps": [{"run": "echo hi"}]}))
+        self.assertFalse(gha_packager._is_job_offline_sibling_candidate("build-appimage", {"runs-on": "ubuntu-latest", "steps": [{"run": "echo appimage"}]}))
+        import inspect
+        self.assertIn("rustup component add rustfmt clippy", inspect.getsource(gha_packager.record_once_freeze_image))
 
 
 if __name__ == "__main__":
