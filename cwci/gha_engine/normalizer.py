@@ -561,7 +561,7 @@ def _normalize_steps(
         is_core_prebaked = (
             base in CORE_PREBAKED_SETUP_ACTIONS
             or any(base.startswith(p + "/") for p in CORE_PREBAKED_SETUP_ACTIONS)
-            or bool(re.search(r"/actions-setup-(?:redis|mysql|mongo|postgres|memcached|elastic)", base, re.I))
+            or bool(re.search(r"/(?:actions-setup-(?:redis|mysql|mongo|postgres|memcached|elastic)|redis-github-action)", base, re.I))
         )
         is_offline_only_setup = (
             base in OFFLINE_ONLY_SETUP_ACTIONS
@@ -569,6 +569,13 @@ def _normalize_steps(
             or (base not in LOCAL_MIRRORED_ACTIONS and re.search(r"/(?:actions-)?(?:setup|install)-", base, re.I))
         )
         if use_prebaked_toolchains and (is_core_prebaked or (not online_record_mode and is_offline_only_setup)):
+            if re.search(r"/(?:actions-setup-redis|redis-github-action)", base, re.I):
+                rule_notes.append(f"R4: started local pre-baked redis-server for `{uses}`")
+                out_steps.append({
+                    "name": step.get("name") or f"[hermetic-redis] {base}",
+                    "run": "if command -v redis-server >/dev/null 2>&1; then redis-server --daemonize yes && (redis-cli ping || true); else echo '[cwci offline normalizer R4] redis-server not installed'; fi",
+                })
+                continue
             rule_notes.append(f"R4: pre-baked toolchain step `{uses}` (using frozen runner image toolchain)")
             out_steps.append({
                 "name": step.get("name") or f"[hermetic-toolchain] {base}",

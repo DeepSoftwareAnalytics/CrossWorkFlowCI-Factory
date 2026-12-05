@@ -1427,6 +1427,60 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         self.assertIn("gradle/actions/setup-gradle", normalizer.CORE_PREBAKED_SETUP_ACTIONS)
         self.assertIn("gradle/gradle-build-action", normalizer.CORE_PREBAKED_SETUP_ACTIONS)
 
+    def test_v630_aggregator_needs_prunes_offline_impossible_and_redis_action(self) -> None:
+        from cwci.gha_packager import select_target_workflows_and_jobs
+
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td)
+            wf_dir = dest / "wrong" / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "ci.yml").write_text(
+                "name: CI\non: [push]\njobs:\n"
+                "  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: pnpm build\n"
+                "  test:\n    needs: build\n    runs-on: ubuntu-latest\n    steps:\n      - run: pnpm test\n"
+                "  test-docker:\n    needs: build\n    runs-on: ubuntu-latest\n    steps:\n      - run: docker build .\n"
+                "  cypress-cache:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cypress install\n"
+                "  e2e-ui:\n    needs: [build, cypress-cache]\n    runs-on: ubuntu-latest\n    steps:\n      - run: pnpm e2e-ui\n"
+                "  cleanup:\n    needs: [build, test, test-docker, cypress-cache, e2e-ui]\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo done\n",
+                encoding="utf-8",
+            )
+            row = {"repository": "verdaccio/verdaccio", "workflows": {".github/workflows/ci.yml": "x"}}
+            scope = {
+                "workflows": {
+                    "wrong": {
+                        ".github/workflows/ci.yml": {
+                            "jobs": {
+                                "test": {"protected_historical_failure": True},
+                                "cleanup": {"protected_historical_failure": True},
+                            }
+                        }
+                    }
+                }
+            }
+            opt_sibs: dict = {}
+            cands = [{"workflows": [{"workflow": ".github/workflows/ci.yml", "fault_jobs": [{"name": "test", "conclusion": "failure"}]}]}]
+            wfs, jmap, _ = select_target_workflows_and_jobs(dest, row, cands, scope, optional_siblings_out=opt_sibs)
+            self.assertEqual(wfs, ["ci.yml"])
+            self.assertIn("build", jmap["ci.yml"])
+            self.assertIn("test", jmap["ci.yml"])
+            self.assertNotIn("test-docker", jmap["ci.yml"])
+            self.assertNotIn("cypress-cache", jmap["ci.yml"])
+            self.assertNotIn("e2e-ui", jmap["ci.yml"])
+
+            # Verify actions-setup-redis rewrites to local redis-server daemonize
+            repo = Path(td) / "redis_repo"
+            (repo / ".github" / "workflows").mkdir(parents=True)
+            (repo / ".github" / "workflows" / "test.yml").write_text(
+                "name: Test\non: [push]\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - uses: shogo82148/actions-setup-redis@v1\n"
+                "      - run: redis-cli ping\n",
+                encoding="utf-8",
+            )
+            out = Path(td) / "out"
+            normalize_repo_workflows(repo, out, runner_label="ci-runner")
+            txt = (out / "test.yml").read_text(encoding="utf-8")
+            self.assertIn("redis-server --daemonize yes", txt)
+
 
 if __name__ == "__main__":
     unittest.main()

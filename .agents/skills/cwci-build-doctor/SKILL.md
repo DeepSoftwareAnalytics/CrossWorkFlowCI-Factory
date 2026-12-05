@@ -203,6 +203,13 @@ Whenever you see one of these signatures (or a close variant), fix it structural
     - **Cause**: `gradle/actions/setup-gradle` & `gradle/gradle-build-action` were in `OFFLINE_ONLY_SETUP_ACTIONS`, so `Runner.Client` tried to download `v5.tar.gz` from `LocalActionServer` and failed 404 even though `record_script` already pre-warms `./gradlew --version` + `testClasses`.
     - **Fix**: Move both into `CORE_PREBAKED_SETUP_ACTIONS` in `cwci/gha_engine/normalizer.py` (`v6.29`).
 
+33. **Final aggregator/cleanup jobs (`cleanup`, `all-checks`, `ci-pass`) drag `test-docker`, `cypress-cache`, `e2e-ui`, `gitleaks` into `req_closure` via `needs:` (`verdaccio`, `ai-memory`, `scriptc`)**:
+    - **Cause**: When `scope` marked a fan-in aggregator/cleanup job as `protected_historical_failure`, `select_target_workflows_and_jobs` walked its full transitive `needs:` closure without filtering offline-impossible jobs, leaving `optional_siblings={}` so Rule 6.3 could never prune them.
+    - **Fix**: Drop pure aggregator/cleanup jobs from `matched_ids` when real target jobs exist, skip offline-impossible transitive `needs:` dependencies (relying on `normalizer.py`'s `needs:` pruning), and tag wide fan-in (`>=4`) & fallback sibling jobs as `optional_siblings` (`v6.30`).
+
+34. **`shogo82148/actions-setup-redis` / `supercharge/redis-github-action` neutralized to no-op `echo` without starting `redis-server` (`livekit/livekit`)**:
+    - **Fix**: Add `redis-server` alongside `redis-tools` in `detect_repo_ecosystems` and rewrite Redis setup actions to `redis-server --daemonize yes && redis-cli ping` in `normalizer.py`; also bump `build_gha_incremental_overlay` container memory `12g -> 16g` (`v6.30`).
+
 ---
 
 ## 4. Safe Reset & Rebuild Procedure (After Deploying a Code Fix)

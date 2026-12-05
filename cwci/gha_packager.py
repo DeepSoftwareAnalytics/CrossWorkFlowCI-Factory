@@ -375,8 +375,8 @@ def detect_repo_ecosystems(
         apt_pkgs.update(("cmake", "ninja-build"))
     if re.search(r"\bg\+\+-14\b|\bgcc-14\b", wf_blob):
         apt_pkgs.update(("g++-14", "gcc-14"))
-    if "redis-cli" in wf_blob or "setup-redis" in wf_blob:
-        apt_pkgs.add("redis-tools")
+    if "redis-cli" in wf_blob or "setup-redis" in wf_blob or "redis-github-action" in wf_blob:
+        apt_pkgs.update(("redis-tools", "redis-server"))
     if "setup-mold" in wf_blob or re.search(r"\bmold\b", wf_blob):
         apt_pkgs.add("mold")
     if has_rust:
@@ -870,8 +870,33 @@ def select_target_workflows_and_jobs(
                         ):
                             matched_ids.add(jid)
 
-            # Include transitive `needs:` dependencies so the job DAG executes completely
+            # Drop pure aggregator/cleanup/gate jobs from matched_ids when real target jobs are already matched,
+            # so a fan-in `cleanup`/`all-checks` job never drags unrelated `test-docker`/`cypress`/`e2e-ui`/`gitleaks`
+            # jobs into the required closure.
+            _AGG_JOB_RE = re.compile(
+                r"(?:^|[-_ ])(?:cleanup|ci[-_ ]?pass|all[-_ ]?checks|merge[-_ ]?gate|required[-_ ]?checks|"
+                r"final[-_ ]?status|summary|coverage[-_ ]?(?:report|pages)|changeset[-_ ]?validation)(?:$|[-_ ])",
+                re.I,
+            )
+            if len(matched_ids) > 1:
+                non_agg = set()
+                for jid in matched_ids:
+                    jdef = all_jobs.get(jid)
+                    jdisp = str((jdef or {}).get("name") or jid) if isinstance(jdef, dict) else jid
+                    nd = (jdef or {}).get("needs") if isinstance(jdef, dict) else None
+                    nd_cnt = len(nd) if isinstance(nd, list) else (1 if isinstance(nd, str) else 0)
+                    is_agg = bool(_AGG_JOB_RE.search(jid) or _AGG_JOB_RE.search(jdisp)) or (
+                        nd_cnt >= 4 and not re.search(r"\b(?:test|pytest|cargo|go test|vitest|jest|phpunit|mvn|gradle)\b", yaml.safe_dump(jdef or {}), re.I)
+                    )
+                    if not is_agg:
+                        non_agg.add(jid)
+                if non_agg:
+                    matched_ids = non_agg
+
+            # Include transitive `needs:` dependencies so the job DAG executes completely,
+            # skipping offline-impossible fan-in dependencies (normalizer cleanly prunes dropped `needs:` refs).
             closure = set(matched_ids)
+            fanin_optional: set[str] = set()
             stack = list(matched_ids)
             while stack:
                 cur = stack.pop()
@@ -880,14 +905,19 @@ def select_target_workflows_and_jobs(
                     continue
                 needs = jdef.get("needs")
                 deps = [needs] if isinstance(needs, str) else (list(needs) if isinstance(needs, list) else [])
+                wide_fanin = len(deps) >= 4
                 for d in deps:
                     if d in all_jobs and d not in closure:
+                        if d not in matched_ids and not _is_job_offline_sibling_candidate(d, all_jobs.get(d)):
+                            continue
                         closure.add(d)
+                        if wide_fanin and d not in matched_ids:
+                            fanin_optional.add(d)
                         stack.append(d)
 
             # Retain up to 5 offline-feasible sibling Linux jobs (tests, lint, typecheck, multi-DB, build)
             # so cross-job regressions and seesaw side effects are strictly caught by the Verifier.
-            req_closure = set(closure)
+            req_closure = set(closure) - fanin_optional
             if include_siblings and closure and len(closure) < max_jobs_per_workflow:
                 added_siblings = 0
                 for jid, jdef in all_jobs.items():
@@ -948,6 +978,14 @@ def select_target_workflows_and_jobs(
                 if fb_selected:
                     prev = set(jobs_map.get(wf_base, []))
                     jobs_map[wf_base] = sorted(prev | fb_selected)
+                    if optional_siblings_out is not None and len(fb_selected) > 1:
+                        # Mark non-primary fallback siblings as optional so Rule 6.3 can prune broken ones
+                        primary_fb = next(
+                            (j for j in sorted(fb_selected) if re.search(r"test|unit|spec|check|build", j, re.I)),
+                            sorted(fb_selected)[0],
+                        )
+                        prev_opt = set(optional_siblings_out.get(wf_base, []))
+                        optional_siblings_out[wf_base] = sorted(prev_opt | (fb_selected - {primary_fb}))
 
     # Fallback: if row["workflows"] keys exist and wf_names is still empty
     if not wf_names:
@@ -2281,7 +2319,7 @@ def build_gha_incremental_overlay(
             "--label", "cwci.gha=1",
             "--label", f"cwci.gha.run={run_id}",
             "--cpus", "4",
-            "--memory", "12g",
+            "--memory", "16g",
             "-e", "DEBIAN_FRONTEND=noninteractive",
             "-e", "PIP_CACHE_DIR=/opt/pip-cache",
             "-e", "PIP_NO_INDEX=0",
