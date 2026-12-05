@@ -369,6 +369,17 @@ def publish_once(
         fcntl.flock(lock, fcntl.LOCK_EX)
         tasks_out = repo_dir / "harbor_tasks"
         tasks_out.mkdir(parents=True, exist_ok=True)
+        existing_pairs: set[tuple[str, str, str]] = set()
+        for lk_p in tasks_out.glob("*/environment.lock.json"):
+            try:
+                lk = json.loads(lk_p.read_bytes())
+                existing_pairs.add((
+                    str(lk.get("repository") or "").casefold(),
+                    str(lk.get("fault") or "")[:12],
+                    str(lk.get("repair") or "")[:12],
+                ))
+            except Exception:
+                continue
         newly_added: list[tuple[str, str]] = []
 
         for acc_json in sorted(accepted_dir.glob("*/*.json")):
@@ -382,6 +393,14 @@ def publish_once(
             slug = src_task.name
             dst_task = tasks_out / slug
             if dst_task.exists():
+                continue
+            pair_sig = (
+                str(doc.get("repository") or "").casefold(),
+                str(doc.get("wrong") or "")[:12],
+                str(doc.get("right") or "")[:12],
+            )
+            if pair_sig[0] and pair_sig in existing_pairs:
+                logging.info("Skipping duplicate pair publish %s (%s)", slug, pair_sig[0])
                 continue
             if not _is_real_ci_accepted(state_dir, doc, src_task):
                 logging.info("Skipping non-real-CI accepted task %s", slug)
@@ -400,6 +419,7 @@ def publish_once(
                     shutil.rmtree(tmp_dst, ignore_errors=True)
                     continue
                 tmp_dst.rename(dst_task)
+                existing_pairs.add(pair_sig)
                 newly_added.append((slug, str(doc.get("repository") or "")))
             except Exception:
                 shutil.rmtree(tmp_dst, ignore_errors=True)

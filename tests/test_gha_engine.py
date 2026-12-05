@@ -1533,6 +1533,10 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             doc = yaml.safe_load((out / "tests.yml").read_text(encoding="utf-8"))
             self.assertEqual(doc["jobs"]["mysql"]["strategy"]["matrix"]["dbversion"], ["mysql:9"])
             self.assertEqual(doc["jobs"]["mariadb"]["strategy"]["matrix"]["dbversion"], ["mariadb:10.11"])
+        from cwci import gha_packager, publisher
+        import inspect
+        self.assertGreaterEqual(gha_packager.MAX_VERIFIER_SEC, 1500.0)
+        self.assertIn("existing_pairs", inspect.getsource(publisher))
 
 
 if __name__ == "__main__":

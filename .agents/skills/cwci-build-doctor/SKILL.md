@@ -228,6 +228,12 @@ Whenever you see one of these signatures (or a close variant), fix it structural
     - **Cause**: `_normalize_matrix` did `matrix[pk] = inter if inter else copy.deepcopy(pv)`. When `mysql` & `postgres` jobs shared the axis name `dbversion` with `mariadb` & `tidb`, empty intersection replaced `mariadb`/`tidb`'s images with `mysql:9` & `postgres:latest`.
     - **Fix**: When `inter` is empty, NEVER overwrite with foreign `pv`; keep `[matrix[pk][0]]` (the job's own first valid value) (`v6.34`).
 
+40. **`grokability/snipe-it` (`tests-mysql.yml` finished + `tests-sqlite.yml` reached `6,954/7,169 = 97%`) missed by 30s at `1140s` + Harbor overhead pushed `verifier_duration_sec` to `1241s > 1200s`; `go-gorm/gorm` `record_once` container OOMed at `16g`**:
+    - **Fix**: Raise Engine B `MAX_VERIFIER_SEC` to `1500.0` (25m) with `timeout_sec = MAX_VERIFIER_SEC - 120` (`1380s`, leaving 120s for Harbor startup/tarball overhead) and raise `record_once` container default memory to `24g` (`v6.35`).
+
+41. **Cross-shard duplicate publish of identical `(repo, wrong, right)` pair under two fingerprints (`tencentcloud-cubesandbox-fa21ae21-ff813eef-{10ea937fa1,65a5f5a733}`) & legacy Engine A `unsupported` rows starving Engine B**:
+    - **Fix**: Deduplicate `harbor_tasks/` by `(repository.casefold(), wrong[:12], right[:12])` in `cwci/publisher.py` (`v6.35`), and wipe legacy Engine A `state=="unsupported"` (`recipe!="gha-runner"`) `status.json` files so Engine B builds them fresh.
+
 ---
 
 ## 4. Safe Reset & Rebuild Procedure (After Deploying a Code Fix)

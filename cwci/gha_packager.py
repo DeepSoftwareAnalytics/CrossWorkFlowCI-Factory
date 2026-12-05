@@ -43,7 +43,7 @@ UBUNTU_2404_APT_MIRROR = (
     "/etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list 2>/dev/null || true"
 )
 
-MAX_VERIFIER_SEC = float(os.environ.get("HARDCI_MAX_VERIFIER_SEC", "1200.0"))
+MAX_VERIFIER_SEC = float(os.environ.get("HARDCI_MAX_VERIFIER_SEC", "1500.0"))
 
 
 def test_path(path: str) -> bool:
@@ -1848,7 +1848,7 @@ def record_once_freeze_image(
             "--label", "cwci.gha=1",
             "--label", f"cwci.gha.run={run_id}",
             "--cpus", os.environ.get("CWCI_GHA_JOB_CPUS", "8"),
-            "--memory", os.environ.get("CWCI_GHA_JOB_MEMORY", "16g"),
+            "--memory", os.environ.get("CWCI_GHA_JOB_MEMORY", "24g"),
             "-e", "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1",
             "-e", "DOTNET_gcServer=0",
             "-e", "DOTNET_GCHeapCount=4",
@@ -3490,7 +3490,7 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
             "always_run_test_probe": always_run_probe,
             "test_execution_probe": probe,
             "parallel": 4,
-            "timeout_sec": int(max(840, MAX_VERIFIER_SEC - 60)),
+            "timeout_sec": int(max(840, MAX_VERIFIER_SEC - 120)),
         }
         if receipt.get("matrix_pin"):
             verify_spec["matrix_pin"] = receipt["matrix_pin"]
