@@ -1048,7 +1048,7 @@ def passes_full_log_hard_gate(item: dict) -> bool:
 
 def interleave_diverse_rows(rows: list[dict]) -> list[dict]:
     """Reorder build_ready rows to prioritize genuinely hard topologies while preserving category & repo diversity."""
-    if len(rows) <= 2:
+    if len(rows) <= 1:
         return list(rows)
     remaining = list(rows)
     ordered: list[dict] = []
