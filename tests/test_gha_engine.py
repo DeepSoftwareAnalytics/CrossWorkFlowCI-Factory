@@ -1423,6 +1423,9 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         # 3. runner_engine also caps .NET 8 virtual heap on 500GB/128-core hosts
         re_src = inspect.getsource(runner_engine)
         self.assertIn('env["DOTNET_GCHeapHardLimit"] = "0x100000000"', re_src)
+        from cwci.gha_engine import normalizer
+        self.assertIn("gradle/actions/setup-gradle", normalizer.CORE_PREBAKED_SETUP_ACTIONS)
+        self.assertIn("gradle/gradle-build-action", normalizer.CORE_PREBAKED_SETUP_ACTIONS)
 
 
 if __name__ == "__main__":

@@ -199,6 +199,10 @@ Whenever you see one of these signatures (or a close variant), fix it structural
 31. **`.NET 8` `Runner.Client` still OOM-cores on 503GB/128-core hosts (`verdaccio`) & `incremental_overlay` container exits during slow `pip download` (`loopx`)**:
     - **Fix**: Export `DOTNET_GCHeapHardLimit=0x100000000` (4GB) + `DOTNET_EnableWriteXorExecute=0` in both `record_once` and `runner_engine.py`, extend `incremental_overlay` `sleep` to `max(1800, timeout_sec + 600)`, and add `timeout 300` per `extra_build_cmds` command (`v6.28`).
 
+32. **`gradle/actions/setup-gradle@v5` skipped as `>8MB` tarball yet left active in `online_record_mode=True` (`openrocket/openrocket`)**:
+    - **Cause**: `gradle/actions/setup-gradle` & `gradle/gradle-build-action` were in `OFFLINE_ONLY_SETUP_ACTIONS`, so `Runner.Client` tried to download `v5.tar.gz` from `LocalActionServer` and failed 404 even though `record_script` already pre-warms `./gradlew --version` + `testClasses`.
+    - **Fix**: Move both into `CORE_PREBAKED_SETUP_ACTIONS` in `cwci/gha_engine/normalizer.py` (`v6.29`).
+
 ---
 
 ## 4. Safe Reset & Rebuild Procedure (After Deploying a Code Fix)
@@ -226,7 +230,8 @@ Never bump `IMAGE_COMPILER_VERSION` globally if avoidable (bumping invalidates a
 
 Run whenever local `/mnt/sdc < 80G` or remote `/dev/shm < 100G` (and routinely every 30 min):
 - **Protect** all images referenced in `harbor_tasks/*/tests/verify_spec.json`, active `status.json` (`image_ready`/`building`/`preparing_image`), running/paused containers, `cwci/gha-verifier:v1`, `debian:bookworm`, and Harbor `egress-control` sidecar images.
-- **Prune safely** on **local host Docker**, **remote collection `dind`**, and **remote `eval-dind` (`/dev/shm`)**:
+- **Prune safely** on **local host Docker**, **remote collection `dind` (`94G /dind-ram` tmpfs!)**, and **remote `eval-dind` (`/dev/shm`)**:
+  - **CRITICAL on remote collection `dind`**: `/dind-ram` is only `94GB`! Always check `docker run --rm --entrypoint df debian:bookworm -h /` against collection `dind`; if `< 25G` free, immediately prune duplicate unused minor toolchain images (`rust:1.9x`, `node:18/20/26`, `python:3.10/3.13/3.14`, old `hardci-env:*` / retired `hardci-gha:*`) and keep remote `throttle.json` at `{"build_workers": 4}` (`4+4=8` max concurrent builds) so `/dind-ram` never hits `ENOSPC` during `docker commit`.
   - Exited `cwci-rec-*` / `verifier__trial` / `hb__*` containers;
   - Unreferenced retired `hardci-env:*`, `hb__*`, `*__env-main:*`, `*__verifier__*`, and orphaned `hardci-gha*` / `<none>` layers (`docker image prune -f`);
   - BuildKit cache older than 30 min (`docker builder prune -f --filter "until=30m" --keep-storage 4GB` local / `8GB` remote / `2GB` eval-dind);

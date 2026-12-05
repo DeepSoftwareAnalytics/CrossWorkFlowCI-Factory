@@ -135,6 +135,8 @@ CORE_PREBAKED_SETUP_ACTIONS = {
     "golangci/golangci-lint-action",
     "EmbarkStudios/cargo-deny-action",
     "EmbarkStudios/cargo-about",
+    "gradle/actions/setup-gradle",
+    "gradle/gradle-build-action",
 }
 
 OFFLINE_ONLY_SETUP_ACTIONS = {
@@ -148,8 +150,6 @@ OFFLINE_ONLY_SETUP_ACTIONS = {
     "snok/install-poetry",
     "oven-sh/setup-bun",
     "ruby/setup-ruby",
-    "gradle/actions/setup-gradle",
-    "gradle/gradle-build-action",
     "jdx/mise-action",
 }
 
