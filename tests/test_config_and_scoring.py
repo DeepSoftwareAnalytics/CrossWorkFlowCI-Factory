@@ -660,6 +660,79 @@ class LinterZeroTestProbeAndServicesTests(unittest.TestCase):
         self.assertEqual(len(top3_repos), 3)
         self.assertGreaterEqual(len(top3_cats), 3)
 
+    def test_dual_track_ci_signal_score_and_non_stacking_diff_buckets(self):
+        # Plain single-commit source bug (like opentofu-d54ac27b) must NOT stack diff_80+diff_25
+        # and must have ci_signal_score == 0.0 even when stars/indirect_signal inflate total score.
+        plain_signals = {
+            "paths": ["internal/a.go", "internal/b.go", "internal/c.go", "internal/d.go", "internal/e.go"],
+            "num_files": 5,
+            "total_changes": 225,
+            "num_commits": 1,
+            "fail_streak": 1,
+            "all_linux_failed": True,
+            "stars": 25000,
+            "signal_indirection": "indirect_high_value",
+        }
+        total, bd = config.compute_priority_score(plain_signals, [])
+        self.assertEqual(bd["ci_signal_score"], 0.0)
+        self.assertIn("diff_80:225(+3)", bd["reasons"])
+        self.assertNotIn("diff_25:225(+2)", bd["reasons"])
+        self.assertIn("multi_file_5:5(+4)", bd["reasons"])
+        self.assertNotIn("multi_file:5(+3)", bd["reasons"])
+        self.assertGreaterEqual(total, 10.0)
+
+        # Adding a single genuine CI signal (e.g. fail_streak>=2 or partial_matrix) lifts ci_signal_score >= 2
+        ci_signals = dict(plain_signals, partial_matrix_failure=True)
+        _, bd_ci = config.compute_priority_score(ci_signals, [])
+        self.assertGreaterEqual(bd_ci["ci_signal_score"], 2.0)
+
+        # Auditor minimum_ci_signal_score=2 filters out zero-CI-signal plain source bugs while keeping CI-complex tasks
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = root / "harbor-intake"
+            store.mkdir(parents=True)
+            policy = {
+                "existing_pairs": [],
+                "minimum_developer_effective_lines": 25,
+                "minimum_non_test_files": 2,
+                "minimum_non_test_lines": 25,
+                "minimum_priority_score": 10,
+                "minimum_ci_signal_score": 2,
+                "require_path_a_pr": True,
+            }
+            (store / "policy.json").write_text(json.dumps(policy))
+
+            def write_pair(slug, right, extra):
+                d = root / "harvest" / "pairs" / "org__repo" / slug
+                d.mkdir(parents=True)
+                doc = {
+                    "repository": "org/repo",
+                    "wrong": "a" * 40,
+                    "right": right,
+                    "changed": {"src/a.go": 100, "src/b.go": 60, "src/c.go": 40, "src/d.go": 25},
+                    "developer_effective_line_ceiling": 225,
+                    "stars": 25000,
+                    "signal_indirection": "indirect_high_value",
+                    "all_linux_failed": True,
+                    "source_type": "new_upstream_actions",
+                    "workflows": [{
+                        "workflow": ".github/workflows/ci.yml",
+                        "right_attempt": 1,
+                        "wrong_context": {"event": "pull_request", "head_branch": "feat"},
+                        "right_context": {"event": "pull_request", "head_branch": "feat"},
+                    }],
+                }
+                doc.update(extra)
+                (d / "candidate.json").write_text(json.dumps(doc))
+
+            write_pair("plain_src", "1" * 40, {"fail_streak": 1})
+            write_pair("real_ci", "2" * 40, {"fail_streak": 2, "partial_matrix_failure": True})
+            with mock.patch.object(auditor, "ROOT", root):
+                res = auditor.collect()
+            kept = [r["right"] for r in res["pending_causal_review"] + res["build_ready"]]
+            self.assertEqual(kept, ["2" * 40])
+            self.assertEqual(res["excluded_low_score"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

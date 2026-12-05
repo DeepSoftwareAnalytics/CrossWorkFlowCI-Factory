@@ -1053,6 +1053,7 @@ def collect(*, publish=True):
     min_stars = int(policy.get("minimum_stars", 0) or 0)
     min_systems_stars = int(policy.get("minimum_systems_stars", 500) or 500)
     min_priority_score = float(policy.get("minimum_priority_score", 0) or 0)
+    min_ci_signal_score = float(policy.get("minimum_ci_signal_score", 0) or 0)
     max_per_repo = int(policy.get("max_accepted_per_repo", 0) or 0)
     policy_exclude_repos = EXCLUDE_REPOS | {str(r).casefold() for r in (policy.get("exclude_repos") or ())}
     repo_stars: dict[str, int] = {}
@@ -1264,11 +1265,16 @@ def collect(*, publish=True):
         )
         item["priority_score"] = total_score
         item["hard_score"] = total_score
+        item["ci_signal_score"] = float(breakdown.get("ci_signal_score", 0.0) or 0.0)
         item["score_breakdown"] = breakdown
         repair_id = item["repository"].casefold() + "@" + item["right"]
-        if min_priority_score > 0 and repair_id not in accepted_keys and total_score < min_priority_score:
-            excluded_low_score += 1
-            continue
+        if repair_id not in accepted_keys:
+            if min_priority_score > 0 and total_score < min_priority_score:
+                excluded_low_score += 1
+                continue
+            if min_ci_signal_score > 0 and item["ci_signal_score"] < min_ci_signal_score:
+                excluded_low_score += 1
+                continue
         kept_rows.append(item)
     # Prefer first-fail streak span (`path_b_streak_span`) over last-hop `path_a_pr_step` when both target the same repair commit.
     streak_repairs = {

@@ -224,12 +224,15 @@ def compute_priority_score(
     cats = COMPILED_CATEGORIES if compiled_categories is None else compiled_categories
     w = (mcfg.get("scoring") or {}).get("weights") or {}
     structural = 0.0
+    ci_signal_score = 0.0
     reasons: list[str] = []
 
-    def add(points: float, label: str) -> None:
-        nonlocal structural
+    def add(points: float, label: str, *, ci_signal: bool = False) -> None:
+        nonlocal structural, ci_signal_score
         if points:
             structural += float(points)
+            if ci_signal:
+                ci_signal_score += float(points)
             reasons.append(f"{label}({points:+g})")
 
     paths = [str(p) for p in (signals.get("paths") or ())]
@@ -243,38 +246,38 @@ def compute_priority_score(
         or any("docker" in p.lower() or "compose" in p.lower() or "bake.hcl" in p.lower() for p in paths)
     )
     if touches_workflow:
-        add(w.get("touches_workflow", 4), "touches_workflow")
+        add(w.get("touches_workflow", 4), "touches_workflow", ci_signal=True)
     if touches_docker:
-        add(w.get("touches_docker", 4), "touches_docker")
+        add(w.get("touches_docker", 4), "touches_docker", ci_signal=True)
     if ci_files and not touches_workflow and not touches_docker:
-        add(w.get("touches_build_dep", 3), "touches_build_dep")
+        add(w.get("touches_build_dep", 3), "touches_build_dep", ci_signal=True)
 
     if signals.get("cross_layer_edit") or (ci_files and non_ci_files):
-        add(w.get("cross_layer_fix", 3), "cross_layer_fix")
+        add(w.get("cross_layer_fix", 3), "cross_layer_fix", ci_signal=True)
 
     exts = {Path(p).suffix.lower() for p in paths if Path(p).suffix}
     if len(exts) >= 2:
         add(w.get("multi_ext", 2), f"multi_ext:{len(exts)}")
 
     num_files = int(signals.get("num_files", len(paths)) or len(paths))
-    if num_files >= 3:
-        add(w.get("multi_file", 3), f"multi_file:{num_files}")
     if num_files >= 5:
-        add(w.get("multi_file_5", 3), f"multi_file_5:{num_files}")
+        add(w.get("multi_file_5", 4), f"multi_file_5:{num_files}")
+    elif num_files >= 3:
+        add(w.get("multi_file", 3), f"multi_file:{num_files}")
 
     if signals.get("partial_matrix_failure"):
-        add(w.get("partial_matrix", 2), "partial_matrix")
+        add(w.get("partial_matrix", 2), "partial_matrix", ci_signal=True)
     if signals.get("multi_failed_jobs") or int(signals.get("failed_jobs_count", 1) or 1) >= 2:
-        add(w.get("multi_failed_jobs", 2), "multi_failed_jobs")
+        add(w.get("multi_failed_jobs", 2), "multi_failed_jobs", ci_signal=True)
 
     fail_streak = int(signals.get("fail_streak", 1) or 1)
     if fail_streak >= 2:
         cap = int(w.get("fail_streak_cap", 5))
-        add(min(fail_streak, cap), f"fail_streak:{fail_streak}")
+        add(min(fail_streak, cap), f"fail_streak:{fail_streak}", ci_signal=True)
     if signals.get("used_first_fail") or signals.get("mining_path") == "path_b_streak_span":
-        add(w.get("cascading_streak_bonus", 4), "cascading_first_fail")
+        add(w.get("cascading_streak_bonus", 4), "cascading_first_fail", ci_signal=True)
     if signals.get("seesaw") or int(signals.get("workflows_count", 1) or 1) >= 2:
-        add(w.get("seesaw_bonus", 4), "cross_workflow_seesaw")
+        add(w.get("seesaw_bonus", 4), "cross_workflow_seesaw", ci_signal=True)
     if signals.get("signal_indirection") == "indirect_high_value":
         add(w.get("indirect_signal_bonus", 3), "indirect_signal")
     disjoint_ratio = signals.get("log_patch_disjoint_ratio")
@@ -292,20 +295,20 @@ def compute_priority_score(
         elif nt_files_cnt >= 1 and disjoint_ratio == 0.0 and fail_streak == 1:
             add(w.get("direct_pinpointed_files_penalty", -4), "direct_pinpointed_files")
     if signals.get("has_service_sidecar"):
-        add(w.get("service_sidecar_bonus", 6), "service_sidecar")
+        add(w.get("service_sidecar_bonus", 6), "service_sidecar", ci_signal=True)
     if signals.get("cross_arch_or_multimod"):
-        add(w.get("cross_arch_multimod_bonus", 3), "cross_arch_multimod")
+        add(w.get("cross_arch_multimod_bonus", 3), "cross_arch_multimod", ci_signal=True)
     stars = int(signals.get("stars", 0) or 0)
     if stars >= 1000:
         star_pts = float(w.get("high_star_bonus", 2))
         add(star_pts * (2 if stars >= 10000 else 1), f"stars:{stars}")
     if int(signals.get("num_commits", 1) or 1) >= 2:
-        add(w.get("multi_commit_fix", 2), "multi_commit_fix")
+        add(w.get("multi_commit_fix", 2), "multi_commit_fix", ci_signal=True)
 
     total_changes = int(signals.get("total_changes", 0) or 0)
     if total_changes >= 80:
         add(w.get("substantive_diff_80", 3), f"diff_80:{total_changes}")
-    if total_changes >= 25:
+    elif total_changes >= 25:
         add(w.get("substantive_diff_25", 2), f"diff_25:{total_changes}")
     elif total_changes >= 8:
         add(w.get("substantive_diff_8", 1), f"diff_8:{total_changes}")
@@ -346,6 +349,7 @@ def compute_priority_score(
     return total, {
         "total": total,
         "structural": round(structural, 2),
+        "ci_signal_score": round(ci_signal_score + domain_bonus, 2),
         "domain_bonus": round(domain_bonus, 2),
         "raw_domain_bonus": round(raw_cat_bonus, 2),
         "scarcity_boost": scarcity_boost,
