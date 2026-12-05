@@ -172,7 +172,7 @@ GHA_REPAIRABLE_STATUSES = {
     "historical_diagnostic_mismatch",
 }
 MAX_GHA_REPAIR_ROUNDS = int(os.environ.get("CWCI_MAX_GHA_REPAIR_ROUNDS", "3") or 3)
-MAX_GHA_SAME_SIG_RETRIES = 1
+MAX_GHA_SAME_SIG_RETRIES = 2
 
 GHA_REPAIR_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -1720,7 +1720,7 @@ echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitiz
         # workflow on `right_sha` (`repair.tar`) already failed online without a repairable missing-lib/tool error.
         if rc_txt.strip():
             aux_set = set(aux_wfs or ())
-            prim_wfs = [w for w in workflows if w not in aux_set]
+            prim_wfs = [w for w in (kept_wfs or ()) if w not in aux_set]
             prim_failed = False
             if "TemplateValidationException" in rc_txt or "Workflow " not in rc_txt:
                 prim_failed = True
