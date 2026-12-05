@@ -1551,7 +1551,7 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
             "always_run_test_probe": bool(probe),
             "test_execution_probe": probe,
             "parallel": 4,
-            "timeout_sec": 900,
+            "timeout_sec": 540,
         }
         if ot_count > 0:
             verify_spec["official_tests_tar"] = "/tests/official_tests.tar"
