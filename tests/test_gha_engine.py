@@ -1224,6 +1224,9 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             self.assertIn("php-bcmath", df)
             self.assertIn("php-mysql", df)
             self.assertIn("apt-cache show", df)
+            self.assertIn("build-essential", df)
+            self.assertIn("pkg-config", df)
+            self.assertIn("ln -sfn /go /root/go", df)
 
 
 if __name__ == "__main__":

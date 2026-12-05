@@ -583,7 +583,10 @@ def generate_gha_dockerfile(
 
     dedup_path = ":".join(dict.fromkeys(path_parts))
 
-    core_pkgs = {"git", "bash", "curl", "ca-certificates", "procps", "jq", "zip", "unzip", "make", "iproute2"}
+    core_pkgs = {
+        "git", "bash", "curl", "ca-certificates", "procps", "jq", "zip", "unzip", "make", "iproute2",
+        "build-essential", "pkg-config",
+    }
     if "python" in tools or eco.get("has_uv"):
         core_pkgs.update(("python3", "python3-venv", "python3-pip", "python3-dev"))
     if "php" in tools:
@@ -619,6 +622,7 @@ def generate_gha_dockerfile(
         "RUN ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && "
         "ln -sf /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx && "
         "ln -sf /usr/local/lib/node_modules/corepack/dist/corepack.js /usr/local/bin/corepack 2>/dev/null || true",
+        "RUN ln -sfn /go /root/go",
         "RUN git config --system --add safe.directory '*'",
     ]
 

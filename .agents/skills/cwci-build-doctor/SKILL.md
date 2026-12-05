@@ -129,6 +129,10 @@ Whenever you see one of these signatures (or a close variant), fix it structural
     - **Cause**: Overly tight `minimum_developer_effective_lines=40` / `maximum_ci_job_duration_sec=900` starved `build_ready` while rejecting 25–39 line multi-file regression bugs (like `rollup-config-reload`) and heavy multi-module CI suites (GitHub 2-core 900–1200s runs in ~5–9m on our 8-core runners).
     - **Fix**: Keep `require_hard_topology_under_full_log=true` + `minimum_non_test_files=2` while setting `minimum_developer_effective_lines=25`, `minimum_non_test_lines=20`, `minimum_priority_score=12`, `minimum_ci_signal_score=2`, `maximum_ci_job_duration_sec=1200` (`v6.21`).
 
+13. **Go CGO / `go-sqlite3` / `-race` fails with `C compiler "gcc" not found` + `~/go/bin/<tool>: No such file or directory` (`gravitl/netmaker`)**:
+    - **Cause**: Base `ubuntu:24.04` image lacked `build-essential` (`gcc`/`g++`/`libc6-dev`) and `pkg-config`, causing Go to fall back to `CGO_ENABLED=0` and break `go-sqlite3`/`-race`. Meanwhile `GOPATH=/go` put `go install` binaries in `/go/bin` while GitHub workflows hardcoded `~/go/bin/<tool>` (`/root/go/bin`).
+    - **Fix**: Include `build-essential` + `pkg-config` in `core_pkgs` and add `RUN ln -sfn /go /root/go` in `generate_gha_dockerfile` (`v6.22`).
+
 ---
 
 ## 4. Safe Reset & Rebuild Procedure (After Deploying a Code Fix)
