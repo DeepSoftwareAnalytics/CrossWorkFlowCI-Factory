@@ -1328,6 +1328,80 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
                 if "run" in st:
                     self.assertEqual(st.get("shell"), "bash", f"Missing shell on composite step: {st}")
 
+    def test_v627_rule63_optional_sibling_prune_and_windows_matrix_and_apt_lists(self) -> None:
+        import inspect
+        import yaml
+        from cwci import gha_packager
+        from cwci.gha_packager import (
+            _detect_failed_optional_sibling_jobs,
+            _is_job_offline_sibling_candidate,
+        )
+
+        # 1. /var/lib/apt/lists MUST NOT be deleted in sanitize_script (fixes offline apt-get install in helper scripts like CPython)
+        rec_src = inspect.getsource(gha_packager.record_once_freeze_image)
+        inc_src = inspect.getsource(gha_packager.build_gha_incremental_overlay)
+        self.assertNotIn("apt/archives/* /var/lib/apt/lists/*", rec_src)
+        self.assertNotIn("apt/archives/* /var/lib/apt/lists/*", inc_src)
+        self.assertIn("ls /var/lib/apt/lists/*_Packages", rec_src)
+        self.assertIn("ls /var/lib/apt/lists/*_Packages", inc_src)
+
+        # 2. _is_job_offline_sibling_candidate rejects gitleaks, cargo-audit, windows-cross, avx512
+        self.assertFalse(_is_job_offline_sibling_candidate("gitleaks", {"runs-on": "ubuntu-latest", "steps": [{"uses": "gitleaks/gitleaks-action@v2"}]}))
+        self.assertFalse(_is_job_offline_sibling_candidate("audit", {"runs-on": "ubuntu-latest", "steps": [{"run": "cargo install cargo-audit --locked"}]}))
+        self.assertFalse(_is_job_offline_sibling_candidate("windows-cross", {"runs-on": "ubuntu-latest", "steps": [{"run": "cargo build"}]}))
+        self.assertFalse(_is_job_offline_sibling_candidate("build-avx512", {"runs-on": "ubuntu-latest", "steps": [{"run": "mvn test"}]}))
+
+        # 3. Normalizer prunes Windows MSVC / macOS matrix include entries keyed by name/toolset/osx_arch
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            (repo / ".github" / "workflows").mkdir(parents=True)
+            (repo / ".github" / "workflows" / "Build.yml").write_text(
+                "name: CI build\non: [push]\njobs:\n  build:\n    runs-on: ${{ matrix.os }}\n"
+                "    strategy:\n      matrix:\n        include:\n"
+                "          - name: 'Windows MSVC'\n            toolset: msvc\n            msvc_arch: x64\n"
+                "          - name: 'ubuntu-24.04'\n            os: ubuntu-24.04\n            compiler: g++-13\n"
+                "    steps:\n      - run: echo ok\n",
+                encoding="utf-8",
+            )
+            out = Path(td) / "out"
+            normalize_repo_workflows(repo, out, runner_label="ci-runner")
+            doc = yaml.safe_load((out / "Build.yml").read_text(encoding="utf-8"))
+            inc = doc["jobs"]["build"]["strategy"]["matrix"]["include"]
+            self.assertEqual(len(inc), 1)
+            self.assertEqual(inc[0]["name"], "ubuntu-24.04")
+
+            # 4. Rule 6.3 detects offline-broken optional sibling jobs while NEVER touching required target jobs
+            dest = Path(td) / "build"
+            (dest / "wrong" / ".github" / "workflows").mkdir(parents=True)
+            (dest / "wrong" / ".github" / "workflows" / "test-rust.yml").write_text(
+                "name: Test Rust\non: [push]\njobs:\n"
+                "  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cargo test\n"
+                "  check-dsl-schema:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cargo run\n"
+                "  check-features:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cargo hack\n",
+                encoding="utf-8",
+            )
+            ci_log = (
+                "[Test Rust / test (ubuntu-latest)] Job Completed with Status: Failed\n"
+                "|   failed to GET hwloc source: Temporary failure in name resolution\n"
+                "[Test Rust / check-dsl-schema] Failed: Build DSL schema check\n"
+                "[Test Rust / check-dsl-schema] Job Completed with Status: Failed\n"
+                "[Test Rust / check-features] Failed: Run cargo hack\n"
+                "[Test Rust / check-features] Job Completed with Status: Failed\n"
+            )
+            pruned = _detect_failed_optional_sibling_jobs(
+                dest,
+                {"test-rust.yml": ["check-dsl-schema", "check-features"]},
+                {"test-rust.yml": ["test", "check-dsl-schema", "check-features"]},
+                ci_log,
+                [
+                    "[Test Rust / test (ubuntu-latest)] Job Completed with Status: Failed",
+                    "[Test Rust / check-dsl-schema] Job Completed with Status: Failed",
+                    "[Test Rust / check-features] Job Completed with Status: Failed",
+                ],
+                "nop_offline_env_error",
+            )
+            self.assertEqual(pruned, {"test-rust.yml": ["check-dsl-schema", "check-features"]})
+
 
 if __name__ == "__main__":
     unittest.main()

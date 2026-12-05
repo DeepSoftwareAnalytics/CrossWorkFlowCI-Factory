@@ -319,7 +319,11 @@ def _filter_matrix_non_linux(
                 if isinstance(entry, dict):
                     os_vals = " ".join(
                         str(entry.get(k, ""))
-                        for k in ("os", "platform", "runner", "runs-on", "runs_on", "host", "target", "package")
+                        for k in (
+                            "os", "platform", "runner", "runs-on", "runs_on",
+                            "host", "target", "package", "name", "toolset",
+                            "compiler", "msvc_arch", "osx_arch", "xcode", "arch",
+                        )
                     )
                     if NON_LINUX_RE.search(os_vals) or NON_X64_RE.search(os_vals):
                         continue

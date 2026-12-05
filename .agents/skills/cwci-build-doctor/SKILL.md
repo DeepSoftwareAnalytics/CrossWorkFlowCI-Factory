@@ -176,6 +176,18 @@ Whenever you see one of these signatures (or a close variant), fix it structural
 25. **Toolcache flat binaries (`helm`, `kubectl`, `buf`) & C++ `g++-14` missing + `docker commit` transient failures (`kwatch`, `vvenc`, `goa`)**:
     - **Fix**: Include `/opt/cwci-toolcache/*/*/*` in PATH symlinking, auto-install `g++-14`/`gcc-14` when referenced in workflow YAML, and log stderr + retry `docker commit` once (`v6.26`).
 
+26. **Failing optional sibling jobs inside a primary workflow poison admission (`polars` `check-dsl-schema`/`check-features`, `ai-memory` `gitleaks`/`cargo-audit`/`windows-cross`, `jvector` `build-avx512`, `verdaccio` `test-docker`)**:
+    - **Cause**: Rule 6.2 only auto-pruned failing auxiliary workflows; optional sibling jobs inside the primary workflow had no post-Verifier auto-prune rule and caused LLM repair to mark the entire task `offline_feasible=false`.
+    - **Fix**: Persist `optional_siblings` in `status.json`, filter obvious secret-scanner/audit/non-Linux/avx512/E2E-browser optional siblings in `_is_job_offline_sibling_candidate`, and add **Rule 6.3** (`_detect_failed_optional_sibling_jobs` -> `prune_sibling_jobs`) in `plan_gha_incremental_repair` + `build_gha_image` to deterministically prune ONLY offline-broken optional sibling jobs (0 LLM cost, 0 burned rounds, thin `incremental_overlay`, NEVER touching required target jobs) (`v6.27`).
+
+27. **Offline `apt-get install` fails with `E: Unable to locate package` even when packages are already installed (`python/cpython` `posix-deps-apt.sh`)**:
+    - **Cause**: `sanitize_script` in both `record_once_freeze_image` and `build_gha_incremental_overlay` deleted `/var/lib/apt/lists/*` right before `docker commit`, erasing the apt index needed by offline helper scripts.
+    - **Fix**: Stop deleting `/var/lib/apt/lists/*` in `sanitize_script` (keep `/var/cache/apt/archives/*` deletion) and unconditionally ensure `/var/lib/apt/lists/*_Packages` exists in both `record_once` and `incremental_overlay` (`v6.27`).
+
+28. **Windows MSVC / macOS matrix `include` rows leak into Linux verifier (`fraunhoferhhi/vvenc` `Windows MSVC: +Test`)**:
+    - **Cause**: `_normalize_matrix` only checked `os`/`platform`/`runner`/`runs-on`/`host`/`target`/`package` keys in `matrix.include` dicts, missing rows keyed by `name`, `toolset`, `compiler`, `msvc_arch`, `osx_arch`, `xcode`, `arch`.
+    - **Fix**: Inspect those additional keys in `_normalize_matrix` (`cwci/gha_engine/normalizer.py`, `v6.27`).
+
 ---
 
 ## 4. Safe Reset & Rebuild Procedure (After Deploying a Code Fix)

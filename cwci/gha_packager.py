@@ -779,7 +779,9 @@ def _is_job_offline_sibling_candidate(jid: str, jdef: Any) -> bool:
     mini_wf = yaml.safe_dump({"on": "push", "jobs": {jid: jdef}}, sort_keys=False)
     if re.search(
         r"\b(?:docker\s+(?:buildx?|run|push|compose)\b|docker-compose\b|docker/build-push-action\b)"
-        r"|build[-_ ]?(?:docker|test[-_ ]?image)|docker[-_ ]?(?:image|smoke)",
+        r"|build[-_ ]?(?:docker|test[-_ ]?image)|docker[-_ ]?(?:image|smoke)"
+        r"|\b(?:gitleaks|trivy|codeql|sonarcloud|sonarqube|snyk|cargo[-_ ]?audit)\b"
+        r"|windows[-_ ]?cross|cross[-_ ]?build.*msvc|\b(?:cypress|playwright|e2e[-_ ]?ui|avx512)\b",
         mini_wf,
         re.I,
     ):
@@ -1917,7 +1919,7 @@ if find /_rec/repo -maxdepth 3 -name gradlew 2>/dev/null | grep -q .; then
     (cd "$gdir" && timeout 300 ./gradlew testClasses --no-daemon >/dev/null 2>&1 || true)
   done
 fi
-if grep -rqE '\\bapt(-get)?\\s+install\\b' /_cwci_stage/norm_wf /_rec/repo/.github 2>/dev/null; then
+if ! ls /var/lib/apt/lists/*_Packages >/dev/null 2>&1; then
   apt-get -o Acquire::Retries=3 update -qq >/dev/null 2>&1 || true
 fi
 (cd /_rec/repo && bash /_cwci_stage/warm-gha.sh) || true
@@ -2076,7 +2078,7 @@ echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitiz
 
         # Phase 2: STRICT ZERO-LEAK SANITIZATION + RESET TO CLEAN `fail_sha` + FAIL-CLOSED ASSERTIONS
         sanitize_script = f"""set -euo pipefail
-rm -rf /app /_rec /_work /github /tmp/* /tmp/.[!.]* /var/tmp/* /root/.bash_history /root/.gitconfig /root/.aspnet /var/cache/apt/archives/* /var/lib/apt/lists/* 2>/dev/null || true
+rm -rf /app /_rec /_work /github /tmp/* /tmp/.[!.]* /var/tmp/* /root/.bash_history /root/.gitconfig /root/.aspnet /var/cache/apt/archives/* 2>/dev/null || true
 git config --system --add safe.directory '*' || true
 mkdir -p /app
 tar -xf /_cwci_stage/fault.tar -C /app
@@ -2301,6 +2303,11 @@ def build_gha_incremental_overlay(
             script_lines.append(
                 f"apt-get update && apt-get install -y --no-install-recommends {pkg_str} || true"
             )
+        else:
+            script_lines.append(
+                "if ! ls /var/lib/apt/lists/*_Packages >/dev/null 2>&1; then "
+                "apt-get -o Acquire::Retries=3 update -qq >/dev/null 2>&1 || true; fi"
+            )
         for cmd_str in extra_cmds:
             script_lines.append(f"({cmd_str}) || true")
         script_lines.extend([
@@ -2325,7 +2332,7 @@ def build_gha_incremental_overlay(
         )
 
         sanitize_script = f"""set -euo pipefail
-rm -rf /app /_rec /_work /github /tmp/* /tmp/.[!.]* /var/tmp/* /root/.bash_history /root/.gitconfig /var/cache/apt/archives/* /var/lib/apt/lists/* 2>/dev/null || true
+rm -rf /app /_rec /_work /github /tmp/* /tmp/.[!.]* /var/tmp/* /root/.bash_history /root/.gitconfig /var/cache/apt/archives/* 2>/dev/null || true
 git config --system --add safe.directory '*' || true
 mkdir -p /app
 tar -xf /_cwci_stage/fault.tar -C /app
@@ -2439,6 +2446,114 @@ def _detect_failed_aux_workflows(dest: Path, aux_wfs: list[str], ci_log: str, wf
     return failed_aux
 
 
+_OPT_SIBLING_OFFLINE_ERR_RE = re.compile(
+    r"(?:Temporary failure in name resolution|Could not resolve host|no such host|EAI_AGAIN|ENOTFOUND|"
+    r"ERR_PNPM_NO_OFFLINE_META|missing\s+\w+\s+license|Artifact not found|Unable to download artifact|"
+    r"docker:\s*command not found|TemplateValidationException|Failed to download action|"
+    r"failed to GET hwloc|cargo[-_ ]?audit|cargo hack|exit code (?:100|126|127))",
+    re.I,
+)
+
+
+def _match_job_in_outcome_line(ln: str, wf_disp: str, jid: str, jdisp: str) -> bool:
+    """Return True if a Runner.Client `[wf / job] ...` line belongs to `(wf_disp, jid, jdisp)`."""
+    if not ln.startswith("["):
+        return False
+    hdr, _, _ = ln[1:].partition("]")
+    if " / " not in hdr:
+        return False
+    w_part, _, j_part = hdr.partition(" / ")
+    w_low = w_part.strip().lower()
+    j_low = j_part.strip().lower()
+    if wf_disp and wf_disp.lower() not in w_low and w_low not in wf_disp.lower():
+        return False
+    jid_low = jid.lower()
+    jdisp_low = jdisp.lower()
+    jprefix = re.split(r"\$\{\{", jdisp_low, 1)[0].strip()
+    return (
+        j_low == jid_low
+        or j_low == jdisp_low
+        or j_low.startswith(jid_low + " (")
+        or j_low.startswith(jdisp_low + " (")
+        or (len(jprefix) >= 5 and j_low.startswith(jprefix))
+    )
+
+
+def _detect_failed_optional_sibling_jobs(
+    dest: Path,
+    optional_siblings: dict[str, list[str]],
+    gha_jobs: dict[str, list[str]],
+    ci_log: str,
+    job_outcomes: list[str],
+    adm_status: str,
+) -> dict[str, list[str]]:
+    """Rule 6.3 helper: detect optional sibling jobs that broke offline without touching required target jobs."""
+    from cwci import packager as _packager
+
+    if not optional_siblings:
+        return {}
+    lines = ci_log.splitlines()
+    outcome_lines = list(job_outcomes) + [
+        ln for ln in lines if "Job Completed with Status:" in ln or "] Failed:" in ln
+    ]
+    prunable: dict[str, list[str]] = {}
+    for wf_base, opt_list in optional_siblings.items():
+        if not opt_list:
+            continue
+        cur_jobs = list(gha_jobs.get(wf_base) or [])
+        opt_set = set(opt_list) & set(cur_jobs)
+        req_jobs = [j for j in cur_jobs if j not in opt_set]
+        if not opt_set or not req_jobs:
+            continue
+        wf_p = dest / "wrong" / ".github" / "workflows" / wf_base
+        wdoc = load_workflow(wf_p.read_bytes()) if wf_p.is_file() else {}
+        wf_disp = str(wdoc.get("name") or Path(wf_base).stem)
+        all_jdefs = (wdoc.get("jobs") or {}) if isinstance(wdoc, dict) else {}
+
+        # Check if at least one required job also executed & failed (signals required job already works!)
+        req_failed = False
+        for rjid in req_jobs:
+            rjdef = all_jdefs.get(rjid) if isinstance(all_jdefs.get(rjid), dict) else {}
+            rjdisp = str(rjdef.get("name") or rjid)
+            for ol in outcome_lines:
+                if "Status: Failed" in ol and _match_job_in_outcome_line(ol, wf_disp, rjid, rjdisp):
+                    req_failed = True
+                    break
+            if req_failed:
+                break
+
+        bad_opts: list[str] = []
+        for ojid in sorted(opt_set):
+            ojdef = all_jdefs.get(ojid) if isinstance(all_jdefs.get(ojid), dict) else {}
+            ojdisp = str(ojdef.get("name") or ojid)
+            opt_failed = any(
+                ("Status: Failed" in ol or "] Failed:" in ol)
+                and _match_job_in_outcome_line(ol, wf_disp, ojid, ojdisp)
+                for ol in outcome_lines
+            )
+            if not opt_failed:
+                continue
+            # Inspect the log context immediately preceding this optional sibling's failure lines
+            env_broken = False
+            for idx, ln in enumerate(lines):
+                if ("Status: Failed" in ln or "] Failed:" in ln) and _match_job_in_outcome_line(ln, wf_disp, ojid, ojdisp):
+                    ctx = "\n".join(lines[max(0, idx - 25): idx + 2])
+                    if (
+                        _OPT_SIBLING_OFFLINE_ERR_RE.search(ctx)
+                        or _packager.OFFLINE_ENV_ERROR_RE.search(ctx)
+                        or GHA_SETUP_INFRA_ERROR_RE.search(ctx)
+                        or GHA_FAILED_SETUP_STEP_RE.search(ctx)
+                        or GHA_MISSING_LIB_OR_TOOL_RE.search(ctx)
+                    ):
+                        env_broken = True
+                        break
+            if env_broken or (adm_status == "nop_offline_env_error" and req_failed):
+                bad_opts.append(ojid)
+        if bad_opts:
+            prunable[wf_base] = sorted(bad_opts)
+    return prunable
+
+
 def plan_gha_incremental_repair(
     row: dict[str, Any],
     build: Path,
@@ -2507,6 +2622,7 @@ def plan_gha_incremental_repair(
     ci_full = ""
     ci_tail = ""
     wf_outcomes: list[str] = []
+    job_outcomes: list[str] = []
     if role_json.is_file():
         rdoc = read(role_json)
         res_p = rdoc.get("result")
@@ -2516,6 +2632,7 @@ def plan_gha_incremental_repair(
             if vjson_p.is_file():
                 vdoc = read(vjson_p)
                 wf_outcomes = list(((vdoc.get("ci_evaluation") or {}).get("workflow_outcomes") or []))
+                job_outcomes = list(((vdoc.get("ci_evaluation") or {}).get("job_outcomes") or []))
             ci_log_p = ver_dir / "gha_logs" / "ci_evaluation.log"
             if ci_log_p.is_file():
                 ci_full = ci_log_p.read_text(encoding="utf-8", errors="replace")
@@ -2523,6 +2640,9 @@ def plan_gha_incremental_repair(
                 ci_tail = "\n".join(lines[-120:])
 
     aux_wfs = list(receipt.get("auxiliary_workflows") or [])
+    prev_prune_siblings: dict[str, list[str]] = {
+        k: list(v) for k, v in (prev_repair.get("prune_sibling_jobs") or {}).items() if v
+    }
     failed_aux = _detect_failed_aux_workflows(build, aux_wfs, ci_full, wf_outcomes)
 
     # Rule 6.2: Auxiliary workflows MUST NEVER block a primary workflow!
@@ -2542,10 +2662,46 @@ def plan_gha_incremental_repair(
             "extra_build_cmds": [],
             "extra_env": dict(prev_repair.get("extra_env") or {}),
             "prune_aux_workflows": merged_prune,
+            "prune_sibling_jobs": prev_prune_siblings,
             "updated": now,
         }
         save(repair_file, out_doc)
         return out_doc
+
+    # Rule 6.3: Optional sibling jobs inside a primary workflow MUST NEVER poison a healthy required target job!
+    # Deterministically prune only failing offline-broken optional sibling jobs (0 LLM cost, 0 burned rounds).
+    opt_sibs = receipt.get("optional_siblings") or {}
+    failed_opt_sibs = _detect_failed_optional_sibling_jobs(
+        build,
+        opt_sibs,
+        receipt.get("gha_jobs") or {},
+        ci_full,
+        job_outcomes,
+        adm_status,
+    )
+    if failed_opt_sibs:
+        merged_sibs: dict[str, list[str]] = {k: list(v) for k, v in prev_prune_siblings.items()}
+        for wf_k, bad_list in failed_opt_sibs.items():
+            merged_sibs[wf_k] = sorted(set(merged_sibs.get(wf_k) or []) | set(bad_list))
+        if merged_sibs != prev_prune_siblings:
+            out_doc = {
+                "round": cur_round,
+                "built_from_fingerprint": cur_fp,
+                "prev_tag": cur_tag,
+                "offline_feasible": True,
+                "reason": f"auto-pruned offline-broken optional sibling job(s): {failed_opt_sibs}",
+                "seen_error_signatures": seen_sigs,
+                "delta_apt_packages": [],
+                "delta_build_cmds": [],
+                "extra_apt_packages": list(prev_repair.get("extra_apt_packages") or []),
+                "extra_build_cmds": [],
+                "extra_env": dict(prev_repair.get("extra_env") or {}),
+                "prune_aux_workflows": list(prev_repair.get("prune_aux_workflows") or []),
+                "prune_sibling_jobs": merged_sibs,
+                "updated": now,
+            }
+            save(repair_file, out_doc)
+            return out_doc
 
     has_env_symptom = bool(
         _packager.OFFLINE_ENV_ERROR_RE.search(ci_full)
@@ -2671,6 +2827,7 @@ def plan_gha_incremental_repair(
         "extra_build_cmds": clean["extra_build_cmds"],
         "extra_env": merged_env,
         "prune_aux_workflows": merged_prune,
+        "prune_sibling_jobs": prev_prune_siblings,
         "updated": now,
     }
     save(repair_file, out_doc)
@@ -2731,6 +2888,23 @@ def build_gha_image(
     primary_wfs, jobs_map, historical_fragments = select_target_workflows_and_jobs(
         dest, row, candidates, scope, optional_siblings_out=optional_siblings,
     )
+    # Apply Rule 6.3 pruned optional sibling jobs (strictly constrained to optional_siblings; never removes required jobs)
+    pruned_siblings = repair_doc.get("prune_sibling_jobs") or {}
+    if isinstance(pruned_siblings, dict):
+        for wf_k, bad_list in pruned_siblings.items():
+            if not bad_list or wf_k not in jobs_map:
+                continue
+            allowed_drop = set(bad_list) & set(optional_siblings.get(wf_k) or ())
+            if not allowed_drop:
+                continue
+            rem = [j for j in jobs_map[wf_k] if j not in allowed_drop]
+            if rem:
+                jobs_map[wf_k] = rem
+                rem_opt = [j for j in (optional_siblings.get(wf_k) or []) if j not in allowed_drop]
+                if rem_opt:
+                    optional_siblings[wf_k] = rem_opt
+                else:
+                    optional_siblings.pop(wf_k, None)
     if not primary_wfs:
         out = dict(
             pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
@@ -2854,6 +3028,11 @@ def build_gha_image(
         auxiliary_workflows=kept_aux_wfs,
         gha_workflows=kept_wfs,
         gha_jobs={k: v for k, v in jobs_map.items() if k in kept_wfs},
+        optional_siblings={
+            k: [j for j in v if j in (jobs_map.get(k) or [])]
+            for k, v in optional_siblings.items()
+            if k in kept_wfs and [j for j in v if j in (jobs_map.get(k) or [])]
+        },
         matrix_pin=matrix_pin,
         external_actions=norm_report.get("discovered_external_actions") or [],
         historical_fragments=historical_fragments,
@@ -2980,6 +3159,12 @@ def build_gha_image(
                                 rem = [j for j in common["gha_jobs"][wf_k] if j not in set(bad_list)]
                                 if rem:
                                     common["gha_jobs"][wf_k] = rem
+                            if wf_k in common.get("optional_siblings", {}):
+                                rem_opt = [j for j in common["optional_siblings"][wf_k] if j not in set(bad_list)]
+                                if rem_opt:
+                                    common["optional_siblings"][wf_k] = rem_opt
+                                else:
+                                    common["optional_siblings"].pop(wf_k, None)
                     dropped_aux = set(rec_meta.get("dropped_aux_workflows") or ())
                     if dropped_aux:
                         common["dropped_aux_workflows"] = sorted(dropped_aux)
