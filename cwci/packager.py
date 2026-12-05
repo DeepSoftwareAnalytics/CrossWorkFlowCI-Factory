@@ -590,7 +590,7 @@ def job_expectations(plan, candidates):
 OFFLINE_ENV_ERROR_RE = re.compile(
     r"(?:ENOTCACHED|EAI_AGAIN|ERR_PNPM_NO_OFFLINE_TARBALL|No space left on device|"
     r"could not resolve host|Temporary failure in name resolution|"
-    r"lookup\s+[a-z0-9_-]+\.[a-z0-9_.-]+[^:\n]*:\s*no such host|"
+    r"lookup\s+[a-z0-9_-]+\.[a-z0-9_.-]+[^\n]*?:\s*no such host|"
     r"No interpreter found for Python|getaddrinfo\s+(?:ENOTFOUND|EAI_AGAIN))",
     re.I,
 )
