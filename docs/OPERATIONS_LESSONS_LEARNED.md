@@ -84,3 +84,19 @@
 - **DashScope 探活与 Codex 调用**：执行前必须 `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY`，直连 `dashscope.aliyuncs.com`（否则会被本地 Clash 代理干扰报错）。
 - **SSH 别名**：远端主机 SSH 别名为 `jiangty9-156-15`（不是 `156.15`）。
 - **零泄密与隔离**：绝不打印 `api_info.txt` 或 `github_tokens*.txt`；Agent 评测严格隔离在远端 `hardci-eval-dind`，严禁混用采集 `dind`；绝不改动只读参考库 `ci-bench-test`。
+
+
+---
+
+## 9. 构建医生闭环（`cwci-build-doctor`）与 `v6.20` 四类低级构建故障防复发
+
+> 完整巡检、根因分类、修复与重置规程已固化在仓库技能 [`.agents/skills/cwci-build-doctor/SKILL.md`](../.agents/skills/cwci-build-doctor/SKILL.md)。
+
+1. **宿主机回环代理（`127.0.0.2:7896` / `127.0.0.1:18297`）漏进桥接容器触发 `ECONNREFUSED`**：
+   - 桥接网络容器内 `127.0.0.0/8` 指向容器自身 `lo`。`gha_packager._resolve_container_reachable_proxy()` 统一拦截所有 `127.*`/`localhost`/`[::1]`，优先使用 `CWCI_GHA_RECORD_PROXY`（本地 `http://192.168.251.1:17896`、远端 `http://192.168.227.1:17896`）或 `daemon.json` 桥接代理。
+2. **`services:` 多容器工作流（`postgres`/`mysql`/`mariadb`/`redis`）在 `record_once` 报 `docker: command not found`**：
+   - `Runner.Client -P ci-runner=-self-hosted` 在启动 `services:` 时需调用 `docker network create` / `docker create`。`v6.20` 在检测到 `discovered_service_images` 非空时，向一次性录制容器挂载 `/var/run/docker.sock` 与临时 `/_cwci_stage/shim_bin/docker`（自动把录制容器接入 `github_network_<guid>` 并在 `docker commit` 前彻底清理 `cwci.gha.rec_svc=<run_id>` 子容器与子网，冻结镜像内零 socket、零 `docker` 二进制残留）。
+3. **工作流步骤直接执行 `apt-get install` 因 `/var/lib/apt/lists` 已清空报 `exit code 100`**：
+   - `record_once` 执行 `Runner.Client` 前，若检测到工作流含 `apt(-get)? install`，先执行一次 `apt-get -o Acquire::Retries=3 update -qq`，并在 `sanitize_script` 阶段再次清空 `/var/lib/apt/lists/*`。
+4. **跨分片定向构建（如 `fast-hard`）产出的 `image_ready` 被 `eval` 分片过滤跳过**：
+   - `packager.py` 的 `run_evaluation_queue` 先检查本地是否已有 `state == "image_ready"` 的构建收据，若有则无论分片归属均直接打包并送入 Harbor 3-control 准入。

@@ -2040,14 +2040,16 @@ def run_eval_queue(cli, follow, workers=6):
                 last_cap = effective_workers
             ready_tasks = {}
             for row in rows:
-                if not core.repo_in_shard(row["repository"]):
-                    continue
-                ev_block = flaky_blocked.get(row["repository"].casefold(), "")
-                if ev_block and not ev_block.startswith(("flaky_semantic", "repeated_eval_failures")):
-                    continue
                 build = directory(row, "builds")
                 receipt = build / "workflow-build/status.json"
                 if not receipt.is_file():
+                    continue
+                if not core.repo_in_shard(row["repository"]):
+                    # Still package & verify images explicitly built on this host (e.g. fast-hard / targeted builds).
+                    if read(receipt).get("state") != "image_ready":
+                        continue
+                ev_block = flaky_blocked.get(row["repository"].casefold(), "")
+                if ev_block and not ev_block.startswith(("flaky_semantic", "repeated_eval_failures")):
                     continue
                 image = read(receipt)
                 if (image.get("state") == "image_ready" and image.get("pair") == pair_key(row)

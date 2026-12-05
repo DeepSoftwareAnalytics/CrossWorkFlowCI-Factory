@@ -1453,6 +1453,180 @@ def merge_workflow_env_case_insensitive(
     return merged
 
 
+_LOOPBACK_PROXY_RE = re.compile(r"//(?:127(?:\.\d{1,3}){3}|localhost|\[::1\])(?::|/|$)", re.I)
+
+
+def _resolve_container_reachable_proxy(env: dict[str, str] | None = None) -> str:
+    """Resolve an HTTP(S) proxy URL reachable from inside a bridge-networked container.
+
+    Host-loopback proxies (`127.0.0.1:...`, `127.0.0.2:7896`, `localhost:...`) fail with
+    `ECONNREFUSED` inside Docker bridge containers because `127.0.0.0/8` routes to the
+    container's own loopback interface. Prefer `CWCI_GHA_RECORD_PROXY`, DinD/host
+    `daemon.json`, `CWCI_HOST_BRIDGE_PROXY`, or a verified non-loopback host proxy;
+    otherwise drop loopback URLs cleanly rather than poisoning container network traffic.
+    """
+    import socket
+
+    e = env if env is not None else os.environ
+    proxy_url = (
+        e.get("CWCI_GHA_RECORD_PROXY")
+        or e.get("HTTPS_PROXY")
+        or e.get("https_proxy")
+        or e.get("HTTP_PROXY")
+        or e.get("http_proxy")
+        or ""
+    ).strip()
+    if proxy_url and not _LOOPBACK_PROXY_RE.search(proxy_url):
+        return proxy_url
+
+    for djson in (
+        Path("/mnt/sda/home/jiangty9/CrossWorkflowCIBench/dind/etc/daemon.json"),
+        Path("/etc/docker/daemon.json"),
+    ):
+        if djson.is_file():
+            try:
+                proxies = json.loads(djson.read_text(encoding="utf-8")).get("proxies") or {}
+                dp = str(proxies.get("https-proxy") or proxies.get("http-proxy") or "").strip()
+                if dp and not _LOOPBACK_PROXY_RE.search(dp):
+                    return dp
+            except Exception:
+                pass
+
+    bridge_override = str(e.get("CWCI_HOST_BRIDGE_PROXY") or "").strip()
+    if bridge_override and not _LOOPBACK_PROXY_RE.search(bridge_override):
+        return bridge_override
+
+    for host, port in (("192.168.251.1", 17896),):
+        try:
+            with socket.create_connection((host, port), timeout=0.4):
+                return f"http://{host}:{port}"
+        except OSError:
+            pass
+
+    return ""
+
+
+def _ensure_static_docker_cli(rt_root: Path) -> Path | None:
+    """Ensure a static `docker` CLI binary exists at `rt_root/bin/docker-static` for DooD `services:`."""
+    dst = rt_root / "bin" / "docker-static"
+    if dst.is_file() and os.access(dst, os.X_OK):
+        return dst
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.parent / f".docker-static.{os.getpid()}.{time.time_ns()}"
+    cid = ""
+    try:
+        cr = subprocess.run(
+            ["docker", "create", GHA_VERIFIER_IMAGE, "true"],
+            capture_output=True, text=True, timeout=30,
+        )
+        if cr.returncode != 0 or not cr.stdout.strip():
+            return None
+        cid = cr.stdout.strip()
+        cp = subprocess.run(
+            ["docker", "cp", f"{cid}:/usr/bin/docker", str(tmp)],
+            capture_output=True, text=True, timeout=30,
+        )
+        if cp.returncode != 0 or not tmp.is_file():
+            return None
+        tmp.chmod(0o755)
+        tmp.replace(dst)
+        return dst
+    except Exception:
+        return None
+    finally:
+        tmp.unlink(missing_ok=True)
+        if cid:
+            subprocess.run(["docker", "rm", "-f", cid], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+
+
+def _write_record_service_docker_shim(
+    shim_dir: Path,
+    run_id: str,
+    rec_container: str,
+    fast_innodb_path: Path,
+) -> Path:
+    """Write a temporary DooD `docker` shim for `services:` containers during `record_once`."""
+    shim_dir.mkdir(parents=True, exist_ok=True)
+    shim = shim_dir / "docker"
+    has_fast_cnf = "1" if fast_innodb_path.is_file() else "0"
+    script = f"""#!/usr/bin/env bash
+REAL_DOCKER="/_cwci_rt/bin/docker-static"
+FAST_INNODB_CNF="{fast_innodb_path}"
+HAS_FAST_INNODB="{has_fast_cnf}"
+REC_CONTAINER="{rec_container}"
+RUN_LABEL="{run_id}"
+
+if [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "create" ]; then
+  shift 2
+  net_name=""
+  for a in "$@"; do
+    case "$a" in -*) ;; *) net_name="$a" ;; esac
+  done
+  out=$("$REAL_DOCKER" network create --label cwci.gha=1 --label "cwci.gha.rec_svc=$RUN_LABEL" "$@")
+  rc=$?
+  if [ $rc -eq 0 ] && [ -n "$net_name" ]; then
+    "$REAL_DOCKER" network connect "$net_name" "$REC_CONTAINER" >/dev/null 2>&1 || true
+  fi
+  printf '%s\\n' "$out"
+  exit $rc
+
+elif [ "${{1:-}}" = "create" ]; then
+  is_mysql_db=0
+  for a in "${{@:2}}"; do
+    case "$a" in
+      mariadb:*|mysql:*|*/mariadb:*|*/mysql:*) is_mysql_db=1 ;;
+    esac
+  done
+  shift 1
+  extra_args=(--label cwci.gha=1 --label "cwci.gha.rec_svc=$RUN_LABEL" --cpus 4 --memory 8g --sysctl net.ipv6.conf.lo.disable_ipv6=0)
+  if [ "$is_mysql_db" = "1" ] && [ "$HAS_FAST_INNODB" = "1" ]; then
+    extra_args+=(-v "${{FAST_INNODB_CNF}}:/etc/mysql/conf.d/zz-ci-fast.cnf:ro")
+  fi
+  exec "$REAL_DOCKER" create "${{extra_args[@]}}" "$@"
+
+else
+  exec "$REAL_DOCKER" "$@"
+fi
+"""
+    shim.write_text(script, encoding="utf-8")
+    shim.chmod(0o755)
+    return shim
+
+
+def _reap_record_service_resources(run_id: str, rec_container: str = "") -> None:
+    """Disconnect `rec_container` and reap all ephemeral `services:` containers/networks from `record_once`."""
+    try:
+        cids = subprocess.run(
+            ["docker", "ps", "-aq", "--filter", f"label=cwci.gha.rec_svc={run_id}"],
+            capture_output=True, text=True, timeout=20,
+        )
+        if cids.returncode == 0 and cids.stdout.strip():
+            subprocess.run(
+                ["docker", "rm", "-f", *cids.stdout.split()],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
+            )
+    except Exception:
+        pass
+    try:
+        nids = subprocess.run(
+            ["docker", "network", "ls", "-q", "--filter", f"label=cwci.gha.rec_svc={run_id}"],
+            capture_output=True, text=True, timeout=20,
+        )
+        if nids.returncode == 0 and nids.stdout.strip():
+            for nid in nids.stdout.split():
+                if rec_container:
+                    subprocess.run(
+                        ["docker", "network", "disconnect", "-f", nid, rec_container],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15,
+                    )
+            subprocess.run(
+                ["docker", "network", "rm", *nids.stdout.split()],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
+            )
+    except Exception:
+        pass
+
+
 def record_once_freeze_image(
     row: dict[str, Any],
     dest: Path,
@@ -1493,7 +1667,7 @@ def record_once_freeze_image(
     try:
         ms = mirror_settings()
         norm_wf = stage_dir / "norm_wf"
-        normalize_repo_workflows(
+        rec_norm_rep = normalize_repo_workflows(
             dest / "right",
             norm_wf,
             action_mirror_mode="passthrough",
@@ -1516,20 +1690,17 @@ def record_once_freeze_image(
                 "GRADLE_USER_HOME": "/root/.gradle",
             },
         )
-        proxy_url = os.environ.get("CWCI_GHA_RECORD_PROXY") or os.environ.get("https_proxy") or os.environ.get("http_proxy") or ""
-        if "127.0.0.1" in proxy_url or "localhost" in proxy_url:
-            for djson in (
-                Path("/mnt/sda/home/jiangty9/CrossWorkflowCIBench/dind/etc/daemon.json"),
-                Path("/etc/docker/daemon.json"),
-            ):
-                if djson.is_file():
-                    try:
-                        dp = (json.loads(djson.read_text(encoding="utf-8")).get("proxies") or {}).get("https-proxy")
-                        if dp:
-                            proxy_url = str(dp)
-                            break
-                    except Exception:
-                        pass
+        proxy_url = _resolve_container_reachable_proxy()
+        rec_service_images = [
+            str(s) for s in (rec_norm_rep.get("discovered_service_images") or [])
+            if s and "${{" not in str(s)
+        ]
+        enable_rec_dood = False
+        if rec_service_images and Path("/var/run/docker.sock").exists() or (rec_service_images and os.environ.get("DOCKER_HOST")):
+            static_docker = _ensure_static_docker_cli(rt_root)
+            if static_docker is not None:
+                _write_record_service_docker_shim(stage_dir / "shim_bin", run_id, cname, ep.fast_innodb_shared_path)
+                enable_rec_dood = True
         no_proxy = os.environ.get("no_proxy") or "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,goproxy.cn,mirrors.aliyun.com,registry.npmmirror.com"
 
         overrides: dict[str, str] = {
@@ -1620,6 +1791,8 @@ def record_once_freeze_image(
             "-v", f"{rt_root}:/_cwci_rt:ro",
             "-v", f"{stage_dir}:/_cwci_stage:ro",
         ]
+        if enable_rec_dood:
+            docker_cmd.extend(["-v", "/var/run/docker.sock:/var/run/docker.sock"])
         if proxy_url:
             docker_cmd.extend([
                 "-e", f"http_proxy={proxy_url}",
@@ -1663,6 +1836,9 @@ if command -v python3 >/dev/null 2>&1 && find /_rec/repo -maxdepth 3 \\( -name p
   mkdir -p /opt/wheels /opt/pip-cache
   timeout 180 python3 -m pip download -d /opt/wheels setuptools wheel hatchling flit-core poetry-core 2>/dev/null || true
 fi
+if grep -rqE '\\bapt(-get)?\\s+install\\b' /_cwci_stage/norm_wf /_rec/repo/.github 2>/dev/null; then
+  apt-get -o Acquire::Retries=3 update -qq >/dev/null 2>&1 || true
+fi
 (cd /_rec/repo && bash /_cwci_stage/warm-gha.sh) || true
 mkdir -p /_rec/wrong_warm && tar -xf /_cwci_stage/fault.tar -C /_rec/wrong_warm
 (cd /_rec/wrong_warm && bash /_cwci_stage/warm-gha.sh) || true
@@ -1679,8 +1855,12 @@ if [ -f /_cwci_stage/local_action_server.py ] && [ -d /_cwci_rt/mirrors/tarballs
   LAS_ARGS=(--git-api-server-url http://127.0.0.1:18991/api/v1 --git-tarball-url "http://127.0.0.1:18991/{{0}}/archive/{{1}}.tar.gz" --git-zipball-url "http://127.0.0.1:18991/{{0}}/archive/{{1}}.zip")
 fi
 
+REC_PATH="$PATH"
+if [ -x /_cwci_stage/shim_bin/docker ]; then
+  REC_PATH="/_cwci_stage/shim_bin:$PATH"
+fi
 echo "[cwci-record-once] Starting online Runner.Client pass for {row['repository']}..."
-env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \\
+env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY PATH="$REC_PATH" \\
   XDG_DATA_HOME=/_rec/xdg timeout {int(timeout_sec)} /_rec/rs/Runner.Client \\
   -C /_rec/repo \\
   -W /_cwci_stage/norm_wf \\
@@ -1725,6 +1905,8 @@ echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitiz
             ["docker", "exec", cname, "bash", "-c", record_script],
             stdout=log, stderr=subprocess.STDOUT, check=False, timeout=timeout_sec + 900,
         )
+        if enable_rec_dood:
+            _reap_record_service_resources(run_id, cname)
 
         rc_log_host = stage_dir / "rc_out.log"
         rc_txt = rc_log_host.read_text(encoding="utf-8", errors="replace") if rc_log_host.is_file() else ""
@@ -1895,6 +2077,8 @@ echo "[cwci-record-once] Zero-leak assertions PASSED (orphan baseline commit=1, 
         log.write(f"[cwci-record-once] Committed frozen air-gapped runner_image {final_tag} ({image_id})\n")
         return image_id
     finally:
+        if 'enable_rec_dood' in locals() and enable_rec_dood:
+            _reap_record_service_resources(run_id, cname)
         try:
             subprocess.run(["docker", "rm", "-f", cname], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180)
         except Exception:

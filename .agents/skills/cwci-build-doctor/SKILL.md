@@ -1,0 +1,136 @@
+---
+name: cwci-build-doctor
+description: Continuous closed-loop diagnostics, root-cause classification, code hardening, and candidate rebuild workflow for CrossWorkFlowCI-Factory Engine B (local 108.205 and remote jiangty9-156-15). Activate whenever monitoring image-build or Harbor verifier failures, improving hard-task image build rate, fixing low-level engineering build bugs, or resetting affected candidates to rebuild.
+---
+
+# CWCI Build-Doctor (`Engine B` Closed-Loop Image & Verifier Repair)
+
+Use this skill on every monitoring cycle or whenever local (`108.205`, Shard `1/2`) or remote (`jiangty9-156-15`, Shard `0/2`) Engine B (`gha-runner`) builds or Harbor 3-control (`nop` / `oracle` / `developer`) admissions fail.
+
+## Core Loop
+
+1. **Inspect** recent `build_failed` / `filtered_out` `workflow-build/status.json` receipts and non-accepted `evaluations/*/admission.json` verdicts on both servers.
+2. **Classify** each failure into either:
+   - **True Infeasible / Fairly Rejected Candidate** (do NOT hack around): requires GPU/CUDA/KVM/eBPF, macOS/Windows-only runner, paid external SaaS secret, upstream `right_sha` primary test genuinely broken, flaky/non-deterministic test, or single-point easy bug rejected by `passes_full_log_hard_gate`.
+   - **Low-Level Engineering Bug** (MUST fix in `cwci/` code!): container proxy reachability (`ECONNREFUSED`), missing DooD `docker` shim for `services:` containers (`mysql`/`postgres`/`redis`), `apt` comment/`${{...}}`/stale-lists (`exit 100`), `npm`/`pnpm` cache/registry offline mismatch (`ENOTCACHED`), BuildKit mirror `401`, optional sibling lint/aux job killing a passing primary test job, or cross-shard `image_ready` orphan.
+3. **Fix & Test** in `/home/huangy956/CrossWorkFlowCI-Factory-publish/cwci/`, add a regression unit test under `tests/`, and run `unittest` (`100%` green required).
+4. **Sync & Rebuild**: commit & push to `origin/main`, fast-forward remote, selectively remove stale `workflow-build/status.json` (and `gha-model-repair.json` if poisoned by the old bug) ONLY for affected candidates so `image-build` immediately rebuilds them, and append the new failure pattern to the **Known Engineering Failure Signatures** catalog below.
+
+---
+
+## 1. Exact Store & Runtime Locations (Dual Server)
+
+| Item | Local (`108.205`, Shard `1/2`) | Remote (`jiangty9-156-15`, Shard `0/2`) |
+|---|---|---|
+| Publish Repo | `/home/huangy956/CrossWorkFlowCI-Factory-publish` | `/mnt/sda/home/jiangty9/CrossWorkflowCIBench/CrossWorkFlowCI-Factory-publish` |
+| Python 3.11+ | `/home/huangy956/swebench-pro-v2-runtime/bin/python3` | `/mnt/sda/home/jiangty9/CrossWorkflowCIBench/swebench-pro-v2-runtime/bin/python3` |
+| `HARDCI_STATE_DIR` (`STORE`) | `/home/huangy956/cwci-local/state` (or check `tmux show-environment -t cwci-local`) | `/mnt/sda/home/jiangty9/CrossWorkflowCIBench/HardCI-300` |
+| Collection Docker | Host `/var/run/docker.sock` | `unix:///mnt/sda/home/jiangty9/CrossWorkflowCIBench/dind/sock/docker.sock` (`hardci-dind`) |
+| Isolated Eval Docker | *(never run GLM eval locally)* | `unix:///mnt/sda/home/jiangty9/CrossWorkflowCIBench/eval-dind/sock/docker.sock` (`hardci-eval-dind`) |
+| Bridge-Reachable Proxy | `http://192.168.251.1:17896` (**NEVER** `127.0.0.1:18297` or `127.0.0.2:7896` inside bridge containers!) | `http://192.168.227.1:17896` |
+
+---
+
+## 2. Fast Diagnostic One-Liner (Run on Local & Remote)
+
+Scan the latest 15 non-`image_ready` builds and latest 10 failed admissions without heavy disk scans:
+
+```bash
+python3 - <<'PY'
+import glob, json, os, time
+store = os.environ.get("HARDCI_STATE_DIR", "/mnt/sda/home/jiangty9/CrossWorkflowCIBench/HardCI-300")
+rows = []
+for p in glob.glob(f"{store}/builds/*/*/workflow-build/status.json"):
+    try:
+        st = os.stat(p)
+        if time.time() - st.st_mtime > 7200:
+            continue
+        d = json.load(open(p))
+        if d.get("state") in ("build_failed", "filtered_out"):
+            rows.append((st.st_mtime, d.get("state"), d.get("pair"), str(d.get("reason") or d.get("error") or "")[:180], d.get("log", "")))
+    except Exception:
+        pass
+for ts, state, pair, msg, lp in sorted(rows, reverse=True)[:15]:
+    print(f"[{time.strftime('%H:%M:%S', time.localtime(ts))}] {state:12s} {pair} -> {msg} | {lp}")
+PY
+```
+
+For `evaluations/*/admission.json`:
+```bash
+python3 - <<'PY'
+import glob, json, os, time
+camp = os.path.join(os.environ.get("HARDCI_STATE_DIR", "/mnt/sda/home/jiangty9/CrossWorkflowCIBench/HardCI-300"), "campaign-100")
+rows = []
+for p in glob.glob(f"{camp}/evidence/*-gha/evaluations/*/admission.json"):
+    try:
+        st = os.stat(p)
+        if time.time() - st.st_mtime > 7200:
+            continue
+        d = json.load(open(p))
+        if d.get("status") != "accepted":
+            rows.append((st.st_mtime, d.get("status"), os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(p)))), str(d.get("reason") or "")[:160]))
+    except Exception:
+        pass
+for ts, status, slug, msg in sorted(rows, reverse=True)[:10]:
+    print(f"[{time.strftime('%H:%M:%S', time.localtime(ts))}] {status:30s} {slug} -> {msg}")
+PY
+```
+
+---
+
+## 3. Known Engineering Failure Signatures & Canonical Fixes
+
+Whenever you see one of these signatures (or a close variant), fix it structurally in `cwci/` rather than patching individual tasks:
+
+1. **`ECONNREFUSED 127.0.0.1:...` / `127.0.0.2:7896` inside `cwci-rec-*` (`record_once`)**:
+   - **Cause**: Host loopback proxy env (`http_proxy=http://127.0.0.2:7896` or `127.0.0.1:18297`) leaked into a bridge-networked container where `127.0.0.0/8` is the container's own `lo`.
+   - **Fix**: `_resolve_container_reachable_proxy()` in `cwci/gha_packager.py` rejects any `127.*`/`localhost`/`[::1]` URL and resolves `CWCI_GHA_RECORD_PROXY` / `daemon.json` / `192.168.251.1:17896`. Ensure `CWCI_GHA_RECORD_PROXY` is set in `tmux` worker environments.
+
+2. **`Set up job -> ##[error]docker: command not found` or `Timed out waiting for service <db>:<port>` in `record_once`**:
+   - **Cause**: Workflows with `services:` (`postgres`, `mysql`, `mariadb`, `redis`) invoke `docker network create` + `docker create` via `Runner.Client`. In `-self-hosted` `record_once` mode, `cwci-rec-*` lacks `docker` CLI, `/var/run/docker.sock`, and membership in `github_network_<guid>`.
+   - **Fix**: `_ensure_static_docker_cli()` + `_write_record_service_docker_shim()` in `cwci/gha_packager.py` bind-mounts `/var/run/docker.sock` and a temporary `/_cwci_stage/shim_bin/docker` wrapper (auto-attaching `cwci-rec-*` to `github_network_<guid>` and reaping `cwci.gha.rec_svc=<run_id>` before `docker commit` so zero socket/binary leaks into the frozen image).
+
+3. **`apt-get install` `exit code 100` / `E: Unable to locate package ...`**:
+   - **Cause A (Dockerfile stage)**: Regex scraped `#` comment words (`is`, `needed`), `${{ matrix.pkg }}` tokens, or Ubuntu PPA-only packages (`php8.5-*`) from workflow YAML. Fixed in `detect_repo_ecosystems` + `apt-cache show "$p"` guard (`v6.19`).
+   - **Cause B (`record_once` stage)**: Base image wiped `/var/lib/apt/lists/*` at Dockerfile build end, and a workflow script ran `apt-get install` without `apt-get update`. Fixed by running `apt-get -o Acquire::Retries=3 update -qq` before `Runner.Client` when workflows reference `apt(-get)? install` (`v6.20`), then wiping `/var/lib/apt/lists/*` in `sanitize_script`.
+
+4. **`npm error code ENOTCACHED` / `pnpm ERR_PNPM_NO_OFFLINE_TARBALL` in offline `Verifier`**:
+   - **Cause**: Nested `package-lock.json` / `pnpm-lock.yaml` subdirectories (depth 2–3) were not pre-warmed, or `docker commit` forced `ENV npm_config_registry=https://registry.npmmirror.com` when lockfile tarballs pointed to `registry.npmjs.org` cache keys.
+   - **Fix**: Pre-warm `maxdepth 3` lockfiles in `record_script` and never overwrite `npm_config_registry` during `docker commit` (`v6.18.1`).
+
+5. **BuildKit base image pull `401 Unauthorized` (`m.daocloud.io`) despite image existing locally**:
+   - **Cause**: BuildKit checks registry metadata even when `--pull=false` on some multi-stage builds.
+   - **Fix**: Catch `CalledProcessError` on `DOCKER_BUILDKIT=1` and retry once with `DOCKER_BUILDKIT=0 --pull=false` (`v6.19`).
+
+6. **Primary test job succeeded on `right_sha`, but an optional sibling job (`lint` / `staticcheck` / `branchtest`) failed**:
+   - **Cause**: Widening sibling jobs for difficulty brought in an uncached linter or token-dependent sibling check.
+   - **Fix**: `optional_siblings` auto-pruning in `record_once_freeze_image` (`v6.19`) drops only the failing optional sibling job when all `required_jobs` pass on `right_sha`.
+
+7. **`codex-stepcap-wrapper` `exit 127` (`/usr/bin/env: 'python3': No such file or directory`) during GLM-5.3 eval**:
+   - **Cause**: Pure Go/Rust task images may not ship `/usr/bin/python3`.
+   - **Fix**: Keep `codex-stepcap-wrapper.py` as a pure `/usr/bin/env bash` FIFO line-reader with zero Python dependency.
+
+8. **`image_ready` orphan across shards (`fast_hard` / targeted builds)**:
+   - **Cause**: `packager.py` `eval` loop skipped `not core.repo_in_shard(repo)` before checking if `workflow-build/status.json` (`state == "image_ready"`) was already built locally.
+   - **Fix**: Check resident `status.json` (`state == "image_ready"`) before applying shard filter in `run_evaluation_queue` (`v6.20`).
+
+---
+
+## 4. Safe Reset & Rebuild Procedure (After Deploying a Code Fix)
+
+Never bump `IMAGE_COMPILER_VERSION` globally if avoidable (bumping invalidates all healthy `image_ready` images!). Instead:
+
+1. Run unit tests locally:
+   ```bash
+   cd /home/huangy956/CrossWorkFlowCI-Factory-publish && /home/huangy956/swebench-pro-v2-runtime/bin/python3 -m unittest discover -s tests -q
+   ```
+2. Commit & push `/home/huangy956/CrossWorkFlowCI-Factory-publish` to `origin/main`, then pull on `jiangty9-156-15`.
+3. Selectively delete ONLY the `workflow-build/status.json` (and `workflow-build/gha-model-repair.json` if marked `offline_feasible: false` due to the fixed bug) for candidates whose `reason`/`error`/`log` matches the fixed bug signature:
+   ```python
+   # Example targeted reset (never touch state == "image_ready" or "building"!)
+   if d.get("state") in ("build_failed", "filtered_out") and MATCHES_FIXED_BUG(d):
+       os.unlink(status_json_path)
+       if os.path.exists(repair_json_path):
+           os.unlink(repair_json_path)
+   ```
+4. Never kill active `cwci-rec-*`, Harbor verifier, or `hardci-eval-dind` containers. `image-build` automatically picks up newly code-changed modules on each child `image-build-one` spawn (thanks to dynamic `cur_comp_ver` in `v6.18.2`); only restart `eval` / `intake` if `packager.py` or `auditor.py` queue logic changed and no active Harbor control is mid-flight (or let `eval` reload safely between controls).

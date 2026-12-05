@@ -1169,6 +1169,43 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             self.assertFalse(ok3)
             self.assertIn("suppression marker", msg3)
 
+    def test_v620_resolve_container_reachable_proxy_rejects_loopback_traps(self) -> None:
+        self.assertEqual(
+            gha_packager._resolve_container_reachable_proxy({"CWCI_GHA_RECORD_PROXY": "http://192.168.251.1:17896"}),
+            "http://192.168.251.1:17896",
+        )
+        with (
+            patch("cwci.gha_packager.Path.is_file", return_value=False),
+            patch("socket.create_connection", side_effect=OSError("unreachable")),
+        ):
+            self.assertEqual(
+                gha_packager._resolve_container_reachable_proxy(
+                    {"https_proxy": "http://127.0.0.2:7896", "HTTP_PROXY": "http://127.0.0.1:18297"}
+                ),
+                "",
+            )
+            self.assertEqual(
+                gha_packager._resolve_container_reachable_proxy(
+                    {"https_proxy": "http://127.0.0.2:7896", "CWCI_HOST_BRIDGE_PROXY": "http://10.123.0.1:17896"}
+                ),
+                "http://10.123.0.1:17896",
+            )
+
+    def test_v620_write_record_service_docker_shim_connects_net_and_fast_innodb(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            cnf = td_p / "fast_innodb.cnf"
+            cnf.write_text("[mysqld]\n", encoding="utf-8")
+            shim = gha_packager._write_record_service_docker_shim(
+                td_p / "shim_bin", "abc123def456", "cwci-rec-abc123def456", cnf
+            )
+            self.assertTrue(shim.is_file())
+            txt = shim.read_text(encoding="utf-8")
+            self.assertIn('cwci.gha.rec_svc=$RUN_LABEL', txt)
+            self.assertIn('network connect "$net_name" "$REC_CONTAINER"', txt)
+            self.assertIn('HAS_FAST_INNODB="1"', txt)
+            self.assertIn('zz-ci-fast.cnf:ro', txt)
+
 
 if __name__ == "__main__":
     unittest.main()
