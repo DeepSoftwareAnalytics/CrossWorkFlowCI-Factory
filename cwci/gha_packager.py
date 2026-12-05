@@ -690,6 +690,26 @@ def generate_gha_dockerfile(
     return pins
 
 
+HEAVY_COMPILE_AUX_RE = re.compile(
+    r"(?:\bcargo\s+(?:build|test|doc|bench|nextest|clippy\s+--all-targets)\b|"
+    r"\b(?:cmake|ninja|bazel|mvn|mvnw|gradle|gradlew|meson\s+compile|xcodebuild)\b|"
+    r"\bmake\s+(?:all|build|test|check)\b|\b(?:playwright|cypress|e2e|benchmark)\b)",
+    re.I,
+)
+RELEVANT_LIGHT_WF_RE = re.compile(
+    r"(?:lint|check|typecheck|mypy|ruff|eslint|clippy|fmt|format|style|vet|validate|ci|test|unit|schema|api)",
+    re.I,
+)
+
+
+def _is_heavy_compile_job(jid: str, jdef: Any) -> bool:
+    """Return True if a non-primary sibling/auxiliary job performs slow full compilation or heavy E2E."""
+    if not isinstance(jdef, dict):
+        return False
+    blob = yaml.safe_dump({jid: jdef}, sort_keys=False)
+    return bool(HEAVY_COMPILE_AUX_RE.search(blob))
+
+
 def _is_job_offline_sibling_candidate(jid: str, jdef: Any) -> bool:
     """Return True if a sibling job in a primary/auxiliary workflow is pure-Linux x86_64 and offline-safe."""
     if not isinstance(jdef, dict):
@@ -812,12 +832,15 @@ def select_target_workflows_and_jobs(
                         closure.add(d)
                         stack.append(d)
 
-            # Plan B+: also retain offline-executable sibling Linux lint/typecheck/build/test jobs in this workflow
+            # Plan B+: retain at most 2 most relevant lightweight non-compile-heavy sibling Linux jobs
             if include_siblings and closure and len(closure) < max_jobs_per_workflow:
+                added_siblings = 0
                 for jid, jdef in all_jobs.items():
-                    if len(closure) >= max_jobs_per_workflow:
+                    if len(closure) >= max_jobs_per_workflow or added_siblings >= 2:
                         break
                     if jid in closure or not _is_job_offline_sibling_candidate(jid, jdef):
+                        continue
+                    if _is_heavy_compile_job(jid, jdef):
                         continue
                     needs = jdef.get("needs")
                     deps = [needs] if isinstance(needs, str) else (list(needs) if isinstance(needs, list) else [])
@@ -825,6 +848,7 @@ def select_target_workflows_and_jobs(
                         if len(closure | set(deps) | {jid}) <= max_jobs_per_workflow:
                             closure.update(deps)
                             closure.add(jid)
+                            added_siblings += 1
 
             if closure:
                 prev = set(jobs_map.get(wf_base, []))
@@ -853,11 +877,14 @@ def select_auxiliary_workflows(
         return [], {}
 
     primary_set = set(primary_wfs)
-    aux_wfs: list[str] = []
-    aux_jobs: dict[str, list[str]] = {}
+    primary_tokens = {
+        tok
+        for pw in primary_wfs
+        for tok in re.split(r"[^a-z0-9]+", Path(pw).stem.lower())
+        if len(tok) >= 3
+    }
+    scored_candidates: list[tuple[int, str, list[str]]] = []
     for wf_f in sorted(list(wrong_wf_dir.glob("*.yml")) + list(wrong_wf_dir.glob("*.yaml"))):
-        if len(aux_wfs) >= max_aux:
-            break
         wf_base = wf_f.name
         if wf_base in primary_set or not (right_wf_dir / wf_base).is_file():
             continue
@@ -865,6 +892,8 @@ def select_auxiliary_workflows(
             continue
         wtxt = wf_f.read_text(encoding="utf-8", errors="replace")
         if check_workflow_offline_infeasible(wtxt):
+            continue
+        if HEAVY_COMPILE_AUX_RE.search(wtxt):
             continue
         doc = load_workflow(wf_f.read_bytes())
         if not isinstance(doc, dict) or not _triggers_on_code_change(doc.get("on")):
@@ -877,6 +906,9 @@ def select_auxiliary_workflows(
         for jid, jdef in jobs.items():
             if not _is_job_offline_sibling_candidate(jid, jdef):
                 continue
+            if _is_heavy_compile_job(jid, jdef):
+                too_heavy = True
+                break
             if isinstance(jdef.get("services"), dict) and jdef["services"]:
                 too_heavy = True
                 break
@@ -891,8 +923,18 @@ def select_auxiliary_workflows(
                     break
             eligible.append(jid)
         if not too_heavy and eligible:
-            aux_wfs.append(wf_base)
-            aux_jobs[wf_base] = sorted(eligible)
+            wf_tokens = {tok for tok in re.split(r"[^a-z0-9]+", wf_f.stem.lower()) if len(tok) >= 3}
+            rel_score = len(wf_tokens & primary_tokens) * 3
+            if RELEVANT_LIGHT_WF_RE.search(wf_f.stem):
+                rel_score += 2
+            scored_candidates.append((-rel_score, wf_base, sorted(eligible)))
+
+    scored_candidates.sort(key=lambda item: (item[0], item[1]))
+    aux_wfs: list[str] = []
+    aux_jobs: dict[str, list[str]] = {}
+    for _, wf_base, eligible in scored_candidates[:max_aux]:
+        aux_wfs.append(wf_base)
+        aux_jobs[wf_base] = eligible
     return aux_wfs, aux_jobs
 
 
@@ -2674,7 +2716,7 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
             "always_run_test_probe": always_run_probe,
             "test_execution_probe": probe,
             "parallel": 4,
-            "timeout_sec": 540,
+            "timeout_sec": 660,
         }
         if receipt.get("matrix_pin"):
             verify_spec["matrix_pin"] = receipt["matrix_pin"]
