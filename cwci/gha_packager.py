@@ -2349,6 +2349,19 @@ def build_gha_image(
         save(receipt, out)
         return out
 
+    max_ci_dur = float(os.environ.get("CWCI_MAX_CI_JOB_DURATION_SEC", "900") or 0)
+    if max_ci_dur > 0:
+        cand_dur = max((core.max_target_ci_job_duration_sec(c) for c in (candidates or ())), default=0.0)
+        if cand_dur > max_ci_dur:
+            out = dict(
+                pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
+                recipe="gha-runner", state="filtered_out", gha_prefiltered_v6=True,
+                reason=f"prebuild_ci_duration_exceeded ({int(cand_dur)}s > {int(max_ci_dur)}s)",
+                updated=time.time(),
+            )
+            save(receipt, out)
+            return out
+
     primary_wfs, jobs_map, historical_fragments = select_target_workflows_and_jobs(dest, row, candidates, scope)
     if not primary_wfs:
         out = dict(

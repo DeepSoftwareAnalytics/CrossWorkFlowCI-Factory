@@ -1888,3 +1888,59 @@ def render_task_instruction(
     )
     (output / "instruction.md").write_text(prompt)
 
+
+def job_duration_sec(job: dict | None) -> float:
+    """Compute historical GitHub Actions job duration in seconds from job/step ISO-8601 timestamps."""
+    if not isinstance(job, dict):
+        return 0.0
+    from datetime import datetime
+
+    ts: list[float] = []
+    for k in ("started_at", "completed_at"):
+        v = job.get(k)
+        if isinstance(v, str) and v:
+            try:
+                ts.append(datetime.fromisoformat(v.replace("Z", "+00:00")).timestamp())
+            except Exception:
+                pass
+    for st in (job.get("steps") or ()):
+        if not isinstance(st, dict):
+            continue
+        for k in ("started_at", "completed_at"):
+            v = st.get(k)
+            if isinstance(v, str) and v:
+                try:
+                    ts.append(datetime.fromisoformat(v.replace("Z", "+00:00")).timestamp())
+                except Exception:
+                    pass
+    return round(max(0.0, max(ts) - min(ts)), 1) if len(ts) >= 2 else 0.0
+
+
+def max_target_ci_job_duration_sec(task: dict | None) -> float:
+    """Return max historical duration (sec) across target failed jobs and their matched passing repair jobs."""
+    if not isinstance(task, dict):
+        return 0.0
+    max_d = 0.0
+    for wf in (task.get("workflows") or ()):
+        if not isinstance(wf, dict):
+            continue
+        matched_wrong = {m.get("wrong_job") for m in (wf.get("jobs") or ()) if isinstance(m, dict) and m.get("wrong_job")}
+        matched_right = {m.get("right_job") for m in (wf.get("jobs") or ()) if isinstance(m, dict) and m.get("right_job")}
+        failed_names = {
+            fj.get("name")
+            for fj in (wf.get("fault_jobs") or ())
+            if isinstance(fj, dict) and fj.get("conclusion") == "failure" and fj.get("name")
+        }
+        for fj in (wf.get("fault_jobs") or ()):
+            if not isinstance(fj, dict):
+                continue
+            if fj.get("conclusion") == "failure" or fj.get("id") in matched_wrong:
+                max_d = max(max_d, job_duration_sec(fj))
+        for rj in (wf.get("repair_jobs") or ()):
+            if not isinstance(rj, dict):
+                continue
+            if rj.get("id") in matched_right or (not matched_right and rj.get("name") in failed_names):
+                max_d = max(max_d, job_duration_sec(rj))
+    return round(max_d, 1)
+
+

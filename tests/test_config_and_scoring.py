@@ -733,6 +733,82 @@ class LinterZeroTestProbeAndServicesTests(unittest.TestCase):
             self.assertEqual(kept, ["2" * 40])
             self.assertEqual(res["excluded_low_score"], 1)
 
+    def test_maximum_ci_job_duration_filter_excludes_slow_builds(self):
+        from cwci import core
+
+        fast_job = {
+            "id": 10,
+            "name": "test",
+            "conclusion": "failure",
+            "steps": [
+                {"started_at": "2026-12-01T10:00:00Z", "completed_at": "2026-12-01T10:05:30Z"},
+            ],
+        }
+        slow_repair_job = {
+            "id": 20,
+            "name": "test",
+            "conclusion": "success",
+            "steps": [
+                {"started_at": "2026-12-01T11:00:00Z", "completed_at": "2026-12-01T11:35:00Z"},
+            ],
+        }
+        self.assertEqual(core.job_duration_sec(fast_job), 330.0)
+        self.assertEqual(
+            core.max_target_ci_job_duration_sec(
+                {"workflows": [{"fault_jobs": [fast_job], "repair_jobs": [slow_repair_job]}]}
+            ),
+            2100.0,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = root / "harbor-intake"
+            store.mkdir(parents=True)
+            policy = {
+                "existing_pairs": [],
+                "minimum_developer_effective_lines": 25,
+                "minimum_non_test_files": 2,
+                "minimum_non_test_lines": 25,
+                "minimum_priority_score": 10,
+                "minimum_ci_signal_score": 2,
+                "maximum_ci_job_duration_sec": 900,
+                "require_path_a_pr": True,
+            }
+            (store / "policy.json").write_text(json.dumps(policy))
+
+            def write_pair(slug, right, rj):
+                d = root / "harvest" / "pairs" / "org__repo" / slug
+                d.mkdir(parents=True)
+                doc = {
+                    "repository": "org/repo",
+                    "wrong": "a" * 40,
+                    "right": right,
+                    "changed": {"src/a.go": 80, "src/b.go": 50, "src/c.go": 30},
+                    "developer_effective_line_ceiling": 160,
+                    "stars": 5000,
+                    "fail_streak": 2,
+                    "partial_matrix_failure": True,
+                    "all_linux_failed": True,
+                    "source_type": "new_upstream_actions",
+                    "workflows": [{
+                        "workflow": ".github/workflows/ci.yml",
+                        "right_attempt": 1,
+                        "fault_jobs": [fast_job],
+                        "repair_jobs": [rj],
+                        "wrong_context": {"event": "pull_request", "head_branch": "feat"},
+                        "right_context": {"event": "pull_request", "head_branch": "feat"},
+                    }],
+                }
+                (d / "candidate.json").write_text(json.dumps(doc))
+
+            write_pair("fast_ci", "3" * 40, dict(fast_job, id=11, conclusion="success"))
+            write_pair("slow_ci", "4" * 40, slow_repair_job)
+            with mock.patch.object(auditor, "ROOT", root):
+                res = auditor.collect()
+            kept = [r["right"] for r in res["pending_causal_review"] + res["build_ready"]]
+            self.assertEqual(kept, ["3" * 40])
+            self.assertEqual(res["excluded_slow_ci"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

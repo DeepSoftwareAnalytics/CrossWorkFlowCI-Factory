@@ -1054,6 +1054,7 @@ def collect(*, publish=True):
     min_systems_stars = int(policy.get("minimum_systems_stars", 500) or 500)
     min_priority_score = float(policy.get("minimum_priority_score", 0) or 0)
     min_ci_signal_score = float(policy.get("minimum_ci_signal_score", 0) or 0)
+    max_ci_job_duration = float(policy.get("maximum_ci_job_duration_sec", 0) or 0)
     max_per_repo = int(policy.get("max_accepted_per_repo", 0) or 0)
     policy_exclude_repos = EXCLUDE_REPOS | {str(r).casefold() for r in (policy.get("exclude_repos") or ())}
     repo_stars: dict[str, int] = {}
@@ -1095,6 +1096,7 @@ def collect(*, publish=True):
     excluded_repo_cap = 0
     excluded_category_filter = 0
     excluded_low_score = 0
+    excluded_slow_ci = 0
     for path in (ROOT / "harvest" / "pairs").glob("*/*/candidate.json"):
         task = json.loads(path.read_bytes())
         key = pair_key(task)
@@ -1165,6 +1167,10 @@ def collect(*, publish=True):
         if min_eff_lines > 0 and repair_id not in accepted_keys and ceiling is not None and ceiling < min_eff_lines:
             excluded[key] = ceiling
             continue
+        cand_ci_dur = core.max_target_ci_job_duration_sec(task)
+        if repair_id not in accepted_keys and max_ci_job_duration > 0 and cand_ci_dur > max_ci_job_duration:
+            excluded_slow_ci += 1
+            continue
         cats = detect_hard_categories(task)
         if repair_id not in accepted_keys:
             if include_cats and not (set(cats) & include_cats):
@@ -1214,6 +1220,7 @@ def collect(*, publish=True):
                 prev_dr = item.get("log_patch_disjoint_ratio")
                 item["log_patch_disjoint_ratio"] = dr if prev_dr is None else max(float(prev_dr), float(dr))
         item["num_commits"] = max(int(item.get("num_commits", 1) or 1), int(task.get("num_commits", 1) or 1))
+        item["ci_job_duration_sec"] = max(float(item.get("ci_job_duration_sec", 0.0) or 0.0), cand_ci_dur)
         total_chg = int(task.get("total_changes", 0) or sum(changed_map.values()) or (ceiling or 0))
         item["total_changes"] = max(int(item.get("total_changes", 0) or 0), total_chg)
         if "all_linux_failed" in task:
@@ -1349,7 +1356,7 @@ def collect(*, publish=True):
                   excluded_tier2=excluded_tier2, excluded_few_files=excluded_few_files,
                   excluded_test_only=excluded_test_only, excluded_low_stars=excluded_low_stars,
                   excluded_repo_cap=excluded_repo_cap, excluded_category_filter=excluded_category_filter,
-                  excluded_low_score=excluded_low_score,
+                  excluded_low_score=excluded_low_score, excluded_slow_ci=excluded_slow_ci,
                   category_summary=category_summary,
                   excluded_below_minimum=excluded, **queues)
     if publish:

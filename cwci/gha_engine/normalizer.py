@@ -455,6 +455,7 @@ def _normalize_steps(
                         r"|curl\s+[^\n|]*\|\s*(?:sudo\s+)?(?:ba)?sh\b"
                         r"|npm\s+install\s+-g\s+npm@"
                         r"|go\s+install\s+\S+@\S+"
+                        r"|go\s+run\s+\S*modernize@\S+"
                         r"|corepack\s+enable\b"
                         r"|(?:osv-scanner|govulncheck|cargo\s+audit|cargo\s+deny\s+check\s+advisories)\b)",
                         s,

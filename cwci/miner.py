@@ -1157,6 +1157,22 @@ def inspect_pair(repo, w, bad, good, fetch=api, meta=None):
         if not match or any(peer["right_job"] == match["right_job"] for peer in matches):
             return skip("failed job or verification step has no unique successful counterpart")
         matches.append(match)
+    max_ci_dur_limit = float((policy or {}).get("maximum_ci_job_duration_sec", 0) or 0)
+    if max_ci_dur_limit > 0:
+        fj_by_id = {j.get("id"): j for j in fault_jobs if isinstance(j, dict)}
+        rj_by_id = {j.get("id"): j for j in (after or ()) if isinstance(j, dict)}
+        pair_dur = max(
+            [
+                max(
+                    core.job_duration_sec(fj_by_id.get(m["wrong_job"])),
+                    core.job_duration_sec(rj_by_id.get(m["right_job"])),
+                )
+                for m in matches
+            ]
+            or [0.0]
+        )
+        if pair_dur > max_ci_dur_limit:
+            return skip(f"historical CI job duration {int(pair_dur)}s exceeds {int(max_ci_dur_limit)}s")
     saw_transient_infra = False
     saw_unrunnable_env = False
     job_steps_by_id = {j["id"]: (j.get("name") or "", steps) for j, steps in target_failures}
