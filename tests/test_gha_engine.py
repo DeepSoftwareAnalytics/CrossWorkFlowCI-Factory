@@ -1053,9 +1053,15 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             self.assertIn("max(5400,", rec_src)
             self.assertIn("timeout=900", rec_src)
 
-    def test_v612_airgap_verifier_internal_bridge_and_fast_ci_bonus(self) -> None:
+    def test_v612_airgap_verifier_internal_bridge_and_hard_topology_bonus(self) -> None:
         from cwci.gha_engine.runner_engine import EnginePaths, ensure_airgap_docker_shim
-        from cwci.auditor import fast_ci_dispatch_bonus, interleave_diverse_rows
+        from cwci.auditor import (
+            fast_ci_dispatch_bonus,
+            hard_topology_dispatch_bonus,
+            interleave_diverse_rows,
+            passes_full_log_hard_gate,
+        )
+        from cwci.gha_packager import select_auxiliary_workflows, select_target_workflows_and_jobs
 
         with tempfile.TemporaryDirectory() as td:
             ep = EnginePaths.from_env(root=Path(td) / "rt", shared_work_root=Path(td) / "work")
@@ -1064,19 +1070,66 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             self.assertIn("network inspect --format '{{.Internal}}'", txt)
             self.assertIn("REFUSING to connect child container", txt)
 
-        self.assertEqual(fast_ci_dispatch_bonus({"ci_job_duration_sec": 120}), 6.0)
-        self.assertEqual(fast_ci_dispatch_bonus({"max_ci_job_duration_sec": 240}), 4.0)
-        self.assertEqual(fast_ci_dispatch_bonus({"max_ci_job_duration_sec": 500}), 2.0)
-        self.assertEqual(fast_ci_dispatch_bonus({"max_ci_job_duration_sec": 850}), 0.0)
-        self.assertEqual(fast_ci_dispatch_bonus({}), 0.0)
+            # Anti-overpruning: retain all 5 sibling test/clippy/fmt jobs in primary workflow + service-container aux wf
+            dest = Path(td) / "repo"
+            for side in ("wrong", "right"):
+                wfd = dest / side / ".github" / "workflows"
+                wfd.mkdir(parents=True, exist_ok=True)
+                (wfd / "validate.yml").write_text(
+                    "on: [push]\njobs:\n"
+                    "  test_bin:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cargo test --bin app\n"
+                    "  clippy:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cargo clippy --all-targets\n"
+                    "  fmt:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cargo fmt --check\n"
+                    "  test_site:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cargo test --test site\n"
+                    "  test_ffi:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cmake -B build && ctest --test-dir build\n",
+                    encoding="utf-8",
+                )
+                (wfd / "db-migration.yml").write_text(
+                    "on: [push]\njobs:\n"
+                    "  pg-test:\n    runs-on: ubuntu-latest\n    services:\n      postgres:\n        image: postgres:17-alpine\n    steps:\n      - run: go test ./...\n",
+                    encoding="utf-8",
+                )
+            row = {"repository": "org/multi", "workflows": {".github/workflows/validate.yml": "x"}}
+            cands = [{"workflows": [{"workflow": ".github/workflows/validate.yml", "fault_jobs": [{"name": "test_site", "conclusion": "failure"}]}]}]
+            wfs, jmap, _ = select_target_workflows_and_jobs(dest, row, cands, {})
+            self.assertEqual(wfs, ["validate.yml"])
+            self.assertEqual(jmap["validate.yml"], ["clippy", "fmt", "test_bin", "test_ffi", "test_site"])
+            aux_wfs, aux_jmap = select_auxiliary_workflows(dest, ["validate.yml"], max_aux=3, max_jobs_per_aux=4)
+            self.assertEqual(aux_wfs, ["db-migration.yml"])
+            self.assertEqual(aux_jmap["db-migration.yml"], ["pg-test"])
 
-        rows = [
-            {"repository": "org/slow", "right": "aaa", "priority_score": 30.0, "ci_job_duration_sec": 850.0, "hard_categories": ["a"]},
-            {"repository": "org/fast", "right": "bbb", "priority_score": 28.0, "ci_job_duration_sec": 140.0, "hard_categories": ["a"]},
-            {"repository": "org/mid", "right": "ccc", "priority_score": 27.0, "ci_job_duration_sec": 500.0, "hard_categories": ["a"]},
-        ]
-        ordered = interleave_diverse_rows(rows)
-        self.assertEqual(ordered[0]["repository"], "org/fast")
+        # Fast CI bonus disabled; hard topology bonus promotes multi-container/cascading/disjoint tasks & demotes 1-shot pinpointed bugs
+        self.assertEqual(fast_ci_dispatch_bonus({"ci_job_duration_sec": 60}), 0.0)
+        easy_local = {
+            "repository": "org/easy-cli",
+            "right": "bbb",
+            "priority_score": 28.0,
+            "fail_streak": 1,
+            "workflows": {"ci.yml": "1"},
+            "log_patch_disjoint_ratio": 0.0,
+            "non_test_files_count": 3,
+            "total_changes": 40,
+            "hard_categories": ["a"],
+        }
+        hard_multidb = {
+            "repository": "org/gorm-multidb",
+            "right": "aaa",
+            "priority_score": 24.0,
+            "has_service_sidecar": True,
+            "multi_failed_jobs": True,
+            "fail_streak": 3,
+            "log_patch_disjoint_ratio": 0.5,
+            "non_test_files_count": 2,
+            "total_changes": 84,
+            "hard_categories": ["a"],
+        }
+        self.assertLess(hard_topology_dispatch_bonus(easy_local), 0.0)
+        self.assertGreaterEqual(hard_topology_dispatch_bonus(hard_multidb), 20.0)
+        self.assertFalse(passes_full_log_hard_gate(easy_local))
+        self.assertTrue(passes_full_log_hard_gate(hard_multidb))
+
+        ordered = interleave_diverse_rows([easy_local, hard_multidb])
+        self.assertEqual(ordered[0]["repository"], "org/gorm-multidb")
 
     def test_v615_protected_test_allows_pure_additive_regression_test(self) -> None:
         from cwci.gha_engine.verifier import _check_test_tamper

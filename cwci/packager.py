@@ -26,7 +26,7 @@ from cwci.auditor import (
     campaign_target_reached,
     difficulty_route,
     directory,
-    fast_ci_dispatch_bonus,
+    hard_topology_dispatch_bonus,
     pair_key,
     read,
 )
@@ -1707,7 +1707,7 @@ def run_image_queue(follow, *, workers_override=None, boost=False):
                         active_repos.get(r["repository"], 0) > 0,
                         item[4],
                         min_cat_active,
-                        -(float(r.get("hard_score", r.get("priority_score", 0.0))) + fast_ci_dispatch_bonus(r)),
+                        -(float(r.get("hard_score", r.get("priority_score", 0.0))) + hard_topology_dispatch_bonus(r)),
                         -min(int(r.get("fail_streak", 1) or 1), 6),
                         item[3],
                         active_repos.get(r["repository"], 0),

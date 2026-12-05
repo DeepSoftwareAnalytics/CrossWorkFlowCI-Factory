@@ -975,29 +975,79 @@ def _candidate_failure_log_text(task: dict, log_cache: dict[str, str]) -> str:
 
 
 def fast_ci_dispatch_bonus(row: dict) -> float:
-    """Scheduling bonus for fast-feedback CI tasks (<=3m: +6, <=6m: +4, <=10m: +2); does not affect admission."""
-    dur = row.get("ci_job_duration_sec")
-    if dur is None or dur == 0:
-        dur = row.get("max_ci_job_duration_sec")
-    if dur is None:
-        return 0.0
-    try:
-        d = float(dur)
-    except (TypeError, ValueError):
-        return 0.0
-    if d <= 0:
-        return 0.0
-    if d <= 180.0:
-        return 6.0
-    if d <= 360.0:
-        return 4.0
-    if d <= 600.0:
-        return 2.0
+    """Deprecated fast-CI boost (disabled so trivial single-job tasks never jump ahead of multi-container/cascading tasks)."""
     return 0.0
 
 
+def hard_topology_dispatch_bonus(row: dict) -> float:
+    """Scheduling bonus prioritizing multi-container services, multi-workflow/multi-job, cascading streaks, and low signal locality."""
+    bonus = 0.0
+    has_svc = bool(row.get("has_service_sidecar"))
+    wf_cnt = max(len(row.get("workflows") or ()), int(row.get("workflows_count", 0) or 0))
+    multi_jobs = bool(row.get("multi_failed_jobs"))
+    streak = int(row.get("fail_streak", 1) or 1)
+    disjoint = row.get("log_patch_disjoint_ratio")
+    cross_layer = bool(row.get("cross_layer_edit") or row.get("cross_arch_or_multimod"))
+
+    if has_svc:
+        bonus += 8.0
+    if wf_cnt >= 2 or multi_jobs:
+        bonus += 6.0
+    if streak >= 3:
+        bonus += 6.0
+    elif streak == 2:
+        bonus += 3.0
+    if disjoint is not None:
+        try:
+            dr = float(disjoint)
+            if dr >= 0.5:
+                bonus += 6.0
+            elif dr >= 0.34:
+                bonus += 3.0
+        except (TypeError, ValueError):
+            pass
+    if cross_layer:
+        bonus += 4.0
+
+    # Demote 1-shot, single-workflow, single-job, zero-service tasks whose failure log directly pinpoints edited files
+    if streak <= 1 and wf_cnt <= 1 and not multi_jobs and not has_svc:
+        try:
+            if disjoint is not None and float(disjoint) < 0.25:
+                bonus -= 12.0
+        except (TypeError, ValueError):
+            pass
+    return bonus
+
+
+def passes_full_log_hard_gate(item: dict) -> bool:
+    """Reject isolated high-locality single-job tasks that coding agents trivially one-shot when given full CI logs."""
+    has_svc = bool(item.get("has_service_sidecar"))
+    wf_cnt = len(item.get("workflows") or ())
+    multi_jobs = bool(item.get("multi_failed_jobs"))
+    streak = int(item.get("fail_streak", 1) or 1)
+    nt_cnt = int(item.get("non_test_files_count", 0) or 0)
+    tot_chg = int(item.get("total_changes", 0) or 0)
+    cross_layer = bool(item.get("cross_layer_edit") or item.get("cross_arch_or_multimod"))
+    disjoint = item.get("log_patch_disjoint_ratio")
+    dr = float(disjoint) if disjoint is not None else None
+
+    if has_svc:
+        return True
+    if wf_cnt >= 2 or multi_jobs:
+        return True
+    if streak >= 2 and (dr is None or dr >= 0.25 or tot_chg >= 60):
+        return True
+    if dr is not None and dr >= 0.5:
+        return True
+    if cross_layer and nt_cnt >= 3 and tot_chg >= 45:
+        return True
+    if nt_cnt >= 5 and tot_chg >= 100 and (dr is None or dr >= 0.25):
+        return True
+    return False
+
+
 def interleave_diverse_rows(rows: list[dict]) -> list[dict]:
-    """Reorder build_ready rows to interleave underrepresented categories & avoid repo clustering."""
+    """Reorder build_ready rows to prioritize genuinely hard topologies while preserving category & repo diversity."""
     if len(rows) <= 2:
         return list(rows)
     remaining = list(rows)
@@ -1012,7 +1062,7 @@ def interleave_diverse_rows(rows: list[dict]) -> list[dict]:
             rcf = str(r.get("repository", "")).casefold()
             cats = [c for c in (r.get("hard_categories") or ()) if isinstance(c, str)]
             min_cat_cnt = min((cat_counts[c] for c in cats), default=0) if cats else 0
-            eff_score = score + fast_ci_dispatch_bonus(r) - 3.5 * min_cat_cnt - 6.0 * repo_counts[rcf]
+            eff_score = score + hard_topology_dispatch_bonus(r) - 3.5 * min_cat_cnt - 6.0 * repo_counts[rcf]
             key = (
                 -eff_score,
                 repo_counts[rcf],
@@ -1077,6 +1127,7 @@ def collect(*, publish=True):
     min_priority_score = float(policy.get("minimum_priority_score", 0) or 0)
     min_ci_signal_score = float(policy.get("minimum_ci_signal_score", 0) or 0)
     max_ci_job_duration = float(policy.get("maximum_ci_job_duration_sec", 0) or 0)
+    require_hard_topology = bool(policy.get("require_hard_topology_under_full_log", False))
     max_per_repo = int(policy.get("max_accepted_per_repo", 0) or 0)
     policy_exclude_repos = EXCLUDE_REPOS | {str(r).casefold() for r in (policy.get("exclude_repos") or ())}
     repo_stars: dict[str, int] = {}
@@ -1299,12 +1350,16 @@ def collect(*, publish=True):
         item_ci_dur = float(item.get("ci_job_duration_sec") or 0.0)
         if item_ci_dur > 0:
             item["max_ci_job_duration_sec"] = round(item_ci_dur, 1)
+        item["cross_arch_or_multimod"] = cross_arch_or_multimod
         repair_id = item["repository"].casefold() + "@" + item["right"]
         if repair_id not in accepted_keys:
             if min_priority_score > 0 and total_score < min_priority_score:
                 excluded_low_score += 1
                 continue
             if min_ci_signal_score > 0 and item["ci_signal_score"] < min_ci_signal_score:
+                excluded_low_score += 1
+                continue
+            if require_hard_topology and not passes_full_log_hard_gate(item):
                 excluded_low_score += 1
                 continue
         kept_rows.append(item)
@@ -1707,8 +1762,22 @@ def decide_static_difficulty(row, packet, minimum):
             raise ValueError("candidate identity mismatch")
         patch = Path(t["patch"])
         diff = patch.read_text(errors="replace")
-        if minimum > 0 and effective_lines(substantive_patch_summary(diff)) < minimum:
+        eff_lines = effective_lines(substantive_patch_summary(diff))
+        if minimum > 0 and eff_lines < minimum:
             continue  # A short excerpt is insufficient to decide the full patch size.
+        # Do not auto-stamp static "hard" (bypassing LLM review) unless the candidate also carries genuine
+        # structural hardness and non-trivial log/patch indirection under the full-log evaluation regime.
+        has_structural_hardness = bool(
+            int(row.get("fail_streak", 1) or 1) >= 2
+            or row.get("has_service_sidecar")
+            or len(row.get("workflows") or ()) >= 2
+            or row.get("multi_failed_jobs")
+            or row.get("cross_layer_edit")
+        )
+        disjoint = row.get("log_patch_disjoint_ratio")
+        disjoint_ok = disjoint is None or float(disjoint) >= 0.34
+        if eff_lines < max(minimum, 45) or not has_structural_hardness or not disjoint_ok:
+            continue
         if SKIP.search(diff) or assess(t).get("level") == "suppression_review_required":
             continue
         for check in packet["checks"]:
@@ -1845,6 +1914,11 @@ Return simple (DO NOT mark hard) whenever ANY of the following high-signal local
    (e.g. `if x != nil` or `if node.IsRelayed`) eliminates the crash.
 3. Pure type narrowing, exhaustive enum branch additions, lint/formatting refactors (e.g. `no-nested-ternary`),
    1-line typos/i18n keys, pure test-only expectation updates, or trivial constant/version bumps.
+4. Direct-locality leaf/CLI/CRUD checks under full CI logs: because the coding agent receives the complete CI failure
+   log, return simple whenever the failure log directly names the failing subcommand, option, endpoint, or assertion
+   AND fixing that local check (even if mechanically repeated across multiple leaf command files like `root.go`) has
+   NO non-trivial cross-module side-effect trap (such as watcher/cache invalidation, multi-database SQL dialect
+   divergence, race/cancellation ordering, compiler IR width/codegen invariants, or dual build-system sync).
 CRITICAL `no_piggyback_feature` RULE: If the repair commit or newly added/modified tests bundle unrelated new
 features, new CLI/API capabilities, or gratuitous internal refactors unrelated to closing the archived
 historical_error (for example: forcing a passing `redis.incr()` call to be rewritten into a `redis.multi()`

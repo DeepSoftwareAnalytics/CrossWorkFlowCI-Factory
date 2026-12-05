@@ -693,13 +693,19 @@ def generate_gha_dockerfile(
 
 
 HEAVY_COMPILE_AUX_RE = re.compile(
-    r"(?:\bcargo\s+(?:build|test|doc|bench|nextest|clippy\s+--all-targets)\b|"
-    r"\b(?:cmake|ninja|bazel|mvn|mvnw|gradle|gradlew|meson\s+compile|xcodebuild)\b|"
-    r"\bmake\s+(?:all|build|test|check)\b|\b(?:playwright|cypress|e2e|benchmark)\b)",
+    r"(?:\bcargo\s+(?:build\s+[^\n]*--release|doc|bench|publish|package)\b|"
+    r"\b(?:xcodebuild|playwright|cypress|selenium|puppeteer|e2e|benchmark)\b|"
+    r"\bmvn\w*\s+[^\n]*(?:-DperformRelease|\bdeploy\b)|"
+    r"\bgradle\w*\s+(?:publish|assembleRelease))",
+    re.I,
+)
+OFFLINE_SAFE_SERVICE_IMAGE_RE = re.compile(
+    r"^(?:docker\.io/|library/|ghcr\.io/)?(?:postgres|postgis/postgis|mariadb|mysql|redis|valkey/valkey|valkey|"
+    r"memcached|mongo|clickhouse/clickhouse-server|clickhouse|minio/minio|minio|rabbitmq)(?:[:@]|$)",
     re.I,
 )
 RELEVANT_LIGHT_WF_RE = re.compile(
-    r"(?:lint|check|typecheck|mypy|ruff|eslint|clippy|fmt|format|style|vet|validate|ci|test|unit|schema|api)",
+    r"(?:lint|check|typecheck|mypy|ruff|eslint|clippy|fmt|format|style|vet|validate|ci|test|unit|schema|api|meson|cmake|sql|db|migrat)",
     re.I,
 )
 
@@ -748,7 +754,7 @@ def select_target_workflows_and_jobs(
     scope: dict[str, Any],
     *,
     include_siblings: bool = True,
-    max_jobs_per_workflow: int = 6,
+    max_jobs_per_workflow: int = 8,
 ) -> tuple[list[str], dict[str, list[str]], list[list[str]]]:
     """Extract primary workflow basenames, required + Plan B+ sibling Linux job IDs, and historical error fragments."""
     wf_names: list[str] = []
@@ -834,11 +840,12 @@ def select_target_workflows_and_jobs(
                         closure.add(d)
                         stack.append(d)
 
-            # Plan B+: retain at most 2 most relevant lightweight non-compile-heavy sibling Linux jobs
+            # Retain up to 5 offline-feasible sibling Linux jobs (tests, lint, typecheck, multi-DB, build)
+            # so cross-job regressions and seesaw side effects are strictly caught by the Verifier.
             if include_siblings and closure and len(closure) < max_jobs_per_workflow:
                 added_siblings = 0
                 for jid, jdef in all_jobs.items():
-                    if len(closure) >= max_jobs_per_workflow or added_siblings >= 2:
+                    if len(closure) >= max_jobs_per_workflow or added_siblings >= 5:
                         break
                     if jid in closure or not _is_job_offline_sibling_candidate(jid, jdef):
                         continue
@@ -908,8 +915,9 @@ def select_auxiliary_workflows(
     primary_wfs: list[str],
     *,
     max_aux: int = 2,
+    max_jobs_per_aux: int = 2,
 ) -> tuple[list[str], dict[str, list[str]]]:
-    """Plan B+: opportunistically select up to `max_aux` lightweight offline-feasible sibling CI workflows."""
+    """Select up to `max_aux` offline-feasible sibling CI workflows (including safe DB/cache service containers)."""
     wrong_wf_dir = dest / "wrong" / ".github" / "workflows"
     right_wf_dir = dest / "right" / ".github" / "workflows"
     if not wrong_wf_dir.is_dir() or not right_wf_dir.is_dir() or max_aux <= 0:
@@ -948,14 +956,19 @@ def select_auxiliary_workflows(
             if _is_heavy_compile_job(jid, jdef):
                 continue
             if isinstance(jdef.get("services"), dict) and jdef["services"]:
-                continue
+                svc_imgs = [
+                    str(sdef.get("image") if isinstance(sdef, dict) else sdef or "").strip()
+                    for sdef in jdef["services"].values()
+                ]
+                if not svc_imgs or any("${{" in im or not OFFLINE_SAFE_SERVICE_IMAGE_RE.search(im) for im in svc_imgs):
+                    continue
             strat = jdef.get("strategy")
             if isinstance(strat, dict) and isinstance(strat.get("matrix"), dict):
                 combos = 1
                 for mk, mv in strat["matrix"].items():
                     if mk not in ("include", "exclude") and isinstance(mv, list) and mv:
                         combos *= len(mv)
-                if combos > 2 or len(strat["matrix"].get("include") or ()) > 2:
+                if combos > 4 or len(strat["matrix"].get("include") or ()) > 4:
                     continue
             raw_eligible.add(jid)
 
@@ -976,15 +989,15 @@ def select_auxiliary_workflows(
             return closure
 
         selected_jobs: set[str] = set()
-        # Prefer standalone / shallow jobs first so the <=2 cap never drops a needed parent job
+        # Prefer standalone / shallow jobs first so the per-workflow cap never drops a needed parent job
         closures: list[tuple[int, str, set[str]]] = []
         for jid in sorted(raw_eligible):
             cl = _needs_closure(jid)
-            if cl and len(cl) <= 2:
+            if cl and len(cl) <= max_jobs_per_aux:
                 closures.append((len(cl), jid, cl))
         closures.sort(key=lambda item: (item[0], item[1]))
         for _, _, cl in closures:
-            if len(selected_jobs | cl) <= 2:
+            if len(selected_jobs | cl) <= max_jobs_per_aux:
                 selected_jobs |= cl
         if selected_jobs:
             wf_tokens = {tok for tok in re.split(r"[^a-z0-9]+", wf_f.stem.lower()) if len(tok) >= 3}
@@ -2396,9 +2409,9 @@ def build_gha_image(
                 save(receipt, out)
                 return out
 
-    # Plan B+: opportunistically attach up to 2 lightweight auxiliary workflows (minus any pruned ones)
+    # Attach up to 3 offline-feasible auxiliary workflows (up to 4 jobs each, minus any pruned ones)
     pruned_aux = set(repair_doc.get("prune_aux_workflows") or ())
-    aux_wfs, aux_jobs = select_auxiliary_workflows(dest, primary_wfs, max_aux=2)
+    aux_wfs, aux_jobs = select_auxiliary_workflows(dest, primary_wfs, max_aux=3, max_jobs_per_aux=4)
     aux_wfs = [w for w in aux_wfs if w not in pruned_aux]
     for awf in aux_wfs:
         if awf in aux_jobs:
@@ -2807,7 +2820,7 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
             "always_run_test_probe": always_run_probe,
             "test_execution_probe": probe,
             "parallel": 4,
-            "timeout_sec": 660,
+            "timeout_sec": 840,
         }
         if receipt.get("matrix_pin"):
             verify_spec["matrix_pin"] = receipt["matrix_pin"]
