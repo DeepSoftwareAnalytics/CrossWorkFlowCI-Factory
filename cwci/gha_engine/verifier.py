@@ -299,7 +299,11 @@ def verify_submission(
         "test_execution_probe": None,
     }
 
-    with tempfile.TemporaryDirectory(prefix=f"verify_{spec.task_id[:32]}_", dir=str(epaths.shared_work_root)) as td:
+    with tempfile.TemporaryDirectory(
+        prefix=f"verify_{spec.task_id[:32]}_",
+        dir=str(epaths.shared_work_root),
+        ignore_cleanup_errors=True,
+    ) as td:
         td_path = Path(td)
         if fail_repo_dir is None:
             baseline_dir = td_path / "baseline"
