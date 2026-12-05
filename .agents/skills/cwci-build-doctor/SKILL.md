@@ -24,7 +24,7 @@ Use this skill on every monitoring cycle or whenever local (`108.205`, Shard `1/
 |---|---|---|
 | Publish Repo | `/home/huangy956/CrossWorkFlowCI-Factory-publish` | `/mnt/sda/home/jiangty9/CrossWorkflowCIBench/CrossWorkFlowCI-Factory-publish` |
 | Python 3.11+ | `/home/huangy956/swebench-pro-v2-runtime/bin/python3` | `/mnt/sda/home/jiangty9/CrossWorkflowCIBench/swebench-pro-v2-runtime/bin/python3` |
-| `HARDCI_STATE_DIR` (`STORE`) | `/home/huangy956/cwci-local/state` (or check `tmux show-environment -t cwci-local`) | `/mnt/sda/home/jiangty9/CrossWorkflowCIBench/HardCI-300` |
+| `HARDCI_STATE_DIR` | `/var/tmp/huangy956-cwci-state` (`STORE = .../harbor-intake`) | `/mnt/sda/home/jiangty9/CrossWorkflowCIBench/HardCI-300` (`STORE = .../harbor-intake`) |
 | Collection Docker | Host `/var/run/docker.sock` | `unix:///mnt/sda/home/jiangty9/CrossWorkflowCIBench/dind/sock/docker.sock` (`hardci-dind`) |
 | Isolated Eval Docker | *(never run GLM eval locally)* | `unix:///mnt/sda/home/jiangty9/CrossWorkflowCIBench/eval-dind/sock/docker.sock` (`hardci-eval-dind`) |
 | Bridge-Reachable Proxy | `http://192.168.251.1:17896` (**NEVER** `127.0.0.1:18297` or `127.0.0.2:7896` inside bridge containers!) | `http://192.168.227.1:17896` |
@@ -38,7 +38,7 @@ Scan the latest 15 non-`image_ready` builds and latest 10 failed admissions with
 ```bash
 python3 - <<'PY'
 import glob, json, os, time
-store = os.environ.get("HARDCI_STATE_DIR", "/mnt/sda/home/jiangty9/CrossWorkflowCIBench/HardCI-300")
+store = os.path.join(os.environ.get("HARDCI_STATE_DIR", "/mnt/sda/home/jiangty9/CrossWorkflowCIBench/HardCI-300"), "harbor-intake")
 rows = []
 for p in glob.glob(f"{store}/builds/*/*/workflow-build/status.json"):
     try:
@@ -59,7 +59,7 @@ For `evaluations/*/admission.json`:
 ```bash
 python3 - <<'PY'
 import glob, json, os, time
-camp = os.path.join(os.environ.get("HARDCI_STATE_DIR", "/mnt/sda/home/jiangty9/CrossWorkflowCIBench/HardCI-300"), "campaign-100")
+camp = os.path.join(os.environ.get("HARDCI_STATE_DIR", "/mnt/sda/home/jiangty9/CrossWorkflowCIBench/HardCI-300"), "harbor-intake", "campaign-100")
 rows = []
 for p in glob.glob(f"{camp}/evidence/*-gha/evaluations/*/admission.json"):
     try:
