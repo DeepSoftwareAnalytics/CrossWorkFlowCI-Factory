@@ -1594,6 +1594,8 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         self.assertFalse(gha_packager._is_job_offline_sibling_candidate("container-arm64", {"runs-on": "ubuntu-latest", "steps": [{"run": "echo hi"}]}))
         self.assertFalse(gha_packager._is_job_offline_sibling_candidate("container-riscv64", {"runs-on": "ubuntu-latest", "steps": [{"run": "echo hi"}]}))
         self.assertFalse(gha_packager._is_job_offline_sibling_candidate("build-appimage", {"runs-on": "ubuntu-latest", "steps": [{"run": "echo appimage"}]}))
+        self.assertFalse(gha_packager._is_job_offline_sibling_candidate("zizmor", {"runs-on": "ubuntu-latest", "steps": [{"run": "uv run zizmor ."}]}))
+        self.assertFalse(gha_packager._is_job_offline_sibling_candidate("tests-lowest-direct", {"runs-on": "ubuntu-latest", "steps": [{"run": "pytest"}]}))
         import inspect
         self.assertIn("rustup component add rustfmt clippy", inspect.getsource(gha_packager.record_once_freeze_image))
         self.assertIn("-maxdepth 5 -name package-lock.json", inspect.getsource(gha_packager.record_once_freeze_image))

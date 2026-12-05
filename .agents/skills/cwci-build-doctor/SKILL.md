@@ -249,6 +249,9 @@ Whenever you see one of these signatures (or a close variant), fix it structural
 45. **Monorepo nested `package-lock.json` (`src/Umbraco.Web.UI.Client/package-lock.json`, depth 4) skipped by `-maxdepth 3` AND `incremental_overlay` leaves `npm_config_prefer_offline=true` / misses `NPM_CONFIG_REGISTRY`, causing `ENOTCACHED` circuit-breaker loop (`umbraco/Umbraco-CMS`)**:
     - **Fix**: Bump `find /_rec/repo -maxdepth 3` -> `-maxdepth 5` for `package-lock.json` and `pnpm-lock.yaml` in `record_script`, and explicitly override `npm_config_offline=false`, `npm_config_prefer_offline=false`, `NPM_CONFIG_PREFER_OFFLINE=false`, `NPM_CONFIG_CACHE=/opt/npm-cache`, `npm_config_cache=/opt/npm-cache`, `YARN_ENABLE_NETWORK=true`, and `NPM_CONFIG_REGISTRY` in `build_gha_incremental_overlay` (`v6.39`).
 
+46. **`zizmor` GHA security linter sibling job (`PyO3/pyo3`) and `lowest-direct` / `minimum-direct` dependency-resolution sibling jobs (`PrefectHQ/fastmcp`) poison offline builds**:
+    - **Fix**: Exclude `zizmor`, `lowest[-_ ]?direct`, and `minimum[-_ ]?direct` in `_is_job_offline_sibling_candidate` and `zizmor` in `select_auxiliary_workflows` (`cwci/gha_packager.py`, `v6.40`).
+
 ---
 
 ## 4. Safe Reset & Rebuild Procedure (After Deploying a Code Fix)
