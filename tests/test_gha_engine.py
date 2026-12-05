@@ -1302,6 +1302,7 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             self.assertIn("line2_fixed", (gdir / "a.sql").read_text(encoding="utf-8"))
 
     def test_v626_composite_action_rewritten_steps_always_carry_shell_bash(self) -> None:
+        import yaml
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td) / "repo"
             (repo / ".github" / "workflows").mkdir(parents=True)
