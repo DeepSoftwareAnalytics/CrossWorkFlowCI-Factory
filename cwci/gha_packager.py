@@ -387,6 +387,12 @@ def detect_repo_ecosystems(
                     apt_pkgs.add("lld")
                 if "mold" in cc_txt:
                     apt_pkgs.add("mold")
+        for cargo_meta in ("Cargo.lock", "Cargo.toml"):
+            if cargo_meta in fset:
+                cm_txt = _git_show_text(repo_git, sha, cargo_meta, 524288)
+                if "hwlocality" in cm_txt or "hwloc" in cm_txt:
+                    apt_pkgs.add("libhwloc-dev")
+                    break
 
     return {
         "tools": tools,
@@ -769,7 +775,12 @@ def _is_job_offline_sibling_candidate(jid: str, jdef: Any) -> bool:
     ) and not re.search(r"['\"](?:push|pull_request|pull_request_target)['\"]", job_if):
         return False
     mini_wf = yaml.safe_dump({"on": "push", "jobs": {jid: jdef}}, sort_keys=False)
-    if re.search(r"\b(?:docker\s+buildx?\b|docker[\s-]+compose\b|docker/build-push-action\b)|build[-_]docker", mini_wf, re.I):
+    if re.search(
+        r"\b(?:docker\s+(?:buildx?|run|push|compose)\b|docker-compose\b|docker/build-push-action\b)"
+        r"|build[-_ ]?(?:docker|test[-_ ]?image)|docker[-_ ]?(?:image|smoke)",
+        mini_wf,
+        re.I,
+    ):
         return False
     if check_workflow_offline_infeasible(mini_wf):
         return False
@@ -1636,6 +1647,22 @@ def _reap_record_service_resources(run_id: str, rec_container: str = "") -> None
         pass
 
 
+def _java_proxy_tool_options(proxy_url: str) -> str:
+    """Translate HTTP proxy URL into JVM `JAVA_TOOL_OPTIONS` proxy flags (Java ignores `http_proxy` env)."""
+    from urllib.parse import urlparse
+
+    if not proxy_url:
+        return ""
+    p = urlparse(proxy_url)
+    if not p.hostname or not p.port:
+        return ""
+    return (
+        f"-Dhttp.proxyHost={p.hostname} -Dhttp.proxyPort={p.port} "
+        f"-Dhttps.proxyHost={p.hostname} -Dhttps.proxyPort={p.port} "
+        f"-Dhttp.nonProxyHosts=localhost|127.0.0.1"
+    )
+
+
 def record_once_freeze_image(
     row: dict[str, Any],
     dest: Path,
@@ -1735,6 +1762,9 @@ def record_once_freeze_image(
         if proxy_url:
             overrides["http_proxy"] = proxy_url
             overrides["https_proxy"] = proxy_url
+            java_opts = _java_proxy_tool_options(proxy_url)
+            if java_opts:
+                overrides["JAVA_TOOL_OPTIONS"] = java_opts
         for wf_f in sorted(norm_wf.glob("*.y*ml")):
             wf_doc = yaml.safe_load(wf_f.read_text(encoding="utf-8", errors="replace"))
             if isinstance(wf_doc, dict):
@@ -1809,6 +1839,9 @@ def record_once_freeze_image(
                 "-e", f"HTTP_PROXY={proxy_url}",
                 "-e", f"HTTPS_PROXY={proxy_url}",
             ])
+            java_opts = _java_proxy_tool_options(proxy_url)
+            if java_opts:
+                docker_cmd.extend(["-e", f"JAVA_TOOL_OPTIONS={java_opts}"])
         if ms.get("pypi_index"):
             docker_cmd.extend(["-e", f"PIP_INDEX_URL={ms['pypi_index']}", "-e", f"UV_DEFAULT_INDEX={ms['pypi_index']}"])
         if ms.get("npm_registry"):
@@ -1844,6 +1877,30 @@ fi
 if command -v python3 >/dev/null 2>&1 && find /_rec/repo -maxdepth 3 \\( -name pyproject.toml -o -name requirements.txt -o -name setup.py \\) 2>/dev/null | grep -q .; then
   mkdir -p /opt/wheels /opt/pip-cache
   timeout 180 python3 -m pip download -d /opt/wheels setuptools wheel hatchling flit-core poetry-core 2>/dev/null || true
+  python3 - <<'PY_WHEELS' 2>/dev/null || true
+import glob, os, re, subprocess
+reqs = set()
+for p in glob.glob('/_rec/repo/pyproject.toml') + glob.glob('/_rec/repo/*/pyproject.toml') + glob.glob('/_rec/repo/*/*/pyproject.toml'):
+    try:
+        txt = open(p, encoding='utf-8', errors='replace').read()
+        try:
+            import tomllib
+            doc = tomllib.loads(txt)
+            for r in ((doc.get('build-system') or {{}}).get('requires') or ()):
+                if isinstance(r, str) and r.strip():
+                    reqs.add(r.strip())
+        except Exception:
+            m = re.search(r'\\[build-system\\][\\s\\S]*?requires\\s*=\\s*\\[([^\\]]+)\\]', txt)
+            if m:
+                for tok in re.findall(r'[\'"]([^\'"]+)[\'"]', m.group(1)):
+                    reqs.add(tok.strip())
+    except Exception:
+        pass
+if reqs:
+    subprocess.run(['python3', '-m', 'pip', 'download', '-d', '/opt/wheels', *sorted(reqs)], timeout=180)
+for rf in (glob.glob('/_rec/repo/requirements*.txt') + glob.glob('/_rec/repo/*/requirements*.txt'))[:6]:
+    subprocess.run(['python3', '-m', 'pip', 'download', '-d', '/opt/wheels', '-r', rf], timeout=180)
+PY_WHEELS
 fi
 if find /_rec/repo -maxdepth 3 -name gradlew 2>/dev/null | grep -q .; then
   for gfile in $(find /_rec/repo -maxdepth 3 -name gradlew 2>/dev/null); do
@@ -2083,6 +2140,7 @@ echo "[cwci-record-once] Zero-leak assertions PASSED (orphan baseline commit=1, 
             "--change", "ENV https_proxy=",
             "--change", "ENV HTTP_PROXY=",
             "--change", "ENV HTTPS_PROXY=",
+            "--change", "ENV JAVA_TOOL_OPTIONS=",
         ]
         for ek, ev in sorted((extra_env or {}).items()):
             if SAFE_ENV_KEY_RE.match(ek) and ek not in FORBIDDEN_ENV_KEYS and "\n" not in str(ev):
@@ -2177,20 +2235,7 @@ def build_gha_incremental_overlay(
     shutil.copy2(fault_tar, stage_dir / "fault.tar")
 
     ms = mirror_settings()
-    proxy_url = os.environ.get("CWCI_GHA_RECORD_PROXY") or os.environ.get("https_proxy") or os.environ.get("http_proxy") or ""
-    if "127.0.0.1" in proxy_url or "localhost" in proxy_url:
-        for djson in (
-            Path("/mnt/sda/home/jiangty9/CrossWorkflowCIBench/dind/etc/daemon.json"),
-            Path("/etc/docker/daemon.json"),
-        ):
-            if djson.is_file():
-                try:
-                    dp = (json.loads(djson.read_text(encoding="utf-8")).get("proxies") or {}).get("https-proxy")
-                    if dp:
-                        proxy_url = str(dp)
-                        break
-                except Exception:
-                    pass
+    proxy_url = _resolve_container_reachable_proxy()
     no_proxy = os.environ.get("no_proxy") or "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,goproxy.cn,mirrors.aliyun.com,registry.npmmirror.com"
     pass_prefix = str(row["right"])[:12]
 
@@ -2220,6 +2265,9 @@ def build_gha_incremental_overlay(
                 "-e", f"HTTP_PROXY={proxy_url}",
                 "-e", f"HTTPS_PROXY={proxy_url}",
             ])
+            java_opts = _java_proxy_tool_options(proxy_url)
+            if java_opts:
+                docker_cmd.extend(["-e", f"JAVA_TOOL_OPTIONS={java_opts}"])
         if ms.get("pypi_index"):
             docker_cmd.extend(["-e", f"PIP_INDEX_URL={ms['pypi_index']}", "-e", f"UV_DEFAULT_INDEX={ms['pypi_index']}"])
         if ms.get("npm_registry"):
@@ -2314,6 +2362,7 @@ echo "[cwci-inc-repair] Thin overlay + zero-leak assertions PASSED."
             "--change", "ENV https_proxy=",
             "--change", "ENV HTTP_PROXY=",
             "--change", "ENV HTTPS_PROXY=",
+            "--change", "ENV JAVA_TOOL_OPTIONS=",
         ]
         for ek, ev in sorted((repair_spec.get("extra_env") or {}).items()):
             if SAFE_ENV_KEY_RE.match(ek) and ek not in FORBIDDEN_ENV_KEYS and "\n" not in str(ev):

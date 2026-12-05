@@ -1228,6 +1228,26 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             self.assertIn("pkg-config", df)
             self.assertIn("ln -sfn /go /root/go", df)
 
+    def test_v623_java_proxy_opts_mock_dns_and_docker_sibling_filter(self) -> None:
+        from cwci import packager as _packager
+
+        jopts = gha_packager._java_proxy_tool_options("http://192.168.227.1:17896")
+        self.assertIn("-Dhttps.proxyHost=192.168.227.1", jopts)
+        self.assertIn("-Dhttps.proxyPort=17896", jopts)
+        self.assertEqual(gha_packager._java_proxy_tool_options(""), "")
+
+        # Mock single-label unit-test host must NOT trigger nop_offline_env_error, real FQDN MUST
+        self.assertIsNone(_packager.OFFLINE_ENV_ERROR_RE.search('dial tcp: lookup c2 on 127.0.0.11:53: no such host'))
+        self.assertIsNotNone(_packager.OFFLINE_ENV_ERROR_RE.search('dial tcp: lookup proxy.golang.org on 127.0.0.11:53: no such host'))
+
+        # Docker-in-job sibling should be skipped; normal services: DB job must be kept
+        self.assertFalse(gha_packager._is_job_offline_sibling_candidate(
+            "docker-smoke", {"name": "docker image smoke", "runs-on": "ubuntu-latest", "steps": [{"run": "docker run test"}]}
+        ))
+        self.assertTrue(gha_packager._is_job_offline_sibling_candidate(
+            "backend", {"name": "Backend", "runs-on": "ubuntu-latest", "services": {"postgres": {"image": "postgres:16"}}, "steps": [{"run": "go test ./..."}]}
+        ))
+
 
 if __name__ == "__main__":
     unittest.main()

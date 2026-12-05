@@ -133,6 +133,21 @@ Whenever you see one of these signatures (or a close variant), fix it structural
     - **Cause**: Base `ubuntu:24.04` image lacked `build-essential` (`gcc`/`g++`/`libc6-dev`) and `pkg-config`, causing Go to fall back to `CGO_ENABLED=0` and break `go-sqlite3`/`-race`. Meanwhile `GOPATH=/go` put `go install` binaries in `/go/bin` while GitHub workflows hardcoded `~/go/bin/<tool>` (`/root/go/bin`).
     - **Fix**: Include `build-essential` + `pkg-config` in `core_pkgs` and add `RUN ln -sfn /go /root/go` in `generate_gha_dockerfile` (`v6.22`).
 
+14. **Unit-test mock DNS (`lookup c2 on 127.0.0.11:53: no such host`) false-triggers `nop_offline_env_error` (`skyhook-io/radar`)**:
+    - **Cause**: `OFFLINE_ENV_ERROR_RE` matched bare `no such host`, misclassifying unit tests intentionally probing unreachable single-label mock hostnames (`c2`).
+    - **Fix**: Require an FQDN with a dot (`lookup <host>.<tld>...: no such host`) in `cwci/packager.py` (`v6.23`).
+
+15. **Java/Gradle ignores `http_proxy`/`https_proxy` during `record_once` (`openrocket/openrocket`)**:
+    - **Cause**: JVM `HttpsURLConnection` ignores shell `http_proxy`/`https_proxy`, so `./gradlew --version` failed to download the wrapper distribution into `/root/.gradle/wrapper/dists`.
+    - **Fix**: Inject `JAVA_TOOL_OPTIONS=-Dhttp.proxyHost=... -Dhttps.proxyHost=...` during `record_once` and clear `ENV JAVA_TOOL_OPTIONS=` in `docker commit` (`v6.23`).
+
+16. **Python PEP 517 build-isolation fails offline (`No matching distribution found for setuptools==83.0.0`, `loopx-project/loopx`)**:
+    - **Cause**: Modern `pip` caches downloads under `/opt/pip-cache/http-v2/<sha256>` (no `.whl` suffix), leaving `/opt/wheels` without exact `[build-system].requires` wheels.
+    - **Fix**: Parse `[build-system].requires` from `pyproject.toml` (`maxdepth 3`) and `requirements*.txt` and run `python3 -m pip download -d /opt/wheels ...` in `record_script` (`v6.23`).
+
+17. **Optional sibling jobs running `docker run` / `docker image smoke` break air-gapped Verifier (`ossrs/srs`, `akitaonrails/ai-memory`) & Rust `hwlocality-sys` HTTP fetch (`pola-rs/polars`)**:
+    - **Fix**: Filter `docker build/run/push/image/smoke` optional siblings in `_is_job_offline_sibling_candidate` (preserving `services:` jobs) and auto-add `libhwloc-dev` when `hwlocality`/`hwloc` appears in `Cargo.lock`/`Cargo.toml` (`v6.23`).
+
 ---
 
 ## 4. Safe Reset & Rebuild Procedure (After Deploying a Code Fix)
