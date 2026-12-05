@@ -416,6 +416,7 @@ def protected_hardci_env_tags(state_dir: Path) -> set[str]:
     campaign = state_dir / "harbor-intake" / CAMPAIGN_NAME
     tasks_dir = campaign / "tasks"
     keep: set[str] = set()
+    completed_tags: set[str] = set()
     now = time.time()
     if tasks_dir.is_dir():
         for lock_file in tasks_dir.glob("*/environment.lock.json"):
@@ -439,13 +440,21 @@ def protected_hardci_env_tags(state_dir: Path) -> set[str]:
                 for a in adm_files
             ):
                 keep.add(tag)
-    # Also keep any recently built (< 30m) image_ready tag not yet published to tasks/
+            else:
+                completed_tags.add(tag)
+    # Also keep any recently built (< 30m) image_ready tag not yet published/evaluated
     builds_dir = state_dir / "harbor-intake" / "builds"
     if builds_dir.is_dir():
         for st_file in builds_dir.glob("*/*/workflow-build/status.json"):
             st = _read_json(st_file, {})
-            if st.get("state") == "image_ready" and st.get("tag") and (now - float(st.get("finished") or st.get("updated") or 0)) < 1800:
-                keep.add(st["tag"])
+            tag = st.get("tag")
+            if (
+                st.get("state") == "image_ready"
+                and tag
+                and tag not in completed_tags
+                and (now - float(st.get("finished") or st.get("updated") or 0)) < 1800
+            ):
+                keep.add(tag)
     return keep
 
 
@@ -504,6 +513,8 @@ def prune_dind_images_and_cache(
         subprocess.run(["docker", "image", "prune", "-f"], capture_output=True)
     elif candidates and dry_run:
         removed_imgs = len(candidates)
+    if not dry_run:
+        subprocess.run(["docker", "volume", "prune", "-f"], capture_output=True)
 
     used_before = dind_root_used_percent()
     builder_pruned = False
