@@ -556,7 +556,7 @@ def generate_gha_dockerfile(
         except Exception:
             pass
 
-    if eco.get("has_golangci"):
+    if eco.get("has_golangci") or "go" in tools:
         gl_ref = "golangci/golangci-lint:v2.15.0"
         try:
             pins[gl_ref] = base_fn(gl_ref, log)
@@ -628,7 +628,7 @@ def generate_gha_dockerfile(
         "RUN ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && "
         "ln -sf /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx && "
         "ln -sf /usr/local/lib/node_modules/corepack/dist/corepack.js /usr/local/bin/corepack 2>/dev/null || true",
-        "RUN ln -sfn /go /root/go",
+        "RUN ln -sfn /go /root/go && ([ -x /usr/local/bin/golangci-lint ] && ln -sf /usr/local/bin/golangci-lint /go/bin/golangci-lint || true)",
         "RUN git config --system --add safe.directory '*'",
     ]
 
@@ -2701,7 +2701,7 @@ def build_gha_image(
         save(receipt, out)
         return out
 
-    max_ci_dur = float(os.environ.get("CWCI_MAX_CI_JOB_DURATION_SEC", "900") or 0)
+    max_ci_dur = float(os.environ.get("CWCI_MAX_CI_JOB_DURATION_SEC", "1800") or 0)
     if max_ci_dur > 0:
         cand_dur = max((core.max_target_ci_job_duration_sec(c) for c in (candidates or ())), default=0.0)
         if cand_dur > max_ci_dur:

@@ -1248,6 +1248,30 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             "backend", {"name": "Backend", "runs-on": "ubuntu-latest", "services": {"postgres": {"image": "postgres:16"}}, "steps": [{"run": "go test ./..."}]}
         ))
 
+    def test_v624_system_seed_repos_pass_hard_gate_and_golangci_gopath_symlink(self) -> None:
+        from cwci.auditor import hard_topology_dispatch_bonus, passes_full_log_hard_gate
+
+        rollup_like = {
+            "repository": "rollup/rollup",
+            "workflows": {".github/workflows/ci.yml": "p"},
+            "non_test_files_count": 1,
+            "total_changes": 21,
+            "fail_streak": 2,
+            "hard_categories": ["compiler_abi_codegen", "monorepo_multi_module"],
+        }
+        self.assertTrue(passes_full_log_hard_gate(rollup_like))
+        self.assertGreaterEqual(hard_topology_dispatch_bonus(rollup_like), 11.0)
+        with tempfile.TemporaryDirectory() as td:
+            ctx = Path(td)
+            eco = {"primary": "go", "tools": {"go": "1.24"}, "order": ["go"], "apt_packages": []}
+            logf = (ctx / "build.log").open("w")
+            try:
+                gha_packager.generate_gha_dockerfile(ctx, eco, lambda ref, log: ref, logf)
+            finally:
+                logf.close()
+            df = (ctx / "Dockerfile").read_text(encoding="utf-8")
+            self.assertIn("golangci-lint /go/bin/golangci-lint", df)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -148,6 +148,13 @@ Whenever you see one of these signatures (or a close variant), fix it structural
 17. **Optional sibling jobs running `docker run` / `docker image smoke` break air-gapped Verifier (`ossrs/srs`, `akitaonrails/ai-memory`) & Rust `hwlocality-sys` HTTP fetch (`pola-rs/polars`)**:
     - **Fix**: Filter `docker build/run/push/image/smoke` optional siblings in `_is_job_offline_sibling_candidate` (preserving `services:` jobs) and auto-add `libhwloc-dev` when `hwlocality`/`hwloc` appears in `Cargo.lock`/`Cargo.toml` (`v6.23`).
 
+18. **Go `Makefile` checks `$(GOPATH)/bin/golangci-lint` (`/go/bin/golangci-lint`) and tries to `curl` offline (`goadesign/goa`)**:
+    - **Fix**: Copy `golangci-lint` for all Go images and symlink `/go/bin/golangci-lint -> /usr/local/bin/golangci-lint` (`v6.24`).
+
+19. **Flagship `SYSTEM_SEED_REPOS` (`go-gorm/gorm`, `rollup/rollup`, `qdrant/qdrant`, `valkey-io/valkey`, `pola-rs/polars`) dropped by generic line/duration floors**:
+    - **Cause**: High-difficulty bugs in flagship DB/compiler/bundler repos often change 4–21 production lines (e.g. `rollup-config-reload`, `gorm` migrator) or run 1200–1700s on GitHub's 2-core cold runner (but only 3–6m on our 8-core Warm-Snapshot runner).
+    - **Fix**: Raise `CWCI_MAX_CI_JOB_DURATION_SEC` / `maximum_ci_job_duration_sec` to `1800s`, allow curated `SYSTEM_SEED_REPOS` down to 1 non-test file / 4 lines when carrying structural hardness, and boost their dispatch bonus by `+8.0` (`v6.24`).
+
 ---
 
 ## 4. Safe Reset & Rebuild Procedure (After Deploying a Code Fix)

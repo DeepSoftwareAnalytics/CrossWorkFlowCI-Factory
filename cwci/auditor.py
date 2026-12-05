@@ -1008,6 +1008,8 @@ def hard_topology_dispatch_bonus(row: dict) -> float:
             pass
     if cross_layer:
         bonus += 4.0
+    if str(row.get("repository", "")).casefold() in SYSTEM_SEED_REPOS:
+        bonus += 8.0
 
     # Demote 1-shot, single-workflow, single-job, zero-service tasks whose failure log directly pinpoints edited files
     if streak <= 1 and wf_cnt <= 1 and not multi_jobs and not has_svc:
@@ -1035,6 +1037,13 @@ def passes_full_log_hard_gate(item: dict) -> bool:
         return True
     if wf_cnt >= 2 or multi_jobs:
         return True
+    if str(item.get("repository", "")).casefold() in SYSTEM_SEED_REPOS:
+        cats = set(item.get("hard_categories") or ())
+        if streak >= 2 or cross_layer or bool(cats & {
+            "multi_service_topology", "compiler_abi_codegen", "protocol_concurrency_state",
+            "cascading_repair_streak", "monorepo_multi_module",
+        }):
+            return True
     if streak >= 2 and (dr is None or dr >= 0.25 or tot_chg >= 60):
         return True
     if dr is not None and dr >= 0.5:
@@ -1187,11 +1196,14 @@ def collect(*, publish=True):
         )
         nt_files = non_test_changed_files(task)
         nt_lines = sum(int(v) for p, v in changed_map.items() if p in nt_files) if changed_map else None
+        is_seed_repo = repo_cf in SYSTEM_SEED_REPOS
         single_file_core_ok = bool(
             len(nt_files) == 1
             and nt_lines is not None
-            and nt_lines >= 60
-            and (repo_cf in SYSTEM_SEED_REPOS or any(CORE_ENGINE_PATH_RE.search(p) for p in nt_files))
+            and (
+                (is_seed_repo and nt_lines >= 4)
+                or (nt_lines >= 60 and any(CORE_ENGINE_PATH_RE.search(p) for p in nt_files))
+            )
         )
         if repair_id not in accepted_keys:
             if repo_cf in policy_exclude_repos:
@@ -1224,8 +1236,9 @@ def collect(*, publish=True):
                 if len(nt_files) < min_non_test_files and not single_file_core_ok:
                     excluded_few_files += 1
                     continue
-            if min_non_test_lines > 0 and changed_map and nt_lines is not None:
-                if nt_lines < min_non_test_lines:
+            eff_min_nt_lines = min(min_non_test_lines, 4) if is_seed_repo else min_non_test_lines
+            if eff_min_nt_lines > 0 and changed_map and nt_lines is not None:
+                if nt_lines < eff_min_nt_lines:
                     excluded[key] = nt_lines
                     continue
         ceiling = task.get("developer_effective_line_ceiling")
@@ -1237,7 +1250,8 @@ def collect(*, publish=True):
                 ceiling = substantive_line_ceiling(task["changed"], files)
         if ceiling is None and changed_map:
             ceiling = sum(int(v) for p, v in changed_map.items() if not GENERATED.search(p))
-        if min_eff_lines > 0 and repair_id not in accepted_keys and ceiling is not None and ceiling < min_eff_lines:
+        eff_min_lines = min(min_eff_lines, 8) if is_seed_repo else min_eff_lines
+        if eff_min_lines > 0 and repair_id not in accepted_keys and ceiling is not None and ceiling < eff_min_lines:
             excluded[key] = ceiling
             continue
         cand_ci_dur = core.max_target_ci_job_duration_sec(task)
