@@ -1676,14 +1676,23 @@ def run_image_queue(follow, *, workers_override=None, boost=False):
                 inputs += [source, dest / "workflow-scope.json", package / "model-conversion.json", package / "gha-model-repair.json"]
                 stamp = (policy,tuple((str(p),p.stat().st_mtime_ns) for p in sorted(inputs) if p.is_file()))
                 compiler_upgraded = status.get("state") in ("build_failed", "unsupported", "filtered_out") and status.get("compiler") != IMAGE_COMPILER_VERSION
+                max_attempts = 2 if (status.get("engine_v6") or os.environ.get("HARDCI_ENGINE") == "gha") else 3
                 retry_due = (
                     compiler_upgraded
                     or (
                         status.get("state") == "build_failed"
-                        and status.get("attempt", 0) < 3
+                        and status.get("attempt", 0) < max_attempts
                         and time.time() >= status.get("retry_after", 0)
                     )
                 )
+                if (
+                    status.get("state") == "build_failed"
+                    and status.get("attempt", 0) >= max_attempts
+                    and not compiler_upgraded
+                    and not (package / "gha-model-repair.json").is_file()
+                ):
+                    seen[key] = stamp
+                    continue
                 if seen.get(key)==stamp and not retry_due:
                     continue
                 pending_rows.append((row, key, stamp, _estimate_jobs(dest, package, row), status.get("state") == "unsupported"))
