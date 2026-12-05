@@ -1596,6 +1596,10 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         self.assertFalse(gha_packager._is_job_offline_sibling_candidate("build-appimage", {"runs-on": "ubuntu-latest", "steps": [{"run": "echo appimage"}]}))
         import inspect
         self.assertIn("rustup component add rustfmt clippy", inspect.getsource(gha_packager.record_once_freeze_image))
+        self.assertIn("-maxdepth 5 -name package-lock.json", inspect.getsource(gha_packager.record_once_freeze_image))
+        inc_src = inspect.getsource(gha_packager.build_gha_incremental_overlay)
+        self.assertIn("npm_config_prefer_offline=false", inc_src)
+        self.assertIn("NPM_CONFIG_REGISTRY=", inc_src)
 
 
 if __name__ == "__main__":

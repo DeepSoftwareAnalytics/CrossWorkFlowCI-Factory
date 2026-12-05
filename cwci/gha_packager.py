@@ -1914,15 +1914,15 @@ git -C /_rec/repo symbolic-ref HEAD refs/heads/main
 git -C /_rec/repo -c core.hooksPath=/dev/null add -f -A
 git -C /_rec/repo -c core.hooksPath=/dev/null -c commit.gpgSign=false -c gc.auto=0 -c user.name=rec -c user.email=rec@local commit -qm rec --allow-empty
 
-if find /_rec/repo -maxdepth 3 -name pnpm-lock.yaml 2>/dev/null | grep -q .; then
+if find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
   npm install -g --force pnpm@{pnpm_ver} || true
-  for pdir in $(find /_rec/repo -maxdepth 3 -name pnpm-lock.yaml -exec dirname {{}} \\; 2>/dev/null); do
+  for pdir in $(find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null); do
     (cd "$pdir" && timeout 240 pnpm fetch --frozen-lockfile || timeout 240 pnpm fetch || true)
     (cd "$pdir" && timeout 240 pnpm install --frozen-lockfile --ignore-scripts || timeout 240 pnpm install --ignore-scripts || true)
   done
 fi
-if find /_rec/repo -maxdepth 3 -name package-lock.json -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
-  for ndir in $(find /_rec/repo -maxdepth 3 -name package-lock.json -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null); do
+if find /_rec/repo -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
+  for ndir in $(find /_rec/repo -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null); do
     (cd "$ndir" && timeout 240 npm ci --ignore-scripts --cache /opt/npm-cache --prefer-online || true)
   done
 fi
@@ -2356,6 +2356,12 @@ def build_gha_incremental_overlay(
             "-e", "PIP_NO_INDEX=0",
             "-e", "UV_OFFLINE=0",
             "-e", "NPM_CONFIG_OFFLINE=false",
+            "-e", "npm_config_offline=false",
+            "-e", "NPM_CONFIG_PREFER_OFFLINE=false",
+            "-e", "npm_config_prefer_offline=false",
+            "-e", "NPM_CONFIG_CACHE=/opt/npm-cache",
+            "-e", "npm_config_cache=/opt/npm-cache",
+            "-e", "YARN_ENABLE_NETWORK=true",
             "-e", "CARGO_NET_OFFLINE=false",
             "-e", f"GOPROXY={ms.get('goproxy') or 'https://goproxy.cn,direct'}",
             "-e", f"NO_PROXY={no_proxy}",
@@ -2375,7 +2381,7 @@ def build_gha_incremental_overlay(
         if ms.get("pypi_index"):
             docker_cmd.extend(["-e", f"PIP_INDEX_URL={ms['pypi_index']}", "-e", f"UV_DEFAULT_INDEX={ms['pypi_index']}"])
         if ms.get("npm_registry"):
-            docker_cmd.extend(["-e", f"npm_config_registry={ms['npm_registry']}"])
+            docker_cmd.extend(["-e", f"npm_config_registry={ms['npm_registry']}", "-e", f"NPM_CONFIG_REGISTRY={ms['npm_registry']}"])
         docker_cmd.extend([prev_tag, "sleep", str(max(1800, timeout_sec + 600))])
         subprocess.run(docker_cmd, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=60)
 
