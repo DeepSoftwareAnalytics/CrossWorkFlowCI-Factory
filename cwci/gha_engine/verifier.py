@@ -39,6 +39,12 @@ TEST_PATH_RE = re.compile(
     r"(?:_test\.go|_test\.py|test_[^/]+\.py|\.(?:test|spec)\.[A-Za-z0-9]+|Test\.java|Test\.php|_test\.rs)$",
     re.I,
 )
+BUILD_OR_CONFIG_FILE_RE = re.compile(
+    r"(?:^|/)(?:Makefile|GNUmakefile|CMakeLists\.txt|meson\.build|build\.gradle(?:\.kts)?|pom\.xml|"
+    r"Cargo\.toml|pyproject\.toml|setup\.py|setup\.cfg|tox\.ini|pytest\.ini|package\.json|"
+    r"vitest\.config\.[a-z0-9]+|jest\.config\.[a-z0-9]+|tsconfig[^/]*\.json|\.cargo/config(?:\.toml)?)$",
+    re.I,
+)
 TEST_SUPPRESS_PATTERNS = (
     "t.Skip(",
     "t.SkipNow(",
@@ -406,8 +412,16 @@ def verify_submission(
                 )
                 return verdict
 
-        # 4. Runtime Test Execution Probe (catches stealthy test-skip / `--no-run` cheats)
-        run_probe = bool(spec.test_execution_probe) and (spec.always_run_test_probe or touched_workflows)
+        # 4. Runtime Test Execution Probe (catches stealthy test-skip / `--no-run` / build-config cheats)
+        touched_build_or_cfg = any(BUILD_OR_CONFIG_FILE_RE.search(f) for f in changed_files)
+        missing_protected_tests = not bool(spec.protected_test_files)
+        run_probe = bool(spec.test_execution_probe) and (
+            spec.always_run_test_probe
+            or spec.allow_workflow_edits
+            or touched_workflows
+            or touched_build_or_cfg
+            or missing_protected_tests
+        )
         if run_probe and spec.test_execution_probe:
             probe_work = td_path / "test_probe"
             shutil.copytree(agent_work, probe_work, symlinks=True)

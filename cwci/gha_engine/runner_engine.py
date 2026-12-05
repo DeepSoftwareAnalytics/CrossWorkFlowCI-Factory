@@ -381,6 +381,7 @@ def run_workflows_airgapped(
                 "--log-output-dir", str(log_dir),
                 "--runner-directory", str(runner_dir),
                 "--parallel", str(parallel),
+                "-s", "GITHUB_TOKEN=ghs_offline_dummy_cwci",
                 "--var", "system.runner.server.allow_dind=true",
             ]
             local_maps = (

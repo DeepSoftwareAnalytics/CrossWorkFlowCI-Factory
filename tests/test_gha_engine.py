@@ -484,6 +484,238 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             txt_offline = (out_offline / "ci.yml").read_text(encoding="utf-8")
             self.assertIn("using pre-baked apt packages for awalsh128/cache-apt-pkgs-action@v1", txt_offline)
 
+    def test_v6_offline_infeasible_prefilter_rejects_gpu_ebpf_paid_secrets_and_cef(self):
+        from cwci.gha_engine.normalizer import check_workflow_offline_infeasible
+
+        self.assertIsNotNone(
+            check_workflow_offline_infeasible("on: push\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: nvidia-smi\n")
+        )
+        self.assertIsNotNone(
+            check_workflow_offline_infeasible("on: push\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: bpftool btf dump file /sys/kernel/btf/vmlinux\n")
+        )
+        self.assertIsNotNone(
+            check_workflow_offline_infeasible("on: push\njobs:\n  t:\n    runs-on: ubuntu-latest\n    env:\n      KEY: ${{ secrets.OPENAI_API_KEY }}\n    steps:\n      - run: pytest\n")
+        )
+        self.assertIsNotNone(
+            check_workflow_offline_infeasible("on: push\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - name: Bundle CEF\n        run: ./bundle.sh\n")
+        )
+        self.assertIsNone(
+            check_workflow_offline_infeasible("on: push\njobs:\n  t:\n    runs-on: ubuntu-latest\n    env:\n      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}\n    steps:\n      - run: cargo test --workspace\n")
+        )
+
+    def test_v6_r1_r4_cargo_retry_mvn_gradle_and_pr_event_guard(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            (repo / ".github" / "workflows").mkdir(parents=True)
+            (repo / ".github" / "workflows" / "ci.yml").write_text(
+                "name: CI\non: [pull_request]\njobs:\n  check:\n"
+                "    if: github.event_name == 'pull_request'\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - uses: actions-rs/cargo@v1\n"
+                "        with:\n"
+                "          command: test\n"
+                "          args: --all-targets\n"
+                "      - uses: nick-fields/retry@v3\n"
+                "        with:\n"
+                "          command: ./mvnw verify\n"
+                "      - run: ./gradlew check && pip install tox\n",
+                encoding="utf-8",
+            )
+            out = Path(td) / "out"
+            normalize_repo_workflows(repo, out, runner_label="ci-runner", use_prebaked_toolchains=True)
+            import yaml as _yaml
+            doc = _yaml.safe_load((out / "ci.yml").read_text(encoding="utf-8"))
+            job = doc["jobs"]["check"]
+            self.assertIn("github.event_name == 'push'", job["if"])
+            self.assertEqual(job["steps"][0]["run"], "cargo test --all-targets")
+            self.assertIn("./mvnw -o verify", job["steps"][1]["run"])
+            self.assertIn("./gradlew --offline check", job["steps"][2]["run"])
+            # R4 boundary: pip install tox is NOT skipped; offline PIP_NO_INDEX + PIP_FIND_LINKS handle it
+            self.assertIn("pip install tox", job["steps"][2]["run"])
+
+    def test_v6_extract_auto_matrix_pin_and_plan_b_plus_aux_workflows(self):
+        from cwci.gha_packager import extract_auto_matrix_pin, select_auxiliary_workflows
+
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td)
+            for side in ("wrong", "right"):
+                wf_dir = dest / side / ".github" / "workflows"
+                wf_dir.mkdir(parents=True)
+                (wf_dir / "test.yml").write_text(
+                    "name: Test\non: [push, pull_request]\njobs:\n  unit:\n"
+                    "    runs-on: ${{ matrix.os }}\n"
+                    "    strategy:\n"
+                    "      matrix:\n"
+                    "        os: [ubuntu-latest, macos-latest, windows-latest]\n"
+                    "        python-version: ['3.10', '3.11', '3.12', '3.15']\n"
+                    "    steps:\n      - run: pytest\n",
+                    encoding="utf-8",
+                )
+                (wf_dir / "lint.yml").write_text(
+                    "name: Lint\non: [push]\njobs:\n  ruff:\n    runs-on: ubuntu-latest\n    steps:\n      - run: ruff check .\n",
+                    encoding="utf-8",
+                )
+                (wf_dir / "codeql.yml").write_text(
+                    "name: CodeQL\non: [push]\njobs:\n  analyze:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo scan\n",
+                    encoding="utf-8",
+                )
+
+            cands = [{"target_job": {"name": "unit (ubuntu-latest, 3.11)"}}]
+            pins = extract_auto_matrix_pin(dest, ["test.yml"], {"test.yml": ["unit"]}, cands)
+            self.assertEqual(pins.get("os"), ["ubuntu-latest"])
+            self.assertEqual(pins.get("python-version"), ["3.11"])
+
+            aux_wfs, aux_jobs = select_auxiliary_workflows(dest, ["test.yml"], max_aux=2)
+            self.assertEqual(aux_wfs, ["lint.yml"])
+            self.assertEqual(aux_jobs, {"lint.yml": ["ruff"]})
+
+    def test_v6_ubuntu_2404_dockerfile_and_validate_repair_spec(self):
+        import io
+        from cwci.gha_packager import generate_gha_dockerfile, validate_gha_repair_spec
+
+        with tempfile.TemporaryDirectory() as td:
+            ctx = Path(td)
+            eco = {
+                "primary": "python",
+                "tools": {"python": "3.12", "go": "1.23"},
+                "apt_packages": ["libssl-dev"],
+                "pnpm": False,
+                "yarn": False,
+                "uv": True,
+                "poetry": False,
+            }
+            log = io.StringIO()
+            generate_gha_dockerfile(ctx, eco, lambda img, lg: img, log)
+            df = (ctx / "Dockerfile").read_text(encoding="utf-8")
+            self.assertIn("FROM ubuntu:24.04 AS toolchains", df)
+            self.assertIn("safe.directory '*'", df)
+            self.assertIn("GIT_DISCOVERY_ACROSS_FILESYSTEM=1", df)
+            self.assertIn("GRADLE_USER_HOME=/root/.gradle", df)
+
+        cleaned = validate_gha_repair_spec(
+            {
+                "offline_feasible": True,
+                "reason": "missing liburing-dev",
+                "extra_apt_packages": ["liburing-dev", "bad;pkg"],
+                "extra_build_cmds": [
+                    "python3 -m pip download -d /opt/wheels pytest-asyncio",
+                    "echo hack > /app/src/main.py",
+                ],
+                "extra_env": ["FOO_BAR=1", "HTTP_PROXY=http://evil", "PATH=/tmp"],
+                "prune_aux_workflows": ["lint.yml", "primary.yml"],
+            },
+            allowed_aux_workflows=["lint.yml"],
+        )
+        self.assertEqual(cleaned["extra_apt_packages"], ["liburing-dev"])
+        self.assertEqual(cleaned["extra_build_cmds"], ["python3 -m pip download -d /opt/wheels pytest-asyncio"])
+        self.assertEqual(cleaned["extra_env"], {"FOO_BAR": "1"})
+        self.assertEqual(cleaned["prune_aux_workflows"], ["lint.yml"])
+
+    def test_v6_smart_probe_skips_pure_src_edit_when_protected_tests_present_but_runs_on_build_cfg(self):
+        from cwci.gha_engine.runner_engine import GhaRunResult
+        from cwci.gha_engine.verifier import TaskVerifySpec, verify_submission
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td) / "base"
+            (base / "src").mkdir(parents=True)
+            (base / "tests").mkdir(parents=True)
+            (base / "src" / "calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+            (base / "tests" / "test_calc.py").write_text("def test_add():\n    assert True\n", encoding="utf-8")
+            (base / "pyproject.toml").write_text("[project]\nname = 'x'\n", encoding="utf-8")
+
+            import subprocess as _sp
+            _sp.run(["git", "init", "-q"], cwd=base, check=True)
+            _sp.run(["git", "add", "-A"], cwd=base, check=True)
+            _sp.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"], cwd=base, check=True)
+
+            # Case 1: Pure src/calc.py edit with always_run_test_probe=False & protected_test_files non-empty -> 1 CI run
+            pure_patch = (
+                "diff --git a/src/calc.py b/src/calc.py\n"
+                "--- a/src/calc.py\n+++ b/src/calc.py\n"
+                "@@ -1,2 +1,2 @@\n def add(a, b):\n-    return a - b\n+    return a + b\n"
+            )
+            calls = []
+
+            def fake_run(*args, **kwargs):
+                calls.append(1)
+                return GhaRunResult(all_passed=True, exit_code=0, elapsed_sec=1.0, job_outcomes=["Job test Completed with Status: Succeeded"])
+
+            spec = TaskVerifySpec(
+                task_id="t1",
+                repo_slug="o/r",
+                runner_image="img:1",
+                always_run_test_probe=False,
+                protected_test_files=["tests/test_calc.py"],
+                test_execution_probe={"append_files": {"tests/test_calc.py": "assert False"}},
+            )
+            with patch("cwci.gha_engine.verifier.run_workflows_airgapped", side_effect=fake_run):
+                v1 = verify_submission(base, pure_patch, spec)
+            self.assertEqual(v1["verdict"], "PASS")
+            self.assertEqual(len(calls), 1)
+
+            # Case 2: Agent also edits pyproject.toml -> BUILD_OR_CONFIG_FILE_RE triggers test_execution_probe (2 runs)
+            cfg_patch = pure_patch + (
+                "diff --git a/pyproject.toml b/pyproject.toml\n"
+                "--- a/pyproject.toml\n+++ b/pyproject.toml\n"
+                "@@ -1,2 +1,3 @@\n [project]\n name = 'x'\n+[tool.pytest.ini_options]\n"
+            )
+            calls2 = []
+
+            def fake_run_2(*args, **kwargs):
+                calls2.append(1)
+                # 1st call (ci_evaluation) passes, 2nd call (probe) fails as expected
+                if len(calls2) == 1:
+                    return GhaRunResult(all_passed=True, exit_code=0, elapsed_sec=1.0, job_outcomes=["Job test Completed with Status: Succeeded"])
+                return GhaRunResult(all_passed=False, exit_code=1, elapsed_sec=1.0, job_outcomes=["Job test Completed with Status: Failed"])
+
+            with patch("cwci.gha_engine.verifier.run_workflows_airgapped", side_effect=fake_run_2):
+                v2 = verify_submission(base, cfg_patch, spec)
+            self.assertEqual(v2["verdict"], "PASS")
+            self.assertEqual(len(calls2), 2)
+
+    def test_v6_calibrated_l1_l2_nop_anchor_accepts_patched_file_overlap_and_rejects_infra_errors(self):
+        from cwci.gha_packager import assess_gha_side
+
+        with tempfile.TemporaryDirectory() as td:
+            jobs = Path(td) / "jobs"
+            ver_dir = jobs / "nop" / "trial-1" / "verifier"
+            (ver_dir / "gha_logs").mkdir(parents=True)
+            res_json = jobs / "nop" / "trial-1" / "result.json"
+            res_json.write_text("{}", encoding="utf-8")
+            (jobs / "nop.json").write_text(
+                json.dumps({"state": "scored", "reward": 0, "result": str(res_json)}),
+                encoding="utf-8",
+            )
+            (ver_dir / "gha_verdict.json").write_text(
+                json.dumps({
+                    "verdict": "FAIL",
+                    "ci_evaluation": {
+                        "all_passed": False,
+                        "job_outcomes": ["Job unit-tests Completed with Status: Failed"],
+                    },
+                }),
+                encoding="utf-8",
+            )
+            cfg = {
+                "historical_fragments": [["exact cloud formatting line not in container"]],
+                "patched_files": ["pkg/scheduler/reconciler.go"],
+                "target_job_names": ["unit-tests"],
+            }
+            # L2 passes when genuine test failure mentions reconciler.go without offline/setup errors
+            (ver_dir / "gha_logs" / "ci_evaluation.log").write_text(
+                "--- FAIL: TestReconcile (0.02s)\n    pkg/scheduler/reconciler.go:84: unexpected state\nFAIL\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(assess_gha_side("nop", 0, jobs, cfg), "ok")
+
+            # Infra error (`Unable to locate package`) is strictly classified as nop_offline_env_error
+            (ver_dir / "gha_logs" / "ci_evaluation.log").write_text(
+                "E: Unable to locate package libfoo-dev\npkg/scheduler/reconciler.go\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(assess_gha_side("nop", 0, jobs, cfg), "nop_offline_env_error")
+
 
 if __name__ == "__main__":
     unittest.main()

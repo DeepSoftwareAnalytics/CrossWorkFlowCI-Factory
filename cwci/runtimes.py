@@ -1545,9 +1545,18 @@ def plan_blocked(build, ask, *, now=None):
     save(status_file,dict(state="queued_for_compilation",operations=sorted(set(keys)),scope=scope["fingerprint"],requirements=requirements))
 
 
+def _plan_any_blocked(row, build, ask_fn):
+    engine_mode = os.environ.get("HARDCI_ENGINE", "workflow-plan").strip().lower()
+    if engine_mode in ("gha", "hybrid"):
+        from cwci import gha_packager
+        status_p = build / "workflow-build" / "status.json"
+        if status_p.is_file() and read(status_p).get("recipe") == "gha-runner":
+            gha_packager.plan_gha_incremental_repair(row, build, ask_fn)
+            return
+    plan_blocked(build, ask_fn)
+
+
 def run_model_build(follow):
-    pass
-    pass
     model_workers = max(2, min(8, int(os.environ.get("HARDCI_MODEL_BUILD_WORKERS", "4"))))
     with ThreadPoolExecutor(max_workers=model_workers) as pool:
         running = {}
@@ -1562,7 +1571,7 @@ def run_model_build(follow):
                 build = directory(row,"builds")
                 accepted = STORE / CAMPAIGN_NAME / "accepted" / row["repository"].replace("/", "__") / (row["right"] + ".json")
                 if not accepted.exists() and build not in running:
-                    running[build] = pool.submit(plan_blocked,build,ask)
+                    running[build] = pool.submit(_plan_any_blocked, row, build, ask)
             if not follow:
                 for future in running.values(): future.result()
                 return

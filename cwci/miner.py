@@ -267,6 +267,10 @@ def vet_workflow_offline(text: str) -> int:
 
     if linux_jobs == 0:
         raise Ineligible("no hosted Ubuntu Linux jobs in workflow")
+    from cwci.gha_engine.normalizer import check_workflow_offline_infeasible
+    infeasible = check_workflow_offline_infeasible(text)
+    if infeasible:
+        raise Ineligible(f"offline infeasible workflow ({infeasible})")
     return linux_jobs
 
 

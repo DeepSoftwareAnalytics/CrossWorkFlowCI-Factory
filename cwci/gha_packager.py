@@ -12,6 +12,7 @@ import subprocess
 import tarfile
 import tempfile
 import time
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -20,8 +21,26 @@ import yaml
 from cwci import auditor, compiler, core, runtimes
 from cwci.auditor import TEST_OR_DATA_PATH_RE, pair_key, read, save
 from cwci.config import mirror_settings
-from cwci.core import load_workflow, render_task_instruction
-from cwci.gha_engine.normalizer import normalize_repo_workflows
+from cwci.core import CAMPAIGN_NAME, load_workflow, render_task_instruction
+from cwci.gha_engine.normalizer import (
+    CLOUD_JOB_NAME_RE,
+    CLOUD_ONLY_ACTIONS,
+    CLOUD_WORKFLOW_FILE_RE,
+    LOCAL_MIRRORED_ACTIONS,
+    NON_LINUX_RE,
+    NON_X64_RE,
+    PREBAKED_SETUP_ACTIONS,
+    _job_uses_external_secrets,
+    _triggers_on_code_change,
+    check_workflow_offline_infeasible,
+    normalize_repo_workflows,
+)
+
+UBUNTU_2404_APT_MIRROR = (
+    "sed -i 's|http://archive.ubuntu.com/ubuntu|http://mirrors.aliyun.com/ubuntu|g; "
+    "s|http://security.ubuntu.com/ubuntu|http://mirrors.aliyun.com/ubuntu|g' "
+    "/etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list 2>/dev/null || true"
+)
 
 MAX_VERIFIER_SEC = float(os.environ.get("HARDCI_MAX_VERIFIER_SEC", "900.0"))
 
@@ -101,6 +120,47 @@ HARBOR_SUDO_SCRIPT = (
 
 APT_INSTALL_CMD_RE = re.compile(r"apt-get\s+install\b([^\n;&|]+)", re.I)
 SAFE_APT_PKG_RE = re.compile(r"^[a-z0-9][a-z0-9.+:-]{1,60}$")
+SAFE_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{1,60}$")
+FORBIDDEN_ENV_KEYS = {
+    "PATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "HTTP_PROXY", "HTTPS_PROXY",
+    "http_proxy", "https_proxy", "NO_PROXY", "no_proxy", "GITHUB_TOKEN",
+}
+SAFE_EXTRA_CMD_PREFIX_RE = re.compile(
+    r"^\s*(?:apt-get\s+(?:update|install)\b|pip3?\s+(?:download|install)\b|python3?\s+-m\s+pip\s+(?:download|install)\b|"
+    r"uv\s+(?:pip\s+install|tool\s+install|python\s+install)\b|npm\s+install\s+-g\b|pnpm\s+add\s+-g\b|"
+    r"cargo\s+install\b|go\s+install\b|composer\s+global\s+require\b|corepack\s+(?:enable|prepare)\b|"
+    r"ln\s+-sfn?\s+/|git\s+config\s+--system\b)"
+)
+FORBIDDEN_CMD_RE = re.compile(r"(?:\b/app\b|;`|\$\(|>\s*/etc|\brm\s+-rf\s+/|\bchmod\s+777\b)")
+GHA_SETUP_INFRA_ERROR_RE = re.compile(
+    r"(?:Failed to download action\b|Offline action mirror not found:|"
+    r"BLOCKED online docker pull for missing image:|E: Unable to locate package\b|"
+    r"E: Package '[^']+' has no installation candidate|npm (?:ERR!|error) code ENOTCACHED\b|"
+    r"ERR_PNPM_NO_OFFLINE_TARBALL\b|ERR_PNPM_FETCH_|No matching distribution found for\s+[A-Za-z0-9_.-]+|"
+    r"Runner\.Client[^\n]*Unhandled exception)"
+)
+MAX_GHA_REPAIR_ROUNDS = 2
+
+GHA_REPAIR_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": [
+        "offline_feasible",
+        "reason",
+        "extra_apt_packages",
+        "extra_build_cmds",
+        "extra_env",
+        "prune_aux_workflows",
+    ],
+    "properties": {
+        "offline_feasible": {"type": "boolean"},
+        "reason": {"type": "string"},
+        "extra_apt_packages": {"type": "array", "items": {"type": "string"}},
+        "extra_build_cmds": {"type": "array", "items": {"type": "string"}},
+        "extra_env": {"type": "array", "items": {"type": "string"}},
+        "prune_aux_workflows": {"type": "array", "items": {"type": "string"}},
+    },
+}
 
 
 def _git_ls_tree(repo_git: Path, sha: str) -> list[str]:
@@ -344,8 +404,13 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
         lines.append("echo '[cwci-gha-warm] Warming Cargo crates...'")
         lines.append("if [ -f Cargo.toml ]; then (timeout 420 cargo fetch --locked || timeout 420 cargo fetch || true); fi")
     if "python" in tools:
+        py_ver = str(tools["python"])
         lines.append("echo '[cwci-gha-warm] Warming Python environment & wheels...'")
-        lines.append("if [ ! -d /opt/venv ]; then python3 -m venv /opt/venv; fi")
+        lines.append(
+            f"if [ ! -d /opt/venv ]; then "
+            f"(command -v uv >/dev/null 2>&1 && UV_PYTHON_DOWNLOADS=automatic uv venv --seed --python {shlex.quote(py_ver)} /opt/venv) "
+            f"|| python3 -m venv /opt/venv; fi"
+        )
         lines.append('export PATH="/opt/venv/bin:$PATH" VIRTUAL_ENV=/opt/venv')
         lines.append("if command -v uv >/dev/null 2>&1 && [ -f uv.lock ]; then "
                      "UV_PYTHON_DOWNLOADS=automatic timeout 360 uv sync --all-extras --all-groups --frozen || "
@@ -378,6 +443,7 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
         lines.append("if [ -f composer.json ] && command -v composer >/dev/null 2>&1; then "
                      "(timeout 300 composer install --no-interaction --no-progress || true); fi")
     if "java" in tools:
+        lines.append("export GRADLE_USER_HOME=/root/.gradle")
         lines.append("if [ -f pom.xml ] && command -v mvn >/dev/null 2>&1; then (timeout 300 mvn -B -q dependency:go-offline || true); fi")
         lines.append("if [ -x ./gradlew ]; then (timeout 300 ./gradlew --no-daemon dependencies || true); fi")
     lines.append("exit 0")
@@ -390,26 +456,46 @@ def generate_gha_dockerfile(
     base_fn,
     log,
 ) -> dict[str, str]:
-    """Write a multi-stage Warm-Snapshot Dockerfile for Engine B `runner_image` and return pinned base digests."""
+    """Write an Ubuntu 24.04 multi-stage Warm-Snapshot Dockerfile for Engine B `runner_image`."""
     tools = eco["tools"]
-    order = eco["order"]
+    order = eco.get("order") or list(tools.keys())
     pins: dict[str, str] = {}
     stages: list[str] = []
     copies: list[str] = []
     path_parts: list[str] = ["/usr/local/bin", "/usr/bin", "/bin"]
 
+    ubuntu_ref = "ubuntu:24.04"
+    pins[ubuntu_ref] = base_fn(ubuntu_ref, log)
+
+    # Multi-stage official language toolchains copied cleanly onto Ubuntu 24.04 (matching GitHub `ubuntu-latest`)
     for idx, tool in enumerate(order):
         ver = tools[tool]
+        if tool in ("python", "php"):
+            # Installed natively on Ubuntu 24.04 (via apt + standalone uv python) to avoid Debian SONAME mismatches
+            continue
         ref, src_dir = compiler.image_spec(tool, ver)
-        if tool == "php":
-            ref = runtimes.php_image_ref(ver)
         pins[ref] = base_fn(ref, log)
-        stages.append(f"FROM {pins[ref]} AS rt{idx}")
-        if idx > 0 and src_dir:
-            copies.append(f"COPY --from=rt{idx} {src_dir}/ /opt/runtime/{tool}-{ver}/")
+        stages.append(f"FROM {pins[ref]} AS rt_{tool}")
+        if tool == "go":
+            copies.append(f"COPY --from=rt_{tool} /usr/local/go/ /usr/local/go/")
+            path_parts.insert(0, "/usr/local/go/bin")
+            path_parts.insert(0, "/go/bin")
+        elif tool == "rust":
+            copies.append(f"COPY --from=rt_{tool} /usr/local/cargo/ /usr/local/cargo/")
+            copies.append(f"COPY --from=rt_{tool} /usr/local/rustup/ /usr/local/rustup/")
+            path_parts.insert(0, "/root/.cargo/bin")
+            path_parts.insert(0, "/usr/local/cargo/bin")
+        elif tool == "node":
+            copies.append(f"COPY --from=rt_{tool} /usr/local/bin/node /usr/local/bin/node")
+            copies.append(f"COPY --from=rt_{tool} /usr/local/lib/node_modules /usr/local/lib/node_modules")
+        elif tool == "java":
+            copies.append(f"COPY --from=rt_{tool} /opt/java/openjdk/ /opt/java/openjdk/")
+            copies.append(f"COPY --from=rt_{tool} /usr/share/maven/ /usr/share/maven/")
+            path_parts.insert(0, "/usr/share/maven/bin")
+            path_parts.insert(0, "/opt/java/openjdk/bin")
+        elif src_dir:
+            copies.append(f"COPY --from=rt_{tool} {src_dir}/ /opt/runtime/{tool}-{ver}/")
             path_parts.insert(0, f"/opt/runtime/{tool}-{ver}/bin")
-            if tool == "rust":
-                copies.append(f"COPY --from=rt{idx} /usr/local/rustup/ /usr/local/rustup/")
 
     if "node" not in tools:
         node_ref = "node:22-bookworm"
@@ -442,7 +528,6 @@ def generate_gha_dockerfile(
         stages.append(f"FROM {pins[comp_ref]} AS helper_composer")
         copies.append("COPY --from=helper_composer /usr/bin/composer /usr/local/bin/composer")
 
-    # Ensure primary runtime bin paths are at front of PATH
     primary = order[0]
     if primary == "go":
         path_parts = ["/go/bin", "/usr/local/go/bin"] + path_parts
@@ -462,29 +547,33 @@ def generate_gha_dockerfile(
     dedup_path = ":".join(dict.fromkeys(path_parts))
 
     base_pkgs = {"git", "bash", "curl", "ca-certificates", "procps", "jq", "zip", "unzip", "make", "iproute2"}
+    if "python" in tools or eco.get("has_uv"):
+        base_pkgs.update(("python3", "python3-venv", "python3-pip", "python3-dev"))
+    if "php" in tools:
+        base_pkgs.update(("php-cli", "php-xml", "php-mbstring", "php-curl", "php-sqlite3", "php-zip", "php-gd", "php-intl"))
     base_pkgs.update(eco.get("apt_packages") or ())
-    apt_mirror = runtimes.APT_MIRROR
     apt_direct = runtimes.APT_DIRECT
 
     common = [
-        "FROM rt0 AS toolchains",
+        f"FROM {pins[ubuntu_ref]} AS toolchains",
+        "ENV DEBIAN_FRONTEND=noninteractive",
         *copies,
         "WORKDIR /app",
         "RUN mkdir -p /go/pkg/mod /go/bin /opt/go-build-cache /opt/cargo-target /opt/npm-cache/yarn "
         "/opt/npm-cache/pnpm-store /opt/eco-cache/corepack /opt/eco-cache/uv /opt/eco-cache/uv-python "
-        "/opt/wheels /root/.cargo /root/.m2 /root/.npm /opt/composer-cache",
-        "RUN " + apt_mirror + " && " + apt_direct + "apt-get -o Acquire::Retries=5 update && "
+        "/opt/wheels /opt/pip-cache /root/.cargo /root/.m2 /root/.gradle /root/.npm /opt/composer-cache",
+        "RUN " + UBUNTU_2404_APT_MIRROR + " && " + apt_direct + "apt-get -o Acquire::Retries=5 update && "
         + apt_direct + "apt-get install -y --no-install-recommends " + " ".join(sorted(base_pkgs))
         + " && rm -rf /var/lib/apt/lists/*",
+        "RUN ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && "
+        "ln -sf /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx && "
+        "ln -sf /usr/local/lib/node_modules/corepack/dist/corepack.js /usr/local/bin/corepack 2>/dev/null || true",
+        "RUN git config --system --add safe.directory '*'",
     ]
-    if "node" not in tools:
-        common.append(
-            "RUN ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && "
-            "ln -sf /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx || true"
-        )
 
     env_lines = [
         f"ENV PATH=\"{dedup_path}:$PATH\"",
+        "ENV GIT_DISCOVERY_ACROSS_FILESYSTEM=1",
         "ENV GOPATH=/go",
         "ENV GOMODCACHE=/go/pkg/mod",
         "ENV GOCACHE=/opt/go-build-cache",
@@ -496,10 +585,12 @@ def generate_gha_dockerfile(
         "ENV CARGO_NET_OFFLINE=true",
         "ENV NPM_CONFIG_CACHE=/opt/npm-cache",
         "ENV NPM_CONFIG_OFFLINE=true",
+        "ENV npm_config_prefer_offline=true",
         "ENV COREPACK_HOME=/opt/eco-cache/corepack",
         "ENV YARN_CACHE_FOLDER=/opt/npm-cache/yarn",
         "ENV YARN_GLOBAL_FOLDER=/opt/npm-cache/yarn",
         "ENV YARN_ENABLE_GLOBAL_CACHE=true",
+        "ENV YARN_ENABLE_NETWORK=false",
         "ENV PNPM_STORE_DIR=/opt/npm-cache/pnpm-store",
         "ENV npm_config_store_dir=/opt/npm-cache/pnpm-store",
         "ENV npm_config_cache=/opt/npm-cache",
@@ -512,9 +603,12 @@ def generate_gha_dockerfile(
         "ENV UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python",
         "ENV PIP_FIND_LINKS=/opt/wheels",
         "ENV COMPOSER_CACHE_DIR=/opt/composer-cache",
+        "ENV GRADLE_USER_HOME=/root/.gradle",
     ]
     if "rust" in tools:
         env_lines.append("ENV RUSTUP_HOME=/usr/local/rustup")
+    if "java" in tools:
+        env_lines.append("ENV JAVA_HOME=/opt/java/openjdk")
     if "python" in tools:
         env_lines.append("ENV VIRTUAL_ENV=/opt/venv")
     common.extend(env_lines)
@@ -544,6 +638,7 @@ def generate_gha_dockerfile(
         "COPY --from=warm /opt/wheels/ /opt/wheels/",
         "COPY --from=warm /root/.cargo/ /root/.cargo/",
         "COPY --from=warm /root/.m2/ /root/.m2/",
+        "COPY --from=warm /root/.gradle/ /root/.gradle/",
         "COPY --from=warm /opt/composer-cache/ /opt/composer-cache/",
     ]
     if "python" in tools:
@@ -571,13 +666,43 @@ def generate_gha_dockerfile(
     return pins
 
 
+def _is_job_offline_sibling_candidate(jid: str, jdef: Any) -> bool:
+    """Return True if a sibling job in a primary/auxiliary workflow is pure-Linux x86_64 and offline-safe."""
+    if not isinstance(jdef, dict):
+        return False
+    jdisp = str(jdef.get("name") or jid)
+    if CLOUD_JOB_NAME_RE.search(jid) or CLOUD_JOB_NAME_RE.search(jdisp):
+        return False
+    if _job_uses_external_secrets(jdef):
+        return False
+    if isinstance(jdef.get("uses"), str) and not jdef["uses"].startswith("./"):
+        return False
+    runs_on = jdef.get("runs-on")
+    ro_blob = " ".join(runs_on) if isinstance(runs_on, list) else str(runs_on or "")
+    if "${{" not in ro_blob and (NON_LINUX_RE.search(ro_blob) or NON_X64_RE.search(ro_blob)):
+        return False
+    job_if = str(jdef.get("if") or "")
+    if "github.event_name" in job_if and re.search(
+        r"github\.event_name\s*==\s*['\"](?:schedule|workflow_dispatch|release|repository_dispatch)['\"]",
+        job_if,
+    ) and not re.search(r"['\"](?:push|pull_request|pull_request_target)['\"]", job_if):
+        return False
+    mini_wf = yaml.safe_dump({"on": "push", "jobs": {jid: jdef}}, sort_keys=False)
+    if check_workflow_offline_infeasible(mini_wf):
+        return False
+    return True
+
+
 def select_target_workflows_and_jobs(
     dest: Path,
     row: dict[str, Any],
     candidates: list[dict[str, Any]],
     scope: dict[str, Any],
+    *,
+    include_siblings: bool = True,
+    max_jobs_per_workflow: int = 6,
 ) -> tuple[list[str], dict[str, list[str]], list[list[str]]]:
-    """Extract target workflow basenames, required job IDs (+ transitive `needs:`), and historical error fragments."""
+    """Extract primary workflow basenames, required + Plan B+ sibling Linux job IDs, and historical error fragments."""
     wf_names: list[str] = []
     jobs_map: dict[str, list[str]] = {}
     fragments: list[list[str]] = []
@@ -636,7 +761,6 @@ def select_target_workflows_and_jobs(
                             continue
                         jdisp = str(jdef.get("name") or jid)
                         jdisp_low = jdisp.lower()
-                        # Strip template expressions `${{ ... }}` to match static prefix
                         jprefix = re.split(r"\$\{\{", jdisp_low, 1)[0].strip()
                         if (
                             h_low == jid.lower()
@@ -661,6 +785,21 @@ def select_target_workflows_and_jobs(
                     if d in all_jobs and d not in closure:
                         closure.add(d)
                         stack.append(d)
+
+            # Plan B+: also retain offline-executable sibling Linux lint/typecheck/build/test jobs in this workflow
+            if include_siblings and closure and len(closure) < max_jobs_per_workflow:
+                for jid, jdef in all_jobs.items():
+                    if len(closure) >= max_jobs_per_workflow:
+                        break
+                    if jid in closure or not _is_job_offline_sibling_candidate(jid, jdef):
+                        continue
+                    needs = jdef.get("needs")
+                    deps = [needs] if isinstance(needs, str) else (list(needs) if isinstance(needs, list) else [])
+                    if all(d in closure or _is_job_offline_sibling_candidate(d, all_jobs.get(d)) for d in deps):
+                        if len(closure | set(deps) | {jid}) <= max_jobs_per_workflow:
+                            closure.update(deps)
+                            closure.add(jid)
+
             if closure:
                 prev = set(jobs_map.get(wf_base, []))
                 jobs_map[wf_base] = sorted(prev | closure)
@@ -673,6 +812,292 @@ def select_target_workflows_and_jobs(
                 wf_names.append(wf_base)
 
     return wf_names, jobs_map, fragments
+
+
+def select_auxiliary_workflows(
+    dest: Path,
+    primary_wfs: list[str],
+    *,
+    max_aux: int = 2,
+) -> tuple[list[str], dict[str, list[str]]]:
+    """Plan B+: opportunistically select up to `max_aux` lightweight offline-feasible sibling CI workflows."""
+    wrong_wf_dir = dest / "wrong" / ".github" / "workflows"
+    right_wf_dir = dest / "right" / ".github" / "workflows"
+    if not wrong_wf_dir.is_dir() or not right_wf_dir.is_dir() or max_aux <= 0:
+        return [], {}
+
+    primary_set = set(primary_wfs)
+    aux_wfs: list[str] = []
+    aux_jobs: dict[str, list[str]] = {}
+    for wf_f in sorted(list(wrong_wf_dir.glob("*.yml")) + list(wrong_wf_dir.glob("*.yaml"))):
+        if len(aux_wfs) >= max_aux:
+            break
+        wf_base = wf_f.name
+        if wf_base in primary_set or not (right_wf_dir / wf_base).is_file():
+            continue
+        if CLOUD_WORKFLOW_FILE_RE.search(wf_base) or CLOUD_JOB_NAME_RE.search(wf_f.stem):
+            continue
+        wtxt = wf_f.read_text(encoding="utf-8", errors="replace")
+        if check_workflow_offline_infeasible(wtxt):
+            continue
+        doc = load_workflow(wf_f.read_bytes())
+        if not isinstance(doc, dict) or not _triggers_on_code_change(doc.get("on")):
+            continue
+        jobs = doc.get("jobs")
+        if not isinstance(jobs, dict) or not (1 <= len(jobs) <= 3):
+            continue
+        eligible: list[str] = []
+        too_heavy = False
+        for jid, jdef in jobs.items():
+            if not _is_job_offline_sibling_candidate(jid, jdef):
+                continue
+            if isinstance(jdef.get("services"), dict) and jdef["services"]:
+                too_heavy = True
+                break
+            strat = jdef.get("strategy")
+            if isinstance(strat, dict) and isinstance(strat.get("matrix"), dict):
+                combos = 1
+                for mk, mv in strat["matrix"].items():
+                    if mk not in ("include", "exclude") and isinstance(mv, list) and mv:
+                        combos *= len(mv)
+                if combos > 2 or len(strat["matrix"].get("include") or ()) > 2:
+                    too_heavy = True
+                    break
+            eligible.append(jid)
+        if not too_heavy and eligible:
+            aux_wfs.append(wf_base)
+            aux_jobs[wf_base] = sorted(eligible)
+    return aux_wfs, aux_jobs
+
+
+def _is_future_unreleased_runtime(dim_key: str, val: Any) -> bool:
+    s = str(val).strip().lower()
+    k = dim_key.lower()
+    if "node" in k:
+        m = re.match(r"^v?(\d+)\b", s)
+        if m and int(m.group(1)) >= 25:
+            return True
+    if "python" in k:
+        m = re.match(r"^3\.(\d+)\b", s)
+        if m and int(m.group(1)) >= 14:
+            return True
+    return False
+
+
+def _pick_representative_linux_matrix_val(dim_key: str, vals: list[Any]) -> Any:
+    k = dim_key.lower()
+    str_map = [(v, str(v).strip().lower()) for v in vals]
+    prefs: tuple[str, ...] = ()
+    if k in ("os", "runs-on", "runs_on", "runner", "platform"):
+        prefs = ("ubuntu-24.04", "ubuntu-latest", "ubuntu-22.04", "linux")
+    elif "python" in k:
+        prefs = ("3.12", "3.11", "3.10", "3.13")
+    elif "node" in k:
+        prefs = ("20", "22", "20.x", "22.x", "lts/*")
+    elif "go" in k:
+        prefs = ("1.23", "1.22", "1.24", "stable")
+    elif "rust" in k or "toolchain" in k:
+        prefs = ("stable", "1.85.0", "1.84.0")
+    elif "java" in k or "jdk" in k:
+        prefs = ("21", "17")
+    for p in prefs:
+        for orig, low in str_map:
+            if low == p or low.startswith(p + "."):
+                return orig
+    return vals[0]
+
+
+def extract_auto_matrix_pin(
+    dest: Path,
+    wf_names: list[str],
+    jobs_map: dict[str, list[str]],
+    candidates: list[dict[str, Any]],
+) -> dict[str, list[Any]]:
+    """Auto-pin wide CI matrices (`> 2` combinations) to the failed Linux tuple(s) + 1 representative value."""
+    hist_names: list[str] = []
+    for cand in candidates:
+        tname = str((cand.get("target_job") or {}).get("name") or "").strip()
+        if tname and tname not in hist_names:
+            hist_names.append(tname)
+        for wf_entry in (cand.get("workflows") or []):
+            if not isinstance(wf_entry, dict):
+                continue
+            for fj in (wf_entry.get("fault_jobs") or []):
+                if isinstance(fj, dict) and fj.get("conclusion") == "failure" and fj.get("name"):
+                    fn = str(fj["name"]).strip()
+                    if fn and fn not in hist_names:
+                        hist_names.append(fn)
+        for mj in (cand.get("matching_jobs") or []):
+            if isinstance(mj, dict) and mj.get("name"):
+                mn = str(mj["name"]).strip()
+                if mn and mn not in hist_names:
+                    hist_names.append(mn)
+
+    hist_blob = " | ".join(hist_names).lower()
+    pins: dict[str, list[Any]] = {}
+
+    wf_dir = dest / "wrong" / ".github" / "workflows"
+    if not wf_dir.is_dir():
+        return pins
+
+    for wf_base in wf_names:
+        wf_file = wf_dir / wf_base
+        if not wf_file.is_file():
+            continue
+        doc = load_workflow(wf_file.read_bytes())
+        all_jobs = (doc.get("jobs") or {}) if isinstance(doc, dict) else {}
+        allowed = jobs_map.get(wf_base)
+        for jid, jdef in all_jobs.items():
+            if allowed and jid not in allowed:
+                continue
+            if not isinstance(jdef, dict):
+                continue
+            strat = jdef.get("strategy")
+            matrix = strat.get("matrix") if isinstance(strat, dict) else None
+            if not isinstance(matrix, dict):
+                continue
+
+            list_dims = {
+                mk: mv for mk, mv in matrix.items()
+                if mk not in ("include", "exclude") and isinstance(mv, list) and mv
+            }
+            if list_dims:
+                filtered_dims: dict[str, list[Any]] = {}
+                total_combos = 1
+                needs_pin = False
+                for mk, mv in list_dims.items():
+                    linux_vals = [
+                        v for v in mv
+                        if not NON_LINUX_RE.search(str(v))
+                        and not NON_X64_RE.search(str(v))
+                        and not _is_future_unreleased_runtime(mk, v)
+                    ]
+                    if not linux_vals:
+                        linux_vals = [
+                            v for v in mv
+                            if not NON_LINUX_RE.search(str(v)) and not NON_X64_RE.search(str(v))
+                        ]
+                    if len(linux_vals) < len(mv):
+                        needs_pin = True
+                    if linux_vals:
+                        filtered_dims[mk] = linux_vals
+                        total_combos *= len(linux_vals)
+                if total_combos > 2 or needs_pin:
+                    for mk, lvals in filtered_dims.items():
+                        if len(lvals) <= 1 and len(lvals) == len(list_dims[mk]):
+                            continue
+                        matched = []
+                        for v in lvals:
+                            sv = str(v).strip().lower()
+                            if sv and re.search(rf"(?<![a-z0-9.]){re.escape(sv)}(?![a-z0-9.])", hist_blob):
+                                matched.append(v)
+                        chosen = matched[:2] if matched else [_pick_representative_linux_matrix_val(mk, lvals)]
+                        prev = pins.get(mk, [])
+                        for item in chosen:
+                            if item not in prev and len(prev) < 2:
+                                prev.append(item)
+                        pins[mk] = prev
+            elif isinstance(matrix.get("include"), list) and len(matrix["include"]) > 2:
+                linux_inc = []
+                for entry in matrix["include"]:
+                    if not isinstance(entry, dict):
+                        continue
+                    blob_vals = " ".join(str(v) for v in entry.values())
+                    if NON_LINUX_RE.search(blob_vals) or NON_X64_RE.search(blob_vals):
+                        continue
+                    linux_inc.append(entry)
+                if len(linux_inc) > 2:
+                    matched_inc = []
+                    for entry in linux_inc:
+                        score = sum(
+                            1 for v in entry.values()
+                            if str(v).strip() and str(v).strip().lower() in hist_blob
+                        )
+                        if score > 0:
+                            matched_inc.append((score, entry))
+                    matched_inc.sort(key=lambda x: -x[0])
+                    chosen_inc = [e for _, e in matched_inc[:2]] if matched_inc else [linux_inc[0]]
+                    if "include" not in pins:
+                        pins["include"] = chosen_inc
+
+    return pins
+
+
+def ensure_cached_external_actions(
+    discovered_actions: list[str],
+    log,
+) -> list[tuple[str, Path]]:
+    """Auto-download missing 3rd-party GitHub Action tarballs into shared `tarballs_dir` during online build."""
+    from cwci.gha_engine.runner_engine import EnginePaths
+
+    ep = EnginePaths.from_env()
+    tdir = ep.tarballs_dir
+    tdir.mkdir(parents=True, exist_ok=True)
+
+    proxy_url = os.environ.get("CWCI_GHA_RECORD_PROXY") or os.environ.get("https_proxy") or os.environ.get("http_proxy") or ""
+    if "127.0.0.1" in proxy_url or "localhost" in proxy_url:
+        for djson in (
+            Path("/mnt/sda/home/jiangty9/CrossWorkflowCIBench/dind/etc/daemon.json"),
+            Path("/etc/docker/daemon.json"),
+        ):
+            if djson.is_file():
+                try:
+                    dp = (json.loads(djson.read_text(encoding="utf-8")).get("proxies") or {}).get("https-proxy")
+                    if dp:
+                        proxy_url = str(dp)
+                        break
+                except Exception:
+                    pass
+
+    handlers = [urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})] if proxy_url else []
+    opener = urllib.request.build_opener(*handlers)
+
+    cached: list[tuple[str, Path]] = []
+    for raw_act in sorted(set(discovered_actions or ())):
+        if "@" not in raw_act:
+            continue
+        repo_part, ref = raw_act.rsplit("@", 1)
+        segs = [s for s in repo_part.strip("/").split("/") if s]
+        if len(segs) < 2:
+            continue
+        owner, repo = segs[0], segs[1]
+        base_key = f"{owner}/{repo}"
+        if (
+            base_key in LOCAL_MIRRORED_ACTIONS
+            or repo_part in LOCAL_MIRRORED_ACTIONS
+            or base_key in PREBAKED_SETUP_ACTIONS
+            or repo_part in PREBAKED_SETUP_ACTIONS
+            or base_key in CLOUD_ONLY_ACTIONS
+            or repo_part in CLOUD_ONLY_ACTIONS
+        ):
+            continue
+        safe_ref = re.sub(r"[^A-Za-z0-9._-]+", "_", ref.strip())
+        if not safe_ref:
+            continue
+        dest_dir = tdir / owner / repo
+        dest_file = dest_dir / f"{safe_ref}.tar.gz"
+        if dest_file.is_file() and dest_file.stat().st_size > 256:
+            cached.append((f"{owner}/{repo}/{safe_ref}.tar.gz", dest_file))
+            continue
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        url = f"https://codeload.github.com/{owner}/{repo}/tar.gz/{ref.strip()}"
+        tmp_file = dest_dir / f".{safe_ref}.{os.getpid()}.tmp"
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "cwci-action-cache/1.0"})
+            with opener.open(req, timeout=25) as resp:
+                payload = resp.read(8 * 1024 * 1024 + 1)
+            if len(payload) > 8 * 1024 * 1024:
+                log.write(f"[cwci-action-cache] skipping oversized action tarball (>8MB): {raw_act}\n")
+                continue
+            if len(payload) > 256:
+                tmp_file.write_bytes(payload)
+                tmp_file.replace(dest_file)
+                cached.append((f"{owner}/{repo}/{safe_ref}.tar.gz", dest_file))
+                log.write(f"[cwci-action-cache] cached {raw_act} -> {dest_file.name} ({len(payload)} bytes)\n")
+        except Exception as exc:
+            tmp_file.unlink(missing_ok=True)
+            log.write(f"[cwci-action-cache] warning: could not pre-cache {raw_act}: {exc}\n")
+    return cached
 
 
 def build_auto_test_probe(
@@ -869,6 +1294,10 @@ def record_once_freeze_image(
     log,
     *,
     timeout_sec: int = 900,
+    matrix_pin: dict[str, list[Any]] | None = None,
+    aux_wfs: list[str] | None = None,
+    extra_env: dict[str, str] | None = None,
+    out_meta: dict[str, Any] | None = None,
 ) -> str:
     """Stage 2.5 Online Runner.Client Record-Once Freeze.
 
@@ -892,8 +1321,6 @@ def record_once_freeze_image(
 
     try:
         ms = mirror_settings()
-        # Normalize workflows for online Record-Once pass: keep prebaked base toolchains (go/node/python/rust/pnpm)
-        # while allowing every real `run:` step (pnpm build, go run linters, cargo/pytest/make) to execute ONLINE!
         norm_wf = stage_dir / "norm_wf"
         normalize_repo_workflows(
             dest / "right",
@@ -903,6 +1330,7 @@ def record_once_freeze_image(
             use_prebaked_toolchains=True,
             allowed_workflows=kept_wfs,
             allowed_jobs=jobs_map or None,
+            matrix_pin=matrix_pin or None,
             normalize_local_actions_in_place=False,
             online_record_mode=True,
             image_env={
@@ -914,6 +1342,7 @@ def record_once_freeze_image(
                 "YARN_GLOBAL_FOLDER": "/opt/npm-cache/yarn",
                 "COREPACK_HOME": "/opt/eco-cache/corepack",
                 "UV_PYTHON_INSTALL_DIR": "/opt/eco-cache/uv-python",
+                "GRADLE_USER_HOME": "/root/.gradle",
             },
         )
         proxy_url = os.environ.get("CWCI_GHA_RECORD_PROXY") or os.environ.get("https_proxy") or os.environ.get("http_proxy") or ""
@@ -932,25 +1361,26 @@ def record_once_freeze_image(
                         pass
         no_proxy = os.environ.get("no_proxy") or "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,goproxy.cn,mirrors.aliyun.com,registry.npmmirror.com"
 
-        # Override offline flags in norm_wf back to online & inject step-level proxy for Record-Once
-        # (so Runner.Client itself runs with proxy unset to register locally, while every workflow step has internet!)
-        # Note: GitHub Actions YAML `env:` keys are CASE-INSENSITIVE in actions/runner TemplateEvaluator,
-        # so we MUST deduplicate case-insensitively (never emit both `http_proxy` and `HTTP_PROXY`!).
         overrides: dict[str, str] = {
             "CARGO_NET_OFFLINE": "false",
             "NPM_CONFIG_OFFLINE": "false",
+            "YARN_ENABLE_NETWORK": "true",
             "UV_OFFLINE": "0",
             "PIP_NO_INDEX": "0",
             "GOPROXY": ms.get("goproxy") or "https://goproxy.cn,direct",
             "GOTOOLCHAIN": "auto",
             "DEBIAN_FRONTEND": "noninteractive",
             "CI": "true",
+            "GRADLE_USER_HOME": "/root/.gradle",
             "PNPM_STORE_DIR": "/opt/npm-cache/pnpm-store",
             "npm_config_store_dir": "/opt/npm-cache/pnpm-store",
             "npm_config_manage_package_manager_versions": "false",
             "COREPACK_ENABLE_STRICT": "0",
+            "GIT_DISCOVERY_ACROSS_FILESYSTEM": "1",
             "no_proxy": no_proxy,
         }
+        if extra_env:
+            overrides.update(extra_env)
         if proxy_url:
             overrides["http_proxy"] = proxy_url
             overrides["https_proxy"] = proxy_url
@@ -967,7 +1397,6 @@ def record_once_freeze_image(
 
         pass_prefix = str(row["right"])[:12]
 
-        # Extract pinned pnpm exact/major version from package.json `packageManager` or workflow YAML
         pnpm_ver = "10"
         pkg_json = dest / "right" / "package.json"
         if pkg_json.is_file():
@@ -995,6 +1424,8 @@ def record_once_freeze_image(
             "-e", "RUNNER_ALLOW_RUNASROOT=1",
             "-e", "DEBIAN_FRONTEND=noninteractive",
             "-e", "CI=true",
+            "-e", "GRADLE_USER_HOME=/root/.gradle",
+            "-e", "GIT_DISCOVERY_ACROSS_FILESYSTEM=1",
             "-e", "PNPM_STORE_DIR=/opt/npm-cache/pnpm-store",
             "-e", "npm_config_store_dir=/opt/npm-cache/pnpm-store",
             "-e", "npm_config_manage_package_manager_versions=false",
@@ -1004,6 +1435,7 @@ def record_once_freeze_image(
             "-e", "PIP_CACHE_DIR=/opt/pip-cache",
             "-e", "CARGO_NET_OFFLINE=false",
             "-e", "NPM_CONFIG_OFFLINE=false",
+            "-e", "YARN_ENABLE_NETWORK=true",
             "-e", "UV_OFFLINE=0",
             "-e", "PIP_NO_INDEX=0",
             "-e", f"GOPROXY={ms.get('goproxy') or 'https://goproxy.cn,direct'}",
@@ -1029,16 +1461,15 @@ def record_once_freeze_image(
         docker_cmd.extend([base_tag, "sleep", str(timeout_sec + 300)])
         subprocess.run(docker_cmd, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=60)
 
-        # Phase 1: Pre-warm base package managers/caches FIRST so online Runner.Client pass reaches EVERY step!
         record_script = f"""set -uo pipefail
-mkdir -p /_rec/repo /_rec/art /_rec/logs /_rec/run /_rec/xdg/runner.server /opt/cwci-toolcache
+mkdir -p /_rec/repo /_rec/art /_rec/logs /_rec/run /_rec/xdg/runner.server /opt/cwci-toolcache /root/.gradle /root/.m2
+git config --system --add safe.directory '*' || true
 tar -xf /_cwci_stage/repair.tar -C /_rec/repo
 git -C /_rec/repo init -q --template= .
 git -C /_rec/repo symbolic-ref HEAD refs/heads/main
 git -C /_rec/repo -c core.hooksPath=/dev/null add -f -A
 git -C /_rec/repo -c core.hooksPath=/dev/null -c commit.gpgSign=false -c gc.auto=0 -c user.name=rec -c user.email=rec@local commit -qm rec --allow-empty
 
-# Pre-install standalone pnpm@<pinned> (avoiding Corepack online shim) & warm caches BEFORE Runner.Client
 if find /_rec/repo -maxdepth 3 -name pnpm-lock.yaml 2>/dev/null | grep -q .; then
   npm install -g --force pnpm@{pnpm_ver} || true
   for pdir in $(find /_rec/repo -maxdepth 3 -name pnpm-lock.yaml -exec dirname {{}} \\; 2>/dev/null); do
@@ -1046,11 +1477,9 @@ if find /_rec/repo -maxdepth 3 -name pnpm-lock.yaml 2>/dev/null | grep -q .; the
     (cd "$pdir" && timeout 240 pnpm install --frozen-lockfile --ignore-scripts || timeout 240 pnpm install --ignore-scripts || true)
   done
 fi
-# Pre-install cargo-nextest binary if referenced by repo workflows
 if grep -rqE 'cargo-nextest|cargo nextest' /_cwci_stage/norm_wf /_rec/repo/.github/workflows 2>/dev/null && ! command -v cargo-nextest >/dev/null 2>&1; then
   timeout 120 bash -lc 'curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C /usr/local/bin' || true
 fi
-# Pre-populate PEP 517 build-backend wheels into /opt/wheels when Python is present
 if command -v python3 >/dev/null 2>&1 && find /_rec/repo -maxdepth 3 \\( -name pyproject.toml -o -name requirements.txt -o -name setup.py \\) 2>/dev/null | grep -q .; then
   mkdir -p /opt/wheels /opt/pip-cache
   timeout 180 python3 -m pip download -d /opt/wheels setuptools wheel hatchling flit-core poetry-core 2>/dev/null || true
@@ -1069,6 +1498,7 @@ env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \\
   -W /_cwci_stage/norm_wf \\
   -P ci-runner=-self-hosted \\
   --repository {shlex.quote(row['repository'])} \\
+  -s GITHUB_TOKEN=ghs_offline_dummy_cwci \\
   --local-repository actions/checkout@v4=/_cwci_rt/mirrors/actions/actions__checkout__v4 \\
   --local-repository actions/upload-artifact@v4=/_cwci_rt/mirrors/actions/actions__upload-artifact__v4 \\
   --local-repository actions/download-artifact@v4=/_cwci_rt/mirrors/actions/actions__download-artifact__v4 \\
@@ -1077,13 +1507,11 @@ env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \\
   --log-output-dir /_rec/logs \\
   --runner-directory /_rec/run \\
   --var system.runner.server.allow_dind=false \\
-  push || true
+  push 2>&1 | tee /_rec/rc_out.log || true
 
-# Promote tools installed by setup actions (pnpm, bun, uv, golangci-lint, cargo-nextest, etc.) onto /usr/local/bin
 if [ -d /_rec/run/_tool ]; then
   cp -a /_rec/run/_tool/. /opt/cwci-toolcache/ 2>/dev/null || true
 fi
-# Harvest any wheels downloaded into pip caches during Record-Once into /opt/wheels for offline PIP_FIND_LINKS
 mkdir -p /opt/wheels
 for pcache in /opt/pip-cache /root/.cache/pip; do
   if [ -d "$pcache" ]; then
@@ -1108,9 +1536,37 @@ echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitiz
             stdout=log, stderr=subprocess.STDOUT, check=False, timeout=timeout_sec + 360,
         )
 
+        # Plan B+ fail-open check: auto-drop any opportunistic auxiliary workflow that failed on `right` during Record-Once
+        if aux_wfs and out_meta is not None:
+            rc_res = subprocess.run(
+                ["docker", "exec", cname, "sh", "-c", "cat /_rec/rc_out.log 2>/dev/null || true"],
+                capture_output=True, text=True, timeout=30,
+            )
+            rc_txt = rc_res.stdout or ""
+            dropped_aux: list[str] = []
+            for awf in aux_wfs:
+                awf_doc = load_workflow((dest / "right" / ".github" / "workflows" / awf).read_bytes()) if (dest / "right" / ".github" / "workflows" / awf).is_file() else {}
+                disp_name = str(awf_doc.get("name") or awf)
+                # Runner.Client prints `Workflow <name/file> Completed with Status: Succeeded|Failed`
+                succeeded = False
+                failed = False
+                for ln in rc_txt.splitlines():
+                    if "Workflow " in ln and "Completed with Status:" in ln:
+                        if awf in ln or disp_name in ln:
+                            if "Status: Succeeded" in ln:
+                                succeeded = True
+                            else:
+                                failed = True
+                if failed or (rc_txt.strip() and not succeeded and "Workflow " in rc_txt):
+                    dropped_aux.append(awf)
+            if dropped_aux:
+                out_meta["dropped_aux_workflows"] = dropped_aux
+                log.write(f"[cwci-record-once] Auto-dropped failing auxiliary workflows: {dropped_aux}\n")
+
         # Phase 2: STRICT ZERO-LEAK SANITIZATION + RESET TO CLEAN `fail_sha` + FAIL-CLOSED ASSERTIONS
         sanitize_script = f"""set -euo pipefail
 rm -rf /app /_rec /_work /github /tmp/* /tmp/.[!.]* /var/tmp/* /root/.bash_history /root/.gitconfig /root/.aspnet /var/cache/apt/archives/* /var/lib/apt/lists/* 2>/dev/null || true
+git config --system --add safe.directory '*' || true
 mkdir -p /app
 tar -xf /_cwci_stage/fault.tar -C /app
 cd /app
@@ -1123,7 +1579,6 @@ git remote | xargs -r -n1 git remote remove 2>/dev/null || true
 git reflog expire --expire=now --all
 git gc --force --prune=now --quiet
 
-# Mandatory fail-closed zero-leak assertions before docker commit
 COMMIT_CNT=$(git -C /app rev-list --count HEAD)
 if [ "$COMMIT_CNT" -ne 1 ]; then
   echo "FATAL ZERO-LEAK ASSERTION: expected 1 orphan baseline commit, got $COMMIT_CNT" >&2
@@ -1158,12 +1613,16 @@ echo "[cwci-record-once] Zero-leak assertions PASSED (orphan baseline commit=1, 
             "--change", "LABEL cwci.gha.run=",
             "--change", "ENV CARGO_NET_OFFLINE=true",
             "--change", "ENV NPM_CONFIG_OFFLINE=true",
+            "--change", "ENV npm_config_prefer_offline=true",
+            "--change", "ENV YARN_ENABLE_NETWORK=false",
             "--change", "ENV GOPROXY=file:///go/pkg/mod/cache/download",
             "--change", "ENV GOSUMDB=off",
             "--change", "ENV GOTOOLCHAIN=local",
             "--change", "ENV UV_OFFLINE=1",
             "--change", "ENV PIP_NO_INDEX=1",
             "--change", "ENV YARN_ENABLE_GLOBAL_CACHE=true",
+            "--change", "ENV GRADLE_USER_HOME=/root/.gradle",
+            "--change", "ENV GIT_DISCOVERY_ACROSS_FILESYSTEM=1",
             "--change", "ENV PNPM_STORE_DIR=/opt/npm-cache/pnpm-store",
             "--change", "ENV npm_config_store_dir=/opt/npm-cache/pnpm-store",
             "--change", "ENV npm_config_cache=/opt/npm-cache",
@@ -1177,9 +1636,11 @@ echo "[cwci-record-once] Zero-leak assertions PASSED (orphan baseline commit=1, 
             "--change", "ENV https_proxy=",
             "--change", "ENV HTTP_PROXY=",
             "--change", "ENV HTTPS_PROXY=",
-            cname,
-            final_tag,
         ]
+        for ek, ev in sorted((extra_env or {}).items()):
+            if SAFE_ENV_KEY_RE.match(ek) and ek not in FORBIDDEN_ENV_KEYS and "\n" not in str(ev):
+                commit_cmd.extend(["--change", f"ENV {ek}={ev}"])
+        commit_cmd.extend([cname, final_tag])
         res = subprocess.run(commit_cmd, capture_output=True, text=True, check=True, timeout=300)
         image_id = res.stdout.strip()
         log.write(f"[cwci-record-once] Committed frozen air-gapped runner_image {final_tag} ({image_id})\n")
@@ -1187,6 +1648,393 @@ echo "[cwci-record-once] Zero-leak assertions PASSED (orphan baseline commit=1, 
     finally:
         subprocess.run(["docker", "rm", "-f", cname], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
         shutil.rmtree(stage_dir, ignore_errors=True)
+
+
+def validate_gha_repair_spec(
+    raw: dict[str, Any],
+    *,
+    allowed_aux_workflows: list[str] | None = None,
+) -> dict[str, Any]:
+    """Strictly sanitize LLM incremental environment repair proposals (zero source/test/primary-workflow edits)."""
+    feasible = bool(raw.get("offline_feasible", True))
+    reason = str(raw.get("reason") or "").strip()[:600]
+    apt_pkgs: list[str] = []
+    for p in (raw.get("extra_apt_packages") or ())[:20]:
+        ps = str(p).strip()
+        if SAFE_APT_PKG_RE.match(ps) and ps not in apt_pkgs:
+            apt_pkgs.append(ps)
+
+    cmds: list[str] = []
+    for c in (raw.get("extra_build_cmds") or ())[:4]:
+        cs = str(c).strip()
+        if (
+            cs
+            and "\n" not in cs
+            and len(cs) <= 260
+            and SAFE_EXTRA_CMD_PREFIX_RE.match(cs)
+            and not FORBIDDEN_CMD_RE.search(cs)
+        ):
+            cmds.append(cs)
+
+    env_map: dict[str, str] = {}
+    raw_env = raw.get("extra_env") or []
+    if isinstance(raw_env, dict):
+        raw_env = [f"{k}={v}" for k, v in raw_env.items()]
+    for item in list(raw_env)[:12]:
+        s = str(item).strip()
+        if "=" not in s or "\n" in s or len(s) > 200:
+            continue
+        k, _, v = s.partition("=")
+        k = k.strip()
+        v = v.strip()
+        if SAFE_ENV_KEY_RE.match(k) and k not in FORBIDDEN_ENV_KEYS:
+            env_map[k] = v
+
+    aux_allowed = set(allowed_aux_workflows or ())
+    prune_aux = sorted({str(w).strip() for w in (raw.get("prune_aux_workflows") or ()) if str(w).strip() in aux_allowed})
+
+    return {
+        "offline_feasible": feasible,
+        "reason": reason,
+        "extra_apt_packages": apt_pkgs,
+        "extra_build_cmds": cmds,
+        "extra_env": env_map,
+        "prune_aux_workflows": prune_aux,
+    }
+
+
+def build_gha_incremental_overlay(
+    row: dict[str, Any],
+    fault_tar: Path,
+    prev_tag: str,
+    final_tag: str,
+    repair_spec: dict[str, Any],
+    log,
+    *,
+    timeout_sec: int = 300,
+) -> str:
+    """Fast 15-30s thin-layer `FROM <prev_tag>` environment repair with mandatory zero-leak reset."""
+    from cwci.gha_engine.runner_engine import EnginePaths
+
+    ep = EnginePaths.from_env()
+    work_root = ep.shared_work_root
+    work_root.mkdir(parents=True, exist_ok=True)
+    run_id = hashlib.sha256(f"inc:{row['repository']}:{prev_tag}:{final_tag}:{time.time_ns()}".encode()).hexdigest()[:12]
+    cname = f"cwci-rec-inc-{run_id}"
+    stage_dir = Path(tempfile.mkdtemp(prefix=f"inc_stage_{run_id}_", dir=str(work_root)))
+    shutil.copy2(fault_tar, stage_dir / "fault.tar")
+
+    ms = mirror_settings()
+    proxy_url = os.environ.get("CWCI_GHA_RECORD_PROXY") or os.environ.get("https_proxy") or os.environ.get("http_proxy") or ""
+    if "127.0.0.1" in proxy_url or "localhost" in proxy_url:
+        for djson in (
+            Path("/mnt/sda/home/jiangty9/CrossWorkflowCIBench/dind/etc/daemon.json"),
+            Path("/etc/docker/daemon.json"),
+        ):
+            if djson.is_file():
+                try:
+                    dp = (json.loads(djson.read_text(encoding="utf-8")).get("proxies") or {}).get("https-proxy")
+                    if dp:
+                        proxy_url = str(dp)
+                        break
+                except Exception:
+                    pass
+    no_proxy = os.environ.get("no_proxy") or "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,goproxy.cn,mirrors.aliyun.com,registry.npmmirror.com"
+    pass_prefix = str(row["right"])[:12]
+
+    try:
+        docker_cmd = [
+            "docker", "run", "-d",
+            "--name", cname,
+            "--label", "cwci.gha=1",
+            "--label", f"cwci.gha.run={run_id}",
+            "--cpus", "4",
+            "--memory", "12g",
+            "-e", "DEBIAN_FRONTEND=noninteractive",
+            "-e", "PIP_CACHE_DIR=/opt/pip-cache",
+            "-e", "PIP_NO_INDEX=0",
+            "-e", "UV_OFFLINE=0",
+            "-e", "NPM_CONFIG_OFFLINE=false",
+            "-e", "CARGO_NET_OFFLINE=false",
+            "-e", f"GOPROXY={ms.get('goproxy') or 'https://goproxy.cn,direct'}",
+            "-e", f"NO_PROXY={no_proxy}",
+            "-e", f"no_proxy={no_proxy}",
+            "-v", f"{stage_dir}:/_cwci_stage:ro",
+        ]
+        if proxy_url:
+            docker_cmd.extend([
+                "-e", f"http_proxy={proxy_url}",
+                "-e", f"https_proxy={proxy_url}",
+                "-e", f"HTTP_PROXY={proxy_url}",
+                "-e", f"HTTPS_PROXY={proxy_url}",
+            ])
+        if ms.get("pypi_index"):
+            docker_cmd.extend(["-e", f"PIP_INDEX_URL={ms['pypi_index']}", "-e", f"UV_DEFAULT_INDEX={ms['pypi_index']}"])
+        if ms.get("npm_registry"):
+            docker_cmd.extend(["-e", f"npm_config_registry={ms['npm_registry']}"])
+        docker_cmd.extend([prev_tag, "sleep", str(timeout_sec + 180)])
+        subprocess.run(docker_cmd, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=60)
+
+        apt_pkgs = repair_spec.get("extra_apt_packages") or []
+        extra_cmds = repair_spec.get("extra_build_cmds") or []
+        script_lines = [
+            "set -uo pipefail",
+            "mkdir -p /tmp/inc_work /opt/wheels /opt/pip-cache",
+            "cd /tmp/inc_work",
+            UBUNTU_2404_APT_MIRROR,
+        ]
+        if apt_pkgs:
+            pkg_str = " ".join(shlex.quote(p) for p in apt_pkgs)
+            script_lines.append(
+                f"apt-get update && apt-get install -y --no-install-recommends {pkg_str} || true"
+            )
+        for cmd_str in extra_cmds:
+            script_lines.append(f"({cmd_str}) || true")
+        script_lines.extend([
+            "for pcache in /opt/pip-cache /root/.cache/pip; do",
+            "  if [ -d \"$pcache\" ]; then",
+            "    find \"$pcache\" -type f \\( -name '*.whl' -o -name '*.tar.gz' \\) -exec cp -n {} /opt/wheels/ \\; 2>/dev/null || true",
+            "  fi",
+            "done",
+            "for bindir in /root/.local/bin /root/.cargo/bin /go/bin /opt/venv/bin; do",
+            "  if [ -d \"$bindir\" ]; then",
+            "    for exe in \"$bindir\"/*; do",
+            "      [ -f \"$exe\" ] && [ -x \"$exe\" ] || continue",
+            "      bn=$(basename \"$exe\")",
+            "      [ -e \"/usr/local/bin/$bn\" ] || ln -sf \"$exe\" \"/usr/local/bin/$bn\"",
+            "    done",
+            "  fi",
+            "done",
+        ])
+        subprocess.run(
+            ["docker", "exec", cname, "bash", "-c", "\n".join(script_lines)],
+            stdout=log, stderr=subprocess.STDOUT, check=False, timeout=timeout_sec,
+        )
+
+        sanitize_script = f"""set -euo pipefail
+rm -rf /app /_rec /_work /github /tmp/* /tmp/.[!.]* /var/tmp/* /root/.bash_history /root/.gitconfig /var/cache/apt/archives/* /var/lib/apt/lists/* 2>/dev/null || true
+git config --system --add safe.directory '*' || true
+mkdir -p /app
+tar -xf /_cwci_stage/fault.tar -C /app
+cd /app
+rm -rf .git
+git init -q --template= .
+git symbolic-ref HEAD refs/heads/main
+git -c core.hooksPath=/dev/null add -f -A
+git -c core.hooksPath=/dev/null -c commit.gpgSign=false -c gc.auto=0 -c user.name=Baseline -c user.email=baseline@localhost commit -qm baseline --allow-empty
+git remote | xargs -r -n1 git remote remove 2>/dev/null || true
+git reflog expire --expire=now --all
+git gc --force --prune=now --quiet
+
+COMMIT_CNT=$(git -C /app rev-list --count HEAD)
+[ "$COMMIT_CNT" -eq 1 ] || exit 1
+[ -z "$(git -C /app remote)" ] || exit 1
+if git -C /app log --all --format='%H %s' | grep -qi {shlex.quote(pass_prefix)}; then
+  exit 1
+fi
+echo "[cwci-inc-repair] Thin overlay + zero-leak assertions PASSED."
+"""
+        subprocess.run(
+            ["docker", "exec", cname, "bash", "-c", sanitize_script],
+            stdout=log, stderr=subprocess.STDOUT, check=True, timeout=120,
+        )
+
+        commit_cmd = [
+            "docker", "commit",
+            "--change", "WORKDIR /app",
+            "--change", "LABEL cwci.gha.record=0",
+            "--change", "LABEL cwci.gha.run=",
+            "--change", "ENV CARGO_NET_OFFLINE=true",
+            "--change", "ENV NPM_CONFIG_OFFLINE=true",
+            "--change", "ENV npm_config_prefer_offline=true",
+            "--change", "ENV YARN_ENABLE_NETWORK=false",
+            "--change", "ENV UV_OFFLINE=1",
+            "--change", "ENV PIP_NO_INDEX=1",
+            "--change", "ENV PIP_FIND_LINKS=/opt/wheels",
+            "--change", "ENV GRADLE_USER_HOME=/root/.gradle",
+            "--change", "ENV GIT_DISCOVERY_ACROSS_FILESYSTEM=1",
+            "--change", "ENV http_proxy=",
+            "--change", "ENV https_proxy=",
+            "--change", "ENV HTTP_PROXY=",
+            "--change", "ENV HTTPS_PROXY=",
+        ]
+        for ek, ev in sorted((repair_spec.get("extra_env") or {}).items()):
+            if SAFE_ENV_KEY_RE.match(ek) and ek not in FORBIDDEN_ENV_KEYS and "\n" not in str(ev):
+                commit_cmd.extend(["--change", f"ENV {ek}={ev}"])
+        commit_cmd.extend([cname, final_tag])
+        res = subprocess.run(commit_cmd, capture_output=True, text=True, check=True, timeout=180)
+        image_id = res.stdout.strip()
+        log.write(f"[cwci-inc-repair] Committed thin repaired runner_image {final_tag} from {prev_tag} ({image_id})\n")
+        return image_id
+    finally:
+        subprocess.run(["docker", "rm", "-f", cname], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+        shutil.rmtree(stage_dir, ignore_errors=True)
+
+
+def plan_gha_incremental_repair(
+    row: dict[str, Any],
+    build: Path,
+    ask_fn,
+    *,
+    now: float | None = None,
+) -> dict[str, Any] | None:
+    """Plan at most 2 rounds of thin-layer `FROM <prev_tag>` offline environment repair after failed eval."""
+    now = time.time() if now is None else now
+    folder = build / "workflow-build"
+    receipt_path = folder / "status.json"
+    if not receipt_path.is_file():
+        return None
+    receipt = read(receipt_path)
+    if receipt.get("recipe") != "gha-runner" or receipt.get("state") != "image_ready":
+        return None
+    cur_tag = str(receipt.get("tag") or "")
+    cur_fp = str(receipt.get("fingerprint") or "")
+    if not cur_tag or not cur_fp:
+        return None
+
+    repair_file = folder / "gha-model-repair.json"
+    prev_repair = read(repair_file) if repair_file.is_file() else {}
+    if prev_repair.get("offline_feasible") is False:
+        return None
+    # Wait for image-build to consume an already-planned repair before planning another
+    if prev_repair.get("built_from_fingerprint") == cur_fp:
+        return None
+    cur_round = int(prev_repair.get("round") or 0)
+
+    campaign = auditor.STORE / CAMPAIGN_NAME
+    ev_root = campaign / "evidence"
+    slug_prefix = (
+        row["repository"].lower().replace("/", "-")
+        + "-" + row["wrong"][:8]
+        + "-" + row["right"][:8]
+        + "-" + cur_fp[:10]
+    )
+    if not ev_root.is_dir():
+        return None
+
+    adm_candidates = sorted(
+        ev_root.glob(f"{slug_prefix}*/evaluations/*/admission.json"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    if not adm_candidates:
+        return None
+    adm_path = adm_candidates[0]
+    adm = read(adm_path)
+    adm_status = str(adm.get("status") or "")
+    repairable_statuses = {
+        "nop_offline_env_error",
+        "nop_zero_jobs_executed",
+        "nop_execution_error",
+        "oracle_fail",
+        "oracle_execution_error",
+    }
+    if adm_status not in repairable_statuses:
+        return None
+
+    if cur_round >= MAX_GHA_REPAIR_ROUNDS:
+        stop_doc = {
+            "round": cur_round,
+            "built_from_fingerprint": cur_fp,
+            "prev_tag": cur_tag,
+            "offline_feasible": False,
+            "reason": f"max incremental repair rounds ({MAX_GHA_REPAIR_ROUNDS}) exhausted at {adm_status}",
+            "extra_apt_packages": [],
+            "extra_build_cmds": [],
+            "extra_env": {},
+            "prune_aux_workflows": [],
+            "updated": now,
+        }
+        save(repair_file, stop_doc)
+        return stop_doc
+
+    attempt_file = folder / f"gha-repair-attempt-{cur_fp[:16]}.json"
+    last_attempt = read(attempt_file) if attempt_file.is_file() else {}
+    if last_attempt.get("retry_after", 0) > now:
+        return None
+
+    eval_dir = adm_path.parent
+    failed_role = "oracle" if adm_status.startswith("oracle") else "nop"
+    role_json = eval_dir / f"{failed_role}.json"
+    ci_tail = ""
+    if role_json.is_file():
+        rdoc = read(role_json)
+        res_p = rdoc.get("result")
+        if res_p:
+            ci_log_p = Path(res_p).parent / "verifier" / "gha_logs" / "ci_evaluation.log"
+            if ci_log_p.is_file():
+                lines = ci_log_p.read_text(encoding="utf-8", errors="replace").splitlines()
+                ci_tail = "\n".join(lines[-120:])
+
+    aux_wfs = list(receipt.get("auxiliary_workflows") or [])
+    prompt = (
+        "Diagnose why this air-gapped Ubuntu 24.04 GitHub Actions container environment failed "
+        f"({adm_status}) and propose ONLY clean system/toolchain/cache additions so real CI executes offline.\n"
+        "STRICT RULES:\n"
+        "1. NEVER modify repository source code, tests, assertions, or primary workflows.\n"
+        "2. Set offline_feasible=false if failure requires GPU/CUDA/KVM, eBPF/CAP_SYS_ADMIN/privileged kernel, "
+        "paid external cloud API keys, or macOS/Windows.\n"
+        "3. Otherwise set offline_feasible=true and list missing Ubuntu 24.04 apt packages in extra_apt_packages, "
+        "optional global tool/wheel commands in extra_build_cmds (ONLY apt-get/pip download -d /opt/wheels/"
+        "pip install/uv/npm install -g/cargo install/go install/composer global/ln -sf/git config --system), "
+        "KEY=VALUE entries in extra_env, and any broken auxiliary workflows from auxiliary_workflows in prune_aux_workflows.\n\n"
+        + json.dumps(
+            {
+                "repository": row["repository"],
+                "admission_status": adm_status,
+                "ecosystems": receipt.get("ecosystems") or {},
+                "primary_workflows": receipt.get("primary_workflows") or receipt.get("gha_workflows") or [],
+                "auxiliary_workflows": aux_wfs,
+                "ci_evaluation_log_tail": ci_tail[-12000:],
+            },
+            ensure_ascii=False,
+        )
+    )
+    try:
+        raw_res = ask_fn(prompt, GHA_REPAIR_SCHEMA)
+        clean = validate_gha_repair_spec(raw_res, allowed_aux_workflows=aux_wfs)
+    except Exception as exc:
+        att = int(last_attempt.get("attempt") or 0) + 1
+        save(
+            attempt_file,
+            {
+                "attempt": att,
+                "error": f"{type(exc).__name__}: {str(exc)[:240]}",
+                "retry_after": now + min(1800, 60 * (2 ** min(att - 1, 4))),
+            },
+        )
+        return None
+
+    # Merge cumulative apt packages / env from prior round so fallback rebuilds retain them
+    merged_apt = sorted(set(prev_repair.get("extra_apt_packages") or []) | set(clean["extra_apt_packages"]))
+    merged_env = {**(prev_repair.get("extra_env") or {}), **clean["extra_env"]}
+    merged_prune = sorted(set(prev_repair.get("prune_aux_workflows") or []) | set(clean["prune_aux_workflows"]))
+    has_delta = bool(
+        clean["extra_apt_packages"]
+        or clean["extra_build_cmds"]
+        or clean["extra_env"]
+        or clean["prune_aux_workflows"]
+    )
+    if clean["offline_feasible"] and not has_delta:
+        clean["offline_feasible"] = False
+        clean["reason"] = f"no actionable offline repair delta proposed for {adm_status}: {clean['reason']}"
+
+    out_doc = {
+        "round": cur_round + 1,
+        "built_from_fingerprint": cur_fp,
+        "prev_tag": cur_tag,
+        "offline_feasible": clean["offline_feasible"],
+        "reason": clean["reason"],
+        "delta_apt_packages": clean["extra_apt_packages"],
+        "delta_build_cmds": clean["extra_build_cmds"],
+        "extra_apt_packages": merged_apt,
+        "extra_build_cmds": clean["extra_build_cmds"],
+        "extra_env": merged_env,
+        "prune_aux_workflows": merged_prune,
+        "updated": now,
+    }
+    save(repair_file, out_doc)
+    return out_doc
 
 
 def build_gha_image(
@@ -1210,52 +2058,103 @@ def build_gha_image(
     if (
         previous.get("state") in ("image_ready", "filtered_out")
         or previous.get("retry_after", 0) > time.time()
-        or (previous.get("state") == "build_failed" and previous.get("attempt", 0) >= 3)
+        or (previous.get("state") == "build_failed" and previous.get("attempt", 0) >= 2)
     ):
         return previous
 
-    wf_names, jobs_map, historical_fragments = select_target_workflows_and_jobs(dest, row, candidates, scope)
-    if not wf_names:
+    repair_file = package / "gha-model-repair.json"
+    repair_doc = read(repair_file) if repair_file.is_file() else {}
+    if repair_doc.get("offline_feasible") is False:
         out = dict(
             pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
-            recipe="gha-runner", state="unsupported", reason="no target workflows found for gha-runner",
+            recipe="gha-runner", state="filtered_out", gha_prefiltered_v6=True,
+            reason=f"gha_repair_infeasible: {str(repair_doc.get('reason') or '')[:240]}",
             updated=time.time(),
         )
         save(receipt, out)
         return out
 
-    # Collect target workflow YAML texts
+    primary_wfs, jobs_map, historical_fragments = select_target_workflows_and_jobs(dest, row, candidates, scope)
+    if not primary_wfs:
+        out = dict(
+            pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
+            recipe="gha-runner", state="filtered_out", gha_prefiltered_v6=True,
+            reason="no target workflows found for gha-runner",
+            updated=time.time(),
+        )
+        save(receipt, out)
+        return out
+
+    # Pre-Build Hard Pre-Filter on primary workflows & target jobs (<0.1s, saves 10-15m wasted builds)
     wf_texts: dict[str, str] = {}
     for wf_rel in sorted(set(row["workflows"].keys())):
         wf_file = dest / "wrong" / wf_rel
         if wf_file.is_file():
-            wf_texts[wf_rel] = wf_file.read_text(encoding="utf-8", errors="replace")
+            wtxt = wf_file.read_text(encoding="utf-8", errors="replace")
+            wf_texts[wf_rel] = wtxt
+            wf_base = Path(wf_rel).name
+            infeas = check_workflow_offline_infeasible(
+                wtxt,
+                repo_slug=row["repository"],
+                target_job_names=jobs_map.get(wf_base),
+            )
+            if infeas:
+                out = dict(
+                    pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
+                    recipe="gha-runner", state="filtered_out", gha_prefiltered_v6=True,
+                    reason=f"prebuild_offline_infeasible ({wf_base}): {infeas}",
+                    updated=time.time(),
+                )
+                save(receipt, out)
+                return out
 
+    # Plan B+: opportunistically attach up to 2 lightweight auxiliary workflows (minus any pruned ones)
+    pruned_aux = set(repair_doc.get("prune_aux_workflows") or ())
+    aux_wfs, aux_jobs = select_auxiliary_workflows(dest, primary_wfs, max_aux=2)
+    aux_wfs = [w for w in aux_wfs if w not in pruned_aux]
+    for awf in aux_wfs:
+        if awf in aux_jobs:
+            jobs_map[awf] = aux_jobs[awf]
+    all_wfs = list(primary_wfs) + [w for w in aux_wfs if w not in primary_wfs]
+
+    matrix_pin = extract_auto_matrix_pin(dest, all_wfs, jobs_map, candidates)
     eco = detect_repo_ecosystems(dest / "source.git", row["wrong"], wf_texts, candidates)
+    if repair_doc.get("extra_apt_packages"):
+        eco["apt_packages"] = sorted(set(eco.get("apt_packages") or []) | set(repair_doc["extra_apt_packages"]))
 
-    # Dry-run normalizer on `wrong` tree to discover service images and validate at least 1 kept workflow
+    # Static Normalizer + Zero-Job Pre-Check on `wrong` tree
     norm_check_dir = package / "gha-norm-check"
     norm_report = normalize_repo_workflows(
         dest / "wrong",
         norm_check_dir,
         runner_label="ci-runner",
         use_prebaked_toolchains=True,
-        allowed_workflows=wf_names,
+        allowed_workflows=all_wfs,
         allowed_jobs=jobs_map or None,
+        matrix_pin=matrix_pin or None,
         normalize_local_actions_in_place=False,
     )
-    kept_wfs = [w["file"] for w in norm_report.get("workflows", []) if w.get("status") == "kept"]
-    if not kept_wfs:
+    kept_wfs: list[str] = []
+    primary_kept_jobs = 0
+    for w in norm_report.get("workflows", []):
+        if w.get("status") == "kept":
+            kjobs = [j for j in (w.get("jobs") or []) if j.get("status") == "kept"]
+            if kjobs:
+                kept_wfs.append(w["file"])
+                if w["file"] in primary_wfs:
+                    primary_kept_jobs += len(kjobs)
+    if not kept_wfs or primary_kept_jobs == 0:
         reasons = "; ".join(f"{w['file']}: {w.get('reason')}" for w in norm_report.get("workflows", []))
         out = dict(
             pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
-            recipe="gha-runner", state="unsupported",
-            reason=f"gha normalizer kept 0 workflows ({reasons[:240]})",
+            recipe="gha-runner", state="filtered_out", gha_prefiltered_v6=True,
+            reason=f"static_zero_executable_jobs ({reasons[:220]})",
             updated=time.time(),
         )
         save(receipt, out)
         return out
 
+    kept_aux_wfs = [w for w in aux_wfs if w in kept_wfs]
     frozen_scope = dest / "workflow-scopes" / (scope["fingerprint"] + ".json")
     coverage = dict(
         required=scope.get("required") or sorted(set(row["workflows"].keys())),
@@ -1277,9 +2176,14 @@ def build_gha_image(
         coverage=coverage,
         generation=str(frozen),
         ecosystems=eco,
+        primary_workflows=[w for w in primary_wfs if w in kept_wfs],
+        auxiliary_workflows=kept_aux_wfs,
         gha_workflows=kept_wfs,
-        gha_jobs=jobs_map,
+        gha_jobs={k: v for k, v in jobs_map.items() if k in kept_wfs},
+        matrix_pin=matrix_pin,
+        external_actions=norm_report.get("discovered_external_actions") or [],
         historical_fragments=historical_fragments,
+        repair_round=int(repair_doc.get("round") or 0),
         attempt=attempt,
         started=time.time(),
         log=str(logpath),
@@ -1288,6 +2192,9 @@ def build_gha_image(
 
     try:
         with logpath.open("w") as log:
+            # Pre-cache any 3rd-party GitHub Action tarballs into shared `tarballs_dir`
+            ensure_cached_external_actions(norm_report.get("discovered_external_actions") or [], log)
+
             # Pre-pull any service images into DinD so airgap_docker_shim finds them locally
             svc_overrides: dict[str, str] = {}
             for svc_img in norm_report.get("discovered_service_images", []):
@@ -1304,7 +2211,6 @@ def build_gha_image(
             if context.exists():
                 shutil.rmtree(context)
             context.mkdir(parents=True)
-            common["bases"] = generate_gha_dockerfile(context, eco, base_fn, log)
 
             for side, filename in (("wrong", "fault.tar"), ("right", "repair.tar")):
                 with (context / filename).open("wb") as stream:
@@ -1315,6 +2221,36 @@ def build_gha_image(
 
             tag = "hardci-gha:" + hashlib.sha256(fingerprint.encode()).hexdigest()[:20]
             warm_mode = os.environ.get("HARDCI_GHA_WARM_MODE", "record_once").strip().lower()
+
+            # Fast 15-30s Thin-Layer Incremental Overlay if `prev_tag` is still resident in DinD
+            prev_tag = str(repair_doc.get("prev_tag") or "")
+            can_thin_overlay = False
+            if repair_doc.get("offline_feasible") and prev_tag and prev_tag != tag:
+                insp = subprocess.run(
+                    ["docker", "image", "inspect", "--format", "{{.Id}}", prev_tag],
+                    capture_output=True, text=True, timeout=15,
+                )
+                can_thin_overlay = (insp.returncode == 0 and bool(insp.stdout.strip()))
+
+            if can_thin_overlay:
+                save(receipt, dict(common, state="building", tag=tag, warm_mode="incremental_overlay"))
+                thin_spec = {
+                    "extra_apt_packages": repair_doc.get("delta_apt_packages") or repair_doc.get("extra_apt_packages") or [],
+                    "extra_build_cmds": repair_doc.get("delta_build_cmds") or repair_doc.get("extra_build_cmds") or [],
+                    "extra_env": repair_doc.get("extra_env") or {},
+                }
+                image_id = build_gha_incremental_overlay(
+                    row, context / "fault.tar", prev_tag, tag, thin_spec, log,
+                )
+                common["bases"] = prior_receipt.get("bases") or {}
+                done_doc = dict(
+                    common, state="image_ready", tag=tag, image=image_id,
+                    warm_mode="incremental_overlay", finished=time.time(),
+                )
+                save(receipt, done_doc)
+                return done_doc
+
+            common["bases"] = generate_gha_dockerfile(context, eco, base_fn, log)
             save(receipt, dict(common, state="building", tag=tag, warm_mode=warm_mode))
             build_env = {**os.environ, "DOCKER_BUILDKIT": "1"}
             if warm_mode == "record_once":
@@ -1325,7 +2261,6 @@ def build_gha_image(
                          "-t", base_tag, str(context)],
                         stdout=log, stderr=subprocess.STDOUT, check=True, timeout=600, env=build_env,
                     )
-                    # Copy cgroup-nproc and harbor-sudo into base_tag via a tiny 1s overlay build before recording
                     rec_ctx = package / "gha-rec-base"
                     if rec_ctx.exists():
                         shutil.rmtree(rec_ctx)
@@ -1344,10 +2279,23 @@ def build_gha_image(
                         ["docker", "build", "--pull=false", "--progress=plain", "-t", base_tag, str(rec_ctx)],
                         stdout=log, stderr=subprocess.STDOUT, check=True, timeout=180, env=build_env,
                     )
+                    rec_meta: dict[str, Any] = {}
                     image_id = record_once_freeze_image(
-                        row, dest, context, base_tag, tag, kept_wfs, jobs_map, log,
+                        row, dest, context, base_tag, tag, kept_wfs, common["gha_jobs"], log,
                         timeout_sec=int(os.environ.get("HARDCI_GHA_RECORD_TIMEOUT", "900")),
+                        matrix_pin=matrix_pin or None,
+                        aux_wfs=kept_aux_wfs,
+                        extra_env=repair_doc.get("extra_env") or None,
+                        out_meta=rec_meta,
                     )
+                    dropped_aux = set(rec_meta.get("dropped_aux_workflows") or ())
+                    if dropped_aux:
+                        common["dropped_aux_workflows"] = sorted(dropped_aux)
+                        common["auxiliary_workflows"] = [w for w in kept_aux_wfs if w not in dropped_aux]
+                        common["gha_workflows"] = [w for w in kept_wfs if w not in dropped_aux]
+                        common["gha_jobs"] = {
+                            k: v for k, v in common["gha_jobs"].items() if k not in dropped_aux
+                        }
                 finally:
                     subprocess.run(["docker", "image", "rm", "-f", base_tag], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             else:
@@ -1538,6 +2486,7 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
         all_wrong_tests = [f for f in _git_ls_tree(build / "source.git", row["wrong"]) if test_path(f)]
         changed_test_set = set(test_files_changed)
         protected_test_files = sorted(f for f in all_wrong_tests if f not in changed_test_set)
+        always_run_probe = bool(probe) and (bool(touches_workflow) or not bool(protected_test_files))
         verify_spec: dict[str, Any] = {
             "task_id": slug,
             "repo_slug": row["repository"],
@@ -1548,11 +2497,13 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
             "service_image_overrides": receipt.get("service_image_overrides") or {},
             "allow_workflow_edits": bool(touches_workflow),
             "protected_test_files": protected_test_files,
-            "always_run_test_probe": bool(probe),
+            "always_run_test_probe": always_run_probe,
             "test_execution_probe": probe,
             "parallel": 4,
             "timeout_sec": 540,
         }
+        if receipt.get("matrix_pin"):
+            verify_spec["matrix_pin"] = receipt["matrix_pin"]
         if ot_count > 0:
             verify_spec["official_tests_tar"] = "/tests/official_tests.tar"
         (staging / "tests" / "verify_spec.json").write_text(
@@ -1563,11 +2514,48 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
         (staging / "tests" / "test.sh").chmod(0o755)
         (staging / "tests" / "docker-compose.yaml").write_text(VERIFIER_COMPOSE_YAML, encoding="utf-8")
 
+        # Bundle any cached external 3rd-party Action tarballs (<=4MB each, <=8MB total) for 100% portable offline eval
+        extra_tarballs_path = staging / "tests" / "extra_action_tarballs.tar"
+        extra_tb_count = 0
+        ext_acts = receipt.get("external_actions") or []
+        if ext_acts:
+            from cwci.gha_engine.runner_engine import EnginePaths
+            tdir = EnginePaths.from_env().tarballs_dir
+            bundled_bytes = 0
+            to_bundle: list[tuple[str, Path]] = []
+            for raw_act in sorted(set(ext_acts)):
+                if "@" not in raw_act:
+                    continue
+                repo_part, ref = raw_act.rsplit("@", 1)
+                segs = [s for s in repo_part.strip("/").split("/") if s]
+                if len(segs) < 2:
+                    continue
+                owner, repo = segs[0], segs[1]
+                safe_ref = re.sub(r"[^A-Za-z0-9._-]+", "_", ref.strip())
+                tb_file = tdir / owner / repo / f"{safe_ref}.tar.gz"
+                if tb_file.is_file():
+                    sz = tb_file.stat().st_size
+                    if 256 < sz <= 4 * 1024 * 1024 and bundled_bytes + sz <= 8 * 1024 * 1024:
+                        to_bundle.append((f"{owner}/{repo}/{safe_ref}.tar.gz", tb_file))
+                        bundled_bytes += sz
+            if to_bundle:
+                with tarfile.open(extra_tarballs_path, "w") as tf_act:
+                    for arcname, fpath in to_bundle:
+                        tf_act.add(str(fpath), arcname=arcname)
+                extra_tb_count = len(to_bundle)
+
         copy_files = ["test.sh", "verify_spec.json"]
         if ot_count > 0:
             copy_files.append("official_tests.tar")
+        if extra_tb_count > 0:
+            copy_files.append("extra_action_tarballs.tar")
+        unpack_cmd = (
+            " && mkdir -p /opt/cwci_gha/mirrors/tarballs && tar -xf /tests/extra_action_tarballs.tar -C /opt/cwci_gha/mirrors/tarballs"
+            if extra_tb_count > 0
+            else ""
+        )
         (staging / "tests" / "Dockerfile").write_text(
-            f"FROM {GHA_VERIFIER_IMAGE}\nCOPY {' '.join(copy_files)} /tests/\nRUN chmod +x /tests/test.sh\n",
+            f"FROM {GHA_VERIFIER_IMAGE}\nCOPY {' '.join(copy_files)} /tests/\nRUN chmod +x /tests/test.sh{unpack_cmd}\n",
             encoding="utf-8",
         )
 
@@ -1639,6 +2627,19 @@ command = "git -C /app add -N . && git -C /app diff HEAD > /tmp/agent_diff.patch
             if temp_control.exists():
                 shutil.rmtree(temp_control)
 
+        target_job_names: list[str] = []
+        for cand in candidates:
+            tj = str((cand.get("target_job") or {}).get("name") or "").strip()
+            if tj and tj not in target_job_names:
+                target_job_names.append(tj)
+            for wfe in (cand.get("workflows") or []):
+                if isinstance(wfe, dict):
+                    for fj in (wfe.get("fault_jobs") or []):
+                        if isinstance(fj, dict) and fj.get("conclusion") == "failure" and fj.get("name"):
+                            fn = str(fj["name"]).strip()
+                            if fn and fn not in target_job_names:
+                                target_job_names.append(fn)
+
         save(
             staging / "environment.lock.json",
             dict(
@@ -1651,6 +2652,8 @@ command = "git -C /app add -N . && git -C /app diff HEAD > /tmp/agent_diff.patch
                 bases=receipt.get("bases") or {},
                 network="none",
                 historical_fragments=receipt.get("historical_fragments") or [],
+                patched_files=changed_files,
+                target_job_names=target_job_names,
                 coverage=receipt.get("coverage") or {},
                 developer_task=str(control),
                 workflows=sorted(row["workflows"]),
@@ -1666,8 +2669,52 @@ command = "git -C /app add -N . && git -C /app diff HEAD > /tmp/agent_diff.patch
             shutil.rmtree(staging)
 
 
+_GENERIC_STEMS = {
+    "main", "index", "mod", "lib", "init", "__init__", "utils", "util",
+    "common", "config", "types", "errors", "error", "client", "server", "test", "tests",
+}
+
+
+def _matches_l2_gha_anchor(ci_log: str, ci_eval: dict[str, Any], cfg: dict[str, Any]) -> bool:
+    """Calibrated L2 anchor when container compiler/runner formatting differs from GitHub's cloud snippet."""
+    if not ci_log.strip():
+        return False
+    log_low = ci_log.lower()
+
+    # Check 1: Does CI output mention any non-generic modified source/test file path or stem?
+    for rel in (cfg.get("patched_files") or ()):
+        rel_s = str(rel).strip()
+        if not rel_s or rel_s.startswith(".github/"):
+            continue
+        bn = Path(rel_s).name.lower()
+        stem = Path(rel_s).stem.lower()
+        if rel_s.lower() in log_low or (len(bn) >= 7 and bn in log_low):
+            return True
+        if len(stem) >= 6 and stem not in _GENERIC_STEMS and stem in log_low:
+            return True
+
+    # Check 2: Did the exact historical target job execute and fail (`Completed with Status: Failed`)?
+    failed_outcomes = [
+        str(o).lower() for o in (ci_eval.get("job_outcomes") or ())
+        if "status: failed" in str(o).lower()
+    ]
+    if failed_outcomes:
+        for tname in (cfg.get("target_job_names") or ()):
+            tl = str(tname).split("(", 1)[0].strip().lower()
+            if len(tl) >= 3 and any(tl in fo for fo in failed_outcomes):
+                return True
+        # Single-target-job workflow where the failing job ran and failed cleanly without infra errors
+        gha_jobs = (cfg.get("stage2_checklist") or {}).get("jobs") or {}
+        for jids in gha_jobs.values():
+            for jid in (jids or ()):
+                jl = str(jid).strip().lower()
+                if len(jl) >= 3 and any(jl in fo for fo in failed_outcomes):
+                    return True
+    return False
+
+
 def assess_gha_side(side: str, wanted: int, jobs: Path, cfg: dict[str, Any]) -> str:
-    """Assess nop/oracle/developer Harbor Separate-Verifier result with historical diagnostic anchor verification."""
+    """Assess nop/oracle/developer Harbor Separate-Verifier result with calibrated L1+L2 diagnostic verification."""
     from cwci import packager as _packager
 
     f = jobs / (side + ".json")
@@ -1693,11 +2740,12 @@ def assess_gha_side(side: str, wanted: int, jobs: Path, cfg: dict[str, Any]) -> 
             return "nop_zero_jobs_executed"
         ci_log_file = logs_dir / "gha_logs" / "ci_evaluation.log"
         ci_log = ci_log_file.read_text(encoding="utf-8", errors="replace") if ci_log_file.is_file() else ""
-        if _packager.OFFLINE_ENV_ERROR_RE.search(ci_log):
+        if _packager.OFFLINE_ENV_ERROR_RE.search(ci_log) or GHA_SETUP_INFRA_ERROR_RE.search(ci_log):
             return "nop_offline_env_error"
         fragments = cfg.get("historical_fragments") or []
         if fragments and not _packager._matches_historical_diagnostic(ci_log, fragments):
-            return "historical_diagnostic_mismatch"
+            if not _matches_l2_gha_anchor(ci_log, ci_eval, cfg):
+                return "historical_diagnostic_mismatch"
         return "ok"
 
     # oracle & developer MUST have PASS verdict (and probe passed when configured)

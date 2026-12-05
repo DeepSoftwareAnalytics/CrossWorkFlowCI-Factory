@@ -440,9 +440,19 @@ def protected_hardci_env_tags(state_dir: Path) -> set[str]:
                 for a in adm_files
             ):
                 keep.add(tag)
+            elif tag.startswith("hardci-gha:") and any(
+                str(_read_json(a, {}).get("status") or "") in (
+                    "nop_offline_env_error", "nop_zero_jobs_executed", "nop_execution_error",
+                    "oracle_fail", "oracle_execution_error",
+                ) and (now - a.stat().st_mtime) < 600
+                for a in adm_files
+            ):
+                # Keep repairable GHA images for 10m so model-build -> FROM <prev_tag> overlay hits cache
+                keep.add(tag)
             else:
                 completed_tags.add(tag)
-    # Also keep any recently built (< 30m) image_ready tag not yet published/evaluated
+    # Also keep any recently built (< 30m) image_ready tag not yet published/evaluated,
+    # and any `prev_tag` actively referenced by a pending (< 15m) gha-model-repair.json
     builds_dir = state_dir / "harbor-intake" / "builds"
     if builds_dir.is_dir():
         for st_file in builds_dir.glob("*/*/workflow-build/status.json"):
@@ -455,6 +465,17 @@ def protected_hardci_env_tags(state_dir: Path) -> set[str]:
                 and (now - float(st.get("finished") or st.get("updated") or 0)) < 1800
             ):
                 keep.add(tag)
+            rep_file = st_file.parent / "gha-model-repair.json"
+            if rep_file.is_file():
+                rep = _read_json(rep_file, {})
+                prev_t = rep.get("prev_tag")
+                if (
+                    rep.get("offline_feasible") is True
+                    and prev_t
+                    and prev_t != tag
+                    and (now - float(rep.get("updated") or 0)) < 900
+                ):
+                    keep.add(prev_t)
     return keep
 
 

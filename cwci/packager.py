@@ -1386,7 +1386,10 @@ def build(row):
     identity_parts = [IMAGE_COMPILER_VERSION, key, src["trees"], sorted(src["workflows"]), scope["fingerprint"], approved_adapters,
                       [hashlib.sha256(data).hexdigest() for data in materials]]
     if engine_mode in ("gha", "hybrid"):
-        identity_parts.append(f"engine:{engine_mode}:v5")
+        identity_parts.append(f"engine:{engine_mode}:v6")
+        gha_repair_file = dest / "workflow-build" / "gha-model-repair.json"
+        if gha_repair_file.is_file():
+            identity_parts.append("gha_repair:" + hashlib.sha256(gha_repair_file.read_bytes()).hexdigest())
     identity = json.dumps(identity_parts, sort_keys=True)
 
     fingerprint = hashlib.sha256(identity.encode()).hexdigest()
@@ -1627,7 +1630,7 @@ def run_image_queue(follow):
             pkg_dir = Path(__file__).resolve().parent
             policy = tuple(
                 (name, (pkg_dir / name).stat().st_mtime_ns)
-                for name in ("compiler.py", "core.py", "packager.py", "runtimes.py")
+                for name in ("compiler.py", "core.py", "packager.py", "runtimes.py", "gha_packager.py")
                 if (pkg_dir / name).is_file()
             )
             active_repos = {}
@@ -1652,10 +1655,14 @@ def run_image_queue(follow):
                     continue
                 package = dest/"workflow-build"
                 status = read(package/"status.json") if (package/"status.json").exists() else {}
-                if status.get("state") == "filtered_out" and status.get("compiler") == IMAGE_COMPILER_VERSION and seen.get(key):
+                if (
+                    status.get("state") == "filtered_out"
+                    and status.get("compiler") == IMAGE_COMPILER_VERSION
+                    and (seen.get(key) or status.get("gha_prefiltered_v6"))
+                ):
                     continue
                 inputs = [Path(p) for p in set(row["workflows"].values())]
-                inputs += [source,dest/"workflow-scope.json",package/"model-conversion.json"]
+                inputs += [source, dest / "workflow-scope.json", package / "model-conversion.json", package / "gha-model-repair.json"]
                 stamp = (policy,tuple((str(p),p.stat().st_mtime_ns) for p in sorted(inputs) if p.is_file()))
                 compiler_upgraded = status.get("state") in ("build_failed", "unsupported", "filtered_out") and status.get("compiler") != IMAGE_COMPILER_VERSION
                 retry_due = (
@@ -1878,7 +1885,10 @@ def archive_and_reclaim_image(cfg, image_id, is_accepted, in_use_ids):
     """When HARDCI_IMAGE_ARCHIVE_DIR is set, archive accepted images to disk and reclaim finished tags."""
     archive_root = os.environ.get("HARDCI_IMAGE_ARCHIVE_DIR")
     tag = cfg.get("image_tag")
-    if not archive_root or not tag or not tag.startswith("hardci-env:"):
+    if not archive_root or not tag or not tag.startswith(("hardci-env:", "hardci-gha:")):
+        return
+    if tag.startswith("hardci-gha:") and not is_accepted:
+        # Leave rejected hardci-gha:* reclamation to gc.py's 10m repair window so FROM <prev_tag> hits cache
         return
     insp = subprocess.run(["docker", "image", "inspect", "--format", "{{.Id}}", tag],
                           capture_output=True, text=True)

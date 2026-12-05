@@ -27,13 +27,46 @@ import yaml
 
 NON_LINUX_RE = re.compile(r"(macos|darwin|osx|windows|win32|win64|msvc|openbsd|freebsd)", re.I)
 NON_X64_RE = re.compile(r"(aarch64|arm64|ubuntu-[0-9.]+-arm|armv7|i686|riscv64|s390x|ppc64)", re.I)
+CLOUD_WORKFLOW_FILE_RE = re.compile(
+    r"(^(?:security|codeql|scorecard|trivy|snyk|osv|dependabot|release|deploy|publish|stale|labeler|cla)(?:[-_.]|\.ya?ml$)"
+    r"|[-_.](?:security|codeql|scorecard|trivy|snyk|osv|release|deploy|publish)\.ya?ml$)",
+    re.I,
+)
 CLOUD_JOB_NAME_RE = re.compile(
     r"(^publish$|^release|deploy|gh-pages|pages|codecov|coveralls|labeler|stale|cla|"
     r"welcome|triage|comment|sponsor|dependabot|renovate|sbom|attest|cloud-test|staging|"
-    r"pr-title|ai-review|copilot|audit-pr)",
+    r"pr-title|ai-review|copilot|audit-pr|osv-scanner|dependency-scan|vulnerability|"
+    r"trivy|snyk|codeql|scorecard|cargo-deny)",
     re.I,
 )
 EXTERNAL_SECRET_RE = re.compile(r"secrets\.([A-Za-z0-9_]+)")
+
+HARD_INFEASIBLE_REPO_RE = re.compile(
+    r"(^isaac-sim/|/isaaclab$|^derv82/wifit|android-emulator)",
+    re.I,
+)
+HARD_INFEASIBLE_GPU_HW_RE = re.compile(
+    r"(\bnvidia-smi\b|--gpus\b|\bcuda[-_a-z0-9]*\b|\brocm\b|\bvulkan-sdk\b|/dev/kvm\b"
+    r"|\bavdmanager\b|\bemulator\s+-avd\b|\baircrack-ng\b|\bwifite\b)",
+    re.I,
+)
+HARD_INFEASIBLE_KERNEL_RE = re.compile(
+    r"(\bbpftool\b|\bbpftrace\b|\bCAP_SYS_ADMIN\b|\bCAP_SYS_NICE\b|\bCAP_BPF\b"
+    r"|--privileged\b|privileged:\s*true\b|\bmodprobe\s+[a-z0-9_-]+"
+    r"|\binsmod\s+|\bkind\s+create\s+cluster\b|\bminikube\s+start\b|\bk3d\s+cluster\s+create\b"
+    r"|\bgenerate-obi-tests\b)",
+    re.I,
+)
+HARD_INFEASIBLE_GUI_RE = re.compile(
+    r"(\bBundle\s+CEF\b|\blibwebkit2gtk\b|\bwebkit2gtk-4\b|\btauri-apps/tauri-action\b)",
+    re.I,
+)
+PAID_CLOUD_SECRET_RE = re.compile(
+    r"secrets\.(OPENAI_API_KEY|ANTHROPIC_API_KEY|GEMINI_API_KEY|COHERE_API_KEY|"
+    r"AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|AWS_ROLE_TO_ASSUME|"
+    r"GOOGLE_APPLICATION_CREDENTIALS|GCP_SA_KEY|AZURE_CREDENTIALS|AZURE_CLIENT_SECRET|"
+    r"E2B_API_KEY|MODAL_TOKEN|BROWSERBASE_API_KEY)\b"
+)
 
 CLOUD_ONLY_ACTIONS = {
     "codecov/codecov-action",
@@ -55,6 +88,16 @@ CLOUD_ONLY_ACTIONS = {
     "docker/setup-buildx-action",
     "docker/setup-qemu-action",
     "jlumbroso/free-disk-space",
+    "google/osv-scanner-action",
+    "aquasecurity/trivy-action",
+    "snyk/actions",
+    "ossf/scorecard-action",
+    "anchore/scan-action",
+    "returntocorp/semgrep-action",
+    "pypa/gh-action-pypi-publish",
+    "softprops/action-gh-release",
+    "changesets/action",
+    "release-drafter/release-drafter",
 }
 
 LOCAL_MIRRORED_ACTIONS = {
@@ -91,6 +134,9 @@ PREBAKED_SETUP_ACTIONS = {
     "snok/install-poetry",
     "deadsnakes/action",
     "pnpm/action-setup",
+    "pnpm/setup",
+    "foundry-rs/foundry-toolchain",
+    "taiki-e/cargo-binstall",
     "oven-sh/setup-bun",
     "shivammathur/setup-php",
     "ruby/setup-ruby",
@@ -157,6 +203,77 @@ def _job_uses_external_secrets(job_obj: Any) -> list[str]:
     found = set(EXTERNAL_SECRET_RE.findall(blob))
     found.discard("GITHUB_TOKEN")
     return sorted(found)
+
+
+def check_workflow_offline_infeasible(
+    wf_text: str,
+    *,
+    repo_slug: str = "",
+    target_job_names: list[str] | None = None,
+) -> str | None:
+    """Fast static pre-filter rejecting GPU/emulator, eBPF/kernel-priv, paid-API, or heavy-GUI workflows."""
+    if repo_slug and HARD_INFEASIBLE_REPO_RE.search(repo_slug):
+        return f"infeasible_repo:{repo_slug}"
+    try:
+        doc = _yaml_load(wf_text)
+    except Exception:
+        return "invalid_workflow_yaml"
+    jobs = doc.get("jobs") if isinstance(doc, dict) else None
+    if not isinstance(jobs, dict) or not jobs:
+        return None
+
+    target_lows = [t.lower().strip() for t in (target_job_names or ()) if t and t.strip()]
+    inspected_blobs: list[tuple[str, str]] = []
+    for jid, jdef in jobs.items():
+        if not isinstance(jdef, dict):
+            continue
+        jdisp = str(jdef.get("name") or jid).lower()
+        if target_lows:
+            jprefix = re.split(r"\$\{\{", jdisp, 1)[0].strip()
+            matched = any(
+                tl == jid.lower()
+                or tl == jdisp
+                or tl.startswith(jdisp + " (")
+                or tl.startswith(jid.lower() + " (")
+                or (len(jprefix) >= 5 and tl.startswith(jprefix))
+                for tl in target_lows
+            )
+            if not matched:
+                continue
+        elif _is_non_linux_runner(jdef.get("runs-on")) or CLOUD_JOB_NAME_RE.search(str(jid)):
+            continue
+        inspected_blobs.append((str(jid), yaml.safe_dump(jdef, sort_keys=False)))
+
+    if not inspected_blobs and not target_lows:
+        return None
+
+    reasons: list[str] = []
+    for jid, blob in inspected_blobs:
+        runs_on = str((jobs.get(jid) or {}).get("runs-on") or "")
+        if re.search(r"\b(gpu|cuda|rocm|nvidia|dgx|jetson|self-hosted)\b", runs_on, re.I) and "ubuntu" not in runs_on.lower():
+            reasons.append(f"gpu_or_hw_runner:{jid}")
+            continue
+        m_gpu = HARD_INFEASIBLE_GPU_HW_RE.search(blob)
+        if m_gpu:
+            reasons.append(f"gpu_or_emulator:{jid}:{m_gpu.group(0)}")
+            continue
+        m_kern = HARD_INFEASIBLE_KERNEL_RE.search(blob)
+        if m_kern:
+            reasons.append(f"kernel_priv_or_ebpf:{jid}:{m_kern.group(0)}")
+            continue
+        m_gui = HARD_INFEASIBLE_GUI_RE.search(blob)
+        if m_gui:
+            reasons.append(f"heavy_gui_bundler:{jid}:{m_gui.group(0)}")
+            continue
+        m_sec = PAID_CLOUD_SECRET_RE.search(blob)
+        if m_sec:
+            reasons.append(f"live_paid_cloud_secret:{jid}:{m_sec.group(1)}")
+            continue
+    if inspected_blobs and len(reasons) == len(inspected_blobs):
+        return reasons[0]
+    if target_lows and reasons:
+        return reasons[0]
+    return None
 
 
 def _is_non_linux_runner(runs_on: Any) -> bool:
@@ -259,6 +376,17 @@ def _normalize_steps(
             out_steps.append(step)
             continue
         uses = step.get("uses")
+        if isinstance(uses, str) and uses.split("@")[0] in ("nick-fields/retry", "wandalen/wretry.action"):
+            w = step.get("with") or {}
+            rcmd = str(w.get("command") or "").strip()
+            if rcmd:
+                base_r = uses.split("@")[0]
+                rule_notes.append(f"R4: unwrapped retry action `{uses}` to direct command")
+                rewritten = {k: copy.deepcopy(v) for k, v in step.items() if k not in ("uses", "with")}
+                rewritten["name"] = step.get("name") or f"[direct] {base_r}"
+                rewritten["run"] = rcmd
+                step = rewritten
+                uses = None
         if not isinstance(uses, str):
             if use_prebaked_toolchains and isinstance(step.get("run"), str):
                 new_step = copy.deepcopy(step)
@@ -279,10 +407,10 @@ def _normalize_steps(
                         r"|sudo\s+apt-get\s+(update|install)\b|apt-get\s+(update|install)\b"
                         r"|sudo\s+apt-add-repository\b|apt-add-repository\b"
                         r"|sudo\s+dpkg\s+--add-architecture\b|dpkg\s+--add-architecture\b"
-                        r"|pip\s+install\s+tox\b|python3?\s+-m\s+pip\s+install\s+--upgrade\s+pip\b"
-                        r"|tox\s+run\s+.*--notest\b"
+                        r"|curl\s+[^\n|]*\|\s*(?:sudo\s+)?(?:ba)?sh\b"
                         r"|npm\s+install\s+-g\s+npm@"
-                        r"|corepack\s+enable\b)",
+                        r"|corepack\s+enable\b"
+                        r"|(?:osv-scanner|govulncheck|cargo\s+audit|cargo\s+deny\s+check\s+advisories)\b)",
                         s,
                     ):
                         lines.append(f"echo '[cwci offline R4] pre-baked toolchain/pkg skipped: {s.replace(chr(39), '')}'")
@@ -292,6 +420,13 @@ def _normalize_steps(
                         if re.search(r"\$\{\{\s*runner\.workspace\s*\}\}", ln):
                             ln = re.sub(r"\$\{\{\s*runner\.workspace\s*\}\}", "${GITHUB_WORKSPACE}/..", ln)
                             changed = True
+                        if not online_record_mode:
+                            if re.match(r"^(?:\./)?mvnw?\s+(?!.*(?:\s-o\b|\s--offline\b))", s):
+                                ln = re.sub(r"^(\s*(?:\./)?mvnw?)\s+", r"\1 -o ", ln, count=1)
+                                changed = True
+                            elif re.match(r"^(?:\./)?gradlew?\s+(?!.*\s--offline\b)", s):
+                                ln = re.sub(r"^(\s*(?:\./)?gradlew?)\s+", r"\1 --offline ", ln, count=1)
+                                changed = True
                         lines.append(ln)
                 if changed:
                     new_step["run"] = "\n".join(lines) + "\n"
@@ -305,6 +440,16 @@ def _normalize_steps(
             continue
 
         base = uses.split("@")[0]
+        if base == "actions-rs/cargo":
+            w = step.get("with") or {}
+            subcmd = str(w.get("command") or "test").strip()
+            cargs = str(w.get("args") or "").strip()
+            rule_notes.append(f"R4: rewrote `{uses}` to direct `cargo {subcmd}` invocation")
+            rewritten = {k: copy.deepcopy(v) for k, v in step.items() if k not in ("uses", "with")}
+            rewritten["name"] = step.get("name") or f"cargo {subcmd}"
+            rewritten["run"] = f"cargo {subcmd}" + (f" {cargs}" if cargs else "")
+            out_steps.append(rewritten)
+            continue
         if base == "awalsh128/cache-apt-pkgs-action":
             pkgs = str(((step.get("with") or {}).get("packages") or "")).strip()
             if online_record_mode and pkgs:
@@ -416,9 +561,11 @@ def normalize_repo_workflows(
             report["workflows"].append(wf_entry)
             continue
 
-        if CLOUD_JOB_NAME_RE.search(wf_path.stem) and (allowed_workflows is None or wf_name not in allowed_workflows):
+        if (CLOUD_JOB_NAME_RE.search(wf_path.stem) or CLOUD_WORKFLOW_FILE_RE.search(wf_name)) and (
+            allowed_workflows is None or wf_name not in allowed_workflows
+        ):
             wf_entry["status"] = "dropped"
-            wf_entry["reason"] = f"R3: cloud/meta workflow name ({wf_name})"
+            wf_entry["reason"] = f"R3: cloud/security/meta workflow name ({wf_name})"
             report["workflows"].append(wf_entry)
             continue
 
@@ -444,45 +591,57 @@ def normalize_repo_workflows(
         wf_defaults["run"] = wf_run_defaults
         new_doc["defaults"] = wf_defaults
 
-        # R4: Offline language & package-manager cache env (respecting baked image ENV)
+        # R4: Offline language & package-manager cache env (case-insensitively deduplicated)
         img_env = image_env or {}
-        wf_env = dict(new_doc.get("env") or {})
-        wf_env.setdefault("CARGO_NET_OFFLINE", "true")
+        raw_wf_env = dict(new_doc.get("env") or {})
+        existing_low = {str(k).lower() for k in raw_wf_env}
+
+        def _put_env(key: str, val: str) -> None:
+            if key.lower() not in existing_low:
+                raw_wf_env[key] = val
+                existing_low.add(key.lower())
+
+        _put_env("CARGO_NET_OFFLINE", "true")
         if "CARGO_HOME" not in img_env:
-            wf_env.setdefault("CARGO_HOME", "/root/.cargo")
+            _put_env("CARGO_HOME", "/root/.cargo")
         if "RUSTUP_HOME" not in img_env:
-            wf_env.setdefault("RUSTUP_HOME", "/root/.rustup")
+            _put_env("RUSTUP_HOME", "/root/.rustup")
         if "GOPROXY" not in img_env:
-            wf_env.setdefault("GOPROXY", "file:///go/pkg/mod/cache/download")
-        wf_env.setdefault("GOSUMDB", "off")
-        wf_env.setdefault("NPM_CONFIG_OFFLINE", "true")
+            _put_env("GOPROXY", "file:///go/pkg/mod/cache/download")
+        _put_env("GOSUMDB", "off")
+        _put_env("NPM_CONFIG_OFFLINE", "true")
+        _put_env("npm_config_prefer_offline", "true")
         if "NPM_CONFIG_CACHE" not in img_env:
-            wf_env.setdefault("NPM_CONFIG_CACHE", "/root/.npm")
+            _put_env("NPM_CONFIG_CACHE", "/root/.npm")
         if "npm_config_store_dir" not in img_env:
-            wf_env.setdefault("npm_config_store_dir", "/opt/npm-cache/pnpm-store")
+            _put_env("npm_config_store_dir", "/opt/npm-cache/pnpm-store")
         if "PNPM_STORE_DIR" not in img_env:
-            wf_env.setdefault("PNPM_STORE_DIR", "/opt/npm-cache/pnpm-store")
-        wf_env.setdefault("npm_config_manage_package_manager_versions", "false")
-        wf_env.setdefault("PNPM_MANAGE_PACKAGE_MANAGER_VERSIONS", "false")
-        wf_env.setdefault("npm_config_engine_strict", "false")
-        wf_env.setdefault("COREPACK_ENABLE_STRICT", "0")
-        wf_env.setdefault("NPM_CONFIG_AUDIT", "false")
-        wf_env.setdefault("NPM_CONFIG_FUND", "false")
-        wf_env.setdefault("NPM_CONFIG_UPDATE_NOTIFIER", "false")
-        wf_env.setdefault("NPM_CONFIG_FETCH_RETRIES", "0")
-        wf_env.setdefault("NPM_CONFIG_FETCH_TIMEOUT", "3000")
-        wf_env.setdefault("YARN_ENABLE_GLOBAL_CACHE", "true")
+            _put_env("PNPM_STORE_DIR", "/opt/npm-cache/pnpm-store")
+        _put_env("npm_config_manage_package_manager_versions", "false")
+        _put_env("PNPM_MANAGE_PACKAGE_MANAGER_VERSIONS", "false")
+        _put_env("npm_config_engine_strict", "false")
+        _put_env("COREPACK_ENABLE_STRICT", "0")
+        _put_env("NPM_CONFIG_AUDIT", "false")
+        _put_env("NPM_CONFIG_FUND", "false")
+        _put_env("NPM_CONFIG_UPDATE_NOTIFIER", "false")
+        _put_env("NPM_CONFIG_FETCH_RETRIES", "0")
+        _put_env("NPM_CONFIG_FETCH_TIMEOUT", "3000")
+        _put_env("YARN_ENABLE_GLOBAL_CACHE", "true")
+        _put_env("YARN_ENABLE_NETWORK", "false")
         if "YARN_CACHE_FOLDER" not in img_env:
-            wf_env.setdefault("YARN_CACHE_FOLDER", "/opt/npm-cache/yarn")
+            _put_env("YARN_CACHE_FOLDER", "/opt/npm-cache/yarn")
         if "YARN_GLOBAL_FOLDER" not in img_env:
-            wf_env.setdefault("YARN_GLOBAL_FOLDER", "/opt/npm-cache/yarn")
+            _put_env("YARN_GLOBAL_FOLDER", "/opt/npm-cache/yarn")
         if "COREPACK_HOME" not in img_env:
-            wf_env.setdefault("COREPACK_HOME", "/opt/eco-cache/corepack")
-        wf_env.setdefault("UV_OFFLINE", "1")
+            _put_env("COREPACK_HOME", "/opt/eco-cache/corepack")
+        _put_env("UV_OFFLINE", "1")
         if "UV_PYTHON_INSTALL_DIR" not in img_env:
-            wf_env.setdefault("UV_PYTHON_INSTALL_DIR", "/opt/eco-cache/uv-python")
-        wf_env.setdefault("PIP_NO_INDEX", "1")
-        new_doc["env"] = wf_env
+            _put_env("UV_PYTHON_INSTALL_DIR", "/opt/eco-cache/uv-python")
+        _put_env("PIP_NO_INDEX", "1")
+        if "PIP_FIND_LINKS" not in img_env:
+            _put_env("PIP_FIND_LINKS", "/opt/wheels")
+        _put_env("GIT_DISCOVERY_ACROSS_FILESYSTEM", "1")
+        new_doc["env"] = raw_wf_env
         new_jobs: dict[str, Any] = {}
 
         for jid, job in jobs.items():
@@ -523,6 +682,22 @@ def normalize_repo_workflows(
                 continue
 
             new_job = copy.deepcopy(job)
+            job_if = new_job.get("if")
+            if isinstance(job_if, str) and "github.event_name" in job_if:
+                if re.search(r"github\.event_name\s*==\s*['\"](?:schedule|workflow_dispatch|release|repository_dispatch)['\"]", job_if) and not re.search(r"['\"](?:push|pull_request|pull_request_target)['\"]", job_if):
+                    jrep["status"] = "dropped"
+                    jrep["notes"].append(f"R1: job gated on non-CI event ({job_if})")
+                    wf_entry["jobs"].append(jrep)
+                    continue
+                rewritten_if = re.sub(
+                    r"github\.event_name\s*==\s*(['\"])(?:pull_request|pull_request_target)\1",
+                    "(github.event_name == 'pull_request' || github.event_name == 'push')",
+                    job_if,
+                )
+                if rewritten_if != job_if:
+                    new_job["if"] = rewritten_if
+                    jrep["notes"].append("R1: widened pull_request job if-guard to include push")
+
             if isinstance(new_job.get("strategy"), dict):
                 st, empty = _filter_matrix_non_linux(
                     new_job["strategy"],
@@ -648,6 +823,34 @@ def normalize_repo_workflows(
         else:
             new_doc["jobs"] = new_jobs
             (out_wf_dir / wf_name).write_text(_yaml_dump(new_doc), encoding="utf-8")
+            # Normalize any local reusable workflows (`uses: ./.github/workflows/foo.yml`) referenced by kept jobs
+            for nj in new_jobs.values():
+                j_uses = nj.get("uses")
+                if isinstance(j_uses, str) and j_uses.startswith("./.github/workflows/"):
+                    called_rel = j_uses.removeprefix("./")
+                    called_src = repo_dir / called_rel
+                    if called_src.is_file():
+                        cdoc = _yaml_load(called_src.read_text(encoding="utf-8", errors="replace"))
+                        cjobs = cdoc.get("jobs")
+                        if isinstance(cjobs, dict) and cjobs:
+                            for cjid, cj in list(cjobs.items()):
+                                if not isinstance(cj, dict) or _is_non_linux_runner(cj.get("runs-on")):
+                                    cjobs.pop(cjid, None)
+                                    continue
+                                cj["runs-on"] = runner_label
+                                if isinstance(cj.get("steps"), list):
+                                    cnotes: list[str] = []
+                                    cj["steps"] = _normalize_steps(
+                                        cj["steps"],
+                                        action_mirror_mode=action_mirror_mode,
+                                        forgejo_mirror_base=forgejo_mirror_base,
+                                        use_prebaked_toolchains=use_prebaked_toolchains,
+                                        discovered_actions=discovered_actions,
+                                        rule_notes=cnotes,
+                                        online_record_mode=online_record_mode,
+                                    )
+                            if cjobs and normalize_local_actions_in_place:
+                                called_src.write_text(_yaml_dump(cdoc), encoding="utf-8")
 
         report["workflows"].append(wf_entry)
 
