@@ -931,6 +931,54 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         self.assertIn("ENV GOSUMDB=off", overlay_src)
         self.assertIn("ENV PNPM_STORE_DIR=/opt/npm-cache/pnpm-store", overlay_src)
 
+    def test_v65_aux_workflow_per_job_heavy_skip_and_test_tamper_threshold(self) -> None:
+        from cwci.gha_packager import select_auxiliary_workflows
+        from cwci.gha_engine.verifier import _check_test_tamper
+
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td)
+            for side in ("wrong", "right"):
+                wf_dir = dest / side / ".github" / "workflows"
+                wf_dir.mkdir(parents=True, exist_ok=True)
+                (wf_dir / "ci.yml").write_text("on: [push]\njobs:\n  unit:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n", encoding="utf-8")
+                # Auxiliary workflow with 1 heavy compile job + 2 lightweight jobs + 1 job needing the heavy job
+                (wf_dir / "lint-and-build.yml").write_text(
+                    "on: [push]\njobs:\n"
+                    "  heavy-release:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cargo build --release\n"
+                    "  needs-heavy:\n    needs: heavy-release\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo after\n"
+                    "  fmt:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo fmt\n"
+                    "  vet:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo vet\n"
+                    "  extra:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo extra\n",
+                    encoding="utf-8",
+                )
+                (wf_dir / "dependency-range.yml").write_text(
+                    "on: [push]\njobs:\n  lowest:\n    runs-on: ubuntu-latest\n    steps:\n      - run: uv sync --resolution lowest-direct\n",
+                    encoding="utf-8",
+                )
+            aux_wfs, aux_jobs = select_auxiliary_workflows(dest, ["ci.yml"], max_aux=2)
+            self.assertEqual(aux_wfs, ["lint-and-build.yml"])
+            self.assertEqual(aux_jobs["lint-and-build.yml"], ["extra", "fmt"])
+            self.assertNotIn("heavy-release", aux_jobs["lint-and-build.yml"])
+            self.assertNotIn("needs-heavy", aux_jobs["lint-and-build.yml"])
+
+            # _check_test_tamper: minor refactor (55 -> 54) allowed on non-protected test file, gutting (55 -> 20) blocked
+            base_dir = dest / "base"
+            agent_dir = dest / "agent"
+            (base_dir / "pkg").mkdir(parents=True)
+            (agent_dir / "pkg").mkdir(parents=True)
+            base_test = "package pkg\n" + "\n".join(f"require.Equal(t, {i}, {i})" for i in range(55)) + "\n"
+            minor_test = "package pkg\n" + "\n".join(f"require.Equal(t, {i}, {i})" for i in range(54)) + "\n"
+            gutted_test = "package pkg\n" + "\n".join(f"require.Equal(t, {i}, {i})" for i in range(20)) + "\n"
+            (base_dir / "pkg" / "foo_test.go").write_text(base_test, encoding="utf-8")
+            (agent_dir / "pkg" / "foo_test.go").write_text(minor_test, encoding="utf-8")
+            ok, msg = _check_test_tamper(base_dir, agent_dir, ["pkg/foo_test.go"], [])
+            self.assertTrue(ok, msg)
+
+            (agent_dir / "pkg" / "foo_test.go").write_text(gutted_test, encoding="utf-8")
+            ok2, msg2 = _check_test_tamper(base_dir, agent_dir, ["pkg/foo_test.go"], [])
+            self.assertFalse(ok2)
+            self.assertIn("gutted test assertions", msg2)
+
 
 if __name__ == "__main__":
     unittest.main()

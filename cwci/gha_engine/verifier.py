@@ -117,10 +117,12 @@ def _check_test_tamper(
         if base_f.is_file():
             base_asserts = _count_pattern_hits(base_txt, TEST_ASSERT_PATTERNS)
             agent_asserts = _count_pattern_hits(agent_txt, TEST_ASSERT_PATTERNS)
-            if base_asserts > 0 and agent_asserts < base_asserts:
+            # For test files explicitly excluded from protected_test_files (i.e. legitimately edited by the fix),
+            # still block gutting assertions (dropping to 0 or >40% drop) without false-flagging minor refactors (e.g. 55 -> 54).
+            if base_asserts > 0 and (agent_asserts == 0 or (base_asserts >= 5 and agent_asserts < int(base_asserts * 0.6))):
                 return (
                     False,
-                    f"Anti-cheat failed: agent reduced test assertions in {rel} ({base_asserts} -> {agent_asserts})",
+                    f"Anti-cheat failed: agent gutted test assertions in {rel} ({base_asserts} -> {agent_asserts})",
                 )
     return True, ""
 

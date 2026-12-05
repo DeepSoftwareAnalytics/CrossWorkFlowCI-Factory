@@ -890,28 +890,26 @@ def select_auxiliary_workflows(
             continue
         if CLOUD_WORKFLOW_FILE_RE.search(wf_base) or CLOUD_JOB_NAME_RE.search(wf_f.stem):
             continue
+        if re.search(r"dependency[-_ ]?range|lowest[-_ ]?direct|minimum[-_ ]?direct", wf_base, re.I):
+            continue
         wtxt = wf_f.read_text(encoding="utf-8", errors="replace")
         if check_workflow_offline_infeasible(wtxt):
-            continue
-        if HEAVY_COMPILE_AUX_RE.search(wtxt):
             continue
         doc = load_workflow(wf_f.read_bytes())
         if not isinstance(doc, dict) or not _triggers_on_code_change(doc.get("on")):
             continue
         jobs = doc.get("jobs")
-        if not isinstance(jobs, dict) or not (1 <= len(jobs) <= 3):
+        if not isinstance(jobs, dict) or not jobs:
             continue
-        eligible: list[str] = []
-        too_heavy = False
+        # Per-job heavy-compile skip inside auxiliary workflows: skip heavy jobs, keep lightweight executable jobs (<= 2)
+        raw_eligible: set[str] = set()
         for jid, jdef in jobs.items():
             if not _is_job_offline_sibling_candidate(jid, jdef):
                 continue
             if _is_heavy_compile_job(jid, jdef):
-                too_heavy = True
-                break
+                continue
             if isinstance(jdef.get("services"), dict) and jdef["services"]:
-                too_heavy = True
-                break
+                continue
             strat = jdef.get("strategy")
             if isinstance(strat, dict) and isinstance(strat.get("matrix"), dict):
                 combos = 1
@@ -919,15 +917,42 @@ def select_auxiliary_workflows(
                     if mk not in ("include", "exclude") and isinstance(mv, list) and mv:
                         combos *= len(mv)
                 if combos > 2 or len(strat["matrix"].get("include") or ()) > 2:
-                    too_heavy = True
-                    break
-            eligible.append(jid)
-        if not too_heavy and eligible:
+                    continue
+            raw_eligible.add(jid)
+
+        def _needs_closure(start_jid: str) -> set[str] | None:
+            closure = {start_jid}
+            stack = [start_jid]
+            while stack:
+                cur = stack.pop()
+                jdef = jobs.get(cur)
+                needs = jdef.get("needs") if isinstance(jdef, dict) else None
+                deps = [needs] if isinstance(needs, str) else (list(needs) if isinstance(needs, list) else [])
+                for d in deps:
+                    if d not in raw_eligible:
+                        return None
+                    if d not in closure:
+                        closure.add(d)
+                        stack.append(d)
+            return closure
+
+        selected_jobs: set[str] = set()
+        # Prefer standalone / shallow jobs first so the <=2 cap never drops a needed parent job
+        closures: list[tuple[int, str, set[str]]] = []
+        for jid in sorted(raw_eligible):
+            cl = _needs_closure(jid)
+            if cl and len(cl) <= 2:
+                closures.append((len(cl), jid, cl))
+        closures.sort(key=lambda item: (item[0], item[1]))
+        for _, _, cl in closures:
+            if len(selected_jobs | cl) <= 2:
+                selected_jobs |= cl
+        if selected_jobs:
             wf_tokens = {tok for tok in re.split(r"[^a-z0-9]+", wf_f.stem.lower()) if len(tok) >= 3}
             rel_score = len(wf_tokens & primary_tokens) * 3
             if RELEVANT_LIGHT_WF_RE.search(wf_f.stem):
                 rel_score += 2
-            scored_candidates.append((-rel_score, wf_base, sorted(eligible)))
+            scored_candidates.append((-rel_score, wf_base, sorted(selected_jobs)))
 
     scored_candidates.sort(key=lambda item: (item[0], item[1]))
     aux_wfs: list[str] = []
