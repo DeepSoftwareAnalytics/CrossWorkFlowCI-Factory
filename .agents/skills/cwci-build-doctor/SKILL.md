@@ -175,3 +175,17 @@ Never bump `IMAGE_COMPILER_VERSION` globally if avoidable (bumping invalidates a
            os.unlink(repair_json_path)
    ```
 4. Never kill active `cwci-rec-*`, Harbor verifier, or `hardci-eval-dind` containers. `image-build` automatically picks up newly code-changed modules on each child `image-build-one` spawn (thanks to dynamic `cur_comp_ver` in `v6.18.2`); only restart `eval` / `intake` if `packager.py` or `auditor.py` queue logic changed and no active Harbor control is mid-flight (or let `eval` reload safely between controls).
+
+---
+
+## 5. Safe Dual-Server Cache & Temp Hygiene (Run Every 30 Min or When Disk Tight)
+
+Run whenever local `/mnt/sdc < 80G` or remote `/dev/shm < 100G` (and routinely every 30 min):
+- **Protect** all images referenced in `harbor_tasks/*/tests/verify_spec.json`, active `status.json` (`image_ready`/`building`/`preparing_image`), running/paused containers, `cwci/gha-verifier:v1`, `debian:bookworm`, and Harbor `egress-control` sidecar images.
+- **Prune safely** on **local host Docker**, **remote collection `dind`**, and **remote `eval-dind` (`/dev/shm`)**:
+  - Exited `cwci-rec-*` / `verifier__trial` / `hb__*` containers;
+  - Unreferenced retired `hardci-env:*`, `hb__*`, `*__env-main:*`, `*__verifier__*`, and orphaned `hardci-gha*` / `<none>` layers (`docker image prune -f`);
+  - BuildKit cache older than 30 min (`docker builder prune -f --filter "until=30m" --keep-storage 4GB` local / `8GB` remote / `2GB` eval-dind);
+  - Stale `cwci_gha_*` & `rec_stage_*` temp directories older than 2 hours in `/tmp` and `gha-work`.
+- **Never** run `du -sh /mnt/sdc/*` or unfiltered `docker system df` on the 7TB HDD.
+
