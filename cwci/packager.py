@@ -1386,7 +1386,7 @@ def build(row):
     identity_parts = [IMAGE_COMPILER_VERSION, key, src["trees"], sorted(src["workflows"]), scope["fingerprint"], approved_adapters,
                       [hashlib.sha256(data).hexdigest() for data in materials]]
     if engine_mode in ("gha", "hybrid"):
-        identity_parts.append(f"engine:{engine_mode}:v6")
+        identity_parts.append(f"engine:{engine_mode}:v6.1")
         gha_repair_file = dest / "workflow-build" / "gha-model-repair.json"
         if gha_repair_file.is_file():
             identity_parts.append("gha_repair:" + hashlib.sha256(gha_repair_file.read_bytes()).hexdigest())
@@ -2096,6 +2096,11 @@ def run_eval_queue(cli, follow, workers=6):
                 if ev_root.is_dir():
                     for adm_old in ev_root.glob(f"{pair_prefix}*/evaluations/*/admission.json"):
                         try:
+                            if cfg.get("engine_v6"):
+                                old_slug = adm_old.parents[2].name
+                                old_lock = campaign / "tasks" / old_slug / "environment.lock.json"
+                                if not (old_lock.is_file() and read(old_lock).get("engine_v6")):
+                                    continue
                             st_old = str(read(adm_old).get("status", ""))
                             if st_old in ("nop_execution_error", "verifier_exceeded_15m_budget"):
                                 prior_exec_errs += 1
@@ -2165,6 +2170,11 @@ def run_eval_queue(cli, follow, workers=6):
             failed_repo_counts = {}
             for adm_p in (campaign / "evidence").glob("*/evaluations/*/admission.json") if (campaign / "evidence").is_dir() else ():
                 try:
+                    old_slug = adm_p.parents[2].name
+                    if old_slug.endswith("-gha"):
+                        old_lock = campaign / "tasks" / old_slug / "environment.lock.json"
+                        if not (old_lock.is_file() and read(old_lock).get("engine_v6")):
+                            continue
                     adm_d = read(adm_p)
                     if adm_d.get("status") != "accepted":
                         rk = str(adm_d.get("repository", "")).casefold()

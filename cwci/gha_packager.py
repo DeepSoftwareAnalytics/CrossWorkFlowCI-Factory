@@ -26,6 +26,7 @@ from cwci.gha_engine.normalizer import (
     CLOUD_JOB_NAME_RE,
     CLOUD_ONLY_ACTIONS,
     CLOUD_WORKFLOW_FILE_RE,
+    CORE_PREBAKED_SETUP_ACTIONS,
     LOCAL_MIRRORED_ACTIONS,
     NON_LINUX_RE,
     NON_X64_RE,
@@ -137,9 +138,32 @@ GHA_SETUP_INFRA_ERROR_RE = re.compile(
     r"BLOCKED online docker pull for missing image:|E: Unable to locate package\b|"
     r"E: Package '[^']+' has no installation candidate|npm (?:ERR!|error) code ENOTCACHED\b|"
     r"ERR_PNPM_NO_OFFLINE_TARBALL\b|ERR_PNPM_FETCH_|No matching distribution found for\s+[A-Za-z0-9_.-]+|"
-    r"Runner\.Client[^\n]*Unhandled exception)"
+    r"Runner\.Client[^\n]*Unhandled exception|The template is not valid\.)"
 )
-MAX_GHA_REPAIR_ROUNDS = 2
+GHA_FAILED_SETUP_STEP_RE = re.compile(
+    r"Failed:\s*(?:Set up job|Complete job|Post\s+|[^\n]*\b(?:Install|Setup|Set up|Checkout|Cache|Restore|Download|Toolchain|Provision|Configure credentials|Login)\b)",
+    re.I,
+)
+GHA_MISSING_LIB_OR_TOOL_RE = re.compile(
+    r"(?:Package [^\n]+ was not found in the pkg-config search path|"
+    r"Perhaps you should add the directory containing [`'\"]?[A-Za-z0-9_.+-]+\.pc|"
+    r"cannot find -l[A-Za-z0-9_+-]+|"
+    r"fatal error:\s*[A-Za-z0-9_./+-]+\.h:\s*No such file or directory|"
+    r"(?:/bin/bash|/bin/sh|bash|sh):[^\n]*command not found|"
+    r"ImportError:\s*lib[A-Za-z0-9_.+-]+\.so[^\n]*cannot open shared object file)",
+    re.I,
+)
+GHA_REPAIRABLE_STATUSES = {
+    "nop_offline_env_error",
+    "nop_zero_jobs_executed",
+    "nop_execution_error",
+    "oracle_unexpected_reward",
+    "oracle_fail",
+    "oracle_execution_error",
+    "developer_unexpected_reward",
+    "historical_diagnostic_mismatch",
+}
+MAX_GHA_REPAIR_ROUNDS = 4
 
 GHA_REPAIR_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -1065,8 +1089,8 @@ def ensure_cached_external_actions(
         if (
             base_key in LOCAL_MIRRORED_ACTIONS
             or repo_part in LOCAL_MIRRORED_ACTIONS
-            or base_key in PREBAKED_SETUP_ACTIONS
-            or repo_part in PREBAKED_SETUP_ACTIONS
+            or base_key in CORE_PREBAKED_SETUP_ACTIONS
+            or repo_part in CORE_PREBAKED_SETUP_ACTIONS
             or base_key in CLOUD_ONLY_ACTIONS
             or repo_part in CLOUD_ONLY_ACTIONS
         ):
@@ -1394,6 +1418,9 @@ def record_once_freeze_image(
         shutil.copy2(context / "fault.tar", stage_dir / "fault.tar")
         shutil.copy2(context / "repair.tar", stage_dir / "repair.tar")
         shutil.copy2(context / "warm-gha.sh", stage_dir / "warm-gha.sh")
+        las_src = Path(__file__).resolve().parent / "gha_engine" / "local_action_server.py"
+        if las_src.is_file():
+            shutil.copy2(las_src, stage_dir / "local_action_server.py")
 
         pass_prefix = str(row["right"])[:12]
 
@@ -1491,6 +1518,14 @@ mkdir -p /_rec/wrong_warm && tar -xf /_cwci_stage/fault.tar -C /_rec/wrong_warm
 cp -a /_cwci_rt/bin/runner_server /_rec/rs
 ln -sfn /_cwci_rt/bin/node20 /_rec/xdg/runner.server/node20
 
+LAS_ARGS=()
+if [ -f /_cwci_stage/local_action_server.py ] && [ -d /_cwci_rt/mirrors/tarballs ] && command -v python3 >/dev/null 2>&1; then
+  python3 -c "import time; from pathlib import Path; import sys; sys.path.insert(0, '/_cwci_stage'); from local_action_server import LocalActionServer; s = LocalActionServer(Path('/_cwci_rt/mirrors/tarballs'), '127.0.0.1', 18991); s.start(); time.sleep({int(timeout_sec) + 60})" >/dev/null 2>&1 &
+  LAS_PID=$!
+  sleep 1
+  LAS_ARGS=(--git-api-server-url http://127.0.0.1:18991/api/v1 --git-tarball-url "http://127.0.0.1:18991/{{0}}/archive/{{1}}.tar.gz" --git-zipball-url "http://127.0.0.1:18991/{{0}}/archive/{{1}}.zip")
+fi
+
 echo "[cwci-record-once] Starting online Runner.Client pass for {row['repository']}..."
 env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \\
   XDG_DATA_HOME=/_rec/xdg timeout {int(timeout_sec)} /_rec/rs/Runner.Client \\
@@ -1499,6 +1534,7 @@ env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \\
   -P ci-runner=-self-hosted \\
   --repository {shlex.quote(row['repository'])} \\
   -s GITHUB_TOKEN=ghs_offline_dummy_cwci \\
+  "${{LAS_ARGS[@]}}" \\
   --local-repository actions/checkout@v4=/_cwci_rt/mirrors/actions/actions__checkout__v4 \\
   --local-repository actions/upload-artifact@v4=/_cwci_rt/mirrors/actions/actions__upload-artifact__v4 \\
   --local-repository actions/download-artifact@v4=/_cwci_rt/mirrors/actions/actions__download-artifact__v4 \\
@@ -1508,6 +1544,7 @@ env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \\
   --runner-directory /_rec/run \\
   --var system.runner.server.allow_dind=false \\
   push 2>&1 | tee /_rec/rc_out.log || true
+[ -n "${{LAS_PID:-}}" ] && kill "$LAS_PID" 2>/dev/null || true
 
 if [ -d /_rec/run/_tool ]; then
   cp -a /_rec/run/_tool/. /opt/cwci-toolcache/ 2>/dev/null || true
@@ -1518,7 +1555,7 @@ for pcache in /opt/pip-cache /root/.cache/pip; do
     find "$pcache" -type f \\( -name '*.whl' -o -name '*.tar.gz' \\) -exec cp -n {{}} /opt/wheels/ \\; 2>/dev/null || true
   fi
 done
-for bindir in /opt/cwci-toolcache/*/*/*/bin /opt/cwci-toolcache/*/*/bin /root/setup-pnpm/node_modules/.bin /root/.local/share/pnpm /root/.bun/bin /root/.local/bin /root/.cargo/bin /go/bin /opt/eco-cache/pnpm; do
+for bindir in /opt/cwci-toolcache/*/*/*/bin /opt/cwci-toolcache/*/*/bin /root/.foundry/bin /root/.mise/shims /root/setup-pnpm/node_modules/.bin /root/.local/share/pnpm /root/.bun/bin /root/.local/bin /root/.cargo/bin /go/bin /opt/eco-cache/pnpm; do
   if [ -d "$bindir" ]; then
     for exe in "$bindir"/*; do
       [ -f "$exe" ] && [ -x "$exe" ] || continue
@@ -1871,6 +1908,51 @@ echo "[cwci-inc-repair] Thin overlay + zero-leak assertions PASSED."
         shutil.rmtree(stage_dir, ignore_errors=True)
 
 
+def _compute_gha_failure_signature(adm_status: str, ci_log: str) -> str:
+    """Compute a normalized progress signature from failed steps and key error diagnostics."""
+    failed_steps = [
+        re.sub(r"\s+", " ", m.group(0).strip().lower())
+        for m in re.finditer(r"Failed:\s*[^\n]+", ci_log)
+    ][:6]
+    err_lines: list[str] = []
+    for ln in ci_log.splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        if re.search(
+            r"(?:error(?:\[[A-Z0-9]+\])?:|E:\s+Unable to locate|No matching distribution|cannot find -l|"
+            r"\.h:\s*No such file|command not found|ModuleNotFoundError:|ImportError:|pkg-config|"
+            r"Unexpected value|The template is not valid|Failed to download action|ENOTCACHED)",
+            s,
+            re.I,
+        ):
+            norm = re.sub(r"\b0x[0-9a-f]+\b|\b\d{4}-\d{2}-\d{2}[T ][0-9:.+-Z]+", "", s.lower())
+            norm = re.sub(r"\s+", " ", norm)[:160]
+            if norm not in err_lines:
+                err_lines.append(norm)
+            if len(err_lines) >= 6:
+                break
+    payload = json.dumps([adm_status, failed_steps, err_lines], ensure_ascii=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def _detect_failed_aux_workflows(dest: Path, aux_wfs: list[str], ci_log: str, wf_outcomes: list[str]) -> list[str]:
+    """Identify any auxiliary workflows that failed or malfunctioned during offline evaluation."""
+    if not aux_wfs:
+        return []
+    combined = "\n".join(wf_outcomes) + "\n" + ci_log
+    failed_aux: list[str] = []
+    for awf in aux_wfs:
+        wf_p = dest / "wrong" / ".github" / "workflows" / awf
+        wdoc = load_workflow(wf_p.read_bytes()) if wf_p.is_file() else {}
+        disp = str(wdoc.get("name") or awf)
+        for ln in combined.splitlines():
+            if "Workflow " in ln and "Completed with Status:" in ln and (awf in ln or disp in ln):
+                if "Status: Succeeded" not in ln and awf not in failed_aux:
+                    failed_aux.append(awf)
+    return failed_aux
+
+
 def plan_gha_incremental_repair(
     row: dict[str, Any],
     build: Path,
@@ -1878,7 +1960,9 @@ def plan_gha_incremental_repair(
     *,
     now: float | None = None,
 ) -> dict[str, Any] | None:
-    """Plan at most 2 rounds of thin-layer `FROM <prev_tag>` offline environment repair after failed eval."""
+    """Plan up to 4 adaptive rounds of thin-layer `FROM <prev_tag>` repair (instant circuit-break on repeat error)."""
+    from cwci import packager as _packager
+
     now = time.time() if now is None else now
     folder = build / "workflow-build"
     receipt_path = folder / "status.json"
@@ -1896,10 +1980,10 @@ def plan_gha_incremental_repair(
     prev_repair = read(repair_file) if repair_file.is_file() else {}
     if prev_repair.get("offline_feasible") is False:
         return None
-    # Wait for image-build to consume an already-planned repair before planning another
     if prev_repair.get("built_from_fingerprint") == cur_fp:
         return None
     cur_round = int(prev_repair.get("round") or 0)
+    seen_sigs = list(prev_repair.get("seen_error_signatures") or [])
 
     campaign = auditor.STORE / CAMPAIGN_NAME
     ev_root = campaign / "evidence"
@@ -1922,15 +2006,90 @@ def plan_gha_incremental_repair(
     adm_path = adm_candidates[0]
     adm = read(adm_path)
     adm_status = str(adm.get("status") or "")
-    repairable_statuses = {
-        "nop_offline_env_error",
-        "nop_zero_jobs_executed",
-        "nop_execution_error",
-        "oracle_fail",
-        "oracle_execution_error",
-    }
-    if adm_status not in repairable_statuses:
+    if adm_status not in GHA_REPAIRABLE_STATUSES:
         return None
+
+    eval_dir = adm_path.parent
+    if adm_status.startswith("developer"):
+        failed_role = "developer"
+    elif adm_status.startswith("oracle"):
+        failed_role = "oracle"
+    else:
+        failed_role = "nop"
+
+    role_json = eval_dir / f"{failed_role}.json"
+    ci_full = ""
+    ci_tail = ""
+    wf_outcomes: list[str] = []
+    if role_json.is_file():
+        rdoc = read(role_json)
+        res_p = rdoc.get("result")
+        if res_p:
+            ver_dir = Path(res_p).parent / "verifier"
+            vjson_p = ver_dir / "gha_verdict.json"
+            if vjson_p.is_file():
+                vdoc = read(vjson_p)
+                wf_outcomes = list(((vdoc.get("ci_evaluation") or {}).get("workflow_outcomes") or []))
+            ci_log_p = ver_dir / "gha_logs" / "ci_evaluation.log"
+            if ci_log_p.is_file():
+                ci_full = ci_log_p.read_text(encoding="utf-8", errors="replace")
+                lines = ci_full.splitlines()
+                ci_tail = "\n".join(lines[-120:])
+
+    aux_wfs = list(receipt.get("auxiliary_workflows") or [])
+    failed_aux = _detect_failed_aux_workflows(build, aux_wfs, ci_full, wf_outcomes)
+
+    # Rule 6.2: Auxiliary workflows MUST NEVER block a primary workflow!
+    # Deterministically prune any failing auxiliary workflow immediately without burning a repair round or LLM call.
+    if failed_aux:
+        merged_prune = sorted(set(prev_repair.get("prune_aux_workflows") or []) | set(failed_aux))
+        out_doc = {
+            "round": cur_round,
+            "built_from_fingerprint": cur_fp,
+            "prev_tag": cur_tag,
+            "offline_feasible": True,
+            "reason": f"auto-pruned failing auxiliary workflow(s): {failed_aux}",
+            "seen_error_signatures": seen_sigs,
+            "delta_apt_packages": [],
+            "delta_build_cmds": [],
+            "extra_apt_packages": list(prev_repair.get("extra_apt_packages") or []),
+            "extra_build_cmds": [],
+            "extra_env": dict(prev_repair.get("extra_env") or {}),
+            "prune_aux_workflows": merged_prune,
+            "updated": now,
+        }
+        save(repair_file, out_doc)
+        return out_doc
+
+    has_env_symptom = bool(
+        _packager.OFFLINE_ENV_ERROR_RE.search(ci_full)
+        or GHA_SETUP_INFRA_ERROR_RE.search(ci_full)
+        or GHA_FAILED_SETUP_STEP_RE.search(ci_full)
+        or GHA_MISSING_LIB_OR_TOOL_RE.search(ci_full)
+    )
+    # Strategy C safeguard: never touch genuine `developer_unexpected_reward` or non-env `historical_diagnostic_mismatch`
+    if adm_status == "developer_unexpected_reward" and not has_env_symptom:
+        return None
+    if adm_status == "historical_diagnostic_mismatch" and not has_env_symptom:
+        return None
+
+    cur_sig = _compute_gha_failure_signature(adm_status, ci_full)
+    if cur_sig in seen_sigs:
+        stop_doc = {
+            "round": cur_round,
+            "built_from_fingerprint": cur_fp,
+            "prev_tag": cur_tag,
+            "offline_feasible": False,
+            "reason": f"circuit_breaker_same_error_signature ({cur_sig}) at round {cur_round} ({adm_status})",
+            "seen_error_signatures": seen_sigs,
+            "extra_apt_packages": [],
+            "extra_build_cmds": [],
+            "extra_env": {},
+            "prune_aux_workflows": list(prev_repair.get("prune_aux_workflows") or []),
+            "updated": now,
+        }
+        save(repair_file, stop_doc)
+        return stop_doc
 
     if cur_round >= MAX_GHA_REPAIR_ROUNDS:
         stop_doc = {
@@ -1939,10 +2098,11 @@ def plan_gha_incremental_repair(
             "prev_tag": cur_tag,
             "offline_feasible": False,
             "reason": f"max incremental repair rounds ({MAX_GHA_REPAIR_ROUNDS}) exhausted at {adm_status}",
+            "seen_error_signatures": seen_sigs + [cur_sig],
             "extra_apt_packages": [],
             "extra_build_cmds": [],
             "extra_env": {},
-            "prune_aux_workflows": [],
+            "prune_aux_workflows": list(prev_repair.get("prune_aux_workflows") or []),
             "updated": now,
         }
         save(repair_file, stop_doc)
@@ -1953,23 +2113,10 @@ def plan_gha_incremental_repair(
     if last_attempt.get("retry_after", 0) > now:
         return None
 
-    eval_dir = adm_path.parent
-    failed_role = "oracle" if adm_status.startswith("oracle") else "nop"
-    role_json = eval_dir / f"{failed_role}.json"
-    ci_tail = ""
-    if role_json.is_file():
-        rdoc = read(role_json)
-        res_p = rdoc.get("result")
-        if res_p:
-            ci_log_p = Path(res_p).parent / "verifier" / "gha_logs" / "ci_evaluation.log"
-            if ci_log_p.is_file():
-                lines = ci_log_p.read_text(encoding="utf-8", errors="replace").splitlines()
-                ci_tail = "\n".join(lines[-120:])
-
-    aux_wfs = list(receipt.get("auxiliary_workflows") or [])
     prompt = (
         "Diagnose why this air-gapped Ubuntu 24.04 GitHub Actions container environment failed "
-        f"({adm_status}) and propose ONLY clean system/toolchain/cache additions so real CI executes offline.\n"
+        f"({adm_status}, round {cur_round + 1}/{MAX_GHA_REPAIR_ROUNDS}) and propose ONLY clean system/toolchain/cache "
+        "additions so real CI executes offline.\n"
         "STRICT RULES:\n"
         "1. NEVER modify repository source code, tests, assertions, or primary workflows.\n"
         "2. Set offline_feasible=false if failure requires GPU/CUDA/KVM, eBPF/CAP_SYS_ADMIN/privileged kernel, "
@@ -1982,6 +2129,7 @@ def plan_gha_incremental_repair(
             {
                 "repository": row["repository"],
                 "admission_status": adm_status,
+                "previous_apt_packages": prev_repair.get("extra_apt_packages") or [],
                 "ecosystems": receipt.get("ecosystems") or {},
                 "primary_workflows": receipt.get("primary_workflows") or receipt.get("gha_workflows") or [],
                 "auxiliary_workflows": aux_wfs,
@@ -2005,19 +2153,19 @@ def plan_gha_incremental_repair(
         )
         return None
 
-    # Merge cumulative apt packages / env from prior round so fallback rebuilds retain them
+    new_apt = [p for p in clean["extra_apt_packages"] if p not in set(prev_repair.get("extra_apt_packages") or [])]
     merged_apt = sorted(set(prev_repair.get("extra_apt_packages") or []) | set(clean["extra_apt_packages"]))
     merged_env = {**(prev_repair.get("extra_env") or {}), **clean["extra_env"]}
     merged_prune = sorted(set(prev_repair.get("prune_aux_workflows") or []) | set(clean["prune_aux_workflows"]))
     has_delta = bool(
-        clean["extra_apt_packages"]
+        new_apt
         or clean["extra_build_cmds"]
-        or clean["extra_env"]
-        or clean["prune_aux_workflows"]
+        or (merged_env != (prev_repair.get("extra_env") or {}))
+        or (merged_prune != sorted(set(prev_repair.get("prune_aux_workflows") or [])))
     )
     if clean["offline_feasible"] and not has_delta:
         clean["offline_feasible"] = False
-        clean["reason"] = f"no actionable offline repair delta proposed for {adm_status}: {clean['reason']}"
+        clean["reason"] = f"no new actionable offline repair delta proposed for {adm_status}: {clean['reason']}"
 
     out_doc = {
         "round": cur_round + 1,
@@ -2025,7 +2173,8 @@ def plan_gha_incremental_repair(
         "prev_tag": cur_tag,
         "offline_feasible": clean["offline_feasible"],
         "reason": clean["reason"],
-        "delta_apt_packages": clean["extra_apt_packages"],
+        "seen_error_signatures": seen_sigs + [cur_sig],
+        "delta_apt_packages": new_apt,
         "delta_build_cmds": clean["extra_build_cmds"],
         "extra_apt_packages": merged_apt,
         "extra_build_cmds": clean["extra_build_cmds"],
@@ -2154,6 +2303,23 @@ def build_gha_image(
         save(receipt, out)
         return out
 
+    # Also discover online-only setup actions (e.g. foundry-toolchain, taiki-e/install-action) for tarball pre-caching
+    online_norm_rep = normalize_repo_workflows(
+        dest / "right",
+        package / "gha-norm-online-check",
+        runner_label="ci-runner",
+        use_prebaked_toolchains=True,
+        allowed_workflows=kept_wfs,
+        allowed_jobs={k: v for k, v in jobs_map.items() if k in kept_wfs} or None,
+        matrix_pin=matrix_pin or None,
+        normalize_local_actions_in_place=False,
+        online_record_mode=True,
+    )
+    all_discovered_actions = sorted(
+        set(norm_report.get("discovered_external_actions") or [])
+        | set(online_norm_rep.get("discovered_external_actions") or [])
+    )
+
     kept_aux_wfs = [w for w in aux_wfs if w in kept_wfs]
     frozen_scope = dest / "workflow-scopes" / (scope["fingerprint"] + ".json")
     coverage = dict(
@@ -2173,6 +2339,7 @@ def build_gha_image(
         compiler=compiler_version,
         trees=src["trees"],
         recipe="gha-runner",
+        engine_v6=True,
         coverage=coverage,
         generation=str(frozen),
         ecosystems=eco,
@@ -2192,8 +2359,8 @@ def build_gha_image(
 
     try:
         with logpath.open("w") as log:
-            # Pre-cache any 3rd-party GitHub Action tarballs into shared `tarballs_dir`
-            ensure_cached_external_actions(norm_report.get("discovered_external_actions") or [], log)
+            # Pre-cache all offline + Record-Once 3rd-party GitHub Action tarballs into shared `tarballs_dir`
+            ensure_cached_external_actions(all_discovered_actions, log)
 
             # Pre-pull any service images into DinD so airgap_docker_shim finds them locally
             svc_overrides: dict[str, str] = {}
@@ -2644,6 +2811,7 @@ command = "git -C /app add -N . && git -C /app diff HEAD > /tmp/agent_diff.patch
             staging / "environment.lock.json",
             dict(
                 engine="gha-runner",
+                engine_v6=True,
                 repository=row["repository"],
                 fault=row["wrong"],
                 repair=row["right"],
@@ -2679,6 +2847,9 @@ def _matches_l2_gha_anchor(ci_log: str, ci_eval: dict[str, Any], cfg: dict[str, 
     """Calibrated L2 anchor when container compiler/runner formatting differs from GitHub's cloud snippet."""
     if not ci_log.strip():
         return False
+    # Never pass L2 if failure happened in setup/install/checkout/cache/restore/download step or missing pkg/header/tool
+    if GHA_FAILED_SETUP_STEP_RE.search(ci_log) or GHA_MISSING_LIB_OR_TOOL_RE.search(ci_log):
+        return False
     log_low = ci_log.lower()
 
     # Check 1: Does CI output mention any non-generic modified source/test file path or stem?
@@ -2693,7 +2864,7 @@ def _matches_l2_gha_anchor(ci_log: str, ci_eval: dict[str, Any], cfg: dict[str, 
         if len(stem) >= 6 and stem not in _GENERIC_STEMS and stem in log_low:
             return True
 
-    # Check 2: Did the exact historical target job execute and fail (`Completed with Status: Failed`)?
+    # Check 2: Did the exact historical target job execute and fail (`Completed with Status: Failed`) in a real build/test step?
     failed_outcomes = [
         str(o).lower() for o in (ci_eval.get("job_outcomes") or ())
         if "status: failed" in str(o).lower()
@@ -2703,7 +2874,6 @@ def _matches_l2_gha_anchor(ci_log: str, ci_eval: dict[str, Any], cfg: dict[str, 
             tl = str(tname).split("(", 1)[0].strip().lower()
             if len(tl) >= 3 and any(tl in fo for fo in failed_outcomes):
                 return True
-        # Single-target-job workflow where the failing job ran and failed cleanly without infra errors
         gha_jobs = (cfg.get("stage2_checklist") or {}).get("jobs") or {}
         for jids in gha_jobs.values():
             for jid in (jids or ()):
@@ -2736,6 +2906,8 @@ def assess_gha_side(side: str, wanted: int, jobs: Path, cfg: dict[str, Any]) -> 
     if side == "nop":
         if ci_eval.get("all_passed"):
             return "nop_unexpected_job_outcome"
+        if ci_eval.get("timed_out"):
+            return "nop_execution_error"
         if not ci_eval.get("job_outcomes"):
             return "nop_zero_jobs_executed"
         ci_log_file = logs_dir / "gha_logs" / "ci_evaluation.log"
@@ -2743,7 +2915,10 @@ def assess_gha_side(side: str, wanted: int, jobs: Path, cfg: dict[str, Any]) -> 
         if _packager.OFFLINE_ENV_ERROR_RE.search(ci_log) or GHA_SETUP_INFRA_ERROR_RE.search(ci_log):
             return "nop_offline_env_error"
         fragments = cfg.get("historical_fragments") or []
-        if fragments and not _packager._matches_historical_diagnostic(ci_log, fragments):
+        l1_matched = bool(fragments) and _packager._matches_historical_diagnostic(ci_log, fragments)
+        if not l1_matched and (GHA_FAILED_SETUP_STEP_RE.search(ci_log) or GHA_MISSING_LIB_OR_TOOL_RE.search(ci_log)):
+            return "nop_offline_env_error"
+        if fragments and not l1_matched:
             if not _matches_l2_gha_anchor(ci_log, ci_eval, cfg):
                 return "historical_diagnostic_mismatch"
         return "ok"

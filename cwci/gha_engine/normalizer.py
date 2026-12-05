@@ -111,19 +111,14 @@ LOCAL_MIRRORED_ACTIONS = {
     "actions/github-script": "actions/github-script@v7",
 }
 
-PREBAKED_SETUP_ACTIONS = {
+CORE_PREBAKED_SETUP_ACTIONS = {
     "actions/setup-go",
     "actions/setup-node",
     "actions/setup-python",
     "actions/setup-java",
-    "actions/setup-dotnet",
-    "actions/setup-ruby",
     "dtolnay/rust-toolchain",
     "actions-rust-lang/setup-rust-toolchain",
     "actions-rs/toolchain",
-    "taiki-e/install-action",
-    "btaiki/install-action",
-    "rui314/setup-mold",
     "Vampire/setup-wsl",
     "msys2/setup-msys2",
     "ilammy/msvc-dev-cmd",
@@ -131,23 +126,33 @@ PREBAKED_SETUP_ACTIONS = {
     "cachix/install-nix-action",
     "gabrielfalcao/pyenv-action",
     "astral-sh/setup-uv",
-    "snok/install-poetry",
     "deadsnakes/action",
     "pnpm/action-setup",
     "pnpm/setup",
-    "foundry-rs/foundry-toolchain",
-    "taiki-e/cargo-binstall",
-    "oven-sh/setup-bun",
     "shivammathur/setup-php",
-    "ruby/setup-ruby",
-    "gradle/actions/setup-gradle",
-    "gradle/gradle-build-action",
-    "jdx/mise-action",
     "mozilla-actions/sccache-action",
     "golangci/golangci-lint-action",
     "EmbarkStudios/cargo-deny-action",
     "EmbarkStudios/cargo-about",
 }
+
+OFFLINE_ONLY_SETUP_ACTIONS = {
+    "actions/setup-dotnet",
+    "actions/setup-ruby",
+    "taiki-e/install-action",
+    "btaiki/install-action",
+    "taiki-e/cargo-binstall",
+    "foundry-rs/foundry-toolchain",
+    "rui314/setup-mold",
+    "snok/install-poetry",
+    "oven-sh/setup-bun",
+    "ruby/setup-ruby",
+    "gradle/actions/setup-gradle",
+    "gradle/gradle-build-action",
+    "jdx/mise-action",
+}
+
+PREBAKED_SETUP_ACTIONS = CORE_PREBAKED_SETUP_ACTIONS | OFFLINE_ONLY_SETUP_ACTIONS
 
 
 def _yaml_load(text: str) -> dict[str, Any]:
@@ -361,6 +366,40 @@ def _filter_matrix_non_linux(
     return st, False
 
 
+def _normalize_ci_if_expr(raw_if: Any, *, is_job_level: bool = False) -> tuple[Any, bool]:
+    """Normalize PR-only and orphan-baseline change-gate `if:` guards so `push` replay executes target CI."""
+    if not isinstance(raw_if, str) or not raw_if.strip():
+        return raw_if, False
+    had_wrap = raw_if.strip().startswith("${{") and raw_if.strip().endswith("}}")
+    expr = raw_if.strip()[3:-2].strip() if had_wrap else raw_if
+    orig = expr
+
+    # 1. Widen `github.event_name == 'pull_request'` / `'pull_request_target'` to include `'push'`
+    expr = re.sub(
+        r"github\.event_name\s*==\s*(['\"])(?:pull_request|pull_request_target)\1",
+        "(github.event_name == 'pull_request' || github.event_name == 'push')",
+        expr,
+    )
+    # 2. Prevent null-deref skip on `github.event.pull_request.draft == false` / `.merged == false` during `push`
+    expr = re.sub(
+        r"github\.event\.pull_request\.(draft|merged)\s*==\s*false\b",
+        r"(github.event.pull_request == null || github.event.pull_request.\1 == false)",
+        expr,
+    )
+    # 3. On job-level `if:`, prevent change-detection / commit-message gates from skipping everything on 1-commit orphan baseline
+    if is_job_level and "needs." in expr:
+        expr = re.sub(
+            r"needs\.([A-Za-z0-9_-]*(?:change|filter|path|commit_message)[A-Za-z0-9_-]*)\.outputs\.([A-Za-z0-9_-]+)\s*==\s*(['\"]?(?:true|1)['\"]?)",
+            r"(needs.\1.outputs.\2 == \3 || github.event_name == 'push')",
+            expr,
+            flags=re.I,
+        )
+
+    if expr == orig:
+        return raw_if, False
+    return (f"${{{{ {expr} }}}}" if had_wrap else expr), True
+
+
 def _normalize_steps(
     steps: list[Any],
     action_mirror_mode: str,
@@ -375,6 +414,12 @@ def _normalize_steps(
         if not isinstance(step, dict):
             out_steps.append(step)
             continue
+        if "if" in step:
+            new_sif, sif_changed = _normalize_ci_if_expr(step.get("if"), is_job_level=False)
+            if sif_changed:
+                step = copy.deepcopy(step)
+                step["if"] = new_sif
+                rule_notes.append("R1: widened PR-event step if-guard for push replay")
         uses = step.get("uses")
         if isinstance(uses, str) and uses.split("@")[0] in ("nick-fields/retry", "wandalen/wretry.action"):
             w = step.get("with") or {}
@@ -427,6 +472,9 @@ def _normalize_steps(
                             elif re.match(r"^(?:\./)?gradlew?\s+(?!.*\s--offline\b)", s):
                                 ln = re.sub(r"^(\s*(?:\./)?gradlew?)\s+", r"\1 --offline ", ln, count=1)
                                 changed = True
+                            if re.search(r"\bpnpm\s+(?:install|i)\b", ln) and "--offline" not in ln:
+                                ln = re.sub(r"\bpnpm\s+(install|i)\b", r"pnpm \1 --offline", ln)
+                                changed = True
                         lines.append(ln)
                 if changed:
                     new_step["run"] = "\n".join(lines) + "\n"
@@ -473,11 +521,17 @@ def _normalize_steps(
             })
             continue
 
-        if use_prebaked_toolchains and (
-            base in PREBAKED_SETUP_ACTIONS
-            or any(base.startswith(p + "/") for p in PREBAKED_SETUP_ACTIONS)
+        is_core_prebaked = (
+            base in CORE_PREBAKED_SETUP_ACTIONS
+            or any(base.startswith(p + "/") for p in CORE_PREBAKED_SETUP_ACTIONS)
+            or bool(re.search(r"/actions-setup-(?:redis|mysql|mongo|postgres|memcached|elastic)", base, re.I))
+        )
+        is_offline_only_setup = (
+            base in OFFLINE_ONLY_SETUP_ACTIONS
+            or any(base.startswith(p + "/") for p in OFFLINE_ONLY_SETUP_ACTIONS)
             or (base not in LOCAL_MIRRORED_ACTIONS and re.search(r"/(?:actions-)?(?:setup|install)-", base, re.I))
-        ):
+        )
+        if use_prebaked_toolchains and (is_core_prebaked or (not online_record_mode and is_offline_only_setup)):
             rule_notes.append(f"R4: pre-baked toolchain step `{uses}` (using frozen runner image toolchain)")
             out_steps.append({
                 "name": step.get("name") or f"[hermetic-toolchain] {base}",
@@ -683,20 +737,20 @@ def normalize_repo_workflows(
 
             new_job = copy.deepcopy(job)
             job_if = new_job.get("if")
-            if isinstance(job_if, str) and "github.event_name" in job_if:
-                if re.search(r"github\.event_name\s*==\s*['\"](?:schedule|workflow_dispatch|release|repository_dispatch)['\"]", job_if) and not re.search(r"['\"](?:push|pull_request|pull_request_target)['\"]", job_if):
+            if isinstance(job_if, str):
+                if (
+                    "github.event_name" in job_if
+                    and re.search(r"github\.event_name\s*==\s*['\"](?:schedule|workflow_dispatch|release|repository_dispatch)['\"]", job_if)
+                    and not re.search(r"['\"](?:push|pull_request|pull_request_target)['\"]", job_if)
+                ):
                     jrep["status"] = "dropped"
                     jrep["notes"].append(f"R1: job gated on non-CI event ({job_if})")
                     wf_entry["jobs"].append(jrep)
                     continue
-                rewritten_if = re.sub(
-                    r"github\.event_name\s*==\s*(['\"])(?:pull_request|pull_request_target)\1",
-                    "(github.event_name == 'pull_request' || github.event_name == 'push')",
-                    job_if,
-                )
-                if rewritten_if != job_if:
+                rewritten_if, jif_changed = _normalize_ci_if_expr(job_if, is_job_level=True)
+                if jif_changed:
                     new_job["if"] = rewritten_if
-                    jrep["notes"].append("R1: widened pull_request job if-guard to include push")
+                    jrep["notes"].append("R1: normalized PR/change-gate job if-guard for push replay")
 
             if isinstance(new_job.get("strategy"), dict):
                 st, empty = _filter_matrix_non_linux(
@@ -711,8 +765,13 @@ def normalize_repo_workflows(
                     continue
                 new_job["strategy"] = st
 
-            new_job["runs-on"] = runner_label
-            jrep["notes"].append(f"R4: mapped runs-on -> {runner_label}")
+            if isinstance(new_job.get("uses"), str):
+                # Reusable workflow caller jobs MUST NOT carry `runs-on:` (GitHub Actions schema error!)
+                new_job.pop("runs-on", None)
+                jrep["notes"].append("R4: preserved reusable workflow caller job without runs-on")
+            else:
+                new_job["runs-on"] = runner_label
+                jrep["notes"].append(f"R4: mapped runs-on -> {runner_label}")
 
             services = new_job.get("services")
             service_port_forwards: list[tuple[str, int, int]] = []

@@ -443,7 +443,8 @@ def protected_hardci_env_tags(state_dir: Path) -> set[str]:
             elif tag.startswith("hardci-gha:") and any(
                 str(_read_json(a, {}).get("status") or "") in (
                     "nop_offline_env_error", "nop_zero_jobs_executed", "nop_execution_error",
-                    "oracle_fail", "oracle_execution_error",
+                    "oracle_unexpected_reward", "oracle_fail", "oracle_execution_error",
+                    "developer_unexpected_reward", "historical_diagnostic_mismatch",
                 ) and (now - a.stat().st_mtime) < 600
                 for a in adm_files
             ):

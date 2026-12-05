@@ -716,6 +716,195 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             )
             self.assertEqual(assess_gha_side("nop", 0, jobs, cfg), "nop_offline_env_error")
 
+            # Bug 3 regression: `Failed: Install dependencies` or `Failed: Set up job` MUST NOT pass L2 anchor!
+            (ver_dir / "gha_logs" / "ci_evaluation.log").write_text(
+                "| Failed: Install dependencies\nJob unit-tests Completed with Status: Failed\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(assess_gha_side("nop", 0, jobs, cfg), "nop_offline_env_error")
+
+    def test_v6_section5_and_section8_pr_guards_reusable_wf_pnpm_offline_and_online_foundry(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            wf_dir = repo / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "files-changed.yml").write_text(
+                "on: workflow_call\njobs:\n  detect:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+                encoding="utf-8",
+            )
+            (wf_dir / "ci.yml").write_text(
+                "name: PR CI\non: [pull_request]\njobs:\n"
+                "  files-changed:\n"
+                "    uses: ./.github/workflows/files-changed.yml\n"
+                "  test:\n"
+                "    needs: files-changed\n"
+                "    if: ${{ github.event.pull_request.draft == false && needs.files-changed.outputs.backend == 'true' }}\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - uses: foundry-rs/foundry-toolchain@v1\n"
+                "      - uses: taiki-e/install-action@v2\n"
+                "        with:\n          tool: nextest\n"
+                "      - if: github.event_name == 'pull_request'\n"
+                "        run: pnpm install --frozen-lockfile && forge test\n",
+                encoding="utf-8",
+            )
+            # 1. Online Record-Once mode: foundry-toolchain & taiki-e/install-action MUST NOT be turned into echo!
+            out_online = Path(td) / "out_online"
+            rep_on = normalize_repo_workflows(
+                repo, out_online, runner_label="ci-runner", use_prebaked_toolchains=True, online_record_mode=True
+            )
+            import yaml as _yaml
+            doc_on = _yaml.safe_load((out_online / "ci.yml").read_text(encoding="utf-8"))
+            self.assertNotIn("runs-on", doc_on["jobs"]["files-changed"])
+            self.assertEqual(doc_on["jobs"]["test"]["steps"][0].get("uses"), "foundry-rs/foundry-toolchain@v1")
+            self.assertEqual(doc_on["jobs"]["test"]["steps"][1].get("uses"), "taiki-e/install-action@v2")
+            self.assertIn("foundry-rs/foundry-toolchain@v1", rep_on["discovered_external_actions"])
+
+            # 2. Offline eval mode: foundry-toolchain is neutralized, pnpm install gets `--offline`, PR/change guards widened!
+            out_off = Path(td) / "out_offline"
+            normalize_repo_workflows(
+                repo, out_off, runner_label="ci-runner", use_prebaked_toolchains=True, online_record_mode=False
+            )
+            doc_off = _yaml.safe_load((out_off / "ci.yml").read_text(encoding="utf-8"))
+            self.assertNotIn("runs-on", doc_off["jobs"]["files-changed"])
+            j_if = doc_off["jobs"]["test"]["if"]
+            self.assertIn("github.event.pull_request == null", j_if)
+            self.assertIn("github.event_name == 'push'", j_if)
+            s2 = doc_off["jobs"]["test"]["steps"][2]
+            self.assertIn("github.event_name == 'push'", s2["if"])
+            self.assertIn("pnpm install --offline --frozen-lockfile", s2["run"])
+            self.assertIn("using pre-baked hermetic toolchain for foundry-rs/foundry-toolchain@v1", doc_off["jobs"]["test"]["steps"][0]["run"])
+
+    def test_v6_adaptive_4round_repair_and_nonblocking_aux_workflow_autoprune(self):
+        from cwci import auditor
+        from cwci.gha_packager import MAX_GHA_REPAIR_ROUNDS, plan_gha_incremental_repair
+
+        self.assertEqual(MAX_GHA_REPAIR_ROUNDS, 4)
+        with tempfile.TemporaryDirectory() as td:
+            store = Path(td) / "store"
+            build = store / "builds" / "org__repo" / ("a" * 40 + ".." + "b" * 40)
+            (build / "wrong" / ".github" / "workflows").mkdir(parents=True)
+            (build / "wrong" / ".github" / "workflows" / "lint.yml").write_text("name: Lint\non: push\n", encoding="utf-8")
+            wb = build / "workflow-build"
+            wb.mkdir(parents=True)
+            fp = "f" * 64
+            (wb / "status.json").write_text(
+                json.dumps({
+                    "recipe": "gha-runner",
+                    "state": "image_ready",
+                    "tag": "hardci-gha:1111111111",
+                    "fingerprint": fp,
+                    "primary_workflows": ["ci.yml"],
+                    "auxiliary_workflows": ["lint.yml"],
+                }),
+                encoding="utf-8",
+            )
+            row = {"repository": "org/repo", "wrong": "a" * 40, "right": "b" * 40}
+            slug = f"org-repo-{'a'*8}-{'b'*8}-{fp[:10]}-gha"
+            ev_dir = store / "campaign-100" / "evidence" / slug / "evaluations" / "ev1"
+            ver_dir = ev_dir / "oracle" / "t1" / "verifier"
+            (ver_dir / "gha_logs").mkdir(parents=True)
+            res_p = ev_dir / "oracle" / "t1" / "result.json"
+            res_p.write_text("{}", encoding="utf-8")
+            (ev_dir / "oracle.json").write_text(json.dumps({"result": str(res_p)}), encoding="utf-8")
+
+            # Case A: Auxiliary workflow `lint.yml` failed on `oracle_unexpected_reward` -> auto-pruned WITHOUT LLM call or round increment!
+            (ver_dir / "gha_verdict.json").write_text(
+                json.dumps({
+                    "ci_evaluation": {
+                        "workflow_outcomes": [
+                            "Workflow ci.yml Completed with Status: Succeeded",
+                            "Workflow Lint Completed with Status: Failed",
+                        ]
+                    }
+                }),
+                encoding="utf-8",
+            )
+            (ver_dir / "gha_logs" / "ci_evaluation.log").write_text("Workflow Lint Completed with Status: Failed\n", encoding="utf-8")
+            (ev_dir / "admission.json").write_text(json.dumps({"status": "oracle_unexpected_reward"}), encoding="utf-8")
+
+            llm_calls = []
+            with patch.object(auditor, "STORE", store):
+                rep1 = plan_gha_incremental_repair(row, build, lambda p, s: llm_calls.append(1))
+            self.assertIsNotNone(rep1)
+            self.assertEqual(rep1["prune_aux_workflows"], ["lint.yml"])
+            self.assertEqual(rep1["round"], 0)
+            self.assertEqual(len(llm_calls), 0)
+
+            # Case B: Primary workflow hits missing pkg (`oracle_unexpected_reward`), advances on new error, circuit-breaks on SAME error!
+            fp2 = "e" * 64
+            (wb / "status.json").write_text(
+                json.dumps({
+                    "recipe": "gha-runner",
+                    "state": "image_ready",
+                    "tag": "hardci-gha:2222222222",
+                    "fingerprint": fp2,
+                    "primary_workflows": ["ci.yml"],
+                    "auxiliary_workflows": [],
+                }),
+                encoding="utf-8",
+            )
+            slug2 = f"org-repo-{'a'*8}-{'b'*8}-{fp2[:10]}-gha"
+            ev_dir2 = store / "campaign-100" / "evidence" / slug2 / "evaluations" / "ev1"
+            ver_dir2 = ev_dir2 / "oracle" / "t1" / "verifier"
+            (ver_dir2 / "gha_logs").mkdir(parents=True)
+            res_p2 = ev_dir2 / "oracle" / "t1" / "result.json"
+            res_p2.write_text("{}", encoding="utf-8")
+            (ev_dir2 / "oracle.json").write_text(json.dumps({"result": str(res_p2)}), encoding="utf-8")
+            (ver_dir2 / "gha_verdict.json").write_text(json.dumps({"ci_evaluation": {"workflow_outcomes": []}}), encoding="utf-8")
+            (ver_dir2 / "gha_logs" / "ci_evaluation.log").write_text(
+                "fatal error: zlib.h: No such file or directory\nFailed: Build\n", encoding="utf-8"
+            )
+            (ev_dir2 / "admission.json").write_text(json.dumps({"status": "oracle_unexpected_reward"}), encoding="utf-8")
+
+            with patch.object(auditor, "STORE", store):
+                rep2 = plan_gha_incremental_repair(
+                    row,
+                    build,
+                    lambda p, s: {
+                        "offline_feasible": True,
+                        "reason": "install zlib1g-dev",
+                        "extra_apt_packages": ["zlib1g-dev"],
+                        "extra_build_cmds": [],
+                        "extra_env": [],
+                        "prune_aux_workflows": [],
+                    },
+                )
+            self.assertTrue(rep2["offline_feasible"])
+            self.assertEqual(rep2["round"], 1)
+            self.assertEqual(rep2["extra_apt_packages"], ["zlib1g-dev"])
+
+            # Simulate next build (`fp3`) hitting the EXACT SAME `zlib.h` error -> immediate circuit-breaker!
+            fp3 = "d" * 64
+            (wb / "status.json").write_text(
+                json.dumps({
+                    "recipe": "gha-runner",
+                    "state": "image_ready",
+                    "tag": "hardci-gha:3333333333",
+                    "fingerprint": fp3,
+                    "primary_workflows": ["ci.yml"],
+                    "auxiliary_workflows": [],
+                }),
+                encoding="utf-8",
+            )
+            slug3 = f"org-repo-{'a'*8}-{'b'*8}-{fp3[:10]}-gha"
+            ev_dir3 = store / "campaign-100" / "evidence" / slug3 / "evaluations" / "ev1"
+            ver_dir3 = ev_dir3 / "oracle" / "t1" / "verifier"
+            (ver_dir3 / "gha_logs").mkdir(parents=True)
+            res_p3 = ev_dir3 / "oracle" / "t1" / "result.json"
+            res_p3.write_text("{}", encoding="utf-8")
+            (ev_dir3 / "oracle.json").write_text(json.dumps({"result": str(res_p3)}), encoding="utf-8")
+            (ver_dir3 / "gha_verdict.json").write_text(json.dumps({"ci_evaluation": {"workflow_outcomes": []}}), encoding="utf-8")
+            (ver_dir3 / "gha_logs" / "ci_evaluation.log").write_text(
+                "fatal error: zlib.h: No such file or directory\nFailed: Build\n", encoding="utf-8"
+            )
+            (ev_dir3 / "admission.json").write_text(json.dumps({"status": "oracle_unexpected_reward"}), encoding="utf-8")
+
+            with patch.object(auditor, "STORE", store):
+                rep3 = plan_gha_incremental_repair(row, build, lambda p, s: llm_calls.append(1))
+            self.assertFalse(rep3["offline_feasible"])
+            self.assertIn("circuit_breaker_same_error_signature", rep3["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()
