@@ -1,0 +1,2493 @@
+diff --git a/utils/pg-introspection/__tests__/introspection-test.ts b/utils/pg-introspection/__tests__/introspection-test.ts
+new file mode 100644
+index 0000000..7757f2a
+--- /dev/null
++++ b/utils/pg-introspection/__tests__/introspection-test.ts
+@@ -0,0 +1,135 @@
++import assert from "node:assert/strict";
++import { it } from "node:test";
++
++import { expandRoles } from "../src/acl.ts";
++import { augmentIntrospectionData } from "../src/augmentIntrospection.ts";
++import { parseIntrospectionResults } from "../src/index.ts";
++import { rawIntrospectionResults } from "./rawIntrospectionResults.mts";
++
++it("provides navigation helpers for selected entities", () => {
++  const source = structuredClone(rawIntrospectionResults);
++  const data = {
++    catalog_by_oid: source.catalog_by_oid,
++    current_user: source.current_user,
++    pg_version: source.pg_version,
++    introspection_version: source.introspection_version,
++    namespaces: source.namespaces,
++    roles: source.roles,
++  };
++  const result = augmentIntrospectionData(
++    { onlyEntities: ["namespaces", "roles"] },
++    data,
++  );
++  const namespace = result.getNamespace({ name: "public" });
++  assert.ok(namespace);
++  assert.equal(namespace._type, "PgNamespace");
++  assert.equal(namespace.getOwner()?.rolname, "pg_database_owner");
++  assert.equal(result.getCurrentUser()?.rolname, source.current_user);
++  assert.throws(() => namespace.getProcs({ name: "missing" }), /procs/);
++  assert.equal(result.getNamespace({ id: namespace._id }), namespace);
++  assert.throws(() => expandRoles(result, [result.roles[0]]), /auth_members/);
++});
++
++it("supports the legacy parser and entity helpers", () => {
++  const result = parseIntrospectionResults(
++    JSON.stringify(rawIntrospectionResults),
++  );
++  const namespace = result.getNamespace({ name: "public" });
++  assert.ok(namespace);
++  assert.equal(namespace.getOwner()?.rolname, "pg_database_owner");
++  assert.deepEqual(namespace.getTags(), Object.create(null));
++  assert.equal(result.database.getDba(), result.database.getOwner());
++});
++
++it("requires the collections used by navigation helpers", () => {
++  const source = structuredClone(rawIntrospectionResults);
++  const { catalog_by_oid, current_user, pg_version, introspection_version } =
++    source;
++  const metadata = {
++    catalog_by_oid,
++    current_user,
++    pg_version,
++    introspection_version,
++  };
++  const data = {
++    ...metadata,
++    namespaces: source.namespaces,
++    types: source.types,
++  };
++  const result = augmentIntrospectionData(
++    { onlyEntities: ["namespaces", "types"] },
++    data,
++  );
++  const namespace = result.getNamespace({ name: "public" });
++  assert.ok(namespace);
++  assert.throws(() => namespace.getOwner(), /roles/);
++  assert.throws(() => namespace.getClass({ name: "missing" }), /classes/);
++  assert.throws(
++    () => namespace.getConstraint({ name: "missing" }),
++    /constraints/,
++  );
++  assert.throws(() => namespace.getDescription(), /descriptions/);
++  assert.throws(() => result.getCurrentUser(), /roles/);
++  assert.throws(() => result.getProc({ id: "0" }), /procs/);
++  const type = result.types[0];
++  assert.throws(() => type.getEnumValues(), /enums/);
++  assert.throws(() => type.getRange(), /ranges/);
++
++  const withEmptyProcs = augmentIntrospectionData(
++    { onlyEntities: ["namespaces", "procs"] },
++    {
++      ...metadata,
++      namespaces: structuredClone(rawIntrospectionResults.namespaces),
++      procs: [],
++    },
++  );
++  const namespaceWithEmptyProcs = withEmptyProcs.getNamespace({
++    name: "public",
++  });
++  assert.ok(namespaceWithEmptyProcs);
++  assert.deepEqual(namespaceWithEmptyProcs.getProcs({ name: "missing" }), []);
++  assert.equal(withEmptyProcs.getProc({ id: "0" }), undefined);
++});
++
++it("reports missing collections for entity relationships and permissions", () => {
++  const source = structuredClone(rawIntrospectionResults);
++  const data = {
++    catalog_by_oid: source.catalog_by_oid,
++    current_user: source.current_user,
++    pg_version: source.pg_version,
++    introspection_version: source.introspection_version,
++    database: source.database,
++    namespaces: source.namespaces,
++    classes: [{ _id: "1", relnamespace: "2200", relname: "example" }],
++    constraints: [{ _id: "2", connamespace: "2200", conname: "example" }],
++    procs: [{ _id: "3", pronamespace: "2200", proname: "example" }],
++    indexes: [{ indexrelid: "4", indrelid: "1", indkey: [] }],
++    inherits: [{ inhparent: "1", inhrelid: "1" }],
++  };
++  const result = augmentIntrospectionData(
++    {
++      onlyEntities: [
++        "database",
++        "namespaces",
++        "classes",
++        "constraints",
++        "procs",
++        "indexes",
++        "inherits",
++      ],
++    },
++    data,
++  );
++  const table = result.classes[0];
++  assert.throws(() => result.database.getOwner(), /roles/);
++  assert.throws(() => table.getAttributes(), /attributes/);
++  assert.throws(() => table.getType(), /types/);
++  assert.throws(() => table.getAccessMethod(), /am/);
++  assert.throws(() => result.constraints[0].getAttributes(), /attributes/);
++  assert.throws(() => result.indexes[0].getKeys(), /attributes/);
++  assert.throws(() => result.procs[0].getArguments(), /types/);
++  assert.equal(result.inherits[0].getParent(), table);
++  const namespace = result.getNamespace({ name: "pg_toast" });
++  assert.ok(namespace);
++  assert.throws(() => namespace.getACL(), /roles/);
++});
+diff --git a/utils/pg-introspection/src/acl.ts b/utils/pg-introspection/src/acl.ts
+index 6da5e2a..aab5353 100644
+--- a/utils/pg-introspection/src/acl.ts
++++ b/utils/pg-introspection/src/acl.ts
+@@ -1,5 +1,6 @@
+-import type { DefaultEntities, Introspection } from "./interfaces.ts";
+-import type { EntityType, PgEntity, PgRoles } from "./introspection.ts";
++import { assertExists } from "./assertExists.ts";
++import type { Introspection, PgEntity, PgRoles } from "./interfaces.ts";
++import type { EntityType } from "./introspection.ts";
+ 
+ export const OBJECT_COLUMN = "OBJECT_COLUMN";
+ export const OBJECT_TABLE = "OBJECT_TABLE";
+@@ -100,6 +101,7 @@ function getRole<TEntities extends EntityType>(
+   if (oid === "0") {
+     return PUBLIC_ROLE;
+   }
++  assertExists(introspection._lookups.roleById, "roles");
+   const role = introspection._lookups.roleById.get(oid);
+   if (!role) {
+     throw new Error(`Could not find role with identifier '${oid}'`);
+@@ -110,10 +112,14 @@ function getRole<TEntities extends EntityType>(
+ /**
+  * Gets a role given its name; throws an error if the role is not found.
+  */
+-function getRoleByName(introspection: Introspection, name: string): PgRoles {
++function getRoleByName(
++  introspection: Introspection<never>,
++  name: string,
++): PgRoles {
+   if (name === "public") {
+     return PUBLIC_ROLE;
+   }
++  assertExists(introspection._lookups.roleByName, "roles");
+   const role = introspection._lookups.roleByName[name];
+   if (!role) {
+     throw new Error(`Could not find role with name '${name}'`);
+@@ -471,10 +477,12 @@ export const Permission = {
+  * respecting `NOINHERIT`.
+  */
+ export function expandRoles(
+-  introspection: Introspection,
++  introspection: Introspection<never>,
+   roles: PgRoles[],
+   includeNoInherit = false,
+ ): PgRoles[] {
++  assertExists(introspection._lookups.roleById, "roles");
++  assertExists(introspection._lookups.authMembersByMemberId, "auth_members");
+   // To avoid potential memory exhaustion, we only cache the common case, where
+   // `roles` is an array of size 1.
+   if (roles.length === 1) {
+@@ -492,12 +500,13 @@ export function expandRoles(
+ }
+ 
+ function _expandRolesUncached(
+-  introspection: Introspection,
++  introspection: Introspection<never>,
+   roles: PgRoles[],
+   includeNoInherit: boolean,
+ ): PgRoles[] {
+   const allRoles = new Set([PUBLIC_ROLE]);
+   const { authMembersByMemberId } = introspection._lookups;
++  assertExists(authMembersByMemberId, "auth_members");
+ 
+   const addRole = (member: PgRoles) => {
+     if (!allRoles.has(member)) {
+@@ -531,7 +540,7 @@ function _expandRolesUncached(
+  * the acl.role.
+  */
+ export function aclContainsRole(
+-  introspection: Introspection,
++  introspection: Introspection<never>,
+   acl: AclObject,
+   role: PgRoles,
+   includeNoInherit = false,
+@@ -546,7 +555,7 @@ export function aclContainsRole(
+  * the `OR` of all the permissions to see what permissions the role has.
+  */
+ export function resolvePermissions(
+-  introspection: Introspection,
++  introspection: Introspection<never>,
+   acls: AclObject[],
+   role: PgRoles,
+   includeNoInherit = false,
+@@ -637,7 +646,7 @@ export function resolvePermissions(
+ }
+ 
+ export function entityPermissions(
+-  introspection: Introspection,
++  introspection: Introspection<never>,
+   entity: Extract<PgEntity, { getACL(): readonly AclObject[] }>,
+   role: PgRoles,
+   includeNoInherit = false,
+diff --git a/utils/pg-introspection/src/assertExists.ts b/utils/pg-introspection/src/assertExists.ts
+new file mode 100644
+index 0000000..dcab9ef
+--- /dev/null
++++ b/utils/pg-introspection/src/assertExists.ts
+@@ -0,0 +1,11 @@
++/** Throws if an introspection collection needed by a helper was omitted. */
++export function assertExists<T>(
++  value: T,
++  entity: string,
++): asserts value is NonNullable<T> {
++  if (value == null) {
++    throw new Error(
++      `Introspection collection '${entity}' is required but was not included`,
++    );
++  }
++}
+diff --git a/utils/pg-introspection/src/augmentIntrospection.ts b/utils/pg-introspection/src/augmentIntrospection.ts
+index 62c4b9b..68e50b1 100644
+--- a/utils/pg-introspection/src/augmentIntrospection.ts
++++ b/utils/pg-introspection/src/augmentIntrospection.ts
+@@ -1,52 +1,21 @@
++import { PUBLIC_ROLE } from "./acl.ts";
++import { assertExists } from "./assertExists.ts";
+ import {
+-  OBJECT_COLUMN,
+-  OBJECT_DATABASE,
+-  OBJECT_FUNCTION,
+-  OBJECT_SCHEMA,
+-  OBJECT_SEQUENCE,
+-  OBJECT_TABLE,
+-  parseAcls,
+-  PUBLIC_ROLE,
+-} from "./acl.ts";
+-import { introspect } from "./incremental.ts";
++  attributeRelNumKey,
++  createEntityMethods,
++  descriptionKey,
++  memo,
++  namespaceNameKey,
++} from "./entityMethods.ts";
+ import type {
+   DefaultEntities,
+   Introspection,
+   IntrospectionDataForEntities,
++  IntrospectionLookups,
+   IntrospectOptions,
+ } from "./interfaces.ts";
+-import type {
+-  EntityType,
+-  PgAttribute,
+-  PgClass,
+-  PgConstraint,
+-  PgDescription,
+-  PgEnum,
+-  PgIndex,
+-  PgNamespace,
+-  PgProcArgument,
+-  PgRange,
+-  PgRoles,
+-  PgType,
+-} from "./introspection.ts";
++import type { EntityType } from "./introspection.ts";
+ import { defaultEntities } from "./query.ts";
+-import type { PgSmartTagsAndDescription } from "./smartComments.ts";
+-import { parseSmartComment } from "./smartComments.ts";
+-
+-/**
+- * Only suitable for functions that accept no arguments.
+- */
+-function memo<T>(fn: () => T): () => T {
+-  let cache: T;
+-  let called = false;
+-  return () => {
+-    if (!called) {
+-      cache = fn();
+-      called = true;
+-    }
+-    return cache!;
+-  };
+-}
+ 
+ function del<T extends Record<string, any>, TKey extends keyof T>(
+   toDelete: Set<string>,
+@@ -62,55 +31,11 @@ function del<T extends Record<string, any>, TKey extends keyof T>(
+   }
+ }
+ 
+-function descriptionKey(
+-  spec: Pick<PgDescription, "classoid" | "objoid" | "objsubid">,
+-) {
+-  return `${spec.classoid}|${spec.objoid}|${spec.objsubid}`;
+-}
+-
+-function namespaceNameKey(namespaceId: string, name: string | null) {
+-  return `${namespaceId}|${name}`;
+-}
+-
+-function attributeRelNumKey(relid: string, attnum: number) {
+-  return `${relid}|${attnum}`;
+-}
+-
+-function createLookups<TEntities extends EntityType = DefaultEntities>(
+-  options: IntrospectOptions<TEntities>,
+-  introspection: Omit<Introspection<TEntities>, `_${string}`>,
++function populateLookups<TEntities extends EntityType = DefaultEntities>(
++  introspection: Introspection<TEntities>,
++  lookups: IntrospectionLookups,
+ ) {
+-  const lookups: Introspection<TEntities>["_lookups"] = {
+-    oidByCatalog: Object.create(null),
+-    roleById: new Map(),
+-    roleByName: Object.create(null),
+-    authMembersByMemberId: new Map(),
+-    namespaceById: new Map(),
+-    namespaceByName: new Map(),
+-    typeById: new Map(),
+-    classById: new Map(),
+-    classByNamespaceName: new Map(),
+-    rangeByTypid: new Map(),
+-    attributesByRelId: new Map(),
+-    attributeByRelIdAndNum: new Map(),
+-    constraintById: new Map(),
+-    constraintsByRelid: new Map(),
+-    constraintByNamespaceName: new Map(),
+-    foreignConstraintsByRelid: new Map(),
+-    enumById: new Map(),
+-    enumsByTypid: new Map(),
+-    indexById: new Map(),
+-    indexesByRelid: new Map(),
+-    descriptionByDescriptionKey: new Map(),
+-    procById: new Map(),
+-    procsByNamespaceName: new Map(),
+-    extensionById: new Map(),
+-    languageById: new Map(),
+-    accessMethodById: new Map(),
+-  };
+-
+   const {
+-    oidByCatalog,
+     authMembersByMemberId,
+     roleById,
+     roleByName,
+@@ -138,21 +63,23 @@ function createLookups<TEntities extends EntityType = DefaultEntities>(
+     accessMethodById,
+   } = lookups;
+ 
+-  for (const [oid, catalog] of Object.entries(introspection.catalog_by_oid)) {
+-    oidByCatalog[catalog] = oid;
+-  }
+   if (introspection.namespaces) {
++    assertExists(namespaceById, "namespaces");
++    assertExists(namespaceByName, "namespaces");
+     for (const entity of introspection.namespaces) {
+       namespaceById.set(entity._id, entity);
+       namespaceByName.set(entity.nspname, entity);
+     }
+   }
+   if (introspection.types) {
++    assertExists(typeById, "types");
+     for (const entity of introspection.types) {
+       typeById.set(entity._id, entity);
+     }
+   }
+   if (introspection.classes) {
++    assertExists(classById, "classes");
++    assertExists(classByNamespaceName, "classes");
+     for (const entity of introspection.classes) {
+       classById.set(entity._id, entity);
+       classByNamespaceName.set(
+@@ -162,6 +89,8 @@ function createLookups<TEntities extends EntityType = DefaultEntities>(
+     }
+   }
+   if (introspection.procs) {
++    assertExists(procById, "procs");
++    assertExists(procsByNamespaceName, "procs");
+     for (const entity of introspection.procs) {
+       procById.set(entity._id, entity);
+       addListItem(
+@@ -172,27 +101,32 @@ function createLookups<TEntities extends EntityType = DefaultEntities>(
+     }
+   }
+   if (introspection.extensions) {
++    assertExists(extensionById, "extensions");
+     for (const entity of introspection.extensions) {
+       extensionById.set(entity._id, entity);
+     }
+   }
+   if (introspection.languages) {
++    assertExists(languageById, "languages");
+     for (const entity of introspection.languages) {
+       languageById.set(entity._id, entity);
+     }
+   }
+   if (introspection.am) {
++    assertExists(accessMethodById, "am");
+     for (const entity of introspection.am) {
+       accessMethodById.set(entity._id, entity);
+     }
+   }
+   if (introspection.ranges) {
++    assertExists(rangeByTypid, "ranges");
+     for (const entity of introspection.ranges) {
+       if (entity.rngtypid == null) continue;
+       rangeByTypid.set(entity.rngtypid, entity);
+     }
+   }
+   if (introspection.descriptions) {
++    assertExists(descriptionByDescriptionKey, "descriptions");
+     for (const entity of introspection.descriptions) {
+       descriptionByDescriptionKey.set(descriptionKey(entity), entity);
+     }
+@@ -213,6 +147,10 @@ function createLookups<TEntities extends EntityType = DefaultEntities>(
+ 
+   // Constraints (sorted)
+   if (introspection.constraints) {
++    assertExists(constraintById, "constraints");
++    assertExists(constraintsByRelid, "constraints");
++    assertExists(constraintByNamespaceName, "constraints");
++    assertExists(foreignConstraintsByRelid, "constraints");
+     for (const entity of introspection.constraints) {
+       constraintById.set(entity._id, entity);
+       constraintByNamespaceName.set(
+@@ -227,12 +165,16 @@ function createLookups<TEntities extends EntityType = DefaultEntities>(
+       }
+     }
+   }
+-  for (const list of constraintsByRelid.values()) {
+-    list.sort((a, z) => a.conname.localeCompare(z.conname, "en-US"));
++  if (constraintsByRelid) {
++    for (const list of constraintsByRelid.values()) {
++      list.sort((a, z) => a.conname.localeCompare(z.conname, "en-US"));
++    }
+   }
+ 
+   // Attributes (sorted)
+   if (introspection.attributes) {
++    assertExists(attributesByRelId, "attributes");
++    assertExists(attributeByRelIdAndNum, "attributes");
+     for (const entity of introspection.attributes) {
+       addListItem(attributesByRelId, entity.attrelid, entity);
+       attributeByRelIdAndNum.set(
+@@ -241,40 +183,57 @@ function createLookups<TEntities extends EntityType = DefaultEntities>(
+       );
+     }
+   }
+-  for (const list of attributesByRelId.values()) {
+-    list.sort((a, z) => a.attnum - z.attnum);
++  if (attributesByRelId) {
++    for (const list of attributesByRelId.values()) {
++      list.sort((a, z) => a.attnum - z.attnum);
++    }
+   }
+ 
+   // Enums (sorted)
+   if (introspection.enums) {
++    assertExists(enumById, "enums");
++    assertExists(enumsByTypid, "enums");
+     for (const entity of introspection.enums) {
+       enumById.set(entity._id, entity);
+       addListItem(enumsByTypid, entity.enumtypid, entity);
+     }
+   }
+-  for (const list of enumsByTypid.values()) {
+-    list.sort((a, z) => a.enumsortorder - z.enumsortorder);
++  if (enumsByTypid) {
++    for (const list of enumsByTypid.values()) {
++      list.sort((a, z) => a.enumsortorder - z.enumsortorder);
++    }
+   }
+ 
+   if (introspection.indexes) {
++    assertExists(indexById, "indexes");
++    assertExists(indexesByRelid, "indexes");
+     for (const entity of introspection.indexes) {
+       indexById.set(entity.indexrelid, entity);
+       addListItem(indexesByRelid, entity.indrelid, entity);
+     }
+   }
+ 
+-  roleById.set(PUBLIC_ROLE._id, PUBLIC_ROLE);
+-  roleByName[PUBLIC_ROLE.rolname] = PUBLIC_ROLE;
+-  authMembersByMemberId.set(PUBLIC_ROLE._id, new Set());
+   if (introspection.roles) {
++    assertExists(roleById, "roles");
++    assertExists(roleByName, "roles");
++    roleById.set(PUBLIC_ROLE._id, PUBLIC_ROLE);
++    roleByName[PUBLIC_ROLE.rolname] = PUBLIC_ROLE;
+     for (const role of introspection.roles) {
+       roleById.set(role._id, role);
+       roleByName[role.rolname] = role;
+-      authMembersByMemberId.set(role._id, new Set());
++    }
++  }
++  if (authMembersByMemberId) {
++    authMembersByMemberId.set(PUBLIC_ROLE._id, new Set());
++    if (introspection.roles) {
++      for (const role of introspection.roles) {
++        authMembersByMemberId.set(role._id, new Set());
++      }
+     }
+   }
+ 
+   if (introspection.auth_members) {
++    assertExists(authMembersByMemberId, "auth_members");
+     for (const am of introspection.auth_members) {
+       const set = authMembersByMemberId.get(am.member);
+       if (!set) {
+@@ -308,13 +267,21 @@ export function augmentIntrospection(
+   introspectionResultsString: string,
+   includeExtensionResources = false,
+ ): Introspection<DefaultEntities> {
+-  const introspection = JSON.parse(introspectionResultsString) as Introspection;
++  const introspection: IntrospectionDataForEntities = JSON.parse(
++    introspectionResultsString,
++  );
+   return augmentIntrospectionData<DefaultEntities>(
+     { onlyEntities: [...defaultEntities], includeExtensionResources },
+     introspection,
+   );
+ }
+ 
++/**
++ * Adds navigation and other helpers to raw introspection data.
++ *
++ * `options` must be the exact same options passed to `introspectRaw` when
++ * obtaining `introspectionData`.
++ */
+ export function augmentIntrospectionData<
+   TEntities extends EntityType = DefaultEntities,
+ >(
+@@ -322,38 +289,193 @@ export function augmentIntrospectionData<
+   introspectionData: IntrospectionDataForEntities<TEntities>,
+ ): Introspection<TEntities> {
+   const { includeExtensionResources } = options;
+-  const introspection = introspectionData as Introspection<TEntities>;
+-  introspection._lookups = createLookups(options, introspection);
+-  introspection._caches = createCaches(options);
++  // Lookups exist only when their corresponding collection was supplied.
++  const lookups: IntrospectionLookups = {
++    oidByCatalog: Object.create(null),
++    ...(introspectionData.roles && {
++      roleById: new Map(),
++      roleByName: Object.create(null),
++    }),
++    ...(introspectionData.auth_members && {
++      authMembersByMemberId: new Map(),
++    }),
++    ...(introspectionData.namespaces && {
++      namespaceById: new Map(),
++      namespaceByName: new Map(),
++    }),
++    ...(introspectionData.types && { typeById: new Map() }),
++    ...(introspectionData.classes && {
++      classById: new Map(),
++      classByNamespaceName: new Map(),
++    }),
++    ...(introspectionData.ranges && { rangeByTypid: new Map() }),
++    ...(introspectionData.attributes && {
++      attributesByRelId: new Map(),
++      attributeByRelIdAndNum: new Map(),
++    }),
++    ...(introspectionData.constraints && {
++      constraintById: new Map(),
++      constraintsByRelid: new Map(),
++      constraintByNamespaceName: new Map(),
++      foreignConstraintsByRelid: new Map(),
++    }),
++    ...(introspectionData.enums && {
++      enumById: new Map(),
++      enumsByTypid: new Map(),
++    }),
++    ...(introspectionData.indexes && {
++      indexById: new Map(),
++      indexesByRelid: new Map(),
++    }),
++    ...(introspectionData.descriptions && {
++      descriptionByDescriptionKey: new Map(),
++    }),
++    ...(introspectionData.procs && {
++      procById: new Map(),
++      procsByNamespaceName: new Map(),
++    }),
++    ...(introspectionData.extensions && {
++      extensionById: new Map(),
++    }),
++    ...(introspectionData.languages && {
++      languageById: new Map(),
++    }),
++    ...(introspectionData.am && {
++      accessMethodById: new Map(),
++    }),
++  };
+ 
++  for (const [oid, catalog] of Object.entries(
++    introspectionData.catalog_by_oid,
++  )) {
++    lookups.oidByCatalog[catalog] = oid;
++  }
++
++  // eslint-disable-next-line prefer-const
++  let result: Introspection<TEntities>;
++  const methods = createEntityMethods(() => result, lookups);
+   const {
+-    oidByCatalog,
+-    // authMembersByMemberId,
+-    roleById,
+-    // roleByName,
+-    namespaceById,
+-    namespaceByName,
+-    typeById,
+-    classById,
+-    classByNamespaceName,
+-    rangeByTypid,
+-    attributesByRelId,
+-    attributeByRelIdAndNum,
+-    constraintById,
+-    constraintsByRelid,
+-    constraintByNamespaceName,
+-    foreignConstraintsByRelid,
+-    enumById,
+-    enumsByTypid,
+-    indexById,
+-    indexesByRelid,
+-    descriptionByDescriptionKey,
+-    procById,
+-    procsByNamespaceName,
+-    extensionById,
+-    languageById,
+-    accessMethodById,
+-  } = introspection._lookups;
++    database,
++    namespaces,
++    classes,
++    attributes,
++    constraints,
++    procs,
++    types,
++    enums,
++    indexes,
++    inherits,
++    ranges,
++    ...rest
++  } = introspectionData;
++  const augmented = {
++    ...rest,
++    ...(database && {
++      database: Object.assign(database, methods.PgDatabaseMethods()),
++    }),
++    ...(namespaces && {
++      namespaces: namespaces.map((row) =>
++        Object.assign(row, methods.PgNamespaceMethods()),
++      ),
++    }),
++    ...(classes && {
++      classes: classes.map((row) =>
++        Object.assign(row, methods.PgClassMethods()),
++      ),
++    }),
++    ...(attributes && {
++      attributes: attributes.map((row) =>
++        Object.assign(row, methods.PgAttributeMethods()),
++      ),
++    }),
++    ...(constraints && {
++      constraints: constraints.map((row) =>
++        Object.assign(row, methods.PgConstraintMethods()),
++      ),
++    }),
++    ...(procs && {
++      procs: procs.map((row) => Object.assign(row, methods.PgProcMethods())),
++    }),
++    ...(types && {
++      types: types.map((row) => Object.assign(row, methods.PgTypeMethods())),
++    }),
++    ...(enums && {
++      enums: enums.map((row) => Object.assign(row, methods.PgEnumMethods())),
++    }),
++    ...(indexes && {
++      indexes: indexes.map((row) =>
++        Object.assign(row, methods.PgIndexMethods()),
++      ),
++    }),
++    ...(inherits && {
++      inherits: inherits.map((row) =>
++        Object.assign(row, methods.PgInheritsMethods()),
++      ),
++    }),
++    ...(ranges && {
++      ranges: ranges.map((row) => Object.assign(row, methods.PgRangeMethods())),
++    }),
++    _lookups: lookups,
++    _caches: createCaches(options),
++    getCurrentUser: memo(() => {
++      assertExists(lookups.roleByName, "roles");
++      return lookups.roleByName[introspectionData.current_user];
++    }),
++    getNamespace: (by: { id: string } | { name: string }) => {
++      assertExists(lookups.namespaceById, "namespaces");
++      assertExists(lookups.namespaceByName, "namespaces");
++      return "id" in by && by.id
++        ? lookups.namespaceById.get(by.id)
++        : "name" in by && by.name
++          ? lookups.namespaceByName.get(by.name)
++          : undefined;
++    },
++    getClass: (by: { id: string }) => {
++      assertExists(lookups.classById, "classes");
++      return lookups.classById.get(by.id);
++    },
++    getConstraint: (by: { id: string }) => {
++      assertExists(lookups.constraintById, "constraints");
++      return lookups.constraintById.get(by.id);
++    },
++    getProc: (by: { id: string }) => {
++      assertExists(lookups.procById, "procs");
++      return lookups.procById.get(by.id);
++    },
++    getRoles: (by: { id: string }) => {
++      assertExists(lookups.roleById, "roles");
++      return lookups.roleById.get(by.id);
++    },
++    getType: (by: { id: string }) => {
++      assertExists(lookups.typeById, "types");
++      return lookups.typeById.get(by.id);
++    },
++    getEnum: (by: { id: string }) => {
++      assertExists(lookups.enumById, "enums");
++      return lookups.enumById.get(by.id);
++    },
++    getExtension: (by: { id: string }) => {
++      assertExists(lookups.extensionById, "extensions");
++      return lookups.extensionById.get(by.id);
++    },
++    getIndex: (by: { id: string }) => {
++      assertExists(lookups.indexById, "indexes");
++      return lookups.indexById.get(by.id);
++    },
++    getLanguage: (by: { id: string }) => {
++      assertExists(lookups.languageById, "languages");
++      return lookups.languageById.get(by.id);
++    },
++  } satisfies Introspection<never>;
++  // Each selected collection is present in the input and retained above, but
++  // TypeScript cannot follow that relationship through generic object spreads.
++  result = Object.assign(
++    introspectionData,
++    augmented,
++  ) as Introspection<TEntities>;
++  const introspection = result;
++  populateLookups(introspection, lookups);
++  const { oidByCatalog } = lookups;
+ 
+   if (!includeExtensionResources) {
+     // Go through and delete things from the extensions
+@@ -387,447 +509,5 @@ export function augmentIntrospectionData<
+     del(extensionClassOids, introspection.types, "typrelid");
+   }
+ 
+-  const getRole = (id: string | null): PgRoles | undefined =>
+-    id != null ? roleById.get(id) : undefined;
+-  const getNamespace = (id: string | null): PgNamespace | undefined =>
+-    id != null ? namespaceById.get(id) : undefined;
+-  const getType = (id: string | null): PgType | undefined =>
+-    id != null ? typeById.get(id) : undefined;
+-  const getClass = (id: string | null): PgClass | undefined =>
+-    id != null ? classById.get(id) : undefined;
+-  const getRange = (id: string | null): PgRange | undefined =>
+-    id != null ? rangeByTypid.get(id) : undefined;
+-  const getAttributes = (id: string | null): PgAttribute[] =>
+-    id != null ? (attributesByRelId.get(id) ?? []) : [];
+-  const getConstraints = (id: string | null): PgConstraint[] =>
+-    id != null ? (constraintsByRelid.get(id) ?? []) : [];
+-  const getForeignConstraints = (id: string | null): PgConstraint[] =>
+-    id != null ? (foreignConstraintsByRelid.get(id) ?? []) : [];
+-  const getEnums = (id: string | null): PgEnum[] =>
+-    id != null ? (enumsByTypid.get(id) ?? []) : [];
+-  const getIndexes = (id: string | null): PgIndex[] =>
+-    id != null ? (indexesByRelid.get(id) ?? []) : [];
+-
+-  const PG_NAMESPACE = oidByCatalog["pg_namespace"];
+-  const PG_CLASS = oidByCatalog["pg_class"];
+-  const PG_PROC = oidByCatalog["pg_proc"];
+-  const PG_TYPE = oidByCatalog["pg_type"];
+-  const PG_CONSTRAINT = oidByCatalog["pg_constraint"];
+-  const PG_EXTENSION = oidByCatalog["pg_extension"];
+-
+-  if (
+-    !PG_NAMESPACE ||
+-    !PG_CLASS ||
+-    !PG_PROC ||
+-    !PG_TYPE ||
+-    !PG_CONSTRAINT ||
+-    !PG_EXTENSION
+-  ) {
+-    throw new Error(
+-      `Invalid introspection results; could not determine the ids of the system catalogs`,
+-    );
+-  }
+-
+-  const getDescription = (
+-    classoid: string,
+-    objoid: string,
+-    objsubid = 0,
+-  ): string | undefined =>
+-    descriptionByDescriptionKey.get(
+-      descriptionKey({ classoid, objoid, objsubid }),
+-    )?.description;
+-
+-  const getTagsAndDescription = (
+-    classoid: string,
+-    objoid: string,
+-    objsubid?: number,
+-    fallback?: {
+-      classoid: string;
+-      objoid: string;
+-      objsubid?: number;
+-    },
+-  ): PgSmartTagsAndDescription => {
+-    let description = getDescription(classoid, objoid, objsubid);
+-    if (description == null && fallback) {
+-      description = getDescription(
+-        fallback.classoid,
+-        fallback.objoid,
+-        fallback.objsubid,
+-      );
+-    }
+-    return parseSmartComment(description);
+-  };
+-
+-  const currentUser =
+-    introspection._lookups.roleByName[introspection.current_user];
+-  introspection.getCurrentUser = () => currentUser;
+-
+-  introspection.getNamespace = (by) => {
+-    if ("id" in by && by.id) {
+-      return namespaceById.get(by.id);
+-    } else if ("name" in by && by.name) {
+-      return namespaceByName.get(by.name);
+-    }
+-  };
+-  introspection.getClass = (by) => classById.get(by.id);
+-  introspection.getConstraint = (by) => constraintById.get(by.id);
+-  introspection.getProc = (by) => procById.get(by.id);
+-  introspection.getRoles = (by) => roleById.get(by.id);
+-  introspection.getType = (by) => typeById.get(by.id);
+-  introspection.getEnum = (by) => enumById.get(by.id);
+-  introspection.getExtension = (by) => extensionById.get(by.id);
+-  introspection.getIndex = (by) => indexById.get(by.id);
+-  introspection.getLanguage = (by) => languageById.get(by.id);
+-
+-  if (introspection.database) {
+-    const db = introspection.database;
+-    db._type = "PgDatabase";
+-    const dba = roleById.get(db.datdba);
+-    db.getOwner = () => dba;
+-    db.getDba = db.getOwner;
+-    db.getACL = memo(() =>
+-      parseAcls(introspection, db.datacl, db.datdba, OBJECT_DATABASE),
+-    );
+-  }
+-
+-  if (introspection.namespaces) {
+-    introspection.namespaces.forEach((entity) => {
+-      entity._type = "PgNamespace";
+-      entity.getOwner = memo(() => getRole(entity.nspowner));
+-      entity.getDescription = memo(() =>
+-        getDescription(PG_NAMESPACE, entity._id),
+-      );
+-      entity.getTagsAndDescription = memo(() =>
+-        getTagsAndDescription(PG_NAMESPACE, entity._id),
+-      );
+-      entity.getTags = memo(() => entity.getTagsAndDescription().tags);
+-      entity.getACL = memo(() =>
+-        parseAcls(introspection, entity.nspacl, entity.nspowner, OBJECT_SCHEMA),
+-      );
+-
+-      entity.getClass = (by) =>
+-        classByNamespaceName.get(namespaceNameKey(entity._id, by.name));
+-      entity.getConstraint = (by) =>
+-        constraintByNamespaceName.get(namespaceNameKey(entity._id, by.name));
+-      entity.getProcs = (by) =>
+-        procsByNamespaceName.get(namespaceNameKey(entity._id, by.name)) ?? [];
+-    });
+-  }
+-
+-  if (introspection.classes) {
+-    introspection.classes.forEach((entity) => {
+-      entity._type = "PgClass";
+-      entity.getNamespace = memo(() => getNamespace(entity.relnamespace));
+-      entity.getType = memo(() => getType(entity.reltype));
+-      entity.getOfType = memo(() => getType(entity.reloftype));
+-      entity.getOwner = memo(() => getRole(entity.relowner));
+-      entity.getAttributes = memo(() => getAttributes(entity._id));
+-      entity.getConstraints = memo(() => getConstraints(entity._id));
+-      entity.getForeignConstraints = memo(() =>
+-        getForeignConstraints(entity._id),
+-      );
+-      entity.getIndexes = memo(() => getIndexes(entity._id));
+-      entity.getDescription = memo(() =>
+-        getDescription(PG_CLASS, entity._id, 0),
+-      );
+-      entity.getTagsAndDescription = memo(() =>
+-        getTagsAndDescription(PG_CLASS, entity._id, 0, {
+-          classoid: PG_TYPE,
+-          objoid: entity.reltype,
+-        }),
+-      );
+-      entity.getTags = memo(() => entity.getTagsAndDescription().tags);
+-      entity.getACL = memo(() =>
+-        parseAcls(
+-          introspection,
+-          entity.relacl,
+-          entity.relowner,
+-          entity.relkind === "S" ? OBJECT_SEQUENCE : OBJECT_TABLE,
+-        ),
+-      );
+-
+-      entity.getAttribute = (by) => {
+-        const attributes = entity.getAttributes();
+-        return attributes.find((att) =>
+-          "number" in by && by.number
+-            ? att.attnum === by.number
+-            : "name" in by && by.name
+-              ? att.attname === by.name
+-              : false,
+-        );
+-      };
+-      entity.getInherited = memo(() => {
+-        if (!introspection.inherits) {
+-          throw new Error(
+-            "Can't getInherited if inherits is not included in introspection",
+-          );
+-        }
+-        return introspection.inherits.filter(
+-          (inh) => inh.inhrelid === entity._id,
+-        );
+-      });
+-      entity.getAccessMethod = memo(() =>
+-        entity.relam != null ? accessMethodById.get(entity.relam) : undefined,
+-      );
+-    });
+-  }
+-  if (introspection.indexes) {
+-    introspection.indexes.forEach((entity) => {
+-      entity._type = "PgIndex";
+-      entity.getIndexClass = memo(() => getClass(entity.indexrelid));
+-      entity.getClass = memo(() => getClass(entity.indrelid));
+-      entity.getKeys = memo(() => {
+-        const owner = getClass(entity.indrelid);
+-        const keys = entity.indkey;
+-        return keys.map((key) =>
+-          key === 0
+-            ? null
+-            : attributeByRelIdAndNum.get(attributeRelNumKey(owner!._id, key))!,
+-        );
+-      });
+-      entity.getDescription = memo(() =>
+-        entity.getIndexClass()?.getDescription(),
+-      );
+-      entity.getTagsAndDescription = memo(
+-        () =>
+-          entity.getIndexClass()?.getTagsAndDescription() ?? {
+-            tags: Object.create(null),
+-            description: undefined,
+-          },
+-      );
+-      entity.getTags = memo(() => entity.getTagsAndDescription().tags);
+-    });
+-  }
+-  if (introspection.attributes) {
+-    introspection.attributes.forEach((entity) => {
+-      entity._type = "PgAttribute";
+-      entity.getClass = memo(() => getClass(entity.attrelid));
+-      entity.getType = memo(() => getType(entity.atttypid));
+-      entity.getDescription = memo(() =>
+-        getDescription(PG_CLASS, entity.attrelid, entity.attnum),
+-      );
+-      entity.getTagsAndDescription = memo(() =>
+-        getTagsAndDescription(PG_CLASS, entity.attrelid, entity.attnum),
+-      );
+-      entity.getTags = memo(() => entity.getTagsAndDescription().tags);
+-      entity.getACL = memo(() =>
+-        parseAcls(
+-          introspection,
+-          entity.attacl,
+-          entity.getClass()!.relowner,
+-          OBJECT_COLUMN,
+-        ),
+-      );
+-    });
+-  }
+-  if (introspection.constraints) {
+-    introspection.constraints.forEach((entity) => {
+-      entity._type = "PgConstraint";
+-      entity.getNamespace = memo(() => getNamespace(entity.connamespace));
+-      entity.getClass = memo(() => getClass(entity.conrelid));
+-      entity.getAttributes = memo(() => {
+-        const klass = getClass(entity.conrelid);
+-        if (!klass) {
+-          console.error(
+-            `getAttributes() called on constraint '${entity.conname}' (type = '${entity.contype}'), but we could not find the constraint's table (oid = '${entity.conrelid}') in the introspection results; returning empty array`,
+-          );
+-          return [];
+-        }
+-        if (!entity.conkey) {
+-          if (entity.contype === "f") {
+-            console.error(
+-              `getAttributes() called on constraint '${entity.conname}' (type = '${entity.contype}'), but that constraint has no 'conkey'; returning empty array`,
+-            );
+-            return [];
+-          } else {
+-            return;
+-          }
+-        }
+-        return entity.conkey.map(
+-          (key) =>
+-            attributeByRelIdAndNum.get(attributeRelNumKey(klass._id, key))!,
+-        );
+-      });
+-      entity.getType = memo(() => getType(entity.contypid));
+-      entity.getForeignClass = memo(() => getClass(entity.confrelid));
+-      entity.getForeignAttributes = memo(() => {
+-        if (entity.confrelid == null) {
+-          if (entity.contype === "f") {
+-            console.error(
+-              `getForeignAttributes() called on constraint '${entity.conname}' (type = '${entity.contype}'), but that constraint has no 'confrelid'; returning empty array`,
+-            );
+-            return [];
+-          } else {
+-            return;
+-          }
+-        }
+-        const klass = getClass(entity.confrelid);
+-        if (!klass) {
+-          console.error(
+-            `getForeignAttributes() called on constraint '${entity.conname}' (type = '${entity.contype}'), but we could not find the constraint's foreign table (oid = '${entity.confrelid}') in the introspection results; returning empty array`,
+-          );
+-          return [];
+-        }
+-        if (!entity.confkey) {
+-          if (entity.contype === "f") {
+-            console.error(
+-              `getForeignAttributes() called on constraint '${entity.conname}' (type = '${entity.contype}'), but that constraint has no 'confkey'; returning empty array`,
+-            );
+-            return [];
+-          } else {
+-            return;
+-          }
+-        }
+-        return entity.confkey.map(
+-          (key) =>
+-            attributeByRelIdAndNum.get(attributeRelNumKey(klass._id, key))!,
+-        );
+-      });
+-      entity.getDescription = memo(() =>
+-        getDescription(PG_CONSTRAINT, entity._id),
+-      );
+-      entity.getTagsAndDescription = memo(() =>
+-        getTagsAndDescription(PG_CONSTRAINT, entity._id),
+-      );
+-      entity.getTags = memo(() => entity.getTagsAndDescription().tags);
+-    });
+-  }
+-  if (introspection.procs) {
+-    introspection.procs.forEach((entity) => {
+-      entity._type = "PgProc";
+-      entity.getNamespace = memo(() => getNamespace(entity.pronamespace));
+-      entity.getOwner = memo(() => getRole(entity.proowner));
+-      entity.getReturnType = memo(() => getType(entity.prorettype));
+-      entity.getDescription = memo(() => getDescription(PG_PROC, entity._id));
+-      entity.getTagsAndDescription = memo(() =>
+-        getTagsAndDescription(PG_PROC, entity._id),
+-      );
+-      entity.getTags = memo(() => entity.getTagsAndDescription().tags);
+-      entity.getArguments = memo(() => {
+-        const args: PgProcArgument[] = [];
+-        const {
+-          // Null if everything 'in'. i: IN, o: OUT, b: INOUT, v: VARIADIC, t: TABLE
+-          proargmodes,
+-          // Null if no names
+-          proargnames,
+-          // Only input types
+-          proargtypes,
+-          // Null if no arg defaults, length = pronargdefaults
+-          // proargdefaults,
+-          // Number of inpart args
+-          // pronargs,
+-          // All args, null if all args are input
+-          proallargtypes,
+-          // Number of arguments with defaults
+-          pronargdefaults,
+-        } = entity;
+-        if (proallargtypes) {
+-          for (let i = 0, l = proallargtypes.length; i < l; i++) {
+-            const typeId = proallargtypes[i];
+-            const type = typeById.get(typeId);
+-            if (!type) {
+-              throw new Error("Corrupted introspection data");
+-            }
+-            const mode = proargmodes?.[i] ?? "i";
+-            const isIn = mode === "i" || mode === "b" || mode === "v";
+-            const isOut = mode === "o" || mode === "b" || mode === "t";
+-            const isVariadic = mode === "v";
+-            const hasDefault = pronargdefaults
+-              ? i >= l - pronargdefaults
+-              : false;
+-            const name = proargnames?.[i] ?? null;
+-
+-            args.push({
+-              isIn,
+-              isOut,
+-              isVariadic,
+-              hasDefault,
+-              type,
+-              name,
+-            });
+-          }
+-        } else if (proargtypes) {
+-          for (let i = 0, l = proargtypes.length; i < l; i++) {
+-            const typeId = proargtypes[i];
+-            const type = typeById.get(typeId);
+-            if (!type) {
+-              throw new Error("Corrupted introspection data");
+-            }
+-            const mode = proargmodes?.[i] ?? "i";
+-            const isIn = mode === "i" || mode === "b" || mode === "v";
+-            const isOut = mode === "o" || mode === "b" || mode === "t";
+-            const isVariadic = mode === "v";
+-            const hasDefault = pronargdefaults
+-              ? i >= l - pronargdefaults
+-              : false;
+-            const name = proargnames?.[i] ?? null;
+-
+-            args.push({
+-              isIn,
+-              isOut,
+-              isVariadic,
+-              hasDefault,
+-              type,
+-              name,
+-            });
+-          }
+-        }
+-
+-        return args;
+-      });
+-      entity.getACL = memo(() =>
+-        parseAcls(
+-          introspection,
+-          entity.proacl,
+-          entity.proowner,
+-          OBJECT_FUNCTION,
+-        ),
+-      );
+-    });
+-  }
+-  if (introspection.types) {
+-    introspection.types.forEach((entity) => {
+-      entity._type = "PgType";
+-      entity.getNamespace = memo(() => getNamespace(entity.typnamespace));
+-      entity.getOwner = memo(() => getRole(entity.typowner));
+-      entity.getClass = memo(() => getClass(entity.typrelid));
+-      entity.getElemType = memo(() => getType(entity.typelem));
+-      entity.getArrayType = memo(() => getType(entity.typarray));
+-      entity.getEnumValues = memo(() => getEnums(entity._id));
+-      entity.getRange = memo(() => getRange(entity._id));
+-      entity.getDescription = memo(() => getDescription(PG_TYPE, entity._id));
+-      entity.getTagsAndDescription = memo(() =>
+-        getTagsAndDescription(PG_TYPE, entity._id),
+-      );
+-      entity.getTags = memo(() => entity.getTagsAndDescription().tags);
+-    });
+-  }
+-  if (introspection.enums) {
+-    introspection.enums.forEach((entity) => {
+-      entity._type = "PgEnum";
+-      entity.getType = memo(() => getType(entity.enumtypid));
+-      // Postgres doesn't support comments on enum values right now, but we still
+-      // want to be able to add tags/description so we fake it.
+-      entity.getTagsAndDescription = memo(() => ({
+-        tags: Object.create(null),
+-        description: "",
+-      }));
+-      entity.getTags = memo(() => entity.getTagsAndDescription().tags);
+-    });
+-  }
+-  if (introspection.ranges) {
+-    introspection.ranges.forEach((entity) => {
+-      entity._type = "PgRange";
+-      entity.getType = memo(() => getType(entity.rngtypid));
+-      entity.getSubType = memo(() => getType(entity.rngsubtype));
+-    });
+-  }
+-
+-  if (introspection.inherits) {
+-    introspection.inherits.forEach((entity) => {
+-      entity.getParent = () => classById.get(entity.inhparent);
+-      entity.getChild = () => classById.get(entity.inhrelid);
+-    });
+-  }
+   return introspection;
+ }
+diff --git a/utils/pg-introspection/src/entityMethods.ts b/utils/pg-introspection/src/entityMethods.ts
+new file mode 100644
+index 0000000..1b02dc6
+--- /dev/null
++++ b/utils/pg-introspection/src/entityMethods.ts
+@@ -0,0 +1,669 @@
++import {
++  OBJECT_COLUMN,
++  OBJECT_DATABASE,
++  OBJECT_FUNCTION,
++  OBJECT_SCHEMA,
++  OBJECT_SEQUENCE,
++  OBJECT_TABLE,
++  parseAcls,
++} from "./acl.ts";
++import { assertExists } from "./assertExists.ts";
++import type {
++  Introspection,
++  IntrospectionLookups,
++  PgAttribute,
++  PgClass,
++  PgConstraint,
++  PgDatabase,
++  PgDescription,
++  PgEnum,
++  PgIndex,
++  PgInherits,
++  PgNamespace,
++  PgProc,
++  PgProcArgument,
++  PgRange,
++  PgRoles,
++  PgType,
++} from "./interfaces.ts";
++import type {
++  PgAttributeData,
++  PgClassData,
++  PgConstraintData,
++  PgDatabaseData,
++  PgEnumData,
++  PgIndexData,
++  PgInheritsData,
++  PgNamespaceData,
++  PgProcData,
++  PgRangeData,
++  PgTypeData,
++} from "./introspection.ts";
++import type { PgSmartTagsAndDescription } from "./smartComments.ts";
++import { parseSmartComment } from "./smartComments.ts";
++
++export function memo<TThis, TResult>(
++  fn: (this: TThis) => TResult,
++): (this: TThis) => TResult {
++  let cache: TResult;
++  let called = false;
++  return function (this: TThis) {
++    if (called) {
++      return cache;
++    } else {
++      cache = fn.call(this);
++      called = true;
++      return cache;
++    }
++  };
++}
++
++export function descriptionKey(
++  spec: Pick<PgDescription, "classoid" | "objoid" | "objsubid">,
++) {
++  return `${spec.classoid}|${spec.objoid}|${spec.objsubid}`;
++}
++
++export function namespaceNameKey(namespaceId: string, name: string | null) {
++  return `${namespaceId}|${name}`;
++}
++
++export function attributeRelNumKey(relid: string, attnum: number) {
++  return `${relid}|${attnum}`;
++}
++
++export function createEntityMethods(
++  getIntrospection: () => Introspection<never>,
++  lookups: IntrospectionLookups,
++) {
++  const {
++    oidByCatalog,
++    roleById,
++    namespaceById,
++    typeById,
++    classById,
++    classByNamespaceName,
++    rangeByTypid,
++    attributesByRelId,
++    attributeByRelIdAndNum,
++    constraintsByRelid,
++    constraintByNamespaceName,
++    foreignConstraintsByRelid,
++    enumsByTypid,
++    indexesByRelid,
++    descriptionByDescriptionKey,
++    procsByNamespaceName,
++    accessMethodById,
++  } = lookups;
++  const getRole = (id: string | null): PgRoles | undefined => {
++    assertExists(roleById, "roles");
++    return id != null ? roleById.get(id) : undefined;
++  };
++  const getNamespace = (id: string | null): PgNamespace | undefined => {
++    assertExists(namespaceById, "namespaces");
++    return id != null ? namespaceById.get(id) : undefined;
++  };
++  const getType = (id: string | null): PgType | undefined => {
++    assertExists(typeById, "types");
++    return id != null ? typeById.get(id) : undefined;
++  };
++  const getClass = (id: string | null): PgClass | undefined => {
++    assertExists(classById, "classes");
++    return id != null ? classById.get(id) : undefined;
++  };
++  const getRange = (id: string | null): PgRange | undefined => {
++    assertExists(rangeByTypid, "ranges");
++    return id != null ? rangeByTypid.get(id) : undefined;
++  };
++  const getAttributes = (id: string | null): PgAttribute[] => {
++    assertExists(attributesByRelId, "attributes");
++    return id != null ? (attributesByRelId.get(id) ?? []) : [];
++  };
++  const getConstraints = (id: string | null): PgConstraint[] => {
++    assertExists(constraintsByRelid, "constraints");
++    return id != null ? (constraintsByRelid.get(id) ?? []) : [];
++  };
++  const getForeignConstraints = (id: string | null): PgConstraint[] => {
++    assertExists(foreignConstraintsByRelid, "constraints");
++    return id != null ? (foreignConstraintsByRelid.get(id) ?? []) : [];
++  };
++  const getEnums = (id: string | null): PgEnum[] => {
++    assertExists(enumsByTypid, "enums");
++    return id != null ? (enumsByTypid.get(id) ?? []) : [];
++  };
++  const getIndexes = (id: string | null): PgIndex[] => {
++    assertExists(indexesByRelid, "indexes");
++    return id != null ? (indexesByRelid.get(id) ?? []) : [];
++  };
++
++  const PG_NAMESPACE = oidByCatalog["pg_namespace"];
++  const PG_CLASS = oidByCatalog["pg_class"];
++  const PG_PROC = oidByCatalog["pg_proc"];
++  const PG_TYPE = oidByCatalog["pg_type"];
++  const PG_CONSTRAINT = oidByCatalog["pg_constraint"];
++  const PG_EXTENSION = oidByCatalog["pg_extension"];
++
++  if (
++    !PG_NAMESPACE ||
++    !PG_CLASS ||
++    !PG_PROC ||
++    !PG_TYPE ||
++    !PG_CONSTRAINT ||
++    !PG_EXTENSION
++  ) {
++    throw new Error(
++      `Invalid introspection results; could not determine the ids of the system catalogs`,
++    );
++  }
++
++  const getDescription = (
++    classoid: string,
++    objoid: string,
++    objsubid = 0,
++  ): string | undefined => {
++    assertExists(descriptionByDescriptionKey, "descriptions");
++    return descriptionByDescriptionKey.get(
++      descriptionKey({ classoid, objoid, objsubid }),
++    )?.description;
++  };
++
++  const getTagsAndDescription = (
++    classoid: string,
++    objoid: string,
++    objsubid?: number,
++    fallback?: {
++      classoid: string;
++      objoid: string;
++      objsubid?: number;
++    },
++  ): PgSmartTagsAndDescription => {
++    let description = getDescription(classoid, objoid, objsubid);
++    if (description == null && fallback) {
++      description = getDescription(
++        fallback.classoid,
++        fallback.objoid,
++        fallback.objsubid,
++      );
++    }
++    return parseSmartComment(description);
++  };
++
++  function PgDatabaseMethods(): Omit<PgDatabase, keyof PgDatabaseData> {
++    const getOwner = memo(function (this: PgDatabase) {
++      return getRole(this.datdba);
++    });
++    return {
++      _type: "PgDatabase",
++      getOwner,
++      getDba: getOwner,
++      getACL: memo(function (this: PgDatabase) {
++        return parseAcls(
++          getIntrospection(),
++          this.datacl,
++          this.datdba,
++          OBJECT_DATABASE,
++        );
++      }),
++    };
++  }
++
++  function PgNamespaceMethods(): Omit<PgNamespace, keyof PgNamespaceData> {
++    return {
++      _type: "PgNamespace",
++      getOwner: memo(function (this: PgNamespace) {
++        return getRole(this.nspowner);
++      }),
++      getDescription: memo(function (this: PgNamespace) {
++        return getDescription(PG_NAMESPACE, this._id);
++      }),
++      getTagsAndDescription: memo(function (this: PgNamespace) {
++        return getTagsAndDescription(PG_NAMESPACE, this._id);
++      }),
++      getTags: memo(function (this: PgNamespace) {
++        return this.getTagsAndDescription().tags;
++      }),
++      getACL: memo(function (this: PgNamespace) {
++        return parseAcls(
++          getIntrospection(),
++          this.nspacl,
++          this.nspowner,
++          OBJECT_SCHEMA,
++        );
++      }),
++      getClass: function (this: PgNamespace, by) {
++        assertExists(classByNamespaceName, "classes");
++        return classByNamespaceName.get(namespaceNameKey(this._id, by.name));
++      },
++      getConstraint: function (this: PgNamespace, by) {
++        assertExists(constraintByNamespaceName, "constraints");
++        return constraintByNamespaceName.get(
++          namespaceNameKey(this._id, by.name),
++        );
++      },
++      getProcs: function (this: PgNamespace, by) {
++        assertExists(procsByNamespaceName, "procs");
++        return (
++          procsByNamespaceName.get(namespaceNameKey(this._id, by.name)) ?? []
++        );
++      },
++    };
++  }
++
++  function PgClassMethods(): Omit<PgClass, keyof PgClassData> {
++    return {
++      _type: "PgClass",
++      getNamespace: memo(function (this: PgClass) {
++        return getNamespace(this.relnamespace);
++      }),
++      getType: memo(function (this: PgClass) {
++        return getType(this.reltype);
++      }),
++      getOfType: memo(function (this: PgClass) {
++        return getType(this.reloftype);
++      }),
++      getOwner: memo(function (this: PgClass) {
++        return getRole(this.relowner);
++      }),
++      getAttributes: memo(function (this: PgClass) {
++        return getAttributes(this._id);
++      }),
++      getConstraints: memo(function (this: PgClass) {
++        return getConstraints(this._id);
++      }),
++      getForeignConstraints: memo(function (this: PgClass) {
++        return getForeignConstraints(this._id);
++      }),
++      getIndexes: memo(function (this: PgClass) {
++        return getIndexes(this._id);
++      }),
++      getDescription: memo(function (this: PgClass) {
++        return getDescription(PG_CLASS, this._id, 0);
++      }),
++      getTagsAndDescription: memo(function (this: PgClass) {
++        return getTagsAndDescription(PG_CLASS, this._id, 0, {
++          classoid: PG_TYPE,
++          objoid: this.reltype,
++        });
++      }),
++      getTags: memo(function (this: PgClass) {
++        return this.getTagsAndDescription().tags;
++      }),
++      getACL: memo(function (this: PgClass) {
++        return parseAcls(
++          getIntrospection(),
++          this.relacl,
++          this.relowner,
++          this.relkind === "S" ? OBJECT_SEQUENCE : OBJECT_TABLE,
++        );
++      }),
++      getAttribute: function (this: PgClass, by) {
++        const attributes = this.getAttributes();
++        return attributes.find((att) =>
++          "number" in by && by.number
++            ? att.attnum === by.number
++            : "name" in by && by.name
++              ? att.attname === by.name
++              : false,
++        );
++      },
++      getInherited: memo(function (this: PgClass) {
++        const inherits = getIntrospection().inherits;
++        assertExists(inherits, "inherits");
++        return inherits.filter((inh) => inh.inhrelid === this._id);
++      }),
++      getAccessMethod: memo(function (this: PgClass) {
++        assertExists(accessMethodById, "am");
++        return this.relam != null
++          ? accessMethodById.get(this.relam)
++          : undefined;
++      }),
++    };
++  }
++
++  function PgIndexMethods(): Omit<PgIndex, keyof PgIndexData> {
++    return {
++      _type: "PgIndex",
++      getIndexClass: memo(function (this: PgIndex) {
++        return getClass(this.indexrelid);
++      }),
++      getClass: memo(function (this: PgIndex) {
++        return getClass(this.indrelid);
++      }),
++      getKeys: memo(function (this: PgIndex) {
++        assertExists(attributeByRelIdAndNum, "attributes");
++        const owner = getClass(this.indrelid);
++        const keys = this.indkey;
++        return keys.map((key) =>
++          key === 0
++            ? null
++            : attributeByRelIdAndNum.get(attributeRelNumKey(owner!._id, key))!,
++        );
++      }),
++      getDescription: memo(function (this: PgIndex) {
++        return this.getIndexClass()?.getDescription();
++      }),
++      getTagsAndDescription: memo(function (this: PgIndex) {
++        return (
++          this.getIndexClass()?.getTagsAndDescription() ?? {
++            tags: Object.create(null),
++            description: undefined,
++          }
++        );
++      }),
++      getTags: memo(function (this: PgIndex) {
++        return this.getTagsAndDescription().tags;
++      }),
++    };
++  }
++
++  function PgAttributeMethods(): Omit<PgAttribute, keyof PgAttributeData> {
++    return {
++      _type: "PgAttribute",
++      getClass: memo(function (this: PgAttribute) {
++        return getClass(this.attrelid);
++      }),
++      getType: memo(function (this: PgAttribute) {
++        return getType(this.atttypid);
++      }),
++      getDescription: memo(function (this: PgAttribute) {
++        return getDescription(PG_CLASS, this.attrelid, this.attnum);
++      }),
++      getTagsAndDescription: memo(function (this: PgAttribute) {
++        return getTagsAndDescription(PG_CLASS, this.attrelid, this.attnum);
++      }),
++      getTags: memo(function (this: PgAttribute) {
++        return this.getTagsAndDescription().tags;
++      }),
++      getACL: memo(function (this: PgAttribute) {
++        return parseAcls(
++          getIntrospection(),
++          this.attacl,
++          this.getClass()!.relowner,
++          OBJECT_COLUMN,
++        );
++      }),
++    };
++  }
++
++  function PgConstraintMethods(): Omit<PgConstraint, keyof PgConstraintData> {
++    return {
++      _type: "PgConstraint",
++      getNamespace: memo(function (this: PgConstraint) {
++        return getNamespace(this.connamespace);
++      }),
++      getClass: memo(function (this: PgConstraint) {
++        return getClass(this.conrelid);
++      }),
++      getAttributes: memo(function (this: PgConstraint) {
++        assertExists(attributeByRelIdAndNum, "attributes");
++        const klass = getClass(this.conrelid);
++        if (!klass) {
++          console.error(
++            `getAttributes() called on constraint '${this.conname}' (type = '${this.contype}'), but we could not find the constraint's table (oid = '${this.conrelid}') in the introspection results; returning empty array`,
++          );
++          return [];
++        }
++        if (!this.conkey) {
++          if (this.contype === "f") {
++            console.error(
++              `getAttributes() called on constraint '${this.conname}' (type = '${this.contype}'), but that constraint has no 'conkey'; returning empty array`,
++            );
++            return [];
++          } else {
++            return;
++          }
++        }
++        return this.conkey.map(
++          (key) =>
++            attributeByRelIdAndNum.get(attributeRelNumKey(klass._id, key))!,
++        );
++      }),
++      getType: memo(function (this: PgConstraint) {
++        return getType(this.contypid);
++      }),
++      getForeignClass: memo(function (this: PgConstraint) {
++        return getClass(this.confrelid);
++      }),
++      getForeignAttributes: memo(function (this: PgConstraint) {
++        assertExists(attributeByRelIdAndNum, "attributes");
++        if (this.confrelid == null) {
++          if (this.contype === "f") {
++            console.error(
++              `getForeignAttributes() called on constraint '${this.conname}' (type = '${this.contype}'), but that constraint has no 'confrelid'; returning empty array`,
++            );
++            return [];
++          } else {
++            return;
++          }
++        }
++        const klass = getClass(this.confrelid);
++        if (!klass) {
++          console.error(
++            `getForeignAttributes() called on constraint '${this.conname}' (type = '${this.contype}'), but we could not find the constraint's foreign table (oid = '${this.confrelid}') in the introspection results; returning empty array`,
++          );
++          return [];
++        }
++        if (!this.confkey) {
++          if (this.contype === "f") {
++            console.error(
++              `getForeignAttributes() called on constraint '${this.conname}' (type = '${this.contype}'), but that constraint has no 'confkey'; returning empty array`,
++            );
++            return [];
++          } else {
++            return;
++          }
++        }
++        return this.confkey.map(
++          (key) =>
++            attributeByRelIdAndNum.get(attributeRelNumKey(klass._id, key))!,
++        );
++      }),
++      getDescription: memo(function (this: PgConstraint) {
++        return getDescription(PG_CONSTRAINT, this._id);
++      }),
++      getTagsAndDescription: memo(function (this: PgConstraint) {
++        return getTagsAndDescription(PG_CONSTRAINT, this._id);
++      }),
++      getTags: memo(function (this: PgConstraint) {
++        return this.getTagsAndDescription().tags;
++      }),
++    };
++  }
++
++  function PgProcMethods(): Omit<PgProc, keyof PgProcData> {
++    return {
++      _type: "PgProc",
++      getNamespace: memo(function (this: PgProc) {
++        return getNamespace(this.pronamespace);
++      }),
++      getOwner: memo(function (this: PgProc) {
++        return getRole(this.proowner);
++      }),
++      getReturnType: memo(function (this: PgProc) {
++        return getType(this.prorettype);
++      }),
++      getDescription: memo(function (this: PgProc) {
++        return getDescription(PG_PROC, this._id);
++      }),
++      getTagsAndDescription: memo(function (this: PgProc) {
++        return getTagsAndDescription(PG_PROC, this._id);
++      }),
++      getTags: memo(function (this: PgProc) {
++        return this.getTagsAndDescription().tags;
++      }),
++      getArguments: memo(function (this: PgProc) {
++        assertExists(typeById, "types");
++        const args: PgProcArgument[] = [];
++        const {
++          // Null if everything 'in'. i: IN, o: OUT, b: INOUT, v: VARIADIC, t: TABLE
++          proargmodes,
++          // Null if no names
++          proargnames,
++          // Only input types
++          proargtypes,
++          // Null if no arg defaults, length = pronargdefaults
++          // proargdefaults,
++          // Number of inpart args
++          // pronargs,
++          // All args, null if all args are input
++          proallargtypes,
++          // Number of arguments with defaults
++          pronargdefaults,
++        } = this;
++        if (proallargtypes) {
++          for (let i = 0, l = proallargtypes.length; i < l; i++) {
++            const typeId = proallargtypes[i];
++            const type = typeById.get(typeId);
++            if (!type) {
++              throw new Error("Corrupted introspection data");
++            }
++            const mode = proargmodes?.[i] ?? "i";
++            const isIn = mode === "i" || mode === "b" || mode === "v";
++            const isOut = mode === "o" || mode === "b" || mode === "t";
++            const isVariadic = mode === "v";
++            const hasDefault = pronargdefaults
++              ? i >= l - pronargdefaults
++              : false;
++            const name = proargnames?.[i] ?? null;
++            args.push({
++              isIn,
++              isOut,
++              isVariadic,
++              hasDefault,
++              type,
++              name,
++            });
++          }
++        } else if (proargtypes) {
++          for (let i = 0, l = proargtypes.length; i < l; i++) {
++            const typeId = proargtypes[i];
++            const type = typeById.get(typeId);
++            if (!type) {
++              throw new Error("Corrupted introspection data");
++            }
++            const mode = proargmodes?.[i] ?? "i";
++            const isIn = mode === "i" || mode === "b" || mode === "v";
++            const isOut = mode === "o" || mode === "b" || mode === "t";
++            const isVariadic = mode === "v";
++            const hasDefault = pronargdefaults
++              ? i >= l - pronargdefaults
++              : false;
++            const name = proargnames?.[i] ?? null;
++            args.push({
++              isIn,
++              isOut,
++              isVariadic,
++              hasDefault,
++              type,
++              name,
++            });
++          }
++        }
++        return args;
++      }),
++      getACL: memo(function (this: PgProc) {
++        return parseAcls(
++          getIntrospection(),
++          this.proacl,
++          this.proowner,
++          OBJECT_FUNCTION,
++        );
++      }),
++    };
++  }
++
++  function PgTypeMethods(): Omit<PgType, keyof PgTypeData> {
++    return {
++      _type: "PgType",
++      getNamespace: memo(function (this: PgType) {
++        return getNamespace(this.typnamespace);
++      }),
++      getOwner: memo(function (this: PgType) {
++        return getRole(this.typowner);
++      }),
++      getClass: memo(function (this: PgType) {
++        return getClass(this.typrelid);
++      }),
++      getElemType: memo(function (this: PgType) {
++        return getType(this.typelem);
++      }),
++      getArrayType: memo(function (this: PgType) {
++        return getType(this.typarray);
++      }),
++      getEnumValues: memo(function (this: PgType) {
++        return getEnums(this._id);
++      }),
++      getRange: memo(function (this: PgType) {
++        return getRange(this._id);
++      }),
++      getDescription: memo(function (this: PgType) {
++        return getDescription(PG_TYPE, this._id);
++      }),
++      getTagsAndDescription: memo(function (this: PgType) {
++        return getTagsAndDescription(PG_TYPE, this._id);
++      }),
++      getTags: memo(function (this: PgType) {
++        return this.getTagsAndDescription().tags;
++      }),
++    };
++  }
++
++  function PgEnumMethods(): Omit<PgEnum, keyof PgEnumData> {
++    return {
++      _type: "PgEnum",
++      getType: memo(function (this: PgEnum) {
++        return getType(this.enumtypid);
++      }),
++      // Postgres doesn't support comments on enum values right now, but we
++      // still want to be able to add tags/description so we fake it.
++      getTagsAndDescription: memo(function (this: PgEnum) {
++        return {
++          tags: Object.create(null),
++          description: "",
++        };
++      }),
++      getTags: memo(function (this: PgEnum) {
++        return this.getTagsAndDescription().tags;
++      }),
++    };
++  }
++
++  function PgRangeMethods(): Omit<PgRange, keyof PgRangeData> {
++    return {
++      _type: "PgRange",
++      getType: memo(function (this: PgRange) {
++        return getType(this.rngtypid);
++      }),
++      getSubType: memo(function (this: PgRange) {
++        return getType(this.rngsubtype);
++      }),
++    };
++  }
++
++  function PgInheritsMethods(): Omit<PgInherits, keyof PgInheritsData> {
++    return {
++      getParent: function (this: PgInherits) {
++        assertExists(classById, "classes");
++        return classById.get(this.inhparent);
++      },
++      getChild: function (this: PgInherits) {
++        assertExists(classById, "classes");
++        return classById.get(this.inhrelid);
++      },
++    };
++  }
++
++  return {
++    PgDatabaseMethods,
++    PgNamespaceMethods,
++    PgClassMethods,
++    PgIndexMethods,
++    PgAttributeMethods,
++    PgConstraintMethods,
++    PgProcMethods,
++    PgTypeMethods,
++    PgEnumMethods,
++    PgRangeMethods,
++    PgInheritsMethods,
++  };
++}
+diff --git a/utils/pg-introspection/src/incremental.ts b/utils/pg-introspection/src/incremental.ts
+index ea4e8a4..6c03e62 100644
+--- a/utils/pg-introspection/src/incremental.ts
++++ b/utils/pg-introspection/src/incremental.ts
+@@ -4,7 +4,7 @@ import type {
+   Introspection,
+   IntrospectionDataForEntities,
+   IntrospectOptions,
+-} from "./interfaces";
++} from "./interfaces.ts";
+ import type { EntityType } from "./introspection.ts";
+ import { makeIntrospectionQuery } from "./query.ts";
+ 
+diff --git a/utils/pg-introspection/src/index.ts b/utils/pg-introspection/src/index.ts
+index f06d2d4..59c4abc 100644
+--- a/utils/pg-introspection/src/index.ts
++++ b/utils/pg-introspection/src/index.ts
+@@ -1,5 +1,8 @@
+ import type {
+-  PgAm,
++  DefaultEntities,
++  Introspection,
++  IntrospectionDataForEntities,
++  IntrospectOptions,
+   PgAttribute,
+   PgAuthMembers,
+   PgClass,
+@@ -19,7 +22,7 @@ import type {
+   PgRange,
+   PgRoles,
+   PgType,
+-} from "./introspection.ts";
++} from "./interfaces.ts";
+ export { introspect, introspectRaw } from "./incremental.ts";
+ export { makeIntrospectionQuery } from "./query.ts";
+ import type { AclObject } from "./acl.ts";
+@@ -33,12 +36,6 @@ import {
+   augmentIntrospection,
+   augmentIntrospectionData,
+ } from "./augmentIntrospection.ts";
+-import type {
+-  DefaultEntities,
+-  Introspection,
+-  IntrospectionDataForEntities,
+-  IntrospectOptions,
+-} from "./interfaces.ts";
+ import type {
+   PgSmartTagsAndDescription,
+   PgSmartTagsDict,
+@@ -87,141 +84,3 @@ export function parseIntrospectionResults(
+ }
+ 
+ export type { PgSmartTagsAndDescription, PgSmartTagsDict };
+-
+-declare module "./introspection.js" {
+-  interface PgProcArgument {
+-    isIn: boolean;
+-    isOut: boolean;
+-    isVariadic: boolean;
+-    hasDefault: boolean;
+-    type: PgType;
+-    name: string | null;
+-  }
+-
+-  interface PgDatabase {
+-    _type: "PgDatabase";
+-    /** @deprecated Use getOwner instead */
+-    getDba(): PgRoles | undefined;
+-    getOwner(): PgRoles | undefined;
+-    getACL(): AclObject[];
+-  }
+-  interface PgNamespace {
+-    _type: "PgNamespace";
+-    getOwner(): PgRoles | undefined;
+-    getDescription(): string | undefined;
+-    getTagsAndDescription(): PgSmartTagsAndDescription;
+-    /** Convenience method for getTagsAndDescription().tags */
+-    getTags(): PgSmartTagsDict;
+-    getACL(): AclObject[];
+-
+-    getClass(by: { name: string }): PgClass | undefined;
+-    getConstraint(by: { name: string }): PgConstraint | undefined;
+-    getProcs(by: { name: string }): PgProc[] | undefined;
+-  }
+-  interface PgClass {
+-    _type: "PgClass";
+-    getNamespace(): PgNamespace | undefined;
+-    getType(): PgType | undefined;
+-    getOfType(): PgType | undefined;
+-    getOwner(): PgRoles | undefined;
+-    getAttributes(): PgAttribute[];
+-    getAttribute(
+-      by: { number: number } | { name: string },
+-    ): PgAttribute | undefined;
+-    getConstraints(): PgConstraint[];
+-    getForeignConstraints(): PgConstraint[];
+-    getIndexes(): PgIndex[];
+-    getDescription(): string | undefined;
+-    getTagsAndDescription(): PgSmartTagsAndDescription;
+-    /** Convenience method for getTagsAndDescription().tags */
+-    getTags(): PgSmartTagsDict;
+-    getACL(): AclObject[];
+-    getInherited(): PgInherits[];
+-    getAccessMethod(): PgAm | undefined;
+-  }
+-  interface PgIndex {
+-    _type: "PgIndex";
+-    /**
+-     * Get the class that represents this index.
+-     */
+-    getIndexClass(): PgClass | undefined;
+-    /**
+-     * Get the class (typically table) this index is for.
+-     */
+-    getClass(): PgClass | undefined;
+-    /**
+-     * The PgAttributes that are in this index; a null indicates that the entry
+-     * is an expression rather than a column.
+-     */
+-    getKeys(): Array<PgAttribute | null>;
+-    getDescription(): string | undefined;
+-    getTagsAndDescription(): PgSmartTagsAndDescription;
+-    /** Convenience method for getTagsAndDescription().tags */
+-    getTags(): PgSmartTagsDict;
+-  }
+-  interface PgAttribute {
+-    _type: "PgAttribute";
+-    getClass(): PgClass | undefined;
+-    getType(): PgType | undefined;
+-    getDescription(): string | undefined;
+-    getTagsAndDescription(): PgSmartTagsAndDescription;
+-    /** Convenience method for getTagsAndDescription().tags */
+-    getTags(): PgSmartTagsDict;
+-    getACL(): AclObject[];
+-  }
+-  interface PgConstraint {
+-    _type: "PgConstraint";
+-    getNamespace(): PgNamespace | undefined;
+-    getClass(): PgClass | undefined;
+-    getAttributes(): PgAttribute[] | undefined;
+-    getType(): PgType | undefined;
+-    getForeignClass(): PgClass | undefined;
+-    getForeignAttributes(): PgAttribute[] | undefined;
+-    getDescription(): string | undefined;
+-    getTagsAndDescription(): PgSmartTagsAndDescription;
+-    /** Convenience method for getTagsAndDescription().tags */
+-    getTags(): PgSmartTagsDict;
+-  }
+-  interface PgProc {
+-    _type: "PgProc";
+-    getNamespace(): PgNamespace | undefined;
+-    getOwner(): PgRoles | undefined;
+-    getReturnType(): PgType | undefined;
+-    getDescription(): string | undefined;
+-    getTagsAndDescription(): PgSmartTagsAndDescription;
+-    /** Convenience method for getTagsAndDescription().tags */
+-    getTags(): PgSmartTagsDict;
+-    getArguments(): PgProcArgument[];
+-    getACL(): AclObject[];
+-  }
+-  interface PgType {
+-    _type: "PgType";
+-    getNamespace(): PgNamespace | undefined;
+-    getOwner(): PgRoles | undefined;
+-    getClass(): PgClass | undefined;
+-    getElemType(): PgType | undefined;
+-    getArrayType(): PgType | undefined;
+-    getEnumValues(): PgEnum[] | undefined;
+-    getRange(): PgRange | undefined;
+-    getDescription(): string | undefined;
+-    getTagsAndDescription(): PgSmartTagsAndDescription;
+-    /** Convenience method for getTagsAndDescription().tags */
+-    getTags(): PgSmartTagsDict;
+-  }
+-  interface PgEnum {
+-    _type: "PgEnum";
+-    getType(): PgType | undefined;
+-    getTagsAndDescription(): PgSmartTagsAndDescription;
+-    /** Convenience method for getTagsAndDescription().tags */
+-    getTags(): PgSmartTagsDict;
+-  }
+-  interface PgRange {
+-    _type: "PgRange";
+-    getType(): PgType | undefined;
+-    getSubType(): PgType | undefined;
+-  }
+-  interface PgInherits {
+-    getParent(): PgClass | undefined;
+-    getChild(): PgClass | undefined;
+-  }
+-}
+diff --git a/utils/pg-introspection/src/interfaces.ts b/utils/pg-introspection/src/interfaces.ts
+index 7879ab9..ddb5ac8 100644
+--- a/utils/pg-introspection/src/interfaces.ts
++++ b/utils/pg-introspection/src/interfaces.ts
+@@ -1,23 +1,32 @@
++import type { AclObject } from "./acl.ts";
+ import type {
+   EntityType,
+   IntrospectionData,
+-  PgAm,
+-  PgAttribute,
+-  PgAuthMembers,
+-  PgClass,
+-  PgConstraint,
+-  PgDescription,
+-  PgEnum,
+-  PgExtension,
+-  PgIndex,
+-  PgLanguage,
+-  PgNamespace,
+-  PgProc,
+-  PgRange,
+-  PgRoles,
+-  PgType,
+-} from "./introspection";
+-import type { defaultEntities } from "./query";
++  PgAmData,
++  PgAttributeData,
++  PgAuthMembersData,
++  PgClassData,
++  PgConstraintData,
++  PgDatabaseData,
++  PgDependData,
++  PgDescriptionData,
++  PgEntityData,
++  PgEnumData,
++  PgExtensionData,
++  PgIndexData,
++  PgInheritsData,
++  PgLanguageData,
++  PgNamespaceData,
++  PgProcData,
++  PgRangeData,
++  PgRolesData,
++  PgTypeData,
++} from "./introspection.ts";
++import type { defaultEntities } from "./query.ts";
++import type {
++  PgSmartTagsAndDescription,
++  PgSmartTagsDict,
++} from "./smartComments.ts";
+ 
+ export type DefaultEntities = (typeof defaultEntities)[number];
+ 
+@@ -29,7 +38,6 @@ export interface IntrospectOptions<
+   includeExtensionResources?: boolean;
+ }
+ 
+-// TODO: represent introspection data and augmented introspection separately
+ export type IntrospectionDataForEntities<
+   TEntities extends EntityType = DefaultEntities,
+ > = Partial<IntrospectionData> &
+@@ -42,40 +50,41 @@ type FixedIntrospectionKeys =
+   | "introspection_version";
+ 
+ export type Introspection<TEntities extends EntityType = DefaultEntities> =
+-  IntrospectionDataForEntities<TEntities> & {
+-    /**
+-     * Use Record/Map to turn O(N) lookups into O(1) lookups. Populated at
+-     * startup.
+-     *
+-     * @internal
+-     */
+-    _lookups: IntrospectionLookups;
+-
+-    /**
+-     * For calculated values that should not be pre-computed (since they may
+-     * not be needed), add caches here to avoid needing WeakMap.
+-     *
+-     * @internal
+-     */
+-    _caches: IntrospectionCaches;
+-
+-    getCurrentUser(): PgRoles | undefined;
+-
+-    getNamespace(
+-      by: { id: string } | { name: string },
+-    ): PgNamespace | undefined;
+-    getClass(by: { id: string }): PgClass | undefined;
+-    getConstraint(by: { id: string }): PgConstraint | undefined;
+-    getProc(by: { id: string }): PgProc | undefined;
+-    getRoles(by: { id: string }): PgRoles | undefined;
+-    getType(by: { id: string }): PgType | undefined;
+-    getEnum(by: { id: string }): PgEnum | undefined;
+-    getExtension(by: { id: string }): PgExtension | undefined;
+-    getIndex(by: { id: string }): PgIndex | undefined;
+-    getLanguage(by: { id: string }): PgLanguage | undefined;
+-  };
+-
+-interface IntrospectionLookups {
++  Partial<AugmentedIntrospectionData> &
++    Pick<AugmentedIntrospectionData, TEntities | FixedIntrospectionKeys> & {
++      /**
++       * Use Record/Map to turn O(N) lookups into O(1) lookups. Populated at
++       * startup.
++       *
++       * @internal
++       */
++      _lookups: IntrospectionLookups<TEntities>;
++
++      /**
++       * For calculated values that should not be pre-computed (since they may
++       * not be needed), add caches here to avoid needing WeakMap.
++       *
++       * @internal
++       */
++      _caches: IntrospectionCaches;
++
++      getCurrentUser(): PgRoles | undefined;
++
++      getNamespace(
++        by: { id: string } | { name: string },
++      ): PgNamespace | undefined;
++      getClass(by: { id: string }): PgClass | undefined;
++      getConstraint(by: { id: string }): PgConstraint | undefined;
++      getProc(by: { id: string }): PgProc | undefined;
++      getRoles(by: { id: string }): PgRoles | undefined;
++      getType(by: { id: string }): PgType | undefined;
++      getEnum(by: { id: string }): PgEnum | undefined;
++      getExtension(by: { id: string }): PgExtension | undefined;
++      getIndex(by: { id: string }): PgIndex | undefined;
++      getLanguage(by: { id: string }): PgLanguage | undefined;
++    };
++
++interface AllIntrospectionLookups {
+   oidByCatalog: Record<string, string>;
+   roleById: Map<string, PgRoles>;
+   roleByName: Record<string, PgRoles>;
+@@ -103,6 +112,251 @@ interface IntrospectionLookups {
+   languageById: Map<string, PgLanguage>;
+   accessMethodById: Map<string, PgAm>;
+ }
++type CheckLookupEntities<
++  T extends Record<
++    Exclude<keyof AllIntrospectionLookups, "oidByCatalog">,
++    EntityType
++  >,
++> = T;
++
++type LookupEntities = CheckLookupEntities<{
++  roleById: "roles";
++  roleByName: "roles";
++  authMembersByMemberId: "auth_members";
++  namespaceById: "namespaces";
++  namespaceByName: "namespaces";
++  typeById: "types";
++  classById: "classes";
++  classByNamespaceName: "classes";
++  rangeByTypid: "ranges";
++  attributesByRelId: "attributes";
++  attributeByRelIdAndNum: "attributes";
++  constraintById: "constraints";
++  constraintsByRelid: "constraints";
++  constraintByNamespaceName: "constraints";
++  foreignConstraintsByRelid: "constraints";
++  enumById: "enums";
++  enumsByTypid: "enums";
++  indexById: "indexes";
++  indexesByRelid: "indexes";
++  descriptionByDescriptionKey: "descriptions";
++  procById: "procs";
++  procsByNamespaceName: "procs";
++  extensionById: "extensions";
++  languageById: "languages";
++  accessMethodById: "am";
++}>;
++
++type LookupKeysForEntities<TEntities extends EntityType> = {
++  [K in keyof LookupEntities]: LookupEntities[K] extends TEntities ? K : never;
++}[keyof LookupEntities];
++
++export type IntrospectionLookups<TEntities extends EntityType = never> = Pick<
++  AllIntrospectionLookups,
++  "oidByCatalog"
++> &
++  Partial<Omit<AllIntrospectionLookups, "oidByCatalog">> &
++  Pick<AllIntrospectionLookups, LookupKeysForEntities<TEntities>>;
++
+ interface IntrospectionCaches {
+   expandRoles: Map<string, PgRoles[]>;
+ }
++
++export type PgAm = PgAmData;
++export type PgAuthMembers = PgAuthMembersData;
++export type PgDepend = PgDependData;
++export type PgDescription = PgDescriptionData;
++export type PgExtension = PgExtensionData;
++export type PgLanguage = PgLanguageData;
++export type PgRoles = PgRolesData;
++
++export interface PgProcArgument {
++  isIn: boolean;
++  isOut: boolean;
++  isVariadic: boolean;
++  hasDefault: boolean;
++  type: PgType;
++  name: string | null;
++}
++
++export interface PgDatabase extends PgDatabaseData {
++  _type: "PgDatabase";
++  /** @deprecated Use getOwner instead */
++  getDba(): PgRoles | undefined;
++  getOwner(): PgRoles | undefined;
++  getACL(): AclObject[];
++}
++export interface PgNamespace extends PgNamespaceData {
++  _type: "PgNamespace";
++  getOwner(): PgRoles | undefined;
++  getDescription(): string | undefined;
++  getTagsAndDescription(): PgSmartTagsAndDescription;
++  /** Convenience method for getTagsAndDescription().tags */
++  getTags(): PgSmartTagsDict;
++  getACL(): AclObject[];
++
++  getClass(by: { name: string }): PgClass | undefined;
++  getConstraint(by: { name: string }): PgConstraint | undefined;
++  getProcs(by: { name: string }): PgProc[] | undefined;
++}
++export interface PgClass extends PgClassData {
++  _type: "PgClass";
++  getNamespace(): PgNamespace | undefined;
++  getType(): PgType | undefined;
++  getOfType(): PgType | undefined;
++  getOwner(): PgRoles | undefined;
++  getAttributes(): PgAttribute[];
++  getAttribute(
++    by: { number: number } | { name: string },
++  ): PgAttribute | undefined;
++  getConstraints(): PgConstraint[];
++  getForeignConstraints(): PgConstraint[];
++  getIndexes(): PgIndex[];
++  getDescription(): string | undefined;
++  getTagsAndDescription(): PgSmartTagsAndDescription;
++  /** Convenience method for getTagsAndDescription().tags */
++  getTags(): PgSmartTagsDict;
++  getACL(): AclObject[];
++  getInherited(): PgInherits[];
++  getAccessMethod(): PgAm | undefined;
++}
++export interface PgIndex extends PgIndexData {
++  _type: "PgIndex";
++  /**
++   * Get the class that represents this index.
++   */
++  getIndexClass(): PgClass | undefined;
++  /**
++   * Get the class (typically table) this index is for.
++   */
++  getClass(): PgClass | undefined;
++  /**
++   * The PgAttributes that are in this index; a null indicates that the entry
++   * is an expression rather than a column.
++   */
++  getKeys(): Array<PgAttribute | null>;
++  getDescription(): string | undefined;
++  getTagsAndDescription(): PgSmartTagsAndDescription;
++  /** Convenience method for getTagsAndDescription().tags */
++  getTags(): PgSmartTagsDict;
++}
++export interface PgAttribute extends PgAttributeData {
++  _type: "PgAttribute";
++  getClass(): PgClass | undefined;
++  getType(): PgType | undefined;
++  getDescription(): string | undefined;
++  getTagsAndDescription(): PgSmartTagsAndDescription;
++  /** Convenience method for getTagsAndDescription().tags */
++  getTags(): PgSmartTagsDict;
++  getACL(): AclObject[];
++}
++export interface PgConstraint extends PgConstraintData {
++  _type: "PgConstraint";
++  getNamespace(): PgNamespace | undefined;
++  getClass(): PgClass | undefined;
++  getAttributes(): PgAttribute[] | undefined;
++  getType(): PgType | undefined;
++  getForeignClass(): PgClass | undefined;
++  getForeignAttributes(): PgAttribute[] | undefined;
++  getDescription(): string | undefined;
++  getTagsAndDescription(): PgSmartTagsAndDescription;
++  /** Convenience method for getTagsAndDescription().tags */
++  getTags(): PgSmartTagsDict;
++}
++export interface PgProc extends PgProcData {
++  _type: "PgProc";
++  getNamespace(): PgNamespace | undefined;
++  getOwner(): PgRoles | undefined;
++  getReturnType(): PgType | undefined;
++  getDescription(): string | undefined;
++  getTagsAndDescription(): PgSmartTagsAndDescription;
++  /** Convenience method for getTagsAndDescription().tags */
++  getTags(): PgSmartTagsDict;
++  getArguments(): PgProcArgument[];
++  getACL(): AclObject[];
++}
++export interface PgType extends PgTypeData {
++  _type: "PgType";
++  getNamespace(): PgNamespace | undefined;
++  getOwner(): PgRoles | undefined;
++  getClass(): PgClass | undefined;
++  getElemType(): PgType | undefined;
++  getArrayType(): PgType | undefined;
++  getEnumValues(): PgEnum[] | undefined;
++  getRange(): PgRange | undefined;
++  getDescription(): string | undefined;
++  getTagsAndDescription(): PgSmartTagsAndDescription;
++  /** Convenience method for getTagsAndDescription().tags */
++  getTags(): PgSmartTagsDict;
++}
++export interface PgEnum extends PgEnumData {
++  _type: "PgEnum";
++  getType(): PgType | undefined;
++  getTagsAndDescription(): PgSmartTagsAndDescription;
++  /** Convenience method for getTagsAndDescription().tags */
++  getTags(): PgSmartTagsDict;
++}
++export interface PgRange extends PgRangeData {
++  _type: "PgRange";
++  getType(): PgType | undefined;
++  getSubType(): PgType | undefined;
++}
++export interface PgInherits extends PgInheritsData {
++  getParent(): PgClass | undefined;
++  getChild(): PgClass | undefined;
++}
++
++interface AugmentedIntrospectionData
++  extends Omit<
++    IntrospectionData,
++    | "database"
++    | "namespaces"
++    | "classes"
++    | "attributes"
++    | "constraints"
++    | "procs"
++    | "types"
++    | "enums"
++    | "indexes"
++    | "inherits"
++    | "ranges"
++  > {
++  database: PgDatabase;
++  namespaces: PgNamespace[];
++  classes: PgClass[];
++  attributes: PgAttribute[];
++  constraints: PgConstraint[];
++  procs: PgProc[];
++  types: PgType[];
++  enums: PgEnum[];
++  indexes: PgIndex[];
++  inherits: PgInherits[];
++  ranges: PgRange[];
++}
++
++export type PgEntity =
++  | Exclude<
++      PgEntityData,
++      | PgDatabaseData
++      | PgNamespaceData
++      | PgClassData
++      | PgIndexData
++      | PgAttributeData
++      | PgConstraintData
++      | PgProcData
++      | PgTypeData
++      | PgEnumData
++      | PgRangeData
++      | PgInheritsData
++    >
++  | PgDatabase
++  | PgNamespace
++  | PgClass
++  | PgIndex
++  | PgAttribute
++  | PgConstraint
++  | PgProc
++  | PgType
++  | PgEnum
++  | PgRange
++  | PgInherits;
