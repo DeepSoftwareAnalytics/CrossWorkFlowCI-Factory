@@ -128,8 +128,9 @@ FORBIDDEN_ENV_KEYS = {
 }
 SAFE_EXTRA_CMD_PREFIX_RE = re.compile(
     r"^\s*(?:apt-get\s+(?:update|install)\b|pip3?\s+(?:download|install)\b|python3?\s+-m\s+pip\s+(?:download|install)\b|"
-    r"uv\s+(?:pip\s+install|tool\s+install|python\s+install)\b|npm\s+install\s+-g\b|pnpm\s+add\s+-g\b|"
-    r"cargo\s+install\b|go\s+install\b|composer\s+global\s+require\b|corepack\s+(?:enable|prepare)\b|"
+    r"uv\s+(?:pip\s+install|tool\s+install|python\s+install)\b|npm\s+(?:install\s+-g|cache\s+add)\b|pnpm\s+(?:add\s+-g|store\s+add)\b|"
+    r"cargo\s+install\b|rustup\s+(?:toolchain|component|target)\b|go\s+(?:install|mod\s+download|get)\b|"
+    r"composer\s+global\s+require\b|corepack\s+(?:enable|prepare)\b|"
     r"ln\s+-sfn?\s+/|git\s+config\s+--system\b)"
 )
 FORBIDDEN_CMD_RE = re.compile(r"(?:\b/app\b|;`|\$\(|>\s*/etc|\brm\s+-rf\s+/|\bchmod\s+777\b)")
@@ -163,7 +164,8 @@ GHA_REPAIRABLE_STATUSES = {
     "developer_unexpected_reward",
     "historical_diagnostic_mismatch",
 }
-MAX_GHA_REPAIR_ROUNDS = 4
+MAX_GHA_REPAIR_ROUNDS = int(os.environ.get("CWCI_MAX_GHA_REPAIR_ROUNDS", "8") or 8)
+MAX_GHA_SAME_SIG_RETRIES = 2
 
 GHA_REPAIR_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -1809,7 +1811,7 @@ def validate_gha_repair_spec(
             apt_pkgs.append(ps)
 
     cmds: list[str] = []
-    for c in (raw.get("extra_build_cmds") or ())[:4]:
+    for c in (raw.get("extra_build_cmds") or ())[:6]:
         cs = str(c).strip()
         if (
             cs
@@ -2029,12 +2031,13 @@ def _compute_gha_failure_signature(adm_status: str, ci_log: str) -> str:
     err_lines: list[str] = []
     for ln in ci_log.splitlines():
         s = ln.strip()
-        if not s:
+        if not s or "Process completed with exit code" in s:
             continue
         if re.search(
-            r"(?:error(?:\[[A-Z0-9]+\])?:|E:\s+Unable to locate|No matching distribution|cannot find -l|"
+            r"(?:##\[error\]|error(?:\[[A-Z0-9]+\])?:|E:\s+Unable to locate|No matching distribution|cannot find -l|"
             r"\.h:\s*No such file|command not found|ModuleNotFoundError:|ImportError:|pkg-config|"
-            r"Unexpected value|The template is not valid|Failed to download action|ENOTCACHED)",
+            r"Unexpected value|The template is not valid|Failed to download action|ENOTCACHED|"
+            r"ERR!|ERR_|ENOENT|EACCES|panicked at|cannot find package|missing go\.sum)",
             s,
             re.I,
         ):
@@ -2186,13 +2189,13 @@ def plan_gha_incremental_repair(
         return None
 
     cur_sig = _compute_gha_failure_signature(adm_status, ci_full)
-    if cur_sig in seen_sigs:
+    if seen_sigs.count(cur_sig) >= MAX_GHA_SAME_SIG_RETRIES:
         stop_doc = {
             "round": cur_round,
             "built_from_fingerprint": cur_fp,
             "prev_tag": cur_tag,
             "offline_feasible": False,
-            "reason": f"circuit_breaker_same_error_signature ({cur_sig}) at round {cur_round} ({adm_status})",
+            "reason": f"circuit_breaker_same_error_signature ({cur_sig}) repeated {seen_sigs.count(cur_sig)}x at round {cur_round} ({adm_status})",
             "seen_error_signatures": seen_sigs,
             "extra_apt_packages": [],
             "extra_build_cmds": [],
@@ -2234,14 +2237,19 @@ def plan_gha_incremental_repair(
         "2. Set offline_feasible=false if failure requires GPU/CUDA/KVM, eBPF/CAP_SYS_ADMIN/privileged kernel, "
         "paid external cloud API keys, or macOS/Windows.\n"
         "3. Otherwise set offline_feasible=true and list missing Ubuntu 24.04 apt packages in extra_apt_packages, "
-        "optional global tool/wheel commands in extra_build_cmds (ONLY apt-get/pip download -d /opt/wheels/"
-        "pip install/uv/npm install -g/cargo install/go install/composer global/ln -sf/git config --system), "
-        "KEY=VALUE entries in extra_env, and any broken auxiliary workflows from auxiliary_workflows in prune_aux_workflows.\n\n"
+        "optional global tool/wheel/cache commands in extra_build_cmds (ONLY apt-get/pip download -d /opt/wheels/"
+        "pip install/uv/npm install -g/npm cache add/pnpm add -g/pnpm store add/cargo install/rustup/"
+        "go install/go mod download/go get/composer global/corepack/ln -sf/git config --system), "
+        "KEY=VALUE entries in extra_env, and any broken auxiliary workflows from auxiliary_workflows in prune_aux_workflows.\n"
+        "4. If previous_apt_packages / previous_build_cmds were already applied and the failure persisted, do NOT repeat "
+        "the same no-op fix — diagnose the deeper missing dependency/cache/env and propose a NEW actionable delta.\n\n"
         + json.dumps(
             {
                 "repository": row["repository"],
                 "admission_status": adm_status,
                 "previous_apt_packages": prev_repair.get("extra_apt_packages") or [],
+                "previous_build_cmds": prev_repair.get("delta_build_cmds") or [],
+                "previous_env": prev_repair.get("extra_env") or {},
                 "ecosystems": receipt.get("ecosystems") or {},
                 "primary_workflows": receipt.get("primary_workflows") or receipt.get("gha_workflows") or [],
                 "auxiliary_workflows": aux_wfs,

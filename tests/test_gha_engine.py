@@ -779,7 +779,7 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         from cwci import auditor
         from cwci.gha_packager import MAX_GHA_REPAIR_ROUNDS, plan_gha_incremental_repair
 
-        self.assertEqual(MAX_GHA_REPAIR_ROUNDS, 4)
+        self.assertEqual(MAX_GHA_REPAIR_ROUNDS, 8)
         with tempfile.TemporaryDirectory() as td:
             store = Path(td) / "store"
             build = store / "builds" / "org__repo" / ("a" * 40 + ".." + "b" * 40)
@@ -874,7 +874,7 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             self.assertEqual(rep2["round"], 1)
             self.assertEqual(rep2["extra_apt_packages"], ["zlib1g-dev"])
 
-            # Simulate next build (`fp3`) hitting the EXACT SAME `zlib.h` error -> immediate circuit-breaker!
+            # Simulate next build (`fp3`) hitting the SAME `zlib.h` error once -> gets 1 second-angle retry (`round=2`)
             fp3 = "d" * 64
             (wb / "status.json").write_text(
                 json.dumps({
@@ -899,6 +899,48 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
                 "fatal error: zlib.h: No such file or directory\nFailed: Build\n", encoding="utf-8"
             )
             (ev_dir3 / "admission.json").write_text(json.dumps({"status": "oracle_unexpected_reward"}), encoding="utf-8")
+
+            with patch.object(auditor, "STORE", store):
+                rep2b = plan_gha_incremental_repair(
+                    row,
+                    build,
+                    lambda p, s: {
+                        "offline_feasible": True,
+                        "reason": "install pkg-config + libz-dev",
+                        "extra_apt_packages": ["pkg-config"],
+                        "extra_build_cmds": [],
+                        "extra_env": [],
+                        "prune_aux_workflows": [],
+                    },
+                )
+            self.assertTrue(rep2b["offline_feasible"])
+            self.assertEqual(rep2b["round"], 2)
+
+            # Third identical error (`fp4`, seen_sigs count == 2) -> trips circuit-breaker!
+            fp4 = "c" * 64
+            (wb / "status.json").write_text(
+                json.dumps({
+                    "recipe": "gha-runner",
+                    "state": "image_ready",
+                    "tag": "hardci-gha:4444444444",
+                    "fingerprint": fp4,
+                    "primary_workflows": ["ci.yml"],
+                    "auxiliary_workflows": [],
+                }),
+                encoding="utf-8",
+            )
+            slug4 = f"org-repo-{'a'*8}-{'b'*8}-{fp4[:10]}-gha"
+            ev_dir4 = store / "campaign-100" / "evidence" / slug4 / "evaluations" / "ev1"
+            ver_dir4 = ev_dir4 / "oracle" / "t1" / "verifier"
+            (ver_dir4 / "gha_logs").mkdir(parents=True)
+            res_p4 = ev_dir4 / "oracle" / "t1" / "result.json"
+            res_p4.write_text("{}", encoding="utf-8")
+            (ev_dir4 / "oracle.json").write_text(json.dumps({"result": str(res_p4)}), encoding="utf-8")
+            (ver_dir4 / "gha_verdict.json").write_text(json.dumps({"ci_evaluation": {"workflow_outcomes": []}}), encoding="utf-8")
+            (ver_dir4 / "gha_logs" / "ci_evaluation.log").write_text(
+                "fatal error: zlib.h: No such file or directory\nFailed: Build\n", encoding="utf-8"
+            )
+            (ev_dir4 / "admission.json").write_text(json.dumps({"status": "oracle_unexpected_reward"}), encoding="utf-8")
 
             with patch.object(auditor, "STORE", store):
                 rep3 = plan_gha_incremental_repair(row, build, lambda p, s: llm_calls.append(1))
