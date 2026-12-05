@@ -1488,6 +1488,31 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             self.assertIsNone(SECRET_OR_LOCAL_RE.search('"tests/Feature/Users/Api/CreateUsersTest.php"'))
             self.assertIsNone(SECRET_OR_LOCAL_RE.search('"src/home/dashboard/index.test.ts"'))
 
+    def test_v632_network_prune_noop_and_rustup_target_add(self) -> None:
+        import inspect
+        from cwci import gha_packager
+        from cwci.gha_engine import runner_engine
+
+        # 1. Both airgap_docker_shim and record_service shim ignore `docker network prune` to prevent parallel-job race
+        self.assertIn('= "prune"', inspect.getsource(runner_engine))
+        self.assertIn('= "prune"', inspect.getsource(gha_packager._write_record_service_docker_shim))
+        self.assertIn("rustup target add", inspect.getsource(gha_packager.record_once_freeze_image))
+
+        # 2. Offline normalizer neutralizes `rustup target add wasm32-unknown-unknown`
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            (repo / ".github" / "workflows").mkdir(parents=True)
+            (repo / ".github" / "workflows" / "ci.yml").write_text(
+                "name: CI\non: [push]\njobs:\n  rust:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - run: |\n          rustup target add wasm32-unknown-unknown\n          cargo test\n",
+                encoding="utf-8",
+            )
+            out = Path(td) / "out"
+            normalize_repo_workflows(repo, out, runner_label="ci-runner", online_record_mode=False)
+            txt = (out / "ci.yml").read_text(encoding="utf-8")
+            self.assertIn("pre-baked toolchain/pkg skipped: rustup target add wasm32-unknown-unknown", txt)
+            self.assertIn("cargo test", txt)
+
 
 if __name__ == "__main__":
     unittest.main()

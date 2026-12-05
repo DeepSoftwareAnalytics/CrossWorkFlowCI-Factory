@@ -1632,6 +1632,9 @@ if [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "create" ]; then
   printf '%s\\n' "$out"
   exit $rc
 
+elif [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "prune" ]; then
+  exit 0
+
 elif [ "${{1:-}}" = "create" ]; then
   is_mysql_db=0
   for a in "${{@:2}}"; do
@@ -1923,6 +1926,11 @@ if find /_rec/repo -maxdepth 3 -name package-lock.json -not -path '*/node_module
 fi
 if grep -rqE 'cargo-nextest|cargo nextest' /_cwci_stage/norm_wf /_rec/repo/.github/workflows 2>/dev/null && ! command -v cargo-nextest >/dev/null 2>&1; then
   timeout 120 bash -lc 'curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C /usr/local/bin' || true
+fi
+if command -v rustup >/dev/null 2>&1; then
+  for rtgt in $(grep -rhoE 'rustup target add [a-zA-Z0-9._-]+' /_cwci_stage/norm_wf /_rec/repo/.github/workflows 2>/dev/null | awk '{{print $4}}' | sort -u); do
+    timeout 180 rustup target add "$rtgt" || true
+  done
 fi
 if command -v python3 >/dev/null 2>&1 && find /_rec/repo -maxdepth 3 \\( -name pyproject.toml -o -name requirements.txt -o -name setup.py \\) 2>/dev/null | grep -q .; then
   mkdir -p /opt/wheels /opt/pip-cache

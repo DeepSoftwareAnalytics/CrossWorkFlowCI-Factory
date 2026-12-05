@@ -460,7 +460,7 @@ def _normalize_steps(
                         changed = True
                         continue
                     if not online_record_mode and re.match(
-                        r"^(rustup\s+(show active-toolchain \|\||toolchain install|component add|override|update)"
+                        r"^(rustup\s+(show active-toolchain \|\||toolchain install|component add|target add|override|update)"
                         r"|cargo \+beta\b"
                         r"|sudo\s+apt(?:-get)?\s+(update|install)\b|apt(?:-get)?\s+(update|install)\b"
                         r"|sudo\s+apt-add-repository\b|apt-add-repository\b"

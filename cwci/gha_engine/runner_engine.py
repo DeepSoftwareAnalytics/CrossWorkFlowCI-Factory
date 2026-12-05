@@ -123,6 +123,11 @@ elif [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "create" ]; then
   shift 2
   exec "$REAL_DOCKER" network create --internal --label cwci.gha=1 --label "cwci.gha.run=$RUN_LABEL" "$@"
 
+elif [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "prune" ]; then
+  # Never let a fast finishing parallel job prune another in-flight job's freshly created
+  # github_network_* before `docker start` (all cwci.gha.run=$RUN_LABEL networks are reaped in finally).
+  exit 0
+
 elif [ "${{1:-}}" = "create" ]; then
   is_mysql_db=0
   for a in "${{@:2}}"; do

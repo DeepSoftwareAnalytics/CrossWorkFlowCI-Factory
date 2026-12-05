@@ -214,6 +214,13 @@ Whenever you see one of these signatures (or a close variant), fix it structural
     - **Cause**: Unanchored `/Users/[A-Za-z0-9._-]+/` matched the substring `/Users/Api/` inside `protected_test_files` in `verify_spec.json`, silently blocking `publish_gha_task` from ever dispatching `snipe-it` (`mysql:5.7` + `sqlite`) to Harbor Verifier!
     - **Fix**: Prefix host-path patterns with negative lookbehind `(?<![A-Za-z0-9._/-])` in `cwci/linter.py` (`v6.31`).
 
+36. **Parallel-job `docker network prune` race deletes another job's freshly created `github_network_*` before `docker start` (`paperless-ngx` `Docker start fail with exit code 1: network github_network_... not found`)**:
+    - **Cause**: Fast detector jobs (`Detect Backend Changes`) share the same `--label` hash with parallel sibling jobs and run `docker network prune --force --filter label=...` on exit, deleting any sibling's newly created network whose container hasn't called `docker start` yet.
+    - **Fix**: Intercept `docker network prune` as a safe no-op (`exit 0`) in both `airgap_docker_shim` (`runner_engine.py`) and `_write_record_service_docker_shim` (`gha_packager.py`), since `finally:` deterministically reaps all `cwci.gha.run=$RUN_LABEL` / `cwci.gha.rec_svc=$RUN_LABEL` networks (`v6.32`).
+
+37. **`rustup target add wasm32-unknown-unknown` fails offline in Verifier (`foxglove/mcap`)**:
+    - **Fix**: Pre-install any `rustup target add <target>` referenced in `.github/workflows` online during `record_script` and add `target add` to offline Rule R4 `rustup` neutralization in `normalizer.py` (`v6.32`).
+
 ---
 
 ## 4. Safe Reset & Rebuild Procedure (After Deploying a Code Fix)
