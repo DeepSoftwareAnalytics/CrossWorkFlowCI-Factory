@@ -459,6 +459,13 @@ def protected_hardci_env_tags(state_dir: Path) -> set[str]:
         for st_file in builds_dir.glob("*/*/workflow-build/status.json"):
             st = _read_json(st_file, {})
             tag = st.get("tag")
+            fp = str(st.get("fingerprint") or "")
+            if st.get("state") in ("preparing_image", "building") and (now - float(st.get("started") or st.get("updated") or 0)) < 2400:
+                if tag:
+                    keep.add(tag)
+                if fp:
+                    import hashlib
+                    keep.add(f"hardci-gha-base:{hashlib.sha256(fp.encode()).hexdigest()[:16]}")
             if (
                 st.get("state") == "image_ready"
                 and tag
