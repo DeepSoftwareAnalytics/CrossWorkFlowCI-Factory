@@ -2320,6 +2320,8 @@ def schedule(progress, now, polling):
     def _enqueue_tier(repos_list, weeks_range):
         for target_week in weeks_range:
             for repo in repos_list:
+                if not core.repo_in_shard(repo):
+                    continue
                 rcf = repo.casefold()
                 if rcf in queued_repos or rcf in flaky_blocked or rcf in EXCLUDE_REPOS:
                     continue
@@ -2347,6 +2349,8 @@ def schedule(progress, now, polling):
             # Refresh slice 0 (most recent 15 days) daily; older historical slices refresh weekly.
             eff_refresh = refresh_sec if chunk_idx == 0 else max(refresh_sec, 7 * 86400)
             for repo in repos_list:
+                if not core.repo_in_shard(repo):
+                    continue
                 rcf = repo.casefold()
                 if rcf in queued_repos or rcf in flaky_blocked or rcf in EXCLUDE_REPOS:
                     continue

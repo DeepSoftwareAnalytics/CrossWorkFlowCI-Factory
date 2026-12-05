@@ -61,8 +61,12 @@ class EnginePaths:
             r = Path(env_root)
         elif DEFAULT_CONTAINER_RUNTIME_ROOT.is_dir():
             r = DEFAULT_CONTAINER_RUNTIME_ROOT
-        else:
+        elif DEFAULT_HOST_RUNTIME_ROOT.is_dir():
             r = DEFAULT_HOST_RUNTIME_ROOT
+        elif (Path.home() / "cwci-local" / "gha-runtime").is_dir():
+            r = Path.home() / "cwci-local" / "gha-runtime"
+        else:
+            r = Path("/tmp/cwci_gha_runtime")
 
         env_work = os.environ.get("CWCI_GHA_WORK_ROOT") or os.environ.get("CI_BENCH_GHA_WORK_ROOT")
         sw = Path(shared_work_root or env_work or "/tmp/cwci_gha_work")

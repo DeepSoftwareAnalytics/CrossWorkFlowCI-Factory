@@ -1644,6 +1644,8 @@ def run_image_queue(follow):
             flaky_blocked = blocked_repos(STORE.parent)
             pending_rows = []
             for row in read(q)["build_ready"] if q.exists() else []:
+                if not core.repo_in_shard(row["repository"]):
+                    continue
                 block_reason = flaky_blocked.get(row["repository"].casefold(), "")
                 if block_reason and not block_reason.startswith(("flaky_semantic", "repeated_eval_failures")):
                     continue
@@ -2014,6 +2016,8 @@ def run_eval_queue(cli, follow, workers=6):
                 last_cap = effective_workers
             ready_tasks = {}
             for row in rows:
+                if not core.repo_in_shard(row["repository"]):
+                    continue
                 ev_block = flaky_blocked.get(row["repository"].casefold(), "")
                 if ev_block and not ev_block.startswith(("flaky_semantic", "repeated_eval_failures")):
                     continue

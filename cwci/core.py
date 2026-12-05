@@ -23,6 +23,16 @@ class Unsupported(ValueError):
     """Raised when a workflow construct cannot be deterministically compiled into an offline Linux plan."""
 
 
+def repo_in_shard(repo_slug: str) -> bool:
+    """Deterministic multi-host repository sharding via HARDCI_SHARD_INDEX / HARDCI_SHARD_TOTAL."""
+    total = int(os.environ.get("HARDCI_SHARD_TOTAL", "1") or "1")
+    if total <= 1:
+        return True
+    idx = int(os.environ.get("HARDCI_SHARD_INDEX", "0") or "0") % total
+    digest = hashlib.sha256(str(repo_slug or "").strip().casefold().encode("utf-8")).hexdigest()[:8]
+    return (int(digest, 16) % total) == idx
+
+
 _SAFE_ENV_VARS_RE = re.compile(r"(\$GITHUB_WORKSPACE|\$RUNNER_TEMP)")
 
 

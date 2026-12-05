@@ -905,6 +905,32 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             self.assertFalse(rep3["offline_feasible"])
             self.assertIn("circuit_breaker_same_error_signature", rep3["reason"])
 
+    def test_repo_in_shard_disjoint_and_exhaustive(self) -> None:
+        from cwci.core import repo_in_shard
+        import inspect
+        import os
+        from cwci import gha_packager
+
+        repos = [f"org/repo-{i}" for i in range(40)]
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("HARDCI_SHARD_TOTAL", None)
+            os.environ.pop("HARDCI_SHARD_INDEX", None)
+            self.assertTrue(all(repo_in_shard(r) for r in repos))
+
+        with patch.dict(os.environ, {"HARDCI_SHARD_TOTAL": "2", "HARDCI_SHARD_INDEX": "0"}):
+            s0 = {r for r in repos if repo_in_shard(r)}
+        with patch.dict(os.environ, {"HARDCI_SHARD_TOTAL": "2", "HARDCI_SHARD_INDEX": "1"}):
+            s1 = {r for r in repos if repo_in_shard(r)}
+        self.assertEqual(s0 & s1, set())
+        self.assertEqual(s0 | s1, set(repos))
+        self.assertGreater(len(s0), 10)
+        self.assertGreater(len(s1), 10)
+
+        overlay_src = inspect.getsource(gha_packager.build_gha_incremental_overlay)
+        self.assertIn("ENV GOPROXY=file:///go/pkg/mod/cache/download", overlay_src)
+        self.assertIn("ENV GOSUMDB=off", overlay_src)
+        self.assertIn("ENV PNPM_STORE_DIR=/opt/npm-cache/pnpm-store", overlay_src)
+
 
 if __name__ == "__main__":
     unittest.main()

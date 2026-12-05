@@ -18,7 +18,7 @@ import urllib.error
 import urllib.request
 
 from cwci.auditor import STORE, ask, directory, read
-from cwci.core import CAMPAIGN_NAME, Unsupported, load_workflow, save, step_shell
+from cwci.core import CAMPAIGN_NAME, Unsupported, load_workflow, repo_in_shard, save, step_shell
 
 
 # --- [harbor_dependencies] ---
@@ -1568,6 +1568,8 @@ def run_model_build(follow):
                     del running[path]
             queue = STORE/"queue.json"
             for row in read(queue).get("build_ready",[]) if queue.exists() else []:
+                if not repo_in_shard(row["repository"]):
+                    continue
                 build = directory(row,"builds")
                 accepted = STORE / CAMPAIGN_NAME / "accepted" / row["repository"].replace("/", "__") / (row["right"] + ".json")
                 if not accepted.exists() and build not in running:
