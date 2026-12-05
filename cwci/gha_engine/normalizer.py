@@ -449,7 +449,7 @@ def _normalize_steps(
                     if not online_record_mode and re.match(
                         r"^(rustup\s+(show active-toolchain \|\||toolchain install|component add|override|update)"
                         r"|cargo \+beta\b"
-                        r"|sudo\s+apt-get\s+(update|install)\b|apt-get\s+(update|install)\b"
+                        r"|sudo\s+apt(?:-get)?\s+(update|install)\b|apt(?:-get)?\s+(update|install)\b"
                         r"|sudo\s+apt-add-repository\b|apt-add-repository\b"
                         r"|sudo\s+dpkg\s+--add-architecture\b|dpkg\s+--add-architecture\b"
                         r"|curl\s+[^\n|]*\|\s*(?:sudo\s+)?(?:ba)?sh\b"
@@ -488,6 +488,28 @@ def _normalize_steps(
             continue
 
         base = uses.split("@")[0]
+        if base in ("dorny/paths-filter", "tj-actions/changed-files"):
+            w = step.get("with") or {}
+            filter_keys: list[str] = []
+            raw_filters = w.get("filters")
+            if isinstance(raw_filters, str):
+                try:
+                    parsed_f = yaml.safe_load(raw_filters)
+                    if isinstance(parsed_f, dict):
+                        filter_keys = [str(k) for k in parsed_f.keys()]
+                except Exception:
+                    filter_keys = re.findall(r"^([A-Za-z0-9_-]+)\s*:", raw_filters, re.M)
+            elif isinstance(raw_filters, dict):
+                filter_keys = [str(k) for k in raw_filters.keys()]
+            out_lines = [f"echo '{fk}=true' >> \"$GITHUB_OUTPUT\"" for fk in filter_keys if re.fullmatch(r"[A-Za-z0-9_.-]+", fk)]
+            out_lines.append("echo 'any_changed=true' >> \"$GITHUB_OUTPUT\"")
+            out_lines.append(f"echo 'changes={json.dumps(filter_keys)}' >> \"$GITHUB_OUTPUT\"")
+            rule_notes.append(f"R4: neutralized offline change-filter action `{uses}` (all filters=true)")
+            rewritten = {k: copy.deepcopy(v) for k, v in step.items() if k not in ("uses", "with")}
+            rewritten["name"] = step.get("name") or f"[offline-paths-filter] {base}"
+            rewritten["run"] = "\n".join(out_lines) + "\n"
+            out_steps.append(rewritten)
+            continue
         if base == "actions-rs/cargo":
             w = step.get("with") or {}
             subcmd = str(w.get("command") or "test").strip()

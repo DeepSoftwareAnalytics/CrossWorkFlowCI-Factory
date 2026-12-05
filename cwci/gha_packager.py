@@ -119,7 +119,7 @@ HARBOR_SUDO_SCRIPT = (
     'exec "$@"\n'
 )
 
-APT_INSTALL_CMD_RE = re.compile(r"apt-get\s+install\b([^\n;&|]+)", re.I)
+APT_INSTALL_CMD_RE = re.compile(r"apt(?:-get)?\s+install\b([^\n;&|]+)", re.I)
 SAFE_APT_PKG_RE = re.compile(r"^[a-z0-9][a-z0-9.+:-]{1,60}$")
 SAFE_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{1,60}$")
 FORBIDDEN_ENV_KEYS = {
@@ -712,6 +712,8 @@ def _is_job_offline_sibling_candidate(jid: str, jdef: Any) -> bool:
     ) and not re.search(r"['\"](?:push|pull_request|pull_request_target)['\"]", job_if):
         return False
     mini_wf = yaml.safe_dump({"on": "push", "jobs": {jid: jdef}}, sort_keys=False)
+    if re.search(r"\b(?:docker\s+buildx?\b|docker[\s-]+compose\b|docker/build-push-action\b)|build[-_]docker", mini_wf, re.I):
+        return False
     if check_workflow_offline_infeasible(mini_wf):
         return False
     return True
