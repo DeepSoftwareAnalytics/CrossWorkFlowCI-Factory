@@ -222,12 +222,16 @@ def _git_show_text(repo_git: Path, sha: str, rel: str, limit: int = 65536) -> st
 def _extract_apt_packages_from_workflows(wf_texts: dict[str, str]) -> list[str]:
     pkgs: set[str] = set()
     for text in wf_texts.values():
-        for m in APT_INSTALL_CMD_RE.finditer(text):
+        cleaned = re.sub(r"\$\{\{.*?\}\}", " ", text, flags=re.S)
+        cleaned = "\n".join(ln.split("#", 1)[0] for ln in cleaned.splitlines())
+        for m in APT_INSTALL_CMD_RE.finditer(cleaned):
             chunk = m.group(1)
             for tok in chunk.replace("\\", " ").split():
-                if tok.startswith("-") or "$" in tok or "{" in tok or "}" in tok:
+                if tok.startswith("-") or "$" in tok or "{" in tok or "}" in tok or tok.endswith("."):
                     continue
-                if tok in ("update", "upgrade", "yes", "sudo", "apt-get", "install"):
+                if tok.startswith(("matrix.", "inputs.", "env.", "runner.", "steps.", "github.", "needs.")):
+                    continue
+                if tok in ("update", "upgrade", "yes", "sudo", "apt-get", "install", "true", "false"):
                     continue
                 if SAFE_APT_PKG_RE.fullmatch(tok):
                     pkgs.add(tok)
@@ -579,13 +583,21 @@ def generate_gha_dockerfile(
 
     dedup_path = ":".join(dict.fromkeys(path_parts))
 
-    base_pkgs = {"git", "bash", "curl", "ca-certificates", "procps", "jq", "zip", "unzip", "make", "iproute2"}
+    core_pkgs = {"git", "bash", "curl", "ca-certificates", "procps", "jq", "zip", "unzip", "make", "iproute2"}
     if "python" in tools or eco.get("has_uv"):
-        base_pkgs.update(("python3", "python3-venv", "python3-pip", "python3-dev"))
+        core_pkgs.update(("python3", "python3-venv", "python3-pip", "python3-dev"))
     if "php" in tools:
-        base_pkgs.update(("php-cli", "php-xml", "php-mbstring", "php-curl", "php-sqlite3", "php-zip", "php-gd", "php-intl"))
-    base_pkgs.update(eco.get("apt_packages") or ())
+        core_pkgs.update(("php-cli", "php-xml", "php-mbstring", "php-curl", "php-sqlite3", "php-zip", "php-gd", "php-intl"))
+    extra_pkgs = sorted(set(eco.get("apt_packages") or ()) - core_pkgs)
     apt_direct = runtimes.APT_DIRECT
+    extra_install_clause = ""
+    if extra_pkgs:
+        quoted_extra = " ".join(shlex.quote(p) for p in extra_pkgs)
+        extra_install_clause = (
+            f" && VALID_EXTRA=''; for p in {quoted_extra}; do "
+            f"apt-cache show \"$p\" >/dev/null 2>&1 && VALID_EXTRA=\"$VALID_EXTRA $p\"; done; "
+            f"[ -z \"$VALID_EXTRA\" ] || " + apt_direct + "apt-get install -y --no-install-recommends $VALID_EXTRA"
+        )
 
     common = [
         f"FROM {pins[ubuntu_ref]} AS toolchains",
@@ -596,7 +608,8 @@ def generate_gha_dockerfile(
         "/opt/npm-cache/pnpm-store /opt/eco-cache/corepack /opt/eco-cache/uv /opt/eco-cache/uv-python "
         "/opt/wheels /opt/pip-cache /root/.cargo /root/.m2 /root/.gradle /root/.npm /opt/composer-cache",
         "RUN " + UBUNTU_2404_APT_MIRROR + " && " + apt_direct + "apt-get -o Acquire::Retries=5 update && "
-        + apt_direct + "apt-get install -y --no-install-recommends " + " ".join(sorted(base_pkgs))
+        + apt_direct + "apt-get install -y --no-install-recommends " + " ".join(sorted(core_pkgs))
+        + extra_install_clause
         + " && rm -rf /var/lib/apt/lists/*",
         "RUN ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && "
         "ln -sf /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx && "
@@ -762,6 +775,7 @@ def select_target_workflows_and_jobs(
     *,
     include_siblings: bool = True,
     max_jobs_per_workflow: int = 8,
+    optional_siblings_out: dict[str, list[str]] | None = None,
 ) -> tuple[list[str], dict[str, list[str]], list[list[str]]]:
     """Extract primary workflow basenames, required + Plan B+ sibling Linux job IDs, and historical error fragments."""
     wf_names: list[str] = []
@@ -849,6 +863,7 @@ def select_target_workflows_and_jobs(
 
             # Retain up to 5 offline-feasible sibling Linux jobs (tests, lint, typecheck, multi-DB, build)
             # so cross-job regressions and seesaw side effects are strictly caught by the Verifier.
+            req_closure = set(closure)
             if include_siblings and closure and len(closure) < max_jobs_per_workflow:
                 added_siblings = 0
                 for jid, jdef in all_jobs.items():
@@ -865,6 +880,9 @@ def select_target_workflows_and_jobs(
                             closure.update(deps)
                             closure.add(jid)
                             added_siblings += 1
+            if optional_siblings_out is not None and (closure - req_closure):
+                prev_opt = set(optional_siblings_out.get(wf_base, []))
+                optional_siblings_out[wf_base] = sorted(prev_opt | (closure - req_closure))
 
             if closure:
                 prev = set(jobs_map.get(wf_base, []))
@@ -1448,6 +1466,7 @@ def record_once_freeze_image(
     timeout_sec: int = 900,
     matrix_pin: dict[str, list[Any]] | None = None,
     aux_wfs: list[str] | None = None,
+    optional_siblings: dict[str, list[str]] | None = None,
     extra_env: dict[str, str] | None = None,
     out_meta: dict[str, Any] | None = None,
 ) -> str:
@@ -1722,16 +1741,52 @@ echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitiz
             aux_set = set(aux_wfs or ())
             prim_wfs = [w for w in (kept_wfs or ()) if w not in aux_set]
             prim_failed = False
+            dropped_siblings: dict[str, list[str]] = {}
             if "TemplateValidationException" in rc_txt or "Workflow " not in rc_txt:
                 prim_failed = True
             else:
                 for pwf in prim_wfs:
                     pwf_doc = load_workflow((dest / "right" / ".github" / "workflows" / pwf).read_bytes()) if (dest / "right" / ".github" / "workflows" / pwf).is_file() else {}
                     p_disp = str(pwf_doc.get("name") or pwf)
+                    wf_failed = False
                     for ln in rc_txt.splitlines():
                         if "Workflow " in ln and "Completed with Status:" in ln and (pwf in ln or p_disp in ln):
                             if "Status: Succeeded" not in ln:
-                                prim_failed = True
+                                wf_failed = True
+                    if wf_failed:
+                        opt_jids = set((optional_siblings or {}).get(pwf) or ())
+                        all_wf_jobs = (pwf_doc.get("jobs") or {}) if isinstance(pwf_doc, dict) else {}
+                        req_jids = set((jobs_map or {}).get(pwf) or ()) - opt_jids
+                        if opt_jids and req_jids:
+                            req_failed = False
+                            req_succeeded = 0
+                            bad_sibs: list[str] = []
+                            for jid in set((jobs_map or {}).get(pwf) or ()):
+                                jdef = all_wf_jobs.get(jid)
+                                jdisp = str(jdef.get("name") if isinstance(jdef, dict) and jdef.get("name") else jid)
+                                j_ok = False
+                                j_fail = False
+                                for ln in rc_txt.splitlines():
+                                    if "Job Completed with Status:" in ln and (f"/ {jid}]" in ln or f"/ {jdisp}]" in ln or f"[{jid}]" in ln or f"[{jdisp}]" in ln):
+                                        if "Status: Succeeded" in ln:
+                                            j_ok = True
+                                        else:
+                                            j_fail = True
+                                if jid in req_jids:
+                                    if j_fail:
+                                        req_failed = True
+                                    elif j_ok:
+                                        req_succeeded += 1
+                                elif jid in opt_jids and (j_fail or not j_ok):
+                                    bad_sibs.append(jid)
+                            if not req_failed and req_succeeded > 0 and bad_sibs:
+                                dropped_siblings[pwf] = sorted(bad_sibs)
+                                wf_failed = False
+                        if wf_failed:
+                            prim_failed = True
+            if dropped_siblings and out_meta is not None:
+                out_meta["dropped_sibling_jobs"] = dropped_siblings
+                log.write(f"[cwci-record-once] Auto-dropped failing optional sibling jobs: {dropped_siblings}\n")
             if prim_failed and not GHA_MISSING_LIB_OR_TOOL_RE.search(rc_txt):
                 err_tail = " | ".join(l.strip() for l in rc_txt.splitlines()[-8:] if l.strip())[:360]
                 raise PrimaryRecordFailedError(f"Primary workflow failed online on right_sha during Record-Once: {err_tail}")
@@ -2410,7 +2465,10 @@ def build_gha_image(
             save(receipt, out)
             return out
 
-    primary_wfs, jobs_map, historical_fragments = select_target_workflows_and_jobs(dest, row, candidates, scope)
+    optional_siblings: dict[str, list[str]] = {}
+    primary_wfs, jobs_map, historical_fragments = select_target_workflows_and_jobs(
+        dest, row, candidates, scope, optional_siblings_out=optional_siblings,
+    )
     if not primary_wfs:
         out = dict(
             pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
@@ -2610,11 +2668,20 @@ def build_gha_image(
             if warm_mode == "record_once":
                 base_tag = f"hardci-gha-base:{hashlib.sha256(fingerprint.encode()).hexdigest()[:16]}"
                 try:
-                    subprocess.run(
-                        ["docker", "build", "--pull=false", "--progress=plain", "--target", "toolchains",
-                         "-t", base_tag, str(context)],
-                        stdout=log, stderr=subprocess.STDOUT, check=True, timeout=600, env=build_env,
-                    )
+                    try:
+                        subprocess.run(
+                            ["docker", "build", "--pull=false", "--progress=plain", "--target", "toolchains",
+                             "-t", base_tag, str(context)],
+                            stdout=log, stderr=subprocess.STDOUT, check=True, timeout=600, env=build_env,
+                        )
+                    except subprocess.CalledProcessError:
+                        log.write("[cwci-gha] DOCKER_BUILDKIT=1 failed; retrying with DOCKER_BUILDKIT=0 using local cache...\n")
+                        subprocess.run(
+                            ["docker", "build", "--pull=false", "--target", "toolchains",
+                             "-t", base_tag, str(context)],
+                            stdout=log, stderr=subprocess.STDOUT, check=True, timeout=600,
+                            env={**os.environ, "DOCKER_BUILDKIT": "0"},
+                        )
                     rec_ctx = package / "gha-rec-base"
                     if rec_ctx.exists():
                         shutil.rmtree(rec_ctx)
@@ -2639,9 +2706,18 @@ def build_gha_image(
                         timeout_sec=int(os.environ.get("HARDCI_GHA_RECORD_TIMEOUT", "900")),
                         matrix_pin=matrix_pin or None,
                         aux_wfs=kept_aux_wfs,
+                        optional_siblings=optional_siblings or None,
                         extra_env=repair_doc.get("extra_env") or None,
                         out_meta=rec_meta,
                     )
+                    dropped_sibs = rec_meta.get("dropped_sibling_jobs") or {}
+                    if dropped_sibs:
+                        common["dropped_sibling_jobs"] = dropped_sibs
+                        for wf_k, bad_list in dropped_sibs.items():
+                            if wf_k in common["gha_jobs"]:
+                                rem = [j for j in common["gha_jobs"][wf_k] if j not in set(bad_list)]
+                                if rem:
+                                    common["gha_jobs"][wf_k] = rem
                     dropped_aux = set(rec_meta.get("dropped_aux_workflows") or ())
                     if dropped_aux:
                         common["dropped_aux_workflows"] = sorted(dropped_aux)
