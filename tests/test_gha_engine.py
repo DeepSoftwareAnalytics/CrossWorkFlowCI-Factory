@@ -1053,6 +1053,30 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             self.assertIn("max(5400,", rec_src)
             self.assertIn("timeout=900", rec_src)
 
+    def test_v612_airgap_verifier_internal_bridge_and_fast_ci_bonus(self) -> None:
+        from cwci.gha_engine.runner_engine import EnginePaths, ensure_airgap_docker_shim
+        from cwci.auditor import fast_ci_dispatch_bonus, interleave_diverse_rows
+
+        with tempfile.TemporaryDirectory() as td:
+            ep = EnginePaths.from_env(root=Path(td) / "rt", shared_work_root=Path(td) / "work")
+            shim = ensure_airgap_docker_shim(ep)
+            txt = shim.read_text(encoding="utf-8")
+            self.assertIn("network inspect --format '{{.Internal}}'", txt)
+            self.assertIn("REFUSING to connect child container", txt)
+
+        self.assertEqual(fast_ci_dispatch_bonus({"max_ci_job_duration_sec": 180}), 4.0)
+        self.assertEqual(fast_ci_dispatch_bonus({"max_ci_job_duration_sec": 500}), 2.0)
+        self.assertEqual(fast_ci_dispatch_bonus({"max_ci_job_duration_sec": 850}), 0.0)
+        self.assertEqual(fast_ci_dispatch_bonus({}), 0.0)
+
+        rows = [
+            {"repository": "org/slow", "right": "aaa", "priority_score": 30.0, "max_ci_job_duration_sec": 850.0, "hard_categories": ["a"]},
+            {"repository": "org/fast", "right": "bbb", "priority_score": 28.0, "max_ci_job_duration_sec": 180.0, "hard_categories": ["a"]},
+            {"repository": "org/mid", "right": "ccc", "priority_score": 27.0, "max_ci_job_duration_sec": 500.0, "hard_categories": ["a"]},
+        ]
+        ordered = interleave_diverse_rows(rows)
+        self.assertEqual(ordered[0]["repository"], "org/fast")
+
 
 if __name__ == "__main__":
     unittest.main()

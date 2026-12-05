@@ -139,7 +139,12 @@ elif [ "${{1:-}}" = "create" ]; then
   rc=$?
   VNET="${{CWCI_VERIFIER_NETWORK:-${{CI_BENCH_VERIFIER_NETWORK:-}}}}"
   if [ $rc -eq 0 ] && [ -n "$VNET" ] && [ -n "$cid" ]; then
-    "$REAL_DOCKER" network connect "$VNET" "$cid" >/dev/null 2>&1 || true
+    vnet_internal=$("$REAL_DOCKER" network inspect --format '{{{{.Internal}}}}' "$VNET" 2>/dev/null || echo "false")
+    if [ "$vnet_internal" = "true" ]; then
+      "$REAL_DOCKER" network connect "$VNET" "$cid" >/dev/null 2>&1 || true
+    else
+      echo "[airgap-docker-shim] REFUSING to connect child container $cid to non-internal network: $VNET" >&2
+    fi
   fi
   printf '%s\\n' "$cid"
   exit $rc
@@ -151,6 +156,151 @@ fi
     shim.write_text(script, encoding="utf-8")
     shim.chmod(shim.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     return shim
+
+
+def _setup_verifier_internal_bridge(run_id: str) -> tuple[str | None, str | None, list[str], str | None]:
+    """Ensure the verifier container talks to DooD job containers ONLY over a `--internal` bridge.
+
+    Returns `(airgap_net, net_owner, disconnected_nets, created_net)`.
+    When running inside a container whose Docker network is NOT `--internal` (e.g. Harbor's
+    default compose bridge paired with an egress sidecar), attaching child containers directly
+    to that bridge would grant child containers external internet access. Instead, we create a
+    dedicated `--internal` network for `run_id`, attach the verifier's netns owner to it, and
+    temporarily detach non-internal bridges so `Runner.Client` binds to the `--internal` IP
+    and child containers never receive a default gateway or DNS route to the internet.
+    """
+    if not Path("/.dockerenv").exists():
+        return None, None, [], None
+    try:
+        hn = subprocess.check_output(["hostname"], text=True, timeout=10).strip()
+        if not hn:
+            return None, None, [], None
+        net_mode = subprocess.check_output(
+            ["/usr/bin/docker", "inspect", "--format", "{{.HostConfig.NetworkMode}}", hn],
+            text=True,
+            timeout=10,
+        ).strip()
+        if net_mode == "none" or net_mode == "host":
+            return None, None, [], None
+        net_owner = net_mode.split(":", 1)[1] if net_mode.startswith("container:") else hn
+        nets = subprocess.check_output(
+            [
+                "/usr/bin/docker",
+                "inspect",
+                "--format",
+                "{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}",
+                net_owner,
+            ],
+            text=True,
+            timeout=10,
+        ).strip().split()
+    except Exception:
+        return None, None, [], None
+
+    internal_nets: list[str] = []
+    non_internal_nets: list[str] = []
+    for n in nets:
+        try:
+            is_int = subprocess.check_output(
+                ["/usr/bin/docker", "network", "inspect", "--format", "{{.Internal}}", n],
+                text=True,
+                timeout=10,
+            ).strip().lower()
+        except Exception:
+            is_int = "false"
+        if is_int == "true":
+            internal_nets.append(n)
+        else:
+            non_internal_nets.append(n)
+
+    if internal_nets and not non_internal_nets:
+        return internal_nets[0], net_owner, [], None
+
+    airgap_net = f"cwci_airgap_{run_id}"
+    try:
+        subprocess.run(
+            [
+                "/usr/bin/docker",
+                "network",
+                "create",
+                "--internal",
+                "--label",
+                "cwci.gha=1",
+                "--label",
+                f"cwci.gha.run={run_id}",
+                airgap_net,
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=20,
+        )
+        subprocess.run(
+            ["/usr/bin/docker", "network", "connect", airgap_net, net_owner],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=20,
+        )
+    except Exception:
+        subprocess.run(
+            ["/usr/bin/docker", "network", "rm", airgap_net],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+        )
+        return (internal_nets[0] if internal_nets else None), net_owner, [], None
+
+    disconnected: list[str] = []
+    for n in non_internal_nets:
+        res = subprocess.run(
+            ["/usr/bin/docker", "network", "disconnect", n, net_owner],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+        )
+        if res.returncode == 0:
+            disconnected.append(n)
+    return airgap_net, net_owner, disconnected, airgap_net
+
+
+def _teardown_verifier_internal_bridge(
+    net_owner: str | None,
+    disconnected_nets: list[str],
+    created_net: str | None,
+) -> None:
+    """Restore original verifier networks and detach/remove ephemeral `--internal` bridge."""
+    if not net_owner:
+        return
+    for n in disconnected_nets:
+        try:
+            subprocess.run(
+                ["/usr/bin/docker", "network", "connect", n, net_owner],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+            )
+        except Exception:
+            pass
+    if created_net:
+        try:
+            subprocess.run(
+                ["/usr/bin/docker", "network", "disconnect", "-f", created_net, net_owner],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+            )
+        except Exception:
+            pass
+        try:
+            subprocess.run(
+                ["/usr/bin/docker", "network", "rm", created_net],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+            )
+        except Exception:
+            pass
 
 
 def _cleanup_run_docker_resources(run_id: str) -> None:
@@ -325,6 +475,9 @@ def run_workflows_airgapped(
     t0 = time.time()
     run_id = uuid.uuid4().hex[:12]
     td = tempfile.mkdtemp(prefix=f"cwci_gha_{run_id}_", dir=str(epaths.shared_work_root))
+    bridge_net_owner: str | None = None
+    bridge_disconnected: list[str] = []
+    bridge_created_net: str | None = None
     try:
         td_path = Path(td)
         work = td_path / "repo"
@@ -413,18 +566,12 @@ def run_workflows_airgapped(
             env["XDG_DATA_HOME"] = str(xdg_data)
 
             if Path("/.dockerenv").exists():
-                if not env.get("CWCI_VERIFIER_NETWORK") and not env.get("CI_BENCH_VERIFIER_NETWORK"):
-                    try:
-                        hn = subprocess.check_output(["hostname"], text=True).strip()
-                        nets = subprocess.check_output(
-                            ["/usr/bin/docker", "inspect", "--format",
-                             "{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}", hn],
-                            text=True,
-                        ).strip().split()
-                        if nets:
-                            env["CWCI_VERIFIER_NETWORK"] = nets[0]
-                    except Exception:
-                        pass
+                airgap_net, bridge_net_owner, bridge_disconnected, bridge_created_net = _setup_verifier_internal_bridge(run_id)
+                if airgap_net:
+                    env["CWCI_VERIFIER_NETWORK"] = airgap_net
+                else:
+                    env.pop("CWCI_VERIFIER_NETWORK", None)
+                    env.pop("CI_BENCH_VERIFIER_NETWORK", None)
 
             timed_out = False
             try:
@@ -468,6 +615,7 @@ def run_workflows_airgapped(
             timed_out=timed_out,
         )
     finally:
+        _teardown_verifier_internal_bridge(bridge_net_owner, bridge_disconnected, bridge_created_net)
         _cleanup_run_docker_resources(run_id)
         try:
             subprocess.run(

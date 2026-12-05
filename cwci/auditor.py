@@ -974,6 +974,24 @@ def _candidate_failure_log_text(task: dict, log_cache: dict[str, str]) -> str:
     return "\n".join(sigs)
 
 
+def fast_ci_dispatch_bonus(row: dict) -> float:
+    """Gentle scheduling bonus for fast-feedback CI tasks (<=6m: +4, <=10m: +2); does not affect admission."""
+    dur = row.get("max_ci_job_duration_sec")
+    if dur is None:
+        return 0.0
+    try:
+        d = float(dur)
+    except (TypeError, ValueError):
+        return 0.0
+    if d <= 0:
+        return 0.0
+    if d <= 360.0:
+        return 4.0
+    if d <= 600.0:
+        return 2.0
+    return 0.0
+
+
 def interleave_diverse_rows(rows: list[dict]) -> list[dict]:
     """Reorder build_ready rows to interleave underrepresented categories & avoid repo clustering."""
     if len(rows) <= 2:
@@ -990,7 +1008,7 @@ def interleave_diverse_rows(rows: list[dict]) -> list[dict]:
             rcf = str(r.get("repository", "")).casefold()
             cats = [c for c in (r.get("hard_categories") or ()) if isinstance(c, str)]
             min_cat_cnt = min((cat_counts[c] for c in cats), default=0) if cats else 0
-            eff_score = score - 3.5 * min_cat_cnt - 6.0 * repo_counts[rcf]
+            eff_score = score + fast_ci_dispatch_bonus(r) - 3.5 * min_cat_cnt - 6.0 * repo_counts[rcf]
             key = (
                 -eff_score,
                 repo_counts[rcf],
@@ -1274,6 +1292,8 @@ def collect(*, publish=True):
         item["hard_score"] = total_score
         item["ci_signal_score"] = float(breakdown.get("ci_signal_score", 0.0) or 0.0)
         item["score_breakdown"] = breakdown
+        if cand_ci_dur > 0:
+            item["max_ci_job_duration_sec"] = round(float(cand_ci_dur), 1)
         repair_id = item["repository"].casefold() + "@" + item["right"]
         if repair_id not in accepted_keys:
             if min_priority_score > 0 and total_score < min_priority_score:
