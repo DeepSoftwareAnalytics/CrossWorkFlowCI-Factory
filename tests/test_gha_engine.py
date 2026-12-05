@@ -1078,6 +1078,44 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         ordered = interleave_diverse_rows(rows)
         self.assertEqual(ordered[0]["repository"], "org/fast")
 
+    def test_v615_protected_test_allows_pure_additive_regression_test(self) -> None:
+        from cwci.gha_engine.verifier import _check_test_tamper
+
+        with tempfile.TemporaryDirectory() as td:
+            base_dir = Path(td) / "base"
+            agent_dir = Path(td) / "agent"
+            (base_dir / "pkg").mkdir(parents=True)
+            (agent_dir / "pkg").mkdir(parents=True)
+            orig = "package pkg\n\nimport \"testing\"\n\nfunc TestOld(t *testing.T) {\n\trequire.Equal(t, 1, 1)\n}\n"
+            added = (
+                "package pkg\n\nimport (\n\t\"sync\"\n\t\"testing\"\n)\n\n"
+            )
+            # Pure line-preserving addition (insertions only)
+            pure_add = (
+                "package pkg\n\nimport \"testing\"\n\nfunc TestOld(t *testing.T) {\n\trequire.Equal(t, 1, 1)\n}\n\n"
+                "func TestNewConcurrent(t *testing.T) {\n\trequire.Equal(t, 2, 2)\n}\n"
+            )
+            tampered = "package pkg\n\nimport \"testing\"\n\nfunc TestOld(t *testing.T) {\n\trequire.Equal(t, 1, 2)\n}\n"
+            (base_dir / "pkg" / "a_test.go").write_text(orig, encoding="utf-8")
+
+            # Pure addition to protected file -> allowed
+            (agent_dir / "pkg" / "a_test.go").write_text(pure_add, encoding="utf-8")
+            ok, msg = _check_test_tamper(base_dir, agent_dir, ["pkg/a_test.go"], ["pkg/a_test.go"])
+            self.assertTrue(ok, msg)
+
+            # Modifying any existing line in protected file -> blocked
+            (agent_dir / "pkg" / "a_test.go").write_text(tampered, encoding="utf-8")
+            ok2, msg2 = _check_test_tamper(base_dir, agent_dir, ["pkg/a_test.go"], ["pkg/a_test.go"])
+            self.assertFalse(ok2)
+            self.assertIn("protected fail_sha test file", msg2)
+
+            # Adding t.Skip even in pure addition -> still blocked
+            skip_add = pure_add + "\nfunc TestSkipped(t *testing.T) { t.Skip(\"x\") }\n"
+            (agent_dir / "pkg" / "a_test.go").write_text(skip_add, encoding="utf-8")
+            ok3, msg3 = _check_test_tamper(base_dir, agent_dir, ["pkg/a_test.go"], ["pkg/a_test.go"])
+            self.assertFalse(ok3)
+            self.assertIn("suppression marker", msg3)
+
 
 if __name__ == "__main__":
     unittest.main()

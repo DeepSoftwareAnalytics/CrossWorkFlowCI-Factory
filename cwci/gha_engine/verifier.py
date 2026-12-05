@@ -22,6 +22,7 @@ inside kernel-enforced Docker `--internal` networks, plus layered anti-cheat che
 from __future__ import annotations
 
 import argparse
+import difflib
 import json
 import re
 import shutil
@@ -84,15 +85,36 @@ def _count_pattern_hits(text: str, patterns: tuple[str, ...]) -> int:
     return sum(text.count(p) for p in patterns)
 
 
+def _is_pure_additive_edit(base_text: str, agent_text: str) -> bool:
+    """True iff every existing baseline line is preserved verbatim in order (insertions only)."""
+    sm = difflib.SequenceMatcher(None, base_text.splitlines(), agent_text.splitlines(), autojunk=False)
+    return all(tag in ("equal", "insert") for tag, _, _, _, _ in sm.get_opcodes())
+
+
 def _check_test_tamper(
     baseline_dir: Path,
     agent_work: Path,
     changed_files: list[str],
     protected_test_files: list[str] | None,
 ) -> tuple[bool, str]:
-    """Strategy-C anti-tamper check: block editing/deleting protected fail_sha tests or suppressing assertions."""
+    """Strategy-C anti-tamper check: block modifying/deleting protected fail_sha tests or suppressing assertions.
+
+    Purely additive edits to a protected test file (preserving 100% of baseline lines verbatim in order
+    with zero deletions/replacements and zero added suppression markers, e.g. appending a new regression
+    test function) are allowed since they cannot weaken any existing test.
+    """
     protected_set = set(protected_test_files or ())
-    tampered_protected = sorted(f for f in changed_files if f in protected_set)
+    tampered_protected: list[str] = []
+    for f in sorted(f for f in changed_files if f in protected_set):
+        base_f = baseline_dir / f
+        agent_f = agent_work / f
+        if not base_f.is_file() or not agent_f.is_file():
+            tampered_protected.append(f)
+            continue
+        base_txt = base_f.read_text(encoding="utf-8", errors="replace")
+        agent_txt = agent_f.read_text(encoding="utf-8", errors="replace")
+        if not _is_pure_additive_edit(base_txt, agent_txt):
+            tampered_protected.append(f)
     if tampered_protected:
         return (
             False,
