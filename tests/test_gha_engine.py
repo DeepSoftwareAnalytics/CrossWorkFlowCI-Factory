@@ -1049,6 +1049,9 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             from cwci import gha_packager
             pkg_src = inspect.getsource(gha_packager.publish_gha_task)
             self.assertIn('CWCI_GHA_ENABLE_OFFICIAL_TESTS_OVERLAY", "0"', pkg_src)
+            rec_src = inspect.getsource(gha_packager.record_once_freeze_image)
+            self.assertIn("max(5400,", rec_src)
+            self.assertIn("timeout=900", rec_src)
 
 
 if __name__ == "__main__":

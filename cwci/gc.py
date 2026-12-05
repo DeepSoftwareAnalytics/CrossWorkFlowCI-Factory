@@ -198,7 +198,7 @@ def reap_containers(
             reap = True
         elif is_gha_record and (
             (created_age >= 120 and lname not in active_recs)
-            or created_age >= max_eval_age
+            or created_age >= 5400
         ):
             reap = True
         elif is_gha_child and created_age >= max_eval_age:

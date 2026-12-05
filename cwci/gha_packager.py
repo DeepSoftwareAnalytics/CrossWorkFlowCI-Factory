@@ -1553,8 +1553,8 @@ def record_once_freeze_image(
             "--name", cname,
             "--label", "cwci.gha=1",
             "--label", f"cwci.gha.run={run_id}",
-            "--cpus", os.environ.get("CWCI_GHA_JOB_CPUS", "4"),
-            "--memory", os.environ.get("CWCI_GHA_JOB_MEMORY", "12g"),
+            "--cpus", os.environ.get("CWCI_GHA_JOB_CPUS", "8"),
+            "--memory", os.environ.get("CWCI_GHA_JOB_MEMORY", "16g"),
             "-e", "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1",
             "-e", "RUNNER_ALLOW_RUNASROOT=1",
             "-e", "DEBIAN_FRONTEND=noninteractive",
@@ -1593,8 +1593,8 @@ def record_once_freeze_image(
         if ms.get("npm_registry"):
             docker_cmd.extend(["-e", f"npm_config_registry={ms['npm_registry']}", "-e", f"YARN_NPM_REGISTRY_SERVER={ms['npm_registry']}"])
 
-        docker_cmd.extend([base_tag, "sleep", str(timeout_sec + 300)])
-        subprocess.run(docker_cmd, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=60)
+        docker_cmd.extend([base_tag, "sleep", str(max(5400, int(timeout_sec) + 1800))])
+        subprocess.run(docker_cmd, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=90)
 
         record_script = f"""set -uo pipefail
 mkdir -p /_rec/repo /_rec/art /_rec/logs /_rec/run /_rec/xdg/runner.server /opt/cwci-toolcache /root/.gradle /root/.m2
@@ -1679,7 +1679,7 @@ echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitiz
 """
         subprocess.run(
             ["docker", "exec", cname, "bash", "-c", record_script],
-            stdout=log, stderr=subprocess.STDOUT, check=False, timeout=timeout_sec + 360,
+            stdout=log, stderr=subprocess.STDOUT, check=False, timeout=timeout_sec + 900,
         )
 
         # Plan B+ fail-open check: auto-drop any opportunistic auxiliary workflow that failed on `right` during Record-Once
@@ -1748,7 +1748,7 @@ echo "[cwci-record-once] Zero-leak assertions PASSED (orphan baseline commit=1, 
 """
         subprocess.run(
             ["docker", "exec", cname, "bash", "-c", sanitize_script],
-            stdout=log, stderr=subprocess.STDOUT, check=True, timeout=180,
+            stdout=log, stderr=subprocess.STDOUT, check=True, timeout=360,
         )
 
         # Phase 3: Commit clean air-gapped runner_image with offline cache ENV restored
@@ -1787,12 +1787,15 @@ echo "[cwci-record-once] Zero-leak assertions PASSED (orphan baseline commit=1, 
             if SAFE_ENV_KEY_RE.match(ek) and ek not in FORBIDDEN_ENV_KEYS and "\n" not in str(ev):
                 commit_cmd.extend(["--change", f"ENV {ek}={ev}"])
         commit_cmd.extend([cname, final_tag])
-        res = subprocess.run(commit_cmd, capture_output=True, text=True, check=True, timeout=300)
+        res = subprocess.run(commit_cmd, capture_output=True, text=True, check=True, timeout=900)
         image_id = res.stdout.strip()
         log.write(f"[cwci-record-once] Committed frozen air-gapped runner_image {final_tag} ({image_id})\n")
         return image_id
     finally:
-        subprocess.run(["docker", "rm", "-f", cname], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+        try:
+            subprocess.run(["docker", "rm", "-f", cname], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180)
+        except Exception:
+            pass
         shutil.rmtree(stage_dir, ignore_errors=True)
 
 
@@ -1982,7 +1985,7 @@ echo "[cwci-inc-repair] Thin overlay + zero-leak assertions PASSED."
 """
         subprocess.run(
             ["docker", "exec", cname, "bash", "-c", sanitize_script],
-            stdout=log, stderr=subprocess.STDOUT, check=True, timeout=120,
+            stdout=log, stderr=subprocess.STDOUT, check=True, timeout=240,
         )
 
         commit_cmd = [
@@ -2013,12 +2016,15 @@ echo "[cwci-inc-repair] Thin overlay + zero-leak assertions PASSED."
             if SAFE_ENV_KEY_RE.match(ek) and ek not in FORBIDDEN_ENV_KEYS and "\n" not in str(ev):
                 commit_cmd.extend(["--change", f"ENV {ek}={ev}"])
         commit_cmd.extend([cname, final_tag])
-        res = subprocess.run(commit_cmd, capture_output=True, text=True, check=True, timeout=180)
+        res = subprocess.run(commit_cmd, capture_output=True, text=True, check=True, timeout=600)
         image_id = res.stdout.strip()
         log.write(f"[cwci-inc-repair] Committed thin repaired runner_image {final_tag} from {prev_tag} ({image_id})\n")
         return image_id
     finally:
-        subprocess.run(["docker", "rm", "-f", cname], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+        try:
+            subprocess.run(["docker", "rm", "-f", cname], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+        except Exception:
+            pass
         shutil.rmtree(stage_dir, ignore_errors=True)
 
 
