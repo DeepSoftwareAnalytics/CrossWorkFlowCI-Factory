@@ -1563,6 +1563,37 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         self.assertIsNotNone(infeas2)
         self.assertIn("kernel_priv_or_ebpf:benchmark", infeas2 or "")
 
+    def test_v637_aggregator_ignores_needs_names_and_skips_container_arch_siblings(self) -> None:
+        from cwci import gha_packager
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "repo"
+            for side in ("wrong", "right"):
+                wfd = dest / side / ".github" / "workflows"
+                wfd.mkdir(parents=True, exist_ok=True)
+                (wfd / "ci-cd.yml").write_text(
+                    "name: CI\non: [push]\njobs:\n"
+                    "  pre-setup:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n"
+                    "  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: pytest\n"
+                    "  autobahn:\n    name: Autobahn testsuite (${{ matrix.py }})\n    runs-on: ubuntu-latest\n    needs: [pre-setup]\n    steps:\n      - run: pytest autobahn\n"
+                    "  benchmark:\n    runs-on: ubuntu-latest\n    steps:\n      - run: sudo modprobe tls\n"
+                    "      - uses: CodSpeedHQ/action@v5\n"
+                    "  check:\n    runs-on: ubuntu-latest\n    needs: [pre-setup, test, autobahn, benchmark]\n    steps:\n      - run: echo all green\n",
+                    encoding="utf-8",
+                )
+            row = {"repository": "aio-libs/aiohttp", "workflows": {".github/workflows/ci-cd.yml": "x"}}
+            cands = [{"workflows": [{"workflow": ".github/workflows/ci-cd.yml", "fault_jobs": [
+                {"name": "Autobahn testsuite (3.14)", "conclusion": "failure"},
+                {"name": "check", "conclusion": "failure"},
+            ]}]}]
+            opt: dict[str, list[str]] = {}
+            wfs, jmap, _ = gha_packager.select_target_workflows_and_jobs(dest, row, cands, {}, optional_siblings_out=opt)
+            self.assertEqual(wfs, ["ci-cd.yml"])
+            self.assertIn("autobahn", jmap["ci-cd.yml"])
+            self.assertNotIn("benchmark", jmap["ci-cd.yml"])
+            self.assertNotIn("check", jmap["ci-cd.yml"])
+        self.assertFalse(gha_packager._is_job_offline_sibling_candidate("container-arm64", {"runs-on": "ubuntu-latest", "steps": [{"run": "echo hi"}]}))
+        self.assertFalse(gha_packager._is_job_offline_sibling_candidate("container-riscv64", {"runs-on": "ubuntu-latest", "steps": [{"run": "echo hi"}]}))
+
 
 if __name__ == "__main__":
     unittest.main()

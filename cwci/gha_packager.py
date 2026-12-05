@@ -780,7 +780,8 @@ def _is_job_offline_sibling_candidate(jid: str, jdef: Any) -> bool:
     if re.search(
         r"\b(?:docker\s+(?:buildx?|run|push|compose)\b|docker-compose\b|docker/build-push-action\b)"
         r"|build[-_ ]?(?:docker|test[-_ ]?image)|docker[-_ ]?(?:image|smoke)"
-        r"|\b(?:gitleaks|trivy|codeql|sonarcloud|sonarqube|snyk|cargo[-_ ]?audit)\b"
+        r"|\bcontainer[-_ ]?(?:arm64|riscv64|s390x|ppc64le|amd64|build|push)\b"
+        r"|\b(?:gitleaks|trivy|codeql|sonarcloud|sonarqube|snyk|cargo[-_ ]?audit|codspeed)\b"
         r"|windows[-_ ]?cross|cross[-_ ]?build.*msvc|\b(?:cypress|playwright|e2e[-_ ]?ui|avx512)\b",
         mini_wf,
         re.I,
@@ -885,8 +886,9 @@ def select_target_workflows_and_jobs(
                     jdisp = str((jdef or {}).get("name") or jid) if isinstance(jdef, dict) else jid
                     nd = (jdef or {}).get("needs") if isinstance(jdef, dict) else None
                     nd_cnt = len(nd) if isinstance(nd, list) else (1 if isinstance(nd, str) else 0)
+                    steps_blob = yaml.safe_dump((jdef or {}).get("steps") or []) if isinstance(jdef, dict) else ""
                     is_agg = bool(_AGG_JOB_RE.search(jid) or _AGG_JOB_RE.search(jdisp)) or (
-                        nd_cnt >= 4 and not re.search(r"\b(?:test|pytest|cargo|go test|vitest|jest|phpunit|mvn|gradle)\b", yaml.safe_dump(jdef or {}), re.I)
+                        nd_cnt >= 4 and not re.search(r"\b(?:test|pytest|cargo|go test|vitest|jest|phpunit|mvn|gradle)\b", steps_blob, re.I)
                     )
                     if not is_agg:
                         non_agg.add(jid)
@@ -2076,11 +2078,28 @@ echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitiz
                             for jid in set((jobs_map or {}).get(pwf) or ()):
                                 jdef = all_wf_jobs.get(jid)
                                 jdisp = str(jdef.get("name") if isinstance(jdef, dict) and jdef.get("name") else jid)
+                                jprefix = re.split(r"\$\{\{", jdisp, 1)[0].strip()
                                 j_ok = False
                                 j_fail = False
                                 for ln in rc_txt.splitlines():
-                                    if "Job Completed with Status:" in ln and (f"/ {jid}]" in ln or f"/ {jdisp}]" in ln or f"[{jid}]" in ln or f"[{jdisp}]" in ln):
-                                        if "Status: Succeeded" in ln:
+                                    if "Job Completed with Status:" not in ln:
+                                        continue
+                                    ln_low = ln.lower()
+                                    jid_low = jid.lower()
+                                    jdisp_low = jdisp.lower()
+                                    jp_low = jprefix.lower()
+                                    if (
+                                        f"/ {jid_low}]" in ln_low
+                                        or f"/ {jid_low} (" in ln_low
+                                        or f"/ {jdisp_low}]" in ln_low
+                                        or f"/ {jdisp_low} (" in ln_low
+                                        or f"[{jid_low}]" in ln_low
+                                        or f"[{jid_low} (" in ln_low
+                                        or f"[{jdisp_low}]" in ln_low
+                                        or f"[{jdisp_low} (" in ln_low
+                                        or (len(jp_low) >= 4 and (f"/ {jp_low}" in ln_low or f"[{jp_low}" in ln_low))
+                                    ):
+                                        if "status: succeeded" in ln_low:
                                             j_ok = True
                                         else:
                                             j_fail = True

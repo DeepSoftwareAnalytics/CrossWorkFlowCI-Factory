@@ -238,6 +238,10 @@ Whenever you see one of these signatures (or a close variant), fix it structural
     - **Cause**: `build_gha_image` passed the full `jobs_map[wf_base]` (which includes both required target jobs AND `optional_siblings`) into `check_workflow_offline_infeasible`, which returns infeasible if ANY job in `target_job_names` matches.
     - **Fix**: Add `_filter_infeasible_optional_siblings` in `cwci/gha_packager.py` to test each optional sibling job individually, silently drop offline-infeasible optional siblings from `jobs_map`/`optional_siblings`, and only reject the repo if the repo itself or a **required** target job is infeasible (`v6.36`).
 
+43. **Fan-in aggregator check searched `needs:` names (`test`) instead of `steps:`, `container-arm64`/`container-riscv64`/`codspeed` leaked into aux/sibling jobs, and `record_once` sibling auto-drop missed matrix job names (`Unit-Tests (1-4)`) (`aio-libs/aiohttp`, `go-gitea/gitea`)**:
+    - **Cause**: (a) `select_target_workflows_and_jobs` ran `re.search(r"\btest\b", yaml.safe_dump(jdef))`, matching `needs: [test, ...]` on `aiohttp`'s fan-in `check` job so `check` was never dropped; (b) `_is_job_offline_sibling_candidate` didn't filter `container-arm64`/`container-riscv64`/`codspeed`; (c) `record_once` checked `f"/ {jid}]"` which missed matrix suffixes like `[CI / Unit-Tests (1-4)]`.
+    - **Fix**: Inspect only `jdef.get("steps")` in the fan-in aggregator heuristic, filter `container-{arm64,riscv64,s390x,ppc64le,amd64,build,push}` and `codspeed` in `_is_job_offline_sibling_candidate`, and match matrix job suffixes `f"/ {jid} ("` / `${{` prefixes in `record_once` auto-drop (`v6.37`).
+
 ---
 
 ## 4. Safe Reset & Rebuild Procedure (After Deploying a Code Fix)
