@@ -1002,6 +1002,12 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             self.assertEqual(wfs, ["ci.yml"])
             self.assertEqual(jobs_map["ci.yml"], ["lint", "unit"])
 
+            # Verify Engine B aligns with ci-bench-test v2: official_tests.tar overlay is disabled by default
+            import inspect
+            from cwci import gha_packager
+            pkg_src = inspect.getsource(gha_packager.publish_gha_task)
+            self.assertIn('CWCI_GHA_ENABLE_OFFICIAL_TESTS_OVERLAY", "0"', pkg_src)
+
 
 if __name__ == "__main__":
     unittest.main()

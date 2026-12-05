@@ -2637,16 +2637,17 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
         ]
         touches_workflow = any(f.startswith(".github/") for f in changed_files)
 
-        # Tier-2 (Strategy C): Default backbone is locked fail_sha native full CI.
-        # Only overlay pass_sha test files in official_tests.tar when 100% bound to EXISTING public APIs
-        # (0 newly added private symbols, 0 newly added unknown exported symbols, 0 white-box mocks).
+        # Align with ci-bench-test v2: do NOT inject extra post-fix tests (`official_tests.tar`) beyond
+        # the originally failing CI test suite by default (avoids mind-reading / unfair rejection of valid
+        # equivalent fixes and eliminates a redundant full CI pass). Keep opt-in via env flag if ever needed.
         test_files_changed = [f for f in changed_files if test_path(f)]
         official_tests_path = staging / "tests" / "official_tests.tar"
         ot_count = 0
         expected_exported_idents: list[str] = []
         priv_violations: dict[str, list[str]] = {}
         wb_violations: dict[str, list[str]] = {}
-        if test_files_changed:
+        enable_official_tests_overlay = os.environ.get("CWCI_GHA_ENABLE_OFFICIAL_TESTS_OVERLAY", "0") == "1"
+        if enable_official_tests_overlay and test_files_changed:
             new_private = _packager.extract_new_private_symbols(patch_text)
             new_exported = _packager.extract_new_exported_symbols(patch_text)
             wrong_blobs: dict[str, bytes] = {}
