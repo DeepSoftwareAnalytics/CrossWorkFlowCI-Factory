@@ -975,8 +975,10 @@ def _candidate_failure_log_text(task: dict, log_cache: dict[str, str]) -> str:
 
 
 def fast_ci_dispatch_bonus(row: dict) -> float:
-    """Gentle scheduling bonus for fast-feedback CI tasks (<=6m: +4, <=10m: +2); does not affect admission."""
-    dur = row.get("max_ci_job_duration_sec")
+    """Scheduling bonus for fast-feedback CI tasks (<=3m: +6, <=6m: +4, <=10m: +2); does not affect admission."""
+    dur = row.get("ci_job_duration_sec")
+    if dur is None or dur == 0:
+        dur = row.get("max_ci_job_duration_sec")
     if dur is None:
         return 0.0
     try:
@@ -985,6 +987,8 @@ def fast_ci_dispatch_bonus(row: dict) -> float:
         return 0.0
     if d <= 0:
         return 0.0
+    if d <= 180.0:
+        return 6.0
     if d <= 360.0:
         return 4.0
     if d <= 600.0:
@@ -1292,8 +1296,9 @@ def collect(*, publish=True):
         item["hard_score"] = total_score
         item["ci_signal_score"] = float(breakdown.get("ci_signal_score", 0.0) or 0.0)
         item["score_breakdown"] = breakdown
-        if cand_ci_dur > 0:
-            item["max_ci_job_duration_sec"] = round(float(cand_ci_dur), 1)
+        item_ci_dur = float(item.get("ci_job_duration_sec") or 0.0)
+        if item_ci_dur > 0:
+            item["max_ci_job_duration_sec"] = round(item_ci_dur, 1)
         repair_id = item["repository"].casefold() + "@" + item["right"]
         if repair_id not in accepted_keys:
             if min_priority_score > 0 and total_score < min_priority_score:

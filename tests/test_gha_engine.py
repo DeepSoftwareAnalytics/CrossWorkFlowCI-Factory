@@ -1064,15 +1064,16 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             self.assertIn("network inspect --format '{{.Internal}}'", txt)
             self.assertIn("REFUSING to connect child container", txt)
 
-        self.assertEqual(fast_ci_dispatch_bonus({"max_ci_job_duration_sec": 180}), 4.0)
+        self.assertEqual(fast_ci_dispatch_bonus({"ci_job_duration_sec": 120}), 6.0)
+        self.assertEqual(fast_ci_dispatch_bonus({"max_ci_job_duration_sec": 240}), 4.0)
         self.assertEqual(fast_ci_dispatch_bonus({"max_ci_job_duration_sec": 500}), 2.0)
         self.assertEqual(fast_ci_dispatch_bonus({"max_ci_job_duration_sec": 850}), 0.0)
         self.assertEqual(fast_ci_dispatch_bonus({}), 0.0)
 
         rows = [
-            {"repository": "org/slow", "right": "aaa", "priority_score": 30.0, "max_ci_job_duration_sec": 850.0, "hard_categories": ["a"]},
-            {"repository": "org/fast", "right": "bbb", "priority_score": 28.0, "max_ci_job_duration_sec": 180.0, "hard_categories": ["a"]},
-            {"repository": "org/mid", "right": "ccc", "priority_score": 27.0, "max_ci_job_duration_sec": 500.0, "hard_categories": ["a"]},
+            {"repository": "org/slow", "right": "aaa", "priority_score": 30.0, "ci_job_duration_sec": 850.0, "hard_categories": ["a"]},
+            {"repository": "org/fast", "right": "bbb", "priority_score": 28.0, "ci_job_duration_sec": 140.0, "hard_categories": ["a"]},
+            {"repository": "org/mid", "right": "ccc", "priority_score": 27.0, "ci_job_duration_sec": 500.0, "hard_categories": ["a"]},
         ]
         ordered = interleave_diverse_rows(rows)
         self.assertEqual(ordered[0]["repository"], "org/fast")
