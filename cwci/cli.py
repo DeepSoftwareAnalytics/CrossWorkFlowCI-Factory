@@ -111,9 +111,14 @@ def cmd_image_build(args: argparse.Namespace) -> None:
     from cwci import auditor, packager
 
     auditor.STORE.mkdir(parents=True, exist_ok=True)
-    with (auditor.STORE / "image-worker.lock").open("a") as lock:
+    lock_name = "image-worker-boost.lock" if getattr(args, "boost", False) else "image-worker.lock"
+    with (auditor.STORE / lock_name).open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        packager.run_image_queue(args.follow)
+        packager.run_image_queue(
+            args.follow,
+            workers_override=getattr(args, "workers", 0) or None,
+            boost=bool(getattr(args, "boost", False)),
+        )
 
 
 def cmd_image_build_one(_args: argparse.Namespace) -> None:
@@ -123,7 +128,10 @@ def cmd_image_build_one(_args: argparse.Namespace) -> None:
     dest = auditor.directory(row, "builds")
     dest.mkdir(parents=True, exist_ok=True)
     with (dest / "image-build.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
         packager.build(row)
 
 
@@ -275,6 +283,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     s_ib = sub.add_parser("image-build", help="Compile workflows and build offline Docker environments")
     s_ib.add_argument("--follow", action="store_true")
+    s_ib.add_argument("--boost", action="store_true", help="Run supplemental non-disruptive build slots")
+    s_ib.add_argument("--workers", type=int, default=0)
     s_ib.set_defaults(func=cmd_image_build)
 
     s_ibo = sub.add_parser("image-build-one", help=argparse.SUPPRESS)

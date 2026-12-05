@@ -1590,9 +1590,11 @@ def _adaptive_worker_cap(
     return base_workers
 
 
-def run_image_queue(follow):
+def run_image_queue(follow, *, workers_override=None, boost=False):
     running, running_cats, seen = {}, {}, {}
-    workers = min(24, max(2, int(os.environ.get("HARDCI_BUILD_WORKERS", "6"))))
+    raw_w = int(workers_override) if workers_override else int(os.environ.get("HARDCI_BUILD_WORKERS", "6"))
+    workers = min(24, max(1 if boost else 2, raw_w))
+    status_filename = "image-build-boost-status.json" if boost else "image-build-status.json"
     prev_cpu = _read_proc_stat_cpu()
     last_cap = workers
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -1618,7 +1620,7 @@ def run_image_queue(follow):
             lpc = _load_per_cpu()
             throttle = read(STORE / "throttle.json") if (STORE / "throttle.json").is_file() else {}
             manual_cap = max(1, min(workers, int(throttle.get("build_workers", workers))))
-            effective_workers = min(manual_cap, _adaptive_worker_cap(workers, iowait_pct, lpc, min_workers=4))
+            effective_workers = min(manual_cap, _adaptive_worker_cap(workers, iowait_pct, lpc, min_workers=1 if boost else 4))
             if effective_workers != last_cap:
                 print(
                     f"[io-throttle] image-build workers {last_cap} -> {effective_workers} "
@@ -1633,9 +1635,15 @@ def run_image_queue(follow):
                 for name in ("compiler.py", "core.py", "packager.py", "runtimes.py", "gha_packager.py")
                 if (pkg_dir / name).is_file()
             )
+            primary_active = set()
+            if boost and (STORE / "image-build-status.json").is_file():
+                try:
+                    primary_active = set((read(STORE / "image-build-status.json") or {}).get("active") or ())
+                except Exception:
+                    primary_active = set()
             active_repos = {}
             active_cats = {}
-            for running_key in running:
+            for running_key in set(running.keys()) | primary_active:
                 repo_name = running_key.partition("@")[0]
                 active_repos[repo_name] = active_repos.get(repo_name, 0) + 1
                 for cat_id in running_cats.get(running_key) or ():
@@ -1653,7 +1661,7 @@ def run_image_queue(follow):
                 dest = directory(row, "builds")
                 accepted = STORE / CAMPAIGN_NAME / "accepted" / row["repository"].replace("/", "__") / (row["right"]+".json")
                 source = dest/"source-status.json"
-                if key in running or accepted.exists() or not source.exists() or read(source).get("state") != "sources_ready":
+                if key in running or key in primary_active or accepted.exists() or not source.exists() or read(source).get("state") != "sources_ready":
                     continue
                 package = dest/"workflow-build"
                 status = read(package/"status.json") if (package/"status.json").exists() else {}
@@ -1709,7 +1717,7 @@ def run_image_queue(follow):
                 for cat_id in running_cats[key]:
                     active_cats[cat_id] = active_cats.get(cat_id, 0) + 1
             save(
-                STORE / "image-build-status.json",
+                STORE / status_filename,
                 dict(
                     updated=time.time(),
                     workers=workers,
