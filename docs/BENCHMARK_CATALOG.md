@@ -5,7 +5,7 @@
 
 ---
 
-## 高难纯 Linux CI/CD 题目清单（10 题 / 9 仓库 · 多容器 / 级联多提交 / 多 Workflow 回归）
+## 高难纯 Linux CI/CD 题目清单（11 题 / 10 仓库 · 多容器 / 级联多提交 / 多 Workflow 回归）
 
 | # | Task Slug | 仓库 & 架构拓扑 | 失败 → 修复范围 | GitHub Actions 失败 Run & Compare | QA (`nop`/`oracle`/`developer`) |
 |---|---|---|---|---|---|
@@ -19,3 +19,4 @@
 | 8 | `sei-protocol-sei-chain-0ada2eba-6d8f4ad5-abaa57bda2-ad4d14144b` | `sei-protocol/sei-chain`<br>Go 1.27.4 | **5 files / 59L** | [Fail Run](https://github.com/sei-protocol/sei-chain/actions/runs/44114842784) · [Compare](https://github.com/sei-protocol/sei-chain/compare/0ada2eba9c83...6d8f4ad549f1) | `0.0` / `1.0` / `1.0` |
 | 9 | `tencentcloud-cubesandbox-fa21ae21-ff813eef-8ebbf832e3-63927c8754` | `TencentCloud/CubeSandbox`<br>Node 22 + **2 Workflows / 2 Jobs** | **13 files / 103L** | [Fail Run](https://github.com/TencentCloud/CubeSandbox/actions/runs/43697272425) · [Compare](https://github.com/TencentCloud/CubeSandbox/compare/fa21ae21262f...ff813eef8a4f) | `0.0` / `1.0` / `1.0` |
 | 10 | `tornadoweb-tornado-271542a3-a3e5ef67-30a092ade8-36a52c907e` | `tornadoweb/tornado`<br>Python 3.13 + **2 Workflows / 3 Jobs** | **3 files / 3L** | [Fail Run](https://github.com/tornadoweb/tornado/actions/runs/45422068277) · [Compare](https://github.com/tornadoweb/tornado/compare/271542a3e438...a3e5ef6754a2) | `0.0` / `1.0` / `1.0` |
+| 11 | `uiua-lang-uiua-2cc8f585-fa6a2565-e51c1919f8-gha` | `uiua-lang/uiua`<br>Runner.Client (Separate-Verifier) | **5 files / 119L** | [Fail Run](https://github.com/uiua-lang/uiua/actions/runs/45730757171) · [Compare](https://github.com/uiua-lang/uiua/compare/2cc8f585e1c0...fa6a256509ec) | `0.0` / `1.0` / `1.0` |

@@ -1,0 +1,353 @@
+diff --git a/src/array.rs b/src/array.rs
+index 1ac95d2..48210a0 100644
+--- a/src/array.rs
++++ b/src/array.rs
+@@ -1119,7 +1119,13 @@ impl ArrayValue for f64 {
+ #[test]
+ fn f64_summarize_stats() {
+     let arr = [2.0, 6.0, 1.0, 2.5, 3.5, 1.5, 4.5];
+-    assert_eq!(f64::summarize(&arr).unwrap().format(false), "1-6 μ3");
++    assert_eq!(
++        f64::summarize(&arr),
++        Some(crate::grid_fmt::Summary::RangeMean {
++            range: ("1".into(), "6".into()),
++            mean: "3".into(),
++        })
++    );
+ }
+ 
+ #[cfg(test)]
+@@ -1130,8 +1136,14 @@ fn f64_summarize_multiset() {
+         .collect::<Vec<_>>();
+ 
+     assert_eq!(
+-        f64::summarize(&arr).unwrap().format(false),
+-        "◴ ¯2 ¯1 0 1 2 ⧆ 296 140 127 142 295"
++        f64::summarize(&arr),
++        Some(crate::grid_fmt::Summary::Multiset(vec![
++            ("¯2".into(), 296),
++            ("¯1".into(), 140),
++            ("0".into(), 127),
++            ("1".into(), 142),
++            ("2".into(), 295)
++        ]))
+     )
+ }
+ 
+diff --git a/src/grid_fmt/metagrid.rs b/src/grid_fmt/metagrid.rs
+index c59e4ed..27a5a28 100644
+--- a/src/grid_fmt/metagrid.rs
++++ b/src/grid_fmt/metagrid.rs
+@@ -76,6 +76,11 @@ impl<T> Grid<T> {
+     pub fn append_0(&mut self, rhs: Self) {
+         self.0.extend(rhs.0);
+     }
++    /// ⊂
++    pub fn join_0(mut self, rhs: Self) -> Self {
++        self.0.extend(rhs.0);
++        self
++    }
+     /// ≡⊂
+     pub fn append_1(&mut self, rhs: Self) {
+         assert_eq!(self.0.len(), rhs.0.len());
+@@ -83,6 +88,14 @@ impl<T> Grid<T> {
+             self_row.extend(rhs_row);
+         }
+     }
++    /// ≡⊂
++    pub fn join_1(mut self, rhs: Self) -> Self {
++        assert_eq!(self.0.len(), rhs.0.len());
++        for (self_row, rhs_row) in self.0.iter_mut().zip(rhs.0) {
++            self_row.extend(rhs_row);
++        }
++        self
++    }
+     pub fn push(&mut self, new_row: Vec<T>) {
+         self.0.push(new_row);
+     }
+@@ -100,6 +113,13 @@ impl Grid<char> {
+     pub fn from_utf8(s: &str) -> Self {
+         Self::from_utf32(s.chars().collect())
+     }
++    pub fn from_utf8_rows(iter: impl IntoIterator<Item: AsRef<str>>) -> Self {
++        Self(
++            iter.into_iter()
++                .map(|row| row.as_ref().chars().collect())
++                .collect(),
++        )
++    }
+ 
+     fn align<F: Fn(&[char]) -> usize>(&mut self, width: usize, f: F) {
+         for row in self.rows_mut() {
+@@ -200,6 +220,20 @@ fn all_same<T: PartialEq>(mut iter: impl Iterator<Item = T>) -> bool {
+ }
+ 
+ impl Metagrid<char> {
++    pub fn flatten(self) -> Grid<char> {
++        assert!(self.is_meta_rectangular());
++        self.0
++            .into_iter()
++            .map(|meta_row| {
++                meta_row
++                    .into_iter()
++                    .reduce(Grid::join_1)
++                    .unwrap_or_default()
++            })
++            .reduce(Grid::join_0)
++            .unwrap_or_default()
++    }
++
+     /// Check whether the metagrid has "consistent" dimensions across the board, or more precisely, that:
+     ///  - all meta-rows contain the same number of sub-grids
+     ///  - each meta-row has only one unique height among its sub-grids
+diff --git a/src/grid_fmt/mod.rs b/src/grid_fmt/mod.rs
+index a209faa..c79de5d 100644
+--- a/src/grid_fmt/mod.rs
++++ b/src/grid_fmt/mod.rs
+@@ -640,15 +640,19 @@ fn fmt_array<T: GridFmt + ArrayValue>(
+     if requires_summary::<T>(shape)
+         && let Some(summary) = T::summarize(data)
+     {
+-        // This is (still) going to need some changes for multiline summaries.
++        let shape_row = shape_row(shape, T::domain_symbol(data));
+ 
+-        let mut first_row = shape_row(shape, T::domain_symbol(data));
++        let mut grid = Grid::from_utf32(shape_row);
+         let grid = if rank == 1 {
+-            first_row.extend(": ".chars());
+-            first_row.extend(summary.format(false).chars());
+-            Grid::from_row(first_row)
++            grid.0[0].extend([':', ' ']);
++            let summary = summary.to_grid(false);
++            grid.ensure_height(summary.len_0(), true);
++            grid.join_1(summary)
+         } else {
+-            Grid(vec![first_row, summary.format(true).chars().collect()])
++            let summary = summary.to_grid(true);
++            grid.append_0(summary);
++            grid.align_center(grid.len_1());
++            grid
+         };
+         return Metagrid::from_scalar(grid);
+     }
+diff --git a/src/grid_fmt/summary.rs b/src/grid_fmt/summary.rs
+index 5cee4bc..cfea0c5 100644
+--- a/src/grid_fmt/summary.rs
++++ b/src/grid_fmt/summary.rs
+@@ -1,8 +1,9 @@
+-use super::GridFmt;
++use super::{ElemAlign, Grid, GridFmt, Metagrid};
+ use crate::{ArrayCmp, Primitive, Shape};
+ use smallvec::SmallVec;
+ use std::num::NonZero;
+ 
++#[derive(Debug, Clone, PartialEq)]
+ pub enum Summary {
+     All(String),
+     Multiset(Vec<(String, usize)>),
+@@ -85,8 +86,7 @@ impl Summary {
+         Some(Self::Multiset(pairs))
+     }
+ 
+-    // This will return a Metagrid in the future.
+-    pub fn format(&self, _multiline: bool) -> String {
++    pub fn to_grid(&self, multiline: bool) -> Grid {
+         fn join<T: ToString>(delim: &str, iter: impl IntoIterator<Item = T>) -> String {
+             iter.into_iter()
+                 .map(|v| v.to_string())
+@@ -105,44 +105,101 @@ impl Summary {
+         }
+ 
+         match self {
+-            Self::All(value) => format!("all {value}"),
++            Self::All(value) => Grid::from_utf8(&format!("all {value}")),
+             Self::Multiset(pairs) => {
+-                let (dedup, occ) = (Primitive::Deduplicate, Primitive::Occurrences);
+-                let value_summary = join_prefix(dedup, " ", pairs.iter().map(|p| &p.0));
+-                let count_summary = join_prefix(occ, " ", pairs.iter().map(|p| &p.1));
+-                format!("{value_summary} {count_summary}")
++                let [dedup, occ] = [Primitive::Deduplicate, Primitive::Occurrences]
++                    .map(|p| p.glyph().unwrap())
++                    .map(Grid::from_scalar);
++
++                let mut value_summary = pairs
++                    .iter()
++                    .map(|p| Grid::from_utf8(&p.0))
++                    .collect::<Vec<_>>();
++                let mut count_summary = pairs
++                    .iter()
++                    .map(|p| Grid::from_utf8(&p.1.to_string()))
++                    .collect::<Vec<_>>();
++
++                value_summary.insert(0, dedup);
++                count_summary.insert(0, occ);
++
++                let [a, b] = [value_summary, count_summary].map(Metagrid::from_row);
++                let mut metagrid = if multiline { a.join_0(b) } else { a.join_1(b) };
++
++                assert!(metagrid.is_rectangular());
++                for y in 0..metagrid.len_0() {
++                    metagrid.align_row(y);
++                }
++                for x in 0..metagrid.len_1() {
++                    metagrid.align_column(x, ElemAlign::Center);
++                }
++                assert!(metagrid.is_meta_rectangular());
++
++                for row in metagrid.rows_mut() {
++                    for x in (1..row.len()).rev() {
++                        row.insert(x, Grid::from_scalar(' '));
++                    }
++                }
++
++                metagrid.flatten()
+             }
+             Self::Boxes {
+                 ranks: (min_rank, max_rank),
+                 shapes: (min_shape, max_shape),
+             } => {
+-                if min_shape == max_shape {
+-                    format!("all shape {min_shape}") // uniform shape implies uniform rank
++                let rows = if min_shape == max_shape {
++                    vec![format!("all shape {min_shape}")] // uniform shape implies uniform rank
+                 } else if min_rank == max_rank {
+-                    format!("all rank {min_rank}, shapes {min_shape}-{max_shape}")
++                    vec![
++                        format!("all rank {min_rank}"),
++                        format!("shapes {min_shape}-{max_shape}"),
++                    ]
+                 } else {
+-                    format!("ranks {min_rank}-{max_rank}, shapes {min_shape}-{max_shape}")
++                    vec![
++                        format!("ranks {min_rank}-{max_rank}"),
++                        format!("shapes {min_shape}-{max_shape}"),
++                    ]
++                };
++
++                if multiline {
++                    let mut grid = Grid::from_utf8_rows(rows);
++                    grid.align_center(grid.len_1());
++                    grid
++                } else {
++                    Grid::from_utf8(&rows.join(", "))
+                 }
+             }
+-            Self::RangeMean { range, mean } => format!("{}-{} μ{}", range.0, range.1, mean),
++            Self::RangeMean { range, mean } => {
++                Grid::from_utf8(&format!("{}-{} μ{}", range.0, range.1, mean))
++            }
+             Self::RangeMeanWithNans {
+                 range,
+                 mean,
+                 nan_count,
+             } => {
+                 let stats = format_args!("{}-{} μ{}", range.0, range.1, mean);
+-                if nan_count.get() == 1 {
++                let s = if nan_count.get() == 1 {
+                     format!("{stats} (1 nan)")
+                 } else {
+                     format!("{stats} ({nan_count} nans)")
++                };
++                Grid::from_utf8(&s)
++            }
++            Self::Text(parts) => {
++                if multiline {
++                    let mut grid = Grid::from_utf8_rows(parts);
++                    grid.align_left(grid.len_1());
++                    grid
++                } else {
++                    let s = match parts[..] {
++                        [] => String::new(),
++                        [part] => part.to_owned(),
++                        [a, b] => format!("{a} and {b}"),
++                        _ => parts.join(", "),
++                    };
++                    Grid::from_utf8(&s)
+                 }
+             }
+-            Self::Text(parts) => match parts[..] {
+-                [] => String::new(),
+-                [part] => part.to_owned(),
+-                [a, b] => format!("{a} and {b}"),
+-                _ => join(", ", parts),
+-            },
+             #[cfg(feature = "ga")]
+             Self::Multivectors {
+                 dims,
+@@ -181,7 +238,16 @@ impl Summary {
+                     },
+                 };
+ 
+-                format!("{dim_sum} {flavor_sum} ({grade_sum}) ⌵{min_mag}-{max_mag}")
++                let rows = [
++                    dim_sum,
++                    flavor_sum,
++                    format!("({grade_sum})"),
++                    format!("⌵{min_mag}-{max_mag}"),
++                ];
++
++                let mut grid = Grid::from_utf8_rows(rows.into_iter().filter(|s| !s.is_empty()));
++                grid.align_center(grid.len_1());
++                grid
+             }
+         }
+     }
+diff --git a/tests/grid.ua b/tests/grid.ua
+index dad130d..4f3066b 100644
+--- a/tests/grid.ua
++++ b/tests/grid.ua
+@@ -266,6 +266,54 @@ $
+ # Experimental!
+ ⍤Snapshot 𝕍°△ ↯6 2
+ 
++# Summaries
++
++$ ╭─
++$     100×100 ℕ
++$   0-9999 μ4999.5
++$                  ╯
++⍤Snapshot °△100_100
++
++$ [100000 ℤ: ◴ ¯2 ¯1 0 1 2 ⧆ 23000 18955 16089 18954 23002]
++⍤Snapshot ⁅×2∿⇡1e5
++
++$ ╭─
++$      100×100 ℤ
++$   ◴  ¯1   0    1
++$   ⧆ 3324 3351 3325
++$                    ╯
++⍤Snapshot ⁅∿°△100_100
++
++$ ╭─
++$      1×10000 @
++$   ◴  @a   @b   @c
++$   ⧆ 3324 3351 3325
++$                    ╯
++⍤Snapshot ¤+@b⁅∿⇡1e4
++
++$ ╭─
++$   100×140 𝕌
++$   letters
++$   digits
++$   punct
++$   whitespace
++$   control
++$   other
++$              ╯
++⍤Snapshot ˙⊟₁₀₀ &fras "example.ua"
++
++$ ╭─
++$   2×2×2×2×2×2×2×2×2×2 ℕ
++$       0-1023 μ511.5
++$                         ╯
++⍤Snapshot °△ ↯10 2
++
++$ ╭─
++$   2×2×2×2×1×1×1×1×1×1×1×1×1×1×1×1×1×1×1×1× … ×1×1×1×1×1×1×1×1×1×1×1×1×1×1×1×1×2×2×2×2 ℕ
++$                                       0-255 μ127.5
++$                                                                                         ╯
++⍤Snapshot °△ ⍜↙₋₄×₂ ⍜↙₄×₂ ↯60 1
++
+ Roundtrip!     ← ⍤⟜≍⊃(|0 pretty^0||0 ¤(repr°□₁)^!^0)
+ RoundtripRepr! ← ⍤⟜≍⊃(|0 repr^0||0 (repr°□₁)^!^0)
+ 
