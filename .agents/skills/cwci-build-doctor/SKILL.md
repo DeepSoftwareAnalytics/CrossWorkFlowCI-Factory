@@ -259,6 +259,9 @@ Whenever you see one of these signatures (or a close variant), fix it structural
 48. **`rustup could not choose a version of cargo to run, because one wasn't specified explicitly, and no default is configured` (`seaql/sea-orm` Postgres+MySQL+MariaDB!) & `dependency-review` cloud sibling job**:
     - **Fix**: In `record_script`, ensure `rustup show active-toolchain` succeeds by defaulting to the first installed toolchain (`rustup default "$_rt"`) before `rustup component add` / `Runner.Client`, and filter `dependency-review` in `_is_job_offline_sibling_candidate` (`cwci/gha_packager.py`, `v6.42`).
 
+49. **Docs spellchecker aux workflows (`vale.yml` on `graphile/crystal`) fail `oracle`, and `max_aux=3, max_jobs_per_aux=4` crams up to 12 extra aux jobs into an 8-CPU container causing 1140s Verifier timeouts (`narwhals`, `snipe-it`, `langbot`)**:
+    - **Fix**: Exclude `vale|spell|typos|link[-_ ]?check` in `select_auxiliary_workflows` and restore balanced `max_aux=2, max_jobs_per_aux=2` (retaining 100% of primary sibling jobs + all `services:` DB/cache containers + up to 2 offline-safe aux workflows) (`cwci/gha_packager.py`, `v6.43`).
+
 ---
 
 ## 4. Safe Reset & Rebuild Procedure (After Deploying a Code Fix)

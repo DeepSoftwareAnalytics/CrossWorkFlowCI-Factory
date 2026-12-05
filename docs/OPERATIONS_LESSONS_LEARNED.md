@@ -100,3 +100,16 @@
    - `record_once` 执行 `Runner.Client` 前，若检测到工作流含 `apt(-get)? install`，先执行一次 `apt-get -o Acquire::Retries=3 update -qq`，并在 `sanitize_script` 阶段再次清空 `/var/lib/apt/lists/*`。
 4. **跨分片定向构建（如 `fast-hard`）产出的 `image_ready` 被 `eval` 分片过滤跳过**：
    - `packager.py` 的 `run_evaluation_queue` 先检查本地是否已有 `state == "image_ready"` 的构建收据，若有则无论分片归属均直接打包并送入 Harbor 3-control 准入。
+
+---
+
+## 10. 通宵双机运行与 `v6.27`–`v6.43` 关键运维教训（2026-12-06）
+
+1. **远端采集 `dind` 独立挂载 94G `/dind-ram` tmpfs（与宿主机 `/dev/shm` 分离）**：
+   - 严禁只看 `df -h /dev/shm` 误判远端磁盘充裕！必须通过 `DOCKER_HOST=.../dind/sock/docker.sock docker run --rm --entrypoint df debian:bookworm -h /` 实时巡检 `/dind-ram`，并保持远端 `throttle.json = {"build_workers": 3}`（`3+3=6` 稳态）；低于 `25G` 时立刻安全清理未引用的退役 `hardci-gha:*` 镜像与 BuildKit 缓存（绝不碰运行中容器与已发布 `harbor_tasks/` 镜像）。
+2. **重启任何 tmux worker 时绝不可裸继承无 `HARDCI_ENGINE=gha` 的兄弟窗口环境**：
+   - 每次 `respawn-pane` / `new-window` 重载 `eval` / `image-build` / `model-build` / `publish`，必须显式写入 `export HARDCI_ENGINE=gha HARDCI_GHA_WARM_MODE=record_once CWCI_GHA_ENABLE_OFFICIAL_TESTS_OVERLAY=0` 与正确的 `DOCKER_HOST`，启动后立刻核查 `/proc/$PID/environ` 验证 `engA=0`。
+3. **跨分片饥饿与重复发布闭环**：
+   - 当远端 `shard 0` 队列消费完毕但队列中滞留本地缺失的 `shard 1` 重型候选（且 `status.json` 中存在旧 Engine A `unsupported` 遗留）时：先清理 `recipe != "gha-runner"` 的旧 `unsupported` 状态解锁候选，再将空闲的远端 build/eval 切为 `HARDCI_SHARD_TOTAL=1` 防止远端空转；配合 `cwci/publisher.py`（`v6.35`）的 `(repo.casefold(), wrong[:12], right[:12])` 跨指纹去重，杜绝双机重复发布同一题。
+4. **多库 `services:` 与高频低级构建坑闭环（详见 `SKILL.md` 第 26–49 条）**：
+   - `docker network prune` 并行竞态拦截为安全 no-op（`v6.32`）；`matrix_pin` 交集为空时绝不覆写异构数据库轴（`v6.34`）；Engine B Verifier 放宽至 `1500s`/`1380s` 且 `record_once` 内存提至 `24g`（`v6.35`）；`record_script` 同步预热 `wrong_sha` lockfile（`-maxdepth 5`）、自动设置 `rustup default` 并预装 `rustfmt`/`clippy`（`v6.38`–`v6.42`）；Rule 6.3 零成本自动裁剪离线损坏的可选 sibling job（如 `go-gorm/gorm` 切除 `tidb` 后 5 数据库全绿）。

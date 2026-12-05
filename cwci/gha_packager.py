@@ -1027,7 +1027,7 @@ def select_auxiliary_workflows(
             continue
         if CLOUD_WORKFLOW_FILE_RE.search(wf_base) or CLOUD_JOB_NAME_RE.search(wf_f.stem):
             continue
-        if re.search(r"dependency[-_ ]?range|lowest[-_ ]?direct|minimum[-_ ]?direct|flatpak|appimage|zizmor|emscripten|pyodide", wf_base, re.I):
+        if re.search(r"dependency[-_ ]?range|lowest[-_ ]?direct|minimum[-_ ]?direct|flatpak|appimage|zizmor|emscripten|pyodide|vale|spell|typos|link[-_ ]?check", wf_base, re.I):
             continue
         wtxt = wf_f.read_text(encoding="utf-8", errors="replace")
         if check_workflow_offline_infeasible(wtxt):
@@ -3120,9 +3120,9 @@ def build_gha_image(
                 save(receipt, out)
                 return out
 
-    # Attach up to 3 offline-feasible auxiliary workflows (up to 4 jobs each, minus any pruned ones)
+    # Attach up to 2 offline-feasible auxiliary workflows (up to 2 jobs each, minus any pruned ones)
     pruned_aux = set(repair_doc.get("prune_aux_workflows") or ())
-    aux_wfs, aux_jobs = select_auxiliary_workflows(dest, primary_wfs, max_aux=3, max_jobs_per_aux=4)
+    aux_wfs, aux_jobs = select_auxiliary_workflows(dest, primary_wfs, max_aux=2, max_jobs_per_aux=2)
     aux_wfs = [w for w in aux_wfs if w not in pruned_aux]
     for awf in aux_wfs:
         if awf in aux_jobs:
