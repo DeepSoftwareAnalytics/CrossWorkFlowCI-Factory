@@ -1645,7 +1645,7 @@ def run_image_queue(follow):
             pending_rows = []
             for row in read(q)["build_ready"] if q.exists() else []:
                 block_reason = flaky_blocked.get(row["repository"].casefold(), "")
-                if block_reason and not block_reason.startswith("flaky_semantic"):
+                if block_reason and not block_reason.startswith(("flaky_semantic", "repeated_eval_failures")):
                     continue
                 key = pair_key(row)
                 dest = directory(row, "builds")
@@ -2014,7 +2014,8 @@ def run_eval_queue(cli, follow, workers=6):
                 last_cap = effective_workers
             ready_tasks = {}
             for row in rows:
-                if row["repository"].casefold() in flaky_blocked:
+                ev_block = flaky_blocked.get(row["repository"].casefold(), "")
+                if ev_block and not ev_block.startswith(("flaky_semantic", "repeated_eval_failures")):
                     continue
                 build = directory(row, "builds")
                 receipt = build / "workflow-build/status.json"

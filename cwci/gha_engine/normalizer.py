@@ -42,7 +42,7 @@ CLOUD_JOB_NAME_RE = re.compile(
 EXTERNAL_SECRET_RE = re.compile(r"secrets\.([A-Za-z0-9_]+)")
 
 HARD_INFEASIBLE_REPO_RE = re.compile(
-    r"(^isaac-sim/|/isaaclab$|^derv82/wifit|android-emulator)",
+    r"(^isaac-sim/|/isaaclab$|^derv82/wifit|^eka2l1/|android-emulator)",
     re.I,
 )
 HARD_INFEASIBLE_GPU_HW_RE = re.compile(
