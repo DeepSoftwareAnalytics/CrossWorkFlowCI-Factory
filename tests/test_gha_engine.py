@@ -1206,6 +1206,25 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             self.assertIn('HAS_FAST_INNODB="1"', txt)
             self.assertIn('zz-ci-fast.cnf:ro', txt)
 
+    def test_v621_php_extensions_and_auto_assign_workflow_filter(self) -> None:
+        from cwci.gha_engine.normalizer import CLOUD_WORKFLOW_FILE_RE
+
+        self.assertTrue(CLOUD_WORKFLOW_FILE_RE.search("auto-assign.yml"))
+        self.assertTrue(CLOUD_WORKFLOW_FILE_RE.search("pr-labeler.yaml"))
+        self.assertFalse(CLOUD_WORKFLOW_FILE_RE.search("tests-mysql.yml"))
+        with tempfile.TemporaryDirectory() as td:
+            ctx = Path(td)
+            eco = {"primary": "php", "tools": {"php": "8.3"}, "order": ["php"], "apt_packages": []}
+            logf = (ctx / "build.log").open("w")
+            try:
+                gha_packager.generate_gha_dockerfile(ctx, eco, lambda ref, log: ref, logf)
+            finally:
+                logf.close()
+            df = (ctx / "Dockerfile").read_text(encoding="utf-8")
+            self.assertIn("php-bcmath", df)
+            self.assertIn("php-mysql", df)
+            self.assertIn("apt-cache show", df)
+
 
 if __name__ == "__main__":
     unittest.main()

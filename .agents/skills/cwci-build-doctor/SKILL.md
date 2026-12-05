@@ -114,6 +114,21 @@ Whenever you see one of these signatures (or a close variant), fix it structural
    - **Cause**: `packager.py` `eval` loop skipped `not core.repo_in_shard(repo)` before checking if `workflow-build/status.json` (`state == "image_ready"`) was already built locally.
    - **Fix**: Check resident `status.json` (`state == "image_ready"`) before applying shard filter in `run_evaluation_queue` (`v6.20`).
 
+9. **Gradle offline `java.net.UnknownHostException: services.gradle.org` in Verifier (`openrocket/openrocket`)**:
+   - **Cause**: `gradle/actions/setup-gradle` tarball pre-cache timed out or was neutralized, leaving `/root/.gradle/wrapper/dists` empty when `oracle` ran offline.
+   - **Fix**: Pre-warm `./gradlew --version --no-daemon` and `./gradlew testClasses --no-daemon` directly inside `record_script` (`v6.21`) so wrapper dists and module caches are baked into `/root/.gradle`.
+
+10. **PHP `composer install` fails with `requires ext-bcmath * -> it is missing from your system` (`grokability/snipe-it`)**:
+    - **Cause**: `shivammathur/setup-php` is neutralized as pre-baked, so PHP extensions beyond the minimal 8 (`php-bcmath`, `php-mysql`, `php-pgsql`, `php-ldap`, `php-soap`, `php-gmp`, `php-redis`, `php-imagick`) were absent.
+    - **Fix**: Include standard PHP extensions via `apt-cache show`-guarded `extra_pkgs` in `generate_gha_dockerfile` whenever `"php" in tools` (`v6.21`).
+
+11. **Non-CI GitHub bot workflows (`auto-assign.yml`, `triage.yml`, `welcome.yml`) selected as auxiliary workflows**:
+    - **Fix**: Filter them out in `CLOUD_WORKFLOW_FILE_RE` (`cwci/gha_engine/normalizer.py`, `v6.21`).
+
+12. **Overnight queue starvation (`unbuilt build_ready < 10` per shard while `excluded_slow_ci > 100`)**:
+    - **Cause**: Overly tight `minimum_developer_effective_lines=40` / `maximum_ci_job_duration_sec=900` starved `build_ready` while rejecting 25–39 line multi-file regression bugs (like `rollup-config-reload`) and heavy multi-module CI suites (GitHub 2-core 900–1200s runs in ~5–9m on our 8-core runners).
+    - **Fix**: Keep `require_hard_topology_under_full_log=true` + `minimum_non_test_files=2` while setting `minimum_developer_effective_lines=25`, `minimum_non_test_lines=20`, `minimum_priority_score=12`, `minimum_ci_signal_score=2`, `maximum_ci_job_duration_sec=1200` (`v6.21`).
+
 ---
 
 ## 4. Safe Reset & Rebuild Procedure (After Deploying a Code Fix)

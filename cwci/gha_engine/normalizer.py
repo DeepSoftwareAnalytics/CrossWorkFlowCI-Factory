@@ -28,8 +28,9 @@ import yaml
 NON_LINUX_RE = re.compile(r"(macos|darwin|osx|xcode|windows|win32|win64|msvc|openbsd|freebsd)", re.I)
 NON_X64_RE = re.compile(r"(aarch64|arm64|ubuntu-[0-9.]+-arm|armv7|i686|riscv64|s390x|ppc64)", re.I)
 CLOUD_WORKFLOW_FILE_RE = re.compile(
-    r"(^(?:security|codeql|scorecard|trivy|snyk|osv|dependabot|release|deploy|publish|stale|labeler|cla)(?:[-_.]|\.ya?ml$)"
-    r"|[-_.](?:security|codeql|scorecard|trivy|snyk|osv|release|deploy|publish)\.ya?ml$)",
+    r"(^(?:security|codeql|scorecard|trivy|snyk|osv|dependabot|release|deploy|publish|stale|labeler|cla|"
+    r"auto[-_]?assign|greet|welcome|triage|lock[-_]?threads|sponsor|issue[-_]?triage|pr[-_]?label)(?:[-_.]|\.ya?ml$)"
+    r"|[-_.](?:security|codeql|scorecard|trivy|snyk|osv|release|deploy|publish|auto[-_]?assign|labeler|stale)\.ya?ml$)",
     re.I,
 )
 CLOUD_JOB_NAME_RE = re.compile(

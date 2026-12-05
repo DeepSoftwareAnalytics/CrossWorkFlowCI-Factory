@@ -588,7 +588,12 @@ def generate_gha_dockerfile(
         core_pkgs.update(("python3", "python3-venv", "python3-pip", "python3-dev"))
     if "php" in tools:
         core_pkgs.update(("php-cli", "php-xml", "php-mbstring", "php-curl", "php-sqlite3", "php-zip", "php-gd", "php-intl"))
-    extra_pkgs = sorted(set(eco.get("apt_packages") or ()) - core_pkgs)
+    php_extra_exts = (
+        {"php-bcmath", "php-mysql", "php-pgsql", "php-ldap", "php-soap", "php-gmp", "php-redis", "php-imagick"}
+        if "php" in tools
+        else set()
+    )
+    extra_pkgs = sorted((set(eco.get("apt_packages") or ()) | php_extra_exts) - core_pkgs)
     apt_direct = runtimes.APT_DIRECT
     extra_install_clause = ""
     if extra_pkgs:
@@ -1835,6 +1840,13 @@ fi
 if command -v python3 >/dev/null 2>&1 && find /_rec/repo -maxdepth 3 \\( -name pyproject.toml -o -name requirements.txt -o -name setup.py \\) 2>/dev/null | grep -q .; then
   mkdir -p /opt/wheels /opt/pip-cache
   timeout 180 python3 -m pip download -d /opt/wheels setuptools wheel hatchling flit-core poetry-core 2>/dev/null || true
+fi
+if find /_rec/repo -maxdepth 3 -name gradlew 2>/dev/null | grep -q .; then
+  for gfile in $(find /_rec/repo -maxdepth 3 -name gradlew 2>/dev/null); do
+    gdir=$(dirname "$gfile")
+    (cd "$gdir" && chmod +x ./gradlew && timeout 240 ./gradlew --version --no-daemon >/dev/null 2>&1 || true)
+    (cd "$gdir" && timeout 300 ./gradlew testClasses --no-daemon >/dev/null 2>&1 || true)
+  done
 fi
 if grep -rqE '\\bapt(-get)?\\s+install\\b' /_cwci_stage/norm_wf /_rec/repo/.github 2>/dev/null; then
   apt-get -o Acquire::Retries=3 update -qq >/dev/null 2>&1 || true
