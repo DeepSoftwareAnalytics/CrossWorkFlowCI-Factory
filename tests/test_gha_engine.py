@@ -1301,6 +1301,32 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             self.assertTrue(ok, msg)
             self.assertIn("line2_fixed", (gdir / "a.sql").read_text(encoding="utf-8"))
 
+    def test_v626_composite_action_rewritten_steps_always_carry_shell_bash(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            (repo / ".github" / "workflows").mkdir(parents=True)
+            (repo / ".github" / "actions" / "install-app").mkdir(parents=True)
+            (repo / ".github" / "workflows" / "ci.yml").write_text(
+                "name: CI\non: [push]\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - uses: ./.github/actions/install-app\n",
+                encoding="utf-8",
+            )
+            (repo / ".github" / "actions" / "install-app" / "action.yml").write_text(
+                "name: Install\nruns:\n  using: composite\n  steps:\n"
+                "    - uses: actions/setup-node@v4\n"
+                "    - uses: pnpm/action-setup@v4\n"
+                "    - run: pnpm test\n      shell: bash\n",
+                encoding="utf-8",
+            )
+            out = Path(td) / "out"
+            normalize_repo_workflows(
+                repo, out, runner_label="ci-runner", use_prebaked_toolchains=True, normalize_local_actions_in_place=True
+            )
+            act_doc = yaml.safe_load((repo / ".github" / "actions" / "install-app" / "action.yml").read_text(encoding="utf-8"))
+            for st in act_doc["runs"]["steps"]:
+                if "run" in st:
+                    self.assertEqual(st.get("shell"), "bash", f"Missing shell on composite step: {st}")
+
 
 if __name__ == "__main__":
     unittest.main()

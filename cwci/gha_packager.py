@@ -373,6 +373,8 @@ def detect_repo_ecosystems(
         apt_pkgs.add("clang")
     if has_cpp:
         apt_pkgs.update(("cmake", "ninja-build"))
+    if re.search(r"\bg\+\+-14\b|\bgcc-14\b", wf_blob):
+        apt_pkgs.update(("g++-14", "gcc-14"))
     if "redis-cli" in wf_blob or "setup-redis" in wf_blob:
         apt_pkgs.add("redis-tools")
     if "setup-mold" in wf_blob or re.search(r"\bmold\b", wf_blob):
@@ -1967,7 +1969,7 @@ for pcache in /opt/pip-cache /root/.cache/pip; do
     find "$pcache" -type f \\( -name '*.whl' -o -name '*.tar.gz' \\) -exec cp -n {{}} /opt/wheels/ \\; 2>/dev/null || true
   fi
 done
-for bindir in /opt/cwci-toolcache/*/*/*/bin /opt/cwci-toolcache/*/*/bin /root/.foundry/bin /root/.mise/shims /root/setup-pnpm/node_modules/.bin /root/.local/share/pnpm /root/.bun/bin /root/.local/bin /root/.cargo/bin /go/bin /opt/eco-cache/pnpm; do
+for bindir in /opt/cwci-toolcache/*/*/*/bin /opt/cwci-toolcache/*/*/bin /opt/cwci-toolcache/*/*/* /root/.foundry/bin /root/.mise/shims /root/setup-pnpm/node_modules/.bin /root/.local/share/pnpm /root/.bun/bin /root/.local/bin /root/.cargo/bin /go/bin /opt/eco-cache/pnpm; do
   if [ -d "$bindir" ]; then
     for exe in "$bindir"/*; do
       [ -f "$exe" ] && [ -x "$exe" ] || continue
@@ -2150,7 +2152,14 @@ echo "[cwci-record-once] Zero-leak assertions PASSED (orphan baseline commit=1, 
             if SAFE_ENV_KEY_RE.match(ek) and ek not in FORBIDDEN_ENV_KEYS and "\n" not in str(ev):
                 commit_cmd.extend(["--change", f"ENV {ek}={ev}"])
         commit_cmd.extend([cname, final_tag])
-        res = subprocess.run(commit_cmd, capture_output=True, text=True, check=True, timeout=900)
+        res = subprocess.run(commit_cmd, capture_output=True, text=True, timeout=900)
+        if res.returncode != 0:
+            log.write(f"[cwci-record-once] docker commit attempt 1 failed (rc={res.returncode}): {(res.stderr or '')[:400]}\n")
+            time.sleep(3)
+            res = subprocess.run(commit_cmd, capture_output=True, text=True, timeout=900)
+            if res.returncode != 0:
+                log.write(f"[cwci-record-once] docker commit attempt 2 failed (rc={res.returncode}): {(res.stderr or '')[:400]}\n")
+                raise subprocess.CalledProcessError(res.returncode, commit_cmd, output=res.stdout, stderr=res.stderr)
         image_id = res.stdout.strip()
         log.write(f"[cwci-record-once] Committed frozen air-gapped runner_image {final_tag} ({image_id})\n")
         return image_id

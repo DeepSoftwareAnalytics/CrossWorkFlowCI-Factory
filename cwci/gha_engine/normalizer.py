@@ -962,6 +962,9 @@ def normalize_repo_workflows(
                     rule_notes=anotes,
                     online_record_mode=online_record_mode,
                 )
+                for _st in runs["steps"]:
+                    if isinstance(_st, dict) and "run" in _st and not _st.get("shell"):
+                        _st["shell"] = "bash"
                 act_file.write_text(_yaml_dump(adoc), encoding="utf-8")
                 report.setdefault("local_composite_actions", []).append({
                     "file": str(act_file.relative_to(repo_dir)),

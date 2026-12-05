@@ -169,6 +169,13 @@ Whenever you see one of these signatures (or a close variant), fix it structural
 23. **CRLF patch mismatch causes `oracle` / `developer` `git apply failed` on Windows-authored files (`owasp/securityshepherd` `coreSchema.sql`)**:
     - **Fix**: Use `git -c core.autocrlf=false apply --whitespace=nowarn` with `--ignore-space-change --ignore-whitespace` fallback in `verifier.py:_apply_patch` (`v6.25`).
 
+24. **Composite actions (`.github/actions/*/action.yml`) fail Verifier with `Required property is missing: shell` (`verdaccio`, `polars`, `fastgpt`, `prisma`, `vitest`)**:
+    - **Cause**: `normalizer.py` rewrote `uses: actions/setup-node` / `pnpm/action-setup` inside composite actions into `run: echo ...` without explicit `shell: bash` (mandatory in GitHub Actions composite actions!).
+    - **Fix**: Enforce `st["shell"] = "bash"` on every `run:` step inside normalized `.github/actions/**/action.y*ml` files (`v6.26`).
+
+25. **Toolcache flat binaries (`helm`, `kubectl`, `buf`) & C++ `g++-14` missing + `docker commit` transient failures (`kwatch`, `vvenc`, `goa`)**:
+    - **Fix**: Include `/opt/cwci-toolcache/*/*/*` in PATH symlinking, auto-install `g++-14`/`gcc-14` when referenced in workflow YAML, and log stderr + retry `docker commit` once (`v6.26`).
+
 ---
 
 ## 4. Safe Reset & Rebuild Procedure (After Deploying a Code Fix)
