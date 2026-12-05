@@ -979,6 +979,29 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             self.assertFalse(ok2)
             self.assertIn("gutted test assertions", msg2)
 
+    def test_v66_empty_closure_fallback_filters_non_linux_docker_and_heavy_jobs(self) -> None:
+        from cwci.gha_packager import select_target_workflows_and_jobs
+
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td)
+            wf_dir = dest / "wrong" / ".github" / "workflows"
+            wf_dir.mkdir(parents=True, exist_ok=True)
+            (wf_dir / "ci.yml").write_text(
+                "on: [push]\njobs:\n"
+                "  windows:\n    runs-on: windows-latest\n    steps:\n      - run: echo win\n"
+                "  macos:\n    runs-on: macos-14\n    steps:\n      - run: echo mac\n"
+                "  test-docker:\n    runs-on: ubuntu-latest\n    steps:\n      - run: docker build .\n"
+                "  release-build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cargo build --release\n"
+                "  unit:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cargo test --lib\n"
+                "  lint:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo lint\n",
+                encoding="utf-8",
+            )
+            row = {"repository": "org/demo", "workflows": {".github/workflows/ci.yml": "x"}}
+            cands = [{"workflows": [{"workflow": ".github/workflows/ci.yml", "fault_jobs": [{"name": "Unmatched Dynamic Name", "conclusion": "failure"}]}]}]
+            wfs, jobs_map, _ = select_target_workflows_and_jobs(dest, row, cands, {})
+            self.assertEqual(wfs, ["ci.yml"])
+            self.assertEqual(jobs_map["ci.yml"], ["lint", "unit"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -853,6 +853,43 @@ def select_target_workflows_and_jobs(
             if closure:
                 prev = set(jobs_map.get(wf_base, []))
                 jobs_map[wf_base] = sorted(prev | closure)
+            elif all_jobs:
+                # Fallback when historical job display name failed to match any jid:
+                # NEVER leave jobs_map unset (which leaks windows/macos/docker/e2e/release jobs).
+                # Keep offline-feasible Linux jobs (excluding browser E2E/benchmarks/release builds) with satisfied `needs:` closure.
+                fb_eligible = {
+                    jid for jid, jdef in all_jobs.items()
+                    if _is_job_offline_sibling_candidate(jid, jdef)
+                    and not re.search(
+                        r"\b(?:playwright|cypress|e2e|benchmark|--release)\b",
+                        yaml.safe_dump({jid: jdef}, sort_keys=False),
+                        re.I,
+                    )
+                }
+                fb_selected: set[str] = set()
+                for jid in sorted(fb_eligible):
+                    cl = {jid}
+                    st = [jid]
+                    ok = True
+                    while st:
+                        cur = st.pop()
+                        jdef = all_jobs.get(cur)
+                        needs = jdef.get("needs") if isinstance(jdef, dict) else None
+                        deps = [needs] if isinstance(needs, str) else (list(needs) if isinstance(needs, list) else [])
+                        for d in deps:
+                            if d not in fb_eligible:
+                                ok = False
+                                break
+                            if d not in cl:
+                                cl.add(d)
+                                st.append(d)
+                        if not ok:
+                            break
+                    if ok and len(fb_selected | cl) <= max_jobs_per_workflow:
+                        fb_selected |= cl
+                if fb_selected:
+                    prev = set(jobs_map.get(wf_base, []))
+                    jobs_map[wf_base] = sorted(prev | fb_selected)
 
     # Fallback: if row["workflows"] keys exist and wf_names is still empty
     if not wf_names:
@@ -1586,6 +1623,7 @@ mkdir -p /_rec/wrong_warm && tar -xf /_cwci_stage/fault.tar -C /_rec/wrong_warm
 
 cp -a /_cwci_rt/bin/runner_server /_rec/rs
 ln -sfn /_cwci_rt/bin/node20 /_rec/xdg/runner.server/node20
+ln -sfn /_cwci_rt/bin/node20 /_rec/xdg/runner.server/node24
 
 LAS_ARGS=()
 if [ -f /_cwci_stage/local_action_server.py ] && [ -d /_cwci_rt/mirrors/tarballs ] && command -v python3 >/dev/null 2>&1; then

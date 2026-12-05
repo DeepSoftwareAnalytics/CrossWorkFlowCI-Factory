@@ -281,21 +281,22 @@ def _inspect_image_env(image: str) -> dict[str, str]:
 
 
 def _stage_node20_on_shared_work(epaths: EnginePaths) -> Path:
-    """Ensure Runner.Server's node20 runtime lives on shared_work_root so DooD child mounts succeed."""
+    """Ensure Runner.Server's node20 (and node24 alias) runtimes live on shared_work_root so DooD child mounts succeed."""
     xdg_data = epaths.shared_work_root / "xdg_data"
-    rs_node20 = xdg_data / "runner.server" / "node20"
-    if not (rs_node20 / "bin" / "node").exists() and (epaths.node20_dir / "bin" / "node").exists():
-        rs_node20.parent.mkdir(parents=True, exist_ok=True)
-        tmp_dst = xdg_data / "runner.server" / f".node20_tmp_{os.getpid()}_{uuid.uuid4().hex[:6]}"
-        try:
-            shutil.copytree(epaths.node20_dir, tmp_dst, dirs_exist_ok=True)
+    for ver in ("node20", "node24"):
+        rs_node = xdg_data / "runner.server" / ver
+        if not (rs_node / "bin" / "node").exists() and (epaths.node20_dir / "bin" / "node").exists():
+            rs_node.parent.mkdir(parents=True, exist_ok=True)
+            tmp_dst = xdg_data / "runner.server" / f".{ver}_tmp_{os.getpid()}_{uuid.uuid4().hex[:6]}"
             try:
-                tmp_dst.rename(rs_node20)
-            except OSError:
-                # Another concurrent worker already staged rs_node20
+                shutil.copytree(epaths.node20_dir, tmp_dst, dirs_exist_ok=True)
+                try:
+                    tmp_dst.rename(rs_node)
+                except OSError:
+                    # Another concurrent worker already staged rs_node
+                    shutil.rmtree(tmp_dst, ignore_errors=True)
+            except Exception:
                 shutil.rmtree(tmp_dst, ignore_errors=True)
-        except Exception:
-            shutil.rmtree(tmp_dst, ignore_errors=True)
     return xdg_data
 
 

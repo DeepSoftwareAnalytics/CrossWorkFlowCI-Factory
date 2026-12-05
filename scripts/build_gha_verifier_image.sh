@@ -58,6 +58,7 @@ COPY docker_cli /usr/bin/docker
 RUN chmod +x /usr/bin/docker
 COPY opt_gha /opt/cwci_gha
 COPY node20 /root/.local/share/runner.server/node20
+RUN ln -sfn node20 /root/.local/share/runner.server/node24
 COPY pkg/gha_engine /opt/cwci_pkg/cwci/gha_engine
 RUN touch /opt/cwci_pkg/cwci/__init__.py && mkdir -p /tmp/cwci_gha_work /opt/cwci_gha/bin/airgap_docker_shim
 WORKDIR /opt/cwci_pkg

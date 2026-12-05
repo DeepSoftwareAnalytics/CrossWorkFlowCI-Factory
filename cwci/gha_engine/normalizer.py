@@ -25,7 +25,7 @@ from typing import Any
 
 import yaml
 
-NON_LINUX_RE = re.compile(r"(macos|darwin|osx|windows|win32|win64|msvc|openbsd|freebsd)", re.I)
+NON_LINUX_RE = re.compile(r"(macos|darwin|osx|xcode|windows|win32|win64|msvc|openbsd|freebsd)", re.I)
 NON_X64_RE = re.compile(r"(aarch64|arm64|ubuntu-[0-9.]+-arm|armv7|i686|riscv64|s390x|ppc64)", re.I)
 CLOUD_WORKFLOW_FILE_RE = re.compile(
     r"(^(?:security|codeql|scorecard|trivy|snyk|osv|dependabot|release|deploy|publish|stale|labeler|cla)(?:[-_.]|\.ya?ml$)"
@@ -454,6 +454,7 @@ def _normalize_steps(
                         r"|sudo\s+dpkg\s+--add-architecture\b|dpkg\s+--add-architecture\b"
                         r"|curl\s+[^\n|]*\|\s*(?:sudo\s+)?(?:ba)?sh\b"
                         r"|npm\s+install\s+-g\s+npm@"
+                        r"|go\s+install\s+\S+@\S+"
                         r"|corepack\s+enable\b"
                         r"|(?:osv-scanner|govulncheck|cargo\s+audit|cargo\s+deny\s+check\s+advisories)\b)",
                         s,
