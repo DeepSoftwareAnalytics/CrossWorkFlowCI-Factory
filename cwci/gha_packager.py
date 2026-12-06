@@ -3422,7 +3422,7 @@ def build_gha_image(
         save(receipt, out)
         return out
 
-    max_ci_dur = float(os.environ.get("CWCI_MAX_CI_JOB_DURATION_SEC", "1800") or 0)
+    max_ci_dur = float(os.environ.get("CWCI_MAX_CI_JOB_DURATION_SEC", "3600") or 0)
     if max_ci_dur > 0:
         cand_dur = max((core.max_target_ci_job_duration_sec(c) for c in (candidates or ())), default=0.0)
         if cand_dur > max_ci_dur:
@@ -3549,7 +3549,8 @@ def build_gha_image(
                 r"|\b(?:gradle|gradlew)\b(?![^\n]*(?:-x\s+test|--exclude-task\s+test))[^\n]*\b(?:build|test|verify|check)\b"
                 r"|\bdotnet\s+test\b"
                 r"|\b(?:make|just|task)\s+[^\n]*test"
-                r"|scripts/test\b)",
+                r"|\bpython[0-9.]*\s+-m\s+test\b"
+                r"|scripts/[A-Za-z0-9_.-]*test[A-Za-z0-9_.-]*)",
                 combined_jblob,
                 re.I | re.M,
             ))
