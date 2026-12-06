@@ -1653,8 +1653,8 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         self.assertFalse(gha_packager._is_job_offline_sibling_candidate("build-documentation", {"runs-on": "ubuntu-latest", "steps": [{"run": "mkdocs build"}]}))
         self.assertFalse(gha_packager._is_job_offline_sibling_candidate("build-nightly", {"runs-on": "ubuntu-latest", "steps": [{"run": "cargo test"}]}))
         rec_src = inspect.getsource(gha_packager.record_once_freeze_image)
-        self.assertIn("needed_by_passing", rec_src)
-        self.assertIn("req_succeeded_jids", rec_src)
+        self.assertNotIn("needed_by_passing", rec_src)
+        self.assertIn("if not req_failed_jids and req_succeeded_jids and bad_opt_jids:", rec_src)
         self.assertIn("ln -s /usr/local/rustup /root/.rustup", rec_src)
 
     def test_v646_ci_bench_test_v2_alignment(self) -> None:

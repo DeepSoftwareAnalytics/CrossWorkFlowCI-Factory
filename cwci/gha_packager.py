@@ -2153,28 +2153,11 @@ echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitiz
                                         req_succeeded_jids.append(jid)
                                 elif jid in opt_jids and (j_fail or not j_ok):
                                     bad_opt_jids.append(jid)
+                            # Align strictly with ci-bench-test v2: NEVER drop required historical failing Linux jobs (`req_jids`).
+                            # Only optional non-failing sibling jobs (`bad_opt_jids`) may be pruned when ALL `req_jids` succeeded.
                             if not req_failed_jids and req_succeeded_jids and bad_opt_jids:
                                 dropped_siblings[pwf] = sorted(bad_opt_jids)
                                 wf_failed = False
-                            elif req_succeeded_jids and (req_failed_jids or bad_opt_jids):
-                                needed_by_passing: set[str] = set()
-                                stack_n = list(req_succeeded_jids)
-                                while stack_n:
-                                    cur_n = stack_n.pop()
-                                    cdef = all_wf_jobs.get(cur_n)
-                                    if not isinstance(cdef, dict):
-                                        continue
-                                    cneeds = cdef.get("needs")
-                                    cdeps = [cneeds] if isinstance(cneeds, str) else (list(cneeds) if isinstance(cneeds, list) else [])
-                                    for cd in cdeps:
-                                        if cd not in needed_by_passing:
-                                            needed_by_passing.add(cd)
-                                            stack_n.append(cd)
-                                droppable = sorted((set(bad_opt_jids) | set(req_failed_jids)) - needed_by_passing)
-                                remaining = all_kept_jids - set(droppable)
-                                if droppable and remaining and not (set(req_failed_jids) & needed_by_passing):
-                                    dropped_siblings[pwf] = droppable
-                                    wf_failed = False
                         if wf_failed:
                             prim_failed = True
             if dropped_siblings and out_meta is not None:

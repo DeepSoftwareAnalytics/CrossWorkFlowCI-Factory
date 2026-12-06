@@ -8,10 +8,10 @@
 
 每次巡检或修改代码时，必须确认以下 **5 条核心基准** 未被破坏或回退：
 
-- [ ] **1. 只保留错误的 Jobs（不硬塞兄弟 Workflow / 无关兄弟 Job）**
+- [ ] **1. 只保留错误的 Jobs（不硬塞兄弟 Workflow / 无关兄弟 Job，且严禁裁剪任何核心错误 Job）**
   - 默认 `CWCI_GHA_INCLUDE_SIBLINGS=0`、`CWCI_GHA_MAX_AUX_WORKFLOWS=0`（见 `cwci/gha_packager.py`）；
-  - **不是只留 1 个 Job**：如果原故障在 1 个或多个 workflow 里实际挂了**多个** Linux Job（例如多数据库矩阵同时挂了 `postgres` + `mariadb`），**全部错误 Jobs 及其 `needs:` 前置依赖链必须完整保留**；
-  - 若 `record_once` 在线录制时核心错误 Job 已通过，但同 workflow 内非依赖的附加/次要 Job 失败，**自动裁掉失败的附加 Job、继续构建剩下的通过部分**，绝不一票否决整道题。
+  - **不是只留 1 个 Job**：如果原故障在 1 个或多个 workflow 里实际挂了**多个** Linux Job（例如 `gorm` 多数据库矩阵同时挂了 `postgres` + `mariadb`，或 `webcodex` 同时挂了 `contract` + `test-linux-rust`），**全部错误 Jobs 及其 `needs:` 前置依赖链必须 100% 完整保留**；
+  - **严格对齐 `ci-bench-test` v2（`v6.48`）**：只允许静态规则 R2（非 Linux）/ R3（云端与外部私有密钥）以及非核心 `optional_siblings` 被裁剪；**凡属于 `fail_sha` 真实报错的核心历史失败 Linux Jobs（`req_jids`），`record_once` 严禁裁剪任何 1 个**（任一失败必须触发自动补依赖修复，修不通则 `filtered_out`，绝不削足适履把重测试 Job 裁掉放水）。
 - [ ] **2. 准入关卡对齐 `ci-bench-test` v2（2-Control：`nop == 0.0` + `oracle == 1.0`）**
   - 默认 `CWCI_GHA_ENABLE_DEVELOPER_CONTROL=0`，不跑强制剥离测试文件的第 3 关 `developer-task`；
   - 允许原 PR 合法同步更新测试调用（如 `go-gorm/gorm`、`mypy`、`promptfoo` 等多库/跨层真题），只要 `nop=0.0`（真实复现业务故障，非断网缺包）且 `oracle=1.0`（完整补丁 + 防作弊探针通过）即准入。

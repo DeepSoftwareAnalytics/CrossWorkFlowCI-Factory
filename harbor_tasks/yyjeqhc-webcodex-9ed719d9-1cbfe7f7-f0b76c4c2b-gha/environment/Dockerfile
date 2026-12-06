@@ -1,4 +1,0 @@
-FROM hardci-gha:2ac560a66b95dcedbfe7
-WORKDIR /app
-COPY ci_context /ci_context
-RUN chmod -R a-w /ci_context
