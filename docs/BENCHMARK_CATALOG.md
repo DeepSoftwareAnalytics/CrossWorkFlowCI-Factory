@@ -5,7 +5,7 @@
 
 ---
 
-## 高难纯 Linux CI/CD 题目清单（13 题 / 12 仓库 · 多容器 / 级联多提交 / 多 Workflow 回归）
+## 高难纯 Linux CI/CD 题目清单（14 题 / 13 仓库 · 多容器 / 级联多提交 / 多 Workflow 回归）
 
 | # | Task Slug | 仓库 & 架构拓扑 | 失败 → 修复范围 | GitHub Actions 失败 Run & Compare | QA (`nop`/`oracle`/`developer`) |
 |---|---|---|---|---|---|
@@ -19,6 +19,7 @@
 | 8 | `openfrontio-openfrontio-2135e26a-4f9d37ff-5b6661f2b9-gha` | `openfrontio/OpenFrontIO`<br>Runner.Client (Separate-Verifier) | **7 files / 97L** | [Fail Run](https://github.com/openfrontio/OpenFrontIO/actions/runs/35416209591) · [Compare](https://github.com/openfrontio/OpenFrontIO/compare/2135e26ae6fc...4f9d37ffecbd) | `0.0` / `1.0` / `1.0` |
 | 9 | `opentofu-opentofu-088ccd28-8e309ee7-0568d12013-gha` | `opentofu/opentofu`<br>Runner.Client (Separate-Verifier) | **6 commits / 7 files / 197L** | [Fail Run](https://github.com/opentofu/opentofu/actions/runs/35895999134) · [Compare](https://github.com/opentofu/opentofu/compare/088ccd28d5eb...8e309ee757e6) | `0.0` / `1.0` / `1.0` |
 | 10 | `opentofu-opentofu-d54ac27b-b1ee70bf-62bdbbfb04-gha` | `opentofu/opentofu`<br>Runner.Client (Separate-Verifier) | **4 files / 115L** | [Fail Run](https://github.com/opentofu/opentofu/actions/runs/40941253743) · [Compare](https://github.com/opentofu/opentofu/compare/d54ac27b2f72...b1ee70bfff18) | `0.0` / `1.0` / `1.0` |
-| 11 | `tencentcloud-cubesandbox-fa21ae21-ff813eef-10ea937fa1-gha` | `TencentCloud/CubeSandbox`<br>Runner.Client (Separate-Verifier) + **4 Workflows / 4 Jobs** | **13 files / 103L** | [Fail Run](https://github.com/TencentCloud/CubeSandbox/actions/runs/43697272425) · [Compare](https://github.com/TencentCloud/CubeSandbox/compare/fa21ae21262f...ff813eef8a4f) | `0.0` / `1.0` / `1.0` |
-| 12 | `uiua-lang-uiua-2cc8f585-fa6a2565-e51c1919f8-gha` | `uiua-lang/uiua`<br>Runner.Client (Separate-Verifier) | **5 files / 119L** | [Fail Run](https://github.com/uiua-lang/uiua/actions/runs/45730757171) · [Compare](https://github.com/uiua-lang/uiua/compare/2cc8f585e1c0...fa6a256509ec) | `0.0` / `1.0` / `1.0` |
-| 13 | `verdaccio-verdaccio-785e58fb-0a7e99ce-549a4f625c-gha` | `verdaccio/verdaccio`<br>Runner.Client (Separate-Verifier) + 3 Jobs | **17 files / 405L**（`streak=3`） | [Fail Run](https://github.com/verdaccio/verdaccio/actions/runs/46825566958) · [Compare](https://github.com/verdaccio/verdaccio/compare/785e58fb12fc...0a7e99ce63f0) | `0.0` / `1.0` / `1.0` |
+| 11 | `prefecthq-fastmcp-88699377-e59eff38-c088277db6-gha` | `PrefectHQ/fastmcp`<br>Runner.Client (Separate-Verifier) + 3 Jobs | **7 files / 345L** | [Fail Run](https://github.com/PrefectHQ/fastmcp/actions/runs/37411436217) · [Compare](https://github.com/PrefectHQ/fastmcp/compare/88699377c440...e59eff383987) | `0.0` / `1.0` / `1.0` |
+| 12 | `tencentcloud-cubesandbox-fa21ae21-ff813eef-10ea937fa1-gha` | `TencentCloud/CubeSandbox`<br>Runner.Client (Separate-Verifier) + **4 Workflows / 4 Jobs** | **13 files / 103L** | [Fail Run](https://github.com/TencentCloud/CubeSandbox/actions/runs/43697272425) · [Compare](https://github.com/TencentCloud/CubeSandbox/compare/fa21ae21262f...ff813eef8a4f) | `0.0` / `1.0` / `1.0` |
+| 13 | `uiua-lang-uiua-2cc8f585-fa6a2565-e51c1919f8-gha` | `uiua-lang/uiua`<br>Runner.Client (Separate-Verifier) | **5 files / 119L** | [Fail Run](https://github.com/uiua-lang/uiua/actions/runs/45730757171) · [Compare](https://github.com/uiua-lang/uiua/compare/2cc8f585e1c0...fa6a256509ec) | `0.0` / `1.0` / `1.0` |
+| 14 | `verdaccio-verdaccio-785e58fb-0a7e99ce-549a4f625c-gha` | `verdaccio/verdaccio`<br>Runner.Client (Separate-Verifier) + 3 Jobs | **17 files / 405L**（`streak=3`） | [Fail Run](https://github.com/verdaccio/verdaccio/actions/runs/46825566958) · [Compare](https://github.com/verdaccio/verdaccio/compare/785e58fb12fc...0a7e99ce63f0) | `0.0` / `1.0` / `1.0` |

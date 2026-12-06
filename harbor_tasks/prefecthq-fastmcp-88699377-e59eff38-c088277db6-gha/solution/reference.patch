@@ -1,0 +1,1018 @@
+diff --git a/fastmcp_slim/fastmcp/client/group.py b/fastmcp_slim/fastmcp/client/group.py
+index fefe399..22e6285 100644
+--- a/fastmcp_slim/fastmcp/client/group.py
++++ b/fastmcp_slim/fastmcp/client/group.py
+@@ -108,33 +108,24 @@ class ClientGroup:
+         await stack.__aenter__()
+ 
+         # Connect concurrently: entry latency stays one handshake deep instead
+-        # of growing linearly with the number of servers. Register each exit as
+-        # soon as its entry succeeds so cancellation can unwind partial success.
++        # of growing linearly with the number of servers. With
++        # return_exceptions=True every connection attempt runs to completion,
++        # so on partial failure the successes are known and can be unwound.
+         clients = list(self._clients.values())
+-
+-        async def enter_and_register(client: Client[Any]) -> None:
+-            await client.__aenter__()
+-            stack.push_async_exit(client)
+-
+-        tasks = [asyncio.create_task(enter_and_register(client)) for client in clients]
+-        try:
+-            results = await asyncio.gather(*tasks, return_exceptions=True)
+-        except BaseException:
+-            for task in tasks:
+-                task.cancel()
+-            with anyio.CancelScope(shield=True):
+-                await asyncio.gather(*tasks, return_exceptions=True)
+-                with contextlib.suppress(BaseException):
+-                    await stack.aclose()
+-            raise
+-
++        results = await gather(
++            (client.__aenter__() for client in clients), return_exceptions=True
++        )
+         errors = [result for result in results if isinstance(result, BaseException)]
+         if errors:
+-            with anyio.CancelScope(shield=True):
+-                with contextlib.suppress(BaseException):
+-                    await stack.aclose()
++            for client, result in zip(clients, results, strict=True):
++                if not isinstance(result, BaseException):
++                    with contextlib.suppress(Exception):
++                        await client.__aexit__(None, None, None)
++            await stack.aclose()
+             raise errors[0]
+ 
++        for client in clients:
++            stack.push_async_exit(client)
+         return stack
+ 
+     async def __aexit__(
+diff --git a/fastmcp_slim/fastmcp/server/mixins/lifespan.py b/fastmcp_slim/fastmcp/server/mixins/lifespan.py
+index 700d348..e10eff4 100644
+--- a/fastmcp_slim/fastmcp/server/mixins/lifespan.py
++++ b/fastmcp_slim/fastmcp/server/mixins/lifespan.py
+@@ -2,10 +2,11 @@
+ 
+ from __future__ import annotations
+ 
++import asyncio
+ import weakref
+ from collections.abc import AsyncIterator
+ from contextlib import AsyncExitStack, asynccontextmanager, nullcontext, suppress
+-from contextvars import ContextVar
++from contextvars import ContextVar, copy_context
+ from typing import TYPE_CHECKING
+ 
+ import anyio
+@@ -179,77 +180,150 @@ class LifespanMixin:
+     @asynccontextmanager
+     async def _lifespan_manager(self: FastMCP) -> AsyncIterator[None]:
+         async with self._lifespan_lock:
+-            if self._lifespan_result_set:
+-                self._lifespan_ref_count += 1
+-                should_enter_lifespan = False
+-            else:
+-                self._lifespan_ref_count = 1
+-                try:
+-                    await self._start_lifespan()
+-                except BaseException:
+-                    self._lifespan_ref_count = 0
+-                    self._lifespan_result = None
+-                    self._lifespan_result_set = False
+-                    self._lifespan_stack = None
+-                    raise
+-                should_enter_lifespan = True
+-
++            # A cancelled final entrant can stop waiting while its owner keeps
++            # cleaning up. Never admit requests into that closing generation.
++            if self._lifespan_stop is not None and self._lifespan_stop.is_set():
++                if self._lifespan_task is not None:
++                    await self._await_lifespan_task(self._lifespan_task)
++            if self._lifespan_task is not None and self._lifespan_task.done():
++                self._lifespan_task.result()
++            if not self._lifespan_result_set:
++                await self._start_lifespan()
++            owner = self._lifespan_task
++            assert owner is not None
++            entrant = asyncio.current_task()
++            assert entrant is not None
++            self._lifespan_entrants[entrant] = (
++                self._lifespan_entrants.get(entrant, 0) + 1
++            )
++            self._lifespan_ref_count += 1
++
++        # Lifespan setup runs in its owner task. Re-establish its ContextVars
++        # for each entrant without transferring any context-manager ownership.
++        tokens = [
++            (var, var.set(value))
++            for var, value in (self._lifespan_context_snapshot or {}).items()
++        ]
+         try:
+-            if not should_enter_lifespan:
+-                # A server can also start standalone after a mounted entry
+-                # owns its resource lifespan. Track that independent runtime
+-                # even though its setup is reused.
+-                runtime = (
+-                    nullcontext()
+-                    if _lifespan_root_active.get()
+-                    else self._extension_runtime(frozenset(self._extensions), root=self)
+-                )
+-                with runtime:
+-                    yield
+-            else:
++            runtime = (
++                nullcontext()
++                if _lifespan_root_active.get()
++                else self._extension_runtime(frozenset(self._extensions), root=self)
++            )
++            with runtime:
+                 yield
+         finally:
+-            # Release the reference and, for the final entrant, close the
+-            # shared stack as one cancellation-safe operation.
++            for var, token in reversed(tokens):
++                var.reset(token)
+             with anyio.CancelScope(shield=True):
+                 async with self._lifespan_lock:
+                     self._lifespan_ref_count -= 1
++                    self._lifespan_entrants[entrant] -= 1
++                    if self._lifespan_entrants[entrant] == 0:
++                        del self._lifespan_entrants[entrant]
+                     if self._lifespan_ref_count == 0:
+-                        stack = self._lifespan_stack
+-                        self._lifespan_stack = None
+-                        self._lifespan_result_set = False
+-                        self._lifespan_result = None
+-                        self._shared_context_snapshot = None
+-                        self._started.clear()
+-                        if stack is not None:
+-                            await stack.aclose()
++                        if self._lifespan_stop is not None:
++                            self._lifespan_stop.set()
++                        try:
++                            await self._await_lifespan_task(owner)
++                        finally:
++                            if owner.done():
++                                self._clear_lifespan_generation()
++                    elif owner.done():
++                        owner.result()
++
++    def _clear_lifespan_generation(self: FastMCP) -> None:
++        self._lifespan_task = None
++        self._lifespan_stop = None
++        self._lifespan_result = None
++        self._lifespan_result_set = False
+ 
+     async def _start_lifespan(self: FastMCP) -> None:
+-        """Enter one complete lifespan generation while the manager lock is held."""
+-        stack = AsyncExitStack()
+-        await stack.__aenter__()
++        """Start a generation whose setup and teardown share one owner task."""
++        ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
++        stop = asyncio.Event()
++        task = asyncio.create_task(self._run_lifespan(ready, stop))
++        task.add_done_callback(self._lifespan_task_done)
++        self._lifespan_task = task
++        self._lifespan_stop = stop
+         try:
+-            user_lifespan_result = await stack.enter_async_context(self._lifespan(self))
+-            await stack.enter_async_context(self._shared_context_lifespan())
+-            await stack.enter_async_context(self._extensions_lifespan())
+-
+-            # Start lifespans for all providers. An earlier provider's lifespan
+-            # can add bundled providers to a later one, so reconcile against
+-            # each provider immediately before it starts.
+-            for provider in self.providers:
+-                self._register_provider_extensions(provider)
+-                await stack.enter_async_context(provider.lifespan())
+-
+-            await self._validate_task_extension_registered()
+-
+-            self._lifespan_result = user_lifespan_result
+-            self._lifespan_stack = stack
+-            self._lifespan_result_set = True
+-            self._started.set()
+-        except BaseException:
+-            self._started.clear()
+-            self._shared_context_snapshot = None
+-            with anyio.CancelScope(shield=True):
+-                with suppress(BaseException):
+-                    await stack.aclose()
++            await asyncio.shield(ready)
++            if stop.is_set() or task.done():
++                await self._await_lifespan_task(task)
++        except BaseException as exc:
++            stop.set()
++            if not ready.done():
++                ready.cancel()
++                task.cancel()
++            # Native cancellation must retain the caller's deadline. The owner
++            # still performs cleanup, and a subsequent entrant waits for it.
++            if not isinstance(exc, asyncio.CancelledError):
++                with anyio.CancelScope(shield=True):
++                    with suppress(BaseException):
++                        await self._await_lifespan_task(task)
+             raise
++
++    def _lifespan_task_done(self: FastMCP, task: asyncio.Task[None]) -> None:
++        """Observe failures even when a cancelled entrant no longer awaits us."""
++        if task.cancelled():
++            # A task cancelled before its first step never executes its finally.
++            if self._lifespan_task is task and self._lifespan_ref_count == 0:
++                self._clear_lifespan_generation()
++            return
++        if (error := task.exception()) is not None:
++            logger.error(
++                "Server lifespan failed",
++                exc_info=(type(error), error, error.__traceback__),
++            )
++
++    async def _await_lifespan_task(self: FastMCP, task: asyncio.Task[None]) -> None:
++        """Allow native caller cancellation without cancelling its owner."""
++        await asyncio.shield(task)
++
++    async def _run_lifespan(
++        self: FastMCP, ready: asyncio.Future[None], stop: asyncio.Event
++    ) -> None:
++        """Own every task-bound lifespan context until the final entrant exits."""
++        initial_context = copy_context()
++        with anyio.CancelScope(shield=True):
++            stack = AsyncExitStack()
++            try:
++                user_lifespan_result = await stack.enter_async_context(
++                    self._lifespan(self)
++                )
++                await stack.enter_async_context(self._shared_context_lifespan())
++                await stack.enter_async_context(self._extensions_lifespan())
++                for provider in self.providers:
++                    self._register_provider_extensions(provider)
++                    await stack.enter_async_context(provider.lifespan())
++                await self._validate_task_extension_registered()
++
++                self._lifespan_context_snapshot = {
++                    var: value
++                    for var, value in copy_context().items()
++                    if var not in initial_context or initial_context[var] is not value
++                }
++                self._lifespan_result = user_lifespan_result
++                self._lifespan_result_set = True
++                self._started.set()
++                ready.set_result(None)
++                await stop.wait()
++            except BaseException as exc:
++                if not ready.done():
++                    ready.set_exception(exc)
++                elif not stop.is_set():
++                    stop.set()
++                    # An owned background task failed. Interrupt resource users
++                    # instead of allowing them to continue after teardown.
++                    for entrant in self._lifespan_entrants:
++                        entrant.cancel()
++                raise
++            finally:
++                self._started.clear()
++                try:
++                    await stack.aclose()
++                finally:
++                    self._shared_context_snapshot = None
++                    self._lifespan_context_snapshot = None
++                    if self._lifespan_ref_count == 0:
++                        self._clear_lifespan_generation()
+diff --git a/fastmcp_slim/fastmcp/server/mixins/transport.py b/fastmcp_slim/fastmcp/server/mixins/transport.py
+index 4f7e5a3..238a19e 100644
+--- a/fastmcp_slim/fastmcp/server/mixins/transport.py
++++ b/fastmcp_slim/fastmcp/server/mixins/transport.py
+@@ -2,6 +2,7 @@
+ 
+ from __future__ import annotations
+ 
++import asyncio
+ import socket
+ from collections.abc import Awaitable, Callable
+ from functools import partial
+@@ -359,10 +360,23 @@ class TransportMixin:
+                     f"Starting MCP server {self.name!r} with transport {transport!r}{mode} on http://{display_host}:{port}/{path}"
+                 )
+ 
+-                if sockets is not None:
+-                    await server.serve(sockets=sockets)
+-                else:
+-                    await server.serve()
++                try:
++                    if sockets is not None:
++                        await server.serve(sockets=sockets)
++                    else:
++                        await server.serve()
++                except asyncio.CancelledError:
++                    # Cancelling serve() skips Uvicorn's normal shutdown path.
++                    # Close its ASGI lifespan before releasing our outer entry.
++                    if hasattr(server, "lifespan"):
++                        with anyio.CancelScope(shield=True):
++                            shutdown = asyncio.create_task(
++                                server.shutdown(sockets=sockets)
++                                if hasattr(server, "servers")
++                                else server.lifespan.shutdown()
++                            )
++                            await self._await_lifespan_task(shutdown)
++                    raise
+ 
+     def http_app(
+         self: FastMCP,
+diff --git a/fastmcp_slim/fastmcp/server/server.py b/fastmcp_slim/fastmcp/server/server.py
+index c28f304..3c403b1 100644
+--- a/fastmcp_slim/fastmcp/server/server.py
++++ b/fastmcp_slim/fastmcp/server/server.py
+@@ -12,7 +12,6 @@ from collections.abc import (
+ )
+ from contextlib import (
+     AbstractAsyncContextManager,
+-    AsyncExitStack,
+     asynccontextmanager,
+ )
+ from functools import partial
+@@ -438,7 +437,10 @@ class FastMCP(
+             self._lifespan = cast(LifespanCallable[LifespanResultT], default_lifespan)
+         self._lifespan_result: LifespanResultT | None = None
+         self._lifespan_result_set: bool = False
+-        self._lifespan_stack: AsyncExitStack | None = None
++        self._lifespan_task: asyncio.Task[None] | None = None
++        self._lifespan_entrants: dict[asyncio.Task[Any], int] = {}
++        self._lifespan_stop: asyncio.Event | None = None
++        self._lifespan_context_snapshot: dict[Any, Any] | None = None
+         # Snapshot of SharedContext ContextVar values captured during the
+         # lifespan, re-applied per request by FastMCPServerMiddleware because
+         # the SDK v2 dispatcher runs handlers in the sender's context.
+diff --git a/tests/server/test_concurrent_lifespan.py b/tests/server/test_concurrent_lifespan.py
+new file mode 100644
+index 0000000..d850e0d
+--- /dev/null
++++ b/tests/server/test_concurrent_lifespan.py
+@@ -0,0 +1,436 @@
++"""Concurrent lifespan startup, ownership, and cancellation regressions."""
++
++import asyncio
++from contextlib import asynccontextmanager
++from contextvars import ContextVar
++
++import anyio
++import pytest
++from exceptiongroup import ExceptionGroup
++
++import fastmcp
++from fastmcp import Client, FastMCP
++
++
++async def test_concurrent_lifespan_waits_for_complete_startup():
++    starting = asyncio.Event()
++    release = asyncio.Event()
++    entrants = asyncio.Event()
++    entries = 0
++    exits = 0
++
++    @asynccontextmanager
++    async def lifespan(server):
++        nonlocal entries, exits
++        entries += 1
++        starting.set()
++        await release.wait()
++        try:
++            yield {"ready": True}
++        finally:
++            exits += 1
++
++    server = FastMCP(lifespan=lifespan)
++
++    async def enter():
++        async with server._lifespan_manager():
++            assert server._lifespan_result == {"ready": True}
++            await entrants.wait()
++
++    first = asyncio.create_task(enter())
++    await starting.wait()
++    second = asyncio.create_task(enter())
++    await asyncio.sleep(0)
++    assert not first.done()
++    assert not second.done()
++    assert entries == 1
++    release.set()
++    entrants.set()
++    await asyncio.gather(first, second)
++    assert entries == exits == 1
++    assert server._lifespan_ref_count == 0
++
++
++async def test_first_entrant_can_exit_before_last_with_task_bound_context():
++    user_context = ContextVar("lifespan-test", default="outside")
++    first_entered = asyncio.Event()
++    second_entered = asyncio.Event()
++    first_exited = asyncio.Event()
++    events = []
++
++    @asynccontextmanager
++    async def lifespan(server):
++        token = user_context.set("inside")
++        async with anyio.create_task_group():
++            events.append("enter")
++            try:
++                yield {}
++            finally:
++                await asyncio.sleep(0)
++                user_context.reset(token)
++                events.append("exit")
++
++    server = FastMCP(lifespan=lifespan)
++
++    async def first():
++        async with server._lifespan_manager():
++            assert user_context.get() == "inside"
++            first_entered.set()
++            await second_entered.wait()
++        assert user_context.get() == "outside"
++        assert events == ["enter"]
++        first_exited.set()
++
++    async def second():
++        await first_entered.wait()
++        async with server._lifespan_manager():
++            assert user_context.get() == "inside"
++            second_entered.set()
++            await first_exited.wait()
++        assert user_context.get() == "outside"
++        assert events == ["enter", "exit"]
++
++    await asyncio.gather(first(), second())
++
++
++async def test_lifespan_can_retry_after_startup_failure():
++    entries = 0
++
++    @asynccontextmanager
++    async def lifespan(server):
++        nonlocal entries
++        entries += 1
++        if entries == 1:
++            raise ValueError("startup failed")
++        yield {}
++
++    server = FastMCP(lifespan=lifespan)
++    with pytest.raises(ValueError, match="startup failed"):
++        async with server._lifespan_manager():
++            pytest.fail("Failed startup must not admit an entrant")
++    assert server._lifespan_ref_count == 0
++    assert server._lifespan_task is None
++    async with server._lifespan_manager():
++        assert server._lifespan_result_set
++    assert entries == 2
++
++
++async def test_cancelled_startup_completes_asynchronous_cleanup():
++    starting = asyncio.Event()
++    cleaned_up = asyncio.Event()
++
++    @asynccontextmanager
++    async def lifespan(server):
++        try:
++            starting.set()
++            await asyncio.Event().wait()
++            yield {}
++        finally:
++            await asyncio.sleep(0)
++            cleaned_up.set()
++
++    server = FastMCP(lifespan=lifespan)
++
++    async def enter():
++        async with server._lifespan_manager():
++            pytest.fail("Cancelled startup must not admit an entrant")
++
++    entrant = asyncio.create_task(enter())
++    await starting.wait()
++    owner = server._lifespan_task
++    assert owner is not None
++    entrant.cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await entrant
++    with pytest.raises(asyncio.CancelledError):
++        await owner
++    assert cleaned_up.is_set()
++    assert server._lifespan_task is None
++    assert server._lifespan_ref_count == 0
++    assert not server._started.is_set()
++
++
++async def test_cancelled_final_exit_keeps_cleanup_owned():
++    cleaning_up = asyncio.Event()
++    release_cleanup = asyncio.Event()
++    cleaned_up = asyncio.Event()
++
++    @asynccontextmanager
++    async def lifespan(server):
++        try:
++            yield {}
++        finally:
++            cleaning_up.set()
++            await release_cleanup.wait()
++            cleaned_up.set()
++
++    server = FastMCP(lifespan=lifespan)
++
++    async def enter():
++        async with server._lifespan_manager():
++            pass
++
++    entrant = asyncio.create_task(enter())
++    await cleaning_up.wait()
++    owner = server._lifespan_task
++    assert owner is not None
++    entrant.cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await entrant
++    assert not owner.done()
++    assert not cleaned_up.is_set()
++    release_cleanup.set()
++    await owner
++    assert cleaned_up.is_set()
++    assert server._lifespan_task is None
++    assert server._lifespan_ref_count == 0
++
++
++async def test_client_disconnect_deadline_preserves_closing_generation(monkeypatch):
++    monkeypatch.setattr(fastmcp.settings, "client_disconnect_timeout", 0.05)
++    cleaning_up = asyncio.Event()
++    release_cleanup = asyncio.Event()
++    user_context = ContextVar("bounded-lifespan", default="outside")
++    events = []
++
++    @asynccontextmanager
++    async def lifespan(server):
++        token = user_context.set("inside")
++        events.append("enter")
++        try:
++            yield {}
++        finally:
++            cleaning_up.set()
++            await release_cleanup.wait()
++            user_context.reset(token)
++            assert user_context.get() == "outside"
++            events.append("exit")
++
++    server = FastMCP(lifespan=lifespan)
++
++    async def connect():
++        async with Client(server) as client:
++            await client.list_tools()
++
++    disconnecting = asyncio.create_task(connect())
++    await cleaning_up.wait()
++    owner = server._lifespan_task
++    assert owner is not None
++    try:
++        await asyncio.wait_for(disconnecting, timeout=0.5)
++        assert not owner.done()
++        assert server._lifespan_task is owner
++        assert events == ["enter"]
++        reconnecting = asyncio.create_task(connect())
++        await asyncio.sleep(0)
++        assert events == ["enter"]
++        assert not reconnecting.done()
++    finally:
++        release_cleanup.set()
++        await owner
++    await reconnecting
++    assert events == ["enter", "exit", "enter", "exit"]
++    assert server._lifespan_task is None
++    assert server._lifespan_ref_count == 0
++
++
++async def test_background_lifespan_failure_interrupts_resource_users():
++    failing = asyncio.Event()
++    admitted = asyncio.Event()
++    entries = 0
++    exits = 0
++
++    async def fail():
++        await failing.wait()
++        raise ValueError("background lifespan failure")
++
++    @asynccontextmanager
++    async def lifespan(server):
++        nonlocal entries, exits
++        entries += 1
++        async with anyio.create_task_group() as group:
++            if entries == 1:
++                group.start_soon(fail)
++            try:
++                yield {}
++            finally:
++                exits += 1
++
++    server = FastMCP(lifespan=lifespan)
++
++    async def enter():
++        async with server._lifespan_manager():
++            admitted.set()
++            await asyncio.Event().wait()
++
++    entrant = asyncio.create_task(enter())
++    await admitted.wait()
++    failing.set()
++    with pytest.raises(ExceptionGroup, match="unhandled errors") as error:
++        await entrant
++    assert isinstance(error.value.exceptions[0], ValueError)
++    assert str(error.value.exceptions[0]) == "background lifespan failure"
++    assert exits == 1
++    assert server._lifespan_ref_count == 0
++    assert not server._lifespan_entrants
++    async with server._lifespan_manager():
++        assert entries == 2
++    assert exits == 2
++
++
++async def test_http_cancelled_between_lifespan_startup_and_socket_binding(monkeypatch):
++    binding = asyncio.Event()
++    events = []
++
++    @asynccontextmanager
++    async def lifespan(server):
++        events.append("enter")
++        try:
++            yield {}
++        finally:
++            events.append("exit")
++
++    async def create_server(*args, **kwargs):
++        binding.set()
++        await asyncio.Event().wait()
++
++    monkeypatch.setattr(asyncio.get_running_loop(), "create_server", create_server)
++    server = FastMCP(lifespan=lifespan)
++    serving = asyncio.create_task(
++        server.run_http_async(host="127.0.0.1", port=0, show_banner=False)
++    )
++    await binding.wait()
++    assert server._lifespan_ref_count == 2
++    serving.cancel()
++    with pytest.raises(asyncio.CancelledError):
++        await serving
++    assert events == ["enter", "exit"]
++    assert server._lifespan_task is None
++    assert server._lifespan_ref_count == 0
++
++
++async def test_failed_generation_rejects_new_entrants_during_cleanup():
++    admitted = asyncio.Event()
++    fail_now = asyncio.Event()
++    cleaning_up = asyncio.Event()
++    release_cleanup = asyncio.Event()
++    interrupted = asyncio.Event()
++    release_entrant = asyncio.Event()
++    new_admitted = asyncio.Event()
++    entries = 0
++
++    async def fail():
++        await fail_now.wait()
++        raise ValueError("background failure")
++
++    @asynccontextmanager
++    async def lifespan(server):
++        nonlocal entries
++        entries += 1
++        async with anyio.create_task_group() as group:
++            group.start_soon(fail)
++            try:
++                yield {}
++            finally:
++                with anyio.CancelScope(shield=True):
++                    cleaning_up.set()
++                    await release_cleanup.wait()
++
++    server = FastMCP(lifespan=lifespan)
++
++    async def first():
++        async with server._lifespan_manager():
++            admitted.set()
++            try:
++                await asyncio.Event().wait()
++            except asyncio.CancelledError:
++                interrupted.set()
++                await release_entrant.wait()
++
++    async def another():
++        async with server._lifespan_manager():
++            new_admitted.set()
++
++    entrant = asyncio.create_task(first())
++    await admitted.wait()
++    fail_now.set()
++    await cleaning_up.wait()
++    await interrupted.wait()
++    another_entrant = asyncio.create_task(another())
++    try:
++        await asyncio.sleep(0)
++        assert not new_admitted.is_set()
++        assert not another_entrant.done()
++        release_cleanup.set()
++        with pytest.raises(ExceptionGroup):
++            await another_entrant
++        assert entries == 1
++        assert server._lifespan_ref_count == 1
++    finally:
++        release_cleanup.set()
++        release_entrant.set()
++        with pytest.raises(ExceptionGroup):
++            await entrant
++    assert server._lifespan_task is None
++    assert server._lifespan_ref_count == 0
++
++
++async def test_lifespan_owner_cancelled_before_first_step_can_retry(monkeypatch):
++    server = FastMCP()
++    create_task = asyncio.create_task
++
++    def cancel_before_start(coroutine):
++        task = create_task(coroutine)
++        task.cancel()
++        current = asyncio.current_task()
++        assert current is not None
++        current.cancel()
++        return task
++
++    with monkeypatch.context() as patch:
++        patch.setattr(asyncio, "create_task", cancel_before_start)
++        with pytest.raises(asyncio.CancelledError):
++            async with server._lifespan_manager():
++                pytest.fail("Cancelled startup must not admit an entrant")
++    await asyncio.sleep(0)
++    assert server._lifespan_task is None
++    assert server._lifespan_ref_count == 0
++    async with server._lifespan_manager():
++        assert server._lifespan_result_set
++
++
++async def test_owner_failure_before_starting_caller_resumes_is_propagated(monkeypatch):
++    cleanup = asyncio.Event()
++    fail_now = asyncio.Event()
++    shield = asyncio.shield
++
++    async def delayed_ready(awaitable):
++        result = await shield(awaitable)
++        if not isinstance(awaitable, asyncio.Task):
++            # Model a caller that resumes after its owner's background failure.
++            fail_now.set()
++            await cleanup.wait()
++        return result
++
++    async def fail():
++        await fail_now.wait()
++        raise ValueError("failure after readiness")
++
++    @asynccontextmanager
++    async def lifespan(server):
++        async with anyio.create_task_group() as group:
++            group.start_soon(fail)
++            try:
++                yield {}
++            finally:
++                cleanup.set()
++
++    server = FastMCP(lifespan=lifespan)
++    monkeypatch.setattr(asyncio, "shield", delayed_ready)
++    with pytest.raises(ExceptionGroup) as error:
++        async with server._lifespan_manager():
++            pytest.fail("A failed owner must not admit its starting caller")
++    assert isinstance(error.value.exceptions[0], ValueError)
++    assert str(error.value.exceptions[0]) == "failure after readiness"
++    assert server._lifespan_task is None
++    assert server._lifespan_ref_count == 0
+diff --git a/tests/server/test_logging.py b/tests/server/test_logging.py
+index b8d1237..83dfc1f 100644
+--- a/tests/server/test_logging.py
++++ b/tests/server/test_logging.py
+@@ -29,34 +29,42 @@ async def test_uvicorn_logging_default_level(
+     mock_server_instance = AsyncMock()
+     mock_uvicorn_server_constructor.return_value = mock_server_instance
+     serve_finished_event = anyio.Event()
+-    mock_server_instance.serve.side_effect = serve_finished_event.wait
++    serve_started_event = anyio.Event()
++
++    async def serve():
++        serve_started_event.set()
++        await serve_finished_event.wait()
++
++    mock_server_instance.serve.side_effect = serve
+ 
+     test_log_level = "warning"
+ 
+     server_task = asyncio.create_task(
+         mcp_server.run_http_async(log_level=test_log_level, port=8003)
+     )
+-    await mcp_server._started.wait()
++    try:
++        await serve_started_event.wait()
+ 
+-    mock_uvicorn_config_constructor.assert_called_once()
+-    _, kwargs_config = mock_uvicorn_config_constructor.call_args
++        mock_uvicorn_config_constructor.assert_called_once()
++        _, kwargs_config = mock_uvicorn_config_constructor.call_args
+ 
+-    assert kwargs_config.get("log_level") == test_log_level.lower()
+-    assert "log_config" not in kwargs_config
++        assert kwargs_config.get("log_level") == test_log_level.lower()
++        assert "log_config" not in kwargs_config
+ 
+-    mock_uvicorn_server_constructor.assert_called_once_with(
+-        mock_uvicorn_config_constructor.return_value
+-    )
+-    mock_server_instance.serve.assert_awaited_once()
++        mock_uvicorn_server_constructor.assert_called_once_with(
++            mock_uvicorn_config_constructor.return_value
++        )
++        mock_server_instance.serve.assert_awaited_once()
+ 
+-    # Signal the mock to finish and cancel with timeout
+-    # Required for uvicorn 0.39+ due to context isolation
+-    serve_finished_event.set()
+-    server_task.cancel()
+-    try:
+-        await asyncio.wait_for(server_task, timeout=2.0)
+-    except (asyncio.CancelledError, asyncio.TimeoutError):
+-        pass
++    finally:
++        # Signal the mock to finish and cancel with timeout
++        # Required for uvicorn 0.39+ due to context isolation
++        serve_finished_event.set()
++        server_task.cancel()
++        try:
++            await asyncio.wait_for(server_task, timeout=2.0)
++        except (asyncio.CancelledError, asyncio.TimeoutError):
++            pass
+ 
+ 
+ @patch("fastmcp.server.mixins.transport.uvicorn.Server")
+@@ -70,7 +78,13 @@ async def test_uvicorn_logging_with_custom_log_config(
+     mock_server_instance = AsyncMock()
+     mock_uvicorn_server_constructor.return_value = mock_server_instance
+     serve_finished_event = anyio.Event()
+-    mock_server_instance.serve.side_effect = serve_finished_event.wait
++    serve_started_event = anyio.Event()
++
++    async def serve():
++        serve_started_event.set()
++        await serve_finished_event.wait()
++
++    mock_server_instance.serve.side_effect = serve
+ 
+     sample_log_config = {
+         "version": 1,
+@@ -101,27 +115,29 @@ async def test_uvicorn_logging_with_custom_log_config(
+             uvicorn_config={"log_config": sample_log_config}, port=8004
+         )
+     )
+-    await mcp_server._started.wait()
++    try:
++        await serve_started_event.wait()
+ 
+-    mock_uvicorn_config_constructor.assert_called_once()
+-    _, kwargs_config = mock_uvicorn_config_constructor.call_args
++        mock_uvicorn_config_constructor.assert_called_once()
++        _, kwargs_config = mock_uvicorn_config_constructor.call_args
+ 
+-    assert kwargs_config.get("log_config") == sample_log_config
+-    assert "log_level" not in kwargs_config
++        assert kwargs_config.get("log_config") == sample_log_config
++        assert "log_level" not in kwargs_config
+ 
+-    mock_uvicorn_server_constructor.assert_called_once_with(
+-        mock_uvicorn_config_constructor.return_value
+-    )
+-    mock_server_instance.serve.assert_awaited_once()
++        mock_uvicorn_server_constructor.assert_called_once_with(
++            mock_uvicorn_config_constructor.return_value
++        )
++        mock_server_instance.serve.assert_awaited_once()
+ 
+-    # Signal the mock to finish and cancel with timeout
+-    # Required for uvicorn 0.39+ due to context isolation
+-    serve_finished_event.set()
+-    server_task.cancel()
+-    try:
+-        await asyncio.wait_for(server_task, timeout=2.0)
+-    except (asyncio.CancelledError, asyncio.TimeoutError):
+-        pass
++    finally:
++        # Signal the mock to finish and cancel with timeout
++        # Required for uvicorn 0.39+ due to context isolation
++        serve_finished_event.set()
++        server_task.cancel()
++        try:
++            await asyncio.wait_for(server_task, timeout=2.0)
++        except (asyncio.CancelledError, asyncio.TimeoutError):
++            pass
+ 
+ 
+ @patch("fastmcp.server.mixins.transport.uvicorn.Server")
+@@ -135,7 +151,13 @@ async def test_uvicorn_logging_custom_log_config_overrides_log_level_param(
+     mock_server_instance = AsyncMock()
+     mock_uvicorn_server_constructor.return_value = mock_server_instance
+     serve_finished_event = anyio.Event()
+-    mock_server_instance.serve.side_effect = serve_finished_event.wait
++    serve_started_event = anyio.Event()
++
++    async def serve():
++        serve_started_event.set()
++        await serve_finished_event.wait()
++
++    mock_server_instance.serve.side_effect = serve
+ 
+     sample_log_config = {
+         "version": 1,
+@@ -169,24 +191,26 @@ async def test_uvicorn_logging_custom_log_config_overrides_log_level_param(
+             port=8005,
+         )
+     )
+-    await mcp_server._started.wait()
+-
+-    mock_uvicorn_config_constructor.assert_called_once()
+-    _, kwargs_config = mock_uvicorn_config_constructor.call_args
++    try:
++        await serve_started_event.wait()
+ 
+-    assert kwargs_config.get("log_config") == sample_log_config
+-    assert "log_level" not in kwargs_config
++        mock_uvicorn_config_constructor.assert_called_once()
++        _, kwargs_config = mock_uvicorn_config_constructor.call_args
+ 
+-    mock_uvicorn_server_constructor.assert_called_once_with(
+-        mock_uvicorn_config_constructor.return_value
+-    )
+-    mock_server_instance.serve.assert_awaited_once()
++        assert kwargs_config.get("log_config") == sample_log_config
++        assert "log_level" not in kwargs_config
+ 
+-    # Signal the mock to finish and cancel with timeout
+-    # Required for uvicorn 0.39+ due to context isolation
+-    serve_finished_event.set()
+-    server_task.cancel()
+-    try:
+-        await asyncio.wait_for(server_task, timeout=2.0)
+-    except (asyncio.CancelledError, asyncio.TimeoutError):
+-        pass
++        mock_uvicorn_server_constructor.assert_called_once_with(
++            mock_uvicorn_config_constructor.return_value
++        )
++        mock_server_instance.serve.assert_awaited_once()
++
++    finally:
++        # Signal the mock to finish and cancel with timeout
++        # Required for uvicorn 0.39+ due to context isolation
++        serve_finished_event.set()
++        server_task.cancel()
++        try:
++            await asyncio.wait_for(server_task, timeout=2.0)
++        except (asyncio.CancelledError, asyncio.TimeoutError):
++            pass
+diff --git a/tests/tasks/client/test_transparent_tasks.py b/tests/tasks/client/test_transparent_tasks.py
+index 0c7dd04..5c04b72 100644
+--- a/tests/tasks/client/test_transparent_tasks.py
++++ b/tests/tasks/client/test_transparent_tasks.py
+@@ -44,16 +44,29 @@ def task_server() -> FastMCP:
+     return mcp
+ 
+ 
+-async def test_call_tool_timeout_bounds_total_task_drive(task_server: FastMCP):
+-    """A per-call timeout bounds the whole tasked drive, not just one poll.
++async def test_call_tool_timeout_bounds_total_task_drive():
++    """A per-call timeout bounds the whole tasked drive, not just one poll."""
++    server = FastMCP("task-timeout")
++    server.add_extension(TasksExtension())
++    running = asyncio.Event()
++    release = asyncio.Event()
++    completed = asyncio.Event()
++
++    @server.tool(task=True)
++    async def slow() -> str:
++        running.set()
++        await release.wait()
++        completed.set()
++        return "done"
+ 
+-    The tool runs far longer than the timeout while each individual poll answers
+-    instantly; the transparent path must still abort once total execution passes
+-    the deadline, matching the synchronous `tools/call` timeout contract.
+-    """
+-    async with Client(task_server, mode="auto") as client:
+-        with pytest.raises((TimeoutError, MCPError)):
+-            await client.call_tool("slow", {}, timeout=0.3)
++    async with Client(server, mode="auto") as client:
++        try:
++            with pytest.raises((TimeoutError, MCPError)):
++                await client.call_tool("slow", {}, timeout=0.3)
++            assert running.is_set()
++            assert not completed.is_set()
++        finally:
++            release.set()
+ 
+ 
+ async def test_call_tool_transparently_completes_a_task(task_server: FastMCP):
