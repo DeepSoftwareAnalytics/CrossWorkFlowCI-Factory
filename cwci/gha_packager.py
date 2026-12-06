@@ -2017,6 +2017,15 @@ def record_once_freeze_image(
 
         record_script = f"""set -uo pipefail
 mkdir -p /_rec/repo /_rec/art /_rec/logs /_rec/run /_rec/xdg/runner.server /opt/cwci-toolcache /root/.gradle /root/.m2
+_self_ips=$(hostname -I 2>/dev/null | tr ' ' ',' | sed 's/,$//')
+if [ -n "$_self_ips" ]; then
+  export no_proxy="${{no_proxy:+$no_proxy,}}$_self_ips,127.0.0.0/8"
+  export NO_PROXY="$no_proxy"
+fi
+if ! command -v sccache >/dev/null 2>&1; then
+  printf '#!/bin/sh\nif [ "$#" -gt 0 ]; then case "$1" in -*) exit 0 ;; *) exec "$@" ;; esac; fi\nexit 0\n' > /usr/local/bin/sccache
+  chmod +x /usr/local/bin/sccache
+fi
 git config --system --add safe.directory '*' || true
 tar -xf /_cwci_stage/repair.tar -C /_rec/repo
 git -C /_rec/repo init -q --template= .
@@ -2355,6 +2364,23 @@ for p in /proc/[0-9]*; do
   esac
 done
 sleep 0.5
+python3 - <<'PY_STAGE_SUBMODS' 2>/dev/null || true
+import glob, os, re, shutil
+gm = '/_rec/repo/.gitmodules'
+if os.path.isfile(gm):
+    subpaths = [m.group(1).strip() for m in re.finditer(r'^\\s*path\\s*=\\s*(.+)$', open(gm, encoding='utf-8', errors='replace').read(), re.M)]
+    for sp in subpaths:
+        sp = sp.strip('/ ')
+        if not sp or '..' in sp.split('/'):
+            continue
+        cands = [f'/_rec/repo/{{sp}}'] + glob.glob(f'/_rec/run/**/w/*/*/{{sp}}', recursive=True)
+        for src in cands:
+            if os.path.isdir(src) and any(n != '.git' for n in os.listdir(src)):
+                dst = f'/_cwci_submods_stage/{{sp}}'
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copytree(src, dst, symlinks=True, dirs_exist_ok=True, ignore=shutil.ignore_patterns('.git'))
+                break
+PY_STAGE_SUBMODS
 rm -rf /app /_rec /_work /github /tmp/* /tmp/.[!.]* /var/tmp/* /root/.bash_history /root/.gitconfig /root/.aspnet /var/cache/apt/archives/* 2>/dev/null || true
 if [ -e /_rec ] || [ -e /_work ] || [ -e /github ]; then
   sleep 1
@@ -2363,6 +2389,22 @@ fi
 git config --system --add safe.directory '*' || true
 mkdir -p /app
 tar -xf /_cwci_stage/fault.tar -C /app
+if [ -d /_cwci_submods_stage ] && [ -f /app/.gitmodules ]; then
+  python3 - <<'PY_RESTORE_SUBMODS' 2>/dev/null || true
+import os, re, shutil
+gm = '/app/.gitmodules'
+subpaths = [m.group(1).strip().strip('/ ') for m in re.finditer(r'^\\s*path\\s*=\\s*(.+)$', open(gm, encoding='utf-8', errors='replace').read(), re.M)]
+for sp in subpaths:
+    if not sp or '..' in sp.split('/'):
+        continue
+    src = f'/_cwci_submods_stage/{{sp}}'
+    dst = f'/app/{{sp}}'
+    if os.path.isdir(src) and (not os.path.isdir(dst) or not os.listdir(dst)):
+        os.makedirs(dst, exist_ok=True)
+        shutil.copytree(src, dst, symlinks=True, dirs_exist_ok=True)
+PY_RESTORE_SUBMODS
+fi
+rm -rf /_cwci_submods_stage 2>/dev/null || true
 cd /app
 rm -rf .git
 git init -q --template= .

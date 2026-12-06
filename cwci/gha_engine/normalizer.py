@@ -435,6 +435,17 @@ def _normalize_steps(
                 step = copy.deepcopy(step)
                 step["if"] = new_sif
                 rule_notes.append("R1: widened PR-event step if-guard for push replay")
+        if isinstance(step.get("env"), dict):
+            cleaned_senv = {
+                k: v
+                for k, v in step["env"].items()
+                if str(k).upper() != "SCCACHE_GHA_ENABLED"
+                and not (str(k).upper() == "RUSTC_WRAPPER" and "sccache" in str(v).lower())
+            }
+            if len(cleaned_senv) != len(step["env"]):
+                step = copy.deepcopy(step)
+                step["env"] = cleaned_senv
+                rule_notes.append("R4: stripped sccache wrapper env from step")
         uses = step.get("uses")
         if isinstance(uses, str) and uses.split("@")[0] in ("nick-fields/retry", "wandalen/wretry.action"):
             w = step.get("with") or {}
@@ -602,6 +613,11 @@ def _normalize_steps(
 
         discovered_actions.add(uses)
         new_step = copy.deepcopy(step)
+        if not online_record_mode and base == "actions/checkout" and isinstance(new_step.get("with"), dict):
+            subm = new_step["with"].get("submodules")
+            if subm is True or str(subm).strip().lower() in ("true", "recursive"):
+                new_step["with"] = {k: v for k, v in new_step["with"].items() if k != "submodules"}
+                rule_notes.append("R4: stripped online submodules fetch from actions/checkout (pre-populated in /app)")
         if base in LOCAL_MIRRORED_ACTIONS:
             pinned = LOCAL_MIRRORED_ACTIONS[base]
             if new_step["uses"] != pinned:
@@ -708,7 +724,12 @@ def normalize_repo_workflows(
 
         # R4: Offline language & package-manager cache env (case-insensitively deduplicated)
         img_env = image_env or {}
-        raw_wf_env = dict(new_doc.get("env") or {})
+        raw_wf_env = {
+            k: v
+            for k, v in dict(new_doc.get("env") or {}).items()
+            if str(k).upper() != "SCCACHE_GHA_ENABLED"
+            and not (str(k).upper() == "RUSTC_WRAPPER" and "sccache" in str(v).lower())
+        }
         existing_low = {str(k).lower() for k in raw_wf_env}
 
         def _put_env(key: str, val: str) -> None:
@@ -755,6 +776,16 @@ def normalize_repo_workflows(
         _put_env("PIP_NO_INDEX", "1")
         if "PIP_FIND_LINKS" not in img_env:
             _put_env("PIP_FIND_LINKS", "/opt/wheels")
+        if "GRADLE_USER_HOME" not in img_env:
+            _put_env("GRADLE_USER_HOME", "/root/.gradle")
+        if "MAVEN_USER_HOME" not in img_env:
+            _put_env("MAVEN_USER_HOME", "/root/.m2")
+        if "MAVEN_OPTS" not in img_env:
+            _put_env("MAVEN_OPTS", "-Dmaven.repo.local=/root/.m2/repository")
+        if "COMPOSER_HOME" not in img_env:
+            _put_env("COMPOSER_HOME", "/root/.composer")
+        if "COMPOSER_CACHE_DIR" not in img_env:
+            _put_env("COMPOSER_CACHE_DIR", "/root/.cache/composer")
         _put_env("GIT_DISCOVERY_ACROSS_FILESYSTEM", "1")
         new_doc["env"] = raw_wf_env
         new_jobs: dict[str, Any] = {}
@@ -797,6 +828,16 @@ def normalize_repo_workflows(
                 continue
 
             new_job = copy.deepcopy(job)
+            if isinstance(new_job.get("env"), dict):
+                cleaned_jenv = {
+                    k: v
+                    for k, v in new_job["env"].items()
+                    if str(k).upper() != "SCCACHE_GHA_ENABLED"
+                    and not (str(k).upper() == "RUSTC_WRAPPER" and "sccache" in str(v).lower())
+                }
+                if len(cleaned_jenv) != len(new_job["env"]):
+                    new_job["env"] = cleaned_jenv
+                    jrep["notes"].append("R4: stripped sccache wrapper env from job")
             job_if = new_job.get("if")
             if isinstance(job_if, str):
                 if (

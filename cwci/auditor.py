@@ -1443,11 +1443,16 @@ def collect(*, publish=True):
             sem_file = store / "review-packets" / row["repository"].replace("/", "__") / f"{row['wrong']}..{row['right']}" / "semantic.json"
             if sem_file.is_file():
                 try:
-                    sem_state = json.loads(sem_file.read_bytes()).get("state")
+                    sem_doc = json.loads(sem_file.read_bytes())
+                    sem_state = sem_doc.get("state")
                 except Exception:
-                    sem_state = None
-                if sem_state in ("outside_scope", "incomplete_evidence", "below_developer_minimum"):
+                    sem_doc, sem_state = {}, None
+                if sem_state in ("outside_scope", "incomplete_evidence"):
                     queue = "excluded_outside_scope"
+                elif sem_state == "below_developer_minimum":
+                    rec_min = int(sem_doc.get("minimum") or 0)
+                    if rec_min > 0 and rec_min <= min_eff_lines:
+                        queue = "excluded_outside_scope"
         queues[queue].append(row)
     queues["build_ready"] = interleave_diverse_rows(queues["build_ready"])
     build_ready_by_cat = Counter(c for row in queues["build_ready"] for c in (row.get("hard_categories") or ()))
@@ -2143,7 +2148,7 @@ def process_semantic_review(row, folder, fingerprint):
     reader = files.pop("_reader", None) if files else None
     changed_paths = files.pop("_changed_paths", []) if files else []
     if minimum > 0 and packet["visible_effective_lines"] < minimum:
-        save(path,dict(signature=fingerprint,state="below_developer_minimum",updated=time.time()))
+        save(path,dict(signature=fingerprint,state="below_developer_minimum",minimum=minimum,updated=time.time()))
         return
     packet_digest = hashlib.sha256(json.dumps(packet, sort_keys=True).encode()).hexdigest()
     packet_path = folder/"evidence-generations"/(packet_digest+".json")

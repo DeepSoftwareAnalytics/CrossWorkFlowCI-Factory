@@ -1928,6 +1928,55 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             )
             self.assertEqual(mjmap["monty.yml"], ["test-rust"])
 
+    def test_v658_gradle_maven_home_sccache_submodules_and_semantic_min(self) -> None:
+        from cwci.gha_engine.normalizer import normalize_repo_workflows
+        import yaml
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            wfd = repo / ".github" / "workflows"
+            wfd.mkdir(parents=True)
+            (wfd / "ci.yml").write_text(
+                "on: [push]\n"
+                "env:\n"
+                "  RUSTC_WRAPPER: sccache\n"
+                "  SCCACHE_GHA_ENABLED: 'true'\n"
+                "jobs:\n"
+                "  build:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    env:\n"
+                "      RUSTC_WRAPPER: /usr/local/bin/sccache\n"
+                "    steps:\n"
+                "      - uses: actions/checkout@v5\n"
+                "        with:\n"
+                "          submodules: recursive\n"
+                "          fetch-depth: 0\n"
+                "      - env:\n"
+                "          SCCACHE_GHA_ENABLED: 'true'\n"
+                "        run: |\n"
+                "          ./mvnw clean verify\n"
+                "          ./gradlew check\n",
+                encoding="utf-8",
+            )
+            out = Path(td) / "out"
+            normalize_repo_workflows(repo, out, online_record_mode=False)
+            doc = yaml.safe_load((out / "ci.yml").read_text(encoding="utf-8"))
+            self.assertEqual(doc["env"].get("GRADLE_USER_HOME"), "/root/.gradle")
+            self.assertEqual(doc["env"].get("MAVEN_USER_HOME"), "/root/.m2")
+            self.assertEqual(doc["env"].get("MAVEN_OPTS"), "-Dmaven.repo.local=/root/.m2/repository")
+            self.assertEqual(doc["env"].get("COMPOSER_HOME"), "/root/.composer")
+            self.assertNotIn("RUSTC_WRAPPER", doc["env"])
+            self.assertNotIn("SCCACHE_GHA_ENABLED", doc["env"])
+            j = doc["jobs"]["build"]
+            self.assertNotIn("RUSTC_WRAPPER", j.get("env") or {})
+            st_co = j["steps"][0]
+            self.assertNotIn("submodules", st_co.get("with") or {})
+            self.assertEqual(st_co["with"].get("fetch-depth"), 0)
+            st_run = j["steps"][1]
+            self.assertNotIn("SCCACHE_GHA_ENABLED", st_run.get("env") or {})
+            self.assertIn("./mvnw -o clean verify", st_run["run"])
+            self.assertIn("./gradlew --offline check", st_run["run"])
+
 
 if __name__ == "__main__":
     unittest.main()
