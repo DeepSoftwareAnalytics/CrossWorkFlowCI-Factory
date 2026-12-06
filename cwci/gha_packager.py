@@ -3380,7 +3380,7 @@ def build_gha_image(
                     r"|\bcargo\s+(?:test|nextest|clippy)\b"
                     r"|\bgo\s+(?:test|run\s+[^\n]*test)\b"
                     r"|\b(?:npm|pnpm|yarn|bun)\s+(?:--[^\s]+\s+)*(?:run\s+)?(?:test|check|typecheck|lint)(?::[A-Za-z0-9_:-]+)?\b"
-                    r"|\b(?:mvn|mvnw)\b[^\n]*\b(?:test|verify|check)\b"
+                    r"|\b(?:mvn|mvnw)\b(?![^\n]*(?:-DskipTests|-Dmaven\.test\.skip\s*=\s*true))[^\n]*\b(?:test|verify|package|install|check)\b"
                     r"|\b(?:gradle|gradlew)\b(?![^\n]*(?:-x\s+test|--exclude-task\s+test))[^\n]*\b(?:build|test|verify|check)\b"
                     r"|\bdotnet\s+test\b"
                     r"|\b(?:make|just|task)\s+[^\n]*test"
