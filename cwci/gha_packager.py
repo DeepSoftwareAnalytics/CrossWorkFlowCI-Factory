@@ -3497,7 +3497,7 @@ def build_gha_image(
                 r"(?:\b(?:pytest|py\.test|unittest|tox|nox|vitest|jest|mocha|ava|tap|phpunit|pest|rspec|ctest|meson\s+test|nextest|depcheck|knip|madge|loom|miri)\b"
                 r"|\bcargo\s+(?:test|nextest)\b"
                 r"|\bgo\s+(?:test|run\s+[^\n]*test)\b"
-                r"|\b(?:npm|pnpm|yarn|bun)\s+(?:--[^\s]+\s+)*(?:run\s+)?test(?:\b|:\S*)"
+                r"|\b(?:npm|pnpm|yarn|bun)\b[^\n;&|]*\btest(?:\b|:\S*)"
                 r"|\b(?:mvn|mvnw)\b(?![^\n]*(?:-DskipTests|-Dmaven\.test\.skip\s*=\s*true))[^\n]*\b(?:test|verify|package|install|check)\b"
                 r"|\b(?:gradle|gradlew)\b(?![^\n]*(?:-x\s+test|--exclude-task\s+test))[^\n]*\b(?:build|test|verify|check)\b"
                 r"|\bdotnet\s+test\b"

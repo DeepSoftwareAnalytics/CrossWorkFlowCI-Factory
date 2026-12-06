@@ -2125,7 +2125,9 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         self.assertFalse(gha_packager._is_future_unreleased_runtime("php-version", "8.3"))
         self.assertEqual(gha_packager._pick_representative_linux_matrix_val("php-version", ["8.2", "8.3"]), "8.3")
         bld_src = inspect.getsource(gha_packager.build_gha_image)
-        self.assertIn(r"test(?:\b|:\S*)", bld_src)
+        self.assertIn(r"\b(?:npm|pnpm|yarn|bun)\b[^\n;&|]*\btest(?:\b|:\S*)", bld_src)
+        import re as _re
+        self.assertIsNotNone(_re.search(r"\b(?:npm|pnpm|yarn|bun)\b[^\n;&|]*\btest(?:\b|:\S*)", "pnpm ${{ matrix.filter }} test"))
         rec_src = inspect.getsource(gha_packager.record_once_freeze_image)
         self.assertIn("PY_INIT_SUBMODS", rec_src)
         self.assertIn("ENV XDG_CACHE_HOME=/root/.cache", rec_src)
