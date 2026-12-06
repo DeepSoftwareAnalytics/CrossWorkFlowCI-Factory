@@ -938,6 +938,7 @@ def normalize_repo_workflows(
         _put_env("PNPM_CONFIG_STORE_DIR", img_env.get("npm_config_store_dir") or "/opt/npm-cache/pnpm-store")
         _put_env("PNPM_STORE_DIR", img_env.get("PNPM_STORE_DIR") or "/opt/npm-cache/pnpm-store")
         _put_env("XDG_CACHE_HOME", img_env.get("XDG_CACHE_HOME") or "/root/.cache")
+        _put_env("XDG_CONFIG_HOME", img_env.get("XDG_CONFIG_HOME") or "/etc/cwci-xdg")
         _put_env("npm_config_minimum_release_age", "0")
         _put_env("pnpm_config_minimum_release_age", "0")
         _put_env("PNPM_CONFIG_MINIMUM_RELEASE_AGE", "0")

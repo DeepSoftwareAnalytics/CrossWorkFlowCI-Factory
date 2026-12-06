@@ -1053,6 +1053,7 @@ class SourceScopeTest(unittest.TestCase):
         self.assertIn("pnpm_config_manage_package_manager_versions", src)
         self.assertIn("PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS", src)
         self.assertIn("pnpm_config_store_dir", src)
+        self.assertIn("XDG_CONFIG_HOME", src)
 
 
 if __name__ == "__main__":

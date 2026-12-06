@@ -386,6 +386,8 @@ def detect_repo_ecosystems(
         apt_pkgs.update(("cmake", "ninja-build"))
     if re.search(r"\bg\+\+-14\b|\bgcc-14\b", wf_blob):
         apt_pkgs.update(("g++-14", "gcc-14"))
+    if re.search(r"\blocale-gen\b|\bupdate-locale\b", wf_blob):
+        apt_pkgs.add("locales")
     if "redis-cli" in wf_blob or "setup-redis" in wf_blob or "redis-github-action" in wf_blob:
         apt_pkgs.update(("redis-tools", "redis-server"))
     if "setup-mold" in wf_blob or re.search(r"\bmold\b", wf_blob):
@@ -2188,7 +2190,11 @@ git -C /_rec/repo -c core.hooksPath=/dev/null add -f -A
 git -C /_rec/repo -c core.hooksPath=/dev/null -c commit.gpgSign=false -c gc.auto=0 -c user.name=rec -c user.email=rec@local commit -qm rec --allow-empty
 
 if find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
-  mkdir -p /opt/npm-cache/pnpm-store /root/.local/share/pnpm /_rec/xdg/pnpm
+  mkdir -p /opt/npm-cache/pnpm-store /root/.local/share/pnpm /_rec/xdg/pnpm /etc/cwci-xdg/pnpm /root/.config/pnpm
+  printf 'manage-package-manager-versions=false\nstore-dir=/opt/npm-cache/pnpm-store\nminimum-release-age=0\nverify-deps-before-run=false\n' > /etc/cwci-xdg/pnpm/rc
+  cp /etc/cwci-xdg/pnpm/rc /root/.config/pnpm/rc
+  printf 'manage-package-manager-versions=false\nstore-dir=/opt/npm-cache/pnpm-store\nminimum-release-age=0\n' >> /etc/npmrc
+  export XDG_CONFIG_HOME=/etc/cwci-xdg
   rm -rf /root/.local/share/pnpm/store /_rec/xdg/pnpm/store
   ln -sfn /opt/npm-cache/pnpm-store /root/.local/share/pnpm/store
   ln -sfn /opt/npm-cache/pnpm-store /_rec/xdg/pnpm/store
@@ -2713,6 +2719,7 @@ echo "[cwci-record-once] Zero-leak assertions PASSED (orphan baseline commit=1, 
             "--change", "ENV pnpm_config_store_dir=/opt/npm-cache/pnpm-store",
             "--change", "ENV PNPM_CONFIG_STORE_DIR=/opt/npm-cache/pnpm-store",
             "--change", "ENV XDG_CACHE_HOME=/root/.cache",
+            "--change", "ENV XDG_CONFIG_HOME=/etc/cwci-xdg",
             "--change", "ENV npm_config_minimum_release_age=0",
             "--change", "ENV pnpm_config_minimum_release_age=0",
             "--change", "ENV PNPM_CONFIG_MINIMUM_RELEASE_AGE=0",
