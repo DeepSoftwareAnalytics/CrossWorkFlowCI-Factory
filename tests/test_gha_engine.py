@@ -2469,6 +2469,36 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             self.assertIsNotNone(packet)
             self.assertEqual(len(packet["diagnostics"]), 2)
 
+    def test_v685_cpython_windows_target_and_python_cpu_count(self) -> None:
+        import yaml
+        from cwci.gha_engine.normalizer import normalize_repo_workflows
+
+        with tempfile.TemporaryDirectory() as td:
+            repo_dir = Path(td) / "repo"
+            wf_dir = repo_dir / ".github" / "workflows"
+            dst_wf = Path(td) / "dst"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "jit.yml").write_text(
+                "name: JIT\non: [push]\njobs:\n"
+                "  windows:\n"
+                "    runs-on: ${{ matrix.runner }}\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        target: [i686-pc-windows-msvc/msvc, x86_64-pc-windows-msvc/msvc]\n"
+                "    steps:\n      - run: echo win\n"
+                "  interpreter:\n"
+                "    runs-on: ubuntu-24.04\n"
+                "    steps:\n"
+                "      - run: ./python -m test --multiprocess 0\n",
+                encoding="utf-8",
+            )
+            normalize_repo_workflows(repo_dir, dst_wf, online_record_mode=False)
+            doc = yaml.safe_load((dst_wf / "jit.yml").read_text(encoding="utf-8"))
+            self.assertNotIn("windows", doc["jobs"])
+            self.assertIn("interpreter", doc["jobs"])
+            run_txt = doc["jobs"]["interpreter"]["steps"][0]["run"]
+            self.assertIn("unset PYTHON_CPU_COUNT", run_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

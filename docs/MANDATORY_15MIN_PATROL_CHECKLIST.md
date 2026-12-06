@@ -15,9 +15,10 @@
 - [ ] **2. 准入关卡对齐 `ci-bench-test` v2（2-Control：`nop == 0.0` + `oracle == 1.0`）**
   - 默认 `CWCI_GHA_ENABLE_DEVELOPER_CONTROL=0`，不跑强制剥离测试文件的第 3 关 `developer-task`；
   - 允许原 PR 合法同步更新测试调用（如 `go-gorm/gorm`、`mypy`、`promptfoo` 等多库/跨层真题），只要 `nop=0.0`（真实复现业务故障，非断网缺包）且 `oracle=1.0`（完整补丁 + 防作弊探针通过）即准入。
-- [ ] **3. 纯 `no_logs` 评测模式（完全对齐 `ci-bench-test` v2，150 steps + 50 min 超时）+ 关闭 `official_tests` 注入**
-  - **统一仅评测零日志版（`runs_nolog/`，`hardci300-eval-nolog`）**：Agent 容器完全移除 `/ci_context`，使用零剧透 `instruction.md`，避免官方云端日志与离线裁剪测试之间的分布偏移（`with_logs` `hardci300-auto-eval` 已按用户指令停用）；
-  - **统一评测预算**：`CWCI_MAX_STEPS = 150`、`[agent] timeout_sec = 3000.0`（50 分钟超时），`[verifier] timeout_sec >= 1500.0`（重仓如 `graphile`/`gno` 为 `2400.0`），全程隔离在远端 `hardci-eval-dind`（前置 `--network=none` preflight）；
+- [ ] **3. 双版本公平对照评测（新版离线干净 `with_logs` + `ci-bench-test` v2 对齐 `no_logs`，均 150 steps + 50 min 超时）**
+  - **版本 A（新版合理有 log：`runs_offline_log/`，`hardci300-eval-offlinelog`）**：Agent 容器 `/ci_context/logs/offline_ci_failure.log` 仅提供**当前离线容器 `nop` 实跑产出的干净（已剥离 ANSI 与 runner 引导行）失败日志**，彻底消除 GitHub 云端与离线容器的分布偏移，`instruction.md` 仅列 `verify_spec.json` 实际评测的 Linux Job ID；
+  - **版本 B（严格对齐 `ci-bench-test` v2 零日志版：`runs_nolog/`，`hardci300-eval-nolog`）**：Agent 容器完全移除 `/ci_context`，`instruction.md` 严格只提失败仓库、workflow、实际评测的 Linux Job ID 与通用要求；
+  - **统一评测预算**：`CWCI_MAX_STEPS = 150`、`[agent] timeout_sec = 3000.0`（50 分钟超时），`[verifier] timeout_sec = 2400.0`，全程隔离在远端 `hardci-eval-dind`（前置 `--network=none` preflight）；
   - 双机采集全程保持 `CWCI_GHA_ENABLE_OFFICIAL_TESTS_OVERLAY=0`、`HARDCI_ENGINE=gha`、`HARDCI_GHA_WARM_MODE=record_once`、`CWCI_GHA_FAST_WARM=1`。
 - [ ] **4. 防删测 / 防作弊对齐 `ci-bench-test` v2（不死锁测试文件）**
   - 默认 `CWCI_GHA_PROTECT_TEST_FILES=0`（`protected_test_files=[]`），避免微调一行测试调用就被一刀切判 `CHEAT_DETECTED_TEST_TAMPER`；

@@ -314,7 +314,7 @@ def _filter_matrix_non_linux(
         return st, False
 
     for key in list(matrix.keys()):
-        if key in ("os", "platform", "runner", "runs-on", "runs_on") and isinstance(matrix[key], list):
+        if key in ("os", "platform", "runner", "runs-on", "runs_on", "target") and isinstance(matrix[key], list):
             kept = [v for v in matrix[key] if not NON_LINUX_RE.search(str(v)) and not NON_X64_RE.search(str(v))]
             if not kept:
                 return st, True
@@ -516,6 +516,9 @@ def _normalize_steps(
                         skip_continuation = s.endswith("\\")
                         changed = True
                     else:
+                        if re.search(r"(?:^|[;&|]\s*)\./python\s+-m\s+test\b", s):
+                            ln = "unset PYTHON_CPU_COUNT; " + ln
+                            changed = True
                         if "pytest" in rtxt and re.match(r'^TIMEOUT=["\']?[1-9]["\']?$', s):
                             ln = re.sub(r'^(.*TIMEOUT=)["\']?[1-9]["\']?$', r'\g<1>"30"', ln)
                             changed = True

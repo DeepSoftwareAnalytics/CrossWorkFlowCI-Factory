@@ -2162,6 +2162,9 @@ if command -v rustup >/dev/null 2>&1; then
   for rtgt in $(grep -rhoE 'rustup target add [a-zA-Z0-9._-]+' /_cwci_stage/norm_wf /_rec/repo/.github/workflows 2>/dev/null | awk '{{print $4}}' | sort -u); do
     timeout 180 rustup target add "$rtgt" || true
   done
+  if grep -rq 'wasm32-unknown-unknown' /_rec/repo/Makefile /_rec/repo/.github /_rec/repo/Cargo.toml 2>/dev/null; then
+    timeout 180 rustup target add wasm32-unknown-unknown || true
+  fi
 fi
 if command -v python3 >/dev/null 2>&1 && find /_rec/repo -maxdepth 3 \\( -name pyproject.toml -o -name requirements.txt -o -name setup.py \\) 2>/dev/null | grep -q .; then
   mkdir -p /opt/wheels /opt/pip-cache
@@ -2240,6 +2243,10 @@ if command -v uv >/dev/null 2>&1 && find /_rec/repo -maxdepth 3 -name uv.lock 2>
   for _pyv in $_uv_pyvs; do
     UV_OFFLINE=0 UV_PYTHON_INSTALL_DIR="/opt/eco-cache/uv-python" timeout 120 uv python install "$_pyv" || true
   done
+  if [ -d /opt/eco-cache/uv-python ]; then
+    find /opt/eco-cache/uv-python -maxdepth 3 -type d -name lib 2>/dev/null > /etc/ld.so.conf.d/cwci-uv-python.conf || true
+    ldconfig 2>/dev/null || true
+  fi
   (cd /_rec/repo && UV_OFFLINE=0 UV_CACHE_DIR="${{UV_CACHE_DIR:-/opt/eco-cache/uv}}" timeout 240 uv sync --locked --all-packages --all-groups >/dev/null 2>&1 || UV_OFFLINE=0 UV_CACHE_DIR="${{UV_CACHE_DIR:-/opt/eco-cache/uv}}" timeout 240 uv sync --all-packages --all-groups >/dev/null 2>&1 || UV_OFFLINE=0 UV_CACHE_DIR="${{UV_CACHE_DIR:-/opt/eco-cache/uv}}" timeout 180 uv sync --all-groups >/dev/null 2>&1 || true)
   for _pyv in $_uv_pyvs; do
     (cd /_rec/repo && UV_OFFLINE=0 UV_PYTHON="$_pyv" UV_CACHE_DIR="${{UV_CACHE_DIR:-/opt/eco-cache/uv}}" timeout 180 uv sync --locked --all-packages --all-groups >/dev/null 2>&1 || UV_OFFLINE=0 UV_PYTHON="$_pyv" UV_CACHE_DIR="${{UV_CACHE_DIR:-/opt/eco-cache/uv}}" timeout 180 uv sync --all-packages --all-groups >/dev/null 2>&1 || true)
