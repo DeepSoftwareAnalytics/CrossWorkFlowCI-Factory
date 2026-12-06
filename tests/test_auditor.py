@@ -1145,6 +1145,19 @@ jobs:
             self.assertNotIn("ln -sfn /opt/cargo-target target", blob)
             self.assertIn("[ -L target ] && rm -f target;", blob)
 
+        # v7.26: hyphenated `cargo-nextest nextest run --archive-file` (kividbio/kividb)
+        wf_yaml_hyphen = wf_yaml.replace("cargo nextest run", "cargo-nextest nextest run --profile ci")
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            out = Path(tmp) / "out"
+            (repo / ".github" / "workflows").mkdir(parents=True)
+            (repo / ".github" / "workflows" / "ci.yml").write_text(wf_yaml_hyphen)
+            normalize_repo_workflows(repo, out)
+            norm = yaml.safe_load((out / "ci.yml").read_text())
+            blob = json.dumps(norm["jobs"]["test-shard"]["steps"])
+            self.assertNotIn("ln -sfn /opt/cargo-target target", blob)
+            self.assertIn("[ -L target ] && rm -f target;", blob)
+
 
 if __name__ == "__main__":
     import unittest

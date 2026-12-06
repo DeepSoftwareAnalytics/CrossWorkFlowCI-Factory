@@ -544,7 +544,7 @@ def _normalize_steps(
                             elif re.match(r"^(?:\./)?gradlew?\s+(?!.*\s--offline\b)", s):
                                 ln = re.sub(r"^(\s*(?:\./)?gradlew?)\s+", r"\1 --offline ", ln, count=1)
                                 changed = True
-                            if re.search(r"\bcargo\s+nextest\s+run\b[^\n]*--archive-file", ln):
+                            if re.search(r"\bcargo(?:-nextest|\s+nextest)\b[^\n]*\brun\b[^\n]*--archive-file", ln):
                                 ln = "[ -L target ] && rm -f target; " + ln
                                 changed = True
                             if re.search(r"\bpnpm\s+(?:install|i)\b", ln) and "--offline" not in ln:
