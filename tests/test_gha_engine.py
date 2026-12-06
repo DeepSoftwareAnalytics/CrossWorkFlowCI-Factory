@@ -2049,6 +2049,37 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             self.assertIn("pre-baked toolchain/pkg skipped", steps[1]["run"])
             self.assertIn("skipped terminal artifact upload", steps[3]["run"])
 
+    def test_v661_php83_rust_stable_matrix_pin_and_hwloc_autotools(self) -> None:
+        from cwci.gha_engine.normalizer import normalize_repo_workflows
+        import yaml
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            wfd = repo / ".github" / "workflows"
+            wfd.mkdir(parents=True)
+            (wfd / "ci.yml").write_text(
+                "on: [push]\n"
+                "jobs:\n"
+                "  php-test:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        php: ['8.2', '8.3', '8.5']\n"
+                "    steps: [{run: vendor/bin/phpunit}]\n"
+                "  rust-test:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        version: ['1.97.0', 'stable']\n"
+                "    steps: [{run: cargo nextest run}]\n",
+                encoding="utf-8",
+            )
+            out = Path(td) / "out"
+            normalize_repo_workflows(repo, out, online_record_mode=False)
+            doc = yaml.safe_load((out / "ci.yml").read_text(encoding="utf-8"))
+            self.assertEqual(doc["jobs"]["php-test"]["strategy"]["matrix"]["php"], ["8.3"])
+            self.assertEqual(doc["jobs"]["rust-test"]["strategy"]["matrix"]["version"], ["stable"])
+
 
 if __name__ == "__main__":
     unittest.main()

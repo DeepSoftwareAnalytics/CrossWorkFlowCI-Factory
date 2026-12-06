@@ -1218,10 +1218,12 @@ def collect(*, publish=True):
         nt_lines = sum(int(v) for p, v in changed_map.items() if p in nt_files) if changed_map else None
         is_seed_repo = repo_cf in SYSTEM_SEED_REPOS
         single_file_core_ok = bool(
-            len(nt_files) == 1
+            1 <= len(nt_files) < min_non_test_files
             and nt_lines is not None
-            and nt_lines >= max(60, min_non_test_lines)
-            and any(CORE_ENGINE_PATH_RE.search(p) for p in nt_files)
+            and (
+                (nt_lines >= max(60, min_non_test_lines) and any(CORE_ENGINE_PATH_RE.search(p) for p in nt_files))
+                or (len(nt_files) >= 2 and nt_lines >= max(80, min_non_test_lines))
+            )
         )
         if repair_id not in accepted_keys:
             if repo_cf in policy_exclude_repos:

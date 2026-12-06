@@ -348,6 +348,18 @@ def _filter_matrix_non_linux(
                 if sv not in mapped:
                     mapped.append(sv)
             matrix[key] = mapped
+        elif key.lower() in ("php", "php-version", "php_version") and isinstance(matrix[key], list) and len(matrix[key]) > 1:
+            php83 = [v for v in matrix[key] if str(v).strip().startswith("8.3")]
+            if php83:
+                matrix[key] = [php83[0]]
+        elif (
+            key.lower() in ("rust", "rust-version", "toolchain", "version")
+            and isinstance(matrix[key], list)
+            and len(matrix[key]) > 1
+            and any(str(v).strip().lower() == "stable" for v in matrix[key])
+            and any(re.fullmatch(r"1\.\d+(?:\.\d+)?", str(v).strip()) for v in matrix[key])
+        ):
+            matrix[key] = [next(v for v in matrix[key] if str(v).strip().lower() == "stable")]
 
     if matrix_pin:
         for pk, pv in matrix_pin.items():

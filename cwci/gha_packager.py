@@ -402,7 +402,7 @@ def detect_repo_ecosystems(
             if cargo_meta in fset:
                 cm_txt = _git_show_text(repo_git, sha, cargo_meta, 524288)
                 if "hwlocality" in cm_txt or "hwloc" in cm_txt:
-                    apt_pkgs.add("libhwloc-dev")
+                    apt_pkgs.update(("libhwloc-dev", "autoconf", "automake", "libtool", "libtool-bin"))
                     break
     if has_node:
         for node_meta in ("package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock"):
@@ -2173,6 +2173,8 @@ git -C /_rec/repo checkout -- . 2>/dev/null || true
 if [ -d /_cwci_stage/norm_local_actions ]; then
   mkdir -p /_rec/repo/.github/actions
   cp -a /_cwci_stage/norm_local_actions/. /_rec/repo/.github/actions/
+  git -C /_rec/repo -c core.hooksPath=/dev/null add -f .github/actions 2>/dev/null || true
+  git -C /_rec/repo -c core.hooksPath=/dev/null -c commit.gpgSign=false -c gc.auto=0 -c user.name=rec -c user.email=rec@local commit --amend -qm rec --allow-empty 2>/dev/null || true
 fi
 mkdir -p /_rec/norm_wf && cp -a /_cwci_stage/norm_wf/. /_rec/norm_wf/
 if [ -n "${{_self_ips:-}}" ]; then
