@@ -1628,6 +1628,14 @@ def _resolve_container_reachable_proxy(env: dict[str, str] | None = None) -> str
     """
     import socket
 
+    if env is None:
+        for host, port in (("10.123.0.1", 18896), ("192.168.227.1", 18896)):
+            try:
+                with socket.create_connection((host, port), timeout=0.3):
+                    return f"http://{host}:{port}"
+            except OSError:
+                pass
+
     e = env if env is not None else os.environ
     proxy_url = (
         e.get("CWCI_GHA_RECORD_PROXY")
@@ -1884,7 +1892,9 @@ def record_once_freeze_image(
             if static_docker is not None:
                 _write_record_service_docker_shim(stage_dir / "shim_bin", run_id, cname, ep.fast_innodb_shared_path)
                 enable_rec_dood = True
-        no_proxy = os.environ.get("no_proxy") or "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,goproxy.cn,mirrors.aliyun.com,registry.npmmirror.com"
+        base_no_proxy = os.environ.get("no_proxy") or "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+        cn_bypass = "goproxy.cn,mirrors.aliyun.com,mirrors.cloud.tencent.com,pypi.tuna.tsinghua.edu.cn,registry.npmmirror.com,npmmirror.com,rsproxy.cn,maven.aliyun.com"
+        no_proxy = ",".join(dict.fromkeys([x.strip() for x in (base_no_proxy + "," + cn_bypass).split(",") if x.strip()]))
 
         overrides: dict[str, str] = {
             "CARGO_NET_OFFLINE": "false",
