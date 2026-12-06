@@ -617,54 +617,51 @@ def _normalize_steps(
                 s_env["CWCI_CACHE_PATHS"] = str(w.get("path") or "")
                 rewritten["name"] = step.get("name") or "[hermetic-cache-save] actions/cache/save"
                 rewritten["run"] = (
-                    "python3 - <<'PY_CWCI_CACHE_SAVE'\n"
-                    "import glob, hashlib, os, subprocess\n"
-                    "cdir = '/_cwci_job_cache' if os.path.isdir('/_cwci_job_cache') else '/tmp/_cwci_job_cache'\n"
-                    "os.makedirs(cdir, exist_ok=True)\n"
-                    "key = os.environ.get('CWCI_CACHE_KEY', 'default').strip()\n"
-                    "h = hashlib.sha256(key.encode('utf-8')).hexdigest()[:24]\n"
-                    "matched = []\n"
-                    "for pat in os.environ.get('CWCI_CACHE_PATHS', '').splitlines():\n"
-                    "    pat = pat.strip()\n"
-                    "    if not pat or pat.startswith('!'):\n"
-                    "        continue\n"
-                    "    for m in glob.glob(pat, recursive=True):\n"
-                    "        if os.path.exists(m):\n"
-                    "            matched.append(m)\n"
-                    "if matched:\n"
-                    "    tar_p = os.path.join(cdir, h + '.tar')\n"
-                    "    tmp_p = tar_p + f'.tmp.{os.getpid()}'\n"
-                    "    subprocess.run(['tar', '-cf', tmp_p, *sorted(set(matched))], check=False)\n"
-                    "    if os.path.isfile(tmp_p):\n"
-                    "        os.replace(tmp_p, tar_p)\n"
-                    "        print(f'[cwci-local-cache] saved {len(matched)} path(s) for key={key}')\n"
-                    "PY_CWCI_CACHE_SAVE\n"
+                    '_cwci_cdir="/_cwci_job_cache"\n'
+                    '[ -d "$_cwci_cdir" ] || _cwci_cdir="/tmp/_cwci_job_cache"\n'
+                    'mkdir -p "$_cwci_cdir"\n'
+                    '_cwci_key="${CWCI_CACHE_KEY:-default}"\n'
+                    "_cwci_h=$(printf '%s' \"$_cwci_key\" | sha256sum | cut -c1-24)\n"
+                    "_cwci_list=$(mktemp)\n"
+                    'shopt -s globstar nullglob 2>/dev/null || true\n'
+                    'while IFS= read -r _cwci_pat; do\n'
+                    "  _cwci_pat=$(printf '%s' \"$_cwci_pat\" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')\n"
+                    '  [ -z "$_cwci_pat" ] && continue\n'
+                    '  case "$_cwci_pat" in "!"*) continue ;; esac\n'
+                    '  for _cwci_m in $_cwci_pat; do\n'
+                    '    [ -e "$_cwci_m" ] && printf "%s\\n" "$_cwci_m" >> "$_cwci_list"\n'
+                    "  done\n"
+                    'done <<< "${CWCI_CACHE_PATHS:-}"\n'
+                    'shopt -u globstar nullglob 2>/dev/null || true\n'
+                    'if [ -s "$_cwci_list" ]; then\n'
+                    '  sort -u "$_cwci_list" | tar -cf "$_cwci_cdir/$_cwci_h.tar.tmp.$$" -T - && mv -f "$_cwci_cdir/$_cwci_h.tar.tmp.$$" "$_cwci_cdir/$_cwci_h.tar"\n'
+                    '  echo "[cwci-local-cache] saved cache for key=$_cwci_key"\n'
+                    "fi\n"
+                    'rm -f "$_cwci_list"\n'
                 )
             else:
                 s_env["CWCI_CACHE_FAIL_MISS"] = str(w.get("fail-on-cache-miss") or "false")
                 s_env["CWCI_CACHE_LOOKUP_ONLY"] = str(w.get("lookup-only") or "false")
                 rewritten["name"] = step.get("name") or "[hermetic-cache-restore] actions/cache/restore"
                 rewritten["run"] = (
-                    "python3 - <<'PY_CWCI_CACHE_RESTORE'\n"
-                    "import hashlib, os, subprocess, sys\n"
-                    "cdir = '/_cwci_job_cache' if os.path.isdir('/_cwci_job_cache') else '/tmp/_cwci_job_cache'\n"
-                    "key = os.environ.get('CWCI_CACHE_KEY', 'default').strip()\n"
-                    "h = hashlib.sha256(key.encode('utf-8')).hexdigest()[:24]\n"
-                    "tar_p = os.path.join(cdir, h + '.tar')\n"
-                    "gh_out = os.environ.get('GITHUB_OUTPUT', '')\n"
-                    "hit = os.path.isfile(tar_p)\n"
-                    "if hit and os.environ.get('CWCI_CACHE_LOOKUP_ONLY', '').strip().lower() != 'true':\n"
-                    "    subprocess.run(['tar', '-xf', tar_p], check=True)\n"
-                    "    print(f'[cwci-local-cache] restored key={key}')\n"
-                    "if gh_out:\n"
-                    "    with open(gh_out, 'a', encoding='utf-8') as f:\n"
-                    "        f.write(f\"cache-hit={'true' if hit else 'false'}\\n\")\n"
-                    "        if hit:\n"
-                    "            f.write(f'cache-matched-key={key}\\n')\n"
-                    "if not hit and os.environ.get('CWCI_CACHE_FAIL_MISS', '').strip().lower() == 'true':\n"
-                    "    print(f'Failed to restore cache entry for key={key}', file=sys.stderr)\n"
-                    "    sys.exit(1)\n"
-                    "PY_CWCI_CACHE_RESTORE\n"
+                    '_cwci_cdir="/_cwci_job_cache"\n'
+                    '[ -d "$_cwci_cdir" ] || _cwci_cdir="/tmp/_cwci_job_cache"\n'
+                    '_cwci_key="${CWCI_CACHE_KEY:-default}"\n'
+                    "_cwci_h=$(printf '%s' \"$_cwci_key\" | sha256sum | cut -c1-24)\n"
+                    '_cwci_tar="$_cwci_cdir/$_cwci_h.tar"\n'
+                    'if [ -f "$_cwci_tar" ]; then\n'
+                    '  if [ "${CWCI_CACHE_LOOKUP_ONLY:-false}" != "true" ]; then\n'
+                    '    tar -xf "$_cwci_tar"\n'
+                    '    echo "[cwci-local-cache] restored key=$_cwci_key"\n'
+                    "  fi\n"
+                    '  [ -n "${GITHUB_OUTPUT:-}" ] && { echo "cache-hit=true"; echo "cache-matched-key=$_cwci_key"; } >> "$GITHUB_OUTPUT"\n'
+                    "else\n"
+                    '  [ -n "${GITHUB_OUTPUT:-}" ] && echo "cache-hit=false" >> "$GITHUB_OUTPUT"\n'
+                    '  if [ "${CWCI_CACHE_FAIL_MISS:-false}" = "true" ]; then\n'
+                    '    echo "Failed to restore cache entry for key=$_cwci_key" >&2\n'
+                    "    exit 1\n"
+                    "  fi\n"
+                    "fi\n"
                 )
             rewritten["env"] = s_env
             rule_notes.append(f"R4: rewrote `{uses}` to hermetic shared-volume tar cache")
