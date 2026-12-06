@@ -149,17 +149,17 @@ class Tier1GatesAndPathsTest(unittest.TestCase):
                 lambda p: {},
             ),
         )
-        # > 30 files rejected (while 29-file cascading streaks like sqlx are allowed)
+        # > 60 files rejected (while 59-file cascading streaks / large refactors are allowed)
         self.assertIsNone(
             commit_range.compare_reason(
-                {"status": "ahead", "files": [{"changes": 5} for _ in range(29)], "total_commits": 1, "commits": [{"sha": "a", "parents": [{}]}]},
+                {"status": "ahead", "files": [{"changes": 5} for _ in range(59)], "total_commits": 1, "commits": [{"sha": "a", "parents": [{}]}]},
                 lambda p: {},
             ),
         )
         self.assertIn(
-            "more than 30 files",
+            "more than 60 files",
             commit_range.compare_reason(
-                {"status": "ahead", "files": [{"changes": 5} for _ in range(31)], "total_commits": 1, "commits": [{"sha": "a", "parents": [{}]}]},
+                {"status": "ahead", "files": [{"changes": 5} for _ in range(61)], "total_commits": 1, "commits": [{"sha": "a", "parents": [{}]}]},
                 lambda p: {},
             ),
         )

@@ -574,6 +574,42 @@ def contexts(row, source, files, diagnostic):
     return result
 
 
+def _parse_followup_query(raw_q: str):
+    """Parse file paths, line anchors, and :: / . qualified symbol names from LLM missing_queries."""
+    q = raw_q.strip()
+    target_line = None
+    if ":" in q and "::" not in q.rsplit(":", 1)[1] and q.rsplit(":", 1)[1].isdecimal():
+        q, ln_s = q.rsplit(":", 1)
+        target_line = max(0, int(ln_s) - 1)
+    path_hint = None
+    symbols = []
+    if "::" in q:
+        parts = [p.strip() for p in q.split("::") if p.strip()]
+        if parts and ("/" in parts[0] or "." in parts[0]):
+            path_hint = parts[0].lstrip("./")
+            tail_parts = parts[1:]
+        else:
+            tail_parts = parts
+        for tp in reversed(tail_parts):
+            for sub in reversed(tp.split(".")):
+                sub = sub.strip("()")
+                if re.fullmatch(r"[A-Za-z_]\w{2,}", sub) and sub not in symbols:
+                    symbols.append(sub)
+        if not path_hint and parts:
+            path_hint = parts[0].lstrip("./")
+    else:
+        clean = q.lstrip("./")
+        path_hint = clean
+        if re.fullmatch(r"[A-Za-z_]\w{2,}", clean):
+            symbols.append(clean)
+        elif "." in clean and "/" not in clean:
+            for sub in reversed(clean.split(".")):
+                sub = sub.strip("()")
+                if re.fullmatch(r"[A-Za-z_]\w{2,}", sub) and sub not in symbols:
+                    symbols.append(sub)
+    return path_hint or "", target_line, symbols
+
+
 def followup_contexts(row, source, queries, existing, changed_paths=()):
     """Retrieve bounded commit-addressed source windows for missing intermediate hops."""
     trees = {side: source.tree(row[side]) for side in ("wrong", "right")}
@@ -583,33 +619,31 @@ def followup_contexts(row, source, queries, existing, changed_paths=()):
     changed_dirs = {str(Path(p).parent) for p in changed_paths if "/" in p}
     added = []
     blobs_fetched = 0
-    for raw_q in (queries or [])[:4]:
-        if not isinstance(raw_q, str) or not raw_q.strip() or blobs_fetched >= 6:
+    for raw_q in (queries or [])[:6]:
+        if not isinstance(raw_q, str) or not raw_q.strip() or blobs_fetched >= 16:
             continue
-        q = raw_q.strip()
-        target_line = None
-        if ":" in q and q.rsplit(":", 1)[1].isdecimal():
-            q, ln_s = q.rsplit(":", 1)
-            target_line = max(0, int(ln_s) - 1)
-        clean = q.lstrip("./")
-        candidates = [p for p in (trees["wrong"] or trees["right"])
-                      if p == clean or p.endswith("/" + clean) or Path(p).name == clean or Path(p).stem == clean]
-        symbol = clean if not candidates and re.fullmatch(r"[A-Za-z_]\w{3,}", clean) else None
-        if symbol:
-            pool = [p for p in (trees["wrong"] or trees["right"])
+        clean, target_line, symbols = _parse_followup_query(raw_q)
+        primary_tree = trees["wrong"] or trees["right"]
+        candidates = []
+        if clean:
+            candidates = [p for p in primary_tree
+                          if p == clean or p.endswith("/" + clean) or Path(p).name == clean or Path(p).stem == clean]
+        symbol = symbols[0] if symbols else None
+        if not candidates and symbols:
+            pool = [p for p in primary_tree
                     if CODE.search(p) and not TESTFILE.search(p)
                     and (not changed_dirs or any(p.startswith(d + "/") for d in changed_dirs))]
-            if len(pool) < 6:
-                pool = [p for p in (trees["wrong"] or trees["right"]) if CODE.search(p) and not TESTFILE.search(p)]
-            for p in pool[:12]:
+            if len(pool) < 12:
+                pool = [p for p in primary_tree if CODE.search(p) and not TESTFILE.search(p)]
+            for p in pool[:32]:
                 oid = trees["wrong"].get(p) or trees["right"].get(p)
                 if not oid:
                     continue
                 blobs_fetched += 1
                 text = source.blob(oid)
-                if symbol in text:
+                if any(sym in text for sym in symbols):
                     candidates.append(p)
-                    if len(candidates) >= 2 or blobs_fetched >= 6:
+                    if len(candidates) >= 2 or blobs_fetched >= 16:
                         break
         for path in candidates[:2]:
             for side in ("wrong", "right"):
@@ -621,9 +655,13 @@ def followup_contexts(row, source, queries, existing, changed_paths=()):
                 if not lines:
                     continue
                 pos = target_line if target_line is not None and target_line < len(lines) else 0
-                if target_line is None and symbol:
-                    pos = next((idx for idx, l in enumerate(lines) if symbol in l), 0)
-                width = 80
+                if target_line is None and symbols:
+                    for sym in symbols:
+                        hit = next((idx for idx, l in enumerate(lines) if sym in l), None)
+                        if hit is not None:
+                            pos = hit
+                            break
+                width = 120
                 start = max(0, min(len(lines) - width, pos - width // 2))
                 stop = min(start + width, len(lines))
                 first_line = start + 1
@@ -1033,9 +1071,9 @@ def hard_topology_dispatch_bonus(row: dict) -> float:
     cross_layer = bool(row.get("cross_layer_edit") or row.get("cross_arch_or_multimod"))
 
     if has_svc:
-        bonus += 8.0
+        bonus += 10.0
     if wf_cnt >= 2 or multi_jobs:
-        bonus += 6.0
+        bonus += 12.0
     if streak >= 3:
         bonus += 6.0
     elif streak == 2:
@@ -1043,24 +1081,29 @@ def hard_topology_dispatch_bonus(row: dict) -> float:
     if disjoint is not None:
         try:
             dr = float(disjoint)
-            if dr >= 0.5:
+            if dr >= 0.65:
+                bonus += 10.0
+            elif dr >= 0.5:
                 bonus += 6.0
             elif dr >= 0.34:
                 bonus += 3.0
         except (TypeError, ValueError):
             pass
     if cross_layer:
-        bonus += 4.0
+        bonus += 6.0
     if str(row.get("repository", "")).casefold() in SYSTEM_SEED_REPOS:
-        bonus += 8.0
+        bonus += 12.0
 
-    # Strongly prioritize #08-caliber large multi-file non-test diffs where 150-step agents fail
+    # Strongly prioritize heavy multi-file non-test diffs where 150-step agents genuinely fail (0.0)
     nt_lines_raw = row.get("non_test_lines_count")
     nt_files_raw = row.get("non_test_files_count")
+    ntl = int(nt_lines_raw or 0) if nt_lines_raw is not None else 0
+    ntf = int(nt_files_raw or 0) if nt_files_raw is not None else 0
     if nt_lines_raw is not None:
-        ntl = int(nt_lines_raw or 0)
         if ntl >= 300:
-            bonus += 28.0
+            bonus += 32.0
+        elif ntl >= 250:
+            bonus += 26.0
         elif ntl >= 150:
             bonus += 20.0
         elif ntl >= 80:
@@ -1068,11 +1111,12 @@ def hard_topology_dispatch_bonus(row: dict) -> float:
         elif 0 < ntl < 50:
             bonus -= 18.0
     if nt_files_raw is not None:
-        ntf = int(nt_files_raw or 0)
         if ntf >= 6:
-            bonus += 12.0
+            bonus += 14.0
         elif ntf >= 4:
             bonus += 6.0
+    if ntl >= 250 and ntf >= 6:
+        bonus += 14.0
 
     # Demote 1-shot, single-workflow, single-job, zero-service tasks whose failure log directly pinpoints edited files
     if streak <= 1 and wf_cnt <= 1 and not multi_jobs and not has_svc:
@@ -2083,14 +2127,37 @@ ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 SEMANTIC_VERSION = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
 
+def _match_signature_in_logs(sig: str, logs: str) -> str | None:
+    """Match a miner failure signature against ANSI-cleaned logs, expanding <workspace> placeholders."""
+    if not sig:
+        return None
+    if sig in logs:
+        return sig
+    if "<workspace>" in sig:
+        pat = re.escape(sig).replace(
+            re.escape("<workspace>"),
+            r"(?:/home/runner/work/[^/\s'\":]+/[^/\s'\":]+|/github/workspace|/workspace|/app|[^\s'\":]+)",
+        )
+        m = re.search(pat, logs)
+        if m:
+            return m.group(0)
+    return None
+
+
 def semantic_packet_evidence(row, minimum):
     for source in sorted(set(row["workflows"].values())):
         c = read(Path(source))
         if pair_key(c) != pair_key(row):
             continue
         diff = Path(c["patch"]).read_text(errors="replace")
-        if SKIP.search(diff) or assess(c).get("level") == "suppression_review_required":
+        if SKIP.search(diff):
             continue
+        assessment = assess(c)
+        suppression_paths = (
+            assessment.get("suppression_paths")
+            if assessment.get("level") == "suppression_review_required"
+            else None
+        )
         target = c["target_job"]
         for wf in c["workflows"]:
             if not any(j["id"]==target["right_job"] and j["conclusion"]=="success" for j in wf.get("repair_jobs",[])):
@@ -2105,13 +2172,25 @@ def semantic_packet_evidence(row, minimum):
             if hashlib.sha256(raw).hexdigest()!=job.get("log_sha256"):
                 continue
             logs = ANSI_ESCAPE_RE.sub("", raw.decode(errors="replace"))
-            fragments=[s for group in c.get("signatures",[]) for s in group if len(s)>12 and s in logs]
-            if not fragments or not all(any(s and s in logs for s in group) for group in c["signatures"]):
+            matched_groups = []
+            fragments = []
+            for group in c.get("signatures", []):
+                group_hit = False
+                for s in group:
+                    if not s:
+                        continue
+                    matched = _match_signature_in_logs(s, logs)
+                    if matched:
+                        group_hit = True
+                        if len(matched) > 12:
+                            fragments.append(matched)
+                matched_groups.append(group_hit)
+            if not fragments or not all(matched_groups):
                 continue
             snippets=[]
-            for fragment in fragments[:5]:
+            for fragment in list(dict.fromkeys(fragments))[:6]:
                 i=logs.rfind(fragment)
-                snippets.append(logs[max(0,i-350):i+650])
+                snippets.append(logs[max(0,i-600):i+1200])
             reader = Sources(row["repository"], directory(row,"builds")/"source.git",
                                      STORE/"semantic-source-cache"/row["repository"].replace("/", "__"),
                                      mirror=STORE/"semantic-git-mirrors"/(row["repository"].replace("/", "__")+".git"))
@@ -2126,10 +2205,12 @@ def semantic_packet_evidence(row, minimum):
             full_diag = "\n".join([*fragments, *snippets])
             parsed_files = diff_files(diff)
             excerpts = contexts(row, reader, parsed_files, full_diag)
-            clipped_diff = prioritize_diff(diff, full_diag, 65000)
+            clipped_diff = prioritize_diff(diff, full_diag, 110000)
             packet = dict(title=c.get("title",""), repository=row["repository"], wrong=row["wrong"], right=row["right"],
-                          diff=clipped_diff, diff_clipped=len(diff)>65000, logs=snippets, diagnostics=list(dict.fromkeys(fragments)), source_context=excerpts,
+                          diff=clipped_diff, diff_clipped=len(diff)>110000, logs=snippets, diagnostics=list(dict.fromkeys(fragments)), source_context=excerpts,
                           visible_effective_lines=visible, source_deferred=reader.remote_deferred)
+            if suppression_paths:
+                packet["suppression_paths"] = suppression_paths
             return packet, dict(failure=job["log"], repair=c["patch"], _reader=reader, _changed_paths=list(parsed_files))
     return None, None
 

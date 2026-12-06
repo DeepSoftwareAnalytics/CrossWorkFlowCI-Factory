@@ -264,6 +264,72 @@ class ReviewTests(unittest.TestCase):
         extra = followup_contexts(ROW, src, ["dispatchAggregate"], excerpts, ["src/min.ts"])
         self.assertTrue(any(e["path"] == "src/dispatcher.ts" for e in extra))
 
+    def test_workspace_signature_matching_and_qualified_followup_queries(self):
+        from unittest.mock import Mock
+        from cwci.auditor import _match_signature_in_logs, _parse_followup_query, followup_contexts, hard_topology_dispatch_bonus
+        log_text = (
+            "2026-04-12T10:00:00Z error TS6307: File "
+            "'/home/runner/work/ethereumjs/ethereumjs/packages/beacon-light/test/fixtures/syntheticCommittee.ts' "
+            "is not listed within the file list of project '/home/runner/work/ethereumjs/ethereumjs/tsconfig.json'"
+        )
+        sig = "error TS6307: File '<workspace>/packages/beacon-light/test/fixtures/syntheticCommittee.ts' is not listed"
+        matched = _match_signature_in_logs(sig, log_text)
+        self.assertIsNotNone(matched)
+        self.assertIn("/home/runner/work/ethereumjs/ethereumjs/packages/beacon-light", matched)
+
+        path_hint, ln, syms = _parse_followup_query("src/langbot/pkg/persistence/mgr.py::PersistenceManager.tenant_scope")
+        self.assertEqual(path_hint, "src/langbot/pkg/persistence/mgr.py")
+        self.assertIsNone(ln)
+        self.assertEqual(syms[0], "tenant_scope")
+
+        path_hint2, ln2, syms2 = _parse_followup_query("ReportEvents::REPORT_POST_SAVE")
+        self.assertIsNone(ln2)
+        self.assertIn("REPORT_POST_SAVE", syms2)
+
+        src = Mock()
+        src.tree.return_value = {"src/langbot/pkg/persistence/mgr.py": "b_mgr", "app/ReportEvents.php": "b_ev"}
+        blobs = {
+            "b_mgr": "\n".join([f"# line {i}" for i in range(1, 150)] + ["def tenant_scope(self):", "    return 1"]),
+            "b_ev": "class ReportEvents {\n    public const REPORT_POST_SAVE = 'report.post_save';\n}\n",
+        }
+        src.blob.side_effect = lambda oid: blobs[oid]
+        extra = followup_contexts(
+            ROW, src,
+            ["src/langbot/pkg/persistence/mgr.py::PersistenceManager.tenant_scope", "ReportEvents::REPORT_POST_SAVE"],
+            [], ["src/langbot/pkg/api/mcp/server.py"],
+        )
+        paths = {e["path"] for e in extra}
+        self.assertIn("src/langbot/pkg/persistence/mgr.py", paths)
+        self.assertIn("app/ReportEvents.php", paths)
+
+        elite_bonus = hard_topology_dispatch_bonus({
+            "repository": "python/cpython",
+            "multi_failed_jobs": True,
+            "log_patch_disjoint_ratio": 0.75,
+            "non_test_lines_count": 320,
+            "non_test_files_count": 8,
+        })
+        small_bonus = hard_topology_dispatch_bonus({
+            "repository": "other/small",
+            "multi_failed_jobs": False,
+            "log_patch_disjoint_ratio": 0.1,
+            "non_test_lines_count": 40,
+            "non_test_files_count": 2,
+        })
+        self.assertGreater(elite_bonus, small_bonus + 70.0)
+
+        repo_root = Path(__file__).resolve().parents[1]
+        default_cfg = json.loads((repo_root / "configs" / "mining.default.json").read_text())
+        sys_cfg = json.loads((repo_root / "configs" / "mining.systems_60d.json").read_text())
+        self.assertEqual(default_cfg["mining"]["pages_per_event"], 15)
+        self.assertEqual(default_cfg["mining"]["max_pairs_to_inspect_per_repo"], 40)
+        self.assertEqual(default_cfg["mining"]["diff_limits"]["max_files"], 60)
+        self.assertEqual(default_cfg["mining"]["diff_limits"]["max_merge_files"], 30)
+        self.assertEqual(sys_cfg["window"]["rolling_days"], 88)
+        self.assertEqual(sys_cfg["mining"]["diff_limits"]["max_changes"], 4000)
+        self.assertEqual(sys_cfg["mining"]["diff_limits"]["max_files"], 60)
+        self.assertEqual(sys_cfg["mining"]["diff_limits"]["max_merge_files"], 30)
+
 
 # === [test_harbor_review_scope.py] ===
 from concurrent.futures import ThreadPoolExecutor

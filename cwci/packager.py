@@ -1725,9 +1725,20 @@ def run_image_queue(follow, *, workers_override=None, boost=False):
                     min_cat_active = min((active_cats.get(c, 0) for c in cats), default=0) if cats else 0
                     nt_lines = int(r.get("non_test_lines_count") or 0)
                     nt_files = int(r.get("non_test_files_count") or 0)
+                    multi_jobs = bool(r.get("multi_failed_jobs")) or len(r.get("workflows") or ()) >= 2
+                    try:
+                        disjoint_ratio = float(r.get("log_patch_disjoint_ratio") or 0.0)
+                    except (TypeError, ValueError):
+                        disjoint_ratio = 0.0
+                    is_elite_hard = (
+                        (nt_lines >= 250 and nt_files >= 6)
+                        or (multi_jobs and (nt_lines >= 150 or nt_files >= 5))
+                        or (disjoint_ratio >= 0.5 and nt_lines >= 150 and nt_files >= 4)
+                    )
                     diff_tier = (
-                        0 if (nt_lines >= 150 or nt_files >= 8)
-                        else (1 if (nt_lines >= 100 or nt_files >= 5) else 2)
+                        0 if is_elite_hard
+                        else (1 if (nt_lines >= 150 or nt_files >= 8)
+                              else (2 if (nt_lines >= 100 or nt_files >= 5) else 3))
                     )
                     return (
                         active_repos.get(r["repository"], 0) >= 2,

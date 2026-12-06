@@ -2005,6 +2005,7 @@ def record_once_freeze_image(
         docker_cmd = [
             "docker", "run", "-d",
             "--name", cname,
+            "--entrypoint", "",
             "--label", "cwci.gha=1",
             "--label", f"cwci.gha.run={run_id}",
             "--cpus", os.environ.get("CWCI_GHA_JOB_CPUS", "8"),
@@ -2735,6 +2736,7 @@ def build_gha_incremental_overlay(
         docker_cmd = [
             "docker", "run", "-d",
             "--name", cname,
+            "--entrypoint", "",
             "--label", "cwci.gha=1",
             "--label", f"cwci.gha.run={run_id}",
             "--cpus", "6",
