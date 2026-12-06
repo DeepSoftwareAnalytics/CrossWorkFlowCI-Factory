@@ -514,7 +514,9 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
             "for _mpv in $_CWCI_MPVS; do "
             "(cd \"$_udir\" && UV_PROJECT_ENVIRONMENT=\"/tmp/_cwci_uv_${_mpv}\" UV_PYTHON_DOWNLOADS=automatic timeout 120 uv sync --python \"$_mpv\" --all-groups --frozen --no-install-project || true); "
             "rm -rf \"/tmp/_cwci_uv_${_mpv}\"; done; "
-            "done; fi"
+            "done; "
+            "grep -hoE 'uv pip install [^\\n;&|]+' .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null | grep -vE '\\-e\\b| \\.$' | sort -u | head -n 4 | while IFS= read -r _upcmd; do "
+            "(UV_PYTHON_DOWNLOADS=automatic timeout 150 sh -c \"$_upcmd\" || true); done; fi"
         )
         lines.append("if [ -f pyproject.toml ]; then "
                      "(command -v uv >/dev/null 2>&1 && timeout 150 uv pip install --python /opt/venv/bin/python -e '.[dev,test]' || "
@@ -3926,7 +3928,7 @@ def build_gha_image(
                     log.write(f"[cwci-gha] warning: base_fn failed for service image {svc_img}: {exc}; trying direct docker pull\n")
                     direct = subprocess.run(
                         ["docker", "pull", pull_ref],
-                        stdout=log, stderr=subprocess.STDOUT, timeout=120,
+                        stdout=log, stderr=subprocess.STDOUT, timeout=240,
                     )
                     if direct.returncode == 0:
                         svc_overrides[re.escape(svc_img)] = pull_ref

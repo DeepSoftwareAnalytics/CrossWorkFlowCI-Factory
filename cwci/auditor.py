@@ -1740,15 +1740,15 @@ def collect(*, publish=True):
                     rec_min = int(sem_doc.get("minimum") or 0)
                     if rec_min > 0 and rec_min <= min_eff_lines:
                         queue = "excluded_outside_scope"
-        # Hard floor on non-accepted build_ready tasks: block small <150L / <4F tasks even if LLM said hard.
+        # Hard floor on non-accepted build_ready tasks: block tiny tasks even if LLM said hard,
+        # while preserving verdaccio-caliber (127L) multi-job / service-sidecar / deep-kernel monsters.
         if queue == "build_ready" and pair_key(row) not in accepted_keys and (nt_lines > 0 or nt_files > 0):
             meets_ultra_floor = bool(
                 (nt_lines >= 150 and nt_files >= 4)
                 or (
-                    row.get("is_deep_kernel")
-                    and nt_lines >= 120
-                    and nt_files >= 4
-                    and (streak >= 3 or row.get("multi_failed_jobs"))
+                    (row.get("multi_failed_jobs") or row.get("has_service_sidecar") or row.get("is_deep_kernel"))
+                    and nt_lines >= 110
+                    and nt_files >= 3
                 )
             )
             if not meets_ultra_floor:
