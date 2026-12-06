@@ -257,7 +257,7 @@ class Citations:
         # Always serialize metadata, diagnostics, logs, and source_context BEFORE diff
         # so argv/prompt byte budgets never truncate CI failure logs on 500-1500L PRs.
         ordered = {}
-        for k in ("title", "repository", "wrong", "right", "visible_effective_lines", "diff_clipped", "source_deferred", "suppression_paths"):
+        for k in ("title", "repository", "wrong", "right", "mining_path", "fail_streak", "seesaw", "multi_failed_jobs", "visible_effective_lines", "diff_clipped", "source_deferred", "suppression_paths"):
             if k in self.packet:
                 ordered[k] = self.packet[k]
         ordered["diagnostics"] = self.diags
@@ -1121,8 +1121,10 @@ def hard_topology_dispatch_bonus(row: dict) -> float:
         bonus += 10.0
     if wf_cnt >= 2 or multi_jobs:
         bonus += 12.0
-    if streak >= 3:
-        bonus += 14.0
+    if streak >= 5:
+        bonus += 24.0
+    elif streak >= 3:
+        bonus += 16.0
     elif streak == 2:
         bonus += 8.0
     if cross_layer:
@@ -1626,6 +1628,21 @@ def collect(*, publish=True):
         key = pair_key(row)
         rev = reviews.get(key)
         queue = difficulty_route(rev)
+        is_cascade_or_stier = bool(
+            int(row.get("fail_streak", 1) or 1) >= 3
+            or row.get("seesaw")
+            or (int(row.get("non_test_lines_count") or 0) >= 350 and int(row.get("non_test_files_count") or 0) >= 4)
+            or (row.get("multi_failed_jobs") and int(row.get("non_test_lines_count") or 0) >= 200)
+        )
+        # Re-open stale-rubric `simple` verdicts ONLY for multi-commit cascade (`streak>=3`/`seesaw`) & S-tier
+        # (`>=350L` / `multi_failed_jobs`) candidates that were previously misclassified from Layer-1 logs alone.
+        if (
+            queue == "excluded_simple"
+            and is_cascade_or_stier
+            and isinstance(rev, dict)
+            and rev.get("rubric_version") != RUBRIC_VERSION
+        ):
+            queue = "pending_causal_review"
         if queue == "build_ready" and row.get("single_file_core") and int(row.get("non_test_files_count", 2) or 0) == 1:
             chain_len = len(set((rev or {}).get("dependency_chain") or ()))
             if chain_len < 3:
@@ -1938,8 +1955,14 @@ def run_review_queue(follow):
             def _is_stier_row(r):
                 ntl = int(r.get("non_test_lines_count") or 0)
                 ntf = int(r.get("non_test_files_count") or 0)
+                st = int(r.get("fail_streak", 1) or 1)
                 mj = bool(r.get("multi_failed_jobs")) or len(r.get("workflows") or ()) >= 2
-                return (ntl >= 350 and ntf >= 4) or (mj and ntl >= 200 and ntf >= 3)
+                return (
+                    (ntl >= 350 and ntf >= 4)
+                    or (mj and ntl >= 200 and ntf >= 3)
+                    or (st >= 3 and ntl >= 150 and ntf >= 4)
+                    or bool(r.get("seesaw"))
+                )
 
             ordered_ready = sorted(
                 queue["build_ready"],
@@ -2209,6 +2232,17 @@ nil guard), return decision="outside_scope" and document the piggybacked feature
 bug fixes (350-3000+ lines across 5+ modules/packages), or interface updates that are cohesively part of fixing the
 root cause across modules; large cohesive cross-package fixes with multi-job or behavioral test verification are
 prime decision="hard" candidates.
+MULTI-COMMIT CASCADE STREAK RULE (`fail_streak >= 3` or `mining_path == "path_b_streak_span"` or `seesaw == true`):
+When `fail_streak >= 3`, `mining_path == "path_b_streak_span"`, or `seesaw == true`, `wrong` is the FIRST failing commit
+(`first_fail_sha`) of a multi-commit human repair streak where the developer failed `fail_streak` consecutive CI runs before
+`right` finally passed! Because CI on `first_fail_sha` often aborted early at Layer-1 (e.g. an initial compile/type/snapshot
+error), the archived `logs` only show Layer-1 while the remaining cohesive changes across modules in `diff` resolve hidden
+Layer-2 / Layer-3 cascading test/contract failures enforced by the CI suite once Layer-1 passes:
+- Do NOT mark a `fail_streak >= 3` / `seesaw` multi-module fix `outside_scope` merely because Layer-2/3 modules in the same
+  subsystem were not yet reached in Layer-1's early-aborted log.
+- Do NOT mark a `fail_streak >= 3` / `seesaw` fix `simple` based solely on patching Layer-1's surface symptom when `diff`
+  cohesively modifies >= 4 substantive source modules (>= 150 lines) required for the full CI suite to pass; trace the
+  causal chain from the Layer-1 diagnostic into the coupled subsystem invariants and return decision="hard".
 For EACH adjacent edge specify its producer, consumer, the value/condition transmitted and how it
 causes the next observable behavior. Cite an exact substantive source line at its path and side,
 from an authenticated snippet or a diff hunk on that side. Cite distinct lines for distinct edges.
@@ -2326,6 +2360,8 @@ def semantic_packet_evidence(row, minimum):
             excerpts = contexts(row, reader, parsed_files, full_diag)
             clipped_diff = prioritize_diff(diff, full_diag, 95000)
             packet = dict(title=c.get("title",""), repository=row["repository"], wrong=row["wrong"], right=row["right"],
+                          mining_path=row.get("mining_path", ""), fail_streak=int(row.get("fail_streak", 1) or 1),
+                          seesaw=bool(row.get("seesaw", False)), multi_failed_jobs=bool(row.get("multi_failed_jobs", False)),
                           diff=clipped_diff, diff_clipped=len(diff)>95000, logs=snippets, diagnostics=list(dict.fromkeys(fragments)), source_context=excerpts,
                           visible_effective_lines=visible, source_deferred=reader.remote_deferred)
             if suppression_paths:
@@ -2414,7 +2450,7 @@ def check_result(result, packet, files):
             return None, "edge_disconnected_from_patch"
     elif packet["diff_clipped"] or packet.get("source_deferred") or not result["sufficient_change"].strip():
         return None, "incomplete_simple_evidence"
-    return dict(result,evidence=files,reviewer="semantic_model"), None
+    return dict(result, evidence=files, reviewer="semantic_model", rubric_version=RUBRIC_VERSION), None
 
 
 def verified(result, packet, files):
@@ -2658,8 +2694,14 @@ def run_semantic_queue(follow,workers):
                 old=read(report) if report.exists() else {}
                 ntl = int(row.get("non_test_lines_count") or 0)
                 ntf = int(row.get("non_test_files_count") or 0)
+                st_cnt = int(row.get("fail_streak", 1) or 1)
                 mj = bool(row.get("multi_failed_jobs")) or len(row.get("workflows") or ()) >= 2
-                is_stier = (ntl >= 350 and ntf >= 4) or (mj and ntl >= 200 and ntf >= 3)
+                is_stier = (
+                    (ntl >= 350 and ntf >= 4)
+                    or (mj and ntl >= 200 and ntf >= 3)
+                    or (st_cnt >= 3 and ntl >= 150 and ntf >= 4)
+                    or bool(row.get("seesaw"))
+                )
                 rubric_stale = (
                     bool(old.get("rubric_version"))
                     and old.get("rubric_version") != RUBRIC_VERSION
@@ -2690,7 +2732,9 @@ def run_semantic_queue(follow,workers):
                     key=lambda it: (
                         0 if ((int(it[0].get("non_test_lines_count") or 0) >= 350 and int(it[0].get("non_test_files_count") or 0) >= 4)
                               or ((bool(it[0].get("multi_failed_jobs")) or len(it[0].get("workflows") or ()) >= 2)
-                                  and int(it[0].get("non_test_lines_count") or 0) >= 200)) else 1,
+                                  and int(it[0].get("non_test_lines_count") or 0) >= 200)
+                              or (int(it[0].get("fail_streak", 1) or 1) >= 3 and int(it[0].get("non_test_lines_count") or 0) >= 150)) else 1,
+                        -min(int(it[0].get("fail_streak", 1) or 1), 9),
                         not bool(it[0].get("multi_failed_jobs")),
                         -int(it[0].get("non_test_lines_count") or 0),
                     )
