@@ -1167,6 +1167,10 @@ def _is_future_unreleased_runtime(dim_key: str, val: Any) -> bool:
         m = re.match(r"^3\.(\d+)\b", s)
         if m and int(m.group(1)) >= 14:
             return True
+    if "php" in k:
+        m = re.match(r"^8\.(\d+)\b", s)
+        if m and int(m.group(1)) >= 4:
+            return True
     return False
 
 
@@ -1178,6 +1182,8 @@ def _pick_representative_linux_matrix_val(dim_key: str, vals: list[Any]) -> Any:
         prefs = ("ubuntu-24.04", "ubuntu-latest", "ubuntu-22.04", "linux")
     elif "python" in k:
         prefs = ("3.12", "3.11", "3.10", "3.13")
+    elif "php" in k:
+        prefs = ("8.3", "8.2", "8.1")
     elif "node" in k:
         prefs = ("20", "22", "20.x", "22.x", "lts/*")
     elif "go" in k:
@@ -2044,6 +2050,36 @@ if ! command -v sccache >/dev/null 2>&1; then
 fi
 git config --system --add safe.directory '*' || true
 tar -xf /_cwci_stage/repair.tar -C /_rec/repo
+if [ -f /_rec/repo/.gitmodules ] && command -v python3 >/dev/null 2>&1; then
+  python3 - <<'PY_INIT_SUBMODS' 2>/dev/null || true
+import configparser, os, shutil, subprocess
+cfg = configparser.ConfigParser()
+cfg.read('/_rec/repo/.gitmodules', encoding='utf-8')
+repo_slug = {json.dumps(row['repository'])}
+for sec in cfg.sections():
+    sp = (cfg.get(sec, 'path', fallback='') or '').strip().strip('/')
+    url = (cfg.get(sec, 'url', fallback='') or '').strip()
+    if not sp or '..' in sp.split('/') or not url:
+        continue
+    if url.startswith(('../', './')):
+        url = os.path.normpath(os.path.join('https://github.com/' + repo_slug, url)).replace('https:/github.com/', 'https://github.com/')
+    elif url.startswith('git@github.com:'):
+        url = 'https://github.com/' + url[len('git@github.com:'):]
+    dst = f'/_rec/repo/{{sp}}'
+    if os.path.isdir(dst) and any(n != '.git' for n in os.listdir(dst)):
+        continue
+    shutil.rmtree(dst, ignore_errors=True)
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    subprocess.run(['git', 'clone', '--depth', '1', '--recursive', url, dst], timeout=180, check=False)
+    for gdir, dnames, fnames in os.walk(dst):
+        if '.git' in dnames:
+            shutil.rmtree(os.path.join(gdir, '.git'), ignore_errors=True)
+            dnames.remove('.git')
+        if '.git' in fnames:
+            try: os.remove(os.path.join(gdir, '.git'))
+            except OSError: pass
+PY_INIT_SUBMODS
+fi
 git -C /_rec/repo init -q --template= .
 git -C /_rec/repo symbolic-ref HEAD refs/heads/main
 git -C /_rec/repo -c core.hooksPath=/dev/null add -f -A
@@ -2052,8 +2088,8 @@ git -C /_rec/repo -c core.hooksPath=/dev/null -c commit.gpgSign=false -c gc.auto
 if find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
   npm install -g --force pnpm@{pnpm_ver} || true
   for pdir in $(find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null); do
-    (cd "$pdir" && timeout 120 pnpm fetch --frozen-lockfile || timeout 120 pnpm fetch || true)
-    (cd "$pdir" && timeout 120 pnpm install --frozen-lockfile --ignore-scripts || timeout 120 pnpm install --ignore-scripts || true)
+    (cd "$pdir" && timeout 120 pnpm fetch --frozen-lockfile --config.minimum-release-age=0 || timeout 120 pnpm fetch || true)
+    (cd "$pdir" && timeout 120 pnpm install --frozen-lockfile --ignore-scripts --config.minimum-release-age=0 || timeout 120 pnpm install --ignore-scripts || true)
   done
 fi
 if find /_rec/repo -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
@@ -2497,6 +2533,9 @@ echo "[cwci-record-once] Zero-leak assertions PASSED (orphan baseline commit=1, 
             "--change", "ENV GIT_DISCOVERY_ACROSS_FILESYSTEM=1",
             "--change", "ENV PNPM_STORE_DIR=/opt/npm-cache/pnpm-store",
             "--change", "ENV npm_config_store_dir=/opt/npm-cache/pnpm-store",
+            "--change", "ENV XDG_CACHE_HOME=/root/.cache",
+            "--change", "ENV npm_config_minimum_release_age=0",
+            "--change", "ENV PNPM_CONFIG_MINIMUM_RELEASE_AGE=0",
             "--change", "ENV npm_config_cache=/opt/npm-cache",
             "--change", "ENV npm_config_manage_package_manager_versions=false",
             "--change", "ENV PNPM_MANAGE_PACKAGE_MANAGER_VERSIONS=false",
@@ -3458,7 +3497,7 @@ def build_gha_image(
                 r"(?:\b(?:pytest|py\.test|unittest|tox|nox|vitest|jest|mocha|ava|tap|phpunit|pest|rspec|ctest|meson\s+test|nextest|depcheck|knip|madge|loom|miri)\b"
                 r"|\bcargo\s+(?:test|nextest)\b"
                 r"|\bgo\s+(?:test|run\s+[^\n]*test)\b"
-                r"|\b(?:npm|pnpm|yarn|bun)\s+(?:--[^\s]+\s+)*(?:run\s+)?test(?::[A-Za-z0-9_:-]+)?\b"
+                r"|\b(?:npm|pnpm|yarn|bun)\s+(?:--[^\s]+\s+)*(?:run\s+)?test(?:\b|:\S*)"
                 r"|\b(?:mvn|mvnw)\b(?![^\n]*(?:-DskipTests|-Dmaven\.test\.skip\s*=\s*true))[^\n]*\b(?:test|verify|package|install|check)\b"
                 r"|\b(?:gradle|gradlew)\b(?![^\n]*(?:-x\s+test|--exclude-task\s+test))[^\n]*\b(?:build|test|verify|check)\b"
                 r"|\bdotnet\s+test\b"

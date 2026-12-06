@@ -348,10 +348,12 @@ def _filter_matrix_non_linux(
                 if sv not in mapped:
                     mapped.append(sv)
             matrix[key] = mapped
-        elif key.lower() in ("php", "php-version", "php_version") and isinstance(matrix[key], list) and len(matrix[key]) > 1:
+        elif key.lower() in ("php", "php-version", "php_version") and isinstance(matrix[key], list) and matrix[key]:
             php83 = [v for v in matrix[key] if str(v).strip().startswith("8.3")]
-            if php83:
+            if php83 and len(matrix[key]) > 1:
                 matrix[key] = [php83[0]]
+            elif all(re.match(r"^8\.[4-9]\b", str(v).strip()) for v in matrix[key]):
+                matrix[key] = ["8.3"]
         elif (
             key.lower() in ("rust", "rust-version", "toolchain", "version")
             and isinstance(matrix[key], list)
@@ -525,8 +527,16 @@ def _normalize_steps(
                                 changed = True
                             if re.search(r"\bpnpm\s+(?:install|i)\b", ln) and "--offline" not in ln:
                                 ln = re.sub(r"\s+--registry(?:=|\s+)\S+", "", ln)
-                                extra_pnpm = "--offline --frozen-lockfile" if "frozen-lockfile" not in ln else "--offline"
-                                ln = re.sub(r"\bpnpm\s+(install|i)\b", rf"pnpm \1 {extra_pnpm}", ln)
+                                if "--frozen-lockfile" in ln:
+                                    ln = re.sub(r"\bpnpm\s+(install|i)\b", r"pnpm \1 --offline", ln, count=1)
+                                    ln = re.sub(r"--frozen-lockfile\b", "--frozen-lockfile --config.minimum-release-age=0", ln, count=1)
+                                else:
+                                    ln = re.sub(
+                                        r"\bpnpm\s+(install|i)\b",
+                                        r"pnpm \1 --offline --frozen-lockfile --config.minimum-release-age=0",
+                                        ln,
+                                        count=1,
+                                    )
                                 changed = True
                         lines.append(ln)
                 if changed:
@@ -785,6 +795,10 @@ def normalize_repo_workflows(
             _put_env("npm_config_store_dir", "/opt/npm-cache/pnpm-store")
         if "PNPM_STORE_DIR" not in img_env:
             _put_env("PNPM_STORE_DIR", "/opt/npm-cache/pnpm-store")
+        if "XDG_CACHE_HOME" not in img_env:
+            _put_env("XDG_CACHE_HOME", "/root/.cache")
+        _put_env("npm_config_minimum_release_age", "0")
+        _put_env("PNPM_CONFIG_MINIMUM_RELEASE_AGE", "0")
         _put_env("npm_config_manage_package_manager_versions", "false")
         _put_env("PNPM_MANAGE_PACKAGE_MANAGER_VERSIONS", "false")
         _put_env("npm_config_engine_strict", "false")
@@ -963,27 +977,39 @@ def normalize_repo_workflows(
                         "  srv.listen(hport, '127.0.0.1');\n"
                         "}\n"
                         "NODE_EOF\n"
-                        "nohup \"$NODE_BIN\" /tmp/_cwci_svc_bridge.js >/tmp/_cwci_svc_bridge.log 2>&1 &\n"
+                        "env -u RUNNER_TRACKING_ID setsid nohup \"$NODE_BIN\" /tmp/_cwci_svc_bridge.js </dev/null >/tmp/_cwci_svc_bridge.log 2>&1 &\n"
                         "\"$NODE_BIN\" -e '\n"
                         "const net = require(\"net\");\n"
                         f"const forwards = {fw_json};\n"
-                        "async function waitOne(host, port) {\n"
-                        "  for (let i = 0; i < 60; i++) {\n"
-                        "    const ok = await new Promise((res) => {\n"
-                        "      const s = net.connect(port, host);\n"
-                        "      s.once(\"connect\", () => { s.destroy(); res(true); });\n"
-                        "      s.once(\"error\", () => { s.destroy(); res(false); });\n"
-                        "      s.setTimeout(1000, () => { s.destroy(); res(false); });\n"
-                        "    });\n"
-                        "    if (ok) return;\n"
+                        "function probeOnce(host, port) {\n"
+                        "  return new Promise((res) => {\n"
+                        "    const s = net.connect(port, host);\n"
+                        "    let done = false;\n"
+                        "    const fin = (v) => { if (!done) { done = true; s.destroy(); res(v); } };\n"
+                        "    if (port === 3306) {\n"
+                        "      s.once(\"data\", (buf) => fin(buf && buf.length >= 4));\n"
+                        "    } else {\n"
+                        "      s.once(\"connect\", () => fin(true));\n"
+                        "    }\n"
+                        "    s.once(\"error\", () => fin(false));\n"
+                        "    s.setTimeout(1500, () => fin(false));\n"
+                        "  });\n"
+                        "}\n"
+                        "async function waitOne(host, port, stable) {\n"
+                        "  for (let i = 0; i < 75; i++) {\n"
+                        "    if (await probeOnce(host, port)) {\n"
+                        "      if (!stable) return;\n"
+                        "      await new Promise(r => setTimeout(r, 2500));\n"
+                        "      if (await probeOnce(host, port)) return;\n"
+                        "    }\n"
                         "    await new Promise(r => setTimeout(r, 1000));\n"
                         "  }\n"
                         "  throw new Error(\"Timed out waiting for service \" + host + \":\" + port);\n"
                         "}\n"
                         "(async () => {\n"
                         "  for (const [h, hp, cp] of forwards) {\n"
-                        "    await waitOne(h, cp);\n"
-                        "    await waitOne(\"127.0.0.1\", hp);\n"
+                        "    await waitOne(h, cp, cp === 3306 || cp === 5432);\n"
+                        "    await waitOne(\"127.0.0.1\", hp, false);\n"
                         "    console.log(\"[cwci R5] Bridged 127.0.0.1:\" + hp + \" -> \" + h + \":\" + cp);\n"
                         "  }\n"
                         "})().catch(e => { console.error(e); process.exit(1); });\n"

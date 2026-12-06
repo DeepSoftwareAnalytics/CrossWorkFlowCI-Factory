@@ -2082,6 +2082,55 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             self.assertEqual(doc["jobs"]["php-test"]["strategy"]["matrix"]["php"], ["8.3"])
             self.assertEqual(doc["jobs"]["rust-test"]["strategy"]["matrix"]["version"], ["stable"])
 
+    def test_v664_pnpm_offline_supply_chain_r5_setsid_php_pin_and_test_expr(self) -> None:
+        import inspect
+        import yaml
+        from cwci import gha_packager
+        from cwci.gha_engine.normalizer import normalize_repo_workflows
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            wfd = repo / ".github" / "workflows"
+            wfd.mkdir(parents=True)
+            (wfd / "ci.yml").write_text(
+                "on: [push]\n"
+                "jobs:\n"
+                "  mysql-suite:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    services:\n"
+                "      mysql:\n"
+                "        image: mysql:5.7\n"
+                "        ports: ['33306:3306']\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        php-version: ['8.5']\n"
+                "    steps:\n"
+                "      - run: pnpm install --registry=https://registry.npmjs.org\n"
+                "      - run: pnpm test:${{ matrix.suite }}\n",
+                encoding="utf-8",
+            )
+            out = Path(td) / "out"
+            normalize_repo_workflows(repo, out, online_record_mode=False)
+            doc = yaml.safe_load((out / "ci.yml").read_text(encoding="utf-8"))
+            self.assertEqual(doc["env"]["XDG_CACHE_HOME"], "/root/.cache")
+            self.assertEqual(doc["env"]["npm_config_minimum_release_age"], "0")
+            self.assertEqual(doc["jobs"]["mysql-suite"]["strategy"]["matrix"]["php-version"], ["8.3"])
+            bridge_run = doc["jobs"]["mysql-suite"]["steps"][0]["run"]
+            self.assertIn("env -u RUNNER_TRACKING_ID setsid nohup", bridge_run)
+            self.assertIn("cp === 3306", bridge_run)
+            pnpm_run = doc["jobs"]["mysql-suite"]["steps"][1]["run"]
+            self.assertIn("--offline --frozen-lockfile --config.minimum-release-age=0", pnpm_run)
+
+        self.assertTrue(gha_packager._is_future_unreleased_runtime("php-version", "8.5"))
+        self.assertFalse(gha_packager._is_future_unreleased_runtime("php-version", "8.3"))
+        self.assertEqual(gha_packager._pick_representative_linux_matrix_val("php-version", ["8.2", "8.3"]), "8.3")
+        bld_src = inspect.getsource(gha_packager.build_gha_image)
+        self.assertIn(r"test(?:\b|:\S*)", bld_src)
+        rec_src = inspect.getsource(gha_packager.record_once_freeze_image)
+        self.assertIn("PY_INIT_SUBMODS", rec_src)
+        self.assertIn("ENV XDG_CACHE_HOME=/root/.cache", rec_src)
+        self.assertIn("ENV npm_config_minimum_release_age=0", rec_src)
+
 
 if __name__ == "__main__":
     unittest.main()

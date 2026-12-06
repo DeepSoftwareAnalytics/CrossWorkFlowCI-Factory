@@ -1723,12 +1723,20 @@ def run_image_queue(follow, *, workers_override=None, boost=False):
                     r = item[0]
                     cats = r.get("hard_categories") or ()
                     min_cat_active = min((active_cats.get(c, 0) for c in cats), default=0) if cats else 0
+                    nt_lines = int(r.get("non_test_lines_count") or 0)
+                    nt_files = int(r.get("non_test_files_count") or 0)
+                    diff_tier = (
+                        0 if (nt_lines >= 150 or nt_files >= 8)
+                        else (1 if (nt_lines >= 100 or nt_files >= 5) else 2)
+                    )
                     return (
                         active_repos.get(r["repository"], 0) >= 2,
                         active_repos.get(r["repository"], 0) > 0,
                         item[4],
+                        diff_tier,
                         min_cat_active,
                         -(float(r.get("hard_score", r.get("priority_score", 0.0))) + hard_topology_dispatch_bonus(r)),
+                        -nt_lines,
                         -min(int(r.get("fail_streak", 1) or 1), 6),
                         item[3],
                         active_repos.get(r["repository"], 0),
