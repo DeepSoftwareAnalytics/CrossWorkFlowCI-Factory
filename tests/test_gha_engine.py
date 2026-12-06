@@ -2587,6 +2587,20 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             chk = subprocess.run(["bash", "-n"], input=link_steps[0]["run"], text=True, capture_output=True)
             self.assertEqual(chk.returncode, 0, f"post-checkout-links bash -n failed: {chk.stderr}")
 
+    def test_v733_airgap_shim_io_uring_seccomp_and_pnpm_ver_from_source_git(self) -> None:
+        from cwci.gha_engine.runner_engine import EnginePaths, ensure_airgap_docker_shim
+
+        with tempfile.TemporaryDirectory() as td:
+            ep = EnginePaths.from_env(root=Path(td) / "rt", shared_work_root=Path(td) / "work")
+            shim = ensure_airgap_docker_shim(ep)
+            txt = shim.read_text(encoding="utf-8")
+            self.assertIn("--security-opt seccomp=unconfined", txt)
+            self.assertIn("--internal", txt)
+
+        pkg_src = (Path(__file__).resolve().parents[1] / "cwci" / "gha_packager.py").read_text(encoding="utf-8")
+        self.assertIn('show", f"{row[\'right\']}:package.json"', pkg_src)
+        self.assertIn('npm install -g --force "pnpm@$_rec_pnpm_ver"', pkg_src)
+
 
 if __name__ == "__main__":
     unittest.main()

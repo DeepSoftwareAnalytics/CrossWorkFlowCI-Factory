@@ -136,7 +136,7 @@ elif [ "${{1:-}}" = "create" ]; then
     esac
   done
   shift 1
-  extra_args=(--label cwci.gha=1 --label "cwci.gha.run=$RUN_LABEL" --cpus "$JOB_CPUS" --memory "$JOB_MEM" --sysctl net.ipv6.conf.lo.disable_ipv6=0)
+  extra_args=(--label cwci.gha=1 --label "cwci.gha.run=$RUN_LABEL" --cpus "$JOB_CPUS" --memory "$JOB_MEM" --sysctl net.ipv6.conf.lo.disable_ipv6=0 --security-opt seccomp=unconfined)
   if [ -n "${{CWCI_GHA_JOB_CACHE_DIR:-}}" ] && [ -d "${{CWCI_GHA_JOB_CACHE_DIR}}" ]; then
     extra_args+=(-v "${{CWCI_GHA_JOB_CACHE_DIR}}:/_cwci_job_cache")
   fi

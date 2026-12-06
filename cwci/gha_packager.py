@@ -2064,9 +2064,22 @@ def record_once_freeze_image(
         fast_warm_flag = "1" if os.environ.get("CWCI_GHA_FAST_WARM", "1").strip().lower() not in ("0", "false", "no") else "0"
 
         pnpm_ver = "10"
+        pkg_json_txt = ""
         pkg_json = dest / "right" / "package.json"
         if pkg_json.is_file():
-            m_pm = re.search(r'"packageManager"\s*:\s*"pnpm@(\d+(?:\.\d+)*)', pkg_json.read_text(encoding="utf-8", errors="replace"))
+            pkg_json_txt = pkg_json.read_text(encoding="utf-8", errors="replace")
+        elif (dest / "source.git").is_dir() and row.get("right"):
+            try:
+                _pj_res = subprocess.run(
+                    ["git", "-C", str(dest / "source.git"), "show", f"{row['right']}:package.json"],
+                    capture_output=True, text=True, timeout=15, check=False,
+                )
+                if _pj_res.returncode == 0:
+                    pkg_json_txt = _pj_res.stdout
+            except Exception:
+                pass
+        if pkg_json_txt:
+            m_pm = re.search(r'"packageManager"\s*:\s*"pnpm@(\d+(?:\.\d+)*)', pkg_json_txt)
             if m_pm:
                 pnpm_ver = m_pm.group(1)
         if pnpm_ver == "10":
@@ -2082,7 +2095,7 @@ def record_once_freeze_image(
                     if m_dlx:
                         pnpm_ver = m_dlx.group(1)
                         break
-                    if "pnpm/action-setup@v6" in wtxt:
+                    if re.search(r"pnpm/action-setup@(?:v6\b|[0-9a-f]{40}\s*#\s*v6\b)", wtxt):
                         pnpm_ver = "11"
                         break
 
@@ -2206,7 +2219,15 @@ if find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*
   ln -sfn /opt/npm-cache/pnpm-store /root/.local/share/pnpm/store
   ln -sfn /opt/npm-cache/pnpm-store /_rec/xdg/pnpm/store
   export pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false pnpm_config_store_dir=/opt/npm-cache/pnpm-store PNPM_CONFIG_STORE_DIR=/opt/npm-cache/pnpm-store pnpm_config_minimum_release_age=0
-  npm install -g --force pnpm@{pnpm_ver} || true
+  _rec_pnpm_ver="{pnpm_ver}"
+  if [ -f /_rec/repo/package.json ]; then
+    _pm_detected=$(sed -n 's/.*"packageManager"[[:space:]]*:[[:space:]]*"pnpm@\([0-9][0-9.]*\).*/\1/p' /_rec/repo/package.json | head -n1 || true)
+    [ -n "$_pm_detected" ] && _rec_pnpm_ver="$_pm_detected"
+  fi
+  npm install -g --force "pnpm@$_rec_pnpm_ver" || true
+  if [ -x /usr/local/bin/pnpm ] && [ -e /opt/eco-cache/pnpm/pnpm ]; then
+    ln -sfn /usr/local/bin/pnpm /opt/eco-cache/pnpm/pnpm 2>/dev/null || true
+  fi
   for pdir in $(find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null); do
     (cd "$pdir" && timeout 240 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.manage-package-manager-versions=false || timeout 240 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store || true)
     (cd "$pdir" && timeout 240 pnpm install --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.manage-package-manager-versions=false || timeout 240 pnpm install --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store || true)
