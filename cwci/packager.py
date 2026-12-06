@@ -1657,8 +1657,8 @@ def run_image_queue(follow, *, workers_override=None, boost=False):
             for row in read(q)["build_ready"] if q.exists() else []:
                 if not core.repo_in_shard(row["repository"]):
                     continue
-                min_b_lines = int(os.environ.get("CWCI_MIN_BUILD_NON_TEST_LINES", "60") or 0)
-                min_b_files = int(os.environ.get("CWCI_MIN_BUILD_NON_TEST_FILES", "2") or 0)
+                min_b_lines = int(os.environ.get("CWCI_MIN_BUILD_NON_TEST_LINES", "100") or 0)
+                min_b_files = int(os.environ.get("CWCI_MIN_BUILD_NON_TEST_FILES", "3") or 0)
                 if row.get("non_test_lines_count") is not None and min_b_lines > 0 and int(row.get("non_test_lines_count") or 0) < min_b_lines:
                     continue
                 if row.get("non_test_files_count") is not None and min_b_files > 0 and int(row.get("non_test_files_count") or 0) < min_b_files:
