@@ -1724,6 +1724,15 @@ def run_image_queue(follow, *, workers_override=None, boost=False):
                 inputs = [Path(p) for p in set(row["workflows"].values())]
                 inputs += [source, dest / "workflow-scope.json", package / "model-conversion.json", package / "gha-model-repair.json"]
                 stamp = (policy,tuple((str(p),p.stat().st_mtime_ns) for p in sorted(inputs) if p.is_file()))
+                # Never wipe & rebuild an already-completed Engine B `image_ready` image just because
+                # cwci source files were updated (unless eval explicitly requested `gha-model-repair.json`).
+                if (
+                    status.get("state") == "image_ready"
+                    and status.get("engine_v6")
+                    and not (package / "gha-model-repair.json").is_file()
+                ):
+                    seen[key] = stamp
+                    continue
                 compiler_upgraded = (
                     status.get("state") in ("build_failed", "unsupported", "filtered_out")
                     and not status.get("gha_prefiltered_v6")
