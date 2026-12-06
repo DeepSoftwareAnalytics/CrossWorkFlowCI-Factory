@@ -3374,7 +3374,7 @@ def build_gha_image(
                     break
             jdef_chk = (wf_doc_chk.get("jobs") or {}).get(only_jids[0]) if isinstance(wf_doc_chk, dict) else None
             if isinstance(jdef_chk, dict):
-                jblob = yaml.safe_dump(jdef_chk, sort_keys=False)
+                jblob = yaml.safe_dump(jdef_chk, sort_keys=False, width=10000)
                 has_test_or_deep_gate = bool(re.search(
                     r"(?:\b(?:pytest|py\.test|unittest|tox|nox|vitest|jest|mocha|ava|tap|phpunit|pest|rspec|ctest|meson\s+test|nextest|depcheck|knip|madge|loom|miri)\b"
                     r"|\bcargo\s+(?:test|nextest|clippy)\b"
