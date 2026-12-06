@@ -2311,9 +2311,18 @@ def run_eval_queue(cli, follow, workers=6):
             if now - last_orphan_sweep >= 120:
                 cleanup_orphaned_containers(set(active) | inherited | running_controls(campaign))
                 last_orphan_sweep = now
-            if os.environ.get("HARDCI_IMAGE_ARCHIVE_DIR") and now - last_builder_prune >= 180:
-                subprocess.run(["docker", "builder", "prune", "-f", "--keep-storage", "4GB"],
-                               capture_output=True)
+            if os.environ.get("HARDCI_IMAGE_ARCHIVE_DIR") and now - last_builder_prune >= 600:
+                archive_root = Path(os.environ["HARDCI_IMAGE_ARCHIVE_DIR"])
+                free_gb = shutil.disk_usage(archive_root if archive_root.exists() else Path("/")).free / (1024 ** 3)
+                if free_gb < 55.0:
+                    try:
+                        subprocess.run(
+                            ["docker", "builder", "prune", "-f", "--filter", "until=30m", "--keep-storage", "20GB"],
+                            capture_output=True,
+                            timeout=45,
+                        )
+                    except subprocess.TimeoutExpired:
+                        pass
                 if not active and not inherited:
                     hb_imgs = subprocess.run(["docker", "images", "--format", "{{.Repository}}:{{.Tag}}"],
                                              capture_output=True, text=True)

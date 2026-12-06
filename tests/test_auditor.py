@@ -766,6 +766,12 @@ class SourceScopeTest(unittest.TestCase):
         for line in sh.splitlines():
             if "pnpm fetch" in line or "npm ci" in line:
                 self.assertNotIn("CWCI_IN_RECORD_ONCE", line)
+        # v7.09: offline rustup stable alias, PyO3 ldconfig, multi-python uv cache warming + workflow --no-extra capture
+        self.assertIn("/usr/local/rustup/toolchains/stable-x86_64-unknown-linux-gnu", sh)
+        self.assertIn("/etc/ld.so.conf.d/cwci-python.conf", sh)
+        self.assertIn("ldconfig", sh)
+        self.assertIn("UV_PROJECT_ENVIRONMENT=", sh)
+        self.assertIn("--(no-extra|extra)", sh)
 
     def test_v707_pass_rate_crusher_service_and_multijob_priority(self):
         svc_monster = {

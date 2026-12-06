@@ -468,6 +468,11 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
     if "rust" in tools:
         lines.append("echo '[cwci-gha-warm] Warming Cargo crates...'")
         lines.append(
+            "_r_tc=$(ls -d /usr/local/rustup/toolchains/*-x86_64-unknown-linux-gnu 2>/dev/null | grep -v '/stable-' | head -n 1); "
+            "if [ -n \"$_r_tc\" ] && [ ! -e /usr/local/rustup/toolchains/stable-x86_64-unknown-linux-gnu ]; then "
+            "ln -sfn \"$_r_tc\" /usr/local/rustup/toolchains/stable-x86_64-unknown-linux-gnu; fi"
+        )
+        lines.append(
             "if grep -rqE 'llvm-cov|grcov|tarpaulin' .github/workflows 2>/dev/null; then "
             "(timeout 120 rustup component add llvm-tools-preview || true); fi"
         )
@@ -488,15 +493,27 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
         )
         lines.append(
             "if command -v uv >/dev/null 2>&1; then "
-            "for _mpv in $(grep -hoE '3\\.(10|11|12|13)' .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null | sort -u | head -n 4); do "
-            "(UV_PYTHON_DOWNLOADS=automatic timeout 90 uv python install \"$_mpv\" || true); done; fi"
+            "_CWCI_MPVS=$(grep -hoE '3\\.(10|11|12|13|14)' .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null | sort -u | head -n 5); "
+            "for _mpv in $_CWCI_MPVS; do "
+            "(UV_PYTHON_DOWNLOADS=automatic timeout 90 uv python install \"$_mpv\" || true); done; "
+            "ls -d /opt/eco-cache/uv-python/*/lib /root/.local/share/uv/python/*/lib 2>/dev/null > /etc/ld.so.conf.d/cwci-python.conf || true; "
+            "ldconfig 2>/dev/null || true; fi"
         )
         lines.append('export PATH="/opt/venv/bin:$PATH" VIRTUAL_ENV=/opt/venv')
         lines.append(
             "if command -v uv >/dev/null 2>&1; then "
             "for _ulock in $(find . -maxdepth 3 -name uv.lock -not -path '*/.git/*' -not -path '*/node_modules/*' -not -path '*/target/*' 2>/dev/null | sort); do "
             "_udir=$(dirname \"$_ulock\"); "
-            "(cd \"$_udir\" && (UV_PYTHON_DOWNLOADS=automatic timeout 150 uv sync --all-extras --all-groups --frozen || UV_PYTHON_DOWNLOADS=automatic timeout 150 uv sync --all-extras || true)); "
+            "(cd \"$_udir\" && ("
+            "UV_PYTHON_DOWNLOADS=automatic timeout 150 uv sync --all-extras --all-groups --frozen || "
+            "UV_PYTHON_DOWNLOADS=automatic timeout 150 uv sync --all-groups --frozen || "
+            "UV_PYTHON_DOWNLOADS=automatic timeout 150 uv sync --frozen || "
+            "UV_PYTHON_DOWNLOADS=automatic timeout 150 uv sync --all-extras || true)); "
+            "grep -hoE 'uv sync [^\\n;&|]*--(no-extra|extra)[^\\n;&|]*' .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null | sort -u | head -n 3 | while IFS= read -r _ucmd; do "
+            "(cd \"$_udir\" && UV_PYTHON_DOWNLOADS=automatic timeout 150 sh -c \"$_ucmd\" || true); done; "
+            "for _mpv in $_CWCI_MPVS; do "
+            "(cd \"$_udir\" && UV_PROJECT_ENVIRONMENT=\"/tmp/_cwci_uv_${_mpv}\" UV_PYTHON_DOWNLOADS=automatic timeout 120 uv sync --python \"$_mpv\" --all-groups --frozen --no-install-project || true); "
+            "rm -rf \"/tmp/_cwci_uv_${_mpv}\"; done; "
             "done; fi"
         )
         lines.append("if [ -f pyproject.toml ]; then "
@@ -710,7 +727,7 @@ def generate_gha_dockerfile(
         "ln -sf /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx && "
         "ln -sf /usr/local/lib/node_modules/corepack/dist/corepack.js /usr/local/bin/corepack 2>/dev/null || true",
         "RUN ln -sfn /go /root/go && ([ -x /usr/local/bin/golangci-lint ] && ln -sf /usr/local/bin/golangci-lint /go/bin/golangci-lint || true)",
-        "RUN git config --system --add safe.directory '*'",
+        "RUN git config --system --add safe.directory '*' && rm -f /usr/lib/python*/EXTERNALLY-MANAGED /usr/local/lib/python*/EXTERNALLY-MANAGED",
     ])
     if eco.get("has_bun"):
         common.append(
@@ -747,6 +764,8 @@ def generate_gha_dockerfile(
         "ENV npm_config_engine_strict=false",
         "ENV COREPACK_ENABLE_STRICT=0",
         "ENV PIP_CACHE_DIR=/opt/pip-cache",
+        "ENV PIP_BREAK_SYSTEM_PACKAGES=1",
+        "ENV UV_BREAK_SYSTEM_PACKAGES=1",
         "ENV UV_CACHE_DIR=/opt/eco-cache/uv",
         "ENV UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python",
         "ENV PIP_FIND_LINKS=/opt/wheels",

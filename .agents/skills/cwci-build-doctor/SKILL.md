@@ -9,7 +9,13 @@ description: Continuous closed-loop diagnostics, root-cause classification, code
 
 Use this skill on every monitoring cycle or whenever local (`108.205`, Shard `1/2`) or remote (`jiangty9-156-15`, Shard `0/2`) Engine B (`gha-runner`) builds or Harbor 2-control (`nop` / `oracle`) admissions fail.
 
-## Core Loop
+## Core Loop & User-Mandated Standing Rules
+
+> **STANDING RULE A — Saturate Genuine Hard-Task Collection & Build Concurrency Non-Stop (难题收集构建随时拉满，不要停下)**:
+> Both servers (local `108.205` and remote `jiangty9-156-15`) must keep `scan -> packets -> semantic -> difficulty -> intake -> image-build` saturated continuously without stalling or idling. Whenever active build containers drop low or unbuilt `build_ready` `< 10` on either server, immediately inspect `packets` / `semantic` / `difficulty` / `scan` liveness, clear stale `incomplete_evidence` records written before `sources_ready`, enable cross-shard consumption (`HARDCI_SHARD_TOTAL=1`) when one shard runs dry, and feed high-star multi-module repos so genuine hard tasks (`passes_minimal_fix_breadth_gate`) build at full concurrency non-stop.
+>
+> **STANDING RULE B — Fast Incremental Reinstall on `nop_offline_env_error` (断网缺包报错既绝不放残次题混入，也不轻弃真难题——薄层重装补包即可)**:
+> Never allow broken offline environments (`nop_offline_env_error`) into `harbor_tasks/`. However, when a genuine multi-module hard task hits `nop_offline_env_error` (missing offline tarball/wheel/crate/apt pkg, store path mismatch like `pnpm v12` `/opt/npm-cache/pnpm-store/v11`, or local `actions/cache` transfer), **do NOT discard the hard task and do NOT rerun a 30-min scratch build**: run a 1–2 min incremental overlay (`FROM <existing_hardci_gha_tag>`) to fetch/reinstall the missing package or fix the normalizer/cache mount, smoke-test under `--network none`, `docker commit`, and immediately re-run Harbor `nop=0 / oracle=1` admission!
 
 1. **Inspect** recent `build_failed` / `filtered_out` `workflow-build/status.json` receipts and non-accepted `evaluations/*/admission.json` verdicts on both servers.
 2. **Classify** each failure into either:
@@ -294,6 +300,24 @@ Whenever you see one of these signatures (or a close variant), fix it structural
 
 58. **`node-gyp` C++ addon headers (`capricorn86/happy-dom` `canvas`), anti-AI poison-pill `AGENTS.md` (`uiua`), legacy `scope_jobs` blanket-protection bloat (`monty` 27->1 job, `verdaccio` 11->3 jobs), and live bridge proxy relay `18896` (`v6.53`–`v6.55`)**:
     - **Fix**: Pre-bake `/opt/node-headers` (`npm_config_nodedir=/opt/node-headers`) + Cairo/Pango libs (`v6.53`); pre-filter anti-AI refusal `AGENTS.md`/`CLAUDE.md`; match `candidate.json`'s `conclusion == "failure"` `fault_jobs` (including `${{ matrix.* }}` templates) BEFORE `workflow-scope.json` (`v6.54`); and probe live bridge proxy relays `10.123.0.1:18896` / `192.168.227.1:18896` + bypass domestic mirrors (`pypi.tuna.tsinghua.edu.cn`, `mirrors.cloud.tencent.com`, `npmmirror.com`, `rsproxy.cn`) in `no_proxy` (`v6.55`).
+
+59. **pnpm v11/v12 offline `ERR_PNPM_NO_OFFLINE_META` (`verdaccio` `minimumReleaseAge`), `Runner.Worker` killing R5 service port-bridge via `RUNNER_TRACKING_ID` + MySQL entrypoint bootstrap race (`snipe-it`), and `.gitmodules` needed inside `/_rec/repo` before `Runner.Client` (`openrocket`) (`v6.64`)**:
+    - **Fix**: Inject `XDG_CACHE_HOME=/root/.cache`, `npm_config_minimum_release_age=0`, and `--config.minimum-release-age=0` on offline `pnpm install`, plus widen behavioral test gate to `test(?:\b|:\S*)` (`pnpm ${{ matrix.filter }} test`); launch `/tmp/_cwci_svc_bridge.js` with `env -u RUNNER_TRACKING_ID setsid nohup` and wait for MySQL 3306 server greeting + 2.5s stability check; shallow-clone `.gitmodules` into `/_rec/repo` BEFORE `git commit -qm rec` so `actions/checkout@v4` checks out populated submodules during `Record-Once`.
+
+60. **Sparse `dest/right` missing `.github/actions` preventing composite action normalization during `Record-Once` (`verdaccio`, `monty`, `fastmcp`) & Rule R5 popping `services.*.ports` causing `${{ job.services.<svc>.ports['<port>'] }}` to evaluate to empty `Port: 0` (`snipe-it`) (`v6.66`)**:
+    - **Fix**: Add `_ensure_local_actions_extracted(source.git, sha, tree_dir)` in `gha_packager.py` to extract `.github/actions` into `dest/wrong` and `dest/right` before `normalize_repo_workflows`; substitute `${{ job.services.<svc>.ports['<cport>'] }}` -> `<hport>` across `env`/`steps`/`container` in `normalizer.py` R5 right after collecting `service_port_forwards`; pre-warm `composer install` with retry in `record_script`.
+
+61. **O(N³) ReDoS GIL freeze in `miner.py:is_suspected_test_skip_patch()` (`21.18s` on a single 12KB line freezing 64-worker scan for hours) + `COVERAGE_POLICY=5` & `WORKERS=32` cap (`v7.00`–`v7.02`)**:
+    - **Fix**: Rewrote `is_suspected_test_skip_patch()` as strict linear per-line regex skipping lines `> 2000` chars; bumped `COVERAGE_POLICY = 6`, strict monotonic LRU round-robin across 19 tokens, and `WORKERS` cap to `64` (`128` workers across dual servers).
+
+62. **Unmirrored patch base images (`rust:1.97.1/1.98.1-bookworm`), unbounded `npm install -g bun` 480s timeout (`d2lang/d2`), missing `llvm-tools-preview` (`pydantic/monty`), and `/opt/wheels` cache-format mismatch (`v7.03`–`v7.06`)**:
+    - **Fix**: Fall back to `rust:1-bookworm`/`golang:1-bookworm`/`node:22-bookworm` when exact patch base tag fails; add `timeout 90` + mirror `no_proxy` on `npm install -g bun`; pre-install `llvm-tools-preview` when workflows mention `llvm-cov|grcov|tarpaulin`; flatten all `.whl`/`.tar.gz` from `/opt/pip-cache`, `/root/.cache/pip`, `/opt/eco-cache/uv` into `/opt/wheels/` via `pip download -d /opt/wheels` + `ln -sf`.
+
+63. **`CWCI_IN_RECORD_ONCE=1` silently skipping `pnpm fetch` & `npm ci` in `warm-gha.sh` under `CWCI_GHA_FAST_WARM=1` (`tamery`, `nanobot`, `DocsGPT`) (`v7.08`)**:
+    - **Fix**: Removed `if [ "${CWCI_IN_RECORD_ONCE:-0}" != "1" ]` guard around `pnpm fetch`/`npm ci` and unified `/root/.npm -> /opt/npm-cache` with explicit `--cache /opt/npm-cache`.
+
+64. **Offline `rustup default stable` download failure + PyO3 `libpython3.14.so.1.0` missing (`pydantic/monty` ×3), PEP 668 `EXTERNALLY-MANAGED` (`sentence-transformers`), matrix-Python `uv sync` missing `cp313` wheels (`experiential`) & `--no-extra` (`NVIDIA-NeMo`), `packager.py` 180s unconditional `docker builder prune --keep-storage 4GB` locking `dockerd`, and `runtimes.py:tool_pins()` crashing on cross-machine log paths (`v7.09`)**:
+    - **Fix**: Symlink installed Rust toolchain -> `/usr/local/rustup/toolchains/stable-x86_64-unknown-linux-gnu`; `rm -f /usr/lib/python*/EXTERNALLY-MANAGED` + `PIP_BREAK_SYSTEM_PACKAGES=1 UV_BREAK_SYSTEM_PACKAGES=1`; register `/opt/eco-cache/uv-python/*/lib` via `/etc/ld.so.conf.d/cwci-python.conf && ldconfig`; warm matrix Python `3.10–3.14` wheels with `UV_PROJECT_ENVIRONMENT=/tmp/_cwci_uv_$_mpv` + workflow `uv sync --(no-extra|extra)` commands; guard `packager.py` builder prune by `free_gb < 55` + `timeout=45`; gracefully rebase/skip missing cross-host log paths in `runtimes.py:tool_pins()`.
 
 ---
 

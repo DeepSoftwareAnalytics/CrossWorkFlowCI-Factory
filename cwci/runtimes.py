@@ -458,7 +458,15 @@ def tool_pins(candidates):
                 path, digest = job.get("log"), job.get("log_sha256")
                 if not path or not digest or digest in read:
                     continue
-                raw = gzip.decompress(Path(path).read_bytes())
+                lp = Path(path)
+                if not lp.is_file():
+                    if "/harvest/" in str(path) and os.environ.get("HARDCI_STATE_DIR"):
+                        alt = Path(os.environ["HARDCI_STATE_DIR"]) / ("harvest/" + str(path).split("/harvest/", 1)[1])
+                        if alt.is_file():
+                            lp = alt
+                    if not lp.is_file():
+                        continue
+                raw = gzip.decompress(lp.read_bytes())
                 if hashlib.sha256(raw).hexdigest() != digest:
                     raise ValueError("tool-version log digest mismatch")
                 read.add(digest)
