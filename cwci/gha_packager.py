@@ -1828,6 +1828,28 @@ def _java_proxy_tool_options(proxy_url: str) -> str:
     )
 
 
+def _ensure_local_actions_extracted(source_git: Path, sha: str, tree_dir: Path) -> None:
+    """Ensure `.github/actions` exists inside sparse-checked-out `wrong/` or `right/` trees."""
+    if not sha or not source_git.exists() or (tree_dir / ".github" / "actions").is_dir():
+        return
+    chk = subprocess.run(
+        ["git", "-C", str(source_git), "cat-file", "-e", f"{sha}:.github/actions"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=15,
+    )
+    if chk.returncode != 0:
+        return
+    arch = subprocess.run(
+        ["git", "-C", str(source_git), "archive", "--format=tar", sha, ".github/actions"],
+        capture_output=True, check=False, timeout=30,
+    )
+    if arch.returncode == 0 and arch.stdout:
+        import io
+        import tarfile
+        tree_dir.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(fileobj=io.BytesIO(arch.stdout), mode="r:") as tf:
+            tf.extractall(tree_dir)
+
+
 def record_once_freeze_image(
     row: dict[str, Any],
     dest: Path,
@@ -1869,6 +1891,7 @@ def record_once_freeze_image(
 
     try:
         ms = mirror_settings()
+        _ensure_local_actions_extracted(dest / "source.git", row.get("right") or "", dest / "right")
         norm_wf = stage_dir / "norm_wf"
         rec_norm_rep = normalize_repo_workflows(
             dest / "right",
@@ -2096,6 +2119,9 @@ if find /_rec/repo -maxdepth 5 -name package-lock.json -not -path '*/node_module
   for ndir in $(find /_rec/repo -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null); do
     (cd "$ndir" && timeout 120 npm ci --ignore-scripts --cache /opt/npm-cache --prefer-online || true)
   done
+fi
+if [ -f /_rec/repo/composer.json ] && command -v composer >/dev/null 2>&1; then
+  (cd /_rec/repo && (timeout 180 composer install --no-interaction --no-scripts --no-progress --prefer-dist || timeout 180 composer install --no-interaction --no-scripts --no-progress --prefer-dist || true))
 fi
 if command -v node >/dev/null 2>&1; then
   _nver=$(node -v 2>/dev/null || true)
@@ -3524,6 +3550,10 @@ def build_gha_image(
     eco = detect_repo_ecosystems(dest / "source.git", row["wrong"], wf_texts, candidates)
     if repair_doc.get("extra_apt_packages"):
         eco["apt_packages"] = sorted(set(eco.get("apt_packages") or []) | set(repair_doc["extra_apt_packages"]))
+
+    # Ensure `.github/actions` is extracted into sparse-checked-out `wrong/` and `right/` before normalization
+    _ensure_local_actions_extracted(dest / "source.git", row["wrong"], dest / "wrong")
+    _ensure_local_actions_extracted(dest / "source.git", row["right"], dest / "right")
 
     # Static Normalizer + Zero-Job Pre-Check on `wrong` tree
     norm_check_dir = package / "gha-norm-check"

@@ -946,6 +946,35 @@ def normalize_repo_workflows(
                                 service_port_forwards.append((sname, int(ps), int(ps)))
                         sbody.pop("ports", None)
 
+            if service_port_forwards:
+                def _sub_svc_ports(obj: Any) -> Any:
+                    if isinstance(obj, str):
+                        out_s = obj
+                        for _sn, _hp, _cp in service_port_forwards:
+                            out_s = re.sub(
+                                rf"\$\{{\{{\s*job\.services\.{re.escape(_sn)}\.ports(?:\[['\"]?{_cp}['\"]?\]|\.{_cp})\s*\}}\}}",
+                                str(_hp),
+                                out_s,
+                                flags=re.I,
+                            )
+                            out_s = re.sub(
+                                rf"\bjob\.services\.{re.escape(_sn)}\.ports(?:\[['\"]?{_cp}['\"]?\]|\.{_cp})\b",
+                                f"'{_hp}'",
+                                out_s,
+                                flags=re.I,
+                            )
+                        return out_s
+                    if isinstance(obj, list):
+                        return [_sub_svc_ports(x) for x in obj]
+                    if isinstance(obj, dict):
+                        return {k: _sub_svc_ports(v) for k, v in obj.items()}
+                    return obj
+
+                for _jk in ("env", "steps", "container"):
+                    if _jk in new_job:
+                        new_job[_jk] = _sub_svc_ports(new_job[_jk])
+                jrep["notes"].append(f"R5: resolved job.services.*.ports expressions for {len(service_port_forwards)} forwarded port(s)")
+
             if isinstance(new_job.get("steps"), list):
                 norm_steps = _normalize_steps(
                     new_job["steps"],

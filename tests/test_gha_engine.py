@@ -2133,6 +2133,55 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         self.assertIn("ENV XDG_CACHE_HOME=/root/.cache", rec_src)
         self.assertIn("ENV npm_config_minimum_release_age=0", rec_src)
 
+    def test_v666_r5_service_ports_expr_sub_and_local_actions_extraction(self) -> None:
+        import subprocess
+        import yaml
+        from cwci import gha_packager
+        from cwci.gha_engine.normalizer import normalize_repo_workflows
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            wfd = repo / ".github" / "workflows"
+            wfd.mkdir(parents=True)
+            (wfd / "mysql.yml").write_text(
+                "on: [push]\n"
+                "jobs:\n"
+                "  tests:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    services:\n"
+                "      mysql:\n"
+                "        image: mysql:5.7\n"
+                "        ports: ['33306:3306']\n"
+                "    env:\n"
+                "      DB_PORT: ${{ job.services.mysql.ports['3306'] }}\n"
+                "    steps:\n"
+                "      - run: echo port=${{ job.services.mysql.ports['3306'] }}\n",
+                encoding="utf-8",
+            )
+            out = Path(td) / "out"
+            normalize_repo_workflows(repo, out, online_record_mode=False)
+            doc = yaml.safe_load((out / "mysql.yml").read_text(encoding="utf-8"))
+            self.assertEqual(str(doc["jobs"]["tests"]["env"]["DB_PORT"]), "33306")
+            self.assertIn("echo port=33306", doc["jobs"]["tests"]["steps"][1]["run"])
+
+            # Verify _ensure_local_actions_extracted populates .github/actions from bare/normal git repo
+            git_repo = Path(td) / "src"
+            (git_repo / ".github" / "actions" / "install-app").mkdir(parents=True)
+            (git_repo / ".github" / "actions" / "install-app" / "action.yml").write_text(
+                "runs:\n  using: composite\n  steps:\n    - uses: actions/setup-node@v4\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "init", "-q", str(git_repo)], check=True)
+            subprocess.run(["git", "-C", str(git_repo), "config", "user.email", "t@t"], check=True)
+            subprocess.run(["git", "-C", str(git_repo), "config", "user.name", "t"], check=True)
+            subprocess.run(["git", "-C", str(git_repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(git_repo), "commit", "-qm", "init"], check=True)
+            sha = subprocess.check_output(["git", "-C", str(git_repo), "rev-parse", "HEAD"], text=True).strip()
+            sparse_dir = Path(td) / "sparse_right"
+            sparse_dir.mkdir()
+            gha_packager._ensure_local_actions_extracted(git_repo / ".git", sha, sparse_dir)
+            self.assertTrue((sparse_dir / ".github" / "actions" / "install-app" / "action.yml").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
