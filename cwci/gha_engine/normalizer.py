@@ -721,6 +721,12 @@ def _normalize_steps(
                             '  [ -n "${GITHUB_ENV:-}" ] && echo "UV_PYTHON=$_cwci_uv_py" >> "$GITHUB_ENV"\n'
                             "fi\n"
                         )
+            gradle_offline_lines = ""
+            if not online_record_mode and base in ("gradle/actions/setup-gradle", "gradle/gradle-build-action"):
+                gradle_offline_lines = (
+                    'mkdir -p "${GRADLE_USER_HOME:-/root/.gradle}/init.d"\n'
+                    "printf 'gradle.startParameter.offline = true\\n' > \"${GRADLE_USER_HOME:-/root/.gradle}/init.d/cwci-offline.gradle\"\n"
+                )
             rule_notes.append(f"R4: pre-baked toolchain step `{uses}` (using frozen runner image toolchain)")
             out_steps.append({
                 "name": step.get("name") or f"[hermetic-toolchain] {base}",
@@ -731,6 +737,7 @@ def _normalize_steps(
                     '[ -d "$_cwci_d" ] && [ -n "${GITHUB_PATH:-}" ] && echo "$_cwci_d" >> "$GITHUB_PATH"; '
                     "done\n"
                     + uv_py_lines
+                    + gradle_offline_lines
                     + f"echo '[cwci offline normalizer R4] using pre-baked hermetic toolchain for {uses}'"
                 ),
             })
@@ -871,23 +878,16 @@ def normalize_repo_workflows(
                 existing_low.add(key.lower())
 
         _put_env("CARGO_NET_OFFLINE", "true")
-        if "CARGO_HOME" not in img_env:
-            _put_env("CARGO_HOME", "/root/.cargo")
-        if "RUSTUP_HOME" not in img_env:
-            _put_env("RUSTUP_HOME", "/root/.rustup")
-        if "GOPROXY" not in img_env:
-            _put_env("GOPROXY", "file:///go/pkg/mod/cache/download")
+        _put_env("CARGO_HOME", img_env.get("CARGO_HOME") or "/root/.cargo")
+        _put_env("RUSTUP_HOME", img_env.get("RUSTUP_HOME") or "/root/.rustup")
+        _put_env("GOPROXY", img_env.get("GOPROXY") or "file:///go/pkg/mod/cache/download")
         _put_env("GOSUMDB", "off")
         _put_env("NPM_CONFIG_OFFLINE", "true")
         _put_env("npm_config_prefer_offline", "true")
-        if "NPM_CONFIG_CACHE" not in img_env:
-            _put_env("NPM_CONFIG_CACHE", "/root/.npm")
-        if "npm_config_store_dir" not in img_env:
-            _put_env("npm_config_store_dir", "/opt/npm-cache/pnpm-store")
-        if "PNPM_STORE_DIR" not in img_env:
-            _put_env("PNPM_STORE_DIR", "/opt/npm-cache/pnpm-store")
-        if "XDG_CACHE_HOME" not in img_env:
-            _put_env("XDG_CACHE_HOME", "/root/.cache")
+        _put_env("NPM_CONFIG_CACHE", img_env.get("NPM_CONFIG_CACHE") or "/root/.npm")
+        _put_env("npm_config_store_dir", img_env.get("npm_config_store_dir") or "/opt/npm-cache/pnpm-store")
+        _put_env("PNPM_STORE_DIR", img_env.get("PNPM_STORE_DIR") or "/opt/npm-cache/pnpm-store")
+        _put_env("XDG_CACHE_HOME", img_env.get("XDG_CACHE_HOME") or "/root/.cache")
         _put_env("npm_config_minimum_release_age", "0")
         _put_env("PNPM_CONFIG_MINIMUM_RELEASE_AGE", "0")
         _put_env("npm_config_manage_package_manager_versions", "false")
@@ -901,28 +901,20 @@ def normalize_repo_workflows(
         _put_env("NPM_CONFIG_FETCH_TIMEOUT", "3000")
         _put_env("YARN_ENABLE_GLOBAL_CACHE", "true")
         _put_env("YARN_ENABLE_NETWORK", "false")
-        if "YARN_CACHE_FOLDER" not in img_env:
-            _put_env("YARN_CACHE_FOLDER", "/opt/npm-cache/yarn")
-        if "YARN_GLOBAL_FOLDER" not in img_env:
-            _put_env("YARN_GLOBAL_FOLDER", "/opt/npm-cache/yarn")
-        if "COREPACK_HOME" not in img_env:
-            _put_env("COREPACK_HOME", "/opt/eco-cache/corepack")
+        _put_env("YARN_CACHE_FOLDER", img_env.get("YARN_CACHE_FOLDER") or "/opt/npm-cache/yarn")
+        _put_env("YARN_GLOBAL_FOLDER", img_env.get("YARN_GLOBAL_FOLDER") or "/opt/npm-cache/yarn")
+        _put_env("COREPACK_HOME", img_env.get("COREPACK_HOME") or "/opt/eco-cache/corepack")
         _put_env("UV_OFFLINE", "1")
-        if "UV_PYTHON_INSTALL_DIR" not in img_env:
-            _put_env("UV_PYTHON_INSTALL_DIR", "/opt/eco-cache/uv-python")
+        if img_env.get("UV_CACHE_DIR"):
+            _put_env("UV_CACHE_DIR", img_env["UV_CACHE_DIR"])
+        _put_env("UV_PYTHON_INSTALL_DIR", img_env.get("UV_PYTHON_INSTALL_DIR") or "/opt/eco-cache/uv-python")
         _put_env("PIP_NO_INDEX", "1")
-        if "PIP_FIND_LINKS" not in img_env:
-            _put_env("PIP_FIND_LINKS", "/opt/wheels")
-        if "GRADLE_USER_HOME" not in img_env:
-            _put_env("GRADLE_USER_HOME", "/root/.gradle")
-        if "MAVEN_USER_HOME" not in img_env:
-            _put_env("MAVEN_USER_HOME", "/root/.m2")
-        if "MAVEN_OPTS" not in img_env:
-            _put_env("MAVEN_OPTS", "-Dmaven.repo.local=/root/.m2/repository")
-        if "COMPOSER_HOME" not in img_env:
-            _put_env("COMPOSER_HOME", "/root/.composer")
-        if "COMPOSER_CACHE_DIR" not in img_env:
-            _put_env("COMPOSER_CACHE_DIR", "/root/.cache/composer")
+        _put_env("PIP_FIND_LINKS", img_env.get("PIP_FIND_LINKS") or "/opt/wheels")
+        _put_env("GRADLE_USER_HOME", img_env.get("GRADLE_USER_HOME") or "/root/.gradle")
+        _put_env("MAVEN_USER_HOME", img_env.get("MAVEN_USER_HOME") or "/root/.m2")
+        _put_env("MAVEN_OPTS", img_env.get("MAVEN_OPTS") or "-Dmaven.repo.local=/root/.m2/repository")
+        _put_env("COMPOSER_HOME", img_env.get("COMPOSER_HOME") or "/root/.composer")
+        _put_env("COMPOSER_CACHE_DIR", img_env.get("COMPOSER_CACHE_DIR") or "/root/.cache/composer")
         _put_env("GIT_DISCOVERY_ACROSS_FILESYSTEM", "1")
         new_doc["env"] = raw_wf_env
         new_jobs: dict[str, Any] = {}
