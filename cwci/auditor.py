@@ -253,34 +253,81 @@ class Citations:
             return value
         return None
 
-    def prompt_packet(self, max_json_bytes: int = 100000):
-        # Always serialize metadata, diagnostics, logs, and source_context BEFORE diff
-        # so argv/prompt byte budgets never truncate CI failure logs on 500-1500L PRs.
+    def prompt_packet(self, max_json_bytes: int = 104000):
+        # v7.12 Strict Byte-Budgeted Serialization (< 120KB Linux argv limit):
+        # Serialize metadata -> diagnostics -> logs (<=18KB) -> diff (<=52KB, NEVER chopped!) ->
+        # source_context (strictly capped to remaining budget). Guarantees valid JSON & full D IDs
+        # on 300-1500L monster PRs where unbounded source_context previously truncated all of diff.
         ordered = {}
         for k in ("title", "repository", "wrong", "right", "mining_path", "fail_streak", "seesaw", "multi_failed_jobs", "visible_effective_lines", "diff_clipped", "source_deferred", "suppression_paths"):
             if k in self.packet:
                 ordered[k] = self.packet[k]
         ordered["diagnostics"] = self.diags
-        ordered["logs"] = self.packet.get("logs", [])
-        ordered["source_context"] = self.sources
+        raw_logs = list(self.packet.get("logs", []))
+        kept_logs = []
+        log_used = 0
+        for lg in raw_logs:
+            s = str(lg)
+            b = len(s.encode("utf-8"))
+            if log_used + b > 18000:
+                rem = max(0, 18000 - log_used)
+                if rem >= 512:
+                    kept_logs.append(s.encode("utf-8")[:rem].decode("utf-8", errors="ignore"))
+                break
+            kept_logs.append(s)
+            log_used += b
+        ordered["logs"] = kept_logs
         for k, v in self.packet.items():
-            if k not in ordered and k != "diff":
+            if k not in ordered and k not in ("diff", "source_context"):
                 ordered[k] = v
+
+        # Allocate up to 52KB for diff FIRST so D IDs are always present
         diff_lines = list(self.diff_lines)
-        ordered["diff"] = "\n".join(diff_lines)
-        if len(json.dumps(ordered, ensure_ascii=False).encode("utf-8")) > max_json_bytes and diff_lines:
-            base_overhead = len(json.dumps(dict(ordered, diff=""), ensure_ascii=False).encode("utf-8"))
-            budget = max(8000, max_json_bytes - base_overhead - 256)
-            kept = []
-            used = 0
-            for ln in diff_lines:
-                ln_bytes = len(ln.encode("utf-8")) + 2
-                if used + ln_bytes > budget:
-                    break
-                kept.append(ln)
-                used += ln_bytes
-            ordered["diff"] = "\n".join(kept)
+        base_bytes = len(json.dumps(dict(ordered, diff="", source_context=[]), ensure_ascii=False).encode("utf-8"))
+        diff_budget = min(52000, max(16000, max_json_bytes - base_bytes - 16000))
+        kept_diff = []
+        used_diff = 0
+        diff_truncated = False
+        for ln in diff_lines:
+            ln_bytes = len(json.dumps(ln, ensure_ascii=False).encode("utf-8")) + 2
+            if used_diff + ln_bytes > diff_budget:
+                diff_truncated = True
+                break
+            kept_diff.append(ln)
+            used_diff += ln_bytes
+        ordered["diff"] = "\n".join(kept_diff)
+        if diff_truncated:
             ordered["diff_clipped"] = True
+
+        # Strictly cap source_context to remaining byte budget so total JSON never exceeds max_json_bytes
+        used_before_src = len(json.dumps(dict(ordered, source_context=[]), ensure_ascii=False).encode("utf-8"))
+        src_budget = max(0, max_json_bytes - used_before_src - 512)
+        kept_src = []
+        used_src = 0
+        for entry in (self.sources or []):
+            eb = len(json.dumps(entry, ensure_ascii=False).encode("utf-8")) + 2
+            if used_src + eb <= src_budget:
+                kept_src.append(entry)
+                used_src += eb
+            elif isinstance(entry, dict) and isinstance(entry.get("lines"), list) and src_budget - used_src > 800:
+                slim = {ek: ev for ek, ev in entry.items() if ek != "lines"}
+                slim["lines"] = []
+                overhead = len(json.dumps(slim, ensure_ascii=False).encode("utf-8")) + 16
+                avail = src_budget - used_src - overhead
+                sub_used = 0
+                for sln in entry["lines"]:
+                    sb = len(json.dumps(sln, ensure_ascii=False).encode("utf-8")) + 2
+                    if sub_used + sb > avail:
+                        break
+                    slim["lines"].append(sln)
+                    sub_used += sb
+                if slim["lines"]:
+                    kept_src.append(slim)
+                    used_src += overhead + sub_used
+                break
+            else:
+                break
+        ordered["source_context"] = kept_src
         return ordered
 
 

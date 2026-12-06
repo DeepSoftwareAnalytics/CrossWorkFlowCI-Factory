@@ -856,6 +856,30 @@ class SourceScopeTest(unittest.TestCase):
         self.assertTrue(sig_pg["has_service_sidecar"])
         self.assertIn("Triple-Zero 0/0/0", queue.RUBRIC)
 
+    def test_v712_prompt_packet_preserves_diff_under_huge_source_context(self):
+        big_sources = [
+            {"path": f"src/mod_{i}.rs", "side": "wrong", "commit": "1" * 40, "first_line": 1, "lines": [f"let x_{j} = {j}; // filler line" for j in range(180)]}
+            for i in range(40)
+        ]
+        pkt = {
+            "repository": "org/huge-monster",
+            "wrong": "1" * 40,
+            "right": "2" * 40,
+            "diagnostics": ["assertion failed: expected 42 got 0 in engine"],
+            "logs": ["assertion failed: expected 42 got 0 in engine\n" * 5],
+            "diff": "diff --git a/src/core.rs b/src/core.rs\n@@ -10,2 +10,3 @@\n-old_val()\n+new_val()\n+fix_invariant()\n",
+            "source_context": big_sources,
+            "visible_effective_lines": 450,
+            "diff_clipped": False,
+        }
+        pp = queue.Citations(pkt).prompt_packet(max_json_bytes=104000)
+        raw = json.dumps(pp, ensure_ascii=False).encode("utf-8")
+        self.assertLessEqual(len(raw), 104000)
+        self.assertIn("[D", pp["diff"])
+        self.assertIn("fix_invariant()", pp["diff"])
+        keys = list(pp.keys())
+        self.assertLess(keys.index("diff"), keys.index("source_context"))
+
 
 if __name__ == "__main__":
     import unittest
