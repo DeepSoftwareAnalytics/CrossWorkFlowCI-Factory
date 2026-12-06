@@ -441,6 +441,12 @@ def protected_hardci_env_tags(state_dir: Path) -> set[str]:
             ):
                 keep.add(tag)
             elif tag.startswith("hardci-gha:") and any(
+                _read_json(a, {}).get("status") == "accepted" and (now - a.stat().st_mtime) < 14400
+                for a in adm_files
+            ):
+                # Protect accepted Engine B images for 4h so publisher / eval-dind / tar.gz archiver never lose them!
+                keep.add(tag)
+            elif tag.startswith("hardci-gha:") and any(
                 str(_read_json(a, {}).get("status") or "") in (
                     "nop_offline_env_error", "nop_zero_jobs_executed", "nop_execution_error",
                     "oracle_unexpected_reward", "oracle_fail", "oracle_execution_error",

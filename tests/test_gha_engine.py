@@ -1738,6 +1738,12 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             self.assertIsNotNone(p_test)
             self.assertIn("internal/engine/planning/cwci_runtime_probe_test.go", p_test["create_files"])
 
+            # 3. gc.py must protect `accepted` hardci-gha:* images for 4h so eval-dind piping never races GC
+            import inspect
+            from cwci import gc
+            gc_src = inspect.getsource(gc)
+            self.assertIn('_read_json(a, {}).get("status") == "accepted" and (now - a.stat().st_mtime) < 14400', gc_src)
+
 
 if __name__ == "__main__":
     unittest.main()
