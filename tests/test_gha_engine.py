@@ -1704,6 +1704,40 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         self.assertIsNotNone(gha_packager.GHA_UNFIXABLE_REPO_NET_FETCH_RE.search("CMake Error at _deps/catch2-subbuild/CMakeLists.txt"))
         self.assertIsNotNone(gha_packager.GHA_UNFIXABLE_REPO_NET_FETCH_RE.search("bash ci/install_mold.sh: curl https://github.com/rui314/mold"))
 
+    def test_v649_probe_targets_patched_module_and_skips_lint_only(self) -> None:
+        from cwci import gha_packager
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            (repo / "internal" / "command").mkdir(parents=True)
+            (repo / "internal" / "engine" / "planning").mkdir(parents=True)
+            (repo / "internal" / "command" / "plan_test.go").write_text("package command\n", encoding="utf-8")
+            (repo / "internal" / "engine" / "planning" / "plan_test.go").write_text("package planning\n", encoding="utf-8")
+            (repo / "internal" / "engine" / "planning" / "plan_managed.go").write_text("package planning\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+            subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+            sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+            patch = b"diff --git a/internal/engine/planning/plan_managed.go b/internal/engine/planning/plan_managed.go\n--- a/internal/engine/planning/plan_managed.go\n+++ b/internal/engine/planning/plan_managed.go\n@@ -1 +1,2 @@\n package planning\n+// fix\n"
+            # 1. Pure lint/fmt job -> probe must be None (no false CHEAT_DETECTED_TEST_SKIP)
+            lint_wf = {".github/workflows/go.yaml": "on: [push]\njobs:\n  fmt:\n    runs-on: ubuntu-latest\n    steps:\n      - run: gofmt -s -l .\n"}
+            p_lint = gha_packager.build_auto_test_probe(
+                repo / ".git", sha, patch, "plan_test.go failed", {"primary": "go"},
+                workflow_texts=lint_wf, jobs_map={"go.yaml": ["fmt"]},
+            )
+            self.assertIsNone(p_lint)
+
+            # 2. Scoped package test job -> probe must land in patched `internal/engine/planning/` despite basename `plan_test.go` existing at shallower `internal/command/`
+            test_wf = {".github/workflows/exp.yml": "on: [push]\njobs:\n  exp-eng-tests:\n    runs-on: ubuntu-latest\n    steps:\n      - run: go test ./internal/engine/...\n"}
+            p_test = gha_packager.build_auto_test_probe(
+                repo / ".git", sha, patch, "plan_test.go failed", {"primary": "go"},
+                workflow_texts=test_wf, jobs_map={"exp.yml": ["exp-eng-tests"]},
+            )
+            self.assertIsNotNone(p_test)
+            self.assertIn("internal/engine/planning/cwci_runtime_probe_test.go", p_test["create_files"])
+
 
 if __name__ == "__main__":
     unittest.main()

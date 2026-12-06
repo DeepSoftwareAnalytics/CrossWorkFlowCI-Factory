@@ -1372,17 +1372,68 @@ def build_auto_test_probe(
         for ln in patch_text.splitlines()
         if ln.startswith("diff --git a/") and ln.partition(" b/")[2].strip()
     ]
-    patch_dirs = {str(Path(f).parent) for f in patch_files}
+    patch_dirs = {str(Path(f).parent) for f in patch_files if str(Path(f).parent) != "."}
+    patch_top2 = {"/".join(Path(f).parts[:2]) for f in patch_files if len(Path(f).parts) >= 3}
     frag_blob = "\n".join(str(x) for g in (historical_fragments or ()) for x in g)
 
-    # Prefer test files directly named in historical failure diagnostic fragments first!
-    def _rank(path: str) -> tuple[int, int, int, int, str]:
+    # Extract workflow YAML chunks strictly for the kept target job(s)
+    scoped_chunks: list[str] = []
+    for wf_rel, wtxt in (workflow_texts or {}).items():
+        wf_base = Path(wf_rel).name
+        allowed = (jobs_map or {}).get(wf_base) or (jobs_map or {}).get(wf_rel)
+        if allowed is not None:
+            if not allowed:
+                continue
+            try:
+                wdoc = yaml.safe_load(wtxt) or {}
+                wjobs = wdoc.get("jobs") or {}
+                for jid in allowed:
+                    if jid in wjobs:
+                        scoped_chunks.append(yaml.safe_dump(wjobs[jid], sort_keys=False))
+                continue
+            except Exception:
+                pass
+        elif jobs_map:
+            continue
+        scoped_chunks.append(wtxt)
+    wf_blob = "\n".join(scoped_chunks)
+
+    # If target jobs are known and execute ONLY static/lint/format/docs checks (zero test runner invocation),
+    # do NOT attach a runtime unit-test probe (which would never run and would false-fail `CHEAT_DETECTED_TEST_SKIP`).
+    if wf_blob.strip() and not re.search(
+        r"(?:\b(?:pytest|py\.test|unittest|nose2|tox|nox|vitest|jest|mocha|ava|tap|uvu| c8 |nyc| karma |phpunit|pest|rspec|rake\s+spec|ctest|meson\s+test|bazel\s+test| nextest)\b"
+        r"|\bcargo\s+(?:test|nextest|llvm-cov|tarpaulin)\b"
+        r"|\bgo\s+(?:test|run\s+[^\n]*test)\b"
+        r"|\b(?:npm|pnpm|yarn|bun)\s+(?:--[^\s]+\s+)*(?:run\s+)?test(?::[A-Za-z0-9_:-]+)?\b"
+        r"|\b(?:mvn|mvnw|gradle|gradlew)\b[^\n]*\b(?:test|verify|check)\b"
+        r"|\bdotnet\s+test\b"
+        r"|\b(?:make|just|task)\s+[^\n]*test"
+        r"|(?:^|[\s/\"'])test(?:s|_all|_suite|-unit|-integration)?\.(?:sh|py|js|ts)\b"
+        r"|scripts/test\b)",
+        wf_blob,
+        re.I | re.M,
+    ):
+        return None
+
+    # Rank test files: exact full-path failure match -> same dir/module as patch -> workflow-mentioned dir -> loose basename
+    def _rank(path: str) -> tuple[int, int, int, int, int, str]:
         bn = Path(path).name
-        in_frag = 0 if (frag_blob and (path in frag_blob or (len(bn) >= 8 and bn in frag_blob))) else 1
-        in_log = 0 if (path in historical_logs_text or (len(bn) >= 10 and bn in historical_logs_text)) else 1
-        in_patch = 0 if path in patch_files else (1 if str(Path(path).parent) in patch_dirs else 2)
+        parent = str(Path(path).parent)
+        top2 = "/".join(Path(path).parts[:2]) if len(Path(path).parts) >= 3 else parent
+        in_exact_frag = 0 if (frag_blob and path in frag_blob) else 1
+        in_exact_log = 0 if (historical_logs_text and path in historical_logs_text) else 1
+        if path in patch_files:
+            in_patch = 0
+        elif parent in patch_dirs:
+            in_patch = 1
+        elif top2 and top2 in patch_top2:
+            in_patch = 2
+        else:
+            in_patch = 3
+        in_wf = 0 if (wf_blob and parent != "." and (parent in wf_blob or (top2 and top2 in wf_blob))) else 1
+        in_bn = 0 if (len(bn) >= 12 and ((frag_blob and bn in frag_blob) or (historical_logs_text and bn in historical_logs_text))) else 1
         depth = len(Path(path).parts)
-        return (in_frag, in_log, in_patch, depth, path)
+        return (in_exact_frag, in_exact_log, in_patch, in_wf, in_bn * 100 + depth, path)
 
     if primary == "go":
         go_tests = [f for f in files if f.endswith("_test.go") and "/vendor/" not in f and not f.startswith("vendor/")]
@@ -1412,22 +1463,6 @@ def build_auto_test_probe(
         if rs_targets:
             # Prefer crate explicitly targeted by `cargo test -p <crate>` / `--manifest-path <dir>/Cargo.toml`
             # scoped to the target job(s) when `jobs_map` is known, and always prefer `lib.rs` over `main.rs`.
-            scoped_chunks: list[str] = []
-            for wf_rel, wtxt in (workflow_texts or {}).items():
-                wf_base = Path(wf_rel).name
-                allowed = (jobs_map or {}).get(wf_base) or (jobs_map or {}).get(wf_rel)
-                if allowed:
-                    try:
-                        wdoc = yaml.safe_load(wtxt) or {}
-                        wjobs = wdoc.get("jobs") or {}
-                        for jid in allowed:
-                            if jid in wjobs:
-                                scoped_chunks.append(yaml.safe_dump(wjobs[jid], sort_keys=False))
-                        continue
-                    except Exception:
-                        pass
-                scoped_chunks.append(wtxt)
-            wf_blob = "\n".join(scoped_chunks)
             targeted_crates = {
                 m.group(1).strip().strip("'\"").removeprefix("./").removesuffix("/Cargo.toml")
                 for m in re.finditer(r"cargo\s+(?:test|nextest\s+run)[^\n]*?(?:-p|--package|--manifest-path)\s+([A-Za-z0-9_./-]+)", wf_blob)
