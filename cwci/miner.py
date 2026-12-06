@@ -226,6 +226,7 @@ def vet_workflow_offline(text: str) -> int:
     if not set(events).intersection({"pull_request", "push", "workflow_call"}):
         raise Ineligible("no program CI trigger")
 
+    from cwci.gha_engine.normalizer import check_workflow_offline_infeasible
     ubuntu_re = FILTERS["allowed_ubuntu"]
     self_hosted = FILTERS["self_hosted"]
     linux_jobs = 0
@@ -263,14 +264,12 @@ def vet_workflow_offline(text: str) -> int:
             for r in runners
         )
         if has_ubuntu:
-            linux_jobs += 1
+            mini_wf = yaml.safe_dump({"on": "push", "jobs": {job_name: job}}, sort_keys=False)
+            if not check_workflow_offline_infeasible(mini_wf):
+                linux_jobs += 1
 
     if linux_jobs == 0:
-        raise Ineligible("no hosted Ubuntu Linux jobs in workflow")
-    from cwci.gha_engine.normalizer import check_workflow_offline_infeasible
-    infeasible = check_workflow_offline_infeasible(text)
-    if infeasible:
-        raise Ineligible(f"offline infeasible workflow ({infeasible})")
+        raise Ineligible("no offline-feasible hosted Ubuntu Linux jobs in workflow")
     return linux_jobs
 
 
@@ -549,7 +548,7 @@ import yaml
 
 
 REPOS = list(dict.fromkeys((MINING_CONFIG.get("repo_selection") or {}).get("seed_repos") or []))
-COVERAGE_POLICY = 4
+COVERAGE_POLICY = 5
 HARVEST_STORE = ROOT / "harvest"
 STOP_WORDS = FILTERS["trivial_wf"]
 DEFAULT_BRANCHES = FILTERS["default_branches"]

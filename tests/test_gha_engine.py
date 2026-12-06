@@ -1093,7 +1093,9 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             cands = [{"workflows": [{"workflow": ".github/workflows/validate.yml", "fault_jobs": [{"name": "test_site", "conclusion": "failure"}]}]}]
             wfs, jmap, _ = select_target_workflows_and_jobs(dest, row, cands, {})
             self.assertEqual(wfs, ["validate.yml"])
-            self.assertEqual(jmap["validate.yml"], ["clippy", "fmt", "test_bin", "test_ffi", "test_site"])
+            self.assertEqual(jmap["validate.yml"], ["test_site"])
+            _, jmap_with_sibs, _ = select_target_workflows_and_jobs(dest, row, cands, {}, include_siblings=True)
+            self.assertEqual(jmap_with_sibs["validate.yml"], ["clippy", "fmt", "test_bin", "test_ffi", "test_site"])
             aux_wfs, aux_jmap = select_auxiliary_workflows(dest, ["validate.yml"], max_aux=3, max_jobs_per_aux=4)
             self.assertEqual(aux_wfs, ["db-migration.yml"])
             self.assertEqual(aux_jmap["db-migration.yml"], ["pg-test"])
@@ -1653,6 +1655,52 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         rec_src = inspect.getsource(gha_packager.record_once_freeze_image)
         self.assertIn("needed_by_passing", rec_src)
         self.assertIn("req_succeeded_jids", rec_src)
+        self.assertIn("ln -s /usr/local/rustup /root/.rustup", rec_src)
+
+    def test_v646_ci_bench_test_v2_alignment(self) -> None:
+        import inspect
+        from cwci import gha_packager, miner, packager
+
+        # 1. Multiple failing jobs are ALL kept (+ needs closure), while unrelated passing siblings are omitted by default
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "repo"
+            for side in ("wrong", "right"):
+                wfd = dest / side / ".github" / "workflows"
+                wfd.mkdir(parents=True, exist_ok=True)
+                (wfd / "tests.yml").write_text(
+                    "name: Tests\non: [push]\njobs:\n"
+                    "  prep:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo prep\n"
+                    "  postgres:\n    runs-on: ubuntu-latest\n    needs: [prep]\n    steps:\n      - run: go test ./...\n"
+                    "  mariadb:\n    runs-on: ubuntu-latest\n    steps:\n      - run: go test ./...\n"
+                    "  docs:\n    runs-on: ubuntu-latest\n    steps:\n      - run: mkdocs build\n",
+                    encoding="utf-8",
+                )
+            row = {"repository": "go-gorm/gorm", "workflows": {".github/workflows/tests.yml": "x"}}
+            cands = [{"workflows": [{"workflow": ".github/workflows/tests.yml", "fault_jobs": [
+                {"name": "postgres", "conclusion": "failure"},
+                {"name": "mariadb", "conclusion": "failure"},
+            ]}]}]
+            wfs, jmap, _ = gha_packager.select_target_workflows_and_jobs(dest, row, cands, {})
+            self.assertEqual(wfs, ["tests.yml"])
+            self.assertEqual(jmap["tests.yml"], ["mariadb", "postgres", "prep"])
+            self.assertNotIn("docs", jmap["tests.yml"])
+
+        # 2. 2-control admission & ci-bench-test v2 anti-cheat defaults
+        pub_src = inspect.getsource(gha_packager.publish_gha_task)
+        self.assertIn('CWCI_GHA_PROTECT_TEST_FILES", "0"', pub_src)
+        self.assertIn('CWCI_GHA_ENABLE_DEVELOPER_CONTROL", "0"', pub_src)
+        self.assertIn('CWCI_GHA_MAX_AUX_WORKFLOWS", "0"', inspect.getsource(gha_packager.build_gha_image))
+        self.assertIn('if cfg.get("developer_task") else (("nop", 0), ("oracle", 1))', inspect.getsource(packager.assess_controls))
+
+        # 3. miner.vet_workflow_offline checks feasibility per Ubuntu job (not whole-YAML) & bumps COVERAGE_POLICY=5
+        self.assertGreaterEqual(miner.COVERAGE_POLICY, 5)
+        mixed_wf = (
+            "name: CI\non: [push, pull_request]\njobs:\n"
+            "  unit:\n    runs-on: ubuntu-latest\n    steps:\n      - run: pytest tests/\n"
+            "  ebpf_bench:\n    runs-on: ubuntu-latest\n    steps:\n      - run: sudo modprobe tls\n"
+            "  macos:\n    runs-on: macos-latest\n    steps:\n      - run: pytest\n"
+        )
+        self.assertEqual(miner.vet_workflow_offline(mixed_wf), 1)
 
 
 if __name__ == "__main__":

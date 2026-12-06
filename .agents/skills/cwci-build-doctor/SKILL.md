@@ -281,6 +281,12 @@ Whenever you see one of these signatures (or a close variant), fix it structural
 55. **Multi-round `nop_offline_env_error` repair loops consume 71% (118/167) of Verifier capacity across dead repos (`MAX_GHA_REPAIR_ROUNDS=3`, `MAX_GHA_SAME_SIG_RETRIES=2`)**:
     - **Fix**: Tighten defaults to `MAX_GHA_REPAIR_ROUNDS=2` and `MAX_GHA_SAME_SIG_RETRIES=1` so identical error signatures fail fast after 1 failed repair attempt (`cwci/gha_packager.py`, `v6.45`).
 
+56. **Full `ci-bench-test` v2 Alignment (`v6.46`) + `RUSTUP_HOME=/usr/local/rustup` Runner.Worker fix**:
+    - **Only keep failing target jobs (1 or many) + `needs:` closure**: `include_siblings=False` (`CWCI_GHA_INCLUDE_SIBLINGS=0`) and `max_aux=0` (`CWCI_GHA_MAX_AUX_WORKFLOWS=0`) by default—never stuff unrelated passing sibling jobs or extra auxiliary workflows, while preserving all failing workflows/jobs.
+    - **2-Control Gate (`nop=0.0` + `oracle=1.0`)**: Disable stripped-patch 3rd `developer-task` control by default (`CWCI_GHA_ENABLE_DEVELOPER_CONTROL=0`) and wire 2-control `finalize` in `packager.py` so legitimate test updates alongside code (`go-gorm/gorm` 5-DB, etc.) are admitted cleanly.
+    - **Layered Anti-Cheat (`test_execution_probe` + `workflow_tamper_check`)**: Set `protected_test_files=[]` by default (`CWCI_GHA_PROTECT_TEST_FILES=0`) with `always_run_test_probe=True`.
+    - **Per-Job `miner.py:vet_workflow_offline` + `COVERAGE_POLICY=5`**: Check `check_workflow_offline_infeasible` per hosted-Ubuntu job instead of rejecting the entire YAML when a single sibling job uses Docker/e2e/ebpf; symlink `/root/.rustup -> /usr/local/rustup` and pass `RUSTUP_HOME=/usr/local/rustup` into `record_once` (`seaql/sea-orm`).
+
 ---
 
 ## 4. Safe Reset & Rebuild Procedure (After Deploying a Code Fix)

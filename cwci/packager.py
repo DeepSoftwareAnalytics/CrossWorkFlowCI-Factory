@@ -653,7 +653,8 @@ def assess_side(side, wanted, plan, jobs, cfg):
 def assess_controls(task, jobs, cfg):
     if cfg.get("engine") == "gha-runner":
         from cwci import gha_packager
-        for side, wanted in (("nop", 0), ("oracle", 1), ("developer", 1)):
+        sides = (("nop", 0), ("oracle", 1), ("developer", 1)) if cfg.get("developer_task") else (("nop", 0), ("oracle", 1))
+        for side, wanted in sides:
             outcome = gha_packager.assess_gha_side(side, wanted, jobs, cfg)
             if outcome != "ok":
                 return outcome
@@ -2120,7 +2121,7 @@ def run_eval_queue(cli, follow, workers=6):
                     if ((adm_status == "historical_diagnostic_mismatch" and admission.stat().st_mtime_ns < policy_mtime)
                             or (adm_status.endswith("_execution_error") and any(retryable(p) for p in existing))):
                         admission.unlink(missing_ok=True)
-                if cfg.get("developer_task") and existing and not any(retryable(p) for p in existing):
+                if (cfg.get("developer_task") or cfg.get("engine") == "gha-runner") and existing and not any(retryable(p) for p in existing):
                     if not admission.exists() or max(p.stat().st_mtime_ns for p in existing) > admission.stat().st_mtime_ns:
                         finalize(task, jobs, cfg, campaign)
                     if admission.exists() and read(admission).get("status") != "evaluating":
@@ -2176,7 +2177,7 @@ def run_eval_queue(cli, follow, workers=6):
                                     record_offline_pruning(cfg, broken)
                             except (OSError, KeyError, ValueError):
                                 logging.exception("Offline sibling pruning failed for %s", task.name)
-                        if cfg.get("developer_task"):
+                        if cfg.get("developer_task") or cfg.get("engine") == "gha-runner":
                             finalize(task, jobs, cfg, campaign)
                         reclaimable.append((cfg, cfg["image"], accepted.exists()))
                         continue

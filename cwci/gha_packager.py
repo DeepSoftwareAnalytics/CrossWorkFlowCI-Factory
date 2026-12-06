@@ -805,11 +805,13 @@ def select_target_workflows_and_jobs(
     candidates: list[dict[str, Any]],
     scope: dict[str, Any],
     *,
-    include_siblings: bool = True,
+    include_siblings: bool | None = None,
     max_jobs_per_workflow: int = 8,
     optional_siblings_out: dict[str, list[str]] | None = None,
 ) -> tuple[list[str], dict[str, list[str]], list[list[str]]]:
-    """Extract primary workflow basenames, required + Plan B+ sibling Linux job IDs, and historical error fragments."""
+    """Extract primary workflow basenames, all failing target Linux job IDs (+ needs closure), and error fragments."""
+    if include_siblings is None:
+        include_siblings = os.environ.get("CWCI_GHA_INCLUDE_SIBLINGS", "0") == "1"
     wf_names: list[str] = []
     jobs_map: dict[str, list[str]] = {}
     fragments: list[list[str]] = []
@@ -1772,6 +1774,7 @@ def record_once_freeze_image(
             online_record_mode=True,
             image_env={
                 "CARGO_HOME": "/root/.cargo",
+                "RUSTUP_HOME": "/usr/local/rustup",
                 "GOPROXY": ms.get("goproxy") or "https://goproxy.cn,direct",
                 "NPM_CONFIG_CACHE": "/opt/npm-cache",
                 "npm_config_store_dir": "/opt/npm-cache/pnpm-store",
@@ -1939,6 +1942,10 @@ if grep -rqE 'cargo-nextest|cargo nextest' /_cwci_stage/norm_wf /_rec/repo/.gith
   timeout 120 bash -lc 'curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C /usr/local/bin' || true
 fi
 if command -v rustup >/dev/null 2>&1; then
+  if [ -d /usr/local/rustup ] && [ ! -e /root/.rustup ]; then
+    ln -s /usr/local/rustup /root/.rustup || true
+  fi
+  export RUSTUP_HOME="${{RUSTUP_HOME:-/usr/local/rustup}}"
   if ! rustup show active-toolchain >/dev/null 2>&1; then
     _rt=$(rustup toolchain list 2>/dev/null | head -n1 | awk '{{print $1}}')
     [ -n "$_rt" ] && rustup default "$_rt" || true
@@ -3155,9 +3162,10 @@ def build_gha_image(
                 save(receipt, out)
                 return out
 
-    # Attach up to 2 offline-feasible auxiliary workflows (up to 2 jobs each, minus any pruned ones)
+    # Align with ci-bench-test v2: do not force unrelated auxiliary workflows by default (keep all failing workflows in primary_wfs)
     pruned_aux = set(repair_doc.get("prune_aux_workflows") or ())
-    aux_wfs, aux_jobs = select_auxiliary_workflows(dest, primary_wfs, max_aux=2, max_jobs_per_aux=2)
+    max_aux_cfg = int(os.environ.get("CWCI_GHA_MAX_AUX_WORKFLOWS", "0") or 0)
+    aux_wfs, aux_jobs = select_auxiliary_workflows(dest, primary_wfs, max_aux=max_aux_cfg, max_jobs_per_aux=2)
     aux_wfs = [w for w in aux_wfs if w not in pruned_aux]
     for awf in aux_wfs:
         if awf in aux_jobs:
@@ -3595,9 +3603,13 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
             workflow_texts=wf_texts_for_probe,
             jobs_map=receipt.get("gha_jobs") or {},
         )
-        all_wrong_tests = [f for f in _git_ls_tree(build / "source.git", row["wrong"]) if test_path(f)]
-        changed_test_set = set(test_files_changed)
-        protected_test_files = sorted(f for f in all_wrong_tests if f not in changed_test_set)
+        protect_tests = os.environ.get("CWCI_GHA_PROTECT_TEST_FILES", "0") == "1"
+        if protect_tests:
+            all_wrong_tests = [f for f in _git_ls_tree(build / "source.git", row["wrong"]) if test_path(f)]
+            changed_test_set = set(test_files_changed)
+            protected_test_files = sorted(f for f in all_wrong_tests if f not in changed_test_set)
+        else:
+            protected_test_files = []
         always_run_probe = bool(probe) and (bool(touches_workflow) or not bool(protected_test_files))
         verify_spec: dict[str, Any] = {
             "task_id": slug,
@@ -3724,20 +3736,24 @@ command = "git -C /app add -N . && git -C /app diff HEAD > /tmp/agent_diff.patch
         if _lint_errors:
             raise ValueError(f"Static task lint failed ({slug}): " + "; ".join(_lint_errors))
 
-        # Build independent `developer-task` control (applies ONLY non-test production source hunks!)
-        control = campaign / "evidence" / slug / "developer-task"
-        control.parent.mkdir(parents=True, exist_ok=True)
-        temp_control = Path(tempfile.mkdtemp(dir=control.parent))
-        try:
-            shutil.copytree(staging, temp_control, dirs_exist_ok=True)
-            prod_only_patch = strip_test_hunks_from_patch(patch_text)
-            if prod_only_patch.strip():
-                (temp_control / "solution" / "reference.patch").write_text(prod_only_patch, encoding="utf-8")
-            if not control.exists():
-                temp_control.rename(control)
-        finally:
-            if temp_control.exists():
-                shutil.rmtree(temp_control)
+        # Align with ci-bench-test v2 2-control gate (`nop=0.0` + `oracle=1.0`); keep 3rd stripped `developer-task` opt-in only
+        use_dev_control = os.environ.get("CWCI_GHA_ENABLE_DEVELOPER_CONTROL", "0") == "1"
+        control_str: str | None = None
+        if use_dev_control:
+            control = campaign / "evidence" / slug / "developer-task"
+            control.parent.mkdir(parents=True, exist_ok=True)
+            temp_control = Path(tempfile.mkdtemp(dir=control.parent))
+            try:
+                shutil.copytree(staging, temp_control, dirs_exist_ok=True)
+                prod_only_patch = strip_test_hunks_from_patch(patch_text)
+                if prod_only_patch.strip():
+                    (temp_control / "solution" / "reference.patch").write_text(prod_only_patch, encoding="utf-8")
+                if not control.exists():
+                    temp_control.rename(control)
+            finally:
+                if temp_control.exists():
+                    shutil.rmtree(temp_control)
+            control_str = str(control)
 
         target_job_names: list[str] = []
         for cand in candidates:
@@ -3768,7 +3784,7 @@ command = "git -C /app add -N . && git -C /app diff HEAD > /tmp/agent_diff.patch
                 patched_files=changed_files,
                 target_job_names=target_job_names,
                 coverage=receipt.get("coverage") or {},
-                developer_task=str(control),
+                developer_task=control_str,
                 workflows=sorted(row["workflows"]),
                 developer_patch_sha256=hashlib.sha256(patch_bytes).hexdigest(),
                 stage2_checklist=stage2_doc,
