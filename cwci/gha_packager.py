@@ -180,6 +180,7 @@ GHA_REPAIRABLE_STATUSES = {
     "historical_diagnostic_mismatch",
 }
 MAX_SINGLE_BUILD_SEC = int(os.environ.get("CWCI_MAX_SINGLE_BUILD_SEC", "900") or 900)
+MAX_HEAVY_BUILD_SEC = int(os.environ.get("CWCI_MAX_HEAVY_BUILD_SEC", "2100") or 2100)
 MAX_GHA_REPAIR_ROUNDS = int(os.environ.get("CWCI_MAX_GHA_REPAIR_ROUNDS", "2") or 2)
 MAX_GHA_SAME_SIG_RETRIES = 1
 
@@ -379,7 +380,7 @@ def detect_repo_ecosystems(
     if has_cpp or has_rust or has_python:
         apt_pkgs.update(("build-essential", "pkg-config"))
     if has_rust:
-        apt_pkgs.add("clang")
+        apt_pkgs.update(("clang", "libssl-dev"))
     if has_cpp:
         apt_pkgs.update(("cmake", "ninja-build"))
     if re.search(r"\bg\+\+-14\b|\bgcc-14\b", wf_blob):
@@ -3579,13 +3580,25 @@ def build_gha_image(
 
     try:
         build_t0 = time.monotonic()
-        max_single_sec = int(os.environ.get("CWCI_MAX_SINGLE_BUILD_SEC", str(MAX_SINGLE_BUILD_SEC)) or 900)
+        is_heavy_hard_task = bool(
+            "rust" in (eco.get("tools") or {})
+            or "java" in (eco.get("tools") or {})
+            or eco.get("primary") in ("rust", "java", "cpp")
+            or int(row.get("non_test_lines_count") or 0) >= 100
+            or int(row.get("non_test_files_count") or 0) >= 5
+            or bool(row.get("has_service_sidecar"))
+            or len(all_wfs) >= 2
+            or bool(row.get("multi_failed_jobs"))
+        )
+        default_cap = MAX_HEAVY_BUILD_SEC if is_heavy_hard_task else MAX_SINGLE_BUILD_SEC
+        env_key = "CWCI_MAX_HEAVY_BUILD_SEC" if is_heavy_hard_task else "CWCI_MAX_SINGLE_BUILD_SEC"
+        max_single_sec = int(os.environ.get(env_key, str(default_cap)) or default_cap)
 
         def _rem_build_sec(reserve: int = 0) -> int:
             rem = int(max_single_sec - (time.monotonic() - build_t0) - reserve)
             if rem < 30:
                 raise PrimaryRecordFailedError(
-                    f"single_build_exceeded_15m_budget: exhausted {max_single_sec}s single-task build cap"
+                    f"single_build_exceeded_budget: exhausted {max_single_sec}s single-task build cap"
                 )
             return rem
 
@@ -3693,7 +3706,8 @@ def build_gha_image(
                         stdout=log, stderr=subprocess.STDOUT, check=True, timeout=min(90, _rem_build_sec(150)), env=build_env,
                     )
                     rec_wall_budget = _rem_build_sec(90)
-                    cfg_rec_timeout = int(os.environ.get("HARDCI_GHA_RECORD_TIMEOUT", "540") or 540)
+                    default_rc_to = "1680" if is_heavy_hard_task else "540"
+                    cfg_rec_timeout = int(os.environ.get("HARDCI_GHA_RECORD_TIMEOUT", default_rc_to) or default_rc_to)
                     eff_rc_timeout = min(cfg_rec_timeout, max(90, rec_wall_budget - 60))
                     rec_meta: dict[str, Any] = {}
                     image_id = record_once_freeze_image(

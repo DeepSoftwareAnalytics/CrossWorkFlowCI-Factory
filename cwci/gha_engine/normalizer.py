@@ -524,7 +524,9 @@ def _normalize_steps(
                                 ln = re.sub(r"^(\s*(?:\./)?gradlew?)\s+", r"\1 --offline ", ln, count=1)
                                 changed = True
                             if re.search(r"\bpnpm\s+(?:install|i)\b", ln) and "--offline" not in ln:
-                                ln = re.sub(r"\bpnpm\s+(install|i)\b", r"pnpm \1 --offline", ln)
+                                ln = re.sub(r"\s+--registry(?:=|\s+)\S+", "", ln)
+                                extra_pnpm = "--offline --frozen-lockfile" if "frozen-lockfile" not in ln else "--offline"
+                                ln = re.sub(r"\bpnpm\s+(install|i)\b", rf"pnpm \1 {extra_pnpm}", ln)
                                 changed = True
                         lines.append(ln)
                 if changed:

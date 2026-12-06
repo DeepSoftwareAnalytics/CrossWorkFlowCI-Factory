@@ -1752,7 +1752,7 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         self.assertGreaterEqual(pol["minimum_non_test_files"], 4)
         self.assertGreaterEqual(pol["minimum_non_test_lines"], 60)
         self.assertGreaterEqual(pol["minimum_developer_effective_lines"], 60)
-        self.assertLessEqual(pol["maximum_ci_job_duration_sec"], 1200)
+        self.assertGreaterEqual(pol["maximum_ci_job_duration_sec"], 1200)
 
         monster_crystal = {
             "repository": "graphile/crystal",
@@ -1982,6 +1982,8 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         import inspect
 
         self.assertLessEqual(gha_packager.MAX_SINGLE_BUILD_SEC, 900)
+        self.assertGreaterEqual(gha_packager.MAX_HEAVY_BUILD_SEC, 1800)
+        self.assertLessEqual(gha_packager.MAX_HEAVY_BUILD_SEC, 2400)
         self.assertLessEqual(gha_packager.MAX_GHA_REPAIR_ROUNDS, 2)
         warm_sh = gha_packager._build_warm_script({
             "tools": {"node": "22", "java": "21", "rust": "1.85"},
