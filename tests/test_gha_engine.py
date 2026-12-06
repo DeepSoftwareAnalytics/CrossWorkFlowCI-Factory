@@ -2187,6 +2187,42 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             gha_packager._ensure_local_actions_extracted(git_repo / ".git", sha, sparse_dir)
             self.assertTrue((sparse_dir / ".github" / "actions" / "install-app" / "action.yml").is_file())
 
+    def test_v670_minimal_fix_breadth_gate_rejects_disguised_1_2_file_prs(self) -> None:
+        from cwci.auditor import non_test_changed_files, passes_minimal_fix_breadth_gate
+
+        # Disguised 6-file PR like snipe-it: phpstan-baseline (72L) + 2 blade templates (11L) + test (162L) + 2 tiny PHP files (6L + 2L)
+        snipe_changed = {
+            "app/Http/Transformers/AcceptancesTransformer.php": 6,
+            "app/Presenters/CheckoutAcceptancePresenter.php": 2,
+            "phpstan-baseline.neon": 72,
+            "resources/views/layouts/default.blade.php": 5,
+            "resources/views/reports/index.blade.php": 6,
+            "tests/Feature/Notifications/Email/AcceptanceReminderTest.php": 162,
+        }
+        nt_snipe = non_test_changed_files({"changed": snipe_changed})
+        self.assertNotIn("phpstan-baseline.neon", nt_snipe)
+        self.assertNotIn("resources/views/layouts/default.blade.php", nt_snipe)
+        self.assertFalse(passes_minimal_fix_breadth_gate(nt_snipe, snipe_changed))
+
+        # Disguised 6-file PR where 1 file has 85L and 5 files are 2-line import ripples (tail_after_top1 = 10 < 25)
+        ripple_changed = {
+            "src/core/engine.ts": 85,
+            "src/cli/a.ts": 2,
+            "src/cli/b.ts": 2,
+            "src/cli/c.ts": 2,
+            "src/cli/d.ts": 2,
+            "src/cli/e.ts": 2,
+        }
+        self.assertFalse(passes_minimal_fix_breadth_gate(non_test_changed_files({"changed": ripple_changed}), ripple_changed))
+
+        # Genuine multi-module VM refactor like pydantic/monty (158L + 107L + 38L across 3 core VM files)
+        monty_changed = {
+            "crates/monty/src/run_progress.rs": 158,
+            "crates/monty/src/repl.rs": 107,
+            "crates/monty/src/bytecode/vm/call.rs": 38,
+        }
+        self.assertTrue(passes_minimal_fix_breadth_gate(non_test_changed_files({"changed": monty_changed}), monty_changed))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -805,6 +805,12 @@ TEST_OR_DATA_PATH_RE = re.compile(
     r"(^|/)tests?/|__tests__|_test\.go$|\.test\.[jt]sx?$|\.spec\.[jt]sx?$|test-data/",
     re.I,
 )
+NON_CORE_BASELINE_OR_ASSET_RE = re.compile(
+    r"(?:phpstan[-_]?baseline|psalm[-_]?baseline|eslint[-_]?baseline|rubocop_todo|"
+    r"mockServiceWorker\.m?js$|\.snap$|(?:^|/)\.changeset/|(?:/|^)CHANGELOG[^/]*$|"
+    r"\.blade\.php$|\.twig$|\.hbs$|\.ejs$|\.svg$|\.po$|(?:^|/)(?:locales?|i18n|translations?)/)",
+    re.I,
+)
 DOC_FILE_EXTS = (".md", ".mdx", ".rst", ".txt")
 
 
@@ -830,11 +836,42 @@ def substantive_changed_files(task: dict) -> set[str]:
 
 
 def non_test_changed_files(task: dict) -> set[str]:
-    """Return modified non-test, non-doc files (aligned with ci-bench-test `test_or_docs_only_diff`)."""
+    """Return modified substantive non-test, non-doc, non-baseline/asset source files."""
     return {
         p for p in substantive_changed_files(task)
-        if not TEST_OR_DATA_PATH_RE.search(p) and not p.lower().endswith(DOC_FILE_EXTS)
+        if not TEST_OR_DATA_PATH_RE.search(p)
+        and not NON_CORE_BASELINE_OR_ASSET_RE.search(p)
+        and not p.lower().endswith(DOC_FILE_EXTS)
     }
+
+
+def passes_minimal_fix_breadth_gate(nt_files: set[str] | list[str], changed_map: dict[str, int] | None) -> bool:
+    """Reject PRs that touch 5-8 files on paper but concentrate the real fix in 1-2 files."""
+    if not changed_map:
+        return True
+    core_counts = sorted(
+        [
+            int(changed_map.get(p, 0) or 0)
+            for p in nt_files
+            if not BOILERPLATE_EXAMPLE_PATH_RE.search(p) and not NON_CORE_BASELINE_OR_ASSET_RE.search(p)
+        ],
+        reverse=True,
+    )
+    if not core_counts:
+        return False
+    total_core = sum(core_counts)
+    substantive_cnt = sum(1 for c in core_counts if c >= 8)
+    tail_after_top1 = sum(core_counts[1:])
+    tail_after_top2 = sum(core_counts[2:])
+    # Allow deep >=250L architectural refactors spanning >=2 substantial core files (e.g. compiler/VM core)
+    if total_core >= 250 and len(core_counts) >= 2 and tail_after_top1 >= 40:
+        return True
+    # Otherwise require >=3 coupled substantive files (>=8L each) where top-1/top-2 files do NOT contain everything
+    if substantive_cnt < 3 or tail_after_top1 < 25:
+        return False
+    if tail_after_top2 < 12 and total_core < 180:
+        return False
+    return True
 
 
 def detect_hard_categories(task: dict, *, categories=None) -> list[str]:
@@ -1267,6 +1304,9 @@ def collect(*, publish=True):
                     if bp_cnt * 100 >= len(nt_files) * 45:
                         excluded_few_files += 1
                         continue
+                if min_non_test_lines >= 60 and changed_map and not passes_minimal_fix_breadth_gate(nt_files, changed_map):
+                    excluded_few_files += 1
+                    continue
             eff_min_nt_lines = min_non_test_lines if min_non_test_lines >= 60 else (min(min_non_test_lines, 4) if is_seed_repo else min_non_test_lines)
             if eff_min_nt_lines > 0 and changed_map and nt_lines is not None:
                 if nt_lines < eff_min_nt_lines:
@@ -1867,7 +1907,7 @@ def decide_static_difficulty(row, packet, minimum):
                 if result.get("level") == "evidence_rule_reviewed" and facts.get("caller") and facts.get("matching_regression_identifiers"):
                     chain = ([facts["caller"], facts["implementation"], *facts["changed_lines"]],
                              diagnostic + " | " + ", ".join(facts["matching_regression_identifiers"]))
-            if chain:
+            if chain and int(row.get("non_test_lines_count") or 0) >= 220 and int(row.get("non_test_files_count") or 0) >= 4:
                 return "hard", dict(decision="hard", reason="Historical failure matched a changed dependency and its regression check.",
                     dependency_chain=chain[0], regression_constraint=chain[1], diagnostic=diagnostic,
                     evidence=dict(failure=job["log"], repair=str(patch)), reviewer="harbor_difficulty_worker")
@@ -1969,6 +2009,14 @@ Return simple (DO NOT mark hard) whenever ANY of the following high-signal local
    AND fixing that local check (even if mechanically repeated across multiple leaf command files like `root.go`) has
    NO non-trivial cross-module side-effect trap (such as watcher/cache invalidation, multi-database SQL dialect
    divergence, race/cancellation ordering, compiler IR width/codegen invariants, or dual build-system sync).
+5. Minimal CI-Passing Fix Scope (1-2 File Solvable Disguised as Multi-File PR): Do NOT judge difficulty by total PR
+   file count or line count! Ask strictly: **what is the minimal subset of source files an agent actually has to edit
+   to make the failing CI job(s) pass?** If a PR touches 6-10 files because of static-analysis baselines, snapshots,
+   views/examples, untested sibling packages, or 1-3 line mechanical signature/import ripples, while the actual root
+   cause required to pass CI lives in ONLY 1-2 files (< 50 substantive lines), you MUST return decision="simple" and
+   describe that minimal 1-2 file fix in sufficient_change. Only mark decision="hard" when passing CI genuinely forces
+   coordinated multi-component reasoning across >= 3 substantive source modules (or a deep >= 200-line compiler/VM/DB
+   state-machine algorithm).
 CRITICAL `no_piggyback_feature` RULE: If the repair commit or newly added/modified tests bundle unrelated new
 features, new CLI/API capabilities, or gratuitous internal refactors unrelated to closing the archived
 historical_error (for example: forcing a passing `redis.incr()` call to be rewritten into a `redis.multi()`

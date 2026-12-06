@@ -3548,6 +3548,31 @@ def build_gha_image(
                 save(receipt, out)
                 return out
 
+    # Pre-build Minimal-Fix Breadth Gate: reject PRs disguised as 5-8 files whose real non-baseline fix is 1-2 files
+    dev_patch_file = dest / "developer.patch"
+    if os.environ.get("CWCI_ENFORCE_MINIMAL_FIX_BREADTH", "1") == "1" and dev_patch_file.is_file():
+        from cwci.auditor import non_test_changed_files, passes_minimal_fix_breadth_gate
+        patch_changed: dict[str, int] = {}
+        cur_p = ""
+        for pln in dev_patch_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            if pln.startswith("diff --git "):
+                cur_p = pln.partition(" b/")[2].strip()
+                if cur_p:
+                    patch_changed.setdefault(cur_p, 0)
+            elif cur_p and (pln.startswith("+") or pln.startswith("-")) and not (pln.startswith("+++") or pln.startswith("---")):
+                patch_changed[cur_p] = patch_changed.get(cur_p, 0) + 1
+        if patch_changed:
+            nt_patch_files = non_test_changed_files({"changed": patch_changed})
+            if not passes_minimal_fix_breadth_gate(nt_patch_files, patch_changed):
+                out = dict(
+                    pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
+                    recipe="gha-runner", state="filtered_out", gha_prefiltered_v6=True,
+                    reason=f"minimal_fix_1_2_file_solvable (substantive core across {len(nt_patch_files)} non-baseline files concentrates in <=2 files)",
+                    updated=time.time(),
+                )
+                save(receipt, out)
+                return out
+
     matrix_pin = extract_auto_matrix_pin(dest, all_wfs, jobs_map, candidates)
     eco = detect_repo_ecosystems(dest / "source.git", row["wrong"], wf_texts, candidates)
     if repair_doc.get("extra_apt_packages"):
