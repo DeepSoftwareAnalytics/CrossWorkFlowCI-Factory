@@ -2274,6 +2274,22 @@ for _mvnw in $(find /_rec/repo -maxdepth 3 -name mvnw 2>/dev/null); do
     (cd "$_mdir" && timeout 240 ./mvnw -B -DskipTests dependency:go-offline >/dev/null 2>&1 || timeout 240 mvn -B -DskipTests dependency:go-offline >/dev/null 2>&1 || true)
   fi
 done
+for _gradlew in $(find /_rec/repo -maxdepth 3 -name gradlew 2>/dev/null); do
+  _gdir=$(dirname "$_gradlew")
+  cat > /tmp/cwci_gradle_warm.init.gradle <<'CWCI_GW'
+allprojects {{
+  tasks.register("cwciResolveAllDeps") {{
+    doLast {{
+      configurations.findAll {{ it.canBeResolved }}.each {{ cfg ->
+        try {{ cfg.resolve() }} catch (Throwable ignored) {{}}
+      }}
+    }}
+  }}
+}}
+CWCI_GW
+  (cd "$_gdir" && chmod +x ./gradlew && GRADLE_USER_HOME="${{GRADLE_USER_HOME:-/root/.gradle}}" timeout 240 ./gradlew --no-daemon -I /tmp/cwci_gradle_warm.init.gradle cwciResolveAllDeps >/dev/null 2>&1 || true)
+  rm -f /tmp/cwci_gradle_warm.init.gradle
+done
 (cd /_rec/repo && CWCI_IN_RECORD_ONCE=1 bash /_cwci_stage/warm-gha.sh) || true
 git -C /_rec/repo checkout -- . 2>/dev/null || true
 if [ -d /_cwci_stage/norm_local_actions ]; then
