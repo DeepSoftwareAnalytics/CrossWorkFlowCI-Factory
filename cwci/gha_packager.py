@@ -180,7 +180,7 @@ GHA_REPAIRABLE_STATUSES = {
     "historical_diagnostic_mismatch",
 }
 MAX_SINGLE_BUILD_SEC = int(os.environ.get("CWCI_MAX_SINGLE_BUILD_SEC", "900") or 900)
-MAX_HEAVY_BUILD_SEC = int(os.environ.get("CWCI_MAX_HEAVY_BUILD_SEC", "2100") or 2100)
+MAX_HEAVY_BUILD_SEC = int(os.environ.get("CWCI_MAX_HEAVY_BUILD_SEC", "3600") or 3600)
 MAX_GHA_REPAIR_ROUNDS = int(os.environ.get("CWCI_MAX_GHA_REPAIR_ROUNDS", "2") or 2)
 MAX_GHA_SAME_SIG_RETRIES = 1
 
@@ -499,8 +499,8 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
         if eco.get("has_pnpm"):
             lines.append("if [ \"${CWCI_IN_RECORD_ONCE:-0}\" != \"1\" ] && [ -f pnpm-lock.yaml ]; then "
                          "(command -v pnpm >/dev/null 2>&1 || corepack enable || npm install -g pnpm || true); "
-                         "(timeout 150 pnpm fetch --frozen-lockfile || timeout 150 pnpm fetch || true); "
-                         "(timeout 150 pnpm install --frozen-lockfile --ignore-scripts || timeout 150 pnpm install --ignore-scripts || true); fi")
+                         "(timeout 150 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 || timeout 150 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store || true); "
+                         "(timeout 150 pnpm install --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store || timeout 150 pnpm install --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store || true); fi")
         if eco.get("has_yarn"):
             lines.append("if [ -f yarn.lock ]; then "
                          "(corepack enable || true); "
@@ -2111,10 +2111,14 @@ git -C /_rec/repo -c core.hooksPath=/dev/null add -f -A
 git -C /_rec/repo -c core.hooksPath=/dev/null -c commit.gpgSign=false -c gc.auto=0 -c user.name=rec -c user.email=rec@local commit -qm rec --allow-empty
 
 if find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
+  mkdir -p /opt/npm-cache/pnpm-store /root/.local/share/pnpm /_rec/xdg/pnpm
+  rm -rf /root/.local/share/pnpm/store /_rec/xdg/pnpm/store
+  ln -sfn /opt/npm-cache/pnpm-store /root/.local/share/pnpm/store
+  ln -sfn /opt/npm-cache/pnpm-store /_rec/xdg/pnpm/store
   npm install -g --force pnpm@{pnpm_ver} || true
   for pdir in $(find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null); do
-    (cd "$pdir" && timeout 120 pnpm fetch --frozen-lockfile --config.minimum-release-age=0 || timeout 120 pnpm fetch || true)
-    (cd "$pdir" && timeout 120 pnpm install --frozen-lockfile --ignore-scripts --config.minimum-release-age=0 || timeout 120 pnpm install --ignore-scripts || true)
+    (cd "$pdir" && timeout 120 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 || timeout 120 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store || true)
+    (cd "$pdir" && timeout 120 pnpm install --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 || timeout 120 pnpm install --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store || true)
   done
 fi
 if find /_rec/repo -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
@@ -2261,7 +2265,7 @@ if [ "$_lock_changed" = "1" ]; then
   (cd /_rec/wrong_warm && CWCI_IN_RECORD_ONCE=1 bash /_cwci_stage/warm-gha.sh) || true
   if find /_rec/wrong_warm -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' 2>/dev/null | grep -q . && command -v pnpm >/dev/null 2>&1; then
     for pdir in $(find /_rec/wrong_warm -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null); do
-      (cd "$pdir" && timeout 180 pnpm fetch --frozen-lockfile || timeout 180 pnpm fetch || true)
+      (cd "$pdir" && timeout 180 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 || timeout 180 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store || true)
     done
   fi
   if find /_rec/wrong_warm -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then

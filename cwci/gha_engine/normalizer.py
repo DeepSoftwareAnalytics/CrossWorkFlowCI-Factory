@@ -527,13 +527,19 @@ def _normalize_steps(
                                 changed = True
                             if re.search(r"\bpnpm\s+(?:install|i)\b", ln) and "--offline" not in ln:
                                 ln = re.sub(r"\s+--registry(?:=|\s+)(?:['\"]?\$\{\{[^}]*\}\}['\"]?|\S+)", "", ln)
+                                store_flag = "" if "--store-dir" in ln else " --store-dir=/opt/npm-cache/pnpm-store"
                                 if "--frozen-lockfile" in ln:
                                     ln = re.sub(r"\bpnpm\s+(install|i)\b", r"pnpm \1 --offline", ln, count=1)
-                                    ln = re.sub(r"--frozen-lockfile\b", "--frozen-lockfile --config.minimum-release-age=0", ln, count=1)
+                                    ln = re.sub(
+                                        r"--frozen-lockfile\b",
+                                        f"--frozen-lockfile --config.minimum-release-age=0{store_flag}",
+                                        ln,
+                                        count=1,
+                                    )
                                 else:
                                     ln = re.sub(
                                         r"\bpnpm\s+(install|i)\b",
-                                        r"pnpm \1 --offline --frozen-lockfile --config.minimum-release-age=0",
+                                        rf"pnpm \1 --offline --frozen-lockfile --config.minimum-release-age=0{store_flag}",
                                         ln,
                                         count=1,
                                     )
