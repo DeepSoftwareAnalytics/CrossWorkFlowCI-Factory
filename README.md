@@ -4,7 +4,7 @@
 
 This repository includes:
 1. **End-to-End Hard-Only Real-CI Collection & Compilation Pipeline** (`cwci/`, `configs/`, `scripts/`, `tests/`): Declarative multi-path GitHub Actions mining (`Path A` PR/feature-branch single & cascading first-fail streaks, `Path B` `fix(ci)/build/docker/workflow` PRs, `Path C` cross-workflow seesaws) targeting **high-star industrial repositories (`>= 1000★`; curated systems/compiler kernels `>= 500★`)**, extensible 13+ category registry & two-axis quota-aware priority scoring, citation-verified Gemini 4 Neon causal review with Hard-Only `RUBRIC` & `no_piggyback_feature` filtering, multi-workflow offline Docker compilation (Warm-Snapshot offline caches for Node/Corepack/Yarn Berry/pnpm, Go, Rust, Python/`uv`, PHP, Java, Make, plus 10 digest-pinned service backends incl. MinIO & Kafka), two-phase `official_tests.tar` + 3-layer anti-cheat + runtime `.db`/`.sqlite*` sandbox cleanup + static `cwci lint-tasks` hygiene gate, 3-control Harbor admission (`nop=0, oracle=1, developer=1`), and TTL-bounded `/dind-ram` resource GC.
-2. **9 QA-Verified Real GitHub Actions CI Tasks** ([`harbor_tasks/`](harbor_tasks)): Pure real upstream CI failures (`new_upstream_actions`, zero synthetic/constructed backports) across **8** public repositories, each verified under `network_mode = "no-network"` and passing `cwci lint-tasks` with 0 errors.
+2. **10 QA-Verified Real GitHub Actions CI Tasks** ([`harbor_tasks/`](harbor_tasks)): Pure real upstream CI failures (`new_upstream_actions`, zero synthetic/constructed backports) across **9** public repositories, each verified under `network_mode = "no-network"` and passing `cwci lint-tasks` with 0 errors.
 3. **Archived Legacy Collector** ([`old/`](old)): Previous repository snapshot preserved untouched for reference.
 
 ---
@@ -67,7 +67,7 @@ CrossWorkFlowCI-Factory/
 │   └── eval_agent_allowlist.sh      # Live agent evaluation wrapper (allowlist + verifier no-network)
 ├── templates/harbor/                # Jinja2 zero-spoiler Harbor instruction templates
 ├── tests/                           # 7 domain test suites (151 unit tests)
-├── harbor_tasks/                    # 9 QA-verified pure real-CI offline Harbor 1.4 tasks
+├── harbor_tasks/                    # 10 QA-verified pure real-CI offline Harbor 1.4 tasks
 ├── docs/
 │   ├── MINING_CRITERIA.md           # Acquisition rules, hard categories & anti-flake gates
 │   ├── HARBOR_PACKAGING_AND_EVAL.md # Multi-workflow compiler, anti-cheat, egress & 3-control spec
@@ -122,9 +122,9 @@ bash scripts/verify_harbor_tasks.sh <task-slug>
 
 ---
 
-## Benchmark Tasks Overview (9 Real CI Tasks Across 8 Repositories)
+## Benchmark Tasks Overview (10 Real CI Tasks Across 9 Repositories)
 
-- **Real Upstream GitHub Actions CI Failures (`new_upstream_actions`)**: `9` tasks (all synthetic/constructed Tier-2 backport tasks removed; collection continues strictly on real CI episodes)
+- **Real Upstream GitHub Actions CI Failures (`new_upstream_actions`)**: `10` tasks (all synthetic/constructed Tier-2 backport tasks removed; collection continues strictly on real CI episodes)
 
 See [`docs/BENCHMARK_CATALOG.md`](docs/BENCHMARK_CATALOG.md) for the full catalog:
 
@@ -139,3 +139,4 @@ See [`docs/BENCHMARK_CATALOG.md`](docs/BENCHMARK_CATALOG.md) for the full catalo
 | 7 | `opentofu-opentofu-d54ac27b-b1ee70bf-62bdbbfb04-gha` | `opentofu/opentofu`<br>Runner.Client (Separate-Verifier) | **4 files / 115L** | [Fail Run](https://github.com/opentofu/opentofu/actions/runs/40941253743) · [Compare](https://github.com/opentofu/opentofu/compare/d54ac27b2f72...b1ee70bfff18) | `0.0` / `1.0` / `1.0` |
 | 8 | `tencentcloud-cubesandbox-fa21ae21-ff813eef-10ea937fa1-gha` | `TencentCloud/CubeSandbox`<br>Runner.Client (Separate-Verifier) + **4 Workflows / 4 Jobs** | **13 files / 103L** | [Fail Run](https://github.com/TencentCloud/CubeSandbox/actions/runs/43697272425) · [Compare](https://github.com/TencentCloud/CubeSandbox/compare/fa21ae21262f...ff813eef8a4f) | `0.0` / `1.0` / `1.0` |
 | 9 | `uiua-lang-uiua-2cc8f585-fa6a2565-e51c1919f8-gha` | `uiua-lang/uiua`<br>Runner.Client (Separate-Verifier) | **5 files / 119L** | [Fail Run](https://github.com/uiua-lang/uiua/actions/runs/45730757171) · [Compare](https://github.com/uiua-lang/uiua/compare/2cc8f585e1c0...fa6a256509ec) | `0.0` / `1.0` / `1.0` |
+| 10 | `yyjeqhc-webcodex-9ed719d9-1cbfe7f7-f0b76c4c2b-gha` | `yyjeqhc/webcodex`<br>Runner.Client (Separate-Verifier) + 2 Jobs | **8 files / 55L**（`streak=2`） | [Fail Run](https://github.com/yyjeqhc/webcodex/actions/runs/35049065091) · [Compare](https://github.com/yyjeqhc/webcodex/compare/9ed719d918a3...1cbfe7f77f2a) | `0.0` / `1.0` / `1.0` |

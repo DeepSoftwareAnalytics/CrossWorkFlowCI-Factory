@@ -1,0 +1,189 @@
+diff --git a/src/auth/scopes.rs b/src/auth/scopes.rs
+index 534fd77..ee74765 100644
+--- a/src/auth/scopes.rs
++++ b/src/auth/scopes.rs
+@@ -33,6 +33,21 @@ pub(crate) fn is_agent_scope(scope: &str) -> bool {
+     AGENT_SCOPES.contains(&scope)
+ }
+ 
++/// Scopes that require an explicit principal even when legacy unauthenticated
++/// runtime-tool access is otherwise preserved.
++pub(crate) fn scope_requires_explicit_unauthenticated_authority(scope: &str) -> bool {
++    matches!(
++        scope,
++        SCOPE_ADMIN
++            | SCOPE_MEMORY_READ
++            | SCOPE_MEMORY_MANAGE
++            | SCOPE_PLUGIN_INSPECT
++            | SCOPE_PLUGIN_INVOKE
++            | SCOPE_PLUGIN_MANAGE
++            | SCOPE_SSH_LOCAL
++    )
++}
++
+ // ---------------------------------------------------------------------------
+ // Scope validation
+ // ---------------------------------------------------------------------------
+diff --git a/src/mcp_tests/oauth_scope.rs b/src/mcp_tests/oauth_scope.rs
+index 0cc2129..d3ed9df 100644
+--- a/src/mcp_tests/oauth_scope.rs
++++ b/src/mcp_tests/oauth_scope.rs
+@@ -1039,8 +1039,9 @@ async fn oauth2_pointer_tool_call_still_requires_display_scope_even_if_invoked_d
+         &token,
+         "tools/call",
+         json!({
+-            "name": "computer_pointer_move",
++            "name": "computer_control",
+             "arguments": {
++                "action": "pointer_move",
+                 "client_id": "missing-runner",
+                 "display_id": "display_AAAAAAAAAAAAAAAA",
+                 "snapshot_generation": 1,
+diff --git a/src/plugin_gateway.rs b/src/plugin_gateway.rs
+index e5ca186..76981cd 100644
+--- a/src/plugin_gateway.rs
++++ b/src/plugin_gateway.rs
+@@ -10,9 +10,10 @@ pub(crate) use webcodex_core::plugin::*;
+ use crate::auth::{AuthContext, SCOPE_PLUGIN_INSPECT, SCOPE_PLUGIN_INVOKE, SCOPE_PLUGIN_MANAGE};
+ use crate::json_measurement::serialized_json_len;
+ use crate::tool_runtime::sessions::SessionTransport;
++#[cfg(test)]
++use crate::tool_runtime::specialized::SpecializedAuthorityRequirement;
+ use crate::tool_runtime::specialized::{
+-    SpecializedAuthorityRequirement, SpecializedGovernanceDenial, SpecializedOperationPolicy,
+-    SpecializedSource,
++    SpecializedGovernanceDenial, SpecializedOperationPolicy, SpecializedSource,
+ };
+ use crate::tool_runtime::{PluginToolCall, ToolResult, ToolRuntime};
+ use serde::Serialize;
+diff --git a/src/tool_runtime/computer_tools_tests.rs b/src/tool_runtime/computer_tools_tests.rs
+index 4974443..90bc132 100644
+--- a/src/tool_runtime/computer_tools_tests.rs
++++ b/src/tool_runtime/computer_tools_tests.rs
+@@ -194,6 +194,11 @@ fn computer_gateway_action_policies_preserve_exact_independent_authority() {
+         Some(SCOPE_COMPUTER_DISPLAY_READ),
+         "computer:read alone must not authorize pointer control"
+     );
++    assert_eq!(
++        pointer.authority.first_missing(None),
++        None,
++        "unauthenticated compatibility must remain equivalent to the legacy Computer tools"
++    );
+     let generic_control = computer_auth(&[SCOPE_COMPUTER_CONTROL]);
+     assert_eq!(
+         pointer.authority.first_missing(Some(&generic_control)),
+diff --git a/src/tool_runtime/kernel.rs b/src/tool_runtime/kernel.rs
+index 387d2df..648869e 100644
+--- a/src/tool_runtime/kernel.rs
++++ b/src/tool_runtime/kernel.rs
+@@ -144,10 +144,21 @@ pub(crate) fn check_runtime_tool_scope(
+         // authority policy; it is not a tool-name registry.
+         let required_explicit_scope = match policy {
+             OAuthToolScopePolicy::RequireAny(scopes) => {
+-                return Err(ToolCallErrorStatus::InsufficientScope {
+-                    required_scope: None,
+-                    description: format!("missing any required scope: {}", scopes.join(", ")),
+-                });
++                // RequireAny used to be exclusive to explicit-only Plugin
++                // authority. Computer consolidation also needs an OR policy for
++                // control-vs-launch discovery without changing the legacy
++                // unauthenticated compatibility of the underlying operations.
++                if scopes
++                    .iter()
++                    .copied()
++                    .all(crate::auth::scopes::scope_requires_explicit_unauthenticated_authority)
++                {
++                    return Err(ToolCallErrorStatus::InsufficientScope {
++                        required_scope: None,
++                        description: format!("missing any required scope: {}", scopes.join(", ")),
++                    });
++                }
++                None
+             }
+             OAuthToolScopePolicy::Require(scope)
+                 if matches!(
+@@ -1488,6 +1499,9 @@ mod tests {
+ 
+     #[test]
+     fn computer_gateway_outer_scopes_are_minimal_and_action_neutral() {
++        assert_eq!(check_runtime_tool_scope(None, "computer_control"), Ok(()));
++        assert!(check_runtime_tool_scope(None, "plugin_tool").is_err());
++
+         let denied = oauth(&["runtime:read", "project:read"]);
+         assert!(check_runtime_tool_scope(Some(&denied), "computer_observe").is_err());
+         assert!(check_runtime_tool_scope(Some(&denied), "computer_control").is_err());
+diff --git a/src/tool_runtime/specialized.rs b/src/tool_runtime/specialized.rs
+index 48930f5..889f0df 100644
+--- a/src/tool_runtime/specialized.rs
++++ b/src/tool_runtime/specialized.rs
+@@ -192,14 +192,13 @@ pub(crate) enum SpecializedAuthorityRequirement {
+ 
+ impl SpecializedAuthorityRequirement {
+     pub(crate) fn first_missing(self, auth: Option<&AuthContext>) -> Option<&'static str> {
++        let scope_missing = |scope: &'static str| match auth {
++            Some(auth) => !auth.has_scope(scope),
++            None => crate::auth::scopes::scope_requires_explicit_unauthenticated_authority(scope),
++        };
+         match self {
+-            Self::Scope(scope) => {
+-                (!auth.is_some_and(|auth| auth.has_scope(scope))).then_some(scope)
+-            }
+-            Self::All(scopes) => scopes
+-                .iter()
+-                .copied()
+-                .find(|scope| !auth.is_some_and(|auth| auth.has_scope(scope))),
++            Self::Scope(scope) => scope_missing(scope).then_some(scope),
++            Self::All(scopes) => scopes.iter().copied().find(|scope| scope_missing(*scope)),
+         }
+     }
+ 
+@@ -593,6 +592,14 @@ mod tests {
+             .unwrap()
+     }
+ 
++    #[test]
++    fn specialized_scope_checks_preserve_explicit_gateway_authority_without_auth() {
++        assert_eq!(
++            SpecializedAuthorityRequirement::Scope(SCOPE_PLUGIN_INSPECT).first_missing(None),
++            Some(SCOPE_PLUGIN_INSPECT)
++        );
++    }
++
+     #[tokio::test]
+     async fn specialized_read_only_session_allows_read_and_denies_local_execution() {
+         let runtime = ToolRuntime::new_for_tests();
+diff --git a/src/tool_runtime/tests/schema/discovery.rs b/src/tool_runtime/tests/schema/discovery.rs
+index ab1d6f5..81e31d6 100644
+--- a/src/tool_runtime/tests/schema/discovery.rs
++++ b/src/tool_runtime/tests/schema/discovery.rs
+@@ -1782,7 +1782,7 @@ async fn tool_manifest_surface_routing_metadata_tracks_current_model_surface() {
+     for (surface, tool_name, availability, gateway_tool) in [
+         (
+             ModelSurface::LocalCoding,
+-            "computer_snapshot",
++            "computer_observe",
+             "unavailable",
+             None,
+         ),
+diff --git a/src/tool_runtime/tests/support/runtime.rs b/src/tool_runtime/tests/support/runtime.rs
+index f0bfa06..c58dd28 100644
+--- a/src/tool_runtime/tests/support/runtime.rs
++++ b/src/tool_runtime/tests/support/runtime.rs
+@@ -65,6 +65,17 @@ pub(in crate::tool_runtime::tests) fn sample_tool_args_for_spec(spec: &ToolSpec)
+         "plugin_tool" => {
+             args.insert("action".to_string(), json!("list"));
+         }
++        "computer_observe" => {
++            args.insert("action".to_string(), json!("targets"));
++        }
++        "computer_control" => {
++            args.insert("action".to_string(), json!("launch_application"));
++            args.insert("client_id".to_string(), json!("oe"));
++            args.insert(
++                "application_id".to_string(),
++                json!("application_qqqqqqqqqqqqqqqq"),
++            );
++        }
+         "project_artifact" => {
+             args.insert("action".to_string(), json!("metadata"));
+         }
