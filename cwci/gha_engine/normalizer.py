@@ -1208,31 +1208,43 @@ def normalize_repo_workflows(
             new_jobs[jid] = new_job
             wf_entry["jobs"].append(jrep)
 
-        # R2/Scope follow-up: drop ubuntu-hosted summary/aggregator jobs that check dropped non-Linux or out-of-scope sibling jobs
-        dropped_any_jids = dropped_non_linux_jids | skipped_scope_jids
+        # R2/Scope follow-up: drop ubuntu-hosted summary/aggregator jobs & orphaned artifact-consumer jobs
+        # whose upstream artifact producer was dropped/skipped by R2/scope (fixed-point cascade, never emptying workflow).
+        dropped_any_jids = set(dropped_non_linux_jids | skipped_scope_jids)
         if dropped_any_jids:
-            for jid in list(new_jobs.keys()):
-                nj = new_jobs[jid]
-                needs_raw = nj.get("needs")
-                needs_list = [needs_raw] if isinstance(needs_raw, str) else (list(needs_raw) if isinstance(needs_raw, list) else [])
-                dep_non_linux = [n for n in needs_list if n in dropped_non_linux_jids]
-                dep_dropped = [n for n in needs_list if n in dropped_any_jids]
-                if not dep_dropped:
-                    continue
-                jlabel = f"{jid} {nj.get('name') or ''}"
-                steps_blob = json.dumps(nj.get("steps") or [], ensure_ascii=False)
-                is_non_linux_agg = bool(dep_non_linux and re.search(r"\b(?:windows|win32|win64|macos|darwin|osx)\b", jlabel, re.I))
-                is_pure_result_gate = (
-                    len(needs_list) >= 2
-                    and bool(re.search(r"needs\.[A-Za-z0-9_-]+\.result", steps_blob))
-                    and not re.search(r"\b(?:pytest|cargo|go test|npm |pnpm |yarn |gradle|mvn|phpunit|ctest|unittest)\b", steps_blob, re.I)
-                )
-                if is_non_linux_agg or is_pure_result_gate:
-                    new_jobs.pop(jid, None)
-                    for je in wf_entry["jobs"]:
-                        if je.get("job_id") == jid:
-                            je["status"] = "dropped"
-                            je["notes"].append(f"R2/scope: aggregator depending on dropped/skipped job(s) {dep_dropped}")
+            changed_drop = True
+            while changed_drop and len(new_jobs) > 1:
+                changed_drop = False
+                for jid in list(new_jobs.keys()):
+                    if len(new_jobs) <= 1:
+                        break
+                    nj = new_jobs[jid]
+                    needs_raw = nj.get("needs")
+                    needs_list = [needs_raw] if isinstance(needs_raw, str) else (list(needs_raw) if isinstance(needs_raw, list) else [])
+                    dep_non_linux = [n for n in needs_list if n in dropped_non_linux_jids]
+                    dep_dropped = [n for n in needs_list if n in dropped_any_jids]
+                    if not dep_dropped:
+                        continue
+                    jlabel = f"{jid} {nj.get('name') or ''}"
+                    steps_blob = json.dumps(nj.get("steps") or [], ensure_ascii=False)
+                    is_non_linux_agg = bool(dep_non_linux and re.search(r"\b(?:windows|win32|win64|macos|darwin|osx)\b", jlabel, re.I))
+                    is_pure_result_gate = (
+                        len(needs_list) >= 2
+                        and bool(re.search(r"needs\.[A-Za-z0-9_-]+\.result", steps_blob))
+                        and not re.search(r"\b(?:pytest|cargo|go test|npm |pnpm |yarn |gradle|mvn|phpunit|ctest|unittest)\b", steps_blob, re.I)
+                    )
+                    is_orphaned_artifact_consumer = bool(
+                        "download-artifact" in steps_blob
+                        and re.search(r"(?:assemble|pack|package|bundle|dist|wheel|binary|binaries|artifact)", jlabel, re.I)
+                    )
+                    if is_non_linux_agg or is_pure_result_gate or is_orphaned_artifact_consumer:
+                        new_jobs.pop(jid, None)
+                        dropped_any_jids.add(jid)
+                        changed_drop = True
+                        for je in wf_entry["jobs"]:
+                            if je.get("job_id") == jid:
+                                je["status"] = "dropped"
+                                je["notes"].append(f"R2/scope: aggregator/artifact-consumer depending on dropped/skipped job(s) {dep_dropped}")
 
         kept_ids = set(new_jobs.keys())
         for jid, nj in new_jobs.items():

@@ -1055,6 +1055,47 @@ class SourceScopeTest(unittest.TestCase):
         self.assertIn("pnpm_config_store_dir", src)
         self.assertIn("XDG_CONFIG_HOME", src)
 
+    def test_v723_normalizer_cascades_orphaned_artifact_assembler_jobs(self):
+        from tempfile import TemporaryDirectory
+        import yaml
+        from cwci.gha_engine.normalizer import normalize_repo_workflows
+
+        wf_yaml = """
+name: ci
+on: [push]
+jobs:
+  build-js-binaries:
+    runs-on: macos-latest
+    steps:
+      - run: echo build macos
+  test-rust:
+    runs-on: ubuntu-latest
+    steps:
+      - run: cargo test
+  assemble-js-packages:
+    needs: [build-js-binaries]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+      - run: node scripts/assemble.mjs
+  test-js-packages:
+    needs: [assemble-js-packages]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+      - run: node scripts/test-pkg.mjs
+"""
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            out = Path(tmp) / "out"
+            (repo / ".github" / "workflows").mkdir(parents=True)
+            (repo / ".github" / "workflows" / "ci.yml").write_text(wf_yaml)
+            normalize_repo_workflows(repo, out)
+            norm = yaml.safe_load((out / "ci.yml").read_text())
+            self.assertIn("test-rust", norm["jobs"])
+            self.assertNotIn("assemble-js-packages", norm["jobs"])
+            self.assertNotIn("test-js-packages", norm["jobs"])
+
 
 if __name__ == "__main__":
     import unittest
