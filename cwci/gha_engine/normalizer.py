@@ -736,6 +736,11 @@ def _normalize_steps(
                     "/root/.cargo/bin /go/bin; do "
                     '[ -d "$_cwci_d" ] && [ -n "${GITHUB_PATH:-}" ] && echo "$_cwci_d" >> "$GITHUB_PATH"; '
                     "done\n"
+                    'if [ -n "${HOME:-}" ] && [ "$HOME" != "/root" ]; then '
+                    'mkdir -p "$HOME" 2>/dev/null || true; '
+                    '[ -d /root/.gradle ] && [ ! -e "$HOME/.gradle" ] && ln -sfn /root/.gradle "$HOME/.gradle" || true; '
+                    '[ -d /root/.m2 ] && [ ! -e "$HOME/.m2" ] && ln -sfn /root/.m2 "$HOME/.m2" || true; '
+                    "fi\n"
                     + uv_py_lines
                     + gradle_offline_lines
                     + f"echo '[cwci offline normalizer R4] using pre-baked hermetic toolchain for {uses}'"
@@ -918,6 +923,7 @@ def normalize_repo_workflows(
         _put_env("GIT_DISCOVERY_ACROSS_FILESYSTEM", "1")
         new_doc["env"] = raw_wf_env
         new_jobs: dict[str, Any] = {}
+        dropped_non_linux_jids: set[str] = set()
 
         for jid, job in jobs.items():
             if not isinstance(job, dict):
@@ -951,6 +957,7 @@ def normalize_repo_workflows(
                 continue
 
             if _is_non_linux_runner(job.get("runs-on")):
+                dropped_non_linux_jids.add(jid)
                 jrep["status"] = "dropped"
                 jrep["notes"].append(f"R2: non-Linux runner `{job.get('runs-on')}`")
                 wf_entry["jobs"].append(jrep)
@@ -1136,6 +1143,23 @@ def normalize_repo_workflows(
 
             new_jobs[jid] = new_job
             wf_entry["jobs"].append(jrep)
+
+        # R2 follow-up: drop ubuntu-hosted aggregator jobs whose sole purpose is checking a dropped Windows/macOS job
+        if dropped_non_linux_jids:
+            for jid in list(new_jobs.keys()):
+                nj = new_jobs[jid]
+                needs_raw = nj.get("needs")
+                needs_list = [needs_raw] if isinstance(needs_raw, str) else (list(needs_raw) if isinstance(needs_raw, list) else [])
+                dep_dropped = [n for n in needs_list if n in dropped_non_linux_jids]
+                if not dep_dropped:
+                    continue
+                jlabel = f"{jid} {nj.get('name') or ''}"
+                if re.search(r"\b(?:windows|win32|win64|macos|darwin|osx)\b", jlabel, re.I):
+                    new_jobs.pop(jid, None)
+                    for je in wf_entry["jobs"]:
+                        if je.get("job_id") == jid:
+                            je["status"] = "dropped"
+                            je["notes"].append(f"R2: non-Linux aggregator depending on dropped job(s) {dep_dropped}")
 
         kept_ids = set(new_jobs.keys())
         for jid, nj in new_jobs.items():
