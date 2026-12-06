@@ -36,7 +36,7 @@
 
 ---
 
-## 二、严禁重犯的 8 类历史错误（每 15 分钟逐项对照检查！）
+## 二、严禁重犯的 12 类历史错误（每 15 分钟逐项对照检查！）
 
 ### [ ] 错误 1：测试/构建脚本写死外网 `curl` / `git clone` / `FetchContent` 的真离线死题反复重试空转
 - **教训**：像 CMake `FetchContent_MakeAvailable`（运行期向 `github.com` 执行 `git clone`，如 `csv-parser`/`tonic`）、仓库自带脚本在线下载二进制（`tools/get-z3.sh`、`ci/install_mold.sh`）、本地复合 Action 删工作区跑 `git fetch https://github.com/...`（`redis/go-redis`）属于**仓库代码写死的真离线死题**，打多少层系统镜像补丁都不可能离线跑通。
@@ -85,11 +85,32 @@
   3. 新增 `harbor_tasks/` 题数及 `hardci300-auto-eval` 是否已在 `hardci-eval-dind`（`--network=none` preflight）接单开跑 GLM-5.3；
   4. GLM-5.3（**150 steps / 50 min 超时**，双版本 `with_logs` vs `no_logs` 对照）`reward=0.0` 真实有效难题累计进度（目标 `20–30` 题，每道 `0.0` 必审 `gha_verdict.json` 与 `agent_diff.patch` 确保 100% 真实有效，绝不拿规则短路误杀充数）。
 
+### [ ] 错误 9：打镜像阶段违背 `ci-bench-test` v2 跑整套单元测试（重复耗费 20–30 分钟！）
+- **教训**：`ci-bench-test` v2（`docs/architecture.md` Step 1）在打镜像阶段**只拉取依赖与构建缓存，绝不跑全量单元测试**；而之前在打镜像容器内启动 `Runner.Client` 跑完几千个单测后又 `rm -rf /_rec` 丢弃产物，导致每道重仓题白白多耗 20–30 分钟。
+- **硬规则**：默认全程保持 `CWCI_GHA_FAST_WARM=1`（`v6.74`）：打镜像只做「双端锁文件依赖预拉取 + 多版本工具链/Python 预装 + Action tarball 预归档 + Service 镜像预拉取 + 零泄漏单 commit 封包」（单题 **2–6 分钟** 封包），真实测试统一在 `nop` / `oracle` 准入阶段执行；若极少数仓库准入报 `nop_offline_env_error`，直接按核心准则第 7 条做 **1 分钟薄层重装补包**！
+
+### [ ] 错误 10：向容器注入步骤脚本时假定存在 `python3`（纯 Node/Go/Rust 容器报 `python3: command not found`）
+- **教训**：`v6.73` 在重写 `actions/cache/save` 与 `restore` 时用了 `python3 - <<'EOF'`，结果纯 Node 24 镜像（`verdaccio`）内没有装 `python3`，当场报 `exit code 127: python3: command not found`。
+- **硬规则**：`normalizer.py` 向工作流步骤注入的任何辅助脚本（缓存存取、路径过滤、环境变量透传等），**严禁依赖 `python3`/`jq`/`perl`**，一律只能使用所有 Linux 基础镜像必带的 **纯 `bash`/`sh` + `coreutils`（`tar`、`sha256sum`、`sed`、`sort`）**！
+
+### [ ] 错误 11：更新 `cwci/gha-verifier:v1` 时拷错内部包路径或漏删缓存的 `*__verifier*` 镜像
+- **教训**：`cwci/gha-verifier:v1` 容器内 Python 实际加载路径是 **`/opt/cwci_pkg/cwci`**（绝不是 `/opt/cwci_verifier/cwci`！），且 Harbor 会把任务 Verifier 缓存为 `<slug>__verifier__trial-main` 镜像，只更新基座不删缓存标签会导致继续跑旧代码。
+- **硬规则**：每次修改 `cwci/gha_engine/`（如 `normalizer.py`、`runner_engine.py`、`verifier.py`）后：
+  1. 必须用 `COPY cwci /opt/cwci_pkg/cwci` 重打**全部 3 个 Docker 守护进程**（本地宿主机 Docker、远端采集 `dind`、远端评测 `eval-dind`）上的 `cwci/gha-verifier:v1`；
+  2. 立即清理全部缓存的 `*__verifier*` 镜像标签，并用 `docker run --rm cwci/gha-verifier:v1 python3 -c "import inspect, cwci.gha_engine.normalizer as n; ..."` 实测确认新代码已生效！
+
+### [ ] 错误 12：大容量磁盘只看占用百分比（`98%`）误触发 GC 清空缓存，或 30 分钟误删未准入镜像
+- **教训**：本地 `/mnt/sdc` 总容量 7.4TB，剩余 **170GB** 空闲时百分比仍显示 `98%`，旧 `gc.py` 误以为空间耗尽每 45 秒跑 `docker builder prune --all -f` 清空缓存并拉爆 `iowait=60%`，且把建好满 30 分钟尚未完成准入的 `verdaccio` 镜像误删；此外 `pnpm v11/v12` 默认把 store 写到 `$XDG_DATA_HOME/pnpm/store/v11`，不显式传 `--store-dir=/opt/npm-cache/pnpm-store` 会导致离线报 `ERR_PNPM_NO_OFFLINE_TARBALL`。
+- **硬规则**：
+  1. GC 清理 BuildKit 缓存必须同时看**剩余绝对 GB 数**（剩余 `>= 55GB` 严禁 `builder prune`），且未完成准入的 `hardci-gha:*` `image_ready` 镜像保护期不少于 **4 小时（`14400s`）**；
+  2. `pnpm fetch`（注意 `pnpm v12` 的 `pnpm fetch` 不接受 `--frozen-lockfile`！）与离线 `pnpm install` 必须统一显式带 `--store-dir=/opt/npm-cache/pnpm-store`；
+  3. 上游 `auditor.py` 中 `incomplete_evidence` 严禁打入永久死刑队列 `excluded_outside_scope`，必须留在 `pending_causal_review` 等源码就绪后自动重审！
+
 ---
 
 ## 三、每 15 分钟标准巡检执行流（固定动作顺序）
 
-1. **读本文件**（确认全部 5 条准则 + 8 类防错项）；
+1. **读本文件**（确认全部 8 条核心准则 + 12 类防错项）；
 2. **双机状态快照**：查双机 `git rev-parse --short HEAD`、`HARDCI_ENGINE=gha`（`engA=0`）、磁盘/内存盘剩余（本地 `/` & `/mnt/sdc`，远端 `/dind-ram` & `/dev/shm` & `/mnt/sda`）；
 3. **守护进程热重载与死锁扫描**：
    - 若 `eval` 进程早于最新 `packager.py` 提交且 `active == []`，立即安全热重载 `eval`；
