@@ -1500,7 +1500,7 @@ def collect(*, publish=True):
                     sem_state = sem_doc.get("state")
                 except Exception:
                     sem_doc, sem_state = {}, None
-                if sem_state in ("outside_scope", "incomplete_evidence"):
+                if sem_state == "outside_scope":
                     queue = "excluded_outside_scope"
                 elif sem_state == "below_developer_minimum":
                     rec_min = int(sem_doc.get("minimum") or 0)

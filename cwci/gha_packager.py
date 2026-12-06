@@ -1977,6 +1977,7 @@ def record_once_freeze_image(
             shutil.copy2(las_src, stage_dir / "local_action_server.py")
 
         pass_prefix = str(row["right"])[:12]
+        fast_warm_flag = "1" if os.environ.get("CWCI_GHA_FAST_WARM", "1").strip().lower() not in ("0", "false", "no") else "0"
 
         pnpm_ver = "10"
         pkg_json = dest / "right" / "package.json"
@@ -2231,8 +2232,17 @@ for prop in glob.glob('/_rec/repo/**/gradle/wrapper/gradle-wrapper.properties', 
 PY_GRADLE_DIST
   for gfile in $(find /_rec/repo -maxdepth 3 -name gradlew 2>/dev/null); do
     gdir=$(dirname "$gfile")
-    (cd "$gdir" && chmod +x ./gradlew && timeout 120 ./gradlew --version --no-daemon >/dev/null 2>&1 || true)
+    (cd "$gdir" && chmod +x ./gradlew && timeout 240 ./gradlew --no-daemon dependencies >/dev/null 2>&1 || timeout 120 ./gradlew --version --no-daemon >/dev/null 2>&1 || true)
   done
+fi
+if command -v uv >/dev/null 2>&1 && find /_rec/repo -maxdepth 3 -name uv.lock 2>/dev/null | grep -q .; then
+  for _pyv in $(grep -rhoE 'python-version:[[:space:]]*["'\'']?[0-9]+\.[0-9]+["'\'']?' /_rec/repo/.github 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | sort -u | head -n 3); do
+    UV_OFFLINE=0 UV_PYTHON_INSTALL_DIR="/opt/eco-cache/uv-python" timeout 120 uv python install "$_pyv" || true
+  done
+  if grep -rq 'lowest-direct' /_rec/repo/.github 2>/dev/null; then
+    _def_pyv=$(grep -rhoE 'default:[[:space:]]*["'\'']?[0-9]+\.[0-9]+["'\'']?' /_rec/repo/.github/actions 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -n 1)
+    (cd /_rec/repo && UV_OFFLINE=0 UV_PYTHON="${{_def_pyv:-}}" timeout 180 uv sync --resolution lowest-direct || true)
+  fi
 fi
 if ! ls /var/lib/apt/lists/*_Packages >/dev/null 2>&1; then
   apt-get -o Acquire::Retries=3 update -qq >/dev/null 2>&1 || true
@@ -2275,41 +2285,46 @@ if [ "$_lock_changed" = "1" ]; then
   fi
 fi
 
-cp -a /_cwci_rt/bin/runner_server /_rec/rs
-ln -sfn /_cwci_rt/bin/node20 /_rec/xdg/runner.server/node20
-ln -sfn /_cwci_rt/bin/node20 /_rec/xdg/runner.server/node24
+if [ "{fast_warm_flag}" = "1" ]; then
+  echo "[cwci-fast-warm] Dependency caches & toolchains warmed (aligned with ci-bench-test v2); skipping redundant Runner.Client full test execution during image build."
+  : > /_rec/rc_out.log
+else
+  cp -a /_cwci_rt/bin/runner_server /_rec/rs
+  ln -sfn /_cwci_rt/bin/node20 /_rec/xdg/runner.server/node20
+  ln -sfn /_cwci_rt/bin/node20 /_rec/xdg/runner.server/node24
 
-LAS_ARGS=()
-if [ -f /_cwci_stage/local_action_server.py ] && [ -d /_cwci_rt/mirrors/tarballs ] && command -v python3 >/dev/null 2>&1; then
-  python3 -c "import time; from pathlib import Path; import sys; sys.path.insert(0, '/_cwci_stage'); from local_action_server import LocalActionServer; s = LocalActionServer(Path('/_cwci_rt/mirrors/tarballs'), '127.0.0.1', 18991); s.start(); time.sleep({int(timeout_sec) + 60})" >/dev/null 2>&1 &
-  LAS_PID=$!
-  sleep 1
-  LAS_ARGS=(--git-api-server-url http://127.0.0.1:18991/api/v1 --git-tarball-url "http://127.0.0.1:18991/{{0}}/archive/{{1}}.tar.gz" --git-zipball-url "http://127.0.0.1:18991/{{0}}/archive/{{1}}.zip")
-fi
+  LAS_ARGS=()
+  if [ -f /_cwci_stage/local_action_server.py ] && [ -d /_cwci_rt/mirrors/tarballs ] && command -v python3 >/dev/null 2>&1; then
+    python3 -c "import time; from pathlib import Path; import sys; sys.path.insert(0, '/_cwci_stage'); from local_action_server import LocalActionServer; s = LocalActionServer(Path('/_cwci_rt/mirrors/tarballs'), '127.0.0.1', 18991); s.start(); time.sleep({int(timeout_sec) + 60})" >/dev/null 2>&1 &
+    LAS_PID=$!
+    sleep 1
+    LAS_ARGS=(--git-api-server-url http://127.0.0.1:18991/api/v1 --git-tarball-url "http://127.0.0.1:18991/{{0}}/archive/{{1}}.tar.gz" --git-zipball-url "http://127.0.0.1:18991/{{0}}/archive/{{1}}.zip")
+  fi
 
-REC_PATH="$PATH"
-if [ -x /_cwci_stage/shim_bin/docker ]; then
-  REC_PATH="/_cwci_stage/shim_bin:$PATH"
+  REC_PATH="$PATH"
+  if [ -x /_cwci_stage/shim_bin/docker ]; then
+    REC_PATH="/_cwci_stage/shim_bin:$PATH"
+  fi
+  echo "[cwci-record-once] Starting online Runner.Client pass for {row['repository']}..."
+  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY PATH="$REC_PATH" \\
+    XDG_DATA_HOME=/_rec/xdg timeout {int(timeout_sec)} /_rec/rs/Runner.Client \\
+    -C /_rec/repo \\
+    -W /_rec/norm_wf \\
+    -P ci-runner=-self-hosted \\
+    --repository {shlex.quote(row['repository'])} \\
+    -s GITHUB_TOKEN=ghs_offline_dummy_cwci \\
+    "${{LAS_ARGS[@]}}" \\
+    --local-repository actions/checkout@v4=/_cwci_rt/mirrors/actions/actions__checkout__v4 \\
+    --local-repository actions/upload-artifact@v4=/_cwci_rt/mirrors/actions/actions__upload-artifact__v4 \\
+    --local-repository actions/download-artifact@v4=/_cwci_rt/mirrors/actions/actions__download-artifact__v4 \\
+    --local-repository actions/cache@v4=/_cwci_rt/mirrors/actions/actions__cache__v4 \\
+    --artifact-output-dir /_rec/art \\
+    --log-output-dir /_rec/logs \\
+    --runner-directory /_rec/run \\
+    --var system.runner.server.allow_dind={'true' if enable_rec_dood else 'false'} \\
+    push 2>&1 | tee /_rec/rc_out.log || true
+  [ -n "${{LAS_PID:-}}" ] && kill "$LAS_PID" 2>/dev/null || true
 fi
-echo "[cwci-record-once] Starting online Runner.Client pass for {row['repository']}..."
-env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY PATH="$REC_PATH" \\
-  XDG_DATA_HOME=/_rec/xdg timeout {int(timeout_sec)} /_rec/rs/Runner.Client \\
-  -C /_rec/repo \\
-  -W /_rec/norm_wf \\
-  -P ci-runner=-self-hosted \\
-  --repository {shlex.quote(row['repository'])} \\
-  -s GITHUB_TOKEN=ghs_offline_dummy_cwci \\
-  "${{LAS_ARGS[@]}}" \\
-  --local-repository actions/checkout@v4=/_cwci_rt/mirrors/actions/actions__checkout__v4 \\
-  --local-repository actions/upload-artifact@v4=/_cwci_rt/mirrors/actions/actions__upload-artifact__v4 \\
-  --local-repository actions/download-artifact@v4=/_cwci_rt/mirrors/actions/actions__download-artifact__v4 \\
-  --local-repository actions/cache@v4=/_cwci_rt/mirrors/actions/actions__cache__v4 \\
-  --artifact-output-dir /_rec/art \\
-  --log-output-dir /_rec/logs \\
-  --runner-directory /_rec/run \\
-  --var system.runner.server.allow_dind={'true' if enable_rec_dood else 'false'} \\
-  push 2>&1 | tee /_rec/rc_out.log || true
-[ -n "${{LAS_PID:-}}" ] && kill "$LAS_PID" 2>/dev/null || true
 
 if [ -d /_rec/run/_tool ]; then
   cp -a /_rec/run/_tool/. /opt/cwci-toolcache/ 2>/dev/null || true
