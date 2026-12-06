@@ -2540,6 +2540,37 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         pkg_src = (Path(__file__).resolve().parents[1] / "cwci" / "gha_packager.py").read_text(encoding="utf-8")
         self.assertIn("refuse to read|human-only|agents are not permitted", pkg_src)
 
+    def test_v690_matrix_arch_arm64_filtered_and_subdir_cargo_target_linked(self) -> None:
+        import subprocess
+        import yaml
+        from cwci.gha_engine.normalizer import normalize_repo_workflows
+
+        with tempfile.TemporaryDirectory() as td:
+            repo_dir = Path(td) / "repo"
+            wf_dir = repo_dir / ".github" / "workflows"
+            dst_wf = Path(td) / "dst"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "rust_engine.yml").write_text(
+                "name: Rust Engine\non: [push]\njobs:\n"
+                "  build:\n"
+                "    runs-on: ubuntu-24.04\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        arch: [amd64, arm64]\n"
+                "    steps:\n"
+                "      - uses: actions/checkout@v4\n"
+                "      - run: cd rust_engine && cargo build --release && cp target/release/infinity /tmp/\n",
+                encoding="utf-8",
+            )
+            normalize_repo_workflows(repo_dir, dst_wf, online_record_mode=False)
+            doc = yaml.safe_load((dst_wf / "rust_engine.yml").read_text(encoding="utf-8"))
+            self.assertEqual(doc["jobs"]["build"]["strategy"]["matrix"]["arch"], ["amd64"])
+            steps = doc["jobs"]["build"]["steps"]
+            link_steps = [s for s in steps if isinstance(s, dict) and s.get("name") == "[cwci-post-checkout-links]"]
+            self.assertEqual(len(link_steps), 1)
+            chk = subprocess.run(["bash", "-n"], input=link_steps[0]["run"], text=True, capture_output=True)
+            self.assertEqual(chk.returncode, 0, f"post-checkout-links bash -n failed: {chk.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()

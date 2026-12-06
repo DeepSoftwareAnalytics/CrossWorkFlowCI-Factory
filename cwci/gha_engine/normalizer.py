@@ -314,7 +314,7 @@ def _filter_matrix_non_linux(
         return st, False
 
     for key in list(matrix.keys()):
-        if key in ("os", "platform", "runner", "runs-on", "runs_on", "target") and isinstance(matrix[key], list):
+        if key in ("os", "platform", "runner", "runs-on", "runs_on", "target", "arch") and isinstance(matrix[key], list):
             kept = [v for v in matrix[key] if not NON_LINUX_RE.search(str(v)) and not NON_X64_RE.search(str(v))]
             if not kept:
                 return st, True
@@ -752,7 +752,11 @@ def _normalize_steps(
                     "fi\n"
                     '[ -d .mvn/wrapper ] && [ ! -f .mvn/wrapper/maven-wrapper.jar ] && [ -f /opt/cwci_maven_wrapper/maven-wrapper.jar ] && cp -f /opt/cwci_maven_wrapper/maven-wrapper.jar .mvn/wrapper/maven-wrapper.jar || true\n'
                     '[ -d /opt/cargo-target ] && [ ! -f /opt/cargo-target/CACHEDIR.TAG ] && printf "Signature: 8a477f597d28d172789f06886806bc55\\n" > /opt/cargo-target/CACHEDIR.TAG || true\n'
-                    '[ -f Cargo.toml ] && [ -d /opt/cargo-target ] && [ ! -e target ] && ln -sfn /opt/cargo-target target || true\n'
+                    'if [ -d /opt/cargo-target ]; then '
+                    '[ -f Cargo.toml ] && [ ! -e target ] && ln -sfn /opt/cargo-target target || true; '
+                    'for _ct in $(find . -maxdepth 3 -name Cargo.toml -not -path "./target/*" -not -path "./.git/*" 2>/dev/null); do '
+                    '_cd=$(dirname "$_ct"); [ "$_cd" = "." ] && continue; [ -e "$_cd/target" ] || ln -sfn /opt/cargo-target "$_cd/target"; '
+                    'done; fi\n'
                     + uv_py_lines
                     + gradle_offline_lines
                     + f"echo '[cwci offline normalizer R4] using pre-baked hermetic toolchain for {uses}'"
@@ -778,6 +782,27 @@ def _normalize_steps(
             new_step["uses"] = f"{forgejo_mirror_base}/{owner_repo}@{ref}"
             rule_notes.append(f"R4: rewrote `{uses}` -> `{new_step['uses']}`")
         out_steps.append(new_step)
+        if (
+            not online_record_mode
+            and base == "actions/checkout"
+            and any(
+                isinstance(st, dict) and (
+                    "cargo" in str(st.get("run") or "").lower()
+                    or "rust" in str(st.get("uses") or "").lower()
+                )
+                for st in steps
+            )
+        ):
+            out_steps.append({
+                "name": "[cwci-post-checkout-links]",
+                "run": (
+                    'if [ -d /opt/cargo-target ]; then '
+                    '[ ! -f /opt/cargo-target/CACHEDIR.TAG ] && printf "Signature: 8a477f597d28d172789f06886806bc55\\n" > /opt/cargo-target/CACHEDIR.TAG || true; '
+                    'for _ct in $(find . -maxdepth 3 -name Cargo.toml -not -path "./target/*" -not -path "./.git/*" 2>/dev/null); do '
+                    '_cd=$(dirname "$_ct"); [ -e "$_cd/target" ] || ln -sfn /opt/cargo-target "$_cd/target"; '
+                    'done; fi\n'
+                ),
+            })
     return out_steps
 
 
