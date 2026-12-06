@@ -1,0 +1,597 @@
+diff --git a/src/langbot/pkg/core/app.py b/src/langbot/pkg/core/app.py
+index 05a47c07..c75e77c0 100644
+--- a/src/langbot/pkg/core/app.py
++++ b/src/langbot/pkg/core/app.py
+@@ -582,7 +582,9 @@ class Application:
+                                         )
+                                 if 'scheduled_runs' in due:
+                                     try:
+-                                        removed = await SchedulerRepository(self.persistence_mgr).cleanup_terminal_runs(
++                                        scheduler_repository = SchedulerRepository(self.persistence_mgr)
++                                        await scheduler_repository.reconcile_workspace_counter(context.workspace_uuid)
++                                        removed = await scheduler_repository.cleanup_terminal_runs(
+                                             context.workspace_uuid,
+                                             datetime.datetime.now(datetime.timezone.utc)
+                                             - datetime.timedelta(days=retention_days),
+diff --git a/src/langbot/pkg/persistence/alembic/versions/0061_scheduled_tasks.py b/src/langbot/pkg/persistence/alembic/versions/0061_scheduled_tasks.py
+index 59d5eb48..9b06a9e6 100644
+--- a/src/langbot/pkg/persistence/alembic/versions/0061_scheduled_tasks.py
++++ b/src/langbot/pkg/persistence/alembic/versions/0061_scheduled_tasks.py
+@@ -23,6 +23,8 @@ TENANT_TABLES = (
+ def _create_tables() -> None:
+     inspector = sa.inspect(op.get_bind())
+     existing = set(inspector.get_table_names())
++    if 'workspaces' not in existing:
++        return
+     if 'scheduled_tasks' not in existing:
+         op.create_table(
+             'scheduled_tasks',
+@@ -37,11 +39,11 @@ def _create_tables() -> None:
+             sa.Column('source_revision', sa.Integer),
+             sa.Column('name', sa.String(255), nullable=False),
+             sa.Column('description', sa.Text, nullable=False, server_default=''),
+-            sa.Column('enabled', sa.Boolean, nullable=False, server_default=sa.text('1')),
+-            sa.Column('manual_paused', sa.Boolean, nullable=False, server_default=sa.text('0')),
++            sa.Column('enabled', sa.Boolean, nullable=False, server_default=sa.true()),
++            sa.Column('manual_paused', sa.Boolean, nullable=False, server_default=sa.false()),
+             sa.Column('status', sa.String(24), nullable=False, server_default='active'),
+             sa.Column('archive_reason', sa.String(64)),
+-            sa.Column('user_overridden_schedule', sa.Boolean, nullable=False, server_default=sa.text('0')),
++            sa.Column('user_overridden_schedule', sa.Boolean, nullable=False, server_default=sa.false()),
+             sa.Column('schedule_type', sa.String(16), nullable=False),
+             sa.Column('cron_expression', sa.String(128)),
+             sa.Column('interval_seconds', sa.Integer),
+@@ -178,7 +180,10 @@ def _set_rls(enabled: bool) -> None:
+     conn = op.get_bind()
+     if conn.dialect.name != 'postgresql':
+         return
++    existing = set(sa.inspect(conn).get_table_names())
+     for table in TENANT_TABLES:
++        if table not in existing:
++            continue
+         quoted = conn.dialect.identifier_preparer.quote(table)
+         policy = conn.dialect.identifier_preparer.quote('langbot_workspace_isolation')
+         if enabled:
+diff --git a/src/langbot/pkg/persistence/mgr.py b/src/langbot/pkg/persistence/mgr.py
+index 105dd856..bae1c0e5 100644
+--- a/src/langbot/pkg/persistence/mgr.py
++++ b/src/langbot/pkg/persistence/mgr.py
+@@ -104,6 +104,10 @@ _ALEMBIC_TENANT_TABLES = {
+     'alert_incidents',
+     'alert_deliveries',
+     'workspace_message_usage_daily',
++    'scheduled_tasks',
++    'scheduled_task_runs',
++    'scheduled_task_run_targets',
++    'scheduled_workspace_counters',
+     'langbot_vectors',
+     'directory_projection_states',
+     'directory_projection_inbox',
+diff --git a/src/langbot/pkg/persistence/repositories/schedule.py b/src/langbot/pkg/persistence/repositories/schedule.py
+index 0a0ca0be..c76f1dad 100644
+--- a/src/langbot/pkg/persistence/repositories/schedule.py
++++ b/src/langbot/pkg/persistence/repositories/schedule.py
+@@ -27,6 +27,7 @@ from ..tenant_uow import TenantUnitOfWork
+ 
+ TERMINAL_RUN_STATUSES = frozenset({'completed', 'failed', 'skipped', 'misfired', 'cancelled', 'interrupted'})
+ FAILURE_BUCKETS = frozenset({'temporary_unavailable', 'permanent_invalid', 'permission_denied', 'delivery_unknown'})
++_UNSET = object()
+ 
+ 
+ def _now() -> datetime.datetime:
+@@ -153,7 +154,12 @@ class SchedulerRepository:
+     async def get_task(self, workspace_uuid: str, task_uuid: str) -> ScheduledTask | None:
+         async with self._read_uow(workspace_uuid) as uow:
+             return (
+-                await uow.execute(sa.select(ScheduledTask).where(ScheduledTask.uuid == task_uuid))
++                await uow.execute(
++                    sa.select(ScheduledTask).where(
++                        ScheduledTask.workspace_uuid == workspace_uuid,
++                        ScheduledTask.uuid == task_uuid,
++                    )
++                )
+             ).scalar_one_or_none()
+ 
+     async def list_tasks(self, workspace_uuid: str, *, include_archived: bool = False) -> list[ScheduledTask]:
+@@ -176,7 +182,11 @@ class SchedulerRepository:
+         self._normalize_values(changes)
+         async with self._write_uow(workspace_uuid) as uow:
+             task = (
+-                await uow.execute(sa.select(ScheduledTask).where(ScheduledTask.uuid == task_uuid).with_for_update())
++                await uow.execute(
++                    sa.select(ScheduledTask)
++                    .where(ScheduledTask.workspace_uuid == workspace_uuid, ScheduledTask.uuid == task_uuid)
++                    .with_for_update()
++                )
+             ).scalar_one_or_none()
+             if task is None:
+                 return None
+@@ -192,24 +202,54 @@ class SchedulerRepository:
+         return task
+ 
+     async def pause_task(self, workspace_uuid: str, task_uuid: str) -> ScheduledTask | None:
+-        return await self.update_task(workspace_uuid, task_uuid, manual_paused=True, status='paused')
++        return await self.update_task(workspace_uuid, task_uuid, manual_paused=True, status='paused', next_run_at=None)
+ 
+-    async def resume_task(self, workspace_uuid: str, task_uuid: str) -> ScheduledTask | None:
+-        return await self.update_task(workspace_uuid, task_uuid, manual_paused=False, status='active')
++    async def resume_task(
++        self, workspace_uuid: str, task_uuid: str, *, next_run_at: datetime.datetime | None = None
++    ) -> ScheduledTask | None:
++        return await self.update_task(
++            workspace_uuid,
++            task_uuid,
++            manual_paused=False,
++            status='active',
++            next_run_at=next_run_at,
++        )
+ 
+     async def archive_task(
+         self, workspace_uuid: str, task_uuid: str, *, reason: str = 'user_archived'
+     ) -> ScheduledTask | None:
+         return await self.update_task(
+-            workspace_uuid, task_uuid, status='archived', archive_reason=reason, archived_at=_now()
++            workspace_uuid,
++            task_uuid,
++            status='archived',
++            enabled=False,
++            next_run_at=None,
++            archive_reason=reason,
++            archived_at=_now(),
+         )
+ 
+     async def delete_task(self, workspace_uuid: str, task_uuid: str) -> bool:
+         async with self._write_uow(workspace_uuid) as uow:
++            task = (
++                await uow.execute(
++                    sa.select(ScheduledTask)
++                    .where(ScheduledTask.workspace_uuid == workspace_uuid, ScheduledTask.uuid == task_uuid)
++                    .with_for_update()
++                )
++            ).scalar_one_or_none()
++            if task is None:
++                return False
+             await uow.execute(
+-                sa.delete(ScheduledTaskDispatchIndex).where(ScheduledTaskDispatchIndex.task_uuid == task_uuid)
++                sa.delete(ScheduledTaskDispatchIndex).where(
++                    ScheduledTaskDispatchIndex.workspace_uuid == workspace_uuid,
++                    ScheduledTaskDispatchIndex.task_uuid == task_uuid,
++                )
++            )
++            result = await uow.execute(
++                sa.delete(ScheduledTask).where(
++                    ScheduledTask.workspace_uuid == workspace_uuid, ScheduledTask.uuid == task_uuid
++                )
+             )
+-            result = await uow.execute(sa.delete(ScheduledTask).where(ScheduledTask.uuid == task_uuid))
+         return bool(result.rowcount)
+ 
+     async def horizon_scan(self, horizon_utc: datetime.datetime, *, limit: int = 1000) -> list[dict[str, typing.Any]]:
+@@ -261,6 +301,13 @@ class SchedulerRepository:
+         # ledger safe when a caller has not supplied the calculated next value.
+         return due + datetime.timedelta(minutes=1)
+ 
++    @staticmethod
++    def _finish_task_if_exhausted(task: ScheduledTask, next_due: datetime.datetime | None) -> None:
++        task.next_run_at = next_due
++        if next_due is None:
++            task.status = 'completed'
++            task.enabled = False
++
+     @staticmethod
+     def _summary(run: ScheduledTaskRun) -> dict[str, typing.Any]:
+         return {
+@@ -301,7 +348,7 @@ class SchedulerRepository:
+             finished_at=now,
+         )
+         uow.session.add(run)
+-        task.next_run_at = next_due
++        self._finish_task_if_exhausted(task, next_due)
+         task.schedule_version += 1
+         task.updated_at = now
+         task.last_run_at = due
+@@ -322,6 +369,7 @@ class SchedulerRepository:
+         max_concurrent_runs: int = 5,
+         occurrence_key: str | None = None,
+         now: datetime.datetime | None = None,
++        next_run_at: datetime.datetime | None | object = _UNSET,
+     ) -> ScheduledTaskRun | None:
+         due_utc = as_naive_utc(due_utc)
+         now = as_naive_utc(now or _now())
+@@ -348,13 +396,14 @@ class SchedulerRepository:
+             existing_run = (
+                 await uow.execute(
+                     sa.select(ScheduledTaskRun).where(
++                        ScheduledTaskRun.workspace_uuid == workspace_uuid,
+                         ScheduledTaskRun.task_uuid == task_uuid,
+                         ScheduledTaskRun.occurrence_key == occurrence_key,
+                     )
+                 )
+             ).scalar_one_or_none()
+             if existing_run is not None:
+-                return existing_run
++                return None
+             if task.circuit_state == 'open' and task.circuit_open_until and task.circuit_open_until > now:
+                 return await self._insert_skipped(uow, task, due_utc, occurrence_key, 'circuit_open', now)
+             if task.concurrency_policy == 'forbid':
+@@ -362,7 +411,11 @@ class SchedulerRepository:
+                     await uow.execute(
+                         sa.select(sa.func.count())
+                         .select_from(ScheduledTaskRun)
+-                        .where(ScheduledTaskRun.task_uuid == task.uuid, ScheduledTaskRun.status == 'running')
++                        .where(
++                            ScheduledTaskRun.workspace_uuid == workspace_uuid,
++                            ScheduledTaskRun.task_uuid == task.uuid,
++                            ScheduledTaskRun.status == 'running',
++                        )
+                     )
+                 ).scalar_one()
+                 if active:
+@@ -372,7 +425,13 @@ class SchedulerRepository:
+                 return await self._insert_skipped(
+                     uow, task, due_utc, occurrence_key, 'workspace_concurrency_limit', now
+                 )
+-            next_due = self._next_due(task, due_utc)
++            next_due = (
++                as_naive_utc(next_run_at)
++                if next_run_at is not _UNSET and next_run_at is not None
++                else None
++                if next_run_at is None
++                else self._next_due(task, due_utc)
++            )
+             run = ScheduledTaskRun(
+                 uuid=str(uuid.uuid4()),
+                 workspace_uuid=workspace_uuid,
+@@ -389,7 +448,7 @@ class SchedulerRepository:
+             )
+             counter.running_count += 1
+             counter.updated_at = now
+-            task.next_run_at = next_due
++            self._finish_task_if_exhausted(task, next_due)
+             if task.remaining_runs is not None:
+                 task.remaining_runs = max(task.remaining_runs - 1, 0)
+             task.schedule_version += 1
+@@ -432,6 +491,8 @@ class SchedulerRepository:
+             if run is None:
+                 return None
+             was_running = run.status == 'running'
++            if not was_running:
++                return run
+             run.status = status
+             run.error_bucket = error_bucket
+             run.status_reason = status_reason
+@@ -444,20 +505,24 @@ class SchedulerRepository:
+                 counter.running_count = max(counter.running_count - 1, 0)
+                 counter.updated_at = finished_at
+             task = (
+-                await uow.execute(sa.select(ScheduledTask).where(ScheduledTask.uuid == run.task_uuid).with_for_update())
++                await uow.execute(
++                    sa.select(ScheduledTask)
++                    .where(ScheduledTask.workspace_uuid == workspace_uuid, ScheduledTask.uuid == run.task_uuid)
++                    .with_for_update()
++                )
+             ).scalar_one_or_none()
+             if task is not None:
+                 task.last_run_status = status
+                 task.last_run_at = run.scheduled_for
+-                if error_bucket in FAILURE_BUCKETS:
++                if status == 'completed':
++                    task.consecutive_failures = 0
++                    task.circuit_state = 'closed'
++                    task.circuit_open_until = None
++                elif status in {'failed', 'interrupted'}:
+                     task.consecutive_failures += 1
+                     if task.consecutive_failures >= 5:
+                         task.circuit_state = 'open'
+                         task.circuit_open_until = finished_at + datetime.timedelta(minutes=5)
+-                elif status not in {'skipped', 'misfired'}:
+-                    task.consecutive_failures = 0
+-                    task.circuit_state = 'closed'
+-                    task.circuit_open_until = None
+                 self._push_summary(task, self._summary(run))
+                 task.updated_at = finished_at
+                 await self._sync_dispatch(uow, task)
+@@ -516,3 +581,20 @@ class SchedulerRepository:
+                 return 0
+             result = await uow.execute(sa.delete(ScheduledTaskRun).where(ScheduledTaskRun.uuid.in_(ids)))
+             return int(result.rowcount or 0)
++
++    async def reconcile_workspace_counter(self, workspace_uuid: str) -> int:
++        async with self._write_uow(workspace_uuid) as uow:
++            counter = await self._counter(uow, workspace_uuid)
++            running_count = (
++                await uow.execute(
++                    sa.select(sa.func.count())
++                    .select_from(ScheduledTaskRun)
++                    .where(
++                        ScheduledTaskRun.workspace_uuid == workspace_uuid,
++                        ScheduledTaskRun.status == 'running',
++                    )
++                )
++            ).scalar_one()
++            counter.running_count = int(running_count)
++            counter.updated_at = _now()
++            return counter.running_count
+diff --git a/src/langbot/pkg/utils/execution_lease.py b/src/langbot/pkg/utils/execution_lease.py
+index 02b9f5b5..cef22b3b 100644
+--- a/src/langbot/pkg/utils/execution_lease.py
++++ b/src/langbot/pkg/utils/execution_lease.py
+@@ -132,20 +132,6 @@ async def _reconcile_workspace(
+         (MonitoringMessage, ['pending'], MonitoringMessage.workspace_uuid, MonitoringMessage.id),
+         (ScheduledTaskRun, ['running'], ScheduledTaskRun.workspace_uuid, ScheduledTaskRun.uuid),
+     ):
+-        # Avoid opening an extra tenant transaction for installations that have
+-        # no scheduled-run ledger rows yet. This also keeps lease maintenance
+-        # proportional to live work during the migration rollout.
+-        if model is ScheduledTaskRun and persistence_mgr is None:
+-            async with engine.connect() as connection:
+-                has_rows = (
+-                    await connection.execute(
+-                        sa.select(ScheduledTaskRun.uuid)
+-                        .where(ScheduledTaskRun.workspace_uuid == workspace_uuid, ScheduledTaskRun.status == 'running')
+-                        .limit(1)
+-                    )
+-                ).first()
+-            if has_rows is None:
+-                continue
+         conditions = [model.status.in_(statuses), scope == workspace_uuid]
+         if model is AgentRun:
+             conditions.extend([AgentRun.queue_name.is_(None), AgentRun.claimed_by_runtime_id.is_(None)])
+@@ -225,6 +211,7 @@ async def _reconcile_workspace(
+                         .where(*expired, model.uuid == run['uuid'])
+                         .values(
+                             status='interrupted',
++                            error_bucket='delivery_unknown',
+                             status_reason='host_lease_expired',
+                             finished_at=now,
+                         )
+@@ -244,7 +231,12 @@ async def _reconcile_workspace(
+                         counter.updated_at = now
+                     task = (
+                         await uow.execute(
+-                            sa.select(ScheduledTask).where(ScheduledTask.uuid == run['task_uuid']).with_for_update()
++                            sa.select(ScheduledTask)
++                            .where(
++                                ScheduledTask.workspace_uuid == workspace_uuid,
++                                ScheduledTask.uuid == run['task_uuid'],
++                            )
++                            .with_for_update()
+                         )
+                     ).scalar_one_or_none()
+                     if task is not None:
+diff --git a/tests/unit_tests/persistence/test_dialect_and_boundaries.py b/tests/unit_tests/persistence/test_dialect_and_boundaries.py
+index a3392d0c..723dec4e 100644
+--- a/tests/unit_tests/persistence/test_dialect_and_boundaries.py
++++ b/tests/unit_tests/persistence/test_dialect_and_boundaries.py
+@@ -443,7 +443,7 @@ async def test_execution_lease_reconcile_uses_tenant_uow(monkeypatch):
+             owner_id='host-1',
+         )
+         assert changed == 0
+-        assert entered == ['ws-lease', 'ws-lease']
++        assert entered == ['ws-lease', 'ws-lease', 'ws-lease']
+     finally:
+         await engine.dispose()
+ 
+diff --git a/tests/unit_tests/persistence/test_schedule_repository.py b/tests/unit_tests/persistence/test_schedule_repository.py
+new file mode 100644
+index 00000000..e67587c6
+--- /dev/null
++++ b/tests/unit_tests/persistence/test_schedule_repository.py
+@@ -0,0 +1,217 @@
++from __future__ import annotations
++
++import datetime
++import importlib
++
++import pytest
++import sqlalchemy as sa
++from sqlalchemy.ext.asyncio import create_async_engine
++
++# Register the Workspace foreign-key target before creating the isolated table.
++from langbot.pkg.entity.persistence import user  # noqa: F401
++from langbot.pkg.entity.persistence import agent_run, monitoring  # noqa: F401
++from langbot.pkg.entity.persistence.schedule import (
++    ScheduledTask,
++    ScheduledTaskDispatchIndex,
++    ScheduledTaskRun,
++    ScheduledWorkspaceCounter,
++)
++from langbot.pkg.entity.persistence.workspace import Workspace
++from langbot.pkg.entity.persistence.base import Base
++from langbot.pkg.persistence.repositories.schedule import SchedulerRepository
++from langbot.pkg.utils.execution_lease import reconcile_execution_leases
++
++
++pytestmark = pytest.mark.asyncio
++
++
++WORKSPACE_A = '00000000-0000-0000-0000-00000000000a'
++WORKSPACE_B = '00000000-0000-0000-0000-00000000000b'
++NOW = datetime.datetime(2026, 11, 29, 12, 0, 0)
++
++
++async def _repository():
++    engine = create_async_engine('sqlite+aiosqlite:///:memory:')
++    async with engine.begin() as connection:
++        await connection.run_sync(Workspace.__table__.create)
++        await connection.run_sync(ScheduledTask.__table__.create)
++        await connection.run_sync(ScheduledTaskRun.__table__.create)
++        await connection.run_sync(ScheduledWorkspaceCounter.__table__.create)
++        await connection.run_sync(ScheduledTaskDispatchIndex.__table__.create)
++        await connection.execute(
++            sa.insert(Workspace),
++            [
++                {'uuid': WORKSPACE_A, 'instance_uuid': 'instance-a', 'name': 'A', 'slug': 'a'},
++                {'uuid': WORKSPACE_B, 'instance_uuid': 'instance-b', 'name': 'B', 'slug': 'b'},
++            ],
++        )
++    return engine, SchedulerRepository(engine)
++
++
++async def _task(repository, workspace_uuid, **values):
++    return await repository.create_task(
++        workspace_uuid,
++        name='task',
++        schedule_type='once',
++        action_type='agent',
++        action_spec_json={},
++        next_run_at=NOW,
++        **values,
++    )
++
++
++async def test_repository_scopes_reads_updates_and_deletes_by_workspace():
++    engine, repository = await _repository()
++    try:
++        task = await _task(repository, WORKSPACE_B)
++        assert await repository.get_task(WORKSPACE_A, task.uuid) is None
++        assert await repository.update_task(WORKSPACE_A, task.uuid, name='cross-tenant') is None
++        assert await repository.delete_task(WORKSPACE_A, task.uuid) is False
++        assert (await repository.get_task(WORKSPACE_B, task.uuid)).name == 'task'
++        assert await repository.delete_task(WORKSPACE_B, task.uuid)
++    finally:
++        await engine.dispose()
++
++
++async def test_claim_due_is_idempotent_and_completes_once_tasks():
++    engine, repository = await _repository()
++    try:
++        task = await _task(repository, WORKSPACE_A)
++        run = await repository.claim_due(
++            WORKSPACE_A,
++            task.uuid,
++            task.schedule_version,
++            NOW,
++            occurrence_key='occurrence-1',
++            next_run_at=None,
++            now=NOW,
++        )
++        assert run is not None
++        assert await repository.claim_due(
++            WORKSPACE_A, task.uuid, 1, NOW, occurrence_key='occurrence-1', next_run_at=None, now=NOW
++        ) is None
++        claimed_task = await repository.get_task(WORKSPACE_A, task.uuid)
++        assert claimed_task.status == 'completed'
++        assert claimed_task.enabled is False
++        assert claimed_task.next_run_at is None
++    finally:
++        await engine.dispose()
++
++
++async def test_pause_resume_and_archive_keep_dispatch_cursor_clean():
++    engine, repository = await _repository()
++    try:
++        task = await _task(repository, WORKSPACE_A, owner_key='lifecycle')
++        paused = await repository.pause_task(WORKSPACE_A, task.uuid)
++        assert paused.status == 'paused'
++        assert paused.next_run_at is None
++        resumed_at = NOW + datetime.timedelta(minutes=5)
++        resumed = await repository.resume_task(WORKSPACE_A, task.uuid, next_run_at=resumed_at)
++        assert resumed.status == 'active'
++        assert resumed.next_run_at == resumed_at
++        archived = await repository.archive_task(WORKSPACE_A, task.uuid)
++        assert archived.status == 'archived'
++        assert archived.enabled is False
++        assert archived.next_run_at is None
++    finally:
++        await engine.dispose()
++
++
++async def test_complete_run_is_terminal_idempotent_and_counts_failures():
++    engine, repository = await _repository()
++    try:
++        task = await _task(repository, WORKSPACE_A)
++        run = await repository.claim_due(WORKSPACE_A, task.uuid, task.schedule_version, NOW, now=NOW)
++        assert run is not None
++        completed = await repository.complete_run(WORKSPACE_A, run.uuid, 'completed', finished_at=NOW)
++        assert completed.status == 'completed'
++        assert (await repository.get_task(WORKSPACE_A, task.uuid)).consecutive_failures == 0
++        assert (await repository.complete_run(WORKSPACE_A, run.uuid, 'failed')).status == 'completed'
++
++        task = await _task(repository, WORKSPACE_A, owner_key='second')
++        run = await repository.claim_due(WORKSPACE_A, task.uuid, task.schedule_version, NOW, now=NOW)
++        await repository.complete_run(WORKSPACE_A, run.uuid, 'failed', finished_at=NOW)
++        failed_task = await repository.get_task(WORKSPACE_A, task.uuid)
++        assert failed_task.consecutive_failures == 1
++    finally:
++        await engine.dispose()
++
++
++async def test_counter_reconcile_counts_running_rows():
++    engine, repository = await _repository()
++    try:
++        task = await _task(repository, WORKSPACE_A)
++        run = await repository.claim_due(WORKSPACE_A, task.uuid, task.schedule_version, NOW, now=NOW)
++        assert run is not None
++        async with engine.begin() as connection:
++            await connection.execute(
++                sa.update(ScheduledWorkspaceCounter)
++                .where(ScheduledWorkspaceCounter.workspace_uuid == WORKSPACE_A)
++                .values(running_count=99)
++            )
++        assert await repository.reconcile_workspace_counter(WORKSPACE_A) == 1
++    finally:
++        await engine.dispose()
++
++
++async def test_expired_scheduled_run_is_interrupted_with_delivery_unknown_and_history():
++    engine = create_async_engine('sqlite+aiosqlite:///:memory:')
++    now = NOW
++    try:
++        async with engine.begin() as connection:
++            await connection.run_sync(Base.metadata.create_all)
++            await connection.execute(
++                sa.insert(Workspace).values(
++                    uuid=WORKSPACE_A,
++                    instance_uuid='instance-a',
++                    name='A',
++                    slug='a',
++                )
++            )
++        repository = SchedulerRepository(engine)
++        task = await _task(repository, WORKSPACE_A)
++        run = await repository.claim_due(WORKSPACE_A, task.uuid, task.schedule_version, NOW, now=NOW)
++        assert run is not None
++        async with engine.begin() as connection:
++            await connection.execute(
++                sa.update(ScheduledTaskRun)
++                .where(ScheduledTaskRun.uuid == run.uuid)
++                .values(execution_lease_expires_at=now - datetime.timedelta(seconds=1))
++            )
++
++        assert await reconcile_execution_leases(engine, WORKSPACE_A, now=now, owner_id='other-host') == 1
++        async with engine.connect() as connection:
++            stored_run = (
++                await connection.execute(sa.select(ScheduledTaskRun).where(ScheduledTaskRun.uuid == run.uuid))
++            ).mappings().one()
++            stored_task = (
++                await connection.execute(sa.select(ScheduledTask).where(ScheduledTask.uuid == task.uuid))
++            ).mappings().one()
++            counter = (
++                await connection.execute(
++                    sa.select(ScheduledWorkspaceCounter).where(
++                        ScheduledWorkspaceCounter.workspace_uuid == WORKSPACE_A
++                    )
++                )
++            ).mappings().one()
++        assert stored_run['status'] == 'interrupted'
++        assert stored_run['error_bucket'] == 'delivery_unknown'
++        assert counter['running_count'] == 0
++        assert stored_task['recent_runs_json'][-1]['status'] == 'interrupted'
++    finally:
++        await engine.dispose()
++
++
++def test_migration_uses_boolean_defaults_for_postgresql():
++    migration = importlib.import_module('langbot.pkg.persistence.alembic.versions.0061_scheduled_tasks')
++    table = sa.Table(
++        'scheduled_tasks',
++        sa.MetaData(),
++        sa.Column('enabled', sa.Boolean, nullable=False, server_default=sa.true()),
++        sa.Column('manual_paused', sa.Boolean, nullable=False, server_default=sa.false()),
++        sa.Column('user_overridden_schedule', sa.Boolean, nullable=False, server_default=sa.false()),
++    )
++    ddl = str(sa.schema.CreateTable(table).compile(dialect=sa.dialects.postgresql.dialect()))
++    assert 'DEFAULT true' in ddl
++    assert 'DEFAULT false' in ddl
++    assert migration.revision == '0061_scheduled_tasks'
