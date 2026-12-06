@@ -5,7 +5,9 @@ description: Continuous closed-loop diagnostics, root-cause classification, code
 
 # CWCI Build-Doctor (`Engine B` Closed-Loop Image & Verifier Repair)
 
-Use this skill on every monitoring cycle or whenever local (`108.205`, Shard `1/2`) or remote (`jiangty9-156-15`, Shard `0/2`) Engine B (`gha-runner`) builds or Harbor 3-control (`nop` / `oracle` / `developer`) admissions fail.
+> **MANDATORY FIRST STEP ON EVERY 15-MIN PATROL**: Always read and verify every item in `docs/MANDATORY_15MIN_PATROL_CHECKLIST.md` (`ci-bench-test` v2 5-rule alignment + 8 anti-regression checks) BEFORE reporting or modifying state!
+
+Use this skill on every monitoring cycle or whenever local (`108.205`, Shard `1/2`) or remote (`jiangty9-156-15`, Shard `0/2`) Engine B (`gha-runner`) builds or Harbor 2-control (`nop` / `oracle`) admissions fail.
 
 ## Core Loop
 

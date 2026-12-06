@@ -1701,6 +1701,8 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             "  macos:\n    runs-on: macos-latest\n    steps:\n      - run: pytest\n"
         )
         self.assertEqual(miner.vet_workflow_offline(mixed_wf), 1)
+        self.assertIsNotNone(gha_packager.GHA_UNFIXABLE_REPO_NET_FETCH_RE.search("CMake Error at _deps/catch2-subbuild/CMakeLists.txt"))
+        self.assertIsNotNone(gha_packager.GHA_UNFIXABLE_REPO_NET_FETCH_RE.search("bash ci/install_mold.sh: curl https://github.com/rui314/mold"))
 
 
 if __name__ == "__main__":

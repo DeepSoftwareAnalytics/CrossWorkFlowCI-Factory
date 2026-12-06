@@ -155,6 +155,14 @@ GHA_MISSING_LIB_OR_TOOL_RE = re.compile(
     r"ImportError:\s*lib[A-Za-z0-9_.+-]+\.so[^\n]*cannot open shared object file)",
     re.I,
 )
+GHA_UNFIXABLE_REPO_NET_FETCH_RE = re.compile(
+    r"(?:_deps/[A-Za-z0-9_.-]+-subbuild|"
+    r"FetchContent_(?:Populate|MakeAvailable)|"
+    r"(?:\./|bash\s+|sh\s+)(?:tools|ci|scripts)/[A-Za-z0-9_./-]+\.sh[^\n]*(?:curl|wget|github\.com)|"
+    r"\.github/actions/[^\n]*git\s+(?:fetch|clone)\s+https://github\.com/|"
+    r"pyodide[^\n]*xbuildenv)",
+    re.I,
+)
 
 
 class PrimaryRecordFailedError(RuntimeError):
@@ -2900,6 +2908,23 @@ def plan_gha_incremental_repair(
         return None
 
     cur_sig = _compute_gha_failure_signature(adm_status, ci_full)
+    m_dead_net = GHA_UNFIXABLE_REPO_NET_FETCH_RE.search(ci_full)
+    if m_dead_net:
+        stop_doc = {
+            "round": cur_round,
+            "built_from_fingerprint": cur_fp,
+            "prev_tag": cur_tag,
+            "offline_feasible": False,
+            "reason": f"repo_script_hardcoded_network_fetch ({m_dead_net.group(0)[:100]}) — 0-round fast-fail",
+            "seen_error_signatures": seen_sigs + [cur_sig],
+            "extra_apt_packages": [],
+            "extra_build_cmds": [],
+            "extra_env": {},
+            "prune_aux_workflows": list(prev_repair.get("prune_aux_workflows") or []),
+            "updated": now,
+        }
+        save(repair_file, stop_doc)
+        return stop_doc
     if seen_sigs.count(cur_sig) >= MAX_GHA_SAME_SIG_RETRIES:
         stop_doc = {
             "round": cur_round,

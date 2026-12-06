@@ -1,5 +1,6 @@
 # CrossWorkFlowCI-Factory 运维踩坑与防复发手册（Local `108.205` & Remote `156.15`）
 
+> **强制前置检查单**：每 15 分钟巡检必须**先读并逐条核对** [`docs/MANDATORY_15MIN_PATROL_CHECKLIST.md`](MANDATORY_15MIN_PATROL_CHECKLIST.md)（包含对齐 `ci-bench-test` v2 的 5 条铁律 + 8 类严禁重犯错误清单）。
 > 记录双机（Engine B / Harbor 1.4 Separate-Verifier + Codex CLI / GLM-5.3 自动评测）运行过程中真实发生过的故障、根因与硬性规避措施，避免本地或远端再次踩坑。
 
 ---
