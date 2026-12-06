@@ -578,6 +578,13 @@ CONDITIONAL_SKIP_RETURN_RE = re.compile(
     r"^\+(?!\+\+).*(?:if\b[^\n]*(?:legacy|skip|flaky|disable|workaround|ci_only|skip_test)[^\n]*\breturn\b|\breturn\s*;\s*(?://.*)?$)",
     re.I | re.M,
 )
+_LINE_IF_KW_RE = re.compile(r"\bif\b", re.I)
+_LINE_COND_SKIP_KW_RE = re.compile(r"(?:legacy|skip|flaky|disable|workaround|ci_only|skip_test)", re.I)
+_LINE_RETURN_KW_RE = re.compile(r"\breturn\b", re.I)
+_LINE_BARE_RETURN_RE = re.compile(r"\breturn\s*;\s*(?://.*)?$", re.I)
+_LINE_EARLY_SKIP_KW_RE = re.compile(r"(?:legacy_indexer|skip_test|skip_ci|flaky)", re.I)
+_LINE_BLOCK_RETURN_RE = re.compile(r"(?:\{\s*return\b|:\s*return\b)", re.I)
+_MAX_SKIP_CHECK_LINE_LEN = 2000
 SERVICE_HINT_RE = re.compile(
     r"(?:postgres|pg_|psql|redis|valkey|mysql|mariadb|mongo|kafka|nats|minio|clickhouse|elastic|opensearch|rabbitmq|memcached|compose|service|migration)",
     re.I,
@@ -626,29 +633,49 @@ def is_trivial_only_failure(job_name, step_names):
 
 
 def is_transient_infra_log(log_text, patch_text=""):
-    if HARD_INFRA_LOG_RE.search(log_text) or SECRET_LOG_RE.search(log_text):
+    if not log_text:
+        return False
+    safe_log = "\n".join(line[:2000] for line in log_text.splitlines())
+    if HARD_INFRA_LOG_RE.search(safe_log) or SECRET_LOG_RE.search(safe_log):
         return True
-    m = TRANSIENT_NET_LOG_RE.search(log_text)
+    m = TRANSIENT_NET_LOG_RE.search(safe_log)
     if m and m.group(0) not in (patch_text or ""):
         return True
     return False
 
 
 def is_suspected_test_skip_patch(patch_text, paths=()):
-    """Reject patches that make CI green by skipping/disabling tests (including early-return bypasses)."""
+    """Reject patches that make CI green by skipping/disabling tests (including early-return bypasses).
+
+    Uses strictly linear O(N) per-line checks (skipping minified >2000-char lines) to prevent
+    catastrophic regex backtracking (ReDoS) from holding the Python GIL across scanner workers.
+    """
     if not patch_text:
         return False
-    if SKIP.search(patch_text) or EXPLICIT_SKIP_EXTRA_RE.search(patch_text):
+    added_lines = [
+        line for line in patch_text.splitlines()
+        if line.startswith("+") and not line.startswith("+++") and len(line) <= _MAX_SKIP_CHECK_LINE_LEN
+    ]
+    if not added_lines:
+        return False
+    short_added = "\n".join(added_lines)
+    if SKIP.search(short_added) or EXPLICIT_SKIP_EXTRA_RE.search(short_added):
         return True
     test_only = bool(paths) and all(TEST_FILE_RE.search(p) for p in paths)
-    if test_only and CONDITIONAL_SKIP_RETURN_RE.search(patch_text):
-        return True
-    if re.search(
-        r"^\+(?!\+\+).*if\b[^\n]*(?:legacy_indexer|skip_test|skip_ci|flaky)[^\n]*(?:\{\s*return\b|:\s*return\b)",
-        patch_text,
-        re.I | re.M,
-    ):
-        return True
+    for line in added_lines:
+        if test_only:
+            if _LINE_BARE_RETURN_RE.search(line):
+                return True
+            m_if = _LINE_IF_KW_RE.search(line)
+            if m_if:
+                m_kw = _LINE_COND_SKIP_KW_RE.search(line, m_if.end())
+                if m_kw and _LINE_RETURN_KW_RE.search(line, m_kw.end()):
+                    return True
+        m_if = _LINE_IF_KW_RE.search(line)
+        if m_if:
+            m_kw = _LINE_EARLY_SKIP_KW_RE.search(line, m_if.end())
+            if m_kw and _LINE_BLOCK_RETURN_RE.search(line, m_kw.end()):
+                return True
     return False
 
 

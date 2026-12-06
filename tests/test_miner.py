@@ -429,6 +429,15 @@ jobs:
                     harvest.reserve_request("repos/org/repo/actions/runs")
             self.assertEqual(picked, ["ghp_1", "ghp_2", "ghp_3", "ghp_1", "ghp_2", "ghp_3"])
 
+    def test_is_suspected_test_skip_patch_linear_no_redos(self):
+        import time
+        evil = "+" + ("if(a)disable=1;flaky=0;" * 2000)
+        t0 = time.monotonic()
+        self.assertFalse(harvest.is_suspected_test_skip_patch(evil, paths=("tests/bundle.test.js",)))
+        self.assertLess(time.monotonic() - t0, 0.2)
+        self.assertTrue(harvest.is_suspected_test_skip_patch("+if (skip_ci) { return; }", paths=("src/app.js",)))
+        self.assertTrue(harvest.is_suspected_test_skip_patch("+if flaky_env: return", paths=("tests/test_foo.py",)))
+
 
 if __name__ == "__main__":
     import unittest
