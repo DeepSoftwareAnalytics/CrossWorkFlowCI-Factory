@@ -1177,6 +1177,24 @@ def hard_topology_dispatch_bonus(row: dict) -> float:
     if ntl >= 250 and ntf >= 6:
         bonus += 14.0
 
+    # v7.07 Pass-Rate Crusher: strongly boost proven 0.0-yield archetypes
+    # (1) DB/service-sidecar multi-file tasks (e.g. LangBot pgvector:pg16 -> 0/0/1)
+    # (2) Multi-job heavy behavioral fixes (e.g. graphile/crystal 0/0/0, verdaccio 1/0/0)
+    # (3) Deep multi-commit human repair streaks (fail_streak >= 4)
+    t_lines_raw = row.get("test_lines_count")
+    t_lines = int(t_lines_raw or 0) if t_lines_raw is not None else 0
+    is_dk = bool(row.get("is_deep_kernel"))
+    if has_svc and ntl >= 150 and ntf >= 4:
+        bonus += 35.0
+    if multi_jobs and ntl >= 200 and t_lines >= 15:
+        bonus += 28.0
+    if streak >= 4 and ntl >= 180 and t_lines >= 15:
+        bonus += 22.0
+    if nt_lines_raw is not None and ntl < 150 and not has_svc and not is_dk:
+        bonus -= 22.0
+    if t_lines_raw is not None and t_lines == 0 and not has_svc and not multi_jobs and ntl < 350:
+        bonus -= 20.0
+
     # Demote 1-shot, single-workflow, single-job, zero-service tasks whose failure log directly pinpoints edited files
     if streak <= 1 and wf_cnt <= 1 and not multi_jobs and not has_svc:
         try:
@@ -1678,10 +1696,11 @@ def collect(*, publish=True):
             structural_hard = bool(
                 nt_files >= 4
                 and (
-                    (streak >= 3 and nt_lines >= 120 and (t_lines >= 10 or row.get("multi_failed_jobs") or row.get("is_deep_kernel")))
-                    or (row.get("multi_failed_jobs") and nt_lines >= 150 and t_lines >= 10)
-                    or (nt_lines >= 300 and nt_files >= 5 and (t_lines >= 10 or row.get("multi_failed_jobs") or streak >= 2))
-                    or (row.get("is_deep_kernel") and nt_lines >= 120 and (streak >= 2 or t_lines >= 15 or row.get("multi_failed_jobs")))
+                    (row.get("has_service_sidecar") and nt_lines >= 150 and (t_lines >= 15 or row.get("multi_failed_jobs") or streak >= 2))
+                    or (streak >= 3 and nt_lines >= 160 and (t_lines >= 15 or row.get("multi_failed_jobs") or row.get("is_deep_kernel")))
+                    or (row.get("multi_failed_jobs") and nt_lines >= 180 and t_lines >= 10)
+                    or (nt_lines >= 300 and nt_files >= 5 and (t_lines >= 15 or row.get("multi_failed_jobs") or streak >= 2))
+                    or (row.get("is_deep_kernel") and nt_lines >= 150 and (streak >= 2 or t_lines >= 15 or row.get("multi_failed_jobs")))
                 )
             )
             if structural_hard:

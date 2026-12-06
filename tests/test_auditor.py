@@ -761,6 +761,32 @@ class SourceScopeTest(unittest.TestCase):
         self.assertIn("uv python install", sh)
         self.assertIn("ln -sf {} /opt/wheels/", sh)
 
+    def test_v707_pass_rate_crusher_service_and_multijob_priority(self):
+        svc_monster = {
+            "repository": "langbot-app/LangBot",
+            "has_service_sidecar": True,
+            "non_test_lines_count": 300,
+            "non_test_files_count": 6,
+            "test_lines_count": 50,
+            "multi_failed_jobs": True,
+            "fail_streak": 3,
+            "workflows": [{"workflow": "ci.yml"}],
+        }
+        small_btier = {
+            "repository": "org/small",
+            "has_service_sidecar": False,
+            "non_test_lines_count": 130,
+            "non_test_files_count": 5,
+            "test_lines_count": 0,
+            "multi_failed_jobs": False,
+            "fail_streak": 1,
+            "workflows": [{"workflow": "ci.yml"}],
+        }
+        self.assertGreater(
+            queue.hard_topology_dispatch_bonus(svc_monster),
+            queue.hard_topology_dispatch_bonus(small_btier) + 80.0,
+        )
+
 
 if __name__ == "__main__":
     import unittest
