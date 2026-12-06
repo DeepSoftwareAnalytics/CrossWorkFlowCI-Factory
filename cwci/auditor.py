@@ -1613,7 +1613,10 @@ def collect(*, publish=True):
                     sem_state = sem_doc.get("state")
                 except Exception:
                     sem_doc, sem_state = {}, None
-                if sem_state == "outside_scope":
+                if sem_state == "outside_scope" and (
+                    not sem_doc.get("rubric_version")
+                    or sem_doc.get("rubric_version") == RUBRIC_VERSION
+                ):
                     queue = "excluded_outside_scope"
                 elif sem_state == "below_developer_minimum":
                     rec_min = int(sem_doc.get("minimum") or 0)
@@ -2584,7 +2587,16 @@ def run_semantic_queue(follow,workers):
                 fp=hashlib.sha256(f"{SEMANTIC_VERSION}:{source['signature']}:{stamp}".encode()).hexdigest()
                 report=folder/"semantic.json"
                 old=read(report) if report.exists() else {}
-                if old.get("signature")==fp and (old.get("state") not in ("review_error","awaiting_source") or old.get("retry_after",0)>time.time()):
+                rubric_stale = (
+                    bool(old.get("rubric_version"))
+                    and old.get("rubric_version") != RUBRIC_VERSION
+                    and old.get("state") in ("outside_scope", "simple")
+                )
+                if (
+                    old.get("signature") == fp
+                    and not rubric_stale
+                    and (old.get("state") not in ("review_error", "awaiting_source") or old.get("retry_after", 0) > time.time())
+                ):
                     continue
                 comp_status = _static_compilability_status(row, compilability_cache)
                 if row["repository"].casefold() in demoted_repos or comp_status == "uncompilable":
