@@ -508,7 +508,7 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
         lines.append("if [ \"${CWCI_IN_RECORD_ONCE:-0}\" != \"1\" ] && [ -f package-lock.json ]; then (timeout 150 npm ci --ignore-scripts || timeout 150 npm install --ignore-scripts || true); fi")
     if eco.get("has_bun"):
         lines.append("echo '[cwci-gha-warm] Installing Bun and warming bun cache...'")
-        lines.append("if ! command -v bun >/dev/null 2>&1; then (npm install -g bun || true); fi")
+        lines.append("if ! command -v bun >/dev/null 2>&1; then (timeout 90 npm install -g bun || true); fi")
         lines.append("if command -v bun >/dev/null 2>&1 && ([ -f bun.lock ] || [ -f bun.lockb ]); then (timeout 150 bun install --frozen-lockfile || timeout 150 bun install || true); fi")
     if "php" in tools:
         lines.append("if [ -f composer.json ] && command -v composer >/dev/null 2>&1; then "
@@ -678,8 +678,9 @@ def generate_gha_dockerfile(
     ])
     if eco.get("has_bun"):
         common.append(
-            f"RUN NPM_CONFIG_REGISTRY={shlex.quote(mirror_settings().get('npm_registry') or 'https://registry.npmmirror.com')} "
-            "npm install -g bun || true"
+            f"RUN no_proxy=registry.npmmirror.com,mirrors.aliyun.com NO_PROXY=registry.npmmirror.com,mirrors.aliyun.com "
+            f"NPM_CONFIG_REGISTRY={shlex.quote(mirror_settings().get('npm_registry') or 'https://registry.npmmirror.com')} "
+            "timeout 90 npm install -g bun || true"
         )
 
     env_lines = [
