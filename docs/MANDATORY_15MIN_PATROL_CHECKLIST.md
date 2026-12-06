@@ -15,10 +15,11 @@
 - [ ] **2. 准入关卡对齐 `ci-bench-test` v2（2-Control：`nop == 0.0` + `oracle == 1.0`）**
   - 默认 `CWCI_GHA_ENABLE_DEVELOPER_CONTROL=0`，不跑强制剥离测试文件的第 3 关 `developer-task`；
   - 允许原 PR 合法同步更新测试调用（如 `go-gorm/gorm`、`mypy`、`promptfoo` 等多库/跨层真题），只要 `nop=0.0`（真实复现业务故障，非断网缺包）且 `oracle=1.0`（完整补丁 + 防作弊探针通过）即准入。
-- [ ] **3. 双版本公平对照评测（新版离线干净 `with_logs` + `ci-bench-test` v2 对齐 `no_logs`，均 150 steps + 50 min 超时）**
-  - **版本 A（新版合理有 log：`runs_offline_log/`，`hardci300-eval-offlinelog`）**：Agent 容器 `/ci_context/logs/offline_ci_failure.log` 仅提供**当前离线容器 `nop` 实跑产出的干净（已剥离 ANSI 与 runner 引导行）失败日志**，彻底消除 GitHub 云端与离线容器的分布偏移，`instruction.md` 仅列 `verify_spec.json` 实际评测的 Linux Job ID；
-  - **版本 B（严格对齐 `ci-bench-test` v2 零日志版：`runs_nolog/`，`hardci300-eval-nolog`）**：Agent 容器完全移除 `/ci_context`，`instruction.md` 严格只提失败仓库、workflow、实际评测的 Linux Job ID 与通用要求；
-  - **统一评测预算**：`CWCI_MAX_STEPS = 150`、`[agent] timeout_sec = 3000.0`（50 分钟超时），`[verifier] timeout_sec = 2400.0`，全程隔离在远端 `hardci-eval-dind`（前置 `--network=none` preflight）；
+- [ ] **3. 三版本公平对照评测（`ci-bench-test` v2 对齐 `no_logs` + 纯 Workflow 零日志零 Job 版 `wf_only` + 新版离线干净 `with_logs`，均 150 steps + 50 min 超时）**
+  - **设定 1（严格对齐 `ci-bench-test` v2：`runs_nolog/`，`hardci300-eval-nolog`）**：完全移除 `/ci_context`，`instruction.md` 只提失败仓库、workflow、`verify_spec.json` 精确 Linux Job ID 与通用要求；
+  - **设定 2（纯 Workflow 零日志零 Job 版：`runs_wfonly/`，`hardci300-eval-wfonly`）**：完全移除 `/ci_context`，`instruction.md` **只提失败仓库与哪个 `.github/workflows/<wf>` 错了，不提任何 Job 名 / Job ID**；
+  - **设定 3（新版公平 `with_logs`：`runs_offline_log/`，`hardci300-eval-offlinelog-watch`）**：提供当前离线容器 `nop` 实跑产出的干净失败日志 `/ci_context/logs/offline_ci_failure.log`，`instruction.md` 提失败仓库、workflow、`verify_spec.json` 精确 Linux Job ID 与日志路径；
+  - **统一评测预算与反 AI 清理**：`CWCI_MAX_STEPS = 150`、`[agent] timeout_sec = 3000.0`（50 分钟超时），`[verifier] timeout_sec = 2400.0`，全程隔离在远端 `hardci-eval-dind`（前置 `--network=none` preflight），且均启用方案 B 自动清除反 AI `AGENTS.md`/`CLAUDE.md`；
   - 双机采集全程保持 `CWCI_GHA_ENABLE_OFFICIAL_TESTS_OVERLAY=0`、`HARDCI_ENGINE=gha`、`HARDCI_GHA_WARM_MODE=record_once`、`CWCI_GHA_FAST_WARM=1`。
 - [ ] **4. 防删测 / 防作弊对齐 `ci-bench-test` v2（不死锁测试文件）**
   - 默认 `CWCI_GHA_PROTECT_TEST_FILES=0`（`protected_test_files=[]`），避免微调一行测试调用就被一刀切判 `CHEAT_DETECTED_TEST_TAMPER`；
