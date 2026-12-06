@@ -1995,6 +1995,60 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         self.assertNotIn("testClasses", rec_src)
         self.assertIn("single_build_exceeded_15m_budget", rec_src)
 
+    def test_v660_local_actions_out_dir_terminal_upload_artifact_bun_and_pnpm11(self) -> None:
+        from cwci.gha_engine.normalizer import normalize_repo_workflows
+        import yaml
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            wfd = repo / ".github" / "workflows"
+            actd = repo / ".github" / "actions" / "setup-env"
+            wfd.mkdir(parents=True)
+            actd.mkdir(parents=True)
+            (wfd / "ci.yml").write_text(
+                "on: [push]\n"
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - uses: ./.github/actions/setup-env\n"
+                "      - run: pnpm dlx pnpm@11.4.0 --pm-on-fail=ignore audit --audit-level high\n"
+                "      - run: pytest\n"
+                "      - uses: actions/upload-artifact@v4\n"
+                "        with:\n"
+                "          name: rep\n"
+                "          path: rep/\n",
+                encoding="utf-8",
+            )
+            orig_act = (
+                "name: setup-env\n"
+                "runs:\n"
+                "  using: composite\n"
+                "  steps:\n"
+                "    - uses: astral-sh/setup-uv@v10.2.0\n"
+                "    - uses: oven-sh/setup-bun@v2\n"
+            )
+            (actd / "action.yml").write_text(orig_act, encoding="utf-8")
+
+            out_wf = Path(td) / "out_wf"
+            out_act = Path(td) / "out_act"
+            normalize_repo_workflows(
+                repo, out_wf,
+                normalize_local_actions_in_place=False,
+                local_actions_out_dir=out_act,
+                online_record_mode=False,
+            )
+            # Host repo action.yml untouched, staged out_act normalized!
+            self.assertEqual((actd / "action.yml").read_text(encoding="utf-8"), orig_act)
+            norm_act = yaml.safe_load((out_act / "setup-env" / "action.yml").read_text(encoding="utf-8"))
+            for st in norm_act["runs"]["steps"]:
+                self.assertNotIn("uses", st)
+                self.assertEqual(st.get("shell"), "bash")
+            doc = yaml.safe_load((out_wf / "ci.yml").read_text(encoding="utf-8"))
+            steps = doc["jobs"]["test"]["steps"]
+            self.assertIn("pre-baked toolchain/pkg skipped", steps[1]["run"])
+            self.assertIn("skipped terminal artifact upload", steps[3]["run"])
+
 
 if __name__ == "__main__":
     unittest.main()

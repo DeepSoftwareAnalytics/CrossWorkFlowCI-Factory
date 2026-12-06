@@ -658,6 +658,11 @@ def generate_gha_dockerfile(
         "RUN ln -sfn /go /root/go && ([ -x /usr/local/bin/golangci-lint ] && ln -sf /usr/local/bin/golangci-lint /go/bin/golangci-lint || true)",
         "RUN git config --system --add safe.directory '*'",
     ]
+    if eco.get("has_bun"):
+        common.append(
+            f"RUN NPM_CONFIG_REGISTRY={shlex.quote(mirror_settings().get('npm_registry') or 'https://registry.npmmirror.com')} "
+            "npm install -g bun || true"
+        )
 
     env_lines = [
         f"ENV PATH=\"{dedup_path}:$PATH\"",
@@ -1869,6 +1874,7 @@ def record_once_freeze_image(
             service_image_overrides=service_image_overrides or None,
             matrix_pin=matrix_pin or None,
             normalize_local_actions_in_place=False,
+            local_actions_out_dir=stage_dir / "norm_local_actions",
             online_record_mode=True,
             image_env={
                 "CARGO_HOME": "/root/.cargo",
@@ -1954,6 +1960,13 @@ def record_once_freeze_image(
                     m_pv = re.search(r"pnpm/action-setup[^\n]*\n(?:[ \t]+[^\n]*\n){0,4}?[ \t]+version:\s*['\"]?(\d+(?:\.\d+)*)", wtxt)
                     if m_pv:
                         pnpm_ver = m_pv.group(1)
+                        break
+                    m_dlx = re.search(r"pnpm@(\d+\.\d+\.\d+)", wtxt)
+                    if m_dlx:
+                        pnpm_ver = m_dlx.group(1)
+                        break
+                    if "pnpm/action-setup@v6" in wtxt:
+                        pnpm_ver = "11"
                         break
 
         docker_cmd = [
@@ -2157,6 +2170,17 @@ if ! ls /var/lib/apt/lists/*_Packages >/dev/null 2>&1; then
 fi
 (cd /_rec/repo && CWCI_IN_RECORD_ONCE=1 bash /_cwci_stage/warm-gha.sh) || true
 git -C /_rec/repo checkout -- . 2>/dev/null || true
+if [ -d /_cwci_stage/norm_local_actions ]; then
+  mkdir -p /_rec/repo/.github/actions
+  cp -a /_cwci_stage/norm_local_actions/. /_rec/repo/.github/actions/
+fi
+mkdir -p /_rec/norm_wf && cp -a /_cwci_stage/norm_wf/. /_rec/norm_wf/
+if [ -n "${{_self_ips:-}}" ]; then
+  for _nwf in /_rec/norm_wf/*.yml /_rec/norm_wf/*.yaml; do
+    [ -f "$_nwf" ] || continue
+    sed -i "s|no_proxy: |no_proxy: $_self_ips,|" "$_nwf" 2>/dev/null || true
+  done
+fi
 mkdir -p /_rec/wrong_warm && tar -xf /_cwci_stage/fault.tar -C /_rec/wrong_warm
 _lock_changed=0
 for _lf in $(cd /_rec/wrong_warm && find . -maxdepth 4 \\( -name Cargo.lock -o -name go.sum -o -name go.mod -o -name package-lock.json -o -name pnpm-lock.yaml -o -name yarn.lock -o -name uv.lock -o -name pyproject.toml -o -name 'requirements*.txt' -o -name composer.lock -o -name pom.xml \\) -not -path '*/node_modules/*' 2>/dev/null); do
@@ -2200,7 +2224,7 @@ echo "[cwci-record-once] Starting online Runner.Client pass for {row['repository
 env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY PATH="$REC_PATH" \\
   XDG_DATA_HOME=/_rec/xdg timeout {int(timeout_sec)} /_rec/rs/Runner.Client \\
   -C /_rec/repo \\
-  -W /_cwci_stage/norm_wf \\
+  -W /_rec/norm_wf \\
   -P ci-runner=-self-hosted \\
   --repository {shlex.quote(row['repository'])} \\
   -s GITHUB_TOKEN=ghs_offline_dummy_cwci \\
@@ -3496,6 +3520,7 @@ def build_gha_image(
         allowed_jobs={k: v for k, v in jobs_map.items() if k in kept_wfs} or None,
         matrix_pin=matrix_pin or None,
         normalize_local_actions_in_place=False,
+        local_actions_out_dir=package / "gha-norm-online-actions",
         online_record_mode=True,
     )
     all_discovered_actions = sorted(

@@ -135,6 +135,7 @@ CORE_PREBAKED_SETUP_ACTIONS = {
     "deadsnakes/action",
     "pnpm/action-setup",
     "pnpm/setup",
+    "oven-sh/setup-bun",
     "shivammathur/setup-php",
     "mozilla-actions/sccache-action",
     "golangci/golangci-lint-action",
@@ -423,6 +424,7 @@ def _normalize_steps(
     discovered_actions: set[str],
     rule_notes: list[str],
     online_record_mode: bool = False,
+    has_artifact_consumer: bool = True,
 ) -> list[Any]:
     out_steps = []
     for step in steps:
@@ -491,6 +493,7 @@ def _normalize_steps(
                         r"|go\s+install\s+\S+@\S+"
                         r"|go\s+run\s+\S*modernize@\S+"
                         r"|corepack\s+enable\b"
+                        r"|(?:pnpm\s+(?:dlx\s+pnpm@\S+\s+[^\n]*\b)?audit|npm\s+audit|yarn\s+(?:npm\s+)?audit)\b"
                         r"|(?:osv-scanner|govulncheck|cargo\s+audit|cargo\s+deny\s+check\s+advisories)\b)",
                         s,
                     ):
@@ -571,6 +574,13 @@ def _normalize_steps(
                     "run": f"echo '[cwci offline normalizer R4] using pre-baked apt packages for {uses}'",
                 })
             continue
+        if base == "actions/upload-artifact" and not has_artifact_consumer:
+            rule_notes.append(f"R3: skipped terminal artifact upload `{uses}` (no downstream download-artifact consumer)")
+            out_steps.append({
+                "name": step.get("name") or f"[skip-terminal-artifact] {base}",
+                "run": f"echo '[cwci normalizer R3] skipped terminal artifact upload: {uses}'",
+            })
+            continue
         if base in CLOUD_ONLY_ACTIONS or any(base.startswith(p + "/") for p in CLOUD_ONLY_ACTIONS):
             rule_notes.append(f"R3: neutralized offline cloud/cache step `{uses}`")
             out_steps.append({
@@ -645,6 +655,7 @@ def normalize_repo_workflows(
     service_image_overrides: dict[str, str] | None = None,
     matrix_pin: dict[str, list[Any]] | None = None,
     normalize_local_actions_in_place: bool = True,
+    local_actions_out_dir: Path | None = None,
     image_env: dict[str, str] | None = None,
     online_record_mode: bool = False,
 ) -> dict[str, Any]:
@@ -669,6 +680,13 @@ def normalize_repo_workflows(
         return report
 
     wf_files = sorted(list(src_wf_dir.glob("*.yml")) + list(src_wf_dir.glob("*.yaml")))
+    any_download_artifact = False
+    for _wfp in wf_files:
+        if allowed_workflows is not None and _wfp.name not in allowed_workflows:
+            continue
+        if "download-artifact" in _wfp.read_text(encoding="utf-8", errors="replace"):
+            any_download_artifact = True
+            break
     for wf_path in wf_files:
         wf_name = wf_path.name
         raw = wf_path.read_text(encoding="utf-8", errors="replace")
@@ -909,6 +927,7 @@ def normalize_repo_workflows(
                     discovered_actions=discovered_actions,
                     rule_notes=jrep["notes"],
                     online_record_mode=online_record_mode,
+                    has_artifact_consumer=any_download_artifact,
                 )
                 if service_port_forwards:
                     fw_json = json.dumps(service_port_forwards)
@@ -1009,6 +1028,7 @@ def normalize_repo_workflows(
                                         discovered_actions=discovered_actions,
                                         rule_notes=cnotes,
                                         online_record_mode=online_record_mode,
+                                        has_artifact_consumer=any_download_artifact,
                                     )
                             if cjobs and normalize_local_actions_in_place:
                                 called_src.write_text(_yaml_dump(cdoc), encoding="utf-8")
@@ -1016,7 +1036,11 @@ def normalize_repo_workflows(
         report["workflows"].append(wf_entry)
 
     local_actions_dir = repo_dir / ".github" / "actions"
-    if normalize_local_actions_in_place and local_actions_dir.exists():
+    if (normalize_local_actions_in_place or local_actions_out_dir is not None) and local_actions_dir.exists():
+        if local_actions_out_dir is not None:
+            if local_actions_out_dir.exists():
+                shutil.rmtree(local_actions_out_dir)
+            shutil.copytree(local_actions_dir, local_actions_out_dir, symlinks=True)
         for act_file in sorted(list(local_actions_dir.rglob("action.yml")) + list(local_actions_dir.rglob("action.yaml"))):
             adoc = _yaml_load(act_file.read_text(encoding="utf-8", errors="replace"))
             runs = adoc.get("runs")
@@ -1030,11 +1054,19 @@ def normalize_repo_workflows(
                     discovered_actions=discovered_actions,
                     rule_notes=anotes,
                     online_record_mode=online_record_mode,
+                    has_artifact_consumer=any_download_artifact,
                 )
                 for _st in runs["steps"]:
                     if isinstance(_st, dict) and "run" in _st and not _st.get("shell"):
                         _st["shell"] = "bash"
-                act_file.write_text(_yaml_dump(adoc), encoding="utf-8")
+                rel_act = act_file.relative_to(local_actions_dir)
+                dumped_act = _yaml_dump(adoc)
+                if normalize_local_actions_in_place:
+                    act_file.write_text(dumped_act, encoding="utf-8")
+                if local_actions_out_dir is not None:
+                    dst_act = local_actions_out_dir / rel_act
+                    dst_act.parent.mkdir(parents=True, exist_ok=True)
+                    dst_act.write_text(dumped_act, encoding="utf-8")
                 report.setdefault("local_composite_actions", []).append({
                     "file": str(act_file.relative_to(repo_dir)),
                     "notes": anotes,
