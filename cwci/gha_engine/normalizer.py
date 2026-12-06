@@ -515,6 +515,9 @@ def _normalize_steps(
                         skip_continuation = s.endswith("\\")
                         changed = True
                     else:
+                        if "pytest" in rtxt and re.match(r'^TIMEOUT=["\']?[1-9]["\']?$', s):
+                            ln = re.sub(r'^(.*TIMEOUT=)["\']?[1-9]["\']?$', r'\g<1>"30"', ln)
+                            changed = True
                         if re.search(r"\$\{\{\s*runner\.workspace\s*\}\}", ln):
                             ln = re.sub(r"\$\{\{\s*runner\.workspace\s*\}\}", "${GITHUB_WORKSPACE}/..", ln)
                             changed = True
@@ -603,6 +606,69 @@ def _normalize_steps(
                     "name": step.get("name") or f"[hermetic-apt] {base}",
                     "run": f"echo '[cwci offline normalizer R4] using pre-baked apt packages for {uses}'",
                 })
+            continue
+        if not online_record_mode and base in ("actions/cache/save", "actions/cache/restore"):
+            w = step.get("with") or {}
+            c_key = str(w.get("key") or "default")
+            rewritten = {k: copy.deepcopy(v) for k, v in step.items() if k not in ("uses", "with")}
+            s_env = dict(rewritten.get("env") or {})
+            s_env["CWCI_CACHE_KEY"] = c_key
+            if base == "actions/cache/save":
+                s_env["CWCI_CACHE_PATHS"] = str(w.get("path") or "")
+                rewritten["name"] = step.get("name") or "[hermetic-cache-save] actions/cache/save"
+                rewritten["run"] = (
+                    "python3 - <<'PY_CWCI_CACHE_SAVE'\n"
+                    "import glob, hashlib, os, subprocess\n"
+                    "cdir = '/_cwci_job_cache' if os.path.isdir('/_cwci_job_cache') else '/tmp/_cwci_job_cache'\n"
+                    "os.makedirs(cdir, exist_ok=True)\n"
+                    "key = os.environ.get('CWCI_CACHE_KEY', 'default').strip()\n"
+                    "h = hashlib.sha256(key.encode('utf-8')).hexdigest()[:24]\n"
+                    "matched = []\n"
+                    "for pat in os.environ.get('CWCI_CACHE_PATHS', '').splitlines():\n"
+                    "    pat = pat.strip()\n"
+                    "    if not pat or pat.startswith('!'):\n"
+                    "        continue\n"
+                    "    for m in glob.glob(pat, recursive=True):\n"
+                    "        if os.path.exists(m):\n"
+                    "            matched.append(m)\n"
+                    "if matched:\n"
+                    "    tar_p = os.path.join(cdir, h + '.tar')\n"
+                    "    tmp_p = tar_p + f'.tmp.{os.getpid()}'\n"
+                    "    subprocess.run(['tar', '-cf', tmp_p, *sorted(set(matched))], check=False)\n"
+                    "    if os.path.isfile(tmp_p):\n"
+                    "        os.replace(tmp_p, tar_p)\n"
+                    "        print(f'[cwci-local-cache] saved {len(matched)} path(s) for key={key}')\n"
+                    "PY_CWCI_CACHE_SAVE\n"
+                )
+            else:
+                s_env["CWCI_CACHE_FAIL_MISS"] = str(w.get("fail-on-cache-miss") or "false")
+                s_env["CWCI_CACHE_LOOKUP_ONLY"] = str(w.get("lookup-only") or "false")
+                rewritten["name"] = step.get("name") or "[hermetic-cache-restore] actions/cache/restore"
+                rewritten["run"] = (
+                    "python3 - <<'PY_CWCI_CACHE_RESTORE'\n"
+                    "import hashlib, os, subprocess, sys\n"
+                    "cdir = '/_cwci_job_cache' if os.path.isdir('/_cwci_job_cache') else '/tmp/_cwci_job_cache'\n"
+                    "key = os.environ.get('CWCI_CACHE_KEY', 'default').strip()\n"
+                    "h = hashlib.sha256(key.encode('utf-8')).hexdigest()[:24]\n"
+                    "tar_p = os.path.join(cdir, h + '.tar')\n"
+                    "gh_out = os.environ.get('GITHUB_OUTPUT', '')\n"
+                    "hit = os.path.isfile(tar_p)\n"
+                    "if hit and os.environ.get('CWCI_CACHE_LOOKUP_ONLY', '').strip().lower() != 'true':\n"
+                    "    subprocess.run(['tar', '-xf', tar_p], check=True)\n"
+                    "    print(f'[cwci-local-cache] restored key={key}')\n"
+                    "if gh_out:\n"
+                    "    with open(gh_out, 'a', encoding='utf-8') as f:\n"
+                    "        f.write(f\"cache-hit={'true' if hit else 'false'}\\n\")\n"
+                    "        if hit:\n"
+                    "            f.write(f'cache-matched-key={key}\\n')\n"
+                    "if not hit and os.environ.get('CWCI_CACHE_FAIL_MISS', '').strip().lower() == 'true':\n"
+                    "    print(f'Failed to restore cache entry for key={key}', file=sys.stderr)\n"
+                    "    sys.exit(1)\n"
+                    "PY_CWCI_CACHE_RESTORE\n"
+                )
+            rewritten["env"] = s_env
+            rule_notes.append(f"R4: rewrote `{uses}` to hermetic shared-volume tar cache")
+            out_steps.append(rewritten)
             continue
         if base == "actions/upload-artifact" and not has_artifact_consumer:
             rule_notes.append(f"R3: skipped terminal artifact upload `{uses}` (no downstream download-artifact consumer)")

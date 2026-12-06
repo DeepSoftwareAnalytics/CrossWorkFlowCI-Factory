@@ -137,6 +137,9 @@ elif [ "${{1:-}}" = "create" ]; then
   done
   shift 1
   extra_args=(--label cwci.gha=1 --label "cwci.gha.run=$RUN_LABEL" --cpus "$JOB_CPUS" --memory "$JOB_MEM" --sysctl net.ipv6.conf.lo.disable_ipv6=0)
+  if [ -n "${{CWCI_GHA_JOB_CACHE_DIR:-}}" ] && [ -d "${{CWCI_GHA_JOB_CACHE_DIR}}" ]; then
+    extra_args+=(-v "${{CWCI_GHA_JOB_CACHE_DIR}}:/_cwci_job_cache")
+  fi
   if [ "$is_mysql_db" = "1" ] && [ -f "$FAST_INNODB_CNF" ]; then
     extra_args+=(-v "${{FAST_INNODB_CNF}}:/etc/mysql/conf.d/zz-ci-fast.cnf:ro")
   fi
@@ -489,9 +492,11 @@ def run_workflows_airgapped(
         art_dir = td_path / "artifacts"
         log_dir = td_path / "logs"
         runner_dir = td_path / "runner_work"
+        job_cache_dir = td_path / "job_cache"
         art_dir.mkdir()
         log_dir.mkdir()
         runner_dir.mkdir()
+        job_cache_dir.mkdir()
 
         shutil.copytree(repo_dir, work, symlinks=True)
         norm_out = td_path / "norm_wf"
@@ -571,6 +576,7 @@ def run_workflows_airgapped(
             env["DOTNET_EnableWriteXorExecute"] = "0"
             env["DOTNET_EnableDiagnostics"] = "0"
             env["CWCI_GHA_RUN_ID"] = run_id
+            env["CWCI_GHA_JOB_CACHE_DIR"] = str(job_cache_dir)
 
             xdg_data = _stage_node20_on_shared_work(epaths)
             env["XDG_DATA_HOME"] = str(xdg_data)
