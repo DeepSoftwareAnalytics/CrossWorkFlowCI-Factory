@@ -447,6 +447,7 @@ def _normalize_steps(
     has_artifact_consumer: bool = True,
 ) -> list[Any]:
     out_steps = []
+    has_nextest_archive = any("--archive-file" in str(st.get("run") or "") for st in steps if isinstance(st, dict))
     for step in steps:
         if not isinstance(step, dict):
             out_steps.append(step)
@@ -542,6 +543,9 @@ def _normalize_steps(
                                 changed = True
                             elif re.match(r"^(?:\./)?gradlew?\s+(?!.*\s--offline\b)", s):
                                 ln = re.sub(r"^(\s*(?:\./)?gradlew?)\s+", r"\1 --offline ", ln, count=1)
+                                changed = True
+                            if re.search(r"\bcargo\s+nextest\s+run\b[^\n]*--archive-file", ln):
+                                ln = "[ -L target ] && rm -f target; " + ln
                                 changed = True
                             if re.search(r"\bpnpm\s+(?:install|i)\b", ln) and "--offline" not in ln:
                                 ln = re.sub(r"\s+--registry(?:=|\s+)(?:['\"]?\$\{\{[^}]*\}\}['\"]?|\S+)", "", ln)
@@ -757,12 +761,18 @@ def _normalize_steps(
                     '[ -d /root/.m2 ] && [ ! -e "$HOME/.m2" ] && ln -sfn /root/.m2 "$HOME/.m2" || true; '
                     "fi\n"
                     '[ -d .mvn/wrapper ] && [ ! -f .mvn/wrapper/maven-wrapper.jar ] && [ -f /opt/cwci_maven_wrapper/maven-wrapper.jar ] && cp -f /opt/cwci_maven_wrapper/maven-wrapper.jar .mvn/wrapper/maven-wrapper.jar || true\n'
-                    '[ -d /opt/cargo-target ] && [ ! -f /opt/cargo-target/CACHEDIR.TAG ] && printf "Signature: 8a477f597d28d172789f06886806bc55\\n" > /opt/cargo-target/CACHEDIR.TAG || true\n'
-                    'if [ -d /opt/cargo-target ]; then '
-                    '[ -f Cargo.toml ] && [ ! -e target ] && ln -sfn /opt/cargo-target target || true; '
-                    'for _ct in $(find . -maxdepth 3 -name Cargo.toml -not -path "./target/*" -not -path "./.git/*" 2>/dev/null); do '
-                    '_cd=$(dirname "$_ct"); [ "$_cd" = "." ] && continue; [ -e "$_cd/target" ] || ln -sfn /opt/cargo-target "$_cd/target"; '
-                    'done; fi\n'
+                    + (
+                        ""
+                        if has_nextest_archive
+                        else (
+                            '[ -d /opt/cargo-target ] && [ ! -f /opt/cargo-target/CACHEDIR.TAG ] && printf "Signature: 8a477f597d28d172789f06886806bc55\\n" > /opt/cargo-target/CACHEDIR.TAG || true\n'
+                            'if [ -d /opt/cargo-target ]; then '
+                            '[ -f Cargo.toml ] && [ ! -e target ] && ln -sfn /opt/cargo-target target || true; '
+                            'for _ct in $(find . -maxdepth 3 -name Cargo.toml -not -path "./target/*" -not -path "./.git/*" 2>/dev/null); do '
+                            '_cd=$(dirname "$_ct"); [ "$_cd" = "." ] && continue; [ -e "$_cd/target" ] || ln -sfn /opt/cargo-target "$_cd/target"; '
+                            'done; fi\n'
+                        )
+                    )
                     + uv_py_lines
                     + gradle_offline_lines
                     + f"echo '[cwci offline normalizer R4] using pre-baked hermetic toolchain for {uses}'"
@@ -790,6 +800,7 @@ def _normalize_steps(
         out_steps.append(new_step)
         if (
             not online_record_mode
+            and not has_nextest_archive
             and base == "actions/checkout"
             and any(
                 isinstance(st, dict) and (

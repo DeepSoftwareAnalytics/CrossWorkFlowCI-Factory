@@ -1118,6 +1118,33 @@ jobs:
         self.assertIn("engine/scheduler.rs", out["diff"])
         self.assertIn("fix_deadlock", out["diff"])
 
+    def test_v725_nextest_archive_job_skips_cargo_target_symlink(self):
+        from tempfile import TemporaryDirectory
+        import yaml
+        from cwci.gha_engine.normalizer import normalize_repo_workflows
+
+        wf_yaml = """
+name: ci
+on: [push]
+jobs:
+  test-shard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo nextest run --archive-file nextest-archive.tar.zst
+"""
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            out = Path(tmp) / "out"
+            (repo / ".github" / "workflows").mkdir(parents=True)
+            (repo / ".github" / "workflows" / "ci.yml").write_text(wf_yaml)
+            normalize_repo_workflows(repo, out)
+            norm = yaml.safe_load((out / "ci.yml").read_text())
+            blob = json.dumps(norm["jobs"]["test-shard"]["steps"])
+            self.assertNotIn("ln -sfn /opt/cargo-target target", blob)
+            self.assertIn("[ -L target ] && rm -f target;", blob)
+
 
 if __name__ == "__main__":
     import unittest
