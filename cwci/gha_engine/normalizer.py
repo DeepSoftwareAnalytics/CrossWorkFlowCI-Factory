@@ -1099,7 +1099,39 @@ def normalize_repo_workflows(
                                     jrep["notes"].append(f"R5: pinned service {sname} image `{img}` -> `{repl}`")
                                     img = repl
                                     break
-                        discovered_services.add(img)
+                        if "${{" in img:
+                            # v7.27: expand ${{ matrix.<var> }} expressions in service image tags
+                            # (e.g., `image: ${{ matrix.db-types }}` or `mysql:${{ matrix.mysql }}`)
+                            # so offline pre-pull downloads every concrete DB/cache service image.
+                            _mat = (new_job.get("strategy") or {}).get("matrix") if isinstance(new_job.get("strategy"), dict) else None
+                            _expanded = [img]
+                            if isinstance(_mat, dict):
+                                _vars = re.findall(r"\$\{\{\s*matrix\.([A-Za-z0-9_.-]+)\s*\}\}", img)
+                                for _vk in dict.fromkeys(_vars):
+                                    _vals: list[str] = []
+                                    _raw_v = _mat.get(_vk)
+                                    if isinstance(_raw_v, list):
+                                        _vals.extend(str(x) for x in _raw_v if x is not None and "${{" not in str(x))
+                                    elif _raw_v is not None and not isinstance(_raw_v, dict) and "${{" not in str(_raw_v):
+                                        _vals.append(str(_raw_v))
+                                    if isinstance(_mat.get("include"), list):
+                                        for _inc in _mat["include"]:
+                                            if isinstance(_inc, dict) and _vk in _inc and _inc[_vk] is not None:
+                                                _sv = str(_inc[_vk])
+                                                if "${{" not in _sv and _sv not in _vals:
+                                                    _vals.append(_sv)
+                                    if _vals:
+                                        _next: list[str] = []
+                                        _pat = re.compile(rf"\$\{{\{{\s*matrix\.{re.escape(_vk)}\s*\}}\}}")
+                                        for _cand in _expanded:
+                                            for _v in _vals:
+                                                _next.append(_pat.sub(lambda _m, _rep=_v: _rep, _cand))
+                                        _expanded = _next
+                            for _cand in _expanded:
+                                if _cand and "${{" not in _cand:
+                                    discovered_services.add(_cand)
+                        else:
+                            discovered_services.add(img)
                     if isinstance(sbody, dict) and isinstance(sbody.get("ports"), list):
                         for pspec in sbody["ports"]:
                             ps = str(pspec).split("/")[0].strip()

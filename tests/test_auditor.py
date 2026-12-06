@@ -1158,6 +1158,38 @@ jobs:
             self.assertNotIn("ln -sfn /opt/cargo-target target", blob)
             self.assertIn("[ -L target ] && rm -f target;", blob)
 
+    def test_v727_matrix_service_image_expansion(self):
+        from tempfile import TemporaryDirectory
+        from cwci.gha_engine.normalizer import normalize_repo_workflows
+
+        wf_yaml = """
+name: tests
+on: [push]
+jobs:
+  phpunit:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        db-types: ['mariadb:10.11', 'mysql:8.4']
+        redis-ver: ['7-alpine']
+    services:
+      db:
+        image: ${{ matrix.db-types }}
+      cache:
+        image: redis:${{ matrix.redis-ver }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo ok
+"""
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            out = Path(tmp) / "out"
+            (repo / ".github" / "workflows").mkdir(parents=True)
+            (repo / ".github" / "workflows" / "tests.yml").write_text(wf_yaml)
+            rep = normalize_repo_workflows(repo, out)
+            svcs = set(rep["discovered_service_images"])
+            self.assertEqual(svcs, {"mariadb:10.11", "mysql:8.4", "redis:7-alpine"})
+
 
 if __name__ == "__main__":
     import unittest
