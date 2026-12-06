@@ -979,6 +979,12 @@ def fast_ci_dispatch_bonus(row: dict) -> float:
     return 0.0
 
 
+BOILERPLATE_EXAMPLE_PATH_RE = re.compile(
+    r"(?:^|/)(?:examples?|stories|story|storybook|demos?|samples?|tutorials?|playground|docs?|site|website)/",
+    re.I,
+)
+
+
 def hard_topology_dispatch_bonus(row: dict) -> float:
     """Scheduling bonus prioritizing multi-container services, multi-workflow/multi-job, cascading streaks, and low signal locality."""
     bonus = 0.0
@@ -1256,6 +1262,11 @@ def collect(*, publish=True):
                 if len(nt_files) < min_non_test_files and not single_file_core_ok:
                     excluded_few_files += 1
                     continue
+                if min_non_test_lines >= 60 and (nt_lines or 0) < 400 and len(nt_files) >= 2:
+                    bp_cnt = sum(1 for p in nt_files if BOILERPLATE_EXAMPLE_PATH_RE.search(p))
+                    if bp_cnt * 100 >= len(nt_files) * 45:
+                        excluded_few_files += 1
+                        continue
             eff_min_nt_lines = min_non_test_lines if min_non_test_lines >= 60 else (min(min_non_test_lines, 4) if is_seed_repo else min_non_test_lines)
             if eff_min_nt_lines > 0 and changed_map and nt_lines is not None:
                 if nt_lines < eff_min_nt_lines:

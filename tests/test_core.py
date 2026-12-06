@@ -163,11 +163,17 @@ class Tier1GatesAndPathsTest(unittest.TestCase):
                 lambda p: {},
             ),
         )
-        # > 1500 line changes rejected
+        # > 4000 line changes rejected (while 1500-4000L #08-caliber refactors are accepted)
+        self.assertIsNone(
+            commit_range.compare_reason(
+                {"status": "ahead", "files": [{"changes": 2200}], "total_commits": 1, "commits": [{"sha": "a", "parents": [{}]}]},
+                lambda p: {},
+            ),
+        )
         self.assertIn(
             "total line changes outside",
             commit_range.compare_reason(
-                {"status": "ahead", "files": [{"changes": 1501}], "total_commits": 1, "commits": [{"sha": "a", "parents": [{}]}]},
+                {"status": "ahead", "files": [{"changes": 4001}], "total_commits": 1, "commits": [{"sha": "a", "parents": [{}]}]},
                 lambda p: {},
             ),
         )
