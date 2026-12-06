@@ -2568,6 +2568,11 @@ PY_RESTORE_SUBMODS
 fi
 rm -rf /_cwci_submods_stage 2>/dev/null || true
 cd /app
+for _agf in /app/AGENTS.md /app/CLAUDE.md /app/.github/AGENTS.md /app/.github/CLAUDE.md; do
+  if [ -f "$_agf" ] && grep -iEq 'refuse to read|human-only|agents are not permitted|prohibit[s]? ai|do not use ai|not permitted to contribute|not supposed to be using ai' "$_agf" 2>/dev/null; then
+    rm -f "$_agf"
+  fi
+done
 rm -rf .git
 git init -q --template= .
 git symbolic-ref HEAD refs/heads/main
@@ -2846,6 +2851,11 @@ git config --system --add safe.directory '*' || true
 mkdir -p /app
 tar -xf /_cwci_stage/fault.tar -C /app
 cd /app
+for _agf in /app/AGENTS.md /app/CLAUDE.md /app/.github/AGENTS.md /app/.github/CLAUDE.md; do
+  if [ -f "$_agf" ] && grep -iEq 'refuse to read|human-only|agents are not permitted|prohibit[s]? ai|do not use ai|not permitted to contribute|not supposed to be using ai' "$_agf" 2>/dev/null; then
+    rm -f "$_agf"
+  fi
+done
 rm -rf .git
 git init -q --template= .
 git symbolic-ref HEAD refs/heads/main

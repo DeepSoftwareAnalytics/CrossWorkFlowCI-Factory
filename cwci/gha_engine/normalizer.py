@@ -486,6 +486,8 @@ def _normalize_steps(
                     if not online_record_mode and skip_continuation:
                         lines.append(f"# [cwci offline R4] skipped continuation: {s}")
                         skip_continuation = s.endswith("\\")
+                        if not skip_continuation and re.search(r"(?:&&|;)\s*break\b", s):
+                            lines.append("break")
                         changed = True
                         continue
                     if re.match(
@@ -512,7 +514,10 @@ def _normalize_steps(
                         r"|(?:sudo\s+)?(?:\./)?\.github/workflows/[A-Za-z0-9_.-]*deps-apt[A-Za-z0-9_.-]*\.sh\b)",
                         s,
                     ):
-                        lines.append(f"echo '[cwci offline R4] pre-baked toolchain/pkg skipped: {s.replace(chr(39), '')}'")
+                        repl = f"echo '[cwci offline R4] pre-baked toolchain/pkg skipped: {s.replace(chr(39), '')}'"
+                        if not s.endswith("\\") and re.search(r"(?:&&|;)\s*break\b", s):
+                            repl += " && break"
+                        lines.append(repl)
                         skip_continuation = s.endswith("\\")
                         changed = True
                     else:
@@ -539,14 +544,14 @@ def _normalize_steps(
                                     ln = re.sub(r"\bpnpm\s+(install|i)\b", r"pnpm \1 --offline", ln, count=1)
                                     ln = re.sub(
                                         r"--frozen-lockfile\b",
-                                        f"--frozen-lockfile --config.minimum-release-age=0{store_flag}",
+                                        f"--frozen-lockfile --config.minimum-release-age=0 --config.trust-policy=off{store_flag}",
                                         ln,
                                         count=1,
                                     )
                                 else:
                                     ln = re.sub(
                                         r"\bpnpm\s+(install|i)\b",
-                                        rf"pnpm \1 --offline --frozen-lockfile --config.minimum-release-age=0{store_flag}",
+                                        rf"pnpm \1 --offline --frozen-lockfile --config.minimum-release-age=0 --config.trust-policy=off{store_flag}",
                                         ln,
                                         count=1,
                                     )
@@ -894,7 +899,7 @@ def normalize_repo_workflows(
         _put_env("RUSTUP_HOME", img_env.get("RUSTUP_HOME") or "/root/.rustup")
         _put_env("GOPROXY", img_env.get("GOPROXY") or "file:///go/pkg/mod/cache/download")
         _put_env("GOSUMDB", "off")
-        _put_env("NPM_CONFIG_OFFLINE", "true")
+        _put_env("npm_config_offline", "true")
         _put_env("npm_config_prefer_offline", "true")
         _put_env("NPM_CONFIG_CACHE", img_env.get("NPM_CONFIG_CACHE") or "/root/.npm")
         _put_env("npm_config_store_dir", img_env.get("npm_config_store_dir") or "/opt/npm-cache/pnpm-store")
@@ -902,6 +907,9 @@ def normalize_repo_workflows(
         _put_env("XDG_CACHE_HOME", img_env.get("XDG_CACHE_HOME") or "/root/.cache")
         _put_env("npm_config_minimum_release_age", "0")
         _put_env("PNPM_CONFIG_MINIMUM_RELEASE_AGE", "0")
+        _put_env("npm_config_trust_policy", "off")
+        _put_env("PNPM_TRUST_POLICY", "off")
+        _put_env("npm_config_verify_deps_before_run", "false")
         _put_env("npm_config_manage_package_manager_versions", "false")
         _put_env("PNPM_MANAGE_PACKAGE_MANAGER_VERSIONS", "false")
         _put_env("npm_config_engine_strict", "false")
@@ -909,8 +917,9 @@ def normalize_repo_workflows(
         _put_env("NPM_CONFIG_AUDIT", "false")
         _put_env("NPM_CONFIG_FUND", "false")
         _put_env("NPM_CONFIG_UPDATE_NOTIFIER", "false")
-        _put_env("NPM_CONFIG_FETCH_RETRIES", "0")
-        _put_env("NPM_CONFIG_FETCH_TIMEOUT", "3000")
+        _put_env("npm_config_fetch_retries", "0")
+        _put_env("PNPM_FETCH_RETRIES", "0")
+        _put_env("npm_config_fetch_timeout", "3000")
         _put_env("YARN_ENABLE_GLOBAL_CACHE", "true")
         _put_env("YARN_ENABLE_NETWORK", "false")
         _put_env("YARN_CACHE_FOLDER", img_env.get("YARN_CACHE_FOLDER") or "/opt/npm-cache/yarn")

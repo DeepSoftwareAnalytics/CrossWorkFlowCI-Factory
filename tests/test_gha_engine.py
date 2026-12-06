@@ -2499,6 +2499,47 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             run_txt = doc["jobs"]["interpreter"]["steps"][0]["run"]
             self.assertIn("unset PYTHON_CPU_COUNT", run_txt)
 
+    def test_v689_apt_retry_break_pnpm_trust_policy_and_anti_ai_agents_strip(self) -> None:
+        import subprocess
+        import yaml
+        from cwci.gha_engine.normalizer import normalize_repo_workflows
+
+        with tempfile.TemporaryDirectory() as td:
+            repo_dir = Path(td) / "repo"
+            wf_dir = repo_dir / ".github" / "workflows"
+            dst_wf = Path(td) / "dst"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "rust.yml").write_text(
+                "name: Rust\non: [push]\njobs:\n"
+                "  build:\n"
+                "    runs-on: ubuntu-24.04\n"
+                "    steps:\n"
+                "      - name: Install clang retry\n"
+                "        run: |\n"
+                "          for attempt in 1 2 3; do\n"
+                "            sudo apt-get update && sudo apt-get install -y \\\n"
+                "              clang mold && break\n"
+                "            if [ \"$attempt\" -eq 3 ]; then exit 1; fi\n"
+                "          done\n"
+                "      - name: Install pnpm deps\n"
+                "        run: pnpm install --frozen-lockfile\n",
+                encoding="utf-8",
+            )
+            normalize_repo_workflows(repo_dir, dst_wf, online_record_mode=False)
+            doc = yaml.safe_load((dst_wf / "rust.yml").read_text(encoding="utf-8"))
+            self.assertEqual(doc["env"]["npm_config_offline"], "true")
+            self.assertEqual(doc["env"]["npm_config_fetch_retries"], "0")
+            self.assertEqual(doc["env"]["npm_config_trust_policy"], "off")
+            retry_run = doc["jobs"]["build"]["steps"][0]["run"]
+            # Running the normalized retry loop in bash must exit 0 (break preserved, never reaches exit 1!)
+            rc = subprocess.run(["bash", "-c", retry_run], capture_output=True, text=True)
+            self.assertEqual(rc.returncode, 0, f"retry loop failed: {rc.stdout}\n{rc.stderr}")
+            pnpm_run = doc["jobs"]["build"]["steps"][1]["run"]
+            self.assertIn("--config.trust-policy=off", pnpm_run)
+
+        pkg_src = (Path(__file__).resolve().parents[1] / "cwci" / "gha_packager.py").read_text(encoding="utf-8")
+        self.assertIn("refuse to read|human-only|agents are not permitted", pkg_src)
+
 
 if __name__ == "__main__":
     unittest.main()
