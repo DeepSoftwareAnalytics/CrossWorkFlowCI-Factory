@@ -1919,17 +1919,33 @@ def run_review_queue(follow):
         while True:
             for key, future in list(running.items()):
                 if future.done():
-                    future.result()
+                    try:
+                        future.result()
+                    except Exception:
+                        logging.exception("Source stage failed for %s", key[0])
                     del running[key]
             if campaign_target_reached(STORE):
                 if not running and (packet_job is None or packet_job.done()):
                     if packet_job is not None:
-                        packet_job.result()
+                        try:
+                            packet_job.result()
+                        except Exception:
+                            logging.exception("Packet collection failed")
                     return
                 time.sleep(1)
                 continue
             queue = read(STORE / "queue.json")
-            for row in queue["build_ready"]:
+            def _is_stier_row(r):
+                ntl = int(r.get("non_test_lines_count") or 0)
+                ntf = int(r.get("non_test_files_count") or 0)
+                mj = bool(r.get("multi_failed_jobs")) or len(r.get("workflows") or ()) >= 2
+                return (ntl >= 350 and ntf >= 4) or (mj and ntl >= 200 and ntf >= 3)
+
+            ordered_ready = sorted(
+                queue["build_ready"],
+                key=lambda r: (0 if _is_stier_row(r) else 1, -int(r.get("non_test_lines_count") or 0)),
+            )
+            for row in ordered_ready:
                 key = (pair_key(row), tuple(sorted(row["workflows"])))
                 if key in staged:
                     scopes.observe(row)
@@ -1946,9 +1962,36 @@ def run_review_queue(follow):
                     if state.get("retry_after", 0) > time.time():
                         continue
                 running[key] = sources.submit(stage, row)
+
+            # Pre-stage git sources for S-tier (`>=350L` / `multi_failed_jobs`) candidates in
+            # `pending_causal_review` so `semantic` gets full local git source context (breaking the
+            # `no_src -> insufficient / awaiting_source` deadlock on 500-2000L PRs!).
+            stier_pending = sorted(
+                [r for r in queue.get("pending_causal_review", ()) if _is_stier_row(r)],
+                key=lambda r: (not bool(r.get("multi_failed_jobs")), -int(r.get("non_test_lines_count") or 0)),
+            )
+            for row in stier_pending:
+                if len(running) >= source_workers:
+                    break
+                key = (pair_key(row), tuple(sorted(row["workflows"])))
+                if key in staged or key in running:
+                    continue
+                receipt = directory(row, "builds") / "source-status.json"
+                state = read(receipt) if receipt.exists() else {}
+                if state.get("pair") == key[0] and state.get("workflows") == list(key[1]):
+                    if state.get("state") == "sources_ready":
+                        staged.add(key)
+                        continue
+                    if state.get("retry_after", 0) > time.time():
+                        continue
+                running[key] = sources.submit(stage, row)
+
             if packet_job is None or packet_job.done():
                 if packet_job is not None:
-                    packet_job.result()
+                    try:
+                        packet_job.result()
+                    except Exception:
+                        logging.exception("Packet collection failed")
                 if packet_version != queue["updated"]:
                     packet_version = queue["updated"]
                     packet_job = packets.submit(collect_packets, queue)
@@ -2584,7 +2627,7 @@ def run_semantic_queue(follow,workers):
                         future.result()
                     except Exception as exc:
                         save(folder/"semantic.json",dict(state="review_error",signature=fp,attempt=attempt,
-                             reason=str(exc)[:550],retry_after=time.time()+min(1800,120*2**min(attempt,4))))
+                             reason=str(exc)[:550],retry_after=time.time()+min(300,30*2**min(attempt,3))))
                     del active[key]
             queue = STORE/"queue.json"
             if not queue.exists():
@@ -2613,19 +2656,28 @@ def run_semantic_queue(follow,workers):
                 fp=hashlib.sha256(f"{SEMANTIC_VERSION}:{source['signature']}:{stamp}".encode()).hexdigest()
                 report=folder/"semantic.json"
                 old=read(report) if report.exists() else {}
+                ntl = int(row.get("non_test_lines_count") or 0)
+                ntf = int(row.get("non_test_files_count") or 0)
+                mj = bool(row.get("multi_failed_jobs")) or len(row.get("workflows") or ()) >= 2
+                is_stier = (ntl >= 350 and ntf >= 4) or (mj and ntl >= 200 and ntf >= 3)
                 rubric_stale = (
                     bool(old.get("rubric_version"))
                     and old.get("rubric_version") != RUBRIC_VERSION
                     and old.get("state") in ("outside_scope", "simple")
                 )
+                # Retry S-tier `review_error` after 45s instead of 30m, and retry `insufficient` once local git sources arrive (`stamp > 0`).
+                stier_err_ready = is_stier and old.get("state") == "review_error" and (time.time() - float(old.get("updated") or 0)) >= 45
                 if (
                     old.get("signature") == fp
                     and not rubric_stale
+                    and not stier_err_ready
                     and (old.get("state") not in ("review_error", "awaiting_source") or old.get("retry_after", 0) > time.time())
                 ):
                     continue
                 comp_status = _static_compilability_status(row, compilability_cache)
-                if row["repository"].casefold() in demoted_repos or comp_status == "uncompilable":
+                if is_stier and comp_status != "uncompilable":
+                    bucket = 0
+                elif row["repository"].casefold() in demoted_repos or comp_status == "uncompilable":
                     bucket = 2
                 elif comp_status == "compilable":
                     bucket = 0
@@ -2633,6 +2685,16 @@ def run_semantic_queue(follow,workers):
                     preferred = row.get("semantic_priority") or source["state"] == "static_chain_found"
                     bucket = 0 if preferred else 1
                 eligible[bucket].append((row,key,folder,fp,old.get("attempt",0)+1))
+            for b in eligible:
+                b.sort(
+                    key=lambda it: (
+                        0 if ((int(it[0].get("non_test_lines_count") or 0) >= 350 and int(it[0].get("non_test_files_count") or 0) >= 4)
+                              or ((bool(it[0].get("multi_failed_jobs")) or len(it[0].get("workflows") or ()) >= 2)
+                                  and int(it[0].get("non_test_lines_count") or 0) >= 200)) else 1,
+                        not bool(it[0].get("multi_failed_jobs")),
+                        -int(it[0].get("non_test_lines_count") or 0),
+                    )
+                )
             while len(active)<workers and any(eligible):
                 # Reserve every sixth dispatch for single-file/test-only candidates; deprioritize known-uncompilable repos.
                 if eligible[0] or eligible[1]:
