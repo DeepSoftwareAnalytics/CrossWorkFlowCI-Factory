@@ -1,0 +1,259 @@
+diff --git a/crates/component-shell/component-inventory.json b/crates/component-shell/component-inventory.json
+index 4f9a065..6390a47 100644
+--- a/crates/component-shell/component-inventory.json
++++ b/crates/component-shell/component-inventory.json
+@@ -1089,6 +1089,18 @@
+       "classification": "infrastructure",
+       "explanation": "Non-renderable theme infrastructure is consumed by registered controls."
+     },
++    {
++      "source": "ui",
++      "name": "toolbar",
++      "classification": "component",
++      "registration": {
++        "status": "registered",
++        "descriptor": "Toolbar",
++        "exports": [
++          "Toolbar"
++        ]
++      }
++    },
+     {
+       "source": "ui",
+       "name": "tooltip",
+@@ -2382,6 +2394,18 @@
+         ]
+       }
+     },
++    {
++      "source": "story",
++      "name": "toolbar",
++      "classification": "component",
++      "registration": {
++        "status": "registered",
++        "descriptor": "Toolbar",
++        "exports": [
++          "Toolbar"
++        ]
++      }
++    },
+     {
+       "source": "story",
+       "name": "tooltip",
+diff --git a/crates/component-shell/src/shell/display/mod.rs b/crates/component-shell/src/shell/display/mod.rs
+index 42eba27..d75420b 100644
+--- a/crates/component-shell/src/shell/display/mod.rs
++++ b/crates/component-shell/src/shell/display/mod.rs
+@@ -9,6 +9,7 @@ pub(super) fn register(registry: &mut ComponentRegistry) -> Result<(), RegistryE
+     group_box::register(registry)?;
+     rating::register(registry)?;
+     status_bar::register(registry)?;
++    toolbar::register(registry)?;
+     Ok(())
+ }
+ 
+@@ -19,6 +20,7 @@ mod common;
+ mod group_box;
+ mod rating;
+ mod status_bar;
++mod toolbar;
+ 
+ #[cfg(test)]
+ mod tests {
+@@ -47,7 +49,8 @@ mod tests {
+                 "Clipboard",
+                 "GroupBox",
+                 "Rating",
+-                "StatusBar"
++                "StatusBar",
++                "Toolbar"
+             ]
+         );
+         assert!(
+diff --git a/crates/component-shell/src/shell/display/toolbar.rs b/crates/component-shell/src/shell/display/toolbar.rs
+new file mode 100644
+index 0000000..46e77aa
+--- /dev/null
++++ b/crates/component-shell/src/shell/display/toolbar.rs
+@@ -0,0 +1,89 @@
++use super::common::non_empty_id;
++use gpui_component::toolbar::Toolbar;
++use gpui_shell::{
++    ArgumentDescriptor, ArgumentSchema, ComponentArgument, ComponentDescriptor,
++    ComponentMaterializer, ComponentPayload, ComponentRegistry, ConstructorDescriptor,
++    MaterializeRequest, MethodDescriptor, RegistryError, anyhow,
++    gpui::{self, IntoElement as _, ParentElement as _, Refineable as _, Styled as _},
++};
++use std::sync::Arc;
++#[derive(Clone)]
++struct ToolbarPayload {
++    id: String,
++}
++#[derive(Clone)]
++enum ToolbarOp {
++    Left(ComponentArgument),
++    Right(ComponentArgument),
++}
++struct ToolbarMaterializer;
++impl ToolbarMaterializer {
++    fn component(payload: &ComponentPayload) -> anyhow::Result<Toolbar> {
++        let payload = payload
++            .downcast_ref::<ToolbarPayload>()
++            .ok_or_else(|| anyhow::anyhow!("Toolbar received an incompatible payload"))?;
++        Ok(Toolbar::new(payload.id.clone()))
++    }
++}
++impl ComponentMaterializer for ToolbarMaterializer {
++    fn materialize(&self, mut request: MaterializeRequest<'_>) -> anyhow::Result<gpui::AnyElement> {
++        let mut component = Self::component(request.payload())?;
++        let operations = request
++            .methods()
++            .filter_map(|method| method.payload().downcast_ref::<ToolbarOp>().cloned())
++            .collect::<Vec<_>>();
++        for operation in operations {
++            component = match operation {
++                ToolbarOp::Left(argument) => component.left(request.resolve_element(&argument)?),
++                ToolbarOp::Right(argument) => component.right(request.resolve_element(&argument)?),
++            };
++        }
++        component.style().refine(&request.take_style());
++        component.extend(request.take_children()?);
++        Ok(component.into_any_element())
++    }
++}
++pub(super) fn register(registry: &mut ComponentRegistry) -> Result<(), RegistryError> {
++    registry.register(ComponentDescriptor::new("Toolbar", Arc::new(ToolbarMaterializer))
++.with_constructors(vec![ConstructorDescriptor::new("Toolbar",vec![ArgumentDescriptor::new("id", ArgumentSchema::String)],|arguments| match arguments {
++    [ComponentArgument::String(id)] => Ok(ComponentPayload::new(ToolbarPayload { id: non_empty_id("Toolbar", id)? })),
++    _ => Err("Toolbar(id) expects a string".into()),
++})])
++.with_methods(vec![
++    MethodDescriptor::new("left_content", vec![ArgumentDescriptor::new("element", ArgumentSchema::Element)], |arguments| match arguments {
++        [argument @ ComponentArgument::Element(_)] => Ok(ComponentPayload::new(ToolbarOp::Left(argument.clone()))),
++        _ => Err("Toolbar.left_content(element) expects an element".into()),
++    }).with_documentation("Appends content to the leading region."),
++    MethodDescriptor::new("right_content", vec![ArgumentDescriptor::new("element", ArgumentSchema::Element)], |arguments| match arguments {
++        [argument @ ComponentArgument::Element(_)] => Ok(ComponentPayload::new(ToolbarOp::Right(argument.clone()))),
++        _ => Err("Toolbar.right_content(element) expects an element".into()),
++    }).with_documentation("Appends content to the trailing region."),
++])
++.with_documentation("A themed toolbar that hosts a row of actions; ordinary children fill the center and named left/right slots pin content to each edge."))?;
++    Ok(())
++}
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn builds_real_toolbar() {
++        drop(
++            ToolbarMaterializer::component(&ComponentPayload::new(ToolbarPayload {
++                id: "toolbar".into(),
++            }))
++            .unwrap()
++            .into_any_element(),
++        );
++    }
++
++    #[test]
++    fn rejects_an_incompatible_payload() {
++        assert_eq!(
++            ToolbarMaterializer::component(&ComponentPayload::new(()))
++                .err()
++                .unwrap()
++                .to_string(),
++            "Toolbar received an incompatible payload"
++        );
++    }
++}
+diff --git a/examples/js_story/catalog.js b/examples/js_story/catalog.js
+index f6e0fa1..9e47af0 100644
+--- a/examples/js_story/catalog.js
++++ b/examples/js_story/catalog.js
+@@ -98,6 +98,7 @@ const RUST_STORY_ORDER = [
+   "TagStory",
+   "TextareaStory",
+   "ToggleStory",
++  "ToolbarStory",
+   "TooltipStory",
+   "TreeStory",
+   "VirtualListStory",
+diff --git a/examples/js_story/stories/coverage.js b/examples/js_story/stories/coverage.js
+index be6227b..a42da34 100644
+--- a/examples/js_story/stories/coverage.js
++++ b/examples/js_story/stories/coverage.js
+@@ -70,6 +70,7 @@ export const coveredBy = [
+   { route: "tag", registrations: ["Tag"] },
+   { route: "textarea", registrations: ["Textarea"] },
+   { route: "toggle", registrations: ["Toggle"] },
++  { route: "toolbar", registrations: ["Toolbar"] },
+   { route: "tooltip", registrations: ["Tooltip"] },
+   { route: "tree", registrations: ["Tree"] },
+   { route: "virtual-list", registrations: [] },
+diff --git a/examples/js_story/stories/foundations.js b/examples/js_story/stories/foundations.js
+index 21c46c4..fcde571 100644
+--- a/examples/js_story/stories/foundations.js
++++ b/examples/js_story/stories/foundations.js
+@@ -70,4 +70,14 @@ export const stories = [
+     availability: "pending",
+     api: "StatusBar",
+   }),
++  pendingStory({
++    id: "toolbar",
++    title: "Toolbar",
++    group: "Foundations",
++    rustStory: "ToolbarStory",
++    description: "Top toolbar with leading and trailing action regions.",
++    states: ["normal", "disabled"],
++    availability: "pending",
++    api: "Toolbar",
++  }),
+ ];
+diff --git a/examples/js_story/stories/registered.js b/examples/js_story/stories/registered.js
+index aad2c64..86af9b5 100644
+--- a/examples/js_story/stories/registered.js
++++ b/examples/js_story/stories/registered.js
+@@ -141,6 +141,7 @@ import {
+   StepperItem,
+   SuccessAlert,
+   Toggle,
++  Toolbar,
+   Tooltip,
+   Tree,
+   WarningAlert,
+@@ -1815,6 +1816,24 @@ export function registeredExamples(surface, cx) {
+           ),
+         },
+       ];
++    case "Toolbar":
++      return [
++        {
++          label: "Document toolbar",
++          description: "Leading actions pin to the start, trailing actions to the end, and the title sits between them.",
++          element: asElement(
++            new Toolbar("story-toolbar")
++              .w_full()
++              .left_content(asElement(new Button("toolbar-new").ghost().size("xsmall").label("New")))
++              .left_content(asElement(new VerticalSeparator().h(14)))
++              .left_content(asElement(new Button("toolbar-open").ghost().size("xsmall").label("Open")))
++              .child(asElement(new Text("Quarterly report")))
++              .right_content(asElement(new Button("toolbar-share").ghost().size("xsmall").label("Share")))
++              .right_content(asElement(new VerticalSeparator().h(14)))
++              .right_content(asElement(new Button("toolbar-settings").ghost().size("xsmall").label("Settings"))),
++          ),
++        },
++      ];
+ 
+     // ------------------------------------------------------------ structure
+     case "Breadcrumb":
+diff --git a/examples/js_story/stories/status.js b/examples/js_story/stories/status.js
+index b87e933..0886ad4 100644
+--- a/examples/js_story/stories/status.js
++++ b/examples/js_story/stories/status.js
+@@ -72,6 +72,7 @@ export const REGISTERED_SURFACES = [
+   "Textarea",
+   "Stepper",
+   "Toggle",
++  "Toolbar",
+   "Tooltip",
+   "Tree",
+ ];
