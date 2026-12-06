@@ -718,8 +718,41 @@ class SourceScopeTest(unittest.TestCase):
                 "workflows": [{"workflow": ".github/workflows/ci.yml", "right_attempt": 1}],
             }))
             res = queue.collect(publish=True)
-            self.assertEqual(len(res["build_ready"]), 1)
-            self.assertEqual(res["build_ready"][0]["repository"], "org/monster")
+            # v7.11: Unreviewed candidates MUST wait in pending_causal_review for LLM semantic review (zero bypass!)
+            self.assertEqual(len(res["build_ready"]), 0)
+            self.assertEqual(len(res["pending_causal_review"]), 1)
+            fail_ev = pdir / "fail.log"
+            rep_ev = pdir / "repair.diff"
+            fail_ev.write_text("err")
+            rep_ev.write_text("diff")
+            ev_obj = {"failure": str(fail_ev), "repair": str(rep_ev)}
+            # Even when an older rubric marked a big PR `simple`, it MUST stay in excluded_simple
+            (root / "harbor-intake" / "difficulty-reviews.json").write_text(json.dumps({
+                "org/monster@" + ("1" * 40) + ".." + ("2" * 40): {
+                    "decision": "simple",
+                    "rubric_version": "old_rubric",
+                    "reason": "pure formatting + 1 test assertion",
+                    "sufficient_change": "update 1 assertion",
+                    "evidence": ev_obj,
+                }
+            }))
+            res2 = queue.collect(publish=False)
+            self.assertEqual(len(res2["build_ready"]), 0)
+            self.assertEqual(len(res2["excluded_simple"]), 1)
+            # Only after LLM explicitly approves decision == "hard" with dependency_chain does it enter build_ready
+            (root / "harbor-intake" / "difficulty-reviews.json").write_text(json.dumps({
+                "org/monster@" + ("1" * 40) + ".." + ("2" * 40): {
+                    "decision": "hard",
+                    "rubric_version": queue.RUBRIC_VERSION,
+                    "reason": "genuine multi-module cascade",
+                    "dependency_chain": ["planner", "executor", "storage"],
+                    "regression_constraint": "planner and storage transaction invariants must hold together",
+                    "evidence": ev_obj,
+                }
+            }))
+            res3 = queue.collect(publish=True)
+            self.assertEqual(len(res3["build_ready"]), 1)
+            self.assertEqual(res3["build_ready"][0]["repository"], "org/monster")
 
     def test_v703_gha_dockerfile_fallback_for_unreleased_rust_tag(self):
         import io

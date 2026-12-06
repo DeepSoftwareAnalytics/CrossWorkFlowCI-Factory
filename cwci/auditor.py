@@ -1664,15 +1664,14 @@ def collect(*, publish=True):
             or (int(row.get("non_test_lines_count") or 0) >= 350 and int(row.get("non_test_files_count") or 0) >= 4)
             or (row.get("multi_failed_jobs") and int(row.get("non_test_lines_count") or 0) >= 200)
         )
-        # Re-open stale-rubric `simple` verdicts ONLY for multi-commit cascade (`streak>=3`/`seesaw`) & S-tier
-        # (`>=350L` / `multi_failed_jobs`) candidates that were previously misclassified from Layer-1 logs alone.
-        if (
-            queue == "excluded_simple"
-            and is_cascade_or_stier
-            and isinstance(rev, dict)
-            and rev.get("rubric_version") != RUBRIC_VERSION
-        ):
-            queue = "pending_causal_review"
+        # v7.11 Ironclad 100%-LLM Triple-Zero Gate:
+        # NEVER resurrect `excluded_simple` verdicts and NEVER bypass LLM `semantic` review via
+        # structural file/line heuristics (which let formatting-heavy PRs & 1-test-assertion bugs
+        # like #17/#18 slip into build_ready). Every non-accepted build_ready task MUST earn an
+        # explicit `decision == "hard"` from the 48-worker LLM semantic auditor AND pass the size floor.
+        nt_lines = int(row.get("non_test_lines_count") or 0)
+        nt_files = int(row.get("non_test_files_count") or 0)
+        streak = int(row.get("fail_streak", 1) or 1)
         if queue == "build_ready" and row.get("single_file_core") and int(row.get("non_test_files_count", 2) or 0) == 1:
             chain_len = len(set((rev or {}).get("dependency_chain") or ()))
             if chain_len < 3:
@@ -1694,37 +1693,6 @@ def collect(*, publish=True):
                     rec_min = int(sem_doc.get("minimum") or 0)
                     if rec_min > 0 and rec_min <= min_eff_lines:
                         queue = "excluded_outside_scope"
-        # Triple-Zero (0/0/0) Strict Structural Fast-Track (v7.10):
-        # NEVER override an explicit LLM `excluded_simple` verdict. Only promote unreviewed
-        # `pending_causal_review` candidates with verified multi-factor >= #16 / 0-0-0 topology
-        # (genuine workflow service-sidecar, multi-job cascade, or >=4-commit human streak).
-        nt_lines = int(row.get("non_test_lines_count") or 0)
-        nt_files = int(row.get("non_test_files_count") or 0)
-        t_lines = int(row.get("test_lines_count") or 0)
-        streak = int(row.get("fail_streak", 1) or 1)
-        if queue == "pending_causal_review":
-            structural_hard = bool(
-                (
-                    row.get("has_service_sidecar")
-                    and nt_files >= 5
-                    and nt_lines >= 200
-                    and (t_lines >= 20 or row.get("multi_failed_jobs") or streak >= 2)
-                )
-                or (
-                    row.get("multi_failed_jobs")
-                    and nt_files >= 6
-                    and nt_lines >= 280
-                    and (t_lines >= 25 or streak >= 3)
-                )
-                or (
-                    streak >= 4
-                    and nt_files >= 6
-                    and nt_lines >= 250
-                    and (row.get("multi_failed_jobs") or row.get("is_deep_kernel") or row.get("has_service_sidecar"))
-                )
-            )
-            if structural_hard:
-                queue = "build_ready"
         # Hard floor on non-accepted build_ready tasks: block small <150L / <4F tasks even if LLM said hard.
         if queue == "build_ready" and pair_key(row) not in accepted_keys and (nt_lines > 0 or nt_files > 0):
             meets_ultra_floor = bool(
