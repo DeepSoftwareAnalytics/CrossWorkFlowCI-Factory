@@ -1752,7 +1752,7 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         self.assertGreaterEqual(pol["minimum_non_test_files"], 4)
         self.assertGreaterEqual(pol["minimum_non_test_lines"], 60)
         self.assertGreaterEqual(pol["minimum_developer_effective_lines"], 60)
-        self.assertGreaterEqual(pol["maximum_ci_job_duration_sec"], 1800)
+        self.assertLessEqual(pol["maximum_ci_job_duration_sec"], 1200)
 
         monster_crystal = {
             "repository": "graphile/crystal",
@@ -1976,6 +1976,24 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             self.assertNotIn("SCCACHE_GHA_ENABLED", st_run.get("env") or {})
             self.assertIn("./mvnw -o clean verify", st_run["run"])
             self.assertIn("./gradlew --offline check", st_run["run"])
+
+    def test_v659_single_task_15min_build_budget_and_no_double_warm(self) -> None:
+        from cwci import gha_packager
+        import inspect
+
+        self.assertLessEqual(gha_packager.MAX_SINGLE_BUILD_SEC, 900)
+        self.assertLessEqual(gha_packager.MAX_GHA_REPAIR_ROUNDS, 2)
+        warm_sh = gha_packager._build_warm_script({
+            "tools": {"node": "22", "java": "21", "rust": "1.85"},
+            "has_pnpm": True,
+            "has_yarn": False,
+            "has_bun": False,
+        })
+        self.assertIn('${CWCI_IN_RECORD_ONCE:-0}" != "1"', warm_sh)
+        self.assertIn("timeout 180 cargo fetch", warm_sh)
+        rec_src = inspect.getsource(gha_packager.record_once_freeze_image)
+        self.assertNotIn("testClasses", rec_src)
+        self.assertIn("single_build_exceeded_15m_budget", rec_src)
 
 
 if __name__ == "__main__":

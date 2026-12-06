@@ -179,6 +179,7 @@ GHA_REPAIRABLE_STATUSES = {
     "developer_unexpected_reward",
     "historical_diagnostic_mismatch",
 }
+MAX_SINGLE_BUILD_SEC = int(os.environ.get("CWCI_MAX_SINGLE_BUILD_SEC", "900") or 900)
 MAX_GHA_REPAIR_ROUNDS = int(os.environ.get("CWCI_MAX_GHA_REPAIR_ROUNDS", "2") or 2)
 MAX_GHA_SAME_SIG_RETRIES = 1
 
@@ -461,7 +462,7 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
         for gd in go_dirs:
             qgd = shlex.quote(gd)
             lines.append(
-                f"if [ -f {qgd}/go.mod ]; then (cd {qgd} && timeout 300 go mod download all || timeout 300 go mod download || true); fi"
+                f"if [ -f {qgd}/go.mod ]; then (cd {qgd} && timeout 150 go mod download all || timeout 150 go mod download || true); fi"
             )
     if "rust" in tools:
         lines.append("echo '[cwci-gha-warm] Warming Cargo crates...'")
@@ -469,7 +470,7 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
             "for _ctoml in $(find . -maxdepth 4 -name Cargo.toml -not -path '*/target/*' -not -path '*/node_modules/*' -not -path '*/.git/*' 2>/dev/null | sort); do "
             "_cdir=$(dirname \"$_ctoml\"); "
             "if [ \"$_cdir\" = \".\" ] || [ -f \"$_cdir/Cargo.lock\" ] || grep -q '^\\[workspace\\]' \"$_ctoml\" 2>/dev/null; then "
-            "(cd \"$_cdir\" && (timeout 420 cargo fetch --locked || timeout 420 cargo fetch || true)); "
+            "(cd \"$_cdir\" && (timeout 180 cargo fetch --locked || timeout 180 cargo fetch || true)); "
             "fi; done"
         )
     if "python" in tools:
@@ -482,39 +483,39 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
         )
         lines.append('export PATH="/opt/venv/bin:$PATH" VIRTUAL_ENV=/opt/venv')
         lines.append("if command -v uv >/dev/null 2>&1 && [ -f uv.lock ]; then "
-                     "UV_PYTHON_DOWNLOADS=automatic timeout 360 uv sync --all-extras --all-groups --frozen || "
-                     "UV_PYTHON_DOWNLOADS=automatic timeout 360 uv sync --all-extras || true; fi")
+                     "UV_PYTHON_DOWNLOADS=automatic timeout 150 uv sync --all-extras --all-groups --frozen || "
+                     "UV_PYTHON_DOWNLOADS=automatic timeout 150 uv sync --all-extras || true; fi")
         lines.append("if [ -f pyproject.toml ]; then "
-                     "(command -v uv >/dev/null 2>&1 && timeout 360 uv pip install --python /opt/venv/bin/python -e '.[dev,test]' || "
-                     "command -v uv >/dev/null 2>&1 && timeout 360 uv pip install --python /opt/venv/bin/python -e . || "
-                     "timeout 360 pip install --cache-dir /opt/wheels -e '.[dev,test]' || "
-                     "timeout 360 pip install --cache-dir /opt/wheels -e . || true); fi")
+                     "(command -v uv >/dev/null 2>&1 && timeout 150 uv pip install --python /opt/venv/bin/python -e '.[dev,test]' || "
+                     "command -v uv >/dev/null 2>&1 && timeout 150 uv pip install --python /opt/venv/bin/python -e . || "
+                     "timeout 150 pip install --cache-dir /opt/wheels -e '.[dev,test]' || "
+                     "timeout 150 pip install --cache-dir /opt/wheels -e . || true); fi")
         lines.append("for req in requirements.txt requirements-dev.txt requirements-test.txt dev-requirements.txt test-requirements.txt; do "
-                     '[ -f "$req" ] && (timeout 240 pip install --cache-dir /opt/wheels -r "$req" || true); done')
+                     '[ -f "$req" ] && (timeout 120 pip install --cache-dir /opt/wheels -r "$req" || true); done')
         lines.append("pip install --cache-dir /opt/wheels pytest pytest-asyncio || true")
     if "node" in tools:
         lines.append("echo '[cwci-gha-warm] Warming Node/pnpm/yarn caches...'")
         if eco.get("has_pnpm"):
-            lines.append("if [ -f pnpm-lock.yaml ]; then "
+            lines.append("if [ \"${CWCI_IN_RECORD_ONCE:-0}\" != \"1\" ] && [ -f pnpm-lock.yaml ]; then "
                          "(command -v pnpm >/dev/null 2>&1 || corepack enable || npm install -g pnpm || true); "
-                         "(timeout 300 pnpm fetch --frozen-lockfile || timeout 300 pnpm fetch || true); "
-                         "(timeout 300 pnpm install --frozen-lockfile --ignore-scripts || timeout 300 pnpm install --ignore-scripts || true); fi")
+                         "(timeout 150 pnpm fetch --frozen-lockfile || timeout 150 pnpm fetch || true); "
+                         "(timeout 150 pnpm install --frozen-lockfile --ignore-scripts || timeout 150 pnpm install --ignore-scripts || true); fi")
         if eco.get("has_yarn"):
             lines.append("if [ -f yarn.lock ]; then "
                          "(corepack enable || true); "
-                         "(timeout 300 yarn install --immutable --mode=skip-build || timeout 300 yarn install --frozen-lockfile --ignore-scripts || timeout 300 yarn install --ignore-scripts || true); fi")
-        lines.append("if [ -f package-lock.json ]; then (timeout 300 npm ci --ignore-scripts || timeout 300 npm install --ignore-scripts || true); fi")
+                         "(timeout 150 yarn install --immutable --mode=skip-build || timeout 150 yarn install --frozen-lockfile --ignore-scripts || timeout 150 yarn install --ignore-scripts || true); fi")
+        lines.append("if [ \"${CWCI_IN_RECORD_ONCE:-0}\" != \"1\" ] && [ -f package-lock.json ]; then (timeout 150 npm ci --ignore-scripts || timeout 150 npm install --ignore-scripts || true); fi")
     if eco.get("has_bun"):
         lines.append("echo '[cwci-gha-warm] Installing Bun and warming bun cache...'")
         lines.append("if ! command -v bun >/dev/null 2>&1; then (npm install -g bun || true); fi")
-        lines.append("if command -v bun >/dev/null 2>&1 && ([ -f bun.lock ] || [ -f bun.lockb ]); then (timeout 240 bun install --frozen-lockfile || timeout 240 bun install || true); fi")
+        lines.append("if command -v bun >/dev/null 2>&1 && ([ -f bun.lock ] || [ -f bun.lockb ]); then (timeout 150 bun install --frozen-lockfile || timeout 150 bun install || true); fi")
     if "php" in tools:
         lines.append("if [ -f composer.json ] && command -v composer >/dev/null 2>&1; then "
-                     "(timeout 300 composer install --no-interaction --no-progress || true); fi")
+                     "(timeout 150 composer install --no-interaction --no-progress || true); fi")
     if "java" in tools:
         lines.append("export GRADLE_USER_HOME=/root/.gradle")
-        lines.append("if [ -f pom.xml ] && command -v mvn >/dev/null 2>&1; then (timeout 300 mvn -B -q dependency:go-offline || true); fi")
-        lines.append("if [ -x ./gradlew ]; then (timeout 300 ./gradlew --no-daemon dependencies || true); fi")
+        lines.append("if [ -f pom.xml ] && command -v mvn >/dev/null 2>&1; then (timeout 150 mvn -B -q dependency:go-offline || true); fi")
+        lines.append("if [ \"${CWCI_IN_RECORD_ONCE:-0}\" != \"1\" ] && [ -x ./gradlew ]; then (timeout 150 ./gradlew --no-daemon dependencies || true); fi")
     lines.append("exit 0")
     return "\n".join(lines) + "\n"
 
@@ -1825,7 +1826,8 @@ def record_once_freeze_image(
     jobs_map: dict[str, list[str]],
     log,
     *,
-    timeout_sec: int = 900,
+    timeout_sec: int = 540,
+    exec_wall_timeout: int | None = None,
     matrix_pin: dict[str, list[Any]] | None = None,
     aux_wfs: list[str] | None = None,
     optional_siblings: dict[str, list[str]] | None = None,
@@ -2036,13 +2038,13 @@ git -C /_rec/repo -c core.hooksPath=/dev/null -c commit.gpgSign=false -c gc.auto
 if find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
   npm install -g --force pnpm@{pnpm_ver} || true
   for pdir in $(find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null); do
-    (cd "$pdir" && timeout 240 pnpm fetch --frozen-lockfile || timeout 240 pnpm fetch || true)
-    (cd "$pdir" && timeout 240 pnpm install --frozen-lockfile --ignore-scripts || timeout 240 pnpm install --ignore-scripts || true)
+    (cd "$pdir" && timeout 120 pnpm fetch --frozen-lockfile || timeout 120 pnpm fetch || true)
+    (cd "$pdir" && timeout 120 pnpm install --frozen-lockfile --ignore-scripts || timeout 120 pnpm install --ignore-scripts || true)
   done
 fi
 if find /_rec/repo -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
   for ndir in $(find /_rec/repo -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null); do
-    (cd "$ndir" && timeout 240 npm ci --ignore-scripts --cache /opt/npm-cache --prefer-online || true)
+    (cd "$ndir" && timeout 120 npm ci --ignore-scripts --cache /opt/npm-cache --prefer-online || true)
   done
 fi
 if command -v node >/dev/null 2>&1; then
@@ -2147,14 +2149,13 @@ for prop in glob.glob('/_rec/repo/**/gradle/wrapper/gradle-wrapper.properties', 
 PY_GRADLE_DIST
   for gfile in $(find /_rec/repo -maxdepth 3 -name gradlew 2>/dev/null); do
     gdir=$(dirname "$gfile")
-    (cd "$gdir" && chmod +x ./gradlew && timeout 300 ./gradlew --version --no-daemon >/dev/null 2>&1 || true)
-    (cd "$gdir" && timeout 360 ./gradlew testClasses --no-daemon >/dev/null 2>&1 || true)
+    (cd "$gdir" && chmod +x ./gradlew && timeout 120 ./gradlew --version --no-daemon >/dev/null 2>&1 || true)
   done
 fi
 if ! ls /var/lib/apt/lists/*_Packages >/dev/null 2>&1; then
   apt-get -o Acquire::Retries=3 update -qq >/dev/null 2>&1 || true
 fi
-(cd /_rec/repo && bash /_cwci_stage/warm-gha.sh) || true
+(cd /_rec/repo && CWCI_IN_RECORD_ONCE=1 bash /_cwci_stage/warm-gha.sh) || true
 git -C /_rec/repo checkout -- . 2>/dev/null || true
 mkdir -p /_rec/wrong_warm && tar -xf /_cwci_stage/fault.tar -C /_rec/wrong_warm
 _lock_changed=0
@@ -2166,7 +2167,7 @@ for _lf in $(cd /_rec/wrong_warm && find . -maxdepth 4 \\( -name Cargo.lock -o -
 done
 if [ "$_lock_changed" = "1" ]; then
   echo "[cwci-record-once] Lockfile diff detected between fail_sha and pass_sha; warming fail_sha delta..."
-  (cd /_rec/wrong_warm && bash /_cwci_stage/warm-gha.sh) || true
+  (cd /_rec/wrong_warm && CWCI_IN_RECORD_ONCE=1 bash /_cwci_stage/warm-gha.sh) || true
   if find /_rec/wrong_warm -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' 2>/dev/null | grep -q . && command -v pnpm >/dev/null 2>&1; then
     for pdir in $(find /_rec/wrong_warm -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null); do
       (cd "$pdir" && timeout 180 pnpm fetch --frozen-lockfile || timeout 180 pnpm fetch || true)
@@ -2237,10 +2238,18 @@ for bindir in /opt/cwci-toolcache/*/*/*/bin /opt/cwci-toolcache/*/*/bin /opt/cwc
 done
 echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitization..."
 """
-        subprocess.run(
-            ["docker", "exec", cname, "bash", "-c", record_script],
-            stdout=log, stderr=subprocess.STDOUT, check=False, timeout=timeout_sec + 900,
-        )
+        eff_exec_timeout = int(exec_wall_timeout) if exec_wall_timeout is not None else min(MAX_SINGLE_BUILD_SEC - 90, int(timeout_sec) + 240)
+        try:
+            subprocess.run(
+                ["docker", "exec", cname, "bash", "-c", record_script],
+                stdout=log, stderr=subprocess.STDOUT, check=False, timeout=max(90, eff_exec_timeout),
+            )
+        except subprocess.TimeoutExpired as exc:
+            if enable_rec_dood:
+                _reap_record_service_resources(run_id, cname)
+            raise PrimaryRecordFailedError(
+                f"single_build_exceeded_15m_budget: Record-Once exceeded {eff_exec_timeout}s wall-clock cap"
+            ) from exc
         if enable_rec_dood:
             _reap_record_service_resources(run_id, cname)
 
@@ -3537,6 +3546,17 @@ def build_gha_image(
     save(receipt, dict(common, state="preparing_image"))
 
     try:
+        build_t0 = time.monotonic()
+        max_single_sec = int(os.environ.get("CWCI_MAX_SINGLE_BUILD_SEC", str(MAX_SINGLE_BUILD_SEC)) or 900)
+
+        def _rem_build_sec(reserve: int = 0) -> int:
+            rem = int(max_single_sec - (time.monotonic() - build_t0) - reserve)
+            if rem < 30:
+                raise PrimaryRecordFailedError(
+                    f"single_build_exceeded_15m_budget: exhausted {max_single_sec}s single-task build cap"
+                )
+            return rem
+
         with logpath.open("w") as log:
             # Pre-cache all offline + Record-Once 3rd-party GitHub Action tarballs into shared `tarballs_dir`
             ensure_cached_external_actions(all_discovered_actions, log)
@@ -3607,18 +3627,19 @@ def build_gha_image(
             if warm_mode == "record_once":
                 base_tag = f"hardci-gha-base:{hashlib.sha256(fingerprint.encode()).hexdigest()[:16]}"
                 try:
+                    tc_timeout = min(240, _rem_build_sec(180))
                     try:
                         subprocess.run(
                             ["docker", "build", "--pull=false", "--progress=plain", "--target", "toolchains",
                              "-t", base_tag, str(context)],
-                            stdout=log, stderr=subprocess.STDOUT, check=True, timeout=600, env=build_env,
+                            stdout=log, stderr=subprocess.STDOUT, check=True, timeout=tc_timeout, env=build_env,
                         )
                     except subprocess.CalledProcessError:
                         log.write("[cwci-gha] DOCKER_BUILDKIT=1 failed; retrying with DOCKER_BUILDKIT=0 using local cache...\n")
                         subprocess.run(
                             ["docker", "build", "--pull=false", "--target", "toolchains",
                              "-t", base_tag, str(context)],
-                            stdout=log, stderr=subprocess.STDOUT, check=True, timeout=600,
+                            stdout=log, stderr=subprocess.STDOUT, check=True, timeout=min(240, _rem_build_sec(180)),
                             env={**os.environ, "DOCKER_BUILDKIT": "0"},
                         )
                     rec_ctx = package / "gha-rec-base"
@@ -3637,12 +3658,16 @@ def build_gha_image(
                     )
                     subprocess.run(
                         ["docker", "build", "--pull=false", "--progress=plain", "-t", base_tag, str(rec_ctx)],
-                        stdout=log, stderr=subprocess.STDOUT, check=True, timeout=180, env=build_env,
+                        stdout=log, stderr=subprocess.STDOUT, check=True, timeout=min(90, _rem_build_sec(150)), env=build_env,
                     )
+                    rec_wall_budget = _rem_build_sec(90)
+                    cfg_rec_timeout = int(os.environ.get("HARDCI_GHA_RECORD_TIMEOUT", "540") or 540)
+                    eff_rc_timeout = min(cfg_rec_timeout, max(90, rec_wall_budget - 60))
                     rec_meta: dict[str, Any] = {}
                     image_id = record_once_freeze_image(
                         row, dest, context, base_tag, tag, kept_wfs, common["gha_jobs"], log,
-                        timeout_sec=int(os.environ.get("HARDCI_GHA_RECORD_TIMEOUT", "1200")),
+                        timeout_sec=eff_rc_timeout,
+                        exec_wall_timeout=rec_wall_budget,
                         matrix_pin=matrix_pin or None,
                         aux_wfs=kept_aux_wfs,
                         optional_siblings=optional_siblings or None,
