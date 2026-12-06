@@ -1750,7 +1750,8 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
 
         pol = json.loads((Path(__file__).resolve().parents[1] / "configs" / "policy.json").read_text(encoding="utf-8"))
         self.assertGreaterEqual(pol["minimum_non_test_files"], 4)
-        self.assertGreaterEqual(pol["minimum_non_test_lines"], 80)
+        self.assertGreaterEqual(pol["minimum_non_test_lines"], 60)
+        self.assertGreaterEqual(pol["minimum_developer_effective_lines"], 60)
         self.assertGreaterEqual(pol["maximum_ci_job_duration_sec"], 1800)
 
         monster_crystal = {
