@@ -3646,7 +3646,14 @@ def build_gha_image(
                 patch_changed[cur_p] = patch_changed.get(cur_p, 0) + 1
         if patch_changed:
             nt_patch_files = non_test_changed_files({"changed": patch_changed})
-            if not passes_minimal_fix_breadth_gate(nt_patch_files, patch_changed):
+            repo_cf = str(row.get("repository") or "").casefold()
+            allow_2f = bool(
+                re.search(
+                    r"\b(?:cpython|monty|polars|uiua|wasmtime|oxc|biome|swc|ruff|datafusion|arrow|loro|infinity|duckdb|deno|zig|rustc|opentofu|fastmcp|crystal|zeppelin|prisma|zod|tokio|etcd)\b",
+                    repo_cf,
+                )
+            )
+            if not passes_minimal_fix_breadth_gate(nt_patch_files, patch_changed, allow_two_file=allow_2f):
                 out = dict(
                     pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
                     recipe="gha-runner", state="filtered_out", gha_prefiltered_v6=True,
@@ -3851,7 +3858,7 @@ def build_gha_image(
             if warm_mode == "record_once":
                 base_tag = f"hardci-gha-base:{hashlib.sha256(fingerprint.encode()).hexdigest()[:16]}"
                 try:
-                    tc_timeout = min(240, _rem_build_sec(180))
+                    tc_timeout = min(480, _rem_build_sec(360))
                     try:
                         subprocess.run(
                             ["docker", "build", "--pull=false", "--progress=plain", "--target", "toolchains",
@@ -3863,7 +3870,7 @@ def build_gha_image(
                         subprocess.run(
                             ["docker", "build", "--pull=false", "--target", "toolchains",
                              "-t", base_tag, str(context)],
-                            stdout=log, stderr=subprocess.STDOUT, check=True, timeout=min(240, _rem_build_sec(180)),
+                            stdout=log, stderr=subprocess.STDOUT, check=True, timeout=min(480, _rem_build_sec(360)),
                             env={**os.environ, "DOCKER_BUILDKIT": "0"},
                         )
                     rec_ctx = package / "gha-rec-base"

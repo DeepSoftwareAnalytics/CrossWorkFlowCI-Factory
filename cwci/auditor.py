@@ -910,8 +910,13 @@ def non_test_changed_files(task: dict) -> set[str]:
     }
 
 
-def passes_minimal_fix_breadth_gate(nt_files: set[str] | list[str], changed_map: dict[str, int] | None) -> bool:
-    """Reject PRs that touch 5-8 files on paper but concentrate the real fix in 1-2 files."""
+def passes_minimal_fix_breadth_gate(
+    nt_files: set[str] | list[str],
+    changed_map: dict[str, int] | None,
+    *,
+    allow_two_file: bool = False,
+) -> bool:
+    """Reject disguised PRs that concentrate the real fix in 1 file + tiny import/baseline ripples."""
     if not changed_map:
         return True
     core_counts = sorted(
@@ -928,13 +933,16 @@ def passes_minimal_fix_breadth_gate(nt_files: set[str] | list[str], changed_map:
     substantive_cnt = sum(1 for c in core_counts if c >= 8)
     tail_after_top1 = sum(core_counts[1:])
     tail_after_top2 = sum(core_counts[2:])
-    # Allow deep >=250L architectural refactors spanning >=2 substantial core files (e.g. compiler/VM core)
-    if total_core >= 250 and len(core_counts) >= 2 and tail_after_top1 >= 40:
+    # Allow heavy >=150L cross-module fixes spanning >=2 substantial core files (e.g. >=30L outside top-1)
+    if total_core >= 150 and len(core_counts) >= 2 and tail_after_top1 >= 30:
         return True
-    # Otherwise require >=3 coupled substantive files (>=8L each) where top-1/top-2 files do NOT contain everything
-    if substantive_cnt < 3 or tail_after_top1 < 25:
+    # Allow deep compiler/VM/DB/async-kernel 2-file invariants (>=80L total, >=20L outside top-1)
+    if allow_two_file and total_core >= 80 and len(core_counts) >= 2 and tail_after_top1 >= 20:
+        return True
+    # Otherwise require >=3 coupled substantive files (>=8L each) where top-1 does NOT contain everything
+    if substantive_cnt < 3 or tail_after_top1 < 20:
         return False
-    if tail_after_top2 < 12 and total_core < 180:
+    if tail_after_top2 < 8 and total_core < 120:
         return False
     return True
 
@@ -1339,18 +1347,26 @@ def collect(*, publish=True):
                 repo_cf,
             )
         )
-        # Tier A (no_logs-hard) gate: general repos >= min_non_test_files / min_non_test_lines (e.g. 4F / 150L);
-        # deep compiler/VM/DB/async-kernel repos allow >= 3F & >= 100L.
+        # Hard-bug sweet spot gate:
+        # - General repos: >= min_non_test_files & >= min_non_test_lines (e.g. 3F / 90L),
+        #   OR heavy 2-file patches (>= 2F & >= 150L).
+        # - Deep compiler/VM/DB/async-kernel repos: >= 2F & >= 80L.
         deep_kernel_override_ok = bool(
             is_deep_kernel
-            and len(nt_files) >= 3
+            and len(nt_files) >= 2
             and nt_lines is not None
-            and nt_lines >= 100
+            and nt_lines >= 80
+        )
+        heavy_two_file_ok = bool(
+            len(nt_files) >= 2
+            and nt_lines is not None
+            and nt_lines >= 150
         )
         single_file_core_ok = bool(
             deep_kernel_override_ok
+            or heavy_two_file_ok
             or (
-                min_non_test_lines < 120
+                min_non_test_lines < 60
                 and 1 <= len(nt_files) < min_non_test_files
                 and nt_lines is not None
                 and (
@@ -1395,11 +1411,13 @@ def collect(*, publish=True):
                     if bp_cnt * 100 >= len(nt_files) * 45:
                         excluded_few_files += 1
                         continue
-                if min_non_test_lines >= 60 and changed_map and not passes_minimal_fix_breadth_gate(nt_files, changed_map):
+                if min_non_test_lines >= 60 and changed_map and not passes_minimal_fix_breadth_gate(
+                    nt_files, changed_map, allow_two_file=deep_kernel_override_ok
+                ):
                     excluded_few_files += 1
                     continue
             eff_min_nt_lines = (
-                100
+                80
                 if deep_kernel_override_ok
                 else (min_non_test_lines if min_non_test_lines >= 60 else (min(min_non_test_lines, 4) if is_seed_repo else min_non_test_lines))
             )
@@ -2105,18 +2123,20 @@ Return simple (DO NOT mark hard) whenever ANY of the following high-signal local
    edit repeated across leaf UI/CLI/docs files WITHOUT a non-trivial cross-module side-effect trap (such as compiler/VM
    pass invariants, ABI/memory/bytecode rules, async/concurrency/lifespan races, multi-database SQL dialect divergence,
    watcher/cache invalidation, or cross-package contract coupling).
-5. Minimal CI-Passing Fix Scope (Tier A `no_logs`-Hard Bar): Do NOT judge difficulty by total PR file count or line
+5. Minimal CI-Passing Fix Scope (Hard-Bug Sweet Spot Bar): Do NOT judge difficulty by total PR file count or line
    count! Strip docs (`.md`), baselines (`phpstan-baseline.neon`), snapshots, views/examples, and tests, then ask:
    **what is the minimal subset of core source files an agent actually has to edit to pass CI?** If the core fix lives
-   in ONLY 1-2 files (< 100 substantive lines), OR is padded by repetitive boilerplate/docs, you MUST return
-   decision="simple" and describe that minimal fix in sufficient_change. Only mark decision="hard" when passing CI
-   genuinely requires coordinated multi-component reasoning across >= 4 substantive source modules (>= 150 lines) OR a
-   deep >= 3-file / >= 100-line compiler, VM, interpreter, database, storage, or async-runtime kernel invariant.
-CRITICAL `no_piggyback_feature` RULE: If the repair commit or newly added/modified tests bundle unrelated new
-features, new CLI/API capabilities, or gratuitous internal refactors unrelated to closing the archived
-historical_error (for example: forcing a passing `redis.incr()` call to be rewritten into a `redis.multi()`
-pipeline, or tacking new routing/ACL features onto a 3-line nil guard), return decision="outside_scope" and
-document the piggybacked feature in incidental_changes.
+   in ONLY 1 file (< 80 substantive lines) or is a trivial localized 1-2 file tweak (< 80 substantive lines) padded by
+   repetitive boilerplate/docs, you MUST return decision="simple" and describe that minimal fix in sufficient_change.
+   Mark decision="hard" when passing CI genuinely requires coordinated multi-component reasoning across >= 3 substantive
+   source modules (>= 90 lines), OR >= 2 substantive source modules (>= 150 lines), OR a deep >= 2-file / >= 80-line
+   compiler, VM, interpreter, database, storage, or async-runtime kernel invariant.
+CRITICAL `no_piggyback_feature` RULE: If the repair commit or newly added/modified tests bundle genuinely unrelated new
+user-facing features or unrelated new CLI/API capabilities tacked onto a tiny fix (for example: forcing a passing
+`redis.incr()` call to be rewritten into a `redis.multi()` pipeline, or tacking new routing/ACL features onto a 3-line
+nil guard), return decision="outside_scope" and document the piggybacked feature in incidental_changes. Do NOT reject
+legitimate multi-file bug-fix refactors, shared helper extractions, or interface updates that are cohesively part of
+fixing the root cause across modules.
 For EACH adjacent edge specify its producer, consumer, the value/condition transmitted and how it
 causes the next observable behavior. Cite an exact substantive source line at its path and side,
 from an authenticated snippet or a diff hunk on that side. Cite distinct lines for distinct edges.

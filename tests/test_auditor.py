@@ -584,6 +584,70 @@ class SourceScopeTest(unittest.TestCase):
                 },
             )
 
+    def test_v693_hard_sweet_spot_90L3F_150L2F_and_deep_kernel_80L2F(self):
+        import hashlib
+        from unittest.mock import patch
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as tmp, patch.object(queue, "ROOT", Path(tmp)):
+            root = Path(tmp)
+            store = root / "harbor-intake"
+            up = root / "upstream"
+            store.mkdir()
+            up.mkdir()
+            (store / "policy.json").write_text(json.dumps({
+                "existing_pairs": [],
+                "minimum_stars": 1000,
+                "minimum_systems_stars": 500,
+                "minimum_non_test_files": 3,
+                "minimum_non_test_lines": 90,
+                "minimum_developer_effective_lines": 60,
+                "require_path_a_pr": False,
+                "exclude_tier2_backport": True,
+            }))
+
+            def cache_stars(repo, stars):
+                p = up / (hashlib.sha256(repo.encode()).hexdigest() + ".json")
+                p.write_text(json.dumps({"full_name": repo, "stargazers_count": stars}))
+
+            def write_pair(repo, slug, wrong, right, changed):
+                pdir = root / "harvest" / "pairs" / repo.replace("/", "__") / slug
+                pdir.mkdir(parents=True)
+                doc = {
+                    "repository": repo,
+                    "wrong": wrong,
+                    "right": right,
+                    "changed": changed,
+                    "developer_effective_line_ceiling": sum(changed.values()),
+                    "workflows": [{"workflow": ".github/workflows/ci.yml", "right_attempt": 1}],
+                }
+                (pdir / "candidate.json").write_text(json.dumps(doc))
+
+            cache_stars("org/app", 5000)
+            cache_stars("uiua-lang/uiua", 6000)
+
+            # 1) 3F / 95L general -> ALLOWED
+            write_pair("org/app", "p1", "1" * 40, "a" * 40, {"src/a.py": 35, "src/b.py": 30, "src/c.py": 30})
+            # 2) 2F / 160L general -> ALLOWED via heavy_two_file_ok
+            write_pair("org/app", "p2", "2" * 40, "b" * 40, {"src/a.py": 80, "src/b.py": 80})
+            # 3) 2F / 85L deep kernel (uiua) -> ALLOWED via deep_kernel_override_ok
+            write_pair("uiua-lang/uiua", "p3", "3" * 40, "c" * 40, {"src/array.rs": 45, "src/grid.rs": 40})
+            # 4) 1F / 120L general -> REJECTED (no 1-file bypass in production hard mode)
+            write_pair("org/app", "p4", "4" * 40, "d" * 40, {"src/planner/only.py": 120})
+            # 5) 2F / 100L general (not deep kernel, < 150L) -> REJECTED
+            write_pair("org/app", "p5", "5" * 40, "e" * 40, {"src/a.py": 50, "src/b.py": 50})
+
+            res = queue.collect(publish=False)
+            kept = {(r["repository"], r["wrong"][:4]) for r in res["pending_causal_review"]}
+            self.assertEqual(
+                kept,
+                {
+                    ("org/app", "1111"),
+                    ("org/app", "2222"),
+                    ("uiua-lang/uiua", "3333"),
+                },
+            )
+
 
 if __name__ == "__main__":
     import unittest
