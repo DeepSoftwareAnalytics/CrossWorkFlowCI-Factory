@@ -681,6 +681,46 @@ class SourceScopeTest(unittest.TestCase):
             df = (ctx / "Dockerfile").read_text(encoding="utf-8")
             self.assertLess(df.index("apt-get install -y --no-install-recommends build-essential"), df.index("COPY --from=rt_go"))
 
+    def test_v702_structural_high_difficulty_fast_track(self):
+        import hashlib
+        from unittest.mock import patch
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as tmp, patch.object(queue, "ROOT", Path(tmp)):
+            root = Path(tmp)
+            store = root / "harbor-intake"
+            up = root / "upstream"
+            store.mkdir()
+            up.mkdir()
+            (store / "policy.json").write_text(json.dumps({
+                "existing_pairs": [],
+                "minimum_stars": 500,
+                "minimum_systems_stars": 500,
+                "minimum_non_test_files": 3,
+                "minimum_non_test_lines": 90,
+                "minimum_developer_effective_lines": 60,
+                "require_path_a_pr": False,
+                "exclude_tier2_backport": True,
+            }))
+            (up / (hashlib.sha256(b"org/monster").hexdigest() + ".json")).write_text(
+                json.dumps({"full_name": "org/monster", "stargazers_count": 12000})
+            )
+            pdir = root / "harvest" / "pairs" / "org__monster" / "m1"
+            pdir.mkdir(parents=True)
+            (pdir / "candidate.json").write_text(json.dumps({
+                "repository": "org/monster",
+                "wrong": "1" * 40,
+                "right": "2" * 40,
+                "fail_streak": 4,
+                "multi_failed_jobs": True,
+                "changed": {"src/a.go": 90, "src/b.go": 80, "src/c.go": 70, "src/d.go": 80, "src/a_test.go": 40},
+                "developer_effective_line_ceiling": 360,
+                "workflows": [{"workflow": ".github/workflows/ci.yml", "right_attempt": 1}],
+            }))
+            res = queue.collect(publish=True)
+            self.assertEqual(len(res["build_ready"]), 1)
+            self.assertEqual(res["build_ready"][0]["repository"], "org/monster")
+
 
 if __name__ == "__main__":
     import unittest

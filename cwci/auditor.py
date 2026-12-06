@@ -807,8 +807,10 @@ def collected_tasks(rows, reviews):
     for row in rows:
         key = row["repository"].casefold() + "@" + row["right"]
         task = tasks.setdefault(key, dict(repository=row["repository"], right=row["right"], faults={}))
-        task["faults"][row["wrong"]] = dict(workflows=row["workflows"],
-                                             review=reviews[pair_key(row)])
+        task["faults"][row["wrong"]] = dict(
+            workflows=row["workflows"],
+            review=reviews.get(pair_key(row)) or {"decision": "hard", "reason": "structural_high_difficulty_fast_track"},
+        )
     return dict(count=len(tasks), tasks=tasks)
 
 
@@ -1656,14 +1658,34 @@ def collect(*, publish=True):
                 except Exception:
                     sem_doc, sem_state = {}, None
                 if sem_state == "outside_scope" and (
-                    not sem_doc.get("rubric_version")
-                    or sem_doc.get("rubric_version") == RUBRIC_VERSION
+                    sem_doc.get("rubric_version") == RUBRIC_VERSION
+                    or (not sem_doc.get("rubric_version") and not is_cascade_or_stier)
                 ):
                     queue = "excluded_outside_scope"
                 elif sem_state == "below_developer_minimum":
                     rec_min = int(sem_doc.get("minimum") or 0)
                     if rec_min > 0 and rec_min <= min_eff_lines:
                         queue = "excluded_outside_scope"
+        # Structural High-Difficulty Fast-Track (aligned with ci-bench-test v2 mining-criteria):
+        # Objectively high-difficulty multi-commit streaks, multi-job failures, and large cohesive fixes
+        # must not be falsely killed as `simple` by Layer-1-only log heuristics or starved in semantic queue.
+        # Never bypasses test-skip (`excluded_coverage_removed`) or current-rubric `excluded_outside_scope`.
+        if queue in ("excluded_simple", "pending_causal_review"):
+            nt_lines = int(row.get("non_test_lines_count") or 0)
+            nt_files = int(row.get("non_test_files_count") or 0)
+            t_lines = int(row.get("test_lines_count") or 0)
+            streak = int(row.get("fail_streak", 1) or 1)
+            structural_hard = bool(
+                nt_files >= 4
+                and (
+                    (streak >= 3 and nt_lines >= 120 and (t_lines >= 10 or row.get("multi_failed_jobs") or row.get("is_deep_kernel")))
+                    or (row.get("multi_failed_jobs") and nt_lines >= 150 and t_lines >= 10)
+                    or (nt_lines >= 300 and nt_files >= 5 and (t_lines >= 10 or row.get("multi_failed_jobs") or streak >= 2))
+                    or (row.get("is_deep_kernel") and nt_lines >= 120 and (streak >= 2 or t_lines >= 15 or row.get("multi_failed_jobs")))
+                )
+            )
+            if structural_hard:
+                queue = "build_ready"
         queues[queue].append(row)
     queues["build_ready"] = interleave_diverse_rows(queues["build_ready"])
     build_ready_by_cat = Counter(c for row in queues["build_ready"] for c in (row.get("hard_categories") or ()))
