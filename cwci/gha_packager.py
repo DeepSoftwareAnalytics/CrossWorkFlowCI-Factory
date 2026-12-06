@@ -2236,11 +2236,11 @@ PY_GRADLE_DIST
   done
 fi
 if command -v uv >/dev/null 2>&1 && find /_rec/repo -maxdepth 3 -name uv.lock 2>/dev/null | grep -q .; then
-  for _pyv in $(grep -rhoE 'python-version:[[:space:]]*["'\'']?[0-9]+\.[0-9]+["'\'']?' /_rec/repo/.github 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | sort -u | head -n 3); do
+  for _pyv in $(grep -rhoE 'python-version:[[:space:]]*.?[0-9]+\.[0-9]+' /_rec/repo/.github 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | sort -u | head -n 3); do
     UV_OFFLINE=0 UV_PYTHON_INSTALL_DIR="/opt/eco-cache/uv-python" timeout 120 uv python install "$_pyv" || true
   done
   if grep -rq 'lowest-direct' /_rec/repo/.github 2>/dev/null; then
-    _def_pyv=$(grep -rhoE 'default:[[:space:]]*["'\'']?[0-9]+\.[0-9]+["'\'']?' /_rec/repo/.github/actions 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -n 1)
+    _def_pyv=$(grep -rhoE 'default:[[:space:]]*.?[0-9]+\.[0-9]+' /_rec/repo/.github/actions 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -n 1)
     (cd /_rec/repo && UV_OFFLINE=0 UV_PYTHON="${{_def_pyv:-}}" timeout 180 uv sync --resolution lowest-direct || true)
   fi
 fi
@@ -2253,6 +2253,13 @@ done
 for _mvnw in $(find /_rec/repo -maxdepth 3 -name mvnw 2>/dev/null); do
   _mdir=$(dirname "$_mvnw")
   (cd "$_mdir" && chmod +x ./mvnw && timeout 180 ./mvnw --version >/dev/null 2>&1 || true)
+  if [ -f "$_mdir/.mvn/wrapper/maven-wrapper.jar" ]; then
+    mkdir -p /opt/cwci_maven_wrapper
+    cp -f "$_mdir/.mvn/wrapper/maven-wrapper.jar" /opt/cwci_maven_wrapper/maven-wrapper.jar || true
+  fi
+  if [ -f "$_mdir/pom.xml" ]; then
+    (cd "$_mdir" && timeout 240 ./mvnw -B -DskipTests dependency:go-offline >/dev/null 2>&1 || timeout 240 mvn -B -DskipTests dependency:go-offline >/dev/null 2>&1 || true)
+  fi
 done
 (cd /_rec/repo && CWCI_IN_RECORD_ONCE=1 bash /_cwci_stage/warm-gha.sh) || true
 git -C /_rec/repo checkout -- . 2>/dev/null || true
@@ -3915,7 +3922,18 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
     )
     task = campaign / "tasks" / slug
     if task.exists():
-        return task
+        lock_file = task / "environment.lock.json"
+        existing_img = None
+        existing_tag = None
+        try:
+            if lock_file.is_file():
+                lock_doc = json.loads(lock_file.read_text(encoding="utf-8"))
+                existing_img = lock_doc.get("image")
+                existing_tag = lock_doc.get("image_tag")
+        except Exception:
+            pass
+        if existing_img == receipt.get("image") and existing_tag == receipt.get("tag"):
+            return task
 
     staging = Path(tempfile.mkdtemp(prefix="pack-gha-", dir=campaign))
     try:
@@ -4253,7 +4271,18 @@ command = "git -C /app add -N . && git -C /app diff HEAD > /tmp/agent_diff.patch
             ),
         )
         task.parent.mkdir(parents=True, exist_ok=True)
-        staging.rename(task)
+        if task.exists():
+            stale = task.with_name(f"{task.name}.stale.{int(time.time())}.{os.getpid()}")
+            task.rename(stale)
+            try:
+                staging.rename(task)
+            except Exception:
+                if not task.exists() and stale.exists():
+                    stale.rename(task)
+                raise
+            shutil.rmtree(stale, ignore_errors=True)
+        else:
+            staging.rename(task)
         return task
     finally:
         if staging.exists():

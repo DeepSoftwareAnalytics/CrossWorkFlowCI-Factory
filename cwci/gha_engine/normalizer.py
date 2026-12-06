@@ -742,6 +742,7 @@ def _normalize_steps(
                     '[ -d /root/.gradle ] && [ ! -e "$HOME/.gradle" ] && ln -sfn /root/.gradle "$HOME/.gradle" || true; '
                     '[ -d /root/.m2 ] && [ ! -e "$HOME/.m2" ] && ln -sfn /root/.m2 "$HOME/.m2" || true; '
                     "fi\n"
+                    '[ -d .mvn/wrapper ] && [ ! -f .mvn/wrapper/maven-wrapper.jar ] && [ -f /opt/cwci_maven_wrapper/maven-wrapper.jar ] && cp -f /opt/cwci_maven_wrapper/maven-wrapper.jar .mvn/wrapper/maven-wrapper.jar || true\n'
                     + uv_py_lines
                     + gradle_offline_lines
                     + f"echo '[cwci offline normalizer R4] using pre-baked hermetic toolchain for {uses}'"

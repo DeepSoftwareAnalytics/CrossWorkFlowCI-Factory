@@ -2313,6 +2313,60 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             self.assertFalse(res["builder_pruned"])
             self.assertEqual(prune_calls, [])
 
+    def test_v679_fast_warm_bash_syntax_and_maven_wrapper_restore(self) -> None:
+        import ast
+        import shlex
+        import subprocess
+        from cwci.gha_engine.normalizer import normalize_repo_workflows
+
+        # 1. Extract record_script f-string from gha_packager.py and validate with `bash -n`
+        src = (Path(__file__).resolve().parents[1] / "cwci" / "gha_packager.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        record_node = None
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name) and tgt.id == "record_script":
+                        record_node = node.value
+                        break
+        self.assertIsNotNone(record_node, "record_script assignment not found in gha_packager.py")
+        dummy_ns = {
+            "enable_rec_dood": False,
+            "fast_warm_flag": "1",
+            "int": int,
+            "json": json,
+            "pnpm_ver": "12.3.4",
+            "row": {"repository": "apache/zeppelin", "wrong": "aaa", "right": "bbb"},
+            "shlex": shlex,
+            "timeout_sec": 600,
+        }
+        rendered_script = eval(compile(ast.Expression(record_node), "<record_script>", "eval"), {}, dummy_ns)
+        chk = subprocess.run(["bash", "-n"], input=rendered_script, text=True, capture_output=True)
+        self.assertEqual(chk.returncode, 0, f"record_script bash -n failed: {chk.stderr}")
+        self.assertIn("/opt/cwci_maven_wrapper/maven-wrapper.jar", rendered_script)
+
+        # 2. Verify normalizer [hermetic-toolchain] restores maven-wrapper.jar and passes `bash -n`
+        with tempfile.TemporaryDirectory() as td:
+            repo_dir = Path(td) / "repo"
+            wf_dir = repo_dir / ".github" / "workflows"
+            dst_wf = Path(td) / "dst"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "ci.yml").write_text(
+                "name: CI\non: [push]\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - uses: actions/setup-java@v4\n        with:\n          java-version: '17'\n"
+                "      - run: ./mvnw test\n",
+                encoding="utf-8",
+            )
+            normalize_repo_workflows(repo_dir, dst_wf, online_record_mode=False)
+            norm_txt = (dst_wf / "ci.yml").read_text(encoding="utf-8")
+            self.assertIn("/opt/cwci_maven_wrapper/maven-wrapper.jar", norm_txt)
+            import yaml
+            doc = yaml.safe_load(norm_txt)
+            for st in doc["jobs"]["build"]["steps"]:
+                if isinstance(st, dict) and isinstance(st.get("run"), str):
+                    chk2 = subprocess.run(["bash", "-n"], input=st["run"], text=True, capture_output=True)
+                    self.assertEqual(chk2.returncode, 0, f"normalized step bash -n failed: {chk2.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()
