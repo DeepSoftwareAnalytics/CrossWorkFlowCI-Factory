@@ -13,7 +13,7 @@ from cwci import core
 
 
 SECRET_OR_LOCAL_RE = re.compile(
-    r"(?:(?<![A-Za-z0-9._/-])(?:/home/[A-Za-z0-9._-]+/|/mnt/sda/home/|/data00/home/|/Users/[A-Za-z0-9._-]+/)|"
+    r"(?:(?<![A-Za-z0-9._/-])(?:/home/[A-Za-z0-9._-]+/|/mnt/sda/home/|/data00/home/|/Users/(?!(?:Api|Admin|Auth|App|Public|Shared|Test|Tests)\b)[a-z][a-z0-9._-]*/)|"
     r"ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
     r"sk-[A-Za-z0-9]{24,}|ANTHROPIC_AUTH_TOKEN\s*=\s*\S+|AWS_SECRET_ACCESS_KEY\s*=\s*\S+)"
 )
