@@ -1593,6 +1593,31 @@ def _adaptive_worker_cap(
     return base_workers
 
 
+HEAVY_COMPILE_REPOS_RE = re.compile(
+    r"(?:^|/)(?:infinity|polars|monty|edgequake|duckdb|datafusion|wasmtime|rust-analyzer|cargo|surrealdb|meilisearch|zig|ZeldaWWHDRecomp|deno|swc|oxc)$",
+    re.I,
+)
+
+
+def _is_heavy_compile_repo(repo: str) -> bool:
+    return bool(HEAVY_COMPILE_REPOS_RE.search(str(repo or "").strip()))
+
+
+def _has_sibling_image_ready(repo: str) -> bool:
+    """Fast check whether this repository already has a warm `image_ready` build we can compound from."""
+    repo_dir = STORE / "builds" / str(repo or "").replace("/", "__")
+    if not repo_dir.is_dir():
+        return False
+    for st in repo_dir.glob("*/workflow-build/status.json"):
+        try:
+            doc = read(st)
+            if doc.get("state") == "image_ready" and doc.get("tag"):
+                return True
+        except Exception:
+            continue
+    return False
+
+
 def run_image_queue(follow, *, workers_override=None, boost=False):
     running, running_cats, seen = {}, {}, {}
     raw_w = int(workers_override) if workers_override else int(os.environ.get("HARDCI_BUILD_WORKERS", "6"))
@@ -1646,11 +1671,18 @@ def run_image_queue(follow, *, workers_override=None, boost=False):
                     primary_active = set()
             active_repos = {}
             active_cats = {}
+            active_heavy = 0
             for running_key in set(running.keys()) | primary_active:
                 repo_name = running_key.partition("@")[0]
                 active_repos[repo_name] = active_repos.get(repo_name, 0) + 1
+                if _is_heavy_compile_repo(repo_name):
+                    active_heavy += 1
                 for cat_id in running_cats.get(running_key) or ():
                     active_cats[cat_id] = active_cats.get(cat_id, 0) + 1
+            max_heavy_compile = int(
+                os.environ.get("CWCI_MAX_HEAVY_COMPILE_SLOTS", str(max(1, effective_workers // 5))) or max(1, effective_workers // 5)
+            )
+            sibling_ready_cache: dict[str, bool] = {}
             pass
             flaky_blocked = blocked_repos(STORE.parent)
             pending_rows = []
@@ -1722,52 +1754,78 @@ def run_image_queue(follow, *, workers_override=None, boost=False):
                     continue
                 pending_rows.append((row, key, stamp, _estimate_jobs(dest, package, row), status.get("state") == "unsupported"))
             while len(running) < effective_workers and pending_rows:
-                has_idle_repo = any(active_repos.get(item[0]["repository"], 0) == 0 for item in pending_rows)
+                # Enforce 20% heavy-compile slow-lane cap so fast TS/Python/Go/Java repos never starve behind
+                # 30-50 min Rust/C++ builds (if ONLY heavy repos remain, still allow up to max_heavy_compile).
+                has_fast_pending = any(not _is_heavy_compile_repo(item[0]["repository"]) for item in pending_rows)
+                if active_heavy >= max_heavy_compile:
+                    eligible_now = [item for item in pending_rows if not _is_heavy_compile_repo(item[0]["repository"])]
+                    if not eligible_now:
+                        break
+                else:
+                    eligible_now = pending_rows
+                has_idle_repo = any(active_repos.get(item[0]["repository"], 0) == 0 for item in eligible_now)
                 def _dispatch_sort_key(item):
                     r = item[0]
+                    repo_name = r["repository"]
+                    if repo_name not in sibling_ready_cache:
+                        sibling_ready_cache[repo_name] = _has_sibling_image_ready(repo_name)
+                    has_warm_sib = sibling_ready_cache[repo_name]
+                    is_heavy = _is_heavy_compile_repo(repo_name)
                     cats = r.get("hard_categories") or ()
                     min_cat_active = min((active_cats.get(c, 0) for c in cats), default=0) if cats else 0
                     nt_lines = int(r.get("non_test_lines_count") or 0)
                     nt_files = int(r.get("non_test_files_count") or 0)
+                    streak = int(r.get("fail_streak", 1) or 1)
                     multi_jobs = bool(r.get("multi_failed_jobs")) or len(r.get("workflows") or ()) >= 2
+                    cross_mod = bool(r.get("cross_arch_or_multimod") or r.get("cross_layer_edit"))
                     try:
                         disjoint_ratio = float(r.get("log_patch_disjoint_ratio") or 0.0)
                     except (TypeError, ValueError):
                         disjoint_ratio = 0.0
-                    is_elite_hard = (
-                        (nt_lines >= 250 and nt_files >= 6)
+                    is_triple_fail_elite = (
+                        (nt_lines >= 200 and nt_files >= 5)
+                        or (streak >= 2 and nt_lines >= 120 and nt_files >= 3)
                         or (multi_jobs and (nt_lines >= 150 or nt_files >= 5))
-                        or (disjoint_ratio >= 0.5 and nt_lines >= 150 and nt_files >= 4)
+                        or (disjoint_ratio >= 0.4 and nt_lines >= 150 and nt_files >= 4)
+                        or (cross_mod and nt_lines >= 180 and nt_files >= 4)
                     )
                     diff_tier = (
-                        0 if is_elite_hard
-                        else (1 if (nt_lines >= 150 or nt_files >= 8)
-                              else (2 if (nt_lines >= 100 or nt_files >= 5) else 3))
+                        0 if (is_triple_fail_elite and has_warm_sib)
+                        else (1 if is_triple_fail_elite
+                              else (2 if (has_warm_sib and nt_lines >= 100)
+                                    else (3 if (nt_lines >= 150 or nt_files >= 6) else 4)))
                     )
+                    repo_cap = 3 if (has_warm_sib and not is_heavy) else 2
                     return (
-                        active_repos.get(r["repository"], 0) >= 2,
-                        active_repos.get(r["repository"], 0) > 0,
+                        active_repos.get(repo_name, 0) >= repo_cap,
+                        active_repos.get(repo_name, 0) > 0,
                         item[4],
+                        is_heavy and has_fast_pending and active_heavy >= max(1, max_heavy_compile - 1),
                         diff_tier,
                         min_cat_active,
-                        -(float(r.get("hard_score", r.get("priority_score", 0.0))) + hard_topology_dispatch_bonus(r)),
+                        -(float(r.get("hard_score", r.get("priority_score", 0.0))) + hard_topology_dispatch_bonus(r) + (15.0 if has_warm_sib else 0.0)),
+                        -min(streak, 6),
                         -nt_lines,
-                        -min(int(r.get("fail_streak", 1) or 1), 6),
                         item[3],
-                        active_repos.get(r["repository"], 0),
+                        active_repos.get(repo_name, 0),
                         item[1],
                     )
-                pending_rows.sort(key=_dispatch_sort_key)
-                if active_repos.get(pending_rows[0][0]["repository"], 0) >= 2:
-                    # Strictly cap at most 2 concurrent builds per repository.
+                eligible_now.sort(key=_dispatch_sort_key)
+                best = eligible_now[0]
+                best_repo = best[0]["repository"]
+                best_cap = 3 if (sibling_ready_cache.get(best_repo) and not _is_heavy_compile_repo(best_repo)) else 2
+                if active_repos.get(best_repo, 0) >= best_cap:
                     break
-                if has_idle_repo and active_repos.get(pending_rows[0][0]["repository"], 0) > 0:
+                if has_idle_repo and active_repos.get(best_repo, 0) > 0:
                     break
-                row, key, stamp, _, _ = pending_rows.pop(0)
+                pending_rows.remove(best)
+                row, key, stamp, _, _ = best
                 running[key] = pool.submit(dispatch, row)
                 running_cats[key] = list(row.get("hard_categories") or ())
                 seen[key] = stamp
                 active_repos[row["repository"]] = active_repos.get(row["repository"], 0) + 1
+                if _is_heavy_compile_repo(row["repository"]):
+                    active_heavy += 1
                 for cat_id in running_cats[key]:
                     active_cats[cat_id] = active_cats.get(cat_id, 0) + 1
             save(

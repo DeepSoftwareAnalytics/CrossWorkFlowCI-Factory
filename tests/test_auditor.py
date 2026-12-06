@@ -648,6 +648,39 @@ class SourceScopeTest(unittest.TestCase):
                 },
             )
 
+    def test_v695_citations_whitespace_and_s_to_d_recovery_and_heavy_compile_cap(self):
+        from cwci.packager import _is_heavy_compile_repo
+        from cwci.gha_packager import generate_gha_dockerfile
+        import io
+        from tempfile import TemporaryDirectory
+
+        # 1) Whitespace-collapsed & S-ID->D-ID recovery prevents false `unverified_quotes`
+        packet = {
+            "wrong": "a" * 40,
+            "right": "b" * 40,
+            "diff": "diff --git a/src/core.py b/src/core.py\n@@ -10,2 +10,2 @@\n-    return   foo(a,  b)\n+    return   bar(a,  b)\n",
+            "logs": ["AssertionError: expected bar"],
+            "diagnostics": ["AssertionError: expected bar"],
+            "source_context": [{"path": "src/core.py", "side": "right", "commit": "b" * 40, "first_line": 10, "lines": ["    return   bar(a,  b)"]}],
+        }
+        c = queue.Citations(packet)
+        self.assertEqual(c.resolve("return bar(a, b)", changed=True), "return   bar(a,  b)")
+        self.assertEqual(c.resolve("S1.10", changed=True), "return   bar(a,  b)")
+
+        # 2) Heavy compile repo detection isolates slow Rust/C++ builds to slow lane
+        self.assertTrue(_is_heavy_compile_repo("infiniflow/infinity"))
+        self.assertTrue(_is_heavy_compile_repo("pydantic/monty"))
+        self.assertFalse(_is_heavy_compile_repo("graphile/crystal"))
+        self.assertFalse(_is_heavy_compile_repo("PrefectHQ/fastmcp"))
+
+        # 3) Shared Ubuntu 24.04 apt-get base layer appears BEFORE language COPY --from=rt_* layers
+        with TemporaryDirectory() as tmp:
+            ctx = Path(tmp)
+            eco = {"primary": "go", "order": ["go"], "tools": {"go": "1.26"}, "apt_packages": ["libssl-dev", "clang"]}
+            generate_gha_dockerfile(ctx, eco, lambda img, lg: img, io.StringIO())
+            df = (ctx / "Dockerfile").read_text(encoding="utf-8")
+            self.assertLess(df.index("apt-get install -y --no-install-recommends build-essential"), df.index("COPY --from=rt_go"))
+
 
 if __name__ == "__main__":
     import unittest

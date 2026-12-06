@@ -222,12 +222,24 @@ class Citations:
             return (path is None or row[0] == path) and (side is None or side in row[1]) and (not changed or row[3])
         if key in self.rows:
             row = self.rows[key]
-            return row[2] if len(row[2]) >= 8 and fits(row) else None
+            if len(row[2]) >= 8 and fits(row):
+                return row[2]
+            # If the LLM cited an S-ID whose exact line text is ALSO a changed D-line, resolve it cleanly.
+            if changed and not row[3] and len(row[2]) >= 8:
+                exact_same = self.by_text.get(row[2], [])
+                if any(fits(r) for r in exact_same):
+                    return row[2]
+            return None
         if len(key)<8:
             return None
         exact = self.by_text.get(key, [])
         if exact:
             return key if any(fits(row) for row in exact) else None
+        # Whitespace-collapsed unique match recovery (prevents false `unverified_quotes` drops on minor spacing diffs).
+        norm_key = re.sub(r"\s+", " ", key)
+        ws_matches = {row[2] for row in self.rows.values() if fits(row) and re.sub(r"\s+", " ", row[2]) == norm_key}
+        if len(ws_matches) == 1:
+            return ws_matches.pop()
         # Permit a partial quote only when it identifies one substantive canonical line.
         if len(key)<12 or len(re.findall(r"[A-Za-z_]\w*",key))<2:
             return None
@@ -1110,9 +1122,17 @@ def hard_topology_dispatch_bonus(row: dict) -> float:
     if wf_cnt >= 2 or multi_jobs:
         bonus += 12.0
     if streak >= 3:
-        bonus += 6.0
+        bonus += 14.0
     elif streak == 2:
-        bonus += 3.0
+        bonus += 8.0
+    if cross_layer:
+        bonus += 8.0
+    nt_lines = int(row.get("non_test_lines_count") or 0)
+    nt_files = int(row.get("non_test_files_count") or 0)
+    if nt_lines >= 200 and nt_files >= 5:
+        bonus += 12.0
+    elif nt_lines >= 150 and nt_files >= 4:
+        bonus += 6.0
     if disjoint is not None:
         try:
             dr = float(disjoint)

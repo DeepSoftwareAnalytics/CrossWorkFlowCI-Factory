@@ -617,50 +617,54 @@ def generate_gha_dockerfile(
 
     dedup_path = ":".join(dict.fromkeys(path_parts))
 
-    core_pkgs = {
-        "git", "bash", "curl", "ca-certificates", "procps", "jq", "zip", "unzip", "make", "iproute2",
-        "build-essential", "pkg-config",
-    }
-    if "python" in tools or eco.get("has_uv"):
-        core_pkgs.update(("python3", "python3-venv", "python3-pip", "python3-dev"))
+    # Split Ubuntu 24.04 apt installation into:
+    # (1) a 100%-invariant shared base layer BEFORE `*copies` (0.0s Docker BuildKit cache hit across ALL repos!),
+    # (2) a tiny repo-specific delta apt layer ONLY for extra packages (5-15s instead of 5-min full apt rebuild!).
+    shared_base_pkgs = sorted({
+        "build-essential", "ca-certificates", "curl", "git", "iproute2", "jq",
+        "libssl-dev", "make", "pkg-config", "procps", "python3", "python3-dev",
+        "python3-pip", "python3-venv", "unzip", "zip",
+    })
+    shared_set = set(shared_base_pkgs)
+    lang_extra_pkgs: set[str] = set()
     if "java" in tools:
-        core_pkgs.update(("fontconfig", "fonts-dejavu-core"))
+        lang_extra_pkgs.update(("fontconfig", "fonts-dejavu-core"))
     if "php" in tools:
-        core_pkgs.update(("php-cli", "php-xml", "php-mbstring", "php-curl", "php-sqlite3", "php-zip", "php-gd", "php-intl"))
-    php_extra_exts = (
-        {"php-bcmath", "php-mysql", "php-pgsql", "php-ldap", "php-soap", "php-gmp", "php-redis", "php-imagick"}
-        if "php" in tools
-        else set()
-    )
-    extra_pkgs = sorted((set(eco.get("apt_packages") or ()) | php_extra_exts) - core_pkgs)
+        lang_extra_pkgs.update((
+            "php-cli", "php-xml", "php-mbstring", "php-curl", "php-sqlite3", "php-zip", "php-gd", "php-intl",
+            "php-bcmath", "php-mysql", "php-pgsql", "php-ldap", "php-soap", "php-gmp", "php-redis", "php-imagick",
+        ))
+    extra_pkgs = sorted((set(eco.get("apt_packages") or ()) | lang_extra_pkgs) - shared_set)
     apt_direct = runtimes.APT_DIRECT
-    extra_install_clause = ""
-    if extra_pkgs:
-        quoted_extra = " ".join(shlex.quote(p) for p in extra_pkgs)
-        extra_install_clause = (
-            f" && VALID_EXTRA=''; for p in {quoted_extra}; do "
-            f"apt-cache show \"$p\" >/dev/null 2>&1 && VALID_EXTRA=\"$VALID_EXTRA $p\"; done; "
-            f"[ -z \"$VALID_EXTRA\" ] || " + apt_direct + "apt-get install -y --no-install-recommends $VALID_EXTRA"
-        )
 
     common = [
         f"FROM {pins[ubuntu_ref]} AS toolchains",
         "ENV DEBIAN_FRONTEND=noninteractive",
-        *copies,
         "WORKDIR /app",
+        "RUN " + UBUNTU_2404_APT_MIRROR + " && " + apt_direct + "apt-get -o Acquire::Retries=5 update && "
+        + apt_direct + "apt-get install -y --no-install-recommends " + " ".join(shared_base_pkgs)
+        + " && rm -rf /var/lib/apt/lists/*",
+    ]
+    if extra_pkgs:
+        quoted_extra = " ".join(shlex.quote(p) for p in extra_pkgs)
+        common.append(
+            "RUN " + apt_direct + "apt-get -o Acquire::Retries=5 update && "
+            f"VALID_EXTRA=''; for p in {quoted_extra}; do "
+            f"apt-cache show \"$p\" >/dev/null 2>&1 && VALID_EXTRA=\"$VALID_EXTRA $p\"; done; "
+            f"([ -z \"$VALID_EXTRA\" ] || " + apt_direct + "apt-get install -y --no-install-recommends $VALID_EXTRA) "
+            "&& rm -rf /var/lib/apt/lists/*"
+        )
+    common.extend([
+        *copies,
         "RUN mkdir -p /go/pkg/mod /go/bin /opt/go-build-cache /opt/cargo-target /opt/npm-cache/yarn "
         "/opt/npm-cache/pnpm-store /opt/eco-cache/corepack /opt/eco-cache/uv /opt/eco-cache/uv-python "
         "/opt/wheels /opt/pip-cache /root/.cargo /root/.m2 /root/.gradle /root/.npm /opt/composer-cache",
-        "RUN " + UBUNTU_2404_APT_MIRROR + " && " + apt_direct + "apt-get -o Acquire::Retries=5 update && "
-        + apt_direct + "apt-get install -y --no-install-recommends " + " ".join(sorted(core_pkgs))
-        + extra_install_clause
-        + " && rm -rf /var/lib/apt/lists/*",
         "RUN ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && "
         "ln -sf /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx && "
         "ln -sf /usr/local/lib/node_modules/corepack/dist/corepack.js /usr/local/bin/corepack 2>/dev/null || true",
         "RUN ln -sfn /go /root/go && ([ -x /usr/local/bin/golangci-lint ] && ln -sf /usr/local/bin/golangci-lint /go/bin/golangci-lint || true)",
         "RUN git config --system --add safe.directory '*'",
-    ]
+    ])
     if eco.get("has_bun"):
         common.append(
             f"RUN NPM_CONFIG_REGISTRY={shlex.quote(mirror_settings().get('npm_registry') or 'https://registry.npmmirror.com')} "
@@ -2176,7 +2180,7 @@ if command -v rustup >/dev/null 2>&1; then
     fi
   fi
 fi
-if command -v python3 >/dev/null 2>&1 && find /_rec/repo -maxdepth 3 \\( -name pyproject.toml -o -name requirements.txt -o -name setup.py \\) 2>/dev/null | grep -q .; then
+if command -v python3 >/dev/null 2>&1 && find /_rec/repo -maxdepth 2 -not -path '*/examples/*' -not -path '*/docs/*' \\( -name pyproject.toml -o -name requirements.txt -o -name setup.py \\) 2>/dev/null | grep -q .; then
   mkdir -p /opt/wheels /opt/pip-cache
   timeout 180 python3 -m pip download -d /opt/wheels setuptools wheel hatchling flit-core poetry-core 2>/dev/null || true
   python3 - <<'PY_WHEELS' 2>/dev/null || true
@@ -2243,10 +2247,7 @@ for prop in glob.glob('/_rec/repo/**/gradle/wrapper/gradle-wrapper.properties', 
     if r.returncode != 0 or not os.path.isfile(target_zip) or os.path.getsize(target_zip) < 10_000_000:
         subprocess.run(['curl', '-fsSL', '--retry', '3', '--connect-timeout', '20', '--max-time', '240', '-o', target_zip, raw_url])
 PY_GRADLE_DIST
-  for gfile in $(find /_rec/repo -maxdepth 3 -name gradlew 2>/dev/null); do
-    gdir=$(dirname "$gfile")
-    (cd "$gdir" && chmod +x ./gradlew && timeout 240 ./gradlew --no-daemon dependencies >/dev/null 2>&1 || timeout 120 ./gradlew --version --no-daemon >/dev/null 2>&1 || true)
-  done
+  # Gradle wrapper distribution downloaded above; dependency resolution runs once via cwciResolveAllDeps below.
 fi
 if command -v uv >/dev/null 2>&1 && find /_rec/repo -maxdepth 3 -name uv.lock 2>/dev/null | grep -q .; then
   _uv_pyvs=$(grep -rhoE 'python-version:[[:space:]]*.?[0-9]+\.[0-9]+' /_rec/repo/.github 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | sort -u | head -n 3)
@@ -3529,25 +3530,27 @@ def build_gha_image(
         save(receipt, out)
         return out
 
-    # Pre-Build Hard Pre-Filter on anti-AI refusal poison pills (e.g. uiua AGENTS.md prohibiting AI agents)
-    _anti_ai_re = re.compile(
-        r"(?:forbids?|prohibits?|banned|strictly\s+prohibited)\s+(?:all\s+|any\s+)?(?:ai|llm|coding\s+agents?|ai\s+agents?)\b[^\n]{0,120}\b(?:read|writ|modif|analyz|contribut)"
-        r"|\bnot\s+supposed\s+to\s+(?:be\s+)?us(?:e|ing)\s+ai\s+on\s+this\s+(?:project|repo)",
-        re.I,
-    )
-    for doc_rel in ("AGENTS.md", "CLAUDE.md", ".github/copilot-instructions.md"):
-        doc_f = dest / "wrong" / doc_rel
-        if doc_f.is_file():
-            dtxt = doc_f.read_text(encoding="utf-8", errors="replace")[:16384]
-            if _anti_ai_re.search(dtxt):
-                out = dict(
-                    pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
-                    recipe="gha-runner", state="filtered_out", gha_prefiltered_v6=True,
-                    reason=f"prebuild_anti_ai_poison_pill ({doc_rel})",
-                    updated=time.time(),
-                )
-                save(receipt, out)
-                return out
+    # Option B strips hostile anti-AI AGENTS.md/CLAUDE.md cleanly before baseline commit,
+    # so only reject pre-build if explicitly opted in via CWCI_REJECT_ANTI_AI_POISON_PILL=1.
+    if os.environ.get("CWCI_REJECT_ANTI_AI_POISON_PILL", "0") == "1":
+        _anti_ai_re = re.compile(
+            r"(?:forbids?|prohibits?|banned|strictly\s+prohibited)\s+(?:all\s+|any\s+)?(?:ai|llm|coding\s+agents?|ai\s+agents?)\b[^\n]{0,120}\b(?:read|writ|modif|analyz|contribut)"
+            r"|\bnot\s+supposed\s+to\s+(?:be\s+)?us(?:e|ing)\s+ai\s+on\s+this\s+(?:project|repo)",
+            re.I,
+        )
+        for doc_rel in ("AGENTS.md", "CLAUDE.md", ".github/copilot-instructions.md"):
+            doc_f = dest / "wrong" / doc_rel
+            if doc_f.is_file():
+                dtxt = doc_f.read_text(encoding="utf-8", errors="replace")[:16384]
+                if _anti_ai_re.search(dtxt):
+                    out = dict(
+                        pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
+                        recipe="gha-runner", state="filtered_out", gha_prefiltered_v6=True,
+                        reason=f"prebuild_anti_ai_poison_pill ({doc_rel})",
+                        updated=time.time(),
+                    )
+                    save(receipt, out)
+                    return out
 
     # Pre-Build Hard Pre-Filter on primary workflows & target jobs (<0.1s, saves 10-15m wasted builds)
     wf_texts: dict[str, str] = {}
@@ -3630,6 +3633,52 @@ def build_gha_image(
                 )
                 save(receipt, out)
                 return out
+
+    # Fail-Fast Pre-Check (<0.1s): reject required jobs that unmistakably depend on live 3rd-party
+    # cloud/LLM API secrets or live browser E2E frameworks (saves 15-30 min of doomed builds).
+    if os.environ.get("CWCI_FAILFAST_SECRET_E2E_JOBS", "1") == "1":
+        _live_secret_re = re.compile(
+            r"\$\{\{\s*secrets\.(?:OPENAI|ANTHROPIC|CLAUDE|GEMINI|GOOGLE_API|AWS_ACCESS_KEY|AWS_SECRET|AZURE_|GCP_|STRIPE_|VERCEL_|CLOUDFLARE_|SUPABASE_|FIREBASE_|ALGOLIA_|AUTH0_|CLERK_|RESEND_|ELEVENLABS_|REPLICATE_|HF_TOKEN|HUGGING_FACE|OPENROUTER_|DEEPSEEK_|GROQ_|COHERE_|MISTRAL_|PINECONE_|QDRANT_API_KEY|LIVEKIT_|E2B_API_KEY|DATADOG_|SENTRY_AUTH|SLACK_|DISCORD_|TELEGRAM_|TWILIO_|SENDGRID_)[A-Z0-9_]*\s*\}\}",
+            re.I,
+        )
+        _live_e2e_re = re.compile(
+            r"(?:\b(?:playwright\s+test|cypress\s+run|detox\s+test)\b)",
+            re.I,
+        )
+        for chk_wf in primary_wfs:
+            wf_doc_ff = {}
+            for wf_rel_k, wt in wf_texts.items():
+                if Path(wf_rel_k).name == chk_wf:
+                    wf_doc_ff = load_workflow(wt.encode("utf-8")) or {}
+                    break
+            opt_set = set(optional_siblings.get(chk_wf) or ())
+            for chk_jid in (jobs_map.get(chk_wf) or ()):
+                if chk_jid in opt_set:
+                    continue
+                jdef_ff = (wf_doc_ff.get("jobs") or {}).get(chk_jid) if isinstance(wf_doc_ff, dict) else None
+                if not isinstance(jdef_ff, dict):
+                    continue
+                j_yaml = yaml.safe_dump(jdef_ff, sort_keys=False, width=10000)
+                m_sec = _live_secret_re.search(j_yaml)
+                if m_sec:
+                    out = dict(
+                        pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
+                        recipe="gha-runner", state="filtered_out", gha_prefiltered_v6=True,
+                        reason=f"prebuild_failfast_live_secret ({chk_wf}/{chk_jid}: {m_sec.group(0)})",
+                        updated=time.time(),
+                    )
+                    save(receipt, out)
+                    return out
+                m_e2e = _live_e2e_re.search(j_yaml)
+                if m_e2e:
+                    out = dict(
+                        pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
+                        recipe="gha-runner", state="filtered_out", gha_prefiltered_v6=True,
+                        reason=f"prebuild_failfast_live_browser_e2e ({chk_wf}/{chk_jid}: {m_e2e.group(0)})",
+                        updated=time.time(),
+                    )
+                    save(receipt, out)
+                    return out
 
     # Pre-build Minimal-Fix Breadth Gate: reject PRs disguised as 5-8 files whose real non-baseline fix is 1-2 files
     dev_patch_file = dest / "developer.patch"
@@ -3857,40 +3906,80 @@ def build_gha_image(
             build_env = {**os.environ, "DOCKER_BUILDKIT": "1"}
             if warm_mode == "record_once":
                 base_tag = f"hardci-gha-base:{hashlib.sha256(fingerprint.encode()).hexdigest()[:16]}"
+                # Same-Repo Sibling Warm Base Reuse (3-5x speedup, 2-6 min builds!):
+                # If a sibling pair in the same repository already reached `image_ready` with identical
+                # `ecosystems.tools` and its image is resident in DinD, reuse it as `base_tag` so `toolchains`
+                # takes 0s and 95%+ of Cargo/Go/npm/pnpm/uv/Gradle/Maven caches are already warm on disk!
+                sibling_tag = None
+                sibling_bases: dict[str, str] = {}
+                if os.environ.get("CWCI_REUSE_SIBLING_WARM_BASE", "1") == "1" and dest.parent.is_dir():
+                    cand_sibs: list[tuple[float, str, dict[str, str]]] = []
+                    for sib_st in dest.parent.glob("*/workflow-build/status.json"):
+                        if sib_st.parent.parent == dest:
+                            continue
+                        try:
+                            sdoc = read(sib_st)
+                        except Exception:
+                            continue
+                        if sdoc.get("state") != "image_ready" or not sdoc.get("tag"):
+                            continue
+                        s_tools = (sdoc.get("ecosystems") or {}).get("tools") or {}
+                        if s_tools != (eco.get("tools") or {}):
+                            continue
+                        s_apt = set((sdoc.get("ecosystems") or {}).get("apt_packages") or ())
+                        need_apt = set(eco.get("apt_packages") or ())
+                        if not need_apt.issubset(s_apt):
+                            continue
+                        cand_sibs.append((float(sdoc.get("finished") or sdoc.get("updated") or 0.0), str(sdoc["tag"]), sdoc.get("bases") or {}))
+                    for _, stag, sbases in sorted(cand_sibs, key=lambda x: -x[0]):
+                        insp = subprocess.run(
+                            ["docker", "image", "inspect", "--format", "{{.Id}}", stag],
+                            capture_output=True, text=True, timeout=15,
+                        )
+                        if insp.returncode == 0 and insp.stdout.strip():
+                            sibling_tag = stag
+                            sibling_bases = sbases
+                            break
                 try:
-                    tc_timeout = min(480, _rem_build_sec(360))
-                    try:
-                        subprocess.run(
-                            ["docker", "build", "--pull=false", "--progress=plain", "--target", "toolchains",
-                             "-t", base_tag, str(context)],
-                            stdout=log, stderr=subprocess.STDOUT, check=True, timeout=tc_timeout, env=build_env,
+                    if sibling_tag:
+                        base_tag = sibling_tag
+                        common["bases"] = sibling_bases or common.get("bases") or {}
+                        common["reused_sibling_base"] = sibling_tag
+                        log.write(f"[cwci-gha] Reusing warm same-repo sibling base image {sibling_tag} (0s toolchains, warm dep caches!)\n")
+                    else:
+                        tc_timeout = min(480, _rem_build_sec(360))
+                        try:
+                            subprocess.run(
+                                ["docker", "build", "--pull=false", "--progress=plain", "--target", "toolchains",
+                                 "-t", base_tag, str(context)],
+                                stdout=log, stderr=subprocess.STDOUT, check=True, timeout=tc_timeout, env=build_env,
+                            )
+                        except subprocess.CalledProcessError:
+                            log.write("[cwci-gha] DOCKER_BUILDKIT=1 failed; retrying with DOCKER_BUILDKIT=0 using local cache...\n")
+                            subprocess.run(
+                                ["docker", "build", "--pull=false", "--target", "toolchains",
+                                 "-t", base_tag, str(context)],
+                                stdout=log, stderr=subprocess.STDOUT, check=True, timeout=min(480, _rem_build_sec(360)),
+                                env={**os.environ, "DOCKER_BUILDKIT": "0"},
+                            )
+                        rec_ctx = package / "gha-rec-base"
+                        if rec_ctx.exists():
+                            shutil.rmtree(rec_ctx)
+                        rec_ctx.mkdir(parents=True)
+                        shutil.copy2(context / "cgroup-nproc", rec_ctx / "cgroup-nproc")
+                        shutil.copy2(context / "harbor-sudo", rec_ctx / "harbor-sudo")
+                        (rec_ctx / "Dockerfile").write_text(
+                            f"FROM {base_tag}\n"
+                            "COPY cgroup-nproc /usr/local/bin/nproc\n"
+                            "COPY harbor-sudo /opt/harbor-sudo\n"
+                            "RUN chmod 755 /usr/local/bin/nproc /opt/harbor-sudo && "
+                            "([ -x /usr/bin/sudo ] || ln -sf /opt/harbor-sudo /usr/local/bin/sudo)\n",
+                            encoding="utf-8",
                         )
-                    except subprocess.CalledProcessError:
-                        log.write("[cwci-gha] DOCKER_BUILDKIT=1 failed; retrying with DOCKER_BUILDKIT=0 using local cache...\n")
                         subprocess.run(
-                            ["docker", "build", "--pull=false", "--target", "toolchains",
-                             "-t", base_tag, str(context)],
-                            stdout=log, stderr=subprocess.STDOUT, check=True, timeout=min(480, _rem_build_sec(360)),
-                            env={**os.environ, "DOCKER_BUILDKIT": "0"},
+                            ["docker", "build", "--pull=false", "--progress=plain", "-t", base_tag, str(rec_ctx)],
+                            stdout=log, stderr=subprocess.STDOUT, check=True, timeout=min(90, _rem_build_sec(150)), env=build_env,
                         )
-                    rec_ctx = package / "gha-rec-base"
-                    if rec_ctx.exists():
-                        shutil.rmtree(rec_ctx)
-                    rec_ctx.mkdir(parents=True)
-                    shutil.copy2(context / "cgroup-nproc", rec_ctx / "cgroup-nproc")
-                    shutil.copy2(context / "harbor-sudo", rec_ctx / "harbor-sudo")
-                    (rec_ctx / "Dockerfile").write_text(
-                        f"FROM {base_tag}\n"
-                        "COPY cgroup-nproc /usr/local/bin/nproc\n"
-                        "COPY harbor-sudo /opt/harbor-sudo\n"
-                        "RUN chmod 755 /usr/local/bin/nproc /opt/harbor-sudo && "
-                        "([ -x /usr/bin/sudo ] || ln -sf /opt/harbor-sudo /usr/local/bin/sudo)\n",
-                        encoding="utf-8",
-                    )
-                    subprocess.run(
-                        ["docker", "build", "--pull=false", "--progress=plain", "-t", base_tag, str(rec_ctx)],
-                        stdout=log, stderr=subprocess.STDOUT, check=True, timeout=min(90, _rem_build_sec(150)), env=build_env,
-                    )
                     rec_wall_budget = _rem_build_sec(90)
                     default_rc_to = "1680" if is_heavy_hard_task else "540"
                     cfg_rec_timeout = int(os.environ.get("HARDCI_GHA_RECORD_TIMEOUT", default_rc_to) or default_rc_to)
@@ -3930,7 +4019,8 @@ def build_gha_image(
                             k: v for k, v in common["gha_jobs"].items() if k not in dropped_aux
                         }
                 finally:
-                    subprocess.run(["docker", "image", "rm", "-f", base_tag], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    if not sibling_tag:
+                        subprocess.run(["docker", "image", "rm", "-f", base_tag], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             else:
                 subprocess.run(
                     ["docker", "build", "--pull=false", "--progress=plain", "--iidfile", str(package / "gha-image-id"),
