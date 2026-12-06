@@ -1096,6 +1096,28 @@ jobs:
             self.assertNotIn("assemble-js-packages", norm["jobs"])
             self.assertNotIn("test-js-packages", norm["jobs"])
 
+    def test_v724_prompt_packet_prioritizes_core_diff_ahead_of_locales(self):
+        from cwci.auditor import Citations
+
+        locale_hunk = "diff --git a/client/i18n/locales/zh-TW.ts b/client/i18n/locales/zh-TW.ts\n" + "\n".join(
+            [f"+export const msg_{i} = 'translation line {i} ' + 'x' * 80;" for i in range(400)]
+        )
+        core_hunk = "diff --git a/engine/scheduler.rs b/engine/scheduler.rs\n+pub fn fix_deadlock() -> bool { true }\n"
+        pkt = {
+            "title": "fix deadlock",
+            "repository": "org/demo",
+            "wrong": "a" * 40,
+            "right": "b" * 40,
+            "diagnostics": ["panic in scheduler"],
+            "logs": ["panic in scheduler"],
+            "diff": locale_hunk + "\n" + core_hunk,
+            "source_context": [],
+        }
+        c = Citations(pkt)
+        out = c.prompt_packet(max_json_bytes=30000)
+        self.assertIn("engine/scheduler.rs", out["diff"])
+        self.assertIn("fix_deadlock", out["diff"])
+
 
 if __name__ == "__main__":
     import unittest

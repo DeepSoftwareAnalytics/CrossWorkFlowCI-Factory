@@ -281,8 +281,36 @@ class Citations:
             if k not in ordered and k not in ("diff", "source_context"):
                 ordered[k] = v
 
-        # Allocate up to 52KB for diff FIRST so D IDs are always present
-        diff_lines = list(self.diff_lines)
+        # Allocate up to 52KB for diff FIRST so D IDs are always present.
+        # v7.24: Prioritize core non-locale/non-snapshot/non-doc source file hunks ahead of
+        # verbose translation/i18n/snapshot/json/doc files so large PRs never clip core code D IDs.
+        _low_prio_diff_re = re.compile(
+            r"(?:^|/)(?:locales?|i18n|translations?|lang|__snapshots__|testdata|fixtures|docs?|changelog)/|"
+            r"\.(?:snap|po|pot|mo|md|rst|txt|svg|lock|csv|tsv|min\.js|min\.css)$|"
+            r"(?:^|/)(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|Cargo\.lock|uv\.lock|composer\.lock)$",
+            re.I,
+        )
+        raw_diff_lines = list(self.diff_lines)
+        sections: list[tuple[int, int, list[str]]] = []
+        cur_sec: list[str] = []
+        cur_prio = 0
+        for ln in raw_diff_lines:
+            if "diff --git " in ln:
+                if cur_sec:
+                    sections.append((cur_prio, len(sections), cur_sec))
+                cur_sec = [ln]
+                m_path = re.search(r"diff --git a/\S+ b/(\S+)", ln)
+                fpath = m_path.group(1) if m_path else ""
+                cur_prio = 1 if (fpath and _low_prio_diff_re.search(fpath)) else 0
+            else:
+                cur_sec.append(ln)
+        if cur_sec:
+            sections.append((cur_prio, len(sections), cur_sec))
+        if len(sections) > 1 and any(p == 1 for p, _, _ in sections):
+            sections.sort(key=lambda item: (item[0], item[1]))
+            diff_lines = [ln for _, _, sec in sections for ln in sec]
+        else:
+            diff_lines = raw_diff_lines
         base_bytes = len(json.dumps(dict(ordered, diff="", source_context=[]), ensure_ascii=False).encode("utf-8"))
         diff_budget = min(52000, max(16000, max_json_bytes - base_bytes - 16000))
         kept_diff = []
