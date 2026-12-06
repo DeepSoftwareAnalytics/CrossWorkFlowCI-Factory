@@ -760,6 +760,12 @@ class SourceScopeTest(unittest.TestCase):
         self.assertIn("pip download -d /opt/wheels", sh)
         self.assertIn("uv python install", sh)
         self.assertIn("ln -sf {} /opt/wheels/", sh)
+        # v7.08: pnpm fetch and npm ci MUST run even when CWCI_IN_RECORD_ONCE=1 (CWCI_GHA_FAST_WARM=1)
+        self.assertIn("ln -sfn /opt/npm-cache /root/.npm", sh)
+        self.assertIn("--cache /opt/npm-cache", sh)
+        for line in sh.splitlines():
+            if "pnpm fetch" in line or "npm ci" in line:
+                self.assertNotIn("CWCI_IN_RECORD_ONCE", line)
 
     def test_v707_pass_rate_crusher_service_and_multijob_priority(self):
         svc_monster = {

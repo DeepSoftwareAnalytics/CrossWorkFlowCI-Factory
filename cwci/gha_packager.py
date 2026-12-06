@@ -512,15 +512,15 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
         lines.append("find /opt/pip-cache /root/.cache/pip /opt/eco-cache/uv -type f \\( -name '*.whl' -o -name '*.tar.gz' \\) -exec ln -sf {} /opt/wheels/ \\; 2>/dev/null || true")
     if "node" in tools:
         lines.append("echo '[cwci-gha-warm] Warming Node/pnpm/yarn caches...'")
+        lines.append("mkdir -p /opt/npm-cache /opt/npm-cache/pnpm-store /opt/npm-cache/yarn && rm -rf /root/.npm && ln -sfn /opt/npm-cache /root/.npm")
         if eco.get("has_pnpm"):
             lines.append(
-                "if [ \"${CWCI_IN_RECORD_ONCE:-0}\" != \"1\" ]; then "
                 "for _pl in $(find . -maxdepth 3 -name pnpm-lock.yaml -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' 2>/dev/null | sort); do "
                 "_pdir=$(dirname \"$_pl\"); "
                 "(command -v pnpm >/dev/null 2>&1 || corepack enable || npm install -g pnpm || true); "
                 "(cd \"$_pdir\" && (timeout 150 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 || timeout 150 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store || true) && "
                 "(timeout 150 pnpm install --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store || timeout 150 pnpm install --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store || true)); "
-                "done; fi"
+                "done"
             )
         if eco.get("has_yarn"):
             lines.append(
@@ -531,11 +531,10 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
                 "done"
             )
         lines.append(
-            "if [ \"${CWCI_IN_RECORD_ONCE:-0}\" != \"1\" ]; then "
             "for _nl in $(find . -maxdepth 3 -name package-lock.json -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' 2>/dev/null | sort); do "
             "_ndir=$(dirname \"$_nl\"); "
-            "(cd \"$_ndir\" && (timeout 150 npm ci --ignore-scripts || timeout 150 npm install --ignore-scripts || true)); "
-            "done; fi"
+            "(cd \"$_ndir\" && (timeout 150 npm ci --ignore-scripts --cache /opt/npm-cache || timeout 150 npm install --ignore-scripts --cache /opt/npm-cache || true)); "
+            "done"
         )
     if eco.get("has_bun"):
         lines.append("echo '[cwci-gha-warm] Installing Bun and warming bun cache...'")
