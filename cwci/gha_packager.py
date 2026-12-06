@@ -2236,8 +2236,13 @@ PY_GRADLE_DIST
   done
 fi
 if command -v uv >/dev/null 2>&1 && find /_rec/repo -maxdepth 3 -name uv.lock 2>/dev/null | grep -q .; then
-  for _pyv in $(grep -rhoE 'python-version:[[:space:]]*.?[0-9]+\.[0-9]+' /_rec/repo/.github 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | sort -u | head -n 3); do
+  _uv_pyvs=$(grep -rhoE 'python-version:[[:space:]]*.?[0-9]+\.[0-9]+' /_rec/repo/.github 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | sort -u | head -n 3)
+  for _pyv in $_uv_pyvs; do
     UV_OFFLINE=0 UV_PYTHON_INSTALL_DIR="/opt/eco-cache/uv-python" timeout 120 uv python install "$_pyv" || true
+  done
+  (cd /_rec/repo && UV_OFFLINE=0 UV_CACHE_DIR="${{UV_CACHE_DIR:-/opt/eco-cache/uv}}" timeout 240 uv sync --locked --all-packages --all-groups >/dev/null 2>&1 || UV_OFFLINE=0 UV_CACHE_DIR="${{UV_CACHE_DIR:-/opt/eco-cache/uv}}" timeout 240 uv sync --all-packages --all-groups >/dev/null 2>&1 || UV_OFFLINE=0 UV_CACHE_DIR="${{UV_CACHE_DIR:-/opt/eco-cache/uv}}" timeout 180 uv sync --all-groups >/dev/null 2>&1 || true)
+  for _pyv in $_uv_pyvs; do
+    (cd /_rec/repo && UV_OFFLINE=0 UV_PYTHON="$_pyv" UV_CACHE_DIR="${{UV_CACHE_DIR:-/opt/eco-cache/uv}}" timeout 180 uv sync --locked --all-packages --all-groups >/dev/null 2>&1 || UV_OFFLINE=0 UV_PYTHON="$_pyv" UV_CACHE_DIR="${{UV_CACHE_DIR:-/opt/eco-cache/uv}}" timeout 180 uv sync --all-packages --all-groups >/dev/null 2>&1 || true)
   done
   if grep -rq 'lowest-direct' /_rec/repo/.github 2>/dev/null; then
     _def_pyv=$(grep -rhoE 'default:[[:space:]]*.?[0-9]+\.[0-9]+' /_rec/repo/.github/actions 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -n 1)
