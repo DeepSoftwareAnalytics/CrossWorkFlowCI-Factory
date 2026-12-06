@@ -508,7 +508,8 @@ def _normalize_steps(
                         r"|go\s+run\s+\S*modernize@\S+"
                         r"|corepack\s+(?:enable|prepare)\b"
                         r"|(?:pnpm\s+(?:dlx\s+pnpm@\S+\s+[^\n]*\b)?audit|npm\s+audit|yarn\s+(?:npm\s+)?audit)\b"
-                        r"|(?:osv-scanner|govulncheck|cargo\s+audit|cargo\s+deny\s+check\s+advisories)\b)",
+                        r"|(?:osv-scanner|govulncheck|cargo\s+audit|cargo\s+deny\s+check\s+advisories)\b"
+                        r"|(?:sudo\s+)?(?:\./)?\.github/workflows/[A-Za-z0-9_.-]*deps-apt[A-Za-z0-9_.-]*\.sh\b)",
                         s,
                     ):
                         lines.append(f"echo '[cwci offline R4] pre-baked toolchain/pkg skipped: {s.replace(chr(39), '')}'")

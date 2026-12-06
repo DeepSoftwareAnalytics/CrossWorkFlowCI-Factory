@@ -2247,6 +2247,13 @@ fi
 if ! ls /var/lib/apt/lists/*_Packages >/dev/null 2>&1; then
   apt-get -o Acquire::Retries=3 update -qq >/dev/null 2>&1 || true
 fi
+for _apt_sh in /_rec/repo/.github/workflows/*deps-apt*.sh; do
+  [ -f "$_apt_sh" ] && (cd /_rec/repo && DEBIAN_FRONTEND=noninteractive timeout 240 bash "$_apt_sh" || true)
+done
+for _mvnw in $(find /_rec/repo -maxdepth 3 -name mvnw 2>/dev/null); do
+  _mdir=$(dirname "$_mvnw")
+  (cd "$_mdir" && chmod +x ./mvnw && timeout 180 ./mvnw --version >/dev/null 2>&1 || true)
+done
 (cd /_rec/repo && CWCI_IN_RECORD_ONCE=1 bash /_cwci_stage/warm-gha.sh) || true
 git -C /_rec/repo checkout -- . 2>/dev/null || true
 if [ -d /_cwci_stage/norm_local_actions ]; then
