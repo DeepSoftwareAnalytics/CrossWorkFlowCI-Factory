@@ -1695,6 +1695,19 @@ def run_image_queue(follow, *, workers_override=None, boost=False):
                     continue
                 if row.get("non_test_files_count") is not None and min_b_files > 0 and int(row.get("non_test_files_count") or 0) < min_b_files:
                     continue
+                # Triple-fail historical filter: zero-test-edit (`tL==0`) + single-job + non-kernel + <350L tasks
+                # historically pass 100% across all 3 GLM-5.3 settings; skip to reserve build slots for harder tasks.
+                if (
+                    os.environ.get("CWCI_SKIP_ZERO_TEST_SINGLE_JOB_EASY", "1") == "1"
+                    and row.get("test_lines_count") is not None
+                    and int(row.get("test_lines_count") or 0) == 0
+                    and not row.get("multi_failed_jobs")
+                    and len(row.get("workflows") or ()) <= 1
+                    and not row.get("has_service_sidecar")
+                    and not row.get("is_deep_kernel")
+                    and int(row.get("non_test_lines_count") or 0) < 350
+                ):
+                    continue
                 block_reason = flaky_blocked.get(row["repository"].casefold(), "")
                 if block_reason and not block_reason.startswith(("flaky_semantic", "repeated_eval_failures")):
                     continue
@@ -1784,6 +1797,9 @@ def run_image_queue(follow, *, workers_override=None, boost=False):
                     min_cat_active = min((active_cats.get(c, 0) for c in cats), default=0) if cats else 0
                     nt_lines = int(r.get("non_test_lines_count") or 0)
                     nt_files = int(r.get("non_test_files_count") or 0)
+                    t_lines = int(r.get("test_lines_count") or 0)
+                    is_kernel = bool(r.get("is_deep_kernel"))
+                    has_svc = bool(r.get("has_service_sidecar"))
                     streak = int(r.get("fail_streak", 1) or 1)
                     multi_jobs = bool(r.get("multi_failed_jobs")) or len(r.get("workflows") or ()) >= 2
                     cross_mod = bool(r.get("cross_arch_or_multimod") or r.get("cross_layer_edit"))
@@ -1792,11 +1808,13 @@ def run_image_queue(follow, *, workers_override=None, boost=False):
                     except (TypeError, ValueError):
                         disjoint_ratio = 0.0
                     is_triple_fail_elite = (
-                        (nt_lines >= 200 and nt_files >= 5)
-                        or (streak >= 2 and nt_lines >= 120 and nt_files >= 3)
-                        or (multi_jobs and (nt_lines >= 150 or nt_files >= 5))
-                        or (disjoint_ratio >= 0.4 and nt_lines >= 150 and nt_files >= 4)
-                        or (cross_mod and nt_lines >= 180 and nt_files >= 4)
+                        (nt_lines >= 350 and nt_files >= 4)
+                        or (multi_jobs and nt_lines >= 200 and nt_files >= 3)
+                        or (has_svc and nt_lines >= 150)
+                        or (is_kernel and nt_lines >= 150 and t_lines >= 20)
+                        or (streak >= 2 and nt_lines >= 180 and nt_files >= 4)
+                        or (disjoint_ratio >= 0.4 and nt_lines >= 200 and nt_files >= 4)
+                        or (cross_mod and nt_lines >= 250 and nt_files >= 4)
                     )
                     diff_tier = (
                         0 if (is_triple_fail_elite and has_warm_sib)

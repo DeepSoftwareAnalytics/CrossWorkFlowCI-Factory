@@ -1502,6 +1502,11 @@ def collect(*, publish=True):
         item["non_test_files_count"] = max(int(item.get("non_test_files_count", 0) or 0), len(nt_files))
         if nt_lines is not None:
             item["non_test_lines_count"] = max(int(item.get("non_test_lines_count", 0) or 0), int(nt_lines))
+        test_only_files = [p for p in changed_map if p not in nt_files and TESTFILE.search(p)] if changed_map else []
+        test_only_lines = sum(int(changed_map.get(p, 0) or 0) for p in test_only_files) if changed_map else 0
+        item["test_files_count"] = max(int(item.get("test_files_count", 0) or 0), len(test_only_files))
+        item["test_lines_count"] = max(int(item.get("test_lines_count", 0) or 0), int(test_only_lines))
+        item["is_deep_kernel"] = bool(item.get("is_deep_kernel", False) or is_deep_kernel)
         item["single_file_core"] = bool(item.get("single_file_core", False) or single_file_core_ok)
         item.setdefault("_nt_files", set()).update(nt_files)
         log_txt = _candidate_failure_log_text(task, log_text_cache)
@@ -2157,9 +2162,10 @@ Return simple (DO NOT mark hard) whenever ANY of the following high-signal local
 CRITICAL `no_piggyback_feature` RULE: If the repair commit or newly added/modified tests bundle genuinely unrelated new
 user-facing features or unrelated new CLI/API capabilities tacked onto a tiny fix (for example: forcing a passing
 `redis.incr()` call to be rewritten into a `redis.multi()` pipeline, or tacking new routing/ACL features onto a 3-line
-nil guard), return decision="outside_scope" and document the piggybacked feature in incidental_changes. Do NOT reject
-legitimate multi-file bug-fix refactors, shared helper extractions, or interface updates that are cohesively part of
-fixing the root cause across modules.
+nil guard), return decision="outside_scope" and document the piggybacked feature in incidental_changes. Do NOT reject legitimate multi-file bug-fix refactors, shared helper extractions, cohesive large-scale architectural
+bug fixes (350-3000+ lines across 5+ modules/packages), or interface updates that are cohesively part of fixing the
+root cause across modules; large cohesive cross-package fixes with multi-job or behavioral test verification are
+prime decision="hard" candidates.
 For EACH adjacent edge specify its producer, consumer, the value/condition transmitted and how it
 causes the next observable behavior. Cite an exact substantive source line at its path and side,
 from an authenticated snippet or a diff hunk on that side. Cite distinct lines for distinct edges.
@@ -2275,9 +2281,9 @@ def semantic_packet_evidence(row, minimum):
             full_diag = "\n".join([*fragments, *snippets])
             parsed_files = diff_files(diff)
             excerpts = contexts(row, reader, parsed_files, full_diag)
-            clipped_diff = prioritize_diff(diff, full_diag, 80000)
+            clipped_diff = prioritize_diff(diff, full_diag, 95000)
             packet = dict(title=c.get("title",""), repository=row["repository"], wrong=row["wrong"], right=row["right"],
-                          diff=clipped_diff, diff_clipped=len(diff)>80000, logs=snippets, diagnostics=list(dict.fromkeys(fragments)), source_context=excerpts,
+                          diff=clipped_diff, diff_clipped=len(diff)>95000, logs=snippets, diagnostics=list(dict.fromkeys(fragments)), source_context=excerpts,
                           visible_effective_lines=visible, source_deferred=reader.remote_deferred)
             if suppression_paths:
                 packet["suppression_paths"] = suppression_paths
