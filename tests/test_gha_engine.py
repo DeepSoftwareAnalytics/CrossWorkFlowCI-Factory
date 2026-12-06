@@ -1744,6 +1744,33 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             gc_src = inspect.getsource(gc)
             self.assertIn('_read_json(a, {}).get("status") == "accepted" and (now - a.stat().st_mtime) < 14400', gc_src)
 
+    def test_v651_monster_task_difficulty_floors_and_bonus(self) -> None:
+        import json
+        from cwci.auditor import hard_topology_dispatch_bonus
+
+        pol = json.loads((Path(__file__).resolve().parents[1] / "configs" / "policy.json").read_text(encoding="utf-8"))
+        self.assertGreaterEqual(pol["minimum_non_test_files"], 4)
+        self.assertGreaterEqual(pol["minimum_non_test_lines"], 80)
+        self.assertGreaterEqual(pol["maximum_ci_job_duration_sec"], 1800)
+
+        monster_crystal = {
+            "repository": "graphile/crystal",
+            "workflows": {".github/workflows/lint.yml": "p"},
+            "non_test_files_count": 7,
+            "non_test_lines_count": 1174,
+            "multi_failed_jobs": True,
+            "log_patch_disjoint_ratio": 0.43,
+        }
+        small_oo = {
+            "repository": "nvidia-nemo/labs-oo-agents",
+            "workflows": {".github/workflows/ci.yml": "p"},
+            "non_test_files_count": 3,
+            "non_test_lines_count": 22,
+            "fail_streak": 2,
+            "log_patch_disjoint_ratio": 0.66,
+        }
+        self.assertGreater(hard_topology_dispatch_bonus(monster_crystal), hard_topology_dispatch_bonus(small_oo) + 30.0)
+
 
 if __name__ == "__main__":
     unittest.main()

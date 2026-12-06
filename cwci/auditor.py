@@ -1011,6 +1011,26 @@ def hard_topology_dispatch_bonus(row: dict) -> float:
     if str(row.get("repository", "")).casefold() in SYSTEM_SEED_REPOS:
         bonus += 8.0
 
+    # Strongly prioritize #08-caliber large multi-file non-test diffs where 150-step agents fail
+    nt_lines_raw = row.get("non_test_lines_count")
+    nt_files_raw = row.get("non_test_files_count")
+    if nt_lines_raw is not None:
+        ntl = int(nt_lines_raw or 0)
+        if ntl >= 300:
+            bonus += 28.0
+        elif ntl >= 150:
+            bonus += 20.0
+        elif ntl >= 80:
+            bonus += 12.0
+        elif 0 < ntl < 50:
+            bonus -= 18.0
+    if nt_files_raw is not None:
+        ntf = int(nt_files_raw or 0)
+        if ntf >= 6:
+            bonus += 12.0
+        elif ntf >= 4:
+            bonus += 6.0
+
     # Demote 1-shot, single-workflow, single-job, zero-service tasks whose failure log directly pinpoints edited files
     if streak <= 1 and wf_cnt <= 1 and not multi_jobs and not has_svc:
         try:
@@ -1200,10 +1220,8 @@ def collect(*, publish=True):
         single_file_core_ok = bool(
             len(nt_files) == 1
             and nt_lines is not None
-            and (
-                (is_seed_repo and nt_lines >= 4)
-                or (nt_lines >= 60 and any(CORE_ENGINE_PATH_RE.search(p) for p in nt_files))
-            )
+            and nt_lines >= max(60, min_non_test_lines)
+            and any(CORE_ENGINE_PATH_RE.search(p) for p in nt_files)
         )
         if repair_id not in accepted_keys:
             if repo_cf in policy_exclude_repos:
@@ -1236,7 +1254,7 @@ def collect(*, publish=True):
                 if len(nt_files) < min_non_test_files and not single_file_core_ok:
                     excluded_few_files += 1
                     continue
-            eff_min_nt_lines = min(min_non_test_lines, 4) if is_seed_repo else min_non_test_lines
+            eff_min_nt_lines = min_non_test_lines if min_non_test_lines >= 60 else (min(min_non_test_lines, 4) if is_seed_repo else min_non_test_lines)
             if eff_min_nt_lines > 0 and changed_map and nt_lines is not None:
                 if nt_lines < eff_min_nt_lines:
                     excluded[key] = nt_lines

@@ -3215,6 +3215,46 @@ def build_gha_image(
             jobs_map[awf] = aux_jobs[awf]
     all_wfs = list(primary_wfs) + [w for w in aux_wfs if w not in primary_wfs]
 
+    # Reject pure 1-workflow, 1-job compile-only checks (`npm run build*`, `cargo build`, `go build`, `cmake --build` with zero tests/depcheck)
+    # where 150-step coding agents trivially fix compiler file:line errors without behavioral test verification (unless massive >=400L refactor).
+    if (
+        os.environ.get("CWCI_REJECT_COMPILE_ONLY_SINGLE_JOB", "1") == "1"
+        and len(all_wfs) == 1
+        and int(row.get("non_test_lines_count") or 0) < 400
+    ):
+        only_wf = all_wfs[0]
+        only_jids = list(jobs_map.get(only_wf) or ())
+        if len(only_jids) == 1:
+            wf_doc_chk = {}
+            for wf_rel_k, wt in wf_texts.items():
+                if Path(wf_rel_k).name == only_wf:
+                    wf_doc_chk = load_workflow(wt.encode("utf-8")) or {}
+                    break
+            jdef_chk = (wf_doc_chk.get("jobs") or {}).get(only_jids[0]) if isinstance(wf_doc_chk, dict) else None
+            if isinstance(jdef_chk, dict):
+                jblob = yaml.safe_dump(jdef_chk, sort_keys=False)
+                has_test_or_deep_gate = bool(re.search(
+                    r"(?:\b(?:pytest|py\.test|unittest|tox|nox|vitest|jest|mocha|ava|tap|phpunit|pest|rspec|ctest|meson\s+test|nextest|depcheck|knip|madge|loom|miri)\b"
+                    r"|\bcargo\s+(?:test|nextest|clippy)\b"
+                    r"|\bgo\s+(?:test|run\s+[^\n]*test)\b"
+                    r"|\b(?:npm|pnpm|yarn|bun)\s+(?:--[^\s]+\s+)*(?:run\s+)?(?:test|check|typecheck|lint)(?::[A-Za-z0-9_:-]+)?\b"
+                    r"|\b(?:mvn|mvnw|gradle|gradlew)\b[^\n]*\b(?:test|verify|check)\b"
+                    r"|\bdotnet\s+test\b"
+                    r"|\b(?:make|just|task)\s+[^\n]*test"
+                    r"|scripts/(?:test|check)\b)",
+                    jblob,
+                    re.I | re.M,
+                ))
+                if not has_test_or_deep_gate and re.search(r"\b(?:build|compile)\b", only_jids[0] + "\n" + jblob, re.I):
+                    out = dict(
+                        pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
+                        recipe="gha-runner", state="filtered_out", gha_prefiltered_v6=True,
+                        reason=f"single_job_compile_only_too_easy ({only_wf}/{only_jids[0]} executes build without test suite)",
+                        updated=time.time(),
+                    )
+                    save(receipt, out)
+                    return out
+
     matrix_pin = extract_auto_matrix_pin(dest, all_wfs, jobs_map, candidates)
     eco = detect_repo_ecosystems(dest / "source.git", row["wrong"], wf_texts, candidates)
     if repair_doc.get("extra_apt_packages"):
