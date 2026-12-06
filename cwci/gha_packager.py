@@ -2163,8 +2163,17 @@ if command -v rustup >/dev/null 2>&1; then
   for rtgt in $(grep -rhoE 'rustup target add [a-zA-Z0-9._-]+' /_cwci_stage/norm_wf /_rec/repo/.github/workflows 2>/dev/null | awk '{{print $4}}' | sort -u); do
     timeout 180 rustup target add "$rtgt" || true
   done
-  if grep -rq 'wasm32-unknown-unknown' /_rec/repo/Makefile /_rec/repo/.github /_rec/repo/Cargo.toml 2>/dev/null; then
-    timeout 180 rustup target add wasm32-unknown-unknown || true
+  for _wtgt in wasm32-unknown-unknown wasm32-wasip1 wasm32-wasip2 wasm32-wasi; do
+    if grep -rq "$_wtgt" /_rec/repo/Makefile /_rec/repo/.github /_rec/repo/Cargo.toml 2>/dev/null; then
+      timeout 180 rustup target add "$_wtgt" || true
+    fi
+  done
+  if grep -rqE 'cargo[- ]llvm-cov' /_rec/repo/.github /_rec/repo/Makefile 2>/dev/null; then
+    timeout 180 rustup component add llvm-tools-preview || true
+    if ! command -v cargo-llvm-cov >/dev/null 2>&1; then
+      mkdir -p /root/.cargo/bin
+      (curl -fsSL --retry 2 --max-time 60 https://github.com/taiki-e/cargo-llvm-cov/releases/latest/download/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz | tar -xz -C /root/.cargo/bin && chmod +x /root/.cargo/bin/cargo-llvm-cov && ln -sf /root/.cargo/bin/cargo-llvm-cov /usr/local/bin/cargo-llvm-cov) || (timeout 240 cargo install --locked cargo-llvm-cov || true)
+    fi
   fi
 fi
 if command -v python3 >/dev/null 2>&1 && find /_rec/repo -maxdepth 3 \\( -name pyproject.toml -o -name requirements.txt -o -name setup.py \\) 2>/dev/null | grep -q .; then
@@ -2287,7 +2296,7 @@ allprojects {{
   }}
 }}
 CWCI_GW
-  (cd "$_gdir" && chmod +x ./gradlew && GRADLE_USER_HOME="${{GRADLE_USER_HOME:-/root/.gradle}}" timeout 240 ./gradlew --no-daemon -I /tmp/cwci_gradle_warm.init.gradle cwciResolveAllDeps >/dev/null 2>&1 || true)
+  (cd "$_gdir" && chmod +x ./gradlew && GRADLE_USER_HOME="${{GRADLE_USER_HOME:-/root/.gradle}}" timeout 240 ./gradlew --no-daemon --no-configuration-cache -I /tmp/cwci_gradle_warm.init.gradle cwciResolveAllDeps || true)
   rm -f /tmp/cwci_gradle_warm.init.gradle
 done
 (cd /_rec/repo && CWCI_IN_RECORD_ONCE=1 bash /_cwci_stage/warm-gha.sh) || true
