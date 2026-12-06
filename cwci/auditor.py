@@ -805,13 +805,28 @@ def campaign_target_reached(store: Path | None = None, target: int | None = None
     return hold_path.exists()
 
 
+def _evidence_file_exists(raw_path) -> bool:
+    if not isinstance(raw_path, str) or not raw_path:
+        return False
+    p = Path(raw_path)
+    if p.is_file():
+        return True
+    for marker in ("/harvest/", "/harbor-intake/"):
+        idx = raw_path.find(marker)
+        if idx != -1:
+            rel = raw_path[idx + 1:]
+            if (ROOT / rel).is_file():
+                return True
+    return False
+
+
 def difficulty_route(review):
     """Use a pair-specific, evidence-backed decision before allocating a build."""
     if not isinstance(review, dict) or not review.get("reason"):
         return "pending_causal_review"
     evidence = review.get("evidence") or {}
     if not isinstance(evidence, dict) or not all(
-        isinstance(evidence.get(role), str) and Path(evidence[role]).is_file()
+        _evidence_file_exists(evidence.get(role))
         for role in ("failure", "repair")
     ):
         return "pending_causal_review"

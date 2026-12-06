@@ -152,7 +152,8 @@ GHA_MISSING_LIB_OR_TOOL_RE = re.compile(
     r"fatal error:\s*[A-Za-z0-9_./+-]+\.h:\s*No such file or directory|"
     r"(?:/bin/bash|/bin/sh|bash|sh):[^\n]*command not found|"
     r"make:\s*\*\*\*[^\n]*Error 127\b|"
-    r"ImportError:\s*lib[A-Za-z0-9_.+-]+\.so[^\n]*cannot open shared object file)",
+    r"ImportError:\s*lib[A-Za-z0-9_.+-]+\.so[^\n]*cannot open shared object file|"
+    r"UnsatisfiedLinkError:\s*Failed to locate library:\s*lib[A-Za-z0-9_.+-]+\.so)",
     re.I,
 )
 GHA_UNFIXABLE_REPO_NET_FETCH_RE = re.compile(

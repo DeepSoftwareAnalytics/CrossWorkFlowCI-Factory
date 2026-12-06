@@ -947,6 +947,73 @@ class SourceScopeTest(unittest.TestCase):
                 out = miner._rank_discovered_repos(list(samples.keys()))
             self.assertEqual(out, ["active/new-rust"])
 
+    def test_v717_portable_evidence_and_java_unsatisfied_link_and_prejob_filter(self):
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from cwci import auditor, gha_packager, miner
+
+        # 1. Cross-host portable evidence path resolution in difficulty_route
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            f_fail = root / "harvest" / "pairs" / "org__repo" / "a_b_1" / "job-logs" / "1.log.gz"
+            f_rep = root / "harvest" / "pairs" / "org__repo" / "a_b_1" / "comparison-excerpts.diff"
+            f_fail.parent.mkdir(parents=True)
+            f_fail.write_bytes(b"ok")
+            f_rep.write_bytes(b"ok")
+            review = {
+                "decision": "hard",
+                "reason": "Cross-layer state machine bug",
+                "dependency_chain": ["A", "B"],
+                "regression_constraint": "Must preserve invariant",
+                "evidence": {
+                    "failure": "/mnt/other-host/state/harvest/pairs/org__repo/a_b_1/job-logs/1.log.gz",
+                    "repair": "/mnt/other-host/state/harvest/pairs/org__repo/a_b_1/comparison-excerpts.diff",
+                },
+            }
+            with patch.object(auditor, "ROOT", root):
+                self.assertEqual(auditor.difficulty_route(review), "build_ready")
+
+        # 2. Java JNI UnsatisfiedLinkError recognized by GHA_MISSING_LIB_OR_TOOL_RE
+        self.assertIsNotNone(
+            gha_packager.GHA_MISSING_LIB_OR_TOOL_RE.search(
+                "java.lang.UnsatisfiedLinkError: Failed to locate library: libX11.so.6"
+            )
+        )
+
+        # 3. Pre-job filter in miner.inspect_pair skips 1-file patch before fetching jobs
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hstore = root / "harvest"
+            (root / "harbor-intake").mkdir(parents=True)
+            (root / "harbor-intake" / "policy.json").write_text(json.dumps({
+                "existing_pairs": [],
+                "minimum_developer_effective_lines": 60,
+                "minimum_non_test_files": 3,
+                "minimum_non_test_lines": 90,
+            }))
+            patch_1file = "\n".join([f"+def handle_step_{i}(state, value): return state.update({i}, value * 2)" for i in range(95)])
+            compare_resp = {
+                "status": "ahead",
+                "ahead_by": 1,
+                "total_commits": 1,
+                "commits": [{"commit": {"message": "fix core"}, "parents": [{"sha": "0" * 40}]}],
+                "files": [{"filename": "src/only_one.py", "additions": 95, "deletions": 0, "changes": 95, "patch": f"--- a/src/only_one.py\n+++ b/src/only_one.py\n@@ -1,0 +1,95 @@\n{patch_1file}"}],
+            }
+            calls = []
+            def fake_fetch(ep):
+                calls.append(ep)
+                if "/compare/" in ep:
+                    return compare_resp
+                raise AssertionError(f"Should not fetch jobs/logs for 1-file PR: {ep}")
+            bad = {"id": 1, "head_sha": "a" * 40, "run_attempt": 1, "event": "pull_request", "head_branch": "feat"}
+            good = {"id": 2, "head_sha": "b" * 40, "run_attempt": 1, "event": "pull_request", "head_branch": "feat"}
+            with patch.object(miner, "ROOT", root), patch.object(miner, "HARVEST_STORE", hstore), patch.object(miner, "STORE", hstore / "readonly-scan"), patch.object(miner, "CACHE", hstore / "cache"):
+                ok = miner.inspect_pair("org/demo", {"id": 9, "path": ".github/workflows/ci.yml"}, bad, good, fetch=fake_fetch)
+            self.assertFalse(ok)
+            self.assertTrue(all("/jobs" not in c for c in calls))
+            ass = json.loads((hstore / "pairs" / "org__demo" / f"{'a'*40}_{'b'*40}_9" / "assessment.json").read_text())
+            self.assertIn("fewer than 2 non-test substantive files", ass["reason"])
+
 
 if __name__ == "__main__":
     import unittest

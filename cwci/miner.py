@@ -1107,6 +1107,24 @@ def inspect_pair(repo, w, bad, good, fetch=api, meta=None):
         minimum = line_minimum(repo, a, b, prior_pairs)
     if minimum > 0 and ceiling is not None and ceiling < minimum:
         return skip(f"fewer than {minimum} effective lines")
+    if (
+        policy
+        and (pair_id not in policy.get("existing_pairs", []) or pair_id in policy.get("reopened_pairs", []))
+        and changed
+    ):
+        min_nt_files = int(policy.get("minimum_non_test_files", 0) or 0)
+        min_nt_lines = int(policy.get("minimum_non_test_lines", 0) or 0)
+        if min_nt_files >= 2 and min_nt_lines >= 60:
+            from cwci.auditor import non_test_changed_files
+            nt_files = non_test_changed_files({"changed": changed, "raw_changed_files": raw_changed_files})
+            nt_lines = sum(int(changed.get(p, 0) or 0) for p in nt_files)
+            if not nt_files:
+                return skip("test-only or non-substantive patch")
+            if len(nt_files) < 2:
+                return skip(f"fewer than 2 non-test substantive files ({len(nt_files)})")
+            eff_floor = min(80, min_nt_lines)
+            if nt_lines < eff_floor:
+                return skip(f"fewer than {eff_floor} non-test effective lines ({nt_lines})")
     workflow_changed = any(line.startswith("diff --git ") and line.partition(" b/")[2] == w["path"]
                            for line in patch.splitlines())
     if previous.get("reason") == "missing actionable matching failure" and not workflow_changed:
