@@ -238,7 +238,33 @@ def _commit_if_dirty(repo_dir: Path, message: str) -> None:
         )
 
 
+def _strip_unapplicable_binary_sections(patch_text: str) -> str:
+    """Drop `Binary files ... differ` stub diffs lacking a `GIT binary patch` payload.
+
+    When an agent leaves compiled artifacts (e.g. `.whl`, `.so`, `.node`, `.pyc`) in
+    `/app`, `git diff` without `--binary` emits stub headers that make `git apply`
+    abort with `cannot apply binary patch ... without full index line`. Stripping
+    those unapplicable stubs lets `git apply` evaluate all real text source edits.
+    """
+    if "Binary files " not in patch_text:
+        return patch_text
+    parts = re.split(r"(?m)(?=^diff --git )", patch_text)
+    kept: list[str] = []
+    for part in parts:
+        if not part:
+            continue
+        if (
+            part.startswith("diff --git ")
+            and re.search(r"(?m)^Binary files .* differ$", part)
+            and "GIT binary patch" not in part
+        ):
+            continue
+        kept.append(part)
+    return "".join(kept)
+
+
 def _apply_patch(repo_dir: Path, patch_text: str) -> tuple[bool, str]:
+    patch_text = _strip_unapplicable_binary_sections(patch_text)
     if not patch_text.strip():
         return True, "empty patch (nop)"
     proc = subprocess.run(

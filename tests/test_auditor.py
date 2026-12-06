@@ -1212,6 +1212,26 @@ jobs:
             keep = cwci_gc.protected_hardci_env_tags(st)
             self.assertIn(tag, keep)
 
+    def test_v729_verifier_strips_unapplicable_binary_stubs_before_git_apply(self):
+        from cwci.gha_engine.verifier import _strip_unapplicable_binary_sections
+
+        patch = (
+            "diff --git a/dist/pkg.whl b/dist/pkg.whl\n"
+            "new file mode 100644\n"
+            "Binary files /dev/null and b/dist/pkg.whl differ\n"
+            "diff --git a/src/lib.rs b/src/lib.rs\n"
+            "index 1111111..2222222 100644\n"
+            "--- a/src/lib.rs\n"
+            "+++ b/src/lib.rs\n"
+            "@@ -1 +1 @@\n"
+            "-fn a() {}\n"
+            "+fn a() { let _ = 1; }\n"
+        )
+        cleaned = _strip_unapplicable_binary_sections(patch)
+        self.assertNotIn("dist/pkg.whl", cleaned)
+        self.assertIn("diff --git a/src/lib.rs b/src/lib.rs", cleaned)
+        self.assertIn("+fn a() { let _ = 1; }", cleaned)
+
 
 if __name__ == "__main__":
     import unittest
