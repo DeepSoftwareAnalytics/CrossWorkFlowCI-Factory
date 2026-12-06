@@ -548,7 +548,7 @@ import yaml
 
 
 REPOS = list(dict.fromkeys((MINING_CONFIG.get("repo_selection") or {}).get("seed_repos") or []))
-COVERAGE_POLICY = 5
+COVERAGE_POLICY = 6
 HARVEST_STORE = ROOT / "harvest"
 STOP_WORDS = FILTERS["trivial_wf"]
 DEFAULT_BRANCHES = FILTERS["default_branches"]
@@ -2181,7 +2181,7 @@ def reserve_request(endpoint):
                     )
                     token_budgets[tid] = tb
                     continue
-                tb = dict(remaining=remaining, limit=limit, reset=reset_ts, sampled=now)
+                tb = dict(remaining=remaining, limit=limit, reset=reset_ts, sampled=now, last_used=float(tb.get("last_used") or 0.0))
 
             if tb.get("remaining", 0) <= RESERVE:
                 tb["cooldown_until"] = int(tb.get("reset") or (now + 60))
@@ -2195,8 +2195,9 @@ def reserve_request(endpoint):
             if tb["remaining"] >= best_rem:
                 best_rem = tb["remaining"]
                 best_any_tid = tid
-            # Drain earliest-resetting ready account first (tie-break by highest remaining)
-            candidates.append((int(tb.get("reset") or 0), -int(tb["remaining"]), tid, tok))
+            # Round-robin across all ready tokens (least-recently-used first, tie-break by earliest reset & highest remaining)
+            # so 32 concurrent workers & search queries spread evenly across all tokens without hitting single-token secondary limits.
+            candidates.append((float(tb.get("last_used") or 0.0), int(tb.get("reset") or 0), -int(tb["remaining"]), tid, tok))
 
         active_ids = {tid for tid, _ in pool}
         active_entries = [token_budgets[tid] for tid in active_ids if tid in token_budgets and "reset" in token_budgets[tid]]
@@ -2229,7 +2230,9 @@ def reserve_request(endpoint):
             raise AccessDenied("核心 API 额度到达预留线")
 
         candidates.sort()
-        _, _, best_tid, best_tok = candidates[0]
+        _, _, _, best_tid, best_tok = candidates[0]
+        prev_max_lu = max((float(token_budgets.get(tid, {}).get("last_used") or 0.0) for tid, _ in pool), default=0.0)
+        token_budgets[best_tid]["last_used"] = max(float(now), prev_max_lu + 1e-3)
         if endpoint not in ("rate_limit", "graphql") and not endpoint.startswith("search/"):
             token_budgets[best_tid]["remaining"] -= 1
             spendable_total = max(0, spendable_total - 1)
@@ -2356,7 +2359,7 @@ def schedule(progress, now, polling):
                 if len(prioritized_jobs) >= WORKERS * 6:
                     return
 
-    fast_refresh_sec = max(3600, int((MINING_CONFIG.get("mining") or {}).get("fast_scan_refresh_sec", 86400) or 86400))
+    fast_refresh_sec = max(3600, int((MINING_CONFIG.get("mining") or {}).get("fast_scan_refresh_sec", 14400) or 14400))
 
     def _enqueue_fast15(repos_list, chunks=range(6), refresh_sec=fast_refresh_sec):
         for chunk_idx in chunks:
@@ -2440,7 +2443,7 @@ def run_scanner():
                 if backoff > 0:
                     time.sleep(min(30, backoff))
                     continue
-                if now >= refresh_at:
+                if now >= refresh_at or (len(queue) < WORKERS and now >= refresh_at - 25):
                     if _tokens_only_mode():
                         _load_token_pool()
                     else:

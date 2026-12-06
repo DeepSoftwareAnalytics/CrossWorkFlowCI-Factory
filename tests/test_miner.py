@@ -404,6 +404,31 @@ jobs:
             self.assertEqual(st["epoch"], 1)
             self.assertIn("fresh/repo", st["repos"])
 
+    def test_reserve_request_round_robins_tokens_lru_and_policy_bumped(self):
+        self.assertGreaterEqual(harvest.COVERAGE_POLICY, 6)
+        with tempfile.TemporaryDirectory() as td:
+            store = Path(td)
+            budget = {
+                "tokens": {
+                    "tok1": {"remaining": 4800, "limit": 5000, "reset": 9999999999, "sampled": 1000.0},
+                    "tok2": {"remaining": 4800, "limit": 5000, "reset": 9999999999, "sampled": 1000.0},
+                    "tok3": {"remaining": 4800, "limit": 5000, "reset": 9999999999, "sampled": 1000.0},
+                }
+            }
+            (store / "budget.json").write_text(json.dumps(budget))
+            pool = [("tok1", "ghp_1"), ("tok2", "ghp_2"), ("tok3", "ghp_3")]
+            picked = []
+            with (
+                patch.object(harvest, "STORE", store),
+                patch.object(harvest, "ROOT", store),
+                patch.object(harvest, "_load_token_pool", return_value=pool),
+                patch.object(harvest.time, "time", return_value=1001.0),
+                patch.object(harvest.core, "set_active_gh_token", side_effect=lambda t: picked.append(t)),
+            ):
+                for _ in range(6):
+                    harvest.reserve_request("repos/org/repo/actions/runs")
+            self.assertEqual(picked, ["ghp_1", "ghp_2", "ghp_3", "ghp_1", "ghp_2", "ghp_3"])
+
 
 if __name__ == "__main__":
     import unittest
