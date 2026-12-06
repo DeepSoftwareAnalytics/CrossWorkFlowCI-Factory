@@ -2105,7 +2105,10 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
                 "      matrix:\n"
                 "        php-version: ['8.5']\n"
                 "    steps:\n"
-                "      - run: pnpm install --registry=https://registry.npmjs.org\n"
+                "      - run: |\n"
+                "          npm install --global corepack@latest\n"
+                "          corepack prepare\n"
+                "          pnpm install --registry=${{ inputs.registry-url }} --loglevel=error\n"
                 "      - run: pnpm test:${{ matrix.suite }}\n",
                 encoding="utf-8",
             )
@@ -2120,6 +2123,8 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             self.assertIn("cp === 3306", bridge_run)
             pnpm_run = doc["jobs"]["mysql-suite"]["steps"][1]["run"]
             self.assertIn("--offline --frozen-lockfile --config.minimum-release-age=0", pnpm_run)
+            self.assertNotIn("inputs.registry-url", pnpm_run)
+            self.assertIn("pre-baked toolchain/pkg skipped: npm install --global corepack", pnpm_run)
 
         self.assertTrue(gha_packager._is_future_unreleased_runtime("php-version", "8.5"))
         self.assertFalse(gha_packager._is_future_unreleased_runtime("php-version", "8.3"))

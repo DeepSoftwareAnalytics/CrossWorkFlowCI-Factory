@@ -503,10 +503,10 @@ def _normalize_steps(
                         r"|sudo\s+apt-add-repository\b|apt-add-repository\b"
                         r"|sudo\s+dpkg\s+--add-architecture\b|dpkg\s+--add-architecture\b"
                         r"|curl\s+[^\n|]*\|\s*(?:sudo\s+)?(?:ba)?sh\b"
-                        r"|npm\s+install\s+-g\s+npm@"
+                        r"|npm\s+install\s+(?:-g|--global)\s+(?:npm|corepack|pnpm|yarn|bun)(?:@\S+)?\b"
                         r"|go\s+install\s+\S+@\S+"
                         r"|go\s+run\s+\S*modernize@\S+"
-                        r"|corepack\s+enable\b"
+                        r"|corepack\s+(?:enable|prepare)\b"
                         r"|(?:pnpm\s+(?:dlx\s+pnpm@\S+\s+[^\n]*\b)?audit|npm\s+audit|yarn\s+(?:npm\s+)?audit)\b"
                         r"|(?:osv-scanner|govulncheck|cargo\s+audit|cargo\s+deny\s+check\s+advisories)\b)",
                         s,
@@ -526,7 +526,7 @@ def _normalize_steps(
                                 ln = re.sub(r"^(\s*(?:\./)?gradlew?)\s+", r"\1 --offline ", ln, count=1)
                                 changed = True
                             if re.search(r"\bpnpm\s+(?:install|i)\b", ln) and "--offline" not in ln:
-                                ln = re.sub(r"\s+--registry(?:=|\s+)\S+", "", ln)
+                                ln = re.sub(r"\s+--registry(?:=|\s+)(?:['\"]?\$\{\{[^}]*\}\}['\"]?|\S+)", "", ln)
                                 if "--frozen-lockfile" in ln:
                                     ln = re.sub(r"\bpnpm\s+(install|i)\b", r"pnpm \1 --offline", ln, count=1)
                                     ln = re.sub(r"--frozen-lockfile\b", "--frozen-lockfile --config.minimum-release-age=0", ln, count=1)
