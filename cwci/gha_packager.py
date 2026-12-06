@@ -450,7 +450,7 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
             "mkdir -p /root/.cargo",
             f"cat <<'CARGO_CFG' > /root/.cargo/config.toml\n"
             "[source.crates-io]\nreplace-with = 'mirror'\n"
-            "[source.mirror]\nregistry = \"sparse+https://rsproxy.cn/index/\"\n"
+            "[source.mirror]\nregistry = \"sparse+https://mirrors.ustc.edu.cn/crates.io-index/\"\n"
             "[net]\ngit-fetch-with-cli = true\nCARGO_CFG",
         ])
 
@@ -1893,7 +1893,7 @@ def record_once_freeze_image(
                 _write_record_service_docker_shim(stage_dir / "shim_bin", run_id, cname, ep.fast_innodb_shared_path)
                 enable_rec_dood = True
         base_no_proxy = os.environ.get("no_proxy") or "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
-        cn_bypass = "goproxy.cn,mirrors.aliyun.com,mirrors.cloud.tencent.com,pypi.tuna.tsinghua.edu.cn,registry.npmmirror.com,npmmirror.com,rsproxy.cn,maven.aliyun.com"
+        cn_bypass = "goproxy.cn,mirrors.aliyun.com,mirrors.cloud.tencent.com,mirrors.ustc.edu.cn,pypi.tuna.tsinghua.edu.cn,registry.npmmirror.com,npmmirror.com,rsproxy.cn,maven.aliyun.com"
         no_proxy = ",".join(dict.fromkeys([x.strip() for x in (base_no_proxy + "," + cn_bypass).split(",") if x.strip()]))
 
         overrides: dict[str, str] = {
