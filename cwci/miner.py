@@ -799,7 +799,7 @@ def classify_difficulty_signals(
     all_linux_failed = bool(runner_vals) and all(rt == "hosted_ubuntu" for rt in runner_vals)
     wf_and_job_names = [workflow_name] + [j.get("name", "") for j, _ in (non_trivial_failures or ())]
     wf_and_job_names = [s for s in wf_and_job_names if s]
-    service_blob = " ".join([*wf_and_job_names, *paths, *services])
+    service_blob = " ".join([*wf_and_job_names, *services])
     has_service_sidecar = bool(services) or bool(SERVICE_HINT_RE.search(service_blob))
     pure_test_only = bool(paths) and not has_ci_or_build and all(TEST_FILE_RE.search(p) for p in paths)
     used_first_fail = bool(info.get("mining_path") == "path_b_streak_span")

@@ -498,7 +498,7 @@ class SourceScopeTest(unittest.TestCase):
             write_pair("last_hop", "2" * 40, "b" * 40, {"src/core.go": 20},
                        {"fail_streak": 3, "mining_path": "path_a_pr_step"})
             write_pair("first_fail", "3" * 40, "b" * 40, {"src/core.go": 25, "sub/go.mod": 5, "go.mod": 5},
-                       {"fail_streak": 3, "mining_path": "path_b_streak_span", "has_service_sidecar": True, "stars": 15000})
+                       {"fail_streak": 3, "mining_path": "path_b_streak_span", "has_service_sidecar": True, "services": ["postgres:16"], "stars": 15000})
 
             res = queue.collect(publish=False)
             pending = res["pending_causal_review"]
@@ -713,8 +713,8 @@ class SourceScopeTest(unittest.TestCase):
                 "right": "2" * 40,
                 "fail_streak": 4,
                 "multi_failed_jobs": True,
-                "changed": {"src/a.go": 90, "src/b.go": 80, "src/c.go": 70, "src/d.go": 80, "src/a_test.go": 40},
-                "developer_effective_line_ceiling": 360,
+                "changed": {"src/a.go": 60, "src/b.go": 60, "src/c.go": 60, "src/d.go": 60, "src/e.go": 60, "src/f.go": 60, "src/a_test.go": 40},
+                "developer_effective_line_ceiling": 400,
                 "workflows": [{"workflow": ".github/workflows/ci.yml", "right_attempt": 1}],
             }))
             res = queue.collect(publish=True)
@@ -798,6 +798,30 @@ class SourceScopeTest(unittest.TestCase):
             queue.hard_topology_dispatch_bonus(svc_monster),
             queue.hard_topology_dispatch_bonus(small_btier) + 80.0,
         )
+
+    def test_v710_triple_zero_gate_and_real_service_sidecar_only(self):
+        from cwci import miner
+
+        # PR touching migration files under SQLite run-tests.yml (no workflow services:) must NOT be has_service_sidecar
+        sig_sqlite = miner.classify_difficulty_signals(
+            {"src/langbot/pkg/persistence/alembic/versions/0017.py": 50, "src/a.py": 200},
+            fault_jobs=[{"name": "pytest", "conclusion": "failure"}],
+            before=[{"name": "pytest", "conclusion": "failure"}],
+            workflow_name=".github/workflows/run-tests.yml",
+            services=(),
+        )
+        self.assertFalse(sig_sqlite["has_service_sidecar"])
+
+        # Real workflow services: (pgvector:pg16) MUST set has_service_sidecar=True
+        sig_pg = miner.classify_difficulty_signals(
+            {"src/a.py": 200},
+            fault_jobs=[{"name": "test-migrations", "conclusion": "failure"}],
+            before=[{"name": "test-migrations", "conclusion": "failure"}],
+            workflow_name=".github/workflows/test-migrations.yml",
+            services=("pgvector/pgvector:pg16",),
+        )
+        self.assertTrue(sig_pg["has_service_sidecar"])
+        self.assertIn("Triple-Zero 0/0/0", queue.RUBRIC)
 
 
 if __name__ == "__main__":

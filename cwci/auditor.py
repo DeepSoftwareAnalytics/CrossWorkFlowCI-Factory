@@ -1321,7 +1321,7 @@ def collect(*, publish=True):
     min_ci_signal_score = float(policy.get("minimum_ci_signal_score", 0) or 0)
     max_ci_job_duration = float(policy.get("maximum_ci_job_duration_sec", 0) or 0)
     require_hard_topology = bool(policy.get("require_hard_topology_under_full_log", False))
-    max_per_repo = int(policy.get("max_accepted_per_repo", 0) or 0)
+    max_per_repo = int(policy.get("max_accepted_per_repo", 2) or 2)
     policy_exclude_repos = EXCLUDE_REPOS | {str(r).casefold() for r in (policy.get("exclude_repos") or ())}
     repo_stars: dict[str, int] = {}
     disc_path = ROOT / "harvest" / "readonly-scan" / "discovered.json"
@@ -1519,7 +1519,17 @@ def collect(*, publish=True):
         item["cross_layer_edit"] = bool(item.get("cross_layer_edit", False) or cross_layer)
         item["partial_matrix_failure"] = bool(item.get("partial_matrix_failure", False) or task.get("partial_matrix_failure", False))
         item["multi_failed_jobs"] = bool(item.get("multi_failed_jobs", False) or task.get("multi_failed_jobs", False))
-        item["has_service_sidecar"] = bool(item.get("has_service_sidecar", False) or task.get("has_service_sidecar", False))
+        item_services = sorted(set(item.get("services") or ()) | {str(s) for s in (task.get("services") or ()) if s})
+        item["services"] = item_services
+        wf_names_blob = " ".join(str(wf.get("workflow", "")) for wf in (task.get("workflows") or ()))
+        item["has_service_sidecar"] = bool(
+            item.get("has_service_sidecar", False)
+            or bool(item_services)
+            or (
+                bool(task.get("has_service_sidecar", False))
+                and bool(re.search(r"migrat|postgres|mysql|mariadb|redis|mongo|clickhouse|kafka|elastic|db|sql|integration|e2e", wf_names_blob, re.I))
+            )
+        )
         item["stars"] = max(int(item.get("stars", 0) or 0), resolved_stars)
         item["non_test_files_count"] = max(int(item.get("non_test_files_count", 0) or 0), len(nt_files))
         if nt_lines is not None:
@@ -1684,27 +1694,50 @@ def collect(*, publish=True):
                     rec_min = int(sem_doc.get("minimum") or 0)
                     if rec_min > 0 and rec_min <= min_eff_lines:
                         queue = "excluded_outside_scope"
-        # Structural High-Difficulty Fast-Track (aligned with ci-bench-test v2 mining-criteria):
-        # Objectively high-difficulty multi-commit streaks, multi-job failures, and large cohesive fixes
-        # must not be falsely killed as `simple` by Layer-1-only log heuristics or starved in semantic queue.
-        # Never bypasses test-skip (`excluded_coverage_removed`) or current-rubric `excluded_outside_scope`.
-        if queue in ("excluded_simple", "pending_causal_review"):
-            nt_lines = int(row.get("non_test_lines_count") or 0)
-            nt_files = int(row.get("non_test_files_count") or 0)
-            t_lines = int(row.get("test_lines_count") or 0)
-            streak = int(row.get("fail_streak", 1) or 1)
+        # Triple-Zero (0/0/0) Strict Structural Fast-Track (v7.10):
+        # NEVER override an explicit LLM `excluded_simple` verdict. Only promote unreviewed
+        # `pending_causal_review` candidates with verified multi-factor >= #16 / 0-0-0 topology
+        # (genuine workflow service-sidecar, multi-job cascade, or >=4-commit human streak).
+        nt_lines = int(row.get("non_test_lines_count") or 0)
+        nt_files = int(row.get("non_test_files_count") or 0)
+        t_lines = int(row.get("test_lines_count") or 0)
+        streak = int(row.get("fail_streak", 1) or 1)
+        if queue == "pending_causal_review":
             structural_hard = bool(
-                nt_files >= 4
-                and (
-                    (row.get("has_service_sidecar") and nt_lines >= 150 and (t_lines >= 15 or row.get("multi_failed_jobs") or streak >= 2))
-                    or (streak >= 3 and nt_lines >= 160 and (t_lines >= 15 or row.get("multi_failed_jobs") or row.get("is_deep_kernel")))
-                    or (row.get("multi_failed_jobs") and nt_lines >= 180 and t_lines >= 10)
-                    or (nt_lines >= 300 and nt_files >= 5 and (t_lines >= 15 or row.get("multi_failed_jobs") or streak >= 2))
-                    or (row.get("is_deep_kernel") and nt_lines >= 150 and (streak >= 2 or t_lines >= 15 or row.get("multi_failed_jobs")))
+                (
+                    row.get("has_service_sidecar")
+                    and nt_files >= 5
+                    and nt_lines >= 200
+                    and (t_lines >= 20 or row.get("multi_failed_jobs") or streak >= 2)
+                )
+                or (
+                    row.get("multi_failed_jobs")
+                    and nt_files >= 6
+                    and nt_lines >= 280
+                    and (t_lines >= 25 or streak >= 3)
+                )
+                or (
+                    streak >= 4
+                    and nt_files >= 6
+                    and nt_lines >= 250
+                    and (row.get("multi_failed_jobs") or row.get("is_deep_kernel") or row.get("has_service_sidecar"))
                 )
             )
             if structural_hard:
                 queue = "build_ready"
+        # Hard floor on non-accepted build_ready tasks: block small <150L / <4F tasks even if LLM said hard.
+        if queue == "build_ready" and pair_key(row) not in accepted_keys and (nt_lines > 0 or nt_files > 0):
+            meets_ultra_floor = bool(
+                (nt_lines >= 150 and nt_files >= 4)
+                or (
+                    row.get("is_deep_kernel")
+                    and nt_lines >= 120
+                    and nt_files >= 4
+                    and (streak >= 3 or row.get("multi_failed_jobs"))
+                )
+            )
+            if not meets_ultra_floor:
+                queue = "excluded_simple"
         queues[queue].append(row)
     queues["build_ready"] = interleave_diverse_rows(queues["build_ready"])
     build_ready_by_cat = Counter(c for row in queues["build_ready"] for c in (row.get("hard_categories") or ()))
@@ -2258,14 +2291,20 @@ Return simple (DO NOT mark hard) whenever ANY of the following high-signal local
    edit repeated across leaf UI/CLI/docs files WITHOUT a non-trivial cross-module side-effect trap (such as compiler/VM
    pass invariants, ABI/memory/bytecode rules, async/concurrency/lifespan races, multi-database SQL dialect divergence,
    watcher/cache invalidation, or cross-package contract coupling).
-5. Minimal CI-Passing Fix Scope (Hard-Bug Sweet Spot Bar): Do NOT judge difficulty by total PR file count or line
-   count! Strip docs (`.md`), baselines (`phpstan-baseline.neon`), snapshots, views/examples, and tests, then ask:
-   **what is the minimal subset of core source files an agent actually has to edit to pass CI?** If the core fix lives
-   in ONLY 1 file (< 80 substantive lines) or is a trivial localized 1-2 file tweak (< 80 substantive lines) padded by
-   repetitive boilerplate/docs, you MUST return decision="simple" and describe that minimal fix in sufficient_change.
-   Mark decision="hard" when passing CI genuinely requires coordinated multi-component reasoning across >= 3 substantive
-   source modules (>= 90 lines), OR >= 2 substantive source modules (>= 150 lines), OR a deep >= 2-file / >= 80-line
-   compiler, VM, interpreter, database, storage, or async-runtime kernel invariant.
+5. Minimal CI-Passing Fix Scope (Triple-Zero 0/0/0 Frontier-Model Bar — 50 min / 150 steps): Do NOT judge difficulty
+   by total PR file count or line count! Strip docs (`.md`), baselines (`phpstan-baseline.neon`), snapshots, views/examples,
+   and tests, then ask: **what is the minimal subset of core source files an agent with 50 min / 150 steps and local test
+   execution actually has to edit to turn CI green — EVEN WHEN GIVEN THE FULL FAILURE LOG?**
+   Return decision="simple" whenever ANY of these easy-pass traps apply:
+   - A large feature/merge PR (300–1500+ lines) where the failing CI check can be satisfied by fixing 1–2 routes/handlers,
+     adding a small 30–60 line registration/stub, or updating stale test assertions (e.g. hardcoded migration head checks);
+   - Any single-job local unit-test failure (in-memory SQLite pytest/vitest/go test/cargo test) where running the test
+     command inside the container immediately points to a localized fix in < 4 core non-test files or < 120 substantive lines;
+   - Independent/additive edits across files without deep bidirectional state, schema, protocol, or compiler coupling.
+   Mark decision="hard" ONLY when passing CI genuinely requires coordinated multi-component reasoning across >= 4 coupled
+   core non-test modules (>= 150 minimal required non-test lines) OR a live DB/service-sidecar (Postgres/MySQL/Redis/Kafka)
+   schema/RLS/migration/protocol invariant OR a multi-job cross-package cascade / deep compiler-VM-database state machine
+   that will defeat a frontier coding agent (0.0 even with failure logs) within 50 min / 150 steps.
 CRITICAL `no_piggyback_feature` RULE: If the repair commit or newly added/modified tests bundle genuinely unrelated new
 user-facing features or unrelated new CLI/API capabilities tacked onto a tiny fix (for example: forcing a passing
 `redis.incr()` call to be rewritten into a `redis.multi()` pipeline, or tacking new routing/ACL features onto a 3-line
