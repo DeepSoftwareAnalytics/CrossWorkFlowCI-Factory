@@ -15,6 +15,7 @@ import shlex
 import subprocess
 import sys
 from tempfile import NamedTemporaryFile
+import threading
 import time
 import yaml
 
@@ -702,12 +703,47 @@ def record_backoff(delay):
         save(pause, dict(until=max(previous, time.time() + max(60, delay))))
 
 
+_GH_HTTP_LOCK = threading.Lock()
+_GH_HTTP_SESSION = None
+
+
+def _get_gh_http_session():
+    global _GH_HTTP_SESSION
+    if _GH_HTTP_SESSION is not None:
+        return _GH_HTTP_SESSION
+    with _GH_HTTP_LOCK:
+        if _GH_HTTP_SESSION is None:
+            import requests
+            from requests.adapters import HTTPAdapter
+            sess = requests.Session()
+            adapter = HTTPAdapter(pool_connections=128, pool_maxsize=128)
+            sess.mount("https://", adapter)
+            sess.mount("http://", adapter)
+            _GH_HTTP_SESSION = sess
+    return _GH_HTTP_SESSION
+
+
+def fast_gh_http_request(endpoint: str, *, token: str, method: str | None = None, data=None, accept: str | None = None, timeout: int = 60):
+    """High-throughput HTTP/1.1 keep-alive GitHub REST request (zero `gh` subprocess fork)."""
+    sess = _get_gh_http_session()
+    url = endpoint if endpoint.startswith("http://") or endpoint.startswith("https://") else "https://api.github.com/" + endpoint.lstrip("/")
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": accept or "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "cwci-fast-miner",
+    }
+    http_method = (method or ("POST" if data is not None else "GET")).upper()
+    return sess.request(http_method, url, json=data, headers=headers, timeout=timeout)
+
+
 def api(endpoint, data=None, method=None, raw=False, missing=False, accept=None):
     pause=ROOT/"api-backoff.json"
     if pause.is_file():
         until=json.loads(pause.read_bytes())["until"]
         if until>time.time():
             raise RuntimeError(f"GitHub rate limit backoff until {int(until)}")
+    use_fast_http = os.environ.get("CWCI_FAST_GH_HTTP") == "1"
     args = ["gh", "api", "--allow-escape-sequences", endpoint]
     if accept:
         args += ["-H", "Accept: " + accept]
@@ -715,10 +751,32 @@ def api(endpoint, data=None, method=None, raw=False, missing=False, accept=None)
         args += ["-X", method]
     if data is not None:
         args += ["--input", "-"]
+    error = ""
     for n in range(4):
         if before_api_request is not None:
             before_api_request(endpoint)
         tok = get_active_gh_token()
+        if use_fast_http and tok:
+            try:
+                resp = fast_gh_http_request(endpoint, token=tok, method=method, data=data, accept=accept, timeout=60)
+            except Exception as exc:
+                error = str(exc)
+                time.sleep(min(8, 2**n))
+                continue
+            if 200 <= resp.status_code < 300:
+                return resp.content if raw else (resp.json() if resp.content else None)
+            if missing and resp.status_code == 404:
+                return None
+            error = f"HTTP {resp.status_code}: {resp.text[:300]}"
+            if resp.status_code == 429 or (resp.status_code == 403 and re.search(r"rate limit|abuse detection", resp.text, re.I)):
+                ra = resp.headers.get("retry-after", "")
+                delay = int(ra) if ra.isdigit() else 300
+                record_backoff(delay)
+                raise RuntimeError("GitHub rate limit backoff") from None
+            if resp.status_code in (502, 503, 504):
+                time.sleep(2**n)
+                continue
+            break
         env = dict(os.environ, GH_TOKEN=tok) if tok else None
         res = subprocess.run(args, input=json.dumps(data).encode() if data is not None else None,
                              capture_output=True, timeout=100, env=env)

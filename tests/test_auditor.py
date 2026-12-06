@@ -880,6 +880,24 @@ class SourceScopeTest(unittest.TestCase):
         keys = list(pp.keys())
         self.assertLess(keys.index("diff"), keys.index("source_context"))
 
+    def test_v714_fast_gh_http_transport_used_when_enabled(self):
+        import os
+        from unittest.mock import MagicMock, patch
+        from cwci import core
+
+        fake_resp = MagicMock()
+        fake_resp.status_code = 200
+        fake_resp.content = b'{"ok": true}'
+        fake_resp.json.return_value = {"ok": True}
+        fake_resp.headers = {"x-ratelimit-remaining": "4999"}
+        with patch.dict(os.environ, {"CWCI_FAST_GH_HTTP": "1"}):
+            with patch.object(core, "get_active_gh_token", return_value="ghp_test_token"):
+                with patch.object(core, "before_api_request", None):
+                    with patch.object(core, "fast_gh_http_request", return_value=fake_resp) as m_http:
+                        out = core.api("repos/org/demo")
+                        self.assertEqual(out, {"ok": True})
+                        m_http.assert_called_once()
+
 
 if __name__ == "__main__":
     import unittest

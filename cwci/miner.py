@@ -2057,6 +2057,28 @@ def request(endpoint, *, diff=False, token=_UNSET):
     tok = core.get_active_gh_token() if token is _UNSET else token
     if tok is None and _tokens_only_mode():
         raise AccessDenied("HARDCI_GH_TOKENS_ONLY=1 已启用，禁止回退到默认 gh 账号。")
+    if os.environ.get("CWCI_FAST_GH_HTTP") == "1" and tok:
+        resp = core.fast_gh_http_request(
+            endpoint,
+            token=tok,
+            accept="application/vnd.github.diff" if diff else None,
+            timeout=60,
+        )
+        rem_hdr = resp.headers.get("x-ratelimit-remaining")
+        remaining = int(rem_hdr) if rem_hdr is not None and str(rem_hdr).isdigit() else None
+        if resp.status_code >= 400:
+            status = f"HTTP {resp.status_code}"
+            if remaining is not None and remaining <= RESERVE:
+                raise AccessDenied(f"核心 API 余额 {remaining} 次，已到 {RESERVE} 次预留线。")
+            msg_low = resp.text.lower()
+            if resp.status_code == 429 or (resp.status_code == 403 and any(t in msg_low for t in ("rate limit", "abuse detection"))):
+                ra = resp.headers.get("retry-after", "")
+                record_backoff(int(ra) if ra.isdigit() else 300)
+                raise RuntimeError("GitHub requested temporary rate-limit backoff")
+            if resp.status_code in (401, 403, 429):
+                raise AccessDenied(f"GitHub 返回 {status}，请查看账号状态或限流提示。")
+            raise RuntimeError(status)
+        return (resp.content if diff else resp.json()), remaining
     args = ["gh", "api", "--include", endpoint]
     if diff:
         args += ["-H", "Accept: application/vnd.github.diff"]
