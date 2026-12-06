@@ -623,6 +623,8 @@ def generate_gha_dockerfile(
     }
     if "python" in tools or eco.get("has_uv"):
         core_pkgs.update(("python3", "python3-venv", "python3-pip", "python3-dev"))
+    if "java" in tools:
+        core_pkgs.update(("fontconfig", "fonts-dejavu-core"))
     if "php" in tools:
         core_pkgs.update(("php-cli", "php-xml", "php-mbstring", "php-curl", "php-sqlite3", "php-zip", "php-gd", "php-intl"))
     php_extra_exts = (
