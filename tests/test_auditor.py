@@ -1235,6 +1235,13 @@ jobs:
         self.assertIn("diff --git a/src/lib.rs b/src/lib.rs", cleaned)
         self.assertIn("+fn a() { let _ = 1; }", cleaned)
 
+    def test_v732_warm_script_syncs_uv_dependency_groups_into_opt_venv(self):
+        from cwci.gha_packager import _build_warm_script
+
+        script = _build_warm_script({"tools": {"python": "3.14", "rust": "1.88"}, "primary": "rust", "order": ["rust", "python"], "apt_packages": []})
+        self.assertIn("UV_PROJECT_ENVIRONMENT=/opt/venv", script)
+        self.assertIn("--all-groups --frozen --no-install-project", script)
+
 
 if __name__ == "__main__":
     import unittest
