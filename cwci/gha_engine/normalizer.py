@@ -743,6 +743,8 @@ def _normalize_steps(
                     '[ -d /root/.m2 ] && [ ! -e "$HOME/.m2" ] && ln -sfn /root/.m2 "$HOME/.m2" || true; '
                     "fi\n"
                     '[ -d .mvn/wrapper ] && [ ! -f .mvn/wrapper/maven-wrapper.jar ] && [ -f /opt/cwci_maven_wrapper/maven-wrapper.jar ] && cp -f /opt/cwci_maven_wrapper/maven-wrapper.jar .mvn/wrapper/maven-wrapper.jar || true\n'
+                    '[ -d /opt/cargo-target ] && [ ! -f /opt/cargo-target/CACHEDIR.TAG ] && printf "Signature: 8a477f597d28d172789f06886806bc55\\n" > /opt/cargo-target/CACHEDIR.TAG || true\n'
+                    '[ -f Cargo.toml ] && [ -d /opt/cargo-target ] && [ ! -e target ] && ln -sfn /opt/cargo-target target || true\n'
                     + uv_py_lines
                     + gradle_offline_lines
                     + f"echo '[cwci offline normalizer R4] using pre-baked hermetic toolchain for {uses}'"
@@ -923,9 +925,13 @@ def normalize_repo_workflows(
         _put_env("COMPOSER_HOME", img_env.get("COMPOSER_HOME") or "/root/.composer")
         _put_env("COMPOSER_CACHE_DIR", img_env.get("COMPOSER_CACHE_DIR") or "/root/.cache/composer")
         _put_env("GIT_DISCOVERY_ACROSS_FILESYSTEM", "1")
+        _put_env("LANG", "C.UTF-8")
+        _put_env("LC_ALL", "C.UTF-8")
+        _put_env("PYTHONUTF8", "1")
         new_doc["env"] = raw_wf_env
         new_jobs: dict[str, Any] = {}
         dropped_non_linux_jids: set[str] = set()
+        skipped_scope_jids: set[str] = set()
 
         for jid, job in jobs.items():
             if not isinstance(job, dict):
@@ -934,6 +940,7 @@ def normalize_repo_workflows(
 
             explicitly_allowed = bool(allowed_jobs and wf_name in allowed_jobs and jid in allowed_jobs[wf_name])
             if allowed_jobs and wf_name in allowed_jobs and not explicitly_allowed:
+                skipped_scope_jids.add(jid)
                 jrep["status"] = "skipped_by_scope"
                 jrep["notes"].append("Excluded by job scope")
                 wf_entry["jobs"].append(jrep)
@@ -979,9 +986,11 @@ def normalize_repo_workflows(
             job_if = new_job.get("if")
             if isinstance(job_if, str):
                 if (
-                    "github.event_name" in job_if
+                    not explicitly_allowed
+                    and "github.event_name" in job_if
                     and re.search(r"github\.event_name\s*==\s*['\"](?:schedule|workflow_dispatch|release|repository_dispatch)['\"]", job_if)
                     and not re.search(r"['\"](?:push|pull_request|pull_request_target)['\"]", job_if)
+                    and not re.search(r"\|\|\s*(?:needs\.|always\(|!|contains\()", job_if)
                 ):
                     jrep["status"] = "dropped"
                     jrep["notes"].append(f"R1: job gated on non-CI event ({job_if})")
@@ -1146,22 +1155,31 @@ def normalize_repo_workflows(
             new_jobs[jid] = new_job
             wf_entry["jobs"].append(jrep)
 
-        # R2 follow-up: drop ubuntu-hosted aggregator jobs whose sole purpose is checking a dropped Windows/macOS job
-        if dropped_non_linux_jids:
+        # R2/Scope follow-up: drop ubuntu-hosted summary/aggregator jobs that check dropped non-Linux or out-of-scope sibling jobs
+        dropped_any_jids = dropped_non_linux_jids | skipped_scope_jids
+        if dropped_any_jids:
             for jid in list(new_jobs.keys()):
                 nj = new_jobs[jid]
                 needs_raw = nj.get("needs")
                 needs_list = [needs_raw] if isinstance(needs_raw, str) else (list(needs_raw) if isinstance(needs_raw, list) else [])
-                dep_dropped = [n for n in needs_list if n in dropped_non_linux_jids]
+                dep_non_linux = [n for n in needs_list if n in dropped_non_linux_jids]
+                dep_dropped = [n for n in needs_list if n in dropped_any_jids]
                 if not dep_dropped:
                     continue
                 jlabel = f"{jid} {nj.get('name') or ''}"
-                if re.search(r"\b(?:windows|win32|win64|macos|darwin|osx)\b", jlabel, re.I):
+                steps_blob = json.dumps(nj.get("steps") or [], ensure_ascii=False)
+                is_non_linux_agg = bool(dep_non_linux and re.search(r"\b(?:windows|win32|win64|macos|darwin|osx)\b", jlabel, re.I))
+                is_pure_result_gate = (
+                    len(needs_list) >= 2
+                    and bool(re.search(r"needs\.[A-Za-z0-9_-]+\.result", steps_blob))
+                    and not re.search(r"\b(?:pytest|cargo|go test|npm |pnpm |yarn |gradle|mvn|phpunit|ctest|unittest)\b", steps_blob, re.I)
+                )
+                if is_non_linux_agg or is_pure_result_gate:
                     new_jobs.pop(jid, None)
                     for je in wf_entry["jobs"]:
                         if je.get("job_id") == jid:
                             je["status"] = "dropped"
-                            je["notes"].append(f"R2: non-Linux aggregator depending on dropped job(s) {dep_dropped}")
+                            je["notes"].append(f"R2/scope: aggregator depending on dropped/skipped job(s) {dep_dropped}")
 
         kept_ids = set(new_jobs.keys())
         for jid, nj in new_jobs.items():

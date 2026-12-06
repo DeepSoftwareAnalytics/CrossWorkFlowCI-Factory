@@ -2367,6 +2367,52 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
                     chk2 = subprocess.run(["bash", "-n"], input=st["run"], text=True, capture_output=True)
                     self.assertEqual(chk2.returncode, 0, f"normalized step bash -n failed: {chk2.stderr}")
 
+    def test_v680_utf8_env_cargo_target_and_schedule_or_needs_job(self) -> None:
+        import subprocess
+        import yaml
+        from cwci.gha_engine.normalizer import normalize_repo_workflows
+
+        with tempfile.TemporaryDirectory() as td:
+            repo_dir = Path(td) / "repo"
+            wf_dir = repo_dir / ".github" / "workflows"
+            dst_wf = Path(td) / "dst"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "ci.yml").write_text(
+                "name: UI\non: [push]\njobs:\n"
+                "  changes:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n"
+                "  checks:\n    runs-on: ubuntu-latest\n    needs: changes\n    steps:\n      - run: echo lint\n"
+                "  tests:\n    runs-on: ubuntu-24.04\n    needs: changes\n"
+                "    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.tests == 'true'\n"
+                "    steps:\n"
+                "      - uses: dtolnay/rust-toolchain@stable\n"
+                "      - run: cargo test\n"
+                "  linux:\n    runs-on: ubuntu-24.04\n    needs: [changes, checks, tests]\n"
+                "    steps:\n"
+                "      - name: Require all Linux checks to pass\n"
+                "        env:\n          CHECKS_RESULT: ${{ needs.checks.result }}\n          TESTS_RESULT: ${{ needs.tests.result }}\n"
+                "        run: test \"$CHECKS_RESULT\" = success && test \"$TESTS_RESULT\" = success\n",
+                encoding="utf-8",
+            )
+            normalize_repo_workflows(
+                repo_dir,
+                dst_wf,
+                allowed_jobs={"ci.yml": ["changes", "tests", "linux"]},
+                online_record_mode=False,
+            )
+            doc = yaml.safe_load((dst_wf / "ci.yml").read_text(encoding="utf-8"))
+            self.assertEqual(doc["env"]["LANG"], "C.UTF-8")
+            self.assertEqual(doc["env"]["LC_ALL"], "C.UTF-8")
+            self.assertEqual(doc["env"]["PYTHONUTF8"], "1")
+            self.assertIn("tests", doc["jobs"])
+            self.assertNotIn("linux", doc["jobs"])
+            steps_txt = "\n".join(str(s.get("run", "")) for s in doc["jobs"]["tests"]["steps"] if isinstance(s, dict))
+            self.assertIn("CACHEDIR.TAG", steps_txt)
+            self.assertIn("ln -sfn /opt/cargo-target target", steps_txt)
+            for st in doc["jobs"]["tests"]["steps"]:
+                if isinstance(st, dict) and isinstance(st.get("run"), str):
+                    chk = subprocess.run(["bash", "-n"], input=st["run"], text=True, capture_output=True)
+                    self.assertEqual(chk.returncode, 0, f"step bash -n failed: {chk.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()
