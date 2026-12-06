@@ -34,7 +34,7 @@ CLOUD_WORKFLOW_FILE_RE = re.compile(
     re.I,
 )
 CLOUD_JOB_NAME_RE = re.compile(
-    r"(^publish$|^release|deploy|gh-pages|pages|codecov|coveralls|labeler|stale|cla|"
+    r"((?:^|[-_ ])(?:publish|release|create[-_ ]?release)(?:$|[-_ ])|deploy|gh-pages|pages|codecov|coveralls|labeler|stale|cla|"
     r"welcome|triage|comment|sponsor|dependabot|renovate|sbom|attest|cloud-test|staging|"
     r"pr-title|ai-review|copilot|audit-pr|osv-scanner|dependency-scan|vulnerability|"
     r"trivy|snyk|codeql|scorecard|cargo-deny)",
@@ -99,6 +99,11 @@ CLOUD_ONLY_ACTIONS = {
     "softprops/action-gh-release",
     "changesets/action",
     "release-drafter/release-drafter",
+    "crate-ci/typos",
+    "sigstore/cosign-installer",
+    "goreleaser/goreleaser-action",
+    "helm/chart-releaser-action",
+    "docker/build-push-action",
 }
 
 LOCAL_MIRRORED_ACTIONS = {
@@ -584,7 +589,14 @@ def _normalize_steps(
             rule_notes.append(f"R4: pre-baked toolchain step `{uses}` (using frozen runner image toolchain)")
             out_steps.append({
                 "name": step.get("name") or f"[hermetic-toolchain] {base}",
-                "run": f"echo '[cwci offline normalizer R4] using pre-baked hermetic toolchain for {uses}'",
+                "run": (
+                    "for _cwci_d in /root/.install-action/bin /root/.cargo-binstall/bin /root/.foundry/bin "
+                    "/root/.bun/bin /root/.local/bin /root/.mise/shims /root/.local/share/mise/shims "
+                    "/root/.cargo/bin /go/bin; do "
+                    '[ -d "$_cwci_d" ] && [ -n "${GITHUB_PATH:-}" ] && echo "$_cwci_d" >> "$GITHUB_PATH"; '
+                    "done\n"
+                    f"echo '[cwci offline normalizer R4] using pre-baked hermetic toolchain for {uses}'"
+                ),
             })
             continue
 

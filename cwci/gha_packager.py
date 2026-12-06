@@ -1438,7 +1438,24 @@ def build_auto_test_probe(
     if primary == "go":
         go_tests = [f for f in files if f.endswith("_test.go") and "/vendor/" not in f and not f.startswith("vendor/")]
         if go_tests:
-            best = sorted(go_tests, key=_rank)[0]
+            has_wildcard_all = bool(re.search(r"\bgo\s+test\b[^\n]*\./\.\.\.", wf_blob))
+            explicit_go_pkgs: set[str] = set()
+            if not has_wildcard_all and wf_blob:
+                for m in re.finditer(r"\bgo\s+test\b([^\n]*)", wf_blob):
+                    for tok in m.group(1).split():
+                        clean_tok = tok.strip("'\"")
+                        if clean_tok.startswith("./") and clean_tok != "./...":
+                            explicit_go_pkgs.add(clean_tok.removeprefix("./").removesuffix("/...").rstrip("/"))
+
+            def _go_rank(path: str):
+                parent = str(Path(path).parent)
+                if explicit_go_pkgs:
+                    in_go_pkg = 0 if any(parent == gp or parent.startswith(gp + "/") for gp in explicit_go_pkgs) else 1
+                else:
+                    in_go_pkg = 0
+                return (in_go_pkg, *_rank(path))
+
+            best = sorted(go_tests, key=_go_rank)[0]
             src = _git_show_text(repo_git, wrong_sha, best, 4096)
             m_pkg = re.search(r"^\s*package\s+([A-Za-z0-9_]+)", src, re.M)
             pkg = m_pkg.group(1) if m_pkg else "main"
@@ -1981,8 +1998,8 @@ if find /_rec/repo -maxdepth 5 -name package-lock.json -not -path '*/node_module
     (cd "$ndir" && timeout 240 npm ci --ignore-scripts --cache /opt/npm-cache --prefer-online || true)
   done
 fi
-if grep -rqE 'cargo-nextest|cargo nextest' /_cwci_stage/norm_wf /_rec/repo/.github/workflows 2>/dev/null && ! command -v cargo-nextest >/dev/null 2>&1; then
-  timeout 120 bash -lc 'curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C /usr/local/bin' || true
+if grep -rqE 'cargo-nextest|cargo nextest|install-action@nextest' /_cwci_stage/norm_wf /_rec/repo/.github/workflows 2>/dev/null && ! command -v cargo-nextest >/dev/null 2>&1; then
+  timeout 120 curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C /usr/local/bin || true
 fi
 if command -v rustup >/dev/null 2>&1; then
   if [ -d /usr/local/rustup ] && [ ! -e /root/.rustup ]; then
@@ -2030,10 +2047,48 @@ for rf in (glob.glob('/_rec/repo/requirements*.txt') + glob.glob('/_rec/repo/*/r
 PY_WHEELS
 fi
 if find /_rec/repo -maxdepth 3 -name gradlew 2>/dev/null | grep -q .; then
+  python3 - <<'PY_GRADLE_DIST' 2>/dev/null || true
+import glob, hashlib, os, re, subprocess
+def _base36(num: int) -> str:
+    chars = "0123456789abcdefghijklmnopqrstuvwxyz"
+    if num == 0:
+        return "0"
+    out = []
+    while num:
+        num, rem = divmod(num, 36)
+        out.append(chars[rem])
+    return "".join(reversed(out))
+for prop in glob.glob('/_rec/repo/**/gradle/wrapper/gradle-wrapper.properties', recursive=True)[:4]:
+    txt = open(prop, encoding='utf-8', errors='replace').read()
+    if 'networkTimeout=' in txt:
+        txt2 = re.sub(r'networkTimeout=\\d+', 'networkTimeout=180000', txt)
+    else:
+        txt2 = txt.rstrip() + '\\nnetworkTimeout=180000\\n'
+    open(prop, 'w', encoding='utf-8').write(txt2)
+    m = re.search(r'^distributionUrl=(.+)$', txt, re.M)
+    if not m:
+        continue
+    raw_url = m.group(1).strip().replace('\\\\:', ':')
+    zip_name = raw_url.rsplit('/', 1)[-1]
+    if not zip_name.endswith('.zip'):
+        continue
+    dist_base = zip_name[:-4]
+    h = _base36(int(hashlib.md5(raw_url.encode('utf-8')).hexdigest(), 16))
+    target_dir = '/root/.gradle/wrapper/dists/' + dist_base + '/' + h
+    target_zip = target_dir + '/' + zip_name
+    if os.path.isfile(target_zip) and os.path.getsize(target_zip) > 10_000_000:
+        continue
+    os.makedirs(target_dir, exist_ok=True)
+    mirror_url = 'https://mirrors.cloud.tencent.com/gradle/' + zip_name
+    env_noproxy = dict((k, v) for k, v in os.environ.items() if k.lower() not in ('http_proxy', 'https_proxy', 'all_proxy'))
+    r = subprocess.run(['curl', '-fsSL', '--retry', '2', '--connect-timeout', '15', '--max-time', '120', '-o', target_zip, mirror_url], env=env_noproxy)
+    if r.returncode != 0 or not os.path.isfile(target_zip) or os.path.getsize(target_zip) < 10_000_000:
+        subprocess.run(['curl', '-fsSL', '--retry', '3', '--connect-timeout', '20', '--max-time', '240', '-o', target_zip, raw_url])
+PY_GRADLE_DIST
   for gfile in $(find /_rec/repo -maxdepth 3 -name gradlew 2>/dev/null); do
     gdir=$(dirname "$gfile")
-    (cd "$gdir" && chmod +x ./gradlew && timeout 240 ./gradlew --version --no-daemon >/dev/null 2>&1 || true)
-    (cd "$gdir" && timeout 300 ./gradlew testClasses --no-daemon >/dev/null 2>&1 || true)
+    (cd "$gdir" && chmod +x ./gradlew && timeout 300 ./gradlew --version --no-daemon >/dev/null 2>&1 || true)
+    (cd "$gdir" && timeout 360 ./gradlew testClasses --no-daemon >/dev/null 2>&1 || true)
   done
 fi
 if ! ls /var/lib/apt/lists/*_Packages >/dev/null 2>&1; then
@@ -2099,7 +2154,7 @@ for pcache in /opt/pip-cache /root/.cache/pip; do
     find "$pcache" -type f \\( -name '*.whl' -o -name '*.tar.gz' \\) -exec cp -n {{}} /opt/wheels/ \\; 2>/dev/null || true
   fi
 done
-for bindir in /opt/cwci-toolcache/*/*/*/bin /opt/cwci-toolcache/*/*/bin /opt/cwci-toolcache/*/*/* /root/.foundry/bin /root/.mise/shims /root/setup-pnpm/node_modules/.bin /root/.local/share/pnpm /root/.bun/bin /root/.local/bin /root/.cargo/bin /go/bin /opt/eco-cache/pnpm; do
+for bindir in /opt/cwci-toolcache/*/*/*/bin /opt/cwci-toolcache/*/*/bin /opt/cwci-toolcache/*/*/* /root/.install-action/bin /root/.cargo-binstall/bin /root/.foundry/bin /root/.mise/shims /root/.local/share/mise/shims /root/setup-pnpm/node_modules/.bin /root/.local/share/pnpm /root/.bun/bin /root/.local/bin /root/.cargo/bin /go/bin /opt/eco-cache/pnpm; do
   if [ -d "$bindir" ]; then
     for exe in "$bindir"/*; do
       [ -f "$exe" ] && [ -x "$exe" ] || continue

@@ -1771,6 +1771,68 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         }
         self.assertGreater(hard_topology_dispatch_bonus(monster_crystal), hard_topology_dispatch_bonus(small_oo) + 30.0)
 
+    def test_v652_install_action_path_typos_cosign_and_explicit_go_test_pkg(self) -> None:
+        import subprocess
+        import tempfile
+        from cwci import gha_packager
+        from cwci.gha_engine import normalizer
+
+        with tempfile.TemporaryDirectory() as td:
+            repo_root = Path(td) / "in_repo"
+            src_wf = repo_root / ".github" / "workflows"
+            out_wf = Path(td) / "out_wf"
+            src_wf.mkdir(parents=True)
+            (src_wf / "ci.yml").write_text(
+                "on: [push]\n"
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - uses: taiki-e/install-action@nextest\n"
+                "      - uses: crate-ci/typos@v1.40.0\n"
+                "      - uses: sigstore/cosign-installer@v3\n"
+                "      - run: cargo nextest run --all\n"
+                "  Create-Release:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: echo release\n"
+                "  publish-helm-chart:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: echo helm\n",
+                encoding="utf-8",
+            )
+            normalizer.normalize_repo_workflows(repo_root, out_wf)
+            norm_txt = (out_wf / "ci.yml").read_text(encoding="utf-8")
+            self.assertIn("/root/.install-action/bin", norm_txt)
+            self.assertIn("GITHUB_PATH", norm_txt)
+            self.assertNotIn("uses: crate-ci/typos", norm_txt)
+            self.assertNotIn("uses: sigstore/cosign-installer", norm_txt)
+            self.assertNotIn("Create-Release:", norm_txt)
+            self.assertNotIn("publish-helm-chart:", norm_txt)
+
+            # Explicit `go test ./internal/tofu` must probe `./internal/tofu` even when production patch is in `./internal/engine/planning`
+            repo = Path(td) / "gorepo"
+            (repo / "internal" / "engine" / "planning").mkdir(parents=True)
+            (repo / "internal" / "tofu").mkdir(parents=True)
+            (repo / "internal" / "engine" / "planning" / "drift_mark.go").write_text("package planning\n", encoding="utf-8")
+            (repo / "internal" / "engine" / "planning" / "drift_mark_test.go").write_text("package planning\n", encoding="utf-8")
+            (repo / "internal" / "tofu" / "context_plan2_test.go").write_text("package tofu\n", encoding="utf-8")
+            subprocess.run(["git", "init", str(repo)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@t"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "t"], check=True)
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, stdout=subprocess.DEVNULL)
+            sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+            patch = b"diff --git a/internal/engine/planning/drift_mark.go b/internal/engine/planning/drift_mark.go\n--- a/internal/engine/planning/drift_mark.go\n+++ b/internal/engine/planning/drift_mark.go\n@@ -1 +1,2 @@\n package planning\n+// fix\n"
+            exp_wf = {".github/workflows/experimental-engine.yml": "on: [push]\njobs:\n  exp-eng-tests:\n    runs-on: ubuntu-latest\n    steps:\n      - run: TOFU_X_EXPERIMENTAL_RUNTIME=1 go test -v ./internal/tofu\n"}
+            probe = gha_packager.build_auto_test_probe(
+                repo / ".git", sha, patch, "", {"primary": "go"},
+                workflow_texts=exp_wf, jobs_map={"experimental-engine.yml": ["exp-eng-tests"]},
+            )
+            self.assertIsNotNone(probe)
+            self.assertIn("internal/tofu/cwci_runtime_probe_test.go", probe["create_files"])
+
 
 if __name__ == "__main__":
     unittest.main()
