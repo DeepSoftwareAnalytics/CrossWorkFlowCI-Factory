@@ -721,6 +721,25 @@ class SourceScopeTest(unittest.TestCase):
             self.assertEqual(len(res["build_ready"]), 1)
             self.assertEqual(res["build_ready"][0]["repository"], "org/monster")
 
+    def test_v703_gha_dockerfile_fallback_for_unreleased_rust_tag(self):
+        import io
+        from tempfile import TemporaryDirectory
+        from cwci.gha_packager import generate_gha_dockerfile
+
+        seen = []
+        def fake_base(ref, lg):
+            seen.append(ref)
+            if ref == "rust:1.98.1-bookworm":
+                raise RuntimeError("manifest unknown")
+            return ref
+
+        with TemporaryDirectory() as tmp:
+            eco = {"primary": "rust", "order": ["rust"], "tools": {"rust": "1.98.1"}, "apt_packages": []}
+            generate_gha_dockerfile(Path(tmp), eco, fake_base, io.StringIO())
+            df = (Path(tmp) / "Dockerfile").read_text(encoding="utf-8")
+            self.assertIn("rust:1-bookworm", seen)
+            self.assertIn("FROM rust:1-bookworm AS rt_rust", df)
+
 
 if __name__ == "__main__":
     import unittest

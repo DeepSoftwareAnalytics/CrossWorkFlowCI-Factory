@@ -545,7 +545,18 @@ def generate_gha_dockerfile(
             # Installed natively on Ubuntu 24.04 (via apt + standalone uv python) to avoid Debian SONAME mismatches
             continue
         ref, src_dir = compiler.image_spec(tool, ver)
-        pins[ref] = base_fn(ref, log)
+        try:
+            pins[ref] = base_fn(ref, log)
+        except Exception:
+            fallback_ref = {
+                "rust": "rust:1-bookworm",
+                "go": "golang:1-bookworm",
+                "node": "node:22-bookworm",
+            }.get(tool)
+            if not fallback_ref or fallback_ref == ref:
+                raise
+            log.write(f"[gha] fallback base image {ref} -> {fallback_ref}\n")
+            pins[ref] = base_fn(fallback_ref, log)
         stages.append(f"FROM {pins[ref]} AS rt_{tool}")
         if tool == "go":
             copies.append(f"COPY --from=rt_{tool} /usr/local/go/ /usr/local/go/")
