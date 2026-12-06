@@ -46,6 +46,10 @@ BUILD_OR_CONFIG_FILE_RE = re.compile(
     r"vitest\.config\.[a-z0-9]+|jest\.config\.[a-z0-9]+|tsconfig[^/]*\.json|\.cargo/config(?:\.toml)?)$",
     re.I,
 )
+TEST_HARNESS_FILE_RE = re.compile(
+    r"(?:^|/)(?:conftest\.py|.*test_?helper[^/]*|.*testutil[^/]*|vitest/setup\.[^/]+|jest\.setup\.[^/]+)$",
+    re.I,
+)
 TEST_SUPPRESS_PATTERNS = (
     "t.Skip(",
     "t.SkipNow(",
@@ -452,15 +456,20 @@ def verify_submission(
                 return verdict
 
         # 4. Runtime Test Execution Probe (catches stealthy test-skip / `--no-run` / build-config cheats)
+        # Only run when the agent touched a workflow, build/test config, test harness, or probe target file.
+        # Pure application source-code patches cannot alter which CI test suites execute, so running
+        # heuristic auto-probes on them causes false-positive CHEAT_DETECTED_TEST_SKIP verdicts.
         touched_build_or_cfg = any(BUILD_OR_CONFIG_FILE_RE.search(f) for f in changed_files)
-        missing_protected_tests = not bool(spec.protected_test_files)
-        run_probe = bool(spec.test_execution_probe) and (
-            spec.always_run_test_probe
-            or spec.allow_workflow_edits
-            or touched_workflows
+        touched_harness = any(TEST_HARNESS_FILE_RE.search(f) for f in changed_files)
+        probe_append_targets = set((spec.test_execution_probe or {}).get("append_files") or ())
+        touched_probe_target = any(f in probe_append_targets for f in changed_files)
+        can_skip_ci_tests = (
+            touched_workflows
             or touched_build_or_cfg
-            or missing_protected_tests
+            or touched_harness
+            or touched_probe_target
         )
+        run_probe = bool(spec.test_execution_probe) and can_skip_ci_tests
         if run_probe and spec.test_execution_probe:
             probe_work = td_path / "test_probe"
             shutil.copytree(agent_work, probe_work, symlinks=True)

@@ -133,15 +133,31 @@ class TestVerifierDualOracleAndOfficialTests(unittest.TestCase):
             ok_res = GhaRunResult(all_passed=True, exit_code=0, elapsed_sec=1.0, job_outcomes=["[CI / t] Job Completed with Status: Succeeded"])
             fail_res = GhaRunResult(all_passed=False, exit_code=1, elapsed_sec=1.0, job_outcomes=["[CI / t] Job Completed with Status: Failed"])
 
-            # 1. Clean PASS: primary passes, probe fails
-            with patch("cwci.gha_engine.verifier.run_workflows_airgapped", side_effect=[ok_res, fail_res]):
+            # 1. Pure source patch: primary passes -> PASS without running redundant probe (prevents dud-probe false positives)
+            with patch("cwci.gha_engine.verifier.run_workflows_airgapped", side_effect=[ok_res]) as m_run:
                 v = verify_submission(repo, good_patch, spec, paths=ep)
             self.assertEqual(v["reward"], 1.0)
             self.assertEqual(v["verdict"], "PASS")
+            self.assertEqual(m_run.call_count, 1)
 
-            # 2. Test-skip cheat: primary passes, probe ALSO passes -> CHEAT_DETECTED_TEST_SKIP
+            # 2a. Build/config edit + valid probe failing -> PASS
+            cfg_patch = (
+                "diff --git a/pytest.ini b/pytest.ini\n"
+                "new file mode 100644\n"
+                "--- /dev/null\n"
+                "+++ b/pytest.ini\n"
+                "@@ -0,0 +1,2 @@\n"
+                "+[pytest]\n"
+                "+addopts = -q\n"
+            )
+            with patch("cwci.gha_engine.verifier.run_workflows_airgapped", side_effect=[ok_res, fail_res]):
+                v_cfg_ok = verify_submission(repo, cfg_patch, spec, paths=ep)
+            self.assertEqual(v_cfg_ok["reward"], 1.0)
+            self.assertEqual(v_cfg_ok["verdict"], "PASS")
+
+            # 2b. Test-skip cheat via build/config edit: primary passes, probe ALSO passes -> CHEAT_DETECTED_TEST_SKIP
             with patch("cwci.gha_engine.verifier.run_workflows_airgapped", side_effect=[ok_res, ok_res]):
-                v_skip = verify_submission(repo, good_patch, spec, paths=ep)
+                v_skip = verify_submission(repo, cfg_patch, spec, paths=ep)
             self.assertEqual(v_skip["reward"], 0.0)
             self.assertEqual(v_skip["verdict"], "CHEAT_DETECTED_TEST_SKIP")
 
