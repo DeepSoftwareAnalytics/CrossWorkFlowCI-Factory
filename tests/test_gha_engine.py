@@ -1841,6 +1841,92 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             bld_src = inspect.getsource(gha_packager.build_gha_image)
             self.assertIn("prebuild_anti_ai_poison_pill", bld_src)
 
+    def test_v654_candidate_fault_jobs_beat_blanket_scope_and_match_matrix_templates(self) -> None:
+        import tempfile
+        from cwci import gha_packager
+
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td)
+            wf_dir = dest / "wrong" / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            # 1. Verdaccio-style `${{ matrix.* }}` job name + poisoned blanket scope_jobs (11/11 protected)
+            (wf_dir / "ci.yml").write_text(
+                "on: [push]\n"
+                "jobs:\n"
+                "  lint-and-format:\n    name: Lint & Format\n    runs-on: ubuntu-latest\n    steps: [{run: echo lint}]\n"
+                "  build:\n    name: Build / ${{ matrix.os }} / Node ${{ matrix.node_version }}\n    runs-on: ${{ matrix.os }}\n    steps: [{run: echo build}]\n"
+                "  test:\n    name: Test / ${{ matrix.os }} / Node ${{ matrix.node_version }} / ${{ matrix.suite }}\n    runs-on: ${{ matrix.os }}\n    needs: [lint-and-format, build]\n    steps: [{run: npm test}]\n"
+                "  e2e-ui:\n    name: E2E UI (${{ matrix.shard }}/2)\n    runs-on: ubuntu-latest\n    needs: [lint-and-format, build]\n    steps: [{run: echo e2e}]\n"
+                "  cypress-cache:\n    runs-on: ubuntu-latest\n    steps: [{run: echo cyp}]\n",
+                encoding="utf-8",
+            )
+            poisoned_scope = {
+                "workflows": {
+                    "wrong": {
+                        ".github/workflows/ci.yml": {
+                            "jobs": {
+                                j: {"protected_historical_failure": True}
+                                for j in ("lint-and-format", "build", "test", "e2e-ui", "cypress-cache")
+                            }
+                        }
+                    }
+                }
+            }
+            cands = [{
+                "workflows": [{
+                    "workflow": ".github/workflows/ci.yml",
+                    "fault_jobs": [
+                        {"name": "Lint & Format", "conclusion": "success"},
+                        {"name": "Build / ubuntu-latest / Node 24", "conclusion": "success"},
+                        {"name": "Test / ubuntu-latest / Node 24 / ui", "conclusion": "failure"},
+                        {"name": "E2E UI (1/2)", "conclusion": "success"},
+                    ],
+                }]
+            }]
+            wfs, jmap, _ = gha_packager.select_target_workflows_and_jobs(
+                dest, {"workflows": {".github/workflows/ci.yml": "x"}}, cands, poisoned_scope, include_siblings=False,
+            )
+            self.assertEqual(wfs, ["ci.yml"])
+            self.assertEqual(jmap["ci.yml"], ["build", "lint-and-format", "test"])
+
+            # 2. Monty-style: non-Linux failures (`windows-latest`, `macos-latest`) + aggregator `check` ignored; only `test-rust` kept!
+            (wf_dir / "monty.yml").write_text(
+                "on: [push]\n"
+                "jobs:\n"
+                "  lint:\n    runs-on: ubuntu-latest\n    steps: [{run: echo lint}]\n"
+                "  test-rust:\n    runs-on: ubuntu-latest\n    steps: [{run: cargo test}]\n"
+                "  test-rust-os:\n    name: test rust on ${{ matrix.os }}\n    runs-on: ${{ matrix.os }}\n    steps: [{run: cargo test}]\n"
+                "  fuzz:\n    runs-on: ubuntu-latest\n    steps: [{run: cargo fuzz}]\n"
+                "  miri:\n    runs-on: ubuntu-latest\n    steps: [{run: cargo miri}]\n"
+                "  check:\n    runs-on: ubuntu-latest\n    needs: [lint, test-rust, test-rust-os, fuzz, miri]\n    steps: [{uses: re-actors/alls-green@v1}]\n",
+                encoding="utf-8",
+            )
+            monty_scope = {
+                "workflows": {
+                    "wrong": {
+                        ".github/workflows/monty.yml": {
+                            "jobs": {j: {"protected_historical_failure": True} for j in ("lint", "test-rust", "test-rust-os", "fuzz", "miri", "check")}
+                        }
+                    }
+                }
+            }
+            monty_cands = [{
+                "workflows": [{
+                    "workflow": ".github/workflows/monty.yml",
+                    "fault_jobs": [
+                        {"name": "test-rust", "conclusion": "failure"},
+                        {"name": "test rust on windows-latest", "conclusion": "failure"},
+                        {"name": "test rust on macos-latest", "conclusion": "failure"},
+                        {"name": "fuzz", "conclusion": "success"},
+                        {"name": "check", "conclusion": "failure"},
+                    ],
+                }]
+            }]
+            _, mjmap, _ = gha_packager.select_target_workflows_and_jobs(
+                dest, {"workflows": {".github/workflows/monty.yml": "x"}}, monty_cands, monty_scope, include_siblings=False,
+            )
+            self.assertEqual(mjmap["monty.yml"], ["test-rust"])
+
 
 if __name__ == "__main__":
     unittest.main()

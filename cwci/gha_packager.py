@@ -872,31 +872,49 @@ def select_target_workflows_and_jobs(
                         if clean and clean not in fragments:
                             fragments.append(clean)
 
-            matched_ids: set[str] = set()
-            # First trust scope's protected_historical_failure job IDs (already bound accurately!)
-            scope_jobs = (scope.get("workflows") or {}).get("wrong", {}).get(wf_rel, {}).get("jobs", {})
-            for jid, jinfo in scope_jobs.items():
-                if jinfo.get("protected_historical_failure") and jid in all_jobs:
-                    matched_ids.add(jid)
+            # Filter out explicitly non-Linux failure names (e.g. `test rust on windows-latest` / `macos-latest`)
+            # whenever at least one Linux job failed in the same workflow.
+            linux_hist_names = {h for h in hist_names if not NON_LINUX_RE.search(h)}
+            eff_hist_names = linux_hist_names if linux_hist_names else hist_names
 
-            # Fallback: match historical job display names (including matrix expanded names & ${{ matrix.* }})
-            if not matched_ids and all_jobs:
-                for hname in hist_names:
-                    h_low = hname.lower()
+            matched_ids: set[str] = set()
+            # 1. Primary (`ci-bench-test` v2 strict alignment): match `candidate.json`'s actual `conclusion == "failure"`
+            #    job display names FIRST (including `${{ matrix.* }}` template patterns), so legacy `compiler.py`
+            #    `hist_failures=None` blanket-protection NEVER drags 11-27 passing/fuzz/e2e jobs into Record-Once!
+            if eff_hist_names and all_jobs:
+                for hname in eff_hist_names:
+                    h_low = hname.lower().strip()
                     for jid, jdef in all_jobs.items():
                         if not isinstance(jdef, dict):
                             continue
                         jdisp = str(jdef.get("name") or jid)
-                        jdisp_low = jdisp.lower()
+                        jdisp_low = jdisp.lower().strip()
                         jprefix = re.split(r"\$\{\{", jdisp_low, 1)[0].strip()
+                        tpl_hit = False
+                        if "${{" in jdisp_low:
+                            parts = re.split(r"\$\{\{.*?\}\}", jdisp_low)
+                            pat = "^" + ".*".join(re.escape(p) for p in parts) + r"(?:\s*\(.*\))?$"
+                            tpl_hit = bool(re.match(pat, h_low))
                         if (
                             h_low == jid.lower()
                             or h_low == jdisp_low
                             or h_low.startswith(jdisp_low + " (")
                             or h_low.startswith(jid.lower() + " (")
+                            or tpl_hit
                             or (len(jprefix) >= 6 and h_low.startswith(jprefix))
                         ):
                             matched_ids.add(jid)
+
+            # 2. Fallback: consult `workflow-scope.json` ONLY when `eff_hist_names` could not match AND scope
+            #    did NOT blanket-mark every job in a multi-job workflow (`len(scope_prot) < len(all_jobs)`).
+            if not matched_ids:
+                scope_jobs = (scope.get("workflows") or {}).get("wrong", {}).get(wf_rel, {}).get("jobs", {})
+                scope_prot = {
+                    jid for jid, jinfo in scope_jobs.items()
+                    if isinstance(jinfo, dict) and jinfo.get("protected_historical_failure") and jid in all_jobs
+                }
+                if scope_prot and (len(all_jobs) <= 2 or len(scope_prot) < len(all_jobs)):
+                    matched_ids |= scope_prot
 
             # Drop pure aggregator/cleanup/gate jobs from matched_ids when real target jobs are already matched,
             # so a fan-in `cleanup`/`all-checks` job never drags unrelated `test-docker`/`cypress`/`e2e-ui`/`gitleaks`
@@ -2120,16 +2138,26 @@ fi
 (cd /_rec/repo && bash /_cwci_stage/warm-gha.sh) || true
 git -C /_rec/repo checkout -- . 2>/dev/null || true
 mkdir -p /_rec/wrong_warm && tar -xf /_cwci_stage/fault.tar -C /_rec/wrong_warm
-(cd /_rec/wrong_warm && bash /_cwci_stage/warm-gha.sh) || true
-if find /_rec/wrong_warm -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' 2>/dev/null | grep -q . && command -v pnpm >/dev/null 2>&1; then
-  for pdir in $(find /_rec/wrong_warm -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null); do
-    (cd "$pdir" && timeout 180 pnpm fetch --frozen-lockfile || timeout 180 pnpm fetch || true)
-  done
-fi
-if find /_rec/wrong_warm -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
-  for ndir in $(find /_rec/wrong_warm -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null); do
-    (cd "$ndir" && timeout 180 npm ci --ignore-scripts --cache /opt/npm-cache --prefer-online || true)
-  done
+_lock_changed=0
+for _lf in $(cd /_rec/wrong_warm && find . -maxdepth 4 \\( -name Cargo.lock -o -name go.sum -o -name go.mod -o -name package-lock.json -o -name pnpm-lock.yaml -o -name yarn.lock -o -name uv.lock -o -name pyproject.toml -o -name 'requirements*.txt' -o -name composer.lock -o -name pom.xml \\) -not -path '*/node_modules/*' 2>/dev/null); do
+  if ! cmp -s "/_rec/wrong_warm/$_lf" "/_rec/repo/$_lf" 2>/dev/null; then
+    _lock_changed=1
+    break
+  fi
+done
+if [ "$_lock_changed" = "1" ]; then
+  echo "[cwci-record-once] Lockfile diff detected between fail_sha and pass_sha; warming fail_sha delta..."
+  (cd /_rec/wrong_warm && bash /_cwci_stage/warm-gha.sh) || true
+  if find /_rec/wrong_warm -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' 2>/dev/null | grep -q . && command -v pnpm >/dev/null 2>&1; then
+    for pdir in $(find /_rec/wrong_warm -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null); do
+      (cd "$pdir" && timeout 180 pnpm fetch --frozen-lockfile || timeout 180 pnpm fetch || true)
+    done
+  fi
+  if find /_rec/wrong_warm -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
+    for ndir in $(find /_rec/wrong_warm -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null); do
+      (cd "$ndir" && timeout 180 npm ci --ignore-scripts --cache /opt/npm-cache --prefer-online || true)
+    done
+  fi
 fi
 
 cp -a /_cwci_rt/bin/runner_server /_rec/rs
