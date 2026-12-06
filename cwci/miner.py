@@ -2386,8 +2386,17 @@ HIGH_CONVERT_LANGUAGES = {"go", "python", "rust", "typescript", "javascript", "j
 LOW_CONVERT_LANGUAGES = {"swift", "objective-c", "dart", "c#", "kotlin", "html", "css", "scss", "shell", "powershell", "jupyter notebook", "hcl", "tex"}
 
 
+_SKIP_DISCOVERED_LANGUAGES = frozenset({
+    "objective-c", "objective-c++", "swift", "dart", "html", "css", "scss",
+    "markdown", "tex", "jupyter notebook", "powershell", "batchfile", "vim script",
+})
+
+
 def _rank_discovered_repos(repos_list):
-    """Prioritize high-compilability languages & higher stars using pure local metadata cache (0 API calls)."""
+    """Prioritize actively-pushed high-compilability languages & higher stars using local metadata cache (0 API calls)."""
+    now_dt = datetime.now(timezone.utc)
+    cutoff_120d = (now_dt - timedelta(days=120)).strftime("%Y-%m-%d")
+    cutoff_30d = (now_dt - timedelta(days=30)).strftime("%Y-%m-%d")
     ranked = []
     for idx, repo in enumerate(repos_list):
         md_path = CACHE / (hashlib.sha256(repo.encode()).hexdigest() + ".json")
@@ -2398,6 +2407,11 @@ def _rank_discovered_repos(repos_list):
                     if md.get("archived") or md.get("fork"):
                         continue
                     lang = str(md.get("language") or "").strip().casefold()
+                    if lang in _SKIP_DISCOVERED_LANGUAGES:
+                        continue
+                    pushed = str(md.get("pushed_at") or "")[:10]
+                    if pushed and pushed < cutoff_120d:
+                        continue
                     stars = int(md.get("stargazers_count") or 0)
                     if lang in HIGH_CONVERT_LANGUAGES:
                         tier = 0
@@ -2405,13 +2419,14 @@ def _rank_discovered_repos(repos_list):
                         tier = 2
                     else:
                         tier = 1
-                    ranked.append((tier, -stars, idx, repo))
+                    recent_30d = 0 if (pushed and pushed >= cutoff_30d) else 1
+                    ranked.append((tier, recent_30d, -stars, idx, repo))
                     continue
             except Exception:
                 pass
-        ranked.append((1, 0, idx, repo))
+        ranked.append((1, 1, 0, idx, repo))
     ranked.sort()
-    return [r for _, _, _, r in ranked]
+    return [r for _, _, _, _, r in ranked]
 
 
 def schedule(progress, now, polling):
@@ -2496,11 +2511,11 @@ def schedule(progress, now, polling):
                 if len(prioritized_jobs) >= WORKERS * 6:
                     return
 
-    # Priority 1: True full 90-day repo-level excavation (6 x 15-day slices, 3-4 API calls/slice)
-    # across all ~73 flagship heavy repos first (polars, gitea, duckdb, grafana, etcd, sqlx, etc.).
+    # Priority 1: Full 88-day repo-level excavation (6 x 15-day slices, 3-4 API calls/slice)
+    # across all flagship heavy repos first (polars, gitea, duckdb, grafana, etcd, sqlx, etc.).
     _enqueue_fast15(flagship_repos, chunks=range(6))
 
-    # Priority 2: True full 90-day repo-level excavation (6 x 15-day slices) across remaining ~167 curated seeds.
+    # Priority 2: Full 88-day repo-level excavation (6 x 15-day slices) across remaining curated seeds.
     if len(prioritized_jobs) < WORKERS * 6:
         _enqueue_fast15(other_seed_repos, chunks=range(6))
 

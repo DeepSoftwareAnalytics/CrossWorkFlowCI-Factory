@@ -324,7 +324,7 @@ jobs:
                 (cache / (hashlib.sha256(repo.encode()).hexdigest() + ".json")).write_text(json.dumps(doc))
             with patch.object(harvest, "CACHE", cache):
                 ranked = harvest._rank_discovered_repos(["org/ios-app", "org/old-go", "org/unknown", "org/mid-py", "org/top-rs"])
-            self.assertEqual(ranked, ["org/top-rs", "org/mid-py", "org/unknown", "org/ios-app"])
+            self.assertEqual(ranked, ["org/top-rs", "org/mid-py", "org/unknown"])
 
     def test_window_accepts_default_include_push_without_name_error(self):
         called_eps = []

@@ -926,6 +926,27 @@ class SourceScopeTest(unittest.TestCase):
                 self.assertEqual(miner._MEM_BUDGET_STATE["tokens"]["t1"]["remaining"], 3995)
                 self.assertEqual(miner._MEM_BUDGET_STATE["tokens"]["t2"]["remaining"], 3995)
 
+    def test_v716_rank_discovered_repos_skips_stale_and_non_linux_languages(self):
+        import hashlib
+        from datetime import datetime, timezone
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from cwci import miner
+
+        with TemporaryDirectory() as tmp:
+            cache = Path(tmp)
+            recent = datetime.now(timezone.utc).strftime("%Y-%m-%dT00:00:00Z")
+            samples = {
+                "ios/old-objc": {"language": "Objective-C", "stargazers_count": 20000, "pushed_at": recent},
+                "dormant/old-rust": {"language": "Rust", "stargazers_count": 15000, "pushed_at": "2020-01-01T00:00:00Z"},
+                "active/new-rust": {"language": "Rust", "stargazers_count": 3000, "pushed_at": recent},
+            }
+            for slug, meta in samples.items():
+                (cache / (hashlib.sha256(slug.encode()).hexdigest() + ".json")).write_text(json.dumps(meta))
+            with patch.object(miner, "CACHE", cache):
+                out = miner._rank_discovered_repos(list(samples.keys()))
+            self.assertEqual(out, ["active/new-rust"])
+
 
 if __name__ == "__main__":
     import unittest
