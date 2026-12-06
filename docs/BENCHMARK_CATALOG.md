@@ -5,12 +5,12 @@
 
 ---
 
-## 高难纯 Linux CI/CD 题目清单（12 题 / 11 仓库 · 多容器 / 级联多提交 / 多 Workflow 回归）
+## 高难纯 Linux CI/CD 题目清单（13 题 / 12 仓库 · 多容器 / 级联多提交 / 多 Workflow 回归）
 
 | # | Task Slug | 仓库 & 架构拓扑 | 失败 → 修复范围 | GitHub Actions 失败 Run & Compare | QA (`nop`/`oracle`/`developer`) |
 |---|---|---|---|---|---|
 | 1 | `beclab-olares-5e4f9b11-f82c07dc-edf3b318a9-gha` | `beclab/Olares`<br>Runner.Client (Separate-Verifier) | **7 files / 36L**（`streak=2`） | [Fail Run](https://github.com/beclab/Olares/actions/runs/34451315547) · [Compare](https://github.com/beclab/Olares/compare/5e4f9b115603...f82c07dc1fe2) | `0.0` / `1.0` / `1.0` |
-| 2 | `gnolang-gno-ae92badc-5f478585-392c4213d5-gha` | `gnolang/gno`<br>Runner.Client (Separate-Verifier) | **12 files / 50L** | [Fail Run](https://github.com/gnolang/gno/actions/runs/44673356472) · [Compare](https://github.com/gnolang/gno/compare/ae92badc96c8...5f478585d0f9) | `0.0` / `1.0` / `1.0` |
+| 2 | `gnolang-gno-ae92badc-5f478585-392c4213d5-gha` | `gnolang/gno`<br>Runner.Client (Separate-Verifier) | **3 commits / 12 files / 50L** | [Fail Run](https://github.com/gnolang/gno/actions/runs/44673356472) · [Compare](https://github.com/gnolang/gno/compare/ae92badc96c8...5f478585d0f9) | `0.0` / `1.0` / `1.0` |
 | 3 | `go-gorm-gorm-a40a670a-ce74a586-6b37cd55fb-gha` | `go-gorm/gorm`<br>Runner.Client (Separate-Verifier) | **2 commits / 5 files / 100L**（`streak=2`） | [Fail Run](https://github.com/go-gorm/gorm/actions/runs/42789583524) · [Compare](https://github.com/go-gorm/gorm/compare/a40a670a7835...ce74a586190f) | `0.0` / `1.0` / `1.0` |
 | 4 | `graphile-crystal-2fb81e11-1f4f6efe-61831d3825-gha` | `graphile/crystal`<br>Runner.Client (Separate-Verifier) + 4 Jobs | **8 files / 1256L** | [Fail Run](https://github.com/graphile/crystal/actions/runs/40502503525) · [Compare](https://github.com/graphile/crystal/compare/2fb81e11d3b8...1f4f6efe28df) | `0.0` / `1.0` / `1.0` |
 | 5 | `haivision-srt-dacf3845-c25a91f5-35e3033a06-gha` | `Haivision/srt`<br>Runner.Client (Separate-Verifier) | **3 commits / 7 files / 44L**（`streak=2`） | [Fail Run](https://github.com/Haivision/srt/actions/runs/47329549789) · [Compare](https://github.com/Haivision/srt/compare/dacf384556cc...c25a91f565da) | `0.0` / `1.0` / `1.0` |
@@ -21,3 +21,4 @@
 | 10 | `opentofu-opentofu-d54ac27b-b1ee70bf-62bdbbfb04-gha` | `opentofu/opentofu`<br>Runner.Client (Separate-Verifier) | **4 files / 115L** | [Fail Run](https://github.com/opentofu/opentofu/actions/runs/40941253743) · [Compare](https://github.com/opentofu/opentofu/compare/d54ac27b2f72...b1ee70bfff18) | `0.0` / `1.0` / `1.0` |
 | 11 | `tencentcloud-cubesandbox-fa21ae21-ff813eef-10ea937fa1-gha` | `TencentCloud/CubeSandbox`<br>Runner.Client (Separate-Verifier) + **4 Workflows / 4 Jobs** | **13 files / 103L** | [Fail Run](https://github.com/TencentCloud/CubeSandbox/actions/runs/43697272425) · [Compare](https://github.com/TencentCloud/CubeSandbox/compare/fa21ae21262f...ff813eef8a4f) | `0.0` / `1.0` / `1.0` |
 | 12 | `uiua-lang-uiua-2cc8f585-fa6a2565-e51c1919f8-gha` | `uiua-lang/uiua`<br>Runner.Client (Separate-Verifier) | **5 files / 119L** | [Fail Run](https://github.com/uiua-lang/uiua/actions/runs/45730757171) · [Compare](https://github.com/uiua-lang/uiua/compare/2cc8f585e1c0...fa6a256509ec) | `0.0` / `1.0` / `1.0` |
+| 13 | `verdaccio-verdaccio-785e58fb-0a7e99ce-549a4f625c-gha` | `verdaccio/verdaccio`<br>Runner.Client (Separate-Verifier) + 3 Jobs | **17 files / 405L**（`streak=3`） | [Fail Run](https://github.com/verdaccio/verdaccio/actions/runs/46825566958) · [Compare](https://github.com/verdaccio/verdaccio/compare/785e58fb12fc...0a7e99ce63f0) | `0.0` / `1.0` / `1.0` |

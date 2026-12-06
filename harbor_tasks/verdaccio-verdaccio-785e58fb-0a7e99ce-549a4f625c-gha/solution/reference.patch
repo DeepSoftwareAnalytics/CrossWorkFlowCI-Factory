@@ -1,0 +1,2207 @@
+diff --git a/.changeset/msw3-component-mocks.md b/.changeset/msw3-component-mocks.md
+new file mode 100644
+index 0000000..7cfdcb6
+--- /dev/null
++++ b/.changeset/msw3-component-mocks.md
+@@ -0,0 +1,7 @@
++---
++'@verdaccio/ui-components': patch
++---
++
++Restore reliable request mocking in the component development environment when using MSW 3.
++Storybook now loads a matching service worker, initializes its mocks through the compatible addon,
++and reports missing registry handlers instead of sending those requests to a real registry.
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 7a0dd06..1e1584a 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -15,6 +15,9 @@ on:
+       - 'package.json'
+       - 'pnpm-workspace.yaml'
+       - 'vite.lib.config.mjs'
++      - 'cypress.storybook.config.mjs'
++      - 'cypress/storybook/**'
++      - 'scripts/e2e-storybook.mjs'
+ permissions:
+   actions: read
+   contents: read
+@@ -164,6 +167,22 @@ jobs:
+           name: cypress-screenshots-${{ matrix.shard }}
+           path: cypress/screenshots
+           if-no-files-found: ignore
++  e2e-storybook:
++    needs: [lint-and-format, build]
++    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == false && !failure() && !cancelled() }}
++    runs-on: ubuntu-latest
++    name: E2E Storybook
++    steps:
++      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
++      - uses: ./.github/actions/install-app
++        with:
++          node-version: 24
++      - uses: ./.github/actions/build-cache
++        with:
++          mode: restore
++          node-version: 24
++      - uses: ./.github/actions/cypress-binary
++      - run: pnpm e2e:storybook
+   # Not a check: keeps the Cypress binary cached for master and 7.x PRs, only when its version changes
+   cypress-cache:
+     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+@@ -276,7 +295,7 @@ jobs:
+             echo "no changesets present — nothing to validate"
+           fi
+   cleanup:
+-    needs: [test, e2e-cli, e2e-ui]
++    needs: [test, e2e-cli, e2e-ui, e2e-storybook]
+     if: ${{ always() && github.event_name == 'pull_request' }}
+     runs-on: ubuntu-latest
+     name: Cleanup caches
+diff --git a/cypress.storybook.config.mjs b/cypress.storybook.config.mjs
+new file mode 100644
+index 0000000..1b25d5b
+--- /dev/null
++++ b/cypress.storybook.config.mjs
+@@ -0,0 +1,10 @@
++import { defineConfig } from 'cypress';
++
++export default defineConfig({
++  e2e: {
++    specPattern: 'cypress/storybook/**/*.cy.js',
++    supportFile: false,
++  },
++  video: false,
++  screenshotOnRunFailure: false,
++});
+diff --git a/cypress/storybook/msw.cy.js b/cypress/storybook/msw.cy.js
+new file mode 100644
+index 0000000..bd190dc
+--- /dev/null
++++ b/cypress/storybook/msw.cy.js
+@@ -0,0 +1,84 @@
++const packagesUrl = 'https://my.company.example/-/verdaccio/data/packages';
++
++function visitStory(id) {
++  cy.visit(`/iframe.html?id=${id}&viewMode=story`, {
++    onBeforeLoad(win) {
++      cy.spy(win.console, 'warn').as('warnings');
++    },
++  });
++  cy.window().its('navigator.serviceWorker.controller').should('not.be.null');
++}
++
++describe('Storybook request mocking', () => {
++  it('uses the matching worker to load packages from the mocked registry', () => {
++    visitStory('sections-home--single-package');
++    cy.get('[data-testid="package-item-list"]')
++      .should('have.length', 1)
++      .and('contain', 'verdaccio');
++    cy.window().then(async (win) => {
++      const response = await win.fetch(packagesUrl);
++      assert.equal(response.status, 200);
++      assert.lengthOf(await response.json(), 1);
++    });
++    cy.get('@warnings').should((warnings) => {
++      assert.isFalse(
++        warnings
++          .getCalls()
++          .some((call) => String(call.args[0]).includes('different version of MSW'))
++      );
++    });
++  });
++
++  it('replaces handlers when switching stories in the same preview', () => {
++    visitStory('sections-home--single-package');
++    cy.get('[data-testid="package-item-list"]').should('have.length', 1);
++    cy.window().then((win) => {
++      win.__STORYBOOK_PREVIEW__.channel.emit('setCurrentStory', {
++        storyId: 'sections-home--empty-registry',
++        viewMode: 'story',
++      });
++    });
++    cy.get('[data-testid="home-page-container"]').should('be.visible');
++    cy.get('[data-testid="package-item-list"]').should('not.exist');
++    cy.window().then(async (win) => {
++      assert.deepEqual(await (await win.fetch(packagesUrl)).json(), []);
++    });
++  });
++
++  it('serves authentication errors and successful login through the worker', () => {
++    visitStory('components-logindialog--open-login-dialog');
++    cy.get('[data-testid="login-dialog-form-login-button"]').should('be.visible');
++    cy.window().then(async (win) => {
++      const login = (username) =>
++        win.fetch('https://my.company.example/-/verdaccio/sec/login', {
++          method: 'POST',
++          headers: { 'Content-Type': 'application/json' },
++          body: JSON.stringify({ username, password: 'testpass' }),
++        });
++      const failed = await login('fail');
++      assert.equal(failed.status, 401);
++      assert.equal(await failed.text(), 'unauthorized');
++      const success = await login('testuser');
++      assert.equal(success.status, 200);
++      assert.deepEqual(await success.json(), { username: 'testuser', token: 'valid token' });
++    });
++  });
++
++  it('blocks an API request without a handler before it reaches the network', () => {
++    let reachedNetwork = false;
++    cy.intercept('**/-/verdaccio/unhandled', (request) => {
++      reachedNetwork = true;
++      request.reply({ statusCode: 200, body: 'unexpected network request' });
++    });
++    visitStory('sections-home--single-package');
++    cy.get('[data-testid="package-item-list"]').should('have.length', 1);
++    cy.window().then(async (win) => {
++      const response = await win.fetch('/-/verdaccio/unhandled');
++      assert.equal(response.status, 500);
++      assert.include(await response.json(), {
++        message: `Missing Storybook handler for GET ${win.location.origin}/-/verdaccio/unhandled`,
++      });
++      assert.isFalse(reachedNetwork);
++    });
++  });
++});
+diff --git a/package.json b/package.json
+index 3b547b0..08267ea 100644
+--- a/package.json
++++ b/package.json
+@@ -66,6 +66,7 @@
+     "husky": "9.1.7",
+     "in-publish": "2.0.1",
+     "kleur": "4.1.5",
++    "msw": "3.0.7",
+     "nock": "13.5.6",
+     "nodemon": "3.1.10",
+     "npm-run-all2": "8.0.4",
+@@ -104,6 +105,7 @@
+     "e2e:ui:open": "cypress open",
+     "e2e:ui:local": "./scripts/e2e-ui-local.sh",
+     "e2e:ui:local:open": "./scripts/e2e-ui-local.sh --open",
++    "e2e:storybook": "pnpm --filter @verdaccio/ui-components build-storybook && node scripts/e2e-storybook.mjs",
+     "start": "concurrently --kill-others \"pnpm _start:server\" \"pnpm _start:web\"",
+     "start:watch": "concurrently --kill-others \"pnpm _build:watch\" \"pnpm _start:server\" \"pnpm _debug:reload\"",
+     "_build:watch": "pnpm run --parallel watch --filter ./packages",
+diff --git a/packages/middleware/test/log.spec.ts b/packages/middleware/test/log.spec.ts
+index 846ee04..cfebc2b 100644
+--- a/packages/middleware/test/log.spec.ts
++++ b/packages/middleware/test/log.spec.ts
+@@ -1,3 +1,5 @@
++import { once } from 'node:events';
++import { request as httpRequest } from 'node:http';
+ import path from 'node:path';
+ import request from 'supertest';
+ import { beforeAll, describe, expect, test, vi } from 'vitest';
+@@ -193,7 +195,6 @@ describe('hidePingLogs option', () => {
+ 
+ test('should log request aborted by user', async () => {
+   const app = getApp([]);
+-  // Create a mock child logger to spy on
+   const mockChildLogger = {
+     info: vi.fn(),
+     warn: vi.fn(),
+@@ -207,15 +208,15 @@ test('should log request aborted by user', async () => {
+   // @ts-ignore
+   app.use(log(mockLogger));
+ 
+-  app.get('/slow/:package', (req, res) => {
+-    // Simulate a slow response - will be aborted before completing
+-    setTimeout(() => {
+-      res.status(HTTP_STATUS.OK).json({});
+-    }, 1000);
++  const received = Promise.withResolvers<void>();
++  const disconnected = Promise.withResolvers<void>();
++  app.get('/slow/:package', (req) => {
++    req.socket.once('close', disconnected.resolve);
++    received.resolve();
+   });
+ 
+-  // Create a direct request to the app to have better control over socket events
+-  const server = app.listen(0);
++  const server = app.listen(0, '127.0.0.1');
++  await once(server, 'listening');
+   const address = server.address();
+   const port = typeof address === 'string' ? parseInt(address) : address?.port;
+ 
+@@ -223,49 +224,41 @@ test('should log request aborted by user', async () => {
+     throw new Error('Failed to get server port');
+   }
+ 
+-  try {
+-    // Make request that we'll abort
+-    const { request: httpRequest } = await import('node:http');
+-    const req = httpRequest({
+-      hostname: 'localhost',
+-      port: port,
+-      path: '/slow/react',
+-      method: 'GET',
+-    });
+-
+-    // Handle expected error when we destroy the connection
+-    req.on('error', (err: NodeJS.ErrnoException) => {
+-      // Expected error when destroying connection - ignore it
+-      if (err.code === 'ECONNRESET') {
+-        return;
+-      }
+-      throw err;
+-    });
+-
+-    // Start the request
+-    req.end();
+-
+-    // Abort after a short delay to simulate user cancellation
+-    setTimeout(() => {
+-      req.destroy();
+-    }, 100);
++  const req = httpRequest({
++    hostname: '127.0.0.1',
++    port,
++    path: '/slow/react',
++    method: 'GET',
++  });
++  const requestError = once(req, 'error');
++  req.end();
+ 
+-    // Wait for the abort to be processed
+-    await new Promise((resolve) => setTimeout(resolve, 200));
++  try {
++    // Cancel only after the middleware has received the request.
++    await Promise.race([
++      received.promise,
++      requestError.then(([error]) => {
++        throw error;
++      }),
++    ]);
++    req.destroy();
++    const [error] = await requestError;
++    expect(error.code).toBe('ECONNRESET');
++    await disconnected.promise;
+ 
+-    // Verify that the abort was logged
+     expect(mockChildLogger.info).toHaveBeenCalledWith(
+       expect.objectContaining({
+         request: expect.objectContaining({
+           method: 'GET',
+           url: '/slow/react',
+         }),
+-        status: 499, // CLIENT_CLOSED_REQUEST
++        status: HTTP_STATUS.CLIENT_CLOSED_REQUEST,
+       }),
+       expect.stringContaining('request aborted by client')
+     );
+   } finally {
+-    // Await the close callback to avoid open handles
++    req.destroy();
++    server.closeAllConnections();
+     await new Promise<void>((resolve, reject) => {
+       server.close((err) => (err ? reject(err) : resolve()));
+     });
+diff --git a/packages/ui-components/.storybook/preview.tsx b/packages/ui-components/.storybook/preview.tsx
+index d5acd83..e06a8d0 100644
+--- a/packages/ui-components/.storybook/preview.tsx
++++ b/packages/ui-components/.storybook/preview.tsx
+@@ -1,5 +1,7 @@
+ import type { Preview, StoryFn } from '@storybook/react-vite';
+-import { initialize, mswLoader } from 'msw-storybook-addon';
++import { mswLoader } from 'msw-storybook-addon/csf3';
++import { setupWorker } from 'msw/browser';
++import type { HttpNetworkFrame } from 'msw/experimental';
+ import React from 'react';
+ 
+ import {
+@@ -31,21 +33,19 @@ export const withMuiTheme = (Story: StoryFn) => (
+   </TranslatorProvider>
+ );
+ 
+-/*
+- * Initializes MSW
+- */
+-initialize({
+-  onUnhandledRequest: ({ url, method }) => {
+-    const pathname = new URL(url).pathname;
+-    if (pathname.startsWith('/my-specific-api-path')) {
+-      console.error(`Unhandled ${method} request to ${url}.
+-
+-        This exception has been only logged in the console, however, it's strongly recommended to resolve this error as you don't want unmocked data in Storybook stories.
+-
+-        If you wish to mock an error response, please refer to this guide: https://mswjs.io/docs/recipes/mocking-error-responses
+-      `);
+-    }
+-  },
++const loadMsw = mswLoader(async () => {
++  const worker = setupWorker();
++  await worker.start({
++    async onUnhandledFrame({ frame, defaults }) {
++      if (frame.protocol !== 'http') return;
++      const { request } = (frame as HttpNetworkFrame).data;
++      if (new URL(request.url).pathname.includes('/-/verdaccio/')) {
++        await defaults.error();
++        throw new Error(`Missing Storybook handler for ${request.method} ${request.url}`);
++      }
++    },
++  });
++  return worker;
+ });
+ 
+ /*
+@@ -62,7 +62,7 @@ const preview: Preview = {
+     },
+   },
+   decorators: [withMuiTheme],
+-  loaders: [mswLoader],
++  loaders: [loadMsw],
+ };
+ 
+ export default preview;
+diff --git a/packages/ui-components/README.md b/packages/ui-components/README.md
+index 2d53da2..9504d59 100644
+--- a/packages/ui-components/README.md
++++ b/packages/ui-components/README.md
+@@ -102,15 +102,28 @@ Storybook runs with `pnpm start` (port 6006). Stories mock the registry API with
+ The worker file is generated by msw and must match the installed version (`PACKAGE_VERSION` at the
+ top of the file). Whenever `msw` changes version in `package.json`:
+ 
+-1. Regenerate the worker from this folder: `npx msw init public`.
+-2. Unregister the old worker in the browser, otherwise it keeps serving the previous version: in
++1. Update `msw` to the same version in this package and the workspace root. The root dependency
++   keeps Vitest and Testing Library on the same Vitest instance when resolving optional peers.
++2. Regenerate the worker from this folder: `pnpm exec msw init public --no-save`.
++   Format the generated file with `pnpm exec oxfmt public/mockServiceWorker.js`.
++3. Unregister the old worker in the browser, otherwise it keeps serving the previous version: in
+    DevTools open **Application → Service Workers** for `localhost:6006` and click **Unregister**,
+    or run `navigator.serviceWorker.getRegistrations().then((rs) => rs.forEach((r) => r.unregister()))`
+    in the console.
+-3. Reload the page (a hard reload, so the new worker is installed) and restart Storybook.
++4. Reload the page (a hard reload, so the new worker is installed) and restart Storybook.
+ 
+ Commit the regenerated `public/mockServiceWorker.js` together with the version bump.
+ 
++Run `pnpm --filter @verdaccio/ui-components test` from the workspace root to check the mock
++transport, error handling, cancellation, binary responses, and worker compatibility. Tests use
++Node's native Fetch APIs; replacing them with `whatwg-fetch` is incompatible with MSW 3.
++
++Run `pnpm e2e:storybook` from the workspace root to build Storybook and test it in Cypress against
++an isolated local preview server. These browser tests cover the service worker, switching stories,
++login responses, and missing registry handlers. The same command runs in CI. Storybook uses the
++addon's CSF 3 loader; its custom setup blocks unmatched Verdaccio API requests while allowing
++assets and development tooling through.
++
+ ## Donations
+ 
+ Verdaccio is run by **volunteers**; nobody is working full-time on it. If you find this project to be useful and would like to support its development, consider making a donation - **your logo might end up in this readme.** 😉
+diff --git a/packages/ui-components/package.json b/packages/ui-components/package.json
+index fb72b58..aebd0ae 100644
+--- a/packages/ui-components/package.json
++++ b/packages/ui-components/package.json
+@@ -91,13 +91,12 @@
+     "jsdom": "30.1.3",
+     "mockdate": "3.0.5",
+     "msw": "3.0.7",
+-    "msw-storybook-addon": "2.0.7",
++    "msw-storybook-addon": "3.0.3",
+     "mutationobserver-shim": "0.3.7",
+     "rimraf": "6.1.3",
+     "storybook": "10.6.2",
+     "vite": "8.3.4",
+-    "vitest": "5.0.5",
+-    "whatwg-fetch": "3.6.20"
++    "vitest": "5.0.5"
+   },
+   "msw": {
+     "workerDirectory": [
+diff --git a/packages/ui-components/public/mockServiceWorker.js b/packages/ui-components/public/mockServiceWorker.js
+index 71d697e..d7dbcac 100644
+--- a/packages/ui-components/public/mockServiceWorker.js
++++ b/packages/ui-components/public/mockServiceWorker.js
+@@ -7,10 +7,36 @@
+  * - Please do NOT modify this file.
+  */
+ 
+-const PACKAGE_VERSION = '2.12.10';
+-const INTEGRITY_CHECKSUM = '4db4a41e972cec1b64cc569c66952d82';
++const PACKAGE_VERSION = '3.0.7';
++const INTEGRITY_CHECKSUM = '0bd5af64c8dc112df5e0c5e9c8a2b15a';
+ const IS_MOCKED_RESPONSE = Symbol('isMockedResponse');
++// Cache Storage is shared by the whole origin. Scope the cache name
++// to this registration so multiple workers do not overwrite each other.
++const ACTIVE_CLIENTS_CACHE_NAME = `msw:active-clients:${self.registration.scope}`;
++const ACTIVE_CLIENTS_CACHE_KEY = '/__msw__/active-clients';
++
+ const activeClientIds = new Set();
++/**
++ * @type {Map<string, Set<Promise<Response>>>}
++ */
++const pendingRequests = new Map();
++
++/**
++ * The browser may terminate this worker at any point (idle timeout,
++ * hidden page throttling, event timeout) and evaluate it again on the
++ * next event, losing all in-memory state. Restore the active client IDs
++ * from the storage so the worker keeps handling requests after that.
++ */
++let hasRestoredActiveClientIds = false;
++let isStoredActiveClientIdsOutdated = false;
++let activeClientIdsStorePromise = Promise.resolve();
++const activeClientIdsRestorePromise = restoreActiveClientIds()
++  .catch((error) => {
++    console.error('[MSW] Failed to restore the active clients:', error);
++  })
++  .finally(() => {
++    hasRestoredActiveClientIds = true;
++  });
+ 
+ addEventListener('install', function () {
+   self.skipWaiting();
+@@ -20,88 +46,136 @@ addEventListener('activate', function (event) {
+   event.waitUntil(self.clients.claim());
+ });
+ 
+-addEventListener('message', async function (event) {
++addEventListener('message', function (event) {
+   const clientId = Reflect.get(event.source || {}, 'id');
+ 
+   if (!clientId || !self.clients) {
+     return;
+   }
+ 
+-  const client = await self.clients.get(clientId);
+-
+-  if (!client) {
+-    return;
+-  }
+-
+-  const allClients = await self.clients.matchAll({
+-    type: 'window',
+-  });
+-
+-  switch (event.data) {
+-    case 'KEEPALIVE_REQUEST': {
+-      sendToClient(client, {
+-        type: 'KEEPALIVE_RESPONSE',
+-      });
+-      break;
+-    }
+-
+-    case 'INTEGRITY_CHECK_REQUEST': {
+-      sendToClient(client, {
+-        type: 'INTEGRITY_CHECK_RESPONSE',
+-        payload: {
+-          packageVersion: PACKAGE_VERSION,
+-          checksum: INTEGRITY_CHECKSUM,
+-        },
+-      });
+-      break;
+-    }
+-
+-    case 'MOCK_ACTIVATE': {
+-      activeClientIds.add(clientId);
+-
+-      sendToClient(client, {
+-        type: 'MOCKING_ENABLED',
+-        payload: {
+-          client: {
+-            id: client.id,
+-            frameType: client.frameType,
+-          },
+-        },
+-      });
+-      break;
+-    }
+-
+-    case 'CLIENT_CLOSED': {
+-      activeClientIds.delete(clientId);
++  event.waitUntil(
++    (async () => {
++      // Never mutate the active clients before they are restored,
++      // otherwise storing them would persist an incomplete set.
++      await activeClientIdsRestorePromise;
++
++      if (event.data === 'CLIENT_CLOSE') {
++        const allClients = await self.clients.matchAll({
++          type: 'window',
++        });
++
++        activeClientIds.delete(clientId);
++        await storeActiveClientIds();
++
++        // Await any pending requests from the closing client.
++        // This makes sure that those requests are handled and not passthrough.
++        const pending = pendingRequests.get(clientId);
++        if (pending != null && pending.size > 0) {
++          await Promise.allSettled(pending);
++        }
++        pendingRequests.delete(clientId);
++
++        const remainingClients = allClients.filter((client) => {
++          return client.id !== clientId;
++        });
++
++        // Unregister itself when there are no more clients
++        if (remainingClients.length === 0) {
++          await clearStoredActiveClientIds();
++          await self.registration.unregister();
++        }
++
++        const client = await self.clients.get(clientId);
++
++        if (client != null) {
++          notifyClient(client, {
++            type: 'CLIENT_CLOSED',
++          });
++        }
++
++        return;
++      }
+ 
+-      const remainingClients = allClients.filter((client) => {
+-        return client.id !== clientId;
+-      });
++      /**
++       * @note Check for the client AFTER handling "CLIENT_CLOSE".
++       * This prevents early return on "!client" in case the page has reloaded
++       * and disassociated itself from the worker. This ensures self-unregistration
++       * still fires for those pages.
++       */
++      const client = await self.clients.get(clientId);
+ 
+-      // Unregister itself when there are no more clients
+-      if (remainingClients.length === 0) {
+-        self.registration.unregister();
++      if (!client) {
++        return;
+       }
+ 
+-      break;
+-    }
+-  }
++      switch (event.data) {
++        case 'KEEPALIVE_REQUEST': {
++          // Retry a failed store on the next keepalive so the storage
++          // catches up with the in-memory state before the worker restarts.
++          if (isStoredActiveClientIdsOutdated) {
++            await storeActiveClientIds();
++          }
++
++          notifyClient(client, {
++            type: 'KEEPALIVE_RESPONSE',
++          });
++          break;
++        }
++
++        case 'INTEGRITY_CHECK_REQUEST': {
++          notifyClient(client, {
++            type: 'INTEGRITY_CHECK_RESPONSE',
++            payload: {
++              packageVersion: PACKAGE_VERSION,
++              checksum: INTEGRITY_CHECKSUM,
++            },
++          });
++          break;
++        }
++
++        case 'MOCK_ACTIVATE': {
++          activeClientIds.add(clientId);
++          await storeActiveClientIds();
++
++          notifyClient(client, {
++            type: 'MOCKING_ENABLED',
++            payload: {
++              client: {
++                id: client.id,
++                frameType: client.frameType,
++              },
++            },
++          });
++          break;
++        }
++      }
++    })()
++  );
+ });
+ 
+ addEventListener('fetch', function (event) {
+-  const requestInterceptedAt = Date.now();
+-
+-  // Bypass navigation requests.
+-  if (event.request.mode === 'navigate') {
+-    return;
+-  }
+-
+   // Opening the DevTools triggers the "only-if-cached" request
+   // that cannot be handled by the worker. Bypass such requests.
+   if (event.request.cache === 'only-if-cached' && event.request.mode !== 'same-origin') {
+     return;
+   }
+ 
++  // This request may be the one waking the worker up after the browser
++  // has terminated it. Wait for the active clients to be restored
++  // before deciding whether to handle the request.
++  if (!hasRestoredActiveClientIds) {
++    event.respondWith(
++      activeClientIdsRestorePromise.then(() => {
++        if (activeClientIds.size === 0) {
++          return fetch(event.request);
++        }
++
++        return handleRequest(event);
++      })
++    );
++    return;
++  }
++
+   // Bypass all requests when there are no active clients.
+   // Prevents the self-unregistered worked from handling requests
+   // after it's been terminated (still remains active until the next reload).
+@@ -109,19 +183,122 @@ addEventListener('fetch', function (event) {
+     return;
+   }
+ 
+-  const requestId = crypto.randomUUID();
+-  event.respondWith(handleRequest(event, requestId, requestInterceptedAt));
++  event.respondWith(handleRequest(event));
+ });
+ 
++/**
++ * Populate the active client IDs from the storage,
++ * ignoring the clients that no longer exist.
++ */
++async function restoreActiveClientIds() {
++  const storedClientIds = await readStoredActiveClientIds();
++
++  if (storedClientIds.length === 0) {
++    return;
++  }
++
++  const windowClients = await self.clients.matchAll({
++    type: 'window',
++  });
++  const windowClientIds = new Set(windowClients.map((client) => client.id));
++
++  for (const clientId of storedClientIds) {
++    if (windowClientIds.has(clientId)) {
++      activeClientIds.add(clientId);
++    }
++  }
++}
++
++/**
++ * @returns {Promise<Array<string>>}
++ */
++async function readStoredActiveClientIds() {
++  const cache = await caches.open(ACTIVE_CLIENTS_CACHE_NAME);
++  const response = await cache.match(ACTIVE_CLIENTS_CACHE_KEY);
++
++  if (!response) {
++    return [];
++  }
++
++  return response.json();
++}
++
++/**
++ * Storing is best-effort: a failure must never prevent the client
++ * from being activated or closed, in-memory state is still correct.
++ * Stores are serialized so each write persists the latest state
++ * and an earlier success cannot clear the flag of a later failure.
++ */
++function storeActiveClientIds() {
++  activeClientIdsStorePromise = activeClientIdsStorePromise.then(writeActiveClientIds);
++  return activeClientIdsStorePromise;
++}
++
++async function writeActiveClientIds() {
++  try {
++    const cache = await caches.open(ACTIVE_CLIENTS_CACHE_NAME);
++    await cache.put(
++      ACTIVE_CLIENTS_CACHE_KEY,
++      new Response(JSON.stringify(Array.from(activeClientIds)))
++    );
++    isStoredActiveClientIdsOutdated = false;
++  } catch (error) {
++    isStoredActiveClientIdsOutdated = true;
++    console.error('[MSW] Failed to store the active clients:', error);
++  }
++}
++
++async function clearStoredActiveClientIds() {
++  try {
++    await caches.delete(ACTIVE_CLIENTS_CACHE_NAME);
++  } catch (error) {
++    console.error('[MSW] Failed to clear the stored active clients:', error);
++  }
++}
++
+ /**
+  * @param {FetchEvent} event
+- * @param {string} requestId
+- * @param {number} requestInterceptedAt
+  */
+-async function handleRequest(event, requestId, requestInterceptedAt) {
++async function handleRequest(event) {
++  const requestId = crypto.randomUUID();
+   const client = await resolveMainClient(event);
+   const requestCloneForEvents = event.request.clone();
+-  const response = await getResponse(event, client, requestId, requestInterceptedAt);
++
++  const responsePromise = getResponse(event, client, requestId);
++
++  if (client != null) {
++    let pending = pendingRequests.get(client.id);
++
++    if (pending == null) {
++      pendingRequests.set(client.id, (pending = new Set()));
++    }
++
++    pending.add(responsePromise);
++    responsePromise.finally(() => pending.delete(responsePromise)).catch(() => {});
++  }
++
++  let response;
++
++  try {
++    response = await responsePromise;
++  } catch (error) {
++    // The request has settled without a response (e.g. a passthrough
++    // request failed with a network error). Notify the client so it
++    // can release the resources associated with this request.
++    if (client && activeClientIds.has(client.id)) {
++      notifyClient(client, {
++        type: 'REQUEST_ERROR',
++        payload: {
++          request: {
++            id: requestId,
++          },
++          error: serializeError(error),
++        },
++      });
++    }
++
++    throw error;
++  }
+ 
+   // Send back the response clone for the "response:*" life-cycle events.
+   // Ensure MSW is active and ready to handle the message, otherwise
+@@ -129,10 +306,20 @@ async function handleRequest(event, requestId, requestInterceptedAt) {
+   if (client && activeClientIds.has(client.id)) {
+     const serializedRequest = await serializeRequest(requestCloneForEvents);
+ 
++    // Omit the body of server-sent event stream responses.
++    // Cloning such responses would prevent client-side stream cancelations
++    // from reaching the original stream (a teed stream only cancels its
++    // source once both of its branches cancel) and would buffer the
++    // entire stream into the unconsumed clone indefinitely.
++    const isEventStreamResponse = response.headers
++      .get('content-type')
++      ?.toLowerCase()
++      .startsWith('text/event-stream');
++
+     // Clone the response so both the client and the library could consume it.
+-    const responseClone = response.clone();
++    const responseClone = isEventStreamResponse ? null : response.clone();
+ 
+-    sendToClient(
++    notifyClient(
+       client,
+       {
+         type: 'RESPONSE',
+@@ -143,15 +330,15 @@ async function handleRequest(event, requestId, requestInterceptedAt) {
+             ...serializedRequest,
+           },
+           response: {
+-            type: responseClone.type,
+-            status: responseClone.status,
+-            statusText: responseClone.statusText,
+-            headers: Object.fromEntries(responseClone.headers.entries()),
+-            body: responseClone.body,
++            type: response.type,
++            status: response.status,
++            statusText: response.statusText,
++            headers: Object.fromEntries(response.headers.entries()),
++            body: responseClone ? responseClone.body : null,
+           },
+         },
+       },
+-      responseClone.body ? [serializedRequest.body, responseClone.body] : []
++      responseClone && responseClone.body ? [serializedRequest.body, responseClone.body] : []
+     );
+   }
+ 
+@@ -197,18 +384,32 @@ async function resolveMainClient(event) {
+  * @param {FetchEvent} event
+  * @param {Client | undefined} client
+  * @param {string} requestId
+- * @param {number} requestInterceptedAt
+  * @returns {Promise<Response>}
+  */
+-async function getResponse(event, client, requestId, requestInterceptedAt) {
++async function getResponse(event, client, requestId) {
+   // Clone the request because it might've been already used
+   // (i.e. its body has been read and sent to the client).
+   const requestClone = event.request.clone();
+ 
+-  function passthrough() {
+-    // Cast the request headers to a new Headers instance
+-    // so the headers can be manipulated with.
+-    const headers = new Headers(requestClone.headers);
++  /**
++   * @param {{ request?: { headers?: Array<[string, string]> } }} [data]
++   */
++  function passthrough(data) {
++    const headers = new Headers();
++    const requestHeaders = data?.request?.headers;
++
++    if (Array.isArray(requestHeaders)) {
++      // Apply the request headers provided by the client.
++      // Those reflect any modifications made in the request handlers.
++      // Use ".append()" to support multiple headers with the same name.
++      for (const [name, value] of requestHeaders) {
++        headers.append(name, value);
++      }
++    } else {
++      for (const [name, value] of requestClone.headers) {
++        headers.append(name, value);
++      }
++    }
+ 
+     // Remove the "accept" header value that marked this request as passthrough.
+     // This prevents request alteration and also keeps it compliant with the
+@@ -249,7 +450,6 @@ async function getResponse(event, client, requestId, requestInterceptedAt) {
+       type: 'REQUEST',
+       payload: {
+         id: requestId,
+-        interceptedAt: requestInterceptedAt,
+         ...serializedRequest,
+       },
+     },
+@@ -258,17 +458,35 @@ async function getResponse(event, client, requestId, requestInterceptedAt) {
+ 
+   switch (clientMessage.type) {
+     case 'MOCK_RESPONSE': {
+-      return respondWithMock(clientMessage.data);
++      return respondWithMock(clientMessage.data, event);
+     }
+ 
+     case 'PASSTHROUGH': {
+-      return passthrough();
++      return passthrough(clientMessage.data);
+     }
+   }
+ 
+   return passthrough();
+ }
+ 
++/**
++ * @param {unknown} error
++ * @returns {{ name: string, message: string }}
++ */
++function serializeError(error) {
++  if (error instanceof Error) {
++    return {
++      name: error.name,
++      message: error.message,
++    };
++  }
++
++  return {
++    name: 'Error',
++    message: String(error),
++  };
++}
++
+ /**
+  * @param {Client} client
+  * @param {any} message
+@@ -291,11 +509,32 @@ function sendToClient(client, message, transferrables = []) {
+   });
+ }
+ 
++/**
++ * Post a one-way message to the client.
++ * Unlike `sendToClient`, this does not open a MessageChannel or wait
++ * for a reply. The client never acknowledges these messages, so awaiting
++ * them keeps the extended event pending until the browser terminates
++ * the worker on its event timeout (5 minutes in Chromium), wiping its state.
++ * @param {Client} client
++ * @param {any} message
++ * @param {Array<Transferable>} transferrables
++ */
++function notifyClient(client, message, transferrables = []) {
++  try {
++    client.postMessage(message, transferrables.filter(Boolean));
++  } catch (error) {
++    // A one-way message must never fail its caller (e.g. a transferable
++    // that has already been detached must not reject a resolved request).
++    console.error('[MSW] Failed to notify the client:', error);
++  }
++}
++
+ /**
+  * @param {Response} response
+- * @returns {Response}
++ * @param {FetchEvent} event
++ * @returns {Promise<Response>}
+  */
+-function respondWithMock(response) {
++async function respondWithMock(response, event) {
+   // Setting response status code to 0 is a no-op.
+   // However, when responding with a "Response.error()", the produced Response
+   // instance will have status code set to 0. Since it's not possible to create
+@@ -304,7 +543,19 @@ function respondWithMock(response) {
+     return Response.error();
+   }
+ 
+-  const mockedResponse = new Response(response.body, response);
++  let body = response.body;
++
++  // Buffer the streamed mocked response body for navigation requests.
++  // The stream is transferred from the client that is being navigated
++  // away from. Once the navigation commits, that client gets destroyed
++  // and the stream will never complete, resulting in an empty document.
++  // Buffering here keeps "event.respondWith()" pending (the navigation
++  // cannot commit) until the entire body arrives from the client.
++  if (event.request.mode === 'navigate' && body instanceof ReadableStream) {
++    body = await new Response(body).arrayBuffer();
++  }
++
++  const mockedResponse = new Response(body, response);
+ 
+   Reflect.defineProperty(mockedResponse, IS_MOCKED_RESPONSE, {
+     value: true,
+diff --git a/packages/ui-components/src/components/Dependencies/DependencyBlock.test.tsx b/packages/ui-components/src/components/Dependencies/DependencyBlock.test.tsx
+index 4cfd01b..f288f68 100644
+--- a/packages/ui-components/src/components/Dependencies/DependencyBlock.test.tsx
++++ b/packages/ui-components/src/components/Dependencies/DependencyBlock.test.tsx
+@@ -1,34 +1,49 @@
+ import React from 'react';
++import { useLocation } from 'react-router';
+ import { describe, expect, test } from 'vitest';
+ 
+-import { fireEvent, renderWithRouteDetail, screen } from '../../test/test-react-testing-library';
++import {
++  fireEvent,
++  renderWithRouter,
++  RouterPath,
++  screen,
++} from '../../test/test-react-testing-library';
+ import { DependencyBlock } from './DependencyBlock';
+ 
++const renderBlock = (ui: React.ReactElement) =>
++  renderWithRouter(ui, RouterPath.PACKAGE, ['/-/web/detail/test-package']);
++
++const LocationProbe = () => <span>{useLocation().pathname}</span>;
++
+ describe('<DependencyBlock /> component', () => {
+   test('renders dependency block', () => {
+-    renderWithRouteDetail(<DependencyBlock dependencies={{ jquery: '1.0.0' }} title="foo" />);
++    renderBlock(<DependencyBlock dependencies={{ jquery: '1.0.0' }} title="foo" />);
+ 
+     expect(screen.getByText('foo (1)')).toBeInTheDocument();
+     expect(screen.getByText('dependencies.dependency-block')).toBeInTheDocument();
+   });
+ 
+   test('renders bundleDependencies block', () => {
+-    renderWithRouteDetail(
+-      <DependencyBlock dependencies={{ semver: '7.6.0' }} title="bundleDependencies" />
+-    );
++    renderBlock(<DependencyBlock dependencies={{ semver: '7.6.0' }} title="bundleDependencies" />);
+ 
+     expect(screen.getByText('bundleDependencies (1)')).toBeInTheDocument();
+     expect(screen.getByText('dependencies.dependency-block-bundle')).toBeInTheDocument();
+   });
+ 
+   test('handle change of route', async () => {
+-    renderWithRouteDetail(<DependencyBlock dependencies={{ jquery: '1.0.0' }} title="foo" />);
++    renderBlock(
++      <>
++        <DependencyBlock dependencies={{ jquery: '1.0.0' }} title="foo" />
++        <LocationProbe />
++      </>
++    );
+ 
+     fireEvent.click(screen.getByTestId('jquery'));
++    expect(await screen.findByText('/-/web/detail/jquery')).toBeInTheDocument();
+   });
+ 
+   test('dependencies are sorted alphabetically', () => {
+-    renderWithRouteDetail(
++    renderBlock(
+       <DependencyBlock
+         dependencies={{ jquery: '1.0.0', axios: '1.0.0', lodash: '1.0.0' }}
+         title="foo"
+diff --git a/packages/ui-components/src/test/test-react-testing-library.tsx b/packages/ui-components/src/test/test-react-testing-library.tsx
+index de0a999..3f3830f 100644
+--- a/packages/ui-components/src/test/test-react-testing-library.tsx
++++ b/packages/ui-components/src/test/test-react-testing-library.tsx
+@@ -24,7 +24,8 @@ import i18nConfig from './i18n-config';
+  * @returns
+  */
+ const withSWRConfig = (ui: React.ReactElement<any>) => (
+-  <SWRConfig value={{ provider: () => new Map() }}>{ui}</SWRConfig>
++  // Error retries must not outlive the test's DOM.
++  <SWRConfig value={{ provider: () => new Map(), shouldRetryOnError: false }}>{ui}</SWRConfig>
+ );
+ 
+ export const renderProviders = (
+diff --git a/packages/ui-components/vitest.config.mjs b/packages/ui-components/vitest.config.mjs
+index ddd3f59..444df9a 100644
+--- a/packages/ui-components/vitest.config.mjs
++++ b/packages/ui-components/vitest.config.mjs
+@@ -13,6 +13,9 @@ export default defineConfig({
+      * @see https://vitest.dev/config/#environment
+      */
+     environment: 'jsdom',
++    environmentOptions: {
++      jsdom: { url: 'http://localhost:9000/' },
++    },
+     /**
+      * Whether to expose global variables like `describe`, `it`, `expect`.
+      * @see https://vitest.dev/config/#globals
+diff --git a/packages/ui-components/vitest/msw.spec.ts b/packages/ui-components/vitest/msw.spec.ts
+new file mode 100644
+index 0000000..7a34e41
+--- /dev/null
++++ b/packages/ui-components/vitest/msw.spec.ts
+@@ -0,0 +1,144 @@
++import { HttpResponse, http } from 'msw';
++import { once } from 'node:events';
++import { readFile } from 'node:fs/promises';
++import { createServer } from 'node:http';
++import { createRequire } from 'node:module';
++import path from 'node:path';
++import { afterEach, describe, expect, it, vi } from 'vitest';
++
++import API, { CustomError } from '../src/store/api';
++import { server } from './server';
++
++const endpoint = 'http://localhost:9000/-/verdaccio/msw-test';
++
++afterEach(() => {
++  vi.restoreAllMocks();
++});
++
++describe('UI request mocking', () => {
++  it('intercepts JSON requests and preserves headers and response cookies', async () => {
++    server.use(
++      http.post(endpoint, async ({ request }) => {
++        expect(request.headers.get('x-client')).toBe('verdaccio-ui');
++        expect(await request.json()).toEqual({ username: 'testuser' });
++        return HttpResponse.json(
++          { token: 'mock-token' },
++          { headers: { 'Set-Cookie': 'session=mock; HttpOnly' } }
++        );
++      })
++    );
++
++    const response = await fetch(endpoint, {
++      method: 'POST',
++      headers: { 'Content-Type': 'application/json', 'x-client': 'verdaccio-ui' },
++      body: JSON.stringify({ username: 'testuser' }),
++    });
++
++    expect(response.status).toBe(200);
++    expect(response.headers.getSetCookie()).toEqual(['session=mock; HttpOnly']);
++    expect(await response.json()).toEqual({ token: 'mock-token' });
++  });
++
++  it('preserves HTTP error status and body through the UI API client', async () => {
++    server.use(
++      http.get(endpoint, () => HttpResponse.json({ error: 'invalid session' }, { status: 401 }))
++    );
++
++    const response = API.request(endpoint);
++    await expect(response).rejects.toBeInstanceOf(CustomError);
++    await expect(response).rejects.toMatchObject({ code: 401, message: 'invalid session' });
++    await expect(response).rejects.toThrow('invalid session');
++  });
++
++  it('propagates a mocked network error', async () => {
++    server.use(http.get(endpoint, () => HttpResponse.error()));
++
++    await expect(API.request(endpoint)).rejects.toThrow();
++  });
++
++  it('preserves binary tarball bytes through the UI API client', async () => {
++    const bytes = new Uint8Array([0x1f, 0x8b, 0x00, 0xff, 0x80]);
++    server.use(
++      http.get(
++        endpoint,
++        () => new HttpResponse(bytes, { headers: { 'Content-Type': 'application/octet-stream' } })
++      )
++    );
++
++    const blob = await API.request<Blob>(endpoint);
++    expect(new Uint8Array(await blob.arrayBuffer())).toEqual(bytes);
++  });
++
++  it('aborts an in-flight request without delivering its response', async () => {
++    const started = Promise.withResolvers<void>();
++    const reply = Promise.withResolvers<Response>();
++    server.use(
++      http.get(endpoint, () => {
++        started.resolve();
++        return reply.promise;
++      })
++    );
++    const controller = new AbortController();
++    const response = API.request(endpoint, 'GET', { signal: controller.signal });
++
++    try {
++      await Promise.race([
++        started.promise,
++        response.then(() => {
++          throw new Error('Request completed before the handler started');
++        }),
++      ]);
++      controller.abort();
++      await expect(response).rejects.toMatchObject({ name: 'AbortError' });
++    } finally {
++      reply.resolve(HttpResponse.json({ late: true }));
++    }
++  });
++
++  it('restores the original handlers after a scenario overrides them', async () => {
++    const readmeUrl = 'http://localhost:9000/-/verdaccio/data/package/readme/jquery';
++    const initial = await (await fetch(readmeUrl)).text();
++    expect(initial.length).toBeGreaterThan(0);
++    server.use(http.get(readmeUrl, () => HttpResponse.text('overridden')));
++    expect(await (await fetch(readmeUrl)).text()).toBe('overridden');
++
++    server.resetHandlers();
++
++    expect(await (await fetch(readmeUrl)).text()).toBe(initial);
++  });
++
++  it('blocks unhandled requests before they reach a real server', async () => {
++    const reachedServer = vi.fn((_request, response) => response.end('unexpected network request'));
++    const listener = createServer(reachedServer).listen(0, '127.0.0.1');
++    vi.spyOn(console, 'error').mockImplementation(() => {});
++    try {
++      await once(listener, 'listening');
++      const address = listener.address();
++      if (!address || typeof address === 'string') throw new Error('Expected a TCP listener');
++
++      await expect(fetch(`http://127.0.0.1:${address.port}/unhandled`)).rejects.toThrow();
++      expect(reachedServer).not.toHaveBeenCalled();
++    } finally {
++      if (listener.listening) {
++        listener.closeAllConnections();
++        await new Promise<void>((resolve, reject) =>
++          listener.close((error) => (error ? reject(error) : resolve()))
++        );
++      }
++    }
++  });
++
++  it('keeps the Storybook worker compatible with the installed MSW client', async () => {
++    const require = createRequire(import.meta.url);
++    const [worker, installed] = await Promise.all([
++      readFile(path.resolve(import.meta.dirname, '../public/mockServiceWorker.js'), 'utf8'),
++      readFile(require.resolve('msw/mockServiceWorker.js'), 'utf8'),
++    ]);
++    for (const constant of ['PACKAGE_VERSION', 'INTEGRITY_CHECKSUM']) {
++      const declaration = new RegExp(`const ${constant} = ['"]([^'"]+)['"]`);
++      const expected = installed.match(declaration)?.[1];
++      expect(expected).toBeDefined();
++      expect(worker.match(declaration)?.[1]).toBe(expected);
++    }
++  });
++});
+diff --git a/packages/ui-components/vitest/setup.ts b/packages/ui-components/vitest/setup.ts
+index 9d7622e..8e3cfa8 100644
+--- a/packages/ui-components/vitest/setup.ts
++++ b/packages/ui-components/vitest/setup.ts
+@@ -7,7 +7,6 @@ import { configure } from '@testing-library/react';
+ import createDebugger from 'debug';
+ import 'mutationobserver-shim';
+ import { vi } from 'vitest';
+-import { Headers, Request, Response, fetch } from 'whatwg-fetch';
+ 
+ import { server } from './server';
+ 
+@@ -18,18 +17,12 @@ debug('Setting up Vitest environment for ui-components package.');
+ // The msw handlers answer after a deliberate 500ms delay, which the 1s default cannot absorb on CI.
+ configure({ asyncUtilTimeout: 5000 });
+ 
+-// Configure the test environment URL
++// Keep reload replaceable for the existing session tests.
+ Object.defineProperty(window, 'location', {
+   writable: true,
+   value: new URL('http://localhost:9000/'),
+ });
+ 
+-// Override the global fetch and related APIs
+-global.fetch = fetch;
+-global.Headers = Headers;
+-global.Request = Request;
+-global.Response = Response;
+-
+ // @ts-ignore : Property '__VERDACCIO_BASENAME_UI_OPTIONS' does not exist on type 'Global'.
+ global.__VERDACCIO_BASENAME_UI_OPTIONS = {
+   base: 'http://localhost:9000/',
+@@ -58,8 +51,7 @@ if (global.document) {
+ 
+ beforeAll(() => {
+   server.listen({
+-    // This will warn you in the console if a request doesn't match a mock
+-    onUnhandledRequest: 'warn',
++    onUnhandledFrame: 'error',
+   });
+ 
+   server.events.on('request:start', ({ request }) => {
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index 001349e..59afc57 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -260,6 +260,9 @@ importers:
+       kleur:
+         specifier: 4.1.5
+         version: 4.1.5
++      msw:
++        specifier: 3.0.7
++        version: 3.0.7(@types/node@26.6.6)(graphql@16.13.1)(supports-color@5.5.0)(typescript@7.0.2)(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
+       nock:
+         specifier: 13.5.6
+         version: 13.5.6(supports-color@5.5.0)
+@@ -319,7 +322,7 @@ importers:
+         version: 8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)
+       vitest:
+         specifier: 5.0.5
+-        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@2.12.10(@types/node@26.6.6)(typescript@7.0.2))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
++        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@3.0.7(@types/node@26.6.6)(graphql@16.13.1)(supports-color@5.5.0)(typescript@7.0.2)(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
+ 
+   packages/admin-cli:
+     dependencies:
+@@ -359,7 +362,7 @@ importers:
+         version: 8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)
+       vitest:
+         specifier: 5.0.5
+-        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@2.12.10(@types/node@26.6.6)(typescript@7.0.2))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
++        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@3.0.7(@types/node@26.6.6)(graphql@16.13.1)(supports-color@5.5.0)(typescript@7.0.2)(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
+ 
+   packages/api:
+     dependencies:
+@@ -426,7 +429,7 @@ importers:
+         version: 8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)
+       vitest:
+         specifier: 5.0.5
+-        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@2.12.10(@types/node@26.6.6)(typescript@7.0.2))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
++        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@3.0.7(@types/node@26.6.6)(graphql@16.13.1)(supports-color@5.5.0)(typescript@7.0.2)(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
+ 
+   packages/auth:
+     dependencies:
+@@ -481,7 +484,7 @@ importers:
+         version: 8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)
+       vitest:
+         specifier: 5.0.5
+-        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@2.12.10(@types/node@26.6.6)(typescript@7.0.2))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
++        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@3.0.7(@types/node@26.6.6)(graphql@16.13.1)(supports-color@5.5.0)(typescript@7.0.2)(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
+ 
+   packages/cli:
+     dependencies:
+@@ -524,7 +527,7 @@ importers:
+         version: 8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)
+       vitest:
+         specifier: 5.0.5
+-        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@2.12.10(@types/node@26.6.6)(typescript@7.0.2))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
++        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@3.0.7(@types/node@26.6.6)(graphql@16.13.1)(supports-color@5.5.0)(typescript@7.0.2)(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
+ 
+   packages/config:
+     dependencies:
+@@ -552,7 +555,7 @@ importers:
+         version: 8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)
+       vitest:
+         specifier: 5.0.5
+-        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@2.12.10(@types/node@26.6.6)(typescript@7.0.2))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
++        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@3.0.7(@types/node@26.6.6)(graphql@16.13.1)(supports-color@5.5.0)(typescript@7.0.2)(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
+ 
+   packages/core/core:
+     dependencies:
+@@ -595,7 +598,7 @@ importers:
+         version: 8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)
+       vitest:
+         specifier: 5.0.5
+-        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@2.12.10(@types/node@26.6.6)(typescript@7.0.2))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
++        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@3.0.7(@types/node@26.6.6)(graphql@16.13.1)(supports-color@5.5.0)(typescript@7.0.2)(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
+ 
+   packages/core/file-locking:
+     dependencies:
+@@ -614,7 +617,7 @@ importers:
+         version: 8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)
+       vitest:
+         specifier: 5.0.5
+-        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@2.12.10(@types/node@26.6.6)(typescript@7.0.2))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
++        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@3.0.7(@types/node@26.6.6)(graphql@16.13.1)(supports-color@5.5.0)(typescript@7.0.2)(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
+ 
+   packages/core/tarball:
+     dependencies:
+@@ -648,7 +651,7 @@ importers:
+         version: 8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)
+       vitest:
+         specifier: 5.0.5
+-        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@2.12.10(@types/node@26.6.6)(typescript@7.0.2))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
++        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@3.0.7(@types/node@26.6.6)(graphql@16.13.1)(supports-color@5.5.0)(typescript@7.0.2)(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
+ 
+   packages/core/types:
+     dependencies:
+@@ -689,7 +692,7 @@ importers:
+         version: 8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)
+       vitest:
+         specifier: 5.0.5
+-        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@2.12.10(@types/node@26.6.6)(typescript@7.0.2))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
++        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@3.0.7(@types/node@26.6.6)(graphql@16.13.1)(supports-color@5.5.0)(typescript@7.0.2)(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
+ 
+   packages/hooks:
+     dependencies:
+@@ -729,7 +732,7 @@ importers:
+         version: 8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)
+       vitest:
+         specifier: 5.0.5
+-        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@2.12.10(@types/node@26.6.6)(typescript@7.0.2))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
++        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@3.0.7(@types/node@26.6.6)(graphql@16.13.1)(supports-color@5.5.0)(typescript@7.0.2)(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
+ 
+   packages/loaders:
+     dependencies:
+@@ -769,7 +772,7 @@ importers:
+         version: 8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)
+       vitest:
+         specifier: 5.0.5
+-        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@2.12.10(@types/node@26.6.6)(typescript@7.0.2))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
++        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@3.0.7(@types/node@26.6.6)(graphql@16.13.1)(supports-color@5.5.0)(typescript@7.0.2)(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
+ 
+   packages/logger:
+     dependencies:
+@@ -812,7 +815,7 @@ importers:
+         version: 8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)
+       vitest:
+         specifier: 5.0.5
+-        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@2.12.10(@types/node@26.6.6)(typescript@7.0.2))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
++        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@3.0.7(@types/node@26.6.6)(graphql@16.13.1)(supports-color@5.5.0)(typescript@7.0.2)(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
+ 
+   packages/middleware:
+     dependencies:
+@@ -864,7 +867,7 @@ importers:
+         version: 8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)
+       vitest:
+         specifier: 5.0.5
+-        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@2.12.10(@types/node@26.6.6)(typescript@7.0.2))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
++        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@3.0.7(@types/node@26.6.6)(graphql@16.13.1)(supports-color@5.5.0)(typescript@7.0.2)(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
+ 
+   packages/node-api:
+     dependencies:
+@@ -892,7 +895,7 @@ importers:
+         version: 8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)
+       vitest:
+         specifier: 5.0.5
+-        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@2.12.10(@types/node@26.6.6)(typescript@7.0.2))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
++        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@3.0.7(@types/node@26.6.6)(graphql@16.13.1)(supports-color@5.5.0)(typescript@7.0.2)(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
+ 
+   packages/plugins/audit:
+     dependencies:
+@@ -938,7 +941,7 @@ importers:
+         version: 8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)
+       vitest:
+         specifier: 5.0.5
+-        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@2.12.10(@types/node@26.6.6)(typescript@7.0.2))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
++        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@3.0.7(@types/node@26.6.6)(graphql@16.13.1)(supports-color@5.5.0)(typescript@7.0.2)(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
+ 
+   packages/plugins/auth-memory:
+     dependencies:
+@@ -969,7 +972,7 @@ importers:
+         version: 8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)
+       vitest:
+         specifier: 5.0.5
+-        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@2.12.10(@types/node@26.6.6)(typescript@7.0.2))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
++        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@3.0.7(@types/node@26.6.6)(graphql@16.13.1)(supports-color@5.5.0)(typescript@7.0.2)(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
+ 
+   packages/plugins/htpasswd:
+     dependencies:
+@@ -1015,7 +1018,7 @@ importers:
+         version: 8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)
+       vitest:
+         specifier: 5.0.5
+-        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@2.12.10(@types/node@26.6.6)(typescript@7.0.2))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
++        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@3.0.7(@types/node@26.6.6)(graphql@16.13.1)(supports-color@5.5.0)(typescript@7.0.2)(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
+ 
+   packages/plugins/local-storage:
+     dependencies:
+@@ -1058,7 +1061,7 @@ importers:
+         version: 8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)
+       vitest:
+         specifier: 5.0.5
+-        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@2.12.10(@types/node@26.6.6)(typescript@7.0.2))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
++        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@3.0.7(@types/node@26.6.6)(graphql@16.13.1)(supports-color@5.5.0)(typescript@7.0.2)(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
+ 
+   packages/plugins/memory:
+     dependencies:
+@@ -1092,7 +1095,7 @@ importers:
+         version: 8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)
+       vitest:
+         specifier: 5.0.5
+-        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@2.12.10(@types/node@26.6.6)(typescript@7.0.2))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
++        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@3.0.7(@types/node@26.6.6)(graphql@16.13.1)(supports-color@5.5.0)(typescript@7.0.2)(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
+ 
+   packages/plugins/package-filter:
+     dependencies:
+@@ -1132,7 +1135,7 @@ importers:
+         version: 8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)
+       vitest:
+         specifier: 5.0.5
+-        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@2.12.10(@types/node@26.6.6)(typescript@7.0.2))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
++        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@3.0.7(@types/node@26.6.6)(graphql@16.13.1)(supports-color@5.5.0)(typescript@7.0.2)(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
+ 
+   packages/plugins/ui-theme:
+     dependencies:
+@@ -1196,7 +1199,7 @@ importers:
+         version: 8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)
+       vitest:
+         specifier: 5.0.5
+-        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@2.12.10(@types/node@26.6.6)(typescript@7.0.2))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
++        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@3.0.7(@types/node@26.6.6)(graphql@16.13.1)(supports-color@5.5.0)(typescript@7.0.2)(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
+       whatwg-fetch:
+         specifier: 3.6.20
+         version: 3.6.20
+@@ -1248,7 +1251,7 @@ importers:
+         version: 8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)
+       vitest:
+         specifier: 5.0.5
+-        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@2.12.10(@types/node@26.6.6)(typescript@7.0.2))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
++        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@3.0.7(@types/node@26.6.6)(graphql@16.13.1)(supports-color@5.5.0)(typescript@7.0.2)(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
+ 
+   packages/search:
+     dependencies:
+@@ -1288,7 +1291,7 @@ importers:
+         version: 8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)
+       vitest:
+         specifier: 5.0.5
+-        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@2.12.10(@types/node@26.6.6)(typescript@7.0.2))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
++        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@3.0.7(@types/node@26.6.6)(graphql@16.13.1)(supports-color@5.5.0)(typescript@7.0.2)(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
+ 
+   packages/server/express:
+     dependencies:
+@@ -1355,7 +1358,7 @@ importers:
+         version: 8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)
+       vitest:
+         specifier: 5.0.5
+-        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@2.12.10(@types/node@26.6.6)(typescript@7.0.2))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
++        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@3.0.7(@types/node@26.6.6)(graphql@16.13.1)(supports-color@5.5.0)(typescript@7.0.2)(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
+ 
+   packages/signature:
+     dependencies:
+@@ -1383,7 +1386,7 @@ importers:
+         version: 8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)
+       vitest:
+         specifier: 5.0.5
+-        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@2.12.10(@types/node@26.6.6)(typescript@7.0.2))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
++        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@3.0.7(@types/node@26.6.6)(graphql@16.13.1)(supports-color@5.5.0)(typescript@7.0.2)(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
+ 
+   packages/store:
+     dependencies:
+@@ -1453,7 +1456,7 @@ importers:
+         version: 8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)
+       vitest:
+         specifier: 5.0.5
+-        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@2.12.10(@types/node@26.6.6)(typescript@7.0.2))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
++        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@3.0.7(@types/node@26.6.6)(graphql@16.13.1)(supports-color@5.5.0)(typescript@7.0.2)(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
+ 
+   packages/tools/helpers:
+     dependencies:
+@@ -1496,7 +1499,7 @@ importers:
+         version: 8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)
+       vitest:
+         specifier: 5.0.5
+-        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@2.12.10(@types/node@26.6.6)(typescript@7.0.2))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
++        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@3.0.7(@types/node@26.6.6)(graphql@16.13.1)(supports-color@5.5.0)(typescript@7.0.2)(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
+ 
+   packages/tools/local-publish:
+     devDependencies:
+@@ -1539,7 +1542,7 @@ importers:
+         version: 8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)
+       vitest:
+         specifier: 5.0.5
+-        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@2.12.10(@types/node@26.6.6)(typescript@7.0.2))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
++        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@3.0.7(@types/node@26.6.6)(graphql@16.13.1)(supports-color@5.5.0)(typescript@7.0.2)(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
+ 
+   packages/tools/verdaccio-auth-fake-plugin: {}
+ 
+@@ -1686,8 +1689,8 @@ importers:
+         specifier: 3.0.7
+         version: 3.0.7(@types/node@26.6.6)(graphql@16.13.1)(supports-color@5.5.0)(typescript@7.0.2)(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
+       msw-storybook-addon:
+-        specifier: 2.0.7
+-        version: 2.0.7(msw@3.0.7(@types/node@26.6.6)(graphql@16.13.1)(supports-color@5.5.0)(typescript@7.0.2)(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)))
++        specifier: 3.0.3
++        version: 3.0.3(msw@3.0.7(@types/node@26.6.6)(graphql@16.13.1)(supports-color@5.5.0)(typescript@7.0.2)(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)))(storybook@10.6.2(@types/react@19.2.18)(react@19.3.1))
+       mutationobserver-shim:
+         specifier: 0.3.7
+         version: 0.3.7
+@@ -1703,9 +1706,6 @@ importers:
+       vitest:
+         specifier: 5.0.5
+         version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@3.0.7(@types/node@26.6.6)(graphql@16.13.1)(supports-color@5.5.0)(typescript@7.0.2)(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
+-      whatwg-fetch:
+-        specifier: 3.6.20
+-        version: 3.6.20
+ 
+   packages/verdaccio:
+     dependencies:
+@@ -1812,7 +1812,7 @@ importers:
+         version: 8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)
+       vitest:
+         specifier: 5.0.5
+-        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@2.12.10(@types/node@26.6.6)(typescript@7.0.2))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
++        version: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@3.0.7(@types/node@26.6.6)(graphql@16.13.1)(supports-color@5.5.0)(typescript@7.0.2)(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
+ 
+ packages:
+ 
+@@ -2396,12 +2396,6 @@ packages:
+     resolution: {integrity: sha512-WwCc5T9554vU/M3W6mztOJvZK/5RgMwQsGlSZSZpKA/H2IfsTWIPdn1WiS8+HHjhe3H0IsmQCXUlDbvGM6vvuA==}
+     engines: {node: '>=23.5.0 || ^22.13.0 || ^20.17.0'}
+ 
+-  '@inquirer/confirm@5.1.2':
+-    resolution: {integrity: sha512-VKgaKxw2I3cu2smedeMFyxuYyI+HABlFY1Px4j8NueA7xDskKAo9hxEQemTpp1Fu4OiTtOCgU4eK91BVuBKH3g==}
+-    engines: {node: '>=18'}
+-    peerDependencies:
+-      '@types/node': '>=18'
+-
+   '@inquirer/confirm@6.4.1':
+     resolution: {integrity: sha512-ZLvGnS/+OtditM3RxULWDI3FVl3lR8mvh1ljZ8GCK8XKyfjI6Fq+ni6/2gbbH6n3gj6tinfNbE3QPplZ/xNVtQ==}
+     engines: {node: '>=23.5.0 || ^22.13.0 || ^20.17.0'}
+@@ -2411,10 +2405,6 @@ packages:
+       '@types/node':
+         optional: true
+ 
+-  '@inquirer/core@10.1.3':
+-    resolution: {integrity: sha512-+7/dCYwDku2xfcWJWX6Urxb8aRz6d0K+4lRgIBM08ktE84dm++RPROgnVfWq4hLK5FVu/O4rbO9HnJtaz3pt2w==}
+-    engines: {node: '>=18'}
+-
+   '@inquirer/core@12.1.1':
+     resolution: {integrity: sha512-JrVSjoB/+B4le+A/0GyZGv/oIK30KgGNUA0eVtEMNQLUmdpizfyXM0zglUZnwTtHLjpKGRlU/q6Iv5z2GYQw9w==}
+     engines: {node: '>=23.5.0 || ^22.13.0 || ^20.17.0'}
+@@ -2424,20 +2414,10 @@ packages:
+       '@types/node':
+         optional: true
+ 
+-  '@inquirer/figures@1.0.9':
+-    resolution: {integrity: sha512-BXvGj0ehzrngHTPTDqUoDT3NXL8U0RxUk2zJm2A66RhCEIWdtU1v6GuUqNAgArW4PQ9CinqIWyHdQgdwOj06zQ==}
+-    engines: {node: '>=18'}
+-
+   '@inquirer/figures@2.1.1':
+     resolution: {integrity: sha512-63AOoKi9Wlsd1G+X5dKRg15GzN/WIEf0VghxHkcVn9JswideMlwq40qJMAO3II6JyhpDZPmi3CmVKjwOSYBAmA==}
+     engines: {node: '>=23.5.0 || ^22.13.0 || ^20.17.0'}
+ 
+-  '@inquirer/type@3.0.2':
+-    resolution: {integrity: sha512-ZhQ4TvhwHZF+lGhQ2O/rsjo80XoZR5/5qhOY3t6FJuX5XBg5Be8YzYTvaUGJnc12AUGI2nr4QSUE4PhKSigx7g==}
+-    engines: {node: '>=18'}
+-    peerDependencies:
+-      '@types/node': '>=18'
+-
+   '@inquirer/type@4.3.1':
+     resolution: {integrity: sha512-WzfM7UPG5F8fhKPey5pTkAZQrGcGjOHbm6YLotuDdiuAkXEHiHSZh59yNeZs4RyrMHcZEZrl+GOcuLzzfLKJqg==}
+     engines: {node: '>=23.5.0 || ^22.13.0 || ^20.17.0'}
+@@ -2629,10 +2609,6 @@ packages:
+   '@msw/url@0.1.3':
+     resolution: {integrity: sha512-IvN0kCVRFtr12gBS3Nk8PRqjWjE/80ydze2DNQ0Z74ZjnMDWibVoaYFqGv9vR2LoiUfcVgEVaBWLFyp15M5YJg==}
+ 
+-  '@mswjs/interceptors@0.41.3':
+-    resolution: {integrity: sha512-cXu86tF4VQVfwz8W1SPbhoRyHJkti6mjH/XJIxp40jhO4j2k1m4KYrEykxqWPkFF3vrK4rgQppBh//AwyGSXPA==}
+-    engines: {node: '>=18'}
+-
+   '@mswjs/interceptors@0.45.12':
+     resolution: {integrity: sha512-LLttQ/SSmseGFD/sNiHv9q34hd4gmPLN9uQdIIsU/V/o2AgTJm3dWoKHA4KTj0BzAans6CoEmpHYmp80yp69VA==}
+     engines: {node: '>=22'}
+@@ -2759,15 +2735,6 @@ packages:
+     resolution: {integrity: sha512-oGB+UxlgWcgQkgwo8GcEGwemoTFt3FIO9ababBmaGwXIoBKZ+GTy0pP185beGg7Llih/NSHSV2XAs1lnznocSg==}
+     engines: {node: '>= 8'}
+ 
+-  '@open-draft/deferred-promise@2.2.0':
+-    resolution: {integrity: sha512-CecwLWx3rhxVQF6V4bAgPS5t+So2sTbPgAzafKkVizyi7tlwpcFpdFqq+wqF2OwNBmqFuu6tOyouTuxgpMfzmA==}
+-
+-  '@open-draft/logger@0.3.0':
+-    resolution: {integrity: sha512-X2g45fzhxH238HKO4xbSr7+wBS8Fvw6ixhTDuvLd5mqh6bJJCFAPwU9mPDxbcrRtfxv4u5IHCEH77BmxvXmmxQ==}
+-
+-  '@open-draft/until@2.1.0':
+-    resolution: {integrity: sha512-U69T3ItWHvLwGg5eJ0n3I62nWuE6ilHlmz7zM0npLBRvPRd7e6NYmg54vvRtP5mZG7kZqZCFVdsTWo7BPtBujg==}
+-
+   '@open-draft/until@3.0.1':
+     resolution: {integrity: sha512-s7/9ELP4aP9YZtW7RJaa0Xf3RISaRH9+EFN18FtykJYRHGNrl8f9ymvoNXzjhrjmftFvkQudtuDU9RYhk0xs3A==}
+ 
+@@ -3723,9 +3690,6 @@ packages:
+   '@types/sizzle@2.3.10':
+     resolution: {integrity: sha512-TC0dmN0K8YcWEAEfiPi5gJP14eJe30TTGjkvek3iM/1NdHHsdCA/Td6GvNndMOo/iSnIsZ4HuuhrYPDAmbxzww==}
+ 
+-  '@types/statuses@2.0.6':
+-    resolution: {integrity: sha512-xMAgYwceFhRA2zY+XbEA7mxYbA093wdiW8Vu6gZPGWy9cmOyU9XesH1tNcEWsKFd5Vzrqx5T3D38PWx1FIIXkA==}
+-
+   '@types/superagent@8.1.11':
+     resolution: {integrity: sha512-KA7srSW/HENDtOw9DOqaFLgWuMqN9WgjEw62lh9dpvRaZDkhdOkazASd7X7i2eMUYLHa1U37ZttnePsH5zTDHw==}
+ 
+@@ -3974,10 +3938,6 @@ packages:
+   ajv@8.20.0:
+     resolution: {integrity: sha512-Thbli+OlOj+iMPYFBVBfJ3OmCAnaSyNn4M1vz9T6Gka5Jt9ba/HIR56joy65tY6kx/FCF5VXNB819Y7/GUrBGA==}
+ 
+-  ansi-escapes@4.3.2:
+-    resolution: {integrity: sha512-gKXj5ALrKWQLsYG9jlTRmR/xKluxHV+Z9QEwNIgCfM1/uwPMCuzVVnh5mwTd+OuBZcwSIMbqssNWRm1lE51QaQ==}
+-    engines: {node: '>=8'}
+-
+   ansi-escapes@7.3.0:
+     resolution: {integrity: sha512-BvU8nYgGQBxcmMuEeUEmNTvrMVjJNSH7RgW24vXexN4Ven6qCvy4TntnvlnwnMLTVlcRQQdbRY8NKnaIoeWDNg==}
+     engines: {node: '>=18'}
+@@ -4329,10 +4289,6 @@ packages:
+     peerDependencies:
+       typanion: '*'
+ 
+-  cliui@8.0.1:
+-    resolution: {integrity: sha512-BSeNnyus75C4//NQ9gQt1/csTXyo/8Sb+afLAkzAptFuMsod9HFokGNudZpi/oQV73hnVK+sR+5PVRMd+Dr7YQ==}
+-    engines: {node: '>=12'}
+-
+   cliui@9.0.1:
+     resolution: {integrity: sha512-k7ndgKhwoQveBL+/1tqGJYNz097I7WOvwbmmU2AR5+magtbjPWQTS1C5vzGkBC8Ym8UWRzfKUzUUqFLypY4Q+w==}
+     engines: {node: '>=20'}
+@@ -4436,10 +4392,6 @@ packages:
+     resolution: {integrity: sha512-yki5XnKuf750l50uGTllt6kKILY4nQ1eNIQatoXEByZ5dWgnKqbnqmTrBE5B4N7lrMJKQ2ytWMiTO2o0v6Ew/w==}
+     engines: {node: '>= 0.6'}
+ 
+-  cookie@1.1.1:
+-    resolution: {integrity: sha512-ei8Aos7ja0weRpFzJnEA9UHJ/7XQmqglbRwnf2ATjcB9Wq874VKH9kfjjirM6UhU2/E5fFYadylyhFldcqSidQ==}
+-    engines: {node: '>=18'}
+-
+   cookie@2.0.2:
+     resolution: {integrity: sha512-SL0cVuEdETEp7pN0FuZb01toc3vnODEfVUCooxG1SJN0yIirh7JMb9X9bvfCFf0vzzbT68RdbKDHYTiWy7a7iw==}
+     engines: {node: '>=22'}
+@@ -4956,9 +4908,6 @@ packages:
+   hast-util-whitespace@3.0.0:
+     resolution: {integrity: sha512-88JUN06ipLwsnv+dVn+OIYOvAuvBMy/Qoi6O7mQHxdPXpjy+Cd6xRkWwux7DKO+4sYILtLBRIKgsdpS2gQc7qw==}
+ 
+-  headers-polyfill@4.0.3:
+-    resolution: {integrity: sha512-IScLbePpkvO846sIwOtOTDjutRMWdXdJmXdMvk6gCBHxFO8d+QKOQedyZSxFTTFYRSmlgSTDtXqqq4pcenBXLQ==}
+-
+   headers-polyfill@5.0.1:
+     resolution: {integrity: sha512-1TJ6Fih/b8h5TIcv+1+Hw0PDQWJTKDKzFZzcKOiW1wJza3XoAQlkCuXLbymPYB8+ZQyw8mHvdw560e8zVFIWyA==}
+ 
+@@ -5684,20 +5633,12 @@ packages:
+   ms@2.1.3:
+     resolution: {integrity: sha512-6FlzubTLZG3J2a/NVCAleEhjzq5oxgHyaCU9yYXvcLsvoVaHJq/s5xXI6/XXP6tz7R9xAOtHnSO/tXtF3WRTlA==}
+ 
+-  msw-storybook-addon@2.0.7:
+-    resolution: {integrity: sha512-TGmlxXy2TsaB6QcClVKRxqvay5f93xoLguHOihRFQ+gIEIyiyvcoQjkEeuOe7Y9qvddzGB1LyFomzPo9/EpnuQ==}
+-    peerDependencies:
+-      msw: ^2.0.0
+-
+-  msw@2.12.10:
+-    resolution: {integrity: sha512-G3VUymSE0/iegFnuipujpwyTM2GuZAKXNeerUSrG2+Eg391wW63xFs5ixWsK9MWzr1AGoSkYGmyAzNgbR3+urw==}
+-    engines: {node: '>=18'}
++  msw-storybook-addon@3.0.3:
++    resolution: {integrity: sha512-4Jh4oKxqdHzqoBwe5mke9eCxfUQud5TaU5PME1476GDfelSXMkZLBTkDFehPvq5hMC8ksOkEjL5fAo4kS8d4pg==}
+     hasBin: true
+     peerDependencies:
+-      typescript: '>= 4.8.x'
+-    peerDependenciesMeta:
+-      typescript:
+-        optional: true
++      msw: '>=2'
++      storybook: ^9.0.0 || ^10.0.0 || ^11.0.0-0
+ 
+   msw@3.0.7:
+     resolution: {integrity: sha512-e9BmzG3HN2J8VOUbEYU7OJQ7tgNS7GfPmG86jv3hKZks0iiFA0sh1colqLVjPEckU+QLWjWNximsLzykVdINgQ==}
+@@ -5718,10 +5659,6 @@ packages:
+   mutationobserver-shim@0.3.7:
+     resolution: {integrity: sha512-oRIDTyZQU96nAiz2AQyngwx1e89iApl2hN5AOYwyxLUB47UYsU3Wv9lJWqH5y/QdiYkc5HQLi23ZNB3fELdHcQ==}
+ 
+-  mute-stream@2.0.0:
+-    resolution: {integrity: sha512-WWdIxpyjEn+FhQJQQv9aQAYlHoNVdzIzUySNV1gHUPDSdZJ3yZn7pAAbQcV7B56Mvu881q9FZV+0Vx2xC44VWA==}
+-    engines: {node: ^18.17.0 || >=20.5.0}
+-
+   mute-stream@3.0.0:
+     resolution: {integrity: sha512-dkEJPVvun4FryqBmZ5KhDo0K9iDXAwn08tMLDinNdRBNPcYEDiWYysLcc6k3mjTMlbP9KyylvRpd4wFtwrT9rw==}
+     engines: {node: ^20.17.0 || >=22.9.0}
+@@ -5925,9 +5862,6 @@ packages:
+     resolution: {integrity: sha512-3O/iVVsJAPsOnpwWIeD+d6z/7PmqApyQePUtCndjatj/9I5LylHvt5qluFaBT3I5h3r1ejfR056c+FCv+NnNXg==}
+     engines: {node: 18 || 20 || >=22}
+ 
+-  path-to-regexp@6.3.0:
+-    resolution: {integrity: sha512-Yhpw4T9C6hPpgPeA28us07OJeqZ5EzQTkbfwuhsUg0c237RomFoETJgmp2sa3F/41gfLE6G5cqcYwznmeEeOlQ==}
+-
+   path-to-regexp@8.3.0:
+     resolution: {integrity: sha512-7jdwVIRtsP8MYpdXSwOS0YdD0Du+qOoF/AEPIt88PcCFrZCzx41oxku1jD88hZBwbNUIEfpqvuhjFaMAqMTWnA==}
+ 
+@@ -6210,10 +6144,6 @@ packages:
+   request-progress@3.0.0:
+     resolution: {integrity: sha512-MnWzEHHaxHO2iWiQuHrUPBi/1WeBf5PkxQqNyNvLl9VAYSdXkP8tQ3pBSeCPD+yw0v0Aq1zosWLz0BdeXpWwZg==}
+ 
+-  require-directory@2.1.1:
+-    resolution: {integrity: sha512-fGxEI7+wsG9xrvdjsrlmL22OMTTiHRwAMroiEeMgq8gzoLC/PQr7RsRDSTLUg/bZAZtF+TVIkHc6/4RIKrui+Q==}
+-    engines: {node: '>=0.10.0'}
+-
+   require-from-string@2.0.2:
+     resolution: {integrity: sha512-Xf0nWe6RseziFMu+Ap9biiUbmplq6S9/p+7w7YXP/JBHhrUDDUhwa+vANyubuqfZWTveU//DYVGsDG7RKL/vEw==}
+     engines: {node: '>=0.10.0'}
+@@ -6235,9 +6165,6 @@ packages:
+     resolution: {integrity: sha512-oMA2dcrw6u0YfxJQXm342bFKX/E4sG9rbTzO9ptUcR/e8A33cHuvStiYOwH7fszkZlZ1z/ta9AAoPk2F4qIOHA==}
+     engines: {node: '>=18'}
+ 
+-  rettime@0.10.1:
+-    resolution: {integrity: sha512-uyDrIlUEH37cinabq0AX4QbgV4HbFZ/gqoiunWQ1UqBtRvTTytwhNYjE++pO/MjPTZL5KQCf2bEoJ/BJNVQ5Kw==}
+-
+   rettime@0.11.13:
+     resolution: {integrity: sha512-kzDWDmrxn6KPqqyFaBcXtV+GzaUzgYulSrWBetyxsPZjlXabWoeg3uZJU+zK/TnFUtkWC2Yw7J/VAWYnzy0tRA==}
+ 
+@@ -6447,9 +6374,6 @@ packages:
+   streamx@2.28.1:
+     resolution: {integrity: sha512-zEzXb0s5Cds7tqMH6rhZ05lcJydCWiQPEwiNngVqzsxCc962vLY4Uw+mW7od8kDH258k2Uz/JrOkdIAAhSh9VA==}
+ 
+-  strict-event-emitter@0.5.1:
+-    resolution: {integrity: sha512-vMgjE/GGEPEFnhFub6pa4FmJBRBVOLpIII2hvCZ8Kzb7K0hlHo7mQv6xYrBvCL2LtAIBwFUK8wvuJgTVSQ5MFQ==}
+-
+   string-width@4.2.3:
+     resolution: {integrity: sha512-wKyQRQpjJ0sIp62ErSZdGsjMJWsap5oRNihHhu6G7JVO/9jIB6UyevL+tXuOqrng8j/cxKTWyWUwvSTriiZz/g==}
+     engines: {node: '>=8'}
+@@ -6713,10 +6637,6 @@ packages:
+   typanion@3.14.0:
+     resolution: {integrity: sha512-ZW/lVMRabETuYCd9O9ZvMhAh8GslSqaUjxmK/JLPCh6l73CvLBiuXswj/+7LdnWOgYsQ130FqLzFz5aGT4I3Ug==}
+ 
+-  type-fest@0.21.3:
+-    resolution: {integrity: sha512-t0rzBq87m3fVcduHDUFhKmyyX+9eo6WQjZvf51Ea/M0Q7+T374Jp1aUiyUl0GKxp8M/OETVHSDvmkyPgvX+X2w==}
+-    engines: {node: '>=10'}
+-
+   type-fest@0.8.1:
+     resolution: {integrity: sha512-4dbzIzqvjtgiM5rw1k5rEHtBANKmdudhGyBEajN01fEyhaAIhsoKNy6y7+IN93IfpFtwY9iqi7kD+xwKhQsNJA==}
+     engines: {node: '>=8'}
+@@ -7010,14 +6930,6 @@ packages:
+   wordwrap@1.0.0:
+     resolution: {integrity: sha512-gvVzJFlPycKc5dZN4yPkP8w7Dc37BtP1yczEneOb4uq34pXZcvrtRTmWV8W+Ume+XCxKgbjM+nevkyFPMybd4Q==}
+ 
+-  wrap-ansi@6.2.0:
+-    resolution: {integrity: sha512-r6lPcBGxZXlIcymEu7InxDMhdW0KDxpLgoFLcguasxCaJ/SOIZwINatK9KY/tf+ZrlywOKU0UDj3ATXUBfxJXA==}
+-    engines: {node: '>=8'}
+-
+-  wrap-ansi@7.0.0:
+-    resolution: {integrity: sha512-YVGIj2kamLSTxw6NsZjoBxfSwsn0ycdesmc4p+Q21c5zPuZ1pl+NfxVdxPtdHvmNVOQ6XSYG4AUtyt/Fi7D16Q==}
+-    engines: {node: '>=10'}
+-
+   wrap-ansi@9.0.2:
+     resolution: {integrity: sha512-42AtmgqjV+X1VpdOfyTGOYRi0/zsoLqtXQckTmqTeybT+BDIbM/Guxo7x3pE2vtpr1ok6xRqM9OpBe+Jyoqyww==}
+     engines: {node: '>=18'}
+@@ -7080,18 +6992,10 @@ packages:
+     engines: {node: '>= 14.6'}
+     hasBin: true
+ 
+-  yargs-parser@21.1.1:
+-    resolution: {integrity: sha512-tVpsJW7DdjecAiFpbIB1e3qxIQsE6NoPc5/eTdrbbIC4h0LVsWhnoa3g+m2HclBIujHzsxZ4VJVA+GUuc2/LBw==}
+-    engines: {node: '>=12'}
+-
+   yargs-parser@22.0.0:
+     resolution: {integrity: sha512-rwu/ClNdSMpkSrUb+d6BRsSkLUq1fmfsY6TOpYzTwvwkg1/NRG85KBy3kq++A8LKQwX6lsu+aWad+2khvuXrqw==}
+     engines: {node: ^20.19.0 || ^22.12.0 || >=23}
+ 
+-  yargs@17.7.2:
+-    resolution: {integrity: sha512-7dSzzRQ++CKnNI/krKnYRV7JKKPUXMEh61soaHKg9mrWEhzFWhFnxPxGl+69cD1Ou63C13NUPCnmIcrvqCuM6w==}
+-    engines: {node: '>=12'}
+-
+   yargs@18.0.0:
+     resolution: {integrity: sha512-4UEqdc2RYGHZc7Doyqkrqiln3p9X2DZVxaGbwhn2pi7MrRagKaOcIKe8L3OxYcbhXLgLFUS3zAYuQjKBQgmuNg==}
+     engines: {node: ^20.19.0 || ^22.12.0 || >=23}
+@@ -7108,10 +7012,6 @@ packages:
+     resolution: {integrity: sha512-Ux4ygGWsu2c7isFWe8Yu1YluJmqVhxqK2cLXNQA5AcC3QfbGNpM7fu0Y8b/z16pXLnFxZYvWhd3fhBY9DLmC6Q==}
+     engines: {node: '>=6'}
+ 
+-  yoctocolors-cjs@2.1.2:
+-    resolution: {integrity: sha512-cYVsTjKl8b+FrnidjibDWskAv7UKOfcwaVZdp/it9n1s9fU3IkgDbhdIRKCW4JDsAlECJY0ytoVPT3sK6kideA==}
+-    engines: {node: '>=18'}
+-
+   yup@1.7.1:
+     resolution: {integrity: sha512-GKHFX2nXul2/4Dtfxhozv701jLQHdf6J34YDh2cEkpqoo8le5Mg6/LrdseVLrFarmFygZTlfIhHx/QKfb/QWXw==}
+ 
+@@ -7670,13 +7570,6 @@ snapshots:
+ 
+   '@inquirer/ansi@2.1.1': {}
+ 
+-  '@inquirer/confirm@5.1.2(@types/node@26.6.6)':
+-    dependencies:
+-      '@inquirer/core': 10.1.3(@types/node@26.6.6)
+-      '@inquirer/type': 3.0.2(@types/node@26.6.6)
+-      '@types/node': 26.6.6
+-    optional: true
+-
+   '@inquirer/confirm@6.4.1(@types/node@26.6.6)':
+     dependencies:
+       '@inquirer/core': 12.1.1(@types/node@26.6.6)
+@@ -7684,21 +7577,6 @@ snapshots:
+     optionalDependencies:
+       '@types/node': 26.6.6
+ 
+-  '@inquirer/core@10.1.3(@types/node@26.6.6)':
+-    dependencies:
+-      '@inquirer/figures': 1.0.9
+-      '@inquirer/type': 3.0.2(@types/node@26.6.6)
+-      ansi-escapes: 4.3.2
+-      cli-width: 4.1.0
+-      mute-stream: 2.0.0
+-      signal-exit: 4.1.0
+-      strip-ansi: 6.0.1
+-      wrap-ansi: 6.2.0
+-      yoctocolors-cjs: 2.1.2
+-    transitivePeerDependencies:
+-      - '@types/node'
+-    optional: true
+-
+   '@inquirer/core@12.1.1(@types/node@26.6.6)':
+     dependencies:
+       '@inquirer/ansi': 2.1.1
+@@ -7712,16 +7590,8 @@ snapshots:
+     optionalDependencies:
+       '@types/node': 26.6.6
+ 
+-  '@inquirer/figures@1.0.9':
+-    optional: true
+-
+   '@inquirer/figures@2.1.1': {}
+ 
+-  '@inquirer/type@3.0.2(@types/node@26.6.6)':
+-    dependencies:
+-      '@types/node': 26.6.6
+-    optional: true
+-
+   '@inquirer/type@4.3.1(@types/node@26.6.6)':
+     optionalDependencies:
+       '@types/node': 26.6.6
+@@ -7923,16 +7793,6 @@ snapshots:
+ 
+   '@msw/url@0.1.3': {}
+ 
+-  '@mswjs/interceptors@0.41.3':
+-    dependencies:
+-      '@open-draft/deferred-promise': 2.2.0
+-      '@open-draft/logger': 0.3.0
+-      '@open-draft/until': 2.1.0
+-      is-node-process: 1.2.0
+-      outvariant: 1.4.3
+-      strict-event-emitter: 0.5.1
+-    optional: true
+-
+   '@mswjs/interceptors@0.45.12(supports-color@5.5.0)':
+     dependencies:
+       '@open-draft/until': 3.0.1
+@@ -8063,18 +7923,6 @@ snapshots:
+       '@nodelib/fs.scandir': 2.1.5
+       fastq: 1.20.1
+ 
+-  '@open-draft/deferred-promise@2.2.0':
+-    optional: true
+-
+-  '@open-draft/logger@0.3.0':
+-    dependencies:
+-      is-node-process: 1.2.0
+-      outvariant: 1.4.3
+-    optional: true
+-
+-  '@open-draft/until@2.1.0':
+-    optional: true
+-
+   '@open-draft/until@3.0.1': {}
+ 
+   '@oxc-parser/binding-android-arm-eabi@0.127.0':
+@@ -8617,7 +8465,7 @@ snapshots:
+       picocolors: 1.1.1
+       redent: 3.0.0
+     optionalDependencies:
+-      vitest: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@2.12.10(@types/node@26.6.6)(typescript@7.0.2))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
++      vitest: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@3.0.7(@types/node@26.6.6)(graphql@16.13.1)(supports-color@5.5.0)(typescript@7.0.2)(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
+ 
+   '@testing-library/react@16.3.3(@testing-library/dom@10.4.2)(@types/react-dom@19.2.5(@types/react@19.2.18))(@types/react@19.2.18)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
+     dependencies:
+@@ -8821,9 +8669,6 @@ snapshots:
+ 
+   '@types/sizzle@2.3.10': {}
+ 
+-  '@types/statuses@2.0.6':
+-    optional: true
+-
+   '@types/superagent@8.1.11':
+     dependencies:
+       '@types/cookiejar': 2.1.5
+@@ -8939,7 +8784,7 @@ snapshots:
+       obug: 3.0.0
+       std-env: 4.3.0
+       tinyrainbow: 3.2.0
+-      vitest: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@2.12.10(@types/node@26.6.6)(typescript@7.0.2))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
++      vitest: 5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@3.0.7(@types/node@26.6.6)(graphql@16.13.1)(supports-color@5.5.0)(typescript@7.0.2)(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
+ 
+   '@vitest/expect@3.2.4':
+     dependencies:
+@@ -8955,16 +8800,6 @@ snapshots:
+     dependencies:
+       '@vitest/istanbul-lib-coverage': 1.0.2
+ 
+-  '@vitest/mocker@5.0.5(msw@2.12.10(@types/node@26.6.6)(typescript@7.0.2))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))':
+-    dependencies:
+-      '@jridgewell/trace-mapping': 0.3.31
+-      '@vitest/spy': 5.0.5
+-      estree-walker: 3.0.3
+-      magic-string: 1.4.3
+-    optionalDependencies:
+-      msw: 2.12.10(@types/node@26.6.6)(typescript@7.0.2)
+-      vite: 8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)
+-
+   '@vitest/mocker@5.0.5(msw@3.0.7(@types/node@26.6.6)(graphql@16.13.1)(supports-color@5.5.0)(typescript@7.0.2)(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))':
+     dependencies:
+       '@jridgewell/trace-mapping': 0.3.31
+@@ -9023,11 +8858,6 @@ snapshots:
+       json-schema-traverse: 1.0.0
+       require-from-string: 2.0.2
+ 
+-  ansi-escapes@4.3.2:
+-    dependencies:
+-      type-fest: 0.21.3
+-    optional: true
+-
+   ansi-escapes@7.3.0:
+     dependencies:
+       environment: 1.1.0
+@@ -9354,13 +9184,6 @@ snapshots:
+     dependencies:
+       typanion: 3.14.0
+ 
+-  cliui@8.0.1:
+-    dependencies:
+-      string-width: 4.2.3
+-      strip-ansi: 6.0.1
+-      wrap-ansi: 7.0.0
+-    optional: true
+-
+   cliui@9.0.1:
+     dependencies:
+       string-width: 7.2.0
+@@ -9457,9 +9280,6 @@ snapshots:
+ 
+   cookie@0.7.2: {}
+ 
+-  cookie@1.1.1:
+-    optional: true
+-
+   cookie@2.0.2: {}
+ 
+   cookiejar@2.1.4: {}
+@@ -10132,9 +9952,6 @@ snapshots:
+     dependencies:
+       '@types/hast': 3.0.4
+ 
+-  headers-polyfill@4.0.3:
+-    optional: true
+-
+   headers-polyfill@5.0.1:
+     dependencies:
+       '@types/set-cookie-parser': 2.4.10
+@@ -10892,36 +10709,10 @@ snapshots:
+ 
+   ms@2.1.3: {}
+ 
+-  msw-storybook-addon@2.0.7(msw@3.0.7(@types/node@26.6.6)(graphql@16.13.1)(supports-color@5.5.0)(typescript@7.0.2)(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))):
++  msw-storybook-addon@3.0.3(msw@3.0.7(@types/node@26.6.6)(graphql@16.13.1)(supports-color@5.5.0)(typescript@7.0.2)(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)))(storybook@10.6.2(@types/react@19.2.18)(react@19.3.1)):
+     dependencies:
+-      is-node-process: 1.2.0
+       msw: 3.0.7(@types/node@26.6.6)(graphql@16.13.1)(supports-color@5.5.0)(typescript@7.0.2)(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
+-
+-  msw@2.12.10(@types/node@26.6.6)(typescript@7.0.2):
+-    dependencies:
+-      '@inquirer/confirm': 5.1.2(@types/node@26.6.6)
+-      '@mswjs/interceptors': 0.41.3
+-      '@open-draft/deferred-promise': 2.2.0
+-      '@types/statuses': 2.0.6
+-      cookie: 1.1.1
+-      graphql: 16.13.1
+-      headers-polyfill: 4.0.3
+-      is-node-process: 1.2.0
+-      outvariant: 1.4.3
+-      path-to-regexp: 6.3.0
+-      picocolors: 1.1.1
+-      rettime: 0.10.1
+-      statuses: 2.0.2
+-      strict-event-emitter: 0.5.1
+-      tough-cookie: 6.0.2
+-      type-fest: 5.10.0
+-      until-async: 3.0.2
+-      yargs: 17.7.2
+-    optionalDependencies:
+-      typescript: 7.0.2
+-    transitivePeerDependencies:
+-      - '@types/node'
+-    optional: true
++      storybook: 10.6.2(@types/react@19.2.18)(react@19.3.1)
+ 
+   msw@3.0.7(@types/node@26.6.6)(graphql@16.13.1)(supports-color@5.5.0)(typescript@7.0.2)(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)):
+     dependencies:
+@@ -10947,9 +10738,6 @@ snapshots:
+ 
+   mutationobserver-shim@0.3.7: {}
+ 
+-  mute-stream@2.0.0:
+-    optional: true
+-
+   mute-stream@3.0.0: {}
+ 
+   nanoid@3.3.18: {}
+@@ -11214,9 +11002,6 @@ snapshots:
+       lru-cache: 11.5.0
+       minipass: 7.1.3
+ 
+-  path-to-regexp@6.3.0:
+-    optional: true
+-
+   path-to-regexp@8.3.0: {}
+ 
+   path-type@4.0.0: {}
+@@ -11537,9 +11322,6 @@ snapshots:
+     dependencies:
+       throttleit: 1.0.1
+ 
+-  require-directory@2.1.1:
+-    optional: true
+-
+   require-from-string@2.0.2: {}
+ 
+   resolve-from@4.0.0: {}
+@@ -11559,9 +11341,6 @@ snapshots:
+       onetime: 7.0.0
+       signal-exit: 4.1.0
+ 
+-  rettime@0.10.1:
+-    optional: true
+-
+   rettime@0.11.13: {}
+ 
+   reusify@1.1.0: {}
+@@ -11840,9 +11619,6 @@ snapshots:
+       - bare-abort-controller
+       - react-native-b4a
+ 
+-  strict-event-emitter@0.5.1:
+-    optional: true
+-
+   string-width@4.2.3:
+     dependencies:
+       emoji-regex: 8.0.0
+@@ -12125,9 +11901,6 @@ snapshots:
+ 
+   typanion@3.14.0: {}
+ 
+-  type-fest@0.21.3:
+-    optional: true
+-
+   type-fest@0.8.1: {}
+ 
+   type-fest@2.19.0: {}
+@@ -12327,29 +12100,6 @@ snapshots:
+       tsx: 4.22.4
+       yaml: 2.9.0
+ 
+-  vitest@5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@2.12.10(@types/node@26.6.6)(typescript@7.0.2))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)):
+-    dependencies:
+-      '@types/chai': 5.2.3
+-      '@vitest/mocker': 5.0.5(msw@2.12.10(@types/node@26.6.6)(typescript@7.0.2))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0))
+-      chai: 6.3.0
+-      es-module-lexer: 2.3.2
+-      expect-type: 1.4.0
+-      magic-string: 1.4.3
+-      obug: 3.0.0
+-      picomatch: 4.0.7
+-      std-env: 4.3.0
+-      tinybench: 6.2.2
+-      tinyexec: 1.3.1
+-      tinyglobby: 0.2.17
+-      vite: 8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)
+-      why-is-node-running: 3.2.1
+-    optionalDependencies:
+-      '@types/node': 26.6.6
+-      '@vitest/coverage-v8': 5.0.5(vitest@5.0.5)
+-      jsdom: 30.1.3(@noble/hashes@2.2.0)
+-    transitivePeerDependencies:
+-      - msw
+-
+   vitest@5.0.5(@types/node@26.6.6)(@vitest/coverage-v8@5.0.5)(jsdom@30.1.3(@noble/hashes@2.2.0))(msw@3.0.7(@types/node@26.6.6)(graphql@16.13.1)(supports-color@5.5.0)(typescript@7.0.2)(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)))(vite@8.3.4(@types/node@26.6.6)(esbuild@0.28.2)(tsx@4.22.4)(yaml@2.9.0)):
+     dependencies:
+       '@types/chai': 5.2.3
+@@ -12405,20 +12155,6 @@ snapshots:
+ 
+   wordwrap@1.0.0: {}
+ 
+-  wrap-ansi@6.2.0:
+-    dependencies:
+-      ansi-styles: 4.3.0
+-      string-width: 4.2.3
+-      strip-ansi: 6.0.1
+-    optional: true
+-
+-  wrap-ansi@7.0.0:
+-    dependencies:
+-      ansi-styles: 4.3.0
+-      string-width: 4.2.3
+-      strip-ansi: 6.0.1
+-    optional: true
+-
+   wrap-ansi@9.0.2:
+     dependencies:
+       ansi-styles: 6.2.1
+@@ -12449,22 +12185,8 @@ snapshots:
+ 
+   yaml@2.9.0: {}
+ 
+-  yargs-parser@21.1.1:
+-    optional: true
+-
+   yargs-parser@22.0.0: {}
+ 
+-  yargs@17.7.2:
+-    dependencies:
+-      cliui: 8.0.1
+-      escalade: 3.2.0
+-      get-caller-file: 2.0.5
+-      require-directory: 2.1.1
+-      string-width: 4.2.3
+-      y18n: 5.0.8
+-      yargs-parser: 21.1.1
+-    optional: true
+-
+   yargs@18.0.0:
+     dependencies:
+       cliui: 9.0.1
+@@ -12490,9 +12212,6 @@ snapshots:
+ 
+   yn@3.1.1: {}
+ 
+-  yoctocolors-cjs@2.1.2:
+-    optional: true
+-
+   yup@1.7.1:
+     dependencies:
+       property-expr: 2.0.6
+diff --git a/scripts/e2e-storybook.mjs b/scripts/e2e-storybook.mjs
+new file mode 100644
+index 0000000..ad4ed2d
+--- /dev/null
++++ b/scripts/e2e-storybook.mjs
+@@ -0,0 +1,24 @@
++import cypress from 'cypress';
++import path from 'node:path';
++import { preview } from 'vite';
++
++const root = path.resolve(import.meta.dirname, '..');
++const server = await preview({
++  configFile: false,
++  root: path.join(root, 'packages/ui-components'),
++  build: { outDir: 'storybook-static' },
++  preview: { host: '127.0.0.1', port: 0 },
++});
++
++try {
++  const result = await cypress.run({
++    project: root,
++    configFile: 'cypress.storybook.config.mjs',
++    config: {
++      baseUrl: server.resolvedUrls.local[0],
++    },
++  });
++  if (result.status === 'failed' || result.totalFailed > 0) process.exitCode = 1;
++} finally {
++  await server.close();
++}
