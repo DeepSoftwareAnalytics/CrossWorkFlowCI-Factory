@@ -1936,6 +1936,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import threading
 import time
 from urllib.parse import urlencode
 
@@ -2140,6 +2141,10 @@ def _is_full_reset(remaining: int, limit: int = 5000) -> bool:
     return remaining >= cap - 50
 
 
+_MEM_BUDGET_LOCK = threading.Lock()
+_MEM_BUDGET_STATE: dict[str, Any] = {"store": None, "tokens": None, "dirty": 0, "flushed": 0.0, "backoff_checked": 0.0}
+
+
 def reserve_request(endpoint):
     """Coordinate core quota reservations across the scanner and verifier, with multi-token rotation.
 
@@ -2148,6 +2153,47 @@ def reserve_request(endpoint):
     - Once an account reaches <= RESERVE, lock it in cooldown until its hourly window resets
       back to full (~5000) before dispatching any further requests on that account.
     """
+    if os.environ.get("CWCI_FAST_GH_HTTP") == "1":
+        now_fast = time.time()
+        store_key = str(STORE)
+        with _MEM_BUDGET_LOCK:
+            st = _MEM_BUDGET_STATE
+            if (
+                st["store"] == store_key
+                and st["tokens"]
+                and st["dirty"] < 25
+                and (now_fast - st["flushed"]) < 2.0
+            ):
+                if now_fast - st["backoff_checked"] >= 1.0:
+                    st["backoff_checked"] = now_fast
+                    if read(ROOT / "api-backoff.json", {}).get("until", 0) > now_fast:
+                        raise RuntimeError("GitHub requested temporary rate-limit backoff")
+                    if (STORE / "pause.json").exists():
+                        raise AccessDenied("额度或账户暂停标记已生效")
+                pool = _load_token_pool()
+                tmap = st["tokens"]
+                ready = []
+                needs_slow = False
+                for tid, tok in pool:
+                    tb = tmap.get(tid)
+                    if not tb or tb.get("retry_after", 0) > now_fast or int(tb.get("cooldown_until") or 0) > now_fast:
+                        continue
+                    rem = int(tb.get("remaining", 0))
+                    if rem <= RESERVE + 64 or now_fast >= tb.get("reset", 0) or (now_fast - tb.get("sampled", 0)) >= 120:
+                        needs_slow = True
+                        break
+                    ready.append((float(tb.get("last_used") or 0.0), int(tb.get("reset") or 0), -rem, tid, tok))
+                if not needs_slow and ready:
+                    ready.sort()
+                    _, _, _, best_tid, best_tok = ready[0]
+                    prev_max_lu = max((float(tmap.get(tid, {}).get("last_used") or 0.0) for tid, _ in pool), default=0.0)
+                    tmap[best_tid]["last_used"] = max(float(now_fast), prev_max_lu + 1e-3)
+                    if endpoint not in ("rate_limit", "graphql") and not endpoint.startswith("search/"):
+                        tmap[best_tid]["remaining"] -= 1
+                    st["dirty"] += 1
+                    core.set_active_gh_token(best_tok)
+                    return
+
     STORE.mkdir(parents=True, exist_ok=True)
     with (STORE / "budget.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -2160,6 +2206,13 @@ def reserve_request(endpoint):
         now = time.time()
         pool = _load_token_pool()
         token_budgets = dict(budget.get("tokens") or {})
+        if os.environ.get("CWCI_FAST_GH_HTTP") == "1":
+            with _MEM_BUDGET_LOCK:
+                if _MEM_BUDGET_STATE["store"] == str(STORE) and _MEM_BUDGET_STATE["tokens"]:
+                    for mtid, mtb in _MEM_BUDGET_STATE["tokens"].items():
+                        if mtid in token_budgets and mtb.get("reset") == token_budgets[mtid].get("reset"):
+                            token_budgets[mtid]["remaining"] = min(int(token_budgets[mtid].get("remaining", 0)), int(mtb.get("remaining", 0)))
+                            token_budgets[mtid]["last_used"] = max(float(token_budgets[mtid].get("last_used") or 0.0), float(mtb.get("last_used") or 0.0))
         if not token_budgets and "remaining" in budget and not _tokens_only_mode():
             token_budgets["default"] = {
                 "remaining": budget.get("remaining", 0),
@@ -2296,6 +2349,12 @@ def reserve_request(endpoint):
             tokens={tid: token_budgets[tid] for tid in active_ids if tid in token_budgets},
         )
         save(path, budget)
+        if os.environ.get("CWCI_FAST_GH_HTTP") == "1":
+            with _MEM_BUDGET_LOCK:
+                _MEM_BUDGET_STATE["store"] = str(STORE)
+                _MEM_BUDGET_STATE["tokens"] = {k: dict(v) for k, v in budget["tokens"].items()}
+                _MEM_BUDGET_STATE["dirty"] = 0
+                _MEM_BUDGET_STATE["flushed"] = now
         core.set_active_gh_token(best_tok)
 
 

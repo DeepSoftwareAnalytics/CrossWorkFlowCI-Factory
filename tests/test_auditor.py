@@ -898,6 +898,34 @@ class SourceScopeTest(unittest.TestCase):
                         self.assertEqual(out, {"ok": True})
                         m_http.assert_called_once()
 
+    def test_v715_fast_reserve_request_batches_disk_flush_and_respects_reserve_floor(self):
+        import os
+        import time
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from cwci import miner
+
+        with TemporaryDirectory() as tmp:
+            st = Path(tmp) / "readonly-scan"
+            st.mkdir(parents=True)
+            now = time.time()
+            (st / "budget.json").write_text(json.dumps({
+                "tokens": {
+                    "t1": {"remaining": 4000, "limit": 5000, "reset": int(now + 3000), "sampled": now, "last_used": 0.0},
+                    "t2": {"remaining": 4000, "limit": 5000, "reset": int(now + 3000), "sampled": now, "last_used": 0.0},
+                }
+            }))
+            with patch.dict(os.environ, {"CWCI_FAST_GH_HTTP": "1"}), \
+                 patch.object(miner, "STORE", st), \
+                 patch.object(miner, "ROOT", Path(tmp)), \
+                 patch.object(miner, "_load_token_pool", return_value=[("t1", "tok1"), ("t2", "tok2")]):
+                miner._MEM_BUDGET_STATE.update({"store": None, "tokens": None, "dirty": 0, "flushed": 0.0, "backoff_checked": 0.0})
+                for _ in range(10):
+                    miner.reserve_request("repos/org/demo/actions/runs")
+                self.assertEqual(miner._MEM_BUDGET_STATE["dirty"], 9)
+                self.assertEqual(miner._MEM_BUDGET_STATE["tokens"]["t1"]["remaining"], 3995)
+                self.assertEqual(miner._MEM_BUDGET_STATE["tokens"]["t2"]["remaining"], 3995)
+
 
 if __name__ == "__main__":
     import unittest
