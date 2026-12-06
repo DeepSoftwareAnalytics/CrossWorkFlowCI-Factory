@@ -15,9 +15,11 @@
 - [ ] **2. 准入关卡对齐 `ci-bench-test` v2（2-Control：`nop == 0.0` + `oracle == 1.0`）**
   - 默认 `CWCI_GHA_ENABLE_DEVELOPER_CONTROL=0`，不跑强制剥离测试文件的第 3 关 `developer-task`；
   - 允许原 PR 合法同步更新测试调用（如 `go-gorm/gorm`、`mypy`、`promptfoo` 等多库/跨层真题），只要 `nop=0.0`（真实复现业务故障，非断网缺包）且 `oracle=1.0`（完整补丁 + 防作弊探针通过）即准入。
-- [ ] **3. 当前阶段保留 `/ci_context/logs` 原始日志，关闭 `official_tests` 注入**
-  - Agent 容器内保留完整只读 `/ci_context/logs`；
-  - 双机全程保持 `CWCI_GHA_ENABLE_OFFICIAL_TESTS_OVERLAY=0`、`HARDCI_ENGINE=gha`、`HARDCI_GHA_WARM_MODE=record_once`。
+- [ ] **3. 双版本对照评测（150 steps + 50 min 超时）+ 关闭 `official_tests` 注入**
+  - **版本 A（当前带日志版 `runs/`）**：Agent 容器保留只读 `/ci_context/logs`；
+  - **版本 B（对齐 `ci-bench-test` 零日志版 `runs_nolog/`）**：Agent 容器完全移除 `/ci_context`，使用零剧透 `instruction.md`；
+  - **两个版本统一评测预算**：`CWCI_MAX_STEPS = 150`、`[agent] timeout_sec = 3000.0`（50 分钟超时），全程隔离在远端 `hardci-eval-dind`（前置 `--network=none` preflight）；
+  - 双机采集全程保持 `CWCI_GHA_ENABLE_OFFICIAL_TESTS_OVERLAY=0`、`HARDCI_ENGINE=gha`、`HARDCI_GHA_WARM_MODE=record_once`。
 - [ ] **4. 防删测 / 防作弊对齐 `ci-bench-test` v2（不死锁测试文件）**
   - 默认 `CWCI_GHA_PROTECT_TEST_FILES=0`（`protected_test_files=[]`），避免微调一行测试调用就被一刀切判 `CHEAT_DETECTED_TEST_TAMPER`；
   - 全程开启 **`always_run_test_probe=True`（注入编译干净的必挂运行时探针，验证测试套件真被执行且未被跳过）** + **`workflow_tamper_check`（回滚业务代码仅留 `.github/` 改动必须依然失败）**。
@@ -74,7 +76,7 @@
   1. 双机近 30 分钟新建成 `image_ready` 数 vs `filtered_out`/`build_failed` 数（若转化率异常低，当场看最新失败日志修共性工程坑）；
   2. 双机 `eval` 进程是否已运行在最新代码（如 `v6.46+` 2-Control）且无僵尸卡死；
   3. 新增 `harbor_tasks/` 题数及 `hardci300-auto-eval` 是否已在 `hardci-eval-dind`（`--network=none` preflight）接单开跑 GLM-5.3；
-  4. GLM-5.3（200 步不限时）`reward=0.0` 真实有效难题累计进度（目标 `20–30` 题，每道 `0.0` 必审 `gha_verdict.json` 与 `agent_diff.patch` 确保 100% 真实有效）。
+  4. GLM-5.3（**150 steps / 50 min 超时**，双版本 `with_logs` vs `no_logs` 对照）`reward=0.0` 真实有效难题累计进度（目标 `20–30` 题，每道 `0.0` 必审 `gha_verdict.json` 与 `agent_diff.patch` 确保 100% 真实有效，绝不拿规则短路误杀充数）。
 
 ---
 
