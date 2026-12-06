@@ -330,6 +330,27 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(sys_cfg["mining"]["diff_limits"]["max_files"], 60)
         self.assertEqual(sys_cfg["mining"]["diff_limits"]["max_merge_files"], 30)
 
+        # Prompt packet must place diagnostics/logs BEFORE diff and stay within argv byte budget
+        from cwci.auditor import Citations
+        huge_diff = "diff --git a/big.py b/big.py\n@@ -1 +1 @@\n" + "".join(
+            f"+line_{i} = {'x' * 120}\n" for i in range(1200)
+        )
+        huge_pkt = dict(
+            ROW,
+            diff=huge_diff,
+            diff_clipped=False,
+            logs=[DIAG],
+            diagnostics=[DIAG],
+            source_context=[],
+        )
+        pp = Citations(huge_pkt).prompt_packet(max_json_bytes=20000)
+        raw_json = json.dumps(pp, ensure_ascii=False)
+        self.assertLessEqual(len(raw_json.encode("utf-8")), 20000)
+        self.assertEqual(pp["diagnostics"], {"L1": DIAG})
+        self.assertEqual(pp["logs"], [DIAG])
+        self.assertTrue(pp["diff_clipped"])
+        self.assertLess(raw_json.index('"diagnostics"'), raw_json.index('"diff"'))
+
 
 # === [test_harbor_review_scope.py] ===
 from concurrent.futures import ThreadPoolExecutor

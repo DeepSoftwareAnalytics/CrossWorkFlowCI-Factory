@@ -241,8 +241,35 @@ class Citations:
             return value
         return None
 
-    def prompt_packet(self):
-        return dict(self.packet, diff="\n".join(self.diff_lines), source_context=self.sources, diagnostics=self.diags)
+    def prompt_packet(self, max_json_bytes: int = 100000):
+        # Always serialize metadata, diagnostics, logs, and source_context BEFORE diff
+        # so argv/prompt byte budgets never truncate CI failure logs on 500-1500L PRs.
+        ordered = {}
+        for k in ("title", "repository", "wrong", "right", "visible_effective_lines", "diff_clipped", "source_deferred", "suppression_paths"):
+            if k in self.packet:
+                ordered[k] = self.packet[k]
+        ordered["diagnostics"] = self.diags
+        ordered["logs"] = self.packet.get("logs", [])
+        ordered["source_context"] = self.sources
+        for k, v in self.packet.items():
+            if k not in ordered and k != "diff":
+                ordered[k] = v
+        diff_lines = list(self.diff_lines)
+        ordered["diff"] = "\n".join(diff_lines)
+        if len(json.dumps(ordered, ensure_ascii=False).encode("utf-8")) > max_json_bytes and diff_lines:
+            base_overhead = len(json.dumps(dict(ordered, diff=""), ensure_ascii=False).encode("utf-8"))
+            budget = max(8000, max_json_bytes - base_overhead - 256)
+            kept = []
+            used = 0
+            for ln in diff_lines:
+                ln_bytes = len(ln.encode("utf-8")) + 2
+                if used + ln_bytes > budget:
+                    break
+                kept.append(ln)
+                used += ln_bytes
+            ordered["diff"] = "\n".join(kept)
+            ordered["diff_clipped"] = True
+        return ordered
 
 
 # --- [harbor_semantic_evidence] ---
@@ -2205,9 +2232,9 @@ def semantic_packet_evidence(row, minimum):
             full_diag = "\n".join([*fragments, *snippets])
             parsed_files = diff_files(diff)
             excerpts = contexts(row, reader, parsed_files, full_diag)
-            clipped_diff = prioritize_diff(diff, full_diag, 110000)
+            clipped_diff = prioritize_diff(diff, full_diag, 80000)
             packet = dict(title=c.get("title",""), repository=row["repository"], wrong=row["wrong"], right=row["right"],
-                          diff=clipped_diff, diff_clipped=len(diff)>110000, logs=snippets, diagnostics=list(dict.fromkeys(fragments)), source_context=excerpts,
+                          diff=clipped_diff, diff_clipped=len(diff)>80000, logs=snippets, diagnostics=list(dict.fromkeys(fragments)), source_context=excerpts,
                           visible_effective_lines=visible, source_deferred=reader.remote_deferred)
             if suppression_paths:
                 packet["suppression_paths"] = suppression_paths

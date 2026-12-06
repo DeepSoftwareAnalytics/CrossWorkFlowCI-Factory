@@ -931,6 +931,8 @@ def normalize_repo_workflows(
         _put_env("LANG", "C.UTF-8")
         _put_env("LC_ALL", "C.UTF-8")
         _put_env("PYTHONUTF8", "1")
+        _put_env("npm_config_manage_package_manager_versions", "false")
+        _put_env("PNPM_MANAGE_PACKAGE_MANAGER_VERSIONS", "false")
         new_doc["env"] = raw_wf_env
         new_jobs: dict[str, Any] = {}
         dropped_non_linux_jids: set[str] = set()
