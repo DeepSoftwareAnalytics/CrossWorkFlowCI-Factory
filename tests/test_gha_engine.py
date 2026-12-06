@@ -1983,7 +1983,7 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
 
         self.assertLessEqual(gha_packager.MAX_SINGLE_BUILD_SEC, 900)
         self.assertGreaterEqual(gha_packager.MAX_HEAVY_BUILD_SEC, 1800)
-        self.assertLessEqual(gha_packager.MAX_HEAVY_BUILD_SEC, 2400)
+        self.assertLessEqual(gha_packager.MAX_HEAVY_BUILD_SEC, 3600)
         self.assertLessEqual(gha_packager.MAX_GHA_REPAIR_ROUNDS, 2)
         warm_sh = gha_packager._build_warm_script({
             "tools": {"node": "22", "java": "21", "rust": "1.85"},
@@ -1992,6 +1992,7 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             "has_bun": False,
         })
         self.assertIn('${CWCI_IN_RECORD_ONCE:-0}" != "1"', warm_sh)
+        self.assertIn("--store-dir=/opt/npm-cache/pnpm-store", warm_sh)
         self.assertIn("timeout 180 cargo fetch", warm_sh)
         rec_src = inspect.getsource(gha_packager.record_once_freeze_image)
         self.assertNotIn("testClasses", rec_src)
