@@ -486,6 +486,11 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
             f"(command -v uv >/dev/null 2>&1 && UV_PYTHON_DOWNLOADS=automatic uv venv --seed --python {shlex.quote(py_ver)} /opt/venv) "
             f"|| python3 -m venv /opt/venv; fi"
         )
+        lines.append(
+            "if command -v uv >/dev/null 2>&1; then "
+            "for _mpv in $(grep -hoE '3\\.(10|11|12|13)' .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null | sort -u | head -n 4); do "
+            "(UV_PYTHON_DOWNLOADS=automatic timeout 90 uv python install \"$_mpv\" || true); done; fi"
+        )
         lines.append('export PATH="/opt/venv/bin:$PATH" VIRTUAL_ENV=/opt/venv')
         lines.append(
             "if command -v uv >/dev/null 2>&1; then "
@@ -497,11 +502,14 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
         lines.append("if [ -f pyproject.toml ]; then "
                      "(command -v uv >/dev/null 2>&1 && timeout 150 uv pip install --python /opt/venv/bin/python -e '.[dev,test]' || "
                      "command -v uv >/dev/null 2>&1 && timeout 150 uv pip install --python /opt/venv/bin/python -e . || "
-                     "timeout 150 pip install --cache-dir /opt/wheels -e '.[dev,test]' || "
-                     "timeout 150 pip install --cache-dir /opt/wheels -e . || true); fi")
-        lines.append("for req in requirements.txt requirements-dev.txt requirements-test.txt dev-requirements.txt test-requirements.txt; do "
-                     '[ -f "$req" ] && (timeout 120 pip install --cache-dir /opt/wheels -r "$req" || true); done')
-        lines.append("pip install --cache-dir /opt/wheels pytest pytest-asyncio || true")
+                     "timeout 150 pip install --cache-dir /opt/pip-cache -e '.[dev,test]' || "
+                     "timeout 150 pip install --cache-dir /opt/pip-cache -e . || true); fi")
+        lines.append("for req in $(find . -maxdepth 3 \\( -name 'requirements*.txt' -o -name '*-requirements.txt' \\) -not -path '*/.git/*' -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 8); do "
+                     '(timeout 120 pip download -d /opt/wheels -r "$req" || true); '
+                     '(timeout 120 pip install --cache-dir /opt/pip-cache --find-links /opt/wheels -r "$req" || true); done')
+        lines.append("pip download -d /opt/wheels pytest pytest-asyncio pytest-xdist || true")
+        lines.append("pip install --cache-dir /opt/pip-cache --find-links /opt/wheels pytest pytest-asyncio pytest-xdist || true")
+        lines.append("find /opt/pip-cache /root/.cache/pip /opt/eco-cache/uv -type f \\( -name '*.whl' -o -name '*.tar.gz' \\) -exec ln -sf {} /opt/wheels/ \\; 2>/dev/null || true")
     if "node" in tools:
         lines.append("echo '[cwci-gha-warm] Warming Node/pnpm/yarn caches...'")
         if eco.get("has_pnpm"):

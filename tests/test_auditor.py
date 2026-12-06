@@ -757,6 +757,9 @@ class SourceScopeTest(unittest.TestCase):
         self.assertIn("-maxdepth 3 -name pnpm-lock.yaml", sh)
         self.assertIn("-maxdepth 3 -name package-lock.json", sh)
         self.assertIn("-name bun.lock -o -name bun.lockb", sh)
+        self.assertIn("pip download -d /opt/wheels", sh)
+        self.assertIn("uv python install", sh)
+        self.assertIn("ln -sf {} /opt/wheels/", sh)
 
 
 if __name__ == "__main__":
