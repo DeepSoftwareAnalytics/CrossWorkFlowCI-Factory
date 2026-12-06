@@ -2413,6 +2413,62 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
                     chk = subprocess.run(["bash", "-n"], input=st["run"], text=True, capture_output=True)
                     self.assertEqual(chk.returncode, 0, f"step bash -n failed: {chk.stderr}")
 
+    def test_v681_semantic_packet_evidence_strips_ansi_escape_codes(self) -> None:
+        import gzip
+        import hashlib
+        from unittest import mock
+        from cwci import auditor
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            raw_log = (
+                "2026-12-06T00:00:00Z \x1b[30m\x1b[46m main \x1b[49m\x1b[39m "
+                "src/__tests__/McpResourceTools.test.ts\n"
+                "AssertionError: expected vi.fn() to be called once\n"
+            ).encode("utf-8")
+            log_gz = tdp / "job.log.gz"
+            log_gz.write_bytes(gzip.compress(raw_log))
+            patch_p = tdp / "diff.patch"
+            patch_p.write_text(
+                "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1,3 @@\n-old\n+new1\n+new2\n+new3\n",
+                encoding="utf-8",
+            )
+            cand_p = tdp / "cand.json"
+            cand_p.write_text(
+                json.dumps({
+                    "repository": "org/repo",
+                    "wrong": "a" * 40,
+                    "right": "b" * 40,
+                    "patch": str(patch_p),
+                    "signatures": [
+                        ["main  src/__tests__/McpResourceTools.test.ts"],
+                        ["AssertionError: expected vi.fn() to be called once"],
+                    ],
+                    "target_job": {"wrong_job": 1, "right_job": 2},
+                    "workflows": [{
+                        "workflow": "ci.yml",
+                        "fault_jobs": [{"id": 1, "name": "test", "conclusion": "failure", "log": str(log_gz), "log_sha256": hashlib.sha256(raw_log).hexdigest()}],
+                        "repair_jobs": [{"id": 2, "name": "test", "conclusion": "success"}],
+                    }],
+                }),
+                encoding="utf-8",
+            )
+            row = {"repository": "org/repo", "wrong": "a" * 40, "right": "b" * 40, "workflows": {"ci.yml": str(cand_p)}}
+            # Notice raw_log has single space after ANSI strip -> test exact ANSI-interleaved match too!
+            raw_log2 = (
+                "2026-12-06T00:00:00Z \x1b[30m\x1b[46m main \x1b[49m\x1b[39m "
+                "src/__tests__/McpResourceTools.test.ts\n"
+                "AssertionError: expected vi.fn() to be called once\n"
+            ).encode("utf-8")
+            log_gz.write_bytes(gzip.compress(raw_log2))
+            c = json.loads(cand_p.read_text(encoding="utf-8"))
+            c["workflows"][0]["fault_jobs"][0]["log_sha256"] = hashlib.sha256(raw_log2).hexdigest()
+            cand_p.write_text(json.dumps(c), encoding="utf-8")
+            with mock.patch.object(auditor, "contexts", return_value=[]):
+                packet, files = auditor.semantic_packet_evidence(row, 0)
+            self.assertIsNotNone(packet)
+            self.assertEqual(len(packet["diagnostics"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

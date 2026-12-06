@@ -2055,6 +2055,7 @@ mention file paths, module/class/function names, concrete library APIs (such as 
 """
 RUBRIC_VERSION = hashlib.sha256(RUBRIC.encode()).hexdigest()[:16]
 NON_LINUX_JOB_RE = re.compile(r"\b(?:windows|macos|darwin|ios|iphone|android|cuda|win32|win64)\b", re.I)
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 SEMANTIC_VERSION = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
 
@@ -2079,7 +2080,7 @@ def semantic_packet_evidence(row, minimum):
             raw = gzip.decompress(Path(job["log"]).read_bytes())
             if hashlib.sha256(raw).hexdigest()!=job.get("log_sha256"):
                 continue
-            logs=raw.decode(errors="replace")
+            logs = ANSI_ESCAPE_RE.sub("", raw.decode(errors="replace"))
             fragments=[s for group in c.get("signatures",[]) for s in group if len(s)>12 and s in logs]
             if not fragments or not all(any(s and s in logs for s in group) for group in c["signatures"]):
                 continue
