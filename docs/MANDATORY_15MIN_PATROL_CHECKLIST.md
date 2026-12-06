@@ -15,11 +15,10 @@
 - [ ] **2. 准入关卡对齐 `ci-bench-test` v2（2-Control：`nop == 0.0` + `oracle == 1.0`）**
   - 默认 `CWCI_GHA_ENABLE_DEVELOPER_CONTROL=0`，不跑强制剥离测试文件的第 3 关 `developer-task`；
   - 允许原 PR 合法同步更新测试调用（如 `go-gorm/gorm`、`mypy`、`promptfoo` 等多库/跨层真题），只要 `nop=0.0`（真实复现业务故障，非断网缺包）且 `oracle=1.0`（完整补丁 + 防作弊探针通过）即准入。
-- [ ] **3. 双版本对照评测（150 steps + 50 min 超时）+ 关闭 `official_tests` 注入**
-  - **版本 A（当前带日志版 `runs/`）**：Agent 容器保留只读 `/ci_context/logs`；
-  - **版本 B（对齐 `ci-bench-test` 零日志版 `runs_nolog/`）**：Agent 容器完全移除 `/ci_context`，使用零剧透 `instruction.md`；
-  - **两个版本统一评测预算**：`CWCI_MAX_STEPS = 150`、`[agent] timeout_sec = 3000.0`（50 分钟超时），全程隔离在远端 `hardci-eval-dind`（前置 `--network=none` preflight）；
-  - 双机采集全程保持 `CWCI_GHA_ENABLE_OFFICIAL_TESTS_OVERLAY=0`、`HARDCI_ENGINE=gha`、`HARDCI_GHA_WARM_MODE=record_once`。
+- [ ] **3. 纯 `no_logs` 评测模式（完全对齐 `ci-bench-test` v2，150 steps + 50 min 超时）+ 关闭 `official_tests` 注入**
+  - **统一仅评测零日志版（`runs_nolog/`，`hardci300-eval-nolog`）**：Agent 容器完全移除 `/ci_context`，使用零剧透 `instruction.md`，避免官方云端日志与离线裁剪测试之间的分布偏移（`with_logs` `hardci300-auto-eval` 已按用户指令停用）；
+  - **统一评测预算**：`CWCI_MAX_STEPS = 150`、`[agent] timeout_sec = 3000.0`（50 分钟超时），`[verifier] timeout_sec >= 1500.0`（重仓如 `graphile`/`gno` 为 `2400.0`），全程隔离在远端 `hardci-eval-dind`（前置 `--network=none` preflight）；
+  - 双机采集全程保持 `CWCI_GHA_ENABLE_OFFICIAL_TESTS_OVERLAY=0`、`HARDCI_ENGINE=gha`、`HARDCI_GHA_WARM_MODE=record_once`、`CWCI_GHA_FAST_WARM=1`。
 - [ ] **4. 防删测 / 防作弊对齐 `ci-bench-test` v2（不死锁测试文件）**
   - 默认 `CWCI_GHA_PROTECT_TEST_FILES=0`（`protected_test_files=[]`），避免微调一行测试调用就被一刀切判 `CHEAT_DETECTED_TEST_TAMPER`；
   - 全程开启 **`always_run_test_probe=True`（注入编译干净的必挂运行时探针，验证测试套件真被执行且未被跳过）** + **`workflow_tamper_check`（回滚业务代码仅留 `.github/` 改动必须依然失败）**。
@@ -31,8 +30,11 @@
   - 每次巡检必查双机实际在跑的构建容器数与上游待建池 `build_ready` 余量：一旦发现任一机器构建并发不足（如 `< 6`）或 `build_ready` 未构建真难题 `< 10`，必须立即排查 `scan` / `packets` / `semantic` / `difficulty` 是否阻塞（例如清理因 `sources` 未就绪而误标的陈旧 `incomplete_evidence`、修复异常退出的 `packets` 进程、打通跨分片消费 `HARDCI_SHARD_TOTAL=1`、补充高星大型多模块仓源），确保构建并发随时拉满！
 - [ ] **7. 遇到 `nop_offline_env_error`（断网缺包 / 缓存路径偏差）：严防残次题混入，但对真难题优先在原镜像上快速补装重验（用户硬性红线）**
   - **两手都要硬**：① 准入必须坚持 `no-network` 严格断网自检，报 `nop_offline_env_error` 时**绝不允许带环境毛病的残次题混入正式题库**；② 但对于已经过筛选的真高难题，遇到 `nop_offline_env_error`（如离线缺某个 `pnpm`/`uv`/`pip`/`cargo`/`apt` 包、缓存目录软链偏差、或本地跨 Job 缓存传递未命中，典型如 `verdaccio`），**严禁一刀切直接当废题丢弃，也不要动辄推倒重跑半小时全量构建**——必须基于已建好的现成镜像直接叠加薄层快速重装/补齐缺失依赖（`1–2 分钟` `pnpm fetch` / `pip download` / `apt-get install` + `--network none` 离线冒烟确认），立即重送 `nop=0 / oracle=1` 准入！
-- [ ] **8. 审核题目难度看「真实最小修复跨度」，严禁只看 PR 表面修改文件数**
-  - 剔除静态分析基线（`phpstan-baseline.neon`、`*.snap`、`mockServiceWorker.js`、`.blade.php` 模板等）与测试文件后，必须确认**真正让 CI 变绿的最小业务修改不可退化为 1–2 个文件几行代码**（强制执行 `passes_minimal_fix_breadth_gate` 与 `RUBRIC` Rule #5）。
+- [ ] **8. 档位 A 硬核难度门槛：专攻 `no_logs` 下 GLM-5.3 真正做不出来（`0.0`）的难题**
+  - 剔除静态分析基线（`phpstan-baseline.neon`、`*.snap`、`mockServiceWorker.js`、`.blade.php`、`.md` 文档）与测试文件后，执行 **档位 A** 硬门槛：
+    - 通用仓库：纯非测试源码改动 **`>= 150 行` 且 `>= 4 个文件`**（优先调度 `>= 250L` / `>= 6F` 重型跨包题）；
+    - 编译器 / VM / 解释器 / 数据库 / 异步内核类仓库：纯非测试源码改动 **`>= 100 行` 且 `>= 3 个文件`**；
+  - 严禁放行 1–2 核心文件可解的伪多文件 PR、文档堆砌 PR 或机械复制粘贴型 PR（强制执行 `passes_minimal_fix_breadth_gate` 与 `RUBRIC` Rule #4/#5）。
 
 ---
 

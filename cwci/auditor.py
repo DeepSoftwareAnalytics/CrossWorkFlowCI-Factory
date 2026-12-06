@@ -1260,12 +1260,32 @@ def collect(*, publish=True):
         nt_files = non_test_changed_files(task)
         nt_lines = sum(int(v) for p, v in changed_map.items() if p in nt_files) if changed_map else None
         is_seed_repo = repo_cf in SYSTEM_SEED_REPOS
-        single_file_core_ok = bool(
-            1 <= len(nt_files) < min_non_test_files
+        is_deep_kernel = bool(
+            is_seed_repo
+            or any(CORE_ENGINE_PATH_RE.search(p) for p in nt_files)
+            or re.search(
+                r"\b(?:cpython|monty|polars|uiua|wasmtime|oxc|biome|swc|ruff|datafusion|arrow|loro|infinity|duckdb|deno|zig|rustc|opentofu|fastmcp|crystal|zeppelin|prisma|zod|tokio|etcd)\b",
+                repo_cf,
+            )
+        )
+        # Tier A (no_logs-hard) gate: general repos >= min_non_test_files / min_non_test_lines (e.g. 4F / 150L);
+        # deep compiler/VM/DB/async-kernel repos allow >= 3F & >= 100L.
+        deep_kernel_override_ok = bool(
+            is_deep_kernel
+            and len(nt_files) >= 3
             and nt_lines is not None
-            and (
-                (nt_lines >= max(60, min_non_test_lines) and any(CORE_ENGINE_PATH_RE.search(p) for p in nt_files))
-                or (len(nt_files) >= 2 and nt_lines >= max(80, min_non_test_lines))
+            and nt_lines >= 100
+        )
+        single_file_core_ok = bool(
+            deep_kernel_override_ok
+            or (
+                min_non_test_lines < 120
+                and 1 <= len(nt_files) < min_non_test_files
+                and nt_lines is not None
+                and (
+                    (nt_lines >= max(60, min_non_test_lines) and any(CORE_ENGINE_PATH_RE.search(p) for p in nt_files))
+                    or (len(nt_files) >= 2 and nt_lines >= max(80, min_non_test_lines))
+                )
             )
         )
         if repair_id not in accepted_keys:
@@ -1307,7 +1327,11 @@ def collect(*, publish=True):
                 if min_non_test_lines >= 60 and changed_map and not passes_minimal_fix_breadth_gate(nt_files, changed_map):
                     excluded_few_files += 1
                     continue
-            eff_min_nt_lines = min_non_test_lines if min_non_test_lines >= 60 else (min(min_non_test_lines, 4) if is_seed_repo else min_non_test_lines)
+            eff_min_nt_lines = (
+                100
+                if deep_kernel_override_ok
+                else (min_non_test_lines if min_non_test_lines >= 60 else (min(min_non_test_lines, 4) if is_seed_repo else min_non_test_lines))
+            )
             if eff_min_nt_lines > 0 and changed_map and nt_lines is not None:
                 if nt_lines < eff_min_nt_lines:
                     excluded[key] = nt_lines
@@ -2004,19 +2028,19 @@ Return simple (DO NOT mark hard) whenever ANY of the following high-signal local
    (e.g. `if x != nil` or `if node.IsRelayed`) eliminates the crash.
 3. Pure type narrowing, exhaustive enum branch additions, lint/formatting refactors (e.g. `no-nested-ternary`),
    1-line typos/i18n keys, pure test-only expectation updates, or trivial constant/version bumps.
-4. Direct-locality leaf/CLI/CRUD checks under full CI logs: because the coding agent receives the complete CI failure
-   log, return simple whenever the failure log directly names the failing subcommand, option, endpoint, or assertion
-   AND fixing that local check (even if mechanically repeated across multiple leaf command files like `root.go`) has
-   NO non-trivial cross-module side-effect trap (such as watcher/cache invalidation, multi-database SQL dialect
-   divergence, race/cancellation ordering, compiler IR width/codegen invariants, or dual build-system sync).
-5. Minimal CI-Passing Fix Scope (1-2 File Solvable Disguised as Multi-File PR): Do NOT judge difficulty by total PR
-   file count or line count! Ask strictly: **what is the minimal subset of source files an agent actually has to edit
-   to make the failing CI job(s) pass?** If a PR touches 6-10 files because of static-analysis baselines, snapshots,
-   views/examples, untested sibling packages, or 1-3 line mechanical signature/import ripples, while the actual root
-   cause required to pass CI lives in ONLY 1-2 files (< 50 substantive lines), you MUST return decision="simple" and
-   describe that minimal 1-2 file fix in sufficient_change. Only mark decision="hard" when passing CI genuinely forces
-   coordinated multi-component reasoning across >= 3 substantive source modules (or a deep >= 200-line compiler/VM/DB
-   state-machine algorithm).
+4. Direct-locality leaf/CLI/CRUD or mechanical-repetition checks under local reproduction (`no_logs`, 150 steps):
+   because a strong coding agent reads `.github/workflows/` and reproduces failures directly inside the container,
+   return simple whenever reproducing the failing test immediately points to a localized fix OR a mechanical copy-paste
+   edit repeated across leaf UI/CLI/docs files WITHOUT a non-trivial cross-module side-effect trap (such as compiler/VM
+   pass invariants, ABI/memory/bytecode rules, async/concurrency/lifespan races, multi-database SQL dialect divergence,
+   watcher/cache invalidation, or cross-package contract coupling).
+5. Minimal CI-Passing Fix Scope (Tier A `no_logs`-Hard Bar): Do NOT judge difficulty by total PR file count or line
+   count! Strip docs (`.md`), baselines (`phpstan-baseline.neon`), snapshots, views/examples, and tests, then ask:
+   **what is the minimal subset of core source files an agent actually has to edit to pass CI?** If the core fix lives
+   in ONLY 1-2 files (< 100 substantive lines), OR is padded by repetitive boilerplate/docs, you MUST return
+   decision="simple" and describe that minimal fix in sufficient_change. Only mark decision="hard" when passing CI
+   genuinely requires coordinated multi-component reasoning across >= 4 substantive source modules (>= 150 lines) OR a
+   deep >= 3-file / >= 100-line compiler, VM, interpreter, database, storage, or async-runtime kernel invariant.
 CRITICAL `no_piggyback_feature` RULE: If the repair commit or newly added/modified tests bundle unrelated new
 features, new CLI/API capabilities, or gratuitous internal refactors unrelated to closing the archived
 historical_error (for example: forcing a passing `redis.incr()` call to be rewritten into a `redis.multi()`
