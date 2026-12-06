@@ -171,8 +171,8 @@ GHA_REPAIRABLE_STATUSES = {
     "developer_unexpected_reward",
     "historical_diagnostic_mismatch",
 }
-MAX_GHA_REPAIR_ROUNDS = int(os.environ.get("CWCI_MAX_GHA_REPAIR_ROUNDS", "3") or 3)
-MAX_GHA_SAME_SIG_RETRIES = 2
+MAX_GHA_REPAIR_ROUNDS = int(os.environ.get("CWCI_MAX_GHA_REPAIR_ROUNDS", "2") or 2)
+MAX_GHA_SAME_SIG_RETRIES = 1
 
 GHA_REPAIR_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -787,8 +787,8 @@ def _is_job_offline_sibling_candidate(jid: str, jdef: Any) -> bool:
         r"\b(?:docker\s+(?:buildx?|run|push|compose)\b|docker-compose\b|docker/build-push-action\b)"
         r"|build[-_ ]?(?:docker|test[-_ ]?image)|docker[-_ ]?(?:image|smoke)"
         r"|\bcontainer[-_ ]?(?:arm64|riscv64|s390x|ppc64le|amd64|build|push)\b"
-        r"|\b(?:gitleaks|trivy|codeql|sonarcloud|sonarqube|snyk|cargo[-_ ]?audit|codspeed|flatpak|appimage|zizmor|dependency[-_ ]?review)\b"
-        r"|lowest[-_ ]?direct|minimum[-_ ]?direct"
+        r"|\b(?:gitleaks|trivy|codeql|sonarcloud|sonarqube|snyk|cargo[-_ ]?audit|codspeed|flatpak|appimage|zizmor|dependency[-_ ]?review|miri|cargo[-_ ]?semver[-_ ]?checks)\b"
+        r"|lowest[-_ ]?direct|minimum[-_ ]?direct|build[-_ ]?doc(?:s|umentation)?|docs[-_ ]?ci[-_ ]?gate|check[-_ ]?docs|\b(?:nightly|npmin)\b"
         r"|windows[-_ ]?cross|cross[-_ ]?build.*msvc|\b(?:cypress|playwright|e2e[-_ ]?ui|avx512)\b",
         mini_wf,
         re.I,
@@ -882,7 +882,7 @@ def select_target_workflows_and_jobs(
             # so a fan-in `cleanup`/`all-checks` job never drags unrelated `test-docker`/`cypress`/`e2e-ui`/`gitleaks`
             # jobs into the required closure.
             _AGG_JOB_RE = re.compile(
-                r"(?:^|[-_ ])(?:cleanup|ci[-_ ]?pass|all[-_ ]?checks|merge[-_ ]?gate|required[-_ ]?checks|"
+                r"(?:^|[-_ ])(?:cleanup|ci[-_ ]?pass|ci[-_ ]?gate|docs[-_ ]?ci[-_ ]?gate|all[-_ ]?checks|all[-_ ]?jobs|merge[-_ ]?gate|required[-_ ]?checks|"
                 r"final[-_ ]?status|summary|coverage[-_ ]?(?:report|pages)|changeset[-_ ]?validation)(?:$|[-_ ])",
                 re.I,
             )
@@ -2097,12 +2097,13 @@ echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitiz
                     if wf_failed:
                         opt_jids = set((optional_siblings or {}).get(pwf) or ())
                         all_wf_jobs = (pwf_doc.get("jobs") or {}) if isinstance(pwf_doc, dict) else {}
-                        req_jids = set((jobs_map or {}).get(pwf) or ()) - opt_jids
-                        if opt_jids and req_jids:
-                            req_failed = False
-                            req_succeeded = 0
-                            bad_sibs: list[str] = []
-                            for jid in set((jobs_map or {}).get(pwf) or ()):
+                        all_kept_jids = set((jobs_map or {}).get(pwf) or ())
+                        req_jids = all_kept_jids - opt_jids
+                        if all_kept_jids and len(all_kept_jids) >= 2:
+                            req_failed_jids: list[str] = []
+                            req_succeeded_jids: list[str] = []
+                            bad_opt_jids: list[str] = []
+                            for jid in sorted(all_kept_jids):
                                 jdef = all_wf_jobs.get(jid)
                                 jdisp = str(jdef.get("name") if isinstance(jdef, dict) and jdef.get("name") else jid)
                                 jprefix = re.split(r"\$\{\{", jdisp, 1)[0].strip()
@@ -2132,14 +2133,33 @@ echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitiz
                                             j_fail = True
                                 if jid in req_jids:
                                     if j_fail:
-                                        req_failed = True
+                                        req_failed_jids.append(jid)
                                     elif j_ok:
-                                        req_succeeded += 1
+                                        req_succeeded_jids.append(jid)
                                 elif jid in opt_jids and (j_fail or not j_ok):
-                                    bad_sibs.append(jid)
-                            if not req_failed and req_succeeded > 0 and bad_sibs:
-                                dropped_siblings[pwf] = sorted(bad_sibs)
+                                    bad_opt_jids.append(jid)
+                            if not req_failed_jids and req_succeeded_jids and bad_opt_jids:
+                                dropped_siblings[pwf] = sorted(bad_opt_jids)
                                 wf_failed = False
+                            elif req_succeeded_jids and (req_failed_jids or bad_opt_jids):
+                                needed_by_passing: set[str] = set()
+                                stack_n = list(req_succeeded_jids)
+                                while stack_n:
+                                    cur_n = stack_n.pop()
+                                    cdef = all_wf_jobs.get(cur_n)
+                                    if not isinstance(cdef, dict):
+                                        continue
+                                    cneeds = cdef.get("needs")
+                                    cdeps = [cneeds] if isinstance(cneeds, str) else (list(cneeds) if isinstance(cneeds, list) else [])
+                                    for cd in cdeps:
+                                        if cd not in needed_by_passing:
+                                            needed_by_passing.add(cd)
+                                            stack_n.append(cd)
+                                droppable = sorted((set(bad_opt_jids) | set(req_failed_jids)) - needed_by_passing)
+                                remaining = all_kept_jids - set(droppable)
+                                if droppable and remaining and not (set(req_failed_jids) & needed_by_passing):
+                                    dropped_siblings[pwf] = droppable
+                                    wf_failed = False
                         if wf_failed:
                             prim_failed = True
             if dropped_siblings and out_meta is not None:

@@ -779,7 +779,7 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         from cwci import auditor
         from cwci.gha_packager import MAX_GHA_REPAIR_ROUNDS, plan_gha_incremental_repair
 
-        self.assertEqual(MAX_GHA_REPAIR_ROUNDS, 3)
+        self.assertEqual(MAX_GHA_REPAIR_ROUNDS, 2)
         with tempfile.TemporaryDirectory() as td:
             store = Path(td) / "store"
             build = store / "builds" / "org__repo" / ("a" * 40 + ".." + "b" * 40)
@@ -896,7 +896,7 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             (ev_dir3 / "oracle.json").write_text(json.dumps({"result": str(res_p3)}), encoding="utf-8")
             (ver_dir3 / "gha_verdict.json").write_text(json.dumps({"ci_evaluation": {"workflow_outcomes": []}}), encoding="utf-8")
             (ver_dir3 / "gha_logs" / "ci_evaluation.log").write_text(
-                "fatal error: zlib.h: No such file or directory\nFailed: Build\n", encoding="utf-8"
+                "fatal error: openssl/ssl.h: No such file or directory\nFailed: Build\n", encoding="utf-8"
             )
             (ev_dir3 / "admission.json").write_text(json.dumps({"status": "oracle_unexpected_reward"}), encoding="utf-8")
 
@@ -1639,6 +1639,20 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         self.assertIn('"24g"', inc_src)
         self.assertIn("CARGO_BUILD_JOBS=4", inc_src)
         self.assertIn("{{.State.Running}} {{.State.OOMKilled}}", inc_src)
+
+    def test_v645_repair_cap_2_and_non_target_sibling_pruning(self) -> None:
+        import inspect
+        from cwci import gha_packager
+
+        self.assertLessEqual(gha_packager.MAX_GHA_REPAIR_ROUNDS, 2)
+        self.assertEqual(gha_packager.MAX_GHA_SAME_SIG_RETRIES, 1)
+        self.assertFalse(gha_packager._is_job_offline_sibling_candidate("miri", {"runs-on": "ubuntu-latest", "steps": [{"run": "cargo miri test"}]}))
+        self.assertFalse(gha_packager._is_job_offline_sibling_candidate("docs-ci-gate", {"runs-on": "ubuntu-latest", "steps": [{"run": "echo docs"}]}))
+        self.assertFalse(gha_packager._is_job_offline_sibling_candidate("build-documentation", {"runs-on": "ubuntu-latest", "steps": [{"run": "mkdocs build"}]}))
+        self.assertFalse(gha_packager._is_job_offline_sibling_candidate("build-nightly", {"runs-on": "ubuntu-latest", "steps": [{"run": "cargo test"}]}))
+        rec_src = inspect.getsource(gha_packager.record_once_freeze_image)
+        self.assertIn("needed_by_passing", rec_src)
+        self.assertIn("req_succeeded_jids", rec_src)
 
 
 if __name__ == "__main__":

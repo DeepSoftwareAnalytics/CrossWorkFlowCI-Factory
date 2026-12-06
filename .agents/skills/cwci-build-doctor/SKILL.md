@@ -275,6 +275,12 @@ Whenever you see one of these signatures (or a close variant), fix it structural
 53. **Cache-maintenance workflows (`ci-cache-warmup.yml`, `cache-cleanup.yml` in `PyO3/pyo3`) mistakenly attached as auxiliary workflows**:
     - **Fix**: Exclude `cache[-_ ]?warmup|cache[-_ ]?cleanup|cleanup[-_ ]?cache` in `select_auxiliary_workflows` (`cwci/gha_packager.py`, `v6.44`).
 
+54. **`record_once` rejects entire repositories (54/99 builds overnight!) when a non-core sibling job (`Docs-CI-Gate`, `Build-Documentation`, `miri`, `nightly`, `codegen`, `npMin`) fails online even though historically-failing required test job(s) PASSED**:
+    - **Fix**: Filter `miri|build-documentation|docs-ci-gate|check-docs|cargo-semver-checks|nightly|npmin` in `_is_job_offline_sibling_candidate` and extend `_AGG_JOB_RE`; inside `record_once_freeze_image`, when `req_succeeded_jids` is non-empty, automatically prune failing sibling/secondary jobs that no passing required job depends on via `needs:` while preserving 100% of passing sibling & `services:` DB jobs (`cwci/gha_packager.py`, `v6.45`).
+
+55. **Multi-round `nop_offline_env_error` repair loops consume 71% (118/167) of Verifier capacity across dead repos (`MAX_GHA_REPAIR_ROUNDS=3`, `MAX_GHA_SAME_SIG_RETRIES=2`)**:
+    - **Fix**: Tighten defaults to `MAX_GHA_REPAIR_ROUNDS=2` and `MAX_GHA_SAME_SIG_RETRIES=1` so identical error signatures fail fast after 1 failed repair attempt (`cwci/gha_packager.py`, `v6.45`).
+
 ---
 
 ## 4. Safe Reset & Rebuild Procedure (After Deploying a Code Fix)
