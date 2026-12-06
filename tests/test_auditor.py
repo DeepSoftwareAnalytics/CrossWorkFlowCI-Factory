@@ -1143,10 +1143,13 @@ jobs:
             norm = yaml.safe_load((out / "ci.yml").read_text())
             blob = json.dumps(norm["jobs"]["test-shard"]["steps"])
             self.assertNotIn("ln -sfn /opt/cargo-target target", blob)
-            self.assertIn("[ -L target ] && rm -f target;", blob)
+            self.assertIn("unset CARGO_TARGET_DIR; [ -L target ] && rm -f target;", blob)
 
-        # v7.26: hyphenated `cargo-nextest nextest run --archive-file` (kividbio/kividb)
-        wf_yaml_hyphen = wf_yaml.replace("cargo nextest run", "cargo-nextest nextest run --profile ci")
+        # v7.26/v7.31: hyphenated `cargo-nextest nextest run --archive-file` + `cargo nextest archive --archive-file` (kividbio/kividb)
+        wf_yaml_hyphen = wf_yaml.replace("cargo nextest run", "cargo-nextest nextest run --profile ci").replace(
+            "steps:\n      - uses: actions/checkout@v4",
+            "steps:\n      - uses: actions/checkout@v4\n      - run: cargo nextest archive --archive-file nextest-archive.tar.zst",
+        )
         with TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"
             out = Path(tmp) / "out"
@@ -1156,7 +1159,7 @@ jobs:
             norm = yaml.safe_load((out / "ci.yml").read_text())
             blob = json.dumps(norm["jobs"]["test-shard"]["steps"])
             self.assertNotIn("ln -sfn /opt/cargo-target target", blob)
-            self.assertIn("[ -L target ] && rm -f target;", blob)
+            self.assertEqual(blob.count("unset CARGO_TARGET_DIR; [ -L target ] && rm -f target;"), 2)
 
     def test_v727_matrix_service_image_expansion(self):
         from tempfile import TemporaryDirectory
