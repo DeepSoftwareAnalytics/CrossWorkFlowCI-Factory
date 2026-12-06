@@ -6,7 +6,7 @@
 
 ## 一、核心构建与评测准则（严格对齐 `ci-bench-test` v2 + 用户明确要求）
 
-每次巡检或修改代码时，必须确认以下 **5 条核心基准** 未被破坏或回退：
+每次巡检或修改代码时，必须确认以下 **8 条核心基准** 未被破坏或回退：
 
 - [ ] **1. 只保留错误的 Jobs（不硬塞兄弟 Workflow / 无关兄弟 Job，且严禁裁剪任何核心错误 Job）**
   - 默认 `CWCI_GHA_INCLUDE_SIBLINGS=0`、`CWCI_GHA_MAX_AUX_WORKFLOWS=0`（见 `cwci/gha_packager.py`）；
@@ -26,6 +26,13 @@
 - [ ] **5. 上游扫描入口 (`cwci/miner.py`) 对齐 `ci-bench-test` v2**
   - 不预审整份 YAML 一刀切；允许 `Linux + macOS + Windows` 混合矩阵、允许任意第三方/本地复合 Action、允许 `>12` 矩阵；
   - 先拉 `/actions/runs` 配对，再在 `vet_workflow_offline` 中**逐个 hosted-Ubuntu Job** 检查离线可行性（只要有至少 1 个可离线的 Ubuntu Job 即放行，绝不因某 1 个旁路 Docker/e2e/ebpf Job 拒掉整份 `ci.yml`）；`COVERAGE_POLICY >= 5`。
+- [ ] **6. 真高难题收集与构建必须随时拉满并发、绝不停下或断流（用户硬性红线）**
+  - 双机（本地 `108.205` + 远端 `jiangty9-156-15`）全链路守护进程（`scan` -> `packets` -> `semantic` -> `difficulty` -> `intake` -> `image-build` -> `eval` -> `publish`）必须 **7×24 全速满负荷运转，严禁闲置空等或断流停下**；
+  - 每次巡检必查双机实际在跑的构建容器数与上游待建池 `build_ready` 余量：一旦发现任一机器构建并发不足（如 `< 6`）或 `build_ready` 未构建真难题 `< 10`，必须立即排查 `scan` / `packets` / `semantic` / `difficulty` 是否阻塞（例如清理因 `sources` 未就绪而误标的陈旧 `incomplete_evidence`、修复异常退出的 `packets` 进程、打通跨分片消费 `HARDCI_SHARD_TOTAL=1`、补充高星大型多模块仓源），确保构建并发随时拉满！
+- [ ] **7. 遇到 `nop_offline_env_error`（断网缺包 / 缓存路径偏差）：严防残次题混入，但对真难题优先在原镜像上快速补装重验（用户硬性红线）**
+  - **两手都要硬**：① 准入必须坚持 `no-network` 严格断网自检，报 `nop_offline_env_error` 时**绝不允许带环境毛病的残次题混入正式题库**；② 但对于已经过筛选的真高难题，遇到 `nop_offline_env_error`（如离线缺某个 `pnpm`/`uv`/`pip`/`cargo`/`apt` 包、缓存目录软链偏差、或本地跨 Job 缓存传递未命中，典型如 `verdaccio`），**严禁一刀切直接当废题丢弃，也不要动辄推倒重跑半小时全量构建**——必须基于已建好的现成镜像直接叠加薄层快速重装/补齐缺失依赖（`1–2 分钟` `pnpm fetch` / `pip download` / `apt-get install` + `--network none` 离线冒烟确认），立即重送 `nop=0 / oracle=1` 准入！
+- [ ] **8. 审核题目难度看「真实最小修复跨度」，严禁只看 PR 表面修改文件数**
+  - 剔除静态分析基线（`phpstan-baseline.neon`、`*.snap`、`mockServiceWorker.js`、`.blade.php` 模板等）与测试文件后，必须确认**真正让 CI 变绿的最小业务修改不可退化为 1–2 个文件几行代码**（强制执行 `passes_minimal_fix_breadth_gate` 与 `RUBRIC` Rule #5）。
 
 ---
 
