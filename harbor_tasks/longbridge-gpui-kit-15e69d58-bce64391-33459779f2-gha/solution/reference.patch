@@ -1,0 +1,1901 @@
+diff --git a/crates/component-shell/component-inventory.json b/crates/component-shell/component-inventory.json
+index 4f9a065..94a1567 100644
+--- a/crates/component-shell/component-inventory.json
++++ b/crates/component-shell/component-inventory.json
+@@ -683,6 +683,41 @@
+         ]
+       }
+     },
++    {
++      "source": "ui",
++      "name": "questionnaire",
++      "classification": "component",
++      "registration": {
++        "status": "registered",
++        "descriptor": "Questionnaire",
++        "exports": [
++          "Questionnaire"
++        ],
++        "related": [
++          {
++            "descriptor": "QuestionnaireItem",
++            "exports": [
++              "QuestionnaireItem"
++            ],
++            "role": "typed-item"
++          },
++          {
++            "descriptor": "QuestionnaireChoice",
++            "exports": [
++              "QuestionnaireChoice"
++            ],
++            "role": "typed-item"
++          },
++          {
++            "descriptor": "QuestionnaireInput",
++            "exports": [
++              "QuestionnaireInput"
++            ],
++            "role": "typed-item"
++          }
++        ]
++      }
++    },
+     {
+       "source": "ui",
+       "name": "radio",
+@@ -1956,6 +1991,41 @@
+         ]
+       }
+     },
++    {
++      "source": "story",
++      "name": "questionnaire",
++      "classification": "component",
++      "registration": {
++        "status": "registered",
++        "descriptor": "Questionnaire",
++        "exports": [
++          "Questionnaire"
++        ],
++        "related": [
++          {
++            "descriptor": "QuestionnaireItem",
++            "exports": [
++              "QuestionnaireItem"
++            ],
++            "role": "typed-item"
++          },
++          {
++            "descriptor": "QuestionnaireChoice",
++            "exports": [
++              "QuestionnaireChoice"
++            ],
++            "role": "typed-item"
++          },
++          {
++            "descriptor": "QuestionnaireInput",
++            "exports": [
++              "QuestionnaireInput"
++            ],
++            "role": "typed-item"
++          }
++        ]
++      }
++    },
+     {
+       "source": "story",
+       "name": "radio",
+diff --git a/crates/component-shell/src/shell/mod.rs b/crates/component-shell/src/shell/mod.rs
+index ddb329a..e4944ec 100644
+--- a/crates/component-shell/src/shell/mod.rs
++++ b/crates/component-shell/src/shell/mod.rs
+@@ -32,6 +32,7 @@ pub(super) fn register(registry: &mut ComponentRegistry) -> Result<(), RegistryE
+     basic::register(registry)?;
+     chart::register(registry)?;
+     carousel::register(registry)?;
++    questionnaire::register(registry)?;
+     Ok(())
+ }
+ 
+@@ -59,6 +60,7 @@ mod lifecycle;
+ mod media;
+ mod navigation;
+ mod overlays;
++mod questionnaire;
+ mod retained_forms;
+ mod scroll;
+ mod separator;
+diff --git a/crates/component-shell/src/shell/questionnaire/mod.rs b/crates/component-shell/src/shell/questionnaire/mod.rs
+new file mode 100644
+index 0000000..9529a9d
+--- /dev/null
++++ b/crates/component-shell/src/shell/questionnaire/mod.rs
+@@ -0,0 +1,530 @@
++//! Questionnaire: typed question and choice data plus the retained flow.
++//!
++//! The schema a `QuestionnaireState` is built from is a tree of plain Rust
++//! values, and a state factory cannot take elements, so the questions arrive as
++//! typed children the way `Tree`'s items do. The root builds the state, keeps
++//! it across frames, and renders the default composition: progress, the active
++//! question with its title, description, answers and error, then the
++//! navigation actions.
++
++use std::sync::Arc;
++
++use gpui_component::questionnaire::{
++    Questionnaire, QuestionnaireActions, QuestionnaireChoice, QuestionnaireChoiceDefinition,
++    QuestionnaireChoices, QuestionnaireDescription, QuestionnaireError, QuestionnaireInput,
++    QuestionnaireInputDefinition, QuestionnaireItem, QuestionnaireItemDefinition,
++    QuestionnaireNext, QuestionnairePrevious, QuestionnaireProgress, QuestionnaireShortcutMode,
++    QuestionnaireSkip, QuestionnaireState, QuestionnaireSubmit, QuestionnaireTitle,
++};
++use gpui_shell::{
++    ArgumentDescriptor, ArgumentSchema, ComponentArgument, ComponentDescriptor,
++    ComponentMaterializer, ComponentPayload, ComponentRegistry, ConstructorDescriptor,
++    MaterializeRequest, MethodDescriptor, RegistryError, anyhow,
++    gpui::{
++        self, AppContext as _, IntoElement as _, ParentElement as _, Refineable as _, Styled as _,
++    },
++};
++
++use super::support::{bool_method, require_child, string_method};
++use super::typed_child::{Carrier, take};
++
++#[derive(Clone)]
++struct ChoicePayload {
++    value: String,
++    label: String,
++}
++
++#[derive(Clone)]
++enum ChoiceOp {
++    Description(String),
++    Disabled(bool),
++    DefaultSelected(bool),
++}
++
++#[derive(Clone)]
++struct ItemPayload {
++    name: String,
++    label: String,
++}
++
++#[derive(Clone)]
++enum ItemOp {
++    Description(String),
++    Required(bool),
++    Multiple(bool),
++    Disabled(bool),
++}
++
++#[derive(Clone)]
++struct InputPayload {
++    state: ComponentArgument,
++    label: String,
++}
++
++#[derive(Clone)]
++struct RootPayload(String);
++
++#[derive(Clone, Copy)]
++enum RootOp {
++    Shortcuts(QuestionnaireShortcutMode),
++}
++
++/// What the retained state was built from. A question or choice that changed
++/// means a different questionnaire, and `QuestionnaireState` fixes its schema
++/// at construction, so the state is rebuilt rather than patched.
++#[derive(Clone, PartialEq, Eq)]
++struct Fingerprint {
++    shortcuts: Option<&'static str>,
++    items: Vec<ItemFingerprint>,
++}
++
++#[derive(Clone, PartialEq, Eq)]
++struct ItemFingerprint {
++    name: String,
++    label: String,
++    description: Option<String>,
++    required: bool,
++    multiple: bool,
++    disabled: bool,
++    input: Option<(u64, String)>,
++    choices: Vec<ChoiceFingerprint>,
++}
++
++#[derive(Clone, PartialEq, Eq)]
++struct ChoiceFingerprint {
++    value: String,
++    label: String,
++    description: Option<String>,
++    disabled: bool,
++    default_selected: bool,
++}
++
++struct RetainedQuestionnaire {
++    native: gpui::Entity<QuestionnaireState>,
++    fingerprint: Fingerprint,
++    /// A schema the state refused. The flow renders nothing and the script
++    /// hears why, instead of a questionnaire that silently lost a question.
++    error: Option<String>,
++}
++
++struct ChoiceMaterializer;
++
++impl ComponentMaterializer for ChoiceMaterializer {
++    fn materialize(&self, mut request: MaterializeRequest<'_>) -> anyhow::Result<gpui::AnyElement> {
++        let payload = request
++            .payload()
++            .downcast_ref::<ChoicePayload>()
++            .ok_or_else(|| anyhow::anyhow!("QuestionnaireChoice received an incompatible payload"))?
++            .clone();
++        let mut choice = QuestionnaireChoiceDefinition::new(payload.value, payload.label);
++        for operation in request
++            .methods()
++            .filter_map(|method| method.payload().downcast_ref::<ChoiceOp>().cloned())
++            .collect::<Vec<_>>()
++        {
++            choice = match operation {
++                ChoiceOp::Description(text) => choice.with_description(text),
++                ChoiceOp::Disabled(value) => choice.with_disabled(value),
++                ChoiceOp::DefaultSelected(value) => choice.with_default_selected(value),
++            };
++        }
++        super::support::reject_style(request.take_style(), "QuestionnaireChoice")?;
++        Ok(Carrier::new(choice).into_any_element())
++    }
++}
++
++struct InputMaterializer;
++
++impl ComponentMaterializer for InputMaterializer {
++    fn materialize(&self, mut request: MaterializeRequest<'_>) -> anyhow::Result<gpui::AnyElement> {
++        let payload = request
++            .payload()
++            .downcast_ref::<InputPayload>()
++            .ok_or_else(|| anyhow::anyhow!("QuestionnaireInput received an incompatible payload"))?
++            .clone();
++        let state = request.with_state::<gpui::Entity<gpui_component::input::InputState>, _>(
++            &payload.state,
++            Clone::clone,
++        )?;
++        let mut input = QuestionnaireInputDefinition::new(state, payload.label);
++        for operation in request
++            .methods()
++            .filter_map(|method| method.payload().downcast_ref::<bool>().copied())
++            .collect::<Vec<_>>()
++        {
++            input = input.with_disabled(operation);
++        }
++        super::support::reject_style(request.take_style(), "QuestionnaireInput")?;
++        Ok(Carrier::new(input).into_any_element())
++    }
++}
++
++struct ItemMaterializer;
++
++impl ComponentMaterializer for ItemMaterializer {
++    fn materialize(&self, mut request: MaterializeRequest<'_>) -> anyhow::Result<gpui::AnyElement> {
++        let payload = request
++            .payload()
++            .downcast_ref::<ItemPayload>()
++            .ok_or_else(|| anyhow::anyhow!("QuestionnaireItem received an incompatible payload"))?
++            .clone();
++        let operations = request
++            .methods()
++            .filter_map(|method| method.payload().downcast_ref::<ItemOp>().cloned())
++            .collect::<Vec<_>>();
++        let mut item = QuestionnaireItemDefinition::new(payload.name, payload.label);
++        for operation in operations {
++            item = match operation {
++                ItemOp::Description(text) => item.with_description(text),
++                ItemOp::Required(value) => item.with_required(value),
++                ItemOp::Multiple(value) => item.with_multiple(value),
++                ItemOp::Disabled(value) => item.with_disabled(value),
++            };
++        }
++        super::support::reject_style(request.take_style(), "QuestionnaireItem")?;
++        for mut child in request.take_typed_children()? {
++            let name = child.component_name();
++            require_child(
++                "QuestionnaireItem",
++                name,
++                &["QuestionnaireChoice", "QuestionnaireInput"],
++            )?;
++            let freeform = name == Some("QuestionnaireInput");
++            let mut element = request.materialize_child(&mut child)?;
++            item = if freeform {
++                item.with_input(take::<QuestionnaireInputDefinition>(
++                    &mut element,
++                    "QuestionnaireInput",
++                )?)
++            } else {
++                item.with_choice(take::<QuestionnaireChoiceDefinition>(
++                    &mut element,
++                    "QuestionnaireChoice",
++                )?)
++            };
++        }
++        Ok(Carrier::new(item).into_any_element())
++    }
++}
++
++struct RootMaterializer;
++
++impl ComponentMaterializer for RootMaterializer {
++    fn materialize(&self, mut request: MaterializeRequest<'_>) -> anyhow::Result<gpui::AnyElement> {
++        let id = request
++            .payload()
++            .downcast_ref::<RootPayload>()
++            .ok_or_else(|| anyhow::anyhow!("Questionnaire received an incompatible payload"))?
++            .0
++            .clone();
++        let shortcuts = request
++            .methods()
++            .filter_map(|method| method.payload().downcast_ref::<RootOp>().copied())
++            .fold(None, |_, operation| match operation {
++                RootOp::Shortcuts(mode) => Some(mode),
++            });
++
++        let mut definitions = Vec::new();
++        for mut child in request.take_typed_children()? {
++            require_child(
++                "Questionnaire",
++                child.component_name(),
++                &["QuestionnaireItem"],
++            )?;
++            let mut element = request.materialize_child(&mut child)?;
++            definitions.push(take::<QuestionnaireItemDefinition>(
++                &mut element,
++                "QuestionnaireItem",
++            )?);
++        }
++
++        let names: Vec<(gpui::SharedString, Vec<gpui::SharedString>)> = definitions
++            .iter()
++            .map(|item| {
++                (
++                    item.name().clone(),
++                    item.choices()
++                        .iter()
++                        .map(|choice| choice.value().clone())
++                        .collect(),
++                )
++            })
++            .collect();
++        let fingerprint = fingerprint(&definitions, shortcuts);
++        let (state, error) = request.with_window_app(|window, cx| {
++            let retained =
++                window.use_keyed_state(format!("shell-questionnaire:{id}"), cx, |_, cx| {
++                    build_retained(definitions.clone(), shortcuts, fingerprint.clone(), cx)
++                });
++            retained.update(cx, |retained, cx| {
++                if retained.fingerprint != fingerprint {
++                    *retained =
++                        build_retained(definitions.clone(), shortcuts, fingerprint.clone(), cx);
++                }
++            });
++            let retained = retained.read(cx);
++            Ok((retained.native.clone(), retained.error.clone()))
++        })?;
++        if let Some(error) = error {
++            anyhow::bail!(error);
++        }
++
++        let mut questionnaire =
++            Questionnaire::new(&state).child(QuestionnaireProgress::new(&state));
++        for (name, values) in names {
++            let mut answers = QuestionnaireChoices::new(&state, name.clone());
++            for value in values {
++                answers = answers.child(QuestionnaireChoice::new(&state, name.clone(), value));
++            }
++            questionnaire = questionnaire.child(
++                QuestionnaireItem::new(&state, name.clone())
++                    .child(QuestionnaireTitle::new(&state, name.clone()))
++                    .child(QuestionnaireDescription::new(&state, name.clone()))
++                    .child(answers.child(QuestionnaireInput::new(&state, name.clone())))
++                    .child(QuestionnaireError::new(&state, name)),
++            );
++        }
++        let mut element = questionnaire.child(
++            QuestionnaireActions::new(&state)
++                .child(QuestionnairePrevious::new(&state))
++                .child(QuestionnaireSkip::new(&state))
++                .child(QuestionnaireNext::new(&state))
++                .child(QuestionnaireSubmit::new(&state)),
++        );
++        element.style().refine(&request.take_style());
++        Ok(element.into_any_element())
++    }
++}
++
++fn build_retained(
++    definitions: Vec<QuestionnaireItemDefinition>,
++    shortcuts: Option<QuestionnaireShortcutMode>,
++    fingerprint: Fingerprint,
++    cx: &mut gpui::App,
++) -> RetainedQuestionnaire {
++    let mut error = None;
++    let native = cx.new(|cx| match QuestionnaireState::new(definitions, cx) {
++        Ok(state) => match shortcuts {
++            Some(mode) => state.with_shortcuts(mode),
++            None => state,
++        },
++        Err(schema_error) => {
++            error = Some(format!("Questionnaire schema is invalid: {schema_error}"));
++            QuestionnaireState::new(Vec::new(), cx).expect("an empty questionnaire is valid")
++        }
++    });
++    RetainedQuestionnaire {
++        native,
++        fingerprint,
++        error,
++    }
++}
++
++fn fingerprint(
++    definitions: &[QuestionnaireItemDefinition],
++    shortcuts: Option<QuestionnaireShortcutMode>,
++) -> Fingerprint {
++    Fingerprint {
++        shortcuts: shortcuts.map(|mode| match mode {
++            QuestionnaireShortcutMode::Letters => "letters",
++            QuestionnaireShortcutMode::Numbers => "numbers",
++        }),
++        items: definitions
++            .iter()
++            .map(|item| ItemFingerprint {
++                name: item.name().to_string(),
++                label: item.accessibility_label().to_string(),
++                description: item.description().map(ToString::to_string),
++                required: item.is_required(),
++                multiple: item.is_multiple(),
++                disabled: item.is_disabled(),
++                input: item.input().map(|input| {
++                    (
++                        input.state().entity_id().as_u64(),
++                        input.accessibility_label().to_string(),
++                    )
++                }),
++                choices: item
++                    .choices()
++                    .iter()
++                    .map(|choice| ChoiceFingerprint {
++                        value: choice.value().to_string(),
++                        label: choice.accessibility_label().to_string(),
++                        description: choice.description().map(ToString::to_string),
++                        disabled: choice.is_disabled(),
++                        default_selected: choice.is_default_selected(),
++                    })
++                    .collect(),
++            })
++            .collect(),
++    }
++}
++
++pub(super) fn register(registry: &mut ComponentRegistry) -> Result<(), RegistryError> {
++    registry.register(
++        ComponentDescriptor::new("QuestionnaireChoice", Arc::new(ChoiceMaterializer))
++            .with_constructors(vec![ConstructorDescriptor::new(
++                "QuestionnaireChoice",
++                vec![
++                    ArgumentDescriptor::new("value", ArgumentSchema::String),
++                    ArgumentDescriptor::new("label", ArgumentSchema::String),
++                ],
++                |arguments| match arguments {
++                    [
++                        ComponentArgument::String(value),
++                        ComponentArgument::String(label),
++                    ] if !value.trim().is_empty() && !label.trim().is_empty() => {
++                        Ok(ComponentPayload::new(ChoicePayload {
++                            value: value.clone(),
++                            label: label.clone(),
++                        }))
++                    }
++                    _ => Err("QuestionnaireChoice expects a non-empty value and label".into()),
++                },
++            )])
++            .with_methods(vec![
++                string_method(
++                    "QuestionnaireChoice",
++                    "description",
++                    "Adds secondary text under the choice label.",
++                    ChoiceOp::Description,
++                ),
++                bool_method(
++                    "QuestionnaireChoice",
++                    "disabled",
++                    "Keeps the choice visible but unselectable.",
++                    ChoiceOp::Disabled,
++                ),
++                bool_method(
++                    "QuestionnaireChoice",
++                    "default_selected",
++                    "Selects the choice in the questionnaire's initial snapshot.",
++                    ChoiceOp::DefaultSelected,
++                ),
++            ])
++            .with_documentation(
++                "Typed answer data for one questionnaire choice; style is rejected.",
++            ),
++    )?;
++    registry.register(
++        ComponentDescriptor::new("QuestionnaireItem", Arc::new(ItemMaterializer))
++            .with_constructors(vec![ConstructorDescriptor::new(
++                "QuestionnaireItem",
++                vec![
++                    ArgumentDescriptor::new("name", ArgumentSchema::String),
++                    ArgumentDescriptor::new("label", ArgumentSchema::String),
++                ],
++                |arguments| match arguments {
++                    [
++                        ComponentArgument::String(name),
++                        ComponentArgument::String(label),
++                    ] if !name.trim().is_empty() && !label.trim().is_empty() => {
++                        Ok(ComponentPayload::new(ItemPayload {
++                            name: name.clone(),
++                            label: label.clone(),
++                        }))
++                    }
++                    _ => Err("QuestionnaireItem expects a non-empty name and label".into()),
++                },
++            )])
++            .with_methods(vec![
++                string_method(
++                    "QuestionnaireItem",
++                    "description",
++                    "Adds supporting text under the question title.",
++                    ItemOp::Description,
++                ),
++                bool_method(
++                    "QuestionnaireItem",
++                    "required",
++                    "Requires an answer and hides Skip for this question.",
++                    ItemOp::Required,
++                ),
++                bool_method(
++                    "QuestionnaireItem",
++                    "multiple",
++                    "Accepts more than one choice for this question.",
++                    ItemOp::Multiple,
++                ),
++                bool_method(
++                    "QuestionnaireItem",
++                    "disabled",
++                    "Removes the question from progress, navigation and submission.",
++                    ItemOp::Disabled,
++                ),
++            ])
++            .with_documentation(
++                "Typed data for one question, holding QuestionnaireChoice and QuestionnaireInput children; style is rejected.",
++            ),
++    )?;
++    registry.register(
++        ComponentDescriptor::new("QuestionnaireInput", Arc::new(InputMaterializer))
++            .with_constructors(vec![ConstructorDescriptor::new(
++                "QuestionnaireInput",
++                vec![
++                    ArgumentDescriptor::new("state", ArgumentSchema::Entity("InputState")),
++                    ArgumentDescriptor::new("label", ArgumentSchema::String),
++                ],
++                |arguments| match arguments {
++                    [
++                        state @ ComponentArgument::Entity { .. },
++                        ComponentArgument::String(label),
++                    ] if !label.trim().is_empty() => Ok(ComponentPayload::new(InputPayload {
++                        state: state.clone(),
++                        label: label.clone(),
++                    })),
++                    _ => Err(
++                        "QuestionnaireInput expects an InputState entity and a non-empty label"
++                            .into(),
++                    ),
++                },
++            )])
++            .with_methods(vec![bool_method(
++                "QuestionnaireInput",
++                "disabled",
++                "Keeps the freeform answer visible but not editable.",
++                |value| value,
++            )])
++            .with_documentation(
++                "Typed freeform-answer data for a question, backed by a retained InputState; style is rejected.",
++            ),
++    )?;
++    registry.register(
++        ComponentDescriptor::new("Questionnaire", Arc::new(RootMaterializer))
++            .with_constructors(vec![ConstructorDescriptor::new(
++                "Questionnaire",
++                vec![ArgumentDescriptor::new("id", ArgumentSchema::String)],
++                |arguments| match arguments {
++                    [ComponentArgument::String(id)] if !id.trim().is_empty() => {
++                        Ok(ComponentPayload::new(RootPayload(id.clone())))
++                    }
++                    _ => Err("Questionnaire expects a non-empty id".into()),
++                },
++            )])
++            .with_methods(vec![
++                MethodDescriptor::new(
++                    "shortcuts",
++                    vec![ArgumentDescriptor::new(
++                        "mode",
++                        ArgumentSchema::Enum(&["letters", "numbers"]),
++                    )],
++                    |arguments| match arguments {
++                        [ComponentArgument::Enum(mode)] if mode == "letters" => Ok(
++                            ComponentPayload::new(RootOp::Shortcuts(QuestionnaireShortcutMode::Letters)),
++                        ),
++                        [ComponentArgument::Enum(mode)] if mode == "numbers" => Ok(
++                            ComponentPayload::new(RootOp::Shortcuts(QuestionnaireShortcutMode::Numbers)),
++                        ),
++                        _ => Err("Questionnaire.shortcuts expects letters or numbers".into()),
++                    },
++                )
++                .with_documentation(
++                    "Hands each enabled choice of the active question a letter or number shortcut.",
++                ),
++            ])
++            .with_documentation(
++                "Native retained questionnaire keyed by a stable id: it owns answers, validation, navigation, focus and shortcuts, and renders progress, the active question and the navigation actions. Changing the questions rebuilds the flow.",
++            ),
++    )?;
++    Ok(())
++}
+diff --git a/crates/component-shell/tests/questionnaire_host.rs b/crates/component-shell/tests/questionnaire_host.rs
+new file mode 100644
+index 0000000..85b2cba
+--- /dev/null
++++ b/crates/component-shell/tests/questionnaire_host.rs
+@@ -0,0 +1,107 @@
++use std::{
++    fs,
++    ops::Deref as _,
++    path::PathBuf,
++    sync::atomic::{AtomicU64, Ordering},
++};
++
++use gpui::{TestAppContext, VisualTestContext};
++
++static NEXT_APP: AtomicU64 = AtomicU64::new(0);
++
++struct TempApp(PathBuf);
++
++impl TempApp {
++    fn new(source: &str) -> Self {
++        let path = std::env::temp_dir().join(format!(
++            "gpui-component-shell-questionnaire-host-{}-{}",
++            std::process::id(),
++            NEXT_APP.fetch_add(1, Ordering::Relaxed)
++        ));
++        fs::create_dir(&path).expect("create temporary application directory");
++        fs::write(path.join("main.js"), source).expect("write application entry");
++        Self(path)
++    }
++}
++
++impl Drop for TempApp {
++    fn drop(&mut self) {
++        fs::remove_dir_all(&self.0).expect("remove temporary application directory");
++    }
++}
++
++/// The script declares the questions; the answers, validation and navigation
++/// are the native flow's. This drives it the way a person would — click a
++/// choice, then Next — and reads the questionnaire's own progress back.
++#[gpui::test]
++fn questionnaire_answers_and_advances_from_script_declared_questions(cx: &mut TestAppContext) {
++    cx.update(gpui_component_shell::init);
++    let runtime = gpui_component_shell::new_isolated_runtime().expect("runtime");
++    let app = TempApp::new(
++        r##"
++import { div, View } from "gpui-kit";
++import { Questionnaire, QuestionnaireItem, QuestionnaireChoice } from "gpui-component";
++export default class QuestionnaireHost extends View {
++  render() {
++    return div().w(500).h(400)
++      .child(new Questionnaire("host-questionnaire").shortcuts("letters")
++        .child(new QuestionnaireItem("direction", "Which direction?").required(true)
++          .child(new QuestionnaireChoice("delegation", "Delegation"))
++          .child(new QuestionnaireChoice("prompts", "Question prompts")))
++        .child(new QuestionnaireItem("tools", "Which tools?").multiple(true)
++          .child(new QuestionnaireChoice("editor", "Editor"))
++          .child(new QuestionnaireChoice("terminal", "Terminal"))
++          .child(new QuestionnaireChoice("browser", "Browser"))));
++  }
++}
++"##,
++    );
++    let loaded = runtime.load_application(&app.0, "main.js").expect("load");
++    let mounted = std::rc::Rc::new(std::cell::RefCell::new(None));
++    let capture = mounted.clone();
++    let window = cx.add_window(move |window, cx| {
++        let view = runtime
++            .mount_application(&loaded, window, cx)
++            .expect("mount");
++        *capture.borrow_mut() = Some(view.clone());
++        gpui_component::Root::new(view, window, cx)
++    });
++    let mut context = VisualTestContext::from_window(*window.deref(), cx);
++    let view = mounted.borrow().clone().unwrap();
++    let draw = |context: &mut VisualTestContext| {
++        context.run_until_parked();
++        context.update(|window, cx| window.draw(cx).clear(cx));
++        context.update(|_, cx| {
++            assert_eq!(view.read(cx).build_error(), None);
++            view.read(cx).snapshot().unwrap().debug_tree()
++        })
++    };
++
++    // Letter shortcuts are the native flow's, so a badge per enabled choice is
++    // proof that the script's questions and `shortcuts` reached it. The first
++    // question has two choices and the second three, which is what tells the
++    // two apart on screen.
++    draw(&mut context);
++    let shortcut = |context: &mut VisualTestContext, key: &str| {
++        context.debug_bounds(Box::leak(format!("kbd:{key}").into_boxed_str()))
++    };
++    assert!(shortcut(&mut context, "a").is_some());
++    assert!(shortcut(&mut context, "b").is_some());
++    assert!(
++        shortcut(&mut context, "c").is_none(),
++        "the second question must not be in the tree yet"
++    );
++
++    // Clicking the first choice answers it and takes focus, then Enter confirms
++    // it — the whole navigation contract running inside a script-declared
++    // questionnaire.
++    let first_choice = shortcut(&mut context, "a").expect("first choice shortcut");
++    context.simulate_click(first_choice.center(), gpui::Modifiers::default());
++    draw(&mut context);
++    context.simulate_keystrokes("enter");
++    draw(&mut context);
++    assert!(
++        shortcut(&mut context, "c").is_some(),
++        "Enter on a filled answer must advance to the three-choice question"
++    );
++}
+diff --git a/crates/component/src/questionnaire/components.rs b/crates/component/src/questionnaire/components.rs
+index 2cc436e..c548932 100644
+--- a/crates/component/src/questionnaire/components.rs
++++ b/crates/component/src/questionnaire/components.rs
+@@ -24,9 +24,45 @@ use gpui_base::questionnaire::{
+ type ChoiceRenderer =
+     Rc<dyn Fn(&QuestionnaireChoiceState, &mut Window, &mut App) -> AnyElement + 'static>;
+ 
+-/// The questionnaire skin's fixed geometry, following the ReUI `base-nova`
+-/// questionnaire. Sizing is a theme concern here: the numbers come from the
+-/// semantic spacing and radius tokens rather than a per-part size scale.
++/// Where a questionnaire's scale lives between the root and its parts.
++///
++/// GPUI has no style cascade, and `with_rem_size` resolves during layout, which
++/// a `RenderOnce` part cannot reach. So the root records the scale it was given
++/// under its state's id, and every part of that questionnaire reads it back. A
++/// part still accepts its own `with_size`, which wins.
++///
++/// A root renders before its children, so the entry is in place by the time a
++/// part looks for it; a part rendered outside a root falls back to `Medium`.
++#[derive(Default)]
++struct QuestionnaireSizes(std::collections::HashMap<gpui::EntityId, Size>);
++
++impl gpui::Global for QuestionnaireSizes {}
++
++/// Bounded so an application that builds and drops many questionnaires cannot
++/// grow the table without end. Every root rewrites its entry on the next frame,
++/// so clearing it costs at most one frame at the default scale.
++const MAX_TRACKED_QUESTIONNAIRES: usize = 128;
++
++fn publish_size(state: &Entity<QuestionnaireState>, size: Size, cx: &mut App) {
++    let id = state.entity_id();
++    let sizes = cx.default_global::<QuestionnaireSizes>();
++    if sizes.0.len() >= MAX_TRACKED_QUESTIONNAIRES && !sizes.0.contains_key(&id) {
++        sizes.0.clear();
++    }
++    sizes.0.insert(id, size);
++}
++
++fn resolve_size(own: Option<Size>, state: &Entity<QuestionnaireState>, cx: &App) -> Size {
++    own.unwrap_or_else(|| {
++        cx.try_global::<QuestionnaireSizes>()
++            .and_then(|sizes| sizes.0.get(&state.entity_id()).copied())
++            .unwrap_or(Size::Medium)
++    })
++}
++
++/// The questionnaire skin's geometry, following the ReUI `base-nova`
++/// questionnaire at `Medium`. Every number comes from the semantic spacing and
++/// radius tokens; the size picks which of them apply.
+ #[derive(Clone, Copy)]
+ struct QuestionnaireMetrics {
+     root_gap: gpui::Pixels,
+@@ -47,52 +83,147 @@ struct QuestionnaireMetrics {
+ }
+ 
+ impl QuestionnaireMetrics {
+-    fn new(cx: &App) -> Self {
++    fn new(size: Size, cx: &App) -> Self {
+         let tokens = cx.theme().semantic_tokens();
+         let spacing = tokens.spacing;
+         let radius = tokens.radius;
+-        Self {
+-            root_gap: spacing.lg,
+-            item_gap: spacing.lg,
+-            choices_gap: spacing.sm,
+-            choice_gap: spacing.sm + spacing.xxs,
+-            content_gap: spacing.xxs,
+-            choice_padding_x: spacing.md,
+-            choice_padding_y: spacing.sm + spacing.xxs,
+-            choice_min_height: spacing.xxl + spacing.md,
+-            choice_radius: radius.lg,
+-            indicator_size: spacing.lg,
+-            indicator_mark_size: spacing.sm,
+-            indicator_check_size: spacing.md + spacing.xxs,
+-            shortcut_size: spacing.lg + spacing.xs,
+-            shortcut_text_size: spacing.sm + spacing.xxs,
+-            shortcut_radius: radius.md,
++        match size {
++            Size::XSmall => Self {
++                root_gap: spacing.sm,
++                item_gap: spacing.sm,
++                choices_gap: spacing.xs,
++                choice_gap: spacing.xs + spacing.xxs,
++                content_gap: spacing.xxs,
++                choice_padding_x: spacing.sm,
++                choice_padding_y: spacing.xs,
++                choice_min_height: spacing.xl + spacing.xs,
++                choice_radius: radius.md,
++                indicator_size: spacing.md,
++                indicator_mark_size: spacing.xs + spacing.xxs * 0.5,
++                indicator_check_size: spacing.sm + spacing.xxs,
++                shortcut_size: spacing.lg,
++                shortcut_text_size: spacing.sm,
++                shortcut_radius: radius.sm,
++            },
++            Size::Small => Self {
++                root_gap: spacing.md,
++                item_gap: spacing.md,
++                choices_gap: spacing.xs + spacing.xxs,
++                choice_gap: spacing.sm,
++                content_gap: spacing.xxs,
++                choice_padding_x: spacing.sm + spacing.xxs,
++                choice_padding_y: spacing.sm,
++                choice_min_height: spacing.xxl + spacing.xs,
++                choice_radius: radius.lg,
++                indicator_size: spacing.md + spacing.xxs,
++                indicator_mark_size: spacing.xs + spacing.xxs,
++                indicator_check_size: spacing.md,
++                shortcut_size: spacing.lg + spacing.xxs,
++                shortcut_text_size: spacing.sm + spacing.xxs * 0.5,
++                shortcut_radius: radius.md,
++            },
++            Size::Large => Self {
++                root_gap: spacing.xl,
++                item_gap: spacing.xl,
++                choices_gap: spacing.sm + spacing.xxs,
++                choice_gap: spacing.md,
++                content_gap: spacing.xs,
++                choice_padding_x: spacing.lg,
++                choice_padding_y: spacing.md,
++                choice_min_height: spacing.xxl + spacing.lg,
++                choice_radius: radius.xl,
++                indicator_size: spacing.lg + spacing.xxs,
++                indicator_mark_size: spacing.sm + spacing.xxs,
++                indicator_check_size: spacing.lg,
++                shortcut_size: spacing.xl,
++                shortcut_text_size: spacing.md,
++                shortcut_radius: radius.lg,
++            },
++            Size::Size(value) => Self {
++                root_gap: value,
++                item_gap: value,
++                choices_gap: value * 0.5,
++                choice_gap: value * 0.625,
++                content_gap: value * 0.125,
++                choice_padding_x: value * 0.75,
++                choice_padding_y: value * 0.625,
++                choice_min_height: value * 2.75,
++                choice_radius: radius.lg,
++                indicator_size: value,
++                indicator_mark_size: value * 0.5,
++                indicator_check_size: value * 0.875,
++                shortcut_size: value * 1.25,
++                shortcut_text_size: value * 0.625,
++                shortcut_radius: radius.md,
++            },
++            Size::Medium => Self {
++                root_gap: spacing.lg,
++                item_gap: spacing.lg,
++                choices_gap: spacing.sm,
++                choice_gap: spacing.sm + spacing.xxs,
++                content_gap: spacing.xxs,
++                choice_padding_x: spacing.md,
++                choice_padding_y: spacing.sm + spacing.xxs,
++                choice_min_height: spacing.xxl + spacing.md,
++                choice_radius: radius.lg,
++                indicator_size: spacing.lg,
++                indicator_mark_size: spacing.sm,
++                indicator_check_size: spacing.md + spacing.xxs,
++                shortcut_size: spacing.lg + spacing.xs,
++                shortcut_text_size: spacing.sm + spacing.xxs,
++                shortcut_radius: radius.md,
++            },
+         }
+     }
+ }
+ 
+-/// Answer text matches the Checkbox and Radio family's medium label.
+-fn text_style<T: Styled>(element: T, cx: &App) -> T {
+-    apply_text_token(element, cx.theme().semantic_tokens().typography.md)
++/// Answer text matches the Checkbox and Radio family's label at each size.
++fn text_style<T: Styled>(element: T, size: Size, cx: &App) -> T {
++    let typography = cx.theme().semantic_tokens().typography;
++    match size {
++        Size::XSmall => apply_text_token(element, typography.xs),
++        Size::Small => apply_text_token(element, typography.sm),
++        Size::Large => apply_text_token(element, typography.lg),
++        Size::Size(value) => element.text_size(value),
++        Size::Medium => apply_text_token(element, typography.md),
++    }
+ }
+ 
+ /// Secondary text sits one step below the answer text.
+-fn secondary_text_style<T: Styled>(element: T, cx: &App) -> T {
+-    apply_text_token(element, cx.theme().semantic_tokens().typography.sm)
++fn secondary_text_style<T: Styled>(element: T, size: Size, cx: &App) -> T {
++    let typography = cx.theme().semantic_tokens().typography;
++    match size {
++        Size::XSmall | Size::Small => apply_text_token(element, typography.xs),
++        Size::Large => apply_text_token(element, typography.md),
++        Size::Size(value) => element.text_size(value * 0.875),
++        Size::Medium => apply_text_token(element, typography.sm),
++    }
+ }
+ 
+-fn progress_text_style<T: Styled>(element: T, cx: &App) -> T {
+-    apply_text_token(element, cx.theme().semantic_tokens().typography.xs)
+-        .font_weight(gpui::FontWeight::MEDIUM)
++fn progress_text_style<T: Styled>(element: T, size: Size, cx: &App) -> T {
++    let typography = cx.theme().semantic_tokens().typography;
++    match size {
++        Size::Large => apply_text_token(element, typography.sm),
++        Size::Size(value) => element.text_size(value * 0.75),
++        _ => apply_text_token(element, typography.xs),
++    }
++    .font_weight(gpui::FontWeight::MEDIUM)
+ }
+ 
+-fn description_text_style<T: Styled>(element: T, cx: &App) -> T {
+-    secondary_text_style(element, cx)
++fn description_text_style<T: Styled>(element: T, size: Size, cx: &App) -> T {
++    secondary_text_style(element, size, cx)
+ }
+ 
+-fn title_text_style<T: Styled>(element: T, cx: &App) -> T {
+-    apply_text_token(element, cx.theme().semantic_tokens().typography.lg)
+-        .font_weight(gpui::FontWeight::MEDIUM)
++fn title_text_style<T: Styled>(element: T, size: Size, cx: &App) -> T {
++    let typography = cx.theme().semantic_tokens().typography;
++    match size {
++        Size::XSmall => apply_text_token(element, typography.sm),
++        Size::Small => apply_text_token(element, typography.md),
++        Size::Large => apply_text_token(element, typography.xl),
++        Size::Size(value) => element.text_size(value * 1.125),
++        Size::Medium => apply_text_token(element, typography.lg),
++    }
++    .font_weight(gpui::FontWeight::MEDIUM)
+ }
+ 
+ fn apply_text_token<T: Styled>(element: T, token: gpui_base::TextStyleToken) -> T {
+@@ -150,6 +281,7 @@ fn element_id(state: &Entity<QuestionnaireState>, suffix: impl std::fmt::Display
+ pub struct Questionnaire {
+     state: Entity<QuestionnaireState>,
+     style: StyleRefinement,
++    size: Option<Size>,
+     children: Vec<AnyElement>,
+ }
+ 
+@@ -158,11 +290,19 @@ impl Questionnaire {
+         Self {
+             state: state.clone(),
+             style: StyleRefinement::default(),
++            size: None,
+             children: Vec::new(),
+         }
+     }
+ }
+ 
++impl Sizable for Questionnaire {
++    fn with_size(mut self, size: impl Into<Size>) -> Self {
++        self.size = Some(size.into());
++        self
++    }
++}
++
+ impl Styled for Questionnaire {
+     fn style(&mut self) -> &mut StyleRefinement {
+         &mut self.style
+@@ -177,7 +317,11 @@ impl ParentElement for Questionnaire {
+ 
+ impl RenderOnce for Questionnaire {
+     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+-        let metrics = QuestionnaireMetrics::new(cx);
++        // The root is the one place a caller names the scale, so it records it
++        // for the parts before any of them render.
++        let size = self.size.unwrap_or(Size::Medium);
++        publish_size(&self.state, size, cx);
++        let metrics = QuestionnaireMetrics::new(size, cx);
+         let focus_handle = self.state.read(cx).focus_handle().clone();
+         let state = self.state.clone();
+         let debug_selector = format!("questionnaire-{}-root", self.state.entity_id());
+@@ -206,6 +350,7 @@ impl RenderOnce for Questionnaire {
+ pub struct QuestionnaireProgress {
+     state: Entity<QuestionnaireState>,
+     style: StyleRefinement,
++    size: Option<Size>,
+     children: Vec<AnyElement>,
+ }
+ 
+@@ -214,11 +359,19 @@ impl QuestionnaireProgress {
+         Self {
+             state: state.clone(),
+             style: StyleRefinement::default(),
++            size: None,
+             children: Vec::new(),
+         }
+     }
+ }
+ 
++impl Sizable for QuestionnaireProgress {
++    fn with_size(mut self, size: impl Into<Size>) -> Self {
++        self.size = Some(size.into());
++        self
++    }
++}
++
+ impl Styled for QuestionnaireProgress {
+     fn style(&mut self) -> &mut StyleRefinement {
+         &mut self.style
+@@ -241,6 +394,7 @@ impl RenderOnce for QuestionnaireProgress {
+         let colors = cx.theme().semantic_tokens().colors;
+         let has_children = !self.children.is_empty();
+ 
++        let size = resolve_size(self.size, &self.state, cx);
+         progress_text_style(
+             div()
+                 .id(element_id(&self.state, "progress"))
+@@ -250,6 +404,7 @@ impl RenderOnce for QuestionnaireProgress {
+                 .aria_max_numeric_value(total as f64)
+                 .aria_numeric_value(current as f64)
+                 .text_color(colors.muted_foreground),
++            size,
+             cx,
+         )
+         .refine_style(&self.style)
+@@ -265,6 +420,7 @@ macro_rules! questionnaire_item_part {
+             state: Entity<QuestionnaireState>,
+             item: SharedString,
+             style: StyleRefinement,
++            size: Option<Size>,
+             children: Vec<AnyElement>,
+         }
+ 
+@@ -274,11 +430,19 @@ macro_rules! questionnaire_item_part {
+                     state: state.clone(),
+                     item: item.into(),
+                     style: StyleRefinement::default(),
++                    size: None,
+                     children: Vec::new(),
+                 }
+             }
+         }
+ 
++        impl Sizable for $name {
++            fn with_size(mut self, size: impl Into<Size>) -> Self {
++                self.size = Some(size.into());
++                self
++            }
++        }
++
+         impl Styled for $name {
+             fn style(&mut self) -> &mut StyleRefinement {
+                 &mut self.style
+@@ -307,9 +471,10 @@ macro_rules! questionnaire_item_part {
+                 // description of its own closes the gap the description would
+                 // have filled, so answers never crowd the question.
+                 let closes_item_gap = $closes_item_gap && item_description(definition).is_none();
+-                $style(div().w_full().text_color(colors.$color), cx)
++                let size = resolve_size(self.size, &self.state, cx);
++                $style(div().w_full().text_color(colors.$color), size, cx)
+                     .when(closes_item_gap, |this| {
+-                        this.mb(QuestionnaireMetrics::new(cx).item_gap)
++                        this.mb(QuestionnaireMetrics::new(size, cx).item_gap)
+                     })
+                     .refine_style(&self.style)
+                     .when(!has_children, |this| {
+@@ -344,6 +509,7 @@ pub struct QuestionnaireItem {
+     state: Entity<QuestionnaireState>,
+     item: SharedString,
+     style: StyleRefinement,
++    size: Option<Size>,
+     children: Vec<AnyElement>,
+ }
+ 
+@@ -353,11 +519,19 @@ impl QuestionnaireItem {
+             state: state.clone(),
+             item: item.into(),
+             style: StyleRefinement::default(),
++            size: None,
+             children: Vec::new(),
+         }
+     }
+ }
+ 
++impl Sizable for QuestionnaireItem {
++    fn with_size(mut self, size: impl Into<Size>) -> Self {
++        self.size = Some(size.into());
++        self
++    }
++}
++
+ impl Styled for QuestionnaireItem {
+     fn style(&mut self) -> &mut StyleRefinement {
+         &mut self.style
+@@ -387,7 +561,7 @@ impl RenderOnce for QuestionnaireItem {
+         let focus_handle = state.item_focus_handle(&self.item).cloned();
+         let label = definition.accessibility_label().clone();
+         let description = definition.description().cloned();
+-        let metrics = QuestionnaireMetrics::new(cx);
++        let metrics = QuestionnaireMetrics::new(resolve_size(self.size, &self.state, cx), cx);
+ 
+         div()
+             .id(element_id(&self.state, format!("item-{}", self.item)))
+@@ -415,6 +589,7 @@ pub struct QuestionnaireChoices {
+     state: Entity<QuestionnaireState>,
+     item: SharedString,
+     style: StyleRefinement,
++    size: Option<Size>,
+     children: Vec<AnyElement>,
+ }
+ 
+@@ -424,11 +599,19 @@ impl QuestionnaireChoices {
+             state: state.clone(),
+             item: item.into(),
+             style: StyleRefinement::default(),
++            size: None,
+             children: Vec::new(),
+         }
+     }
+ }
+ 
++impl Sizable for QuestionnaireChoices {
++    fn with_size(mut self, size: impl Into<Size>) -> Self {
++        self.size = Some(size.into());
++        self
++    }
++}
++
+ impl Styled for QuestionnaireChoices {
+     fn style(&mut self) -> &mut StyleRefinement {
+         &mut self.style
+@@ -452,7 +635,7 @@ impl RenderOnce for QuestionnaireChoices {
+         if !active || item.is_disabled() {
+             return gpui::Empty.into_any_element();
+         }
+-        let metrics = QuestionnaireMetrics::new(cx);
++        let metrics = QuestionnaireMetrics::new(resolve_size(self.size, &self.state, cx), cx);
+ 
+         if item.is_multiple() {
+             div()
+@@ -488,6 +671,7 @@ pub struct QuestionnaireChoice {
+     indicator_style: StyleRefinement,
+     content_style: StyleRefinement,
+     shortcut_style: StyleRefinement,
++    size: Option<Size>,
+     children: Vec<AnyElement>,
+     indicator_renderer: Option<ChoiceRenderer>,
+     shortcut_renderer: Option<ChoiceRenderer>,
+@@ -507,6 +691,7 @@ impl QuestionnaireChoice {
+             indicator_style: StyleRefinement::default(),
+             content_style: StyleRefinement::default(),
+             shortcut_style: StyleRefinement::default(),
++            size: None,
+             children: Vec::new(),
+             indicator_renderer: None,
+             shortcut_renderer: None,
+@@ -545,6 +730,13 @@ impl QuestionnaireChoice {
+     }
+ }
+ 
++impl Sizable for QuestionnaireChoice {
++    fn with_size(mut self, size: impl Into<Size>) -> Self {
++        self.size = Some(size.into());
++        self
++    }
++}
++
+ impl Styled for QuestionnaireChoice {
+     fn style(&mut self) -> &mut StyleRefinement {
+         &mut self.style
+@@ -644,7 +836,8 @@ impl RenderOnce for QuestionnaireChoice {
+         let radius = cx.theme().semantic_tokens().radius;
+         let indicator_background = cx.theme().input_background();
+         let mono_font = cx.theme().semantic_tokens().typography.mono.clone();
+-        let metrics = QuestionnaireMetrics::new(cx);
++        let size = resolve_size(self.size, &self.state, cx);
++        let metrics = QuestionnaireMetrics::new(size, cx);
+         let answer_alignment_offset = metrics.content_gap;
+         let focused = focus_handle
+             .as_ref()
+@@ -708,11 +901,13 @@ impl RenderOnce for QuestionnaireChoice {
+             .when(!has_children, |this| {
+                 this.child(text_style(
+                     div().text_color(colors.foreground).child(label.clone()),
++                    size,
+                     cx,
+                 ))
+                 .when_some(description.clone(), |this, description| {
+                     this.child(secondary_text_style(
+                         div().text_color(colors.muted_foreground).child(description),
++                        size,
+                         cx,
+                     ))
+                 })
+@@ -799,6 +994,7 @@ impl RenderOnce for QuestionnaireChoice {
+ #[derive(IntoElement)]
+ pub struct QuestionnaireChoiceDescription {
+     style: StyleRefinement,
++    size: Option<Size>,
+     children: Vec<AnyElement>,
+ }
+ 
+@@ -806,6 +1002,7 @@ impl QuestionnaireChoiceDescription {
+     pub fn new() -> Self {
+         Self {
+             style: StyleRefinement::default(),
++            size: None,
+             children: Vec::new(),
+         }
+     }
+@@ -817,6 +1014,13 @@ impl Default for QuestionnaireChoiceDescription {
+     }
+ }
+ 
++impl Sizable for QuestionnaireChoiceDescription {
++    fn with_size(mut self, size: impl Into<Size>) -> Self {
++        self.size = Some(size.into());
++        self
++    }
++}
++
+ impl Styled for QuestionnaireChoiceDescription {
+     fn style(&mut self) -> &mut StyleRefinement {
+         &mut self.style
+@@ -832,9 +1036,13 @@ impl ParentElement for QuestionnaireChoiceDescription {
+ impl RenderOnce for QuestionnaireChoiceDescription {
+     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+         let colors = cx.theme().semantic_tokens().colors;
+-        secondary_text_style(div().text_color(colors.muted_foreground), cx)
+-            .refine_style(&self.style)
+-            .children(self.children)
++        secondary_text_style(
++            div().text_color(colors.muted_foreground),
++            self.size.unwrap_or(Size::Medium),
++            cx,
++        )
++        .refine_style(&self.style)
++        .children(self.children)
+     }
+ }
+ 
+@@ -844,6 +1052,7 @@ pub struct QuestionnaireInput {
+     state: Entity<QuestionnaireState>,
+     item: SharedString,
+     style: StyleRefinement,
++    size: Option<Size>,
+ }
+ 
+ impl QuestionnaireInput {
+@@ -852,10 +1061,18 @@ impl QuestionnaireInput {
+             state: state.clone(),
+             item: item.into(),
+             style: StyleRefinement::default(),
++            size: None,
+         }
+     }
+ }
+ 
++impl Sizable for QuestionnaireInput {
++    fn with_size(mut self, size: impl Into<Size>) -> Self {
++        self.size = Some(size.into());
++        self
++    }
++}
++
+ impl Styled for QuestionnaireInput {
+     fn style(&mut self) -> &mut StyleRefinement {
+         &mut self.style
+@@ -880,9 +1097,18 @@ impl RenderOnce for QuestionnaireInput {
+             return gpui::Empty.into_any_element();
+         }
+ 
++        let size = resolve_size(self.size, &self.state, cx);
++        let metrics = QuestionnaireMetrics::new(size, cx);
++
+         Input::new(input_definition.state())
+             .aria_label(input_definition.accessibility_label().clone())
+             .disabled(item_state.is_disabled() || input_definition.is_disabled())
++            .with_size(size)
++            // The freeform answer is one of the answers, so its text starts
++            // where a choice's label does: past the card padding, the
++            // indicator, and the gap between them.
++            .pl(metrics.choice_padding_x + metrics.indicator_size + metrics.choice_gap)
++            .rounded(metrics.choice_radius)
+             .when(item_state.is_invalid(), |this| {
+                 this.border_color(cx.theme().semantic_tokens().colors.destructive)
+             })
+@@ -897,6 +1123,7 @@ pub struct QuestionnaireError {
+     state: Entity<QuestionnaireState>,
+     item: SharedString,
+     style: StyleRefinement,
++    size: Option<Size>,
+     children: Vec<AnyElement>,
+ }
+ 
+@@ -906,11 +1133,19 @@ impl QuestionnaireError {
+             state: state.clone(),
+             item: item.into(),
+             style: StyleRefinement::default(),
++            size: None,
+             children: Vec::new(),
+         }
+     }
+ }
+ 
++impl Sizable for QuestionnaireError {
++    fn with_size(mut self, size: impl Into<Size>) -> Self {
++        self.size = Some(size.into());
++        self
++    }
++}
++
+ impl Styled for QuestionnaireError {
+     fn style(&mut self) -> &mut StyleRefinement {
+         &mut self.style
+@@ -951,11 +1186,13 @@ impl RenderOnce for QuestionnaireError {
+         let has_children = !self.children.is_empty();
+         let colors = cx.theme().semantic_tokens().colors;
+         let spacing = cx.theme().semantic_tokens().spacing;
++        let size = resolve_size(self.size, &self.state, cx);
+ 
+-        text_style(
++        secondary_text_style(
+             questionnaire_error_root(element_id(&self.state, format!("error-{}", self.item)))
+                 .mt(spacing.sm)
+                 .text_color(colors.destructive),
++            size,
+             cx,
+         )
+         .refine_style(&self.style)
+@@ -972,6 +1209,7 @@ impl RenderOnce for QuestionnaireError {
+ pub struct QuestionnaireActions {
+     state: Entity<QuestionnaireState>,
+     style: StyleRefinement,
++    size: Option<Size>,
+     children: Vec<AnyElement>,
+ }
+ 
+@@ -980,11 +1218,19 @@ impl QuestionnaireActions {
+         Self {
+             state: state.clone(),
+             style: StyleRefinement::default(),
++            size: None,
+             children: Vec::new(),
+         }
+     }
+ }
+ 
++impl Sizable for QuestionnaireActions {
++    fn with_size(mut self, size: impl Into<Size>) -> Self {
++        self.size = Some(size.into());
++        self
++    }
++}
++
+ impl Styled for QuestionnaireActions {
+     fn style(&mut self) -> &mut StyleRefinement {
+         &mut self.style
+@@ -999,7 +1245,7 @@ impl ParentElement for QuestionnaireActions {
+ 
+ impl RenderOnce for QuestionnaireActions {
+     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+-        let metrics = QuestionnaireMetrics::new(cx);
++        let metrics = QuestionnaireMetrics::new(resolve_size(self.size, &self.state, cx), cx);
+         let debug_selector = format!("questionnaire-{}-actions", self.state.entity_id());
+         div()
+             .id(element_id(&self.state, "actions"))
+@@ -1029,7 +1275,7 @@ macro_rules! questionnaire_action_part {
+         pub struct $name {
+             state: Entity<QuestionnaireState>,
+             style: StyleRefinement,
+-            size: Size,
++            size: Option<Size>,
+             children: Vec<AnyElement>,
+         }
+ 
+@@ -1038,7 +1284,7 @@ macro_rules! questionnaire_action_part {
+                 Self {
+                     state: state.clone(),
+                     style: StyleRefinement::default(),
+-                    size: Size::Medium,
++                    size: None,
+                     children: Vec::new(),
+                 }
+             }
+@@ -1052,7 +1298,7 @@ macro_rules! questionnaire_action_part {
+ 
+         impl Sizable for $name {
+             fn with_size(mut self, size: impl Into<Size>) -> Self {
+-                self.size = size.into();
++                self.size = Some(size.into());
+                 self
+             }
+         }
+@@ -1093,7 +1339,7 @@ macro_rules! questionnaire_action_part {
+                 );
+                 Button::new(element_id(&self.state, stringify!($action)))
+                     .debug_selector(move || debug_selector)
+-                    .with_size(self.size)
++                    .with_size(resolve_size(self.size, &self.state, cx))
+                     .when($outline, |this| this.outline())
+                     .when($primary, |this| this.primary())
+                     .when(anchors_trailing_actions, |this| this.ml_auto())
+@@ -1404,6 +1650,84 @@ mod tests {
+         assert!(next.right() < actions.right());
+     }
+ 
++    struct ScaleHarness {
++        state: Entity<QuestionnaireState>,
++        root_size: Size,
++        part_size: Option<Size>,
++    }
++
++    impl Render for ScaleHarness {
++        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
++            let part_size = self.part_size;
++            Questionnaire::new(&self.state)
++                .with_size(self.root_size)
++                .size(px(480.))
++                .child(
++                    QuestionnaireItem::new(&self.state, "scale")
++                        .when_some(part_size, |this, size| this.with_size(size))
++                        .child(
++                            QuestionnaireChoices::new(&self.state, "scale")
++                                .when_some(part_size, |this, size| this.with_size(size))
++                                .child(
++                                    div()
++                                        .id("scale-choice")
++                                        .debug_selector(|| "scale-choice".to_string())
++                                        .child(
++                                            QuestionnaireChoice::new(&self.state, "scale", "alpha")
++                                                .when_some(part_size, |this, size| {
++                                                    this.with_size(size)
++                                                }),
++                                        ),
++                                ),
++                        ),
++                )
++        }
++    }
++
++    fn scale_harness(
++        cx: &mut TestAppContext,
++        root_size: Size,
++        part_size: Option<Size>,
++    ) -> gpui::Bounds<gpui::Pixels> {
++        cx.update(crate::init);
++        let (_view, cx) = cx.add_window_view(move |_, cx| {
++            let state = cx.new(|cx| {
++                QuestionnaireState::new(
++                    vec![
++                        QuestionnaireItemDefinition::new("scale", "Scale")
++                            .with_choice(QuestionnaireChoiceDefinition::new("alpha", "Alpha")),
++                    ],
++                    cx,
++                )
++                .unwrap()
++            });
++            ScaleHarness {
++                state,
++                root_size,
++                part_size,
++            }
++        });
++        cx.update(|window, cx| window.draw(cx).clear(cx));
++        cx.debug_bounds("scale-choice").expect("choice rendered")
++    }
++
++    #[gpui::test]
++    fn parts_take_their_scale_from_the_root_and_a_part_may_override_it(cx: &mut TestAppContext) {
++        // A part left alone must land exactly where the same part told to use
++        // the root's size lands: the root publishes the scale for all of them.
++        let inherited = scale_harness(cx, Size::Small, None);
++        let explicit = scale_harness(cx, Size::Small, Some(Size::Small));
++        assert_eq!(inherited.size, explicit.size);
++
++        // A different root scale has to move the part, or nothing was inherited.
++        let large_root = scale_harness(cx, Size::Large, None);
++        assert!(large_root.size.height > inherited.size.height);
++
++        // A part that names its own size keeps it whatever the root says.
++        let overridden = scale_harness(cx, Size::Large, Some(Size::Small));
++        assert_eq!(overridden.size, inherited.size);
++    }
++
+     #[gpui::test]
+     fn shortcut_guards_held_keys_before_activation(cx: &mut TestAppContext) {
+         let (cx, state) = visual_harness(
+diff --git a/crates/story/src/stories/questionnaire_story.rs b/crates/story/src/stories/questionnaire_story.rs
+index 14c91eb..1a90958 100644
+--- a/crates/story/src/stories/questionnaire_story.rs
++++ b/crates/story/src/stories/questionnaire_story.rs
+@@ -236,17 +236,20 @@ impl QuestionnaireStory {
+         size: Size,
+         items: &[(&'static str, &'static [&'static str])],
+     ) -> Questionnaire {
+-        let mut questionnaire = Questionnaire::new(state).child(QuestionnaireProgress::new(state));
++        // The root is the only place the scale is named; every part follows it.
++        let mut questionnaire = Questionnaire::new(state)
++            .with_size(size)
++            .child(QuestionnaireProgress::new(state));
+         for (name, choices) in items {
+             questionnaire =
+                 questionnaire.child(Self::item_view(state, name, choices.iter().copied()));
+         }
+         questionnaire.child(
+             QuestionnaireActions::new(state)
+-                .child(QuestionnairePrevious::new(state).with_size(size))
+-                .child(QuestionnaireSkip::new(state).with_size(size))
+-                .child(QuestionnaireNext::new(state).with_size(size))
+-                .child(QuestionnaireSubmit::new(state).with_size(size)),
++                .child(QuestionnairePrevious::new(state))
++                .child(QuestionnaireSkip::new(state))
++                .child(QuestionnaireNext::new(state))
++                .child(QuestionnaireSubmit::new(state)),
+         )
+     }
+ 
+@@ -584,6 +587,7 @@ impl Render for QuestionnaireStory {
+             .item_state("environment")
+             .is_some_and(|item| !item.is_disabled());
+         let custom_control = Questionnaire::new(&control_state)
++            .with_size(self.size)
+             .child(QuestionnaireProgress::new(&control_state))
+             .child(Self::item_view(
+                 &control_state,
+@@ -606,7 +610,6 @@ impl Render for QuestionnaireStory {
+                         actions.child(
+                             Button::new("questionnaire-custom-previous")
+                                 .outline()
+-                                .with_size(self.size)
+                                 .label("Back")
+                                 .on_click({
+                                     let state = control_state.clone();
+@@ -622,7 +625,6 @@ impl Render for QuestionnaireStory {
+                         actions.child(
+                             Button::new("questionnaire-custom-skip")
+                                 .outline()
+-                                .with_size(self.size)
+                                 .ml_auto()
+                                 .label("Not now")
+                                 .on_click({
+@@ -639,7 +641,6 @@ impl Render for QuestionnaireStory {
+                         actions.child(
+                             Button::new("questionnaire-custom-next")
+                                 .primary()
+-                                .with_size(self.size)
+                                 .when(!control_skip_visible, |button| button.ml_auto())
+                                 .label("Continue")
+                                 .on_click({
+@@ -656,7 +657,6 @@ impl Render for QuestionnaireStory {
+                         actions.child(
+                             Button::new("questionnaire-custom-submit")
+                                 .primary()
+-                                .with_size(self.size)
+                                 .when(!control_skip_visible, |button| button.ml_auto())
+                                 .label("Finish")
+                                 .on_click({
+@@ -686,6 +686,7 @@ impl Render for QuestionnaireStory {
+ 
+         let custom_choice_state = self.custom_choice_state.clone();
+         let custom_choice = Questionnaire::new(&custom_choice_state)
++            .with_size(self.size)
+             .child(
+                 QuestionnaireItem::new(&custom_choice_state, "custom")
+                     .child(QuestionnaireTitle::new(&custom_choice_state, "custom"))
+@@ -739,7 +740,7 @@ impl Render for QuestionnaireStory {
+             )
+             .child(
+                 QuestionnaireActions::new(&custom_choice_state)
+-                    .child(QuestionnaireSubmit::new(&custom_choice_state).with_size(self.size)),
++                    .child(QuestionnaireSubmit::new(&custom_choice_state)),
+             );
+ 
+         let dialog_content_state = self.dialog_state.clone();
+@@ -762,6 +763,7 @@ impl Render for QuestionnaireStory {
+                     )
+                     .child(
+                         Questionnaire::new(&dialog_content_state)
++                            .with_size(Size::Small)
+                             .child(
+                                 QuestionnaireProgress::new(&dialog_content_state),
+                             )
+@@ -781,7 +783,6 @@ impl Render for QuestionnaireStory {
+                                         DialogClose::new().child(
+                                             Button::new("questionnaire-dialog-cancel")
+                                                 .outline()
+-                                                .with_size(Size::Small)
+                                                 .label("Cancel"),
+                                         ),
+                                     )
+@@ -789,15 +790,12 @@ impl Render for QuestionnaireStory {
+                                         QuestionnaireActions::new(&dialog_content_state)
+                                             .child(
+                                                 QuestionnairePrevious::new(&dialog_content_state)
+-                                                    .with_size(Size::Small),
+                                             )
+                                             .child(
+                                                 QuestionnaireNext::new(&dialog_content_state)
+-                                                    .with_size(Size::Small),
+                                             )
+                                             .child(
+                                                 QuestionnaireSubmit::new(&dialog_content_state)
+-                                                    .with_size(Size::Small),
+                                             ),
+                                     ),
+                             )
+diff --git a/examples/js_story/catalog.js b/examples/js_story/catalog.js
+index f6e0fa1..8ae605d 100644
+--- a/examples/js_story/catalog.js
++++ b/examples/js_story/catalog.js
+@@ -77,6 +77,7 @@ const RUST_STORY_ORDER = [
+   "PaginationStory",
+   "PopoverStory",
+   "ProgressStory",
++  "QuestionnaireStory",
+   "RadioStory",
+   "RatingStory",
+   "ResizableStory",
+diff --git a/examples/js_story/stories/coverage.js b/examples/js_story/stories/coverage.js
+index be6227b..35122e3 100644
+--- a/examples/js_story/stories/coverage.js
++++ b/examples/js_story/stories/coverage.js
+@@ -49,6 +49,7 @@ export const coveredBy = [
+   { route: "pagination", registrations: ["Pagination"] },
+   { route: "popover", registrations: ["Popover"] },
+   { route: "progress", registrations: ["Progress"] },
++  { route: "questionnaire", registrations: ["Questionnaire"] },
+   { route: "radio", registrations: ["Radio"] },
+   { route: "rating", registrations: ["Rating"] },
+   { route: "resizable", registrations: ["Resizable"] },
+diff --git a/examples/js_story/stories/inputs.js b/examples/js_story/stories/inputs.js
+index 9c80e58..052efac 100644
+--- a/examples/js_story/stories/inputs.js
++++ b/examples/js_story/stories/inputs.js
+@@ -1,6 +1,16 @@
+ import { pendingStory } from "./story.js";
+ 
+ export const stories = [
++  pendingStory({
++    id: "questionnaire",
++    title: "Questionnaire",
++    group: "Inputs",
++    rustStory: "QuestionnaireStory",
++    description: "Multi-step questions with answers, validation, and navigation.",
++    states: ["single", "multiple", "freeform", "skip", "validation"],
++    availability: "pending",
++    api: "Questionnaire",
++  }),
+   pendingStory({
+     id: "input-group",
+     title: "Input Group",
+diff --git a/examples/js_story/stories/registered.js b/examples/js_story/stories/registered.js
+index aad2c64..34146d7 100644
+--- a/examples/js_story/stories/registered.js
++++ b/examples/js_story/stories/registered.js
+@@ -93,6 +93,10 @@ import {
+   PieChart,
+   Popover,
+   Progress,
++  Questionnaire,
++  QuestionnaireChoice,
++  QuestionnaireInput,
++  QuestionnaireItem,
+   RadarChart,
+   Radio,
+   RadioGroup,
+@@ -236,6 +240,7 @@ const tokenDraft = {
+ 
+ export function initializeRegisteredExamples() {
+   retained("token-input", () => { const input = InputState(); input.set_value(tokenDraft); return input; });
++  retained("questionnaire-direction", () => InputState("Type another direction…"));
+   retained("token-textarea", () => { const input = TextareaState(); input.set_value(tokenDraft); return input; });
+   for (const [id, placeholder, value] of inputGroupFields) {
+     retained(`input-group-extra:${id}`, () => InputState(placeholder, value));
+@@ -1715,6 +1720,51 @@ export function registeredExamples(surface, cx) {
+             ),
+         },
+       ];
++    case "Questionnaire":
++      return [
++        {
++          label: "Guided setup",
++          description:
++            "One question at a time, with letter shortcuts, a freeform answer, an optional question, and validation on Next.",
++          element: asElement(
++            new Questionnaire("registered-questionnaire")
++              .shortcuts("letters")
++              .child(
++                new QuestionnaireItem("direction", "What should we prototype next?")
++                  .required(true)
++                  .description("Choose a direction or write your own.")
++                  .child(
++                    new QuestionnaireChoice("delegation", "Delegation").description(
++                      "Show how work moves to a specialist.",
++                    ),
++                  )
++                  .child(new QuestionnaireChoice("questions", "Question prompts"))
++                  .child(new QuestionnaireChoice("both", "Both together"))
++                  .child(
++                    new QuestionnaireInput(
++                      retained("questionnaire-direction", () =>
++                        InputState("Type another direction…"),
++                      ),
++                      "Another direction",
++                    ),
++                  ),
++              )
++              .child(
++                new QuestionnaireItem("tools", "Which tools do you use?")
++                  .multiple(true)
++                  .child(new QuestionnaireChoice("editor", "Editor").default_selected(true))
++                  .child(new QuestionnaireChoice("terminal", "Terminal"))
++                  .child(new QuestionnaireChoice("browser", "Browser").disabled(true)),
++              )
++              .child(
++                new QuestionnaireItem("tone", "What tone should the interface use?")
++                  .description("This optional question can be skipped.")
++                  .child(new QuestionnaireChoice("direct", "Direct"))
++                  .child(new QuestionnaireChoice("warm", "Warm")),
++              ),
++          ),
++        },
++      ];
+     case "Progress":
+       return [
+         {
+diff --git a/examples/js_story/stories/status.js b/examples/js_story/stories/status.js
+index b87e933..6d6fa7a 100644
+--- a/examples/js_story/stories/status.js
++++ b/examples/js_story/stories/status.js
+@@ -48,6 +48,7 @@ export const REGISTERED_SURFACES = [
+   "Pagination",
+   "Popover",
+   "Progress",
++  "Questionnaire",
+   "Radio",
+   "Rating",
+   "Resizable",
+diff --git a/website/component/questionnaire.md b/website/component/questionnaire.md
+index eeeecbd..c7c3fa9 100644
+--- a/website/component/questionnaire.md
++++ b/website/component/questionnaire.md
+@@ -480,28 +480,42 @@ or its labels and its selected step drift apart from the questionnaire.
+ 
+ ## Sizes and theming
+ 
+-The questionnaire skin has one scale. Spacing, typography, radius, border,
+-input, primary, muted, destructive, and focus-ring values all come from the
+-active theme's semantic tokens, so an application changes the questionnaire's
+-density and shape by changing the theme rather than by passing a size to every
+-part. Answer text matches the Checkbox and Radio family's medium label, which
+-makes a choice card slightly taller than the upstream skin's; the card keeps a
+-minimum height so a short answer still reads as a full row.
+-
+-`Sizable` reaches only the navigation buttons, which pass the size through to
+-`Button`:
++`Questionnaire` takes the scale for the whole questionnaire, and every part of
++that questionnaire follows it — the root publishes the size under its state, so
++the compound parts do not have to be told individually. A part that names its
++own size keeps it.
+ 
+ ```rust
+ use gpui_kit::component::{Sizable as _, Size};
+ 
+-QuestionnaireActions::new(&state)
+-    .child(QuestionnairePrevious::new(&state).with_size(Size::Small))
+-    .child(QuestionnaireNext::new(&state).with_size(Size::Small));
++Questionnaire::new(&state)
++    .with_size(Size::Small)
++    .child(QuestionnaireProgress::new(&state))
++    .child(
++        QuestionnaireItem::new(&state, "direction")
++            .child(QuestionnaireTitle::new(&state, "direction"))
++            .child(
++                QuestionnaireChoices::new(&state, "direction")
++                    // Follows the root; pass `with_size` here only to differ.
++                    .child(QuestionnaireChoice::new(&state, "direction", "delegation")),
++            ),
++    );
+ ```
+ 
+-Use `Styled` methods or `StyleRefinement` for local adjustments; local style
++The supported sizes are `XSmall`, `Small`, `Medium` (the default) and `Large`,
++plus `Size::Size(value)` for a custom scale. Answer text matches the Checkbox
++and Radio family's label at the same size.
++
++Spacing, typography, radius, border, input, primary, muted, destructive, and
++focus-ring values all come from the active theme's semantic tokens, so an
++application changes the questionnaire's shape by changing the theme. Use
++`Styled` methods or `StyleRefinement` for local adjustments; local style
+ refinement is applied after the component defaults.
+ 
++`QuestionnaireChoiceDescription` is the one part with no state of its own — it
++is a plain text slot for a custom choice body — so it defaults to `Medium` and
++takes `with_size` when a custom composition needs another scale.
++
+ ## Card and Dialog composition
+ 
+ The questionnaire owns the question flow; the container owns its surface and
+diff --git a/website/zh-CN/component/questionnaire.md b/website/zh-CN/component/questionnaire.md
+index d1f989e..8d26e78 100644
+--- a/website/zh-CN/component/questionnaire.md
++++ b/website/zh-CN/component/questionnaire.md
+@@ -450,24 +450,38 @@ Progress::new("questionnaire-progress").value(percent);
+ 
+ ## 尺寸与主题
+ 
+-Questionnaire 皮肤只有一套比例。spacing、typography、radius、border、input、
+-primary、muted、destructive 和 focus ring 全部取自当前主题的 semantic tokens，
+-应用通过调整主题来改变问卷的密度与形状，而不是给每个部件传 size。答案文字与
+-Checkbox、Radio 家族的 medium label 一致，因此选项卡片会比上游皮肤略高；卡片仍
+-保留最小高度，使内容很短的选项也是完整的一行。
+-
+-`Sizable` 只作用于导航按钮，它们会把 size 透传给 `Button`：
++`Questionnaire` 接受整份问卷的比例，该问卷的所有部件都会跟随 —— root 会把 size
++记录在它的 state 上，因此组合部件不需要被逐个告知。部件自己声明的 size 优先。
+ 
+ ```rust
+ use gpui_kit::component::{Sizable as _, Size};
+ 
+-QuestionnaireActions::new(&state)
+-    .child(QuestionnairePrevious::new(&state).with_size(Size::Small))
+-    .child(QuestionnaireNext::new(&state).with_size(Size::Small));
++Questionnaire::new(&state)
++    .with_size(Size::Small)
++    .child(QuestionnaireProgress::new(&state))
++    .child(
++        QuestionnaireItem::new(&state, "direction")
++            .child(QuestionnaireTitle::new(&state, "direction"))
++            .child(
++                QuestionnaireChoices::new(&state, "direction")
++                    // 跟随 root；只有需要不同比例时才在这里写 with_size。
++                    .child(QuestionnaireChoice::new(&state, "direction", "delegation")),
++            ),
++    );
+ ```
+ 
++支持的尺寸为 `XSmall`、`Small`、`Medium`（默认）和 `Large`，也可以使用
++`Size::Size(value)` 自定义比例。答案文字与同尺寸下 Checkbox、Radio 家族的 label
++一致。
++
++spacing、typography、radius、border、input、primary、muted、destructive 和
++focus ring 全部取自当前主题的 semantic tokens，应用通过调整主题改变问卷的形状。
+ 局部微调使用 `Styled` 方法或 `StyleRefinement`，实例样式在组件默认样式之后应用。
+ 
++`QuestionnaireChoiceDescription` 是唯一没有自己 state 的部件 —— 它只是自定义
++选项内容里的一个文本槽 —— 因此默认 `Medium`，需要其它比例时通过 `with_size`
++指定。
++
+ ## Card 和 Dialog 组合
+ 
+ 问卷负责题目流程，容器负责自己的外观与关闭/取消行为。把完整组合 —— progress、
