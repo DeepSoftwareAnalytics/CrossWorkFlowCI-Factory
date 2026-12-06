@@ -262,6 +262,19 @@ Whenever you see one of these signatures (or a close variant), fix it structural
 49. **Docs spellchecker aux workflows (`vale.yml` on `graphile/crystal`) fail `oracle`, and `max_aux=3, max_jobs_per_aux=4` crams up to 12 extra aux jobs into an 8-CPU container causing 1140s Verifier timeouts (`narwhals`, `snipe-it`, `langbot`)**:
     - **Fix**: Exclude `vale|spell|typos|link[-_ ]?check` in `select_auxiliary_workflows` and restore balanced `max_aux=2, max_jobs_per_aux=2` (retaining 100% of primary sibling jobs + all `services:` DB/cache containers + up to 2 offline-safe aux workflows) (`cwci/gha_packager.py`, `v6.43`).
 
+50. **Digest-pinned `services:` images (`postgres:14@sha256:...`, `bitnamilegacy/mysql:8.4@sha256:...` in `go-gitea/gitea`) fail pre-pull & `docker tag` AND are not forwarded into `record_once`**:
+    - **Cause**: `docker tag mirror/ref postgres:14@sha256:...` fails because Docker cannot tag with a `@sha256:` digest, causing `docker image inspect` to fail and leaving `svc_overrides` empty; `record_once_freeze_image` also did not accept `service_image_overrides`.
+    - **Fix**: Strip `@sha256:` to `pull_ref` when pre-pulling `norm_report | online_norm_rep` service images, map `re.escape(svc_img) -> pull_ref` in `svc_overrides`, and wire `service_image_overrides` directly into `record_once_freeze_image` (`cwci/gha_packager.py`, `v6.44`, without touching `packager.py` or `IMAGE_COMPILER_VERSION`).
+
+51. **Subdirectory Rust workspaces (`decompiler/Cargo.toml` in `Noelo-Lab/kuna`, `server/Cargo.toml` in `yyjeqhc/webcodex`) missed by root-only `cargo fetch` in `warm-gha.sh`**:
+    - **Fix**: Scan `find . -maxdepth 4 -name Cargo.toml` (for root, `Cargo.lock` dirs, or `[workspace]` manifests) in `generate_warm_script` (`cwci/gha_packager.py`, `v6.44`).
+
+52. **`build_gha_incremental_overlay` OOM-kills during heavy `cargo install` (`cargo-semver-checks` on `PyO3/pyo3`) and falls through to `sanitize_script` with `container ... is not running`**:
+    - **Fix**: Bump `build_gha_incremental_overlay` container from `4 CPU / 16g` to `6 CPU / 24g` with `CARGO_BUILD_JOBS=4`, and explicitly inspect `{{.State.Running}} {{.State.OOMKilled}}` before running `sanitize_script` (`cwci/gha_packager.py`, `v6.44`).
+
+53. **Cache-maintenance workflows (`ci-cache-warmup.yml`, `cache-cleanup.yml` in `PyO3/pyo3`) mistakenly attached as auxiliary workflows**:
+    - **Fix**: Exclude `cache[-_ ]?warmup|cache[-_ ]?cleanup|cleanup[-_ ]?cache` in `select_auxiliary_workflows` (`cwci/gha_packager.py`, `v6.44`).
+
 ---
 
 ## 4. Safe Reset & Rebuild Procedure (After Deploying a Code Fix)

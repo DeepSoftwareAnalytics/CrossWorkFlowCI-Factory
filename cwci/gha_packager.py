@@ -447,7 +447,13 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
             )
     if "rust" in tools:
         lines.append("echo '[cwci-gha-warm] Warming Cargo crates...'")
-        lines.append("if [ -f Cargo.toml ]; then (timeout 420 cargo fetch --locked || timeout 420 cargo fetch || true); fi")
+        lines.append(
+            "for _ctoml in $(find . -maxdepth 4 -name Cargo.toml -not -path '*/target/*' -not -path '*/node_modules/*' -not -path '*/.git/*' 2>/dev/null | sort); do "
+            "_cdir=$(dirname \"$_ctoml\"); "
+            "if [ \"$_cdir\" = \".\" ] || [ -f \"$_cdir/Cargo.lock\" ] || grep -q '^\\[workspace\\]' \"$_ctoml\" 2>/dev/null; then "
+            "(cd \"$_cdir\" && (timeout 420 cargo fetch --locked || timeout 420 cargo fetch || true)); "
+            "fi; done"
+        )
     if "python" in tools:
         py_ver = str(tools["python"])
         lines.append("echo '[cwci-gha-warm] Warming Python environment & wheels...'")
@@ -1027,7 +1033,7 @@ def select_auxiliary_workflows(
             continue
         if CLOUD_WORKFLOW_FILE_RE.search(wf_base) or CLOUD_JOB_NAME_RE.search(wf_f.stem):
             continue
-        if re.search(r"dependency[-_ ]?range|lowest[-_ ]?direct|minimum[-_ ]?direct|flatpak|appimage|zizmor|emscripten|pyodide|vale|spell|typos|link[-_ ]?check", wf_base, re.I):
+        if re.search(r"dependency[-_ ]?range|lowest[-_ ]?direct|minimum[-_ ]?direct|flatpak|appimage|zizmor|emscripten|pyodide|vale|spell|typos|link[-_ ]?check|cache[-_ ]?warmup|cache[-_ ]?cleanup|cleanup[-_ ]?cache", wf_base, re.I):
             continue
         wtxt = wf_f.read_text(encoding="utf-8", errors="replace")
         if check_workflow_offline_infeasible(wtxt):
@@ -1726,6 +1732,7 @@ def record_once_freeze_image(
     aux_wfs: list[str] | None = None,
     optional_siblings: dict[str, list[str]] | None = None,
     extra_env: dict[str, str] | None = None,
+    service_image_overrides: dict[str, str] | None = None,
     out_meta: dict[str, Any] | None = None,
 ) -> str:
     """Stage 2.5 Online Runner.Client Record-Once Freeze.
@@ -1759,6 +1766,7 @@ def record_once_freeze_image(
             use_prebaked_toolchains=True,
             allowed_workflows=kept_wfs,
             allowed_jobs=jobs_map or None,
+            service_image_overrides=service_image_overrides or None,
             matrix_pin=matrix_pin or None,
             normalize_local_actions_in_place=False,
             online_record_mode=True,
@@ -2364,8 +2372,9 @@ def build_gha_incremental_overlay(
             "--name", cname,
             "--label", "cwci.gha=1",
             "--label", f"cwci.gha.run={run_id}",
-            "--cpus", "4",
-            "--memory", "16g",
+            "--cpus", "6",
+            "--memory", "24g",
+            "-e", "CARGO_BUILD_JOBS=4",
             "-e", "DEBIAN_FRONTEND=noninteractive",
             "-e", "PIP_CACHE_DIR=/opt/pip-cache",
             "-e", "PIP_NO_INDEX=0",
@@ -2440,6 +2449,12 @@ def build_gha_incremental_overlay(
             ["docker", "exec", cname, "bash", "-c", "\n".join(script_lines)],
             stdout=log, stderr=subprocess.STDOUT, check=False, timeout=timeout_sec,
         )
+        alive_chk = subprocess.run(
+            ["docker", "inspect", "-f", "{{.State.Running}} {{.State.OOMKilled}}", cname],
+            capture_output=True, text=True, timeout=15,
+        )
+        if alive_chk.returncode != 0 or not alive_chk.stdout.strip().startswith("true"):
+            raise RuntimeError(f"Incremental repair container {cname} exited early ({alive_chk.stdout.strip() or alive_chk.stderr.strip()})")
 
         sanitize_script = f"""set -euo pipefail
 cd /
@@ -3232,12 +3247,17 @@ def build_gha_image(
 
             # Pre-pull any service images into DinD so airgap_docker_shim finds them locally
             svc_overrides: dict[str, str] = {}
-            for svc_img in norm_report.get("discovered_service_images", []):
+            all_svc_imgs = sorted(
+                set(norm_report.get("discovered_service_images") or [])
+                | set(online_norm_rep.get("discovered_service_images") or [])
+            )
+            for svc_img in all_svc_imgs:
                 if "${{" in svc_img:
                     continue
+                pull_ref = svc_img.split("@sha256:", 1)[0] if "@sha256:" in svc_img else svc_img
                 try:
-                    base_fn(svc_img, log)
-                    svc_overrides[re.escape(svc_img)] = svc_img
+                    base_fn(pull_ref, log)
+                    svc_overrides[re.escape(svc_img)] = pull_ref
                 except Exception as exc:
                     log.write(f"[cwci-gha] warning: failed pre-pulling service image {svc_img}: {exc}\n")
             common["service_image_overrides"] = svc_overrides
@@ -3331,6 +3351,7 @@ def build_gha_image(
                         aux_wfs=kept_aux_wfs,
                         optional_siblings=optional_siblings or None,
                         extra_env=repair_doc.get("extra_env") or None,
+                        service_image_overrides=svc_overrides or None,
                         out_meta=rec_meta,
                     )
                     dropped_sibs = rec_meta.get("dropped_sibling_jobs") or {}

@@ -1606,6 +1606,40 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         self.assertIn("npm_config_prefer_offline=false", inc_src)
         self.assertIn("NPM_CONFIG_REGISTRY=", inc_src)
 
+    def test_v644_subdir_cargo_digest_service_override_and_cache_aux_filter(self) -> None:
+        import inspect
+        from cwci import gha_packager
+
+        # 1. warm-gha.sh warms nested Cargo.toml workspaces (e.g. decompiler/Cargo.toml)
+        warm_src = gha_packager._build_warm_script({"tools": {"rust": "1.90"}, "order": ["rust"]})
+        self.assertIn("-maxdepth 4 -name Cargo.toml", warm_src)
+
+        # 2. select_auxiliary_workflows skips cache-warmup / cache-cleanup workflows
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "repo"
+            for side in ("wrong", "right"):
+                wfd = dest / side / ".github" / "workflows"
+                wfd.mkdir(parents=True, exist_ok=True)
+                (wfd / "ci.yml").write_text("name: CI\non: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n", encoding="utf-8")
+                (wfd / "ci-cache-warmup.yml").write_text("name: Warmup\non: [push]\njobs:\n  warm:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo warm\n", encoding="utf-8")
+                (wfd / "cache-cleanup.yml").write_text("name: Cleanup\non: [push]\njobs:\n  clean:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo clean\n", encoding="utf-8")
+            aux_wfs, _ = gha_packager.select_auxiliary_workflows(dest, ["ci.yml"])
+            self.assertNotIn("ci-cache-warmup.yml", aux_wfs)
+            self.assertNotIn("cache-cleanup.yml", aux_wfs)
+
+        # 3. @sha256: pinned service images strip digest for pull_ref & wire service_image_overrides into record_once
+        build_src = inspect.getsource(gha_packager.build_gha_image)
+        self.assertIn('svc_img.split("@sha256:", 1)[0]', build_src)
+        self.assertIn("service_image_overrides=svc_overrides or None", build_src)
+        rec_src = inspect.getsource(gha_packager.record_once_freeze_image)
+        self.assertIn("service_image_overrides=service_image_overrides or None", rec_src)
+
+        # 4. build_gha_incremental_overlay uses 24g RAM, CARGO_BUILD_JOBS=4, and checks alive before sanitize
+        inc_src = inspect.getsource(gha_packager.build_gha_incremental_overlay)
+        self.assertIn('"24g"', inc_src)
+        self.assertIn("CARGO_BUILD_JOBS=4", inc_src)
+        self.assertIn("{{.State.Running}} {{.State.OOMKilled}}", inc_src)
+
 
 if __name__ == "__main__":
     unittest.main()
