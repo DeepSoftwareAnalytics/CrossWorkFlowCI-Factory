@@ -1047,6 +1047,13 @@ class SourceScopeTest(unittest.TestCase):
             self.assertGreater(b["tokens"]["t_bad"]["retry_after"], now + 80000)
             self.assertEqual(b["tokens"]["t_ok"]["remaining"], 4499)
 
+    def test_v720_pnpm_v11_config_env_vars_in_normalizer(self):
+        from pathlib import Path
+        src = (Path(__file__).resolve().parent.parent / "cwci" / "gha_engine" / "normalizer.py").read_text()
+        self.assertIn("pnpm_config_manage_package_manager_versions", src)
+        self.assertIn("PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS", src)
+        self.assertIn("pnpm_config_store_dir", src)
+
 
 if __name__ == "__main__":
     import unittest
