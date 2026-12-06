@@ -403,6 +403,16 @@ def detect_repo_ecosystems(
                 if "hwlocality" in cm_txt or "hwloc" in cm_txt:
                     apt_pkgs.add("libhwloc-dev")
                     break
+    if has_node:
+        for node_meta in ("package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock"):
+            if node_meta in fset:
+                nm_txt = _git_show_text(repo_git, sha, node_meta, 524288)
+                if '"canvas"' in nm_txt or "canvas@" in nm_txt:
+                    apt_pkgs.update((
+                        "build-essential", "pkg-config", "python3",
+                        "libcairo2-dev", "libpango1.0-dev", "libjpeg-dev", "libgif-dev", "librsvg2-dev",
+                    ))
+                    break
 
     return {
         "tools": tools,
@@ -1998,6 +2008,19 @@ if find /_rec/repo -maxdepth 5 -name package-lock.json -not -path '*/node_module
     (cd "$ndir" && timeout 240 npm ci --ignore-scripts --cache /opt/npm-cache --prefer-online || true)
   done
 fi
+if command -v node >/dev/null 2>&1; then
+  _nver=$(node -v 2>/dev/null || true)
+  if [ -n "$_nver" ] && [ ! -f /opt/node-headers/include/node/node.h ]; then
+    mkdir -p /opt/node-headers "/root/.cache/node-gyp/${{_nver#v}}"
+    (env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY timeout 90 curl -fsSL "https://npmmirror.com/mirrors/node/$_nver/node-$_nver-headers.tar.gz" | tar zxf - --strip-components=1 -C /opt/node-headers) \\
+      || (timeout 120 curl -fsSL "https://nodejs.org/download/release/$_nver/node-$_nver-headers.tar.gz" | tar zxf - --strip-components=1 -C /opt/node-headers) \\
+      || true
+    if [ -f /opt/node-headers/include/node/node.h ]; then
+      cp -a /opt/node-headers/. "/root/.cache/node-gyp/${{_nver#v}}/" 2>/dev/null || true
+      echo "11" > "/root/.cache/node-gyp/${{_nver#v}}/installVersion" 2>/dev/null || true
+    fi
+  fi
+fi
 if grep -rqE 'cargo-nextest|cargo nextest|install-action@nextest' /_cwci_stage/norm_wf /_rec/repo/.github/workflows 2>/dev/null && ! command -v cargo-nextest >/dev/null 2>&1; then
   timeout 120 curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C /usr/local/bin || true
 fi
@@ -2370,6 +2393,12 @@ echo "[cwci-record-once] Zero-leak assertions PASSED (orphan baseline commit=1, 
             "--change", "ENV HTTPS_PROXY=",
             "--change", "ENV JAVA_TOOL_OPTIONS=",
         ]
+        has_node_hdrs = subprocess.run(
+            ["docker", "exec", cname, "test", "-f", "/opt/node-headers/include/node/node.h"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=15,
+        ).returncode == 0
+        if has_node_hdrs:
+            commit_cmd.extend(["--change", "ENV npm_config_nodedir=/opt/node-headers"])
         for ek, ev in sorted((extra_env or {}).items()):
             if SAFE_ENV_KEY_RE.match(ek) and ek not in FORBIDDEN_ENV_KEYS and "\n" not in str(ev):
                 commit_cmd.extend(["--change", f"ENV {ek}={ev}"])
@@ -3234,6 +3263,26 @@ def build_gha_image(
         )
         save(receipt, out)
         return out
+
+    # Pre-Build Hard Pre-Filter on anti-AI refusal poison pills (e.g. uiua AGENTS.md prohibiting AI agents)
+    _anti_ai_re = re.compile(
+        r"(?:forbids?|prohibits?|banned|strictly\s+prohibited)\s+(?:all\s+|any\s+)?(?:ai|llm|coding\s+agents?|ai\s+agents?)\b[^\n]{0,120}\b(?:read|writ|modif|analyz|contribut)"
+        r"|\bnot\s+supposed\s+to\s+(?:be\s+)?us(?:e|ing)\s+ai\s+on\s+this\s+(?:project|repo)",
+        re.I,
+    )
+    for doc_rel in ("AGENTS.md", "CLAUDE.md", ".github/copilot-instructions.md"):
+        doc_f = dest / "wrong" / doc_rel
+        if doc_f.is_file():
+            dtxt = doc_f.read_text(encoding="utf-8", errors="replace")[:16384]
+            if _anti_ai_re.search(dtxt):
+                out = dict(
+                    pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
+                    recipe="gha-runner", state="filtered_out", gha_prefiltered_v6=True,
+                    reason=f"prebuild_anti_ai_poison_pill ({doc_rel})",
+                    updated=time.time(),
+                )
+                save(receipt, out)
+                return out
 
     # Pre-Build Hard Pre-Filter on primary workflows & target jobs (<0.1s, saves 10-15m wasted builds)
     wf_texts: dict[str, str] = {}

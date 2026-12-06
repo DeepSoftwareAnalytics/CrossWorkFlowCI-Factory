@@ -1833,6 +1833,14 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             self.assertIsNotNone(probe)
             self.assertIn("internal/tofu/cwci_runtime_probe_test.go", probe["create_files"])
 
+            # v6.53: detect_repo_ecosystems adds canvas native build libs & record_once sets npm_config_nodedir
+            import inspect
+            rec_src = inspect.getsource(gha_packager.record_once_freeze_image)
+            self.assertIn("npm_config_nodedir=/opt/node-headers", rec_src)
+            self.assertIn("node-$_nver-headers.tar.gz", rec_src)
+            bld_src = inspect.getsource(gha_packager.build_gha_image)
+            self.assertIn("prebuild_anti_ai_poison_pill", bld_src)
+
 
 if __name__ == "__main__":
     unittest.main()
