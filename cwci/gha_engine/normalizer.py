@@ -631,6 +631,27 @@ def _normalize_steps(
                     "run": "if command -v redis-server >/dev/null 2>&1; then redis-server --daemonize yes && (redis-cli ping || true); else echo '[cwci offline normalizer R4] redis-server not installed'; fi",
                 })
                 continue
+            uv_py_lines = ""
+            if base == "astral-sh/setup-uv":
+                raw_uv_py = str(((step.get("with") or {}).get("python-version") or "")).strip()
+                if raw_uv_py and "\n" not in raw_uv_py and '"' not in raw_uv_py and "`" not in raw_uv_py:
+                    if online_record_mode:
+                        uv_py_lines = (
+                            f'_cwci_uv_py="{raw_uv_py}"\n'
+                            'if [ -n "$_cwci_uv_py" ]; then\n'
+                            '  UV_OFFLINE=0 UV_PYTHON_INSTALL_DIR="${UV_PYTHON_INSTALL_DIR:-/opt/eco-cache/uv-python}" uv python install "$_cwci_uv_py" || true\n'
+                            '  if UV_PYTHON_INSTALL_DIR="${UV_PYTHON_INSTALL_DIR:-/opt/eco-cache/uv-python}" uv python find "$_cwci_uv_py" >/dev/null 2>&1; then\n'
+                            '    [ -n "${GITHUB_ENV:-}" ] && echo "UV_PYTHON=$_cwci_uv_py" >> "$GITHUB_ENV"\n'
+                            "  fi\n"
+                            "fi\n"
+                        )
+                    else:
+                        uv_py_lines = (
+                            f'_cwci_uv_py="{raw_uv_py}"\n'
+                            'if [ -n "$_cwci_uv_py" ] && UV_PYTHON_INSTALL_DIR="${UV_PYTHON_INSTALL_DIR:-/opt/eco-cache/uv-python}" uv python find "$_cwci_uv_py" >/dev/null 2>&1; then\n'
+                            '  [ -n "${GITHUB_ENV:-}" ] && echo "UV_PYTHON=$_cwci_uv_py" >> "$GITHUB_ENV"\n'
+                            "fi\n"
+                        )
             rule_notes.append(f"R4: pre-baked toolchain step `{uses}` (using frozen runner image toolchain)")
             out_steps.append({
                 "name": step.get("name") or f"[hermetic-toolchain] {base}",
@@ -640,7 +661,8 @@ def _normalize_steps(
                     "/root/.cargo/bin /go/bin; do "
                     '[ -d "$_cwci_d" ] && [ -n "${GITHUB_PATH:-}" ] && echo "$_cwci_d" >> "$GITHUB_PATH"; '
                     "done\n"
-                    f"echo '[cwci offline normalizer R4] using pre-baked hermetic toolchain for {uses}'"
+                    + uv_py_lines
+                    + f"echo '[cwci offline normalizer R4] using pre-baked hermetic toolchain for {uses}'"
                 ),
             })
             continue

@@ -432,8 +432,9 @@ def protected_hardci_env_tags(state_dir: Path) -> set[str]:
             except OSError:
                 lock_age = 999999.0
             if not adm_files:
-                # Only protect recently published packages (< 60m) awaiting their first evaluation.
-                if lock_age < 3600:
+                # Protect Engine B published packages (< 4h) and legacy packages (< 60m) awaiting first evaluation.
+                max_unassessed_age = 14400 if tag.startswith("hardci-gha:") else 3600
+                if lock_age < max_unassessed_age:
                     keep.add(tag)
             elif any(
                 _read_json(a, {}).get("status") == "evaluating" and (now - a.stat().st_mtime) < 1800
@@ -466,7 +467,7 @@ def protected_hardci_env_tags(state_dir: Path) -> set[str]:
             st = _read_json(st_file, {})
             tag = st.get("tag")
             fp = str(st.get("fingerprint") or "")
-            if st.get("state") in ("preparing_image", "building") and (now - float(st.get("started") or st.get("updated") or 0)) < 2400:
+            if st.get("state") in ("preparing_image", "building") and (now - float(st.get("started") or st.get("updated") or 0)) < 3600:
                 if tag:
                     keep.add(tag)
                 if fp:
@@ -476,7 +477,7 @@ def protected_hardci_env_tags(state_dir: Path) -> set[str]:
                 st.get("state") == "image_ready"
                 and tag
                 and tag not in completed_tags
-                and (now - float(st.get("finished") or st.get("updated") or 0)) < 1800
+                and (now - float(st.get("finished") or st.get("updated") or 0)) < 14400
             ):
                 keep.add(tag)
             rep_file = st_file.parent / "gha-model-repair.json"
@@ -493,32 +494,44 @@ def protected_hardci_env_tags(state_dir: Path) -> set[str]:
     return keep
 
 
-def dind_root_used_percent() -> int:
+def dind_root_disk_stats() -> tuple[int, float]:
+    """Return (used_percent, available_gb) for Docker's root filesystem."""
     try:
         res = subprocess.run(
-            ["docker", "run", "--rm", "--network", "none", "debian:bookworm", "df", "-P", "/"],
+            ["docker", "run", "--rm", "--network", "none", "debian:bookworm", "df", "-Pk", "/"],
             capture_output=True,
             text=True,
             timeout=30,
         )
     except (subprocess.TimeoutExpired, OSError):
-        return -1
+        return -1, -1.0
     if res.returncode != 0:
-        return -1
+        return -1, -1.0
     lines = [ln for ln in res.stdout.splitlines() if ln.strip()]
     if len(lines) < 2:
-        return -1
+        return -1, -1.0
     cols = lines[-1].split()
+    used_pct = -1
+    avail_gb = -1.0
+    if len(cols) >= 5 and cols[3].isdigit():
+        avail_gb = round(int(cols[3]) / (1024.0 * 1024.0), 1)
     for col in cols:
         if col.endswith("%") and col[:-1].isdigit():
-            return int(col[:-1])
-    return -1
+            used_pct = int(col[:-1])
+            break
+    return used_pct, avail_gb
+
+
+def dind_root_used_percent() -> int:
+    return dind_root_disk_stats()[0]
 
 
 def prune_dind_images_and_cache(
     state_dir: Path,
     *,
     builder_threshold_pct: int = 55,
+    min_free_gb_no_prune: float = 55.0,
+    critical_free_gb: float = 22.0,
     dry_run: bool = False,
 ) -> dict:
     ps = subprocess.run(["docker", "ps", "-a", "--format", "{{.Image}}"], capture_output=True, text=True)
@@ -551,18 +564,25 @@ def prune_dind_images_and_cache(
     if not dry_run:
         subprocess.run(["docker", "volume", "prune", "-f"], capture_output=True)
 
-    used_before = dind_root_used_percent()
+    used_before, avail_gb_before = dind_root_disk_stats()
     builder_pruned = False
-    if used_before >= builder_threshold_pct and not dry_run:
-        if used_before >= 75:
+    # On multi-TB disks (e.g. 7.4TB /mnt/sdc with 170GB free = 98% used), do NOT wipe active BuildKit
+    # caches every 45s when plenty of absolute GB remain free!
+    low_space = (avail_gb_before < 0 and used_before >= builder_threshold_pct) or (
+        0 <= avail_gb_before < min_free_gb_no_prune and used_before >= builder_threshold_pct
+    )
+    if low_space and not dry_run:
+        critical = (avail_gb_before < 0 and used_before >= 75) or (0 <= avail_gb_before < critical_free_gb)
+        if critical:
             subprocess.run(["docker", "builder", "prune", "--all", "-f"], capture_output=True)
         else:
-            subprocess.run(["docker", "builder", "prune", "-f", "--keep-storage", "2GB"], capture_output=True)
+            subprocess.run(["docker", "builder", "prune", "-f", "--keep-storage", "4GB"], capture_output=True)
         builder_pruned = True
     used_after = dind_root_used_percent() if builder_pruned else used_before
     return {
         "removed_images": removed_imgs,
         "dind_used_pct_before": used_before,
+        "dind_avail_gb_before": avail_gb_before,
         "dind_used_pct_after": used_after,
         "builder_pruned": builder_pruned,
     }

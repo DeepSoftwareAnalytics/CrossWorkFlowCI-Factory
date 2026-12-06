@@ -2223,6 +2223,95 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         }
         self.assertTrue(passes_minimal_fix_breadth_gate(non_test_changed_files({"changed": monty_changed}), monty_changed))
 
+    def test_v671_gc_multi_tb_free_gb_guard_and_setup_uv_python_version(self) -> None:
+        import time
+        from unittest import mock
+        from cwci import gc as cwci_gc
+        from cwci.gha_engine.normalizer import normalize_repo_workflows
+
+        # 1. Verify astral-sh/setup-uv preserves python-version input into UV_PYTHON (both online & offline)
+        with tempfile.TemporaryDirectory() as td:
+            rdir = Path(td) / "repo"
+            act_dir = rdir / ".github" / "actions" / "setup-uv"
+            wf_dir = rdir / ".github" / "workflows"
+            act_dir.mkdir(parents=True)
+            wf_dir.mkdir(parents=True)
+            (act_dir / "action.yml").write_text(
+                "name: Setup UV\n"
+                "inputs:\n"
+                "  python-version:\n"
+                "    default: '3.10'\n"
+                "runs:\n"
+                "  using: composite\n"
+                "  steps:\n"
+                "    - uses: astral-sh/setup-uv@v10.2.0\n"
+                "      with:\n"
+                "        python-version: ${{ inputs.python-version }}\n",
+                encoding="utf-8",
+            )
+            (wf_dir / "ci.yml").write_text(
+                "name: Tests\non: pull_request\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: ./.github/actions/setup-uv\n",
+                encoding="utf-8",
+            )
+            out_online = Path(td) / "out_online"
+            act_online = Path(td) / "act_online"
+            normalize_repo_workflows(
+                rdir,
+                out_online,
+                online_record_mode=True,
+                normalize_local_actions_in_place=False,
+                local_actions_out_dir=act_online,
+            )
+            online_act_txt = (act_online / "setup-uv" / "action.yml").read_text(encoding="utf-8")
+            self.assertIn("uv python install", online_act_txt)
+            self.assertIn("UV_PYTHON=$_cwci_uv_py", online_act_txt)
+
+            out_offline = Path(td) / "out_offline"
+            act_offline = Path(td) / "act_offline"
+            normalize_repo_workflows(
+                rdir,
+                out_offline,
+                online_record_mode=False,
+                normalize_local_actions_in_place=False,
+                local_actions_out_dir=act_offline,
+            )
+            offline_act_txt = (act_offline / "setup-uv" / "action.yml").read_text(encoding="utf-8")
+            self.assertNotIn("uv python install", offline_act_txt)
+            self.assertIn("uv python find", offline_act_txt)
+            self.assertIn("UV_PYTHON=$_cwci_uv_py", offline_act_txt)
+
+        # 2. Verify gc.py protects unevaluated image_ready tags up to 4h and skips builder prune when >=55GB free
+        with tempfile.TemporaryDirectory() as td:
+            st_dir = Path(td)
+            bdir = st_dir / "harbor-intake" / "builds" / "verdaccio__verdaccio" / "a..b" / "workflow-build"
+            bdir.mkdir(parents=True)
+            (bdir / "status.json").write_text(
+                json.dumps({"state": "image_ready", "tag": "hardci-gha:verdaccio123", "finished": time.time() - 3600}),
+                encoding="utf-8",
+            )
+            kept = cwci_gc.protected_hardci_env_tags(st_dir)
+            self.assertIn("hardci-gha:verdaccio123", kept)
+
+            prune_calls = []
+
+            def fake_run(cmd, **kwargs):
+                if cmd[:3] == ["docker", "builder", "prune"]:
+                    prune_calls.append(cmd)
+                if cmd[-3:] == ["df", "-Pk", "/"]:
+                    # 7.4TB disk with 170GB free (98% used)
+                    return mock.Mock(
+                        returncode=0,
+                        stdout="Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sdc 7751073792 7182745600 178257920 98% /\n",
+                    )
+                return mock.Mock(returncode=0, stdout="")
+
+            with mock.patch.object(cwci_gc.subprocess, "run", side_effect=fake_run):
+                res = cwci_gc.prune_dind_images_and_cache(st_dir)
+            self.assertEqual(res["dind_used_pct_before"], 98)
+            self.assertGreaterEqual(res["dind_avail_gb_before"], 169.0)
+            self.assertFalse(res["builder_pruned"])
+            self.assertEqual(prune_calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()
