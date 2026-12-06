@@ -1014,6 +1014,13 @@ class SourceScopeTest(unittest.TestCase):
             ass = json.loads((hstore / "pairs" / "org__demo" / f"{'a'*40}_{'b'*40}_9" / "assessment.json").read_text())
             self.assertIn("fewer than 2 non-test substantive files", ass["reason"])
 
+    def test_v718_prek_and_slack_notify_actions_neutralized_offline(self):
+        from cwci.gha_engine import normalizer
+
+        self.assertIn("j178/prek-action", normalizer.CLOUD_ONLY_ACTIONS)
+        self.assertIn("pre-commit/action", normalizer.CLOUD_ONLY_ACTIONS)
+        self.assertIn("slackapi/slack-github-action", normalizer.CLOUD_ONLY_ACTIONS)
+
 
 if __name__ == "__main__":
     import unittest
