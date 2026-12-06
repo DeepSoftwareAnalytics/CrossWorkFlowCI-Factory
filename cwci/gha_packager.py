@@ -379,7 +379,7 @@ def detect_repo_ecosystems(
 
     apt_pkgs = set(_extract_apt_packages_from_workflows(wf_texts))
     if has_cpp or has_rust or has_python:
-        apt_pkgs.update(("build-essential", "pkg-config"))
+        apt_pkgs.update(("build-essential", "pkg-config", "file"))
     if has_rust:
         apt_pkgs.update(("clang", "libssl-dev"))
     if has_cpp:

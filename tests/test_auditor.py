@@ -1021,6 +1021,32 @@ class SourceScopeTest(unittest.TestCase):
         self.assertIn("pre-commit/action", normalizer.CLOUD_ONLY_ACTIONS)
         self.assertIn("slackapi/slack-github-action", normalizer.CLOUD_ONLY_ACTIONS)
 
+    def test_v719_suspended_token_quarantined_24h_and_healthy_token_used(self):
+        import os
+        import time
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from cwci import miner
+
+        with TemporaryDirectory() as tmp:
+            st = Path(tmp) / "readonly-scan"
+            st.mkdir(parents=True)
+            now = time.time()
+            def fake_req(ep, *, diff=False, token=None):
+                if token == "bad_tok":
+                    raise miner.AccessDenied("GitHub account suspended (HTTP 403)")
+                return {"resources": {"core": {"remaining": 4500, "limit": 5000, "reset": int(now + 3000)}}}, 4500
+            with patch.dict(os.environ, {"CWCI_FAST_GH_HTTP": "0"}), \
+                 patch.object(miner, "STORE", st), \
+                 patch.object(miner, "ROOT", Path(tmp)), \
+                 patch.object(miner, "_load_token_pool", return_value=[("t_bad", "bad_tok"), ("t_ok", "ok_tok")]), \
+                 patch.object(miner, "request", side_effect=fake_req):
+                miner.reserve_request("repos/org/demo/actions/runs")
+            b = json.loads((st / "budget.json").read_text())
+            self.assertTrue(b["tokens"]["t_bad"].get("suspended"))
+            self.assertGreater(b["tokens"]["t_bad"]["retry_after"], now + 80000)
+            self.assertEqual(b["tokens"]["t_ok"]["remaining"], 4499)
+
 
 if __name__ == "__main__":
     import unittest

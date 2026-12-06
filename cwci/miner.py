@@ -2095,6 +2095,8 @@ def request(endpoint, *, diff=False, token=_UNSET):
                 record_backoff(int(ra) if ra.isdigit() else 300)
                 raise RuntimeError("GitHub requested temporary rate-limit backoff")
             if resp.status_code in (401, 403, 429):
+                if "suspended" in msg_low:
+                    raise AccessDenied(f"GitHub account suspended ({status})")
                 raise AccessDenied(f"GitHub 返回 {status}，请查看账号状态或限流提示。")
             raise RuntimeError(status)
         return (resp.content if diff else resp.json()), remaining
@@ -2174,6 +2176,8 @@ def reserve_request(endpoint):
     if os.environ.get("CWCI_FAST_GH_HTTP") == "1":
         now_fast = time.time()
         store_key = str(STORE)
+        fast_dispatched = False
+        fast_wait_sec = 0.0
         with _MEM_BUDGET_LOCK:
             st = _MEM_BUDGET_STATE
             if (
@@ -2204,13 +2208,22 @@ def reserve_request(endpoint):
                 if not needs_slow and ready:
                     ready.sort()
                     _, _, _, best_tid, best_tok = ready[0]
+                    min_iv = float(os.environ.get("CWCI_GH_PER_TOKEN_MIN_INTERVAL_SEC", "0") or 0.0)
+                    if min_iv > 0.0:
+                        elapsed = now_fast - float(tmap[best_tid].get("last_used") or 0.0)
+                        if elapsed < min_iv:
+                            fast_wait_sec = min_iv - elapsed
                     prev_max_lu = max((float(tmap.get(tid, {}).get("last_used") or 0.0) for tid, _ in pool), default=0.0)
-                    tmap[best_tid]["last_used"] = max(float(now_fast), prev_max_lu + 1e-3)
+                    tmap[best_tid]["last_used"] = max(float(now_fast + fast_wait_sec), prev_max_lu + 1e-3)
                     if endpoint not in ("rate_limit", "graphql") and not endpoint.startswith("search/"):
                         tmap[best_tid]["remaining"] -= 1
                     st["dirty"] += 1
                     core.set_active_gh_token(best_tok)
-                    return
+                    fast_dispatched = True
+        if fast_dispatched:
+            if fast_wait_sec > 0.0:
+                time.sleep(min(fast_wait_sec, 5.0))
+            return
 
     STORE.mkdir(parents=True, exist_ok=True)
     with (STORE / "budget.lock").open("a") as lock:
@@ -2274,7 +2287,11 @@ def reserve_request(endpoint):
                         pause(str(exc), None, os.environ.get("HARDCI_NOTIFY_SESSION"))
                         raise
                     tb["remaining"] = 0
-                    tb["retry_after"] = now + 300
+                    if "suspended" in str(exc).lower():
+                        tb["suspended"] = True
+                        tb["retry_after"] = now + 86400
+                    else:
+                        tb["retry_after"] = now + 300
                     tb["error"] = str(exc)[:120]
                     token_budgets[tid] = tb
                     continue
