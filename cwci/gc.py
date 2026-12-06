@@ -416,7 +416,7 @@ def protected_hardci_env_tags(state_dir: Path) -> set[str]:
     campaign = state_dir / "harbor-intake" / CAMPAIGN_NAME
     tasks_dir = campaign / "tasks"
     keep: set[str] = set()
-    completed_tags: set[str] = set()
+    completed_tag_mtime: dict[str, float] = {}
     now = time.time()
     if tasks_dir.is_dir():
         for lock_file in tasks_dir.glob("*/environment.lock.json"):
@@ -458,8 +458,11 @@ def protected_hardci_env_tags(state_dir: Path) -> set[str]:
                 # Keep repairable GHA images for 10m so model-build -> FROM <prev_tag> overlay hits cache
                 keep.add(tag)
             else:
-                completed_tags.add(tag)
-    # Also keep any recently built (< 30m) image_ready tag not yet published/evaluated,
+                latest_adm = max((a.stat().st_mtime for a in adm_files), default=0.0)
+                if latest_adm > completed_tag_mtime.get(tag, 0.0):
+                    completed_tag_mtime[tag] = latest_adm
+    # Also keep any recently built (< 4h) image_ready tag not yet evaluated (OR rebuilt MORE RECENTLY
+    # than an older admission.json after a candidate reset — prevents GC deleting fresh rebuilds in 45s!),
     # and any `prev_tag` actively referenced by a pending (< 15m) gha-model-repair.json
     builds_dir = state_dir / "harbor-intake" / "builds"
     if builds_dir.is_dir():
@@ -473,11 +476,12 @@ def protected_hardci_env_tags(state_dir: Path) -> set[str]:
                 if fp:
                     import hashlib
                     keep.add(f"hardci-gha-base:{hashlib.sha256(fp.encode()).hexdigest()[:16]}")
+            st_ts = float(st.get("finished") or st.get("updated") or 0)
             if (
                 st.get("state") == "image_ready"
                 and tag
-                and tag not in completed_tags
-                and (now - float(st.get("finished") or st.get("updated") or 0)) < 14400
+                and (tag not in completed_tag_mtime or st_ts > completed_tag_mtime[tag])
+                and (now - st_ts) < 14400
             ):
                 keep.add(tag)
             rep_file = st_file.parent / "gha-model-repair.json"

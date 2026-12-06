@@ -388,6 +388,10 @@ def detect_repo_ecosystems(
         apt_pkgs.update(("g++-14", "gcc-14"))
     if re.search(r"\blocale-gen\b|\bupdate-locale\b", wf_blob):
         apt_pkgs.add("locales")
+    if re.search(r"\bmysqldump\b|\bmysqladmin\b|\bmysql\s+-[a-zA-Z]|\b(?:mysql|mariadb):[0-9]", wf_blob):
+        apt_pkgs.add("default-mysql-client")
+    if re.search(r"\bpsql\b|\bpg_dump\b|\bpg_isready\b", wf_blob):
+        apt_pkgs.add("postgresql-client")
     if "redis-cli" in wf_blob or "setup-redis" in wf_blob or "redis-github-action" in wf_blob:
         apt_pkgs.update(("redis-tools", "redis-server"))
     if "setup-mold" in wf_blob or re.search(r"\bmold\b", wf_blob):

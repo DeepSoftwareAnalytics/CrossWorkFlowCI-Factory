@@ -1190,6 +1190,28 @@ jobs:
             svcs = set(rep["discovered_service_images"])
             self.assertEqual(svcs, {"mariadb:10.11", "mysql:8.4", "redis:7-alpine"})
 
+    def test_v728_gc_protects_rebuilt_image_newer_than_old_admission(self):
+        import os, time
+        from tempfile import TemporaryDirectory
+        from cwci import gc as cwci_gc
+
+        with TemporaryDirectory() as tmp:
+            st = Path(tmp)
+            tag = "hardci-gha:abc1234567890abcdef0"
+            tdir = st / "harbor-intake" / "campaign-100" / "tasks" / "org-repo-1111-2222-deadbeef-gha"
+            tdir.mkdir(parents=True)
+            (tdir / "environment.lock.json").write_text(json.dumps({"image_tag": tag}))
+            adm = st / "harbor-intake" / "campaign-100" / "evidence" / "org-repo-1111-2222-deadbeef-gha" / "evaluations" / "oldhash" / "admission.json"
+            adm.parent.mkdir(parents=True)
+            adm.write_text(json.dumps({"status": "nop_offline_env_error"}))
+            old_ts = time.time() - 3600
+            os.utime(adm, (old_ts, old_ts))
+            sf = st / "harbor-intake" / "builds" / "org__repo" / "1111..2222" / "workflow-build" / "status.json"
+            sf.parent.mkdir(parents=True)
+            sf.write_text(json.dumps({"state": "image_ready", "tag": tag, "finished": time.time() - 10}))
+            keep = cwci_gc.protected_hardci_env_tags(st)
+            self.assertIn(tag, keep)
+
 
 if __name__ == "__main__":
     import unittest
