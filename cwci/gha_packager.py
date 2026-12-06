@@ -468,6 +468,10 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
     if "rust" in tools:
         lines.append("echo '[cwci-gha-warm] Warming Cargo crates...'")
         lines.append(
+            "if grep -rqE 'llvm-cov|grcov|tarpaulin' .github/workflows 2>/dev/null; then "
+            "(timeout 120 rustup component add llvm-tools-preview || true); fi"
+        )
+        lines.append(
             "for _ctoml in $(find . -maxdepth 4 -name Cargo.toml -not -path '*/target/*' -not -path '*/node_modules/*' -not -path '*/.git/*' 2>/dev/null | sort); do "
             "_cdir=$(dirname \"$_ctoml\"); "
             "if [ \"$_cdir\" = \".\" ] || [ -f \"$_cdir/Cargo.lock\" ] || grep -q '^\\[workspace\\]' \"$_ctoml\" 2>/dev/null; then "
@@ -483,9 +487,13 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
             f"|| python3 -m venv /opt/venv; fi"
         )
         lines.append('export PATH="/opt/venv/bin:$PATH" VIRTUAL_ENV=/opt/venv')
-        lines.append("if command -v uv >/dev/null 2>&1 && [ -f uv.lock ]; then "
-                     "UV_PYTHON_DOWNLOADS=automatic timeout 150 uv sync --all-extras --all-groups --frozen || "
-                     "UV_PYTHON_DOWNLOADS=automatic timeout 150 uv sync --all-extras || true; fi")
+        lines.append(
+            "if command -v uv >/dev/null 2>&1; then "
+            "for _ulock in $(find . -maxdepth 3 -name uv.lock -not -path '*/.git/*' -not -path '*/node_modules/*' -not -path '*/target/*' 2>/dev/null | sort); do "
+            "_udir=$(dirname \"$_ulock\"); "
+            "(cd \"$_udir\" && (UV_PYTHON_DOWNLOADS=automatic timeout 150 uv sync --all-extras --all-groups --frozen || UV_PYTHON_DOWNLOADS=automatic timeout 150 uv sync --all-extras || true)); "
+            "done; fi"
+        )
         lines.append("if [ -f pyproject.toml ]; then "
                      "(command -v uv >/dev/null 2>&1 && timeout 150 uv pip install --python /opt/venv/bin/python -e '.[dev,test]' || "
                      "command -v uv >/dev/null 2>&1 && timeout 150 uv pip install --python /opt/venv/bin/python -e . || "
@@ -497,19 +505,40 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
     if "node" in tools:
         lines.append("echo '[cwci-gha-warm] Warming Node/pnpm/yarn caches...'")
         if eco.get("has_pnpm"):
-            lines.append("if [ \"${CWCI_IN_RECORD_ONCE:-0}\" != \"1\" ] && [ -f pnpm-lock.yaml ]; then "
-                         "(command -v pnpm >/dev/null 2>&1 || corepack enable || npm install -g pnpm || true); "
-                         "(timeout 150 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 || timeout 150 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store || true); "
-                         "(timeout 150 pnpm install --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store || timeout 150 pnpm install --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store || true); fi")
+            lines.append(
+                "if [ \"${CWCI_IN_RECORD_ONCE:-0}\" != \"1\" ]; then "
+                "for _pl in $(find . -maxdepth 3 -name pnpm-lock.yaml -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' 2>/dev/null | sort); do "
+                "_pdir=$(dirname \"$_pl\"); "
+                "(command -v pnpm >/dev/null 2>&1 || corepack enable || npm install -g pnpm || true); "
+                "(cd \"$_pdir\" && (timeout 150 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 || timeout 150 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store || true) && "
+                "(timeout 150 pnpm install --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store || timeout 150 pnpm install --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store || true)); "
+                "done; fi"
+            )
         if eco.get("has_yarn"):
-            lines.append("if [ -f yarn.lock ]; then "
-                         "(corepack enable || true); "
-                         "(timeout 150 yarn install --immutable --mode=skip-build || timeout 150 yarn install --frozen-lockfile --ignore-scripts || timeout 150 yarn install --ignore-scripts || true); fi")
-        lines.append("if [ \"${CWCI_IN_RECORD_ONCE:-0}\" != \"1\" ] && [ -f package-lock.json ]; then (timeout 150 npm ci --ignore-scripts || timeout 150 npm install --ignore-scripts || true); fi")
+            lines.append(
+                "for _yl in $(find . -maxdepth 3 -name yarn.lock -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' 2>/dev/null | sort); do "
+                "_ydir=$(dirname \"$_yl\"); "
+                "(corepack enable || true); "
+                "(cd \"$_ydir\" && (timeout 150 yarn install --immutable --mode=skip-build || timeout 150 yarn install --frozen-lockfile --ignore-scripts || timeout 150 yarn install --ignore-scripts || true)); "
+                "done"
+            )
+        lines.append(
+            "if [ \"${CWCI_IN_RECORD_ONCE:-0}\" != \"1\" ]; then "
+            "for _nl in $(find . -maxdepth 3 -name package-lock.json -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' 2>/dev/null | sort); do "
+            "_ndir=$(dirname \"$_nl\"); "
+            "(cd \"$_ndir\" && (timeout 150 npm ci --ignore-scripts || timeout 150 npm install --ignore-scripts || true)); "
+            "done; fi"
+        )
     if eco.get("has_bun"):
         lines.append("echo '[cwci-gha-warm] Installing Bun and warming bun cache...'")
         lines.append("if ! command -v bun >/dev/null 2>&1; then (timeout 90 npm install -g bun || true); fi")
-        lines.append("if command -v bun >/dev/null 2>&1 && ([ -f bun.lock ] || [ -f bun.lockb ]); then (timeout 150 bun install --frozen-lockfile || timeout 150 bun install || true); fi")
+        lines.append(
+            "if command -v bun >/dev/null 2>&1; then "
+            "for _bl in $(find . -maxdepth 3 \\( -name bun.lock -o -name bun.lockb \\) -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' 2>/dev/null | sort); do "
+            "_bdir=$(dirname \"$_bl\"); "
+            "(cd \"$_bdir\" && (timeout 150 bun install --frozen-lockfile || timeout 150 bun install || true)); "
+            "done; fi"
+        )
     if "php" in tools:
         lines.append("if [ -f composer.json ] && command -v composer >/dev/null 2>&1; then "
                      "(timeout 150 composer install --no-interaction --no-progress || true); fi")
@@ -3859,6 +3888,7 @@ def build_gha_image(
                 set(norm_report.get("discovered_service_images") or [])
                 | set(online_norm_rep.get("discovered_service_images") or [])
             )
+            req_svc_set = set(norm_report.get("discovered_service_images") or [])
             for svc_img in all_svc_imgs:
                 if "${{" in svc_img:
                     continue
@@ -3867,7 +3897,15 @@ def build_gha_image(
                     base_fn(pull_ref, log)
                     svc_overrides[re.escape(svc_img)] = pull_ref
                 except Exception as exc:
-                    log.write(f"[cwci-gha] warning: failed pre-pulling service image {svc_img}: {exc}\n")
+                    log.write(f"[cwci-gha] warning: base_fn failed for service image {svc_img}: {exc}; trying direct docker pull\n")
+                    direct = subprocess.run(
+                        ["docker", "pull", pull_ref],
+                        stdout=log, stderr=subprocess.STDOUT, timeout=120,
+                    )
+                    if direct.returncode == 0:
+                        svc_overrides[re.escape(svc_img)] = pull_ref
+                    elif svc_img in req_svc_set:
+                        raise PrimaryRecordFailedError(f"unpullable_service_image: {svc_img}")
             common["service_image_overrides"] = svc_overrides
 
             context = package / "gha-context"

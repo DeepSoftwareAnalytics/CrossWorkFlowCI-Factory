@@ -740,6 +740,24 @@ class SourceScopeTest(unittest.TestCase):
             self.assertIn("rust:1-bookworm", seen)
             self.assertIn("FROM rust:1-bookworm AS rt_rust", df)
 
+    def test_v705_warm_script_subdirectories_and_llvm_tools_preview(self):
+        from cwci.gha_packager import _build_warm_script
+
+        eco = {
+            "primary": "rust",
+            "order": ["rust", "python", "node"],
+            "tools": {"rust": "1.88", "python": "3.12", "node": "22"},
+            "has_pnpm": True,
+            "has_yarn": True,
+            "has_bun": True,
+        }
+        sh = _build_warm_script(eco)
+        self.assertIn("llvm-tools-preview", sh)
+        self.assertIn("-maxdepth 3 -name uv.lock", sh)
+        self.assertIn("-maxdepth 3 -name pnpm-lock.yaml", sh)
+        self.assertIn("-maxdepth 3 -name package-lock.json", sh)
+        self.assertIn("-name bun.lock -o -name bun.lockb", sh)
+
 
 if __name__ == "__main__":
     import unittest
