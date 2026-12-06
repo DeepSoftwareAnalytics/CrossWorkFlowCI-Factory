@@ -289,6 +289,9 @@ Whenever you see one of these signatures (or a close variant), fix it structural
     - **Layered Anti-Cheat (`test_execution_probe` + `workflow_tamper_check`)**: Set `protected_test_files=[]` by default (`CWCI_GHA_PROTECT_TEST_FILES=0`) with `always_run_test_probe=True`.
     - **Per-Job `miner.py:vet_workflow_offline` + `COVERAGE_POLICY=5`**: Check `check_workflow_offline_infeasible` per hosted-Ubuntu job instead of rejecting the entire YAML when a single sibling job uses Docker/e2e/ebpf; symlink `/root/.rustup -> /usr/local/rustup` and pass `RUSTUP_HOME=/usr/local/rustup` into `record_once` (`seaql/sea-orm`).
 
+57. **`taiki-e/install-action` `/root/.install-action/bin` PATH loss (`ntex-rs/ntex`), `crate-ci/typos` offline exit 127 (`longbridge/gpui-kit`), `sigstore/cosign-installer` & `Create-Release`/`publish-helm-chart` jobs (`keycloak-config-cli`), Gradle wrapper 10s socket timeout (`openrocket`), and explicit `go test ./pkg` probe target (`opentofu` `v6.52`)**:
+    - **Fix**: Export `/root/.install-action/bin`, `/root/.cargo-binstall/bin`, `/root/.foundry/bin`, `/root/.bun/bin`, `/root/.local/bin`, `/root/.mise/shims`, `/root/.local/share/mise/shims` into `$GITHUB_PATH` in `normalizer.py` R4 AND symlink into `/usr/local/bin` in `record_script`; add `crate-ci/typos`, `sigstore/cosign-installer`, `goreleaser/goreleaser-action`, `helm/chart-releaser-action`, `docker/build-push-action` to `CLOUD_ONLY_ACTIONS` and widen `CLOUD_JOB_NAME_RE` to catch `Create-Release`/`publish-helm-chart`; pre-download Gradle wrapper zip via Tencent mirror + `networkTimeout=180000`; and rank explicit `go test ./<pkg>` directories first in `build_auto_test_probe`.
+
 ---
 
 ## 4. Safe Reset & Rebuild Procedure (After Deploying a Code Fix)
