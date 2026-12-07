@@ -5,7 +5,7 @@
 
 ---
 
-## 高难纯 Linux CI/CD 题目清单（23 题 / 19 仓库 · 多容器 / 级联多提交 / 多 Workflow 回归）
+## 高难纯 Linux CI/CD 题目清单（24 题 / 20 仓库 · 多容器 / 级联多提交 / 多 Workflow 回归）
 
 | # | Task Slug | 仓库 & 架构拓扑 | 失败 → 修复范围 | GitHub Actions 失败 Run & Compare | QA (`nop`/`oracle`/`developer`) |
 |---|---|---|---|---|---|
@@ -29,6 +29,7 @@
 | 18 | `prefecthq-fastmcp-88699377-e59eff38-c088277db6-gha` | `PrefectHQ/fastmcp`<br>Runner.Client (Separate-Verifier) + 3 Jobs | **7 files / 345L** | [Fail Run](https://github.com/PrefectHQ/fastmcp/actions/runs/37411436217) · [Compare](https://github.com/PrefectHQ/fastmcp/compare/88699377c440...e59eff383987) | `0.0` / `1.0` / `1.0` |
 | 19 | `pydantic-monty-cf8c2906-35c85599-9408105a19-gha` | `pydantic/monty`<br>Runner.Client (Separate-Verifier) + 8 Jobs | **3 commits / 29 files / 274L**（`streak=3`） | [Fail Run](https://github.com/pydantic/monty/actions/runs/41882511058) · [Compare](https://github.com/pydantic/monty/compare/cf8c29060958...35c8559964b2) | `0.0` / `1.0` / `1.0` |
 | 20 | `quemsah-awesome-claude-plugins-2efe10bf-f8e2b6ef-4b38cf03c9-gha` | `quemsah/awesome-claude-plugins`<br>Runner.Client (Separate-Verifier) + 2 Jobs | **3 commits / 15 files / 576L**（`streak=3`） | [Fail Run](https://github.com/quemsah/awesome-claude-plugins/actions/runs/41589733464) · [Compare](https://github.com/quemsah/awesome-claude-plugins/compare/2efe10bf36a3...f8e2b6efea9e) | `0.0` / `1.0` / `1.0` |
-| 21 | `tencentcloud-cubesandbox-fa21ae21-ff813eef-10ea937fa1-gha` | `TencentCloud/CubeSandbox`<br>Runner.Client (Separate-Verifier) + **4 Workflows / 4 Jobs** | **13 files / 103L** | [Fail Run](https://github.com/TencentCloud/CubeSandbox/actions/runs/43697272425) · [Compare](https://github.com/TencentCloud/CubeSandbox/compare/fa21ae21262f...ff813eef8a4f) | `0.0` / `1.0` / `1.0` |
-| 22 | `uiua-lang-uiua-2cc8f585-fa6a2565-e51c1919f8-gha` | `uiua-lang/uiua`<br>Runner.Client (Separate-Verifier) | **5 files / 119L** | [Fail Run](https://github.com/uiua-lang/uiua/actions/runs/45730757171) · [Compare](https://github.com/uiua-lang/uiua/compare/2cc8f585e1c0...fa6a256509ec) | `0.0` / `1.0` / `1.0` |
-| 23 | `verdaccio-verdaccio-785e58fb-0a7e99ce-549a4f625c-gha` | `verdaccio/verdaccio`<br>Runner.Client (Separate-Verifier) + 3 Jobs | **17 files / 405L**（`streak=3`） | [Fail Run](https://github.com/verdaccio/verdaccio/actions/runs/46825566958) · [Compare](https://github.com/verdaccio/verdaccio/compare/785e58fb12fc...0a7e99ce63f0) | `0.0` / `1.0` / `1.0` |
+| 21 | `seaql-sea-orm-c0b55455-96cfd0b6-9dcd308fe9-gha` | `seaql/sea-orm`<br>Runner.Client (Separate-Verifier) + 3 Jobs | **3 files / 22L**（`streak=3`） | [Fail Run](https://github.com/SeaQL/sea-orm/actions/runs/43742637495) · [Compare](https://github.com/seaql/sea-orm/compare/c0b55455e652...96cfd0b6438a) | `0.0` / `1.0` / `1.0` |
+| 22 | `tencentcloud-cubesandbox-fa21ae21-ff813eef-10ea937fa1-gha` | `TencentCloud/CubeSandbox`<br>Runner.Client (Separate-Verifier) + **4 Workflows / 4 Jobs** | **13 files / 103L** | [Fail Run](https://github.com/TencentCloud/CubeSandbox/actions/runs/43697272425) · [Compare](https://github.com/TencentCloud/CubeSandbox/compare/fa21ae21262f...ff813eef8a4f) | `0.0` / `1.0` / `1.0` |
+| 23 | `uiua-lang-uiua-2cc8f585-fa6a2565-e51c1919f8-gha` | `uiua-lang/uiua`<br>Runner.Client (Separate-Verifier) | **5 files / 119L** | [Fail Run](https://github.com/uiua-lang/uiua/actions/runs/45730757171) · [Compare](https://github.com/uiua-lang/uiua/compare/2cc8f585e1c0...fa6a256509ec) | `0.0` / `1.0` / `1.0` |
+| 24 | `verdaccio-verdaccio-785e58fb-0a7e99ce-549a4f625c-gha` | `verdaccio/verdaccio`<br>Runner.Client (Separate-Verifier) + 3 Jobs | **17 files / 405L**（`streak=3`） | [Fail Run](https://github.com/verdaccio/verdaccio/actions/runs/46825566958) · [Compare](https://github.com/verdaccio/verdaccio/compare/785e58fb12fc...0a7e99ce63f0) | `0.0` / `1.0` / `1.0` |

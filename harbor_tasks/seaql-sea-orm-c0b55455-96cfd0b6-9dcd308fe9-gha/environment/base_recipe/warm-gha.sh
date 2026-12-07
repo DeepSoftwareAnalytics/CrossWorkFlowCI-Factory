@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -uo pipefail
+export DEBIAN_FRONTEND=noninteractive
+export GOPROXY=https://goproxy.cn,https://proxy.golang.org,direct
+export GOSUMDB=off
+export npm_config_registry=https://registry.npmmirror.com
+export YARN_NPM_REGISTRY_SERVER=https://registry.npmmirror.com
+echo '[cwci-gha-warm] Warming Go modules...'
+if [ -f ./go.mod ]; then (cd . && (timeout 150 go mod download all || timeout 150 go mod download || true)); fi
+if [ "${CWCI_GHA_PRECOMPILE_DEPS:-1}" = "1" ] && [ -f go.mod ]; then echo "[cwci-gha-warm] Pre-compiling Go build cache (compile-only, no test execution)..."; (timeout 120 go test -run=^$ ./... >/dev/null 2>&1 || true); fi
+echo '[cwci-gha-warm] Warming Cargo crates...'
+_r_tc=$(ls -d /usr/local/rustup/toolchains/*-x86_64-unknown-linux-gnu 2>/dev/null | grep -v '/stable-' | head -n 1); if [ -n "$_r_tc" ] && [ ! -e /usr/local/rustup/toolchains/stable ]; then (rustup toolchain link stable "$_r_tc" 2>/dev/null || ln -sfn "$_r_tc" /usr/local/rustup/toolchains/stable-x86_64-unknown-linux-gnu); fi
+if grep -rqE 'llvm-cov|grcov|tarpaulin' .github/workflows 2>/dev/null; then (timeout 120 rustup component add llvm-tools-preview || true); fi
+if grep -rqE 'toolchain:[[:space:]]*.?nightly|\+nightly|rust-toolchain@nightly' .github/workflows Makefile justfile 2>/dev/null || grep -qE 'unstable_features|format_code_in_doc_comments|^ignore[[:space:]]*=' rustfmt.toml .rustfmt.toml 2>/dev/null; then (timeout 180 rustup toolchain install nightly --profile minimal --component rustfmt || true); fi
+for _ctoml in $(find . -maxdepth 4 -name Cargo.toml -not -path '*/target/*' -not -path '*/node_modules/*' -not -path '*/.git/*' 2>/dev/null | sort); do _cdir=$(dirname "$_ctoml"); if [ "$_cdir" = "." ] || [ -f "$_cdir/Cargo.lock" ] || grep -q '^\[workspace\]' "$_ctoml" 2>/dev/null; then (cd "$_cdir" && (timeout 180 cargo fetch --locked || timeout 180 cargo fetch || true)); fi; done
+if [ "${CWCI_GHA_PRECOMPILE_DEPS:-1}" = "1" ] && [ -f Cargo.toml ]; then echo "[cwci-gha-warm] Pre-compiling Cargo dependency cache into /opt/cargo-target (compile-only, no test execution)..."; mkdir -p /opt/cargo-target && (CARGO_TARGET_DIR=/opt/cargo-target timeout 180 cargo check --tests --workspace >/dev/null 2>&1 || CARGO_TARGET_DIR=/opt/cargo-target timeout 180 cargo check --tests >/dev/null 2>&1 || true); fi
+echo '[cwci-gha-warm] Warming Node/pnpm/yarn caches...'
+mkdir -p /opt/npm-cache /opt/npm-cache/pnpm-store /opt/npm-cache/yarn && rm -rf /root/.npm && ln -sfn /opt/npm-cache /root/.npm
+export pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false pnpm_config_store_dir=/opt/npm-cache/pnpm-store PNPM_CONFIG_STORE_DIR=/opt/npm-cache/pnpm-store pnpm_config_minimum_release_age=0
+for _pl in $(find . -maxdepth 3 -name pnpm-lock.yaml -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' 2>/dev/null | sort); do _pdir=$(dirname "$_pl"); (command -v pnpm >/dev/null 2>&1 || corepack enable || npm install -g pnpm || true); (cd "$_pdir" && (timeout 240 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.manage-package-manager-versions=false || timeout 240 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store || true) && (timeout 240 pnpm install --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.manage-package-manager-versions=false || timeout 240 pnpm install --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store || true)); done
+for _yl in $(find . -maxdepth 3 -name yarn.lock -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' 2>/dev/null | sort); do _ydir=$(dirname "$_yl"); (corepack enable || true); (cd "$_ydir" && (timeout 150 yarn install --immutable --mode=skip-build || timeout 150 yarn install --frozen-lockfile --ignore-scripts || timeout 150 yarn install --ignore-scripts || true)); done
+for _nl in $(find . -maxdepth 3 -name package-lock.json -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' 2>/dev/null | sort); do _ndir=$(dirname "$_nl"); (cd "$_ndir" && (timeout 150 npm ci --ignore-scripts --cache /opt/npm-cache || timeout 150 npm install --ignore-scripts --cache /opt/npm-cache || true)); done
+if ! command -v cargo-deny >/dev/null 2>&1; then (curl -fsSL https://github.com/EmbarkStudios/cargo-deny/releases/download/0.16.2/cargo-deny-0.16.2-x86_64-unknown-linux-musl.tar.gz | tar -xz -C /tmp && cp -f /tmp/cargo-deny-*/cargo-deny /usr/local/bin/cargo-deny && chmod +x /usr/local/bin/cargo-deny && rm -rf /tmp/cargo-deny-*) || (timeout 180 cargo install --locked cargo-deny || true); fi
+for _z3s in ./tools/get-z3.sh ./scripts/get-z3.sh; do if [ -f "$_z3s" ]; then (timeout 120 bash "$_z3s" || true); for _zb in ./z3 ./source/z3 ./tools/z3; do if [ -x "$_zb" ]; then cp -f "$_zb" /usr/local/bin/z3 && chmod +x /usr/local/bin/z3; fi; done; fi; done
+if [ -f Makefile ] && grep -qE '^bin/[A-Za-z0-9_.-]+:' Makefile 2>/dev/null; then mkdir -p /opt/cwci-make-bin; for _mt in $(grep -oE '^bin/[A-Za-z0-9_.-]+:' Makefile | cut -d: -f1 | head -n 5); do (timeout 120 make "$_mt" || true); [ -f "$_mt" ] && cp -f "$_mt" /opt/cwci-make-bin/ && chmod +x "/opt/cwci-make-bin/$(basename "$_mt")" || true; done; fi
+exit 0
