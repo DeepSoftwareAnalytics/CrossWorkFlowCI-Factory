@@ -2134,7 +2134,7 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             doc = yaml.safe_load((out / "ci.yml").read_text(encoding="utf-8"))
             self.assertEqual(doc["env"]["XDG_CACHE_HOME"], "/root/.cache")
             self.assertEqual(doc["env"]["npm_config_minimum_release_age"], "0")
-            self.assertEqual(doc["jobs"]["mysql-suite"]["strategy"]["matrix"]["php-version"], ["8.3"])
+            self.assertEqual(doc["jobs"]["mysql-suite"]["strategy"]["matrix"]["php-version"], ["8.4"])
             bridge_run = doc["jobs"]["mysql-suite"]["steps"][0]["run"]
             self.assertIn("env -u RUNNER_TRACKING_ID setsid nohup", bridge_run)
             self.assertIn("cp === 3306", bridge_run)
@@ -2706,12 +2706,63 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
                 repo_dir,
                 dst_off,
                 online_record_mode=False,
-                matrix_pin={"include": [{"php-versions": "8.4", "db-types": "mysql:8.4"}]},
+                matrix_pin={"include": [{"php-versions": "8.5", "db-types": "mysql:8.4"}]},
             )
             doc = yaml.safe_load((dst_off / "tests.yml").read_text(encoding="utf-8"))
             inc = doc["jobs"]["phpunit"]["strategy"]["matrix"]["include"]
             self.assertEqual(len(inc), 1)
-            self.assertEqual(inc[0]["php-versions"], "8.3")
+            self.assertEqual(inc[0]["php-versions"], "8.4")
+
+    def test_v746_local_tool_downloaders_and_scoped_infeasible_check(self) -> None:
+        import yaml
+        from cwci.gha_engine.normalizer import (
+            check_workflow_offline_infeasible,
+            normalize_repo_workflows,
+        )
+
+        # 1. Scoped check ignores unrelated sibling job using tauri-action, and permits libwebkit2gtk-4.1-dev headless build
+        wf_kftray = (
+            "name: CI\non: [push]\njobs:\n"
+            "  clippy:\n"
+            "    name: Clippy\n"
+            "    runs-on: ubuntu-22.04\n"
+            "    steps:\n"
+            "      - run: sudo apt-get install -y libwebkit2gtk-4.1-dev && cargo clippy\n"
+            "  bundle:\n"
+            "    runs-on: ubuntu-22.04\n"
+            "    steps:\n"
+            "      - uses: tauri-apps/tauri-action@v0\n"
+        )
+        self.assertIsNone(check_workflow_offline_infeasible(wf_kftray, target_job_names=["Clippy"]))
+        self.assertIsNotNone(check_workflow_offline_infeasible(wf_kftray, target_job_names=["bundle"]))
+
+        # 2. Offline normalization neutralizes ./.github/actions/setup-protoc, ./tools/get-z3.sh, and injects /opt/cwci-make-bin
+        with tempfile.TemporaryDirectory() as td:
+            repo_dir = Path(td) / "repo"
+            wf_dir = repo_dir / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "rust.yml").write_text(
+                "name: Rust\non: [push]\njobs:\n"
+                "  test:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - uses: ./.github/actions/setup-protoc\n"
+                "      - run: ./tools/get-z3.sh\n"
+                "      - run: make test-system\n",
+                encoding="utf-8",
+            )
+            dst_off = Path(td) / "off"
+            normalize_repo_workflows(repo_dir, dst_off, online_record_mode=False)
+            steps = yaml.safe_load((dst_off / "rust.yml").read_text(encoding="utf-8"))["jobs"]["test"]["steps"]
+            self.assertNotIn("uses", steps[0])
+            self.assertIn("pre-baked tool", steps[0]["run"])
+            self.assertIn("pre-baked toolchain/pkg skipped", steps[1]["run"])
+            self.assertIn("/opt/cwci-make-bin", steps[2]["run"])
+
+            dst_on = Path(td) / "on"
+            normalize_repo_workflows(repo_dir, dst_on, online_record_mode=True)
+            steps_on = yaml.safe_load((dst_on / "rust.yml").read_text(encoding="utf-8"))["jobs"]["test"]["steps"]
+            self.assertEqual(steps_on[0].get("uses"), "./.github/actions/setup-protoc")
 
     def test_v741_probe_prefers_active_test_working_directory(self) -> None:
         import inspect

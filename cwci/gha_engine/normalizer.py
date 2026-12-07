@@ -59,7 +59,7 @@ HARD_INFEASIBLE_KERNEL_RE = re.compile(
     re.I,
 )
 HARD_INFEASIBLE_GUI_RE = re.compile(
-    r"(\bBundle\s+CEF\b|\blibwebkit2gtk\b|\bwebkit2gtk-4\b|\btauri-apps/tauri-action\b)",
+    r"(\bBundle\s+CEF\b|\btauri-apps/tauri-action\b)",
     re.I,
 )
 PAID_CLOUD_SECRET_RE = re.compile(
@@ -242,25 +242,47 @@ def check_workflow_offline_infeasible(
 
     target_lows = [t.lower().strip() for t in (target_job_names or ()) if t and t.strip()]
     inspected_blobs: list[tuple[str, str]] = []
-    for jid, jdef in jobs.items():
-        if not isinstance(jdef, dict):
-            continue
-        jdisp = str(jdef.get("name") or jid).lower()
-        if target_lows:
+    if target_lows:
+        # Also include transitive `needs:` dependencies of matched target jobs (ignore unrelated siblings!)
+        matched_jids: set[str] = set()
+        for jid, jdef in jobs.items():
+            if not isinstance(jdef, dict):
+                continue
+            jdisp = str(jdef.get("name") or jid).lower()
             jprefix = re.split(r"\$\{\{", jdisp, 1)[0].strip()
-            matched = any(
+            if any(
                 tl == jid.lower()
                 or tl == jdisp
                 or tl.startswith(jdisp + " (")
                 or tl.startswith(jid.lower() + " (")
                 or (len(jprefix) >= 5 and tl.startswith(jprefix))
                 for tl in target_lows
-            )
-            if not matched:
+            ):
+                matched_jids.add(str(jid))
+        stack = list(matched_jids)
+        while stack:
+            cur = stack.pop()
+            cdef = jobs.get(cur)
+            if not isinstance(cdef, dict):
                 continue
-        elif _is_non_linux_runner(jdef.get("runs-on")) or CLOUD_JOB_NAME_RE.search(str(jid)):
-            continue
-        inspected_blobs.append((str(jid), yaml.safe_dump(jdef, sort_keys=False)))
+            needs = cdef.get("needs")
+            nlist = [needs] if isinstance(needs, str) else (list(needs) if isinstance(needs, list) else [])
+            for dep in nlist:
+                dstr = str(dep)
+                if dstr in jobs and dstr not in matched_jids:
+                    matched_jids.add(dstr)
+                    stack.append(dstr)
+        for jid in sorted(matched_jids):
+            jdef = jobs.get(jid)
+            if isinstance(jdef, dict) and not _is_non_linux_runner(jdef.get("runs-on")):
+                inspected_blobs.append((jid, yaml.safe_dump(jdef, sort_keys=False)))
+    else:
+        for jid, jdef in jobs.items():
+            if not isinstance(jdef, dict):
+                continue
+            if _is_non_linux_runner(jdef.get("runs-on")) or CLOUD_JOB_NAME_RE.search(str(jid)):
+                continue
+            inspected_blobs.append((str(jid), yaml.safe_dump(jdef, sort_keys=False)))
 
     if not inspected_blobs and not target_lows:
         return None
@@ -356,10 +378,13 @@ def _filter_matrix_non_linux(
             matrix[key] = mapped
         elif key.lower() in ("php", "php-version", "php_version", "php-versions", "php_versions") and isinstance(matrix[key], list) and matrix[key]:
             php83 = [v for v in matrix[key] if str(v).strip().startswith("8.3")]
+            php84 = [v for v in matrix[key] if str(v).strip().startswith("8.4")]
             if php83 and len(matrix[key]) > 1:
                 matrix[key] = [php83[0]]
-            elif all(re.match(r"^8\.[4-9]\b", str(v).strip()) for v in matrix[key]):
-                matrix[key] = ["8.3"]
+            elif php84 and len(matrix[key]) > 1:
+                matrix[key] = [php84[0]]
+            elif all(re.match(r"^8\.[5-9]\b", str(v).strip()) for v in matrix[key]):
+                matrix[key] = ["8.4"]
         elif (
             key.lower() in ("rust", "rust-version", "toolchain", "version")
             and isinstance(matrix[key], list)
@@ -407,8 +432,8 @@ def _filter_matrix_non_linux(
             if isinstance(entry, dict):
                 e2 = copy.deepcopy(entry)
                 for ek in list(e2.keys()):
-                    if ek.lower() in php_keys and re.match(r"^8\.[4-9]\b", str(e2[ek]).strip()):
-                        e2[ek] = "8.3"
+                    if ek.lower() in php_keys and re.match(r"^8\.[5-9]\b", str(e2[ek]).strip()):
+                        e2[ek] = "8.4"
                 sig = json.dumps(e2, sort_keys=True, default=str)
                 if sig not in seen_inc:
                     seen_inc.add(sig)
@@ -537,7 +562,8 @@ def _normalize_steps(
                         r"|(?:pnpm\s+(?:dlx\s+pnpm@\S+\s+[^\n]*\b)?audit|npm\s+audit|yarn\s+(?:npm\s+)?audit)\b"
                         r"|(?:osv-scanner|govulncheck|cargo\s+audit|cargo\s+deny\s+check\s+advisories)\b"
                         r"|(?:cargo\s+publish\b[^\n]*--dry-run|make\s+check-publish)\b"
-                        r"|(?:sudo\s+)?(?:\./)?\.github/workflows/[A-Za-z0-9_.-]*deps-apt[A-Za-z0-9_.-]*\.sh\b)",
+                        r"|(?:sudo\s+)?(?:\./)?\.github/workflows/[A-Za-z0-9_.-]*deps-apt[A-Za-z0-9_.-]*\.sh\b"
+                        r"|(?:(?:ba)?sh\s+)?(?:\./)?(?:tools|scripts|ci)/[A-Za-z0-9_.-]*(?:get|install|download)[-_](?:z3|protoc|mold|buf|nextest)(?:\.sh)?\b)",
                         s,
                     ):
                         repl = f"echo '[cwci offline R4] pre-baked toolchain/pkg skipped: {s.replace(chr(39), '')}'"
@@ -588,6 +614,9 @@ def _normalize_steps(
                             if re.search(r"\bbun\s+(?:install|i)\b", ln) and "--offline" not in ln:
                                 ln = re.sub(r"\bbun\s+(install|i)\b", r"bun \1 --offline", ln, count=1)
                                 changed = True
+                            if re.match(r"^make\s+(?:test-system|test-integration|test-e2e|bin/)", s) and "/opt/cwci-make-bin" not in ln:
+                                ln = "([ -d /opt/cwci-make-bin ] && mkdir -p bin && cp -n /opt/cwci-make-bin/* bin/ 2>/dev/null || true); " + ln
+                                changed = True
                         lines.append(ln)
                 if changed:
                     new_step["run"] = "\n".join(lines) + "\n"
@@ -596,7 +625,22 @@ def _normalize_steps(
             else:
                 out_steps.append(step)
             continue
-        if uses.startswith("./") or uses.startswith("docker://"):
+        if uses.startswith("./"):
+            if not online_record_mode and re.match(
+                r"^\./\.github/actions/(?:setup|install|download)[-_](?:protoc|protobuf|z3|mold|buf|cmake|ninja|just|nextest|sqlx|diesel|grpcurl|helm)(?:/|$)",
+                uses,
+                re.I,
+            ):
+                safe_uses = uses.replace("'", "")
+                out_steps.append({
+                    "name": step.get("name") or f"Pre-baked {uses}",
+                    "run": f"echo '[cwci offline R4] using pre-baked tool from container (skipped local downloader action: {safe_uses})'\n",
+                })
+                rule_notes.append(f"R4: neutralized local composite tool downloader {uses}")
+                continue
+            out_steps.append(step)
+            continue
+        if uses.startswith("docker://"):
             out_steps.append(step)
             continue
 

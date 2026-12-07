@@ -400,6 +400,17 @@ def detect_repo_ecosystems(
         apt_pkgs.add("shellcheck")
     if "/usr/bin/time" in wf_blob or re.search(r"\bcommand\s+time\b|\bgnu\s+time\b", wf_blob, re.I):
         apt_pkgs.add("time")
+    if re.search(r"\b(?:setup[-_]?protoc|protoc|protobuf)\b", wf_blob, re.I):
+        apt_pkgs.add("protobuf-compiler")
+    if re.search(r"\b(?:get[-_]?z3|z3)\b", wf_blob, re.I):
+        apt_pkgs.add("z3")
+    if re.search(r"\b(?:libwebkit2gtk|webkit2gtk-4)\b", wf_blob, re.I):
+        apt_pkgs.update(("libwebkit2gtk-4.1-dev", "libgtk-3-dev", "libayatana-appindicator3-dev", "librsvg2-dev"))
+    php_version = "8.3"
+    if has_php:
+        comp_txt = _git_show_text(repo_git, sha, "composer.json", 65536) if "composer.json" in fset else ""
+        if re.search(r"(?:php[^0-9\n]{0,24}8\.[45]|\"php\"\s*:\s*\"[^\"]*8\.[45]|php-version[s]?:\s*\[?[^\n]*8\.[45])", wf_blob + "\n" + comp_txt, re.I):
+            php_version = "8.4"
     if has_rust:
         for cc_path in (".cargo/config.toml", ".cargo/config"):
             if cc_path in fset:
@@ -437,6 +448,7 @@ def detect_repo_ecosystems(
         "has_uv": "uv.lock" in basenames or "setup-uv" in wf_blob or "uv " in wf_blob,
         "has_golangci": "golangci-lint" in wf_blob,
         "has_nextest": "cargo-nextest" in wf_blob or "cargo nextest" in wf_blob,
+        "php_version": php_version,
         "apt_packages": sorted(apt_pkgs),
         "go_mod_dirs": sorted({str(Path(f).parent) for f in files if Path(f).name == "go.mod"})[:12],
         "pkg_json_dirs": sorted({str(Path(f).parent) for f in files if Path(f).name == "package.json" and "node_modules" not in f})[:8],
@@ -592,6 +604,23 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
         lines.append("export GRADLE_USER_HOME=/root/.gradle")
         lines.append("if [ -f pom.xml ] && command -v mvn >/dev/null 2>&1; then (timeout 150 mvn -B -q dependency:go-offline || true); fi")
         lines.append("if [ \"${CWCI_IN_RECORD_ONCE:-0}\" != \"1\" ] && [ -x ./gradlew ]; then (timeout 150 ./gradlew --no-daemon dependencies || true); fi")
+    # Pre-warm workspace CLI tool-downloader scripts (e.g. ./tools/get-z3.sh) and Makefile `bin/<tool>` download targets
+    lines.append(
+        "for _z3s in ./tools/get-z3.sh ./scripts/get-z3.sh; do "
+        "if [ -f \"$_z3s\" ]; then "
+        "(timeout 120 bash \"$_z3s\" || true); "
+        "for _zb in ./z3 ./source/z3 ./tools/z3; do "
+        "if [ -x \"$_zb\" ]; then cp -f \"$_zb\" /usr/local/bin/z3 && chmod +x /usr/local/bin/z3; fi; "
+        "done; fi; done"
+    )
+    lines.append(
+        "if [ -f Makefile ] && grep -qE '^bin/[A-Za-z0-9_.-]+:' Makefile 2>/dev/null; then "
+        "mkdir -p /opt/cwci-make-bin; "
+        "for _mt in $(grep -oE '^bin/[A-Za-z0-9_.-]+:' Makefile | cut -d: -f1 | head -n 5); do "
+        "(timeout 120 make \"$_mt\" || true); "
+        "[ -f \"$_mt\" ] && cp -f \"$_mt\" /opt/cwci-make-bin/ && chmod +x \"/opt/cwci-make-bin/$(basename \"$_mt\")\" || true; "
+        "done; fi"
+    )
     lines.append("exit 0")
     return "\n".join(lines) + "\n"
 
@@ -715,7 +744,8 @@ def generate_gha_dockerfile(
     lang_extra_pkgs: set[str] = set()
     if "java" in tools:
         lang_extra_pkgs.update(("fontconfig", "fonts-dejavu-core"))
-    if "php" in tools:
+    php_needs_84 = "php" in tools and str(eco.get("php_version") or "8.3").startswith("8.4")
+    if "php" in tools and not php_needs_84:
         lang_extra_pkgs.update((
             "php-cli", "php-xml", "php-mbstring", "php-curl", "php-sqlite3", "php-zip", "php-gd", "php-intl",
             "php-bcmath", "php-mysql", "php-pgsql", "php-ldap", "php-soap", "php-gmp", "php-redis", "php-imagick",
@@ -731,6 +761,22 @@ def generate_gha_dockerfile(
         + apt_direct + "apt-get install -y --no-install-recommends " + " ".join(shared_base_pkgs)
         + " && rm -rf /var/lib/apt/lists/*",
     ]
+    if php_needs_84:
+        php84_pkgs = (
+            "php8.4-cli php8.4-xml php8.4-mbstring php8.4-curl php8.4-sqlite3 php8.4-zip php8.4-gd "
+            "php8.4-intl php8.4-bcmath php8.4-mysql php8.4-pgsql php8.4-ldap php8.4-soap php8.4-gmp "
+            "php8.4-redis php8.4-imagick"
+        )
+        common.append(
+            "RUN apt-get -o Acquire::Retries=5 update && "
+            "apt-get install -y --no-install-recommends software-properties-common gnupg2 && "
+            "LC_ALL=C.UTF-8 add-apt-repository -y ppa:ondrej/php && "
+            "apt-get -o Acquire::Retries=5 update && "
+            f"VALID_PHP=''; for p in {php84_pkgs}; do apt-cache show \"$p\" >/dev/null 2>&1 && VALID_PHP=\"$VALID_PHP $p\"; done; "
+            "([ -z \"$VALID_PHP\" ] || apt-get install -y --no-install-recommends $VALID_PHP) && "
+            "(update-alternatives --set php /usr/bin/php8.4 || ln -sf /usr/bin/php8.4 /usr/bin/php || true) && "
+            "rm -rf /var/lib/apt/lists/*"
+        )
     if extra_pkgs:
         quoted_extra = " ".join(shlex.quote(p) for p in extra_pkgs)
         common.append(
