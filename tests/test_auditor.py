@@ -1297,9 +1297,14 @@ jobs:
             root = Path(tmp)
             pdir = root / "harvest" / "pairs" / "uiua-lang__uiua" / "aaaa_bbbb_1"
             pdir.mkdir(parents=True)
-            patch_p = pdir / "repair.patch"
-            patch_p.write_text("diff --git a/src/a.rs b/src/a.rs\n", encoding="utf-8")
-            (pdir / "task.json").write_text(
+            patch_p = pdir / "comparison-excerpts.diff"
+            patch_p.write_text(
+                "diff --git a/src/vm.rs b/src/vm.rs\n@@ -1 +1 @@\n-a\n+b\n"
+                "diff --git a/src/compile.rs b/src/compile.rs\n@@ -1 +1 @@\n-a\n+b\n"
+                "diff --git a/src/array.rs b/src/array.rs\n@@ -1 +1 @@\n-a\n+b\n",
+                encoding="utf-8",
+            )
+            (pdir / "candidate.json").write_text(
                 json.dumps({
                     "repository": "uiua-lang/uiua",
                     "wrong": "a" * 40,
@@ -1307,6 +1312,7 @@ jobs:
                     "stars": 5000,
                     "changed": {"src/vm.rs": 40, "src/compile.rs": 35, "src/array.rs": 25},
                     "patch": str(patch_p),
+                    "developer_effective_line_ceiling": 100,
                     "workflows": [{"workflow": ".github/workflows/ci.yml", "wrong_run": 1, "right_run": 2, "right_attempt": 1}],
                 }),
                 encoding="utf-8",
