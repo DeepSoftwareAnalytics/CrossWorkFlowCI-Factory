@@ -1997,7 +1997,7 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         from cwci import gha_packager
         import inspect
 
-        self.assertLessEqual(gha_packager.MAX_SINGLE_BUILD_SEC, 900)
+        self.assertLessEqual(gha_packager.MAX_SINGLE_BUILD_SEC, 2700)
         self.assertGreaterEqual(gha_packager.MAX_HEAVY_BUILD_SEC, 1800)
         self.assertLessEqual(gha_packager.MAX_HEAVY_BUILD_SEC, 3600)
         self.assertLessEqual(gha_packager.MAX_GHA_REPAIR_ROUNDS, 2)
@@ -2012,7 +2012,7 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         self.assertIn("timeout 180 cargo fetch", warm_sh)
         rec_src = inspect.getsource(gha_packager.record_once_freeze_image)
         self.assertNotIn("testClasses", rec_src)
-        self.assertIn("single_build_exceeded_15m_budget", rec_src)
+        self.assertIn("single_build_exceeded_budget", rec_src)
 
     def test_v660_local_actions_out_dir_terminal_upload_artifact_bun_and_pnpm11(self) -> None:
         from cwci.gha_engine.normalizer import normalize_repo_workflows
@@ -2771,6 +2771,35 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         src = inspect.getsource(gha_packager.build_auto_test_probe)
         self.assertIn("in_test_wd", src)
         self.assertIn("working-directory", src)
+
+    def test_v751_45min_cap_apt_conflict_dedup_nocache_retry_and_rustup_link(self) -> None:
+        import inspect
+        from cwci import gha_packager
+
+        # 1. Unified 45-minute (2700s) single-task build cap default
+        self.assertEqual(gha_packager.MAX_SINGLE_BUILD_SEC, 2700)
+        self.assertEqual(gha_packager.MAX_HEAVY_BUILD_SEC, 2700)
+
+        # 2. Mutually-conflicting Ubuntu 24.04 apt packages are deduplicated
+        resolved = gha_packager._resolve_apt_conflicts(
+            {"libappindicator3-dev", "libayatana-appindicator3-dev", "libappindicator3-1", "libayatana-appindicator3-1", "libgtk-3-dev"}
+        )
+        self.assertIn("libayatana-appindicator3-dev", resolved)
+        self.assertNotIn("libappindicator3-dev", resolved)
+        self.assertIn("libayatana-appindicator3-1", resolved)
+        self.assertNotIn("libappindicator3-1", resolved)
+        self.assertIn("libgtk-3-dev", resolved)
+
+        resolved_db = gha_packager._resolve_apt_conflicts({"mariadb-client", "mysql-client", "default-mysql-client"})
+        self.assertEqual(resolved_db, {"mariadb-client"})
+
+        # 3. Toolchains build includes --no-cache retry after DOCKER_BUILDKIT=0 cache race
+        bsrc = inspect.getsource(gha_packager.build_gha_image)
+        self.assertIn('"--no-cache"', bsrc)
+
+        # 4. Rust warm script registers `stable` via `rustup toolchain link stable`
+        wscript = gha_packager._build_warm_script({"tools": {"rust": "1.97.0"}, "go_mod_dirs": [], "pkg_json_dirs": []})
+        self.assertIn("rustup toolchain link stable", wscript)
 
 
 if __name__ == "__main__":

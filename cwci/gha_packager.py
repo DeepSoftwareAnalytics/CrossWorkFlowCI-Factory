@@ -180,8 +180,8 @@ GHA_REPAIRABLE_STATUSES = {
     "developer_unexpected_reward",
     "historical_diagnostic_mismatch",
 }
-MAX_SINGLE_BUILD_SEC = int(os.environ.get("CWCI_MAX_SINGLE_BUILD_SEC", "900") or 900)
-MAX_HEAVY_BUILD_SEC = int(os.environ.get("CWCI_MAX_HEAVY_BUILD_SEC", "3600") or 3600)
+MAX_SINGLE_BUILD_SEC = int(os.environ.get("CWCI_MAX_SINGLE_BUILD_SEC", "2700") or 2700)
+MAX_HEAVY_BUILD_SEC = int(os.environ.get("CWCI_MAX_HEAVY_BUILD_SEC", "2700") or 2700)
 MAX_GHA_REPAIR_ROUNDS = int(os.environ.get("CWCI_MAX_GHA_REPAIR_ROUNDS", "2") or 2)
 MAX_GHA_SAME_SIG_RETRIES = 1
 
@@ -228,6 +228,23 @@ def _git_show_text(repo_git: Path, sha: str, rel: str, limit: int = 65536) -> st
     if res.returncode != 0:
         return ""
     return res.stdout[:limit].decode("utf-8", errors="replace")
+
+
+def _resolve_apt_conflicts(apt_pkgs: set[str] | list[str]) -> set[str]:
+    """Drop mutually-conflicting Ubuntu 24.04 apt packages before single-shot apt-get install."""
+    out = set(apt_pkgs)
+    # Ubuntu 24.04 (noble): libayatana-appindicator3-dev Conflicts: libappindicator3-dev
+    if "libayatana-appindicator3-dev" in out and "libappindicator3-dev" in out:
+        out.discard("libappindicator3-dev")
+    if "libayatana-appindicator3-1" in out and "libappindicator3-1" in out:
+        out.discard("libappindicator3-1")
+    # mariadb-client Conflicts: mysql-client / default-mysql-client
+    if "mariadb-client" in out:
+        out.discard("mysql-client")
+        out.discard("default-mysql-client")
+    elif "mysql-client" in out:
+        out.discard("default-mysql-client")
+    return out
 
 
 def _extract_apt_packages_from_workflows(wf_texts: dict[str, str]) -> list[str]:
@@ -440,6 +457,8 @@ def detect_repo_ecosystems(
                     ))
                     break
 
+    apt_pkgs = _resolve_apt_conflicts(apt_pkgs)
+
     return {
         "tools": tools,
         "primary": order[0] if order else "python",
@@ -495,8 +514,8 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
         lines.append("echo '[cwci-gha-warm] Warming Cargo crates...'")
         lines.append(
             "_r_tc=$(ls -d /usr/local/rustup/toolchains/*-x86_64-unknown-linux-gnu 2>/dev/null | grep -v '/stable-' | head -n 1); "
-            "if [ -n \"$_r_tc\" ] && [ ! -e /usr/local/rustup/toolchains/stable-x86_64-unknown-linux-gnu ]; then "
-            "ln -sfn \"$_r_tc\" /usr/local/rustup/toolchains/stable-x86_64-unknown-linux-gnu; fi"
+            "if [ -n \"$_r_tc\" ] && [ ! -e /usr/local/rustup/toolchains/stable ]; then "
+            "(rustup toolchain link stable \"$_r_tc\" 2>/dev/null || ln -sfn \"$_r_tc\" /usr/local/rustup/toolchains/stable-x86_64-unknown-linux-gnu); fi"
         )
         lines.append(
             "if grep -rqE 'llvm-cov|grcov|tarpaulin' .github/workflows 2>/dev/null; then "
@@ -2633,7 +2652,7 @@ echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitiz
             if enable_rec_dood:
                 _reap_record_service_resources(run_id, cname)
             raise PrimaryRecordFailedError(
-                f"single_build_exceeded_15m_budget: Record-Once exceeded {eff_exec_timeout}s wall-clock cap"
+                f"single_build_exceeded_budget: Record-Once exceeded {eff_exec_timeout}s wall-clock cap"
             ) from exc
         if enable_rec_dood:
             _reap_record_service_resources(run_id, cname)
@@ -3943,7 +3962,7 @@ def build_gha_image(
     matrix_pin = extract_auto_matrix_pin(dest, all_wfs, jobs_map, candidates)
     eco = detect_repo_ecosystems(dest / "source.git", row["wrong"], wf_texts, candidates)
     if repair_doc.get("extra_apt_packages"):
-        eco["apt_packages"] = sorted(set(eco.get("apt_packages") or []) | set(repair_doc["extra_apt_packages"]))
+        eco["apt_packages"] = sorted(_resolve_apt_conflicts(set(eco.get("apt_packages") or []) | set(repair_doc["extra_apt_packages"])))
 
     # Ensure `.github/actions` is extracted into sparse-checked-out `wrong/` and `right/` before normalization
     _ensure_local_actions_extracted(dest / "source.git", row["wrong"], dest / "wrong")
@@ -4184,7 +4203,7 @@ def build_gha_image(
                         common["reused_sibling_base"] = sibling_tag
                         log.write(f"[cwci-gha] Reusing warm same-repo sibling base image {sibling_tag} (0s toolchains, warm dep caches!)\n")
                     else:
-                        tc_timeout = min(480, _rem_build_sec(360))
+                        tc_timeout = min(600, _rem_build_sec(360))
                         try:
                             subprocess.run(
                                 ["docker", "build", "--pull=false", "--progress=plain", "--target", "toolchains",
@@ -4193,12 +4212,21 @@ def build_gha_image(
                             )
                         except subprocess.CalledProcessError:
                             log.write("[cwci-gha] DOCKER_BUILDKIT=1 failed; retrying with DOCKER_BUILDKIT=0 using local cache...\n")
-                            subprocess.run(
-                                ["docker", "build", "--pull=false", "--target", "toolchains",
-                                 "-t", base_tag, str(context)],
-                                stdout=log, stderr=subprocess.STDOUT, check=True, timeout=min(480, _rem_build_sec(360)),
-                                env={**os.environ, "DOCKER_BUILDKIT": "0"},
-                            )
+                            try:
+                                subprocess.run(
+                                    ["docker", "build", "--pull=false", "--target", "toolchains",
+                                     "-t", base_tag, str(context)],
+                                    stdout=log, stderr=subprocess.STDOUT, check=True, timeout=min(600, _rem_build_sec(360)),
+                                    env={**os.environ, "DOCKER_BUILDKIT": "0"},
+                                )
+                            except subprocess.CalledProcessError:
+                                log.write("[cwci-gha] DOCKER_BUILDKIT=0 cached build failed (stale parent/layer race); retrying with --no-cache...\n")
+                                subprocess.run(
+                                    ["docker", "build", "--pull=false", "--no-cache", "--target", "toolchains",
+                                     "-t", base_tag, str(context)],
+                                    stdout=log, stderr=subprocess.STDOUT, check=True, timeout=min(720, _rem_build_sec(300)),
+                                    env={**os.environ, "DOCKER_BUILDKIT": "0"},
+                                )
                         rec_ctx = package / "gha-rec-base"
                         if rec_ctx.exists():
                             shutil.rmtree(rec_ctx)
@@ -4218,7 +4246,7 @@ def build_gha_image(
                             stdout=log, stderr=subprocess.STDOUT, check=True, timeout=min(90, _rem_build_sec(150)), env=build_env,
                         )
                     rec_wall_budget = _rem_build_sec(90)
-                    default_rc_to = "1680" if is_heavy_hard_task else "540"
+                    default_rc_to = "2100" if is_heavy_hard_task else "1800"
                     cfg_rec_timeout = int(os.environ.get("HARDCI_GHA_RECORD_TIMEOUT", default_rc_to) or default_rc_to)
                     eff_rc_timeout = min(cfg_rec_timeout, max(90, rec_wall_budget - 60))
                     rec_meta: dict[str, Any] = {}
@@ -4262,7 +4290,7 @@ def build_gha_image(
                 subprocess.run(
                     ["docker", "build", "--pull=false", "--progress=plain", "--iidfile", str(package / "gha-image-id"),
                      "-t", tag, str(context)],
-                    stdout=log, stderr=subprocess.STDOUT, check=True, timeout=900, env=build_env,
+                    stdout=log, stderr=subprocess.STDOUT, check=True, timeout=_rem_build_sec(60), env=build_env,
                 )
                 image_id = (package / "gha-image-id").read_text().strip()
             done_doc = dict(common, state="image_ready", tag=tag, image=image_id, warm_mode=warm_mode, finished=time.time())
