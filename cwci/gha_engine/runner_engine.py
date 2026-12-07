@@ -104,8 +104,8 @@ def ensure_airgap_docker_shim(paths: EnginePaths) -> Path:
 REAL_DOCKER="/usr/bin/docker"
 FAST_INNODB_CNF="{paths.fast_innodb_shared_path}"
 RUN_LABEL="${{CWCI_GHA_RUN_ID:-unknown}}"
-JOB_CPUS="${{CWCI_GHA_JOB_CPUS:-4}}"
-JOB_MEM="${{CWCI_GHA_JOB_MEMORY:-12g}}"
+JOB_CPUS="${{CWCI_GHA_JOB_CPUS:-12}}"
+JOB_MEM="${{CWCI_GHA_JOB_MEMORY:-16g}}"
 
 if [ "${{1:-}}" = "pull" ]; then
   img=""

@@ -2596,6 +2596,8 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             txt = shim.read_text(encoding="utf-8")
             self.assertIn("--security-opt seccomp=unconfined", txt)
             self.assertIn("--internal", txt)
+            self.assertIn('JOB_CPUS="${CWCI_GHA_JOB_CPUS:-12}"', txt)
+            self.assertIn('JOB_MEM="${CWCI_GHA_JOB_MEMORY:-16g}"', txt)
 
         pkg_src = (Path(__file__).resolve().parents[1] / "cwci" / "gha_packager.py").read_text(encoding="utf-8")
         self.assertIn('show", f"{row[\'right\']}:package.json"', pkg_src)
