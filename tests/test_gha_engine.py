@@ -2035,7 +2035,7 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         })
         self.assertIn('${CWCI_IN_RECORD_ONCE:-0}" != "1"', warm_sh)
         self.assertIn("--store-dir=/opt/npm-cache/pnpm-store", warm_sh)
-        self.assertIn("timeout 180 cargo fetch", warm_sh)
+        self.assertIn("timeout 300 cargo fetch", warm_sh)
         rec_src = inspect.getsource(gha_packager.record_once_freeze_image)
         self.assertNotIn("testClasses", rec_src)
         self.assertIn("single_build_exceeded_budget", rec_src)
@@ -3149,6 +3149,56 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             )
             self.assertEqual(kept, ["ci.yml"])
             self.assertEqual(jobs_map["ci.yml"], ["test-linux"])
+
+    def test_v765_workflow_setup_extractor_npm_registry_bun_cargo_and_apt_purge(self) -> None:
+        import io
+        import tempfile
+        from cwci import gha_packager
+        from cwci.gha_engine import normalizer
+
+        # 1) R4 stubs `sudo apt-get remove --purge man-db`
+        wf_txt = (
+            "name: CI\non: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n"
+            "      - name: Test deps\n        run: |\n"
+            "          sudo apt-get remove --purge man-db\n"
+            "          uv sync --python 3.13 --extra test --index-url https://pypi.org/simple/\n"
+            "          python -m pip install -e '.[test]' && pytest tests/\n"
+            "          echo $GITHUB_TOKEN && pip install secret-pkg\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "src"
+            (src / ".github" / "workflows").mkdir(parents=True)
+            (src / ".github" / "workflows" / "ci.yml").write_text(wf_txt, encoding="utf-8")
+            out = Path(td) / "norm"
+            normalizer.normalize_repo_workflows(src, out, action_mirror_mode="passthrough")
+            norm_txt = (out / "ci.yml").read_text(encoding="utf-8")
+            self.assertIn("pre-baked toolchain/pkg skipped: sudo apt-get remove --purge man-db", norm_txt)
+
+        # 2) Workflow setup command extractor keeps safe install clauses and drops tests/secrets
+        cmds = gha_packager._extract_workflow_setup_commands({"ci.yml": wf_txt})
+        self.assertIn("uv sync --python 3.13 --extra test --index-url https://pypi.org/simple/", cmds)
+        self.assertIn("python -m pip install -e '.[test]'", cmds)
+        self.assertFalse(any("pytest" in c or "GITHUB_TOKEN" in c or "apt-get" in c for c in cmds))
+
+        # 3) Warm script & Dockerfile: npm registry.npmjs.org, bun persistence, cargo 300s + metadata, workflow_setup_cmds
+        eco = {
+            "tools": {"rust": "1.88", "node": "22"},
+            "order": ["rust", "node"],
+            "has_bun": True,
+            "workflow_setup_cmds": cmds,
+        }
+        sh = gha_packager._build_warm_script(eco)
+        self.assertIn("timeout 300 cargo fetch --locked", sh)
+        self.assertIn("cargo metadata --format-version=1", sh)
+        self.assertIn("npm ci --ignore-scripts --cache /opt/npm-cache --registry=https://registry.npmjs.org", sh)
+        self.assertIn("/opt/eco-cache/bun-global", sh)
+        self.assertIn("Executing extracted workflow setup/install steps", sh)
+
+        with tempfile.TemporaryDirectory() as td:
+            ctx = Path(td)
+            gha_packager.generate_gha_dockerfile(ctx, eco, lambda ref, _log: f"{ref}@sha256:{'b'*64}", io.StringIO())
+            df = (ctx / "Dockerfile").read_text(encoding="utf-8")
+            self.assertIn("/opt/eco-cache/bun/bun /usr/local/bin/bun", df)
 
 
 if __name__ == "__main__":

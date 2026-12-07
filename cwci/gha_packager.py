@@ -316,6 +316,76 @@ AUX_SUBTREE_DIRS = {
 }
 
 
+WORKFLOW_SETUP_CMD_RE = re.compile(
+    r"^(?:uv\s+(?:sync|pip\s+install|tool\s+install)\b|"
+    r"(?:python3?\s+-m\s+)?pip3?\s+install\b|"
+    r"(?:npm\s+(?:ci|install)|pnpm\s+(?:fetch|install)|yarn\s+install|bun\s+install)\b|"
+    r"cargo\s+(?:fetch|install)\b|go\s+(?:mod\s+download|install)\b|"
+    r"(?:composer|poetry)\s+install\b)",
+    re.I,
+)
+WORKFLOW_SETUP_FORBIDDEN_RE = re.compile(
+    r"(?:\$\{\{|\b(?:GITHUB_TOKEN|SECRET|PASSWORD|API_KEY|NPM_TOKEN|PYPI_TOKEN)\b|"
+    r"\brm\s+-rf\s+/|\|\s*(?:sudo\s+)?(?:ba)?sh\b|"
+    r"\b(?:pytest|cargo\s+(?:test|nextest)|go\s+test|vitest|jest|playwright|cypress)\b)",
+    re.I,
+)
+
+
+def _extract_workflow_setup_commands(wf_texts: dict[str, str]) -> list[str]:
+    """Extract safe dependency/setup install commands from retained workflow `run:` steps."""
+    cmds: list[str] = []
+    seen: set[str] = set()
+    for txt in (wf_texts or {}).values():
+        try:
+            doc = yaml.safe_load(txt)
+        except Exception:
+            continue
+        if not isinstance(doc, dict):
+            continue
+        for jdef in (doc.get("jobs") or {}).values():
+            if not isinstance(jdef, dict):
+                continue
+            job_wd = str(((jdef.get("defaults") or {}).get("run") or {}).get("working-directory") or "").strip()
+            for st in (jdef.get("steps") or []):
+                if not isinstance(st, dict) or not isinstance(st.get("run"), str):
+                    continue
+                step_wd = str(st.get("working-directory") or job_wd).strip()
+                if "${{" in step_wd or step_wd.startswith("/") or ".." in step_wd.split("/"):
+                    step_wd = ""
+                # Join backslash line continuations
+                raw_lines: list[str] = []
+                buf = ""
+                for ln in st["run"].splitlines():
+                    s = ln.strip()
+                    if not s or s.startswith("#"):
+                        continue
+                    if s.endswith("\\"):
+                        buf += s[:-1].rstrip() + " "
+                    else:
+                        raw_lines.append((buf + s).strip())
+                        buf = ""
+                if buf.strip():
+                    raw_lines.append(buf.strip())
+                for seg in raw_lines:
+                    # Split simple `&&` chains so we only keep safe install clauses
+                    for clause in re.split(r"\s*&&\s*", seg):
+                        c = re.sub(r"^sudo\s+", "", clause.strip())
+                        if not c or len(c) > 260:
+                            continue
+                        if WORKFLOW_SETUP_FORBIDDEN_RE.search(c):
+                            continue
+                        if not WORKFLOW_SETUP_CMD_RE.match(c):
+                            continue
+                        full_cmd = f"cd {shlex.quote(step_wd)} && {c}" if step_wd else c
+                        if full_cmd not in seen:
+                            seen.add(full_cmd)
+                            cmds.append(full_cmd)
+                            if len(cmds) >= 12:
+                                return cmds
+    return cmds
+
+
 def _is_aux_subtree_path(rel_path: str) -> bool:
     parts = [p.lower() for p in Path(rel_path).parts[:-1]]
     return any(p in AUX_SUBTREE_DIRS for p in parts)
@@ -510,6 +580,7 @@ def detect_repo_ecosystems(
         "apt_packages": sorted(apt_pkgs),
         "go_mod_dirs": sorted({str(Path(f).parent) for f in files if Path(f).name == "go.mod"})[:12],
         "pkg_json_dirs": sorted({str(Path(f).parent) for f in files if Path(f).name == "package.json" and "node_modules" not in f})[:8],
+        "workflow_setup_cmds": _extract_workflow_setup_commands(wf_texts),
     }
 
 
@@ -611,7 +682,8 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
             "for _ctoml in $(find . -maxdepth 4 -name Cargo.toml -not -path '*/target/*' -not -path '*/node_modules/*' -not -path '*/.git/*' 2>/dev/null | sort | head -n 8); do "
             "_cdir=$(dirname \"$_ctoml\"); "
             "if [ \"$_cdir\" = \".\" ] || [ -f \"$_cdir/Cargo.lock\" ] || grep -q '^\\[workspace\\]' \"$_ctoml\" 2>/dev/null; then "
-            "(cd \"$_cdir\" && { timeout 180 cargo fetch --locked; _crc=$?; [ \"$_crc\" -eq 0 ] || [ \"$_crc\" -eq 124 ] || timeout 120 cargo fetch || true; }); "
+            "(cd \"$_cdir\" && { timeout 300 cargo fetch --locked; _crc=$?; [ \"$_crc\" -eq 0 ] || [ \"$_crc\" -eq 124 ] || timeout 240 cargo fetch || true; "
+            "if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ]; then timeout 90 cargo metadata --format-version=1 >/dev/null 2>&1 || true; fi; }); "
             "fi; done"
         )
         lines.append(
@@ -713,9 +785,8 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
             "if [ \"${CWCI_NPM_ALREADY_WARMED:-0}\" != \"1\" ] || [ \"${CWCI_WARM_DELTA:-0}\" = \"1\" ]; then "
             "for _nl in $(find . -maxdepth 3 -name package-lock.json -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' 2>/dev/null | sort | head -n 6); do "
             "_ndir=$(dirname \"$_nl\"); "
-            "(cd \"$_ndir\" && { timeout 90 npm ci --ignore-scripts --cache /opt/npm-cache; _nrc=$?; "
-            "if [ \"$_nrc\" -eq 124 ]; then timeout 90 npm install --ignore-scripts --cache /opt/npm-cache --registry=https://registry.npmjs.org || true; "
-            "elif [ \"$_nrc\" -ne 0 ]; then timeout 90 npm install --ignore-scripts --cache /opt/npm-cache || true; fi; }); "
+            "(cd \"$_ndir\" && { timeout 120 npm ci --ignore-scripts --cache /opt/npm-cache --registry=https://registry.npmjs.org; _nrc=$?; "
+            "if [ \"$_nrc\" -ne 0 ] && [ \"$_nrc\" -ne 124 ]; then timeout 120 npm install --ignore-scripts --cache /opt/npm-cache --registry=https://registry.npmjs.org || true; fi; }); "
             "done; fi"
         )
     if eco.get("has_cargo_deny"):
@@ -736,8 +807,13 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
         )
     if eco.get("has_bun"):
         lines.append("echo '[cwci-gha-warm] Installing Bun and warming bun cache...'")
-        lines.append("mkdir -p /opt/npm-cache/bun && export BUN_INSTALL_CACHE_DIR=/opt/npm-cache/bun")
-        lines.append("if ! command -v bun >/dev/null 2>&1; then (timeout 90 npm install -g bun || true); fi")
+        lines.append("mkdir -p /opt/npm-cache/bun /opt/eco-cache/bun && export BUN_INSTALL_CACHE_DIR=/opt/npm-cache/bun")
+        lines.append(
+            "if ! command -v bun >/dev/null 2>&1; then "
+            "(timeout 90 npm install -g --prefix /opt/eco-cache/bun-global bun && ln -sfn /opt/eco-cache/bun-global/bin/bun /opt/eco-cache/bun/bun && ln -sfn /opt/eco-cache/bun/bun /usr/local/bin/bun) || "
+            "(timeout 90 npm install -g --prefix /opt/eco-cache/bun-global --registry=https://registry.npmjs.org bun && ln -sfn /opt/eco-cache/bun-global/bin/bun /opt/eco-cache/bun/bun && ln -sfn /opt/eco-cache/bun/bun /usr/local/bin/bun) || true; fi"
+        )
+        lines.append('export PATH="/opt/eco-cache/bun:$PATH"')
         lines.append(
             "if command -v bun >/dev/null 2>&1; then "
             "for _bl in $(find . -maxdepth 3 \\( -name bun.lock -o -name bun.lockb \\) -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' 2>/dev/null | sort); do "
@@ -777,6 +853,14 @@ fi""")
         "[ -f \"$_mt\" ] && cp -f \"$_mt\" /opt/cwci-make-bin/ && chmod +x \"/opt/cwci-make-bin/$(basename \"$_mt\")\" || true; "
         "done; fi"
     )
+    wf_setup_cmds = eco.get("workflow_setup_cmds") or []
+    if wf_setup_cmds:
+        lines.append("if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ]; then echo '[cwci-gha-warm] Executing extracted workflow setup/install steps...'; fi")
+        for wcmd in wf_setup_cmds[:12]:
+            lines.append(
+                f"if [ \"${{CWCI_WARM_DELTA:-0}}\" != \"1\" ]; then "
+                f"(npm_config_registry=https://registry.npmjs.org UV_PYTHON_DOWNLOADS=automatic timeout 180 bash -c {shlex.quote(wcmd)} || true); fi"
+            )
     lines.append("exit 0")
     return "\n".join(lines) + "\n"
 
@@ -1038,7 +1122,10 @@ def generate_gha_dockerfile(
         final_stage.append("COPY --from=warm /opt/go-build-cache/ /opt/go-build-cache/")
     if "node" in tools or eco.get("has_pnpm") or eco.get("has_yarn") or eco.get("has_bun"):
         final_stage.append("COPY --from=warm /opt/npm-cache/ /opt/npm-cache/")
-        final_stage.append("RUN [ ! -x /opt/eco-cache/pnpm/pnpm ] || ln -sfn /opt/eco-cache/pnpm/pnpm /usr/local/bin/pnpm")
+        final_stage.append(
+            "RUN ([ ! -x /opt/eco-cache/pnpm/pnpm ] || ln -sfn /opt/eco-cache/pnpm/pnpm /usr/local/bin/pnpm) && "
+            "([ ! -x /opt/eco-cache/bun/bun ] || ln -sfn /opt/eco-cache/bun/bun /usr/local/bin/bun)"
+        )
     if "python" in tools:
         final_stage.append("COPY --from=warm /opt/wheels/ /opt/wheels/")
         final_stage.append("COPY --from=warm /opt/pip-cache/ /opt/pip-cache/")

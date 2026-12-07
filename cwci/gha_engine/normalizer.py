@@ -555,7 +555,7 @@ def _normalize_steps(
                     if not online_record_mode and re.match(
                         r"^(rustup\s+(show active-toolchain \|\||toolchain install|component add|target add|override|update)"
                         r"|cargo \+beta\b"
-                        r"|sudo\s+apt(?:-get)?\s+(update|install)\b|apt(?:-get)?\s+(update|install)\b"
+                        r"|sudo\s+apt(?:-get)?\s+(update|install|remove|purge)\b|apt(?:-get)?\s+(update|install|remove|purge)\b"
                         r"|sudo\s+apt-add-repository\b|apt-add-repository\b"
                         r"|sudo\s+dpkg\s+--add-architecture\b|dpkg\s+--add-architecture\b"
                         r"|curl\s+[^\n|]*\|\s*(?:sudo\s+)?(?:ba)?sh\b"
