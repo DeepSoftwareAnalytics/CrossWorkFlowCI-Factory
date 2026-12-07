@@ -1618,6 +1618,34 @@ def _has_sibling_image_ready(repo: str) -> bool:
     return False
 
 
+def _load_build_ready_rows(store: Path) -> list[dict]:
+    """Load build_ready rows from queue.json plus optional curated salvage_build_ready.json."""
+    q = store / "queue.json"
+    base_rows = list(read(q).get("build_ready", [])) if q.exists() else []
+    salvage_path = store / "salvage_build_ready.json"
+    if not salvage_path.is_file():
+        return base_rows
+    try:
+        extra = json.loads(salvage_path.read_bytes())
+    except Exception:
+        return base_rows
+    if not isinstance(extra, list):
+        return base_rows
+    seen = {pair_key(r) for r in base_rows if isinstance(r, dict) and r.get("repository") and r.get("wrong") and r.get("right")}
+    merged = list(base_rows)
+    for row in extra:
+        if not isinstance(row, dict) or not (row.get("repository") and row.get("wrong") and row.get("right")):
+            continue
+        k = pair_key(row)
+        if k in seen:
+            continue
+        seen.add(k)
+        tagged = dict(row)
+        tagged.setdefault("salvage_override", True)
+        merged.append(tagged)
+    return merged
+
+
 def run_image_queue(follow, *, workers_override=None, boost=False):
     running, running_cats, seen = {}, {}, {}
     raw_w = int(workers_override) if workers_override else int(os.environ.get("HARDCI_BUILD_WORKERS", "6"))
@@ -1686,19 +1714,21 @@ def run_image_queue(follow, *, workers_override=None, boost=False):
             pass
             flaky_blocked = blocked_repos(STORE.parent)
             pending_rows = []
-            for row in read(q)["build_ready"] if q.exists() else []:
-                if not core.repo_in_shard(row["repository"]):
+            for row in _load_build_ready_rows(STORE):
+                is_salvage = bool(row.get("salvage_override"))
+                if not is_salvage and not core.repo_in_shard(row["repository"]):
                     continue
                 min_b_lines = int(os.environ.get("CWCI_MIN_BUILD_NON_TEST_LINES", "80") or 0)
                 min_b_files = int(os.environ.get("CWCI_MIN_BUILD_NON_TEST_FILES", "2") or 0)
-                if row.get("non_test_lines_count") is not None and min_b_lines > 0 and int(row.get("non_test_lines_count") or 0) < min_b_lines:
+                if not is_salvage and row.get("non_test_lines_count") is not None and min_b_lines > 0 and int(row.get("non_test_lines_count") or 0) < min_b_lines:
                     continue
-                if row.get("non_test_files_count") is not None and min_b_files > 0 and int(row.get("non_test_files_count") or 0) < min_b_files:
+                if not is_salvage and row.get("non_test_files_count") is not None and min_b_files > 0 and int(row.get("non_test_files_count") or 0) < min_b_files:
                     continue
                 # Triple-fail historical filter: zero-test-edit (`tL==0`) + single-job + non-kernel + <350L tasks
                 # historically pass 100% across all 3 GLM-5.3 settings; skip to reserve build slots for harder tasks.
                 if (
-                    os.environ.get("CWCI_SKIP_ZERO_TEST_SINGLE_JOB_EASY", "1") == "1"
+                    not is_salvage
+                    and os.environ.get("CWCI_SKIP_ZERO_TEST_SINGLE_JOB_EASY", "1") == "1"
                     and row.get("test_lines_count") is not None
                     and int(row.get("test_lines_count") or 0) == 0
                     and not row.get("multi_failed_jobs")
@@ -2148,7 +2178,7 @@ def run_eval_queue(cli, follow, workers=6):
                     except Exception:
                         logging.exception("Harbor evaluation failed for %s", key)
                     del active[key]
-            rows = read(STORE / "queue.json").get("build_ready", [])
+            rows = _load_build_ready_rows(STORE)
             pass
             flaky_blocked = blocked_repos(STORE.parent)
             curr_cpu = _read_proc_stat_cpu()
