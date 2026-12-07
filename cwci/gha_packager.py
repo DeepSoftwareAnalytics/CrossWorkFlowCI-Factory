@@ -37,11 +37,16 @@ from cwci.gha_engine.normalizer import (
     normalize_repo_workflows,
 )
 
-UBUNTU_2404_APT_MIRROR = (
-    "sed -i 's|http://archive.ubuntu.com/ubuntu|http://mirrors.aliyun.com/ubuntu|g; "
-    "s|http://security.ubuntu.com/ubuntu|http://mirrors.aliyun.com/ubuntu|g' "
-    "/etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list 2>/dev/null || true"
-)
+def _ubuntu_apt_mirror_cmd() -> str:
+    mirror = os.environ.get("CWCI_UBUNTU_MIRROR", "http://mirrors.aliyun.com/ubuntu").strip().rstrip("/")
+    return (
+        f"sed -i 's|http://archive.ubuntu.com/ubuntu|{mirror}|g; "
+        f"s|http://security.ubuntu.com/ubuntu|{mirror}|g' "
+        "/etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list 2>/dev/null || true"
+    )
+
+
+UBUNTU_2404_APT_MIRROR = _ubuntu_apt_mirror_cmd()
 
 MAX_VERIFIER_SEC = float(os.environ.get("HARDCI_MAX_VERIFIER_SEC", "1500.0"))
 
@@ -892,7 +897,7 @@ def generate_gha_dockerfile(
         f"FROM {pins[ubuntu_ref]} AS toolchains",
         "ENV DEBIAN_FRONTEND=noninteractive",
         "WORKDIR /app",
-        "RUN " + UBUNTU_2404_APT_MIRROR + " && " + apt_direct + "apt-get -o Acquire::Retries=5 update && "
+        "RUN " + _ubuntu_apt_mirror_cmd() + " && " + apt_direct + "apt-get -o Acquire::Retries=5 update && "
         + apt_direct + "apt-get install -y --no-install-recommends " + " ".join(shared_base_pkgs)
         + " && rm -rf /var/lib/apt/lists/*",
     ]
