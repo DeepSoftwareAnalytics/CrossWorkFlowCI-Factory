@@ -1202,10 +1202,15 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             folder.mkdir(parents=True)
             (folder / "READY").touch()
             self.assertEqual(gha_packager._dependency_seed_mount(row), ["-v", f"{folder}:/_cwci_seed:ro"])
-            routes = gha_packager._warm_no_proxy("localhost,pypi.org").split(",")
+            routes = gha_packager._warm_no_proxy("localhost,mirrors.nju.edu.cn,pypi.org,static.crates.io").split(",")
             self.assertIn("localhost", routes)
-            self.assertIn("static.crates.io", routes)
-            self.assertEqual(routes.count("pypi.org"), 1)
+            self.assertIn("mirrors.nju.edu.cn", routes)
+            self.assertNotIn("static.crates.io", routes)
+            self.assertNotIn("pypi.org", routes)
+            with patch.dict(os.environ, {"CWCI_WARM_DIRECT_PACKAGE_HOSTS": "1"}):
+                direct_routes = gha_packager._warm_no_proxy("localhost,pypi.org").split(",")
+                self.assertIn("static.crates.io", direct_routes)
+                self.assertEqual(direct_routes.count("pypi.org"), 1)
 
     def test_v620_resolve_container_reachable_proxy_rejects_loopback_traps(self) -> None:
         self.assertEqual(

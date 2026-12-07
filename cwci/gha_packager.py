@@ -1240,7 +1240,7 @@ def select_target_workflows_and_jobs(
             # (e.g. `All tests pass`, `CI Gate / Required`, `Status`, `report-coverage`) never fail offline
             # due to pruned Windows/macOS/RBE matrix legs or missing coverage artifacts.
             _AGG_JOB_RE = re.compile(
-                r"(?:^|[-_ /])(?:cleanup|ci[-_ ]?pass|ci[-_ ]?gate|docs[-_ ]?ci[-_ ]?gate|all[-_ ]?checks|all[-_ ]?jobs|"
+                r"(?:^|[-_ /])(?:cleanup|ci[-_ ]?pass|ci[-_ ]?gate|ci[-_ ]?result|docs[-_ ]?ci[-_ ]?gate|all[-_ ]?checks|all[-_ ]?jobs|"
                 r"all[-_ ]?tests?[-_ ]?pass|merge[-_ ]?gate|required[-_ ]?checks|final[-_ ]?status|summary|"
                 r"report[-_ ]?coverage|merge[-_ ]?coverage|coverage[-_ ]?(?:report|pages)|changeset[-_ ]?validation)(?:$|[-_ /])",
                 re.I,
@@ -2173,7 +2173,14 @@ DIRECT_PACKAGE_HOSTS = (
 
 def _warm_no_proxy(existing: str) -> str:
     entries = [entry.strip() for entry in existing.split(",") if entry.strip()]
-    return ",".join(dict.fromkeys([*entries, *DIRECT_PACKAGE_HOSTS]))
+    # Only bypass proxy for foreign package registries when explicitly opted in;
+    # otherwise github.com / crates.io / pypi.org / npmjs.org / maven MUST use the container proxy
+    # to avoid GFW 0-byte / SSL EOF stalls during dependency warming.
+    if os.environ.get("CWCI_WARM_DIRECT_PACKAGE_HOSTS", "0").strip().lower() in ("1", "true", "yes"):
+        return ",".join(dict.fromkeys([*entries, *DIRECT_PACKAGE_HOSTS]))
+    direct_set = set(DIRECT_PACKAGE_HOSTS)
+    cleaned = [e for e in entries if e not in direct_set]
+    return ",".join(dict.fromkeys(cleaned))
 
 
 def _dependency_seed_mount(row):
@@ -2205,12 +2212,13 @@ def _java_proxy_tool_options(proxy_url: str) -> str:
     p = urlparse(proxy_url)
     if not p.hostname or not p.port:
         return ""
+    non_proxy = ["localhost", "127.0.0.1", "maven.aliyun.com", "*.aliyun.com", "mirrors.cloud.tencent.com"]
+    if os.environ.get("CWCI_WARM_DIRECT_PACKAGE_HOSTS", "0").strip().lower() in ("1", "true", "yes"):
+        non_proxy.extend(suffix for host in DIRECT_PACKAGE_HOSTS for suffix in (host, "*." + host))
     return (
         f"-Dhttp.proxyHost={p.hostname} -Dhttp.proxyPort={p.port} "
         f"-Dhttps.proxyHost={p.hostname} -Dhttps.proxyPort={p.port} "
-        "-Dhttp.nonProxyHosts=localhost|127.0.0.1|" + "|".join(
-            suffix for host in DIRECT_PACKAGE_HOSTS for suffix in (host, "*." + host)
-        )
+        "-Dhttp.nonProxyHosts=" + "|".join(non_proxy)
     )
 
 
@@ -2353,7 +2361,7 @@ def record_once_freeze_image(
                 _write_record_service_docker_shim(stage_dir / "shim_bin", run_id, cname, ep.fast_innodb_shared_path)
                 enable_rec_dood = True
         base_no_proxy = os.environ.get("no_proxy") or "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
-        cn_bypass = "goproxy.cn,mirrors.aliyun.com,mirrors.cloud.tencent.com,mirrors.ustc.edu.cn,pypi.tuna.tsinghua.edu.cn,registry.npmmirror.com,npmmirror.com,rsproxy.cn,maven.aliyun.com"
+        cn_bypass = "goproxy.cn,mirrors.aliyun.com,mirrors.nju.edu.cn,mirrors.cloud.tencent.com,mirrors.ustc.edu.cn,pypi.tuna.tsinghua.edu.cn,registry.npmmirror.com,npmmirror.com,rsproxy.cn,maven.aliyun.com"
         no_proxy = _warm_no_proxy(base_no_proxy + "," + cn_bypass)
 
         overrides: dict[str, str] = {
@@ -4568,7 +4576,7 @@ def build_gha_image(
             else:
                 proxy_url = _resolve_container_reachable_proxy()
                 base_no_proxy = os.environ.get("no_proxy") or "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
-                cn_bypass = "goproxy.cn,mirrors.aliyun.com,mirrors.cloud.tencent.com,mirrors.ustc.edu.cn,pypi.tuna.tsinghua.edu.cn,registry.npmmirror.com,npmmirror.com,rsproxy.cn,maven.aliyun.com"
+                cn_bypass = "goproxy.cn,mirrors.aliyun.com,mirrors.nju.edu.cn,mirrors.cloud.tencent.com,mirrors.ustc.edu.cn,pypi.tuna.tsinghua.edu.cn,registry.npmmirror.com,npmmirror.com,rsproxy.cn,maven.aliyun.com"
                 build_no_proxy = _warm_no_proxy(base_no_proxy + "," + cn_bypass)
                 df_build_args = [
                     "--build-arg", f"CWCI_GHA_PRECOMPILE_DEPS={_resolve_precompile_deps_flag()}",
