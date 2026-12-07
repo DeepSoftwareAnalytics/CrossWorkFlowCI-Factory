@@ -104,7 +104,7 @@ def ensure_airgap_docker_shim(paths: EnginePaths) -> Path:
 REAL_DOCKER="/usr/bin/docker"
 FAST_INNODB_CNF="{paths.fast_innodb_shared_path}"
 RUN_LABEL="${{CWCI_GHA_RUN_ID:-unknown}}"
-JOB_CPUS="${{CWCI_GHA_JOB_CPUS:-12}}"
+JOB_CPUS="${{CWCI_GHA_JOB_CPUS:-24}}"
 JOB_MEM="${{CWCI_GHA_JOB_MEMORY:-16g}}"
 
 if [ "${{1:-}}" = "pull" ]; then
@@ -130,13 +130,18 @@ elif [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "prune" ]; then
 
 elif [ "${{1:-}}" = "create" ]; then
   is_mysql_db=0
+  is_job_img=0
   for a in "${{@:2}}"; do
     case "$a" in
       mariadb:*|mysql:*|*/mariadb:*|*/mysql:*) is_mysql_db=1 ;;
+      hardci-gha:*|*/hardci-gha:*) is_job_img=1 ;;
     esac
   done
   shift 1
   extra_args=(--label cwci.gha=1 --label "cwci.gha.run=$RUN_LABEL" --cpus "$JOB_CPUS" --memory "$JOB_MEM" --sysctl net.ipv6.conf.lo.disable_ipv6=0 --security-opt seccomp=unconfined)
+  if [ "$is_job_img" = "1" ]; then
+    extra_args+=(--cap-drop=DAC_OVERRIDE --cap-drop=DAC_READ_SEARCH)
+  fi
   if [ -n "${{CWCI_GHA_JOB_CACHE_DIR:-}}" ] && [ -d "${{CWCI_GHA_JOB_CACHE_DIR}}" ]; then
     extra_args+=(-v "${{CWCI_GHA_JOB_CACHE_DIR}}:/_cwci_job_cache")
   fi

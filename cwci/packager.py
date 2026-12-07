@@ -2298,9 +2298,26 @@ def run_eval_queue(cli, follow, workers=6):
                 if prior_exec_errs >= 3:
                     reclaimable.append((cfg, cfg["image"], False))
                     continue
-                # Two-stage gating: verify nop reproduces the historical failure before spending repair slots.
+                # Parallel nop + oracle for gha-runner (2x wall-clock speedup on admission) when enabled;
+                # fallback to two-stage nop-first gating when CWCI_PARALLEL_NOP_ORACLE=0 or legacy engine.
+                parallel_nop_oracle = (
+                    cfg.get("engine") == "gha-runner"
+                    and os.environ.get("CWCI_PARALLEL_NOP_ORACLE", "1") == "1"
+                )
                 nop_receipt = jobs / "nop.json"
-                if due(nop_receipt):
+                if parallel_nop_oracle:
+                    if nop_receipt.exists() and not retryable(nop_receipt):
+                        try:
+                            from cwci import gha_packager
+                            nop_ok = gha_packager.assess_gha_side("nop", 0, jobs, cfg) == "ok"
+                        except (OSError, KeyError, ValueError):
+                            nop_ok = False
+                        if not nop_ok:
+                            finalize(task, jobs, cfg, campaign)
+                            reclaimable.append((cfg, cfg["image"], accepted.exists()))
+                            continue
+                    next_roles = tuple(r for r in roles if due(jobs / (r + ".json")))
+                elif due(nop_receipt):
                     next_roles = ("nop",)
                 elif retryable(nop_receipt) or (jobs, "nop") in active or (jobs, "nop") in inherited or not nop_receipt.exists():
                     next_roles = ()
@@ -2327,9 +2344,11 @@ def run_eval_queue(cli, follow, workers=6):
                         continue
                     next_roles = tuple(r for r in roles[1:] if due(jobs / (r + ".json")))
                 in_use_ids.add(cfg["image"])
+                seen_cand_keys = {c[3] for c in candidates}
                 for agent in next_roles:
                     key = (jobs, agent)
-                    if key not in active and key not in inherited:
+                    if key not in active and key not in inherited and key not in seen_cand_keys:
+                        seen_cand_keys.add(key)
                         target = Path(cfg["developer_task"]) if agent == "developer" else task
                         candidates.append((pair[0], len(plan) or 999, task.name, key, target, agent, jobs))
             for rec_cfg, rec_id, rec_acc in reclaimable:

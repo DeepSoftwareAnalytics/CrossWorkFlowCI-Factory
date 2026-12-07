@@ -854,7 +854,7 @@ class SourceScopeTest(unittest.TestCase):
             services=("pgvector/pgvector:pg16",),
         )
         self.assertTrue(sig_pg["has_service_sidecar"])
-        self.assertIn("Triple-Zero 0/0/0", queue.RUBRIC)
+        self.assertIn("Golden-Tier Engineering Bar", queue.RUBRIC)
 
     def test_v712_prompt_packet_preserves_diff_under_huge_source_context(self):
         big_sources = [

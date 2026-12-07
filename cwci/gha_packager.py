@@ -508,8 +508,13 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
         for gd in go_dirs:
             qgd = shlex.quote(gd)
             lines.append(
-                f"if [ -f {qgd}/go.mod ]; then (cd {qgd} && timeout 150 go mod download all || timeout 150 go mod download || true); fi"
+                f"if [ -f {qgd}/go.mod ]; then (cd {qgd} && (timeout 150 go mod download all || timeout 150 go mod download || true)); fi"
             )
+        lines.append(
+            'if [ "${CWCI_GHA_PRECOMPILE_DEPS:-1}" = "1" ] && [ -f go.mod ]; then '
+            'echo "[cwci-gha-warm] Pre-compiling Go build cache (compile-only, no test execution)..."; '
+            '(timeout 120 go test -run=^$ ./... >/dev/null 2>&1 || true); fi'
+        )
     if "rust" in tools:
         lines.append("echo '[cwci-gha-warm] Warming Cargo crates...'")
         lines.append(
@@ -532,6 +537,13 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
             "if [ \"$_cdir\" = \".\" ] || [ -f \"$_cdir/Cargo.lock\" ] || grep -q '^\\[workspace\\]' \"$_ctoml\" 2>/dev/null; then "
             "(cd \"$_cdir\" && (timeout 180 cargo fetch --locked || timeout 180 cargo fetch || true)); "
             "fi; done"
+        )
+        lines.append(
+            'if [ "${CWCI_GHA_PRECOMPILE_DEPS:-1}" = "1" ] && [ -f Cargo.toml ]; then '
+            'echo "[cwci-gha-warm] Pre-compiling Cargo dependency cache into /opt/cargo-target (compile-only, no test execution)..."; '
+            'mkdir -p /opt/cargo-target && '
+            '(CARGO_TARGET_DIR=/opt/cargo-target timeout 180 cargo check --tests --workspace >/dev/null 2>&1 || '
+            'CARGO_TARGET_DIR=/opt/cargo-target timeout 180 cargo check --tests >/dev/null 2>&1 || true); fi'
         )
     if "python" in tools:
         py_ver = str(tools["python"])
@@ -769,7 +781,7 @@ def generate_gha_dockerfile(
     # (2) a tiny repo-specific delta apt layer ONLY for extra packages (5-15s instead of 5-min full apt rebuild!).
     shared_base_pkgs = sorted({
         "build-essential", "ca-certificates", "curl", "git", "iproute2", "jq",
-        "libssl-dev", "make", "pkg-config", "procps", "python3", "python3-dev",
+        "libssl-dev", "make", "nano", "pkg-config", "procps", "python3", "python3-dev",
         "python3-pip", "python3-venv", "unzip", "zip",
     })
     shared_set = set(shared_base_pkgs)

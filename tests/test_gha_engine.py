@@ -2596,7 +2596,7 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             txt = shim.read_text(encoding="utf-8")
             self.assertIn("--security-opt seccomp=unconfined", txt)
             self.assertIn("--internal", txt)
-            self.assertIn('JOB_CPUS="${CWCI_GHA_JOB_CPUS:-12}"', txt)
+            self.assertIn('JOB_CPUS="${CWCI_GHA_JOB_CPUS:-24}"', txt)
             self.assertIn('JOB_MEM="${CWCI_GHA_JOB_MEMORY:-16g}"', txt)
 
         pkg_src = (Path(__file__).resolve().parents[1] / "cwci" / "gha_packager.py").read_text(encoding="utf-8")
@@ -2820,6 +2820,48 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         ]
         ordered = interleave_diverse_rows(rows)
         self.assertEqual(ordered[0]["repository"], "kividbio/kividb")
+
+    def test_v753_dac_override_drop_24cpus_nightly_rustfmt_precompile_and_parallel_eval(self) -> None:
+        import inspect
+        import yaml
+        from cwci import gha_packager, packager
+        from cwci.gha_engine.normalizer import normalize_repo_workflows
+        from cwci.gha_engine.runner_engine import EnginePaths, ensure_airgap_docker_shim
+
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Airgap docker shim defaults to 24 CPUs and drops DAC_OVERRIDE/DAC_READ_SEARCH on job containers only
+            ep = EnginePaths.from_env(root=Path(td) / "rt", shared_work_root=Path(td) / "work")
+            shim_txt = ensure_airgap_docker_shim(ep).read_text(encoding="utf-8")
+            self.assertIn("CWCI_GHA_JOB_CPUS:-24", shim_txt)
+            self.assertIn("--cap-drop=DAC_OVERRIDE --cap-drop=DAC_READ_SEARCH", shim_txt)
+            self.assertIn("hardci-gha:*", shim_txt)
+
+            # 2. Normalizer exports RUSTUP_TOOLCHAIN=nightly when stripping dtolnay/rust-toolchain@nightly
+            repo_dir = Path(td) / "repo"
+            wfd = repo_dir / ".github" / "workflows"
+            wfd.mkdir(parents=True)
+            (wfd / "fmt.yml").write_text(
+                "name: Fmt\non: [push]\njobs:\n  fmt:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - uses: dtolnay/rust-toolchain@nightly\n        with:\n          components: rustfmt\n"
+                "      - run: cargo fmt --all -- --check\n",
+                encoding="utf-8",
+            )
+            out_dir = Path(td) / "norm"
+            normalize_repo_workflows(repo_dir, out_dir, online_record_mode=False)
+            steps = yaml.safe_load((out_dir / "fmt.yml").read_text(encoding="utf-8"))["jobs"]["fmt"]["steps"]
+            self.assertIn("RUSTUP_TOOLCHAIN=nightly", steps[0]["run"])
+
+        # 3. Warm script pre-compiles Rust & Go deps (compile-only, no test execution) and base image includes nano
+        w_rust = gha_packager._build_warm_script({"tools": {"rust": "1.97.0"}, "go_mod_dirs": [], "pkg_json_dirs": []})
+        self.assertIn("cargo check --tests", w_rust)
+        w_go = gha_packager._build_warm_script({"tools": {"go": "1.26"}, "go_mod_dirs": ["."], "pkg_json_dirs": []})
+        self.assertIn("go test -run=^$", w_go)
+        self.assertIn('"nano"', inspect.getsource(gha_packager.generate_gha_dockerfile))
+
+        # 4. Eval queue supports parallel nop + oracle and deduplicates candidate keys
+        ev_src = inspect.getsource(packager.run_eval_queue)
+        self.assertIn("CWCI_PARALLEL_NOP_ORACLE", ev_src)
+        self.assertIn("seen_cand_keys", ev_src)
 
 
 if __name__ == "__main__":

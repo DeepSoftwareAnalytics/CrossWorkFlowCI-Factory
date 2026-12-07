@@ -812,6 +812,16 @@ def _normalize_steps(
                     'mkdir -p "${GRADLE_USER_HOME:-/root/.gradle}/init.d"\n'
                     "printf 'gradle.startParameter.offline = true\\n' > \"${GRADLE_USER_HOME:-/root/.gradle}/init.d/cwci-offline.gradle\"\n"
                 )
+            rust_nightly_lines = ""
+            if base in ("dtolnay/rust-toolchain", "actions-rs/toolchain", "actions-rust-lang/setup-rust-toolchain"):
+                step_with = step.get("with") if isinstance(step.get("with"), dict) else {}
+                req_tc = str(step_with.get("toolchain") or "").strip().lower()
+                if "@nightly" in uses.lower() or req_tc == "nightly" or req_tc.startswith("nightly-"):
+                    rust_nightly_lines = (
+                        'if [ -n "${GITHUB_ENV:-}" ] && ls -d /usr/local/rustup/toolchains/nightly* >/dev/null 2>&1; then\n'
+                        '  echo "RUSTUP_TOOLCHAIN=nightly" >> "$GITHUB_ENV"\n'
+                        "fi\n"
+                    )
             rule_notes.append(f"R4: pre-baked toolchain step `{uses}` (using frozen runner image toolchain)")
             out_steps.append({
                 "name": step.get("name") or f"[hermetic-toolchain] {base}",
@@ -841,6 +851,7 @@ def _normalize_steps(
                     )
                     + uv_py_lines
                     + gradle_offline_lines
+                    + rust_nightly_lines
                     + f"echo '[cwci offline normalizer R4] using pre-baked hermetic toolchain for {uses}'"
                 ),
             })

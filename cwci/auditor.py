@@ -2398,23 +2398,18 @@ Return simple (DO NOT mark hard) whenever ANY of the following high-signal local
    edit repeated across leaf UI/CLI/docs files WITHOUT a non-trivial cross-module side-effect trap (such as compiler/VM
    pass invariants, ABI/memory/bytecode rules, async/concurrency/lifespan races, multi-database SQL dialect divergence,
    watcher/cache invalidation, or cross-package contract coupling).
-5. Minimal CI-Passing Fix Scope (Triple-Zero 0/0/0 Frontier-Model Bar — 50 min / 150 steps): Do NOT judge difficulty
-   by total PR file count or line count! Strip docs (`.md`), baselines (`phpstan-baseline.neon`), snapshots, views/examples,
-   and tests, then ask: **what is the minimal subset of core source files an agent with 50 min / 150 steps and local test
-   execution actually has to edit to turn CI green — EVEN WHEN GIVEN THE FULL FAILURE LOG?**
-   Return decision="simple" whenever ANY of these easy-pass traps apply:
-   - A large feature/merge PR (300–1500+ lines) where the failing CI check can be satisfied by fixing 1–2 routes/handlers,
-     adding a small 30–60 line registration/stub, or updating stale test assertions (e.g. hardcoded migration head checks);
-   - Any single-job local unit-test failure (in-memory SQLite pytest/vitest/go test/cargo test) where running the test
-     command inside the container immediately points to a localized fix in < 4 core non-test files or < 120 substantive lines;
-   - Single-job web app, crawler, plugin registry, markdown editor, CLI wrapper, or SDK/agent-framework test failures (even
-     with 10-20 changed files!) where running `bun test`/`vitest`/`pytest` directly reports assertion mismatches in 1-3 files
-     (empirically these pass 1/1/1 in ~6 min under GLM-5.3 and MUST be marked decision="simple");
-   - Independent/additive edits across files without deep bidirectional state, schema, protocol, or compiler coupling.
-   Mark decision="hard" ONLY when passing CI genuinely requires coordinated multi-component reasoning across >= 4 coupled
-   core non-test modules (>= 150 minimal required non-test lines) OR a live DB/service-sidecar (Postgres/MySQL/Redis/Kafka)
-   schema/RLS/migration/protocol invariant OR a multi-job cross-package cascade / deep compiler-VM-database state machine
-   that will defeat a frontier coding agent (0.0 even with failure logs) within 50 min / 150 steps.
+5. Minimal CI-Passing Fix Scope (Golden-Tier Engineering Bar — targeting ~60-70% frontier pass rate / 30-40% hard 0/0/0 & 0/0/1):
+   Strip docs (`.md`), baselines (`phpstan-baseline.neon`), snapshots, views/examples, and tests, then evaluate the minimal
+   substantive core source repair needed to turn CI green:
+   Return decision="simple" whenever ANY of these trivial traps apply:
+   - A PR where the failing CI check can be satisfied by a tiny localized 1-file fix (< 45 substantive core lines), a
+     1-10 line nil/flag guard, adding a small mechanical registration/stub, or updating stale test assertions only;
+   - Independent/mechanical copy-paste edits or formatting/lint/type-annotation cleanups without real state, protocol,
+     schema, concurrency, compiler/VM, or cross-module contract reasoning.
+   Mark decision="hard" when passing CI genuinely requires substantive multi-component engineering reasoning across
+   >= 2 coupled core non-test modules (>= 60 minimal required substantive non-test lines) — such as cross-module state
+   machines, compiler/VM/parser/query-engine passes, ORM/SQL/migration/protocol invariants, live DB/service-sidecar
+   integration, async/concurrency/race lifecycle fixes, or multi-job cross-package contract fixes.
 CRITICAL `no_piggyback_feature` RULE: If the repair commit or newly added/modified tests bundle genuinely unrelated new
 user-facing features or unrelated new CLI/API capabilities tacked onto a tiny fix (for example: forcing a passing
 `redis.incr()` call to be rewritten into a `redis.multi()` pipeline, or tacking new routing/ACL features onto a 3-line
