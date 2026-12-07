@@ -15,11 +15,11 @@
 - [ ] **2. 准入关卡对齐 `ci-bench-test` v2（2-Control：`nop == 0.0` + `oracle == 1.0`）**
   - 默认 `CWCI_GHA_ENABLE_DEVELOPER_CONTROL=0`，不跑强制剥离测试文件的第 3 关 `developer-task`；
   - 允许原 PR 合法同步更新测试调用（如 `go-gorm/gorm`、`mypy`、`promptfoo` 等多库/跨层真题），只要 `nop=0.0`（真实复现业务故障，非断网缺包）且 `oracle=1.0`（完整补丁 + 防作弊探针通过）即准入。
-- [ ] **3. 三版本公平对照评测（`ci-bench-test` v2 对齐 `no_logs` + 纯 Workflow 零日志零 Job 版 `wf_only` + 新版离线干净 `with_logs`，均 150 steps + 50 min 超时）**
+- [ ] **3. 三版本公平对照评测（`ci-bench-test` v2 对齐 `no_logs` + 纯 Workflow 零日志零 Job 版 `wf_only` + 新版离线干净 `with_logs`，均 140 steps + 40 min 超时）**
   - **设定 1（严格对齐 `ci-bench-test` v2：`runs_nolog/`，`hardci300-eval-nolog`）**：完全移除 `/ci_context`，`instruction.md` 只提失败仓库、workflow、`verify_spec.json` 精确 Linux Job ID 与通用要求；
   - **设定 2（纯 Workflow 零日志零 Job 版：`runs_wfonly/`，`hardci300-eval-wfonly`）**：完全移除 `/ci_context`，`instruction.md` **只提失败仓库与哪个 `.github/workflows/<wf>` 错了，不提任何 Job 名 / Job ID**；
   - **设定 3（新版公平 `with_logs`：`runs_offline_log/`，`hardci300-eval-offlinelog-watch`）**：提供当前离线容器 `nop` 实跑产出的干净失败日志 `/ci_context/logs/offline_ci_failure.log`，`instruction.md` 提失败仓库、workflow、`verify_spec.json` 精确 Linux Job ID 与日志路径；
-  - **统一评测预算与反 AI 清理**：`CWCI_MAX_STEPS = 150`、`[agent] timeout_sec = 3000.0`（50 分钟超时），`[verifier] timeout_sec = 2400.0`，全程隔离在远端 `hardci-eval-dind`（前置 `--network=none` preflight），且均启用方案 B 自动清除反 AI `AGENTS.md`/`CLAUDE.md`；
+  - **统一评测预算与反 AI 清理**：`CWCI_MAX_STEPS = 140`、`[agent] timeout_sec = 2400.0`（40 分钟超时），`[verifier] timeout_sec = 2400.0`，单题镜像构建上限 `2700s`（45 分钟），全程隔离在远端 `hardci-eval-dind`（前置 `--network=none` preflight），且均启用方案 B 自动清除反 AI `AGENTS.md`/`CLAUDE.md`；
   - 双机采集全程保持 `CWCI_GHA_ENABLE_OFFICIAL_TESTS_OVERLAY=0`、`HARDCI_ENGINE=gha`、`HARDCI_GHA_WARM_MODE=record_once`、`CWCI_GHA_FAST_WARM=1`。
 - [ ] **4. 防删测 / 防作弊对齐 `ci-bench-test` v2（不死锁测试文件）**
   - 默认 `CWCI_GHA_PROTECT_TEST_FILES=0`（`protected_test_files=[]`），避免微调一行测试调用就被一刀切判 `CHEAT_DETECTED_TEST_TAMPER`；
@@ -68,7 +68,7 @@
 
 ### [ ] 错误 5：远端非交互 SSH 忘配 HTTP 代理导致 `git pull` 超时不同步
 - **教训**：远端 `jiangty9-156-15` 直连 `github.com:443` 不通，非交互 `ssh` 不自动加载交互式代理。
-- **硬规则**：远端所有 `git pull/fetch` 命令必须显式带 `http_proxy=http://192.168.227.1:17896 https_proxy=http://192.168.227.1:17896`，每次推送后必须核对双机 `git rev-parse --short HEAD` 完全一致！
+- **硬规则**：远端所有 `git pull/fetch` 命令必须显式带 `http_proxy=http://127.0.0.1:17890 https_proxy=http://127.0.0.1:17890`（注意：`192.168.227.1:17896` 偶发 TLS handshake 失败），每次推送后必须核对双机 `git rev-parse --short HEAD` 完全一致！
 
 ### [ ] 错误 6：双机缓存与 94GB `/dind-ram` 未及时清理导致 `ENOSPC`
 - **教训**：远端采集 Docker 跑在 `94GB` 内存盘 `/dind-ram` 上，低于 `20G` 时大镜像 `docker commit` 会直接失败；本地 `/mnt/sdc` 7TB 盘剩余 ~140G 也需持续守护（且严禁在 `/mnt/sdc` 上跑全盘 `du -sh` 或无过滤 `docker system df`）。
@@ -87,7 +87,7 @@
   1. 双机近 30 分钟新建成 `image_ready` 数 vs `filtered_out`/`build_failed` 数（若转化率异常低，当场看最新失败日志修共性工程坑）；
   2. 双机 `eval` 进程是否已运行在最新代码（如 `v6.46+` 2-Control）且无僵尸卡死；
   3. 新增 `harbor_tasks/` 题数及 `hardci300-auto-eval` 是否已在 `hardci-eval-dind`（`--network=none` preflight）接单开跑 GLM-5.3；
-  4. GLM-5.3（**150 steps / 50 min 超时**，双版本 `with_logs` vs `no_logs` 对照）`reward=0.0` 真实有效难题累计进度（目标 `20–30` 题，每道 `0.0` 必审 `gha_verdict.json` 与 `agent_diff.patch` 确保 100% 真实有效，绝不拿规则短路误杀充数）。
+  4. GLM-5.3（**140 steps / 40 min 超时**，三版本 `no_logs` / `wf_only` / `offline_log` 对照）`reward=0.0` 真实有效难题累计进度（目标 `20–30` 题，每道 `0.0` 必审 `gha_verdict.json` 与 `agent_diff.patch` 确保 100% 真实有效，绝不拿规则短路误杀充数）。
 
 ### [ ] 错误 9：打镜像阶段违背 `ci-bench-test` v2 跑整套单元测试（重复耗费 20–30 分钟！）
 - **教训**：`ci-bench-test` v2（`docs/architecture.md` Step 1）在打镜像阶段**只拉取依赖与构建缓存，绝不跑全量单元测试**；而之前在打镜像容器内启动 `Runner.Client` 跑完几千个单测后又 `rm -rf /_rec` 丢弃产物，导致每道重仓题白白多耗 20–30 分钟。

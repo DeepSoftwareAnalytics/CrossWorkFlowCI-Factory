@@ -1242,6 +1242,40 @@ jobs:
         self.assertIn("UV_PROJECT_ENVIRONMENT=/opt/venv", script)
         self.assertIn("--all-groups --frozen --no-install-project", script)
 
+    def test_v757_auditor_supports_codex_cli_backend_and_carbon_hydrogen_aliases(self):
+        import os
+        from types import SimpleNamespace
+        from unittest import mock
+        import cwci.auditor as auditor
+
+        with mock.patch.dict(os.environ, {"HARDCI_REVIEW_MODEL": "carbon-low"}, clear=False):
+            self.assertEqual(auditor.resolve_review_model(), "gemini-4-carbon-low")
+        with mock.patch.dict(os.environ, {"HARDCI_REVIEW_MODEL": "hydrogen-low"}, clear=False):
+            self.assertEqual(auditor.resolve_review_model(), "gemini-4-hydrogen-low")
+
+        captured = {}
+
+        def fake_run(cmd, cwd, input=None, text=None, capture_output=None, timeout=None, env=None):
+            captured["cmd"] = cmd
+            captured["input"] = input
+            out_idx = cmd.index("-o") + 1
+            Path(cmd[out_idx]).write_text(json.dumps({"decision": "hard", "reason": "ok"}), encoding="utf-8")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with mock.patch.dict(
+            os.environ,
+            {"HARDCI_MODEL_CLI": "/usr/local/bin/codex", "HARDCI_REVIEW_MODEL": "gemini-4-carbon-low"},
+            clear=False,
+        ), mock.patch.object(auditor.subprocess, "run", side_effect=fake_run):
+            res = auditor.ask("check this diff", {"type": "object", "properties": {"decision": {"type": "string"}}})
+
+        self.assertEqual(res["decision"], "hard")
+        self.assertEqual(captured["cmd"][0], "/usr/local/bin/codex")
+        self.assertEqual(captured["cmd"][1], "exec")
+        self.assertIn("--output-schema", captured["cmd"])
+        self.assertNotIn("-m", captured["cmd"])
+        self.assertIn("check this diff", captured["input"])
+
 
 if __name__ == "__main__":
     import unittest

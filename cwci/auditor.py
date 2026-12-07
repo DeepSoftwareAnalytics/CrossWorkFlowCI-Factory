@@ -65,6 +65,11 @@ MODEL_ALIASES = {
     "carbon-high": "gemini-4-carbon-high",
     "carbon-medium": "gemini-4-carbon-medium",
     "carbon-low": "gemini-4-carbon-low",
+    "hydrogen": "gemini-4-hydrogen-high",
+    "hydrogen-high": "gemini-4-hydrogen-high",
+    "hydrogen-xhigh": "gemini-4-hydrogen-xhigh",
+    "hydrogen-medium": "gemini-4-hydrogen-medium",
+    "hydrogen-low": "gemini-4-hydrogen-low",
 }
 
 
@@ -115,12 +120,60 @@ def ask(prompt, schema):
     )
     full_prompt = (preface + prompt).encode("utf-8")[:120000].decode("utf-8", errors="ignore")
     last_err = None
+    is_codex = Path(cli).name.lower().startswith("codex")
     for attempt in range(3):
         try:
             with tempfile.TemporaryDirectory(prefix="harbor-model-") as folder:
                 work = Path(folder)
                 spec = work / "schema.json"
                 spec.write_text(json.dumps(_sanitize_schema(schema)))
+                out_file = work / "last_message.json"
+                sub_env = dict(os.environ)
+                sub_env.pop("GODEBUG", None)
+                model_proxy = os.environ.get("HARDCI_MODEL_PROXY", "").strip()
+                if model_proxy:
+                    sub_env["http_proxy"] = model_proxy
+                    sub_env["https_proxy"] = model_proxy
+                    sub_env["HTTP_PROXY"] = model_proxy
+                    sub_env["HTTPS_PROXY"] = model_proxy
+                if is_codex:
+                    cmd = [
+                        cli,
+                        "exec",
+                        "--skip-git-repo-check",
+                        "--ephemeral",
+                        "-s",
+                        "read-only",
+                        "--output-schema",
+                        str(spec),
+                        "-o",
+                        str(out_file),
+                    ]
+                    raw_model = (os.environ.get("HARDCI_REVIEW_MODEL") or "").strip()
+                    if raw_model and not model.startswith("gemini-"):
+                        cmd.extend(["-m", model])
+                    cmd.append("-")
+                    result = subprocess.run(
+                        cmd,
+                        cwd=work,
+                        input=full_prompt,
+                        text=True,
+                        capture_output=True,
+                        timeout=review_timeout + 30,
+                        env=sub_env,
+                    )
+                    raw_out = out_file.read_text(encoding="utf-8").strip() if out_file.is_file() else ""
+                    if not raw_out:
+                        raw_out = (result.stdout or "").strip()
+                    if result.returncode or not raw_out:
+                        diagnostic = [l for l in (result.stderr or result.stdout).splitlines() if l.strip()]
+                        raise RuntimeError(
+                            "codex review CLI failed: " + (" ".join(diagnostic[-2:])[-450:] or str(result.returncode))
+                        )
+                    payload = json.loads(raw_out)
+                    if isinstance(payload, dict):
+                        return _restore_empty_enums(payload)
+                    raise RuntimeError("codex review CLI returned unexpected payload type")
                 cmd = [
                     cli,
                     "--disable-slash-commands",
@@ -136,14 +189,6 @@ def ask(prompt, schema):
                     "-p",
                     full_prompt,
                 ]
-                sub_env = dict(os.environ)
-                sub_env.pop("GODEBUG", None)
-                model_proxy = os.environ.get("HARDCI_MODEL_PROXY", "").strip()
-                if model_proxy:
-                    sub_env["http_proxy"] = model_proxy
-                    sub_env["https_proxy"] = model_proxy
-                    sub_env["HTTP_PROXY"] = model_proxy
-                    sub_env["HTTPS_PROXY"] = model_proxy
                 result = subprocess.run(
                     cmd, cwd=work, text=True, capture_output=True, timeout=review_timeout + 30, env=sub_env
                 )
