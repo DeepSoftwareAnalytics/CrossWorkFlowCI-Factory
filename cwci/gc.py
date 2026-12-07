@@ -228,7 +228,7 @@ def reap_containers(
 
     if to_reap and not dry_run:
         subprocess.run(["docker", "rm", "-f", *[cid for cid, _ in to_reap]], capture_output=True)
-        subprocess.run(["docker", "network", "prune", "-f"], capture_output=True)
+        subprocess.run(["docker", "network", "prune", "-f", "--filter", "until=30m"], capture_output=True)
     elif not dry_run:
         # Prune any dangling --internal networks leaked by timed-out Runner.Client runs
         gha_nets = subprocess.run(
@@ -236,7 +236,7 @@ def reap_containers(
             capture_output=True, text=True,
         )
         if gha_nets.returncode == 0 and gha_nets.stdout.strip():
-            subprocess.run(["docker", "network", "prune", "-f", "--filter", "label=cwci.gha=1"], capture_output=True)
+            subprocess.run(["docker", "network", "prune", "-f", "--filter", "label=cwci.gha=1", "--filter", "until=30m"], capture_output=True)
     return [n for _, n in to_reap], live_mounts
 
 

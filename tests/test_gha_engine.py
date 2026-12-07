@@ -2863,6 +2863,17 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         self.assertIn("CWCI_PARALLEL_NOP_ORACLE", ev_src)
         self.assertIn("seen_cand_keys", ev_src)
 
+    def test_v754_network_prune_uses_until_30m_age_guard(self) -> None:
+        import inspect
+        from cwci import gc as cwci_gc, packager
+
+        gc_src = inspect.getsource(cwci_gc.reap_orphan_containers)
+        self.assertNotIn('["docker", "network", "prune", "-f"]', gc_src)
+        self.assertIn('"until=30m"', gc_src)
+        pk_src = inspect.getsource(packager.cleanup_orphaned_containers)
+        self.assertNotIn('["docker", "network", "prune", "-f"]', pk_src)
+        self.assertIn('"until=30m"', pk_src)
+
 
 if __name__ == "__main__":
     unittest.main()

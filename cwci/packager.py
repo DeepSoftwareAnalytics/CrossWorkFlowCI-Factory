@@ -2054,7 +2054,7 @@ def cleanup_orphaned_containers(active_keys, grace_sec=180):
             orphans.append((cid, name))
     if orphans:
         subprocess.run(["docker", "rm", "-f", *[cid for cid, _ in orphans]], capture_output=True)
-        subprocess.run(["docker", "network", "prune", "-f"], capture_output=True)
+        subprocess.run(["docker", "network", "prune", "-f", "--filter", "until=30m"], capture_output=True)
         logging.info("Reaped %d orphaned Harbor container(s): %s",
                      len(orphans), ", ".join(name for _, name in orphans[:6]))
     return [cid for cid, _ in orphans]
