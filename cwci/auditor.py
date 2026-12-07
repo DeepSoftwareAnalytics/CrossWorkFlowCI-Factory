@@ -1809,6 +1809,10 @@ def collect(*, publish=True):
             "pending_causal_review",
         )
     }
+    rule_only_intake = bool(
+        policy.get("rule_only_intake")
+        or os.environ.get("CWCI_RULE_ONLY_INTAKE", "").strip().lower() in ("1", "true", "yes")
+    )
     for row in rows:
         key = pair_key(row)
         rev = reviews.get(key)
@@ -1819,11 +1823,6 @@ def collect(*, publish=True):
             or (int(row.get("non_test_lines_count") or 0) >= 350 and int(row.get("non_test_files_count") or 0) >= 4)
             or (row.get("multi_failed_jobs") and int(row.get("non_test_lines_count") or 0) >= 200)
         )
-        # v7.11 Ironclad 100%-LLM Triple-Zero Gate:
-        # NEVER resurrect `excluded_simple` verdicts and NEVER bypass LLM `semantic` review via
-        # structural file/line heuristics (which let formatting-heavy PRs & 1-test-assertion bugs
-        # like #17/#18 slip into build_ready). Every non-accepted build_ready task MUST earn an
-        # explicit `decision == "hard"` from the 48-worker LLM semantic auditor AND pass the size floor.
         nt_lines = int(row.get("non_test_lines_count") or 0)
         nt_files = int(row.get("non_test_files_count") or 0)
         streak = int(row.get("fail_streak", 1) or 1)
@@ -1848,6 +1847,9 @@ def collect(*, publish=True):
                     rec_min = int(sem_doc.get("minimum") or 0)
                     if rec_min > 0 and rec_min <= min_eff_lines:
                         queue = "excluded_outside_scope"
+        if rule_only_intake and queue == "pending_causal_review":
+            # Zero-LLM fast track: promote candidates that passed all rule-based hard gates directly to build_ready.
+            queue = "build_ready"
         # Hard floor on non-accepted build_ready tasks: block tiny tasks even if LLM said hard,
         # while preserving verdaccio-caliber (127L) multi-job / service-sidecar / deep-kernel monsters.
         if queue == "build_ready" and pair_key(row) not in accepted_keys and (nt_lines > 0 or nt_files > 0):

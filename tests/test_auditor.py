@@ -1290,6 +1290,51 @@ jobs:
         self.assertNotIn("-m", captured["cmd"])
         self.assertIn("check this diff", captured["input"])
 
+    def test_v760_rule_only_intake_promotes_rule_hard_without_llm_review(self):
+        import cwci.auditor as auditor
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pdir = root / "harvest" / "pairs" / "uiua-lang__uiua" / "aaaa_bbbb_1"
+            pdir.mkdir(parents=True)
+            patch_p = pdir / "repair.patch"
+            patch_p.write_text("diff --git a/src/a.rs b/src/a.rs\n", encoding="utf-8")
+            (pdir / "task.json").write_text(
+                json.dumps({
+                    "repository": "uiua-lang/uiua",
+                    "wrong": "a" * 40,
+                    "right": "b" * 40,
+                    "stars": 5000,
+                    "changed": {"src/vm.rs": 40, "src/compile.rs": 35, "src/array.rs": 25},
+                    "patch": str(patch_p),
+                    "workflows": [{"workflow": ".github/workflows/ci.yml", "wrong_run": 1, "right_run": 2, "right_attempt": 1}],
+                }),
+                encoding="utf-8",
+            )
+            store = root / "harbor-intake"
+            store.mkdir(parents=True)
+            (store / "policy.json").write_text(
+                json.dumps({
+                    "effective_from": 0,
+                    "hard_source_gate": True,
+                    "rule_only_intake": True,
+                    "require_path_a_pr": False,
+                    "minimum_stars": 1000,
+                    "minimum_ci_signal_score": 0,
+                    "require_hard_topology_under_full_log": False,
+                }),
+                encoding="utf-8",
+            )
+            orig_root = auditor.ROOT
+            try:
+                auditor.ROOT = root
+                res = auditor.collect(publish=False)
+            finally:
+                auditor.ROOT = orig_root
+            self.assertEqual(len(res["build_ready"]), 1)
+            self.assertEqual(len(res["pending_causal_review"]), 0)
+            self.assertEqual(res["build_ready"][0]["repository"], "uiua-lang/uiua")
+
 
 if __name__ == "__main__":
     import unittest
