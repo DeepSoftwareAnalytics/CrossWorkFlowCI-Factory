@@ -373,6 +373,9 @@ Whenever you see one of these signatures (or a close variant), fix it structural
 82. **Date-pinned `rustup toolchain install nightly-YYYY-MM-DD` (`pydantic/monty@c00058ac`: `nightly-2026-08-31`) & PHP `8.4`/`8.5` inside `matrix.include:` (`mautic@5100441c`) (`v7.40`)**:
     - **Fix**: (1) In `cwci/gha_packager.py` (`record_script`), scan workflow files for `rustup toolchain install <pin>` and pre-install each exact pinned toolchain (`--profile minimal`) online alongside `component add` / `target add`; (2) In `cwci/gha_engine/normalizer.py`, rewrite PHP `8.4+` entries inside `matrix.include:` dicts to `"8.3"` and deduplicate identical `include` rows.
 
+83. **Monorepo `test_execution_probe` picking sibling package mentioned in `paths-filter` (`quemsah@2efe10bf`: `ui/` instead of `crawler/`) & `matrix_pin` overwriting `matrix.include` PHP 8.3 normalization (`mautic@5100441c`) (`v7.41`)**:
+    - **Fix**: (1) In `cwci/gha_packager.py` (`_build_test_execution_probe`), extract explicit `working-directory`/`cd`/`--cwd` dirs from kept test jobs and rank `in_test_wd` above `in_patch` and `depth`; (2) In `cwci/gha_engine/normalizer.py`, run `matrix.include` PHP `8.4+ -> 8.3` normalization AFTER `matrix_pin` is applied.
+
 ---
 
 ## 4. Safe Reset & Rebuild Procedure (After Deploying a Code Fix)

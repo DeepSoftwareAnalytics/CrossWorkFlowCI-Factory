@@ -369,24 +369,6 @@ def _filter_matrix_non_linux(
         ):
             matrix[key] = [next(v for v in matrix[key] if str(v).strip().lower() == "stable")]
 
-    if isinstance(matrix.get("include"), list):
-        php_keys = ("php", "php-version", "php_version", "php-versions", "php_versions")
-        dedup_inc = []
-        seen_inc = set()
-        for entry in matrix["include"]:
-            if isinstance(entry, dict):
-                e2 = copy.deepcopy(entry)
-                for ek in list(e2.keys()):
-                    if ek.lower() in php_keys and re.match(r"^8\.[4-9]\b", str(e2[ek]).strip()):
-                        e2[ek] = "8.3"
-                sig = json.dumps(e2, sort_keys=True, default=str)
-                if sig not in seen_inc:
-                    seen_inc.add(sig)
-                    dedup_inc.append(e2)
-            else:
-                dedup_inc.append(entry)
-        matrix["include"] = dedup_inc
-
     if matrix_pin:
         for pk, pv in matrix_pin.items():
             if pk in matrix:
@@ -416,6 +398,24 @@ def _filter_matrix_non_linux(
                 matrix["include"] = kept_inc
             else:
                 matrix.pop("include", None)
+
+    if isinstance(matrix.get("include"), list):
+        php_keys = ("php", "php-version", "php_version", "php-versions", "php_versions")
+        dedup_inc = []
+        seen_inc = set()
+        for entry in matrix["include"]:
+            if isinstance(entry, dict):
+                e2 = copy.deepcopy(entry)
+                for ek in list(e2.keys()):
+                    if ek.lower() in php_keys and re.match(r"^8\.[4-9]\b", str(e2[ek]).strip()):
+                        e2[ek] = "8.3"
+                sig = json.dumps(e2, sort_keys=True, default=str)
+                if sig not in seen_inc:
+                    seen_inc.add(sig)
+                    dedup_inc.append(e2)
+            else:
+                dedup_inc.append(entry)
+        matrix["include"] = dedup_inc
 
     return st, False
 

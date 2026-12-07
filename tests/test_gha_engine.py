@@ -2702,11 +2702,24 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
                 encoding="utf-8",
             )
             dst_off = Path(td) / "off"
-            normalize_repo_workflows(repo_dir, dst_off, online_record_mode=False)
+            normalize_repo_workflows(
+                repo_dir,
+                dst_off,
+                online_record_mode=False,
+                matrix_pin={"include": [{"php-versions": "8.4", "db-types": "mysql:8.4"}]},
+            )
             doc = yaml.safe_load((dst_off / "tests.yml").read_text(encoding="utf-8"))
             inc = doc["jobs"]["phpunit"]["strategy"]["matrix"]["include"]
             self.assertEqual(len(inc), 1)
             self.assertEqual(inc[0]["php-versions"], "8.3")
+
+    def test_v741_probe_prefers_active_test_working_directory(self) -> None:
+        import inspect
+        from cwci import gha_packager
+
+        src = inspect.getsource(gha_packager.build_auto_test_probe)
+        self.assertIn("in_test_wd", src)
+        self.assertIn("working-directory", src)
 
 
 if __name__ == "__main__":
