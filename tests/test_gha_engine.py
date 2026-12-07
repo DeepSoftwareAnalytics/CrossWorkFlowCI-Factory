@@ -1194,6 +1194,19 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             self.assertFalse(ok3)
             self.assertIn("suppression marker", msg3)
 
+    def test_record_dependency_seed_is_pair_scoped(self):
+        with tempfile.TemporaryDirectory() as td, patch.object(gha_packager.core, "ROOT", Path(td)):
+            row = {"repository": "Rust/Example", "wrong": "a" * 40, "right": "b" * 40}
+            self.assertEqual(gha_packager._dependency_seed_mount(row), [])
+            folder = Path(td) / "harbor-intake/dependency-seeds/rust__example" / (row["wrong"] + ".." + row["right"])
+            folder.mkdir(parents=True)
+            (folder / "READY").touch()
+            self.assertEqual(gha_packager._dependency_seed_mount(row), ["-v", f"{folder}:/_cwci_seed:ro"])
+            routes = gha_packager._warm_no_proxy("localhost,pypi.org").split(",")
+            self.assertIn("localhost", routes)
+            self.assertIn("static.crates.io", routes)
+            self.assertEqual(routes.count("pypi.org"), 1)
+
     def test_v620_resolve_container_reachable_proxy_rejects_loopback_traps(self) -> None:
         self.assertEqual(
             gha_packager._resolve_container_reachable_proxy({"CWCI_GHA_RECORD_PROXY": "http://192.168.251.1:17896"}),
@@ -2355,6 +2368,7 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         self.assertIsNotNone(record_node, "record_script assignment not found in gha_packager.py")
         dummy_ns = {
             "WARM_NETWORK_ENV": gha_packager.WARM_NETWORK_ENV,
+            "IMPORT_DEPENDENCY_SEED": gha_packager.IMPORT_DEPENDENCY_SEED,
             "enable_rec_dood": False,
             "fast_warm_flag": "1",
             "int": int,

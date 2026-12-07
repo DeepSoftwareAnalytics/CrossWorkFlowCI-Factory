@@ -2044,6 +2044,39 @@ def _reap_record_service_resources(run_id: str, rec_container: str = "") -> None
         pass
 
 
+# Direct routes measured in the online record network. Verifier networking is separate.
+DIRECT_PACKAGE_HOSTS = (
+    "pypi.org", "files.pythonhosted.org", "github.com", "githubusercontent.com",
+    "registry.npmjs.org", "ms-feed-25.pkgs.visualstudio.com", "index.crates.io",
+    "static.crates.io", "repo.maven.apache.org",
+)
+
+
+def _warm_no_proxy(existing: str) -> str:
+    entries = [entry.strip() for entry in existing.split(",") if entry.strip()]
+    return ",".join(dict.fromkeys([*entries, *DIRECT_PACKAGE_HOSTS]))
+
+
+def _dependency_seed_mount(row):
+    seed = core.ROOT / "harbor-intake" / "dependency-seeds" / row["repository"].casefold().replace("/", "__")
+    seed = seed / (row["wrong"] + ".." + row["right"])
+    if (seed / "READY").is_file():
+        return ["-v", f"{seed.resolve()}:/_cwci_seed:ro"]
+    return []
+
+
+IMPORT_DEPENDENCY_SEED = """
+if [ -d /_cwci_seed ]; then
+  for mapping in wheels:/opt/wheels uv-python:/opt/eco-cache/uv-python npm:/opt/npm-cache cargo:/root/.cargo gradle:/root/.gradle; do
+    src=/_cwci_seed/${mapping%%:*}
+    dst=${mapping#*:}
+    [ -d "$src" ] || continue
+    mkdir -p "$dst" && cp -an "$src/." "$dst/" || exit 1
+  done
+fi
+"""
+
+
 def _java_proxy_tool_options(proxy_url: str) -> str:
     """Translate HTTP proxy URL into JVM `JAVA_TOOL_OPTIONS` proxy flags (Java ignores `http_proxy` env)."""
     from urllib.parse import urlparse
@@ -2056,7 +2089,9 @@ def _java_proxy_tool_options(proxy_url: str) -> str:
     return (
         f"-Dhttp.proxyHost={p.hostname} -Dhttp.proxyPort={p.port} "
         f"-Dhttps.proxyHost={p.hostname} -Dhttps.proxyPort={p.port} "
-        f"-Dhttp.nonProxyHosts=localhost|127.0.0.1"
+        "-Dhttp.nonProxyHosts=localhost|127.0.0.1|" + "|".join(
+            suffix for host in DIRECT_PACKAGE_HOSTS for suffix in (host, "*." + host)
+        )
     )
 
 
@@ -2164,7 +2199,7 @@ def record_once_freeze_image(
                 enable_rec_dood = True
         base_no_proxy = os.environ.get("no_proxy") or "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
         cn_bypass = "goproxy.cn,mirrors.aliyun.com,mirrors.cloud.tencent.com,mirrors.ustc.edu.cn,pypi.tuna.tsinghua.edu.cn,registry.npmmirror.com,npmmirror.com,rsproxy.cn,maven.aliyun.com"
-        no_proxy = ",".join(dict.fromkeys([x.strip() for x in (base_no_proxy + "," + cn_bypass).split(",") if x.strip()]))
+        no_proxy = _warm_no_proxy(base_no_proxy + "," + cn_bypass)
 
         overrides: dict[str, str] = {
             "CARGO_NET_OFFLINE": "false",
@@ -2283,6 +2318,7 @@ def record_once_freeze_image(
             "-e", f"no_proxy={no_proxy}",
             "-v", f"{rt_root}:/_cwci_rt:ro",
             "-v", f"{stage_dir}:/_cwci_stage:ro",
+            *_dependency_seed_mount(row),
         ]
         if enable_rec_dood:
             docker_cmd.extend([
@@ -2308,6 +2344,7 @@ def record_once_freeze_image(
         subprocess.run(docker_cmd, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=90)
 
         record_script = f"""set -uo pipefail
+{IMPORT_DEPENDENCY_SEED}
 mkdir -p /_rec/repo /_rec/art /_rec/logs /_rec/run /_rec/xdg/runner.server /opt/cwci-toolcache /root/.gradle /root/.m2
 _self_ips=$(hostname -I 2>/dev/null | tr ' ' ',' | sed 's/,$//')
 if [ -n "$_self_ips" ]; then
@@ -3070,7 +3107,7 @@ def build_gha_incremental_overlay(
 
     ms = mirror_settings()
     proxy_url = _resolve_container_reachable_proxy()
-    no_proxy = os.environ.get("no_proxy") or "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,goproxy.cn,mirrors.aliyun.com,registry.npmmirror.com"
+    no_proxy = _warm_no_proxy(os.environ.get("no_proxy") or "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,goproxy.cn,mirrors.aliyun.com,registry.npmmirror.com")
     pass_prefix = str(row["right"])[:12]
 
     try:
@@ -3099,6 +3136,7 @@ def build_gha_incremental_overlay(
             "-e", f"NO_PROXY={no_proxy}",
             "-e", f"no_proxy={no_proxy}",
             "-v", f"{stage_dir}:/_cwci_stage:ro",
+            *_dependency_seed_mount(row),
         ]
         if proxy_url:
             docker_cmd.extend([
@@ -3122,6 +3160,7 @@ def build_gha_incremental_overlay(
         script_lines = [
             "set -uo pipefail",
             "mkdir -p /tmp/inc_work /opt/wheels /opt/pip-cache",
+            IMPORT_DEPENDENCY_SEED,
             "cd /tmp/inc_work",
             UBUNTU_2404_APT_MIRROR,
         ]
