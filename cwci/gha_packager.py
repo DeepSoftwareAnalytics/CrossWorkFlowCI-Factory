@@ -503,6 +503,13 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
         ])
 
     tools = eco["tools"]
+    lines.append(
+        "export PIP_PREFER_BINARY=1 PIP_RETRIES=2 PIP_DEFAULT_TIMEOUT=15 "
+        "UV_HTTP_TIMEOUT=30 UV_HTTP_RETRIES=2 PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 "
+        "CARGO_NET_RETRY=2 CARGO_HTTP_TIMEOUT=30 "
+        "NPM_CONFIG_FETCH_RETRIES=2 NPM_CONFIG_FETCH_RETRY_MINTIMEOUT=2000 "
+        "NPM_CONFIG_FETCH_RETRY_MAXTIMEOUT=10000 NPM_CONFIG_FETCH_TIMEOUT=20000"
+    )
     if "go" in tools:
         go_dirs = eco.get("go_mod_dirs") or ["."]
         lines.append("echo '[cwci-gha-warm] Warming Go modules...'")
@@ -512,40 +519,41 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
                 f"if [ -f {qgd}/go.mod ]; then (cd {qgd} && (timeout 150 go mod download all || timeout 150 go mod download || true)); fi"
             )
         lines.append(
-            'if [ "${CWCI_GHA_PRECOMPILE_DEPS:-1}" = "1" ] && [ -f go.mod ]; then '
+            'if [ "${CWCI_GHA_PRECOMPILE_DEPS:-1}" = "1" ] && [ "${CWCI_WARM_DELTA:-0}" != "1" ] && [ -f go.mod ]; then '
             'echo "[cwci-gha-warm] Pre-compiling Go build cache (compile-only, no test execution)..."; '
             '(timeout 120 go test -run=^$ ./... >/dev/null 2>&1 || true); fi'
         )
     if "rust" in tools:
         lines.append("echo '[cwci-gha-warm] Warming Cargo crates...'")
+        lines.append("export RUSTUP_DIST_SERVER=https://rsproxy.cn RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup")
         lines.append(
             "_r_tc=$(ls -d /usr/local/rustup/toolchains/*-x86_64-unknown-linux-gnu 2>/dev/null | grep -v '/stable-' | head -n 1); "
             "if [ -n \"$_r_tc\" ] && [ ! -e /usr/local/rustup/toolchains/stable ]; then "
             "(rustup toolchain link stable \"$_r_tc\" 2>/dev/null || ln -sfn \"$_r_tc\" /usr/local/rustup/toolchains/stable-x86_64-unknown-linux-gnu); fi"
         )
         lines.append(
-            "if grep -rqE 'llvm-cov|grcov|tarpaulin' .github/workflows 2>/dev/null; then "
+            "if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ] && grep -rqE 'llvm-cov|grcov|tarpaulin' .github/workflows 2>/dev/null; then "
             "(timeout 120 rustup component add llvm-tools-preview || true); fi"
         )
         lines.append(
-            "if grep -rqE 'toolchain:[[:space:]]*.?nightly|\\+nightly|rust-toolchain@nightly' .github/workflows Makefile justfile 2>/dev/null "
-            "|| grep -qE 'unstable_features|format_code_in_doc_comments|^ignore[[:space:]]*=' rustfmt.toml .rustfmt.toml 2>/dev/null; then "
+            "if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ] && (grep -rqE 'toolchain:[[:space:]]*.?nightly|\\+nightly|rust-toolchain@nightly' .github/workflows Makefile justfile 2>/dev/null "
+            "|| grep -qE 'unstable_features|format_code_in_doc_comments|^ignore[[:space:]]*=' rustfmt.toml .rustfmt.toml 2>/dev/null); then "
             "(RUSTUP_DIST_SERVER=https://rsproxy.cn RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup timeout 180 rustup toolchain install nightly --profile minimal --component rustfmt || "
-            "timeout 180 rustup toolchain install nightly --profile minimal --component rustfmt || true); fi"
+            "RUSTUP_DIST_SERVER= RUSTUP_UPDATE_ROOT= timeout 180 rustup toolchain install nightly --profile minimal --component rustfmt || true); fi"
         )
         lines.append(
-            "for _ctoml in $(find . -maxdepth 4 -name Cargo.toml -not -path '*/target/*' -not -path '*/node_modules/*' -not -path '*/.git/*' 2>/dev/null | sort); do "
+            "for _ctoml in $(find . -maxdepth 4 -name Cargo.toml -not -path '*/target/*' -not -path '*/node_modules/*' -not -path '*/.git/*' 2>/dev/null | sort | head -n 8); do "
             "_cdir=$(dirname \"$_ctoml\"); "
             "if [ \"$_cdir\" = \".\" ] || [ -f \"$_cdir/Cargo.lock\" ] || grep -q '^\\[workspace\\]' \"$_ctoml\" 2>/dev/null; then "
-            "(cd \"$_cdir\" && (timeout 180 cargo fetch --locked || timeout 180 cargo fetch || true)); "
+            "(cd \"$_cdir\" && { timeout 180 cargo fetch --locked; _crc=$?; [ \"$_crc\" -eq 0 ] || [ \"$_crc\" -eq 124 ] || timeout 120 cargo fetch || true; }); "
             "fi; done"
         )
         lines.append(
-            'if [ "${CWCI_GHA_PRECOMPILE_DEPS:-1}" = "1" ] && [ -f Cargo.toml ]; then '
+            'if [ "${CWCI_GHA_PRECOMPILE_DEPS:-1}" = "1" ] && [ "${CWCI_WARM_DELTA:-0}" != "1" ] && [ -f Cargo.toml ]; then '
             'echo "[cwci-gha-warm] Pre-compiling Cargo dependency cache into /opt/cargo-target (compile-only, no test execution)..."; '
             'mkdir -p /opt/cargo-target && '
-            '(CARGO_TARGET_DIR=/opt/cargo-target timeout 180 cargo check --tests --workspace >/dev/null 2>&1 || '
-            'CARGO_TARGET_DIR=/opt/cargo-target timeout 180 cargo check --tests >/dev/null 2>&1 || true); fi'
+            '{ CARGO_TARGET_DIR=/opt/cargo-target timeout 120 cargo check --tests --workspace >/dev/null 2>&1; _ccrc=$?; '
+            '[ "$_ccrc" -eq 0 ] || [ "$_ccrc" -eq 124 ] || CARGO_TARGET_DIR=/opt/cargo-target timeout 120 cargo check --tests >/dev/null 2>&1 || true; }; fi'
         )
     if "python" in tools:
         py_ver = str(tools["python"])
@@ -556,8 +564,8 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
             f"|| python3 -m venv /opt/venv; fi"
         )
         lines.append(
-            "if command -v uv >/dev/null 2>&1; then "
-            "_CWCI_MPVS=$(grep -hoE '3\\.(10|11|12|13|14)' .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null | sort -u | head -n 5); "
+            "if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ] && command -v uv >/dev/null 2>&1; then "
+            "_CWCI_MPVS=$(grep -hoE '3\\.(10|11|12|13|14)' .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null | sort -u | head -n 4); "
             "for _mpv in $_CWCI_MPVS; do "
             "(UV_PYTHON_DOWNLOADS=automatic timeout 90 uv python install \"$_mpv\" || true); done; "
             "ls -d /opt/eco-cache/uv-python/*/lib /root/.local/share/uv/python/*/lib 2>/dev/null > /etc/ld.so.conf.d/cwci-python.conf || true; "
@@ -568,35 +576,38 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
         lines.append('export PATH="/opt/venv/bin:$PATH" VIRTUAL_ENV=/opt/venv')
         lines.append(
             "if command -v uv >/dev/null 2>&1; then "
-            "for _ulock in $(find . -maxdepth 3 -name uv.lock -not -path '*/.git/*' -not -path '*/node_modules/*' -not -path '*/target/*' 2>/dev/null | sort); do "
+            "for _ulock in $(find . -maxdepth 3 -name uv.lock -not -path '*/.git/*' -not -path '*/node_modules/*' -not -path '*/target/*' 2>/dev/null | sort | head -n 3); do "
             "_udir=$(dirname \"$_ulock\"); "
-            "(cd \"$_udir\" && ("
-            "UV_PYTHON_DOWNLOADS=automatic timeout 150 uv sync --all-extras --all-groups --frozen || "
-            "UV_PYTHON_DOWNLOADS=automatic timeout 150 uv sync --all-groups --frozen || "
-            "UV_PYTHON_DOWNLOADS=automatic timeout 150 uv sync --frozen || "
-            "UV_PYTHON_DOWNLOADS=automatic timeout 150 uv sync --all-extras || true)); "
-            "(cd \"$_udir\" && ("
-            "UV_PROJECT_ENVIRONMENT=/opt/venv UV_PYTHON_DOWNLOADS=automatic timeout 150 uv sync --all-extras --all-groups --frozen --no-install-project || "
-            "UV_PROJECT_ENVIRONMENT=/opt/venv UV_PYTHON_DOWNLOADS=automatic timeout 150 uv sync --all-groups --frozen --no-install-project || true)); "
-            "grep -hoE 'uv sync [^\\n;&|]*--(no-extra|extra)[^\\n;&|]*' .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null | sort -u | head -n 3 | while IFS= read -r _ucmd; do "
-            "(cd \"$_udir\" && UV_PYTHON_DOWNLOADS=automatic timeout 150 sh -c \"$_ucmd\" || true); done; "
-            "for _mpv in $_CWCI_MPVS; do "
-            "(cd \"$_udir\" && UV_PROJECT_ENVIRONMENT=\"/tmp/_cwci_uv_${_mpv}\" UV_PYTHON_DOWNLOADS=automatic timeout 120 uv sync --python \"$_mpv\" --all-groups --frozen --no-install-project || true); "
-            "rm -rf \"/tmp/_cwci_uv_${_mpv}\"; done; "
+            "(cd \"$_udir\" && { "
+            "UV_PYTHON_DOWNLOADS=automatic timeout 120 uv sync --python /opt/venv/bin/python --all-extras --all-groups --frozen; _urc=$?; "
+            "if [ \"$_urc\" -ne 0 ] && [ \"$_urc\" -ne 124 ]; then "
+            "UV_PYTHON_DOWNLOADS=automatic timeout 120 uv sync --python /opt/venv/bin/python --all-groups --frozen || "
+            "UV_PYTHON_DOWNLOADS=automatic timeout 120 uv sync --python /opt/venv/bin/python --frozen || true; fi; }); "
+            "(cd \"$_udir\" && { "
+            "UV_PROJECT_ENVIRONMENT=/opt/venv UV_PYTHON_DOWNLOADS=automatic timeout 120 uv sync --python /opt/venv/bin/python --all-extras --all-groups --frozen --no-install-project; _urc2=$?; "
+            "if [ \"$_urc2\" -ne 0 ] && [ \"$_urc2\" -ne 124 ]; then "
+            "UV_PROJECT_ENVIRONMENT=/opt/venv UV_PYTHON_DOWNLOADS=automatic timeout 120 uv sync --python /opt/venv/bin/python --all-groups --frozen --no-install-project || true; fi; }); "
+            "if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ]; then "
+            "grep -hoE 'uv sync [^\\n;&|]*--(no-extra|extra)[^\\n;&|]*' .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null | sort -u | head -n 2 | while IFS= read -r _ucmd; do "
+            "(cd \"$_udir\" && UV_PYTHON_DOWNLOADS=automatic timeout 120 sh -c \"$_ucmd\" || true); done; "
+            "for _mpv in ${_CWCI_MPVS:-}; do "
+            "(cd \"$_udir\" && UV_PROJECT_ENVIRONMENT=\"/tmp/_cwci_uv_${_mpv}\" UV_PYTHON_DOWNLOADS=automatic timeout 90 uv sync --python \"$_mpv\" --all-groups --frozen --no-install-project || true); "
+            "rm -rf \"/tmp/_cwci_uv_${_mpv}\"; done; fi; "
             "done; "
-            "grep -hoE 'uv pip install [^\\n;&|]+' .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null | grep -vE '\\-e\\b| \\.$' | sort -u | head -n 4 | while IFS= read -r _upcmd; do "
-            "(UV_PYTHON_DOWNLOADS=automatic timeout 150 sh -c \"$_upcmd\" || true); done; fi"
+            "if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ]; then "
+            "grep -hoE 'uv pip install [^\\n;&|]+' .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null | grep -vE '\\-e\\b| \\.$' | sort -u | head -n 3 | while IFS= read -r _upcmd; do "
+            "(UV_PYTHON_DOWNLOADS=automatic timeout 90 sh -c \"$_upcmd\" || true); done; fi; fi"
         )
         lines.append("if [ -f pyproject.toml ]; then "
-                     "(command -v uv >/dev/null 2>&1 && timeout 150 uv pip install --python /opt/venv/bin/python -e '.[dev,test]' || "
-                     "command -v uv >/dev/null 2>&1 && timeout 150 uv pip install --python /opt/venv/bin/python -e . || "
-                     "timeout 150 pip install --cache-dir /opt/pip-cache -e '.[dev,test]' || "
-                     "timeout 150 pip install --cache-dir /opt/pip-cache -e . || true); fi")
-        lines.append("for req in $(find . -maxdepth 3 \\( -name 'requirements*.txt' -o -name '*-requirements.txt' \\) -not -path '*/.git/*' -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 8); do "
-                     '(timeout 120 pip download -d /opt/wheels -r "$req" || true); '
-                     '(timeout 120 pip install --cache-dir /opt/pip-cache --find-links /opt/wheels -r "$req" || true); done')
-        lines.append("pip download -d /opt/wheels pytest pytest-asyncio pytest-xdist || true")
-        lines.append("pip install --cache-dir /opt/pip-cache --find-links /opt/wheels pytest pytest-asyncio pytest-xdist || true")
+                     "{ command -v uv >/dev/null 2>&1 && timeout 120 uv pip install --python /opt/venv/bin/python -e '.[dev,test]'; _prc=$?; "
+                     "if [ \"$_prc\" -ne 0 ] && [ \"$_prc\" -ne 124 ]; then "
+                     "(command -v uv >/dev/null 2>&1 && timeout 120 uv pip install --python /opt/venv/bin/python -e .) || "
+                     "timeout 120 pip install --prefer-binary --cache-dir /opt/pip-cache -e '.[dev,test]' || "
+                     "timeout 120 pip install --prefer-binary --cache-dir /opt/pip-cache -e . || true; fi; }; fi")
+        lines.append("for req in $(find . -maxdepth 3 \\( -name 'requirements*.txt' -o -name '*-requirements.txt' \\) -not -path '*/.git/*' -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 4); do "
+                     '{ timeout 90 pip download -d /opt/wheels -r "$req"; _rrc=$?; [ "$_rrc" -eq 124 ] || timeout 90 pip install --cache-dir /opt/pip-cache --find-links /opt/wheels -r "$req" || true; }; done')
+        lines.append("if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ]; then timeout 60 pip download -d /opt/wheels pytest pytest-asyncio pytest-xdist || true; fi")
+        lines.append("if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ]; then timeout 60 pip install --cache-dir /opt/pip-cache --find-links /opt/wheels pytest pytest-asyncio pytest-xdist || true; fi")
         lines.append("find /opt/pip-cache /root/.cache/pip /opt/eco-cache/uv -type f \\( -name '*.whl' -o -name '*.tar.gz' \\) -exec ln -sf {} /opt/wheels/ \\; 2>/dev/null || true")
     if "node" in tools:
         lines.append("echo '[cwci-gha-warm] Warming Node/pnpm/yarn caches...'")
@@ -604,25 +615,30 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
         lines.append("export pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false pnpm_config_store_dir=/opt/npm-cache/pnpm-store PNPM_CONFIG_STORE_DIR=/opt/npm-cache/pnpm-store pnpm_config_minimum_release_age=0")
         if eco.get("has_pnpm"):
             lines.append(
-                "for _pl in $(find . -maxdepth 3 -name pnpm-lock.yaml -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' 2>/dev/null | sort); do "
+                "for _pl in $(find . -maxdepth 3 -name pnpm-lock.yaml -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' 2>/dev/null | sort | head -n 6); do "
                 "_pdir=$(dirname \"$_pl\"); "
-                "(command -v pnpm >/dev/null 2>&1 || corepack enable || npm install -g pnpm || true); "
-                "(cd \"$_pdir\" && (timeout 240 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.manage-package-manager-versions=false || timeout 240 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store || true) && "
-                "(timeout 240 pnpm install --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.manage-package-manager-versions=false || timeout 240 pnpm install --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store || true)); "
+                "(command -v pnpm >/dev/null 2>&1 || corepack enable || timeout 60 npm install -g pnpm || true); "
+                "(cd \"$_pdir\" && { timeout 180 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.manage-package-manager-versions=false; _pfc=$?; "
+                "[ \"$_pfc\" -eq 0 ] || [ \"$_pfc\" -eq 124 ] || timeout 150 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store || true; } && "
+                "{ timeout 180 pnpm install --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.manage-package-manager-versions=false; _pic=$?; "
+                "[ \"$_pic\" -eq 0 ] || [ \"$_pic\" -eq 124 ] || timeout 150 pnpm install --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store || true; }); "
                 "done"
             )
         if eco.get("has_yarn"):
             lines.append(
-                "for _yl in $(find . -maxdepth 3 -name yarn.lock -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' 2>/dev/null | sort); do "
+                "for _yl in $(find . -maxdepth 3 -name yarn.lock -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' 2>/dev/null | sort | head -n 6); do "
                 "_ydir=$(dirname \"$_yl\"); "
                 "(corepack enable || true); "
-                "(cd \"$_ydir\" && (timeout 150 yarn install --immutable --mode=skip-build || timeout 150 yarn install --frozen-lockfile --ignore-scripts || timeout 150 yarn install --ignore-scripts || true)); "
+                "(cd \"$_ydir\" && { timeout 120 yarn install --immutable --mode=skip-build; _yrc=$?; "
+                "if [ \"$_yrc\" -ne 0 ] && [ \"$_yrc\" -ne 124 ]; then timeout 120 yarn install --frozen-lockfile --ignore-scripts || timeout 120 yarn install --ignore-scripts || true; fi; }); "
                 "done"
             )
         lines.append(
-            "for _nl in $(find . -maxdepth 3 -name package-lock.json -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' 2>/dev/null | sort); do "
+            "for _nl in $(find . -maxdepth 3 -name package-lock.json -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' 2>/dev/null | sort | head -n 6); do "
             "_ndir=$(dirname \"$_nl\"); "
-            "(cd \"$_ndir\" && (timeout 150 npm ci --ignore-scripts --cache /opt/npm-cache || timeout 150 npm install --ignore-scripts --cache /opt/npm-cache || true)); "
+            "(cd \"$_ndir\" && { timeout 90 npm ci --ignore-scripts --cache /opt/npm-cache; _nrc=$?; "
+            "if [ \"$_nrc\" -eq 124 ]; then timeout 90 npm install --ignore-scripts --cache /opt/npm-cache --registry=https://registry.npmjs.org || true; "
+            "elif [ \"$_nrc\" -ne 0 ]; then timeout 90 npm install --ignore-scripts --cache /opt/npm-cache || true; fi; }); "
             "done"
         )
     if eco.get("has_cargo_deny"):
@@ -2571,7 +2587,7 @@ CWCI_GW
   (cd "$_gdir" && chmod +x ./gradlew && GRADLE_USER_HOME="${{GRADLE_USER_HOME:-/root/.gradle}}" timeout 240 ./gradlew --no-daemon --no-configuration-cache -I /tmp/cwci_gradle_warm.init.gradle cwciResolveAllDeps || true)
   rm -f /tmp/cwci_gradle_warm.init.gradle
 done
-(cd /_rec/repo && CWCI_IN_RECORD_ONCE=1 bash /_cwci_stage/warm-gha.sh) || {{ [ ! -f /_rec/repo/gradlew ] || exit 1; }}
+(cd /_rec/repo && CWCI_IN_RECORD_ONCE=1 timeout 900 bash /_cwci_stage/warm-gha.sh) || {{ [ ! -f /_rec/repo/gradlew ] || exit 1; }}
 git -C /_rec/repo checkout -- . 2>/dev/null || true
 if [ -d /_cwci_stage/norm_local_actions ]; then
   mkdir -p /_rec/repo/.github/actions
@@ -2596,15 +2612,15 @@ for _lf in $(cd /_rec/wrong_warm && find . -maxdepth 4 \\( -name Cargo.lock -o -
 done
 if [ "$_lock_changed" = "1" ]; then
   echo "[cwci-record-once] Lockfile diff detected between fail_sha and pass_sha; warming fail_sha delta..."
-  (cd /_rec/wrong_warm && CWCI_IN_RECORD_ONCE=1 bash /_cwci_stage/warm-gha.sh) || true
+  (cd /_rec/wrong_warm && CWCI_IN_RECORD_ONCE=1 CWCI_WARM_DELTA=1 timeout 300 bash /_cwci_stage/warm-gha.sh) || true
   if find /_rec/wrong_warm -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' 2>/dev/null | grep -q . && command -v pnpm >/dev/null 2>&1; then
-    for pdir in $(find /_rec/wrong_warm -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null); do
-      (cd "$pdir" && pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false timeout 240 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.manage-package-manager-versions=false || timeout 240 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store || true)
+    for pdir in $(find /_rec/wrong_warm -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null | sort -u | head -n 4); do
+      (cd "$pdir" && pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false timeout 120 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.manage-package-manager-versions=false || true)
     done
   fi
   if find /_rec/wrong_warm -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
-    for ndir in $(find /_rec/wrong_warm -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null); do
-      (cd "$ndir" && timeout 180 npm ci --ignore-scripts --cache /opt/npm-cache --prefer-online || true)
+    for ndir in $(find /_rec/wrong_warm -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null | sort -u | head -n 4); do
+      (cd "$ndir" && NPM_CONFIG_FETCH_RETRIES=2 NPM_CONFIG_FETCH_TIMEOUT=20000 timeout 90 npm ci --ignore-scripts --cache /opt/npm-cache --prefer-online || true)
     done
   fi
 fi

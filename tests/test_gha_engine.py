@@ -2888,6 +2888,27 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         self.assertIn("taplo-full-linux-x86_64.gz", w)
         self.assertIn("rsproxy.cn", w)
 
+    def test_v758_bounded_warm_script_prevents_record_once_timeouts(self) -> None:
+        import inspect
+        from cwci import gha_packager
+
+        w = gha_packager._build_warm_script({
+            "tools": {"python": "3.12", "rust": "1.97.0", "node": "22", "go": "1.26"},
+            "has_pnpm": True,
+            "go_mod_dirs": ["."],
+            "pkg_json_dirs": ["."],
+        })
+        self.assertIn("PIP_PREFER_BINARY=1", w)
+        self.assertIn("PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1", w)
+        self.assertIn("NPM_CONFIG_FETCH_RETRIES=2", w)
+        self.assertIn("uv sync --python /opt/venv/bin/python", w)
+        self.assertIn("CWCI_WARM_DELTA", w)
+        self.assertIn("export RUSTUP_DIST_SERVER=https://rsproxy.cn", w)
+        self.assertIn("--registry=https://registry.npmjs.org", w)
+        src = inspect.getsource(gha_packager)
+        self.assertIn("CWCI_IN_RECORD_ONCE=1 timeout 900 bash /_cwci_stage/warm-gha.sh", src)
+        self.assertIn("CWCI_IN_RECORD_ONCE=1 CWCI_WARM_DELTA=1 timeout 300 bash /_cwci_stage/warm-gha.sh", src)
+
 
 if __name__ == "__main__":
     unittest.main()
