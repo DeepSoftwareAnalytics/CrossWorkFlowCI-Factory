@@ -1561,14 +1561,14 @@ def build_auto_test_probe(
             if wd and not wd.startswith("$"):
                 test_wds.add(wd)
 
-    # Rank test files: exact full-path failure match -> active test working-directory -> same dir/module as patch -> workflow-mentioned dir -> loose basename
+    # Rank test files: exact full-path failure match -> deepest active test working-directory -> same dir/module as patch -> workflow-mentioned dir -> loose basename
     def _rank(path: str) -> tuple[int, int, int, int, int, int, str]:
         bn = Path(path).name
         parent = str(Path(path).parent)
         top2 = "/".join(Path(path).parts[:2]) if len(Path(path).parts) >= 3 else parent
         in_exact_frag = 0 if (frag_blob and path in frag_blob) else 1
         in_exact_log = 0 if (historical_logs_text and path in historical_logs_text) else 1
-        in_test_wd = 0 if (not test_wds or any(path == wd or path.startswith(wd + "/") for wd in test_wds)) else 1
+        in_test_wd = -max((len(wd) for wd in test_wds if path == wd or path.startswith(wd + "/")), default=0) if test_wds else 0
         if path in patch_files:
             in_patch = 0
         elif parent in patch_dirs:
