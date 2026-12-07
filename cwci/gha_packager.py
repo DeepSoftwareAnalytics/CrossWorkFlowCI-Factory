@@ -478,6 +478,15 @@ def detect_repo_ecosystems(
     }
 
 
+WARM_NETWORK_ENV = (
+    "export PIP_PREFER_BINARY=1 PIP_RETRIES=2 PIP_DEFAULT_TIMEOUT=15 "
+    "UV_HTTP_TIMEOUT=30 UV_HTTP_RETRIES=2 PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 "
+    "CARGO_NET_RETRY=2 CARGO_HTTP_TIMEOUT=30 "
+    "NPM_CONFIG_FETCH_RETRIES=2 NPM_CONFIG_FETCH_RETRY_MINTIMEOUT=2000 "
+    "NPM_CONFIG_FETCH_RETRY_MAXTIMEOUT=10000 NPM_CONFIG_FETCH_TIMEOUT=20000"
+)
+
+
 def _build_warm_script(eco: dict[str, Any]) -> str:
     ms = mirror_settings()
     lines = [
@@ -503,13 +512,7 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
         ])
 
     tools = eco["tools"]
-    lines.append(
-        "export PIP_PREFER_BINARY=1 PIP_RETRIES=2 PIP_DEFAULT_TIMEOUT=15 "
-        "UV_HTTP_TIMEOUT=30 UV_HTTP_RETRIES=2 PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 "
-        "CARGO_NET_RETRY=2 CARGO_HTTP_TIMEOUT=30 "
-        "NPM_CONFIG_FETCH_RETRIES=2 NPM_CONFIG_FETCH_RETRY_MINTIMEOUT=2000 "
-        "NPM_CONFIG_FETCH_RETRY_MAXTIMEOUT=10000 NPM_CONFIG_FETCH_TIMEOUT=20000"
-    )
+    lines.append(WARM_NETWORK_ENV)
     if "go" in tools:
         go_dirs = eco.get("go_mod_dirs") or ["."]
         lines.append("echo '[cwci-gha-warm] Warming Go modules...'")
@@ -2352,6 +2355,22 @@ git -C /_rec/repo symbolic-ref HEAD refs/heads/main
 git -C /_rec/repo -c core.hooksPath=/dev/null add -f -A
 git -C /_rec/repo -c core.hooksPath=/dev/null -c commit.gpgSign=false -c gc.auto=0 -c user.name=rec -c user.email=rec@local commit -qm rec --allow-empty
 
+# Apply one wall-clock deadline to each checkout, including record-only setup.
+# Inner timers share the outer process group so nested installers receive its signals.
+warm_checkout() (
+  local budget="$1" script="$2" rc
+  export RUSTUP_DIST_SERVER=https://rsproxy.cn RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup
+  {WARM_NETWORK_ENV}
+  timeout() {{ command timeout --foreground "$@"; }}
+  export -f timeout
+  command timeout --kill-after=5s "$budget" bash "$script" && return 0
+  rc=$?
+  echo "[cwci-record-once] $script exited $rc (budget ${{budget}}s)" >&2
+  return "$rc"
+)
+
+cat > /_rec/warm-repair.sh <<'CWCI_WARM_REPAIR'
+set -uo pipefail
 if find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
   mkdir -p /opt/npm-cache/pnpm-store /root/.local/share/pnpm /_rec/xdg/pnpm /etc/cwci-xdg/pnpm /root/.config/pnpm
   printf 'manage-package-manager-versions=false\nstore-dir=/opt/npm-cache/pnpm-store\nminimum-release-age=0\nverify-deps-before-run=false\n' > /etc/cwci-xdg/pnpm/rc
@@ -2367,17 +2386,17 @@ if find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*
     _pm_detected=$(sed -n 's/.*"packageManager"[[:space:]]*:[[:space:]]*"pnpm@\([0-9][0-9.]*\).*/\1/p' /_rec/repo/package.json | head -n1 || true)
     [ -n "$_pm_detected" ] && _rec_pnpm_ver="$_pm_detected"
   fi
-  npm install -g --force "pnpm@$_rec_pnpm_ver" || true
+  timeout 60 npm install -g --force "pnpm@$_rec_pnpm_ver" || true
   if [ -x /usr/local/bin/pnpm ] && [ -e /opt/eco-cache/pnpm/pnpm ]; then
     ln -sfn /usr/local/bin/pnpm /opt/eco-cache/pnpm/pnpm 2>/dev/null || true
   fi
-  for pdir in $(find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null); do
+  for pdir in $(find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null | sort -u | head -n 6); do
     (cd "$pdir" && timeout 240 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.manage-package-manager-versions=false || timeout 240 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store || true)
     (cd "$pdir" && timeout 240 pnpm install --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.manage-package-manager-versions=false || timeout 240 pnpm install --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store || true)
   done
 fi
 if find /_rec/repo -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
-  for ndir in $(find /_rec/repo -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null); do
+  for ndir in $(find /_rec/repo -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null | sort -u | head -n 6); do
     (cd "$ndir" && timeout 120 npm ci --ignore-scripts --cache /opt/npm-cache --prefer-online || true)
   done
 fi
@@ -2459,7 +2478,7 @@ for p in glob.glob('/_rec/repo/pyproject.toml') + glob.glob('/_rec/repo/*/pyproj
         pass
 if reqs:
     subprocess.run(['python3', '-m', 'pip', 'download', '-d', '/opt/wheels', *sorted(reqs)], timeout=180)
-for rf in (glob.glob('/_rec/repo/requirements*.txt') + glob.glob('/_rec/repo/*/requirements*.txt'))[:6]:
+for rf in (glob.glob('/_rec/repo/requirements*.txt') + glob.glob('/_rec/repo/*/requirements*.txt'))[:4]:
     subprocess.run(['python3', '-m', 'pip', 'download', '-d', '/opt/wheels', '-r', rf], timeout=180)
 PY_WHEELS
 fi
@@ -2486,7 +2505,7 @@ if wf_reqs:
         if subprocess.run(['python3', '-m', 'venv', tmp_venv], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
             pip_cmd = [os.path.join(tmp_venv, 'bin', 'python'), '-m', 'pip']
     try:
-        for rf in wf_reqs[:8]:
+        for rf in wf_reqs[:4]:
             rc = subprocess.run([*pip_cmd, 'download', '--only-binary', ':all:', '-d', '/opt/wheels', '-r', rf], timeout=180).returncode
             if rc != 0:
                 subprocess.run([*pip_cmd, 'download', '-d', '/opt/wheels', '-r', rf], timeout=180)
@@ -2536,24 +2555,6 @@ for prop in glob.glob('/_rec/repo/**/gradle/wrapper/gradle-wrapper.properties', 
 PY_GRADLE_DIST
   # Gradle wrapper distribution downloaded above; dependency resolution runs once via cwciResolveAllDeps below.
 fi
-if command -v uv >/dev/null 2>&1 && find /_rec/repo -maxdepth 3 -name uv.lock 2>/dev/null | grep -q .; then
-  _uv_pyvs=$(grep -rhoE 'python-version:[[:space:]]*.?[0-9]+\.[0-9]+' /_rec/repo/.github 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | sort -u | head -n 3)
-  for _pyv in $_uv_pyvs; do
-    UV_OFFLINE=0 UV_PYTHON_INSTALL_DIR="/opt/eco-cache/uv-python" timeout 120 uv python install "$_pyv" || true
-  done
-  if [ -d /opt/eco-cache/uv-python ]; then
-    find /opt/eco-cache/uv-python -maxdepth 3 -type d -name lib 2>/dev/null > /etc/ld.so.conf.d/cwci-uv-python.conf || true
-    ldconfig 2>/dev/null || true
-  fi
-  (cd /_rec/repo && UV_OFFLINE=0 UV_CACHE_DIR="${{UV_CACHE_DIR:-/opt/eco-cache/uv}}" timeout 240 uv sync --locked --all-packages --all-groups >/dev/null 2>&1 || UV_OFFLINE=0 UV_CACHE_DIR="${{UV_CACHE_DIR:-/opt/eco-cache/uv}}" timeout 240 uv sync --all-packages --all-groups >/dev/null 2>&1 || UV_OFFLINE=0 UV_CACHE_DIR="${{UV_CACHE_DIR:-/opt/eco-cache/uv}}" timeout 180 uv sync --all-groups >/dev/null 2>&1 || true)
-  for _pyv in $_uv_pyvs; do
-    (cd /_rec/repo && UV_OFFLINE=0 UV_PYTHON="$_pyv" UV_CACHE_DIR="${{UV_CACHE_DIR:-/opt/eco-cache/uv}}" timeout 180 uv sync --locked --all-packages --all-groups >/dev/null 2>&1 || UV_OFFLINE=0 UV_PYTHON="$_pyv" UV_CACHE_DIR="${{UV_CACHE_DIR:-/opt/eco-cache/uv}}" timeout 180 uv sync --all-packages --all-groups >/dev/null 2>&1 || true)
-  done
-  if grep -rq 'lowest-direct' /_rec/repo/.github 2>/dev/null; then
-    _def_pyv=$(grep -rhoE 'default:[[:space:]]*.?[0-9]+\.[0-9]+' /_rec/repo/.github/actions 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -n 1)
-    (cd /_rec/repo && UV_OFFLINE=0 UV_PYTHON="${{_def_pyv:-}}" timeout 180 uv sync --resolution lowest-direct || true)
-  fi
-fi
 if ! ls /var/lib/apt/lists/*_Packages >/dev/null 2>&1; then
   apt-get -o Acquire::Retries=3 update -qq >/dev/null 2>&1 || true
 fi
@@ -2587,7 +2588,19 @@ CWCI_GW
   (cd "$_gdir" && chmod +x ./gradlew && GRADLE_USER_HOME="${{GRADLE_USER_HOME:-/root/.gradle}}" timeout 240 ./gradlew --no-daemon --no-configuration-cache -I /tmp/cwci_gradle_warm.init.gradle cwciResolveAllDeps || true)
   rm -f /tmp/cwci_gradle_warm.init.gradle
 done
-(cd /_rec/repo && CWCI_IN_RECORD_ONCE=1 timeout 900 bash /_cwci_stage/warm-gha.sh) || {{ [ ! -f /_rec/repo/gradlew ] || exit 1; }}
+(cd /_rec/repo && CWCI_IN_RECORD_ONCE=1 bash /_cwci_stage/warm-gha.sh) || {{ [ ! -f /_rec/repo/gradlew ] || exit 1; }}
+if [ -f /_rec/repo/uv.lock ] && [ -x /opt/venv/bin/python ] && command -v uv >/dev/null; then
+  cd /_rec/repo || exit 1
+  if grep -qF '[tool.uv.workspace]' pyproject.toml; then
+    UV_OFFLINE=0 timeout 120 uv sync --python /opt/venv/bin/python --locked --all-packages --all-groups || true
+  fi
+  if grep -rq 'lowest-direct' .github; then
+    UV_OFFLINE=0 timeout 120 uv sync --python /opt/venv/bin/python --resolution lowest-direct || true
+  fi
+fi
+CWCI_WARM_REPAIR
+warm_checkout 900 /_rec/warm-repair.sh || {{ [ ! -f /_rec/repo/gradlew ] || exit 1; }}
+[ ! -d /etc/cwci-xdg/pnpm ] || export XDG_CONFIG_HOME=/etc/cwci-xdg
 git -C /_rec/repo checkout -- . 2>/dev/null || true
 if [ -d /_cwci_stage/norm_local_actions ]; then
   mkdir -p /_rec/repo/.github/actions
@@ -2612,7 +2625,9 @@ for _lf in $(cd /_rec/wrong_warm && find . -maxdepth 4 \\( -name Cargo.lock -o -
 done
 if [ "$_lock_changed" = "1" ]; then
   echo "[cwci-record-once] Lockfile diff detected between fail_sha and pass_sha; warming fail_sha delta..."
-  (cd /_rec/wrong_warm && CWCI_IN_RECORD_ONCE=1 CWCI_WARM_DELTA=1 timeout 300 bash /_cwci_stage/warm-gha.sh) || true
+  cat > /_rec/warm-delta.sh <<'CWCI_WARM_DELTA_SCRIPT'
+  set -uo pipefail
+  (cd /_rec/wrong_warm && CWCI_IN_RECORD_ONCE=1 CWCI_WARM_DELTA=1 bash /_cwci_stage/warm-gha.sh) || true
   if find /_rec/wrong_warm -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' 2>/dev/null | grep -q . && command -v pnpm >/dev/null 2>&1; then
     for pdir in $(find /_rec/wrong_warm -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null | sort -u | head -n 4); do
       (cd "$pdir" && pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false timeout 120 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.manage-package-manager-versions=false || true)
@@ -2623,6 +2638,8 @@ if [ "$_lock_changed" = "1" ]; then
       (cd "$ndir" && NPM_CONFIG_FETCH_RETRIES=2 NPM_CONFIG_FETCH_TIMEOUT=20000 timeout 90 npm ci --ignore-scripts --cache /opt/npm-cache --prefer-online || true)
     done
   fi
+CWCI_WARM_DELTA_SCRIPT
+  warm_checkout 300 /_rec/warm-delta.sh || true
 fi
 
 if [ "{fast_warm_flag}" = "1" ]; then

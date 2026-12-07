@@ -2354,6 +2354,7 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
                         break
         self.assertIsNotNone(record_node, "record_script assignment not found in gha_packager.py")
         dummy_ns = {
+            "WARM_NETWORK_ENV": gha_packager.WARM_NETWORK_ENV,
             "enable_rec_dood": False,
             "fast_warm_flag": "1",
             "int": int,
@@ -2366,6 +2367,10 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         rendered_script = eval(compile(ast.Expression(record_node), "<record_script>", "eval"), {}, dummy_ns)
         chk = subprocess.run(["bash", "-n"], input=rendered_script, text=True, capture_output=True)
         self.assertEqual(chk.returncode, 0, f"record_script bash -n failed: {chk.stderr}")
+        for delimiter in ("CWCI_WARM_REPAIR", "CWCI_WARM_DELTA_SCRIPT"):
+            body = rendered_script.split(f"<<'{delimiter}'\n", 1)[1].split(f"\n{delimiter}\n", 1)[0]
+            parsed = subprocess.run(["bash", "-n"], input=body, text=True, capture_output=True)
+            self.assertEqual(parsed.returncode, 0, parsed.stderr)
         self.assertIn("/opt/cwci_maven_wrapper/maven-wrapper.jar", rendered_script)
 
         # 2. Verify normalizer [hermetic-toolchain] restores maven-wrapper.jar and passes `bash -n`
@@ -2905,9 +2910,16 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         self.assertIn("CWCI_WARM_DELTA", w)
         self.assertIn("export RUSTUP_DIST_SERVER=https://rsproxy.cn", w)
         self.assertIn("--registry=https://registry.npmjs.org", w)
-        src = inspect.getsource(gha_packager)
-        self.assertIn("CWCI_IN_RECORD_ONCE=1 timeout 900 bash /_cwci_stage/warm-gha.sh", src)
-        self.assertIn("CWCI_IN_RECORD_ONCE=1 CWCI_WARM_DELTA=1 timeout 300 bash /_cwci_stage/warm-gha.sh", src)
+        rec = inspect.getsource(gha_packager.record_once_freeze_image)
+        repair = rec.split("<<'CWCI_WARM_REPAIR'", 1)[1].split("\nCWCI_WARM_REPAIR\n", 1)[0]
+        delta = rec.split("<<'CWCI_WARM_DELTA_SCRIPT'", 1)[1].split("\nCWCI_WARM_DELTA_SCRIPT\n", 1)[0]
+        for phase in (repair, delta):
+            self.assertIn("bash /_cwci_stage/warm-gha.sh", phase)
+            self.assertIn("npm ci", phase)
+        self.assertIn("rustup component add", repair)
+        self.assertIn("warm_checkout 900 /_rec/warm-repair.sh", rec)
+        self.assertIn("warm_checkout 300 /_rec/warm-delta.sh", rec)
+        self.assertNotIn("timeout 240 uv sync", rec)
 
 
 if __name__ == "__main__":
