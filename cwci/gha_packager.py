@@ -448,6 +448,7 @@ def detect_repo_ecosystems(
         "has_uv": "uv.lock" in basenames or "setup-uv" in wf_blob or "uv " in wf_blob,
         "has_golangci": "golangci-lint" in wf_blob,
         "has_nextest": "cargo-nextest" in wf_blob or "cargo nextest" in wf_blob,
+        "has_cargo_deny": "cargo deny" in wf_blob or "cargo-deny" in wf_blob,
         "php_version": php_version,
         "apt_packages": sorted(apt_pkgs),
         "go_mod_dirs": sorted({str(Path(f).parent) for f in files if Path(f).name == "go.mod"})[:12],
@@ -585,6 +586,13 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
             "_ndir=$(dirname \"$_nl\"); "
             "(cd \"$_ndir\" && (timeout 150 npm ci --ignore-scripts --cache /opt/npm-cache || timeout 150 npm install --ignore-scripts --cache /opt/npm-cache || true)); "
             "done"
+        )
+    if eco.get("has_cargo_deny"):
+        lines.append(
+            "if ! command -v cargo-deny >/dev/null 2>&1; then "
+            "(curl -fsSL https://github.com/EmbarkStudios/cargo-deny/releases/download/0.16.2/cargo-deny-0.16.2-x86_64-unknown-linux-musl.tar.gz "
+            "| tar -xz -C /tmp && cp -f /tmp/cargo-deny-*/cargo-deny /usr/local/bin/cargo-deny && chmod +x /usr/local/bin/cargo-deny && rm -rf /tmp/cargo-deny-*) || "
+            "(timeout 180 cargo install --locked cargo-deny || true); fi"
         )
     if eco.get("has_bun"):
         lines.append("echo '[cwci-gha-warm] Installing Bun and warming bun cache...'")

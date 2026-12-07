@@ -1475,7 +1475,7 @@ def collect(*, publish=True):
             is_seed_repo
             or any(CORE_ENGINE_PATH_RE.search(p) for p in nt_files)
             or re.search(
-                r"\b(?:cpython|monty|polars|uiua|wasmtime|oxc|biome|swc|ruff|datafusion|arrow|loro|infinity|duckdb|deno|zig|rustc|opentofu|fastmcp|crystal|zeppelin|prisma|zod|tokio|etcd)\b",
+                r"\b(?:cpython|monty|polars|uiua|wasmtime|oxc|biome|swc|ruff|datafusion|arrow|loro|infinity|duckdb|deno|zig|rustc|opentofu|fastmcp|crystal|zeppelin|prisma|zod|tokio|etcd|kividb|superdb|sea-orm|gitea|verdaccio|langbot|mautic|turso|libsql|lancedb|tantivy|slatedb|fjall|redb|badger|rqlite|dqlite|databend|paradedb|ast-grep|lightningcss|farm|harper|janet|ferret|clickhouse|tidb|tikv|vitess|cockroach|dolt|greptimedb|risingwave|questdb|quickwit|surrealdb|meilisearch|qdrant|sqlx|diesel|gorm|drizzle|alembic|sqlglot|tree-sitter|gleam|roc|nickel|typst|nushell|foundry|reth|go-ethereum|wasmer|wazero|spin|mypy|pyrefly|pyright|typescript-go|cargo|rust-analyzer|esbuild|rolldown|rspack|vite|vitest|pnpm|turborepo|rushstack|multigres|xtable|pyscf)\b",
                 repo_cf,
             )
         )
@@ -1556,6 +1556,28 @@ def collect(*, publish=True):
             if eff_min_nt_lines > 0 and changed_map and nt_lines is not None:
                 if nt_lines < eff_min_nt_lines:
                     excluded[key] = nt_lines
+                    continue
+            # v7.47 Strict 0/0/0 & 0/0/1 Hard-Only Intake Gate (active in Tier-A production runs where min_non_test_lines >= 60):
+            # Reject single-job non-kernel / non-sidecar app/crawler/plugin/SDK tasks (which historically pass 1/1/1 in <10m under GLM-5.3)
+            # unless they have multi-job / cascade failure AND deep cross-module scope (>= 5 non-test files, >= 220 non-test lines).
+            if (
+                min_non_test_lines >= 60
+                and os.environ.get("CWCI_STRICT_HARD_ONLY_GATE", "0") == "1"
+                and not is_deep_kernel
+                and not bool(task.get("has_service_sidecar") or task.get("services"))
+            ):
+                _has_multi_or_cascade = bool(
+                    task.get("multi_failed_jobs")
+                    or int(task.get("failed_jobs_count", 0) or 0) >= 2
+                    or int(task.get("fail_streak", 1) or 1) >= 3
+                    or task.get("seesaw")
+                )
+                if (
+                    not _has_multi_or_cascade
+                    or len(nt_files) < 5
+                    or (nt_lines is not None and nt_lines < 220)
+                ):
+                    excluded_few_files += 1
                     continue
         ceiling = task.get("developer_effective_line_ceiling")
         if "developer_effective_line_ceiling" not in task:
@@ -2358,6 +2380,9 @@ Return simple (DO NOT mark hard) whenever ANY of the following high-signal local
      adding a small 30–60 line registration/stub, or updating stale test assertions (e.g. hardcoded migration head checks);
    - Any single-job local unit-test failure (in-memory SQLite pytest/vitest/go test/cargo test) where running the test
      command inside the container immediately points to a localized fix in < 4 core non-test files or < 120 substantive lines;
+   - Single-job web app, crawler, plugin registry, markdown editor, CLI wrapper, or SDK/agent-framework test failures (even
+     with 10-20 changed files!) where running `bun test`/`vitest`/`pytest` directly reports assertion mismatches in 1-3 files
+     (empirically these pass 1/1/1 in ~6 min under GLM-5.3 and MUST be marked decision="simple");
    - Independent/additive edits across files without deep bidirectional state, schema, protocol, or compiler coupling.
    Mark decision="hard" ONLY when passing CI genuinely requires coordinated multi-component reasoning across >= 4 coupled
    core non-test modules (>= 150 minimal required non-test lines) OR a live DB/service-sidecar (Postgres/MySQL/Redis/Kafka)
