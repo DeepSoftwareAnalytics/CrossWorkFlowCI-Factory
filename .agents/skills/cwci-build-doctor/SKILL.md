@@ -367,6 +367,9 @@ Whenever you see one of these signatures (or a close variant), fix it structural
 80. **Non-Python (Rust/Node/Go) repos invoking `python3 -m venv ... && pip install --require-hashes --only-binary :all: -r <nested/requirements.txt>` failing offline (`BytePioneer-AI/codex-host@05f57d1b`: `cargo-zigbuild==0.23.4` missing from `/opt/wheels`) (`v7.38`)**:
     - **Fix**: In `cwci/gha_packager.py` (`record_script` `PY_WF_REQS`), scan all workflow files for `-r` / `--requirement` `.txt` paths regardless of whether the repo has a root `pyproject.toml`, and pre-download exact binary wheels (`--only-binary :all: -d /opt/wheels -r <file>`, falling back to temporary `python3 -m venv` when system pip is absent) into `/opt/wheels`.
 
+81. **Multi-task conversion blockers: plural `php-versions` matrix key (`mautic@5100441c`), offline `bun install` (`quemsah@2efe10bf`), and missing `shellcheck` / `/usr/bin/time` CLI tools (`ds-harness-remote@bdff1bf4`, `agent-foundation@28b9a020`) (`v7.39`)**:
+    - **Fix**: (1) Extend `normalizer.py` PHP matrix pinning to plural `php-versions`/`php_versions` (`8.3`); (2) Set `BUN_INSTALL_CACHE_DIR=/opt/npm-cache/bun` in image + offline workflow env and rewrite `bun install`/`bun i` -> `bun \1 --offline` in `normalizer.py`; (3) Auto-detect `shellcheck` and `/usr/bin/time` in `gha_packager.py` `detect_repo_ecosystems` (`apt_packages`).
+
 ---
 
 ## 4. Safe Reset & Rebuild Procedure (After Deploying a Code Fix)

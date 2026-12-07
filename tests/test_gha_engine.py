@@ -2641,6 +2641,42 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             self.assertEqual(steps_on[1]["run"].strip(), "make check-publish")
             self.assertEqual(steps_on[2]["run"].strip(), "cargo publish --workspace --dry-run")
 
+    def test_v739_php_versions_plural_bun_offline_and_shellcheck_time_apt(self) -> None:
+        import yaml
+        from cwci.gha_engine.normalizer import normalize_repo_workflows
+        from cwci import gha_packager
+
+        with tempfile.TemporaryDirectory() as td:
+            repo_dir = Path(td) / "repo"
+            wf_dir = repo_dir / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "ci.yml").write_text(
+                "name: CI\non: [push]\njobs:\n"
+                "  php-test:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        php-versions: ['8.3', '8.4']\n"
+                "    steps:\n"
+                "      - run: php -v\n"
+                "  bun-test:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: bun install --frozen-lockfile\n",
+                encoding="utf-8",
+            )
+            dst_off = Path(td) / "off"
+            normalize_repo_workflows(repo_dir, dst_off, online_record_mode=False)
+            doc_off = yaml.safe_load((dst_off / "ci.yml").read_text(encoding="utf-8"))
+            self.assertEqual(doc_off["jobs"]["php-test"]["strategy"]["matrix"]["php-versions"], ["8.3"])
+            self.assertEqual(doc_off["env"]["BUN_INSTALL_CACHE_DIR"], "/opt/npm-cache/bun")
+            self.assertIn("bun install --offline --frozen-lockfile", doc_off["jobs"]["bun-test"]["steps"][0]["run"])
+
+        pkg_src = (Path(__file__).resolve().parents[1] / "cwci" / "gha_packager.py").read_text(encoding="utf-8")
+        self.assertIn('apt_pkgs.add("shellcheck")', pkg_src)
+        self.assertIn('apt_pkgs.add("time")', pkg_src)
+        self.assertIn("ENV BUN_INSTALL_CACHE_DIR=/opt/npm-cache/bun", pkg_src)
+
 
 if __name__ == "__main__":
     unittest.main()

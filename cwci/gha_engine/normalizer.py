@@ -354,7 +354,7 @@ def _filter_matrix_non_linux(
                 if sv not in mapped:
                     mapped.append(sv)
             matrix[key] = mapped
-        elif key.lower() in ("php", "php-version", "php_version") and isinstance(matrix[key], list) and matrix[key]:
+        elif key.lower() in ("php", "php-version", "php_version", "php-versions", "php_versions") and isinstance(matrix[key], list) and matrix[key]:
             php83 = [v for v in matrix[key] if str(v).strip().startswith("8.3")]
             if php83 and len(matrix[key]) > 1:
                 matrix[key] = [php83[0]]
@@ -566,6 +566,9 @@ def _normalize_steps(
                                         ln,
                                         count=1,
                                     )
+                                changed = True
+                            if re.search(r"\bbun\s+(?:install|i)\b", ln) and "--offline" not in ln:
+                                ln = re.sub(r"\bbun\s+(install|i)\b", r"bun \1 --offline", ln, count=1)
                                 changed = True
                         lines.append(ln)
                 if changed:
@@ -975,6 +978,7 @@ def normalize_repo_workflows(
         _put_env("YARN_ENABLE_NETWORK", "false")
         _put_env("YARN_CACHE_FOLDER", img_env.get("YARN_CACHE_FOLDER") or "/opt/npm-cache/yarn")
         _put_env("YARN_GLOBAL_FOLDER", img_env.get("YARN_GLOBAL_FOLDER") or "/opt/npm-cache/yarn")
+        _put_env("BUN_INSTALL_CACHE_DIR", img_env.get("BUN_INSTALL_CACHE_DIR") or "/opt/npm-cache/bun")
         _put_env("COREPACK_HOME", img_env.get("COREPACK_HOME") or "/opt/eco-cache/corepack")
         _put_env("UV_OFFLINE", "1")
         if img_env.get("UV_CACHE_DIR"):

@@ -396,6 +396,10 @@ def detect_repo_ecosystems(
         apt_pkgs.update(("redis-tools", "redis-server"))
     if "setup-mold" in wf_blob or re.search(r"\bmold\b", wf_blob):
         apt_pkgs.add("mold")
+    if re.search(r"\bshellcheck\b", wf_blob):
+        apt_pkgs.add("shellcheck")
+    if "/usr/bin/time" in wf_blob or re.search(r"\bcommand\s+time\b|\bgnu\s+time\b", wf_blob, re.I):
+        apt_pkgs.add("time")
     if has_rust:
         for cc_path in (".cargo/config.toml", ".cargo/config"):
             if cc_path in fset:
@@ -572,6 +576,7 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
         )
     if eco.get("has_bun"):
         lines.append("echo '[cwci-gha-warm] Installing Bun and warming bun cache...'")
+        lines.append("mkdir -p /opt/npm-cache/bun && export BUN_INSTALL_CACHE_DIR=/opt/npm-cache/bun")
         lines.append("if ! command -v bun >/dev/null 2>&1; then (timeout 90 npm install -g bun || true); fi")
         lines.append(
             "if command -v bun >/dev/null 2>&1; then "
@@ -738,7 +743,7 @@ def generate_gha_dockerfile(
     common.extend([
         *copies,
         "RUN mkdir -p /go/pkg/mod /go/bin /opt/go-build-cache /opt/cargo-target /opt/npm-cache/yarn "
-        "/opt/npm-cache/pnpm-store /opt/eco-cache/corepack /opt/eco-cache/uv /opt/eco-cache/uv-python "
+        "/opt/npm-cache/pnpm-store /opt/npm-cache/bun /opt/eco-cache/corepack /opt/eco-cache/uv /opt/eco-cache/uv-python "
         "/opt/wheels /opt/pip-cache /root/.cargo /root/.m2 /root/.gradle /root/.npm /opt/composer-cache",
         "RUN ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && "
         "ln -sf /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx && "
@@ -773,6 +778,7 @@ def generate_gha_dockerfile(
         "ENV YARN_GLOBAL_FOLDER=/opt/npm-cache/yarn",
         "ENV YARN_ENABLE_GLOBAL_CACHE=true",
         "ENV YARN_ENABLE_NETWORK=false",
+        "ENV BUN_INSTALL_CACHE_DIR=/opt/npm-cache/bun",
         "ENV PNPM_STORE_DIR=/opt/npm-cache/pnpm-store",
         "ENV npm_config_store_dir=/opt/npm-cache/pnpm-store",
         "ENV npm_config_cache=/opt/npm-cache",
