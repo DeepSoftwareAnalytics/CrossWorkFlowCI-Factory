@@ -705,6 +705,39 @@ def record_backoff(delay):
 
 _GH_HTTP_LOCK = threading.Lock()
 _GH_HTTP_SESSION = None
+_GH_ETAG_LOCK = threading.Lock()
+_GH_GONE_CACHE: dict[str, float] = {}
+_GH_GONE_TTL_SEC = 21600.0
+
+
+def _etag_cache_path(endpoint: str) -> Path:
+    d = ROOT / "upstream" / "etag_cache"
+    d.mkdir(parents=True, exist_ok=True)
+    return d / (hashlib.sha256(endpoint.encode("utf-8")).hexdigest() + ".json")
+
+
+def _load_etag_entry(endpoint: str) -> dict | None:
+    try:
+        p = _etag_cache_path(endpoint)
+        if p.is_file():
+            return json.loads(p.read_bytes())
+    except Exception:
+        return None
+    return None
+
+
+def _save_etag_entry(endpoint: str, etag: str, body: object) -> None:
+    try:
+        raw = json.dumps({"etag": etag, "body": body}, separators=(",", ":")).encode("utf-8")
+        if len(raw) > 2_000_000:
+            return
+        p = _etag_cache_path(endpoint)
+        tmp = p.with_suffix(".tmp")
+        with _GH_ETAG_LOCK:
+            tmp.write_bytes(raw)
+            tmp.replace(p)
+    except Exception:
+        pass
 
 
 def _get_gh_http_session():
@@ -723,7 +756,16 @@ def _get_gh_http_session():
     return _GH_HTTP_SESSION
 
 
-def fast_gh_http_request(endpoint: str, *, token: str, method: str | None = None, data=None, accept: str | None = None, timeout: int = 60):
+def fast_gh_http_request(
+    endpoint: str,
+    *,
+    token: str,
+    method: str | None = None,
+    data=None,
+    accept: str | None = None,
+    if_none_match: str | None = None,
+    timeout: int = 60,
+):
     """High-throughput HTTP/1.1 keep-alive GitHub REST request (zero `gh` subprocess fork)."""
     sess = _get_gh_http_session()
     url = endpoint if endpoint.startswith("http://") or endpoint.startswith("https://") else "https://api.github.com/" + endpoint.lstrip("/")
@@ -731,8 +773,10 @@ def fast_gh_http_request(endpoint: str, *, token: str, method: str | None = None
         "Authorization": f"Bearer {token}",
         "Accept": accept or "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
-        "User-Agent": "cwci-fast-miner",
+        "User-Agent": "CrossWorkFlowCI-Research-Collector/1.0",
     }
+    if if_none_match:
+        headers["If-None-Match"] = if_none_match
     http_method = (method or ("POST" if data is not None else "GET")).upper()
     return sess.request(http_method, url, json=data, headers=headers, timeout=timeout)
 
@@ -744,6 +788,21 @@ def api(endpoint, data=None, method=None, raw=False, missing=False, accept=None)
         if until>time.time():
             raise RuntimeError(f"GitHub rate limit backoff until {int(until)}")
     use_fast_http = os.environ.get("CWCI_FAST_GH_HTTP") == "1"
+    use_etag = (
+        use_fast_http
+        and os.environ.get("CWCI_GH_ETAG_CACHE", "1") == "1"
+        and not raw
+        and data is None
+        and (method is None or str(method).upper() == "GET")
+        and endpoint != "rate_limit"
+        and not endpoint.startswith("search/")
+    )
+    now_ts = time.time()
+    gone_until = _GH_GONE_CACHE.get(endpoint, 0.0)
+    if gone_until > now_ts:
+        if missing:
+            return None
+        raise RuntimeError(f"{endpoint}: HTTP 410 cached gone/missing")
     args = ["gh", "api", "--allow-escape-sequences", endpoint]
     if accept:
         args += ["-H", "Accept: " + accept]
@@ -752,21 +811,45 @@ def api(endpoint, data=None, method=None, raw=False, missing=False, accept=None)
     if data is not None:
         args += ["--input", "-"]
     error = ""
+    etag_entry = _load_etag_entry(endpoint) if use_etag else None
+    etag_val = etag_entry.get("etag") if isinstance(etag_entry, dict) else None
     for n in range(4):
         if before_api_request is not None:
             before_api_request(endpoint)
         tok = get_active_gh_token()
         if use_fast_http and tok:
             try:
-                resp = fast_gh_http_request(endpoint, token=tok, method=method, data=data, accept=accept, timeout=60)
+                resp = fast_gh_http_request(
+                    endpoint,
+                    token=tok,
+                    method=method,
+                    data=data,
+                    accept=accept,
+                    if_none_match=etag_val,
+                    timeout=60,
+                )
             except Exception as exc:
                 error = str(exc)
                 time.sleep(min(8, 2**n))
                 continue
+            if resp.status_code == 304 and isinstance(etag_entry, dict) and "body" in etag_entry:
+                return etag_entry["body"]
             if 200 <= resp.status_code < 300:
-                return resp.content if raw else (resp.json() if resp.content else None)
-            if missing and resp.status_code == 404:
-                return None
+                if raw:
+                    return resp.content
+                parsed = resp.json() if resp.content else None
+                if use_etag and parsed is not None:
+                    resp_etag = resp.headers.get("ETag") or resp.headers.get("etag")
+                    if resp_etag:
+                        _save_etag_entry(endpoint, resp_etag, parsed)
+                return parsed
+            if resp.status_code in (404, 410):
+                if resp.status_code == 410 or "/logs" in endpoint or missing:
+                    _GH_GONE_CACHE[endpoint] = time.time() + _GH_GONE_TTL_SEC
+                if missing and resp.status_code == 404:
+                    return None
+                error = f"HTTP {resp.status_code}: {resp.text[:300]}"
+                break
             error = f"HTTP {resp.status_code}: {resp.text[:300]}"
             if resp.status_code == 429 or (resp.status_code == 403 and re.search(r"rate limit|abuse detection", resp.text, re.I)):
                 ra = resp.headers.get("retry-after", "")

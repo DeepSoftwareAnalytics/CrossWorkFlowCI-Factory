@@ -11,9 +11,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import random
 import re
+import shutil
 import subprocess
 import sys
+import threading
 import time
 from urllib.parse import urlencode
 import yaml
@@ -124,6 +127,170 @@ def local_range(repo, wrong, right):
             and isinstance(record.get("has_merge"), bool)):
         return folder, record
     return folder, {}
+
+
+_BLOBLESS_MIRROR_LOCKS: dict[str, threading.Lock] = {}
+_BLOBLESS_MIRROR_LOCKS_GUARD = threading.Lock()
+_BLOBLESS_MIRROR_REFRESH_SEC = 14400.0
+
+
+def _mirror_lock(repo: str) -> threading.Lock:
+    k = repo.casefold()
+    with _BLOBLESS_MIRROR_LOCKS_GUARD:
+        lk = _BLOBLESS_MIRROR_LOCKS.get(k)
+        if lk is None:
+            lk = threading.Lock()
+            _BLOBLESS_MIRROR_LOCKS[k] = lk
+        return lk
+
+
+def _ensure_blobless_mirror(repo: str) -> Path | None:
+    """Maintain a tiny bare blobless mirror (`--filter=blob:none`, 0 GitHub API calls) per repo."""
+    mdir = HARVEST_STORE / "git-mirrors" / (repo.replace("/", "__") + ".git")
+    stamp = mdir / ".cwci_fetched_at"
+    with _mirror_lock(repo):
+        now = time.time()
+        if (mdir / "HEAD").is_file():
+            if stamp.is_file() and (now - stamp.stat().st_mtime) < _BLOBLESS_MIRROR_REFRESH_SEC:
+                return mdir
+            try:
+                subprocess.run(
+                    ["git", "-C", str(mdir), "fetch", "--filter=blob:none", "--no-tags", "--quiet", "origin"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=90,
+                    check=True,
+                )
+                stamp.write_text(str(int(now)))
+                return mdir
+            except Exception:
+                return mdir
+        mdir.parent.mkdir(parents=True, exist_ok=True)
+        tmp = mdir.with_suffix(".git.tmp")
+        shutil.rmtree(tmp, ignore_errors=True)
+        try:
+            subprocess.run(
+                [
+                    "git", "clone", "--bare", "--filter=blob:none", "--no-tags", "--quiet",
+                    f"https://github.com/{repo}.git", str(tmp),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=120,
+                check=True,
+            )
+            tmp.rename(mdir)
+            stamp.write_text(str(int(now)))
+            return mdir
+        except Exception:
+            shutil.rmtree(tmp, ignore_errors=True)
+            return None
+
+
+def _blobless_git_range(repo, wrong, right, *, max_commits=MAX_COMMITS_DEFAULT, head_repo=None):
+    """Zero-API local git ancestry/diff/size check using blobless mirror; returns (compare_dict, reason) or None on fallback."""
+    mdir = _ensure_blobless_mirror(repo)
+    if mdir is None:
+        return None
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+
+    def _has_commit(sha: str) -> bool:
+        return subprocess.run(
+            ["git", "-C", str(mdir), "cat-file", "-e", f"{sha}^{{commit}}"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, timeout=15,
+        ).returncode == 0
+
+    missing_shas = [s for s in (wrong, right) if not _has_commit(s)]
+    if missing_shas:
+        with _mirror_lock(repo):
+            missing_shas = [s for s in (wrong, right) if not _has_commit(s)]
+            if missing_shas:
+                remotes = ["origin"]
+                if head_repo and head_repo.casefold() != repo.casefold():
+                    remotes.append(f"https://github.com/{head_repo}.git")
+                for rem in remotes:
+                    subprocess.run(
+                        ["git", "-C", str(mdir), "fetch", "--filter=blob:none", "--no-tags", "--quiet", rem, *missing_shas],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, timeout=45,
+                    )
+                    missing_shas = [s for s in (wrong, right) if not _has_commit(s)]
+                    if not missing_shas:
+                        break
+    if missing_shas:
+        return None
+
+    anc = subprocess.run(
+        ["git", "-C", str(mdir), "merge-base", "--is-ancestor", wrong, right],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, timeout=15,
+    )
+    if anc.returncode != 0:
+        return None, "repair commit is not ahead of failing commit"
+
+    cnt_res = subprocess.run(
+        ["git", "-C", str(mdir), "rev-list", "--count", f"{wrong}..{right}"],
+        capture_output=True, text=True, env=env, timeout=15,
+    )
+    if cnt_res.returncode != 0:
+        return None
+    total_commits = int((cnt_res.stdout or "0").strip() or 0)
+    merges_res = subprocess.run(
+        ["git", "-C", str(mdir), "rev-list", "--merges", "--count", f"{wrong}..{right}"],
+        capture_output=True, text=True, env=env, timeout=15,
+    )
+    has_merge = int((merges_res.stdout or "0").strip() or 0) > 0
+
+    subj_res = subprocess.run(
+        ["git", "-C", str(mdir), "log", "--format=%s", f"{wrong}..{right}"],
+        capture_output=True, text=True, env=env, timeout=15,
+    )
+    commit_msgs = [ln.strip() for ln in (subj_res.stdout or "").splitlines() if ln.strip()]
+
+    stat_res = subprocess.run(
+        ["git", "-C", str(mdir), "diff", "--numstat", wrong, right],
+        capture_output=True, text=True, env=env, timeout=45,
+    )
+    if stat_res.returncode != 0:
+        return None
+    files_list = []
+    total_changes = 0
+    for ln in (stat_res.stdout or "").splitlines():
+        parts = ln.split("\t", 2)
+        if len(parts) != 3:
+            continue
+        add_s, del_s, fname = parts
+        adds = int(add_s) if add_s.isdigit() else 0
+        dels = int(del_s) if del_s.isdigit() else 0
+        ch = adds + dels
+        total_changes += ch
+        files_list.append({"filename": fname, "additions": adds, "deletions": dels, "changes": ch})
+
+    reason = file_reason(
+        len(files_list),
+        has_merge,
+        total_changes=total_changes,
+        total_commits=total_commits,
+        max_commits=max_commits,
+    )
+    if reason:
+        return None, reason
+    if commit_msgs and all(TRIVIAL_COMMIT_RE.search(m) for m in commit_msgs):
+        return None, "trivial lint/format/docs/merge-only commits"
+
+    diff_res = subprocess.run(
+        ["git", "-C", str(mdir), "diff", "--no-ext-diff", "-U3", wrong, right],
+        capture_output=True, env=env, timeout=60,
+    )
+    if diff_res.returncode != 0:
+        return None
+    raw_patch = diff_res.stdout.decode("utf-8", errors="replace")
+    return {
+        "status": "ahead",
+        "total_commits": total_commits,
+        "commits": [{"commit": {"message": m}} for m in commit_msgs],
+        "files": files_list,
+        "_raw_patch": raw_patch,
+        "_source": "local_blobless_git",
+    }, None
 
 
 def github_range(repo, wrong, right, fetch, *, max_commits=MAX_COMMITS_DEFAULT, head_repo=None):
@@ -899,9 +1066,69 @@ def _accepted_category_counts():
     return counts
 
 
+_GHARCHIVE_SYSTEMS_RE = re.compile(
+    r"(?:compiler|interp|vm\b|bytecode|wasm|parser|linter|lsp|typecheck|sql|db\b|database|storage|lsm|raft|crdt|vector|index|query|orm|migrat|bundler|monorepo|runtime|engine|kernel|proxy|broker|cache|kv|grpc|rpc|sync|tokio|async|polars|duck|arrow|postgres|redis|kafka|nats|mysql|sqlite)",
+    re.I,
+)
+
+
+def _expand_from_gharchive(state: dict) -> list[str]:
+    """Zero-API continuous repo discovery from public hourly GH Archive snapshots (data.gharchive.org)."""
+    import urllib.request
+
+    now_utc = datetime.now(timezone.utc)
+    hour_offset = 2 + (int(state.get("gharchive_cursor", 0) or 0) % 72)
+    target = now_utc - timedelta(hours=hour_offset)
+    url = f"https://data.gharchive.org/{target.strftime('%Y-%m-%d')}-{target.hour}.json.gz"
+    state["gharchive_cursor"] = int(state.get("gharchive_cursor", 0) or 0) + 1
+    req = urllib.request.Request(url, headers={"User-Agent": "CrossWorkFlowCI-Research-Collector/1.0"})
+    pr_counts: Counter = Counter()
+    push_counts: Counter = Counter()
+    try:
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            with gzip.GzipFile(fileobj=resp) as gz:
+                for raw_line in gz:
+                    try:
+                        ev = json.loads(raw_line)
+                    except Exception:
+                        continue
+                    etype = ev.get("type")
+                    if etype not in ("PullRequestEvent", "PushEvent"):
+                        continue
+                    rname = (ev.get("repo") or {}).get("name") or ""
+                    if not rname or "/" not in rname or rname.casefold() in EXCLUDE_REPOS:
+                        continue
+                    if re.search(r"exploit|pentest|malware|offensive|cve-\d", rname, re.I):
+                        continue
+                    if etype == "PullRequestEvent":
+                        pr_counts[rname] += 1
+                    else:
+                        push_counts[rname] += 1
+    except Exception:
+        return []
+    discovered = []
+    for rname, pcnt in pr_counts.most_common(400):
+        if pcnt >= 3 or (pcnt >= 1 and _GHARCHIVE_SYSTEMS_RE.search(rname)):
+            discovered.append(rname)
+    for rname, scnt in push_counts.most_common(300):
+        if scnt >= 4 and _GHARCHIVE_SYSTEMS_RE.search(rname) and rname not in pr_counts:
+            discovered.append(rname)
+    return list(dict.fromkeys(discovered))[:120]
+
+
 def expand():
     path = HARVEST_STORE / "repositories.json"
     state = read(path, {"repos": [], "cursor": 0})
+    if os.environ.get("CWCI_GHARCHIVE_DISCOVERY") == "1":
+        gha_repos = _expand_from_gharchive(state)
+        if gha_repos:
+            existing_cf = {r.casefold() for r in state.get("repos") or []}
+            for r in gha_repos:
+                if r.casefold() not in existing_cf:
+                    state["repos"].append(r)
+                    existing_cf.add(r.casefold())
+            save(path, state)
+            return state["repos"]
     cursor = state["cursor"]
     active = (datetime.now(timezone.utc).date() - timedelta(days=21)).isoformat()
     # First prioritize under-quota category queries + topic-based heavy CI queries
@@ -1080,15 +1307,25 @@ def inspect_pair(repo, w, bad, good, fetch=api, meta=None):
             raise ValueError("local Git diff digest mismatch")
         patch = raw_patch.decode(errors="replace")
     else:
-        compare, reason = github_range(repo, a, b, fetch, max_commits=max_commits, head_repo=head_repo)
-        if reason:
-            return skip(reason)
-        commits = compare.get("commits") or []
-        commit_msgs = [((c.get("commit") or {}).get("message") or "").splitlines()[0].strip() for c in commits]
-        if commit_msgs and all(TRIVIAL_COMMIT_RE.search(m) for m in commit_msgs if m):
-            return skip("trivial lint/format/docs/merge-only commits")
-        files = compare["files"]
-        patch = "".join("diff --git a/{0} b/{0}\n{1}\n".format(f["filename"], f.get("patch", "")) for f in files)
+        local_cmp = None
+        if os.environ.get("CWCI_LOCAL_GIT_COMPARE") == "1":
+            local_cmp = _blobless_git_range(repo, a, b, max_commits=max_commits, head_repo=head_repo)
+        if local_cmp is not None:
+            compare, reason = local_cmp
+            if reason:
+                return skip(reason)
+            files = compare["files"]
+            patch = compare["_raw_patch"]
+        else:
+            compare, reason = github_range(repo, a, b, fetch, max_commits=max_commits, head_repo=head_repo)
+            if reason:
+                return skip(reason)
+            commits = compare.get("commits") or []
+            commit_msgs = [((c.get("commit") or {}).get("message") or "").splitlines()[0].strip() for c in commits]
+            if commit_msgs and all(TRIVIAL_COMMIT_RE.search(m) for m in commit_msgs if m):
+                return skip("trivial lint/format/docs/merge-only commits")
+            files = compare["files"]
+            patch = "".join("diff --git a/{0} b/{0}\n{1}\n".format(f["filename"], f.get("patch", "")) for f in files)
     raw_changed_files = list(dict.fromkeys(
         line.partition(" b/")[2].strip()
         for line in patch.splitlines()
@@ -1339,6 +1576,64 @@ def inspect_pair(repo, w, bad, good, fetch=api, meta=None):
     return skip("transient runner or infrastructure failure" if saw_transient_infra else "historical failed job lacks a usable diagnostic")
 
 
+def _graphql_batch_fix_prs(repo: str, cutoff_date: str) -> list[dict] | None:
+    """Single GraphQL call fetching 30 recently merged PRs + rollup CI state (replaces ~15-60 REST calls)."""
+    if "/" not in repo:
+        return None
+    owner, name = repo.split("/", 1)
+    query = """
+    query($owner:String!, $name:String!) {
+      repository(owner:$owner, name:$name) {
+        pullRequests(states:[MERGED], first:30, orderBy:{field:UPDATED_AT, direction:DESC}) {
+          nodes {
+            title
+            mergedAt
+            baseRefOid
+            headRefOid
+            commits(last:1) {
+              nodes {
+                commit {
+                  statusCheckRollup { state }
+                }
+              }
+            }
+          }
+        }
+      }
+    }"""
+    try:
+        data = cached(
+            f"gql:fix_prs:{repo}:{cutoff_date}",
+            lambda: api("graphql", {"query": query, "variables": {"owner": owner, "name": name}}),
+        )
+    except Exception:
+        return None
+    nodes = (((data or {}).get("data") or {}).get("repository") or {}).get("pullRequests", {}).get("nodes")
+    if not isinstance(nodes, list):
+        return None
+    out = []
+    for n in nodes:
+        if not isinstance(n, dict):
+            continue
+        merged_at = n.get("mergedAt") or ""
+        if not merged_at or merged_at[:10] < cutoff_date:
+            continue
+        title = n.get("title") or ""
+        if not FIX_PR_TITLE_RE.search(title):
+            continue
+        c_nodes = ((n.get("commits") or {}).get("nodes") or [])
+        rollup = (((c_nodes[-1].get("commit") or {}).get("statusCheckRollup") or {}).get("state") if c_nodes else None)
+        if rollup and rollup != "SUCCESS":
+            continue
+        out.append({
+            "title": title,
+            "merged_at": merged_at,
+            "base": {"sha": n.get("baseRefOid") or ""},
+            "head": {"sha": n.get("headRefOid") or ""},
+        })
+    return out
+
+
 def mine_fix_prs(repo, allowed_workflows, cutoff_date):
     """Path B: recently merged fix(ci)/fix(build)/fix(docker)/fix(workflow) PRs whose base.sha failed on Ubuntu and head.sha passed."""
     if not (MINING_CONFIG.get("mining") or {}).get("enable_fix_pr_path_b", True):
@@ -1346,11 +1641,15 @@ def mine_fix_prs(repo, allowed_workflows, cutoff_date):
     if not allowed_workflows:
         return
     w_by_id = {w["id"]: w for w in allowed_workflows}
-    try:
-        ep = f"repos/{repo}/pulls?state=closed&sort=updated&direction=desc&per_page=30"
-        prs = cached(ep, lambda: api(ep))
-    except RuntimeError:
-        return
+    prs = None
+    if os.environ.get("CWCI_GRAPHQL_FIX_PRS", "1") == "1":
+        prs = _graphql_batch_fix_prs(repo, cutoff_date)
+    if prs is None:
+        try:
+            ep = f"repos/{repo}/pulls?state=closed&sort=updated&direction=desc&per_page=30"
+            prs = cached(ep, lambda: api(ep))
+        except RuntimeError:
+            return
     if not isinstance(prs, list):
         return
     inspected = 0
@@ -2210,9 +2509,10 @@ def reserve_request(endpoint):
                     _, _, _, best_tid, best_tok = ready[0]
                     min_iv = float(os.environ.get("CWCI_GH_PER_TOKEN_MIN_INTERVAL_SEC", "0") or 0.0)
                     if min_iv > 0.0:
+                        jittered_iv = min_iv * random.uniform(0.85, 1.35)
                         elapsed = now_fast - float(tmap[best_tid].get("last_used") or 0.0)
-                        if elapsed < min_iv:
-                            fast_wait_sec = min_iv - elapsed
+                        if elapsed < jittered_iv:
+                            fast_wait_sec = jittered_iv - elapsed
                     prev_max_lu = max((float(tmap.get(tid, {}).get("last_used") or 0.0) for tid, _ in pool), default=0.0)
                     tmap[best_tid]["last_used"] = max(float(now_fast + fast_wait_sec), prev_max_lu + 1e-3)
                     if endpoint not in ("rate_limit", "graphql") and not endpoint.startswith("search/"):
