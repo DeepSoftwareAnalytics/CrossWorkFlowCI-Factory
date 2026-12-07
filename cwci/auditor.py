@@ -1037,11 +1037,12 @@ def passes_minimal_fix_breadth_gate(
     substantive_cnt = sum(1 for c in core_counts if c >= 8)
     tail_after_top1 = sum(core_counts[1:])
     tail_after_top2 = sum(core_counts[2:])
-    # Allow heavy >=150L cross-module fixes spanning >=2 substantial core files (e.g. >=30L outside top-1)
-    if total_core >= 150 and len(core_counts) >= 2 and tail_after_top1 >= 30:
+    # Allow >=60L cross-module fixes spanning >=2 substantial core files (>=15L outside top-1, 2nd file >=5L)
+    # — tuned for 60-70% frontier pass rate (30-40% genuine 0/0/0 & 0/0/1) while still blocking 1-file + 2-line import ripples.
+    if total_core >= 60 and len(core_counts) >= 2 and tail_after_top1 >= 15 and core_counts[1] >= 5:
         return True
-    # Allow deep compiler/VM/DB/async-kernel 2-file invariants (>=80L total, >=20L outside top-1)
-    if allow_two_file and total_core >= 80 and len(core_counts) >= 2 and tail_after_top1 >= 20:
+    # Allow deep compiler/VM/DB/async-kernel 2-file invariants (>=50L total, >=12L outside top-1)
+    if allow_two_file and total_core >= 50 and len(core_counts) >= 2 and tail_after_top1 >= 12 and core_counts[1] >= 5:
         return True
     # Otherwise require >=3 coupled substantive files (>=8L each) where top-1 does NOT contain everything
     if substantive_cnt < 3 or tail_after_top1 < 20:
@@ -1329,6 +1330,26 @@ def passes_full_log_hard_gate(item: dict) -> bool:
     return False
 
 
+HEAVY_SLOW_MONOLITH_RE = re.compile(
+    r"(?:infiniflow/infinity|apache/zeppelin|pyscf/pyscf|openrocket/openrocket|nvidia/nvflare|clickhouse|starrocks|apache/doris|apache/spark|apache/flink|apache/hudi)",
+    re.I,
+)
+
+
+def _fast_conversion_dispatch_bonus(row: dict) -> float:
+    """Prefer fast-building (3-10m), high-conversion core repos over 30-45m C++/Java monoliths."""
+    repo = str(row.get("repository", ""))
+    bonus = 0.0
+    if HEAVY_SLOW_MONOLITH_RE.search(repo):
+        bonus -= 14.0
+    dur = float(row.get("ci_job_duration_sec") or 0.0)
+    if 0 < dur <= 420:
+        bonus += 6.0
+    elif dur >= 1500:
+        bonus -= 8.0
+    return bonus
+
+
 def interleave_diverse_rows(rows: list[dict]) -> list[dict]:
     """Reorder build_ready rows to prioritize genuinely hard topologies while preserving category & repo diversity."""
     if len(rows) <= 1:
@@ -1345,7 +1366,13 @@ def interleave_diverse_rows(rows: list[dict]) -> list[dict]:
             rcf = str(r.get("repository", "")).casefold()
             cats = [c for c in (r.get("hard_categories") or ()) if isinstance(c, str)]
             min_cat_cnt = min((cat_counts[c] for c in cats), default=0) if cats else 0
-            eff_score = score + hard_topology_dispatch_bonus(r) - 3.5 * min_cat_cnt - 6.0 * repo_counts[rcf]
+            eff_score = (
+                score
+                + hard_topology_dispatch_bonus(r)
+                + _fast_conversion_dispatch_bonus(r)
+                - 3.5 * min_cat_cnt
+                - 6.0 * repo_counts[rcf]
+            )
             key = (
                 -eff_score,
                 repo_counts[rcf],

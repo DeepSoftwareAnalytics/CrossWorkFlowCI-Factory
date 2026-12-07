@@ -522,7 +522,8 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
             "(timeout 120 rustup component add llvm-tools-preview || true); fi"
         )
         lines.append(
-            "if grep -rqE 'toolchain:[[:space:]]*.?nightly|\\+nightly' .github/workflows Makefile justfile 2>/dev/null; then "
+            "if grep -rqE 'toolchain:[[:space:]]*.?nightly|\\+nightly|rust-toolchain@nightly' .github/workflows Makefile justfile 2>/dev/null "
+            "|| grep -qE 'unstable_features|format_code_in_doc_comments|^ignore[[:space:]]*=' rustfmt.toml .rustfmt.toml 2>/dev/null; then "
             "(timeout 180 rustup toolchain install nightly --profile minimal --component rustfmt || true); fi"
         )
         lines.append(

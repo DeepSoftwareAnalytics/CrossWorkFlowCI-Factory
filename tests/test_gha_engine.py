@@ -2800,6 +2800,26 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         # 4. Rust warm script registers `stable` via `rustup toolchain link stable`
         wscript = gha_packager._build_warm_script({"tools": {"rust": "1.97.0"}, "go_mod_dirs": [], "pkg_json_dirs": []})
         self.assertIn("rustup toolchain link stable", wscript)
+        self.assertIn("rustfmt.toml", wscript)
+
+    def test_v752_golden_tier_breadth_gate_and_fast_conversion_dispatch(self) -> None:
+        from cwci.auditor import interleave_diverse_rows, non_test_changed_files, passes_minimal_fix_breadth_gate
+
+        # Genuine 2-3 file >=60L cross-module fix passes under golden-tier gate
+        cross_fix = {"src/planner.rs": 48, "src/executor.rs": 22}
+        self.assertTrue(passes_minimal_fix_breadth_gate(non_test_changed_files({"changed": cross_fix}), cross_fix))
+
+        # 1-file + 2-line import ripples STILL rejected
+        ripple = {"src/core.rs": 90, "src/a.rs": 2, "src/b.rs": 2, "src/c.rs": 2}
+        self.assertFalse(passes_minimal_fix_breadth_gate(non_test_changed_files({"changed": ripple}), ripple))
+
+        # Fast core repo prioritized ahead of 45m C++ monolith at equal base score
+        rows = [
+            {"repository": "infiniflow/infinity", "right": "aaa", "priority_score": 30.0, "ci_job_duration_sec": 1800, "hard_categories": ["a"]},
+            {"repository": "kividbio/kividb", "right": "bbb", "priority_score": 30.0, "ci_job_duration_sec": 240, "hard_categories": ["a"]},
+        ]
+        ordered = interleave_diverse_rows(rows)
+        self.assertEqual(ordered[0]["repository"], "kividbio/kividb")
 
 
 if __name__ == "__main__":
