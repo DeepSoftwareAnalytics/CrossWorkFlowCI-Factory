@@ -1342,6 +1342,89 @@ jobs:
             self.assertEqual(len(res["pending_causal_review"]), 0)
             self.assertEqual(res["build_ready"][0]["repository"], "uiua-lang/uiua")
 
+    def test_v761_rule_only_anti_easy_screws_and_published_repo_cap(self):
+        import os
+        import cwci.auditor as auditor
+        from unittest import mock
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ht = root / "harbor_tasks"
+            # Pre-publish 2 tasks for capped-org/capped-repo
+            for idx, sha in enumerate(("1111111111111111111111111111111111111111", "2222222222222222222222222222222222222222"), 1):
+                td = ht / f"capped-task-{idx}"
+                td.mkdir(parents=True)
+                (td / "task.toml").write_text(
+                    f'[metadata]\nsource_repo = "capped-org/capped-repo"\npass_sha = "{sha}"\n',
+                    encoding="utf-8",
+                )
+
+            def add_cand(repo: str, tag: str, files: dict[str, int], extra: dict | None = None):
+                pdir = root / "harvest" / "pairs" / repo.replace("/", "__") / tag
+                pdir.mkdir(parents=True)
+                diff_txt = "".join(f"diff --git a/{p} b/{p}\n@@ -1 +1 @@\n-a\n+b\n" for p in files)
+                patch_p = pdir / "comparison-excerpts.diff"
+                patch_p.write_text(diff_txt, encoding="utf-8")
+                doc = {
+                    "repository": repo,
+                    "wrong": f"{hash(tag) & 0xffffffff:040x}",
+                    "right": f"{(hash(tag) + 7) & 0xffffffff:040x}",
+                    "source_type": "pr_head_step",
+                    "stars": 5000,
+                    "changed": files,
+                    "patch": str(patch_p),
+                    "developer_effective_line_ceiling": sum(files.values()),
+                    "workflows": [{"workflow": ".github/workflows/ci.yml", "wrong_run": 1, "right_run": 2, "right_attempt": 1}],
+                }
+                if extra:
+                    doc.update(extra)
+                (pdir / "candidate.json").write_text(json.dumps(doc), encoding="utf-8")
+
+            # 1) Non-golden single-job leaf app -> blocked by Screw 1 into excluded_simple
+            add_cand(
+                "acme/leaf-app",
+                "leaf_single",
+                {"app/a.ts": 50, "app/b.ts": 50, "app/c.ts": 40, "app/d.ts": 40},
+                {"multi_failed_jobs": False, "fail_streak": 1, "has_service_sidecar": False},
+            )
+            # 2) Non-golden app WITH multi_failed_jobs -> promoted by Screw 1 into build_ready
+            add_cand(
+                "acme/hard-app",
+                "leaf_multi",
+                {"app/a.ts": 50, "app/b.ts": 50, "app/c.ts": 40, "app/d.ts": 40},
+                {"multi_failed_jobs": True, "fail_streak": 1, "has_service_sidecar": False},
+            )
+            # 3) Already capped in harbor_tasks/ (2 published) -> blocked by Screw 2 (excluded_repo_cap)
+            add_cand(
+                "capped-org/capped-repo",
+                "capped_extra",
+                {"src/vm.rs": 60, "src/compile.rs": 60, "src/eval.rs": 60, "src/ir.rs": 60},
+                {"multi_failed_jobs": True, "fail_streak": 2},
+            )
+
+            store = root / "harbor-intake"
+            store.mkdir(parents=True)
+            (store / "policy.json").write_text(
+                json.dumps({
+                    "effective_from": 0,
+                    "existing_pairs": [],
+                    "hard_source_gate": True,
+                    "rule_only_intake": True,
+                    "max_accepted_per_repo": 2,
+                    "require_path_a_pr": False,
+                    "minimum_stars": 1000,
+                    "minimum_ci_signal_score": 0,
+                    "require_hard_topology_under_full_log": False,
+                }),
+                encoding="utf-8",
+            )
+            with mock.patch.object(auditor, "ROOT", root), mock.patch.dict(os.environ, {"CWCI_HARBOR_TASKS_DIR": str(ht)}, clear=False):
+                res = auditor.collect(publish=False)
+
+            self.assertEqual([r["repository"] for r in res["build_ready"]], ["acme/hard-app"])
+            self.assertEqual([r["repository"] for r in res["excluded_simple"]], ["acme/leaf-app"])
+            self.assertEqual(res["excluded_repo_cap"], 1)
+
 
 if __name__ == "__main__":
     import unittest

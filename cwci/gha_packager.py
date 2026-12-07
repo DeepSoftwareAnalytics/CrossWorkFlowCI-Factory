@@ -514,13 +514,17 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
     tools = eco["tools"]
     lines.append(WARM_NETWORK_ENV)
     if "go" in tools:
-        go_dirs = eco.get("go_mod_dirs") or ["."]
         lines.append("echo '[cwci-gha-warm] Warming Go modules...'")
-        for gd in go_dirs:
-            qgd = shlex.quote(gd)
-            lines.append(
-                f"if [ -f {qgd}/go.mod ]; then (cd {qgd} && (timeout 150 go mod download all || timeout 150 go mod download || true)); fi"
-            )
+        lines.append("export GOPATH=/go GOMODCACHE=/go/pkg/mod GOCACHE=/opt/go-build-cache")
+        lines.append(
+            "if [ \"${CWCI_GO_ALREADY_WARMED:-0}\" != \"1\" ] || [ \"${CWCI_WARM_DELTA:-0}\" = \"1\" ]; then "
+            "for _gm in $(find . -maxdepth 4 -name go.mod -not -path '*/vendor/*' -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/testdata/*' 2>/dev/null | sort | head -n 16); do "
+            "_gd=$(dirname \"$_gm\"); "
+            "(cd \"$_gd\" && { "
+            "timeout 240 go mod download || GOPROXY=https://proxy.golang.org,direct timeout 240 go mod download || true; "
+            "if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ]; then timeout 90 go list -e -deps -test ./... >/dev/null 2>&1 || true; fi; "
+            "}); done; fi"
+        )
         lines.append(
             'if [ "${CWCI_GHA_PRECOMPILE_DEPS:-1}" = "1" ] && [ "${CWCI_WARM_DELTA:-0}" != "1" ] && [ -f go.mod ]; then '
             'echo "[cwci-gha-warm] Pre-compiling Go build cache (compile-only, no test execution)..."; '
@@ -607,8 +611,9 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
                      "(command -v uv >/dev/null 2>&1 && timeout 120 uv pip install --python /opt/venv/bin/python -e .) || "
                      "timeout 120 pip install --prefer-binary --cache-dir /opt/pip-cache -e '.[dev,test]' || "
                      "timeout 120 pip install --prefer-binary --cache-dir /opt/pip-cache -e . || true; fi; }; fi")
-        lines.append("for req in $(find . -maxdepth 3 \\( -name 'requirements*.txt' -o -name '*-requirements.txt' \\) -not -path '*/.git/*' -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 4); do "
-                     '{ timeout 90 pip download -d /opt/wheels -r "$req"; _rrc=$?; [ "$_rrc" -eq 124 ] || timeout 90 pip install --cache-dir /opt/pip-cache --find-links /opt/wheels -r "$req" || true; }; done')
+        lines.append("if [ \"${CWCI_IN_RECORD_ONCE:-0}\" != \"1\" ] || [ \"${CWCI_WARM_DELTA:-0}\" = \"1\" ]; then "
+                     "for req in $(find . -maxdepth 3 \\( -name 'requirements*.txt' -o -name '*-requirements.txt' \\) -not -path '*/.git/*' -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 4); do "
+                     '{ timeout 90 pip download -d /opt/wheels -r "$req"; _rrc=$?; [ "$_rrc" -eq 124 ] || timeout 90 pip install --cache-dir /opt/pip-cache --find-links /opt/wheels -r "$req" || true; }; done; fi')
         lines.append("if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ]; then timeout 60 pip download -d /opt/wheels pytest pytest-asyncio pytest-xdist || true; fi")
         lines.append("if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ]; then timeout 60 pip install --cache-dir /opt/pip-cache --find-links /opt/wheels pytest pytest-asyncio pytest-xdist || true; fi")
         lines.append("find /opt/pip-cache /root/.cache/pip /opt/eco-cache/uv -type f \\( -name '*.whl' -o -name '*.tar.gz' \\) -exec ln -sf {} /opt/wheels/ \\; 2>/dev/null || true")
@@ -618,6 +623,7 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
         lines.append("export pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false pnpm_config_store_dir=/opt/npm-cache/pnpm-store PNPM_CONFIG_STORE_DIR=/opt/npm-cache/pnpm-store pnpm_config_minimum_release_age=0")
         if eco.get("has_pnpm"):
             lines.append(
+                "if [ \"${CWCI_PNPM_ALREADY_WARMED:-0}\" != \"1\" ] || [ \"${CWCI_WARM_DELTA:-0}\" = \"1\" ]; then "
                 "for _pl in $(find . -maxdepth 3 -name pnpm-lock.yaml -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' 2>/dev/null | sort | head -n 6); do "
                 "_pdir=$(dirname \"$_pl\"); "
                 "(command -v pnpm >/dev/null 2>&1 || corepack enable || timeout 60 npm install -g pnpm || true); "
@@ -625,7 +631,7 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
                 "[ \"$_pfc\" -eq 0 ] || [ \"$_pfc\" -eq 124 ] || timeout 150 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store || true; } && "
                 "{ timeout 180 pnpm install --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.manage-package-manager-versions=false; _pic=$?; "
                 "[ \"$_pic\" -eq 0 ] || [ \"$_pic\" -eq 124 ] || timeout 150 pnpm install --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store || true; }); "
-                "done"
+                "done; fi"
             )
         if eco.get("has_yarn"):
             lines.append(
@@ -637,12 +643,13 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
                 "done"
             )
         lines.append(
+            "if [ \"${CWCI_NPM_ALREADY_WARMED:-0}\" != \"1\" ] || [ \"${CWCI_WARM_DELTA:-0}\" = \"1\" ]; then "
             "for _nl in $(find . -maxdepth 3 -name package-lock.json -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' 2>/dev/null | sort | head -n 6); do "
             "_ndir=$(dirname \"$_nl\"); "
             "(cd \"$_ndir\" && { timeout 90 npm ci --ignore-scripts --cache /opt/npm-cache; _nrc=$?; "
             "if [ \"$_nrc\" -eq 124 ]; then timeout 90 npm install --ignore-scripts --cache /opt/npm-cache --registry=https://registry.npmjs.org || true; "
             "elif [ \"$_nrc\" -ne 0 ]; then timeout 90 npm install --ignore-scripts --cache /opt/npm-cache || true; fi; }); "
-            "done"
+            "done; fi"
         )
     if eco.get("has_cargo_deny"):
         lines.append(
@@ -670,11 +677,11 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
             "done; fi"
         )
     if "php" in tools:
-        lines.append("if [ -f composer.json ] && command -v composer >/dev/null 2>&1; then "
+        lines.append("if ( [ \"${CWCI_IN_RECORD_ONCE:-0}\" != \"1\" ] || [ \"${CWCI_WARM_DELTA:-0}\" = \"1\" ] ) && [ -f composer.json ] && command -v composer >/dev/null 2>&1; then "
                      "(timeout 150 composer install --no-interaction --no-progress || true); fi")
     if "java" in tools:
         lines.append("export GRADLE_USER_HOME=/root/.gradle")
-        lines.append("if [ -f pom.xml ] && command -v mvn >/dev/null 2>&1; then (timeout 150 mvn -B -q dependency:go-offline || true); fi")
+        lines.append("if ( [ \"${CWCI_IN_RECORD_ONCE:-0}\" != \"1\" ] || [ \"${CWCI_WARM_DELTA:-0}\" = \"1\" ] ) && [ -f pom.xml ] && command -v mvn >/dev/null 2>&1; then (timeout 150 mvn -B -q dependency:go-offline || true); fi")
         # Resolve plugins in each checkout. Retry transient TLS failures, then prove the
         # build classpath can be configured offline before sealing the repair image.
         lines.append("""if [ -f ./gradlew ]; then
@@ -2445,6 +2452,19 @@ warm_checkout() (
 
 cat > /_rec/warm-repair.sh <<'CWCI_WARM_REPAIR'
 set -uo pipefail
+# Warm Go modules FIRST when go.mod exists so polyglot Go repos (e.g. gitea/superdb) never get starved by pnpm/pip before filling /go/pkg/mod/cache/download.
+if command -v go >/dev/null 2>&1 && find /_rec/repo -maxdepth 4 -name go.mod -not -path '*/vendor/*' -not -path '*/node_modules/*' -not -path '*/testdata/*' 2>/dev/null | grep -q .; then
+  export GOPATH=/go GOMODCACHE=/go/pkg/mod GOCACHE=/opt/go-build-cache
+  echo "[cwci-record-once] Priority warming Go modules into $GOMODCACHE/cache/download..."
+  for _gm in $(find /_rec/repo -maxdepth 4 -name go.mod -not -path '*/vendor/*' -not -path '*/node_modules/*' -not -path '*/testdata/*' 2>/dev/null | sort | head -n 16); do
+    _gd=$(dirname "$_gm")
+    (cd "$_gd" && {{
+      timeout 240 go mod download || GOPROXY=https://proxy.golang.org,direct timeout 240 go mod download || true
+      timeout 90 go list -e -deps -test ./... >/dev/null 2>&1 || true
+    }})
+  done
+  export CWCI_GO_ALREADY_WARMED=1
+fi
 if find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
   mkdir -p /opt/npm-cache/pnpm-store /root/.local/share/pnpm /_rec/xdg/pnpm /etc/cwci-xdg/pnpm /root/.config/pnpm
   printf 'manage-package-manager-versions=false\nstore-dir=/opt/npm-cache/pnpm-store\nminimum-release-age=0\nverify-deps-before-run=false\n' > /etc/cwci-xdg/pnpm/rc
@@ -2457,7 +2477,7 @@ if find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*
   export pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false pnpm_config_store_dir=/opt/npm-cache/pnpm-store PNPM_CONFIG_STORE_DIR=/opt/npm-cache/pnpm-store pnpm_config_minimum_release_age=0
   _rec_pnpm_ver="{pnpm_ver}"
   if [ -f /_rec/repo/package.json ]; then
-    _pm_detected=$(sed -n 's/.*"packageManager"[[:space:]]*:[[:space:]]*"pnpm@\([0-9][0-9.]*\).*/\1/p' /_rec/repo/package.json | head -n1 || true)
+    _pm_detected=$(sed -n 's/.*"packageManager"[[:space:]]*:[[:space:]]*"pnpm@\\([0-9][0-9.]*\\).*/\\1/p' /_rec/repo/package.json | head -n1 || true)
     [ -n "$_pm_detected" ] && _rec_pnpm_ver="$_pm_detected"
   fi
   timeout 60 npm install -g --force "pnpm@$_rec_pnpm_ver" || true
@@ -2468,11 +2488,13 @@ if find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*
     (cd "$pdir" && timeout 240 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.manage-package-manager-versions=false || timeout 240 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store || true)
     (cd "$pdir" && timeout 240 pnpm install --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.manage-package-manager-versions=false || timeout 240 pnpm install --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store || true)
   done
+  export CWCI_PNPM_ALREADY_WARMED=1
 fi
 if find /_rec/repo -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
   for ndir in $(find /_rec/repo -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null | sort -u | head -n 6); do
     (cd "$ndir" && timeout 120 npm ci --ignore-scripts --cache /opt/npm-cache --prefer-online || true)
   done
+  export CWCI_NPM_ALREADY_WARMED=1
 fi
 if [ -f /_rec/repo/composer.json ] && command -v composer >/dev/null 2>&1; then
   (cd /_rec/repo && (timeout 180 composer install --no-interaction --no-scripts --no-progress --prefer-dist || timeout 180 composer install --no-interaction --no-scripts --no-progress --prefer-dist || true))

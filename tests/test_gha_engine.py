@@ -2986,6 +2986,24 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             self.assertEqual(seen, [(["docker", "commit", "c1", "img:1"], 900)])
             self.assertTrue(os.path.exists(lock_f))
 
+    def test_v761_go_priority_warm_and_pnpm_escape_fix(self) -> None:
+        import inspect
+        from cwci import gha_packager
+
+        script = gha_packager._build_warm_script({"tools": {"go": "1.24", "node": "22"}, "has_pnpm": True})
+        self.assertIn("export GOPATH=/go GOMODCACHE=/go/pkg/mod GOCACHE=/opt/go-build-cache", script)
+        self.assertIn("timeout 240 go mod download || GOPROXY=https://proxy.golang.org,direct timeout 240 go mod download", script)
+        self.assertNotIn("go mod download all", script)
+        self.assertIn("go list -e -deps -test ./...", script)
+        self.assertIn("CWCI_GO_ALREADY_WARMED", script)
+
+        rec_src = inspect.getsource(gha_packager.record_once_freeze_image)
+        go_pos = rec_src.index("Priority warming Go modules")
+        pnpm_pos = rec_src.index("pnpm-lock.yaml")
+        self.assertLess(go_pos, pnpm_pos)
+        self.assertIn(r'pnpm@\\([0-9][0-9.]*\\).*/\\1/p', rec_src)
+        self.assertNotIn("\x01", rec_src)
+
 
 if __name__ == "__main__":
     unittest.main()

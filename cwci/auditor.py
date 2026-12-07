@@ -1434,6 +1434,33 @@ def lookup_repo_stars(
     return int((repo_stars_cache or {}).get(rcf, 0) or 0)
 
 
+def _published_harbor_tasks_dir() -> Path:
+    env_dir = os.environ.get("CWCI_HARBOR_TASKS_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    return Path(__file__).resolve().parents[1] / "harbor_tasks"
+
+
+def _published_repo_task_ids(harbor_dir: Path) -> set[tuple[str, str]]:
+    """Return unique (repo_cf, pass_sha_prefix8) pairs already published under harbor_tasks/."""
+    found: set[tuple[str, str]] = set()
+    if not harbor_dir.is_dir():
+        return found
+    for toml_path in harbor_dir.glob("*/task.toml"):
+        try:
+            txt = toml_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        mr = re.search(r'^\s*(?:source_repo|repository)\s*=\s*"([^"]+)"', txt, re.M)
+        if not mr:
+            continue
+        repo_cf = mr.group(1).strip().casefold()
+        mp = re.search(r'^\s*(?:pass_sha|right)\s*=\s*"([0-9a-fA-F]{7,40})"', txt, re.M)
+        sha_key = mp.group(1).casefold() if mp else toml_path.parent.name.casefold()
+        found.add((repo_cf, sha_key))
+    return found
+
+
 def collect(*, publish=True):
     pass
     store = ROOT / "harbor-intake"
@@ -1469,7 +1496,18 @@ def collect(*, publish=True):
         p.parent.name.replace("__", "/", 1).casefold() + "@" + p.stem
         for p in accepted_paths
     }
-    accepted_by_repo = Counter(p.parent.name.replace("__", "/", 1).casefold() for p in accepted_paths)
+    accepted_by_repo_ids: dict[str, list[str]] = {}
+    for p in accepted_paths:
+        rcf = p.parent.name.replace("__", "/", 1).casefold()
+        accepted_by_repo_ids.setdefault(rcf, []).append(p.stem.casefold())
+    # Screw 2: Also count published tasks in harbor_tasks/ (deduplicated against local accepted/
+    # by exact SHA or prefix match) so cross-server published repos already at max_accepted_per_repo
+    # never waste build slots.
+    for pub_repo, pub_sha in _published_repo_task_ids(_published_harbor_tasks_dir()):
+        existing_shas = accepted_by_repo_ids.setdefault(pub_repo, [])
+        if not any(s == pub_sha or s.startswith(pub_sha) or pub_sha.startswith(s) for s in existing_shas):
+            existing_shas.append(pub_sha)
+    accepted_by_repo = Counter({rcf: len(shas) for rcf, shas in accepted_by_repo_ids.items()})
     accepted_by_category = Counter()
     for ap in accepted_paths:
         try:
@@ -1848,8 +1886,17 @@ def collect(*, publish=True):
                     if rec_min > 0 and rec_min <= min_eff_lines:
                         queue = "excluded_outside_scope"
         if rule_only_intake and queue == "pending_causal_review":
-            # Zero-LLM fast track: promote candidates that passed all rule-based hard gates directly to build_ready.
-            queue = "build_ready"
+            # Zero-LLM fast track (Screw 1): golden-domain tasks that passed hard_source_gate promote directly;
+            # non-golden leaf/app repos must ALSO carry a hard CI topology signal to block easy single-job apps.
+            has_hard_ci_signal = bool(
+                row.get("multi_failed_jobs")
+                or streak >= 2
+                or row.get("has_service_sidecar")
+            )
+            if row.get("golden_domain") or has_hard_ci_signal:
+                queue = "build_ready"
+            else:
+                queue = "excluded_simple"
         # Hard floor on non-accepted build_ready tasks: block tiny tasks even if LLM said hard,
         # while preserving verdaccio-caliber (127L) multi-job / service-sidecar / deep-kernel monsters.
         if queue == "build_ready" and pair_key(row) not in accepted_keys and (nt_lines > 0 or nt_files > 0):
