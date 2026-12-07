@@ -2604,6 +2604,41 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         self.assertIn('npm install -g --force "pnpm@$_rec_pnpm_ver"', pkg_src)
         self.assertIn("rustup toolchain install nightly --profile minimal --component rustfmt", pkg_src)
 
+    def test_v737_offline_neutralize_crates_io_publish_dry_run(self) -> None:
+        import yaml
+        from cwci.gha_engine.normalizer import normalize_repo_workflows
+
+        with tempfile.TemporaryDirectory() as td:
+            repo_dir = Path(td) / "repo"
+            wf_dir = repo_dir / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "ci.yml").write_text(
+                "name: CI\non: [push]\njobs:\n"
+                "  lint:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: make check-proto\n"
+                "      - name: Check workspace packages for crates.io\n"
+                "        run: make check-publish\n"
+                "      - name: Direct cargo publish dry-run\n"
+                "        run: cargo publish --workspace --dry-run\n",
+                encoding="utf-8",
+            )
+            dst_off = Path(td) / "off"
+            normalize_repo_workflows(repo_dir, dst_off, online_record_mode=False)
+            doc_off = yaml.safe_load((dst_off / "ci.yml").read_text(encoding="utf-8"))
+            steps_off = doc_off["jobs"]["lint"]["steps"]
+            self.assertEqual(steps_off[0]["run"].strip(), "make check-proto")
+            self.assertIn("pre-baked toolchain/pkg skipped: make check-publish", steps_off[1]["run"])
+            self.assertIn("pre-baked toolchain/pkg skipped: cargo publish --workspace --dry-run", steps_off[2]["run"])
+
+            dst_on = Path(td) / "on"
+            normalize_repo_workflows(repo_dir, dst_on, online_record_mode=True)
+            doc_on = yaml.safe_load((dst_on / "ci.yml").read_text(encoding="utf-8"))
+            steps_on = doc_on["jobs"]["lint"]["steps"]
+            self.assertEqual(steps_on[1]["run"].strip(), "make check-publish")
+            self.assertEqual(steps_on[2]["run"].strip(), "cargo publish --workspace --dry-run")
+
 
 if __name__ == "__main__":
     unittest.main()

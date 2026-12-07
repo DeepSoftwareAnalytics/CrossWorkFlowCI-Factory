@@ -518,6 +518,7 @@ def _normalize_steps(
                         r"|corepack\s+(?:enable|prepare)\b"
                         r"|(?:pnpm\s+(?:dlx\s+pnpm@\S+\s+[^\n]*\b)?audit|npm\s+audit|yarn\s+(?:npm\s+)?audit)\b"
                         r"|(?:osv-scanner|govulncheck|cargo\s+audit|cargo\s+deny\s+check\s+advisories)\b"
+                        r"|(?:cargo\s+publish\b[^\n]*--dry-run|make\s+check-publish)\b"
                         r"|(?:sudo\s+)?(?:\./)?\.github/workflows/[A-Za-z0-9_.-]*deps-apt[A-Za-z0-9_.-]*\.sh\b)",
                         s,
                     ):
