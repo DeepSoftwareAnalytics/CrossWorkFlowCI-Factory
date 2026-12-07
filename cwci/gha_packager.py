@@ -484,6 +484,10 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
             "(timeout 120 rustup component add llvm-tools-preview || true); fi"
         )
         lines.append(
+            "if grep -rqE 'toolchain:[[:space:]]*[\x27\"]?nightly|\\+nightly' .github/workflows Makefile justfile 2>/dev/null; then "
+            "(timeout 180 rustup toolchain install nightly --profile minimal --component rustfmt || true); fi"
+        )
+        lines.append(
             "for _ctoml in $(find . -maxdepth 4 -name Cargo.toml -not -path '*/target/*' -not -path '*/node_modules/*' -not -path '*/.git/*' 2>/dev/null | sort); do "
             "_cdir=$(dirname \"$_ctoml\"); "
             "if [ \"$_cdir\" = \".\" ] || [ -f \"$_cdir/Cargo.lock\" ] || grep -q '^\\[workspace\\]' \"$_ctoml\" 2>/dev/null; then "
@@ -2267,6 +2271,9 @@ if command -v rustup >/dev/null 2>&1; then
     [ -n "$_rt" ] && rustup default "$_rt" || true
   fi
   timeout 180 rustup component add rustfmt clippy || true
+  if grep -rqE 'toolchain:[[:space:]]*['\''"]?nightly|\+nightly' /_cwci_stage/norm_wf /_rec/repo/.github/workflows /_rec/repo/Makefile /_rec/repo/justfile 2>/dev/null; then
+    timeout 180 rustup toolchain install nightly --profile minimal --component rustfmt || true
+  fi
   for rcomp in $(grep -rhoE 'rustup component add [a-zA-Z0-9._-]+' /_cwci_stage/norm_wf /_rec/repo/.github/workflows 2>/dev/null | awk '{{print $4}}' | sort -u); do
     timeout 180 rustup component add "$rcomp" || true
   done

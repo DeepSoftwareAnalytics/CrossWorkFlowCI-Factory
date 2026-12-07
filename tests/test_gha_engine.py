@@ -2602,6 +2602,7 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         pkg_src = (Path(__file__).resolve().parents[1] / "cwci" / "gha_packager.py").read_text(encoding="utf-8")
         self.assertIn('show", f"{row[\'right\']}:package.json"', pkg_src)
         self.assertIn('npm install -g --force "pnpm@$_rec_pnpm_ver"', pkg_src)
+        self.assertIn("rustup toolchain install nightly --profile minimal --component rustfmt", pkg_src)
 
 
 if __name__ == "__main__":
