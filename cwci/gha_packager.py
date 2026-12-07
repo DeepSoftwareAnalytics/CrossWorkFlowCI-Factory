@@ -529,7 +529,8 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
         lines.append(
             "if grep -rqE 'toolchain:[[:space:]]*.?nightly|\\+nightly|rust-toolchain@nightly' .github/workflows Makefile justfile 2>/dev/null "
             "|| grep -qE 'unstable_features|format_code_in_doc_comments|^ignore[[:space:]]*=' rustfmt.toml .rustfmt.toml 2>/dev/null; then "
-            "(timeout 180 rustup toolchain install nightly --profile minimal --component rustfmt || true); fi"
+            "(RUSTUP_DIST_SERVER=https://rsproxy.cn RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup timeout 180 rustup toolchain install nightly --profile minimal --component rustfmt || "
+            "timeout 180 rustup toolchain install nightly --profile minimal --component rustfmt || true); fi"
         )
         lines.append(
             "for _ctoml in $(find . -maxdepth 4 -name Cargo.toml -not -path '*/target/*' -not -path '*/node_modules/*' -not -path '*/.git/*' 2>/dev/null | sort); do "
