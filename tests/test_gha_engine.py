@@ -3067,6 +3067,83 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             self.assertTrue((up / "fresh.json").exists())
             self.assertFalse((up / "old1.json").exists())
 
+    def test_v763_common_oracle_fixes_gates_rust_toolchain_dynamic_os_uv(self) -> None:
+        import subprocess
+        import tempfile
+        from unittest import mock
+        from cwci import gha_packager
+        from cwci.gha_engine import normalizer
+
+        # 1) Dynamic OS matrix expression pinned to ubuntu-latest
+        st, dropped = normalizer._filter_matrix_non_linux(
+            {"matrix": {"os": "${{ fromJSON(needs.plan.outputs.os) }}", "shard": [1, 2]}}
+        )
+        self.assertFalse(dropped)
+        self.assertEqual(st["matrix"]["os"], ["ubuntu-latest"])
+        self.assertEqual(st["matrix"]["shard"], [1, 2])
+
+        # 2) xvfb + vulkan auto-detected in apt_packages
+        with mock.patch.object(gha_packager, "_git_ls_tree", return_value=["Cargo.toml"]), \
+             mock.patch.object(gha_packager, "_git_show_text", return_value=""), \
+             mock.patch.object(gha_packager, "_pick_cached_or_pinned_version", return_value="1.88"):
+            eco = gha_packager.detect_repo_ecosystems(
+                Path("/tmp/fake.git"),
+                "a" * 40,
+                {".github/workflows/ci.yml": "run: xvfb-run cargo test # lavapipe vulkan\n"},
+                [],
+            )
+        self.assertIn("xvfb", eco["apt_packages"])
+        self.assertIn("mesa-vulkan-drivers", eco["apt_packages"])
+
+        # 3) rust-toolchain.toml pinned nightly + uv --prerelease=allow in warm script
+        sh = gha_packager._build_warm_script({"tools": {"rust": "1.88", "python": "3.12"}, "has_uv": True})
+        self.assertIn("rust-toolchain.toml", sh)
+        self.assertIn("--prerelease=allow", sh)
+        # Verify bash syntax of generated warm script is 100% valid
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "warm.sh"
+            sp.write_text(sh, encoding="utf-8")
+            chk = subprocess.run(["bash", "-n", str(sp)], capture_output=True, text=True)
+            self.assertEqual(chk.returncode, 0, chk.stderr)
+
+        # 4) Aggregator gate job (`All tests pass` / `CI Gate`) dropped & unwrapped to real Linux jobs
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td)
+            wf_dir = dest / "wrong" / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "ci.yml").write_text(
+                "name: CI\non: push\njobs:\n"
+                "  test-linux:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: cargo test\n"
+                "  test-windows:\n"
+                "    runs-on: windows-latest\n"
+                "    steps:\n"
+                "      - run: cargo test\n"
+                "  all-tests-pass:\n"
+                "    name: All tests pass\n"
+                "    needs: [test-linux, test-windows]\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - name: check test jobs\n"
+                "        env:\n"
+                "          jobs: ${{ toJSON(needs) }}\n"
+                "        run: echo check\n",
+                encoding="utf-8",
+            )
+            cands = [{
+                "workflows": [{
+                    "workflow": ".github/workflows/ci.yml",
+                    "fault_jobs": [{"name": "All tests pass", "conclusion": "failure"}],
+                }],
+            }]
+            kept, jobs_map, _ = gha_packager.select_target_workflows_and_jobs(
+                dest, {"repository": "org/repo", "wrong": "a" * 40, "right": "b" * 40}, cands, {}, include_siblings=False
+            )
+            self.assertEqual(kept, ["ci.yml"])
+            self.assertEqual(jobs_map["ci.yml"], ["test-linux"])
+
 
 if __name__ == "__main__":
     unittest.main()

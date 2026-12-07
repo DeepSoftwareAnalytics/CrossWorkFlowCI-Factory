@@ -342,7 +342,11 @@ def _filter_matrix_non_linux(
         return st, False
 
     for key in list(matrix.keys()):
-        if key in ("os", "platform", "runner", "runs-on", "runs_on", "target", "arch") and isinstance(matrix[key], list):
+        if key in ("os", "platform", "runner", "runs-on", "runs_on") and isinstance(matrix[key], str) and "${{" in matrix[key]:
+            # Dynamic OS matrix expression (e.g. `os: ${{ fromJSON(needs.plan.outputs.os) }}`) would fan out
+            # macOS/Windows jobs inside our pure-Linux container; pin deterministically to ubuntu-latest.
+            matrix[key] = ["ubuntu-latest"]
+        elif key in ("os", "platform", "runner", "runs-on", "runs_on", "target", "arch") and isinstance(matrix[key], list):
             kept = [v for v in matrix[key] if not NON_LINUX_RE.search(str(v)) and not NON_X64_RE.search(str(v))]
             if not kept:
                 return st, True

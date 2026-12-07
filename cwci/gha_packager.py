@@ -456,6 +456,10 @@ def detect_repo_ecosystems(
         apt_pkgs.add("z3")
     if re.search(r"\b(?:libwebkit2gtk|webkit2gtk-4)\b", wf_blob, re.I):
         apt_pkgs.update(("libwebkit2gtk-4.1-dev", "libgtk-3-dev", "libayatana-appindicator3-dev", "librsvg2-dev"))
+    if re.search(r"\bxvfb(?:-run)?\b", wf_blob, re.I):
+        apt_pkgs.add("xvfb")
+        if re.search(r"\b(?:vulkan|lavapipe)\b", wf_blob, re.I):
+            apt_pkgs.update(("mesa-vulkan-drivers", "libvulkan1"))
     php_version = "8.3"
     if has_php:
         comp_txt = _git_show_text(repo_git, sha, "composer.json", 65536) if "composer.json" in fset else ""
@@ -588,6 +592,16 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
             "(timeout 120 rustup component add llvm-tools-preview || true); fi"
         )
         lines.append(
+            "if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ] && command -v rustup >/dev/null 2>&1; then "
+            "for _rtf in $(find . -maxdepth 3 \\( -name rust-toolchain.toml -o -name rust-toolchain \\) -not -path '*/.git/*' -not -path '*/target/*' 2>/dev/null | sort | head -n 6); do "
+            "_rtc=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*[\"\\x27]\\([^\"\\x27]*\\)[\"\\x27].*/\\1/p' \"$_rtf\" 2>/dev/null | head -n1 || true); "
+            "if [ -z \"$_rtc\" ] && [ \"$(basename \"$_rtf\")\" = \"rust-toolchain\" ]; then "
+            "_rtc=$(grep -vE '^[[:space:]]*(#|$)' \"$_rtf\" 2>/dev/null | head -n1 | tr -d '[:space:]' || true); fi; "
+            "if [ -n \"$_rtc\" ] && [ \"$_rtc\" != \"stable\" ]; then "
+            "(RUSTUP_DIST_SERVER=https://rsproxy.cn RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup timeout 180 rustup toolchain install \"$_rtc\" --profile minimal --component rustfmt clippy || "
+            "RUSTUP_DIST_SERVER= RUSTUP_UPDATE_ROOT= timeout 180 rustup toolchain install \"$_rtc\" --profile minimal --component rustfmt clippy || true); fi; done; fi"
+        )
+        lines.append(
             "if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ] && (grep -rqE 'toolchain:[[:space:]]*.?nightly|\\+nightly|rust-toolchain@nightly' .github/workflows Makefile justfile 2>/dev/null "
             "|| grep -qE 'unstable_features|format_code_in_doc_comments|^ignore[[:space:]]*=' rustfmt.toml .rustfmt.toml 2>/dev/null); then "
             "(RUSTUP_DIST_SERVER=https://rsproxy.cn RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup timeout 180 rustup toolchain install nightly --profile minimal --component rustfmt || "
@@ -633,11 +647,13 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
             "(cd \"$_udir\" && { "
             "UV_PYTHON_DOWNLOADS=automatic timeout 120 uv sync --python /opt/venv/bin/python --all-extras --all-groups --frozen; _urc=$?; "
             "if [ \"$_urc\" -ne 0 ] && [ \"$_urc\" -ne 124 ]; then "
+            "UV_PYTHON_DOWNLOADS=automatic timeout 120 uv sync --python /opt/venv/bin/python --all-extras --all-groups --prerelease=allow || "
             "UV_PYTHON_DOWNLOADS=automatic timeout 120 uv sync --python /opt/venv/bin/python --all-groups --frozen || "
             "UV_PYTHON_DOWNLOADS=automatic timeout 120 uv sync --python /opt/venv/bin/python --frozen || true; fi; }); "
             "(cd \"$_udir\" && { "
             "UV_PROJECT_ENVIRONMENT=/opt/venv UV_PYTHON_DOWNLOADS=automatic timeout 120 uv sync --python /opt/venv/bin/python --all-extras --all-groups --frozen --no-install-project; _urc2=$?; "
             "if [ \"$_urc2\" -ne 0 ] && [ \"$_urc2\" -ne 124 ]; then "
+            "UV_PROJECT_ENVIRONMENT=/opt/venv UV_PYTHON_DOWNLOADS=automatic timeout 120 uv sync --python /opt/venv/bin/python --all-extras --all-groups --prerelease=allow --no-install-project || "
             "UV_PROJECT_ENVIRONMENT=/opt/venv UV_PYTHON_DOWNLOADS=automatic timeout 120 uv sync --python /opt/venv/bin/python --all-groups --frozen --no-install-project || true; fi; }); "
             "if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ]; then "
             "grep -hoE 'uv sync [^\\n;&|]*--(no-extra|extra)[^\\n;&|]*' .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null | sort -u | head -n 2 | while IFS= read -r _ucmd; do "
@@ -1220,29 +1236,57 @@ def select_target_workflows_and_jobs(
                 if scope_prot and (len(all_jobs) <= 2 or len(scope_prot) < len(all_jobs)):
                     matched_ids |= scope_prot
 
-            # Drop pure aggregator/cleanup/gate jobs from matched_ids when real target jobs are already matched,
-            # so a fan-in `cleanup`/`all-checks` job never drags unrelated `test-docker`/`cypress`/`e2e-ui`/`gitleaks`
-            # jobs into the required closure.
+            # Drop pure aggregator/cleanup/gate/coverage-merge jobs from matched_ids so fan-in gate jobs
+            # (e.g. `All tests pass`, `CI Gate / Required`, `Status`, `report-coverage`) never fail offline
+            # due to pruned Windows/macOS/RBE matrix legs or missing coverage artifacts.
             _AGG_JOB_RE = re.compile(
-                r"(?:^|[-_ ])(?:cleanup|ci[-_ ]?pass|ci[-_ ]?gate|docs[-_ ]?ci[-_ ]?gate|all[-_ ]?checks|all[-_ ]?jobs|merge[-_ ]?gate|required[-_ ]?checks|"
-                r"final[-_ ]?status|summary|coverage[-_ ]?(?:report|pages)|changeset[-_ ]?validation)(?:$|[-_ ])",
+                r"(?:^|[-_ /])(?:cleanup|ci[-_ ]?pass|ci[-_ ]?gate|docs[-_ ]?ci[-_ ]?gate|all[-_ ]?checks|all[-_ ]?jobs|"
+                r"all[-_ ]?tests?[-_ ]?pass|merge[-_ ]?gate|required[-_ ]?checks|final[-_ ]?status|summary|"
+                r"report[-_ ]?coverage|merge[-_ ]?coverage|coverage[-_ ]?(?:report|pages)|changeset[-_ ]?validation)(?:$|[-_ /])",
                 re.I,
             )
-            if len(matched_ids) > 1:
-                non_agg = set()
-                for jid in matched_ids:
-                    jdef = all_jobs.get(jid)
-                    jdisp = str((jdef or {}).get("name") or jid) if isinstance(jdef, dict) else jid
-                    nd = (jdef or {}).get("needs") if isinstance(jdef, dict) else None
-                    nd_cnt = len(nd) if isinstance(nd, list) else (1 if isinstance(nd, str) else 0)
-                    steps_blob = yaml.safe_dump((jdef or {}).get("steps") or []) if isinstance(jdef, dict) else ""
-                    is_agg = bool(_AGG_JOB_RE.search(jid) or _AGG_JOB_RE.search(jdisp)) or (
-                        nd_cnt >= 4 and not re.search(r"\b(?:test|pytest|cargo|go test|vitest|jest|phpunit|mvn|gradle)\b", steps_blob, re.I)
-                    )
-                    if not is_agg:
-                        non_agg.add(jid)
+            _REAL_CI_CMD_RE = re.compile(
+                r"\b(?:pytest|cargo|go\s+test|vitest|jest|phpunit|mvn|mvnw|gradle|gradlew|ctest|bun\s+test|npm\s+test|pnpm\s+test)\b",
+                re.I,
+            )
+
+            def _is_pure_agg_gate(jid: str) -> bool:
+                jdef = all_jobs.get(jid)
+                if not isinstance(jdef, dict):
+                    return False
+                jdisp = str(jdef.get("name") or jid)
+                nd = jdef.get("needs")
+                nd_cnt = len(nd) if isinstance(nd, list) else (1 if isinstance(nd, str) else 0)
+                if nd_cnt == 0:
+                    return False
+                steps_blob = yaml.safe_dump(jdef.get("steps") or [])
+                has_real_cmd = bool(_REAL_CI_CMD_RE.search(steps_blob))
+                if _AGG_JOB_RE.search(jid) or _AGG_JOB_RE.search(jdisp):
+                    return not has_real_cmd
+                if not has_real_cmd and (
+                    "toJSON(needs)" in steps_blob
+                    or "CI_GATE_REQUIRED" in steps_blob
+                    or bool(re.search(r"needs\.[A-Za-z0-9_-]+\.result", steps_blob))
+                    or nd_cnt >= 4
+                ):
+                    return True
+                return False
+
+            if matched_ids:
+                non_agg = {jid for jid in matched_ids if not _is_pure_agg_gate(jid)}
                 if non_agg:
                     matched_ids = non_agg
+                else:
+                    # Only aggregator gate job(s) matched: unwrap to their offline-feasible Linux `needs:` deps.
+                    unwrapped = set()
+                    for jid in matched_ids:
+                        nd = (all_jobs.get(jid) or {}).get("needs") if isinstance(all_jobs.get(jid), dict) else None
+                        deps = [nd] if isinstance(nd, str) else (list(nd) if isinstance(nd, list) else [])
+                        for d in deps:
+                            if d in all_jobs and not _is_pure_agg_gate(d) and _is_job_offline_sibling_candidate(d, all_jobs.get(d)):
+                                unwrapped.add(d)
+                    if unwrapped:
+                        matched_ids = unwrapped
 
             # Include transitive `needs:` dependencies so the job DAG executes completely,
             # skipping offline-impossible fan-in dependencies (normalizer cleanly prunes dropped `needs:` refs).
