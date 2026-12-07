@@ -2280,6 +2280,9 @@ if command -v rustup >/dev/null 2>&1; then
   if grep -rqE 'toolchain:[[:space:]]*.?nightly|\+nightly' /_cwci_stage/norm_wf /_rec/repo/.github/workflows /_rec/repo/Makefile /_rec/repo/justfile 2>/dev/null; then
     timeout 180 rustup toolchain install nightly --profile minimal --component rustfmt || true
   fi
+  for rpin in $(grep -rhoE 'rustup toolchain install [a-zA-Z0-9._-]+' /_cwci_stage/norm_wf /_rec/repo/.github/workflows 2>/dev/null | awk '{{print $4}}' | sort -u); do
+    timeout 180 rustup toolchain install "$rpin" --profile minimal || true
+  done
   for rcomp in $(grep -rhoE 'rustup component add [a-zA-Z0-9._-]+' /_cwci_stage/norm_wf /_rec/repo/.github/workflows 2>/dev/null | awk '{{print $4}}' | sort -u); do
     timeout 180 rustup component add "$rcomp" || true
   done

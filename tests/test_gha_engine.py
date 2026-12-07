@@ -2676,6 +2676,37 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         self.assertIn('apt_pkgs.add("shellcheck")', pkg_src)
         self.assertIn('apt_pkgs.add("time")', pkg_src)
         self.assertIn("ENV BUN_INSTALL_CACHE_DIR=/opt/npm-cache/bun", pkg_src)
+        self.assertIn('rustup toolchain install "$rpin" --profile minimal', pkg_src)
+
+    def test_v740_matrix_include_php_84_mapped_to_83(self) -> None:
+        import yaml
+        from cwci.gha_engine.normalizer import normalize_repo_workflows
+
+        with tempfile.TemporaryDirectory() as td:
+            repo_dir = Path(td) / "repo"
+            wf_dir = repo_dir / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "tests.yml").write_text(
+                "name: Tests\non: [push]\njobs:\n"
+                "  phpunit:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        include:\n"
+                "          - php-versions: '8.4'\n"
+                "            db-types: 'mysql:8.4'\n"
+                "          - php-versions: '8.5'\n"
+                "            db-types: 'mysql:8.4'\n"
+                "    steps:\n"
+                "      - run: php -v\n",
+                encoding="utf-8",
+            )
+            dst_off = Path(td) / "off"
+            normalize_repo_workflows(repo_dir, dst_off, online_record_mode=False)
+            doc = yaml.safe_load((dst_off / "tests.yml").read_text(encoding="utf-8"))
+            inc = doc["jobs"]["phpunit"]["strategy"]["matrix"]["include"]
+            self.assertEqual(len(inc), 1)
+            self.assertEqual(inc[0]["php-versions"], "8.3")
 
 
 if __name__ == "__main__":
