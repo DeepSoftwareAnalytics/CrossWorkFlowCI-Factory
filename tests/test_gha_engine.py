@@ -2511,6 +2511,17 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             self.assertIsNotNone(packet)
             self.assertEqual(len(packet["diagnostics"]), 2)
 
+    def test_transient_source_outage_preserves_partial_review_evidence(self) -> None:
+        from unittest import mock
+        from cwci import auditor
+
+        reader = auditor.Sources("org/repo", Path("absent"), Path("unused"))
+        with mock.patch.object(auditor, "fetch", side_effect=RuntimeError("GitHub connection failed")) as fetch:
+            self.assertIsNone(reader.fetch_optional("repos/org/repo/git/trees/test"))
+            self.assertTrue(reader.remote_deferred)
+            self.assertIsNone(reader.fetch_optional("repos/org/repo/git/trees/test"))
+            fetch.assert_called_once()
+
     def test_peer_evidence_paths_use_matching_local_archive(self) -> None:
         from unittest import mock
         from cwci import auditor

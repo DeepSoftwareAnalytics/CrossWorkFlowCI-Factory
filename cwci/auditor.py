@@ -456,7 +456,8 @@ class Sources:
         try:
             return fetch(endpoint)
         except (AccessDenied, RuntimeError) as exc:
-            if not isinstance(exc, AccessDenied) and "backoff" not in str(exc).lower():
+            transient = ("backoff", "github connection failed", "rate_limit refresh transiently unavailable")
+            if not isinstance(exc, AccessDenied) and not any(msg in str(exc).lower() for msg in transient):
                 raise
             self.remote_deferred = True
             return None
@@ -2881,7 +2882,7 @@ def run_semantic_queue(follow,workers):
             pass
             flaky_blocked = blocked_repos(STORE.parent)
             demoted_repos = _demoted_uncompilable_repos()
-            eligible = [[], [], []]
+            eligible = [[], [], [], []]
             candidates = dict(batch)
             candidates.update((pair_key(row), row) for row in q["pending_causal_review"])
             for key, row in candidates.items():
@@ -2924,7 +2925,9 @@ def run_semantic_queue(follow,workers):
                 ):
                     continue
                 comp_status = _static_compilability_status(row, compilability_cache)
-                if is_stier and comp_status != "uncompilable":
+                if directed:
+                    bucket = 3
+                elif is_stier and comp_status != "uncompilable":
                     bucket = 0
                 elif row["repository"].casefold() in demoted_repos or comp_status == "uncompilable":
                     bucket = 2
@@ -2948,7 +2951,9 @@ def run_semantic_queue(follow,workers):
                 )
             while len(active)<workers and any(eligible):
                 # Reserve every sixth dispatch for single-file/test-only candidates; deprioritize known-uncompilable repos.
-                if eligible[0] or eligible[1]:
+                if eligible[3]:
+                    row,key,folder,fp,attempt = eligible[3].pop(0)
+                elif eligible[0] or eligible[1]:
                     preferred = int(dispatched % 6 == 5)
                     row,key,folder,fp,attempt = (eligible[preferred] or eligible[1-preferred]).pop(0)
                 else:
