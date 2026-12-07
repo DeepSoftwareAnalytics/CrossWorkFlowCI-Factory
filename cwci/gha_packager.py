@@ -382,6 +382,8 @@ def detect_repo_ecosystems(
         apt_pkgs.update(("build-essential", "pkg-config", "file"))
     if has_rust:
         apt_pkgs.update(("clang", "libssl-dev"))
+        if has_python or "pyo3" in wf_blob.lower() or "maturin" in wf_blob.lower():
+            apt_pkgs.add("libpython3-dev")
     if has_cpp:
         apt_pkgs.update(("cmake", "ninja-build"))
     if re.search(r"\bg\+\+-14\b|\bgcc-14\b", wf_blob):
@@ -525,6 +527,8 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
             "for _mpv in $_CWCI_MPVS; do "
             "(UV_PYTHON_DOWNLOADS=automatic timeout 90 uv python install \"$_mpv\" || true); done; "
             "ls -d /opt/eco-cache/uv-python/*/lib /root/.local/share/uv/python/*/lib 2>/dev/null > /etc/ld.so.conf.d/cwci-python.conf || true; "
+            "for _lpy in /opt/eco-cache/uv-python/*/lib/libpython3.*.so* /root/.local/share/uv/python/*/lib/libpython3.*.so*; do "
+            "[ -e \"$_lpy\" ] && ln -sf \"$_lpy\" /usr/local/lib/ 2>/dev/null || true; done; "
             "ldconfig 2>/dev/null || true; fi"
         )
         lines.append('export PATH="/opt/venv/bin:$PATH" VIRTUAL_ENV=/opt/venv')
