@@ -1316,6 +1316,7 @@ jobs:
             (store / "policy.json").write_text(
                 json.dumps({
                     "effective_from": 0,
+                    "existing_pairs": [],
                     "hard_source_gate": True,
                     "rule_only_intake": True,
                     "require_path_a_pr": False,
