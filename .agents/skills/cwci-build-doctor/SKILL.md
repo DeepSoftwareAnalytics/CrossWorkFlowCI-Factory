@@ -364,6 +364,9 @@ Whenever you see one of these signatures (or a close variant), fix it structural
 79. **Rust `lint` jobs running `cargo publish --workspace --dry-run` / `make check-publish` failing offline under `CARGO_NET_OFFLINE=true` (`pydantic/monty@c00058ac`: `error: attempting to make an HTTP request, but --offline was specified`) (`v7.37`)**:
     - **Fix**: In `cwci/gha_engine/normalizer.py` (R4 offline neutralization, `not online_record_mode`), neutralize `cargo publish ... --dry-run` and `make check-publish` lines alongside `cargo audit` / `cargo deny check advisories` so air-gapped evaluation keeps all real lint/proto/typeshed/fmt/unit/integration jobs intact while skipping live `crates.io` HTTP registry dry-run checks.
 
+80. **Non-Python (Rust/Node/Go) repos invoking `python3 -m venv ... && pip install --require-hashes --only-binary :all: -r <nested/requirements.txt>` failing offline (`BytePioneer-AI/codex-host@05f57d1b`: `cargo-zigbuild==0.23.4` missing from `/opt/wheels`) (`v7.38`)**:
+    - **Fix**: In `cwci/gha_packager.py` (`record_script` `PY_WF_REQS`), scan all workflow files for `-r` / `--requirement` `.txt` paths regardless of whether the repo has a root `pyproject.toml`, and pre-download exact binary wheels (`--only-binary :all: -d /opt/wheels -r <file>`, falling back to temporary `python3 -m venv` when system pip is absent) into `/opt/wheels`.
+
 ---
 
 ## 4. Safe Reset & Rebuild Procedure (After Deploying a Code Fix)

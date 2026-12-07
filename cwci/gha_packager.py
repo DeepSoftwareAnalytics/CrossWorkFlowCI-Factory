@@ -2321,6 +2321,38 @@ for rf in (glob.glob('/_rec/repo/requirements*.txt') + glob.glob('/_rec/repo/*/r
     subprocess.run(['python3', '-m', 'pip', 'download', '-d', '/opt/wheels', '-r', rf], timeout=180)
 PY_WHEELS
 fi
+if command -v python3 >/dev/null 2>&1; then
+  python3 - <<'PY_WF_REQS' 2>/dev/null || true
+import glob, os, re, shutil, subprocess, tempfile
+wf_reqs = []
+for wf in glob.glob('/_cwci_stage/norm_wf/*.yml') + glob.glob('/_cwci_stage/norm_wf/*.yaml') + glob.glob('/_rec/repo/.github/workflows/*.yml') + glob.glob('/_rec/repo/.github/workflows/*.yaml'):
+    try:
+        txt = open(wf, encoding='utf-8', errors='replace').read()
+    except Exception:
+        continue
+    for m in re.finditer(r'(?:-r|--requirement)\s+[\'"]?([A-Za-z0-9_./-]+\.txt)[\'"]?', txt):
+        rel = m.group(1).lstrip('./')
+        full = os.path.join('/_rec/repo', rel)
+        if os.path.isfile(full) and full not in wf_reqs:
+            wf_reqs.append(full)
+if wf_reqs:
+    os.makedirs('/opt/wheels', exist_ok=True)
+    pip_cmd = ['python3', '-m', 'pip']
+    tmp_venv = None
+    if subprocess.run([*pip_cmd, '--version'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+        tmp_venv = tempfile.mkdtemp(prefix='_cwci_wpip_')
+        if subprocess.run(['python3', '-m', 'venv', tmp_venv], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+            pip_cmd = [os.path.join(tmp_venv, 'bin', 'python'), '-m', 'pip']
+    try:
+        for rf in wf_reqs[:8]:
+            rc = subprocess.run([*pip_cmd, 'download', '--only-binary', ':all:', '-d', '/opt/wheels', '-r', rf], timeout=180).returncode
+            if rc != 0:
+                subprocess.run([*pip_cmd, 'download', '-d', '/opt/wheels', '-r', rf], timeout=180)
+    finally:
+        if tmp_venv:
+            shutil.rmtree(tmp_venv, ignore_errors=True)
+PY_WF_REQS
+fi
 if find /_rec/repo -maxdepth 3 -name gradlew 2>/dev/null | grep -q .; then
   python3 - <<'PY_GRADLE_DIST' 2>/dev/null || true
 import glob, hashlib, os, re, subprocess

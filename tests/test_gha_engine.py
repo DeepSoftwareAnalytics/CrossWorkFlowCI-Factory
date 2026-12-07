@@ -2603,6 +2603,8 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         self.assertIn('show", f"{row[\'right\']}:package.json"', pkg_src)
         self.assertIn('npm install -g --force "pnpm@$_rec_pnpm_ver"', pkg_src)
         self.assertIn("rustup toolchain install nightly --profile minimal --component rustfmt", pkg_src)
+        self.assertIn("PY_WF_REQS", pkg_src)
+        self.assertIn("'--only-binary', ':all:', '-d', '/opt/wheels', '-r', rf", pkg_src)
 
     def test_v737_offline_neutralize_crates_io_publish_dry_run(self) -> None:
         import yaml
