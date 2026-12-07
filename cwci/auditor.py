@@ -1,6 +1,7 @@
 """Intake router, 12-category classifier, citation verifier, and agy+Neon causal reviewer."""
 from __future__ import annotations
 
+from statistics import median
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import fcntl
@@ -1021,6 +1022,7 @@ TEST_OR_DATA_PATH_RE = re.compile(
 )
 NON_CORE_BASELINE_OR_ASSET_RE = re.compile(
     r"(?:phpstan[-_]?baseline|psalm[-_]?baseline|eslint[-_]?baseline|rubocop_todo|"
+    r"(?:^|/)(?:generate[-_][^/]*|inventory\.json)$|\.lock$|"
     r"mockServiceWorker\.m?js$|\.snap$|(?:^|/)\.changeset/|(?:/|^)CHANGELOG[^/]*$|"
     r"\.blade\.php$|\.twig$|\.hbs$|\.ejs$|\.svg$|\.po$|(?:^|/)(?:locales?|i18n|translations?)/)",
     re.I,
@@ -1057,6 +1059,51 @@ def non_test_changed_files(task: dict) -> set[str]:
         and not NON_CORE_BASELINE_OR_ASSET_RE.search(p)
         and not p.lower().endswith(DOC_FILE_EXTS)
     }
+
+
+# Explicit domain evidence is required for the lower production floor.
+GOLDEN_PROJECTS = frozenset("""
+uiua-lang/uiua pydantic/monty gnolang/gno montferret/ferret paradigmxyz/solar
+ad-freiburg/qlever cube-js/cube kividbio/kividb infiniflow/infinity greptimeteam/greptimedb
+lance-format/lance lancedb/lance lancedb/lancedb falkordb/falkordb seaql/sea-orm pingcap/tidb
+tencentcloud/cubesandbox opentofu/opentofu wasmcloud/wasmcloud openfrontio/openfrontio
+prefecthq/fastmcp verdaccio/verdaccio go-gitea/gitea goauthentik/authentik
+apache/datafusion duckdb/duckdb astral-sh/ruff go-gorm/gorm
+""".split())
+
+
+def golden_domain(repo, paths):
+    return repo.casefold() in GOLDEN_PROJECTS or any(CORE_ENGINE_PATH_RE.search(p) for p in paths)
+
+
+def hard_source_gate(repo, changed, patch=None):
+    """Production intake floor. Count only effective source edits with positive evidence."""
+    name = repo.casefold().split("/")[-1]
+    if name.startswith(("awesome-", "faker")):
+        return False
+    files = {p for p in non_test_changed_files({"changed": changed}) if changed[p] > 0
+             and CODE.search(p) and not TESTFILE.search(p) and not BOILERPLATE_EXAMPLE_PATH_RE.search(p)}
+    golden = golden_domain(repo, files)
+    counts = [changed[p] for p in files]
+    if len(files) < (3 if golden else 4) or sum(counts) < (80 if golden else 150):
+        return False
+    if len(counts) >= 12 and median(counts) < 10:
+        return False
+    if patch:
+        # Compare signed source edits across same-named files in different directories.
+        groups = {}
+        for block in re.split(r"^diff --git ", patch, flags=re.M)[1:]:
+            header, _, body = block.partition("\n")
+            path = header.partition(" b/")[2]
+            if path in files:
+                edits = frozenset(line[0] + line[1:].strip() for line in body.splitlines()
+                                  if line.startswith(("+", "-")) and not line.startswith(("+++", "---")))
+                if edits:
+                    groups.setdefault((Path(path).name, edits), []).append(changed[path])
+        duplicated = sum(sum(values) - max(values) for values in groups.values())
+        if duplicated and sum(counts) - duplicated < 60:
+            return False
+    return passes_minimal_fix_breadth_gate(files, changed)
 
 
 def passes_minimal_fix_breadth_gate(
@@ -1580,6 +1627,9 @@ def collect(*, publish=True):
             )
         )
         if repair_id not in accepted_keys:
+            if policy.get("hard_source_gate") and not hard_source_gate(repo_cf, changed_map):
+                excluded_few_files += 1
+                continue
             if repo_cf in policy_exclude_repos:
                 continue
             if min_stars > 0:
@@ -1722,6 +1772,7 @@ def collect(*, publish=True):
         test_only_lines = sum(int(changed_map.get(p, 0) or 0) for p in test_only_files) if changed_map else 0
         item["test_files_count"] = max(int(item.get("test_files_count", 0) or 0), len(test_only_files))
         item["test_lines_count"] = max(int(item.get("test_lines_count", 0) or 0), int(test_only_lines))
+        item["golden_domain"] = golden_domain(repo_cf, nt_files)
         item["is_deep_kernel"] = bool(item.get("is_deep_kernel", False) or is_deep_kernel)
         item["single_file_core"] = bool(item.get("single_file_core", False) or single_file_core_ok)
         item.setdefault("_nt_files", set()).update(nt_files)
@@ -1888,6 +1939,8 @@ def collect(*, publish=True):
                     and nt_files >= 3
                 )
             )
+            if policy.get("hard_source_gate"):
+                meets_ultra_floor = (nt_lines >= 80 and nt_files >= 3) if row.get("golden_domain") else (nt_lines >= 150 and nt_files >= 4)
             if not meets_ultra_floor:
                 queue = "excluded_simple"
         queues[queue].append(row)

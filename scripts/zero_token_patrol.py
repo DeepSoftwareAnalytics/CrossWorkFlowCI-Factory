@@ -68,42 +68,15 @@ def check_local() -> dict:
 
     # Safe local cleanup if /mnt/sdc < 80G
     if 0 <= info["disk_sdc_gb"] < 80:
-        sh("docker container prune -f --filter until=30m >/dev/null 2>&1")
-        sh("docker image prune -f --filter dangling=true >/dev/null 2>&1")
-        _, rimgs = sh("docker ps --format '{{.Image}}'")
-        running_imgs = set(rimgs.splitlines())
-        _, aimgs = sh("docker images --format '{{.Repository}}:{{.Tag}}\t{{.ID}}'")
-        rm_tags = []
-        for row in aimgs.splitlines():
-            if "\t" not in row:
-                continue
-            tag, iid = row.split("\t", 1)
-            if "__verifier" in tag and tag not in running_imgs and iid not in running_imgs:
-                rm_tags.append(tag)
-        if rm_tags:
-            subprocess.run(["docker", "rmi", "-f", *rm_tags], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        cleaned_gw = 0
-        now = time.time()
-        if LOCAL_GHA_WORK.exists():
-            my_uid = os.getuid()
-            for d in LOCAL_GHA_WORK.iterdir():
-                try:
-                    st = d.stat()
-                    if st.st_uid == my_uid and now - st.st_mtime > 10800:
-                        rc_rm = subprocess.run(
-                            ["rm", "-rf", str(d)],
-                            check=False,
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                        ).returncode
-                        if rc_rm == 0:
-                            cleaned_gw += 1
-                except Exception:
-                    pass
+        # The host daemon is shared. Only release stopped project record containers.
+        rc, candidates = sh("docker ps -aq --filter status=exited --filter name=^/cwci-rec-")
+        removed = 0
+        if rc == 0:
+            for cid in candidates.splitlines():
+                if cid.isalnum() and sh(f"docker rm {cid}")[0] == 0:
+                    removed += 1
         after_gb = df_avail_gb("/mnt/sdc")
-        info["actions"].append(
-            f"Local safe cleanup (/mnt/sdc {info['disk_sdc_gb']:.1f}G -> {after_gb:.1f}G, verifier_imgs={len(rm_tags)}, gha_work={cleaned_gw})"
-        )
+        info["actions"].append(f"Local cleanup: stopped cwci-rec removed={removed}, free={after_gb:.1f}G")
         info["disk_sdc_gb"] = after_gb
 
     # Published tasks
@@ -135,7 +108,7 @@ def check_local() -> dict:
             st = sd.get("state")
             if st in ("pending", "queued", None):
                 unbuilt += 1
-            elif sd.get("recipe") and sd.get("recipe") != "gha-runner":
+            elif st in ("filtered_out", "build_failed", "unsupported") and sd.get("recipe") and sd.get("recipe") != "gha-runner":
                 bak = sf.with_name(f"status.json.bak-legacy-{int(time.time())}")
                 sf.rename(bak)
                 stale_resets.append(f"legacy:{repo}@{w[:8]}")
@@ -289,7 +262,7 @@ if qfile.exists():
         st = sd.get("state")
         if st in ("pending", "queued", None):
             unbuilt += 1
-        elif sd.get("recipe") and sd.get("recipe") != "gha-runner":
+        elif st in ("filtered_out", "build_failed", "unsupported") and sd.get("recipe") and sd.get("recipe") != "gha-runner":
             sf.rename(sf.with_name(f"status.json.bak-legacy-{int(time.time())}"))
             stale.append(f"legacy:{repo}@{w[:8]}")
             unbuilt += 1
@@ -340,8 +313,8 @@ for rdir in ("runs_nolog", "runs_wfonly", "runs_offline_log"):
             recent_glm.append(f"{rdir}/{label}: rewards={rew} exc={bool(exc)}")
             if isinstance(rew, dict) and any(v == 0.0 for v in rew.values()):
                 zero_scores.append(f"{rdir}/{label}")
-            elif exc:
-                zero_scores.append(f"{rdir}/{label}(EXC)")
+            elif exc and not rew:
+                out["alerts"].append(f"unscored_trial:{rdir}/{label}")
         except Exception:
             pass
 out["recent_glm_6h"] = recent_glm[-15:]
@@ -431,7 +404,7 @@ def main() -> int:
     log_txt = PATROL_LOG_MD.read_text(encoding="utf-8", errors="ignore") if PATROL_LOG_MD.exists() else ""
     unaudited_zeros = []
     for z in rem.get("recent_glm_zeros_6h", []):
-        key = z.split("/")[-1].replace("(EXC)", "")
+        key = "AUDIT " + z
         if key not in log_txt:
             unaudited_zeros.append(z)
     if unaudited_zeros:
@@ -482,6 +455,12 @@ def main() -> int:
     DIGEST_PATH.parent.mkdir(parents=True, exist_ok=True)
     DIGEST_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
+    with PATROL_LOG_MD.open("a", encoding="utf-8") as log:
+        log.write(f"\n- {ts} | published L/R {loc.get('published_count')}/{rem.get('published_count')}"
+                  f" | builds {loc.get('active_builds')}/{rem.get('active_builds')}"
+                  f" | unbuilt {loc.get('build_ready_unbuilt')}/{rem.get('build_ready_unbuilt')}"
+                  f" | local free {loc.get('disk_sdc_gb')} GiB | eval containers {len(rem.get('eval_dind_running', []))}"
+                  f" | alerts {', '.join(reasons) or 'none'}\n")
     STATE_OUT.parent.mkdir(parents=True, exist_ok=True)
     STATE_OUT.write_text(
         json.dumps(

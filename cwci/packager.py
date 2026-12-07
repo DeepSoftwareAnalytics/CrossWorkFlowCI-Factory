@@ -1654,6 +1654,7 @@ def run_image_queue(follow, *, workers_override=None, boost=False):
     prev_cpu = _read_proc_stat_cpu()
     last_cap = workers
     with ThreadPoolExecutor(max_workers=workers) as pool:
+        dispatch_count = 0
         while True:
             for key, future in list(running.items()):
                 if future.done():
@@ -1856,6 +1857,7 @@ def run_image_queue(follow, *, workers_override=None, boost=False):
                     return (
                         active_repos.get(repo_name, 0) >= repo_cap,
                         active_repos.get(repo_name, 0) > 0,
+                        not r.get("golden_domain") if dispatch_count % 5 < 4 else False,
                         item[4],
                         is_heavy and has_fast_pending and active_heavy >= max(1, max_heavy_compile - 1),
                         diff_tier,
@@ -1877,6 +1879,7 @@ def run_image_queue(follow, *, workers_override=None, boost=False):
                     break
                 pending_rows.remove(best)
                 row, key, stamp, _, _ = best
+                dispatch_count += 1
                 running[key] = pool.submit(dispatch, row)
                 running_cats[key] = list(row.get("hard_categories") or ())
                 seen[key] = stamp

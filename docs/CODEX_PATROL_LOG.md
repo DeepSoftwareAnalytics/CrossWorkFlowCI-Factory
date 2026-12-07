@@ -19,3 +19,11 @@
   2. `mautic/mautic@5100441c` (`nop_offline_env_error`): `composer` tried to reach `repo.packagist.org` offline -> verify composer cache warm/offline flags in `cwci/gha_packager.py`.
   3. Reload remote `image-build-boost` (`window 9`) and `image-build-v2` (`window 0`) onto updated `HARDCI_SHARD_TOTAL=1` scripts once their current active builds finish (`active == []`).
 - **Escalations for Chief Architect**: None yet.
+
+## 2026-12-07 15:46 CST 双机接管
+
+- 两端已发布 24 题。23 ferret 的历史三路 reward 为 1/1/1，后两路附异常。24 sea-orm nolog=1（34m25s），wfonly=0（21m07s），offline_log 等待回执。
+- AUDIT runs_wfonly/seaql-sea-orm-c0b55455-96cfd0b6__PmF3qVp — GENUINE_MODEL_FAIL。result 无异常，verifier 未超时。仅 sea-orm-sync/Cargo.toml 发生变化。Init 和 Rustfmt & Taplo 通过，SQLite (tokio) 在 tests/time_crate_tests.rs:73 值比较失败。agent/codex.txt 和 ci_evaluation.log 均未检出认证或网络故障。
+- openrocket 修复侧本已有 Gradle 预热，在线日志实录插件仓 TLS 握手中断且脚本吞错。mautic 访问 Packagist summary；frame 缺 Rust 1.95.0；synara 缺 Bun 锁定依赖（含 @effect/vitest）。后续重验需分别记录 nop/oracle。
+
+- 2026-12-07 15:48:40 UTC+08:00 | published L/R 24/24 | builds 9/3 | unbuilt 8/11 | local free 49.0 GiB | eval containers 3 | alerts local_admission_failures(9), unscored_trial:runs_nolog/kividbio-kividb-57787119-9773d21__yEHTNKx, unscored_trial:runs_wfonly/kividbio-kividb-57787119-9773d21__4ZhnqGL, remote_admission_failures(3)

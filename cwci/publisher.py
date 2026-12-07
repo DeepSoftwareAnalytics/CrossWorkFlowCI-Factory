@@ -380,6 +380,9 @@ def publish_once(
                 ))
             except Exception:
                 continue
+        policy_path = state_dir / "harbor-intake" / "policy.json"
+        policy = json.loads(policy_path.read_bytes()) if policy_path.exists() else {}
+        repo_cap = int(policy.get("max_accepted_per_repo") or 0)
         newly_added: list[tuple[str, str]] = []
 
         for acc_json in sorted(accepted_dir.glob("*/*.json")):
@@ -402,6 +405,16 @@ def publish_once(
             if pair_sig[0] and pair_sig in existing_pairs:
                 logging.info("Skipping duplicate pair publish %s (%s)", slug, pair_sig[0])
                 continue
+            if repo_cap and sum(sig[0] == pair_sig[0] for sig in existing_pairs) >= repo_cap:
+                continue
+            if policy.get("hard_source_gate"):
+                from cwci.auditor import hard_source_gate
+                patch_file = src_task / "solution/reference.patch"
+                if not patch_file.is_file():
+                    continue
+                patch = patch_file.read_text(errors="replace")
+                if not hard_source_gate(pair_sig[0], core.substantive_patch_summary(patch), patch):
+                    continue
             if not _is_real_ci_accepted(state_dir, doc, src_task):
                 logging.info("Skipping non-real-CI accepted task %s", slug)
                 continue

@@ -1352,7 +1352,9 @@ def inspect_pair(repo, w, bad, good, fetch=api, meta=None):
         min_nt_files = int(policy.get("minimum_non_test_files", 0) or 0)
         min_nt_lines = int(policy.get("minimum_non_test_lines", 0) or 0)
         if min_nt_files >= 2 and min_nt_lines >= 60:
-            from cwci.auditor import non_test_changed_files
+            from cwci.auditor import hard_source_gate, non_test_changed_files
+            if policy.get("hard_source_gate") and not hard_source_gate(repo, changed, patch):
+                return skip("insufficient independent core source edits")
             nt_files = non_test_changed_files({"changed": changed, "raw_changed_files": raw_changed_files})
             nt_lines = sum(int(changed.get(p, 0) or 0) for p in nt_files)
             if not nt_files:

@@ -10,6 +10,25 @@ from cwci import auditor as harbor_intake
 
 
 class HarborDifficultyTest(unittest.TestCase):
+    def test_inventory_and_lock_suffixes(self):
+        from cwci.auditor import NON_CORE_BASELINE_OR_ASSET_RE
+        for name in ("inventory.json", "data/inventory.json", "Cargo.lock"):
+            self.assertIsNotNone(NON_CORE_BASELINE_OR_ASSET_RE.search(name))
+        for name in ("inventoryXjson", "clock", "src/inventory.json.rs"):
+            self.assertIsNone(NON_CORE_BASELINE_OR_ASSET_RE.search(name))
+
+    def test_production_source_gate(self):
+        from cwci.auditor import hard_source_gate
+        changed = {"src/a.rs": 30, "src/b.rs": 30, "src/c.rs": 20}
+        self.assertTrue(hard_source_gate("seaql/sea-orm", changed))
+        self.assertFalse(hard_source_gate("org/app", changed))
+        self.assertFalse(hard_source_gate("org/app", dict(changed, **{"generate-db.rs": 300})))
+        self.assertFalse(hard_source_gate("seaql/sea-orm", {f"src/a{i}.rs": 8 for i in range(15)}))
+        mirrored = {f"{d}/{n}.rs": 24 for d in ["src", "sync"] for n in ["a", "b"]}
+        patch = "".join(f"diff --git a/{p} b/{p}\n@@ -0,0 +1 @@\n+logic\n" for p in mirrored)
+        self.assertFalse(hard_source_gate("seaql/sea-orm", mirrored, patch))
+        self.assertTrue(hard_source_gate("org/app", dict(changed, **{"src/d.rs": 70})))
+
     def test_collection_registers_distinct_repairs_and_keeps_each_fault(self):
         rows = [dict(repository="org/repo", wrong=fault, right="s", workflows={"ci.yml": fault})
                 for fault in ("f1", "f2")]

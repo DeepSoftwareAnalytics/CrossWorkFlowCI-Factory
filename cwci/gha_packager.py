@@ -656,7 +656,15 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
     if "java" in tools:
         lines.append("export GRADLE_USER_HOME=/root/.gradle")
         lines.append("if [ -f pom.xml ] && command -v mvn >/dev/null 2>&1; then (timeout 150 mvn -B -q dependency:go-offline || true); fi")
-        lines.append("if [ \"${CWCI_IN_RECORD_ONCE:-0}\" != \"1\" ] && [ -x ./gradlew ]; then (timeout 150 ./gradlew --no-daemon dependencies || true); fi")
+        # Resolve plugins in each checkout. Retry transient TLS failures, then prove the
+        # build classpath can be configured offline before sealing the repair image.
+        lines.append("""if [ -f ./gradlew ]; then
+  if [ "${CWCI_IN_RECORD_ONCE:-0}" != "1" ] || ! timeout 90 bash ./gradlew --offline --no-daemon help >/dev/null 2>&1; then
+    timeout 180 bash ./gradlew --no-daemon dependencies ||
+      timeout 180 bash ./gradlew --no-daemon dependencies || true
+    timeout 90 bash ./gradlew --offline --no-daemon help || exit 1
+  fi
+fi""")
     # Pre-warm workspace CLI tool-downloader scripts (e.g. ./tools/get-z3.sh) and Makefile `bin/<tool>` download targets
     lines.append(
         "for _z3s in ./tools/get-z3.sh ./scripts/get-z3.sh; do "
@@ -2563,7 +2571,7 @@ CWCI_GW
   (cd "$_gdir" && chmod +x ./gradlew && GRADLE_USER_HOME="${{GRADLE_USER_HOME:-/root/.gradle}}" timeout 240 ./gradlew --no-daemon --no-configuration-cache -I /tmp/cwci_gradle_warm.init.gradle cwciResolveAllDeps || true)
   rm -f /tmp/cwci_gradle_warm.init.gradle
 done
-(cd /_rec/repo && CWCI_IN_RECORD_ONCE=1 bash /_cwci_stage/warm-gha.sh) || true
+(cd /_rec/repo && CWCI_IN_RECORD_ONCE=1 bash /_cwci_stage/warm-gha.sh) || {{ [ ! -f /_rec/repo/gradlew ] || exit 1; }}
 git -C /_rec/repo checkout -- . 2>/dev/null || true
 if [ -d /_cwci_stage/norm_local_actions ]; then
   mkdir -p /_rec/repo/.github/actions
@@ -3952,10 +3960,12 @@ def build_gha_image(
     # Pre-build Minimal-Fix Breadth Gate: reject PRs disguised as 5-8 files whose real non-baseline fix is 1-2 files
     dev_patch_file = dest / "developer.patch"
     if os.environ.get("CWCI_ENFORCE_MINIMAL_FIX_BREADTH", "1") == "1" and dev_patch_file.is_file():
-        from cwci.auditor import non_test_changed_files, passes_minimal_fix_breadth_gate
+        from cwci.auditor import hard_source_gate, non_test_changed_files, passes_minimal_fix_breadth_gate
+        from cwci.core import substantive_patch_summary
         patch_changed: dict[str, int] = {}
         cur_p = ""
-        for pln in dev_patch_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        patch_text = dev_patch_file.read_text(encoding="utf-8", errors="replace")
+        for pln in patch_text.splitlines():
             if pln.startswith("diff --git "):
                 cur_p = pln.partition(" b/")[2].strip()
                 if cur_p:
@@ -3971,7 +3981,9 @@ def build_gha_image(
                     repo_cf,
                 )
             )
-            if not passes_minimal_fix_breadth_gate(nt_patch_files, patch_changed, allow_two_file=allow_2f):
+            if not passes_minimal_fix_breadth_gate(nt_patch_files, patch_changed, allow_two_file=allow_2f) or (
+                row.get("golden_domain") is not None and not hard_source_gate(repo_cf, substantive_patch_summary(patch_text), patch_text)
+            ):
                 out = dict(
                     pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
                     recipe="gha-runner", state="filtered_out", gha_prefiltered_v6=True,

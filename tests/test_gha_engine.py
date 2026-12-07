@@ -17,6 +17,13 @@ from cwci.gha_engine.runner_engine import EnginePaths, GhaRunResult
 from cwci.gha_engine.verifier import TaskVerifySpec, verify_submission
 
 
+class TestGradleWarm(unittest.TestCase):
+    def test_repair_checkout_checks_offline_plugin_resolution(self):
+        script = gha_packager._build_warm_script({"tools": ["java"]})
+        self.assertIn("bash ./gradlew --offline --no-daemon help || exit 1", script)
+        self.assertEqual(subprocess.run(["bash", "-n"], input=script, text=True).returncode, 0)
+
+
 class TestLocalActionServer(unittest.TestCase):
     def test_exact_major_and_sha_fallback(self):
         with tempfile.TemporaryDirectory() as td:
