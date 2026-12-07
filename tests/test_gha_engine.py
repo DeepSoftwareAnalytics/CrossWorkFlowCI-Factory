@@ -2511,6 +2511,18 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             self.assertIsNotNone(packet)
             self.assertEqual(len(packet["diagnostics"]), 2)
 
+    def test_peer_evidence_paths_use_matching_local_archive(self) -> None:
+        from unittest import mock
+        from cwci import auditor
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(auditor, "ROOT", Path(td)):
+            local = Path(td) / "harvest" / "pairs" / "test.diff"
+            local.parent.mkdir(parents=True)
+            local.write_text("diff")
+            self.assertEqual(auditor._evidence_path("/peer/state/harvest/pairs/test.diff"), local)
+            self.assertFalse(auditor._evidence_file_exists("/peer/state/harvest/pairs/missing"))
+            self.assertFalse(auditor._evidence_file_exists("/peer/state/harvest/../harvest/pairs/test.diff"))
+
     def test_v685_cpython_windows_target_and_python_cpu_count(self) -> None:
         import yaml
         from cwci.gha_engine.normalizer import normalize_repo_workflows

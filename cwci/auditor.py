@@ -796,19 +796,21 @@ def campaign_target_reached(store: Path | None = None, target: int | None = None
     return hold_path.exists()
 
 
-def _evidence_file_exists(raw_path) -> bool:
-    if not isinstance(raw_path, str) or not raw_path:
-        return False
-    p = Path(raw_path)
-    if p.is_file():
-        return True
+def _evidence_path(raw_path: str) -> Path:
+    path = Path(raw_path)
+    if path.is_file():
+        return path
     for marker in ("/harvest/", "/harbor-intake/"):
-        idx = raw_path.find(marker)
-        if idx != -1:
-            rel = raw_path[idx + 1:]
-            if (ROOT / rel).is_file():
-                return True
-    return False
+        _, found, suffix = raw_path.partition(marker)
+        if found and ".." not in Path(suffix).parts:
+            local = ROOT / marker.strip("/") / suffix
+            if local.is_file():
+                return local
+    return path
+
+
+def _evidence_file_exists(raw_path) -> bool:
+    return isinstance(raw_path, str) and bool(raw_path) and _evidence_path(raw_path).is_file()
 
 
 def difficulty_route(review):
@@ -1929,13 +1931,13 @@ def read(path):
 
 def review_packet_evidence(row):
     dest = directory(row, "review-packets") / "evidence.json"
-    sources = [Path(s) for s in sorted(set(row["workflows"].values()))]
+    sources = [_evidence_path(s) for s in sorted(set(row["workflows"].values()))]
     inputs = {}
     checks = []
     patches = set()
     for path in sources:
         t = read(path)
-        patch = Path(t["patch"])
+        patch = _evidence_path(t["patch"])
         inputs.update({str(p): p.stat().st_mtime_ns for p in (path, patch)})
         patches.add(str(patch))
         for wf in t["workflows"]:
@@ -1944,7 +1946,7 @@ def review_packet_evidence(row):
             if t.get("original_log") and t["original_log"] not in logs.values():
                 logs["archived target"] = t["original_log"]
             for log in filter(None, logs.values()):
-                p = Path(log)
+                p = _evidence_path(log)
                 inputs[str(p)] = p.stat().st_mtime_ns if p.is_file() else None
             checks.append(dict(workflow=wf["workflow"], wrong_run=wf["wrong_run"], right_run=wf["right_run"],
                                logs=logs, signatures=t.get("signatures", []), has_job_inventory="fault_jobs" in wf))
@@ -1954,11 +1956,11 @@ def review_packet_evidence(row):
         matches = {}
         expected = [s for group in check["signatures"] for s in group if s]
         for job, logfile in check["logs"].items():
-            if not logfile or not Path(logfile).is_file():
+            if not logfile or not _evidence_path(logfile).is_file():
                 continue
             opener = gzip.open if logfile.endswith(".gz") else open
             hits = set()
-            with opener(logfile, "rt", errors="replace") as log:
+            with opener(_evidence_path(logfile), "rt", errors="replace") as log:
                 for line in log:
                     hits.update(s for s in expected if s in line)
                     if len(hits) == len(set(expected)):
@@ -2499,9 +2501,10 @@ def _match_signature_in_logs(sig: str, logs: str) -> str | None:
 
 def semantic_packet_evidence(row, minimum):
     for source in sorted(set(row["workflows"].values())):
-        c = read(Path(source))
+        c = read(_evidence_path(source))
         if pair_key(c) != pair_key(row):
             continue
+        c = dict(c, patch=str(_evidence_path(c["patch"])))
         diff = Path(c["patch"]).read_text(errors="replace")
         if SKIP.search(diff):
             continue
@@ -2521,7 +2524,8 @@ def semantic_packet_evidence(row, minimum):
                 continue
             if NON_LINUX_JOB_RE.search(job.get("name", "")) or NON_LINUX_JOB_RE.search(wf.get("workflow", "")):
                 return dict(non_linux_target=True, visible_effective_lines=0), None
-            raw = gzip.decompress(Path(job["log"]).read_bytes())
+            log_path = _evidence_path(job["log"])
+            raw = gzip.decompress(log_path.read_bytes())
             if hashlib.sha256(raw).hexdigest()!=job.get("log_sha256"):
                 continue
             logs = ANSI_ESCAPE_RE.sub("", raw.decode(errors="replace"))
@@ -2566,7 +2570,7 @@ def semantic_packet_evidence(row, minimum):
                           visible_effective_lines=visible, source_deferred=reader.remote_deferred)
             if suppression_paths:
                 packet["suppression_paths"] = suppression_paths
-            return packet, dict(failure=job["log"], repair=c["patch"], _reader=reader, _changed_paths=list(parsed_files))
+            return packet, dict(failure=str(log_path), repair=c["patch"], _reader=reader, _changed_paths=list(parsed_files))
     return None, None
 
 
