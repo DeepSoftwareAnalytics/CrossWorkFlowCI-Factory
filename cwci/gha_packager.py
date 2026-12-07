@@ -470,6 +470,7 @@ def detect_repo_ecosystems(
         "has_golangci": "golangci-lint" in wf_blob,
         "has_nextest": "cargo-nextest" in wf_blob or "cargo nextest" in wf_blob,
         "has_cargo_deny": "cargo deny" in wf_blob or "cargo-deny" in wf_blob,
+        "has_taplo": bool(re.search(r"\btaplo\b", wf_blob)),
         "php_version": php_version,
         "apt_packages": sorted(apt_pkgs),
         "go_mod_dirs": sorted({str(Path(f).parent) for f in files if Path(f).name == "go.mod"})[:12],
@@ -630,6 +631,13 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
             "(curl -fsSL https://github.com/EmbarkStudios/cargo-deny/releases/download/0.16.2/cargo-deny-0.16.2-x86_64-unknown-linux-musl.tar.gz "
             "| tar -xz -C /tmp && cp -f /tmp/cargo-deny-*/cargo-deny /usr/local/bin/cargo-deny && chmod +x /usr/local/bin/cargo-deny && rm -rf /tmp/cargo-deny-*) || "
             "(timeout 180 cargo install --locked cargo-deny || true); fi"
+        )
+    if eco.get("has_taplo"):
+        lines.append(
+            "if ! command -v taplo >/dev/null 2>&1; then "
+            "(curl -fsSL https://github.com/tamasfe/taplo/releases/download/0.9.3/taplo-full-linux-x86_64.gz "
+            "| gunzip > /usr/local/bin/taplo && chmod 755 /usr/local/bin/taplo) || "
+            "(timeout 180 cargo install --locked taplo-cli || true); fi"
         )
     if eco.get("has_bun"):
         lines.append("echo '[cwci-gha-warm] Installing Bun and warming bun cache...'")

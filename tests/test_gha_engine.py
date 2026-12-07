@@ -2874,6 +2874,13 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         self.assertNotIn('["docker", "network", "prune", "-f"]', pk_src)
         self.assertIn('"until=30m"', pk_src)
 
+    def test_v756_taplo_and_rsproxy_nightly_warm(self) -> None:
+        from cwci import gha_packager
+
+        w = gha_packager._build_warm_script({"tools": {"rust": "1.97.0"}, "has_taplo": True, "go_mod_dirs": [], "pkg_json_dirs": []})
+        self.assertIn("taplo-full-linux-x86_64.gz", w)
+        self.assertIn("rsproxy.cn", w)
+
 
 if __name__ == "__main__":
     unittest.main()
