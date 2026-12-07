@@ -11,6 +11,7 @@ Runs every 15 minutes with ZERO LLM tokens:
 """
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import pathlib
@@ -46,6 +47,37 @@ def df_avail_gb(path: str) -> float:
         return float(out.strip().rstrip("G"))
     except ValueError:
         return -1.0
+
+
+def unbuilt_source_counts(state, rows, published_names):
+    """Count new pairs awaiting a build, separating those still waiting on checkout."""
+    ready = waiting = 0
+    for row in rows:
+        repository, wrong, right = row["repository"], row["wrong"], row["right"]
+        repo_dir = repository.replace("/", "__")
+        slug_prefix = f"{repository.lower().replace('/', '-')}-{wrong[:8]}-{right[:8]}-"
+        if (state / "campaign-100" / "accepted" / repo_dir / (right + ".json")).is_file():
+            continue
+        if any(name.startswith(slug_prefix) for name in published_names):
+            continue
+        dest = state / "builds" / repo_dir / f"{wrong}..{right}"
+        try:
+            status = json.loads((dest / "workflow-build/status.json").read_bytes())
+        except FileNotFoundError:
+            status = {}
+        except (OSError, ValueError):
+            continue
+        if status.get("state") not in (None, "queued", "pending"):
+            continue
+        try:
+            source = json.loads((dest / "source-status.json").read_bytes())
+        except (OSError, ValueError):
+            source = {}
+        if source.get("state") == "sources_ready":
+            ready += 1
+        else:
+            waiting += 1
+    return {"new_unbuilt_sources_ready": ready, "new_unbuilt_waiting_sources": waiting}
 
 
 def check_local() -> dict:
@@ -126,6 +158,7 @@ def check_local() -> dict:
                         sf.rename(bak)
                         stale_resets.append(f"missing_img:{repo}@{w[:8]}")
                         unbuilt += 1
+        info.update(unbuilt_source_counts(LOCAL_STATE, br, pub_names))
     info["build_ready_unbuilt"] = unbuilt
     if stale_resets:
         info["actions"].append("Local reset stale: " + ", ".join(stale_resets))
@@ -187,7 +220,7 @@ def check_local() -> dict:
     return info
 
 
-REMOTE_INSPECT_PY = r"""
+REMOTE_INSPECT_PY = inspect.getsource(unbuilt_source_counts) + r"""
 import json, pathlib, subprocess, time
 
 def sh(cmd):
@@ -278,6 +311,7 @@ if qfile.exists():
                     sf.rename(sf.with_name(f"status.json.bak-missing-{int(time.time())}"))
                     stale.append(f"missing_img:{repo}@{w[:8]}")
                     unbuilt += 1
+    out.update(unbuilt_source_counts(STATE, br, pub_names))
 out["build_ready_unbuilt"] = unbuilt
 if stale:
     out["actions"].append("Remote reset stale: " + ", ".join(stale))
@@ -287,6 +321,21 @@ _, ps_out = sh("ps -eo cmd | grep -E 'cwci (scan|intake|semantic|image-build|eva
 for req in ("cwci scan", "cwci intake", "cwci semantic", "cwci image-build", "cwci eval", "cwci gc", "cwci publish-accepted"):
     if req not in ps_out:
         out["alerts"].append(f"remote_daemon_down:{req}")
+
+def replay_reward(run_dir, trial_result):
+    summary_path = run_dir / trial_result.relative_to(run_dir).parts[0] / "summary.json"
+    try:
+        summary = json.loads(summary_path.read_bytes())
+        replay = summary.get("reverified") or {}
+        if replay.get("patch") != str(trial_result.parent / "artifacts/tmp/agent_diff.patch"):
+            return None
+        verdict = json.loads((EVAL_BASE / replay["verdict_path"]).read_bytes())
+    except (OSError, KeyError, ValueError, TypeError):
+        return None
+    reward = verdict.get("reward")
+    if reward in (0, 1) and reward == summary.get("reward") and verdict.get("task_id") == summary.get("slug"):
+        return {"reward": reward}
+    return None
 
 # Check GLM-5.3 completed trial results in last 6h (depth 2 or 3)
 now = time.time()
@@ -309,6 +358,8 @@ for rdir in ("runs_nolog", "runs_wfonly", "runs_offline_log"):
             exc = d.get("exception_info")
             if rew is None and not exc:
                 continue
+            if not rew:
+                rew = replay_reward(p, rj)
             label = rj.parent.name
             recent_glm.append(f"{rdir}/{label}: rewards={rew} exc={bool(exc)}")
             if isinstance(rew, dict) and any(v == 0.0 for v in rew.values()):
@@ -411,10 +462,10 @@ def main() -> int:
         reasons.append(f"unaudited_glm53_zeros({len(unaudited_zeros)}): " + ", ".join(unaudited_zeros[:5]))
 
     # Flag low build concurrency when unbuilt backlog exists
-    if loc.get("active_builds", 0) < 2 and loc.get("build_ready_unbuilt", 0) >= 3:
-        reasons.append(f"local_low_build_concurrency(active={loc['active_builds']},unbuilt={loc['build_ready_unbuilt']})")
-    if rem.get("active_builds", 0) < 2 and rem.get("build_ready_unbuilt", 0) >= 3:
-        reasons.append(f"remote_low_build_concurrency(active={rem['active_builds']},unbuilt={rem['build_ready_unbuilt']})")
+    if loc.get("active_builds", 0) < 2 and loc.get("new_unbuilt_sources_ready", 0) >= 3:
+        reasons.append(f"local_low_build_concurrency(active={loc['active_builds']},source_ready={loc['new_unbuilt_sources_ready']})")
+    if rem.get("active_builds", 0) < 2 and rem.get("new_unbuilt_sources_ready", 0) >= 3:
+        reasons.append(f"remote_low_build_concurrency(active={rem['active_builds']},source_ready={rem['new_unbuilt_sources_ready']})")
 
     needs_codex = bool(reasons)
 
@@ -429,7 +480,7 @@ def main() -> int:
         "",
         "## Local (`108.205`)",
         f"- **Disk**: `/`={loc.get('disk_root_gb')}G, `/mnt/sdc`={loc.get('disk_sdc_gb')}G, `/dev/shm`={loc.get('disk_shm_gb')}G",
-        f"- **Builds**: active `cwci-rec`={loc.get('active_builds')}, `build_ready`={loc.get('build_ready_total')} (unbuilt={loc.get('build_ready_unbuilt')}), `pending_causal`={loc.get('pending_causal_review')}",
+        f"- **Builds**: active `cwci-rec`={loc.get('active_builds')}, `build_ready`={loc.get('build_ready_total')} (raw unbuilt={loc.get('build_ready_unbuilt')}, new with source={loc.get('new_unbuilt_sources_ready')}, new waiting on source={loc.get('new_unbuilt_waiting_sources')}), `pending_causal`={loc.get('pending_causal_review')}",
         f"- **GitHub Tokens (masked)**: {', '.join(loc.get('tokens', []))}",
         f"- **Auto Actions**: {', '.join(loc.get('actions', [])) or 'none'}",
         f"- **Recent 60m Admission Fails**: {', '.join(loc.get('recent_adm_fails_60m', [])) or 'none'}",
@@ -441,7 +492,7 @@ def main() -> int:
     else:
         lines.extend([
             f"- **Disk**: `/mnt/sda`={rem.get('disk_sda_gb')}G, `/dind-ram`={rem.get('disk_dind_ram_gb')}G, `/dev/shm`={rem.get('disk_shm_gb')}G",
-            f"- **Collection Builds**: active `cwci-rec`={rem.get('active_builds')}, `build_ready`={rem.get('build_ready_total')} (unbuilt={rem.get('build_ready_unbuilt')}), `pending_causal`={rem.get('pending_causal_review')}",
+            f"- **Collection Builds**: active `cwci-rec`={rem.get('active_builds')}, `build_ready`={rem.get('build_ready_total')} (raw unbuilt={rem.get('build_ready_unbuilt')}, new with source={rem.get('new_unbuilt_sources_ready')}, new waiting on source={rem.get('new_unbuilt_waiting_sources')}), `pending_causal`={rem.get('pending_causal_review')}",
             f"- **GLM-5.3 `eval-dind` Running ({len(rem.get('eval_dind_running', []))})**:",
             *[f"  - `{row}`" for row in rem.get("eval_dind_running", [])[:14]],
             f"- **GitHub Tokens (masked)**: {', '.join(rem.get('tokens', []))}",
@@ -459,6 +510,7 @@ def main() -> int:
         log.write(f"\n- {ts} | published L/R {loc.get('published_count')}/{rem.get('published_count')}"
                   f" | builds {loc.get('active_builds')}/{rem.get('active_builds')}"
                   f" | unbuilt {loc.get('build_ready_unbuilt')}/{rem.get('build_ready_unbuilt')}"
+                  f" | new unbuilt with source {loc.get('new_unbuilt_sources_ready')}/{rem.get('new_unbuilt_sources_ready')}"
                   f" | local free {loc.get('disk_sdc_gb')} GiB | eval containers {len(rem.get('eval_dind_running', []))}"
                   f" | alerts {', '.join(reasons) or 'none'}\n")
     STATE_OUT.parent.mkdir(parents=True, exist_ok=True)
