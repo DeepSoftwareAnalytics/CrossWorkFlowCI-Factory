@@ -493,6 +493,25 @@ class ResourceGcTests(unittest.TestCase):
             self.assertTrue(mounted_dir.exists())
             self.assertTrue(fresh_dir.exists())
 
+    def test_shared_gc_preserves_unrelated_stopped_and_paused_recordings(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            docs = [
+                {"Id": name, "Name": "/" + name, "Created": "2020-01-01T00:00:00Z",
+                 "State": {"Status": status, "FinishedAt": "2020-01-02T00:00:00Z"}}
+                for name, status in [("external", "exited"), ("cwci-rec-writing", "paused"),
+                                     ("cwci-rec-complete", "exited")]
+            ]
+            def run(cmd, **kwargs):
+                result = json.dumps(docs) if cmd[1] == "inspect" else "containers"
+                return mock.Mock(returncode=0, stdout=result)
+            with mock.patch.object(gc.subprocess, "run", side_effect=run) as runner, mock.patch.object(
+                gc, "_dedicated_dind", return_value=False
+            ):
+                removed, _ = gc.reap_containers(Path(tmp))
+            self.assertEqual(removed, ["cwci-rec-complete"])
+            runner.assert_any_call(["docker", "rm", "cwci-rec-com"], capture_output=True)
+
     def test_reap_containers_reaps_timed_out_probe_and_preserves_active_trial(self):
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp)

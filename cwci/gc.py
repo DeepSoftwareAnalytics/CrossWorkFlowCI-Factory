@@ -130,6 +130,13 @@ def active_backport_slugs(state_dir: Path) -> set[str]:
     }
 
 
+def _dedicated_dind() -> bool:
+    host = os.environ.get("DOCKER_HOST", "")
+    return host.startswith("unix://") and host.endswith(
+        ("/CrossWorkflowCIBench/dind/sock/docker.sock", "/CrossWorkflowCIBench/eval-dind/sock/docker.sock")
+    )
+
+
 def reap_containers(
     state_dir: Path,
     *,
@@ -154,6 +161,10 @@ def reap_containers(
     active_trials = active_harbor_trial_prefixes(state_dir)
     active_recs = live_proc_cwci_rec_names()
     now = time.time()
+    dedicated = _dedicated_dind()
+    campaign = state_dir / "harbor-intake" / CAMPAIGN_NAME / "tasks"
+    task_names = {p.name for p in campaign.iterdir()} if campaign.is_dir() else set()
+    stopped = []
     to_reap: list[tuple[str, str]] = []
     live_mounts: set[str] = set()
 
@@ -193,13 +204,22 @@ def reap_containers(
             or "__verifier__" in image
         )
 
+        owned_trial = any(lname.startswith(task + "__") for task in task_names)
+        owned_mount = any(Path(src).is_relative_to(state_dir) for src in mount_srcs)
+        owned_probe = lname.startswith("hardci-probe-") or any("/probe-tmp/hardci-probe-" in src for src in mount_srcs)
+        owned = is_gha_record or is_gha_child or owned_probe or owned_mount or owned_trial
+        if status in ("created", "paused", "restarting", "removing") or (not dedicated and not owned):
+            live_mounts.update(mount_srcs)
+            continue
+        if status in ("exited", "dead"):
+            finished_age = _parse_iso_age(str(state.get("FinishedAt") or ""), now)
+            if cid and finished_age >= 60 and lname not in active_recs:
+                stopped.append((cid, name or cid))
+            else:
+                live_mounts.update(mount_srcs)
+            continue
         reap = False
-        if status in ("exited", "dead", "created") and created_age >= 60:
-            reap = True
-        elif is_gha_record and (
-            (created_age >= 120 and lname not in active_recs)
-            or created_age >= 5400
-        ):
+        if is_gha_record and created_age >= 120 and lname not in active_recs:
             reap = True
         elif is_gha_child and created_age >= max_eval_age:
             reap = True
@@ -226,9 +246,15 @@ def reap_containers(
         else:
             live_mounts.update(mount_srcs)
 
+    if stopped and not dry_run:
+        removed = []
+        for cid, name in stopped:
+            if subprocess.run(["docker", "rm", cid], capture_output=True).returncode == 0:
+                removed.append((cid, name))
+        stopped = removed
     if to_reap and not dry_run:
         subprocess.run(["docker", "rm", "-f", *[cid for cid, _ in to_reap]], capture_output=True)
-        subprocess.run(["docker", "network", "prune", "-f", "--filter", "until=30m"], capture_output=True)
+        subprocess.run(["docker", "network", "prune", "-f", "--filter", "label=cwci.gha=1", "--filter", "until=30m"], capture_output=True)
     elif not dry_run:
         # Prune any dangling --internal networks leaked by timed-out Runner.Client runs
         gha_nets = subprocess.run(
@@ -237,7 +263,7 @@ def reap_containers(
         )
         if gha_nets.returncode == 0 and gha_nets.stdout.strip():
             subprocess.run(["docker", "network", "prune", "-f", "--filter", "label=cwci.gha=1", "--filter", "until=30m"], capture_output=True)
-    return [n for _, n in to_reap], live_mounts
+    return [n for _, n in stopped + to_reap], live_mounts
 
 
 def reap_orphan_git_io(
@@ -556,16 +582,22 @@ def prune_dind_images_and_cache(
     active_slugs = active_backport_slugs(state_dir)
     candidates = select_removable_images(images, used_imgs, keep_env, active_slugs)
 
+    dedicated = _dedicated_dind()
+    if not dedicated:
+        candidates = [ref for ref in candidates if ref.startswith(
+            ("hardci-env:", "hardci-gha:", "hardci-gha-base:", "hardci-probe-cache:")
+        )]
     removed_imgs = 0
     if candidates and not dry_run:
         for ref in candidates:
             r = subprocess.run(["docker", "image", "rm", ref], capture_output=True)
             if r.returncode == 0:
                 removed_imgs += 1
-        subprocess.run(["docker", "image", "prune", "-f"], capture_output=True)
+        if dedicated:
+            subprocess.run(["docker", "image", "prune", "-f"], capture_output=True)
     elif candidates and dry_run:
         removed_imgs = len(candidates)
-    if not dry_run:
+    if dedicated and not dry_run:
         subprocess.run(["docker", "volume", "prune", "-f"], capture_output=True)
 
     used_before, avail_gb_before = dind_root_disk_stats()
@@ -575,7 +607,7 @@ def prune_dind_images_and_cache(
     low_space = (avail_gb_before < 0 and used_before >= builder_threshold_pct) or (
         0 <= avail_gb_before < min_free_gb_no_prune and used_before >= builder_threshold_pct
     )
-    if low_space and not dry_run:
+    if dedicated and low_space and not dry_run:
         critical = (avail_gb_before < 0 and used_before >= 75) or (0 <= avail_gb_before < critical_free_gb)
         if critical:
             subprocess.run(["docker", "builder", "prune", "--all", "-f"], capture_output=True)
