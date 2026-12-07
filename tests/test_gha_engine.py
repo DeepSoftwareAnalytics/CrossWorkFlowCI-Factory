@@ -1207,6 +1207,7 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             self.assertIn("mirrors.nju.edu.cn", routes)
             self.assertNotIn("static.crates.io", routes)
             self.assertNotIn("pypi.org", routes)
+            import os
             with patch.dict(os.environ, {"CWCI_WARM_DIRECT_PACKAGE_HOSTS": "1"}):
                 direct_routes = gha_packager._warm_no_proxy("localhost,pypi.org").split(",")
                 self.assertIn("static.crates.io", direct_routes)
