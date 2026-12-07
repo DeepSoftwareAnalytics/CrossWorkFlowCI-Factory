@@ -3044,6 +3044,29 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             self.assertNotIn("set -uo pipefail", df)
             self.assertIn("CWCI_WARM_DELTA=1 timeout 240 bash /tmp/warm-gha.sh", df)
 
+    def test_v762c_gc_prune_upstream_cache(self) -> None:
+        import os
+        import tempfile
+        import time
+        from cwci import gc
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            up = root / "upstream"
+            up.mkdir()
+            now = time.time()
+            # 3 files x 1MB: oldest two (600s, 500s old) + newest fresh (10s old)
+            for name, age in (("old1.json", 600), ("old2.json", 500), ("fresh.json", 10)):
+                p = up / name
+                p.write_bytes(b"x" * (1024 * 1024))
+                os.utime(p, (now - age, now - age))
+            # Cap at 0.002 GB (~2MB) -> evicts oldest until <= 1.5MB while sparing fresh.json
+            removed, freed = gc.prune_upstream_cache(root, max_gb=2.0 / 1024.0, min_age_sec=180)
+            self.assertEqual(removed, 2)
+            self.assertEqual(freed, 2 * 1024 * 1024)
+            self.assertTrue((up / "fresh.json").exists())
+            self.assertFalse((up / "old1.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

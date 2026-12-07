@@ -654,11 +654,71 @@ def reap_orphan_sandbox_agy(*, max_age: int = 600, dry_run: bool = False) -> lis
     return killed
 
 
+def prune_upstream_cache(
+    state_dir: Path,
+    *,
+    max_gb: float | None = None,
+    min_age_sec: int = 180,
+    dry_run: bool = False,
+) -> tuple[int, int]:
+    """Keep `state_dir/upstream` bounded (default 8 GB) by evicting oldest API cache entries."""
+    up_dir = state_dir / "upstream"
+    if not up_dir.is_dir():
+        return 0, 0
+    if max_gb is None:
+        try:
+            max_gb = float(os.environ.get("CWCI_GC_MAX_UPSTREAM_GB", "8.0") or 8.0)
+        except ValueError:
+            max_gb = 8.0
+    if max_gb <= 0:
+        return 0, 0
+    max_bytes = int(max_gb * (1024 ** 3))
+    now = time.time()
+    entries: list[tuple[float, int, str]] = []
+    total_bytes = 0
+    try:
+        with os.scandir(up_dir) as it:
+            for e in it:
+                try:
+                    st = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if not e.is_file(follow_symlinks=False):
+                    continue
+                total_bytes += st.st_size
+                entries.append((st.st_mtime, st.st_size, e.path))
+    except OSError:
+        return 0, 0
+    if total_bytes <= max_bytes:
+        return 0, 0
+    # Evict oldest entries first until total <= 75% of max_bytes (avoids thrashing every sweep).
+    target_bytes = int(max_bytes * 0.75)
+    entries.sort(key=lambda x: x[0])
+    removed = 0
+    freed = 0
+    remaining = total_bytes
+    for mtime, sz, fpath in entries:
+        if remaining <= target_bytes:
+            break
+        if now - mtime < min_age_sec:
+            continue
+        if not dry_run:
+            try:
+                os.remove(fpath)
+            except OSError:
+                continue
+        removed += 1
+        freed += sz
+        remaining -= sz
+    return removed, freed
+
+
 def run_gc_cycle(state_dir: Path, *, dry_run: bool = False) -> dict:
     reaped_containers, live_mounts = reap_containers(state_dir, dry_run=dry_run)
     killed_git_pids, removed_locks = reap_orphan_git_io(state_dir, dry_run=dry_run)
     killed_agy_pids = reap_orphan_sandbox_agy(dry_run=dry_run)
     removed_dirs, freed_bytes = clean_temp_dirs(state_dir, live_mounts, dry_run=dry_run)
+    removed_up, freed_up_bytes = prune_upstream_cache(state_dir, dry_run=dry_run)
     dind_stats = prune_dind_images_and_cache(state_dir, dry_run=dry_run)
     return {
         "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -669,6 +729,8 @@ def run_gc_cycle(state_dir: Path, *, dry_run: bool = False) -> dict:
         "removed_shallow_locks": removed_locks,
         "removed_temp_dirs": removed_dirs,
         "freed_temp_mb": round(freed_bytes / (1024 * 1024), 2),
+        "removed_upstream_files": removed_up,
+        "freed_upstream_mb": round(freed_up_bytes / (1024 * 1024), 2),
         **dind_stats,
     }
 
@@ -703,6 +765,7 @@ def main() -> None:
                 or report["killed_orphan_git_pids"]
                 or report.get("killed_orphan_agy_pids")
                 or report["removed_temp_dirs"]
+                or report.get("removed_upstream_files")
                 or report["removed_images"]
                 or report["builder_pruned"]
             ):
