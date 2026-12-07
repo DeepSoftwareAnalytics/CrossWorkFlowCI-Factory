@@ -3004,6 +3004,46 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         self.assertIn(r'pnpm@\\([0-9][0-9.]*\\).*/\\1/p', rec_src)
         self.assertNotIn("\x01", rec_src)
 
+    def test_v762_lean_dockerfile_mode_and_aux_ecosystem_pruning(self) -> None:
+        import io
+        import tempfile
+        from unittest import mock
+        from cwci import gha_packager
+
+        # Auxiliary docs/website/examples manifests must NOT pollute a pure Go repo's detected tools
+        fake_files = [
+            "go.mod",
+            "cmd/main.go",
+            "docs/package.json",
+            "docs/pnpm-lock.yaml",
+            "examples/requirements.txt",
+            "website/pyproject.toml",
+        ]
+        with mock.patch.object(gha_packager, "_git_ls_tree", return_value=fake_files), \
+             mock.patch.object(gha_packager, "_git_show_text", return_value="module x\ngo 1.24\n"), \
+             mock.patch.object(gha_packager, "_pick_cached_or_pinned_version", side_effect=lambda lang, ver, pins: ver or "1.24"):
+            eco = gha_packager.detect_repo_ecosystems(
+                Path("/tmp/fake.git"),
+                "a" * 40,
+                {".github/workflows/ci.yml": "jobs:\n  test:\n    steps:\n      - run: go test ./...\n"},
+                [],
+            )
+        self.assertEqual(list(eco["tools"].keys()), ["go"])
+        self.assertFalse(eco["has_pnpm"])
+        self.assertFalse(eco["has_uv"])
+
+        with tempfile.TemporaryDirectory() as td:
+            ctx = Path(td)
+            log_buf = io.StringIO()
+            gha_packager.generate_gha_dockerfile(ctx, eco, lambda ref, _log: f"{ref}@sha256:{'a'*64}", log_buf)
+            df = (ctx / "Dockerfile").read_text(encoding="utf-8")
+            self.assertIn("ARG CWCI_GHA_PRECOMPILE_DEPS=0", df)
+            self.assertIn("COPY --from=warm /go/pkg/mod/ /go/pkg/mod/", df)
+            self.assertNotIn("COPY --from=warm /root/.cargo/", df)
+            self.assertNotIn("COPY --from=warm /opt/venv/", df)
+            self.assertNotIn("set -uo pipefail", df)
+            self.assertIn("CWCI_WARM_DELTA=1 timeout 240 bash /tmp/warm-gha.sh", df)
+
 
 if __name__ == "__main__":
     unittest.main()

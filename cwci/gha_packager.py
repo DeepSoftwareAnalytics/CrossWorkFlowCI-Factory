@@ -304,6 +304,18 @@ def _pick_cached_or_pinned_version(tool: str, detected: str | None, pins: dict[s
     return ver or "bookworm"
 
 
+AUX_SUBTREE_DIRS = {
+    "docs", "doc", "examples", "example", "website", "websites", "web-docs",
+    "benchmarks", "benchmark", "bench", "samples", "sample", "demo", "demos",
+    "fixtures", "testdata", "vendor", "third_party", "node_modules", ".github",
+}
+
+
+def _is_aux_subtree_path(rel_path: str) -> bool:
+    parts = [p.lower() for p in Path(rel_path).parts[:-1]]
+    return any(p in AUX_SUBTREE_DIRS for p in parts)
+
+
 def detect_repo_ecosystems(
     repo_git: Path,
     sha: str,
@@ -313,21 +325,35 @@ def detect_repo_ecosystems(
     """Detect repo languages, pinned versions, package managers, and extra system packages."""
     files = _git_ls_tree(repo_git, sha)
     fset = set(files)
-    basenames = {Path(f).name for f in files}
+    root_files = {f for f in files if "/" not in f}
+    active_files = [f for f in files if not _is_aux_subtree_path(f) and len(Path(f).parts) <= 3]
+    active_basenames = {Path(f).name for f in active_files}
     wf_blob = "\n".join(wf_texts.values())
+    has_wf = bool(wf_blob.strip())
     pins = runtimes.tool_pins(candidates)
 
+    def _eco_present(root_names: set[str], wf_pat: str) -> bool:
+        if root_names & root_files:
+            return True
+        if has_wf and re.search(wf_pat, wf_blob):
+            return True
+        # Non-root manifests in active subtrees only trigger if workflows mention that ecosystem
+        # (or when wf_texts is empty, e.g. static inspection without workflow files).
+        if root_names & active_basenames:
+            return (not has_wf) or bool(re.search(wf_pat, wf_blob))
+        return False
+
     tools: dict[str, str] = {}
-    has_go = "go.mod" in basenames or bool(re.search(r"setup-go|go test\b", wf_blob))
-    has_rust = "Cargo.toml" in basenames or bool(re.search(r"rust-toolchain|cargo test\b|cargo nextest", wf_blob))
-    has_node = "package.json" in basenames or bool(re.search(r"setup-node|pnpm|yarn|npm (?:ci|test|run)", wf_blob))
-    has_python = (
-        bool({"pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "uv.lock"} & basenames)
-        or bool(re.search(r"setup-python|setup-uv|pytest\b|unittest\b", wf_blob))
+    has_go = _eco_present({"go.mod"}, r"setup-go|\bgo\s+(?:test|build|vet|run|mod)\b")
+    has_rust = _eco_present({"Cargo.toml"}, r"rust-toolchain|\bcargo\s+(?:test|nextest|check|clippy|build)\b|rustup\b")
+    has_node = _eco_present({"package.json"}, r"setup-node|\b(?:pnpm|yarn|bun|vitest|jest)\b|\bnpm\s+(?:ci|install|test|run)\b")
+    has_python = _eco_present(
+        {"pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "uv.lock"},
+        r"setup-python|setup-uv|\b(?:pytest|unittest|mypy|ruff|tox|pip|uv)\b|\bpython3?\s+-m\b",
     )
-    has_php = "composer.json" in basenames
-    has_java = bool({"pom.xml", "build.gradle", "build.gradle.kts"} & basenames)
-    has_cpp = bool({"CMakeLists.txt", "meson.build", "configure.ac"} & basenames)
+    has_php = _eco_present({"composer.json"}, r"setup-php|\b(?:composer|phpunit|phpstan)\b")
+    has_java = _eco_present({"pom.xml", "build.gradle", "build.gradle.kts"}, r"setup-java|\b(?:mvn|mvnw|gradle|gradlew)\b")
+    has_cpp = bool({"CMakeLists.txt", "meson.build", "configure.ac"} & active_basenames)
 
     if has_go:
         go_ver = None
@@ -463,10 +489,10 @@ def detect_repo_ecosystems(
         "tools": tools,
         "primary": order[0] if order else "python",
         "order": order,
-        "has_pnpm": "pnpm-lock.yaml" in basenames or "pnpm" in wf_blob,
-        "has_yarn": "yarn.lock" in basenames or "yarn " in wf_blob,
-        "has_bun": "bun.lock" in basenames or "bun.lockb" in basenames or "setup-bun" in wf_blob or bool(re.search(r"\bbun\s+(?:install|test|run)\b", wf_blob)),
-        "has_uv": "uv.lock" in basenames or "setup-uv" in wf_blob or "uv " in wf_blob,
+        "has_pnpm": "pnpm-lock.yaml" in active_basenames or "pnpm" in wf_blob,
+        "has_yarn": "yarn.lock" in active_basenames or "yarn " in wf_blob,
+        "has_bun": "bun.lock" in active_basenames or "bun.lockb" in active_basenames or "setup-bun" in wf_blob or bool(re.search(r"\bbun\s+(?:install|test|run)\b", wf_blob)),
+        "has_uv": "uv.lock" in active_basenames or "setup-uv" in wf_blob or "uv " in wf_blob,
         "has_golangci": "golangci-lint" in wf_blob,
         "has_nextest": "cargo-nextest" in wf_blob or "cargo nextest" in wf_blob,
         "has_cargo_deny": "cargo deny" in wf_blob or "cargo-deny" in wf_blob,
@@ -533,11 +559,25 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
     if "rust" in tools:
         lines.append("echo '[cwci-gha-warm] Warming Cargo crates...'")
         lines.append("export RUSTUP_DIST_SERVER=https://rsproxy.cn RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup")
+        lines.append("if [ -d /usr/local/rustup ] && [ ! -e /root/.rustup ]; then ln -s /usr/local/rustup /root/.rustup || true; fi")
+        lines.append("export RUSTUP_HOME=\"${RUSTUP_HOME:-/usr/local/rustup}\"")
         lines.append(
             "_r_tc=$(ls -d /usr/local/rustup/toolchains/*-x86_64-unknown-linux-gnu 2>/dev/null | grep -v '/stable-' | head -n 1); "
             "if [ -n \"$_r_tc\" ] && [ ! -e /usr/local/rustup/toolchains/stable ]; then "
             "(rustup toolchain link stable \"$_r_tc\" 2>/dev/null || ln -sfn \"$_r_tc\" /usr/local/rustup/toolchains/stable-x86_64-unknown-linux-gnu); fi"
         )
+        lines.append(
+            "if [ \"${CWCI_IN_RECORD_ONCE:-0}\" != \"1\" ] && [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ] && command -v rustup >/dev/null 2>&1; then "
+            "(timeout 120 rustup component add rustfmt clippy || true); "
+            "for _wtgt in wasm32-unknown-unknown wasm32-wasip1 wasm32-wasip2 wasm32-wasi; do "
+            "if grep -rq \"$_wtgt\" Makefile .github Cargo.toml 2>/dev/null; then (timeout 120 rustup target add \"$_wtgt\" || true); fi; done; fi"
+        )
+        if eco.get("has_nextest"):
+            lines.append(
+                "if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ] && ! command -v cargo-nextest >/dev/null 2>&1; then "
+                "mkdir -p /root/.cargo/bin; "
+                "(timeout 90 curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C /root/.cargo/bin && chmod +x /root/.cargo/bin/cargo-nextest) || true; fi"
+            )
         lines.append(
             "if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ] && grep -rqE 'llvm-cov|grcov|tarpaulin' .github/workflows 2>/dev/null; then "
             "(timeout 120 rustup component add llvm-tools-preview || true); fi"
@@ -624,9 +664,15 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
         if eco.get("has_pnpm"):
             lines.append(
                 "if [ \"${CWCI_PNPM_ALREADY_WARMED:-0}\" != \"1\" ] || [ \"${CWCI_WARM_DELTA:-0}\" = \"1\" ]; then "
+                "mkdir -p /opt/eco-cache/pnpm /root/.config/pnpm; "
+                "printf 'manage-package-manager-versions=false\\nstore-dir=/opt/npm-cache/pnpm-store\\nminimum-release-age=0\\nverify-deps-before-run=false\\n' > /root/.config/pnpm/rc; "
+                "if ! command -v pnpm >/dev/null 2>&1; then "
+                "_pmv=$(sed -n 's/.*\"packageManager\"[[:space:]]*:[[:space:]]*\"pnpm@\\([0-9][0-9.]*\\).*/\\1/p' package.json 2>/dev/null | head -n1 || true); "
+                "_pmv=\"${_pmv:-10}\"; "
+                "(timeout 60 npm install -g --prefix /opt/eco-cache/pnpm-global --force \"pnpm@$_pmv\" && ln -sfn /opt/eco-cache/pnpm-global/bin/pnpm /opt/eco-cache/pnpm/pnpm && ln -sfn /opt/eco-cache/pnpm/pnpm /usr/local/bin/pnpm) || corepack enable || timeout 60 npm install -g pnpm || true; fi; "
+                "export PATH=\"/opt/eco-cache/pnpm:$PATH\"; "
                 "for _pl in $(find . -maxdepth 3 -name pnpm-lock.yaml -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' 2>/dev/null | sort | head -n 6); do "
                 "_pdir=$(dirname \"$_pl\"); "
-                "(command -v pnpm >/dev/null 2>&1 || corepack enable || timeout 60 npm install -g pnpm || true); "
                 "(cd \"$_pdir\" && { timeout 180 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.manage-package-manager-versions=false; _pfc=$?; "
                 "[ \"$_pfc\" -eq 0 ] || [ \"$_pfc\" -eq 124 ] || timeout 150 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store || true; } && "
                 "{ timeout 180 pnpm install --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.manage-package-manager-versions=false; _pic=$?; "
@@ -654,15 +700,17 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
     if eco.get("has_cargo_deny"):
         lines.append(
             "if ! command -v cargo-deny >/dev/null 2>&1; then "
+            "mkdir -p /root/.cargo/bin; "
             "(curl -fsSL https://github.com/EmbarkStudios/cargo-deny/releases/download/0.16.2/cargo-deny-0.16.2-x86_64-unknown-linux-musl.tar.gz "
-            "| tar -xz -C /tmp && cp -f /tmp/cargo-deny-*/cargo-deny /usr/local/bin/cargo-deny && chmod +x /usr/local/bin/cargo-deny && rm -rf /tmp/cargo-deny-*) || "
+            "| tar -xz -C /tmp && cp -f /tmp/cargo-deny-*/cargo-deny /root/.cargo/bin/cargo-deny && chmod +x /root/.cargo/bin/cargo-deny && ln -sf /root/.cargo/bin/cargo-deny /usr/local/bin/cargo-deny && rm -rf /tmp/cargo-deny-*) || "
             "(timeout 180 cargo install --locked cargo-deny || true); fi"
         )
     if eco.get("has_taplo"):
         lines.append(
             "if ! command -v taplo >/dev/null 2>&1; then "
+            "mkdir -p /root/.cargo/bin; "
             "(curl -fsSL https://github.com/tamasfe/taplo/releases/download/0.9.3/taplo-full-linux-x86_64.gz "
-            "| gunzip > /usr/local/bin/taplo && chmod 755 /usr/local/bin/taplo) || "
+            "| gunzip > /root/.cargo/bin/taplo && chmod 755 /root/.cargo/bin/taplo && ln -sf /root/.cargo/bin/taplo /usr/local/bin/taplo) || "
             "(timeout 180 cargo install --locked taplo-cli || true); fi"
         )
     if eco.get("has_bun"):
@@ -941,33 +989,48 @@ def generate_gha_dockerfile(
 
     warm_stage = [
         "FROM toolchains AS warm",
-        "ENV CARGO_NET_OFFLINE=false NPM_CONFIG_OFFLINE=false UV_OFFLINE=0 PIP_NO_INDEX=0",
-        "ADD fault.tar /tmp/warm-wrong/",
+        "ARG CWCI_GHA_PRECOMPILE_DEPS=0",
+        "ENV CWCI_GHA_PRECOMPILE_DEPS=${CWCI_GHA_PRECOMPILE_DEPS}",
+        "ENV CARGO_NET_OFFLINE=false NPM_CONFIG_OFFLINE=false YARN_ENABLE_NETWORK=true UV_OFFLINE=0 PIP_NO_INDEX=0 GOTOOLCHAIN=auto",
         "ADD repair.tar /tmp/warm-right/",
+        "ADD fault.tar /tmp/warm-wrong/",
         "COPY warm-gha.sh /tmp/warm-gha.sh",
-        "RUN cd /tmp/warm-wrong && bash /tmp/warm-gha.sh",
-        "RUN cd /tmp/warm-right && bash /tmp/warm-gha.sh",
+        # ci-bench-test v2 lean warm: warm repair.tar once; only warm fault.tar delta when lockfiles actually differ.
+        "RUN set -u; "
+        "(cd /tmp/warm-right && timeout 720 bash /tmp/warm-gha.sh) || true; "
+        "_lc=0; "
+        "for _lf in $(cd /tmp/warm-wrong && find . -maxdepth 4 \\( -name Cargo.lock -o -name go.sum -o -name go.mod -o -name package-lock.json -o -name pnpm-lock.yaml -o -name yarn.lock -o -name uv.lock -o -name pyproject.toml -o -name 'requirements*.txt' -o -name composer.lock -o -name pom.xml \\) -not -path '*/node_modules/*' 2>/dev/null); do "
+        "if ! cmp -s \"/tmp/warm-wrong/$_lf\" \"/tmp/warm-right/$_lf\" 2>/dev/null; then _lc=1; break; fi; done; "
+        "if [ \"$_lc\" = \"1\" ]; then (cd /tmp/warm-wrong && CWCI_WARM_DELTA=1 timeout 240 bash /tmp/warm-gha.sh) || true; fi",
     ]
 
     (context / "cgroup-nproc").write_text(CGROUP_NPROC_SCRIPT, encoding="utf-8")
     (context / "harbor-sudo").write_text(HARBOR_SUDO_SCRIPT, encoding="utf-8")
 
+    # Lean final stage: copy ONLY cache directories for ecosystems active in this repo (zero pass_sha leakage).
     final_stage = [
         "FROM toolchains",
-        "COPY --from=warm /go/pkg/mod/ /go/pkg/mod/",
-        "COPY --from=warm /opt/go-build-cache/ /opt/go-build-cache/",
-        "COPY --from=warm /opt/npm-cache/ /opt/npm-cache/",
         "COPY --from=warm /opt/eco-cache/ /opt/eco-cache/",
-        "COPY --from=warm /opt/wheels/ /opt/wheels/",
-        "COPY --from=warm /root/.cargo/ /root/.cargo/",
-        "COPY --from=warm /root/.m2/ /root/.m2/",
-        "COPY --from=warm /root/.gradle/ /root/.gradle/",
-        "COPY --from=warm /opt/composer-cache/ /opt/composer-cache/",
     ]
+    if "go" in tools:
+        final_stage.append("COPY --from=warm /go/pkg/mod/ /go/pkg/mod/")
+        final_stage.append("COPY --from=warm /opt/go-build-cache/ /opt/go-build-cache/")
+    if "node" in tools or eco.get("has_pnpm") or eco.get("has_yarn") or eco.get("has_bun"):
+        final_stage.append("COPY --from=warm /opt/npm-cache/ /opt/npm-cache/")
+        final_stage.append("RUN [ ! -x /opt/eco-cache/pnpm/pnpm ] || ln -sfn /opt/eco-cache/pnpm/pnpm /usr/local/bin/pnpm")
     if "python" in tools:
+        final_stage.append("COPY --from=warm /opt/wheels/ /opt/wheels/")
+        final_stage.append("COPY --from=warm /opt/pip-cache/ /opt/pip-cache/")
         final_stage.append("COPY --from=warm /opt/venv/ /opt/venv/")
     if "rust" in tools:
+        final_stage.append("COPY --from=warm /root/.cargo/ /root/.cargo/")
+        final_stage.append("COPY --from=warm /usr/local/rustup/ /usr/local/rustup/")
         final_stage.append("COPY --from=warm /opt/cargo-target/ /opt/cargo-target/")
+    if "java" in tools:
+        final_stage.append("COPY --from=warm /root/.m2/ /root/.m2/")
+        final_stage.append("COPY --from=warm /root/.gradle/ /root/.gradle/")
+    if "php" in tools:
+        final_stage.append("COPY --from=warm /opt/composer-cache/ /opt/composer-cache/")
 
     final_stage.extend([
         "COPY cgroup-nproc /usr/local/bin/nproc",
@@ -4454,11 +4517,40 @@ def build_gha_image(
                     if not sibling_tag:
                         subprocess.run(["docker", "image", "rm", "-f", base_tag], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             else:
-                subprocess.run(
-                    ["docker", "build", "--pull=false", "--progress=plain", "--iidfile", str(package / "gha-image-id"),
-                     "-t", tag, str(context)],
-                    stdout=log, stderr=subprocess.STDOUT, check=True, timeout=_rem_build_sec(60), env=build_env,
-                )
+                proxy_url = _resolve_container_reachable_proxy()
+                base_no_proxy = os.environ.get("no_proxy") or "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+                cn_bypass = "goproxy.cn,mirrors.aliyun.com,mirrors.cloud.tencent.com,mirrors.ustc.edu.cn,pypi.tuna.tsinghua.edu.cn,registry.npmmirror.com,npmmirror.com,rsproxy.cn,maven.aliyun.com"
+                build_no_proxy = _warm_no_proxy(base_no_proxy + "," + cn_bypass)
+                df_build_args = [
+                    "--build-arg", f"CWCI_GHA_PRECOMPILE_DEPS={_resolve_precompile_deps_flag()}",
+                    "--build-arg", f"no_proxy={build_no_proxy}",
+                    "--build-arg", f"NO_PROXY={build_no_proxy}",
+                ]
+                if proxy_url:
+                    df_build_args.extend([
+                        "--build-arg", f"http_proxy={proxy_url}",
+                        "--build-arg", f"https_proxy={proxy_url}",
+                        "--build-arg", f"HTTP_PROXY={proxy_url}",
+                        "--build-arg", f"HTTPS_PROXY={proxy_url}",
+                    ])
+                df_cmd = [
+                    "docker", "build", "--pull=false", "--progress=plain",
+                    "--iidfile", str(package / "gha-image-id"),
+                    *df_build_args,
+                    "-t", tag, str(context),
+                ]
+                try:
+                    subprocess.run(
+                        df_cmd,
+                        stdout=log, stderr=subprocess.STDOUT, check=True, timeout=_rem_build_sec(60), env=build_env,
+                    )
+                except subprocess.CalledProcessError:
+                    log.write("[cwci-gha] Lean Dockerfile DOCKER_BUILDKIT=1 failed; retrying with DOCKER_BUILDKIT=0...\n")
+                    subprocess.run(
+                        [c for c in df_cmd if c != "--progress=plain"],
+                        stdout=log, stderr=subprocess.STDOUT, check=True, timeout=_rem_build_sec(60),
+                        env={**os.environ, "DOCKER_BUILDKIT": "0"},
+                    )
                 image_id = (package / "gha-image-id").read_text().strip()
             done_doc = dict(common, state="image_ready", tag=tag, image=image_id, warm_mode=warm_mode, finished=time.time())
             save(receipt, done_doc)
