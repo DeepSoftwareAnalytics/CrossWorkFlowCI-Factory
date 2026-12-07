@@ -747,7 +747,17 @@ def finalize(task,jobs,cfg,campaign):
                 task=str(task),controls=str(jobs),image=cfg["image"],coverage=cfg["coverage"],
                 reference_patch_sha256=cfg["developer_patch_sha256"])
     save(jobs/"admission.json",record)
-    if status!="accepted": return
+    if status!="accepted":
+        try:
+            from cwci import gha_packager as _gp
+            if status in _gp.GHA_REPAIRABLE_STATUSES:
+                row = {"repository": cfg["repository"], "wrong": cfg["fault"], "right": cfg["repair"]}
+                build_dir = directory(row, "builds")
+                if build_dir.is_dir():
+                    _gp.plan_gha_incremental_repair(row, build_dir, ask_fn=None)
+        except Exception:
+            pass
+        return
     path=campaign/"accepted"/cfg["repository"].replace("/","__")/(cfg["repair"]+".json")
     path.parent.mkdir(parents=True,exist_ok=True)
     # Link a complete file atomically; two fault pairs can share one repair SHA.

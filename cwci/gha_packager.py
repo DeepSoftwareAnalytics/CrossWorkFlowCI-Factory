@@ -3700,6 +3700,148 @@ def _detect_failed_optional_sibling_jobs(
     return prunable
 
 
+DETERMINISTIC_PKGCONFIG_APT_MAP: dict[str, str] = {
+    "alsa": "libasound2-dev",
+    "libffi": "libffi-dev",
+    "openssl": "libssl-dev",
+    "sqlite3": "libsqlite3-dev",
+    "libudev": "libudev-dev",
+    "dbus-1": "libdbus-1-dev",
+    "fontconfig": "libfontconfig1-dev",
+    "freetype2": "libfreetype6-dev",
+    "x11": "libx11-dev",
+    "xcb": "libxcb1-dev",
+    "wayland-client": "libwayland-dev",
+    "xkbcommon": "libxkbcommon-dev",
+    "gtk+-3.0": "libgtk-3-dev",
+    "webkit2gtk-4.1": "libwebkit2gtk-4.1-dev",
+    "cairo": "libcairo2-dev",
+    "pango": "libpango1.0-dev",
+    "gdk-pixbuf-2.0": "libgdk-pixbuf-2.0-dev",
+    "glib-2.0": "libglib2.0-dev",
+    "libpq": "libpq-dev",
+    "zlib": "zlib1g-dev",
+    "bzip2": "libbz2-dev",
+    "liblzma": "liblzma-dev",
+    "libzstd": "libzstd-dev",
+    "libxml-2.0": "libxml2-dev",
+    "libcurl": "libcurl4-openssl-dev",
+    "libclang": "libclang-dev",
+    "gstreamer-1.0": "libgstreamer1.0-dev",
+    "libssl": "libssl-dev",
+    "libcrypto": "libssl-dev",
+    "hwloc": "libhwloc-dev",
+}
+DETERMINISTIC_LINKER_APT_MAP: dict[str, str] = {
+    "ffi": "libffi-dev",
+    "asound": "libasound2-dev",
+    "sqlite3": "libsqlite3-dev",
+    "ssl": "libssl-dev",
+    "crypto": "libssl-dev",
+    "z": "zlib1g-dev",
+    "bz2": "libbz2-dev",
+    "lzma": "liblzma-dev",
+    "zstd": "libzstd-dev",
+    "pq": "libpq-dev",
+    "mysqlclient": "libmysqlclient-dev",
+    "xml2": "libxml2-dev",
+    "curl": "libcurl4-openssl-dev",
+    "udev": "libudev-dev",
+    "dbus-1": "libdbus-1-dev",
+    "X11": "libx11-dev",
+    "xcb": "libxcb1-dev",
+    "xkbcommon": "libxkbcommon-dev",
+    "gmp": "libgmp-dev",
+    "mpfr": "libmpfr-dev",
+    "pcap": "libpcap-dev",
+    "protobuf": "libprotobuf-dev",
+    "snappy": "libsnappy-dev",
+    "rocksdb": "librocksdb-dev",
+    "uring": "liburing-dev",
+    "hwloc": "libhwloc-dev",
+}
+DETERMINISTIC_HEADER_APT_MAP: dict[str, str] = {
+    "ffi.h": "libffi-dev",
+    "alsa/asoundlib.h": "libasound2-dev",
+    "sqlite3.h": "libsqlite3-dev",
+    "zlib.h": "zlib1g-dev",
+    "bzlib.h": "libbz2-dev",
+    "lzma.h": "liblzma-dev",
+    "zstd.h": "libzstd-dev",
+    "libpq-fe.h": "libpq-dev",
+    "libudev.h": "libudev-dev",
+    "dbus/dbus.h": "libdbus-1-dev",
+    "pcap.h": "libpcap-dev",
+    "gmp.h": "libgmp-dev",
+    "hwloc.h": "libhwloc-dev",
+}
+DETERMINISTIC_CMD_APT_MAP: dict[str, str] = {
+    "cmake": "cmake",
+    "ninja": "ninja-build",
+    "pkg-config": "pkg-config",
+    "clang": "clang",
+    "lld": "lld",
+    "mold": "mold",
+    "protoc": "protobuf-compiler",
+    "xvfb-run": "xvfb",
+    "shellcheck": "shellcheck",
+    "bwrap": "bubblewrap",
+    "expect": "expect",
+    "jq": "jq",
+    "sqlite3": "sqlite3",
+    "psql": "postgresql-client",
+    "redis-server": "redis-server",
+    "redis-cli": "redis-tools",
+    "mysql": "default-mysql-client",
+    "z3": "z3",
+}
+
+
+def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str], str]:
+    """Zero-LLM rule-based extraction of missing Ubuntu 24.04 `-dev` libs / CLI tools from verifier logs."""
+    if not ci_log:
+        return [], [], ""
+    apts: list[str] = []
+    cmds: list[str] = []
+    reasons: list[str] = []
+
+    def _add_apt(pkg: str, why: str) -> None:
+        if pkg not in apts:
+            apts.append(pkg)
+            reasons.append(why)
+
+    for m in re.finditer(r"Package\s+['`\"]?([A-Za-z0-9_.+-]+)['`\"]?\s+was not found in the pkg-config search path", ci_log):
+        pkg = DETERMINISTIC_PKGCONFIG_APT_MAP.get(m.group(1).lower())
+        if pkg:
+            _add_apt(pkg, f"pkg-config:{m.group(1)}->{pkg}")
+    for m in re.finditer(r"(?:unable to find library|cannot find)\s+-l([A-Za-z0-9_+-]+)", ci_log):
+        lib = m.group(1)
+        pkg = DETERMINISTIC_LINKER_APT_MAP.get(lib) or DETERMINISTIC_LINKER_APT_MAP.get(lib.lower())
+        if pkg:
+            _add_apt(pkg, f"-l{lib}->{pkg}")
+    for m in re.finditer(r"fatal error:\s*([A-Za-z0-9_./+-]+\.h):\s*No such file or directory", ci_log):
+        hdr = m.group(1)
+        pkg = DETERMINISTIC_HEADER_APT_MAP.get(hdr) or ("libssl-dev" if hdr.startswith("openssl/") else ("libx11-dev" if hdr.startswith("X11/") else None))
+        if pkg:
+            _add_apt(pkg, f"{hdr}->{pkg}")
+    for m in re.finditer(r"(?:^|\s|:\s*)([A-Za-z0-9_.-]+):\s+command not found\b", ci_log, re.M):
+        cmd_name = m.group(1).strip()
+        if cmd_name == "bun":
+            bun_cmd = "npm install -g --prefix /opt/eco-cache/bun-global --registry=https://registry.npmjs.org bun && ln -sfn /opt/eco-cache/bun-global/bin/bun /usr/local/bin/bun"
+            if bun_cmd not in cmds:
+                cmds.append(bun_cmd)
+                reasons.append("cmd:bun")
+        elif cmd_name == "pnpm":
+            pnpm_cmd = "npm install -g --force --registry=https://registry.npmjs.org pnpm"
+            if pnpm_cmd not in cmds:
+                cmds.append(pnpm_cmd)
+                reasons.append("cmd:pnpm")
+        elif cmd_name in DETERMINISTIC_CMD_APT_MAP:
+            pkg = DETERMINISTIC_CMD_APT_MAP[cmd_name]
+            _add_apt(pkg, f"cmd:{cmd_name}->{pkg}")
+    return apts[:10], cmds[:4], ", ".join(reasons[:6])
+
+
 def plan_gha_incremental_repair(
     row: dict[str, Any],
     build: Path,
@@ -3943,6 +4085,36 @@ def plan_gha_incremental_repair(
         }
         save(repair_file, stop_doc)
         return stop_doc
+
+    # Rule 6.4: Zero-LLM deterministic auto-repair for missing system `-dev` libs / CLI tools.
+    # Writes `gha-model-repair.json` -> triggers a 15-30s `incremental_overlay` thin-layer rebuild (0 LLM cost!).
+    det_apts, det_cmds, det_reason = _deterministic_missing_dep_repair(ci_full)
+    prev_apts = list(prev_repair.get("extra_apt_packages") or [])
+    prev_cmds = list(prev_repair.get("extra_build_cmds") or [])
+    delta_det_apts = [p for p in det_apts if p not in set(prev_apts)]
+    delta_det_cmds = [c for c in det_cmds if c not in set(prev_cmds)]
+    if (delta_det_apts or delta_det_cmds) and cur_round < MAX_GHA_REPAIR_ROUNDS:
+        out_doc = {
+            "round": cur_round + 1,
+            "built_from_fingerprint": cur_fp,
+            "prev_tag": cur_tag,
+            "offline_feasible": True,
+            "reason": f"zero_llm_deterministic_repair: {det_reason}",
+            "seen_error_signatures": seen_sigs + [cur_sig],
+            "delta_apt_packages": delta_det_apts,
+            "delta_build_cmds": delta_det_cmds,
+            "extra_apt_packages": sorted(set(prev_apts) | set(delta_det_apts)),
+            "extra_build_cmds": list(dict.fromkeys(prev_cmds + delta_det_cmds)),
+            "extra_env": dict(prev_repair.get("extra_env") or {}),
+            "prune_aux_workflows": list(prev_repair.get("prune_aux_workflows") or []),
+            "prune_sibling_jobs": prev_prune_siblings,
+            "updated": now,
+        }
+        save(repair_file, out_doc)
+        return out_doc
+
+    if ask_fn is None:
+        return None
 
     attempt_file = folder / f"gha-repair-attempt-{cur_fp[:16]}.json"
     last_attempt = read(attempt_file) if attempt_file.is_file() else {}

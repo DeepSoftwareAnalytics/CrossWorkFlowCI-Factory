@@ -3200,6 +3200,25 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             df = (ctx / "Dockerfile").read_text(encoding="utf-8")
             self.assertIn("/opt/eco-cache/bun/bun /usr/local/bin/bun", df)
 
+    def test_v766_zero_llm_deterministic_missing_dep_repair(self) -> None:
+        from cwci import gha_packager
+
+        log = (
+            "Package alsa was not found in the pkg-config search path.\n"
+            "rust-lld: error: unable to find library -lffi\n"
+            "fatal error: sqlite3.h: No such file or directory\n"
+            "/__w/_temp/x.sh: line 1: bun: command not found\n"
+            "bash: xvfb-run: command not found\n"
+        )
+        apts, cmds, reason = gha_packager._deterministic_missing_dep_repair(log)
+        self.assertIn("libasound2-dev", apts)
+        self.assertIn("libffi-dev", apts)
+        self.assertIn("libsqlite3-dev", apts)
+        self.assertIn("xvfb", apts)
+        self.assertTrue(any("bun" in c for c in cmds))
+        self.assertIn("pkg-config:alsa->libasound2-dev", reason)
+        self.assertIn("-lffi->libffi-dev", reason)
+
 
 if __name__ == "__main__":
     unittest.main()
