@@ -8,8 +8,6 @@ if [[ ! -f "$HARDCI_STATE_DIR/harbor-intake/policy.json" ]]; then
   cp "$REPO_ROOT/configs/policy.json" "$HARDCI_STATE_DIR/harbor-intake/policy.json"
 fi
 export HARDCI_HARBOR_BIN="${HARDCI_HARBOR_BIN:-$(command -v harbor || true)}"
-export HARDCI_MODEL_CLI="${HARDCI_MODEL_CLI:-$(command -v agy || true)}"
-export HARDCI_REVIEW_MODEL="${HARDCI_REVIEW_MODEL:-gemini-4-neon-high}"
 export DOCKER_BUILDKIT="${DOCKER_BUILDKIT:-1}"
 export HARDCI_ENGINE="${HARDCI_ENGINE:-gha}"
 export HARDCI_GHA_WARM_MODE="${HARDCI_GHA_WARM_MODE:-record_once}"

@@ -41,7 +41,7 @@ Append a new object to `configs/categories.json` under `"categories"` with `id`,
 python3 -W error::SyntaxWarning -m unittest discover -s tests -q
 
 # Launch full real-CI collection, Neon causal audit, BuildKit image build & parallel eval
-HARDCI_REVIEW_MODEL=gemini-4-neon-high bash scripts/start_harbor_pipeline.sh
+bash scripts/start_harbor_pipeline.sh
 
 # Launch adaptive zombie-container, git-fetch & BuildKit garbage collector
 bash scripts/start_resource_gc.sh
@@ -64,7 +64,7 @@ ALLOWLIST_DOMAINS="open.bigmodel.cn" bash scripts/eval_agent_allowlist.sh harbor
 
 ## 4. Mandatory Quality & Anti-Cheat Invariants
 
-- **Review Model**: Use `gemini-4-neon-high` (`HARDCI_REVIEW_MODEL=gemini-4-neon-high`), requiring low signal locality + `>= 3` distinct-node verbatim-cited causal chain + explicit regression constraint.
+- **Review Model**: Use Codex, requiring low signal locality + `>= 3` distinct-node verbatim-cited causal chain + explicit regression constraint.
 - **Six Automatic Anti-Patterns**: Always reject (1) unrelated flaky tests, (2) upstream external download failures (`failed to download`, `SHA256SUMS.sig`), (3) test-skip fake fixes (incl. `if legacy_indexer { return; }` early returns), (4) PR-text/docs compliance checks, (5) runtime live-upgrade drift (`go get -u`, `cargo update`, `pip install --upgrade`), and (6) nested DinD / heavy browser GUI / Android SDK (unless sidecar bypass env like `CLICKHOUSE_USE_DOCKER=false` is set).
 - **Harbor Image & Verifier Hygiene**:
   - Every image pre-installs `procps`, `curl`, `git`, `ca-certificates`, and pinned `node`/`npm` (even for non-Node repos), initializes a clean `orphan baseline` git repo in `/app`, marks `/ci_context` read-only (`chmod -R a-w`), and pre-warms Go (`GOCACHE=/opt/go-build-cache`) & Rust (`CARGO_TARGET_DIR=/opt/cargo-target`) build caches.

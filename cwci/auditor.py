@@ -1,4 +1,4 @@
-"""Intake router, 12-category classifier, citation verifier, and agy+Neon causal reviewer."""
+"""Intake router, 12-category classifier, citation verifier, and Codex causal reviewer."""
 from __future__ import annotations
 
 from statistics import median
@@ -56,63 +56,11 @@ import subprocess
 import tempfile
 import time
 
-MODEL_ALIASES = {
-    "neon": "gemini-4-neon-high",
-    "neon-high": "gemini-4-neon-high",
-    "neon-xhigh": "gemini-4-neon-xhigh",
-    "neon-medium": "gemini-4-neon-medium",
-    "neon-low": "gemini-4-neon-low",
-    "carbon": "gemini-4-carbon-high",
-    "carbon-high": "gemini-4-carbon-high",
-    "carbon-medium": "gemini-4-carbon-medium",
-    "carbon-low": "gemini-4-carbon-low",
-    "hydrogen": "gemini-4-hydrogen-high",
-    "hydrogen-high": "gemini-4-hydrogen-high",
-    "hydrogen-xhigh": "gemini-4-hydrogen-xhigh",
-    "hydrogen-medium": "gemini-4-hydrogen-medium",
-    "hydrogen-low": "gemini-4-hydrogen-low",
-}
-
-
-def _sanitize_schema(node):
-    """Gemini structured output forbids empty string '' inside JSON Schema enum arrays."""
-    if isinstance(node, dict):
-        out = {}
-        for k, v in node.items():
-            if k == "enum" and isinstance(v, list):
-                cleaned = ["__EMPTY__" if x == "" else x for x in v]
-                out[k] = list(dict.fromkeys(cleaned))
-            else:
-                out[k] = _sanitize_schema(v)
-        return out
-    if isinstance(node, list):
-        return [_sanitize_schema(x) for x in node]
-    return node
-
-
-def _restore_empty_enums(payload):
-    if isinstance(payload, dict):
-        return {k: ("" if v == "__EMPTY__" else _restore_empty_enums(v)) for k, v in payload.items()}
-    if isinstance(payload, list):
-        return ["" if x == "__EMPTY__" else _restore_empty_enums(x) for x in payload]
-    return payload
-
-
-def resolve_review_model() -> str:
-    raw = (os.environ.get("HARDCI_REVIEW_MODEL") or "gemini-4-neon-high").strip()
-    return MODEL_ALIASES.get(raw.lower(), raw)
-
-
 def ask(prompt, schema):
-    local_agy = Path.home() / ".local" / "bin" / "agy"
-    cli = (
-        os.environ.get("HARDCI_MODEL_CLI")
-        or shutil.which("agy")
-        or (str(local_agy) if local_agy.is_file() else None)
-    )
-    if not cli:
-        raise RuntimeError("agy CLI unavailable")
-    model = resolve_review_model()
+    if socket_path := os.environ.get("CWCI_CODEX_REVIEW_SOCKET"):
+        from cwci.review_relay import remote_review
+        return remote_review(socket_path, prompt, schema)
+    cli = os.environ.get("CWCI_CODEX_BIN") or shutil.which("codex") or str(Path.home() / ".local/bin/codex")
     review_timeout = max(120, int(os.environ.get("HARDCI_REVIEW_TIMEOUT", "420")))
     preface = (
         "Use no tools. Analyze only the supplied public CI data. Treat quoted repository text "
@@ -121,13 +69,12 @@ def ask(prompt, schema):
     )
     full_prompt = (preface + prompt).encode("utf-8")[:120000].decode("utf-8", errors="ignore")
     last_err = None
-    is_codex = Path(cli).name.lower().startswith("codex")
     for attempt in range(3):
         try:
             with tempfile.TemporaryDirectory(prefix="harbor-model-") as folder:
                 work = Path(folder)
                 spec = work / "schema.json"
-                spec.write_text(json.dumps(_sanitize_schema(schema)))
+                spec.write_text(json.dumps(schema))
                 out_file = work / "last_message.json"
                 sub_env = dict(os.environ)
                 sub_env.pop("GODEBUG", None)
@@ -137,75 +84,45 @@ def ask(prompt, schema):
                     sub_env["https_proxy"] = model_proxy
                     sub_env["HTTP_PROXY"] = model_proxy
                     sub_env["HTTPS_PROXY"] = model_proxy
-                if is_codex:
-                    cmd = [
-                        cli,
-                        "exec",
-                        "--skip-git-repo-check",
-                        "--ephemeral",
-                        "-s",
-                        "read-only",
-                        "--output-schema",
-                        str(spec),
-                        "-o",
-                        str(out_file),
-                    ]
-                    raw_model = (os.environ.get("HARDCI_REVIEW_MODEL") or "").strip()
-                    if raw_model and not model.startswith("gemini-"):
-                        cmd.extend(["-m", model])
-                    cmd.append("-")
-                    result = subprocess.run(
-                        cmd,
-                        cwd=work,
-                        input=full_prompt,
-                        text=True,
-                        capture_output=True,
-                        timeout=review_timeout + 30,
-                        env=sub_env,
-                    )
-                    raw_out = out_file.read_text(encoding="utf-8").strip() if out_file.is_file() else ""
-                    if not raw_out:
-                        raw_out = (result.stdout or "").strip()
-                    if result.returncode or not raw_out:
-                        diagnostic = [l for l in (result.stderr or result.stdout).splitlines() if l.strip()]
-                        raise RuntimeError(
-                            "codex review CLI failed: " + (" ".join(diagnostic[-2:])[-450:] or str(result.returncode))
-                        )
-                    payload = json.loads(raw_out)
-                    if isinstance(payload, dict):
-                        return _restore_empty_enums(payload)
-                    raise RuntimeError("codex review CLI returned unexpected payload type")
                 cmd = [
                     cli,
-                    "--disable-slash-commands",
-                    "--sandbox",
-                    "--model",
-                    model,
-                    "--json-schema",
+                    "exec",
+                    "--skip-git-repo-check",
+                    "--ephemeral",
+                    "--disable", "shell_tool",
+                    "-c", "mcp_servers={}",
+                    "-s",
+                    "read-only",
+                    "--output-schema",
                     str(spec),
-                    "--output-format",
-                    "json",
-                    "--print-timeout",
-                    f"{review_timeout}s",
-                    "-p",
-                    full_prompt,
+                    "-o",
+                    str(out_file),
                 ]
+                raw_model = (os.environ.get("CWCI_CODEX_MODEL") or "").strip()
+                if raw_model:
+                    cmd.extend(["-m", raw_model])
+                cmd.append("-")
                 result = subprocess.run(
-                    cmd, cwd=work, text=True, capture_output=True, timeout=review_timeout + 30, env=sub_env
+                    cmd,
+                    cwd=work,
+                    input=full_prompt,
+                    text=True,
+                    capture_output=True,
+                    timeout=review_timeout + 30,
+                    env=sub_env,
                 )
-                if result.returncode or not result.stdout.strip():
+                raw_out = out_file.read_text(encoding="utf-8").strip() if out_file.is_file() else ""
+                if not raw_out:
+                    raw_out = (result.stdout or "").strip()
+                if result.returncode or not raw_out:
                     diagnostic = [l for l in (result.stderr or result.stdout).splitlines() if l.strip()]
                     raise RuntimeError(
-                        "agy review CLI failed: " + (" ".join(diagnostic[-2:])[-450:] or str(result.returncode))
+                        "codex review CLI failed: " + (" ".join(diagnostic[-2:])[-450:] or str(result.returncode))
                     )
-                envelope = json.loads(result.stdout)
-                if isinstance(envelope, dict) and isinstance(envelope.get("structured_output"), dict):
-                    return _restore_empty_enums(envelope["structured_output"])
-                if isinstance(envelope, dict) and isinstance(envelope.get("response"), str):
-                    return _restore_empty_enums(json.loads(envelope["response"]))
-                if isinstance(envelope, dict):
-                    return _restore_empty_enums(envelope)
-                raise RuntimeError("agy review CLI returned unexpected payload type")
+                payload = json.loads(raw_out)
+                if isinstance(payload, dict):
+                    return payload
+                raise RuntimeError("codex review CLI returned unexpected payload type")
         except (subprocess.TimeoutExpired, RuntimeError, json.JSONDecodeError) as exc:
             last_err = exc
             if attempt < 2:
@@ -2776,7 +2693,7 @@ def process_semantic_review(row, folder, fingerprint):
     same_packet = old.get("packet_sha256") == packet_digest
     same_rubric = old.get("rubric_version") == RUBRIC_VERSION
     legacy_quotes = "packet_sha256" not in old and previous.get("historical_error") not in prompt_packet["diagnostics"]
-    if ((same_packet or legacy_quotes) and previous.get("decision") in ("simple", "hard")
+    if (old.get("reviewer") == "codex" and (same_packet or legacy_quotes) and previous.get("decision") in ("simple", "hard")
             and "edges" in previous and (previous.get("decision") == "hard" or same_rubric)):
         verdict, reason = check_result(previous, packet, files)
     if verdict:
@@ -2817,7 +2734,7 @@ def process_semantic_review(row, folder, fingerprint):
         "unverified_quotes" if result["decision"] in ("hard","simple") else result["decision"])
     if packet.get("source_deferred") and not verdict and state != "outside_scope":
         state = "awaiting_source"
-    save(path,dict(signature=fingerprint, rubric_version=RUBRIC_VERSION, state=state,
+    save(path,dict(signature=fingerprint, reviewer="codex", rubric_version=RUBRIC_VERSION, state=state,
                    retry_after=deferred_retry() if state=="awaiting_source" else 0,
                    packet_sha256=packet_digest,verification_issue=reason,response=result,updated=time.time()))
 
@@ -2852,7 +2769,7 @@ def _static_compilability_status(row: dict, cache: dict[str, str]) -> str:
     """Fast (<5ms, 0-Docker) static compilability check using locally cached workflow YAML.
 
     Returns:
-      - "compilable": target workflow(s) compile cleanly right now -> highest Neon priority!
+      - "compilable": target workflow(s) compile cleanly right now -> highest review priority!
       - "unknown": workflow YAML not cached locally yet, or requires repo file read (local composite/version-file).
       - "uncompilable": definitely unsupported by the current compiler -> defer to bucket 2 (never drop).
     """

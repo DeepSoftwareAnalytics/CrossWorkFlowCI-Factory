@@ -1493,7 +1493,7 @@ def inspect_pair(repo, w, bad, good, fetch=api, meta=None):
             continue
         # Do NOT hard-drop on `not has_causal_diff_overlap`: low-signal-locality multi-hop bugs
         # frequently fail in downstream modules whose filename doesn't literally appear in the diff.
-        # Full causal verification is performed with verbatim citations by Gemini 4 Neon (High).
+        # Full causal verification is performed with verbatim citations by Codex.
         sig = signature(log_text, changed)
         if not sig or silenced_type_error(log_text, sig, patch):
             continue

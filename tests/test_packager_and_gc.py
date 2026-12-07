@@ -601,33 +601,13 @@ class ResourceGcTests(unittest.TestCase):
             scan_mock.assert_not_called()
             self.assertEqual(json.loads((bp_store / "status.json").read_text())["active_repos"], [])
 
-    def test_agy_carbon_reviewer_and_expanded_hard_topologies(self):
+    def test_expanded_hard_topologies(self):
         import json
         from cwci import auditor as harbor_intake
         from cwci import runtimes as harbor_linux
         from cwci import auditor as harbor_model
         from cwci import runtimes as harbor_services
         from cwci.compiler import plan_workflow
-
-        # 1. agy + Neon default reviewer invocation & structured_output parsing
-        with mock.patch.dict("os.environ", {"HARDCI_MODEL_CLI": "/usr/local/bin/agy"}, clear=False):
-            os_env = dict(__import__("os").environ)
-            os_env.pop("HARDCI_REVIEW_MODEL", None)
-            with mock.patch.dict("os.environ", os_env, clear=True):
-                self.assertEqual(harbor_model.resolve_review_model(), "gemini-4-neon-high")
-        with mock.patch.dict("os.environ", {"HARDCI_MODEL_CLI": "/usr/local/bin/agy", "HARDCI_REVIEW_MODEL": "neon"}):
-            self.assertEqual(harbor_model.resolve_review_model(), "gemini-4-neon-high")
-            fake_out = json.dumps({"status": "SUCCESS", "structured_output": {"decision": "hard", "ok": True}})
-            with mock.patch.object(
-                harbor_model.subprocess,
-                "run",
-                return_value=mock.Mock(returncode=0, stdout=fake_out, stderr=""),
-            ) as run_mock:
-                ans = harbor_model.ask("check packet", {"type": "object"})
-            self.assertEqual(ans, {"decision": "hard", "ok": True})
-            called_cmd = run_mock.call_args[0][0]
-            self.assertEqual(called_cmd[0], "/usr/local/bin/agy")
-            self.assertIn("gemini-4-neon-high", called_cmd)
 
         # 2. Multi-DB sidecars (MariaDB + ClickHouse + Valkey + default health probe)
         svcs = harbor_services.service_plan(

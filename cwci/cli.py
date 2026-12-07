@@ -272,7 +272,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_df.add_argument("--follow", action="store_true")
     s_df.set_defaults(func=cmd_difficulty)
 
-    s_sem = sub.add_parser("semantic", help="Run agy + Neon citation-verified causal reviewer")
+    s_sem = sub.add_parser("semantic", help="Run Codex citation-verified causal reviewer")
     s_sem.add_argument("--follow", action="store_true")
     s_sem.add_argument("--workers", type=int, default=int(os.environ.get("HARDCI_SEMANTIC_WORKERS", "6")))
     s_sem.set_defaults(func=cmd_semantic)
