@@ -2662,15 +2662,15 @@ def process_semantic_review(row, folder, fingerprint):
     minimum = read(STORE/"policy.json")["minimum_developer_effective_lines"]
     packet, files = semantic_packet_evidence(row, minimum)
     if not packet:
-        save(path,dict(signature=fingerprint,state="incomplete_evidence",updated=time.time()))
+        save(path,dict(signature=fingerprint,reviewer="static_check",state="incomplete_evidence",updated=time.time()))
         return
     if packet.get("non_linux_target"):
-        save(path,dict(signature=fingerprint,state="outside_scope",reason="Target job requires non-Linux or GPU runner",updated=time.time()))
+        save(path,dict(signature=fingerprint,reviewer="static_check",state="outside_scope",reason="Target job requires non-Linux or GPU runner",updated=time.time()))
         return
     reader = files.pop("_reader", None) if files else None
     changed_paths = files.pop("_changed_paths", []) if files else []
     if minimum > 0 and packet["visible_effective_lines"] < minimum:
-        save(path,dict(signature=fingerprint,state="below_developer_minimum",minimum=minimum,updated=time.time()))
+        save(path,dict(signature=fingerprint,reviewer="static_check",state="below_developer_minimum",minimum=minimum,updated=time.time()))
         return
     packet_digest = hashlib.sha256(json.dumps(packet, sort_keys=True).encode()).hexdigest()
     packet_path = folder/"evidence-generations"/(packet_digest+".json")
@@ -2854,6 +2854,8 @@ def run_semantic_queue(follow,workers):
     active={}
     dispatched=0
     compilability_cache: dict[str, str] = {}
+    batch_path = os.environ.get("CWCI_CODEX_REVIEW_BATCH")
+    batch = {pair_key(row): row for row in read(Path(batch_path))} if batch_path else {}
     status=STORE/"semantic-worker-status.json"
     with ThreadPoolExecutor(max_workers=workers) as pool:
         while True:
@@ -2876,22 +2878,22 @@ def run_semantic_queue(follow,workers):
             flaky_blocked = blocked_repos(STORE.parent)
             demoted_repos = _demoted_uncompilable_repos()
             eligible = [[], [], []]
-            for row in q["pending_causal_review"]:
-                if row["repository"].casefold() in flaky_blocked:
-                    continue
-                key=pair_key(row)
+            candidates = dict(batch)
+            candidates.update((pair_key(row), row) for row in q["pending_causal_review"])
+            for key, row in candidates.items():
                 folder=directory(row,"review-packets")
-                static=folder/"difficulty.json"
-                if key in active or not static.exists():
+                report=folder/"semantic.json"
+                old=read(report) if report.exists() else {}
+                directed = key in batch and old.get("reviewer") not in ("codex", "static_check")
+                if key in active or (not directed and row["repository"].casefold() in flaky_blocked):
                     continue
-                source=read(static)
-                if source.get("state") not in ("static_chain_found", "multi_hop_not_established"):
+                static=folder/"difficulty.json"
+                source = read(static) if static.exists() else {}
+                if not directed and source.get("state") not in ("static_chain_found", "multi_hop_not_established"):
                     continue
                 sources = directory(row, "builds")/"source-status.json"
                 stamp = sources.stat().st_mtime_ns if sources.exists() else 0
-                fp=hashlib.sha256(f"{SEMANTIC_VERSION}:{source['signature']}:{stamp}".encode()).hexdigest()
-                report=folder/"semantic.json"
-                old=read(report) if report.exists() else {}
+                fp=hashlib.sha256(f"{SEMANTIC_VERSION}:{source.get('signature', '')}:{stamp}".encode()).hexdigest()
                 ntl = int(row.get("non_test_lines_count") or 0)
                 ntf = int(row.get("non_test_files_count") or 0)
                 st_cnt = int(row.get("fail_streak", 1) or 1)
@@ -2911,6 +2913,7 @@ def run_semantic_queue(follow,workers):
                 stier_err_ready = is_stier and old.get("state") == "review_error" and (time.time() - float(old.get("updated") or 0)) >= 45
                 if (
                     old.get("signature") == fp
+                    and (not directed or old.get("state") == "review_error")
                     and not rubric_stale
                     and not stier_err_ready
                     and (old.get("state") not in ("review_error", "awaiting_source") or old.get("retry_after", 0) > time.time())
@@ -2924,7 +2927,7 @@ def run_semantic_queue(follow,workers):
                 elif comp_status == "compilable":
                     bucket = 0
                 else:
-                    preferred = row.get("semantic_priority") or source["state"] == "static_chain_found"
+                    preferred = row.get("semantic_priority") or source.get("state") == "static_chain_found"
                     bucket = 0 if preferred else 1
                 eligible[bucket].append((row,key,folder,fp,old.get("attempt",0)+1))
             for b in eligible:
