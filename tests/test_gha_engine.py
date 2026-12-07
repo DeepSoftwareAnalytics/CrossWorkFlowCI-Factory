@@ -2958,6 +2958,34 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         self.assertIn("warm_checkout 300 /_rec/warm-delta.sh", rec)
         self.assertNotIn("timeout 240 uv sync", rec)
 
+    def test_v759_serialized_docker_commit_and_precompile_flag(self) -> None:
+        import os
+        import tempfile
+        from types import SimpleNamespace
+        from unittest import mock
+        from cwci import gha_packager
+
+        with mock.patch.dict(os.environ, {"CWCI_GHA_PRECOMPILE_DEPS": "0"}, clear=False):
+            self.assertEqual(gha_packager._resolve_precompile_deps_flag(), "0")
+        with mock.patch.dict(os.environ, {"CWCI_GHA_PRECOMPILE_DEPS": "1"}, clear=False):
+            self.assertEqual(gha_packager._resolve_precompile_deps_flag(), "1")
+        with mock.patch.dict(os.environ, {"DOCKER_HOST": "unix:///tmp/dind.sock"}, clear=False):
+            os.environ.pop("CWCI_GHA_PRECOMPILE_DEPS", None)
+            self.assertEqual(gha_packager._resolve_precompile_deps_flag(), "1")
+
+        with tempfile.TemporaryDirectory() as td:
+            lock_f = os.path.join(td, "commit.lock")
+            seen = []
+            def fake_run(cmd, capture_output=None, text=None, timeout=None):
+                seen.append((cmd, timeout))
+                return SimpleNamespace(returncode=0, stdout="sha256:abc\n", stderr="")
+            with mock.patch.dict(os.environ, {"CWCI_DOCKER_COMMIT_LOCK": lock_f, "CWCI_SERIALIZE_DOCKER_COMMIT": "1"}, clear=False), \
+                 mock.patch.object(gha_packager.subprocess, "run", side_effect=fake_run):
+                res = gha_packager._run_serialized_docker_commit(["docker", "commit", "c1", "img:1"], timeout=900)
+            self.assertEqual(res.returncode, 0)
+            self.assertEqual(seen, [(["docker", "commit", "c1", "img:1"], 900)])
+            self.assertTrue(os.path.exists(lock_f))
+
 
 if __name__ == "__main__":
     unittest.main()

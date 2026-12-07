@@ -2117,6 +2117,42 @@ def _ensure_local_actions_extracted(source_git: Path, sha: str, tree_dir: Path) 
             tf.extractall(tree_dir)
 
 
+def _resolve_precompile_deps_flag() -> str:
+    """Disable heavy pre-compile bloat on local shared HDD (/mnt/sdc) unless explicitly enabled."""
+    explicit = os.environ.get("CWCI_GHA_PRECOMPILE_DEPS")
+    if explicit is not None and explicit.strip() != "":
+        return "1" if explicit.strip().lower() not in ("0", "false", "no") else "0"
+    if not os.environ.get("DOCKER_HOST") and Path("/mnt/sdc").is_dir():
+        return "0"
+    return "1"
+
+
+def _run_serialized_docker_commit(
+    commit_cmd: list[str],
+    *,
+    timeout: int = 900,
+    log=None,
+) -> subprocess.CompletedProcess[str]:
+    """Serialize `docker commit` per host via flock to prevent HDD I/O thrashing timeouts."""
+    if os.environ.get("CWCI_SERIALIZE_DOCKER_COMMIT", "1").strip().lower() in ("0", "false", "no"):
+        return subprocess.run(commit_cmd, capture_output=True, text=True, timeout=timeout)
+    import fcntl
+
+    lock_path = Path(os.environ.get("CWCI_DOCKER_COMMIT_LOCK", "/tmp/cwci-docker-commit.lock"))
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    t_wait = time.monotonic()
+    with open(lock_path, "a+") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        waited = time.monotonic() - t_wait
+        if log is not None and waited >= 1.0:
+            log.write(f"[cwci-commit-lock] Acquired docker commit lock after waiting {waited:.1f}s\n")
+            log.flush()
+        try:
+            return subprocess.run(commit_cmd, capture_output=True, text=True, timeout=timeout)
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
 def record_once_freeze_image(
     row: dict[str, Any],
     dest: Path,
@@ -2288,6 +2324,7 @@ def record_once_freeze_image(
             "--label", f"cwci.gha.run={run_id}",
             "--cpus", os.environ.get("CWCI_GHA_JOB_CPUS", "8"),
             "--memory", os.environ.get("CWCI_GHA_JOB_MEMORY", "24g"),
+            "-e", f"CWCI_GHA_PRECOMPILE_DEPS={_resolve_precompile_deps_flag()}",
             "-e", "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1",
             "-e", "DOTNET_gcServer=0",
             "-e", "DOTNET_GCHeapCount=4",
@@ -3010,11 +3047,11 @@ echo "[cwci-record-once] Zero-leak assertions PASSED (orphan baseline commit=1, 
             if SAFE_ENV_KEY_RE.match(ek) and ek not in FORBIDDEN_ENV_KEYS and "\n" not in str(ev):
                 commit_cmd.extend(["--change", f"ENV {ek}={ev}"])
         commit_cmd.extend([cname, final_tag])
-        res = subprocess.run(commit_cmd, capture_output=True, text=True, timeout=900)
+        res = _run_serialized_docker_commit(commit_cmd, timeout=900, log=log)
         if res.returncode != 0:
             log.write(f"[cwci-record-once] docker commit attempt 1 failed (rc={res.returncode}): {(res.stderr or '')[:400]}\n")
             time.sleep(3)
-            res = subprocess.run(commit_cmd, capture_output=True, text=True, timeout=900)
+            res = _run_serialized_docker_commit(commit_cmd, timeout=900, log=log)
             if res.returncode != 0:
                 log.write(f"[cwci-record-once] docker commit attempt 2 failed (rc={res.returncode}): {(res.stderr or '')[:400]}\n")
                 raise subprocess.CalledProcessError(res.returncode, commit_cmd, output=res.stdout, stderr=res.stderr)
@@ -3266,7 +3303,9 @@ echo "[cwci-inc-repair] Thin overlay + zero-leak assertions PASSED."
             if SAFE_ENV_KEY_RE.match(ek) and ek not in FORBIDDEN_ENV_KEYS and "\n" not in str(ev):
                 commit_cmd.extend(["--change", f"ENV {ek}={ev}"])
         commit_cmd.extend([cname, final_tag])
-        res = subprocess.run(commit_cmd, capture_output=True, text=True, check=True, timeout=600)
+        res = _run_serialized_docker_commit(commit_cmd, timeout=900, log=log)
+        if res.returncode != 0:
+            raise subprocess.CalledProcessError(res.returncode, commit_cmd, output=res.stdout, stderr=res.stderr)
         image_id = res.stdout.strip()
         log.write(f"[cwci-inc-repair] Committed thin repaired runner_image {final_tag} from {prev_tag} ({image_id})\n")
         return image_id
