@@ -703,9 +703,9 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
         )
         lines.append(
             "if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ] && command -v uv >/dev/null 2>&1; then "
-            "_CWCI_MPVS=$(grep -hoE '3\\.(10|11|12|13|14)' .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null | sort -u | head -n 4); "
+            "_CWCI_MPVS=$(grep -hoE '3\\.(10|11|12|13|14)' .github/workflows/*.yml .github/workflows/*.yaml .python-version pyproject.toml 2>/dev/null | sort -u); "
             "for _mpv in $_CWCI_MPVS; do "
-            "(UV_PYTHON_DOWNLOADS=automatic timeout 90 uv python install \"$_mpv\" || true); done; "
+            "(UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python UV_PYTHON_DOWNLOADS=automatic timeout 180 uv python install \"$_mpv\" || true); done; "
             "ls -d /opt/eco-cache/uv-python/*/lib /root/.local/share/uv/python/*/lib 2>/dev/null > /etc/ld.so.conf.d/cwci-python.conf || true; "
             "for _lpy in /opt/eco-cache/uv-python/*/lib/libpython3.*.so* /root/.local/share/uv/python/*/lib/libpython3.*.so*; do "
             "[ -e \"$_lpy\" ] && ln -sf \"$_lpy\" /usr/local/lib/ 2>/dev/null || true; done; "
@@ -759,10 +759,13 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
                 "if [ \"${CWCI_PNPM_ALREADY_WARMED:-0}\" != \"1\" ] || [ \"${CWCI_WARM_DELTA:-0}\" = \"1\" ]; then "
                 "mkdir -p /opt/eco-cache/pnpm /root/.config/pnpm; "
                 "printf 'manage-package-manager-versions=false\\nstore-dir=/opt/npm-cache/pnpm-store\\nminimum-release-age=0\\nverify-deps-before-run=false\\n' > /root/.config/pnpm/rc; "
-                "if ! command -v pnpm >/dev/null 2>&1; then "
+                "if ! command -v pnpm >/dev/null 2>&1 || [ ! -x /opt/eco-cache/pnpm/pnpm ]; then "
                 "_pmv=$(sed -n 's/.*\"packageManager\"[[:space:]]*:[[:space:]]*\"pnpm@\\([0-9][0-9.]*\\).*/\\1/p' package.json 2>/dev/null | head -n1 || true); "
                 "_pmv=\"${_pmv:-10}\"; "
-                "(timeout 60 npm install -g --prefix /opt/eco-cache/pnpm-global --force \"pnpm@$_pmv\" && ln -sfn /opt/eco-cache/pnpm-global/bin/pnpm /opt/eco-cache/pnpm/pnpm && ln -sfn /opt/eco-cache/pnpm/pnpm /usr/local/bin/pnpm) || corepack enable || timeout 60 npm install -g pnpm || true; fi; "
+                "(timeout 90 npm install -g --prefix /opt/eco-cache/pnpm-global --registry=https://registry.npmjs.org --force \"pnpm@$_pmv\" && ln -sfn /opt/eco-cache/pnpm-global/bin/pnpm /opt/eco-cache/pnpm/pnpm && ln -sfn /opt/eco-cache/pnpm/pnpm /usr/local/bin/pnpm) || "
+                "(timeout 90 npm install -g --prefix /opt/eco-cache/pnpm-global --force \"pnpm@$_pmv\" && ln -sfn /opt/eco-cache/pnpm-global/bin/pnpm /opt/eco-cache/pnpm/pnpm && ln -sfn /opt/eco-cache/pnpm/pnpm /usr/local/bin/pnpm) || "
+                "(timeout 90 npm install -g --prefix /opt/eco-cache/pnpm-global --registry=https://registry.npmjs.org --force pnpm && ln -sfn /opt/eco-cache/pnpm-global/bin/pnpm /opt/eco-cache/pnpm/pnpm && ln -sfn /opt/eco-cache/pnpm/pnpm /usr/local/bin/pnpm) || "
+                "corepack enable || true; fi; "
                 "export PATH=\"/opt/eco-cache/pnpm:$PATH\"; "
                 "for _pl in $(find . -maxdepth 3 -name pnpm-lock.yaml -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' 2>/dev/null | sort | head -n 6); do "
                 "_pdir=$(dirname \"$_pl\"); "
@@ -783,11 +786,23 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
             )
         lines.append(
             "if [ \"${CWCI_NPM_ALREADY_WARMED:-0}\" != \"1\" ] || [ \"${CWCI_WARM_DELTA:-0}\" = \"1\" ]; then "
+            "export npm_config_registry=https://registry.npmjs.org NPM_CONFIG_REGISTRY=https://registry.npmjs.org; "
+            "_npm_warmed_dirs=''; "
             "for _nl in $(find . -maxdepth 3 -name package-lock.json -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' 2>/dev/null | sort | head -n 6); do "
             "_ndir=$(dirname \"$_nl\"); "
-            "(cd \"$_ndir\" && { timeout 120 npm ci --ignore-scripts --cache /opt/npm-cache --registry=https://registry.npmjs.org; _nrc=$?; "
-            "if [ \"$_nrc\" -ne 0 ] && [ \"$_nrc\" -ne 124 ]; then timeout 120 npm install --ignore-scripts --cache /opt/npm-cache --registry=https://registry.npmjs.org || true; fi; }); "
-            "done; fi"
+            "_npm_warmed_dirs=\"$_npm_warmed_dirs $_ndir \"; "
+            "(cd \"$_ndir\" && { timeout 240 npm ci --ignore-scripts --cache /opt/npm-cache --registry=https://registry.npmjs.org; _nrc=$?; "
+            "if [ \"$_nrc\" -ne 0 ] && [ \"$_nrc\" -ne 124 ]; then timeout 240 npm install --ignore-scripts --cache /opt/npm-cache --registry=https://registry.npmjs.org || true; fi; }); "
+            "done; "
+            "for _pj in $(find . -maxdepth 3 -name package.json -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' -not -path '*/docs/*' -not -path '*/examples/*' 2>/dev/null | sort | head -n 6); do "
+            "_pjd=$(dirname \"$_pj\"); "
+            "case \"$_npm_warmed_dirs\" in *\" $_pjd \"*) continue ;; esac; "
+            "[ -f \"$_pjd/pnpm-lock.yaml\" ] || [ -f \"$_pjd/yarn.lock\" ] || [ -f \"$_pjd/bun.lock\" ] || [ -f \"$_pjd/bun.lockb\" ] && continue; "
+            "[ -f pnpm-lock.yaml ] || [ -f yarn.lock ] || [ -f bun.lock ] || [ -f bun.lockb ] && continue; "
+            "(cd \"$_pjd\" && timeout 240 npm install --ignore-scripts --no-audit --no-fund --cache /opt/npm-cache --registry=https://registry.npmjs.org || true); "
+            "done; "
+            "if grep -rql 'node-gyp' .github/workflows package.json 2>/dev/null; then "
+            "timeout 60 npm cache add node-gyp --cache /opt/npm-cache --registry=https://registry.npmjs.org || true; fi; fi"
         )
     if eco.get("has_cargo_deny"):
         lines.append(
@@ -809,9 +824,10 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
         lines.append("echo '[cwci-gha-warm] Installing Bun and warming bun cache...'")
         lines.append("mkdir -p /opt/npm-cache/bun /opt/eco-cache/bun && export BUN_INSTALL_CACHE_DIR=/opt/npm-cache/bun")
         lines.append(
-            "if ! command -v bun >/dev/null 2>&1; then "
+            "if [ ! -x /opt/eco-cache/bun/bun ]; then "
+            "(timeout 90 npm install -g --prefix /opt/eco-cache/bun-global --registry=https://registry.npmjs.org bun && ln -sfn /opt/eco-cache/bun-global/bin/bun /opt/eco-cache/bun/bun && ln -sfn /opt/eco-cache/bun/bun /usr/local/bin/bun) || "
             "(timeout 90 npm install -g --prefix /opt/eco-cache/bun-global bun && ln -sfn /opt/eco-cache/bun-global/bin/bun /opt/eco-cache/bun/bun && ln -sfn /opt/eco-cache/bun/bun /usr/local/bin/bun) || "
-            "(timeout 90 npm install -g --prefix /opt/eco-cache/bun-global --registry=https://registry.npmjs.org bun && ln -sfn /opt/eco-cache/bun-global/bin/bun /opt/eco-cache/bun/bun && ln -sfn /opt/eco-cache/bun/bun /usr/local/bin/bun) || true; fi"
+            "(curl -fsSL https://bun.sh/install | BUN_INSTALL=/opt/eco-cache/bun-root bash && ln -sfn /opt/eco-cache/bun-root/bin/bun /opt/eco-cache/bun/bun && ln -sfn /opt/eco-cache/bun/bun /usr/local/bin/bun) || true; fi"
         )
         lines.append('export PATH="/opt/eco-cache/bun:$PATH"')
         lines.append(
@@ -861,6 +877,18 @@ fi""")
                 f"if [ \"${{CWCI_WARM_DELTA:-0}}\" != \"1\" ]; then "
                 f"(npm_config_registry=https://registry.npmjs.org UV_PYTHON_DOWNLOADS=automatic timeout 180 bash -c {shlex.quote(wcmd)} || true); fi"
             )
+    # Persist any bun/pnpm installed outside /opt/eco-cache (e.g. ~/.bun or /usr/local/bin) into /opt/eco-cache for final stage COPY.
+    lines.append(
+        "if [ ! -x /opt/eco-cache/bun/bun ] && [ -x /root/.bun/bin/bun ]; then "
+        "mkdir -p /opt/eco-cache/bun && cp -fL /root/.bun/bin/bun /opt/eco-cache/bun/bun && chmod +x /opt/eco-cache/bun/bun; fi"
+    )
+    lines.append(
+        "if [ ! -x /opt/eco-cache/pnpm/pnpm ] && command -v pnpm >/dev/null 2>&1; then "
+        "mkdir -p /opt/eco-cache/pnpm; _pbin=$(command -v pnpm); "
+        "if [ -f \"$_pbin\" ] && [ \"$_pbin\" != \"/opt/eco-cache/pnpm/pnpm\" ]; then "
+        "timeout 90 npm install -g --prefix /opt/eco-cache/pnpm-global --registry=https://registry.npmjs.org --force pnpm && "
+        "ln -sfn /opt/eco-cache/pnpm-global/bin/pnpm /opt/eco-cache/pnpm/pnpm || true; fi; fi"
+    )
     lines.append("exit 0")
     return "\n".join(lines) + "\n"
 
@@ -962,7 +990,11 @@ def generate_gha_dockerfile(
     elif primary == "python":
         path_parts = ["/opt/venv/bin", "/usr/local/bin"] + path_parts
     elif primary == "node":
-        path_parts = ["/opt/eco-cache/pnpm", "/usr/local/bin"] + path_parts
+        path_parts = ["/opt/eco-cache/pnpm", "/opt/eco-cache/bun", "/usr/local/bin"] + path_parts
+    if eco.get("has_bun") and "/opt/eco-cache/bun" not in path_parts:
+        path_parts.insert(0, "/opt/eco-cache/bun")
+    if eco.get("has_pnpm") and "/opt/eco-cache/pnpm" not in path_parts:
+        path_parts.insert(0, "/opt/eco-cache/pnpm")
     if "python" in tools and "/opt/venv/bin" not in path_parts:
         path_parts.insert(0, "/opt/venv/bin")
     if "go" in tools and "/go/bin" not in path_parts:
@@ -1046,6 +1078,8 @@ def generate_gha_dockerfile(
 
     env_lines = [
         f"ENV PATH=\"{dedup_path}:$PATH\"",
+        "ENV LANG=C.UTF-8",
+        "ENV LC_ALL=C.UTF-8",
         "ENV GIT_DISCOVERY_ACROSS_FILESYSTEM=1",
         "ENV GOPATH=/go",
         "ENV GOMODCACHE=/go/pkg/mod",
@@ -1130,6 +1164,12 @@ def generate_gha_dockerfile(
         final_stage.append("COPY --from=warm /opt/wheels/ /opt/wheels/")
         final_stage.append("COPY --from=warm /opt/pip-cache/ /opt/pip-cache/")
         final_stage.append("COPY --from=warm /opt/venv/ /opt/venv/")
+        final_stage.append(
+            "RUN ls -d /opt/eco-cache/uv-python/*/lib 2>/dev/null > /etc/ld.so.conf.d/cwci-python.conf || true; "
+            "for _lpy in /opt/eco-cache/uv-python/*/lib/libpython3.*.so*; do "
+            "[ -e \"$_lpy\" ] && ln -sf \"$_lpy\" /usr/local/lib/ 2>/dev/null || true; done; "
+            "ldconfig 2>/dev/null || true"
+        )
     if "rust" in tools:
         final_stage.append("COPY --from=warm /root/.cargo/ /root/.cargo/")
         final_stage.append("COPY --from=warm /usr/local/rustup/ /usr/local/rustup/")

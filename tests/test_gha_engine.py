@@ -3219,6 +3219,75 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
         self.assertIn("pkg-config:alsa->libasound2-dev", reason)
         self.assertIn("-lffi->libffi-dev", reason)
 
+    def test_v767_locale_uv_npm_bun_pnpm_anticheat_and_gc_mirrors(self) -> None:
+        import io
+        import os
+        import time
+        from cwci import gc, gha_packager
+        from cwci.gha_engine import verifier
+
+        # 1. Dockerfile ENV UTF-8 locale + bun/pnpm PATH + uv python install without head -n 4 + npm package.json fallback
+        eco = {
+            "tools": {"python": "3.13", "node": "22"},
+            "order": ["python", "node"],
+            "has_pnpm": True,
+            "has_bun": True,
+        }
+        sh = gha_packager._build_warm_script(eco)
+        self.assertIn(".python-version pyproject.toml", sh)
+        self.assertNotIn("sort -u | head -n 4", sh)
+        self.assertIn("UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python", sh)
+        self.assertIn("timeout 240 npm ci --ignore-scripts --cache /opt/npm-cache --registry=https://registry.npmjs.org", sh)
+        self.assertIn("npm cache add node-gyp", sh)
+        self.assertIn("/root/.bun/bin/bun", sh)
+
+        with tempfile.TemporaryDirectory() as td:
+            ctx = Path(td)
+            gha_packager.generate_gha_dockerfile(ctx, eco, lambda ref, _log: f"{ref}@sha256:{'c'*64}", io.StringIO())
+            df = (ctx / "Dockerfile").read_text(encoding="utf-8")
+            self.assertIn("ENV LANG=C.UTF-8", df)
+            self.assertIn("ENV LC_ALL=C.UTF-8", df)
+            self.assertIn("/opt/eco-cache/bun", df)
+            self.assertIn("cwci-python.conf", df)
+
+        # 2. Anti-cheat allows TypeScript @ts-expect-error negative type tests, still blocks @ts-ignore / @ts-nocheck
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td) / "base"
+            agent = Path(td) / "agent"
+            (base / "tests").mkdir(parents=True)
+            (agent / "tests").mkdir(parents=True)
+            (base / "tests" / "types.test.ts").write_text("expect(1).toBe(1);\n", encoding="utf-8")
+            (agent / "tests" / "types.test.ts").write_text(
+                "expect(1).toBe(1);\n// @ts-expect-error invalid arg\nfn(123);\n", encoding="utf-8"
+            )
+            ok, reason = verifier._check_test_tamper(base, agent, ["tests/types.test.ts"], [])
+            self.assertTrue(ok, reason)
+
+            (agent / "tests" / "types.test.ts").write_text(
+                "expect(1).toBe(1);\n// @ts-nocheck\n", encoding="utf-8"
+            )
+            ok2, reason2 = verifier._check_test_tamper(base, agent, ["tests/types.test.ts"], [])
+            self.assertFalse(ok2)
+            self.assertIn("@ts-nocheck", reason2)
+
+        # 3. GC harvest/git-mirrors cap evicts oldest bare mirrors older than min_age_sec
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            gm = root / "harvest" / "git-mirrors"
+            gm.mkdir(parents=True)
+            old_ts = time.time() - 3600
+            for idx in range(4):
+                d = gm / f"repo{idx}.git"
+                d.mkdir()
+                f = d / "pack.bin"
+                f.write_bytes(b"x" * (1024 * 1024))
+                ts = old_ts + idx * 60
+                os.utime(f, (ts, ts))
+                os.utime(d, (ts, ts))
+            removed, freed = gc.prune_harvest_mirrors(root, max_gb=2.0 / 1024.0, min_age_sec=600)
+            self.assertGreaterEqual(removed, 2)
+            self.assertGreaterEqual(freed, 2 * 1024 * 1024)
+
 
 if __name__ == "__main__":
     unittest.main()

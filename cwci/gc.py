@@ -526,16 +526,21 @@ def protected_hardci_env_tags(state_dir: Path) -> set[str]:
 
 def dind_root_disk_stats() -> tuple[int, float]:
     """Return (used_percent, available_gb) for Docker's root filesystem."""
-    try:
-        res = subprocess.run(
-            ["docker", "run", "--rm", "--network", "none", "debian:bookworm", "df", "-Pk", "/"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-    except (subprocess.TimeoutExpired, OSError):
-        return -1, -1.0
-    if res.returncode != 0:
+    res = None
+    for probe_img in ("ubuntu:24.04", "debian:bookworm", "alpine"):
+        try:
+            r = subprocess.run(
+                ["docker", "run", "--rm", "--network", "none", probe_img, "df", "-Pk", "/"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return -1, -1.0
+        if r.returncode == 0:
+            res = r
+            break
+    if res is None:
         return -1, -1.0
     lines = [ln for ln in res.stdout.splitlines() if ln.strip()]
     if len(lines) < 2:
@@ -677,16 +682,17 @@ def prune_upstream_cache(
     entries: list[tuple[float, int, str]] = []
     total_bytes = 0
     try:
-        with os.scandir(up_dir) as it:
-            for e in it:
-                try:
-                    st = e.stat(follow_symlinks=False)
-                except OSError:
-                    continue
-                if not e.is_file(follow_symlinks=False):
-                    continue
-                total_bytes += st.st_size
-                entries.append((st.st_mtime, st.st_size, e.path))
+        for scan_dir in [up_dir] + [p for p in up_dir.iterdir() if p.is_dir() and not p.is_symlink()]:
+            with os.scandir(scan_dir) as it:
+                for e in it:
+                    try:
+                        st = e.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if not e.is_file(follow_symlinks=False):
+                        continue
+                    total_bytes += st.st_size
+                    entries.append((st.st_mtime, st.st_size, e.path))
     except OSError:
         return 0, 0
     if total_bytes <= max_bytes:
@@ -713,12 +719,84 @@ def prune_upstream_cache(
     return removed, freed
 
 
+def prune_harvest_mirrors(
+    state_dir: Path,
+    *,
+    max_gb: float | None = None,
+    min_age_sec: int = 1200,
+    dry_run: bool = False,
+) -> tuple[int, int]:
+    """Keep `state_dir/harvest/git-mirrors` bounded (default 24 GB) by evicting oldest bare clones."""
+    gm_dir = state_dir / "harvest" / "git-mirrors"
+    if not gm_dir.is_dir():
+        return 0, 0
+    if max_gb is None:
+        try:
+            max_gb = float(os.environ.get("CWCI_GC_MAX_HARVEST_MIRRORS_GB", "24.0") or 24.0)
+        except ValueError:
+            max_gb = 24.0
+    if max_gb <= 0:
+        return 0, 0
+    max_bytes = int(max_gb * (1024 ** 3))
+    now = time.time()
+    entries: list[tuple[float, int, Path]] = []
+    total_bytes = 0
+
+    def _dir_bytes(path: Path) -> int:
+        tot = 0
+        for root, _, files in os.walk(path):
+            for fn in files:
+                try:
+                    tot += (Path(root) / fn).stat().st_size
+                except OSError:
+                    pass
+        return tot
+
+    try:
+        for child in gm_dir.iterdir():
+            try:
+                st = child.stat()
+            except OSError:
+                continue
+            sz = _dir_bytes(child) if child.is_dir() else st.st_size
+            total_bytes += sz
+            entries.append((st.st_mtime, sz, child))
+    except OSError:
+        return 0, 0
+
+    if total_bytes <= max_bytes:
+        return 0, 0
+    target_bytes = int(max_bytes * 0.70)
+    entries.sort(key=lambda x: x[0])
+    removed = 0
+    freed = 0
+    remaining = total_bytes
+    for mtime, sz, child in entries:
+        if remaining <= target_bytes:
+            break
+        if now - mtime < min_age_sec:
+            continue
+        if not dry_run:
+            try:
+                if child.is_dir():
+                    shutil.rmtree(child, ignore_errors=True)
+                else:
+                    child.unlink(missing_ok=True)
+            except OSError:
+                continue
+        removed += 1
+        freed += sz
+        remaining -= sz
+    return removed, freed
+
+
 def run_gc_cycle(state_dir: Path, *, dry_run: bool = False) -> dict:
     reaped_containers, live_mounts = reap_containers(state_dir, dry_run=dry_run)
     killed_git_pids, removed_locks = reap_orphan_git_io(state_dir, dry_run=dry_run)
     killed_agy_pids = reap_orphan_sandbox_agy(dry_run=dry_run)
     removed_dirs, freed_bytes = clean_temp_dirs(state_dir, live_mounts, dry_run=dry_run)
     removed_up, freed_up_bytes = prune_upstream_cache(state_dir, dry_run=dry_run)
+    removed_gm, freed_gm_bytes = prune_harvest_mirrors(state_dir, dry_run=dry_run)
     dind_stats = prune_dind_images_and_cache(state_dir, dry_run=dry_run)
     return {
         "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -731,6 +809,8 @@ def run_gc_cycle(state_dir: Path, *, dry_run: bool = False) -> dict:
         "freed_temp_mb": round(freed_bytes / (1024 * 1024), 2),
         "removed_upstream_files": removed_up,
         "freed_upstream_mb": round(freed_up_bytes / (1024 * 1024), 2),
+        "removed_harvest_mirrors": removed_gm,
+        "freed_harvest_mirrors_mb": round(freed_gm_bytes / (1024 * 1024), 2),
         **dind_stats,
     }
 
@@ -766,6 +846,7 @@ def main() -> None:
                 or report.get("killed_orphan_agy_pids")
                 or report["removed_temp_dirs"]
                 or report.get("removed_upstream_files")
+                or report.get("removed_harvest_mirrors")
                 or report["removed_images"]
                 or report["builder_pruned"]
             ):

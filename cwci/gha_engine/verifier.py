@@ -64,7 +64,7 @@ TEST_SUPPRESS_PATTERNS = (
     "describe.skip(",
     "test.skip(",
     "@ts-ignore",
-    "@ts-expect-error",
+    "@ts-nocheck",
     "# type: ignore",
     "# pyright: ignore",
     "markTestSkipped(",
