@@ -728,3 +728,21 @@ origin/main 与双机代码均为 5adc40e。双机各 284 项单测全部通过�
 - 2026-12-09 16:12:01 UTC+08:00 | remote Remote safe cleanup (dind-ram 12.3G -> 12.3G)
 
 - 2026-12-09 16:20:00 UTC+08:00 | hard priority rollout | P0 warm golden sibling -> P1 multi-job/cross-layer -> P2 single-job tail now applies to image-build and source pre-staging; hard repo cap is 4 and publisher follows the same cap. Gate A no longer treats non-strict Cargo metadata or absent lock as offline failure; Gate B ignores skipped PR-only change-gate dependencies and normalizer stubs their outputs. Local full unittest: 296 OK (isolated test commit lock; reviewer effort pinned low for test-only run).
+
+- 2026-12-09 16:27:01 UTC+08:00 | published L/R 26/26 | builds 19/2 | unbuilt 74/102 | new unbuilt with source 22/82 | local free 363.0 GiB | eval containers 0 | alerts local_admission_failures(7), remote_admission_failures(15), remote_dind_ram_low:8.8G
+- 2026-12-09 16:27:01 UTC+08:00 | local Local reset stale: legacy:Lumiwealth/lumibot@cdb1f50f, missing_img:fwdai/rowel@ae5d09e3, legacy:ai-dynamo/dynamo@aad28bed
+- 2026-12-09 16:27:01 UTC+08:00 | remote Remote safe cleanup (dind-ram 8.8G -> 8.8G)
+- 2026-12-09 16:27:01 UTC+08:00 | remote Remote reset stale: legacy:TanStack/db@183987fb
+
+- 2026-12-09 16:42:01 UTC+08:00 | published L/R 26/26 | builds 24/5 | unbuilt 74/103 | new unbuilt with source 22/87 | local free 348.0 GiB | eval containers 0 | alerts local_admission_failures(4), remote_admission_failures(13), remote_dind_ram_low:2.7G
+- 2026-12-09 16:42:01 UTC+08:00 | local Local reset stale: legacy:Lumiwealth/lumibot@cdb1f50f, legacy:ai-dynamo/dynamo@aad28bed
+- 2026-12-09 16:42:01 UTC+08:00 | remote Remote safe cleanup (dind-ram 2.7G -> 2.7G)
+
+- 2026-12-09 16:57:01 UTC+08:00 | published L/R 26/26 | builds 21/3 | unbuilt 73/103 | new unbuilt with source 21/93 | local free 335.0 GiB | eval containers 0 | alerts local_admission_failures(5), remote_admission_failures(15), remote_dind_ram_low:7.0G
+- 2026-12-09 16:57:01 UTC+08:00 | local HelixDB/helix-db@054eebbe..38fbb91d | build_failed | repair=1 feasible=True | helixdb-helix-db-054eebbe-38fbb91d-408b1ca648-gha nop_offline_env_error nop=0.0 oracle=0.0
+- 2026-12-09 16:57:01 UTC+08:00 | local Local reset stale: legacy:Lumiwealth/lumibot@cdb1f50f, legacy:Lumiwealth/lumibot@04460166, legacy:ai-dynamo/dynamo@aad28bed
+- 2026-12-09 16:57:01 UTC+08:00 | remote Remote safe cleanup (dind-ram 7.0G -> 7.0G)
+
+- 2026-12-09 17:06:00 UTC+08:00 | offline-env root fix | commit 4eb8f74: offline replay neutralizes chained apt/git/submodule commands, strips checkout fetch-depth=0, propagates image NPM registry, aligns record/freeze/incremental npm registry, pins PNPM_STORE_DIR, adds pnpm fetch and pipx, and Gate B blocks Android sdkmanager/cmdline-tools. Local and remote full unittest both 297 OK; lint-tasks harbor_tasks 26/26 pass.
+- 2026-12-09 17:06:00 UTC+08:00 | verifier rollout | rebuilt cwci/gha-verifier:v1 on all 3 Docker daemons: local sha256:10c5338f7c3f, remote collection sha256:10561e5822a8, remote eval-dind sha256:62a5fd6b0bbb. --network none import smoke confirms /opt/cwci_pkg/cwci/gha_engine/normalizer.py contains the root fix. Active *__verifier* cached tags were protected because their containers are running.
+- 2026-12-09 17:06:00 UTC+08:00 | smooth reload | local image-build=2036564 eval=2036623; remote image-build=1004829 eval=1004831. Running cwci-rec-* sets were byte-identical before/after reload. Local ethereumjs@70431fab is building and kimi-code@09983c86 is preparing_image; other named samples had no current build receipt to reset, and scriptc remains pre-Gate-B without a workflow-build receipt.
