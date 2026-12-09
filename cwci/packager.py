@@ -1731,6 +1731,41 @@ class _ProxyDispatchGuard:
         self.next_probe = time.monotonic() + (30 if paused else 60)
 
 
+def _scan_failed_admission_counts(store: Path) -> dict[str, int]:
+    """Map '<repo_slug>-<wrong8>-<right8>' -> count of non-accepted admission.json files under evidence."""
+    counts: dict[str, int] = {}
+    ev_root = store / CAMPAIGN_NAME / "evidence"
+    if not ev_root.is_dir():
+        return counts
+    try:
+        entries = list(ev_root.iterdir())
+    except OSError:
+        return counts
+    for task_dir in entries:
+        if not task_dir.is_dir():
+            continue
+        m = re.match(r"^(.+-[0-9a-f]{8}-[0-9a-f]{8})-[0-9a-f]{6,16}(?:-gha)?$", task_dir.name)
+        if not m:
+            continue
+        pair_prefix = m.group(1)
+        eval_dir = task_dir / "evaluations"
+        if not eval_dir.is_dir():
+            continue
+        for adm in eval_dir.glob("*/admission.json"):
+            try:
+                data = read(adm)
+            except Exception:
+                continue
+            if isinstance(data, dict) and data.get("status") != "accepted":
+                counts[pair_prefix] = counts.get(pair_prefix, 0) + 1
+    return counts
+
+
+def _pair_evidence_prefix(row: dict) -> str:
+    repo_slug = str(row.get("repository") or "").lower().replace("/", "-")
+    return f"{repo_slug}-{str(row.get('wrong') or '')[:8]}-{str(row.get('right') or '')[:8]}"
+
+
 def run_image_queue(follow, *, workers_override=None, boost=False):
     running, running_cats, seen = {}, {}, {}
     raw_w = int(workers_override) if workers_override else int(os.environ.get("HARDCI_BUILD_WORKERS", "6"))
@@ -1801,6 +1836,8 @@ def run_image_queue(follow, *, workers_override=None, boost=False):
             sibling_ready_cache: dict[str, bool] = {}
             pass
             flaky_blocked = blocked_repos(STORE.parent)
+            failed_adm_counts = _scan_failed_admission_counts(STORE)
+            quarantine_after = int(os.environ.get("CWCI_QUARANTINE_AFTER_EVAL_FAILURES", "2") or 0)
             pending_rows = []
             for row in _load_build_ready_rows(STORE):
                 is_salvage = bool(row.get("salvage_override"))
@@ -1893,9 +1930,14 @@ def run_image_queue(follow, *, workers_override=None, boost=False):
                     # If status.json was deleted manually (or never written) to force a rebuild,
                     # invalidate any cached in-memory `seen` stamp immediately.
                     seen.pop(key, None)
+                failed_adms = failed_adm_counts.get(_pair_evidence_prefix(row), 0)
+                if quarantine_after > 0 and failed_adms >= quarantine_after:
+                    seen[key] = stamp
+                    continue
                 if seen.get(key)==stamp and not retry_due:
                     continue
-                pending_rows.append((row, key, stamp, _estimate_jobs(dest, package, row), status.get("state") == "unsupported"))
+                is_rework = bool(failed_adms > 0 or (package / "gha-model-repair.json").is_file())
+                pending_rows.append((row, key, stamp, _estimate_jobs(dest, package, row), status.get("state") == "unsupported", is_rework))
             if proxy_guard.error or (pending_rows and len(running) < effective_workers):
                 proxy_guard.check()
             while not proxy_guard.paused and len(running) < effective_workers and pending_rows:
@@ -1952,6 +1994,7 @@ def run_image_queue(follow, *, workers_override=None, boost=False):
                     return (
                         active_repos.get(repo_name, 0) >= repo_cap,
                         false_green_trap_priority_rank(r),
+                        bool(item[5]),
                         hard_multi_job_priority_tier(
                             r,
                             warm_sibling=has_warm_sib,
@@ -1983,7 +2026,7 @@ def run_image_queue(follow, *, workers_override=None, boost=False):
                 if has_idle_repo and active_repos.get(best_repo, 0) > 0:
                     break
                 pending_rows.remove(best)
-                row, key, stamp, _, _ = best
+                row, key, stamp, _, _, _ = best
                 dispatch_count += 1
                 running[key] = pool.submit(dispatch, row)
                 running_cats[key] = list(row.get("hard_categories") or ())

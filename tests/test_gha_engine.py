@@ -3920,7 +3920,8 @@ jobs:
             self.assertTrue((bin_dir / "apt-get").is_file())
             self.assertTrue((bin_dir / "sudo").is_file())
             # Verify empty HTTP_PROXY is unset while non-empty custom proxy is preserved
-            test_env = {**os.environ, "BASH_ENV": str(env_sh), "HTTP_PROXY": "", "http_proxy": "", "HTTPS_PROXY": "http://127.0.0.1:9999"}
+            base_env = {k: v for k, v in os.environ.items() if k not in ("POSIXLY_CORRECT", "SHELLOPTS", "ENV", "CDPATH")}
+            test_env = {**base_env, "BASH_ENV": str(env_sh), "HTTP_PROXY": "", "http_proxy": "", "HTTPS_PROXY": "http://127.0.0.1:9999"}
             cp = subprocess.run(
                 ["bash", "-c", 'python3 -c "import os; print(\'HTTP_PROXY\' in os.environ, os.environ.get(\'HTTPS_PROXY\'))"'],
                 env=test_env, capture_output=True, text=True, check=True,
@@ -3935,6 +3936,47 @@ jobs:
             # Verify bash syntax of sudo shim
             chk = subprocess.run(["bash", "-n", str(bin_dir / "sudo")], capture_output=True, text=True)
             self.assertEqual(chk.returncode, 0, chk.stderr)
+
+    def test_v770_two_strike_quarantine_preseal_hardening_and_alljobs_optional_prune(self) -> None:
+        import json
+        import tempfile
+        import yaml
+        from cwci import gha_packager, packager
+
+        # 1. Two-strike failed admission counter aggregates across task dirs per (repo, wrong8, right8)
+        with tempfile.TemporaryDirectory() as td:
+            store = Path(td)
+            ev = store / packager.CAMPAIGN_NAME / "evidence"
+            for h, st in (("aaaa1111aa", "oracle_unexpected_reward"), ("bbbb2222bb", "nop_offline_env_error")):
+                adm = ev / f"owner-repo-12345678-abcdef12-{h}-gha" / "evaluations" / "run1" / "admission.json"
+                adm.parent.mkdir(parents=True, exist_ok=True)
+                adm.write_text(json.dumps({"status": st}), encoding="utf-8")
+            acc = ev / "owner-repo-99999999-88888888-cccc3333cc-gha" / "evaluations" / "run1" / "admission.json"
+            acc.parent.mkdir(parents=True, exist_ok=True)
+            acc.write_text(json.dumps({"status": "accepted"}), encoding="utf-8")
+            counts = packager._scan_failed_admission_counts(store)
+            self.assertEqual(counts.get("owner-repo-12345678-abcdef12"), 2)
+            self.assertEqual(counts.get("owner-repo-99999999-88888888", 0), 0)
+
+        # 2. Pre-seal script hardens Go //go:embed (-e), Cargo mirror fallback to upstream crates.io, and 480s repair budget
+        self.assertIn("go list -deps -e ./...", gha_packager._WARM_SMOKE_SCRIPT)
+        self.assertIn("CARGO_NET_GIT_FETCH_WITH_CLI=true", gha_packager._WARM_SMOKE_SCRIPT)
+        self.assertIn("timeout -k 2 480", gha_packager._WARM_SMOKE_SCRIPT)
+        self.assertIn("pkg.devOptional", gha_packager._WARM_SMOKE_SCRIPT)
+
+        # 3. All-jobs fallback in _filter_infeasible_optional_siblings prunes playwright browser job while preserving core tests
+        wf = yaml.safe_dump({
+            "on": ["push"],
+            "jobs": {
+                "test-rust": {"runs-on": "ubuntu-latest", "steps": [{"run": "cargo test"}]},
+                "test-browser": {"runs-on": "ubuntu-latest", "steps": [{"run": "npx playwright install && npm test"}]},
+            },
+        })
+        jobs_map: dict[str, list[str]] = {}
+        opt: dict[str, list[str]] = {}
+        res = gha_packager._filter_infeasible_optional_siblings(wf, "pydantic/monty", "ci.yml", jobs_map, opt)
+        self.assertIsNone(res)
+        self.assertEqual(jobs_map.get("ci.yml"), ["test-rust"])
 
 
 if __name__ == "__main__":

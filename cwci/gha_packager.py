@@ -940,6 +940,7 @@ if [[ $1 == check || $1 == repair ]]; then
         export COREPACK_ENABLE_NETWORK=0
     else
         export CARGO_NET_OFFLINE=false NPM_CONFIG_OFFLINE=false npm_config_offline=false UV_OFFLINE=0
+        export CARGO_NET_GIT_FETCH_WITH_CLI=true CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse
     fi
     for root in "$@"; do
         cd "$root"
@@ -971,8 +972,8 @@ const libc = process.platform === 'linux' && process.report.getReport().header.g
 function check(pkg) {
     if (!pkg || pkg.inBundle || pkg.bundled || !/^https?:/.test(pkg.resolved || '')) return;
     if (!accepts(pkg.os, process.platform) || !accepts(pkg.cpu, process.arch) || !accepts(pkg.libc, libc)) return;
-    // npm can legitimately omit an optional package without platform metadata.
-    if (pkg.optional && !pkg.os && !pkg.cpu && !pkg.libc) return;
+    // npm can legitimately omit optional / devOptional packages or platform-specific entries.
+    if (pkg.optional || pkg.devOptional) return;
     const sri = (pkg.integrity || '').split(/\s+/).map(s => /^(sha(?:1|256|384|512))-([A-Za-z0-9+/=]+)$/.exec(s)).filter(Boolean);
     if (sri.length && !sri.some(([, algo, base64]) => {
         const hex = Buffer.from(base64, 'base64').toString('hex');
@@ -1019,12 +1020,20 @@ CHECK_NPM_LOCK
                         cargo metadata --offline --format-version=1 >/dev/null || true
                     fi
                 else
-                    cargo fetch --locked || cargo fetch
+                    cargo fetch --locked || cargo fetch || true
+                    if ! cargo metadata --offline --format-version=1 >/dev/null 2>&1; then
+                        # Mirror index (e.g. USTC) can lag on recently published crates; switch to upstream crates.io via proxy
+                        # so the cached registry index + crate tarballs match offline evaluation.
+                        if [[ -f "$CARGO_HOME/config.toml" ]] && grep -q "replace-with" "$CARGO_HOME/config.toml" 2>/dev/null; then
+                            printf '[net]\ngit-fetch-with-cli = true\n' > "$CARGO_HOME/config.toml"
+                            cargo fetch --locked || cargo fetch
+                        fi
+                    fi
                 fi
             fi ;;
         go)
             if [[ -f go.mod ]]; then
-                if [[ $mode == check ]]; then go list -deps ./... >/dev/null
+                if [[ $mode == check ]]; then go list -deps -e ./... >/dev/null
                 else go mod download all; fi
             fi ;;
         esac
@@ -1040,10 +1049,10 @@ rm -f "$marker"
 declare -A workers
 for eco in "${ecosystems[@]}"; do
     (
-        if timeout -k 2 15 bash "$0" check "$eco" "$@"; then exit 0; fi
+        if timeout -k 2 60 bash "$0" check "$eco" "$@"; then exit 0; fi
         echo "[cwci-warm-smoke] repairing: $eco"
-        timeout -k 2 180 bash "$0" repair "$eco" "$@" || true
-        if timeout -k 2 15 bash "$0" check "$eco" "$@"; then exit 0; fi
+        timeout -k 2 480 bash "$0" repair "$eco" "$@" || true
+        if timeout -k 2 60 bash "$0" check "$eco" "$@"; then exit 0; fi
         exit 1
     ) &
     workers[$eco]=$!
@@ -4591,8 +4600,14 @@ def _filter_infeasible_optional_siblings(
     jobs = doc.get("jobs") if isinstance(doc, dict) else None
     if not isinstance(jobs, dict):
         return "invalid_workflow_yaml"
-    targets = list(jobs_map.get(wf_base) or jobs)
+    explicit_targets = list(jobs_map.get(wf_base) or [])
+    targets = explicit_targets or list(jobs)
     optional = set(optional_siblings.get(wf_base) or [])
+    if not explicit_targets:
+        # All-jobs fallback (no specific failing job ID isolated): allow pruning hazardous
+        # auxiliary/browser/release jobs (e.g. test-browser: playwright install) as long as
+        # clean offline-runnable test jobs remain.
+        optional = set(targets)
     closure = _needs_closure(jobs, set(targets))
     target_set = set(targets)
     skipped_change_gates = {
