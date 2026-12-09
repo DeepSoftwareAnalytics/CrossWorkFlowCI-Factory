@@ -1891,7 +1891,7 @@ def run_image_queue(follow, *, workers_override=None, boost=False):
                 if seen.get(key)==stamp and not retry_due:
                     continue
                 pending_rows.append((row, key, stamp, _estimate_jobs(dest, package, row), status.get("state") == "unsupported"))
-            if proxy_guard.paused or (pending_rows and len(running) < effective_workers):
+            if proxy_guard.error or (pending_rows and len(running) < effective_workers):
                 proxy_guard.check()
             while not proxy_guard.paused and len(running) < effective_workers and pending_rows:
                 # Enforce 20% heavy-compile slow-lane cap so fast TS/Python/Go/Java repos never starve behind

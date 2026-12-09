@@ -30,7 +30,7 @@ class TestStabilityGates(unittest.TestCase):
             script.write_text(script.read_text().replace("/opt/eco-cache/.cwci_warm_smoke_failed", str(marker)))
             for tool, body in {
                 "go": 'echo "go:$1:${http_proxy-unset}:$GOPROXY" >> calls\n'
-                      'if [[ $1 == list ]]; then [[ -f healed ]]; else touch healed; fi',
+                      'if [[ $1 == list ]]; then [[ $2 == -deps && -f healed ]]; else touch healed; fi',
                 "cargo": 'echo "cargo:$1:$CARGO_NET_OFFLINE" >> calls',
             }.items():
                 stub = root / tool
@@ -83,6 +83,25 @@ class TestStabilityGates(unittest.TestCase):
                     gha_packager.generate_gha_dockerfile(root, {"tools": {"python": "3.12"}}, lambda ref, _: ref, None)
                     warm = (root / "Dockerfile").read_text().split("FROM toolchains AS warm")[1].split("FROM toolchains\n")[0]
                     self.assertEqual("RUN bash /tmp/pre-seal.sh" in warm, enable == "1")
+
+    def test_empty_npm_content_cache_rejects_registry_lock(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cache = root / "cache"
+            cache.mkdir()
+            script = root / "pre-seal.sh"
+            script.write_text(gha_packager._WARM_SMOKE_SCRIPT.replace("/opt/npm-cache", str(cache)))
+            (root / "package-lock.json").write_text('{"packages":{"dep":{"resolved":"https://registry.npmjs.org/a.tgz"}}}')
+            npm = root / "npm"
+            npm.write_text("#!/bin/sh\nexit 0\n")
+            npm.chmod(0o755)
+            cmd = ["bash", str(script), "check", "npm", td]
+            env = dict(os.environ, PATH=td + ":" + os.environ["PATH"])
+            self.assertNotEqual(subprocess.run(cmd, env=env).returncode, 0)
+            content = cache / "_cacache/content-v2"
+            content.mkdir(parents=True)
+            (content / "tarball").touch()
+            subprocess.run(cmd, env=env, check=True)
 
     def test_auxiliary_selection_depends_on_historical_failures_and_needs(self):
         import yaml

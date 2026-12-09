@@ -951,7 +951,12 @@ if [[ $1 == check || $1 == repair ]]; then
                 (
                     cd "$(dirname "$file")"
                     case "$eco:$mode" in
-                        npm:check) npm ci --offline --dry-run --ignore-scripts --no-audit --cache /opt/npm-cache ;;
+                        npm:check)
+                            # npm dry-run can succeed with zero cached tarballs.
+                            if grep -Eq '"resolved"[[:space:]]*:[[:space:]]*"https?://' package-lock.json; then
+                                [[ -n $(find /opt/npm-cache/_cacache/content-v2 -type f -print -quit 2>/dev/null) ]] || exit 1
+                            fi
+                            npm ci --offline --dry-run --ignore-scripts --no-audit --cache /opt/npm-cache ;;
                         npm:repair) npm ci --ignore-scripts --no-audit --cache /opt/npm-cache --registry=https://registry.npmjs.org ;;
                         pnpm:check) command -v pnpm >/dev/null && [[ -n $(find /opt/npm-cache/pnpm-store -type f -print -quit) ]] || exit 1 ;;
                         pnpm:repair) pnpm fetch --store-dir=/opt/npm-cache/pnpm-store ;;
@@ -977,7 +982,7 @@ if [[ $1 == check || $1 == repair ]]; then
             fi ;;
         go)
             if [[ -f go.mod ]]; then
-                if [[ $mode == check ]]; then go list ./... >/dev/null
+                if [[ $mode == check ]]; then go list -deps ./... >/dev/null
                 else go mod download all; fi
             fi ;;
         esac
