@@ -1054,7 +1054,7 @@ def generate_gha_dockerfile(
         common.append(
             "RUN " + apt_direct + "apt-get -o Acquire::Retries=5 update && "
             f"VALID_EXTRA=''; for p in {quoted_extra}; do "
-            f"apt-cache show \"$p\" >/dev/null 2>&1 && VALID_EXTRA=\"$VALID_EXTRA $p\"; done; "
+            "LC_ALL=C apt-cache policy \"$p\" | grep -Eq '^[[:space:]]*Candidate: [0-9]' && VALID_EXTRA=\"$VALID_EXTRA $p\"; done; "
             f"([ -z \"$VALID_EXTRA\" ] || " + apt_direct + "apt-get install -y --no-install-recommends $VALID_EXTRA) "
             "&& rm -rf /var/lib/apt/lists/*"
         )
@@ -3824,6 +3824,7 @@ DETERMINISTIC_CMD_APT_MAP: dict[str, str] = {
     "mold": "mold",
     "protoc": "protobuf-compiler",
     "xvfb-run": "xvfb",
+    "gh": "gh",
     "shellcheck": "shellcheck",
     "bwrap": "bubblewrap",
     "expect": "expect",
@@ -3864,6 +3865,10 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         pkg = DETERMINISTIC_HEADER_APT_MAP.get(hdr) or ("libssl-dev" if hdr.startswith("openssl/") else ("libx11-dev" if hdr.startswith("X11/") else None))
         if pkg:
             _add_apt(pkg, f"{hdr}->{pkg}")
+    for m in re.finditer(r"FileNotFoundError: \[Errno 2\] No such file or directory: '([\w.-]+)'", ci_log):
+        cmd_name = m.group(1)
+        if cmd_name in DETERMINISTIC_CMD_APT_MAP:
+            _add_apt(DETERMINISTIC_CMD_APT_MAP[cmd_name], f"cmd:{cmd_name}")
     for m in re.finditer(r"(?:^|\s|:\s*)([A-Za-z0-9_.-]+):\s+command not found\b", ci_log, re.M):
         cmd_name = m.group(1).strip()
         if cmd_name == "bun":

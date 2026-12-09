@@ -1267,7 +1267,8 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             df = (ctx / "Dockerfile").read_text(encoding="utf-8")
             self.assertIn("php-bcmath", df)
             self.assertIn("php-mysql", df)
-            self.assertIn("apt-cache show", df)
+            self.assertIn("apt-cache policy", df)
+            self.assertIn("Candidate: [0-9]", df)
             self.assertIn("build-essential", df)
             self.assertIn("pkg-config", df)
             self.assertIn("ln -sfn /go /root/go", df)
@@ -3209,12 +3210,14 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             "fatal error: sqlite3.h: No such file or directory\n"
             "/__w/_temp/x.sh: line 1: bun: command not found\n"
             "bash: xvfb-run: command not found\n"
+            "FileNotFoundError: [Errno 2] No such file or directory: 'gh'\n"
         )
         apts, cmds, reason = gha_packager._deterministic_missing_dep_repair(log)
         self.assertIn("libasound2-dev", apts)
         self.assertIn("libffi-dev", apts)
         self.assertIn("libsqlite3-dev", apts)
         self.assertIn("xvfb", apts)
+        self.assertIn("gh", apts)
         self.assertTrue(any("bun" in c for c in cmds))
         self.assertIn("pkg-config:alsa->libasound2-dev", reason)
         self.assertIn("-lffi->libffi-dev", reason)
