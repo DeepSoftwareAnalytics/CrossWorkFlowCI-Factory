@@ -605,7 +605,7 @@ def _offline_installer(line: str) -> str | None:
 
 
 _OFFLINE_APT_CMD_RE = re.compile(
-    r"(?:^|[;&|]\s*)((?:sudo\s+)?apt(?:-get)?\s+(?:update|install)\b[^\n;&|]*)",
+    r"(?:^|[;&|]\s*)((?:(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*)(?:sudo(?:\s+-[A-Za-z]+)*\s+)?(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*)apt(?:-get)?\s+(?:update|install)\b[^\n;&|]*)",
     re.I,
 )
 _OFFLINE_GIT_CMD_RE = re.compile(
@@ -1265,13 +1265,62 @@ def normalize_repo_workflows(
         dropped_non_linux_jids: set[str] = set()
         skipped_scope_jids: set[str] = set()
 
+        effective_allowed_jids: set[str] | None = None
+        if allowed_jobs and wf_name in allowed_jobs:
+            effective_allowed_jids = {str(x) for x in allowed_jobs[wf_name]}
+            # Include transitive Linux build/artifact `needs:` dependencies of real test/build jobs
+            # (e.g. `test` needing `build-tests`), while NEVER reviving excluded change-gates
+            # (handled by `_stub_skipped_change_gates`) or deps of pure result-aggregator gates.
+            stack = list(effective_allowed_jids)
+            while stack:
+                cur_jid = stack.pop()
+                cur_job = jobs.get(cur_jid)
+                if not isinstance(cur_job, dict):
+                    continue
+                cur_steps_blob = json.dumps(cur_job.get("steps") or [], ensure_ascii=False)
+                cur_needs = cur_job.get("needs")
+                nlist = [cur_needs] if isinstance(cur_needs, str) else (list(cur_needs) if isinstance(cur_needs, list) else [])
+                is_cur_pure_gate = (
+                    len(nlist) >= 2
+                    and bool(re.search(r"needs\.[A-Za-z0-9_-]+\.result", cur_steps_blob))
+                    and not re.search(r"\b(?:pytest|cargo|go test|npm |pnpm |yarn |gradle|mvn|phpunit|ctest|unittest)\b", cur_steps_blob, re.I)
+                )
+                if is_cur_pure_gate:
+                    continue
+                cur_if = str(cur_job.get("if") or "")
+                for dep in nlist:
+                    dstr = str(dep)
+                    djob = jobs.get(dstr)
+                    if not isinstance(djob, dict) or dstr in effective_allowed_jids:
+                        continue
+                    if _is_non_linux_runner(djob.get("runs-on")):
+                        continue
+                    if isinstance(djob.get("uses"), str) and not djob["uses"].startswith("./"):
+                        continue
+                    if CLOUD_JOB_NAME_RE.search(dstr) or _job_uses_external_secrets(djob):
+                        continue
+                    d_blob = json.dumps(djob.get("steps") or [], ensure_ascii=False)
+                    # Skip change-detection / path-filter gates (stubbed later by `_stub_skipped_change_gates`)
+                    if re.search(r"(?:change|filter|path)", dstr, re.I) or "paths-filter" in d_blob or "actions/github-script@" in d_blob:
+                        continue
+                    # Only pull in genuine upstream build/artifact/prerequisite producers referenced by `cur_job`
+                    is_producer = (
+                        "upload-artifact" in d_blob
+                        or bool(re.search(rf"needs\.{re.escape(dstr)}\.result", cur_if))
+                        or bool(re.search(r"\b(?:build|compile|prepare|setup)\b", dstr, re.I))
+                    )
+                    if not is_producer:
+                        continue
+                    effective_allowed_jids.add(dstr)
+                    stack.append(dstr)
+
         for jid, job in jobs.items():
             if not isinstance(job, dict):
                 continue
             jrep: dict[str, Any] = {"job_id": jid, "status": "kept", "notes": []}
 
-            explicitly_allowed = bool(allowed_jobs and wf_name in allowed_jobs and jid in allowed_jobs[wf_name])
-            if allowed_jobs and wf_name in allowed_jobs and not explicitly_allowed:
+            explicitly_allowed = bool(effective_allowed_jids is not None and jid in effective_allowed_jids)
+            if effective_allowed_jids is not None and not explicitly_allowed:
                 skipped_scope_jids.add(jid)
                 jrep["status"] = "skipped_by_scope"
                 jrep["notes"].append("Excluded by job scope")
@@ -1584,15 +1633,33 @@ def normalize_repo_workflows(
 
         kept_ids = set(new_jobs.keys())
         for jid, nj in new_jobs.items():
+            dropped_deps: list[str] = []
             needs = nj.get("needs")
             if isinstance(needs, str) and needs not in kept_ids:
+                dropped_deps.append(needs)
                 del nj["needs"]
             elif isinstance(needs, list):
+                dropped_deps.extend(n for n in needs if n not in kept_ids)
                 filtered = [n for n in needs if n in kept_ids]
                 if filtered:
                     nj["needs"] = filtered
                 else:
                     del nj["needs"]
+            if dropped_deps and isinstance(nj.get("if"), str):
+                expr = nj["if"]
+                for dep in dropped_deps:
+                    dep_re = re.escape(str(dep))
+                    expr = re.sub(
+                        rf"needs\.{dep_re}\.result\s*==\s*['\"]success['\"]",
+                        "true",
+                        expr,
+                    )
+                    expr = re.sub(
+                        rf"needs\.{dep_re}\.result\s*!=\s*['\"]failure['\"]",
+                        "true",
+                        expr,
+                    )
+                nj["if"] = expr
 
         if not new_jobs:
             wf_entry["status"] = "dropped"

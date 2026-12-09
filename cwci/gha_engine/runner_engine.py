@@ -96,13 +96,88 @@ class EnginePaths:
         )
 
 
+_OFFLINE_ENV_SH = """# Auto-sourced via BASH_ENV inside offline verifier job containers (CrossWorkFlowCI Engine B)
+for _cwci_pv in http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY; do
+  if [ -z "${!_cwci_pv:-}" ]; then
+    unset "$_cwci_pv"
+  fi
+done
+unset _cwci_pv
+if [ -d /_cwci_offline_bin ]; then
+  case ":$PATH:" in
+    *:/_cwci_offline_bin:*) ;;
+    *) export PATH="/_cwci_offline_bin:$PATH" ;;
+  esac
+fi
+"""
+
+_OFFLINE_APT_SHIM = """#!/usr/bin/env bash
+cmd="$(basename "$0")"
+has_deb=0
+is_net_op=0
+for arg in "$@"; do
+  case "$arg" in
+    *.deb) has_deb=1 ;;
+    update|install|upgrade|dist-upgrade|full-upgrade) is_net_op=1 ;;
+  esac
+done
+if [ "$is_net_op" = "1" ] && [ "$has_deb" = "0" ]; then
+  echo "[cwci offline R4] skipped pre-baked $cmd $*"
+  exit 0
+fi
+exec "/usr/bin/$cmd" "$@"
+"""
+
+_OFFLINE_SUDO_SHIM = """#!/usr/bin/env bash
+args=("$@")
+i=0
+n=${#args[@]}
+while [ "$i" -lt "$n" ]; do
+  arg="${args[$i]}"
+  case "$arg" in
+    -u|-g|-C|-h|-p|-r|-t|-T|-U) i=$((i + 2)) ;;
+    -*) i=$((i + 1)) ;;
+    *=*) i=$((i + 1)) ;;
+    apt|apt-get|/usr/bin/apt|/usr/bin/apt-get)
+      base="$(basename "$arg")"
+      shift $((i + 1))
+      exec "/_cwci_offline_bin/$base" "$@"
+      ;;
+    *) break ;;
+  esac
+done
+if [ -x /opt/harbor-sudo ]; then
+  exec /opt/harbor-sudo "$@"
+fi
+exec /usr/bin/sudo "$@"
+"""
+
+
+def _ensure_offline_runtime_helpers(shared_work_root: Path) -> tuple[Path, Path]:
+    env_sh = shared_work_root / "_cwci_offline_env.sh"
+    bin_dir = shared_work_root / "_cwci_offline_bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    if not env_sh.exists() or env_sh.read_text(encoding="utf-8", errors="ignore") != _OFFLINE_ENV_SH:
+        env_sh.write_text(_OFFLINE_ENV_SH, encoding="utf-8")
+        env_sh.chmod(0o644)
+    for name, body in (("apt-get", _OFFLINE_APT_SHIM), ("apt", _OFFLINE_APT_SHIM), ("sudo", _OFFLINE_SUDO_SHIM)):
+        p = bin_dir / name
+        if not p.exists() or p.read_text(encoding="utf-8", errors="ignore") != body:
+            p.write_text(body, encoding="utf-8")
+            p.chmod(0o755)
+    return env_sh, bin_dir
+
+
 def ensure_airgap_docker_shim(paths: EnginePaths) -> Path:
     """Write hardened airgap_docker_shim enforcing --internal networks, offline pulls, resource caps, and labels."""
+    offline_env_sh, offline_bin_dir = _ensure_offline_runtime_helpers(paths.shared_work_root)
     shim = paths.shim_dir / "docker"
     script = f"""#!/usr/bin/env bash
 # Hermetic Air-Gap Docker Shim for Official Microsoft actions/runner (CrossWorkFlowCI Engine B)
 REAL_DOCKER="/usr/bin/docker"
 FAST_INNODB_CNF="{paths.fast_innodb_shared_path}"
+OFFLINE_ENV_SH="{offline_env_sh}"
+OFFLINE_BIN_DIR="{offline_bin_dir}"
 RUN_LABEL="${{CWCI_GHA_RUN_ID:-unknown}}"
 JOB_CPUS="${{CWCI_GHA_JOB_CPUS:-24}}"
 JOB_MEM="${{CWCI_GHA_JOB_MEMORY:-16g}}"
@@ -141,6 +216,9 @@ elif [ "${{1:-}}" = "create" ]; then
   extra_args=(--label cwci.gha=1 --label "cwci.gha.run=$RUN_LABEL" --cpus "$JOB_CPUS" --memory "$JOB_MEM" --sysctl net.ipv6.conf.lo.disable_ipv6=0 --security-opt seccomp=unconfined)
   if [ "$is_job_img" = "1" ]; then
     extra_args+=(--cap-drop=DAC_OVERRIDE --cap-drop=DAC_READ_SEARCH)
+    if [ -f "$OFFLINE_ENV_SH" ] && [ -d "$OFFLINE_BIN_DIR" ]; then
+      extra_args+=(-v "${{OFFLINE_ENV_SH}}:/_cwci_offline_env.sh:ro" -v "${{OFFLINE_BIN_DIR}}:/_cwci_offline_bin:ro" -e "BASH_ENV=/_cwci_offline_env.sh")
+    fi
   fi
   if [ -n "${{CWCI_GHA_JOB_CACHE_DIR:-}}" ] && [ -d "${{CWCI_GHA_JOB_CACHE_DIR}}" ]; then
     extra_args+=(-v "${{CWCI_GHA_JOB_CACHE_DIR}}:/_cwci_job_cache")

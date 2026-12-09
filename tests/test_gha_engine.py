@@ -3872,6 +3872,70 @@ jobs:
         self.assertIsNotNone(auditor.COMPILE_SYNTAX_EASY_LOG_RE.search("src/app.ts(12,5): error TS2322: Type 'string' is not assignable"))
         self.assertIsNone(auditor.COMPILE_SYNTAX_EASY_LOG_RE.search("AssertionError: expected transaction isolation level SERIALIZABLE, got READ COMMITTED"))
 
+    def test_v769_oracle_needs_closure_empty_proxy_unset_and_offline_apt_shim(self) -> None:
+        import os
+        import subprocess
+        import tempfile
+        from cwci.gha_engine import normalizer, runner_engine
+
+        # 1. allowed_jobs expands transitive Linux `needs:` (kividb build-tests -> test) and rewrites dropped non-Linux dep if-guard
+        wf_txt = (
+            "name: CI\non: push\njobs:\n"
+            "  build-tests:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - run: cargo test --no-run\n"
+            "  macos-check:\n"
+            "    runs-on: macos-latest\n"
+            "    steps:\n"
+            "      - run: echo macos\n"
+            "  test:\n"
+            "    needs: [build-tests, macos-check]\n"
+            "    if: \"!cancelled() && needs.build-tests.result == 'success' && needs.macos-check.result == 'success'\"\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - run: DEBIAN_FRONTEND=noninteractive sudo -E apt-get update && cargo test\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "src"
+            (src / ".github" / "workflows").mkdir(parents=True)
+            (src / ".github" / "workflows" / "ci.yml").write_text(wf_txt, encoding="utf-8")
+            out = Path(td) / "norm"
+            normalizer.normalize_repo_workflows(
+                src, out, allowed_workflows=["ci.yml"], allowed_jobs={"ci.yml": ["test"]}, action_mirror_mode="passthrough"
+            )
+            doc = normalizer._yaml_load((out / "ci.yml").read_text(encoding="utf-8"))
+            self.assertIn("build-tests", doc["jobs"])
+            self.assertNotIn("macos-check", doc["jobs"])
+            self.assertEqual(doc["jobs"]["test"]["needs"], ["build-tests"])
+            self.assertIn("needs.build-tests.result == 'success'", doc["jobs"]["test"]["if"])
+            self.assertNotIn("needs.macos-check.result", doc["jobs"]["test"]["if"])
+            self.assertIn("pre-baked toolchain/pkg skipped", doc["jobs"]["test"]["steps"][0]["run"])
+
+        # 2. Offline runtime helpers unset empty HTTP_PROXY (fixes Node undici `Proxy uri is mandatory`) and shim apt-get/sudo
+        with tempfile.TemporaryDirectory() as td:
+            sw = Path(td)
+            env_sh, bin_dir = runner_engine._ensure_offline_runtime_helpers(sw)
+            self.assertTrue(env_sh.is_file())
+            self.assertTrue((bin_dir / "apt-get").is_file())
+            self.assertTrue((bin_dir / "sudo").is_file())
+            # Verify empty HTTP_PROXY is unset while non-empty custom proxy is preserved
+            test_env = {**os.environ, "BASH_ENV": str(env_sh), "HTTP_PROXY": "", "http_proxy": "", "HTTPS_PROXY": "http://127.0.0.1:9999"}
+            cp = subprocess.run(
+                ["bash", "-c", 'python3 -c "import os; print(\'HTTP_PROXY\' in os.environ, os.environ.get(\'HTTPS_PROXY\'))"'],
+                env=test_env, capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(cp.stdout.strip(), "False http://127.0.0.1:9999")
+            # Verify apt-get shim skips update/install cleanly
+            cp2 = subprocess.run(
+                [str(bin_dir / "apt-get"), "update", "-qq"],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertIn("skipped pre-baked apt-get", cp2.stdout)
+            # Verify bash syntax of sudo shim
+            chk = subprocess.run(["bash", "-n", str(bin_dir / "sudo")], capture_output=True, text=True)
+            self.assertEqual(chk.returncode, 0, chk.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
