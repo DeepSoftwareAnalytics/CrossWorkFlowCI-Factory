@@ -114,6 +114,7 @@ def check_local() -> dict:
     # Published tasks
     pub_dir = REPO_DIR / "harbor_tasks"
     pub_names = sorted(p.name for p in pub_dir.iterdir() if p.is_dir()) if pub_dir.exists() else []
+    info["published_names"] = pub_names
     info["published_count"] = len(pub_names)
     info["published_latest"] = pub_names[-5:]
 
@@ -267,6 +268,7 @@ if 0 <= out["disk_dind_ram_gb"] < 25:
 # Published tasks
 pub_dir = REPO / "harbor_tasks"
 pub_names = sorted(p.name for p in pub_dir.iterdir() if p.is_dir()) if pub_dir.exists() else []
+out["published_names"] = pub_names
 out["published_count"] = len(pub_names)
 out["published_latest"] = pub_names[-5:]
 
@@ -511,6 +513,18 @@ def main() -> int:
                   f" | new unbuilt with source {loc.get('new_unbuilt_sources_ready')}/{rem.get('new_unbuilt_sources_ready')}"
                   f" | local free {loc.get('disk_sdc_gb')} GiB | eval containers {len(rem.get('eval_dind_running', []))}"
                   f" | alerts {', '.join(reasons) or 'none'}\n")
+    try:
+        previous = json.loads(STATE_OUT.read_bytes())
+    except (ValueError, OSError):
+        previous = {}
+    with PATROL_LOG_MD.open("a", encoding="utf-8") as log:
+        for name, snapshot in (("local", loc), ("remote", rem)):
+            before = previous.get(name, {}).get("published_names")
+            if before is not None:
+                for slug in sorted(set(snapshot.get("published_names", [])) - set(before)):
+                    log.write(f"- {ts} | {name} 新入库 {slug}\n")
+            for action in snapshot.get("actions", []):
+                log.write(f"- {ts} | {name} {action}\n")
     STATE_OUT.parent.mkdir(parents=True, exist_ok=True)
     STATE_OUT.write_text(
         json.dumps(

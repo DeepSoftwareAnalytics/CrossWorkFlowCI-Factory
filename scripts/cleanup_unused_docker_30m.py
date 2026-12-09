@@ -34,21 +34,25 @@ REMOTE_DOCKER_SOCK = "unix:///mnt/sda/home/jiangty9/CrossWorkflowCIBench/dind/so
 
 
 def _run_local_cleanup(dry_run: bool = False) -> dict:
+    os.environ["CWCI_GC_STOPPED_ONLY"] = "1"
+    os.environ["DOCKER_HOST"] = "unix:///var/run/docker.sock"
+    os.environ.pop("DOCKER_CONTEXT", None)
     from cwci import gc
 
+    subprocess.run(["docker", "version", "--format", "{{.Server.Version}}"], check=True, capture_output=True, timeout=15)
     report = gc.run_gc_cycle(LOCAL_STATE_DIR, dry_run=dry_run)
     if not dry_run:
         # Prune ONLY dangling (<none>) images and BuildKit cache older than 30m (never `-a`!)
-        subprocess.run(["docker", "image", "prune", "-f"], capture_output=True, timeout=60)
+        subprocess.run(["docker", "image", "prune", "-f"], capture_output=True, check=True, timeout=120)
         subprocess.run(
             ["docker", "builder", "prune", "-f", "--filter", "until=30m", "--keep-storage", "8GB"],
             capture_output=True,
-            timeout=60,
+            check=True, timeout=120,
         )
         subprocess.run(
             ["docker", "network", "prune", "-f", "--filter", "label=cwci.gha=1", "--filter", "until=30m"],
             capture_output=True,
-            timeout=30,
+            check=True, timeout=30,
         )
     df = subprocess.run(["df", "-h", "/"], capture_output=True, text=True, timeout=15)
     report["host_root_df"] = df.stdout.splitlines()[-1].strip() if df.returncode == 0 and df.stdout.strip() else ""
@@ -58,16 +62,16 @@ def _run_local_cleanup(dry_run: bool = False) -> dict:
 def _run_remote_cleanup(dry_run: bool = False) -> dict:
     dry_flag = " --dry-run" if dry_run else ""
     remote_cmd = (
-        f"export DOCKER_HOST={REMOTE_DOCKER_SOCK} HARDCI_STATE_DIR={REMOTE_STATE}; "
-        f"cd {REMOTE_REPO} && "
+        f"set -e; unset DOCKER_CONTEXT; export CWCI_GC_STOPPED_ONLY=1 DOCKER_HOST={REMOTE_DOCKER_SOCK} HARDCI_STATE_DIR={REMOTE_STATE}; "
+        f"cd {REMOTE_REPO}; docker version --format '{{{{.Server.Version}}}}' >/dev/null; "
         f"REPORT=$({REMOTE_PYTHON} -m cwci gc --state-dir {REMOTE_STATE}{dry_flag}); "
         + (
             ""
             if dry_run
             else (
-                "docker image prune -f >/dev/null 2>&1 || true; "
-                "docker builder prune -f --filter until=30m --keep-storage 4GB >/dev/null 2>&1 || true; "
-                "docker network prune -f --filter label=cwci.gha=1 --filter until=30m >/dev/null 2>&1 || true; "
+                "docker image prune -f >/dev/null; "
+                "docker builder prune -f --filter until=30m --keep-storage 4GB >/dev/null; "
+                "docker network prune -f --filter label=cwci.gha=1 --filter until=30m >/dev/null; "
             )
         )
         + 'DDF=$(docker --host unix:///var/run/docker.sock exec hardci-dind-jiangty9 df -h /dind-ram 2>/dev/null | tail -n 1 || true); '
@@ -77,7 +81,7 @@ def _run_remote_cleanup(dry_run: bool = False) -> dict:
         ["ssh", "-o", "ConnectTimeout=10", REMOTE_HOST, remote_cmd],
         capture_output=True,
         text=True,
-        timeout=180,
+        timeout=360,
     )
     if res.returncode != 0:
         return {"error": (res.stderr or res.stdout or f"ssh rc={res.returncode}")[-400:]}
