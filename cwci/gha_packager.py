@@ -195,7 +195,7 @@ GHA_REPAIRABLE_STATUSES = {
 }
 MAX_SINGLE_BUILD_SEC = int(os.environ.get("CWCI_MAX_SINGLE_BUILD_SEC", "2700") or 2700)
 MAX_HEAVY_BUILD_SEC = int(os.environ.get("CWCI_MAX_HEAVY_BUILD_SEC", "2700") or 2700)
-MAX_GHA_REPAIR_ROUNDS = int(os.environ.get("CWCI_MAX_GHA_REPAIR_ROUNDS", "2") or 2)
+MAX_GHA_REPAIR_ROUNDS = 1
 MAX_GHA_SAME_SIG_RETRIES = 1
 
 GHA_REPAIR_SCHEMA: dict[str, Any] = {
@@ -4183,7 +4183,7 @@ def plan_gha_incremental_repair(
     *,
     now: float | None = None,
 ) -> dict[str, Any] | None:
-    """Plan up to 4 adaptive rounds of thin-layer `FROM <prev_tag>` repair (instant circuit-break on repeat error)."""
+    """Plan bounded adaptive rounds of thin-layer `FROM <prev_tag>` repair (instant circuit-break on repeat error)."""
     from cwci import packager as _packager
 
     now = time.time() if now is None else now
@@ -4205,6 +4205,7 @@ def plan_gha_incremental_repair(
         return None
     if prev_repair.get("built_from_fingerprint") == cur_fp:
         return None
+    max_rounds = int(os.getenv("CWCI_GHA_MAX_REPAIR_ROUNDS") or os.getenv("CWCI_MAX_GHA_REPAIR_ROUNDS") or MAX_GHA_REPAIR_ROUNDS)
     cur_round = int(prev_repair.get("round") or 0)
     seen_sigs = list(prev_repair.get("seen_error_signatures") or [])
 
@@ -4403,13 +4404,13 @@ def plan_gha_incremental_repair(
         save(repair_file, stop_doc)
         return stop_doc
 
-    if cur_round >= MAX_GHA_REPAIR_ROUNDS:
+    if cur_round >= max_rounds:
         stop_doc = {
             "round": cur_round,
             "built_from_fingerprint": cur_fp,
             "prev_tag": cur_tag,
             "offline_feasible": False,
-            "reason": f"max incremental repair rounds ({MAX_GHA_REPAIR_ROUNDS}) exhausted at {adm_status}",
+            "reason": f"max incremental repair rounds ({max_rounds}) exhausted at {adm_status}",
             "seen_error_signatures": seen_sigs + [cur_sig],
             "extra_apt_packages": [],
             "extra_build_cmds": [],
@@ -4427,7 +4428,7 @@ def plan_gha_incremental_repair(
     prev_cmds = list(prev_repair.get("extra_build_cmds") or [])
     delta_det_apts = [p for p in det_apts if p not in set(prev_apts)]
     delta_det_cmds = [c for c in det_cmds if c not in set(prev_cmds)]
-    if (delta_det_apts or delta_det_cmds) and cur_round < MAX_GHA_REPAIR_ROUNDS:
+    if (delta_det_apts or delta_det_cmds):
         out_doc = {
             "round": cur_round + 1,
             "built_from_fingerprint": cur_fp,
@@ -4447,6 +4448,12 @@ def plan_gha_incremental_repair(
         save(repair_file, out_doc)
         return out_doc
 
+    if adm_status == "nop_offline_env_error":
+        if os.getenv("CWCI_MODEL_BUILD_SKIP_NOP_OFFLINE_LLM", "1") != "0":
+            return None
+    elif adm_status not in {"oracle_unexpected_reward", "oracle_fail"} and not row.get("golden_domain"):
+        return None
+
     if ask_fn is None:
         return None
 
@@ -4457,7 +4464,7 @@ def plan_gha_incremental_repair(
 
     prompt = (
         "Diagnose why this air-gapped Ubuntu 24.04 GitHub Actions container environment failed "
-        f"({adm_status}, round {cur_round + 1}/{MAX_GHA_REPAIR_ROUNDS}) and propose ONLY clean system/toolchain/cache "
+        f"({adm_status}, round {cur_round + 1}/{max_rounds}) and propose ONLY clean system/toolchain/cache "
         "additions so real CI executes offline.\n"
         "STRICT RULES:\n"
         "1. NEVER modify repository source code, tests, assertions, or primary workflows.\n"

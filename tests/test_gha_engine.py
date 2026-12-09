@@ -1100,9 +1100,8 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
 
     def test_v6_adaptive_4round_repair_and_nonblocking_aux_workflow_autoprune(self):
         from cwci import auditor
-        from cwci.gha_packager import MAX_GHA_REPAIR_ROUNDS, plan_gha_incremental_repair
+        from cwci.gha_packager import plan_gha_incremental_repair
 
-        self.assertEqual(MAX_GHA_REPAIR_ROUNDS, 2)
         with tempfile.TemporaryDirectory() as td:
             store = Path(td) / "store"
             build = store / "builds" / "org__repo" / ("a" * 40 + ".." + "b" * 40)
@@ -1180,6 +1179,12 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             )
             (ev_dir2 / "admission.json").write_text(json.dumps({"status": "oracle_unexpected_reward"}), encoding="utf-8")
 
+            admission = ev_dir2 / "admission.json"
+            admission.write_text(json.dumps({"status": "nop_offline_env_error"}))
+            with patch.object(auditor, "STORE", store):
+                self.assertIsNone(plan_gha_incremental_repair(row, build, self.fail))
+            admission.write_text(json.dumps({"status": "oracle_unexpected_reward"}))
+
             with patch.object(auditor, "STORE", store):
                 rep2 = plan_gha_incremental_repair(
                     row,
@@ -1223,7 +1228,7 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             )
             (ev_dir3 / "admission.json").write_text(json.dumps({"status": "oracle_unexpected_reward"}), encoding="utf-8")
 
-            with patch.object(auditor, "STORE", store):
+            with patch.object(auditor, "STORE", store), patch.dict("os.environ", {"CWCI_GHA_MAX_REPAIR_ROUNDS": "2"}):
                 rep2b = plan_gha_incremental_repair(
                     row,
                     build,

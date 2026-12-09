@@ -84,6 +84,7 @@ def ask(prompt, schema):
                     sub_env["https_proxy"] = model_proxy
                     sub_env["HTTP_PROXY"] = model_proxy
                     sub_env["HTTPS_PROXY"] = model_proxy
+                effort = os.environ.get("CWCI_CODEX_REASONING_EFFORT", "low").strip() or "low"
                 cmd = [
                     cli,
                     "exec",
@@ -91,6 +92,7 @@ def ask(prompt, schema):
                     "--ephemeral",
                     "--disable", "shell_tool",
                     "-c", "mcp_servers={}",
+                    "-c", f"model_reasoning_effort={effort}",
                     "-s",
                     "read-only",
                     "--output-schema",

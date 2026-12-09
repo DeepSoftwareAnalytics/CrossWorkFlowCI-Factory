@@ -1286,6 +1286,7 @@ jobs:
         self.assertEqual(res["decision"], "hard")
         self.assertEqual(captured["cmd"][0], "/usr/local/bin/codex")
         self.assertEqual(captured["cmd"][1], "exec")
+        self.assertIn("model_reasoning_effort=low", captured["cmd"])
         self.assertIn("--output-schema", captured["cmd"])
         self.assertNotIn("-m", captured["cmd"])
         self.assertIn("check this diff", captured["input"])
