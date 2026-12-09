@@ -2029,8 +2029,6 @@ def run_image_queue(follow, *, workers_override=None, boost=False):
                     best_cap = max(best_cap, 3 if sibling_ready_cache.get(best_repo) else 2)
                 if active_repos.get(best_repo, 0) >= best_cap:
                     break
-                if has_idle_repo and active_repos.get(best_repo, 0) > 0:
-                    break
                 pending_rows.remove(best)
                 row, key, stamp, _, _, _ = best
                 dispatch_count += 1
