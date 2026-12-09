@@ -4768,6 +4768,23 @@ def build_gha_image(
             save(receipt, out)
             return out
 
+    if not (dest / "wrong").is_dir():
+        stale_src = dest / "source-status.json"
+        if stale_src.is_file():
+            try:
+                stale_src.unlink()
+            except OSError:
+                pass
+        out = dict(
+            pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src.get("trees") or {},
+            recipe="gha-runner", state="build_failed", attempt=0,
+            retry_after=time.time() + 60,
+            reason="missing_source_trees (wrong/right directory absent; invalidated stale source-status.json)",
+            updated=time.time(),
+        )
+        save(receipt, out)
+        return out
+
     optional_siblings: dict[str, list[str]] = {}
     primary_wfs, jobs_map, historical_fragments = select_target_workflows_and_jobs(
         dest, row, candidates, scope, optional_siblings_out=optional_siblings,
@@ -5267,7 +5284,8 @@ def build_gha_image(
                         common["reused_sibling_base"] = sibling_tag
                         log.write(f"[cwci-gha] Reusing warm same-repo sibling base image {sibling_tag} (0s toolchains, warm dep caches!)\n")
                     else:
-                        tc_timeout = min(600, _rem_build_sec(360))
+                        tc_cfg = int(os.environ.get("CWCI_TOOLCHAINS_BUILD_TIMEOUT", "1080") or 1080)
+                        tc_timeout = min(tc_cfg, _rem_build_sec(360))
                         try:
                             subprocess.run(
                                 ["docker", "build", "--pull=false", "--progress=plain", "--target", "toolchains",
@@ -5280,7 +5298,7 @@ def build_gha_image(
                                 subprocess.run(
                                     ["docker", "build", "--pull=false", "--target", "toolchains",
                                      "-t", base_tag, str(context)],
-                                    stdout=log, stderr=subprocess.STDOUT, check=True, timeout=min(600, _rem_build_sec(360)),
+                                    stdout=log, stderr=subprocess.STDOUT, check=True, timeout=min(tc_cfg, _rem_build_sec(360)),
                                     env={**os.environ, "DOCKER_BUILDKIT": "0"},
                                 )
                             except subprocess.CalledProcessError:
@@ -5288,7 +5306,7 @@ def build_gha_image(
                                 subprocess.run(
                                     ["docker", "build", "--pull=false", "--no-cache", "--target", "toolchains",
                                      "-t", base_tag, str(context)],
-                                    stdout=log, stderr=subprocess.STDOUT, check=True, timeout=min(720, _rem_build_sec(300)),
+                                    stdout=log, stderr=subprocess.STDOUT, check=True, timeout=min(tc_cfg, _rem_build_sec(300)),
                                     env={**os.environ, "DOCKER_BUILDKIT": "0"},
                                 )
                         rec_ctx = package / "gha-rec-base"
@@ -5307,7 +5325,7 @@ def build_gha_image(
                         )
                         subprocess.run(
                             ["docker", "build", "--pull=false", "--progress=plain", "-t", base_tag, str(rec_ctx)],
-                            stdout=log, stderr=subprocess.STDOUT, check=True, timeout=min(90, _rem_build_sec(150)), env=build_env,
+                            stdout=log, stderr=subprocess.STDOUT, check=True, timeout=min(600, _rem_build_sec(150)), env=build_env,
                         )
                     rec_wall_budget = _rem_build_sec(90)
                     default_rc_to = "2100" if is_heavy_hard_task else "1800"

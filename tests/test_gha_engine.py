@@ -942,6 +942,23 @@ jobs:
             self.assertIsNotNone(gha_packager._private_git_submodule_reason(gm_dest, {}))
             (gm_dest / "wrong" / ".gitmodules").write_text("[submodule \"pub\"]\n\turl = https://github.com/org/public.git\n")
             self.assertIsNone(gha_packager._private_git_submodule_reason(gm_dest, {}))
+        with tempfile.TemporaryDirectory() as ms_td:
+            ms_dest = Path(ms_td)
+            (ms_dest / "source-status.json").write_text('{"state": "sources_ready"}')
+            res = gha_packager.build_gha_image(
+                {"repository": "kividbio/kividb", "wrong": "aaaa1111", "right": "bbbb2222", "workflows": {}},
+                ms_dest,
+                {"trees": {}},
+                [],
+                {},
+                lambda *a, **k: "",
+                "fp1",
+                "cv1",
+            )
+            self.assertEqual(res.get("state"), "build_failed")
+            self.assertEqual(res.get("attempt"), 0)
+            self.assertIn("missing_source_trees", res.get("reason", ""))
+            self.assertFalse((ms_dest / "source-status.json").exists())
 
     def test_gc_reap_containers_never_kills_eval_container_with_inherited_record_label(self):
         from datetime import datetime, timezone, timedelta
