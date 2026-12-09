@@ -102,6 +102,23 @@ class TestStabilityGates(unittest.TestCase):
             content.mkdir(parents=True)
             (content / "tarball").touch()
             subprocess.run(cmd, env=env, check=True)
+            # An unrelated tarball must not satisfy a pinned registry dependency.
+            import base64
+            import hashlib
+            digest = hashlib.sha512(b"fixture").digest()
+            dep = {"version": "1.0.0", "resolved": "https://example.invalid/pkg.tgz",
+                   "integrity": "sha512-" + base64.b64encode(digest).decode()}
+            (root / "package-lock.json").write_text(json.dumps({"packages": {"node_modules/pkg": dep}}))
+            self.assertNotEqual(subprocess.run(cmd, env=env, capture_output=True).returncode, 0)
+            key = digest.hex()
+            cached = content / "sha512" / key[:2] / key[2:4] / key[4:]
+            cached.parent.mkdir(parents=True)
+            cached.write_bytes(b"fixture")
+            subprocess.run(cmd, env=env, check=True)
+            cached.unlink()
+            dep.update(optional=True, os=["darwin"])
+            (root / "package-lock.json").write_text(json.dumps({"dependencies": {"pkg": dep}}))
+            subprocess.run(cmd, env=env, check=True)
 
     def test_auxiliary_selection_depends_on_historical_failures_and_needs(self):
         import yaml

@@ -955,6 +955,33 @@ if [[ $1 == check || $1 == repair ]]; then
                             # npm dry-run can succeed with zero cached tarballs.
                             if grep -Eq '"resolved"[[:space:]]*:[[:space:]]*"https?://' package-lock.json; then
                                 [[ -n $(find /opt/npm-cache/_cacache/content-v2 -type f -print -quit 2>/dev/null) ]] || exit 1
+                                node - /opt/npm-cache/_cacache/content-v2 <<'CHECK_NPM_LOCK'
+const fs = require('fs');
+const path = require('path');
+const lock = JSON.parse(fs.readFileSync('package-lock.json', 'utf8'));
+const accepts = (values, value) => !values || (!values.includes('!' + value) &&
+    (values.every(v => v.startsWith('!')) || values.includes(value)));
+const libc = process.platform === 'linux' && process.report.getReport().header.glibcVersionRuntime ? 'glibc' : 'musl';
+function check(pkg) {
+    if (!pkg || pkg.inBundle || pkg.bundled || !/^https?:/.test(pkg.resolved || '')) return;
+    if (!accepts(pkg.os, process.platform) || !accepts(pkg.cpu, process.arch) || !accepts(pkg.libc, libc)) return;
+    // npm can legitimately omit an optional package without platform metadata.
+    if (pkg.optional && !pkg.os && !pkg.cpu && !pkg.libc) return;
+    const sri = (pkg.integrity || '').split(/\s+/).map(s => /^(sha(?:1|256|384|512))-([A-Za-z0-9+/=]+)$/.exec(s)).filter(Boolean);
+    if (sri.length && !sri.some(([, algo, base64]) => {
+        const hex = Buffer.from(base64, 'base64').toString('hex');
+        return fs.existsSync(path.join(process.argv[2], algo, hex.slice(0, 2), hex.slice(2, 4), hex.slice(4)));
+    })) {
+        console.error('[cwci-warm-smoke] missing locked npm tarball', pkg.name || '', pkg.version || '');
+        process.exit(1);
+    }
+}
+function legacy(deps) {
+    for (const pkg of Object.values(deps || {})) { check(pkg); legacy(pkg.dependencies); }
+}
+if (lock.packages) Object.values(lock.packages).forEach(check);
+else legacy(lock.dependencies);
+CHECK_NPM_LOCK
                             fi
                             npm ci --offline --dry-run --ignore-scripts --no-audit --cache /opt/npm-cache ;;
                         npm:repair) npm ci --ignore-scripts --no-audit --cache /opt/npm-cache --registry=https://registry.npmjs.org ;;
