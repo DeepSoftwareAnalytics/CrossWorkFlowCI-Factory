@@ -908,6 +908,8 @@ jobs:
         record_source = inspect.getsource(gha_packager.record_once_freeze_image)
         self.assertIn("ENV NPM_CONFIG_REGISTRY=", record_source)
         self.assertIn("ENV npm_config_registry=", record_source)
+        self.assertIn("DOTNET_PROCESSOR_COUNT=4", record_source)
+        self.assertIn("Fatal error. ResumeThread failed", record_source)
         self.assertIn("pnpm fetch --store-dir=/opt/npm-cache/pnpm-store", record_source)
         incremental_source = inspect.getsource(gha_packager.build_gha_incremental_overlay)
         self.assertIn("NPM_CONFIG_REGISTRY=", incremental_source)

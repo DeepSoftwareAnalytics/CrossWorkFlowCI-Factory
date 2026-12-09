@@ -2978,6 +2978,7 @@ def record_once_freeze_image(
             "-e", "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1",
             "-e", "DOTNET_gcServer=0",
             "-e", "DOTNET_GCHeapCount=4",
+            "-e", "DOTNET_PROCESSOR_COUNT=4",
             "-e", "DOTNET_GCHeapHardLimit=0x100000000",
             "-e", "DOTNET_EnableWriteXorExecute=0",
             "-e", "DOTNET_EnableDiagnostics=0",
@@ -3032,7 +3033,7 @@ def record_once_freeze_image(
             ])
 
         docker_cmd.extend([base_tag, "sleep", str(max(5400, int(timeout_sec) + 1800))])
-        subprocess.run(docker_cmd, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=90)
+        subprocess.run(docker_cmd, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=240)
 
         record_script = f"""set -uo pipefail
 {IMPORT_DEPENDENCY_SEED}
@@ -3482,6 +3483,8 @@ echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitiz
             prim_wfs = [w for w in (kept_wfs or ()) if w not in aux_set]
             prim_failed = False
             dropped_siblings: dict[str, list[str]] = {}
+            if "Fatal error. ResumeThread failed" in rc_txt or "timeout: the monitored command dumped core" in rc_txt:
+                raise RuntimeError("transient_runner_dotnet_crash: Runner.Client core-dumped during Record-Once")
             if "TemplateValidationException" in rc_txt or "Workflow " not in rc_txt:
                 prim_failed = True
             else:
