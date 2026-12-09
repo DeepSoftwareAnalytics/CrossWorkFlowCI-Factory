@@ -3073,7 +3073,7 @@ def record_once_freeze_image(
             if java_opts:
                 docker_cmd.extend(["-e", f"JAVA_TOOL_OPTIONS={java_opts}"])
         if ms.get("pypi_index"):
-            docker_cmd.extend(["-e", f"PIP_INDEX_URL={ms['pypi_index']}", "-e", f"UV_DEFAULT_INDEX={ms['pypi_index']}"])
+            docker_cmd.extend(["-e", f"PIP_INDEX_URL={ms['pypi_index']}", "-e", f"UV_DEFAULT_INDEX={ms['pypi_index']}", "-e", "UV_HTTP_TIMEOUT=120"])
         if ms.get("npm_registry"):
             docker_cmd.extend([
                 "-e", f"npm_config_registry={ms['npm_registry']}",
@@ -3608,6 +3608,7 @@ echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitiz
                     r"(?:curl:\s*\((?:6|7|28|35|52|56)\)|SSL_ERROR_SYSCALL|Could not resolve host|"
                     r"Connection reset by peer|TLS handshake timeout|ECONNRESET|ETIMEDOUT|"
                     r"502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout|"
+                    r"Failed to fetch:.*https?://|error sending request for url|"
                     r"An action could not be found at the URI 'http://127\.0\.0\.1:18991/)",
                     rc_txt,
                     re.IGNORECASE,
@@ -3933,7 +3934,7 @@ def build_gha_incremental_overlay(
             if java_opts:
                 docker_cmd.extend(["-e", f"JAVA_TOOL_OPTIONS={java_opts}"])
         if ms.get("pypi_index"):
-            docker_cmd.extend(["-e", f"PIP_INDEX_URL={ms['pypi_index']}", "-e", f"UV_DEFAULT_INDEX={ms['pypi_index']}"])
+            docker_cmd.extend(["-e", f"PIP_INDEX_URL={ms['pypi_index']}", "-e", f"UV_DEFAULT_INDEX={ms['pypi_index']}", "-e", "UV_HTTP_TIMEOUT=120"])
         if ms.get("npm_registry"):
             docker_cmd.extend(["-e", f"npm_config_registry={ms['npm_registry']}", "-e", f"NPM_CONFIG_REGISTRY={ms['npm_registry']}"])
         docker_cmd.extend([prev_tag, "sleep", str(max(1800, timeout_sec + 600))])
