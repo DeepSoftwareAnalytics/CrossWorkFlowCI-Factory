@@ -1485,7 +1485,7 @@ _OFFLINE_HAZARD = re.compile(
     r"|\b(?:nvidia-smi|nvcc|cuda[-_ ]?toolkit|rocm-smi|hipcc|insmod|bpftool|libbpf|/dev/kvm|qemu-system-)\b|nvidia/cuda"
     r"|\bbazel(?:isk)?\b[^\n]*--remote_executor|\brbe-west\b|remote_cache=grpcs://"
     r"|\belectron-(?:builder|winstaller)\b|\bplaywright\s+install\b|\bsherpa-onnx\b"
-    r"|\b(?:xvfb-run|aqt\s+install-qt|qt5-default|qt6-base-dev|libqt[56]|pyqt[56]|pyside[26]|libwebkit2gtk|libgtk-[34]-dev)\b"
+    r"|\b(?:xvfb-run|aqt\s+install-qt|qt5-default|qt6-base-dev|libqt[56]|pyqt[56]|pyside[26])\b"
     r"|jurplel/install-qt-action|tauri-apps/tauri-action|cypress-io/github-action"
     r"|mcr\.microsoft\.com/mssql|\belasticsearch\b"
     r"|\.dkr\.ecr\.|gcr\.io/[^/\s]+/|pkg\.dev/|azurecr\.io/"

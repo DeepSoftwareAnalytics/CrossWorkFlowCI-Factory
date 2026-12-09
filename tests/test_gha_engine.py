@@ -929,6 +929,7 @@ jobs:
         ]:
             self.assertIn(needle, gha_packager._job_hazard(bad_job) or "")
         self.assertIsNone(gha_packager._job_hazard({"runs-on": "ubuntu-latest", "services": {"pg": {"image": "postgres:16"}}, "steps": [{"run": "cargo test"}]}))
+        self.assertIsNone(gha_packager._job_hazard({"runs-on": "ubuntu-latest", "steps": [{"run": "sudo apt install -y libgtk-4-dev && go test ./..."}]}))
         self.assertTrue(gha_packager._is_unrunnable_static_runner("self-hosted"))
         self.assertTrue(gha_packager._is_unrunnable_static_runner(["self-hosted", "linux", "gpu"]))
         self.assertTrue(gha_packager._is_unrunnable_static_runner("macos-14"))
