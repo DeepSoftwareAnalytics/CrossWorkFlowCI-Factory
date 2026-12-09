@@ -1,0 +1,453 @@
+diff --git a/internal/sub/controller.go b/internal/sub/controller.go
+index d229fc3..24f7e75 100644
+--- a/internal/sub/controller.go
++++ b/internal/sub/controller.go
+@@ -57,6 +57,7 @@ type cachedSubTemplate struct {
+ 
+ // SUBController handles HTTP requests for subscription links and JSON configurations.
+ type SUBController struct {
++	fetchCursors        subscriptionFetchCursors
+ 	subTitle            string
+ 	subSupportUrl       string
+ 	subProfileMode      string
+@@ -543,7 +544,7 @@ func (a *SUBController) subs(c *gin.Context) {
+ 	subId := c.Param("subid")
+ 	scheme, host, hostWithPort, _ := a.subService.ResolveRequest(c)
+ 	subReq := a.subService.ForRequest(host)
+-	subReq.fetchObservation = newSubscriptionFetchObservation()
++	subReq.fetchObservation = a.fetchCursors.observe(subId)
+ 	subReq.wireguardDevice = c.Query("wgDevice")
+ 	subReq.subscriptionBody = true
+ 	subReq.omitServerDescription = !IsHappClient(userAgent) && !IsIncyClient(userAgent)
+@@ -592,7 +593,10 @@ func (a *SUBController) recordSubscriptionFetch(c *gin.Context, observation *sub
+ 	if c.Request == nil || observation == nil || c.Request.Method != http.MethodGet || c.Writer.Status() != http.StatusOK {
+ 		return
+ 	}
+-	service.QueueSubscriptionFetch(c.Request.Context(), observation.generation, observation.identities, time.Now().UnixMilli(), observation.omitted)
++	last := service.QueueSubscriptionFetch(c.Request.Context(), observation.generation, observation.identities, time.Now().UnixMilli(), observation.omitted)
++	if observation.omitted > 0 && last > 0 {
++		a.fetchCursors.advance(observation, last)
++	}
+ }
+ 
+ func shouldAutoServeClash(autoDetect, clashEnabled, wantsHTML bool, userAgent string, userAgentRegex *regexp.Regexp) bool {
+@@ -893,7 +897,7 @@ func (a *SUBController) serveJson(c *gin.Context, alwaysReturnArray bool, conten
+ func (a *SUBController) serveJsonBody(c *gin.Context, alwaysReturnArray bool, contentType string, rawDownload bool) bool {
+ 	subId := c.Param("subid")
+ 	scheme, host, hostWithPort, _ := a.subService.ResolveRequest(c)
+-	observation := newSubscriptionFetchObservation()
++	observation := a.fetchCursors.observe(subId)
+ 	jsonSub, header, err := a.subJsonService.getJSON(subId, host, alwaysReturnArray, observation, c.Query("wgDevice"))
+ 	if err != nil {
+ 		writeSubError(c, err)
+@@ -951,7 +955,7 @@ func (a *SUBController) subClash(c *gin.Context, legacy bool) {
+ func (a *SUBController) serveClashBody(c *gin.Context, rawDownload bool, legacy bool) bool {
+ 	subId := c.Param("subid")
+ 	scheme, host, hostWithPort, _ := a.subService.ResolveRequest(c)
+-	observation := newSubscriptionFetchObservation()
++	observation := a.fetchCursors.observe(subId)
+ 	clashService := *a.subClashService
+ 	clashService.SubService = a.subClashService.SubService.ForWireguardDevice(c.Query("wgDevice"))
+ 	clashSub, header, err := clashService.getClash(subId, host, legacy, observation)
+diff --git a/internal/sub/inactive_external_sub_test.go b/internal/sub/inactive_external_sub_test.go
+index 072f043..f96a294 100644
+--- a/internal/sub/inactive_external_sub_test.go
++++ b/internal/sub/inactive_external_sub_test.go
+@@ -12,6 +12,7 @@ import (
+ 
+ 	"github.com/mhsanaei/3x-ui/v3/internal/database"
+ 	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
++	"github.com/mhsanaei/3x-ui/v3/internal/web/service"
+ 	"github.com/mhsanaei/3x-ui/v3/internal/xray"
+ )
+ 
+@@ -49,7 +50,7 @@ func TestInactiveExternalOnlySubRemainsKnownWithoutExposingLinks(t *testing.T) {
+ 
+ 	for _, state := range states {
+ 		t.Run(state.name, func(t *testing.T) {
+-			initSubDB(t)
++			initSubFetchDB(t)
+ 			subID := "external-" + state.name
+ 			email := state.name + "@example.com"
+ 			seedInactiveExternalOnlySub(t, subID, email, state.enabled, state.expiry)
+@@ -74,8 +75,11 @@ func TestInactiveExternalOnlySubRemainsKnownWithoutExposingLinks(t *testing.T) {
+ 					}
+ 					req := httptest.NewRequest(http.MethodGet, path, nil)
+ 					req.Host = "sub.example.com"
++					service.StartTrafficWriter()
++					t.Cleanup(service.StopTrafficWriter)
+ 					w := httptest.NewRecorder()
+ 					router.ServeHTTP(w, req)
++					service.StopTrafficWriter()
+ 
+ 					if w.Code != http.StatusOK {
+ 						t.Fatalf("status = %d, want 200; body=%s", w.Code, w.Body.String())
+diff --git a/internal/sub/service.go b/internal/sub/service.go
+index 273039b..aa50067 100644
+--- a/internal/sub/service.go
++++ b/internal/sub/service.go
+@@ -502,35 +502,6 @@ func (s *SubService) overlayInboundTunnelIdentity(inbound *model.Inbound, client
+ 	return out, nil
+ }
+ 
+-type subscriptionFetchObservation struct {
+-	generation uint64
+-	seen       map[int]struct{}
+-	identities []service.SubscriptionFetchIdentity
+-	omitted    int
+-}
+-
+-func newSubscriptionFetchObservation() *subscriptionFetchObservation {
+-	return &subscriptionFetchObservation{generation: database.ConnectionGeneration()}
+-}
+-
+-func (o *subscriptionFetchObservation) add(identity service.SubscriptionFetchIdentity) {
+-	if o == nil {
+-		return
+-	}
+-	if _, exists := o.seen[identity.ClientID]; exists {
+-		return
+-	}
+-	if len(o.identities) >= service.SubscriptionFetchLimit {
+-		o.omitted++
+-		return
+-	}
+-	if o.seen == nil {
+-		o.seen = make(map[int]struct{})
+-	}
+-	o.seen[identity.ClientID] = struct{}{}
+-	o.identities = append(o.identities, identity)
+-}
+-
+ // GetSubs retrieves subscription links for a given subscription ID and host.
+ func (s *SubService) GetSubs(subId string, host string) ([]string, []string, int64, xray.ClientTraffic, error) {
+ 	return s.ForRequest(host).getSubs(subId)
+diff --git a/internal/sub/sub_fetch_test.go b/internal/sub/sub_fetch_test.go
+index 82dbbdc..f1398a1 100644
+--- a/internal/sub/sub_fetch_test.go
++++ b/internal/sub/sub_fetch_test.go
+@@ -33,7 +33,7 @@ func TestRecordSubscriptionFetch(t *testing.T) {
+ 			}
+ 			service.StartTrafficWriter()
+ 			t.Cleanup(service.StopTrafficWriter)
+-			observation := newSubscriptionFetchObservation()
++			observation := controller.fetchCursors.observe("sub-alpha")
+ 			switch format {
+ 			case "links":
+ 				request := base.ForRequest("panel.example")
+diff --git a/internal/sub/subscription_fetch.go b/internal/sub/subscription_fetch.go
+new file mode 100644
+index 0000000..712fe28
+--- /dev/null
++++ b/internal/sub/subscription_fetch.go
+@@ -0,0 +1,79 @@
++package sub
++
++import (
++	"cmp"
++	"crypto/sha256"
++	"slices"
++	"sync"
++
++	"github.com/mhsanaei/3x-ui/v3/internal/database"
++	"github.com/mhsanaei/3x-ui/v3/internal/web/service"
++)
++
++const subscriptionFetchCursorLimit = 256
++
++type subscriptionFetchCursors struct {
++	mu      sync.Mutex
++	entries map[[sha256.Size]byte]int
++}
++
++type subscriptionFetchObservation struct {
++	key        [sha256.Size]byte
++	generation uint64
++	after      int
++	identities []service.SubscriptionFetchIdentity
++	omitted    int
++}
++
++func (c *subscriptionFetchCursors) observe(subID string) *subscriptionFetchObservation {
++	key := sha256.Sum256([]byte(subID))
++	c.mu.Lock()
++	after := c.entries[key]
++	c.mu.Unlock()
++	return &subscriptionFetchObservation{key: key, generation: database.ConnectionGeneration(), after: after}
++}
++
++func (c *subscriptionFetchCursors) advance(o *subscriptionFetchObservation, last int) {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	if c.entries[o.key] != o.after {
++		return
++	}
++	if c.entries == nil {
++		c.entries = make(map[[sha256.Size]byte]int)
++	}
++	if _, exists := c.entries[o.key]; !exists && len(c.entries) == subscriptionFetchCursorLimit {
++		for key := range c.entries {
++			delete(c.entries, key)
++			break
++		}
++	}
++	c.entries[o.key] = last
++}
++
++// Keep the next bounded window in cyclic ID order, even when render order differs.
++func (o *subscriptionFetchObservation) add(identity service.SubscriptionFetchIdentity) {
++	if o == nil {
++		return
++	}
++	index, exists := slices.BinarySearchFunc(o.identities, identity.ClientID, func(row service.SubscriptionFetchIdentity, id int) int {
++		if (row.ClientID <= o.after) != (id <= o.after) {
++			if row.ClientID <= o.after {
++				return 1
++			}
++			return -1
++		}
++		return cmp.Compare(row.ClientID, id)
++	})
++	if exists {
++		return
++	}
++	if len(o.identities) == service.SubscriptionFetchLimit {
++		o.omitted++
++		if index == len(o.identities) {
++			return
++		}
++		o.identities = o.identities[:len(o.identities)-1]
++	}
++	o.identities = slices.Insert(o.identities, index, identity)
++}
+diff --git a/internal/sub/subscription_fetch_rotation_test.go b/internal/sub/subscription_fetch_rotation_test.go
+new file mode 100644
+index 0000000..159f462
+--- /dev/null
++++ b/internal/sub/subscription_fetch_rotation_test.go
+@@ -0,0 +1,138 @@
++package sub
++
++import (
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/gin-gonic/gin"
++	"gorm.io/gorm"
++
++	"github.com/mhsanaei/3x-ui/v3/internal/database"
++	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
++	"github.com/mhsanaei/3x-ui/v3/internal/web/service"
++	"github.com/mhsanaei/3x-ui/v3/internal/xray"
++)
++
++func TestLargeSharedSubscriptionFetchRotates(t *testing.T) {
++	for _, tc := range []struct {
++		name      string
++		available int
++		want      []int64
++	}{
++		{"idle", service.SubscriptionFetchLimit, []int64{256, 257}},
++		{"backpressure", 128, []int64{128, 256, 257}},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			initSubFetchDB(t)
++			db := database.GetDB()
++			const subID = "large-shared"
++			clients := make([]model.ClientRecord, service.SubscriptionFetchLimit+1)
++			traffic := make([]xray.ClientTraffic, len(clients))
++			links := make([]model.ClientExternalLink, len(clients))
++			for i := range clients {
++				email := fmt.Sprintf("shared-%03d@example.com", i)
++				clients[i] = model.ClientRecord{Email: email, SubID: subID, Enable: true}
++				traffic[i] = xray.ClientTraffic{Email: email, Enable: true}
++			}
++			if err := db.CreateInBatches(&clients, 100).Error; err != nil {
++				t.Fatal(err)
++			}
++			if err := db.CreateInBatches(&traffic, 100).Error; err != nil {
++				t.Fatal(err)
++			}
++			for i, client := range clients {
++				links[i] = model.ClientExternalLink{
++					ClientId: client.Id, Kind: model.ExternalLinkKindLink,
++					Value: fmt.Sprintf("vless://11111111-1111-4111-8111-111111%06d@example.com:443?type=tcp#shared", i),
++				}
++			}
++			if err := db.CreateInBatches(&links, 100).Error; err != nil {
++				t.Fatal(err)
++			}
++
++			controller := &SUBController{subService: NewSubService("")}
++			t.Cleanup(service.StopTrafficWriter)
++			for i, want := range tc.want {
++				request := controller.subService.ForRequest("panel.example")
++				request.fetchObservation = controller.fetchCursors.observe(subID)
++				rendered, _, _, _, err := request.getSubs(subID)
++				if err != nil || len(rendered) != len(clients) {
++					t.Fatalf("rendered %d links for %d clients: %v", len(rendered), len(clients), err)
++				}
++				obs := request.fetchObservation
++				if len(obs.identities) != service.SubscriptionFetchLimit || obs.omitted != 1 {
++					t.Fatalf("window selected %d identities and deferred %d", len(obs.identities), obs.omitted)
++				}
++
++				service.StartTrafficWriter()
++				release := func() {}
++				if tc.available != service.SubscriptionFetchLimit {
++					release = blockSubscriptionFetchWriter(t, db, obs.generation, service.SubscriptionFetchLimit-tc.available)
++				}
++				ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
++				ctx.Request = httptest.NewRequest(http.MethodGet, "/sub/"+subID, nil)
++				ctx.Status(http.StatusOK)
++				controller.recordSubscriptionFetch(ctx, obs)
++				release()
++				service.StopTrafficWriter()
++
++				var count int64
++				if err := db.Model(&xray.ClientTraffic{}).Where("last_sub_fetch > 0").Count(&count).Error; err != nil {
++					t.Fatal(err)
++				}
++				if count != want {
++					t.Fatalf("after fetch %d recorded %d clients, want %d", i+1, count, want)
++				}
++			}
++		})
++	}
++}
++
++// Occupy real queue capacity while a first timestamp batch waits at the SQL boundary.
++func blockSubscriptionFetchWriter(t *testing.T, db *gorm.DB, generation uint64, occupied int) func() {
++	t.Helper()
++	entered, release := make(chan struct{}), make(chan struct{})
++	unblock := sync.OnceFunc(func() { close(release) })
++	const hook = "test:hold_subscription_timestamp_flush"
++	var first sync.Once
++	err := db.Callback().Row().Before("gorm:row").Register(hook, func(tx *gorm.DB) {
++		if strings.Contains(tx.Statement.SQL.String(), "WITH observations") {
++			first.Do(func() {
++				close(entered)
++				<-release
++			})
++		}
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(unblock)
++	testIdentity := func(id int) service.SubscriptionFetchIdentity {
++		return service.SubscriptionFetchIdentity{ClientID: id, Email: "pressure@example.com", SubID: "pressure", Revision: "fixture"}
++	}
++	service.QueueSubscriptionFetch(t.Context(), generation, []service.SubscriptionFetchIdentity{testIdentity(10000)}, 1, 0)
++	select {
++	case <-entered:
++	case <-time.After(5 * time.Second):
++		t.Fatal("timestamp writer did not reach the blocked batch")
++	}
++	pressure := make([]service.SubscriptionFetchIdentity, occupied)
++	for i := range pressure {
++		pressure[i] = testIdentity(10001 + i)
++	}
++	if last := service.QueueSubscriptionFetch(t.Context(), generation, pressure, 1, 0); last != pressure[len(pressure)-1].ClientID {
++		t.Fatalf("could not fill the test backlog, last admitted ID %d", last)
++	}
++	return func() {
++		unblock()
++		service.StopTrafficWriter()
++		if err := db.Callback().Row().Remove(hook); err != nil {
++			t.Fatal(err)
++		}
++	}
++}
+diff --git a/internal/web/service/subscription_fetch.go b/internal/web/service/subscription_fetch.go
+index 7d207b3..6491e15 100644
+--- a/internal/web/service/subscription_fetch.go
++++ b/internal/web/service/subscription_fetch.go
+@@ -49,46 +49,55 @@ type subscriptionFetchQueue struct {
+ }
+ 
+ // QueueSubscriptionFetch records served observations on a best-effort basis.
+-// Accepted observations outlive the HTTP request and can be lost on process crash.
+-func QueueSubscriptionFetch(ctx context.Context, generation uint64, identities []SubscriptionFetchIdentity, observedAt int64, omitted int) {
++// It returns the last client admitted before any capacity rejection.
++func QueueSubscriptionFetch(ctx context.Context, generation uint64, identities []SubscriptionFetchIdentity, observedAt int64, omitted int) int {
+ 	if len(identities) == 0 && omitted == 0 {
+-		return
++		return 0
+ 	}
+ 	twMu.Lock()
+ 	defer twMu.Unlock()
+ 	if twAdmission == nil {
+-		return
++		return 0
+ 	}
+ 	q := twAdmission.fetches
+ 	q.stats.dropped += uint64(omitted)
+ 	select {
+ 	case <-twAdmission.closing:
+ 		q.stats.dropped += uint64(len(identities))
+-		return
++		return 0
+ 	default:
+ 	}
+ 	if ctx.Err() != nil {
+ 		q.stats.dropped += uint64(len(identities))
+-		return
++		return 0
+ 	}
+ 	end, allowed := beginDatabaseWork(true)
+ 	if !allowed {
+ 		q.stats.dropped += uint64(len(identities))
+-		return
++		return 0
+ 	}
+ 	if generation != database.ConnectionGeneration() {
+ 		end()
+ 		q.stats.dropped += uint64(len(identities))
+-		return
++		return 0
+ 	}
+ 	now := time.Now()
++	var last int
++	full := false
+ 	for _, identity := range identities {
+ 		old, exists := q.pending[identity]
+-		if identity.ClientID <= 0 || identity.Revision == "" || identity.SubID == "" ||
+-			(!exists && len(q.pending) >= SubscriptionFetchLimit) {
++		if identity.ClientID <= 0 || identity.Revision == "" || identity.SubID == "" {
+ 			q.stats.dropped++
+ 			continue
+ 		}
++		if !exists && len(q.pending) >= SubscriptionFetchLimit {
++			q.stats.dropped++
++			full = true
++			continue
++		}
++		if !full {
++			last = identity.ClientID
++		}
+ 		q.stats.admitted++
+ 		if exists {
+ 			q.stats.coalesced++
+@@ -104,7 +113,7 @@ func QueueSubscriptionFetch(ctx context.Context, generation uint64, identities [
+ 	q.stats.maxBacklog = max(q.stats.maxBacklog, len(q.pending))
+ 	if q.end != nil || len(q.pending) == 0 {
+ 		end()
+-		return
++		return last
+ 	}
+ 	q.end = end
+ 	q.scheduleExpiry(subscriptionFetchMaxAge)
+@@ -112,6 +121,7 @@ func QueueSubscriptionFetch(ctx context.Context, generation uint64, identities [
+ 	case q.wake <- struct{}{}:
+ 	default:
+ 	}
++	return last
+ }
+ 
+ func (q *subscriptionFetchQueue) scheduleExpiry(delay time.Duration) {
