@@ -846,13 +846,18 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
                      "(timeout 150 composer install --no-interaction --no-progress || true); fi")
     if "java" in tools:
         lines.append("export GRADLE_USER_HOME=/root/.gradle")
-        lines.append("""if [ -f pom.xml ]; then
-  _mvn=(mvn)
-  if [ -f mvnw ]; then _mvn=(bash ./mvnw); fi
-  timeout 150 "${_mvn[@]}" -B -DskipTests dependency:go-offline || true
-  timeout 120 "${_mvn[@]}" -B -DskipTests dependency:resolve-plugins || true
-  timeout 150 "${_mvn[@]}" -B -DskipTests test-compile || true
-fi""")
+        lines.append("""while IFS= read -r _pom; do
+  (
+    cd "$(dirname "$_pom")" || exit 1
+    _mvn=(mvn)
+    if [ -f mvnw ]; then _mvn=(bash ./mvnw); fi
+    timeout 150 "${_mvn[@]}" -B -DskipTests dependency:go-offline || true
+    timeout 120 "${_mvn[@]}" -B -DskipTests dependency:resolve-plugins || true
+    timeout 150 "${_mvn[@]}" -B -DskipTests test-compile || true
+  )
+done < <(if [ -f pom.xml ]; then echo ./pom.xml; else
+  find . -maxdepth 4 -name pom.xml -not -path '*/target/*' -not -path '*/node_modules/*' | sort | head -n 6
+fi)""")
         # Resolve plugins in each checkout. Retry transient TLS failures, then prove the
         # build classpath can be configured offline before sealing the repair image.
         lines.append("""if [ -f ./gradlew ]; then
