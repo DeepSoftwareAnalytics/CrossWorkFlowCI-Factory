@@ -4032,6 +4032,39 @@ jobs:
         self.assertIsNone(res)
         self.assertEqual(jobs_map.get("ci.yml"), ["test-rust"])
 
+    def test_v771_nested_composite_action_extract_and_elite_unban(self) -> None:
+        import io
+        import json
+        import tarfile
+        import tempfile
+        from cwci import gha_packager
+
+        with tempfile.TemporaryDirectory() as td:
+            tar_p = Path(td) / "setup-just.tar.gz"
+            action_yml = (
+                "name: setup-just\n"
+                "runs:\n"
+                "  using: composite\n"
+                "  steps:\n"
+                "    - uses: extractions/setup-crate@0551596312d4008a6dfbc4d3c38fa20eaef46d2d\n"
+                "    - uses: ./local-helper\n"
+                "    - uses: docker://alpine:3.19\n"
+                "    - uses: ${{ inputs.extra_action }}\n"
+            ).encode("utf-8")
+            with tarfile.open(tar_p, "w:gz") as tf:
+                ti = tarfile.TarInfo("extractions-setup-just-53165ef/action.yml")
+                ti.size = len(action_yml)
+                tf.addfile(ti, io.BytesIO(action_yml))
+            nested = gha_packager._extract_nested_uses_from_tarball(tar_p)
+            self.assertEqual(nested, ["extractions/setup-crate@0551596312d4008a6dfbc4d3c38fa20eaef46d2d"])
+
+        kickoff = json.loads(
+            (Path(__file__).resolve().parents[1] / "configs" / "jty1_near_miss_kickoff.json").read_text(encoding="utf-8")
+        )
+        excluded = {s.split()[0].casefold() for s in kickoff["hard_offline_dead_ends_do_not_retry"]}
+        self.assertNotIn("temporalio/sdk-go", excluded)
+        self.assertNotIn("graphile/crystal", excluded)
+
 
 if __name__ == "__main__":
     unittest.main()

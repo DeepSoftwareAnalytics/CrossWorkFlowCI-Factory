@@ -2152,11 +2152,41 @@ def extract_auto_matrix_pin(
     return pins
 
 
+_NESTED_ACTION_USES_RE = re.compile(
+    r"""^\s*(?:-\s*)?uses\s*:\s*['"]?([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*@[A-Za-z0-9._/-]+)['"]?\s*(?:#.*)?$""",
+    re.MULTILINE,
+)
+
+
+def _extract_nested_uses_from_tarball(tar_path: Path) -> list[str]:
+    """Extract transitive `uses: owner/repo@ref` dependencies from composite action.yml files inside a tarball."""
+    found: list[str] = []
+    try:
+        with tarfile.open(tar_path, "r:*") as tf:
+            for member in tf.getmembers():
+                if not member.isfile() or member.size <= 0 or member.size > 512 * 1024:
+                    continue
+                parts = Path(member.name).parts
+                if not parts or parts[-1].lower() not in ("action.yml", "action.yaml") or len(parts) > 4:
+                    continue
+                fobj = tf.extractfile(member)
+                if fobj is None:
+                    continue
+                txt = fobj.read(512 * 1024).decode("utf-8", errors="replace")
+                for m in _NESTED_ACTION_USES_RE.finditer(txt):
+                    ref_str = m.group(1).strip()
+                    if "${{" not in ref_str and not ref_str.startswith(("docker://", "./")):
+                        found.append(ref_str)
+    except Exception:
+        pass
+    return sorted(set(found))
+
+
 def ensure_cached_external_actions(
     discovered_actions: list[str],
     log,
 ) -> list[tuple[str, Path]]:
-    """Auto-download missing 3rd-party GitHub Action tarballs into shared `tarballs_dir` during online build."""
+    """Auto-download missing 3rd-party GitHub Action tarballs (including transitive composite-action deps) into shared `tarballs_dir`."""
     from cwci.gha_engine.runner_engine import EnginePaths
 
     ep = EnginePaths.from_env()
@@ -2182,9 +2212,15 @@ def ensure_cached_external_actions(
     opener = urllib.request.build_opener(*handlers)
 
     cached: list[tuple[str, Path]] = []
-    for raw_act in sorted(set(discovered_actions or ())):
-        if "@" not in raw_act:
+    queue: list[tuple[str, int]] = [(a, 0) for a in sorted(set(discovered_actions or ()))]
+    visited: set[str] = set()
+    max_depth = 3
+    max_actions = 48
+    while queue and len(visited) < max_actions:
+        raw_act, depth = queue.pop(0)
+        if raw_act in visited or "@" not in raw_act:
             continue
+        visited.add(raw_act)
         repo_part, ref = raw_act.rsplit("@", 1)
         segs = [s for s in repo_part.strip("/").split("/") if s]
         if len(segs) < 2:
@@ -2207,6 +2243,10 @@ def ensure_cached_external_actions(
         dest_file = dest_dir / f"{safe_ref}.tar.gz"
         if dest_file.is_file() and dest_file.stat().st_size > 256:
             cached.append((f"{owner}/{repo}/{safe_ref}.tar.gz", dest_file))
+            if depth < max_depth:
+                for nested in _extract_nested_uses_from_tarball(dest_file):
+                    if nested not in visited:
+                        queue.append((nested, depth + 1))
             continue
         dest_dir.mkdir(parents=True, exist_ok=True)
         url = f"https://codeload.github.com/{owner}/{repo}/tar.gz/{ref.strip()}"
@@ -2223,6 +2263,10 @@ def ensure_cached_external_actions(
                 tmp_file.replace(dest_file)
                 cached.append((f"{owner}/{repo}/{safe_ref}.tar.gz", dest_file))
                 log.write(f"[cwci-action-cache] cached {raw_act} -> {dest_file.name} ({len(payload)} bytes)\n")
+                if depth < max_depth:
+                    for nested in _extract_nested_uses_from_tarball(dest_file):
+                        if nested not in visited:
+                            queue.append((nested, depth + 1))
         except Exception as exc:
             tmp_file.unlink(missing_ok=True)
             log.write(f"[cwci-action-cache] warning: could not pre-cache {raw_act}: {exc}\n")
@@ -3551,6 +3595,16 @@ echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitiz
                 out_meta["dropped_sibling_jobs"] = dropped_siblings
                 log.write(f"[cwci-record-once] Auto-dropped failing optional sibling jobs: {dropped_siblings}\n")
             if prim_failed and not GHA_MISSING_LIB_OR_TOOL_RE.search(rc_txt):
+                if re.search(
+                    r"(?:curl:\s*\((?:6|7|28|35|52|56)\)|SSL_ERROR_SYSCALL|Could not resolve host|"
+                    r"Connection reset by peer|TLS handshake timeout|ECONNRESET|ETIMEDOUT|"
+                    r"502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout|"
+                    r"An action could not be found at the URI 'http://127\.0\.0\.1:18991/)",
+                    rc_txt,
+                    re.IGNORECASE,
+                ):
+                    err_tail = " | ".join(l.strip() for l in rc_txt.splitlines()[-8:] if l.strip())[:360]
+                    raise RuntimeError(f"transient_record_once_network_error: {err_tail}")
                 err_tail = " | ".join(l.strip() for l in rc_txt.splitlines()[-8:] if l.strip())[:360]
                 raise PrimaryRecordFailedError(f"Primary workflow failed online on right_sha during Record-Once: {err_tail}")
 
