@@ -27,6 +27,44 @@ class TestGradleWarm(unittest.TestCase):
         self.assertEqual(subprocess.run(["bash", "-n"], input=script, text=True).returncode, 0)
 
 
+    def test_test_dependencies_warm_with_project_wrappers(self):
+        script = gha_packager._build_warm_script({"tools": ["java"]})
+        block = script[script.index("while IFS= read -r _pom"):script.index("for _z3s")]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pom.xml").touch()
+            for wrapper in ["gradlew", "mvnw"]:
+                (root / wrapper).write_text('echo "$*" >> calls\ncase "$*" in *testClasses*|*test-compile*) exit 1;; esac\n')
+            subprocess.run(["bash", "-ec", block], cwd=root, env=dict(os.environ, CWCI_IN_RECORD_ONCE="1"), check=True)
+            calls = (root / "calls").read_text().splitlines()
+            self.assertIn("-B -q test-compile -DskipTests", calls)
+            self.assertIn("--no-daemon testClasses", calls)
+            self.assertEqual(calls[-1], "--offline --no-daemon help")
+
+    def test_go_scratch_and_live_apt_mirror(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            warm = gha_packager._build_warm_script({"tools": {"go": "1.24"}})
+            setup = next(line for line in warm.splitlines() if line.startswith('if [ -n "${GOTMPDIR:-}"'))
+            for path, expected in [(root / "space here", "set"), (root / "regular" / "child", "unset")]:
+                (root / "regular").touch()
+                state = subprocess.check_output(["bash", "-c", setup + '; echo "${GOTMPDIR:+set}"'], text=True,
+                                                env=dict(os.environ, GOTMPDIR=str(path))).strip()
+                self.assertEqual(state or "unset", expected)
+            with patch.object(gha_packager.auditor, "STORE", root), patch.dict(os.environ, CWCI_UBUNTU_MIRROR="http://old.example/ubuntu"):
+                self.assertIn("http://old.example/ubuntu", gha_packager._ubuntu_apt_mirror_cmd())
+                (root / "ubuntu-mirror").write_text("http://new.example/ubuntu\n")
+                with (root / "build.log").open("w") as log:
+                    gha_packager.generate_gha_dockerfile(root, {"tools": {"go": "1.24"}, "order": ["go"]}, lambda ref, _: ref, log)
+                dockerfile = (root / "Dockerfile").read_text()
+                self.assertIn("http://new.example/ubuntu", dockerfile)
+                self.assertNotIn("http://old.example/ubuntu", dockerfile)
+                self.assertIn("install -d -m 1777 /ci-scratch", dockerfile)
+                (root / "ubuntu-mirror").write_text("https://bad.example/ubuntu|command")
+                with self.assertRaises(ValueError):
+                    gha_packager._ubuntu_apt_mirror_cmd()
+
+
 class TestOfflineToolSetup(unittest.TestCase):
     def test_guarded_installers_preserve_requested_version_and_chained_checks(self):
         from cwci.gha_engine.normalizer import _normalize_steps

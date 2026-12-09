@@ -39,15 +39,21 @@ from cwci.gha_engine.normalizer import (
 )
 
 def _ubuntu_apt_mirror_cmd() -> str:
-    mirror = os.environ.get("CWCI_UBUNTU_MIRROR", "http://mirrors.aliyun.com/ubuntu").strip().rstrip("/")
+    # A site may switch mirrors for newly dispatched builds while older builds drain.
+    override = auditor.STORE / "ubuntu-mirror"
+    try:
+        mirror = override.read_text(encoding="utf-8").strip().rstrip("/")
+    except FileNotFoundError:
+        mirror = os.environ.get("CWCI_UBUNTU_MIRROR", "http://mirrors.aliyun.com/ubuntu").strip().rstrip("/")
+    if not re.fullmatch(r"https?://[A-Za-z0-9.:-]+(?:/[A-Za-z0-9._~/-]+)*", mirror):
+        raise ValueError("Invalid Ubuntu APT mirror URL")
     return (
         f"sed -i 's|http://archive.ubuntu.com/ubuntu|{mirror}|g; "
-        f"s|http://security.ubuntu.com/ubuntu|{mirror}|g' "
+        f"s|http://security.ubuntu.com/ubuntu|{mirror}|g; "
+        f"s|http://mirrors.aliyun.com/ubuntu|{mirror}|g' "
         "/etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list 2>/dev/null || true"
     )
 
-
-UBUNTU_2404_APT_MIRROR = _ubuntu_apt_mirror_cmd()
 
 MAX_VERIFIER_SEC = float(os.environ.get("HARDCI_MAX_VERIFIER_SEC", "1500.0"))
 
@@ -624,6 +630,7 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
     lines.append(WARM_NETWORK_ENV)
     if "go" in tools:
         lines.append("echo '[cwci-gha-warm] Warming Go modules...'")
+        lines.append('if [ -n "${GOTMPDIR:-}" ] && ! { mkdir -p -- "$GOTMPDIR" && [ -w "$GOTMPDIR" ]; }; then unset GOTMPDIR; fi')
         lines.append("export GOPATH=/go GOMODCACHE=/go/pkg/mod GOCACHE=/opt/go-build-cache")
         lines.append(
             "if [ \"${CWCI_GO_ALREADY_WARMED:-0}\" != \"1\" ] || [ \"${CWCI_WARM_DELTA:-0}\" = \"1\" ]; then "
@@ -856,7 +863,7 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
     if [ -f mvnw ]; then _mvn=(bash ./mvnw); fi
     timeout 150 "${_mvn[@]}" -B -DskipTests dependency:go-offline || true
     timeout 120 "${_mvn[@]}" -B -DskipTests dependency:resolve-plugins || true
-    timeout 150 "${_mvn[@]}" -B -DskipTests test-compile || true
+    timeout 150 "${_mvn[@]}" -B -q test-compile -DskipTests || true
   )
 done < <(if [ -f pom.xml ]; then echo ./pom.xml; else
   find . -maxdepth 4 -name pom.xml -not -path '*/target/*' -not -path '*/node_modules/*' | sort | head -n 6
@@ -868,8 +875,9 @@ fi)""")
     timeout 120 bash ./gradlew --no-daemon buildEnvironment || true
     timeout 180 bash ./gradlew --no-daemon dependencies ||
       timeout 180 bash ./gradlew --no-daemon dependencies || true
-    timeout 90 bash ./gradlew --offline --no-daemon help || exit 1
   fi
+  timeout 180 bash ./gradlew --no-daemon testClasses || true
+  timeout 90 bash ./gradlew --offline --no-daemon help || exit 1
 fi""")
     # Pre-warm workspace CLI tool-downloader scripts (e.g. ./tools/get-z3.sh) and Makefile `bin/<tool>` download targets
     lines.append(
@@ -1087,6 +1095,7 @@ def generate_gha_dockerfile(
         "ln -sf /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx && "
         "ln -sf /usr/local/lib/node_modules/corepack/dist/corepack.js /usr/local/bin/corepack 2>/dev/null || true",
         "RUN ([ -e /usr/local/bin/python ] || ln -sf /usr/bin/python3 /usr/local/bin/python)",
+        "RUN install -d -m 1777 /ci-scratch",
         "RUN ln -sfn /go /root/go && ([ -x /usr/local/bin/golangci-lint ] && ln -sf /usr/local/bin/golangci-lint /go/bin/golangci-lint || true)",
         "RUN git config --system --add safe.directory '*' && rm -f /usr/lib/python*/EXTERNALLY-MANAGED /usr/local/lib/python*/EXTERNALLY-MANAGED",
     ])
@@ -3488,9 +3497,10 @@ def build_gha_incremental_overlay(
         script_lines = [
             "set -uo pipefail",
             "mkdir -p /tmp/inc_work /opt/wheels /opt/pip-cache",
+            "install -d -m 1777 /ci-scratch",
             IMPORT_DEPENDENCY_SEED,
             "cd /tmp/inc_work",
-            UBUNTU_2404_APT_MIRROR,
+            _ubuntu_apt_mirror_cmd(),
         ]
         if apt_pkgs:
             pkg_str = " ".join(shlex.quote(p) for p in apt_pkgs)
