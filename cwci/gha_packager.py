@@ -5098,7 +5098,12 @@ def build_gha_image(
 
     # Pre-build Minimal-Fix Breadth Gate: reject PRs disguised as 5-8 files whose real non-baseline fix is 1-2 files
     dev_patch_file = dest / "developer.patch"
-    if os.environ.get("CWCI_ENFORCE_MINIMAL_FIX_BREADTH", "1") == "1" and dev_patch_file.is_file():
+    _hsg_policy = read(auditor.STORE / "policy.json") if (auditor.STORE / "policy.json").is_file() else {}
+    if (
+        os.environ.get("CWCI_ENFORCE_MINIMAL_FIX_BREADTH", "1") == "1"
+        and _hsg_policy.get("hard_source_gate", True)
+        and dev_patch_file.is_file()
+    ):
         from cwci.auditor import golden_domain, hard_source_gate, non_test_changed_files, passes_minimal_fix_breadth_gate
         from cwci.core import substantive_patch_summary
         patch_changed: dict[str, int] = {}
@@ -5256,7 +5261,11 @@ def build_gha_image(
         _policy_path = auditor.STORE / "policy.json"
         _hard_policy = read(_policy_path) if _policy_path.is_file() else {}
         _is_priority_repo = (row.get("repository") or "").casefold() in auditor.hard_priority_repos(_hard_policy)
-        if not _is_priority_repo:
+        if _is_priority_repo:
+            prio_cap = int(os.environ.get("CWCI_MAX_PRIORITY_BUILD_SEC", "3600") or 3600)
+            if prio_cap > max_single_sec:
+                max_single_sec = prio_cap
+        else:
             non_prio_cap = int(os.environ.get("CWCI_MAX_NON_PRIORITY_BUILD_SEC", "1500") or 1500)
             if non_prio_cap > 0:
                 max_single_sec = min(max_single_sec, non_prio_cap)

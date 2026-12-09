@@ -4132,6 +4132,8 @@ jobs:
         self.assertIn("docker\\s+(?:compose|buildx?|run|push|pull)\\b", gp_src)
         self.assertIn("/opt/cargo-target/llvm-cov-target", gp_src)
         self.assertIn("_run_serialized_docker_commit(commit_cmd, timeout=1500", gp_src)
+        self.assertIn('_hsg_policy.get("hard_source_gate", True)', gp_src)
+        self.assertIn("CWCI_MAX_PRIORITY_BUILD_SEC", gp_src)
 
 
 if __name__ == "__main__":
