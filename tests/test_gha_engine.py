@@ -4085,6 +4085,40 @@ jobs:
         ).read_text(encoding="utf-8")
         self.assertIn("max_non_priority_build_slots", pkg_src)
 
+    def test_v773_uv_sync_omits_global_virtual_env_override(self) -> None:
+        import io
+        import tempfile
+        from cwci import gha_packager
+
+        with tempfile.TemporaryDirectory() as td:
+            ctx1 = Path(td) / "uv_sync_ctx"
+            ctx1.mkdir()
+            (ctx1 / "repair.tar").write_bytes(b"")
+            (ctx1 / "fault.tar").write_bytes(b"")
+            gha_packager.generate_gha_dockerfile(
+                ctx1,
+                {"tools": {"python": "3.14", "rust": "1.88.0"}, "primary": "rust", "order": ["rust", "python"], "has_uv": True, "has_uv_sync": True},
+                lambda img, _log=None: img,
+                io.StringIO(),
+            )
+            df_uv = (ctx1 / "Dockerfile").read_text(encoding="utf-8")
+            self.assertNotIn("ENV VIRTUAL_ENV=/opt/venv", df_uv)
+            self.assertIn("ENV UV_PYTHON=3.14", df_uv)
+
+            ctx2 = Path(td) / "pip_ctx"
+            ctx2.mkdir()
+            (ctx2 / "repair.tar").write_bytes(b"")
+            (ctx2 / "fault.tar").write_bytes(b"")
+            gha_packager.generate_gha_dockerfile(
+                ctx2,
+                {"tools": {"python": "3.12"}, "primary": "python", "order": ["python"], "has_uv": False, "has_uv_sync": False},
+                lambda img, _log=None: img,
+                io.StringIO(),
+            )
+            df_pip = (ctx2 / "Dockerfile").read_text(encoding="utf-8")
+            self.assertIn("ENV VIRTUAL_ENV=/opt/venv", df_pip)
+            self.assertIn("ENV UV_PYTHON=3.12", df_pip)
+
 
 if __name__ == "__main__":
     unittest.main()

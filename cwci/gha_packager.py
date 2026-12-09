@@ -584,6 +584,7 @@ def detect_repo_ecosystems(
         "has_yarn": "yarn.lock" in active_basenames or "yarn " in wf_blob,
         "has_bun": "bun.lock" in active_basenames or "bun.lockb" in active_basenames or "setup-bun" in wf_blob or bool(re.search(r"\bbun\s+(?:install|test|run)\b", wf_blob)),
         "has_uv": "uv.lock" in active_basenames or "setup-uv" in wf_blob or "uv " in wf_blob,
+        "has_uv_sync": bool(re.search(r"\buv\s+sync\b", wf_blob)),
         "has_golangci": "golangci-lint" in wf_blob,
         "make_golangci_pin": _make_golangci_pin(_git_show_text(repo_git, sha, "Makefile", 131072))
         if has_go and "Makefile" in fset else "",
@@ -1326,7 +1327,8 @@ def generate_gha_dockerfile(
     if "java" in tools:
         env_lines.append("ENV JAVA_HOME=/opt/java/openjdk")
     if "python" in tools:
-        env_lines.append("ENV VIRTUAL_ENV=/opt/venv")
+        if not eco.get("has_uv_sync"):
+            env_lines.append("ENV VIRTUAL_ENV=/opt/venv")
         env_lines.append(f"ENV UV_PYTHON={tools['python']}")
     common.extend(env_lines)
 
