@@ -790,3 +790,11 @@ origin/main 与双机代码均为 5adc40e。双机各 284 项单测全部通过�
 
 - 2026-12-09 18:57:01 UTC+08:00 | published L/R 26/27 | builds 7/8 | unbuilt 82/116 | new unbuilt with source 27/107 | local free 293.0 GiB | eval containers 2 | alerts local_admission_failures(4), remote_admission_failures(15), git_head_mismatch:local=c7761d2 vs remote=1a338f1
 - 2026-12-09 18:57:01 UTC+08:00 | local Local reset stale: legacy:Lumiwealth/lumibot@cdb1f50f, legacy:Lumiwealth/lumibot@04460166, legacy:ai-dynamo/dynamo@aad28bed
+
+- 2026-12-09 19:12:01 UTC+08:00 | published L/R 26/27 | builds 12/4 | unbuilt 82/110 | new unbuilt with source 27/101 | local free 297.0 GiB | eval containers 2 | alerts local_admission_failures(4), remote_admission_failures(15), git_head_mismatch:local=a62c7f3 vs remote=2327725, unaudited_glm53_zeros(1): runs_nolog/volcengine-openviking-2385b6f0-5__n6WvNf5
+- 2026-12-09 19:12:01 UTC+08:00 | local langwatch/langwatch@3db2fb9c..fc986221 | building | repair=1 feasible=True | langwatch-langwatch-3db2fb9c-fc986221-913194ca81-gha nop_offline_env_error nop=0.0 oracle=0.0
+- 2026-12-09 19:12:01 UTC+08:00 | local Local reset stale: legacy:Lumiwealth/lumibot@cdb1f50f, legacy:Lumiwealth/lumibot@04460166, legacy:ai-dynamo/dynamo@aad28bed
+- 2026-12-09 19:12:01 UTC+08:00 | remote Remote reset stale: legacy:TanStack/db@183987fb
+
+- 2026-12-09 19:21:26 UTC+08:00 | false-green trap rollout | commit a62c7f3 dispatched score>=5 candidates before single-job low-score tails in image-build and source pre-staging; local/remote queue snapshots had 168/198 rank0 candidates. Both machines passed full unittest 298/298. Smooth reloads preserved every in-flight image-build-one child and all image_ready work; no cwci-rec-*, eval-dind, Harbor verifier, normalizer.py, gha_packager.py, or verifier image was touched. Remote capacity guard remained build<=6 (3 below 30G, 1 below 20G) and eval=6.
+- 2026-12-09 19:21:26 UTC+08:00 | false-green targeted rescan | relaunched the 15-repo 180-day PR rescan on both machines with corrected gh PATH; the local run was restarted on a temporary valid-token subset after two stale shard tokens failed, and local/remote processes are running. Remote throttle guard PID 3406155 is active and remote DinD retained 52G+ free after safe cleanup. Core engine remains frozen for Sprint-to-50; both repo heads are 2327725 before this patrol-log commit.
