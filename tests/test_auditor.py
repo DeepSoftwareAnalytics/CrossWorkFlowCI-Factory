@@ -1291,6 +1291,42 @@ jobs:
         self.assertNotIn("-m", captured["cmd"])
         self.assertIn("check this diff", captured["input"])
 
+    def test_codex_reviewer_tolerates_fenced_json_and_direct_mode(self):
+        import os
+        from types import SimpleNamespace
+        from unittest import mock
+        import cwci.auditor as auditor
+
+        captured = {}
+
+        def fake_run(cmd, cwd, input=None, text=None, capture_output=None, timeout=None, env=None):
+            captured["cmd"] = cmd
+            captured["env"] = env
+            out_idx = cmd.index("-o") + 1
+            Path(cmd[out_idx]).write_text(
+                'Review result:\n```json\n{"decision": "hard", "reason": "ok"}\n```\n',
+                encoding="utf-8",
+            )
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "CWCI_CODEX_BIN": "/usr/local/bin/codex",
+                "CWCI_CODEX_DIRECT": "1",
+                "CWCI_CODEX_REASONING_EFFORT": "high",
+                "http_proxy": "http://blocked-proxy",
+                "HTTPS_PROXY": "http://blocked-proxy",
+            },
+            clear=True,
+        ), mock.patch.object(auditor.subprocess, "run", side_effect=fake_run):
+            res = auditor.ask("check this diff", {"type": "object", "properties": {"decision": {"type": "string"}}})
+
+        self.assertEqual(res["decision"], "hard")
+        self.assertIn("model_reasoning_effort=high", captured["cmd"])
+        self.assertNotIn("http_proxy", captured["env"])
+        self.assertNotIn("HTTPS_PROXY", captured["env"])
+
     def test_v760_rule_only_intake_promotes_rule_hard_without_llm_review(self):
         import cwci.auditor as auditor
 

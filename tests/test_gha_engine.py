@@ -1275,6 +1275,64 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             self.assertFalse(rep3["offline_feasible"])
             self.assertIn("circuit_breaker_same_error_signature", rep3["reason"])
 
+    def test_v7xx_default_repair_rounds_and_llm_skip_behavior(self):
+        from cwci import auditor
+        from cwci.gha_packager import plan_gha_incremental_repair
+
+        with tempfile.TemporaryDirectory() as td:
+            store = Path(td) / "store"
+            build = store / "builds" / "org__repo" / ("a" * 40 + ".." + "b" * 40)
+            wb = build / "workflow-build"
+            wb.mkdir(parents=True)
+            cur_fp = "f" * 64
+            (wb / "status.json").write_text(
+                json.dumps({
+                    "recipe": "gha-runner",
+                    "state": "image_ready",
+                    "tag": "hardci-gha:current",
+                    "fingerprint": cur_fp,
+                    "primary_workflows": ["ci.yml"],
+                    "auxiliary_workflows": [],
+                }),
+                encoding="utf-8",
+            )
+            (wb / "gha-model-repair.json").write_text(json.dumps({"round": 1, "prev_tag": "hardci-gha:old"}))
+
+            slug = f"org-repo-{'a'*8}-{'b'*8}-{cur_fp[:10]}-gha"
+            ev_dir = store / "campaign-100" / "evidence" / slug / "evaluations" / "ev1"
+            ver_dir = ev_dir / "oracle" / "t1" / "verifier"
+            (ver_dir / "gha_logs").mkdir(parents=True)
+            res_p = ev_dir / "oracle" / "t1" / "result.json"
+            res_p.write_text("{}", encoding="utf-8")
+            (ev_dir / "oracle.json").write_text(json.dumps({"result": str(res_p)}), encoding="utf-8")
+            (ver_dir / "gha_verdict.json").write_text(json.dumps({"ci_evaluation": {}}), encoding="utf-8")
+            (ver_dir / "gha_logs" / "ci_evaluation.log").write_text("offline environment failure\n", encoding="utf-8")
+            (ev_dir / "admission.json").write_text(json.dumps({"status": "oracle_unexpected_reward"}), encoding="utf-8")
+
+            row = {"repository": "org/repo", "wrong": "a" * 40, "right": "b" * 40}
+            env = {"CWCI_GHA_MAX_REPAIR_ROUNDS": "", "CWCI_MAX_GHA_REPAIR_ROUNDS": ""}
+            with patch.object(auditor, "STORE", store), patch.dict(os.environ, env, clear=False):
+                self.assertFalse(plan_gha_incremental_repair(row, build, self.fail)["offline_feasible"])
+
+            row["golden_domain"] = True
+            (wb / "gha-model-repair.json").write_text(json.dumps({"round": 1, "prev_tag": "hardci-gha:old"}))
+            calls = []
+            with patch.object(auditor, "STORE", store), patch.dict(os.environ, env, clear=False):
+                result = plan_gha_incremental_repair(
+                    row,
+                    build,
+                    lambda prompt, schema: calls.append(prompt) or {
+                        "offline_feasible": True,
+                        "reason": "offline fix",
+                        "extra_apt_packages": ["libssl-dev"],
+                        "extra_build_cmds": [],
+                        "extra_env": {},
+                        "prune_aux_workflows": [],
+                    },
+                )
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(result["round"], 2)
+
     def test_repo_in_shard_disjoint_and_exhaustive(self) -> None:
         from cwci.core import repo_in_shard
         import inspect

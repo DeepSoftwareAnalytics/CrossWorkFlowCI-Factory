@@ -4205,7 +4205,12 @@ def plan_gha_incremental_repair(
         return None
     if prev_repair.get("built_from_fingerprint") == cur_fp:
         return None
-    max_rounds = int(os.getenv("CWCI_GHA_MAX_REPAIR_ROUNDS") or os.getenv("CWCI_MAX_GHA_REPAIR_ROUNDS") or MAX_GHA_REPAIR_ROUNDS)
+    default_max_rounds = 2 if row.get("golden_domain") else 1
+    max_rounds = int(
+        os.getenv("CWCI_GHA_MAX_REPAIR_ROUNDS")
+        or os.getenv("CWCI_MAX_GHA_REPAIR_ROUNDS")
+        or default_max_rounds
+    )
     cur_round = int(prev_repair.get("round") or 0)
     seen_sigs = list(prev_repair.get("seen_error_signatures") or [])
 

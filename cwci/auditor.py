@@ -56,6 +56,24 @@ import subprocess
 import tempfile
 import time
 
+def _extract_json_payload(raw_out: str) -> dict:
+    text = raw_out.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text)
+        text = re.sub(r"\s*```$", "", text)
+    decoder = json.JSONDecoder()
+    for start, char in enumerate(text):
+        if char not in "{[":
+            continue
+        try:
+            payload, _ = decoder.raw_decode(text[start:])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(payload, dict):
+            return payload
+    raise json.JSONDecodeError("No JSON object found", text, 0)
+
+
 def ask(prompt, schema):
     if socket_path := os.environ.get("CWCI_CODEX_REVIEW_SOCKET"):
         from cwci.review_relay import remote_review
@@ -79,7 +97,20 @@ def ask(prompt, schema):
                 sub_env = dict(os.environ)
                 sub_env.pop("GODEBUG", None)
                 model_proxy = os.environ.get("HARDCI_MODEL_PROXY", "").strip()
-                if model_proxy:
+                direct_model = os.environ.get("CWCI_CODEX_DIRECT", "").strip() == "1"
+                proxy_vars = (
+                    "http_proxy",
+                    "https_proxy",
+                    "HTTP_PROXY",
+                    "HTTPS_PROXY",
+                    "all_proxy",
+                    "ALL_PROXY",
+                    "HARDCI_MODEL_PROXY",
+                )
+                if direct_model:
+                    for proxy_var in proxy_vars:
+                        sub_env.pop(proxy_var, None)
+                elif model_proxy:
                     sub_env["http_proxy"] = model_proxy
                     sub_env["https_proxy"] = model_proxy
                     sub_env["HTTP_PROXY"] = model_proxy
@@ -121,10 +152,7 @@ def ask(prompt, schema):
                     raise RuntimeError(
                         "codex review CLI failed: " + (" ".join(diagnostic[-2:])[-450:] or str(result.returncode))
                     )
-                payload = json.loads(raw_out)
-                if isinstance(payload, dict):
-                    return payload
-                raise RuntimeError("codex review CLI returned unexpected payload type")
+                return _extract_json_payload(raw_out)
         except (subprocess.TimeoutExpired, RuntimeError, json.JSONDecodeError) as exc:
             last_err = exc
             if attempt < 2:
