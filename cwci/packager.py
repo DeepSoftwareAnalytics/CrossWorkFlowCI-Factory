@@ -1926,6 +1926,11 @@ def run_image_queue(follow, *, workers_override=None, boost=False):
                 ):
                     seen[key] = stamp
                     continue
+                if (
+                    status.get("state") in ("building", "preparing_image")
+                    and (time.time() - float(status.get("updated") or status.get("started") or 0)) < 3000
+                ):
+                    continue
                 if not status:
                     # If status.json was deleted manually (or never written) to force a rebuild,
                     # invalidate any cached in-memory `seen` stamp immediately.
