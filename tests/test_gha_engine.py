@@ -18,6 +18,153 @@ from cwci.gha_engine.runner_engine import EnginePaths, GhaRunResult
 from cwci.gha_engine.verifier import TaskVerifySpec, verify_submission
 
 
+class TestStabilityGates(unittest.TestCase):
+    def test_smoke_is_offline_and_repairs_only_missing_ecosystem_once(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "go.mod").touch()
+            (root / "Cargo.toml").touch()
+            cmd = gha_packager._smoke_command(root, {"go", "rust"}, [td], str(root / "pre-seal.sh"))
+            script = root / "pre-seal.sh"
+            marker = root / "marker"
+            script.write_text(script.read_text().replace("/opt/eco-cache/.cwci_warm_smoke_failed", str(marker)))
+            for tool, body in {
+                "go": 'echo "go:$1:${http_proxy-unset}:$GOPROXY" >> calls\n'
+                      'if [[ $1 == list ]]; then [[ -f healed ]]; else touch healed; fi',
+                "cargo": 'echo "cargo:$1:$CARGO_NET_OFFLINE" >> calls',
+            }.items():
+                stub = root / tool
+                stub.write_text("#!/bin/bash\n" + body)
+                stub.chmod(0o755)
+            env = dict(os.environ, PATH=td + ":" + os.environ["PATH"], http_proxy="online", GOPROXY="upstream")
+            subprocess.run(cmd, cwd=root, env=env, check=True, capture_output=True)
+            calls = (root / "calls").read_text().splitlines()
+            self.assertEqual(calls.count("go:list:unset:file:///go/pkg/mod/cache/download"), 2)
+            self.assertEqual(calls.count("go:mod:online:upstream"), 1)
+            self.assertEqual(calls.count("cargo:metadata:true"), 1)
+            self.assertFalse(marker.exists())
+            (root / "go").write_text("#!/bin/bash\nexit 1\n")
+            for strict in ("1", "0"):
+                cmd[2] = strict
+                result = subprocess.run(cmd, env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, int(strict))
+                self.assertEqual(marker.read_text(), "go\n")
+                self.assertIn("[cwci-warm-smoke] FAILED: go ", result.stdout)
+                log = root / "log"
+                log.write_text("#19 0.37 " + result.stdout.splitlines()[-1] + "\n")
+                self.assertEqual(gha_packager._smoke_failure(log), "warm_offline_smoke_failed: go")
+
+    def test_manifest_probes_and_dockerfile_opt_out(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for i in range(4):
+                pkg = root / str(i) / "a" / "b"
+                pkg.mkdir(parents=True)
+                (pkg / "package-lock.json").touch()
+            (root / "uv.lock").touch()
+            (root / ".python-version").write_text("3.12.7\n3.13\n")
+            for tool in ("npm", "uv"):
+                stub = root / tool
+                stub.write_text('#!/bin/bash\necho "$*" >> "$CALLS"\n')
+                stub.chmod(0o755)
+            cmd = gha_packager._smoke_command(root, ["node", "python"], [td], str(root / "pre-seal.sh"))
+            calls = root / "calls"
+            subprocess.run(cmd, env=dict(os.environ, PATH=td + ":" + os.environ["PATH"], CALLS=str(calls)), check=True)
+            lines = calls.read_text().splitlines()
+            self.assertIn("python find -- 3.12.7", lines)
+            self.assertIn("python find -- 3.13", lines)
+            self.assertEqual(sum("ci --offline --dry-run" in line for line in lines), 3)
+            (root / "pnpm-lock.yaml").touch()
+            proc = subprocess.run(["/bin/bash", cmd[1], "check", "pnpm", td],
+                                  env={"PATH": "/usr/bin:/bin"}, capture_output=True)
+            self.assertNotEqual(proc.returncode, 0)
+            for enable in ("0", "1"):
+                with patch.dict(os.environ, CWCI_PRE_SEAL_OFFLINE_SMOKE=enable):
+                    gha_packager.generate_gha_dockerfile(root, {"tools": {"python": "3.12"}}, lambda ref, _: ref, None)
+                    warm = (root / "Dockerfile").read_text().split("FROM toolchains AS warm")[1].split("FROM toolchains\n")[0]
+                    self.assertEqual("RUN bash /tmp/pre-seal.sh" in warm, enable == "1")
+
+    def test_auxiliary_selection_depends_on_historical_failures_and_needs(self):
+        import yaml
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wf = root / "wrong/ci.yml"
+            wf.parent.mkdir()
+            jobs = {"unit": {"steps": [{"run": "pytest"}]},
+                    "security-scan": {"steps": [{"run": "trivy fs ."}]}}
+            for names, needs, expected in [
+                (["unit", "security-scan"], [], ["unit"]),
+                (["security-scan"], [], ["security-scan"]),
+                (["unit", "security-scan"], ["security-scan"], ["security-scan", "unit"]),
+            ]:
+                jobs["unit"]["needs"] = needs
+                wf.write_text(yaml.safe_dump({"jobs": jobs}))
+                optional = {}
+                candidates = [{"workflows": [{"workflow": "ci.yml", "fault_jobs": [
+                    {"name": name, "conclusion": "failure"}]}]} for name in names]
+                _, selected, _ = gha_packager.select_target_workflows_and_jobs(
+                    root, {}, candidates, {}, include_siblings=False, optional_siblings_out=optional)
+                self.assertIsNone(gha_packager._filter_infeasible_optional_siblings(
+                    wf.read_text(), "owner/repo", "ci.yml", selected, optional))
+                self.assertEqual(selected["ci.yml"], expected)
+
+    def test_retained_hazards_filter_before_build_and_prune_optional_only(self):
+        import yaml
+        core_job = {"steps": [{"run": "echo docker build\n# docker compose up\npytest"}]}
+        for hazard in [
+            {"steps": [{"run": cmd}]} for cmd in
+            ("docker buildx build .", "docker-compose up", "go test ./testcontainers",
+             "bazel build --remote_executor=grpcs://rbe-west", "electron-winstaller",
+             "npx playwright install", "pip install sherpa-onnx")
+        ] + [{"services": {"search": {"image": "elasticsearch:8"}}},
+             {"services": {"db": {"image": "mcr.microsoft.com/mssql/server"}}},
+             {"steps": [{"uses": "actions/github-script@v7", "with": {"script": "return context.payload.pull_request"}}]}]:
+            with self.subTest(hazard=hazard):
+                wf = yaml.safe_dump({"jobs": {"core": core_job, "side": hazard}})
+                jobs = {"ci": ["core", "side"]}
+                self.assertIsNone(gha_packager._filter_infeasible_optional_siblings(wf, "", "ci", jobs, {"ci": ["side"]}))
+                self.assertEqual(jobs["ci"], ["core"])
+                self.assertIn("offline_dependency:side:", gha_packager._filter_infeasible_optional_siblings(
+                    wf, "", "ci", {"ci": ["side"]}, {}))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "wrong").mkdir()
+            (root / "wrong/ci").write_text(wf)
+            row = dict(repository="org/project", wrong="a", right="b", workflows={"ci": "ref"})
+            candidates = [{"workflows": [{"workflow": "ci", "fault_jobs": [{"name": "side", "conclusion": "failure"}]}]}]
+            out = gha_packager.build_gha_image(row, root, {"trees": {}}, candidates, {}, None, "fp", "v")
+            self.assertEqual(out["state"], "filtered_out")
+            self.assertTrue(out["gha_prefiltered_v6"])
+            self.assertIn("prebuild_offline_infeasible (ci): offline_dependency:side:", out["reason"])
+
+    def test_proxy_cache_pause_recovery_and_disabled_guard(self):
+        from cwci import packager
+        proxy = "http://unused.example:1234"
+        with patch.dict(os.environ, CWCI_GHA_RECORD_PROXY=proxy, CWCI_PROXY_HEALTH_GUARD="1"), \
+             patch.dict(packager._proxy_probe_cache, {}, clear=True), \
+             patch.object(packager.time, "monotonic") as clock, patch.object(packager.subprocess, "run") as curl:
+            fail = subprocess.CompletedProcess([], 28, "000")
+            success = subprocess.CompletedProcess([], 0, "403")
+            curl.side_effect = [fail, fail, fail, fail, fail, success]
+            guard = packager._ProxyDispatchGuard()
+            for now, paused, n_calls in [(0, False, 2), (59, False, 2), (60, True, 4),
+                                          (89, True, 4), (90, False, 6)]:
+                clock.return_value = now
+                guard.check()
+                self.assertEqual(guard.paused, paused)
+                self.assertEqual(curl.call_count, n_calls)
+                self.assertEqual(packager._check_record_proxy_health(proxy)[0], now == 90)
+                self.assertEqual(curl.call_count, n_calls)
+            self.assertEqual(guard.error, "")
+            for call in curl.call_args_list:
+                args = call.args[0]
+                self.assertEqual(args[args.index("--proxy") + 1], proxy)
+                self.assertEqual(args[args.index("--noproxy") + 1], "")
+            with patch.dict(os.environ, CWCI_PROXY_HEALTH_GUARD="0"):
+                self.assertEqual(packager._check_record_proxy_health("http://disabled"), (True, ""))
+                self.assertEqual(curl.call_count, 6)
+
+
 class TestGradleWarm(unittest.TestCase):
     def test_repair_checkout_checks_offline_plugin_resolution(self):
         script = gha_packager._build_warm_script({"tools": ["java"]})

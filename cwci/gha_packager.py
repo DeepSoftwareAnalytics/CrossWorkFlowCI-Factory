@@ -23,6 +23,7 @@ from cwci.auditor import TEST_OR_DATA_PATH_RE, pair_key, read, save
 from cwci.config import mirror_settings
 from cwci.core import CAMPAIGN_NAME, load_workflow, render_task_instruction
 from cwci.gha_engine.normalizer import (
+    _is_non_linux_runner,
     CLOUD_JOB_NAME_RE,
     CLOUD_ONLY_ACTIONS,
     CLOUD_WORKFLOW_FILE_RE,
@@ -920,6 +921,118 @@ fi""")
     return "\n".join(lines) + "\n"
 
 
+# Each probe runs in a separate shell so offline flags do not leak into repair.
+_WARM_SMOKE_SCRIPT = r"""#!/usr/bin/env bash
+set -eu
+marker=/opt/eco-cache/.cwci_warm_smoke_failed
+export UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python
+if [[ $1 == check || $1 == repair ]]; then
+    mode=$1 eco=$2
+    shift 2
+    if [[ $mode == check ]]; then
+        unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
+        export CARGO_NET_OFFLINE=true NPM_CONFIG_OFFLINE=true npm_config_offline=true UV_OFFLINE=1
+        export GOPROXY=file:///go/pkg/mod/cache/download GOSUMDB=off GOTOOLCHAIN=local GOVCS='*:off'
+        export COREPACK_ENABLE_NETWORK=0
+    else
+        export CARGO_NET_OFFLINE=false NPM_CONFIG_OFFLINE=false npm_config_offline=false UV_OFFLINE=0
+    fi
+    for root in "$@"; do
+        cd "$root"
+        case "$eco" in
+        npm|pnpm|uv)
+            case "$eco" in
+                npm) manifest=package-lock.json ;;
+                pnpm) manifest=pnpm-lock.yaml ;;
+                uv) manifest=uv.lock ;;
+            esac
+            count=0
+            while IFS= read -r -d '' file; do
+                (
+                    cd "$(dirname "$file")"
+                    case "$eco:$mode" in
+                        npm:check) npm ci --offline --dry-run --ignore-scripts --no-audit --cache /opt/npm-cache ;;
+                        npm:repair) npm ci --ignore-scripts --no-audit --cache /opt/npm-cache --registry=https://registry.npmjs.org ;;
+                        pnpm:check) command -v pnpm >/dev/null && [[ -n $(find /opt/npm-cache/pnpm-store -type f -print -quit) ]] || exit 1 ;;
+                        pnpm:repair) pnpm fetch --store-dir=/opt/npm-cache/pnpm-store ;;
+                        uv:*)
+                            pins=()
+                            if [[ -f .python-version ]]; then
+                                mapfile -t pins < <(sed 's/#.*//;s/^[[:space:]]*//;s/[[:space:]]*$//;/^$/d' .python-version)
+                            fi
+                            if [[ $mode == repair ]]; then uv python install "${pins[@]}";
+                            elif (( ${#pins[@]} )); then
+                                for pin in "${pins[@]}"; do uv python find -- "$pin"; done
+                            else uv python find; fi ;;
+                    esac
+                ) >/dev/null
+                count=$((count + 1))
+                if [[ $eco == npm && $count -ge 3 ]]; then break; fi
+            done < <(find . -maxdepth 4 \( -name node_modules -o -name .git \) -prune -o -type f -name "$manifest" -print0)
+            ;;
+        cargo)
+            if [[ -f Cargo.toml ]]; then
+                if [[ $mode == check ]]; then cargo metadata --offline --locked --format-version=1 >/dev/null
+                else cargo fetch --locked; fi
+            fi ;;
+        go)
+            if [[ -f go.mod ]]; then
+                if [[ $mode == check ]]; then go list ./... >/dev/null
+                else go mod download all; fi
+            fi ;;
+        esac
+    done
+    exit 0
+fi
+
+strict=$1
+shift
+read -ra ecosystems <<< "$1"
+shift
+rm -f "$marker"
+declare -A workers
+for eco in "${ecosystems[@]}"; do
+    (
+        if timeout -k 2 15 bash "$0" check "$eco" "$@"; then exit 0; fi
+        echo "[cwci-warm-smoke] repairing: $eco"
+        timeout -k 2 180 bash "$0" repair "$eco" "$@" || true
+        if timeout -k 2 15 bash "$0" check "$eco" "$@"; then exit 0; fi
+        exit 1
+    ) &
+    workers[$eco]=$!
+done
+failed=0
+for eco in "${ecosystems[@]}"; do
+    if ! wait "${workers[$eco]}"; then
+        echo "[cwci-warm-smoke] FAILED: $eco offline check after repair"
+        echo "$eco" >> "$marker"
+        failed=1
+    fi
+done
+[[ $strict == 0 || $failed == 0 ]]
+"""
+
+
+def _smoke_command(directory: Path, tools, roots: list[str], script_path: str) -> list[str]:
+    ecosystems = [eco for tool, eco in (("node", "npm"), ("node", "pnpm"), ("python", "uv"),
+                                         ("rust", "cargo"), ("go", "go")) if tool in tools]
+    if not ecosystems or os.environ.get("CWCI_PRE_SEAL_OFFLINE_SMOKE", "1") == "0":
+        return []
+    (directory / "pre-seal.sh").write_text(_WARM_SMOKE_SCRIPT, encoding="utf-8")
+    strict = "0" if os.environ.get("CWCI_WARM_SMOKE_STRICT") == "0" else "1"
+    return ["bash", script_path, strict, " ".join(ecosystems), *roots]
+
+
+def _smoke_failure(logpath: Path) -> str | None:
+    if not logpath.exists() or os.environ.get("CWCI_WARM_SMOKE_STRICT") == "0":
+        return None
+    with logpath.open("rb") as stream:
+        stream.seek(max(0, logpath.stat().st_size - 65536))
+        tail = stream.read().decode(errors="replace")
+    match = re.search(r"(?m)^(?:#\d+\s+[\d.]+\s+)?\[cwci-warm-smoke\] FAILED: (npm|pnpm|uv|cargo|go)\b", tail)
+    return f"warm_offline_smoke_failed: {match[1]}" if match else None
+
+
 def generate_gha_dockerfile(
     context: Path,
     eco: dict[str, Any],
@@ -1161,6 +1274,7 @@ def generate_gha_dockerfile(
         "ARG CWCI_GHA_PRECOMPILE_DEPS=0",
         "ENV CWCI_GHA_PRECOMPILE_DEPS=${CWCI_GHA_PRECOMPILE_DEPS}",
         "ENV CARGO_NET_OFFLINE=false NPM_CONFIG_OFFLINE=false YARN_ENABLE_NETWORK=true UV_OFFLINE=0 PIP_NO_INDEX=0 GOTOOLCHAIN=auto",
+        f"ENV GOPROXY={shlex.quote(mirror_settings().get('goproxy') or 'https://proxy.golang.org,direct')}",
         "ADD repair.tar /tmp/warm-right/",
         "ADD fault.tar /tmp/warm-wrong/",
         "COPY warm-gha.sh /tmp/warm-gha.sh",
@@ -1172,6 +1286,10 @@ def generate_gha_dockerfile(
         "if ! cmp -s \"/tmp/warm-wrong/$_lf\" \"/tmp/warm-right/$_lf\" 2>/dev/null; then _lc=1; break; fi; done; "
         "if [ \"$_lc\" = \"1\" ]; then (cd /tmp/warm-wrong && CWCI_WARM_DELTA=1 timeout 240 bash /tmp/warm-gha.sh) || true; fi",
     ]
+
+    smoke = _smoke_command(context, tools, ["/tmp/warm-right", "/tmp/warm-wrong"], "/tmp/pre-seal.sh")
+    if smoke:
+        warm_stage.extend(["COPY pre-seal.sh /tmp/pre-seal.sh", "RUN " + shlex.join(smoke)])
 
     (context / "cgroup-nproc").write_text(CGROUP_NPROC_SCRIPT, encoding="utf-8")
     (context / "harbor-sudo").write_text(HARBOR_SUDO_SCRIPT, encoding="utf-8")
@@ -1295,6 +1413,70 @@ def _is_job_offline_sibling_candidate(jid: str, jdef: Any) -> bool:
     return True
 
 
+_AUX_JOB = re.compile(
+    r"(?:^|[\W_])(?:security[-_ ]?scan|govulncheck|codeql|trivy|grype|snyk|sonar(?:cloud|qube)?|"
+    r"codecov|coveralls|docs(?:[-_ ]?(?:build|check|deploy|preview))?|publish|release|labeler|"
+    r"pr[-_ ]?title|changelog|cla[-_ ]?check)(?:$|[\W_])", re.I,
+)
+_CORE_JOB = re.compile(r"\b(?:pytest|ctest|compile|integration|tests?|build|jest|vitest|gradlew|mvnw?)\b", re.I)
+_OFFLINE_HAZARD = re.compile(
+    r"\bdocker\s+(?:compose|buildx?|run|push)\b|\bdocker-compose\b|docker/(?:build-push|setup-buildx)-action"
+    r"|\btestcontainers\b|\bbazel(?:isk)?\b[^\n]*--remote_executor|\brbe-west\b|remote_cache=grpcs://"
+    r"|\belectron-(?:builder|winstaller)\b|\bplaywright\s+install\b|\bsherpa-onnx\b"
+    r"|mcr\.microsoft\.com/mssql|\belasticsearch\b", re.I,
+)
+
+
+def _aux_job(jid: str, job: dict) -> bool:
+    return any(_AUX_JOB.search(str(name)) for name in (jid, job.get("name", "")))
+
+
+def _needs_closure(jobs: dict, roots) -> set[str]:
+    retained = set()
+    stack = list(roots)
+    while stack:
+        jid = stack.pop()
+        if jid in retained or not isinstance(jobs.get(jid), dict):
+            continue
+        retained.add(jid)
+        needs = jobs[jid].get("needs") or []
+        stack.extend([needs] if isinstance(needs, str) else needs)
+    return retained
+
+
+def _job_hazard(job: dict) -> str | None:
+    if not isinstance(job, dict) or _is_non_linux_runner(job.get("runs-on")):
+        return None
+    fields = [str(job.get("uses", ""))]
+    for service in (job.get("services") or {}).values():
+        fields.append(str(service.get("image", "") if isinstance(service, dict) else service))
+    for step in job.get("steps") or []:
+        if not isinstance(step, dict):
+            continue
+        action = str(step.get("uses", ""))
+        fields.append(action)
+        if action.lower().startswith("actions/github-script@"):
+            script = str((step.get("with") or {}).get("script", ""))
+            if re.search(r"context\.payload\.pull_request|github\.rest\.(?:pulls|issues)\.", script):
+                return "github-script PR API"
+        config = {**(job.get("env") or {}), **(step.get("env") or {})}
+        containers_disabled = any(str(config.get(key, "")).lower() in ("false", "0")
+                                  for key in ("USE_TESTCONTAINERS", "TESTCONTAINERS_ENABLED"))
+        for command in re.split(r"\n|&&|\|\||;", str(step.get("run", "")).replace("\\\n", " ")):
+            command = command.strip()
+            if command and not re.match(r"^(?:#|(?:echo|printf)\s)", command):
+                command = re.split(r"\s+#", command, 1)[0]
+                if containers_disabled:
+                    command = re.sub(r"\btestcontainers\b", "", command, flags=re.I)
+                command = re.sub(r"""(?:-m|-k)\s+(['"])not testcontainers\1""", "", command, flags=re.I)
+                fields.append(command)
+    for field in fields:
+        match = _OFFLINE_HAZARD.search(field)
+        if match:
+            return match[0]
+    return None
+
+
 def select_target_workflows_and_jobs(
     dest: Path,
     row: dict[str, Any],
@@ -1311,6 +1493,9 @@ def select_target_workflows_and_jobs(
     wf_names: list[str] = []
     jobs_map: dict[str, list[str]] = {}
     fragments: list[list[str]] = []
+
+    historical: dict[str, set[str]] = {}
+    definitions = {}
 
     for cand in candidates:
         # 1. Collect historical diagnostic signatures directly from candidate.json
@@ -1446,6 +1631,9 @@ def select_target_workflows_and_jobs(
                     if unwrapped:
                         matched_ids = unwrapped
 
+            definitions[wf_base] = all_jobs
+            historical.setdefault(wf_base, set()).update(matched_ids)
+
             # Include transitive `needs:` dependencies so the job DAG executes completely,
             # skipping offline-impossible fan-in dependencies (normalizer cleanly prunes dropped `needs:` refs).
             closure = set(matched_ids)
@@ -1534,7 +1722,7 @@ def select_target_workflows_and_jobs(
                     if optional_siblings_out is not None and len(fb_selected) > 1:
                         # Mark non-primary fallback siblings as optional so Rule 6.3 can prune broken ones
                         primary_fb = next(
-                            (j for j in sorted(fb_selected) if re.search(r"test|unit|spec|check|build", j, re.I)),
+                            (j for j in sorted(fb_selected) if not _aux_job(j, all_jobs[j]) and re.search(r"test|unit|spec|check|build", j, re.I)),
                             sorted(fb_selected)[0],
                         )
                         prev_opt = set(optional_siblings_out.get(wf_base, []))
@@ -1546,6 +1734,30 @@ def select_target_workflows_and_jobs(
             wf_base = Path(wf_rel).name
             if wf_base not in wf_names:
                 wf_names.append(wf_base)
+
+    for wf, retained in jobs_map.items():
+        jobs = definitions[wf]
+        failed = historical[wf]
+        optional = set((optional_siblings_out or {}).get(wf, []))
+        core = {jid for jid in failed or set(retained) if not _aux_job(jid, jobs[jid])
+                and _CORE_JOB.search(jid.replace("_", " ") + " " + str(jobs[jid].get("steps", "")))}
+        roots = failed or (set(retained) - optional)
+        mandatory = {jid for jid in roots if not core or not _aux_job(jid, jobs[jid])}
+        protected = _needs_closure(jobs, mandatory)
+        retained = sorted(set(retained) | {jid for jid in protected if _aux_job(jid, jobs[jid])
+                                            and not _is_non_linux_runner(jobs[jid].get("runs-on"))})
+        jobs_map[wf] = retained
+        optional.difference_update(protected)
+        if core:
+            auxiliary = {jid for jid in retained if jid not in protected and _aux_job(jid, jobs[jid])}
+            if optional_siblings_out is None:
+                jobs_map[wf] = [jid for jid in retained if jid not in auxiliary]
+            optional.update(auxiliary)
+        if optional_siblings_out is not None:
+            if optional:
+                optional_siblings_out[wf] = sorted(optional)
+            else:
+                optional_siblings_out.pop(wf, None)
 
     return wf_names, jobs_map, fragments
 
@@ -2456,6 +2668,7 @@ def record_once_freeze_image(
     extra_env: dict[str, str] | None = None,
     service_image_overrides: dict[str, str] | None = None,
     out_meta: dict[str, Any] | None = None,
+    smoke_tools=(),
 ) -> str:
     """Stage 2.5 Online Runner.Client Record-Once Freeze.
 
@@ -3200,6 +3413,11 @@ echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitiz
                 log.write(f"[cwci-record-once] Auto-dropped failing auxiliary workflows: {dropped_aux}\n")
 
         # Phase 2: STRICT ZERO-LEAK SANITIZATION + RESET TO CLEAN `fail_sha` + FAIL-CLOSED ASSERTIONS
+        smoke = _smoke_command(stage_dir, smoke_tools, ["/_rec/repo", "/_rec/wrong_warm"], "/_cwci_stage/pre-seal.sh")
+        if smoke:
+            subprocess.run(["docker", "exec", cname, *smoke], stdout=log, stderr=subprocess.STDOUT,
+                           check=True, timeout=225)
+
         sanitize_script = f"""set -euo pipefail
 cd /
 for p in /proc/[0-9]*; do
@@ -3540,6 +3758,11 @@ def build_gha_incremental_overlay(
         )
         if alive_chk.returncode != 0 or not alive_chk.stdout.strip().startswith("true"):
             raise RuntimeError(f"Incremental repair container {cname} exited early ({alive_chk.stdout.strip() or alive_chk.stderr.strip()})")
+
+        smoke = _smoke_command(stage_dir, repair_spec.get("tools", ()), ["/tmp/inc_work"], "/_cwci_stage/pre-seal.sh")
+        if smoke:
+            subprocess.run(["docker", "exec", cname, *smoke], stdout=log, stderr=subprocess.STDOUT,
+                           check=True, timeout=225)
 
         sanitize_script = f"""set -euo pipefail
 cd /
@@ -4285,26 +4508,43 @@ def _filter_infeasible_optional_siblings(
     optional_siblings: dict[str, list[str]],
 ) -> str | None:
     """Drop offline-infeasible optional sibling jobs instead of rejecting the whole repo, then check required jobs."""
-    opt_list = list(optional_siblings.get(wf_base) or [])
-    if opt_list and wf_base in jobs_map:
-        bad_opts: set[str] = set()
-        for opt_j in opt_list:
-            infeas_opt = check_workflow_offline_infeasible(
-                wf_text,
-                repo_slug=repo_slug,
-                target_job_names=[opt_j],
-            )
-            if infeas_opt and not infeas_opt.startswith("infeasible_repo:"):
-                bad_opts.add(opt_j)
-        if bad_opts:
-            rem = [j for j in jobs_map[wf_base] if j not in bad_opts]
-            if rem:
-                jobs_map[wf_base] = rem
-                rem_opt = [j for j in opt_list if j not in bad_opts]
-                if rem_opt:
-                    optional_siblings[wf_base] = rem_opt
-                else:
-                    optional_siblings.pop(wf_base, None)
+    try:
+        doc = load_workflow(wf_text.encode()) or {}
+    except yaml.YAMLError:
+        return "invalid_workflow_yaml"
+    jobs = doc.get("jobs") if isinstance(doc, dict) else None
+    if not isinstance(jobs, dict):
+        return "invalid_workflow_yaml"
+    targets = list(jobs_map.get(wf_base) or jobs)
+    optional = set(optional_siblings.get(wf_base) or [])
+    required = _needs_closure(jobs, set(targets) - optional)
+    optional.difference_update(required)
+    hazards = {jid: _job_hazard(jobs[jid]) for jid in _needs_closure(jobs, targets)}
+    for jid in sorted(required):
+        if hazards.get(jid):
+            return f"offline_dependency:{jid}:{hazards[jid]}"
+    dropped = set()
+    for jid in optional:
+        if jid not in jobs:
+            continue
+        deps = _needs_closure(jobs, [jid])
+        if _aux_job(jid, jobs[jid]) or any(hazards.get(dep) for dep in deps):
+            dropped.add(jid)
+            continue
+        reason = check_workflow_offline_infeasible(wf_text, repo_slug=repo_slug, target_job_names=[jid])
+        if reason and not reason.startswith("infeasible_repo:"):
+            dropped.add(jid)
+    if dropped:
+        kept = [jid for jid in targets if jid not in dropped]
+        if not kept:
+            return "no_offline_feasible_jobs"
+        logging.info("[cwci-prebuild] %s %s pruned optional jobs %s", repo_slug, wf_base, sorted(dropped))
+        jobs_map[wf_base] = kept
+    optional -= dropped
+    if optional:
+        optional_siblings[wf_base] = sorted(optional)
+    else:
+        optional_siblings.pop(wf_base, None)
     return check_workflow_offline_infeasible(
         wf_text,
         repo_slug=repo_slug,
@@ -4426,6 +4666,8 @@ def build_gha_image(
             wtxt = wf_file.read_text(encoding="utf-8", errors="replace")
             wf_texts[wf_rel] = wtxt
             wf_base = Path(wf_rel).name
+            if wf_base not in primary_wfs:
+                continue
             infeas = _filter_infeasible_optional_siblings(
                 wtxt,
                 repo_slug=row["repository"],
@@ -4448,7 +4690,13 @@ def build_gha_image(
     max_aux_cfg = int(os.environ.get("CWCI_GHA_MAX_AUX_WORKFLOWS", "0") or 0)
     aux_wfs, aux_jobs = select_auxiliary_workflows(dest, primary_wfs, max_aux=max_aux_cfg, max_jobs_per_aux=2)
     aux_wfs = [w for w in aux_wfs if w not in pruned_aux]
-    for awf in aux_wfs:
+    for awf in list(aux_wfs):
+        aux_file = dest / "wrong" / ".github" / "workflows" / awf
+        if aux_file.is_file() and _filter_infeasible_optional_siblings(
+            aux_file.read_text(errors="replace"), row["repository"], awf, aux_jobs, {awf: aux_jobs.get(awf, [])}
+        ):
+            aux_wfs.remove(awf)
+            continue
         if awf in aux_jobs:
             jobs_map[awf] = aux_jobs[awf]
     all_wfs = list(primary_wfs) + [w for w in aux_wfs if w not in primary_wfs]
@@ -4770,6 +5018,7 @@ def build_gha_image(
             if can_thin_overlay:
                 save(receipt, dict(common, state="building", tag=tag, warm_mode="incremental_overlay"))
                 thin_spec = {
+                    "tools": eco["tools"],
                     "extra_apt_packages": repair_doc.get("delta_apt_packages") or repair_doc.get("extra_apt_packages") or [],
                     "extra_build_cmds": repair_doc.get("delta_build_cmds") or repair_doc.get("extra_build_cmds") or [],
                     "extra_env": repair_doc.get("extra_env") or {},
@@ -4888,6 +5137,7 @@ def build_gha_image(
                         extra_env=repair_doc.get("extra_env") or None,
                         service_image_overrides=svc_overrides or None,
                         out_meta=rec_meta,
+                        smoke_tools=eco["tools"],
                     )
                     dropped_sibs = rec_meta.get("dropped_sibling_jobs") or {}
                     if dropped_sibs:
@@ -4943,6 +5193,8 @@ def build_gha_image(
                         stdout=log, stderr=subprocess.STDOUT, check=True, timeout=_rem_build_sec(60), env=build_env,
                     )
                 except subprocess.CalledProcessError:
+                    if _smoke_failure(logpath):
+                        raise
                     log.write("[cwci-gha] Lean Dockerfile DOCKER_BUILDKIT=1 failed; retrying with DOCKER_BUILDKIT=0...\n")
                     subprocess.run(
                         [c for c in df_cmd if c != "--progress=plain"],
@@ -4972,6 +5224,9 @@ def build_gha_image(
             finished=time.time(),
             retry_after=time.time() + min(900, 60 * 2 ** (attempt - 1)),
         )
+        smoke_reason = _smoke_failure(logpath)
+        if smoke_reason:
+            fail_doc["reason"] = smoke_reason
         save(receipt, fail_doc)
         return fail_doc
 

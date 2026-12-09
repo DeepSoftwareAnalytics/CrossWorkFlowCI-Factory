@@ -1675,6 +1675,58 @@ def _load_build_ready_rows(store: Path) -> list[dict]:
     return sorted(result, key=lambda row: row.get("kickoff_priority", 1000))
 
 
+_proxy_probe_cache: dict[str, tuple[float, bool, str]] = {}
+
+
+def _check_record_proxy_health(proxy_url: str, *, ttl_sec: float = 60.0) -> tuple[bool, str]:
+    if not proxy_url or os.environ.get("CWCI_PROXY_HEALTH_GUARD", "1") == "0":
+        return True, ""
+    now = time.monotonic()
+    cached = _proxy_probe_cache.get(proxy_url)
+    if cached and now - cached[0] < ttl_sec:
+        return cached[1], cached[2]
+    errors = []
+    for url in ("https://registry.npmjs.org/", "https://github.com/robots.txt"):
+        try:
+            probe = subprocess.run(
+                ["curl", "-q", "-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "5",
+                 "--proxy", proxy_url, "--noproxy", "", url],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=6,
+            )
+            status = probe.stdout.strip()
+            if probe.returncode == 0 and re.fullmatch(r"[23]\d\d|401|403", status):
+                _proxy_probe_cache[proxy_url] = (now, True, "")
+                return True, ""
+            errors.append(f"curl={probe.returncode} http={status[:3]}")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            errors.append(type(exc).__name__)
+    error = "proxy probes failed (npm, github): " + ", ".join(errors)
+    _proxy_probe_cache[proxy_url] = (now, False, error)
+    return False, error
+
+
+class _ProxyDispatchGuard:
+    def __init__(self):
+        self.proxy = os.environ.get("CWCI_GHA_RECORD_PROXY") or os.environ.get("http_proxy", "")
+        self.paused = False
+        self.error = ""
+        self.failures = 0
+        self.next_probe = 0.0
+
+    def check(self):
+        now = time.monotonic()
+        if now < self.next_probe:
+            return
+        healthy, self.error = _check_record_proxy_health(self.proxy, ttl_sec=30 if self.paused else 60)
+        self.failures = 0 if healthy else self.failures + 1
+        paused = self.failures >= 2
+        if paused != self.paused:
+            hint = " (fallback configured)" if paused and os.environ.get("CWCI_GHA_RECORD_PROXY_FALLBACK") else ""
+            logging.warning("[cwci-proxy] %s%s %s", "dispatch paused" if paused else "dispatch resumed", hint, self.error)
+        self.paused = paused
+        self.next_probe = time.monotonic() + (30 if paused else 60)
+
+
 def run_image_queue(follow, *, workers_override=None, boost=False):
     running, running_cats, seen = {}, {}, {}
     raw_w = int(workers_override) if workers_override else int(os.environ.get("HARDCI_BUILD_WORKERS", "6"))
@@ -1682,6 +1734,7 @@ def run_image_queue(follow, *, workers_override=None, boost=False):
     status_filename = "image-build-boost-status.json" if boost else "image-build-status.json"
     prev_cpu = _read_proc_stat_cpu()
     last_cap = workers
+    proxy_guard = _ProxyDispatchGuard()
     with ThreadPoolExecutor(max_workers=workers) as pool:
         dispatch_count = 0
         while True:
@@ -1838,7 +1891,9 @@ def run_image_queue(follow, *, workers_override=None, boost=False):
                 if seen.get(key)==stamp and not retry_due:
                     continue
                 pending_rows.append((row, key, stamp, _estimate_jobs(dest, package, row), status.get("state") == "unsupported"))
-            while len(running) < effective_workers and pending_rows:
+            if proxy_guard.paused or (pending_rows and len(running) < effective_workers):
+                proxy_guard.check()
+            while not proxy_guard.paused and len(running) < effective_workers and pending_rows:
                 # Enforce 20% heavy-compile slow-lane cap so fast TS/Python/Go/Java repos never starve behind
                 # 30-50 min Rust/C++ builds (if ONLY heavy repos remain, still allow up to max_heavy_compile).
                 has_fast_pending = any(not _is_heavy_compile_repo(item[0]["repository"]) for item in pending_rows)
@@ -1926,6 +1981,8 @@ def run_image_queue(follow, *, workers_override=None, boost=False):
                 dict(
                     updated=time.time(),
                     workers=workers,
+                    proxy_paused=proxy_guard.paused,
+                    proxy_error=proxy_guard.error,
                     effective_workers=effective_workers,
                     iowait_pct=iowait_pct,
                     load_per_cpu=lpc,
