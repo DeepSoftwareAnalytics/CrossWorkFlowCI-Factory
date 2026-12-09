@@ -40,3 +40,32 @@
 - 仅向旧派发器主进程发送 SIGINT，线程池等待所有在途构建子进程结束后释放锁。最终版本的本地派发器 13:38:43 启动（PID 2243660，24 路），远端 13:40:05 启动（PID 670092，12 路）。两个新进程均已刷新 `image-build-status.json`。eval 和 GLM-5.3 继续独立运行。
 - Gate C 隔离联调使用独立的回环代理和真实 curl。13:29:36 连续第二次失败后打印 `[cwci-proxy] dispatch paused`；13:30:06 代理返回 HTTP 200，打印 `[cwci-proxy] dispatch resumed`。生产代理未参与这次故障注入。
 - Gate C 首次生产熔断已核实。13:41:26 本地状态为 `proxy_paused=true`，仍有 16 个在途构建；13:41:35 远端也已暂停新派发。双机日志均记录 npm 和 GitHub 超时（curl 28）。熔断期间调度器继续维护在途任务，每 30 秒重新探测代理。
+
+## 2026-12-09 双机巡检：第 26 题、稳定性闸门与候选供给
+
+### MHSanaei/3x-ui 的发布、镜像与评测
+
+- 本地 12:39 的验收已得到 nop=0、oracle=1。第 10 个 publish 窗口每 30 秒扫描一次，发布代码复查源码改动时漏传了 hard_funnel_v2，回退到常规的 4 文件、150 行门槛，且静默跳过。该题为 4 个非测试源码文件、90 行有效改动，通过当前漏斗的 3 文件、60 行门槛。第 11 个 img-sync 窗口扫描已发布目录，所以上游跳过时也没有同步对象。
+- f73f73c 让发布和入库读取同一个漏斗配置，并记录拒绝原因。原发布器正常生成第 26 题、目录和索引，提交 cf0a44f 已推送并同步。镜像从保留的归档恢复到远端 eval-dind，镜像 ID 为 sha256:0a8bb196add5619ef4ee5800e88f7e42228050f1cf94eceef0ff6638a3347f7b。
+- 远端评测预检随后在 go list 的 go:embed 步骤失败。核对故障提交后发现，历史 go-test 与 race 两个 job 都会先创建 internal/web/dist/.gitkeep。远端独立部署的 auto_eval_new_gha.py 已在该题、该故障 SHA 及对应历史步骤匹配时，在一次性预检容器内重放相同步骤。原镜像在 --network=none 下复检通过，基线为 1 个提交、工作树干净。14:14:05 远端 watcher 记录 START NOLOG GLM-5.3 EVAL，运行目录为 runs_nolog/mhsanaei-3x-ui-da5d923c-d24945e6-acde7d19f6-gha/2026-12-09__14-14-08。该预检调整位于远端评测部署目录，发布仓库中保存的是任务本身。
+
+### Gate A/B/C 上线后首个固定观测窗（13:44:00–14:12:26，CST）
+
+| 观测项 | 本地 | 远端 |
+| --- | ---: | ---: |
+| 新建构建日志数（不同候选对） | 12（12） | 17（16） |
+| 窗内更新的构建状态：building / image_ready / build_failed / filtered_out | 1 / 2 / 7 / 9 | 5 / 7 / 2 / 15 |
+| 可归因 Gate A / Gate B 的拦截 | 7 / 0 | 0 / 3 |
+| 验收回执：nop_offline_env_error / oracle_unexpected_reward / nop_zero_jobs_executed / accepted | 9 / 3 / 2 / 0 | 9 / 3 / 0 / 0 |
+
+- 启动量按留存构建日志的文件创建时间统计。构建状态按窗内更新的候选回执统计，包含窗前启动的构建。验收则逐份统计 admission.json，可包含旧镜像与薄层重试。3x-ui 在本窗内发布，验收归属 12:39。
+- Gate A 签名分别为 cargo 4、pnpm 2、Go 1。Gate B 在建图前拦截 switch、nanobot 的 Playwright 下载以及 FastGPT 的 GitHub PR API。远端另有两份仅记录 docker exec 失败的回执，暂不能归因 Gate A。
+- 26 份验收中 18 份（69.2%）仍为离线环境错误。按镜像指纹回溯有明确的上线后漏检：open-connector 的 14:00 完整构建通过自检，但缺 @electric-sql/pglite@0.5.9 的锁定 tarball；mempalace 的 13:57 构建缺 Python 隔离构建所需 hatchling；datamodel-code-generator 的 13:53 构建缺工作流要求的 Python 3.13。另有 GT 的 pnpm store 缺 ansi-regex（对应 13:39 镜像）、workerd 安装脚本二次下载、Rust 在线解析 stable 等独立路径。
+- npm 的缓存目录非空和离线 dry-run 都不能证明所需 tarball 齐全。b62ce59、0421eb1 让 Gate A 依据锁文件 SRI 检查平台适用的缓存对象，缺失时触发已有的一次补暖，兼容 v1 及新版锁文件和字符串/列表形式的平台约束。双机各自运行全量 unittest，均为 290/290 通过。pnpm 的逐包覆盖、Python 构建依赖及工作流矩阵版本仍有缺口；本窗数据早于本次 npm 修复。
+
+### 构建槽位与候选供给
+
+- 原始 build_ready 为本地 229、远端 273。其中尚无构建回执的为 101、150；对应 sources_ready 分别为 24、72，source_error 为 77、78。进一步按当前调度分片、已验收和大小等条件筛选，14:17 本地实际可首建的已备源码为 0，另有 70 份源码失败；远端有 49 份可首建、86 份源码失败。两端 pending_causal_review 均为 0，固定窗内没有更新的候选审查包；源码准备回执本地为成功 0、失败 77，远端成功 16、失败 51。可派发范围内无等待首次规划的 model-build，远端另有 5 份已有当前指纹修复方案。
+- 在同一公开 GitHub 仓库测试，原代理握手失败，两机直连均返回相同 HEAD。源码拉取失败后默认冷却 900 秒。已为两台 review-packets 启动脚本设置仅适用于 github.com 的 Git 路由，并在失败候选已有的裸仓库中应用；每台仅提前重试 12 个已通过原硬漏斗的不同仓库。两端既有 Clash 配置已热加载已测通的公共依赖域名规则，Gate C 仍经实际构建代理探测。修复后远端 npm/GitHub 分别为 0.64/0.79 秒，本地为 1.42/1.13 秒，均 HTTP 200。远端 proxy.golang.org 在此轮两种路径测试中均超时。
+- 两台 review-packets 均已完成平滑重载。14:31 优先重试的 12 份中，本地 3 份、远端 11 份已取得 sources_ready；本地 webstudio、agent-orchestrator、agent-teams-ai 已进入实际构建。远端一度达到 12/12，14:31 快照为本地 6/24、远端 8/12，两端当时的有效派发上限均为 4，Gate C 均未暂停，本地 iowait 为 64.3%。已有任务继续运行，槽位随资源水位与候选准备进度变化。
+- 进一步复现本地 GitHub 直连偶发 DNS 解析失败，备用代理虽可查询 HEAD，下载同仓库历史提交对的测试仍在 80 秒超时。另在当前 source_error 候选的本地 Git 镜像发现 39 个 shallow.lock；取得对应镜像的排他锁、检查进程/打开文件和时间戳后，将 34 个闲置超过两小时的旧锁改名留存。远端同范围未检出旧锁。对两端具有相同提交对的候选，已从远端已有源码回填 SparkyFitness 的两个 SHA，后续仍由本地原有流水线生成验收材料。14:31 时 3x-ui 远端 nolog 仍在运行，尚无最终评分。
