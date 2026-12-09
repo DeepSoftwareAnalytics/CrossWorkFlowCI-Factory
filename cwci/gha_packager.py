@@ -2756,24 +2756,48 @@ def _run_serialized_docker_commit(
     timeout: int = 900,
     log=None,
 ) -> subprocess.CompletedProcess[str]:
-    """Serialize `docker commit` per host via flock to prevent HDD I/O thrashing timeouts."""
+    """Bound concurrent `docker commit` per host via N-slot flock pool (default 2) to prevent HOL blocking & I/O thrashing."""
     if os.environ.get("CWCI_SERIALIZE_DOCKER_COMMIT", "1").strip().lower() in ("0", "false", "no"):
         return subprocess.run(commit_cmd, capture_output=True, text=True, timeout=timeout)
     import fcntl
 
     lock_path = Path(os.environ.get("CWCI_DOCKER_COMMIT_LOCK", "/tmp/cwci-docker-commit.lock"))
     lock_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        slots = max(1, int(os.environ.get("CWCI_DOCKER_COMMIT_SLOTS", "2") or 2))
+    except ValueError:
+        slots = 2
+    slot_paths = [lock_path] + [lock_path.with_name(f"{lock_path.name}.{i}") for i in range(1, slots)]
     t_wait = time.monotonic()
-    with open(lock_path, "a+") as lf:
+    lf = None
+    slot_idx = 0
+    if slots == 1:
+        lf = open(slot_paths[0], "a+")
         fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
-        waited = time.monotonic() - t_wait
-        if log is not None and waited >= 1.0:
-            log.write(f"[cwci-commit-lock] Acquired docker commit lock after waiting {waited:.1f}s\n")
-            log.flush()
+    else:
+        while lf is None:
+            for idx, sp in enumerate(slot_paths):
+                cand = open(sp, "a+")
+                try:
+                    fcntl.flock(cand.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    lf = cand
+                    slot_idx = idx
+                    break
+                except BlockingIOError:
+                    cand.close()
+            if lf is None:
+                time.sleep(0.25)
+    waited = time.monotonic() - t_wait
+    if log is not None and waited >= 1.0:
+        log.write(f"[cwci-commit-lock] Acquired docker commit lock slot {slot_idx}/{slots} after waiting {waited:.1f}s\n")
+        log.flush()
+    try:
+        return subprocess.run(commit_cmd, capture_output=True, text=True, timeout=timeout)
+    finally:
         try:
-            return subprocess.run(commit_cmd, capture_output=True, text=True, timeout=timeout)
-        finally:
             fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+        finally:
+            lf.close()
 
 
 def record_once_freeze_image(

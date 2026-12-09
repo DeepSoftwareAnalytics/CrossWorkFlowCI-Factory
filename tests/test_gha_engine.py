@@ -3587,6 +3587,17 @@ jobs:
             self.assertEqual(res.returncode, 0)
             self.assertEqual(seen, [(["docker", "commit", "c1", "img:1"], 900)])
             self.assertTrue(os.path.exists(lock_f))
+            import fcntl
+            with open(lock_f, "a+") as held:
+                fcntl.flock(held.fileno(), fcntl.LOCK_EX)
+                try:
+                    with mock.patch.dict(os.environ, {"CWCI_DOCKER_COMMIT_LOCK": lock_f, "CWCI_SERIALIZE_DOCKER_COMMIT": "1", "CWCI_DOCKER_COMMIT_SLOTS": "2"}, clear=False), \
+                         mock.patch.object(gha_packager.subprocess, "run", side_effect=fake_run):
+                        res2 = gha_packager._run_serialized_docker_commit(["docker", "commit", "c2", "img:2"], timeout=900)
+                finally:
+                    fcntl.flock(held.fileno(), fcntl.LOCK_UN)
+            self.assertEqual(res2.returncode, 0)
+            self.assertTrue(os.path.exists(lock_f + ".1"))
 
     def test_v761_go_priority_warm_and_pnpm_escape_fix(self) -> None:
         import inspect
