@@ -606,18 +606,19 @@ WARM_NETWORK_ENV = (
 
 def _build_warm_script(eco: dict[str, Any]) -> str:
     ms = mirror_settings()
+    npm_registry = str(ms.get("npm_registry") or "https://registry.npmjs.org")
     lines = [
         "#!/usr/bin/env bash",
         "set -uo pipefail",
         "export DEBIAN_FRONTEND=noninteractive",
         f'export GOPROXY={shlex.quote(ms.get("goproxy") or "https://goproxy.cn,direct")}',
         "export GOSUMDB=off",
+        f'export npm_config_registry={shlex.quote(npm_registry)} NPM_CONFIG_REGISTRY={shlex.quote(npm_registry)}',
     ]
     if ms.get("pypi_index"):
         lines.append(f'export PIP_INDEX_URL={shlex.quote(ms["pypi_index"])}')
         lines.append(f'export UV_DEFAULT_INDEX={shlex.quote(ms["pypi_index"])}')
     if ms.get("npm_registry"):
-        lines.append(f'export npm_config_registry={shlex.quote(ms["npm_registry"])}')
         lines.append(f'export YARN_NPM_REGISTRY_SERVER={shlex.quote(ms["npm_registry"])}')
     if ms.get("cargo_mirror"):
         lines.extend([
@@ -769,7 +770,7 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
     if "node" in tools:
         lines.append("echo '[cwci-gha-warm] Warming Node/pnpm/yarn caches...'")
         lines.append("mkdir -p /opt/npm-cache /opt/npm-cache/pnpm-store /opt/npm-cache/yarn && rm -rf /root/.npm && ln -sfn /opt/npm-cache /root/.npm")
-        lines.append("export pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false pnpm_config_store_dir=/opt/npm-cache/pnpm-store PNPM_CONFIG_STORE_DIR=/opt/npm-cache/pnpm-store pnpm_config_minimum_release_age=0")
+        lines.append("export pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false pnpm_config_store_dir=/opt/npm-cache/pnpm-store PNPM_CONFIG_STORE_DIR=/opt/npm-cache/pnpm-store PNPM_STORE_DIR=/opt/npm-cache/pnpm-store pnpm_config_minimum_release_age=0")
         if eco.get("has_pnpm"):
             lines.append(
                 "if [ \"${CWCI_PNPM_ALREADY_WARMED:-0}\" != \"1\" ] || [ \"${CWCI_WARM_DELTA:-0}\" = \"1\" ]; then "
@@ -778,9 +779,9 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
                 "if ! command -v pnpm >/dev/null 2>&1 || [ ! -x /opt/eco-cache/pnpm/pnpm ]; then "
                 "_pmv=$(sed -n 's/.*\"packageManager\"[[:space:]]*:[[:space:]]*\"pnpm@\\([0-9][0-9.]*\\).*/\\1/p' package.json 2>/dev/null | head -n1 || true); "
                 "_pmv=\"${_pmv:-10}\"; "
-                "(timeout 90 npm install -g --prefix /opt/eco-cache/pnpm-global --registry=https://registry.npmjs.org --force \"pnpm@$_pmv\" && ln -sfn /opt/eco-cache/pnpm-global/bin/pnpm /opt/eco-cache/pnpm/pnpm && ln -sfn /opt/eco-cache/pnpm/pnpm /usr/local/bin/pnpm) || "
+                "(timeout 90 npm install -g --prefix /opt/eco-cache/pnpm-global --registry=__CWCI_NPM_REGISTRY__ --force \"pnpm@$_pmv\" && ln -sfn /opt/eco-cache/pnpm-global/bin/pnpm /opt/eco-cache/pnpm/pnpm && ln -sfn /opt/eco-cache/pnpm/pnpm /usr/local/bin/pnpm) || "
                 "(timeout 90 npm install -g --prefix /opt/eco-cache/pnpm-global --force \"pnpm@$_pmv\" && ln -sfn /opt/eco-cache/pnpm-global/bin/pnpm /opt/eco-cache/pnpm/pnpm && ln -sfn /opt/eco-cache/pnpm/pnpm /usr/local/bin/pnpm) || "
-                "(timeout 90 npm install -g --prefix /opt/eco-cache/pnpm-global --registry=https://registry.npmjs.org --force pnpm && ln -sfn /opt/eco-cache/pnpm-global/bin/pnpm /opt/eco-cache/pnpm/pnpm && ln -sfn /opt/eco-cache/pnpm/pnpm /usr/local/bin/pnpm) || "
+                "(timeout 90 npm install -g --prefix /opt/eco-cache/pnpm-global --registry=__CWCI_NPM_REGISTRY__ --force pnpm && ln -sfn /opt/eco-cache/pnpm-global/bin/pnpm /opt/eco-cache/pnpm/pnpm && ln -sfn /opt/eco-cache/pnpm/pnpm /usr/local/bin/pnpm) || "
                 "corepack enable || true; fi; "
                 "export PATH=\"/opt/eco-cache/pnpm:$PATH\"; "
                 "for _pl in $(find . -maxdepth 3 -name pnpm-lock.yaml -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' 2>/dev/null | sort | head -n 6); do "
@@ -802,23 +803,23 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
             )
         lines.append(
             "if [ \"${CWCI_NPM_ALREADY_WARMED:-0}\" != \"1\" ] || [ \"${CWCI_WARM_DELTA:-0}\" = \"1\" ]; then "
-            "export npm_config_registry=https://registry.npmjs.org NPM_CONFIG_REGISTRY=https://registry.npmjs.org; "
+            "export npm_config_registry=__CWCI_NPM_REGISTRY__ NPM_CONFIG_REGISTRY=__CWCI_NPM_REGISTRY__; "
             "_npm_warmed_dirs=''; "
             "for _nl in $(find . -maxdepth 4 -name package-lock.json -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' 2>/dev/null | sort | head -n 6); do "
             "_ndir=$(dirname \"$_nl\"); "
             "_npm_warmed_dirs=\"$_npm_warmed_dirs $_ndir \"; "
-            "(cd \"$_ndir\" && { timeout 240 npm ci --ignore-scripts --cache /opt/npm-cache --registry=https://registry.npmjs.org; _nrc=$?; "
-            "if [ \"$_nrc\" -ne 0 ] && [ \"$_nrc\" -ne 124 ]; then timeout 240 npm install --ignore-scripts --cache /opt/npm-cache --registry=https://registry.npmjs.org || true; fi; }); "
+            "(cd \"$_ndir\" && { timeout 240 npm ci --ignore-scripts --cache /opt/npm-cache --registry=__CWCI_NPM_REGISTRY__; _nrc=$?; "
+            "if [ \"$_nrc\" -ne 0 ] && [ \"$_nrc\" -ne 124 ]; then timeout 240 npm install --ignore-scripts --cache /opt/npm-cache --registry=__CWCI_NPM_REGISTRY__ || true; fi; }); "
             "done; "
             "for _pj in $(find . -maxdepth 4 -name package.json -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' -not -path '*/docs/*' -not -path '*/examples/*' 2>/dev/null | sort | head -n 6); do "
             "_pjd=$(dirname \"$_pj\"); "
             "case \"$_npm_warmed_dirs\" in *\" $_pjd \"*) continue ;; esac; "
             "[ -f \"$_pjd/pnpm-lock.yaml\" ] || [ -f \"$_pjd/yarn.lock\" ] || [ -f \"$_pjd/bun.lock\" ] || [ -f \"$_pjd/bun.lockb\" ] && continue; "
             "[ -f pnpm-lock.yaml ] || [ -f yarn.lock ] || [ -f bun.lock ] || [ -f bun.lockb ] && continue; "
-            "(cd \"$_pjd\" && timeout 240 npm install --ignore-scripts --no-audit --no-fund --cache /opt/npm-cache --registry=https://registry.npmjs.org || true); "
+            "(cd \"$_pjd\" && timeout 240 npm install --ignore-scripts --no-audit --no-fund --cache /opt/npm-cache --registry=__CWCI_NPM_REGISTRY__ || true); "
             "done; "
             "if grep -rql 'node-gyp' .github/workflows package.json 2>/dev/null; then "
-            "timeout 60 npm cache add node-gyp --cache /opt/npm-cache --registry=https://registry.npmjs.org || true; fi; fi"
+            "timeout 60 npm cache add node-gyp --cache /opt/npm-cache --registry=__CWCI_NPM_REGISTRY__ || true; fi; fi"
         )
     if eco.get("has_cargo_deny"):
         lines.append(
@@ -841,7 +842,7 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
         lines.append("mkdir -p /opt/npm-cache/bun /opt/eco-cache/bun && export BUN_INSTALL_CACHE_DIR=/opt/npm-cache/bun")
         lines.append(
             "if [ ! -x /opt/eco-cache/bun/bun ]; then "
-            "(timeout 90 npm install -g --prefix /opt/eco-cache/bun-global --registry=https://registry.npmjs.org bun && ln -sfn /opt/eco-cache/bun-global/bin/bun /opt/eco-cache/bun/bun && ln -sfn /opt/eco-cache/bun/bun /usr/local/bin/bun) || "
+            "(timeout 90 npm install -g --prefix /opt/eco-cache/bun-global --registry=__CWCI_NPM_REGISTRY__ bun && ln -sfn /opt/eco-cache/bun-global/bin/bun /opt/eco-cache/bun/bun && ln -sfn /opt/eco-cache/bun/bun /usr/local/bin/bun) || "
             "(timeout 90 npm install -g --prefix /opt/eco-cache/bun-global bun && ln -sfn /opt/eco-cache/bun-global/bin/bun /opt/eco-cache/bun/bun && ln -sfn /opt/eco-cache/bun/bun /usr/local/bin/bun) || "
             "(curl -fsSL https://bun.sh/install | BUN_INSTALL=/opt/eco-cache/bun-root bash && ln -sfn /opt/eco-cache/bun-root/bin/bun /opt/eco-cache/bun/bun && ln -sfn /opt/eco-cache/bun/bun /usr/local/bin/bun) || true; fi"
         )
@@ -904,7 +905,7 @@ fi""")
         for wcmd in wf_setup_cmds[:12]:
             lines.append(
                 f"if [ \"${{CWCI_WARM_DELTA:-0}}\" != \"1\" ]; then "
-                f"(npm_config_registry=https://registry.npmjs.org UV_PYTHON_DOWNLOADS=automatic timeout 180 bash -c {shlex.quote(wcmd)} || true); fi"
+                f"(npm_config_registry=__CWCI_NPM_REGISTRY__ UV_PYTHON_DOWNLOADS=automatic timeout 180 bash -c {shlex.quote(wcmd)} || true); fi"
             )
     # Persist any bun/pnpm installed outside /opt/eco-cache (e.g. ~/.bun or /usr/local/bin) into /opt/eco-cache for final stage COPY.
     lines.append(
@@ -915,11 +916,11 @@ fi""")
         "if [ ! -x /opt/eco-cache/pnpm/pnpm ] && command -v pnpm >/dev/null 2>&1; then "
         "mkdir -p /opt/eco-cache/pnpm; _pbin=$(command -v pnpm); "
         "if [ -f \"$_pbin\" ] && [ \"$_pbin\" != \"/opt/eco-cache/pnpm/pnpm\" ]; then "
-        "timeout 90 npm install -g --prefix /opt/eco-cache/pnpm-global --registry=https://registry.npmjs.org --force pnpm && "
+        "timeout 90 npm install -g --prefix /opt/eco-cache/pnpm-global --registry=__CWCI_NPM_REGISTRY__ --force pnpm && "
         "ln -sfn /opt/eco-cache/pnpm-global/bin/pnpm /opt/eco-cache/pnpm/pnpm || true; fi; fi"
     )
     lines.append("exit 0")
-    return "\n".join(lines) + "\n"
+    return "\n".join(lines).replace("__CWCI_NPM_REGISTRY__", npm_registry) + "\n"
 
 
 # Each probe runs in a separate shell so offline flags do not leak into repair.
@@ -1091,7 +1092,7 @@ def generate_gha_dockerfile(
     pins: dict[str, str] = {}
     stages: list[str] = []
     copies: list[str] = []
-    path_parts: list[str] = ["/usr/local/bin", "/usr/bin", "/bin"]
+    path_parts: list[str] = ["/root/.local/bin", "/usr/local/bin", "/usr/bin", "/bin"]
 
     ubuntu_ref = "ubuntu:24.04"
     pins[ubuntu_ref] = base_fn(ubuntu_ref, log)
@@ -1197,7 +1198,7 @@ def generate_gha_dockerfile(
     shared_base_pkgs = sorted({
         "build-essential", "ca-certificates", "curl", "git", "iproute2", "jq",
         "libssl-dev", "make", "nano", "pkg-config", "procps", "python3", "python3-dev",
-        "python3-pip", "python3-venv", "unzip", "zip",
+        "python3-pip", "python3-venv", "pipx", "unzip", "zip",
     })
     shared_set = set(shared_base_pkgs)
     lang_extra_pkgs: set[str] = set()
@@ -1265,6 +1266,7 @@ def generate_gha_dockerfile(
             "timeout 90 npm install -g bun || true"
         )
 
+    npm_registry = str(mirror_settings().get("npm_registry") or "https://registry.npmjs.org")
     env_lines = [
         f"ENV PATH=\"{dedup_path}:$PATH\"",
         "ENV LANG=C.UTF-8",
@@ -1281,6 +1283,8 @@ def generate_gha_dockerfile(
         "ENV CARGO_NET_OFFLINE=true",
         "ENV NPM_CONFIG_CACHE=/opt/npm-cache",
         "ENV NPM_CONFIG_OFFLINE=true",
+        f"ENV NPM_CONFIG_REGISTRY={npm_registry}",
+        f"ENV npm_config_registry={npm_registry}",
         "ENV npm_config_prefer_offline=true",
         "ENV COREPACK_HOME=/opt/eco-cache/corepack",
         "ENV YARN_CACHE_FOLDER=/opt/npm-cache/yarn",
@@ -1469,7 +1473,8 @@ _OFFLINE_HAZARD = re.compile(
     r"\bdocker\s+(?:compose|buildx?|run|push)\b|\bdocker-compose\b|docker/(?:build-push|setup-buildx)-action"
     r"|\btestcontainers\b|\bbazel(?:isk)?\b[^\n]*--remote_executor|\brbe-west\b|remote_cache=grpcs://"
     r"|\belectron-(?:builder|winstaller)\b|\bplaywright\s+install\b|\bsherpa-onnx\b"
-    r"|mcr\.microsoft\.com/mssql|\belasticsearch\b", re.I,
+    r"|mcr\.microsoft\.com/mssql|\belasticsearch\b"
+    r"|\bsdkmanager\b|/cmdline-tools/|dl\.google\.com/android/repository/commandlinetools", re.I,
 )
 
 
@@ -2758,6 +2763,8 @@ def record_once_freeze_image(
                 "RUSTUP_HOME": "/usr/local/rustup",
                 "GOPROXY": ms.get("goproxy") or "https://goproxy.cn,direct",
                 "NPM_CONFIG_CACHE": "/opt/npm-cache",
+                "npm_config_registry": ms.get("npm_registry") or "https://registry.npmjs.org",
+                "NPM_CONFIG_REGISTRY": ms.get("npm_registry") or "https://registry.npmjs.org",
                 "npm_config_store_dir": "/opt/npm-cache/pnpm-store",
                 "YARN_CACHE_FOLDER": "/opt/npm-cache/yarn",
                 "YARN_GLOBAL_FOLDER": "/opt/npm-cache/yarn",
@@ -2919,7 +2926,11 @@ def record_once_freeze_image(
         if ms.get("pypi_index"):
             docker_cmd.extend(["-e", f"PIP_INDEX_URL={ms['pypi_index']}", "-e", f"UV_DEFAULT_INDEX={ms['pypi_index']}"])
         if ms.get("npm_registry"):
-            docker_cmd.extend(["-e", f"npm_config_registry={ms['npm_registry']}", "-e", f"YARN_NPM_REGISTRY_SERVER={ms['npm_registry']}"])
+            docker_cmd.extend([
+                "-e", f"npm_config_registry={ms['npm_registry']}",
+                "-e", f"NPM_CONFIG_REGISTRY={ms['npm_registry']}",
+                "-e", f"YARN_NPM_REGISTRY_SERVER={ms['npm_registry']}",
+            ])
 
         docker_cmd.extend([base_tag, "sleep", str(max(5400, int(timeout_sec) + 1800))])
         subprocess.run(docker_cmd, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=90)
@@ -3222,6 +3233,11 @@ CWCI_GW
   rm -f /tmp/cwci_gradle_warm.init.gradle
 done
 (cd /_rec/repo && CWCI_IN_RECORD_ONCE=1 bash /_cwci_stage/warm-gha.sh) || {{ [ ! -f /_rec/repo/gradlew ] || exit 1; }}
+if find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' 2>/dev/null | grep -q . && command -v pnpm >/dev/null 2>&1; then
+  for pdir in $(find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null | sort -u | head -n 6); do
+    (cd "$pdir" && pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false timeout 180 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.manage-package-manager-versions=false || true)
+  done
+fi
 if [ -f /_rec/repo/uv.lock ] && [ -x /opt/venv/bin/python ] && command -v uv >/dev/null; then
   cd /_rec/repo || exit 1
   if grep -qF '[tool.uv.workspace]' pyproject.toml; then
@@ -3569,6 +3585,8 @@ echo "[cwci-record-once] Zero-leak assertions PASSED (orphan baseline commit=1, 
             "--change", "ENV CARGO_NET_OFFLINE=true",
             "--change", "ENV NPM_CONFIG_OFFLINE=true",
             "--change", "ENV npm_config_prefer_offline=true",
+            "--change", f"ENV NPM_CONFIG_REGISTRY={ms.get('npm_registry') or 'https://registry.npmjs.org'}",
+            "--change", f"ENV npm_config_registry={ms.get('npm_registry') or 'https://registry.npmjs.org'}",
             "--change", "ENV YARN_ENABLE_NETWORK=false",
             "--change", "ENV GOPROXY=file:///go/pkg/mod/cache/download",
             "--change", "ENV GOSUMDB=off",

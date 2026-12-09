@@ -808,6 +808,104 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             txt_offline = (out_offline / "ci.yml").read_text(encoding="utf-8")
             self.assertIn("[cwci offline R4] pre-baked toolchain/pkg skipped: sudo apt-get install", txt_offline)
 
+    def test_offline_env_error_root_fix_neutralizes_network_commands_and_aligns_npm(self):
+        import inspect
+        import io
+        import yaml
+        from cwci import gha_packager
+
+        workflow = """
+name: CI
+on: [push]
+jobs:
+  t:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: true
+      - run: |
+          cd "$GITHUB_WORKSPACE" && sudo apt-get update
+          git fetch origin
+          git pull origin main
+          git ls-remote origin
+          git submodule update --init --recursive
+          sudo apt-get install -y ./local-package.deb
+          npm ci
+"""
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            (repo / ".github" / "workflows").mkdir(parents=True)
+            (repo / ".github" / "workflows" / "ci.yml").write_text(workflow, encoding="utf-8")
+
+            online_out = Path(td) / "online"
+            normalize_repo_workflows(repo, online_out, online_record_mode=True)
+            online_doc = yaml.safe_load((online_out / "ci.yml").read_text(encoding="utf-8"))
+            online_run = str(online_doc["jobs"]["t"]["steps"][-1]["run"])
+            self.assertIn("sudo apt-get update", online_run)
+            self.assertIn("git fetch origin", online_run)
+
+            offline_out = Path(td) / "offline"
+            normalize_repo_workflows(
+                repo,
+                offline_out,
+                online_record_mode=False,
+                image_env={"npm_config_registry": "https://registry.example.test"},
+            )
+            offline_doc = yaml.safe_load((offline_out / "ci.yml").read_text(encoding="utf-8"))
+            offline_run = str(offline_doc["jobs"]["t"]["steps"][-1]["run"])
+            self.assertIn("[cwci offline R4] pre-baked toolchain/pkg skipped: sudo apt-get update", offline_run)
+            self.assertIn("[cwci offline R4] local git repository used: git fetch origin", offline_run)
+            self.assertIn("[cwci offline R4] local git repository used: git pull origin main", offline_run)
+            self.assertIn("[cwci offline R4] local git repository used: git ls-remote origin", offline_run)
+            self.assertIn("[cwci offline R4] local git repository used: git submodule update", offline_run)
+            self.assertIn("sudo apt-get install -y ./local-package.deb", offline_run)
+            self.assertIn("npm ci --ignore-scripts", offline_run)
+            self.assertEqual(offline_doc["env"]["NPM_CONFIG_REGISTRY"], "https://registry.example.test")
+            self.assertEqual(offline_doc["env"]["npm_config_registry"], "https://registry.example.test")
+            checkout_with = offline_doc["jobs"]["t"]["steps"][0].get("with") or {}
+            self.assertNotIn("fetch-depth", checkout_with)
+            self.assertNotIn("submodules", checkout_with)
+
+        eco = {
+            "tools": {"node": "22"},
+            "order": ["node"],
+            "has_pnpm": True,
+            "has_bun": True,
+        }
+        with patch.dict(os.environ, {"HARDCI_MIRROR_PROFILE": "cn"}):
+            warm_script = gha_packager._build_warm_script(eco)
+            self.assertIn("NPM_CONFIG_REGISTRY=https://registry.npmmirror.com", warm_script)
+            self.assertIn("npm_config_registry=https://registry.npmmirror.com", warm_script)
+            self.assertIn("--registry=https://registry.npmmirror.com", warm_script)
+            self.assertIn("PNPM_STORE_DIR", warm_script)
+            self.assertIn("/opt/npm-cache/pnpm-store", warm_script)
+
+            with tempfile.TemporaryDirectory() as td:
+                dockerfile = gha_packager.generate_gha_dockerfile(
+                    Path(td), eco, lambda ref, _log: f"{ref}@sha256:{'d'*64}", io.StringIO()
+                )
+                dockerfile_text = (Path(td) / "Dockerfile").read_text(encoding="utf-8")
+            self.assertIn("pipx", dockerfile_text)
+            self.assertIn("/root/.local/bin", dockerfile_text)
+            self.assertIn("ENV NPM_CONFIG_REGISTRY=https://registry.npmmirror.com", dockerfile_text)
+            self.assertIn("ENV npm_config_registry=https://registry.npmmirror.com", dockerfile_text)
+
+        record_source = inspect.getsource(gha_packager.record_once_freeze_image)
+        self.assertIn("ENV NPM_CONFIG_REGISTRY=", record_source)
+        self.assertIn("ENV npm_config_registry=", record_source)
+        self.assertIn("pnpm fetch --store-dir=/opt/npm-cache/pnpm-store", record_source)
+        incremental_source = inspect.getsource(gha_packager.build_gha_incremental_overlay)
+        self.assertIn("NPM_CONFIG_REGISTRY=", incremental_source)
+        self.assertIn("npm_config_registry=", incremental_source)
+
+        android_job = {
+            "runs-on": "ubuntu-latest",
+            "steps": [{"run": "curl -fsSL https://example.invalid/tools.tgz | tar -xz && sdkmanager --install platform-tools"}],
+        }
+        self.assertIn("sdkmanager", gha_packager._job_hazard(android_job) or "")
+
     def test_gc_reap_containers_never_kills_eval_container_with_inherited_record_label(self):
         from datetime import datetime, timezone, timedelta
         created_180s_ago = (datetime.now(timezone.utc) - timedelta(seconds=180)).isoformat()
@@ -2457,7 +2555,7 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             self.assertNotIn("RUSTC_WRAPPER", j.get("env") or {})
             st_co = j["steps"][0]
             self.assertNotIn("submodules", st_co.get("with") or {})
-            self.assertEqual(st_co["with"].get("fetch-depth"), 0)
+            self.assertNotIn("fetch-depth", st_co.get("with") or {})
             st_run = j["steps"][1]
             self.assertNotIn("SCCACHE_GHA_ENABLED", st_run.get("env") or {})
             self.assertIn("./mvnw -o clean verify", st_run["run"])

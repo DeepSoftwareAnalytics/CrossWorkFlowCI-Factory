@@ -604,6 +604,38 @@ def _offline_installer(line: str) -> str | None:
     return None
 
 
+_OFFLINE_APT_CMD_RE = re.compile(
+    r"(?:^|[;&|]\s*)((?:sudo\s+)?apt(?:-get)?\s+(?:update|install)\b[^\n;&|]*)",
+    re.I,
+)
+_OFFLINE_GIT_CMD_RE = re.compile(
+    r"(?:^|[;&|]\s*)((?:sudo\s+)?git\s+(?:-C\s+\S+\s+)?(?:fetch|pull|ls-remote)\b[^\n;&|]*"
+    r"|(?:sudo\s+)?git\s+(?:-C\s+\S+\s+)?submodule\s+update\b[^\n;&|]*)",
+    re.I,
+)
+
+
+def _neutralize_offline_commands(line: str) -> tuple[str, bool]:
+    """Neutralize only online package/git command segments in offline replay."""
+    changed = False
+    if _OFFLINE_APT_CMD_RE.search(line) and not (".deb" in line and "install" in line.lower()):
+        def apt_repl(match: re.Match[str]) -> str:
+            command = match.group(1).replace("'", "")
+            return f"echo '[cwci offline R4] pre-baked toolchain/pkg skipped: {command}'"
+
+        line = _OFFLINE_APT_CMD_RE.sub(apt_repl, line)
+        changed = True
+
+    if _OFFLINE_GIT_CMD_RE.search(line):
+        def git_repl(match: re.Match[str]) -> str:
+            command = match.group(1).replace("'", "")
+            return f"echo '[cwci offline R4] local git repository used: {command}'"
+
+        line = _OFFLINE_GIT_CMD_RE.sub(git_repl, line)
+        changed = True
+    return line, changed
+
+
 def _normalize_steps(
     steps: list[Any],
     action_mirror_mode: str,
@@ -679,7 +711,11 @@ def _normalize_steps(
                             lines.append(ln.replace(s, installer, 1))
                             changed |= installer != s
                             continue
-                    if not online_record_mode and re.match(
+                    if not online_record_mode:
+                        ln, command_changed = _neutralize_offline_commands(ln)
+                        changed |= command_changed
+                    local_deb_install = ".deb" in s and bool(re.search(r"apt(?:-get)?\s+install\b", s, re.I))
+                    if not online_record_mode and not local_deb_install and re.match(
                         r"^(rustup\s+(show active-toolchain \|\||toolchain install|component add|target add|override|update)"
                         r"|cargo \+beta\b"
                         r"|sudo\s+apt(?:-get)?\s+(update|install|remove|purge)\b|apt(?:-get)?\s+(update|install|remove|purge)\b"
@@ -744,6 +780,9 @@ def _normalize_steps(
                                 changed = True
                             if re.search(r"\bbun\s+(?:install|i)\b", ln) and "--offline" not in ln:
                                 ln = re.sub(r"\bbun\s+(install|i)\b", r"bun \1 --offline", ln, count=1)
+                                changed = True
+                            if re.search(r"\bnpm\s+ci\b", ln) and "--ignore-scripts" not in ln:
+                                ln = re.sub(r"\bnpm\s+(ci)\b", r"npm \1 --ignore-scripts", ln, count=1)
                                 changed = True
                             if re.match(r"^make\s+(?:test-system|test-integration|test-e2e|bin/)", s) and "/opt/cwci-make-bin" not in ln:
                                 ln = "([ -d /opt/cwci-make-bin ] && mkdir -p bin && cp -n /opt/cwci-make-bin/* bin/ 2>/dev/null || true); " + ln
@@ -991,10 +1030,18 @@ def _normalize_steps(
         discovered_actions.add(uses)
         new_step = copy.deepcopy(step)
         if not online_record_mode and base == "actions/checkout" and isinstance(new_step.get("with"), dict):
-            subm = new_step["with"].get("submodules")
+            checkout_with = dict(new_step["with"])
+            subm = checkout_with.get("submodules")
+            stripped = []
             if subm is True or str(subm).strip().lower() in ("true", "recursive"):
-                new_step["with"] = {k: v for k, v in new_step["with"].items() if k != "submodules"}
-                rule_notes.append("R4: stripped online submodules fetch from actions/checkout (pre-populated in /app)")
+                checkout_with.pop("submodules", None)
+                stripped.append("submodules")
+            if str(checkout_with.get("fetch-depth", "")).strip() == "0":
+                checkout_with.pop("fetch-depth", None)
+                stripped.append("fetch-depth=0")
+            if stripped:
+                new_step["with"] = checkout_with
+                rule_notes.append(f"R4: stripped online checkout options ({','.join(stripped)}) from actions/checkout")
         if base in LOCAL_MIRRORED_ACTIONS:
             pinned = LOCAL_MIRRORED_ACTIONS[base]
             if new_step["uses"] != pinned:
@@ -1156,6 +1203,11 @@ def normalize_repo_workflows(
         _put_env("npm_config_offline", "true")
         _put_env("npm_config_prefer_offline", "true")
         _put_env("NPM_CONFIG_CACHE", img_env.get("NPM_CONFIG_CACHE") or img_env.get("npm_config_cache") or "/opt/npm-cache")
+        npm_registry = img_env.get("npm_config_registry") or img_env.get("NPM_CONFIG_REGISTRY")
+        if npm_registry:
+            raw_wf_env.setdefault("npm_config_registry", npm_registry)
+            raw_wf_env.setdefault("NPM_CONFIG_REGISTRY", npm_registry)
+            existing_low.update(("npm_config_registry", "npm_config_registry"))
         _put_env("npm_config_store_dir", img_env.get("npm_config_store_dir") or "/opt/npm-cache/pnpm-store")
         _put_env("pnpm_config_store_dir", img_env.get("npm_config_store_dir") or "/opt/npm-cache/pnpm-store")
         _put_env("PNPM_CONFIG_STORE_DIR", img_env.get("npm_config_store_dir") or "/opt/npm-cache/pnpm-store")
