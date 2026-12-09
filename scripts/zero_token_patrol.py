@@ -189,8 +189,8 @@ def check_local() -> dict:
         info["alerts"].append(f"local_admission_failures({len(info['recent_adm_fails_60m'])})")
 
     # Check key local daemons alive
-    _, ps_out = sh("ps -eo cmd | grep -E 'cwci (scan|intake|semantic|image-build|eval|gc)' | grep -v grep")
-    for required in ("cwci scan", "cwci intake", "cwci semantic", "cwci image-build", "cwci eval", "cwci gc"):
+    _, ps_out = sh("ps -eo cmd | grep -E 'cwci (scan|intake|model-build|image-build|eval|gc)' | grep -v grep")
+    for required in ("cwci scan", "cwci intake", "cwci model-build", "cwci image-build", "cwci eval", "cwci gc"):
         if required not in ps_out:
             info["alerts"].append(f"local_daemon_down:{required}")
 
@@ -244,7 +244,7 @@ def avail_gb(cmd):
 
 out["disk_sda_gb"] = avail_gb("df -BG --output=avail /mnt/sda | tail -n 1")
 out["disk_shm_gb"] = avail_gb("df -BG --output=avail /dev/shm | tail -n 1")
-out["disk_dind_ram_gb"] = avail_gb("docker exec hardci-eval-dind df -BG /dind-ram 2>/dev/null | awk 'NR==2{print $4}'")
+out["disk_dind_ram_gb"] = avail_gb("docker exec hardci-dind-jiangty9 df -k /dind-ram 2>/dev/null | awk 'NR==2{print $4/1048576}'")
 
 # Containers
 _, cps = sh(f"{COLL} docker ps --format '{{{{.Names}}}}\t{{{{.Status}}}}'")
@@ -257,12 +257,10 @@ eval_lines = [l for l in eps.splitlines() if l.strip()]
 out["eval_dind_running"] = eval_lines
 
 # Safe remote cleanup if dind-ram < 25G or /dev/shm < 100G
-if (0 <= out["disk_dind_ram_gb"] < 25) or (0 <= out["disk_shm_gb"] < 100):
+if 0 <= out["disk_dind_ram_gb"] < 25:
     sh(f"{COLL} docker container prune -f --filter until=30m >/dev/null 2>&1")
     sh(f"{COLL} docker image prune -f --filter dangling=true >/dev/null 2>&1")
-    sh("docker exec hardci-eval-dind docker container prune -f --filter until=30m >/dev/null 2>&1")
-    sh("docker exec hardci-eval-dind docker image prune -f --filter dangling=true >/dev/null 2>&1")
-    after_ram = avail_gb("docker exec hardci-eval-dind df -BG /dind-ram 2>/dev/null | awk 'NR==2{print $4}'")
+    after_ram = avail_gb("docker exec hardci-dind-jiangty9 df -k /dind-ram 2>/dev/null | awk 'NR==2{print $4/1048576}'")
     out["actions"].append(f"Remote safe cleanup (dind-ram {out['disk_dind_ram_gb']:.1f}G -> {after_ram:.1f}G)")
     out["disk_dind_ram_gb"] = after_ram
 
@@ -317,8 +315,8 @@ if stale:
     out["actions"].append("Remote reset stale: " + ", ".join(stale))
 
 # Check key remote daemons alive
-_, ps_out = sh("ps -eo cmd | grep -E 'cwci (scan|intake|semantic|image-build|eval|gc|publish-accepted)' | grep -v grep")
-for req in ("cwci scan", "cwci intake", "cwci semantic", "cwci image-build", "cwci eval", "cwci gc", "cwci publish-accepted"):
+_, ps_out = sh("ps -eo cmd | grep -E 'cwci (scan|intake|model-build|image-build|eval|gc|publish-accepted)' | grep -v grep")
+for req in ("cwci scan", "cwci intake", "cwci model-build", "cwci image-build", "cwci eval", "cwci gc", "cwci publish-accepted"):
     if req not in ps_out:
         out["alerts"].append(f"remote_daemon_down:{req}")
 

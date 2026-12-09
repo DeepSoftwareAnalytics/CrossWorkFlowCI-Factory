@@ -208,6 +208,9 @@ def reap_containers(
         owned_mount = any(Path(src).is_relative_to(state_dir) for src in mount_srcs)
         owned_probe = lname.startswith("hardci-probe-") or any("/probe-tmp/hardci-probe-" in src for src in mount_srcs)
         owned = is_gha_record or is_gha_child or owned_probe or owned_mount or owned_trial
+        if os.environ.get("CWCI_GC_STOPPED_ONLY") == "1" and status not in ("exited", "dead"):
+            live_mounts.update(mount_srcs)
+            continue
         if status in ("created", "paused", "restarting", "removing") or (not dedicated and not owned):
             live_mounts.update(mount_srcs)
             continue
@@ -442,6 +445,12 @@ def protected_hardci_env_tags(state_dir: Path) -> set[str]:
     campaign = state_dir / "harbor-intake" / CAMPAIGN_NAME
     tasks_dir = campaign / "tasks"
     keep: set[str] = set()
+    stopped_only = os.environ.get("CWCI_GC_STOPPED_ONLY") == "1"
+    if stopped_only:
+        for spec in (Path(__file__).resolve().parents[1] / "harbor_tasks").glob("*/tests/verify_spec.json"):
+            tag = _read_json(spec, {}).get("runner_image")
+            if tag:
+                keep.add(tag)
     completed_tag_mtime: dict[str, float] = {}
     now = time.time()
     if tasks_dir.is_dir():
@@ -496,6 +505,8 @@ def protected_hardci_env_tags(state_dir: Path) -> set[str]:
             st = _read_json(st_file, {})
             tag = st.get("tag")
             fp = str(st.get("fingerprint") or "")
+            if stopped_only and tag and st.get("state") in ("preparing_image", "building", "image_ready"):
+                keep.add(tag)
             if st.get("state") in ("preparing_image", "building") and (now - float(st.get("started") or st.get("updated") or 0)) < 3600:
                 if tag:
                     keep.add(tag)

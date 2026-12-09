@@ -1574,9 +1574,9 @@ def run_model_build(follow):
                     try: future.result()
                     except Exception: logging.exception("Model conversion failed for %s",path)
                     del running[path]
-            queue = STORE/"queue.json"
-            for row in read(queue).get("build_ready",[]) if queue.exists() else []:
-                if not repo_in_shard(row["repository"]):
+            from cwci.packager import _load_build_ready_rows
+            for row in _load_build_ready_rows(STORE):
+                if not row.get("kickoff_priority") and not repo_in_shard(row["repository"]):
                     continue
                 build = directory(row,"builds")
                 accepted = STORE / CAMPAIGN_NAME / "accepted" / row["repository"].replace("/", "__") / (row["right"] + ".json")

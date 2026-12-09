@@ -500,12 +500,12 @@ class ResourceGcTests(unittest.TestCase):
                 {"Id": name, "Name": "/" + name, "Created": "2020-01-01T00:00:00Z",
                  "State": {"Status": status, "FinishedAt": "2020-01-02T00:00:00Z"}}
                 for name, status in [("external", "exited"), ("cwci-rec-writing", "paused"),
-                                     ("cwci-rec-complete", "exited")]
+                                     ("cwci-rec-complete", "exited"), ("cwci-rec-live", "running")]
             ]
             def run(cmd, **kwargs):
                 result = json.dumps(docs) if cmd[1] == "inspect" else "containers"
                 return mock.Mock(returncode=0, stdout=result)
-            with mock.patch.object(gc.subprocess, "run", side_effect=run) as runner, mock.patch.object(
+            with mock.patch.dict("os.environ", {"CWCI_GC_STOPPED_ONLY": "1"}), mock.patch.object(gc.subprocess, "run", side_effect=run) as runner, mock.patch.object(
                 gc, "_dedicated_dind", return_value=False
             ):
                 removed, _ = gc.reap_containers(Path(tmp))

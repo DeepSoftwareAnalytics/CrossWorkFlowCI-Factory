@@ -1628,7 +1628,7 @@ def _has_sibling_image_ready(repo: str) -> bool:
     return False
 
 
-def _load_build_ready_rows(store: Path) -> list[dict]:
+def _all_build_ready_rows(store: Path) -> list[dict]:
     """Load build_ready rows from queue.json plus optional curated salvage_build_ready.json."""
     q = store / "queue.json"
     base_rows = list(read(q).get("build_ready", [])) if q.exists() else []
@@ -1654,6 +1654,25 @@ def _load_build_ready_rows(store: Path) -> list[dict]:
         tagged.setdefault("salvage_override", True)
         merged.append(tagged)
     return merged
+
+
+def _load_build_ready_rows(store: Path) -> list[dict]:
+    rows = _all_build_ready_rows(store)
+    server = os.environ.get("CWCI_KICKOFF_SERVER")
+    if not server:
+        return rows
+    config = read(Path(__file__).resolve().parents[1] / "configs/jty1_near_miss_kickoff.json")
+    excluded = {s.split()[0].casefold() for s in config["hard_offline_dead_ends_do_not_retry"]}
+    priorities = {(x["repository"].casefold(), x["pair_prefix"]): x["priority"]
+                  for x in config["candidates"] if x["server"] == server}
+    result = []
+    for row in rows:
+        repo = row["repository"].casefold()
+        if repo in excluded:
+            continue
+        priority = priorities.get((repo, row["wrong"][:8]))
+        result.append(dict(row, kickoff_priority=priority) if priority else row)
+    return sorted(result, key=lambda row: row.get("kickoff_priority", 1000))
 
 
 def run_image_queue(follow, *, workers_override=None, boost=False):
@@ -1727,7 +1746,7 @@ def run_image_queue(follow, *, workers_override=None, boost=False):
             pending_rows = []
             for row in _load_build_ready_rows(STORE):
                 is_salvage = bool(row.get("salvage_override"))
-                if not is_salvage and not core.repo_in_shard(row["repository"]):
+                if not is_salvage and not row.get("kickoff_priority") and not core.repo_in_shard(row["repository"]):
                     continue
                 _hf_v2_b = os.environ.get("CWCI_HARD_FUNNEL_V2", "").strip().lower() in ("1", "true", "yes")
                 _default_min_l = "35" if _hf_v2_b else "80"
@@ -1870,6 +1889,7 @@ def run_image_queue(follow, *, workers_override=None, boost=False):
                     return (
                         active_repos.get(repo_name, 0) >= repo_cap,
                         active_repos.get(repo_name, 0) > 0,
+                        r.get("kickoff_priority", 1000),
                         not r.get("golden_domain") if dispatch_count % 5 < 4 else False,
                         item[4],
                         is_heavy and has_fast_pending and active_heavy >= max(1, max_heavy_compile - 1),
@@ -1999,7 +2019,8 @@ def cleanup_trial_containers(jobs):
         if any(lname == t or lname.startswith(t + "-") or lname.startswith(t + "_") for t in trial_names):
             stale.append(cid)
     if stale:
-        subprocess.run(["docker", "rm", "-f", *stale], capture_output=True)
+        flags = [] if os.environ.get("CWCI_GC_STOPPED_ONLY") == "1" else ["-f"]
+        subprocess.run(["docker", "rm", *flags, *stale], capture_output=True)
 
 
 def _container_age_seconds(cid):
@@ -2027,6 +2048,8 @@ def _container_age_seconds(cid):
 
 def cleanup_orphaned_containers(active_keys, grace_sec=180):
     """Reap Harbor compose containers whose trials are no longer actively tracked."""
+    if os.environ.get("CWCI_GC_STOPPED_ONLY") == "1":
+        return []
     active_trials = set()
     for jobs_dir, role in active_keys:
         role_dir = Path(jobs_dir) / role
@@ -2213,6 +2236,7 @@ def run_eval_queue(cli, follow, workers=6):
                 )
                 last_cap = effective_workers
             ready_tasks = {}
+            task_priorities = {}
             for row in rows:
                 build = directory(row, "builds")
                 receipt = build / "workflow-build/status.json"
@@ -2235,6 +2259,7 @@ def run_eval_queue(cli, follow, workers=6):
                         published = publish_task(row, build, image, campaign)
                         if published:
                             ready_tasks[published] = image["image"]
+                            task_priorities[published.name] = row.get("kickoff_priority", 1000)
                     except (KeyError, OSError, ValueError, subprocess.SubprocessError) as exc:
                         skipped_publish.add(pub_key)
                         logging.warning("Skipping Harbor package for %s: %s", image["pair"], exc)
@@ -2424,6 +2449,7 @@ def run_eval_queue(cli, follow, workers=6):
                     repo_load[repo] = repo_load.get(repo, 0) + 1
             while len(active) + len(inherited) < effective_workers and candidates:
                 candidates.sort(key=lambda item: (
+                    task_priorities.get(item[2], 1000),
                     item[5] == "nop",
                     item[0].casefold() in accepted_repos,
                     item[5] == "nop" and repo_load.get(item[0], 0) > 0,
