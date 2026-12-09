@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import tarfile
 import tempfile
@@ -21,7 +22,62 @@ class TestGradleWarm(unittest.TestCase):
     def test_repair_checkout_checks_offline_plugin_resolution(self):
         script = gha_packager._build_warm_script({"tools": ["java"]})
         self.assertIn("bash ./gradlew --offline --no-daemon help || exit 1", script)
+        self.assertIn("dependency:resolve-plugins", script)
+        self.assertIn("buildEnvironment", script)
         self.assertEqual(subprocess.run(["bash", "-n"], input=script, text=True).returncode, 0)
+
+
+class TestOfflineToolSetup(unittest.TestCase):
+    def test_guarded_installers_preserve_requested_version_and_chained_checks(self):
+        from cwci.gha_engine.normalizer import _normalize_steps
+
+        def run_step(cmd, online=False):
+            step = _normalize_steps([{"run": cmd}], "", "", True, set(), [], online_record_mode=online)[0]
+            return step["run"]
+
+        rust = "rustup toolchain install stable && touch rust-test"
+        go = "curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/HEAD/install.sh | sh -s -- -b ./bin v2.1.0 && touch go-test"
+        self.assertEqual(run_step(rust, online=True), rust)
+        self.assertEqual(run_step(go, online=True), go)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env = dict(os.environ, PATH=f"{td}:/usr/bin:/bin")
+            def execute(command):
+                return subprocess.run(["bash", "-eo", "pipefail", "-c", run_step(command)],
+                                      cwd=root, env=env, capture_output=True).returncode
+
+            (root / "rustup").write_text('#!/bin/sh\n[ "$*" = "run stable rustc --version" ]\n')
+            (root / "rustup").chmod(0o755)
+            self.assertEqual(execute(rust), 0)
+            self.assertTrue((root / "rust-test").exists())
+            self.assertNotEqual(execute(rust.replace("stable", "nightly").replace("rust-test", "missing")), 0)
+            self.assertFalse((root / "missing").exists())
+            (root / "golangci-lint").write_text("#!/bin/sh\necho 'golangci-lint has version 2.1.0'\n")
+            (root / "golangci-lint").chmod(0o755)
+            self.assertEqual(execute(go), 0)
+            self.assertTrue((root / "bin/golangci-lint").is_file())
+            self.assertTrue((root / "go-test").exists())
+            self.assertNotEqual(execute(go.replace("v2.1.0", "v2.2.0").replace("go-test", "missing")), 0)
+            self.assertFalse((root / "missing").exists())
+
+    def test_warm_and_final_images_use_pins_and_same_npm_cache(self):
+        eco = {"primary": "python", "tools": {"python": "3.12", "node": "22"}, "order": ["python", "node"]}
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            with (root / "build.log").open("w") as log:
+                gha_packager.generate_gha_dockerfile(root, eco, lambda ref, log: ref, log)
+            dockerfile = (root / "Dockerfile").read_text()
+            final = dockerfile.split("FROM toolchains\n")[-1]
+            self.assertIn("rm -rf /root/.npm && ln -sfn /opt/npm-cache /root/.npm", final)
+            self.assertIn("ln -sf /usr/bin/python3 /usr/local/bin/python", dockerfile)
+            warm = (root / "warm-gha.sh").read_text()
+            self.assertIn("find . -maxdepth 4 -name package.json", warm)
+            select = warm.split("_CWCI_MPVS=", 1)[1].split("; for _mpv", 1)[0]
+            (root / ".python-version").write_text("3.12.7\r\n3.13 # runner\n")
+            (root / "pyproject.toml").write_text('requires-python = ">=3.11.9"')
+            versions = subprocess.check_output(["bash", "-c", 'versions=' + select + '; echo "$versions"'],
+                                               cwd=root, text=True).splitlines()
+            self.assertEqual(versions, ["3.11.9", "3.12.7", "3.13"])
 
 
 class TestLocalActionServer(unittest.TestCase):
@@ -3237,7 +3293,8 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             "has_bun": True,
         }
         sh = gha_packager._build_warm_script(eco)
-        self.assertIn(".python-version pyproject.toml", sh)
+        self.assertIn("[ -f .python-version ]", sh)
+        self.assertIn(".github/workflows/*.yaml pyproject.toml", sh)
         self.assertNotIn("sort -u | head -n 4", sh)
         self.assertIn("UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python", sh)
         self.assertIn("timeout 240 npm ci --ignore-scripts --cache /opt/npm-cache --registry=https://registry.npmjs.org", sh)

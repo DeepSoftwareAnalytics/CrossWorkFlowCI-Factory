@@ -483,6 +483,49 @@ def _normalize_ci_if_expr(raw_if: Any, *, is_job_level: bool = False) -> tuple[A
     return (f"${{{{ {expr} }}}}" if had_wrap else expr), True
 
 
+def _offline_installer(line: str) -> str | None:
+    """Replace a recognized installer with checks against the frozen toolchain."""
+    # An unsupported argument must keep its ordinary behavior. In particular,
+    # don't let the generic installer rule discard a chained lint/test command.
+    if re.match(r"rustup\s+(?:update\b|toolchain\s+install\b)", line):
+        tool = r'(?:[A-Za-z0-9_.-]+|"?(?:\$[A-Za-z_]\w*|\$\{\{\s*matrix\.\w+\s*\}\})"?)'
+        m = re.fullmatch(
+            rf"rustup\s+(?:update|toolchain\s+install)(?:\s+({tool}))?"
+            r"(?:\s+--component\s+([a-z0-9-]+))?(\s*(?:(?:&&|\|\||;)\s*.*)?)", line,
+        )
+        if not m:
+            return line
+        channel, component, tail = m.groups()
+        command = "rustc --version"
+        if channel:
+            channel = '"' + channel.strip('"') + '"'
+            command = f"rustup run {channel} rustc --version"
+        if component and channel:
+            command += f" && rustup component list --installed --toolchain {channel} | grep -Eq '^{component}(-|$)'"
+        elif component:
+            return line
+        return f"( {command} ){tail}"
+    if line.startswith("curl ") and "golangci-lint" in line:
+        # Only the official install script and known install locations. A pin
+        # must match the baked version before materializing the requested binary.
+        m = re.fullmatch(
+            r"curl\s+(?:-[A-Za-z]+\s+)*https://(?:raw\.githubusercontent\.com/golangci/golangci-lint/[\w./-]+/install\.sh|golangci-lint\.run/install\.sh)"
+            r"\s*\|\s*(?:ba)?sh(?:\s+-s(?:\s+--)?)?"
+            r'(?:\s+-b\s+("?(?:\$\(go env GOPATH\)/bin|\$GOPATH/bin|/go/bin|/usr/local/bin|\./bin|bin)"?))?'
+            r"(?:\s+v(\d+\.\d+\.\d+))?(\s*(?:(?:&&|\|\||;)\s*.*)?)", line,
+        )
+        if not m:
+            return line
+        dest, version, tail = m.groups()
+        dest = (dest or "./bin").strip('"')
+        cmd = 'src=$(command -v golangci-lint) && "$src" --version'
+        if version:
+            cmd += f" | grep -Eq '(^|[[:space:]])v?{re.escape(version)}([[:space:]]|$)'"
+        cmd += f' && dest="{dest}/golangci-lint" && {{ [ "$src" -ef "$dest" ] || install -D "$src" "$dest"; }}'
+        return f"( {cmd} ){tail}"
+    return None
+
+
 def _normalize_steps(
     steps: list[Any],
     action_mirror_mode: str,
@@ -552,6 +595,12 @@ def _normalize_steps(
                         skip_continuation = s.endswith("\\")
                         changed = True
                         continue
+                    if not online_record_mode:
+                        installer = _offline_installer(s)
+                        if installer is not None:
+                            lines.append(ln.replace(s, installer, 1))
+                            changed |= installer != s
+                            continue
                     if not online_record_mode and re.match(
                         r"^(rustup\s+(show active-toolchain \|\||toolchain install|component add|target add|override|update)"
                         r"|cargo \+beta\b"
@@ -1024,7 +1073,7 @@ def normalize_repo_workflows(
         _put_env("GOSUMDB", "off")
         _put_env("npm_config_offline", "true")
         _put_env("npm_config_prefer_offline", "true")
-        _put_env("NPM_CONFIG_CACHE", img_env.get("NPM_CONFIG_CACHE") or "/root/.npm")
+        _put_env("NPM_CONFIG_CACHE", img_env.get("NPM_CONFIG_CACHE") or img_env.get("npm_config_cache") or "/opt/npm-cache")
         _put_env("npm_config_store_dir", img_env.get("npm_config_store_dir") or "/opt/npm-cache/pnpm-store")
         _put_env("pnpm_config_store_dir", img_env.get("npm_config_store_dir") or "/opt/npm-cache/pnpm-store")
         _put_env("PNPM_CONFIG_STORE_DIR", img_env.get("npm_config_store_dir") or "/opt/npm-cache/pnpm-store")

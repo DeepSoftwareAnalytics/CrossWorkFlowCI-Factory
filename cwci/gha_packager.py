@@ -702,8 +702,12 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
             f"|| python3 -m venv /opt/venv; fi"
         )
         lines.append(
-            "if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ] && command -v uv >/dev/null 2>&1; then "
-            "_CWCI_MPVS=$(grep -hoE '3\\.(10|11|12|13|14)' .github/workflows/*.yml .github/workflows/*.yaml .python-version pyproject.toml 2>/dev/null | sort -u); "
+            "if command -v uv >/dev/null 2>&1; then "
+            "_CWCI_MPVS=$({ "
+            "if [ -f .python-version ]; then sed -E 's/#.*//; s/^[[:space:]]+//; s/[[:space:]]+$//' .python-version | "
+            "grep -xE '3\\.(10|11|12|13|14)(\\.[0-9]+)?'; fi; "
+            "grep -hoE '3\\.(10|11|12|13|14)(\\.[0-9]+)?' .github/workflows/*.yml .github/workflows/*.yaml pyproject.toml 2>/dev/null; "
+            "} | sort -u); "
             "for _mpv in $_CWCI_MPVS; do "
             "(UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python UV_PYTHON_DOWNLOADS=automatic timeout 180 uv python install \"$_mpv\" || true); done; "
             "ls -d /opt/eco-cache/uv-python/*/lib /root/.local/share/uv/python/*/lib 2>/dev/null > /etc/ld.so.conf.d/cwci-python.conf || true; "
@@ -788,13 +792,13 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
             "if [ \"${CWCI_NPM_ALREADY_WARMED:-0}\" != \"1\" ] || [ \"${CWCI_WARM_DELTA:-0}\" = \"1\" ]; then "
             "export npm_config_registry=https://registry.npmjs.org NPM_CONFIG_REGISTRY=https://registry.npmjs.org; "
             "_npm_warmed_dirs=''; "
-            "for _nl in $(find . -maxdepth 3 -name package-lock.json -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' 2>/dev/null | sort | head -n 6); do "
+            "for _nl in $(find . -maxdepth 4 -name package-lock.json -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' 2>/dev/null | sort | head -n 6); do "
             "_ndir=$(dirname \"$_nl\"); "
             "_npm_warmed_dirs=\"$_npm_warmed_dirs $_ndir \"; "
             "(cd \"$_ndir\" && { timeout 240 npm ci --ignore-scripts --cache /opt/npm-cache --registry=https://registry.npmjs.org; _nrc=$?; "
             "if [ \"$_nrc\" -ne 0 ] && [ \"$_nrc\" -ne 124 ]; then timeout 240 npm install --ignore-scripts --cache /opt/npm-cache --registry=https://registry.npmjs.org || true; fi; }); "
             "done; "
-            "for _pj in $(find . -maxdepth 3 -name package.json -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' -not -path '*/docs/*' -not -path '*/examples/*' 2>/dev/null | sort | head -n 6); do "
+            "for _pj in $(find . -maxdepth 4 -name package.json -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' -not -path '*/docs/*' -not -path '*/examples/*' 2>/dev/null | sort | head -n 6); do "
             "_pjd=$(dirname \"$_pj\"); "
             "case \"$_npm_warmed_dirs\" in *\" $_pjd \"*) continue ;; esac; "
             "[ -f \"$_pjd/pnpm-lock.yaml\" ] || [ -f \"$_pjd/yarn.lock\" ] || [ -f \"$_pjd/bun.lock\" ] || [ -f \"$_pjd/bun.lockb\" ] && continue; "
@@ -842,11 +846,18 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
                      "(timeout 150 composer install --no-interaction --no-progress || true); fi")
     if "java" in tools:
         lines.append("export GRADLE_USER_HOME=/root/.gradle")
-        lines.append("if ( [ \"${CWCI_IN_RECORD_ONCE:-0}\" != \"1\" ] || [ \"${CWCI_WARM_DELTA:-0}\" = \"1\" ] ) && [ -f pom.xml ] && command -v mvn >/dev/null 2>&1; then (timeout 150 mvn -B -q dependency:go-offline || true); fi")
+        lines.append("""if [ -f pom.xml ]; then
+  _mvn=(mvn)
+  if [ -f mvnw ]; then _mvn=(bash ./mvnw); fi
+  timeout 150 "${_mvn[@]}" -B -DskipTests dependency:go-offline || true
+  timeout 120 "${_mvn[@]}" -B -DskipTests dependency:resolve-plugins || true
+  timeout 150 "${_mvn[@]}" -B -DskipTests test-compile || true
+fi""")
         # Resolve plugins in each checkout. Retry transient TLS failures, then prove the
         # build classpath can be configured offline before sealing the repair image.
         lines.append("""if [ -f ./gradlew ]; then
   if [ "${CWCI_IN_RECORD_ONCE:-0}" != "1" ] || ! timeout 90 bash ./gradlew --offline --no-daemon help >/dev/null 2>&1; then
+    timeout 120 bash ./gradlew --no-daemon buildEnvironment || true
     timeout 180 bash ./gradlew --no-daemon dependencies ||
       timeout 180 bash ./gradlew --no-daemon dependencies || true
     timeout 90 bash ./gradlew --offline --no-daemon help || exit 1
@@ -1066,6 +1077,7 @@ def generate_gha_dockerfile(
         "RUN ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && "
         "ln -sf /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx && "
         "ln -sf /usr/local/lib/node_modules/corepack/dist/corepack.js /usr/local/bin/corepack 2>/dev/null || true",
+        "RUN ([ -e /usr/local/bin/python ] || ln -sf /usr/bin/python3 /usr/local/bin/python)",
         "RUN ln -sfn /go /root/go && ([ -x /usr/local/bin/golangci-lint ] && ln -sf /usr/local/bin/golangci-lint /go/bin/golangci-lint || true)",
         "RUN git config --system --add safe.directory '*' && rm -f /usr/lib/python*/EXTERNALLY-MANAGED /usr/local/lib/python*/EXTERNALLY-MANAGED",
     ])
@@ -1138,7 +1150,7 @@ def generate_gha_dockerfile(
         "RUN set -u; "
         "(cd /tmp/warm-right && timeout 720 bash /tmp/warm-gha.sh) || true; "
         "_lc=0; "
-        "for _lf in $(cd /tmp/warm-wrong && find . -maxdepth 4 \\( -name Cargo.lock -o -name go.sum -o -name go.mod -o -name package-lock.json -o -name pnpm-lock.yaml -o -name yarn.lock -o -name uv.lock -o -name pyproject.toml -o -name 'requirements*.txt' -o -name composer.lock -o -name pom.xml \\) -not -path '*/node_modules/*' 2>/dev/null); do "
+        "for _lf in $(cd /tmp/warm-wrong && find . -maxdepth 4 \\( -name Cargo.lock -o -name go.sum -o -name go.mod -o -name package-lock.json -o -name pnpm-lock.yaml -o -name yarn.lock -o -name uv.lock -o -name pyproject.toml -o -name .python-version -o -name 'requirements*.txt' -o -name composer.lock -o -name pom.xml \\) -not -path '*/node_modules/*' 2>/dev/null); do "
         "if ! cmp -s \"/tmp/warm-wrong/$_lf\" \"/tmp/warm-right/$_lf\" 2>/dev/null; then _lc=1; break; fi; done; "
         "if [ \"$_lc\" = \"1\" ]; then (cd /tmp/warm-wrong && CWCI_WARM_DELTA=1 timeout 240 bash /tmp/warm-gha.sh) || true; fi",
     ]
@@ -1156,6 +1168,7 @@ def generate_gha_dockerfile(
         final_stage.append("COPY --from=warm /opt/go-build-cache/ /opt/go-build-cache/")
     if "node" in tools or eco.get("has_pnpm") or eco.get("has_yarn") or eco.get("has_bun"):
         final_stage.append("COPY --from=warm /opt/npm-cache/ /opt/npm-cache/")
+        final_stage.append("RUN rm -rf /root/.npm && ln -sfn /opt/npm-cache /root/.npm")
         final_stage.append(
             "RUN ([ ! -x /opt/eco-cache/pnpm/pnpm ] || ln -sfn /opt/eco-cache/pnpm/pnpm /usr/local/bin/pnpm) && "
             "([ ! -x /opt/eco-cache/bun/bun ] || ln -sfn /opt/eco-cache/bun/bun /usr/local/bin/bun)"
@@ -2739,7 +2752,7 @@ if find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*
 fi
 if find /_rec/repo -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
   for ndir in $(find /_rec/repo -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null | sort -u | head -n 6); do
-    (cd "$ndir" && timeout 120 npm ci --ignore-scripts --cache /opt/npm-cache --prefer-online || true)
+    (cd "$ndir" && timeout 120 npm ci --ignore-scripts --cache /opt/npm-cache --registry=https://registry.npmjs.org --prefer-online || true)
   done
   export CWCI_NPM_ALREADY_WARMED=1
 fi
@@ -2960,7 +2973,7 @@ if [ -n "${{_self_ips:-}}" ]; then
 fi
 mkdir -p /_rec/wrong_warm && tar -xf /_cwci_stage/fault.tar -C /_rec/wrong_warm
 _lock_changed=0
-for _lf in $(cd /_rec/wrong_warm && find . -maxdepth 4 \\( -name Cargo.lock -o -name go.sum -o -name go.mod -o -name package-lock.json -o -name pnpm-lock.yaml -o -name yarn.lock -o -name uv.lock -o -name pyproject.toml -o -name 'requirements*.txt' -o -name composer.lock -o -name pom.xml \\) -not -path '*/node_modules/*' 2>/dev/null); do
+for _lf in $(cd /_rec/wrong_warm && find . -maxdepth 4 \\( -name Cargo.lock -o -name go.sum -o -name go.mod -o -name package-lock.json -o -name pnpm-lock.yaml -o -name yarn.lock -o -name uv.lock -o -name pyproject.toml -o -name .python-version -o -name 'requirements*.txt' -o -name composer.lock -o -name pom.xml \\) -not -path '*/node_modules/*' 2>/dev/null); do
   if ! cmp -s "/_rec/wrong_warm/$_lf" "/_rec/repo/$_lf" 2>/dev/null; then
     _lock_changed=1
     break
@@ -2978,7 +2991,7 @@ if [ "$_lock_changed" = "1" ]; then
   fi
   if find /_rec/wrong_warm -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
     for ndir in $(find /_rec/wrong_warm -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null | sort -u | head -n 4); do
-      (cd "$ndir" && NPM_CONFIG_FETCH_RETRIES=2 NPM_CONFIG_FETCH_TIMEOUT=20000 timeout 90 npm ci --ignore-scripts --cache /opt/npm-cache --prefer-online || true)
+      (cd "$ndir" && NPM_CONFIG_FETCH_RETRIES=2 NPM_CONFIG_FETCH_TIMEOUT=20000 timeout 90 npm ci --ignore-scripts --cache /opt/npm-cache --registry=https://registry.npmjs.org --prefer-online || true)
     done
   fi
 CWCI_WARM_DELTA_SCRIPT
