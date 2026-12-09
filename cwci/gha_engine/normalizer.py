@@ -1182,13 +1182,18 @@ def normalize_repo_workflows(
 
         # R4: Offline language & package-manager cache env (case-insensitively deduplicated)
         img_env = image_env or {}
-        raw_wf_env = {
-            k: v
-            for k, v in dict(new_doc.get("env") or {}).items()
-            if str(k).upper() != "SCCACHE_GHA_ENABLED"
-            and not (str(k).upper() == "RUSTC_WRAPPER" and "sccache" in str(v).lower())
-        }
-        existing_low = {str(k).lower() for k in raw_wf_env}
+        raw_wf_env = {}
+        existing_low = set()
+        for key, value in dict(new_doc.get("env") or {}).items():
+            if str(key).upper() == "SCCACHE_GHA_ENABLED":
+                continue
+            if str(key).upper() == "RUSTC_WRAPPER" and "sccache" in str(value).lower():
+                continue
+            key_low = str(key).lower()
+            if key_low in existing_low:
+                continue
+            raw_wf_env[key] = value
+            existing_low.add(key_low)
 
         def _put_env(key: str, val: str) -> None:
             if key.lower() not in existing_low:
@@ -1205,9 +1210,7 @@ def normalize_repo_workflows(
         _put_env("NPM_CONFIG_CACHE", img_env.get("NPM_CONFIG_CACHE") or img_env.get("npm_config_cache") or "/opt/npm-cache")
         npm_registry = img_env.get("npm_config_registry") or img_env.get("NPM_CONFIG_REGISTRY")
         if npm_registry:
-            raw_wf_env.setdefault("npm_config_registry", npm_registry)
-            raw_wf_env.setdefault("NPM_CONFIG_REGISTRY", npm_registry)
-            existing_low.update(("npm_config_registry", "npm_config_registry"))
+            _put_env("NPM_CONFIG_REGISTRY", npm_registry)
         _put_env("npm_config_store_dir", img_env.get("npm_config_store_dir") or "/opt/npm-cache/pnpm-store")
         _put_env("pnpm_config_store_dir", img_env.get("npm_config_store_dir") or "/opt/npm-cache/pnpm-store")
         _put_env("PNPM_CONFIG_STORE_DIR", img_env.get("npm_config_store_dir") or "/opt/npm-cache/pnpm-store")
@@ -1303,15 +1306,21 @@ def normalize_repo_workflows(
 
             new_job = copy.deepcopy(job)
             if isinstance(new_job.get("env"), dict):
-                cleaned_jenv = {
-                    k: v
-                    for k, v in new_job["env"].items()
-                    if str(k).upper() != "SCCACHE_GHA_ENABLED"
-                    and not (str(k).upper() == "RUSTC_WRAPPER" and "sccache" in str(v).lower())
-                }
+                cleaned_jenv = {}
+                cleaned_jenv_low = set()
+                for key, value in new_job["env"].items():
+                    if str(key).upper() == "SCCACHE_GHA_ENABLED":
+                        continue
+                    if str(key).upper() == "RUSTC_WRAPPER" and "sccache" in str(value).lower():
+                        continue
+                    key_low = str(key).lower()
+                    if key_low in cleaned_jenv_low:
+                        continue
+                    cleaned_jenv[key] = value
+                    cleaned_jenv_low.add(key_low)
                 if len(cleaned_jenv) != len(new_job["env"]):
                     new_job["env"] = cleaned_jenv
-                    jrep["notes"].append("R4: stripped sccache wrapper env from job")
+                    jrep["notes"].append("R4: deduplicated or stripped job env")
             job_if = new_job.get("if")
             if isinstance(job_if, str):
                 if (

@@ -820,6 +820,9 @@ on: [push]
 jobs:
   t:
     runs-on: ubuntu-latest
+    env:
+      OFFLINE_TEST_ENV: one
+      offline_test_env: two
     steps:
       - uses: actions/checkout@v4
         with:
@@ -862,8 +865,18 @@ jobs:
             self.assertIn("[cwci offline R4] local git repository used: git submodule update", offline_run)
             self.assertIn("sudo apt-get install -y ./local-package.deb", offline_run)
             self.assertIn("npm ci --ignore-scripts", offline_run)
+            workflow_env_keys = list(offline_doc["env"])
+            self.assertEqual(
+                len(workflow_env_keys),
+                len({key.lower() for key in workflow_env_keys}),
+            )
             self.assertEqual(offline_doc["env"]["NPM_CONFIG_REGISTRY"], "https://registry.example.test")
-            self.assertEqual(offline_doc["env"]["npm_config_registry"], "https://registry.example.test")
+            self.assertNotIn("npm_config_registry", offline_doc["env"])
+            job_env_keys = list(offline_doc["jobs"]["t"]["env"])
+            self.assertEqual(
+                len(job_env_keys),
+                len({key.lower() for key in job_env_keys}),
+            )
             checkout_with = offline_doc["jobs"]["t"]["steps"][0].get("with") or {}
             self.assertNotIn("fetch-depth", checkout_with)
             self.assertNotIn("submodules", checkout_with)
