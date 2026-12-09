@@ -483,6 +483,17 @@ def _normalize_ci_if_expr(raw_if: Any, *, is_job_level: bool = False) -> tuple[A
     return (f"${{{{ {expr} }}}}" if had_wrap else expr), True
 
 
+def _make_golangci_pin(makefile: str) -> str:
+    """Recognize a Make installer that checks its local binary before downloading."""
+    if not all(token in makefile for token in (
+        "$(ROOT_PATH)/.tools/bin", "$(GO_TOOLS_BIN_PATH)/golangci-lint version",
+        "golangci-lint.run/install.sh", "$(GOLANGCI_LINT_VERSION)",
+    )):
+        return ""
+    pin = re.search(r"^GOLANGCI_LINT_VERSION\s*:?=\s*v?(\d+\.\d+\.\d+)\s*$", makefile, re.M)
+    return pin.group(1) if pin else ""
+
+
 def _offline_installer(line: str) -> str | None:
     """Replace a recognized installer with checks against the frozen toolchain."""
     # An unsupported argument must keep its ordinary behavior. In particular,
@@ -998,6 +1009,10 @@ def normalize_repo_workflows(
         if "download-artifact" in _wfp.read_text(encoding="utf-8", errors="replace"):
             any_download_artifact = True
             break
+    makefile = repo_dir / "Makefile"
+    make_pin = ""
+    if use_prebaked_toolchains and not online_record_mode and makefile.is_file() and not makefile.is_symlink():
+        make_pin = _make_golangci_pin(makefile.read_text(encoding="utf-8", errors="replace"))
     for wf_path in wf_files:
         wf_name = wf_path.name
         raw = wf_path.read_text(encoding="utf-8", errors="replace")
@@ -1314,6 +1329,23 @@ def normalize_repo_workflows(
                     online_record_mode=online_record_mode,
                     has_artifact_consumer=any_download_artifact,
                 )
+                if make_pin:
+                    # Populate only the ignored tool path in the checked-out workspace.
+                    # Make still verifies the exact version and runs the original target.
+                    for index, normalized in enumerate(norm_steps):
+                        if not isinstance(normalized, dict) or not str(normalized.get("uses", "")).startswith("actions/checkout@"):
+                            continue
+                        if (normalized.get("with") or {}).get("path"):
+                            continue
+                        norm_steps.insert(index + 1, {
+                            "name": "Locate preinstalled golangci-lint for Make",
+                            "run": "dest=.tools/bin/golangci-lint\n"
+                                   "if git check-ignore -q -- \"$dest\" && [ ! -e \"$dest\" ] && [ ! -L \"$dest\" ] "
+                                   "&& [ \"$(realpath -m \"$dest\")\" = \"$(pwd -P)/$dest\" ] "
+                                   f"&& golangci-lint version 2>/dev/null | grep -Fq 'version {make_pin} '; then\n"
+                                   "  install -D \"$(command -v golangci-lint)\" \"$dest\"\nfi",
+                        })
+                        break
                 if service_port_forwards:
                     fw_json = json.dumps(service_port_forwards)
                     shim_script = (

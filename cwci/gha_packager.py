@@ -32,6 +32,7 @@ from cwci.gha_engine.normalizer import (
     NON_X64_RE,
     PREBAKED_SETUP_ACTIONS,
     _job_uses_external_secrets,
+    _make_golangci_pin,
     _triggers_on_code_change,
     check_workflow_offline_infeasible,
     normalize_repo_workflows,
@@ -573,6 +574,8 @@ def detect_repo_ecosystems(
         "has_bun": "bun.lock" in active_basenames or "bun.lockb" in active_basenames or "setup-bun" in wf_blob or bool(re.search(r"\bbun\s+(?:install|test|run)\b", wf_blob)),
         "has_uv": "uv.lock" in active_basenames or "setup-uv" in wf_blob or "uv " in wf_blob,
         "has_golangci": "golangci-lint" in wf_blob,
+        "make_golangci_pin": _make_golangci_pin(_git_show_text(repo_git, sha, "Makefile", 131072))
+        if has_go and "Makefile" in fset else "",
         "has_nextest": "cargo-nextest" in wf_blob or "cargo nextest" in wf_blob,
         "has_cargo_deny": "cargo deny" in wf_blob or "cargo-deny" in wf_blob,
         "has_taplo": bool(re.search(r"\btaplo\b", wf_blob)),
@@ -984,7 +987,8 @@ def generate_gha_dockerfile(
             pass
 
     if eco.get("has_golangci") or "go" in tools:
-        gl_ref = "golangci/golangci-lint:v2.15.0"
+        gl_version = eco.get("make_golangci_pin") or "2.15.0"
+        gl_ref = f"golangci/golangci-lint:v{gl_version}"
         try:
             pins[gl_ref] = base_fn(gl_ref, log)
             stages.append(f"FROM {pins[gl_ref]} AS helper_gl")

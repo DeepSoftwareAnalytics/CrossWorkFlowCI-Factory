@@ -60,6 +60,28 @@ class TestOfflineToolSetup(unittest.TestCase):
             self.assertNotEqual(execute(go.replace("v2.1.0", "v2.2.0").replace("go-test", "missing")), 0)
             self.assertFalse((root / "missing").exists())
 
+    def test_offline_make_installer_uses_repository_pin(self):
+        import yaml
+        from cwci.gha_engine.normalizer import _make_golangci_pin
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            workflow = root / ".github/workflows/ci.yml"
+            workflow.parent.mkdir(parents=True)
+            workflow.write_text("on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n"
+                                "      - uses: actions/checkout@v4\n      - run: make test\n")
+            make = ("GO_TOOLS_BIN_PATH := $(ROOT_PATH)/.tools/bin\nGOLANGCI_LINT_VERSION := 2.13.2\n"
+                    "install-tools:\n\t$(GO_TOOLS_BIN_PATH)/golangci-lint version || "
+                    "curl https://golangci-lint.run/install.sh | sh -s -- v$(GOLANGCI_LINT_VERSION)\n")
+            (root / "Makefile").write_text(make)
+            self.assertEqual(_make_golangci_pin(make), "2.13.2")
+            normalize_repo_workflows(root, root / "out", runner_label="ci-runner", action_mirror_mode="passthrough")
+            steps = yaml.safe_load((root / "out/ci.yml").read_text())["jobs"]["build"]["steps"]
+            restore = next(st["run"] for st in steps if st.get("name") == "Locate preinstalled golangci-lint for Make")
+            self.assertIn("version 2.13.2 ", restore)
+            self.assertEqual(steps[-1]["run"].strip(), "make test")
+            self.assertEqual(subprocess.run(["bash", "-n"], input=restore, text=True).returncode, 0)
+
     def test_warm_and_final_images_use_pins_and_same_npm_cache(self):
         eco = {"primary": "python", "tools": {"python": "3.12", "node": "22"}, "order": ["python", "node"]}
         with tempfile.TemporaryDirectory() as td:
