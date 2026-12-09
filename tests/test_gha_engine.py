@@ -4125,6 +4125,11 @@ jobs:
         ).read_text(encoding="utf-8")
         self.assertIn("policy_priority_repos =", aud_src)
         self.assertIn("if min_stars > 0 and repo_cf not in policy_priority_repos:", aud_src)
+        gp_src = (
+            Path(__file__).resolve().parents[1] / "cwci" / "gha_packager.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn('"All Workflows finished successfully" not in rc_txt', gp_src)
+        self.assertIn("docker\\s+(?:compose|buildx?|run|push|pull)\\b", gp_src)
 
 
 if __name__ == "__main__":

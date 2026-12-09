@@ -1486,7 +1486,7 @@ _AUX_JOB = re.compile(
 )
 _CORE_JOB = re.compile(r"\b(?:pytest|ctest|compile|integration|tests?|build|jest|vitest|gradlew|mvnw?)\b", re.I)
 _OFFLINE_HAZARD = re.compile(
-    r"\bdocker\s+(?:compose|buildx?|run|push)\b|\bdocker-compose\b|docker/(?:build-push|setup-buildx)-action"
+    r"\bdocker\s+(?:compose|buildx?|run|push|pull)\b|\bdocker-compose\b|docker/(?:build-push|setup-buildx)-action"
     r"|\b(?:testcontainers|kind\s+create|k3s|k3d|minikube|microk8s|colima|dockerd|docker-in-docker|docker:dind)\b"
     r"|\bpodman\s+(?:run|build|compose)\b|helm/kind-action|engineerd/setup-kind|k3d-io/k3d-action"
     r"|\b(?:nvidia-smi|nvcc|cuda[-_ ]?toolkit|rocm-smi|hipcc|insmod|bpftool|libbpf|/dev/kvm|qemu-system-)\b|nvidia/cuda"
@@ -3538,7 +3538,10 @@ echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitiz
             prim_wfs = [w for w in (kept_wfs or ()) if w not in aux_set]
             prim_failed = False
             dropped_siblings: dict[str, list[str]] = {}
-            if "Fatal error. ResumeThread failed" in rc_txt or "timeout: the monitored command dumped core" in rc_txt:
+            if (
+                ("Fatal error. ResumeThread failed" in rc_txt or "timeout: the monitored command dumped core" in rc_txt)
+                and "All Workflows finished successfully" not in rc_txt
+            ):
                 raise RuntimeError("transient_runner_dotnet_crash: Runner.Client core-dumped during Record-Once")
             if "TemplateValidationException" in rc_txt or "Workflow " not in rc_txt:
                 prim_failed = True
