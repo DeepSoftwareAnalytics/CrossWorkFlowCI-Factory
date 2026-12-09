@@ -918,6 +918,29 @@ jobs:
             "steps": [{"run": "curl -fsSL https://example.invalid/tools.tgz | tar -xz && sdkmanager --install platform-tools"}],
         }
         self.assertIn("sdkmanager", gha_packager._job_hazard(android_job) or "")
+        for bad_job, needle in [
+            ({"runs-on": "ubuntu-latest", "steps": [{"run": "kind create cluster"}]}, "kind create"),
+            ({"runs-on": "ubuntu-latest", "steps": [{"run": "nvidia-smi && pytest"}]}, "nvidia-smi"),
+            ({"runs-on": "ubuntu-latest", "steps": [{"run": "bpftool prog list"}]}, "bpftool"),
+            ({"runs-on": "ubuntu-latest", "steps": [{"run": "xvfb-run -a pytest"}]}, "xvfb-run"),
+            ({"runs-on": "ubuntu-latest", "steps": [{"uses": "aws-actions/configure-aws-credentials@v4"}]}, "configure-aws-credentials"),
+            ({"runs-on": "ubuntu-latest", "services": {"db": {"image": "123456.dkr.ecr.us-east-1.amazonaws.com/db:1"}}}, ".dkr.ecr."),
+            ({"runs-on": "ubuntu-latest", "services": {"db": {"image": "ghcr.io/org/priv:1", "credentials": {"password": "${{ secrets.PAT }}"}}}}, "private_service_image"),
+        ]:
+            self.assertIn(needle, gha_packager._job_hazard(bad_job) or "")
+        self.assertIsNone(gha_packager._job_hazard({"runs-on": "ubuntu-latest", "services": {"pg": {"image": "postgres:16"}}, "steps": [{"run": "cargo test"}]}))
+        self.assertTrue(gha_packager._is_unrunnable_static_runner("self-hosted"))
+        self.assertTrue(gha_packager._is_unrunnable_static_runner(["self-hosted", "linux", "gpu"]))
+        self.assertTrue(gha_packager._is_unrunnable_static_runner("macos-14"))
+        self.assertFalse(gha_packager._is_unrunnable_static_runner("ubuntu-latest"))
+        self.assertFalse(gha_packager._is_unrunnable_static_runner("${{ matrix.os }}"))
+        with tempfile.TemporaryDirectory() as gm_td:
+            gm_dest = Path(gm_td)
+            (gm_dest / "wrong").mkdir()
+            (gm_dest / "wrong" / ".gitmodules").write_text("[submodule \"priv\"]\n\turl = git@github.com:org/private.git\n")
+            self.assertIsNotNone(gha_packager._private_git_submodule_reason(gm_dest, {}))
+            (gm_dest / "wrong" / ".gitmodules").write_text("[submodule \"pub\"]\n\turl = https://github.com/org/public.git\n")
+            self.assertIsNone(gha_packager._private_git_submodule_reason(gm_dest, {}))
 
     def test_gc_reap_containers_never_kills_eval_container_with_inherited_record_label(self):
         from datetime import datetime, timezone, timedelta

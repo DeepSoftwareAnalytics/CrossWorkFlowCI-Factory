@@ -1963,7 +1963,7 @@ def run_image_queue(follow, *, workers_override=None, boost=False):
                         sibling_ready_cache[repo_name] = _has_sibling_image_ready(repo_name)
                     has_warm_sib = sibling_ready_cache[repo_name]
                     is_heavy = _is_heavy_compile_repo(repo_name)
-                    is_hard_priority = repo_name in hard_priority_repos(hard_policy)
+                    is_hard_priority = repo_name.casefold() in hard_priority_repos(hard_policy)
                     cats = r.get("hard_categories") or ()
                     min_cat_active = min((active_cats.get(c, 0) for c in cats), default=0) if cats else 0
                     nt_lines = int(r.get("non_test_lines_count") or 0)
@@ -1998,8 +1998,9 @@ def run_image_queue(follow, *, workers_override=None, boost=False):
                         repo_cap = max(repo_cap, 3 if has_warm_sib else 2)
                     return (
                         active_repos.get(repo_name, 0) >= repo_cap,
-                        false_green_trap_priority_rank(r),
                         bool(item[5]),
+                        not is_hard_priority,
+                        false_green_trap_priority_rank(r),
                         hard_multi_job_priority_tier(
                             r,
                             warm_sibling=has_warm_sib,
@@ -2024,7 +2025,7 @@ def run_image_queue(follow, *, workers_override=None, boost=False):
                 best = eligible_now[0]
                 best_repo = best[0]["repository"]
                 best_cap = hard_repo_max_accepted(best_repo, hard_policy)
-                if best_repo not in hard_priority_repos(hard_policy):
+                if best_repo.casefold() not in hard_priority_repos(hard_policy):
                     best_cap = max(best_cap, 3 if sibling_ready_cache.get(best_repo) else 2)
                 if active_repos.get(best_repo, 0) >= best_cap:
                     break

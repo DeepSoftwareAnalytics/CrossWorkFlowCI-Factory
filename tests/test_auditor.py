@@ -27,6 +27,7 @@ class HarborDifficultyTest(unittest.TestCase):
         self.assertEqual(harbor_intake.hard_repo_max_accepted("kividbio/kividb", policy), 4)
         self.assertEqual(harbor_intake.hard_repo_max_accepted("org/repo", policy), 2)
         self.assertEqual(harbor_intake.hard_multi_job_priority_tier(p0, warm_sibling=True, policy=policy), 0)
+        self.assertEqual(harbor_intake.hard_multi_job_priority_tier(p0, warm_sibling=False, policy=policy), 0)
         self.assertEqual(harbor_intake.hard_multi_job_priority_tier(p1, policy=policy), 1)
         self.assertEqual(harbor_intake.hard_multi_job_priority_tier(cross, policy=policy), 1)
         self.assertEqual(harbor_intake.hard_multi_job_priority_tier(easy, policy=policy), 3)

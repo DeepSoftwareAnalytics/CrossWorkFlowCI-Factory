@@ -1079,8 +1079,7 @@ def hard_multi_job_priority_tier(
     if not hard_multi_job_priority_enabled(policy):
         return 0
     repository = str(row.get("repository") or "")
-    is_p0 = warm_sibling and is_hard_priority_repo(repository, policy)
-    if is_p0:
+    if is_hard_priority_repo(repository, policy):
         return 0
     jobs = _row_job_count(row) if job_count is None else max(1, int(job_count))
     files = int(row.get("changed_files_count") or 0)

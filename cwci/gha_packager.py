@@ -1480,11 +1480,59 @@ _AUX_JOB = re.compile(
 _CORE_JOB = re.compile(r"\b(?:pytest|ctest|compile|integration|tests?|build|jest|vitest|gradlew|mvnw?)\b", re.I)
 _OFFLINE_HAZARD = re.compile(
     r"\bdocker\s+(?:compose|buildx?|run|push)\b|\bdocker-compose\b|docker/(?:build-push|setup-buildx)-action"
-    r"|\btestcontainers\b|\bbazel(?:isk)?\b[^\n]*--remote_executor|\brbe-west\b|remote_cache=grpcs://"
+    r"|\b(?:testcontainers|kind\s+create|k3s|k3d|minikube|microk8s|colima|dockerd|docker-in-docker|docker:dind)\b"
+    r"|\bpodman\s+(?:run|build|compose)\b|helm/kind-action|engineerd/setup-kind|k3d-io/k3d-action"
+    r"|\b(?:nvidia-smi|nvcc|cuda[-_ ]?toolkit|rocm-smi|hipcc|insmod|bpftool|libbpf|/dev/kvm|qemu-system-)\b|nvidia/cuda"
+    r"|\bbazel(?:isk)?\b[^\n]*--remote_executor|\brbe-west\b|remote_cache=grpcs://"
     r"|\belectron-(?:builder|winstaller)\b|\bplaywright\s+install\b|\bsherpa-onnx\b"
+    r"|\b(?:xvfb-run|aqt\s+install-qt|qt5-default|qt6-base-dev|libqt[56]|pyqt[56]|pyside[26]|libwebkit2gtk|libgtk-[34]-dev)\b"
+    r"|jurplel/install-qt-action|tauri-apps/tauri-action|cypress-io/github-action"
     r"|mcr\.microsoft\.com/mssql|\belasticsearch\b"
-    r"|\bsdkmanager\b|/cmdline-tools/|dl\.google\.com/android/repository/commandlinetools", re.I,
+    r"|\.dkr\.ecr\.|gcr\.io/[^/\s]+/|pkg\.dev/|azurecr\.io/"
+    r"|aws-actions/configure-aws-credentials|google-github-actions/auth|azure/login"
+    r"|\b(?:sdkmanager|xcodebuild|xcrun\s+simctl|emulator\s+-avd|connectedAndroidTest|adb\s+devices)\b"
+    r"|reactivecircus/android-emulator-runner|/cmdline-tools/|dl\.google\.com/android/repository/commandlinetools", re.I,
 )
+_PRIVATE_IMAGE_SECRET_RE = re.compile(r"\$\{\{\s*secrets\.", re.I)
+_PRIVATE_GITMODULE_URL_RE = re.compile(r"^\s*url\s*=\s*(?:git@|ssh://|https?://[^\s]*\$\{\{)", re.I | re.M)
+
+
+def _is_unrunnable_static_runner(runs_on: Any) -> bool:
+    """Return True if runs-on statically requires self-hosted, macOS, Windows, or GPU runners."""
+    if not runs_on:
+        return False
+    labels = [str(x).strip().lower() for x in (runs_on if isinstance(runs_on, list) else [runs_on]) if str(x).strip()]
+    if not labels:
+        return False
+    joined = " ".join(labels)
+    if "${{" in joined:
+        return False
+    if "self-hosted" in labels or any(re.search(r"\b(?:self-hosted|gpu|cuda|rocm|macos|windows)\b", lb) for lb in labels):
+        return True
+    return False
+
+
+def _private_git_submodule_reason(dest: Path, row: dict[str, Any]) -> str | None:
+    """Detect SSH/secret-gated private git submodules in .gitmodules (<0.05s)."""
+    gm_txt = ""
+    gm_file = dest / "wrong" / ".gitmodules"
+    if gm_file.is_file():
+        gm_txt = gm_file.read_text(encoding="utf-8", errors="replace")
+    elif (dest / "source.git").is_dir() and row.get("right"):
+        try:
+            res = subprocess.run(
+                ["git", "-C", str(dest / "source.git"), "show", f"{row['right']}:.gitmodules"],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+            if res.returncode == 0:
+                gm_txt = res.stdout
+        except Exception:
+            pass
+    if gm_txt:
+        m = _PRIVATE_GITMODULE_URL_RE.search(gm_txt)
+        if m:
+            return m.group(0).strip()[:120]
+    return None
 
 
 def _aux_job(jid: str, job: dict) -> bool:
@@ -1508,8 +1556,26 @@ def _job_hazard(job: dict) -> str | None:
     if not isinstance(job, dict) or _is_non_linux_runner(job.get("runs-on")):
         return None
     fields = [str(job.get("uses", ""))]
+    job_container = job.get("container")
+    if isinstance(job_container, str):
+        fields.append(job_container)
+    elif isinstance(job_container, dict):
+        fields.append(str(job_container.get("image", "")))
+        if _PRIVATE_IMAGE_SECRET_RE.search(yaml.safe_dump(job_container.get("credentials") or "", sort_keys=False)):
+            return "private_container_image"
     for service in (job.get("services") or {}).values():
-        fields.append(str(service.get("image", "") if isinstance(service, dict) else service))
+        if isinstance(service, dict):
+            svc_img = str(service.get("image", ""))
+            fields.append(svc_img)
+            if _PRIVATE_IMAGE_SECRET_RE.search(svc_img) or _PRIVATE_IMAGE_SECRET_RE.search(
+                yaml.safe_dump(service.get("credentials") or "", sort_keys=False)
+            ):
+                return "private_service_image"
+        else:
+            svc_img = str(service)
+            fields.append(svc_img)
+            if _PRIVATE_IMAGE_SECRET_RE.search(svc_img):
+                return "private_service_image"
     for step in job.get("steps") or []:
         if not isinstance(step, dict):
             continue
@@ -4846,16 +4912,28 @@ def build_gha_image(
                 return out
 
     # Fail-Fast Pre-Check (<0.1s): reject required jobs that unmistakably depend on live 3rd-party
-    # cloud/LLM API secrets or live browser E2E frameworks (saves 15-30 min of doomed builds).
+    # cloud/LLM API secrets, live browser E2E, private submodules, or non-Linux/self-hosted-only runners.
     if os.environ.get("CWCI_FAILFAST_SECRET_E2E_JOBS", "1") == "1":
+        priv_sub = _private_git_submodule_reason(dest, row)
+        if priv_sub:
+            out = dict(
+                pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
+                recipe="gha-runner", state="filtered_out", gha_prefiltered_v6=True,
+                reason=f"prebuild_private_git_submodule ({priv_sub})",
+                updated=time.time(),
+            )
+            save(receipt, out)
+            return out
         _live_secret_re = re.compile(
-            r"\$\{\{\s*secrets\.(?:OPENAI|ANTHROPIC|CLAUDE|GEMINI|GOOGLE_API|AWS_ACCESS_KEY|AWS_SECRET|AZURE_|GCP_|STRIPE_|VERCEL_|CLOUDFLARE_|SUPABASE_|FIREBASE_|ALGOLIA_|AUTH0_|CLERK_|RESEND_|ELEVENLABS_|REPLICATE_|HF_TOKEN|HUGGING_FACE|OPENROUTER_|DEEPSEEK_|GROQ_|COHERE_|MISTRAL_|PINECONE_|QDRANT_API_KEY|LIVEKIT_|E2B_API_KEY|DATADOG_|SENTRY_AUTH|TWILIO_|SENDGRID_)[A-Z0-9_]*\s*\}\}",
+            r"\$\{\{\s*secrets\.(?:OPENAI|ANTHROPIC|CLAUDE|GEMINI|GOOGLE_API|GOOGLE_APPLICATION_CREDENTIALS|AWS_ACCESS_KEY|AWS_SECRET|AWS_ROLE_TO_ASSUME|AZURE_|GCP_|STRIPE_|VERCEL_|CLOUDFLARE_|SUPABASE_|FIREBASE_|ALGOLIA_|AUTH0_|CLERK_|RESEND_|ELEVENLABS_|REPLICATE_|HF_TOKEN|HUGGING_FACE|OPENROUTER_|DEEPSEEK_|GROQ_|COHERE_|MISTRAL_|PINECONE_|QDRANT_API_KEY|LIVEKIT_|E2B_API_KEY|DATADOG_|SENTRY_AUTH|TWILIO_|SENDGRID_|DIGITALOCEAN_|FLY_API_TOKEN|HEROKU_|MONGO_URI|MONGODB_URI|PLANETSCALE_|NEON_API_KEY|TURSO_|UPSTASH_|GRAFANA_|PAGERDUTY_|SNOWFLAKE_|DATABRICKS_|TAVILY_|SERPAPI_|BRAVE_API_KEY|PERPLEXITY_|VOYAGE_|FIRECRAWL_|EXA_API_KEY)[A-Z0-9_]*\s*\}\}",
             re.I,
         )
         _live_e2e_re = re.compile(
             r"(?:\b(?:playwright\s+test|cypress\s+run|detox\s+test)\b)",
             re.I,
         )
+        req_checked = 0
+        req_unrunnable = 0
         for chk_wf in primary_wfs:
             wf_doc_ff = {}
             for wf_rel_k, wt in wf_texts.items():
@@ -4869,6 +4947,9 @@ def build_gha_image(
                 jdef_ff = (wf_doc_ff.get("jobs") or {}).get(chk_jid) if isinstance(wf_doc_ff, dict) else None
                 if not isinstance(jdef_ff, dict):
                     continue
+                req_checked += 1
+                if _is_unrunnable_static_runner(jdef_ff.get("runs-on")):
+                    req_unrunnable += 1
                 j_yaml = yaml.safe_dump(jdef_ff, sort_keys=False, width=10000)
                 m_sec = _live_secret_re.search(j_yaml)
                 if m_sec:
@@ -4890,6 +4971,15 @@ def build_gha_image(
                     )
                     save(receipt, out)
                     return out
+        if req_checked > 0 and req_unrunnable == req_checked:
+            out = dict(
+                pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
+                recipe="gha-runner", state="filtered_out", gha_prefiltered_v6=True,
+                reason="prebuild_non_linux_or_self_hosted_only",
+                updated=time.time(),
+            )
+            save(receipt, out)
+            return out
 
     # Pre-build Minimal-Fix Breadth Gate: reject PRs disguised as 5-8 files whose real non-baseline fix is 1-2 files
     dev_patch_file = dest / "developer.patch"
