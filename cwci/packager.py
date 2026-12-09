@@ -1955,6 +1955,18 @@ def run_image_queue(follow, *, workers_override=None, boost=False):
                         break
                 else:
                     eligible_now = pending_rows
+                prio_set = hard_priority_repos(hard_policy)
+                max_non_prio = int(hard_policy.get("max_non_priority_build_slots", 0) or 0)
+                if max_non_prio > 0:
+                    active_non_prio = sum(
+                        cnt for rname, cnt in active_repos.items() if rname.casefold() not in prio_set
+                    )
+                    if active_non_prio >= max_non_prio:
+                        eligible_now = [
+                            item for item in eligible_now if item[0]["repository"].casefold() in prio_set
+                        ]
+                        if not eligible_now:
+                            break
                 has_idle_repo = any(active_repos.get(item[0]["repository"], 0) == 0 for item in eligible_now)
                 def _dispatch_sort_key(item):
                     r = item[0]

@@ -4075,6 +4075,12 @@ jobs:
             Path(__file__).resolve().parents[1] / "cwci" / "gha_packager.py"
         ).read_text(encoding="utf-8")
         self.assertIn("CWCI_MAX_NON_PRIORITY_BUILD_SEC", gp_src)
+        self.assertIn("refs/remotes/origin/main", gp_src)
+        self.assertIn("--retry-all-errors", gp_src)
+        pkg_src = (
+            Path(__file__).resolve().parents[1] / "cwci" / "packager.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn("max_non_priority_build_slots", pkg_src)
 
 
 if __name__ == "__main__":

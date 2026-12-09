@@ -3127,6 +3127,8 @@ git -C /_rec/repo init -q --template= .
 git -C /_rec/repo symbolic-ref HEAD refs/heads/main
 git -C /_rec/repo -c core.hooksPath=/dev/null add -f -A
 git -C /_rec/repo -c core.hooksPath=/dev/null -c commit.gpgSign=false -c gc.auto=0 -c user.name=rec -c user.email=rec@local commit -qm rec --allow-empty
+git -C /_rec/repo update-ref refs/remotes/origin/main HEAD 2>/dev/null || true
+git -C /_rec/repo symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main 2>/dev/null || true
 
 # Apply one wall-clock deadline to each checkout, including record-only setup.
 # Inner timers share the outer process group so nested installers receive its signals.
@@ -3205,7 +3207,9 @@ if command -v node >/dev/null 2>&1; then
   fi
 fi
 if grep -rqE 'cargo-nextest|cargo nextest|install-action@nextest' /_cwci_stage/norm_wf /_rec/repo/.github/workflows 2>/dev/null && ! command -v cargo-nextest >/dev/null 2>&1; then
-  timeout 120 curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C /usr/local/bin || true
+  mkdir -p /root/.install-action/bin
+  (timeout 120 curl -LsSf --http1.1 --retry 5 --retry-all-errors --retry-delay 2 https://get.nexte.st/latest/linux | tar zxf - -C /usr/local/bin) || (timeout 120 curl -LsSf --retry 3 https://get.nexte.st/latest/linux | tar zxf - -C /usr/local/bin) || true
+  [ -x /usr/local/bin/cargo-nextest ] && ln -sf /usr/local/bin/cargo-nextest /root/.install-action/bin/cargo-nextest || true
 fi
 if command -v rustup >/dev/null 2>&1; then
   if [ -d /usr/local/rustup ] && [ ! -e /root/.rustup ]; then
@@ -3237,8 +3241,8 @@ if command -v rustup >/dev/null 2>&1; then
   if grep -rqE 'cargo[- ]llvm-cov' /_rec/repo/.github /_rec/repo/Makefile 2>/dev/null; then
     timeout 180 rustup component add llvm-tools-preview || true
     if ! command -v cargo-llvm-cov >/dev/null 2>&1; then
-      mkdir -p /root/.cargo/bin
-      (curl -fsSL --retry 2 --max-time 60 https://github.com/taiki-e/cargo-llvm-cov/releases/latest/download/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz | tar -xz -C /root/.cargo/bin && chmod +x /root/.cargo/bin/cargo-llvm-cov && ln -sf /root/.cargo/bin/cargo-llvm-cov /usr/local/bin/cargo-llvm-cov) || (timeout 240 cargo install --locked cargo-llvm-cov || true)
+      mkdir -p /root/.cargo/bin /root/.install-action/bin
+      (curl -fsSL --http1.1 --retry 5 --retry-all-errors --retry-delay 2 --max-time 90 https://github.com/taiki-e/cargo-llvm-cov/releases/latest/download/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz | tar -xz -C /root/.cargo/bin && chmod +x /root/.cargo/bin/cargo-llvm-cov && ln -sf /root/.cargo/bin/cargo-llvm-cov /usr/local/bin/cargo-llvm-cov && ln -sf /root/.cargo/bin/cargo-llvm-cov /root/.install-action/bin/cargo-llvm-cov) || (curl -fsSL --http1.1 --retry 4 --retry-all-errors --retry-delay 2 --max-time 90 https://github.com/taiki-e/cargo-llvm-cov/releases/latest/download/cargo-llvm-cov-x86_64-unknown-linux-musl.tar.gz | tar -xz -C /root/.cargo/bin && chmod +x /root/.cargo/bin/cargo-llvm-cov && ln -sf /root/.cargo/bin/cargo-llvm-cov /usr/local/bin/cargo-llvm-cov && ln -sf /root/.cargo/bin/cargo-llvm-cov /root/.install-action/bin/cargo-llvm-cov) || (timeout 240 cargo install --locked cargo-llvm-cov || true)
     fi
   fi
 fi
