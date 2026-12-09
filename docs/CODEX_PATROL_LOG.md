@@ -685,3 +685,24 @@ origin/main 与双机代码均为 5adc40e。双机各 284 项单测全部通过�
 - 先等待 5 个在飞 Codex 请求自然结束，再平滑重启本地 model-build、本地 review relay 和远端 model-build-v2；未强杀任何构建、eval 或 GLM 评测容器。重启后进程环境核验为 workers=2/direct=1/low，`review.sock` 实际 smoke 返回 `{"status":"ok"}`。
 - 本地全量 `python3 -m unittest discover -s tests -p 'test_*.py'`（使用 swebench-pro-v2-runtime Python）通过 292/292。
 - `ab92369` 已推送 origin/main 并远端 `156-15` 快进；远端同版本全量 unittest 也通过 292/292。
+
+## 2026-12-09 15:36 CST 双机切换 record_once
+
+- 全量验收对照：`dockerfile` 0/118、`incremental_overlay` 6/46、`record_once` 9/95。按用户决策停止继续修纯静态 Dockerfile 模板，双机 image-build / model-build / eval / publish 活跃脚本统一改为 `HARDCI_GHA_WARM_MODE=record_once`，并显式 `CWCI_REUSE_SIBLING_WARM_BASE=1`。本地 image-build 并发 24 -> 12，远端 12 -> 8。
+- 保留 GLM-5.3 high 档、Gate B/C、南京 Ubuntu 源和 30 分钟 cleanup。平滑重启仅覆盖 image-build / model-build 进程，未强杀 eval-dind、Harbor verifier 或任何 GLM 评测容器。重启后核验：双机 image-build / model-build 均为 `record_once + reuse_sibling=1`；model-build 的 `CWCI_CODEX_REASONING_EFFORT=high`。
+- 本地重置 12 个未 accepted/published 的 dockerfile 失败候选：HelixDB、MemPalace、Model-Optimizer、ember-cloudflare、Open-Web-Analytics、agent-orchestrator、PasarGuard、fastmcp、ethereumjs-monorepo、muse-gadget-sdk、cc-switch、gt。15:36 时 HelixDB 与 agent-orchestrator 已进入 building，其余等待本地 iowait 自适应槽位释放。
+- 远端重置 12 个未 accepted/published 的 dockerfile 失败候选：CodeBoarding、DS-Bot、nanobot、LibreCAD、memmy-agent、SkillEvaluator、prime-agent、LoopForge、AiSOC、cogentcore、cpamp、carbon。远端当时 8 个既有构建槽已满，候选保持 sources_ready 并排队，将在真实容器释放后按 record_once 重建。
+
+- 2026-12-09 15:12:01 UTC+08:00 | published L/R 26/26 | builds 15/12 | unbuilt 73/105 | new unbuilt with source 17/61 | local free 400.0 GiB | eval containers 0 | alerts local_admission_failures(8), remote_admission_failures(15)
+- 2026-12-09 15:12:01 UTC+08:00 | local Local reset stale: legacy:Lumiwealth/lumibot@cdb1f50f, legacy:Lumiwealth/lumibot@04460166, legacy:ai-dynamo/dynamo@aad28bed
+- 2026-12-09 15:12:01 UTC+08:00 | remote Remote reset stale: legacy:TanStack/db@183987fb
+
+- 2026-12-09 15:14:04 UTC+08:00 | published L/R 26/26 | builds 16/12 | unbuilt 71/101 | new unbuilt with source 22/57 | local free 396.0 GiB | eval containers 0 | alerts local_admission_failures(8), remote_admission_failures(15)
+- 2026-12-09 15:14:04 UTC+08:00 | local Local reset stale: missing_img:lgse/strata@cc2595df, legacy:Lumiwealth/lumibot@cdb1f50f, legacy:Lumiwealth/lumibot@04460166, legacy:ai-dynamo/dynamo@aad28bed
+- 2026-12-09 15:14:04 UTC+08:00 | remote Remote reset stale: legacy:TanStack/db@183987fb
+
+- 2026-12-09 15:27:02 UTC+08:00 | published L/R 26/26 | builds 13/12 | unbuilt 72/96 | new unbuilt with source 20/63 | local free 380.0 GiB | eval containers 0 | alerts local_admission_failures(10), remote_admission_failures(15)
+- 2026-12-09 15:27:02 UTC+08:00 | local Local reset stale: legacy:Lumiwealth/lumibot@cdb1f50f, legacy:Lumiwealth/lumibot@04460166, legacy:ai-dynamo/dynamo@aad28bed
+- 2026-12-09 15:27:02 UTC+08:00 | remote Remote reset stale: legacy:TanStack/db@183987fb
+
+- 2026-12-09T07:30:59.836096+00:00 | 30 分钟清理异常 | local_108_205 Command '['docker', 'image', 'prune', '-f']' timed out after 120 seconds
