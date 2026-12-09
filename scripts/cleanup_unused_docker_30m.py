@@ -50,11 +50,17 @@ def _run_local_cleanup(dry_run: bool = False) -> dict:
                 capture_output=True,
                 check=True, timeout=120,
             )
-        subprocess.run(
-            ["docker", "network", "prune", "-f", "--filter", "label=cwci.gha=1", "--filter", "until=30m"],
-            capture_output=True,
-            check=True, timeout=30,
+        # Skip network prune while Harbor verifier trials are active to avoid docker network disconnect timeouts.
+        active_verifiers = subprocess.run(
+            ["docker", "ps", "-q", "--filter", "name=verifier__trial"],
+            capture_output=True, text=True, timeout=15,
         )
+        if active_verifiers.returncode == 0 and not active_verifiers.stdout.strip():
+            subprocess.run(
+                ["docker", "network", "prune", "-f", "--filter", "label=cwci.gha=1", "--filter", "until=30m"],
+                capture_output=True,
+                check=True, timeout=30,
+            )
     df = subprocess.run(["df", "-h", "/"], capture_output=True, text=True, timeout=15)
     report["host_root_df"] = df.stdout.splitlines()[-1].strip() if df.returncode == 0 and df.stdout.strip() else ""
     return report
@@ -71,11 +77,12 @@ def _run_remote_cleanup(dry_run: bool = False) -> dict:
             if dry_run
             else (
                 "docker image prune -f >/dev/null; "
-                "docker builder prune -f --filter until=30m --keep-storage 4GB >/dev/null; "
-                "docker network prune -f --filter label=cwci.gha=1 --filter until=30m >/dev/null; "
+                "AVAIL_G=$(df -BG /mnt/sda 2>/dev/null | awk 'NR==2{gsub(/G/,\"\",$4); print $4+0}'); "
+                "if [ \"${AVAIL_G:-9999}\" -lt 200 ]; then docker builder prune -f --filter until=4h --keep-storage 16GB >/dev/null; fi; "
+                "if [ -z \"$(docker ps -q --filter name=verifier__trial 2>/dev/null)\" ]; then docker network prune -f --filter label=cwci.gha=1 --filter until=30m >/dev/null; fi; "
             )
         )
-        + 'DDF=$(docker --host unix:///var/run/docker.sock exec hardci-dind-jiangty9 df -h /dind-ram 2>/dev/null | tail -n 1 || true); '
+        + 'DDF=$(df -h /mnt/sda 2>/dev/null | tail -n 1 || true); '
         + 'echo "$REPORT"; echo "__DIND_DF__:$DDF"'
     )
     res = subprocess.run(

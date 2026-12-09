@@ -4065,6 +4065,17 @@ jobs:
         self.assertNotIn("temporalio/sdk-go", excluded)
         self.assertNotIn("graphile/crystal", excluded)
 
+    def test_v772_cleanup_guards_active_verifiers_and_non_priority_build_cap(self) -> None:
+        cleanup_src = (
+            Path(__file__).resolve().parents[1] / "scripts" / "cleanup_unused_docker_30m.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn("verifier__trial", cleanup_src)
+        self.assertNotIn("/dind-ram", cleanup_src)
+        gp_src = (
+            Path(__file__).resolve().parents[1] / "cwci" / "gha_packager.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn("CWCI_MAX_NON_PRIORITY_BUILD_SEC", gp_src)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -5236,6 +5236,13 @@ def build_gha_image(
         default_cap = MAX_HEAVY_BUILD_SEC if is_heavy_hard_task else MAX_SINGLE_BUILD_SEC
         env_key = "CWCI_MAX_HEAVY_BUILD_SEC" if is_heavy_hard_task else "CWCI_MAX_SINGLE_BUILD_SEC"
         max_single_sec = int(os.environ.get(env_key, str(default_cap)) or default_cap)
+        _policy_path = auditor.STORE / "policy.json"
+        _hard_policy = read(_policy_path) if _policy_path.is_file() else {}
+        _is_priority_repo = (row.get("repository") or "").casefold() in auditor.hard_priority_repos(_hard_policy)
+        if not _is_priority_repo:
+            non_prio_cap = int(os.environ.get("CWCI_MAX_NON_PRIORITY_BUILD_SEC", "900") or 900)
+            if non_prio_cap > 0:
+                max_single_sec = min(max_single_sec, non_prio_cap)
 
         def _rem_build_sec(reserve: int = 0) -> int:
             rem = int(max_single_sec - (time.monotonic() - build_t0) - reserve)
