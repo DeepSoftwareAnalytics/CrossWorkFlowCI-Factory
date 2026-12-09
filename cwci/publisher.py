@@ -13,6 +13,7 @@ import time
 from typing import Any
 
 from cwci import core, linter
+from cwci.auditor import hard_repo_max_accepted
 
 
 RECIPE_FILES = (
@@ -405,7 +406,8 @@ def publish_once(
             if pair_sig[0] and pair_sig in existing_pairs:
                 logging.info("Skipping duplicate pair publish %s (%s)", slug, pair_sig[0])
                 continue
-            if repo_cap and sum(sig[0] == pair_sig[0] for sig in existing_pairs) >= repo_cap:
+            effective_repo_cap = hard_repo_max_accepted(pair_sig[0], policy) if repo_cap else 0
+            if effective_repo_cap and sum(sig[0] == pair_sig[0] for sig in existing_pairs) >= effective_repo_cap:
                 continue
             if policy.get("hard_source_gate"):
                 from cwci.auditor import hard_funnel_v2_enabled, hard_source_gate

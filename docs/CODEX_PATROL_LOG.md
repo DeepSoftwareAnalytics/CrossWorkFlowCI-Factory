@@ -713,3 +713,19 @@ origin/main 与双机代码均为 5adc40e。双机各 284 项单测全部通过�
 - 2026-12-09 15:42:01 UTC+08:00 | remote MemTensor/memmy-agent@63b5fabb..473a19b1 | building | repair=None feasible=None | memtensor-memmy-agent-63b5fabb-473a19b1-042bc46f5f-gha nop_offline_env_error nop=0.0 oracle=0.0
 - 2026-12-09 15:42:01 UTC+08:00 | remote Fei-Craft/DS-Bot@ac3c2fe8..6607882a | queued | repair=None feasible=None | fei-craft-ds-bot-ac3c2fe8-6607882a-9823c5c6cf-gha nop_offline_env_error nop=0.0 oracle=0.0
 - 2026-12-09 15:42:01 UTC+08:00 | remote Remote reset stale: legacy:TanStack/db@183987fb
+
+- 2026-12-09 15:57:01 UTC+08:00 | published L/R 26/26 | builds 12/4 | unbuilt 73/101 | new unbuilt with source 21/76 | local free 372.0 GiB | eval containers 0 | alerts local_admission_failures(10), remote_admission_failures(15), remote_dind_ram_low:4.6G, git_head_mismatch:local=7c0af60 vs remote=87f7937
+- 2026-12-09 15:57:01 UTC+08:00 | local HelixDB/helix-db@054eebbe..38fbb91d | build_failed | repair=1 feasible=True | helixdb-helix-db-054eebbe-38fbb91d-408b1ca648-gha nop_offline_env_error nop=0.0 oracle=0.0
+- 2026-12-09 15:57:01 UTC+08:00 | local Local reset stale: legacy:Lumiwealth/lumibot@cdb1f50f, legacy:Lumiwealth/lumibot@04460166, legacy:ai-dynamo/dynamo@aad28bed
+- 2026-12-09 15:57:01 UTC+08:00 | remote MemTensor/memmy-agent@63b5fabb..473a19b1 | image_ready | repair=None feasible=None | memtensor-memmy-agent-63b5fabb-473a19b1-042bc46f5f-gha nop_offline_env_error nop=0.0 oracle=0.0
+- 2026-12-09 15:57:01 UTC+08:00 | remote Fei-Craft/DS-Bot@ac3c2fe8..6607882a | filtered_out | repair=None feasible=None | fei-craft-ds-bot-ac3c2fe8-6607882a-9823c5c6cf-gha nop_offline_env_error nop=0.0 oracle=0.0
+- 2026-12-09 15:57:01 UTC+08:00 | remote Remote safe cleanup (dind-ram 4.7G -> 4.6G)
+
+- 2026-12-09 16:12:01 UTC+08:00 | published L/R 26/26 | builds 12/4 | unbuilt 72/96 | new unbuilt with source 20/75 | local free 369.0 GiB | eval containers 0 | alerts local_admission_failures(6), remote_admission_failures(15), remote_dind_ram_low:12.3G, git_head_mismatch:local=7c0af60 vs remote=87f7937
+- 2026-12-09 16:12:01 UTC+08:00 | local HelixDB/helix-db@054eebbe..38fbb91d | building | repair=1 feasible=True | helixdb-helix-db-054eebbe-38fbb91d-408b1ca648-gha nop_offline_env_error nop=0.0 oracle=0.0
+- 2026-12-09 16:12:01 UTC+08:00 | local langwatch/langwatch@3db2fb9c..fc986221 | building | repair=1 feasible=True | langwatch-langwatch-3db2fb9c-fc986221-913194ca81-gha nop_offline_env_error nop=0.0 oracle=0.0
+- 2026-12-09 16:12:01 UTC+08:00 | local Local reset stale: legacy:ai-dynamo/dynamo@aad28bed
+- 2026-12-09 16:12:01 UTC+08:00 | remote MemTensor/memmy-agent@63b5fabb..473a19b1 | image_ready | repair=None feasible=None | memtensor-memmy-agent-63b5fabb-473a19b1-b0203bb5b6-gha nop_offline_env_error nop=0.0 oracle=0.0
+- 2026-12-09 16:12:01 UTC+08:00 | remote Remote safe cleanup (dind-ram 12.3G -> 12.3G)
+
+- 2026-12-09 16:20:00 UTC+08:00 | hard priority rollout | P0 warm golden sibling -> P1 multi-job/cross-layer -> P2 single-job tail now applies to image-build and source pre-staging; hard repo cap is 4 and publisher follows the same cap. Gate A no longer treats non-strict Cargo metadata or absent lock as offline failure; Gate B ignores skipped PR-only change-gate dependencies and normalizer stubs their outputs. Local full unittest: 296 OK (isolated test commit lock; reviewer effort pinned low for test-only run).

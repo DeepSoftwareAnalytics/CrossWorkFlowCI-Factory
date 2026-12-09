@@ -26,6 +26,9 @@ from cwci.auditor import (
     campaign_target_reached,
     difficulty_route,
     directory,
+    hard_priority_repos,
+    hard_multi_job_priority_tier,
+    hard_repo_max_accepted,
     hard_topology_dispatch_bonus,
     pair_key,
     read,
@@ -1768,6 +1771,7 @@ def run_image_queue(follow, *, workers_override=None, boost=False):
                 )
                 last_cap = effective_workers
             q = STORE / "queue.json"
+            hard_policy = read(STORE / "policy.json") if (STORE / "policy.json").is_file() else {}
             pkg_dir = Path(__file__).resolve().parent
             policy = tuple(
                 (name, (pkg_dir / name).stat().st_mtime_ns)
@@ -1911,6 +1915,7 @@ def run_image_queue(follow, *, workers_override=None, boost=False):
                         sibling_ready_cache[repo_name] = _has_sibling_image_ready(repo_name)
                     has_warm_sib = sibling_ready_cache[repo_name]
                     is_heavy = _is_heavy_compile_repo(repo_name)
+                    is_hard_priority = repo_name in hard_priority_repos(hard_policy)
                     cats = r.get("hard_categories") or ()
                     min_cat_active = min((active_cats.get(c, 0) for c in cats), default=0) if cats else 0
                     nt_lines = int(r.get("non_test_lines_count") or 0)
@@ -1940,9 +1945,17 @@ def run_image_queue(follow, *, workers_override=None, boost=False):
                               else (2 if (has_warm_sib and nt_lines >= 100)
                                     else (3 if (nt_lines >= 150 or nt_files >= 6) else 4)))
                     )
-                    repo_cap = 3 if (has_warm_sib and not is_heavy) else 2
+                    repo_cap = hard_repo_max_accepted(repo_name, hard_policy)
+                    if not is_hard_priority:
+                        repo_cap = max(repo_cap, 3 if has_warm_sib else 2)
                     return (
                         active_repos.get(repo_name, 0) >= repo_cap,
+                        hard_multi_job_priority_tier(
+                            r,
+                            warm_sibling=has_warm_sib,
+                            job_count=item[3],
+                            policy=hard_policy,
+                        ),
                         active_repos.get(repo_name, 0) > 0,
                         r.get("kickoff_priority", 1000),
                         not r.get("golden_domain") if dispatch_count % 5 < 4 else False,
@@ -1960,7 +1973,9 @@ def run_image_queue(follow, *, workers_override=None, boost=False):
                 eligible_now.sort(key=_dispatch_sort_key)
                 best = eligible_now[0]
                 best_repo = best[0]["repository"]
-                best_cap = 3 if (sibling_ready_cache.get(best_repo) and not _is_heavy_compile_repo(best_repo)) else 2
+                best_cap = hard_repo_max_accepted(best_repo, hard_policy)
+                if best_repo not in hard_priority_repos(hard_policy):
+                    best_cap = max(best_cap, 3 if sibling_ready_cache.get(best_repo) else 2)
                 if active_repos.get(best_repo, 0) >= best_cap:
                     break
                 if has_idle_repo and active_repos.get(best_repo, 0) > 0:

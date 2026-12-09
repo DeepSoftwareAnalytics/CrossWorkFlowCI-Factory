@@ -1,5 +1,6 @@
 # === [test_harbor_difficulty.py] ===
 import json
+import os
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -10,6 +11,31 @@ from cwci import auditor as harbor_intake
 
 
 class HarborDifficultyTest(unittest.TestCase):
+    def test_hard_multi_job_priority_and_repo_caps(self):
+        from unittest import mock
+
+        policy = {
+            "max_accepted_per_repo": 2,
+            "hard_repo_max_accepted": 4,
+            "hard_priority_repos": ["kividbio/kividb"],
+        }
+        p0 = dict(repository="kividbio/kividb", multi_failed_jobs=True, changed_files_count=8)
+        p1 = dict(repository="org/repo", multi_failed_jobs=True, changed_files_count=3)
+        cross = dict(repository="org/repo", cross_layer_edit=True, changed_files_count=4)
+        easy = dict(repository="org/repo", changed_files_count=1, ci_job_count=1)
+
+        self.assertEqual(harbor_intake.hard_repo_max_accepted("kividbio/kividb", policy), 4)
+        self.assertEqual(harbor_intake.hard_repo_max_accepted("org/repo", policy), 2)
+        self.assertEqual(harbor_intake.hard_multi_job_priority_tier(p0, warm_sibling=True, policy=policy), 0)
+        self.assertEqual(harbor_intake.hard_multi_job_priority_tier(p1, policy=policy), 1)
+        self.assertEqual(harbor_intake.hard_multi_job_priority_tier(cross, policy=policy), 1)
+        self.assertEqual(harbor_intake.hard_multi_job_priority_tier(easy, policy=policy), 3)
+
+        with mock.patch.dict(os.environ, {"CWCI_HARD_REPO_MAX_ACCEPTED": "3"}):
+            self.assertEqual(harbor_intake.hard_repo_max_accepted("kividbio/kividb", policy), 3)
+        with mock.patch.dict(os.environ, {"CWCI_HARD_MULTIJOB_PRIORITY": "0"}):
+            self.assertEqual(harbor_intake.hard_multi_job_priority_tier(p0, warm_sibling=True, policy=policy), 0)
+
     def test_inventory_and_lock_suffixes(self):
         from cwci.auditor import NON_CORE_BASELINE_OR_ASSET_RE
         for name in ("inventory.json", "data/inventory.json", "Cargo.lock"):

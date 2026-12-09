@@ -33,6 +33,7 @@ from cwci.gha_engine.normalizer import (
     NON_X64_RE,
     PREBAKED_SETUP_ACTIONS,
     _job_uses_external_secrets,
+    _is_change_gate_job,
     _make_golangci_pin,
     _triggers_on_code_change,
     check_workflow_offline_infeasible,
@@ -929,6 +930,8 @@ export UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python
 if [[ $1 == check || $1 == repair ]]; then
     mode=$1 eco=$2
     shift 2
+        export CARGO_HOME="${CARGO_HOME:-/root/.cargo}"
+        export PATH="/usr/local/cargo/bin:$CARGO_HOME/bin:$PATH"
     if [[ $mode == check ]]; then
         unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
         export CARGO_NET_OFFLINE=true NPM_CONFIG_OFFLINE=true npm_config_offline=true UV_OFFLINE=1
@@ -1006,8 +1009,17 @@ CHECK_NPM_LOCK
             ;;
         cargo)
             if [[ -f Cargo.toml ]]; then
-                if [[ $mode == check ]]; then cargo metadata --offline --locked --format-version=1 >/dev/null
-                else cargo fetch --locked; fi
+                if [[ $mode == check ]]; then
+                    if [[ -f Cargo.lock ]]; then
+                        if ! cargo metadata --offline --locked --format-version=1 >/dev/null; then
+                            cargo metadata --offline --format-version=1 >/dev/null
+                        fi
+                    else
+                        cargo metadata --offline --format-version=1 >/dev/null || true
+                    fi
+                else
+                    cargo fetch --locked || cargo fetch
+                fi
             fi ;;
         go)
             if [[ -f go.mod ]]; then
@@ -3050,7 +3062,7 @@ if command -v rustup >/dev/null 2>&1; then
     [ -n "$_rt" ] && rustup default "$_rt" || true
   fi
   timeout 180 rustup component add rustfmt clippy || true
-  if grep -rqE 'toolchain:[[:space:]]*.?nightly|\+nightly' /_cwci_stage/norm_wf /_rec/repo/.github/workflows /_rec/repo/Makefile /_rec/repo/justfile 2>/dev/null; then
+  if grep -rqE 'toolchain:[[:space:]]*.?nightly|\\+nightly' /_cwci_stage/norm_wf /_rec/repo/.github/workflows /_rec/repo/Makefile /_rec/repo/justfile 2>/dev/null; then
     timeout 180 rustup toolchain install nightly --profile minimal --component rustfmt || true
   fi
   for rpin in $(grep -rhoE 'rustup toolchain install [a-zA-Z0-9._-]+' /_cwci_stage/norm_wf /_rec/repo/.github/workflows 2>/dev/null | awk '{{print $4}}' | sort -u); do
@@ -3112,7 +3124,7 @@ for wf in glob.glob('/_cwci_stage/norm_wf/*.yml') + glob.glob('/_cwci_stage/norm
         txt = open(wf, encoding='utf-8', errors='replace').read()
     except Exception:
         continue
-    for m in re.finditer(r'(?:-r|--requirement)\s+[\'"]?([A-Za-z0-9_./-]+\.txt)[\'"]?', txt):
+    for m in re.finditer(r'(?:-r|--requirement)\\s+[\'"]?([A-Za-z0-9_./-]+\\.txt)[\'"]?', txt):
         rel = m.group(1).lstrip('./')
         full = os.path.join('/_rec/repo', rel)
         if os.path.isfile(full) and full not in wf_reqs:
@@ -4563,9 +4575,15 @@ def _filter_infeasible_optional_siblings(
         return "invalid_workflow_yaml"
     targets = list(jobs_map.get(wf_base) or jobs)
     optional = set(optional_siblings.get(wf_base) or [])
-    required = _needs_closure(jobs, set(targets) - optional)
+    closure = _needs_closure(jobs, set(targets))
+    target_set = set(targets)
+    skipped_change_gates = {
+        jid for jid in closure - target_set
+        if _is_change_gate_job(jid, jobs.get(jid))
+    }
+    required = _needs_closure(jobs, set(targets) - optional) - skipped_change_gates
     optional.difference_update(required)
-    hazards = {jid: _job_hazard(jobs[jid]) for jid in _needs_closure(jobs, targets)}
+    hazards = {jid: _job_hazard(jobs[jid]) for jid in closure}
     for jid in sorted(required):
         if hazards.get(jid):
             return f"offline_dependency:{jid}:{hazards[jid]}"

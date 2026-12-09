@@ -54,6 +54,86 @@ class TestStabilityGates(unittest.TestCase):
                 log.write_text("#19 0.37 " + result.stdout.splitlines()[-1] + "\n")
                 self.assertEqual(gha_packager._smoke_failure(log), "warm_offline_smoke_failed: go")
 
+    def test_cargo_smoke_tolerates_missing_or_nonstrict_lock(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "Cargo.toml").touch()
+            (root / "Cargo.lock").touch()
+            calls = root / "calls"
+            cargo = root / "cargo"
+            cargo.write_text(
+                "#!/bin/bash\n"
+                "printf '%s\\n' \"$*\" >> \"$CALLS\"\n"
+                'if [[ "$*" == *"--locked"* ]]; then exit 42; fi\n'
+            )
+            cargo.chmod(0o755)
+            cmd = gha_packager._smoke_command(root, {"rust"}, [td], str(root / "pre-seal.sh"))
+            env = dict(os.environ, PATH=td + ":" + os.environ["PATH"], CALLS=str(calls))
+            subprocess.run(cmd, cwd=root, env=env, check=True, capture_output=True)
+            self.assertIn("metadata --offline --locked --format-version=1", calls.read_text())
+            self.assertIn("metadata --offline --format-version=1", calls.read_text())
+
+            (root / "Cargo.lock").unlink()
+            cargo.write_text("#!/bin/bash\nexit 42\n")
+            subprocess.run(cmd, cwd=root, env=env, check=True, capture_output=True)
+
+    def test_pr_only_change_gate_dependency_is_not_required(self):
+        import yaml
+
+        workflow = yaml.safe_dump({
+            "on": ["push"],
+            "jobs": {
+                "changes": {
+                    "runs-on": "ubuntu-latest",
+                    "steps": [{
+                        "uses": "actions/github-script@v9",
+                        "with": {"script": "return context.payload.pull_request"},
+                    }],
+                },
+                "run_tests": {
+                    "needs": "changes",
+                    "runs-on": "ubuntu-latest",
+                    "steps": [{"run": "pytest"}],
+                },
+            },
+        })
+        jobs = {"ci.yml": ["run_tests"]}
+        self.assertIsNone(gha_packager._filter_infeasible_optional_siblings(workflow, "org/repo", "ci.yml", jobs, {}))
+        self.assertEqual(jobs["ci.yml"], ["run_tests"])
+
+    def test_normalizer_stubs_skipped_change_gate_outputs(self):
+        import yaml
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            out = Path(td) / "out"
+            wf_dir = repo / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "ci.yml").write_text(
+                "on: [push]\n"
+                "jobs:\n"
+                "  changes:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - uses: actions/github-script@v9\n"
+                "        with: {script: 'return context.payload.pull_request'}\n"
+                "  run_tests:\n"
+                "    needs: changes\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - if: ${{ needs.changes.outputs.run-tests != 'false' }}\n"
+                "        run: pytest\n",
+                encoding="utf-8",
+            )
+            normalize_repo_workflows(
+                repo, out, runner_label="ci-runner",
+                allowed_workflows=["ci.yml"], allowed_jobs={"ci.yml": ["run_tests"]},
+            )
+            doc = yaml.safe_load((out / "ci.yml").read_text(encoding="utf-8"))
+            self.assertNotIn("changes", doc["jobs"])
+            self.assertNotIn("needs", doc["jobs"]["run_tests"])
+            self.assertNotIn("needs.changes", (out / "ci.yml").read_text(encoding="utf-8"))
+
     def test_manifest_probes_and_dockerfile_opt_out(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

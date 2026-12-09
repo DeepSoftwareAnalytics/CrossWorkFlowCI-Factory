@@ -483,6 +483,73 @@ def _normalize_ci_if_expr(raw_if: Any, *, is_job_level: bool = False) -> tuple[A
     return (f"${{{{ {expr} }}}}" if had_wrap else expr), True
 
 
+_CHANGE_GATE_JOB_RE = re.compile(r"(?:^|[\W_])(?:change|changes|filter|path[-_ ]?filter)(?:$|[\W_])", re.I)
+_CHANGE_FILTER_ACTION_RE = re.compile(r"(?:dorny/paths-filter|tj-actions/changed-files)(?:@|$)", re.I)
+
+
+def _is_change_gate_job(jid: str, job: Any) -> bool:
+    if not isinstance(job, dict):
+        return False
+    names = (str(jid), str(job.get("name") or ""))
+    if any(_CHANGE_GATE_JOB_RE.search(name) for name in names):
+        return True
+    for step in job.get("steps") or ():
+        if not isinstance(step, dict):
+            continue
+        action = str(step.get("uses") or "")
+        if _CHANGE_FILTER_ACTION_RE.search(action):
+            return True
+        if action.lower().startswith("actions/github-script@"):
+            script = str((step.get("with") or {}).get("script") or "")
+            if "context.payload.pull_request" in script or "github.rest.pulls." in script:
+                return True
+    return False
+
+
+def _stub_skipped_change_gates(
+    new_jobs: dict, jobs: dict, skipped_jids: set[str], job_reports: list[dict],
+) -> None:
+    gates = {
+        jid for jid in skipped_jids
+        if jid not in new_jobs and _is_change_gate_job(jid, jobs.get(jid))
+    }
+    if not gates:
+        return
+
+    def replace_expr(value: Any) -> Any:
+        if isinstance(value, str):
+            for gate in gates:
+                value = re.sub(
+                    rf"\bneeds\.{re.escape(gate)}\.outputs\.[A-Za-z0-9_-]+\b",
+                    "'true'",
+                    value,
+                )
+                value = re.sub(rf"\bneeds\.{re.escape(gate)}\.result\b", "'success'", value)
+            return value
+        if isinstance(value, list):
+            return [replace_expr(item) for item in value]
+        if isinstance(value, dict):
+            return {key: replace_expr(item) for key, item in value.items()}
+        return value
+
+    for jid, job in list(new_jobs.items()):
+        if not isinstance(job, dict):
+            continue
+        needs = job.get("needs")
+        needs_list = [needs] if isinstance(needs, str) else list(needs or ())
+        kept_needs = [dep for dep in needs_list if dep not in gates]
+        if kept_needs:
+            job["needs"] = kept_needs[0] if len(kept_needs) == 1 else kept_needs
+        else:
+            job.pop("needs", None)
+        for field in ("if", "steps", "env"):
+            if field in job:
+                job[field] = replace_expr(job[field])
+        for report in job_reports:
+            if report.get("job_id") == jid:
+                report["notes"].append(f"R4: stubbed skipped change-gate outputs {sorted(gates)}")
+
+
 def _make_golangci_pin(makefile: str) -> str:
     """Recognize a Make installer that checks its local binary before downloading."""
     if not all(token in makefile for token in (
@@ -1413,6 +1480,8 @@ def normalize_repo_workflows(
 
             new_jobs[jid] = new_job
             wf_entry["jobs"].append(jrep)
+
+        _stub_skipped_change_gates(new_jobs, jobs, skipped_scope_jids, wf_entry["jobs"])
 
         # R2/Scope follow-up: drop ubuntu-hosted summary/aggregator jobs & orphaned artifact-consumer jobs
         # whose upstream artifact producer was dropped/skipped by R2/scope (fixed-point cascade, never emptying workflow).

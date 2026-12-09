@@ -1022,6 +1022,77 @@ apache/datafusion duckdb/duckdb astral-sh/ruff go-gorm/gorm
 """.split())
 
 
+def _env_enabled(name: str, default: bool = True) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
+def hard_multi_job_priority_enabled(policy: dict | None = None) -> bool:
+    configured = (policy or {}).get("hard_multi_job_priority")
+    if configured is not None:
+        return bool(configured)
+    return _env_enabled("CWCI_HARD_MULTIJOB_PRIORITY", True)
+
+
+def hard_priority_repos(policy: dict | None = None) -> set[str]:
+    return {str(repo).casefold() for repo in (policy or {}).get("hard_priority_repos") or ()}
+
+
+def is_hard_priority_repo(repo: str, policy: dict | None = None) -> bool:
+    return str(repo or "").casefold() in hard_priority_repos(policy)
+
+
+def hard_repo_max_accepted(repo: str, policy: dict | None = None) -> int:
+    policy = policy or {}
+    general_cap = int(policy.get("max_accepted_per_repo", 2) or 2)
+    if not is_hard_priority_repo(repo, policy):
+        return general_cap
+    override = os.environ.get("CWCI_HARD_REPO_MAX_ACCEPTED")
+    if override:
+        try:
+            return max(0, int(override))
+        except ValueError:
+            pass
+    return int(policy.get("hard_repo_max_accepted", 4) or 4)
+
+
+def _row_job_count(row: dict) -> int:
+    workflows = row.get("workflows")
+    if isinstance(workflows, list):
+        return max(1, sum(len(w.get("jobs") or ()) for w in workflows if isinstance(w, dict)))
+    try:
+        return max(1, int(row.get("ci_job_count") or row.get("failed_jobs_count") or 1))
+    except (TypeError, ValueError):
+        return 1
+
+
+def hard_multi_job_priority_tier(
+    row: dict,
+    *,
+    warm_sibling: bool = False,
+    job_count: int | None = None,
+    policy: dict | None = None,
+) -> int:
+    if not hard_multi_job_priority_enabled(policy):
+        return 0
+    repository = str(row.get("repository") or "")
+    is_p0 = warm_sibling and is_hard_priority_repo(repository, policy)
+    if is_p0:
+        return 0
+    jobs = _row_job_count(row) if job_count is None else max(1, int(job_count))
+    files = int(row.get("changed_files_count") or 0)
+    hard_signal = bool(
+        row.get("multi_failed_jobs")
+        or jobs >= 3
+        or (row.get("cross_layer_edit") and files >= 4)
+    )
+    if hard_signal:
+        return 1
+    return 3 if jobs == 1 and files < 4 else 2
+
+
 COMPILE_SYNTAX_EASY_LOG_RE = re.compile(
     r"(?:cannot find (?:value|type|function|symbol)|TS23(?:04|22|39|45)|"
     r"undefined:\s+\w+|SyntaxError:|IndentationError:|ImportError:|NameError:|"
@@ -1649,7 +1720,7 @@ def collect(*, publish=True):
                 if resolved_stars < min(500, req_stars) or resolved_stars < req_stars:
                     excluded_low_stars += 1
                     continue
-            if max_per_repo > 0 and accepted_by_repo.get(repo_cf, 0) >= max_per_repo:
+            if max_per_repo > 0 and accepted_by_repo.get(repo_cf, 0) >= hard_repo_max_accepted(repo_cf, policy):
                 excluded_repo_cap += 1
                 continue
             if exclude_tier2 and src_type.startswith("pr_"):
@@ -1741,6 +1812,10 @@ def collect(*, publish=True):
         item["_paths"].update(substantive_files or changed_map.keys())
         file_count = max(len(changed_map), len(substantive_files))
         item["changed_files_count"] = max(item.get("changed_files_count", 0), file_count)
+        item["ci_job_count"] = max(
+            int(item.get("ci_job_count", 0) or 0),
+            sum(len(w.get("jobs") or ()) for w in (task.get("workflows") or ()) if isinstance(w, dict)),
+        )
         cross_layer = bool(
             task.get("cross_layer_edit")
             or (any(CI_BUILD_CONFIG_RE.search(p) for p in substantive_files)
@@ -2286,9 +2361,14 @@ def run_review_queue(follow):
                     or bool(r.get("seesaw"))
                 )
 
+            hard_policy = read(STORE / "policy.json") if (STORE / "policy.json").is_file() else {}
             ordered_ready = sorted(
                 queue["build_ready"],
-                key=lambda r: (0 if _is_stier_row(r) else 1, -int(r.get("non_test_lines_count") or 0)),
+                key=lambda r: (
+                    hard_multi_job_priority_tier(r, policy=hard_policy),
+                    0 if _is_stier_row(r) else 1,
+                    -int(r.get("non_test_lines_count") or 0),
+                ),
             )
             for row in ordered_ready:
                 key = (pair_key(row), tuple(sorted(row["workflows"])))
@@ -2313,7 +2393,11 @@ def run_review_queue(follow):
             # `no_src -> insufficient / awaiting_source` deadlock on 500-2000L PRs!).
             stier_pending = sorted(
                 [r for r in queue.get("pending_causal_review", ()) if _is_stier_row(r)],
-                key=lambda r: (not bool(r.get("multi_failed_jobs")), -int(r.get("non_test_lines_count") or 0)),
+                key=lambda r: (
+                    hard_multi_job_priority_tier(r, policy=hard_policy),
+                    not bool(r.get("multi_failed_jobs")),
+                    -int(r.get("non_test_lines_count") or 0),
+                ),
             )
             for row in stier_pending:
                 if len(running) >= source_workers:
