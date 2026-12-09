@@ -3405,6 +3405,7 @@ fi
 CWCI_WARM_REPAIR
 warm_checkout 900 /_rec/warm-repair.sh || {{ [ ! -f /_rec/repo/gradlew ] || exit 1; }}
 [ ! -d /etc/cwci-xdg/pnpm ] || export XDG_CONFIG_HOME=/etc/cwci-xdg
+git -C /_rec/repo clean -ffdx 2>/dev/null || true
 git -C /_rec/repo checkout -- . 2>/dev/null || true
 if [ -d /_cwci_stage/norm_local_actions ]; then
   mkdir -p /_rec/repo/.github/actions

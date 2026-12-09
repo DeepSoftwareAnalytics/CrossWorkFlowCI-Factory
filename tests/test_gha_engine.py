@@ -4134,6 +4134,7 @@ jobs:
         self.assertIn("_run_serialized_docker_commit(commit_cmd, timeout=1500", gp_src)
         self.assertIn('_hsg_policy.get("hard_source_gate", True)', gp_src)
         self.assertIn("CWCI_MAX_PRIORITY_BUILD_SEC", gp_src)
+        self.assertIn("git -C /_rec/repo clean -ffdx", gp_src)
 
 
 if __name__ == "__main__":
