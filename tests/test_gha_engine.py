@@ -4077,6 +4077,9 @@ jobs:
         self.assertIn("CWCI_MAX_NON_PRIORITY_BUILD_SEC", gp_src)
         self.assertIn("refs/remotes/origin/main", gp_src)
         self.assertIn("--retry-all-errors", gp_src)
+        self.assertIn("python[-_ ]?version|requires-python|UV_PYTHON", gp_src)
+        self.assertIn("ENV UV_PYTHON=", gp_src)
+        self.assertIn("cadquery-ocp", gp_src)
         pkg_src = (
             Path(__file__).resolve().parents[1] / "cwci" / "packager.py"
         ).read_text(encoding="utf-8")

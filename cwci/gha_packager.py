@@ -539,6 +539,9 @@ def detect_repo_ecosystems(
         apt_pkgs.add("xvfb")
         if re.search(r"\b(?:vulkan|lavapipe)\b", wf_blob, re.I):
             apt_pkgs.update(("mesa-vulkan-drivers", "libvulkan1"))
+    pyproj_txt = _git_show_text(repo_git, sha, "pyproject.toml", 65536) if "pyproject.toml" in fset else ""
+    if re.search(r"\b(?:libgl1|libGL\.so|cadquery-ocp|ocp-vscode|build123d|opencv-python|pyvista|\bvtk\b)\b", wf_blob + "\n" + pyproj_txt, re.I):
+        apt_pkgs.update(("libgl1", "libglu1-mesa", "libglib2.0-0", "libxrender1"))
     php_version = "8.3"
     if has_php:
         comp_txt = _git_show_text(repo_git, sha, "composer.json", 65536) if "composer.json" in fset else ""
@@ -719,7 +722,8 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
             "_CWCI_MPVS=$({ "
             "if [ -f .python-version ]; then sed -E 's/#.*//; s/^[[:space:]]+//; s/[[:space:]]+$//' .python-version | "
             "grep -xE '3\\.(10|11|12|13|14)(\\.[0-9]+)?'; fi; "
-            "grep -hoE '3\\.(10|11|12|13|14)(\\.[0-9]+)?' .github/workflows/*.yml .github/workflows/*.yaml pyproject.toml 2>/dev/null; "
+            "grep -hiE 'python[-_ ]?version|requires-python|UV_PYTHON' .github/workflows/*.yml .github/workflows/*.yaml pyproject.toml 2>/dev/null | "
+            "grep -oE '3\\.(10|11|12|13|14)(\\.[0-9]+)?'; "
             "} | sort -u); "
             "for _mpv in $_CWCI_MPVS; do "
             "(UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python UV_PYTHON_DOWNLOADS=automatic timeout 180 uv python install \"$_mpv\" || true); done; "
@@ -1323,6 +1327,7 @@ def generate_gha_dockerfile(
         env_lines.append("ENV JAVA_HOME=/opt/java/openjdk")
     if "python" in tools:
         env_lines.append("ENV VIRTUAL_ENV=/opt/venv")
+        env_lines.append(f"ENV UV_PYTHON={tools['python']}")
     common.extend(env_lines)
 
     warm_sh = _build_warm_script(eco)
