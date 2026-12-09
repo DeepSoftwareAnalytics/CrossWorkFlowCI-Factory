@@ -1671,7 +1671,7 @@ jobs:
             self.assertIn('CWCI_GHA_ENABLE_OFFICIAL_TESTS_OVERLAY", "0"', pkg_src)
             rec_src = inspect.getsource(gha_packager.record_once_freeze_image)
             self.assertIn("max(5400,", rec_src)
-            self.assertIn("timeout=900", rec_src)
+            self.assertIn("timeout=1500", rec_src)
 
     def test_v612_airgap_verifier_internal_bridge_and_hard_topology_bonus(self) -> None:
         from cwci.gha_engine.runner_engine import EnginePaths, ensure_airgap_docker_shim
@@ -4130,6 +4130,8 @@ jobs:
         ).read_text(encoding="utf-8")
         self.assertIn('"All Workflows finished successfully" not in rc_txt', gp_src)
         self.assertIn("docker\\s+(?:compose|buildx?|run|push|pull)\\b", gp_src)
+        self.assertIn("/opt/cargo-target/llvm-cov-target", gp_src)
+        self.assertIn("_run_serialized_docker_commit(commit_cmd, timeout=1500", gp_src)
 
 
 if __name__ == "__main__":

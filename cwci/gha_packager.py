@@ -3683,6 +3683,8 @@ if os.path.isfile(gm):
                 break
 PY_STAGE_SUBMODS
 rm -rf /app /_rec /_work /github /tmp/* /tmp/.[!.]* /var/tmp/* /root/.bash_history /root/.gitconfig /root/.aspnet /var/cache/apt/archives/* 2>/dev/null || true
+rm -rf /opt/cargo-target/llvm-cov-target /opt/cargo-target/*/incremental /opt/cargo-target/*/*/incremental 2>/dev/null || true
+find /opt/cargo-target -maxdepth 4 \\( -name '*.profraw' -o -name '*.profdata' \\) -delete 2>/dev/null || true
 if [ -e /_rec ] || [ -e /_work ] || [ -e /github ]; then
   sleep 1
   rm -rf /_rec /_work /github 2>/dev/null || true
@@ -3800,11 +3802,11 @@ echo "[cwci-record-once] Zero-leak assertions PASSED (orphan baseline commit=1, 
             if SAFE_ENV_KEY_RE.match(ek) and ek not in FORBIDDEN_ENV_KEYS and "\n" not in str(ev):
                 commit_cmd.extend(["--change", f"ENV {ek}={ev}"])
         commit_cmd.extend([cname, final_tag])
-        res = _run_serialized_docker_commit(commit_cmd, timeout=900, log=log)
+        res = _run_serialized_docker_commit(commit_cmd, timeout=1500, log=log)
         if res.returncode != 0:
             log.write(f"[cwci-record-once] docker commit attempt 1 failed (rc={res.returncode}): {(res.stderr or '')[:400]}\n")
             time.sleep(3)
-            res = _run_serialized_docker_commit(commit_cmd, timeout=900, log=log)
+            res = _run_serialized_docker_commit(commit_cmd, timeout=1500, log=log)
             if res.returncode != 0:
                 log.write(f"[cwci-record-once] docker commit attempt 2 failed (rc={res.returncode}): {(res.stderr or '')[:400]}\n")
                 raise subprocess.CalledProcessError(res.returncode, commit_cmd, output=res.stdout, stderr=res.stderr)
@@ -4062,7 +4064,7 @@ echo "[cwci-inc-repair] Thin overlay + zero-leak assertions PASSED."
             if SAFE_ENV_KEY_RE.match(ek) and ek not in FORBIDDEN_ENV_KEYS and "\n" not in str(ev):
                 commit_cmd.extend(["--change", f"ENV {ek}={ev}"])
         commit_cmd.extend([cname, final_tag])
-        res = _run_serialized_docker_commit(commit_cmd, timeout=900, log=log)
+        res = _run_serialized_docker_commit(commit_cmd, timeout=1500, log=log)
         if res.returncode != 0:
             raise subprocess.CalledProcessError(res.returncode, commit_cmd, output=res.stdout, stderr=res.stderr)
         image_id = res.stdout.strip()
