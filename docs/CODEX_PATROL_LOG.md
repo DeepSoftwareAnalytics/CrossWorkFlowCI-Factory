@@ -713,7 +713,6 @@ origin/main 与双机代码均为 5adc40e。双机各 284 项单测全部通过�
 - 2026-12-09 15:42:01 UTC+08:00 | remote MemTensor/memmy-agent@63b5fabb..473a19b1 | building | repair=None feasible=None | memtensor-memmy-agent-63b5fabb-473a19b1-042bc46f5f-gha nop_offline_env_error nop=0.0 oracle=0.0
 - 2026-12-09 15:42:01 UTC+08:00 | remote Fei-Craft/DS-Bot@ac3c2fe8..6607882a | queued | repair=None feasible=None | fei-craft-ds-bot-ac3c2fe8-6607882a-9823c5c6cf-gha nop_offline_env_error nop=0.0 oracle=0.0
 - 2026-12-09 15:42:01 UTC+08:00 | remote Remote reset stale: legacy:TanStack/db@183987fb
-
 - 2026-12-09 15:57:01 UTC+08:00 | published L/R 26/26 | builds 12/4 | unbuilt 73/101 | new unbuilt with source 21/76 | local free 372.0 GiB | eval containers 0 | alerts local_admission_failures(10), remote_admission_failures(15), remote_dind_ram_low:4.6G, git_head_mismatch:local=7c0af60 vs remote=87f7937
 - 2026-12-09 15:57:01 UTC+08:00 | local HelixDB/helix-db@054eebbe..38fbb91d | build_failed | repair=1 feasible=True | helixdb-helix-db-054eebbe-38fbb91d-408b1ca648-gha nop_offline_env_error nop=0.0 oracle=0.0
 - 2026-12-09 15:57:01 UTC+08:00 | local Local reset stale: legacy:Lumiwealth/lumibot@cdb1f50f, legacy:Lumiwealth/lumibot@04460166, legacy:ai-dynamo/dynamo@aad28bed
