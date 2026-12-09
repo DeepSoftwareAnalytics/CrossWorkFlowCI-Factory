@@ -1729,17 +1729,20 @@ def run_image_queue(follow, *, workers_override=None, boost=False):
                 is_salvage = bool(row.get("salvage_override"))
                 if not is_salvage and not core.repo_in_shard(row["repository"]):
                     continue
-                min_b_lines = int(os.environ.get("CWCI_MIN_BUILD_NON_TEST_LINES", "80") or 0)
+                _hf_v2_b = os.environ.get("CWCI_HARD_FUNNEL_V2", "").strip().lower() in ("1", "true", "yes")
+                _default_min_l = "35" if _hf_v2_b else "80"
+                min_b_lines = int(os.environ.get("CWCI_MIN_BUILD_NON_TEST_LINES", _default_min_l) or 0)
                 min_b_files = int(os.environ.get("CWCI_MIN_BUILD_NON_TEST_FILES", "2") or 0)
                 if not is_salvage and row.get("non_test_lines_count") is not None and min_b_lines > 0 and int(row.get("non_test_lines_count") or 0) < min_b_lines:
                     continue
                 if not is_salvage and row.get("non_test_files_count") is not None and min_b_files > 0 and int(row.get("non_test_files_count") or 0) < min_b_files:
                     continue
-                # Triple-fail historical filter: zero-test-edit (`tL==0`) + single-job + non-kernel + <350L tasks
-                # historically pass 100% across all 3 GLM-5.3 settings; skip to reserve build slots for harder tasks.
+                # Triple-fail historical filter: disabled when CWCI_HARD_FUNNEL_V2=1 so sea-orm-caliber
+                # (0/0/1, 56L, tL=0) pure-source-fix hard tasks are never skipped.
+                _skip_zero_test_default = "0" if _hf_v2_b else "1"
                 if (
                     not is_salvage
-                    and os.environ.get("CWCI_SKIP_ZERO_TEST_SINGLE_JOB_EASY", "1") == "1"
+                    and os.environ.get("CWCI_SKIP_ZERO_TEST_SINGLE_JOB_EASY", _skip_zero_test_default) == "1"
                     and row.get("test_lines_count") is not None
                     and int(row.get("test_lines_count") or 0) == 0
                     and not row.get("multi_failed_jobs")

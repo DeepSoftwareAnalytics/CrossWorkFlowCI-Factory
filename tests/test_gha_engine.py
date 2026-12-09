@@ -3288,6 +3288,32 @@ class TestGhaPackagerLinterAndGC(unittest.TestCase):
             self.assertGreaterEqual(removed, 2)
             self.assertGreaterEqual(freed, 2 * 1024 * 1024)
 
+    def test_v768_hard_funnel_v2_rescues_sea_orm_and_blocks_fake_big_patches(self) -> None:
+        from cwci import auditor
+
+        # sea-orm caliber (0/0/1, 3 files, 56 lines, golden domain) MUST pass hard_funnel_v2
+        sea_orm_changed = {"src/entity/query.rs": 22, "src/driver/sqlx.rs": 20, "src/schema/mod.rs": 14}
+        self.assertFalse(auditor.hard_source_gate("seaql/sea-orm", sea_orm_changed, hard_funnel_v2=False))
+        self.assertTrue(auditor.hard_source_gate("seaql/sea-orm", sea_orm_changed, hard_funnel_v2=True))
+
+        # 2-file precision core engine bug (40L) in golden domain MUST pass hard_funnel_v2
+        gorm_changed = {"callbacks/query.go": 22, "clause/where.go": 18}
+        self.assertTrue(auditor.hard_source_gate("go-gorm/gorm", gorm_changed, hard_funnel_v2=True))
+
+        # Fake big patches (awesome-*, faker*, mechanical fan-out) MUST STILL be rejected under hard_funnel_v2
+        self.assertFalse(auditor.hard_source_gate("faker-js/faker", {"src/a.ts": 100, "src/b.ts": 100, "src/c.ts": 100}, hard_funnel_v2=True))
+        self.assertFalse(auditor.hard_source_gate("quemsah/awesome-claude-plugins", {"src/a.py": 80, "src/b.py": 80, "src/c.py": 80}, hard_funnel_v2=True))
+        self.assertFalse(auditor.hard_source_gate("seaql/sea-orm", {f"src/a{i}.rs": 8 for i in range(15)}, hard_funnel_v2=True))
+
+        # Non-golden repo with 3 files / 65 lines passes hard_funnel_v2, but tiny 2 files / 30 lines is rejected
+        self.assertTrue(auditor.hard_source_gate("org/real-app", {"src/a.py": 25, "src/b.py": 22, "src/c.py": 18}, hard_funnel_v2=True))
+        self.assertFalse(auditor.hard_source_gate("org/real-app", {"src/a.py": 15, "src/b.py": 15}, hard_funnel_v2=True))
+
+        # Compile/syntax-only easy error regex matches obvious 1/1/1 compiler errors, not semantic assertion failures
+        self.assertIsNotNone(auditor.COMPILE_SYNTAX_EASY_LOG_RE.search("error[E0425]: cannot find value `foo` in this scope"))
+        self.assertIsNotNone(auditor.COMPILE_SYNTAX_EASY_LOG_RE.search("src/app.ts(12,5): error TS2322: Type 'string' is not assignable"))
+        self.assertIsNone(auditor.COMPILE_SYNTAX_EASY_LOG_RE.search("AssertionError: expected transaction isolation level SERIALIZABLE, got READ COMMITTED"))
+
 
 if __name__ == "__main__":
     unittest.main()

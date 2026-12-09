@@ -992,11 +992,19 @@ apache/datafusion duckdb/duckdb astral-sh/ruff go-gorm/gorm
 """.split())
 
 
+COMPILE_SYNTAX_EASY_LOG_RE = re.compile(
+    r"(?:cannot find (?:value|type|function|symbol)|TS23(?:04|22|39|45)|"
+    r"undefined:\s+\w+|SyntaxError:|IndentationError:|ImportError:|NameError:|"
+    r"expected \d+ arguments?, found \d+|error\[E0(?:425|412|433|308|061)\])",
+    re.I,
+)
+
+
 def golden_domain(repo, paths):
     return repo.casefold() in GOLDEN_PROJECTS or any(CORE_ENGINE_PATH_RE.search(p) for p in paths)
 
 
-def hard_source_gate(repo, changed, patch=None):
+def hard_source_gate(repo, changed, patch=None, *, hard_funnel_v2: bool = False):
     """Production intake floor. Count only effective source edits with positive evidence."""
     name = repo.casefold().split("/")[-1]
     if name.startswith(("awesome-", "faker")):
@@ -1005,7 +1013,13 @@ def hard_source_gate(repo, changed, patch=None):
              and CODE.search(p) and not TESTFILE.search(p) and not BOILERPLATE_EXAMPLE_PATH_RE.search(p)}
     golden = golden_domain(repo, files)
     counts = [changed[p] for p in files]
-    if len(files) < (3 if golden else 4) or sum(counts) < (80 if golden else 150):
+    if hard_funnel_v2:
+        min_f = 2 if golden else 3
+        min_l = 35 if golden else 60
+    else:
+        min_f = 3 if golden else 4
+        min_l = 80 if golden else 150
+    if len(files) < min_f or sum(counts) < min_l:
         return False
     if len(counts) >= 12 and median(counts) < 10:
         return False
@@ -1021,9 +1035,9 @@ def hard_source_gate(repo, changed, patch=None):
                 if edits:
                     groups.setdefault((Path(path).name, edits), []).append(changed[path])
         duplicated = sum(sum(values) - max(values) for values in groups.values())
-        if duplicated and sum(counts) - duplicated < 60:
+        if duplicated and sum(counts) - duplicated < (35 if hard_funnel_v2 else 60):
             return False
-    return passes_minimal_fix_breadth_gate(files, changed)
+    return passes_minimal_fix_breadth_gate(files, changed, allow_two_file=(hard_funnel_v2 and golden))
 
 
 def passes_minimal_fix_breadth_gate(
@@ -1053,8 +1067,8 @@ def passes_minimal_fix_breadth_gate(
     # — tuned for 60-70% frontier pass rate (30-40% genuine 0/0/0 & 0/0/1) while still blocking 1-file + 2-line import ripples.
     if total_core >= 60 and len(core_counts) >= 2 and tail_after_top1 >= 15 and core_counts[1] >= 5:
         return True
-    # Allow deep compiler/VM/DB/async-kernel 2-file invariants (>=50L total, >=12L outside top-1)
-    if allow_two_file and total_core >= 50 and len(core_counts) >= 2 and tail_after_top1 >= 12 and core_counts[1] >= 5:
+    # Allow deep compiler/VM/DB/async-kernel 2-file invariants (>=35L total, >=12L outside top-1)
+    if allow_two_file and total_core >= 35 and len(core_counts) >= 2 and tail_after_top1 >= 12 and core_counts[1] >= 5:
         return True
     # Otherwise require >=3 coupled substantive files (>=8L each) where top-1 does NOT contain everything
     if substantive_cnt < 3 or tail_after_top1 < 20:
@@ -1584,8 +1598,12 @@ def collect(*, publish=True):
                 )
             )
         )
+        hard_funnel_v2 = bool(
+            policy.get("hard_funnel_v2")
+            or os.environ.get("CWCI_HARD_FUNNEL_V2", "").strip().lower() in ("1", "true", "yes")
+        )
         if repair_id not in accepted_keys:
-            if policy.get("hard_source_gate") and not hard_source_gate(repo_cf, changed_map):
+            if policy.get("hard_source_gate") and not hard_source_gate(repo_cf, changed_map, hard_funnel_v2=hard_funnel_v2):
                 excluded_few_files += 1
                 continue
             if repo_cf in policy_exclude_repos:
@@ -1740,6 +1758,8 @@ def collect(*, publish=True):
             if dr is not None:
                 prev_dr = item.get("log_patch_disjoint_ratio")
                 item["log_patch_disjoint_ratio"] = dr if prev_dr is None else max(float(prev_dr), float(dr))
+            if COMPILE_SYNTAX_EASY_LOG_RE.search(log_txt):
+                item["compile_syntax_easy_log"] = True
         item["num_commits"] = max(int(item.get("num_commits", 1) or 1), int(task.get("num_commits", 1) or 1))
         item["ci_job_duration_sec"] = max(float(item.get("ci_job_duration_sec", 0.0) or 0.0), cand_ci_dur)
         total_chg = int(task.get("total_changes", 0) or sum(changed_map.values()) or (ceiling or 0))
@@ -1791,6 +1811,25 @@ def collect(*, publish=True):
             item["hard_categories"],
             accepted_by_category=accepted_by_category,
         )
+        _hf_v2 = bool(
+            policy.get("hard_funnel_v2")
+            or os.environ.get("CWCI_HARD_FUNNEL_V2", "").strip().lower() in ("1", "true", "yes")
+        )
+        if _hf_v2:
+            if item.get("golden_domain"):
+                total_score = round(total_score + 5.0, 2)
+                breakdown["golden_domain_boost"] = 5.0
+            _dr = item.get("log_patch_disjoint_ratio")
+            if _dr is not None and float(_dr) >= 0.5:
+                total_score = round(total_score + 4.0, 2)
+                breakdown["high_indirection_boost"] = 4.0
+            if (
+                item.get("compile_syntax_easy_log")
+                and int(item.get("fail_streak", 1) or 1) <= 1
+                and (_dr is None or float(_dr) < 0.3)
+            ):
+                total_score = round(total_score - 6.0, 2)
+                breakdown["compile_syntax_easy_penalty"] = -6.0
         item["priority_score"] = total_score
         item["hard_score"] = total_score
         item["ci_signal_score"] = float(breakdown.get("ci_signal_score", 0.0) or 0.0)
@@ -1887,19 +1926,29 @@ def collect(*, publish=True):
                         queue = "excluded_outside_scope"
         if rule_only_intake and queue == "pending_causal_review":
             # Zero-LLM fast track (Screw 1): golden-domain tasks that passed hard_source_gate promote directly;
-            # non-golden leaf/app repos must ALSO carry a hard CI topology signal to block easy single-job apps.
+            # non-golden leaf/app repos must ALSO carry a hard CI topology or high-indirection signal.
+            _hf_v2_q = bool(
+                policy.get("hard_funnel_v2")
+                or os.environ.get("CWCI_HARD_FUNNEL_V2", "").strip().lower() in ("1", "true", "yes")
+            )
+            _dr_q = row.get("log_patch_disjoint_ratio")
             has_hard_ci_signal = bool(
                 row.get("multi_failed_jobs")
                 or streak >= 2
                 or row.get("has_service_sidecar")
+                or (_hf_v2_q and _dr_q is not None and float(_dr_q) >= 0.5)
             )
             if row.get("golden_domain") or has_hard_ci_signal:
                 queue = "build_ready"
             else:
                 queue = "excluded_simple"
         # Hard floor on non-accepted build_ready tasks: block tiny tasks even if LLM said hard,
-        # while preserving verdaccio-caliber (127L) multi-job / service-sidecar / deep-kernel monsters.
+        # while preserving verdaccio-caliber (127L) and sea-orm-caliber (56L, golden) monsters.
         if queue == "build_ready" and pair_key(row) not in accepted_keys and (nt_lines > 0 or nt_files > 0):
+            _hf_v2_f = bool(
+                policy.get("hard_funnel_v2")
+                or os.environ.get("CWCI_HARD_FUNNEL_V2", "").strip().lower() in ("1", "true", "yes")
+            )
             meets_ultra_floor = bool(
                 (nt_lines >= 150 and nt_files >= 4)
                 or (
@@ -1908,7 +1957,9 @@ def collect(*, publish=True):
                     and nt_files >= 3
                 )
             )
-            if policy.get("hard_source_gate"):
+            if _hf_v2_f:
+                meets_ultra_floor = (nt_lines >= 35 and nt_files >= 2) if row.get("golden_domain") else (nt_lines >= 60 and nt_files >= 3)
+            elif policy.get("hard_source_gate"):
                 meets_ultra_floor = (nt_lines >= 80 and nt_files >= 3) if row.get("golden_domain") else (nt_lines >= 150 and nt_files >= 4)
             if not meets_ultra_floor:
                 queue = "excluded_simple"
