@@ -1,0 +1,832 @@
+diff --git a/.cursor/rules/netmaker-acls.mdc b/.cursor/rules/netmaker-acls.mdc
+index e38d5f3..b93ceb6 100644
+--- a/.cursor/rules/netmaker-acls.mdc
++++ b/.cursor/rules/netmaker-acls.mdc
+@@ -1,6 +1,6 @@
+ ---
+ description: Netmaker ACL model — user devices vs resources, egress/exit enforcement, NM-356 constraints
+-globs: logic/acls*.go,logic/peers.go,logic/user_owned_device*.go,logic/exit_node*.go,logic/egress.go,pro/logic/acls.go,pro/logic/user_device_acls*.go,pro/logic/posture_check*.go,pro/initialize.go,controllers/acls.go,controllers/device.go,controllers/egress.go
++globs: logic/acls*.go,logic/peers.go,logic/relay.go,logic/bypass_egress_routes*.go,logic/user_owned_device*.go,logic/exit_node*.go,logic/egress.go,pro/logic/acls.go,pro/logic/user_device_acls*.go,pro/logic/posture_check*.go,pro/initialize.go,controllers/acls.go,controllers/device.go,controllers/egress.go
+ alwaysApply: false
+ ---
+ 
+@@ -25,7 +25,7 @@ Goal: keep **host-backed user devices** governed by **user policies**, never by
+ 1. **Legacy RAC** — `ExtClient` with `RemoteAccessClientID`, modeled as static user nodes (`IsStatic` + `IsUserNode`).
+ 2. **Host-backed user device (NM-356)** — real WireGuard node on a host with `schema.Host.OwnerUsername`.
+    - Detect: `IsUserOwnedDevice(n)` → `!IsStatic && !IsUserNode && NodeOwnerUsername(n) != ""`.
+-   - Ownership: `Host.OwnerUsername` → often copied to `node.OwnerID` via `attachUserOwnedDeviceMetadata` (API/preload). If Host is not preloaded, set `OwnerID` from the host you already have.
++   - Ownership: `Host.OwnerUsername` → often copied to `node.OwnerID` via `attachUserOwnedDeviceMetadata` (API/preload). If Host is not preloaded, set `OwnerID` from the host you already have (`ensureUserDeviceOwnerID` on peer-update paths that need `PeerAllowed`).
+    - **Never** convert user devices into fake static/RAC nodes for ACL.
+    - **Never** set `IsUserNode=true` on host-backed devices (breaks posture / device ACL paths).
+ 
+@@ -87,9 +87,17 @@ Goal: keep **host-backed user devices** governed by **user policies**, never by
+ - `postureCheckAppliesToSubject`: Tags `*` (All Resources) matches **infra hosts only** (`Username == ""`). Host-backed user devices and RAC (`IsUser` / `Username` set) match via **UserGroups** (All Users), not All Resources.
+ - Do not set `IsUser=true` on host-backed devices; they keep the host evaluation path (`AutoUpdate`, MDM/EDR) but still attach owner groups.
+ 
+-### Ingress gateway FwRules
++### Ingress gateway FwRules / user device ↔ extclient
+ 
+ - `GetFwRulesOnIngressGateway`: skip granting mesh range to relayed user devices under default device policy; use `GetFwRulesForUserDevicesOnGw` for user-policy-based rules.
++- **All user devices on the network**, not only `RelayedBy` — host-backed devices peer with the ingress directly (no `IngressGatewayID`).
++- User device ↔ static/tagged extclient peering: `IsUserAllowedToCommunicate` treats the **ingress** as allowed when any attached **non-RAC** extclient matches the user policy (`userAllowedToAnyExtClientOnIngress`), so AllowedIPs via that gateway work when the policy only names tags/ClientIDs.
++- User device ↔ **relayed** resource: relayed peers are not kept as direct WG peers. `PeerAllowed` must allow the **RelayedBy** when the user may reach any of its `RelayedNodes` (`userAllowedViaRelayPeer`). `RelayedAllowedIPs` for user-device viewers only includes RelayedNodes the owner may reach.
++- User device that is **itself** relayed must still **retain** ACL-allowed non-relayed gateways/relays (`shouldRetainPeerDespiteRelay` + `IsUserOwnedDevice`). Stripping those yields an empty peer list for simple user→gateway policies.
++- **Return path (relayed site → user device):** the relayed node does not keep the user as a direct peer. `GetAllowedIpsForRelayed` (on the RelayedBy peer) must advertise the user overlay `/32`/`/128` when `PeerAllowed` says yes. Skip under RelayedBy **only** when `canBypassForceDirectPeer` keeps that client as a direct peer of the site; a **relayed** site cannot keep the client direct — omitting them orphans return traffic (ping relay OK, ping relayed fails).
++- When an extclient is allowed, also emit FwRules for its **`ExtraAllowedIPs`** (additional CIDRs behind the client) — overlay `/32` alone is not enough. Same idea as device-policy `GetFwRulesForNodeAndPeerOnGw`.
++- Routing side (already via `GetExtPeers` / `getExtpeersExtraRoutes` + `extClientEgressAllowed` → `PeerAllowed` for user devices): ExtraAllowedIPs must appear on the ingress peer’s AllowedIPs / EgressRoutes for the user device when access is granted.
++- Leave RAC `GetFwRulesForUserNodesOnGw` alone unless the task explicitly requires RAC changes; host-backed path is `GetFwRulesForUserDevicesOnGw` in `pro/logic/user_device_acls.go`.
+ 
+ ## Defaults cheat sheet
+ 
+@@ -108,14 +116,16 @@ Goal: keep **host-backed user devices** governed by **user policies**, never by
+ | Peer AllowAll / FwUpdate gating | `logic/peers.go` + `NetworkHasUserDevices` |
+ | Exit list/select ACL | `deviceMaySelectExitNode` in `logic/exit_node.go` |
+ | Peer allow / ownership | `logic/user_owned_device.go`, `pro/logic/acls.go` (`IsUserAllowedToCommunicate`) |
++| Relayed AllowedIPs / return path under RelayedBy | `logic/relay.go` (`GetAllowedIpsForRelayed`, `RelayedAllowedIPs`, `canBypassForceDirectPeer`) |
++| User device ↔ tagged/static extclient + ExtraAllowedIPs | `GetFwRulesForUserDevicesOnGw`, `userAllowedToAnyExtClientOnIngress`, `extClientEgressAllowed` / `GetExtPeers` |
+ | Wire hooks | `pro/initialize.go` only (assign vars; don’t duplicate impl in CE) |
+ 
+ ## Testing expectations
+ 
+-- Targeted tests exist in `logic/acls_user_device_test.go`, `pro/logic/user_device_acls_test.go`, `logic/exit_node_test.go`.
+-- Prefer small table/unit tests around helpers (drop user devices from `*`, no default-route site-to-site sources, exit picker ignores All Resources for user devices, IP-restricted user-device egress dst).
++- Targeted tests exist in `logic/acls_user_device_test.go`, `pro/logic/user_device_acls_test.go`, `pro/logic/user_device_extclient_test.go`, `logic/exit_node_test.go`.
++- Prefer small table/unit tests around helpers (drop user devices from `*`, no default-route site-to-site sources, exit picker ignores All Resources for user devices, IP-restricted user-device egress dst, user-device → tagged extclient + ExtraAllowedIPs on ingress FwRules).
+ - Avoid full `TestCheckPorts` / hanging host-create suites when iterating.
+-- After behavior changes that affect live firewall: verify on the **egress/routing host** `FwUpdate` (`allow_all`, `#user-device` rule `src`/`dst`, absence of `0.0.0.0/0 → egress LAN`).
++- After behavior changes that affect live firewall: verify on the **egress/routing host** `FwUpdate` (`allow_all`, `#user-device` rule `src`/`dst`, absence of `0.0.0.0/0 → egress LAN`); for extclients also check **ingress** `IngressInfo.Rules` include user-device → overlay and → ExtraAllowedIPs.
+ 
+ ## Anti-patterns (seen in NM-356)
+ 
+@@ -125,6 +135,12 @@ Goal: keep **host-backed user devices** governed by **user policies**, never by
+ - Assuming egress routing membership is only `e.Nodes` (ignore `e.Tags`).
+ - Letting All Resources drive exit-node UI or user-device egress allow-all.
+ - Broad rewrites of RAC paths “while we’re here.”
++- Restricting `GetFwRulesForUserDevicesOnGw` to `RelayedBy` only (misses direct-peered user devices → extclients).
++- Allowing an extclient overlay IP but omitting its **`ExtraAllowedIPs`** on ingress FwRules / peer AllowedIPs.
++- Requiring the ingress node itself in the user-policy destination list when the policy already grants a tagged/static extclient on that ingress.
++- Removing a relayed destination as a direct peer without allowing RelayedBy for the user device (empty peer list).
++- Omitting ACL-allowed user devices from `GetAllowedIpsForRelayed` on a relayed site (user `/32` missing on RelayedBy → forward via relay works, return fails).
++- Skipping bypass clients under RelayedBy when `!canBypassForceDirectPeer` (inverted gate — orphans clients the site cannot keep direct).
+ 
+ ## Quick mental model
+ 
+diff --git a/logic/bypass_egress_routes_test.go b/logic/bypass_egress_routes_test.go
+index 3f1b315..aabb2b1 100644
+--- a/logic/bypass_egress_routes_test.go
++++ b/logic/bypass_egress_routes_test.go
+@@ -212,6 +212,15 @@ func TestCanBypassForceDirectPeer_RelayedSiteBlocksReverseRetain(t *testing.T) {
+ 	assert.False(t, siteAutoRelayedByClient(client, site))
+ 	// Reverse retain uses the same reachability gate.
+ 	assert.False(t, canBypassForceDirectPeer(client, site, siteAutoRelayedByClient(client, site)))
++
++	// GetAllowedIpsForRelayed must only omit the bypass client under RelayedBy when
++	// that client is kept as a direct peer of the site (canBypassForceDirectPeer).
++	// Relayed sites cannot keep the client direct — the client's /32 must ride
++	// RelayedBy so return traffic (e.g. ICMP reply) has a path.
++	skipUnderRelayedBy := PeerAdvertisesSpecificEgress(site) &&
++		canBypassForceDirectPeer(client, site, siteAutoRelayedByClient(client, site))
++	assert.False(t, skipUnderRelayedBy,
++		"relayed site egress must advertise bypass client under RelayedBy")
+ }
+ 
+ func TestFilterEgressDetailsByEgressIDsKeepsOnlyAllowed(t *testing.T) {
+@@ -372,11 +381,74 @@ func TestShouldRetainPeerDespiteRelay_AlternateExitsNeedACL(t *testing.T) {
+ 	assert.False(t, shouldRetainPeerDespiteRelay(otherExit, client, false, false, false, exitIDs),
+ 		"exit must not keep unrelated clients without ACL")
+ 	assert.True(t, shouldRetainPeerDespiteRelay(client, otherExit, false, false, true, exitIDs),
+-		"ACL-allowed alternate exits stay as separate direct peers")
++		"ACL-allowed alternate exits stay as separate direct peers for exit clients")
+ 	assert.True(t, shouldRetainPeerDespiteRelay(otherExit, client, false, false, true, exitIDs),
+ 		"ACL-allowed exit keeps exit clients as direct peers")
+ }
+ 
++func TestShouldRetainPeerDespiteRelay_RelayedNonExitDoesNotKeepExitDirect(t *testing.T) {
++	relayID := uuid.New()
++	exitID := uuid.New()
++	// Manually relayed mesh node — not using an internet exit.
++	node := &models.Node{
++		CommonNode: models.CommonNode{
++			ID:      uuid.New(),
++			Network: "testnet",
++		},
++	}
++	node.IsRelayed = true
++	node.RelayedBy = relayID.String()
++
++	exit := &models.Node{
++		CommonNode: models.CommonNode{
++			ID:      exitID,
++			Network: "testnet",
++		},
++	}
++	exitIDs := map[string]struct{}{exitID.String(): {}}
++	assert.False(t, shouldRetainPeerDespiteRelay(node, exit, false, false, true, exitIDs),
++		"relayed non-exit clients must not keep internet exits as separate peers")
++	assert.False(t, shouldRetainPeerDespiteRelay(exit, node, false, false, true, exitIDs),
++		"exit must not retain unrelated relayed non-exit clients as direct peers")
++}
++
++func TestShouldRetainPeerDespiteRelay_UserDeviceKeepsAllowedGateway(t *testing.T) {
++	relayID := uuid.New()
++	gwID := uuid.New()
++	// User device that is itself relayed (e.g. via exit/auto-relay path) must still
++	// keep an ACL-allowed gateway as a direct peer.
++	userDev := &models.Node{
++		CommonNode: models.CommonNode{
++			ID:      uuid.New(),
++			Network: "testnet",
++		},
++		OwnerID: "abhi",
++	}
++	userDev.IsRelayed = true
++	userDev.RelayedBy = relayID.String()
++	require.True(t, IsUserOwnedDevice(userDev))
++
++	gw := &models.Node{
++		CommonNode: models.CommonNode{
++			ID:      gwID,
++			Network: "testnet",
++		},
++	}
++	assert.True(t, shouldRetainPeerDespiteRelay(userDev, gw, false, false, true, nil),
++		"user device must keep ACL-allowed non-relayed gateway as a direct peer")
++
++	relayedDest := &models.Node{
++		CommonNode: models.CommonNode{
++			ID:      uuid.New(),
++			Network: "testnet",
++		},
++	}
++	relayedDest.IsRelayed = true
++	relayedDest.RelayedBy = gwID.String()
++	assert.False(t, shouldRetainPeerDespiteRelay(userDev, relayedDest, false, false, true, nil),
++		"user device must not force-direct a relayed destination")
++}
++
+ func TestInternetEgressRoutingNodeIDsFromList(t *testing.T) {
+ 	exitA := uuid.New().String()
+ 	exitB := uuid.New().String()
+diff --git a/logic/peers.go b/logic/peers.go
+index 0d6edd2..5bf56b6 100644
+--- a/logic/peers.go
++++ b/logic/peers.go
+@@ -485,8 +485,10 @@ func GetPeerUpdateForHost(ctx context.Context, network string, host *schema.Host
+ 				// CIDRs do not hairpin through the exit. Relayed/auto-relayed site
+ 				// egress is not forced direct — AllowedIPs go via the client's exit
+ 				// on both legs (client→exit and site→client's exit).
+-				// ACL-allowed internet exit routers stay as direct peers so clients can
+-				// reach/probe alternate exits (default routes still only on the selected exit).
++				// Exit clients keep ACL-allowed internet exits as direct peers.
++				// User devices keep ACL-allowed non-relayed gateways/relays even when
++				// the device itself is relayed. Relayed infra nodes do not keep
++				// exits as separate peers.
+ 				if shouldRetainPeerDespiteRelay(&node, &peer, isAutoRelayPeer, unfilteredSpecificEgress, allowedToComm, inetExitRouterIDs) {
+ 					retainDespiteRelay = true
+ 					// fall through to normal peer config
+@@ -1021,10 +1023,14 @@ func GetAllowedIPs(ctx context.Context, node, peer *models.Node, metrics *models
+ 		// mesh peers (including peers auto-relayed by this exit). 0.0.0.0/0 alone is
+ 		// not sufficient when auto-relayed peers must accept return traffic / when
+ 		// default-route handling is separate from overlay.
+-		// Always attach via the selected exit (this peer), even when RelayedBy is
+-		// stale — relayed site-egress AllowedIPs must land here, not on the site's
+-		// own RelayedBy (often another exit/relay).
+-		allowedips = append(allowedips, withoutDefaultRoutes(GetAllowedIpsForRelayed(ctx, node, peer))...)
++		//
++		// Attach when RelayedBy matches this exit, or when the client is still
++		// marked IsRelayed but RelayedBy is stale — GetAllowedIpsForRelayed accepts
++		// InternetExitRoutingNodeID as well. Do not call for InternetGwID-only
++		// fixtures that never entered the relayed path (unit tests without a DB).
++		if node.RelayedBy == peer.ID.String() || node.IsRelayed {
++			allowedips = append(allowedips, withoutDefaultRoutes(GetAllowedIpsForRelayed(ctx, node, peer))...)
++		}
+ 		// handle ingress gateway peers
+ 		if peer.IsIngressGateway {
+ 			extPeers, _, _, err := GetExtPeers(ctx, peer, node, make(map[string]models.PeerIdentity))
+@@ -1067,6 +1073,15 @@ func usesPeerAsInternetExit(node, peer *models.Node) bool {
+ 	return routingNodeID != "" && routingNodeID == peer.ID.String()
+ }
+ 
++// nodeIsInternetExitClient reports whether node is configured to use an internet
++// exit (selected egress and/or legacy InternetGwID), even if RelayedBy is stale.
++func nodeIsInternetExitClient(node *models.Node) bool {
++	if node == nil {
++		return false
++	}
++	return node.SelectedInternetEgressID != "" || node.InternetGwID != ""
++}
++
+ // authorizedEgressDetails keeps only snapshot ranges whose egress the node may use.
+ // Ranges cleared by AddEgressInfoToPeerByAccess stay cleared.
+ func authorizedEgressDetails(ctx context.Context, node, peer *models.Node, eli []schema.Egress, acls []models.Acl, details models.EgressDetails) models.EgressDetails {
+@@ -1189,18 +1204,25 @@ func shouldRetainPeerDespiteRelay(node, peer *models.Node, isAutoRelayPeer bool,
+ 	if usesPeerAsInternetExit(node, peer) || usesPeerAsInternetExit(peer, node) {
+ 		return true
+ 	}
+-	// ACL-allowed internet exit routers stay as direct peers so clients can
+-	// reach/probe every permitted exit. Default routes still only attach via
+-	// usesPeerAsInternetExit.
+-	if allowedToComm && peer != nil {
++	// ACL-allowed internet exit routers stay as direct peers for exit clients
++	// (probe/switch exits). Relayed infra nodes that are not exit clients must
++	// not keep exits as separate peers — those overlays ride RelayedBy.
++	if allowedToComm && peer != nil && nodeIsInternetExitClient(node) {
+ 		if _, ok := inetExitRouterIDs[peer.ID.String()]; ok {
+ 			return true
+ 		}
+ 	}
++	// User devices: if the device itself is relayed (or the peer is flagged
++	// auto-relay), keep ACL-allowed *non-relayed* peers (gateways/relays/exits).
++	// Relayed destinations still go via RelayedBy (peer.IsRelayed → not retained).
++	// Without this, a simple user→gateway policy yields an empty peer list.
++	if allowedToComm && IsUserOwnedDevice(node) && peer != nil && !peer.IsRelayed && !isAutoRelayPeer {
++		return true
++	}
+ 	// Reverse: exit routers keep ACL-allowed clients that use an exit so handshakes work.
+ 	if allowedToComm && node != nil && peer != nil {
+ 		if _, ok := inetExitRouterIDs[node.ID.String()]; ok {
+-			if peer.SelectedInternetEgressID != "" || peer.InternetGwID != "" {
++			if nodeIsInternetExitClient(peer) {
+ 				return true
+ 			}
+ 		}
+diff --git a/logic/relay.go b/logic/relay.go
+index 37276cf..2359ae3 100644
+--- a/logic/relay.go
++++ b/logic/relay.go
+@@ -290,6 +290,17 @@ func RelayedAllowedIPs(ctx context.Context, peer, node *models.Node) []net.IPNet
+ 			return
+ 		}
+ 		GetNodeEgressInfo(&relayedNode, eli, acls)
++		// User devices only receive AllowedIPs for relayed nodes their owner may
++		// reach. Without this, peering with a relay would expose every RelayedNode.
++		if IsUserOwnedDevice(node) {
++			owner := NodeOwnerUsername(node)
++			if owner == "" {
++				return
++			}
++			if ok, _ := IsUserAllowedToCommunicate(ctx, owner, relayedNode); !ok {
++				return
++			}
++		}
+ 		unfilteredSpecific := PeerAdvertisesSpecificEgress(&relayedNode)
+ 		if bypass {
+ 			// Access-filter before deciding whether this relayed node is a
+@@ -400,6 +411,10 @@ func GetAllowedIpsForRelayed(ctx context.Context, relayed, relay *models.Node) (
+ 		if peer.ID == relayed.ID || peer.ID == relay.ID {
+ 			continue
+ 		}
++		// Host-backed user devices need OwnerID for PeerAllowed / user policies.
++		// GetNetworkNodes usually attaches it via Host preload; fill gaps here so
++		// relayed nodes still advertise user overlays under RelayedBy.
++		ensureUserDeviceOwnerID(ctx, &peer)
+ 		// PeerAllowed (not bare IsPeerAllowed) so user devices follow user
+ 		// policies: All Resources must not grant every mesh peer via the relay.
+ 		if !PeerAllowed(ctx, *relayed, peer, defaultPolicy.Enabled) {
+@@ -408,11 +423,10 @@ func GetAllowedIpsForRelayed(ctx context.Context, relayed, relay *models.Node) (
+ 		GetNodeEgressInfo(&peer, eli, acls)
+ 		unfilteredSpecific := PeerAdvertisesSpecificEgress(&peer)
+ 		AddEgressInfoToPeerByAccess(ctx, relayed, &peer, eli, acls, defaultPolicy.Enabled)
+-		// Internet exit routing nodes (and bypass site-egress gateways kept as
+-		// direct peers) must not also appear under the exit — WireGuard AllowedIPs
+-		// are unique across peers. Relayed/auto-relayed site egress is not kept
+-		// direct under bypass, so its AllowedIPs must ride the exit peer.
+-		if _, ok := inetExitRouterIDs[peer.ID.String()]; ok {
++		// Exit clients keep internet exit routers as direct peers — do not also
++		// advertise those overlays under RelayedBy. Non-exit relayed nodes do not
++		// retain exits as separate peers, so exit overlays must ride this relay.
++		if _, ok := inetExitRouterIDs[peer.ID.String()]; ok && nodeIsInternetExitClient(relayed) {
+ 			continue
+ 		}
+ 		isAuto := false
+@@ -427,15 +441,13 @@ func GetAllowedIpsForRelayed(ctx context.Context, relayed, relay *models.Node) (
+ 			canBypassForceDirectPeer(relayed, &peer, isAuto) {
+ 			continue
+ 		}
+-		// Relayed site egress viewing its RelayedBy: bypass exit clients must
+-		// hang under the client's selected exit, not under this relay (unless
+-		// this relay is that exit).
++		// Relayed site egress viewing its RelayedBy: if a bypass client is kept as
++		// a direct peer of this site GW, do not also advertise it under RelayedBy.
++		// When the site is itself relayed it cannot keep that client direct —
++		// the client's overlay must ride RelayedBy for return traffic.
+ 		if PeerAdvertisesSpecificEgress(relayed) && SelectedInternetEgressBypasses(&peer) &&
+-			!canBypassForceDirectPeer(&peer, relayed, siteAutoRelayedByClient(&peer, relayed)) {
+-			clientExit := InternetExitRoutingNodeID(&peer)
+-			if clientExit != "" && clientExit != relay.ID.String() {
+-				continue
+-			}
++			canBypassForceDirectPeer(&peer, relayed, siteAutoRelayedByClient(&peer, relayed)) {
++			continue
+ 		}
+ 		allowedIPs = append(allowedIPs, GetAllowedIPs(ctx, relayed, &peer, nil)...)
+ 	}
+diff --git a/logic/user_owned_device.go b/logic/user_owned_device.go
+index f6a329d..0979ff3 100644
+--- a/logic/user_owned_device.go
++++ b/logic/user_owned_device.go
+@@ -5,6 +5,7 @@ import (
+ 	"errors"
+ 	"net"
+ 
++	"github.com/google/uuid"
+ 	"github.com/gravitl/netmaker/db"
+ 	dbtypes "github.com/gravitl/netmaker/db/types"
+ 	"github.com/gravitl/netmaker/models"
+@@ -108,6 +109,19 @@ func NodeOwnerUsername(n *models.Node) string {
+ 	return n.StaticNode.OwnerID
+ }
+ 
++// ensureUserDeviceOwnerID sets OwnerID from Host.OwnerUsername when missing.
++// Used on peer-update paths that load nodes without a reliable Host preload.
++func ensureUserDeviceOwnerID(ctx context.Context, n *models.Node) {
++	if n == nil || n.OwnerID != "" || n.IsStatic || n.IsUserNode || n.HostID == uuid.Nil {
++		return
++	}
++	h := &schema.Host{ID: n.HostID}
++	if err := h.Get(ctx); err != nil || h.OwnerUsername == "" {
++		return
++	}
++	n.OwnerID = h.OwnerUsername
++}
++
+ // IsUserOwnedDevice reports whether this is a host-backed (non-ExtClient) device
+ // registered to a user. Runtime IsUserNode stays false for these so posture/ACL
+ // device paths remain intact; ownership is the user-policy subject signal.
+@@ -326,11 +340,48 @@ func isAllowedViaUserOwnership(ctx context.Context, node, peer models.Node) bool
+ 		if ok, _ := IsUserAllowedToCommunicate(ctx, owner, peer); ok {
+ 			return true
+ 		}
++		// Relayed destinations are reached via RelayedBy. Allow the relay peer when
++		// the user may reach any node it relays (otherwise removing the relayed
++		// peer as direct leaves the user device with no WireGuard peer at all).
++		if userAllowedViaRelayPeer(ctx, owner, peer) {
++			return true
++		}
+ 	}
+ 	if owner := NodeOwnerUsername(&peer); owner != "" {
+ 		if ok, _ := IsUserAllowedToCommunicate(ctx, owner, node); ok {
+ 			return true
+ 		}
++		if userAllowedViaRelayPeer(ctx, owner, node) {
++			return true
++		}
++	}
++	return false
++}
++
++// userAllowedViaRelayPeer is true when peer relays at least one node that
++// userName may reach under a user policy.
++func userAllowedViaRelayPeer(ctx context.Context, userName string, peer models.Node) bool {
++	if userName == "" {
++		return false
++	}
++	relayedIDs := peer.RelayedNodes
++	if len(relayedIDs) == 0 && len(peer.InetNodeReq.InetNodeClientIDs) > 0 {
++		relayedIDs = peer.InetNodeReq.InetNodeClientIDs
++	}
++	if len(relayedIDs) == 0 && !peer.IsRelay {
++		return false
++	}
++	for _, id := range relayedIDs {
++		if id == "" {
++			continue
++		}
++		relayed, err := getNodeByID(id)
++		if err != nil {
++			continue
++		}
++		if ok, _ := IsUserAllowedToCommunicate(ctx, userName, relayed); ok {
++			return true
++		}
+ 	}
+ 	return false
+ }
+diff --git a/logic/user_owned_device_test.go b/logic/user_owned_device_test.go
+index d74990a..3f6ee61 100644
+--- a/logic/user_owned_device_test.go
++++ b/logic/user_owned_device_test.go
+@@ -2,6 +2,7 @@ package logic
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"testing"
+ 
+ 	"github.com/google/uuid"
+@@ -120,6 +121,45 @@ func TestPeerAllowedSkipsResourcePolicyForUserDevices(t *testing.T) {
+ 		"user device must not fall through to device default when default is off")
+ }
+ 
++func TestPeerAllowed_UserDeviceViaRelayOfAllowedPeer(t *testing.T) {
++	origAllow := IsUserAllowedToCommunicate
++	origGet := getNodeByID
++	t.Cleanup(func() {
++		IsUserAllowedToCommunicate = origAllow
++		getNodeByID = origGet
++	})
++
++	relayedID := uuid.New()
++	relayID := uuid.New()
++	userDev := models.Node{OwnerID: "abhi"}
++	relay := models.Node{
++		CommonNode: models.CommonNode{ID: relayID, Network: "netmaker"},
++	}
++	relay.IsRelay = true
++	relay.RelayedNodes = []string{relayedID.String()}
++
++	getNodeByID = func(id string) (models.Node, error) {
++		if id == relayedID.String() {
++			return models.Node{CommonNode: models.CommonNode{ID: relayedID, Network: "netmaker"}}, nil
++		}
++		return models.Node{}, errors.New("not found")
++	}
++	IsUserAllowedToCommunicate = func(_ context.Context, userName string, peer models.Node) (bool, []models.Acl) {
++		if userName != "abhi" {
++			return false, nil
++		}
++		// Policy grants the relayed node only — not the relay itself.
++		return peer.ID == relayedID, nil
++	}
++
++	if !PeerAllowed(context.Background(), userDev, relay, false) {
++		t.Fatal("user device must peer with RelayedBy when a relayed destination is allowed")
++	}
++	if !userAllowedViaRelayPeer(context.Background(), "abhi", relay) {
++		t.Fatal("expected relay bridge via RelayedNodes")
++	}
++}
++
+ func TestErrUserOwnedInfrastructureRole(t *testing.T) {
+ 	assert.NoError(t, ErrUserOwnedNodeInfrastructureRole(nil))
+ 	assert.NoError(t, ErrUserOwnedHostInfrastructureRole(nil))
+diff --git a/pro/logic/acls.go b/pro/logic/acls.go
+index b7e0bb7..0e5bdfa 100644
+--- a/pro/logic/acls.go
++++ b/pro/logic/acls.go
+@@ -760,9 +760,57 @@ func IsUserAllowedToCommunicate(ctx context.Context, userName string, peer model
+ 	if len(allowedPolicies) > 0 {
+ 		return true, allowedPolicies
+ 	}
++	// Host-backed user devices reach static/tagged extclients through the ingress
++	// gateway. Allow the ingress itself when any attached (non-RAC) extclient is a
++	// policy destination so peering and AllowedIPs via that gateway work.
++	if peer.IsIngressGateway {
++		if ok, policies := userAllowedToAnyExtClientOnIngress(ctx, userName, peer); ok {
++			return true, policies
++		}
++	}
+ 	return false, []models.Acl{}
+ }
+ 
++// listExtClientsForUserACL lists extclients for user↔ingress ACL bridging; tests may override.
++var listExtClientsForUserACL = func(ctx context.Context, network string) ([]models.ExtClient, error) {
++	return logic.GetNetworkExtClients(ctx, network)
++}
++
++// userAllowedToAnyExtClientOnIngress is true when userName may reach at least one
++// enabled non-RAC extclient attached to ingress under a user policy.
++func userAllowedToAnyExtClientOnIngress(ctx context.Context, userName string, ingress models.Node) (bool, []models.Acl) {
++	if !ingress.IsIngressGateway {
++		return false, nil
++	}
++	extclients, err := listExtClientsForUserACL(ctx, ingress.Network)
++	if err != nil {
++		return false, nil
++	}
++	ingressID := ingress.ID.String()
++	seen := make(map[string]struct{})
++	var allowed []models.Acl
++	for i := range extclients {
++		ec := extclients[i]
++		if !ec.Enabled || ec.IngressGatewayID != ingressID || ec.RemoteAccessClientID != "" {
++			continue
++		}
++		// Use the logic package hook so tests can stub nested static-peer checks
++		// without re-entering this ingress bridge.
++		ok, policies := logic.IsUserAllowedToCommunicate(ctx, userName, models.ConvertToStaticNode(ec))
++		if !ok {
++			continue
++		}
++		for _, p := range policies {
++			if _, exists := seen[p.ID]; exists {
++				continue
++			}
++			seen[p.ID] = struct{}{}
++			allowed = append(allowed, p)
++		}
++	}
++	return len(allowed) > 0, allowed
++}
++
+ // IsPeerAllowed - checks if peer needs to be added to the interface
+ func IsPeerAllowed(ctx context.Context, node, peer models.Node, checkDefaultPolicy bool) bool {
+ 	var nodeId, peerId string
+diff --git a/pro/logic/user_device_acls.go b/pro/logic/user_device_acls.go
+index 87c8aaf..c1d8a5f 100644
+--- a/pro/logic/user_device_acls.go
++++ b/pro/logic/user_device_acls.go
+@@ -18,6 +18,19 @@ import (
+ // ExtClient user rules, which are keyed by the bare policy ID.
+ const userDeviceRuleSuffix = "#user-device"
+ 
++// listUserDevicesForACL lists host-backed user devices; tests may override.
++var listUserDevicesForACL = logic.ListUserDevicesByNetwork
++
++// listEgressForUserDeviceACL lists network egresses; tests may override.
++var listEgressForUserDeviceACL = func(ctx context.Context, network string) ([]schema.Egress, error) {
++	return (&schema.Egress{Network: network}).ListByNetwork(ctx)
++}
++
++// getDefaultUserPolicyForUserDeviceACL loads the default user policy; tests may override.
++var getDefaultUserPolicyForUserDeviceACL = func(ctx context.Context, netID schema.NetworkID) (models.Acl, error) {
++	return logic.GetDefaultPolicy(ctx, netID, models.UserPolicy)
++}
++
+ // userDeviceSrcIPsForPolicy returns the overlay addresses of the devices whose
+ // owner is a source of the policy, either directly or through a user group.
+ func userDeviceSrcIPsForPolicy(policy models.Acl, devices []models.Node,
+@@ -199,11 +212,11 @@ func GetUserDeviceEgressRulesForNode(ctx context.Context, targetnode *models.Nod
+ 	if logic.IsUserOwnedDevice(targetnode) {
+ 		return rules
+ 	}
+-	devices := logic.ListUserDevicesByNetwork(ctx, targetnode.Network)
++	devices := listUserDevicesForACL(ctx, targetnode.Network)
+ 	if len(devices) == 0 {
+ 		return rules
+ 	}
+-	egs, _ := (&schema.Egress{Network: targetnode.Network}).ListByNetwork(ctx)
++	egs, _ := listEgressForUserDeviceACL(ctx, targetnode.Network)
+ 	if len(egs) == 0 {
+ 		return rules
+ 	}
+@@ -240,11 +253,11 @@ func GetUserDeviceAclRulesForNode(ctx context.Context, targetnode *models.Node,
+ 	if logic.IsUserOwnedDevice(targetnode) {
+ 		return rules
+ 	}
+-	devices := logic.ListUserDevicesByNetwork(ctx, targetnode.Network)
++	devices := listUserDevicesForACL(ctx, targetnode.Network)
+ 	if len(devices) == 0 {
+ 		return rules
+ 	}
+-	egs, _ := (&schema.Egress{Network: targetnode.Network}).ListByNetwork(ctx)
++	egs, _ := listEgressForUserDeviceACL(ctx, targetnode.Network)
+ 	var dst4, dst6 []net.IPNet
+ 	if targetnode.Address.IP != nil {
+ 		dst4 = append(dst4, targetnode.AddressIPNet4())
+@@ -279,31 +292,48 @@ func GetUserDeviceAclRulesForNode(ctx context.Context, targetnode *models.Node,
+ 	return rules
+ }
+ 
+-// GetFwRulesForUserDevicesOnGw emits the gateway forward rules for the user
+-// devices relayed by it. User devices have no IngressGatewayID, so attachment is
+-// read from RelayedBy.
++// GetFwRulesForUserDevicesOnGw emits ingress/relay forward rules so host-backed
++// user devices can reach ACL-allowed mesh peers and static/tagged extclients.
++// Unlike RAC, user devices have no IngressGatewayID — they peer with the gateway
++// directly — so every user device on the network is considered (same shape as
++// GetFwRulesForUserNodesOnGw), not only RelayedBy attachments.
+ func GetFwRulesForUserDevicesOnGw(ctx context.Context, node models.Node, nodes []models.Node) (rules []models.FwRule) {
+-	devices := logic.ListUserDevicesByNetwork(ctx, node.Network)
++	devices := listUserDevicesForACL(ctx, node.Network)
+ 	if len(devices) == 0 {
+ 		return
+ 	}
+-	egs, _ := (&schema.Egress{Network: node.Network}).ListByNetwork(ctx)
++	egs, _ := listEgressForUserDeviceACL(ctx, node.Network)
++	defaultUserPolicy, _ := getDefaultUserPolicyForUserDeviceACL(ctx, schema.NetworkID(node.Network))
+ 	for i := range devices {
+ 		device := devices[i]
+-		if device.RelayedBy != node.ID.String() {
+-			continue
+-		}
+ 		owner := logic.NodeOwnerUsername(&device)
+ 		if owner == "" {
+ 			continue
+ 		}
+ 		src4, src6 := logic.UserDeviceSrcIPs(&device)
++		if defaultUserPolicy.Enabled {
++			if src4.IP != nil {
++				rules = append(rules, models.FwRule{
++					SrcIP:           src4,
++					AllowedProtocol: models.ALL,
++					Allow:           true,
++				})
++			}
++			if src6.IP != nil {
++				rules = append(rules, models.FwRule{
++					SrcIP:           src6,
++					AllowedProtocol: models.ALL,
++					Allow:           true,
++				})
++			}
++			continue
++		}
+ 		egressPolicies := make(map[string]models.Acl)
+ 		for _, peer := range nodes {
+ 			if peer.IsUserNode || logic.IsUserOwnedDevice(&peer) || peer.ID == device.ID {
+ 				continue
+ 			}
+-			allowed, allowedPolicies := IsUserAllowedToCommunicate(ctx, owner, peer)
++			allowed, allowedPolicies := logic.IsUserAllowedToCommunicate(ctx, owner, peer)
+ 			if !allowed {
+ 				continue
+ 			}
+@@ -318,6 +348,20 @@ func GetFwRulesForUserDevicesOnGw(ctx context.Context, node models.Node, nodes [
+ 				if src6.IP != nil && peer.Address6.IP != nil {
+ 					rules = append(rules, userDeviceFwRule(src6, peer.AddressIPNet6(), policy))
+ 				}
++				// Extclient additional allowed IPs (LAN/CIDRs behind the client).
++				for _, extra := range peer.StaticNode.ExtraAllowedIPs {
++					_, ipNet, err := net.ParseCIDR(extra)
++					if err != nil || ipNet == nil {
++						continue
++					}
++					if ipNet.IP.To4() != nil {
++						if src4.IP != nil {
++							rules = append(rules, userDeviceFwRule(src4, *ipNet, policy))
++						}
++					} else if src6.IP != nil {
++						rules = append(rules, userDeviceFwRule(src6, *ipNet, policy))
++					}
++				}
+ 			}
+ 		}
+ 		for _, policy := range egressPolicies {
+diff --git a/pro/logic/user_device_extclient_test.go b/pro/logic/user_device_extclient_test.go
+new file mode 100644
+index 0000000..639234d
+--- /dev/null
++++ b/pro/logic/user_device_extclient_test.go
+@@ -0,0 +1,171 @@
++package logic
++
++import (
++	"context"
++	"net"
++	"testing"
++
++	"github.com/google/uuid"
++	"github.com/gravitl/netmaker/logic"
++	"github.com/gravitl/netmaker/models"
++	"github.com/gravitl/netmaker/schema"
++)
++
++func TestUserAllowedToAnyExtClientOnIngress(t *testing.T) {
++	ingressID := uuid.New()
++	ingress := models.Node{
++		CommonNode: models.CommonNode{
++			ID:      ingressID,
++			Network: "netmaker",
++		},
++	}
++	ingress.IsIngressGateway = true
++	tagged := models.ExtClient{
++		ClientID:         "wg-tagged",
++		Network:          "netmaker",
++		Address:          "100.64.0.50",
++		Enabled:          true,
++		IngressGatewayID: ingressID.String(),
++		Tags:             map[models.TagID]struct{}{"site-a": {}},
++	}
++	rac := models.ExtClient{
++		ClientID:             "rac-user",
++		Network:              "netmaker",
++		Address:              "100.64.0.51",
++		Enabled:              true,
++		IngressGatewayID:     ingressID.String(),
++		RemoteAccessClientID: "mac",
++		OwnerID:              "bob",
++	}
++	otherIngress := models.ExtClient{
++		ClientID:         "other-gw",
++		Network:          "netmaker",
++		Address:          "100.64.0.52",
++		Enabled:          true,
++		IngressGatewayID: uuid.New().String(),
++	}
++
++	origList := listExtClientsForUserACL
++	origAllow := logic.IsUserAllowedToCommunicate
++	t.Cleanup(func() {
++		listExtClientsForUserACL = origList
++		logic.IsUserAllowedToCommunicate = origAllow
++	})
++
++	listExtClientsForUserACL = func(context.Context, string) ([]models.ExtClient, error) {
++		return []models.ExtClient{tagged, rac, otherIngress}, nil
++	}
++	logic.IsUserAllowedToCommunicate = func(_ context.Context, userName string, peer models.Node) (bool, []models.Acl) {
++		if userName != "alice" {
++			return false, nil
++		}
++		if peer.IsStatic && peer.StaticNode.ClientID == "wg-tagged" {
++			return true, []models.Acl{{ID: "user-to-tag", Enabled: true}}
++		}
++		return false, nil
++	}
++
++	ok, policies := userAllowedToAnyExtClientOnIngress(context.Background(), "alice", ingress)
++	if !ok {
++		t.Fatal("expected ingress allow when an attached tagged extclient is permitted")
++	}
++	if len(policies) != 1 || policies[0].ID != "user-to-tag" {
++		t.Fatalf("unexpected policies: %+v", policies)
++	}
++
++	listExtClientsForUserACL = func(context.Context, string) ([]models.ExtClient, error) {
++		return []models.ExtClient{rac, otherIngress}, nil
++	}
++	ok, _ = userAllowedToAnyExtClientOnIngress(context.Background(), "alice", ingress)
++	if ok {
++		t.Fatal("RAC extclients must not grant ingress peering for user devices")
++	}
++
++	nonIngress := ingress
++	nonIngress.IsIngressGateway = false
++	ok, _ = userAllowedToAnyExtClientOnIngress(context.Background(), "alice", nonIngress)
++	if ok {
++		t.Fatal("non-ingress peers must not use the extclient bridge")
++	}
++}
++
++func TestGetFwRulesForUserDevicesOnGw_IncludesNonRelayedDeviceToExtClient(t *testing.T) {
++	gwID := uuid.New()
++	gw := models.Node{
++		CommonNode: models.CommonNode{
++			ID:      gwID,
++			Network: "netmaker",
++		},
++	}
++	gw.IsIngressGateway = true
++	device := userDeviceNode("alice", "100.64.0.9")
++	device.Connected = true
++	device.RelayedBy = ""
++
++	ext := models.ConvertToStaticNode(models.ExtClient{
++		ClientID:         "wg-tagged",
++		Network:          "netmaker",
++		Address:          "100.64.0.50",
++		Enabled:          true,
++		IngressGatewayID: gwID.String(),
++		Tags:             map[models.TagID]struct{}{"site-a": {}},
++		ExtraAllowedIPs:  []string{"10.20.0.0/24"},
++	})
++
++	origDevices := listUserDevicesForACL
++	origEgress := listEgressForUserDeviceACL
++	origDefault := getDefaultUserPolicyForUserDeviceACL
++	origAllow := logic.IsUserAllowedToCommunicate
++	t.Cleanup(func() {
++		listUserDevicesForACL = origDevices
++		listEgressForUserDeviceACL = origEgress
++		getDefaultUserPolicyForUserDeviceACL = origDefault
++		logic.IsUserAllowedToCommunicate = origAllow
++	})
++
++	listUserDevicesForACL = func(context.Context, string) []models.Node {
++		return []models.Node{device}
++	}
++	listEgressForUserDeviceACL = func(context.Context, string) ([]schema.Egress, error) {
++		return nil, nil
++	}
++	getDefaultUserPolicyForUserDeviceACL = func(context.Context, schema.NetworkID) (models.Acl, error) {
++		return models.Acl{Enabled: false}, nil
++	}
++	logic.IsUserAllowedToCommunicate = func(_ context.Context, userName string, peer models.Node) (bool, []models.Acl) {
++		if userName != "alice" {
++			return false, nil
++		}
++		if peer.IsStatic && peer.StaticNode.ClientID == "wg-tagged" {
++			return true, []models.Acl{{
++				ID:      "user-to-ext",
++				Enabled: true,
++				Proto:   models.ALL,
++			}}
++		}
++		return false, nil
++	}
++
++	rules := GetFwRulesForUserDevicesOnGw(context.Background(), gw, []models.Node{device, ext})
++	wantSrc := net.IPNet{IP: net.ParseIP("100.64.0.9"), Mask: net.CIDRMask(32, 32)}
++	wantOverlay := net.IPNet{IP: net.ParseIP("100.64.0.50"), Mask: net.CIDRMask(32, 32)}
++	wantExtra := "10.20.0.0/24"
++	foundOverlay, foundExtra := false, false
++	for _, r := range rules {
++		if r.SrcIP.String() != wantSrc.String() || !r.Allow {
++			continue
++		}
++		if r.DstIP.String() == wantOverlay.String() {
++			foundOverlay = true
++		}
++		if r.DstIP.String() == wantExtra {
++			foundExtra = true
++		}
++	}
++	if !foundOverlay {
++		t.Fatalf("expected fw rule %s -> %s for non-relayed user device, got %+v", wantSrc, wantOverlay, rules)
++	}
++	if !foundExtra {
++		t.Fatalf("expected fw rule %s -> %s for extclient ExtraAllowedIPs, got %+v", wantSrc, wantExtra, rules)
++	}
++}
