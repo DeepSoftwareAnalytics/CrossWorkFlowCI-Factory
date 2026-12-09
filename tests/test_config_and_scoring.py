@@ -566,7 +566,12 @@ class LinterZeroTestProbeAndServicesTests(unittest.TestCase):
                 json.dumps({"repository": "org/bp", "right": "c" * 40, "source_type": "pr_test_gate_backport", "task": str(bp_src)})
             )
 
-            published = publisher.publish_once(state_dir, repo_dir, push=False)
+            from unittest.mock import patch
+            policy = state_dir / "harbor-intake/policy.json"
+            policy.write_text(json.dumps({"hard_source_gate": True, "hard_funnel_v2": True}))
+            with patch("cwci.auditor.hard_source_gate", return_value=True) as gate:
+                published = publisher.publish_once(state_dir, repo_dir, push=False)
+            self.assertTrue(gate.call_args.kwargs["hard_funnel_v2"])
             self.assertEqual(published, ["sample-task"])
             self.assertTrue((repo_dir / "harbor_tasks/sample-task/task.toml").is_file())
             self.assertFalse((repo_dir / "harbor_tasks/bp-task").exists())

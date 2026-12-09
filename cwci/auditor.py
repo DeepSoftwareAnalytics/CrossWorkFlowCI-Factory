@@ -1004,6 +1004,11 @@ def golden_domain(repo, paths):
     return repo.casefold() in GOLDEN_PROJECTS or any(CORE_ENGINE_PATH_RE.search(p) for p in paths)
 
 
+def hard_funnel_v2_enabled(policy):
+    return bool(policy.get("hard_funnel_v2") or
+                os.environ.get("CWCI_HARD_FUNNEL_V2", "").strip().lower() in ("1", "true", "yes"))
+
+
 def hard_source_gate(repo, changed, patch=None, *, hard_funnel_v2: bool = False):
     """Production intake floor. Count only effective source edits with positive evidence."""
     name = repo.casefold().split("/")[-1]
@@ -1598,10 +1603,7 @@ def collect(*, publish=True):
                 )
             )
         )
-        hard_funnel_v2 = bool(
-            policy.get("hard_funnel_v2")
-            or os.environ.get("CWCI_HARD_FUNNEL_V2", "").strip().lower() in ("1", "true", "yes")
-        )
+        hard_funnel_v2 = hard_funnel_v2_enabled(policy)
         if repair_id not in accepted_keys:
             if policy.get("hard_source_gate") and not hard_source_gate(repo_cf, changed_map, hard_funnel_v2=hard_funnel_v2):
                 excluded_few_files += 1
@@ -1811,10 +1813,7 @@ def collect(*, publish=True):
             item["hard_categories"],
             accepted_by_category=accepted_by_category,
         )
-        _hf_v2 = bool(
-            policy.get("hard_funnel_v2")
-            or os.environ.get("CWCI_HARD_FUNNEL_V2", "").strip().lower() in ("1", "true", "yes")
-        )
+        _hf_v2 = hard_funnel_v2_enabled(policy)
         if _hf_v2:
             if item.get("golden_domain"):
                 total_score = round(total_score + 5.0, 2)
@@ -1927,10 +1926,7 @@ def collect(*, publish=True):
         if rule_only_intake and queue == "pending_causal_review":
             # Zero-LLM fast track (Screw 1): golden-domain tasks that passed hard_source_gate promote directly;
             # non-golden leaf/app repos must ALSO carry a hard CI topology or high-indirection signal.
-            _hf_v2_q = bool(
-                policy.get("hard_funnel_v2")
-                or os.environ.get("CWCI_HARD_FUNNEL_V2", "").strip().lower() in ("1", "true", "yes")
-            )
+            _hf_v2_q = hard_funnel_v2_enabled(policy)
             _dr_q = row.get("log_patch_disjoint_ratio")
             has_hard_ci_signal = bool(
                 row.get("multi_failed_jobs")
@@ -1945,10 +1941,7 @@ def collect(*, publish=True):
         # Hard floor on non-accepted build_ready tasks: block tiny tasks even if LLM said hard,
         # while preserving verdaccio-caliber (127L) and sea-orm-caliber (56L, golden) monsters.
         if queue == "build_ready" and pair_key(row) not in accepted_keys and (nt_lines > 0 or nt_files > 0):
-            _hf_v2_f = bool(
-                policy.get("hard_funnel_v2")
-                or os.environ.get("CWCI_HARD_FUNNEL_V2", "").strip().lower() in ("1", "true", "yes")
-            )
+            _hf_v2_f = hard_funnel_v2_enabled(policy)
             meets_ultra_floor = bool(
                 (nt_lines >= 150 and nt_files >= 4)
                 or (

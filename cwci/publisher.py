@@ -408,12 +408,14 @@ def publish_once(
             if repo_cap and sum(sig[0] == pair_sig[0] for sig in existing_pairs) >= repo_cap:
                 continue
             if policy.get("hard_source_gate"):
-                from cwci.auditor import hard_source_gate
+                from cwci.auditor import hard_funnel_v2_enabled, hard_source_gate
                 patch_file = src_task / "solution/reference.patch"
                 if not patch_file.is_file():
                     continue
                 patch = patch_file.read_text(errors="replace")
-                if not hard_source_gate(pair_sig[0], core.substantive_patch_summary(patch), patch):
+                if not hard_source_gate(pair_sig[0], core.substantive_patch_summary(patch), patch,
+                                        hard_funnel_v2=hard_funnel_v2_enabled(policy)):
+                    logging.info("Skipping publish for %s due to hard source gate", slug)
                     continue
             if not _is_real_ci_accepted(state_dir, doc, src_task):
                 logging.info("Skipping non-real-CI accepted task %s", slug)
