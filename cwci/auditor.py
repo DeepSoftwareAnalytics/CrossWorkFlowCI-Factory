@@ -1658,6 +1658,7 @@ def collect(*, publish=True):
     require_hard_topology = bool(policy.get("require_hard_topology_under_full_log", False))
     max_per_repo = int(policy.get("max_accepted_per_repo", 2) or 2)
     policy_exclude_repos = EXCLUDE_REPOS | {str(r).casefold() for r in (policy.get("exclude_repos") or ())}
+    policy_priority_repos = {str(r).casefold() for r in (policy.get("hard_priority_repos") or ())}
     repo_stars: dict[str, int] = {}
     disc_path = ROOT / "harvest" / "readonly-scan" / "discovered.json"
     if disc_path.is_file():
@@ -1770,7 +1771,7 @@ def collect(*, publish=True):
                 continue
             if repo_cf in policy_exclude_repos:
                 continue
-            if min_stars > 0:
+            if min_stars > 0 and repo_cf not in policy_priority_repos:
                 req_stars = effective_min_stars(
                     task["repository"],
                     min_stars=min_stars,

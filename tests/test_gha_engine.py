@@ -4119,6 +4119,13 @@ jobs:
             self.assertIn("ENV VIRTUAL_ENV=/opt/venv", df_pip)
             self.assertIn("ENV UV_PYTHON=3.12", df_pip)
 
+    def test_v774_hard_priority_repos_bypass_missing_star_cache(self) -> None:
+        aud_src = (
+            Path(__file__).resolve().parents[1] / "cwci" / "auditor.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn("policy_priority_repos =", aud_src)
+        self.assertIn("if min_stars > 0 and repo_cf not in policy_priority_repos:", aud_src)
+
 
 if __name__ == "__main__":
     unittest.main()
