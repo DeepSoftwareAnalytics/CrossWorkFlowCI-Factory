@@ -959,8 +959,10 @@ if [[ $1 == check || $1 == repair ]]; then
 const fs = require('fs');
 const path = require('path');
 const lock = JSON.parse(fs.readFileSync('package-lock.json', 'utf8'));
-const accepts = (values, value) => !values || (!values.includes('!' + value) &&
-    (values.every(v => v.startsWith('!')) || values.includes(value)));
+function accepts(constraint, value) {
+    const values = [].concat(constraint || []);
+    return !values.includes('!' + value) && (values.every(v => v.startsWith('!')) || values.includes(value));
+}
 const libc = process.platform === 'linux' && process.report.getReport().header.glibcVersionRuntime ? 'glibc' : 'musl';
 function check(pkg) {
     if (!pkg || pkg.inBundle || pkg.bundled || !/^https?:/.test(pkg.resolved || '')) return;

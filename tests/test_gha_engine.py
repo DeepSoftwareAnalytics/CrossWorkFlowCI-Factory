@@ -116,9 +116,10 @@ class TestStabilityGates(unittest.TestCase):
             cached.write_bytes(b"fixture")
             subprocess.run(cmd, env=env, check=True)
             cached.unlink()
-            dep.update(optional=True, os=["darwin"])
-            (root / "package-lock.json").write_text(json.dumps({"dependencies": {"pkg": dep}}))
-            subprocess.run(cmd, env=env, check=True)
+            for platform in (["darwin"], "darwin"):
+                dep.update(optional=True, os=platform)
+                (root / "package-lock.json").write_text(json.dumps({"dependencies": {"pkg": dep}}))
+                subprocess.run(cmd, env=env, check=True)
 
     def test_auxiliary_selection_depends_on_historical_failures_and_needs(self):
         import yaml
