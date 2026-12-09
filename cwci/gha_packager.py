@@ -5250,7 +5250,7 @@ def build_gha_image(
         _hard_policy = read(_policy_path) if _policy_path.is_file() else {}
         _is_priority_repo = (row.get("repository") or "").casefold() in auditor.hard_priority_repos(_hard_policy)
         if not _is_priority_repo:
-            non_prio_cap = int(os.environ.get("CWCI_MAX_NON_PRIORITY_BUILD_SEC", "900") or 900)
+            non_prio_cap = int(os.environ.get("CWCI_MAX_NON_PRIORITY_BUILD_SEC", "1500") or 1500)
             if non_prio_cap > 0:
                 max_single_sec = min(max_single_sec, non_prio_cap)
 
