@@ -1,0 +1,1170 @@
+diff --git a/ui/e2e/getting-started.spec.ts b/ui/e2e/getting-started.spec.ts
+index 65459b39..8c2b7583 100644
+--- a/ui/e2e/getting-started.spec.ts
++++ b/ui/e2e/getting-started.spec.ts
+@@ -92,11 +92,18 @@ test('guides a fresh install through its first steps', async ({
+   await expect(
+     checklist.getByRole('link', { name: 'Open the sample' })
+   ).toHaveAttribute('href', '/dags/example-06-retry-on-failure');
++  // One step shows at a time; picking another shows its options.
++  await checklist
++    .getByRole('button', { name: 'Get alerted when something fails' })
++    .click();
+   await expect(
+     checklist.getByRole('link', { name: 'Connect to Dagu Cloud' })
+   ).toHaveAttribute('href', '/settings#monitoring');
++  await checklist
++    .getByRole('button', { name: 'Connect an MCP client' })
++    .click();
+   await expect(
+-    checklist.getByRole('link', { name: 'Remote MCP through Dagu Cloud' })
++    checklist.getByRole('link', { name: 'Set up remote MCP' })
+   ).toHaveAttribute('href', '/settings#remote-access');
+   await page.screenshot({
+     path: testInfo.outputPath('getting-started-desktop.png'),
+diff --git a/ui/src/components/CloudAlerts.tsx b/ui/src/components/CloudAlerts.tsx
+index f66d42a8..0117e617 100644
+--- a/ui/src/components/CloudAlerts.tsx
++++ b/ui/src/components/CloudAlerts.tsx
+@@ -18,10 +18,22 @@ import { cn } from '@/lib/utils';
+ 
+ const SETTINGS_PATH = '/settings#monitoring';
+ 
+-/** What the row says, and where its action leads. */
++/** What Dagu Cloud does for free that the server can't do itself. */
++const FREE_VALUE =
++  'Watches this server from outside and alerts you when it goes down or a workflow fails. Free for one server.';
++/** What a paid plan or a trial adds to it. */
++const PAID_VALUE =
++  "A paid plan or a trial adds alerts when a scheduled run doesn't start or runs too long, and shows all your servers in one place.";
++/** Where a connected server's alerts go on the free plan, and on a paid one. */
++const FREE_ALERTS =
++  "Emails the workspace's owners and admins when a workflow fails or this server goes down.";
++const PAID_ALERTS =
++  "Alerts the emails and channels set in Dagu Console, such as Slack, Teams, PagerDuty, and webhooks, when this server goes down, a workflow fails, or a scheduled run doesn't start.";
++
++/** What the row says, one sentence each, and where its action leads. */
+ type View = {
+   on: boolean;
+-  detail: string;
++  detail: string[];
+   action: { label: string; to: string } | { label: string; href: string };
+ };
+ 
+@@ -49,8 +61,7 @@ export function CloudAlerts({ className }: { className?: string }) {
+   if (offer.visible) {
+     view = {
+       on: false,
+-      detail:
+-        'Watches this server from outside and alerts you when it goes down or a workflow fails. Free for one server.',
++      detail: [FREE_VALUE, PAID_VALUE],
+       action: { label: 'Connect to Dagu Cloud', to: SETTINGS_PATH },
+     };
+   } else if (connected && monitoring) {
+@@ -58,16 +69,18 @@ export function CloudAlerts({ className }: { className?: string }) {
+       case LicenseMonitoringLevel.off:
+         view = {
+           on: false,
+-          detail:
++          detail: [
+             'This server reports nothing to Dagu Cloud, so Dagu Cloud sends no alerts.',
++          ],
+           action: { label: 'Turn on', to: SETTINGS_PATH },
+         };
+         break;
+       case LicenseMonitoringLevel.health:
+         view = {
+           on: true,
+-          detail:
++          detail: [
+             'Alerts when this server goes down. Report run status to also get failed workflows.',
++          ],
+           action: { label: 'Change', to: SETTINGS_PATH },
+         };
+         break;
+@@ -75,8 +88,8 @@ export function CloudAlerts({ className }: { className?: string }) {
+         view = {
+           on: true,
+           detail: hasActiveLicense(license)
+-            ? 'Alerts the emails and channels set in Dagu Console, such as Slack, Teams, PagerDuty, and webhooks, when a workflow fails or this server goes down.'
+-            : "Emails the workspace's owners and admins when a workflow fails or this server goes down.",
++            ? [PAID_ALERTS]
++            : [FREE_ALERTS, PAID_VALUE],
+           action: { label: 'Manage alerts', href: consoleAlertsURL(license) },
+         };
+     }
+@@ -105,7 +118,9 @@ export function CloudAlerts({ className }: { className?: string }) {
+             {ts(view.on ? 'On' : 'Off')}
+           </Badge>
+         </h2>
+-        <p className="text-xs text-muted-foreground">{ts(view.detail)}</p>
++        <p className="text-xs text-muted-foreground">
++          {view.detail.map((sentence) => ts(sentence)).join(' ')}
++        </p>
+       </div>
+       <Button asChild size="sm" variant="outline">
+         {'to' in view.action ? (
+diff --git a/ui/src/components/__tests__/CloudAlerts.test.tsx b/ui/src/components/__tests__/CloudAlerts.test.tsx
+index 88c2e8d0..ba14bb66 100644
+--- a/ui/src/components/__tests__/CloudAlerts.test.tsx
++++ b/ui/src/components/__tests__/CloudAlerts.test.tsx
+@@ -80,7 +80,9 @@ describe('CloudAlerts', () => {
+ 
+     const row = screen.getByRole('region', { name: heading });
+     expect(row).toHaveTextContent('Off');
++    // It says what only Dagu Cloud does, free and with a paid plan.
+     expect(row).toHaveTextContent('Watches this server from outside');
++    expect(row).toHaveTextContent("a scheduled run doesn't start");
+     expect(
+       screen.getByRole('link', { name: 'Connect to Dagu Cloud' })
+     ).toHaveAttribute('href', '/settings#monitoring');
+diff --git a/ui/src/features/activity/components/GettingStartedChecklist.tsx b/ui/src/features/activity/components/GettingStartedChecklist.tsx
+index ebb34406..31fd0f58 100644
+--- a/ui/src/features/activity/components/GettingStartedChecklist.tsx
++++ b/ui/src/features/activity/components/GettingStartedChecklist.tsx
+@@ -2,7 +2,7 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ 
+ import { CircleCheck, ExternalLink, X } from 'lucide-react';
+-import React, { useId } from 'react';
++import React, { useId, useState } from 'react';
+ import { Link } from 'react-router-dom';
+ import { Button } from '@/components/ui/button';
+ import CreateDAGButton from '@/features/dags/components/common/CreateDAGButton';
+@@ -12,6 +12,7 @@ import { connectionsPath } from '@/pages/connections/shared';
+ import type { GettingStartedStep } from '../hooks/useGettingStarted';
+ 
+ const SCHEDULING_DOCS_URL = 'https://docs.dagu.sh/writing-workflows/scheduling';
++const CRON_EXAMPLE = 'schedule: "0 9 * * *"  # every day at 09:00';
+ 
+ const STEP_TITLES: Record<GettingStartedStep['id'], string> = {
+   run: 'Run a workflow',
+@@ -22,129 +23,174 @@ const STEP_TITLES: Record<GettingStartedStep['id'], string> = {
+   ai: 'Connect an MCP client',
+ };
+ 
++/** One way to finish a step: what it is, what it costs, what it does. */
++type Option = {
++  title: string;
++  price: string;
++  detail: string;
++  action: string;
++  to: string;
++};
++
+ /**
+- * What a step is for. A step with several actions has one line per action
+- * offered, in the order of its buttons, saying what that action gives.
++ * The ways to finish a step that offers a choice, as the user may take them.
++ * Dagu Cloud's option comes first in every step.
+  */
+-function stepDetails(step: GettingStartedStep): string[] {
+-  switch (step.id) {
+-    case 'run':
+-      return [
+-        step.exampleFile
+-          ? 'The bundled sample simulates a flaky API call: it fails once, then succeeds on its automatic retry.'
+-          : 'Start a workflow from the Workflows page.',
+-      ];
+-    case 'create':
+-      return ['Define steps in YAML. Each step runs a command.'];
+-    case 'schedule':
+-      return [
+-        'Add a cron schedule, such as schedule: "0 9 * * *", and the scheduler starts the workflow on time.',
+-      ];
+-    case 'alert':
+-      return [
+-        ...(step.canConnect
+-          ? [
+-              'Dagu Cloud: watches this server from outside and alerts you when it goes down or a workflow fails. Free for one server.',
+-            ]
+-          : []),
+-        ...(step.canAddChannel
+-          ? [
+-              'Notification channel: this server sends failures to Slack, Teams, Telegram, email, or a webhook, without Dagu Cloud.',
+-            ]
+-          : []),
+-      ];
+-    case 'account':
+-      return [
+-        'Sign in to an OAuth account once, and let workflows call its APIs and MCP tools by name.',
+-      ];
+-    case 'ai':
+-      return [
+-        ...(step.canCreateKey
+-          ? [
+-              'Local MCP: clients that can reach this server, such as Claude Code, connect with an API key. Free.',
+-            ]
+-          : []),
+-        ...(step.canUseCloud
+-          ? [
+-              'Remote MCP: clients anywhere, such as ChatGPT, connect through Dagu Cloud with no open port. Needs a paid plan or a trial.',
+-            ]
+-          : []),
+-      ];
+-  }
++function stepOptions(step: GettingStartedStep): Option[] {
++  const options: (Option | false)[] =
++    step.id === 'alert'
++      ? [
++          step.canConnect && {
++            title: 'Dagu Cloud',
++            price: 'Free for one server',
++            detail:
++              'Watches this server from outside: alerts when it goes down or a workflow fails.',
++            action: 'Connect to Dagu Cloud',
++            to: '/settings#monitoring',
++          },
++          step.canAddChannel && {
++            title: 'Notification channel',
++            price: 'Free',
++            detail:
++              'This server posts failures to Slack, Teams, Telegram, email, or a webhook.',
++            action: 'Add channel',
++            to: '/notification-channels',
++          },
++        ]
++      : step.id === 'ai'
++        ? [
++            step.canUseCloud && {
++              title: 'Remote MCP',
++              price: 'Paid plan or trial',
++              detail:
++                'Clients anywhere, such as ChatGPT, connect through Dagu Cloud with OAuth. No open port or public IP.',
++              action: 'Set up remote MCP',
++              to: '/settings#remote-access',
++            },
++            step.canCreateKey && {
++              title: 'Local MCP',
++              price: 'Free',
++              detail:
++                'Clients that can reach this server, such as Claude Code, connect with an API key.',
++              action: 'Create an API key',
++              to: '/api-keys',
++            },
++          ]
++        : [];
++  return options.filter((option): option is Option => Boolean(option));
++}
++
++function OptionCard({ option }: { option: Option }) {
++  const { ts } = useI18n();
++  const titleId = useId();
++  return (
++    <div
++      role="group"
++      aria-labelledby={titleId}
++      className="flex flex-col gap-1 rounded-md border border-border p-3"
++    >
++      <div className="flex flex-wrap items-baseline justify-between gap-x-2">
++        <h4 id={titleId} className="text-sm font-medium text-foreground">
++          {ts(option.title)}
++        </h4>
++        <span className="text-xs text-muted-foreground">
++          {ts(option.price)}
++        </span>
++      </div>
++      <p className="flex-1 text-xs text-muted-foreground">
++        {ts(option.detail)}
++      </p>
++      <Button asChild size="sm" variant="outline" className="mt-1.5 self-start">
++        <Link to={option.to}>{ts(option.action)}</Link>
++      </Button>
++    </div>
++  );
+ }
+ 
+-function StepActions({ step }: { step: GettingStartedStep }) {
++/** What a step is for and its action, or the options it offers. */
++function StepDetail({ step }: { step: GettingStartedStep }) {
+   const { ts } = useI18n();
++  const options = stepOptions(step);
++  if (options.length)
++    return (
++      <div className="grid gap-2 sm:grid-cols-2">
++        {options.map((option) => (
++          <OptionCard key={option.title} option={option} />
++        ))}
++      </div>
++    );
+   switch (step.id) {
+     case 'run':
+       return (
+-        <Button asChild variant="outline">
+-          <Link to={step.exampleFile ? `/dags/${step.exampleFile}` : '/dags'}>
+-            {ts(step.exampleFile ? 'Open the sample' : 'Open Workflows')}
+-          </Link>
+-        </Button>
++        <>
++          <p className="text-sm text-muted-foreground">
++            {ts(
++              step.exampleFile
++                ? 'The bundled sample simulates a flaky API call: it fails once, then succeeds on its automatic retry.'
++                : 'Start a workflow from the Workflows page.'
++            )}
++          </p>
++          <Button asChild size="sm" variant="primary" className="self-start">
++            <Link to={step.exampleFile ? `/dags/${step.exampleFile}` : '/dags'}>
++              {ts(step.exampleFile ? 'Open the sample' : 'Open Workflows')}
++            </Link>
++          </Button>
++        </>
+       );
+     case 'create':
+-      return <CreateDAGButton />;
+-    case 'schedule':
+       return (
+-        <Button asChild variant="outline">
+-          <a href={SCHEDULING_DOCS_URL} target="_blank" rel="noreferrer">
+-            {ts('Scheduling guide')}
+-            <ExternalLink aria-hidden="true" />
+-          </a>
+-        </Button>
++        <>
++          <p className="text-sm text-muted-foreground">
++            {ts('Define steps in YAML. Each step runs a command.')}
++          </p>
++          <div className="self-start">
++            <CreateDAGButton label="Create a workflow" />
++          </div>
++        </>
+       );
+-    case 'alert':
++    case 'schedule':
+       return (
+         <>
+-          {step.canConnect && (
+-            <Button asChild variant="outline">
+-              <Link to="/settings#monitoring">
+-                {ts('Connect to Dagu Cloud')}
+-              </Link>
+-            </Button>
+-          )}
+-          {step.canAddChannel && (
+-            <Button asChild variant="outline">
+-              <Link to="/notification-channels">
+-                {ts('Add a notification channel')}
+-              </Link>
+-            </Button>
+-          )}
++          <p className="text-sm text-muted-foreground">
++            {ts(
++              "Add a cron schedule to the workflow's YAML. The scheduler starts it on time."
++            )}
++          </p>
++          <pre className="max-w-full self-start overflow-x-auto rounded-md bg-muted px-2.5 py-1.5 font-mono text-xs text-foreground">
++            {CRON_EXAMPLE}
++          </pre>
++          <Button asChild size="sm" variant="outline" className="self-start">
++            <a href={SCHEDULING_DOCS_URL} target="_blank" rel="noreferrer">
++              {ts('Scheduling guide')}
++              <ExternalLink aria-hidden="true" />
++            </a>
++          </Button>
+         </>
+       );
+     case 'account':
+-      return (
+-        <Button asChild variant="outline">
+-          <Link to={connectionsPath(step.workspace)}>
+-            {ts('Open Connections')}
+-          </Link>
+-        </Button>
+-      );
+-    case 'ai':
+       return (
+         <>
+-          {step.canCreateKey && (
+-            <Button asChild variant="outline">
+-              <Link to="/api-keys">{ts('Local MCP with an API key')}</Link>
+-            </Button>
+-          )}
+-          {step.canUseCloud && (
+-            <Button asChild variant="outline">
+-              <Link to="/settings#remote-access">
+-                {ts('Remote MCP through Dagu Cloud')}
+-              </Link>
+-            </Button>
+-          )}
++          <p className="text-sm text-muted-foreground">
++            {ts(
++              'Sign in to an OAuth account once, and let workflows call its APIs and MCP tools by name.'
++            )}
++          </p>
++          <Button asChild size="sm" variant="primary" className="self-start">
++            <Link to={connectionsPath(step.workspace)}>
++              {ts('Open Connections')}
++            </Link>
++          </Button>
+         </>
+       );
++    default:
++      return null;
+   }
+ }
+ 
+ /**
+- * Lists a new server's first steps with an action for each step left. Done
+- * steps shrink to their title.
++ * Walks a new server through its first steps. The list shows every step and
++ * whether it is done; beside it, one step shows what it is for and how to do
++ * it: the first step left, until the user picks another.
+  */
+ export function GettingStartedChecklist({
+   steps,
+@@ -155,17 +201,34 @@ export function GettingStartedChecklist({
+ }): React.ReactElement {
+   const { ts } = useI18n();
+   const headingId = useId();
++  const detailId = useId();
++  const [picked, setPicked] = useState<GettingStartedStep['id'] | null>(null);
+   const done = steps.filter((step) => step.done).length;
++  const current =
++    steps.find((step) => step.id === picked) ??
++    steps.find((step) => !step.done) ??
++    steps[0];
+ 
+   return (
+     <section
+       aria-labelledby={headingId}
+       className="rounded-lg border border-border bg-card"
+     >
+-      <div className="flex items-center gap-2 border-b border-border px-3 py-2">
++      <div className="flex items-center gap-3 border-b border-border px-3 py-2">
+         <h2 id={headingId} className="text-sm font-medium text-foreground">
+           {ts('Getting started')}
+         </h2>
++        <div className="flex w-20 gap-0.5" aria-hidden="true">
++          {steps.map((step) => (
++            <span
++              key={step.id}
++              className={cn(
++                'h-1 flex-1 rounded-full',
++                step.done ? 'bg-success' : 'bg-muted'
++              )}
++            />
++          ))}
++        </div>
+         <span className="text-xs text-muted-foreground tabular-nums">
+           {ts('{done} of {total} done', { done, total: steps.length })}
+         </span>
+@@ -178,53 +241,70 @@ export function GettingStartedChecklist({
+           <X className="h-4 w-4" />
+         </button>
+       </div>
+-      <ol className="divide-y divide-border">
+-        {steps.map((step, index) => (
+-          <li key={step.id} className="flex items-start gap-3 px-3 py-2.5">
+-            {step.done ? (
+-              <CircleCheck
+-                className="mt-0.5 h-4 w-4 shrink-0 text-success"
+-                aria-hidden="true"
+-              />
+-            ) : (
+-              <span
+-                className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border border-border text-[10px] tabular-nums text-muted-foreground"
+-                aria-hidden="true"
+-              >
+-                {index + 1}
+-              </span>
+-            )}
+-            <div className="flex min-w-0 flex-1 flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+-              <div className="min-w-0">
+-                <p
+-                  className={cn(
+-                    'text-sm',
++      <div className="grid md:grid-cols-[minmax(0,16rem)_minmax(0,1fr)]">
++        <ol className="space-y-px p-1.5 md:border-r md:border-border">
++          {steps.map((step, index) => {
++            const isCurrent = step.id === current?.id;
++            return (
++              <li key={step.id}>
++                <button
++                  type="button"
++                  onClick={() => setPicked(step.id)}
++                  aria-current={isCurrent ? 'step' : undefined}
++                  aria-label={
+                     step.done
+-                      ? 'text-muted-foreground'
+-                      : 'font-medium text-foreground'
++                      ? `${ts(STEP_TITLES[step.id])} (${ts('Done')})`
++                      : undefined
++                  }
++                  aria-controls={detailId}
++                  className={cn(
++                    'flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
++                    isCurrent
++                      ? 'bg-muted font-medium text-foreground'
++                      : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground'
+                   )}
+                 >
+-                  {ts(STEP_TITLES[step.id])}
+-                  {step.done && (
+-                    <span className="sr-only"> ({ts('Done')})</span>
++                  {step.done ? (
++                    <CircleCheck
++                      className="h-4 w-4 shrink-0 text-success"
++                      aria-hidden="true"
++                    />
++                  ) : (
++                    <span
++                      className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full border border-border text-[10px] tabular-nums"
++                      aria-hidden="true"
++                    >
++                      {index + 1}
++                    </span>
+                   )}
+-                </p>
+-                {!step.done &&
+-                  stepDetails(step).map((line) => (
+-                    <p key={line} className="text-xs text-muted-foreground">
+-                      {ts(line)}
+-                    </p>
+-                  ))}
+-              </div>
+-              {!step.done && (
+-                <div className="flex flex-wrap items-center gap-2">
+-                  <StepActions step={step} />
+-                </div>
++                  <span className="min-w-0 truncate">
++                    {ts(STEP_TITLES[step.id])}
++                  </span>
++                </button>
++              </li>
++            );
++          })}
++        </ol>
++        {current && (
++          <div
++            id={detailId}
++            role="region"
++            aria-label={ts(STEP_TITLES[current.id])}
++            className="flex min-w-0 flex-col gap-2.5 border-t border-border p-3 md:border-t-0"
++          >
++            <h3 className="flex items-center gap-1.5 text-sm font-medium text-foreground">
++              {ts(STEP_TITLES[current.id])}
++              {current.done && (
++                <CircleCheck
++                  className="h-4 w-4 text-success"
++                  aria-label={ts('Done')}
++                />
+               )}
+-            </div>
+-          </li>
+-        ))}
+-      </ol>
++            </h3>
++            <StepDetail step={current} />
++          </div>
++        )}
++      </div>
+     </section>
+   );
+ }
+diff --git a/ui/src/features/activity/components/__tests__/GettingStartedChecklist.test.tsx b/ui/src/features/activity/components/__tests__/GettingStartedChecklist.test.tsx
+index 0ca68cd6..1b17a805 100644
+--- a/ui/src/features/activity/components/__tests__/GettingStartedChecklist.test.tsx
++++ b/ui/src/features/activity/components/__tests__/GettingStartedChecklist.test.tsx
+@@ -41,103 +41,153 @@ function renderChecklist(
+   return { onDismiss };
+ }
+ 
+-function stepItem(title: string): HTMLElement {
+-  return screen.getByText(title).closest('li')!;
++// An option card as shown: name, price, what it does, action, and target.
++type ShownOption = [
++  name: string,
++  price: string,
++  detail: string,
++  action: string,
++  href: string,
++];
++
++// Picks a step in the list, and returns the panel that shows it.
++function pick(title: string): HTMLElement {
++  fireEvent.click(screen.getByRole('button', { name: title }));
++  return screen.getByRole('region', { name: title });
+ }
+ 
+ describe('GettingStartedChecklist', () => {
+-  it('links the account step to the workspace connections', () => {
+-    renderChecklist([{ id: 'account', done: false, workspace: 'ops' }]);
++  it('opens on the first step left', () => {
++    renderChecklist([
++      { id: 'run', done: true, exampleFile: 'example-06-retry-on-failure' },
++      { id: 'create', done: false },
++      { id: 'schedule', done: false },
++    ]);
+ 
++    const checklist = screen.getByRole('region', { name: 'Getting started' });
++    expect(checklist).toHaveTextContent('1 of 3 done');
+     expect(
+-      within(stepItem('Connect an account')).getByRole('link', {
+-        name: 'Open Connections',
+-      })
+-    ).toHaveAttribute('href', '/connections?workspace=ops');
++      screen.getByRole('button', { name: 'Run a workflow (Done)' })
++    ).toBeVisible();
++    expect(
++      screen.getByRole('button', { name: 'Create your own workflow' })
++    ).toHaveAttribute('aria-current', 'step');
++    expect(
++      within(
++        screen.getByRole('region', { name: 'Create your own workflow' })
++      ).getByRole('button', { name: 'Create a workflow' })
++    ).toBeVisible();
+   });
+ 
+-  it('offers an action for each step left', () => {
++  it('shows the action of the step picked', () => {
+     renderChecklist();
+ 
+-    const checklist = screen.getByRole('region', { name: 'Getting started' });
+-    expect(checklist).toHaveTextContent('0 of 5 done');
+-    expect(within(checklist).getAllByRole('listitem')).toHaveLength(5);
+     expect(
+-      within(stepItem('Run a workflow')).getByRole('link', {
++      within(pick('Run a workflow')).getByRole('link', {
+         name: 'Open the sample',
+       })
+     ).toHaveAttribute('href', '/dags/example-06-retry-on-failure');
++    const schedule = pick('Put a workflow on a schedule');
++    expect(schedule).toHaveTextContent('schedule: "0 9 * * *"');
+     expect(
+-      within(stepItem('Create your own workflow')).getByRole('button', {
+-        name: 'Create new DAG',
+-      })
+-    ).toBeVisible();
+-    expect(
+-      within(stepItem('Put a workflow on a schedule')).getByRole('link', {
+-        name: 'Scheduling guide',
+-      })
++      within(schedule).getByRole('link', { name: 'Scheduling guide' })
+     ).toHaveAttribute(
+       'href',
+       'https://docs.dagu.sh/writing-workflows/scheduling'
+     );
+-    const alertItem = stepItem('Get alerted when something fails');
+-    // Each action says what it gives, so the two are told apart.
+-    expect(alertItem).toHaveTextContent(
+-      'Dagu Cloud: watches this server from outside'
+-    );
+-    expect(alertItem).toHaveTextContent(
+-      'Notification channel: this server sends failures to Slack'
+-    );
+-    const alert = within(alertItem);
+-    expect(
+-      alert.getByRole('link', { name: 'Connect to Dagu Cloud' })
+-    ).toHaveAttribute('href', '/settings#monitoring');
+-    expect(
+-      alert.getByRole('link', { name: 'Add a notification channel' })
+-    ).toHaveAttribute('href', '/notification-channels');
+-    const ai = within(stepItem('Connect an MCP client'));
+-    expect(
+-      ai.getByRole('link', { name: 'Remote MCP through Dagu Cloud' })
+-    ).toHaveAttribute('href', '/settings#remote-access');
+-    expect(
+-      ai.getByRole('link', { name: 'Local MCP with an API key' })
+-    ).toHaveAttribute('href', '/api-keys');
+   });
+ 
+-  it('points at the Workflows page without the sample', () => {
+-    renderChecklist([{ id: 'run', done: false }]);
++  // Each option keeps what it does and what it costs beside its action, so
++  // the two are told apart without reading line order. Dagu Cloud's option
++  // comes first in every step.
++  it.each<[string, ShownOption[]]>([
++    [
++      'Get alerted when something fails',
++      [
++        [
++          'Dagu Cloud',
++          'Free for one server',
++          'from outside',
++          'Connect to Dagu Cloud',
++          '/settings#monitoring',
++        ],
++        [
++          'Notification channel',
++          'Free',
++          'This server posts failures',
++          'Add channel',
++          '/notification-channels',
++        ],
++      ],
++    ],
++    [
++      'Connect an MCP client',
++      [
++        [
++          'Remote MCP',
++          'Paid plan or trial',
++          'No open port or public IP',
++          'Set up remote MCP',
++          '/settings#remote-access',
++        ],
++        [
++          'Local MCP',
++          'Free',
++          'with an API key',
++          'Create an API key',
++          '/api-keys',
++        ],
++      ],
++    ],
++  ])('offers the options of %s, Dagu Cloud first', (title, options) => {
++    renderChecklist();
+ 
++    const panel = pick(title);
+     expect(
+-      screen.getByRole('link', { name: 'Open Workflows' })
+-    ).toHaveAttribute('href', '/dags');
+-  });
+-
+-  it('shrinks a done step to its title', () => {
+-    renderChecklist([
+-      { id: 'run', done: true, exampleFile: 'example-06-retry-on-failure' },
+-      { id: 'create', done: false },
+-    ]);
+-
+-    expect(screen.getByText('1 of 2 done')).toBeVisible();
+-    const done = stepItem('Run a workflow');
+-    expect(done).toHaveTextContent('Run a workflow (Done)');
+-    expect(within(done).queryByRole('link')).not.toBeInTheDocument();
++      within(panel)
++        .getAllByRole('heading', { level: 4 })
++        .map((heading) => heading.textContent)
++    ).toEqual(options.map(([name]) => name));
++    for (const [name, price, detail, action, href] of options) {
++      const option = within(panel).getByRole('group', { name });
++      expect(option).toHaveTextContent(price);
++      expect(option).toHaveTextContent(detail);
++      expect(
++        within(option).getByRole('link', { name: action })
++      ).toHaveAttribute('href', href);
++    }
+   });
+ 
+-  it('offers only the alert actions the user may take', () => {
++  it('offers only the options the user may take', () => {
+     renderChecklist([
+       { id: 'alert', done: false, canConnect: false, canAddChannel: true },
+     ]);
+ 
++    const panel = screen.getByRole('region', {
++      name: 'Get alerted when something fails',
++    });
+     expect(
+-      screen.queryByRole('link', { name: 'Connect to Dagu Cloud' })
++      within(panel).queryByRole('group', { name: 'Dagu Cloud' })
+     ).not.toBeInTheDocument();
+     expect(
+-      screen.getByRole('link', { name: 'Add a notification channel' })
++      within(panel).getByRole('group', { name: 'Notification channel' })
+     ).toBeVisible();
+-    expect(stepItem('Get alerted when something fails')).not.toHaveTextContent(
+-      'Dagu Cloud:'
+-    );
++  });
++
++  it('links the account step to the workspace connections', () => {
++    renderChecklist([{ id: 'account', done: false, workspace: 'ops' }]);
++
++    expect(
++      screen.getByRole('link', { name: 'Open Connections' })
++    ).toHaveAttribute('href', '/connections?workspace=ops');
++  });
++
++  it('points at the Workflows page without the sample', () => {
++    renderChecklist([{ id: 'run', done: false }]);
++
++    expect(
++      screen.getByRole('link', { name: 'Open Workflows' })
++    ).toHaveAttribute('href', '/dags');
+   });
+ 
+   it('dismisses', () => {
+diff --git a/ui/src/features/dags/components/common/CreateDAGButton.tsx b/ui/src/features/dags/components/common/CreateDAGButton.tsx
+index 54dc4dca..79aac651 100644
+--- a/ui/src/features/dags/components/common/CreateDAGButton.tsx
++++ b/ui/src/features/dags/components/common/CreateDAGButton.tsx
+@@ -20,9 +20,10 @@ import { I18nText } from '@/i18n/I18nText';
+ 
+ /**
+  * CreateDAGButton displays a button that opens a prompt to create a new DAG
+- * and redirects to the DAG specification page after creation
++ * and redirects to the DAG specification page after creation. A label
++ * replaces the default "New" text.
+  */
+-function CreateDAGButton() {
++function CreateDAGButton({ label }: { label?: string } = {}) {
+   const appBarContext = React.useContext(AppBarContext);
+   const canWrite = useCanWrite();
+   const client = useClient();
+@@ -83,10 +84,16 @@ function CreateDAGButton() {
+ 
+   return (
+     <>
+-      <I18nProps><Button aria-label="Create new DAG" variant="primary" onClick={() => setIsOpen(true)}>
+-        <Plus className="h-4 w-4" />
+-        <I18nText text={"New"} />
+-      </Button></I18nProps>
++      {label ? (
++        <Button variant="primary" onClick={() => setIsOpen(true)}>
++          <I18nText text={label} />
++        </Button>
++      ) : (
++        <I18nProps><Button aria-label="Create new DAG" variant="primary" onClick={() => setIsOpen(true)}>
++          <Plus className="h-4 w-4" />
++          <I18nText text={"New"} />
++        </Button></I18nProps>
++      )}
+ 
+       <DAGNameInputModal
+         isOpen={isOpen}
+diff --git a/ui/src/i18n/locales/de.ts b/ui/src/i18n/locales/de.ts
+index 464ab526..4698c007 100644
+--- a/ui/src/i18n/locales/de.ts
++++ b/ui/src/i18n/locales/de.ts
+@@ -2925,8 +2925,10 @@ export const baseGerman = {
+     'E-Mail an Besitzer und Admins des Arbeitsbereichs',
+   'Email, Slack, Teams, PagerDuty, and webhooks':
+     'E-Mail, Slack, Teams, PagerDuty und Webhooks',
+-  'Alerts the emails and channels set in Dagu Console, such as Slack, Teams, PagerDuty, and webhooks, when a workflow fails or this server goes down.':
+-    'Benachrichtigt die in Dagu Console festgelegten E-Mail-Adressen und Kanäle, etwa Slack, Teams, PagerDuty und Webhooks, wenn ein Workflow fehlschlägt oder dieser Server ausfällt.',
++  "Alerts the emails and channels set in Dagu Console, such as Slack, Teams, PagerDuty, and webhooks, when this server goes down, a workflow fails, or a scheduled run doesn't start.":
++    'Benachrichtigt die in Dagu Console festgelegten E-Mail-Adressen und Kanäle, etwa Slack, Teams, PagerDuty und Webhooks, wenn dieser Server ausfällt, ein Workflow fehlschlägt oder ein geplanter Lauf nicht startet.',
++  "A paid plan or a trial adds alerts when a scheduled run doesn't start or runs too long, and shows all your servers in one place.":
++    'Ein bezahlter Plan oder eine Testphase ergänzt Benachrichtigungen, wenn ein geplanter Lauf nicht startet oder zu lange läuft, und zeigt alle Ihre Server an einem Ort.',
+   'Health, run status, and error messages':
+     'Zustand, Laufstatus und Fehlermeldungen',
+   'Not now': 'Nicht jetzt',
+@@ -3148,7 +3150,6 @@ export const baseGerman = {
+     'Schritte in YAML definieren. Jeder Schritt führt einen Befehl aus.',
+   'Open Workflows': 'Abläufe öffnen',
+   'Scheduling guide': 'Anleitung Zeitpläne',
+-  'Add a notification channel': 'Benachrichtigungskanal hinzufügen',
+   'Connect an account': 'Konto verbinden',
+   'Sign in to an OAuth account once, and let workflows call its APIs and MCP tools by name.':
+     'Melden Sie sich einmal bei einem OAuth-Konto an, damit Abläufe seine APIs und MCP-Tools über seinen Namen aufrufen.',
+@@ -3157,17 +3158,24 @@ export const baseGerman = {
+   'The bundled sample simulates a flaky API call: it fails once, then succeeds on its automatic retry.':
+     'Das mitgelieferte Beispiel simuliert einen instabilen API-Aufruf: Er schlägt einmal fehl und gelingt beim automatischen erneuten Versuch.',
+   'Open the sample': 'Beispiel öffnen',
+-  'Add a cron schedule, such as schedule: "0 9 * * *", and the scheduler starts the workflow on time.':
+-    'Fügen Sie einen Cron-Zeitplan wie schedule: "0 9 * * *" hinzu, und der Scheduler startet den Workflow pünktlich.',
+-  'Dagu Cloud: watches this server from outside and alerts you when it goes down or a workflow fails. Free for one server.':
+-    'Dagu Cloud: überwacht diesen Server von außen und benachrichtigt Sie, wenn er ausfällt oder ein Workflow fehlschlägt. Kostenlos für einen Server.',
+-  'Notification channel: this server sends failures to Slack, Teams, Telegram, email, or a webhook, without Dagu Cloud.':
+-    'Benachrichtigungskanal: Dieser Server sendet Fehler selbst an Slack, Teams, Telegram, E-Mail oder einen Webhook, ohne Dagu Cloud.',
+-  'Local MCP: clients that can reach this server, such as Claude Code, connect with an API key. Free.':
+-    'Lokales MCP: Clients, die diesen Server erreichen, etwa Claude Code, verbinden sich mit einem API-Schlüssel. Kostenlos.',
+-  'Remote MCP: clients anywhere, such as ChatGPT, connect through Dagu Cloud with no open port. Needs a paid plan or a trial.':
+-    'Remote-MCP: Clients überall, etwa ChatGPT, verbinden sich über Dagu Cloud ohne offenen Port. Erfordert einen bezahlten Plan oder eine Testphase.',
+-  'Local MCP with an API key': 'Lokales MCP mit API-Schlüssel',
++  'Dagu Cloud': 'Dagu Cloud',
++  'Notification channel': 'Benachrichtigungskanal',
++  'Local MCP': 'Lokales MCP',
++  'Free for one server': 'Kostenlos für einen Server',
++  'Paid plan or trial': 'Bezahlter Plan oder Testphase',
++  'Watches this server from outside: alerts when it goes down or a workflow fails.':
++    'Überwacht diesen Server von außen: benachrichtigt, wenn er ausfällt oder ein Workflow fehlschlägt.',
++  'This server posts failures to Slack, Teams, Telegram, email, or a webhook.':
++    'Dieser Server sendet Fehler selbst an Slack, Teams, Telegram, E-Mail oder einen Webhook.',
++  'Clients that can reach this server, such as Claude Code, connect with an API key.':
++    'Clients, die diesen Server erreichen, etwa Claude Code, verbinden sich mit einem API-Schlüssel.',
++  'Clients anywhere, such as ChatGPT, connect through Dagu Cloud with OAuth. No open port or public IP.':
++    'Clients überall, etwa ChatGPT, verbinden sich über Dagu Cloud mit OAuth. Kein offener Port und keine öffentliche IP.',
++  'Create an API key': 'API-Schlüssel erstellen',
++  'Set up remote MCP': 'Remote-MCP einrichten',
++  'Create a workflow': 'Workflow erstellen',
++  "Add a cron schedule to the workflow's YAML. The scheduler starts it on time.":
++    'Fügen Sie dem YAML des Workflows einen Cron-Zeitplan hinzu. Der Scheduler startet ihn pünktlich.',
+   'Could not change remote MCP.': 'Remote-MCP konnte nicht geändert werden.',
+   'Remote MCP status unavailable': 'Remote-MCP-Status nicht verfügbar',
+   Access: 'Zugriff',
+diff --git a/ui/src/i18n/locales/en.ts b/ui/src/i18n/locales/en.ts
+index c9228ee2..4c4a295a 100644
+--- a/ui/src/i18n/locales/en.ts
++++ b/ui/src/i18n/locales/en.ts
+@@ -2894,8 +2894,10 @@ export const baseEnglish = {
+     "Email to the workspace's owners and admins",
+   'Email, Slack, Teams, PagerDuty, and webhooks':
+     'Email, Slack, Teams, PagerDuty, and webhooks',
+-  'Alerts the emails and channels set in Dagu Console, such as Slack, Teams, PagerDuty, and webhooks, when a workflow fails or this server goes down.':
+-    'Alerts the emails and channels set in Dagu Console, such as Slack, Teams, PagerDuty, and webhooks, when a workflow fails or this server goes down.',
++  "Alerts the emails and channels set in Dagu Console, such as Slack, Teams, PagerDuty, and webhooks, when this server goes down, a workflow fails, or a scheduled run doesn't start.":
++    "Alerts the emails and channels set in Dagu Console, such as Slack, Teams, PagerDuty, and webhooks, when this server goes down, a workflow fails, or a scheduled run doesn't start.",
++  "A paid plan or a trial adds alerts when a scheduled run doesn't start or runs too long, and shows all your servers in one place.":
++    "A paid plan or a trial adds alerts when a scheduled run doesn't start or runs too long, and shows all your servers in one place.",
+   'Health, run status, and error messages':
+     'Health, run status, and error messages',
+   'Not now': 'Not now',
+@@ -3110,7 +3112,6 @@ export const baseEnglish = {
+     'Define steps in YAML. Each step runs a command.',
+   'Open Workflows': 'Open Workflows',
+   'Scheduling guide': 'Scheduling guide',
+-  'Add a notification channel': 'Add a notification channel',
+   'Connect an account': 'Connect an account',
+   'Sign in to an OAuth account once, and let workflows call its APIs and MCP tools by name.':
+     'Sign in to an OAuth account once, and let workflows call its APIs and MCP tools by name.',
+@@ -3119,17 +3120,24 @@ export const baseEnglish = {
+   'The bundled sample simulates a flaky API call: it fails once, then succeeds on its automatic retry.':
+     'The bundled sample simulates a flaky API call: it fails once, then succeeds on its automatic retry.',
+   'Open the sample': 'Open the sample',
+-  'Add a cron schedule, such as schedule: "0 9 * * *", and the scheduler starts the workflow on time.':
+-    'Add a cron schedule, such as schedule: "0 9 * * *", and the scheduler starts the workflow on time.',
+-  'Dagu Cloud: watches this server from outside and alerts you when it goes down or a workflow fails. Free for one server.':
+-    'Dagu Cloud: watches this server from outside and alerts you when it goes down or a workflow fails. Free for one server.',
+-  'Notification channel: this server sends failures to Slack, Teams, Telegram, email, or a webhook, without Dagu Cloud.':
+-    'Notification channel: this server sends failures to Slack, Teams, Telegram, email, or a webhook, without Dagu Cloud.',
+-  'Local MCP: clients that can reach this server, such as Claude Code, connect with an API key. Free.':
+-    'Local MCP: clients that can reach this server, such as Claude Code, connect with an API key. Free.',
+-  'Remote MCP: clients anywhere, such as ChatGPT, connect through Dagu Cloud with no open port. Needs a paid plan or a trial.':
+-    'Remote MCP: clients anywhere, such as ChatGPT, connect through Dagu Cloud with no open port. Needs a paid plan or a trial.',
+-  'Local MCP with an API key': 'Local MCP with an API key',
++  'Dagu Cloud': 'Dagu Cloud',
++  'Notification channel': 'Notification channel',
++  'Local MCP': 'Local MCP',
++  'Free for one server': 'Free for one server',
++  'Paid plan or trial': 'Paid plan or trial',
++  'Watches this server from outside: alerts when it goes down or a workflow fails.':
++    'Watches this server from outside: alerts when it goes down or a workflow fails.',
++  'This server posts failures to Slack, Teams, Telegram, email, or a webhook.':
++    'This server posts failures to Slack, Teams, Telegram, email, or a webhook.',
++  'Clients that can reach this server, such as Claude Code, connect with an API key.':
++    'Clients that can reach this server, such as Claude Code, connect with an API key.',
++  'Clients anywhere, such as ChatGPT, connect through Dagu Cloud with OAuth. No open port or public IP.':
++    'Clients anywhere, such as ChatGPT, connect through Dagu Cloud with OAuth. No open port or public IP.',
++  'Create an API key': 'Create an API key',
++  'Set up remote MCP': 'Set up remote MCP',
++  'Create a workflow': 'Create a workflow',
++  "Add a cron schedule to the workflow's YAML. The scheduler starts it on time.":
++    "Add a cron schedule to the workflow's YAML. The scheduler starts it on time.",
+   'Could not change remote MCP.': 'Could not change remote MCP.',
+   'Remote MCP status unavailable': 'Remote MCP status unavailable',
+   Access: 'Access',
+diff --git a/ui/src/i18n/locales/fr.ts b/ui/src/i18n/locales/fr.ts
+index be272108..d8318533 100644
+--- a/ui/src/i18n/locales/fr.ts
++++ b/ui/src/i18n/locales/fr.ts
+@@ -2974,8 +2974,10 @@ export const baseFrench = {
+     'E-mail aux propriétaires et aux administrateurs de l’espace de travail',
+   'Email, Slack, Teams, PagerDuty, and webhooks':
+     'E-mail, Slack, Teams, PagerDuty et webhooks',
+-  'Alerts the emails and channels set in Dagu Console, such as Slack, Teams, PagerDuty, and webhooks, when a workflow fails or this server goes down.':
+-    'Alerte les e-mails et les canaux définis dans Dagu Console, comme Slack, Teams, PagerDuty et les webhooks, quand un workflow échoue ou que ce serveur tombe.',
++  "Alerts the emails and channels set in Dagu Console, such as Slack, Teams, PagerDuty, and webhooks, when this server goes down, a workflow fails, or a scheduled run doesn't start.":
++    'Alerte les e-mails et les canaux définis dans Dagu Console, comme Slack, Teams, PagerDuty et les webhooks, quand ce serveur tombe, qu’un workflow échoue ou qu’une exécution planifiée ne démarre pas.',
++  "A paid plan or a trial adds alerts when a scheduled run doesn't start or runs too long, and shows all your servers in one place.":
++    'Une offre payante ou un essai ajoute des alertes quand une exécution planifiée ne démarre pas ou dure trop longtemps, et affiche tous vos serveurs au même endroit.',
+   'Health, run status, and error messages':
+     'État de santé, statut des exécutions et messages d’erreur',
+   'Not now': 'Pas maintenant',
+@@ -3201,26 +3203,32 @@ export const baseFrench = {
+     'Définissez des étapes en YAML. Chaque étape exécute une commande.',
+   'Open Workflows': 'Ouvrir les workflows',
+   'Scheduling guide': 'Guide de planification',
+-  'Add a notification channel': 'Ajouter un canal de notification',
+   'Connect an account': 'Connecter un compte',
+   'Sign in to an OAuth account once, and let workflows call its APIs and MCP tools by name.':
+     'Connectez-vous une fois à un compte OAuth pour que les workflows appellent ses API et ses outils MCP par son nom.',
+   'Open Connections': 'Ouvrir les connexions',
+   'Connect an MCP client': 'Connecter un client MCP',
+   'The bundled sample simulates a flaky API call: it fails once, then succeeds on its automatic retry.':
+-    'L’exemple fourni simule un appel d’API instable : il échoue une fois, puis réussit grâce à la nouvelle tentative automatique.',
++    'L’exemple fourni simule un appel d’API instable : il échoue une fois, puis réussit grâce à la nouvelle tentative automatique.',
+   'Open the sample': 'Ouvrir l’exemple',
+-  'Add a cron schedule, such as schedule: "0 9 * * *", and the scheduler starts the workflow on time.':
+-    'Ajoutez une planification cron, comme schedule: "0 9 * * *", et le planificateur lance le workflow à l’heure.',
+-  'Dagu Cloud: watches this server from outside and alerts you when it goes down or a workflow fails. Free for one server.':
+-    'Dagu Cloud : surveille ce serveur de l’extérieur et vous alerte quand il tombe ou qu’un workflow échoue. Gratuit pour un serveur.',
+-  'Notification channel: this server sends failures to Slack, Teams, Telegram, email, or a webhook, without Dagu Cloud.':
+-    'Canal de notification : ce serveur envoie lui-même les échecs vers Slack, Teams, Telegram, un e-mail ou un webhook, sans Dagu Cloud.',
+-  'Local MCP: clients that can reach this server, such as Claude Code, connect with an API key. Free.':
+-    'MCP local : les clients qui atteignent ce serveur, comme Claude Code, se connectent avec une clé d’API. Gratuit.',
+-  'Remote MCP: clients anywhere, such as ChatGPT, connect through Dagu Cloud with no open port. Needs a paid plan or a trial.':
+-    'MCP distant : des clients n’importe où, comme ChatGPT, se connectent via Dagu Cloud sans port ouvert. Nécessite une offre payante ou un essai.',
+-  'Local MCP with an API key': 'MCP local avec une clé d’API',
++  'Dagu Cloud': 'Dagu Cloud',
++  'Notification channel': 'Canal de notification',
++  'Local MCP': 'MCP local',
++  'Free for one server': 'Gratuit pour un serveur',
++  'Paid plan or trial': 'Offre payante ou essai',
++  'Watches this server from outside: alerts when it goes down or a workflow fails.':
++    'Surveille ce serveur de l’extérieur : alerte quand il tombe ou qu’un workflow échoue.',
++  'This server posts failures to Slack, Teams, Telegram, email, or a webhook.':
++    'Ce serveur envoie lui-même les échecs vers Slack, Teams, Telegram, un e-mail ou un webhook.',
++  'Clients that can reach this server, such as Claude Code, connect with an API key.':
++    'Les clients qui atteignent ce serveur, comme Claude Code, se connectent avec une clé d’API.',
++  'Clients anywhere, such as ChatGPT, connect through Dagu Cloud with OAuth. No open port or public IP.':
++    'Des clients n’importe où, comme ChatGPT, se connectent via Dagu Cloud avec OAuth. Aucun port ouvert ni IP publique.',
++  'Create an API key': 'Créer une clé d’API',
++  'Set up remote MCP': 'Configurer le MCP distant',
++  'Create a workflow': 'Créer un workflow',
++  "Add a cron schedule to the workflow's YAML. The scheduler starts it on time.":
++    'Ajoutez un planning cron au YAML du workflow. Le planificateur le lance à l’heure.',
+   'Could not change remote MCP.': 'Impossible de modifier le MCP distant.',
+   'Remote MCP status unavailable': 'État du MCP distant indisponible',
+   Access: 'Accès',
+diff --git a/ui/src/i18n/locales/ja.ts b/ui/src/i18n/locales/ja.ts
+index 1da7c9c0..e339fe0b 100644
+--- a/ui/src/i18n/locales/ja.ts
++++ b/ui/src/i18n/locales/ja.ts
+@@ -2924,8 +2924,10 @@ export const baseJapanese = {
+     'ワークスペースのオーナーと管理者へのメール',
+   'Email, Slack, Teams, PagerDuty, and webhooks':
+     'メール、Slack、Teams、PagerDuty、Webhook',
+-  'Alerts the emails and channels set in Dagu Console, such as Slack, Teams, PagerDuty, and webhooks, when a workflow fails or this server goes down.':
+-    'ワークフローが失敗したときや、このサーバーが停止したときに、Dagu Console で設定したメールと、Slack、Teams、PagerDuty、Webhook などのチャネルへ通知します。',
++  "Alerts the emails and channels set in Dagu Console, such as Slack, Teams, PagerDuty, and webhooks, when this server goes down, a workflow fails, or a scheduled run doesn't start.":
++    'このサーバーが停止したとき、ワークフローが失敗したとき、スケジュール実行が始まらなかったときに、Dagu Console で設定したメールと、Slack、Teams、PagerDuty、Webhook などのチャネルへ通知します。',
++  "A paid plan or a trial adds alerts when a scheduled run doesn't start or runs too long, and shows all your servers in one place.":
++    '有料プランまたはトライアルでは、スケジュール実行が始まらなかったときや長引いたときにも通知し、すべてのサーバーを 1 か所で確認できます。',
+   'Health, run status, and error messages':
+     'ヘルス、実行状況、エラーメッセージ',
+   'Not now': '今はしない',
+@@ -3143,7 +3145,6 @@ export const baseJapanese = {
+     'YAML でステップを定義します。各ステップはコマンドを 1 つ実行します。',
+   'Open Workflows': 'ワークフローを開く',
+   'Scheduling guide': 'スケジュールのガイド',
+-  'Add a notification channel': '通知チャネルを追加',
+   'Connect an account': 'アカウントを接続',
+   'Sign in to an OAuth account once, and let workflows call its APIs and MCP tools by name.':
+     'OAuth アカウントに一度サインインすれば、ワークフローが名前でその API と MCP ツールを呼び出せます。',
+@@ -3152,17 +3153,24 @@ export const baseJapanese = {
+   'The bundled sample simulates a flaky API call: it fails once, then succeeds on its automatic retry.':
+     '同梱のサンプルは不安定な API 呼び出しを再現します。1 回目は失敗し、自動リトライで成功します。',
+   'Open the sample': 'サンプルを開く',
+-  'Add a cron schedule, such as schedule: "0 9 * * *", and the scheduler starts the workflow on time.':
+-    'schedule: "0 9 * * *" のような cron スケジュールを追加すると、スケジューラーが時刻どおりにワークフローを開始します。',
+-  'Dagu Cloud: watches this server from outside and alerts you when it goes down or a workflow fails. Free for one server.':
+-    'Dagu Cloud: このサーバーを外部から監視し、停止したときやワークフローが失敗したときに通知します。1 台まで無料です。',
+-  'Notification channel: this server sends failures to Slack, Teams, Telegram, email, or a webhook, without Dagu Cloud.':
+-    '通知チャネル: このサーバー自身が失敗を Slack、Teams、Telegram、メール、Webhook に送信します。Dagu Cloud は不要です。',
+-  'Local MCP: clients that can reach this server, such as Claude Code, connect with an API key. Free.':
+-    'ローカル MCP: Claude Code など、このサーバーに届くクライアントが API キーで接続します。無料です。',
+-  'Remote MCP: clients anywhere, such as ChatGPT, connect through Dagu Cloud with no open port. Needs a paid plan or a trial.':
+-    'リモート MCP: ChatGPT などどこにあるクライアントも、ポートを開けずに Dagu Cloud 経由で接続します。有料プランまたはトライアルが必要です。',
+-  'Local MCP with an API key': 'API キーでローカル MCP',
++  'Dagu Cloud': 'Dagu Cloud',
++  'Notification channel': '通知チャネル',
++  'Local MCP': 'ローカル MCP',
++  'Free for one server': '1 台まで無料',
++  'Paid plan or trial': '有料プランまたはトライアル',
++  'Watches this server from outside: alerts when it goes down or a workflow fails.':
++    'このサーバーを外部から監視し、停止したときやワークフローが失敗したときに通知します。',
++  'This server posts failures to Slack, Teams, Telegram, email, or a webhook.':
++    'このサーバー自身が失敗を Slack、Teams、Telegram、メール、Webhook に送信します。',
++  'Clients that can reach this server, such as Claude Code, connect with an API key.':
++    'Claude Code など、このサーバーに届くクライアントが API キーで接続します。',
++  'Clients anywhere, such as ChatGPT, connect through Dagu Cloud with OAuth. No open port or public IP.':
++    'ChatGPT などどこにあるクライアントも、Dagu Cloud 経由で OAuth で接続します。ポートの開放もパブリック IP も不要です。',
++  'Create an API key': 'API キーを作成',
++  'Set up remote MCP': 'リモート MCP を設定',
++  'Create a workflow': 'ワークフローを作成',
++  "Add a cron schedule to the workflow's YAML. The scheduler starts it on time.":
++    'ワークフローの YAML に cron スケジュールを追加すると、スケジューラーが時刻どおりに起動します。',
+   'Could not change remote MCP.': 'リモート MCP を変更できませんでした。',
+   'Remote MCP status unavailable': 'リモート MCP の状態を取得できません',
+   Access: 'アクセス',
+diff --git a/ui/src/i18n/locales/zh-CN.ts b/ui/src/i18n/locales/zh-CN.ts
+index 36f14eb5..a3cf9093 100644
+--- a/ui/src/i18n/locales/zh-CN.ts
++++ b/ui/src/i18n/locales/zh-CN.ts
+@@ -2815,8 +2815,10 @@ export const baseChinese = {
+     '发送给工作区所有者和管理员的邮件',
+   'Email, Slack, Teams, PagerDuty, and webhooks':
+     '邮件、Slack、Teams、PagerDuty 和 Webhook',
+-  'Alerts the emails and channels set in Dagu Console, such as Slack, Teams, PagerDuty, and webhooks, when a workflow fails or this server goes down.':
+-    '工作流失败或此服务器宕机时，向 Dagu Console 中设置的邮件和渠道（如 Slack、Teams、PagerDuty 和 Webhook）发出通知。',
++  "Alerts the emails and channels set in Dagu Console, such as Slack, Teams, PagerDuty, and webhooks, when this server goes down, a workflow fails, or a scheduled run doesn't start.":
++    '此服务器宕机、工作流失败或定时运行未启动时，向 Dagu Console 中设置的邮件和渠道（如 Slack、Teams、PagerDuty 和 Webhook）发出通知。',
++  "A paid plan or a trial adds alerts when a scheduled run doesn't start or runs too long, and shows all your servers in one place.":
++    '付费计划或试用还会在定时运行未启动或运行过久时发出通知，并可在一处查看你的所有服务器。',
+   'Health, run status, and error messages': '健康状态、运行状态和错误消息',
+   'Not now': '暂不',
+   '{plan} plan': '{plan} 套餐',
+@@ -3025,7 +3027,6 @@ export const baseChinese = {
+     '用 YAML 定义步骤，每个步骤运行一条命令。',
+   'Open Workflows': '打开工作流',
+   'Scheduling guide': '计划指南',
+-  'Add a notification channel': '添加通知频道',
+   'Connect an account': '连接账户',
+   'Sign in to an OAuth account once, and let workflows call its APIs and MCP tools by name.':
+     '只需登录一次 OAuth 账户，工作流即可按名称调用它的 API 和 MCP 工具。',
+@@ -3034,17 +3035,24 @@ export const baseChinese = {
+   'The bundled sample simulates a flaky API call: it fails once, then succeeds on its automatic retry.':
+     '内置示例模拟一个不稳定的 API 调用：第一次失败，自动重试后成功。',
+   'Open the sample': '打开示例',
+-  'Add a cron schedule, such as schedule: "0 9 * * *", and the scheduler starts the workflow on time.':
+-    '添加 cron 计划，例如 schedule: "0 9 * * *"，调度器会按时启动工作流。',
+-  'Dagu Cloud: watches this server from outside and alerts you when it goes down or a workflow fails. Free for one server.':
+-    'Dagu Cloud：从外部监控此服务器，在其宕机或工作流失败时通知你。一台服务器免费。',
+-  'Notification channel: this server sends failures to Slack, Teams, Telegram, email, or a webhook, without Dagu Cloud.':
+-    '通知渠道：此服务器自行将失败发送到 Slack、Teams、Telegram、邮件或 Webhook，无需 Dagu Cloud。',
+-  'Local MCP: clients that can reach this server, such as Claude Code, connect with an API key. Free.':
+-    '本地 MCP：能访问此服务器的客户端（如 Claude Code）使用 API 密钥连接。免费。',
+-  'Remote MCP: clients anywhere, such as ChatGPT, connect through Dagu Cloud with no open port. Needs a paid plan or a trial.':
+-    '远程 MCP：任何位置的客户端（如 ChatGPT）都可通过 Dagu Cloud 连接，无需开放端口。需要付费计划或试用。',
+-  'Local MCP with an API key': '使用 API 密钥的本地 MCP',
++  'Dagu Cloud': 'Dagu Cloud',
++  'Notification channel': '通知渠道',
++  'Local MCP': '本地 MCP',
++  'Free for one server': '一台服务器免费',
++  'Paid plan or trial': '付费计划或试用',
++  'Watches this server from outside: alerts when it goes down or a workflow fails.':
++    '从外部监控此服务器，在其宕机或工作流失败时发出通知。',
++  'This server posts failures to Slack, Teams, Telegram, email, or a webhook.':
++    '此服务器自行将失败发送到 Slack、Teams、Telegram、邮件或 Webhook。',
++  'Clients that can reach this server, such as Claude Code, connect with an API key.':
++    '能访问此服务器的客户端（如 Claude Code）使用 API 密钥连接。',
++  'Clients anywhere, such as ChatGPT, connect through Dagu Cloud with OAuth. No open port or public IP.':
++    '任何位置的客户端（如 ChatGPT）都可通过 Dagu Cloud 以 OAuth 连接。无需开放端口或公网 IP。',
++  'Create an API key': '创建 API 密钥',
++  'Set up remote MCP': '设置远程 MCP',
++  'Create a workflow': '创建工作流',
++  "Add a cron schedule to the workflow's YAML. The scheduler starts it on time.":
++    '在工作流的 YAML 中添加 cron 计划，调度器会按时启动它。',
+   'Could not change remote MCP.': '无法更改远程 MCP。',
+   'Remote MCP status unavailable': '无法获取远程 MCP 状态',
+   Access: '访问',
+diff --git a/ui/src/pages/license/ConnectSection.tsx b/ui/src/pages/license/ConnectSection.tsx
+index d51d7a3b..3f13771f 100644
+--- a/ui/src/pages/license/ConnectSection.tsx
++++ b/ui/src/pages/license/ConnectSection.tsx
+@@ -185,6 +185,9 @@ export function ConnectSection({
+           <p className="text-sm text-muted-foreground">
+             {ts(
+               'Watches this server from outside and alerts you when it goes down or a workflow fails. Free for one server.'
++            )}{' '}
++            {ts(
++              "A paid plan or a trial adds alerts when a scheduled run doesn't start or runs too long, and shows all your servers in one place."
+             )}
+           </p>
+         </div>
+diff --git a/ui/src/pages/license/__tests__/index.test.tsx b/ui/src/pages/license/__tests__/index.test.tsx
+index 58019db3..f3bfc67e 100644
+--- a/ui/src/pages/license/__tests__/index.test.tsx
++++ b/ui/src/pages/license/__tests__/index.test.tsx
+@@ -902,7 +902,7 @@ describe('LicensePage', () => {
+       expect(row('Status')).toHaveTextContent('Monitoring only');
+       expect(
+         await within(await findMonitoringCard()).findByText(
+-          'Health and run status'
++          'Health, run status, and error messages'
+         )
+       ).toBeVisible();
+       expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+diff --git a/ui/src/testing/frenchText.ts b/ui/src/testing/frenchText.ts
+index b1f7d4b8..82717d6b 100644
+--- a/ui/src/testing/frenchText.ts
++++ b/ui/src/testing/frenchText.ts
+@@ -33,6 +33,7 @@ export const SAME_IN_FRENCH: ReadonlySet<string> = new Set([
+   'D',
+   'DAG',
+   'DAGU-XXXX-XXXX-XXXX-XXXX',
++  'Dagu Cloud',
+   'Dagu v',
+   'Date',
+   'Dates',
