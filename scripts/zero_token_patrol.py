@@ -80,6 +80,38 @@ def unbuilt_source_counts(state, rows, published_names):
     return {"new_unbuilt_sources_ready": ready, "new_unbuilt_waiting_sources": waiting}
 
 
+def kickoff_status(state, repo, server):
+    def record(path):
+        try:
+            return json.loads(path.read_bytes())
+        except (OSError, ValueError):
+            return {}
+
+    policy = record(repo / "configs/jty1_near_miss_kickoff.json")
+    result = {}
+    for item in policy.get("candidates", []):
+        if item["server"] != server:
+            continue
+        repository = item["repository"]
+        for pair in (state / "builds" / repository.replace("/", "__")).glob(item["pair_prefix"] + "*..*"):
+            wrong, right = pair.name.split("..", 1)
+            build = pair / "workflow-build"
+            image = record(build / "status.json")
+            repair = record(build / "gha-model-repair.json")
+            slug = f"{repository.lower().replace('/', '-')}-{wrong[:8]}-{right[:8]}-"
+            paths = (state / "campaign-100/evidence").glob(slug + "*/evaluations/*/admission.json")
+            latest = max(paths, key=lambda path: path.stat().st_mtime, default=None)
+            controls = "待验收"
+            if latest:
+                scores = [record(latest.parent / (role + ".json")).get("reward") for role in ("nop", "oracle")]
+                controls = f"{latest.parents[2].name} {record(latest).get('status')} nop={scores[0]} oracle={scores[1]}"
+            key = f"{repository}@{wrong[:8]}..{right[:8]}"
+            result[key] = f"{image.get('state', 'queued')} | repair={repair.get('round')} feasible={repair.get('offline_feasible')} | {controls}"
+    status = record(state / "image-build-status.json")
+    active = len(status.get("active", [])) if time.time() - (status.get("updated") or 0) < 180 else 0
+    return result, active
+
+
 def check_local() -> dict:
     info: dict = {
         "head": sh(f"git -C {REPO_DIR} rev-parse --short HEAD")[1],
@@ -96,7 +128,8 @@ def check_local() -> dict:
     non_k8s = [l for l in dps.splitlines() if l.strip() and not l.startswith("k8s_")]
     recs = [l for l in non_k8s if "cwci-rec-" in l]
     info["running_non_k8s"] = non_k8s
-    info["active_builds"] = len(recs)
+    info["kickoff"], scheduled = kickoff_status(LOCAL_STATE, REPO_DIR, "local")
+    info["active_builds"] = max(len(recs), scheduled)
 
     # Safe local cleanup if /mnt/sdc < 80G
     if 0 <= info["disk_sdc_gb"] < 80:
@@ -221,7 +254,7 @@ def check_local() -> dict:
     return info
 
 
-REMOTE_INSPECT_PY = inspect.getsource(unbuilt_source_counts) + r"""
+REMOTE_INSPECT_PY = inspect.getsource(unbuilt_source_counts) + inspect.getsource(kickoff_status) + r"""
 import json, pathlib, subprocess, time
 
 def sh(cmd):
@@ -251,7 +284,8 @@ out["disk_dind_ram_gb"] = avail_gb("docker exec hardci-dind-jiangty9 df -k /dind
 _, cps = sh(f"{COLL} docker ps --format '{{{{.Names}}}}\t{{{{.Status}}}}'")
 coll_lines = [l for l in cps.splitlines() if l.strip()]
 out["coll_running"] = coll_lines
-out["active_builds"] = sum(1 for l in coll_lines if "cwci-rec-" in l)
+out["kickoff"], scheduled = kickoff_status(STATE, REPO, "remote")
+out["active_builds"] = max(scheduled, sum(1 for l in coll_lines if "cwci-rec-" in l))
 
 _, eps = sh("docker exec hardci-eval-dind docker ps --format '{{.Names}}\t{{.Status}}'")
 eval_lines = [l for l in eps.splitlines() if l.strip()]
@@ -480,7 +514,7 @@ def main() -> int:
         "",
         "## Local (`108.205`)",
         f"- **Disk**: `/`={loc.get('disk_root_gb')}G, `/mnt/sdc`={loc.get('disk_sdc_gb')}G, `/dev/shm`={loc.get('disk_shm_gb')}G",
-        f"- **Builds**: active `cwci-rec`={loc.get('active_builds')}, `build_ready`={loc.get('build_ready_total')} (raw unbuilt={loc.get('build_ready_unbuilt')}, new with source={loc.get('new_unbuilt_sources_ready')}, new waiting on source={loc.get('new_unbuilt_waiting_sources')}), `pending_causal`={loc.get('pending_causal_review')}",
+        f"- **Builds**: active builds={loc.get('active_builds')}, `build_ready`={loc.get('build_ready_total')} (raw unbuilt={loc.get('build_ready_unbuilt')}, new with source={loc.get('new_unbuilt_sources_ready')}, new waiting on source={loc.get('new_unbuilt_waiting_sources')}), `pending_causal`={loc.get('pending_causal_review')}",
         f"- **GitHub Tokens (masked)**: {', '.join(loc.get('tokens', []))}",
         f"- **Auto Actions**: {', '.join(loc.get('actions', [])) or 'none'}",
         f"- **Recent 60m Admission Fails**: {', '.join(loc.get('recent_adm_fails_60m', [])) or 'none'}",
@@ -492,7 +526,7 @@ def main() -> int:
     else:
         lines.extend([
             f"- **Disk**: `/mnt/sda`={rem.get('disk_sda_gb')}G, `/dind-ram`={rem.get('disk_dind_ram_gb')}G, `/dev/shm`={rem.get('disk_shm_gb')}G",
-            f"- **Collection Builds**: active `cwci-rec`={rem.get('active_builds')}, `build_ready`={rem.get('build_ready_total')} (raw unbuilt={rem.get('build_ready_unbuilt')}, new with source={rem.get('new_unbuilt_sources_ready')}, new waiting on source={rem.get('new_unbuilt_waiting_sources')}), `pending_causal`={rem.get('pending_causal_review')}",
+            f"- **Collection Builds**: active builds={rem.get('active_builds')}, `build_ready`={rem.get('build_ready_total')} (raw unbuilt={rem.get('build_ready_unbuilt')}, new with source={rem.get('new_unbuilt_sources_ready')}, new waiting on source={rem.get('new_unbuilt_waiting_sources')}), `pending_causal`={rem.get('pending_causal_review')}",
             f"- **GLM-5.3 `eval-dind` Running ({len(rem.get('eval_dind_running', []))})**:",
             *[f"  - `{row}`" for row in rem.get("eval_dind_running", [])[:14]],
             f"- **GitHub Tokens (masked)**: {', '.join(rem.get('tokens', []))}",
@@ -519,6 +553,9 @@ def main() -> int:
         previous = {}
     with PATROL_LOG_MD.open("a", encoding="utf-8") as log:
         for name, snapshot in (("local", loc), ("remote", rem)):
+            for pair, current in snapshot.get("kickoff", {}).items():
+                if current != previous.get(name, {}).get("kickoff", {}).get(pair):
+                    log.write(f"- {ts} | {name} {pair} | {current}\n")
             before = previous.get(name, {}).get("published_names")
             if before is not None:
                 for slug in sorted(set(snapshot.get("published_names", [])) - set(before)):
