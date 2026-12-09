@@ -66,22 +66,37 @@ ssh jiangty9-156-15 'cd /mnt/sda/home/jiangty9/CrossWorkflowCIBench/CrossWorkFlo
 
 ---
 
-### Step 2：拉起双机 Worker（保持 `dockerfile` 模式 + 开启 `model-build` + 保持 `semantic` 休眠）
+### Step 2：高并发拉起双机 Worker（`dockerfile` 模式 + `model-build` + 保持 `semantic` 休眠）
 
 > 昨晚暂停前的原启动命令已备份在本地 `/tmp/local_paused_cmds.txt` 和远端 `/tmp/remote_paused_cmds.txt`。
+> 硬件实测余量：本地 `108.205`（**128 核 / 251G 内存，可用 221G**），远端 `156-15`（**80 核 / 503G 内存，可用 316G，`/dind-ram` 93.5G**）。
 
-1. **给本地 `/tmp/local_worker_env.txt` 和远端启动脚本注入新环境变量**：
+#### 高并发推荐配比（双机合计：**40 并发构图 + 32 并发验收 + 16 并发 `model-build` 修图**）
+
+| Worker | 本地 `108.205`（128C / 251G） | 远端 `156-15`（80C / 503G / 93.5G `/dind-ram`） | 关键约束 |
+|---|---|---|---|
+| **`image-build`** | **`--workers 24`**（代码上限 24）<br>`CWCI_MAX_HEAVY_COMPILE_SLOTS=6` | **`--workers 16`**（防 93.5G `/dind-ram` 爆盘）<br>`CWCI_MAX_HEAVY_COMPILE_SLOTS=4` | 单容器 `CWCI_GHA_JOB_CPUS=16`、`CWCI_GHA_JOB_MEMORY=32g`、`HARDCI_GHA_WARM_MODE=dockerfile` |
+| **`eval`** | **`--workers 16`** | **`--workers 16`** | 高并发快速消化 `image_ready`，配合 GC 立刻腾出 `/dind-ram` |
+| **`model-build`** | **`HARDCI_MODEL_BUILD_WORKERS=8`**（代码上限 8） | **`HARDCI_MODEL_BUILD_WORKERS=8`** | 专救 `nop=0, oracle=0` 临门一脚难题，15~30s 薄层重建 |
+| **`packets` / `intake`** | `HARDCI_PACKET_WORKERS=16`<br>`HARDCI_SOURCE_WORKERS=16` | `HARDCI_PACKET_WORKERS=16`<br>`HARDCI_SOURCE_WORKERS=16` | 快速备料 |
+| **`scan`** | `HARDCI_SCAN_WORKERS=12` | `HARDCI_SCAN_WORKERS=12` | **严守防封控**：保持 `CWCI_GH_PER_TOKEN_MIN_INTERVAL_SEC=1.2`、`HARDCI_API_RESERVE=1000` |
+| **`semantic` / `difficulty`** | **保持休眠 (`sleep`)** | **保持休眠 (`sleep`)** | 0 上游 LLM Token 消耗 |
+
+1. **给本地 `/tmp/local_worker_env.txt`、`/tmp/run_local_*.sh` 和远端启动脚本注入上述高并发 + 新漏斗环境变量**：
    - `export HARDCI_GHA_WARM_MODE=dockerfile`
    - `export CWCI_HARD_FUNNEL_V2=1`
    - `export CWCI_MIN_BUILD_NON_TEST_FILES=2`
    - `export CWCI_MIN_BUILD_NON_TEST_LINES=35`
    - `export CWCI_SKIP_ZERO_TEST_SINGLE_JOB_EASY=0`
+   - `export HARDCI_MODEL_BUILD_WORKERS=8`
+   - `export CWCI_GHA_JOB_CPUS=16`
+   - `export CWCI_GHA_JOB_MEMORY=32g`
    - 本地保持 `export CWCI_UBUNTU_MIRROR=http://mirrors.nju.edu.cn/ubuntu`（3.2~4.2 MB/s），远端保持 `mirrors.aliyun.com`。
 2. **恢复本地 `cwci-local`**：
-   - 先拉起 `7:image-build`、`8:eval`、`6:model-build`（**核心！负责 15~30s 薄层救活上面 23 道临门一脚难题**）、`9:gc`、`4:packets`、`2:intake`、`1:index`、`0:scan`、`11:img-sync`。
-   - **保持 `3:semantic` 和 `5:difficulty` 休眠（0 上游 LLM Token 消耗）**。
+   - 先拉起 `7:image-build`（`--workers 24`）、`8:eval`（`--workers 16`）、`6:model-build`（`HARDCI_MODEL_BUILD_WORKERS=8`）、`9:gc`、`4:packets`、`2:intake`、`1:index`、`0:scan`、`11:img-sync`。
+   - **保持 `3:semantic` 和 `5:difficulty` 休眠**。
 3. **恢复远端 `hardci300-workers` / `hardci300-gc` / `hardci300-publish`**：
-   - 用最新 `v7.68` 代码重启 `0:image-build-v2`、`3:eval-v2`（`/tmp/run_remote_eval.sh`）、`6:model-build-v2`（**开启！**）、`4:review-packets-v2`、`1:intake-v2`、`7:index-v2`、`8:scan-v2`，以及 `hardci300-gc`、`hardci300-publish`。
+   - 用最新 `v7.68` 代码重启 `0:image-build-v2`（`--workers 16`）、`3:eval-v2`（`--workers 16`）、`6:model-build-v2`（`HARDCI_MODEL_BUILD_WORKERS=8`）、`4:review-packets-v2`、`1:intake-v2`、`7:index-v2`、`8:scan-v2`，以及 `hardci300-gc`、`hardci300-publish`。
    - **保持 `2:semantic-v2` 休眠**。
 4. **先重点盯着 `configs/jty1_near_miss_kickoff.json` 里的 23 道题跑通**：
    - 任何一条被 `model-build` 修活出 `nop=0 -> oracle=1` 后立刻通过 `publish-accepted` 入库；
