@@ -36,6 +36,42 @@ class HarborDifficultyTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"CWCI_HARD_MULTIJOB_PRIORITY": "0"}):
             self.assertEqual(harbor_intake.hard_multi_job_priority_tier(p0, warm_sibling=True, policy=policy), 0)
 
+    def test_false_green_trap_score_priority_rank(self):
+        config = {
+            "mining_policy": {
+                "false_green_trap_scoring": {
+                    "min_priority_score": 5,
+                    "weights": {
+                        "multi_failed_jobs_or_multi_workflow": 3,
+                        "partial_matrix_failure": 2,
+                        "cross_layer_edit": 2,
+                        "changed_files_gte_5": 2,
+                        "fail_streak_gte_2_or_seesaw": 2,
+                        "code_plus_contract_or_config_diff": 3,
+                        "proven_genuine_wrong_repo": 3,
+                    },
+                    "proven_genuine_wrong_repos": ["graphile/crystal"],
+                }
+            },
+            "ecosystems": {"rust": ["kividbio/kividb"]},
+        }
+        high = {
+            "repository": "kividbio/kividb",
+            "multi_failed_jobs": True,
+            "partial_matrix_failure": True,
+            "changed_files_count": 5,
+            "fail_streak": 2,
+            "ci_job_count": 1,
+        }
+        easy = {"repository": "org/easy", "changed_files_count": 1, "ci_job_count": 1}
+        medium = {"repository": "graphile/crystal", "changed_files_count": 1, "ci_job_count": 2}
+
+        self.assertEqual(harbor_intake.false_green_trap_score(high, config), 12.0)
+        self.assertEqual(harbor_intake.false_green_trap_score(medium, config), 3.0)
+        self.assertEqual(harbor_intake.false_green_trap_priority_rank(high, config), 0)
+        self.assertEqual(harbor_intake.false_green_trap_priority_rank(medium, config), 1)
+        self.assertEqual(harbor_intake.false_green_trap_priority_rank(easy, config), 2)
+
     def test_inventory_and_lock_suffixes(self):
         from cwci.auditor import NON_CORE_BASELINE_OR_ASSET_RE
         for name in ("inventory.json", "data/inventory.json", "Cargo.lock"):

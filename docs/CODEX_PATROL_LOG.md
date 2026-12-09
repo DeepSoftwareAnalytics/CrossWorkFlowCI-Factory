@@ -778,3 +778,15 @@ origin/main 与双机代码均为 5adc40e。双机各 284 项单测全部通过�
 - 2026-12-09 18:12:01 UTC+08:00 | local HelixDB/helix-db@054eebbe..38fbb91d | building | repair=None feasible=None | helixdb-helix-db-054eebbe-38fbb91d-408b1ca648-gha nop_offline_env_error nop=0.0 oracle=0.0
 - 2026-12-09 18:12:01 UTC+08:00 | local Local reset stale: legacy:Lumiwealth/lumibot@cdb1f50f, legacy:Lumiwealth/lumibot@04460166, missing_img:eugenioenko/ttt@c446048e, missing_img:zeronsh/zeron@fe8be7fe, legacy:ai-dynamo/dynamo@aad28bed
 - 2026-12-09 18:12:01 UTC+08:00 | remote Remote safe cleanup (dind-ram 10.1G -> 10.1G)
+
+- 2026-12-09 18:27:01 UTC+08:00 | published L/R 26/26 | builds 12/4 | unbuilt 82/108 | new unbuilt with source 27/99 | local free 289.0 GiB | eval containers 0 | alerts local_admission_failures(2), remote_admission_failures(15), remote_dind_ram_low:10.0G
+- 2026-12-09 18:27:01 UTC+08:00 | local Local reset stale: legacy:Lumiwealth/lumibot@cdb1f50f, legacy:Lumiwealth/lumibot@04460166, legacy:ai-dynamo/dynamo@aad28bed
+- 2026-12-09 18:27:01 UTC+08:00 | remote Remote safe cleanup (dind-ram 10.0G -> 10.0G)
+
+- 2026-12-09 18:42:02 UTC+08:00 | published L/R 26/27 | builds 11/8 | unbuilt 82/120 | new unbuilt with source 27/111 | local free 283.0 GiB | eval containers 0 | alerts local_admission_failures(1), remote_admission_failures(15), git_head_mismatch:local=c7761d2 vs remote=1a338f1
+- 2026-12-09 18:42:02 UTC+08:00 | local Local reset stale: legacy:Lumiwealth/lumibot@cdb1f50f, legacy:Lumiwealth/lumibot@04460166, legacy:ai-dynamo/dynamo@aad28bed
+- 2026-12-09 18:42:02 UTC+08:00 | remote 新入库 volcengine-openviking-2385b6f0-59f4a4ef-6755c8c631-gha
+- 2026-12-09 18:42:02 UTC+08:00 | remote Remote reset stale: missing_img:WhiskeySockets/Baileys@a2ffdbb7, missing_img:ppmpreetham/BUI@1ed9a75e, missing_img:crbnos/carbon@1f0ec524, missing_img:gronxb/hot-updater@c91a1340, missing_img:omnigent-ai/omnigent@f88d0d25, missing_img:kividbio/kividb@7a1a7a96, missing_img:ArcReel/ArcReel@65e19a15, missing_img:crbnos/carbon@a7c56a87, missing_img:777genius/agent-teams-ai@9026bcc7, missing_img:daymade/claude-code-skills@6333f221, missing_img:gronxb/hot-updater@e0ef581a, missing_img:LibreCAD/LibreCAD@48a2775d, missing_img:infiniflow/infinity@4e4ae72c, missing_img:facebookincubator/muse-gadget-sdk@fb902f13, missing_img:cogentcore/core@df1c3e12, missing_img:JerBouma/FinanceToolkit@63c5e4e5, missing_img:CodeBoarding/CodeBoarding@9242b37e, missing_img:getnao/nao@35ecba03, legacy:TanStack/db@183987fb
+
+- 2026-12-09 18:57:01 UTC+08:00 | published L/R 26/27 | builds 7/8 | unbuilt 82/116 | new unbuilt with source 27/107 | local free 293.0 GiB | eval containers 2 | alerts local_admission_failures(4), remote_admission_failures(15), git_head_mismatch:local=c7761d2 vs remote=1a338f1
+- 2026-12-09 18:57:01 UTC+08:00 | local Local reset stale: legacy:Lumiwealth/lumibot@cdb1f50f, legacy:Lumiwealth/lumibot@04460166, legacy:ai-dynamo/dynamo@aad28bed

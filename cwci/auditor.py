@@ -5,6 +5,7 @@ from statistics import median
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import fcntl
+from functools import lru_cache
 import gzip
 import hashlib
 import json
@@ -1091,6 +1092,65 @@ def hard_multi_job_priority_tier(
     if hard_signal:
         return 1
     return 3 if jobs == 1 and files < 4 else 2
+
+
+@lru_cache(maxsize=1)
+def _load_hard_target_repos_config() -> dict:
+    path = ROOT / "configs" / "hard_target_repos.json"
+    try:
+        return json.loads(path.read_bytes())
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def false_green_trap_score(row: dict, config: dict | None = None) -> float:
+    """Score candidates for the false-green topology that most often defeats GLM-5.3."""
+    source = config if config is not None else _load_hard_target_repos_config()
+    policy = source.get("mining_policy", {}) if isinstance(source, dict) else {}
+    settings = policy.get("false_green_trap_scoring", {}) if isinstance(policy, dict) else {}
+    weights = settings.get("weights", {}) if isinstance(settings, dict) else {}
+    proven = {
+        str(repo).casefold()
+        for repo in settings.get("proven_genuine_wrong_repos", ())
+        if isinstance(repo, str)
+    }
+    ecosystems = source.get("ecosystems", {}) if isinstance(source, dict) else {}
+    if isinstance(ecosystems, dict):
+        for repos in ecosystems.values():
+            if isinstance(repos, list):
+                proven.update(str(repo).casefold() for repo in repos if isinstance(repo, str))
+
+    repository = str(row.get("repository") or "").casefold()
+    workflows = row.get("workflows") or ()
+    score = 0.0
+    if bool(row.get("multi_failed_jobs")) or len(workflows) >= 2:
+        score += float(weights.get("multi_failed_jobs_or_multi_workflow", 3))
+    if bool(row.get("partial_matrix_failure")):
+        score += float(weights.get("partial_matrix_failure", 2))
+    if bool(row.get("cross_layer_edit")):
+        score += float(weights.get("cross_layer_edit", 2))
+    if int(row.get("changed_files_count") or 0) >= 5:
+        score += float(weights.get("changed_files_gte_5", 2))
+    if int(row.get("fail_streak") or 1) >= 2 or bool(row.get("seesaw")):
+        score += float(weights.get("fail_streak_gte_2_or_seesaw", 2))
+    if bool(row.get("code_plus_contract_or_config_diff")):
+        score += float(weights.get("code_plus_contract_or_config_diff", 3))
+    if repository in proven:
+        score += float(weights.get("proven_genuine_wrong_repo", 3))
+    return score
+
+
+def false_green_trap_priority_rank(row: dict, config: dict | None = None) -> int:
+    """0 keeps score>=5 candidates at the front; 2 sinks single-job score<5 rows."""
+    policy = _load_hard_target_repos_config().get("mining_policy", {}) if config is None else config.get("mining_policy", {})
+    settings = policy.get("false_green_trap_scoring", {}) if isinstance(policy, dict) else {}
+    threshold = float(settings.get("min_priority_score", 5) or 5)
+    score = false_green_trap_score(row, config)
+    if score >= threshold:
+        return 0
+    if _row_job_count(row) == 1:
+        return 2
+    return 1
 
 
 COMPILE_SYNTAX_EASY_LOG_RE = re.compile(
@@ -2365,6 +2425,7 @@ def run_review_queue(follow):
             ordered_ready = sorted(
                 queue["build_ready"],
                 key=lambda r: (
+                    false_green_trap_priority_rank(r),
                     hard_multi_job_priority_tier(r, policy=hard_policy),
                     0 if _is_stier_row(r) else 1,
                     -int(r.get("non_test_lines_count") or 0),
@@ -2394,6 +2455,7 @@ def run_review_queue(follow):
             stier_pending = sorted(
                 [r for r in queue.get("pending_causal_review", ()) if _is_stier_row(r)],
                 key=lambda r: (
+                    false_green_trap_priority_rank(r),
                     hard_multi_job_priority_tier(r, policy=hard_policy),
                     not bool(r.get("multi_failed_jobs")),
                     -int(r.get("non_test_lines_count") or 0),

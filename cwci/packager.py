@@ -26,6 +26,7 @@ from cwci.auditor import (
     campaign_target_reached,
     difficulty_route,
     directory,
+    false_green_trap_priority_rank,
     hard_priority_repos,
     hard_multi_job_priority_tier,
     hard_repo_max_accepted,
@@ -1950,6 +1951,7 @@ def run_image_queue(follow, *, workers_override=None, boost=False):
                         repo_cap = max(repo_cap, 3 if has_warm_sib else 2)
                     return (
                         active_repos.get(repo_name, 0) >= repo_cap,
+                        false_green_trap_priority_rank(r),
                         hard_multi_job_priority_tier(
                             r,
                             warm_sibling=has_warm_sib,
