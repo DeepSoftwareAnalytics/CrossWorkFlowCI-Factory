@@ -44,11 +44,12 @@ def _run_local_cleanup(dry_run: bool = False) -> dict:
     if not dry_run:
         # Prune ONLY dangling (<none>) images and BuildKit cache older than 30m (never `-a`!)
         subprocess.run(["docker", "image", "prune", "-f"], capture_output=True, check=True, timeout=120)
-        subprocess.run(
-            ["docker", "builder", "prune", "-f", "--filter", "until=30m", "--keep-storage", "8GB"],
-            capture_output=True,
-            check=True, timeout=120,
-        )
+        if 0 <= report.get("dind_avail_gb_before", -1) < 55:
+            subprocess.run(
+                ["docker", "builder", "prune", "-f", "--filter", "until=30m", "--keep-storage", "8GB"],
+                capture_output=True,
+                check=True, timeout=120,
+            )
         subprocess.run(
             ["docker", "network", "prune", "-f", "--filter", "label=cwci.gha=1", "--filter", "until=30m"],
             capture_output=True,
@@ -136,6 +137,12 @@ def main() -> None:
     while True:
         report = run_once(local=do_local, remote=do_remote, dry_run=args.dry_run)
         print(json.dumps(report, ensure_ascii=False), flush=True)
+        if args.daemon:
+            failures = [f"{host} {result['error']}" for host, result in report.items()
+                        if isinstance(result, dict) and result.get("error")]
+            if failures:
+                with (REPO_ROOT / "docs/CODEX_PATROL_LOG.md").open("a", encoding="utf-8") as log:
+                    log.write(f"\n- {report['timestamp']} | 30 分钟清理异常 | " + " | ".join(failures) + "\n")
         if not args.daemon:
             break
         time.sleep(max(60, args.interval))

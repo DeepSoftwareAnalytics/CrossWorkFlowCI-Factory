@@ -4512,7 +4512,7 @@ def build_gha_image(
     # Pre-build Minimal-Fix Breadth Gate: reject PRs disguised as 5-8 files whose real non-baseline fix is 1-2 files
     dev_patch_file = dest / "developer.patch"
     if os.environ.get("CWCI_ENFORCE_MINIMAL_FIX_BREADTH", "1") == "1" and dev_patch_file.is_file():
-        from cwci.auditor import hard_source_gate, non_test_changed_files, passes_minimal_fix_breadth_gate
+        from cwci.auditor import golden_domain, hard_source_gate, non_test_changed_files, passes_minimal_fix_breadth_gate
         from cwci.core import substantive_patch_summary
         patch_changed: dict[str, int] = {}
         cur_p = ""
@@ -4533,8 +4533,13 @@ def build_gha_image(
                     repo_cf,
                 )
             )
+            funnel_v2 = os.environ.get("CWCI_HARD_FUNNEL_V2", "").lower() in ("1", "true", "yes")
+            if funnel_v2:
+                allow_2f = golden_domain(repo_cf, nt_patch_files)
             if not passes_minimal_fix_breadth_gate(nt_patch_files, patch_changed, allow_two_file=allow_2f) or (
-                row.get("golden_domain") is not None and not hard_source_gate(repo_cf, substantive_patch_summary(patch_text), patch_text)
+                (funnel_v2 or row.get("golden_domain") is not None) and not hard_source_gate(
+                    repo_cf, substantive_patch_summary(patch_text), patch_text, hard_funnel_v2=funnel_v2
+                )
             ):
                 out = dict(
                     pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
