@@ -684,3 +684,4 @@ origin/main 与双机代码均为 5adc40e。双机各 284 项单测全部通过�
 - 本地 `/tmp/run_local_model_build.sh` 与远端转发的 `/tmp/jty1-review-current.sh` 均改用 `cwci-glm53` 的 `CODEX_HOME`、直连 DashScope、low reasoning 和 `HARDCI_MODEL_BUILD_WORKERS=2`。远端 `hardci300-workers:6` 同步降到 2 workers，模型请求继续经既有 SSH Unix socket 转发到本地 GLM relay。
 - 先等待 5 个在飞 Codex 请求自然结束，再平滑重启本地 model-build、本地 review relay 和远端 model-build-v2；未强杀任何构建、eval 或 GLM 评测容器。重启后进程环境核验为 workers=2/direct=1/low，`review.sock` 实际 smoke 返回 `{"status":"ok"}`。
 - 本地全量 `python3 -m unittest discover -s tests -p 'test_*.py'`（使用 swebench-pro-v2-runtime Python）通过 292/292。
+- `ab92369` 已推送 origin/main 并远端 `156-15` 快进；远端同版本全量 unittest 也通过 292/292。
