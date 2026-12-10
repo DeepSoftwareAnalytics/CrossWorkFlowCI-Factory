@@ -3672,10 +3672,10 @@ if [ -f /_rec/repo/gradlew ] && command -v java >/dev/null 2>&1; then
     _ph=$(printf '%s' "$http_proxy" | sed -E 's|^https?://([^:/]+).*|\\1|')
     _pp=$(printf '%s' "$http_proxy" | sed -E 's|^https?://[^:/]+:([0-9]+).*|\\1|')
     if [ -n "$_ph" ] && [ -n "$_pp" ]; then
-      _jproxy_opts="-Dhttp.proxyHost=$_ph -Dhttp.proxyPort=$_pp -Dhttps.proxyHost=$_ph -Dhttps.proxyPort=$_pp"
+      export JAVA_TOOL_OPTIONS="${{JAVA_TOOL_OPTIONS:-}} -Dhttp.proxyHost=$_ph -Dhttp.proxyPort=$_pp -Dhttps.proxyHost=$_ph -Dhttps.proxyPort=$_pp"
     fi
   fi
-  (cd /_rec/repo && chmod +x gradlew && export GRADLE_USER_HOME=/root/.gradle JAVA_TOOL_OPTIONS="${{JAVA_TOOL_OPTIONS:-}} $_jproxy_opts" && timeout 240 ./gradlew --version --no-daemon && timeout 600 ./gradlew testClasses --no-daemon || true)
+  (cd /_rec/repo && chmod +x gradlew && export GRADLE_USER_HOME=/root/.gradle && timeout 240 ./gradlew --version --no-daemon || true)
 fi
 if grep -rqE 'cargo-nextest|cargo nextest|install-action@nextest' /_cwci_stage/norm_wf /_rec/repo/.github/workflows 2>/dev/null && ! command -v cargo-nextest >/dev/null 2>&1; then
   mkdir -p /root/.install-action/bin
