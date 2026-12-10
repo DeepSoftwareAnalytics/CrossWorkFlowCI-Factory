@@ -1203,3 +1203,8 @@ origin/main 与双机代码均为 5adc40e。双机各 284 项单测全部通过�
 - 2026-12-10 17:12:01 UTC+08:00 | remote 新入库 langbot-app-langbot-6981b664-a4f89cf2-5f1ca71dfc-gha
 
 - 2026-12-10 17:27:01 UTC+08:00 | published L/R 32/32 | builds 8/10 | unbuilt 65/132 | new unbuilt with source 55/122 | local free 82.0 GiB | eval containers 0 | alerts local_admission_failures(1), remote_admission_failures(1)
+
+- 2026-12-10 17:42:01 UTC+08:00 | published L/R 33/33 | builds 10/10 | unbuilt 67/132 | new unbuilt with source 57/122 | local free 239.0 GiB | eval containers 0 | alerts local_admission_failures(1)
+- 2026-12-10 17:42:01 UTC+08:00 | local 新入库 langbot-app-langbot-2e44d882-461a5316-825a37fe72-gha
+- 2026-12-10 17:42:01 UTC+08:00 | local Local reset stale: legacy:luminal-ai/luminal@0797d929, legacy:luminal-ai/luminal@362ad4e7
+- 2026-12-10 17:42:01 UTC+08:00 | remote 新入库 langbot-app-langbot-2e44d882-461a5316-825a37fe72-gha
