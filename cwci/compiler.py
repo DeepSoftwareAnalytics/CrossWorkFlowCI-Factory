@@ -1660,13 +1660,13 @@ def _job_unrunnable_reason(wf, name, job):
     if "container" in job:
         return (f"target failing job {name!r} requires a custom or GPU container", False)
     runs_on = str(job.get("runs-on", ""))
-    if "${{" not in runs_on and runs_on and not re.fullmatch(r"ubuntu-(?:latest|\d{2}\.\d{2})", runs_on):
+    if "${{" not in runs_on and runs_on and not re.fullmatch(r"ubuntu-(?:latest|\d{2}\.\d{2})(?:-\d+-cores?)?", runs_on):
         is_os = bool(re.fullmatch(r"(?:windows|macos)-(?:latest|[\w.\-]+)", runs_on, re.I))
         return (f"target failing job {name!r} requires non-Linux or specialized runner {runs_on!r}", is_os)
     try:
         variants = expand(job.get("strategy", {}).get("matrix", {}))
         runners = [resolve(job.get("runs-on", ""), v) for v in variants]
-        if runners and not any(re.fullmatch(r"ubuntu-(?:latest|\d{2}\.\d{2})", r) for r in runners):
+        if runners and not any(re.fullmatch(r"ubuntu-(?:latest|\d{2}\.\d{2})(?:-\d+-cores?)?", r) for r in runners):
             is_os = all(re.fullmatch(r"(?:windows|macos)-(?:latest|[\w.\-]+)", r, re.I) for r in runners)
             return (f"target failing job {name!r} has only non-Linux runners: {runners[0]!r}", is_os)
     except Exception:

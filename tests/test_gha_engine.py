@@ -4135,6 +4135,10 @@ jobs:
         self.assertIn('_hsg_policy.get("hard_source_gate", True)', gp_src)
         self.assertIn("CWCI_MAX_PRIORITY_BUILD_SEC", gp_src)
         self.assertIn("git -C /_rec/repo clean -ffdx", gp_src)
+        comp_src = (
+            Path(__file__).resolve().parents[1] / "cwci" / "compiler.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn("ubuntu-(?:latest|\\d{2}\\.\\d{2})(?:-\\d+-cores?)?", comp_src)
 
 
 if __name__ == "__main__":
