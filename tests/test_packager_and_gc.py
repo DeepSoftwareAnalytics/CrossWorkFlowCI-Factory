@@ -1135,6 +1135,13 @@ jobs:
         self.assertFalse(gc_mod._is_recent_harbor_wrapper_image("gravitl-netmaker__sqagcfe__env-main:latest", "2 hours ago", set()))
         self.assertFalse(gc_mod._is_recent_harbor_wrapper_image("hardci-gha:123456", "2 seconds ago", set()))
 
+    def test_v783_node_cgroup_cpu_cap_baked_into_gha_packager(self):
+        from pathlib import Path
+        gp_src = (Path(__file__).resolve().parents[1] / "cwci" / "gha_packager.py").read_text(encoding="utf-8")
+        self.assertIn("/opt/harbor-cgroup-cpus.cjs", gp_src)
+        self.assertIn("ENV CWCI_MAX_NODE_CPUS=8", gp_src)
+        self.assertIn("ENV NODE_OPTIONS=--require=/opt/harbor-cgroup-cpus.cjs", gp_src)
+
 
 if __name__ == "__main__":
     import unittest

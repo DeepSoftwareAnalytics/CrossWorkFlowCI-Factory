@@ -3723,6 +3723,30 @@ if [ -e /_rec ] || [ -e /_work ] || [ -e /github ]; then
 fi
 rm -rf /tmp/* /var/tmp/* /var/cache/apt/archives/*.deb /root/.cache/pip/http* /opt/pip-cache/http* 2>/dev/null || true
 git config --system --add safe.directory '*' || true
+cat > /opt/harbor-cgroup-cpus.cjs <<'CWCI_NODE_CPUS_CJS'
+const fs = require('node:fs'), os = require('node:os');
+try {{
+  let lim = parseInt(process.env.CWCI_MAX_NODE_CPUS || '8', 10);
+  if (!(lim > 0)) lim = 8;
+  let q = '', p = '';
+  if (fs.existsSync('/sys/fs/cgroup/cpu.max')) {{
+    [q, p] = fs.readFileSync('/sys/fs/cgroup/cpu.max', 'utf8').trim().split(/\\s+/);
+  }} else if (fs.existsSync('/sys/fs/cgroup/cpu/cpu.cfs_quota_us')) {{
+    q = fs.readFileSync('/sys/fs/cgroup/cpu/cpu.cfs_quota_us', 'utf8').trim();
+    p = fs.readFileSync('/sys/fs/cgroup/cpu/cpu.cfs_period_us', 'utf8').trim();
+  }}
+  if (/^[1-9]\\d*$/.test(q) && /^[1-9]\\d*$/.test(p)) {{
+    lim = Math.min(lim, Math.max(1, Math.ceil(Number(q) / Number(p))));
+  }}
+  const orig = os.cpus.bind(os);
+  os.cpus = () => {{ const c = orig(); return c.length > lim ? c.slice(0, lim) : c; }};
+  if (typeof os.availableParallelism === 'function') {{
+    const op = os.availableParallelism.bind(os);
+    os.availableParallelism = () => Math.min(op(), lim);
+  }}
+}} catch {{}}
+CWCI_NODE_CPUS_CJS
+chmod 644 /opt/harbor-cgroup-cpus.cjs 2>/dev/null || true
 mkdir -p /app
 tar -xf /_cwci_stage/fault.tar -C /app
 if [ -d /_cwci_submods_stage ] && [ -f /app/.gitmodules ]; then
@@ -3819,6 +3843,8 @@ echo "[cwci-record-once] Zero-leak assertions PASSED (orphan baseline commit=1, 
             "--change", "ENV npm_config_engine_strict=false",
             "--change", "ENV npm_config_onnxruntime_node_install=skip",
             "--change", "ENV ONNXRUNTIME_NODE_INSTALL=skip",
+            "--change", "ENV CWCI_MAX_NODE_CPUS=8",
+            "--change", "ENV NODE_OPTIONS=--require=/opt/harbor-cgroup-cpus.cjs",
             "--change", "ENV COREPACK_ENABLE_STRICT=0",
             "--change", "ENV PIP_FIND_LINKS=/opt/wheels",
             "--change", "ENV http_proxy=",
@@ -4040,6 +4066,30 @@ def build_gha_incremental_overlay(
 cd /
 rm -rf /app /_rec /_work /github /tmp/* /tmp/.[!.]* /var/tmp/* /root/.bash_history /root/.gitconfig /var/cache/apt/archives/* 2>/dev/null || true
 git config --system --add safe.directory '*' || true
+cat > /opt/harbor-cgroup-cpus.cjs <<'CWCI_NODE_CPUS_CJS'
+const fs = require('node:fs'), os = require('node:os');
+try {{
+  let lim = parseInt(process.env.CWCI_MAX_NODE_CPUS || '8', 10);
+  if (!(lim > 0)) lim = 8;
+  let q = '', p = '';
+  if (fs.existsSync('/sys/fs/cgroup/cpu.max')) {{
+    [q, p] = fs.readFileSync('/sys/fs/cgroup/cpu.max', 'utf8').trim().split(/\\s+/);
+  }} else if (fs.existsSync('/sys/fs/cgroup/cpu/cpu.cfs_quota_us')) {{
+    q = fs.readFileSync('/sys/fs/cgroup/cpu/cpu.cfs_quota_us', 'utf8').trim();
+    p = fs.readFileSync('/sys/fs/cgroup/cpu/cpu.cfs_period_us', 'utf8').trim();
+  }}
+  if (/^[1-9]\\d*$/.test(q) && /^[1-9]\\d*$/.test(p)) {{
+    lim = Math.min(lim, Math.max(1, Math.ceil(Number(q) / Number(p))));
+  }}
+  const orig = os.cpus.bind(os);
+  os.cpus = () => {{ const c = orig(); return c.length > lim ? c.slice(0, lim) : c; }};
+  if (typeof os.availableParallelism === 'function') {{
+    const op = os.availableParallelism.bind(os);
+    os.availableParallelism = () => Math.min(op(), lim);
+  }}
+}} catch {{}}
+CWCI_NODE_CPUS_CJS
+chmod 644 /opt/harbor-cgroup-cpus.cjs 2>/dev/null || true
 mkdir -p /app
 tar -xf /_cwci_stage/fault.tar -C /app
 cd /app
