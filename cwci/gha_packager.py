@@ -1598,6 +1598,52 @@ def _compute_real_tree_diff_stats(wrong_dir: Path, right_dir: Path) -> dict[str,
     return stats
 
 
+def _compute_real_patch_diff_stats(patch_text: str) -> dict[str, int]:
+    """Parse unified git diff (`developer.patch`) in <0.005s, excluding lockfiles, workflows, and docs."""
+    stats = {
+        "code_files": 0,
+        "code_add": 0,
+        "code_del": 0,
+        "test_files": 0,
+        "test_add": 0,
+        "test_del": 0,
+    }
+    cur_rel: str | None = None
+    cur_skip = True
+    cur_is_test = False
+    seen_code: set[str] = set()
+    seen_test: set[str] = set()
+    for ln in patch_text.splitlines():
+        if ln.startswith("diff --git "):
+            parts = ln.split(" b/", 1)
+            cur_rel = parts[1].strip() if len(parts) == 2 else None
+            if not cur_rel or _KILLER_NON_CODE_PATH_RE.search(cur_rel):
+                cur_skip = True
+            else:
+                cur_skip = False
+                cur_is_test = bool(_KILLER_TEST_PATH_RE.search(cur_rel))
+                if cur_is_test:
+                    seen_test.add(cur_rel)
+                else:
+                    seen_code.add(cur_rel)
+            continue
+        if cur_skip:
+            continue
+        if ln.startswith("+") and not ln.startswith("+++"):
+            if cur_is_test:
+                stats["test_add"] += 1
+            else:
+                stats["code_add"] += 1
+        elif ln.startswith("-") and not ln.startswith("---"):
+            if cur_is_test:
+                stats["test_del"] += 1
+            else:
+                stats["code_del"] += 1
+    stats["code_files"] = len(seen_code)
+    stats["test_files"] = len(seen_test)
+    return stats
+
+
 def _evaluate_strict_killer_000_gate(
     dest: Path,
     row: dict[str, Any],
@@ -1605,10 +1651,18 @@ def _evaluate_strict_killer_000_gate(
     wf_texts: dict[str, str] | None = None,
 ) -> str | None:
     """Return rejection reason if candidate is too easy / greenfield / single-job for 0/0/0 & 0/0/1 sprint."""
+    dev_patch = dest / "developer.patch"
     wrong_dir, right_dir = dest / "wrong", dest / "right"
-    if not wrong_dir.is_dir() or not right_dir.is_dir():
+    if dev_patch.is_file() and dev_patch.stat().st_size > 0:
+        st = _compute_real_patch_diff_stats(dev_patch.read_text(encoding="utf-8", errors="replace"))
+    elif wrong_dir.is_dir() and right_dir.is_dir():
+        st = _compute_real_tree_diff_stats(wrong_dir, right_dir)
+    else:
         return None
-    st = _compute_real_tree_diff_stats(wrong_dir, right_dir)
+    # Note: `dest/wrong` and `dest/right` often only stage `.github/workflows` when `developer.patch` is absent;
+    # never false-reject on 0F/0L sparse workflow-only trees.
+    if st["code_files"] == 0 and st["test_files"] == 0:
+        return None
     cf, c_add, c_del = st["code_files"], st["code_add"], st["code_del"]
     tf, t_add, t_del = st["test_files"], st["test_add"], st["test_del"]
     c_tot = c_add + c_del

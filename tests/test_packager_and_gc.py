@@ -1460,6 +1460,25 @@ jobs:
             self.assertIsNotNone(rej_single)
             self.assertIn("prebuild_single_job_too_easy_for_000_sprint", rej_single)
 
+            # Case 4: Sparse workflow-only `wrong`/`right` directory with `developer.patch` present parses `developer.patch`
+            sparse = Path(tmp) / "sparse"
+            (sparse / "wrong" / ".github" / "workflows").mkdir(parents=True)
+            (sparse / "right" / ".github" / "workflows").mkdir(parents=True)
+            (sparse / "wrong" / ".github" / "workflows" / "ci.yml").write_text("on: push\n")
+            (sparse / "right" / ".github" / "workflows" / "ci.yml").write_text("on: push\n")
+            # Sparse without developer.patch must NOT false-reject as 0F/0L
+            self.assertIsNone(gha_packager._evaluate_strict_killer_000_gate(sparse, {}, {"ci.yml": ["lint", "test"]}))
+            # With real 5-file bi-directional `developer.patch`, passes cleanly
+            patch_chunks = []
+            for i in range(5):
+                patch_chunks.append(
+                    f"diff --git a/src/c{i}.rs b/src/c{i}.rs\n--- a/src/c{i}.rs\n+++ b/src/c{i}.rs\n@@ -1,10 +1,30 @@\n"
+                    + "-old_line\n" * 10
+                    + "+new_line\n" * 30
+                )
+            (sparse / "developer.patch").write_text("".join(patch_chunks))
+            self.assertIsNone(gha_packager._evaluate_strict_killer_000_gate(sparse, {}, {"ci.yml": ["lint", "test"]}))
+
 
 if __name__ == "__main__":
     import unittest
