@@ -7163,7 +7163,8 @@ network_mode = "no-network"
 
 [[verifier.collect]]
 service = "main"
-command = "git -C /app add -N . && git -C /app diff HEAD > /tmp/agent_diff.patch"
+timeout_sec = 300.0
+command = "git -C /app ls-files --others --exclude-standard -z | xargs -0 -r git -C /app add -N -- && git -C /app diff HEAD > /tmp/agent_diff.patch"
 ''',
             encoding="utf-8",
         )
