@@ -1415,10 +1415,16 @@ def hard_topology_dispatch_bonus(row: dict) -> float:
         bonus += 8.0
     nt_lines = int(row.get("non_test_lines_count") or 0)
     nt_files = int(row.get("non_test_files_count") or 0)
+    t_lines = int(row.get("test_lines_count") or 0)
     if nt_lines >= 200 and nt_files >= 5:
-        bonus += 12.0
+        bonus += 24.0
     elif nt_lines >= 150 and nt_files >= 4:
-        bonus += 6.0
+        bonus += 12.0
+    # Pure `0/0/0` weight boost (`v809`): multi-job/multi-workflow + deep multi-file or zero-test-hint topology
+    if (wf_cnt >= 2 or multi_jobs) and ((nt_files >= 5 and nt_lines >= 150) or (t_lines == 0 and nt_files >= 4 and nt_lines >= 100)):
+        bonus += 35.0
+    if has_svc and nt_files >= 6 and nt_lines >= 180:
+        bonus += 30.0
     if disjoint is not None:
         try:
             dr = float(disjoint)

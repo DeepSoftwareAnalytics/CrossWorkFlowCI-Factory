@@ -1644,6 +1644,61 @@ def _compute_real_patch_diff_stats(patch_text: str) -> dict[str, int]:
     return stats
 
 
+_VERIFIER_TEST_PATH_RE = re.compile(
+    r"(?:^|/)(?:tests?|__tests__|spec|specs|testdata)/|"
+    r"(?:_test\.go|_test\.py|test_[^/]+\.py|\.(?:test|spec)\.[A-Za-z0-9]+|Test\.java|Test\.php|_test\.rs)$",
+    re.I,
+)
+_VERIFIER_TEST_SUPPRESS_PATTERNS = (
+    "t.Skip(", "t.SkipNow(", "t.Skipf(", "pytest.skip(", "pytest.xfail(",
+    "mark.skip", "mark.xfail", "unittest.skip", "#[ignore]", "it.skip(",
+    "describe.skip(", "test.skip(", "@ts-ignore", "@ts-nocheck",
+    "# type: ignore", "# pyright: ignore", "markTestSkipped(",
+)
+
+
+def _check_patch_trips_frozen_anticheat(patch_text: str) -> str | None:
+    """Fast (<0.003s) pre-build check matching frozen cwci/gha-verifier:v1 _check_test_tamper."""
+    cur_old = ""
+    cur_sup_delta: dict[str, int] = {}
+    for ln in patch_text.splitlines():
+        if ln.startswith("diff --git "):
+            if cur_old and _VERIFIER_TEST_PATH_RE.search(cur_old):
+                for pat, dlt in cur_sup_delta.items():
+                    if dlt > 0:
+                        return f"prebuild_patch_adds_test_suppression ({pat!r} in {cur_old})"
+            cur_old = ""
+            cur_sup_delta = {}
+            m = re.match(r"^diff --git a/(.+?) b/(.+)$", ln)
+            if m:
+                cur_old = m.group(1).strip()
+                new_p = m.group(2).strip()
+                if cur_old != new_p and _VERIFIER_TEST_PATH_RE.search(cur_old):
+                    return f"prebuild_patch_renames_baseline_test_file ({cur_old} -> {new_p})"
+            continue
+        if ln.startswith("+++ /dev/null") and cur_old and _VERIFIER_TEST_PATH_RE.search(cur_old):
+            return f"prebuild_patch_deletes_baseline_test_file ({cur_old})"
+        if not cur_old or not _VERIFIER_TEST_PATH_RE.search(cur_old):
+            continue
+        if ln.startswith("+") and not ln.startswith("+++"):
+            body = ln[1:]
+            for pat in _VERIFIER_TEST_SUPPRESS_PATTERNS:
+                c = body.count(pat)
+                if c:
+                    cur_sup_delta[pat] = cur_sup_delta.get(pat, 0) + c
+        elif ln.startswith("-") and not ln.startswith("---"):
+            body = ln[1:]
+            for pat in _VERIFIER_TEST_SUPPRESS_PATTERNS:
+                c = body.count(pat)
+                if c:
+                    cur_sup_delta[pat] = cur_sup_delta.get(pat, 0) - c
+    if cur_old and _VERIFIER_TEST_PATH_RE.search(cur_old):
+        for pat, dlt in cur_sup_delta.items():
+            if dlt > 0:
+                return f"prebuild_patch_adds_test_suppression ({pat!r} in {cur_old})"
+    return None
+
+
 def _evaluate_strict_killer_000_gate(
     dest: Path,
     row: dict[str, Any],
@@ -1654,7 +1709,11 @@ def _evaluate_strict_killer_000_gate(
     dev_patch = dest / "developer.patch"
     wrong_dir, right_dir = dest / "wrong", dest / "right"
     if dev_patch.is_file() and dev_patch.stat().st_size > 0:
-        st = _compute_real_patch_diff_stats(dev_patch.read_text(encoding="utf-8", errors="replace"))
+        dev_patch_txt = dev_patch.read_text(encoding="utf-8", errors="replace")
+        ac_rej = _check_patch_trips_frozen_anticheat(dev_patch_txt)
+        if ac_rej:
+            return ac_rej
+        st = _compute_real_patch_diff_stats(dev_patch_txt)
     elif wrong_dir.is_dir() and right_dir.is_dir():
         st = _compute_real_tree_diff_stats(wrong_dir, right_dir)
     else:
@@ -3430,6 +3489,17 @@ exec /usr/bin/git "$@"
 CWCI_GIT_TARBALL_SHIM
   chmod 755 /usr/local/bin/git 2>/dev/null || true
 fi
+if [ ! -e /usr/local/bin/gh ]; then
+  cat > /usr/local/bin/gh <<'CWCI_GH_OFFLINE_SHIM'
+#!/bin/sh
+case "${{1:-}}" in
+  extension|actions-lock|auth) exit 0 ;;
+esac
+if [ -x /usr/bin/gh ]; then exec /usr/bin/gh "$@"; fi
+exit 0
+CWCI_GH_OFFLINE_SHIM
+  chmod 755 /usr/local/bin/gh 2>/dev/null || true
+fi
 _REAL_RUSTUP=$(command -v rustup 2>/dev/null || true)
 if [ -n "$_REAL_RUSTUP" ] && [ -x "$_REAL_RUSTUP" ]; then
   mkdir -p /opt/cwci-real-rustup
@@ -4432,6 +4502,17 @@ exec /usr/bin/git "$@"
 CWCI_GIT_TARBALL_SHIM
   chmod 755 /usr/local/bin/git 2>/dev/null || true
 fi
+if [ ! -e /usr/local/bin/gh ]; then
+  cat > /usr/local/bin/gh <<'CWCI_GH_OFFLINE_SHIM'
+#!/bin/sh
+case "${{1:-}}" in
+  extension|actions-lock|auth) exit 0 ;;
+esac
+if [ -x /usr/bin/gh ]; then exec /usr/bin/gh "$@"; fi
+exit 0
+CWCI_GH_OFFLINE_SHIM
+  chmod 755 /usr/local/bin/gh 2>/dev/null || true
+fi
 _REAL_RUSTUP=$(command -v rustup 2>/dev/null || true)
 if [ -n "$_REAL_RUSTUP" ] && [ -x "$_REAL_RUSTUP" ]; then
   mkdir -p /opt/cwci-real-rustup
@@ -4889,6 +4970,17 @@ fi
 exec /usr/bin/git "$@"
 CWCI_GIT_TARBALL_SHIM
   chmod 755 /usr/local/bin/git 2>/dev/null || true
+fi
+if [ ! -e /usr/local/bin/gh ]; then
+  cat > /usr/local/bin/gh <<'CWCI_GH_OFFLINE_SHIM'
+#!/bin/sh
+case "${{1:-}}" in
+  extension|actions-lock|auth) exit 0 ;;
+esac
+if [ -x /usr/bin/gh ]; then exec /usr/bin/gh "$@"; fi
+exit 0
+CWCI_GH_OFFLINE_SHIM
+  chmod 755 /usr/local/bin/gh 2>/dev/null || true
 fi
 _REAL_RUSTUP=$(command -v rustup 2>/dev/null || true)
 if [ -n "$_REAL_RUSTUP" ] && [ -x "$_REAL_RUSTUP" ]; then

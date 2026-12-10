@@ -1687,6 +1687,77 @@ _CI_ONLY_UNRUNNABLE_TOPOLOGY_RE = re.compile(
 )
 
 
+_PURE_000_ARTIFACT_RE = re.compile(
+    r"actions/upload-artifact[\s\S]{0,12000}actions/download-artifact|"
+    r"actions/download-artifact[\s\S]{0,12000}actions/upload-artifact|"
+    r"\b(?:maturin\s+(?:build|develop)|npm\s+pack|pnpm\s+pack|yarn\s+pack)\b",
+    re.I,
+)
+_PURE_000_SEESAW_GATE_RE = re.compile(
+    r"\b(?:depcheck|knip|madge|api-extractor|doccheck|codegen|no-default-features|--all-targets|cargo\s+clippy|tsd|attw)\b",
+    re.I,
+)
+
+
+def _detect_pure_000_signal(dest: Path, row: dict, est_jobs: int) -> tuple[bool, float]:
+    """Identify Pure `0/0/0` candidates (expected to defeat models even WITH `offline_log`) and return (is_pure_000, weight_bonus)."""
+    repo_name = str(row.get("repository") or "")
+    is_heavy = _is_heavy_compile_repo(repo_name)
+    nt_lines = int(row.get("non_test_lines_count") or 0)
+    nt_files = int(row.get("non_test_files_count") or 0)
+    t_lines = int(row.get("test_lines_count") or 0)
+    multi_jobs = bool(row.get("multi_failed_jobs")) or len(row.get("workflows") or ()) >= 2 or est_jobs >= 3
+    has_svc = bool(row.get("has_service_sidecar") or row.get("services"))
+    try:
+        disjoint = float(row.get("log_patch_disjoint_ratio") or 0.0)
+    except (TypeError, ValueError):
+        disjoint = 0.0
+
+    has_artifact_chain = False
+    has_seesaw_gate = False
+    for w in (row.get("workflows") or ()):
+        wf_p = dest / "wrong" / str(w)
+        if wf_p.is_file():
+            try:
+                txt = wf_p.read_text(encoding="utf-8", errors="ignore")[:49152]
+                if _PURE_000_ARTIFACT_RE.search(txt):
+                    has_artifact_chain = True
+                if _PURE_000_SEESAW_GATE_RE.search(txt):
+                    has_seesaw_gate = True
+                if not has_svc and _CI_ONLY_UNRUNNABLE_TOPOLOGY_RE.search(txt):
+                    has_svc = True
+            except OSError:
+                pass
+
+    bonus = 0.0
+    is_pure = False
+    # Archetype 2: Cross-Job upload-artifact -> download-artifact clean-room consumer (monty, verdaccio 1/0/0, rollup)
+    if has_artifact_chain and (multi_jobs or est_jobs >= 2) and nt_files >= 4 and nt_lines >= 95:
+        is_pure = True
+        bonus += 75.0
+    # Archetype 1: 1-2 shot heavy compile / large matrix systems (monty, kividb, tokio, openraft, gpui-kit, infinity)
+    if is_heavy and (multi_jobs or est_jobs >= 2) and nt_files >= 4 and nt_lines >= 100:
+        is_pure = True
+        bonus += 65.0
+    # Archetype 4: 4+ orthogonal CI gates seesaw (graphile/crystal 0/0/0)
+    if ((est_jobs >= 4 or len(row.get("workflows") or ()) >= 2) and (has_seesaw_gate or nt_files >= 6) and nt_files >= 4 and nt_lines >= 120):
+        is_pure = True
+        bonus += 65.0
+    # Archetype 3 Multi-Layer 0/0/0 Upgrade: CI sidecar + multi-layer >=6F/180L (or t_lines==0 / disjoint>=0.5 across >=5F/140L)
+    if has_svc and (
+        (nt_files >= 6 and nt_lines >= 180)
+        or (t_lines == 0 and nt_files >= 5 and nt_lines >= 140)
+        or (disjoint >= 0.5 and nt_files >= 5 and nt_lines >= 140)
+    ):
+        is_pure = True
+        bonus += 60.0
+    # Deep zero-test multi-job cross-layer refactor (no test hint in diff + >=5F/160L + disjoint>=0.5)
+    if t_lines == 0 and (multi_jobs or est_jobs >= 3) and nt_files >= 5 and nt_lines >= 160 and disjoint >= 0.45:
+        is_pure = True
+        bonus += 55.0
+    return is_pure, bonus
+
+
 def _detect_five_type_ci_only_signal(dest: Path, row: dict) -> bool:
     """Return True if candidate matches any of the 5 CI-only / hand-edit super-hard archetypes."""
     if row.get("has_service_sidecar") or row.get("services") or row.get("cross_arch_or_multimod"):
@@ -2142,9 +2213,11 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                     nt_files = int(r.get("non_test_files_count") or 0)
                     t_lines = int(r.get("test_lines_count") or 0)
                     is_kernel = bool(r.get("is_deep_kernel"))
+                    dest_for_sig = directory(r, "builds")
                     has_svc = bool(r.get("has_service_sidecar")) or _detect_five_type_ci_only_signal(
-                        directory(r, "builds"), r
+                        dest_for_sig, r
                     )
+                    is_pure_000, pure_000_bonus = _detect_pure_000_signal(dest_for_sig, r, item[3])
                     streak = int(r.get("fail_streak", 1) or 1)
                     multi_jobs = bool(r.get("multi_failed_jobs")) or len(r.get("workflows") or ()) >= 2
                     cross_mod = bool(r.get("cross_arch_or_multimod") or r.get("cross_layer_edit"))
@@ -2196,24 +2269,32 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                             else 2
                         )
                     )
-                    # Allow fast (<2 GB) warm-base 0/0/0 & 0/0/1 repos to chain up to 2 sibling builds concurrently (3-5m each)
+                    # Allow warm-base 0/0/0 & 0/0/1 repos to chain up to 2 sibling builds concurrently
                     allow_dual_warm_chain = (
                         has_warm_sib
-                        and not is_heavy
-                        and (is_proven_zero or archetype_000_tier <= 1)
+                        and (is_pure_000 or (not is_heavy and (is_proven_zero or archetype_000_tier <= 1)))
                     )
                     repo_busy_threshold = 2 if allow_dual_warm_chain else 1
+                    # Strict Pure `0/0/0` > `0/0/1` > Other priority ladder (`v809`):
+                    #   0: Pure `0/0/0` (Archetypes 1/2/4 + Multi-Layer Archetype 3) WITH warm sibling base
+                    #   1: Pure `0/0/0` fresh build (heavy slots bounded separately by max_heavy_compile_slots)
+                    #   2: `0/0/1` Tier-0 WITH warm sibling base
+                    #   3: `0/0/1` Tier-0 fresh build OR proven zero-reward warm sibling
+                    #   4+: Tier-1 / Tier-2 candidates (where heavy non-pure-000 yields to fast lanes)
+                    priority_000_ladder = (
+                        0 if (is_pure_000 and has_warm_sib)
+                        else (1 if is_pure_000
+                              else (2 if (not is_heavy and archetype_000_tier == 0 and has_warm_sib)
+                                    else (3 if (not is_heavy and (archetype_000_tier == 0 or (is_proven_zero and has_warm_sib and archetype_000_tier <= 1)))
+                                          else (4 + archetype_000_tier + (2 if (is_heavy and has_fast_pending) else 0)))))
+                    )
                     return (
                         active_repos.get(repo_name, 0) >= repo_cap,
                         bool(item[5]),
-                        is_heavy and has_fast_pending,
-                        0 if (not is_heavy and archetype_000_tier == 0 and has_warm_sib)
-                        else (1 if (not is_heavy and is_proven_zero and has_warm_sib and archetype_000_tier <= 1)
-                              else (2 if (not is_heavy and archetype_000_tier == 0)
-                                    else (3 + archetype_000_tier))),
-                        min_cat_active > 0 if (cats and not allow_dual_warm_chain) else False,
-                        not is_hard_priority,
-                        not is_fast_000_gene if has_fast_pending else False,
+                        priority_000_ladder,
+                        min_cat_active > 0 if (cats and not allow_dual_warm_chain and not is_pure_000) else False,
+                        not is_hard_priority if not is_pure_000 else False,
+                        not is_fast_000_gene if (has_fast_pending and not is_pure_000) else False,
                         false_green_trap_priority_rank(r),
                         hard_multi_job_priority_tier(
                             r,
@@ -2223,14 +2304,14 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                         ),
                         active_repos.get(repo_name, 0) >= repo_busy_threshold,
                         r.get("kickoff_priority", 1000),
-                        not r.get("golden_domain") if dispatch_count % 5 < 4 else False,
+                        not r.get("golden_domain") if (dispatch_count % 5 < 4 and not is_pure_000) else False,
                         item[4],
                         diff_tier,
                         min_cat_active,
-                        -(float(r.get("hard_score", r.get("priority_score", 0.0))) + hard_topology_dispatch_bonus(r) + (25.0 if (has_warm_sib and not is_heavy) else (10.0 if has_warm_sib else 0.0)) + (35.0 if archetype_000_tier == 0 else (18.0 if archetype_000_tier == 1 else 0.0)) + (25.0 if is_proven_zero else 0.0) + (20.0 if is_fast_000_gene else 0.0)),
+                        -(float(r.get("hard_score", r.get("priority_score", 0.0))) + hard_topology_dispatch_bonus(r) + pure_000_bonus + (25.0 if (has_warm_sib and not is_heavy) else (18.0 if has_warm_sib else 0.0)) + (35.0 if archetype_000_tier == 0 else (18.0 if archetype_000_tier == 1 else 0.0)) + (30.0 if is_proven_zero else 0.0) + (20.0 if is_fast_000_gene else 0.0)),
                         -min(streak, 6),
                         -nt_lines,
-                        item[3],
+                        -min(item[3], 8),
                         active_repos.get(repo_name, 0),
                         item[1],
                     )
@@ -2831,14 +2912,15 @@ def run_eval_queue(cli, follow, workers=6):
                 if repo:
                     repo_load[repo] = repo_load.get(repo, 0) + 1
             while len(active) + len(inherited) < effective_workers and candidates:
+                proven_zero_set = proven_zero_reward_repos()
                 candidates.sort(key=lambda item: (
                     item[5] == "nop",
-                    item[5] == "nop" and _is_heavy_compile_repo(item[0]),
+                    item[5] == "nop" and item[0].casefold() not in proven_zero_set and item[1] < 3,
                     task_priorities.get(item[2], 1000),
-                    item[0].casefold() in accepted_repos,
-                    item[5] == "nop" and repo_load.get(item[0], 0) > 0,
-                    failed_repo_counts.get(item[0].casefold(), 0) >= 2,
-                    item[1],
+                    item[0].casefold() in accepted_repos and item[0].casefold() not in proven_zero_set,
+                    item[5] == "nop" and repo_load.get(item[0], 0) > 0 and item[0].casefold() not in proven_zero_set,
+                    failed_repo_counts.get(item[0].casefold(), 0) >= 2 and item[0].casefold() not in proven_zero_set,
+                    -min(item[1], 8) if item[1] < 900 else 0,
                     repo_load.get(item[0], 0) if item[5] == "nop" else 0,
                     item[2],
                 ))
