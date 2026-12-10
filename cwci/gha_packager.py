@@ -5982,7 +5982,7 @@ def build_gha_image(
             or len(row.get("workflows") or ()) >= 2
             or row.get("has_service_sidecar")
             or (_np_tl == 0 and _np_ntl >= 80)
-            or (_np_ntf >= 8 and _np_ntl >= 350)
+            or (_np_ntf >= 5 and _np_ntl >= 180)
         )
         if not _np_hard:
             out = dict(
