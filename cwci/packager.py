@@ -2293,6 +2293,18 @@ def archive_and_reclaim_image(cfg, image_id, is_accepted, in_use_ids):
             else:
                 tmp.unlink(missing_ok=True)
                 return
+        # Never delete live Docker images of accepted benchmark tasks by default (keep both live image + tar.gz backup).
+        if os.environ.get("CWCI_RECLAIM_ACCEPTED_IMAGES", "0").strip().lower() not in ("1", "true", "yes"):
+            return
+    # Also guard against deleting any tag referenced by published harbor_tasks/
+    ht_root = Path(__file__).resolve().parents[1] / "harbor_tasks"
+    if ht_root.is_dir():
+        for spec in ht_root.glob("*/tests/verify_spec.json"):
+            try:
+                if json.loads(spec.read_text(encoding="utf-8")).get("runner_image") == tag:
+                    return
+            except Exception:
+                continue
     if image_id not in in_use_ids:
         subprocess.run(["docker", "image", "rm", tag], capture_output=True)
 

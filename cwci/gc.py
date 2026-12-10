@@ -446,11 +446,19 @@ def protected_hardci_env_tags(state_dir: Path) -> set[str]:
     tasks_dir = campaign / "tasks"
     keep: set[str] = set()
     stopped_only = os.environ.get("CWCI_GC_STOPPED_ONLY") == "1"
-    if stopped_only:
-        for spec in (Path(__file__).resolve().parents[1] / "harbor_tasks").glob("*/tests/verify_spec.json"):
+    # UNCONDITIONALLY protect every published task image in harbor_tasks/ (never gate on CWCI_GC_STOPPED_ONLY).
+    ht_root = Path(__file__).resolve().parents[1] / "harbor_tasks"
+    if ht_root.is_dir():
+        for spec in ht_root.glob("*/tests/verify_spec.json"):
             tag = _read_json(spec, {}).get("runner_image")
             if tag:
                 keep.add(tag)
+        for lk in ht_root.glob("*/environment.lock.json"):
+            lk_d = _read_json(lk, {})
+            for k in ("image_tag", "image"):
+                val = lk_d.get(k)
+                if isinstance(val, str) and val.strip():
+                    keep.add(val.strip())
     completed_tag_mtime: dict[str, float] = {}
     now = time.time()
     if tasks_dir.is_dir():

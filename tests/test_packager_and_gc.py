@@ -1155,6 +1155,40 @@ jobs:
         self.assertEqual(args.lane, "2")
         self.assertEqual(args.workers, 4)
 
+    def test_v785_unconditional_harbor_tasks_image_protection_and_no_accepted_rm(self):
+        import json, os, tempfile
+        from pathlib import Path
+        from unittest import mock
+        from cwci import gc as gc_mod, packager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"CWCI_GC_STOPPED_ONLY": "0"}, clear=False):
+                kept = gc_mod.protected_hardci_env_tags(Path(tmp))
+            # Must protect all 31+ published harbor_tasks runner_image tags even when CWCI_GC_STOPPED_ONLY=0!
+            ht_root = Path(__file__).resolve().parents[1] / "harbor_tasks"
+            sample_specs = list(ht_root.glob("*/tests/verify_spec.json"))
+            self.assertGreaterEqual(len(sample_specs), 30)
+            for sp in sample_specs[:5]:
+                rimg = json.loads(sp.read_text(encoding="utf-8")).get("runner_image")
+                self.assertIn(rimg, kept)
+
+            # Verify archive_and_reclaim_image archives accepted image to tar.gz and NEVER runs `docker image rm`
+            arch_dir = Path(tmp) / "archives"
+            arch_dir.mkdir()
+            tar_out = arch_dir / "hardci-gha_keepme123.tar.gz"
+            tar_out.write_bytes(b"x" * 4096)
+            rm_calls = []
+
+            def fake_run(cmd, **kw):
+                if isinstance(cmd, list) and cmd[:3] == ["docker", "image", "rm"]:
+                    rm_calls.append(cmd)
+                return mock.Mock(returncode=0, stdout="sha256:deadbeef\n")
+
+            with mock.patch.dict(os.environ, {"HARDCI_IMAGE_ARCHIVE_DIR": str(arch_dir)}, clear=False), \
+                 mock.patch.object(packager.subprocess, "run", side_effect=fake_run):
+                packager.archive_and_reclaim_image({"image_tag": "hardci-gha:keepme123"}, "sha256:deadbeef", True, set())
+            self.assertEqual(rm_calls, [])
+
 
 if __name__ == "__main__":
     import unittest

@@ -3881,15 +3881,47 @@ echo "[cwci-record-once] Zero-leak assertions PASSED (orphan baseline commit=1, 
             if SAFE_ENV_KEY_RE.match(ek) and ek not in FORBIDDEN_ENV_KEYS and "\n" not in str(ev):
                 commit_cmd.extend(["--change", f"ENV {ek}={ev}"])
         commit_cmd.extend([cname, final_tag])
-        res = _run_serialized_docker_commit(commit_cmd, timeout=1500, log=log)
-        if res.returncode != 0:
-            log.write(f"[cwci-record-once] docker commit attempt 1 failed (rc={res.returncode}): {(res.stderr or '')[:400]}\n")
-            time.sleep(3)
+        def _probe_bg_committed_tag(tag_name: str, wait_rounds: int = 1) -> str:
+            for i in range(max(1, wait_rounds)):
+                chk = subprocess.run(
+                    ["docker", "image", "inspect", "--format", '{{index .Config.Labels "cwci.gha.record"}} {{.Id}}', tag_name],
+                    capture_output=True, text=True, check=False, timeout=20,
+                )
+                if chk.returncode == 0:
+                    parts = chk.stdout.strip().split()
+                    if len(parts) >= 2 and parts[0] == "0" and parts[1].startswith("sha256:"):
+                        return parts[1]
+                if i + 1 < wait_rounds:
+                    time.sleep(10)
+            return ""
+
+        image_id = ""
+        try:
             res = _run_serialized_docker_commit(commit_cmd, timeout=1500, log=log)
-            if res.returncode != 0:
-                log.write(f"[cwci-record-once] docker commit attempt 2 failed (rc={res.returncode}): {(res.stderr or '')[:400]}\n")
-                raise subprocess.CalledProcessError(res.returncode, commit_cmd, output=res.stdout, stderr=res.stderr)
-        image_id = res.stdout.strip()
+        except subprocess.TimeoutExpired:
+            log.write(f"[cwci-record-once] docker commit attempt 1 client timed out; probing background dockerd completion for {final_tag}...\n")
+            image_id = _probe_bg_committed_tag(final_tag, wait_rounds=12)
+            res = None
+        if not image_id and (res is None or res.returncode != 0):
+            if res is not None:
+                log.write(f"[cwci-record-once] docker commit attempt 1 failed (rc={res.returncode}): {(res.stderr or '')[:400]}\n")
+                image_id = _probe_bg_committed_tag(final_tag, wait_rounds=2)
+            if not image_id:
+                time.sleep(3)
+                try:
+                    res = _run_serialized_docker_commit(commit_cmd, timeout=1500, log=log)
+                except subprocess.TimeoutExpired as exc:
+                    image_id = _probe_bg_committed_tag(final_tag, wait_rounds=12)
+                    if not image_id:
+                        raise
+                    res = None
+                if not image_id and res is not None and res.returncode != 0:
+                    image_id = _probe_bg_committed_tag(final_tag, wait_rounds=2)
+                    if not image_id:
+                        log.write(f"[cwci-record-once] docker commit attempt 2 failed (rc={res.returncode}): {(res.stderr or '')[:400]}\n")
+                        raise subprocess.CalledProcessError(res.returncode, commit_cmd, output=res.stdout, stderr=res.stderr)
+        if not image_id and res is not None:
+            image_id = res.stdout.strip()
         log.write(f"[cwci-record-once] Committed frozen air-gapped runner_image {final_tag} ({image_id})\n")
         return image_id
     finally:
