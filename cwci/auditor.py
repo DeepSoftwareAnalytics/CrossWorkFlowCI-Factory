@@ -1658,6 +1658,12 @@ def pair_in_runtime_shard(row: dict, policy: dict | None) -> bool:
         bucket = int(w8, 16)
     except ValueError:
         bucket = int(hashlib.sha1(w8.encode("utf-8")).hexdigest()[:8], 16)
+    indices = policy.get("pair_shard_indices")
+    if isinstance(indices, (list, tuple)) and indices:
+        try:
+            return (bucket % total) in {int(i) % total for i in indices}
+        except (TypeError, ValueError):
+            pass
     return (bucket % total) == (idx % total)
 
 
