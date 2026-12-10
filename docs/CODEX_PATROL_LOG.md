@@ -1196,3 +1196,10 @@ origin/main 与双机代码均为 5adc40e。双机各 284 项单测全部通过�
 
 - 2026-12-10 16:57:01 UTC+08:00 | published L/R 31/31 | builds 6/10 | unbuilt 62/132 | new unbuilt with source 52/122 | local free 71.0 GiB | eval containers 0 | alerts remote_admission_failures(1)
 - 2026-12-10 16:57:01 UTC+08:00 | local Local cleanup: stopped cwci-rec removed=0, free=71.0G
+
+- 2026-12-10 17:12:01 UTC+08:00 | published L/R 32/32 | builds 8/10 | unbuilt 64/132 | new unbuilt with source 54/122 | local free 84.0 GiB | eval containers 0 | alerts local_admission_failures(1)
+- 2026-12-10 17:12:01 UTC+08:00 | local 新入库 langbot-app-langbot-6981b664-a4f89cf2-5f1ca71dfc-gha
+- 2026-12-10 17:12:01 UTC+08:00 | local Local reset stale: missing_img:pydantic/monty@46d009bb
+- 2026-12-10 17:12:01 UTC+08:00 | remote 新入库 langbot-app-langbot-6981b664-a4f89cf2-5f1ca71dfc-gha
+
+- 2026-12-10 17:27:01 UTC+08:00 | published L/R 32/32 | builds 8/10 | unbuilt 65/132 | new unbuilt with source 55/122 | local free 82.0 GiB | eval containers 0 | alerts local_admission_failures(1), remote_admission_failures(1)

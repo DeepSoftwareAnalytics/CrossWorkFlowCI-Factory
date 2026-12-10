@@ -1318,6 +1318,18 @@ jobs:
         im_src = inspect.getsource(packager.run_image_queue)
         self.assertIn("max_heavy_compile_slots", im_src)
         self.assertIn("is_fast_000_gene", im_src)
+        # 5) DinD `docker info`/`docker version`/`box-integration` sibling job excluded offline (`v790`)
+        self.assertFalse(
+            gha_packager._is_job_offline_sibling_candidate(
+                "box-integration",
+                {"name": "Box Integration Tests", "runs-on": "ubuntu-latest", "steps": [{"name": "Check Docker runtime", "run": "docker info"}]},
+            )
+        )
+        self.assertIsNotNone(
+            gha_packager._job_hazard(
+                {"runs-on": "ubuntu-latest", "steps": [{"name": "Check Docker runtime", "run": "docker info"}]}
+            )
+        )
 
 
 if __name__ == "__main__":

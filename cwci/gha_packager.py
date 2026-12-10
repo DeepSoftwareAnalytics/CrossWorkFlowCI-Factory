@@ -1500,8 +1500,8 @@ def _is_job_offline_sibling_candidate(jid: str, jdef: Any) -> bool:
         return False
     mini_wf = yaml.safe_dump({"on": "push", "jobs": {jid: jdef}}, sort_keys=False)
     if re.search(
-        r"\b(?:docker\s+(?:buildx?|run|push|compose)\b|docker-compose\b|docker/build-push-action\b)"
-        r"|build[-_ ]?(?:docker|test[-_ ]?image)|docker[-_ ]?(?:image|smoke)"
+        r"\b(?:docker\s+(?:buildx?|run|push|compose|info|version)\b|docker-compose\b|docker/build-push-action\b)"
+        r"|build[-_ ]?(?:docker|test[-_ ]?image)|docker[-_ ]?(?:image|smoke)|box[-_ ]?integration"
         r"|\bcontainer[-_ ]?(?:arm64|riscv64|s390x|ppc64le|amd64|build|push)\b"
         r"|\b(?:gitleaks|trivy|codeql|sonarcloud|sonarqube|snyk|cargo[-_ ]?audit|codspeed|flatpak|appimage|zizmor|dependency[-_ ]?review|miri|cargo[-_ ]?semver[-_ ]?checks)\b"
         r"|lowest[-_ ]?direct|minimum[-_ ]?direct|build[-_ ]?doc(?:s|umentation)?|docs[-_ ]?ci[-_ ]?gate|check[-_ ]?docs|\b(?:nightly|npmin)\b"
@@ -1522,7 +1522,7 @@ _AUX_JOB = re.compile(
 )
 _CORE_JOB = re.compile(r"\b(?:pytest|ctest|compile|integration|tests?|build|jest|vitest|gradlew|mvnw?)\b", re.I)
 _OFFLINE_HAZARD = re.compile(
-    r"\bdocker\s+(?:compose|buildx?|run|push|pull)\b|\bdocker-compose\b|docker/(?:build-push|setup-buildx)-action"
+    r"\bdocker\s+(?:compose|buildx?|run|push|pull)\b|\bdocker\s+(?:info|version)\b|\bdocker-compose\b|docker/(?:build-push|setup-buildx)-action"
     r"|\b(?:testcontainers|kind\s+create|k3s|k3d|minikube|microk8s|colima|dockerd|docker-in-docker|docker:dind)\b"
     r"|\bpodman\s+(?:run|build|compose)\b|helm/kind-action|engineerd/setup-kind|k3d-io/k3d-action"
     r"|\b(?:nvidia-smi|nvcc|cuda[-_ ]?toolkit|rocm-smi|hipcc|insmod|bpftool|libbpf|/dev/kvm|qemu-system-)\b|nvidia/cuda"
