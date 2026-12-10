@@ -6967,6 +6967,7 @@ engine = "gha-runner"
 cpus = 4
 memory_mb = 16384
 storage_mb = 65536
+build_timeout_sec = 1800.0
 network_mode = "no-network"
 
 [agent]
