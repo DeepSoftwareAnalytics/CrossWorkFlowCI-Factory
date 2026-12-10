@@ -1,0 +1,1404 @@
+diff --git a/docs/en/plugin/dev/permissions.mdx b/docs/en/plugin/dev/permissions.mdx
+index 6f2f727..8817279 100644
+--- a/docs/en/plugin/dev/permissions.mdx
++++ b/docs/en/plugin/dev/permissions.mdx
+@@ -94,9 +94,14 @@ Pipeline extensions include a separate Bot-tool selection.
+ 
+ ## Compatibility mode
+ 
+-Existing enabled installations without declarations continue running while
+-awaiting confirmation. They can use the fixed snapshot of the 16 legacy
+-capabilities above, but **no Application API workspace operation**.
++When upgrading LangBot from versions before installation permissions, existing
++installations receive the fixed snapshot of the 16 legacy capabilities and a
++matching confirmation snapshot. Their enabled state is preserved, with **no
++Application API workspace operations** granted.
++
++Upgrading a compatibility-mode plugin itself still disables that installation
++until a member confirms its legacy access again. This applies to plugins without
++`spec.permissions`, including updates that remove a previous declaration.
+ 
+ New compatibility installations stay disabled until confirmation. Confirmation
+ requires all three of `resource.view`, `resource.manage`, and `runtime.operate`;
+@@ -120,6 +125,14 @@ Domain methods are generated from Core's eligible operation catalog with
+ 
+ HTTP management endpoints:
+ 
++- `POST /api/v1/plugins/install/marketplace` accepts optional
++  `auto_confirm_permissions` (default `false`). The setup wizard uses this option;
++  pipeline migration also confirms required plugins when installation is enabled.
++  Both paths use the same member-only confirmation and permission-ceiling checks.
++  A rejected confirmation leaves the installation pending. Existing pending
++  plugins are confirmed before migration without reinstalling them. API keys
++  cannot opt out of member confirmation by setting this option.
++
+ - `GET /api/v1/plugins/{author}/{plugin_name}/permissions` returns grants,
+   compatibility status, pending confirmation, `can_manage`, `can_confirm`, and item ceilings.
+ - `PUT /api/v1/plugins/{author}/{plugin_name}/permissions` accepts
+diff --git a/skills/scripts/e2e/ensure-local-agent-pipeline.mjs b/skills/scripts/e2e/ensure-local-agent-pipeline.mjs
+index 3df691f..50eb2e1 100755
+--- a/skills/scripts/e2e/ensure-local-agent-pipeline.mjs
++++ b/skills/scripts/e2e/ensure-local-agent-pipeline.mjs
+@@ -301,6 +301,7 @@ async function ensureLocalRunner({ backendUrl, token }) {
+         plugin_author: author,
+         plugin_name: name,
+         plugin_version: version,
++        auto_confirm_permissions: true,
+       },
+     },
+   );
+diff --git a/skills/skills/langbot-mcp-ops/SKILL.md b/skills/skills/langbot-mcp-ops/SKILL.md
+index 8512bde..8a559bd 100644
+--- a/skills/skills/langbot-mcp-ops/SKILL.md
++++ b/skills/skills/langbot-mcp-ops/SKILL.md
+@@ -15,6 +15,9 @@ and `revoke_plugin_permissions(author, plugin_name, workspace_operations,
+ capabilities)`. Revocation replaces grants with a subset; it requires
+ `resource.manage`. API-key MCP clients cannot confirm/add grants. After installing
+ or upgrading a plugin, direct a member to WebUI to review pending permissions.
++The marketplace HTTP install option `auto_confirm_permissions` is used by the
++setup wizard and remains member-only; setting it with an API key cannot grant
++permissions. Migration with plugin installation enabled uses the same checks.
+ Pipeline extensions accept `allowed_platform_tools` as model preferences, not
+ installation grants. See `docs/en/plugin/dev/permissions.mdx` for HTTP contracts.
+ 
+@@ -70,9 +73,10 @@ To inspect key identity and permissions, call `GET /api/v1/system/context` with
+ 
+ `create_bot` requires `bot_data.name` and `bot_data.adapter` as non-empty strings,
+ and `bot_data.adapter_config` as an object with the adapter's settings.
+-For `update_pipeline`, fetch the current pipeline before editing: `config` is a
+-complete replacement containing `trigger`, `safety`, `ai`, and `output` objects,
+-not a partial patch. Invalid configurations are rejected before persistence.
++For `update_pipeline`, fetch the current pipeline before editing: `config`
++preserves omitted top-level sections and replaces each supplied section in full,
++without deep merging. Supplied sections must be objects. The merged configuration
++is validated before persistence; secret placeholders retain existing values.
+ 
+ Slack quick setup: create a disabled `slack-omni` bot draft first, then use
+ `start_slack_setup` with the user's App Configuration access/refresh tokens.
+diff --git a/src/langbot/pkg/api/application/operation_docs.py b/src/langbot/pkg/api/application/operation_docs.py
+index a1b08f5..c9f4b34 100644
+--- a/src/langbot/pkg/api/application/operation_docs.py
++++ b/src/langbot/pkg/api/application/operation_docs.py
+@@ -997,7 +997,7 @@ OPERATION_DOCS: dict[str, OperationDoc] = {
+         domain='pipeline',
+         label={'zh_Hans': '更新流水线', 'en_US': 'Update Pipeline'},
+         summary='Update topology, nodes, or settings of a pipeline.',
+-        description='Modify pipeline settings or name. Call pipeline.get first: config, when supplied, replaces the complete configuration and must contain trigger, safety, ai, and output objects. Partial config is rejected without writing. Runtime initialization is checked before persistence. Side effect: Updates pipeline definition.',
++        description='Modify pipeline settings or name. Call pipeline.get first: config merges top-level sections, preserving omitted sections and replacing each supplied section in full. Supplied sections must be objects. The merged configuration is validated and runtime initialization is checked before persistence. Side effect: Updates pipeline definition.',
+         risk='write',
+         exposure='all',
+     ),
+@@ -1117,7 +1117,7 @@ OPERATION_DOCS: dict[str, OperationDoc] = {
+         domain='plugin',
+         label={'zh_Hans': '从市场安装插件', 'en_US': 'Install Plugin from Marketplace'},
+         summary='Install a certified plugin from the official marketplace.',
+-        description='Download and install a plugin package from the LangBot Plugin Marketplace. Restricted to assistant. Side effect: Installs executable code and starts container.',
++        description='Download and install a plugin package from the LangBot Plugin Marketplace. auto_confirm_permissions defaults to false; when true, only an account or support administrator with every declared permission can confirm and activate it. API keys cannot grant permissions. Restricted to assistant. Side effect: Installs executable code and starts container.',
+         risk='write',
+         exposure='assistant',
+     ),
+diff --git a/src/langbot/pkg/api/application/plugin_operations.py b/src/langbot/pkg/api/application/plugin_operations.py
+index 82b8512..6877d4b 100644
+--- a/src/langbot/pkg/api/application/plugin_operations.py
++++ b/src/langbot/pkg/api/application/plugin_operations.py
+@@ -161,6 +161,7 @@ class MarketplaceInput(Input):
+     plugin_author: str = Field(min_length=1)
+     plugin_name: str = Field(min_length=1)
+     plugin_version: str | None = None
++    auto_confirm_permissions: bool = False
+ 
+ 
+ class FileInput(Input):
+@@ -441,10 +442,39 @@ async def _install(ap, context, source, data, identity, label):
+         f'plugin-install-{source.value}',
+         label,
+         task,
+-        lambda: ap.plugin_connector.install_plugin(source, data, task_context=task),
++        lambda: install_marketplace_task(ap, context, data, task)
++        if source == PluginInstallSource.MARKETPLACE
++        else ap.plugin_connector.install_plugin(source, data, task_context=task),
+     )
+ 
+ 
++async def install_marketplace_task(ap, context, data, task):
++    from ..authz import PermissionDeniedError
++    from .contracts import ApplicationAPIException
++    from .plugin_permissions import auto_confirm_declared
++
++    payload = MarketplaceInput.model_validate(data)
++    result = await ap.plugin_connector.install_plugin(
++        PluginInstallSource.MARKETPLACE,
++        payload.model_dump(exclude={'auto_confirm_permissions'}, exclude_none=True),
++        task_context=task,
++    )
++    if payload.auto_confirm_permissions:
++        _, setting = await ap.plugin_connector._setting_for_plugin(payload.plugin_author, payload.plugin_name)
++        try:
++            await auto_confirm_declared(ap, context, setting)
++        except ApplicationAPIException as exc:
++            task.metadata['permission_confirmation_error'] = {'code': exc.error.code, 'details': exc.error.details}
++            raise
++        except PermissionDeniedError as exc:
++            task.metadata['permission_confirmation_error'] = {
++                'code': exc.error_code,
++                'details': {'permission': exc.permission},
++            }
++            raise
++    return result
++
++
+ async def install_github(ap, context, payload):
+     await _check_limit(ap, context)
+     data = validate_github_plugin_install_info(payload.model_dump())
+diff --git a/src/langbot/pkg/api/application/plugin_permissions.py b/src/langbot/pkg/api/application/plugin_permissions.py
+index c4e625d..16f1bf8 100644
+--- a/src/langbot/pkg/api/application/plugin_permissions.py
++++ b/src/langbot/pkg/api/application/plugin_permissions.py
+@@ -308,3 +308,16 @@ async def change_permissions(ap, context, setting, *, workspace_operations, capa
+     if confirm:
+         await ap.plugin_connector.activate_permission_installation(context, setting)
+     return describe_permissions(ap, context, setting)
++
++
++async def auto_confirm_declared(ap, context, setting) -> dict:
++    declaration = expand_declaration(ap, setting.permission_declaration)
++    validate_grant_change(
++        ap,
++        context,
++        [],
++        declaration['workspace_operations'],
++        new_capabilities=declaration['capabilities'],
++        principal_type=PrincipalType.PLUGIN,
++    )
++    return await change_permissions(ap, context, setting, **declaration, confirm=True)
+diff --git a/src/langbot/pkg/api/http/controller/groups/plugins.py b/src/langbot/pkg/api/http/controller/groups/plugins.py
+index 8527663..f331f0c 100644
+--- a/src/langbot/pkg/api/http/controller/groups/plugins.py
++++ b/src/langbot/pkg/api/http/controller/groups/plugins.py
+@@ -1011,14 +1011,12 @@ class PluginsRouterGroup(group.RouterGroup):
+             ctx = taskmgr.TaskContext.new()
+             ctx.metadata['plugin_name'] = f'{plugin_author}/{plugin_name}'
+             ctx.metadata['install_source'] = 'marketplace'
++            from .....api.application.plugin_operations import install_marketplace_task
++
+             wrapper = self.ap.task_mgr.create_user_task(
+                 self._run_fenced_plugin_operation(
+                     execution_context,
+-                    lambda: self.ap.plugin_connector.install_plugin(
+-                        PluginInstallSource.MARKETPLACE,
+-                        data,
+-                        task_context=ctx,
+-                    ),
++                    lambda: install_marketplace_task(self.ap, request_context, data, ctx),
+                 ),
+                 kind='plugin-operation',
+                 name='plugin-install-marketplace',
+diff --git a/src/langbot/pkg/api/http/service/pipeline.py b/src/langbot/pkg/api/http/service/pipeline.py
+index 8536077..afc2a8d 100644
+--- a/src/langbot/pkg/api/http/service/pipeline.py
++++ b/src/langbot/pkg/api/http/service/pipeline.py
+@@ -258,11 +258,12 @@ class PipelineService:
+         if 'config' in pipeline_data:
+             config = pipeline_data['config']
+             if not isinstance(config, dict):
+-                raise ValueError('config must be an object containing trigger, safety, ai, and output')
+-            for section in ('trigger', 'safety', 'ai', 'output'):
+-                if not isinstance(config.get(section), dict):
+-                    raise ValueError(f'config.{section} must be an object; config replaces the complete configuration')
++                raise ValueError('config must be an object')
++            for section, value in config.items():
++                if not isinstance(value, dict):
++                    raise ValueError(f'config.{section} must be an object')
+             current_config = current_pipeline.get('config', {})
++            pipeline_data['config'] = {**(current_config or {}), **config}
+             old_ai = current_config.get('ai', {}) if isinstance(current_config, dict) else {}
+             old_runner = old_ai.get('runner') if isinstance(old_ai, dict) else None
+             legacy_binding = (
+diff --git a/src/langbot/pkg/api/http/service/pipeline_migration.py b/src/langbot/pkg/api/http/service/pipeline_migration.py
+index cc2cc02..ce71a24 100644
+--- a/src/langbot/pkg/api/http/service/pipeline_migration.py
++++ b/src/langbot/pkg/api/http/service/pipeline_migration.py
+@@ -22,7 +22,9 @@ from langbot_plugin.runtime.plugin.mgr import PluginInstallSource
+ import httpx
+ import sqlalchemy as sa
+ 
+-from ..authz import Permission, permissions_for_role, require_permission
++from ..authz import Permission, PermissionDeniedError, permissions_for_role, require_permission
++from ...application.contracts import ApplicationAPIException
++from ...application.plugin_permissions import auto_confirm_declared, load_installation, permission_status
+ from ..context import ExecutionContext, PrincipalType, RequestContext
+ from ....agent.runner.config_resolver import RunnerConfigResolver
+ from ....agent.runner import config_schema
+@@ -265,6 +267,17 @@ class PipelineMigrationService:
+         ).first()
+         return dict(row._mapping) if row else None
+ 
++    async def _confirm_plugin(self, ctx, facts):
++        if facts is None:
++            raise MigrationError('plugin_permission_confirmation_required')
++        try:
++            setting = await load_installation(self.ap, ctx.workspace_uuid, facts['installation_uuid'])
++            if not permission_status(self.ap, setting)['pending_confirmation']:
++                return
++            await auto_confirm_declared(self.ap, ctx, setting)
++        except (ApplicationAPIException, PermissionDeniedError) as exc:
++            raise MigrationError('plugin_permission_confirmation_required') from exc
++
+     def _native_interactions(self, ctx, pipeline_uuid):
+         """Inspect the old in-process cache without importing/pruning it.
+ 
+@@ -537,6 +550,9 @@ class PipelineMigrationService:
+                             continue
+                         key = (target['author'], target['name'], target['version'])
+                         if key not in installed:
++                            if facts:
++                                await self._confirm_plugin(ctx, facts)
++                                facts = await self._plugin(ctx, plan)
+                             runners = await self.ap.runner_registry.list_runners(
+                                 execution, use_cache=False, usage='agent'
+                             )
+@@ -572,7 +588,10 @@ class PipelineMigrationService:
+                                         await self.ap.plugin_connector.install_plugin(
+                                             PluginInstallSource.MARKETPLACE, spec, task_context=install_context
+                                         )
++                                    await self._confirm_plugin(ctx, await self._plugin(ctx, plan))
+                                     install_code = None
++                                except MigrationError as exc:
++                                    install_code = exc.code
+                                 except PluginRuntimeNotConnectedError:
+                                     install_code = 'plugin_runtime_unavailable'
+                                 except MarketplacePluginVersionNotFoundError:
+diff --git a/src/langbot/pkg/api/mcp/server.py b/src/langbot/pkg/api/mcp/server.py
+index 07420fd..afb9a14 100644
+--- a/src/langbot/pkg/api/mcp/server.py
++++ b/src/langbot/pkg/api/mcp/server.py
+@@ -486,7 +486,7 @@ class LangBotMCPServer:
+             )
+ 
+         @mcp.tool(
+-            description='Update a pipeline by UUID. `pipeline_data` matches the PUT body. Fetch the pipeline first: config replaces the complete configuration and requires trigger, safety, ai, and output objects. Invalid config is rejected before writing.'
++            description='Update a pipeline by UUID. `pipeline_data` matches the PUT body. Fetch the pipeline first: config merges top-level sections, preserving omitted sections and replacing each supplied section in full. Supplied sections must be objects. Invalid config is rejected before writing.'
+         )
+         async def update_pipeline(pipeline_uuid: str, pipeline_data: dict) -> str:
+             context = _authorized(Permission.RESOURCE_MANAGE)
+diff --git a/src/langbot/pkg/core/taskmgr.py b/src/langbot/pkg/core/taskmgr.py
+index 4a56bd2..a4e627b 100644
+--- a/src/langbot/pkg/core/taskmgr.py
++++ b/src/langbot/pkg/core/taskmgr.py
+@@ -217,6 +217,13 @@ class TaskWrapper:
+             if exception is not None:
+                 status = 'failed'
+                 error = {'type': 'task_failed', 'message': t('Task execution failed')}
++                from ..api.application.contracts import ApplicationAPIException
++                from ..api.authz import PermissionDeniedError
++
++                if isinstance(exception, ApplicationAPIException):
++                    error['code'] = exception.error.code
++                elif isinstance(exception, PermissionDeniedError):
++                    error['code'] = exception.error_code
+                 result = None
+             else:
+                 status = 'succeeded'
+diff --git a/src/langbot/pkg/persistence/alembic/versions/0044_plugin_permissions.py b/src/langbot/pkg/persistence/alembic/versions/0044_plugin_permissions.py
+index e5bf8e1..9da0d9d 100644
+--- a/src/langbot/pkg/persistence/alembic/versions/0044_plugin_permissions.py
++++ b/src/langbot/pkg/persistence/alembic/versions/0044_plugin_permissions.py
+@@ -8,14 +8,55 @@ down_revision = '0043_speech_models'
+ branch_labels = None
+ depends_on = None
+ 
++# Frozen from api/application/plugin_capabilities.py for pre-permission installations.
++LEGACY_CAPABILITIES = [
++    'bot.message.send',
++    'bot.platform_api',
++    'bot.read',
++    'config.read',
++    'knowledge.parser',
++    'knowledge.read',
++    'knowledge.vector',
++    'langbot.info',
++    'mcp',
++    'models.invoke',
++    'models.read',
++    'plugin.read',
++    'plugin_tools',
++    'sandbox',
++    'storage.plugin',
++    'storage.workspace',
++]
++
+ 
+ def upgrade():
+-    existing = {column['name'] for column in sa.inspect(op.get_bind()).get_columns('plugin_settings')}
++    inspector = sa.inspect(op.get_bind())
++    if not inspector.has_table('plugin_settings'):
++        return
++    existing = {column['name'] for column in inspector.get_columns('plugin_settings')}
+     for name in ('permission_declaration', 'permission_grants', 'permission_snapshot'):
+         if name not in existing:
+             op.add_column('plugin_settings', sa.Column(name, sa.JSON(), nullable=True))
++    settings = sa.table(
++        'plugin_settings',
++        sa.column('permission_grants', sa.JSON()),
++        sa.column('permission_snapshot', sa.JSON()),
++    )
++    legacy = {'workspace_operations': [], 'capabilities': LEGACY_CAPABILITIES}
++    op.get_bind().execute(
++        settings.update()
++        .where(
++            sa.or_(settings.c.permission_grants.is_(None), sa.cast(settings.c.permission_grants, sa.String) == 'null')
++        )
++        .values(permission_grants=legacy, permission_snapshot=legacy)
++    )
+ 
+ 
+ def downgrade():
++    inspector = sa.inspect(op.get_bind())
++    if not inspector.has_table('plugin_settings'):
++        return
++    existing = {column['name'] for column in inspector.get_columns('plugin_settings')}
+     for name in ('permission_snapshot', 'permission_grants', 'permission_declaration'):
+-        op.drop_column('plugin_settings', name)
++        if name in existing:
++            op.drop_column('plugin_settings', name)
+diff --git a/tests/integration/persistence/test_migrations.py b/tests/integration/persistence/test_migrations.py
+index 63081ab..ddbd65a 100644
+--- a/tests/integration/persistence/test_migrations.py
++++ b/tests/integration/persistence/test_migrations.py
+@@ -122,6 +122,102 @@ class TestSQLiteMigrationBaseline:
+ class TestSQLiteMigrationUpgrade:
+     """Tests for upgrade to head workflow."""
+ 
++    @pytest.mark.asyncio
++    @pytest.mark.parametrize('enabled', [True, False])
++    @pytest.mark.parametrize('json_null', [True, False])
++    async def test_plugin_permission_backfill_preserves_enabled(self, sqlite_engine, enabled, json_null):
++        from types import SimpleNamespace
++
++        from langbot.pkg.api.application.plugin_capabilities import LEGACY_CAPABILITIES
++        from langbot.pkg.api.application.plugin_permissions import permission_status
++
++        metadata = sqlalchemy.MetaData()
++        settings = sqlalchemy.Table(
++            'plugin_settings',
++            metadata,
++            sqlalchemy.Column('uuid', sqlalchemy.String, primary_key=True),
++            sqlalchemy.Column('enabled', sqlalchemy.Boolean),
++            *(
++                sqlalchemy.Column(name, sqlalchemy.JSON)
++                for name in ('permission_declaration', 'permission_grants', 'permission_snapshot')
++            ),
++        )
++        empty = None if json_null else sqlalchemy.null()
++        async with sqlite_engine.begin() as conn:
++            await conn.run_sync(metadata.create_all)
++            await conn.execute(
++                settings.insert().values(
++                    uuid='legacy',
++                    enabled=enabled,
++                    permission_declaration=empty,
++                    permission_grants=empty,
++                    permission_snapshot=empty,
++                )
++            )
++            await conn.execute(
++                settings.insert().values(
++                    uuid='pending',
++                    enabled=False,
++                    permission_declaration=empty,
++                    permission_grants={},
++                    permission_snapshot=empty,
++                )
++            )
++        await run_alembic_stamp(sqlite_engine, '0043_speech_models')
++        await run_alembic_upgrade(sqlite_engine)
++        async with sqlite_engine.connect() as conn:
++            row = (await conn.execute(settings.select().where(settings.c.uuid == 'legacy'))).mappings().one()
++            pending = (await conn.execute(settings.select().where(settings.c.uuid == 'pending'))).mappings().one()
++        expected = {'workspace_operations': [], 'capabilities': sorted(LEGACY_CAPABILITIES)}
++        assert row['permission_grants'] == row['permission_snapshot'] == expected
++        assert row['enabled'] is enabled
++        assert not permission_status(None, SimpleNamespace(**row))['pending_confirmation']
++        assert pending['permission_grants'] == {} and pending['permission_snapshot'] is None
++        await run_alembic_downgrade(sqlite_engine, '0043_speech_models')
++        await run_alembic_upgrade(sqlite_engine)
++        async with sqlite_engine.connect() as conn:
++            row = (await conn.execute(settings.select().where(settings.c.uuid == 'legacy'))).mappings().one()
++        assert row['permission_grants'] == row['permission_snapshot'] == expected
++        assert row['enabled'] is enabled
++
++    @pytest.mark.asyncio
++    @pytest.mark.parametrize('existing_columns', [None, [], ['permission_grants']])
++    async def test_plugin_permission_schema_round_trip(self, sqlite_engine, existing_columns):
++        permission_columns = {'permission_declaration', 'permission_grants', 'permission_snapshot'}
++        if existing_columns is not None:
++            metadata = sqlalchemy.MetaData()
++            sqlalchemy.Table(
++                'plugin_settings',
++                metadata,
++                sqlalchemy.Column('uuid', sqlalchemy.String, primary_key=True),
++                *(sqlalchemy.Column(name, sqlalchemy.JSON) for name in existing_columns),
++            )
++            async with sqlite_engine.begin() as conn:
++                await conn.run_sync(metadata.create_all)
++        await run_alembic_stamp(sqlite_engine, '0044_plugin_permissions')
++        await run_alembic_downgrade(sqlite_engine, '0043_speech_models')
++        for _ in range(2):
++            await run_alembic_upgrade(sqlite_engine)
++            async with sqlite_engine.connect() as conn:
++                exists = await conn.run_sync(lambda sync: sqlalchemy.inspect(sync).has_table('plugin_settings'))
++                assert exists == (existing_columns is not None)
++                if exists:
++                    columns = await conn.run_sync(
++                        lambda sync: {
++                            column['name'] for column in sqlalchemy.inspect(sync).get_columns('plugin_settings')
++                        }
++                    )
++                    assert permission_columns <= columns
++            await run_alembic_downgrade(sqlite_engine, '0043_speech_models')
++            if existing_columns is not None:
++                async with sqlite_engine.connect() as conn:
++                    columns = await conn.run_sync(
++                        lambda sync: {
++                            column['name'] for column in sqlalchemy.inspect(sync).get_columns('plugin_settings')
++                        }
++                    )
++                    assert columns == {'uuid'}
++
+     @pytest.mark.asyncio
+     @pytest.mark.parametrize('with_model_parents', [False, True])
+     async def test_speech_upgrade_preserves_pipeline_and_model_constraints(self, sqlite_engine, with_model_parents):
+diff --git a/tests/integration/persistence/test_migrations_postgres.py b/tests/integration/persistence/test_migrations_postgres.py
+index 6821b3b..4e736a3 100644
+--- a/tests/integration/persistence/test_migrations_postgres.py
++++ b/tests/integration/persistence/test_migrations_postgres.py
+@@ -73,6 +73,7 @@ from langbot.pkg.api.http.service.monitoring import MonitoringService
+ from langbot.pkg.api.http.service.user import UserService
+ from langbot.pkg.api.mcp.context import get_request_context as get_mcp_request_context
+ from langbot.pkg.api.mcp.mount import MCPMount
++from langbot.pkg.api.mcp.server import LangBotMCPServer
+ from langbot.pkg.entity.persistence.apikey import ApiKey
+ from langbot.pkg.entity.persistence import bot as persistence_bot
+ from langbot.pkg.entity.persistence import mcp as persistence_mcp
+@@ -2283,13 +2284,11 @@ class TestPostgreSQLTenantRuntime:
+                 'values': [workspace_a],
+             }
+ 
+-            # The parallel MCP ASGI entrypoint authenticates the same key and
+-            # retains only a trusted Workspace scope for the full tool request.
+-            # Each DB call gets its own short RLS transaction.
+             mcp_observation: dict[str, typing.Any] = {}
++            mcp_server = LangBotMCPServer(runtime_application)
+ 
+-            async def fake_mcp_asgi(scope, receive, send):
+-                del scope, receive
++            @mcp_server.tool(name='probe_tenant_scope')
++            async def probe_tenant_scope():
+                 context = get_mcp_request_context()
+                 assert cloud_manager.current_session() is None
+                 values = (await cloud_manager.execute_async(sa.select(WorkspaceMetadata.value))).scalars().all()
+@@ -2305,6 +2304,11 @@ class TestPostgreSQLTenantRuntime:
+                     workspace_uuid=context.workspace_uuid,
+                     values=values,
+                 )
++
++            async def fake_mcp_asgi(scope, receive, send):
++                del scope, receive
++                await asyncio.create_task(probe_tenant_scope())
++                assert cloud_manager.current_session() is None
+                 await send({'type': 'http.response.start', 'status': 200, 'headers': []})
+                 await send({'type': 'http.response.body', 'body': b'{}'})
+ 
+diff --git a/tests/unit_tests/api/service/test_pipeline_migration.py b/tests/unit_tests/api/service/test_pipeline_migration.py
+index f216a08..7cacc75 100644
+--- a/tests/unit_tests/api/service/test_pipeline_migration.py
++++ b/tests/unit_tests/api/service/test_pipeline_migration.py
+@@ -12,6 +12,7 @@ import pytest
+ import sqlalchemy as sa
+ from sqlalchemy.ext.asyncio import create_async_engine
+ 
++from langbot.pkg.api.application import ApplicationAPI
+ from langbot.pkg.api.http.authz import PermissionDeniedError, permissions_for_role
+ from langbot.pkg.api.http.context import RequestContext, PrincipalContext, PrincipalType, WorkspaceContext
+ from langbot.pkg.entity.persistence.base import Base
+@@ -159,8 +160,9 @@ async def env(tmp_path, monkeypatch):
+                 ]
+             )
+         ),
+-        plugin_connector=NS(require_workspace_context=AsyncMock()),
++        plugin_connector=NS(require_workspace_context=AsyncMock(), activate_permission_installation=AsyncMock()),
+     )
++    ap.application_api = ApplicationAPI(ap)
+     ap.task_mgr = AsyncTaskManager(ap)
+     svc = m.PipelineMigrationService(ap)
+     yield NS(m=m, ap=ap, svc=svc, engine=engine, pm=pm, access=access)
+@@ -785,7 +787,12 @@ async def test_all_mode_installs_missing_plugin_once_then_migrates_both(env):
+         async with env.engine.begin() as conn:
+             await conn.execute(
+                 sa.insert(PluginSetting).values(
+-                    workspace_uuid=WS, plugin_author='langbot-team', plugin_name='TestAgent', enabled=True
++                    workspace_uuid=WS,
++                    plugin_author='langbot-team',
++                    plugin_name='TestAgent',
++                    enabled=False,
++                    permission_declaration={'workspace_operations': [], 'capabilities': ['models.invoke']},
++                    permission_grants={},
+                 )
+             )
+ 
+@@ -793,6 +800,55 @@ async def test_all_mode_installs_missing_plugin_once_then_migrates_both(env):
+     _, metadata = await execute_all(env)
+     assert [r['state'] for r in metadata['results']] == ['migrated', 'migrated']
+     env.ap.plugin_connector.install_plugin.assert_awaited_once()
++    env.ap.plugin_connector.activate_permission_installation.assert_awaited_once()
++    async with env.engine.connect() as conn:
++        setting = (await conn.execute(sa.select(PluginSetting))).mappings().one()
++    assert setting['enabled'] is True
++    assert (
++        setting['permission_grants']
++        == setting['permission_snapshot']
++        == {
++            'workspace_operations': [],
++            'capabilities': ['models.invoke'],
++        }
++    )
++
++
++@pytest.mark.asyncio
++async def test_all_mode_confirms_pending_plugin_without_reinstalling(env):
++    async with env.engine.begin() as conn:
++        await conn.execute(
++            sa.update(PluginSetting).values(
++                enabled=False,
++                permission_declaration={'workspace_operations': [], 'capabilities': ['models.invoke']},
++                permission_grants={},
++                permission_snapshot=None,
++            )
++        )
++    env.ap.plugin_connector.install_plugin = AsyncMock()
++    _, metadata = await execute_all(env)
++    assert [result['state'] for result in metadata['results']] == ['migrated', 'migrated']
++    env.ap.plugin_connector.install_plugin.assert_not_awaited()
++    env.ap.plugin_connector.activate_permission_installation.assert_awaited_once()
++
++
++@pytest.mark.asyncio
++async def test_all_mode_returns_confirmation_error_without_migrating(env, monkeypatch):
++    from langbot.pkg.api.application.contracts import ApplicationAPIError, ApplicationAPIException
++
++    monkeypatch.setattr(
++        env.m,
++        'auto_confirm_declared',
++        AsyncMock(
++            side_effect=ApplicationAPIException(ApplicationAPIError('permission_denied', 'Missing permission', 403))
++        ),
++    )
++    env.ap.plugin_connector.install_plugin = AsyncMock()
++    _, metadata = await execute_all(env)
++    assert all(result['code'] == 'plugin_permission_confirmation_required' for result in metadata['results'])
++    env.ap.plugin_connector.install_plugin.assert_not_awaited()
++    configs, backups = await rows(env)
++    assert configs['one'] == configs['two'] == SOURCE and not backups
+ 
+ 
+ @pytest.mark.asyncio
+@@ -965,7 +1021,8 @@ async def test_missing_marketplace_release_has_specific_migration_result(env):
+ 
+ 
+ @pytest.mark.parametrize(
+-    'kind', ['connect', 'connect_timeout', 'read_timeout', 'write_timeout', 'pool_timeout', 'truncated', 'http', 'other']
++    'kind',
++    ['connect', 'connect_timeout', 'read_timeout', 'write_timeout', 'pool_timeout', 'truncated', 'http', 'other'],
+ )
+ def test_network_diagnostic_is_allowlisted_and_credential_free(kind):
+     import httpx
+diff --git a/tests/unit_tests/api/service/test_pipeline_partial_update.py b/tests/unit_tests/api/service/test_pipeline_partial_update.py
+new file mode 100644
+index 0000000..4b7832e
+--- /dev/null
++++ b/tests/unit_tests/api/service/test_pipeline_partial_update.py
+@@ -0,0 +1,79 @@
++import copy
++from types import SimpleNamespace
++from unittest.mock import AsyncMock, Mock
++
++import pytest
++
++from langbot.pkg.api.http.service.pipeline import PipelineService
++
++
++@pytest.fixture
++def service():
++    config = {
++        'trigger': {'keep': True},
++        'safety': {'keep': True},
++        'ai': {'n8n': {'webhook-url': 'https://example.invalid/secret', 'timeout': 30}},
++        'output': {'keep': True},
++    }
++    ap = SimpleNamespace(
++        persistence_mgr=SimpleNamespace(execute_async=AsyncMock(return_value=Mock(rowcount=1))),
++        pipeline_mgr=SimpleNamespace(prepare_pipeline=AsyncMock(), publish_pipeline=Mock()),
++        sess_mgr=SimpleNamespace(session_list=[]),
++    )
++    result = PipelineService(ap)
++    result.get_pipeline = AsyncMock(return_value={'uuid': 'pipeline', 'config': config})
++    return result
++
++
++def stored_config(service):
++    statement = service.ap.persistence_mgr.execute_async.await_args.args[0]
++    return next(value.value for column, value in statement._values.items() if column.key == 'config')
++
++
++@pytest.mark.asyncio
++async def test_partial_config_preserves_sections_and_replaces_supplied_section(service):
++    original = copy.deepcopy(service.get_pipeline.return_value['config'])
++    request = {'config': {'ai': {'n8n': {'timeout': 60}}}}
++    await service.update_pipeline('workspace', 'pipeline', request)
++    assert stored_config(service) == {**original, 'ai': {'n8n': {'timeout': 60}}}
++    assert service.get_pipeline.return_value['config'] == original
++    assert request == {'config': {'ai': {'n8n': {'timeout': 60}}}}
++
++
++@pytest.mark.asyncio
++async def test_partial_config_restores_secret_placeholders(service):
++    original = copy.deepcopy(service.get_pipeline.return_value['config'])
++    await service.update_pipeline(
++        'workspace', 'pipeline', {'config': {'ai': {'n8n': {'webhook-url': '***', 'timeout': 60}}}}
++    )
++    expected = copy.deepcopy(original)
++    expected['ai']['n8n']['timeout'] = 60
++    assert stored_config(service) == expected
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize('section', ['trigger', 'safety', 'ai', 'output', 'speech'])
++@pytest.mark.parametrize('value', [None, [], 'invalid'])
++async def test_non_object_section_is_rejected_before_writing(service, section, value):
++    with pytest.raises(ValueError, match=rf'config\.{section} must be an object'):
++        await service.update_pipeline('workspace', 'pipeline', {'config': {section: value}})
++    service.ap.persistence_mgr.execute_async.assert_not_awaited()
++    service.ap.pipeline_mgr.prepare_pipeline.assert_not_awaited()
++
++
++@pytest.mark.asyncio
++async def test_partial_config_cannot_bypass_manual_migration(service):
++    service.get_pipeline.return_value['config']['ai'] = {'runner': 'local-agent'}
++    with pytest.raises(ValueError, match='manual_migration_required'):
++        await service.update_pipeline(
++            'workspace', 'pipeline', {'config': {'ai': {'runner': {'id': 'plugin:example/Runner/default'}}}}
++        )
++    service.ap.persistence_mgr.execute_async.assert_not_awaited()
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize('config', [None, [], 'invalid'])
++async def test_non_object_config_is_rejected(service, config):
++    with pytest.raises(ValueError, match='config must be an object'):
++        await service.update_pipeline('workspace', 'pipeline', {'config': config})
++    service.ap.persistence_mgr.execute_async.assert_not_awaited()
+diff --git a/tests/unit_tests/api/test_plugin_permissions.py b/tests/unit_tests/api/test_plugin_permissions.py
+index fbd0272..0112560 100644
+--- a/tests/unit_tests/api/test_plugin_permissions.py
++++ b/tests/unit_tests/api/test_plugin_permissions.py
+@@ -1,6 +1,7 @@
+ from types import SimpleNamespace
+ from typing import get_args
+ from unittest.mock import AsyncMock
++from dataclasses import replace
+ 
+ import pytest
+ from langbot_plugin.api.entities.permissions import Capability
+@@ -25,6 +26,8 @@ from langbot.pkg.api.application.plugin_permissions import (
+ from langbot.pkg.api.application.tool_grants import validate_grant_change
+ from langbot.pkg.api.authz import Permission, permissions_for_role
+ from langbot.pkg.api.context import PrincipalContext, PrincipalType, RequestContext, WorkspaceContext
++from langbot.pkg.api.application.plugin_operations import install_marketplace_task
++from langbot.pkg.core.taskmgr import TaskContext
+ 
+ 
+ def context(role='developer', principal=PrincipalType.ACCOUNT):
+@@ -66,6 +69,78 @@ def installation(declaration=None, grants=None, snapshot=None, enabled=True):
+     )
+ 
+ 
++@pytest.mark.asyncio
++@pytest.mark.parametrize('auto_confirm', [False, True])
++async def test_marketplace_install_confirmation_is_explicit(app, auto_confirm):
++    declaration = {'workspace_operations': ['stats.basic'], 'capabilities': ['models.invoke']}
++    setting = installation(declaration, {}, enabled=False)
++    app.plugin_connector.install_plugin = AsyncMock()
++    app.plugin_connector._setting_for_plugin = AsyncMock(return_value=(None, setting))
++    await install_marketplace_task(
++        app,
++        context(),
++        {
++            'plugin_author': 'test',
++            'plugin_name': 'Runner',
++            'auto_confirm_permissions': auto_confirm,
++        },
++        TaskContext.new(),
++    )
++    assert setting.enabled is auto_confirm
++    assert describe_permissions(app, context(), setting)['pending_confirmation'] is not auto_confirm
++    assert setting.permission_grants == (declaration if auto_confirm else {})
++    assert 'auto_confirm_permissions' not in app.plugin_connector.install_plugin.await_args.args[1]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize('principal', [PrincipalType.API_KEY, PrincipalType.PLUGIN])
++async def test_marketplace_install_cannot_auto_confirm_nonmember(app, principal):
++    setting = installation({'capabilities': ['models.invoke']}, {}, enabled=False)
++    app.plugin_connector.install_plugin = AsyncMock()
++    app.plugin_connector._setting_for_plugin = AsyncMock(return_value=(None, setting))
++    task = TaskContext.new()
++    with pytest.raises(ApplicationAPIException) as error:
++        await install_marketplace_task(
++            app,
++            context(principal=principal),
++            {
++                'plugin_author': 'test',
++                'plugin_name': 'Runner',
++                'auto_confirm_permissions': True,
++            },
++            task,
++        )
++    assert error.value.error.code == 'permission_denied'
++    assert task.metadata['permission_confirmation_error']['code'] == 'permission_denied'
++    assert not setting.enabled and setting.permission_grants == {} and setting.permission_snapshot is None
++    app.plugin_connector.activate_permission_installation.assert_not_awaited()
++
++
++@pytest.mark.asyncio
++async def test_marketplace_auto_confirmation_respects_member_ceiling(app):
++    setting = installation({'capabilities': ['models.invoke']}, {}, enabled=False)
++    app.plugin_connector.install_plugin = AsyncMock()
++    app.plugin_connector._setting_for_plugin = AsyncMock(return_value=(None, setting))
++    ctx = context()
++    ctx = replace(ctx, workspace=replace(ctx.workspace, permissions=frozenset({Permission.RESOURCE_MANAGE})))
++    task = TaskContext.new()
++    with pytest.raises(ApplicationAPIException) as error:
++        await install_marketplace_task(
++            app,
++            ctx,
++            {
++                'plugin_author': 'test',
++                'plugin_name': 'Runner',
++                'auto_confirm_permissions': True,
++            },
++            task,
++        )
++    assert error.value.error.details['denied_capabilities'] == ['models.invoke']
++    assert task.metadata['permission_confirmation_error']['details']['denied_capabilities'] == ['models.invoke']
++    assert not setting.enabled and setting.permission_grants == {} and setting.permission_snapshot is None
++    app.plugin_connector.activate_permission_installation.assert_not_awaited()
++
++
+ def test_capability_and_action_catalogs_are_complete():
+     assert set(get_args(Capability)) == set(CAPABILITY_PERMISSIONS) == set(CAPABILITY_ACTIONS) == LEGACY_CAPABILITIES
+     actions = [action.value for group in CAPABILITY_ACTIONS.values() for action in group]
+diff --git a/tests/unit_tests/core/test_taskmgr.py b/tests/unit_tests/core/test_taskmgr.py
+index 85d1657..386b0bc 100644
+--- a/tests/unit_tests/core/test_taskmgr.py
++++ b/tests/unit_tests/core/test_taskmgr.py
+@@ -378,6 +378,24 @@ class TestTaskWrapper:
+         assert 'runtime' not in result
+         assert 'traceback' not in str(result).lower()
+ 
++    @pytest.mark.asyncio
++    async def test_public_dict_preserves_permission_failure_code_without_details(self):
++        from langbot.pkg.api.application.contracts import ApplicationAPIError, ApplicationAPIException
++
++        _, TaskWrapper, _ = get_taskmgr_classes()
++
++        async def failing_coro():
++            raise ApplicationAPIException(
++                ApplicationAPIError('permission_denied', 'private failure', 403, {'internal': 'private detail'})
++            )
++
++        wrapper = TaskWrapper(create_mock_app(), failing_coro())
++        with pytest.raises(ApplicationAPIException):
++            await wrapper.task
++        result = wrapper.to_public_dict()
++        assert result['error']['code'] == 'permission_denied'
++        assert 'private' not in str(result)
++
+     @pytest.mark.asyncio
+     async def test_public_dict_does_not_change_success_when_result_is_not_json_serializable(self):
+         _, TaskWrapper, _ = get_taskmgr_classes()
+diff --git a/tools/entrypoints/regression_ci.py b/tools/entrypoints/regression_ci.py
+index 3a74287..df12ff5 100644
+--- a/tools/entrypoints/regression_ci.py
++++ b/tools/entrypoints/regression_ci.py
+@@ -2,6 +2,7 @@
+ """Prepare a disposable Linux CI stack from this checkout, then run a regression suite."""
+ 
+ import argparse
++from contextlib import ExitStack
+ import json
+ import os
+ from pathlib import Path
+@@ -18,6 +19,7 @@ from tools.entrypoints.regression_coverage import write_report
+ from tools.regression.regression_plugins import (
+     PLUGIN_IDS,
+     install_plugins,
++    package_marketplace,
+     prepare_published_plugins,
+     prepare_source_plugins,
+ )
+@@ -124,6 +126,7 @@ def run(args):
+     private = root / '.private'
+     private.mkdir(mode=0o700)
+     processes, logs = [], []
++    services = ExitStack()
+     owned_services = {}
+     key, runtime_token, box_token = (secrets.token_urlsafe(32) for _ in range(3))
+     env = dict(
+@@ -205,6 +208,7 @@ def run(args):
+         config_path = create_minimal_config(private, port=15301)
+         create_test_directories(private)
+         config = yaml.safe_load(config_path.read_text())
++        config.setdefault('space', {})['url'] = services.enter_context(package_marketplace(root / 'plugins', packages))
+         config['api'].update(global_api_key=key, host='127.0.0.1')
+         config['plugin'].update(enable=True, runtime_ws_url='ws://127.0.0.1:15340/control/ws')
+         config['box'].update(enabled=True, backend='local', runtime={'endpoint': 'ws://127.0.0.1:15310/control/ws'})
+@@ -314,7 +318,7 @@ def run(args):
+         cli_data = yaml.safe_load(cli_config.read_text())
+         cli_data['contexts']['smoke']['expected_workspace_uuid'] = identity['workspace_uuid']
+         cli_config.write_text(yaml.safe_dump(cli_data))
+-        if {'resources', 'api'} & set(groups) or args.restart_services:
++        if packages['plugins'] or {'resources', 'api'} & set(groups) or args.restart_services:
+             # Account creation is restricted to this runner's newly created private database.
+             credentials = {'user': 'regression@langbot.test', 'password': secrets.token_urlsafe(32)}
+             suite.secrets.append(credentials['password'])
+@@ -325,7 +329,36 @@ def run(args):
+             env['LANGBOT_QA_USER_TOKEN'] = response['data']['token']
+             suite.env['LANGBOT_QA_USER_TOKEN'] = env['LANGBOT_QA_USER_TOKEN']
+             suite.secrets.append(env['LANGBOT_QA_USER_TOKEN'])
+-        install_plugins(suite.call, root / 'plugins', packages)
++
++        def install_confirmed_plugin(entry):
++            author, name = entry['id'].split('/')
++            headers = {'Authorization': 'Bearer ' + env['LANGBOT_QA_USER_TOKEN']}
++            status, response = api(
++                suite,
++                'POST',
++                '/api/v1/plugins/install/marketplace',
++                {
++                    'plugin_author': author,
++                    'plugin_name': name,
++                    'plugin_version': entry['version'],
++                    'auto_confirm_permissions': True,
++                },
++                headers=headers,
++            )
++            require(status == 200 and response.get('code') == 0, 'Wizard plugin installation was rejected')
++            task_id = response['data']['task_id']
++            deadline = time.monotonic() + suite.timeout(180)
++            while time.monotonic() < deadline:
++                status, response = api(suite, 'GET', f'/api/v1/system/tasks/{task_id}', headers=headers)
++                require(status == 200 and response.get('code') == 0, 'Plugin installation task unavailable')
++                task = response['data']
++                if task['runtime']['done']:
++                    require(not task['runtime']['exception'], f'Plugin installation/confirmation failed: {entry["id"]}')
++                    return
++                time.sleep(0.2)
++            raise TimeoutError(f'Plugin installation/confirmation timed out: {entry["id"]}')
++
++        install_plugins(suite.call, root / 'plugins', packages, install=install_confirmed_plugin)
+         restart_result = None
+         restart_elapsed = 0
+         if args.restart_services:
+@@ -381,6 +414,7 @@ def run(args):
+         (root / 'gate/gate.json').write_text(json.dumps(result, indent=2) + '\n')
+         return result
+     finally:
++        services.close()
+         for process in reversed(processes):
+             if process.poll() is None:
+                 os.killpg(process.pid, signal.SIGTERM)
+diff --git a/tools/regression/regression_plugins.py b/tools/regression/regression_plugins.py
+index 327cfd6..a6ac1a1 100644
+--- a/tools/regression/regression_plugins.py
++++ b/tools/regression/regression_plugins.py
+@@ -1,6 +1,8 @@
+ """Prepare source or published regression plugins and verify installed artifacts."""
+ 
+ from datetime import datetime, timezone
++from contextlib import contextmanager
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+ import hashlib
+ import io
+ import json
+@@ -10,6 +12,7 @@ import shutil
+ import subprocess
+ import sys
+ import tempfile
++import threading
+ import urllib.error
+ import urllib.request
+ import zipfile
+@@ -199,7 +202,41 @@ def prepare_source_plugins(directory, source, extra_plugins=()):
+     return manifest
+ 
+ 
+-def install_plugins(call, directory, manifest):
++@contextmanager
++def package_marketplace(directory, manifest):
++    packages = {
++        f'/api/v1/marketplace/plugins/download/{entry["id"]}/{entry["version"]}': Path(directory) / entry['archive']
++        for entry in manifest['plugins']
++    }
++
++    class Handler(BaseHTTPRequestHandler):
++        def do_GET(self):
++            package = packages.get(self.path)
++            if package is None:
++                self.send_error(404)
++                return
++            content = package.read_bytes()
++            self.send_response(200)
++            self.send_header('Content-Type', 'application/octet-stream')
++            self.send_header('Content-Length', str(len(content)))
++            self.end_headers()
++            self.wfile.write(content)
++
++        def log_message(self, format, *args):
++            pass
++
++    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
++    thread = threading.Thread(target=server.serve_forever)
++    thread.start()
++    try:
++        yield f'http://127.0.0.1:{server.server_port}'
++    finally:
++        server.shutdown()
++        server.server_close()
++        thread.join()
++
++
++def install_plugins(call, directory, manifest, *, install=None):
+     """Install recorded packages and require exact, initialized CLI readback."""
+     directory = Path(directory)
+     for entry in manifest['plugins']:
+@@ -207,7 +244,10 @@ def install_plugins(call, directory, manifest):
+         if hashlib.sha256(archive.read_bytes()).hexdigest() != entry['sha256']:
+             raise ValueError(f'Plugin archive changed before installation: {entry["id"]}')
+         try:
+-            call(['plugin', 'install', 'local', '--file', str(archive), '--wait'])
++            if install is None:
++                call(['plugin', 'install', 'local', '--file', str(archive), '--wait'])
++            else:
++                install(entry)
+         except RuntimeError as exc:
+             raise RuntimeError(f'Plugin install failed: {entry["id"]}@{entry["version"]}: {exc}') from exc
+         response = call(['plugin', 'list'])
+diff --git a/tools/tests/test_regression_plugins.py b/tools/tests/test_regression_plugins.py
+index 5be9ef1..55ff8d2 100644
+--- a/tools/tests/test_regression_plugins.py
++++ b/tools/tests/test_regression_plugins.py
+@@ -30,6 +30,22 @@ def archive(plugin_id, version='1.2.3'):
+ 
+ 
+ class SourcePluginsTests(unittest.TestCase):
++    def test_package_marketplace_serves_only_selected_archives(self):
++        import urllib.error
++        import urllib.request
++
++        with tempfile.TemporaryDirectory() as temporary:
++            root = Path(temporary)
++            content = archive('test/Runner')
++            (root / 'runner.lbpkg').write_bytes(content)
++            manifest = {'plugins': [{'id': 'test/Runner', 'version': '1.2.3', 'archive': 'runner.lbpkg'}]}
++            with plugins.package_marketplace(root, manifest) as url:
++                with urllib.request.urlopen(url + '/api/v1/marketplace/plugins/download/test/Runner/1.2.3') as response:
++                    self.assertEqual(response.read(), content)
++                with self.assertRaises(urllib.error.HTTPError) as error:
++                    urllib.request.urlopen(url + '/runner.lbpkg')
++                self.assertEqual(error.exception.code, 404)
++
+     def test_selected_sources_build_in_isolation_and_record_actual_artifacts(self):
+         with tempfile.TemporaryDirectory() as temporary:
+             root = Path(temporary)
+diff --git a/web/src/app/home/agents/runner-marketplace.ts b/web/src/app/home/agents/runner-marketplace.ts
+index ebec6c3..748b545 100644
+--- a/web/src/app/home/agents/runner-marketplace.ts
++++ b/web/src/app/home/agents/runner-marketplace.ts
+@@ -48,10 +48,12 @@ export interface PendingRunnerInstall {
+   pluginLabel: string;
+   scope: string;
+   startedAt: number;
++  autoConfirmPermissions?: boolean;
+ }
+ 
+ interface InstallRunnerOptions {
+   scope: string;
++  autoConfirmPermissions?: boolean;
+   onTaskCreated?: (taskId: number) => void;
+   onProgress?: (task: AsyncTask) => void;
+ }
+@@ -246,6 +248,7 @@ async function startRunnerInstall(
+     plugin.author,
+     plugin.name,
+     plugin.latest_version,
++    options.autoConfirmPermissions,
+   );
+   const pending: PendingRunnerInstall = {
+     taskId,
+@@ -255,6 +258,7 @@ async function startRunnerInstall(
+     pluginLabel: extractPluginLabel(plugin),
+     scope: options.scope,
+     startedAt: Date.now(),
++    autoConfirmPermissions: options.autoConfirmPermissions,
+   };
+   writePendingRunnerInstall(pending);
+   options.onTaskCreated?.(taskId);
+diff --git a/web/src/app/home/pipelines/PipelineMigration.tsx b/web/src/app/home/pipelines/PipelineMigration.tsx
+index a578ff9..07854a5 100644
+--- a/web/src/app/home/pipelines/PipelineMigration.tsx
++++ b/web/src/app/home/pipelines/PipelineMigration.tsx
+@@ -169,6 +169,7 @@ export default function PipelineMigration({
+         'plugin_download_failed',
+         'dependency_prepare_failed',
+         'plugin_launch_failed',
++        'plugin_permission_confirmation_required',
+       ].includes(issue.code)
+     )
+       return <span>{t(`pipelineMigration.installErrors.${issue.code}`)}</span>;
+diff --git a/web/src/app/infra/http/BackendClient.ts b/web/src/app/infra/http/BackendClient.ts
+index 39bb1b2..7f8d7f8 100644
+--- a/web/src/app/infra/http/BackendClient.ts
++++ b/web/src/app/infra/http/BackendClient.ts
+@@ -1400,11 +1400,13 @@ export class BackendClient extends BaseHttpClient {
+     author: string,
+     name: string,
+     version: string,
++    autoConfirmPermissions = false,
+   ): Promise<AsyncTaskCreatedResp> {
+     return this.post('/api/v1/plugins/install/marketplace', {
+       plugin_author: author,
+       plugin_name: name,
+       plugin_version: version,
++      ...(autoConfirmPermissions ? { auto_confirm_permissions: true } : {}),
+     });
+   }
+ 
+diff --git a/web/src/app/wizard/page.tsx b/web/src/app/wizard/page.tsx
+index fee5b73..89c0eb1 100644
+--- a/web/src/app/wizard/page.tsx
++++ b/web/src/app/wizard/page.tsx
+@@ -564,6 +564,7 @@ export default function WizardPage() {
+       try {
+         const installed = await installMarketplaceRunner(plugin, {
+           scope: WIZARD_RUNNER_INSTALL_SCOPE,
++          autoConfirmPermissions: true,
+           onProgress: (task) => updateRunnerInstallProgress(pluginId, task),
+         });
+         finishRunnerProgress(pluginId);
+@@ -844,7 +845,11 @@ export default function WizardPage() {
+                   await getCloudServiceClient()
+                 ).getPluginDetail('langbot-team', 'LocalAgent')
+               ).plugin,
+-              { scope, onProgress: onDefaultInstallProgress },
++              {
++                scope,
++                autoConfirmPermissions: true,
++                onProgress: onDefaultInstallProgress,
++              },
+             );
+         configTab = installed?.configTab;
+       }
+@@ -1803,6 +1808,9 @@ function StepBotConfig({
+                     ) : null;
+                   })()}
+               </div>
++              <p className="text-xs text-muted-foreground">
++                {t('wizard.aiEngine.autoConfirmPermissions')}
++              </p>
+               <Button
+                 size="sm"
+                 onClick={onSaveBot}
+@@ -2197,6 +2205,9 @@ function StepAIEngine({
+         </div>
+       )}
+ 
++      <p className="text-sm text-muted-foreground">
++        {t('wizard.aiEngine.autoConfirmPermissions')}
++      </p>
+       <div
+         className={cn(
+           'grid grid-cols-1 gap-4',
+diff --git a/web/src/i18n/locales/en-US.ts b/web/src/i18n/locales/en-US.ts
+index a81e8f9..8b7081b 100644
+--- a/web/src/i18n/locales/en-US.ts
++++ b/web/src/i18n/locales/en-US.ts
+@@ -3851,6 +3851,8 @@ const enUS = {
+         'Use an installed Runner or try again later.',
+       browseRunners: 'Browse Runner Extensions',
+       installAndContinue: 'Install & Continue',
++      autoConfirmPermissions:
++        'Declared plugin permissions will be granted automatically. You can adjust them in plugin settings.',
+       installing: 'Installing...',
+       useInstalled: 'Use This Runner',
+       installedUnavailable: 'Installed, Runner Unavailable',
+diff --git a/web/src/i18n/locales/es-ES.ts b/web/src/i18n/locales/es-ES.ts
+index 4a6ae74..b46a681 100644
+--- a/web/src/i18n/locales/es-ES.ts
++++ b/web/src/i18n/locales/es-ES.ts
+@@ -3914,6 +3914,8 @@ const esES = {
+         'Usa un ejecutor instalado o inténtalo más tarde.',
+       browseRunners: 'Explorar extensiones de ejecutores',
+       installAndContinue: 'Instalar y continuar',
++      autoConfirmPermissions:
++        'Los permisos declarados se concederán automáticamente. Puedes ajustarlos en la configuración del plugin.',
+       installing: 'Instalando...',
+       useInstalled: 'Usar este ejecutor',
+       installedUnavailable: 'Instalado, ejecutor no disponible',
+diff --git a/web/src/i18n/locales/ja-JP.ts b/web/src/i18n/locales/ja-JP.ts
+index 698b2a0..4c542b2 100644
+--- a/web/src/i18n/locales/ja-JP.ts
++++ b/web/src/i18n/locales/ja-JP.ts
+@@ -3860,6 +3860,8 @@ const jaJP = {
+         'インストール済みのランナーを使うか、後でもう一度お試しください。',
+       browseRunners: 'Runner 拡張機能を見る',
+       installAndContinue: 'インストールして続行',
++      autoConfirmPermissions:
++        'プラグインが宣言した権限を自動的に付与します。プラグイン設定で変更できます。',
+       installing: 'インストール中...',
+       useInstalled: 'この Runner を使用',
+       installedUnavailable: 'インストール済み、Runner は利用不可',
+diff --git a/web/src/i18n/locales/pipeline-migration/en-US.ts b/web/src/i18n/locales/pipeline-migration/en-US.ts
+index a91be41..c76f688 100644
+--- a/web/src/i18n/locales/pipeline-migration/en-US.ts
++++ b/web/src/i18n/locales/pipeline-migration/en-US.ts
+@@ -16,6 +16,8 @@ export default {
+   downloaded: 'Downloaded {{size}}',
+   processed: 'Processed {{completed}} / {{total}} pipelines',
+   installErrors: {
++    plugin_permission_confirmation_required:
++      'Plugin permissions could not be confirmed. Ask a member with the required permissions to review the plugin and retry.',
+     plugin_version_unavailable:
+       'The required plugin version is not available in the marketplace. Retry after it is published, or migrate data only.',
+     plugin_download_timeout:
+diff --git a/web/src/i18n/locales/pipeline-migration/es-ES.ts b/web/src/i18n/locales/pipeline-migration/es-ES.ts
+index 8d3e618..a40a087 100644
+--- a/web/src/i18n/locales/pipeline-migration/es-ES.ts
++++ b/web/src/i18n/locales/pipeline-migration/es-ES.ts
+@@ -16,6 +16,8 @@ export default {
+   downloaded: 'Descargado {{size}}',
+   processed: 'Procesados {{completed}} / {{total}} pipelines',
+   installErrors: {
++    plugin_permission_confirmation_required:
++      'No se pudieron confirmar los permisos del plugin. Pide a un miembro con los permisos necesarios que los revise y vuelve a intentarlo.',
+     plugin_version_unavailable:
+       'La versión requerida aún no está disponible en el mercado. Reintenta tras su publicación o migra solo los datos.',
+     plugin_download_timeout:
+diff --git a/web/src/i18n/locales/pipeline-migration/ja-JP.ts b/web/src/i18n/locales/pipeline-migration/ja-JP.ts
+index 879be94..4f376ba 100644
+--- a/web/src/i18n/locales/pipeline-migration/ja-JP.ts
++++ b/web/src/i18n/locales/pipeline-migration/ja-JP.ts
+@@ -17,6 +17,8 @@ export default {
+   downloaded: 'ダウンロード済み {{size}}',
+   processed: '{{completed}} / {{total}} 件のパイプラインを処理済み',
+   installErrors: {
++    plugin_permission_confirmation_required:
++      'プラグイン権限を確認できませんでした。必要な権限を持つメンバーが確認してから再試行してください。',
+     plugin_version_unavailable:
+       '必要なバージョンはまだマーケットにありません。公開後に再試行するかデータのみ移行してください。',
+     plugin_download_timeout:
+diff --git a/web/src/i18n/locales/pipeline-migration/ru-RU.ts b/web/src/i18n/locales/pipeline-migration/ru-RU.ts
+index 8a2fefc..58a0291 100644
+--- a/web/src/i18n/locales/pipeline-migration/ru-RU.ts
++++ b/web/src/i18n/locales/pipeline-migration/ru-RU.ts
+@@ -17,6 +17,8 @@ export default {
+   downloaded: 'Загружено {{size}}',
+   processed: 'Обработано {{completed}} / {{total}} конвейеров',
+   installErrors: {
++    plugin_permission_confirmation_required:
++      'Не удалось подтвердить разрешения плагина. Попросите участника с нужными правами проверить их и повторите попытку.',
+     plugin_version_unavailable:
+       'Нужная версия ещё не опубликована в магазине. Повторите после публикации либо перенесите только данные.',
+     plugin_download_timeout:
+diff --git a/web/src/i18n/locales/pipeline-migration/th-TH.ts b/web/src/i18n/locales/pipeline-migration/th-TH.ts
+index 5bfec65..0bacb98 100644
+--- a/web/src/i18n/locales/pipeline-migration/th-TH.ts
++++ b/web/src/i18n/locales/pipeline-migration/th-TH.ts
+@@ -15,6 +15,8 @@ export default {
+   downloaded: 'ดาวน์โหลดแล้ว {{size}}',
+   processed: 'ดำเนินการแล้ว {{completed}} / {{total}} ไปป์ไลน์',
+   installErrors: {
++    plugin_permission_confirmation_required:
++      'ยืนยันสิทธิ์ปลั๊กอินไม่สำเร็จ โปรดให้สมาชิกที่มีสิทธิ์ที่จำเป็นตรวจสอบแล้วลองใหม่',
+     plugin_version_unavailable:
+       'เวอร์ชันที่ต้องการยังไม่มีในตลาด กรุณาลองใหม่หลังเผยแพร่หรือย้ายเฉพาะข้อมูล',
+     plugin_download_timeout:
+diff --git a/web/src/i18n/locales/pipeline-migration/vi-VN.ts b/web/src/i18n/locales/pipeline-migration/vi-VN.ts
+index 905aa49..3208c2e 100644
+--- a/web/src/i18n/locales/pipeline-migration/vi-VN.ts
++++ b/web/src/i18n/locales/pipeline-migration/vi-VN.ts
+@@ -15,6 +15,8 @@ export default {
+   downloaded: 'Đã tải {{size}}',
+   processed: 'Đã xử lý {{completed}} / {{total}} pipeline',
+   installErrors: {
++    plugin_permission_confirmation_required:
++      'Không thể xác nhận quyền plugin. Hãy nhờ thành viên có quyền cần thiết kiểm tra rồi thử lại.',
+     plugin_version_unavailable:
+       'Phiên bản cần thiết chưa có trên chợ. Thử lại sau khi phát hành hoặc chỉ chuyển dữ liệu.',
+     plugin_download_timeout:
+diff --git a/web/src/i18n/locales/pipeline-migration/zh-Hans.ts b/web/src/i18n/locales/pipeline-migration/zh-Hans.ts
+index 58e66d2..4685090 100644
+--- a/web/src/i18n/locales/pipeline-migration/zh-Hans.ts
++++ b/web/src/i18n/locales/pipeline-migration/zh-Hans.ts
+@@ -14,6 +14,8 @@ export default {
+   downloaded: '已下载 {{size}}',
+   processed: '已处理 {{completed}} / {{total}} 条流水线',
+   installErrors: {
++    plugin_permission_confirmation_required:
++      '无法确认插件权限。请有相应权限的成员在插件设置中确认后重试。',
+     plugin_version_unavailable:
+       '扩展市场尚未提供所需插件版本，请等待上架后重试，或选择仅迁移数据。',
+     plugin_download_timeout: '下载插件超时，请检查网络后重试。',
+diff --git a/web/src/i18n/locales/pipeline-migration/zh-Hant.ts b/web/src/i18n/locales/pipeline-migration/zh-Hant.ts
+index b91772a..bd1d100 100644
+--- a/web/src/i18n/locales/pipeline-migration/zh-Hant.ts
++++ b/web/src/i18n/locales/pipeline-migration/zh-Hant.ts
+@@ -14,6 +14,8 @@ export default {
+   downloaded: '已下載 {{size}}',
+   processed: '已處理 {{completed}} / {{total}} 條流水線',
+   installErrors: {
++    plugin_permission_confirmation_required:
++      '無法確認外掛權限。請有相應權限的成員在外掛設定中確認後重試。',
+     plugin_version_unavailable:
+       '擴充市集尚未提供所需外掛版本，請等待上架後重試，或選擇僅遷移資料。',
+     plugin_download_timeout: '下載外掛逾時，請檢查網路後重試。',
+diff --git a/web/src/i18n/locales/ru-RU.ts b/web/src/i18n/locales/ru-RU.ts
+index 705ff6f..aa3ccae 100644
+--- a/web/src/i18n/locales/ru-RU.ts
++++ b/web/src/i18n/locales/ru-RU.ts
+@@ -3868,6 +3868,8 @@ const ruRU = {
+         'Используйте установленный исполнитель или повторите позже.',
+       browseRunners: 'Открыть расширения исполнителей',
+       installAndContinue: 'Установить и продолжить',
++      autoConfirmPermissions:
++        'Заявленные разрешения плагина будут выданы автоматически. Их можно изменить в настройках плагина.',
+       installing: 'Установка...',
+       useInstalled: 'Использовать этот исполнитель',
+       installedUnavailable: 'Установлено, исполнитель недоступен',
+diff --git a/web/src/i18n/locales/th-TH.ts b/web/src/i18n/locales/th-TH.ts
+index 4650508..237b8a4 100644
+--- a/web/src/i18n/locales/th-TH.ts
++++ b/web/src/i18n/locales/th-TH.ts
+@@ -3775,6 +3775,8 @@ const thTH = {
+         'ใช้รันเนอร์ที่ติดตั้งแล้วหรือลองภายหลัง',
+       browseRunners: 'เรียกดูส่วนขยายรันเนอร์',
+       installAndContinue: 'ติดตั้งและดำเนินการต่อ',
++      autoConfirmPermissions:
++        'ระบบจะให้สิทธิ์ที่ปลั๊กอินประกาศโดยอัตโนมัติ คุณปรับได้ในการตั้งค่าปลั๊กอิน',
+       installing: 'กำลังติดตั้ง...',
+       useInstalled: 'ใช้รันเนอร์นี้',
+       installedUnavailable: 'ติดตั้งแล้ว แต่รันเนอร์ไม่พร้อมใช้',
+diff --git a/web/src/i18n/locales/vi-VN.ts b/web/src/i18n/locales/vi-VN.ts
+index 6ad4976..4d7dab6 100644
+--- a/web/src/i18n/locales/vi-VN.ts
++++ b/web/src/i18n/locales/vi-VN.ts
+@@ -3826,6 +3826,8 @@ const viVN = {
+         'Dùng trình chạy đã cài hoặc thử lại sau.',
+       browseRunners: 'Duyệt tiện ích trình chạy',
+       installAndContinue: 'Cài đặt và tiếp tục',
++      autoConfirmPermissions:
++        'Các quyền plugin khai báo sẽ được cấp tự động. Bạn có thể điều chỉnh trong cài đặt plugin.',
+       installing: 'Đang cài đặt...',
+       useInstalled: 'Dùng trình chạy này',
+       installedUnavailable: 'Đã cài, trình chạy không khả dụng',
+diff --git a/web/src/i18n/locales/zh-Hans.ts b/web/src/i18n/locales/zh-Hans.ts
+index e578792..ca9d438 100644
+--- a/web/src/i18n/locales/zh-Hans.ts
++++ b/web/src/i18n/locales/zh-Hans.ts
+@@ -3634,6 +3634,8 @@ const zhHans = {
+       noMarketplaceRunnersDescription: '可以使用已安装的运行器，或稍后重试。',
+       browseRunners: '浏览运行器扩展',
+       installAndContinue: '安装并继续',
++      autoConfirmPermissions:
++        '将自动授予该插件声明的权限，可在插件设置中调整。',
+       installing: '正在安装...',
+       useInstalled: '使用此运行器',
+       installedUnavailable: '已安装，运行器不可用',
+diff --git a/web/src/i18n/locales/zh-Hant.ts b/web/src/i18n/locales/zh-Hant.ts
+index a09ab3a..a034e2b 100644
+--- a/web/src/i18n/locales/zh-Hant.ts
++++ b/web/src/i18n/locales/zh-Hant.ts
+@@ -3627,6 +3627,8 @@ const zhHant = {
+       noMarketplaceRunnersDescription: '可以使用已安裝的運行器，或稍後重試。',
+       browseRunners: '瀏覽運行器擴展',
+       installAndContinue: '安裝並繼續',
++      autoConfirmPermissions:
++        '將自動授予該外掛宣告的權限，可在外掛設定中調整。',
+       installing: '正在安裝...',
+       useInstalled: '使用此運行器',
+       installedUnavailable: '已安裝，運行器不可用',
+diff --git a/web/tests/unit/wizard-page-bot.test.mjs b/web/tests/unit/wizard-page-bot.test.mjs
+index 08ac81a..3e59beb 100644
+--- a/web/tests/unit/wizard-page-bot.test.mjs
++++ b/web/tests/unit/wizard-page-bot.test.mjs
+@@ -36,6 +36,7 @@ test('wizard Runner recovery waits for the matching plugin registration without
+     pluginName: 'runner',
+     pluginLabel: 'QA Runner',
+     startedAt: -1000000,
++    autoConfirmPermissions: true,
+   };
+   const storage = new Map([
+     [`langbot-runner-install:alpha:${scope}`, JSON.stringify(pending)],
+@@ -118,3 +119,53 @@ test('wizard Runner recovery waits for the matching plugin registration without
+   ]);
+   assert.equal(storage.size, 0);
+ });
++
++test('wizard installation opts into backend confirmation while ordinary installation does not', async () => {
++  for (const autoConfirmPermissions of [undefined, true]) {
++    const requests = [];
++    const intents = [];
++    const runner = { name: 'plugin:qa/runner/default' };
++    const configTab = {
++      name: 'ai',
++      stages: [{ name: 'runner', config: [{ name: 'id', options: [runner] }] }],
++    };
++    const api = load(
++      'app/home/agents/runner-marketplace.ts',
++      {
++        '@/app/infra/http/HttpClient': {
++          httpClient: {
++            installPluginFromMarketplace: async (...args) => {
++              requests.push(args);
++              return { task_id: 12 };
++            },
++            getAsyncTask: async () => ({ runtime: { done: true } }),
++            getGeneralPipelineMetadata: async () => ({ configs: [configTab] }),
++          },
++        },
++        '@/app/infra/http': {},
++        '@/app/infra/http/workspaceContext': {
++          getActiveWorkspaceUuid: () => 'workspace',
++        },
++        '@/app/infra/entities/plugin': {},
++      },
++      {
++        window: new EventTarget(),
++        CustomEvent,
++        sessionStorage: {
++          setItem: (_key, value) => intents.push(JSON.parse(value)),
++          getItem: () => JSON.stringify(intents.at(-1)),
++          removeItem: () => {},
++        },
++      },
++    );
++    const installed = await api.installMarketplaceRunner(
++      { author: 'qa', name: 'runner', latest_version: '1.0' },
++      { scope: 'wizard', autoConfirmPermissions },
++    );
++    assert.equal(installed.runner, runner);
++    assert.deepEqual(requests, [
++      ['qa', 'runner', '1.0', autoConfirmPermissions],
++    ]);
++    assert.equal(intents[0].autoConfirmPermissions, autoConfirmPermissions);
++  }
++});
