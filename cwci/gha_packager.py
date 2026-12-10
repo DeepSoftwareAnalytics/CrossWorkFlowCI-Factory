@@ -529,8 +529,8 @@ def detect_repo_ecosystems(
         apt_pkgs.add("shellcheck")
     if "/usr/bin/time" in wf_blob or re.search(r"\bcommand\s+time\b|\bgnu\s+time\b", wf_blob, re.I):
         apt_pkgs.add("time")
-    if re.search(r"\b(?:setup[-_]?protoc|protoc|protobuf)\b", wf_blob, re.I):
-        apt_pkgs.add("protobuf-compiler")
+    if re.search(r"\b(?:setup[-_]?protoc|protoc|protobuf)\b", wf_blob, re.I) or any(f.endswith(".proto") for f in fset):
+        apt_pkgs.update(("protobuf-compiler", "libprotobuf-dev"))
     if re.search(r"\b(?:get[-_]?z3|z3)\b", wf_blob, re.I):
         apt_pkgs.add("z3")
     if re.search(r"\b(?:libwebkit2gtk|webkit2gtk-4)\b", wf_blob, re.I):
