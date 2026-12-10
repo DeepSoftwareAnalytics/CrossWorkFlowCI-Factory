@@ -3130,6 +3130,23 @@ if ! command -v sccache >/dev/null 2>&1; then
   chmod +x /usr/local/bin/sccache
 fi
 git config --system --add safe.directory '*' || true
+if [ -x /usr/bin/git ] && [ ! -e /usr/local/bin/git ]; then
+  cat > /usr/local/bin/git <<'CWCI_GIT_TARBALL_SHIM'
+#!/bin/sh
+if [ "${{1:-}}" = "config" ]; then
+  case " $* " in
+    *" --global "*|*" --system "*|*" --file "*|*" -f "*|*" --get"*|*" --list"*|*" -l "*) ;;
+    *)
+      if ! /usr/bin/git rev-parse --git-dir >/dev/null 2>&1; then
+        exit 0
+      fi
+      ;;
+  esac
+fi
+exec /usr/bin/git "$@"
+CWCI_GIT_TARBALL_SHIM
+  chmod 755 /usr/local/bin/git 2>/dev/null || true
+fi
 tar -xf /_cwci_stage/repair.tar -C /_rec/repo
 if [ -f /_rec/repo/.gitmodules ] && command -v python3 >/dev/null 2>&1; then
   python3 - <<'PY_INIT_SUBMODS' 2>/dev/null || true
@@ -3740,6 +3757,23 @@ if [ -e /_rec ] || [ -e /_work ] || [ -e /github ]; then
 fi
 rm -rf /tmp/* /var/tmp/* /var/cache/apt/archives/*.deb /root/.cache/pip/http* /opt/pip-cache/http* 2>/dev/null || true
 git config --system --add safe.directory '*' || true
+if [ -x /usr/bin/git ] && [ ! -e /usr/local/bin/git ]; then
+  cat > /usr/local/bin/git <<'CWCI_GIT_TARBALL_SHIM'
+#!/bin/sh
+if [ "${{1:-}}" = "config" ]; then
+  case " $* " in
+    *" --global "*|*" --system "*|*" --file "*|*" -f "*|*" --get"*|*" --list"*|*" -l "*) ;;
+    *)
+      if ! /usr/bin/git rev-parse --git-dir >/dev/null 2>&1; then
+        exit 0
+      fi
+      ;;
+  esac
+fi
+exec /usr/bin/git "$@"
+CWCI_GIT_TARBALL_SHIM
+  chmod 755 /usr/local/bin/git 2>/dev/null || true
+fi
 cat > /opt/harbor-cgroup-cpus.cjs <<'CWCI_NODE_CPUS_CJS'
 const fs = require('node:fs'), os = require('node:os');
 try {{
@@ -3863,6 +3897,8 @@ echo "[cwci-record-once] Zero-leak assertions PASSED (orphan baseline commit=1, 
             "--change", "ENV CWCI_MAX_NODE_CPUS=8",
             "--change", "ENV NODE_OPTIONS=--require=/opt/harbor-cgroup-cpus.cjs",
             "--change", "ENV RUST_TEST_THREADS=8",
+            "--change", "ENV HUSKY=0",
+            "--change", "ENV LEFTHOOK=0",
             "--change", "ENV COREPACK_ENABLE_STRICT=0",
             "--change", "ENV PIP_FIND_LINKS=/opt/wheels",
             "--change", "ENV http_proxy=",
@@ -4116,6 +4152,23 @@ def build_gha_incremental_overlay(
 cd /
 rm -rf /app /_rec /_work /github /tmp/* /tmp/.[!.]* /var/tmp/* /root/.bash_history /root/.gitconfig /var/cache/apt/archives/* 2>/dev/null || true
 git config --system --add safe.directory '*' || true
+if [ -x /usr/bin/git ] && [ ! -e /usr/local/bin/git ]; then
+  cat > /usr/local/bin/git <<'CWCI_GIT_TARBALL_SHIM'
+#!/bin/sh
+if [ "${{1:-}}" = "config" ]; then
+  case " $* " in
+    *" --global "*|*" --system "*|*" --file "*|*" -f "*|*" --get"*|*" --list"*|*" -l "*) ;;
+    *)
+      if ! /usr/bin/git rev-parse --git-dir >/dev/null 2>&1; then
+        exit 0
+      fi
+      ;;
+  esac
+fi
+exec /usr/bin/git "$@"
+CWCI_GIT_TARBALL_SHIM
+  chmod 755 /usr/local/bin/git 2>/dev/null || true
+fi
 cat > /opt/harbor-cgroup-cpus.cjs <<'CWCI_NODE_CPUS_CJS'
 const fs = require('node:fs'), os = require('node:os');
 try {{
