@@ -1,0 +1,606 @@
+diff --git a/src/client/ClientGameRunner.ts b/src/client/ClientGameRunner.ts
+index ca1e9a0..9ee87c7 100644
+--- a/src/client/ClientGameRunner.ts
++++ b/src/client/ClientGameRunner.ts
+@@ -1210,18 +1210,23 @@ export class ClientGameRunner {
+       if (myPlayer === null) return;
+       this.myPlayer = myPlayer;
+     }
+-    this.myPlayer.actions(tile, [UnitType.TransportShip]).then((actions) => {
+-      if (actions.canAttack) {
+-        this.eventBus.emit(
+-          new SendAttackIntentEvent(
+-            this.gameView.owner(tile).id(),
+-            this.myPlayer!.troops() * this.renderer.uiState.attackRatio,
+-          ),
+-        );
+-      } else if (this.canAutoBoat(actions.buildableUnits, tile)) {
+-        this.sendBoatAttackIntent(tile);
+-      }
+-    });
++    this.myPlayer
++      .actions(tile, [UnitType.TransportShip])
++      .then((actions) => {
++        if (actions.canAttack) {
++          this.eventBus.emit(
++            new SendAttackIntentEvent(
++              this.gameView.owner(tile).id(),
++              this.myPlayer!.troops() * this.renderer.uiState.attackRatio,
++            ),
++          );
++        } else if (this.canAutoBoat(actions.buildableUnits, tile)) {
++          this.sendBoatAttackIntent(tile);
++        }
++      })
++      .catch((error) => {
++        console.warn("Failed to check boat attack actions:", error);
++      });
+   }
+ 
+   private autoUpgradeEvent(event: AutoUpgradeEvent) {
+@@ -1254,80 +1259,84 @@ export class ClientGameRunner {
+   }
+ 
+   private findAndUpgradeNearestBuilding(clickedTile: TileRef) {
+-    this.myPlayer!.actions(clickedTile, Structures.types).then((actions) => {
+-      const upgradeUnits: {
+-        unitId: number;
+-        unitType: UnitType;
+-        distance: number;
+-      }[] = [];
+-
+-      for (const bu of actions.buildableUnits) {
+-        if (bu.canUpgrade !== false) {
+-          const existingUnit = this.gameView
+-            .units()
+-            .find((unit) => unit.id() === bu.canUpgrade);
+-          if (existingUnit) {
+-            const distance = this.gameView.manhattanDist(
+-              clickedTile,
+-              existingUnit.tile(),
+-            );
++    this.myPlayer!.actions(clickedTile, Structures.types)
++      .then((actions) => {
++        const upgradeUnits: {
++          unitId: number;
++          unitType: UnitType;
++          distance: number;
++        }[] = [];
++
++        for (const bu of actions.buildableUnits) {
++          if (bu.canUpgrade !== false) {
++            const existingUnit = this.gameView
++              .units()
++              .find((unit) => unit.id() === bu.canUpgrade);
++            if (existingUnit) {
++              const distance = this.gameView.manhattanDist(
++                clickedTile,
++                existingUnit.tile(),
++              );
+ 
+-            upgradeUnits.push({
+-              unitId: bu.canUpgrade,
+-              unitType: bu.type,
+-              distance: distance,
+-            });
++              upgradeUnits.push({
++                unitId: bu.canUpgrade,
++                unitType: bu.type,
++                distance: distance,
++              });
++            }
+           }
+         }
+-      }
+ 
+-      if (upgradeUnits.length === 0) {
+-        return;
+-      }
++        if (upgradeUnits.length === 0) {
++          return;
++        }
+ 
+-      // Upgrade the closest affordable building. But if there's an unaffordable
+-      // building (any type) that's closer to clickedTile than the best candidate,
+-      // do nothing — the player clicked on that unaffordable building intending
+-      // to upgrade it, and we must not spend their gold on a different building.
+-      const bestUpgrade = findClosestBy(upgradeUnits, (u) => u.distance);
+-      if (!bestUpgrade) {
+-        return;
+-      }
++        // Upgrade the closest affordable building. But if there's an unaffordable
++        // building (any type) that's closer to clickedTile than the best candidate,
++        // do nothing — the player clicked on that unaffordable building intending
++        // to upgrade it, and we must not spend their gold on a different building.
++        const bestUpgrade = findClosestBy(upgradeUnits, (u) => u.distance);
++        if (!bestUpgrade) {
++          return;
++        }
+ 
+-      // Check if any unaffordable building is closer than bestUpgrade
+-      for (const bu of actions.buildableUnits) {
+-        if (bu.canUpgrade === false && bu.type !== bestUpgrade.unitType) {
+-          const myPlayerID = this.myPlayer!.id();
+-          const closestOfType = this.gameView
+-            .nearbyUnits(
+-              clickedTile,
+-              this.gameView.config().structureMinDist(),
+-              bu.type,
+-            )
+-            .filter(({ unit }) => unit.owner().id() === myPlayerID)
+-            .sort((a, b) => a.distSquared - b.distSquared)[0];
+-
+-          if (closestOfType) {
+-            const dist = this.gameView.manhattanDist(
+-              clickedTile,
+-              closestOfType.unit.tile(),
+-            );
+-            if (dist <= bestUpgrade.distance) {
+-              // An unaffordable building of type bu.type is at least as close
+-              // as bestUpgrade — player clicked on it, not on bestUpgrade.
+-              return;
++        // Check if any unaffordable building is closer than bestUpgrade
++        for (const bu of actions.buildableUnits) {
++          if (bu.canUpgrade === false && bu.type !== bestUpgrade.unitType) {
++            const myPlayerID = this.myPlayer!.id();
++            const closestOfType = this.gameView
++              .nearbyUnits(
++                clickedTile,
++                this.gameView.config().structureMinDist(),
++                bu.type,
++              )
++              .filter(({ unit }) => unit.owner().id() === myPlayerID)
++              .sort((a, b) => a.distSquared - b.distSquared)[0];
++
++            if (closestOfType) {
++              const dist = this.gameView.manhattanDist(
++                clickedTile,
++                closestOfType.unit.tile(),
++              );
++              if (dist <= bestUpgrade.distance) {
++                // An unaffordable building of type bu.type is at least as close
++                // as bestUpgrade — player clicked on it, not on bestUpgrade.
++                return;
++              }
+             }
+           }
+         }
+-      }
+ 
+-      this.eventBus.emit(
+-        new SendUpgradeStructureIntentEvent(
+-          bestUpgrade.unitId,
+-          bestUpgrade.unitType,
+-        ),
+-      );
+-    });
++        this.eventBus.emit(
++          new SendUpgradeStructureIntentEvent(
++            bestUpgrade.unitId,
++            bestUpgrade.unitType,
++          ),
++        );
++      })
++      .catch((error) => {
++        console.warn("Failed to check structure upgrade actions:", error);
++      });
+   }
+ 
+   private doBoatAttackUnderCursor(): void {
+@@ -1369,16 +1378,21 @@ export class ClientGameRunner {
+       this.myPlayer = myPlayer;
+     }
+ 
+-    this.myPlayer.actions(tile, null).then((actions) => {
+-      if (actions.canAttack) {
+-        this.eventBus.emit(
+-          new SendAttackIntentEvent(
+-            this.gameView.owner(tile).id(),
+-            this.myPlayer!.troops() * this.renderer.uiState.attackRatio,
+-          ),
+-        );
+-      }
+-    });
++    this.myPlayer
++      .actions(tile, null)
++      .then((actions) => {
++        if (actions.canAttack) {
++          this.eventBus.emit(
++            new SendAttackIntentEvent(
++              this.gameView.owner(tile).id(),
++              this.myPlayer!.troops() * this.renderer.uiState.attackRatio,
++            ),
++          );
++        }
++      })
++      .catch((error) => {
++        console.warn("Failed to check ground attack actions:", error);
++      });
+   }
+ 
+   private doRetaliateAttackMostRecent(): void {
+@@ -1433,15 +1447,20 @@ export class ClientGameRunner {
+     if (!tileOwner.isPlayer()) return;
+     const recipient = tileOwner as PlayerView;
+ 
+-    myPlayer.actions(tile).then((actions) => {
+-      if (actions.interaction?.canSendAllianceRequest) {
+-        this.eventBus.emit(
+-          new SendAllianceRequestIntentEvent(myPlayer, recipient),
+-        );
+-      } else if (actions.interaction?.allianceInfo?.canExtend) {
+-        this.eventBus.emit(new SendAllianceExtensionIntentEvent(recipient));
+-      }
+-    });
++    myPlayer
++      .actions(tile)
++      .then((actions) => {
++        if (actions.interaction?.canSendAllianceRequest) {
++          this.eventBus.emit(
++            new SendAllianceRequestIntentEvent(myPlayer, recipient),
++          );
++        } else if (actions.interaction?.allianceInfo?.canExtend) {
++          this.eventBus.emit(new SendAllianceExtensionIntentEvent(recipient));
++        }
++      })
++      .catch((error) => {
++        console.warn("Failed to check alliance actions:", error);
++      });
+   }
+ 
+   private doBreakAllianceUnderCursor(): void {
+@@ -1461,13 +1480,18 @@ export class ClientGameRunner {
+     if (!tileOwner.isPlayer()) return;
+     const recipient = tileOwner as PlayerView;
+ 
+-    myPlayer.actions(tile).then((actions) => {
+-      if (actions.interaction?.canBreakAlliance) {
+-        this.eventBus.emit(
+-          new SendBreakAllianceIntentEvent(myPlayer, recipient),
+-        );
+-      }
+-    });
++    myPlayer
++      .actions(tile)
++      .then((actions) => {
++        if (actions.interaction?.canBreakAlliance) {
++          this.eventBus.emit(
++            new SendBreakAllianceIntentEvent(myPlayer, recipient),
++          );
++        }
++      })
++      .catch((error) => {
++        console.warn("Failed to check alliance actions:", error);
++      });
+   }
+ 
+   private getTileUnderCursor(): TileRef | null {
+diff --git a/src/client/hud/layers/MainRadialMenu.ts b/src/client/hud/layers/MainRadialMenu.ts
+index 2d04f5d..70d44d6 100644
+--- a/src/client/hud/layers/MainRadialMenu.ts
++++ b/src/client/hud/layers/MainRadialMenu.ts
+@@ -104,15 +104,20 @@ export class MainRadialMenu implements Controller {
+ 
+       const myPlayer = this.game.myPlayer();
+       if (myPlayer === null) return;
+-      myPlayer.actions(clickedTile).then((actions) => {
+-        this.updatePlayerActions(
+-          myPlayer,
+-          actions,
+-          clickedTile,
+-          event.x,
+-          event.y,
+-        );
+-      });
++      myPlayer
++        .actions(clickedTile)
++        .then((actions) => {
++          this.updatePlayerActions(
++            myPlayer,
++            actions,
++            clickedTile,
++            event.x,
++            event.y,
++          );
++        })
++        .catch((error) => {
++          console.warn("Failed to load radial menu actions:", error);
++        });
+     });
+   }
+ 
+@@ -174,9 +179,14 @@ export class MainRadialMenu implements Controller {
+     const myPlayer = this.game.myPlayer();
+     if (myPlayer === null) return;
+     const tile = this.clickedTile;
+-    myPlayer.actions(tile).then((actions) => {
+-      this.updatePlayerActions(myPlayer, actions, tile);
+-    });
++    myPlayer
++      .actions(tile)
++      .then((actions) => {
++        this.updatePlayerActions(myPlayer, actions, tile);
++      })
++      .catch((error) => {
++        console.warn("Failed to refresh radial menu actions:", error);
++      });
+   }
+ 
+   closeMenu() {
+diff --git a/src/client/hud/layers/PlayerPanel.ts b/src/client/hud/layers/PlayerPanel.ts
+index ec135f0..9faadf3 100644
+--- a/src/client/hud/layers/PlayerPanel.ts
++++ b/src/client/hud/layers/PlayerPanel.ts
+@@ -156,7 +156,11 @@ export class PlayerPanel extends LitElement implements Controller {
+       // Refresh actions & alliance expiry
+       const myPlayer = this.g.myPlayer();
+       if (myPlayer !== null && myPlayer.isAlive()) {
+-        this.actions = await myPlayer.actions(this.tile, null);
++        try {
++          this.actions = await myPlayer.actions(this.tile, null);
++        } catch (error) {
++          console.warn("Failed to refresh player panel actions:", error);
++        }
+         if (this.actions?.interaction?.allianceInfo?.expiresAt !== undefined) {
+           const expiresAt = this.actions.interaction.allianceInfo.expiresAt;
+           const remainingTicks = expiresAt - this.g.ticks();
+diff --git a/src/core/worker/Worker.worker.ts b/src/core/worker/Worker.worker.ts
+index 35c1576..c993967 100644
+--- a/src/core/worker/Worker.worker.ts
++++ b/src/core/worker/Worker.worker.ts
+@@ -6,6 +6,7 @@ import {
+   AttackClusteredPositionsResultMessage,
+   InitializedMessage,
+   MainThreadMessage,
++  PlayerActionsErrorMessage,
+   PlayerActionsResultMessage,
+   PlayerBorderTilesResultMessage,
+   PlayerBuildablesResultMessage,
+@@ -181,7 +182,12 @@ ctx.addEventListener("message", async (e: MessageEvent<MainThreadMessage>) => {
+ 
+     case "player_actions":
+       if (!gameRunner) {
+-        throw new Error("Game runner not initialized");
++        sendMessage({
++          type: "player_actions_error",
++          id: message.id,
++          error: "Game runner not initialized",
++        } as PlayerActionsErrorMessage);
++        break;
+       }
+ 
+       try {
+@@ -198,7 +204,11 @@ ctx.addEventListener("message", async (e: MessageEvent<MainThreadMessage>) => {
+         } as PlayerActionsResultMessage);
+       } catch (error) {
+         console.error("Failed to get actions:", error);
+-        throw error;
++        sendMessage({
++          type: "player_actions_error",
++          id: message.id,
++          error: error instanceof Error ? error.message : String(error),
++        } as PlayerActionsErrorMessage);
+       }
+       break;
+     case "player_buildables":
+diff --git a/src/core/worker/WorkerClient.ts b/src/core/worker/WorkerClient.ts
+index 452496d..1b17e02 100644
+--- a/src/core/worker/WorkerClient.ts
++++ b/src/core/worker/WorkerClient.ts
+@@ -186,15 +186,24 @@ export class WorkerClient {
+         reject(new Error("Worker not initialized"));
+         return;
+       }
+-
+       const messageId = generateID();
++      const cleanup = (timer: ReturnType<typeof setTimeout>) => {
++        clearTimeout(timer);
++        this.messageHandlers.delete(messageId);
++      };
++      const timeout = setTimeout(() => {
++        cleanup(timeout);
++        console.warn(`player_actions request timed out (request ${messageId})`);
++        reject(new Error("player_actions request timed out"));
++      }, 5000);
+ 
+       this.messageHandlers.set(messageId, (message) => {
+-        if (
+-          message.type === "player_actions_result" &&
+-          message.result !== undefined
+-        ) {
++        if (message.type === "player_actions_result") {
++          cleanup(timeout);
+           resolve(message.result);
++        } else if (message.type === "player_actions_error") {
++          cleanup(timeout);
++          reject(new Error(message.error));
+         }
+       });
+ 
+diff --git a/src/core/worker/WorkerMessages.ts b/src/core/worker/WorkerMessages.ts
+index c3d6629..65486e8 100644
+--- a/src/core/worker/WorkerMessages.ts
++++ b/src/core/worker/WorkerMessages.ts
+@@ -19,6 +19,7 @@ export type WorkerMessageType =
+   | "game_error"
+   | "player_actions"
+   | "player_actions_result"
++  | "player_actions_error"
+   | "player_buildables"
+   | "player_buildables_result"
+   | "player_profile"
+@@ -82,6 +83,11 @@ export interface PlayerActionsResultMessage extends BaseWorkerMessage {
+   result: PlayerActions;
+ }
+ 
++export interface PlayerActionsErrorMessage extends BaseWorkerMessage {
++  type: "player_actions_error";
++  error: string;
++}
++
+ export interface PlayerBuildablesMessage extends BaseWorkerMessage {
+   type: "player_buildables";
+   playerID: PlayerID;
+@@ -155,6 +161,7 @@ export type WorkerMessage =
+   | GameUpdateBatchMessage
+   | GameErrorMessage
+   | PlayerActionsResultMessage
++  | PlayerActionsErrorMessage
+   | PlayerBuildablesResultMessage
+   | PlayerProfileResultMessage
+   | PlayerBorderTilesResultMessage
+diff --git a/tests/client/graphics/GameRendererCreate.test.ts b/tests/client/graphics/GameRendererCreate.test.ts
+index 086926e..c9809d9 100644
+--- a/tests/client/graphics/GameRendererCreate.test.ts
++++ b/tests/client/graphics/GameRendererCreate.test.ts
+@@ -72,7 +72,11 @@ describe("createRenderer", () => {
+       layers: () => [],
+       width: () => 100,
+       height: () => 100,
+-      isValidCoord: () => false,
++      isValidCoord: () => true,
++      ref: () => 1,
++      hasOwner: () => true,
++      owner: () => ({}),
++      myPlayer: () => ({}),
+       config: () => ({
+         gameConfig: () => ({}),
+         isReplay: () => false,
+diff --git a/tests/core/worker/WorkerClient.test.ts b/tests/core/worker/WorkerClient.test.ts
+new file mode 100644
+index 0000000..cc92026
+--- /dev/null
++++ b/tests/core/worker/WorkerClient.test.ts
+@@ -0,0 +1,132 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { WorkerClient } from "../../../src/core/worker/WorkerClient";
++import type {
++  PlayerActionsResultMessage,
++  WorkerMessage,
++} from "../../../src/core/worker/WorkerMessages";
++
++type MockWorker = {
++  postMessage: (message: unknown) => void;
++};
++
++function createClient() {
++  const worker: MockWorker = {
++    postMessage: vi.fn(),
++  };
++  const client = new WorkerClient({} as never, undefined);
++  const internalClient = client as unknown as {
++    worker: MockWorker;
++    isInitialized: boolean;
++    messageHandlers: Map<string, unknown>;
++    handleWorkerMessage: (event: MessageEvent<WorkerMessage>) => void;
++  };
++  internalClient.worker = worker;
++  internalClient.isInitialized = true;
++  return { client, worker, internalClient };
++}
++
++function actionsResult(): PlayerActionsResultMessage {
++  return {
++    type: "player_actions_result",
++    id: "request-id",
++    result: {
++      canAttack: true,
++      buildableUnits: [],
++      canSendEmojiAllPlayers: false,
++    },
++  };
++}
++
++describe("WorkerClient playerInteraction", () => {
++  beforeEach(() => {
++    vi.useFakeTimers();
++  });
++
++  afterEach(() => {
++    vi.useRealTimers();
++  });
++
++  it("resolves and removes the handler when the worker responds", async () => {
++    const { client, worker, internalClient } = createClient();
++    const promise = client.playerInteraction("7");
++    const request = vi.mocked(worker.postMessage).mock.calls[0][0] as {
++      id: string;
++    };
++
++    internalClient.handleWorkerMessage({
++      data: { ...actionsResult(), id: request.id },
++    } as MessageEvent<WorkerMessage>);
++
++    await expect(promise).resolves.toEqual({
++      canAttack: true,
++      buildableUnits: [],
++      canSendEmojiAllPlayers: false,
++    });
++    expect(internalClient.messageHandlers.size).toBe(0);
++  });
++
++  it("rejects and removes the handler when the worker reports an error", async () => {
++    const { client, worker, internalClient } = createClient();
++    const promise = client.playerInteraction("7");
++    const rejection = expect(promise).rejects.toThrow(
++      "player with id 7 not found",
++    );
++    const request = vi.mocked(worker.postMessage).mock.calls[0][0] as {
++      id: string;
++    };
++
++    internalClient.handleWorkerMessage({
++      data: {
++        type: "player_actions_error",
++        id: request.id,
++        error: "player with id 7 not found",
++      },
++    } as MessageEvent<WorkerMessage>);
++
++    await rejection;
++    expect(internalClient.messageHandlers.size).toBe(0);
++  });
++
++  it("rejects and removes the handler when the worker does not respond", async () => {
++    const { client, internalClient } = createClient();
++    const promise = client.playerInteraction("7");
++    const rejection = expect(promise).rejects.toThrow(
++      "player_actions request timed out",
++    );
++
++    await vi.advanceTimersByTimeAsync(5000);
++
++    await rejection;
++    expect(internalClient.messageHandlers.size).toBe(0);
++  });
++
++  it("cleans up only the request that times out when requests run concurrently", async () => {
++    const { client, worker, internalClient } = createClient();
++    const first = client.playerInteraction("7");
++    const second = client.playerInteraction("8");
++    const requests = vi
++      .mocked(worker.postMessage)
++      .mock.calls.map(([message]) => message as { id: string });
++    const secondRejection = expect(second).rejects.toThrow(
++      "player with id 8 not found",
++    );
++
++    internalClient.handleWorkerMessage({
++      data: {
++        type: "player_actions_error",
++        id: requests[1].id,
++        error: "player with id 8 not found",
++      },
++    } as MessageEvent<WorkerMessage>);
++
++    await secondRejection;
++    expect(internalClient.messageHandlers.size).toBe(1);
++
++    const firstRejection = expect(first).rejects.toThrow(
++      "player_actions request timed out",
++    );
++    await vi.advanceTimersByTimeAsync(5000);
++    await firstRejection;
++    expect(internalClient.messageHandlers.size).toBe(0);
++  });
++});
