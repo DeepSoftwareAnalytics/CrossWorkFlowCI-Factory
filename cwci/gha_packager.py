@@ -1499,7 +1499,7 @@ _OFFLINE_HAZARD = re.compile(
     r"|aws-actions/configure-aws-credentials|google-github-actions/auth|azure/login"
     r"|\b(?:sdkmanager|xcodebuild|xcrun\s+simctl|emulator\s+-avd|connectedAndroidTest|adb\s+devices)\b"
     r"|reactivecircus/android-emulator-runner|/cmdline-tools/|dl\.google\.com/android/repository/commandlinetools"
-    r"|\bgit\s+clone\s+(?:--\S+\s+)*https?://", re.I,
+    r"|dominikh/staticcheck-action|\bgit\s+clone\s+(?:--\S+\s+)*https?://", re.I,
 )
 _PRIVATE_IMAGE_SECRET_RE = re.compile(r"\$\{\{\s*secrets\.", re.I)
 _PRIVATE_GITMODULE_URL_RE = re.compile(r"^\s*url\s*=\s*(?:git@|ssh://|https?://[^\s]*\$\{\{)", re.I | re.M)
