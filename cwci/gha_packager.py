@@ -1790,8 +1790,12 @@ def _evaluate_strict_killer_000_gate(
     )
     is_multi_gate_or_artifact = total_jobs >= 3 or has_cross_job_artifact
     is_deep_multi_job = total_jobs >= 2 and c_tot >= 200
+    is_deep_two_file_rewrite = (total_jobs >= 2 or has_svc or num_wfs >= 2) and c_tot >= 180 and c_del >= 25
 
-    min_cf = 3 if (has_svc or num_wfs >= 2 or is_deep_multi_job) else (4 if is_multi_gate_or_artifact else 5)
+    min_cf = (
+        2 if is_deep_two_file_rewrite
+        else (3 if (has_svc or num_wfs >= 2 or is_deep_multi_job) else (4 if is_multi_gate_or_artifact else 5))
+    )
     min_ctot = 80 if (has_svc or num_wfs >= 2) else (95 if is_multi_gate_or_artifact else 150)
     if cf < min_cf or c_tot < min_ctot:
         return f"prebuild_too_easy_for_000_sprint (real code diff {cf}F/{c_tot}L [+{c_add}/-{c_del}] below {min_cf}F/{min_ctot}L)"
@@ -2800,7 +2804,21 @@ def build_auto_test_probe(
                 }
             }
 
-    if primary == "rust":
+    wf_runs_cargo_test = not wf_blob.strip() or bool(
+        re.search(r"\bcargo\s+(?:test|nextest|llvm-cov|tarpaulin)\b", wf_blob, re.I)
+    )
+    wf_runs_py_test = bool(
+        re.search(r"\b(?:pytest|py\.test|unittest|nose2|tox|nox)\b", wf_blob, re.I)
+    )
+    wf_runs_js_test = bool(
+        re.search(
+            r"\b(?:vitest|jest|mocha|ava|tap|uvu)\b|\b(?:npm|pnpm|yarn|bun)\s+(?:--[^\s]+\s+)*(?:run\s+)?test(?::[A-Za-z0-9_:-]+)?\b",
+            wf_blob,
+            re.I,
+        )
+    )
+
+    if primary == "rust" and wf_runs_cargo_test:
         rs_targets = [
             f for f in files
             if (f.endswith("/src/lib.rs") or f == "src/lib.rs" or f.endswith("/src/main.rs") or f == "src/main.rs")
@@ -2832,7 +2850,7 @@ def build_auto_test_probe(
                 }
             }
 
-    if primary == "python":
+    if primary == "python" or wf_runs_py_test:
         py_tests = [
             f for f in files
             if f.endswith(".py") and (Path(f).name.startswith("test_") or Path(f).name.endswith("_test.py"))
@@ -2852,7 +2870,7 @@ def build_auto_test_probe(
                 }
             }
 
-    if primary == "node":
+    if primary == "node" or wf_runs_js_test:
         js_tests = [
             f for f in files
             if re.search(r"\.(?:test|spec)\.(?:ts|tsx|js|jsx|mts|mjs|cjs)$", f)
@@ -7231,7 +7249,7 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
             "protected_test_files": protected_test_files,
             "always_run_test_probe": always_run_probe,
             "test_execution_probe": probe,
-            "parallel": 4,
+            "parallel": int(receipt.get("verifier_parallel") or 4),
             "timeout_sec": int(max(840, MAX_VERIFIER_SEC - 120)),
         }
         if receipt.get("matrix_pin"):
