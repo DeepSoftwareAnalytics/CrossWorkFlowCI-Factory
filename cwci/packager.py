@@ -1777,6 +1777,7 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
     lane_sfx = f"-{lane}" if lane else ""
     status_filename = f"image-build-boost{lane_sfx}-status.json" if boost else f"image-build{lane_sfx}-status.json"
     prev_cpu = _read_proc_stat_cpu()
+    iowait_ema = 0.0
     last_cap = workers
     proxy_guard = _ProxyDispatchGuard()
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -1797,13 +1798,17 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                 time.sleep(3)
                 continue
             curr_cpu = _read_proc_stat_cpu()
-            iowait_pct = _compute_iowait_pct(prev_cpu, curr_cpu)
+            iowait_raw = _compute_iowait_pct(prev_cpu, curr_cpu)
             if curr_cpu is not None:
                 prev_cpu = curr_cpu
+            iowait_ema = round(0.35 * iowait_raw + 0.65 * iowait_ema, 1)
+            iowait_pct = iowait_ema
             lpc = _load_per_cpu()
             throttle = read(STORE / "throttle.json") if (STORE / "throttle.json").is_file() else {}
             manual_cap = max(1, min(workers, int(throttle.get("build_workers", workers))))
-            effective_workers = min(manual_cap, _adaptive_worker_cap(workers, iowait_pct, lpc, min_workers=1 if boost else 4))
+            default_floor = 1 if boost else max(4, (manual_cap * 3) // 5)
+            min_w = max(1, min(manual_cap, int(throttle.get("min_build_workers", default_floor))))
+            effective_workers = min(manual_cap, _adaptive_worker_cap(workers, iowait_pct, lpc, min_workers=min_w))
             if effective_workers != last_cap:
                 print(
                     f"[io-throttle] image-build workers {last_cap} -> {effective_workers} "

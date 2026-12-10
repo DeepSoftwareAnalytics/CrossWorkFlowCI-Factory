@@ -1345,6 +1345,41 @@ jobs:
         self.assertIn("wf_blob_no_ignore", probe_src)
         self.assertIn("(in_wf, in_exact_frag, in_exact_log, in_test_wd, in_patch,", probe_src)
 
+    def test_cmd_image_build_one_reads_policy_via_auditor_and_honors_shard(self):
+        import argparse
+        import io
+        import json
+        from cwci import auditor, cli, packager
+
+        with TemporaryDirectory() as tmp:
+            store = Path(tmp) / "store"
+            store.mkdir(parents=True, exist_ok=True)
+            row = {
+                "repository": "seaql/sea-orm",
+                "wrong": "1" * 40,
+                "right": "2" * 40,
+            }
+            auditor.save(store / "policy.json", {"pair_shard_total": 2, "pair_shard_index": 0})
+            in_s0 = auditor.pair_in_runtime_shard(row, {"pair_shard_total": 2, "pair_shard_index": 0})
+            matching_idx = 0 if in_s0 else 1
+            other_idx = 1 - matching_idx
+
+            built = []
+            with patch.object(auditor, "STORE", store), \
+                 patch.object(auditor, "is_pair_published_in_harbor_tasks", return_value=False), \
+                 patch.object(packager, "build", side_effect=lambda r: built.append(r["repository"])):
+                # Non-matching shard returns cleanly without AttributeError or calling packager.build
+                auditor.save(store / "policy.json", {"pair_shard_total": 2, "pair_shard_index": other_idx})
+                with patch("sys.stdin", io.StringIO(json.dumps(row))):
+                    cli.cmd_image_build_one(argparse.Namespace())
+                self.assertEqual(built, [])
+
+                # Matching shard reads policy.json via auditor.read() and dispatches packager.build(row)
+                auditor.save(store / "policy.json", {"pair_shard_total": 2, "pair_shard_index": matching_idx})
+                with patch("sys.stdin", io.StringIO(json.dumps(row))):
+                    cli.cmd_image_build_one(argparse.Namespace())
+                self.assertEqual(built, ["seaql/sea-orm"])
+
 
 if __name__ == "__main__":
     import unittest

@@ -128,7 +128,7 @@ def cmd_image_build(args: argparse.Namespace) -> None:
 
 
 def cmd_image_build_one(_args: argparse.Namespace) -> None:
-    from cwci import auditor, core, packager
+    from cwci import auditor, packager
 
     row = json.load(sys.stdin)
     if auditor.is_pair_published_in_harbor_tasks(row):
@@ -137,7 +137,7 @@ def cmd_image_build_one(_args: argparse.Namespace) -> None:
     st_file = dest / "workflow-build" / "status.json"
     if not st_file.is_file():
         pol_p = auditor.STORE / "policy.json"
-        pol = core.read(pol_p) if pol_p.is_file() else {}
+        pol = auditor.read(pol_p) if pol_p.is_file() else {}
         if not auditor.pair_in_runtime_shard(row, pol):
             return
     dest.mkdir(parents=True, exist_ok=True)
