@@ -1787,8 +1787,9 @@ def _evaluate_strict_killer_000_gate(
         and re.search(r"actions/download-artifact", wf_blob, re.I)
     )
     is_multi_gate_or_artifact = total_jobs >= 3 or has_cross_job_artifact
+    is_deep_multi_job = total_jobs >= 2 and c_tot >= 200
 
-    min_cf = 3 if (has_svc or num_wfs >= 2) else (4 if is_multi_gate_or_artifact else 5)
+    min_cf = 3 if (has_svc or num_wfs >= 2 or is_deep_multi_job) else (4 if is_multi_gate_or_artifact else 5)
     min_ctot = 80 if (has_svc or num_wfs >= 2) else (95 if is_multi_gate_or_artifact else 150)
     if cf < min_cf or c_tot < min_ctot:
         return f"prebuild_too_easy_for_000_sprint (real code diff {cf}F/{c_tot}L [+{c_add}/-{c_del}] below {min_cf}F/{min_ctot}L)"

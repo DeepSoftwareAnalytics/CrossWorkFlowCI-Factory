@@ -858,6 +858,27 @@ class LinterZeroTestProbeAndServicesTests(unittest.TestCase):
             (right / "packages" / "views" / "workflow-columns.test.ts").write_text(wf_test_ok)
             self.assertIsNone(gha_packager._check_tree_trips_frozen_anticheat(wrong, right))
 
+    def test_deep_two_job_refactor_not_false_killed_by_5f_gate(self):
+        from cwci import gha_packager
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            patch_lines = []
+            for idx in range(4):
+                patch_lines.append(f"diff --git a/src/mod{idx}.go b/src/mod{idx}.go")
+                patch_lines.append(f"--- a/src/mod{idx}.go")
+                patch_lines.append(f"+++ b/src/mod{idx}.go")
+                patch_lines.append("@@ -1,40 +1,140 @@")
+                patch_lines.extend([f"-old_line_{i}" for i in range(40)])
+                patch_lines.extend([f"+new_line_{i}" for i in range(140)])
+            (root / "developer.patch").write_text("\n".join(patch_lines))
+            rej = gha_packager._evaluate_strict_killer_000_gate(
+                root,
+                {"repository": "samchon/typia"},
+                {"test.yml": ["Ubuntu", "TypeScript-7-0"]},
+                {"test.yml": "name: test\njobs:\n  Ubuntu:\n  TypeScript-7-0:\n"},
+            )
+            self.assertIsNone(rej)
+
 
 if __name__ == "__main__":
     unittest.main()
