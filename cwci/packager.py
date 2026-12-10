@@ -1715,6 +1715,7 @@ def _detect_pure_000_signal(dest: Path, row: dict, est_jobs: int) -> tuple[bool,
 
     has_artifact_chain = False
     has_seesaw_gate = False
+    has_non_db_unrunnable = bool(row.get("cross_arch_or_multimod") or row.get("partial_matrix_failure"))
     for w in (row.get("workflows") or ()):
         wf_p = dest / "wrong" / str(w)
         if wf_p.is_file():
@@ -1724,8 +1725,15 @@ def _detect_pure_000_signal(dest: Path, row: dict, est_jobs: int) -> tuple[bool,
                     has_artifact_chain = True
                 if _PURE_000_SEESAW_GATE_RE.search(txt):
                     has_seesaw_gate = True
-                if not has_svc and _CI_ONLY_UNRUNNABLE_TOPOLOGY_RE.search(txt):
-                    has_svc = True
+                if _CI_ONLY_UNRUNNABLE_TOPOLOGY_RE.search(txt):
+                    if not has_svc:
+                        has_svc = True
+                    has_non_db_unrunnable = True
+                if not has_non_db_unrunnable and (
+                    ("matrix:" in txt and ("python-version" in txt or "node-version" in txt or "go-version" in txt))
+                    or any(tok in txt for tok in ("GOOS=", "GOARCH=", "--target ", "wasm32", "x86_64-pc-windows", "openapi", "protoc", "sqlc "))
+                ):
+                    has_non_db_unrunnable = True
             except OSError:
                 pass
 
@@ -1741,6 +1749,10 @@ def _detect_pure_000_signal(dest: Path, row: dict, est_jobs: int) -> tuple[bool,
         bonus += 65.0
     # Archetype 4: 4+ orthogonal CI gates seesaw (graphile/crystal 0/0/0)
     if ((est_jobs >= 4 or len(row.get("workflows") or ()) >= 2) and (has_seesaw_gate or nt_files >= 6) and nt_files >= 4 and nt_lines >= 120):
+        is_pure = True
+        bonus += 65.0
+    # Archetype 5: Non-DB sandbox-unrunnable / hand-edit-only CI contracts (cross-OS/arch, multi-runtime matrix, cluster/VM/ABI codegen)
+    if has_non_db_unrunnable and (multi_jobs or est_jobs >= 2) and nt_files >= 4 and nt_lines >= 95:
         is_pure = True
         bonus += 65.0
     # Archetype 3 Multi-Layer 0/0/0 Upgrade: CI sidecar + multi-layer >=6F/180L (or t_lines==0 / disjoint>=0.5 across >=5F/140L)
@@ -2275,12 +2287,15 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                             else 2
                         )
                     )
-                    # Allow warm-base 0/0/0 & 0/0/1 repos to chain up to 2 sibling builds concurrently
+                    # Allow 5-Archetype Pure `0/0/0` & proven zero-reward repos to fan out up to 4 concurrent sibling builds
                     allow_dual_warm_chain = (
                         has_warm_sib
                         and (is_pure_000 or (not is_heavy and (is_proven_zero or archetype_000_tier <= 1)))
                     )
-                    repo_busy_threshold = 2 if allow_dual_warm_chain else 1
+                    repo_busy_threshold = (
+                        4 if (is_pure_000 or is_proven_zero)
+                        else (3 if allow_dual_warm_chain else 1)
+                    )
                     # Strict Pure `0/0/0` > `0/0/1` > Other priority ladder (`v809`):
                     #   0: Pure `0/0/0` (Archetypes 1/2/4 + Multi-Layer Archetype 3) WITH warm sibling base
                     #   1: Pure `0/0/0` fresh build (heavy slots bounded separately by max_heavy_compile_slots)
