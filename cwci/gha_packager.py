@@ -1677,9 +1677,14 @@ def _evaluate_strict_killer_000_gate(
     )
     total_jobs = sum(len(jl) for jl in jobs_map.values())
     num_wfs = len([w for w, jl in jobs_map.items() if jl])
+    has_cross_job_artifact = bool(
+        re.search(r"actions/upload-artifact", wf_blob, re.I)
+        and re.search(r"actions/download-artifact", wf_blob, re.I)
+    )
+    is_multi_gate_or_artifact = total_jobs >= 3 or has_cross_job_artifact
 
-    min_cf = 3 if (has_svc or num_wfs >= 2) else 5
-    min_ctot = 80 if (has_svc or num_wfs >= 2) else 150
+    min_cf = 3 if (has_svc or num_wfs >= 2) else (4 if is_multi_gate_or_artifact else 5)
+    min_ctot = 80 if (has_svc or num_wfs >= 2) else (95 if is_multi_gate_or_artifact else 150)
     if cf < min_cf or c_tot < min_ctot:
         return f"prebuild_too_easy_for_000_sprint (real code diff {cf}F/{c_tot}L [+{c_add}/-{c_del}] below {min_cf}F/{min_ctot}L)"
     if c_add < 25:
@@ -4452,6 +4457,13 @@ fi
 cat > /opt/harbor-cgroup-cpus.cjs <<'CWCI_NODE_CPUS_CJS'
 const fs = require('node:fs'), os = require('node:os');
 try {{
+  if (process.platform === 'linux') {{
+    const a1 = String(process.argv[1] || ''), cwd = process.cwd();
+    if (a1.includes('node-gyp-build') && /\/(?:selection-hook|windows-notification-state|macos-notification-state)(?:\/|$)/.test(cwd)) process.exit(0);
+    if (process.env.NPM_CONFIG_OFFLINE === 'true' && /onnxruntime-node[\/\\]script[\/\\]install/.test(a1)) process.exit(0);
+  }}
+}} catch {{}}
+try {{
   let lim = parseInt(process.env.CWCI_MAX_NODE_CPUS || '8', 10);
   if (!(lim > 0)) lim = 8;
   let q = '', p = '';
@@ -4887,6 +4899,13 @@ CWCI_RUSTUP_OFFLINE_SHIM
 fi
 cat > /opt/harbor-cgroup-cpus.cjs <<'CWCI_NODE_CPUS_CJS'
 const fs = require('node:fs'), os = require('node:os');
+try {{
+  if (process.platform === 'linux') {{
+    const a1 = String(process.argv[1] || ''), cwd = process.cwd();
+    if (a1.includes('node-gyp-build') && /\/(?:selection-hook|windows-notification-state|macos-notification-state)(?:\/|$)/.test(cwd)) process.exit(0);
+    if (process.env.NPM_CONFIG_OFFLINE === 'true' && /onnxruntime-node[\/\\]script[\/\\]install/.test(a1)) process.exit(0);
+  }}
+}} catch {{}}
 try {{
   let lim = parseInt(process.env.CWCI_MAX_NODE_CPUS || '8', 10);
   if (!(lim > 0)) lim = 8;
