@@ -1616,6 +1616,29 @@ HEAVY_COMPILE_REPOS_RE = re.compile(
     re.I,
 )
 
+DEFAULT_PROVEN_ZERO_REWARD_REPOS = frozenset(
+    r.casefold()
+    for r in (
+        "graphile/crystal",
+        "langbot-app/langbot",
+        "cherryhq/cherry-studio",
+        "verdaccio/verdaccio",
+        "seaql/sea-orm",
+        "uiua-lang/uiua",
+        "kividbio/kividb",
+        "pydantic/monty",
+        "volcengine/openviking",
+        "ethereumjs/ethereumjs-monorepo",
+        "orchestratorinc/agent-orchestrator",
+        "databendlabs/openraft",
+    )
+)
+
+
+def proven_zero_reward_repos(policy: dict | None = None) -> set[str]:
+    custom = (policy or {}).get("proven_zero_reward_repos") or ()
+    return set(DEFAULT_PROVEN_ZERO_REWARD_REPOS) | {str(r).strip().casefold() for r in custom if str(r).strip()}
+
 
 def _is_heavy_compile_repo(repo: str) -> bool:
     return bool(HEAVY_COMPILE_REPOS_RE.search(str(repo or "").strip()))
@@ -2019,6 +2042,7 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                     has_warm_sib = sibling_ready_cache[repo_name]
                     is_heavy = _is_heavy_compile_repo(repo_name)
                     is_hard_priority = repo_name.casefold() in hard_priority_repos(hard_policy)
+                    is_proven_zero = repo_name.casefold() in proven_zero_reward_repos(hard_policy)
                     cats = r.get("hard_categories") or ()
                     min_cat_active = min((active_cats.get(c, 0) for c in cats), default=0) if cats else 0
                     nt_lines = int(r.get("non_test_lines_count") or 0)
@@ -2077,13 +2101,23 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                             else 2
                         )
                     )
+                    # Allow fast (<2 GB) warm-base 0/0/0 & 0/0/1 repos to chain up to 2 sibling builds concurrently (3-5m each)
+                    allow_dual_warm_chain = (
+                        has_warm_sib
+                        and not is_heavy
+                        and (is_proven_zero or archetype_000_tier <= 1)
+                    )
+                    repo_busy_threshold = 2 if allow_dual_warm_chain else 1
                     return (
                         active_repos.get(repo_name, 0) >= repo_cap,
                         bool(item[5]),
-                        archetype_000_tier,
-                        min_cat_active > 0 if cats else True,
+                        is_heavy and has_fast_pending,
+                        0 if (not is_heavy and archetype_000_tier == 0 and has_warm_sib)
+                        else (1 if (not is_heavy and is_proven_zero and has_warm_sib and archetype_000_tier <= 1)
+                              else (2 if (not is_heavy and archetype_000_tier == 0)
+                                    else (3 + archetype_000_tier))),
+                        min_cat_active > 0 if (cats and not allow_dual_warm_chain) else False,
                         not is_hard_priority,
-                        is_heavy and has_fast_pending and active_heavy >= max(1, max_heavy_compile - 1),
                         not is_fast_000_gene if has_fast_pending else False,
                         false_green_trap_priority_rank(r),
                         hard_multi_job_priority_tier(
@@ -2092,13 +2126,13 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                             job_count=item[3],
                             policy=hard_policy,
                         ),
-                        active_repos.get(repo_name, 0) > 0,
+                        active_repos.get(repo_name, 0) >= repo_busy_threshold,
                         r.get("kickoff_priority", 1000),
                         not r.get("golden_domain") if dispatch_count % 5 < 4 else False,
                         item[4],
                         diff_tier,
                         min_cat_active,
-                        -(float(r.get("hard_score", r.get("priority_score", 0.0))) + hard_topology_dispatch_bonus(r) + (15.0 if has_warm_sib else 0.0) + (30.0 if archetype_000_tier == 0 else (15.0 if archetype_000_tier == 1 else 0.0)) + (20.0 if is_fast_000_gene else 0.0)),
+                        -(float(r.get("hard_score", r.get("priority_score", 0.0))) + hard_topology_dispatch_bonus(r) + (25.0 if (has_warm_sib and not is_heavy) else (10.0 if has_warm_sib else 0.0)) + (35.0 if archetype_000_tier == 0 else (18.0 if archetype_000_tier == 1 else 0.0)) + (25.0 if is_proven_zero else 0.0) + (20.0 if is_fast_000_gene else 0.0)),
                         -min(streak, 6),
                         -nt_lines,
                         item[3],

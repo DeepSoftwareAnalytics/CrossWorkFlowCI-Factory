@@ -739,12 +739,15 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
             "for _ulock in $(find . -maxdepth 3 -name uv.lock -not -path '*/.git/*' -not -path '*/node_modules/*' -not -path '*/target/*' 2>/dev/null | sort | head -n 3); do "
             "_udir=$(dirname \"$_ulock\"); "
             "(cd \"$_udir\" && { "
+            "UV_PYTHON_DOWNLOADS=automatic timeout 120 uv sync --python /opt/venv/bin/python --all-packages --all-extras --all-groups --frozen || "
             "UV_PYTHON_DOWNLOADS=automatic timeout 120 uv sync --python /opt/venv/bin/python --all-extras --all-groups --frozen; _urc=$?; "
             "if [ \"$_urc\" -ne 0 ] && [ \"$_urc\" -ne 124 ]; then "
+            "UV_PYTHON_DOWNLOADS=automatic timeout 120 uv sync --python /opt/venv/bin/python --all-packages --all-extras --all-groups --prerelease=allow || "
             "UV_PYTHON_DOWNLOADS=automatic timeout 120 uv sync --python /opt/venv/bin/python --all-extras --all-groups --prerelease=allow || "
             "UV_PYTHON_DOWNLOADS=automatic timeout 120 uv sync --python /opt/venv/bin/python --all-groups --frozen || "
             "UV_PYTHON_DOWNLOADS=automatic timeout 120 uv sync --python /opt/venv/bin/python --frozen || true; fi; }); "
             "(cd \"$_udir\" && { "
+            "UV_PROJECT_ENVIRONMENT=/opt/venv UV_PYTHON_DOWNLOADS=automatic timeout 120 uv sync --python /opt/venv/bin/python --all-packages --all-extras --all-groups --frozen --no-install-project || "
             "UV_PROJECT_ENVIRONMENT=/opt/venv UV_PYTHON_DOWNLOADS=automatic timeout 120 uv sync --python /opt/venv/bin/python --all-extras --all-groups --frozen --no-install-project; _urc2=$?; "
             "if [ \"$_urc2\" -ne 0 ] && [ \"$_urc2\" -ne 124 ]; then "
             "UV_PROJECT_ENVIRONMENT=/opt/venv UV_PYTHON_DOWNLOADS=automatic timeout 120 uv sync --python /opt/venv/bin/python --all-extras --all-groups --prerelease=allow --no-install-project || "
@@ -752,8 +755,11 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
             "if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ]; then "
             "grep -hoE 'uv sync [^\\n;&|]*--(no-extra|extra)[^\\n;&|]*' .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null | sort -u | head -n 2 | while IFS= read -r _ucmd; do "
             "(cd \"$_udir\" && UV_PYTHON_DOWNLOADS=automatic timeout 120 sh -c \"$_ucmd\" || true); done; "
+            "grep -hoE 'uv sync [^\\n;&|]*--(all-packages|only-dev)[^\\n;&|]*' .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null | sort -u | head -n 2 | while IFS= read -r _ucmd2; do "
+            "(cd \"$_udir\" && UV_PYTHON_DOWNLOADS=automatic timeout 120 sh -c \"$_ucmd2\" || true); done; "
             "for _mpv in ${_CWCI_MPVS:-}; do "
-            "(cd \"$_udir\" && UV_PROJECT_ENVIRONMENT=\"/tmp/_cwci_uv_${_mpv}\" UV_PYTHON_DOWNLOADS=automatic timeout 90 uv sync --python \"$_mpv\" --all-groups --frozen --no-install-project || true); "
+            "(cd \"$_udir\" && { UV_PROJECT_ENVIRONMENT=\"/tmp/_cwci_uv_${_mpv}\" UV_PYTHON_DOWNLOADS=automatic timeout 90 uv sync --python \"$_mpv\" --all-packages --all-extras --all-groups --frozen --no-install-project || "
+            "UV_PROJECT_ENVIRONMENT=\"/tmp/_cwci_uv_${_mpv}\" UV_PYTHON_DOWNLOADS=automatic timeout 90 uv sync --python \"$_mpv\" --all-groups --frozen --no-install-project || true; }); "
             "rm -rf \"/tmp/_cwci_uv_${_mpv}\"; done; fi; "
             "done; "
             "if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ]; then "
@@ -2903,13 +2909,24 @@ def _resolve_precompile_deps_flag() -> str:
     return "1"
 
 
+_HEAVY_COMMIT_REPO_RE = re.compile(
+    r"(?:^|/)(?:infinity|polars|monty|edgequake|duckdb|datafusion|wasmtime|rust-analyzer|cargo|surrealdb|meilisearch|zig|ZeldaWWHDRecomp|deno|swc|oxc)$",
+    re.I,
+)
+
+
 def _run_serialized_docker_commit(
     commit_cmd: list[str],
     *,
     timeout: int = 900,
     log=None,
+    is_heavy: bool = False,
 ) -> subprocess.CompletedProcess[str]:
-    """Bound concurrent `docker commit` per host via N-slot flock pool (default 2) to prevent HOL blocking & I/O thrashing."""
+    """Bound concurrent `docker commit` per host via N-slot flock pool with dedicated fast-lane isolation.
+
+    When `slots >= 2`, `is_heavy=True` (large Rust/C++ images) only contends for `slot 0`, leaving
+    `slot 1..N-1` 100% reserved and unblocked for `<2 GB` fast tasks (`is_heavy=False`).
+    """
     if os.environ.get("CWCI_SERIALIZE_DOCKER_COMMIT", "1").strip().lower() in ("0", "false", "no"):
         return subprocess.run(commit_cmd, capture_output=True, text=True, timeout=timeout)
     import fcntl
@@ -2921,8 +2938,8 @@ def _run_serialized_docker_commit(
     except ValueError:
         slots = 1
     try:
-        from cwci import core as _cwci_core
-        _thr_p = _cwci_core.STORE / "throttle.json"
+        from cwci import auditor as _cwci_auditor
+        _thr_p = _cwci_auditor.STORE / "throttle.json"
         if _thr_p.is_file():
             _thr = json.loads(_thr_p.read_text(encoding="utf-8"))
             if isinstance(_thr, dict) and "docker_commit_slots" in _thr:
@@ -2933,12 +2950,15 @@ def _run_serialized_docker_commit(
     t_wait = time.monotonic()
     lf = None
     slot_idx = 0
-    if slots == 1:
+    if slots == 1 or is_heavy:
+        slot_idx = 0
         lf = open(slot_paths[0], "a+")
         fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
     else:
+        # Fast (<2 GB) lane prefers slot N-1..1 first so slot 0 remains available or isolated for heavy commits
+        ordered_slots = list(reversed(list(enumerate(slot_paths))))
         while lf is None:
-            for idx, sp in enumerate(slot_paths):
+            for idx, sp in ordered_slots:
                 cand = open(sp, "a+")
                 try:
                     fcntl.flock(cand.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -3233,6 +3253,39 @@ fi
 exec /usr/bin/git "$@"
 CWCI_GIT_TARBALL_SHIM
   chmod 755 /usr/local/bin/git 2>/dev/null || true
+fi
+_REAL_RUSTUP=$(command -v rustup 2>/dev/null || true)
+if [ -n "$_REAL_RUSTUP" ] && [ -x "$_REAL_RUSTUP" ] && [ ! -e "${{_REAL_RUSTUP}}.cwci-real" ]; then
+  mv "$_REAL_RUSTUP" "${{_REAL_RUSTUP}}.cwci-real" && cat > "$_REAL_RUSTUP" <<CWCI_RUSTUP_OFFLINE_SHIM
+#!/bin/sh
+REAL_RU="${{_REAL_RUSTUP}}.cwci-real"
+if [ "\\${{CARGO_NET_OFFLINE:-}}" = "true" ] || [ "\\${{CARGO_NET_OFFLINE:-}}" = "1" ]; then
+  case "\\${{1:-}} \\${{2:-}}" in
+    "toolchain install "*|"toolchain link "*|"install "*|"update "*)
+      _LAST=""
+      for _a in "\\$@"; do
+        case "\\$_a" in
+          toolchain|install|update|--*) ;;
+          *) _LAST="\\$_a" ;;
+        esac
+      done
+      if [ -n "\\$_LAST" ]; then
+        for _rh in "\\${{RUSTUP_HOME:-/usr/local/rustup}}" /usr/local/rustup /root/.rustup; do
+          if ls "\\$_rh/toolchains/\\${{_LAST}}"* >/dev/null 2>&1; then
+            exit 0
+          fi
+        done
+      fi
+      ;;
+    "component add "*|"target add "*)
+      "\\$REAL_RU" "\\$@" 2>/dev/null && exit 0
+      exit 0
+      ;;
+  esac
+fi
+exec "\\$REAL_RU" "\\$@"
+CWCI_RUSTUP_OFFLINE_SHIM
+  chmod 755 "$_REAL_RUSTUP" 2>/dev/null || true
 fi
 tar -xf /_cwci_stage/repair.tar -C /_rec/repo
 if [ -f /_rec/repo/.gitmodules ] && command -v python3 >/dev/null 2>&1; then
@@ -3586,9 +3639,9 @@ if [ "$_lock_changed" = "1" ]; then
     for _ul in $(find /_rec/wrong_warm -maxdepth 4 -name uv.lock -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 4); do
       _ud=$(dirname "$_ul")
       if [ -x /opt/venv/bin/python ]; then
-        (cd "$_ud" && UV_OFFLINE=0 timeout 150 uv sync --python /opt/venv/bin/python --all-extras --no-install-project || UV_OFFLINE=0 timeout 150 uv sync --python /opt/venv/bin/python --no-install-project || true)
+        (cd "$_ud" && (UV_OFFLINE=0 timeout 150 uv sync --python /opt/venv/bin/python --all-packages --all-extras --all-groups --no-install-project || UV_OFFLINE=0 timeout 150 uv sync --python /opt/venv/bin/python --all-extras --all-groups --no-install-project || UV_OFFLINE=0 timeout 150 uv sync --python /opt/venv/bin/python --no-install-project || true))
       else
-        (cd "$_ud" && UV_OFFLINE=0 timeout 150 uv sync --all-extras --no-install-project || UV_OFFLINE=0 timeout 150 uv sync --no-install-project || true)
+        (cd "$_ud" && (UV_OFFLINE=0 timeout 150 uv sync --all-packages --all-extras --all-groups --no-install-project || UV_OFFLINE=0 timeout 150 uv sync --all-extras --all-groups --no-install-project || UV_OFFLINE=0 timeout 150 uv sync --no-install-project || true))
       fi
     done
   fi
@@ -3987,7 +4040,7 @@ if [ -d /_rec/wrong_gate ]; then
   fi
   if command -v uv >/dev/null 2>&1 && find /_rec/wrong_gate -maxdepth 4 -name uv.lock -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
     for _ul in $(find /_rec/wrong_gate -maxdepth 4 -name uv.lock -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 4); do
-      (cd "$(dirname "$_ul")" && UV_OFFLINE=0 timeout 150 uv sync --all-extras --no-install-project || true)
+      (cd "$(dirname "$_ul")" && (UV_OFFLINE=0 timeout 150 uv sync --all-packages --all-extras --all-groups --no-install-project || UV_OFFLINE=0 timeout 150 uv sync --all-extras --all-groups --no-install-project || true))
     done
   fi
   if command -v cargo >/dev/null 2>&1 && find /_rec/wrong_gate -maxdepth 4 -name Cargo.lock -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
@@ -4081,6 +4134,39 @@ fi
 exec /usr/bin/git "$@"
 CWCI_GIT_TARBALL_SHIM
   chmod 755 /usr/local/bin/git 2>/dev/null || true
+fi
+_REAL_RUSTUP=$(command -v rustup 2>/dev/null || true)
+if [ -n "$_REAL_RUSTUP" ] && [ -x "$_REAL_RUSTUP" ] && [ ! -e "${{_REAL_RUSTUP}}.cwci-real" ]; then
+  mv "$_REAL_RUSTUP" "${{_REAL_RUSTUP}}.cwci-real" && cat > "$_REAL_RUSTUP" <<CWCI_RUSTUP_OFFLINE_SHIM
+#!/bin/sh
+REAL_RU="${{_REAL_RUSTUP}}.cwci-real"
+if [ "\\${{CARGO_NET_OFFLINE:-}}" = "true" ] || [ "\\${{CARGO_NET_OFFLINE:-}}" = "1" ]; then
+  case "\\${{1:-}} \\${{2:-}}" in
+    "toolchain install "*|"toolchain link "*|"install "*|"update "*)
+      _LAST=""
+      for _a in "\\$@"; do
+        case "\\$_a" in
+          toolchain|install|update|--*) ;;
+          *) _LAST="\\$_a" ;;
+        esac
+      done
+      if [ -n "\\$_LAST" ]; then
+        for _rh in "\\${{RUSTUP_HOME:-/usr/local/rustup}}" /usr/local/rustup /root/.rustup; do
+          if ls "\\$_rh/toolchains/\\${{_LAST}}"* >/dev/null 2>&1; then
+            exit 0
+          fi
+        done
+      fi
+      ;;
+    "component add "*|"target add "*)
+      "\\$REAL_RU" "\\$@" 2>/dev/null && exit 0
+      exit 0
+      ;;
+  esac
+fi
+exec "\\$REAL_RU" "\\$@"
+CWCI_RUSTUP_OFFLINE_SHIM
+  chmod 755 "$_REAL_RUSTUP" 2>/dev/null || true
 fi
 cat > /opt/harbor-cgroup-cpus.cjs <<'CWCI_NODE_CPUS_CJS'
 const fs = require('node:fs'), os = require('node:os');
@@ -4242,9 +4328,10 @@ echo "[cwci-record-once] Zero-leak assertions PASSED (orphan baseline commit=1, 
                     time.sleep(10)
             return ""
 
+        is_heavy_commit = bool(_HEAVY_COMMIT_REPO_RE.search(str(row.get("repository") or "").strip()))
         image_id = ""
         try:
-            res = _run_serialized_docker_commit(commit_cmd, timeout=1500, log=log)
+            res = _run_serialized_docker_commit(commit_cmd, timeout=1500, log=log, is_heavy=is_heavy_commit)
         except subprocess.TimeoutExpired:
             log.write(f"[cwci-record-once] docker commit attempt 1 client timed out; probing background dockerd completion for {final_tag}...\n")
             image_id = _probe_bg_committed_tag(final_tag, wait_rounds=12)
@@ -4256,7 +4343,7 @@ echo "[cwci-record-once] Zero-leak assertions PASSED (orphan baseline commit=1, 
             if not image_id:
                 time.sleep(3)
                 try:
-                    res = _run_serialized_docker_commit(commit_cmd, timeout=1500, log=log)
+                    res = _run_serialized_docker_commit(commit_cmd, timeout=1500, log=log, is_heavy=is_heavy_commit)
                 except subprocess.TimeoutExpired as exc:
                     image_id = _probe_bg_committed_tag(final_tag, wait_rounds=12)
                     if not image_id:
@@ -4480,6 +4567,39 @@ exec /usr/bin/git "$@"
 CWCI_GIT_TARBALL_SHIM
   chmod 755 /usr/local/bin/git 2>/dev/null || true
 fi
+_REAL_RUSTUP=$(command -v rustup 2>/dev/null || true)
+if [ -n "$_REAL_RUSTUP" ] && [ -x "$_REAL_RUSTUP" ] && [ ! -e "${{_REAL_RUSTUP}}.cwci-real" ]; then
+  mv "$_REAL_RUSTUP" "${{_REAL_RUSTUP}}.cwci-real" && cat > "$_REAL_RUSTUP" <<CWCI_RUSTUP_OFFLINE_SHIM
+#!/bin/sh
+REAL_RU="${{_REAL_RUSTUP}}.cwci-real"
+if [ "\\${{CARGO_NET_OFFLINE:-}}" = "true" ] || [ "\\${{CARGO_NET_OFFLINE:-}}" = "1" ]; then
+  case "\\${{1:-}} \\${{2:-}}" in
+    "toolchain install "*|"toolchain link "*|"install "*|"update "*)
+      _LAST=""
+      for _a in "\\$@"; do
+        case "\\$_a" in
+          toolchain|install|update|--*) ;;
+          *) _LAST="\\$_a" ;;
+        esac
+      done
+      if [ -n "\\$_LAST" ]; then
+        for _rh in "\\${{RUSTUP_HOME:-/usr/local/rustup}}" /usr/local/rustup /root/.rustup; do
+          if ls "\\$_rh/toolchains/\\${{_LAST}}"* >/dev/null 2>&1; then
+            exit 0
+          fi
+        done
+      fi
+      ;;
+    "component add "*|"target add "*)
+      "\\$REAL_RU" "\\$@" 2>/dev/null && exit 0
+      exit 0
+      ;;
+  esac
+fi
+exec "\\$REAL_RU" "\\$@"
+CWCI_RUSTUP_OFFLINE_SHIM
+  chmod 755 "$_REAL_RUSTUP" 2>/dev/null || true
+fi
 cat > /opt/harbor-cgroup-cpus.cjs <<'CWCI_NODE_CPUS_CJS'
 const fs = require('node:fs'), os = require('node:os');
 try {{
@@ -4563,7 +4683,12 @@ echo "[cwci-inc-repair] Thin overlay + zero-leak assertions PASSED."
             if SAFE_ENV_KEY_RE.match(ek) and ek not in FORBIDDEN_ENV_KEYS and "\n" not in str(ev):
                 commit_cmd.extend(["--change", f"ENV {ek}={ev}"])
         commit_cmd.extend([cname, final_tag])
-        res = _run_serialized_docker_commit(commit_cmd, timeout=1500, log=log)
+        res = _run_serialized_docker_commit(
+            commit_cmd,
+            timeout=1500,
+            log=log,
+            is_heavy=bool(_HEAVY_COMMIT_REPO_RE.search(str(row.get("repository") or "").strip())),
+        )
         if res.returncode != 0:
             raise subprocess.CalledProcessError(res.returncode, commit_cmd, output=res.stdout, stderr=res.stderr)
         image_id = res.stdout.strip()

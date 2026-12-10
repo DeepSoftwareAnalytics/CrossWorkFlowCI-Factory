@@ -1380,6 +1380,46 @@ jobs:
                     cli.cmd_image_build_one(argparse.Namespace())
                 self.assertEqual(built, ["seaql/sea-orm"])
 
+    def test_dual_lane_docker_commit_isolates_heavy_and_unblocks_fast_000_lane(self):
+        import fcntl
+        import inspect
+        import io
+        import os
+        from subprocess import CompletedProcess
+        from cwci import auditor, gha_packager, packager
+
+        with TemporaryDirectory() as tmp:
+            lock_base = Path(tmp) / "commit.lock"
+            store = Path(tmp) / "store"
+            store.mkdir(parents=True, exist_ok=True)
+            (store / "throttle.json").write_text('{"docker_commit_slots": 2}\n', encoding="utf-8")
+
+            # Hold slot 0 (simulating a long 20 GB Rust/C++ heavy commit in progress)
+            held_slot0 = open(lock_base, "a+")
+            fcntl.flock(held_slot0.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                log_buf = io.StringIO()
+                with patch.dict(os.environ, {"CWCI_DOCKER_COMMIT_LOCK": str(lock_base), "CWCI_SERIALIZE_DOCKER_COMMIT": "1"}), \
+                     patch.object(auditor, "STORE", store), \
+                     patch.object(gha_packager.subprocess, "run", return_value=CompletedProcess(["docker", "commit"], 0, "sha256:fast\n", "")) as m_run:
+                    res = gha_packager._run_serialized_docker_commit(
+                        ["docker", "commit", "c1", "t1"], timeout=30, log=log_buf, is_heavy=False
+                    )
+                self.assertEqual(res.stdout.strip(), "sha256:fast")
+                self.assertEqual(m_run.call_count, 1)
+                self.assertTrue((Path(tmp) / "commit.lock.1").is_file())
+            finally:
+                fcntl.flock(held_slot0.fileno(), fcntl.LOCK_UN)
+                held_slot0.close()
+
+        # Verify airgap rustup shim, uv --all-packages workspace warm, and proven_zero_reward_repos chaining
+        rec_src = inspect.getsource(gha_packager.record_once_freeze_image)
+        self.assertIn("CWCI_RUSTUP_OFFLINE_SHIM", rec_src)
+        self.assertIn("--all-packages --all-extras --all-groups", rec_src)
+        self.assertIn("langbot-app/langbot", packager.proven_zero_reward_repos())
+        self.assertIn("graphile/crystal", packager.proven_zero_reward_repos())
+        self.assertIn("cherryhq/cherry-studio", packager.proven_zero_reward_repos())
+
 
 if __name__ == "__main__":
     import unittest
