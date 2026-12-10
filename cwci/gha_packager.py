@@ -2471,7 +2471,7 @@ def build_auto_test_probe(
             in_patch = 3
         in_bn = 0 if (len(bn) >= 12 and ((frag_blob and bn in frag_blob) or (historical_logs_text and bn in historical_logs_text))) else 1
         depth = len(Path(path).parts)
-        return (in_exact_frag, in_exact_log, in_wf, in_test_wd, in_patch, in_bn * 100 + depth, path)
+        return (in_wf, in_exact_frag, in_exact_log, in_test_wd, in_patch, in_bn * 100 + depth, path)
 
     if primary == "go":
         go_tests = [f for f in files if f.endswith("_test.go") and "/vendor/" not in f and not f.startswith("vendor/")]
