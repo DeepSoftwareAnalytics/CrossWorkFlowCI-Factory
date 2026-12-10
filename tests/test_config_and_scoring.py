@@ -580,6 +580,29 @@ class LinterZeroTestProbeAndServicesTests(unittest.TestCase):
             self.assertIn("org/real", (repo_dir / "docs/BENCHMARK_CATALOG.md").read_text())
             self.assertIn("**1 QA-Verified Real GitHub Actions CI Tasks**", (repo_dir / "README.md").read_text())
 
+    def test_single_job_gha_task_blocked_from_publish(self):
+        with tempfile.TemporaryDirectory() as td:
+            t1 = Path(td) / "foo-bar-11111111-22222222-3333333333-gha"
+            (t1 / "tests").mkdir(parents=True)
+            (t1 / "tests/verify_spec.json").write_text(
+                json.dumps({"workflows": ["ci.yml"], "jobs": {"ci.yml": ["unit-tests"]}})
+            )
+            self.assertTrue(publisher.is_single_job_non_sidecar_task(t1))
+
+            t2 = Path(td) / "foo-bar-11111111-22222222-4444444444-gha"
+            (t2 / "tests").mkdir(parents=True)
+            (t2 / "tests/verify_spec.json").write_text(
+                json.dumps({"workflows": ["ci.yml"], "jobs": {"ci.yml": ["build", "unit-tests"]}})
+            )
+            self.assertFalse(publisher.is_single_job_non_sidecar_task(t2))
+
+            t3 = Path(td) / "foo-bar-11111111-22222222-5555555555-gha"
+            (t3 / "tests").mkdir(parents=True)
+            (t3 / "tests/verify_spec.json").write_text(
+                json.dumps({"workflows": ["ci.yml"], "jobs": {"ci.yml": ["test"]}, "service_images": ["postgres:16"]})
+            )
+            self.assertFalse(publisher.is_single_job_non_sidecar_task(t3))
+
     def test_mirror_settings_default_and_cn_profiles(self):
         import os
         from unittest.mock import patch

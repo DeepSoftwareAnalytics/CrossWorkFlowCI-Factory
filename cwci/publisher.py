@@ -24,6 +24,35 @@ RECIPE_FILES = (
 )
 
 
+def is_single_job_non_sidecar_task(task_dir: Path) -> bool:
+    """Return True if a built GHA Harbor task only runs <=1 workflow and <=1 job without service containers."""
+    vspec_p = task_dir / "tests" / "verify_spec.json"
+    plan_p = task_dir / "workflow-plan.json"
+    lock_p = task_dir / "environment.lock.json"
+    vspec = json.loads(vspec_p.read_bytes()) if vspec_p.is_file() else {}
+    lock = json.loads(lock_p.read_bytes()) if lock_p.is_file() else {}
+    is_gha = bool(vspec) or lock.get("engine") == "gha-runner" or task_dir.name.endswith("-gha")
+    if not is_gha:
+        return False
+    plan = json.loads(plan_p.read_bytes()) if plan_p.is_file() else []
+    plan_list = [j for j in plan if isinstance(j, dict)] if isinstance(plan, list) else []
+    raw_wfs = vspec.get("workflows") or vspec.get("gha_workflows") or lock.get("workflows") or ()
+    wfs_cnt = max(
+        len(set(raw_wfs)) if isinstance(raw_wfs, (list, tuple)) else 0,
+        len({j.get("path") for j in plan_list if j.get("path")}),
+    )
+    jobs_map = vspec.get("jobs") or vspec.get("gha_jobs") or {}
+    if isinstance(jobs_map, dict):
+        vspec_jobs = sum(len(v) for v in jobs_map.values() if isinstance(v, list))
+    elif isinstance(jobs_map, list):
+        vspec_jobs = len(jobs_map)
+    else:
+        vspec_jobs = 0
+    jobs_cnt = max(len(plan_list), vspec_jobs)
+    has_svcs = bool(vspec.get("service_images")) or any(bool(j.get("services")) for j in plan_list)
+    return (bool(vspec) or bool(plan_list)) and wfs_cnt < 2 and jobs_cnt < 2 and not has_svcs
+
+
 def _is_real_ci_accepted(state_dir: Path, doc: dict[str, Any], task_dir: Path) -> bool:
     """Confirm the accepted task came from a real upstream GitHub Actions failure (never Tier-2 backport)."""
     src_type = str(doc.get("source_type") or "")
@@ -397,6 +426,9 @@ def publish_once(
             slug = src_task.name
             dst_task = tasks_out / slug
             if dst_task.exists():
+                continue
+            if is_single_job_non_sidecar_task(src_task):
+                logging.info("Skipping banned single-job non-sidecar task %s", slug)
                 continue
             pair_sig = (
                 str(doc.get("repository") or "").casefold(),

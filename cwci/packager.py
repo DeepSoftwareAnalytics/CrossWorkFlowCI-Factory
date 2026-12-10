@@ -2739,6 +2739,10 @@ def run_eval_queue(cli, follow, workers=6):
                         "instruction.md", "task.toml", "environment/Dockerfile", "tests/test.sh",
                         "solution/solve.sh", "solution/reference.patch")):
                     continue
+                from cwci.publisher import is_single_job_non_sidecar_task
+                if is_single_job_non_sidecar_task(task):
+                    reclaimable.append((cfg, cfg["image"], False))
+                    continue
                 base = subprocess.run(["docker", "image", "inspect", "--format", "{{.Id}}",
                                        cfg["image_tag"]], capture_output=True, text=True)
                 if base.returncode or base.stdout.strip() != cfg["image"]:
