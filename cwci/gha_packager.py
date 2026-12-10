@@ -2783,12 +2783,15 @@ def _ensure_local_actions_extracted(source_git: Path, sha: str, tree_dir: Path) 
         ["git", "-C", str(source_git), "archive", "--format=tar", sha, ".github/actions"],
         capture_output=True, check=False, timeout=30,
     )
-    if arch.returncode == 0 and arch.stdout:
+    if arch.returncode == 0 and arch.stdout and len(arch.stdout) >= 512:
         import io
         import tarfile
         tree_dir.mkdir(parents=True, exist_ok=True)
-        with tarfile.open(fileobj=io.BytesIO(arch.stdout), mode="r:") as tf:
-            tf.extractall(tree_dir)
+        try:
+            with tarfile.open(fileobj=io.BytesIO(arch.stdout), mode="r:") as tf:
+                tf.extractall(tree_dir)
+        except (tarfile.TarError, EOFError, OSError):
+            return
 
 
 def _resolve_precompile_deps_flag() -> str:
@@ -6007,8 +6010,29 @@ def assess_gha_side(side: str, wanted: int, jobs: Path, cfg: dict[str, Any]) -> 
             return "nop_zero_jobs_executed"
         ci_log_file = logs_dir / "gha_logs" / "ci_evaluation.log"
         ci_log = ci_log_file.read_text(encoding="utf-8", errors="replace") if ci_log_file.is_file() else ""
-        if _packager.OFFLINE_ENV_ERROR_RE.search(ci_log) or GHA_SETUP_INFRA_ERROR_RE.search(ci_log):
+        if GHA_SETUP_INFRA_ERROR_RE.search(ci_log):
             return "nop_offline_env_error"
+        offline_hits = {m.group(0).lower() for m in _packager.OFFLINE_ENV_ERROR_RE.finditer(ci_log)}
+        if offline_hits:
+            benign_in_passing_oracle = False
+            oracle_f = jobs / "oracle.json"
+            if oracle_f.exists() and not (GHA_FAILED_SETUP_STEP_RE.search(ci_log) or GHA_MISSING_LIB_OR_TOOL_RE.search(ci_log)):
+                try:
+                    ores = json.loads(oracle_f.read_bytes())
+                    if ores.get("state") == "scored" and ores.get("reward") == 1:
+                        overdict_p = Path(ores["result"]).parent / "verifier" / "gha_verdict.json"
+                        olog_p = Path(ores["result"]).parent / "verifier" / "gha_logs" / "ci_evaluation.log"
+                        if overdict_p.is_file() and olog_p.is_file():
+                            overdict = json.loads(overdict_p.read_text(encoding="utf-8"))
+                            if overdict.get("verdict") == "PASS":
+                                olog = olog_p.read_text(encoding="utf-8", errors="replace")
+                                oracle_hits = {m.group(0).lower() for m in _packager.OFFLINE_ENV_ERROR_RE.finditer(olog)}
+                                if offline_hits.issubset(oracle_hits):
+                                    benign_in_passing_oracle = True
+                except (OSError, KeyError, ValueError):
+                    benign_in_passing_oracle = False
+            if not benign_in_passing_oracle:
+                return "nop_offline_env_error"
         fragments = cfg.get("historical_fragments") or []
         l1_matched = bool(fragments) and _packager._matches_historical_diagnostic(ci_log, fragments)
         if not l1_matched and (GHA_FAILED_SETUP_STEP_RE.search(ci_log) or GHA_MISSING_LIB_OR_TOOL_RE.search(ci_log)):

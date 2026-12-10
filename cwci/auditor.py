@@ -2433,12 +2433,14 @@ def run_review_queue(follow):
             )
             for row in ordered_ready:
                 key = (pair_key(row), tuple(sorted(row["workflows"])))
+                receipt = directory(row, "builds") / "source-status.json"
                 if key in staged:
-                    scopes.observe(row)
-                    continue
+                    if receipt.exists():
+                        scopes.observe(row)
+                        continue
+                    staged.discard(key)
                 if key in running:
                     continue
-                receipt = directory(row, "builds") / "source-status.json"
                 state = read(receipt) if receipt.exists() else {}
                 if state.get("pair") == key[0] and state.get("workflows") == list(key[1]):
                     if state.get("state") == "sources_ready":

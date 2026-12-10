@@ -4140,6 +4140,96 @@ jobs:
         ).read_text(encoding="utf-8")
         self.assertIn("ubuntu-(?:latest|\\d{2}\\.\\d{2})(?:-\\d+-cores?)?", comp_src)
 
+    def test_v775_benign_offline_log_in_passing_oracle_not_rejected(self) -> None:
+        from cwci import gha_packager
+
+        with tempfile.TemporaryDirectory() as td:
+            jobs = Path(td)
+            nop_ver = jobs / "nop" / "run1" / "verifier"
+            orc_ver = jobs / "oracle" / "run1" / "verifier"
+            (nop_ver / "gha_logs").mkdir(parents=True)
+            (orc_ver / "gha_logs").mkdir(parents=True)
+
+            (jobs / "nop.json").write_text(json.dumps({
+                "state": "scored",
+                "reward": 0,
+                "result": str(nop_ver.parent / "result.json"),
+            }), encoding="utf-8")
+            (jobs / "oracle.json").write_text(json.dumps({
+                "state": "scored",
+                "reward": 1,
+                "result": str(orc_ver.parent / "result.json"),
+            }), encoding="utf-8")
+
+            (nop_ver / "gha_verdict.json").write_text(json.dumps({
+                "verdict": "FAIL",
+                "reward": 0.0,
+                "ci_evaluation": {
+                    "all_passed": False,
+                    "timed_out": False,
+                    "job_outcomes": ["[CI / Test] Job Completed with Status: Failed"],
+                },
+            }), encoding="utf-8")
+            (orc_ver / "gha_verdict.json").write_text(json.dumps({
+                "verdict": "PASS",
+                "reward": 1.0,
+                "ci_evaluation": {
+                    "all_passed": True,
+                    "timed_out": False,
+                    "job_outcomes": ["[CI / Test] Job Completed with Status: Succeeded"],
+                },
+            }), encoding="utf-8")
+
+            # Both nop and passing oracle log a caught EAI_AGAIN from a unit test;
+            # nop fails genuinely on an AssertionError in a patched test file.
+            (nop_ver / "gha_logs" / "ci_evaluation.log").write_text(
+                "| [cause]: Error: getaddrinfo EAI_AGAIN api.openfront.dev\n"
+                "| FAIL tests/client/graphics/GameRendererCreate.test.ts\n"
+                "| AssertionError: expected false to be true\n",
+                encoding="utf-8",
+            )
+            (orc_ver / "gha_logs" / "ci_evaluation.log").write_text(
+                "| [cause]: Error: getaddrinfo EAI_AGAIN api.openfront.dev\n"
+                "| All 6550 tests passed\n",
+                encoding="utf-8",
+            )
+
+            cfg = {
+                "patched_files": ["tests/client/graphics/GameRendererCreate.test.ts"],
+                "historical_fragments": ["AssertionError: expected false to be true"],
+            }
+            self.assertEqual(gha_packager.assess_gha_side("nop", 0, jobs, cfg), "ok")
+
+            # If oracle did NOT log EAI_AGAIN (so it's a real nop-only offline failure), still reject.
+            (orc_ver / "gha_logs" / "ci_evaluation.log").write_text(
+                "| All 6550 tests passed\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                gha_packager.assess_gha_side("nop", 0, jobs, cfg),
+                "nop_offline_env_error",
+            )
+
+    def test_v775_ensure_local_actions_handles_truncated_tar_and_staged_invalidation(self) -> None:
+        from cwci import gha_packager
+
+        with tempfile.TemporaryDirectory() as td:
+            src_git = Path(td) / "source.git"
+            src_git.mkdir()
+            tree_dir = Path(td) / "wrong"
+            with unittest.mock.patch("subprocess.run") as mrun:
+                mrun.side_effect = [
+                    subprocess.CompletedProcess(["git"], 0, b"", b""),
+                    subprocess.CompletedProcess(["git"], 0, b"short", b""),
+                ]
+                gha_packager._ensure_local_actions_extracted(src_git, "abc123", tree_dir)
+                self.assertFalse((tree_dir / ".github" / "actions").exists())
+
+        aud_src = (Path(__file__).resolve().parents[1] / "cwci" / "auditor.py").read_text(encoding="utf-8")
+        self.assertIn("staged.discard(key)", aud_src)
+        pkg_src = (Path(__file__).resolve().parents[1] / "cwci" / "packager.py").read_text(encoding="utf-8")
+        self.assertIn("last_comp_ver = cur_comp_ver", pkg_src)
+
 
 if __name__ == "__main__":
     unittest.main()

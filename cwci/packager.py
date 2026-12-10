@@ -1814,6 +1814,22 @@ def run_image_queue(follow, *, workers_override=None, boost=False):
                 for name in ("compiler.py", "core.py", "packager.py", "runtimes.py", "gha_packager.py")
                 if (pkg_dir / name).is_file()
             )
+            cur_comp_ver = ""
+            for _attempt in range(5):
+                try:
+                    cur_comp_ver = hashlib.sha256(
+                        Path(__file__).read_bytes()
+                        + Path(compiler.__file__).read_bytes()
+                        + Path(runtimes.__file__).read_bytes()
+                        + Path(core.__file__).read_bytes()
+                    ).hexdigest()
+                    break
+                except OSError:
+                    time.sleep(0.05)
+            if cur_comp_ver:
+                last_comp_ver = cur_comp_ver
+            else:
+                cur_comp_ver = locals().get("last_comp_ver") or ""
             primary_active = set()
             if boost and (STORE / "image-build-status.json").is_file():
                 try:
@@ -1877,12 +1893,6 @@ def run_image_queue(follow, *, workers_override=None, boost=False):
                     continue
                 package = dest/"workflow-build"
                 status = read(package/"status.json") if (package/"status.json").exists() else {}
-                cur_comp_ver = hashlib.sha256(
-                    Path(__file__).read_bytes()
-                    + Path(compiler.__file__).read_bytes()
-                    + Path(runtimes.__file__).read_bytes()
-                    + Path(core.__file__).read_bytes()
-                ).hexdigest()
                 if (
                     status.get("state") == "filtered_out"
                     and (
@@ -2483,10 +2493,20 @@ def run_eval_queue(cli, follow, workers=6):
                     if nop_receipt.exists() and not retryable(nop_receipt):
                         try:
                             from cwci import gha_packager
-                            nop_ok = gha_packager.assess_gha_side("nop", 0, jobs, cfg) == "ok"
+                            nop_outcome = gha_packager.assess_gha_side("nop", 0, jobs, cfg)
+                            nop_ok = nop_outcome == "ok"
                         except (OSError, KeyError, ValueError):
+                            nop_outcome = "error"
                             nop_ok = False
                         if not nop_ok:
+                            oracle_in_flight = (
+                                nop_outcome == "nop_offline_env_error"
+                                and not (jobs / "oracle.json").exists()
+                                and ((jobs, "oracle") in active or (jobs, "oracle") in inherited)
+                            )
+                            if oracle_in_flight:
+                                in_use_ids.add(cfg["image"])
+                                continue
                             finalize(task, jobs, cfg, campaign)
                             reclaimable.append((cfg, cfg["image"], accepted.exists()))
                             continue
