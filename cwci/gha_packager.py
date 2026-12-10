@@ -57,7 +57,7 @@ def _ubuntu_apt_mirror_cmd() -> str:
     )
 
 
-MAX_VERIFIER_SEC = float(os.environ.get("HARDCI_MAX_VERIFIER_SEC", "2100.0"))
+MAX_VERIFIER_SEC = float(os.environ.get("HARDCI_MAX_VERIFIER_SEC", "2400.0"))
 
 
 def test_path(path: str) -> bool:

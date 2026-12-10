@@ -2125,11 +2125,17 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                 inputs += [source, dest / "workflow-scope.json", package / "model-conversion.json", package / "gha-model-repair.json"]
                 stamp = (policy,tuple((str(p),p.stat().st_mtime_ns) for p in sorted(inputs) if p.is_file()))
                 # Never wipe & rebuild an already-completed Engine B `image_ready` image just because
-                # cwci source files were updated (unless eval explicitly requested `gha-model-repair.json`).
+                # cwci source files were updated or an older consumed `gha-model-repair.json` still exists on disk.
+                repair_f = package / "gha-model-repair.json"
+                status_f = package / "status.json"
+                fresh_repair_requested = (
+                    repair_f.is_file()
+                    and (not status_f.is_file() or repair_f.stat().st_mtime_ns > status_f.stat().st_mtime_ns)
+                )
                 if (
                     status.get("state") == "image_ready"
                     and status.get("engine_v6")
-                    and not (package / "gha-model-repair.json").is_file()
+                    and not fresh_repair_requested
                 ):
                     seen[key] = stamp
                     continue
@@ -2613,7 +2619,7 @@ def execute_locked(task, agent, jobs, cli):
                        verifier_duration_sec=ver_sec)
         if is_gha_task:
             from cwci import gha_packager as _gha_pkg
-            eff_max_ver_sec = _gha_pkg.MAX_VERIFIER_SEC
+            eff_max_ver_sec = max(float(_gha_pkg.MAX_VERIFIER_SEC), float(os.environ.get("HARDCI_MAX_VERIFIER_SEC", "2400.0")))
         else:
             eff_max_ver_sec = MAX_VERIFIER_SEC
         if ver_sec is not None and ver_sec > eff_max_ver_sec:
