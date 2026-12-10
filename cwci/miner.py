@@ -187,7 +187,7 @@ def _ensure_blobless_mirror(repo: str) -> Path | None:
             return None
 
 
-def _blobless_git_range(repo, wrong, right, *, max_commits=MAX_COMMITS_DEFAULT, head_repo=None):
+def _blobless_git_range(repo, wrong, right, *, max_commits=MAX_COMMITS_DEFAULT, head_repo=None, allow_same_base_amend=False):
     """Zero-API local git ancestry/diff/size check using blobless mirror; returns (compare_dict, reason) or None on fallback."""
     mdir = _ensure_blobless_mirror(repo)
     if mdir is None:
@@ -223,24 +223,58 @@ def _blobless_git_range(repo, wrong, right, *, max_commits=MAX_COMMITS_DEFAULT, 
         ["git", "-C", str(mdir), "merge-base", "--is-ancestor", wrong, right],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, timeout=15,
     )
+    rev_range = f"{wrong}..{right}"
     if anc.returncode != 0:
-        return None, "repair commit is not ahead of failing commit"
+        if not allow_same_base_amend:
+            return None, "repair commit is not ahead of failing commit"
+        mb_res = subprocess.run(
+            ["git", "-C", str(mdir), "merge-base", wrong, right],
+            capture_output=True, text=True, env=env, timeout=15,
+        )
+        mb = (mb_res.stdout or "").strip() if mb_res.returncode == 0 else ""
+        if not mb:
+            return None, "repair commit is not ahead of failing commit"
+        behind_res = subprocess.run(
+            ["git", "-C", str(mdir), "rev-list", "--count", f"{mb}..{wrong}"],
+            capture_output=True, text=True, env=env, timeout=15,
+        )
+        ahead_res = subprocess.run(
+            ["git", "-C", str(mdir), "rev-list", "--count", f"{mb}..{right}"],
+            capture_output=True, text=True, env=env, timeout=15,
+        )
+        if behind_res.returncode != 0 or ahead_res.returncode != 0:
+            return None, "repair commit is not ahead of failing commit"
+        behind_cnt = int((behind_res.stdout or "0").strip() or 0)
+        ahead_cnt = int((ahead_res.stdout or "0").strip() or 0)
+        if not (1 <= behind_cnt <= 4 and 1 <= ahead_cnt <= max_commits):
+            return None, "repair commit is not ahead of failing commit"
+        mb_w = subprocess.run(
+            ["git", "-C", str(mdir), "merge-base", wrong, "HEAD"],
+            capture_output=True, text=True, env=env, timeout=15,
+        )
+        mb_r = subprocess.run(
+            ["git", "-C", str(mdir), "merge-base", right, "HEAD"],
+            capture_output=True, text=True, env=env, timeout=15,
+        )
+        if mb_w.returncode == 0 and mb_r.returncode == 0 and mb_w.stdout.strip() != mb_r.stdout.strip():
+            return None, "repair commit is not ahead of failing commit"
+        rev_range = f"{mb}..{right}"
 
     cnt_res = subprocess.run(
-        ["git", "-C", str(mdir), "rev-list", "--count", f"{wrong}..{right}"],
+        ["git", "-C", str(mdir), "rev-list", "--count", rev_range],
         capture_output=True, text=True, env=env, timeout=15,
     )
     if cnt_res.returncode != 0:
         return None
     total_commits = int((cnt_res.stdout or "0").strip() or 0)
     merges_res = subprocess.run(
-        ["git", "-C", str(mdir), "rev-list", "--merges", "--count", f"{wrong}..{right}"],
+        ["git", "-C", str(mdir), "rev-list", "--merges", "--count", rev_range],
         capture_output=True, text=True, env=env, timeout=15,
     )
     has_merge = int((merges_res.stdout or "0").strip() or 0) > 0
 
     subj_res = subprocess.run(
-        ["git", "-C", str(mdir), "log", "--format=%s", f"{wrong}..{right}"],
+        ["git", "-C", str(mdir), "log", "--format=%s", rev_range],
         capture_output=True, text=True, env=env, timeout=15,
     )
     commit_msgs = [ln.strip() for ln in (subj_res.stdout or "").splitlines() if ln.strip()]
@@ -1273,7 +1307,23 @@ def inspect_pair(repo, w, bad, good, fetch=api, meta=None):
         return False
     dest = HARVEST_STORE / "pairs" / repo.replace("/", "__") / (a + "_" + b + "_" + str(w["id"]))
     previous = read(dest / "assessment.json", {})
-    if previous and previous.get("reason") not in RECHECK_REASONS:
+    same_pr_amend_ok = bool(
+        os.environ.get("CWCI_ALLOW_PR_AMEND_PAIRS", "1") == "1"
+        and (
+            (bad.get("pull_requests") and bad.get("pull_requests") == good.get("pull_requests"))
+            or (
+                bad.get("event") == "pull_request"
+                and good.get("event") == "pull_request"
+                and bad.get("head_branch")
+                and bad.get("head_branch") == good.get("head_branch")
+                and str(bad.get("head_branch")).lower() not in DEFAULT_BRANCHES
+            )
+        )
+    )
+    prev_reason = str(previous.get("reason") or "") if previous else ""
+    if previous and prev_reason not in RECHECK_REASONS and not (
+        same_pr_amend_ok and prev_reason in ("wrong commit is not an ancestor", "repair commit is not ahead of failing commit")
+    ):
         m_prev = re.fullmatch(r"fewer than (\d+) effective lines", str(previous.get("reason") or ""))
         if not m_prev:
             return bool(previous.get("eligible"))
@@ -1309,7 +1359,9 @@ def inspect_pair(repo, w, bad, good, fetch=api, meta=None):
     else:
         local_cmp = None
         if os.environ.get("CWCI_LOCAL_GIT_COMPARE") == "1":
-            local_cmp = _blobless_git_range(repo, a, b, max_commits=max_commits, head_repo=head_repo)
+            local_cmp = _blobless_git_range(
+                repo, a, b, max_commits=max_commits, head_repo=head_repo, allow_same_base_amend=same_pr_amend_ok
+            )
         if local_cmp is not None:
             compare, reason = local_cmp
             if reason:
@@ -1318,14 +1370,25 @@ def inspect_pair(repo, w, bad, good, fetch=api, meta=None):
             patch = compare["_raw_patch"]
         else:
             compare, reason = github_range(repo, a, b, fetch, max_commits=max_commits, head_repo=head_repo)
+            if reason == "wrong commit is not an ancestor" and same_pr_amend_ok:
+                amend_cmp = _blobless_git_range(
+                    repo, a, b, max_commits=max_commits, head_repo=head_repo, allow_same_base_amend=True
+                )
+                if amend_cmp is not None:
+                    compare_am, reason_am = amend_cmp
+                    if not reason_am:
+                        compare, reason = compare_am, None
+                        files = compare["files"]
+                        patch = compare["_raw_patch"]
             if reason:
                 return skip(reason)
-            commits = compare.get("commits") or []
-            commit_msgs = [((c.get("commit") or {}).get("message") or "").splitlines()[0].strip() for c in commits]
-            if commit_msgs and all(TRIVIAL_COMMIT_RE.search(m) for m in commit_msgs if m):
-                return skip("trivial lint/format/docs/merge-only commits")
-            files = compare["files"]
-            patch = "".join("diff --git a/{0} b/{0}\n{1}\n".format(f["filename"], f.get("patch", "")) for f in files)
+            if files is None:
+                commits = compare.get("commits") or []
+                commit_msgs = [((c.get("commit") or {}).get("message") or "").splitlines()[0].strip() for c in commits]
+                if commit_msgs and all(TRIVIAL_COMMIT_RE.search(m) for m in commit_msgs if m):
+                    return skip("trivial lint/format/docs/merge-only commits")
+                files = compare["files"]
+                patch = "".join("diff --git a/{0} b/{0}\n{1}\n".format(f["filename"], f.get("patch", "")) for f in files)
     raw_changed_files = list(dict.fromkeys(
         line.partition(" b/")[2].strip()
         for line in patch.splitlines()

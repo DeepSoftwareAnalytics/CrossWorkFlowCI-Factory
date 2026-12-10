@@ -62,12 +62,17 @@ def slack_report(wf, job, step):
     ref = step.get("uses", "")
     if ref:
         options = step.get("with", {})
+        if not isinstance(options, dict):
+            return False
         return (re.fullmatch(r"slackapi/slack-github-action@(?:v2(?:\.\d+){0,2}|[0-9a-f]{40})", ref) is not None
                 and set(options) == {"webhook","webhook-type","payload"}
                 and options["webhook-type"] == "incoming-webhook"
-                and re.fullmatch(r"\$\{\{\s*secrets\.[A-Z_]+\s*\}\}", options["webhook"]) is not None)
-    env = {**wf.get("env",{}), **job.get("env",{}), **step.get("env",{})}
-    if not re.fullmatch(r"\$\{\{\s*secrets\.SLACK_WEBHOOK(?:_URL)?\s*\}\}", env.get("SLACK_WEBHOOK","")):
+                and re.fullmatch(r"\$\{\{\s*secrets\.[A-Z_]+\s*\}\}", str(options["webhook"])) is not None)
+    wf_env = wf.get("env") if isinstance(wf.get("env"), dict) else {}
+    job_env = job.get("env") if isinstance(job.get("env"), dict) else {}
+    step_env = step.get("env") if isinstance(step.get("env"), dict) else {}
+    env = {**wf_env, **job_env, **step_env}
+    if not re.fullmatch(r"\$\{\{\s*secrets\.SLACK_WEBHOOK(?:_URL)?\s*\}\}", str(env.get("SLACK_WEBHOOK",""))):
         return False
     program = step.get("run","").strip().replace("\\\n"," ")
     # Accept only a guard, jq's literal message construction and a single POST.

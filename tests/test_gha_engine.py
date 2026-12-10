@@ -4278,6 +4278,18 @@ jobs:
         miner_src = (Path(__file__).resolve().parents[1] / "cwci" / "miner.py").read_text(encoding="utf-8")
         self.assertIn("pages_per_event=None", miner_src)
         self.assertIn("since_iso = oldest.isoformat() if chunk in (None, 0) else start.isoformat()", miner_src)
+        self.assertIn("allow_same_base_amend", miner_src)
+
+    def test_v779_slack_report_handles_expression_string_env(self) -> None:
+        from cwci import compiler
+
+        self.assertFalse(
+            compiler.slack_report(
+                {"env": "${{ matrix.env }}"},
+                {"env": "${{ matrix.job_env }}"},
+                {"run": "npm test", "env": "${{ matrix.step_env }}"},
+            )
+        )
 
 
 if __name__ == "__main__":
