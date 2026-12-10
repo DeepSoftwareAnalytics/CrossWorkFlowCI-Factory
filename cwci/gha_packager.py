@@ -3433,12 +3433,19 @@ fi
 _REAL_RUSTUP=$(command -v rustup 2>/dev/null || true)
 if [ -n "$_REAL_RUSTUP" ] && [ -x "$_REAL_RUSTUP" ]; then
   mkdir -p /opt/cwci-real-rustup
-  if [ ! -e /opt/cwci-real-rustup/rustup ]; then
+  if [ -f /usr/local/cargo/bin/rustup.cwci-real ] && [ "$(head -c 2 /usr/local/cargo/bin/rustup.cwci-real 2>/dev/null || true)" != "#!" ]; then
+    cp -f /usr/local/cargo/bin/rustup.cwci-real /opt/cwci-real-rustup/rustup
+    chmod 755 /opt/cwci-real-rustup/rustup 2>/dev/null || true
+  elif [ ! -e /opt/cwci-real-rustup/rustup ] && [ "$(head -c 2 "$_REAL_RUSTUP" 2>/dev/null || true)" != "#!" ]; then
     mv "$_REAL_RUSTUP" /opt/cwci-real-rustup/rustup
   fi
-  cat > "$_REAL_RUSTUP" <<'CWCI_RUSTUP_OFFLINE_SHIM'
+  if [ -x /opt/cwci-real-rustup/rustup ] && [ "$(head -c 2 /opt/cwci-real-rustup/rustup 2>/dev/null || true)" != "#!" ]; then
+    cat > "$_REAL_RUSTUP" <<'CWCI_RUSTUP_OFFLINE_SHIM'
 #!/bin/bash
 REAL_RU="/opt/cwci-real-rustup/rustup"
+if [ -x /usr/local/cargo/bin/rustup.cwci-real ]; then
+  REAL_RU="/usr/local/cargo/bin/rustup.cwci-real"
+fi
 if [ "$(basename "$0")" != "rustup" ]; then
   exec -a "$0" "$REAL_RU" "$@"
 fi
@@ -3472,7 +3479,8 @@ if [ "${{CARGO_NET_OFFLINE:-}}" = "true" ] || [ "${{CARGO_NET_OFFLINE:-}}" = "1"
 fi
 exec -a "$0" "$REAL_RU" "$@"
 CWCI_RUSTUP_OFFLINE_SHIM
-  chmod 755 "$_REAL_RUSTUP" 2>/dev/null || true
+    chmod 755 "$_REAL_RUSTUP" 2>/dev/null || true
+  fi
 fi
 tar -xf /_cwci_stage/repair.tar -C /_rec/repo
 if [ -f /_rec/repo/.gitmodules ] && command -v python3 >/dev/null 2>&1; then
@@ -4427,12 +4435,19 @@ fi
 _REAL_RUSTUP=$(command -v rustup 2>/dev/null || true)
 if [ -n "$_REAL_RUSTUP" ] && [ -x "$_REAL_RUSTUP" ]; then
   mkdir -p /opt/cwci-real-rustup
-  if [ ! -e /opt/cwci-real-rustup/rustup ]; then
+  if [ -f /usr/local/cargo/bin/rustup.cwci-real ] && [ "$(head -c 2 /usr/local/cargo/bin/rustup.cwci-real 2>/dev/null || true)" != "#!" ]; then
+    cp -f /usr/local/cargo/bin/rustup.cwci-real /opt/cwci-real-rustup/rustup
+    chmod 755 /opt/cwci-real-rustup/rustup 2>/dev/null || true
+  elif [ ! -e /opt/cwci-real-rustup/rustup ] && [ "$(head -c 2 "$_REAL_RUSTUP" 2>/dev/null || true)" != "#!" ]; then
     mv "$_REAL_RUSTUP" /opt/cwci-real-rustup/rustup
   fi
-  cat > "$_REAL_RUSTUP" <<'CWCI_RUSTUP_OFFLINE_SHIM'
+  if [ -x /opt/cwci-real-rustup/rustup ] && [ "$(head -c 2 /opt/cwci-real-rustup/rustup 2>/dev/null || true)" != "#!" ]; then
+    cat > "$_REAL_RUSTUP" <<'CWCI_RUSTUP_OFFLINE_SHIM'
 #!/bin/bash
 REAL_RU="/opt/cwci-real-rustup/rustup"
+if [ -x /usr/local/cargo/bin/rustup.cwci-real ]; then
+  REAL_RU="/usr/local/cargo/bin/rustup.cwci-real"
+fi
 if [ "$(basename "$0")" != "rustup" ]; then
   exec -a "$0" "$REAL_RU" "$@"
 fi
@@ -4466,7 +4481,8 @@ if [ "${{CARGO_NET_OFFLINE:-}}" = "true" ] || [ "${{CARGO_NET_OFFLINE:-}}" = "1"
 fi
 exec -a "$0" "$REAL_RU" "$@"
 CWCI_RUSTUP_OFFLINE_SHIM
-  chmod 755 "$_REAL_RUSTUP" 2>/dev/null || true
+    chmod 755 "$_REAL_RUSTUP" 2>/dev/null || true
+  fi
 fi
 cat > /opt/harbor-cgroup-cpus.cjs <<'CWCI_NODE_CPUS_CJS'
 const fs = require('node:fs'), os = require('node:os');
@@ -4877,12 +4893,19 @@ fi
 _REAL_RUSTUP=$(command -v rustup 2>/dev/null || true)
 if [ -n "$_REAL_RUSTUP" ] && [ -x "$_REAL_RUSTUP" ]; then
   mkdir -p /opt/cwci-real-rustup
-  if [ ! -e /opt/cwci-real-rustup/rustup ]; then
+  if [ -f /usr/local/cargo/bin/rustup.cwci-real ] && [ "$(head -c 2 /usr/local/cargo/bin/rustup.cwci-real 2>/dev/null || true)" != "#!" ]; then
+    cp -f /usr/local/cargo/bin/rustup.cwci-real /opt/cwci-real-rustup/rustup
+    chmod 755 /opt/cwci-real-rustup/rustup 2>/dev/null || true
+  elif [ ! -e /opt/cwci-real-rustup/rustup ] && [ "$(head -c 2 "$_REAL_RUSTUP" 2>/dev/null || true)" != "#!" ]; then
     mv "$_REAL_RUSTUP" /opt/cwci-real-rustup/rustup
   fi
-  cat > "$_REAL_RUSTUP" <<'CWCI_RUSTUP_OFFLINE_SHIM'
+  if [ -x /opt/cwci-real-rustup/rustup ] && [ "$(head -c 2 /opt/cwci-real-rustup/rustup 2>/dev/null || true)" != "#!" ]; then
+    cat > "$_REAL_RUSTUP" <<'CWCI_RUSTUP_OFFLINE_SHIM'
 #!/bin/bash
 REAL_RU="/opt/cwci-real-rustup/rustup"
+if [ -x /usr/local/cargo/bin/rustup.cwci-real ]; then
+  REAL_RU="/usr/local/cargo/bin/rustup.cwci-real"
+fi
 if [ "$(basename "$0")" != "rustup" ]; then
   exec -a "$0" "$REAL_RU" "$@"
 fi
@@ -4916,7 +4939,8 @@ if [ "${{CARGO_NET_OFFLINE:-}}" = "true" ] || [ "${{CARGO_NET_OFFLINE:-}}" = "1"
 fi
 exec -a "$0" "$REAL_RU" "$@"
 CWCI_RUSTUP_OFFLINE_SHIM
-  chmod 755 "$_REAL_RUSTUP" 2>/dev/null || true
+    chmod 755 "$_REAL_RUSTUP" 2>/dev/null || true
+  fi
 fi
 cat > /opt/harbor-cgroup-cpus.cjs <<'CWCI_NODE_CPUS_CJS'
 const fs = require('node:fs'), os = require('node:os');
