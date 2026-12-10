@@ -1,0 +1,1433 @@
+diff --git a/src/langbot/pkg/api/http/controller/group.py b/src/langbot/pkg/api/http/controller/group.py
+index 0790208..181dbe8 100644
+--- a/src/langbot/pkg/api/http/controller/group.py
++++ b/src/langbot/pkg/api/http/controller/group.py
+@@ -363,6 +363,13 @@ class RouterGroup(abc.ABC):
+         database, so a disabled Workspace pays nothing at steady state.
+         """
+ 
++        # Cheap global gate: a single attribute read on the application object.
++        # While no Workspace has enabled traceability this is ``False`` and the
++        # isolated subsystem stays entirely off the hot request path, with no
++        # import, service lookup, JSON parse or database round trip.
++        if not getattr(self.ap, 'operation_trace_active', False):
++            return
++
+         service = getattr(self.ap, 'workspace_settings_service', None)
+         if service is None:
+             return
+@@ -394,16 +401,15 @@ class RouterGroup(abc.ABC):
+             # touching each handler. The body is read defensively: an audit path
+             # must never fail (or block) because a request carries no JSON.
+             try:
+-                # Imported lazily so the base controller never participates in an
+-                # import cycle with the service layer at module load time.
+-                from ..service import settings as settings_service
+-
++                # Identity resolution lives in the isolated traceability service
++                # and is reached through the handle, so the Core controller never
++                # imports that subsystem.
+                 request_body: dict[str, typing.Any] | None = None
+                 if str(quart.request.method or '').upper() not in ('GET', 'HEAD', 'OPTIONS'):
+                     raw_body = await quart.request.get_json(silent=True)
+                     if isinstance(raw_body, dict):
+                         request_body = raw_body
+-                identity = settings_service.resolve_resource_identity(kwargs, request_body)
++                identity = service.resolve_resource_identity(kwargs, request_body)
+                 if identity:
+                     resource_id = identity
+             except Exception:  # pragma: no cover - identity resolution is best effort
+@@ -413,12 +419,13 @@ class RouterGroup(abc.ABC):
+             # static route declaration cannot describe the runtime diff, e.g.
+             # the previous and the new role of a member. ``quart.g`` is
+             # request-local, so concurrent requests never share these values.
++            # The stored summary is derived by the service from ``changes`` and
++            # the classified action, so handlers only publish the diff itself.
+             changes = resolved_meta.get('changes')
+             detail = resolved_meta.get('detail')
+             request_changes = getattr(quart.g, 'operation_log_changes', None)
+             request_detail = getattr(quart.g, 'operation_log_detail', None)
+             request_resource_id = getattr(quart.g, 'operation_log_resource_id', None)
+-            request_summary = getattr(quart.g, 'operation_log_summary', None)
+             if request_changes:
+                 changes = request_changes
+             if request_detail:
+diff --git a/src/langbot/pkg/api/http/controller/groups/knowledge/base.py b/src/langbot/pkg/api/http/controller/groups/knowledge/base.py
+index 87dc2ac..d8970d5 100644
+--- a/src/langbot/pkg/api/http/controller/groups/knowledge/base.py
++++ b/src/langbot/pkg/api/http/controller/groups/knowledge/base.py
+@@ -2,6 +2,7 @@ import quart
+ 
+ from ....authz import Permission, has_permission
+ from ....context import RequestContext
++from ......operation_trace import service as settings_service
+ from ... import group
+ 
+ 
+@@ -67,13 +68,33 @@ class KnowledgeBaseRouterGroup(group.RouterGroup):
+             knowledge_base_uuid: str,
+             request_context: RequestContext,
+         ) -> quart.Response:
++            # Name the knowledge base and, on update, record which settings moved
++            # instead of only "a knowledge base was changed".
++            quart.g.operation_log_resource_id = knowledge_base_uuid
+             if quart.request.method == 'PUT':
+                 json_data = await quart.request.json
++                try:
++                    previous = await self.ap.knowledge_service.get_knowledge_base(
++                        request_context,
++                        knowledge_base_uuid,
++                        include_secret=True,
++                    )
++                except Exception:
++                    previous = None
+                 await self.ap.knowledge_service.update_knowledge_base(
+                     request_context,
+                     knowledge_base_uuid,
+                     json_data,
+                 )
++                changes = settings_service.changed_fields(
++                    previous if isinstance(previous, dict) else {},
++                    json_data if isinstance(json_data, dict) else {},
++                    ignore=('uuid', 'created_at', 'updated_at'),
++                )
++                rule = settings_service.ACTION_RULES_BY_ACTION.get('knowledge_base_update')
++                quart.g.operation_log_changes = changes
++                if rule is not None and changes:
++                    quart.g.operation_log_summary = settings_service.build_summary(rule, changes)
+                 return self.success(data={'uuid': knowledge_base_uuid})
+             await self.ap.knowledge_service.delete_knowledge_base(request_context, knowledge_base_uuid)
+             return self.success({})
+diff --git a/src/langbot/pkg/api/http/controller/groups/pipelines/pipelines.py b/src/langbot/pkg/api/http/controller/groups/pipelines/pipelines.py
+index 6b8d0f6..79a839b 100644
+--- a/src/langbot/pkg/api/http/controller/groups/pipelines/pipelines.py
++++ b/src/langbot/pkg/api/http/controller/groups/pipelines/pipelines.py
+@@ -4,6 +4,7 @@ import quart
+ 
+ from ....authz import Permission, has_permission
+ from ....context import RequestContext
++from ......operation_trace import service as settings_service
+ from ....service.secrets import redact_secrets
+ from ... import group
+ from ......pipeline.extension_preferences import (
+@@ -87,15 +88,30 @@ class PipelinesRouterGroup(group.RouterGroup):
+             permission=Permission.RESOURCE_MANAGE,
+         )
+         async def _(pipeline_uuid: str, request_context: RequestContext) -> str:
++            quart.g.operation_log_resource_id = pipeline_uuid
+             if quart.request.method == 'PUT':
++                json_data = await quart.request.json
++                try:
++                    previous = await self.ap.pipeline_service.get_pipeline(request_context, pipeline_uuid)
++                except Exception:
++                    previous = None
+                 try:
+                     await self.ap.pipeline_service.update_pipeline(
+                         request_context,
+                         pipeline_uuid,
+-                        await quart.request.json,
++                        json_data,
+                     )
+                 except ValueError as exc:
+                     return self.http_status(400, -1, str(exc))
++                changes = settings_service.changed_fields(
++                    previous if isinstance(previous, dict) else {},
++                    json_data if isinstance(json_data, dict) else {},
++                    ignore=('uuid', 'created_at', 'updated_at'),
++                )
++                rule = settings_service.ACTION_RULES_BY_ACTION.get('update')
++                quart.g.operation_log_changes = changes
++                if rule is not None and changes:
++                    quart.g.operation_log_summary = settings_service.build_summary(rule, changes)
+             else:
+                 await self.ap.pipeline_service.delete_pipeline(request_context, pipeline_uuid)
+             return self.success()
+diff --git a/src/langbot/pkg/api/http/controller/groups/plugins.py b/src/langbot/pkg/api/http/controller/groups/plugins.py
+index c7ed22e..4bce798 100644
+--- a/src/langbot/pkg/api/http/controller/groups/plugins.py
++++ b/src/langbot/pkg/api/http/controller/groups/plugins.py
+@@ -18,6 +18,7 @@ from .....core import taskmgr
+ from .....entity.persistence import plugin as persistence_plugin
+ from ...authz import Permission
+ from ...context import ExecutionContext, RequestContext
++from .....operation_trace import service as settings_service
+ from .. import group
+ from .....workspace.errors import WorkspaceNotFoundError
+ from .....plugin.github import validate_github_plugin_install_info
+@@ -526,15 +527,33 @@ class PluginsRouterGroup(group.RouterGroup):
+                 plugin_name,
+                 plugin,
+             )
++            try:
++                incoming_config = await quart.request.json
++            except Exception:
++                incoming_config = None
+             try:
+                 config = restore_plugin_secret_placeholders(
+-                    await quart.request.json,
++                    incoming_config,
+                     current_config,
+                 )
+             except ValueError as exc:
+                 return self.http_status(400, -1, str(exc))
+             await self._require_authenticated_plugin_runtime_context(request_context)
+             await self.ap.plugin_connector.set_plugin_config(author, plugin_name, config)
++
++            # Record which plugin was reconfigured and which keys actually moved.
++            # The diff is computed over the *requested* payload (secrets restored
++            # from the stored config) so a masked ``***`` round-trip never shows
++            # up as a change; sensitive keys are redacted by ``changed_fields``.
++            config_changes = settings_service.changed_fields(
++                current_config if isinstance(current_config, dict) else {},
++                config if isinstance(config, dict) else {},
++            )
++            rule = settings_service.ACTION_RULES_BY_ACTION.get('plugin_config')
++            quart.g.operation_log_resource_id = f'{author}/{plugin_name}'
++            quart.g.operation_log_changes = config_changes
++            if rule is not None and config_changes:
++                quart.g.operation_log_summary = settings_service.build_summary(rule, config_changes)
+             return self.success(data={})
+ 
+         @self.route(
+@@ -853,6 +872,11 @@ class PluginsRouterGroup(group.RouterGroup):
+             owner = install_info['owner']
+             repo = install_info['repo']
+             release_tag = install_info['release_tag']
++            # Name the installed extension in the trace. GitHub installs carry
++            # owner/repo in the body, which the audit identity resolver can also
++            # read, but publishing it here keeps the trace correct regardless of
++            # how the request was encoded.
++            quart.g.operation_log_resource_id = f'{owner}/{repo}'
+ 
+             execution_context = await self.ap.plugin_connector.require_workspace_context(request_context)
+ 
+@@ -893,6 +917,7 @@ class PluginsRouterGroup(group.RouterGroup):
+ 
+             plugin_author = data.get('plugin_author', '')
+             plugin_name = data.get('plugin_name', '')
++            quart.g.operation_log_resource_id = f'{plugin_author}/{plugin_name}'
+             execution_context = await self.ap.plugin_connector.require_workspace_context(request_context)
+ 
+             ctx = taskmgr.TaskContext.new()
+@@ -934,6 +959,9 @@ class PluginsRouterGroup(group.RouterGroup):
+             file_bytes = file.read()
+             form = await quart.request.form
+             administrator_force = form.get('administrator_force', '').strip().lower() == 'true'
++            # A local upload is multipart with no JSON body, so the archive
++            # filename is the only identity available for the trace.
++            quart.g.operation_log_resource_id = file.filename or 'local plugin'
+             execution_context = await self.ap.plugin_connector.require_workspace_context(request_context)
+ 
+             data = {
+diff --git a/src/langbot/pkg/api/http/controller/groups/provider/models.py b/src/langbot/pkg/api/http/controller/groups/provider/models.py
+index 7ad970a..32a15e9 100644
+--- a/src/langbot/pkg/api/http/controller/groups/provider/models.py
++++ b/src/langbot/pkg/api/http/controller/groups/provider/models.py
+@@ -3,6 +3,7 @@ import quart
+ from langbot.pkg.provider.modelmgr import errors as provider_errors
+ from ....authz import Permission, has_permission
+ from ....context import RequestContext
++from ......operation_trace import service as settings_service
+ from ... import group
+ from .query import resolve_include_secret
+ 
+@@ -85,14 +86,28 @@ class LLMModelsRouterGroup(group.RouterGroup):
+             permission=Permission.PROVIDER_SECRET_MANAGE,
+         )
+         async def _(model_uuid: str, request_context: RequestContext) -> str:
++            json_data = await quart.request.json
++            try:
++                previous = await self.ap.llm_model_service.get_llm_model(request_context, model_uuid)
++            except Exception:
++                previous = None
+             try:
+                 await self.ap.llm_model_service.update_llm_model(
+                     request_context,
+                     model_uuid,
+-                    await quart.request.json,
++                    json_data,
+                 )
+             except ValueError as exc:
+                 return self.http_status(400, -1, str(exc))
++            changes = settings_service.changed_fields(
++                previous if isinstance(previous, dict) else {},
++                json_data if isinstance(json_data, dict) else {},
++                ignore=('uuid', 'created_at', 'updated_at'),
++            )
++            rule = settings_service.ACTION_RULES_BY_ACTION.get('update')
++            quart.g.operation_log_changes = changes
++            if rule is not None and changes:
++                quart.g.operation_log_summary = settings_service.build_summary(rule, changes)
+             return self.success()
+ 
+         @self.route(
+diff --git a/src/langbot/pkg/api/http/controller/groups/provider/providers.py b/src/langbot/pkg/api/http/controller/groups/provider/providers.py
+index 107cb9b..0a7302b 100644
+--- a/src/langbot/pkg/api/http/controller/groups/provider/providers.py
++++ b/src/langbot/pkg/api/http/controller/groups/provider/providers.py
+@@ -2,6 +2,7 @@ import quart
+ 
+ from ....authz import Permission, has_permission
+ from ....context import RequestContext
++from ......operation_trace import service as settings_service
+ from ... import group
+ from .query import resolve_include_secret
+ 
+@@ -155,10 +156,29 @@ class ModelProvidersRouterGroup(group.RouterGroup):
+         )
+         async def _(provider_uuid: str, request_context: RequestContext) -> str:
+             json_data = await quart.request.json
++            try:
++                previous = await self.ap.provider_service.get_provider(
++                    request_context,
++                    provider_uuid,
++                    include_secret=True,
++                )
++            except Exception:
++                previous = None
+             try:
+                 await self.ap.provider_service.update_provider(request_context, provider_uuid, json_data)
+             except ValueError as exc:
+                 return self.http_status(400, -1, str(exc))
++            # Record which provider was reconfigured and which fields moved;
++            # credential-looking keys are redacted by ``changed_fields``.
++            changes = settings_service.changed_fields(
++                previous if isinstance(previous, dict) else {},
++                json_data if isinstance(json_data, dict) else {},
++                ignore=('uuid', 'created_at', 'updated_at', 'llm_count', 'embedding_count', 'rerank_count'),
++            )
++            rule = settings_service.ACTION_RULES_BY_ACTION.get('update')
++            quart.g.operation_log_changes = changes
++            if rule is not None and changes:
++                quart.g.operation_log_summary = settings_service.build_summary(rule, changes)
+             return self.success()
+ 
+         @self.route(
+diff --git a/src/langbot/pkg/api/http/controller/groups/resources/mcp.py b/src/langbot/pkg/api/http/controller/groups/resources/mcp.py
+index 9633fa5..5619250 100644
+--- a/src/langbot/pkg/api/http/controller/groups/resources/mcp.py
++++ b/src/langbot/pkg/api/http/controller/groups/resources/mcp.py
+@@ -5,6 +5,7 @@ from urllib.parse import unquote
+ 
+ from ....authz import Permission
+ from ....context import RequestContext
++from ......operation_trace import service as settings_service
+ from ......provider.tools.loaders.mcp_policy import MCPStdioDisabledError
+ from ... import group
+ 
+@@ -62,6 +63,10 @@ class MCPRouterGroup(group.RouterGroup):
+             server_data = await self.ap.mcp_service.get_mcp_server_by_name(request_context, server_name)
+             if server_data is None:
+                 return self.http_status(404, -1, 'Server not found')
++            # Name the MCP server in the trace, and for an update record which
++            # fields actually moved so the card answers "what changed" rather
++            # than only "the MCP config was touched".
++            quart.g.operation_log_resource_id = server_name
+             if quart.request.method == 'PUT':
+                 data = await quart.request.json
+                 try:
+@@ -70,6 +75,15 @@ class MCPRouterGroup(group.RouterGroup):
+                     return self.http_status(403, exc.code, str(exc))
+                 except ValueError as exc:
+                     return self.http_status(400, -1, str(exc))
++                changes = settings_service.changed_fields(
++                    server_data,
++                    data if isinstance(data, dict) else {},
++                    ignore=('uuid',),
++                )
++                rule = settings_service.ACTION_RULES_BY_ACTION.get('mcp_config')
++                quart.g.operation_log_changes = changes
++                if rule is not None and changes:
++                    quart.g.operation_log_summary = settings_service.build_summary(rule, changes)
+             else:
+                 await self.ap.mcp_service.delete_mcp_server(request_context, server_data['uuid'])
+             return self.success()
+diff --git a/src/langbot/pkg/api/http/controller/groups/skills.py b/src/langbot/pkg/api/http/controller/groups/skills.py
+index 59c0919..6e6be90 100644
+--- a/src/langbot/pkg/api/http/controller/groups/skills.py
++++ b/src/langbot/pkg/api/http/controller/groups/skills.py
+@@ -7,6 +7,7 @@ from langbot_plugin.box.errors import BoxError
+ 
+ from ...authz import Permission
+ from ...context import RequestContext
++from .....operation_trace import service as settings_service
+ from .. import group
+ 
+ 
+@@ -72,14 +73,31 @@ class SkillsRouterGroup(group.RouterGroup):
+             permission=Permission.RESOURCE_MANAGE,
+         )
+         async def update_delete_skill(skill_name: str, request_context: RequestContext) -> quart.Response:
++            # The skill name is the resource identity for both verbs; without it
++            # the card could only say "a skill was updated".
++            quart.g.operation_log_resource_id = skill_name
+             if quart.request.method == 'PUT':
+                 data = await quart.request.json
++                try:
++                    previous = await self.ap.skill_service.get_skill(request_context, skill_name)
++                except (ValueError, BoxError):
++                    previous = None
+                 try:
+                     skill = await self.ap.skill_service.update_skill(request_context, skill_name, data)
+-                    return self.success(data={'skill': skill})
+                 except (ValueError, BoxError) as exc:
+                     return self.http_status(400, -1, str(exc))
+ 
++                changes = settings_service.changed_fields(
++                    previous if isinstance(previous, dict) else {},
++                    data if isinstance(data, dict) else {},
++                    ignore=('files', 'package_root', 'created_at', 'updated_at'),
++                )
++                rule = settings_service.ACTION_RULES_BY_ACTION.get('skill_view')
++                quart.g.operation_log_changes = changes
++                if rule is not None and changes:
++                    quart.g.operation_log_summary = settings_service.build_summary(rule, changes)
++                return self.success(data={'skill': skill})
++
+             try:
+                 await self.ap.skill_service.delete_skill(request_context, skill_name)
+                 return self.success()
+@@ -167,6 +185,9 @@ class SkillsRouterGroup(group.RouterGroup):
+             if not asset_url.endswith('skill.md') and not data.get('release_tag'):
+                 return self.http_status(400, -1, 'Missing required field: release_tag')
+ 
++            # Name the installed skill in the trace (owner/repo from the body).
++            quart.g.operation_log_resource_id = f'{data.get("owner", "")}/{data.get("repo", "")}'
++
+             try:
+                 skill = await self.ap.skill_service.install_from_github(request_context, data)
+                 return self.success(data={'skills': skill})
+@@ -210,6 +231,9 @@ class SkillsRouterGroup(group.RouterGroup):
+             if file is None:
+                 return self.http_status(400, -1, 'file is required')
+             form = await quart.request.form
++            # A zip upload is multipart with no JSON body, so the filename is
++            # the only identity available for the trace.
++            quart.g.operation_log_resource_id = file.filename or 'skill'
+ 
+             try:
+                 skill = await self.ap.skill_service.install_from_zip_upload(
+diff --git a/src/langbot/pkg/api/http/controller/groups/workspaces.py b/src/langbot/pkg/api/http/controller/groups/workspaces.py
+index 9b3f2ac..7873e9f 100644
+--- a/src/langbot/pkg/api/http/controller/groups/workspaces.py
++++ b/src/langbot/pkg/api/http/controller/groups/workspaces.py
+@@ -12,7 +12,7 @@ from .....entity.persistence.workspace import WorkspaceSource
+ from .....workspace.collaboration import WorkspaceMemberView
+ from .....workspace.errors import WorkspaceNotFoundError
+ from .....workspace.invitation_delivery import InvitationDeliveryService
+-from ...service import settings as settings_service
++from .....operation_trace import service as settings_service
+ from .. import group
+ 
+ 
+@@ -224,7 +224,7 @@ class WorkspacesRouterGroup(group.RouterGroup):
+                 {
+                     'field': 'invitation',
+                     'before': None,
+-                    'after': f"{created.invitation.normalized_email}:{created.invitation.role}",
++                    'after': f'{created.invitation.normalized_email}:{created.invitation.role}',
+                 }
+             ]
+             quart.g.operation_log_changes = invite_changes
+diff --git a/src/langbot/pkg/api/http/controller/main.py b/src/langbot/pkg/api/http/controller/main.py
+index 4cb11bd..b471844 100644
+--- a/src/langbot/pkg/api/http/controller/main.py
++++ b/src/langbot/pkg/api/http/controller/main.py
+@@ -20,6 +20,12 @@ from .groups import knowledge as groups_knowledge
+ from .groups import resources as groups_resources
+ from ...mcp.mount import MCPMount
+ 
++# The traceability subsystem is self-contained and auto-registers its routes
++# through ``group.group_class``. Importing it here (instead of from within the
++# ``groups`` package) keeps the feature decoupled: the Core controller package
++# contains no code that depends on it, only this single bootstrap import.
++from ....operation_trace import routes as _operation_trace_routes  # noqa: F401
++
+ importutil.import_modules_in_pkg(groups)
+ importutil.import_modules_in_pkg(groups_provider)
+ importutil.import_modules_in_pkg(groups_platform)
+diff --git a/src/langbot/pkg/core/app.py b/src/langbot/pkg/core/app.py
+index 2d3b50b..ea21f31 100644
+--- a/src/langbot/pkg/core/app.py
++++ b/src/langbot/pkg/core/app.py
+@@ -36,7 +36,7 @@ from ..api.http.service import mcp as mcp_service
+ from ..api.http.service import apikey as apikey_service
+ from ..api.http.service import webhook as webhook_service
+ from ..api.http.service import monitoring as monitoring_service
+-from ..api.http.service import settings as workspace_settings_service
++from ..operation_trace import service as workspace_settings_service
+ from ..api.http.service import skill as skill_service
+ from ..api.http.service import maintenance as maintenance_service
+ from ..discover import engine as discover_engine
+@@ -440,9 +440,7 @@ class Application:
+             # Operation-log retention piggybacks on the shared maintenance loop
+             # instead of starting another long-lived task, so enabling
+             # traceability adds no scheduling cost of its own.
+-            operation_log_cleanup_cfg = (
+-                self.instance_config.data.get('operation_log', {}).get('auto_cleanup', {})
+-            )
++            operation_log_cleanup_cfg = self.instance_config.data.get('operation_log', {}).get('auto_cleanup', {})
+             operation_log_enabled = (
+                 operation_log_cleanup_cfg.get('enabled', True) and self.workspace_settings_service is not None
+             )
+diff --git a/src/langbot/pkg/core/stages/build_app.py b/src/langbot/pkg/core/stages/build_app.py
+index bcc388c..579f104 100644
+--- a/src/langbot/pkg/core/stages/build_app.py
++++ b/src/langbot/pkg/core/stages/build_app.py
+@@ -29,7 +29,7 @@ from ...api.http.service import mcp as mcp_service
+ from ...api.http.service import apikey as apikey_service
+ from ...api.http.service import webhook as webhook_service
+ from ...api.http.service import monitoring as monitoring_service
+-from ...api.http.service import settings as settings_service
++from ...operation_trace import service as operation_trace_service
+ from ...api.http.service import skill as skill_service
+ from ...skill import manager as skill_mgr
+ from ...api.http.service import maintenance as maintenance_service
+@@ -128,7 +128,7 @@ class BuildAppStage(stage.BootingStage):
+         mcp_service_inst = mcp_service.MCPService(ap)
+         ap.mcp_service = mcp_service_inst
+ 
+-        workspace_settings_service_inst = settings_service.WorkspaceSettingsService(ap)
++        workspace_settings_service_inst = operation_trace_service.WorkspaceSettingsService(ap)
+         ap.workspace_settings_service = workspace_settings_service_inst
+ 
+         apikey_service_inst = apikey_service.ApiKeyService(ap)
+@@ -162,6 +162,12 @@ class BuildAppStage(stage.BootingStage):
+         ap.persistence_mgr = persistence_mgr_inst
+         await persistence_mgr_inst.initialize()
+ 
++        # Persistence is ready now. Open the cheap global traceability gate if
++        # any Workspace already has tracing enabled, so a restart resumes
++        # recording without ever checking the database on the request path.
++        if ap.workspace_settings_service is not None:
++            await ap.workspace_settings_service.prime_global_flag()
++
+         if deployment.multi_workspace_enabled:
+             directory_projection_service = DirectoryProjectionService(
+                 ap,
+diff --git a/src/langbot/pkg/entity/persistence/operation_log.py b/src/langbot/pkg/entity/persistence/operation_log.py
+index b98ffd6..f5305ac 100644
+--- a/src/langbot/pkg/entity/persistence/operation_log.py
++++ b/src/langbot/pkg/entity/persistence/operation_log.py
+@@ -17,8 +17,6 @@ Design constraints
+ 
+ from __future__ import annotations
+ 
+-import datetime
+-
+ import sqlalchemy
+ 
+ from .base import Base
+@@ -48,7 +46,9 @@ class WorkspaceOperationLog(Base):
+ 
+     __tablename__ = 'workspace_operation_logs'
+ 
+-    id = sqlalchemy.Column(sqlalchemy.BigInteger().with_variant(sqlalchemy.Integer, 'sqlite'), primary_key=True, autoincrement=True)
++    id = sqlalchemy.Column(
++        sqlalchemy.BigInteger().with_variant(sqlalchemy.Integer, 'sqlite'), primary_key=True, autoincrement=True
++    )
+ 
+     workspace_uuid = sqlalchemy.Column(
+         sqlalchemy.String(36),
+@@ -129,7 +129,7 @@ class WorkspaceOperationLog(Base):
+     Linking rows this way makes silent edits or deletions detectable.
+     """
+ 
+-    dedupe_key = sqlalchemy.Column(sqlalchemy.String(64), nullable=True, index=True)
++    dedupe_key = sqlalchemy.Column(sqlalchemy.String(64), nullable=True)
+     """Hash used to collapse repeated read observations into one row."""
+ 
+     # --- Client fingerprint ---------------------------------------------
+diff --git a/src/langbot/pkg/operation_trace/__init__.py b/src/langbot/pkg/operation_trace/__init__.py
+new file mode 100644
+index 0000000..018796e
+--- /dev/null
++++ b/src/langbot/pkg/operation_trace/__init__.py
+@@ -0,0 +1,26 @@
++"""Isolated operation-traceability subsystem.
++
++The "成员操作日志溯源" (member operation traceability) feature lives entirely in
++this package so it can be decoupled from the hot request path:
++
++* :mod:`service` owns the capture levels, action catalog, append-only writer,
++  tamper-evidence chain, dedupe window and read/prune APIs.
++* :mod:`routes` exposes the governance / operation-log HTTP surface and is
++  auto-discovered by the HTTP controller's package scan, so nothing in the
++  Core controller package needs to import it.
++
++How the decoupling keeps tracing off the hot path
++-------------------------------------------------
++Tracing is opt-in per Workspace. The Core route wrapper asks
++:func:`operation_trace.service.is_globally_enabled` (a single module-level
++boolean, no I/O) before it queues any trace work. While no Workspace has ever
++turned tracing on, that flag is ``False`` and the wrapper performs zero
++database round trips. The first time an operator enables tracing the service
++flips the flag, and the per-Workspace level check then decides whether a given
++request is recorded. Recording itself always runs *after* the handler released
++its tenant scope, so auditing never extends a business transaction.
++"""
++
++from __future__ import annotations
++
++__all__ = ['service', 'routes']
+diff --git a/src/langbot/pkg/api/http/controller/groups/settings.py b/src/langbot/pkg/operation_trace/routes.py
+similarity index 97%
+rename from src/langbot/pkg/api/http/controller/groups/settings.py
+rename to src/langbot/pkg/operation_trace/routes.py
+index ee90685..e408ae6 100644
+--- a/src/langbot/pkg/api/http/controller/groups/settings.py
++++ b/src/langbot/pkg/operation_trace/routes.py
+@@ -25,10 +25,10 @@ import typing
+ 
+ import quart
+ 
+-from ...authz import Permission
+-from ...context import RequestContext
+-from ...service import settings as settings_service
+-from .. import group
++from ..api.http.authz import Permission
++from ..api.http.context import RequestContext
++from ..api.http.controller import group
++from . import service as settings_service
+ 
+ 
+ def _parse_timestamp(value: str | None) -> datetime.datetime | None:
+@@ -244,7 +244,7 @@ class SettingsRouterGroup(group.RouterGroup):
+ 
+             # Prepend a UTF-8 BOM so spreadsheet tools detect the encoding.
+             body = '\ufeff' + '\r\n'.join(lines) + '\r\n'
+-            filename = f"operation-logs-{document['exported_at'].replace(':', '')}.csv"
++            filename = f'operation-logs-{document["exported_at"].replace(":", "")}.csv'
+             response = quart.Response(body, mimetype='text/csv', content_type='text/csv; charset=utf-8')
+             response.headers['Content-Disposition'] = f'attachment; filename="{filename}"'
+             return response
+diff --git a/src/langbot/pkg/api/http/service/settings.py b/src/langbot/pkg/operation_trace/service.py
+similarity index 87%
+rename from src/langbot/pkg/api/http/service/settings.py
+rename to src/langbot/pkg/operation_trace/service.py
+index a9c541b..47737a1 100644
+--- a/src/langbot/pkg/api/http/service/settings.py
++++ b/src/langbot/pkg/operation_trace/service.py
+@@ -29,26 +29,52 @@ import hashlib
+ import hmac
+ import json
+ import logging
++import threading
+ import time
+ import typing
+ 
+ import sqlalchemy
+ 
+-from ....core import app
+-from ....entity.persistence import metadata as persistence_metadata
+-from ....entity.persistence import operation_log as persistence_operation_log
+-from ....entity.persistence.operation_log import (
++from ..api.http.authz import WorkspaceRole
++from ..api.http.context import PrincipalType, RequestContext
++from ..core import app
++from ..entity.persistence import metadata as persistence_metadata
++from ..entity.persistence import operation_log as persistence_operation_log
++from ..entity.persistence.operation_log import (
+     OPERATION_LEVEL_MUTATION,
+     OPERATION_LEVEL_NONE,
+     OPERATION_LEVEL_READ,
+ )
+-from ....utils import constants
+-from ..authz import WorkspaceRole
+-from ..context import PrincipalType, RequestContext
++from ..utils import constants
+ 
+ logger = logging.getLogger(__name__)
+ 
+ 
++#: Cheap process-wide gate for the Core route wrapper. It is a module-level
++#: boolean, so checking it costs a load and a branch with no import, service
++#: lookup, JSON parse or database round trip. It stays ``False`` until some
++#: Workspace actually opts into tracing, which keeps the isolated subsystem
++#: entirely off the hot path for the default (tracing disabled) instance.
++_global_enabled = False
++
++
++def is_globally_enabled() -> bool:
++    """Return whether any Workspace may currently produce traces.
++
++    The Core route wrapper reads this before doing any trace work. ``False``
++    means the whole subsystem is inert and costs the request path nothing.
++    """
++
++    return _global_enabled
++
++
++def enable_globally() -> None:
++    """Open the cheap gate. Idempotent; called when a Workspace turns tracing on."""
++
++    global _global_enabled
++    _global_enabled = True
++
++
+ # ---------------------------------------------------------------------------
+ # Storage keys (WorkspaceMetadata.value is a short string column)
+ # ---------------------------------------------------------------------------
+@@ -445,6 +471,58 @@ _ROUTE_RULES: typing.Final[tuple[tuple[tuple[str, ...], str, str], ...]] = (
+     (('/publish',), 'publish', 'publish'),
+ )
+ 
++#: Refines the resource family for the generic verb rules. The route rules above
++#: only cover the extension/tenant surfaces; everything else (bots, providers,
++#: pipelines, users, monitoring...) falls back to a nameless ``resource``. This
++#: table names the family from the registered route identity, so a read of
++#: ``/api/v1/pipelines`` is reported as a Pipeline, not as an opaque Resource.
++#: It is only consulted when the matched rule still carries the generic
++#: ``resource`` type, so specific rules keep their own family. More specific
++#: fragments must precede their prefixes because the first match wins.
++_RESOURCE_RULES: typing.Final[tuple[tuple[tuple[str, ...], str], ...]] = (
++    (('/platform/bots',), 'bot'),
++    (('/platform/',), 'adapter'),
++    (('/provider/providers',), 'model_provider'),
++    (('/provider/models',), 'llm_model'),
++    (('/provider/',), 'model_provider'),
++    (('/pipelines',), 'pipeline'),
++    (('/user/',), 'user'),
++    (('/workspaces/current',), 'workspace'),
++    (('/workspaces',), 'workspace'),
++    (('/monitoring',), 'monitoring'),
++    (('/webhooks',), 'webhook'),
++    (('/apikeys',), 'api_key'),
++    # The sandbox, survey and generic system probes share the ``system`` family.
++    (('/box/',), 'system'),
++    (('/survey',), 'system'),
++    (('/system/',), 'system'),
++)
++
++
++def _resource_type_for(route: str) -> str | None:
++    """Return the resource family for a route, or ``None`` when unknown."""
++
++    lowered = (route or '').lower()
++    for fragments, resource_type in _RESOURCE_RULES:
++        if all(fragment in lowered for fragment in fragments):
++            return resource_type
++    return None
++
++
++def _with_resource_type(rule: ActionRule, route: str) -> ActionRule:
++    """Refine a generic rule's resource family from the route identity.
++
++    Only the generic fallback (``resource``) is refined; a rule that already
++    names a family (plugin, skill, member...) is returned unchanged.
++    """
++
++    if rule.resource_type != 'resource':
++        return rule
++    resource_type = _resource_type_for(route)
++    if resource_type is None:
++        return rule
++    return dataclasses.replace(rule, resource_type=resource_type)
++
+ 
+ def classify(method: str, route: str) -> ActionRule:
+     """Map one HTTP request to its normalized action rule.
+@@ -459,17 +537,17 @@ def classify(method: str, route: str) -> ActionRule:
+ 
+     for fragments, read_action, write_action in _ROUTE_RULES:
+         if all(fragment in lowered_route for fragment in fragments):
+-            return ACTION_RULES_BY_ACTION[read_action if is_read else write_action]
++            return _with_resource_type(ACTION_RULES_BY_ACTION[read_action if is_read else write_action], route)
+ 
+     if is_read:
+-        return ACTION_RULES_BY_ACTION['view']
++        return _with_resource_type(ACTION_RULES_BY_ACTION['view'], route)
+     if upper_method == 'POST':
+-        return ACTION_RULES_BY_ACTION['create']
++        return _with_resource_type(ACTION_RULES_BY_ACTION['create'], route)
+     if upper_method in {'PUT', 'PATCH'}:
+-        return ACTION_RULES_BY_ACTION['update']
++        return _with_resource_type(ACTION_RULES_BY_ACTION['update'], route)
+     if upper_method == 'DELETE':
+-        return ACTION_RULES_BY_ACTION['delete']
+-    return ACTION_RULES_BY_ACTION['probe']
++        return _with_resource_type(ACTION_RULES_BY_ACTION['delete'], route)
++    return _with_resource_type(ACTION_RULES_BY_ACTION['probe'], route)
+ 
+ 
+ def level_cap_for_role(role: str | None) -> int:
+@@ -595,6 +673,11 @@ def changed_fields(
+ _IDENTITY_KEY_GROUPS: typing.Final[tuple[tuple[str, ...], ...]] = (
+     ('plugin_author', 'plugin_name'),
+     ('author', 'plugin_name'),
++    ('plugin_author', 'name'),
++    # GitHub installs (plugins and skills) name the target as owner + repo in
++    # the request body rather than in the URL, so without this group a
++    # GitHub install would be traced as "a plugin was installed" with no name.
++    ('owner', 'repo'),
+     ('author', 'name'),
+     ('skill_uuid',),
+     ('knowledge_base_uuid',),
+@@ -651,7 +734,7 @@ def build_summary(rule: ActionRule, changes: list[dict[str, typing.Any]]) -> str
+         return ''
+     fragments: list[str] = []
+     for change in changes[:_MAX_SUMMARY_FIELDS]:
+-        fragments.append(f"{change['field']}: {change['before']} → {change['after']}")
++        fragments.append(f'{change["field"]}: {change["before"]} → {change["after"]}')
+     remaining = len(changes) - len(fragments)
+     if remaining > 0:
+         fragments.append(f'+{remaining}')
+@@ -814,6 +897,9 @@ class WorkspaceSettingsService:
+ 
+     def __init__(self, ap: app.Application) -> None:
+         self.ap = ap
++        # Publish the cheap gate on the app so the Core route wrapper can read
++        # it as a plain attribute without importing this package.
++        ap.operation_trace_active = is_globally_enabled()
+         # Level cache keyed by Workspace UUID: {"level": int, "expires": float}
+         self._level_cache: dict[str, tuple[int, float]] = {}
+         self._level_cache_ttl = 5.0
+@@ -825,6 +911,11 @@ class WorkspaceSettingsService:
+         self._policy_cache_ttl = 5.0
+         # Inserts since the last row-budget check, keyed by Workspace UUID.
+         self._insert_counters: dict[str, int] = {}
++        # Serializes the "read newest hash, then insert" pair. The route wrapper
++        # traces concurrent requests (the panel opens a dozen parallel GETs), and
++        # without this lock two rows would read the same predecessor and one of
++        # them would look like a broken chain link even though nobody edited it.
++        self._write_lock = threading.Lock()
+ 
+     # -- level resolution -------------------------------------------------
+ 
+@@ -850,6 +941,34 @@ class WorkspaceSettingsService:
+         self._level_cache.pop(workspace_uuid, None)
+         self._policy_cache.pop(workspace_uuid, None)
+ 
++    def _activate(self) -> None:
++        """Open the cheap global gate once any Workspace enables tracing."""
++
++        enable_globally()
++        self.ap.operation_trace_active = True
++
++    async def prime_global_flag(self) -> None:
++        """Open the cheap global gate at startup if a Workspace already opted in.
++
++        Runs one bounded query during application build, never per request, so a
++        previously-enabled Workspace keeps recording after a restart while a
++        disabled instance still pays nothing on the hot path.
++        """
++
++        try:
++            result = await self.ap.persistence_mgr.execute_async(
++                sqlalchemy.select(persistence_metadata.WorkspaceMetadata.workspace_uuid)
++                .where(
++                    persistence_metadata.WorkspaceMetadata.key == OPERATION_LEVEL_KEY,
++                    persistence_metadata.WorkspaceMetadata.value != str(OPERATION_LEVEL_NONE),
++                )
++                .limit(1)
++            )
++            if result.first() is not None:
++                self._activate()
++        except Exception as exc:  # pragma: no cover - defensive
++            self.ap.logger.debug(f'Operation trace global gate prime skipped: {exc}')
++
+     async def _read_metadata(self, workspace_uuid: str, key: str) -> str | None:
+         try:
+             result = await self.ap.persistence_mgr.execute_async(
+@@ -950,7 +1069,12 @@ class WorkspaceSettingsService:
+         raw = await self._read_metadata(workspace_uuid, OPERATION_LEVEL_KEY)
+         if raw is None:
+             return DEFAULT_OPERATION_LEVEL
+-        return clamp_level(raw)
++        configured = clamp_level(raw)
++        if configured > OPERATION_LEVEL_NONE:
++            # Reading an enabled Workspace re-opens the gate, so tracing resumes
++            # on its own after a restart even before a write occurs.
++            self._activate()
++        return configured
+ 
+     async def effective_level(self, workspace_uuid: str, role: str | None) -> int:
+         """Return the level actually used for a request by ``role``."""
+@@ -979,6 +1103,8 @@ class WorkspaceSettingsService:
+         """
+ 
+         resolved_level = clamp_level(level)
++        if resolved_level > OPERATION_LEVEL_NONE:
++            self._activate()
+         values = {
+             OPERATION_LEVEL_KEY: str(resolved_level),
+         }
+@@ -1006,6 +1132,20 @@ class WorkspaceSettingsService:
+ 
+         return (await self._operations_policy(workspace_uuid))['dedupe_window_seconds']
+ 
++    def resolve_resource_identity(
++        self,
++        path_params: typing.Mapping[str, typing.Any] | None,
++        body: typing.Mapping[str, typing.Any] | None,
++    ) -> str | None:
++        """Identify the resource a request acts on.
++
++        Thin instance wrapper over the module-level resolver so the Core route
++        wrapper can name a resource through the service handle without importing
++        this package directly.
++        """
++
++        return resolve_resource_identity(path_params, body)
++
+     async def describe_governance(self, workspace_uuid: str) -> dict[str, typing.Any]:
+         """Return the governance payload rendered by the settings panel.
+ 
+@@ -1122,21 +1262,26 @@ class WorkspaceSettingsService:
+                 return False
+ 
+             # Link each record to its predecessor so silent edits or removals
+-            # become detectable when the chain is re-verified on read.
+-            record_fields['prev_hash'] = await self._latest_record_hash(workspace_uuid)
+-            record_fields['record_hash'] = compute_record_hash(record_fields)
+-
+-            await self.ap.persistence_mgr.execute_async(
+-                sqlalchemy.insert(persistence_operation_log.WorkspaceOperationLog).values(
+-                    **record_fields,
+-                    request_id=str(request_id)[:128] if request_id else None,
+-                    detail=json.dumps(redact_payload(dict(detail or {})), ensure_ascii=False, default=str)
+-                    if detail
+-                    else None,
+-                    user_agent=str(user_agent)[:_MAX_USER_AGENT_CHARS] if user_agent else None,
+-                    duration_ms=max(int(duration_ms), 0),
++            # become detectable when the chain is re-verified on read. Reading
++            # the newest hash and inserting must be atomic: concurrent traces
++            # (the panel opens a dozen parallel GETs) would otherwise both link
++            # to the same predecessor and manufacture a false "chain broken"
++            # report even though nobody edited anything.
++            with self._write_lock:
++                record_fields['prev_hash'] = await self._latest_record_hash(workspace_uuid)
++                record_fields['record_hash'] = compute_record_hash(record_fields)
++
++                await self.ap.persistence_mgr.execute_async(
++                    sqlalchemy.insert(persistence_operation_log.WorkspaceOperationLog).values(
++                        **record_fields,
++                        request_id=str(request_id)[:128] if request_id else None,
++                        detail=json.dumps(redact_payload(dict(detail or {})), ensure_ascii=False, default=str)
++                        if detail
++                        else None,
++                        user_agent=str(user_agent)[:_MAX_USER_AGENT_CHARS] if user_agent else None,
++                        duration_ms=max(int(duration_ms), 0),
++                    )
+                 )
+-            )
+             await self._maybe_enforce_row_budget(workspace_uuid)
+             return True
+         except Exception as exc:  # pragma: no cover - auditing is best effort
+@@ -1287,9 +1432,11 @@ class WorkspaceSettingsService:
+         level: int | None = None,
+     ) -> int:
+         try:
+-            query = sqlalchemy.select(sqlalchemy.func.count()).select_from(
+-                persistence_operation_log.WorkspaceOperationLog
+-            ).where(persistence_operation_log.WorkspaceOperationLog.workspace_uuid == workspace_uuid)
++            query = (
++                sqlalchemy.select(sqlalchemy.func.count())
++                .select_from(persistence_operation_log.WorkspaceOperationLog)
++                .where(persistence_operation_log.WorkspaceOperationLog.workspace_uuid == workspace_uuid)
++            )
+             if since is not None:
+                 query = query.where(persistence_operation_log.WorkspaceOperationLog.created_at >= since)
+             if level is not None:
+@@ -1451,10 +1598,7 @@ class WorkspaceSettingsService:
+         started = time.monotonic()
+         try:
+             rows_result = await self.ap.persistence_mgr.execute_async(
+-                sqlalchemy.select(model)
+-                .where(*filters)
+-                .order_by(model.id.desc())
+-                .limit(MAX_INTEGRITY_SCAN_ROWS)
++                sqlalchemy.select(model).where(*filters).order_by(model.id.desc()).limit(MAX_INTEGRITY_SCAN_ROWS)
+             )
+             rows = list(rows_result.all())
+ 
+@@ -1691,15 +1835,23 @@ class WorkspaceSettingsService:
+         try:
+             model = persistence_operation_log.WorkspaceOperationLog
+             actions = (
+-                await self.ap.persistence_mgr.execute_async(
+-                    sqlalchemy.select(model.action).where(model.workspace_uuid == workspace_uuid).distinct()
++                (
++                    await self.ap.persistence_mgr.execute_async(
++                        sqlalchemy.select(model.action).where(model.workspace_uuid == workspace_uuid).distinct()
++                    )
+                 )
+-            ).scalars().all()
++                .scalars()
++                .all()
++            )
+             resources = (
+-                await self.ap.persistence_mgr.execute_async(
+-                    sqlalchemy.select(model.resource_type).where(model.workspace_uuid == workspace_uuid).distinct()
++                (
++                    await self.ap.persistence_mgr.execute_async(
++                        sqlalchemy.select(model.resource_type).where(model.workspace_uuid == workspace_uuid).distinct()
++                    )
+                 )
+-            ).scalars().all()
++                .scalars()
++                .all()
++            )
+             actors = (
+                 await self.ap.persistence_mgr.execute_async(
+                     sqlalchemy.select(model.actor_account_uuid, model.actor_name)
+@@ -1752,18 +1904,20 @@ class WorkspaceSettingsService:
+         try:
+             model = persistence_operation_log.WorkspaceOperationLog
+             oldest_ids = (
+-                await self.ap.persistence_mgr.execute_async(
+-                    sqlalchemy.select(model.id)
+-                    .where(model.workspace_uuid == workspace_uuid)
+-                    .order_by(model.id.asc())
+-                    .limit(int(count))
++                (
++                    await self.ap.persistence_mgr.execute_async(
++                        sqlalchemy.select(model.id)
++                        .where(model.workspace_uuid == workspace_uuid)
++                        .order_by(model.id.asc())
++                        .limit(int(count))
++                    )
+                 )
+-            ).scalars().all()
++                .scalars()
++                .all()
++            )
+             if not oldest_ids:
+                 return 0
+-            await self.ap.persistence_mgr.execute_async(
+-                sqlalchemy.delete(model).where(model.id.in_(list(oldest_ids)))
+-            )
++            await self.ap.persistence_mgr.execute_async(sqlalchemy.delete(model).where(model.id.in_(list(oldest_ids))))
+             return len(oldest_ids)
+         except Exception as exc:  # pragma: no cover - defensive
+             self.ap.logger.debug(f'Operation log trim skipped: {exc}')
+@@ -1783,7 +1937,9 @@ class WorkspaceSettingsService:
+         by a privileged click.
+         """
+ 
+-        days = await self.get_retention_days(workspace_uuid) if retention_days is None else clamp_retention(retention_days)
++        days = (
++            await self.get_retention_days(workspace_uuid) if retention_days is None else clamp_retention(retention_days)
++        )
+         budget = await self.get_max_rows(workspace_uuid) if max_rows is None else clamp_max_rows(max_rows)
+         cutoff = _utcnow() - datetime.timedelta(days=days)
+ 
+@@ -1816,12 +1972,16 @@ class WorkspaceSettingsService:
+         removed = 0
+         try:
+             workspaces = (
+-                await self.ap.persistence_mgr.execute_async(
+-                    sqlalchemy.select(persistence_metadata.WorkspaceMetadata.workspace_uuid).where(
+-                        persistence_metadata.WorkspaceMetadata.key == OPERATION_LEVEL_KEY
++                (
++                    await self.ap.persistence_mgr.execute_async(
++                        sqlalchemy.select(persistence_metadata.WorkspaceMetadata.workspace_uuid).where(
++                            persistence_metadata.WorkspaceMetadata.key == OPERATION_LEVEL_KEY
++                        )
+                     )
+                 )
+-            ).scalars().all()
++                .scalars()
++                .all()
++            )
+         except Exception as exc:  # pragma: no cover - defensive
+             self.ap.logger.debug(f'Operation log workspace enumeration skipped: {exc}')
+             return {'workspaces': 0, 'removed': 0}
+diff --git a/src/langbot/pkg/persistence/alembic/versions/0032_workspace_operation_logs.py b/src/langbot/pkg/persistence/alembic/versions/0032_operation_traceability.py
+similarity index 67%
+rename from src/langbot/pkg/persistence/alembic/versions/0032_workspace_operation_logs.py
+rename to src/langbot/pkg/persistence/alembic/versions/0032_operation_traceability.py
+index 1a50731..f2e3a9c 100644
+--- a/src/langbot/pkg/persistence/alembic/versions/0032_workspace_operation_logs.py
++++ b/src/langbot/pkg/persistence/alembic/versions/0032_operation_traceability.py
+@@ -1,6 +1,6 @@
+-"""add workspace operation logs for member/resource traceability
++"""add workspace operation traceability table
+ 
+-Revision ID: 0032_workspace_operation_logs
++Revision ID: 0032_operation_traceability
+ Revises: 0031_merge_totp_assistant
+ Create Date: 2026-09-25
+ 
+@@ -8,6 +8,12 @@ The table is append-only and tenant-owned. Fresh installs already receive it
+ from SQLAlchemy ``create_all``; this revision makes the change safe for
+ existing databases and mirrors the shared Row Level Security contract so the
+ Cloud release validation can enforce it.
++
++It carries the full shape in one step: the base traceability columns, the
++tamper-evidence hash chain (``record_hash`` / ``prev_hash``) and the
++``dedupe_key`` used to collapse repeated read observations. The single
++composite index ``ix_workspace_operation_logs_workspace_dedupe`` covers the
++dedupe lookup, so no standalone ``dedupe_key`` index exists.
+ """
+ 
+ from __future__ import annotations
+@@ -16,7 +22,7 @@ import sqlalchemy as sa
+ from alembic import op
+ 
+ 
+-revision = '0032_workspace_operation_logs'
++revision = '0032_operation_traceability'
+ down_revision = '0031_merge_totp_assistant'
+ branch_labels = None
+ depends_on = None
+@@ -26,6 +32,22 @@ _TABLE_NAME = 'workspace_operation_logs'
+ _POLICY_NAME = 'langbot_workspace_isolation'
+ _TENANT_SETTING = 'langbot.workspace_uuid'
+ 
++#: Every index the ORM declares for this table. Kept in one place so the
++#: migration and ``Base.metadata.create_all`` stay in lockstep.
++_INDEXES: tuple[tuple[str, list[str]], ...] = (
++    ('ix_workspace_operation_logs_workspace_created', ['workspace_uuid', 'created_at']),
++    ('ix_workspace_operation_logs_workspace_resource', ['workspace_uuid', 'resource_type', 'created_at']),
++    ('ix_workspace_operation_logs_workspace_dedupe', ['workspace_uuid', 'dedupe_key', 'created_at']),
++    ('ix_workspace_operation_logs_workspace_uuid', ['workspace_uuid']),
++    ('ix_workspace_operation_logs_created_at', ['created_at']),
++    ('ix_workspace_operation_logs_action', ['action']),
++    ('ix_workspace_operation_logs_resource_type', ['resource_type']),
++    ('ix_workspace_operation_logs_level', ['level']),
++    ('ix_workspace_operation_logs_actor_account_uuid', ['actor_account_uuid']),
++    ('ix_workspace_operation_logs_request_id', ['request_id']),
++    ('ix_workspace_operation_logs_route', ['route']),
++)
++
+ 
+ def _setting(name: str) -> str:
+     return f"NULLIF(current_setting('{name}', true), '')"
+@@ -66,6 +88,9 @@ def upgrade() -> None:
+             sa.Column('summary', sa.Text(), nullable=True),
+             sa.Column('changes', sa.Text(), nullable=True),
+             sa.Column('detail', sa.Text(), nullable=True),
++            sa.Column('record_hash', sa.String(64), nullable=True),
++            sa.Column('prev_hash', sa.String(64), nullable=True),
++            sa.Column('dedupe_key', sa.String(64), nullable=True),
+             sa.Column('client_ip', sa.String(64), nullable=True),
+             sa.Column('user_agent', sa.String(512), nullable=True),
+             sa.Column('duration_ms', sa.Integer(), nullable=False, server_default='0'),
+@@ -77,28 +102,8 @@ def upgrade() -> None:
+                 name='ck_workspace_operation_logs_outcome',
+             ),
+         )
+-        op.create_index(
+-            'ix_workspace_operation_logs_workspace_created',
+-            _TABLE_NAME,
+-            ['workspace_uuid', 'created_at'],
+-            unique=False,
+-        )
+-        op.create_index(
+-            'ix_workspace_operation_logs_workspace_resource',
+-            _TABLE_NAME,
+-            ['workspace_uuid', 'resource_type', 'created_at'],
+-            unique=False,
+-        )
+-        op.create_index(
+-            'ix_workspace_operation_logs_workspace_uuid',
+-            _TABLE_NAME,
+-            ['workspace_uuid'],
+-            unique=False,
+-        )
+-        op.create_index('ix_workspace_operation_logs_created_at', _TABLE_NAME, ['created_at'], unique=False)
+-        op.create_index('ix_workspace_operation_logs_action', _TABLE_NAME, ['action'], unique=False)
+-        op.create_index('ix_workspace_operation_logs_resource_type', _TABLE_NAME, ['resource_type'], unique=False)
+-        op.create_index('ix_workspace_operation_logs_level', _TABLE_NAME, ['level'], unique=False)
++        for index_name, columns in _INDEXES:
++            op.create_index(index_name, _TABLE_NAME, columns, unique=False)
+ 
+     if conn.dialect.name != 'postgresql':
+         return
+@@ -119,15 +124,12 @@ def upgrade() -> None:
+ 
+ def downgrade() -> None:
+     conn = op.get_bind()
++    if _TABLE_NAME not in set(sa.inspect(conn).get_table_names()):
++        return
+     if conn.dialect.name == 'postgresql':
+         table = _quote(conn, _TABLE_NAME)
+         policy = _quote(conn, _POLICY_NAME)
+         op.execute(sa.text(f'DROP POLICY IF EXISTS {policy} ON {table}'))
+-    op.drop_index('ix_workspace_operation_logs_level', table_name=_TABLE_NAME)
+-    op.drop_index('ix_workspace_operation_logs_resource_type', table_name=_TABLE_NAME)
+-    op.drop_index('ix_workspace_operation_logs_action', table_name=_TABLE_NAME)
+-    op.drop_index('ix_workspace_operation_logs_created_at', table_name=_TABLE_NAME)
+-    op.drop_index('ix_workspace_operation_logs_workspace_uuid', table_name=_TABLE_NAME)
+-    op.drop_index('ix_workspace_operation_logs_workspace_resource', table_name=_TABLE_NAME)
+-    op.drop_index('ix_workspace_operation_logs_workspace_created', table_name=_TABLE_NAME)
++    for index_name, _ in reversed(_INDEXES):
++        op.drop_index(index_name, table_name=_TABLE_NAME)
+     op.drop_table(_TABLE_NAME)
+diff --git a/src/langbot/pkg/persistence/alembic/versions/0033_operation_log_integrity.py b/src/langbot/pkg/persistence/alembic/versions/0033_operation_log_integrity.py
+deleted file mode 100644
+index 126f5b3..0000000
+--- a/src/langbot/pkg/persistence/alembic/versions/0033_operation_log_integrity.py
++++ /dev/null
+@@ -1,70 +0,0 @@
+-"""add tamper-evidence columns to workspace operation logs
+-
+-Revision ID: 0033_operation_log_integrity
+-Revises: 0032_workspace_operation_logs
+-Create Date: 2026-09-25
+-
+-Adds the append-only hash chain (``record_hash`` / ``prev_hash``) and the
+-``dedupe_key`` used to collapse repeated read observations. Fresh databases
+-already receive these columns from SQLAlchemy ``create_all``; this revision
+-upgrades existing databases and is guarded so neither path fails.
+-"""
+-
+-from __future__ import annotations
+-
+-import sqlalchemy as sa
+-from alembic import op
+-
+-
+-revision = '0033_operation_log_integrity'
+-down_revision = '0032_workspace_operation_logs'
+-branch_labels = None
+-depends_on = None
+-
+-
+-_TABLE_NAME = 'workspace_operation_logs'
+-_NEW_COLUMNS = (
+-    sa.Column('record_hash', sa.String(64), nullable=True),
+-    sa.Column('prev_hash', sa.String(64), nullable=True),
+-    sa.Column('dedupe_key', sa.String(64), nullable=True),
+-)
+-_DEDUPE_INDEX = 'ix_workspace_operation_logs_workspace_dedupe'
+-
+-
+-def upgrade() -> None:
+-    conn = op.get_bind()
+-    if _TABLE_NAME not in set(sa.inspect(conn).get_table_names()):
+-        return
+-
+-    existing = {column['name'] for column in sa.inspect(conn).get_columns(_TABLE_NAME)}
+-    missing = [column for column in _NEW_COLUMNS if column.name not in existing]
+-    if missing:
+-        with op.batch_alter_table(_TABLE_NAME, recreate='auto') as batch:
+-            for column in missing:
+-                batch.add_column(column)
+-
+-    index_names = {index['name'] for index in sa.inspect(conn).get_indexes(_TABLE_NAME)}
+-    if _DEDUPE_INDEX not in index_names:
+-        op.create_index(
+-            _DEDUPE_INDEX,
+-            _TABLE_NAME,
+-            ['workspace_uuid', 'dedupe_key', 'created_at'],
+-            unique=False,
+-        )
+-
+-
+-def downgrade() -> None:
+-    conn = op.get_bind()
+-    if _TABLE_NAME not in set(sa.inspect(conn).get_table_names()):
+-        return
+-
+-    index_names = {index['name'] for index in sa.inspect(conn).get_indexes(_TABLE_NAME)}
+-    if _DEDUPE_INDEX in index_names:
+-        op.drop_index(_DEDUPE_INDEX, table_name=_TABLE_NAME)
+-
+-    existing = {column['name'] for column in sa.inspect(conn).get_columns(_TABLE_NAME)}
+-    removable = [column.name for column in _NEW_COLUMNS if column.name in existing]
+-    if removable:
+-        with op.batch_alter_table(_TABLE_NAME, recreate='auto') as batch:
+-            for name in removable:
+-                batch.drop_column(name)
+diff --git a/web/src/app/home/components/workspace-settings/OperationTracePanel.tsx b/web/src/app/home/components/workspace-settings/OperationTracePanel.tsx
+index 429affa..3b319c6 100644
+--- a/web/src/app/home/components/workspace-settings/OperationTracePanel.tsx
++++ b/web/src/app/home/components/workspace-settings/OperationTracePanel.tsx
+@@ -631,9 +631,24 @@ export default function OperationTracePanel({
+                     <Badge variant="outline">L{record.level}</Badge>
+                     {record.resource_type && (
+                       <Badge variant="secondary">
+-                        {t(`operationTrace.resourceTypes.${record.resource_type}`, {
+-                          defaultValue: record.resource_type,
+-                        })}
++                        {t(
++                          `operationTrace.resourceTypes.${record.resource_type}`,
++                          {
++                            defaultValue: record.resource_type,
++                          },
++                        )}
++                      </Badge>
++                    )}
++                    {record.resource_id && (
++                      // Which concrete resource was touched (author/name,
++                      // owner/repo, filename...). Rendered as data, not copy,
++                      // so it is not localized.
++                      <Badge
++                        variant="outline"
++                        className="max-w-[16rem] truncate font-mono"
++                        title={record.resource_id}
++                      >
++                        {record.resource_id}
+                       </Badge>
+                     )}
+                     {record.tampered ? (
+diff --git a/web/src/i18n/locales/en-US.ts b/web/src/i18n/locales/en-US.ts
+index b91451d..358b2f7 100644
+--- a/web/src/i18n/locales/en-US.ts
++++ b/web/src/i18n/locales/en-US.ts
+@@ -2772,6 +2772,16 @@ const enUS = {
+       read: 'Everything',
+     },
+     resourceTypes: {
++      bot: 'Bot',
++      adapter: 'Adapter',
++      model_provider: 'Model provider',
++      llm_model: 'Model',
++      pipeline: 'Pipeline',
++      user: 'User',
++      workspace: 'Workspace',
++      monitoring: 'Monitoring',
++      webhook: 'Webhook',
++      api_key: 'API key',
+       workspace_settings: 'Workspace settings',
+       member: 'Member',
+       member_invitation: 'Member invitation',
+diff --git a/web/src/i18n/locales/es-ES.ts b/web/src/i18n/locales/es-ES.ts
+index 4ed6064..f4ce9b6 100644
+--- a/web/src/i18n/locales/es-ES.ts
++++ b/web/src/i18n/locales/es-ES.ts
+@@ -2827,6 +2827,16 @@ const esES = {
+       read: 'Todo',
+     },
+     resourceTypes: {
++      bot: 'Bot',
++      adapter: 'Adaptador',
++      model_provider: 'Proveedor de modelos',
++      llm_model: 'Modelo',
++      pipeline: 'Pipeline',
++      user: 'Usuario',
++      workspace: 'Espacio de trabajo',
++      monitoring: 'Monitorización',
++      webhook: 'Webhook',
++      api_key: 'Clave de API',
+       workspace_settings: 'Ajustes del espacio de trabajo',
+       member: 'Miembro',
+       member_invitation: 'Invitación de miembro',
+diff --git a/web/src/i18n/locales/ja-JP.ts b/web/src/i18n/locales/ja-JP.ts
+index c09fa03..afa5604 100644
+--- a/web/src/i18n/locales/ja-JP.ts
++++ b/web/src/i18n/locales/ja-JP.ts
+@@ -2790,6 +2790,16 @@ const jaJP = {
+       read: '最上位',
+     },
+     resourceTypes: {
++      bot: 'ボット',
++      adapter: 'アダプター',
++      model_provider: 'モデルプロバイダー',
++      llm_model: 'モデル',
++      pipeline: 'パイプライン',
++      user: 'ユーザー',
++      workspace: 'ワークスペース',
++      monitoring: 'モニタリング',
++      webhook: 'Webhook',
++      api_key: 'API キー',
+       workspace_settings: 'ワークスペース設定',
+       member: 'メンバー',
+       member_invitation: 'メンバー招待',
+diff --git a/web/src/i18n/locales/ru-RU.ts b/web/src/i18n/locales/ru-RU.ts
+index 5d48382..a965543 100644
+--- a/web/src/i18n/locales/ru-RU.ts
++++ b/web/src/i18n/locales/ru-RU.ts
+@@ -2797,6 +2797,16 @@ const ruRU = {
+       read: 'Всё',
+     },
+     resourceTypes: {
++      bot: 'Бот',
++      adapter: 'Адаптер',
++      model_provider: 'Провайдер моделей',
++      llm_model: 'Модель',
++      pipeline: 'Конвейер',
++      user: 'Пользователь',
++      workspace: 'Рабочее пространство',
++      monitoring: 'Мониторинг',
++      webhook: 'Webhook',
++      api_key: 'API-ключ',
+       workspace_settings: 'Настройки пространства',
+       member: 'Участник',
+       member_invitation: 'Приглашение участника',
+diff --git a/web/src/i18n/locales/th-TH.ts b/web/src/i18n/locales/th-TH.ts
+index b3c1748..41fd4df 100644
+--- a/web/src/i18n/locales/th-TH.ts
++++ b/web/src/i18n/locales/th-TH.ts
+@@ -2724,6 +2724,16 @@ const thTH = {
+       read: 'สูงสุด',
+     },
+     resourceTypes: {
++      bot: 'บอท',
++      adapter: 'อะแดปเตอร์',
++      model_provider: 'ผู้ให้บริการโมเดล',
++      llm_model: 'โมเดล',
++      pipeline: 'ไปป์ไลน์',
++      user: 'ผู้ใช้',
++      workspace: 'เวิร์กสเปซ',
++      monitoring: 'การมอนิเตอร์',
++      webhook: 'Webhook',
++      api_key: 'คีย์ API',
+       workspace_settings: 'การตั้งค่าพื้นที่ทำงาน',
+       member: 'สมาชิก',
+       member_invitation: 'คำเชิญสมาชิก',
+diff --git a/web/src/i18n/locales/vi-VN.ts b/web/src/i18n/locales/vi-VN.ts
+index 9e1a592..baa97b6 100644
+--- a/web/src/i18n/locales/vi-VN.ts
++++ b/web/src/i18n/locales/vi-VN.ts
+@@ -2759,6 +2759,16 @@ const viVN = {
+       read: 'Cao nhất',
+     },
+     resourceTypes: {
++      bot: 'Bot',
++      adapter: 'Bộ chuyển đổi',
++      model_provider: 'Nhà cung cấp mô hình',
++      llm_model: 'Mô hình',
++      pipeline: 'Đường ống',
++      user: 'Người dùng',
++      workspace: 'Workspace',
++      monitoring: 'Giám sát',
++      webhook: 'Webhook',
++      api_key: 'Khóa API',
+       workspace_settings: 'Cài đặt không gian làm việc',
+       member: 'Thành viên',
+       member_invitation: 'Lời mời thành viên',
+diff --git a/web/src/i18n/locales/zh-Hans.ts b/web/src/i18n/locales/zh-Hans.ts
+index 4874336..6c1c86e 100644
+--- a/web/src/i18n/locales/zh-Hans.ts
++++ b/web/src/i18n/locales/zh-Hans.ts
+@@ -2622,6 +2622,16 @@ const zhHans = {
+       read: '最高级',
+     },
+     resourceTypes: {
++      bot: '机器人',
++      adapter: '适配器',
++      model_provider: '模型提供商',
++      llm_model: '模型',
++      pipeline: '管道',
++      user: '用户',
++      workspace: '工作区',
++      monitoring: '监控',
++      webhook: 'Webhook',
++      api_key: 'API 密钥',
+       workspace_settings: '工作区设置',
+       member: '成员',
+       member_invitation: '成员邀请',
+diff --git a/web/src/i18n/locales/zh-Hant.ts b/web/src/i18n/locales/zh-Hant.ts
+index 823884f..91bb6e4 100644
+--- a/web/src/i18n/locales/zh-Hant.ts
++++ b/web/src/i18n/locales/zh-Hant.ts
+@@ -2623,6 +2623,16 @@ const zhHant = {
+       read: '最高級',
+     },
+     resourceTypes: {
++      bot: '機器人',
++      adapter: '適配器',
++      model_provider: '模型提供商',
++      llm_model: '模型',
++      pipeline: '管道',
++      user: '使用者',
++      workspace: '工作區',
++      monitoring: '監控',
++      webhook: 'Webhook',
++      api_key: 'API 金鑰',
+       workspace_settings: '工作區設定',
+       member: '成員',
+       member_invitation: '成員邀請',
