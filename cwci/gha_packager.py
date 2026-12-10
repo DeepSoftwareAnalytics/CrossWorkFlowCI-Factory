@@ -3431,9 +3431,12 @@ CWCI_GIT_TARBALL_SHIM
   chmod 755 /usr/local/bin/git 2>/dev/null || true
 fi
 _REAL_RUSTUP=$(command -v rustup 2>/dev/null || true)
-if [ -n "$_REAL_RUSTUP" ] && [ -x "$_REAL_RUSTUP" ] && [ ! -e /opt/cwci-real-rustup/rustup ]; then
+if [ -n "$_REAL_RUSTUP" ] && [ -x "$_REAL_RUSTUP" ]; then
   mkdir -p /opt/cwci-real-rustup
-  mv "$_REAL_RUSTUP" /opt/cwci-real-rustup/rustup && cat > "$_REAL_RUSTUP" <<'CWCI_RUSTUP_OFFLINE_SHIM'
+  if [ ! -e /opt/cwci-real-rustup/rustup ]; then
+    mv "$_REAL_RUSTUP" /opt/cwci-real-rustup/rustup
+  fi
+  cat > "$_REAL_RUSTUP" <<'CWCI_RUSTUP_OFFLINE_SHIM'
 #!/bin/bash
 REAL_RU="/opt/cwci-real-rustup/rustup"
 if [ "$(basename "$0")" != "rustup" ]; then
@@ -3441,23 +3444,27 @@ if [ "$(basename "$0")" != "rustup" ]; then
 fi
 if [ "${{CARGO_NET_OFFLINE:-}}" = "true" ] || [ "${{CARGO_NET_OFFLINE:-}}" = "1" ]; then
   case "${{1:-}} ${{2:-}}" in
-    "toolchain install "*|"toolchain link "*|"install "*|"update "*)
-      _LAST=""
+    "toolchain install"|"toolchain link"|"install "*|"update "*|"default "*)
+      _TC=""
+      _SKIP=0
       for _a in "$@"; do
+        if [ "$_SKIP" -eq 1 ]; then _SKIP=0; continue; fi
         case "$_a" in
-          toolchain|install|update|--*) ;;
-          *) _LAST="$_a" ;;
+          toolchain|install|link|update|default) ;;
+          --profile|-c|--component|-t|--target) _SKIP=1 ;;
+          -*) ;;
+          *) if [ -z "$_TC" ]; then _TC="$_a"; fi ;;
         esac
       done
-      if [ -n "$_LAST" ]; then
+      if [ -n "$_TC" ]; then
         for _rh in "${{RUSTUP_HOME:-/usr/local/rustup}}" /usr/local/rustup /root/.rustup; do
-          if ls "$_rh/toolchains/${{_LAST}}"* >/dev/null 2>&1; then
+          if ls "$_rh/toolchains/${{_TC}}"* >/dev/null 2>&1; then
             exit 0
           fi
         done
       fi
       ;;
-    "component add "*|"target add "*)
+    "component add"|"target add")
       "$REAL_RU" "$@" 2>/dev/null && exit 0
       exit 0
       ;;
@@ -4418,9 +4425,12 @@ CWCI_GIT_TARBALL_SHIM
   chmod 755 /usr/local/bin/git 2>/dev/null || true
 fi
 _REAL_RUSTUP=$(command -v rustup 2>/dev/null || true)
-if [ -n "$_REAL_RUSTUP" ] && [ -x "$_REAL_RUSTUP" ] && [ ! -e /opt/cwci-real-rustup/rustup ]; then
+if [ -n "$_REAL_RUSTUP" ] && [ -x "$_REAL_RUSTUP" ]; then
   mkdir -p /opt/cwci-real-rustup
-  mv "$_REAL_RUSTUP" /opt/cwci-real-rustup/rustup && cat > "$_REAL_RUSTUP" <<'CWCI_RUSTUP_OFFLINE_SHIM'
+  if [ ! -e /opt/cwci-real-rustup/rustup ]; then
+    mv "$_REAL_RUSTUP" /opt/cwci-real-rustup/rustup
+  fi
+  cat > "$_REAL_RUSTUP" <<'CWCI_RUSTUP_OFFLINE_SHIM'
 #!/bin/bash
 REAL_RU="/opt/cwci-real-rustup/rustup"
 if [ "$(basename "$0")" != "rustup" ]; then
@@ -4428,23 +4438,27 @@ if [ "$(basename "$0")" != "rustup" ]; then
 fi
 if [ "${{CARGO_NET_OFFLINE:-}}" = "true" ] || [ "${{CARGO_NET_OFFLINE:-}}" = "1" ]; then
   case "${{1:-}} ${{2:-}}" in
-    "toolchain install "*|"toolchain link "*|"install "*|"update "*)
-      _LAST=""
+    "toolchain install"|"toolchain link"|"install "*|"update "*|"default "*)
+      _TC=""
+      _SKIP=0
       for _a in "$@"; do
+        if [ "$_SKIP" -eq 1 ]; then _SKIP=0; continue; fi
         case "$_a" in
-          toolchain|install|update|--*) ;;
-          *) _LAST="$_a" ;;
+          toolchain|install|link|update|default) ;;
+          --profile|-c|--component|-t|--target) _SKIP=1 ;;
+          -*) ;;
+          *) if [ -z "$_TC" ]; then _TC="$_a"; fi ;;
         esac
       done
-      if [ -n "$_LAST" ]; then
+      if [ -n "$_TC" ]; then
         for _rh in "${{RUSTUP_HOME:-/usr/local/rustup}}" /usr/local/rustup /root/.rustup; do
-          if ls "$_rh/toolchains/${{_LAST}}"* >/dev/null 2>&1; then
+          if ls "$_rh/toolchains/${{_TC}}"* >/dev/null 2>&1; then
             exit 0
           fi
         done
       fi
       ;;
-    "component add "*|"target add "*)
+    "component add"|"target add")
       "$REAL_RU" "$@" 2>/dev/null && exit 0
       exit 0
       ;;
@@ -4861,9 +4875,12 @@ CWCI_GIT_TARBALL_SHIM
   chmod 755 /usr/local/bin/git 2>/dev/null || true
 fi
 _REAL_RUSTUP=$(command -v rustup 2>/dev/null || true)
-if [ -n "$_REAL_RUSTUP" ] && [ -x "$_REAL_RUSTUP" ] && [ ! -e /opt/cwci-real-rustup/rustup ]; then
+if [ -n "$_REAL_RUSTUP" ] && [ -x "$_REAL_RUSTUP" ]; then
   mkdir -p /opt/cwci-real-rustup
-  mv "$_REAL_RUSTUP" /opt/cwci-real-rustup/rustup && cat > "$_REAL_RUSTUP" <<'CWCI_RUSTUP_OFFLINE_SHIM'
+  if [ ! -e /opt/cwci-real-rustup/rustup ]; then
+    mv "$_REAL_RUSTUP" /opt/cwci-real-rustup/rustup
+  fi
+  cat > "$_REAL_RUSTUP" <<'CWCI_RUSTUP_OFFLINE_SHIM'
 #!/bin/bash
 REAL_RU="/opt/cwci-real-rustup/rustup"
 if [ "$(basename "$0")" != "rustup" ]; then
@@ -4871,23 +4888,27 @@ if [ "$(basename "$0")" != "rustup" ]; then
 fi
 if [ "${{CARGO_NET_OFFLINE:-}}" = "true" ] || [ "${{CARGO_NET_OFFLINE:-}}" = "1" ]; then
   case "${{1:-}} ${{2:-}}" in
-    "toolchain install "*|"toolchain link "*|"install "*|"update "*)
-      _LAST=""
+    "toolchain install"|"toolchain link"|"install "*|"update "*|"default "*)
+      _TC=""
+      _SKIP=0
       for _a in "$@"; do
+        if [ "$_SKIP" -eq 1 ]; then _SKIP=0; continue; fi
         case "$_a" in
-          toolchain|install|update|--*) ;;
-          *) _LAST="$_a" ;;
+          toolchain|install|link|update|default) ;;
+          --profile|-c|--component|-t|--target) _SKIP=1 ;;
+          -*) ;;
+          *) if [ -z "$_TC" ]; then _TC="$_a"; fi ;;
         esac
       done
-      if [ -n "$_LAST" ]; then
+      if [ -n "$_TC" ]; then
         for _rh in "${{RUSTUP_HOME:-/usr/local/rustup}}" /usr/local/rustup /root/.rustup; do
-          if ls "$_rh/toolchains/${{_LAST}}"* >/dev/null 2>&1; then
+          if ls "$_rh/toolchains/${{_TC}}"* >/dev/null 2>&1; then
             exit 0
           fi
         done
       fi
       ;;
-    "component add "*|"target add "*)
+    "component add"|"target add")
       "$REAL_RU" "$@" 2>/dev/null && exit 0
       exit 0
       ;;
