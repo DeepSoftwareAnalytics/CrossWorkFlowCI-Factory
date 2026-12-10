@@ -1437,6 +1437,7 @@ RELEVANT_LIGHT_WF_RE = re.compile(
 
 REDUNDANT_DRAG_SIBLING_RE = re.compile(
     r"(?:^|[-_\s/()])(?:coverage|cov|codecov|llvm-cov|bench|benchmark|benchmarks|sdist|wheel|wheels|"
+    r"wasm|wasm32|wasm-pack|emscripten|musl|cross|"
     r"cluster-\d+|fuzz|fuzzing|soak|stress|nightly|miri|asan|tsan|msan|ubsan|sanitizer|valgrind|mutation)(?:$|[-_\s/()])",
     re.I,
 )
@@ -1464,16 +1465,16 @@ def _is_redundant_drag_sibling_job(jid: str, jdef: Any) -> bool:
     return False
 
 
-def _sibling_heterogeneity_rank(jid: str, jdef: Any) -> tuple[int, str]:
-    """Order optional siblings so fast orthogonal checks (lint/typecheck/build/unit) are retained first."""
+def _sibling_heterogeneity_rank(jid: str, jdef: Any, orig_idx: int = 0) -> tuple[int, int]:
+    """Order optional siblings so fast orthogonal checks (lint/typecheck/build/unit) are retained first in YAML order."""
     label = f"{jid} {(jdef.get('name') or '') if isinstance(jdef, dict) else ''}".lower()
     if re.search(r"\b(?:lint|clippy|fmt|format|prettier|eslint|ruff|flake8|typecheck|mypy|pyright|tsc|vet|check|style)\b", label):
-        return (0, jid)
+        return (0, orig_idx)
     if re.search(r"\b(?:build|compile|worker|nmctl|cli)\b", label):
-        return (1, jid)
+        return (1, orig_idx)
     if re.search(r"\b(?:unit|test|tests|pytest|vitest|jest)\b", label):
-        return (2, jid)
-    return (3, jid)
+        return (2, orig_idx)
+    return (3, orig_idx)
 
 
 def _is_job_offline_sibling_candidate(jid: str, jdef: Any) -> bool:
@@ -1847,10 +1848,13 @@ def select_target_workflows_and_jobs(
             )
             if include_siblings and closure and len(closure) < max_sib_cap:
                 added_siblings = 0
-                ordered_sib_items = sorted(
-                    all_jobs.items(),
-                    key=lambda kv: _sibling_heterogeneity_rank(kv[0], kv[1]),
-                )
+                ordered_sib_items = [
+                    kv
+                    for _, kv in sorted(
+                        enumerate(all_jobs.items()),
+                        key=lambda idx_kv: _sibling_heterogeneity_rank(idx_kv[1][0], idx_kv[1][1], idx_kv[0]),
+                    )
+                ]
                 for jid, jdef in ordered_sib_items:
                     if len(closure) >= max_sib_cap or added_siblings >= 5:
                         break
