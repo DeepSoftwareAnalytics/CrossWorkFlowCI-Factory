@@ -1326,6 +1326,7 @@ def generate_gha_dockerfile(
         "ENV UV_CACHE_DIR=/opt/eco-cache/uv",
         "ENV UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python",
         "ENV PIP_FIND_LINKS=/opt/wheels",
+        "ENV UV_FIND_LINKS=/opt/wheels",
         "ENV COMPOSER_CACHE_DIR=/opt/composer-cache",
         "ENV GRADLE_USER_HOME=/root/.gradle",
     ]
@@ -4320,7 +4321,7 @@ for _wf_f in /_rec/wrong_norm_wf/*.yml /_rec/wrong_norm_wf/*.yaml; do
   env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u JAVA_TOOL_OPTIONS \\
     PATH="$REC_PATH" XDG_DATA_HOME=/_rec/xdg \\
     CARGO_NET_OFFLINE=true NPM_CONFIG_OFFLINE=true npm_config_prefer_offline=true \\
-    YARN_ENABLE_NETWORK=false UV_OFFLINE=1 PIP_NO_INDEX=1 PIP_FIND_LINKS=/opt/wheels \\
+    YARN_ENABLE_NETWORK=false UV_OFFLINE=1 PIP_NO_INDEX=1 PIP_FIND_LINKS=/opt/wheels UV_FIND_LINKS=/opt/wheels \\
     GOPROXY=file:///go/pkg/mod/cache/download GOSUMDB=off GOTOOLCHAIN=local \\
     HUSKY=0 LEFTHOOK=0 RUST_TEST_THREADS=8 CWCI_MAX_NODE_CPUS=8 \\
     timeout {gate_wf_timeout} /_rec/rs/Runner.Client \\
@@ -4431,7 +4432,7 @@ for _wf_f in /_rec/wrong_norm_wf/*.yml /_rec/wrong_norm_wf/*.yaml; do
   env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u JAVA_TOOL_OPTIONS \\
     PATH="$REC_PATH" XDG_DATA_HOME=/_rec/xdg \\
     CARGO_NET_OFFLINE=true NPM_CONFIG_OFFLINE=true npm_config_prefer_offline=true \\
-    YARN_ENABLE_NETWORK=false UV_OFFLINE=1 PIP_NO_INDEX=1 PIP_FIND_LINKS=/opt/wheels \\
+    YARN_ENABLE_NETWORK=false UV_OFFLINE=1 PIP_NO_INDEX=1 PIP_FIND_LINKS=/opt/wheels UV_FIND_LINKS=/opt/wheels \\
     GOPROXY=file:///go/pkg/mod/cache/download GOSUMDB=off GOTOOLCHAIN=local \\
     HUSKY=0 LEFTHOOK=0 RUST_TEST_THREADS=8 CWCI_MAX_NODE_CPUS=8 \\
     timeout {gate_wf_timeout} /_rec/rs/Runner.Client \\
@@ -4821,6 +4822,7 @@ echo "[cwci-record-once] Zero-leak assertions PASSED (orphan baseline commit=1, 
             "--change", "ENV LEFTHOOK=0",
             "--change", "ENV COREPACK_ENABLE_STRICT=0",
             "--change", "ENV PIP_FIND_LINKS=/opt/wheels",
+            "--change", "ENV UV_FIND_LINKS=/opt/wheels",
             "--change", "ENV http_proxy=",
             "--change", "ENV https_proxy=",
             "--change", "ENV HTTP_PROXY=",
@@ -5253,6 +5255,7 @@ echo "[cwci-inc-repair] Thin overlay + zero-leak assertions PASSED."
             "--change", "ENV UV_OFFLINE=1",
             "--change", "ENV PIP_NO_INDEX=1",
             "--change", "ENV PIP_FIND_LINKS=/opt/wheels",
+            "--change", "ENV UV_FIND_LINKS=/opt/wheels",
             *(
                 [
                     "--change", f"ENV UV_DEFAULT_INDEX={ms['pypi_index']}",
@@ -5577,12 +5580,17 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
             _add_apt(DETERMINISTIC_CMD_APT_MAP[cmd_name], f"cmd:{cmd_name}")
     pnpm_full_cmd = (
         "mkdir -p /usr/local/lib/node_modules/pnpm /opt/npm-cache/pnpm-store && "
-        "(command -v pnpm >/dev/null 2>&1 || ("
-        "(curl -fsSL -m 25 https://registry.npmjs.org/pnpm/-/pnpm-10.10.0.tgz | tar -xzf - --strip-components=1 -C /usr/local/lib/node_modules/pnpm || "
-        "env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY curl -fsSL -m 25 https://registry.npmmirror.com/pnpm/-/pnpm-10.10.0.tgz | tar -xzf - --strip-components=1 -C /usr/local/lib/node_modules/pnpm) && "
+        "_pm_ver=$(sed -n 's/.*\"packageManager\"[[:space:]]*:[[:space:]]*\"pnpm@\\([0-9][0-9.]*\\).*/\\1/p' /tmp/inc_work/package.json 2>/dev/null | head -n1 || true) && "
+        "case \"$_pm_ver\" in 8) _pm_ver=8.15.9 ;; 9) _pm_ver=9.15.9 ;; 10|11|\"\") _pm_ver=10.10.0 ;; esac && "
+        "_cur_pnpm=$(pnpm --version 2>/dev/null || true) && "
+        "([ \"$_cur_pnpm\" = \"$_pm_ver\" ] || ("
+        "rm -rf /usr/local/lib/node_modules/pnpm/* && "
+        "(curl -fsSL -m 25 \"https://registry.npmjs.org/pnpm/-/pnpm-${_pm_ver}.tgz\" | tar -xzf - --strip-components=1 -C /usr/local/lib/node_modules/pnpm || "
+        "env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY curl -fsSL -m 25 \"https://registry.npmmirror.com/pnpm/-/pnpm-${_pm_ver}.tgz\" | tar -xzf - --strip-components=1 -C /usr/local/lib/node_modules/pnpm) && "
         "chmod +x /usr/local/lib/node_modules/pnpm/bin/pnpm.cjs /usr/local/lib/node_modules/pnpm/bin/pnpx.cjs && "
         "ln -sf /usr/local/lib/node_modules/pnpm/bin/pnpm.cjs /usr/local/bin/pnpm && "
-        "ln -sf /usr/local/lib/node_modules/pnpm/bin/pnpx.cjs /usr/local/bin/pnpx)) && "
+        "ln -sf /usr/local/lib/node_modules/pnpm/bin/pnpx.cjs /usr/local/bin/pnpx && "
+        "([ -e /opt/eco-cache/pnpm/pnpm ] && ln -sfn /usr/local/bin/pnpm /opt/eco-cache/pnpm/pnpm || true))) && "
         "for pdir in $(find /tmp/inc_work -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' -exec dirname {} \\; 2>/dev/null | sort -u | head -n 6); do "
         "(cd \"$pdir\" && NPM_CONFIG_OFFLINE=false npm_config_offline=false NPM_CONFIG_REGISTRY=https://registry.npmjs.org npm_config_registry=https://registry.npmjs.org "
         "pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || true) && "
@@ -5632,7 +5640,7 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         elif cmd_name in DETERMINISTIC_CMD_APT_MAP:
             pkg = DETERMINISTIC_CMD_APT_MAP[cmd_name]
             _add_apt(pkg, f"cmd:{cmd_name}->{pkg}")
-    if "ERR_PNPM_NO_OFFLINE_TARBALL" in ci_log and pnpm_full_cmd not in cmds:
+    if ("ERR_PNPM_NO_OFFLINE_TARBALL" in ci_log or "ERR_PNPM_LOCKFILE_CONFIG_MISMATCH" in ci_log) and pnpm_full_cmd not in cmds:
         cmds.append(pnpm_full_cmd)
         reasons.append("pnpm:offline-store")
     return apts[:10], cmds[:4], ", ".join(reasons[:6])

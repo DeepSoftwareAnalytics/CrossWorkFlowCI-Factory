@@ -461,6 +461,28 @@ def protected_hardci_env_tags(state_dir: Path) -> set[str]:
                     keep.add(val.strip())
     completed_tag_mtime: dict[str, float] = {}
     now = time.time()
+    # Unconditionally protect any task currently in `evaluation-status.json` `active` or live `harbor run`
+    # so Separate-Verifier `extract_baseline_from_image(spec.runner_image)` never loses its image mid-trial!
+    ev_status = _read_json(campaign / "evaluation-status.json", {})
+    live_eval_slugs: set[str] = set()
+    for item in ev_status.get("active", []):
+        jpath = str(item.get("jobs") or "")
+        if "/evidence/" in jpath:
+            live_eval_slugs.add(jpath.split("/evidence/", 1)[1].split("/", 1)[0])
+    live_harbor_pfxs = live_proc_harbor_prefixes()
+    if tasks_dir.is_dir():
+        for tdir in tasks_dir.iterdir():
+            if not tdir.is_dir():
+                continue
+            low_name = tdir.name.lower()
+            if tdir.name in live_eval_slugs or any(p == low_name or p.startswith(low_name[:28]) for p in live_harbor_pfxs):
+                vsp = _read_json(tdir / "tests" / "verify_spec.json", {})
+                if vsp.get("runner_image"):
+                    keep.add(str(vsp["runner_image"]))
+                lkd = _read_json(tdir / "environment.lock.json", {})
+                for k in ("image_tag", "image"):
+                    if isinstance(lkd.get(k), str) and lkd[k].strip():
+                        keep.add(lkd[k].strip())
     if tasks_dir.is_dir():
         for lock_file in tasks_dir.glob("*/environment.lock.json"):
             cfg = _read_json(lock_file, {})
@@ -515,7 +537,7 @@ def protected_hardci_env_tags(state_dir: Path) -> set[str]:
             fp = str(st.get("fingerprint") or "")
             if stopped_only and tag and st.get("state") in ("preparing_image", "building", "image_ready"):
                 keep.add(tag)
-            if st.get("state") in ("preparing_image", "building") and (now - float(st.get("started") or st.get("updated") or 0)) < 3600:
+            if st.get("state") in ("preparing_image", "building") and (now - float(st.get("started") or st.get("updated") or 0)) < 7200:
                 if tag:
                     keep.add(tag)
                 if fp:

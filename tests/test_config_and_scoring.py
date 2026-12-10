@@ -912,6 +912,38 @@ class LinterZeroTestProbeAndServicesTests(unittest.TestCase):
         self.assertIn("cmd:docker-exec-psql-sidecar", rsn2)
         self.assertIn("cmd:pnpm+store", rsn2)
 
+        apts3, cmds3, rsn3 = gha_packager._deterministic_missing_dep_repair(
+            "ERR_PNPM_LOCKFILE_CONFIG_MISMATCH Cannot proceed with the frozen installation."
+        )
+        self.assertEqual(apts3, [])
+        self.assertEqual(len(cmds3), 1)
+        self.assertIn("packageManager", cmds3[0])
+        self.assertIn("pnpm:offline-store", rsn3)
+
+    def test_gc_protects_active_evaluation_runner_image(self):
+        from cwci import gc
+        with tempfile.TemporaryDirectory() as td:
+            sdir = Path(td)
+            camp = sdir / "harbor-intake" / "campaign-100"
+            tdir = camp / "tasks" / "qdrant-qdrant-38a09c69-041072b4-4bbefbae9a-gha"
+            (tdir / "tests").mkdir(parents=True)
+            # Even if lock_file mtime is >5h old and status.json switched to a new rebuild tag:
+            old_ts = 1000000.0
+            lock_p = tdir / "environment.lock.json"
+            lock_p.write_text(json.dumps({"image_tag": "hardci-gha:a2a102e4821b920c8027", "image": "sha256:2178928cd73a"}))
+            import os
+            os.utime(lock_p, (old_ts, old_ts))
+            (tdir / "tests" / "verify_spec.json").write_text(json.dumps({"runner_image": "hardci-gha:a2a102e4821b920c8027"}))
+            (camp / "evaluation-status.json").write_text(json.dumps({
+                "active": [{
+                    "jobs": str(camp / "evidence" / "qdrant-qdrant-38a09c69-041072b4-4bbefbae9a-gha" / "evaluations" / "330bc722"),
+                    "role": "oracle",
+                }]
+            }))
+            kept = gc.protected_hardci_env_tags(sdir)
+            self.assertIn("hardci-gha:a2a102e4821b920c8027", kept)
+            self.assertIn("sha256:2178928cd73a", kept)
+
 
 if __name__ == "__main__":
     unittest.main()
