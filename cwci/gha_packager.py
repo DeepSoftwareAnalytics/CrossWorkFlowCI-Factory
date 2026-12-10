@@ -3524,13 +3524,16 @@ git config --system --add safe.directory '*' || true
 if [ -x /usr/bin/git ] && [ ! -e /usr/local/bin/git ]; then
   cat > /usr/local/bin/git <<'CWCI_GIT_TARBALL_SHIM'
 #!/bin/sh
-if [ "${{1:-}}" = "config" ]; then
-  case " $* " in
-    *" --global "*|*" --system "*|*" --file "*|*" -f "*|*" --get"*|*" --list"*|*" -l "*) ;;
-    *)
-      if ! /usr/bin/git rev-parse --git-dir >/dev/null 2>&1; then
-        exit 0
-      fi
+if ! /usr/bin/git rev-parse --git-dir >/dev/null 2>&1; then
+  case "${{1:-}}" in
+    status|diff)
+      exit 0
+      ;;
+    config)
+      case " $* " in
+        *" --global "*|*" --system "*|*" --file "*|*" -f "*|*" --get"*|*" --list"*|*" -l "*) ;;
+        *) exit 0 ;;
+      esac
       ;;
   esac
 fi
@@ -4615,13 +4618,16 @@ git config --system --add safe.directory '*' || true
 if [ -x /usr/bin/git ] && [ ! -e /usr/local/bin/git ]; then
   cat > /usr/local/bin/git <<'CWCI_GIT_TARBALL_SHIM'
 #!/bin/sh
-if [ "${{1:-}}" = "config" ]; then
-  case " $* " in
-    *" --global "*|*" --system "*|*" --file "*|*" -f "*|*" --get"*|*" --list"*|*" -l "*) ;;
-    *)
-      if ! /usr/bin/git rev-parse --git-dir >/dev/null 2>&1; then
-        exit 0
-      fi
+if ! /usr/bin/git rev-parse --git-dir >/dev/null 2>&1; then
+  case "${{1:-}}" in
+    status|diff)
+      exit 0
+      ;;
+    config)
+      case " $* " in
+        *" --global "*|*" --system "*|*" --file "*|*" -f "*|*" --get"*|*" --list"*|*" -l "*) ;;
+        *) exit 0 ;;
+      esac
       ;;
   esac
 fi
@@ -5132,13 +5138,16 @@ git config --system --add safe.directory '*' || true
 if [ -x /usr/bin/git ] && [ ! -e /usr/local/bin/git ]; then
   cat > /usr/local/bin/git <<'CWCI_GIT_TARBALL_SHIM'
 #!/bin/sh
-if [ "${{1:-}}" = "config" ]; then
-  case " $* " in
-    *" --global "*|*" --system "*|*" --file "*|*" -f "*|*" --get"*|*" --list"*|*" -l "*) ;;
-    *)
-      if ! /usr/bin/git rev-parse --git-dir >/dev/null 2>&1; then
-        exit 0
-      fi
+if ! /usr/bin/git rev-parse --git-dir >/dev/null 2>&1; then
+  case "${{1:-}}" in
+    status|diff)
+      exit 0
+      ;;
+    config)
+      case " $* " in
+        *" --global "*|*" --system "*|*" --file "*|*" -f "*|*" --get"*|*" --list"*|*" -l "*) ;;
+        *) exit 0 ;;
+      esac
       ;;
   esac
 fi
