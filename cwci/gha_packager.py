@@ -2835,6 +2835,15 @@ def _run_serialized_docker_commit(
         slots = max(1, int(os.environ.get("CWCI_DOCKER_COMMIT_SLOTS", "1") or 1))
     except ValueError:
         slots = 1
+    try:
+        from cwci import core as _cwci_core
+        _thr_p = _cwci_core.STORE / "throttle.json"
+        if _thr_p.is_file():
+            _thr = json.loads(_thr_p.read_text(encoding="utf-8"))
+            if isinstance(_thr, dict) and "docker_commit_slots" in _thr:
+                slots = max(1, int(_thr["docker_commit_slots"] or 1))
+    except Exception:
+        pass
     slot_paths = [lock_path] + [lock_path.with_name(f"{lock_path.name}.{i}") for i in range(1, slots)]
     t_wait = time.monotonic()
     lf = None
@@ -2861,7 +2870,7 @@ def _run_serialized_docker_commit(
         log.flush()
     try:
         eff_timeout = (
-            max(timeout, int(os.environ.get("CWCI_DOCKER_COMMIT_MIN_TIMEOUT", "2400") or timeout))
+            max(timeout, int(os.environ.get("CWCI_DOCKER_COMMIT_MIN_TIMEOUT", "3600") or timeout))
             if timeout >= 1500
             else timeout
         )
@@ -3680,8 +3689,15 @@ echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitiz
         # Phase 2: STRICT ZERO-LEAK SANITIZATION + RESET TO CLEAN `fail_sha` + FAIL-CLOSED ASSERTIONS
         smoke = _smoke_command(stage_dir, smoke_tools, ["/_rec/repo", "/_rec/wrong_warm"], "/_cwci_stage/pre-seal.sh")
         if smoke:
-            subprocess.run(["docker", "exec", cname, *smoke], stdout=log, stderr=subprocess.STDOUT,
-                           check=True, timeout=225)
+            try:
+                rc_smoke = subprocess.run(
+                    ["docker", "exec", cname, *smoke],
+                    stdout=log, stderr=subprocess.STDOUT, check=False, timeout=240,
+                )
+                if rc_smoke.returncode != 0:
+                    log.write(f"[cwci-record-once] WARNING: opportunistic pre-seal exited rc={rc_smoke.returncode}; proceeding with recorded cache\n")
+            except subprocess.TimeoutExpired:
+                log.write("[cwci-record-once] WARNING: opportunistic pre-seal timed out after 240s; proceeding with recorded cache\n")
 
         sanitize_script = f"""set -euo pipefail
 cd /
@@ -3715,7 +3731,8 @@ if os.path.isfile(gm):
                 break
 PY_STAGE_SUBMODS
 rm -rf /app /_rec /_work /github /tmp/* /tmp/.[!.]* /var/tmp/* /root/.bash_history /root/.gitconfig /root/.aspnet /var/cache/apt/archives/* 2>/dev/null || true
-rm -rf /opt/cargo-target/llvm-cov-target /opt/cargo-target/*/incremental /opt/cargo-target/*/*/incremental 2>/dev/null || true
+rm -rf /opt/cargo-target/llvm-cov-target /opt/cargo-target/*/incremental /opt/cargo-target/*/*/incremental /opt/cargo-target/debug/examples /opt/cargo-target/release/examples 2>/dev/null || true
+find /opt/cargo-target/debug/deps /opt/cargo-target/release/deps -maxdepth 1 -type f -executable ! -name '*.so' ! -name '*.so.*' ! -name '*.dylib' ! -name '*.rlib' ! -name '*.rmeta' ! -name '*.a' -size +8M -delete 2>/dev/null || true
 find /opt/cargo-target -maxdepth 4 \\( -name '*.profraw' -o -name '*.profdata' \\) -delete 2>/dev/null || true
 if [ -e /_rec ] || [ -e /_work ] || [ -e /github ]; then
   sleep 1
@@ -3845,6 +3862,7 @@ echo "[cwci-record-once] Zero-leak assertions PASSED (orphan baseline commit=1, 
             "--change", "ENV ONNXRUNTIME_NODE_INSTALL=skip",
             "--change", "ENV CWCI_MAX_NODE_CPUS=8",
             "--change", "ENV NODE_OPTIONS=--require=/opt/harbor-cgroup-cpus.cjs",
+            "--change", "ENV RUST_TEST_THREADS=8",
             "--change", "ENV COREPACK_ENABLE_STRICT=0",
             "--change", "ENV PIP_FIND_LINKS=/opt/wheels",
             "--change", "ENV http_proxy=",

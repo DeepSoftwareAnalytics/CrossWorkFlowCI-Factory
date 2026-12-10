@@ -1142,6 +1142,19 @@ jobs:
         self.assertIn("ENV CWCI_MAX_NODE_CPUS=8", gp_src)
         self.assertIn("ENV NODE_OPTIONS=--require=/opt/harbor-cgroup-cpus.cjs", gp_src)
 
+    def test_v784_nonfatal_preseal_cargo_target_slim_and_boost_lane(self):
+        from pathlib import Path
+        from cwci import cli
+        gp_src = (Path(__file__).resolve().parents[1] / "cwci" / "gha_packager.py").read_text(encoding="utf-8")
+        self.assertIn("opportunistic pre-seal timed out after 240s; proceeding with recorded cache", gp_src)
+        self.assertIn("-size +8M -delete", gp_src)
+        self.assertIn("ENV RUST_TEST_THREADS=8", gp_src)
+        self.assertIn("docker_commit_slots", gp_src)
+        args = cli.build_parser().parse_args(["image-build", "--follow", "--boost", "--lane", "2", "--workers", "4"])
+        self.assertTrue(args.boost)
+        self.assertEqual(args.lane, "2")
+        self.assertEqual(args.workers, 4)
+
 
 if __name__ == "__main__":
     import unittest

@@ -109,15 +109,21 @@ def cmd_model_build(args: argparse.Namespace) -> None:
 
 def cmd_image_build(args: argparse.Namespace) -> None:
     from cwci import auditor, packager
+    import re as _re
 
     auditor.STORE.mkdir(parents=True, exist_ok=True)
-    lock_name = "image-worker-boost.lock" if getattr(args, "boost", False) else "image-worker.lock"
+    lane = _re.sub(r"[^a-zA-Z0-9_-]", "", str(getattr(args, "lane", "") or "")).strip("_-")
+    if getattr(args, "boost", False):
+        lock_name = f"image-worker-boost-{lane}.lock" if lane else "image-worker-boost.lock"
+    else:
+        lock_name = f"image-worker-{lane}.lock" if lane else "image-worker.lock"
     with (auditor.STORE / lock_name).open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         packager.run_image_queue(
             args.follow,
             workers_override=getattr(args, "workers", 0) or None,
             boost=bool(getattr(args, "boost", False)),
+            lane=lane,
         )
 
 
@@ -284,6 +290,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_ib = sub.add_parser("image-build", help="Compile workflows and build offline Docker environments")
     s_ib.add_argument("--follow", action="store_true")
     s_ib.add_argument("--boost", action="store_true", help="Run supplemental non-disruptive build slots")
+    s_ib.add_argument("--lane", default="", help="Optional supplemental lane suffix for non-disruptive horizontal scaling")
     s_ib.add_argument("--workers", type=int, default=0)
     s_ib.set_defaults(func=cmd_image_build)
 

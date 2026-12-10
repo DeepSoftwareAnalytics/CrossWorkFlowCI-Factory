@@ -1770,11 +1770,12 @@ def _pair_evidence_prefix(row: dict) -> str:
     return f"{repo_slug}-{str(row.get('wrong') or '')[:8]}-{str(row.get('right') or '')[:8]}"
 
 
-def run_image_queue(follow, *, workers_override=None, boost=False):
+def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = ""):
     running, running_cats, seen = {}, {}, {}
     raw_w = int(workers_override) if workers_override else int(os.environ.get("HARDCI_BUILD_WORKERS", "6"))
     workers = min(24, max(1 if boost else 2, raw_w))
-    status_filename = "image-build-boost-status.json" if boost else "image-build-status.json"
+    lane_sfx = f"-{lane}" if lane else ""
+    status_filename = f"image-build-boost{lane_sfx}-status.json" if boost else f"image-build{lane_sfx}-status.json"
     prev_cpu = _read_proc_stat_cpu()
     last_cap = workers
     proxy_guard = _ProxyDispatchGuard()
