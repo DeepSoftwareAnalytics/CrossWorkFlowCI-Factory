@@ -1184,10 +1184,27 @@ jobs:
                     rm_calls.append(cmd)
                 return mock.Mock(returncode=0, stdout="sha256:deadbeef\n")
 
-            with mock.patch.dict(os.environ, {"HARDCI_IMAGE_ARCHIVE_DIR": str(arch_dir)}, clear=False), \
+            with mock.patch.dict(os.environ, {"HARDCI_IMAGE_ARCHIVE_DIR": str(arch_dir), "CWCI_REMOTE_IMAGE_VAULT": ""}, clear=False), \
                  mock.patch.object(packager.subprocess, "run", side_effect=fake_run):
                 packager.archive_and_reclaim_image({"image_tag": "hardci-gha:keepme123"}, "sha256:deadbeef", True, set())
             self.assertEqual(rm_calls, [])
+
+            # Also verify remote 22TB /mnt/sda vault sync triggers scp+mv when CWCI_REMOTE_IMAGE_VAULT is configured
+            vault_cmds = []
+
+            def fake_vault_run(cmd, **kw):
+                vault_cmds.append(cmd)
+                if isinstance(cmd, list) and len(cmd) >= 4 and cmd[0] == "ssh" and "test -s" in cmd[-1]:
+                    return mock.Mock(returncode=1, stdout="")
+                return mock.Mock(returncode=0, stdout="sha256:deadbeef\n")
+
+            with mock.patch.dict(
+                os.environ,
+                {"HARDCI_IMAGE_ARCHIVE_DIR": str(arch_dir), "CWCI_REMOTE_IMAGE_VAULT": "jiangty9-156-15:/mnt/sda/home/jiangty9/CrossWorkflowCIBench/images"},
+                clear=False,
+            ), mock.patch.object(packager.subprocess, "run", side_effect=fake_vault_run):
+                packager.archive_and_reclaim_image({"image_tag": "hardci-gha:keepme123"}, "sha256:deadbeef", True, set())
+            self.assertTrue(any(isinstance(c, list) and c[0] == "scp" for c in vault_cmds))
 
 
 if __name__ == "__main__":

@@ -2293,6 +2293,22 @@ def archive_and_reclaim_image(cfg, image_id, is_accepted, in_use_ids):
             else:
                 tmp.unlink(missing_ok=True)
                 return
+        # Automatically seal locally accepted task tarballs onto the remote 22TB /mnt/sda permanent vault
+        vault_spec = os.environ.get("CWCI_REMOTE_IMAGE_VAULT")
+        if vault_spec is None and os.environ.get("CWCI_KICKOFF_SERVER") == "local":
+            vault_spec = "jiangty9-156-15:/mnt/sda/home/jiangty9/CrossWorkflowCIBench/images"
+        if vault_spec and ":" in vault_spec and out.is_file() and out.stat().st_size >= 1024:
+            r_host, r_dir = vault_spec.split(":", 1)
+            r_target = f"{r_dir.rstrip('/')}/{out.name}"
+            r_tmp = f"{r_dir.rstrip('/')}/.{out.name}.{os.getpid()}.tmp"
+            chk_r = subprocess.run(["ssh", "-q", r_host, f"test -s {shlex.quote(r_target)}"], capture_output=True, timeout=20)
+            if chk_r.returncode != 0:
+                subprocess.run(["ssh", "-q", r_host, f"mkdir -p {shlex.quote(r_dir.rstrip('/'))}"], capture_output=True, timeout=20)
+                up = subprocess.run(["scp", "-q", str(out), f"{r_host}:{r_tmp}"], capture_output=True, timeout=900)
+                if up.returncode == 0:
+                    subprocess.run(["ssh", "-q", r_host, f"mv -f {shlex.quote(r_tmp)} {shlex.quote(r_target)}"], capture_output=True, timeout=30)
+                else:
+                    subprocess.run(["ssh", "-q", r_host, f"rm -f {shlex.quote(r_tmp)}"], capture_output=True, timeout=20)
         # Never delete live Docker images of accepted benchmark tasks by default (keep both live image + tar.gz backup).
         if os.environ.get("CWCI_RECLAIM_ACCEPTED_IMAGES", "0").strip().lower() not in ("1", "true", "yes"):
             return
