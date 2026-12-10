@@ -1,0 +1,1007 @@
+diff --git a/server/accounts.go b/server/accounts.go
+index 74af7df..205f833 100644
+--- a/server/accounts.go
++++ b/server/accounts.go
+@@ -3712,23 +3712,16 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
+ 	// checks at the end that mark imports of other accounts invalid.
+ 	a.cmu.Lock()
+ 
+-	// Enforce immutable account identity (Subject == a.Name) and the monotonic
+-	// PublicKey downgrade ratchet under the serialized claim lock.
++	// Enforce immutable account identity (Subject == a.Name) under the
++	// serialized claim lock.
+ 	a.mu.RLock()
+ 	accName := a.Name
+-	existingPrincipalPub := a.principalPub
+ 	accIssuer := a.Issuer
+ 	a.mu.RUnlock()
+ 	if ac.Subject != _EMPTY_ && ac.Subject != accName {
+ 		a.cmu.Unlock()
+ 		return ErrAccountValidation
+ 	}
+-	if existingPrincipalPub != _EMPTY_ && nkeys.Algorithm(existingPrincipalPub).IsPostQuantum() &&
+-		(ac.PublicKey == _EMPTY_ || !nkeys.Algorithm(ac.PublicKey).IsPostQuantum()) {
+-		a.cmu.Unlock()
+-		s.Errorf("Rejecting account claims update for %q: %v", accName, errAccountPublicKeyDowngrade)
+-		return errAccountPublicKeyDowngrade
+-	}
+ 	if ac.Issuer != _EMPTY_ {
+ 		accIssuer = ac.Issuer
+ 	}
+@@ -4340,7 +4333,7 @@ func (s *Server) updateAccountClaimsWithRefresh(a *Account, ac *jwt.AccountClaim
+ 	}
+ 
+ 	// Commit rawClaimJWT under a.cmu.Lock() right before releasing so concurrent
+-	// updates can never overwrite claimJWT with a rejected downgrade.
++	// updates stay consistent with the applied claims.
+ 	if rawClaimJWT != _EMPTY_ {
+ 		a.mu.Lock()
+ 		a.claimJWT = rawClaimJWT
+diff --git a/server/client_test.go b/server/client_test.go
+index a409a8f..995fb0e 100644
+--- a/server/client_test.go
++++ b/server/client_test.go
+@@ -5352,6 +5352,28 @@ func TestMaxConnectLineDefaults(t *testing.T) {
+ 	oPQ.Nkeys = []*NkeyUser{{Nkey: pqPub}}
+ 	setBaselineOptions(oPQ)
+ 	require_Equal(t, oPQ.MaxConnectLine, int32(MAX_CONNECT_LINE_SIZE))
++
++	// 5. Non-operator config-mode auth_callout with classical Ed25519 issuer/auth_users
++	// still defaults max_connect_line to 64 KiB so ML-DSA clients can connect to callout.
++	edAcc, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
++	require_NoError(t, err)
++	edAccPub, _ := edAcc.PublicKey()
++	edUser, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteUser, nkeys.AlgEd25519)
++	require_NoError(t, err)
++	edUserPub, _ := edUser.PublicKey()
++	oCallout := DefaultOptions()
++	oCallout.AuthCallout = &AuthCallout{
++		Issuer:    edAccPub,
++		AuthUsers: []string{edUserPub},
++	}
++	setBaselineOptions(oCallout)
++	require_Equal(t, oCallout.MaxConnectLine, int32(MAX_CONNECT_LINE_SIZE))
++
++	// 6. Explicit PQ algorithm in allowed_algorithms defaults max_connect_line to 64 KiB.
++	oAllowedPQ := DefaultOptions()
++	oAllowedPQ.AllowedAlgorithms = []string{"ML-DSA-44", "ed25519-nkey"}
++	setBaselineOptions(oAllowedPQ)
++	require_Equal(t, oAllowedPQ.MaxConnectLine, int32(MAX_CONNECT_LINE_SIZE))
+ }
+ 
+ func TestMaxConnectLineEnforcementAndReload(t *testing.T) {
+diff --git a/server/dirstore.go b/server/dirstore.go
+index b381aec..f531ef7 100644
+--- a/server/dirstore.go
++++ b/server/dirstore.go
+@@ -43,10 +43,7 @@ const (
+ )
+ 
+ // Returned if a delete is ignored, since the JWT was re-issued after it.
+-var (
+-	errJWTReissued               = errors.New("jwt was re-issued after the delete")
+-	errAccountPublicKeyDowngrade = errors.New("cannot downgrade post-quantum account public_key to classical")
+-)
++var errJWTReissued = errors.New("jwt was re-issued after the delete")
+ 
+ // validatePathExists checks that the provided path exists and is a dir if requested
+ func validatePathExists(path string, dir bool) (string, error) {
+@@ -100,44 +97,6 @@ type DirJWTStore struct {
+ 	changed    JWTChanged
+ 	deleted    JWTChanged
+ 	verify     func(claimJWT string) (*jwt.AccountClaims, error)
+-	pqAccounts map[string]struct{}
+-}
+-
+-func isAccountPQ(ac *jwt.AccountClaims) bool {
+-	return ac != nil && (nkeys.Algorithm(ac.PublicKey).IsPostQuantum() || nkeys.Algorithm(ac.Subject).IsPostQuantum())
+-}
+-
+-func (store *DirJWTStore) recordPQAccountLocked(publicKey string, ac *jwt.AccountClaims) {
+-	if !isAccountPQ(ac) {
+-		return
+-	}
+-	if store.pqAccounts == nil {
+-		store.pqAccounts = make(map[string]struct{})
+-	}
+-	store.pqAccounts[publicKey] = struct{}{}
+-}
+-
+-func (store *DirJWTStore) isPQAccountLocked(publicKey string) bool {
+-	if store.pqAccounts == nil {
+-		return false
+-	}
+-	_, ok := store.pqAccounts[publicKey]
+-	return ok
+-}
+-
+-func (store *DirJWTStore) writeTombstoneLocked(name, publicKey string, deletedAt int64, tombClaims *jwt.AccountClaims) error {
+-	tombClaims.Subject, tombClaims.IssuedAt = publicKey, deletedAt
+-	// The tombstone has no signature, since a deleted JWT must be re-issued anyway.
+-	header, _ := json.Marshal(jwt.Header{Type: jwt.TokenTypeJwt, Algorithm: jwt.AlgorithmNkey})
+-	payload, err := json.Marshal(tombClaims)
+-	if err != nil {
+-		return err
+-	}
+-	tombstone := base64.RawURLEncoding.EncodeToString(header) + "." + base64.RawURLEncoding.EncodeToString(payload) + "."
+-	if err := os.MkdirAll(filepath.Dir(name), defaultDirPerms); err != nil {
+-		return err
+-	}
+-	return os.WriteFile(name+deletedSuffix, []byte(tombstone), defaultFilePerms)
+ }
+ 
+ func newDir(dirPath string, create bool) (string, error) {
+@@ -473,16 +432,6 @@ func normalizeDirStoreKey(publicKey string) string {
+ 	return publicKey
+ }
+ 
+-func isAccountPublicKeyDowngrade(existing, incoming *jwt.AccountClaims) bool {
+-	if existing == nil || incoming == nil {
+-		return false
+-	}
+-	if existing.PublicKey == _EMPTY_ || !nkeys.Algorithm(existing.PublicKey).IsPostQuantum() {
+-		return false
+-	}
+-	return incoming.PublicKey == _EMPTY_ || !nkeys.Algorithm(incoming.PublicKey).IsPostQuantum()
+-}
+-
+ func (store *DirJWTStore) pathForKey(publicKey string) string {
+ 	if len(publicKey) < 2 || !nkeys.IsValidID(publicKey) {
+ 		return _EMPTY_
+@@ -552,11 +501,7 @@ func (store *DirJWTStore) write(path string, publicKey string, theJWT string) (b
+ 			}
+ 			// this write is an add, pick the least recently used value for removal
+ 			i := store.expiration.lru.Front().Value.(*jwtItem)
+-			evictPath := store.pathForKey(i.publicKey)
+-			if evAC, _ := readUnverified(evictPath); isAccountPQ(evAC) {
+-				store.recordPQAccountLocked(i.publicKey, evAC)
+-			}
+-			if err := os.Remove(evictPath); err != nil {
++			if err := os.Remove(store.pathForKey(i.publicKey)); err != nil {
+ 				return false, err
+ 			} else {
+ 				store.expiration.unTrack(i.publicKey)
+@@ -587,7 +532,6 @@ func (store *DirJWTStore) delete(publicKey string, deletedAt int64, deleted *jwt
+ 	if name == _EMPTY_ {
+ 		return fmt.Errorf("invalid public key")
+ 	}
+-	incoming := deleted
+ 	live, err := readUnverified(name)
+ 	if err != nil {
+ 		return err
+@@ -596,35 +540,30 @@ func (store *DirJWTStore) delete(publicKey string, deletedAt int64, deleted *jwt
+ 		if live.IssuedAt > deletedAt {
+ 			return errJWTReissued
+ 		}
+-		merged := *live
+-		if incoming != nil && isAccountPublicKeyDowngrade(incoming, &merged) {
+-			merged.PublicKey = incoming.PublicKey
+-		}
+-		deleted = &merged
++		deleted = live
+ 	}
+-	store.recordPQAccountLocked(publicKey, incoming)
+-	store.recordPQAccountLocked(publicKey, deleted)
+ 	if store.deleteType == RenameDeleted {
+ 		tomb, err := readUnverified(name + deletedSuffix)
+ 		if err != nil {
+ 			return err
+ 		}
+-		// Keep the latest delete, and upgrade an equal-timestamp classical tombstone
+-		// when the incoming/live claims carry a PQ PublicKey.
+-		upgradeEqualTomb := tomb != nil && tomb.IssuedAt == deletedAt && deleted != nil && isAccountPublicKeyDowngrade(deleted, tomb)
+-		if tomb == nil || tomb.IssuedAt < deletedAt || upgradeEqualTomb {
+-			if deleted == nil {
+-				deleted = tomb
+-			}
++		// Keep the latest delete.
++		if tomb == nil || tomb.IssuedAt < deletedAt {
+ 			if deleted == nil {
+ 				deleted = &jwt.AccountClaims{}
+ 			}
+-			tombClaims := *deleted
+-			if tomb != nil && isAccountPublicKeyDowngrade(tomb, &tombClaims) {
+-				tombClaims.PublicKey = tomb.PublicKey
++			deleted.Subject, deleted.IssuedAt = publicKey, deletedAt
++			// The tombstone has no signature, since a deleted JWT must be re-issued anyway.
++			header, _ := json.Marshal(jwt.Header{Type: jwt.TokenTypeJwt, Algorithm: jwt.AlgorithmNkey})
++			payload, err := json.Marshal(deleted)
++			if err != nil {
++				return err
++			}
++			tombstone := base64.RawURLEncoding.EncodeToString(header) + "." + base64.RawURLEncoding.EncodeToString(payload) + "."
++			if err := os.MkdirAll(filepath.Dir(name), defaultDirPerms); err != nil {
++				return err
+ 			}
+-			store.recordPQAccountLocked(publicKey, &tombClaims)
+-			if err := store.writeTombstoneLocked(name, publicKey, deletedAt, &tombClaims); err != nil {
++			if err := os.WriteFile(name+deletedSuffix, []byte(tombstone), defaultFilePerms); err != nil {
+ 				return err
+ 			}
+ 		}
+@@ -711,23 +650,7 @@ func (store *DirJWTStore) save(publicKey string, theJWT string) error {
+ 			return err
+ 		}
+ 	}
+-	// Monotonic PublicKey downgrade ratchet: never allow clearing a PQ PublicKey back to classical,
+-	// including across delete/reissue tombstones (RenameDeleted) and in-memory evictions.
+-	if existingAC, err := readUnverified(path); err != nil {
+-		store.Unlock()
+-		return err
+-	} else {
+-		store.recordPQAccountLocked(publicKey, existingAC)
+-		if isAccountPublicKeyDowngrade(existingAC, incomingAC) {
+-			store.Unlock()
+-			return errAccountPublicKeyDowngrade
+-		}
+-	}
+-	if store.isPQAccountLocked(publicKey) && !isAccountPQ(incomingAC) {
+-		store.Unlock()
+-		return errAccountPublicKeyDowngrade
+-	}
+-	if deleted, err := store.checkTombstone(path, incomingAC); err != nil {
++	if deleted, err := store.isDeleted(path, incomingAC.IssuedAt); err != nil {
+ 		store.Unlock()
+ 		return err
+ 	} else if deleted {
+@@ -735,9 +658,6 @@ func (store *DirJWTStore) save(publicKey string, theJWT string) error {
+ 		return fmt.Errorf("jwt was deleted, it must be re-issued")
+ 	}
+ 	changed, err := store.write(path, publicKey, theJWT)
+-	if err == nil {
+-		store.recordPQAccountLocked(publicKey, incomingAC)
+-	}
+ 	cb := store.changed
+ 	store.Unlock()
+ 	if changed && cb != nil {
+@@ -799,14 +719,6 @@ func (store *DirJWTStore) saveIfNewer(publicKey string, theJWT string) error {
+ 			// skip if it can't be decoded
+ 		} else {
+ 			existingJWT := existingUT.UnverifiedClaims().Claims()
+-			existingAC := decodeUnverified(string(existing))
+-			store.recordPQAccountLocked(publicKey, existingAC)
+-			existingIsPQ := isAccountPQ(existingAC)
+-			incomingIsPQ := isAccountPQ(incomingAC)
+-			if existingIsPQ && !incomingIsPQ {
+-				store.Unlock()
+-				return errAccountPublicKeyDowngrade
+-			}
+ 			if newJWT.Subject != publicKey {
+ 				store.Unlock()
+ 				return fmt.Errorf("jwt subject nkey and provided nkey do not match")
+@@ -815,39 +727,24 @@ func (store *DirJWTStore) saveIfNewer(publicKey string, theJWT string) error {
+ 				store.Unlock()
+ 				return fmt.Errorf("subject of existing and new jwt do not match")
+ 			}
+-			// Prefer PQ over classical before comparing iat so clusters converge to PQ
+-			// even when a lagging node saw a later-issued classical JWT.
+-			if !(incomingIsPQ && !existingIsPQ) {
+-				if existingJWT.IssuedAt > newJWT.IssuedAt {
+-					store.Unlock()
+-					return nil
+-				} else if existingJWT.IssuedAt == newJWT.IssuedAt && string(existing) >= theJWT {
+-					// Keep the same JWT on all servers, if issued in the same second.
+-					// The ID can't decide, it doesn't cover the account claims.
+-					store.Unlock()
+-					return nil
+-				}
++			if existingJWT.IssuedAt > newJWT.IssuedAt {
++				store.Unlock()
++				return nil
++			} else if existingJWT.IssuedAt == newJWT.IssuedAt && string(existing) >= theJWT {
++				// Keep the same JWT on all servers, if issued in the same second.
++				// The ID can't decide, it doesn't cover the account claims.
++				store.Unlock()
++				return nil
+ 			}
+ 		}
+ 	}
+-	if store.isPQAccountLocked(publicKey) && !isAccountPQ(incomingAC) {
+-		store.Unlock()
+-		return errAccountPublicKeyDowngrade
+-	}
+-	// Don't bring back an account that was deleted after this JWT was issued,
+-	// and preserve the PQ PublicKey downgrade ratchet across tombstones.
+-	if deleted, err := store.checkTombstone(path, incomingAC); err != nil {
++	// Don't bring back an account that was deleted after this JWT was issued.
++	if deleted, err := store.isDeleted(path, incomingAC.IssuedAt); err != nil || deleted {
+ 		store.Unlock()
+ 		return err
+-	} else if deleted {
+-		store.Unlock()
+-		return nil
+ 	}
+ 	cb := store.changed
+ 	changed, err := store.write(path, publicKey, theJWT)
+-	if err == nil {
+-		store.recordPQAccountLocked(publicKey, incomingAC)
+-	}
+ 	store.Unlock()
+ 	if err != nil {
+ 		return err
+@@ -857,17 +754,14 @@ func (store *DirJWTStore) saveIfNewer(publicKey string, theJWT string) error {
+ 	return nil
+ }
+ 
+-// checkTombstone checks any tombstone next to path for PQ PublicKey downgrade
+-// across RenameDeleted and whether the tombstone covers incomingAC.
+-func (store *DirJWTStore) checkTombstone(path string, incomingAC *jwt.AccountClaims) (bool, error) {
++// isDeleted returns whether the tombstone next to path covers a JWT issued at issuedAt.
++// A tombstone covers JWTs issued at or before the delete.
++func (store *DirJWTStore) isDeleted(path string, issuedAt int64) (bool, error) {
+ 	tomb, err := readUnverified(path + deletedSuffix)
+ 	if err != nil || tomb == nil {
+ 		return false, err
+ 	}
+-	if isAccountPublicKeyDowngrade(tomb, incomingAC) {
+-		return false, errAccountPublicKeyDowngrade
+-	}
+-	return incomingAC != nil && incomingAC.IssuedAt <= tomb.IssuedAt, nil
++	return issuedAt <= tomb.IssuedAt, nil
+ }
+ 
+ func xorAssign(lVal *[sha256.Size]byte, rVal [sha256.Size]byte) {
+@@ -1033,17 +927,6 @@ func (store *DirJWTStore) startExpiring(reCheck time.Duration, limit int64, evic
+ 			if pq.Len() > 0 {
+ 				if it := pq.heap[0]; it.expiration <= now {
+ 					path := store.pathForKey(it.publicKey)
+-					expAC, _ := readUnverified(path)
+-					if isAccountPQ(expAC) {
+-						store.recordPQAccountLocked(it.publicKey, expAC)
+-						if store.deleteType == RenameDeleted {
+-							tomb, _ := readUnverified(path + deletedSuffix)
+-							if tomb == nil || tomb.IssuedAt < expAC.IssuedAt || (tomb.IssuedAt == expAC.IssuedAt && isAccountPublicKeyDowngrade(expAC, tomb)) {
+-								tombClaims := *expAC
+-								_ = store.writeTombstoneLocked(path, it.publicKey, expAC.IssuedAt, &tombClaims)
+-							}
+-						}
+-					}
+ 					if err := os.Remove(path); err == nil {
+ 						heap.Pop(pq)
+ 						pq.unTrack(it.publicKey)
+diff --git a/server/dirstore_test.go b/server/dirstore_test.go
+index 00ecb97..b2c4726 100644
+--- a/server/dirstore_test.go
++++ b/server/dirstore_test.go
+@@ -1151,7 +1151,7 @@ func TestDirStoreMergeKeepsDeleted(t *testing.T) {
+ 	require_True(t, os.IsNotExist(err))
+ }
+ 
+-func TestDirStorePQPublicKeyDowngradeRatchet(t *testing.T) {
++func TestDirStorePQPrincipalRotationAndRollback(t *testing.T) {
+ 	opPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+ 	require_NoError(t, err)
+ 	accOld, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+@@ -1168,9 +1168,12 @@ func TestDirStorePQPublicKeyDowngradeRatchet(t *testing.T) {
+ 	require_NoError(t, err)
+ 	defer store.Close()
+ 
++	base := time.Now().UTC().Unix()
++
+ 	// 1. Classical account saved initially.
+ 	acOld := jwt.NewAccountClaims(accOldPub)
+ 	acOld.Name = "TENANT"
++	acOld.IssuedAt = base
+ 	oldJWT, err := acOld.Encode(opPQ)
+ 	require_NoError(t, err)
+ 	require_NoError(t, store.save(accOldPub, oldJWT))
+@@ -1179,33 +1182,37 @@ func TestDirStorePQPublicKeyDowngradeRatchet(t *testing.T) {
+ 	acP1 := jwt.NewAccountClaims(accOldPub)
+ 	acP1.Name = "TENANT"
+ 	acP1.PublicKey = accP1Pub
++	acP1.IssuedAt = base + 5
+ 	p1JWT, err := acP1.Encode(opPQ)
+ 	require_NoError(t, err)
+ 	require_NoError(t, store.save(accOldPub, p1JWT))
+ 
+-	// 3. Attempting to downgrade PublicKey back to "" via save() MUST fail!
+-	acDown := jwt.NewAccountClaims(accOldPub)
+-	acDown.Name = "TENANT"
+-	downJWT, err := acDown.Encode(opPQ)
+-	require_NoError(t, err)
+-	require_Error(t, store.save(accOldPub, downJWT), errAccountPublicKeyDowngrade)
+-
+-	// 4. Attempting to downgrade via saveIfNewer() with >= iat MUST fail!
+-	require_Error(t, store.saveIfNewer(accOldPub, downJWT), errAccountPublicKeyDowngrade)
+-
+-	// 5. PQ -> PQ rotation (P1 -> P2) succeeds cleanly!
++	// 3. PQ -> PQ rotation (P1 -> P2) succeeds cleanly.
+ 	acP2 := jwt.NewAccountClaims(accOldPub)
+ 	acP2.Name = "TENANT"
+ 	acP2.PublicKey = accP2Pub
++	acP2.IssuedAt = base + 10
+ 	p2JWT, err := acP2.Encode(opPQ)
+ 	require_NoError(t, err)
+ 	require_NoError(t, store.save(accOldPub, p2JWT))
+ 	loaded, err := store.load(accOldPub)
+ 	require_NoError(t, err)
+ 	require_Equal(t, loaded, p2JWT)
++
++	// 4. Operator-signed rollback (PublicKey cleared) with newer iat succeeds via saveIfNewer.
++	// jwt.Encode stamps IssuedAt with whole Unix seconds, so advance by >1s.
++	time.Sleep(1100 * time.Millisecond)
++	acBack := jwt.NewAccountClaims(accOldPub)
++	acBack.Name = "TENANT"
++	backJWT, err := acBack.Encode(opPQ)
++	require_NoError(t, err)
++	require_NoError(t, store.saveIfNewer(accOldPub, backJWT))
++	loaded, err = store.load(accOldPub)
++	require_NoError(t, err)
++	require_Equal(t, loaded, backJWT)
+ }
+ 
+-func TestDirStorePQTombstoneRatchetAndMergeResilience(t *testing.T) {
++func TestDirStoreMergeResilience(t *testing.T) {
+ 	opPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+ 	require_NoError(t, err)
+ 	opOther, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+@@ -1213,10 +1220,6 @@ func TestDirStorePQTombstoneRatchetAndMergeResilience(t *testing.T) {
+ 	opPQPub, _ := opPQ.PublicKey()
+ 	opPQID, _ := opPQ.ID()
+ 
+-	accOld, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+-	accOldPub, _ := accOld.PublicKey()
+-	accP1, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+-	accP1Pub, _ := accP1.PublicKey()
+ 	accGood, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+ 	accGoodPub, _ := accGood.PublicKey()
+ 	accGoodID, _ := accGood.ID()
+@@ -1228,36 +1231,8 @@ func TestDirStorePQTombstoneRatchetAndMergeResilience(t *testing.T) {
+ 	require_NoError(t, err)
+ 	defer store.Close()
+ 
+-	// 1. Save PQ-migrated account, delete with RenameDeleted tombstone, then try classical reissue -> MUST fail!
+-	acP1 := jwt.NewAccountClaims(accOldPub)
+-	acP1.Name = "MIG"
+-	acP1.PublicKey = accP1Pub
+-	p1JWT, err := acP1.Encode(opPQ)
+-	require_NoError(t, err)
+-	require_NoError(t, store.save(accOldPub, p1JWT))
+-	require_NoError(t, store.delete(accOldPub, time.Now().UTC().Unix()+1, nil))
+-
+-	acDown := jwt.NewAccountClaims(accOldPub)
+-	acDown.Name = "MIG"
+-	downJWT, err := acDown.Encode(opPQ)
+-	require_NoError(t, err)
+-	require_Error(t, store.save(accOldPub, downJWT), errAccountPublicKeyDowngrade)
+-	require_Error(t, store.saveIfNewer(accOldPub, downJWT), errAccountPublicKeyDowngrade)
+-
+-	// 1b. Peer tombstone gossip with newer IssuedAt and empty PublicKey MUST NOT
+-	//     overwrite local PQ tombstone PublicKey (monotonically preserves ratchet).
+-	peerStore, err := NewExpiringDirJWTStore(t.TempDir(), false, true, RenameDeleted, 0, 100, false, 0, nil)
+-	require_NoError(t, err)
+-	defer peerStore.Close()
+-	require_NoError(t, peerStore.delete(accOldPub, time.Now().UTC().Unix()+10, nil))
+-	peerPack, err := peerStore.Pack(-1)
+-	require_NoError(t, err)
+-	require_NoError(t, store.Merge(peerPack))
+-	require_Error(t, store.save(accOldPub, downJWT), errAccountPublicKeyDowngrade)
+-	require_Error(t, store.saveIfNewer(accOldPub, downJWT), errAccountPublicKeyDowngrade)
+-
+-	// 2. Merge with one untrusted/retired-issuer entry followed by a valid entry:
+-	//    Merge returns an error for the bad entry, AND still persists the valid entry!
++	// Merge with one untrusted/retired-issuer entry followed by a valid entry:
++	// Merge returns an error for the bad entry, AND still persists the valid entry!
+ 	store.verify = func(claimJWT string) (*jwt.AccountClaims, error) {
+ 		c, err := jwt.DecodeWithResolver(claimJWT, func(id string) (string, bool) {
+ 			if id == opPQID {
+@@ -1339,232 +1314,3 @@ func TestDirStoreClassicalAndPQRoundTrip(t *testing.T) {
+ 		})
+ 	}
+ }
+-
+-func TestDirStorePQTombstoneOfflineGossipUpgrade(t *testing.T) {
+-	opPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+-	require_NoError(t, err)
+-	accOld, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+-	require_NoError(t, err)
+-	accOldPub, _ := accOld.PublicKey()
+-	accP1, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+-	require_NoError(t, err)
+-	accP1Pub, _ := accP1.PublicKey()
+-
+-	base := time.Now().UTC().Unix()
+-
+-	// Stale classical JWT held by an offline node.
+-	acOld := jwt.NewAccountClaims(accOldPub)
+-	acOld.Name = "OLD"
+-	acOld.IssuedAt = base
+-	oldJWT, err := acOld.Encode(opPQ)
+-	require_NoError(t, err)
+-
+-	// Peer rotated the account to PQ and deleted it at base+10.
+-	acPQ := jwt.NewAccountClaims(accOldPub)
+-	acPQ.Name = "MIG"
+-	acPQ.PublicKey = accP1Pub
+-	acPQ.IssuedAt = base + 5
+-	pqJWT, err := acPQ.Encode(opPQ)
+-	require_NoError(t, err)
+-
+-	// Re-issued classical downgrade attempt at base+20.
+-	acDown := jwt.NewAccountClaims(accOldPub)
+-	acDown.Name = "DOWN"
+-	acDown.IssuedAt = base + 20
+-	downJWT, err := acDown.Encode(opPQ)
+-	require_NoError(t, err)
+-
+-	// Case 1: Rejoined offline node holds stale classical live JWT and merges peer's PQ tombstone.
+-	peerStore, err := NewExpiringDirJWTStore(t.TempDir(), false, true, RenameDeleted, 0, 100, false, 0, nil)
+-	require_NoError(t, err)
+-	defer peerStore.Close()
+-	require_NoError(t, peerStore.SaveAcc(accOldPub, pqJWT))
+-	require_NoError(t, peerStore.delete(accOldPub, base+10, nil))
+-	var pqTombPacks []string
+-	require_NoError(t, peerStore.packWalk(100, true, func(p string) {
+-		pqTombPacks = append(pqTombPacks, p)
+-	}))
+-	require_True(t, len(pqTombPacks) > 0)
+-
+-	rejoinDir := t.TempDir()
+-	rejoinStore, err := NewExpiringDirJWTStore(rejoinDir, false, true, RenameDeleted, 0, 100, false, 0, nil)
+-	require_NoError(t, err)
+-	require_NoError(t, rejoinStore.SaveAcc(accOldPub, oldJWT))
+-	for _, p := range pqTombPacks {
+-		require_NoError(t, rejoinStore.Merge(p))
+-	}
+-	// Rejoined node must reject classical downgrade immediately and after restart.
+-	require_Error(t, rejoinStore.save(accOldPub, downJWT), errAccountPublicKeyDowngrade)
+-	require_Error(t, rejoinStore.saveIfNewer(accOldPub, downJWT), errAccountPublicKeyDowngrade)
+-	rejoinStore.Close()
+-
+-	reopened, err := NewExpiringDirJWTStore(rejoinDir, false, true, RenameDeleted, 0, 100, false, 0, nil)
+-	require_NoError(t, err)
+-	defer reopened.Close()
+-	require_Error(t, reopened.save(accOldPub, downJWT), errAccountPublicKeyDowngrade)
+-
+-	// Case 2: Equal-timestamp classical tombstone is upgraded by incoming PQ tombstone.
+-	classicalTombStore, err := NewExpiringDirJWTStore(t.TempDir(), false, true, RenameDeleted, 0, 100, false, 0, nil)
+-	require_NoError(t, err)
+-	defer classicalTombStore.Close()
+-	require_NoError(t, classicalTombStore.SaveAcc(accOldPub, oldJWT))
+-	require_NoError(t, classicalTombStore.delete(accOldPub, base+10, nil))
+-	var classicalTombPacks []string
+-	require_NoError(t, classicalTombStore.packWalk(100, true, func(p string) {
+-		classicalTombPacks = append(classicalTombPacks, p)
+-	}))
+-	require_True(t, len(classicalTombPacks) > 0)
+-
+-	freshDir := t.TempDir()
+-	freshStore, err := NewExpiringDirJWTStore(freshDir, false, true, RenameDeleted, 0, 100, false, 0, nil)
+-	require_NoError(t, err)
+-	for _, p := range classicalTombPacks {
+-		require_NoError(t, freshStore.Merge(p))
+-	}
+-	for _, p := range pqTombPacks {
+-		require_NoError(t, freshStore.Merge(p))
+-	}
+-	require_Error(t, freshStore.save(accOldPub, downJWT), errAccountPublicKeyDowngrade)
+-	freshStore.Close()
+-
+-	freshReopened, err := NewExpiringDirJWTStore(freshDir, false, true, RenameDeleted, 0, 100, false, 0, nil)
+-	require_NoError(t, err)
+-	defer freshReopened.Close()
+-	require_Error(t, freshReopened.save(accOldPub, downJWT), errAccountPublicKeyDowngrade)
+-}
+-
+-func TestDirStorePQDowngradeRatchetOnExpiryAndLRUEviction(t *testing.T) {
+-	opPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+-	require_NoError(t, err)
+-	accOld, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+-	require_NoError(t, err)
+-	accOldPub, _ := accOld.PublicKey()
+-	accP1, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+-	require_NoError(t, err)
+-	accP1Pub, _ := accP1.PublicKey()
+-
+-	makePQJWT := func(exp int64) string {
+-		ac := jwt.NewAccountClaims(accOldPub)
+-		ac.Name = "MIG"
+-		ac.PublicKey = accP1Pub
+-		ac.Expires = exp
+-		tok, err := ac.Encode(opPQ)
+-		require_NoError(t, err)
+-		return tok
+-	}
+-	makeClassicalJWT := func() string {
+-		ac := jwt.NewAccountClaims(accOldPub)
+-		ac.Name = "DOWN"
+-		ac.IssuedAt = time.Now().UTC().Unix() + 60
+-		tok, err := ac.Encode(opPQ)
+-		require_NoError(t, err)
+-		return tok
+-	}
+-
+-	// 1. RenameDeleted with expiring PQ JWT writes a PQ tombstone that survives restart.
+-	dirRename := t.TempDir()
+-	sRename, err := NewExpiringDirJWTStore(dirRename, false, true, RenameDeleted, 0, 100, false, 50*time.Millisecond, nil)
+-	require_NoError(t, err)
+-	require_NoError(t, sRename.SaveAcc(accOldPub, makePQJWT(time.Now().UTC().Unix()+1)))
+-	checkFor(t, 4*time.Second, 50*time.Millisecond, func() error {
+-		if _, err := sRename.LoadAcc(accOldPub); err == nil {
+-			return fmt.Errorf("expected expired JWT to be removed")
+-		}
+-		return nil
+-	})
+-	downJWT := makeClassicalJWT()
+-	require_Error(t, sRename.save(accOldPub, downJWT), errAccountPublicKeyDowngrade)
+-	sRename.Close()
+-
+-	sRenameReopened, err := NewExpiringDirJWTStore(dirRename, false, true, RenameDeleted, 0, 100, false, 0, nil)
+-	require_NoError(t, err)
+-	defer sRenameReopened.Close()
+-	require_Error(t, sRenameReopened.save(accOldPub, downJWT), errAccountPublicKeyDowngrade)
+-
+-	// 2. HardDelete (CACHE TTL expiry) retains in-memory PQ ratchet while running.
+-	dirTTL := t.TempDir()
+-	sTTL, err := NewExpiringDirJWTStore(dirTTL, false, false, HardDelete, 100*time.Millisecond, 100, false, 50*time.Millisecond, nil)
+-	require_NoError(t, err)
+-	defer sTTL.Close()
+-	require_NoError(t, sTTL.SaveAcc(accOldPub, makePQJWT(0)))
+-	// Poll disk without calling LoadAcc so we do not refresh the TTL access timestamp.
+-	checkFor(t, 3*time.Second, 50*time.Millisecond, func() error {
+-		if _, err := os.Stat(filepath.Join(dirTTL, accOldPub+fileExtension)); !os.IsNotExist(err) {
+-			return fmt.Errorf("expected TTL-expired JWT file to be removed")
+-		}
+-		return nil
+-	})
+-	_, err = sTTL.LoadAcc(accOldPub)
+-	require_Error(t, err)
+-	require_Error(t, sTTL.save(accOldPub, downJWT), errAccountPublicKeyDowngrade)
+-	require_Error(t, sTTL.saveIfNewer(accOldPub, downJWT), errAccountPublicKeyDowngrade)
+-
+-	// 3. CACHE LRU eviction retains in-memory PQ ratchet while running.
+-	sLRU, err := NewExpiringDirJWTStore(t.TempDir(), false, false, HardDelete, 0, 1, true, 0, nil)
+-	require_NoError(t, err)
+-	defer sLRU.Close()
+-	require_NoError(t, sLRU.SaveAcc(accOldPub, makePQJWT(0)))
+-
+-	accOther, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+-	require_NoError(t, err)
+-	accOtherPub, _ := accOther.PublicKey()
+-	accOtherID, _ := accOther.ID()
+-	otherJWT, err := jwt.NewAccountClaims(accOtherPub).Encode(opPQ)
+-	require_NoError(t, err)
+-	require_NoError(t, sLRU.SaveAcc(accOtherID, otherJWT))
+-
+-	// First account was evicted by limit=1, yet classical downgrade must still be rejected.
+-	_, err = sLRU.LoadAcc(accOldPub)
+-	require_Error(t, err)
+-	require_Error(t, sLRU.save(accOldPub, downJWT), errAccountPublicKeyDowngrade)
+-	require_Error(t, sLRU.saveIfNewer(accOldPub, downJWT), errAccountPublicKeyDowngrade)
+-}
+-
+-func TestDirStoreMergePrefersPQOverNewerClassicalIAT(t *testing.T) {
+-	opPQ, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+-	require_NoError(t, err)
+-	accOld, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+-	require_NoError(t, err)
+-	accOldPub, _ := accOld.PublicKey()
+-	accP1, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+-	require_NoError(t, err)
+-	accP1Pub, _ := accP1.PublicKey()
+-
+-	base := time.Now().UTC().Unix()
+-	acPQ := jwt.NewAccountClaims(accOldPub)
+-	acPQ.Name = "PQ"
+-	acPQ.PublicKey = accP1Pub
+-	acPQ.IssuedAt = base
+-	pqJWT, err := acPQ.Encode(opPQ)
+-	require_NoError(t, err)
+-
+-	acClassicalNewer := jwt.NewAccountClaims(accOldPub)
+-	acClassicalNewer.Name = "CLASSICAL-NEWER"
+-	acClassicalNewer.IssuedAt = base + 30
+-	classicalJWT, err := acClassicalNewer.Encode(opPQ)
+-	require_NoError(t, err)
+-
+-	// Node A has classical JWT with newer iat; merging Node B's PQ JWT (older iat) must upgrade to PQ.
+-	storeA, err := NewExpiringDirJWTStore(t.TempDir(), false, true, RenameDeleted, 0, 100, false, 0, nil)
+-	require_NoError(t, err)
+-	defer storeA.Close()
+-	storeB, err := NewExpiringDirJWTStore(t.TempDir(), false, true, RenameDeleted, 0, 100, false, 0, nil)
+-	require_NoError(t, err)
+-	defer storeB.Close()
+-
+-	require_NoError(t, storeA.SaveAcc(accOldPub, classicalJWT))
+-	require_NoError(t, storeB.SaveAcc(accOldPub, pqJWT))
+-
+-	packB, err := storeB.Pack(-1)
+-	require_NoError(t, err)
+-	require_NoError(t, storeA.Merge(packB))
+-	gotA, err := storeA.LoadAcc(accOldPub)
+-	require_NoError(t, err)
+-	require_Equal(t, gotA, pqJWT)
+-
+-	// Reverse direction: Node B rejects classical downgrade even though classical iat is newer.
+-	require_Error(t, storeB.saveIfNewer(accOldPub, classicalJWT), errAccountPublicKeyDowngrade)
+-	gotB, err := storeB.LoadAcc(accOldPub)
+-	require_NoError(t, err)
+-	require_Equal(t, gotB, pqJWT)
+-}
+diff --git a/server/jwt_test.go b/server/jwt_test.go
+index 4b09333..cdabdbc 100644
+--- a/server/jwt_test.go
++++ b/server/jwt_test.go
+@@ -9937,7 +9937,7 @@ func TestJWTPQ2ColdSysBootstrapPolicy(t *testing.T) {
+ 	require_Error(t, err)
+ }
+ 
+-func TestJWTPQ2DowngradeRatchetAndPQOnlyAllowedAlgs(t *testing.T) {
++func TestJWTPQ2PrincipalRollbackAndPQOnlyAllowedAlgs(t *testing.T) {
+ 	opPQ, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteOperator, nkeys.AlgMLDSA44)
+ 	opPQPub, _ := opPQ.PublicKey()
+ 	oc := jwt.NewOperatorClaims(opPQPub)
+@@ -10004,17 +10004,18 @@ func TestJWTPQ2DowngradeRatchetAndPQOnlyAllowedAlgs(t *testing.T) {
+ 	}
+ 	require_Error(t, err)
+ 
+-	// Attempting to downgrade PublicKey != "" back to "" must be rejected.
+-	acDown := jwt.NewAccountClaims(accOldPub)
+-	acDown.Name = "MIG"
+-	acDownJWT, err := acDown.Encode(opPQ)
++	// Operator-signed rollback clearing PublicKey back to "" is accepted
++	// (nats-server trusts operator-signed account JWTs; allowed_algorithms
++	// enforces PQ-only client/issuer policy).
++	acBack := jwt.NewAccountClaims(accOldPub)
++	acBack.Name = "MIG"
++	acBackJWT, err := acBack.Encode(opPQ)
+ 	require_NoError(t, err)
+ 
+ 	acc, err := s.LookupAccount(accOldPub)
+ 	require_NoError(t, err)
+-	err = s.updateAccountWithClaimJWT(acc, acDownJWT)
+-	require_Error(t, err, errAccountPublicKeyDowngrade)
+-	require_Equal(t, acc.principalPublicKey(), accP1Pub)
++	require_NoError(t, s.updateAccountWithClaimJWT(acc, acBackJWT))
++	require_Equal(t, acc.principalPublicKey(), accOldPub)
+ }
+ 
+ func TestJWTPQ2ReviewerAuditRegressions(t *testing.T) {
+diff --git a/server/leafnode_test.go b/server/leafnode_test.go
+index 664bbe8..477b567 100644
+--- a/server/leafnode_test.go
++++ b/server/leafnode_test.go
+@@ -2800,7 +2800,7 @@ func TestLeafNodeRouteParseLSUnsub(t *testing.T) {
+ func TestLeafNodeOperatorBadCfg(t *testing.T) {
+ 	sysAcc, err := nkeys.CreateAccount()
+ 	require_NoError(t, err)
+-	sysAccPk, err := sysAcc.PublicKey()
++	sysAccPk, err := sysAcc.ID()
+ 	require_NoError(t, err)
+ 	tmpDir := t.TempDir()
+ 
+@@ -10494,6 +10494,8 @@ func TestLeafNodeCredFormatting(t *testing.T) {
+ 	require_NoError(t, err)
+ 	sysPK, err := sysKP.PublicKey()
+ 	require_NoError(t, err)
++	sysID, err := sysKP.ID()
++	require_NoError(t, err)
+ 
+ 	sys := jwt.NewAccountClaims(sysPK)
+ 	sys.Name = "SYS"
+@@ -10504,6 +10506,8 @@ func TestLeafNodeCredFormatting(t *testing.T) {
+ 	require_NoError(t, err)
+ 	aPK, err := aKP.PublicKey()
+ 	require_NoError(t, err)
++	aID, err := aKP.ID()
++	require_NoError(t, err)
+ 
+ 	ac := jwt.NewAccountClaims(aPK)
+ 	ac.Name = "A"
+@@ -10528,7 +10532,7 @@ func TestLeafNodeCredFormatting(t *testing.T) {
+ 			%s: %s
+ 		}
+ 		leaf { listen: 127.0.0.1:-1 }
+-	`, oJWT, sysPK, sysPK, sysJWT, aPK, aJWT)
++	`, oJWT, sysID, sysID, sysJWT, aID, aJWT)
+ 	conf := createConfFile(t, []byte(stmpl))
+ 	s, o := RunServerWithConfig(conf)
+ 	defer s.Shutdown()
+diff --git a/server/opts.go b/server/opts.go
+index ab1ac6e..ef5aea1 100644
+--- a/server/opts.go
++++ b/server/opts.go
+@@ -6404,8 +6404,8 @@ func setBaselineOptions(opts *Options) {
+ }
+ 
+ // optsNeedsLargeConnectLine reports whether the server configuration uses
+-// operator mode or any post-quantum NKey/XKey that requires larger CONNECT
+-// frames than the classical 4 KiB control-line default.
++// operator mode, auth callout, or any post-quantum NKey/XKey/algorithm that
++// requires larger CONNECT frames than the classical 4 KiB control-line default.
+ func optsNeedsLargeConnectLine(opts *Options) bool {
+ 	if opts == nil {
+ 		return false
+@@ -6413,6 +6413,14 @@ func optsNeedsLargeConnectLine(opts *Options) bool {
+ 	if len(opts.TrustedOperators) > 0 || len(opts.TrustedKeys) > 0 {
+ 		return true
+ 	}
++	if opts.AuthCallout != nil {
++		return true
++	}
++	for _, alg := range opts.AllowedAlgorithms {
++		if sa, ok := lookupSupportedAlgorithm(alg); ok && sa.nkeyAlg.IsPostQuantum() {
++			return true
++		}
++	}
+ 	for _, nk := range opts.Nkeys {
+ 		if nk != nil && nkeys.Algorithm(nk.Nkey).IsPostQuantum() {
+ 			return true
+@@ -6428,17 +6436,6 @@ func optsNeedsLargeConnectLine(opts *Options) bool {
+ 			}
+ 		}
+ 	}
+-	if opts.AuthCallout != nil {
+-		if nkeys.Algorithm(opts.AuthCallout.Issuer).IsPostQuantum() ||
+-			nkeys.Algorithm(opts.AuthCallout.XKey).IsPostQuantum() {
+-			return true
+-		}
+-		for _, u := range opts.AuthCallout.AuthUsers {
+-			if nkeys.Algorithm(u).IsPostQuantum() {
+-				return true
+-			}
+-		}
+-	}
+ 	return false
+ }
+ 
+diff --git a/server/opts_test.go b/server/opts_test.go
+index 5ddff12..e7e53ac 100644
+--- a/server/opts_test.go
++++ b/server/opts_test.go
+@@ -60,7 +60,7 @@ func TestDefaultOptions(t *testing.T) {
+ 		TLSTimeout:          float64(TLS_TIMEOUT) / float64(time.Second),
+ 		AuthTimeout:         float64(AUTH_TIMEOUT) / float64(time.Second),
+ 		MaxControlLine:      MAX_CONTROL_LINE_SIZE,
+-		MaxConnectLine:      MAX_CONNECT_LINE_SIZE,
++		MaxConnectLine:      MAX_CONTROL_LINE_SIZE,
+ 		MaxPayload:          MAX_PAYLOAD_SIZE,
+ 		MaxPending:          MAX_PENDING_SIZE,
+ 		WriteDeadline:       DEFAULT_FLUSH_DEADLINE,
+diff --git a/server/reload.go b/server/reload.go
+index 5a71345..c6ccb04 100644
+--- a/server/reload.go
++++ b/server/reload.go
+@@ -753,6 +753,21 @@ func (s *Server) enforceAllowedAlgorithmsAfterReload() {
+ 	for _, acc := range loadedAccs {
+ 		if !s.isAccountAllowedByPolicy(acc) {
+ 			acc.expired.Store(true)
++		} else if acc.expired.Load() {
++			acc.mu.RLock()
++			claimJWT := acc.claimJWT
++			acc.mu.RUnlock()
++			if claimJWT != _EMPTY_ {
++				if ac, _, err := s.verifyAccountClaims(claimJWT); err == nil && ac != nil {
++					// Skip if a newer claim update landed after our snapshot.
++					acc.mu.RLock()
++					unchanged := acc.claimJWT == claimJWT
++					acc.mu.RUnlock()
++					if unchanged {
++						acc.checkExpiration(&ac.ClaimsData)
++					}
++				}
++			}
+ 		}
+ 	}
+ 
+@@ -2961,22 +2976,8 @@ func (s *Server) reloadAuthorization(closeCallouts bool) {
+ 				accClaims, claimJWT, _ := s.fetchAccountClaims(accName)
+ 				if accClaims != nil {
+ 					if err := s.updateAccountWithClaimJWT(acc, claimJWT); err != nil {
+-						if errors.Is(err, errAccountPublicKeyDowngrade) {
+-							// Never delete a live PQ account or let a downgraded MEM resolver
+-							// preload overwrite it; restore the live JWT in the resolver.
+-							s.Errorf("Reloaded: rejecting downgraded preload for account %q: %v", accName, err)
+-							acc.mu.RLock()
+-							liveJWT := acc.claimJWT
+-							acc.mu.RUnlock()
+-							if liveJWT != _EMPTY_ {
+-								if mr, ok := s.AccountResolver().(*MemAccResolver); ok {
+-									_ = mr.Store(accName, liveJWT)
+-								}
+-							}
+-						} else {
+-							s.Noticef("Reloaded: deleting account [bad claims]: %q", accName)
+-							s.accounts.Delete(k)
+-						}
++						s.Noticef("Reloaded: deleting account [bad claims]: %q", accName)
++						s.accounts.Delete(k)
+ 					}
+ 				} else {
+ 					s.Noticef("Reloaded: deleting account [removed]: %q", accName)
+diff --git a/server/reload_test.go b/server/reload_test.go
+index b577902..390aca4 100644
+--- a/server/reload_test.go
++++ b/server/reload_test.go
+@@ -8749,7 +8749,7 @@ func TestReloadPQ2AuditRegressions(t *testing.T) {
+ 	ac.Name = "ACC"
+ 	ac.SigningKeys.Add(accSKPub)
+ 
+-	// Migrated classical->PQ account to also test MEM resolver downgrade ratchet on reload!
++	// Migrated classical->PQ account to also test MEM resolver reload with PQ principal!
+ 	accOld, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgEd25519)
+ 	accOldPub, _ := accOld.PublicKey()
+ 	accP1, _ := nkeys.CreatePairWithAlg(nkeys.PrefixByteAccount, nkeys.AlgMLDSA44)
+@@ -8855,20 +8855,22 @@ func TestReloadPQ2AuditRegressions(t *testing.T) {
+ 	})
+ 	require_True(t, ncSK.IsConnected())
+ 
+-	// Reload 2: tighten allowed_algorithms to PQ-only AND attempt classical downgrade of migAC in resolver_preload!
++	// Reload 2: tighten allowed_algorithms to PQ-only and verify:
+ 	// - Ed25519-activated stream import MUST stop delivering immediately!
+-	// - Downgraded migAC preload MUST NOT delete or downgrade the live PQ migAC account!
+-	migDownAC := jwt.NewAccountClaims(accOldPub)
+-	migDownAC.Name = "MIG"
+-	migDownJWT, err := migDownAC.Encode(opSK)
+-	require_NoError(t, err)
+-	require_NoError(t, os.WriteFile(confFile, []byte(render(migDownJWT, `allowed_algorithms: ["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"]`)), 0600))
++	// - Operator-signed MEM resolver_preload rollback updates the live account cleanly.
++	migBackAC := jwt.NewAccountClaims(accOldPub)
++	migBackAC.Name = "MIG"
++	migBackAC.SigningKeys.Add(migSKPub)
++	migBackAC.Exports = migAC.Exports
++	migBackJWT, err := migBackAC.Encode(opSK)
++	require_NoError(t, err)
++	require_NoError(t, os.WriteFile(confFile, []byte(render(migBackJWT, `allowed_algorithms: ["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"]`)), 0600))
+ 	require_NoError(t, s.Reload())
+ 
+-	// Live PQ migAC is preserved (not deleted, principalPublicKey still accP1Pub)!
++	// Live migAC reflects the operator-signed preload update (not deleted).
+ 	migLive, err := s.LookupAccount(accOldPub)
+ 	require_NoError(t, err)
+-	require_Equal(t, migLive.principalPublicKey(), accP1Pub)
++	require_Equal(t, migLive.principalPublicKey(), accOldPub)
+ 
+ 	// Ed25519-activated stream import no longer delivers!
+ 	require_NoError(t, ncMig.Publish("ed.msg", []byte("after-tighten")))
+@@ -9344,6 +9346,37 @@ func TestReloadUntrustedOperatorAndDisallowedAlgsInvalidateImports(t *testing.T)
+ 			// Service request from importer must now get no responders / timeout.
+ 			_, err = ncImp.Request("pub.svc", []byte("after"), 300*time.Millisecond)
+ 			require_Error(t, err)
++
++			// When allowed_algorithms is widened back via SIGHUP (without changing
++			// operator:), expAcc.expired must clear and both stream & service imports
++			// must work again immediately.
++			if mode == "tighten_allowed_algorithms" {
++				writeConf(opts.Port, `allowed_algorithms: ["ML-DSA-44", "ed25519-nkey"]`)
++				require_NoError(t, s.Reload())
++
++				require_False(t, expAcc.expired.Load())
++				_, err = s.LookupAccount(expPub)
++				require_NoError(t, err)
++
++				ncExp2, err := nats.Connect(s.ClientURL(), nats.UserCredentials(expCredsFile), nats.NoReconnect())
++				require_NoError(t, err)
++				defer ncExp2.Close()
++
++				_, err = ncExp2.Subscribe("pub.svc", func(m *nats.Msg) {
++					_ = m.Respond([]byte("restored"))
++				})
++				require_NoError(t, err)
++				require_NoError(t, ncExp2.Flush())
++
++				require_NoError(t, ncExp2.Publish("pub.stream.test", []byte("restored-stream")))
++				msg, err := subImp.NextMsg(2 * time.Second)
++				require_NoError(t, err)
++				require_Equal(t, string(msg.Data), "restored-stream")
++
++				resp, err := ncImp.Request("pub.svc", []byte("ping2"), 2*time.Second)
++				require_NoError(t, err)
++				require_Equal(t, string(resp.Data), "restored")
++			}
+ 		})
+ 	}
+ }
+diff --git a/server/server.go b/server/server.go
+index 969fd02..13cd0d6 100644
+--- a/server/server.go
++++ b/server/server.go
+@@ -1687,7 +1687,7 @@ func (s *Server) configureResolver() error {
+ 			}
+ 			for _, e := range entries {
+ 				if err := ar.Store(e.key, e.jwt); err != nil {
+-					if errors.Is(err, errAccountPublicKeyDowngrade) || errors.Is(err, errJWTReissued) {
++					if errors.Is(err, errJWTReissued) {
+ 						s.Warnf("Skipping preloaded account [%s]: %v", e.origKey, err)
+ 						continue
+ 					}
