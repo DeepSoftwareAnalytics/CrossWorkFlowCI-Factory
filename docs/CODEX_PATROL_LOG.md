@@ -1193,3 +1193,6 @@ origin/main 与双机代码均为 5adc40e。双机各 284 项单测全部通过�
 - 2026-12-10 16:27:01 UTC+08:00 | remote Fei-Craft/DS-Bot@ac3c2fe8..6607882a | filtered_out | repair=None feasible=None | fei-craft-ds-bot-ac3c2fe8-6607882a-9823c5c6cf-gha nop_offline_env_error nop=0.0 oracle=0.0
 
 - 2026-12-10 16:42:01 UTC+08:00 | published L/R 31/31 | builds 4/5 | unbuilt 62/133 | new unbuilt with source 52/123 | local free 87.0 GiB | eval containers 0 | alerts remote_admission_failures(1)
+
+- 2026-12-10 16:57:01 UTC+08:00 | published L/R 31/31 | builds 6/10 | unbuilt 62/132 | new unbuilt with source 52/122 | local free 71.0 GiB | eval containers 0 | alerts remote_admission_failures(1)
+- 2026-12-10 16:57:01 UTC+08:00 | local Local cleanup: stopped cwci-rec removed=0, free=71.0G
