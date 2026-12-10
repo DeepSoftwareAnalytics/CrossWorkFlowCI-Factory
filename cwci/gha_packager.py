@@ -2107,6 +2107,31 @@ def _pick_representative_linux_matrix_val(dim_key: str, vals: list[Any]) -> Any:
     return vals[0]
 
 
+def _dual_type_matrix_pin(pin_map: dict[str, list[Any]] | None) -> dict[str, list[Any]]:
+    """Include both str and int forms for integer matrix pins so frozen SafeLoader (`int`) & BaseLoader (`str`) both match."""
+    if not isinstance(pin_map, dict):
+        return {}
+    out: dict[str, list[Any]] = {}
+    for mk, vals in pin_map.items():
+        if mk == "include" or not isinstance(vals, list):
+            out[mk] = vals
+            continue
+        expanded: list[Any] = []
+        for v in vals:
+            if v not in expanded:
+                expanded.append(v)
+            if isinstance(v, str) and re.fullmatch(r"\d+", v.strip()):
+                iv = int(v.strip())
+                if iv not in expanded:
+                    expanded.append(iv)
+            elif isinstance(v, int) and not isinstance(v, bool):
+                sv = str(v)
+                if sv not in expanded:
+                    expanded.append(sv)
+        out[mk] = expanded
+    return out
+
+
 def extract_auto_matrix_pin(
     dest: Path,
     wf_names: list[str],
@@ -2220,7 +2245,7 @@ def extract_auto_matrix_pin(
                     if "include" not in pins:
                         pins["include"] = chosen_inc
 
-    return pins
+    return _dual_type_matrix_pin(pins)
 
 
 _NESTED_ACTION_USES_RE = re.compile(
@@ -6267,7 +6292,7 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
             "timeout_sec": int(max(840, MAX_VERIFIER_SEC - 120)),
         }
         if receipt.get("matrix_pin"):
-            verify_spec["matrix_pin"] = receipt["matrix_pin"]
+            verify_spec["matrix_pin"] = _dual_type_matrix_pin(receipt["matrix_pin"])
         if ot_count > 0:
             verify_spec["official_tests_tar"] = "/tests/official_tests.tar"
         (staging / "tests" / "verify_spec.json").write_text(

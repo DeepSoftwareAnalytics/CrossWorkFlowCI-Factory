@@ -1330,6 +1330,16 @@ jobs:
                 {"runs-on": "ubuntu-latest", "steps": [{"name": "Check Docker runtime", "run": "docker info"}]}
             )
         )
+        # 6) Integer shard `matrix_pin` dual-type compatibility with frozen SafeLoader (`v791`)
+        from cwci.gha_engine.normalizer import _filter_matrix_non_linux
+        dual_pin = gha_packager._dual_type_matrix_pin({"shard": ["2", "3"], "python-version": ["3.11"]})
+        self.assertEqual(dual_pin["shard"], ["2", 2, "3", 3])
+        self.assertEqual(dual_pin["python-version"], ["3.11"])
+        st_mat = {"matrix": {"shard": [1, 2, 3, 4, 5]}}
+        old_st, _ = _filter_matrix_non_linux(st_mat, matrix_pin={"shard": ["2", "3"]})
+        self.assertEqual(old_st["matrix"]["shard"], [1])  # proves legacy str-only bug!
+        new_st, _ = _filter_matrix_non_linux(st_mat, matrix_pin=dual_pin)
+        self.assertEqual(new_st["matrix"]["shard"], [2, 3])
 
 
 if __name__ == "__main__":
