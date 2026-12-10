@@ -2274,8 +2274,13 @@ def archive_and_reclaim_image(cfg, image_id, is_accepted, in_use_ids):
     if tag.startswith("hardci-gha:") and not is_accepted:
         # Leave rejected hardci-gha:* reclamation to gc.py's 10m repair window so FROM <prev_tag> hits cache
         return
-    insp = subprocess.run(["docker", "image", "inspect", "--format", "{{.Id}}", tag],
-                          capture_output=True, text=True)
+    try:
+        insp = subprocess.run(
+            ["docker", "image", "inspect", "--format", "{{.Id}}", tag],
+            capture_output=True, text=True, timeout=15,
+        )
+    except subprocess.TimeoutExpired:
+        return
     if insp.returncode:
         return
     if is_accepted:

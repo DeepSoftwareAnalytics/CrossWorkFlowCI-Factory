@@ -131,17 +131,14 @@ def cmd_image_build_one(_args: argparse.Namespace) -> None:
     from cwci import auditor, core, packager
 
     row = json.load(sys.stdin)
-    repo = str(row.get("repository") or "")
-    wrong = str(row.get("wrong") or "")
-    right = str(row.get("right") or "")
-    if repo and wrong and right and auditor.is_pair_published_in_harbor_tasks(repo, wrong, right):
+    if auditor.is_pair_published_in_harbor_tasks(row):
         return
     dest = auditor.directory(row, "builds")
     st_file = dest / "workflow-build" / "status.json"
     if not st_file.is_file():
         pol_p = auditor.STORE / "policy.json"
         pol = core.read(pol_p) if pol_p.is_file() else {}
-        if repo and wrong and right and not auditor.pair_in_runtime_shard(repo, wrong, right, pol):
+        if not auditor.pair_in_runtime_shard(row, pol):
             return
     dest.mkdir(parents=True, exist_ok=True)
     with (dest / "image-build.lock").open("a") as lock:
