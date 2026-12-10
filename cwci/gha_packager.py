@@ -789,10 +789,14 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
                 "printf 'manage-package-manager-versions=false\\nstore-dir=/opt/npm-cache/pnpm-store\\nminimum-release-age=0\\nverify-deps-before-run=false\\n' > /root/.config/pnpm/rc; "
                 "if ! command -v pnpm >/dev/null 2>&1 || [ ! -x /opt/eco-cache/pnpm/pnpm ]; then "
                 "_pmv=$(sed -n 's/.*\"packageManager\"[[:space:]]*:[[:space:]]*\"pnpm@\\([0-9][0-9.]*\\).*/\\1/p' package.json 2>/dev/null | head -n1 || true); "
-                "_pmv=\"${_pmv:-10}\"; "
-                "(timeout 90 npm install -g --prefix /opt/eco-cache/pnpm-global --registry=__CWCI_NPM_REGISTRY__ --force \"pnpm@$_pmv\" && ln -sfn /opt/eco-cache/pnpm-global/bin/pnpm /opt/eco-cache/pnpm/pnpm && ln -sfn /opt/eco-cache/pnpm/pnpm /usr/local/bin/pnpm) || "
-                "(timeout 90 npm install -g --prefix /opt/eco-cache/pnpm-global --force \"pnpm@$_pmv\" && ln -sfn /opt/eco-cache/pnpm-global/bin/pnpm /opt/eco-cache/pnpm/pnpm && ln -sfn /opt/eco-cache/pnpm/pnpm /usr/local/bin/pnpm) || "
-                "(timeout 90 npm install -g --prefix /opt/eco-cache/pnpm-global --registry=__CWCI_NPM_REGISTRY__ --force pnpm && ln -sfn /opt/eco-cache/pnpm-global/bin/pnpm /opt/eco-cache/pnpm/pnpm && ln -sfn /opt/eco-cache/pnpm/pnpm /usr/local/bin/pnpm) || "
+                "case \"$_pmv\" in 8) _pmv=8.15.9 ;; 9) _pmv=9.15.9 ;; 10|\"\") _pmv=10.27.0 ;; 11) _pmv=11.7.0 ;; 12) _pmv=12.28.0 ;; esac; "
+                "mkdir -p /usr/local/lib/node_modules/pnpm /opt/eco-cache/pnpm; "
+                "((curl -fsSL -m 25 \"__CWCI_NPM_REGISTRY__/pnpm/-/pnpm-${_pmv}.tgz\" | tar -xzf - --strip-components=1 -C /usr/local/lib/node_modules/pnpm) || "
+                "(curl -fsSL -m 25 \"https://registry.npmjs.org/pnpm/-/pnpm-${_pmv}.tgz\" | tar -xzf - --strip-components=1 -C /usr/local/lib/node_modules/pnpm)) && "
+                "chmod +x /usr/local/lib/node_modules/pnpm/bin/pnpm.cjs /usr/local/lib/node_modules/pnpm/bin/pnpx.cjs && "
+                "ln -sfn /usr/local/lib/node_modules/pnpm/bin/pnpm.cjs /usr/local/bin/pnpm && "
+                "ln -sfn /usr/local/lib/node_modules/pnpm/bin/pnpx.cjs /usr/local/bin/pnpx && "
+                "ln -sfn /usr/local/bin/pnpm /opt/eco-cache/pnpm/pnpm || "
                 "corepack enable || true; fi; "
                 "export PATH=\"/opt/eco-cache/pnpm:$PATH\"; "
                 "for _pl in $(find . -maxdepth 3 -name pnpm-lock.yaml -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' 2>/dev/null | sort | head -n 6); do "
@@ -925,10 +929,7 @@ fi""")
     )
     lines.append(
         "if [ ! -x /opt/eco-cache/pnpm/pnpm ] && command -v pnpm >/dev/null 2>&1; then "
-        "mkdir -p /opt/eco-cache/pnpm; _pbin=$(command -v pnpm); "
-        "if [ -f \"$_pbin\" ] && [ \"$_pbin\" != \"/opt/eco-cache/pnpm/pnpm\" ]; then "
-        "timeout 90 npm install -g --prefix /opt/eco-cache/pnpm-global --registry=__CWCI_NPM_REGISTRY__ --force pnpm && "
-        "ln -sfn /opt/eco-cache/pnpm-global/bin/pnpm /opt/eco-cache/pnpm/pnpm || true; fi; fi"
+        "mkdir -p /opt/eco-cache/pnpm && ln -sfn \"$(command -v pnpm)\" /opt/eco-cache/pnpm/pnpm || true; fi"
     )
     lines.append("exit 0")
     return "\n".join(lines).replace("__CWCI_NPM_REGISTRY__", npm_registry) + "\n"
@@ -3705,7 +3706,9 @@ if find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*
   case "$_pnpm_tgz" in
     8) _pnpm_tgz="8.15.9" ;;
     9) _pnpm_tgz="9.15.9" ;;
-    10|11|"") _pnpm_tgz="10.10.0" ;;
+    10|"") _pnpm_tgz="10.27.0" ;;
+    11) _pnpm_tgz="11.7.0" ;;
+    12) _pnpm_tgz="12.28.0" ;;
   esac
   mkdir -p /usr/local/lib/node_modules/pnpm
   if (curl -fsSL -m 25 "https://registry.npmjs.org/pnpm/-/pnpm-${{_pnpm_tgz}}.tgz" | tar -xzf - --strip-components=1 -C /usr/local/lib/node_modules/pnpm) \\
@@ -4567,6 +4570,20 @@ if os.path.isfile(gm):
                 shutil.copytree(src, dst, symlinks=True, dirs_exist_ok=True, ignore=shutil.ignore_patterns('.git'))
                 break
 PY_STAGE_SUBMODS
+if [ -f /_rec/repo/package.json ]; then
+  _pm_pin=$(sed -n 's/.*"packageManager"[[:space:]]*:[[:space:]]*"pnpm@\\([0-9][0-9.]*\\).*/\\1/p' /_rec/repo/package.json 2>/dev/null | head -n1 || true)
+  case "$_pm_pin" in 8) _pm_pin=8.15.9 ;; 9) _pm_pin=9.15.9 ;; 10) _pm_pin=10.27.0 ;; 11) _pm_pin=11.7.0 ;; 12) _pm_pin=12.28.0 ;; esac
+  if [ -n "$_pm_pin" ] && [ "$(pnpm --version 2>/dev/null || true)" != "$_pm_pin" ]; then
+    rm -rf /usr/local/lib/node_modules/pnpm && mkdir -p /usr/local/lib/node_modules/pnpm /opt/eco-cache/pnpm
+    if (curl -fsSL -m 25 "https://registry.npmjs.org/pnpm/-/pnpm-${{_pm_pin}}.tgz" | tar -xzf - --strip-components=1 -C /usr/local/lib/node_modules/pnpm) \\
+       || (env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY curl -fsSL -m 25 "https://registry.npmmirror.com/pnpm/-/pnpm-${{_pm_pin}}.tgz" | tar -xzf - --strip-components=1 -C /usr/local/lib/node_modules/pnpm); then
+      chmod +x /usr/local/lib/node_modules/pnpm/bin/pnpm.cjs /usr/local/lib/node_modules/pnpm/bin/pnpx.cjs 2>/dev/null || true
+      ln -sfn /usr/local/lib/node_modules/pnpm/bin/pnpm.cjs /usr/local/bin/pnpm
+      ln -sfn /usr/local/lib/node_modules/pnpm/bin/pnpx.cjs /usr/local/bin/pnpx 2>/dev/null || true
+      ln -sfn /usr/local/bin/pnpm /opt/eco-cache/pnpm/pnpm 2>/dev/null || true
+    fi
+  fi
+fi
 rm -rf /app /_rec /_work /github /tmp/* /tmp/.[!.]* /var/tmp/* /root/.bash_history /root/.gitconfig /root/.aspnet /var/cache/apt/archives/* 2>/dev/null || true
 rm -rf /opt/cargo-target/llvm-cov-target /opt/cargo-target/*/incremental /opt/cargo-target/*/*/incremental /opt/cargo-target/debug/examples /opt/cargo-target/release/examples 2>/dev/null || true
 find /opt/cargo-target/debug/deps /opt/cargo-target/release/deps -maxdepth 1 -type f -executable ! -name '*.so' ! -name '*.so.*' ! -name '*.dylib' ! -name '*.rlib' ! -name '*.rmeta' ! -name '*.a' -size +8M -delete 2>/dev/null || true
@@ -5581,7 +5598,7 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
     pnpm_full_cmd = (
         "mkdir -p /usr/local/lib/node_modules/pnpm /opt/npm-cache/pnpm-store && "
         "_pm_ver=$(sed -n 's/.*\"packageManager\"[[:space:]]*:[[:space:]]*\"pnpm@\\([0-9][0-9.]*\\).*/\\1/p' /tmp/inc_work/package.json 2>/dev/null | head -n1 || true) && "
-        "case \"$_pm_ver\" in 8) _pm_ver=8.15.9 ;; 9) _pm_ver=9.15.9 ;; 10|11|\"\") _pm_ver=10.10.0 ;; esac && "
+        "case \"$_pm_ver\" in 8) _pm_ver=8.15.9 ;; 9) _pm_ver=9.15.9 ;; 10|\"\") _pm_ver=10.27.0 ;; 11) _pm_ver=11.7.0 ;; 12) _pm_ver=12.28.0 ;; esac && "
         "_cur_pnpm=$(pnpm --version 2>/dev/null || true) && "
         "([ \"$_cur_pnpm\" = \"$_pm_ver\" ] || ("
         "rm -rf /usr/local/lib/node_modules/pnpm/* && "
