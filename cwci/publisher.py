@@ -49,7 +49,44 @@ def is_single_job_non_sidecar_task(task_dir: Path) -> bool:
     else:
         vspec_jobs = 0
     jobs_cnt = max(len(plan_list), vspec_jobs)
-    has_svcs = bool(vspec.get("service_images")) or any(bool(j.get("services")) for j in plan_list)
+    has_svcs = (
+        bool(vspec.get("service_images"))
+        or bool(vspec.get("service_image_overrides"))
+        or any(bool(j.get("services")) for j in plan_list)
+    )
+    if (bool(vspec) or bool(plan_list)) and wfs_cnt < 2 and jobs_cnt < 2 and not has_svcs:
+        # Engine B stores YAML job keys in `verify_spec.json` (`{"test-python.yml": ["test-python"]}`),
+        # where 1 YAML job key may expand to >=2 matrix shards (e.g. polars 7-Python matrix) or define `services:`.
+        mp = vspec.get("matrix_pin")
+        if isinstance(mp, dict) and any(isinstance(v, list) and len(v) >= 2 for v in mp.values()):
+            jobs_cnt = max(jobs_cnt, 2)
+        scope_p_raw = ((lock.get("coverage") or {}).get("scope_file") or "").strip()
+        if jobs_cnt < 2 and not has_svcs and scope_p_raw and Path(scope_p_raw).is_file():
+            try:
+                sdoc = json.loads(Path(scope_p_raw).read_bytes())
+                wrong_wfs = (sdoc.get("workflows") or {}).get("wrong") or {}
+                kept_wf_names = {Path(w).name for w in (raw_wfs if isinstance(raw_wfs, (list, tuple)) else ())}
+                expanded = 0
+                for wf_rel, wf_info in wrong_wfs.items():
+                    wf_bn = Path(wf_rel).name
+                    if kept_wf_names and wf_bn not in kept_wf_names:
+                        continue
+                    kept_jkeys = set(jobs_map.get(wf_bn) or ()) if isinstance(jobs_map, dict) else set()
+                    for jk, jinfo in ((wf_info or {}).get("jobs") or {}).items():
+                        if kept_jkeys and jk not in kept_jkeys:
+                            continue
+                        if not isinstance(jinfo, dict):
+                            continue
+                        if jinfo.get("services"):
+                            has_svcs = True
+                        mat = [
+                            m for m in (jinfo.get("matrix") or ())
+                            if isinstance(m, dict) and m.get("disposition") != "exclude"
+                        ]
+                        expanded += max(1, len(mat))
+                jobs_cnt = max(jobs_cnt, expanded)
+            except Exception:
+                pass
     return (bool(vspec) or bool(plan_list)) and wfs_cnt < 2 and jobs_cnt < 2 and not has_svcs
 
 

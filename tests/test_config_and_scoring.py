@@ -928,6 +928,40 @@ class LinterZeroTestProbeAndServicesTests(unittest.TestCase):
         self.assertIn("UV_FROZEN", cmds4[0])
         self.assertIn("uv:offline-frozen-shim", rsn4)
 
+    def test_multi_matrix_and_sidecar_gha_task_not_classified_single_job(self):
+        from cwci.publisher import is_single_job_non_sidecar_task
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            scope_p = root / "scope.json"
+            scope_p.write_text(json.dumps({
+                "workflows": {
+                    "wrong": {
+                        ".github/workflows/test-python.yml": {
+                            "jobs": {
+                                "test-python": {
+                                    "matrix": [
+                                        {"values": {"py": "3.11"}, "disposition": "retain"},
+                                        {"values": {"py": "3.12"}, "disposition": "retain"},
+                                        {"values": {"py": "3.13"}, "disposition": "exclude"},
+                                    ]
+                                }
+                            }
+                        }
+                    }
+                }
+            }))
+            tdir = root / "pola-rs-polars-b8bacd1c-gha"
+            (tdir / "tests").mkdir(parents=True)
+            (tdir / "tests" / "verify_spec.json").write_text(json.dumps({
+                "workflows": ["test-python.yml"],
+                "jobs": {"test-python.yml": ["test-python"]},
+            }))
+            (tdir / "environment.lock.json").write_text(json.dumps({
+                "engine": "gha-runner",
+                "coverage": {"scope_file": str(scope_p)},
+            }))
+            self.assertFalse(is_single_job_non_sidecar_task(tdir))
+
     def test_gc_protects_active_evaluation_runner_image(self):
         from cwci import gc
         with tempfile.TemporaryDirectory() as td:

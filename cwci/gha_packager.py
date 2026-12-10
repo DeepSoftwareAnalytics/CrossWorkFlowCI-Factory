@@ -2277,7 +2277,7 @@ def select_auxiliary_workflows(
             continue
         if CLOUD_WORKFLOW_FILE_RE.search(wf_base) or CLOUD_JOB_NAME_RE.search(wf_f.stem):
             continue
-        if re.search(r"dependency[-_ ]?range|lowest[-_ ]?direct|minimum[-_ ]?direct|flatpak|appimage|zizmor|emscripten|pyodide|vale|spell|typos|link[-_ ]?check|cache[-_ ]?warmup|cache[-_ ]?cleanup|cleanup[-_ ]?cache", wf_base, re.I):
+        if re.search(r"dependency[-_ ]?range|lowest[-_ ]?direct|minimum[-_ ]?direct|flatpak|appimage|zizmor|emscripten|pyodide|vale|spell|typos|link[-_ ]?check|cache[-_ ]?warmup|cache[-_ ]?cleanup|cleanup[-_ ]?cache|canary|bundle[-_ ]?size", wf_base, re.I):
             continue
         wtxt = wf_f.read_text(encoding="utf-8", errors="replace")
         if check_workflow_offline_infeasible(wtxt):
@@ -3524,7 +3524,26 @@ git config --system --add safe.directory '*' || true
 if [ -x /usr/bin/git ] && [ ! -e /usr/local/bin/git ]; then
   cat > /usr/local/bin/git <<'CWCI_GIT_TARBALL_SHIM'
 #!/bin/sh
-if ! /usr/bin/git rev-parse --git-dir >/dev/null 2>&1; then
+if /usr/bin/git rev-parse --git-dir >/dev/null 2>&1; then
+  if [ "${{GITHUB_ACTIONS:-}}" = "true" ] || [ "${{CI:-}}" = "true" ]; then
+    if ! /usr/bin/git rev-parse --verify -q refs/remotes/origin/main >/dev/null 2>&1; then
+      /usr/bin/git update-ref refs/remotes/origin/main HEAD 2>/dev/null || true
+    fi
+    if [ "${{1:-}}" = "status" ]; then
+      case " $* " in
+        *" --porcelain"*)
+          /usr/bin/git "$@" | grep -vE '^.. \\.github/(actions|workflows)/' || true
+          exit 0
+          ;;
+      esac
+    fi
+    if [ "${{1:-}}" = "fetch" ]; then
+      case " $* " in
+        *origin*main*) exit 0 ;;
+      esac
+    fi
+  fi
+else
   case "${{1:-}}" in
     status|diff)
       exit 0
@@ -4618,7 +4637,26 @@ git config --system --add safe.directory '*' || true
 if [ -x /usr/bin/git ] && [ ! -e /usr/local/bin/git ]; then
   cat > /usr/local/bin/git <<'CWCI_GIT_TARBALL_SHIM'
 #!/bin/sh
-if ! /usr/bin/git rev-parse --git-dir >/dev/null 2>&1; then
+if /usr/bin/git rev-parse --git-dir >/dev/null 2>&1; then
+  if [ "${{GITHUB_ACTIONS:-}}" = "true" ] || [ "${{CI:-}}" = "true" ]; then
+    if ! /usr/bin/git rev-parse --verify -q refs/remotes/origin/main >/dev/null 2>&1; then
+      /usr/bin/git update-ref refs/remotes/origin/main HEAD 2>/dev/null || true
+    fi
+    if [ "${{1:-}}" = "status" ]; then
+      case " $* " in
+        *" --porcelain"*)
+          /usr/bin/git "$@" | grep -vE '^.. \\.github/(actions|workflows)/' || true
+          exit 0
+          ;;
+      esac
+    fi
+    if [ "${{1:-}}" = "fetch" ]; then
+      case " $* " in
+        *origin*main*) exit 0 ;;
+      esac
+    fi
+  fi
+else
   case "${{1:-}}" in
     status|diff)
       exit 0
@@ -5138,7 +5176,26 @@ git config --system --add safe.directory '*' || true
 if [ -x /usr/bin/git ] && [ ! -e /usr/local/bin/git ]; then
   cat > /usr/local/bin/git <<'CWCI_GIT_TARBALL_SHIM'
 #!/bin/sh
-if ! /usr/bin/git rev-parse --git-dir >/dev/null 2>&1; then
+if /usr/bin/git rev-parse --git-dir >/dev/null 2>&1; then
+  if [ "${{GITHUB_ACTIONS:-}}" = "true" ] || [ "${{CI:-}}" = "true" ]; then
+    if ! /usr/bin/git rev-parse --verify -q refs/remotes/origin/main >/dev/null 2>&1; then
+      /usr/bin/git update-ref refs/remotes/origin/main HEAD 2>/dev/null || true
+    fi
+    if [ "${{1:-}}" = "status" ]; then
+      case " $* " in
+        *" --porcelain"*)
+          /usr/bin/git "$@" | grep -vE '^.. \\.github/(actions|workflows)/' || true
+          exit 0
+          ;;
+      esac
+    fi
+    if [ "${{1:-}}" = "fetch" ]; then
+      case " $* " in
+        *origin*main*) exit 0 ;;
+      esac
+    fi
+  fi
+else
   case "${{1:-}}" in
     status|diff)
       exit 0
