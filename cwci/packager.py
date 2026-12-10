@@ -1602,8 +1602,10 @@ def _adaptive_worker_cap(
     floor = min(base_workers, max(1, min_workers))
     if iowait_pct >= 28.0 or load_per_cpu >= 1.25:
         return floor
-    if iowait_pct >= 15.0 or load_per_cpu >= 0.85:
+    if iowait_pct >= 22.0 or load_per_cpu >= 0.95:
         return max(floor, base_workers // 2)
+    if iowait_pct >= 15.0 or load_per_cpu >= 0.85:
+        return max(floor, (base_workers * 3) // 4)
     return base_workers
 
 
