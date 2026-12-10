@@ -4887,9 +4887,40 @@ def build_gha_image(
         save(receipt, out)
         return out
 
+    _rt_policy = read(auditor.STORE / "policy.json") if (auditor.STORE / "policy.json").is_file() else {}
+    if (
+        _rt_policy.get("strict_non_priority_hard_gate")
+        and not row.get("salvage_override")
+        and row["repository"].casefold() not in auditor.hard_priority_repos(_rt_policy)
+    ):
+        _np_ntf = int(row.get("non_test_files_count") or 0)
+        _np_ntl = int(row.get("non_test_lines_count") or 0)
+        _np_tl = int(row.get("test_lines_count") or 0)
+        _np_hard = bool(
+            row.get("multi_failed_jobs")
+            or len(row.get("workflows") or ()) >= 2
+            or row.get("has_service_sidecar")
+            or (_np_tl == 0 and _np_ntl >= 80)
+            or (_np_ntf >= 8 and _np_ntl >= 350)
+        )
+        if not _np_hard:
+            out = dict(
+                pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
+                recipe="gha-runner", state="filtered_out", gha_prefiltered_v6=True,
+                reason=f"prebuild_non_priority_single_job_easy ({_np_ntf}F/{_np_ntl}L, single-job non-priority repo)",
+                updated=time.time(),
+            )
+            save(receipt, out)
+            return out
+
+    _inc_sib: bool | None = (
+        bool(_rt_policy["include_siblings"])
+        if "include_siblings" in _rt_policy
+        else None
+    )
     optional_siblings: dict[str, list[str]] = {}
     primary_wfs, jobs_map, historical_fragments = select_target_workflows_and_jobs(
-        dest, row, candidates, scope, optional_siblings_out=optional_siblings,
+        dest, row, candidates, scope, include_siblings=_inc_sib, optional_siblings_out=optional_siblings,
     )
     # Apply Rule 6.3 pruned optional sibling jobs (strictly constrained to optional_siblings; never removes required jobs)
     pruned_siblings = repair_doc.get("prune_sibling_jobs") or {}
@@ -4969,7 +5000,11 @@ def build_gha_image(
 
     # Align with ci-bench-test v2: do not force unrelated auxiliary workflows by default (keep all failing workflows in primary_wfs)
     pruned_aux = set(repair_doc.get("prune_aux_workflows") or ())
-    max_aux_cfg = int(os.environ.get("CWCI_GHA_MAX_AUX_WORKFLOWS", "0") or 0)
+    max_aux_cfg = (
+        int(_rt_policy["max_aux_workflows"])
+        if "max_aux_workflows" in _rt_policy
+        else int(os.environ.get("CWCI_GHA_MAX_AUX_WORKFLOWS", "0") or 0)
+    )
     aux_wfs, aux_jobs = select_auxiliary_workflows(dest, primary_wfs, max_aux=max_aux_cfg, max_jobs_per_aux=2)
     aux_wfs = [w for w in aux_wfs if w not in pruned_aux]
     for awf in list(aux_wfs):

@@ -1885,6 +1885,22 @@ def run_image_queue(follow, *, workers_override=None, boost=False):
                 block_reason = flaky_blocked.get(row["repository"].casefold(), "")
                 if block_reason and not block_reason.startswith(("flaky_semantic", "repeated_eval_failures")):
                     continue
+                if (
+                    hard_policy.get("strict_non_priority_hard_gate")
+                    and not is_salvage
+                    and row["repository"].casefold() not in hard_priority_repos(hard_policy)
+                ):
+                    _np_ntf = int(row.get("non_test_files_count") or 0)
+                    _np_ntl = int(row.get("non_test_lines_count") or 0)
+                    _np_tl = int(row.get("test_lines_count") or 0)
+                    if not (
+                        row.get("multi_failed_jobs")
+                        or len(row.get("workflows") or ()) >= 2
+                        or row.get("has_service_sidecar")
+                        or (_np_tl == 0 and _np_ntl >= 80)
+                        or (_np_ntf >= 8 and _np_ntl >= 350)
+                    ):
+                        continue
                 key = pair_key(row)
                 dest = directory(row, "builds")
                 accepted = STORE / CAMPAIGN_NAME / "accepted" / row["repository"].replace("/", "__") / (row["right"]+".json")

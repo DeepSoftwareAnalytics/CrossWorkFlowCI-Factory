@@ -2066,8 +2066,23 @@ def collect(*, publish=True):
         )
         nt_lines = int(row.get("non_test_lines_count") or 0)
         nt_files = int(row.get("non_test_files_count") or 0)
+        t_lines = int(row.get("test_lines_count") or 0)
         streak = int(row.get("fail_streak", 1) or 1)
-        if queue == "build_ready" and row.get("single_file_core") and int(row.get("non_test_files_count", 2) or 0) == 1:
+        is_priority_hard_salvage = bool(
+            policy.get("salvage_priority_hard_override")
+            and row["repository"].casefold() in policy_priority_repos
+            and (
+                (nt_files >= 4 and nt_lines >= 60)
+                or (nt_files >= 2 and nt_lines >= 110)
+                or bool(row.get("multi_failed_jobs"))
+                or bool(row.get("has_service_sidecar"))
+                or (t_lines == 0 and nt_lines >= 35 and nt_files >= 1)
+                or (streak >= 2 and nt_files >= 2 and nt_lines >= 55)
+            )
+        )
+        if is_priority_hard_salvage and queue != "excluded_coverage_removed":
+            queue = "build_ready"
+        if queue == "build_ready" and not is_priority_hard_salvage and row.get("single_file_core") and int(row.get("non_test_files_count", 2) or 0) == 1:
             chain_len = len(set((rev or {}).get("dependency_chain") or ()))
             if chain_len < 3:
                 queue = "excluded_simple"
@@ -2105,7 +2120,7 @@ def collect(*, publish=True):
                 queue = "excluded_simple"
         # Hard floor on non-accepted build_ready tasks: block tiny tasks even if LLM said hard,
         # while preserving verdaccio-caliber (127L) and sea-orm-caliber (56L, golden) monsters.
-        if queue == "build_ready" and pair_key(row) not in accepted_keys and (nt_lines > 0 or nt_files > 0):
+        if queue == "build_ready" and not is_priority_hard_salvage and pair_key(row) not in accepted_keys and (nt_lines > 0 or nt_files > 0):
             _hf_v2_f = hard_funnel_v2_enabled(policy)
             meets_ultra_floor = bool(
                 (nt_lines >= 150 and nt_files >= 4)

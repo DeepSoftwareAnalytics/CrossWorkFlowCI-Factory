@@ -4230,6 +4230,52 @@ jobs:
         pkg_src = (Path(__file__).resolve().parents[1] / "cwci" / "packager.py").read_text(encoding="utf-8")
         self.assertIn("last_comp_ver = cur_comp_ver", pkg_src)
 
+    def test_v776_multijob_siblings_salvage_and_stranger_hard_gate(self) -> None:
+        from cwci import gha_packager
+
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td)
+            wf_dir = dest / "wrong" / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "ci.yml").write_text(
+                "name: CI\n"
+                "on: [pull_request]\n"
+                "jobs:\n"
+                "  test:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: pytest\n"
+                "  lint:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: ruff check .\n",
+                encoding="utf-8",
+            )
+            row = {"repository": "pydantic/monty", "workflows": {".github/workflows/ci.yml": "cand.json"}}
+            cands = [{
+                "workflows": [{
+                    "workflow": ".github/workflows/ci.yml",
+                    "fault_jobs": [{"name": "test", "conclusion": "failure"}],
+                }],
+            }]
+            opt: dict[str, list[str]] = {}
+            wfs_off, jmap_off, _ = gha_packager.select_target_workflows_and_jobs(
+                dest, row, cands, {}, include_siblings=False, optional_siblings_out=opt
+            )
+            self.assertEqual(jmap_off.get("ci.yml"), ["test"])
+            opt2: dict[str, list[str]] = {}
+            wfs_on, jmap_on, _ = gha_packager.select_target_workflows_and_jobs(
+                dest, row, cands, {}, include_siblings=True, optional_siblings_out=opt2
+            )
+            self.assertEqual(sorted(jmap_on.get("ci.yml") or []), ["lint", "test"])
+            self.assertEqual(opt2.get("ci.yml"), ["lint"])
+
+        aud_src = (Path(__file__).resolve().parents[1] / "cwci" / "auditor.py").read_text(encoding="utf-8")
+        self.assertIn("salvage_priority_hard_override", aud_src)
+        gp_src = (Path(__file__).resolve().parents[1] / "cwci" / "gha_packager.py").read_text(encoding="utf-8")
+        self.assertIn("prebuild_non_priority_single_job_easy", gp_src)
+        self.assertIn('bool(_rt_policy["include_siblings"])', gp_src)
+
 
 if __name__ == "__main__":
     unittest.main()
