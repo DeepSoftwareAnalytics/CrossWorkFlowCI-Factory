@@ -1851,9 +1851,14 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                     active_heavy += 1
                 for cat_id in running_cats.get(running_key) or ():
                     active_cats[cat_id] = active_cats.get(cat_id, 0) + 1
-            max_heavy_compile = int(
-                os.environ.get("CWCI_MAX_HEAVY_COMPILE_SLOTS", str(max(1, effective_workers // 5))) or max(1, effective_workers // 5)
-            )
+            _hc_override = throttle.get("max_heavy_compile_slots", hard_policy.get("max_heavy_compile_slots"))
+            if _hc_override is not None:
+                max_heavy_compile = max(1, int(_hc_override))
+            else:
+                max_heavy_compile = int(
+                    os.environ.get("CWCI_MAX_HEAVY_COMPILE_SLOTS", str(max(1, effective_workers // 3)))
+                    or max(1, effective_workers // 3)
+                )
             sibling_ready_cache: dict[str, bool] = {}
             pass
             flaky_blocked = blocked_repos(STORE.parent)
@@ -2041,10 +2046,17 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                     repo_cap = hard_repo_max_accepted(repo_name, hard_policy)
                     if not is_hard_priority:
                         repo_cap = max(repo_cap, 3 if has_warm_sib else 2)
+                    is_fast_000_gene = (
+                        not is_heavy
+                        and (multi_jobs or item[3] >= 2)
+                        and (t_lines == 0 or nt_files >= 3 or disjoint_ratio >= 0.35)
+                    )
                     return (
                         active_repos.get(repo_name, 0) >= repo_cap,
                         bool(item[5]),
                         not is_hard_priority,
+                        is_heavy and has_fast_pending and active_heavy >= max(1, max_heavy_compile - 1),
+                        not is_fast_000_gene if has_fast_pending else False,
                         false_green_trap_priority_rank(r),
                         hard_multi_job_priority_tier(
                             r,
@@ -2056,10 +2068,9 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                         r.get("kickoff_priority", 1000),
                         not r.get("golden_domain") if dispatch_count % 5 < 4 else False,
                         item[4],
-                        is_heavy and has_fast_pending and active_heavy >= max(1, max_heavy_compile - 1),
                         diff_tier,
                         min_cat_active,
-                        -(float(r.get("hard_score", r.get("priority_score", 0.0))) + hard_topology_dispatch_bonus(r) + (15.0 if has_warm_sib else 0.0)),
+                        -(float(r.get("hard_score", r.get("priority_score", 0.0))) + hard_topology_dispatch_bonus(r) + (15.0 if has_warm_sib else 0.0) + (20.0 if is_fast_000_gene else 0.0)),
                         -min(streak, 6),
                         -nt_lines,
                         item[3],
@@ -2538,12 +2549,15 @@ def run_eval_queue(cli, follow, workers=6):
                 if prior_exec_errs >= 3:
                     reclaimable.append((cfg, cfg["image"], False))
                     continue
-                # Parallel nop + oracle for gha-runner (2x wall-clock speedup on admission) when enabled;
-                # fallback to two-stage nop-first gating when CWCI_PARALLEL_NOP_ORACLE=0 or legacy engine.
-                parallel_nop_oracle = (
-                    cfg.get("engine") == "gha-runner"
-                    and os.environ.get("CWCI_PARALLEL_NOP_ORACLE", "1") == "1"
-                )
+                # Two-stage nop-first short-circuit by default (`CWCI_PARALLEL_NOP_ORACLE=0`):
+                # run 1-pass `nop` first and only spend 2-pass `oracle` slots when `nop == "ok"`.
+                # Can still opt into parallel nop + oracle via `CWCI_PARALLEL_NOP_ORACLE=1` or `throttle.json`.
+                _par_cfg = throttle.get("parallel_nop_oracle")
+                if _par_cfg is None:
+                    _par_flag = os.environ.get("CWCI_PARALLEL_NOP_ORACLE", "0").strip().lower() in ("1", "true", "yes")
+                else:
+                    _par_flag = bool(_par_cfg)
+                parallel_nop_oracle = cfg.get("engine") == "gha-runner" and _par_flag
                 nop_receipt = jobs / "nop.json"
                 if parallel_nop_oracle:
                     if nop_receipt.exists() and not retryable(nop_receipt):
@@ -2563,6 +2577,8 @@ def run_eval_queue(cli, follow, workers=6):
                             if oracle_in_flight:
                                 in_use_ids.add(cfg["image"])
                                 continue
+                            if (jobs, "oracle") in active or (jobs, "oracle") in inherited or (jobs / "oracle").is_dir():
+                                cleanup_trial_containers(jobs / "oracle")
                             finalize(task, jobs, cfg, campaign)
                             reclaimable.append((cfg, cfg["image"], accepted.exists()))
                             continue
@@ -2600,7 +2616,8 @@ def run_eval_queue(cli, follow, workers=6):
                     if key not in active and key not in inherited and key not in seen_cand_keys:
                         seen_cand_keys.add(key)
                         target = Path(cfg["developer_task"]) if agent == "developer" else task
-                        candidates.append((pair[0], len(plan) or 999, task.name, key, target, agent, jobs))
+                        est_eval_jobs = len(cfg.get("target_job_names") or ()) or len(plan) or 999
+                        candidates.append((pair[0], est_eval_jobs, task.name, key, target, agent, jobs))
             for rec_cfg, rec_id, rec_acc in reclaimable:
                 archive_and_reclaim_image(rec_cfg, rec_id, rec_acc, in_use_ids)
             target_reached = campaign_target_reached(STORE)
@@ -2658,8 +2675,9 @@ def run_eval_queue(cli, follow, workers=6):
                     repo_load[repo] = repo_load.get(repo, 0) + 1
             while len(active) + len(inherited) < effective_workers and candidates:
                 candidates.sort(key=lambda item: (
-                    task_priorities.get(item[2], 1000),
                     item[5] == "nop",
+                    item[5] == "nop" and _is_heavy_compile_repo(item[0]),
+                    task_priorities.get(item[2], 1000),
                     item[0].casefold() in accepted_repos,
                     item[5] == "nop" and repo_load.get(item[0], 0) > 0,
                     failed_repo_counts.get(item[0].casefold(), 0) >= 2,

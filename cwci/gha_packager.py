@@ -1324,6 +1324,8 @@ def generate_gha_dockerfile(
     ]
     if "rust" in tools:
         env_lines.append("ENV RUSTUP_HOME=/usr/local/rustup")
+        env_lines.append("ENV CARGO_PROFILE_DEV_DEBUG=0")
+        env_lines.append("ENV CARGO_PROFILE_TEST_DEBUG=0")
     if "java" in tools:
         env_lines.append("ENV JAVA_HOME=/opt/java/openjdk")
     if "python" in tools:
@@ -1433,12 +1435,45 @@ RELEVANT_LIGHT_WF_RE = re.compile(
 )
 
 
+REDUNDANT_DRAG_SIBLING_RE = re.compile(
+    r"(?:^|[-_\s/()])(?:coverage|cov|codecov|llvm-cov|bench|benchmark|benchmarks|sdist|wheel|wheels|"
+    r"cluster-\d+|fuzz|fuzzing|soak|stress|nightly|miri|asan|tsan|msan|ubsan|sanitizer|valgrind|mutation)(?:$|[-_\s/()])",
+    re.I,
+)
+
+
 def _is_heavy_compile_job(jid: str, jdef: Any) -> bool:
     """Return True if a non-primary sibling/auxiliary job performs slow full compilation or heavy E2E."""
     if not isinstance(jdef, dict):
         return False
     blob = yaml.safe_dump({jid: jdef}, sort_keys=False)
     return bool(HEAVY_COMPILE_AUX_RE.search(blob))
+
+
+def _is_redundant_drag_sibling_job(jid: str, jdef: Any) -> bool:
+    """Return True if an optional non-failing sibling is a slow duplicate pass (coverage/bench/sdist/cluster-N/sanitizer)."""
+    if not isinstance(jdef, dict):
+        return False
+    jdisp = str(jdef.get("name") or jid)
+    if REDUNDANT_DRAG_SIBLING_RE.search(jid) or REDUNDANT_DRAG_SIBLING_RE.search(jdisp):
+        return True
+    steps_blob = yaml.safe_dump(jdef.get("steps") or [], sort_keys=False)
+    if re.search(r"\b(?:cargo\s+llvm-cov|pytest\s+[^\n]*--cov\b[^\n]*--cov-fail-under|hyperfine|pytest-benchmark)\b", steps_blob, re.I):
+        if re.search(r"(?:coverage|cov|bench)", f"{jid} {jdisp}", re.I):
+            return True
+    return False
+
+
+def _sibling_heterogeneity_rank(jid: str, jdef: Any) -> tuple[int, str]:
+    """Order optional siblings so fast orthogonal checks (lint/typecheck/build/unit) are retained first."""
+    label = f"{jid} {(jdef.get('name') or '') if isinstance(jdef, dict) else ''}".lower()
+    if re.search(r"\b(?:lint|clippy|fmt|format|prettier|eslint|ruff|flake8|typecheck|mypy|pyright|tsc|vet|check|style)\b", label):
+        return (0, jid)
+    if re.search(r"\b(?:build|compile|worker|nmctl|cli)\b", label):
+        return (1, jid)
+    if re.search(r"\b(?:unit|test|tests|pytest|vitest|jest)\b", label):
+        return (2, jid)
+    return (3, jid)
 
 
 def _is_job_offline_sibling_candidate(jid: str, jdef: Any) -> bool:
@@ -1802,22 +1837,33 @@ def select_target_workflows_and_jobs(
                             fanin_optional.add(d)
                         stack.append(d)
 
-            # Retain up to 5 offline-feasible sibling Linux jobs (tests, lint, typecheck, multi-DB, build)
-            # so cross-job regressions and seesaw side effects are strictly caught by the Verifier.
+            # Retain core heterogeneous offline-feasible sibling Linux jobs (lint, typecheck, build, tests)
+            # while pruning duplicate drag passes (coverage/bench/sdist/cluster-N) and capping total jobs
+            # so 3-pass verification (`nop` + `oracle` + `test_execution_probe`) finishes fast and reliably.
             req_closure = set(closure) - fanin_optional
-            if include_siblings and closure and len(closure) < max_jobs_per_workflow:
+            max_sib_cap = min(
+                max_jobs_per_workflow,
+                max(len(closure), int(os.environ.get("CWCI_MAX_SIBLING_JOBS_PER_WF", "5") or 5)),
+            )
+            if include_siblings and closure and len(closure) < max_sib_cap:
                 added_siblings = 0
-                for jid, jdef in all_jobs.items():
-                    if len(closure) >= max_jobs_per_workflow or added_siblings >= 5:
+                ordered_sib_items = sorted(
+                    all_jobs.items(),
+                    key=lambda kv: _sibling_heterogeneity_rank(kv[0], kv[1]),
+                )
+                for jid, jdef in ordered_sib_items:
+                    if len(closure) >= max_sib_cap or added_siblings >= 5:
                         break
                     if jid in closure or not _is_job_offline_sibling_candidate(jid, jdef) or _job_hazard(jdef):
                         continue
-                    if _is_heavy_compile_job(jid, jdef):
+                    if _is_heavy_compile_job(jid, jdef) or _is_redundant_drag_sibling_job(jid, jdef):
                         continue
                     needs = jdef.get("needs")
                     deps = [needs] if isinstance(needs, str) else (list(needs) if isinstance(needs, list) else [])
+                    if any(_is_redundant_drag_sibling_job(d, all_jobs.get(d)) for d in deps if d not in closure):
+                        continue
                     if all(d in closure or _is_job_offline_sibling_candidate(d, all_jobs.get(d)) for d in deps):
-                        if len(closure | set(deps) | {jid}) <= max_jobs_per_workflow:
+                        if len(closure | set(deps) | {jid}) <= max_sib_cap:
                             closure.update(deps)
                             closure.add(jid)
                             added_siblings += 1
@@ -3076,6 +3122,8 @@ def record_once_freeze_image(
             "-e", "npm_config_engine_strict=false",
             "-e", "COREPACK_ENABLE_STRICT=0",
             "-e", "PIP_CACHE_DIR=/opt/pip-cache",
+            "-e", "CARGO_PROFILE_DEV_DEBUG=0",
+            "-e", "CARGO_PROFILE_TEST_DEBUG=0",
             "-e", "CARGO_NET_OFFLINE=false",
             "-e", "NPM_CONFIG_OFFLINE=false",
             "-e", "YARN_ENABLE_NETWORK=true",
@@ -3481,14 +3529,42 @@ if [ "$_lock_changed" = "1" ]; then
   cat > /_rec/warm-delta.sh <<'CWCI_WARM_DELTA_SCRIPT'
   set -uo pipefail
   (cd /_rec/wrong_warm && CWCI_IN_RECORD_ONCE=1 CWCI_WARM_DELTA=1 bash /_cwci_stage/warm-gha.sh) || true
+  if command -v go >/dev/null 2>&1 && find /_rec/wrong_warm -maxdepth 4 -name go.mod -not -path '*/vendor/*' -not -path '*/node_modules/*' -not -path '*/testdata/*' 2>/dev/null | grep -q .; then
+    export GOPATH=/go GOMODCACHE=/go/pkg/mod GOCACHE=/opt/go-build-cache
+    for _gm in $(find /_rec/wrong_warm -maxdepth 4 -name go.mod -not -path '*/vendor/*' -not -path '*/node_modules/*' -not -path '*/testdata/*' 2>/dev/null | sort | head -n 8); do
+      (cd "$(dirname "$_gm")" && timeout 150 go mod download || true)
+    done
+  fi
+  if command -v cargo >/dev/null 2>&1 && find /_rec/wrong_warm -maxdepth 4 -name Cargo.lock -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
+    for _cl in $(find /_rec/wrong_warm -maxdepth 4 -name Cargo.lock -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 4); do
+      (cd "$(dirname "$_cl")" && CARGO_NET_OFFLINE=false timeout 180 cargo fetch || true)
+    done
+  fi
+  if command -v uv >/dev/null 2>&1 && find /_rec/wrong_warm -maxdepth 4 -name uv.lock -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
+    for _ul in $(find /_rec/wrong_warm -maxdepth 4 -name uv.lock -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 4); do
+      _ud=$(dirname "$_ul")
+      if [ -x /opt/venv/bin/python ]; then
+        (cd "$_ud" && UV_OFFLINE=0 timeout 150 uv sync --python /opt/venv/bin/python --all-extras --no-install-project || UV_OFFLINE=0 timeout 150 uv sync --python /opt/venv/bin/python --no-install-project || true)
+      else
+        (cd "$_ud" && UV_OFFLINE=0 timeout 150 uv sync --all-extras --no-install-project || UV_OFFLINE=0 timeout 150 uv sync --no-install-project || true)
+      fi
+    done
+  fi
+  if command -v python3 >/dev/null 2>&1 && find /_rec/wrong_warm -maxdepth 3 -name 'requirements*.txt' -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
+    mkdir -p /opt/wheels
+    for _rf in $(find /_rec/wrong_warm -maxdepth 3 -name 'requirements*.txt' -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 4); do
+      timeout 120 python3 -m pip download -d /opt/wheels -r "$_rf" 2>/dev/null || true
+    done
+  fi
   if find /_rec/wrong_warm -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' 2>/dev/null | grep -q . && command -v pnpm >/dev/null 2>&1; then
     for pdir in $(find /_rec/wrong_warm -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null | sort -u | head -n 4); do
       (cd "$pdir" && pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false timeout 120 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.manage-package-manager-versions=false || true)
+      (cd "$pdir" && pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false timeout 120 pnpm install --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.manage-package-manager-versions=false || true)
     done
   fi
   if find /_rec/wrong_warm -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
     for ndir in $(find /_rec/wrong_warm -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null | sort -u | head -n 4); do
-      (cd "$ndir" && NPM_CONFIG_FETCH_RETRIES=2 NPM_CONFIG_FETCH_TIMEOUT=20000 timeout 90 npm ci --ignore-scripts --cache /opt/npm-cache --registry=https://registry.npmjs.org --prefer-online || true)
+      (cd "$ndir" && NPM_CONFIG_FETCH_RETRIES=2 NPM_CONFIG_FETCH_TIMEOUT=20000 timeout 90 npm ci --ignore-scripts --cache /opt/npm-cache --registry="${{NPM_CONFIG_REGISTRY:-https://registry.npmjs.org}}" --prefer-online || true)
     done
   fi
 CWCI_WARM_DELTA_SCRIPT
@@ -3703,6 +3779,196 @@ echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitiz
                 out_meta["dropped_aux_workflows"] = dropped_aux
                 log.write(f"[cwci-record-once] Auto-dropped failing auxiliary workflows: {dropped_aux}\n")
 
+        # Phase 1.5: Pre-Commit Offline `wrong_sha` (`nop`) Fast Gate + Online Delta Self-Heal
+        # Verifies BEFORE expensive `docker commit` + Harbor `nop` that:
+        #  (a) `wrong_sha` actually FAILS offline (rejects `nop_unexpected_reward` false-reds in ~60-180s with 0 commit I/O), and
+        #  (b) if `wrong_sha` hits an offline cache miss (`OFFLINE_ENV_ERROR_RE` / missing tool), heals the delta online immediately.
+        if (
+            fast_warm_flag != "1"
+            and rc_txt.strip()
+            and os.environ.get("CWCI_PRECOMMIT_NOP_GATE", "1").strip().lower() not in ("0", "false", "no")
+        ):
+            from cwci import packager as _packager
+            aux_set_gate = set(aux_wfs or ())
+            prim_wfs_gate = [w for w in (kept_wfs or ()) if w not in aux_set_gate]
+            dropped_sib_gate = (out_meta or {}).get("dropped_sibling_jobs") or {}
+            if prim_wfs_gate:
+                gate_wf_timeout = min(420, max(150, int(timeout_sec) // 3))
+                gate_exec_timeout = min(720, gate_wf_timeout * max(1, len(prim_wfs_gate)) + 90)
+                prim_wfs_sh = " ".join(shlex.quote(w) for w in prim_wfs_gate)
+                dropped_sib_json = json.dumps(dropped_sib_gate)
+                wrong_gate_script = f"""set -uo pipefail
+rm -rf /_rec/wrong_gate /_rec/wrong_art /_rec/wrong_logs /_rec/wrong_norm_wf
+mkdir -p /_rec/wrong_gate /_rec/wrong_art /_rec/wrong_logs /_rec/wrong_norm_wf
+tar -xf /_cwci_stage/fault.tar -C /_rec/wrong_gate
+if [ -d /_rec/repo/.gitmodules ] || [ -f /_rec/repo/.gitmodules ]; then
+  python3 - <<'PY_COPY_SUBMODS_WRONG' 2>/dev/null || true
+import configparser, os, shutil
+cfg = configparser.ConfigParser()
+cfg.read('/_rec/repo/.gitmodules', encoding='utf-8')
+for sec in cfg.sections():
+    sp = (cfg.get(sec, 'path', fallback='') or '').strip().strip('/')
+    if not sp or '..' in sp.split('/'):
+        continue
+    src, dst = f'/_rec/repo/{{sp}}', f'/_rec/wrong_gate/{{sp}}'
+    if os.path.isdir(src) and (not os.path.isdir(dst) or not os.listdir(dst)):
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copytree(src, dst, symlinks=True, dirs_exist_ok=True, ignore=shutil.ignore_patterns('.git'))
+PY_COPY_SUBMODS_WRONG
+fi
+if [ -d /_cwci_stage/norm_local_actions ]; then
+  mkdir -p /_rec/wrong_gate/.github/actions
+  cp -a /_cwci_stage/norm_local_actions/. /_rec/wrong_gate/.github/actions/
+fi
+git -C /_rec/wrong_gate init -q --template= .
+git -C /_rec/wrong_gate symbolic-ref HEAD refs/heads/main
+git -C /_rec/wrong_gate -c core.hooksPath=/dev/null add -f -A
+git -C /_rec/wrong_gate -c core.hooksPath=/dev/null -c commit.gpgSign=false -c gc.auto=0 -c user.name=rec -c user.email=rec@local commit -qm baseline --allow-empty
+for _pwf in {prim_wfs_sh}; do
+  [ -f "/_rec/norm_wf/$_pwf" ] && cp -a "/_rec/norm_wf/$_pwf" "/_rec/wrong_norm_wf/$_pwf"
+done
+python3 - <<'PY_PRUNE_DROPPED_SIBS' 2>/dev/null || true
+import json, os, yaml
+dropped = json.loads({json.dumps(dropped_sib_json)})
+for wf_name, bad_jids in (dropped or {{}}).items():
+    p = os.path.join('/_rec/wrong_norm_wf', wf_name)
+    if not os.path.isfile(p) or not bad_jids:
+        continue
+    doc = yaml.safe_load(open(p, encoding='utf-8')) or {{}}
+    jobs = doc.get('jobs') or {{}}
+    for bj in bad_jids:
+        jobs.pop(bj, None)
+    for jdef in jobs.values():
+        if isinstance(jdef, dict) and 'needs' in jdef:
+            nd = jdef['needs']
+            if isinstance(nd, str) and nd in bad_jids:
+                jdef.pop('needs', None)
+            elif isinstance(nd, list):
+                rem = [x for x in nd if x not in bad_jids]
+                if rem:
+                    jdef['needs'] = rem
+                else:
+                    jdef.pop('needs', None)
+    if jobs:
+        open(p, 'w', encoding='utf-8').write(yaml.safe_dump(doc, sort_keys=False))
+PY_PRUNE_DROPPED_SIBS
+LAS_ARGS=()
+if [ -f /_cwci_stage/local_action_server.py ] && [ -d /_cwci_rt/mirrors/tarballs ] && command -v python3 >/dev/null 2>&1; then
+  python3 -c "import time; from pathlib import Path; import sys; sys.path.insert(0, '/_cwci_stage'); from local_action_server import LocalActionServer; s = LocalActionServer(Path('/_cwci_rt/mirrors/tarballs'), '127.0.0.1', 18992); s.start(); time.sleep({gate_exec_timeout + 30})" >/dev/null 2>&1 &
+  WG_LAS_PID=$!
+  sleep 0.5
+  LAS_ARGS=(--git-api-server-url http://127.0.0.1:18992/api/v1 --git-tarball-url "http://127.0.0.1:18992/{{0}}/archive/{{1}}.tar.gz" --git-zipball-url "http://127.0.0.1:18992/{{0}}/archive/{{1}}.zip")
+fi
+REC_PATH="$PATH"
+[ -x /_cwci_stage/shim_bin/docker ] && REC_PATH="/_cwci_stage/shim_bin:$PATH"
+: > /_rec/wrong_rc_out.log
+_wg_idx=0
+for _wf_f in /_rec/wrong_norm_wf/*.yml /_rec/wrong_norm_wf/*.yaml; do
+  [ -f "$_wf_f" ] || continue
+  _wg_idx=$((_wg_idx + 1))
+  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u JAVA_TOOL_OPTIONS \\
+    PATH="$REC_PATH" XDG_DATA_HOME=/_rec/xdg \\
+    CARGO_NET_OFFLINE=true NPM_CONFIG_OFFLINE=true npm_config_prefer_offline=true \\
+    YARN_ENABLE_NETWORK=false UV_OFFLINE=1 PIP_NO_INDEX=1 PIP_FIND_LINKS=/opt/wheels \\
+    GOPROXY=file:///go/pkg/mod/cache/download GOSUMDB=off GOTOOLCHAIN=local \\
+    HUSKY=0 LEFTHOOK=0 RUST_TEST_THREADS=8 CWCI_MAX_NODE_CPUS=8 \\
+    timeout {gate_wf_timeout} /_rec/rs/Runner.Client \\
+    -C /_rec/wrong_gate \\
+    -W "$_wf_f" \\
+    -P ci-runner=-self-hosted \\
+    --parallel 1 \\
+    --repository {shlex.quote(row['repository'])} \\
+    -s GITHUB_TOKEN=ghs_offline_dummy_cwci \\
+    "${{LAS_ARGS[@]}}" \\
+    --local-repository actions/checkout@v4=/_cwci_rt/mirrors/actions/actions__checkout__v4 \\
+    --local-repository actions/upload-artifact@v4=/_cwci_rt/mirrors/actions/actions__upload-artifact__v4 \\
+    --local-repository actions/download-artifact@v4=/_cwci_rt/mirrors/actions/actions__download-artifact__v4 \\
+    --local-repository actions/cache@v4=/_cwci_rt/mirrors/actions/actions__cache__v4 \\
+    --artifact-output-dir /_rec/wrong_art \\
+    --log-output-dir /_rec/wrong_logs \\
+    --runner-directory "/_rec/wrong_run_${{_wg_idx}}" \\
+    --var system.runner.server.allow_dind={'true' if enable_rec_dood else 'false'} \\
+    push 2>&1 | tee -a /_rec/wrong_rc_out.log || true
+done
+[ -n "${{WG_LAS_PID:-}}" ] && kill "$WG_LAS_PID" 2>/dev/null || true
+"""
+                try:
+                    subprocess.run(
+                        ["docker", "exec", cname, "bash", "-c", wrong_gate_script],
+                        stdout=log, stderr=subprocess.STDOUT, check=False, timeout=gate_exec_timeout,
+                    )
+                except subprocess.TimeoutExpired:
+                    log.write(f"[cwci-precommit-nop-gate] Offline wrong_sha check exceeded {gate_exec_timeout}s; continuing to commit\n")
+                if enable_rec_dood:
+                    _reap_record_service_resources(run_id, cname)
+                wrong_rc_host = stage_dir / "wrong_rc_out.log"
+                subprocess.run(
+                    ["docker", "cp", f"{cname}:/_rec/wrong_rc_out.log", str(wrong_rc_host)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=20,
+                )
+                wrong_rc_txt = wrong_rc_host.read_text(encoding="utf-8", errors="replace") if wrong_rc_host.is_file() else ""
+                if wrong_rc_txt.strip():
+                    all_prim_passed_on_wrong = True
+                    any_prim_failed_on_wrong = False
+                    for pwf in prim_wfs_gate:
+                        pwf_doc = load_workflow((dest / "wrong" / ".github" / "workflows" / pwf).read_bytes()) if (dest / "wrong" / ".github" / "workflows" / pwf).is_file() else {}
+                        p_disp = str(pwf_doc.get("name") or pwf)
+                        seen_wf_done = False
+                        for ln in wrong_rc_txt.splitlines():
+                            if "Workflow " in ln and "Completed with Status:" in ln and (pwf in ln or p_disp in ln):
+                                seen_wf_done = True
+                                if "Status: Succeeded" not in ln:
+                                    any_prim_failed_on_wrong = True
+                                    all_prim_passed_on_wrong = False
+                        if not seen_wf_done:
+                            all_prim_passed_on_wrong = False
+                    if all_prim_passed_on_wrong and not any_prim_failed_on_wrong:
+                        raise PrimaryRecordFailedError(
+                            "precommit_nop_unexpected_pass: wrong_sha passed all primary workflows offline before commit"
+                        )
+                    if _packager.OFFLINE_ENV_ERROR_RE.search(wrong_rc_txt) or GHA_MISSING_LIB_OR_TOOL_RE.search(wrong_rc_txt):
+                        log.write("[cwci-precommit-nop-gate] Detected offline cache/tool miss on wrong_sha; running online delta self-heal before commit...\n")
+                        heal_wrong_script = f"""set -uo pipefail
+{WARM_NETWORK_ENV}
+if [ -d /_rec/wrong_gate ]; then
+  (cd /_rec/wrong_gate && CWCI_IN_RECORD_ONCE=1 CWCI_WARM_DELTA=1 timeout 180 bash /_cwci_stage/warm-gha.sh) || true
+  if find /_rec/wrong_gate -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' 2>/dev/null | grep -q . && command -v pnpm >/dev/null 2>&1; then
+    for pdir in $(find /_rec/wrong_gate -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null | sort -u | head -n 4); do
+      (cd "$pdir" && pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false timeout 120 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.manage-package-manager-versions=false || true)
+      (cd "$pdir" && pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false timeout 120 pnpm install --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.manage-package-manager-versions=false || true)
+    done
+  fi
+  if find /_rec/wrong_gate -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
+    for ndir in $(find /_rec/wrong_gate -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null | sort -u | head -n 4); do
+      (cd "$ndir" && timeout 90 npm install --ignore-scripts --cache /opt/npm-cache --registry="${{NPM_CONFIG_REGISTRY:-https://registry.npmjs.org}}" --prefer-online || true)
+    done
+  fi
+  if command -v uv >/dev/null 2>&1 && find /_rec/wrong_gate -maxdepth 4 -name uv.lock -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
+    for _ul in $(find /_rec/wrong_gate -maxdepth 4 -name uv.lock -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 4); do
+      (cd "$(dirname "$_ul")" && UV_OFFLINE=0 timeout 150 uv sync --all-extras --no-install-project || true)
+    done
+  fi
+  if command -v cargo >/dev/null 2>&1 && find /_rec/wrong_gate -maxdepth 4 -name Cargo.lock -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
+    for _cl in $(find /_rec/wrong_gate -maxdepth 4 -name Cargo.lock -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 4); do
+      (cd "$(dirname "$_cl")" && CARGO_NET_OFFLINE=false timeout 150 cargo fetch || true)
+    done
+  fi
+  if command -v go >/dev/null 2>&1 && find /_rec/wrong_gate -maxdepth 4 -name go.mod -not -path '*/vendor/*' -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
+    export GOPATH=/go GOMODCACHE=/go/pkg/mod GOCACHE=/opt/go-build-cache
+    for _gm in $(find /_rec/wrong_gate -maxdepth 4 -name go.mod -not -path '*/vendor/*' -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 6); do
+      (cd "$(dirname "$_gm")" && timeout 120 go mod download || true)
+    done
+  fi
+  for pcache in /opt/pip-cache /root/.cache/pip; do
+    [ -d "$pcache" ] && find "$pcache" -type f \\( -name '*.whl' -o -name '*.tar.gz' \\) -exec cp -n {{}} /opt/wheels/ \\; 2>/dev/null || true
+  done
+fi
+"""
+                        subprocess.run(
+                            ["docker", "exec", cname, "bash", "-c", heal_wrong_script],
+                            stdout=log, stderr=subprocess.STDOUT, check=False, timeout=270,
+                        )
+
         # Phase 2: STRICT ZERO-LEAK SANITIZATION + RESET TO CLEAN `fail_sha` + FAIL-CLOSED ASSERTIONS
         smoke = _smoke_command(stage_dir, smoke_tools, ["/_rec/repo", "/_rec/wrong_warm"], "/_cwci_stage/pre-seal.sh")
         if smoke:
@@ -3897,6 +4163,8 @@ echo "[cwci-record-once] Zero-leak assertions PASSED (orphan baseline commit=1, 
             "--change", "ENV CWCI_MAX_NODE_CPUS=8",
             "--change", "ENV NODE_OPTIONS=--require=/opt/harbor-cgroup-cpus.cjs",
             "--change", "ENV RUST_TEST_THREADS=8",
+            "--change", "ENV CARGO_PROFILE_DEV_DEBUG=0",
+            "--change", "ENV CARGO_PROFILE_TEST_DEBUG=0",
             "--change", "ENV HUSKY=0",
             "--change", "ENV LEFTHOOK=0",
             "--change", "ENV COREPACK_ENABLE_STRICT=0",

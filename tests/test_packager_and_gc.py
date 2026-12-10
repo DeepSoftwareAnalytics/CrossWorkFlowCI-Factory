@@ -1206,6 +1206,119 @@ jobs:
                 packager.archive_and_reclaim_image({"image_tag": "hardci-gha:keepme123"}, "sha256:deadbeef", True, set())
             self.assertTrue(any(isinstance(c, list) and c[0] == "scp" for c in vault_cmds))
 
+    def test_v789_nop_oracle_speedup_pruning_rust_slim_precommit_gate_and_nop_first(self):
+        import inspect, io, tempfile
+        from pathlib import Path
+        from cwci import gha_packager, packager
+
+        # 1) Multi-Job Redundant Drag Sibling Pruning:
+        #    8-job workflow (pydantic/monty style) prunes duplicate drag jobs (`test-python-coverage`, `bench-test`, `build-sdist`, `cluster-24`)
+        #    and retains 4 core heterogeneous jobs (`lint`, `build-python-worker`, `test-python`, `test-rust`),
+        #    while NEVER pruning a drag job if it was itself a required failing job!
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            wf_dir = dest / "wrong" / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "ci.yml").write_text(
+                "name: CI\n"
+                "on: [push, pull_request]\n"
+                "jobs:\n"
+                "  test-python-coverage:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: pytest --cov --cov-fail-under=90\n"
+                "  bench-test:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: pytest benchmarks/\n"
+                "  build-sdist:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: uv build --sdist\n"
+                "  cluster-24:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: ./run_cluster.sh 24\n"
+                "  lint:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: ruff check .\n"
+                "  build-python-worker:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: maturin build\n"
+                "  test-python:\n"
+                "    needs: build-python-worker\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: pytest tests/\n"
+                "  test-rust:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: cargo test\n",
+                encoding="utf-8",
+            )
+            row = {"repository": "pydantic/monty", "workflows": {".github/workflows/ci.yml": "cand.json"}}
+            cands = [{
+                "workflows": [{
+                    "workflow": ".github/workflows/ci.yml",
+                    "fault_jobs": [{"name": "test-rust", "conclusion": "failure"}],
+                }],
+            }]
+            opt_sibs = {}
+            _, jmap, _ = gha_packager.select_target_workflows_and_jobs(
+                dest, row, cands, {}, include_siblings=True, optional_siblings_out=opt_sibs,
+            )
+            self.assertEqual(
+                sorted(jmap.get("ci.yml") or []),
+                ["build-python-worker", "lint", "test-python", "test-rust"],
+            )
+            for pruned_drag in ("test-python-coverage", "bench-test", "build-sdist", "cluster-24"):
+                self.assertNotIn(pruned_drag, jmap.get("ci.yml") or [])
+
+            # If `test-python-coverage` WAS the required historical failing job, it MUST be preserved!
+            cands_cov_fail = [{
+                "workflows": [{
+                    "workflow": ".github/workflows/ci.yml",
+                    "fault_jobs": [{"name": "test-python-coverage", "conclusion": "failure"}],
+                }],
+            }]
+            _, jmap_cov, _ = gha_packager.select_target_workflows_and_jobs(
+                dest, row, cands_cov_fail, {}, include_siblings=True,
+            )
+            self.assertIn("test-python-coverage", jmap_cov.get("ci.yml") or [])
+
+            # 2) Rust DWARF symbol stripping (`CARGO_PROFILE_DEV_DEBUG=0` & `CARGO_PROFILE_TEST_DEBUG=0`)
+            ctx = Path(tmp) / "ctx"
+            ctx.mkdir()
+            gha_packager.generate_gha_dockerfile(
+                ctx,
+                {"tools": {"rust": "1.86.0"}, "go_mod_dirs": [], "pkg_json_dirs": []},
+                lambda ref, _log: ref,
+                io.StringIO(),
+            )
+            df_txt = (ctx / "Dockerfile").read_text(encoding="utf-8")
+            self.assertIn("ENV CARGO_PROFILE_DEV_DEBUG=0", df_txt)
+            self.assertIn("ENV CARGO_PROFILE_TEST_DEBUG=0", df_txt)
+
+        rec_src = inspect.getsource(gha_packager.record_once_freeze_image)
+        self.assertIn("CARGO_PROFILE_DEV_DEBUG=0", rec_src)
+        self.assertIn("CARGO_PROFILE_TEST_DEBUG=0", rec_src)
+        # 3) Complete wrong_sha lockfile delta warm + Pre-commit offline wrong_sha (`nop`) fast gate & delta self-heal
+        self.assertIn("cargo fetch", rec_src)
+        self.assertIn("uv sync", rec_src)
+        self.assertIn("precommit_nop_unexpected_pass", rec_src)
+        self.assertIn("CWCI_PRECOMMIT_NOP_GATE", rec_src)
+        self.assertIn("heal_wrong_script", rec_src)
+
+        # 4) Two-stage `nop`-first default in `run_eval_queue` + fast `0/0/0`-gene dispatch priority
+        ev_src = inspect.getsource(packager.run_eval_queue)
+        self.assertIn('os.environ.get("CWCI_PARALLEL_NOP_ORACLE", "0")', ev_src)
+        self.assertIn('cleanup_trial_containers(jobs / "oracle")', ev_src)
+        im_src = inspect.getsource(packager.run_image_queue)
+        self.assertIn("max_heavy_compile_slots", im_src)
+        self.assertIn("is_fast_000_gene", im_src)
+
 
 if __name__ == "__main__":
     import unittest
