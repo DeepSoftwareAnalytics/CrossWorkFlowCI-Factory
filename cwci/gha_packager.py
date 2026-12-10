@@ -2832,9 +2832,9 @@ def _run_serialized_docker_commit(
     lock_path = Path(os.environ.get("CWCI_DOCKER_COMMIT_LOCK", "/tmp/cwci-docker-commit.lock"))
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        slots = max(1, int(os.environ.get("CWCI_DOCKER_COMMIT_SLOTS", "2") or 2))
+        slots = max(1, int(os.environ.get("CWCI_DOCKER_COMMIT_SLOTS", "1") or 1))
     except ValueError:
-        slots = 2
+        slots = 1
     slot_paths = [lock_path] + [lock_path.with_name(f"{lock_path.name}.{i}") for i in range(1, slots)]
     t_wait = time.monotonic()
     lf = None
@@ -2860,7 +2860,12 @@ def _run_serialized_docker_commit(
         log.write(f"[cwci-commit-lock] Acquired docker commit lock slot {slot_idx}/{slots} after waiting {waited:.1f}s\n")
         log.flush()
     try:
-        return subprocess.run(commit_cmd, capture_output=True, text=True, timeout=timeout)
+        eff_timeout = (
+            max(timeout, int(os.environ.get("CWCI_DOCKER_COMMIT_MIN_TIMEOUT", "2400") or timeout))
+            if timeout >= 1500
+            else timeout
+        )
+        return subprocess.run(commit_cmd, capture_output=True, text=True, timeout=eff_timeout)
     finally:
         try:
             fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
@@ -3485,30 +3490,38 @@ else
     REC_PATH="/_cwci_stage/shim_bin:$PATH"
   fi
   echo "[cwci-record-once] Starting online Runner.Client pass for {row['repository']}..."
-  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY PATH="$REC_PATH" \\
-    XDG_DATA_HOME=/_rec/xdg timeout {int(timeout_sec)} /_rec/rs/Runner.Client \\
-    -C /_rec/repo \\
-    -W /_rec/norm_wf \\
-    -P ci-runner=-self-hosted \\
-    --parallel 1 \\
-    --repository {shlex.quote(row['repository'])} \\
-    -s GITHUB_TOKEN=ghs_offline_dummy_cwci \\
-    "${{LAS_ARGS[@]}}" \\
-    --local-repository actions/checkout@v4=/_cwci_rt/mirrors/actions/actions__checkout__v4 \\
-    --local-repository actions/upload-artifact@v4=/_cwci_rt/mirrors/actions/actions__upload-artifact__v4 \\
-    --local-repository actions/download-artifact@v4=/_cwci_rt/mirrors/actions/actions__download-artifact__v4 \\
-    --local-repository actions/cache@v4=/_cwci_rt/mirrors/actions/actions__cache__v4 \\
-    --artifact-output-dir /_rec/art \\
-    --log-output-dir /_rec/logs \\
-    --runner-directory /_rec/run \\
-    --var system.runner.server.allow_dind={'true' if enable_rec_dood else 'false'} \\
-    push 2>&1 | tee /_rec/rc_out.log || true
+  : > /_rec/rc_out.log
+  _wf_idx=0
+  for _wf_f in /_rec/norm_wf/*.yml /_rec/norm_wf/*.yaml; do
+    [ -f "$_wf_f" ] || continue
+    _wf_idx=$((_wf_idx + 1))
+    env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY PATH="$REC_PATH" \\
+      XDG_DATA_HOME=/_rec/xdg timeout {int(timeout_sec)} /_rec/rs/Runner.Client \\
+      -C /_rec/repo \\
+      -W "$_wf_f" \\
+      -P ci-runner=-self-hosted \\
+      --parallel 1 \\
+      --repository {shlex.quote(row['repository'])} \\
+      -s GITHUB_TOKEN=ghs_offline_dummy_cwci \\
+      "${{LAS_ARGS[@]}}" \\
+      --local-repository actions/checkout@v4=/_cwci_rt/mirrors/actions/actions__checkout__v4 \\
+      --local-repository actions/upload-artifact@v4=/_cwci_rt/mirrors/actions/actions__upload-artifact__v4 \\
+      --local-repository actions/download-artifact@v4=/_cwci_rt/mirrors/actions/actions__download-artifact__v4 \\
+      --local-repository actions/cache@v4=/_cwci_rt/mirrors/actions/actions__cache__v4 \\
+      --artifact-output-dir /_rec/art \\
+      --log-output-dir /_rec/logs \\
+      --runner-directory "/_rec/run_${{_wf_idx}}" \\
+      --var system.runner.server.allow_dind={'true' if enable_rec_dood else 'false'} \\
+      push 2>&1 | tee -a /_rec/rc_out.log || true
+  done
   [ -n "${{LAS_PID:-}}" ] && kill "$LAS_PID" 2>/dev/null || true
 fi
 
-if [ -d /_rec/run/_tool ]; then
-  cp -a /_rec/run/_tool/. /opt/cwci-toolcache/ 2>/dev/null || true
-fi
+for _rtool in /_rec/run*/_tool; do
+  if [ -d "$_rtool" ]; then
+    cp -a "$_rtool/." /opt/cwci-toolcache/ 2>/dev/null || true
+  fi
+done
 mkdir -p /opt/wheels
 for pcache in /opt/pip-cache /root/.cache/pip; do
   if [ -d "$pcache" ]; then
@@ -3708,6 +3721,7 @@ if [ -e /_rec ] || [ -e /_work ] || [ -e /github ]; then
   sleep 1
   rm -rf /_rec /_work /github 2>/dev/null || true
 fi
+rm -rf /tmp/* /var/tmp/* /var/cache/apt/archives/*.deb /root/.cache/pip/http* /opt/pip-cache/http* 2>/dev/null || true
 git config --system --add safe.directory '*' || true
 mkdir -p /app
 tar -xf /_cwci_stage/fault.tar -C /app
@@ -3803,6 +3817,8 @@ echo "[cwci-record-once] Zero-leak assertions PASSED (orphan baseline commit=1, 
             "--change", "ENV PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false",
             "--change", "ENV PNPM_MANAGE_PACKAGE_MANAGER_VERSIONS=false",
             "--change", "ENV npm_config_engine_strict=false",
+            "--change", "ENV npm_config_onnxruntime_node_install=skip",
+            "--change", "ENV ONNXRUNTIME_NODE_INSTALL=skip",
             "--change", "ENV COREPACK_ENABLE_STRICT=0",
             "--change", "ENV PIP_FIND_LINKS=/opt/wheels",
             "--change", "ENV http_proxy=",

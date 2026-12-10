@@ -572,6 +572,22 @@ def dind_root_used_percent() -> int:
     return dind_root_disk_stats()[0]
 
 
+def _is_recent_harbor_wrapper_image(repo_tag: str, created_since: str, live_prefixes: set[str]) -> bool:
+    """Protect freshly built (<30m) or actively running Harbor wrapper images from racing `docker compose up`."""
+    if not (repo_tag.startswith("hb__") or "__env-main:" in repo_tag or "__verifier__" in repo_tag):
+        return False
+    low_tag = repo_tag.lower()
+    if any(p in low_tag for p in live_prefixes):
+        return True
+    cs = (created_since or "").strip().lower()
+    if not cs or "second" in cs or "less than a second" in cs or "about a minute" in cs:
+        return True
+    m = re.match(r"^(\d+)\s+minutes?\b", cs)
+    if m and int(m.group(1)) < 30:
+        return True
+    return False
+
+
 def prune_dind_images_and_cache(
     state_dir: Path,
     *,
@@ -582,8 +598,9 @@ def prune_dind_images_and_cache(
 ) -> dict:
     ps = subprocess.run(["docker", "ps", "-a", "--format", "{{.Image}}"], capture_output=True, text=True)
     used_imgs = set(ps.stdout.splitlines()) if ps.returncode == 0 else set()
+    live_prefixes = live_proc_harbor_prefixes()
     imgs_out = subprocess.run(
-        ["docker", "images", "--format", "{{.Repository}}:{{.Tag}}\t{{.ID}}"],
+        ["docker", "images", "--format", "{{.Repository}}:{{.Tag}}\t{{.ID}}\t{{.CreatedSince}}"],
         capture_output=True,
         text=True,
     )
@@ -591,8 +608,12 @@ def prune_dind_images_and_cache(
     if imgs_out.returncode == 0:
         for line in imgs_out.stdout.splitlines():
             parts = line.split("\t")
-            if len(parts) == 2:
-                images.append((parts[0], parts[1]))
+            if len(parts) >= 2:
+                repo_tag, img_id = parts[0], parts[1]
+                created_since = parts[2] if len(parts) >= 3 else ""
+                images.append((repo_tag, img_id))
+                if _is_recent_harbor_wrapper_image(repo_tag, created_since, live_prefixes):
+                    used_imgs.add(repo_tag)
 
     keep_env = protected_hardci_env_tags(state_dir)
     active_slugs = active_backport_slugs(state_dir)

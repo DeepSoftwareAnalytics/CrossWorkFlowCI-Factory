@@ -1125,6 +1125,16 @@ jobs:
             self.assertEqual(wfs, ["ci.yml"])
             self.assertEqual(jmap["ci.yml"], ["test-python"])
 
+    def test_v781_gc_protects_recent_harbor_wrapper_images_from_compose_race(self):
+        from cwci import gc as gc_mod
+
+        self.assertTrue(gc_mod._is_recent_harbor_wrapper_image("gravitl-netmaker__sqagcfe__env-main:latest", "2 seconds ago", set()))
+        self.assertTrue(gc_mod._is_recent_harbor_wrapper_image("prefecthq-fastmcp__h4nyht5__verifier__trial-main:latest", "12 minutes ago", set()))
+        self.assertTrue(gc_mod._is_recent_harbor_wrapper_image("hb__trial-main:latest", "2 hours ago", {"hb__trial"}))
+        self.assertFalse(gc_mod._is_recent_harbor_wrapper_image("gravitl-netmaker__sqagcfe__env-main:latest", "45 minutes ago", set()))
+        self.assertFalse(gc_mod._is_recent_harbor_wrapper_image("gravitl-netmaker__sqagcfe__env-main:latest", "2 hours ago", set()))
+        self.assertFalse(gc_mod._is_recent_harbor_wrapper_image("hardci-gha:123456", "2 seconds ago", set()))
+
 
 if __name__ == "__main__":
     import unittest
