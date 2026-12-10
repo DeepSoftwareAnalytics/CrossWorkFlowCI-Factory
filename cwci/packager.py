@@ -31,6 +31,8 @@ from cwci.auditor import (
     hard_multi_job_priority_tier,
     hard_repo_max_accepted,
     hard_topology_dispatch_bonus,
+    is_pair_published_in_harbor_tasks,
+    pair_in_runtime_shard,
     pair_key,
     read,
 )
@@ -1904,6 +1906,8 @@ def run_image_queue(follow, *, workers_override=None, boost=False):
                     ):
                         continue
                 key = pair_key(row)
+                if not pair_in_runtime_shard(row, hard_policy) or is_pair_published_in_harbor_tasks(row):
+                    continue
                 dest = directory(row, "builds")
                 accepted = STORE / CAMPAIGN_NAME / "accepted" / row["repository"].replace("/", "__") / (row["right"]+".json")
                 source = dest/"source-status.json"

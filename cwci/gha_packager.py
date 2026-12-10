@@ -1498,7 +1498,8 @@ _OFFLINE_HAZARD = re.compile(
     r"|\.dkr\.ecr\.|gcr\.io/[^/\s]+/|pkg\.dev/|azurecr\.io/"
     r"|aws-actions/configure-aws-credentials|google-github-actions/auth|azure/login"
     r"|\b(?:sdkmanager|xcodebuild|xcrun\s+simctl|emulator\s+-avd|connectedAndroidTest|adb\s+devices)\b"
-    r"|reactivecircus/android-emulator-runner|/cmdline-tools/|dl\.google\.com/android/repository/commandlinetools", re.I,
+    r"|reactivecircus/android-emulator-runner|/cmdline-tools/|dl\.google\.com/android/repository/commandlinetools"
+    r"|\bgit\s+clone\s+(?:--\S+\s+)*https?://", re.I,
 )
 _PRIVATE_IMAGE_SECRET_RE = re.compile(r"\$\{\{\s*secrets\.", re.I)
 _PRIVATE_GITMODULE_URL_RE = re.compile(r"^\s*url\s*=\s*(?:git@|ssh://|https?://[^\s]*\$\{\{)", re.I | re.M)
@@ -1592,7 +1593,9 @@ def _job_hazard(job: dict) -> str | None:
             script = str((step.get("with") or {}).get("script", ""))
             if re.search(r"context\.payload\.pull_request|github\.rest\.(?:pulls|issues)\.", script):
                 return "github-script PR API"
-        config = {**(job.get("env") or {}), **(step.get("env") or {})}
+        j_env = job.get("env") if isinstance(job.get("env"), dict) else {}
+        s_env = step.get("env") if isinstance(step.get("env"), dict) else {}
+        config = {**j_env, **s_env}
         containers_disabled = any(str(config.get(key, "")).lower() in ("false", "0")
                                   for key in ("USE_TESTCONTAINERS", "TESTCONTAINERS_ENABLED"))
         for command in re.split(r"\n|&&|\|\||;", str(step.get("run", "")).replace("\\\n", " ")):
@@ -1763,6 +1766,16 @@ def select_target_workflows_and_jobs(
                                 unwrapped.add(d)
                     if unwrapped:
                         matched_ids = unwrapped
+                if len(matched_ids) > 1:
+                    feasible_matched = {
+                        jid for jid in matched_ids
+                        if isinstance(all_jobs.get(jid), dict)
+                        and not _is_non_linux_runner(all_jobs[jid].get("runs-on"))
+                        and not _is_unrunnable_static_runner(all_jobs[jid].get("runs-on"))
+                        and not _job_hazard(all_jobs[jid])
+                    }
+                    if feasible_matched:
+                        matched_ids = feasible_matched
 
             definitions[wf_base] = all_jobs
             historical.setdefault(wf_base, set()).update(matched_ids)
@@ -1797,7 +1810,7 @@ def select_target_workflows_and_jobs(
                 for jid, jdef in all_jobs.items():
                     if len(closure) >= max_jobs_per_workflow or added_siblings >= 5:
                         break
-                    if jid in closure or not _is_job_offline_sibling_candidate(jid, jdef):
+                    if jid in closure or not _is_job_offline_sibling_candidate(jid, jdef) or _job_hazard(jdef):
                         continue
                     if _is_heavy_compile_job(jid, jdef):
                         continue
@@ -1822,6 +1835,7 @@ def select_target_workflows_and_jobs(
                 fb_eligible = {
                     jid for jid, jdef in all_jobs.items()
                     if _is_job_offline_sibling_candidate(jid, jdef)
+                    and not _job_hazard(jdef)
                     and not re.search(
                         r"\b(?:playwright|cypress|e2e|benchmark|--release)\b",
                         yaml.safe_dump({jid: jdef}, sort_keys=False),
@@ -3476,6 +3490,7 @@ else
     -C /_rec/repo \\
     -W /_rec/norm_wf \\
     -P ci-runner=-self-hosted \\
+    --parallel 1 \\
     --repository {shlex.quote(row['repository'])} \\
     -s GITHUB_TOKEN=ghs_offline_dummy_cwci \\
     "${{LAS_ARGS[@]}}" \\
@@ -4832,6 +4847,26 @@ def build_gha_image(
     receipt = package / "status.json"
     key = pair_key(row)
     package.mkdir(exist_ok=True)
+
+    if auditor.is_pair_published_in_harbor_tasks(row):
+        out = dict(
+            pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src.get("trees") or {},
+            recipe="gha-runner", state="filtered_out", gha_prefiltered_v6=True,
+            reason="already_published_in_harbor_tasks",
+            updated=time.time(),
+        )
+        save(receipt, out)
+        return out
+
+    _early_policy = read(auditor.STORE / "policy.json") if (auditor.STORE / "policy.json").is_file() else {}
+    if not auditor.pair_in_runtime_shard(row, _early_policy):
+        return dict(
+            pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src.get("trees") or {},
+            recipe="gha-runner", state="shard_deferred",
+            retry_after=time.time() + 3600,
+            reason="deferred_to_peer_host_pair_shard",
+            updated=time.time(),
+        )
 
     prior_receipt = read(receipt) if receipt.exists() else {}
     previous = prior_receipt if prior_receipt.get("fingerprint") == fingerprint else {}

@@ -1060,6 +1060,71 @@ class ResourceGcTests(unittest.TestCase):
             errs, _ = linter.lint_task(task_dir)
             self.assertEqual(errs, [], errs)
 
+    def test_v780_pair_sharding_harbor_dedup_multijob_hazard_prune_and_dynamic_matrix(self):
+        import tempfile
+        from pathlib import Path
+        from cwci import auditor, gha_packager, miner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ht = Path(tmp) / "harbor_tasks"
+            (ht / "pydantic-monty-a1b2c3d4-e5f60718-deadbeef01-gha").mkdir(parents=True)
+            row_pub = {"repository": "pydantic/monty", "wrong": "a1b2c3d4999999", "right": "e5f60718999999"}
+            row_new = {"repository": "pydantic/monty", "wrong": "a1b2c3d5999999", "right": "e5f60718999999"}
+            self.assertTrue(auditor.is_pair_published_in_harbor_tasks(row_pub, harbor_dir=ht))
+            self.assertFalse(auditor.is_pair_published_in_harbor_tasks(row_new, harbor_dir=ht))
+
+            pol0 = {"pair_shard_total": 2, "pair_shard_index": 0}
+            pol1 = {"pair_shard_total": 2, "pair_shard_index": 1}
+            self.assertTrue(auditor.pair_in_runtime_shard(row_pub, pol0))
+            self.assertFalse(auditor.pair_in_runtime_shard(row_pub, pol1))
+            self.assertFalse(auditor.pair_in_runtime_shard(row_new, pol0))
+            self.assertTrue(auditor.pair_in_runtime_shard(row_new, pol1))
+
+            # Dynamic string matrix in vet_workflow_offline (promptfoo-style)
+            wf_dyn = """
+name: CI
+on: [pull_request]
+jobs:
+  dyn:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix: ${{ fromJSON('{"os":["ubuntu-latest"]}') }}
+    steps:
+      - run: pytest
+"""
+            self.assertEqual(miner.vet_workflow_offline(wf_dyn), 1)
+
+            # Multi-job matched_ids drops test-browser (playwright install) while keeping test-python
+            dest = Path(tmp) / "build"
+            wf_dir = dest / "wrong/.github/workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "ci.yml").write_text(
+                "name: ci\non: [push]\njobs:\n"
+                "  test-python:\n    runs-on: ubuntu-latest\n    steps:\n      - run: pytest\n"
+                "  test-browser:\n    runs-on: ubuntu-latest\n    steps:\n      - run: playwright install && pytest\n"
+                "  clone-ext:\n    runs-on: ubuntu-latest\n    steps:\n      - run: git clone https://github.com/example/ext.git\n",
+                encoding="utf-8",
+            )
+            cands = [{
+                "workflows": [{
+                    "workflow": ".github/workflows/ci.yml",
+                    "fault_jobs": [
+                        {"name": "test-python", "conclusion": "failure"},
+                        {"name": "test-browser", "conclusion": "failure"},
+                    ],
+                }],
+                "signatures": [["AssertionError"]],
+            }]
+            wfs, jmap, _ = gha_packager.select_target_workflows_and_jobs(
+                dest,
+                {"repository": "pydantic/monty", "workflows": {".github/workflows/ci.yml": "x"}},
+                cands,
+                {},
+                include_siblings=True,
+            )
+            self.assertEqual(wfs, ["ci.yml"])
+            self.assertEqual(jmap["ci.yml"], ["test-python"])
+
 
 if __name__ == "__main__":
     import unittest

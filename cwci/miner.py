@@ -195,27 +195,33 @@ def _blobless_git_range(repo, wrong, right, *, max_commits=MAX_COMMITS_DEFAULT, 
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
 
     def _has_commit(sha: str) -> bool:
-        return subprocess.run(
-            ["git", "-C", str(mdir), "cat-file", "-e", f"{sha}^{{commit}}"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, timeout=15,
-        ).returncode == 0
+        try:
+            return subprocess.run(
+                ["git", "-C", str(mdir), "-c", "remote.origin.promisor=false", "cat-file", "-e", f"{sha}^{{commit}}"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, timeout=10,
+            ).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
 
-    missing_shas = [s for s in (wrong, right) if not _has_commit(s)]
-    if missing_shas:
-        with _mirror_lock(repo):
-            missing_shas = [s for s in (wrong, right) if not _has_commit(s)]
-            if missing_shas:
-                remotes = ["origin"]
-                if head_repo and head_repo.casefold() != repo.casefold():
-                    remotes.append(f"https://github.com/{head_repo}.git")
-                for rem in remotes:
-                    subprocess.run(
-                        ["git", "-C", str(mdir), "fetch", "--filter=blob:none", "--no-tags", "--quiet", rem, *missing_shas],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, timeout=45,
-                    )
-                    missing_shas = [s for s in (wrong, right) if not _has_commit(s)]
-                    if not missing_shas:
-                        break
+    try:
+        missing_shas = [s for s in (wrong, right) if not _has_commit(s)]
+        if missing_shas:
+            with _mirror_lock(repo):
+                missing_shas = [s for s in (wrong, right) if not _has_commit(s)]
+                if missing_shas:
+                    remotes = ["origin"]
+                    if head_repo and head_repo.casefold() != repo.casefold():
+                        remotes.append(f"https://github.com/{head_repo}.git")
+                    for rem in remotes:
+                        subprocess.run(
+                            ["git", "-C", str(mdir), "-c", "credential.helper=", "fetch", "--filter=blob:none", "--no-tags", "--depth=64", "--quiet", rem, *missing_shas],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, timeout=45,
+                        )
+                        missing_shas = [s for s in (wrong, right) if not _has_commit(s)]
+                        if not missing_shas:
+                            break
+    except (OSError, subprocess.SubprocessError):
+        return None
     if missing_shas:
         return None
 
@@ -440,14 +446,18 @@ def vet_workflow_offline(text: str) -> int:
             val = raw_os.strip()
             m_mat = re.fullmatch(r"\$\{\{\s*matrix\.([\w-]+)\s*\}\}", val)
             if m_mat:
-                mat = (job.get("strategy") or {}).get("matrix") or {}
-                dim = mat.get(m_mat.group(1))
-                if isinstance(dim, list):
-                    runners.extend(str(v) for v in dim if isinstance(v, str))
-                for inc in mat.get("include") or ():
-                    if isinstance(inc, dict) and isinstance(inc.get(m_mat.group(1)), str):
-                        runners.append(inc[m_mat.group(1)])
-                if not runners and "ubuntu" in json.dumps(mat).lower():
+                strat = job.get("strategy")
+                mat = (strat.get("matrix") if isinstance(strat, dict) else None) or {}
+                if isinstance(mat, dict):
+                    dim = mat.get(m_mat.group(1))
+                    if isinstance(dim, list):
+                        runners.extend(str(v) for v in dim if isinstance(v, str))
+                    for inc in mat.get("include") or ():
+                        if isinstance(inc, dict) and isinstance(inc.get(m_mat.group(1)), str):
+                            runners.append(inc[m_mat.group(1)])
+                    if not runners and "ubuntu" in json.dumps(mat).lower():
+                        runners.append("ubuntu-latest")
+                elif isinstance(mat, str) and ("ubuntu" in mat.lower() or "linux" in mat.lower()):
                     runners.append("ubuntu-latest")
             elif "${{" in val:
                 if "ubuntu" in val.lower() or "linux" in val.lower():

@@ -1620,6 +1620,41 @@ def _published_harbor_tasks_dir() -> Path:
     return Path(__file__).resolve().parents[1] / "harbor_tasks"
 
 
+def is_pair_published_in_harbor_tasks(row: dict, harbor_dir: Path | None = None) -> bool:
+    """Fast check (<0.1ms) whether `row` (`-<wrong8>-<right8>-`) is already published in `harbor_tasks/`."""
+    w8 = str(row.get("wrong") or "")[:8].strip().casefold()
+    r8 = str(row.get("right") or "")[:8].strip().casefold()
+    if len(w8) < 7 or len(r8) < 7:
+        return False
+    hdir = harbor_dir if harbor_dir is not None else _published_harbor_tasks_dir()
+    if not hdir.is_dir():
+        return False
+    needle = f"-{w8}-{r8}-"
+    try:
+        return any(needle in p.name.casefold() for p in hdir.iterdir() if p.is_dir())
+    except OSError:
+        return False
+
+
+def pair_in_runtime_shard(row: dict, policy: dict | None) -> bool:
+    """Deterministic pair-level sharding across hosts so both servers can mine/build the same elite repos with zero duplicate builds."""
+    if not isinstance(policy, dict) or row.get("force_local_shard"):
+        return True
+    try:
+        total = int(policy.get("pair_shard_total") or 0)
+        idx = int(policy.get("pair_shard_index") or 0)
+    except (TypeError, ValueError):
+        return True
+    if total <= 1:
+        return True
+    w8 = str(row.get("wrong") or "")[:8].strip().casefold()
+    try:
+        bucket = int(w8, 16)
+    except ValueError:
+        bucket = int(hashlib.sha1(w8.encode("utf-8")).hexdigest()[:8], 16)
+    return (bucket % total) == (idx % total)
+
+
 def _published_repo_task_ids(harbor_dir: Path) -> set[tuple[str, str]]:
     """Return unique (repo_cf, pass_sha_prefix8) pairs already published under harbor_tasks/."""
     found: set[tuple[str, str]] = set()
