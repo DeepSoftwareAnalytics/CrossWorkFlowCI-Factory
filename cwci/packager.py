@@ -2622,7 +2622,8 @@ def execute_locked(task, agent, jobs, cli):
         harbor_agent = ("oracle" if is_gha_task else "nop") if agent == "developer" else agent
         with (jobs / (agent + ".log")).open("a") as log:
             subprocess.run([cli, "run", "-p", str(task), "-a", harbor_agent, "--jobs-dir", str(jobs),
-                            "--job-name", agent], stdout=log, stderr=subprocess.STDOUT, check=False)
+                            "--job-name", agent, "--environment-build-timeout-multiplier", "3.0"],
+                           stdout=log, stderr=subprocess.STDOUT, check=False)
         cleanup_trial_containers(job)
         results = list(job.glob("*/result.json"))
     payload = {"agent": agent, "state": "evaluation_error", "finished": time.time(),"attempt": attempt}
