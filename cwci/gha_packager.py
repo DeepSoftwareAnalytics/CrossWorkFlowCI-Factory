@@ -1678,17 +1678,17 @@ def _evaluate_strict_killer_000_gate(
     total_jobs = sum(len(jl) for jl in jobs_map.values())
     num_wfs = len([w for w, jl in jobs_map.items() if jl])
 
-    min_cf = 3 if (has_svc or num_wfs >= 2) else 4
-    min_ctot = 80 if (has_svc or num_wfs >= 2) else 120
+    min_cf = 3 if (has_svc or num_wfs >= 2) else 5
+    min_ctot = 80 if (has_svc or num_wfs >= 2) else 150
     if cf < min_cf or c_tot < min_ctot:
         return f"prebuild_too_easy_for_000_sprint (real code diff {cf}F/{c_tot}L [+{c_add}/-{c_del}] below {min_cf}F/{min_ctot}L)"
-    if c_add < 20:
-        return f"prebuild_trivial_deletion_only_too_easy (real code additions +{c_add}/-{c_del} < 20L)"
-    if tf > 0 and not has_svc and c_del < 20 and c_add >= 150:
+    if c_add < 25:
+        return f"prebuild_trivial_deletion_only_too_easy (real code additions +{c_add}/-{c_del} < 25L)"
+    if tf > 0 and not has_svc and c_del < 25 and c_add >= 120:
         return f"prebuild_greenfield_feature_shallow_src_del (+{c_add}/-{c_del} in {cf}F with {tf} test files; likely stale test fixture)"
-    if tf > 0 and not has_svc and c_del < 12 and t_tot > c_tot:
+    if tf > 0 and not has_svc and c_del < 15 and t_tot > c_tot:
         return f"prebuild_test_dominated_shallow_src_del (code +{c_add}/-{c_del} vs test +{t_add}/-{t_del})"
-    if total_jobs < 2 and num_wfs < 2 and not has_svc and not (cf >= 7 and c_tot >= 300 and c_del >= 40):
+    if total_jobs < 2 and num_wfs < 2 and not has_svc and not (cf >= 8 and c_tot >= 350 and c_del >= 50):
         return f"prebuild_single_job_too_easy_for_000_sprint (kept_jobs={total_jobs}, code={cf}F/{c_tot}L)"
     return None
 
@@ -4196,6 +4196,108 @@ done
                         raise PrimaryRecordFailedError(
                             "precommit_nop_unexpected_pass: wrong_sha passed all primary workflows offline before commit"
                         )
+                    # Counterfactual Anti-Stale-Test-Fixture Bypass Check (`v800`, eliminates #35-style easy passes):
+                    # When `developer.patch` touches test files and has shallow core deletions (`code_del < 60`),
+                    # verify that applying ONLY the test-file changes from `repair.tar` onto `wrong_gate` (leaving
+                    # 100% of `src/` untouched at `wrong_sha`!) does NOT make primary workflows turn green.
+                    _cf_dev_patch = dest / "developer.patch"
+                    if (
+                        any_prim_failed_on_wrong
+                        and _cf_dev_patch.is_file()
+                        and not row.get("has_service_sidecar")
+                        and os.environ.get("CWCI_PRECOMMIT_TEST_ONLY_COUNTERFACTUAL", "1").strip().lower() not in ("0", "false", "no")
+                    ):
+                        _cf_txt = _cf_dev_patch.read_text(encoding="utf-8", errors="replace")
+                        _cf_st = _compute_real_patch_diff_stats(_cf_txt)
+                        if _cf_st["test_files"] > 0 and _cf_st["code_del"] < 60:
+                            _cf_tpaths = sorted({
+                                ln.split(" b/", 1)[1].strip()
+                                for ln in _cf_txt.splitlines()
+                                if ln.startswith("diff --git ") and " b/" in ln
+                                and _KILLER_TEST_PATH_RE.search(ln.split(" b/", 1)[1].strip())
+                            })
+                            if 0 < len(_cf_tpaths) <= 16:
+                                _cf_tpaths_json = json.dumps(_cf_tpaths)
+                                cf_script = f"""set -uo pipefail
+python3 - <<'PY_APPLY_ONLY_TESTS'
+import json, os, shutil, tarfile
+tpaths = set(json.loads({shlex.quote(_cf_tpaths_json)}))
+with tarfile.open('/_cwci_stage/repair.tar', 'r') as tf:
+    members = [m for m in tf.getmembers() if m.name.lstrip('./') in tpaths]
+    for m in members:
+        rel = m.name.lstrip('./')
+        dst = os.path.join('/_rec/wrong_gate', rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        f = tf.extractfile(m)
+        if f is not None:
+            with open(dst, 'wb') as out:
+                shutil.copyfileobj(f, out)
+for rel in tpaths:
+    dst = os.path.join('/_rec/wrong_gate', rel)
+    # Handle deleted test files in repair.tar
+    if os.path.isfile(dst):
+        pass
+PY_APPLY_ONLY_TESTS
+rm -rf /_rec/cf_art /_rec/cf_logs /_rec/cf_run*
+mkdir -p /_rec/cf_art /_rec/cf_logs
+: > /_rec/cf_rc_out.log
+REC_PATH="$PATH"
+[ -x /_cwci_stage/shim_bin/docker ] && REC_PATH="/_cwci_stage/shim_bin:$PATH"
+_cf_idx=0
+for _wf_f in /_rec/wrong_norm_wf/*.yml /_rec/wrong_norm_wf/*.yaml; do
+  [ -f "$_wf_f" ] || continue
+  _cf_idx=$((_cf_idx + 1))
+  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u JAVA_TOOL_OPTIONS \\
+    PATH="$REC_PATH" XDG_DATA_HOME=/_rec/xdg \\
+    CARGO_NET_OFFLINE=true NPM_CONFIG_OFFLINE=true npm_config_prefer_offline=true \\
+    YARN_ENABLE_NETWORK=false UV_OFFLINE=1 PIP_NO_INDEX=1 PIP_FIND_LINKS=/opt/wheels \\
+    GOPROXY=file:///go/pkg/mod/cache/download GOSUMDB=off GOTOOLCHAIN=local \\
+    HUSKY=0 LEFTHOOK=0 RUST_TEST_THREADS=8 CWCI_MAX_NODE_CPUS=8 \\
+    timeout {gate_wf_timeout} /_rec/rs/Runner.Client \\
+    -C /_rec/wrong_gate -W "$_wf_f" -P ci-runner=-self-hosted --parallel 1 \\
+    --repository {shlex.quote(row['repository'])} -s GITHUB_TOKEN=ghs_offline_dummy_cwci \\
+    --local-repository actions/checkout@v4=/_cwci_rt/mirrors/actions/actions__checkout__v4 \\
+    --local-repository actions/upload-artifact@v4=/_cwci_rt/mirrors/actions/actions__upload-artifact__v4 \\
+    --local-repository actions/download-artifact@v4=/_cwci_rt/mirrors/actions/actions__download-artifact__v4 \\
+    --local-repository actions/cache@v4=/_cwci_rt/mirrors/actions/actions__cache__v4 \\
+    --artifact-output-dir /_rec/cf_art --log-output-dir /_rec/cf_logs \\
+    --runner-directory "/_rec/cf_run_${{_cf_idx}}" \\
+    --var system.runner.server.allow_dind={'true' if enable_rec_dood else 'false'} \\
+    push 2>&1 | tee -a /_rec/cf_rc_out.log || true
+done
+"""
+                                try:
+                                    subprocess.run(
+                                        ["docker", "exec", cname, "bash", "-c", cf_script],
+                                        stdout=log, stderr=subprocess.STDOUT, check=False, timeout=gate_exec_timeout,
+                                    )
+                                except subprocess.TimeoutExpired:
+                                    pass
+                                cf_host = stage_dir / "cf_rc_out.log"
+                                subprocess.run(
+                                    ["docker", "cp", f"{cname}:/_rec/cf_rc_out.log", str(cf_host)],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=20,
+                                )
+                                cf_rc_txt = cf_host.read_text(encoding="utf-8", errors="replace") if cf_host.is_file() else ""
+                                if cf_rc_txt.strip():
+                                    cf_all_ok = True
+                                    cf_any_fail = False
+                                    for pwf in prim_wfs_gate:
+                                        pwf_doc = load_workflow((dest / "wrong" / ".github" / "workflows" / pwf).read_bytes()) if (dest / "wrong" / ".github" / "workflows" / pwf).is_file() else {}
+                                        p_disp = str(pwf_doc.get("name") or pwf)
+                                        seen_cf = False
+                                        for ln in cf_rc_txt.splitlines():
+                                            if "Workflow " in ln and "Completed with Status:" in ln and (pwf in ln or p_disp in ln):
+                                                seen_cf = True
+                                                if "Status: Succeeded" not in ln:
+                                                    cf_any_fail = True
+                                                    cf_all_ok = False
+                                        if not seen_cf:
+                                            cf_all_ok = False
+                                    if cf_all_ok and not cf_any_fail:
+                                        raise PrimaryRecordFailedError(
+                                            "precommit_test_only_bypass_too_easy: wrong_sha passed CI after applying only test-file changes without fixing src/"
+                                        )
                     if _packager.OFFLINE_ENV_ERROR_RE.search(wrong_rc_txt) or GHA_MISSING_LIB_OR_TOOL_RE.search(wrong_rc_txt):
                         log.write("[cwci-precommit-nop-gate] Detected offline cache/tool miss on wrong_sha; running online delta self-heal before commit...\n")
                         heal_wrong_script = f"""set -uo pipefail

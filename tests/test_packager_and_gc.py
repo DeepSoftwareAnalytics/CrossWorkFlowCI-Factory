@@ -1450,15 +1450,18 @@ jobs:
             ok = gha_packager._evaluate_strict_killer_000_gate(dest, {}, {"ci.yml": ["lint", "test"]})
             self.assertIsNone(ok)
 
-            # Case 3: Single-job shallow task (<7F/<300L with only 1 job and no service sidecar) is rejected
-            for i in range(4):
+            # Case 3: 4F/140L rejected by upgraded 5F/150L super-hard floor, and 5F/175L single-job rejected by multi-job floor
+            for i in range(5):
                 (w / "src" / f"m{i}.py").write_text("broken = 1\n" * 10)
                 (r / "src" / f"m{i}.py").write_text("fixed = 2\n" * 25)
-            (w / "src" / "m4.py").unlink()
-            (r / "src" / "m4.py").unlink()
             rej_single = gha_packager._evaluate_strict_killer_000_gate(dest, {}, {"ci.yml": ["test"]})
             self.assertIsNotNone(rej_single)
             self.assertIn("prebuild_single_job_too_easy_for_000_sprint", rej_single)
+            (w / "src" / "m4.py").unlink()
+            (r / "src" / "m4.py").unlink()
+            rej_4f = gha_packager._evaluate_strict_killer_000_gate(dest, {}, {"ci.yml": ["lint", "test"]})
+            self.assertIsNotNone(rej_4f)
+            self.assertIn("prebuild_too_easy_for_000_sprint", rej_4f)
 
             # Case 4: Sparse workflow-only `wrong`/`right` directory with `developer.patch` present parses `developer.patch`
             sparse = Path(tmp) / "sparse"
@@ -1478,6 +1481,11 @@ jobs:
                 )
             (sparse / "developer.patch").write_text("".join(patch_chunks))
             self.assertIsNone(gha_packager._evaluate_strict_killer_000_gate(sparse, {}, {"ci.yml": ["lint", "test"]}))
+
+            # Verify pre-commit counterfactual test-only bypass check is wired into record_once_freeze_image
+            import inspect
+            rec_src = inspect.getsource(gha_packager.record_once_freeze_image)
+            self.assertIn("precommit_test_only_bypass_too_easy", rec_src)
 
 
 if __name__ == "__main__":
