@@ -3493,12 +3493,15 @@ if find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*
     (cd "$pdir" && pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false timeout 180 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.manage-package-manager-versions=false || true)
   done
 fi
-if [ -f /_rec/repo/uv.lock ] && [ -x /opt/venv/bin/python ] && command -v uv >/dev/null; then
+if [ -f /_rec/repo/uv.lock ] && command -v uv >/dev/null; then
   cd /_rec/repo || exit 1
-  if grep -qF '[tool.uv.workspace]' pyproject.toml; then
-    UV_OFFLINE=0 timeout 120 uv sync --python /opt/venv/bin/python --locked --all-packages --all-groups || true
+  if grep -qF '[tool.uv.workspace]' pyproject.toml 2>/dev/null; then
+    [ -x /opt/venv/bin/python ] && UV_OFFLINE=0 timeout 120 uv sync --python /opt/venv/bin/python --locked --all-packages --all-groups || true
+    for _uvpy in $(grep -rhoE '3\\.(11|12|13|14)' .github/workflows 2>/dev/null | sort -u | head -n 3); do
+      UV_OFFLINE=0 timeout 120 uv sync --python "$_uvpy" --locked --all-packages --all-groups --no-install-project || true
+    done
   fi
-  if grep -rq 'lowest-direct' .github; then
+  if grep -rq 'lowest-direct' .github 2>/dev/null && [ -x /opt/venv/bin/python ]; then
     UV_OFFLINE=0 timeout 120 uv sync --python /opt/venv/bin/python --resolution lowest-direct || true
   fi
 fi
