@@ -763,7 +763,8 @@ class ResourceGcTests(unittest.TestCase):
         from cwci import packager
 
         self.assertEqual(packager._adaptive_worker_cap(14, 2.0, 0.20, min_workers=4), 14)
-        self.assertEqual(packager._adaptive_worker_cap(14, 18.5, 0.20, min_workers=4), 7)
+        self.assertEqual(packager._adaptive_worker_cap(14, 18.5, 0.20, min_workers=4), 10)
+        self.assertEqual(packager._adaptive_worker_cap(14, 23.5, 0.20, min_workers=4), 7)
         self.assertEqual(packager._adaptive_worker_cap(14, 30.0, 0.20, min_workers=4), 4)
         self.assertEqual(packager._adaptive_worker_cap(14, 1.0, 0.95, min_workers=4), 7)
         self.assertEqual(packager._adaptive_worker_cap(14, 1.0, 1.40, min_workers=4), 4)
