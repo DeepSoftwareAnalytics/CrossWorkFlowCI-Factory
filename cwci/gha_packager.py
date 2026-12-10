@@ -3568,6 +3568,24 @@ exec /usr/bin/curl "$@"
 CWCI_CURL_UV_OFFLINE_SHIM
   chmod 755 /usr/local/bin/curl 2>/dev/null || true
 fi
+if [ -x /usr/local/bin/uv ] && [ ! -e /usr/local/bin/uv.cwci-real ] && [ "$(head -c 2 /usr/local/bin/uv 2>/dev/null || true)" != "#!" ]; then
+  mv /usr/local/bin/uv /usr/local/bin/uv.cwci-real
+  cat > /usr/local/bin/uv <<'CWCI_UV_OFFLINE_SHIM'
+#!/bin/sh
+if [ "${{UV_OFFLINE:-}}" = "1" ]; then
+  export UV_FIND_LINKS="${{UV_FIND_LINKS:-/opt/wheels}}"
+  case "${{1:-}}" in
+    sync|run)
+      if [ -f uv.lock ] || [ -f ../uv.lock ] || [ -f ../../uv.lock ]; then
+        export UV_FROZEN="${{UV_FROZEN:-1}}"
+      fi
+      ;;
+  esac
+fi
+exec /usr/local/bin/uv.cwci-real "$@"
+CWCI_UV_OFFLINE_SHIM
+  chmod 755 /usr/local/bin/uv 2>/dev/null || true
+fi
 _REAL_RUSTUP=$(command -v rustup 2>/dev/null || true)
 if [ -n "$_REAL_RUSTUP" ] && [ -x "$_REAL_RUSTUP" ]; then
   mkdir -p /opt/cwci-real-rustup
@@ -4641,6 +4659,24 @@ exec /usr/bin/curl "$@"
 CWCI_CURL_UV_OFFLINE_SHIM
   chmod 755 /usr/local/bin/curl 2>/dev/null || true
 fi
+if [ -x /usr/local/bin/uv ] && [ ! -e /usr/local/bin/uv.cwci-real ] && [ "$(head -c 2 /usr/local/bin/uv 2>/dev/null || true)" != "#!" ]; then
+  mv /usr/local/bin/uv /usr/local/bin/uv.cwci-real
+  cat > /usr/local/bin/uv <<'CWCI_UV_OFFLINE_SHIM'
+#!/bin/sh
+if [ "${{UV_OFFLINE:-}}" = "1" ]; then
+  export UV_FIND_LINKS="${{UV_FIND_LINKS:-/opt/wheels}}"
+  case "${{1:-}}" in
+    sync|run)
+      if [ -f uv.lock ] || [ -f ../uv.lock ] || [ -f ../../uv.lock ]; then
+        export UV_FROZEN="${{UV_FROZEN:-1}}"
+      fi
+      ;;
+  esac
+fi
+exec /usr/local/bin/uv.cwci-real "$@"
+CWCI_UV_OFFLINE_SHIM
+  chmod 755 /usr/local/bin/uv 2>/dev/null || true
+fi
 _REAL_RUSTUP=$(command -v rustup 2>/dev/null || true)
 if [ -n "$_REAL_RUSTUP" ] && [ -x "$_REAL_RUSTUP" ]; then
   mkdir -p /opt/cwci-real-rustup
@@ -5139,6 +5175,24 @@ fi
 exec /usr/bin/curl "$@"
 CWCI_CURL_UV_OFFLINE_SHIM
   chmod 755 /usr/local/bin/curl 2>/dev/null || true
+fi
+if [ -x /usr/local/bin/uv ] && [ ! -e /usr/local/bin/uv.cwci-real ] && [ "$(head -c 2 /usr/local/bin/uv 2>/dev/null || true)" != "#!" ]; then
+  mv /usr/local/bin/uv /usr/local/bin/uv.cwci-real
+  cat > /usr/local/bin/uv <<'CWCI_UV_OFFLINE_SHIM'
+#!/bin/sh
+if [ "${{UV_OFFLINE:-}}" = "1" ]; then
+  export UV_FIND_LINKS="${{UV_FIND_LINKS:-/opt/wheels}}"
+  case "${{1:-}}" in
+    sync|run)
+      if [ -f uv.lock ] || [ -f ../uv.lock ] || [ -f ../../uv.lock ]; then
+        export UV_FROZEN="${{UV_FROZEN:-1}}"
+      fi
+      ;;
+  esac
+fi
+exec /usr/local/bin/uv.cwci-real "$@"
+CWCI_UV_OFFLINE_SHIM
+  chmod 755 /usr/local/bin/uv 2>/dev/null || true
 fi
 _REAL_RUSTUP=$(command -v rustup 2>/dev/null || true)
 if [ -n "$_REAL_RUSTUP" ] && [ -x "$_REAL_RUSTUP" ]; then
@@ -5640,10 +5694,10 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
                 "      *) shift; break ;;\n"
                 "    esac\n"
                 "  done\n"
-                "  if [ \"${1:-}\" = \"psql\" ] || [ \"${1:-}\" = \"pg_isready\" ]; then\n"
+                "  if [ \"${1:-}\" = \"psql\" ] || [ \"${1:-}\" = \"pg_isready\" ] || [ \"${1:-}\" = \"createdb\" ]; then\n"
                 "    _H=127.0.0.1\n"
                 "    getent hosts postgres >/dev/null 2>&1 && _H=postgres\n"
-                "    exec env PGHOST=\"${PGHOST:-$_H}\" PGPASSWORD=\"${PGPASSWORD:-${POSTGRES_PASSWORD:-teamhub}}\" \"$@\"\n"
+                "    exec env PGHOST=\"${PGHOST:-$_H}\" PGPASSWORD=\"${PGPASSWORD:-${POSTGRES_PASSWORD:-postgres}}\" \"$@\"\n"
                 "  fi\n"
                 "  exec \"$@\"\n"
                 "fi\n"
@@ -5660,6 +5714,17 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
     if ("ERR_PNPM_NO_OFFLINE_TARBALL" in ci_log or "ERR_PNPM_LOCKFILE_CONFIG_MISMATCH" in ci_log) and pnpm_full_cmd not in cmds:
         cmds.append(pnpm_full_cmd)
         reasons.append("pnpm:offline-store")
+    if "No solution found when resolving dependencies for split" in ci_log:
+        uv_frozen_cmd = (
+            "if [ -x /usr/local/bin/uv ] && [ ! -e /usr/local/bin/uv.cwci-real ] && [ \"$(head -c 2 /usr/local/bin/uv 2>/dev/null || true)\" != \"#!\" ]; then "
+            "mv /usr/local/bin/uv /usr/local/bin/uv.cwci-real && "
+            "printf '#!/bin/sh\\nif [ \"${UV_OFFLINE:-}\" = \"1\" ]; then export UV_FIND_LINKS=\"${UV_FIND_LINKS:-/opt/wheels}\"; "
+            "case \"${1:-}\" in sync|run) [ -f uv.lock ] || [ -f ../uv.lock ] && export UV_FROZEN=\"${UV_FROZEN:-1}\" ;; esac; fi\\n"
+            "exec /usr/local/bin/uv.cwci-real \"$@\"\\n' > /usr/local/bin/uv && chmod 755 /usr/local/bin/uv; fi"
+        )
+        if uv_frozen_cmd not in cmds:
+            cmds.append(uv_frozen_cmd)
+            reasons.append("uv:offline-frozen-shim")
     return apts[:10], cmds[:4], ", ".join(reasons[:6])
 
 

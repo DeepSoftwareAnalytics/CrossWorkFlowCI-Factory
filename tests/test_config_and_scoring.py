@@ -920,6 +920,14 @@ class LinterZeroTestProbeAndServicesTests(unittest.TestCase):
         self.assertIn("packageManager", cmds3[0])
         self.assertIn("pnpm:offline-store", rsn3)
 
+        apts4, cmds4, rsn4 = gha_packager._deterministic_missing_dep_repair(
+            "error: No solution found when resolving dependencies for split (markers: sys_platform == 'win32')"
+        )
+        self.assertEqual(apts4, [])
+        self.assertEqual(len(cmds4), 1)
+        self.assertIn("UV_FROZEN", cmds4[0])
+        self.assertIn("uv:offline-frozen-shim", rsn4)
+
     def test_gc_protects_active_evaluation_runner_image(self):
         from cwci import gc
         with tempfile.TemporaryDirectory() as td:
