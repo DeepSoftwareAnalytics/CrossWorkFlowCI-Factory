@@ -4459,8 +4459,8 @@ const fs = require('node:fs'), os = require('node:os');
 try {{
   if (process.platform === 'linux') {{
     const a1 = String(process.argv[1] || ''), cwd = process.cwd();
-    if (a1.includes('node-gyp-build') && /\/(?:selection-hook|windows-notification-state|macos-notification-state)(?:\/|$)/.test(cwd)) process.exit(0);
-    if (process.env.NPM_CONFIG_OFFLINE === 'true' && /onnxruntime-node[\/\\]script[\/\\]install/.test(a1)) process.exit(0);
+    if (a1.includes('node-gyp-build') && ['/selection-hook', '/windows-notification-state', '/macos-notification-state'].some(s => cwd.endsWith(s) || cwd.includes(s + '/'))) process.exit(0);
+    if (process.env.NPM_CONFIG_OFFLINE === 'true' && a1.includes('onnxruntime-node/script/install')) process.exit(0);
   }}
 }} catch {{}}
 try {{
@@ -4902,8 +4902,8 @@ const fs = require('node:fs'), os = require('node:os');
 try {{
   if (process.platform === 'linux') {{
     const a1 = String(process.argv[1] || ''), cwd = process.cwd();
-    if (a1.includes('node-gyp-build') && /\/(?:selection-hook|windows-notification-state|macos-notification-state)(?:\/|$)/.test(cwd)) process.exit(0);
-    if (process.env.NPM_CONFIG_OFFLINE === 'true' && /onnxruntime-node[\/\\]script[\/\\]install/.test(a1)) process.exit(0);
+    if (a1.includes('node-gyp-build') && ['/selection-hook', '/windows-notification-state', '/macos-notification-state'].some(s => cwd.endsWith(s) || cwd.includes(s + '/'))) process.exit(0);
+    if (process.env.NPM_CONFIG_OFFLINE === 'true' && a1.includes('onnxruntime-node/script/install')) process.exit(0);
   }}
 }} catch {{}}
 try {{
