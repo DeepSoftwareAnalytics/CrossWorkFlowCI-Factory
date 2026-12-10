@@ -1487,6 +1487,24 @@ jobs:
             rec_src = inspect.getsource(gha_packager.record_once_freeze_image)
             self.assertIn("precommit_test_only_bypass_too_easy", rec_src)
 
+            # Verify all 5 CI-only / hand-edit super-hard archetypes are registered in proven_zero_reward_repos & detector
+            from cwci import packager
+            pzr = packager.proven_zero_reward_repos()
+            for expected_repo in (
+                "langbot-app/langbot",      # Type 1: DB/Migration sidecar
+                "taskforcesh/bullmq",       # Type 2: Redis/MQ sidecar
+                "minio/minio-go",           # Type 2: S3 sidecar
+                "graphile/crystal",         # Type 3: Multi-gate / artifact clean-room
+                "oauth2-proxy/oauth2-proxy",# Type 4: OIDC/Auth proxy sidecar
+                "wasmerio/wasmer",          # Type 5: WASM / cross-target
+                "encode/uvicorn",           # Type 5: Multi-runtime matrix
+            ):
+                self.assertIn(expected_repo, pzr)
+            (sparse / "wrong" / ".github" / "workflows" / "ci.yml").write_text(
+                "on: push\njobs:\n  build:\n    steps:\n      - uses: actions/upload-artifact@v4\n  test:\n    steps:\n      - uses: actions/download-artifact@v4\n"
+            )
+            self.assertTrue(packager._detect_five_type_ci_only_signal(sparse, {"workflows": [".github/workflows/ci.yml"]}))
+
 
 if __name__ == "__main__":
     import unittest

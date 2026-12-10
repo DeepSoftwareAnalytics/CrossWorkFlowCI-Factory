@@ -1619,20 +1619,92 @@ HEAVY_COMPILE_REPOS_RE = re.compile(
 DEFAULT_PROVEN_ZERO_REWARD_REPOS = frozenset(
     r.casefold()
     for r in (
-        "graphile/crystal",
+        # Type 1: Database / ORM / Migration Sidecar
         "langbot-app/langbot",
-        "cherryhq/cherry-studio",
-        "verdaccio/verdaccio",
         "seaql/sea-orm",
-        "uiua-lang/uiua",
-        "kividbio/kividb",
+        "launchbadge/sqlx",
+        "go-gorm/gorm",
+        "drizzle-team/drizzle-orm",
+        "sqlalchemy/sqlalchemy",
+        "tortoise/tortoise-orm",
+        "amacneil/dbmate",
+        "openfga/openfga",
+        # Type 2: Redis / MQ / S3 / Telemetry Middleware Sidecar
+        "celery/celery",
+        "taskiq-python/taskiq",
+        "taskforcesh/bullmq",
+        "redis/ioredis",
+        "redis/go-redis",
+        "minio/minio-go",
+        "minio/minio-py",
+        "nats-io/nats.go",
+        "rabbitmq/amqp091-go",
+        "open-telemetry/opentelemetry-python",
+        "open-telemetry/opentelemetry-go",
+        # Type 3: Cross-Job upload/download-artifact Clean-Room & Multi-Gate Monorepo
+        "graphile/crystal",
+        "verdaccio/verdaccio",
         "pydantic/monty",
-        "volcengine/openviking",
+        "cherryhq/cherry-studio",
+        "rollup/rollup",
+        "vitest-dev/vitest",
+        "evanw/esbuild",
+        "swc-project/swc",
+        "effect-ts/effect",
+        "trpc/trpc",
         "ethereumjs/ethereumjs-monorepo",
-        "orchestratorinc/agent-orchestrator",
+        # Type 4: Auth / OIDC / Reverse-Proxy Protocol Sidecar
+        "oauth2-proxy/oauth2-proxy",
+        "ory/hydra",
+        "ory/kratos",
+        "dexidp/dex",
+        "caddyserver/caddy",
+        # Type 5: Cross-Target WASM/no_std & Multi-Runtime Matrix / 1-2 Shot Systems
+        "kividbio/kividb",
+        "uiua-lang/uiua",
+        "volcengine/openviking",
+        "tokio-rs/tokio",
         "databendlabs/openraft",
+        "wasmerio/wasmer",
+        "encode/uvicorn",
+        "pydantic/pydantic",
+        "pytest-dev/pytest",
+        "honojs/hono",
+        "fastify/fastify",
+        "orchestratorinc/agent-orchestrator",
+        "longbridge/gpui-kit",
+        "typst/typst",
+        "ast-grep/ast-grep",
+        "catchorg/catch2",
     )
 )
+
+
+_CI_ONLY_UNRUNNABLE_TOPOLOGY_RE = re.compile(
+    r"(?:upload-artifact|download-artifact|wasm32|--no-default-features|aarch64-unknown-linux|services:\s*\n)"
+    r"|\b(?:redis|valkey|rabbitmq|nats|minio|keycloak|dex|nginx|envoy|postgres|pgvector|mysql|mariadb|memcached)\b",
+    re.I,
+)
+
+
+def _detect_five_type_ci_only_signal(dest: Path, row: dict) -> bool:
+    """Return True if candidate matches any of the 5 CI-only / hand-edit super-hard archetypes."""
+    if row.get("has_service_sidecar") or row.get("services") or row.get("cross_arch_or_multimod"):
+        return True
+    if row.get("partial_matrix_failure") or len(row.get("workflows") or ()) >= 2:
+        return True
+    for w in (row.get("workflows") or ()):
+        wf_p = dest / "wrong" / str(w)
+        if wf_p.is_file():
+            try:
+                txt = wf_p.read_text(encoding="utf-8", errors="ignore")[:32768]
+                if _CI_ONLY_UNRUNNABLE_TOPOLOGY_RE.search(txt):
+                    return True
+                if "matrix:" in txt and ("python-version" in txt or "node-version" in txt or "go-version" in txt):
+                    return True
+            except OSError:
+                pass
+    return False
 
 
 def proven_zero_reward_repos(policy: dict | None = None) -> set[str]:
@@ -2049,7 +2121,9 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                     nt_files = int(r.get("non_test_files_count") or 0)
                     t_lines = int(r.get("test_lines_count") or 0)
                     is_kernel = bool(r.get("is_deep_kernel"))
-                    has_svc = bool(r.get("has_service_sidecar"))
+                    has_svc = bool(r.get("has_service_sidecar")) or _detect_five_type_ci_only_signal(
+                        directory(r, "builds"), r
+                    )
                     streak = int(r.get("fail_streak", 1) or 1)
                     multi_jobs = bool(r.get("multi_failed_jobs")) or len(r.get("workflows") or ()) >= 2
                     cross_mod = bool(r.get("cross_arch_or_multimod") or r.get("cross_layer_edit"))
