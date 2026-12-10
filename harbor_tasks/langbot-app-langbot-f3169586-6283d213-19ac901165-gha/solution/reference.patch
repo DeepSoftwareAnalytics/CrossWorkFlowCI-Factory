@@ -1,0 +1,771 @@
+diff --git a/src/langbot/pkg/persistence/alembic/versions/0030_merge_assistant_conversations.py b/src/langbot/pkg/persistence/alembic/versions/0030_merge_assistant.py
+similarity index 79%
+rename from src/langbot/pkg/persistence/alembic/versions/0030_merge_assistant_conversations.py
+rename to src/langbot/pkg/persistence/alembic/versions/0030_merge_assistant.py
+index b10f749..95ca872 100644
+--- a/src/langbot/pkg/persistence/alembic/versions/0030_merge_assistant_conversations.py
++++ b/src/langbot/pkg/persistence/alembic/versions/0030_merge_assistant.py
+@@ -1,14 +1,16 @@
+ """Join the workspace assistant conversations branch with the released chain.
+ 
+-Revision ID: 0030_merge_assistant_conversations
++Revision ID: 0030_merge_assistant
+ Revises: 0029_merge_rag_identity, 0025_assistant_conversations
+ 
+ The assistant conversation tables ship independently of the released schema
+ chain. Both parents are already published, so this revision only joins the
+-graph; Alembic applies the missing branch before this no-op merge.
++graph; Alembic applies the missing branch before this no-op merge. The
++identifier is kept within the 32 character limit enforced by the migration
++graph test.
+ """
+ 
+-revision = '0030_merge_assistant_conversations'
++revision = '0030_merge_assistant'
+ down_revision = ('0029_merge_rag_identity', '0025_assistant_conversations')
+ branch_labels = None
+ depends_on = None
+diff --git a/web/src/app/home/components/AssistantToolResult.tsx b/web/src/app/home/components/AssistantToolResult.tsx
+index 94895a6..8b7e489 100644
+--- a/web/src/app/home/components/AssistantToolResult.tsx
++++ b/web/src/app/home/components/AssistantToolResult.tsx
+@@ -1,4 +1,10 @@
+-import { CheckCircle2, CircleAlert, MinusCircle } from 'lucide-react';
++import { useEffect, useState } from 'react';
++import {
++  CheckCircle2,
++  ChevronDown,
++  CircleAlert,
++  MinusCircle,
++} from 'lucide-react';
+ import { useTranslation } from 'react-i18next';
+ 
+ export type AssistantTool = {
+@@ -10,11 +16,21 @@ export type AssistantTool = {
+ export default function AssistantToolResult({
+   tool,
+   content,
++  defaultCollapsed = false,
+ }: {
+   tool?: AssistantTool;
+   content: string;
++  /** Turn finished: collapse to one line until the user expands it again. */
++  defaultCollapsed?: boolean;
+ }) {
+   const { t } = useTranslation();
++  // Track manual toggles so a completing turn cannot fight the user's choice.
++  const [collapsed, setCollapsed] = useState(defaultCollapsed);
++  const [manual, setManual] = useState(false);
++
++  useEffect(() => {
++    if (!manual) setCollapsed(defaultCollapsed);
++  }, [defaultCollapsed, manual]);
+   const result = tool?.result;
+   const data =
+     result && typeof result === 'object' && !Array.isArray(result)
+@@ -57,6 +73,29 @@ export default function AssistantToolResult({
+         ? tool.arguments.name
+         : null;
+ 
++  if (collapsed) {
++    return (
++      <button
++        type="button"
++        className="flex w-full items-center gap-2 rounded-lg border bg-background px-3 py-1.5 text-left text-xs hover:bg-muted"
++        aria-expanded={false}
++        onClick={() => {
++          setManual(true);
++          setCollapsed(false);
++        }}
++      >
++        <Icon
++          className={`size-3.5 shrink-0 ${failed ? 'text-destructive' : 'text-muted-foreground'}`}
++        />
++        <span className="truncate font-medium">{label}</span>
++        <span className="ml-auto shrink-0 text-muted-foreground">
++          {tool && t(`assistant.${status}`)}
++        </span>
++        <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
++      </button>
++    );
++  }
++
+   return (
+     <section className="space-y-2 rounded-xl border bg-background p-3 text-sm">
+       <div className="flex items-center gap-2">
+@@ -67,6 +106,18 @@ export default function AssistantToolResult({
+         <span className="ml-auto text-xs text-muted-foreground">
+           {tool && t(`assistant.${status}`)}
+         </span>
++        <button
++          type="button"
++          className="shrink-0 text-muted-foreground hover:text-foreground"
++          aria-label={t('assistant.details')}
++          aria-expanded
++          onClick={() => {
++            setManual(true);
++            setCollapsed(true);
++          }}
++        >
++          <ChevronDown className="size-3.5 rotate-180" />
++        </button>
+       </div>
+       {failed ? (
+         <p className="text-destructive">{t('assistant.operationFailed')}</p>
+diff --git a/web/src/app/home/components/WorkspaceAssistant.tsx b/web/src/app/home/components/WorkspaceAssistant.tsx
+index 22bf9e5..2e3003b 100644
+--- a/web/src/app/home/components/WorkspaceAssistant.tsx
++++ b/web/src/app/home/components/WorkspaceAssistant.tsx
+@@ -1,4 +1,10 @@
+-import { useEffect, useRef, useState } from 'react';
++import {
++  useEffect,
++  useRef,
++  useState,
++  type MouseEvent as ReactMouseEvent,
++  type PointerEvent as ReactPointerEvent,
++} from 'react';
+ import { MessageCircle, Plus, Send, X, LoaderCircle } from 'lucide-react';
+ import { useTranslation } from 'react-i18next';
+ import ReactMarkdown from 'react-markdown';
+@@ -13,6 +19,26 @@ import {
+   PopoverContent,
+   PopoverTrigger,
+ } from '@/components/ui/popover';
++import {
++  ASSISTANT_BUTTON_SIZE,
++  ASSISTANT_RAIL_WIDTH,
++  clampAssistantPosition as clampInViewport,
++  resolveAssistantEdge,
++  shouldCollapseRail,
++  shouldExpandRail,
++  type AssistantDragPosition,
++  type AssistantEdge,
++} from './assistant-dock';
++
++const ASSISTANT_LONG_PRESS_MS = 260;
++
++function viewport(): { width: number; height: number } {
++  return { width: window.innerWidth, height: window.innerHeight };
++}
++
++function clampAssistantPosition(x: number, y: number): AssistantDragPosition {
++  return clampInViewport(x, y, viewport());
++}
+ 
+ type Conversation = {
+   uuid: string;
+@@ -55,6 +81,270 @@ function AssistantPanel({ storageKey }: { storageKey: string }) {
+   const controller = useRef(new AbortController());
+   const end = useRef<HTMLDivElement>(null);
+ 
++  const [dragPosition, setDragPosition] = useState<AssistantDragPosition | null>(
++    null,
++  );
++  const [dragging, setDragging] = useState(false);
++  const [dockedEdge, setDockedEdge] = useState<AssistantEdge>(null);
++  // The rail collapses only while the pointer is away. Hovering any part of the
++  // control restores the full button, and the two states never race because
++  // every transition is derived from the same `dockedEdge` snapshot.
++  const [railExpanded, setRailExpanded] = useState(false);
++  const pointerOver = useRef(false);
++  const containerRef = useRef<HTMLDivElement>(null);
++  const hoverLocked = useRef(false);
++  const dragState = useRef<{
++    pointerId: number;
++    startX: number;
++    startY: number;
++    originX: number;
++    originY: number;
++    active: boolean;
++  } | null>(null);
++  const longPressTimer = useRef<number | null>(null);
++  const suppressClick = useRef(false);
++  const buttonRef = useRef<HTMLButtonElement>(null);
++
++  function clearLongPressTimer() {
++    if (longPressTimer.current !== null) {
++      window.clearTimeout(longPressTimer.current);
++      longPressTimer.current = null;
++    }
++  }
++
++  useEffect(() => clearLongPressTimer, []);
++
++  /*
++   * Seed the resting position from the rendered default (bottom-right) so the
++   * very first visit already docks and collapses. Without this the button would
++   * only ever dock after a manual drag, which reads as "collapse is broken".
++   */
++  useEffect(() => {
++    if (window.localStorage.getItem(`${storageKey}:button-position`)) return;
++    const rect = buttonRef.current?.getBoundingClientRect();
++    if (!rect) return;
++    const position = clampAssistantPosition(rect.left, rect.top);
++    setDragPosition(position);
++    const edge = resolveAssistantEdge(position.x, viewport());
++    setDockedEdge(edge);
++    if (edge) {
++      try {
++        window.localStorage.setItem(`${storageKey}:button-docked-edge`, edge);
++      } catch {
++        // Persisting the dock is best-effort only.
++      }
++    }
++  }, [storageKey]);
++
++  useEffect(() => {
++    const stored = window.localStorage.getItem(`${storageKey}:button-position`);
++    if (stored) {
++      try {
++        const parsed = JSON.parse(stored) as AssistantDragPosition;
++        if (typeof parsed?.x === 'number' && typeof parsed?.y === 'number') {
++          const position = clampAssistantPosition(parsed.x, parsed.y);
++          setDragPosition(position);
++          setDockedEdge(resolveAssistantEdge(position.x, viewport()));
++        }
++      } catch {
++        window.localStorage.removeItem(`${storageKey}:button-position`);
++      }
++    }
++    const storedEdge = window.localStorage.getItem(
++      `${storageKey}:button-docked-edge`,
++    );
++    if (storedEdge === 'left' || storedEdge === 'right') {
++      setDockedEdge((current) => current ?? storedEdge);
++    }
++  }, [storageKey]);
++
++  useEffect(() => {
++    const onResize = () => {
++      setDragPosition((prev) => {
++        if (!prev) return prev;
++        const next = clampAssistantPosition(prev.x, prev.y);
++        setDockedEdge(resolveAssistantEdge(next.x, viewport()));
++        return next;
++      });
++    };
++    window.addEventListener('resize', onResize);
++    return () => window.removeEventListener('resize', onResize);
++  }, []);
++
++  function persistDragPosition(position: AssistantDragPosition) {
++    try {
++      window.localStorage.setItem(
++        `${storageKey}:button-position`,
++        JSON.stringify(position),
++      );
++    } catch {
++      // Ignore storage failures (private mode or quota); dragging still works.
++    }
++  }
++
++  function applyRestingPosition(position: AssistantDragPosition) {
++    const edge = resolveAssistantEdge(position.x, viewport());
++    setDragPosition(position);
++    setDockedEdge(edge);
++    // A fresh dock always collapses; the rail re-expands on the next hover.
++    setRailExpanded(false);
++    // Hold the collapse until the pointer leaves, otherwise the still-hovering
++    // cursor would fight the new state.
++    if (edge) lockHoverUntilPointerExit();
++    try {
++      if (edge) {
++        window.localStorage.setItem(
++          `${storageKey}:button-docked-edge`,
++          edge,
++        );
++      } else {
++        window.localStorage.removeItem(`${storageKey}:button-docked-edge`);
++      }
++    } catch {
++      // Persisting the dock is best-effort only.
++    }
++  }
++
++  function endDrag(commit: boolean, clientX?: number, clientY?: number) {
++    const state = dragState.current;
++    clearLongPressTimer();
++    dragState.current = null;
++    if (!state?.active) return;
++    setDragging(false);
++    const next = clampAssistantPosition(
++      state.originX + ((clientX ?? state.startX) - state.startX),
++      state.originY + ((clientY ?? state.startY) - state.startY),
++    );
++    if (commit) {
++      applyRestingPosition(next);
++      persistDragPosition(next);
++    } else {
++      setDragPosition(next);
++    }
++  }
++
++  /*
++   * Rail hover recovery. The subtle race: a drag usually ends with the pointer
++   * still sitting on the button, so the browser fires no new `pointerenter`
++   * once the button collapses. Re-expanding on `pointermove` would therefore
++   * undo the collapse immediately.
++   *
++   * Instead the drop "locks" hover until the pointer physically leaves the
++   * control. A window-level move listener watches for that exit (the element
++   * can shift under a stationary cursor, so `pointerleave` alone is not
++   * reliable) and clears the lock; only then does hovering reveal the button.
++   */
++  function handlePointerEnter() {
++    pointerOver.current = true;
++    if (hoverLocked.current) return;
++    if (shouldExpandRail({ dockedEdge, railExpanded, dragging }))
++      setRailExpanded(true);
++  }
++
++  function handlePointerLeave() {
++    pointerOver.current = false;
++    hoverLocked.current = false;
++    // Never collapse mid-drag; the drop handler owns the final state.
++    if (dragState.current || dragging) return;
++    if (shouldCollapseRail({ dockedEdge, railExpanded, dragging }))
++      setRailExpanded(false);
++  }
++
++  /*
++   * A click or an aborted swipe never arms the long press, so no drop handler
++   * runs. Re-sync the rail from the real pointer position on release, otherwise
++   * a button expanded by hover would stay expanded with the cursor gone.
++   */
++  function settleRailAfterRelease() {
++    if (pointerOver.current || dragState.current || dragging) return;
++    if (shouldCollapseRail({ dockedEdge, railExpanded, dragging }))
++      setRailExpanded(false);
++  }
++
++  function lockHoverUntilPointerExit() {
++    hoverLocked.current = true;
++    const releaseOnExit = (moveEvent: PointerEvent) => {
++      const rect = containerRef.current?.getBoundingClientRect();
++      if (!rect) return;
++      const outside =
++        moveEvent.clientX < rect.left ||
++        moveEvent.clientX > rect.right ||
++        moveEvent.clientY < rect.top ||
++        moveEvent.clientY > rect.bottom;
++      if (!outside) return;
++      hoverLocked.current = false;
++      window.removeEventListener('pointermove', releaseOnExit);
++    };
++    window.addEventListener('pointermove', releaseOnExit);
++  }
++
++  function onButtonPointerDown(event: ReactPointerEvent<HTMLButtonElement>) {
++    if (event.button !== 0) return;
++    suppressClick.current = false;
++    const rect = buttonRef.current?.getBoundingClientRect();
++    if (!rect) return;
++    const state = {
++      pointerId: event.pointerId,
++      startX: event.clientX,
++      startY: event.clientY,
++      originX: rect.left,
++      originY: rect.top,
++      active: false,
++    };
++    dragState.current = state;
++    clearLongPressTimer();
++
++    const onWindowMove = (moveEvent: PointerEvent) => {
++      if (moveEvent.pointerId !== state.pointerId) return;
++      const deltaX = moveEvent.clientX - state.startX;
++      const deltaY = moveEvent.clientY - state.startY;
++
++      if (!state.active) {
++        // Cancel the long-press when the user is clearly scrolling or swiping.
++        if (Math.hypot(deltaX, deltaY) > 8) clearLongPressTimer();
++        return;
++      }
++
++      moveEvent.preventDefault();
++      setDragPosition(
++        clampAssistantPosition(state.originX + deltaX, state.originY + deltaY),
++      );
++    };
++
++    const onWindowUp = (upEvent: PointerEvent) => {
++      if (upEvent.pointerId !== state.pointerId) return;
++      window.removeEventListener('pointermove', onWindowMove);
++      window.removeEventListener('pointerup', onWindowUp);
++      window.removeEventListener('pointercancel', onWindowUp);
++      endDrag(true, upEvent.clientX, upEvent.clientY);
++    };
++
++    window.addEventListener('pointermove', onWindowMove, { passive: false });
++    window.addEventListener('pointerup', onWindowUp);
++    window.addEventListener('pointercancel', onWindowUp);
++
++    // Release outside a drag still needs to reconcile the rail.
++    window.addEventListener('pointerup', settleRailAfterRelease, { once: true });
++
++    longPressTimer.current = window.setTimeout(() => {
++      if (dragState.current !== state) return;
++      state.active = true;
++      setDragging(true);
++      suppressClick.current = true;
++      setDragPosition(clampAssistantPosition(state.originX, state.originY));
++    }, ASSISTANT_LONG_PRESS_MS);
++  }
++
++  function onButtonClick(event: ReactMouseEvent<HTMLButtonElement>) {
++    // After a drag the trailing click must not toggle the panel. Radix's
++    // trigger skips its own toggle when the event default is prevented.
++    if (suppressClick.current) {
++      suppressClick.current = false;
++      event.preventDefault();
++      event.stopPropagation();
++    }
++  }
++
+   useEffect(() => {
+     if (conversation?.model_uuid) setModelUuid(conversation.model_uuid);
+   }, [conversation?.model_uuid]);
+@@ -98,9 +388,16 @@ function AssistantPanel({ storageKey }: { storageKey: string }) {
+     // eslint-disable-next-line react-hooks/exhaustive-deps
+   }, [open, storageKey]);
+ 
++  // `open` is a dependency so a freshly opened panel jumps to the newest turn
++  // instead of leaving the user at the oldest message. The rAF waits for the
++  // popover to lay out before measuring the sentinel.
+   useEffect(() => {
+-    end.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+-  }, [conversation, busy, pendingText]);
++    if (!open) return;
++    const frame = window.requestAnimationFrame(() => {
++      end.current?.scrollIntoView({ behavior: 'auto', block: 'nearest' });
++    });
++    return () => window.cancelAnimationFrame(frame);
++  }, [open, conversation, busy, pendingText]);
+ 
+   async function submit(approved?: boolean) {
+     if (
+@@ -183,18 +480,61 @@ function AssistantPanel({ storageKey }: { storageKey: string }) {
+     setPendingText(null);
+   }
+ 
++  // Collapse only when docked, idle and not hovered. The container keeps its
++  // resting box, so the hidden button and the visible strip share one anchor
++  // and cannot drift apart; only the strip is painted while collapsed.
++  const railCollapsed = !!dockedEdge && !railExpanded && !dragging;
++  const inlinePosition = dragPosition
++    ? { left: dragPosition.x, top: dragPosition.y }
++    : undefined;
++
+   return (
+-    <div className="fixed bottom-20 right-5 z-50">
++    <div
++      ref={containerRef}
++      className={
++        dragPosition
++          ? 'fixed z-50'
++          : 'fixed bottom-20 right-5 z-50'
++      }
++      style={inlinePosition}
++      onPointerEnter={handlePointerEnter}
++      onPointerLeave={handlePointerLeave}
++    >
+       <Popover open={open} onOpenChange={setOpen}>
+         <PopoverTrigger asChild>
+           <Button
++            ref={buttonRef}
+             size="icon"
+-            className="size-12 rounded-full shadow-lg"
+             aria-label={t('assistant.title')}
++            aria-expanded={railCollapsed ? false : undefined}
++            className={`size-12 rounded-full shadow-lg ${
++              dragging
++                ? 'cursor-grabbing scale-105'
++                : railCollapsed
++                  ? 'cursor-pointer'
++                  : 'cursor-grab'
++            } transition-[transform,opacity] duration-200`}
++            style={{
++              touchAction: 'none',
++              opacity: railCollapsed ? 0 : 1,
++            }}
++            onClick={onButtonClick}
++            onPointerDown={onButtonPointerDown}
++            onContextMenu={(event) => event.preventDefault()}
+           >
+             <MessageCircle className="size-6" />
+           </Button>
+         </PopoverTrigger>
++        {railCollapsed && (
++          <span
++            role="presentation"
++            aria-hidden="true"
++            className={`pointer-events-none absolute top-1/2 h-14 -translate-y-1/2 rounded-full bg-[#3b82f6] shadow-md ${
++              dockedEdge === 'right' ? 'right-0' : 'left-0'
++            }`}
++            style={{ width: ASSISTANT_RAIL_WIDTH }}
++          />
++        )}
+         <PopoverContent
+           align="end"
+           side="top"
+@@ -287,6 +627,7 @@ function AssistantPanel({ storageKey }: { storageKey: string }) {
+                   key={index}
+                   tool={message.tool}
+                   content={message.content}
++                  defaultCollapsed={!busy && conversation.status === 'ready'}
+                 />
+               ) : (
+                 <div
+diff --git a/web/src/app/home/components/assistant-dock.ts b/web/src/app/home/components/assistant-dock.ts
+new file mode 100644
+index 0000000..3f37d04
+--- /dev/null
++++ b/web/src/app/home/components/assistant-dock.ts
+@@ -0,0 +1,89 @@
++/**
++ * Pure geometry + state helpers for the floating workspace assistant button.
++ *
++ * The component keeps these decisions here so the dock/rail transitions stay
++ * testable without a DOM. The key invariant is that the *same* edge value
++ * drives the collapsed strip and the expanded button, so they can never drift
++ * apart or fight each other (the race the UI is careful to avoid).
++ */
++
++export const ASSISTANT_BUTTON_SIZE = 48;
++/** Distance to the viewport edge that snaps the button into the rail. */
++export const ASSISTANT_SNAP_THRESHOLD = 24;
++/** Rail strip that stays visible while collapsed, in pixels. */
++export const ASSISTANT_RAIL_WIDTH = 6;
++
++export type AssistantDragPosition = { x: number; y: number };
++export type AssistantEdge = 'left' | 'right' | null;
++
++/** Viewport box the button may occupy. Kept explicit so tests can pin a size. */
++export type AssistantViewport = { width: number; height: number };
++
++export function clampAssistantPosition(
++  x: number,
++  y: number,
++  viewport: AssistantViewport,
++): AssistantDragPosition {
++  const maxX = Math.max(0, viewport.width - ASSISTANT_BUTTON_SIZE);
++  const maxY = Math.max(0, viewport.height - ASSISTANT_BUTTON_SIZE);
++  return {
++    x: Math.min(Math.max(0, x), maxX),
++    y: Math.min(Math.max(0, y), maxY),
++  };
++}
++
++/**
++ * Decide whether a resting position is docked against a vertical edge.
++ * The left edge wins ties so a centred drag always resolves deterministically.
++ */
++export function resolveAssistantEdge(
++  x: number,
++  viewport: AssistantViewport,
++): AssistantEdge {
++  const maxX = Math.max(0, viewport.width - ASSISTANT_BUTTON_SIZE);
++  const leftGap = x;
++  const rightGap = maxX - x;
++  if (leftGap <= ASSISTANT_SNAP_THRESHOLD && leftGap <= rightGap) return 'left';
++  if (rightGap <= ASSISTANT_SNAP_THRESHOLD) return 'right';
++  return null;
++}
++
++export type AssistantHoverInput = {
++  dockedEdge: AssistantEdge;
++  railExpanded: boolean;
++  /** A long press has armed the drag, or the pointer is actively moving. */
++  dragging: boolean;
++};
++
++/** Distance to the viewport edge that snaps the button into the rail. */
++
++/**
++ * Hovering any part of the control must reveal the full button again.
++ * Only a docked *and still collapsed* button needs to expand, so a pointer that
++ * merely jitters inside an already expanded button does no state churn.
++ */
++export function shouldExpandRail(input: AssistantHoverInput): boolean {
++  if (input.dragging) return false;
++  return !!input.dockedEdge && !input.railExpanded;
++}
++
++/**
++ * A docked button collapses to the strip when the pointer leaves. This is the
++ * mirror of `shouldExpandRail` and is keyed on `railExpanded` being *true* —
++ * the earlier `!railExpanded` form made a revealed button impossible to
++ * re-collapse, which is the bug this guards against. The panel being open pins
++ * it, because the popover stays anchored to the button.
++ */
++export function shouldCollapseRail(input: AssistantHoverInput): boolean {
++  if (input.dragging) return false;
++  return !!input.dockedEdge && input.railExpanded;
++}
++
++/**
++ * After a drop the button always starts collapsed, even though the pointer is
++ * still over it. The rail is then held collapsed until the pointer exits, which
++ * avoids the "drops under the cursor and never comes back" race.
++ */
++export function restingRailExpanded(): boolean {
++  return false;
++}
+diff --git a/web/tests/unit/assistant-dock-rail.test.mjs b/web/tests/unit/assistant-dock-rail.test.mjs
+new file mode 100644
+index 0000000..7d50c72
+--- /dev/null
++++ b/web/tests/unit/assistant-dock-rail.test.mjs
+@@ -0,0 +1,151 @@
++import assert from 'node:assert/strict';
++import fs from 'node:fs';
++import test from 'node:test';
++import ts from 'typescript';
++
++// The floating assistant button docks against a viewport edge, collapses into a
++// short blue rail, and re-expands on hover. The transition rules are pure so
++// they can be pinned here: the race this guards against is a button that drops
++// under the cursor and never becomes visible again.
++const sourcePath = new URL(
++  '../../src/app/home/components/assistant-dock.ts',
++  import.meta.url,
++);
++assert.ok(fs.existsSync(sourcePath), 'Missing assistant dock module');
++const compiled = ts.transpileModule(fs.readFileSync(sourcePath, 'utf8'), {
++  compilerOptions: { module: ts.ModuleKind.CommonJS },
++}).outputText;
++const loaded = { exports: {} };
++new Function('require', 'module', 'exports', compiled)(
++  () => {
++    throw new Error('assistant-dock must stay dependency free');
++  },
++  loaded,
++  loaded.exports,
++);
++const {
++  ASSISTANT_BUTTON_SIZE,
++  ASSISTANT_SNAP_THRESHOLD,
++  ASSISTANT_RAIL_WIDTH,
++  clampAssistantPosition,
++  resolveAssistantEdge,
++  shouldCollapseRail,
++  shouldExpandRail,
++  restingRailExpanded,
++} = loaded.exports;
++
++const viewport = { width: 1280, height: 800 };
++const maxX = viewport.width - ASSISTANT_BUTTON_SIZE;
++
++test('clamping keeps the button fully inside the viewport', () => {
++  assert.deepEqual(clampAssistantPosition(-50, -50, viewport), { x: 0, y: 0 });
++  assert.deepEqual(clampAssistantPosition(9999, 9999, viewport), {
++    x: maxX,
++    y: viewport.height - ASSISTANT_BUTTON_SIZE,
++  });
++  assert.deepEqual(clampAssistantPosition(400, 300, viewport), {
++    x: 400,
++    y: 300,
++  });
++});
++
++test('a narrow viewport never produces a negative travel range', () => {
++  assert.deepEqual(
++    clampAssistantPosition(10, 10, { width: 20, height: 20 }),
++    { x: 0, y: 0 },
++  );
++});
++
++test('positions within the snap threshold dock to the nearest edge', () => {
++  assert.equal(resolveAssistantEdge(0, viewport), 'left');
++  assert.equal(resolveAssistantEdge(ASSISTANT_SNAP_THRESHOLD, viewport), 'left');
++  assert.equal(resolveAssistantEdge(maxX, viewport), 'right');
++  assert.equal(
++    resolveAssistantEdge(maxX - ASSISTANT_SNAP_THRESHOLD, viewport),
++    'right',
++  );
++});
++
++test('a centred position stays free floating', () => {
++  assert.equal(resolveAssistantEdge(Math.round(maxX / 2), viewport), null);
++  assert.equal(
++    resolveAssistantEdge(ASSISTANT_SNAP_THRESHOLD + 1, viewport),
++    null,
++  );
++});
++
++test('the left edge wins ties so a centred drop is deterministic', () => {
++  // A viewport sized so both gaps are inside the snap threshold at x = 0.
++  const tight = { width: ASSISTANT_BUTTON_SIZE, height: 400 };
++  assert.equal(resolveAssistantEdge(0, tight), 'left');
++});
++
++test('hovering a docked rail expands it, hovering a free button does not', () => {
++  assert.equal(
++    shouldExpandRail({ dockedEdge: 'right', railExpanded: false, dragging: false }),
++    true,
++  );
++  assert.equal(
++    shouldExpandRail({ dockedEdge: null, railExpanded: false, dragging: false }),
++    false,
++  );
++  // Already expanded: nothing to do, so no redundant state churn on every move.
++  assert.equal(
++    shouldExpandRail({ dockedEdge: 'left', railExpanded: true, dragging: false }),
++    false,
++  );
++});
++
++test('a drag in progress never expands or collapses the rail', () => {
++  const dragging = { dockedEdge: 'left', railExpanded: false, dragging: true };
++  assert.equal(shouldExpandRail(dragging), false);
++  assert.equal(shouldCollapseRail(dragging), false);
++});
++
++test('only an *expanded* docked button collapses when the pointer leaves', () => {
++  // Regression: keying this on `!railExpanded` made a revealed button
++  // impossible to collapse again, so it stayed open forever after one hover.
++  assert.equal(
++    shouldCollapseRail({ dockedEdge: 'left', railExpanded: true, dragging: false }),
++    true,
++  );
++  assert.equal(
++    shouldCollapseRail({ dockedEdge: 'left', railExpanded: false, dragging: false }),
++    false,
++  );
++  assert.equal(
++    shouldCollapseRail({ dockedEdge: null, railExpanded: true, dragging: false }),
++    false,
++  );
++});
++
++test('expand then leave round-trips back to the collapsed rail', () => {
++  const docked = { dockedEdge: 'right', railExpanded: false, dragging: false };
++  // Hover: reveal the button.
++  assert.equal(shouldExpandRail(docked), true);
++  // Pointer leaves: the revealed button must collapse again.
++  assert.equal(
++    shouldCollapseRail({ ...docked, railExpanded: true }),
++    true,
++  );
++  // A second hover re-reveals it, so the cycle is repeatable.
++  assert.equal(shouldExpandRail(docked), true);
++});
++
++test('dropping always starts collapsed so the rail is never stuck open', () => {
++  // The pointer is still over the button on drop; the next pointermove expands.
++  assert.equal(restingRailExpanded(), false);
++  assert.equal(
++    shouldExpandRail({
++      dockedEdge: 'right',
++      railExpanded: restingRailExpanded(),
++      dragging: false,
++    }),
++    true,
++  );
++});
++
++test('the rail strip stays thinner than the button it replaces', () => {
++  assert.ok(ASSISTANT_RAIL_WIDTH > 0);
++  assert.ok(ASSISTANT_RAIL_WIDTH < ASSISTANT_BUTTON_SIZE);
++});
