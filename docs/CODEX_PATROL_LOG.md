@@ -1212,3 +1212,8 @@ origin/main 与双机代码均为 5adc40e。双机各 284 项单测全部通过�
 - 2026-12-10 17:57:01 UTC+08:00 | published L/R 33/33 | builds 10/10 | unbuilt 70/132 | new unbuilt with source 60/122 | local free 241.0 GiB | eval containers 2 | alerts local_admission_failures(1), remote_admission_failures(1)
 
 - 2026-12-10 18:12:01 UTC+08:00 | published L/R 33/33 | builds 3/10 | unbuilt 71/133 | new unbuilt with source 60/123 | local free 257.0 GiB | eval containers 2 | alerts remote_admission_failures(1), unaudited_glm53_zeros(1): runs_nolog/langbot-app-langbot-2e44d882-461__fSfj63z
+
+- 2026-12-10 18:27:01 UTC+08:00 | published L/R 33/33 | builds 10/10 | unbuilt 101/133 | new unbuilt with source 84/123 | local free 316.0 GiB | eval containers 0 | alerts local_admission_failures(1), unaudited_glm53_zeros(2): runs_nolog/langbot-app-langbot-2e44d882-461__fSfj63z, runs_wfonly/langbot-app-langbot-2e44d882-461__TuXwNBc
+
+- 2026-12-10 18:42:01 UTC+08:00 | published L/R 33/34 | builds 10/10 | unbuilt 101/148 | new unbuilt with source 91/132 | local free 349.0 GiB | eval containers 0 | alerts local_admission_failures(2), git_head_mismatch:local=f8e6486 vs remote=9605f01, unaudited_glm53_zeros(2): runs_nolog/langbot-app-langbot-2e44d882-461__fSfj63z, runs_wfonly/langbot-app-langbot-2e44d882-461__TuXwNBc
+- 2026-12-10 18:42:01 UTC+08:00 | remote 新入库 cherryhq-cherry-studio-6dbd1456-59b35234-ac46a96acf-gha

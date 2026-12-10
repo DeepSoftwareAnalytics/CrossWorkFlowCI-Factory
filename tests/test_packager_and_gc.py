@@ -1340,6 +1340,10 @@ jobs:
         self.assertEqual(old_st["matrix"]["shard"], [1])  # proves legacy str-only bug!
         new_st, _ = _filter_matrix_non_linux(st_mat, matrix_pin=dual_pin)
         self.assertEqual(new_st["matrix"]["shard"], [2, 3])
+        # 7) `build_auto_test_probe` prioritizes kept-job executed test dirs over unexecuted/ignored dirs (`v794`)
+        probe_src = inspect.getsource(gha_packager.build_auto_test_probe)
+        self.assertIn("wf_blob_no_ignore", probe_src)
+        self.assertIn("(in_exact_frag, in_exact_log, in_wf, in_test_wd, in_patch,", probe_src)
 
 
 if __name__ == "__main__":

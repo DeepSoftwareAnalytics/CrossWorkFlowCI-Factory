@@ -2443,13 +2443,23 @@ def build_auto_test_probe(
             if wd and not wd.startswith("$"):
                 test_wds.add(wd)
 
-    # Rank test files: exact full-path failure match -> deepest active test working-directory -> same dir/module as patch -> workflow-mentioned dir -> loose basename
+    # Rank test files: exact full-path failure match -> active kept-job workflow test directory (excluding --ignore) -> deepest active test working-directory -> same dir/module as patch -> loose basename
+    wf_blob_no_ignore = re.sub(r"(?:--ignore|--exclude|--deselect)(?:=|\s+)['\"]?[A-Za-z0-9_./*-]+['\"]?", "", wf_blob)
+    def _in_kept_wf_test_dir(parent: str, top2: str) -> int:
+        if not wf_blob_no_ignore or parent == ".":
+            return 1
+        for cand_d in (parent, top2):
+            if cand_d and re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(cand_d)}(?=$|[/\s'\"])", wf_blob_no_ignore):
+                return 0
+        return 1
+
     def _rank(path: str) -> tuple[int, int, int, int, int, int, str]:
         bn = Path(path).name
         parent = str(Path(path).parent)
         top2 = "/".join(Path(path).parts[:2]) if len(Path(path).parts) >= 3 else parent
         in_exact_frag = 0 if (frag_blob and path in frag_blob) else 1
         in_exact_log = 0 if (historical_logs_text and path in historical_logs_text) else 1
+        in_wf = _in_kept_wf_test_dir(parent, top2)
         in_test_wd = -max((len(wd) for wd in test_wds if path == wd or path.startswith(wd + "/")), default=0) if test_wds else 0
         if path in patch_files:
             in_patch = 0
@@ -2459,10 +2469,9 @@ def build_auto_test_probe(
             in_patch = 2
         else:
             in_patch = 3
-        in_wf = 0 if (wf_blob and parent != "." and (parent in wf_blob or (top2 and top2 in wf_blob))) else 1
         in_bn = 0 if (len(bn) >= 12 and ((frag_blob and bn in frag_blob) or (historical_logs_text and bn in historical_logs_text))) else 1
         depth = len(Path(path).parts)
-        return (in_exact_frag, in_exact_log, in_test_wd, in_patch, in_wf, in_bn * 100 + depth, path)
+        return (in_exact_frag, in_exact_log, in_wf, in_test_wd, in_patch, in_bn * 100 + depth, path)
 
     if primary == "go":
         go_tests = [f for f in files if f.endswith("_test.go") and "/vendor/" not in f and not f.startswith("vendor/")]
