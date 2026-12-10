@@ -3547,6 +3547,25 @@ exit 0
 CWCI_GH_OFFLINE_SHIM
   chmod 755 /usr/local/bin/gh 2>/dev/null || true
 fi
+if [ -x /usr/bin/curl ] && [ ! -e /usr/local/bin/curl ]; then
+  cat > /usr/local/bin/curl <<'CWCI_CURL_UV_OFFLINE_SHIM'
+#!/bin/sh
+if [ "${{UV_OFFLINE:-}}" = "1" ] || [ "${{CARGO_NET_OFFLINE:-}}" = "true" ]; then
+  case " $* " in
+    *astral.sh/uv/*install.sh*)
+      cat <<'CWCI_UV_BOOT'
+mkdir -p "${{HOME:-/root}}/.local/bin" "${{HOME:-/root}}/.cargo/bin"
+[ -x /usr/local/bin/uv ] && ln -sf /usr/local/bin/uv "${{HOME:-/root}}/.local/bin/uv"
+[ -x /usr/local/bin/uvx ] && ln -sf /usr/local/bin/uvx "${{HOME:-/root}}/.local/bin/uvx"
+CWCI_UV_BOOT
+      exit 0
+      ;;
+  esac
+fi
+exec /usr/bin/curl "$@"
+CWCI_CURL_UV_OFFLINE_SHIM
+  chmod 755 /usr/local/bin/curl 2>/dev/null || true
+fi
 _REAL_RUSTUP=$(command -v rustup 2>/dev/null || true)
 if [ -n "$_REAL_RUSTUP" ] && [ -x "$_REAL_RUSTUP" ]; then
   mkdir -p /opt/cwci-real-rustup
@@ -4571,6 +4590,25 @@ exit 0
 CWCI_GH_OFFLINE_SHIM
   chmod 755 /usr/local/bin/gh 2>/dev/null || true
 fi
+if [ -x /usr/bin/curl ] && [ ! -e /usr/local/bin/curl ]; then
+  cat > /usr/local/bin/curl <<'CWCI_CURL_UV_OFFLINE_SHIM'
+#!/bin/sh
+if [ "${{UV_OFFLINE:-}}" = "1" ] || [ "${{CARGO_NET_OFFLINE:-}}" = "true" ]; then
+  case " $* " in
+    *astral.sh/uv/*install.sh*)
+      cat <<'CWCI_UV_BOOT'
+mkdir -p "${{HOME:-/root}}/.local/bin" "${{HOME:-/root}}/.cargo/bin"
+[ -x /usr/local/bin/uv ] && ln -sf /usr/local/bin/uv "${{HOME:-/root}}/.local/bin/uv"
+[ -x /usr/local/bin/uvx ] && ln -sf /usr/local/bin/uvx "${{HOME:-/root}}/.local/bin/uvx"
+CWCI_UV_BOOT
+      exit 0
+      ;;
+  esac
+fi
+exec /usr/bin/curl "$@"
+CWCI_CURL_UV_OFFLINE_SHIM
+  chmod 755 /usr/local/bin/curl 2>/dev/null || true
+fi
 _REAL_RUSTUP=$(command -v rustup 2>/dev/null || true)
 if [ -n "$_REAL_RUSTUP" ] && [ -x "$_REAL_RUSTUP" ]; then
   mkdir -p /opt/cwci-real-rustup
@@ -5048,6 +5086,25 @@ if [ -x /usr/bin/gh ]; then exec /usr/bin/gh "$@"; fi
 exit 0
 CWCI_GH_OFFLINE_SHIM
   chmod 755 /usr/local/bin/gh 2>/dev/null || true
+fi
+if [ -x /usr/bin/curl ] && [ ! -e /usr/local/bin/curl ]; then
+  cat > /usr/local/bin/curl <<'CWCI_CURL_UV_OFFLINE_SHIM'
+#!/bin/sh
+if [ "${{UV_OFFLINE:-}}" = "1" ] || [ "${{CARGO_NET_OFFLINE:-}}" = "true" ]; then
+  case " $* " in
+    *astral.sh/uv/*install.sh*)
+      cat <<'CWCI_UV_BOOT'
+mkdir -p "${{HOME:-/root}}/.local/bin" "${{HOME:-/root}}/.cargo/bin"
+[ -x /usr/local/bin/uv ] && ln -sf /usr/local/bin/uv "${{HOME:-/root}}/.local/bin/uv"
+[ -x /usr/local/bin/uvx ] && ln -sf /usr/local/bin/uvx "${{HOME:-/root}}/.local/bin/uvx"
+CWCI_UV_BOOT
+      exit 0
+      ;;
+  esac
+fi
+exec /usr/bin/curl "$@"
+CWCI_CURL_UV_OFFLINE_SHIM
+  chmod 755 /usr/local/bin/curl 2>/dev/null || true
 fi
 _REAL_RUSTUP=$(command -v rustup 2>/dev/null || true)
 if [ -n "$_REAL_RUSTUP" ] && [ -x "$_REAL_RUSTUP" ]; then

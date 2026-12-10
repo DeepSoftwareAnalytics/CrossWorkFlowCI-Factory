@@ -879,6 +879,21 @@ class LinterZeroTestProbeAndServicesTests(unittest.TestCase):
             )
             self.assertIsNone(rej)
 
+    def test_polars_and_qdrant_uv_bootstrap_not_false_killed(self):
+        self.assertIsNone(
+            compiler.LIVE_EXTERNAL_FETCH_RE.search("curl -LsSf https://astral.sh/uv/$UV_VERSION/install.sh | sh")
+        )
+        self.assertIsNone(
+            compiler.LIVE_EXTERNAL_FETCH_RE.search("curl -LsSf https://astral.sh/uv/install.sh | sh")
+        )
+        self.assertIsNotNone(
+            compiler.LIVE_EXTERNAL_FETCH_RE.search("curl -Lo app.bin https://example.com/live/data.json")
+        )
+        flt = config.compile_filters(config.load_mining_config())
+        self.assertIsNone(flt["runtime_dep_upgrade"].search("uv pip install -U typing-extensions"))
+        self.assertIsNone(flt["runtime_dep_upgrade"].search("pip install --upgrade pip setuptools wheel"))
+        self.assertIsNotNone(flt["runtime_dep_upgrade"].search("pip install --upgrade requests boto3"))
+
 
 if __name__ == "__main__":
     unittest.main()

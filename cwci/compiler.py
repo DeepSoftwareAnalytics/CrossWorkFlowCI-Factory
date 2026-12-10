@@ -1602,7 +1602,7 @@ HEAVY_OR_EXTERNAL_CMD_RE = re.compile(
     re.I,
 )
 LIVE_EXTERNAL_FETCH_RE = re.compile(
-    r"\b(?:curl|wget)\b[^\n;|&]*https?://(?!(?:127\.0\.0\.1|localhost|0\.0\.0\.0|rustwasm\.github\.io/wasm-pack)\b)[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}",
+    r"\b(?:curl|wget)\b[^\n;|&]*https?://(?!(?:127\.0\.0\.1|localhost|0\.0\.0\.0|rustwasm\.github\.io/wasm-pack)\b|astral\.sh/uv/)[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}",
     re.I,
 )
 SUBSTANTIVE_SIBLING_JOB_RE = re.compile(
