@@ -2620,12 +2620,34 @@ def execute_locked(task, agent, jobs, cli):
     is_gha_task = (Path(task) / "tests" / "verify_spec.json").is_file()
     if not results:
         harbor_agent = ("oracle" if is_gha_task else "nop") if agent == "developer" else agent
-        with (jobs / (agent + ".log")).open("a") as log:
-            subprocess.run([cli, "run", "-p", str(task), "-a", harbor_agent, "--jobs-dir", str(jobs),
-                            "--job-name", agent, "--environment-build-timeout-multiplier", "3.0"],
-                           stdout=log, stderr=subprocess.STDOUT, check=False)
-        cleanup_trial_containers(job)
-        results = list(job.glob("*/result.json"))
+        probe_img = "alpine:3.23.4@sha256:5b10f432ef3da1b8d4c7eb6c487f2f5a8f096bc91145e68878dd4a5019afde11"
+        for _probe_try in range(2):
+            if is_gha_task:
+                try:
+                    subprocess.run(
+                        ["docker", "container", "run", "--rm", probe_img, "true"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180, check=False,
+                    )
+                except Exception:
+                    pass
+            with (jobs / (agent + ".log")).open("a") as log:
+                subprocess.run([cli, "run", "-p", str(task), "-a", harbor_agent, "--jobs-dir", str(jobs),
+                                "--job-name", agent, "--environment-build-timeout-multiplier", "3.0"],
+                               stdout=log, stderr=subprocess.STDOUT, check=False)
+            cleanup_trial_containers(job)
+            results = list(job.glob("*/result.json"))
+            if results:
+                break
+            try:
+                tail_txt = (jobs / (agent + ".log")).read_text(encoding="utf-8", errors="replace")[-2000:]
+            except OSError:
+                tail_txt = ""
+            if _probe_try == 0 and "network_mode='no-network' is not supported" in tail_txt:
+                if job.exists():
+                    job.rename(jobs / f"{agent}-probe-retry-{time.time_ns()}")
+                time.sleep(5)
+                continue
+            break
     payload = {"agent": agent, "state": "evaluation_error", "finished": time.time(),"attempt": attempt}
     if len(results) == 1:
         trial = read(results[0])
