@@ -2051,9 +2051,32 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                         and (multi_jobs or item[3] >= 2)
                         and (t_lines == 0 or nt_files >= 3 or disjoint_ratio >= 0.35)
                     )
+                    # Tier-0 `0/0/0` & Tier-1 `0/0/1` archetype prioritization + multi-category broadening (`v793`):
+                    #  0: Service-sidecar + Multi-Job/Workflow (exact #33 LangBot SQLite-false-green vs PG-sidecar DNA)
+                    #     OR Multi-Job + Zero-test-edit (`t_lines == 0`, `nt_files >= 3`)
+                    #     OR Zero-test-edit + Deep disjoint cross-layer fix (`nt_files >= 4`, `disjoint_ratio >= 0.5`)
+                    #  1: Any Service-sidecar OR Multi-Job cross-module (`nt_files >= 4` or `disjoint_ratio >= 0.45`)
+                    #  2: All other hard candidates
+                    archetype_000_tier = (
+                        0 if (
+                            (has_svc and (multi_jobs or item[3] >= 2))
+                            or (t_lines == 0 and (multi_jobs or item[3] >= 2) and nt_files >= 3)
+                            or (t_lines == 0 and nt_files >= 4 and disjoint_ratio >= 0.5 and nt_lines >= 60)
+                        )
+                        else (
+                            1 if (
+                                has_svc
+                                or ((multi_jobs or item[3] >= 2) and (nt_files >= 4 or disjoint_ratio >= 0.45))
+                                or (streak >= 2 and nt_files >= 4)
+                            )
+                            else 2
+                        )
+                    )
                     return (
                         active_repos.get(repo_name, 0) >= repo_cap,
                         bool(item[5]),
+                        archetype_000_tier,
+                        min_cat_active > 0 if cats else True,
                         not is_hard_priority,
                         is_heavy and has_fast_pending and active_heavy >= max(1, max_heavy_compile - 1),
                         not is_fast_000_gene if has_fast_pending else False,
@@ -2070,7 +2093,7 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                         item[4],
                         diff_tier,
                         min_cat_active,
-                        -(float(r.get("hard_score", r.get("priority_score", 0.0))) + hard_topology_dispatch_bonus(r) + (15.0 if has_warm_sib else 0.0) + (20.0 if is_fast_000_gene else 0.0)),
+                        -(float(r.get("hard_score", r.get("priority_score", 0.0))) + hard_topology_dispatch_bonus(r) + (15.0 if has_warm_sib else 0.0) + (30.0 if archetype_000_tier == 0 else (15.0 if archetype_000_tier == 1 else 0.0)) + (20.0 if is_fast_000_gene else 0.0)),
                         -min(streak, 6),
                         -nt_lines,
                         item[3],
