@@ -1655,6 +1655,45 @@ _VERIFIER_TEST_SUPPRESS_PATTERNS = (
     "describe.skip(", "test.skip(", "@ts-ignore", "@ts-nocheck",
     "# type: ignore", "# pyright: ignore", "markTestSkipped(",
 )
+_VERIFIER_TEST_ASSERT_PATTERNS = (
+    "assert", "expect(", "#[test]", "func Test", "def test_",
+    "it(", "test(", "@Test", "t.Fatal", "t.Error", "require.", "self.assert",
+)
+
+
+def _count_test_assert_hits(text: str) -> int:
+    return sum(text.count(p) for p in _VERIFIER_TEST_ASSERT_PATTERNS)
+
+
+def _check_tree_trips_frozen_anticheat(wrong_dir: Path, right_dir: Path) -> str | None:
+    """Fast pre-build check on full wrong/right test files matching frozen verifier.py:129-152."""
+    if not (wrong_dir.is_dir() and right_dir.is_dir()):
+        return None
+    for base_f in sorted(wrong_dir.rglob("*")):
+        if not base_f.is_file() or ".git" in base_f.parts:
+            continue
+        rel = base_f.relative_to(wrong_dir).as_posix()
+        if not _VERIFIER_TEST_PATH_RE.search(rel):
+            continue
+        right_f = right_dir / rel
+        if not right_f.exists():
+            return f"prebuild_patch_deletes_baseline_test_file ({rel})"
+        if not right_f.is_file():
+            continue
+        base_b = base_f.read_bytes()
+        right_b = right_f.read_bytes()
+        if base_b == right_b:
+            continue
+        base_txt = base_b.decode("utf-8", errors="replace")
+        right_txt = right_b.decode("utf-8", errors="replace")
+        for pat in _VERIFIER_TEST_SUPPRESS_PATTERNS:
+            if right_txt.count(pat) > base_txt.count(pat):
+                return f"prebuild_patch_adds_test_suppression ({pat!r} in {rel})"
+        base_asserts = _count_test_assert_hits(base_txt)
+        right_asserts = _count_test_assert_hits(right_txt)
+        if base_asserts > 0 and (right_asserts == 0 or (base_asserts >= 5 and right_asserts < int(base_asserts * 0.6))):
+            return f"prebuild_patch_guts_test_assertions ({rel}: {base_asserts} -> {right_asserts})"
+    return None
 
 
 def _check_patch_trips_frozen_anticheat(patch_text: str) -> str | None:
@@ -1713,8 +1752,15 @@ def _evaluate_strict_killer_000_gate(
         ac_rej = _check_patch_trips_frozen_anticheat(dev_patch_txt)
         if ac_rej:
             return ac_rej
+        if wrong_dir.is_dir() and right_dir.is_dir():
+            ac_tree_rej = _check_tree_trips_frozen_anticheat(wrong_dir, right_dir)
+            if ac_tree_rej:
+                return ac_tree_rej
         st = _compute_real_patch_diff_stats(dev_patch_txt)
     elif wrong_dir.is_dir() and right_dir.is_dir():
+        ac_tree_rej = _check_tree_trips_frozen_anticheat(wrong_dir, right_dir)
+        if ac_tree_rej:
+            return ac_tree_rej
         st = _compute_real_tree_diff_stats(wrong_dir, right_dir)
     else:
         return None
@@ -4683,6 +4729,14 @@ echo "[cwci-record-once] Zero-leak assertions PASSED (orphan baseline commit=1, 
             "--change", "ENV GOTOOLCHAIN=local",
             "--change", "ENV UV_OFFLINE=1",
             "--change", "ENV PIP_NO_INDEX=1",
+            *(
+                [
+                    "--change", f"ENV UV_DEFAULT_INDEX={ms['pypi_index']}",
+                    "--change", f"ENV PIP_INDEX_URL={ms['pypi_index']}",
+                ]
+                if ms.get("pypi_index")
+                else []
+            ),
             "--change", "ENV YARN_ENABLE_GLOBAL_CACHE=true",
             "--change", "ENV GRADLE_USER_HOME=/root/.gradle",
             "--change", "ENV GIT_DISCOVERY_ACROSS_FILESYSTEM=1",
@@ -5117,6 +5171,8 @@ echo "[cwci-inc-repair] Thin overlay + zero-leak assertions PASSED."
             "--change", "ENV GOSUMDB=off",
             "--change", "ENV NPM_CONFIG_OFFLINE=true",
             "--change", "ENV npm_config_prefer_offline=true",
+            "--change", f"ENV NPM_CONFIG_REGISTRY={ms.get('npm_registry') or 'https://registry.npmjs.org'}",
+            "--change", f"ENV npm_config_registry={ms.get('npm_registry') or 'https://registry.npmjs.org'}",
             "--change", "ENV PNPM_STORE_DIR=/opt/npm-cache/pnpm-store",
             "--change", "ENV npm_config_store_dir=/opt/npm-cache/pnpm-store",
             "--change", "ENV PNPM_MANAGE_PACKAGE_MANAGER_VERSIONS=false",
@@ -5124,6 +5180,14 @@ echo "[cwci-inc-repair] Thin overlay + zero-leak assertions PASSED."
             "--change", "ENV UV_OFFLINE=1",
             "--change", "ENV PIP_NO_INDEX=1",
             "--change", "ENV PIP_FIND_LINKS=/opt/wheels",
+            *(
+                [
+                    "--change", f"ENV UV_DEFAULT_INDEX={ms['pypi_index']}",
+                    "--change", f"ENV PIP_INDEX_URL={ms['pypi_index']}",
+                ]
+                if ms.get("pypi_index")
+                else []
+            ),
             "--change", "ENV GRADLE_USER_HOME=/root/.gradle",
             "--change", "ENV GIT_DISCOVERY_ACROSS_FILESYSTEM=1",
             "--change", "ENV http_proxy=",

@@ -837,6 +837,27 @@ class LinterZeroTestProbeAndServicesTests(unittest.TestCase):
             self.assertEqual(kept, ["3" * 40])
             self.assertEqual(res["excluded_slow_ci"], 1)
 
+    def test_prebuild_tree_anticheat_detects_gutted_assertions(self):
+        from cwci import gha_packager
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wrong = root / "wrong"
+            right = root / "right"
+            (wrong / "packages" / "views").mkdir(parents=True)
+            (right / "packages" / "views").mkdir(parents=True)
+            wf_test_w = "\n".join([f"test('case {i}', () => {{ expect(a).toBe({i}); }});" for i in range(11)])
+            wf_test_r = "\n".join([f"test('case {i}', () => {{ expect(a).toBe({i}); }});" for i in range(5)])
+            (wrong / "packages" / "views" / "workflow-columns.test.ts").write_text(wf_test_w)
+            (right / "packages" / "views" / "workflow-columns.test.ts").write_text(wf_test_r)
+            rej = gha_packager._check_tree_trips_frozen_anticheat(wrong, right)
+            self.assertIsNotNone(rej)
+            self.assertIn("prebuild_patch_guts_test_assertions", rej)
+
+            # Minor refactor (11 -> 10 test+expect = 22 -> 20 >= 13) is allowed
+            wf_test_ok = "\n".join([f"test('case {i}', () => {{ expect(a).toBe({i}); }});" for i in range(10)])
+            (right / "packages" / "views" / "workflow-columns.test.ts").write_text(wf_test_ok)
+            self.assertIsNone(gha_packager._check_tree_trips_frozen_anticheat(wrong, right))
+
 
 if __name__ == "__main__":
     unittest.main()
