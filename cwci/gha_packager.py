@@ -3596,6 +3596,7 @@ if [ -x /usr/local/bin/uv ] && [ ! -e /usr/local/bin/uv.cwci-real ] && [ "$(head
 #!/bin/sh
 if [ "${{UV_OFFLINE:-}}" = "1" ]; then
   export UV_FIND_LINKS="${{UV_FIND_LINKS:-/opt/wheels}}"
+  export UV_LINK_MODE="${{UV_LINK_MODE:-symlink}}"
   case "${{1:-}}" in
     sync|run)
       if [ -f uv.lock ] || [ -f ../uv.lock ] || [ -f ../../uv.lock ]; then
@@ -4709,6 +4710,7 @@ if [ -x /usr/local/bin/uv ] && [ ! -e /usr/local/bin/uv.cwci-real ] && [ "$(head
 #!/bin/sh
 if [ "${{UV_OFFLINE:-}}" = "1" ]; then
   export UV_FIND_LINKS="${{UV_FIND_LINKS:-/opt/wheels}}"
+  export UV_LINK_MODE="${{UV_LINK_MODE:-symlink}}"
   case "${{1:-}}" in
     sync|run)
       if [ -f uv.lock ] || [ -f ../uv.lock ] || [ -f ../../uv.lock ]; then
@@ -5248,6 +5250,7 @@ if [ -x /usr/local/bin/uv ] && [ ! -e /usr/local/bin/uv.cwci-real ] && [ "$(head
 #!/bin/sh
 if [ "${{UV_OFFLINE:-}}" = "1" ]; then
   export UV_FIND_LINKS="${{UV_FIND_LINKS:-/opt/wheels}}"
+  export UV_LINK_MODE="${{UV_LINK_MODE:-symlink}}"
   case "${{1:-}}" in
     sync|run)
       if [ -f uv.lock ] || [ -f ../uv.lock ] || [ -f ../../uv.lock ]; then
