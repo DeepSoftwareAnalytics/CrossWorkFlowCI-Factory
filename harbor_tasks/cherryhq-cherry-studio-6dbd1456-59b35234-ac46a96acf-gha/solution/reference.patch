@@ -1,0 +1,1978 @@
+diff --git a/src/main/ai/runtime/claudeCode/ClaudeCodeRuntimeDriver.ts b/src/main/ai/runtime/claudeCode/ClaudeCodeRuntimeDriver.ts
+index 9052144..92a1a45 100644
+--- a/src/main/ai/runtime/claudeCode/ClaudeCodeRuntimeDriver.ts
++++ b/src/main/ai/runtime/claudeCode/ClaudeCodeRuntimeDriver.ts
+@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url'
+ import type {
+   Options,
+   Query,
++  query,
+   SDKAssistantMessage,
+   SDKPartialAssistantMessage,
+   SDKResultMessage,
+@@ -30,7 +31,6 @@ import {
+   descriptorToTool,
+   listClaudeAgentToolDescriptors
+ } from '@main/ai/tools/adapters/claudeCode/agentTools'
+-import { chatErrorContext } from '@main/ai/utils/chatErrorContext'
+ import { probeReadable } from '@main/utils/file'
+ import type { AgentSessionContextUsage } from '@shared/ai/agentSessionContextUsage'
+ import type { AgentSessionSlashCommand } from '@shared/ai/agentSessionSlashCommands'
+@@ -80,7 +80,7 @@ import {
+   prepareClaudeCodeWorkspaceDirectory,
+   registerMcpSessionCatalogSync
+ } from './settingsBuilder'
+-import { ClaudeCodeStreamAdapter, convertClaudeCodeUsage, v3UsageToStats } from './streamAdapter'
++import { ClaudeCodeResultError, ClaudeCodeStreamAdapter, convertClaudeCodeUsage, v3UsageToStats } from './streamAdapter'
+ import type { McpToolDisplayMetadata, SteerHolder, ToolApprovalEmitterHolder } from './types'
+ 
+ const logger = loggerService.withContext('ClaudeCodeRuntimeDriver')
+@@ -100,6 +100,18 @@ function isFastSlashCommand(input: AgentRuntimeUserInput): boolean {
+   return /^\/fast(?:\s|$)/i.test(text)
+ }
+ 
++type ResumeRecoveryReason = 'conversation-not-found' | 'duplicate-tool-use-id'
++
++function getResumeRecoveryReason(error: unknown): ResumeRecoveryReason | undefined {
++  if (!(error instanceof ClaudeCodeResultError) || error.subtype !== 'error_during_execution') return undefined
++  if (error.errors.some((entry) => /no conversation found with session id/i.test(entry)))
++    return 'conversation-not-found'
++  if (error.errors.some((entry) => /tool_use[`'"]?\s+ids?\s+must\s+be\s+unique/i.test(entry))) {
++    return 'duplicate-tool-use-id'
++  }
++  return undefined
++}
++
+ function getChangedRebuildFacts(baseline: ConnectionConfig, fresh: ConnectionConfig): string[] {
+   const baselineFacts = baseline.rebuildFactFingerprints
+   const freshFacts = fresh.rebuildFactFingerprints
+@@ -323,6 +335,8 @@ class ClaudeCodeRuntimeConnection implements AgentRuntimeConnection {
+   private sdkInputQueue = new SdkInputQueue()
+   private readonly abortController = new AbortController()
+   private query?: Query
++  /** SDK query factory used to recreate a failed resumed query without awaiting an import. */
++  private createQuery?: typeof query
+   private closePromise?: Promise<void>
+   /** Keep the effective child environment for native checkpoint capture. */
+   private spawnOptions?: Options
+@@ -333,6 +347,8 @@ class ClaudeCodeRuntimeConnection implements AgentRuntimeConnection {
+   private approvalEmitter?: ToolApprovalEmitterHolder
+   private mcpToolMetadata?: Record<string, McpToolDisplayMetadata>
+   private resumeToken?: string
++  private lastSdkUserMessage?: SDKUserMessage
++  private resumeRecoveryRetried = false
+   private lastMainAssistantUuid?: string
+   private toolPolicySnapshot?: ClaudeAgentToolPolicySnapshot
+   private steerHolder?: SteerHolder
+@@ -422,6 +438,7 @@ class ClaudeCodeRuntimeConnection implements AgentRuntimeConnection {
+       : options
+     // Delayed loading: the agent SDK stays out of the boot path and loads on first connection.
+     const createClaudeQuery = (await import('@anthropic-ai/claude-agent-sdk')).query
++    this.createQuery = createClaudeQuery
+     this.query = consumedWarmQuery
+       ? consumedWarmQuery.warmQuery.query(this.sdkInputQueue)
+       : createClaudeQuery({ prompt: this.sdkInputQueue, options })
+@@ -479,6 +496,7 @@ class ClaudeCodeRuntimeConnection implements AgentRuntimeConnection {
+       supportsAttachmentReads: this.assistantFileToolsEnabled,
+       supportsImages: resolveModelImageSupport(this.input.modelId)
+     })
++    this.lastSdkUserMessage = sdkMessage
+     this.sdkInputQueue.push(sdkMessage)
+   }
+ 
+@@ -750,6 +768,9 @@ class ClaudeCodeRuntimeConnection implements AgentRuntimeConnection {
+       }
+     } catch (error) {
+       this.settlePendingInvocations()
++      if (this.tryRecoverWithoutResume(error)) {
++        return await this.runQueryLoop()
++      }
+       // The Claude Code SDK sometimes ends the stream abruptly mid-output. When
+       // enough text was already buffered, salvage it as a truncated turn (the
+       // adapter emits the buffered text + a `truncated` finish through the sink)
+@@ -765,7 +786,7 @@ class ClaudeCodeRuntimeConnection implements AgentRuntimeConnection {
+         logger.error('Claude Code query loop failed', {
+           sessionId: this.input.sessionId,
+           modelId: this.adapterModelId ?? this.input.modelId,
+-          err: chatErrorContext(surfacedError),
++          error: surfacedError,
+           ...(isProcessFailure && this.processDiagnostics
+             ? { diagnosticReference: this.processDiagnostics.reference }
+             : {})
+@@ -784,6 +805,46 @@ class ClaudeCodeRuntimeConnection implements AgentRuntimeConnection {
+     }
+   }
+ 
++  private tryRecoverWithoutResume(error: unknown): boolean {
++    const createClaudeQuery = this.createQuery
++    if (
++      this.resumeRecoveryRetried ||
++      !this.resumeToken ||
++      !this.spawnOptions ||
++      !createClaudeQuery ||
++      this.abortController.signal.aborted
++    )
++      return false
++    const reason = getResumeRecoveryReason(error)
++    if (!reason) return false
++    if (reason === 'duplicate-tool-use-id' && !this.lastSdkUserMessage?.session_id) return false
++    if (reason === 'duplicate-tool-use-id' && this.adapter?.hasTurnActivity === true) {
++      logger.warn('Refusing resume recovery after the turn produced non-metadata activity', {
++        sessionId: this.input.sessionId,
++        reason
++      })
++      return false
++    }
++    this.resumeRecoveryRetried = true
++    logger.warn('Recovering Claude Code conversation without its resume history', {
++      sessionId: this.input.sessionId,
++      reason
++    })
++    this.resumeToken = undefined
++    this.eventQueue.push({
++      type: 'chunk',
++      chunk: { type: 'data-conversation-reset', id: crypto.randomUUID(), data: {} }
++    })
++    this.sdkInputQueue.close()
++    this.sdkInputQueue = new SdkInputQueue()
++    if (this.lastSdkUserMessage) this.sdkInputQueue.push({ ...this.lastSdkUserMessage, session_id: '' })
++    this.query = createClaudeQuery({
++      prompt: this.sdkInputQueue,
++      options: { ...this.spawnOptions, resume: undefined }
++    })
++    return true
++  }
++
+   private createAdapter(modelId: string): ClaudeCodeStreamAdapter {
+     const configuredClaudeConfigDir = this.spawnOptions?.env?.CLAUDE_CONFIG_DIR
+     return new ClaudeCodeStreamAdapter({
+diff --git a/src/main/i18n/locales/de-de.json b/src/main/i18n/locales/de-de.json
+index 1f3a00f..e4e7cad 100644
+--- a/src/main/i18n/locales/de-de.json
++++ b/src/main/i18n/locales/de-de.json
+@@ -1,8 +1,8 @@
+ {
+   "agent.builtin.cherry_assistant.description": "Integrierter Cherry-Studio-Berater. Diagnostiziert Probleme, gibt Bedienungshinweise, sammelt häufige Fragen, übermittelt Fehler und Funktionswünsche und sucht oder erstellt Fähigkeiten",
+   "agent.builtin.cherry_support.description": "Offizieller Cherry Studio Support-Agent für Einrichtung, Fehlerbehebung, FAQs und Feedback",
+-  "agent.session.background_bash.output_truncated": "[Ausgabe gekürzt: {{omittedBytes}} Bytes ausgelassen]",
+   "agent.heartbeat.workspace_name": "Heartbeat — {{name}}",
++  "agent.session.background_bash.output_truncated": "[Ausgabe gekürzt: {{omittedBytes}} Bytes ausgelassen]",
+   "agent.session.dsh.bun_unavailable": "DSH konnte nicht gestartet werden, da die mitgelieferte Laufzeitumgebung nicht verfügbar ist. Installieren Sie Cherry Studio erneut und versuchen Sie es noch einmal.",
+   "agent.session.dsh.bun_unavailable_dev": "DSH konnte nicht gestartet werden, da die mitgelieferte Laufzeitumgebung nicht verfügbar ist. Führen Sie pnpm download:binaries in der lokalen Entwicklungskopie des Repositorys aus und versuchen Sie es erneut.",
+   "agent.session.fork.execution_not_inherited": "Die Ausführung wurde nicht in diesen Sitzungszweig übernommen.",
+diff --git a/src/main/i18n/locales/el-gr.json b/src/main/i18n/locales/el-gr.json
+index 65611cc..feccbd2 100644
+--- a/src/main/i18n/locales/el-gr.json
++++ b/src/main/i18n/locales/el-gr.json
+@@ -1,8 +1,8 @@
+ {
+   "agent.builtin.cherry_assistant.description": "Ενσωματωμένος σύμβουλος του Cherry Studio. Διαγιγνώσκει προβλήματα, καθοδηγεί τις λειτουργίες, συλλέγει συχνές ερωτήσεις, υποβάλλει αναφορές σφαλμάτων ή αιτήματα λειτουργιών και αναζητά ή δημιουργεί Skills.",
+   "agent.builtin.cherry_support.description": "Επίσημος Agent υποστήριξης του Cherry Studio για ρυθμίσεις, διάγνωση, FAQ και σχόλια",
+-  "agent.session.background_bash.output_truncated": "[η έξοδος περικόπηκε: παραλείφθηκαν {{omittedBytes}} byte]",
+   "agent.heartbeat.workspace_name": "Παλμός — {{name}}",
++  "agent.session.background_bash.output_truncated": "[η έξοδος περικόπηκε: παραλείφθηκαν {{omittedBytes}} byte]",
+   "agent.session.dsh.bun_unavailable": "Δεν ήταν δυνατή η εκκίνηση του DSH, επειδή το ενσωματωμένο περιβάλλον εκτέλεσης δεν είναι διαθέσιμο. Εγκαταστήστε ξανά το Cherry Studio και δοκιμάστε πάλι.",
+   "agent.session.dsh.bun_unavailable_dev": "Δεν ήταν δυνατή η εκκίνηση του DSH, επειδή το ενσωματωμένο περιβάλλον εκτέλεσης δεν είναι διαθέσιμο. Εκτελέστε pnpm download:binaries στο τοπικό αντίγραφο του αποθετηρίου ανάπτυξης και δοκιμάστε ξανά.",
+   "agent.session.fork.execution_not_inherited": "Η εκτέλεση δεν μεταφέρθηκε σε αυτή τη διακλάδωση της συνεδρίας.",
+diff --git a/src/main/i18n/locales/en-us.json b/src/main/i18n/locales/en-us.json
+index 67b7e78..5aef56a 100644
+--- a/src/main/i18n/locales/en-us.json
++++ b/src/main/i18n/locales/en-us.json
+@@ -1,8 +1,8 @@
+ {
+   "agent.builtin.cherry_assistant.description": "Built-in Cherry Studio advisor. Diagnose issues, guide operations, collect FAQs, submit bugs/feature requests, and search/create Skills",
+   "agent.builtin.cherry_support.description": "Official Cherry Studio support Agent for setup guidance, troubleshooting, FAQs, and feedback",
+-  "agent.session.background_bash.output_truncated": "[output truncated: {{omittedBytes}} bytes omitted]",
+   "agent.heartbeat.workspace_name": "Heartbeat — {{name}}",
++  "agent.session.background_bash.output_truncated": "[output truncated: {{omittedBytes}} bytes omitted]",
+   "agent.session.dsh.bun_unavailable": "DSH could not start because its bundled runtime is unavailable. Reinstall Cherry Studio and try again.",
+   "agent.session.dsh.bun_unavailable_dev": "DSH could not start because its bundled runtime is unavailable. Run pnpm download:binaries in the development checkout and try again.",
+   "agent.session.fork.execution_not_inherited": "Execution was not inherited by this session fork.",
+diff --git a/src/main/i18n/locales/es-es.json b/src/main/i18n/locales/es-es.json
+index a497e23..f70de44 100644
+--- a/src/main/i18n/locales/es-es.json
++++ b/src/main/i18n/locales/es-es.json
+@@ -1,8 +1,8 @@
+ {
+   "agent.builtin.cherry_assistant.description": "Asesor integrado de Cherry Studio. Diagnostica problemas, guía las operaciones, recopila preguntas frecuentes, envía errores o solicitudes de funciones y busca o crea habilidades",
+   "agent.builtin.cherry_support.description": "Agente de soporte oficial de Cherry Studio para configuración, diagnóstico, preguntas frecuentes y comentarios",
+-  "agent.session.background_bash.output_truncated": "[salida truncada: se omitieron {{omittedBytes}} bytes]",
+   "agent.heartbeat.workspace_name": "Latido — {{name}}",
++  "agent.session.background_bash.output_truncated": "[salida truncada: se omitieron {{omittedBytes}} bytes]",
+   "agent.session.dsh.bun_unavailable": "DSH no pudo iniciarse porque el entorno de ejecución incluido no está disponible. Reinstala Cherry Studio e inténtalo de nuevo.",
+   "agent.session.dsh.bun_unavailable_dev": "DSH no pudo iniciarse porque el entorno de ejecución incluido no está disponible. Ejecuta pnpm download:binaries en la copia local del repositorio de desarrollo e inténtalo de nuevo.",
+   "agent.session.fork.execution_not_inherited": "La ejecución no se heredó en esta bifurcación de la sesión.",
+diff --git a/src/main/i18n/locales/fr-fr.json b/src/main/i18n/locales/fr-fr.json
+index 2632a62..0b0f89f 100644
+--- a/src/main/i18n/locales/fr-fr.json
++++ b/src/main/i18n/locales/fr-fr.json
+@@ -1,8 +1,8 @@
+ {
+   "agent.builtin.cherry_assistant.description": "Conseiller intégré de Cherry Studio. Il diagnostique les problèmes, vous guide dans les opérations, recueille les FAQ, soumet les bugs et demandes de fonctionnalités, et recherche ou crée des Skills.",
+   "agent.builtin.cherry_support.description": "Agent d'assistance officiel de Cherry Studio pour la configuration, le diagnostic, les FAQ et les commentaires",
+-  "agent.session.background_bash.output_truncated": "[sortie tronquée : {{omittedBytes}} octets omis]",
+   "agent.heartbeat.workspace_name": "Pulsation — {{name}}",
++  "agent.session.background_bash.output_truncated": "[sortie tronquée : {{omittedBytes}} octets omis]",
+   "agent.session.dsh.bun_unavailable": "DSH n’a pas pu démarrer car l’environnement d’exécution intégré est indisponible. Réinstallez Cherry Studio et réessayez.",
+   "agent.session.dsh.bun_unavailable_dev": "DSH n’a pas pu démarrer car l’environnement d’exécution intégré est indisponible. Exécutez pnpm download:binaries dans la copie locale du dépôt de développement et réessayez.",
+   "agent.session.fork.execution_not_inherited": "L’exécution n’a pas été héritée par cette bifurcation de session.",
+diff --git a/src/main/i18n/locales/ja-jp.json b/src/main/i18n/locales/ja-jp.json
+index 204eb5d..c26ff9f 100644
+--- a/src/main/i18n/locales/ja-jp.json
++++ b/src/main/i18n/locales/ja-jp.json
+@@ -1,8 +1,8 @@
+ {
+   "agent.builtin.cherry_assistant.description": "Cherry Studio 内蔵のアドバイザーです。問題の診断、操作案内、FAQ の収集、バグや機能リクエストの送信、スキルの検索と作成を行います。",
+   "agent.builtin.cherry_support.description": "設定案内、トラブル診断、FAQ、フィードバックに対応する Cherry Studio 公式サポート Agent",
+-  "agent.session.background_bash.output_truncated": "[出力を省略しました: {{omittedBytes}} バイト省略]",
+   "agent.heartbeat.workspace_name": "ハートビート — {{name}}",
++  "agent.session.background_bash.output_truncated": "[出力を省略しました: {{omittedBytes}} バイト省略]",
+   "agent.session.dsh.bun_unavailable": "同梱のランタイムを利用できないため、DSH を起動できませんでした。Cherry Studio を再インストールして、もう一度お試しください。",
+   "agent.session.dsh.bun_unavailable_dev": "同梱のランタイムを利用できないため、DSH を起動できませんでした。開発用リポジトリで pnpm download:binaries を実行して、もう一度お試しください。",
+   "agent.session.fork.execution_not_inherited": "この分岐セッションには実行状態が引き継がれていません。",
+diff --git a/src/main/i18n/locales/pt-pt.json b/src/main/i18n/locales/pt-pt.json
+index 4c65a63..76b8755 100644
+--- a/src/main/i18n/locales/pt-pt.json
++++ b/src/main/i18n/locales/pt-pt.json
+@@ -1,8 +1,8 @@
+ {
+   "agent.builtin.cherry_assistant.description": "Consultor integrado do Cherry Studio. Diagnostica problemas, orienta operações, recolhe perguntas frequentes, submete erros e pedidos de funcionalidades e pesquisa ou cria Skills",
+   "agent.builtin.cherry_support.description": "Agente de suporte oficial do Cherry Studio para configuração, diagnóstico, perguntas frequentes e feedback",
+-  "agent.session.background_bash.output_truncated": "[saída truncada: {{omittedBytes}} bytes omitidos]",
+   "agent.heartbeat.workspace_name": "Pulsação — {{name}}",
++  "agent.session.background_bash.output_truncated": "[saída truncada: {{omittedBytes}} bytes omitidos]",
+   "agent.session.dsh.bun_unavailable": "Não foi possível iniciar o DSH porque o ambiente de execução incluído não está disponível. Reinstale o Cherry Studio e tente novamente.",
+   "agent.session.dsh.bun_unavailable_dev": "Não foi possível iniciar o DSH porque o ambiente de execução incluído não está disponível. Execute pnpm download:binaries na cópia local do repositório de desenvolvimento e tente novamente.",
+   "agent.session.fork.execution_not_inherited": "A execução não foi herdada por esta ramificação da sessão.",
+diff --git a/src/main/i18n/locales/ro-ro.json b/src/main/i18n/locales/ro-ro.json
+index eece5fb..fdb405c 100644
+--- a/src/main/i18n/locales/ro-ro.json
++++ b/src/main/i18n/locales/ro-ro.json
+@@ -1,8 +1,8 @@
+ {
+   "agent.builtin.cherry_assistant.description": "Consilier integrat Cherry Studio. Diagnostichează probleme, oferă îndrumări, colectează întrebări frecvente, trimite rapoarte de erori și solicitări de funcții și caută sau creează abilități",
+   "agent.builtin.cherry_support.description": "Agent oficial de asistență Cherry Studio pentru configurare, diagnosticare, întrebări frecvente și feedback",
+-  "agent.session.background_bash.output_truncated": "[ieșire trunchiată: {{omittedBytes}} octeți omiși]",
+   "agent.heartbeat.workspace_name": "Bătăi inimii — {{name}}",
++  "agent.session.background_bash.output_truncated": "[ieșire trunchiată: {{omittedBytes}} octeți omiși]",
+   "agent.session.dsh.bun_unavailable": "DSH nu a putut porni deoarece mediul de execuție inclus nu este disponibil. Reinstalați Cherry Studio și încercați din nou.",
+   "agent.session.dsh.bun_unavailable_dev": "DSH nu a putut porni deoarece mediul de execuție inclus nu este disponibil. Rulați pnpm download:binaries în copia locală a depozitului de dezvoltare și încercați din nou.",
+   "agent.session.fork.execution_not_inherited": "Execuția nu a fost preluată în această ramificare a sesiunii.",
+diff --git a/src/main/i18n/locales/ru-ru.json b/src/main/i18n/locales/ru-ru.json
+index 44de044..d895648 100644
+--- a/src/main/i18n/locales/ru-ru.json
++++ b/src/main/i18n/locales/ru-ru.json
+@@ -1,8 +1,8 @@
+ {
+   "agent.builtin.cherry_assistant.description": "Встроенный консультант Cherry Studio: диагностирует проблемы, помогает с действиями, собирает ответы на частые вопросы, отправляет сообщения об ошибках и запросы функций, а также ищет и создаёт навыки.",
+   "agent.builtin.cherry_support.description": "Официальный агент поддержки Cherry Studio для настройки, диагностики, частых вопросов и обратной связи",
+-  "agent.session.background_bash.output_truncated": "[вывод обрезан: пропущено {{omittedBytes}} байт]",
+   "agent.heartbeat.workspace_name": "Пульс — {{name}}",
++  "agent.session.background_bash.output_truncated": "[вывод обрезан: пропущено {{omittedBytes}} байт]",
+   "agent.session.dsh.bun_unavailable": "Не удалось запустить DSH: встроенная среда выполнения недоступна. Переустановите Cherry Studio и повторите попытку.",
+   "agent.session.dsh.bun_unavailable_dev": "Не удалось запустить DSH: встроенная среда выполнения недоступна. Выполните pnpm download:binaries в рабочей копии репозитория и повторите попытку.",
+   "agent.session.fork.execution_not_inherited": "Выполнение не было перенесено в эту ветку сеанса.",
+diff --git a/src/main/i18n/locales/tr-tr.json b/src/main/i18n/locales/tr-tr.json
+index 5001691..eb3f5d6 100644
+--- a/src/main/i18n/locales/tr-tr.json
++++ b/src/main/i18n/locales/tr-tr.json
+@@ -1,8 +1,8 @@
+ {
+   "agent.builtin.cherry_assistant.description": "Yerleşik Cherry Studio danışmanı. Sorunları tanılar, işlemlerde rehberlik eder, sık sorulan soruları toplar, hata/özellik istekleri gönderir ve Skills arayıp oluşturur",
+   "agent.builtin.cherry_support.description": "Kurulum rehberliği, sorun giderme, sık sorulan sorular ve geri bildirim için resmi Cherry Studio destek ajanı",
+-  "agent.session.background_bash.output_truncated": "[çıktı kısaltıldı: {{omittedBytes}} bayt atlandı]",
+   "agent.heartbeat.workspace_name": "Durum denetimi — {{name}}",
++  "agent.session.background_bash.output_truncated": "[çıktı kısaltıldı: {{omittedBytes}} bayt atlandı]",
+   "agent.session.dsh.bun_unavailable": "Birlikte gelen çalışma zamanı kullanılamadığı için DSH başlatılamadı. Cherry Studio’yu yeniden yükleyip tekrar deneyin.",
+   "agent.session.dsh.bun_unavailable_dev": "Birlikte gelen çalışma zamanı kullanılamadığı için DSH başlatılamadı. Geliştirme deposunun yerel kopyasında pnpm download:binaries komutunu çalıştırıp tekrar deneyin.",
+   "agent.session.fork.execution_not_inherited": "Yürütme durumu bu oturum dalına aktarılmadı.",
+diff --git a/src/main/i18n/locales/vi-vn.json b/src/main/i18n/locales/vi-vn.json
+index cf4c104..055505e 100644
+--- a/src/main/i18n/locales/vi-vn.json
++++ b/src/main/i18n/locales/vi-vn.json
+@@ -1,8 +1,8 @@
+ {
+   "agent.builtin.cherry_assistant.description": "Cố vấn tích hợp của Cherry Studio. Chẩn đoán sự cố, hướng dẫn thao tác, thu thập câu hỏi thường gặp, gửi báo cáo lỗi/yêu cầu tính năng, đồng thời tìm kiếm hoặc tạo Kỹ năng",
+   "agent.builtin.cherry_support.description": "Agent hỗ trợ chính thức của Cherry Studio cho hướng dẫn cấu hình, chẩn đoán, FAQ và phản hồi",
+-  "agent.session.background_bash.output_truncated": "[đầu ra đã bị cắt bớt: đã bỏ qua {{omittedBytes}} byte]",
+   "agent.heartbeat.workspace_name": "Nhịp tim — {{name}}",
++  "agent.session.background_bash.output_truncated": "[đầu ra đã bị cắt bớt: đã bỏ qua {{omittedBytes}} byte]",
+   "agent.session.dsh.bun_unavailable": "Không thể khởi động DSH vì môi trường chạy đi kèm không khả dụng. Hãy cài đặt lại Cherry Studio rồi thử lại.",
+   "agent.session.dsh.bun_unavailable_dev": "Không thể khởi động DSH vì môi trường chạy đi kèm không khả dụng. Hãy chạy pnpm download:binaries trong bản sao kho mã nguồn dùng để phát triển rồi thử lại.",
+   "agent.session.fork.execution_not_inherited": "Trạng thái thực thi không được kế thừa trong nhánh phiên này.",
+diff --git a/src/main/i18n/locales/zh-cn.json b/src/main/i18n/locales/zh-cn.json
+index a109e26..640e703 100644
+--- a/src/main/i18n/locales/zh-cn.json
++++ b/src/main/i18n/locales/zh-cn.json
+@@ -1,8 +1,8 @@
+ {
+   "agent.builtin.cherry_assistant.description": "Cherry Studio 内置使用顾问。诊断问题、引导操作、收录 FAQ、提交 Bug/需求、搜索和创建 Skills",
+   "agent.builtin.cherry_support.description": "Cherry Studio 问题反馈 Agent，提供答疑解惑、使用帮助、问题排查和反馈提交",
+-  "agent.session.background_bash.output_truncated": "[输出已截断：已省略 {{omittedBytes}} 字节]",
+   "agent.heartbeat.workspace_name": "心跳 — {{name}}",
++  "agent.session.background_bash.output_truncated": "[输出已截断：已省略 {{omittedBytes}} 字节]",
+   "agent.session.dsh.bun_unavailable": "DSH 无法启动，因为内置运行时不可用。请重新安装 Cherry Studio 后重试。",
+   "agent.session.dsh.bun_unavailable_dev": "DSH 无法启动，因为内置运行时不可用。请在开发仓库中运行 pnpm download:binaries 后重试。",
+   "agent.session.fork.execution_not_inherited": "此分叉会话未继承原来的执行状态。",
+diff --git a/src/main/i18n/locales/zh-tw.json b/src/main/i18n/locales/zh-tw.json
+index 7c7e019..b833d68 100644
+--- a/src/main/i18n/locales/zh-tw.json
++++ b/src/main/i18n/locales/zh-tw.json
+@@ -1,8 +1,8 @@
+ {
+   "agent.builtin.cherry_assistant.description": "Cherry Studio 內建顧問，可診斷問題、引導操作、彙整 FAQ、提交錯誤或功能需求，以及搜尋或建立 Skill。",
+   "agent.builtin.cherry_support.description": "Cherry Studio 官方支援 Agent，提供設定引導、問題診斷、FAQ 與意見回饋",
+-  "agent.session.background_bash.output_truncated": "[輸出已截斷：已省略 {{omittedBytes}} 位元組]",
+   "agent.heartbeat.workspace_name": "心跳 — {{name}}",
++  "agent.session.background_bash.output_truncated": "[輸出已截斷：已省略 {{omittedBytes}} 位元組]",
+   "agent.session.dsh.bun_unavailable": "DSH 無法啟動，因為內建執行環境無法使用。請重新安裝 Cherry Studio 後再試一次。",
+   "agent.session.dsh.bun_unavailable_dev": "DSH 無法啟動，因為內建執行環境無法使用。請在開發儲存庫中執行 pnpm download:binaries 後再試一次。",
+   "agent.session.fork.execution_not_inherited": "此分叉工作階段未繼承原本的執行狀態。",
+diff --git a/src/renderer/components/EditNameDialog.tsx b/src/renderer/components/EditNameDialog.tsx
+index 91abaa3..802208f 100644
+--- a/src/renderer/components/EditNameDialog.tsx
++++ b/src/renderer/components/EditNameDialog.tsx
+@@ -1,5 +1,5 @@
+ import type { FormEvent, KeyboardEvent } from 'react'
+-import { useEffect, useId, useState } from 'react'
++import { useEffect, useId, useRef, useState } from 'react'
+ import { useTranslation } from 'react-i18next'
+ 
+ import {
+@@ -37,6 +37,7 @@ const EditNameDialog = ({
+ }: EditNameDialogProps) => {
+   const { t } = useTranslation()
+   const inputId = useId()
++  const inputRef = useRef<HTMLInputElement>(null)
+   const [name, setName] = useState(initialName)
+   const [hasAttemptedSubmit, setHasAttemptedSubmit] = useState(false)
+   const [isSubmitting, setIsSubmitting] = useState(false)
+@@ -54,6 +55,13 @@ const EditNameDialog = ({
+     setIsSubmitting(false)
+   }, [initialName, open])
+ 
++  useEffect(() => {
++    if (!open) return
++
++    const selectionTimer = window.setTimeout(() => inputRef.current?.select(), 0)
++    return () => window.clearTimeout(selectionTimer)
++  }, [initialName, open])
++
+   const submitName = async () => {
+     const trimmedName = name.trim()
+     setHasAttemptedSubmit(true)
+@@ -109,11 +117,18 @@ const EditNameDialog = ({
+             </Label>
+             <Input
+               id={inputId}
++              ref={inputRef}
+               aria-invalid={hasAttemptedSubmit && !name.trim()}
+               autoFocus
+               className="h-8 rounded-lg px-2.5 leading-4 placeholder:text-muted-foreground"
+               placeholder={placeholder}
+               value={name}
++              onFocus={(event) => {
++                if (event.currentTarget.value === initialName) event.currentTarget.select()
++              }}
++              onClick={(event) => {
++                if (event.currentTarget.value === initialName) event.currentTarget.select()
++              }}
+               onChange={(event) => {
+                 setName(event.target.value)
+                 setHasAttemptedSubmit(false)
+diff --git a/src/renderer/components/__tests__/EditNameDialog.test.tsx b/src/renderer/components/__tests__/EditNameDialog.test.tsx
+index 93dccd5..15fa399 100644
+--- a/src/renderer/components/__tests__/EditNameDialog.test.tsx
++++ b/src/renderer/components/__tests__/EditNameDialog.test.tsx
+@@ -48,6 +48,17 @@ describe('EditNameDialog', () => {
+     await waitFor(() => expect(input).toHaveFocus())
+   })
+ 
++  it('selects the initial name so typing replaces it', async () => {
++    const user = userEvent.setup()
++
++    renderDialog()
++
++    const input = within(screen.getByRole('dialog')).getByLabelText('Name')
++    await user.type(input, 'Renamed')
++
++    expect(input).toHaveValue('Renamed')
++  })
++
+   it('does not submit an empty name', () => {
+     renderDialog()
+ 
+diff --git a/src/renderer/pages/agents/components/AgentRightPane/AgentRightPane.tsx b/src/renderer/pages/agents/components/AgentRightPane/AgentRightPane.tsx
+index 4640588..a9701ca 100644
+--- a/src/renderer/pages/agents/components/AgentRightPane/AgentRightPane.tsx
++++ b/src/renderer/pages/agents/components/AgentRightPane/AgentRightPane.tsx
+@@ -1099,6 +1099,7 @@ const AgentToolFlowMessageList = memo(function AgentToolFlowMessageList({
+     hasOlder: false,
+     openAgentToolFlow: actions.openAgentToolFlow,
+     openArtifactFile: actions.canOpenArtifactFile ? actions.openArtifactFile : undefined,
++    openBrowserUrl: actions.openBrowserUrl,
+     openExternalUrl: actions.openExternalUrl,
+     messageNavigation,
+     // Tool output is commonly workspace-relative (`dist/report.md`). Without the
+diff --git a/src/renderer/pages/agents/components/AgentRightPane/__tests__/AgentRightPane.test.tsx b/src/renderer/pages/agents/components/AgentRightPane/__tests__/AgentRightPane.test.tsx
+index d5f52f2..416c654 100644
+--- a/src/renderer/pages/agents/components/AgentRightPane/__tests__/AgentRightPane.test.tsx
++++ b/src/renderer/pages/agents/components/AgentRightPane/__tests__/AgentRightPane.test.tsx
+@@ -10,8 +10,10 @@ import type {
+   ReactNode
+ } from 'react'
+ import { cloneElement, isValidElement, useEffect, useSyncExternalStore } from 'react'
++import { SWRConfig } from 'swr'
+ import { beforeEach, describe, expect, it, vi } from 'vitest'
+ 
++import type * as CherryUi from '@cherrystudio/ui'
+ import {
+   HoverCard as RealHoverCard,
+   HoverCardContent as RealHoverCardContent,
+@@ -23,7 +25,7 @@ import type * as ChatPrimitives from '@renderer/components/chat/primitives'
+ import { useOptionalFilePreviewNavigation } from '@renderer/components/FilePreview/useFilePreviewNavigation'
+ import type { WebviewAnnotationSavedPayload } from '@renderer/components/WebviewAnnotationControls'
+ import { EVENT_NAMES, EventEmitter } from '@renderer/services/EventService'
+-import type { AgentSessionBackgroundTask } from '@shared/ai/agentSessionBackgroundTasks'
++import type { AgentSessionTaskEvents } from '@shared/ai/agentSessionBackgroundTasks'
+ import type { CherryMessagePart, CherryUIMessage } from '@shared/data/types/message'
+ import type { AbsoluteFilePath, PhysicalFileMetadata } from '@shared/types/file'
+ import { TreeDir, TreeDirRoot, TreeFile } from '@shared/utils/file'
+@@ -31,7 +33,6 @@ import { TreeDir, TreeDirRoot, TreeFile } from '@shared/utils/file'
+ import type * as AgentRightPaneProjection from '../agentRightPaneProjection'
+ 
+ const {
+-  backgroundTasksState,
+   buildAgentToolFlowProjectionMock,
+   fileSessionDiscardMock,
+   fileSessionFlushMock,
+@@ -49,42 +50,55 @@ const {
+   toastErrorMock,
+   webviewBrowserMock,
+   uiMockState,
++  backgroundTasksState,
++  taskEventsState,
++  stableI18n,
++  toolResultState,
+   useAgentMessageListProviderValueMock
+-} = vi.hoisted(() => ({
+-  backgroundTasksState: { value: [] as AgentSessionBackgroundTask[] },
+-  buildAgentToolFlowProjectionMock: vi.fn(),
+-  fileSessionDiscardMock: vi.fn(),
+-  fileSessionFlushMock: vi.fn().mockResolvedValue(undefined),
+-  fileSessionState: {
+-    isDirty: false,
+-    isSaving: false,
+-    saveError: undefined as Error | undefined,
+-    metadataRecoveryPending: false
+-  },
+-  fileTreeModelState: {
+-    hasLoaded: false,
+-    nodeById: new Map<string, { kind: string }>()
+-  },
+-  fileTreeModelStore: {
+-    listeners: new Set<() => void>(),
+-    revision: 0
+-  },
+-  openPathMock: vi.fn().mockResolvedValue(undefined),
+-  resolveArtifactPaneFileSelectionMock: vi.fn(),
+-  systemFileTreeState: {
+-    root: null as TreeDirRoot | null,
+-    version: 0
+-  },
+-  tracePaneModuleLoadMock: vi.fn(),
+-  useArtifactFileTreeModelMock: vi.fn(),
+-  useCommandHandlerMock: vi.fn(),
+-  useDirectoryTreeMock: vi.fn(),
+-  ipcRequestMock: vi.fn(),
+-  toastErrorMock: vi.fn(),
+-  webviewBrowserMock: vi.fn(),
+-  uiMockState: { useRealHoverCard: false },
+-  useAgentMessageListProviderValueMock: vi.fn()
+-}))
++} = vi.hoisted(() => {
++  const taskEventsState: { events: AgentSessionTaskEvents } = { events: {} }
++  const toolResultState: { output: unknown } = { output: 'Loaded flow result' }
++  return {
++    buildAgentToolFlowProjectionMock: vi.fn(),
++    fileSessionDiscardMock: vi.fn(),
++    fileSessionFlushMock: vi.fn().mockResolvedValue(undefined),
++    fileSessionState: {
++      isDirty: false,
++      isSaving: false,
++      saveError: undefined as Error | undefined,
++      metadataRecoveryPending: false
++    },
++    fileTreeModelState: {
++      hasLoaded: false,
++      nodeById: new Map<string, { kind: string }>()
++    },
++    fileTreeModelStore: {
++      listeners: new Set<() => void>(),
++      revision: 0
++    },
++    openPathMock: vi.fn().mockResolvedValue(undefined),
++    resolveArtifactPaneFileSelectionMock: vi.fn(),
++    systemFileTreeState: {
++      root: null as TreeDirRoot | null,
++      version: 0
++    },
++    tracePaneModuleLoadMock: vi.fn(),
++    useArtifactFileTreeModelMock: vi.fn(),
++    useCommandHandlerMock: vi.fn(),
++    useDirectoryTreeMock: vi.fn(),
++    ipcRequestMock: vi.fn(),
++    toastErrorMock: vi.fn(),
++    webviewBrowserMock: vi.fn(),
++    uiMockState: { useRealHoverCard: false },
++    backgroundTasksState: {
++      tasks: [] as Array<{ id: string; type: string; description: string; toolCallId?: string }>
++    },
++    taskEventsState,
++    stableI18n: { language: 'en-US', resolvedLanguage: 'en-US' },
++    toolResultState,
++    useAgentMessageListProviderValueMock: vi.fn()
++  }
++})
+ 
+ vi.mock('../agentRightPaneProjection', async (importActual) => {
+   const actual = await importActual<typeof AgentRightPaneProjection>()
+@@ -97,76 +111,93 @@ vi.mock('../agentRightPaneProjection', async (importActual) => {
+   }
+ })
+ 
+-vi.mock('@cherrystudio/ui', () => ({
+-  Badge: ({ children }: PropsWithChildren) => <span>{children}</span>,
+-  Button: ({ children, ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { children: ReactNode }) => (
+-    <button type="button" {...props}>
+-      {children}
+-    </button>
+-  ),
+-  CircularProgress: ({ value }: { value: number }) => (
+-    <span data-testid="circular-progress" data-value={String(value)} />
+-  ),
+-  ConfirmDialog: ({
+-    cancelText,
+-    confirmLoading,
+-    confirmText,
+-    description,
+-    onConfirm,
+-    onOpenChange,
+-    open,
+-    title
+-  }: {
+-    cancelText: string
+-    confirmLoading?: boolean
+-    confirmText: string
+-    description: string
+-    onConfirm: () => void
+-    onOpenChange: (open: boolean) => void
+-    open: boolean
+-    title: string
+-  }) =>
+-    open ? (
+-      <div role="dialog">
+-        <div>{title}</div>
+-        <div>{description}</div>
+-        <button type="button" onClick={() => onOpenChange(false)}>
+-          {cancelText}
+-        </button>
+-        <button type="button" disabled={confirmLoading} onClick={onConfirm}>
+-          {confirmText}
+-        </button>
+-      </div>
+-    ) : null,
+-  HoverCard: (props: ComponentProps<typeof RealHoverCard>) =>
+-    uiMockState.useRealHoverCard ? <RealHoverCard {...props} /> : <div>{props.children}</div>,
+-  HoverCardContent: (props: ComponentProps<typeof RealHoverCardContent>) =>
+-    uiMockState.useRealHoverCard ? (
+-      <RealHoverCardContent {...props} />
+-    ) : (
+-      <div className={props.className} data-testid="status-shortcut-preview">
+-        {props.children}
+-      </div>
++vi.mock('@cherrystudio/ui', async (importActual) => {
++  const actual = await importActual<typeof CherryUi>()
++  return {
++    Accordion: actual.Accordion,
++    AccordionContent: actual.AccordionContent,
++    AccordionItem: actual.AccordionItem,
++    AccordionTrigger: actual.AccordionTrigger,
++    Button: ({ children, ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { children: ReactNode }) => (
++      <button type="button" {...props}>
++        {children}
++      </button>
+     ),
+-  HoverCardTrigger: (props: ComponentProps<typeof RealHoverCardTrigger>) => {
+-    if (uiMockState.useRealHoverCard) return <RealHoverCardTrigger {...props} />
+-    return isValidElement(props.children) ? (
+-      // eslint-disable-next-line @eslint-react/no-clone-element -- mock reproduces Radix asChild slot behavior
+-      cloneElement(props.children as ReactElement<Record<string, unknown>>, { 'data-hover-card-trigger': 'true' })
+-    ) : (
+-      <>{props.children}</>
+-    )
+-  },
+-  HorizontalScrollContainer: ({ children }: PropsWithChildren) => <div>{children}</div>,
+-  Tabs: ({ children }: PropsWithChildren) => <div>{children}</div>,
+-  TabsContent: ({ children }: PropsWithChildren) => <div>{children}</div>,
+-  TabsList: ({ children }: PropsWithChildren) => <div>{children}</div>,
+-  TabsTrigger: ({ children, ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { children: ReactNode }) => (
+-    <button type="button" {...props}>
+-      {children}
+-    </button>
+-  ),
+-  Tooltip: ({ children }: PropsWithChildren) => <>{children}</>
++    CircularProgress: ({ value }: { value: number }) => (
++      <span data-testid="circular-progress" data-value={String(value)} />
++    ),
++    ConfirmDialog: ({
++      cancelText,
++      confirmLoading,
++      confirmText,
++      description,
++      onConfirm,
++      onOpenChange,
++      open,
++      title
++    }: {
++      cancelText: string
++      confirmLoading?: boolean
++      confirmText: string
++      description: string
++      onConfirm: () => void
++      onOpenChange: (open: boolean) => void
++      open: boolean
++      title: string
++    }) =>
++      open ? (
++        <div role="dialog">
++          <div>{title}</div>
++          <div>{description}</div>
++          <button type="button" onClick={() => onOpenChange(false)}>
++            {cancelText}
++          </button>
++          <button type="button" disabled={confirmLoading} onClick={onConfirm}>
++            {confirmText}
++          </button>
++        </div>
++      ) : null,
++    HoverCard: (props: ComponentProps<typeof RealHoverCard>) =>
++      uiMockState.useRealHoverCard ? <RealHoverCard {...props} /> : <div>{props.children}</div>,
++    HoverCardContent: (props: ComponentProps<typeof RealHoverCardContent>) =>
++      uiMockState.useRealHoverCard ? (
++        <RealHoverCardContent {...props} />
++      ) : (
++        <div className={props.className} data-testid="status-shortcut-preview">
++          {props.children}
++        </div>
++      ),
++    HoverCardTrigger: (props: ComponentProps<typeof RealHoverCardTrigger>) => {
++      if (uiMockState.useRealHoverCard) return <RealHoverCardTrigger {...props} />
++      return isValidElement(props.children) ? (
++        // eslint-disable-next-line @eslint-react/no-clone-element -- mock reproduces Radix asChild slot behavior
++        cloneElement(props.children as ReactElement<Record<string, unknown>>, { 'data-hover-card-trigger': 'true' })
++      ) : (
++        <>{props.children}</>
++      )
++    },
++    HorizontalScrollContainer: ({ children }: PropsWithChildren) => <div>{children}</div>,
++    Tabs: ({ children }: PropsWithChildren) => <div>{children}</div>,
++    TabsContent: ({ children }: PropsWithChildren) => <div>{children}</div>,
++    TabsList: ({ children }: PropsWithChildren) => <div>{children}</div>,
++    TabsTrigger: ({ children, ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { children: ReactNode }) => (
++      <button type="button" {...props}>
++        {children}
++      </button>
++    ),
++    Tooltip: ({ children }: PropsWithChildren) => <>{children}</>
++  }
++})
++
++vi.mock('@renderer/components/chat/messages/tools/agent', async (importActual) => ({
++  ...(await importActual<Record<string, unknown>>()),
++  TerminalOutput: ({ command, content }: { command?: string; content: string }) => (
++    <pre>
++      {command ? <span>{command}</span> : null}
++      {command && content ? '\n\n' : null}
++      {content ? <span>{content}</span> : null}
++    </pre>
++  )
+ }))
+ 
+ vi.mock('@renderer/components/chat/shell/RightPaneHost', () => ({
+@@ -233,7 +264,7 @@ vi.mock('@renderer/ipc', () => ({
+ }))
+ 
+ vi.mock('@renderer/services/toast', () => ({
+-  toast: { error: toastErrorMock }
++  toast: { error: toastErrorMock, success: vi.fn() }
+ }))
+ 
+ vi.mock('@renderer/utils/filePath', () => ({
+@@ -408,7 +439,11 @@ vi.mock('@renderer/hooks/agent/useAgentSessionContextUsage', () => ({
+ }))
+ 
+ vi.mock('@renderer/hooks/agent/useAgentSessionBackgroundTasks', () => ({
+-  useAgentSessionBackgroundTasks: () => backgroundTasksState.value
++  useAgentSessionBackgroundTasks: () => backgroundTasksState.tasks
++}))
++
++vi.mock('@renderer/hooks/agent/useAgentSessionTaskEvents', () => ({
++  useAgentSessionTaskEvents: () => taskEventsState.events
+ }))
+ 
+ // A live turn: run-task rows render the status their events report. Staleness is covered where the
+@@ -462,13 +497,15 @@ vi.mock('motion/react', () => ({
+ // would invalidate the provider's scope memo and break render-isolation assertions.
+ const stableT = (key: string, values?: Record<string, unknown>) =>
+   key === 'agent.right_pane.status.task_progress_compact' ? `Step ${values?.current}/${values?.total}` : key
++vi.mock('@renderer/i18n/resolver', () => ({ default: stableI18n }))
+ vi.mock('react-i18next', () => ({
+-  useTranslation: () => ({ t: stableT })
++  useTranslation: () => ({ i18n: stableI18n, t: stableT })
+ }))
+ 
+ import { AgentRightPane, AgentTaskProgressCapsule, useAgentRightPaneActions } from '../AgentRightPane'
+ 
+ type TestAgentRightPaneProps = ComponentProps<typeof AgentRightPane.Scope>
++const TEST_SWR_CONFIG = { provider: () => new Map() }
+ 
+ function createTaskPart(sequence: number, subject: string, activeForm?: string): CherryMessagePart {
+   return {
+@@ -507,29 +544,34 @@ function TestAgentRightPane({
+   ...scopeProps
+ }: TestAgentRightPaneProps) {
+   return (
+-    <AgentRightPane.Scope
+-      {...scopeProps}
+-      defaultOpen={defaultOpen}
+-      onOpenChange={onOpenChange}
+-      resourcePane={resourcePane}>
+-      {children}
+-    </AgentRightPane.Scope>
++    <SWRConfig value={TEST_SWR_CONFIG}>
++      <AgentRightPane.Scope
++        {...scopeProps}
++        agentType={scopeProps.agentType ?? 'claude-code'}
++        defaultOpen={defaultOpen}
++        onOpenChange={onOpenChange}
++        resourcePane={resourcePane}>
++        {children}
++      </AgentRightPane.Scope>
++    </SWRConfig>
+   )
+ }
+ 
+ function OpenFlowButton({
+   label = 'open flow',
+   title = 'Inspect flow',
+-  toolCallId = 'flow-1'
++  toolCallId = 'flow-1',
++  agentName
+ }: {
+   label?: string
+   title?: string
+   toolCallId?: string
++  agentName?: string
+ }) {
+   const { openAgentToolFlow } = useAgentRightPaneActions()
+ 
+   return (
+-    <button type="button" onClick={() => openAgentToolFlow({ toolCallId, toolName: 'task', title })}>
++    <button type="button" onClick={() => openAgentToolFlow({ toolCallId, toolName: 'task', title, agentName })}>
+       {label}
+     </button>
+   )
+@@ -549,10 +591,10 @@ function OpenArtifactButton({ path = 'report.md' }: { path?: string }) {
+   )
+ }
+ 
+-function OpenWebsiteButton({ url, inBrowser = false }: { url: string; inBrowser?: boolean }) {
+-  const { openExternalUrl, openBrowserUrl } = useAgentRightPaneActions()
++function OpenWebsiteButton({ url }: { url: string }) {
++  const { openExternalUrl } = useAgentRightPaneActions()
+   return (
+-    <button type="button" onClick={() => (inBrowser ? openBrowserUrl?.(url) : openExternalUrl(url))}>
++    <button type="button" onClick={() => openExternalUrl(url)}>
+       Open website
+     </button>
+   )
+@@ -568,10 +610,23 @@ type StatusTaskFixture = {
+   status: 'pending' | 'in_progress' | 'completed' | 'stopped' | 'error'
+   title: string
+   taskType?: string
++  subagentType?: string
+   toolUseId?: string
++  description?: string
++  workflowName?: string
++  isBackgrounded?: boolean
++  createdAt?: string
++  completedAt?: string
++  usage?: { totalTokens?: number; contextTokens?: number; toolUses?: number; durationMs?: number }
+ }
+ 
+-function renderStatusTasks(tasks: StatusTaskFixture[], { openPanel = true }: { openPanel?: boolean } = {}) {
++function renderStatusTasks(
++  tasks: StatusTaskFixture[],
++  {
++    openPanel = true,
++    agentType = 'claude-code'
++  }: { openPanel?: boolean; agentType?: TestAgentRightPaneProps['agentType'] } = {}
++) {
+   const parts = tasks.map(
+     (task) =>
+       ({
+@@ -582,14 +637,25 @@ function renderStatusTasks(tasks: StatusTaskFixture[], { openPanel = true }: { o
+           status: task.status,
+           title: task.title,
+           taskType: task.taskType,
+-          toolUseId: task.toolUseId
++          subagentType: task.subagentType,
++          toolUseId: task.toolUseId,
++          description: task.description,
++          workflowName: task.workflowName,
++          isBackgrounded: task.isBackgrounded,
++          createdAt: task.createdAt,
++          completedAt: task.completedAt,
++          usage: task.usage
+         }
+       }) as unknown as CherryMessagePart
+   )
+   const messages = [{ id: 'm1', role: 'assistant', parts, metadata: { status: 'pending' } }] as CherryUIMessage[]
+ 
+   render(
+-    <TestAgentRightPane sessionId="session-a" messages={messages} partsByMessageId={{ m1: parts }}>
++    <TestAgentRightPane
++      agentType={agentType}
++      sessionId="session-a"
++      messages={messages}
++      partsByMessageId={{ m1: parts }}>
+       <AgentRightPane.Shortcuts />
+       <AgentRightPane.Viewport />
+     </TestAgentRightPane>
+@@ -645,16 +711,23 @@ describe('AgentRightPane', () => {
+     MockUsePreferenceUtils.setPreferenceValue('app.browser.agent_control.enabled', true)
+     window.api.file.openPath = openPathMock
+     uiMockState.useRealHoverCard = false
+-    ipcRequestMock.mockImplementation(async (route: string) => {
+-      if (route === 'ai.tool.get_result') return { found: true, output: 'Loaded flow result' }
+-      return {
++    Object.defineProperty(navigator, 'clipboard', {
++      configurable: true,
++      value: { writeText: vi.fn().mockResolvedValue(undefined) }
++    })
++    toolResultState.output = 'Loaded flow result'
++    ipcRequestMock.mockImplementation((channel: string) => {
++      if (channel === 'ai.tool.get_result') {
++        return Promise.resolve({ found: true, output: toolResultState.output })
++      }
++      return Promise.resolve({
+         kind: 'file',
+         type: 'text',
+         size: 1,
+         createdAt: 1,
+         modifiedAt: 1,
+         mime: 'text/plain'
+-      }
++      })
+     })
+     fileSessionState.isDirty = false
+     fileSessionState.isSaving = false
+@@ -665,8 +738,9 @@ describe('AgentRightPane', () => {
+     fileTreeModelStore.revision = 0
+     resolveArtifactPaneFileSelectionMock.mockReturnValue(null)
+     systemFileTreeState.root = new TreeDirRoot('/system-workspace')
++    backgroundTasksState.tasks = []
++    taskEventsState.events = {}
+     systemFileTreeState.version = 0
+-    backgroundTasksState.value = []
+     useDirectoryTreeMock.mockImplementation(() => systemFileTreeState)
+     useArtifactFileTreeModelMock.mockImplementation(() => ({
+       hasLoaded: fileTreeModelState.hasLoaded,
+@@ -674,29 +748,6 @@ describe('AgentRightPane', () => {
+     }))
+   })
+ 
+-  it('explicitly opens the session browser pane even when normal links prefer an external browser', async () => {
+-    MockUsePreferenceUtils.setPreferenceValue('app.browser.open_links_in_browser', false)
+-    const openWindow = vi.spyOn(window, 'open').mockReturnValue(null)
+-    try {
+-      const url = 'https://example.com/path?q=hello#section'
+-      const user = userEvent.setup()
+-      render(
+-        <TestAgentRightPane sessionId="session-a" messages={[]} partsByMessageId={{}} defaultOpen={false}>
+-          <OpenWebsiteButton url={url} inBrowser />
+-          <AgentRightPane.Viewport />
+-        </TestAgentRightPane>
+-      )
+-      expect(screen.queryByTestId('webview-browser')).not.toBeInTheDocument()
+-      await user.click(screen.getByRole('button', { name: 'Open website' }))
+-      const browser = await screen.findByTestId('webview-browser')
+-      expect(browser).toHaveAttribute('data-url', url)
+-      expect(browser).toHaveAttribute('data-target-id', 'agent-browser:session-a')
+-      expect(openWindow).not.toHaveBeenCalled()
+-    } finally {
+-      openWindow.mockRestore()
+-    }
+-  })
+-
+   it('hides the browser entry when conversation or global browser control is disabled', () => {
+     const pane = (browserEnabled: boolean) => (
+       <TestAgentRightPane sessionId="session-a" messages={[]} partsByMessageId={{}}>
+@@ -2144,38 +2195,6 @@ describe('AgentRightPane', () => {
+     expect(screen.getByTestId('message-list-provider')).toHaveAttribute('data-message-style', 'bubble')
+   })
+ 
+-  it('opens tool-flow website links in the current session browser pane', async () => {
+-    const flowPart = {
+-      type: 'dynamic-tool',
+-      toolCallId: 'flow-1',
+-      toolName: 'Agent',
+-      state: 'output-available',
+-      input: { prompt: 'Inspect the workspace' },
+-      output: 'Inspection complete'
+-    } as unknown as CherryMessagePart
+-    const messages = [{ id: 'm1', role: 'assistant', parts: [flowPart], metadata: {} }] as CherryUIMessage[]
+-
+-    render(
+-      <TestAgentRightPane
+-        sessionId="session-a"
+-        workspacePath="/workspace"
+-        messages={messages}
+-        partsByMessageId={{ m1: [flowPart] }}>
+-        <OpenFlowButton />
+-        <AgentRightPane.Viewport />
+-      </TestAgentRightPane>
+-    )
+-
+-    fireEvent.click(screen.getByRole('button', { name: 'open flow' }))
+-
+-    const { openBrowserUrl } = useAgentMessageListProviderValueMock.mock.calls.at(-1)![0]
+-    expect(openBrowserUrl).toBeTypeOf('function')
+-    const url = 'https://example.com/tool-flow?q=hello#result'
+-    await act(() => openBrowserUrl(url))
+-    expect(screen.getByTestId('webview-browser')).toHaveAttribute('data-url', url)
+-    expect(screen.getByTestId('webview-browser')).toHaveAttribute('data-target-id', 'agent-browser:session-a')
+-  })
+-
+   it('omits artifact opening from tool-flow messages when the files capability is unavailable', () => {
+     const flowPart = {
+       type: 'dynamic-tool',
+@@ -2418,31 +2437,227 @@ describe('AgentRightPane', () => {
+     expect(screen.getByTestId('message-list')).toBeInTheDocument()
+   })
+ 
+-  it('opens a subagent flow from the shortcut environment context', () => {
++  it('opens a subagent flow from the shortcut environment context', async () => {
++    const user = userEvent.setup()
+     renderStatusTasks(
+       [
+         {
+           id: 'subagent-1',
+-          status: 'in_progress',
++          status: 'completed',
+           title: 'Inspect task state',
++          description: 'Inspect the task projection and event merge path',
+           taskType: 'local_agent',
+-          toolUseId: 'tool-use-1'
++          subagentType: 'general-purpose',
++          toolUseId: 'tool-use-1',
++          usage: { totalTokens: 2400, contextTokens: 800, toolUses: 7, durationMs: 5000 }
+         }
+       ],
+       { openPanel: false }
+     )
+ 
+     const preview = screen.getByTestId('status-shortcut-preview')
+-    const taskButton = within(preview).getByRole('button', { name: /Inspect task state/ })
++    const contextUsage = within(preview).getByTestId('context-usage')
++    const taskButton = within(preview).getByRole('button', {
++      name: /Inspect task state.*agent\.right_pane\.status\.total.*2\.4K.*agent\.right_pane\.status\.context_size.*800.*agent\.right_pane\.status\.tools.*7/
++    })
++    expect(taskButton).not.toHaveAttribute('aria-label')
++    expect(contextUsage.compareDocumentPosition(taskButton) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+     expect(taskButton).toHaveClass('focus-visible:bg-accent', 'focus-visible:outline-none')
+     expect(taskButton).not.toHaveClass('focus-visible:ring-2', 'focus-visible:ring-ring')
+-    fireEvent.click(taskButton)
++    expect(within(taskButton).getByText('general-purpose')).toBeInTheDocument()
++    expect(within(taskButton).getByText('agent.right_pane.status.total·2.4K')).toBeInTheDocument()
++    expect(within(taskButton).getByText('agent.right_pane.status.context_size·800')).toBeInTheDocument()
++    expect(within(taskButton).getByText('agent.right_pane.status.tools·7')).toBeInTheDocument()
++    const syncLabel = within(taskButton).getByText('agent.right_pane.status.execution_sync')
++    const duration = within(taskButton).getByText('5s')
++    expect(syncLabel.compareDocumentPosition(duration) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
++    await user.click(within(taskButton).getByText('agent.right_pane.status.total·2.4K'))
+ 
+     expect(screen.getByTestId('right-pane')).toHaveAttribute('data-open', 'true')
+-    expect(screen.getByTestId('shell-tab-title')).toHaveTextContent('Inspect task state')
++    const flowHeader = screen.getByTestId('shell-tab-title')
++    expect(flowHeader).toHaveTextContent('Inspect task state')
++    expect(flowHeader).toHaveTextContent('general-purpose')
++    const clipboardWriteText = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue(undefined)
++    await user.click(within(flowHeader).getByRole('button', { name: 'agent.right_pane.status.copy_agent_name' }))
++    expect(clipboardWriteText).toHaveBeenCalledExactlyOnceWith('general-purpose')
++
++    await user.click(screen.getByRole('button', { name: 'common.back' }))
++    expect(screen.getByTestId('shell-tab-title')).toHaveTextContent('agent.right_pane.tabs.status')
++    clipboardWriteText.mockRestore()
++  })
++
++  it('labels a detached single Agent as asynchronous before its duration', () => {
++    renderStatusTasks([
++      {
++        id: 'subagent-async',
++        status: 'in_progress',
++        title: 'Inspect asynchronously',
++        taskType: 'local_agent',
++        subagentType: 'general-purpose',
++        toolUseId: 'tool-use-async',
++        isBackgrounded: true,
++        usage: { durationMs: 5000 }
++      }
++    ])
++
++    const taskButton = screen.getByTitle('agent.right_pane.status.view_details')
++    const asyncLabel = within(taskButton).getByText('agent.right_pane.status.execution_async')
++    const duration = within(taskButton).getByText('5s')
++    expect(asyncLabel.compareDocumentPosition(duration) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
++  })
++
++  it('shows ASCII hyphens when single-Agent statistics are unavailable', () => {
++    renderStatusTasks([
++      {
++        id: 'subagent-empty-stats',
++        status: 'in_progress',
++        title: 'Inspect without statistics',
++        taskType: 'local_agent',
++        subagentType: 'general-purpose',
++        toolUseId: 'tool-use-empty-stats'
++      }
++    ])
++
++    const taskButton = screen.getByTitle('agent.right_pane.status.view_details')
++    expect(within(taskButton).getByText('agent.right_pane.status.total·-')).toBeInTheDocument()
++    expect(within(taskButton).getByText('agent.right_pane.status.context_size·-')).toBeInTheDocument()
++    expect(within(taskButton).getByText('agent.right_pane.status.tools·-')).toBeInTheDocument()
++  })
++
++  it('shows DSH scheduling mode and local duration without unavailable usage metrics', async () => {
++    vi.useFakeTimers()
++    try {
++      vi.setSystemTime('2026-08-17T01:00:05.000Z')
++      backgroundTasksState.tasks = [
++        {
++          id: 'dsh-background',
++          type: 'subagent',
++          description: 'Async DSH task',
++          toolCallId: 'dsh-tool-background'
++        }
++      ]
++      renderStatusTasks(
++        [
++          {
++            id: 'dsh-background',
++            status: 'in_progress',
++            title: 'Async DSH task',
++            taskType: 'subagent',
++            toolUseId: 'dsh-tool-background',
++            isBackgrounded: true,
++            createdAt: '2026-08-17T01:00:00.000Z'
++          },
++          {
++            id: 'dsh-foreground',
++            status: 'completed',
++            title: 'Sync DSH task',
++            taskType: 'subagent',
++            toolUseId: 'dsh-tool-foreground',
++            isBackgrounded: false,
++            createdAt: '2026-08-17T01:00:00.000Z',
++            completedAt: '2026-08-17T01:00:03.000Z'
++          }
++        ],
++        { agentType: 'dsh' }
++      )
++
++      const asyncTask = screen.getByRole('button', { name: /Async DSH task/ })
++      expect(within(asyncTask).getByText('agent.right_pane.status.execution_async')).toBeInTheDocument()
++      expect(within(asyncTask).getByText('5s')).toBeInTheDocument()
++
++      const syncTask = screen.getByRole('button', { name: /Sync DSH task/ })
++      expect(within(syncTask).getByText('agent.right_pane.status.execution_sync')).toBeInTheDocument()
++      expect(within(syncTask).getByText('3s')).toBeInTheDocument()
++
++      expect(screen.queryByText(/agent\.right_pane\.status\.(total|context_size|tools)·/)).not.toBeInTheDocument()
++
++      await act(() => vi.advanceTimersByTime(1000))
++      expect(within(asyncTask).getByText('6s')).toBeInTheDocument()
++      expect(within(syncTask).getByText('3s')).toBeInTheDocument()
++    } finally {
++      vi.useRealTimers()
++    }
+   })
+ 
+-  it('keeps a detached subagent spinning while it remains in the background task snapshot', () => {
++  it('does not open a Claude-only agent flow for a pi runtime', async () => {
++    const user = userEvent.setup()
++    render(
++      <TestAgentRightPane agentType="pi" sessionId="session-a" messages={[]} partsByMessageId={{}}>
++        <OpenFlowButton />
++        <AgentRightPane.Viewport />
++      </TestAgentRightPane>
++    )
++
++    await user.click(screen.getByRole('button', { name: 'open flow' }))
++
++    expect(screen.getByTestId('right-pane')).toHaveAttribute('data-open', 'false')
++  })
++
++  it('keeps the internal launch receipt collapsed below the child message flow', async () => {
++    const user = userEvent.setup()
++    const launchReceipt =
++      'Async agent launched successfully. (This tool result is internal metadata — never quote it.) agentId: internal-1 output_file: C:\\temp\\agent.output'
++    const parts = [
++      {
++        type: 'dynamic-tool',
++        toolCallId: 'flow-1',
++        toolName: 'Agent',
++        state: 'output-available',
++        input: { prompt: 'Inspect the renderer' },
++        output: launchReceipt
++      }
++    ] as unknown as CherryMessagePart[]
++    const messages = [{ id: 'm1', role: 'assistant', parts, metadata: { status: 'success' } }] as CherryUIMessage[]
++
++    render(
++      <TestAgentRightPane sessionId="session-a" messages={messages} partsByMessageId={{ m1: parts }}>
++        <OpenFlowButton agentName="general-purpose" />
++        <AgentRightPane.Viewport />
++      </TestAgentRightPane>
++    )
++
++    await user.click(screen.getByRole('button', { name: 'open flow' }))
++    const receiptTrigger = screen.getByRole('button', { name: 'agent.right_pane.flow.launch_receipt' })
++    expect(receiptTrigger).toHaveAttribute('aria-expanded', 'false')
++    expect(screen.queryByText(launchReceipt)).not.toBeInTheDocument()
++
++    await user.click(receiptTrigger)
++    expect(screen.getByText(launchReceipt)).toBeInTheDocument()
++  })
++
++  it('keeps the foreground completion receipt collapsed below the child message flow', async () => {
++    const user = userEvent.setup()
++    const completionReceipt =
++      "agentId: af624763698eaaff3 (use SendMessage with to: 'af624763698eaaff3', summary: '<5-10 word recap>' to continue this agent) subagent_tokens: 27371 tool_uses: 16 duration_ms: 56581"
++    const parts = [
++      {
++        type: 'dynamic-tool',
++        toolCallId: 'flow-1',
++        toolName: 'Agent',
++        state: 'output-available',
++        input: { prompt: 'Inspect the renderer' },
++        output: `Inspection complete\n\n${completionReceipt}`
++      }
++    ] as unknown as CherryMessagePart[]
++    const messages = [{ id: 'm1', role: 'assistant', parts, metadata: { status: 'success' } }] as CherryUIMessage[]
++
++    render(
++      <TestAgentRightPane sessionId="session-a" messages={messages} partsByMessageId={{ m1: parts }}>
++        <OpenFlowButton agentName="general-purpose" />
++        <AgentRightPane.Viewport />
++      </TestAgentRightPane>
++    )
++
++    await user.click(screen.getByRole('button', { name: 'open flow' }))
++    const receiptTrigger = screen.getByRole('button', { name: 'agent.right_pane.flow.completion_receipt' })
++    expect(receiptTrigger).toHaveAttribute('aria-expanded', 'false')
++    expect(screen.queryByText(completionReceipt)).not.toBeInTheDocument()
++
++    await user.click(receiptTrigger)
++    expect(screen.getByText(completionReceipt)).toBeInTheDocument()
++  })
++
++  it('keeps a detached subagent running and stoppable while it remains in the background task snapshot', () => {
+     const taskEvent = {
+       event: 'started' as const,
+       taskId: 'subagent-1',
+@@ -2455,7 +2670,7 @@ describe('AgentRightPane', () => {
+     const messages = [
+       { id: 'm1', role: 'assistant', parts: [taskPart], metadata: { status: 'success' } }
+     ] as CherryUIMessage[]
+-    backgroundTasksState.value = [
++    backgroundTasksState.tasks = [
+       { id: 'subagent-1', type: 'subagent', description: 'Run a detached subagent', toolCallId: 'tool-use-1' }
+     ]
+     render(
+@@ -2467,8 +2682,9 @@ describe('AgentRightPane', () => {
+ 
+     fireEvent.click(screen.getByRole('button', { name: 'agent.right_pane.tabs.status' }))
+ 
+-    const taskButton = screen.getByRole('button', { name: /Run a detached subagent/ })
+-    expect(taskButton.querySelector('.animate-spin')).not.toBeNull()
++    const running = screen.getByRole('region', { name: 'agent.right_pane.status.running' })
++    expect(within(running).getByRole('button', { name: /Run a detached subagent/ })).toBeInTheDocument()
++    expect(within(running).getByRole('button', { name: 'agent.right_pane.status.stop_run_task' })).toBeEnabled()
+   })
+ 
+   it('returns from a subagent flow to the status panel', async () => {
+@@ -2492,7 +2708,7 @@ describe('AgentRightPane', () => {
+     await user.click(screen.getByRole('button', { name: 'common.back' }))
+ 
+     expect(screen.getByTestId('shell-tab-title')).toHaveTextContent('agent.right_pane.tabs.status')
+-    expect(screen.getByText('agent.right_pane.info.subagents')).toBeInTheDocument()
++    expect(screen.getByText('agent.right_pane.status.running')).toBeInTheDocument()
+   })
+ 
+   it('shows a dsh todo_write snapshot in the floating task capsule', () => {
+@@ -2526,7 +2742,29 @@ describe('AgentRightPane', () => {
+     expect(within(details).getByText('Verify the right pane')).toBeInTheDocument()
+   })
+ 
+-  it('renders local Workflow progress separately without offering a root FlowTab fallback', () => {
++  it('uses the Workflow summary layout before phases are reported', () => {
++    renderStatusTasks([
++      {
++        id: 'workflow-starting',
++        status: 'in_progress',
++        title: 'Starting workflow',
++        description: 'Coordinate specialist agents',
++        taskType: 'local_workflow',
++        workflowName: 'start-review'
++      }
++    ])
++
++    expect(screen.getByText('start-review')).toBeInTheDocument()
++    expect(screen.getByText('agent.right_pane.status.agent_count·agent.right_pane.status.workflow')).toBeInTheDocument()
++    expect(screen.getByText('agent.right_pane.status.workflow_state.running')).toBeInTheDocument()
++    expect(screen.getByText('Coordinate specialist agents')).toBeInTheDocument()
++    expect(screen.getByText('agent.right_pane.status.total·-')).toBeInTheDocument()
++    expect(screen.getByText('agent.right_pane.status.context_size·-')).toBeInTheDocument()
++    expect(screen.getByText('agent.right_pane.status.tools·-')).toBeInTheDocument()
++  })
++
++  it('renders every Workflow phase separately without a root FlowTab fallback and keeps details after completion', async () => {
++    const user = userEvent.setup()
+     const parts = [
+       {
+         type: 'data-agent-task-event',
+@@ -2536,22 +2774,285 @@ describe('AgentRightPane', () => {
+           toolUseId: 'workflow-tool',
+           status: 'in_progress',
+           title: 'Review PR',
++          description: 'Review the pull request with specialist agents',
+           taskType: 'local_workflow',
+-          workflowName: 'review-pr'
++          workflowName: 'review-pr',
++          createdAt: '2026-08-12T01:00:00.000Z',
++          usage: { totalTokens: 2400, toolUses: 7, durationMs: 15_000 },
++          workflow: {
++            runId: 'run-1',
++            taskId: 'workflow-1',
++            workflowName: 'review-pr',
++            totalTokens: 2000,
++            totalCumulativeTokens: 5600,
++            phases: [{ title: 'Inspect renderer files with a deliberately long phase name' }],
++            workflowProgress: [
++              {
++                type: 'workflow_phase',
++                index: 1,
++                title: 'Inspect renderer files with a deliberately long phase name'
++              },
++              {
++                type: 'workflow_agent',
++                index: 1,
++                label: 'Inspect:renderer-with-a-deliberately-long-agent-name-that-must-wrap',
++                phaseIndex: 1,
++                phaseTitle: 'Inspect renderer files with a deliberately long phase name',
++                state: 'running',
++                tokens: 1200,
++                cumulativeTokens: 3200,
++                toolCalls: 4,
++                durationMs: 80_000
++              },
++              {
++                type: 'workflow_agent',
++                index: 2,
++                label: 'Inspect:tests',
++                phaseIndex: 1,
++                phaseTitle: 'Inspect renderer files with a deliberately long phase name',
++                state: 'done',
++                tokens: 800,
++                cumulativeTokens: 2400,
++                toolCalls: 2,
++                durationMs: 5000
++              }
++            ]
++          }
+         }
+-      },
++      }
++    ] as unknown as CherryMessagePart[]
++    const messages = [{ id: 'm1', role: 'assistant', parts, metadata: { status: 'pending' } }] as CherryUIMessage[]
++
++    const view = render(
++      <TestAgentRightPane sessionId="session-a" messages={messages} partsByMessageId={{ m1: parts }}>
++        <AgentRightPane.Shortcuts />
++        <AgentRightPane.Viewport />
++      </TestAgentRightPane>
++    )
++    await user.click(screen.getByRole('button', { name: 'agent.right_pane.tabs.status' }))
++
++    expect(screen.getByRole('region', { name: 'agent.right_pane.status.running' })).toBeInTheDocument()
++    expect(screen.getByText('review-pr')).toBeInTheDocument()
++    expect(screen.getByText('agent.right_pane.status.total·5.6K')).toBeInTheDocument()
++    expect(screen.getByText('agent.right_pane.status.context_size·2K')).toBeInTheDocument()
++    expect(screen.getByText('agent.right_pane.status.tools·7')).toBeInTheDocument()
++    const workflowButton = screen.getByRole('button', {
++      name: /review-pr.*agent\.right_pane\.status\.workflow_state\.running/
++    })
++    expect(workflowButton).not.toHaveAttribute('aria-label')
++    expect(workflowButton).toHaveAttribute('aria-expanded', 'true')
++    expect(within(workflowButton).getByText('review-pr')).toBeInTheDocument()
++    expect(
++      within(workflowButton).getByText('agent.right_pane.status.agent_count·agent.right_pane.status.workflow')
++    ).toBeInTheDocument()
++    expect(within(workflowButton).getByText('agent.right_pane.status.workflow_state.running')).toBeInTheDocument()
++    const workflowDescription = within(workflowButton).getByText('Review the pull request with specialist agents')
++    expect(workflowDescription).toBeInTheDocument()
++    const phaseTitle = 'Inspect renderer files with a deliberately long phase name'
++    const phaseButtonName = new RegExp(phaseTitle)
++    expect(screen.getByRole('button', { name: phaseButtonName })).toBeInTheDocument()
++
++    await user.click(workflowDescription)
++    expect(workflowButton).toHaveAttribute('aria-expanded', 'false')
++    expect(screen.queryByRole('button', { name: phaseButtonName })).not.toBeInTheDocument()
++    expect(screen.getByText('agent.right_pane.status.total·5.6K')).toBeInTheDocument()
++    expect(screen.getByText('agent.right_pane.status.context_size·2K')).toBeInTheDocument()
++
++    await user.click(workflowButton)
++    const phaseButton = screen.getByRole('button', {
++      name: /Inspect renderer files.*Inspect:renderer-with-a-deliberately-long-agent-name-that-must-wrap.*agent\.right_pane\.status\.workflow_state\.running.*Inspect:tests.*agent\.right_pane\.status\.workflow_state\.completed/
++    })
++    expect(phaseButton).toBeInTheDocument()
++    expect(phaseButton).not.toHaveAttribute('aria-label')
++    expect(phaseButton).toHaveAttribute('aria-expanded', 'false')
++    expect(screen.getByTitle(phaseTitle)).toBeInTheDocument()
++    const summarySquares = [
++      within(phaseButton).getByTitle(
++        'Inspect:renderer-with-a-deliberately-long-agent-name-that-must-wrap · agent.right_pane.status.workflow_state.running'
++      ),
++      within(phaseButton).getByTitle('Inspect:tests · agent.right_pane.status.workflow_state.completed')
++    ]
++    expect(summarySquares[0]).toHaveAttribute('aria-hidden', 'true')
++    expect(summarySquares[1]).toHaveAttribute('aria-hidden', 'true')
++    // The user explicitly requires solid status-square colors to match each workflow state.
++    expect(summarySquares[0]).toHaveClass('size-2.5', 'rounded-xs', 'bg-info')
++    expect(summarySquares[1]).toHaveClass('size-2.5', 'rounded-xs', 'bg-muted-foreground')
++    expect(
++      within(phaseButton).getByText(
++        'Inspect:renderer-with-a-deliberately-long-agent-name-that-must-wrap · agent.right_pane.status.workflow_state.running'
++      )
++    ).toHaveClass('sr-only')
++    expect(
++      within(phaseButton).getByText('Inspect:tests · agent.right_pane.status.workflow_state.completed')
++    ).toHaveClass('sr-only')
++    expect(screen.queryByText('agent.right_pane.status.agent')).not.toBeInTheDocument()
++
++    await user.click(phaseButton)
++
++    expect(phaseButton).toHaveAttribute('aria-expanded', 'true')
++    expect(screen.getByText('agent.right_pane.status.agent')).toBeInTheDocument()
++    expect(screen.getAllByText('agent.right_pane.status.total')).toHaveLength(1)
++    expect(screen.getByText('agent.right_pane.status.context_size')).toBeInTheDocument()
++    expect(screen.getByText('agent.right_pane.status.tools')).toBeInTheDocument()
++    // This class is the contract for the observed long-duration wrapping regression.
++    expect(screen.getByRole('columnheader', { name: 'agent.right_pane.status.time' })).toHaveClass('whitespace-nowrap')
++    expect(screen.getByText('4')).toBeInTheDocument()
++    expect(screen.getByRole('cell', { name: '1m 20s' })).toHaveClass('whitespace-nowrap')
++    const tableRows = within(screen.getByRole('table')).getAllByRole('row').slice(1)
++    expect(within(tableRows[0]).getByText('3.2K')).toBeInTheDocument()
++    expect(within(tableRows[0]).getByText('1.2K')).toBeInTheDocument()
++    expect(within(tableRows[1]).getByText('2.4K')).toBeInTheDocument()
++    expect(within(tableRows[1]).getByText('800')).toBeInTheDocument()
++    const agentName = 'Inspect:renderer-with-a-deliberately-long-agent-name-that-must-wrap'
++    const agentNameButton = within(tableRows[0]).getByRole('button', {
++      name: 'agent.right_pane.status.copy_agent_name'
++    })
++    expect(
++      within(tableRows[1]).getByRole('button', {
++        name: 'agent.right_pane.status.copy_agent_name'
++      })
++    ).toBeInTheDocument()
++    expect(agentNameButton).toHaveAttribute('title', agentName)
++    expect(within(agentNameButton).getByText(agentName)).toBeInTheDocument()
++    const clipboardWriteText = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue(undefined)
++    await user.click(agentNameButton)
++    expect(clipboardWriteText).toHaveBeenCalledExactlyOnceWith(agentName)
++    clipboardWriteText.mockRestore()
++
++    await user.click(phaseButton)
++    expect(phaseButton).toHaveAttribute('aria-expanded', 'false')
++    expect(screen.queryByText('agent.right_pane.status.agent')).not.toBeInTheDocument()
++
++    taskEventsState.events = {
++      'workflow-1': {
++        event: 'notification',
++        taskId: 'workflow-1',
++        status: 'completed',
++        title: 'Review PR',
++        completedAt: '2026-08-12T01:01:00.000Z'
++      }
++    }
++    view.rerender(
++      <TestAgentRightPane sessionId="session-a" messages={messages} partsByMessageId={{ m1: parts }}>
++        <AgentRightPane.Shortcuts />
++        <AgentRightPane.Viewport />
++      </TestAgentRightPane>
++    )
++
++    expect(screen.queryByRole('region', { name: 'agent.right_pane.status.running' })).not.toBeInTheDocument()
++    const completed = screen.getByRole('region', { name: 'agent.right_pane.status.completed' })
++    const completedPhaseButton = within(completed).getByRole('button', { name: phaseButtonName })
++    expect(completedPhaseButton).toHaveAttribute('aria-expanded', 'false')
++    await user.click(completedPhaseButton)
++    expect(within(completed).getByRole('table')).toBeInTheDocument()
++  })
++
++  it('keeps running Workflow and Agent durations moving between SDK progress events', () => {
++    vi.useFakeTimers()
++    try {
++      vi.setSystemTime('2026-08-12T01:00:10.000Z')
++      const parts = [
++        {
++          type: 'data-agent-task-event',
++          data: {
++            event: 'started',
++            taskId: 'workflow-live-time',
++            status: 'in_progress',
++            title: 'Live workflow time',
++            taskType: 'local_workflow',
++            createdAt: '2026-08-12T01:00:00.000Z',
++            workflow: {
++              runId: 'run-live-time',
++              taskId: 'workflow-live-time',
++              phases: [{ title: 'Inspect' }],
++              workflowProgress: [
++                { type: 'workflow_phase', index: 1, title: 'Inspect' },
++                {
++                  type: 'workflow_agent',
++                  index: 1,
++                  label: 'Inspect:runtime',
++                  phaseIndex: 1,
++                  phaseTitle: 'Inspect',
++                  state: 'running',
++                  startedAt: Date.parse('2026-08-12T01:00:09.000Z')
++                }
++              ]
++            }
++          }
++        }
++      ] as unknown as CherryMessagePart[]
++      const messages = [{ id: 'm1', role: 'assistant', parts, metadata: { status: 'pending' } }] as CherryUIMessage[]
++      render(
++        <TestAgentRightPane
++          sessionId="session-a"
++          workspacePath="/workspace"
++          messages={messages}
++          partsByMessageId={{ m1: parts }}>
++          <AgentRightPane.Shortcuts />
++          <AgentRightPane.Viewport />
++        </TestAgentRightPane>
++      )
++      fireEvent.click(screen.getByRole('button', { name: 'agent.right_pane.tabs.status' }))
++
++      const workflowButton = screen.getByRole('button', {
++        name: /Live workflow time.*agent\.right_pane\.status\.workflow_state\.running/
++      })
++      expect(within(workflowButton).getByText('10s')).toBeInTheDocument()
++      fireEvent.click(
++        screen.getByRole('button', {
++          name: /Inspect.*Inspect:runtime.*agent\.right_pane\.status\.workflow_state\.running/
++        })
++      )
++      expect(screen.getByText('1s')).toBeInTheDocument()
++
++      act(() => {
++        vi.advanceTimersByTime(2000)
++      })
++      expect(screen.getByText('12s')).toBeInTheDocument()
++      expect(screen.getByText('3s')).toBeInTheDocument()
++
++      fireEvent.click(screen.getByRole('button', { name: 'agent.right_pane.tabs.files' }))
++      expect(vi.getTimerCount()).toBe(0)
++
++      act(() => {
++        vi.advanceTimersByTime(5000)
++      })
++      fireEvent.click(screen.getByRole('button', { name: 'agent.right_pane.tabs.status' }))
++      expect(screen.getByText('17s')).toBeInTheDocument()
++      expect(screen.getByText('8s')).toBeInTheDocument()
++    } finally {
++      vi.useRealTimers()
++    }
++  })
++
++  it('keeps same-title Workflow phases separate by their declared order', async () => {
++    const user = userEvent.setup()
++    const parts = [
+       {
+         type: 'data-agent-task-event',
+         data: {
+-          event: 'progress',
+-          taskId: 'workflow-1',
+-          toolUseId: 'workflow-tool',
++          event: 'started',
++          taskId: 'workflow-duplicate-phases',
+           status: 'in_progress',
+-          title: 'Reviewing renderer',
+-          activeText: 'Checking citation rendering',
+-          summary: 'Reviewing renderer files',
+-          lastToolName: 'Read',
+-          usage: { totalTokens: 1200, toolUses: 4, durationMs: 9000 }
++          title: 'Review duplicate phases',
++          taskType: 'local_workflow',
++          workflowName: 'duplicate-phases',
++          workflow: {
++            runId: 'run-duplicate-phases',
++            taskId: 'workflow-duplicate-phases',
++            workflowName: 'duplicate-phases',
++            phases: [{ title: 'Review' }, { title: 'Review' }],
++            workflowProgress: [
++              {
++                type: 'workflow_agent',
++                index: 1,
++                label: 'second-phase-agent',
++                phaseIndex: 2,
++                phaseTitle: 'Review',
++                state: 'running'
++              }
++            ]
++          }
+         }
+       }
+     ] as unknown as CherryMessagePart[]
+@@ -2563,16 +3064,407 @@ describe('AgentRightPane', () => {
+         <AgentRightPane.Viewport />
+       </TestAgentRightPane>
+     )
+-    fireEvent.click(screen.getByRole('button', { name: 'agent.right_pane.tabs.status' }))
++    await user.click(screen.getByRole('button', { name: 'agent.right_pane.tabs.status' }))
+ 
+-    expect(screen.getByText('agent.right_pane.info.workflows')).toBeInTheDocument()
+-    expect(screen.queryByText('agent.right_pane.info.subagents')).toBeNull()
+-    expect(screen.getByText('review-pr')).toBeInTheDocument()
+-    expect(screen.getByText('Reviewing renderer files')).toBeInTheDocument()
+-    expect(screen.getByText('Checking citation rendering')).toBeInTheDocument()
+-    expect(screen.getByText(/Read · 1.2k · agent.right_pane.status.tool_uses · 9s/)).toBeInTheDocument()
+-    expect(screen.getByText('review-pr').closest('button')).toBeNull()
+-    expect(screen.queryByTestId('workflow-dag-panel')).toBeNull()
++    const phaseButtons = screen.getAllByRole('button', { name: /^Review(?:\s|$)/ })
++    expect(phaseButtons).toHaveLength(2)
++    expect(
++      within(phaseButtons[0]).queryByText('second-phase-agent · agent.right_pane.status.workflow_state.running')
++    ).not.toBeInTheDocument()
++    expect(
++      within(phaseButtons[1]).getByText('second-phase-agent · agent.right_pane.status.workflow_state.running')
++    ).toHaveClass('sr-only')
++  })
++
++  it('moves a detached task from running to completed when authoritative membership is removed', async () => {
++    const user = userEvent.setup()
++    backgroundTasksState.tasks = [
++      { id: 'shell-1', type: 'local_bash', description: 'Start development server', toolCallId: 'bash-1' }
++    ]
++    taskEventsState.events = {
++      'shell-1': {
++        event: 'updated',
++        taskId: 'shell-1',
++        status: 'in_progress',
++        isBackgrounded: true
++      }
++    }
++    const parts = [
++      {
++        type: 'data-agent-task-event',
++        data: {
++          event: 'started',
++          taskId: 'shell-1',
++          status: 'in_progress',
++          title: 'Start development server',
++          taskType: 'local_bash'
++        }
++      }
++    ] as unknown as CherryMessagePart[]
++    const messages = [{ id: 'm1', role: 'assistant', parts, metadata: { status: 'success' } }] as CherryUIMessage[]
++
++    const view = render(
++      <TestAgentRightPane sessionId="session-a" messages={messages} partsByMessageId={{ m1: parts }}>
++        <AgentRightPane.Shortcuts />
++        <AgentRightPane.Viewport />
++      </TestAgentRightPane>
++    )
++    await user.click(screen.getByRole('button', { name: 'agent.right_pane.tabs.status' }))
++
++    expect(
++      within(screen.getByRole('region', { name: 'agent.right_pane.status.running' })).getByText(
++        /Start development server/
++      )
++    ).toBeInTheDocument()
++    expect(screen.queryByRole('region', { name: 'agent.right_pane.status.completed' })).not.toBeInTheDocument()
++
++    backgroundTasksState.tasks = []
++    view.rerender(
++      <TestAgentRightPane sessionId="session-a" messages={messages} partsByMessageId={{ m1: parts }}>
++        <AgentRightPane.Shortcuts />
++        <AgentRightPane.Viewport />
++      </TestAgentRightPane>
++    )
++
++    expect(screen.queryByRole('region', { name: 'agent.right_pane.status.running' })).not.toBeInTheDocument()
++    expect(
++      within(screen.getByRole('region', { name: 'agent.right_pane.status.completed' })).getByText(
++        /Start development server/
++      )
++    ).toBeInTheDocument()
++  })
++
++  it('keeps activity sections collapsible and sorts the newest completed work first', async () => {
++    const user = userEvent.setup()
++    backgroundTasksState.tasks = [
++      { id: 'aggregate-shell', type: 'local_bash', description: 'Aggregate-only shell', toolCallId: 'bash-aggregate' }
++    ]
++    const events = [
++      {
++        event: 'started',
++        taskId: 'shell-running',
++        status: 'in_progress',
++        title: 'Later shell',
++        taskType: 'local_bash',
++        createdAt: '2026-08-12T01:02:00.000Z'
++      },
++      {
++        event: 'started',
++        taskId: 'workflow-later',
++        status: 'in_progress',
++        title: 'Later workflow',
++        taskType: 'local_workflow',
++        createdAt: '2026-08-12T01:03:00.000Z'
++      },
++      {
++        event: 'started',
++        taskId: 'shell-legacy',
++        status: 'in_progress',
++        title: 'Legacy shell',
++        taskType: 'local_bash'
++      },
++      {
++        event: 'started',
++        taskId: 'workflow-earlier',
++        status: 'in_progress',
++        title: 'Earlier workflow',
++        taskType: 'local_workflow',
++        createdAt: '2026-08-12T01:01:00.000Z'
++      },
++      {
++        event: 'started',
++        taskId: 'workflow-legacy',
++        status: 'in_progress',
++        title: 'Legacy workflow',
++        taskType: 'local_workflow'
++      },
++      {
++        event: 'notification',
++        taskId: 'agent-completed-later',
++        status: 'completed',
++        title: 'Later completed agent',
++        taskType: 'local_agent',
++        createdAt: '2026-08-12T01:00:00.000Z',
++        completedAt: '2026-08-12T01:05:00.000Z'
++      },
++      {
++        event: 'notification',
++        taskId: 'shell-completed-earlier',
++        status: 'completed',
++        title: 'Earlier completed shell',
++        taskType: 'local_bash',
++        createdAt: '2026-08-12T01:04:00.000Z',
++        completedAt: '2026-08-12T01:04:30.000Z'
++      },
++      {
++        event: 'notification',
++        taskId: 'agent-completed-legacy',
++        status: 'completed',
++        title: 'Legacy completed agent',
++        taskType: 'local_agent'
++      }
++    ]
++    const parts = events.map((data) => ({ type: 'data-agent-task-event', data }) as unknown as CherryMessagePart)
++    const messages = [{ id: 'm1', role: 'assistant', parts, metadata: { status: 'pending' } }] as CherryUIMessage[]
++
++    render(
++      <TestAgentRightPane sessionId="session-a" messages={messages} partsByMessageId={{ m1: parts }}>
++        <AgentRightPane.Shortcuts />
++        <AgentRightPane.Viewport />
++      </TestAgentRightPane>
++    )
++    await user.click(screen.getByRole('button', { name: 'agent.right_pane.tabs.status' }))
++
++    const running = screen.getByRole('region', { name: 'agent.right_pane.status.running' })
++    const runningToggle = within(running).getByRole('button', { name: /agent\.right_pane\.status\.running/ })
++    expect(runningToggle).toHaveAttribute('aria-expanded', 'true')
++    const runningTitles = within(running)
++      .getAllByTestId('agent-run-task-title')
++      .map((node) => node.textContent)
++    expect(runningTitles).toEqual([
++      'Earlier workflow',
++      'Later workflow',
++      'Legacy workflow',
++      'Later shell',
++      'Legacy shell',
++      'Aggregate-only shell'
++    ])
++
++    const completed = screen.getByRole('region', { name: 'agent.right_pane.status.completed' })
++    const completedToggle = within(completed).getByRole('button', { name: /agent\.right_pane\.status\.completed/ })
++    expect(completedToggle).toHaveAttribute('aria-expanded', 'true')
++    const completedTitles = within(completed)
++      .getAllByTestId('agent-run-task-title')
++      .map((node) => node.textContent)
++    expect(completedTitles).toEqual(['Later completed agent', 'Earlier completed shell', 'Legacy completed agent'])
++
++    await user.click(runningToggle)
++    expect(runningToggle).toHaveAttribute('aria-expanded', 'false')
++    expect(within(running).queryByTestId('agent-run-task-title')).not.toBeInTheDocument()
++    expect(within(completed).getAllByTestId('agent-run-task-title')).toHaveLength(3)
++
++    await user.click(completedToggle)
++    expect(completedToggle).toHaveAttribute('aria-expanded', 'false')
++    expect(within(completed).queryByTestId('agent-run-task-title')).not.toBeInTheDocument()
++  })
++
++  it('shows a live background command duration and copies the command with all output', async () => {
++    vi.useFakeTimers()
++    const clipboardWriteText = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue(undefined)
++    try {
++      vi.setSystemTime('2026-08-12T01:00:10.000Z')
++      const parts = [
++        {
++          type: 'dynamic-tool',
++          toolCallId: 'bash-live',
++          toolName: 'Bash',
++          state: 'output-available',
++          input: { command: 'pnpm dev' },
++          output: 'ready on http://localhost:5173'
++        },
++        {
++          type: 'data-agent-task-event',
++          data: {
++            event: 'started',
++            taskId: 'shell-live',
++            toolUseId: 'bash-live',
++            taskType: 'local_bash',
++            status: 'in_progress',
++            title: 'Start development server',
++            createdAt: '2026-08-12T01:00:00.000Z'
++          }
++        }
++      ] as unknown as CherryMessagePart[]
++      const messages = [{ id: 'm1', role: 'assistant', parts, metadata: { status: 'pending' } }] as CherryUIMessage[]
++
++      render(
++        <TestAgentRightPane sessionId="session-a" messages={messages} partsByMessageId={{ m1: parts }}>
++          <AgentRightPane.Shortcuts />
++          <AgentRightPane.Viewport />
++        </TestAgentRightPane>
++      )
++      // userEvent timer advancement loops on the live interval; keep this fake-clock test deterministic.
++      fireEvent.click(screen.getByRole('button', { name: 'agent.right_pane.tabs.status' }))
++
++      const commandButton = screen.getByRole('button', {
++        name: /agent\.right_pane\.status\.background_command.*Start development server/
++      })
++      expect(within(commandButton).getByTestId('agent-run-task-title')).toHaveTextContent('Start development server')
++      expect(within(commandButton).getByText('local_bash')).toBeInTheDocument()
++      expect(within(commandButton).queryByText('> pnpm dev')).not.toBeInTheDocument()
++      expect(within(commandButton).getByText('10s')).toBeInTheDocument()
++
++      await act(async () => vi.advanceTimersByTime(2000))
++      expect(within(commandButton).getByText('12s')).toBeInTheDocument()
++
++      fireEvent.click(commandButton)
++      expect(screen.getByText('ready on http://localhost:5173')).toBeInTheDocument()
++
++      const copyAllButton = screen.getByRole('button', { name: 'agent.right_pane.status.copy_all' })
++      // The focus-visible fill is the keyboard focus contract for this icon-only overlay action.
++      expect(copyAllButton).toHaveClass('focus-visible:bg-accent', 'outline-none')
++      await act(async () => {
++        fireEvent.click(copyAllButton)
++        await Promise.resolve()
++      })
++      expect(clipboardWriteText).toHaveBeenCalledExactlyOnceWith('> pnpm dev\n\nready on http://localhost:5173')
++    } finally {
++      clipboardWriteText.mockRestore()
++      vi.useRealTimers()
++    }
++  })
++
++  it('keeps a background command collapsed and refreshes deferred output from Flow part versions', async () => {
++    const user = userEvent.setup()
++    const createParts = (output: unknown, status: 'in_progress' | 'completed' = 'in_progress') =>
++      [
++        {
++          type: 'dynamic-tool',
++          toolCallId: 'bash-1',
++          toolName: 'Bash',
++          state: 'output-available',
++          input: { command: 'pnpm dev' },
++          output
++        },
++        {
++          type: 'data-agent-task-event',
++          data: {
++            event: status === 'completed' ? 'notification' : 'started',
++            taskId: 'shell-1',
++            toolUseId: 'bash-1',
++            taskType: 'local_bash',
++            status,
++            title: 'Start development server',
++            createdAt: '2026-08-12T01:00:00.000Z'
++          }
++        }
++      ] as unknown as CherryMessagePart[]
++    const renderPane = (currentParts: CherryMessagePart[]) => {
++      const currentMessages = [
++        { id: 'm1', role: 'assistant', parts: currentParts, metadata: { status: 'pending' } }
++      ] as CherryUIMessage[]
++      return (
++        <TestAgentRightPane sessionId="session-a" messages={currentMessages} partsByMessageId={{ m1: currentParts }}>
++          <AgentRightPane.Shortcuts />
++          <AgentRightPane.Viewport />
++        </TestAgentRightPane>
++      )
++    }
++    const parts = createParts('ready on http://localhost:5173')
++
++    const view = render(renderPane(parts))
++    await user.click(screen.getByRole('button', { name: 'agent.right_pane.tabs.status' }))
++
++    const commandButton = screen.getByRole('button', { name: /Start development server/ })
++    expect(commandButton).toHaveAttribute('aria-expanded', 'false')
++    expect(screen.getByTitle('Start development server')).toHaveClass('truncate')
++    expect(screen.queryByText('> pnpm dev')).not.toBeInTheDocument()
++    expect(screen.queryByText(/ready on http:\/\/localhost:5173/)).not.toBeInTheDocument()
++
++    await user.click(commandButton)
++    expect(commandButton).toHaveAttribute('aria-expanded', 'true')
++    expect(screen.getByText('> pnpm dev')).toBeInTheDocument()
++    expect(screen.getByText(/ready on http:\/\/localhost:5173/)).toBeInTheDocument()
++
++    const updatedParts = createParts('ready on http://localhost:5173\nrebuilt renderer')
++    view.rerender(renderPane(updatedParts))
++    expect(screen.getByText(/rebuilt renderer/)).toBeInTheDocument()
++
++    const deferredRef = { topicId: 'agent-session:session-a', messageId: 'm1', toolCallId: 'bash-1' }
++    const initialDeferredOutput = {
++      $deferredToolResult: deferredRef,
++      excerpt: {
++        head: 'ready on http://localhost:5173',
++        tail: 'first deferred snapshot',
++        totalChars: 50_000,
++        totalLines: 2_000
++      }
++    }
++    toolResultState.output = {
++      stdout: 'ready on http://localhost:5173\nrebuilt renderer\nfirst deferred snapshot',
++      stderr: 'warning: fixture',
++      interrupted: false,
++      backgroundTaskId: 'shell-1'
++    }
++    view.rerender(renderPane(createParts(initialDeferredOutput)))
++
++    expect(await screen.findByText(/first deferred snapshot/)).toBeInTheDocument()
++    expect(screen.getByText(/warning: fixture/)).toBeInTheDocument()
++
++    const appendedDeferredOutput = {
++      ...initialDeferredOutput,
++      excerpt: {
++        ...initialDeferredOutput.excerpt,
++        tail: 'output appended after excerpt update',
++        totalChars: 50_040,
++        totalLines: 2_001
++      }
++    }
++    toolResultState.output = { stdout: 'output appended after excerpt update' }
++    view.rerender(renderPane(createParts(appendedDeferredOutput)))
++    expect(await screen.findByText(/output appended after excerpt update/)).toBeInTheDocument()
++
++    toolResultState.output = { stdout: 'final output after completion' }
++    view.rerender(renderPane(createParts(appendedDeferredOutput, 'completed')))
++
++    const completed = screen.getByRole('region', { name: 'agent.right_pane.status.completed' })
++    const completedCommandButton = within(completed).getByRole('button', { name: /Start development server/ })
++    await user.click(completedCommandButton)
++    expect(await screen.findByText(/final output after completion/)).toBeInTheDocument()
++  })
++
++  it('loads a completed shell deferred output only after the user expands it', async () => {
++    const user = userEvent.setup()
++    const deferredRef = { topicId: 'agent-session:session-a', messageId: 'm1', toolCallId: 'bash-1' }
++    const parts = [
++      {
++        type: 'dynamic-tool',
++        toolCallId: 'bash-1',
++        toolName: 'Bash',
++        state: 'output-available',
++        input: { command: 'pnpm build' },
++        output: {
++          $deferredToolResult: deferredRef,
++          excerpt: { head: 'build started', tail: 'build completed', totalChars: 50_000, totalLines: 2_000 }
++        }
++      },
++      {
++        type: 'data-agent-task-event',
++        data: {
++          event: 'notification',
++          taskId: 'shell-1',
++          toolUseId: 'bash-1',
++          taskType: 'local_bash',
++          status: 'completed',
++          title: 'Build application'
++        }
++      }
++    ] as unknown as CherryMessagePart[]
++    const messages = [{ id: 'm1', role: 'assistant', parts, metadata: { status: 'success' } }] as CherryUIMessage[]
++
++    render(
++      <TestAgentRightPane sessionId="session-a" messages={messages} partsByMessageId={{ m1: parts }}>
++        <AgentRightPane.Shortcuts />
++        <AgentRightPane.Viewport />
++      </TestAgentRightPane>
++    )
++    await user.click(screen.getByRole('button', { name: 'agent.right_pane.tabs.status' }))
++
++    const commandButton = screen.getByRole('button', { name: /Build application/ })
++    expect(commandButton).toHaveAttribute('aria-expanded', 'false')
++    expect(screen.queryByText(/build started/)).not.toBeInTheDocument()
++    expect(ipcRequestMock.mock.calls.filter(([channel]) => channel === 'ai.tool.get_result')).toHaveLength(0)
++
++    toolResultState.output = 'complete build output'
++    await user.click(commandButton)
++
++    expect(commandButton).toHaveAttribute('aria-expanded', 'true')
++    expect(await screen.findByText(/complete build output/)).toBeInTheDocument()
++    expect(ipcRequestMock.mock.calls.filter(([channel]) => channel === 'ai.tool.get_result')).toHaveLength(1)
++
++    await user.click(commandButton)
++    expect(commandButton).toHaveAttribute('aria-expanded', 'false')
++    expect(screen.queryByText(/complete build output/)).not.toBeInTheDocument()
+   })
+ 
+   it('keeps declared artifacts ahead of run sections', () => {
+@@ -2612,7 +3504,7 @@ describe('AgentRightPane', () => {
+     const sectionOrder = [
+       screen.getByText('agent.right_pane.info.artifacts'),
+       screen.getByTestId('context-usage'),
+-      screen.getByText('agent.right_pane.info.shell_tasks')
++      screen.getByRole('region', { name: 'agent.right_pane.status.running' })
+     ]
+ 
+     for (const [index, node] of sectionOrder.slice(0, -1).entries()) {
