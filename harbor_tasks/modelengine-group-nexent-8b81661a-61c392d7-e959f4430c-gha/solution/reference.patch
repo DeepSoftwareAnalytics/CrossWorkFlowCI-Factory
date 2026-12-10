@@ -1,0 +1,673 @@
+diff --git a/frontend/app/[locale]/knowledges/KnowledgeBaseConfiguration.tsx b/frontend/app/[locale]/knowledges/KnowledgeBaseConfiguration.tsx
+index fcd76b17..00d661b2 100644
+--- a/frontend/app/[locale]/knowledges/KnowledgeBaseConfiguration.tsx
++++ b/frontend/app/[locale]/knowledges/KnowledgeBaseConfiguration.tsx
+@@ -13,6 +13,7 @@ import {
+   useMemo,
+ } from "react";
+ import { useTranslation } from "react-i18next";
++import { useSearchParams } from "next/navigation";
+ 
+ import {
+   App,
+@@ -66,6 +67,8 @@ import {
+ import { useUIContext, UIProvider } from "./contexts/UIStateContext";
+ 
+ const EMBEDDING_MODEL_OPTION_DELIMITER = "::";
++// Address parameter that keeps the open knowledge base across refreshes.
++const KNOWLEDGE_BASE_URL_PARAM = "kb";
+ const normalizeEmbeddingModelType = (type: string) =>
+   (type || "").trim().toLowerCase();
+ 
+@@ -365,6 +368,97 @@ function DataConfig({ isActive }: DataConfigProps) {
+     searchQuery,
+   ]);
+ 
++  // The open knowledge base is mirrored into the address (`?kb=<id>`) so that
++  // a refresh or a shared link reopens it instead of falling back to the list.
++  const searchParams = useSearchParams();
++  const urlKnowledgeBaseId = searchParams.get(KNOWLEDGE_BASE_URL_PARAM);
++  const activeKnowledgeBaseId = kbState.activeKnowledgeBase?.id ?? null;
++  // Last values this effect has already reacted to. The address starts as
++  // `undefined` so that an id present on load counts as a change.
++  const handledUrlKnowledgeBaseIdRef = useRef<string | null | undefined>(
++    undefined
++  );
++  const handledActiveKnowledgeBaseIdRef = useRef<string | null>(null);
++  const restoreRequestIdRef = useRef(0);
++  const dataMateEndpoint = configData?.app?.datamateUrl ?? null;
++
++  const writeUrlKnowledgeBaseId = useCallback((id: string | null) => {
++    const url = new URL(window.location.href);
++    if (id) {
++      url.searchParams.set(KNOWLEDGE_BASE_URL_PARAM, id);
++    } else {
++      url.searchParams.delete(KNOWLEDGE_BASE_URL_PARAM);
++    }
++    const query = url.searchParams.toString();
++    window.history.replaceState(
++      null,
++      "",
++      `${url.pathname}${query ? `?${query}` : ""}${url.hash}`
++    );
++    // The router re-renders with this value; remember it so that render and a
++    // later external address change are told apart.
++    handledUrlKnowledgeBaseIdRef.current = id;
++  }, []);
++
++  useEffect(() => {
++    const urlChanged =
++      urlKnowledgeBaseId !== handledUrlKnowledgeBaseIdRef.current;
++    handledUrlKnowledgeBaseIdRef.current = urlKnowledgeBaseId;
++    const activeChanged =
++      activeKnowledgeBaseId !== handledActiveKnowledgeBaseIdRef.current;
++    handledActiveKnowledgeBaseIdRef.current = activeKnowledgeBaseId;
++
++    if (urlChanged) {
++      // The address changed outside this page (page load, pasted link, or a
++      // navigation back to the plain list address): apply it to the page.
++      if (urlKnowledgeBaseId === activeKnowledgeBaseId) return;
++      if (urlKnowledgeBaseId === null) {
++        setActiveKnowledgeBase(null);
++        return;
++      }
++      const requestId = ++restoreRequestIdRef.current;
++      const restore = async () => {
++        try {
++          const knowledgeBase = await knowledgeBaseService.getKnowledgeBase(
++            urlKnowledgeBaseId,
++            dataMateEndpoint
++          );
++          if (requestId !== restoreRequestIdRef.current) return;
++          if (knowledgeBase) {
++            setActiveKnowledgeBase(knowledgeBase);
++            void fetchDocuments(knowledgeBase.id, false, knowledgeBase.source);
++          } else {
++            // Deleted or not visible to the current user: show the list.
++            writeUrlKnowledgeBaseId(null);
++          }
++        } catch (error) {
++          if (requestId !== restoreRequestIdRef.current) return;
++          // Keep the id in the address so that a reload can try again.
++          log.error(
++            "Failed to restore the knowledge base from the address:",
++            error
++          );
++        }
++      };
++      void restore();
++      return;
++    }
++
++    if (activeChanged && activeKnowledgeBaseId !== urlKnowledgeBaseId) {
++      // The open knowledge base changed inside the page: mirror it into the
++      // address and drop any restore that is still in flight.
++      restoreRequestIdRef.current += 1;
++      writeUrlKnowledgeBaseId(activeKnowledgeBaseId);
++    }
++  }, [
++    urlKnowledgeBaseId,
++    activeKnowledgeBaseId,
++    setActiveKnowledgeBase,
++    fetchDocuments,
++    writeUrlKnowledgeBaseId,
++    dataMateEndpoint,
++  ]);
++
+   const availableEmbeddingModels = useMemo(() => {
+     const embeddingRelatedModels = models.filter(
+       (model) => model.type === "embedding" || model.type === "multi_embedding"
+diff --git a/frontend/app/[locale]/resource-space/page.tsx b/frontend/app/[locale]/resource-space/page.tsx
+index 3a987f1b..c22db71a 100644
+--- a/frontend/app/[locale]/resource-space/page.tsx
++++ b/frontend/app/[locale]/resource-space/page.tsx
+@@ -9,7 +9,7 @@ import {
+   useRouter,
+   useSearchParams,
+ } from "next/navigation";
+-import { Button, ConfigProvider, Result, Spin, Tabs } from "antd";
++import { ConfigProvider, Result, Spin, Tabs } from "antd";
+ import antdEnUs from "antd/locale/en_US";
+ import antdZhCn from "antd/locale/zh_CN";
+ import { Bot, Puzzle, ShieldCheck, Sparkles } from "lucide-react";
+@@ -48,6 +48,13 @@ const quickFilterLabels = {
+   api: "mcpTools.deploymentType.api",
+ } as const;
+ 
++// Tab groups in the quick-filter row are content-sized and can never overflow,
++// so the overflow "more" node is kept out of the layout: it would otherwise
++// widen the nav when shown and make the next measure hide it again (flicker).
++// The gutter is pinned to 16px so every gap in the row matches.
++const rowTabsClassName =
++  "shrink-0 [&_.ant-tabs-nav-operations]:!hidden [&>.ant-tabs-nav]:!mb-0 [&_.ant-tabs-tab+.ant-tabs-tab]:!ml-4";
++
+ function McpContent({
+   view,
+   sortByPublished,
+@@ -198,34 +205,35 @@ export default function ResourceRepositoryPage() {
+           }))}
+         />
+         {target.tab !== "review" && (
+-          // Keep 16px between visible texts across the row: the view tabs use a
+-          // 16px gutter; small round buttons carry 7px inline padding on each
+-          // side, so the filter gap is 2px (7 + 2 + 7) and the divider sits in
+-          // the middle of a 16px gap (8px + 1px + 7px).
+-          <div className="mb-3 flex shrink-0 flex-wrap items-center gap-x-2 gap-y-2">
++          // Both groups are underline tabs, so the selected style and the 16px
++          // text spacing match across the row. The divider is centred inside a
++          // 16px gap (8px + 1px + 7px).
++          <div className="mb-3 flex shrink-0 flex-wrap items-center gap-y-2">
+             {showViewTabs && (
+-              <Tabs
+-                // The nav is content-sized, so an overflow "more" button widens it,
+-                // which makes the next measure decide nothing overflows and hide it
+-                // again (visible flicker). Two short tabs in a non-shrinking nav can
+-                // never overflow, so keep the overflow node out of the layout.
+-                className="shrink-0 [&_.ant-tabs-nav-operations]:!hidden [&>.ant-tabs-nav]:!mb-0 [&_.ant-tabs-tab+.ant-tabs-tab]:!ml-4"
+-                size="small"
+-                activeKey={view}
+-                onChange={(value) =>
+-                  navigate({
+-                    tab: target.tab,
+-                    view: value as ResourceRepositoryView,
+-                  })
+-                }
+-                items={[
+-                  { key: "repository", label: t("resourceCenter.all") },
+-                  { key: "mine", label: t("resourceCenter.mine") },
+-                ]}
+-              />
++              <>
++                <Tabs
++                  className={rowTabsClassName}
++                  size="small"
++                  activeKey={view}
++                  onChange={(value) =>
++                    navigate({
++                      tab: target.tab,
++                      view: value as ResourceRepositoryView,
++                    })
++                  }
++                  items={[
++                    { key: "repository", label: t("resourceCenter.all") },
++                    { key: "mine", label: t("resourceCenter.mine") },
++                  ]}
++                />
++                <span
++                  aria-hidden="true"
++                  className="ml-2 mr-[7px] h-6 w-px shrink-0 bg-border"
++                />
++              </>
+             )}
+             <div
+-              className={`flex flex-wrap gap-0.5 ${showViewTabs ? "border-s border-border" : ""}`}
++              className="shrink-0"
+               role="group"
+               aria-label={t(
+                 target.tab === "mcp"
+@@ -233,28 +241,21 @@ export default function ResourceRepositoryPage() {
+                   : "repository.mine.filter.ownership"
+               )}
+             >
+-              {filterValues.map((value) => (
+-                <Button
+-                  key={value}
+-                  type="text"
+-                  shape="round"
+-                  size="small"
+-                  aria-pressed={activeFilter === value}
+-                  className={
+-                    activeFilter === value
+-                      ? "!bg-primary/10 !text-primary"
+-                      : undefined
+-                  }
+-                  onClick={() =>
+-                    updateQuery({
+-                      [filterKey]: value === "all" ? null : value,
+-                      page: null,
+-                    })
+-                  }
+-                >
+-                  {t(quickFilterLabels[value])}
+-                </Button>
+-              ))}
++              <Tabs
++                className={rowTabsClassName}
++                size="small"
++                activeKey={activeFilter}
++                onChange={(value) =>
++                  updateQuery({
++                    [filterKey]: value === "all" ? null : value,
++                    page: null,
++                  })
++                }
++                items={filterValues.map((value) => ({
++                  key: value,
++                  label: t(quickFilterLabels[value]),
++                }))}
++              />
+             </div>
+           </div>
+         )}
+diff --git a/frontend/services/knowledgeBaseService.ts b/frontend/services/knowledgeBaseService.ts
+index ee2efd0e..a1efbfbe 100644
+--- a/frontend/services/knowledgeBaseService.ts
++++ b/frontend/services/knowledgeBaseService.ts
+@@ -868,6 +868,9 @@ class KnowledgeBaseService {
+           if (query?.keyword?.trim()) {
+             url.searchParams.set("keyword", query.keyword.trim());
+           }
++          if (query?.pattern) {
++            url.searchParams.set("pattern", query.pattern);
++          }
+           query?.sources?.forEach((source) =>
+             url.searchParams.append(
+               "sources",
+@@ -1065,6 +1068,33 @@ class KnowledgeBaseService {
+     }
+   }
+ 
++  /**
++   * Read one knowledge base by its id (the index name).
++   *
++   * The catalog endpoint accepts an index pattern and keeps the caller's
++   * permission checks, so a deleted or invisible knowledge base yields no
++   * match instead of an error. DataMate records are synced as well because
++   * they are not part of the local catalog.
++   *
++   * @param id Knowledge base id
++   * @param datamateUrl Configured DataMate endpoint, if any
++   * @returns The knowledge base, or null when it is not visible
++   */
++  async getKnowledgeBase(
++    id: string,
++    datamateUrl: string | null = null
++  ): Promise<KnowledgeBase | null> {
++    const result = await this.getKnowledgeBasesInfo(
++      true,
++      true,
++      null,
++      datamateUrl,
++      { pattern: id },
++      { strict: true }
++    );
++    return result.knowledgeBases.find((kb) => kb.id === id) ?? null;
++  }
++
+   async getKnowledgeBases(skipHealthCheck = false): Promise<string[]> {
+     try {
+       // First check Elasticsearch health (unless skipped)
+diff --git a/frontend/tests/component/groupedTagFilter.test.tsx b/frontend/tests/component/groupedTagFilter.test.tsx
+index bd73cd2d..ea621f1d 100644
+--- a/frontend/tests/component/groupedTagFilter.test.tsx
++++ b/frontend/tests/component/groupedTagFilter.test.tsx
+@@ -20,22 +20,50 @@ vi.mock("react-i18next", () => ({
+ const definitions: TagDefinition[] = [
+   {
+     definition_id: 10,
++    bucket_id: 1,
+     definition_key: "topic",
+     definition_name: "Topic",
+     selection_mode: "multi_select",
++    sort_order: 0,
+     status: "active",
++    active_value_count: 2,
++    value_capacity: 10,
+     values: [
+-      { value_id: 11, display_value: "Engineering", status: "active" },
+-      { value_id: 12, display_value: "Finance", status: "active" },
++      {
++        value_id: 11,
++        display_value: "Engineering",
++        normalized_value: "engineering",
++        sort_order: 0,
++        status: "active",
++      },
++      {
++        value_id: 12,
++        display_value: "Finance",
++        normalized_value: "finance",
++        sort_order: 1,
++        status: "active",
++      },
+     ],
+   },
+   {
+     definition_id: 20,
++    bucket_id: 1,
+     definition_key: "sector",
+     definition_name: "Sector",
+     selection_mode: "single_select",
++    sort_order: 1,
+     status: "active",
+-    values: [{ value_id: 21, display_value: "Health", status: "active" }],
++    active_value_count: 1,
++    value_capacity: 10,
++    values: [
++      {
++        value_id: 21,
++        display_value: "Health",
++        normalized_value: "health",
++        sort_order: 0,
++        status: "active",
++      },
++    ],
+   },
+ ];
+ 
+diff --git a/frontend/tests/component/knowledgeCreateDrawer.test.tsx b/frontend/tests/component/knowledgeCreateDrawer.test.tsx
+index 5801f567..3ad15f81 100644
+--- a/frontend/tests/component/knowledgeCreateDrawer.test.tsx
++++ b/frontend/tests/component/knowledgeCreateDrawer.test.tsx
+@@ -21,6 +21,9 @@ const knowledgeBaseService = vi.hoisted(() => ({
+   checkKnowledgeBaseNameExists: vi.fn(async () => false),
+ }));
+ 
++vi.mock("next/navigation", () => ({
++  useSearchParams: () => new URLSearchParams(window.location.search),
++}));
+ vi.mock("react-i18next", () => ({
+   useTranslation: () => ({ t: (key: string) => key, i18n: { language: "en" } }),
+ }));
+diff --git a/frontend/tests/component/knowledgeDetailUrlRestore.test.tsx b/frontend/tests/component/knowledgeDetailUrlRestore.test.tsx
+new file mode 100644
+index 00000000..04b1bb24
+--- /dev/null
++++ b/frontend/tests/component/knowledgeDetailUrlRestore.test.tsx
+@@ -0,0 +1,263 @@
++// Copyright (c) 2025-2026 Huawei Technologies Co., Ltd. All rights reserved.
++
++import {
++  act,
++  fireEvent,
++  render,
++  screen,
++  waitFor,
++} from "@testing-library/react";
++import { App, ConfigProvider } from "antd";
++import { afterEach, beforeEach, expect, test, vi } from "vitest";
++import type { KnowledgeBase } from "@/types/knowledgeBase";
++import DataConfigWrapper from "@/app/knowledges/KnowledgeBaseConfiguration";
++
++const knowledgeBaseService = vi.hoisted(() => ({
++  getKnowledgeBasesInfo: vi.fn(),
++  getKnowledgeBase: vi.fn(),
++  getAllFiles: vi.fn(),
++  uploadDocuments: vi.fn(),
++  deleteDocument: vi.fn(),
++  createKnowledgeBase: vi.fn(),
++  deleteKnowledgeBase: vi.fn(),
++  previewBoundAgents: vi.fn(),
++  testDataMateConnection: vi.fn(),
++  syncDataMateAndCreateRecords: vi.fn(),
++  checkKnowledgeBaseNameExists: vi.fn(),
++}));
++
++// The page reads the address on every render, like the router does after a
++// native history update.
++vi.mock("next/navigation", () => ({
++  useSearchParams: () => new URLSearchParams(window.location.search),
++}));
++vi.mock("react-i18next", () => ({
++  useTranslation: () => ({ t: (key: string) => key, i18n: { language: "en" } }),
++}));
++vi.mock("@/hooks/useConfig", () => ({
++  useConfig: () => ({
++    data: { app: {}, models: {} },
++    config: { app: {}, models: {} },
++    modelConfig: { embedding: { displayName: "Configured embedding" } },
++    refetch: vi.fn(async () => ({ data: { app: {}, models: {} } })),
++    updateConfig: vi.fn(async () => {}),
++    saveConfig: vi.fn(async () => {}),
++    invalidateConfig: vi.fn(async () => {}),
++  }),
++}));
++vi.mock("@/hooks/model/useModelList", () => ({
++  useModelList: () => ({
++    models: [],
++    isSuccess: true,
++    isFetching: false,
++    refetch: vi.fn(async () => ({ data: [] })),
++  }),
++}));
++vi.mock("@/components/providers/AuthorizationProvider", () => ({
++  useAuthorizationContext: () => ({ user: { tenantId: "tenant-1" } }),
++}));
++vi.mock("@/services/knowledgeBaseService", () => ({
++  default: knowledgeBaseService,
++}));
++vi.mock("@/services/quotaService", () => ({
++  default: { getQuotaUsage: vi.fn(async () => ({})) },
++}));
++vi.mock("@/services/knowledgeBasePollingService", () => ({
++  default: {
++    stopAllPolling: vi.fn(),
++    setActiveKnowledgeBase: vi.fn(),
++    triggerKnowledgeBaseListUpdate: vi.fn(),
++    triggerDocumentsUpdate: vi.fn(),
++  },
++}));
++vi.mock("@/app/knowledges/components/knowledge/KnowledgeBaseList", () => ({
++  default: ({
++    knowledgeBases,
++    onClick,
++  }: {
++    knowledgeBases: KnowledgeBase[];
++    onClick: (knowledgeBase: KnowledgeBase) => void;
++  }) => (
++    <div>
++      {knowledgeBases.map((knowledgeBase) => (
++        <button key={knowledgeBase.id} onClick={() => onClick(knowledgeBase)}>
++          open-{knowledgeBase.id}
++        </button>
++      ))}
++    </div>
++  ),
++}));
++vi.mock("@/app/knowledges/components/document/DocumentList", () => ({
++  default: ({ knowledgeBaseId }: { knowledgeBaseId: string }) => (
++    <div>document-list:{knowledgeBaseId}</div>
++  ),
++}));
++vi.mock("@/components/knowledge-base/KnowledgeBaseDeleteNotice", () => ({
++  default: () => null,
++}));
++vi.mock("@/components/model/ModelEditDialog", () => ({
++  ModelEditDialog: () => null,
++}));
++
++const first: KnowledgeBase = {
++  id: "kb-1",
++  name: "Knowledge 1",
++  source: "nexent",
++} as KnowledgeBase;
++const second: KnowledgeBase = {
++  id: "kb-2",
++  name: "Knowledge 2",
++  source: "nexent",
++} as KnowledgeBase;
++
++function buildPage() {
++  return (
++    <ConfigProvider>
++      <App>
++        <DataConfigWrapper isActive />
++      </App>
++    </ConfigProvider>
++  );
++}
++
++// A fresh element is needed per rerender: React skips updating an element it
++// rendered unchanged.
++function renderKnowledgePage() {
++  const view = render(buildPage());
++  return { ...view, rerenderPage: () => view.rerender(buildPage()) };
++}
++
++beforeEach(() => {
++  window.history.replaceState(null, "", "/");
++  knowledgeBaseService.getKnowledgeBasesInfo.mockResolvedValue({
++    knowledgeBases: [first, second],
++    total: 2,
++  });
++  knowledgeBaseService.getKnowledgeBase.mockResolvedValue(null);
++  knowledgeBaseService.getAllFiles.mockResolvedValue([]);
++});
++
++afterEach(() => {
++  window.history.replaceState(null, "", "/");
++});
++
++test("keeps the open knowledge base in the address until the user goes back", async () => {
++  renderKnowledgePage();
++
++  expect(
++    await screen.findByRole("button", { name: "open-kb-1" })
++  ).toBeVisible();
++  expect(window.location.search).toBe("");
++
++  fireEvent.click(screen.getByRole("button", { name: "open-kb-1" }));
++
++  await waitFor(() => expect(window.location.search).toBe("?kb=kb-1"));
++  expect(screen.getByText("document-list:kb-1")).toBeVisible();
++
++  fireEvent.click(
++    screen.getByRole("button", { name: /knowledgeBase\.page\.back/ })
++  );
++
++  await waitFor(() => expect(window.location.search).toBe(""));
++  expect(screen.getByRole("button", { name: "open-kb-1" })).toBeVisible();
++});
++
++test("reopens the knowledge base named in the address on load", async () => {
++  window.history.replaceState(null, "", "/?kb=kb-2");
++  knowledgeBaseService.getKnowledgeBase.mockResolvedValue(second);
++
++  renderKnowledgePage();
++
++  await waitFor(() =>
++    expect(screen.getByText("document-list:kb-2")).toBeVisible()
++  );
++  expect(knowledgeBaseService.getKnowledgeBase).toHaveBeenCalledWith(
++    "kb-2",
++    null
++  );
++  expect(knowledgeBaseService.getAllFiles).toHaveBeenCalledWith(
++    "kb-2",
++    "nexent"
++  );
++  expect(window.location.search).toBe("?kb=kb-2");
++  expect(
++    screen.queryByRole("button", { name: "open-kb-1" })
++  ).not.toBeInTheDocument();
++});
++
++test("returns to the list and clears the address for a knowledge base that is not visible", async () => {
++  window.history.replaceState(null, "", "/?kb=missing");
++  knowledgeBaseService.getKnowledgeBase.mockResolvedValue(null);
++
++  renderKnowledgePage();
++
++  await waitFor(() =>
++    expect(knowledgeBaseService.getKnowledgeBase).toHaveBeenCalledWith(
++      "missing",
++      null
++    )
++  );
++  await waitFor(() => expect(window.location.search).toBe(""));
++  expect(
++    await screen.findByRole("button", { name: "open-kb-1" })
++  ).toBeVisible();
++  expect(screen.queryByText("document-list:missing")).not.toBeInTheDocument();
++});
++
++test("keeps the address when the lookup fails so that a reload can retry", async () => {
++  window.history.replaceState(null, "", "/?kb=kb-2");
++  knowledgeBaseService.getKnowledgeBase.mockRejectedValue(new Error("network"));
++
++  renderKnowledgePage();
++
++  await waitFor(() =>
++    expect(knowledgeBaseService.getKnowledgeBase).toHaveBeenCalled()
++  );
++  await act(async () => {});
++  expect(window.location.search).toBe("?kb=kb-2");
++  expect(
++    await screen.findByRole("button", { name: "open-kb-1" })
++  ).toBeVisible();
++});
++
++test("drops a pending restore when another knowledge base is opened", async () => {
++  window.history.replaceState(null, "", "/?kb=kb-2");
++  let resolveLookup!: (knowledgeBase: KnowledgeBase) => void;
++  knowledgeBaseService.getKnowledgeBase.mockReturnValue(
++    new Promise<KnowledgeBase | null>((resolve) => {
++      resolveLookup = resolve;
++    })
++  );
++
++  renderKnowledgePage();
++
++  fireEvent.click(await screen.findByRole("button", { name: "open-kb-1" }));
++  await waitFor(() => expect(window.location.search).toBe("?kb=kb-1"));
++
++  await act(async () => {
++    resolveLookup(second);
++  });
++
++  expect(screen.getByText("document-list:kb-1")).toBeVisible();
++  expect(window.location.search).toBe("?kb=kb-1");
++});
++
++test("closes the open knowledge base when the address no longer names one", async () => {
++  const { rerenderPage } = renderKnowledgePage();
++
++  fireEvent.click(await screen.findByRole("button", { name: "open-kb-1" }));
++  await waitFor(() =>
++    expect(screen.getByText("document-list:kb-1")).toBeVisible()
++  );
++  // The router re-renders once the page has written the address.
++  rerenderPage();
++
++  // A sidebar entry to the plain page address keeps the page mounted.
++  window.history.replaceState(null, "", "/");
++  rerenderPage();
++
++  await waitFor(() =>
++    expect(screen.getByRole("button", { name: "open-kb-1" })).toBeVisible()
++  );
++  expect(screen.queryByText("document-list:kb-1")).not.toBeInTheDocument();
++});
+diff --git a/frontend/tests/component/resourceRepositoryOverlay.test.tsx b/frontend/tests/component/resourceRepositoryOverlay.test.tsx
+index a5d30935..3bf1beff 100644
+--- a/frontend/tests/component/resourceRepositoryOverlay.test.tsx
++++ b/frontend/tests/component/resourceRepositoryOverlay.test.tsx
+@@ -149,12 +149,12 @@ test.each([
+     );
+     try {
+       render(<ResourceRepositoryPage />);
+-      const filter = await screen.findByRole("button", { name: label });
++      const filter = await screen.findByRole("tab", { name: label });
+       expect(
+-        screen.getByRole("button", {
++        screen.getByRole("tab", {
+           name: "repository.mine.filter.all",
+         })
+-      ).toHaveAttribute("aria-pressed", "true");
++      ).toHaveAttribute("aria-selected", "true");
+       fireEvent.click(filter);
+       await waitFor(() => {
+         const params = new URL(window.location.href).searchParams;
+diff --git a/frontend/types/knowledgeBase.ts b/frontend/types/knowledgeBase.ts
+index 8eec69bc..3b67abca 100644
+--- a/frontend/types/knowledgeBase.ts
++++ b/frontend/types/knowledgeBase.ts
+@@ -251,6 +251,8 @@ export interface KnowledgeBaseListQuery {
+   keyword?: string;
+   sources?: string[];
+   models?: string[];
++  /** Limits the catalog to knowledge bases whose index name matches. */
++  pattern?: string;
+ }
+ 
+ export interface KnowledgeBaseDeletionPreview {
