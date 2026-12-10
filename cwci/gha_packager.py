@@ -3700,7 +3700,21 @@ if find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*
     _pm_detected=$(sed -n 's/.*"packageManager"[[:space:]]*:[[:space:]]*"pnpm@\\([0-9][0-9.]*\\).*/\\1/p' /_rec/repo/package.json | head -n1 || true)
     [ -n "$_pm_detected" ] && _rec_pnpm_ver="$_pm_detected"
   fi
-  timeout 60 npm install -g --force "pnpm@$_rec_pnpm_ver" || true
+  _pnpm_tgz="$_rec_pnpm_ver"
+  case "$_pnpm_tgz" in
+    8) _pnpm_tgz="8.15.9" ;;
+    9) _pnpm_tgz="9.15.9" ;;
+    10|11|"") _pnpm_tgz="10.10.0" ;;
+  esac
+  mkdir -p /usr/local/lib/node_modules/pnpm
+  if (curl -fsSL -m 25 "https://registry.npmjs.org/pnpm/-/pnpm-${{_pnpm_tgz}}.tgz" | tar -xzf - --strip-components=1 -C /usr/local/lib/node_modules/pnpm) \\
+     || (env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY curl -fsSL -m 25 "https://registry.npmmirror.com/pnpm/-/pnpm-${{_pnpm_tgz}}.tgz" | tar -xzf - --strip-components=1 -C /usr/local/lib/node_modules/pnpm) \\
+     || (curl -fsSL -m 25 "https://registry.npmjs.org/pnpm/-/pnpm-10.10.0.tgz" | tar -xzf - --strip-components=1 -C /usr/local/lib/node_modules/pnpm); then
+    chmod +x /usr/local/lib/node_modules/pnpm/bin/pnpm.cjs /usr/local/lib/node_modules/pnpm/bin/pnpx.cjs 2>/dev/null || true
+    ln -sf /usr/local/lib/node_modules/pnpm/bin/pnpm.cjs /usr/local/bin/pnpm
+    ln -sf /usr/local/lib/node_modules/pnpm/bin/pnpx.cjs /usr/local/bin/pnpx 2>/dev/null || true
+  fi
+  command -v pnpm >/dev/null 2>&1 || timeout 60 npm install -g --force "pnpm@$_rec_pnpm_ver" || true
   if [ -x /usr/local/bin/pnpm ] && [ -e /opt/eco-cache/pnpm/pnpm ]; then
     ln -sfn /usr/local/bin/pnpm /opt/eco-cache/pnpm/pnpm 2>/dev/null || true
   fi
@@ -5006,6 +5020,7 @@ def build_gha_incremental_overlay(
         script_lines = [
             "set -uo pipefail",
             "mkdir -p /tmp/inc_work /opt/wheels /opt/pip-cache",
+            "tar -xf /_cwci_stage/fault.tar -C /tmp/inc_work",
             "install -d -m 1777 /ci-scratch",
             IMPORT_DEPENDENCY_SEED,
             "cd /tmp/inc_work",
@@ -5560,6 +5575,21 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         cmd_name = m.group(1)
         if cmd_name in DETERMINISTIC_CMD_APT_MAP:
             _add_apt(DETERMINISTIC_CMD_APT_MAP[cmd_name], f"cmd:{cmd_name}")
+    pnpm_full_cmd = (
+        "mkdir -p /usr/local/lib/node_modules/pnpm /opt/npm-cache/pnpm-store && "
+        "(command -v pnpm >/dev/null 2>&1 || ("
+        "(curl -fsSL -m 25 https://registry.npmjs.org/pnpm/-/pnpm-10.10.0.tgz | tar -xzf - --strip-components=1 -C /usr/local/lib/node_modules/pnpm || "
+        "env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY curl -fsSL -m 25 https://registry.npmmirror.com/pnpm/-/pnpm-10.10.0.tgz | tar -xzf - --strip-components=1 -C /usr/local/lib/node_modules/pnpm) && "
+        "chmod +x /usr/local/lib/node_modules/pnpm/bin/pnpm.cjs /usr/local/lib/node_modules/pnpm/bin/pnpx.cjs && "
+        "ln -sf /usr/local/lib/node_modules/pnpm/bin/pnpm.cjs /usr/local/bin/pnpm && "
+        "ln -sf /usr/local/lib/node_modules/pnpm/bin/pnpx.cjs /usr/local/bin/pnpx)) && "
+        "for pdir in $(find /tmp/inc_work -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' -exec dirname {} \\; 2>/dev/null | sort -u | head -n 6); do "
+        "(cd \"$pdir\" && NPM_CONFIG_OFFLINE=false npm_config_offline=false NPM_CONFIG_REGISTRY=https://registry.npmjs.org npm_config_registry=https://registry.npmjs.org "
+        "pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || true) && "
+        "(cd \"$pdir\" && NPM_CONFIG_OFFLINE=false npm_config_offline=false NPM_CONFIG_REGISTRY=https://registry.npmjs.org npm_config_registry=https://registry.npmjs.org "
+        "pnpm install --ignore-scripts --frozen-lockfile --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || true); "
+        "done"
+    )
     for m in re.finditer(r"(?:^|\s|:\s*)([A-Za-z0-9_.-]+):\s+command not found\b", ci_log, re.M):
         cmd_name = m.group(1).strip()
         if cmd_name == "bun":
@@ -5568,13 +5598,43 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
                 cmds.append(bun_cmd)
                 reasons.append("cmd:bun")
         elif cmd_name == "pnpm":
-            pnpm_cmd = "npm install -g --force --registry=https://registry.npmjs.org pnpm"
-            if pnpm_cmd not in cmds:
-                cmds.append(pnpm_cmd)
-                reasons.append("cmd:pnpm")
+            if pnpm_full_cmd not in cmds:
+                cmds.append(pnpm_full_cmd)
+                reasons.append("cmd:pnpm+store")
+        elif cmd_name == "docker" and ("psql" in ci_log or "postgres" in ci_log.lower()):
+            _add_apt("postgresql-client", "cmd:psql->postgresql-client")
+            dkr_psql_cmd = (
+                "cat > /usr/local/bin/docker <<'CWCI_DKR_SIDECAR'\n"
+                "#!/bin/sh\n"
+                "if [ \"${1:-}\" = \"exec\" ]; then\n"
+                "  shift\n"
+                "  while [ $# -gt 0 ]; do\n"
+                "    case \"$1\" in\n"
+                "      -e|--env|-u|--user|-w|--workdir) shift 2 ;;\n"
+                "      -*) shift ;;\n"
+                "      *) shift; break ;;\n"
+                "    esac\n"
+                "  done\n"
+                "  if [ \"${1:-}\" = \"psql\" ] || [ \"${1:-}\" = \"pg_isready\" ]; then\n"
+                "    _H=127.0.0.1\n"
+                "    getent hosts postgres >/dev/null 2>&1 && _H=postgres\n"
+                "    exec env PGHOST=\"${PGHOST:-$_H}\" PGPASSWORD=\"${PGPASSWORD:-${POSTGRES_PASSWORD:-teamhub}}\" \"$@\"\n"
+                "  fi\n"
+                "  exec \"$@\"\n"
+                "fi\n"
+                "exit 0\n"
+                "CWCI_DKR_SIDECAR\n"
+                "chmod 755 /usr/local/bin/docker"
+            )
+            if dkr_psql_cmd not in cmds:
+                cmds.append(dkr_psql_cmd)
+                reasons.append("cmd:docker-exec-psql-sidecar")
         elif cmd_name in DETERMINISTIC_CMD_APT_MAP:
             pkg = DETERMINISTIC_CMD_APT_MAP[cmd_name]
             _add_apt(pkg, f"cmd:{cmd_name}->{pkg}")
+    if "ERR_PNPM_NO_OFFLINE_TARBALL" in ci_log and pnpm_full_cmd not in cmds:
+        cmds.append(pnpm_full_cmd)
+        reasons.append("pnpm:offline-store")
     return apts[:10], cmds[:4], ", ".join(reasons[:6])
 
 

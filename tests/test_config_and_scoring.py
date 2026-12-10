@@ -894,6 +894,24 @@ class LinterZeroTestProbeAndServicesTests(unittest.TestCase):
         self.assertIsNone(flt["runtime_dep_upgrade"].search("pip install --upgrade pip setuptools wheel"))
         self.assertIsNotNone(flt["runtime_dep_upgrade"].search("pip install --upgrade requests boto3"))
 
+    def test_deterministic_repair_handles_pnpm_store_and_docker_psql_sidecar(self):
+        from cwci import gha_packager
+        apts, cmds, rsn = gha_packager._deterministic_missing_dep_repair(
+            "Error: ERR_PNPM_NO_OFFLINE_TARBALL\nFailed to fetch tarball for obuf@1.1.2"
+        )
+        self.assertEqual(apts, [])
+        self.assertEqual(len(cmds), 1)
+        self.assertIn("pnpm fetch --store-dir=/opt/npm-cache/pnpm-store", cmds[0])
+        self.assertIn("pnpm:offline-store", rsn)
+
+        apts2, cmds2, rsn2 = gha_packager._deterministic_missing_dep_repair(
+            "/__w/_temp/a.sh: line 1: docker: command not found\nBind the control database to this run (postgres psql)\n/__w/_temp/b.sh: line 1: pnpm: command not found"
+        )
+        self.assertIn("postgresql-client", apts2)
+        self.assertEqual(len(cmds2), 2)
+        self.assertIn("cmd:docker-exec-psql-sidecar", rsn2)
+        self.assertIn("cmd:pnpm+store", rsn2)
+
 
 if __name__ == "__main__":
     unittest.main()
