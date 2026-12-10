@@ -1752,7 +1752,7 @@ def _evaluate_strict_killer_000_gate(
         return f"prebuild_greenfield_feature_shallow_src_del (+{c_add}/-{c_del} in {cf}F with {tf} test files; likely stale test fixture)"
     if tf > 0 and not has_svc and c_del < 15 and t_tot > c_tot:
         return f"prebuild_test_dominated_shallow_src_del (code +{c_add}/-{c_del} vs test +{t_add}/-{t_del})"
-    if total_jobs < 2 and num_wfs < 2 and not has_svc and not (cf >= 8 and c_tot >= 350 and c_del >= 50):
+    if total_jobs < 2 and num_wfs < 2 and not has_svc:
         return f"prebuild_single_job_too_easy_for_000_sprint (kept_jobs={total_jobs}, code={cf}F/{c_tot}L)"
     return None
 
@@ -3665,6 +3665,17 @@ if command -v node >/dev/null 2>&1; then
       echo "11" > "/root/.cache/node-gyp/${{_nver#v}}/installVersion" 2>/dev/null || true
     fi
   fi
+fi
+if [ -f /_rec/repo/gradlew ] && command -v java >/dev/null 2>&1; then
+  _jproxy_opts=""
+  if [ -n "${{http_proxy:-}}" ]; then
+    _ph=$(printf '%s' "$http_proxy" | sed -E 's|^https?://([^:/]+).*|\\1|')
+    _pp=$(printf '%s' "$http_proxy" | sed -E 's|^https?://[^:/]+:([0-9]+).*|\\1|')
+    if [ -n "$_ph" ] && [ -n "$_pp" ]; then
+      _jproxy_opts="-Dhttp.proxyHost=$_ph -Dhttp.proxyPort=$_pp -Dhttps.proxyHost=$_ph -Dhttps.proxyPort=$_pp"
+    fi
+  fi
+  (cd /_rec/repo && chmod +x gradlew && export GRADLE_USER_HOME=/root/.gradle JAVA_TOOL_OPTIONS="${{JAVA_TOOL_OPTIONS:-}} $_jproxy_opts" && timeout 240 ./gradlew --version --no-daemon && timeout 600 ./gradlew testClasses --no-daemon || true)
 fi
 if grep -rqE 'cargo-nextest|cargo nextest|install-action@nextest' /_cwci_stage/norm_wf /_rec/repo/.github/workflows 2>/dev/null && ! command -v cargo-nextest >/dev/null 2>&1; then
   mkdir -p /root/.install-action/bin
