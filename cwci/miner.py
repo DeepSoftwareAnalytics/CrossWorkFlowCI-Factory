@@ -1805,7 +1805,7 @@ def _vet_single_workflow(repo, ref, w_id, w_path, w_name):
         raise
 
 
-def fast_repo_scan(repo, *, chunk=None, chunk_days=15, include_fix_prs=False, include_push=None):
+def fast_repo_scan(repo, *, chunk=None, chunk_days=15, include_fix_prs=False, include_push=None, pages_per_event=None):
     """Runs-first repo-level fast scan using `/repos/{repo}/actions/runs`.
 
     Queries `/actions/runs` FIRST before fetching any `.github/workflows/*.yml` blobs so repos
@@ -1849,7 +1849,10 @@ def fast_repo_scan(repo, *, chunk=None, chunk_days=15, include_fix_prs=False, in
     if want_push and "push" not in events:
         events.append("push")
 
-    max_pr_pages = max(1, int(mining_cfg.get("pages_per_event", 3) or 3))
+    max_pr_pages = max(
+        1,
+        int(pages_per_event if pages_per_event is not None else (mining_cfg.get("pages_per_event", 3) or 3)),
+    )
     groups = defaultdict(dict)
     by_branch = defaultdict(lambda: defaultdict(dict))
     wf_meta: dict[int, tuple[str, str]] = {}
@@ -1944,10 +1947,11 @@ def fast_repo_scan(repo, *, chunk=None, chunk_days=15, include_fix_prs=False, in
         if w:
             inspect_pair(repo, w, bad_r, good_r, meta=dict(seesaw=True, mining_path="path_c_seesaw"))
 
-    if include_fix_prs and chunk in (None, 0):
+    if include_fix_prs:
         out = workflows(repo)
         if out:
-            mine_fix_prs(repo, out, oldest.isoformat())
+            since_iso = oldest.isoformat() if chunk in (None, 0) else start.isoformat()
+            mine_fix_prs(repo, out, since_iso)
             return len(out)
     # Return 0 only if the repo has zero Actions runs at all in chunk 0 (avoids scanning empty repos across 6 slices).
     if not saw_any_run and chunk in (None, 0):

@@ -4275,6 +4275,9 @@ jobs:
         gp_src = (Path(__file__).resolve().parents[1] / "cwci" / "gha_packager.py").read_text(encoding="utf-8")
         self.assertIn("prebuild_non_priority_single_job_easy", gp_src)
         self.assertIn('bool(_rt_policy["include_siblings"])', gp_src)
+        miner_src = (Path(__file__).resolve().parents[1] / "cwci" / "miner.py").read_text(encoding="utf-8")
+        self.assertIn("pages_per_event=None", miner_src)
+        self.assertIn("since_iso = oldest.isoformat() if chunk in (None, 0) else start.isoformat()", miner_src)
 
 
 if __name__ == "__main__":
