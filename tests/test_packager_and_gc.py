@@ -1420,6 +1420,46 @@ jobs:
         self.assertIn("graphile/crystal", packager.proven_zero_reward_repos())
         self.assertIn("cherryhq/cherry-studio", packager.proven_zero_reward_repos())
 
+    def test_strict_killer_000_gate_rejects_easy_and_greenfield_while_keeping_killers(self):
+        from cwci import gha_packager
+
+        with TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            w, r = dest / "wrong", dest / "right"
+            # Case 1: #35-style greenfield feature PR (+300 added across 5 src files, only -5 deleted, +100 test lines)
+            for i in range(5):
+                (w / "src" / f"m{i}.py").parent.mkdir(parents=True, exist_ok=True)
+                (r / "src" / f"m{i}.py").parent.mkdir(parents=True, exist_ok=True)
+                (w / "src" / f"m{i}.py").write_text("old_line = 1\n" + "keep = 2\n" * 20)
+                (r / "src" / f"m{i}.py").write_text("new_line = 1\n" + "keep = 2\n" * 20 + "added = 3\n" * 60)
+            (w / "tests" / "test_a.py").parent.mkdir(parents=True, exist_ok=True)
+            (r / "tests" / "test_a.py").parent.mkdir(parents=True, exist_ok=True)
+            (w / "tests" / "test_a.py").write_text("def test_x(): assert 1\n")
+            (r / "tests" / "test_a.py").write_text("def test_x(): assert 2\n" * 30)
+            # Lockfile bloat must be ignored
+            (w / "uv.lock").write_text("a\n" * 500)
+            (r / "uv.lock").write_text("b\n" * 500)
+            rej = gha_packager._evaluate_strict_killer_000_gate(dest, {}, {"ci.yml": ["lint", "test"]})
+            self.assertIsNotNone(rej)
+            self.assertIn("prebuild_greenfield_feature_shallow_src_del", rej)
+
+            # Case 2: True bi-directional multi-job rewrite (like graphile/crystal 0/0/0 or #33 LangBot 0/0/1: +300/-50 across 5 src files)
+            for i in range(5):
+                (w / "src" / f"m{i}.py").write_text(("broken_line = %d\n" % i) * 12 + "keep = 2\n" * 20)
+                (r / "src" / f"m{i}.py").write_text(("fixed_line = %d\n" % i) * 50 + "keep = 2\n" * 20)
+            ok = gha_packager._evaluate_strict_killer_000_gate(dest, {}, {"ci.yml": ["lint", "test"]})
+            self.assertIsNone(ok)
+
+            # Case 3: Single-job shallow task (<7F/<300L with only 1 job and no service sidecar) is rejected
+            for i in range(4):
+                (w / "src" / f"m{i}.py").write_text("broken = 1\n" * 10)
+                (r / "src" / f"m{i}.py").write_text("fixed = 2\n" * 25)
+            (w / "src" / "m4.py").unlink()
+            (r / "src" / "m4.py").unlink()
+            rej_single = gha_packager._evaluate_strict_killer_000_gate(dest, {}, {"ci.yml": ["test"]})
+            self.assertIsNotNone(rej_single)
+            self.assertIn("prebuild_single_job_too_easy_for_000_sprint", rej_single)
+
 
 if __name__ == "__main__":
     import unittest

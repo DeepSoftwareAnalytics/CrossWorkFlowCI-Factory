@@ -1522,6 +1522,123 @@ def _is_job_offline_sibling_candidate(jid: str, jdef: Any) -> bool:
     return True
 
 
+_KILLER_NON_CODE_PATH_RE = re.compile(
+    r"(?:^|/)(?:\.github/|\.changeset/|\.vscode/|\.idea/)"
+    r"|(?:^|/)(?:pnpm-lock\.yaml|package-lock\.json|yarn\.lock|bun\.lockb?|Cargo\.lock|uv\.lock|poetry\.lock|Pipfile\.lock|go\.sum|composer\.lock|Gemfile\.lock)$"
+    r"|\.(?:md|mdx|rst|txt|png|jpg|jpeg|gif|svg|ico|woff2?|ttf|pdf)$"
+    r"|(?:^|/)(?:CHANGELOG|CHANGES|AUTHORS|CONTRIBUTORS|LICENSE|NOTICE)(?:\.[A-Za-z0-9]+)?$",
+    re.I,
+)
+_KILLER_TEST_PATH_RE = re.compile(
+    r"(?:^|/)(?:tests?|__tests__|specs?|benches|benchmarks|e2e|fixtures|testdata)/"
+    r"|\.(?:test|spec|e2e|snap)\.[A-Za-z0-9]+$"
+    r"|(?:_test|_spec)\.(?:go|py|rs|ts|tsx|js|jsx|rb|php)$"
+    r"|(?:^|/)test_[A-Za-z0-9_.-]+\.py$",
+    re.I,
+)
+
+
+def _compute_real_tree_diff_stats(wrong_dir: Path, right_dir: Path) -> dict[str, int]:
+    """Fast (<0.05s) line/file diff breakdown excluding lockfiles, workflows, and docs."""
+    import difflib
+
+    rel_paths: set[str] = set()
+    for base in (wrong_dir, right_dir):
+        if not base.is_dir():
+            continue
+        for p in base.rglob("*"):
+            if ".git" in p.parts:
+                continue
+            if p.is_file() and not p.is_symlink():
+                rel_paths.add(p.relative_to(base).as_posix())
+
+    stats = {
+        "code_files": 0,
+        "code_add": 0,
+        "code_del": 0,
+        "test_files": 0,
+        "test_add": 0,
+        "test_del": 0,
+    }
+    for rel in sorted(rel_paths):
+        if _KILLER_NON_CODE_PATH_RE.search(rel):
+            continue
+        wf, rf = wrong_dir / rel, right_dir / rel
+        wb = wf.read_bytes() if wf.is_file() else b""
+        rb = rf.read_bytes() if rf.is_file() else b""
+        if wb == rb:
+            continue
+        is_test = bool(_KILLER_TEST_PATH_RE.search(rel))
+        if b"\x00" in wb[:4096] or b"\x00" in rb[:4096]:
+            add_n, del_n = (1, 0) if rb and not wb else ((0, 1) if wb and not rb else (1, 1))
+        else:
+            w_lines = wb.decode("utf-8", errors="replace").splitlines()
+            r_lines = rb.decode("utf-8", errors="replace").splitlines()
+            if len(w_lines) + len(r_lines) > 12000:
+                from collections import Counter
+                cw, cr = Counter(w_lines), Counter(r_lines)
+                add_n = sum((cr - cw).values())
+                del_n = sum((cw - cr).values())
+            else:
+                sm = difflib.SequenceMatcher(None, w_lines, r_lines, autojunk=False)
+                add_n = del_n = 0
+                for tag, i1, i2, j1, j2 in sm.get_opcodes():
+                    if tag in ("replace", "delete"):
+                        del_n += i2 - i1
+                    if tag in ("replace", "insert"):
+                        add_n += j2 - j1
+        if is_test:
+            stats["test_files"] += 1
+            stats["test_add"] += add_n
+            stats["test_del"] += del_n
+        else:
+            stats["code_files"] += 1
+            stats["code_add"] += add_n
+            stats["code_del"] += del_n
+    return stats
+
+
+def _evaluate_strict_killer_000_gate(
+    dest: Path,
+    row: dict[str, Any],
+    jobs_map: dict[str, list[str]],
+    wf_texts: dict[str, str] | None = None,
+) -> str | None:
+    """Return rejection reason if candidate is too easy / greenfield / single-job for 0/0/0 & 0/0/1 sprint."""
+    wrong_dir, right_dir = dest / "wrong", dest / "right"
+    if not wrong_dir.is_dir() or not right_dir.is_dir():
+        return None
+    st = _compute_real_tree_diff_stats(wrong_dir, right_dir)
+    cf, c_add, c_del = st["code_files"], st["code_add"], st["code_del"]
+    tf, t_add, t_del = st["test_files"], st["test_add"], st["test_del"]
+    c_tot = c_add + c_del
+    t_tot = t_add + t_del
+
+    wf_blob = "\n".join((wf_texts or {}).values())
+    has_svc = bool(
+        row.get("has_service_sidecar")
+        or row.get("services")
+        or re.search(r"^\s{4,8}services:\s*$", wf_blob, re.M)
+        or re.search(r"\b(?:postgres|mysql|mariadb|redis|mongodb|clickhouse|kafka|rabbitmq)\b", " ".join(jobs_map.keys()) + " " + " ".join(j for jl in jobs_map.values() for j in jl), re.I)
+    )
+    total_jobs = sum(len(jl) for jl in jobs_map.values())
+    num_wfs = len([w for w, jl in jobs_map.items() if jl])
+
+    min_cf = 3 if (has_svc or num_wfs >= 2) else 4
+    min_ctot = 80 if (has_svc or num_wfs >= 2) else 120
+    if cf < min_cf or c_tot < min_ctot:
+        return f"prebuild_too_easy_for_000_sprint (real code diff {cf}F/{c_tot}L [+{c_add}/-{c_del}] below {min_cf}F/{min_ctot}L)"
+    if c_add < 20:
+        return f"prebuild_trivial_deletion_only_too_easy (real code additions +{c_add}/-{c_del} < 20L)"
+    if tf > 0 and not has_svc and c_del < 20 and c_add >= 150:
+        return f"prebuild_greenfield_feature_shallow_src_del (+{c_add}/-{c_del} in {cf}F with {tf} test files; likely stale test fixture)"
+    if tf > 0 and not has_svc and c_del < 12 and t_tot > c_tot:
+        return f"prebuild_test_dominated_shallow_src_del (code +{c_add}/-{c_del} vs test +{t_add}/-{t_del})"
+    if total_jobs < 2 and num_wfs < 2 and not has_svc and not (cf >= 7 and c_tot >= 300 and c_del >= 40):
+        return f"prebuild_single_job_too_easy_for_000_sprint (kept_jobs={total_jobs}, code={cf}F/{c_tot}L)"
+    return None
+
+
 _AUX_JOB = re.compile(
     r"(?:^|[\W_])(?:security[-_ ]?scan|govulncheck|codeql|trivy|grype|snyk|sonar(?:cloud|qube)?|"
     r"codecov|coveralls|docs(?:[-_ ]?(?:build|check|deploy|preview))?|publish|release|labeler|"
@@ -5657,6 +5774,18 @@ def build_gha_image(
         if awf in aux_jobs:
             jobs_map[awf] = aux_jobs[awf]
     all_wfs = list(primary_wfs) + [w for w in aux_wfs if w not in primary_wfs]
+
+    if _rt_policy.get("strict_killer_000_gate") and not row.get("salvage_override"):
+        killer_rej = _evaluate_strict_killer_000_gate(dest, row, jobs_map, wf_texts=wf_texts)
+        if killer_rej:
+            out = dict(
+                pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
+                recipe="gha-runner", state="filtered_out", gha_prefiltered_v6=True,
+                reason=killer_rej,
+                updated=time.time(),
+            )
+            save(receipt, out)
+            return out
 
     # Reject <400L tasks whose kept workflows/jobs ONLY run compile/lint/format/typecheck without executing a real behavioral test suite
     # (blocks #09-style ruff/lint-only and #11-style tsc-build-only tasks, while preserving >=400L #08-caliber architectural refactors).
