@@ -1840,9 +1840,21 @@ def _scan_failed_admission_counts(store: Path) -> dict[str, int]:
         entries = list(ev_root.iterdir())
     except OSError:
         return counts
+    is_gha_engine = os.environ.get("HARDCI_ENGINE", "").strip().lower() == "gha"
+    tasks_root = store / CAMPAIGN_NAME / "tasks"
     for task_dir in entries:
         if not task_dir.is_dir():
             continue
+        if is_gha_engine:
+            if not task_dir.name.endswith("-gha"):
+                continue
+            lock_p = tasks_root / task_dir.name / "environment.lock.json"
+            if lock_p.is_file():
+                try:
+                    if not read(lock_p).get("engine_v6"):
+                        continue
+                except Exception:
+                    pass
         m = re.match(r"^(.+-[0-9a-f]{8}-[0-9a-f]{8})-[0-9a-f]{6,16}(?:-gha)?$", task_dir.name)
         if not m:
             continue
@@ -1936,11 +1948,19 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
             else:
                 cur_comp_ver = locals().get("last_comp_ver") or ""
             primary_active = set()
-            if boost and (STORE / "image-build-status.json").is_file():
+            now_ts = time.time()
+            for sib_st in STORE.glob("image-build*-status.json"):
+                if sib_st.name == status_filename:
+                    continue
+                if not boost and sib_st.name != "image-build-status.json":
+                    # Main lane also respects active boost lanes so two lanes never contend on the same pair
+                    pass
                 try:
-                    primary_active = set((read(STORE / "image-build-status.json") or {}).get("active") or ())
+                    sib_doc = read(sib_st) or {}
+                    if now_ts - float(sib_doc.get("updated") or 0.0) < 45.0:
+                        primary_active.update(sib_doc.get("active") or ())
                 except Exception:
-                    primary_active = set()
+                    pass
             active_repos = {}
             active_cats = {}
             active_heavy = 0
@@ -2074,12 +2094,13 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                     # invalidate any cached in-memory `seen` stamp immediately.
                     seen.pop(key, None)
                 failed_adms = failed_adm_counts.get(_pair_evidence_prefix(row), 0)
-                if quarantine_after > 0 and failed_adms >= quarantine_after:
+                has_repair_delta = (package / "gha-model-repair.json").is_file()
+                if status and not has_repair_delta and quarantine_after > 0 and failed_adms >= quarantine_after:
                     seen[key] = stamp
                     continue
                 if seen.get(key)==stamp and not retry_due:
                     continue
-                is_rework = bool(failed_adms > 0 or (package / "gha-model-repair.json").is_file())
+                is_rework = bool(failed_adms > 0 or has_repair_delta)
                 pending_rows.append((row, key, stamp, _estimate_jobs(dest, package, row), status.get("state") == "unsupported", is_rework))
             if proxy_guard.error or (pending_rows and len(running) < effective_workers):
                 proxy_guard.check()

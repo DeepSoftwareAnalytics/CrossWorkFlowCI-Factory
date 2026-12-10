@@ -2105,14 +2105,38 @@ def collect(*, publish=True):
         streak = int(row.get("fail_streak", 1) or 1)
         is_priority_hard_salvage = bool(
             policy.get("salvage_priority_hard_override")
-            and row["repository"].casefold() in policy_priority_repos
             and (
-                (nt_files >= 4 and nt_lines >= 60)
-                or (nt_files >= 2 and nt_lines >= 110)
-                or bool(row.get("multi_failed_jobs"))
-                or bool(row.get("has_service_sidecar"))
-                or (t_lines == 0 and nt_lines >= 35 and nt_files >= 1)
-                or (streak >= 2 and nt_files >= 2 and nt_lines >= 55)
+                (
+                    row["repository"].casefold() in policy_priority_repos
+                    and (
+                        (nt_files >= 4 and nt_lines >= 60)
+                        or (nt_files >= 2 and nt_lines >= 110)
+                        or bool(row.get("multi_failed_jobs"))
+                        or bool(row.get("has_service_sidecar"))
+                        or (t_lines == 0 and nt_lines >= 35 and nt_files >= 1)
+                        or (streak >= 2 and nt_files >= 2 and nt_lines >= 55)
+                    )
+                )
+                or (
+                    nt_files >= 5
+                    and nt_lines >= 150
+                    and (
+                        bool(row.get("multi_failed_jobs"))
+                        or bool(row.get("has_service_sidecar"))
+                        or len(row.get("workflows") or ()) >= 2
+                        or t_lines == 0
+                        or nt_lines >= 250
+                    )
+                )
+                or (
+                    (
+                        bool(row.get("multi_failed_jobs"))
+                        or bool(row.get("has_service_sidecar"))
+                        or len(row.get("workflows") or ()) >= 2
+                    )
+                    and nt_files >= 4
+                    and nt_lines >= 100
+                )
             )
         )
         if is_priority_hard_salvage and queue != "excluded_coverage_removed":
