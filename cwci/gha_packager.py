@@ -6410,7 +6410,8 @@ def build_gha_image(
             if prio_cap > max_single_sec:
                 max_single_sec = prio_cap
         else:
-            non_prio_cap = int(os.environ.get("CWCI_MAX_NON_PRIORITY_BUILD_SEC", "1500") or 1500)
+            default_np_cap = "2700" if is_heavy_hard_task else "1800"
+            non_prio_cap = int(os.environ.get("CWCI_MAX_NON_PRIORITY_BUILD_SEC", default_np_cap) or default_np_cap)
             if non_prio_cap > 0:
                 max_single_sec = min(max_single_sec, non_prio_cap)
 
