@@ -975,7 +975,8 @@ NON_CORE_BASELINE_OR_ASSET_RE = re.compile(
     r"(?:phpstan[-_]?baseline|psalm[-_]?baseline|eslint[-_]?baseline|rubocop_todo|"
     r"(?:^|/)(?:generate[-_][^/]*|inventory\.json)$|\.lock$|"
     r"mockServiceWorker\.m?js$|\.snap$|(?:^|/)\.changeset/|(?:/|^)CHANGELOG[^/]*$|"
-    r"\.blade\.php$|\.twig$|\.hbs$|\.ejs$|\.svg$|\.po$|(?:^|/)(?:locales?|i18n|translations?)/)",
+    r"\.blade\.php$|\.twig$|\.hbs$|\.ejs$|\.svg$|\.po$|"
+    r"(?:^|/)(?:locales?|i18n|translations?|docs?|documentation|website|site-docs)/)",
     re.I,
 )
 DOC_FILE_EXTS = (".md", ".mdx", ".rst", ".txt")
@@ -1870,7 +1871,7 @@ def collect(*, publish=True):
             # unless they have multi-job / cascade failure AND deep cross-module scope (>= 5 non-test files, >= 220 non-test lines).
             if (
                 min_non_test_lines >= 60
-                and os.environ.get("CWCI_STRICT_HARD_ONLY_GATE", "0") == "1"
+                and (bool(policy.get("strict_hard_only_gate")) or os.environ.get("CWCI_STRICT_HARD_ONLY_GATE", "0") == "1")
                 and not is_deep_kernel
                 and not bool(task.get("has_service_sidecar") or task.get("services"))
             ):

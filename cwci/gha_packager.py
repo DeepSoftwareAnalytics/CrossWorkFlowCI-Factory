@@ -4204,13 +4204,29 @@ for _rtool in /_rec/run*/_tool; do
     cp -a "$_rtool/." /opt/cwci-toolcache/ 2>/dev/null || true
   fi
 done
+if [ -d /_rec/xdg/mise ]; then
+  mkdir -p /root/.local/share/mise
+  cp -a /_rec/xdg/mise/. /root/.local/share/mise/ 2>/dev/null || true
+  if [ -x /root/.local/share/mise/bin/mise ] && [ ! -e /usr/local/bin/mise.cwci-real ]; then
+    mv /root/.local/share/mise/bin/mise /usr/local/bin/mise.cwci-real 2>/dev/null || cp -f /root/.local/share/mise/bin/mise /usr/local/bin/mise.cwci-real
+    cat > /usr/local/bin/mise <<'CWCI_MISE_SHIM'
+#!/bin/sh
+export MISE_DATA_DIR="${MISE_DATA_DIR:-/root/.local/share/mise}"
+export MISE_TRUSTED_CONFIG_PATHS="${MISE_TRUSTED_CONFIG_PATHS:-/}"
+export MISE_YES="${MISE_YES:-1}"
+exec /usr/local/bin/mise.cwci-real "$@"
+CWCI_MISE_SHIM
+    chmod 755 /usr/local/bin/mise /usr/local/bin/mise.cwci-real 2>/dev/null || true
+    ln -sf /usr/local/bin/mise /root/.local/share/mise/bin/mise 2>/dev/null || true
+  fi
+fi
 mkdir -p /opt/wheels
 for pcache in /opt/pip-cache /root/.cache/pip; do
   if [ -d "$pcache" ]; then
     find "$pcache" -type f \\( -name '*.whl' -o -name '*.tar.gz' \\) -exec cp -n {{}} /opt/wheels/ \\; 2>/dev/null || true
   fi
 done
-for bindir in /opt/cwci-toolcache/*/*/*/bin /opt/cwci-toolcache/*/*/bin /opt/cwci-toolcache/*/*/* /root/.install-action/bin /root/.cargo-binstall/bin /root/.foundry/bin /root/.mise/shims /root/.local/share/mise/shims /root/setup-pnpm/node_modules/.bin /root/.local/share/pnpm /root/.bun/bin /root/.local/bin /root/.cargo/bin /go/bin /opt/eco-cache/pnpm; do
+for bindir in /opt/cwci-toolcache/*/*/*/bin /opt/cwci-toolcache/*/*/bin /opt/cwci-toolcache/*/*/* /root/.install-action/bin /root/.cargo-binstall/bin /root/.foundry/bin /root/.mise/shims /root/.local/share/mise/installs/*/*/bin /root/.local/share/mise/shims /root/setup-pnpm/node_modules/.bin /root/.local/share/pnpm /root/.bun/bin /root/.local/bin /root/.cargo/bin /go/bin /opt/eco-cache/pnpm; do
   if [ -d "$bindir" ]; then
     for exe in "$bindir"/*; do
       [ -f "$exe" ] && [ -x "$exe" ] || continue
@@ -6761,7 +6777,41 @@ def build_gha_image(
             elif cur_p and (pln.startswith("+") or pln.startswith("-")) and not (pln.startswith("+++") or pln.startswith("---")):
                 patch_changed[cur_p] = patch_changed.get(cur_p, 0) + 1
         if patch_changed:
-            nt_patch_files = non_test_changed_files({"changed": patch_changed})
+            # Anti-inflation: if ALL active workflows restrict triggers via `on.<event>.paths`,
+            # intersect `patch_changed` with those workflow path globs so 40 unrelated UI/doc/API files
+            # outside a narrow workflow (e.g. `test-migrations.yml`) never disguise a 1-line edit!
+            wf_path_globs: list[str] = []
+            all_wfs_have_paths = bool(wf_texts)
+            for _wfn, _wft in (wf_texts or {}).items():
+                try:
+                    _wdoc = yaml.safe_load(_wft) or {}
+                except Exception:
+                    _wdoc = {}
+                _on = _wdoc.get("on") or _wdoc.get(True) or {}
+                _this_globs: list[str] = []
+                if isinstance(_on, dict):
+                    for _ev_cfg in _on.values():
+                        if isinstance(_ev_cfg, dict) and isinstance(_ev_cfg.get("paths"), list):
+                            _this_globs.extend(str(x).strip() for x in _ev_cfg["paths"] if str(x).strip() and not str(x).strip().startswith("!"))
+                if _this_globs:
+                    wf_path_globs.extend(_this_globs)
+                else:
+                    all_wfs_have_paths = False
+            eff_patch_changed = patch_changed
+            if all_wfs_have_paths and wf_path_globs:
+                import fnmatch
+                def _matches_wf_glob(fp: str) -> bool:
+                    for g in wf_path_globs:
+                        g_clean = g.lstrip("./")
+                        if g_clean.endswith("/**") and fp.startswith(g_clean[:-2]):
+                            return True
+                        if fnmatch.fnmatch(fp, g_clean) or (g_clean.rstrip("/") and fp.startswith(g_clean.rstrip("/") + "/")):
+                            return True
+                    return False
+                scoped = {fp: cnt for fp, cnt in patch_changed.items() if _matches_wf_glob(fp)}
+                if scoped:
+                    eff_patch_changed = scoped
+            nt_patch_files = non_test_changed_files({"changed": eff_patch_changed})
             repo_cf = str(row.get("repository") or "").casefold()
             allow_2f = bool(
                 re.search(
@@ -6772,7 +6822,7 @@ def build_gha_image(
             funnel_v2 = os.environ.get("CWCI_HARD_FUNNEL_V2", "").lower() in ("1", "true", "yes")
             if funnel_v2:
                 allow_2f = golden_domain(repo_cf, nt_patch_files)
-            if not passes_minimal_fix_breadth_gate(nt_patch_files, patch_changed, allow_two_file=allow_2f) or (
+            if not passes_minimal_fix_breadth_gate(nt_patch_files, eff_patch_changed, allow_two_file=allow_2f) or (
                 (funnel_v2 or row.get("golden_domain") is not None) and not hard_source_gate(
                     repo_cf, substantive_patch_summary(patch_text), patch_text, hard_funnel_v2=funnel_v2
                 )
@@ -7206,11 +7256,14 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
     from cwci import linter as _linter
     from cwci import packager as _packager
 
+    _fp_str = str(receipt.get("fingerprint") or "") or hashlib.sha256(
+        f"{row.get('repository','')}:{row.get('wrong','')}:{row.get('right','')}".encode()
+    ).hexdigest()
     slug = (
         row["repository"].lower().replace("/", "-")
         + "-" + row["wrong"][:8]
         + "-" + row["right"][:8]
-        + "-" + receipt["fingerprint"][:10]
+        + "-" + _fp_str[:10]
         + "-gha"
     )
     task = campaign / "tasks" / slug
