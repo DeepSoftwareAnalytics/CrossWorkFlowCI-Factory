@@ -1668,6 +1668,23 @@ jobs:
             self.assertIsNotNone(gha_packager._job_hazard({"runs-on": "ubuntu-latest", "steps": [{"run": "docker exec db pg_isready"}]}))
             self.assertIsNotNone(gha_packager._job_hazard({"runs-on": "ubuntu-latest", "steps": [{"run": "gh pr view 123"}]}))
 
+            # 7) v871: PID-1 zombie reaper shim, transitive composite-action pnpm/action-setup shim, and cargo/grpcurl deterministic repairs
+            self.assertIn("CWCI_PID1_TAIL_SHIM", inspect.getsource(gha_packager.record_once_freeze_image))
+            self.assertIn("CWCI_PID1_TAIL_SHIM", inspect.getsource(gha_packager.build_gha_incremental_overlay))
+            apts_c, cmds_c, rsn_c = gha_packager._deterministic_missing_dep_repair(
+                "error: 'cargo-fmt' is not installed\nnote: offline mode (via `--offline`) can sometimes cause surprising resolution failures\n"
+            )
+            self.assertIn("rustup:rustfmt", rsn_c)
+            self.assertIn("cargo:deep-subworkspace-fetch", rsn_c)
+            apts_q, cmds_q, rsn_q = gha_packager._deterministic_missing_dep_repair(
+                "docker run --rm fullstorydev/grpcurl -plaintext\n./tests/basic_grpc_test.sh: line 19: docker: command not found\n"
+            )
+            self.assertIn("cmd:docker-grpcurl-shim", rsn_q)
+            with tempfile.TemporaryDirectory() as td_act:
+                tdir_tmp = Path(td_act)
+                gha_packager._ensure_prebaked_setup_action_shims(tdir_tmp)
+                self.assertTrue((tdir_tmp / "pnpm" / "action-setup" / "v4.tar.gz").is_file())
+
 
 if __name__ == "__main__":
     import unittest

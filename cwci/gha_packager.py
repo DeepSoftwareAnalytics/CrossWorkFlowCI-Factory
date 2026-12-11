@@ -2670,6 +2670,63 @@ def _extract_nested_uses_from_tarball(tar_path: Path) -> list[str]:
     return sorted(set(found))
 
 
+_OFFLINE_PNPM_ACTION_SETUP_YML = """name: Setup pnpm (offline prebaked shim)
+description: Uses prebaked pnpm in air-gapped CI container
+inputs:
+  version:
+    required: false
+  dest:
+    required: false
+  run_install:
+    required: false
+  package_json_file:
+    required: false
+  standalone:
+    required: false
+outputs:
+  dest:
+    value: ${{ steps.shim.outputs.dest }}
+  bin_dest:
+    value: ${{ steps.shim.outputs.bin_dest }}
+runs:
+  using: composite
+  steps:
+    - id: shim
+      shell: bash
+      run: |
+        PNPM_BIN="$(command -v pnpm || echo /usr/local/bin/pnpm)"
+        PNPM_DIR="$(dirname "$PNPM_BIN")"
+        echo "dest=$PNPM_DIR" >> "$GITHUB_OUTPUT"
+        echo "bin_dest=$PNPM_DIR" >> "$GITHUB_OUTPUT"
+        if [ "${{ inputs.run_install }}" = "true" ]; then
+          pnpm install --offline || pnpm install
+        fi
+"""
+
+
+def _ensure_prebaked_setup_action_shims(tdir: Path) -> None:
+    """Synthesize offline composite shims for setup actions omitted from `cwci/gha-verifier:v1` mirrors
+    (e.g. `pnpm/action-setup`) when called transitively inside 3rd-party composite actions."""
+    import io
+    pnpm_dir = tdir / "pnpm" / "action-setup"
+    pnpm_tb = pnpm_dir / "v4.tar.gz"
+    if not (pnpm_tb.is_file() and pnpm_tb.stat().st_size > 128):
+        try:
+            pnpm_dir.mkdir(parents=True, exist_ok=True)
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+                data = _OFFLINE_PNPM_ACTION_SETUP_YML.encode("utf-8")
+                ti = tarfile.TarInfo(name="action-setup-v4/action.yml")
+                ti.size = len(data)
+                ti.mode = 0o644
+                tf.addfile(ti, io.BytesIO(data))
+            tmp_tb = pnpm_dir / f".v4.{os.getpid()}.tmp"
+            tmp_tb.write_bytes(buf.getvalue())
+            tmp_tb.replace(pnpm_tb)
+        except Exception:
+            pass
+
+
 def ensure_cached_external_actions(
     discovered_actions: list[str],
     log,
@@ -2680,6 +2737,7 @@ def ensure_cached_external_actions(
     ep = EnginePaths.from_env()
     tdir = ep.tarballs_dir
     tdir.mkdir(parents=True, exist_ok=True)
+    _ensure_prebaked_setup_action_shims(tdir)
 
     proxy_url = os.environ.get("CWCI_GHA_RECORD_PROXY") or os.environ.get("https_proxy") or os.environ.get("http_proxy") or ""
     if "127.0.0.1" in proxy_url or "localhost" in proxy_url:
@@ -3767,6 +3825,23 @@ exec /usr/bin/apt-get "$@"
 CWCI_APT_OFFLINE_SHIM
   chmod 755 /usr/local/bin/apt-get 2>/dev/null || true
   ln -sf /usr/local/bin/apt-get /usr/local/bin/apt 2>/dev/null || true
+fi
+if [ -x /usr/bin/tail ] && [ ! -e /usr/local/bin/tail ]; then
+  cat > /usr/local/bin/tail <<'CWCI_PID1_TAIL_SHIM'
+#!/bin/sh
+if [ "$$" = "1" ] && [ "${{1:-}}" = "-f" ] && [ "${{2:-}}" = "/dev/null" ] && command -v python3 >/dev/null 2>&1; then
+  exec python3 -c "import os,signal,time
+def _r(*_):
+ while True:
+  try:
+   if os.waitpid(-1,os.WNOHANG)[0]<=0:break
+  except ChildProcessError:break
+signal.signal(signal.SIGCHLD,_r)
+while True:_r();time.sleep(1)"
+fi
+exec /usr/bin/tail "$@"
+CWCI_PID1_TAIL_SHIM
+  chmod 755 /usr/local/bin/tail 2>/dev/null || true
 fi
 if [ -x /usr/bin/git ] && [ ! -e /usr/local/bin/git ]; then
   cat > /usr/local/bin/git <<'CWCI_GIT_TARBALL_SHIM'
@@ -5264,6 +5339,23 @@ CWCI_APT_OFFLINE_SHIM
   chmod 755 /usr/local/bin/apt-get 2>/dev/null || true
   ln -sf /usr/local/bin/apt-get /usr/local/bin/apt 2>/dev/null || true
 fi
+if [ -x /usr/bin/tail ] && [ ! -e /usr/local/bin/tail ]; then
+  cat > /usr/local/bin/tail <<'CWCI_PID1_TAIL_SHIM'
+#!/bin/sh
+if [ "$$" = "1" ] && [ "${{1:-}}" = "-f" ] && [ "${{2:-}}" = "/dev/null" ] && command -v python3 >/dev/null 2>&1; then
+  exec python3 -c "import os,signal,time
+def _r(*_):
+ while True:
+  try:
+   if os.waitpid(-1,os.WNOHANG)[0]<=0:break
+  except ChildProcessError:break
+signal.signal(signal.SIGCHLD,_r)
+while True:_r();time.sleep(1)"
+fi
+exec /usr/bin/tail "$@"
+CWCI_PID1_TAIL_SHIM
+  chmod 755 /usr/local/bin/tail 2>/dev/null || true
+fi
 if [ -x /usr/bin/git ] && [ ! -e /usr/local/bin/git ]; then
   cat > /usr/local/bin/git <<'CWCI_GIT_TARBALL_SHIM'
 #!/bin/sh
@@ -5884,6 +5976,23 @@ exec /usr/bin/apt-get "$@"
 CWCI_APT_OFFLINE_SHIM
   chmod 755 /usr/local/bin/apt-get 2>/dev/null || true
   ln -sf /usr/local/bin/apt-get /usr/local/bin/apt 2>/dev/null || true
+fi
+if [ -x /usr/bin/tail ] && [ ! -e /usr/local/bin/tail ]; then
+  cat > /usr/local/bin/tail <<'CWCI_PID1_TAIL_SHIM'
+#!/bin/sh
+if [ "$$" = "1" ] && [ "${{1:-}}" = "-f" ] && [ "${{2:-}}" = "/dev/null" ] && command -v python3 >/dev/null 2>&1; then
+  exec python3 -c "import os,signal,time
+def _r(*_):
+ while True:
+  try:
+   if os.waitpid(-1,os.WNOHANG)[0]<=0:break
+  except ChildProcessError:break
+signal.signal(signal.SIGCHLD,_r)
+while True:_r();time.sleep(1)"
+fi
+exec /usr/bin/tail "$@"
+CWCI_PID1_TAIL_SHIM
+  chmod 755 /usr/local/bin/tail 2>/dev/null || true
 fi
 if [ -x /usr/bin/git ] && [ ! -e /usr/local/bin/git ]; then
   cat > /usr/local/bin/git <<'CWCI_GIT_TARBALL_SHIM'
@@ -6540,6 +6649,50 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
             if dkr_psql_cmd not in cmds:
                 cmds.append(dkr_psql_cmd)
                 reasons.append("cmd:docker-exec-psql-sidecar")
+        elif cmd_name == "docker" and "fullstorydev/grpcurl" in ci_log:
+            dkr_grpcurl_cmd = (
+                "if ! command -v grpcurl >/dev/null 2>&1; then "
+                "(curl -fsSL -m 45 https://github.com/fullstorydev/grpcurl/releases/download/v1.9.1/grpcurl_1.9.1_linux_x86_64.tar.gz "
+                "| tar -xz -C /usr/local/bin grpcurl && chmod 755 /usr/local/bin/grpcurl) || "
+                "(command -v go >/dev/null 2>&1 && GOBIN=/usr/local/bin go install github.com/fullstorydev/grpcurl/cmd/grpcurl@v1.9.1) || true; fi && "
+                "cat > /usr/local/bin/docker <<'CWCI_DKR_GRPCURL'\n"
+                "#!/usr/bin/env python3\n"
+                "import os, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args and args[0] == 'run' and any('fullstorydev/grpcurl' in a for a in args):\n"
+                "    vmap = {}\n"
+                "    i = 1\n"
+                "    img_idx = -1\n"
+                "    while i < len(args):\n"
+                "        a = args[i]\n"
+                "        if a in ('-v', '--volume') and i + 1 < len(args):\n"
+                "            parts = args[i + 1].split(':')\n"
+                "            if len(parts) >= 2: vmap[parts[1]] = parts[0]\n"
+                "            i += 2; continue\n"
+                "        if a in ('-e', '--env', '--network', '-w', '--workdir', '--name', '-u', '--user') and i + 1 < len(args):\n"
+                "            i += 2; continue\n"
+                "        if a.startswith('-'): i += 1; continue\n"
+                "        if 'fullstorydev/grpcurl' in a: img_idx = i; break\n"
+                "        i += 1\n"
+                "    if img_idx >= 0:\n"
+                "        gargs = []\n"
+                "        for ga in args[img_idx + 1:]:\n"
+                "            for cpath, hpath in vmap.items():\n"
+                "                if ga == cpath or ga.startswith(cpath + '/'): ga = hpath + ga[len(cpath):]\n"
+                "            gargs.append(ga)\n"
+                "        os.execvp('/usr/local/bin/grpcurl', ['/usr/local/bin/grpcurl'] + gargs)\n"
+                "sys.exit(0)\n"
+                "CWCI_DKR_GRPCURL\n"
+                "chmod 755 /usr/local/bin/docker"
+            )
+            if dkr_grpcurl_cmd not in cmds:
+                cmds.append(dkr_grpcurl_cmd)
+                reasons.append("cmd:docker-grpcurl-shim")
+        elif cmd_name == "docker" and "cleanup" in ci_log.lower():
+            dkr_noop_cmd = "printf '#!/bin/sh\\nexit 0\\n' > /usr/local/bin/docker && chmod 755 /usr/local/bin/docker"
+            if dkr_noop_cmd not in cmds:
+                cmds.append(dkr_noop_cmd)
+                reasons.append("cmd:docker-cleanup-noop")
         elif cmd_name in DETERMINISTIC_CMD_APT_MAP:
             pkg = DETERMINISTIC_CMD_APT_MAP[cmd_name]
             _add_apt(pkg, f"cmd:{cmd_name}->{pkg}")
@@ -6597,6 +6750,75 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         if git_fetch_shim_cmd not in cmds:
             cmds.append(git_fetch_shim_cmd)
             reasons.append("git:offline-checkout-fetch-shim")
+    if "rustup component add rustfmt" in ci_log or "'cargo-fmt' is not installed" in ci_log:
+        rfmt_cmd = "rustup component add rustfmt || true"
+        if rfmt_cmd not in cmds:
+            cmds.append(rfmt_cmd)
+            reasons.append("rustup:rustfmt")
+    if "rustup component add clippy" in ci_log or "'cargo-clippy' is not installed" in ci_log:
+        rclip_cmd = "rustup component add clippy || true"
+        if rclip_cmd not in cmds:
+            cmds.append(rclip_cmd)
+            reasons.append("rustup:clippy")
+    if (
+        "attempting to make an HTTP request, but --offline was specified" in ci_log
+        or "offline mode (via `--offline`) can sometimes cause surprising resolution failures" in ci_log
+    ):
+        musl_part = ""
+        if "x86_64-unknown-linux-musl" in ci_log:
+            _add_apt("musl-tools", "rust:musl-tools")
+            musl_part = "rustup target add x86_64-unknown-linux-musl 2>/dev/null || true; "
+        cargo_deep_cmd = (
+            musl_part
+            + "for _ct in $(find /tmp/inc_work -maxdepth 4 -name Cargo.toml -not -path '*/target/*' 2>/dev/null | sort | head -n 16); do "
+            "(cd \"$(dirname \"$_ct\")\" && (CARGO_NET_OFFLINE=false timeout 240 cargo fetch --locked || CARGO_NET_OFFLINE=false timeout 240 cargo fetch || true)); done"
+        )
+        if cargo_deep_cmd not in cmds:
+            cmds.append(cargo_deep_cmd)
+            reasons.append("cargo:deep-subworkspace-fetch")
+    if "Electron failed to install correctly" in ci_log:
+        elec_cmd = (
+            "mkdir -p /root/.cache/electron && "
+            "_ev=$(python3 -c \"import glob,json,re\n"
+            "v=''\n"
+            "for p in ['/tmp/inc_work/package.json']+glob.glob('/tmp/inc_work/*/package.json'):\n"
+            " try:\n"
+            "  d=json.load(open(p))\n"
+            "  raw=(d.get('devDependencies') or {}).get('electron') or (d.get('dependencies') or {}).get('electron') or ''\n"
+            "  m=re.search(r'(\\\\d+\\\\.\\\\d+\\\\.\\\\d+)', raw)\n"
+            "  if m: v=m.group(1); break\n"
+            " except Exception: pass\n"
+            "print(v)\" 2>/dev/null || true) && "
+            "if [ -n \"$_ev\" ]; then "
+            "curl -fsSL -m 180 -o \"/root/.cache/electron/electron-v${_ev}-linux-x64.zip\" "
+            "\"https://github.com/electron/electron/releases/download/v${_ev}/electron-v${_ev}-linux-x64.zip\" || "
+            "curl -fsSL -m 180 -o \"/root/.cache/electron/electron-v${_ev}-linux-x64.zip\" "
+            "\"https://npmmirror.com/mirrors/electron/v${_ev}/electron-v${_ev}-linux-x64.zip\" || true; fi"
+        )
+        if elec_cmd not in cmds:
+            cmds.append(elec_cmd)
+            reasons.append("electron:offline-binary-cache")
+    if "waitUntilGone(" in ci_log and "termination.process.test" in ci_log:
+        pid1_reap_cmd = (
+            "cat > /usr/local/bin/tail <<'CWCI_PID1_TAIL_SHIM'\n"
+            "#!/bin/sh\n"
+            "if [ \"$$\" = \"1\" ] && [ \"${1:-}\" = \"-f\" ] && [ \"${2:-}\" = \"/dev/null\" ] && command -v python3 >/dev/null 2>&1; then\n"
+            "  exec python3 -c \"import os,signal,time\n"
+            "def _r(*_):\n"
+            " while True:\n"
+            "  try:\n"
+            "   if os.waitpid(-1,os.WNOHANG)[0]<=0:break\n"
+            "  except ChildProcessError:break\n"
+            "signal.signal(signal.SIGCHLD,_r)\n"
+            "while True:_r();time.sleep(1)\"\n"
+            "fi\n"
+            "exec /usr/bin/tail \"$@\"\n"
+            "CWCI_PID1_TAIL_SHIM\n"
+            "chmod 755 /usr/local/bin/tail"
+        )
+        if pid1_reap_cmd not in cmds:
+            cmds.append(pid1_reap_cmd)
+            reasons.append("pid1:orphan-zombie-reaper")
     return apts[:10], cmds[:4], ", ".join(reasons[:6])
 
 
@@ -8162,30 +8384,56 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
         (staging / "tests" / "test.sh").chmod(0o755)
         (staging / "tests" / "docker-compose.yaml").write_text(VERIFIER_COMPOSE_YAML, encoding="utf-8")
 
-        # Bundle any cached external 3rd-party Action tarballs (<=4MB each, <=8MB total) for 100% portable offline eval
+        # Bundle any cached external 3rd-party Action tarballs (including transitive composite-action children
+        # & offline setup shims like `pnpm/action-setup`, <=6MB each, <=16MB total) for 100% portable offline eval
         extra_tarballs_path = staging / "tests" / "extra_action_tarballs.tar"
         extra_tb_count = 0
         ext_acts = receipt.get("external_actions") or []
         if ext_acts:
             from cwci.gha_engine.runner_engine import EnginePaths
             tdir = EnginePaths.from_env().tarballs_dir
+            _ensure_prebaked_setup_action_shims(tdir)
             bundled_bytes = 0
             to_bundle: list[tuple[str, Path]] = []
-            for raw_act in sorted(set(ext_acts)):
-                if "@" not in raw_act:
+            bundled_arcnames: set[str] = set()
+            bfs_q: list[tuple[str, int]] = [(a, 0) for a in sorted(set(ext_acts))]
+            visited_acts: set[str] = set()
+            while bfs_q and len(visited_acts) < 64:
+                raw_act, depth = bfs_q.pop(0)
+                if raw_act in visited_acts or "@" not in raw_act:
                     continue
+                visited_acts.add(raw_act)
                 repo_part, ref = raw_act.rsplit("@", 1)
                 segs = [s for s in repo_part.strip("/").split("/") if s]
                 if len(segs) < 2:
                     continue
                 owner, repo = segs[0], segs[1]
                 safe_ref = re.sub(r"[^A-Za-z0-9._-]+", "_", ref.strip())
-                tb_file = tdir / owner / repo / f"{safe_ref}.tar.gz"
+                repo_dir = tdir / owner / repo
+                tb_file = repo_dir / f"{safe_ref}.tar.gz"
+                if not tb_file.is_file() and repo_dir.is_dir():
+                    for fb_cand in [repo_dir / "v4.tar.gz", *sorted(repo_dir.glob("*.tar.gz"))]:
+                        if fb_cand.is_file():
+                            tb_file = fb_cand
+                            break
                 if tb_file.is_file():
-                    sz = tb_file.stat().st_size
-                    if 256 < sz <= 4 * 1024 * 1024 and bundled_bytes + sz <= 8 * 1024 * 1024:
-                        to_bundle.append((f"{owner}/{repo}/{safe_ref}.tar.gz", tb_file))
-                        bundled_bytes += sz
+                    if depth < 3:
+                        for nested in _extract_nested_uses_from_tarball(tb_file):
+                            if nested not in visited_acts:
+                                bfs_q.append((nested, depth + 1))
+                    # Avoid duplicating large prebaked actions/* tarballs already present in cwci/gha-verifier:v1
+                    if owner == "actions" and repo in {
+                        "checkout", "cache", "upload-artifact", "download-artifact",
+                        "setup-node", "setup-python", "setup-go", "setup-java", "setup-dotnet", "github-script",
+                    }:
+                        continue
+                    arcname = f"{owner}/{repo}/{tb_file.name}"
+                    if arcname not in bundled_arcnames:
+                        sz = tb_file.stat().st_size
+                        if 128 < sz <= 6 * 1024 * 1024 and bundled_bytes + sz <= 16 * 1024 * 1024:
+                            to_bundle.append((arcname, tb_file))
+                            bundled_arcnames.add(arcname)
+                            bundled_bytes += sz
             if to_bundle:
                 with tarfile.open(extra_tarballs_path, "w") as tf_act:
                     for arcname, fpath in to_bundle:
