@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 
 from cwci.auditor import (
@@ -2535,6 +2536,10 @@ def cleanup_orphaned_containers(active_keys, grace_sec=180):
     return [cid for cid, _ in orphans]
 
 
+_ASYNC_ARCHIVING_LOCK = threading.Lock()
+_ASYNC_ARCHIVING_TAGS: set[str] = set()
+
+
 def archive_and_reclaim_image(cfg, image_id, is_accepted, in_use_ids):
     """When HARDCI_IMAGE_ARCHIVE_DIR is set, archive accepted images to disk and reclaim finished tags."""
     archive_root = os.environ.get("HARDCI_IMAGE_ARCHIVE_DIR")
@@ -2558,32 +2563,45 @@ def archive_and_reclaim_image(cfg, image_id, is_accepted, in_use_ids):
         dest_dir.mkdir(parents=True, exist_ok=True)
         safe = tag.replace("/", "_").replace(":", "_")
         out = dest_dir / f"{safe}.tar.gz"
-        if not out.is_file() or out.stat().st_size < 1024:
-            tmp = dest_dir / f".{safe}.{os.getpid()}.tar.gz.tmp"
-            compressor = "pigz -1" if shutil.which("pigz") else "gzip -1"
-            cmd = f"docker save {tag} | {compressor} > {tmp}"
-            res = subprocess.run(["bash", "-o", "pipefail", "-c", cmd], capture_output=True)
-            if res.returncode == 0 and tmp.is_file() and tmp.stat().st_size >= 1024:
-                tmp.replace(out)
-            else:
-                tmp.unlink(missing_ok=True)
+        lock_file = dest_dir / f".{safe}.archive.lock"
+        lock_fp = open(lock_file, "a+", encoding="utf-8")
+        try:
+            try:
+                fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
                 return
-        # Automatically seal locally accepted task tarballs onto the remote 22TB /mnt/sda permanent vault
-        vault_spec = os.environ.get("CWCI_REMOTE_IMAGE_VAULT")
-        if vault_spec is None and os.environ.get("CWCI_KICKOFF_SERVER") == "local":
-            vault_spec = "jiangty9-156-15:/mnt/sda/home/jiangty9/CrossWorkflowCIBench/images"
-        if vault_spec and ":" in vault_spec and out.is_file() and out.stat().st_size >= 1024:
-            r_host, r_dir = vault_spec.split(":", 1)
-            r_target = f"{r_dir.rstrip('/')}/{out.name}"
-            r_tmp = f"{r_dir.rstrip('/')}/.{out.name}.{os.getpid()}.tmp"
-            chk_r = subprocess.run(["ssh", "-q", r_host, f"test -s {shlex.quote(r_target)}"], capture_output=True, timeout=20)
-            if chk_r.returncode != 0:
-                subprocess.run(["ssh", "-q", r_host, f"mkdir -p {shlex.quote(r_dir.rstrip('/'))}"], capture_output=True, timeout=20)
-                up = subprocess.run(["scp", "-q", str(out), f"{r_host}:{r_tmp}"], capture_output=True, timeout=900)
-                if up.returncode == 0:
-                    subprocess.run(["ssh", "-q", r_host, f"mv -f {shlex.quote(r_tmp)} {shlex.quote(r_target)}"], capture_output=True, timeout=30)
+            if not out.is_file() or out.stat().st_size < 1024:
+                tmp = dest_dir / f".{safe}.{os.getpid()}.tar.gz.tmp"
+                compressor = "pigz -1" if shutil.which("pigz") else "gzip -1"
+                cmd = f"docker save {tag} | {compressor} > {tmp}"
+                res = subprocess.run(["bash", "-o", "pipefail", "-c", cmd], capture_output=True)
+                if res.returncode == 0 and tmp.is_file() and tmp.stat().st_size >= 1024:
+                    tmp.replace(out)
                 else:
-                    subprocess.run(["ssh", "-q", r_host, f"rm -f {shlex.quote(r_tmp)}"], capture_output=True, timeout=20)
+                    tmp.unlink(missing_ok=True)
+                    return
+            # Automatically seal locally accepted task tarballs onto the remote 22TB /mnt/sda permanent vault
+            vault_spec = os.environ.get("CWCI_REMOTE_IMAGE_VAULT")
+            if vault_spec is None and os.environ.get("CWCI_KICKOFF_SERVER") == "local":
+                vault_spec = "jiangty9-156-15:/mnt/sda/home/jiangty9/CrossWorkflowCIBench/images"
+            if vault_spec and ":" in vault_spec and out.is_file() and out.stat().st_size >= 1024:
+                r_host, r_dir = vault_spec.split(":", 1)
+                r_target = f"{r_dir.rstrip('/')}/{out.name}"
+                r_tmp = f"{r_dir.rstrip('/')}/.{out.name}.{os.getpid()}.tmp"
+                chk_r = subprocess.run(["ssh", "-q", r_host, f"test -s {shlex.quote(r_target)}"], capture_output=True, timeout=20)
+                if chk_r.returncode != 0:
+                    subprocess.run(["ssh", "-q", r_host, f"mkdir -p {shlex.quote(r_dir.rstrip('/'))}"], capture_output=True, timeout=20)
+                    up = subprocess.run(["scp", "-q", str(out), f"{r_host}:{r_tmp}"], capture_output=True, timeout=900)
+                    if up.returncode == 0:
+                        subprocess.run(["ssh", "-q", r_host, f"mv -f {shlex.quote(r_tmp)} {shlex.quote(r_target)}"], capture_output=True, timeout=30)
+                    else:
+                        subprocess.run(["ssh", "-q", r_host, f"rm -f {shlex.quote(r_tmp)}"], capture_output=True, timeout=20)
+        finally:
+            try:
+                fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            lock_fp.close()
         # Never delete live Docker images of accepted benchmark tasks by default (keep both live image + tar.gz backup).
         if os.environ.get("CWCI_RECLAIM_ACCEPTED_IMAGES", "0").strip().lower() not in ("1", "true", "yes"):
             return
@@ -2905,7 +2923,21 @@ def run_eval_queue(cli, follow, workers=6):
                         est_eval_jobs = len(cfg.get("target_job_names") or ()) or len(plan) or 999
                         candidates.append((pair[0], est_eval_jobs, task.name, key, target, agent, jobs))
             for rec_cfg, rec_id, rec_acc in reclaimable:
-                archive_and_reclaim_image(rec_cfg, rec_id, rec_acc, in_use_ids)
+                rec_tag = str(rec_cfg.get("image_tag") or "")
+                if rec_acc and rec_tag:
+                    with _ASYNC_ARCHIVING_LOCK:
+                        if rec_tag in _ASYNC_ARCHIVING_TAGS:
+                            continue
+                        _ASYNC_ARCHIVING_TAGS.add(rec_tag)
+                    def _bg_archive(_c=rec_cfg, _i=rec_id, _a=rec_acc, _u=set(in_use_ids), _t=rec_tag):
+                        try:
+                            archive_and_reclaim_image(_c, _i, _a, _u)
+                        finally:
+                            with _ASYNC_ARCHIVING_LOCK:
+                                _ASYNC_ARCHIVING_TAGS.discard(_t)
+                    threading.Thread(target=_bg_archive, daemon=True).start()
+                else:
+                    archive_and_reclaim_image(rec_cfg, rec_id, rec_acc, in_use_ids)
             target_reached = campaign_target_reached(STORE)
             if target_reached:
                 candidates.clear()
