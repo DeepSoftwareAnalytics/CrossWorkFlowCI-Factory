@@ -2281,7 +2281,7 @@ def select_auxiliary_workflows(
             continue
         if CLOUD_WORKFLOW_FILE_RE.search(wf_base) or CLOUD_JOB_NAME_RE.search(wf_f.stem):
             continue
-        if re.search(r"dependency[-_ ]?range|lowest[-_ ]?direct|minimum[-_ ]?direct|flatpak|appimage|zizmor|emscripten|pyodide|vale|spell|typos|link[-_ ]?check|cache[-_ ]?warmup|cache[-_ ]?cleanup|cleanup[-_ ]?cache|canary|bundle[-_ ]?size", wf_base, re.I):
+        if re.search(r"dependency[-_ ]?range|lowest[-_ ]?direct|minimum[-_ ]?direct|flatpak|appimage|zizmor|emscripten|pyodide|vale|spell|typos|link[-_ ]?check|cache[-_ ]?warmup|cache[-_ ]?cleanup|cleanup[-_ ]?cache|canary|bundle[-_ ]?size|guard[-_]", wf_base, re.I):
             continue
         wtxt = wf_f.read_text(encoding="utf-8", errors="replace")
         if check_workflow_offline_infeasible(wtxt):
