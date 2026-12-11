@@ -2177,15 +2177,21 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                     ):
                         continue
                 key = pair_key(row)
-                if not pair_in_runtime_shard(row, hard_policy) or is_pair_published_in_harbor_tasks(row):
+                if is_pair_published_in_harbor_tasks(row):
                     continue
                 dest = directory(row, "builds")
+                package = dest/"workflow-build"
+                status = read(package/"status.json") if (package/"status.json").exists() else {}
+                has_local_image_repair = (
+                    status.get("state") == "image_ready"
+                    and (package / "gha-model-repair.json").is_file()
+                )
+                if not has_local_image_repair and not pair_in_runtime_shard(row, hard_policy):
+                    continue
                 accepted = STORE / CAMPAIGN_NAME / "accepted" / row["repository"].replace("/", "__") / (row["right"]+".json")
                 source = dest/"source-status.json"
                 if key in running or key in primary_active or accepted.exists() or not source.exists() or read(source).get("state") != "sources_ready":
                     continue
-                package = dest/"workflow-build"
-                status = read(package/"status.json") if (package/"status.json").exists() else {}
                 if (
                     status.get("state") == "filtered_out"
                     and (

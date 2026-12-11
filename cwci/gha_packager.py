@@ -7290,8 +7290,13 @@ def build_gha_image(
         save(receipt, out)
         return out
 
+    prior_receipt = read(receipt) if receipt.exists() else {}
+    _has_local_image_repair = (
+        prior_receipt.get("state") == "image_ready"
+        and (package / "gha-model-repair.json").is_file()
+    )
     _early_policy = read(auditor.STORE / "policy.json") if (auditor.STORE / "policy.json").is_file() else {}
-    if not auditor.pair_in_runtime_shard(row, _early_policy):
+    if not _has_local_image_repair and not auditor.pair_in_runtime_shard(row, _early_policy):
         return dict(
             pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src.get("trees") or {},
             recipe="gha-runner", state="shard_deferred",
@@ -7299,8 +7304,6 @@ def build_gha_image(
             reason="deferred_to_peer_host_pair_shard",
             updated=time.time(),
         )
-
-    prior_receipt = read(receipt) if receipt.exists() else {}
     previous = prior_receipt if prior_receipt.get("fingerprint") == fingerprint else {}
     if (
         previous.get("state") in ("image_ready", "filtered_out")
