@@ -3642,8 +3642,16 @@ def record_once_freeze_image(
             "-e", "DOTNET_EnableWriteXorExecute=0",
             "-e", "DOTNET_EnableDiagnostics=0",
             "-e", "RUNNER_ALLOW_RUNASROOT=1",
+            "-e", "USER=root",
+            "-e", "LOGNAME=root",
             "-e", "DEBIAN_FRONTEND=noninteractive",
             "-e", "CI=true",
+            "-e", "XDG_CACHE_HOME=/root/.cache",
+            "-e", "UV_CACHE_DIR=/opt/eco-cache/uv",
+            "-e", "UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python",
+            "-e", "CWCI_MAX_NODE_CPUS=8",
+            "-e", "PYTEST_XDIST_AUTO_NUM_WORKERS=4",
+            "-e", "CMAKE_BUILD_PARALLEL_LEVEL=8",
             "-e", "GRADLE_USER_HOME=/root/.gradle",
             "-e", "GIT_DISCOVERY_ACROSS_FILESYSTEM=1",
             "-e", "PNPM_STORE_DIR=/opt/npm-cache/pnpm-store",
@@ -3698,7 +3706,28 @@ def record_once_freeze_image(
 
         record_script = f"""set -uo pipefail
 {IMPORT_DEPENDENCY_SEED}
-mkdir -p /_rec/repo /_rec/art /_rec/logs /_rec/run /_rec/xdg/runner.server /opt/cwci-toolcache /root/.gradle /root/.m2
+mkdir -p /_rec/repo /_rec/art /_rec/logs /_rec/run /_rec/xdg/runner.server /opt/cwci-toolcache /root/.gradle /root/.m2 /root/.cache/pnpm /opt/eco-cache/uv /opt/eco-cache/uv-python /opt/pip-cache /opt/npm-cache/pnpm-store
+if [ -d /root/.cache/uv ] && [ ! -L /root/.cache/uv ]; then
+  cp -an /root/.cache/uv/. /opt/eco-cache/uv/ 2>/dev/null || true
+  rm -rf /root/.cache/uv
+fi
+ln -sfn /opt/eco-cache/uv /root/.cache/uv
+ln -sfn /root/.cache/pnpm /_rec/xdg/pnpm
+cat > /opt/harbor-cgroup-cpus.cjs <<'CWCI_EARLY_NODE_CPUS_CJS'
+const os = require('node:os');
+try {{
+  let lim = parseInt(process.env.CWCI_MAX_NODE_CPUS || '8', 10);
+  if (!(lim > 0)) lim = 8;
+  const orig = os.cpus.bind(os);
+  os.cpus = () => {{ const c = orig(); return c.length > lim ? c.slice(0, lim) : c; }};
+  if (typeof os.availableParallelism === 'function') {{
+    const op = os.availableParallelism.bind(os);
+    os.availableParallelism = () => Math.min(op(), lim);
+  }}
+}} catch {{}}
+CWCI_EARLY_NODE_CPUS_CJS
+chmod 644 /opt/harbor-cgroup-cpus.cjs 2>/dev/null || true
+grep -q 'harbor-cgroup-cpus.cjs' /etc/environment 2>/dev/null || printf '\nNODE_OPTIONS="--require=/opt/harbor-cgroup-cpus.cjs"\nCWCI_MAX_NODE_CPUS=8\n' >> /etc/environment 2>/dev/null || true
 _self_ips=$(hostname -I 2>/dev/null | tr ' ' ',' | sed 's/,$//')
 if [ -n "$_self_ips" ]; then
   export no_proxy="${{no_proxy:+$no_proxy,}}$_self_ips,127.0.0.0/8"
@@ -4072,7 +4101,7 @@ if [ -f /_rec/repo/gradlew ] && command -v java >/dev/null 2>&1; then
       export JAVA_TOOL_OPTIONS="${{JAVA_TOOL_OPTIONS:-}} -Dhttp.proxyHost=$_ph -Dhttp.proxyPort=$_pp -Dhttps.proxyHost=$_ph -Dhttps.proxyPort=$_pp"
     fi
   fi
-  (cd /_rec/repo && chmod +x gradlew && export GRADLE_USER_HOME=/root/.gradle && timeout 240 ./gradlew --version --no-daemon || true)
+  (cd /_rec/repo && chmod +x gradlew && export GRADLE_USER_HOME=/root/.gradle && timeout 240 ./gradlew --version --no-daemon && timeout 480 ./gradlew testClasses --no-daemon -x test || true)
 fi
 if grep -rqE 'cargo-nextest|cargo nextest|install-action@nextest' /_cwci_stage/norm_wf /_rec/repo/.github/workflows 2>/dev/null && ! command -v cargo-nextest >/dev/null 2>&1; then
   mkdir -p /root/.install-action/bin
@@ -4444,7 +4473,7 @@ for pstore in /_rec/xdg/pnpm/store /root/.local/share/pnpm/store /_rec/xdg/.loca
 done
 mkdir -p /root/.cache/pnpm
 for pmeta in /_rec/xdg/pnpm /_rec/xdg/.cache/pnpm; do
-  if [ -d "$pmeta" ]; then
+  if [ -d "$pmeta" ] && [ ! -L "$pmeta" ]; then
     for _md in "$pmeta"/metadata*; do
       [ -e "$_md" ] && cp -an "$_md" /root/.cache/pnpm/ 2>/dev/null || true
     done
@@ -4921,10 +4950,14 @@ if [ -d /_rec/wrong_gate ]; then
       (cd "$ndir" && timeout 90 npm install --ignore-scripts --cache /opt/npm-cache --registry="${{NPM_CONFIG_REGISTRY:-https://registry.npmjs.org}}" --prefer-online || true)
     done
   fi
-  if command -v uv >/dev/null 2>&1 && find /_rec/wrong_gate -maxdepth 4 -name uv.lock -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
-    for _ul in $(find /_rec/wrong_gate -maxdepth 4 -name uv.lock -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 4); do
-      (cd "$(dirname "$_ul")" && (UV_OFFLINE=0 timeout 150 uv sync --all-packages --all-extras --all-groups --no-install-project || UV_OFFLINE=0 timeout 150 uv sync --all-extras --all-groups --no-install-project || true))
+  if command -v uv >/dev/null 2>&1 && find /_rec/wrong_gate -maxdepth 4 \\( -name uv.lock -o -name pyproject.toml \\) -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
+    for _ul in $(find /_rec/wrong_gate -maxdepth 4 \\( -name uv.lock -o -name pyproject.toml \\) -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 6); do
+      (cd "$(dirname "$_ul")" && (UV_OFFLINE=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 150 uv sync --all-packages --all-extras --all-groups --no-install-project || UV_OFFLINE=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 150 uv sync --no-install-project || UV_OFFLINE=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 150 uv sync || true))
+      rm -rf "$(dirname "$_ul")/.venv" 2>/dev/null || true
     done
+  fi
+  if [ -f /_rec/wrong_gate/gradlew ] && command -v java >/dev/null 2>&1; then
+    (cd /_rec/wrong_gate && chmod +x gradlew && export GRADLE_USER_HOME=/root/.gradle && timeout 360 ./gradlew testClasses --no-daemon -x test || true)
   fi
   if command -v cargo >/dev/null 2>&1 && find /_rec/wrong_gate -maxdepth 4 -name Cargo.lock -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
     for _cl in $(find /_rec/wrong_gate -maxdepth 4 -name Cargo.lock -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 4); do
@@ -5051,6 +5084,64 @@ done
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=20,
                         )
                         right_rc_txt = right_rc_host.read_text(encoding="utf-8", errors="replace") if right_rc_host.is_file() else ""
+                        if (
+                            not rg_timed_out
+                            and right_rc_txt.strip()
+                            and "Completed with Status: Failed" in right_rc_txt
+                            and (
+                                _packager.OFFLINE_ENV_ERROR_RE.search(right_rc_txt)
+                                or GHA_MISSING_LIB_OR_TOOL_RE.search(right_rc_txt)
+                                or "available for offline mode" in right_rc_txt
+                                or "ERR_PNPM_NO_OFFLINE_" in right_rc_txt
+                                or "Failed to download " in right_rc_txt
+                            )
+                        ):
+                            log.write("[cwci-precommit-oracle-gate] Detected offline cache miss on right_sha; running online delta self-heal + air-gapped re-test before commit...\n")
+                            heal_right_script = f"""set -uo pipefail
+{WARM_NETWORK_ENV}
+if [ -d /_rec/right_gate ]; then
+  if find /_rec/right_gate -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' 2>/dev/null | grep -q . && command -v pnpm >/dev/null 2>&1; then
+    for pdir in $(find /_rec/right_gate -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null | sort -u | head -n 4); do
+      (cd "$pdir" && XDG_CACHE_HOME=/root/.cache timeout 150 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.manage-package-manager-versions=false || true)
+      (cd "$pdir" && XDG_CACHE_HOME=/root/.cache timeout 150 pnpm install --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.manage-package-manager-versions=false || true)
+    done
+  fi
+  if command -v uv >/dev/null 2>&1 && find /_rec/right_gate -maxdepth 4 \\( -name uv.lock -o -name pyproject.toml \\) -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
+    for _ul in $(find /_rec/right_gate -maxdepth 4 \\( -name uv.lock -o -name pyproject.toml \\) -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 6); do
+      (cd "$(dirname "$_ul")" && (UV_OFFLINE=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 150 uv sync --all-packages --all-extras --all-groups --no-install-project || UV_OFFLINE=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 150 uv sync || true))
+      rm -rf "$(dirname "$_ul")/.venv" 2>/dev/null || true
+    done
+  fi
+  if [ -f /_rec/right_gate/gradlew ] && command -v java >/dev/null 2>&1; then
+    (cd /_rec/right_gate && chmod +x gradlew && export GRADLE_USER_HOME=/root/.gradle && timeout 420 ./gradlew testClasses --no-daemon -x test || true)
+  fi
+  if command -v cargo >/dev/null 2>&1 && find /_rec/right_gate -maxdepth 4 -name Cargo.lock -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
+    for _cl in $(find /_rec/right_gate -maxdepth 4 -name Cargo.lock -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 4); do
+      (cd "$(dirname "$_cl")" && CARGO_NET_OFFLINE=false timeout 150 cargo fetch || true)
+    done
+  fi
+  git -C /_rec/right_gate checkout -- . 2>/dev/null || true
+  git -C /_rec/right_gate clean -fd 2>/dev/null || true
+fi
+"""
+                            try:
+                                subprocess.run(
+                                    ["docker", "exec", cname, "bash", "-c", heal_right_script],
+                                    stdout=log, stderr=subprocess.STDOUT, check=False, timeout=480,
+                                )
+                                subprocess.run(
+                                    ["docker", "exec", cname, "bash", "-c", right_gate_script],
+                                    stdout=log, stderr=subprocess.STDOUT, check=False, timeout=right_exec_timeout,
+                                )
+                            except subprocess.TimeoutExpired:
+                                rg_timed_out = True
+                            if enable_rec_dood:
+                                _reap_record_service_resources(run_id, cname)
+                            subprocess.run(
+                                ["docker", "cp", f"{cname}:/_rec/right_rc_out.log", str(right_rc_host)],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=20,
+                            )
+                            right_rc_txt = right_rc_host.read_text(encoding="utf-8", errors="replace") if right_rc_host.is_file() else ""
                         if not rg_timed_out and right_rc_txt.strip():
                             for pwf in prim_wfs_gate:
                                 pwf_doc = load_workflow((dest / "right" / ".github" / "workflows" / pwf).read_bytes()) if (dest / "right" / ".github" / "workflows" / pwf).is_file() else {}
@@ -5466,6 +5557,12 @@ echo "[cwci-record-once] Zero-leak assertions PASSED (orphan baseline commit=1, 
             "--change", "ENV YARN_ENABLE_GLOBAL_CACHE=true",
             "--change", "ENV GRADLE_USER_HOME=/root/.gradle",
             "--change", "ENV GIT_DISCOVERY_ACROSS_FILESYSTEM=1",
+            "--change", "ENV CWCI_MAX_NODE_CPUS=8",
+            "--change", "ENV NODE_OPTIONS=--require=/opt/harbor-cgroup-cpus.cjs",
+            "--change", "ENV RUST_TEST_THREADS=8",
+            "--change", "ENV PYTEST_XDIST_AUTO_NUM_WORKERS=4",
+            "--change", "ENV CMAKE_BUILD_PARALLEL_LEVEL=8",
+            "--change", "ENV GOMAXPROCS=8",
             "--change", "ENV PNPM_STORE_DIR=/opt/npm-cache/pnpm-store",
             "--change", "ENV npm_config_store_dir=/opt/npm-cache/pnpm-store",
             "--change", "ENV pnpm_config_store_dir=/opt/npm-cache/pnpm-store",
@@ -5487,6 +5584,7 @@ echo "[cwci-record-once] Zero-leak assertions PASSED (orphan baseline commit=1, 
             "--change", "ENV NODE_OPTIONS=--require=/opt/harbor-cgroup-cpus.cjs",
             "--change", "ENV RUST_TEST_THREADS=8",
             "--change", "ENV PYTEST_XDIST_AUTO_NUM_WORKERS=4",
+            "--change", "ENV CMAKE_BUILD_PARALLEL_LEVEL=8",
             "--change", "ENV GOMAXPROCS=8",
             "--change", "ENV CARGO_PROFILE_DEV_DEBUG=0",
             "--change", "ENV CARGO_PROFILE_TEST_DEBUG=0",
@@ -6056,6 +6154,12 @@ echo "[cwci-inc-repair] Thin overlay + zero-leak assertions PASSED."
             ),
             "--change", "ENV GRADLE_USER_HOME=/root/.gradle",
             "--change", "ENV GIT_DISCOVERY_ACROSS_FILESYSTEM=1",
+            "--change", "ENV CWCI_MAX_NODE_CPUS=8",
+            "--change", "ENV NODE_OPTIONS=--require=/opt/harbor-cgroup-cpus.cjs",
+            "--change", "ENV RUST_TEST_THREADS=8",
+            "--change", "ENV PYTEST_XDIST_AUTO_NUM_WORKERS=4",
+            "--change", "ENV CMAKE_BUILD_PARALLEL_LEVEL=8",
+            "--change", "ENV GOMAXPROCS=8",
             "--change", "ENV http_proxy=",
             "--change", "ENV https_proxy=",
             "--change", "ENV HTTP_PROXY=",

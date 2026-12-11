@@ -1634,6 +1634,10 @@ jobs:
             mod_src = inspect.getsource(gha_packager)
             self.assertGreaterEqual(mod_src.count('"ENV USER=root"'), 2)
             self.assertGreaterEqual(mod_src.count('"ENV UV_CACHE_DIR=/opt/eco-cache/uv"'), 2)
+            self.assertGreaterEqual(mod_src.count('"ENV NODE_OPTIONS=--require=/opt/harbor-cgroup-cpus.cjs"'), 2)
+            self.assertIn("./gradlew testClasses --no-daemon -x test", rec_src)
+            self.assertIn("[cwci-precommit-oracle-gate] Detected offline cache miss on right_sha", rec_src)
+            self.assertIn("XDG_CACHE_HOME=/root/.cache", rec_src)
             self.assertIsNotNone(gha_packager._job_hazard({"runs-on": "ubuntu-latest", "steps": [{"run": "docker exec db pg_isready"}]}))
             self.assertIsNotNone(gha_packager._job_hazard({"runs-on": "ubuntu-latest", "steps": [{"run": "gh pr view 123"}]}))
 
