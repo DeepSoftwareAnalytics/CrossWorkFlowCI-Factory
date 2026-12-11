@@ -57,7 +57,7 @@ def _ubuntu_apt_mirror_cmd() -> str:
     )
 
 
-MAX_VERIFIER_SEC = float(os.environ.get("HARDCI_MAX_VERIFIER_SEC", "2400.0"))
+MAX_VERIFIER_SEC = float(os.environ.get("HARDCI_MAX_VERIFIER_SEC", "4680.0"))
 
 
 def test_path(path: str) -> bool:
@@ -3532,7 +3532,7 @@ def record_once_freeze_image(
                 "-e", f"YARN_NPM_REGISTRY_SERVER={ms['npm_registry']}",
             ])
 
-        docker_cmd.extend([base_tag, "sleep", str(max(5400, int(timeout_sec) + 1800))])
+        docker_cmd.extend([base_tag, "sleep", str(max(10800, int(timeout_sec) + 1800))])
         subprocess.run(docker_cmd, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=900)
 
         record_script = f"""set -uo pipefail
@@ -6912,7 +6912,7 @@ def build_gha_image(
                     break
         _is_priority_repo = (row.get("repository") or "").casefold() in auditor.hard_priority_repos(_hard_policy)
         if _is_priority_repo:
-            prio_cap = int(os.environ.get("CWCI_MAX_PRIORITY_BUILD_SEC", "4500") or 4500)
+            prio_cap = int(os.environ.get("CWCI_MAX_PRIORITY_BUILD_SEC", "9600") or 9600)
             if prio_cap > max_single_sec:
                 max_single_sec = prio_cap
         else:
@@ -7391,7 +7391,7 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
             except Exception:
                 _rep_ovr = {}
         _kept_job_cnt = sum(len(v) for v in (receipt.get("gha_jobs") or {}).values() if isinstance(v, list))
-        _def_vsec = max(3480, int(MAX_VERIFIER_SEC - 120)) if _kept_job_cnt >= 2 else int(max(840, MAX_VERIFIER_SEC - 120))
+        _def_vsec = max(4560, int(MAX_VERIFIER_SEC - 120)) if _kept_job_cnt >= 2 else int(max(1800, MAX_VERIFIER_SEC - 120))
         _inner_vsec = int(receipt.get("verifier_timeout_sec") or _rep_ovr.get("verifier_timeout_sec") or _def_vsec)
         _vpar = int(receipt.get("verifier_parallel") or _rep_ovr.get("verifier_parallel") or 4)
         verify_spec: dict[str, Any] = {
@@ -7491,7 +7491,7 @@ network_mode = "no-network"
 timeout_sec = 5400.0
 
 [verifier]
-timeout_sec = {max(5400.0, round(float(_inner_vsec) * 2.2, 1), round(float(MAX_VERIFIER_SEC) * 2.2, 1))}
+timeout_sec = {max(9600.0, round(float(_inner_vsec) * 2.1, 1), round(float(MAX_VERIFIER_SEC) * 2.05, 1))}
 environment_mode = "separate"
 network_mode = "no-network"
 

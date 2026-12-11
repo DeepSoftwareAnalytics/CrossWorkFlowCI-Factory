@@ -2692,17 +2692,17 @@ def execute_locked(task, agent, jobs, cli):
                        verifier_duration_sec=ver_sec)
         if is_gha_task:
             from cwci import gha_packager as _gha_pkg
-            _toml_ver_sec = 5400.0
+            _toml_ver_sec = 9600.0
             try:
                 import tomllib as _tl
                 _tdoc = _tl.loads((Path(task) / "task.toml").read_text(encoding="utf-8"))
-                _toml_ver_sec = float((_tdoc.get("verifier") or {}).get("timeout_sec") or 5400.0)
+                _toml_ver_sec = float((_tdoc.get("verifier") or {}).get("timeout_sec") or 9600.0)
             except Exception:
                 pass
             eff_max_ver_sec = max(
                 _toml_ver_sec,
-                float(_gha_pkg.MAX_VERIFIER_SEC) * 2.25,
-                float(os.environ.get("HARDCI_MAX_VERIFIER_SEC", "5400.0")),
+                float(_gha_pkg.MAX_VERIFIER_SEC) * 2.05,
+                float(os.environ.get("HARDCI_MAX_VERIFIER_SEC", "9600.0")),
             )
         else:
             eff_max_ver_sec = MAX_VERIFIER_SEC
