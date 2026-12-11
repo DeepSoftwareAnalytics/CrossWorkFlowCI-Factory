@@ -3914,7 +3914,7 @@ CWCI_RUSTUP_OFFLINE_SHIM
   fi
 fi
 if [ -f /_cwci_stage/fault.tar ]; then
-  tar -xf /_cwci_stage/fault.tar -C /_rec/repo
+  tar -xf /_cwci_stage/fault.tar -C /_rec/repo || {{ echo "CWCI_INFRA_TAR_EXTRACT_FAILED: fault.tar"; exit 93; }}
   find /_rec/repo -xtype l -delete 2>/dev/null || true
   git -C /_rec/repo init -q --template= .
   git -C /_rec/repo symbolic-ref HEAD refs/heads/main
@@ -3926,7 +3926,7 @@ if [ -f /_cwci_stage/fault.tar ]; then
   git -C /_rec/repo symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main 2>/dev/null || true
   find /_rec/repo -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {{}} +
 fi
-tar -xf /_cwci_stage/repair.tar -C /_rec/repo
+tar -xf /_cwci_stage/repair.tar -C /_rec/repo || {{ echo "CWCI_INFRA_TAR_EXTRACT_FAILED: repair.tar"; exit 93; }}
 if [ -f /_rec/repo/.gitmodules ] && command -v python3 >/dev/null 2>&1; then
   python3 - <<'PY_INIT_SUBMODS' 2>/dev/null || true
 import configparser, os, shutil, subprocess
@@ -3975,7 +3975,7 @@ fi
 # Inner timers share the outer process group so nested installers receive its signals.
 warm_checkout() (
   local budget="$1" script="$2" rc
-  export RUSTUP_DIST_SERVER=https://rsproxy.cn RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup
+  export RUSTUP_DIST_SERVER=https://mirrors.ustc.edu.cn/rust-static RUSTUP_UPDATE_ROOT=https://mirrors.ustc.edu.cn/rust-static/rustup
   {WARM_NETWORK_ENV}
   timeout() {{ command timeout --foreground "$@"; }}
   export -f timeout
@@ -4090,10 +4090,19 @@ if command -v rustup >/dev/null 2>&1; then
   fi
   timeout 180 rustup component add rustfmt clippy || true
   if grep -rqE 'toolchain:[[:space:]]*.?nightly|\\+nightly' /_cwci_stage/norm_wf /_rec/repo/.github/workflows /_rec/repo/Makefile /_rec/repo/justfile 2>/dev/null; then
-    timeout 180 rustup toolchain install nightly --profile minimal --component rustfmt || true
+    timeout 360 rustup toolchain install nightly --profile minimal --component rustfmt || (RUSTUP_DIST_SERVER=https://static.rust-lang.org RUSTUP_UPDATE_ROOT=https://static.rust-lang.org/rustup timeout 360 rustup toolchain install nightly --profile minimal --component rustfmt) || true
   fi
   for rpin in $(grep -rhoE 'rustup toolchain install [a-zA-Z0-9._-]+' /_cwci_stage/norm_wf /_rec/repo/.github/workflows 2>/dev/null | awk '{{print $4}}' | sort -u); do
-    timeout 180 rustup toolchain install "$rpin" --profile minimal || true
+    timeout 360 rustup toolchain install "$rpin" --profile minimal || (RUSTUP_DIST_SERVER=https://static.rust-lang.org RUSTUP_UPDATE_ROOT=https://static.rust-lang.org/rustup timeout 360 rustup toolchain install "$rpin" --profile minimal) || true
+  done
+  for _tcdir in "$RUSTUP_HOME"/toolchains/*; do
+    [ -d "$_tcdir" ] || continue
+    if [ ! -x "$_tcdir/bin/cargo" ]; then
+      _tcn=$(basename "$_tcdir")
+      echo "[cwci-rustup-guard] Healing half-unpacked toolchain $_tcn missing bin/cargo..."
+      timeout 300 rustup toolchain install "$_tcn" --profile minimal --force || (RUSTUP_DIST_SERVER=https://static.rust-lang.org RUSTUP_UPDATE_ROOT=https://static.rust-lang.org/rustup timeout 300 rustup toolchain install "$_tcn" --profile minimal --force) || true
+      [ -x "$_tcdir/bin/cargo" ] || rm -rf "$_tcdir"
+    fi
   done
   for rcomp in $(grep -rhoE 'rustup component add [a-zA-Z0-9._-]+' /_cwci_stage/norm_wf /_rec/repo/.github/workflows 2>/dev/null | awk '{{print $4}}' | sort -u); do
     timeout 180 rustup component add "$rcomp" || true
@@ -7103,7 +7112,19 @@ def build_gha_image(
             for chk_jid in (jobs_map.get(chk_wf) or ()):
                 jdef_chk = (wf_doc_chk.get("jobs") or {}).get(chk_jid) if isinstance(wf_doc_chk, dict) else None
                 if isinstance(jdef_chk, dict):
-                    kept_jblobs.append(chk_jid + "\n" + yaml.safe_dump(jdef_chk, sort_keys=False, width=10000))
+                    jdef_eff = dict(jdef_chk)
+                    if isinstance(jdef_eff.get("steps"), list):
+                        jdef_eff["steps"] = [
+                            s for s in jdef_eff["steps"]
+                            if not (
+                                isinstance(s, dict)
+                                and (
+                                    _is_job_if_blocked_on_offline_push(s.get("if"))
+                                    or bool(re.search(r"github\.event_name\s*!=\s*['\"]push['\"]", str(s.get("if") or ""), re.I))
+                                )
+                            )
+                        ]
+                    kept_jblobs.append(chk_jid + "\n" + yaml.safe_dump(jdef_eff, sort_keys=False, width=10000))
         if kept_jblobs:
             combined_jblob = "\n".join(kept_jblobs)
             has_behavioral_test_or_arch_gate = bool(re.search(
@@ -7702,13 +7723,19 @@ def build_gha_image(
         except OSError:
             pass
         _m_net = ONLINE_NET_FLAKE_RE.search(_net_txt + "\n" + str(exc))
-        if _m_net and attempt < 3 and not str(exc).startswith("precommit_"):
-            # Proxy jitter (EOF/ECONNRESET/TLS/slow-tarball) is not an upstream red right_sha: retry later, staggered.
+        _m_infra = re.search(
+            r"CWCI_INFRA_TAR_EXTRACT_FAILED|tar:\s+Error is not recoverable|no available IPv4 addresses|no space left on device",
+            _net_txt + "\n" + str(exc),
+            re.I,
+        )
+        if (_m_net or _m_infra) and attempt < 3 and not str(exc).startswith("precommit_"):
+            _hit_tok = (_m_infra.group(0) if _m_infra else _m_net.group(0))[:80]
+            # Proxy jitter or transient host disk/IP exhaustion is not an upstream red right_sha: retry later, staggered.
             retry_doc = dict(
                 common,
                 state="build_failed",
                 attempt=attempt,
-                error=f"online_network_flake_retry ({_m_net.group(0)[:80]}): {str(exc)[:300]}",
+                error=f"online_network_flake_retry ({_hit_tok}): {str(exc)[:300]}",
                 reason="online_network_flake_retry",
                 finished=time.time(),
                 updated=time.time(),
