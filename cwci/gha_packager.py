@@ -3706,6 +3706,19 @@ CWCI_RUSTUP_OFFLINE_SHIM
     chmod 755 "$_REAL_RUSTUP" 2>/dev/null || true
   fi
 fi
+if [ -f /_cwci_stage/fault.tar ]; then
+  tar -xf /_cwci_stage/fault.tar -C /_rec/repo
+  find /_rec/repo -xtype l -delete 2>/dev/null || true
+  git -C /_rec/repo init -q --template= .
+  git -C /_rec/repo symbolic-ref HEAD refs/heads/main
+  git -C /_rec/repo -c core.hooksPath=/dev/null add -f -A
+  git -C /_rec/repo -c core.hooksPath=/dev/null -c commit.gpgSign=false -c gc.auto=0 -c user.name=rec -c user.email=rec@local commit -qm base --allow-empty
+  for _bref in main master develop development; do
+    git -C /_rec/repo update-ref "refs/remotes/origin/$_bref" HEAD 2>/dev/null || true
+  done
+  git -C /_rec/repo symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main 2>/dev/null || true
+  find /_rec/repo -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {{}} +
+fi
 tar -xf /_cwci_stage/repair.tar -C /_rec/repo
 if [ -f /_rec/repo/.gitmodules ] && command -v python3 >/dev/null 2>&1; then
   python3 - <<'PY_INIT_SUBMODS' 2>/dev/null || true
@@ -3740,12 +3753,16 @@ fi
 # Remove dangling symlinks (e.g. .claude/agents -> ../.agents/agents in pydantic/monty)
 # so actions__checkout__v4 local directory copy does not crash with ERR_STREAM_DESTROYED.
 find /_rec/repo -xtype l -delete 2>/dev/null || true
-git -C /_rec/repo init -q --template= .
-git -C /_rec/repo symbolic-ref HEAD refs/heads/main
+if [ ! -d /_rec/repo/.git ]; then
+  git -C /_rec/repo init -q --template= .
+  git -C /_rec/repo symbolic-ref HEAD refs/heads/main
+fi
 git -C /_rec/repo -c core.hooksPath=/dev/null add -f -A
 git -C /_rec/repo -c core.hooksPath=/dev/null -c commit.gpgSign=false -c gc.auto=0 -c user.name=rec -c user.email=rec@local commit -qm rec --allow-empty
-git -C /_rec/repo update-ref refs/remotes/origin/main HEAD 2>/dev/null || true
-git -C /_rec/repo symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main 2>/dev/null || true
+if ! git -C /_rec/repo rev-parse --verify -q refs/remotes/origin/main >/dev/null 2>&1; then
+  git -C /_rec/repo update-ref refs/remotes/origin/main HEAD 2>/dev/null || true
+  git -C /_rec/repo symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main 2>/dev/null || true
+fi
 
 # Apply one wall-clock deadline to each checkout, including record-only setup.
 # Inner timers share the outer process group so nested installers receive its signals.
@@ -4221,7 +4238,10 @@ echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitiz
                 and "All Workflows finished successfully" not in rc_txt
             ):
                 raise RuntimeError("transient_runner_dotnet_crash: Runner.Client core-dumped during Record-Once")
-            if "TemplateValidationException" in rc_txt or "Workflow " not in rc_txt:
+            if (
+                ("All Workflows finished successfully" not in rc_txt)
+                and ("TemplateValidationException" in rc_txt or "Workflow " not in rc_txt)
+            ):
                 prim_failed = True
             else:
                 for pwf in prim_wfs:
