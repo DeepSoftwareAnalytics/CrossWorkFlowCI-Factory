@@ -986,6 +986,20 @@ class LinterZeroTestProbeAndServicesTests(unittest.TestCase):
             self.assertIn("hardci-gha:a2a102e4821b920c8027", kept)
             self.assertIn("sha256:2178928cd73a", kept)
 
+    def test_warm_no_proxy_strips_rsproxy_on_remote_only(self):
+        import os
+        from unittest import mock
+        from cwci import gha_packager
+        raw = "localhost,127.0.0.1,rsproxy.cn,registry.npmmirror.com,github.com"
+        with mock.patch.dict(os.environ, {"CWCI_KICKOFF_SERVER": "local", "HARDCI_STATE_DIR": "/var/tmp/local"}, clear=False):
+            local_np = gha_packager._warm_no_proxy(raw)
+        self.assertIn("rsproxy.cn", local_np.split(","))
+        self.assertNotIn("github.com", local_np.split(","))
+        with mock.patch.dict(os.environ, {"CWCI_KICKOFF_SERVER": "remote", "HARDCI_STATE_DIR": "/mnt/sda/home/jiangty9/HardCI-300"}, clear=False):
+            remote_np = gha_packager._warm_no_proxy(raw)
+        self.assertNotIn("rsproxy.cn", remote_np.split(","))
+        self.assertIn("registry.npmmirror.com", remote_np.split(","))
+
 
 if __name__ == "__main__":
     unittest.main()

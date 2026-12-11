@@ -3127,14 +3127,23 @@ DIRECT_PACKAGE_HOSTS = (
 
 def _warm_no_proxy(existing: str) -> str:
     entries = [entry.strip() for entry in existing.split(",") if entry.strip()]
+    # On remote jiangty9-156-15, direct non-proxied TCP to rsproxy.cn stalls (<10B/30s);
+    # keep rsproxy.cn off no_proxy there so Cargo/Rustup route via the container proxy.
+    is_remote_host = (
+        os.environ.get("CWCI_KICKOFF_SERVER", "").strip().lower() == "remote"
+        or "/jiangty9/" in os.environ.get("HARDCI_STATE_DIR", "")
+    )
     # Only bypass proxy for foreign package registries when explicitly opted in;
     # otherwise github.com / crates.io / pypi.org / npmjs.org / maven MUST use the container proxy
     # to avoid GFW 0-byte / SSL EOF stalls during dependency warming.
     if os.environ.get("CWCI_WARM_DIRECT_PACKAGE_HOSTS", "0").strip().lower() in ("1", "true", "yes"):
-        return ",".join(dict.fromkeys([*entries, *DIRECT_PACKAGE_HOSTS]))
-    direct_set = set(DIRECT_PACKAGE_HOSTS)
-    cleaned = [e for e in entries if e not in direct_set]
-    return ",".join(dict.fromkeys(cleaned))
+        out = list(dict.fromkeys([*entries, *DIRECT_PACKAGE_HOSTS]))
+    else:
+        direct_set = set(DIRECT_PACKAGE_HOSTS)
+        out = list(dict.fromkeys([e for e in entries if e not in direct_set]))
+    if is_remote_host:
+        out = [e for e in out if e not in ("rsproxy.cn", ".rsproxy.cn")]
+    return ",".join(out)
 
 
 def _dependency_seed_mount(row):
@@ -3710,6 +3719,9 @@ for sec in cfg.sections():
             except OSError: pass
 PY_INIT_SUBMODS
 fi
+# Remove dangling symlinks (e.g. .claude/agents -> ../.agents/agents in pydantic/monty)
+# so actions__checkout__v4 local directory copy does not crash with ERR_STREAM_DESTROYED.
+find /_rec/repo -xtype l -delete 2>/dev/null || true
 git -C /_rec/repo init -q --template= .
 git -C /_rec/repo symbolic-ref HEAD refs/heads/main
 git -C /_rec/repo -c core.hooksPath=/dev/null add -f -A
