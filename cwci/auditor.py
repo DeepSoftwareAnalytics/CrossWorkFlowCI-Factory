@@ -2417,15 +2417,23 @@ class ScopeQueue:
 
     @staticmethod
     def freeze(row, dest, sources):
-        pass
+        from cwci import core
         from cwci.compiler import load_or_build
-        src = read(dest/"source-status.json")
-        if (src.get("state") != "sources_ready" or src.get("pair") != pair_key(row)
-                or set(src.get("workflows", [])) != set(row["workflows"])):
+        src_path = dest / "source-status.json"
+        try:
+            src = read(src_path)
+            if (src.get("state") != "sources_ready" or src.get("pair") != pair_key(row)
+                    or set(src.get("workflows", [])) != set(row["workflows"])):
+                return False
+            candidates = [read(core.resolve_state_harvest_path(path)) for path in sources]
+            scope = load_or_build(dest, row, src, candidates, STORE.parent / "upstream")
+            return all(context is not None for side in scope["context"].values() for context in side)
+        except subprocess.CalledProcessError:
+            # Stale source-status.json pointing to an incomplete/pruned source.git; invalidate so checkout re-fetches.
+            src_path.unlink(missing_ok=True)
             return False
-        candidates = [read(path) for path in sources]
-        scope = load_or_build(dest, row, src, candidates, STORE.parent/"upstream")
-        return all(context is not None for side in scope["context"].values() for context in side)
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError):
+            return False
 
     def observe(self, row):
         key = pair_key(row)

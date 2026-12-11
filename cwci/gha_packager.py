@@ -4415,7 +4415,7 @@ for _wf_f in /_rec/wrong_norm_wf/*.yml /_rec/wrong_norm_wf/*.yaml; do
     CARGO_NET_OFFLINE=true NPM_CONFIG_OFFLINE=true npm_config_prefer_offline=true \\
     YARN_ENABLE_NETWORK=false UV_OFFLINE=1 PIP_NO_INDEX=1 PIP_FIND_LINKS=/opt/wheels UV_FIND_LINKS=/opt/wheels \\
     GOPROXY=file:///go/pkg/mod/cache/download GOSUMDB=off GOTOOLCHAIN=local \\
-    HUSKY=0 LEFTHOOK=0 RUST_TEST_THREADS=8 CWCI_MAX_NODE_CPUS=8 \\
+    HUSKY=0 LEFTHOOK=0 RUST_TEST_THREADS=8 CWCI_MAX_NODE_CPUS=8 PYTEST_XDIST_AUTO_NUM_WORKERS=4 \\
     timeout {gate_wf_timeout} /_rec/rs/Runner.Client \\
     -C /_rec/wrong_gate \\
     -W "$_wf_f" \\
@@ -4526,7 +4526,7 @@ for _wf_f in /_rec/wrong_norm_wf/*.yml /_rec/wrong_norm_wf/*.yaml; do
     CARGO_NET_OFFLINE=true NPM_CONFIG_OFFLINE=true npm_config_prefer_offline=true \\
     YARN_ENABLE_NETWORK=false UV_OFFLINE=1 PIP_NO_INDEX=1 PIP_FIND_LINKS=/opt/wheels UV_FIND_LINKS=/opt/wheels \\
     GOPROXY=file:///go/pkg/mod/cache/download GOSUMDB=off GOTOOLCHAIN=local \\
-    HUSKY=0 LEFTHOOK=0 RUST_TEST_THREADS=8 CWCI_MAX_NODE_CPUS=8 \\
+    HUSKY=0 LEFTHOOK=0 RUST_TEST_THREADS=8 CWCI_MAX_NODE_CPUS=8 PYTEST_XDIST_AUTO_NUM_WORKERS=4 \\
     timeout {gate_wf_timeout} /_rec/rs/Runner.Client \\
     -C /_rec/wrong_gate -W "$_wf_f" -P ci-runner=-self-hosted --parallel 1 \\
     --repository {shlex.quote(row['repository'])} -s GITHUB_TOKEN=ghs_offline_dummy_cwci \\
@@ -4979,6 +4979,7 @@ echo "[cwci-record-once] Zero-leak assertions PASSED (orphan baseline commit=1, 
             "--change", "ENV CWCI_MAX_NODE_CPUS=8",
             "--change", "ENV NODE_OPTIONS=--require=/opt/harbor-cgroup-cpus.cjs",
             "--change", "ENV RUST_TEST_THREADS=8",
+            "--change", "ENV PYTEST_XDIST_AUTO_NUM_WORKERS=4",
             "--change", "ENV RUST_MIN_STACK=16777216",
             "--change", "ENV GOMAXPROCS=8",
             "--change", "ENV CARGO_PROFILE_DEV_DEBUG=0",
