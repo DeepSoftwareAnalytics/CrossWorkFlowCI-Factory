@@ -2303,12 +2303,29 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                     #   2: `0/0/1` Tier-0 WITH warm sibling base
                     #   3: `0/0/1` Tier-0 fresh build OR proven zero-reward warm sibling
                     #   4+: Tier-1 / Tier-2 candidates (where heavy non-pure-000 yields to fast lanes)
+                    # Highest tier (-2 / -1): Voluntary-Submit Pure `0/0/0` (`v845`):
+                    # Fast local feedback (no 40m compile timeout; model finishes in 40-100 steps & submits normally)
+                    # + Local false-green vs CI-only unrunnable gate (real DB/cache sidecar, cross-job clean-room
+                    #   artifact consumer, or >=3 orthogonal gates)
+                    # + Multi-file coupled refactor (>=5F & >=150L) or `needs:` cascade so even `offline_log` fails!
+                    is_voluntary_submit_000 = (
+                        not is_heavy
+                        and nt_files >= 5
+                        and nt_lines >= 150
+                        and (
+                            has_svc
+                            or (is_pure_000 and (multi_jobs or item[3] >= 2))
+                            or ((multi_jobs or item[3] >= 2) and (t_lines == 0 or disjoint_ratio >= 0.45 or cross_mod))
+                        )
+                    )
                     priority_000_ladder = (
-                        0 if (is_pure_000 and has_warm_sib)
-                        else (1 if is_pure_000
-                              else (2 if (not is_heavy and archetype_000_tier == 0 and has_warm_sib)
-                                    else (3 if (not is_heavy and (archetype_000_tier == 0 or (is_proven_zero and has_warm_sib and archetype_000_tier <= 1)))
-                                          else (4 + archetype_000_tier + (2 if (is_heavy and has_fast_pending) else 0)))))
+                        -2 if (is_voluntary_submit_000 and has_warm_sib)
+                        else (-1 if is_voluntary_submit_000
+                              else (0 if (is_pure_000 and has_warm_sib)
+                                    else (1 if is_pure_000
+                                          else (2 if (not is_heavy and archetype_000_tier == 0 and has_warm_sib)
+                                                else (3 if (not is_heavy and (archetype_000_tier == 0 or (is_proven_zero and has_warm_sib and archetype_000_tier <= 1)))
+                                                      else (4 + archetype_000_tier + (2 if (is_heavy and has_fast_pending) else 0)))))))
                     )
                     return (
                         active_repos.get(repo_name, 0) >= repo_cap,
