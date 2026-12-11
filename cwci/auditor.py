@@ -2239,6 +2239,11 @@ def collect(*, publish=True):
                 queue = "excluded_simple"
         queues[queue].append(row)
     queues["build_ready"] = interleave_diverse_rows(queues["build_ready"])
+    try:
+        from cwci import packager as _pkg
+        queues["build_ready"] = _pkg._prioritize_hardcore_with_repo_diversity(queues["build_ready"])
+    except Exception:
+        pass
     build_ready_by_cat = Counter(c for row in queues["build_ready"] for c in (row.get("hard_categories") or ()))
     pending_by_cat = Counter(c for row in queues["pending_causal_review"] for c in (row.get("hard_categories") or ()))
     category_summary = {
