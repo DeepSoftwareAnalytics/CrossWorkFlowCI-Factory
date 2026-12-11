@@ -1638,6 +1638,25 @@ jobs:
             self.assertIn("./gradlew testClasses --no-daemon -x test", rec_src)
             self.assertIn("[cwci-precommit-oracle-gate] Detected offline cache miss on right_sha", rec_src)
             self.assertIn("XDG_CACHE_HOME=/root/.cache", rec_src)
+
+            # 5) Hardcore 0/0/0 dispatch prioritization ranks multi-job/sidecar/high-streak ahead of 1-shot single-job large-diff tasks
+            easy_big = {
+                "repository": "org/easy-big-pytest",
+                "wrong": "11111111", "right": "22222222",
+                "non_test_files_count": 20, "non_test_lines_count": 1200,
+                "fail_streak": 1, "multi_failed_jobs": False, "has_service_sidecar": False,
+                "ci_job_count": 1, "workflows": {"t.yml": "x"},
+            }
+            hard_multi = {
+                "repository": "org/hard-multi-gate",
+                "wrong": "33333333", "right": "44444444",
+                "non_test_files_count": 7, "non_test_lines_count": 260,
+                "fail_streak": 4, "multi_failed_jobs": True, "has_service_sidecar": True,
+                "cross_layer_edit": True, "ci_job_count": 3, "workflows": {"a.yml": "x", "b.yml": "y"},
+            }
+            from cwci import packager
+            ranked = packager._prioritize_hardcore_with_repo_diversity([easy_big, hard_multi])
+            self.assertEqual(ranked[0]["repository"], "org/hard-multi-gate")
             self.assertIsNotNone(gha_packager._job_hazard({"runs-on": "ubuntu-latest", "steps": [{"run": "docker exec db pg_isready"}]}))
             self.assertIsNotNone(gha_packager._job_hazard({"runs-on": "ubuntu-latest", "steps": [{"run": "gh pr view 123"}]}))
 

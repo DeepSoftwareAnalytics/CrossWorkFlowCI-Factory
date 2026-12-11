@@ -1474,21 +1474,32 @@ def hard_topology_dispatch_bonus(row: dict) -> float:
     t_lines = int(t_lines_raw or 0) if t_lines_raw is not None else 0
     is_dk = bool(row.get("is_deep_kernel"))
     if has_svc and ntl >= 150 and ntf >= 4:
-        bonus += 35.0
+        bonus += 48.0
+    elif has_svc:
+        bonus += 32.0
     if multi_jobs and ntl >= 200 and t_lines >= 15:
+        bonus += 42.0
+    elif multi_jobs or wf_cnt >= 2 or bool(row.get("partial_matrix_failure")):
         bonus += 28.0
-    if streak >= 4 and ntl >= 180 and t_lines >= 15:
-        bonus += 22.0
+    if streak >= 4:
+        bonus += 38.0
+    elif streak >= 3:
+        bonus += 26.0
+    elif streak == 2:
+        bonus += 12.0
+    if is_dk or bool(row.get("cross_layer_edit")) or bool(row.get("seesaw")):
+        bonus += 24.0
     if nt_lines_raw is not None and ntl < 150 and not has_svc and not is_dk:
         bonus -= 22.0
     if t_lines_raw is not None and t_lines == 0 and not has_svc and not multi_jobs and ntl < 350:
         bonus -= 20.0
 
-    # Demote 1-shot, single-workflow, single-job, zero-service tasks whose failure log directly pinpoints edited files
-    if streak <= 1 and wf_cnt <= 1 and not multi_jobs and not has_svc:
+    # Strongly demote 1-shot, single-workflow, single-job, zero-service, non-kernel tasks (even with large line count like Happy-Hare)
+    if streak <= 1 and wf_cnt <= 1 and not multi_jobs and not has_svc and not is_dk and not bool(row.get("partial_matrix_failure")):
+        bonus -= 65.0
         try:
             if disjoint is not None and float(disjoint) < 0.25:
-                bonus -= 12.0
+                bonus -= 15.0
         except (TypeError, ValueError):
             pass
     return bonus

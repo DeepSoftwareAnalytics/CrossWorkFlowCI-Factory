@@ -1843,8 +1843,68 @@ def _all_build_ready_rows(store: Path) -> list[dict]:
     return merged
 
 
+def _hardcore_dispatch_tier(row: dict) -> tuple[int, float]:
+    """Tier 0 = multi-gate/sidecar/high-streak/deep-kernel 0/0/0 killers; Tier 2 = 1-shot single-job tasks."""
+    has_svc = bool(row.get("has_service_sidecar"))
+    multi_j = bool(row.get("multi_failed_jobs") or row.get("partial_matrix_failure") or int(row.get("ci_job_count") or 0) >= 2 or len(row.get("workflows") or ()) >= 2)
+    streak = int(row.get("fail_streak") or 1)
+    deep = bool(row.get("is_deep_kernel") or row.get("cross_layer_edit") or row.get("seesaw"))
+    ntl = int(row.get("non_test_lines_count") or row.get("total_changes") or 0)
+    ntf = int(row.get("non_test_files_count") or row.get("changed_files_count") or 0)
+    if row.get("salvage_override"):
+        return (0, -1000.0)
+    if (has_svc or multi_j) and (streak >= 2 or deep or ntl >= 150):
+        tier = 0
+    elif streak >= 3 and ntf >= 3 and ntl >= 120:
+        tier = 0
+    elif has_svc or multi_j or streak >= 2 or deep:
+        tier = 1
+    else:
+        tier = 2
+    pts = (
+        (45.0 if has_svc else 0.0)
+        + (40.0 if multi_j else 0.0)
+        + min(streak, 8) * 9.0
+        + (25.0 if deep else 0.0)
+        + min(ntl, 600) * 0.05
+        + float(row.get("priority_score") or row.get("hard_score") or 0.0) * 0.3
+    )
+    return (tier, -pts)
+
+
+def _prioritize_hardcore_with_repo_diversity(rows: list[dict]) -> list[dict]:
+    """Sort hardcore Tier-0 tasks to the front while interleaving repositories so no single repo hogs all build slots."""
+    buckets: dict[str, list[dict]] = {}
+    no_repo: list[dict] = []
+    for r in sorted(rows, key=_hardcore_dispatch_tier):
+        rcf = str(r.get("repository") or "").casefold()
+        if not rcf:
+            no_repo.append(r)
+            continue
+        buckets.setdefault(rcf, []).append(r)
+    ordered: list[dict] = []
+    round_idx = 0
+    while buckets:
+        round_items: list[tuple[tuple[int, float], str, dict]] = []
+        for rcf in list(buckets.keys()):
+            nxt = buckets[rcf][0]
+            t, neg_pts = _hardcore_dispatch_tier(nxt)
+            # Small per-repeat penalty (+0.5 tier after 2 tasks from same repo) keeps multi-repo variety at queue head
+            adj_t = t + (1 if round_idx >= 2 else 0)
+            round_items.append(((adj_t, neg_pts + round_idx * 18.0), rcf, nxt))
+        round_items.sort(key=lambda x: x[0])
+        for _, rcf, item in round_items:
+            ordered.append(item)
+            buckets[rcf].pop(0)
+            if not buckets[rcf]:
+                del buckets[rcf]
+        round_idx += 1
+    ordered.extend(no_repo)
+    return ordered
+
+
 def _load_build_ready_rows(store: Path) -> list[dict]:
-    rows = _all_build_ready_rows(store)
+    rows = _prioritize_hardcore_with_repo_diversity(_all_build_ready_rows(store))
     server = os.environ.get("CWCI_KICKOFF_SERVER")
     if not server:
         return rows
@@ -1859,7 +1919,7 @@ def _load_build_ready_rows(store: Path) -> list[dict]:
             continue
         priority = priorities.get((repo, row["wrong"][:8]))
         result.append(dict(row, kickoff_priority=priority) if priority else row)
-    return sorted(result, key=lambda row: row.get("kickoff_priority", 1000))
+    return sorted(result, key=lambda row: (row.get("kickoff_priority", 1000), *_hardcore_dispatch_tier(row)))
 
 
 _proxy_probe_cache: dict[str, tuple[float, bool, str]] = {}
