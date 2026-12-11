@@ -4226,6 +4226,12 @@ for pcache in /opt/pip-cache /root/.cache/pip; do
     find "$pcache" -type f \\( -name '*.whl' -o -name '*.tar.gz' \\) -exec cp -n {{}} /opt/wheels/ \\; 2>/dev/null || true
   fi
 done
+for bcache in /root/.bun/install/cache /_rec/xdg/bun/install/cache /_rec/xdg/.bun/install/cache; do
+  if [ -d "$bcache" ]; then
+    mkdir -p /opt/npm-cache/bun
+    cp -an "$bcache/." /opt/npm-cache/bun/ 2>/dev/null || true
+  fi
+done
 for bindir in /opt/cwci-toolcache/*/*/*/bin /opt/cwci-toolcache/*/*/bin /opt/cwci-toolcache/*/*/* /root/.install-action/bin /root/.cargo-binstall/bin /root/.foundry/bin /root/.mise/shims /root/.local/share/mise/installs/*/*/bin /root/.local/share/mise/shims /root/setup-pnpm/node_modules/.bin /root/.local/share/pnpm /root/.bun/bin /root/.local/bin /root/.cargo/bin /go/bin /opt/eco-cache/pnpm; do
   if [ -d "$bindir" ]; then
     for exe in "$bindir"/*; do
