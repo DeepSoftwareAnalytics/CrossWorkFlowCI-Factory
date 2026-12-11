@@ -1824,8 +1824,20 @@ def collect(*, publish=True):
             )
         )
         hard_funnel_v2 = hard_funnel_v2_enabled(policy)
+        _early_multi_or_sidecar = bool(
+            task.get("multi_failed_jobs")
+            or int(task.get("failed_jobs_count", 0) or 0) >= 2
+            or int(task.get("fail_streak", 1) or 1) >= 3
+            or task.get("seesaw")
+            or task.get("has_service_sidecar")
+            or task.get("services")
+        )
         if repair_id not in accepted_keys:
-            if policy.get("hard_source_gate") and not hard_source_gate(repo_cf, changed_map, hard_funnel_v2=hard_funnel_v2):
+            if policy.get("hard_source_gate") and not hard_source_gate(
+                repo_cf,
+                changed_map,
+                hard_funnel_v2=bool(hard_funnel_v2 or (_early_multi_or_sidecar and (nt_lines is None or nt_lines >= 85))),
+            ):
                 excluded_few_files += 1
                 continue
             if repo_cf in policy_exclude_repos:
@@ -1894,8 +1906,8 @@ def collect(*, publish=True):
                 )
                 if (
                     not _has_multi_or_cascade
-                    or len(nt_files) < 4
-                    or (nt_lines is not None and nt_lines < 150)
+                    or len(nt_files) < 3
+                    or (nt_lines is not None and nt_lines < 85)
                 ):
                     excluded_few_files += 1
                     continue
@@ -2208,15 +2220,21 @@ def collect(*, publish=True):
             meets_ultra_floor = bool(
                 (nt_lines >= 150 and nt_files >= 4)
                 or (
-                    (row.get("multi_failed_jobs") or row.get("has_service_sidecar") or row.get("is_deep_kernel"))
-                    and nt_lines >= 110
+                    (
+                        row.get("multi_failed_jobs")
+                        or int(row.get("failed_jobs_count", 0) or 0) >= 2
+                        or int(row.get("fail_streak", 1) or 1) >= 3
+                        or row.get("has_service_sidecar")
+                        or row.get("is_deep_kernel")
+                    )
+                    and nt_lines >= 85
                     and nt_files >= 3
                 )
             )
             if _hf_v2_f:
-                meets_ultra_floor = (nt_lines >= 35 and nt_files >= 2) if row.get("golden_domain") else (nt_lines >= 60 and nt_files >= 3)
+                meets_ultra_floor = meets_ultra_floor or ((nt_lines >= 35 and nt_files >= 2) if row.get("golden_domain") else (nt_lines >= 60 and nt_files >= 3))
             elif policy.get("hard_source_gate"):
-                meets_ultra_floor = (nt_lines >= 80 and nt_files >= 3) if row.get("golden_domain") else (nt_lines >= 150 and nt_files >= 4)
+                meets_ultra_floor = meets_ultra_floor or ((nt_lines >= 80 and nt_files >= 3) if row.get("golden_domain") else (nt_lines >= 150 and nt_files >= 4))
             if not meets_ultra_floor:
                 queue = "excluded_simple"
         queues[queue].append(row)

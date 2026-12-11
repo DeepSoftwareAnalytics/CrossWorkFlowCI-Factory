@@ -2169,6 +2169,7 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                     _np_tl = int(row.get("test_lines_count") or 0)
                     if not (
                         row.get("multi_failed_jobs")
+                        or int(row.get("fail_streak") or 0) >= 3
                         or len(row.get("workflows") or ()) >= 2
                         or row.get("has_service_sidecar")
                         or (_np_tl == 0 and _np_ntl >= 80)
