@@ -1606,3 +1606,6 @@ origin/main 与双机代码均为 5adc40e。双机各 284 项单测全部通过�
 
 - 2026-12-11 16:56:58 UTC+08:00 | published L/R 43/43 | builds 2/2 | unbuilt 312/96 | new unbuilt with source 255/84 | local free 262.0 GiB | eval containers 6 | alerts local_admission_failures(6), remote_admission_failures(7), git_head_mismatch:local=97d4027 vs remote=930890d, unaudited_glm53_zeros(1): runs_offline_log/modelengine-group-nexent-8b81661__wka35sU
 - 2026-12-11 16:56:58 UTC+08:00 | local Local reset stale: legacy:narwhals-dev/narwhals@4aaba8f0, legacy:TanStack/db@183987fb
+
+- 2026-12-11 17:11:58 UTC+08:00 | published L/R 43/None | builds 9/None | unbuilt 341/None | new unbuilt with source 285/None | local free 244.0 GiB | eval containers 0 | alerts local_admission_failures(6), remote_ssh_exception
+- 2026-12-11 17:11:58 UTC+08:00 | local Local reset stale: legacy:narwhals-dev/narwhals@4aaba8f0, legacy:TanStack/db@183987fb

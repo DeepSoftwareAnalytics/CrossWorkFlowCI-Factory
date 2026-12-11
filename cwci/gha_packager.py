@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import os
+import random
 import re
 import shlex
 import shutil
@@ -186,6 +187,16 @@ GHA_UNFIXABLE_REPO_NET_FETCH_RE = re.compile(
 
 class PrimaryRecordFailedError(RuntimeError):
     """Raised when the repaired (`right_sha`) primary workflow fails online during Record-Once without a repairable missing tool/lib."""
+
+
+# Proxy / registry jitter signatures seen during ONLINE Record-Once (not an upstream-red right_sha).
+ONLINE_NET_FLAKE_RE = re.compile(
+    r"ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|ECONNREFUSED|socket hang up|Unexpected EOF|unexpected EOF"
+    r"|Idle timeout reached for host|SSL_ERROR_SYSCALL|TLS handshake timeout|tls handshake"
+    r"|Connection reset by peer|Tarball download average speed|error sending request"
+    r"|Could not resolve host|fetch failed|502 Bad Gateway|503 Service Unavailable|504 Gateway"
+    r"|ERR_STREAM_DESTROYED|early EOF|RPC failed; curl",
+)
 
 
 GHA_REPAIRABLE_STATUSES = {
@@ -3479,6 +3490,23 @@ def record_once_freeze_image(
             "--memory", os.environ.get("CWCI_GHA_JOB_MEMORY", "24g"),
             "--ulimit", "nofile=1048576:1048576",
             "-e", "RUSTUP_PERMIT_COPY_RENAME=1",
+            # Proxy-jitter hardening: more retries, longer timeouts, and fewer simultaneous sockets per install.
+            "-e", "npm_config_fetch_retries=6",
+            "-e", "npm_config_fetch_retry_mintimeout=20000",
+            "-e", "npm_config_fetch_retry_maxtimeout=120000",
+            "-e", "npm_config_network_concurrency=8",
+            "-e", "npm_config_maxsockets=8",
+            "-e", "YARN_NETWORK_CONCURRENCY=8",
+            "-e", "YARN_HTTP_RETRY=6",
+            "-e", "PIP_RETRIES=8",
+            "-e", "PIP_TIMEOUT=120",
+            "-e", "UV_HTTP_TIMEOUT=180",
+            "-e", "UV_CONCURRENT_DOWNLOADS=8",
+            "-e", "CARGO_NET_RETRY=8",
+            "-e", "CARGO_HTTP_TIMEOUT=180",
+            "-e", "CARGO_HTTP_MULTIPLEXING=false",
+            "-e", "GIT_HTTP_LOW_SPEED_LIMIT=1000",
+            "-e", "GIT_HTTP_LOW_SPEED_TIME=120",
             "-e", f"CWCI_GHA_PRECOMPILE_DEPS={_resolve_precompile_deps_flag()}",
             "-e", "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1",
             "-e", "DOTNET_gcServer=0",
@@ -7239,6 +7267,26 @@ def build_gha_image(
             save(receipt, done_doc)
             return done_doc
     except PrimaryRecordFailedError as exc:
+        _net_txt = ""
+        try:
+            _net_txt = logpath.read_text(encoding="utf-8", errors="replace")[-400000:] if logpath.is_file() else ""
+        except OSError:
+            pass
+        _m_net = ONLINE_NET_FLAKE_RE.search(_net_txt + "\n" + str(exc))
+        if _m_net and attempt < 3:
+            # Proxy jitter (EOF/ECONNRESET/TLS/slow-tarball) is not an upstream red right_sha: retry later, staggered.
+            retry_doc = dict(
+                common,
+                state="build_failed",
+                attempt=attempt,
+                error=f"online_network_flake_retry ({_m_net.group(0)[:80]}): {str(exc)[:300]}",
+                reason="online_network_flake_retry",
+                finished=time.time(),
+                updated=time.time(),
+                retry_after=time.time() + 600 * attempt + random.randint(0, 600),
+            )
+            save(receipt, retry_doc)
+            return retry_doc
         filt_doc = dict(
             common,
             state="filtered_out",
