@@ -790,7 +790,7 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
         lines.append("if [ \"${CWCI_IN_RECORD_ONCE:-0}\" != \"1\" ] || [ \"${CWCI_WARM_DELTA:-0}\" = \"1\" ]; then "
                      "for req in $(find . -maxdepth 3 \\( -name 'requirements*.txt' -o -name '*-requirements.txt' \\) -not -path '*/.git/*' -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 4); do "
                      '{ timeout 90 pip download -d /opt/wheels -r "$req"; _rrc=$?; [ "$_rrc" -eq 124 ] || timeout 90 pip install --cache-dir /opt/pip-cache --find-links /opt/wheels -r "$req" || true; }; done; fi')
-        lines.append("if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ]; then timeout 60 pip download -d /opt/wheels uv pip setuptools wheel typing-extensions pytest pytest-asyncio pytest-xdist || true; fi")
+        lines.append("if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ]; then timeout 60 pip download -d /opt/wheels uv pip setuptools wheel build hatchling editables flit-core poetry-core typing-extensions pytest pytest-asyncio pytest-xdist || true; fi")
         lines.append("if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ]; then timeout 60 pip install --cache-dir /opt/pip-cache --find-links /opt/wheels pytest pytest-asyncio pytest-xdist || true; fi")
         lines.append("find /opt/pip-cache /root/.cache/pip /opt/eco-cache/uv -type f \\( -name '*.whl' -o -name '*.tar.gz' \\) -exec ln -sf {} /opt/wheels/ \\; 2>/dev/null || true")
     if "node" in tools:
@@ -839,7 +839,9 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
             "_ndir=$(dirname \"$_nl\"); "
             "_npm_warmed_dirs=\"$_npm_warmed_dirs $_ndir \"; "
             "(cd \"$_ndir\" && { timeout 240 npm ci --ignore-scripts --cache /opt/npm-cache --registry=__CWCI_NPM_REGISTRY__; _nrc=$?; "
-            "if [ \"$_nrc\" -ne 0 ] && [ \"$_nrc\" -ne 124 ]; then timeout 240 npm install --ignore-scripts --cache /opt/npm-cache --registry=__CWCI_NPM_REGISTRY__ || true; fi; }); "
+            "if [ \"$_nrc\" -ne 0 ] && [ \"$_nrc\" -ne 124 ]; then timeout 240 npm install --ignore-scripts --cache /opt/npm-cache --registry=__CWCI_NPM_REGISTRY__ || true; fi; "
+            "if [ \"__CWCI_NPM_REGISTRY__\" != \"https://registry.npmjs.org\" ] && grep -ql 'registry.npmjs.org' package-lock.json 2>/dev/null; then "
+            "timeout 180 npm ci --ignore-scripts --cache /opt/npm-cache --registry=https://registry.npmjs.org || true; fi; }); "
             "done; "
             "for _pj in $(find . -maxdepth 4 -name package.json -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' -not -path '*/docs/*' -not -path '*/examples/*' 2>/dev/null | sort | head -n 6); do "
             "_pjd=$(dirname \"$_pj\"); "
@@ -1240,6 +1242,8 @@ def generate_gha_dockerfile(
     lang_extra_pkgs: set[str] = set()
     if "java" in tools:
         lang_extra_pkgs.update(("fontconfig", "fonts-dejavu-core"))
+    if "locale" in str(eco.get("wf_blob") or "").lower():
+        lang_extra_pkgs.add("locales")
     php_needs_84 = "php" in tools and str(eco.get("php_version") or "8.3").startswith("8.4")
     if "php" in tools and not php_needs_84:
         lang_extra_pkgs.update((
@@ -1289,7 +1293,8 @@ def generate_gha_dockerfile(
         "/opt/wheels /opt/pip-cache /root/.cargo /root/.m2 /root/.gradle /root/.npm /opt/composer-cache",
         "RUN ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && "
         "ln -sf /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx && "
-        "ln -sf /usr/local/lib/node_modules/corepack/dist/corepack.js /usr/local/bin/corepack 2>/dev/null || true",
+        "ln -sf /usr/local/lib/node_modules/corepack/dist/corepack.js /usr/local/bin/corepack 2>/dev/null && "
+        "(COREPACK_HOME=/opt/eco-cache/corepack corepack enable >/dev/null 2>&1 || true) || true",
         "RUN ([ -e /usr/local/bin/python ] || ln -sf /usr/bin/python3 /usr/local/bin/python)",
         "RUN install -d -m 1777 /ci-scratch",
         "RUN ln -sfn /go /root/go && ([ -x /usr/local/bin/golangci-lint ] && ln -sf /usr/local/bin/golangci-lint /go/bin/golangci-lint || true)",
@@ -1837,7 +1842,7 @@ _AUX_JOB = re.compile(
 )
 _CORE_JOB = re.compile(r"\b(?:pytest|ctest|compile|integration|tests?|build|jest|vitest|gradlew|mvnw?)\b", re.I)
 _OFFLINE_HAZARD = re.compile(
-    r"\bdocker\s+(?:compose|buildx?|run|push|pull)\b|\bdocker\s+(?:info|version)\b|\bdocker-compose\b|docker/(?:build-push|setup-buildx)-action"
+    r"\bdocker\s+(?:compose|buildx?|run|push|pull|exec|ps|images|inspect|network|volume|cp|logs|kill|stop|rm|rmi|tag|load|save|login|logout|system|context|container|image)\b|\bdocker\s+(?:info|version)\b|\bdocker-compose\b|docker/(?:build-push|setup-buildx)-action"
     r"|\b(?:testcontainers|kind\s+create|k3s|k3d|minikube|microk8s|colima|dockerd|docker-in-docker|docker:dind)\b"
     r"|\bpodman\s+(?:run|build|compose)\b|helm/kind-action|engineerd/setup-kind|k3d-io/k3d-action"
     r"|\b(?:nvidia-smi|nvcc|cuda[-_ ]?toolkit|rocm-smi|hipcc|insmod|bpftool|libbpf|/dev/kvm|qemu-system-)\b|nvidia/cuda"
@@ -1851,7 +1856,7 @@ _OFFLINE_HAZARD = re.compile(
     r"|\b(?:sdkmanager|xcodebuild|xcrun\s+simctl|emulator\s+-avd|connectedAndroidTest|adb\s+devices)\b"
     r"|reactivecircus/android-emulator-runner|/cmdline-tools/|dl\.google\.com/android/repository/commandlinetools"
     r"|dominikh/staticcheck-action|\bgit\b[^\n;&|]*\b(?:clone|fetch)\b[^\n;&|]*https?://"
-    r"|\bORCAMENTO_(?:MIN|SEGUNDOS)\b", re.I,
+    r"|\bgh\s+(?:pr|issue|api|release|run|workflow|repo|auth|gist)\b|\bORCAMENTO_(?:MIN|SEGUNDOS)\b", re.I,
 )
 _PRIVATE_IMAGE_SECRET_RE = re.compile(r"\$\{\{\s*secrets\.", re.I)
 _PRIVATE_GITMODULE_URL_RE = re.compile(r"^\s*url\s*=\s*(?:git@|ssh://|https?://[^\s]*\$\{\{)", re.I | re.M)
@@ -3704,6 +3709,36 @@ if ! command -v sccache >/dev/null 2>&1; then
   chmod +x /usr/local/bin/sccache
 fi
 git config --system --add safe.directory '*' || true
+if [ -x /usr/bin/apt-get ] && [ ! -e /usr/local/bin/apt-get ]; then
+  cat > /usr/local/bin/apt-get <<'CWCI_APT_OFFLINE_SHIM'
+#!/bin/sh
+if [ "${{CARGO_NET_OFFLINE:-}}" = "true" ] || [ "${{UV_OFFLINE:-}}" = "1" ] || [ "${{PIP_NO_INDEX:-}}" = "1" ]; then
+  _sub=""
+  _pkgs=""
+  for _arg in "$@"; do
+    case "$_arg" in
+      -*) ;;
+      update) [ -z "$_sub" ] && _sub="update" ;;
+      install) [ -z "$_sub" ] && _sub="install" ;;
+      *) [ "$_sub" = "install" ] && _pkgs="$_pkgs ${{_arg%%=*}}" ;;
+    esac
+  done
+  if [ "$_sub" = "update" ]; then
+    exit 0
+  fi
+  if [ "$_sub" = "install" ] && [ -n "$_pkgs" ]; then
+    _all_ok=1
+    for _p in $_pkgs; do
+      dpkg-query -W -f='${{Status}}\n' "$_p" 2>/dev/null | grep -q "install ok installed" || {{ _all_ok=0; break; }}
+    done
+    [ "$_all_ok" -eq 1 ] && exit 0
+  fi
+fi
+exec /usr/bin/apt-get "$@"
+CWCI_APT_OFFLINE_SHIM
+  chmod 755 /usr/local/bin/apt-get 2>/dev/null || true
+  ln -sf /usr/local/bin/apt-get /usr/local/bin/apt 2>/dev/null || true
+fi
 if [ -x /usr/bin/git ] && [ ! -e /usr/local/bin/git ]; then
   cat > /usr/local/bin/git <<'CWCI_GIT_TARBALL_SHIM'
 #!/bin/sh
@@ -4392,6 +4427,22 @@ if [ -d /root/.cache/uv ] && [ ! -L /root/.cache/uv ]; then
   rm -rf /root/.cache/uv
 fi
 ln -sfn /opt/eco-cache/uv /root/.cache/uv
+mkdir -p /opt/npm-cache /opt/npm-cache/pnpm-store
+for pstore in /_rec/xdg/pnpm/store /root/.local/share/pnpm/store /_rec/xdg/.local/share/pnpm/store; do
+  if [ -d "$pstore" ] && [ ! -L "$pstore" ]; then
+    cp -an "$pstore/." /opt/npm-cache/pnpm-store/ 2>/dev/null || true
+  fi
+done
+for ncache in /_rec/xdg/.npm /_rec/xdg/npm /root/.cache/npm; do
+  if [ -d "$ncache" ] && [ ! -L "$ncache" ]; then
+    cp -an "$ncache/." /opt/npm-cache/ 2>/dev/null || true
+  fi
+done
+if [ -d /root/.npm ] && [ ! -L /root/.npm ]; then
+  cp -an /root/.npm/. /opt/npm-cache/ 2>/dev/null || true
+  rm -rf /root/.npm
+  ln -sfn /opt/npm-cache /root/.npm
+fi
 mkdir -p /opt/npm-cache/bun /root/.bun/install
 for bcache in /root/.bun/install/cache /_rec/xdg/bun/install/cache /_rec/xdg/.bun/install/cache; do
   if [ -d "$bcache" ] && [ ! -L "$bcache" ]; then
@@ -5072,6 +5123,36 @@ if [ -e /_rec ] || [ -e /_work ] || [ -e /github ]; then
 fi
 rm -rf /tmp/* /var/tmp/* /var/cache/apt/archives/*.deb /root/.cache/pip/http* /opt/pip-cache/http* 2>/dev/null || true
 git config --system --add safe.directory '*' || true
+if [ -x /usr/bin/apt-get ] && [ ! -e /usr/local/bin/apt-get ]; then
+  cat > /usr/local/bin/apt-get <<'CWCI_APT_OFFLINE_SHIM'
+#!/bin/sh
+if [ "${{CARGO_NET_OFFLINE:-}}" = "true" ] || [ "${{UV_OFFLINE:-}}" = "1" ] || [ "${{PIP_NO_INDEX:-}}" = "1" ]; then
+  _sub=""
+  _pkgs=""
+  for _arg in "$@"; do
+    case "$_arg" in
+      -*) ;;
+      update) [ -z "$_sub" ] && _sub="update" ;;
+      install) [ -z "$_sub" ] && _sub="install" ;;
+      *) [ "$_sub" = "install" ] && _pkgs="$_pkgs ${{_arg%%=*}}" ;;
+    esac
+  done
+  if [ "$_sub" = "update" ]; then
+    exit 0
+  fi
+  if [ "$_sub" = "install" ] && [ -n "$_pkgs" ]; then
+    _all_ok=1
+    for _p in $_pkgs; do
+      dpkg-query -W -f='${{Status}}\n' "$_p" 2>/dev/null | grep -q "install ok installed" || {{ _all_ok=0; break; }}
+    done
+    [ "$_all_ok" -eq 1 ] && exit 0
+  fi
+fi
+exec /usr/bin/apt-get "$@"
+CWCI_APT_OFFLINE_SHIM
+  chmod 755 /usr/local/bin/apt-get 2>/dev/null || true
+  ln -sf /usr/local/bin/apt-get /usr/local/bin/apt 2>/dev/null || true
+fi
 if [ -x /usr/bin/git ] && [ ! -e /usr/local/bin/git ]; then
   cat > /usr/local/bin/git <<'CWCI_GIT_TARBALL_SHIM'
 #!/bin/sh
@@ -5651,6 +5732,36 @@ def build_gha_incremental_overlay(
 cd /
 rm -rf /app /_rec /_work /github /tmp/* /tmp/.[!.]* /var/tmp/* /root/.bash_history /root/.gitconfig /var/cache/apt/archives/* 2>/dev/null || true
 git config --system --add safe.directory '*' || true
+if [ -x /usr/bin/apt-get ] && [ ! -e /usr/local/bin/apt-get ]; then
+  cat > /usr/local/bin/apt-get <<'CWCI_APT_OFFLINE_SHIM'
+#!/bin/sh
+if [ "${{CARGO_NET_OFFLINE:-}}" = "true" ] || [ "${{UV_OFFLINE:-}}" = "1" ] || [ "${{PIP_NO_INDEX:-}}" = "1" ]; then
+  _sub=""
+  _pkgs=""
+  for _arg in "$@"; do
+    case "$_arg" in
+      -*) ;;
+      update) [ -z "$_sub" ] && _sub="update" ;;
+      install) [ -z "$_sub" ] && _sub="install" ;;
+      *) [ "$_sub" = "install" ] && _pkgs="$_pkgs ${{_arg%%=*}}" ;;
+    esac
+  done
+  if [ "$_sub" = "update" ]; then
+    exit 0
+  fi
+  if [ "$_sub" = "install" ] && [ -n "$_pkgs" ]; then
+    _all_ok=1
+    for _p in $_pkgs; do
+      dpkg-query -W -f='${{Status}}\n' "$_p" 2>/dev/null | grep -q "install ok installed" || {{ _all_ok=0; break; }}
+    done
+    [ "$_all_ok" -eq 1 ] && exit 0
+  fi
+fi
+exec /usr/bin/apt-get "$@"
+CWCI_APT_OFFLINE_SHIM
+  chmod 755 /usr/local/bin/apt-get 2>/dev/null || true
+  ln -sf /usr/local/bin/apt-get /usr/local/bin/apt 2>/dev/null || true
+fi
 if [ -x /usr/bin/git ] && [ ! -e /usr/local/bin/git ]; then
   cat > /usr/local/bin/git <<'CWCI_GIT_TARBALL_SHIM'
 #!/bin/sh

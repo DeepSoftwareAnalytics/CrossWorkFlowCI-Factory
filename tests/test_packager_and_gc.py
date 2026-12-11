@@ -1622,11 +1622,15 @@ jobs:
             self.assertFalse(gha_packager._is_job_if_blocked_on_offline_push("github.event_name == 'push' || github.event_name == 'pull_request'"))
             self.assertFalse(gha_packager._is_job_if_blocked_on_offline_push("github.event_name != 'schedule'"))
 
-            # 4) Verify pre-commit air-gapped oracle & zero-job gates are wired before docker commit
+            # 4) Verify pre-commit air-gapped oracle & zero-job gates + v862 historical failure fixes are wired
             rec_src = inspect.getsource(gha_packager.record_once_freeze_image)
             self.assertIn("precommit_nop_zero_jobs_executed", rec_src)
             self.assertIn("precommit_nop_offline_env_unhealable", rec_src)
             self.assertIn("precommit_oracle_offline_failed", rec_src)
+            self.assertIn("/_rec/xdg/pnpm/store", rec_src)
+            self.assertIn("CWCI_APT_OFFLINE_SHIM", rec_src)
+            self.assertIsNotNone(gha_packager._job_hazard({"runs-on": "ubuntu-latest", "steps": [{"run": "docker exec db pg_isready"}]}))
+            self.assertIsNotNone(gha_packager._job_hazard({"runs-on": "ubuntu-latest", "steps": [{"run": "gh pr view 123"}]}))
 
 
 if __name__ == "__main__":
