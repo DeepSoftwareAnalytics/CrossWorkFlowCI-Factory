@@ -5937,7 +5937,7 @@ def build_gha_incremental_overlay(
         smoke = _smoke_command(stage_dir, repair_spec.get("tools", ()), ["/tmp/inc_work"], "/_cwci_stage/pre-seal.sh")
         if smoke:
             subprocess.run(["docker", "exec", cname, *smoke], stdout=log, stderr=subprocess.STDOUT,
-                           check=True, timeout=225)
+                           check=True, timeout=480)
 
         sanitize_script = f"""set -euo pipefail
 cd /
@@ -6747,15 +6747,27 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
             cmds.append(git_fetch_shim_cmd)
             reasons.append("git:offline-checkout-fetch-shim")
     if "rustup component add rustfmt" in ci_log or "'cargo-fmt' is not installed" in ci_log:
-        rfmt_cmd = "rustup component add rustfmt || true"
+        rfmt_cmd = "for _tc in $(rustup toolchain list 2>/dev/null | awk '{print $1}'); do rustup component add rustfmt --toolchain \"$_tc\" 2>/dev/null || true; done; rustup component add rustfmt 2>/dev/null || true"
         if rfmt_cmd not in cmds:
             cmds.append(rfmt_cmd)
             reasons.append("rustup:rustfmt")
     if "rustup component add clippy" in ci_log or "'cargo-clippy' is not installed" in ci_log:
-        rclip_cmd = "rustup component add clippy || true"
+        rclip_cmd = "for _tc in $(rustup toolchain list 2>/dev/null | awk '{print $1}'); do rustup component add clippy --toolchain \"$_tc\" 2>/dev/null || true; done; rustup component add clippy 2>/dev/null || true"
         if rclip_cmd not in cmds:
             cmds.append(rclip_cmd)
             reasons.append("rustup:clippy")
+    m_rtc = re.search(r"static\.rust-lang\.org/dist/channel-rust-([0-9]+\.[0-9]+(?:\.[0-9]+)?)\.toml", ci_log)
+    if m_rtc:
+        rt_ver = m_rtc.group(1)
+        rtc_cmd = f"rustup toolchain install {rt_ver} --profile default 2>/dev/null || rustup toolchain install {rt_ver} 2>/dev/null || true"
+        if rtc_cmd not in cmds:
+            cmds.append(rtc_cmd)
+            reasons.append(f"rustup:toolchain-{rt_ver}")
+    if "deno: command not found" in ci_log:
+        deno_cmd = "npm install -g --prefix /opt/eco-cache/deno-global deno && ln -sfn /opt/eco-cache/deno-global/bin/deno /usr/local/bin/deno"
+        if deno_cmd not in cmds:
+            cmds.append(deno_cmd)
+            reasons.append("cmd:deno")
     if (
         "attempting to make an HTTP request, but --offline was specified" in ci_log
         or "offline mode (via `--offline`) can sometimes cause surprising resolution failures" in ci_log
@@ -6763,10 +6775,10 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         musl_part = ""
         if "x86_64-unknown-linux-musl" in ci_log:
             _add_apt("musl-tools", "rust:musl-tools")
-            musl_part = "rustup target add x86_64-unknown-linux-musl 2>/dev/null || true; "
+            musl_part = "for _tc in $(rustup toolchain list 2>/dev/null | awk '{print $1}'); do rustup target add x86_64-unknown-linux-musl --toolchain \"$_tc\" 2>/dev/null || true; done; "
         cargo_deep_cmd = (
             musl_part
-            + "for _ct in $(find /tmp/inc_work -maxdepth 4 -name Cargo.toml -not -path '*/target/*' 2>/dev/null | sort | head -n 16); do "
+            + "for _ct in $(find /tmp/inc_work -maxdepth 4 -name Cargo.toml -not -path '*/target/*' 2>/dev/null | sort | head -n 64); do "
             "(cd \"$(dirname \"$_ct\")\" && (CARGO_NET_OFFLINE=false timeout 240 cargo fetch --locked || CARGO_NET_OFFLINE=false timeout 240 cargo fetch || true)); done"
         )
         if cargo_deep_cmd not in cmds:
