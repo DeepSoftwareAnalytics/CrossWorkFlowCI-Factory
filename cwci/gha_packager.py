@@ -3533,7 +3533,7 @@ def record_once_freeze_image(
             ])
 
         docker_cmd.extend([base_tag, "sleep", str(max(5400, int(timeout_sec) + 1800))])
-        subprocess.run(docker_cmd, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=240)
+        subprocess.run(docker_cmd, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=900)
 
         record_script = f"""set -uo pipefail
 {IMPORT_DEPENDENCY_SEED}
@@ -4610,10 +4610,13 @@ if [ -d /_rec/wrong_gate ]; then
   done
 fi
 """
-                        subprocess.run(
-                            ["docker", "exec", cname, "bash", "-c", heal_wrong_script],
-                            stdout=log, stderr=subprocess.STDOUT, check=False, timeout=270,
-                        )
+                        try:
+                            subprocess.run(
+                                ["docker", "exec", cname, "bash", "-c", heal_wrong_script],
+                                stdout=log, stderr=subprocess.STDOUT, check=False, timeout=420,
+                            )
+                        except subprocess.TimeoutExpired:
+                            log.write("[cwci-record-once] WARNING: opportunistic wrong_gate dependency heal timed out after 420s; proceeding\n")
 
         # Phase 2: STRICT ZERO-LEAK SANITIZATION + RESET TO CLEAN `fail_sha` + FAIL-CLOSED ASSERTIONS
         smoke = _smoke_command(stage_dir, smoke_tools, ["/_rec/repo", "/_rec/wrong_warm"], "/_cwci_stage/pre-seal.sh")
@@ -5458,7 +5461,7 @@ echo "[cwci-inc-repair] Thin overlay + zero-leak assertions PASSED."
 """
         subprocess.run(
             ["docker", "exec", cname, "bash", "-c", sanitize_script],
-            stdout=log, stderr=subprocess.STDOUT, check=True, timeout=240,
+            stdout=log, stderr=subprocess.STDOUT, check=True, timeout=600,
         )
 
         commit_cmd = [
@@ -6871,7 +6874,7 @@ def build_gha_image(
                     log.write(f"[cwci-gha] warning: base_fn failed for service image {svc_img}: {exc}; trying direct docker pull\n")
                     direct = subprocess.run(
                         ["docker", "pull", pull_ref],
-                        stdout=log, stderr=subprocess.STDOUT, timeout=240,
+                        stdout=log, stderr=subprocess.STDOUT, timeout=600,
                     )
                     if direct.returncode == 0:
                         svc_overrides[re.escape(svc_img)] = pull_ref
@@ -7304,6 +7307,16 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
         else:
             protected_test_files = []
         always_run_probe = bool(probe) and (bool(touches_workflow) or not bool(protected_test_files))
+        _rep_ovr: dict[str, Any] = {}
+        if (build / "gha-model-repair.json").is_file():
+            try:
+                _rep_ovr = json.loads((build / "gha-model-repair.json").read_text(encoding="utf-8")) or {}
+            except Exception:
+                _rep_ovr = {}
+        _kept_job_cnt = sum(len(v) for v in (receipt.get("gha_jobs") or {}).values() if isinstance(v, list))
+        _def_vsec = max(3480, int(MAX_VERIFIER_SEC - 120)) if _kept_job_cnt >= 2 else int(max(840, MAX_VERIFIER_SEC - 120))
+        _inner_vsec = int(receipt.get("verifier_timeout_sec") or _rep_ovr.get("verifier_timeout_sec") or _def_vsec)
+        _vpar = int(receipt.get("verifier_parallel") or _rep_ovr.get("verifier_parallel") or 4)
         verify_spec: dict[str, Any] = {
             "task_id": slug,
             "repo_slug": row["repository"],
@@ -7316,8 +7329,8 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
             "protected_test_files": protected_test_files,
             "always_run_test_probe": always_run_probe,
             "test_execution_probe": probe,
-            "parallel": int(receipt.get("verifier_parallel") or 4),
-            "timeout_sec": int(max(840, MAX_VERIFIER_SEC - 120)),
+            "parallel": _vpar,
+            "timeout_sec": _inner_vsec,
         }
         if receipt.get("matrix_pin"):
             verify_spec["matrix_pin"] = _dual_type_matrix_pin(receipt["matrix_pin"])
@@ -7401,7 +7414,7 @@ network_mode = "no-network"
 timeout_sec = 5400.0
 
 [verifier]
-timeout_sec = {max(5400.0, round(float(MAX_VERIFIER_SEC) * 2.2, 1))}
+timeout_sec = {max(5400.0, round(float(_inner_vsec) * 2.2, 1), round(float(MAX_VERIFIER_SEC) * 2.2, 1))}
 environment_mode = "separate"
 network_mode = "no-network"
 
