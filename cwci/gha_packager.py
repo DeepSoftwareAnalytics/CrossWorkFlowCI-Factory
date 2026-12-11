@@ -2953,6 +2953,25 @@ def merge_workflow_env_case_insensitive(
 _LOOPBACK_PROXY_RE = re.compile(r"//(?:127(?:\.\d{1,3}){3}|localhost|\[::1\])(?::|/|$)", re.I)
 
 
+
+def _net_flags(kind: str) -> list[str]:
+    """Optional docker network override from harbor-intake/proxy-pool.json ("build_network" / "record_network").
+
+    The default docker0 bridge on some hosts is only a /27 (30 IPs); dozens of concurrent Record-Once
+    containers + BuildKit RUN steps exhaust it ("no available IPv4 addresses"). Builds can use `host`
+    networking and record containers a large dedicated user-defined bridge instead.
+    """
+    pool_file = Path(os.environ.get("HARDCI_STATE_DIR") or "/nonexistent") / "harbor-intake" / "proxy-pool.json"
+    try:
+        cfg = json.loads(pool_file.read_text(encoding="utf-8")) if pool_file.is_file() else {}
+    except Exception:
+        cfg = {}
+    net = str(cfg.get(f"{kind}_network") or "").strip()
+    if not net or not re.fullmatch(r"[A-Za-z0-9_.-]+", net):
+        return []
+    return ["--network", net]
+
+
 def _resolve_container_reachable_proxy(env: dict[str, str] | None = None) -> str:
     """Resolve an HTTP(S) proxy URL reachable from inside a bridge-networked container.
 
@@ -3507,6 +3526,7 @@ def record_once_freeze_image(
         docker_cmd = [
             "docker", "run", "-d",
             "--name", cname,
+            *_net_flags("record"),
             "--entrypoint", "",
             "--label", "cwci.gha=1",
             "--label", f"cwci.gha.run={run_id}",
@@ -5286,6 +5306,7 @@ def build_gha_incremental_overlay(
         docker_cmd = [
             "docker", "run", "-d",
             "--name", cname,
+            *_net_flags("record"),
             "--entrypoint", "",
             "--label", "cwci.gha=1",
             "--label", f"cwci.gha.run={run_id}",
@@ -7175,7 +7196,7 @@ def build_gha_image(
                         tc_timeout = min(tc_cfg, _rem_build_sec(360))
                         try:
                             subprocess.run(
-                                ["docker", "build", "--pull=false", "--progress=plain", "--target", "toolchains",
+                                ["docker", "build", *_net_flags("build"), "--pull=false", "--progress=plain", "--target", "toolchains",
                                  "-t", base_tag, str(context)],
                                 stdout=log, stderr=subprocess.STDOUT, check=True, timeout=tc_timeout, env=build_env,
                             )
@@ -7183,7 +7204,7 @@ def build_gha_image(
                             log.write("[cwci-gha] DOCKER_BUILDKIT=1 failed; retrying with DOCKER_BUILDKIT=0 using local cache...\n")
                             try:
                                 subprocess.run(
-                                    ["docker", "build", "--pull=false", "--target", "toolchains",
+                                    ["docker", "build", *_net_flags("build"), "--pull=false", "--target", "toolchains",
                                      "-t", base_tag, str(context)],
                                     stdout=log, stderr=subprocess.STDOUT, check=True, timeout=min(tc_cfg, _rem_build_sec(360)),
                                     env={**os.environ, "DOCKER_BUILDKIT": "0"},
@@ -7191,7 +7212,7 @@ def build_gha_image(
                             except subprocess.CalledProcessError:
                                 log.write("[cwci-gha] DOCKER_BUILDKIT=0 cached build failed (stale parent/layer race); retrying with --no-cache...\n")
                                 subprocess.run(
-                                    ["docker", "build", "--pull=false", "--no-cache", "--target", "toolchains",
+                                    ["docker", "build", *_net_flags("build"), "--pull=false", "--no-cache", "--target", "toolchains",
                                      "-t", base_tag, str(context)],
                                     stdout=log, stderr=subprocess.STDOUT, check=True, timeout=min(tc_cfg, _rem_build_sec(300)),
                                     env={**os.environ, "DOCKER_BUILDKIT": "0"},
@@ -7211,7 +7232,7 @@ def build_gha_image(
                             encoding="utf-8",
                         )
                         subprocess.run(
-                            ["docker", "build", "--pull=false", "--progress=plain", "-t", base_tag, str(rec_ctx)],
+                            ["docker", "build", *_net_flags("build"), "--pull=false", "--progress=plain", "-t", base_tag, str(rec_ctx)],
                             stdout=log, stderr=subprocess.STDOUT, check=True, timeout=min(600, _rem_build_sec(150)), env=build_env,
                         )
                     rec_wall_budget = _rem_build_sec(90)
@@ -7274,7 +7295,7 @@ def build_gha_image(
                         "--build-arg", f"HTTPS_PROXY={proxy_url}",
                     ])
                 df_cmd = [
-                    "docker", "build", "--pull=false", "--progress=plain",
+                    "docker", "build", *_net_flags("build"), "--pull=false", "--progress=plain",
                     "--iidfile", str(package / "gha-image-id"),
                     *df_build_args,
                     "-t", tag, str(context),
