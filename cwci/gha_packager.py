@@ -6834,7 +6834,7 @@ def build_gha_image(
         if is_heavy_hard_task and max_single_sec < 3600:
             max_single_sec = 3600
         _hard_policy: dict[str, Any] = {}
-        for _cand_pol in (STORE / "policy.json", auditor.STORE / "policy.json"):
+        for _cand_pol in (auditor.STORE / "policy.json", auditor.STORE.parent / "harbor-intake" / "policy.json"):
             if _cand_pol.is_file():
                 _hard_policy = read(_cand_pol) or {}
                 if _hard_policy:
