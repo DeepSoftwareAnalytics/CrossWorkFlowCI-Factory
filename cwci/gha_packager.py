@@ -3699,6 +3699,22 @@ case "${{1:-}} ${{2:-}}" in
       "$REAL_RU" "$@" 2>/dev/null && exit 0
       exit 0
     fi
+    if [ "${{1:-}} ${{2:-}}" = "component add" ]; then
+      _COMP_OK=1
+      _SEEN_C=0
+      for _ca in "$@"; do
+        case "$_ca" in
+          component|add|--toolchain=*|-*) ;;
+          rustfmt) _SEEN_C=1; rustfmt --version >/dev/null 2>&1 || _COMP_OK=0 ;;
+          clippy) _SEEN_C=1; cargo clippy --version >/dev/null 2>&1 || _COMP_OK=0 ;;
+          llvm-tools|llvm-tools-preview) _SEEN_C=1; find "${{RUSTUP_HOME:-/usr/local/rustup}}/toolchains" /usr/local/rustup/toolchains -maxdepth 5 -name llvm-profdata 2>/dev/null | grep -q . || _COMP_OK=0 ;;
+          *) _SEEN_C=1; _COMP_OK=0 ;;
+        esac
+      done
+      if [ "$_SEEN_C" -eq 1 ] && [ "$_COMP_OK" -eq 1 ]; then
+        exit 0
+      fi
+    fi
     ;;
 esac
 exec -a "$0" "$REAL_RU" "$@"
@@ -4071,6 +4087,10 @@ if [ -d /_cwci_stage/norm_local_actions ]; then
   git -C /_rec/repo -c core.hooksPath=/dev/null -c commit.gpgSign=false -c gc.auto=0 -c user.name=rec -c user.email=rec@local commit --amend -qm rec --allow-empty 2>/dev/null || true
 fi
 mkdir -p /_rec/norm_wf && cp -a /_cwci_stage/norm_wf/. /_rec/norm_wf/
+for _nwf in /_rec/norm_wf/*.yml /_rec/norm_wf/*.yaml; do
+  [ -f "$_nwf" ] || continue
+  sed -i 's|npm_config_fetch_timeout: 3000|npm_config_fetch_timeout: 60000|g; s|NPM_CONFIG_FETCH_TIMEOUT: 3000|NPM_CONFIG_FETCH_TIMEOUT: 60000|g' "$_nwf" 2>/dev/null || true
+done
 if [ -n "${{_self_ips:-}}" ]; then
   for _nwf in /_rec/norm_wf/*.yml /_rec/norm_wf/*.yaml; do
     [ -f "$_nwf" ] || continue
@@ -4856,6 +4876,22 @@ case "${{1:-}} ${{2:-}}" in
       "$REAL_RU" "$@" 2>/dev/null && exit 0
       exit 0
     fi
+    if [ "${{1:-}} ${{2:-}}" = "component add" ]; then
+      _COMP_OK=1
+      _SEEN_C=0
+      for _ca in "$@"; do
+        case "$_ca" in
+          component|add|--toolchain=*|-*) ;;
+          rustfmt) _SEEN_C=1; rustfmt --version >/dev/null 2>&1 || _COMP_OK=0 ;;
+          clippy) _SEEN_C=1; cargo clippy --version >/dev/null 2>&1 || _COMP_OK=0 ;;
+          llvm-tools|llvm-tools-preview) _SEEN_C=1; find "${{RUSTUP_HOME:-/usr/local/rustup}}/toolchains" /usr/local/rustup/toolchains -maxdepth 5 -name llvm-profdata 2>/dev/null | grep -q . || _COMP_OK=0 ;;
+          *) _SEEN_C=1; _COMP_OK=0 ;;
+        esac
+      done
+      if [ "$_SEEN_C" -eq 1 ] && [ "$_COMP_OK" -eq 1 ]; then
+        exit 0
+      fi
+    fi
     ;;
 esac
 exec -a "$0" "$REAL_RU" "$@"
@@ -5414,6 +5450,22 @@ case "${{1:-}} ${{2:-}}" in
     if [ "${{CARGO_NET_OFFLINE:-}}" = "true" ] || [ "${{CARGO_NET_OFFLINE:-}}" = "1" ]; then
       "$REAL_RU" "$@" 2>/dev/null && exit 0
       exit 0
+    fi
+    if [ "${{1:-}} ${{2:-}}" = "component add" ]; then
+      _COMP_OK=1
+      _SEEN_C=0
+      for _ca in "$@"; do
+        case "$_ca" in
+          component|add|--toolchain=*|-*) ;;
+          rustfmt) _SEEN_C=1; rustfmt --version >/dev/null 2>&1 || _COMP_OK=0 ;;
+          clippy) _SEEN_C=1; cargo clippy --version >/dev/null 2>&1 || _COMP_OK=0 ;;
+          llvm-tools|llvm-tools-preview) _SEEN_C=1; find "${{RUSTUP_HOME:-/usr/local/rustup}}/toolchains" /usr/local/rustup/toolchains -maxdepth 5 -name llvm-profdata 2>/dev/null | grep -q . || _COMP_OK=0 ;;
+          *) _SEEN_C=1; _COMP_OK=0 ;;
+        esac
+      done
+      if [ "$_SEEN_C" -eq 1 ] && [ "$_COMP_OK" -eq 1 ]; then
+        exit 0
+      fi
     fi
     ;;
 esac
