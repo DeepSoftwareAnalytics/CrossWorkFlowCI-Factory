@@ -1612,3 +1612,20 @@ origin/main 与双机代码均为 5adc40e。双机各 284 项单测全部通过�
 
 - 2026-12-11 17:26:58 UTC+08:00 | published L/R 43/None | builds 26/None | unbuilt 326/None | new unbuilt with source 271/None | local free 236.0 GiB | eval containers 0 | alerts local_admission_failures(3), remote_ssh_exception
 - 2026-12-11 17:26:58 UTC+08:00 | local Local reset stale: legacy:narwhals-dev/narwhals@4aaba8f0, legacy:vimeo/psalm@5f5e4237
+
+- 2026-12-11 17:41:58 UTC+08:00 | published L/R 43/43 | builds 11/7 | unbuilt 310/110 | new unbuilt with source 254/98 | local free 226.0 GiB | eval containers 6 | alerts local_admission_failures(3), remote_admission_failures(5), git_head_mismatch:local=18284da vs remote=084067b, unaudited_glm53_zeros(2): runs_wfonly/pydantic-monty-e27653de-f6dca442__4KDFqyP, runs_offline_log/modelengine-group-nexent-8b81661__wka35sU
+- 2026-12-11 17:41:58 UTC+08:00 | local Local reset stale: legacy:vimeo/psalm@5f5e4237, legacy:TanStack/db@183987fb
+- 2026-12-11 17:41:58 UTC+08:00 | remote datamodel-code-generator/datamodel-code-generator@6a771276..8dd62b42 | filtered_out | repair=2 feasible=False | datamodel-code-generator-datamodel-code-generator-6a771276-8dd62b42-cd8b555bf0-gha nop_offline_env_error nop=0.0 oracle=None
+- 2026-12-11 17:41:58 UTC+08:00 | remote ModernRelay/omnigraph@211eb2cd..0881e10b | filtered_out | repair=1 feasible=False | modernrelay-omnigraph-211eb2cd-0881e10b-f95e9169d6-gha oracle_unexpected_reward nop=0.0 oracle=0.0
+- 2026-12-11 17:41:58 UTC+08:00 | remote cpamp-hq/cpamp@4df09d8e..f6ee69c2 | filtered_out | repair=1 feasible=True | cpamp-hq-cpamp-4df09d8e-f6ee69c2-e272004608-gha oracle_unexpected_reward nop=0.0 oracle=0.0
+- 2026-12-11 17:41:58 UTC+08:00 | remote cpamp-hq/cpamp@4df09d8e..43f0086b | filtered_out | repair=2 feasible=False | cpamp-hq-cpamp-4df09d8e-43f0086b-48dc83a928-gha oracle_unexpected_reward nop=0.0 oracle=0.0
+- 2026-12-11 17:41:58 UTC+08:00 | remote lance-format/lance@2e0573e0..fdddb34e | filtered_out | repair=0 feasible=True | lance-format-lance-2e0573e0-fdddb34e-54f25383ad-gha historical_diagnostic_mismatch nop=0.0 oracle=0.0
+- 2026-12-11 17:41:58 UTC+08:00 | remote dapr/dapr@bc39ba1f..3823a466 | filtered_out | repair=2 feasible=False | dapr-dapr-bc39ba1f-3823a466-257f03acb0-gha oracle_unexpected_reward nop=0.0 oracle=0.0
+- 2026-12-11 17:41:58 UTC+08:00 | remote rilldata/rill@c93d4e19..2e5162e0 | filtered_out | repair=1 feasible=False | rilldata-rill-c93d4e19-2e5162e0-5e1af37aa3-gha nop_offline_env_error nop=0.0 oracle=0.0
+- 2026-12-11 17:41:58 UTC+08:00 | remote aklivity/zilla@892ec134..1def1f38 | filtered_out | repair=1 feasible=False | aklivity-zilla-892ec134-1def1f38-3bf12d8deb-gha nop_offline_env_error nop=0.0 oracle=0.0
+- 2026-12-11 17:41:58 UTC+08:00 | remote MemTensor/memmy-agent@63b5fabb..473a19b1 | filtered_out | repair=1 feasible=False | memtensor-memmy-agent-63b5fabb-473a19b1-b0203bb5b6-gha nop_zero_jobs_executed nop=0.0 oracle=0.0
+- 2026-12-11 17:41:58 UTC+08:00 | remote dagucloud/dagu@f8a2a321..6889691b | image_ready | repair=1 feasible=True | dagucloud-dagu-f8a2a321-6889691b-7baa21d933-gha accepted nop=0.0 oracle=1.0
+- 2026-12-11 17:41:58 UTC+08:00 | remote inngest/inngest-js@ca4dc1f0..d16b49e9 | filtered_out | repair=2 feasible=False | inngest-inngest-js-ca4dc1f0-d16b49e9-0f53106630-gha nop_offline_env_error nop=0.0 oracle=0.0
+- 2026-12-11 17:41:58 UTC+08:00 | remote inngest/inngest-js@17c8180b..9b0126e1 | filtered_out | repair=2 feasible=False | inngest-inngest-js-17c8180b-9b0126e1-6b22ce53d0-gha nop_offline_env_error nop=0.0 oracle=0.0
+- 2026-12-11 17:41:58 UTC+08:00 | remote agentscope-ai/AgentTeams@4e829062..6ee1d442 | filtered_out | repair=1 feasible=False | agentscope-ai-agentteams-4e829062-6ee1d442-fdaa7cf86c-gha oracle_unexpected_reward nop=0.0 oracle=0.0
+- 2026-12-11 17:41:58 UTC+08:00 | remote Fei-Craft/DS-Bot@ac3c2fe8..6607882a | filtered_out | repair=None feasible=None | fei-craft-ds-bot-ac3c2fe8-6607882a-9823c5c6cf-gha nop_offline_env_error nop=0.0 oracle=0.0

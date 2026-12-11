@@ -1330,6 +1330,8 @@ def generate_gha_dockerfile(
         "ENV YARN_ENABLE_NETWORK=false",
         "ENV BUN_INSTALL_CACHE_DIR=/opt/npm-cache/bun",
         "ENV RUSTUP_PERMIT_COPY_RENAME=1",
+        "ENV TIKTOKEN_CACHE_DIR=/opt/eco-cache/tiktoken",
+        "ENV DATA_GYM_CACHE_DIR=/opt/eco-cache/tiktoken",
         "ENV PNPM_STORE_DIR=/opt/npm-cache/pnpm-store",
         "ENV npm_config_store_dir=/opt/npm-cache/pnpm-store",
         "ENV npm_config_cache=/opt/npm-cache",
@@ -3512,6 +3514,9 @@ def record_once_freeze_image(
             "--memory", os.environ.get("CWCI_GHA_JOB_MEMORY", "24g"),
             "--ulimit", "nofile=1048576:1048576",
             "-e", "RUSTUP_PERMIT_COPY_RENAME=1",
+            # Persist runtime-downloaded model/tokenizer assets (tiktoken BPE files) outside the wiped /tmp.
+            "-e", "TIKTOKEN_CACHE_DIR=/opt/eco-cache/tiktoken",
+            "-e", "DATA_GYM_CACHE_DIR=/opt/eco-cache/tiktoken",
             # Proxy-jitter hardening: more retries, longer timeouts, and fewer simultaneous sockets per install.
             "-e", "npm_config_fetch_retries=6",
             "-e", "npm_config_fetch_retry_mintimeout=20000",
@@ -5126,6 +5131,8 @@ echo "[cwci-record-once] Zero-leak assertions PASSED (orphan baseline commit=1, 
             "--change", "ENV COREPACK_ENABLE_STRICT=0",
             "--change", "ENV PIP_FIND_LINKS=/opt/wheels",
             "--change", "ENV UV_FIND_LINKS=/opt/wheels",
+            "--change", "ENV TIKTOKEN_CACHE_DIR=/opt/eco-cache/tiktoken",
+            "--change", "ENV DATA_GYM_CACHE_DIR=/opt/eco-cache/tiktoken",
             "--change", "ENV http_proxy=",
             "--change", "ENV https_proxy=",
             "--change", "ENV HTTP_PROXY=",
@@ -5634,6 +5641,8 @@ echo "[cwci-inc-repair] Thin overlay + zero-leak assertions PASSED."
             "--change", "ENV PIP_NO_INDEX=1",
             "--change", "ENV PIP_FIND_LINKS=/opt/wheels",
             "--change", "ENV UV_FIND_LINKS=/opt/wheels",
+            "--change", "ENV TIKTOKEN_CACHE_DIR=/opt/eco-cache/tiktoken",
+            "--change", "ENV DATA_GYM_CACHE_DIR=/opt/eco-cache/tiktoken",
             *(
                 [
                     "--change", f"ENV UV_DEFAULT_INDEX={ms['pypi_index']}",
