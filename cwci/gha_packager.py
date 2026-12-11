@@ -3784,7 +3784,10 @@ if /usr/bin/git rev-parse --git-dir >/dev/null 2>&1; then
           ;;
       esac
     fi
-    if [ "${{1:-}}" = "fetch" ]; then
+    if [ "${{1:-}}" = "fetch" ] || ( [ "${{CARGO_NET_OFFLINE:-}}" = "true" ] && printf '%s ' "$@" | grep -qE '(^| )fetch( |$)' ); then
+      if [ "${{CARGO_NET_OFFLINE:-}}" = "true" ] || [ "${{UV_OFFLINE:-}}" = "1" ]; then
+        exit 0
+      fi
       case " $* " in
         *origin*main*) exit 0 ;;
       esac
@@ -5277,7 +5280,10 @@ if /usr/bin/git rev-parse --git-dir >/dev/null 2>&1; then
           ;;
       esac
     fi
-    if [ "${{1:-}}" = "fetch" ]; then
+    if [ "${{1:-}}" = "fetch" ] || ( [ "${{CARGO_NET_OFFLINE:-}}" = "true" ] && printf '%s ' "$@" | grep -qE '(^| )fetch( |$)' ); then
+      if [ "${{CARGO_NET_OFFLINE:-}}" = "true" ] || [ "${{UV_OFFLINE:-}}" = "1" ]; then
+        exit 0
+      fi
       case " $* " in
         *origin*main*) exit 0 ;;
       esac
@@ -5895,7 +5901,10 @@ if /usr/bin/git rev-parse --git-dir >/dev/null 2>&1; then
           ;;
       esac
     fi
-    if [ "${{1:-}}" = "fetch" ]; then
+    if [ "${{1:-}}" = "fetch" ] || ( [ "${{CARGO_NET_OFFLINE:-}}" = "true" ] && printf '%s ' "$@" | grep -qE '(^| )fetch( |$)' ); then
+      if [ "${{CARGO_NET_OFFLINE:-}}" = "true" ] || [ "${{UV_OFFLINE:-}}" = "1" ]; then
+        exit 0
+      fi
       case " $* " in
         *origin*main*) exit 0 ;;
       esac
@@ -6558,17 +6567,36 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         if gradle_warm_cmd not in cmds:
             cmds.append(gradle_warm_cmd)
             reasons.append("gradle:offline-testClasses-cache")
-    if "No solution found when resolving dependencies for split" in ci_log:
+    if "No solution found when resolving dependencies" in ci_log:
         uv_frozen_cmd = (
+            "mkdir -p /opt/eco-cache/uv /root/.cache && ln -sfn /opt/eco-cache/uv /root/.cache/uv && "
+            "for _ul in $(find /tmp/inc_work -maxdepth 4 \\( -name uv.lock -o -name pyproject.toml \\) -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 6); do "
+            "(cd \"$(dirname \"$_ul\")\" && (UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 180 uv sync --all-packages --all-extras --all-groups --no-install-project || "
+            "UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 180 uv sync || true)) && rm -rf \"$(dirname \"$_ul\")/.venv\" 2>/dev/null || true; done && "
             "if [ -x /usr/local/bin/uv ] && [ ! -e /usr/local/bin/uv.cwci-real ] && [ \"$(head -c 2 /usr/local/bin/uv 2>/dev/null || true)\" != \"#!\" ]; then "
-            "mv /usr/local/bin/uv /usr/local/bin/uv.cwci-real && "
-            "printf '#!/bin/sh\\nif [ \"${UV_OFFLINE:-}\" = \"1\" ]; then export UV_FIND_LINKS=\"${UV_FIND_LINKS:-/opt/wheels}\"; "
-            "case \"${1:-}\" in sync|run) [ -f uv.lock ] || [ -f ../uv.lock ] && export UV_FROZEN=\"${UV_FROZEN:-1}\" ;; esac; fi\\n"
+            "mv /usr/local/bin/uv /usr/local/bin/uv.cwci-real; fi && "
+            "if [ -x /usr/local/bin/uv.cwci-real ]; then "
+            "printf '#!/bin/sh\\nif [ \"${UV_OFFLINE:-}\" = \"1\" ]; then export UV_FIND_LINKS=\"${UV_FIND_LINKS:-/opt/wheels}\" UV_CACHE_DIR=\"${UV_CACHE_DIR:-/opt/eco-cache/uv}\"; "
+            "case \" $* \" in *\" sync \"*|*\" run \"*) export UV_FROZEN=\"${UV_FROZEN:-1}\" ;; esac; fi\\n"
             "exec /usr/local/bin/uv.cwci-real \"$@\"\\n' > /usr/local/bin/uv && chmod 755 /usr/local/bin/uv; fi"
         )
         if uv_frozen_cmd not in cmds:
             cmds.append(uv_frozen_cmd)
-            reasons.append("uv:offline-frozen-shim")
+            reasons.append("uv:offline-frozen+wheel-sync")
+    if "unable to access 'https://github.com/" in ci_log and "/usr/local/bin/git' failed with exit code 128" in ci_log:
+        git_fetch_shim_cmd = (
+            "cat > /usr/local/bin/git <<'CWCI_GIT_OFF_SHIM'\n"
+            "#!/bin/sh\n"
+            "if [ \"${CARGO_NET_OFFLINE:-}\" = \"true\" ] || [ \"${UV_OFFLINE:-}\" = \"1\" ]; then\n"
+            "  for _a in \"$@\"; do [ \"$_a\" = \"fetch\" ] && exit 0; done\n"
+            "fi\n"
+            "exec /usr/bin/git \"$@\"\n"
+            "CWCI_GIT_OFF_SHIM\n"
+            "chmod 755 /usr/local/bin/git"
+        )
+        if git_fetch_shim_cmd not in cmds:
+            cmds.append(git_fetch_shim_cmd)
+            reasons.append("git:offline-checkout-fetch-shim")
     return apts[:10], cmds[:4], ", ".join(reasons[:6])
 
 
