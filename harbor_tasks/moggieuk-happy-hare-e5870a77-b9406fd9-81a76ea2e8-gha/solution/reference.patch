@@ -1,0 +1,2284 @@
+diff --git a/components/mmu_telemetry.py b/components/mmu_telemetry.py
+index 381f909..9f5756b 100644
+--- a/components/mmu_telemetry.py
++++ b/components/mmu_telemetry.py
+@@ -17,6 +17,8 @@ import uuid
+ from ..common import WebRequest, RequestType, TransportType
+ from .mmu_telemetry_store import TelemetryHistory, TelemetryRecorder, TelemetryWriter
+ 
++MAX_SUBSCRIBERS = 32
++
+ 
+ class MmuTelemetry:
+     def __init__(self, config):
+@@ -84,11 +86,11 @@ class MmuTelemetry:
+ 
+     async def subscribe(self, request):
+         conn = request.get_client_connection()
+-        if conn not in self.clients and len(self.clients) >= 32:
++        if conn not in self.clients and len(self.clients) >= MAX_SUBSCRIBERS:
+             raise self.server.error('Too many telemetry subscribers')
+-        history = request.get('history', 'latest')
+-        if history not in ('latest', 'start', 'current'):
+-            raise self.server.error('history must be latest, start or current')
++        history = request.get('history', 'start')
++        if history not in ('start', 'current'):
++            raise self.server.error('history must be start or current')
+         client = dict(after=None, history=history, inflight=None, ready=False)
+         self.clients[conn] = client
+         async with self.lock:
+diff --git a/components/mmu_telemetry_store.py b/components/mmu_telemetry_store.py
+index 4111cfb..21c00b3 100644
+--- a/components/mmu_telemetry_store.py
++++ b/components/mmu_telemetry_store.py
+@@ -20,6 +20,7 @@ import logging
+ from pathlib import Path
+ 
+ 
++# The Moonraker process cannot import extras.mmu, so this mirrors capture.apply_changes.
+ def apply_delta(state, changes):
+     for change in changes:
+         target = state
+@@ -62,20 +63,13 @@ class TelemetryHistory:
+             apply_delta(header['state'], record['changes'])
+         header.update(sequence=record['sequence'], timestamp=record['timestamp'], checkpoint=True)
+ 
+-    def read(self, after=None, limit=128, history='latest'):
++    def read(self, after=None, limit=128, history='start'):
+         if self.header is None:
+             raise ValueError('Telemetry has no initial state')
+         reset = after is None or after < self.header['sequence'] or after > self.sequence
+         header = deepcopy(self.header) if reset else None
+-        boundary = None
+         if reset and history == 'current':
+-            boundary = self.sequence + 1
+-        elif reset and history == 'latest':
+-            boundary = next((r['sequence'] for r in reversed(self.records) if r['event'] == 'toolchange'), None)
+-        if boundary is not None:
+             for record in self.records:
+-                if record['sequence'] >= boundary:
+-                    break
+                 self._advance(header, record)
+         cursor = header['sequence'] if reset else after
+         records = [header] if reset else []
+diff --git a/extras/mmu/telemetry/README.md b/extras/mmu/telemetry/README.md
+new file mode 100644
+index 0000000..b5b68f9
+--- /dev/null
++++ b/extras/mmu/telemetry/README.md
+@@ -0,0 +1,379 @@
++# Happy Hare movement telemetry
++
++## Event subscriptions
++
++`[mmu_telemetry]` is a separate Moonraker component; `mmu_server.py` retains its
++Spoolman and file-processing responsibilities. The installer links both components
++and adds `[mmu_telemetry]` to `moonraker.conf`. Existing installations need to rerun
++the installer and restart Klipper and Moonraker. No Klipper or Moonraker fork is needed.
++
++The viewer uses the same protocol with a real printer and the simulator:
++
++* `server.mmu.telemetry.subscribe` returns a first replay batch with a baseline.
++* `notify_mmu_telemetry` delivers subsequent batches in `params[0]`.
++* `server.mmu.telemetry.ack` accepts `stream_id` and `delivery_id` after the
++  consumer has applied the batch. Only one batch per subscriber is outstanding.
++* `server.mmu.telemetry.unsubscribe` stops that connection's subscription.
++
++These are authenticated Moonraker WebSocket endpoints, separate from printer
++object subscriptions. Live view subscribes only to printer objects. Telemetry
++playback subscribes to the event stream, or loads an offline file. Loading a file
++or switching to live view unsubscribes from events. Missing component errors leave
++file loading available. Simulator command execution still advances virtual time
++without servicing sockets mid-command; recorded events are delivered afterwards.
++
++Klipper's `extras/mmu/telemetry/api.py` exposes `mmu/telemetry/{subscribe,ack,unsubscribe}`.
++Moonraker owns one upstream subscription, acknowledges accepted batches, and fans
++out its own history to browsers. Browser acknowledgments only control that
++browser's delivery; they do not hold up Klipper or another browser. An acknowledgment
++means accepted into memory, not that animation or disk writes have completed.
++
++Klipper retains at most 512 committed records for delivery. Moonraker's
++`history_buffer` combines the history enable switch and its size:
++
++- `0` (default): no background history capture. While a viewer or file recorder
++  is subscribed, retain only a 128-record delivery window.
++- A positive value: retain up to that many records and capture from Klipper
++  readiness, even without a viewer. For example, `history_buffer: 6000` enables
++  a 6,000-record history. This does not enable file recording.
++
++Delivery batches contain up to 128 records. Expired
++cursors receive a replacement checkpoint instead of silently skipping records.
++The checkpoint includes the parameters and state in force at that point, including
++runtime configuration changes. Discarded motion cannot restore inferred geometry.
++
++`server.mmu.telemetry.subscribe` accepts `history: "start"` (default) or
++`history: "current"`. Start returns all *available* history, not records already
++discarded. Current returns a checkpoint of the present state without retained
++events; the viewer uses it when renewing its bounded local history. The simulator
++uses the same rules but retains its session capture for diagnostics.
++
++With both `history_buffer: 0` and `record: False`, real-printer capture begins
++with the first browser subscriber and ends when the last leaves. The first record is a freshly sampled current state,
++not cached startup configuration. It cannot recover events before capture began.
++While active, new records are delivered to subscribers at 4 Hz. The printer
++thread performs no file I/O and never waits for a browser acknowledgment.
++
++To record without an open browser, configure Moonraker:
++
++```ini
++[mmu_telemetry]
++record: True
++history_buffer: 6000
++max_log_size: 10485760
++log_backups: 5
++```
++
++Recording defaults to off. When enabled it subscribes at Klipper readiness and
++writes `logs/mmu-telemetry.jsonl` under Moonraker's data directory. Load the JSONL
++file in the viewer. Each capture session (including a Moonraker/Klipper restart)
++rotates the previous file; size rotation happens after the configured threshold
++is reached, deferring until an in-flight movement pair has completed. Files `.1` through `.5` are retained by default. Each new file begins
++with the current replay checkpoint, so it can be loaded independently. A single
++record/checkpoint or movement pair can exceed the size threshold. Rotation does not preserve an
++entire operation if it crosses the boundary.
++
++Checkpoint and file rotation logic lives in `mmu_telemetry_store.py`; its
++`TelemetryWriter` handles the dedicated worker and bounded 64-batch queue.
++The Moonraker component handles subscriptions and lifecycle only.
++Queue overflow or write failure stops recording and raises a Moonraker warning;
++it never blocks motion or silently continues a damaged recording. Recording is
++best-effort, not crash-durable: buffered records may be lost if the process exits
++abruptly.
++
++Tests: the telemetry stream, adapters, store, WebUI bridge and browser transport
++suites cover checkpoints, edited configuration, rotation, per-client backpressure,
++cleanup and reconnects.
++
++## Structured movement telemetry
++
++MMU commands and macros invoked through `wrap_gcode_command` observe
++`G1` commands with nonzero extrusion. Outside active printing, console and other
++unscoped G1 extrusion is also observed, including while paused. Each produces one movement pair with
++`source=mmu_gcode`, resolved E distance, extruder name and calling context.
++`label` describes known moves such as final-load retraction; `commandline` retains
++the original G1 text. Unannotated moves use that text as their label.
++Absolute/relative extrusion, coordinate resets and flow overrides are respected.
++During active printing, only the owning MMU execution context is observed;
++ordinary print moves, `G0`, and arc-generated segments are excluded. A permanent
++G1 wrapper is installed once at Klipper readiness, retaining the previous handler.
++Unscoped printing moves and calls without subscribers immediately delegate without
++reading coordinates. Scopes never change command registration, and errors always
++clear their ownership state. Unscoped console events have an empty `context`.
++
++These outcomes have `status=submitted`: positions describe accepted commands,
++not measured physical completion. Estimated duration excludes acceleration and
++queue planning. XYZ is used only to estimate the extrusion rate for coordinated
++moves; XYZ positions are not included in these events. Existing MMU movement
++operations suppress duplicate G1 events.
++
++The simulator records physical extruder and synced motor steps for G-code and
++MMU moves, independently of filament grip. Coordinate resets and saved-state
++restoration do not count as motion. This lets Happy Hare measure real macro
++retraction and calculate cut fragments without test-only step-count adjustments.
++
++The viewer does not record individual filament or stepper samples. Model updates
++still maintain filament positions and motor totals for movement snapshots.
++
++Simulator macros that use simplified effects still produce modeled movement;
++individual G1 events require an executed macro body. The console executes the
++reference purge, `_MMU_CUT_TIP`, and `_MMU_FORM_TIP` bodies and their helpers, so
++extrusion, retraction, push-back, and cooling moves are recorded individually with
++G1 trace pills. The real cut motion helper emits `_MMU_TELEMETRY EVENT="cut"`
++after blade contact and `_MMU_TELEMETRY EVENT="release"` after withdrawing the
++blade. These commands only add ordered telemetry annotations: no motion, waits,
++or MMU state changes. Without subscribers they return without emitting a record.
++The existing `_MMU_EVENT EVENT="filament_cut"` still handles operational counting.
++
++Both a printer and the simulator emit the same `cut` and `release` records with
++unit, gate, cutter identity, and configured blade position. The simulator consumes
++CUT to shorten its modeled filament; the viewer holds the blade through the rip
++until RELEASE. It no longer identifies cutter contact from coordinates or speed. The
++post-unload cutter is not covered by these hooks. The general unit-test harness
++retains its simplified macro effects.
++
++The viewer holds the severed fragment until an advancing filament end pushes it.
++A withdrawn nozzle tip has a schematic cone and approximately 15mm hair; cutting
++transfers that shape to the fragment and leaves the attached end square. Residual
++melt stays at the nozzle. These shapes are illustrations, not measured tip geometry.
++
++
++Happy Hare emits structured records directly in `move_filament()`, after
++resolving speed/acceleration and gate overrides.
++The stream is independent of the selected log level and works without the viewer.
++TRACE (3) is the highest console and file log level. Existing configurations using
++level 4 must change to 3. File logging still accepts -1 to disable it. Low-level
++pin timing and drive-sync decisions use TRACE; motion details use telemetry.
++
++Selector commands emit `selector_movement_start` / `selector_movement_outcome`
++pairs with unit, selector type, actuator and move ID. Stepper records include
++resolved speed/acceleration, requested and actual travel, and homing results.
++Rail homing is one compound operation including retract/rehome, with trigger
++travel separate from its rebased final position. Servo records include requested
++angle or pulse width and duration; their outcome means submitted, not measured
++mechanical completion. Errors are recorded before being propagated. The viewer
++shows these diagnostics under **Show internal updates**, without treating selector
++travel as filament movement.
++
++Use **Save telemetry** in the viewer for simulator captures, or enable Moonraker
++recording as described above. Source callbacks remain available via
++`mmu.movement_telemetry.subscribe(callback)`; callbacks must not block the printer
++thread. A failing callback is detached and logged without aborting motion.
++
++Every record has `schema: happy_hare.motion`, `version: 1`, `session_id`,
++`sequence`, `move_id`, `event` and a reactor-monotonic `timestamp` in seconds.
++Pair records by session and move ID, not by adjacent lines:
++
++- `movement_start`: source/label, unit/gate, motor mode and stepper names,
++  signed requested distance (`requested_mm`), resolved feed speed (`speed_mm_s`),
++  acceleration (`acceleration_mm_s2`, null for toolhead-managed acceleration),
++  drive position/reference, homing endstop/trigger state, wait flag and sensor
++  observations. Speed is a commanded setpoint, not instantaneous measured speed.
++- `movement_outcome`: controller-reported `actual_mm`, end drive position,
++  `homed`, encoder-measured travel and discrepancy, sensor observations,
++  `elapsed_s`, error and status. Status distinguishes `submitted` from
++  `completed` (homing or drained queue), `not_homed`, `error` and `incomplete`.
++  Exceptional exits always close an emitted start; unavailable results are null.
++  Rejected requests that never reach movement dispatch do not emit a start.
++
++The console emits a `filament_pos_snapshot` after boot. Movement starts/outcomes
++also include `filament_pos` and its readable name, so recording mid-session still
++establishes the logical starting state. `filament_pos_changed` records previous
++and new states (including silent changes), unit and gate; repeated assignments
++are suppressed. This is Happy Hare's discrete progress state, not a millimetre
++coordinate. The viewer displays it alongside the tip position.
++
++The viewer has two independent modes, identified at the top left. Simulator
++connections default to telemetry playback; other connections default to live view.
++Explicit mode choices survive reconnects. To open a recording, select telemetry
++playback and use **Load telemetry**:
++
++- **Live view** uses Moonraker object queries/subscriptions only. It smoothly
++  follows `mmu.filament_pos` and `mmu.bowden_progress`; transitions are cosmetic,
++  not a reconstruction of motor travel. Heater targets, encoder readings,
++  proportional buffer values and sensor states update directly from subscriptions.
++- **Telemetry playback** uses only the loaded JSON/JSONL recording, or the
++  simulator's piped telemetry stream. Current printer status never changes an
++  old recording. Playback controls and the movement trace appear in this mode.
++  While following the stream at rest (not paused, not animating, no move in
++  progress) the viewer also subscribes to `mmu.sensors` and shows those readings
++  on the live end, so a sensor toggled or triggered while idle appears at once
++  instead of at the next event (`overlay.js`). Nothing else is overlaid, and the
++  next event carries the same values.
++
++The Settings panel accepts a printer/simulator URL (default: the server hosting
++this viewer). The parameter editor and Toolhead Config panel work on a real printer
++because they only send `MMU_TEST_CONFIG` and `SET_GCODE_VARIABLE`; the Buffer and Encoder
++panels, which set object attributes directly, are simulator-only.
++
++Live view needs no Happy Hare specific configuration object. `live-config.js`
++builds the machine description from state Klipper already publishes:
++
++- `configfile.settings` for startup configuration: units, gates, selector type,
++  toolhead, encoder and buffer, and every parameter section.
++- `mmu.config_changes`, a dictionary of values changed since startup by
++  `MMU_TEST_CONFIG`, keyed by config section then parameter. It is empty until
++  something is edited, and overrides the startup value.
++- `save_variables` for calibration such as bowden lengths.
++- `mmu.sensors` for the active sensors (short names, requalified by the viewer),
++  plus the existing `mmu_extruder`, `mmu_encoder` and proportional sensor objects.
++
++Live view is approximate by design: it has no homing, grip or inactive-sensor state.
++Telemetry mode carries those. In telemetry the same edits arrive as `state_delta`
++records, produced from a `config_changed` event emitted where the parameter changes,
++so recordings are replayable without a printer. The session baseline holds each full
++parameter set once; it is not re-read per event.
++
++`live-state.js` adapts subscriptions without retaining history; `telemetry.js`
++reduces recordings. Both use `scene-state.js` for scene geometry and share the SVG
++components. New movement recordings omit heater target changes; old recordings
++containing these fields remain readable. Run the live browser regression with
++`node --test viewer/live.browser.mjs` using the same Playwright/Chrome
++settings as the spool browser test below.
++
++The **Toolhead Config** panel appears when the machine has a toolhead section. A toolhead shared
++by several units is listed once with those units, and edits are sent as `MMU_TEST_CONFIG`.
++
++Buffers and encoders are simulator objects whose settings are not `MMU_TEST_CONFIG` parameters,
++so they are edited from the simulator console instead of the viewer. `/buffer [NAME] [RANGE=mm]
++[MAXRANGE=mm] [SPRING=none|tension|neutral|compression]` changes a buffer (and rebuilds its
++physical model, keeping the filament where it is); `/encoder [NAME] [RESOLUTION=mm] ...` changes an
++encoder's runtime numeric settings, never pins or MCU sampling. NAME is the object's own name,
++which can differ from its unit and may be shared; it can be omitted when there is only one. With
++no values the command prints the current ones. Each edit emits one `sim_settings_changed` event, so
++the change is committed to the telemetry stream at once; reload the viewer to see it. Restart
++restores the profile defaults.
++Each selector movement (the stepper moving the carriage, the servo changing grip, rail homing) is a
++visible step with its own **selector** pill, paired from the `selector_movement_start` and
++`selector_movement_outcome` records. Like a filament move it is anchored at the start of the move
++(the sequence and time of the start record), carries the outcome data, and its completion is an internal
++marker; an unfinished start is held back until its outcome arrives. It has no animation of its own and no
++artificial delay. While it
++plays, or when you step onto it, the notice box shows a summary such as
++`Selector: Positioning selector 4.2 → 46.2 mm (0.19s)`. After a stepper move the next step is normally the
++gate change, which still owns the rack-slide animation: the box stays up through the slide, with
++`· Gate 0 → 2` added, and until you leave that gate change. The notice is blue with an "i", unlike the amber
++"!" warnings, and a sensor warning always keeps the warning look. A selector pair inside a filament move
++stays internal, and a lone servo move is not left behind while following the stream at rest.
++Configuration changes are included in telemetry. **Show internal updates** also
++adds expandable raw telemetry details to each trace entry; movements expose both
++the start and outcome messages without changing playback selection.
++
++Sensor observations are full name-to-state maps at movement start and outcome:
++true means triggered, false means clear, null means disabled. Absent sensors are
++not listed. These are controller observations, not timestamped transitions inside
++a move. The viewer estimates intervening crossings from geometry and preserves
++recorded endpoint states.
++
++Viewer snapshots retain `raw_state`/`raw_before` separately from displayed states.
++A forward move with stationary extruder motors stops the displayed tip at the
++configured gear position, while motor travel continues. The calibrated Bowden endpoint is the extruder gear position;
++`toolhead_entry_to_extruder` locates the entry sensor upstream of it. Clear enabled presence
++sensors bound occupied filament; buffer and encoder sensors are excluded. The
++source does not report a continuous physical tail coordinate, so runout-tail
++geometry is not reconstructed. These are
++visual constraints: they do not change simulator physics, homing results or source
++telemetry. Extruder-fed travel beyond the configured nozzle accumulates as
++`extruded_mm` and grows a shaded purge coil. Retraction leaves deposited filament
++in place and recovering that retraction does not count as new extrusion. The
++recorded amount is input-filament length. The nozzle selector converts it to an
++equivalent round strand using `length * (1.75 / nozzle_diameter)^2`, defaulting to
++0.4mm, for the purge animation and strand-length label.
++The non-modeled nozzle exit fills downward over 0.5 seconds after the true tip
++reaches zero. Purged material blends to the incoming color over the next 2mm of
++extrusion; waiting or retracting does not recolor material already deposited.
++
++Coil size and blending are schematic, not a melt-flow model. A full coil falls
++behind the lower screen and the next coil starts growing. Any actual extruder
++retraction detaches accumulated purge within that movement's animation; gear-only
++retraction does not. There is no separate purge-release animation event.
++The final standalone-load G1 is annotated **Final load retraction**, without a
++separate notification. `retracted_length_changed` records persisted
++per-extruder changes. Extrusion totals remain cumulative across releases. Startup snapshots include `filament` context with the
++configured residual, persisted per-extruder fragment length and retained color,
++the selected gate color and persisted `retracted_length`. Missing colors are neutral gray. Retained material
++is drawn at the nozzle and blends toward incoming color as material is extruded. Missing sensors supply no positional evidence.
++
++State records share the same versioned stream and sequence numbers:
++
++- `gate_changed` records previous/new gates and the selected unit, once per
++  change. The viewer animates selection using captured per-gate colors.
++- `filament_pos_changed` records the previous/new logical filament state and its
++  name; the viewer displays these with a **state changed** pill.
++- `drive_sync_changed` reports a successful
++  drive mode change, with previous/new numeric modes and names and drive identity.
++  Repeating the current mode does not emit another change.
++- `espooler_started` covers continuous operation and bursts, with unit, gate,
++  direction, requested/scaled output power and PWM/digital mode. A start while
++  running replaces the previous direction/power setting.
++- `espooler_stopped` marks the return to zero output, including burst completion
++  or cancellation. Arming print assist without motor activity emits neither event.
++  Repeated unchanged operations and rejected requests do not emit events.
++  Power values are fractions, not percentages. These records describe accepted
++  controller commands, not measured spool rotation or physical queue completion.
++
++`toolchange` marks the start of `MMU_CHANGE_TOOL`, `MMU_LOAD`, and
++`MMU_UNLOAD`, including the initiating command line and current tool/gate.
++The viewer’s previous/next toolchange buttons navigate these markers; the
++previous button returns to the current operation’s start before moving to an
++earlier operation. Older recordings without markers disable these buttons.
++
++State records carry the active `move_id` when emitted inside a started movement,
++otherwise null. They do not open or close movement pairs. The viewer retains them
++in its raw telemetry export. Gate, filament-position, and espooler changes also appear
++in the movement trace. Espooler records update spool direction and activity without
++adding a timed movement; diagnostic sync updates remain internal. Idle gear stepper
++disable messages use TRACE.
++
++`elapsed_s` measures time between source callbacks, including waits and simulator
++pacing; it is not a physical motion-duration measurement. Drive travel is not proof
++of physical filament movement, and a submitted move is not proof of completion.
++Encoder travel is reported separately for that reason. Origin changes are not
++filament travel; before/after drive positions share the stated reference.
++
++The browser consumes these pairs and derives animation snapshots locally. The
++console bridge captures source records without wrapping movement methods or
++observing simulator geometry. `SourceViewer` owns capture and parameter controls;
++the JavaScript replay tests cover derived animation behavior.
++**Save motion telemetry** now downloads the compact v2 capture as JSONL.
++The stream's first `session` record contains the schema, session identity and a baseline of relevant
++MMU/machine state, calibration, sensors and toolhead macro dimensions. Later
++`state_delta` records contain changed leaves only and precede the source event
++that observed them. Paths are arrays of keys; `remove: true` deletes a value,
++whereas `value: null` explicitly stores an unknown value. Edits that cancel before
++the next event are omitted. A change that raises no event of its own is captured by the
++snapshot taken at the next event, or by the stream's idle tick (every 0.25 s while no
++move is in progress), whichever comes first, and is stamped with that time. A new session or
++expired cursor requires a reset.
++
++`extras/mmu/telemetry/capture.py` owns this capture independently of the
++simulator. Create `TelemetryCapture(mmu)` on the printer thread after readiness;
++call `close()` when capture ends. Reads return detached copies. Source subscribers still receive the existing v1 callback
++records. The recorder removes their repeated schema/session fields on export.
++
++History is bounded. When an incremental cursor expires, `reset: true` accompanies
++a replacement session baseline with `checkpoint: true`. That baseline restores
++printer facts, but discarded movements cannot restore previously inferred purge
++or fragment geometry; a consumer must restart its inference at that checkpoint.
++Streamed and offline playback use only these captured facts and events. Neither loads
++current printer settings to interpret old movement.
++
++Coverage includes `move_filament()`, MMU-owned G1 extrusion, and explicit cutter
++hooks, plus selector stepper and servo diagnostics. Simplified modeled macro
++effects without source events are not animation inputs. The simulator and
++real-printer WebSocket transports supply the same capture format.
++The legacy simulator HTTP endpoint remains available for capture diagnostics.
++
++Tests: `make test UT=test_mmu_movement_telemetry.py` and
++`node --test viewer/*.test.mjs`, plus the capture and viewer suites.
++The replay fixtures under `viewer/fixtures/` were captured with `ercf_vvd`
++and `emu` console profiles using `MMU_LOAD`, `MMU_UNLOAD`, then `MMU_LOAD`.
++They contain source records only. Tests compare batched live reduction with JSONL
++loading and exercise every interpolated movement endpoint.
++
++The optional spool browser regression compares retained SVG updates with fresh
++renders across styles, fill levels, viewing angles, and rotation. With Playwright
++and Chromium available, run `node --test viewer/spool.browser.mjs`.
++Set `PLAYWRIGHT_MODULE` to its module path and `CHROME_PATH` to a Chrome executable
++when using external installations. It also checks that motion preserves geometry
++nodes and unchanged props do not write to the DOM.
+diff --git a/extras/mmu/telemetry/api.py b/extras/mmu/telemetry/api.py
+index 228e3d7..2b9f7b9 100644
+--- a/extras/mmu/telemetry/api.py
++++ b/extras/mmu/telemetry/api.py
+@@ -35,8 +35,7 @@ class TelemetryAPI:
+         def send(batch):
+             conn.send(dict(template, params=dict(subscription_id=token, batch=batch)))
+         try:
+-            batch = self.stream.subscribe(key, send, conn.is_closed,
+-                request.get_int('after', None), request.get_str('stream_id', None))
++            batch = self.stream.subscribe(key, send, conn.is_closed)
+         except ValueError as exc:
+             raise request.error(str(exc))
+         request.send(batch)
+diff --git a/extras/mmu/telemetry/capture.py b/extras/mmu/telemetry/capture.py
+index d33d8ca..188f8bd 100644
+--- a/extras/mmu/telemetry/capture.py
++++ b/extras/mmu/telemetry/capture.py
+@@ -15,10 +15,8 @@
+ # This file may be distributed under the terms of the GNU GPLv3 license.
+ #
+ import collections
+-import itertools
+ import copy
+ import math
+-import threading
+ 
+ 
+ def plain(value):
+@@ -210,7 +208,6 @@ A rolling baseline keeps bounded exports usable after older records expire.
+         self.telemetry = mmu.movement_telemetry
+         self.state_provider = ReplayState(mmu)
+         self.limit = limit
+-        self.lock = threading.Lock()
+         self.records = collections.deque()
+         self.sequence = 0
+         self.state = copy.deepcopy(self.state_provider())
+@@ -238,12 +235,11 @@ A rolling baseline keeps bounded exports usable after older records expire.
+         else:
+             record = {key: value for key, value in source.items()
+                       if key not in ('schema', 'version', 'session_id', 'sequence')}
+-        with self.lock:
+-            if delta:
+-                self._append(dict(event='state_delta', timestamp=source['timestamp'], changes=delta))
+-                self.state = copy.deepcopy(current)
+-            if record:
+-                self._append(record)
++        if delta:
++            self._append(dict(event='state_delta', timestamp=source['timestamp'], changes=delta))
++            self.state = copy.deepcopy(current)
++        if record:
++            self._append(record)
+ 
+     def sync(self):
+         """Commit state that settled after the last event (a servo gripping, say), once nothing is moving"""
+@@ -252,9 +248,8 @@ A rolling baseline keeps bounded exports usable after older records expire.
+         current = self.state_provider()
+         delta = changes(self.state, current)
+         if delta:
+-            with self.lock:
+-                self._append(dict(event='state_delta', timestamp=self.telemetry.reactor.monotonic(), changes=delta))
+-                self.state = copy.deepcopy(current)
++            self._append(dict(event='state_delta', timestamp=self.telemetry.reactor.monotonic(), changes=delta))
++            self.state = copy.deepcopy(current)
+ 
+     def _append(self, record):
+         self.sequence += 1
+@@ -267,33 +262,22 @@ A rolling baseline keeps bounded exports usable after older records expire.
+             self.baseline_time = expired['timestamp']
+ 
+     def read(self, after=None, limit=None, history="start"):
+-        with self.lock:
+-            reset = after is None or after < self.baseline_sequence or after > self.sequence
+-            records = [dict(schema='happy_hare.motion', version=1, event='session',
+-                            session_id=self.telemetry.session_id,
+-                            sequence=self.baseline_sequence, timestamp=self.baseline_time,
+-                            checkpoint=self.baseline_sequence > 0, state=copy.deepcopy(self.baseline))] if reset else []
+-            boundary = None
+-            if reset and history == 'current':
+-                boundary = self.sequence + 1
+-            elif reset and history == 'latest':
+-                boundary = next((r['sequence'] for r in reversed(self.records)
+-                                 if r['event'] == 'toolchange'), None)
+-            if boundary is not None:
+-                for record in self.records:
+-                    if record['sequence'] >= boundary:
+-                        break
+-                    if record['event'] == 'state_delta':
+-                        apply_changes(records[0]['state'], record['changes'])
+-                    records[0].update(sequence=record['sequence'], timestamp=record['timestamp'], checkpoint=True)
+-            remaining = None if limit is None else max(0, limit - len(records))
+-            if reset or after != self.sequence:
+-                records.extend(itertools.islice((record for record in self.records
+-                    if (reset and (boundary is None or record['sequence'] >= boundary))
+-                    or (not reset and record['sequence'] > after)), remaining))
+-            response = dict(schema='happy_hare.motion', version=1,
+-                            session_id=self.telemetry.session_id,
+-                            reset=reset, records=records)
+-        # Committed records are replaced, never mutated.
+-        # Only the rolling baseline needs copying while the producer is locked.
++        """Records after the cursor; a stale or missing cursor restarts at the baseline.
++        history='current' folds everything recorded so far into that baseline instead of replaying it."""
++        reset = after is None or after < self.baseline_sequence or after > self.sequence
++        header = dict(schema='happy_hare.motion', version=1, event='session',
++                      session_id=self.telemetry.session_id,
++                      sequence=self.baseline_sequence, timestamp=self.baseline_time,
++                      checkpoint=self.baseline_sequence > 0, state=copy.deepcopy(self.baseline))
++        if reset and history == 'current':
++            for record in self.records:
++                if record['event'] == 'state_delta':
++                    apply_changes(header['state'], record['changes'])
++                header.update(sequence=record['sequence'], timestamp=record['timestamp'], checkpoint=True)
++            pending = []
++        else:
++            pending = [record for record in self.records if reset or record['sequence'] > after]
++        records = ([header] if reset else []) + pending
++        response = dict(schema='happy_hare.motion', version=1, session_id=self.telemetry.session_id,
++                        reset=reset, records=records if limit is None else records[:limit])
+         return copy.deepcopy(response)
+diff --git a/extras/mmu/telemetry/stream.py b/extras/mmu/telemetry/stream.py
+index cfdd536..26d997a 100644
+--- a/extras/mmu/telemetry/stream.py
++++ b/extras/mmu/telemetry/stream.py
+@@ -11,9 +11,12 @@
+ #
+ # This file may be distributed under the terms of the GNU GPLv3 license.
+ #
++import logging
+ import uuid
+ from .capture import TelemetryCapture
+ 
++MAX_SUBSCRIBERS = 32
++
+ 
+ class TelemetryStream:
+     def __init__(self, mmu, capture=None):
+@@ -34,14 +37,13 @@ class TelemetryStream:
+         for client in self.clients.values():
+             client.update(after=None, inflight=None)
+ 
+-    def subscribe(self, key, send, closed, after=None, stream_id=None, history="start"):
+-        if key not in self.clients and len(self.clients) >= 32:
++    def subscribe(self, key, send, closed, history="start"):
++        if key not in self.clients and len(self.clients) >= MAX_SUBSCRIBERS:
+             raise ValueError('Too many telemetry subscribers')
+         if self.capture is None:
+             self.capture = TelemetryCapture(self.mmu, limit=512)
+             self.stream_id = uuid.uuid4().hex
+-        client = dict(send=send, closed=closed, after=after if stream_id == self.stream_id else None,
+-                      inflight=None, history=history)
++        client = dict(send=send, closed=closed, after=None, inflight=None, history=history)
+         self.clients[key] = client
+         return self._batch(client)
+ 
+@@ -84,6 +86,7 @@ class TelemetryStream:
+                     try:
+                         client['send'](batch)
+                     except Exception:
++                        logging.exception('MMU telemetry subscriber dropped')
+                         self.unsubscribe(key)
+ 
+     def close(self):
+diff --git a/test/README.md b/test/README.md
+index f4829ee..10a5ad9 100644
+--- a/test/README.md
++++ b/test/README.md
+@@ -580,502 +580,13 @@ make console ARGS='--profile boxturtle --script /tmp/job.txt'
+ 
+ ### Integrated live viewer
+ 
+-`make console` also serves a live visual viewer on the same local web API. Open
+-`http://127.0.0.1:7125/sim/viewer/`, or use the address printed in the console
+-banner if another port was selected. No separate server or JavaScript build is
+-required. `--no-serve` disables both the viewer and the existing API.
+-
+-The viewer itself is a standalone application in the top-level `viewer/` folder (see
+-`viewer/README.md`); the simulator only hosts it, so a test setup needs nothing else.
+-
+-The diagram follows the console session, including commands typed at the terminal
+-or sent from the browser. It shows the MMU and extruder gears, a compressed Bowden
+-path, configured switches and encoder/buffer state. Animation is reconstructed
+-from Happy Hare source telemetry in `viewer/telemetry.js`; it never reads the
+-simulator's filament coordinates or stepper-observer hooks. This is a schematic
+-interpretation of commanded motion and sensor observations, not a melt simulation.
+-Most macro bodies retain the harness's recorded-only behavior described below.
+-
+-The trace records MMU gear/extruder moves, MMU-owned G1 extrusion, cutter hooks,
+-toolchange markers, filament state changes and relevant configuration edits.
+-Selector motion and simulator-only macro fallbacks do not create animation steps. Logical movement records are published when each move completes, with start/end
+-states, actual travel and homing outcome. The viewer queues and interpolates them.
+-Acknowledged WebSocket batches preserve event order even when the simulator
+-delivers them after a command returns. Socket reader threads never enter the reactor. Pacing (`--pace`) makes
+-long moves easier to follow. Instant operations can finish before the browser's
+-next refresh, but their events remain available for replay.
+-
+-**Previous**, **Next** and the timeline inspect captured state without rewinding
+-Happy Hare itself and stop automatic playback. **Play** animates the backlog and
+-then follows live events. While playing, that button becomes **Pause**, which
+-finishes the current step before stopping. **End, go live** skips the backlog.
+-**Show internal updates** reveals expandable diagnostic rows in Movement trace.
+-These retain their source sequence numbers but are skipped by playback, the
+-previous/next buttons and the timeline. Updates observed during a move are shown
+-for inspection without applying them to the preceding step.
+-
+-Playback uses the resolved feed speed in the source telemetry, independently of
+-console pacing. Bowden time compression is off by default: the path is drawn
+-shorter but takes distance/speed time. The optional compression checkbox shortens
+-fast transfers in proportion to the drawing. The trace shows feed speed and marks
+-compressed transfers. Very short moves have a 120 ms visibility minimum;
+-retractions that release purge have a 650 ms minimum so the drop remains visible.
+-Acceleration is recorded but is not reproduced by the linear playback.
+-
+-Parking is schematic: the sign of `gate_parking_distance` selects a small fixed
+-gap before or after the drawn exit endstop. Encoder-homed gates park a small
+-fixed distance before the encoder; encoder homing records `homing_overshoot_mm` for the displayed overshoot.
+-Final visual positioning obeys active presence sensors: clear sensors limit
+-forward travel, and triggered sensors limit withdrawal unless a detached fragment
+-explains the reading. Contradictory moves hold at the last safe position and show
+-a **!** with sensor details. Disabled sensors provide no constraint.
+-
+-Ordinary presence sensors switch as the interpolated filament crosses their
+-location. Recorded states are authoritative at movement endpoints; disabled or
+-overridden sensors are not inferred from geometry. Buffer travel is inferred from
+-motor differences, constrained by its configured spring, travel limits and sensor
+-readings. Proportional readings and successful buffer homing establish its position;
+-equal synced travel preserves that position. Encoder labels update at move endpoints.
+-
+-**Save telemetry** exports the bounded source recording as JSONL. **Load telemetry**
+-opens that JSONL (or a JSON array/envelope of records) with the same replay reducer
+-used live. Loading starts paused at the beginning. Printer controls are disabled,
+-live updates cannot overwrite the file, and playback stops at its end. The viewer
+-continues working if the simulator disconnects after the page has loaded.
+-**Return to live** reconnects to the current capture. Files require a v2 session
+-snapshot; older motion-only JSONL and diagnostic trace files cannot be loaded.
+-
+-The parameter editor works on the simulator and on a printer. Every edit is sent through
+-`printer.gcode.script` as `MMU_TEST_CONFIG` (or `SET_GCODE_VARIABLE` for macro variables),
+-so Happy Hare's own validation and change callbacks apply and the edit appears in
+-telemetry as a configuration change. The simulator lists parameters from the parameter
+-specifications and guards (including calibration where available). On a printer the list
+-is built from `configfile.settings` and `mmu.config_changes`: the machine and unit
+-parameter sections, and `toolhead_*` values; macro variables come from the macro
+-definitions in `configfile.config`. Types are inferred from the values, and invalid input is
+-rejected by the command itself. Hardware is not editable in this panel. Loaded macro tuning variables
+-appear under separate macro-name headers and are applied with `SET_GCODE_VARIABLE`.
+-Enter Python literals (for example `52`, `True`, or `[1, 2]`). Output variables,
+-saved state, and variables assigned by macro bodies are excluded from the editor.
+-The value type must stay compatible with the existing value.
+-
+-Expand **Sensor and device readout** and click a sensor to enable or disable it.
+-Sensor toggles operate at the live end of the trace; use **End — follow live**
+-first when inspecting history. These use `MMU_SENSORS`, including its persistence
+-within the temporary simulator session.
+-
+-Each captured state includes its runtime settings, editable macro variables,
+-sensor enablement, and drawing geometry. Changes appear as a **config** entry
+-before the next activity, so playback applies the recorded blade position and
+-sensor states before continuing. Returning to the beginning restores the initial
+-illustration without changing the running simulator. Parameter edits (`MMU_TEST_CONFIG`)
+-are reported at once, each as its own entry. Edits that raise no event (macro variables,
+-sensor off/on) are captured by the next event's snapshot, like all other MMU state, so a
+-change undone before then leaves no entry. Exported traces include these settings and
+-configuration boundaries.
+-
+-Choose a built-in console profile and select **Restart with profile** to boot a
+-fresh session. Alternatively, upload the installed configuration directory with
+-one `printer.cfg` and its `mmu/` tree. This uses the existing installed-profile
+-loader and its include ordering; it is not a new config interpreter. Files are
+-copied to temporary storage, and the original files are never modified. As with
+-`--profile`, saved variables are not imported. A failed boot attempts to restore
+-the preceding profile to its initial state. Restart clears the capture and any
+-runtime adjustments, so export the trace first if it is needed.
+-
+-Tests: `make test UT=test_mmu_live_viewer.py`, plus the console, web API and motion
+-suites. Browser verification should exercise a runtime edit, paced loading,
+-inspection while new events arrive, returning to live, profile restart and config
+-upload. The web API remains a local development tool, not a public service.
+-
+-The simulator's `extruder_entry` geometry coordinate denotes the extruder gears.
+-Calibrated Bowden length runs from the gate homing point to those gears.
+-`toolhead_entry_to_extruder` places the optional entry sensor upstream of the gears;
+-it does not extend the Bowden or move the buffer's compression contact point.
+-
+-### Telemetry event subscriptions
+-
+-`[mmu_telemetry]` is a separate Moonraker component; `mmu_server.py` retains its
+-Spoolman and file-processing responsibilities. The installer links both components
+-and adds `[mmu_telemetry]` to `moonraker.conf`. Existing installations need to rerun
+-the installer and restart Klipper and Moonraker. No Klipper or Moonraker fork is needed.
+-
+-The viewer uses the same protocol with a real printer and the simulator:
+-
+-* `server.mmu.telemetry.subscribe` returns a first replay batch with a baseline.
+-* `notify_mmu_telemetry` delivers subsequent batches in `params[0]`.
+-* `server.mmu.telemetry.ack` accepts `stream_id` and `delivery_id` after the
+-  consumer has applied the batch. Only one batch per subscriber is outstanding.
+-* `server.mmu.telemetry.unsubscribe` stops that connection's subscription.
+-
+-These are authenticated Moonraker WebSocket endpoints, separate from printer
+-object subscriptions. Live view subscribes only to printer objects. Telemetry
+-playback subscribes to the event stream, or loads an offline file. Loading a file
+-or switching to live view unsubscribes from events. Missing component errors leave
+-file loading available. Simulator command execution still advances virtual time
+-without servicing sockets mid-command; recorded events are delivered afterwards.
+-
+-Klipper's `extras/mmu/telemetry/api.py` exposes `mmu/telemetry/{subscribe,ack,unsubscribe}`.
+-Moonraker owns one upstream subscription, acknowledges accepted batches, and fans
+-out its own history to browsers. Browser acknowledgments only control that
+-browser's delivery; they do not hold up Klipper or another browser. An acknowledgment
+-means accepted into memory, not that animation or disk writes have completed.
+-
+-Klipper retains at most 512 committed records for delivery. Moonraker's
+-`history_buffer` combines the history enable switch and its size:
+-
+-- `0` (default): no background history capture. While a viewer or file recorder
+-  is subscribed, retain only a 128-record delivery window.
+-- A positive value: retain up to that many records and capture from Klipper
+-  readiness, even without a viewer. For example, `history_buffer: 6000` enables
+-  a 6,000-record history. This does not enable file recording.
+-
+-Delivery batches contain up to 128 records. Expired
+-cursors receive a replacement checkpoint instead of silently skipping records.
+-The checkpoint includes the parameters and state in force at that point, including
+-runtime configuration changes. Discarded motion cannot restore inferred geometry.
+-
+-`server.mmu.telemetry.subscribe` accepts `history: "latest"` (default) or
+-`history: "start"`. Latest starts immediately before the most recent retained
+-load/unload/toolchange marker, with a reconstructed session checkpoint. Start
+-returns all *available* history, not records already discarded. The viewer always
+-requests `start` when connecting to a stream. The simulator uses the same
+-selection rules but retains its session capture for diagnostics. Internal
+-`history: "current"` requests a current checkpoint without retained events; the
+-viewer uses this when renewing its bounded local history.
+-
+-With both `history_buffer: 0` and `record: False`, real-printer capture begins
+-with the first browser subscriber and ends when the last leaves. The first record is a freshly sampled current state,
+-not cached startup configuration. It cannot recover events before capture began.
+-While active, new records are delivered to subscribers at 4 Hz. The printer
+-thread performs no file I/O and never waits for a browser acknowledgment.
+-
+-To record without an open browser, configure Moonraker:
+-
+-```ini
+-[mmu_telemetry]
+-record: True
+-history_buffer: 6000
+-max_log_size: 10485760
+-log_backups: 5
+-```
+-
+-Recording defaults to off. When enabled it subscribes at Klipper readiness and
+-writes `logs/mmu-telemetry.jsonl` under Moonraker's data directory. Load the JSONL
+-file in the viewer. Each capture session (including a Moonraker/Klipper restart)
+-rotates the previous file; size rotation happens after the configured threshold
+-is reached, deferring until an in-flight movement pair has completed. Files `.1` through `.5` are retained by default. Each new file begins
+-with the current replay checkpoint, so it can be loaded independently. A single
+-record/checkpoint or movement pair can exceed the size threshold. Rotation does not preserve an
+-entire operation if it crosses the boundary.
+-
+-Checkpoint and file rotation logic lives in `mmu_telemetry_store.py`; its
+-`TelemetryWriter` handles the dedicated worker and bounded 64-batch queue.
+-The Moonraker component handles subscriptions and lifecycle only.
+-Queue overflow or write failure stops recording and raises a Moonraker warning;
+-it never blocks motion or silently continues a damaged recording. Recording is
+-best-effort, not crash-durable: buffered records may be lost if the process exits
+-abruptly.
+-
+-Tests: the telemetry stream, adapters, store, WebUI bridge and browser transport
+-suites cover checkpoints, edited configuration, rotation, per-client backpressure,
+-cleanup and reconnects.
+-
+-### Structured movement telemetry
+-
+-MMU commands and macros invoked through `wrap_gcode_command` observe
+-`G1` commands with nonzero extrusion. Outside active printing, console and other
+-unscoped G1 extrusion is also observed, including while paused. Each produces one movement pair with
+-`source=mmu_gcode`, resolved E distance, extruder name and calling context.
+-`label` describes known moves such as final-load retraction; `commandline` retains
+-the original G1 text. Unannotated moves use that text as their label.
+-Absolute/relative extrusion, coordinate resets and flow overrides are respected.
+-During active printing, only the owning MMU execution context is observed;
+-ordinary print moves, `G0`, and arc-generated segments are excluded. A permanent
+-G1 wrapper is installed once at Klipper readiness, retaining the previous handler.
+-Unscoped printing moves and calls without subscribers immediately delegate without
+-reading coordinates. Scopes never change command registration, and errors always
+-clear their ownership state. Unscoped console events have an empty `context`.
+-
+-These outcomes have `status=submitted`: positions describe accepted commands,
+-not measured physical completion. Estimated duration excludes acceleration and
+-queue planning. XYZ is used only to estimate the extrusion rate for coordinated
+-moves; XYZ positions are not included in these events. Existing MMU movement
+-operations suppress duplicate G1 events.
+-
+-The simulator records physical extruder and synced motor steps for G-code and
+-MMU moves, independently of filament grip. Coordinate resets and saved-state
+-restoration do not count as motion. This lets Happy Hare measure real macro
+-retraction and calculate cut fragments without test-only step-count adjustments.
+-
+-The viewer does not record individual filament or stepper samples. Model updates
+-still maintain filament positions and motor totals for movement snapshots.
+-
+-Simulator macros that use simplified effects still produce modeled movement;
+-individual G1 events require an executed macro body. The console executes the
+-reference purge, `_MMU_CUT_TIP`, and `_MMU_FORM_TIP` bodies and their helpers, so
+-extrusion, retraction, push-back, and cooling moves are recorded individually with
+-G1 trace pills. The real cut motion helper emits `_MMU_TELEMETRY EVENT="cut"`
+-after blade contact and `_MMU_TELEMETRY EVENT="release"` after withdrawing the
+-blade. These commands only add ordered telemetry annotations: no motion, waits,
+-or MMU state changes. Without subscribers they return without emitting a record.
+-The existing `_MMU_EVENT EVENT="filament_cut"` still handles operational counting.
+-
+-Both a printer and the simulator emit the same `cut` and `release` records with
+-unit, gate, cutter identity, and configured blade position. The simulator consumes
+-CUT to shorten its modeled filament; the viewer holds the blade through the rip
+-until RELEASE. It no longer identifies cutter contact from coordinates or speed. The
+-post-unload cutter is not covered by these hooks. The general unit-test harness
+-retains its simplified macro effects.
+-
+-The viewer holds the severed fragment until an advancing filament end pushes it.
+-A withdrawn nozzle tip has a schematic cone and approximately 15mm hair; cutting
+-transfers that shape to the fragment and leaves the attached end square. Residual
+-melt stays at the nozzle. These shapes are illustrations, not measured tip geometry.
+-
+-
+-Happy Hare emits structured records directly in `move_filament()`, after
+-resolving speed/acceleration and gate overrides.
+-The stream is independent of the selected log level and works without the viewer.
+-TRACE (3) is the highest console and file log level. Existing configurations using
+-level 4 must change to 3. File logging still accepts -1 to disable it. Low-level
+-pin timing and drive-sync decisions use TRACE; motion details use telemetry.
+-
+-Selector commands emit `selector_movement_start` / `selector_movement_outcome`
+-pairs with unit, selector type, actuator and move ID. Stepper records include
+-resolved speed/acceleration, requested and actual travel, and homing results.
+-Rail homing is one compound operation including retract/rehome, with trigger
+-travel separate from its rebased final position. Servo records include requested
+-angle or pulse width and duration; their outcome means submitted, not measured
+-mechanical completion. Errors are recorded before being propagated. The viewer
+-shows these diagnostics under **Show internal updates**, without treating selector
+-travel as filament movement.
+-
+-Use **Save telemetry** in the viewer for simulator captures, or enable Moonraker
+-recording as described above. Source callbacks remain available via
+-`mmu.movement_telemetry.subscribe(callback)`; callbacks must not block the printer
+-thread. A failing callback is detached and logged without aborting motion.
+-
+-Every record has `schema: happy_hare.motion`, `version: 1`, `session_id`,
+-`sequence`, `move_id`, `event` and a reactor-monotonic `timestamp` in seconds.
+-Pair records by session and move ID, not by adjacent lines:
+-
+-- `movement_start`: source/label, unit/gate, motor mode and stepper names,
+-  signed requested distance (`requested_mm`), resolved feed speed (`speed_mm_s`),
+-  acceleration (`acceleration_mm_s2`, null for toolhead-managed acceleration),
+-  drive position/reference, homing endstop/trigger state, wait flag and sensor
+-  observations. Speed is a commanded setpoint, not instantaneous measured speed.
+-- `movement_outcome`: controller-reported `actual_mm`, end drive position,
+-  `homed`, encoder-measured travel and discrepancy, sensor observations,
+-  `elapsed_s`, error and status. Status distinguishes `submitted` from
+-  `completed` (homing or drained queue), `not_homed`, `error` and `incomplete`.
+-  Exceptional exits always close an emitted start; unavailable results are null.
+-  Rejected requests that never reach movement dispatch do not emit a start.
+-
+-The console emits a `filament_pos_snapshot` after boot. Movement starts/outcomes
+-also include `filament_pos` and its readable name, so recording mid-session still
+-establishes the logical starting state. `filament_pos_changed` records previous
+-and new states (including silent changes), unit and gate; repeated assignments
+-are suppressed. This is Happy Hare's discrete progress state, not a millimetre
+-coordinate. The viewer displays it alongside the tip position.
+-
+-The viewer has two independent modes, identified at the top left. Simulator
+-connections default to telemetry playback; other connections default to live view.
+-Explicit mode choices survive reconnects. To open a recording, select telemetry
+-playback and use **Load telemetry**:
+-
+-- **Live view** uses Moonraker object queries/subscriptions only. It smoothly
+-  follows `mmu.filament_pos` and `mmu.bowden_progress`; transitions are cosmetic,
+-  not a reconstruction of motor travel. Heater targets, encoder readings,
+-  proportional buffer values and sensor states update directly from subscriptions.
+-- **Telemetry playback** uses only the loaded JSON/JSONL recording, or the
+-  simulator's piped telemetry stream. Current printer status never changes an
+-  old recording. Playback controls and the movement trace appear in this mode.
+-  While following the stream at rest (not paused, not animating, no move in
+-  progress) the viewer also subscribes to `mmu.sensors` and shows those readings
+-  on the live end, so a sensor toggled or triggered while idle appears at once
+-  instead of at the next event (`overlay.js`). Nothing else is overlaid, and the
+-  next event carries the same values.
+-
+-The Settings panel accepts a printer/simulator URL (default: the server hosting
+-this viewer). The parameter editor and Toolhead Config panel work on a real printer
+-because they only send `MMU_TEST_CONFIG` and `SET_GCODE_VARIABLE`; the Buffer and Encoder
+-panels, which set object attributes directly, are simulator-only.
+-
+-Live view needs no Happy Hare specific configuration object. `live-config.js`
+-builds the machine description from state Klipper already publishes:
+-
+-- `configfile.settings` for startup configuration: units, gates, selector type,
+-  toolhead, encoder and buffer, and every parameter section.
+-- `mmu.config_changes`, a dictionary of values changed since startup by
+-  `MMU_TEST_CONFIG`, keyed by config section then parameter. It is empty until
+-  something is edited, and overrides the startup value.
+-- `save_variables` for calibration such as bowden lengths.
+-- `mmu.sensors` for the active sensors (short names, requalified by the viewer),
+-  plus the existing `mmu_extruder`, `mmu_encoder` and proportional sensor objects.
+-
+-Live view is approximate by design: it has no homing, grip or inactive-sensor state.
+-Telemetry mode carries those. In telemetry the same edits arrive as `state_delta`
+-records, produced from a `config_changed` event emitted where the parameter changes,
+-so recordings are replayable without a printer. The session baseline holds each full
+-parameter set once; it is not re-read per event.
+-
+-`live-state.js` adapts subscriptions without retaining history; `telemetry.js`
+-reduces recordings. Both use `scene-state.js` for scene geometry and share the SVG
+-components. New movement recordings omit heater target changes; old recordings
+-containing these fields remain readable. Run the live browser regression with
+-`node --test viewer/live.browser.mjs` using the same Playwright/Chrome
+-settings as the spool browser test below.
+-
+-The **Toolhead Config** panel appears when the machine has a toolhead section. A toolhead shared
+-by several units is listed once with those units, and edits are sent as `MMU_TEST_CONFIG`.
+-
+-Buffers and encoders are simulator objects whose settings are not `MMU_TEST_CONFIG` parameters,
+-so they are edited from the simulator console instead of the viewer. `/buffer [NAME] [RANGE=mm]
+-[MAXRANGE=mm] [SPRING=none|tension|neutral|compression]` changes a buffer (and rebuilds its
+-physical model, keeping the filament where it is); `/encoder [NAME] [RESOLUTION=mm] ...` changes an
+-encoder's runtime numeric settings, never pins or MCU sampling. NAME is the object's own name,
+-which can differ from its unit and may be shared; it can be omitted when there is only one. With
+-no values the command prints the current ones. Each edit emits one `sim_settings_changed` event, so
+-the change is committed to the telemetry stream at once; reload the viewer to see it. Restart
+-restores the profile defaults.
+-Each selector movement (the stepper moving the carriage, the servo changing grip, rail homing) is a
+-visible step with its own **selector** pill, paired from the `selector_movement_start` and
+-`selector_movement_outcome` records. Like a filament move it is anchored at the start of the move
+-(the sequence and time of the start record), carries the outcome data, and its completion is an internal
+-marker; an unfinished start is held back until its outcome arrives. It has no animation of its own and no
+-artificial delay. While it
+-plays, or when you step onto it, the notice box shows a summary such as
+-`Selector: Positioning selector 4.2 → 46.2 mm (0.19s)`. After a stepper move the next step is normally the
+-gate change, which still owns the rack-slide animation: the box stays up through the slide, with
+-`· Gate 0 → 2` added, and until you leave that gate change. The notice is blue with an "i", unlike the amber
+-"!" warnings, and a sensor warning always keeps the warning look. A selector pair inside a filament move
+-stays internal, and a lone servo move is not left behind while following the stream at rest.
+-Configuration changes are included in telemetry. **Show internal updates** also
+-adds expandable raw telemetry details to each trace entry; movements expose both
+-the start and outcome messages without changing playback selection.
+-
+-Sensor observations are full name-to-state maps at movement start and outcome:
+-true means triggered, false means clear, null means disabled. Absent sensors are
+-not listed. These are controller observations, not timestamped transitions inside
+-a move. The viewer estimates intervening crossings from geometry and preserves
+-recorded endpoint states.
+-
+-Viewer snapshots retain `raw_state`/`raw_before` separately from displayed states.
+-A forward move with stationary extruder motors stops the displayed tip at the
+-configured gear position, while motor travel continues. The calibrated Bowden endpoint is the extruder gear position;
+-`toolhead_entry_to_extruder` locates the entry sensor upstream of it. Clear enabled presence
+-sensors bound occupied filament; buffer and encoder sensors are excluded. The
+-source does not report a continuous physical tail coordinate, so runout-tail
+-geometry is not reconstructed. These are
+-visual constraints: they do not change simulator physics, homing results or source
+-telemetry. Extruder-fed travel beyond the configured nozzle accumulates as
+-`extruded_mm` and grows a shaded purge coil. Retraction leaves deposited filament
+-in place and recovering that retraction does not count as new extrusion. The
+-recorded amount is input-filament length. The nozzle selector converts it to an
+-equivalent round strand using `length * (1.75 / nozzle_diameter)^2`, defaulting to
+-0.4mm, for the purge animation and strand-length label.
+-The non-modeled nozzle exit fills downward over 0.5 seconds after the true tip
+-reaches zero. Purged material blends to the incoming color over the next 2mm of
+-extrusion; waiting or retracting does not recolor material already deposited.
+-
+-Coil size and blending are schematic, not a melt-flow model. A full coil falls
+-behind the lower screen and the next coil starts growing. Any actual extruder
+-retraction detaches accumulated purge within that movement's animation; gear-only
+-retraction does not. There is no separate purge-release animation event.
+-The final standalone-load G1 is annotated **Final load retraction**, without a
+-separate notification. `retracted_length_changed` records persisted
+-per-extruder changes. Extrusion totals remain cumulative across releases. Startup snapshots include `filament` context with the
+-configured residual, persisted per-extruder fragment length and retained color,
+-the selected gate color and persisted `retracted_length`. Missing colors are neutral gray. Retained material
+-is drawn at the nozzle and blends toward incoming color as material is extruded. Missing sensors supply no positional evidence.
+-
+-State records share the same versioned stream and sequence numbers:
+-
+-- `gate_changed` records previous/new gates and the selected unit, once per
+-  change. The viewer animates selection using captured per-gate colors.
+-- `filament_pos_changed` records the previous/new logical filament state and its
+-  name; the viewer displays these with a **state changed** pill.
+-- `drive_sync_changed` reports a successful
+-  drive mode change, with previous/new numeric modes and names and drive identity.
+-  Repeating the current mode does not emit another change.
+-- `espooler_started` covers continuous operation and bursts, with unit, gate,
+-  direction, requested/scaled output power and PWM/digital mode. A start while
+-  running replaces the previous direction/power setting.
+-- `espooler_stopped` marks the return to zero output, including burst completion
+-  or cancellation. Arming print assist without motor activity emits neither event.
+-  Repeated unchanged operations and rejected requests do not emit events.
+-  Power values are fractions, not percentages. These records describe accepted
+-  controller commands, not measured spool rotation or physical queue completion.
+-
+-`toolchange` marks the start of `MMU_CHANGE_TOOL`, `MMU_LOAD`, and
+-`MMU_UNLOAD`, including the initiating command line and current tool/gate.
+-The viewer’s previous/next toolchange buttons navigate these markers; the
+-previous button returns to the current operation’s start before moving to an
+-earlier operation. Older recordings without markers disable these buttons.
+-
+-State records carry the active `move_id` when emitted inside a started movement,
+-otherwise null. They do not open or close movement pairs. The viewer retains them
+-in its raw telemetry export. Gate, filament-position, and espooler changes also appear
+-in the movement trace. Espooler records update spool direction and activity without
+-adding a timed movement; diagnostic sync updates remain internal. Idle gear stepper
+-disable messages use TRACE.
+-
+-`elapsed_s` measures time between source callbacks, including waits and simulator
+-pacing; it is not a physical motion-duration measurement. Drive travel is not proof
+-of physical filament movement, and a submitted move is not proof of completion.
+-Encoder travel is reported separately for that reason. Origin changes are not
+-filament travel; before/after drive positions share the stated reference.
+-
+-The browser consumes these pairs and derives animation snapshots locally. The
+-console bridge captures source records without wrapping movement methods or
+-observing simulator geometry. `SourceViewer` owns capture and parameter controls;
+-the JavaScript replay tests cover derived animation behavior.
+-**Save motion telemetry** now downloads the compact v2 capture as JSONL.
+-`/sim/viewer/telemetry?after=<sequence>` exposes the same stream. Its first
+-`session` record contains the schema, session identity and a baseline of relevant
+-MMU/machine state, calibration, sensors and toolhead macro dimensions. Later
+-`state_delta` records contain changed leaves only and precede the source event
+-that observed them. Paths are arrays of keys; `remove: true` deletes a value,
+-whereas `value: null` explicitly stores an unknown value. Edits that cancel before
+-the next event are omitted. A change that raises no event of its own is captured by the
+-snapshot taken at the next event, so it is stamped with that event's time. There is no
+-periodic printer-wide status scan. Omitting `after` requests a session baseline; `after=0` requests only
+-records after the initial baseline. A new session or expired cursor requires a reset.
+-
+-`extras/mmu/telemetry/capture.py` owns this capture independently of the
+-simulator. Create `TelemetryCapture(mmu)` on the printer thread after readiness;
+-call `close()` when capture ends. Reads return detached copies and can run from
+-an HTTP reader thread. Source subscribers still receive the existing v1 callback
+-records. The recorder removes their repeated schema/session fields on export.
+-
+-History is bounded. When an incremental cursor expires, `reset: true` accompanies
+-a replacement session baseline with `checkpoint: true`. That baseline restores
+-printer facts, but discarded movements cannot restore previously inferred purge
+-or fragment geometry; a consumer must restart its inference at that checkpoint.
+-Streamed and offline playback use only these captured facts and events. Neither loads
+-current printer settings to interpret old movement.
+-
+-Coverage includes `move_filament()`, MMU-owned G1 extrusion, and explicit cutter
+-hooks, plus selector stepper and servo diagnostics. Simplified modeled macro
+-effects without source events are not animation inputs. The simulator and
+-real-printer WebSocket transports supply the same capture format.
+-The legacy simulator HTTP endpoint remains available for capture diagnostics.
+-
+-Tests: `make test UT=test_mmu_movement_telemetry.py` and
+-`node --test viewer/*.test.mjs`, plus the capture and viewer suites.
+-The replay fixtures under `viewer/fixtures/` were captured with `ercf_vvd`
+-and `emu` console profiles using `MMU_LOAD`, `MMU_UNLOAD`, then `MMU_LOAD`.
+-They contain source records only. Tests compare batched live reduction with JSONL
+-loading and exercise every interpolated movement endpoint.
+-
+-The optional spool browser regression compares retained SVG updates with fresh
+-renders across styles, fill levels, viewing angles, and rotation. With Playwright
+-and Chromium available, run `node --test viewer/spool.browser.mjs`.
+-Set `PLAYWRIGHT_MODULE` to its module path and `CHROME_PATH` to a Chrome executable
+-when using external installations. It also checks that motion preserves geometry
+-nodes and unchanged props do not write to the DOM.
+-
++`make console` also serves the viewer on the same local web API: open
++`http://127.0.0.1:7125/sim/viewer/`, or the address printed in the console banner.
++`--no-serve` disables both the viewer and the web API. The viewer is a standalone
++application in the top-level `viewer/` folder and the simulator only hosts it; how it
++works is described in `viewer/README.md`, and the telemetry it replays in
++`extras/mmu/telemetry/README.md`. Tests: `make test UT=test_mmu_live_viewer.py`, plus the
++console, web API and telemetry suites.
+ 
+ ### Driving a real Mainsail or Fluidd — the web API
+ 
+diff --git a/test/hh/live_viewer.py b/test/hh/live_viewer.py
+index 1a33a5c..b48a3a3 100644
+--- a/test/hh/live_viewer.py
++++ b/test/hh/live_viewer.py
+@@ -27,7 +27,6 @@ class SourceViewer:
+         self.hh = session
+         self.macro_catalog = self._macro_catalog()
+         self.telemetry_capture = TelemetryCapture(session.mmu, limit=6000)
+-        self.session_id = session.mmu.movement_telemetry.session_id
+ 
+     def read_telemetry(self, after=None):
+         return self.telemetry_capture.read(after)
+diff --git a/test/hh/webui_bridge.py b/test/hh/webui_bridge.py
+index 69f9cc7..88cceec 100644
+--- a/test/hh/webui_bridge.py
++++ b/test/hh/webui_bridge.py
+@@ -265,14 +265,6 @@ class WebUiBridge:
+             self._reply(handler, 200, (viewer_dir / name).read_bytes(),
+                         {'js': 'text/javascript', 'css': 'text/css'}.get(name.rsplit('.', 1)[-1], 'text/html'))
+             return
+-        if parsed.path == '/sim/viewer/telemetry':
+-            try:
+-                after = int(params['after']) if 'after' in params else None
+-            except (TypeError, ValueError):
+-                after = None
+-            data = json.dumps({'result': self.viewer.read_telemetry(after)}, allow_nan=False).encode()
+-            self._reply(handler, 200, data, 'application/json', no_store=True)
+-            return
+         method = parsed.path.strip('/').replace('/', '.')
+         if method == 'server.database.item':
+             method = 'server.database.get_item' if body is None else 'server.database.post_item'
+@@ -577,7 +569,7 @@ class WebUiBridge:
+         return self.telemetry_stream.subscribe(conn,
+             lambda batch: conn.send_text(json.dumps(dict(jsonrpc='2.0',
+                 method='notify_mmu_telemetry', params=[batch]))),
+-            lambda: not conn.open, params.get('after'), params.get('stream_id'), params.get('history', 'latest'))
++            lambda: not conn.open, params.get('history', 'start'))
+ 
+     def rpc_server_mmu_telemetry_ack(self, conn, params):
+         return self.telemetry_stream.ack(conn, params.get('stream_id'), params.get('delivery_id'))
+diff --git a/test/test_mmu_live_viewer.py b/test/test_mmu_live_viewer.py
+index 103b63b..03f59c7 100644
+--- a/test/test_mmu_live_viewer.py
++++ b/test/test_mmu_live_viewer.py
+@@ -135,13 +135,6 @@ class TestViewerConsole(unittest.TestCase):
+         self.assertEqual(self.console.hh.mmu.tool_selected,1)
+         self.assertEqual(self.console.hh.mmu.filament_pos,10)
+ 
+-    def test_http_capture_does_not_need_console_service(self):
+-        url='http://127.0.0.1:%d/sim/viewer/telemetry'%self.bridge.port
+-        with urllib.request.urlopen(url,timeout=2) as response:
+-            self.assertEqual(json.load(response)['result']['records'][0]['event'], 'session')
+-        with urllib.request.urlopen(url.replace('/telemetry','/'),timeout=2) as response:
+-            self.assertIn(b'Live simulator',response.read())
+-
+     def test_every_imported_viewer_module_is_served(self):
+         import pathlib, re
+         viewer = pathlib.Path(__file__).parent.parent / 'viewer'
+@@ -229,14 +222,14 @@ class TestViewerConsole(unittest.TestCase):
+             self.run_script('MMU_TEST_CONFIG UNIT=0 EXTRUDER_SWITCH_PIN=PA1')
+ 
+     def test_restart_preserves_server_and_replaces_session(self):
+-        old=self.bridge.viewer.session_id
++        old=self.console.hh.mmu.movement_telemetry.session_id
+         port=self.bridge.port
+         with contextlib.redirect_stdout(self.out), mock.patch.object(self.console, 'clear_log') as clear_log:
+             self.bridge.rpc_sim_viewer_restart(None,{'profile':'encoder'})
+         clear_log.assert_called_once_with()
+         self.assertIs(self.console.bridge,self.bridge)
+         self.assertEqual(self.bridge.port,port)
+-        self.assertNotEqual(self.bridge.viewer.session_id,old)
++        self.assertNotEqual(self.console.hh.mmu.movement_telemetry.session_id,old)
+         self.assertEqual(self.console.args.profile,'encoder')
+         self.assertIn('Happy Hare console  profile=encoder', self.out.getvalue())
+         self.assertIn('Live viewer: http://127.0.0.1:%d/sim/viewer/' % port, self.out.getvalue())
+diff --git a/test/test_mmu_telemetry_capture.py b/test/test_mmu_telemetry_capture.py
+index 98e8a3a..d895fda 100644
+--- a/test/test_mmu_telemetry_capture.py
++++ b/test/test_mmu_telemetry_capture.py
+@@ -114,20 +114,6 @@ class TestTelemetryCapture(unittest.TestCase):
+         delta = capture.read()['records'][1]
+         self.assertIn(dict(path=['printer', 'mmu', 'selector', 'grip'], value='Released'), delta['changes'])
+ 
+-    def test_history_response_is_copied_outside_the_producer_lock(self):
+-        capture = self.capture()
+-        self.emit()
+-        original = copy.deepcopy
+-        copied = []
+-        def check(value, *args, **kwargs):
+-            if isinstance(value, dict) and 'records' in value:
+-                self.assertFalse(capture.lock.locked())
+-                copied.append(True)
+-            return original(value, *args, **kwargs)
+-        with mock.patch('extras.mmu.telemetry.capture.copy.deepcopy', side_effect=check):
+-            capture.read()
+-        self.assertTrue(copied)
+-
+     def test_encoder_runtime_parameters_are_captured_as_configuration_changes(self):
+         capture = self.capture()
+         encoder = self.hh.mmu.mmu_unit().encoder
+diff --git a/test/test_mmu_telemetry_store.py b/test/test_mmu_telemetry_store.py
+index 6eb6508..083b368 100644
+--- a/test/test_mmu_telemetry_store.py
++++ b/test/test_mmu_telemetry_store.py
+@@ -26,14 +26,14 @@ def event(seq, kind='cut', **fields):
+ 
+ 
+ class TestTelemetryStore(unittest.TestCase):
+-    def test_latest_operation_checkpoint_includes_edited_parameters(self):
++    def test_current_checkpoint_includes_edited_parameters(self):
+         history = TelemetryHistory()
+         history.append(dict(records=[HEADER, event(1, 'toolchange'), event(2, 'state_delta',
+             changes=[dict(path=['parameter'], value=20)]), event(3, 'toolchange'), event(4)]))
+-        latest = history.read()
+-        self.assertEqual([r['sequence'] for r in latest['records']], [2, 3, 4])
+-        self.assertEqual(latest['records'][0]['state'], {'parameter': 20})
+-        self.assertEqual(history.read(history='start')['records'][0]['state'], {'parameter': 10})
++        current = history.read(history='current')
++        self.assertEqual([r['sequence'] for r in current['records']], [4])
++        self.assertEqual(current['records'][0]['state'], {'parameter': 20})
++        self.assertEqual(history.read()['records'][0]['state'], {'parameter': 10})
+ 
+     def test_rollover_checkpoint(self):
+         history = TelemetryHistory(2)
+diff --git a/test/test_mmu_telemetry_stream.py b/test/test_mmu_telemetry_stream.py
+index c7e875b..c7900c6 100644
+--- a/test/test_mmu_telemetry_stream.py
++++ b/test/test_mmu_telemetry_stream.py
+@@ -81,24 +81,11 @@ class TestTelemetryStream(unittest.TestCase):
+         self.stream.unsubscribe('b')
+         self.assertIsNone(self.stream.capture)
+ 
+-    def test_idle_change_is_delivered_with_the_next_event(self):
++    def test_idle_change_is_delivered_without_waiting_for_an_event(self):
+         first = self.subscribe(); self.ack(first)
+         self.hh.mmu.gate_selected = 1
+-        self.stream.pump(); self.assertEqual(self.sent, [])
+-        self.emit()
+         self.stream.pump()
+-        self.assertEqual([r['event'] for r in self.sent[-1]['records']], ['state_delta', 'cut'])
+-
+-    def test_simulator_latest_operation_has_configuration_checkpoint(self):
+-        first = self.subscribe()
+-        self.hh.mmu.movement_telemetry.state('toolchange', command='MMU_LOAD')
+-        self.hh.mmu.gate_selected = 1
+-        self.hh.mmu.movement_telemetry.state('toolchange', command='MMU_UNLOAD')
+-        result = self.stream.subscribe('late', self.sent.append, lambda: False, history='latest')
+-        self.assertEqual(result['records'][0]['state']['printer']['mmu']['gate'], 1)
+-        self.assertEqual(result['records'][1]['command'], 'MMU_UNLOAD')
+-        self.assertEqual(len(result['records']), 2)
+-        self.assertEqual(self.stream.capture.limit, 512)
++        self.assertEqual([r['event'] for r in self.sent[-1]['records']], ['state_delta'])
+ 
+     def test_current_checkpoint_matches_moonraker_history_without_old_events(self):
+         from components.mmu_telemetry_store import TelemetryHistory
+@@ -107,7 +94,7 @@ class TestTelemetryStream(unittest.TestCase):
+         self.emit()
+         history = TelemetryHistory()
+         history.append(self.stream.capture.read())
+-        for mode in ('start', 'latest', 'current'):
++        for mode in ('start', 'current'):
+             source = self.stream.capture.read(history=mode)
+             self.assertEqual(source, history.read(history=mode))
+         current = history.read(history='current')
+diff --git a/viewer/README.md b/viewer/README.md
+index c5a2012..71551bc 100644
+--- a/viewer/README.md
++++ b/viewer/README.md
+@@ -30,3 +30,113 @@ the simulator provides. The viewer probes for them once on connect and hides tho
+ 
+ ## Tests
+ `node --test viewer/*.test.mjs` (optional browser tests: `viewer/*.browser.mjs`, need Playwright).
++
++## Using the live viewer
++
++`make console` also serves a live visual viewer on the same local web API. Open
++`http://127.0.0.1:7125/sim/viewer/`, or use the address printed in the console
++banner if another port was selected. No separate server or JavaScript build is
++required. `--no-serve` disables both the viewer and the existing API.
++
++The viewer itself is a standalone application in the top-level `viewer/` folder (see
++`viewer/README.md`); the simulator only hosts it, so a test setup needs nothing else.
++
++The diagram follows the console session, including commands typed at the terminal
++or sent from the browser. It shows the MMU and extruder gears, a compressed Bowden
++path, configured switches and encoder/buffer state. Animation is reconstructed
++from Happy Hare source telemetry in `viewer/telemetry.js`; it never reads the
++simulator's filament coordinates or stepper-observer hooks. This is a schematic
++interpretation of commanded motion and sensor observations, not a melt simulation.
++Most macro bodies retain the harness's recorded-only behavior described below.
++
++The trace records MMU gear/extruder moves, MMU-owned G1 extrusion, cutter hooks,
++toolchange markers, filament state changes and relevant configuration edits.
++Selector motion and simulator-only macro fallbacks do not create animation steps. Logical movement records are published when each move completes, with start/end
++states, actual travel and homing outcome. The viewer queues and interpolates them.
++Acknowledged WebSocket batches preserve event order even when the simulator
++delivers them after a command returns. Socket reader threads never enter the reactor. Pacing (`--pace`) makes
++long moves easier to follow. Instant operations can finish before the browser's
++next refresh, but their events remain available for replay.
++
++**Previous**, **Next** and the timeline inspect captured state without rewinding
++Happy Hare itself and stop automatic playback. **Play** animates the backlog and
++then follows live events. While playing, that button becomes **Pause**, which
++finishes the current step before stopping. **End, go live** skips the backlog.
++**Show internal updates** reveals expandable diagnostic rows in Movement trace.
++These retain their source sequence numbers but are skipped by playback, the
++previous/next buttons and the timeline. Updates observed during a move are shown
++for inspection without applying them to the preceding step.
++
++Playback uses the resolved feed speed in the source telemetry, independently of
++console pacing. Bowden time compression is off by default: the path is drawn
++shorter but takes distance/speed time. The optional compression checkbox shortens
++fast transfers in proportion to the drawing. The trace shows feed speed and marks
++compressed transfers. Very short moves have a 120 ms visibility minimum;
++retractions that release purge have a 650 ms minimum so the drop remains visible.
++Acceleration is recorded but is not reproduced by the linear playback.
++
++Parking is schematic: the sign of `gate_parking_distance` selects a small fixed
++gap before or after the drawn exit endstop. Encoder-homed gates park a small
++fixed distance before the encoder; encoder homing records `homing_overshoot_mm` for the displayed overshoot.
++Final visual positioning obeys active presence sensors: clear sensors limit
++forward travel, and triggered sensors limit withdrawal unless a detached fragment
++explains the reading. Contradictory moves hold at the last safe position and show
++a **!** with sensor details. Disabled sensors provide no constraint.
++
++Ordinary presence sensors switch as the interpolated filament crosses their
++location. Recorded states are authoritative at movement endpoints; disabled or
++overridden sensors are not inferred from geometry. Buffer travel is inferred from
++motor differences, constrained by its configured spring, travel limits and sensor
++readings. Proportional readings and successful buffer homing establish its position;
++equal synced travel preserves that position. Encoder labels update at move endpoints.
++
++**Save telemetry** exports the bounded source recording as JSONL. **Load telemetry**
++opens that JSONL (or a JSON array/envelope of records) with the same replay reducer
++used live. Loading starts paused at the beginning. Printer controls are disabled,
++live updates cannot overwrite the file, and playback stops at its end. The viewer
++continues working if the simulator disconnects after the page has loaded.
++**Return to live** reconnects to the current capture. Files require a v2 session
++snapshot; older motion-only JSONL and diagnostic trace files cannot be loaded.
++
++The parameter editor works on the simulator and on a printer. Every edit is sent through
++`printer.gcode.script` as `MMU_TEST_CONFIG` (or `SET_GCODE_VARIABLE` for macro variables),
++so Happy Hare's own validation and change callbacks apply and the edit appears in
++telemetry as a configuration change. The simulator lists parameters from the parameter
++specifications and guards (including calibration where available). On a printer the list
++is built from `configfile.settings` and `mmu.config_changes`: the machine and unit
++parameter sections, and `toolhead_*` values; macro variables come from the macro
++definitions in `configfile.config`. Types are inferred from the values, and invalid input is
++rejected by the command itself. Hardware is not editable in this panel. Loaded macro tuning variables
++appear under separate macro-name headers and are applied with `SET_GCODE_VARIABLE`.
++Enter Python literals (for example `52`, `True`, or `[1, 2]`). Output variables,
++saved state, and variables assigned by macro bodies are excluded from the editor.
++The value type must stay compatible with the existing value.
++
++Expand **Sensor and device readout** and click a sensor to enable or disable it.
++Sensor toggles operate at the live end of the trace; use **End — follow live**
++first when inspecting history. These use `MMU_SENSORS`, including its persistence
++within the temporary simulator session.
++
++Each captured state includes its runtime settings, editable macro variables,
++sensor enablement, and drawing geometry. Changes appear as a **config** entry
++before the next activity, so playback applies the recorded blade position and
++sensor states before continuing. Returning to the beginning restores the initial
++illustration without changing the running simulator. Parameter edits (`MMU_TEST_CONFIG`)
++are reported at once, each as its own entry. Edits that raise no event (macro variables,
++sensor off/on) are captured by the next event's snapshot, like all other MMU state, so a
++change undone before then leaves no entry. Exported traces include these settings and
++configuration boundaries.
++
++Choose a built-in console profile and select **Restart with profile** to boot a
++fresh session. Alternatively, upload the installed configuration directory with
++one `printer.cfg` and its `mmu/` tree. This uses the existing installed-profile
++loader and its include ordering; it is not a new config interpreter. Files are
++copied to temporary storage, and the original files are never modified. As with
++`--profile`, saved variables are not imported. A failed boot attempts to restore
++the preceding profile to its initial state. Restart clears the capture and any
++runtime adjustments, so export the trace first if it is needed.
++
++The simulator's `extruder_entry` geometry coordinate denotes the extruder gears.
++Calibrated Bowden length runs from the gate homing point to those gears.
++`toolhead_entry_to_extruder` places the optional entry sensor upstream of the gears;
++it does not extend the Bowden or move the buffer's compression contact point.
+diff --git a/viewer/app.js b/viewer/app.js
+index 66d1a7b..efc445c 100644
+--- a/viewer/app.js
++++ b/viewer/app.js
+@@ -7,9 +7,9 @@ import {parameterCommand,macroCommand,editorParameters,macroCatalog,editorMacroP
+ import { SpoolRenderer, renderSpool, spoolWindingRadius, espoolerActive } from './spool.js';
+ import {TelemetryReplay, parseTelemetry} from './telemetry.js';
+ import {timelineMarkers} from './playback.js';
+-import { BOWDEN_EXIT_X as EXIT, EXTRUDER_X as E, BOWDEN_TO_EXTRUDER, gateSelectionLit, selectorNotice, orderedSteps, homingHold, rackIdleReturn, spoolTooltip, tweenTo, virtualSelectorLayout, bowdenLane, rackGrid, bowdenAttachment, nozzleArrivalTime, toolheadProgress, toolheadDrawingRange, playbackFrame, switchFilamentDistance, syncForDisplay, isInternalUpdate, encoderFilamentDistance, visibleSteps, toolchangeIndex, annotatedStep, excessFilamentLabel, interpolate, constrainFilament, duration, gearAngle, CommandHistory, traceText, homingTarget, homingPulse, bladeStroke, configurationLabel, bowdenLengthLabel, toolheadReferences, coolingTubeMeasurements, dimensionParameter, lastEncoderReading, encoderReference, gateDevicePositions, purgeOutletColor, purgeCoils, purgeStrandLength } from './playback.js';
+-import {$, escape, options, short as sensorName, DEFAULT_COLOR, round1, statusText} from './util.js';
+-import {consoleLine, consoleEndsWith} from './console-log.js';
++import { SCENE_WIDTH, BUFFER_CENTER_X, BOWDEN_EXIT_X as EXIT, EXTRUDER_X as E, gateSelectionLit, selectorNotice, orderedSteps, homingHold, rackIdleReturn, spoolTooltip, tweenTo, virtualSelectorLayout, syncIndicatorSide, bowdenLane, rackGrid, bowdenAttachment, nozzleArrivalTime, toolheadProgress, toolheadDrawingRange, playbackFrame, switchFilamentDistance, syncForDisplay, isInternalUpdate, encoderFilamentDistance, visibleSteps, toolchangeIndex, annotatedStep, excessFilamentLabel, interpolate, constrainFilament, duration, gearAngle, CommandHistory, traceText, homingTarget, homingPulse, bladeStroke, configurationLabel, bowdenLengthLabel, toolheadReferences, coolingTubeMeasurements, dimensionParameter, lastEncoderReading, encoderReference, gateDevicePositions, purgeOutletColor, purgeCoils, purgeStrandLength } from './playback.js';
++import {$, escape, options, short as sensorName, DEFAULT_COLOR, round1, clamp01, statusText} from './util.js';
++import {consoleLine, consoleEndsWith, scrollConsoleToEnd} from './console-log.js';
+ import {createToolheadPanel} from './toolhead-panel.js';
+ import {renderBuffer} from './buffer-view.js';
+ import {initSpoolPicker} from './spool-picker.js';
+@@ -23,6 +23,12 @@ let modeChosen=false;
+ let statusSensors=null, overlayCache={key:'',state:null};
+ let viewMode='live', liveState=new LiveState(), liveTarget=null, liveFrom=null, liveStart=0, subscriptionGeneration=0;
+ let offline = false, sourceRecords = [], sourceReplay = new TelemetryReplay();
++let returnMode = 'live'; // The source to go back to when a loaded recording is closed
++function showConnection() {
++  const kind = setup?.connection_kind;
++  $('connection').textContent = socket?.readyState !== 1 ? 'Disconnected · retrying'
++    : kind === 'simulator' ? 'Connected to the simulator' : kind === 'live_machine' ? 'Connected to printer' : 'Connected · unknown source';
++}
+ function sourceMode() {
+   toolheadPanel.element.hidden=offline || socket?.readyState !== 1 || toolheadPanel.element.dataset.available !== 'true';
+   $('recording-option').hidden=!offline;
+@@ -30,7 +36,7 @@ function sourceMode() {
+   $('simulator-controls').hidden=setup?.connection_kind==='live_machine';
+   $('sidebar-playback').querySelectorAll('.playback-row, .playback-option').forEach(el=>el.hidden=viewMode==='live');
+   $('trace').closest('.card').hidden=viewMode==='live';
+-  $('recording-name').hidden = !offline;
++  $('recording-bar').hidden = !offline;
+   document.querySelectorAll('#simulator-controls input, #simulator-controls select, #simulator-controls button, #runtime-parameters input, #runtime-parameters select, #runtime-parameters button, #command-form input, #command-form button, [data-simulator-config] input, [data-simulator-config] select, [data-simulator-config] button')
+     .forEach(node=>node.disabled=offline);
+   $('live').dataset.tooltip = offline ? 'End of recording' : 'End, follow stream';
+@@ -220,7 +226,7 @@ async function changeView(mode) {
+   live=true; paused=false; replayingHistory=false;
+   $('scene').replaceChildren();
+   $('mode').textContent=mode==='live' ? 'Live view · Connecting…' : isSimulator() ? 'Telemetry playback · Waiting for simulator stream' : 'Telemetry playback · Waiting for printer stream';
+-  sourceMode(); renderTrace();
++  sourceMode(); showConnection(); renderTrace();
+   if (mode==='live' && socket?.readyState===1) await subscribeLive();
+   else if(socket?.readyState===1) {
+     // Near-live shows the stream; sensor readings are overlaid while it is idle.
+@@ -260,9 +266,7 @@ async function refresh(probed) {
+   setup = probed || await sim.setup(Number($("unit").value || 0));
+   if (offline) return;
+   sourceMode();
+-  const kind = setup.connection_kind || 'simulator'; // Older sim.viewer.setup responses are simulator-only.
+-  $("connection").textContent = kind === 'simulator' ? 'Connected to the simulator'
+-    : kind === 'live_machine' ? 'Connected to a live machine' : 'Connected · unknown source';
++  showConnection();
+   const unit = $("unit").value;
+   options(
+     $("unit"),
+@@ -415,6 +419,7 @@ $("command-form").onsubmit = (event) => {
+   const script = $("command").value.trim();
+   if (busy || !script) return;
+   if (viewMode==='playback') followLive(); // A command typed here is watched; commands from elsewhere never move a paused view
++  scrollConsoleToEnd();
+   action(async () => {
+     const sent = rpc("printer.gcode.script", { script });
+     if (socket.readyState === WebSocket.OPEN) {
+@@ -478,7 +483,7 @@ function updateSpoolMotion() {
+ let paused = false, pauseAfterStep = false, replayingHistory = false, sensorPulse = null, nextStepAt = 0;
+ // The rack of units scrolls to the selected gate; the edge arrows add a temporary manual shift until the gate changes.
+ let rackGate = null, rackManualShift = 0, rackTween = null, bowdenDetached = false;
+-const rackScrollTime = 350, rackBleedPx = 12;
++const rackScrollTime = 350, rackBleedPx = 12, MASK_HEIGHT = 700;
+ function currentIndex() {
+   return live ? Math.max(0, events.findIndex(e => e.seq === (playing?.event.seq || played))) : cursor;
+ }
+@@ -526,8 +531,13 @@ function homingRing(name,x,y) {
+   return `<circle data-part="homing-sensor-ring" cx="${x}" cy="${y}" r="${radius}" fill="none" stroke="${color}" stroke-width="2" opacity="${opacity}" pointer-events="none"/>`;
+ }
+ // Fades the ends of the rack to nothing beneath each arrow (a luminance mask: white shows, black hides).
++// A vertical dimension line from y1 to y2 with arrowheads whose wings reach `wing` back along the line (outward if negative).
++const dimensionArrow=(x,y1,y2,wing=4)=>{
++  const head=(y,reach)=>`M${x-3} ${y+reach} L${x} ${y} L${x+3} ${y+reach}`, direction=Math.sign(y2-y1) || 1;
++  return `M${x} ${y1} V${y2} ${head(y1,direction*wing)} ${head(y2,-direction*wing)}`;
++};
+ function rackFadeMask({left, right, bleed, top, bottom}) {
+-  const x0=-bleed, width=850+2*bleed, inner=18, fade=48;                   // Arrow width plus a little clearance
++  const x0=-bleed, width=SCENE_WIDTH+2*bleed, inner=18, fade=48;                   // Arrow width plus a little clearance
+   const stop=(x,white)=>`<stop offset="${(x-x0)/width}" stop-color="${white ? 'white' : 'black'}"/>`;
+   const stops=(left ? stop(x0+inner,false)+stop(x0+inner+fade,true) : stop(x0,true))
+     +(right ? stop(x0+width-inner-fade,true)+stop(x0+width-inner,false) : stop(x0+width,true));
+@@ -615,6 +625,8 @@ function renderScene() {
+   // Without a virtual selector the Bowden follows the lane of a single gate position.
+   const lane=virtual ? null : bowdenLane(Number($('spool-spacing').value),mmuOffset);
+   const guide=virtual ?? lane;
++  // The horizontal extent of the Bowden inside the MMU: all the gate branches, or the one lane.
++  const mmuColumn=virtual ? {left:virtual.branches[0].x-20,right:virtual.branches.at(-1).x+20} : {left:lane.x-20,right:lane.x+20};
+   const mmuDistanceAtY=y=>{
+     // Resolve positions on the rounded branch rather than its sharp-corner approximation.
+     let low=0, high=guide.distanceAtY(150)+20;
+@@ -624,7 +636,7 @@ function renderScene() {
+     }
+     return (low+high)/2;
+   };
+-  const path = guide.path;
++  const path = guide.pathFrom();
+   const dimensionLink = label => {
+     const id = dimensionParameter(s, label);
+     return id && !offline && isSimulator() ? `class="editable-dimension" role="button" tabindex="0" data-parameter="${escape(id)}" data-unit="${s.units?.indexOf(s.unit) ?? 0}" aria-label="Edit ${escape(label)}"` : '';
+@@ -640,14 +652,15 @@ function renderScene() {
+   const nozzleFunnel = `M${E-3.5} 449 L${E-nozzleWidth/2} ${funnelShoulder} V${nozzleExit} H${E+nozzleWidth/2} V${funnelShoulder} L${E+3.5} 449 Z`;
+   const nozzleBody=`M${E-18} 435 L${E-2.8} ${nozzleExit} H${E+2.8} L${E+18} 435 Z`;
+   const nozzleEntrance=`M${E-5.5} 435 Q${E-3.5} 435 ${E-3.5} 437 V449 H${E+3.5} V437 Q${E+3.5} 435 ${E+5.5} 435 Z`;
+-  const bowdenPath = path.replace(new RegExp(`^M([^ ]+) ${570+mmuOffset}`), `M$1 ${470+mmuOffset}`).replace(`L${E} 449`, `L${E} 435`);
++  const bodyTop = 181; // Fixed 254-unit housing, ending at y=435.
++  const bowdenPath = guide.pathFrom(470+mmuOffset,435);
+   const branchOpacity=virtual ? Math.max(0,1-Math.abs(s.gate-(s.gate_focus ?? s.gate))) : 1;
+   const branchShade=Math.round(branchOpacity*255);
+   // Only the gate being left and the gate being reached change brightness; gates passed over stay dim.
+   const selectionLit=branchGate=>gateSelectionLit(s,branchGate);
+-  const branchMask=virtual ? `<defs><mask id="virtual-selection-fade" maskUnits="userSpaceOnUse" x="0" y="0" width="850" height="700"><rect width="850" height="700" fill="white"/><rect x="${EXIT-230}" y="${virtual.hub}" width="500" height="${700-virtual.hub}" fill="rgb(${branchShade},${branchShade},${branchShade})"/></mask></defs>` : '';
++  const branchMask=virtual ? `<defs><mask id="virtual-selection-fade" maskUnits="userSpaceOnUse" x="0" y="0" width="${SCENE_WIDTH}" height="${MASK_HEIGHT}"><rect width="${SCENE_WIDTH}" height="${MASK_HEIGHT}" fill="white"/><rect x="0" y="${virtual.hub}" width="${BUFFER_CENTER_X}" height="${MASK_HEIGHT-virtual.hub}" fill="rgb(${branchShade},${branchShade},${branchShade})"/></mask></defs>` : '';
+ 
+-  let svg = `${branchMask}<path id="extruder-body" d="M${E-10} 205 H${E-18} Q${E-20} 205 ${E-20} 207 V435 H${E+20} V207 Q${E+20} 205 ${E+18} 205 H${E+10}" fill="var(--scene-body, #edf2f6)" stroke="var(--scene-border, #96abba)"/><rect x="${E-47}" y="375" width="94" height="58" rx="5" fill="var(--scene-heater, #c4d3df)"/><rect id="nozzle-collar" x="${E-20}" y="433" width="40" height="2" fill="var(--scene-nozzle, #9cafbe)"/><path id="nozzle-body" d="${nozzleBody}" fill="var(--scene-nozzle, #9cafbe)"/><path id="nozzle-bore" d="${nozzleFunnel}" fill="var(--scene-tube, #edf4f8)"/><g><g${virtual ? ' mask="url(#virtual-selection-fade)"' : ''}><path id="tube" d="${path}" fill="none" stroke="none"/><g><g${s.devices[`${s.unit}:buffer`] ? ' mask="url(#buffer-tube-gap)"' : ''}><path d="${bowdenPath}" fill="none" stroke="var(--scene-tube-border, #b1c4d2)" stroke-width="19.25"/><path d="${bowdenPath}" fill="none" stroke="var(--scene-tube, #edf4f8)" stroke-width="14.75"/></g></g><path id="nozzle-entrance" d="${nozzleEntrance}" fill="var(--scene-tube, #edf4f8)"/><path id="filament" mask="url(#bowden-end-fade)" d="${path}" fill="none" stroke="#${s.filament?.incoming_color || DEFAULT_COLOR}" stroke-width="7"/></g></g><text ${dimensionLink('Bowden')} id="bowden-length" x="${EXIT}" y="60" text-anchor="end" fill="var(--scene-muted, #6e8190)" font-size="13">${bowdenLengthLabel(s).includes('Uncalibrated') ? `<tspan x="${EXIT}">Bowden</tspan><tspan x="${EXIT}" dy="16">Uncalibrated length</tspan>` : bowdenLengthLabel(s)}</text>`;
++  let svg = `${branchMask}<path id="extruder-body" d="M${E-10} ${bodyTop} H${E-18} Q${E-20} ${bodyTop} ${E-20} ${bodyTop+2} V435 H${E+20} V${bodyTop+2} Q${E+20} ${bodyTop} ${E+18} ${bodyTop} H${E+10}" fill="var(--scene-body, #edf2f6)" stroke="var(--scene-border, #96abba)"/><rect x="${E-47}" y="375" width="94" height="58" rx="5" fill="var(--scene-heater, #c4d3df)"/><rect id="nozzle-collar" x="${E-20}" y="433" width="40" height="2" fill="var(--scene-nozzle, #9cafbe)"/><path id="nozzle-body" d="${nozzleBody}" fill="var(--scene-nozzle, #9cafbe)"/><path id="nozzle-bore" d="${nozzleFunnel}" fill="var(--scene-tube, #edf4f8)"/><g><g${virtual ? ' mask="url(#virtual-selection-fade)"' : ''}><path id="tube" d="${path}" fill="none" stroke="none"/><g><g${s.devices[`${s.unit}:buffer`] ? ' mask="url(#buffer-tube-gap)"' : ''}><path d="${bowdenPath}" fill="none" stroke="var(--scene-tube-border, #b1c4d2)" stroke-width="19.25"/><path d="${bowdenPath}" fill="none" stroke="var(--scene-tube, #edf4f8)" stroke-width="14.75"/></g></g><path id="nozzle-entrance" d="${nozzleEntrance}" fill="var(--scene-tube, #edf4f8)"/><path id="filament" mask="url(#bowden-end-fade)" d="${path}" fill="none" stroke="#${s.filament?.incoming_color || DEFAULT_COLOR}" stroke-width="7"/></g></g><text ${dimensionLink('Bowden')} id="bowden-length" x="${EXIT}" y="60" text-anchor="end" fill="var(--scene-muted, #6e8190)" font-size="13">${bowdenLengthLabel(s).includes('Uncalibrated') ? `<tspan x="${EXIT}">Bowden</tspan><tspan x="${EXIT}" dy="16">Uncalibrated length</tspan>` : bowdenLengthLabel(s)}</text>`;
+   const parkedTips=[];
+   // Virtual feeds rise from the spool to the parked position; `feed` (cross-unit changes only) is the progress.
+   const feedFront=virtual ? gateIndex => {
+@@ -711,9 +724,10 @@ function renderScene() {
+   for (const key of Object.keys(gateSlots)) if (Number.isFinite(gateSlots[key])) gateSlots[key]+=hardwareOffset;
+   // Where the Bowden is at a given height within the MMU.
+   const descentX = y => tube.getPointAtLength(mmuDistanceAtY(y)).x;
+-  const sensorPoint = (name, device) => {
++  // Sensors are drawn on the tip's schematic scale (`schematic`), but the scale itself is built from plain positions.
++  const sensorPoint = (name, device, schematic=false) => {
+     if (isTouchSensor(name)) return {x:E,y:420};
+-    const point = tube.getPointAtLength(progress(device.position)*length);
++    const point = tube.getPointAtLength((schematic ? schematicDistance : pathDistance)(device.position));
+     const short = name.split(':').at(-1);
+     const branchSensor=short.match(/^mmu_(entry|exit)(?:_(\d+))?$/);
+     if (virtual && branchSensor) {
+@@ -739,11 +753,13 @@ function renderScene() {
+   let schematicTip = null;
+   // UNKNOWN uses an illustrative endpoint between the MMU gears and its outlet.
+   if (s.gate >= 0 && s.filament_pos === -1 && e.kind !== 'movement') tip = tipAtPathDistance(virtual ? virtual.parkDistance : 570-405);
++  // The schematic Bowden scale ends at the extruder sensor: beyond it positions use the toolhead's own scale, so the
++  // sensor and the extruder never move as the tip enters.
+   // Encoder loading keeps one reference across START OF BOWDEN bookkeeping.
+   if (s.gate >= 0 && s.filament_pos >= 0 && tip < entry && s.encoder_reference?.endstop === 'encoder') {
+     if (virtual) {
+       schematicDistance=position=>switchFilamentDistance(position,s.layout.mmu_encoder,
+-        s.encoder_reference.parking,entry,mmuDistanceAtY(encoderPoint().y),pathDistance,
++        s.encoder_reference.parking,sensorEntry,mmuDistanceAtY(encoderPoint().y),pathDistance,
+         null,s.encoder_reference.parking<0 ? virtual.parkDistance : null);
+       schematicTip=schematicDistance(tip);
+       tip=tipAtPathDistance(schematicTip);
+@@ -754,7 +770,7 @@ function renderScene() {
+       [endstop,`${endstop}_${gate}`].includes(sensorName(name)));
+     if (sensor) {
+       schematicDistance = position => switchFilamentDistance(position,sensor[1].position,
+-        s.encoder_reference?.parking || 0,entry,mmuDistanceAtY(sensorPoint(...sensor).y),pathDistance,
++        s.encoder_reference?.parking || 0,sensorEntry,mmuDistanceAtY(sensorPoint(...sensor).y),pathDistance,
+         encoderAnchor?.name === sensor[0] && s.devices?.[`${s.unit}:encoder`]
+           ? {position:sensor[1].position+encoderAnchor.offset,distance:mmuDistanceAtY(encoderPoint().y)} : null,
+         virtual && endstop==='mmu_shared_exit' && s.encoder_reference.parking<0 ? virtual.parkDistance : null);
+@@ -769,7 +785,7 @@ function renderScene() {
+     const before=e.before?.sensors[name], after=e.state.sensors[name];
+     if (playing && e.kind === 'movement' && before && after && before.state !== after.state &&
+         ['extruder','toolhead'].includes(sensorName(name))) {
+-      return [name,{...device,state:pathDistance(tip)>=pathDistance(device.position)-1e-6}];
++      return [name,{...device,state:(schematicTip ?? pathDistance(tip))>=schematicDistance(device.position)-1e-6}];
+     }
+     return [name,device];
+   });
+@@ -794,7 +810,7 @@ function renderScene() {
+   const spoolTip=570-504;
+   const selectedTip=constrained.tip+(Math.min(constrained.tip,spoolTip)-constrained.tip)*(virtual ? (s.gate_feed===undefined ? 0 : 1-s.gate_feed) : s.gate_retraction || 0);
+   tip = tipAtPathDistance(selectedTip);
+-  const shapedTipOpacity=fullTipOpacity*(virtual && selectedTip<virtual.distanceAtY(virtual.hub) ? branchOpacity : 1)*Math.max(0,Math.min(1,(selectedTip-(570-502))/28));
++  const shapedTipOpacity=fullTipOpacity*(virtual && selectedTip<virtual.distanceAtY(virtual.hub) ? branchOpacity : 1)*clamp01((selectedTip-(570-502))/28);
+   const start = s.tails[gate] === null ? 0 : pathDistance(s.tails[gate]), stop = Math.max(0,selectedTip-coneOffset);
+   const macroUnit=s.units?.indexOf(s.unit) ?? 0;
+   const macroParams=s.configuration?.parameters?.[macroUnit] || {};
+@@ -809,8 +825,8 @@ function renderScene() {
+     `0 ${start} ${Math.max(0, stop - start)} ${length + 1}`,
+   );
+   let rackArrows='', rackFade=null, bowdenReach=1, enclosurePaths='';
+-  // The filament ends where they enter the unit go first, before the Bowden itself.
+-  const endReach=()=>Math.max(0,Math.min(1,(bowdenReach-.7)/.3));
++  // The filament ends inside the unit fade first, before the Bowden itself.
++  const endReach=()=>clamp01((bowdenReach-.7)/.3);
+   if (s.tips.length) {
+     const spoolViewAngle=Number($('spool-angle').value)*Math.PI/180;
+     const focusGate=s.gate>=0 ? focus : displayGates[0];
+@@ -819,23 +835,22 @@ function renderScene() {
+       .map(layout=>layout.name===s.unit ? {...layout,gates:displayGates} : layout);
+     if (s.gate!==rackGate || s.gate_slide!==undefined) { rackGate=s.gate; rackManualShift=0; }
+     // The scene reaches the panel edges: it bleeds into the card padding, at the same scale.
+-    const sceneWidth=$('scene').clientWidth, bleed=sceneWidth>2*rackBleedPx ? rackBleedPx*850/(sceneWidth-2*rackBleedPx) : 0;
+-    const rackOptions={current:s.unit,focus:focusGate,spacing:Number($('spool-spacing').value),angle:spoolViewAngle,bleed,
++    const sceneWidth=$('scene').clientWidth, bleed=sceneWidth>2*rackBleedPx ? rackBleedPx*SCENE_WIDTH/(sceneWidth-2*rackBleedPx) : 0;
++    const rackOptions={focus:focusGate,spacing:Number($('spool-spacing').value),angle:spoolViewAngle,bleed,
+       fullOpacity:s.gate_full_opacity ?? 1,slide:s.gate_slide!==undefined ? {from:s.gate_from,to:s.gate_to,t:s.gate_slide} : null};
+     const targetGrid=rackGrid(layouts,{...rackOptions,manual:rackManualShift});
+     rackManualShift=targetGrid.manual;
+-    bowdenReach=targetGrid.reach;
+     // The arrows scroll with a short ease instead of jumping.
+     const reducedMotion=matchMedia('(prefers-reduced-motion: reduce)').matches;
+     rackTween=tweenTo(reducedMotion ? null : rackTween,rackManualShift,animationNow(),rackScrollTime);
+     if (!rackTween.done) draw();
+     const grid=rackTween.value===rackManualShift ? targetGrid : rackGrid(layouts,{...rackOptions,manual:rackTween.value});
+     ({detached:bowdenDetached,reach:bowdenReach}=bowdenAttachment(bowdenDetached,grid.reach,grid.manual,rackOptions.spacing,s.gate_slide!==undefined));
+-    const visible=grid.lanes.filter(lane=>lane.x>-140 && lane.x<990).sort((a,b)=>a.row-b.row || b.x-a.x);
++    const visible=grid.lanes.filter(lane=>lane.x>-140 && lane.x<SCENE_WIDTH+140).sort((a,b)=>a.row-b.row || b.x-a.x);
+     const rowSpacing=135;
+     const lastRowY=Math.max(0,grid.rows-1)*rowSpacing;
+     const enclosureBottom=659+lastRowY+mmuOffset;
+-    $('scene').setAttribute('viewBox',`${-bleed} 0 ${850+2*bleed} ${enclosureBottom+21}`);
++    $('scene').setAttribute('viewBox',`${-bleed} 0 ${SCENE_WIDTH+2*bleed} ${enclosureBottom+21}`);
+     const shells=grid.units.map(unit=>{
+       const enclosureLeft=unit.left, enclosureRight=unit.right, unitLastRow=(unit.rows-1)*rowSpacing;
+       const glassLeft=enclosureLeft+6, glassRight=enclosureRight-6;
+@@ -872,7 +887,7 @@ function renderScene() {
+     for (const {index,x:laneX,row,lift} of visible) {
+       const operation=s.espoolers?.[index];
+       const active=espoolerActive(operation);
+-      // Offset the winding slightly right of the filament lane.
++      // Offset the winding slightly left of the filament lane.
+       const x=laneX-spoolDepth*Math.sin(spoolViewAngle)*spoolScale/2;
+       const y=549.6+row*rowSpacing-lift+mmuOffset;
+       const color=s.gate_colors[index] || DEFAULT_COLOR;
+@@ -926,9 +941,8 @@ function renderScene() {
+     if (grid.overflow.left || grid.overflow.right) rackFade={left:grid.overflow.left,right:grid.overflow.right,bleed,top:440+mmuOffset,bottom:enclosureBottom};
+     for (const side of [-1,1]) {
+       if (!(side<0 ? grid.overflow.left : grid.overflow.right)) continue;
+-      // The same size whatever the row count, level with the top row of spools.
+-      // Level with the middle of a single row unit.
+-      const height=105, top=(470+659)/2+mmuOffset-height/2, width=16, left=side<0 ? -bleed+2 : 850+bleed-2-width, middle=top+height/2;
++      // The same size whatever the row count, level with the middle of a single row unit.
++      const height=105, top=(470+659)/2+mmuOffset-height/2, width=16, left=side<0 ? -bleed+2 : SCENE_WIDTH+bleed-2-width, middle=top+height/2;
+       const label=side<0 ? 'Scroll to units on the left' : 'Scroll to units on the right';
+       rackArrows += `<g data-part="rack-scroll" data-direction="${side}" role="button" tabindex="0" aria-label="${label}" data-tooltip="${label}"><rect x="${left}" y="${top}" width="${width}" height="${height}" rx="4" fill="var(--scene-body, #edf2f6)" fill-opacity=".85" stroke="var(--scene-border, #96abba)" stroke-width=".8"/><path d="M${left+width/2-side*4} ${middle-30} L${left+width/2+side*4} ${middle} L${left+width/2-side*4} ${middle+30}" fill="none" stroke="var(--scene-text, #304c65)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></g>`;
+     }
+@@ -963,17 +977,17 @@ function renderScene() {
+     svg=svg.replace(`<!--parked-tip-${branch.gate}-->`,shapedTip(s.gate_feed===undefined ? virtual.parkDistance : Math.min(virtual.parkDistance,virtual.bottom-feedFront(branch.gate)),
+       s.gate_colors[branch.gate] || DEFAULT_COLOR,'parked-tip',s.hair_lengths?.[branch.gate] ?? 15,route));
+   }
+-  svg += `<defs><linearGradient id="bowden-fade-gradient" gradientUnits="userSpaceOnUse" x1="0" x2="0" y1="${470+mmuOffset}" y2="${484+mmuOffset}"><stop stop-color="rgb(${Math.round(128*endReach())},${Math.round(128*endReach())},${Math.round(128*endReach())})"/><stop offset="1" stop-color="black"/></linearGradient><mask id="bowden-end-fade" maskUnits="userSpaceOnUse" x="0" y="0" width="850" height="700"><rect width="850" height="700" fill="white"/><rect x="${virtual ? virtual.branches[0].x-20 : lane.x-20}" y="${470+mmuOffset}" width="${virtual ? virtual.branches.at(-1).x-virtual.branches[0].x+40 : 40}" height="230" fill="${virtual ? 'black' : 'url(#bowden-fade-gradient)'}"/></mask></defs>`;
++  svg += `<defs><linearGradient id="bowden-fade-gradient" gradientUnits="userSpaceOnUse" x1="0" x2="0" y1="${470+mmuOffset}" y2="${484+mmuOffset}"><stop stop-color="rgb(${Math.round(128*endReach())},${Math.round(128*endReach())},${Math.round(128*endReach())})"/><stop offset="1" stop-color="black"/></linearGradient><mask id="bowden-end-fade" maskUnits="userSpaceOnUse" x="0" y="0" width="${SCENE_WIDTH}" height="${MASK_HEIGHT}"><rect width="${SCENE_WIDTH}" height="${MASK_HEIGHT}" fill="white"/><rect x="${mmuColumn.left}" y="${470+mmuOffset}" width="${mmuColumn.right-mmuColumn.left}" height="230" fill="${virtual ? 'black' : 'url(#bowden-fade-gradient)'}"/></mask></defs>`;
+   const extruderGearY=tube.getPointAtLength(progress(s.layout.extruder_gears ?? entry) * length).y;
+   if (syncForDisplay(e, s, Boolean(playing) || !live || paused)) {
+-    const lastBranch=virtual?.branches.at(-1);
+     const syncY=435+hardwareOffset;
+-    const syncLeft=virtual
+-      ? lastBranch.x+(virtual.active.gate === lastBranch.gate ? 38 : 15)
+-      : lane.x+45;
++    // Beside the unit, on the side the gears are nearer.
++    const syncSide=virtual ? syncIndicatorSide(virtual) : 1;
++    const syncEdge=virtual ? (syncSide<0 ? virtual.branches[0] : virtual.branches.at(-1)) : {x:lane.x+45-15};
++    const syncX=syncEdge.x+syncSide*((virtual?.active === syncEdge ? 38 : 15)+18);
+     const syncIcon=(x,y,scale=1)=>`<g transform="translate(${x} ${y}) scale(${scale}) rotate(35)" fill="none" stroke="#53b9b0" stroke-width="2.2"><rect x="-12" y="-5" width="15" height="10" rx="5"/><rect x="-3" y="-5" width="15" height="10" rx="5"/></g>`;
+     svg += `<g id="extruder-synced-indicator" aria-label="Extruder and MMU gears synced">${syncIcon(E+47,extruderGearY,.7)}</g>`;
+-    svg += `<g id="synced-indicator" aria-label="Extruder and MMU gears synced">${syncIcon(syncLeft+18,syncY)}<text x="${syncLeft+18}" y="${syncY+21}" text-anchor="middle" font-size="10" fill="var(--scene-text, #304c65)">Synced</text></g>`;
++    svg += `<g id="synced-indicator" aria-label="Extruder and MMU gears synced">${syncIcon(syncX,syncY)}<text x="${syncX}" y="${syncY+21}" text-anchor="middle" font-size="10" fill="var(--scene-text, #304c65)">Synced</text></g>`;
+   } else if (!virtual) {
+     const gripState=e.kind === 'movement' && (playing || !live || paused) ? e.before : s;
+     if (gripState?.mmu_gripped === true)
+@@ -983,41 +997,40 @@ function renderScene() {
+   const references = toolheadReferences(s).map(ref => ({...ref,
+     y: tube.getPointAtLength(progress(ref.position) * length).y})).sort((a, b) => a.y - b.y);
+   let previousLabelY = -Infinity;
+-  const mm = round1;
+   for (const ref of references) {
+     if (ref.label === 'Blade' && ref.y < extruderGearY) {
+-      svg += `<g class="toolhead-reference"><text ${dimensionLink('Blade')} x="${E+86}" y="${ref.y}" text-anchor="start" dominant-baseline="middle" font-size="10" fill="var(--scene-muted, #6e8190)"><tspan class="reference-title">Blade · ${mm(ref.distance)}mm</tspan></text></g>`;
++      svg += `<g class="toolhead-reference"><text ${dimensionLink('Blade')} x="${E+86}" y="${ref.y}" text-anchor="start" dominant-baseline="middle" font-size="10" fill="var(--scene-muted, #6e8190)"><tspan class="reference-title">Blade · ${round1(ref.distance)}mm</tspan></text></g>`;
+       continue;
+     }
+     if (ref.label === 'Extruder sensor' && ref.gap != null) {
+       const gearY=references.find(item=>item.label === 'Extruder entry').y;
+       const top=Math.min(ref.y,gearY)+2, bottom=Math.max(ref.y,gearY)-2;
+-      svg += `<g class="toolhead-reference"><path d="M${E-25} ${ref.y} H${E-70} M${E-55} ${top} V${bottom} M${E-52} ${top+4} L${E-55} ${top} L${E-58} ${top+4} M${E-52} ${bottom-4} L${E-55} ${bottom} L${E-58} ${bottom-4}" fill="none" stroke="var(--scene-border, #96abba)"/><text ${dimensionLink('Extruder to entry')} x="${E-63}" y="${(ref.y+gearY)/2}" text-anchor="end" dominant-baseline="middle" font-size="10" fill="var(--scene-muted, #6e8190)">Extruder to entry · ${mm(ref.gap)}mm</text></g>`;
++      svg += `<g class="toolhead-reference"><path d="M${E-25} ${ref.y} H${E-70} ${dimensionArrow(E-55,top,bottom)}" fill="none" stroke="var(--scene-border, #96abba)"/><text ${dimensionLink('Extruder to entry')} x="${E-63}" y="${(ref.y+gearY)/2}" text-anchor="end" dominant-baseline="middle" font-size="10" fill="var(--scene-muted, #6e8190)">Extruder to entry · ${round1(ref.gap)}mm</text></g>`;
+       continue;
+     }
+     const labelY = Math.max(ref.y, previousLabelY + 17);
+     previousLabelY = labelY;
+-    svg += `<g class="toolhead-reference"><path d="M${ref.label === 'Extruder entry' ? E-46 : E-25} ${ref.y} H${E-55} L${E-70} ${labelY}" fill="none" stroke="var(--scene-border, #96abba)" stroke-width="1"/><text ${dimensionLink(ref.label)} x="${E-76}" y="${labelY}" text-anchor="end" dominant-baseline="middle" font-size="10" fill="var(--scene-muted, #6e8190)"><tspan class="reference-title">${ref.label} · ${mm(ref.distance)}mm</tspan></text></g>`;
++    svg += `<g class="toolhead-reference"><path d="M${ref.label === 'Extruder entry' ? E-46 : E-25} ${ref.y} H${E-55} L${E-70} ${labelY}" fill="none" stroke="var(--scene-border, #96abba)" stroke-width="1"/><text ${dimensionLink(ref.label)} x="${E-76}" y="${labelY}" text-anchor="end" dominant-baseline="middle" font-size="10" fill="var(--scene-muted, #6e8190)"><tspan class="reference-title">${ref.label} · ${round1(ref.distance)}mm</tspan></text></g>`;
+   }
+   const cooling = coolingTubeMeasurements(s);
+   if (cooling) {
+     const startY = tube.getPointAtLength(progress(cooling.start) * length).y;
+     const endY = tube.getPointAtLength(progress(cooling.end) * length).y;
+     const midY = (startY + endY) / 2;
+-    svg += `<g class="cooling-measurements" fill="var(--scene-muted, #6e8190)" font-size="10"><path d="M${E-25} ${startY} H${E-70} M${E-25} ${endY} H${E-70}" fill="none" stroke="var(--scene-border, #96abba)"/><path data-part="cooling-length-arrow" d="M${E-55} ${startY-2} V${endY+2} M${E-52} ${endY+6} L${E-55} ${endY+2} L${E-58} ${endY+6} M${E-52} ${startY-6} L${E-55} ${startY-2} L${E-58} ${startY-6}" fill="none" stroke="var(--scene-border, #96abba)"/><text ${dimensionLink('Cooling tube position')} x="${E-76}" y="${startY}" text-anchor="end" dominant-baseline="middle">Cooling tube position · ${mm(cooling.position)}mm</text><text ${dimensionLink('Cooling tube length')} x="${E-63}" y="${midY}" text-anchor="end" dominant-baseline="middle">Cooling tube length · ${mm(cooling.length)}mm</text></g>`;
++    svg += `<g class="cooling-measurements" fill="var(--scene-muted, #6e8190)" font-size="10"><path d="M${E-25} ${startY} H${E-70} M${E-25} ${endY} H${E-70}" fill="none" stroke="var(--scene-border, #96abba)"/><path data-part="cooling-length-arrow" d="${dimensionArrow(E-55,startY-2,endY+2,-4)}" fill="none" stroke="var(--scene-border, #96abba)"/><text ${dimensionLink('Cooling tube position')} x="${E-76}" y="${startY}" text-anchor="end" dominant-baseline="middle">Cooling tube position · ${round1(cooling.position)}mm</text><text ${dimensionLink('Cooling tube length')} x="${E-63}" y="${midY}" text-anchor="end" dominant-baseline="middle">Cooling tube length · ${round1(cooling.length)}mm</text></g>`;
+   }
+   for (const [name, d] of displayedSensors) {
+     if (isBufferSensor(name)) continue;
+     const suffix = sensorName(name).match(/^mmu_.*_(\d+)$/);
+     if (suffix && Number(suffix[1]) !== gate && !virtual) continue;
+     if (d.position === null && !isTouchSensor(name)) continue;
+-    const pt = sensorPoint(name, d);
++    const pt = sensorPoint(name, d, true);
+     const short = name.split(':').at(-1);
+     const sensorLabel = isTouchSensor(name) ? 'touch' : /^mmu_entry(?:_\d+)?$/.test(short) ? 'entry' : /^mmu_exit(?:_\d+)?$/.test(short) ? 'exit' : short === 'mmu_shared_exit' ? 'shared exit' : short;
+     // Leave a one-unit gap outside the tube and the five-unit sensor radius. MMU-side labels sit left of the
+     // tube, toolhead-side labels right of it.
+     const sensorX=pt.x-16;
+-    const mmuSide=isTouchSensor(name) || pt.x < (EXIT+E)/2;
++    const mmuSide=isTouchSensor(name) || pt.x < BUFFER_CENTER_X;
+     const branchGate=virtual && ['entry','exit'].includes(sensorLabel) ? virtual.branches.find(branch=>branch.x===pt.x)?.gate : undefined;
+     // A branch's sensors brighten with its gear as the selection arrives, rather than switching at once.
+     const sensorClass=branchGate!==undefined ? ' virtual-gate-sensor' : '';
+@@ -1034,7 +1047,7 @@ function renderScene() {
+     }
+   }
+   for (const [x, y, type, gearGate] of [
+-    ...(virtual ? [[virtual.active.x,435+hardwareOffset,"gear",gate]] : [[lane.x,435+hardwareOffset,"gear",gate]]),
++    [(virtual?.active ?? lane).x,435+hardwareOffset,"gear",gate],
+     [E, extruderGearY, "extruder"],
+   ]) {
+     const names = s.drive_motors?.[type] || Object.keys(s.motors).filter(n => n.includes(type));
+@@ -1057,10 +1070,10 @@ function renderScene() {
+         const sensor = unitSensors.find(([name]) => name === encoderAnchor.name);
+         const anchor = sensorPoint(...sensor);
+         const top = Math.min(pt.y,anchor.y), bottom = Math.max(pt.y,anchor.y);
+-        const value = `${encoderAnchor.offset > 0 ? '+' : ''}${mm(encoderAnchor.offset)}mm`;
++        const value = `${encoderAnchor.offset > 0 ? '+' : ''}${round1(encoderAnchor.offset)}mm`;
+         const unitIndex = s.units?.indexOf(s.unit) ?? 0;
+         if (Object.hasOwn(s.configuration?.parameters?.[unitIndex] || {}, 'gate_endstop_to_encoder'))
+-        svg += `<g id="encoder-offset" fill="var(--scene-muted, #6e8190)" font-size="10"><path d="M${pt.x-106} ${anchor.y} H${pt.x-94} M${pt.x-106} ${pt.y} H${pt.x-94} M${pt.x-100} ${top+2} V${bottom-2} M${pt.x-103} ${top+6} L${pt.x-100} ${top+2} L${pt.x-97} ${top+6} M${pt.x-103} ${bottom-6} L${pt.x-100} ${bottom-2} L${pt.x-97} ${bottom-6}" fill="none" stroke="var(--scene-border, #96abba)"/><text ${dimensionLink('Encoder offset')} x="${pt.x-108}" y="${(top+bottom)/2-6.5}" text-anchor="end" dominant-baseline="middle"><tspan class="encoder-offset-title">Gate endstop to</tspan><tspan class="encoder-offset-value" x="${pt.x-108}" dy="13" text-anchor="middle">encoder · ${value}</tspan></text></g>`;
++        svg += `<g id="encoder-offset" fill="var(--scene-muted, #6e8190)" font-size="10"><path d="M${pt.x-106} ${anchor.y} H${pt.x-94} M${pt.x-106} ${pt.y} H${pt.x-94} ${dimensionArrow(pt.x-100,top+2,bottom-2)}" fill="none" stroke="var(--scene-border, #96abba)"/><text ${dimensionLink('Encoder offset')} x="${pt.x-108}" y="${(top+bottom)/2-6.5}" text-anchor="end" dominant-baseline="middle"><tspan class="encoder-offset-title">Gate endstop to</tspan><tspan class="encoder-offset-value" x="${pt.x-108}" dy="13" text-anchor="middle">encoder · ${value}</tspan></text></g>`;
+       }
+       // Device positions are interpolated alongside each captured move.
+       const angle = gearAngle(d.encoder_pos || 0, 1, 11);
+@@ -1091,7 +1104,7 @@ function renderScene() {
+       const rows=Array.from({length:281},(_,i)=>200+i)
+         .filter(y=>Math.abs(y-452)>=20);
+       const labelY=rows.reduce((best,y)=>Math.abs(y-centerY)<Math.abs(best-centerY) ? y : best,rows[0] ?? 470);
+-      svg += `<g id="cut-fragment-label"><text id="cut-fragment-length" x="${E+64}" y="${labelY}" text-anchor="start" dominant-baseline="middle" font-size="9" fill="var(--scene-muted, #6e8190)">Cut fragment · ${mm(cutLength)}mm</text></g>`;
++      svg += `<g id="cut-fragment-label"><text id="cut-fragment-length" x="${E+64}" y="${labelY}" text-anchor="start" dominant-baseline="middle" font-size="9" fill="var(--scene-muted, #6e8190)">Cut fragment · ${round1(cutLength)}mm</text></g>`;
+     }
+     if (segment.tip_shape === 'cone') {
+       // The shrinking fragment's cone must never cover the incoming filament behind it.
+@@ -1117,6 +1130,8 @@ function renderScene() {
+     const jointOpacity = Math.max(0, Math.min(1, (end-cutJoint.start)/5));
+     svg += `<path id="cut-joint-gap" d="M${E-3.5} ${jointY} H${E+3.5}" stroke="var(--scene-tube, #edf4f8)" stroke-width="0.75" opacity="${jointOpacity}"/>`;
+   }
++  // Below the nozzle only the MMU column may show filament, so a tip never draws across the toolhead.
++  const tipClip=(id,withFunnel)=>`<clipPath id="${id}"><rect x="0" y="0" width="${SCENE_WIDTH}" height="${nozzleZero}"/><rect x="0" y="${nozzleZero}" width="${mmuColumn.right}" height="${MASK_HEIGHT-nozzleZero}"/>${withFunnel ? `<path d="${nozzleFunnel}"/>` : ''}</clipPath>`;
+   const flooding=s.nozzle_fill_fraction != null && s.nozzle_fill_fraction < 1 && tip >= end-.001;
+   if (residual > 0 || tip >= end-.01) {
+     // Once the incoming end reaches zero, do not leave an old-color rim around its cone.
+@@ -1127,7 +1142,7 @@ function renderScene() {
+   const plan=s.purge_transition;
+   const meltingTip=tip >= end-.001 && plan && s.extruded_mm < plan.start_mm+plan.retained_mm+plan.mix_mm;
+   if (spoolFill(s,gate)>0 && (s.tip_shapes?.[gate] === 'cone' || meltingTip || s.cone_edge_opacity > 0)) {
+-    svg += `<defs><clipPath id="tip-nozzle-clip"><rect x="0" y="0" width="850" height="${nozzleZero}"/><rect x="0" y="${nozzleZero}" width="${virtual ? virtual.branches.at(-1).x+20 : lane.x+120}" height="${700-nozzleZero}"/>${flooding ? '' : `<path d="${nozzleFunnel}"/>`}</clipPath></defs><g opacity="${shapedTipOpacity}" mask="url(#bowden-end-fade)" clip-path="url(#tip-nozzle-clip)"><g mask="url(#outside-mmu)">${shapedTip(tip,s.filament?.incoming_color || DEFAULT_COLOR,'attached-tip')}</g></g>`;
++    svg += `<defs>${tipClip('tip-nozzle-clip',!flooding)}</defs><g opacity="${shapedTipOpacity}" mask="url(#bowden-end-fade)" clip-path="url(#tip-nozzle-clip)">${shapedTip(tip,s.filament?.incoming_color || DEFAULT_COLOR,'attached-tip')}</g>`;
+   }
+   if (tip >= end-.01 || Number.isFinite(s.purge_transition?.nozzle_arrival_mm)) {
+     const fillHeight=(nozzleExit-nozzleZero)*(s.nozzle_fill_fraction ?? 1);
+@@ -1135,7 +1150,7 @@ function renderScene() {
+     svg += `<defs><linearGradient id="nozzle-fill-gradient" gradientUnits="userSpaceOnUse" x1="${E}" x2="${E}" y1="${nozzleZero}" y2="${nozzleZero+Math.max(.001,fillHeight)}"><stop stop-color="#${s.filament?.incoming_color || DEFAULT_COLOR}"/><stop offset="1" stop-color="#${outletColor}"/></linearGradient><clipPath id="nozzle-fill-clip"><rect x="${E-10}" y="${nozzleZero}" width="20" height="${fillHeight}"/></clipPath></defs><path id="nozzle-fill-front" d="${nozzleFunnel}" fill="url(#nozzle-fill-gradient)" clip-path="url(#nozzle-fill-clip)"/>`;
+   }
+   // Keep the dissolving tip edge above the flood, clipped to the complete nozzle bore.
+-  if (attachedTipEdge) svg += `<defs><clipPath id="tip-edge-clip"><rect x="0" y="0" width="850" height="${nozzleZero}"/><rect x="0" y="${nozzleZero}" width="${virtual ? virtual.branches.at(-1).x+20 : lane.x+120}" height="${700-nozzleZero}"/><path d="${nozzleFunnel}"/></clipPath></defs><g opacity="${shapedTipOpacity}" mask="url(#bowden-end-fade)" clip-path="url(#tip-edge-clip)">${attachedTipEdge}</g>`;
++  if (attachedTipEdge) svg += `<defs>${tipClip('tip-edge-clip',true)}</defs><g opacity="${shapedTipOpacity}" mask="url(#bowden-end-fade)" clip-path="url(#tip-edge-clip)">${attachedTipEdge}</g>`;
+   svg += `<path id="nozzle-side-shadows" d="M${E-5.5} 435 Q${E-3.5} 435 ${E-3.5} 437 V449 L${E-shadowEndX} ${shadowEndY} V${nozzleExit} M${E+5.5} 435 Q${E+3.5} 435 ${E+3.5} 437 V449 L${E+shadowEndX} ${shadowEndY} V${nozzleExit}" fill="none" stroke="color-mix(in srgb, var(--scene-nozzle, #9cafbe), black 50%)" stroke-width="0.8" stroke-linecap="round"/>`;
+   const {amount:coilAmount, layers, pitch, coils, drop} = purgeCoils(s, nozzleDiameter);
+   if (coilAmount > 0) {
+@@ -1176,7 +1191,7 @@ function renderScene() {
+   const bufferShown=bufferFade ? bowdenReach : 1, gapShade=Math.round(255*(1-bufferShown));
+   svg=svg.replace('@@buffer-opacity@@',bufferShown).replace('@@buffer-gap@@',`rgb(${gapShade},${gapShade},${gapShade})`);
+   const reachCut=195+bowdenReach*380;
+-  svg = `<defs><linearGradient id="bowden-reach-gradient" gradientUnits="userSpaceOnUse" x1="0" x2="0" y1="${reachCut-40}" y2="${reachCut}"><stop stop-color="white"/><stop offset="1" stop-color="black"/></linearGradient><mask id="bowden-reach-fade" maskUnits="userSpaceOnUse" x="-1000" y="-100" width="3000" height="4000"><rect x="-1000" y="-100" width="3000" height="4000" fill="white"/><rect x="-1000" y="0" width="${1200+EXIT}" height="534" fill="url(#bowden-reach-gradient)"/><path d="${enclosurePaths}" fill="white"/></mask></defs><g mask="url(#bowden-reach-fade)">${svg}</g>`;
++  svg = `<defs><linearGradient id="bowden-reach-gradient" gradientUnits="userSpaceOnUse" x1="0" x2="0" y1="${reachCut-40}" y2="${reachCut}"><stop stop-color="white"/><stop offset="1" stop-color="black"/></linearGradient><mask id="bowden-reach-fade" maskUnits="userSpaceOnUse" x="-1000" y="-100" width="3000" height="4000"><rect x="-1000" y="-100" width="3000" height="4000" fill="white"/><rect x="-1000" y="0" width="${1000+BUFFER_CENTER_X}" height="534" fill="url(#bowden-reach-gradient)"/><path d="${enclosurePaths}" fill="white"/></mask></defs><g mask="url(#bowden-reach-fade)">${svg}</g>`;
+   $("scene").innerHTML = rackFade ? `${rackFadeMask(rackFade)}<g mask="url(#rack-edge-fade)">${svg}</g>${rackArrows}` : svg+rackArrows;
+   for (const [index] of spoolRenderers) {
+     if (!spoolRequests.has(index)) spoolRenderers.delete(index);
+@@ -1209,8 +1224,6 @@ function renderScene() {
+   const encoderTitle = $("scene").querySelector('.encoder-offset-title');
+   if (encoderTitle) $("scene").querySelector('.encoder-offset-value')
+     .setAttribute('x',Number(encoderTitle.parentNode.getAttribute('x'))-encoderTitle.getComputedTextLength()/2);
+-  const bodyTop = 181; // Fixed 254-unit housing, ending at y=435.
+-  $("extruder-body").setAttribute('d', `M${E-10} ${bodyTop} H${E-18} Q${E-20} ${bodyTop} ${E-20} ${bodyTop+2} V435 H${E+20} V${bodyTop+2} Q${E+20} ${bodyTop} ${E+18} ${bodyTop} H${E+10}`);
+   $("sensors").replaceChildren(
+     ...unitSensors.map(([name, d]) => {
+       const el = document.createElement("button");
+@@ -1400,6 +1413,7 @@ function downloadTelemetry() {
+   link.href=url; link.download='happy-hare-motion.jsonl'; link.click();
+   setTimeout(()=>URL.revokeObjectURL(url),1000);
+ }
++$('close-recording').onclick = () => changeView(returnMode).then(() => message('Returned to the live source.'), e => message(e.message, true));
+ $('save-motion').onclick = downloadTelemetry;
+ $('load-telemetry').onclick = () => $('telemetry-file').click();
+ $('telemetry-file').onchange = async () => {
+@@ -1412,6 +1426,7 @@ $('telemetry-file').onchange = async () => {
+     replay.accept(records); // Validate completely before replacing the current view.
+     if (!offline && socket?.readyState===1) await rpc('printer.objects.subscribe',{objects:{}}).catch(()=>{});
+     await telemetryStream.stop();
++    if (!offline) returnMode=viewMode;
+     modeChosen=true; viewMode='playback'; offline=true; subscriptionGeneration++; liveTarget=null; liveFrom=null;
+     pending.forEach(p=>p.reject(Error('Switched to offline recording'))); pending.clear();
+     sourceReplay=replay; sourceRecords=records;
+diff --git a/viewer/buffer-view.js b/viewer/buffer-view.js
+index 2ee0cf9..11f02c7 100644
+--- a/viewer/buffer-view.js
++++ b/viewer/buffer-view.js
+@@ -2,10 +2,7 @@
+ // The sync-feedback buffer drawing. App state (homing rings, the sensor pulse, the frame clock) is passed in.
+ // `gapFill` shades the gap the buffer cuts in the Bowden tube: black while shown, white once faded away.
+ import {escape} from './util.js';
+-import {BOWDEN_EXIT_X, bufferPiston, bufferSpringPath} from './playback.js';
+-
+-// The housing is centred on the Bowden's horizontal run, 200 right of the exit.
+-const CENTER=BOWDEN_EXIT_X+200;
++import {SCENE_WIDTH, BUFFER_CENTER_X as CENTER, bufferPiston, bufferSpringPath} from './playback.js';
+ 
+ // Buffer drawing is isolated from the toolhead and filament layers.
+ export function renderBuffer(s, d, bufferSensors, sensorFill, {homingRing, pulse, now, gapFill='black'}) {
+@@ -18,7 +15,7 @@ export function renderBuffer(s, d, bufferSensors, sensorFill, {homingRing, pulse
+   const edge=tick(piston.position);
+   // Retain protrusion even at the maximum-tension stop.
+   const pistonRight=edge+80;
+-  markup += `<defs><mask id="buffer-tube-gap" maskUnits="userSpaceOnUse" x="0" y="0" width="850" height="700"><rect width="850" height="700" fill="white"/><rect x="${CENTER-38}" y="50" width="${pistonRight-4-CENTER+38}" height="50" fill="${gapFill}"/></mask></defs><g id="sync-buffer"><path data-part="buffer-filament-guide" d="M${pistonRight-4} 66.5 H${CENTER-38} M${pistonRight-4} 83.5 H${CENTER-38}" fill="none" stroke="var(--scene-tube-border, #b1c4d2)" stroke-width="1.2" opacity="0.3"/><text x="${CENTER}" y="38" text-anchor="middle" font-size="10" fill="var(--scene-text, #304c65)">Sync-feedback buffer</text><g fill="none" stroke="var(--scene-border, #96abba)" stroke-width="1.5"><rect id="buffer-housing" x="${CENTER-42}" y="46" width="84" height="51.88" rx="6.4"/><rect id="buffer-piston" x="${edge}" y="59" width="80" height="32" rx="5.6"/></g><g fill="var(--scene-tube-border, #b1c4d2)"><rect data-part="buffer-housing-port" x="${CENTER-44.4}" y="62.2" width="4.8" height="25.6" rx="2.4"/><rect data-part="buffer-piston-port" x="${pistonRight-2.4}" y="62.2" width="4.8" height="25.6" rx="2.4"/></g>`;
++  markup += `<defs><mask id="buffer-tube-gap" maskUnits="userSpaceOnUse" x="0" y="0" width="${SCENE_WIDTH}" height="700"><rect width="${SCENE_WIDTH}" height="700" fill="white"/><rect x="${CENTER-38}" y="50" width="${pistonRight-4-CENTER+38}" height="50" fill="${gapFill}"/></mask></defs><g id="sync-buffer"><path data-part="buffer-filament-guide" d="M${pistonRight-4} 66.5 H${CENTER-38} M${pistonRight-4} 83.5 H${CENTER-38}" fill="none" stroke="var(--scene-tube-border, #b1c4d2)" stroke-width="1.2" opacity="0.3"/><text x="${CENTER}" y="38" text-anchor="middle" font-size="10" fill="var(--scene-text, #304c65)">Sync-feedback buffer</text><g fill="none" stroke="var(--scene-border, #96abba)" stroke-width="1.5"><rect id="buffer-housing" x="${CENTER-42}" y="46" width="84" height="51.88" rx="6.4"/><rect id="buffer-piston" x="${edge}" y="59" width="80" height="32" rx="5.6"/></g><g fill="var(--scene-tube-border, #b1c4d2)"><rect data-part="buffer-housing-port" x="${CENTER-44.4}" y="62.2" width="4.8" height="25.6" rx="2.4"/><rect data-part="buffer-piston-port" x="${pistonRight-2.4}" y="62.2" width="4.8" height="25.6" rx="2.4"/></g>`;
+   const geometry=Object.values(s.buffers || {}).find(buffer=>buffer.gates.includes(s.gate));
+   const spring=geometry?.spring ?? d.spring ?? 'none';
+   const springSides = spring === 'neutral' || spring === 0 ? ['left','right']
+diff --git a/viewer/console-log.js b/viewer/console-log.js
+index 44f906b..eb9ded0 100644
+--- a/viewer/console-log.js
++++ b/viewer/console-log.js
+@@ -31,6 +31,11 @@ export function consoleEndsWith(text) {
+   const lines = String(text).split('\n');
+   return last.replace(/^!!\s*/, '') === lines[lines.length - 1].replace(/^!!\s*/, '');
+ }
++// Brings the newest line into view; later lines then follow, as they do whenever the log is already at its end.
++export function scrollConsoleToEnd() {
++  const log = $('mini-console');
++  log.scrollTop = log.scrollHeight;
++}
+ export function consoleLine(text, kind = 'response') {
+   const log = $('mini-console');
+   const follow = log.scrollHeight-log.scrollTop-log.clientHeight < 32;
+diff --git a/viewer/index.html b/viewer/index.html
+index 009cf4e..e2003c4 100644
+--- a/viewer/index.html
++++ b/viewer/index.html
+@@ -39,8 +39,7 @@
+         <div class="playback-row"><button id="previous" data-tooltip="Previous step (Left Arrow)" aria-label="Previous step (Left Arrow)"><svg class="transport-icon transport-outline" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M11 5v14L2 12z M22 5v14l-9-7z"/></svg></button><button id="play-previous" data-tooltip="Play previous step in reverse (Shift+Left)" aria-label="Play previous step in reverse" disabled><svg class="transport-icon transport-outline" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M23 4v16L11 12z"/><text x="4" y="16" text-anchor="middle" font-size="12" font-family="sans-serif" font-weight="700" fill="currentColor">1</text></svg></button><button id="play-step" data-tooltip="Play one step (Shift+Right)" aria-label="Play one step" disabled><svg class="transport-icon transport-outline" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M1 4v16l12-8z"/><text x="20" y="16" text-anchor="middle" font-size="12" font-family="sans-serif" font-weight="700" fill="currentColor">1</text></svg></button><button id="next" data-tooltip="Next step (Right Arrow)" aria-label="Next step (Right Arrow)"><svg class="transport-icon transport-outline" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M2 5v14l9-7z M13 5v14l9-7z"/></svg></button></div>
+         <div class="playback-row"><button id="save-motion">Save telemetry</button><button id="load-telemetry">Load telemetry</button></div>
+         <input id="telemetry-file" type="file" accept=".jsonl,.ndjson,.json" hidden>
+-        <p id="recording-name" class="note" hidden></p>
+-        <label class="playback-option"><input id="compress-bowden" type="checkbox">Compress Bowden playback time</label>
++        <div id="recording-bar" class="recording-bar" hidden><span id="recording-name"></span><button id="close-recording" type="button" data-tooltip="Close the recording and return to the live source">Return to live</button></div>
+       </section>
+       <aside id="runtime-parameters" aria-label="Runtime parameters">
+         <h2>Runtime parameters</h2>
+@@ -72,6 +71,7 @@
+         <label class="viewer-setting-slider" for="spool-spacing">Spool spacing <output id="spool-spacing-value">54</output><input id="spool-spacing" type="range" min="45" max="75" value="54" step="1"></label>
+           </div>
+         </div>
++        <label class="playback-option"><input id="compress-bowden" type="checkbox">Compress Bowden playback time</label>
+         <div class="settings-divider" role="separator" aria-label="Debug controls">Debug</div>
+         <label class="nozzle-control" for="nozzle-diameter">Nozzle size
+           <select id="nozzle-diameter" aria-label="Nozzle diameter">
+diff --git a/viewer/playback.js b/viewer/playback.js
+index 5972e85..c1c5bcb 100644
+--- a/viewer/playback.js
++++ b/viewer/playback.js
+@@ -1,10 +1,15 @@
+-import {short as sensorName, DEFAULT_COLOR, round1} from './util.js';
++import {short as sensorName, DEFAULT_COLOR, round1, clamp01} from './util.js';
+ 
+-// The drawing's two vertical axes: the MMU side (Bowden exit, gears, sensors) on the left, the extruder column on the right.
+-export const BOWDEN_EXIT_X=270, EXTRUDER_X=680;
++// The drawing's vertical axes: the MMU side (Bowden exit, gears, sensors) on the left, the extruder column on the right.
++export const SCENE_WIDTH=850, BOWDEN_EXIT_X=270, EXTRUDER_X=680;
++// The buffer sits on the Bowden's horizontal run; everything left of its centre belongs to the MMU side.
++export const BUFFER_CENTER_X=BOWDEN_EXIT_X+200;
++export const VIRTUAL_COLUMNS=6;
+ // From the exit up and over to the top of the extruder: a vertical run, then a rounded horizontal run at y=75.
+-export const BOWDEN_TO_EXTRUDER=`L${BOWDEN_EXIT_X} 150 Q${BOWDEN_EXIT_X} 75 ${BOWDEN_EXIT_X+95} 75 L${EXTRUDER_X-95} 75 Q${EXTRUDER_X} 75 ${EXTRUDER_X} 170 L${EXTRUDER_X} 449`;
+-// How the Bowden descends into the MMU: from the hub at the exit, over a diagonal, to the lane of a gate.
++const bowdenToExtruder=endY=>`L${BOWDEN_EXIT_X} 150 Q${BOWDEN_EXIT_X} 75 ${BOWDEN_EXIT_X+95} 75 L${EXTRUDER_X-95} 75 Q${EXTRUDER_X} 75 ${EXTRUDER_X} 170 L${EXTRUDER_X} ${endY}`;
++
++// How the Bowden descends into the MMU: from the hub at the exit, over a diagonal, to the lane of a gate,
++// then on to the extruder. `pathFrom` starts at height `start` and ends at `endY` in the extruder.
+ function bowdenDescent(verticalOffset) {
+   const bottom=570+verticalOffset, shoulder=370+verticalOffset, hub=180+verticalOffset;
+   const distanceAtY=laneX=>{
+@@ -13,48 +18,45 @@ function bowdenDescent(verticalOffset) {
+       : bottom-shoulder+diagonal*(shoulder-y)/(shoulder-hub);
+   };
+   const branchPath=(x,start=bottom)=>{
+-    // Each bend starts where it always has (`bend` along the vertical, just above an exit sensor) but sweeps
+-    // further (`sweep`) along the diagonal, which softens the radius.
++    // Each bend starts `bend` along the vertical, just above an exit sensor, and sweeps `sweep` along the
++    // diagonal, which softens the radius.
+     const bend=20, sweep=46, diagonalLength=Math.hypot(BOWDEN_EXIT_X-x,hub-shoulder);
+     const dx=(BOWDEN_EXIT_X-x)*sweep/diagonalLength, dy=(hub-shoulder)*sweep/diagonalLength;
+     return `M${x} ${start} V${shoulder+bend} Q${x} ${shoulder} ${x+dx} ${shoulder+dy} L${BOWDEN_EXIT_X-dx} ${hub-dy} Q${BOWDEN_EXIT_X} ${hub} ${BOWDEN_EXIT_X} ${hub-bend}`;
+   };
+-  return {bottom,shoulder,hub,distanceAtY,branchPath};
++  const lane=x=>({distanceAtY:distanceAtY(x),
++    pathFrom:(start=bottom,endY=449)=>`${branchPath(x,start)} ${bowdenToExtruder(endY)}`});
++  return {bottom,shoulder,hub,branchPath,lane};
+ }
+ 
+ // A selector with one gate position (not virtual) uses the path of the right-most gate of a four gate virtual selector,
+ // which sits further from the exit than the rest and so brings the unit closer to the middle of the drawing.
+ export const bowdenLaneOffset=spacing=>1.5*spacing;
+ export function bowdenLane(spacing=54, verticalOffset=0) {
+-  const {bottom,shoulder,hub,distanceAtY,branchPath}=bowdenDescent(verticalOffset);
+   const x=BOWDEN_EXIT_X+bowdenLaneOffset(spacing);
+-  return {x,bottom,shoulder,hub,distanceAtY:distanceAtY(x),path:`${branchPath(x)} ${BOWDEN_TO_EXTRUDER}`};
++  return {x,...bowdenDescent(verticalOffset).lane(x)};
+ }
+ 
++// Which side of a virtual selector's gates the 'synced' indicator sits: left while the gears are in the first half
++// of the gates, right in the second half and at the centre.
++export const syncIndicatorSide=({branches,active})=>branches.indexOf(active) < (branches.length-1)/2 ? -1 : 1;
++
+ export function virtualSelectorLayout(state, spacing=54, verticalOffset=0) {
+   if (state.selector_type!=='VirtualSelector') return null;
+   const gates=state.unit_gates || state.tips.map((_,index)=>index);
+-  const columns=Math.min(6,gates.length), selected=Math.max(0,gates.indexOf(state.gate));
+-  const row=Math.floor(selected/6), rowGates=gates.slice(row*6,row*6+6);
++  const columns=Math.min(VIRTUAL_COLUMNS,gates.length), selected=Math.max(0,gates.indexOf(state.gate));
++  const firstGate=Math.floor(selected/VIRTUAL_COLUMNS)*VIRTUAL_COLUMNS, rowGates=gates.slice(firstGate,firstGate+VIRTUAL_COLUMNS);
+   const branches=rowGates.map((gate,column)=>({gate,x:BOWDEN_EXIT_X+(column-(columns-1)/2)*spacing}));
+   const active=branches.find(branch=>branch.gate===state.gate) || branches[0];
+   if (!active) return null;
+-  const {bottom,shoulder,hub,distanceAtY,branchPath}=bowdenDescent(verticalOffset);
+-  return {branches,active,row,bottom,shoulder,hub,distanceAtY:distanceAtY(active.x),branchPath,parkDistance:bottom-shoulder-12,
+-    path:`${branchPath(active.x)} ${BOWDEN_TO_EXTRUDER}`};
+-}
+-
+-// Fixed rows belong to the active MMU unit; selection lifts a wave without shifting lanes.
+-export function spoolGrid(gates, focus, maxColumns=7) {
+-  const columns=Math.min(maxColumns,gates.length), rows=Math.ceil(gates.length/columns);
+-  return {columns,rows,lanes:gates.map((index,slot)=>({index,row:Math.floor(slot/columns),
+-    offset:slot%columns-(columns-1)/2-Math.max(0,columns-7)/2,lift:10*Math.max(0,1-Math.abs(index-focus))}))};
++  const {bottom,shoulder,hub,branchPath,lane}=bowdenDescent(verticalOffset);
++  return {branches,active,bottom,shoulder,hub,branchPath,parkDistance:bottom-shoulder-12,...lane(active.x)};
+ }
+ 
+ // Every unit side by side as one scrollable rack. The rack slides so the focused gate (or, for a virtual
+ // selector, its unit) stays under the Bowden exit. Gates wrap into rows within their unit.
+ // `manual` is an extra shift from the edge arrows; the clamped value is returned.
+-export function rackGrid(layouts, {current, focus, slide=null, spacing, angle, manual=0, bleed=0, fullOpacity=1, maxVirtualColumns=6, availableWidth=850, gap=18}) {
++export function rackGrid(layouts, {focus, slide=null, spacing, angle, manual=0, bleed=0, fullOpacity=1, availableWidth=SCENE_WIDTH, gap=18}) {
+   const padding=17*3.3*Math.cos(angle)+(34/3)*3.3*Math.sin(angle)/2+24, margin=14;
+   const capacity=Math.max(1,Math.floor((availableWidth-2*margin-2*padding)/spacing)+1);
+   const units=[], lanes=[], anchors=new Map(), laneExit=BOWDEN_EXIT_X+bowdenLaneOffset(spacing);
+@@ -63,8 +65,8 @@ export function rackGrid(layouts, {current, focus, slide=null, spacing, angle, m
+     const count=layout.gates.length;
+     if (!count) continue;
+     const virtual=layout.selector_type === 'VirtualSelector';
+-    const columns=Math.min(virtual ? maxVirtualColumns : capacity,count), width=(columns-1)*spacing+2*padding;
+-    units.push({name:layout.name,gates:layout.gates,virtual,columns,first:left+padding,last:left+padding+(columns-1)*spacing,rows:Math.ceil(count/columns),left,right:left+width,current:layout.name === current});
++    const columns=Math.min(virtual ? VIRTUAL_COLUMNS : capacity,count), width=(columns-1)*spacing+2*padding;
++    units.push({name:layout.name,gates:layout.gates,virtual,columns,first:left+padding,last:left+padding+(columns-1)*spacing,rows:Math.ceil(count/columns),left,right:left+width});
+     layout.gates.forEach((index,slot)=>{
+       const x=left+padding+(slot%columns)*spacing;
+       lanes.push({index,row:Math.floor(slot/columns),x,unit:layout.name,virtual});
+@@ -78,15 +80,14 @@ export function rackGrid(layouts, {current, focus, slide=null, spacing, angle, m
+   const anchor=slide ? anchorOf(slide.from)+(anchorOf(slide.to)-anchorOf(slide.from))*slide.t
+     : anchorOf(low)+(anchorOf(high)-anchorOf(low))*(focus-low);
+   const base=BOWDEN_EXIT_X-anchor;
+-  const rackLeft=0, rackRight=Math.max(0,left-gap);
+-  const applied=Math.max(Math.min(0,availableWidth-margin-(rackRight+base)),Math.min(Math.max(0,margin-(rackLeft+base)),manual));
++  const rackRight=Math.max(0,left-gap);
++  const applied=Math.max(Math.min(0,availableWidth-margin-(rackRight+base)),Math.min(Math.max(0,margin-base),manual));
+   const shift=base+applied;
+   // Everything on the MMU side of the exit (Bowden, gears, sensors) stays attached to the unit holding the
+   // selected gate. When the gate change crosses units it fades before the slide starts (`fullOpacity` is the
+   // animation's own fade phase), stays hidden while the units pass, and fades in again once the new unit is in
+   // place. Moving between gates of one unit never fades. Scrolled by hand, it fades as the exit leaves the unit.
+   const unitOf=gate=>units.find(unit=>unit.gates.includes(gate)) ?? units[0];
+-  const clamp01=v=>Math.max(0,Math.min(1,v));
+   const attached=(unit,role)=>{
+     if (!unit) return 1;
+     if (slide) return (role==='from' && slide.t===0) || (role==='to' && slide.t===1) ? fullOpacity : 0;
+@@ -97,7 +98,7 @@ export function rackGrid(layouts, {current, focus, slide=null, spacing, angle, m
+   const reach=unitOf(from)===unitOf(to) && slide ? 1 : Math.max(attached(unitOf(from),'from'),attached(unitOf(to),'to'));
+   return {rows:Math.max(1,...units.map(unit=>unit.rows)),shift,manual:applied,reach,
+     // Only units actually clipped by the panel edge (which bleeds out by `bleed`) call for an arrow.
+-    overflow:{left:rackLeft+shift<-bleed,right:rackRight+shift>availableWidth+bleed},
++    overflow:{left:shift<-bleed,right:rackRight+shift>availableWidth+bleed},
+     units:units.map(unit=>({...unit,left:unit.left+shift,right:unit.right+shift})),
+     // The spool passing under the exit rises with it; a virtual unit's spools rise by gate number instead.
+     lanes:lanes.map(lane=>({...lane,x:lane.x+shift,lift:10*Math.max(0,1-(lane.virtual ? Math.abs(lane.index-focus) : Math.abs(lane.x+base-laneExit)/spacing))}))};
+@@ -107,7 +108,7 @@ export function rackGrid(layouts, {current, focus, slide=null, spacing, angle, m
+ // fades back in over `spacing` of scroll. A selection slide has its own fade and never stays detached.
+ export function bowdenAttachment(detached, reach, offset, spacing, sliding=false) {
+   if (sliding) return {detached:false,reach};
+-  const alignment=Math.max(0,Math.min(1,1-Math.abs(offset)/spacing));
++  const alignment=clamp01(1-Math.abs(offset)/spacing);
+   const held=(detached || reach<1) && alignment<1;
+   return {detached:held,reach:held ? Math.min(reach,alignment) : reach};
+ }
+@@ -116,7 +117,7 @@ export function bowdenAttachment(detached, reach, offset, spacing, sliding=false
+ // change; gates the selection passes over stay unselected.
+ export function gateSelectionLit(state, gate) {
+   const from=state.gate_from ?? state.gate, to=state.gate_to ?? state.gate, span=Math.abs(to-from);
+-  const arrived=state.gate_focus===undefined || !span ? 1 : Math.max(0,Math.min(1,Math.abs(state.gate_focus-from)/span));
++  const arrived=state.gate_focus===undefined || !span ? 1 : clamp01(Math.abs(state.gate_focus-from)/span);
+   return gate===to ? arrived : gate===from ? 1-arrived : 0;
+ }
+ 
+@@ -137,7 +138,7 @@ export function interpolate(event, fraction) {
+   const hasMotorMode = event.kind === 'movement' && Boolean(motorMode);
+   if (fraction <= 0) return hasMotorMode ? {...a, synced} : a;
+   if (event.kind === 'gate_changed') {
+-    const selection=Math.max(0,Math.min(1,(fraction-.25)/.5));
++    const selection=clamp01((fraction-.25)/.5);
+     const eased = selection*selection*(3-2*selection);
+     const state = structuredClone(fraction < .5 ? a : b);
+     const from = a.gate >= 0 ? a.gate : b.gate;
+@@ -216,7 +217,7 @@ export function interpolate(event, fraction) {
+   }
+   for (const [name,value] of Object.entries(b.motors)) s.motors[name]=mix(a.motors[name]||0,value);
+   const contact=event.buffer_contact_fraction;
+-  const bufferFraction=contact == null ? fraction : Math.max(0,Math.min(1,(fraction-contact)/Math.max(1e-9,1-contact)));
++  const bufferFraction=contact == null ? fraction : clamp01((fraction-contact)/Math.max(1e-9,1-contact));
+   const bufferMix=(x,y)=>typeof x === 'number' && typeof y === 'number' ? x+(y-x)*bufferFraction : x;
+   for (const [name,device] of Object.entries(a.devices)) {
+     for (const [key,value] of Object.entries(device)) s.devices[name][key]=(name.endsWith(':buffer') ? bufferMix : mix)(value,b.devices[name]?.[key]);
+@@ -312,7 +313,7 @@ export function motionFraction(event, timeFraction) {
+   const travelled=time < rampTime ? acceleration*time*time/2
+     : time < rampTime+cruiseTime ? rampDistance+peak*(time-rampTime)
+     : distance-acceleration*(seconds-time)**2/2;
+-  return Math.max(0,Math.min(1,travelled/distance));
++  return clamp01(travelled/distance);
+ }
+ 
+ export function duration(event, compressBowden = false) {
+@@ -365,7 +366,7 @@ export function spoolTooltip(state, index) {
+ }
+ 
+ // The MMU gears ease between gripped and released over half a second. Returns the tween advanced to `now`.
+-export const gripSpacingTime = 500;
++const gripSpacingTime = 500;
+ export function tweenTo(tween, target, now, duration = gripSpacingTime) {
+   if (!tween) return {from: target, to: target, start: now, value: target, done: true};
+   if (tween.to !== target) tween = {...tween, from: tween.value, to: target, start: now};
+@@ -486,7 +487,7 @@ export function homingPulse(event) {
+ }
+ 
+ export function bladeStroke(event, fraction, kind) {
+-  if (event?.cutter === kind && event.kind === 'release') return 1-Math.max(0,Math.min(1,fraction));
++  if (event?.cutter === kind && event.kind === 'release') return 1-clamp01(fraction);
+   if (event?.cutter === kind && event.kind === 'cut' && event.state?.cutter_pressed) return Math.min(1,Math.max(0,fraction)/.4);
+   if (event?.kind !== 'cut' || event.cutter !== kind) return 0;
+   const t = Math.max(0, Math.min(1, fraction));
+@@ -624,7 +625,7 @@ export function encoderReference(state, sensors) {
+ }
+ 
+ function gateSpacingScale(distance) {
+-  return Number.isFinite(distance) ? Math.max(0,Math.min(1,(Math.abs(distance)-25)/75)) : 0;
++  return Number.isFinite(distance) ? clamp01((Math.abs(distance)-25)/75) : 0;
+ }
+ 
+ // Expand the ordered stack for long offsets, keeping every device below the curve.
+@@ -870,7 +871,7 @@ export function playbackFrame(event, elapsed, movementMs, selectionGrip = event.
+     else if (t<slideEnd) { fraction=.25+.5*(t-slideStart)/slide; fullOpacity=0; }
+     else if (t<slideEnd+fade) { fraction=.75; fullOpacity=(t-slideEnd)/fade; }
+     else fraction=.75+.25*(t-slideEnd-fade)/advance;
+-    fraction=Math.max(0,Math.min(1,fraction));
++    fraction=clamp01(fraction);
+   } else fraction=motionFraction(event,movementMs ? Math.min(1,elapsed/movementMs) : 1);
+   let state=interpolate(event,fraction);
+   if (event.kind === 'gate_changed' && elapsed < movementMs) {
+@@ -880,13 +881,13 @@ export function playbackFrame(event, elapsed, movementMs, selectionGrip = event.
+     if (event.before?.unit !== event.state.unit) {
+       // Virtual feeds retract into their spools first, and rise again only once the new unit is in place and the Bowden has faded in.
+       const {fade,slide,retract,advance}=gateTiming, slideEnd=retract+fade+slide;
+-      state.gate_feed=Math.max(0,Math.min(1,elapsed<retract ? 1-elapsed/retract : elapsed<slideEnd+fade ? 0 : (elapsed-slideEnd-fade)/advance));
++      state.gate_feed=clamp01(elapsed<retract ? 1-elapsed/retract : elapsed<slideEnd+fade ? 0 : (elapsed-slideEnd-fade)/advance);
+     }
+   }
+   const gate=event.state.gate;
+   const arrivalTime=nozzleArrivalTime(event,movementMs);
+   if (arrivalTime !== null) {
+-    const flood=Math.max(0,Math.min(1,(elapsed-arrivalTime)/500));
++    const flood=clamp01((elapsed-arrivalTime)/500);
+     state={...state,nozzle_fill_fraction:flood,
+       nozzle_fill_from:event.before.filament?.residual_mm > 0
+         ? event.before.nozzle_outlet_color || event.before.filament.retained_color : null};
+diff --git a/viewer/playback.test.mjs b/viewer/playback.test.mjs
+index 5c70b17..ac72608 100644
+--- a/viewer/playback.test.mjs
++++ b/viewer/playback.test.mjs
+@@ -1,6 +1,6 @@
+ import { test } from 'node:test';
+ import assert from 'node:assert/strict';
+-import { bowdenAttachment, BOWDEN_EXIT_X, EXTRUDER_X, BOWDEN_TO_EXTRUDER, bowdenLane, bowdenLaneOffset, gateSelectionLit, timelineMarkers, homingHold, spoolTooltip, tweenTo, rackGrid, rackIdleReturn } from './playback.js';
++import { syncIndicatorSide, bowdenAttachment, BOWDEN_EXIT_X, EXTRUDER_X, bowdenLane, bowdenLaneOffset, gateSelectionLit, timelineMarkers, homingHold, spoolTooltip, tweenTo, rackGrid, rackIdleReturn } from './playback.js';
+ 
+ test('timeline labels distinguish loads, unloads and requested toolchanges',()=>{
+  const marker=(command,tool,label=command)=>({kind:'toolchange',telemetry:{command,tool,label}});
+@@ -19,7 +19,7 @@ test('timeline retains ticks but omits labels at thirty operations',()=>{
+    assert.ok(markers.every(marker=>marker.label===''));
+  }
+ });
+-import { virtualSelectorLayout, spoolGrid, toolheadProgress, toolheadDrawingRange, playbackFrame, motionFraction, switchFilamentDistance, syncForDisplay, encoderFilamentDistance, visibleSteps, toolchangeIndex, annotatedStep, excessFilamentLabel, bufferSpringPath, bufferPiston, interpolate, constrainFilament, duration, gearAngle, CommandHistory, traceText, homingTarget, homingPulse, bladeStroke, bowdenLengthLabel, toolheadReferences, coolingTubeMeasurements, dimensionParameter, lastEncoderReading, encoderReference, gateDevicePositions, purgeColor, purgeOutletColor, purgeCoils, purgeStrandLength } from './playback.js';
++import { virtualSelectorLayout, toolheadProgress, toolheadDrawingRange, playbackFrame, motionFraction, switchFilamentDistance, syncForDisplay, encoderFilamentDistance, visibleSteps, toolchangeIndex, annotatedStep, excessFilamentLabel, bufferSpringPath, bufferPiston, interpolate, constrainFilament, duration, gearAngle, CommandHistory, traceText, homingTarget, homingPulse, bladeStroke, bowdenLengthLabel, toolheadReferences, coolingTubeMeasurements, dimensionParameter, lastEncoderReading, encoderReference, gateDevicePositions, purgeColor, purgeOutletColor, purgeCoils, purgeStrandLength } from './playback.js';
+ const state=(tip,on)=>({gate:0,tips:[tip],tails:[null],motors:{gear:tip},devices:{encoder:{distance:tip}},buffers:{},sensors:{toolhead:{state:on,position:5}}});
+ test('sensor crosses at geometric position with exact endpoints',()=>{
+  const e={before:state(0,false),state:state(10,true)};
+@@ -736,21 +736,6 @@ test('completed gate swap restores recorded grip including folded updates',()=>{
+  }
+ });
+ 
+-test('spool grid shows only the supplied unit gates in rows of seven',()=>{
+- const grid=spoolGrid(Array.from({length:13},(_,i)=>i+8),10);
+- assert.equal(grid.columns,7); assert.equal(grid.rows,2);
+- assert.deepEqual(grid.lanes.map(l=>l.index),Array.from({length:13},(_,i)=>i+8));
+- assert.equal(grid.lanes.filter(l=>l.row===0).length,7);
+- assert.equal(grid.lanes.filter(l=>l.row===1).length,6);
+-});
+-test('selection wave changes lift without moving spool lanes',()=>{
+- const gates=Array.from({length:10},(_,i)=>i);
+- const a=spoolGrid(gates,0), b=spoolGrid(gates,5);
+- assert.deepEqual(a.lanes.map(l=>[l.row,l.offset]),b.lanes.map(l=>[l.row,l.offset]));
+- assert.equal(a.lanes[0].lift,10); assert.equal(b.lanes[5].lift,10);
+- assert.equal(b.lanes[0].lift,0);
+-});
+-
+ test('VirtualSelector branches cover only the active row and keep tips outside the hub',()=>{
+  const state={selector_type:'VirtualSelector',unit_gates:Array.from({length:13},(_,i)=>i+4),gate:12};
+  const layout=virtualSelectorLayout(state);
+@@ -765,7 +750,7 @@ test('VirtualSelector shared hub stays fixed when selecting another gate',()=>{
+  const first=virtualSelectorLayout(state), last=virtualSelectorLayout({...state,gate:3});
+  assert.notEqual(first.active.x,last.active.x);
+  assert.equal(first.hub,last.hub);
+- assert.equal(first.path.slice(first.path.indexOf('L620')),last.path.slice(last.path.indexOf('L620')));
++ assert.equal(first.pathFrom().slice(first.pathFrom().indexOf(`L${BOWDEN_EXIT_X} 150`)),last.pathFrom().slice(last.pathFrom().indexOf(`L${BOWDEN_EXIT_X} 150`)));
+ });
+ 
+ test('VirtualSelector parking interpolation advances continuously to the shared sensor',()=>{
+@@ -778,19 +763,6 @@ test('VirtualSelector parking interpolation advances continuously to the shared
+  assert.notEqual(switchFilamentDistance(-90,10,-100,700,400,x=>x+200),168);
+ });
+ 
+- test('eight-column spool layout expands left and wraps without resizing spacing',()=>{
+-  const gates=Array.from({length:9},(_,i)=>i);
+-  const eight=spoolGrid(gates.slice(0,8),0,8);
+-  assert.equal(eight.rows,1);
+-  assert.deepEqual(eight.lanes.map(l=>l.offset),[-4,-3,-2,-1,0,1,2,3]);
+-  const wrapped=spoolGrid(gates,0,8);
+-  assert.equal(wrapped.rows,2);
+-  assert.equal(wrapped.lanes[8].row,1);
+-  assert.equal(wrapped.lanes[8].offset,-4);
+-  assert.equal(spoolGrid(gates.slice(0,8),0,7).rows,2);
+- });
+-
+-
+ test('only a homing move that found its sensor holds the next step for 0.2s',()=>{
+  const move=(extra)=>({kind:'movement',...extra});
+  assert.equal(homingHold(move({homing:true,homed:true})),200);
+@@ -826,7 +798,7 @@ test('the gear spacing eases between grip states over half a second instead of s
+ });
+ test('the rack places every unit in sequence and slides to keep the focused gate under the Bowden exit',()=>{
+  const layouts=[{name:'unit0',gates:[0,1,2,3],selector_type:'LinearSelector'},{name:'unit1',gates:[4,5,6,7,8,9,10,11],selector_type:'VirtualSelector'}];
+- const options={current:'unit0',spacing:54,angle:77*Math.PI/180};
++ const options={spacing:54,angle:77*Math.PI/180};
+  const a=rackGrid(layouts,{...options,focus:1});
+  assert.equal(a.units.length,2);assert.ok(a.units[0].right<a.units[1].left);
+  const lane=g=>a.lanes.find(l=>l.index===g);
+@@ -845,7 +817,7 @@ test('the rack places every unit in sequence and slides to keep the focused gate
+ test('the rack arrows appear only when a unit is off screen, and manual scroll is clamped',()=>{
+  const layouts=[{name:'a',gates:Array.from({length:8},(_,i)=>i),selector_type:'LinearSelector'},
+   {name:'b',gates:Array.from({length:8},(_,i)=>i+8),selector_type:'LinearSelector'}];
+- const options={current:'a',spacing:54,angle:77*Math.PI/180};
++ const options={spacing:54,angle:77*Math.PI/180};
+  assert.ok(!rackGrid(layouts,{...options,focus:0}).overflow.left);     // Gate 0 at the exit leaves nothing off the left
+  const three=[...layouts,{name:'c',gates:Array.from({length:8},(_,i)=>i+16),selector_type:'LinearSelector'}];
+  const rack=rackGrid(three,{...options,focus:12});          // A middle unit at the exit: more on both sides
+@@ -861,7 +833,7 @@ test('the rack arrows appear only when a unit is off screen, and manual scroll i
+ });
+ test('a slide between units moves the rack at constant speed and the raised spool follows the exit',()=>{
+  const layouts=[{name:'a',gates:[0,1,2,3],selector_type:'LinearSelector'},{name:'b',gates:[4,5,6,7],selector_type:'LinearSelector'}];
+- const options={current:'a',spacing:54,angle:77*Math.PI/180,focus:3};
++ const options={spacing:54,angle:77*Math.PI/180,focus:3};
+  const at=t=>rackGrid(layouts,{...options,slide:{from:3,to:4,t}});
+  const [s0,s25,s50,s100]=[0,.25,.5,1].map(t=>at(t).shift);
+  assert.ok(Math.abs((s25-s0)*2-(s50-s0))<1e-9);                  // Linear in progress, even across the gap
+@@ -880,7 +852,7 @@ test('a moving selection brightens only the gate it reaches and dims the gate it
+ });
+ test('the MMU side fades only when the rack changes units: before the slide, and after the new unit is in place',()=>{
+  const layouts=[{name:'v',gates:[0,1,2,3],selector_type:'VirtualSelector'},{name:'l',gates:[4,5,6,7],selector_type:'LinearSelector'},{name:'m',gates:[8,9,10,11],selector_type:'LinearSelector'}];
+- const options={current:'v',spacing:54,angle:77*Math.PI/180};
++ const options={spacing:54,angle:77*Math.PI/180};
+  const reach=extra=>rackGrid(layouts,{...options,...extra}).reach;
+  assert.equal(reach({focus:1}),1);                                   // Selected gate under the exit: attached
+  assert.equal(reach({focus:5}),1);
+@@ -915,7 +887,7 @@ test('a hand-scrolled rack returns to the selected gate only after 2.5 seconds o
+ });
+ test('no arrow is offered when every unit is fully shown, even close to the panel edge',()=>{
+  const layouts=[{name:'a',gates:[0,1,2],selector_type:'LinearSelector'}];
+- const options={current:'a',spacing:54,angle:77*Math.PI/180,focus:1};
++ const options={spacing:54,angle:77*Math.PI/180,focus:1};
+  const fits=rackGrid(layouts,options);
+  assert.ok(!fits.overflow.left && !fits.overflow.right);
+  const wide=[{name:'a',gates:Array.from({length:8},(_,i)=>i),selector_type:'LinearSelector'},{name:'b',gates:[8,9,10],selector_type:'LinearSelector'}];
+@@ -928,9 +900,8 @@ test('no arrow is offered when every unit is fully shown, even close to the pane
+ });
+ test('the Bowden runs from the MMU exit on the left to the extruder column on the right',()=>{
+  assert.ok(BOWDEN_EXIT_X<EXTRUDER_X);
+- assert.match(BOWDEN_TO_EXTRUDER,new RegExp(`^L${BOWDEN_EXIT_X} 150.* L${EXTRUDER_X} 449$`));
+  const layout=virtualSelectorLayout({selector_type:'VirtualSelector',gate:1,unit_gates:[0,1,2,3],tips:[0,0,0,0]});
+- assert.ok(layout.path.endsWith(BOWDEN_TO_EXTRUDER));
++ assert.match(layout.pathFrom(),new RegExp(`L${BOWDEN_EXIT_X} 150.* L${EXTRUDER_X} 449$`));
+  assert.deepEqual(layout.branches.map(b=>b.gate),[0,1,2,3]);                 // Gates keep their order left to right
+  assert.ok(layout.branches[0].x<BOWDEN_EXIT_X && layout.branches[3].x>BOWDEN_EXIT_X);
+ });
+@@ -938,7 +909,7 @@ test('a selector without a virtual hub follows the right-most lane of a four gat
+  const virtual=virtualSelectorLayout({selector_type:'VirtualSelector',gate:3,unit_gates:[0,1,2,3],tips:[0,0,0,0]},54,60);
+  const lane=bowdenLane(54,60);
+  assert.equal(lane.x,virtual.branches[3].x);
+- assert.equal(lane.path,virtual.path);
++ assert.equal(lane.pathFrom(),virtual.pathFrom());
+  assert.equal(lane.distanceAtY(150),virtual.distanceAtY(150));
+ });
+ test('after a scroll the MMU side stays faded until the selected spool is back under the Bowden',()=>{
+@@ -951,3 +922,8 @@ test('after a scroll the MMU side stays faded until the selected spool is back u
+  s=step(s,1,0);assert.deepEqual(s,{detached:false,reach:1});     // Back under the Bowden: attached
+  assert.deepEqual(bowdenAttachment(true,.3,-400,54,true),{detached:false,reach:.3}); // A selection slide has its own fade
+ });
++test('the synced indicator sits on the side of the gate row the gears are nearer, defaulting to the right at the centre',()=>{
++ const layout=(count,gate)=>virtualSelectorLayout({selector_type:'VirtualSelector',gate,unit_gates:Array.from({length:count},(_,i)=>i),tips:Array(count).fill(0)});
++ assert.deepEqual([0,1,2,3].map(g=>syncIndicatorSide(layout(4,g))),[-1,-1,1,1]);
++ assert.deepEqual([0,1,2].map(g=>syncIndicatorSide(layout(3,g))),[-1,1,1]);   // The centre gate goes right
++});
+diff --git a/viewer/simulator.js b/viewer/simulator.js
+index 601cfc3..03136db 100644
+--- a/viewer/simulator.js
++++ b/viewer/simulator.js
+@@ -1,7 +1,7 @@
+ /* Copyright (C) 2022-2026 Paul Morgan. GPLv3. */
+ // The only place that knows the simulator's sim.viewer.* RPCs. A printer does not provide them,
+ // so the viewer probes once on connect and treats a failed probe as a live machine.
+-export const liveMachineSetup = () => ({connection_kind: 'live_machine', units: [], parameters: [], profiles: []});
++const liveMachineSetup = () => ({connection_kind: 'live_machine', units: [], parameters: [], profiles: []});
+ 
+ export const simulatorApi = rpc => ({
+   setup: unit => rpc('sim.viewer.setup', {unit}),
+diff --git a/viewer/style.css b/viewer/style.css
+index 2030fdc..064ab59 100644
+--- a/viewer/style.css
++++ b/viewer/style.css
+@@ -382,6 +382,8 @@ select option { font-weight: 400; color: #172f40; background: #fff; }
+ [data-theme="dark"] #toolchange-ticks span { background: #9bafbf; }
+ 
+ .scene-annotations { position: absolute; z-index: 2; top: 34px; left: 14px; width: 220px; max-width: 27%; display: grid; gap: 14px; }
++.recording-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; }
++#recording-name { overflow-wrap: anywhere; opacity: .8; }
+ #scene-macros { font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
+ #scene-macros .macro-label { opacity: .65; }
+ #scene-macros .macro-name { display: block; margin-bottom: 10px; }
+diff --git a/viewer/util.js b/viewer/util.js
+index ef64a6b..f17c6f3 100644
+--- a/viewer/util.js
++++ b/viewer/util.js
+@@ -5,6 +5,7 @@ export const DEFAULT_COLOR = '808182';
+ export const finite = value => typeof value === 'number' && Number.isFinite(value);
+ export const number = (value, fallback=0) => finite(value) ? value : fallback;
+ export const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
++export const clamp01 = v => clamp(v, 0, 1);
+ export const round1 = value => Number(value.toFixed(1));
+ // A printer object's status for the readout, with distances (and any other number) to two decimal places.
+ export const statusText = status => status === null ? 'No status exposed'
