@@ -1,0 +1,327 @@
+diff --git a/crates/monty-bench/collection_deletion.py b/crates/monty-bench/collection_deletion.py
+index df8abd87..b656763c 100644
+--- a/crates/monty-bench/collection_deletion.py
++++ b/crates/monty-bench/collection_deletion.py
+@@ -76,6 +76,13 @@ for i in range(n):
+     checksum += d['id'] + d['quantity'] + sum(d.values())
+ checksum
+ """
++SMALL_FROZENSETS = """
++checksum = 0
++for i in range(n):
++    values = frozenset((i, i + 1, i + 2))
++    checksum += len(values) + sum(values)
++checksum
++"""
+ SPARSE_READ = """
+ d = {i: i * 3 for i in range(n)}
+ for i in range(0, n, 3):
+@@ -109,7 +116,9 @@ def workloads():
+     for name, code in [
+         ('dense_dict', DENSE_DICT),
+         ('dense_set', DENSE_SET),
++        ('dense_frozenset', DENSE_SET.replace('s = set(range(n))', 's = frozenset(range(n))')),
+         ('small_dicts', SMALL_DICTS),
++        ('small_frozensets', SMALL_FROZENSETS),
+         ('sparse_read', SPARSE_READ),
+     ]:
+         yield name, code, {'n': 10_000}
+@@ -130,10 +139,15 @@ d.pop(127)
+ d[128] = [128]
+ s.remove(127)
+ s.add(128)
++frozen = frozenset(range(128))
++hash(frozen)
++frozen_members = iter(frozen)
++next(frozen_members)
+ None
+ """
+ SNAPSHOT_CHECK = """
+-[list(keys), list(values), list(items), sorted([first_member] + list(members)), list(d), len(s)]
++[list(keys), list(values), list(items), sorted([first_member] + list(members)),
++ list(d), len(s), frozen, list(frozen_members), hash(frozen)]
+ """
+ SET_CHURN = """
+ s = set(range(window))
+@@ -159,24 +173,31 @@ def check_contracts(pools):
+             expected = session.feed_run(SNAPSHOT_CHECK)
+             snapshots.append((label, data, expected))
+         for name, code in [('dict_churn', CHURN), ('set_churn', SET_CHURN)]:
+-            low, high = 0, 16 * 1024 * 1024
++            low, high = 1024, 16 * 1024 * 1024
+             trials = []
+-            while high - low > 16 * 1024:
+-                limit = (low + high) // 2
++
++            def trial(limit):
+                 try:
+                     with pool.checkout(limits=ResourceLimits(max_memory=limit)) as session:
+                         session.feed_run(code, inputs={'window': 10_000, 'events': 20_000})
+                     passed = True
+                 except MontyRuntimeError as exc:
+-                    if 'MemoryError' not in str(exc):
++                    if not isinstance(exc.exception(), MemoryError):
+                         raise
+                     passed = False
+                 trials.append({'limit': limit, 'passed': passed})
+-                if passed:
++                return passed
++
++            if trial(low):
++                raise RuntimeError(f'{label}/{name}: expected a failing lower bound at {low} bytes')
++            if not trial(high):
++                raise RuntimeError(f'{label}/{name}: no passing upper bound within {high} bytes')
++            while high - low > 16 * 1024:
++                limit = (low + high) // 2
++                if trial(limit):
+                     high = limit
+                 else:
+                     low = limit
+-            assert any(trial['passed'] for trial in trials), (label, name)
+             memory.append(
+                 {'binary': label, 'workload': name, 'failing_limit': low, 'passing_limit': high, 'trials': trials}
+             )
+@@ -205,6 +226,8 @@ def main():
+     parser.add_argument('--repeats', type=int, default=7)
+     parser.add_argument('--contracts', action='store_true', help='Check memory limits and snapshot compatibility')
+     args = parser.parse_args()
++    if args.repeats <= 0:
++        parser.error('--repeats must be positive')
+     report = {
+         'platform': platform.platform(),
+         'python': platform.python_version(),
+diff --git a/crates/monty-python/tests/test_limits.py b/crates/monty-python/tests/test_limits.py
+index 14e1367f..92aaa699 100644
+--- a/crates/monty-python/tests/test_limits.py
++++ b/crates/monty-python/tests/test_limits.py
+@@ -74,6 +74,20 @@ len(result)
+     assert isinstance(exc_info.value.exception(), MemoryError)
+ 
+ 
++@pytest.mark.parametrize('limit', [0, -1, -(2**70)])
++def test_counter_empty_most_common_memory(monty_run: RunMonty, limit: int):
++    code = """
++from collections import Counter
++c = Counter()
++for i in range(4000):
++    c[i] = i % 3
++padding = b'x' * 400000
++c.most_common(limit)
++"""
++    # The empty result fits; a temporary pair buffer for every entry does not.
++    assert monty_run(code, inputs={'limit': limit}, limits={'max_memory': 720 * 1024}) == []
++
++
+ def test_timeout_limit(monty_run: RunMonty):
+     with pytest.raises(MontyRuntimeError) as exc_info:
+         monty_run('while True:\n    pass', limits={'max_feed_duration_secs': 0.1})
+diff --git a/crates/monty/src/heap_data.rs b/crates/monty/src/heap_data.rs
+index 6721ce19..047b3c70 100644
+--- a/crates/monty/src/heap_data.rs
++++ b/crates/monty/src/heap_data.rs
+@@ -63,7 +63,7 @@ macro_rules! heap_payloads {
+             #[serde(rename = "E")]
+             Set(inline $crate::types::Set),
+             #[serde(rename = "F")]
+-            FrozenSet(inline $crate::types::FrozenSet),
++            FrozenSet(boxed $crate::types::FrozenSet),
+             #[serde(rename = "C")]
+             Closure(inline $crate::heap_data::Closure),
+             #[serde(rename = "U")]
+@@ -190,7 +190,7 @@ heap_payloads!(define_heap_data);
+ 
+ // `HeapData` is copied on every allocate and free. `Dict`, the largest hot
+ // variant, sets the payload ceiling; larger variants should remain boxed.
+-const _: () = assert!(mem::size_of::<HeapData>() <= 80);
++const _: () = assert!(mem::size_of::<HeapData>() <= 72);
+ 
+ impl HeapData {
+     /// Returns whether this heap data type can participate in reference cycles.
+diff --git a/crates/monty/src/modules/collections/counter.rs b/crates/monty/src/modules/collections/counter.rs
+index 281bc736..553fb29a 100644
+--- a/crates/monty/src/modules/collections/counter.rs
++++ b/crates/monty/src/modules/collections/counter.rs
+@@ -404,6 +404,9 @@ pub(crate) fn counter_most_common<'h>(
+         .collect();
+     let order = counter_order(counts, vm)?;
+     let take = limit.unwrap_or(order.len()).min(order.len());
++    if take == 0 {
++        return Ok(vm.heap.allocate_as(List::new(Vec::new())).into_value());
++    }
+     // Resolve ordinals once after comparisons, before allocating result tuples.
+     vm.heap.tracker.check_allocation(
+         counter
+diff --git a/crates/monty/src/object_bridge.rs b/crates/monty/src/object_bridge.rs
+index 697234b6..6e6c49bb 100644
+--- a/crates/monty/src/object_bridge.rs
++++ b/crates/monty/src/object_bridge.rs
+@@ -861,7 +861,7 @@ fn import_node(
+         MontyNode::FrozenSet(ids) => {
+             let set = import_set(&ids, built, vm, "unhashable frozenset element")?;
+             let frozenset = FrozenSet::from_set(set);
+-            Ok(Value::Ref(vm.heap.allocate(HeapData::FrozenSet(frozenset))))
++            Ok(Value::Ref(vm.heap.allocate_as(frozenset).into_id()))
+         }
+         MontyNode::Date(date) => {
+             let value = date_type::from_ymd(date.year, i32::from(date.month), i32::from(date.day))
+diff --git a/crates/monty/src/types/dict.rs b/crates/monty/src/types/dict.rs
+index 6de1f774..f5320619 100644
+--- a/crates/monty/src/types/dict.rs
++++ b/crates/monty/src/types/dict.rs
+@@ -762,7 +762,7 @@ impl Dict {
+         let slots = self.entries.len();
+         let live = self.len();
+         let full = slots == self.entries.capacity() || self.indices.len() == self.indices.capacity();
+-        if slots != live && (live == 0 || slots >= 64 && (live <= slots / 2 || full && slots - live >= slots / 4)) {
++        if should_compact_entries(slots, live, full) {
+             self.version = self.version.saturating_add(1);
+             self.entries.retain(DictEntry::is_live);
+             self.indices.clear();
+@@ -2288,6 +2288,11 @@ pub fn dict_fromkeys(args: ArgValues, kind: DictKind, vm: &mut VM<'_>) -> RunRes
+     Ok(Value::Ref(heap_id))
+ }
+ 
++/// Shared occupancy policy for ordered dict and set storage.
++pub(crate) fn should_compact_entries(slots: usize, live: usize, full: bool) -> bool {
++    slots != live && (live == 0 || slots >= 64 && (live <= slots / 2 || full && slots - live >= slots / 4))
++}
++
+ /// An insertion-order cursor. Only the logical offset is persisted because dumps
+ /// pack live entries. Structural mutations invalidate the cached physical offset,
+ /// preserving the existing ordinal behavior even when compaction moves entries.
+@@ -2310,8 +2315,11 @@ impl EntryCursor {
+         len: usize,
+         mut is_live: impl FnMut(usize) -> bool,
+     ) -> Option<usize> {
++        if self.index >= len {
++            return None;
++        }
+         let position = if slots == len {
+-            (self.index < len).then_some(self.index)
++            Some(self.index)
+         } else if let Some(start) = self.position.filter(|_| self.version == version && version != u32::MAX) {
+             (start..slots).find(|&index| is_live(index))
+         } else {
+@@ -2324,6 +2332,27 @@ impl EntryCursor {
+     }
+ }
+ 
++#[cfg(test)]
++mod cursor_tests {
++    use super::EntryCursor;
++
++    #[test]
++    fn exhausted_cursor_does_not_scan_trailing_holes() {
++        let mut cursor = EntryCursor::default();
++        for index in 0..48 {
++            assert_eq!(cursor.next(0, 64, 48, |i| i < 48), Some(index));
++        }
++        for _ in 0..10 {
++            assert_eq!(
++                cursor.next(0, 64, 48, |_| panic!("exhausted cursor scanned storage")),
++                None
++            );
++        }
++        // A new live ordinal is still visible to consumers that follow insertions.
++        assert_eq!(cursor.next(1, 65, 49, |i| i < 48 || i == 64), Some(64));
++    }
++}
++
+ /// Shared dictionary iterator position and mutation sentinel.
+ #[derive(Debug, serde::Serialize, serde::Deserialize)]
+ struct DictIteratorState {
+diff --git a/crates/monty/src/types/set.rs b/crates/monty/src/types/set.rs
+index abe16e8f..21514431 100644
+--- a/crates/monty/src/types/set.rs
++++ b/crates/monty/src/types/set.rs
+@@ -23,7 +23,7 @@ use crate::{
+     resource_checks::check_entry_table_growth,
+     types::{
+         LazyHeapSet, Type,
+-        dict::{EntryCursor, ProbeOutcome, eq_is_native, probe_native_eq},
++        dict::{EntryCursor, ProbeOutcome, eq_is_native, probe_native_eq, should_compact_entries},
+         list::repr_items_fmt,
+     },
+     value::{EitherStr, VALUE_SIZE, Value},
+@@ -510,7 +510,7 @@ impl SetStorage {
+         let slots = self.entries.len();
+         let live = self.len();
+         let full = slots == self.entries.capacity() || self.indices.len() == self.indices.capacity();
+-        if slots != live && (live == 0 || slots >= 64 && (live <= slots / 2 || full && slots - live >= slots / 4)) {
++        if should_compact_entries(slots, live, full) {
+             self.version = self.version.saturating_add(1);
+             self.entries.retain(SetEntry::is_live);
+             self.indices.clear();
+@@ -1290,7 +1290,7 @@ impl<'h> HeapRead<'h, FrozenSet> {
+             SetAlgebra::SymmetricDifference => self.storage().symmetric_difference(&other_storage, vm)?,
+         };
+ 
+-        let heap_id = vm.heap.allocate(HeapData::FrozenSet(FrozenSet::wrap(result)));
++        let heap_id = vm.heap.allocate_as(FrozenSet::wrap(result)).into_id();
+         Ok(Value::Ref(heap_id))
+     }
+ 
+@@ -1638,7 +1638,7 @@ impl FrozenSet {
+             None => Self::new(),
+             Some(v) => Self::from_set(Set::from_iterable(v, vm)?),
+         };
+-        let heap_id = vm.heap.allocate(HeapData::FrozenSet(frozenset));
++        let heap_id = vm.heap.allocate_as(frozenset).into_id();
+         Ok(Value::Ref(heap_id))
+     }
+ }
+@@ -1704,7 +1704,7 @@ impl<'h> PyTrait<'h> for HeapObjectRead<'h, FrozenSet> {
+         let Some(result) = self.sub_value(other, vm)? else {
+             return Ok(None);
+         };
+-        let result_id = vm.heap.allocate(HeapData::FrozenSet(result));
++        let result_id = vm.heap.allocate_as(result).into_id();
+         Ok(Some(Value::Ref(result_id)))
+     }
+ 
+@@ -1712,7 +1712,7 @@ impl<'h> PyTrait<'h> for HeapObjectRead<'h, FrozenSet> {
+         let Some(result) = self.and_value(other, vm)? else {
+             return Ok(None);
+         };
+-        let result_id = vm.heap.allocate(HeapData::FrozenSet(result));
++        let result_id = vm.heap.allocate_as(result).into_id();
+         Ok(Some(Value::Ref(result_id)))
+     }
+ 
+@@ -1720,7 +1720,7 @@ impl<'h> PyTrait<'h> for HeapObjectRead<'h, FrozenSet> {
+         let Some(result) = self.or_value(other, vm)? else {
+             return Ok(None);
+         };
+-        let result_id = vm.heap.allocate(HeapData::FrozenSet(result));
++        let result_id = vm.heap.allocate_as(result).into_id();
+         Ok(Some(Value::Ref(result_id)))
+     }
+ 
+@@ -1728,7 +1728,7 @@ impl<'h> PyTrait<'h> for HeapObjectRead<'h, FrozenSet> {
+         let Some(result) = self.xor_value(other, vm)? else {
+             return Ok(None);
+         };
+-        let result_id = vm.heap.allocate(HeapData::FrozenSet(result));
++        let result_id = vm.heap.allocate_as(result).into_id();
+         Ok(Some(Value::Ref(result_id)))
+     }
+ 
+@@ -1741,7 +1741,7 @@ impl<'h> PyTrait<'h> for HeapObjectRead<'h, FrozenSet> {
+             Some(StaticStrings::Copy) => {
+                 args.check_zero_args("frozenset.copy", vm.heap)?;
+                 let cloned = self.get(vm.heap).storage.clone_with_heap(vm.heap);
+-                let heap_id = vm.heap.allocate(HeapData::FrozenSet(FrozenSet::wrap(cloned)));
++                let heap_id = vm.heap.allocate_as(FrozenSet::wrap(cloned)).into_id();
+                 Ok(Value::Ref(heap_id))
+             }
+             Some(StaticStrings::Union) => {
+@@ -2094,8 +2094,6 @@ impl<'h> PyDeepCopy<'h> for HeapRead<'h, FrozenSet> {
+             built.add(copied?, vm)?;
+         }
+         let (built, vm) = guard.into_parts();
+-        Ok(Value::Ref(
+-            vm.heap.allocate(HeapData::FrozenSet(FrozenSet::from_set(built))),
+-        ))
++        Ok(Value::Ref(vm.heap.allocate_as(FrozenSet::from_set(built)).into_id()))
+     }
+ }
