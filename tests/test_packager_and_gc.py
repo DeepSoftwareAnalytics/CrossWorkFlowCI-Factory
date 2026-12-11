@@ -1565,6 +1565,69 @@ jobs:
             )
             self.assertTrue(packager._detect_five_type_ci_only_signal(sparse, {"workflows": [".github/workflows/ci.yml"]}))
 
+    def test_prebuild_and_precommit_nop_oracle_unrunnable_screening_v861(self):
+        import inspect
+        import tempfile
+        from pathlib import Path
+        from cwci import gha_packager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            act_dir = dest / "wrong" / ".github" / "actions" / "clone-iceberg"
+            act_dir.mkdir(parents=True)
+            (act_dir / "action.yml").write_text(
+                "name: Clone Iceberg\n"
+                "runs:\n"
+                "  using: composite\n"
+                "  steps:\n"
+                "    - shell: bash\n"
+                "      run: git -C crates/iceberg fetch -q --depth 1 https://github.com/pola-rs/polars-iceberg py-0.1.0\n"
+            )
+            row = {"repository": "pola-rs/polars"}
+            # 1) Hidden `git fetch https://...` inside local composite action MUST be rejected pre-build
+            rej_comp = gha_packager._detect_prebuild_job_offline_unrunnable(
+                dest, row, {"steps": [{"uses": "./.github/actions/clone-iceberg"}]}
+            )
+            self.assertIsNotNone(rej_comp)
+            self.assertIn("local_action_hazard", rej_comp)
+
+            # 2) External cross-repo `actions/checkout` (`repository: infiniflow/resource`) MUST be rejected pre-build
+            rej_ext = gha_packager._detect_prebuild_job_offline_unrunnable(
+                dest,
+                {"repository": "infiniflow/infinity"},
+                {"steps": [{"uses": "actions/checkout@v4", "with": {"repository": "infiniflow/resource", "path": "resource"}}]},
+            )
+            self.assertEqual(rej_ext, "external_repo_checkout:infiniflow/resource")
+
+            # Same-repo or ${{ github.repository }} checkout MUST pass
+            self.assertIsNone(
+                gha_packager._detect_prebuild_job_offline_unrunnable(
+                    dest,
+                    {"repository": "infiniflow/infinity"},
+                    {"steps": [{"uses": "actions/checkout@v4", "with": {"repository": "infiniflow/infinity"}}]},
+                )
+            )
+            self.assertIsNone(
+                gha_packager._detect_prebuild_job_offline_unrunnable(
+                    dest,
+                    {"repository": "infiniflow/infinity"},
+                    {"steps": [{"uses": "actions/checkout@v4", "with": {"repository": "${{ github.repository }}"}}]},
+                )
+            )
+
+            # 3) Job-level `if:` static push-skip guard detection (`nop_zero_jobs_executed` prevention)
+            self.assertTrue(gha_packager._is_job_if_blocked_on_offline_push("github.event_name == 'schedule'"))
+            self.assertTrue(gha_packager._is_job_if_blocked_on_offline_push("${{ github.event_name == 'pull_request' }}"))
+            self.assertTrue(gha_packager._is_job_if_blocked_on_offline_push("startsWith(github.ref, 'refs/tags/')"))
+            self.assertFalse(gha_packager._is_job_if_blocked_on_offline_push("github.event_name == 'push' || github.event_name == 'pull_request'"))
+            self.assertFalse(gha_packager._is_job_if_blocked_on_offline_push("github.event_name != 'schedule'"))
+
+            # 4) Verify pre-commit air-gapped oracle & zero-job gates are wired before docker commit
+            rec_src = inspect.getsource(gha_packager.record_once_freeze_image)
+            self.assertIn("precommit_nop_zero_jobs_executed", rec_src)
+            self.assertIn("precommit_nop_offline_env_unhealable", rec_src)
+            self.assertIn("precommit_oracle_offline_failed", rec_src)
+
 
 if __name__ == "__main__":
     import unittest

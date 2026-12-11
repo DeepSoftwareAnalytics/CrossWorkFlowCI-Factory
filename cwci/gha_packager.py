@@ -1850,7 +1850,8 @@ _OFFLINE_HAZARD = re.compile(
     r"|aws-actions/configure-aws-credentials|google-github-actions/auth|azure/login"
     r"|\b(?:sdkmanager|xcodebuild|xcrun\s+simctl|emulator\s+-avd|connectedAndroidTest|adb\s+devices)\b"
     r"|reactivecircus/android-emulator-runner|/cmdline-tools/|dl\.google\.com/android/repository/commandlinetools"
-    r"|dominikh/staticcheck-action|\bgit\s+clone\s+(?:--\S+\s+)*https?://", re.I,
+    r"|dominikh/staticcheck-action|\bgit\b[^\n;&|]*\b(?:clone|fetch)\b[^\n;&|]*https?://"
+    r"|\bORCAMENTO_(?:MIN|SEGUNDOS)\b", re.I,
 )
 _PRIVATE_IMAGE_SECRET_RE = re.compile(r"\$\{\{\s*secrets\.", re.I)
 _PRIVATE_GITMODULE_URL_RE = re.compile(r"^\s*url\s*=\s*(?:git@|ssh://|https?://[^\s]*\$\{\{)", re.I | re.M)
@@ -1962,6 +1963,77 @@ def _job_hazard(job: dict) -> str | None:
         if match:
             return match[0]
     return None
+
+
+_UNRUNNABLE_ON_PUSH_IF_RE = re.compile(
+    r"(?:^|&&|\()\s*(?:"
+    r"github\.event_name\s*==\s*['\"](?:pull_request_target|schedule|workflow_dispatch|release|issues|issue_comment|discussion|deployment)['\"]"
+    r"|startsWith\(\s*github\.ref\s*,\s*['\"]refs/tags/['\"]\s*\)"
+    r")",
+    re.I,
+)
+
+
+def _is_job_if_blocked_on_offline_push(job_if: Any) -> bool:
+    """Return True if a job-level `if:` statically skips under offline Runner.Client `push` on `refs/heads/main`."""
+    if not isinstance(job_if, str) or not job_if.strip():
+        return False
+    expr = job_if.strip()
+    if re.search(r"['\"]push['\"]|\balways\s*\(", expr, re.I) or "!=" in expr or "||" in expr:
+        return False
+    if _UNRUNNABLE_ON_PUSH_IF_RE.search(expr):
+        return True
+    if re.fullmatch(r"\$\{\{\s*github\.event_name\s*==\s*['\"]pull_request['\"]\s*\}\}|github\.event_name\s*==\s*['\"]pull_request['\"]", expr, re.I):
+        return True
+    return False
+
+
+def _detect_prebuild_job_offline_unrunnable(
+    dest: Path,
+    row: dict[str, Any],
+    jdef: dict[str, Any],
+) -> str | None:
+    """Inspect a required job + any referenced `./.github/...` composite actions (<0.02s) for constructs
+    that cannot execute in air-gapped `nop -> oracle` (cross-repo checkout, composite git fetch/docker/secrets)."""
+    if not isinstance(jdef, dict):
+        return None
+    target_repo = str(row.get("repository") or "").strip().casefold()
+
+    def _check_steps(steps: Any, depth: int = 0) -> str | None:
+        if not isinstance(steps, list) or depth > 3:
+            return None
+        for step in steps:
+            if not isinstance(step, dict):
+                continue
+            uses = str(step.get("uses") or "").strip()
+            with_cfg = step.get("with") if isinstance(step.get("with"), dict) else {}
+            if uses.lower().startswith("actions/checkout"):
+                ext_repo = str(with_cfg.get("repository") or "").strip()
+                if (
+                    ext_repo
+                    and "${{" not in ext_repo
+                    and ext_repo.casefold() != target_repo
+                ):
+                    return f"external_repo_checkout:{ext_repo}"
+            if uses.startswith("./"):
+                rel_act = uses[2:].strip().strip("/")
+                if rel_act and ".." not in rel_act.split("/"):
+                    for side_dir in ("wrong", "right"):
+                        for act_fn in ("action.yml", "action.yaml"):
+                            act_p = dest / side_dir / rel_act / act_fn
+                            if act_p.is_file():
+                                act_doc = load_workflow(act_p.read_bytes()) or {}
+                                act_steps = ((act_doc.get("runs") or {}).get("steps") or []) if isinstance(act_doc, dict) else []
+                                haz = _job_hazard({"runs-on": "ubuntu-latest", "steps": act_steps})
+                                if haz:
+                                    return f"local_action_hazard({rel_act}:{haz})"
+                                sub_rej = _check_steps(act_steps, depth + 1)
+                                if sub_rej:
+                                    return sub_rej
+                                break
+        return None
+
+    return _check_steps(jdef.get("steps") or [], 0)
 
 
 def select_target_workflows_and_jobs(
@@ -4599,7 +4671,7 @@ for _wf_f in /_rec/wrong_norm_wf/*.yml /_rec/wrong_norm_wf/*.yaml; do
   [ -f "$_wf_f" ] || continue
   _wg_idx=$((_wg_idx + 1))
   env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u JAVA_TOOL_OPTIONS \\
-    PATH="$REC_PATH" XDG_DATA_HOME=/_rec/xdg \\
+    PATH="$REC_PATH" XDG_CACHE_HOME=/root/.cache UV_CACHE_DIR=/opt/eco-cache/uv UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python \\
     CARGO_NET_OFFLINE=true NPM_CONFIG_OFFLINE=true npm_config_prefer_offline=true \\
     YARN_ENABLE_NETWORK=false UV_OFFLINE=1 PIP_NO_INDEX=1 PIP_FIND_LINKS=/opt/wheels UV_FIND_LINKS=/opt/wheels \\
     GOPROXY=file:///go/pkg/mod/cache/download GOSUMDB=off GOTOOLCHAIN=local \\
@@ -4658,6 +4730,10 @@ done
                         raise PrimaryRecordFailedError(
                             "precommit_nop_unexpected_pass: wrong_sha passed all primary workflows offline before commit"
                         )
+                    if "Job Completed with Status:" not in wrong_rc_txt:
+                        raise PrimaryRecordFailedError(
+                            "precommit_nop_zero_jobs_executed: 0 jobs executed offline on wrong_sha before commit"
+                        )
                     # Counterfactual Anti-Stale-Test-Fixture Bypass Check (`v800`, eliminates #35-style easy passes):
                     # When `developer.patch` touches test files and has shallow core deletions (`code_del < 60`),
                     # verify that applying ONLY the test-file changes from `repair.tar` onto `wrong_gate` (leaving
@@ -4710,7 +4786,7 @@ for _wf_f in /_rec/wrong_norm_wf/*.yml /_rec/wrong_norm_wf/*.yaml; do
   [ -f "$_wf_f" ] || continue
   _cf_idx=$((_cf_idx + 1))
   env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u JAVA_TOOL_OPTIONS \\
-    PATH="$REC_PATH" XDG_DATA_HOME=/_rec/xdg \\
+    PATH="$REC_PATH" XDG_CACHE_HOME=/root/.cache UV_CACHE_DIR=/opt/eco-cache/uv UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python \\
     CARGO_NET_OFFLINE=true NPM_CONFIG_OFFLINE=true npm_config_prefer_offline=true \\
     YARN_ENABLE_NETWORK=false UV_OFFLINE=1 PIP_NO_INDEX=1 PIP_FIND_LINKS=/opt/wheels UV_FIND_LINKS=/opt/wheels \\
     GOPROXY=file:///go/pkg/mod/cache/download GOSUMDB=off GOTOOLCHAIN=local \\
@@ -4805,6 +4881,128 @@ fi
                             )
                         except subprocess.TimeoutExpired:
                             log.write("[cwci-record-once] WARNING: opportunistic wrong_gate dependency heal timed out after 420s; proceeding\n")
+                        # Re-verify wrong_gate offline after self-heal: never commit an image whose nop STILL fails on offline env/setup error!
+                        try:
+                            subprocess.run(
+                                ["docker", "exec", cname, "bash", "-c", wrong_gate_script],
+                                stdout=log, stderr=subprocess.STDOUT, check=False, timeout=gate_exec_timeout,
+                            )
+                        except subprocess.TimeoutExpired:
+                            pass
+                        subprocess.run(
+                            ["docker", "cp", f"{cname}:/_rec/wrong_rc_out.log", str(wrong_rc_host)],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=20,
+                        )
+                        wrong_rc_txt2 = wrong_rc_host.read_text(encoding="utf-8", errors="replace") if wrong_rc_host.is_file() else ""
+                        if GHA_SETUP_INFRA_ERROR_RE.search(wrong_rc_txt2) or GHA_FAILED_SETUP_STEP_RE.search(wrong_rc_txt2) or GHA_MISSING_LIB_OR_TOOL_RE.search(wrong_rc_txt2):
+                            raise PrimaryRecordFailedError(
+                                "precommit_nop_offline_env_unhealable: wrong_sha still hit offline setup/missing-tool error after self-heal"
+                            )
+
+                    # Pre-Commit Air-Gapped `right_sha` (`oracle`) Verification Gate (`v861`):
+                    # Never commit a 15GB `image_ready` image only to discover 60m later in Harbor that `oracle` cannot pass air-gapped!
+                    if os.environ.get("CWCI_PRECOMMIT_ORACLE_GATE", "1").strip().lower() not in ("0", "false", "no"):
+                        right_wf_timeout = min(900, max(240, int(timeout_sec) // 2))
+                        right_exec_timeout = min(1200, right_wf_timeout * max(1, len(prim_wfs_gate)) + 90)
+                        right_gate_script = f"""set -uo pipefail
+rm -rf /_rec/right_gate /_rec/right_art /_rec/right_logs /_rec/right_run*
+mkdir -p /_rec/right_gate /_rec/right_art /_rec/right_logs
+tar -xf /_cwci_stage/repair.tar -C /_rec/right_gate
+if [ -d /_rec/repo/.gitmodules ] || [ -f /_rec/repo/.gitmodules ]; then
+  python3 - <<'PY_COPY_SUBMODS_RIGHT' 2>/dev/null || true
+import configparser, os, shutil
+cfg = configparser.ConfigParser()
+cfg.read('/_rec/repo/.gitmodules', encoding='utf-8')
+for sec in cfg.sections():
+    sp = (cfg.get(sec, 'path', fallback='') or '').strip().strip('/')
+    if not sp or '..' in sp.split('/'):
+        continue
+    src, dst = f'/_rec/repo/{{sp}}', f'/_rec/right_gate/{{sp}}'
+    if os.path.isdir(src) and (not os.path.isdir(dst) or not os.listdir(dst)):
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copytree(src, dst, symlinks=True, dirs_exist_ok=True, ignore=shutil.ignore_patterns('.git'))
+PY_COPY_SUBMODS_RIGHT
+fi
+if [ -d /_cwci_stage/norm_local_actions ]; then
+  mkdir -p /_rec/right_gate/.github/actions
+  cp -a /_cwci_stage/norm_local_actions/. /_rec/right_gate/.github/actions/
+fi
+git -C /_rec/right_gate init -q --template= .
+git -C /_rec/right_gate symbolic-ref HEAD refs/heads/main
+git -C /_rec/right_gate -c core.hooksPath=/dev/null add -f -A
+git -C /_rec/right_gate -c core.hooksPath=/dev/null -c commit.gpgSign=false -c gc.auto=0 -c user.name=rec -c user.email=rec@local commit -qm baseline --allow-empty
+RG_LAS_ARGS=()
+if [ -f /_cwci_stage/local_action_server.py ] && [ -d /_cwci_rt/mirrors/tarballs ] && command -v python3 >/dev/null 2>&1; then
+  python3 -c "import time; from pathlib import Path; import sys; sys.path.insert(0, '/_cwci_stage'); from local_action_server import LocalActionServer; s = LocalActionServer(Path('/_cwci_rt/mirrors/tarballs'), '127.0.0.1', 18993); s.start(); time.sleep({max(7200, right_exec_timeout * 2 + 120)})" >/dev/null 2>&1 &
+  RG_LAS_PID=$!
+  sleep 0.5
+  RG_LAS_ARGS=(--git-api-server-url http://127.0.0.1:18993/api/v1 --git-tarball-url "http://127.0.0.1:18993/{{0}}/archive/{{1}}.tar.gz" --git-zipball-url "http://127.0.0.1:18993/{{0}}/archive/{{1}}.zip")
+fi
+REC_PATH="$PATH"
+[ -x /_cwci_stage/shim_bin/docker ] && REC_PATH="/_cwci_stage/shim_bin:$PATH"
+: > /_rec/right_rc_out.log
+_rg_idx=0
+for _wf_f in /_rec/wrong_norm_wf/*.yml /_rec/wrong_norm_wf/*.yaml; do
+  [ -f "$_wf_f" ] || continue
+  _rg_idx=$((_rg_idx + 1))
+  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u JAVA_TOOL_OPTIONS \\
+    PATH="$REC_PATH" XDG_CACHE_HOME=/root/.cache UV_CACHE_DIR=/opt/eco-cache/uv UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python \\
+    CARGO_NET_OFFLINE=true NPM_CONFIG_OFFLINE=true npm_config_prefer_offline=true \\
+    YARN_ENABLE_NETWORK=false UV_OFFLINE=1 PIP_NO_INDEX=1 PIP_FIND_LINKS=/opt/wheels UV_FIND_LINKS=/opt/wheels \\
+    GOPROXY=file:///go/pkg/mod/cache/download GOSUMDB=off GOTOOLCHAIN=local \\
+    HUSKY=0 LEFTHOOK=0 RUST_TEST_THREADS=4 CWCI_MAX_NODE_CPUS=8 PYTEST_XDIST_AUTO_NUM_WORKERS=4 \\
+    timeout {right_wf_timeout} /_rec/rs/Runner.Client \\
+    -C /_rec/right_gate -W "$_wf_f" -P ci-runner=-self-hosted --parallel 1 \\
+    --repository {shlex.quote(row['repository'])} -s GITHUB_TOKEN=ghs_offline_dummy_cwci \\
+    "${{RG_LAS_ARGS[@]}}" \\
+    --local-repository actions/checkout@v4=/_cwci_rt/mirrors/actions/actions__checkout__v4 \\
+    --local-repository actions/upload-artifact@v4=/_cwci_rt/mirrors/actions/actions__upload-artifact__v4 \\
+    --local-repository actions/download-artifact@v4=/_cwci_rt/mirrors/actions/actions__download-artifact__v4 \\
+    --local-repository actions/cache@v4=/_cwci_rt/mirrors/actions/actions__cache__v4 \\
+    --artifact-output-dir /_rec/right_art --log-output-dir /_rec/right_logs \\
+    --runner-directory "/_rec/right_run_${{_rg_idx}}" \\
+    --var system.runner.server.allow_dind={'true' if enable_rec_dood else 'false'} \\
+    push 2>&1 | tee -a /_rec/right_rc_out.log || true
+done
+[ -n "${{RG_LAS_PID:-}}" ] && kill "$RG_LAS_PID" 2>/dev/null || true
+"""
+                        rg_timed_out = False
+                        try:
+                            subprocess.run(
+                                ["docker", "exec", cname, "bash", "-c", right_gate_script],
+                                stdout=log, stderr=subprocess.STDOUT, check=False, timeout=right_exec_timeout,
+                            )
+                        except subprocess.TimeoutExpired:
+                            rg_timed_out = True
+                            log.write(f"[cwci-precommit-oracle-gate] Offline right_sha check exceeded {right_exec_timeout}s\n")
+                        if enable_rec_dood:
+                            _reap_record_service_resources(run_id, cname)
+                        right_rc_host = stage_dir / "right_rc_out.log"
+                        subprocess.run(
+                            ["docker", "cp", f"{cname}:/_rec/right_rc_out.log", str(right_rc_host)],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=20,
+                        )
+                        right_rc_txt = right_rc_host.read_text(encoding="utf-8", errors="replace") if right_rc_host.is_file() else ""
+                        if not rg_timed_out and right_rc_txt.strip():
+                            for pwf in prim_wfs_gate:
+                                pwf_doc = load_workflow((dest / "right" / ".github" / "workflows" / pwf).read_bytes()) if (dest / "right" / ".github" / "workflows" / pwf).is_file() else {}
+                                p_disp = str(pwf_doc.get("name") or pwf)
+                                seen_rg_ok = any(
+                                    "Workflow " in ln and "Completed with Status: Succeeded" in ln and (pwf in ln or p_disp in ln)
+                                    for ln in right_rc_txt.splitlines()
+                                )
+                                any_rg_fail = any(
+                                    "Workflow " in ln and "Completed with Status: Failed" in ln and (pwf in ln or p_disp in ln)
+                                    for ln in right_rc_txt.splitlines()
+                                )
+                                if any_rg_fail or (not seen_rg_ok and "Completed with Status:" in right_rc_txt):
+                                    raise PrimaryRecordFailedError(
+                                        f"precommit_oracle_offline_failed: right_sha failed air-gapped verification on {pwf} before commit"
+                                    )
+                            if "Job Completed with Status: Succeeded" not in right_rc_txt:
+                                raise PrimaryRecordFailedError(
+                                    "precommit_oracle_zero_jobs_succeeded: 0 jobs succeeded air-gapped on right_sha before commit"
+                                )
 
         # Phase 2: STRICT ZERO-LEAK SANITIZATION + RESET TO CLEAN `fail_sha` + FAIL-CLOSED ASSERTIONS
         smoke = _smoke_command(stage_dir, smoke_tools, ["/_rec/repo", "/_rec/wrong_warm"], "/_cwci_stage/pre-seal.sh")
@@ -6848,6 +7046,7 @@ def build_gha_image(
         )
         req_checked = 0
         req_unrunnable = 0
+        req_if_blocked = 0
         for chk_wf in primary_wfs:
             wf_doc_ff = {}
             for wf_rel_k, wt in wf_texts.items():
@@ -6864,6 +7063,18 @@ def build_gha_image(
                 req_checked += 1
                 if _is_unrunnable_static_runner(jdef_ff.get("runs-on")):
                     req_unrunnable += 1
+                if _is_job_if_blocked_on_offline_push(jdef_ff.get("if")):
+                    req_if_blocked += 1
+                ext_unrun = _detect_prebuild_job_offline_unrunnable(dest, row, jdef_ff)
+                if ext_unrun:
+                    out = dict(
+                        pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
+                        recipe="gha-runner", state="filtered_out", gha_prefiltered_v6=True,
+                        reason=f"prebuild_failfast_offline_unrunnable ({chk_wf}/{chk_jid}: {ext_unrun})",
+                        updated=time.time(),
+                    )
+                    save(receipt, out)
+                    return out
                 j_yaml = yaml.safe_dump(jdef_ff, sort_keys=False, width=10000)
                 m_sec = _live_secret_re.search(j_yaml)
                 if m_sec:
@@ -6890,6 +7101,15 @@ def build_gha_image(
                 pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
                 recipe="gha-runner", state="filtered_out", gha_prefiltered_v6=True,
                 reason="prebuild_non_linux_or_self_hosted_only",
+                updated=time.time(),
+            )
+            save(receipt, out)
+            return out
+        if req_checked > 0 and req_if_blocked == req_checked:
+            out = dict(
+                pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
+                recipe="gha-runner", state="filtered_out", gha_prefiltered_v6=True,
+                reason="prebuild_event_guard_zero_jobs_on_push",
                 updated=time.time(),
             )
             save(receipt, out)
@@ -7371,7 +7591,7 @@ def build_gha_image(
         except OSError:
             pass
         _m_net = ONLINE_NET_FLAKE_RE.search(_net_txt + "\n" + str(exc))
-        if _m_net and attempt < 3:
+        if _m_net and attempt < 3 and not str(exc).startswith("precommit_"):
             # Proxy jitter (EOF/ECONNRESET/TLS/slow-tarball) is not an upstream red right_sha: retry later, staggered.
             retry_doc = dict(
                 common,
