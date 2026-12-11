@@ -7334,7 +7334,7 @@ network_mode = "no-network"
 timeout_sec = 5400.0
 
 [verifier]
-timeout_sec = {MAX_VERIFIER_SEC}
+timeout_sec = {max(5400.0, round(float(MAX_VERIFIER_SEC) * 2.2, 1))}
 environment_mode = "separate"
 network_mode = "no-network"
 
