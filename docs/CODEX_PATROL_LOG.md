@@ -1609,3 +1609,6 @@ origin/main 与双机代码均为 5adc40e。双机各 284 项单测全部通过�
 
 - 2026-12-11 17:11:58 UTC+08:00 | published L/R 43/None | builds 9/None | unbuilt 341/None | new unbuilt with source 285/None | local free 244.0 GiB | eval containers 0 | alerts local_admission_failures(6), remote_ssh_exception
 - 2026-12-11 17:11:58 UTC+08:00 | local Local reset stale: legacy:narwhals-dev/narwhals@4aaba8f0, legacy:TanStack/db@183987fb
+
+- 2026-12-11 17:26:58 UTC+08:00 | published L/R 43/None | builds 26/None | unbuilt 326/None | new unbuilt with source 271/None | local free 236.0 GiB | eval containers 0 | alerts local_admission_failures(3), remote_ssh_exception
+- 2026-12-11 17:26:58 UTC+08:00 | local Local reset stale: legacy:narwhals-dev/narwhals@4aaba8f0, legacy:vimeo/psalm@5f5e4237

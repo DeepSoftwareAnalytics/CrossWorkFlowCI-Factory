@@ -2963,6 +2963,28 @@ def _resolve_container_reachable_proxy(env: dict[str, str] | None = None) -> str
     import socket
 
     if env is None:
+        # Multi-upstream proxy pool (runtime file, re-read for every build): spread Record-Once
+        # downloads across physically different airport nodes so one node's jitter/saturation
+        # never stalls every concurrent build. Format:
+        #   {"container_proxies": ["http://10.123.0.1:18896", "http://10.123.0.1:18897"]}
+        pool_file = Path(os.environ.get("HARDCI_STATE_DIR") or "/nonexistent") / "harbor-intake" / "proxy-pool.json"
+        if pool_file.is_file():
+            try:
+                pool = [str(u).strip() for u in (json.loads(pool_file.read_text(encoding="utf-8")).get("container_proxies") or []) if str(u).strip()]
+            except Exception:
+                pool = []
+            healthy: list[str] = []
+            for url in pool:
+                m_hp = re.match(r"^https?://([^:/]+):(\d+)", url)
+                if not m_hp:
+                    continue
+                try:
+                    with socket.create_connection((m_hp.group(1), int(m_hp.group(2))), timeout=0.5):
+                        healthy.append(url)
+                except OSError:
+                    pass
+            if healthy:
+                return random.choice(healthy)
         for host, port in (("10.123.0.1", 18896), ("192.168.227.1", 18896)):
             try:
                 with socket.create_connection((host, port), timeout=0.3):
