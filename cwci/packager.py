@@ -2127,7 +2127,7 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
             pass
             flaky_blocked = blocked_repos(STORE.parent)
             failed_adm_counts = _scan_failed_admission_counts(STORE)
-            quarantine_after = int(os.environ.get("CWCI_QUARANTINE_AFTER_EVAL_FAILURES", "2") or 0)
+            quarantine_after = int(os.environ.get("CWCI_QUARANTINE_AFTER_EVAL_FAILURES", "4") or 0)
             pending_rows = []
             for row in _load_build_ready_rows(STORE):
                 is_salvage = bool(row.get("salvage_override"))

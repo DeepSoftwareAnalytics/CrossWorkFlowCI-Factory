@@ -1657,6 +1657,14 @@ jobs:
             from cwci import packager
             ranked = packager._prioritize_hardcore_with_repo_diversity([easy_big, hard_multi])
             self.assertEqual(ranked[0]["repository"], "org/hard-multi-gate")
+
+            # 6) v867: 3-round bounded iterative repair for nop -> oracle failures + deterministic pnpm/uv/gradle cache repair
+            plan_src = inspect.getsource(gha_packager.plan_gha_incremental_repair)
+            self.assertIn("default_max_rounds = 3", plan_src)
+            apts_p, cmds_p, rsn_p = gha_packager._deterministic_missing_dep_repair("ERR_PNPM_NO_OFFLINE_META Failed to resolve string-width")
+            self.assertTrue(cmds_p and "pnpm:offline-store+meta" in rsn_p)
+            apts_g, cmds_g, rsn_g = gha_packager._deterministic_missing_dep_repair("No cached version of idea:ideaIC:2024.3.1 available for offline mode.")
+            self.assertTrue(cmds_g and "gradle:offline-testClasses-cache" in rsn_g)
             self.assertIsNotNone(gha_packager._job_hazard({"runs-on": "ubuntu-latest", "steps": [{"run": "docker exec db pg_isready"}]}))
             self.assertIsNotNone(gha_packager._job_hazard({"runs-on": "ubuntu-latest", "steps": [{"run": "gh pr view 123"}]}))
 

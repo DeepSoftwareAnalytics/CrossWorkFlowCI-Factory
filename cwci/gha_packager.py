@@ -212,7 +212,7 @@ GHA_REPAIRABLE_STATUSES = {
 MAX_SINGLE_BUILD_SEC = int(os.environ.get("CWCI_MAX_SINGLE_BUILD_SEC", "2700") or 2700)
 MAX_HEAVY_BUILD_SEC = int(os.environ.get("CWCI_MAX_HEAVY_BUILD_SEC", "2700") or 2700)
 MAX_GHA_REPAIR_ROUNDS = 1
-MAX_GHA_SAME_SIG_RETRIES = 1
+MAX_GHA_SAME_SIG_RETRIES = 2
 
 GHA_REPAIR_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -6486,10 +6486,10 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         "ln -sf /usr/local/lib/node_modules/pnpm/bin/pnpx.cjs /usr/local/bin/pnpx && "
         "([ -e /opt/eco-cache/pnpm/pnpm ] && ln -sfn /usr/local/bin/pnpm /opt/eco-cache/pnpm/pnpm || true))) && "
         "for pdir in $(find /tmp/inc_work -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' -exec dirname {} \\; 2>/dev/null | sort -u | head -n 6); do "
-        "(cd \"$pdir\" && NPM_CONFIG_OFFLINE=false npm_config_offline=false NPM_CONFIG_REGISTRY=https://registry.npmjs.org npm_config_registry=https://registry.npmjs.org "
+        "(cd \"$pdir\" && XDG_CACHE_HOME=/root/.cache NPM_CONFIG_OFFLINE=false npm_config_offline=false "
         "pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || true) && "
-        "(cd \"$pdir\" && NPM_CONFIG_OFFLINE=false npm_config_offline=false NPM_CONFIG_REGISTRY=https://registry.npmjs.org npm_config_registry=https://registry.npmjs.org "
-        "pnpm install --ignore-scripts --frozen-lockfile --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || true); "
+        "(cd \"$pdir\" && XDG_CACHE_HOME=/root/.cache NPM_CONFIG_OFFLINE=false npm_config_offline=false "
+        "pnpm install --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || true); "
         "done"
     )
     for m in re.finditer(r"(?:^|\s|:\s*)([A-Za-z0-9_.-]+):\s+command not found\b", ci_log, re.M):
@@ -6534,9 +6534,30 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         elif cmd_name in DETERMINISTIC_CMD_APT_MAP:
             pkg = DETERMINISTIC_CMD_APT_MAP[cmd_name]
             _add_apt(pkg, f"cmd:{cmd_name}->{pkg}")
-    if ("ERR_PNPM_NO_OFFLINE_TARBALL" in ci_log or "ERR_PNPM_LOCKFILE_CONFIG_MISMATCH" in ci_log) and pnpm_full_cmd not in cmds:
+    if ("ERR_PNPM_NO_OFFLINE_TARBALL" in ci_log or "ERR_PNPM_NO_OFFLINE_META" in ci_log or "ERR_PNPM_LOCKFILE_CONFIG_MISMATCH" in ci_log) and pnpm_full_cmd not in cmds:
         cmds.append(pnpm_full_cmd)
-        reasons.append("pnpm:offline-store")
+        reasons.append("pnpm:offline-store+meta")
+    if "Failed to download `" in ci_log and "Network connectivity is disabled" in ci_log:
+        uv_warm_cmd = (
+            "mkdir -p /opt/eco-cache/uv /root/.cache && "
+            "([ -d /root/.cache/uv ] && [ ! -L /root/.cache/uv ] && cp -an /root/.cache/uv/. /opt/eco-cache/uv/ 2>/dev/null || true; "
+            "[ ! -L /root/.cache/uv ] && rm -rf /root/.cache/uv || true) && "
+            "ln -sfn /opt/eco-cache/uv /root/.cache/uv && "
+            "for _ul in $(find /tmp/inc_work -maxdepth 4 \\( -name uv.lock -o -name pyproject.toml \\) -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 6); do "
+            "(cd \"$(dirname \"$_ul\")\" && (UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 180 uv sync --all-packages --all-extras --all-groups --no-install-project || "
+            "UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 180 uv sync || true)) && rm -rf \"$(dirname \"$_ul\")/.venv\" 2>/dev/null || true; done"
+        )
+        if uv_warm_cmd not in cmds:
+            cmds.append(uv_warm_cmd)
+            reasons.append("uv:offline-wheel-cache")
+    if "available for offline mode" in ci_log:
+        gradle_warm_cmd = (
+            "if [ -f /tmp/inc_work/gradlew ] && command -v java >/dev/null 2>&1; then "
+            "(cd /tmp/inc_work && chmod +x gradlew && GRADLE_USER_HOME=/root/.gradle timeout 480 ./gradlew testClasses --no-daemon -x test || true); fi"
+        )
+        if gradle_warm_cmd not in cmds:
+            cmds.append(gradle_warm_cmd)
+            reasons.append("gradle:offline-testClasses-cache")
     if "No solution found when resolving dependencies for split" in ci_log:
         uv_frozen_cmd = (
             "if [ -x /usr/local/bin/uv ] && [ ! -e /usr/local/bin/uv.cwci-real ] && [ \"$(head -c 2 /usr/local/bin/uv 2>/dev/null || true)\" != \"#!\" ]; then "
@@ -6580,7 +6601,7 @@ def plan_gha_incremental_repair(
         return None
     if prev_repair.get("built_from_fingerprint") == cur_fp:
         return None
-    default_max_rounds = 2 if row.get("golden_domain") else 1
+    default_max_rounds = 3
     max_rounds = int(
         os.getenv("CWCI_GHA_MAX_REPAIR_ROUNDS")
         or os.getenv("CWCI_MAX_GHA_REPAIR_ROUNDS")
@@ -6829,7 +6850,7 @@ def plan_gha_incremental_repair(
         return out_doc
 
     if adm_status == "nop_offline_env_error":
-        if os.getenv("CWCI_MODEL_BUILD_SKIP_NOP_OFFLINE_LLM", "1") != "0":
+        if os.getenv("CWCI_MODEL_BUILD_SKIP_NOP_OFFLINE_LLM", "0") != "0":
             return None
     elif adm_status not in {"oracle_unexpected_reward", "oracle_fail"} and not row.get("golden_domain"):
         return None
