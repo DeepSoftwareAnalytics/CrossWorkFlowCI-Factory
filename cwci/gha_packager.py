@@ -5824,7 +5824,7 @@ def build_gha_incremental_overlay(
     repair_spec: dict[str, Any],
     log,
     *,
-    timeout_sec: int = 300,
+    timeout_sec: int = 600,
 ) -> str:
     """Fast 15-30s thin-layer `FROM <prev_tag>` environment repair with mandatory zero-leak reset."""
     from cwci.gha_engine.runner_engine import EnginePaths
@@ -5869,7 +5869,6 @@ def build_gha_incremental_overlay(
             "-e", f"NO_PROXY={no_proxy}",
             "-e", f"no_proxy={no_proxy}",
             "-v", f"{stage_dir}:/_cwci_stage:ro",
-            *_dependency_seed_mount(row),
         ]
         if proxy_url:
             docker_cmd.extend([
@@ -5895,20 +5894,17 @@ def build_gha_incremental_overlay(
             "mkdir -p /tmp/inc_work /opt/wheels /opt/pip-cache",
             "tar -xf /_cwci_stage/fault.tar -C /tmp/inc_work",
             "install -d -m 1777 /ci-scratch",
-            IMPORT_DEPENDENCY_SEED,
             "cd /tmp/inc_work",
             _ubuntu_apt_mirror_cmd(),
         ]
-        if apt_pkgs:
+        if apt_pkgs or any("apt-get" in c for c in extra_cmds):
             pkg_str = " ".join(shlex.quote(p) for p in apt_pkgs)
-            script_lines.append(
-                f"apt-get update && apt-get install -y --no-install-recommends {pkg_str} || true"
-            )
-        else:
-            script_lines.append(
-                "if ! ls /var/lib/apt/lists/*_Packages >/dev/null 2>&1; then "
-                "apt-get -o Acquire::Retries=3 update -qq >/dev/null 2>&1 || true; fi"
-            )
+            if pkg_str:
+                script_lines.append(
+                    f"apt-get update && apt-get install -y --no-install-recommends {pkg_str} || true"
+                )
+            else:
+                script_lines.append("apt-get -o Acquire::Retries=3 update -qq >/dev/null 2>&1 || true")
         for cmd_str in extra_cmds:
             script_lines.append(f"timeout 300 bash -c {shlex.quote(cmd_str)} || true")
         script_lines.extend([
