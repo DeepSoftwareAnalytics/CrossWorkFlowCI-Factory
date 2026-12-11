@@ -1894,8 +1894,8 @@ def collect(*, publish=True):
                 )
                 if (
                     not _has_multi_or_cascade
-                    or len(nt_files) < 5
-                    or (nt_lines is not None and nt_lines < 220)
+                    or len(nt_files) < 4
+                    or (nt_lines is not None and nt_lines < 150)
                 ):
                     excluded_few_files += 1
                     continue
