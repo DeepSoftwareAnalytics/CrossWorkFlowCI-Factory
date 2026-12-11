@@ -812,6 +812,66 @@ class ResourceGcTests(unittest.TestCase):
             self.assertIn("hardci-env:fresh", kept)
             self.assertNotIn("hardci-env:stale", kept)
 
+            # Built Engine B (`hardci-gha:*`) images in image_ready / unassessed / accepted states
+            # MUST NEVER be expired by GC regardless of age (> 4h / > 24h).
+            gha_stale = tasks / "stale-gha-unassessed"
+            gha_stale.mkdir(parents=True)
+            gha_lock = gha_stale / "environment.lock.json"
+            gha_lock.write_text(json.dumps({"image_tag": "hardci-gha:unassessedold"}))
+            very_old = time.time() - 86400 * 3
+            os.utime(gha_lock, (very_old, very_old))
+
+            gha_acc = tasks / "accepted-gha-old"
+            gha_acc.mkdir(parents=True)
+            (gha_acc / "environment.lock.json").write_text(json.dumps({"image_tag": "hardci-gha:acceptedold"}))
+            acc_ev = root / "harbor-intake" / "campaign-100" / "evidence" / "accepted-gha-old" / "evaluations" / "run1"
+            acc_ev.mkdir(parents=True)
+            acc_adm = acc_ev / "admission.json"
+            acc_adm.write_text(json.dumps({"status": "accepted"}))
+            os.utime(acc_adm, (very_old, very_old))
+
+            bdir = root / "harbor-intake" / "builds" / "org__repo" / "a..b" / "workflow-build"
+            bdir.mkdir(parents=True)
+            (bdir / "status.json").write_text(json.dumps({
+                "state": "image_ready",
+                "tag": "hardci-gha:readyold",
+                "image": "sha256:readyold123",
+                "finished": very_old,
+            }))
+
+            kept2 = gc_mod.protected_hardci_env_tags(root)
+            self.assertIn("hardci-gha:unassessedold", kept2)
+            self.assertIn("hardci-gha:acceptedold", kept2)
+            self.assertIn("hardci-gha:readyold", kept2)
+            self.assertIn("sha256:readyold123", kept2)
+
+            # Long-running (>30m, within 9600s budget) `evaluating` GHA task and 12-char short SHA matching:
+            gha_eval = tasks / "long-eval-gha"
+            gha_eval.mkdir(parents=True)
+            full_sha = "sha256:be3f57414736d348b11bbb0c7000000000000000000000000000000000000000"
+            (gha_eval / "environment.lock.json").write_text(json.dumps({
+                "image_tag": "hardci-gha:longeval",
+                "image": full_sha,
+            }))
+            ev_run = root / "harbor-intake" / "campaign-100" / "evidence" / "long-eval-gha" / "evaluations" / "run1"
+            ev_run.mkdir(parents=True)
+            ev_adm = ev_run / "admission.json"
+            ev_adm.write_text(json.dumps({"status": "evaluating"}))
+            ninety_min_ago = time.time() - 5400
+            os.utime(ev_adm, (ninety_min_ago, ninety_min_ago))
+
+            kept3 = gc_mod.protected_hardci_env_tags(root)
+            self.assertIn("hardci-gha:longeval", kept3)
+            self.assertIn(full_sha, kept3)
+            rem = gc_mod.select_removable_images(
+                [("<none>:<none>", "be3f57414736"), ("hardci-gha:unprotected99", "deadbeef0000")],
+                used_by_containers=set(),
+                protected_env_tags=kept3,
+                active_probe_slugs=set(),
+            )
+            self.assertNotIn("be3f57414736", rem)
+            self.assertIn("hardci-gha:unprotected99", rem)
+
         # Guarded primary-anchor diagnostic matcher:
         frags = [
             ["test_build_refuses_a_failed_requested_proof_and_records_it"],

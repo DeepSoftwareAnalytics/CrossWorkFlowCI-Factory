@@ -404,11 +404,22 @@ def select_removable_images(
 ) -> list[str]:
     """Pure selector returning image refs/IDs safe to delete from DinD."""
     all_tags = {rt for rt, _ in images if rt != "<none>:<none>"}
+    protected_ids: set[str] = set(protected_env_tags)
+    for pref in list(protected_env_tags):
+        if isinstance(pref, str) and pref.startswith("sha256:") and len(pref) > 19:
+            raw_hex = pref[7:]
+            protected_ids.add(raw_hex)
+            protected_ids.add(raw_hex[:12])
     to_remove: list[str] = []
     seen_targets: set[str] = set()
 
     for repo_tag, img_id in images:
-        if repo_tag in used_by_containers or img_id in used_by_containers:
+        if (
+            repo_tag in used_by_containers
+            or img_id in used_by_containers
+            or repo_tag in protected_ids
+            or img_id in protected_ids
+        ):
             continue
         target = None
         if repo_tag == "<none>:<none>":
@@ -487,8 +498,13 @@ def protected_hardci_env_tags(state_dir: Path) -> set[str]:
         for lock_file in tasks_dir.glob("*/environment.lock.json"):
             cfg = _read_json(lock_file, {})
             tag = cfg.get("image_tag")
+            cfg_img = cfg.get("image")
             if not tag:
                 continue
+            def _keep_lock_refs() -> None:
+                keep.add(tag)
+                if isinstance(cfg_img, str) and cfg_img.strip():
+                    keep.add(cfg_img.strip())
             task_slug = lock_file.parent.name
             ev_dir = campaign / "evidence" / task_slug / "evaluations"
             adm_files = list(ev_dir.glob("*/admission.json")) if ev_dir.is_dir() else []
@@ -497,31 +513,32 @@ def protected_hardci_env_tags(state_dir: Path) -> set[str]:
             except OSError:
                 lock_age = 999999.0
             if not adm_files:
-                # Protect Engine B published packages (< 4h) and legacy packages (< 60m) awaiting first evaluation.
-                max_unassessed_age = 14400 if tag.startswith("hardci-gha:") else 3600
-                if lock_age < max_unassessed_age:
-                    keep.add(tag)
+                # Never expire built Engine B (hardci-gha:*) packages awaiting evaluation;
+                # only expire legacy hardci-env:* locks after 60m.
+                if tag.startswith("hardci-gha:") or lock_age < 3600:
+                    _keep_lock_refs()
             elif any(
-                _read_json(a, {}).get("status") == "evaluating" and (now - a.stat().st_mtime) < 1800
+                _read_json(a, {}).get("status") == "evaluating" and (now - a.stat().st_mtime) < 14400
                 for a in adm_files
             ):
-                keep.add(tag)
+                # Must exceed the 9600s nop->oracle evaluation budget so long verifications never lose their image.
+                _keep_lock_refs()
             elif tag.startswith("hardci-gha:") and any(
-                _read_json(a, {}).get("status") == "accepted" and (now - a.stat().st_mtime) < 14400
+                _read_json(a, {}).get("status") == "accepted"
                 for a in adm_files
             ):
-                # Protect accepted Engine B images for 4h so publisher / eval-dind / tar.gz archiver never lose them!
-                keep.add(tag)
+                # Unconditionally protect accepted Engine B images (never expire by TTL).
+                _keep_lock_refs()
             elif tag.startswith("hardci-gha:") and any(
                 str(_read_json(a, {}).get("status") or "") in (
                     "nop_offline_env_error", "nop_zero_jobs_executed", "nop_execution_error",
                     "oracle_unexpected_reward", "oracle_fail", "oracle_execution_error",
                     "developer_unexpected_reward", "historical_diagnostic_mismatch",
-                ) and (now - a.stat().st_mtime) < 600
+                ) and (now - a.stat().st_mtime) < 3600
                 for a in adm_files
             ):
-                # Keep repairable GHA images for 10m so model-build -> FROM <prev_tag> overlay hits cache
-                keep.add(tag)
+                # Keep repairable GHA images for 60m so model-build -> FROM <prev_tag> overlay hits cache
+                _keep_lock_refs()
             else:
                 latest_adm = max((a.stat().st_mtime for a in adm_files), default=0.0)
                 if latest_adm > completed_tag_mtime.get(tag, 0.0):
@@ -533,8 +550,12 @@ def protected_hardci_env_tags(state_dir: Path) -> set[str]:
     if builds_dir.is_dir():
         for st_file in builds_dir.glob("*/*/workflow-build/status.json"):
             st = _read_json(st_file, {})
-            tag = st.get("tag")
+            tag = st.get("tag") or st.get("image_tag")
             fp = str(st.get("fingerprint") or "")
+            if st.get("state") in ("preparing_image", "building", "image_ready"):
+                for svc_img in (st.get("service_image_overrides") or {}).values():
+                    if isinstance(svc_img, str) and svc_img.strip():
+                        keep.add(svc_img.strip())
             if stopped_only and tag and st.get("state") in ("preparing_image", "building", "image_ready"):
                 keep.add(tag)
             if st.get("state") in ("preparing_image", "building") and (now - float(st.get("started") or st.get("updated") or 0)) < 7200:
@@ -544,13 +565,17 @@ def protected_hardci_env_tags(state_dir: Path) -> set[str]:
                     import hashlib
                     keep.add(f"hardci-gha-base:{hashlib.sha256(fp.encode()).hexdigest()[:16]}")
             st_ts = float(st.get("finished") or st.get("updated") or 0)
-            if (
-                st.get("state") == "image_ready"
-                and tag
-                and (tag not in completed_tag_mtime or st_ts > completed_tag_mtime[tag])
-                and (now - st_ts) < 14400
-            ):
-                keep.add(tag)
+            if st.get("state") == "image_ready" and tag:
+                # Never delete built Engine B (`hardci-gha:*`) image_ready images regardless of age;
+                # legacy `hardci-env:*` retains the 4h TTL window.
+                if tag.startswith("hardci-gha:") or (
+                    (tag not in completed_tag_mtime or st_ts > completed_tag_mtime[tag])
+                    and (now - st_ts) < 14400
+                ):
+                    keep.add(tag)
+                    img_id = st.get("image")
+                    if isinstance(img_id, str) and img_id.strip():
+                        keep.add(img_id.strip())
             rep_file = st_file.parent / "gha-model-repair.json"
             if rep_file.is_file():
                 rep = _read_json(rep_file, {})

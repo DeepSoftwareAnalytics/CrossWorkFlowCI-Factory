@@ -2558,8 +2558,14 @@ _ASYNC_ARCHIVING_TAGS: set[str] = set()
 
 
 def archive_and_reclaim_image(cfg, image_id, is_accepted, in_use_ids):
-    """When HARDCI_IMAGE_ARCHIVE_DIR is set, archive accepted images to disk and reclaim finished tags."""
+    """Archive accepted images to permanent vault disk and reclaim finished non-protected tags."""
     archive_root = os.environ.get("HARDCI_IMAGE_ARCHIVE_DIR")
+    if not archive_root and is_accepted:
+        rem_default = Path("/mnt/sda/home/jiangty9/CrossWorkflowCIBench/images")
+        if rem_default.is_dir():
+            archive_root = str(rem_default)
+        elif os.environ.get("HARDCI_STATE_DIR"):
+            archive_root = str(Path(os.environ["HARDCI_STATE_DIR"]) / "images")
     tag = cfg.get("image_tag")
     if not archive_root or not tag or not tag.startswith(("hardci-env:", "hardci-gha:")):
         return
@@ -2599,7 +2605,10 @@ def archive_and_reclaim_image(cfg, image_id, is_accepted, in_use_ids):
                     return
             # Automatically seal locally accepted task tarballs onto the remote 22TB /mnt/sda permanent vault
             vault_spec = os.environ.get("CWCI_REMOTE_IMAGE_VAULT")
-            if vault_spec is None and os.environ.get("CWCI_KICKOFF_SERVER") == "local":
+            if vault_spec is None and (
+                os.environ.get("CWCI_KICKOFF_SERVER") == "local"
+                or (not Path("/mnt/sda/home/jiangty9/CrossWorkflowCIBench/images").is_dir() and Path("/home/huangy956").is_dir())
+            ):
                 vault_spec = "jiangty9-156-15:/mnt/sda/home/jiangty9/CrossWorkflowCIBench/images"
             if vault_spec and ":" in vault_spec and out.is_file() and out.stat().st_size >= 1024:
                 r_host, r_dir = vault_spec.split(":", 1)
@@ -2792,6 +2801,44 @@ def run_eval_queue(cli, follow, workers=6):
                 image = read(receipt)
                 if (image.get("state") == "image_ready" and image.get("pair") == pair_key(row)
                         and image.get("recipe") in ("workflow-plan", "gha-runner") and image.get("image")):
+                    img_tag = image.get("tag") or image.get("image_tag")
+                    if image.get("recipe") == "gha-runner" and img_tag:
+                        try:
+                            insp_r = subprocess.run(
+                                ["docker", "image", "inspect", "--format", "{{.Id}}", img_tag],
+                                capture_output=True, text=True, timeout=25,
+                            )
+                        except subprocess.TimeoutExpired:
+                            insp_r = None
+                        if insp_r is not None:
+                            if insp_r.returncode == 0:
+                                act_id = insp_r.stdout.strip()
+                                if act_id.startswith("sha256:") and act_id != image.get("image"):
+                                    logging.info("Syncing in-place repaired digest for %s (%s -> %s)", img_tag, str(image.get("image"))[:19], act_id[:19])
+                                    image["image"] = act_id
+                                    save(receipt, image)
+                            elif "no such image" in (insp_r.stderr or "").lower():
+                                acc_file = campaign / "accepted" / row["repository"].replace("/", "__") / (row["right"] + ".json")
+                                pair_pfx = row["repository"].lower().replace("/", "-") + "-" + row["wrong"][:8] + "-" + row["right"][:8]
+                                ev_root_chk = campaign / "evidence"
+                                has_post_adm = False
+                                st_mtime = receipt.stat().st_mtime
+                                if ev_root_chk.is_dir():
+                                    for adm_p in ev_root_chk.glob(f"{pair_pfx}*/evaluations/*/admission.json"):
+                                        try:
+                                            if adm_p.stat().st_mtime >= st_mtime - 5:
+                                                has_post_adm = True
+                                                break
+                                        except OSError:
+                                            pass
+                                if not acc_file.exists() and not has_post_adm:
+                                    bak_p = receipt.parent / f"status.json.orphan_missing_img_{int(time.time())}"
+                                    logging.warning("Auto-invalidating orphaned image_ready receipt for %s (missing Docker image %s) so image-build rebuilds it", image["pair"], img_tag)
+                                    try:
+                                        receipt.replace(bak_p)
+                                    except OSError:
+                                        pass
+                                    continue
                     pub_key = (image["pair"], image["image"])
                     if pub_key in skipped_publish:
                         continue
