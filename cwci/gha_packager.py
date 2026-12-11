@@ -4161,7 +4161,7 @@ else
 
   LAS_ARGS=()
   if [ -f /_cwci_stage/local_action_server.py ] && [ -d /_cwci_rt/mirrors/tarballs ] && command -v python3 >/dev/null 2>&1; then
-    python3 -c "import time; from pathlib import Path; import sys; sys.path.insert(0, '/_cwci_stage'); from local_action_server import LocalActionServer; s = LocalActionServer(Path('/_cwci_rt/mirrors/tarballs'), '127.0.0.1', 18991); s.start(); time.sleep({int(timeout_sec) + 60})" >/dev/null 2>&1 &
+    python3 -c "import time; from pathlib import Path; import sys; sys.path.insert(0, '/_cwci_stage'); from local_action_server import LocalActionServer; s = LocalActionServer(Path('/_cwci_rt/mirrors/tarballs'), '127.0.0.1', 18991); s.start(); time.sleep({max(7200, int(timeout_sec) * 4 + 120)})" >/dev/null 2>&1 &
     LAS_PID=$!
     sleep 1
     LAS_ARGS=(--git-api-server-url http://127.0.0.1:18991/api/v1 --git-tarball-url "http://127.0.0.1:18991/{{0}}/archive/{{1}}.tar.gz" --git-zipball-url "http://127.0.0.1:18991/{{0}}/archive/{{1}}.zip")
@@ -4437,7 +4437,7 @@ for wf_name, bad_jids in (dropped or {{}}).items():
 PY_PRUNE_DROPPED_SIBS
 LAS_ARGS=()
 if [ -f /_cwci_stage/local_action_server.py ] && [ -d /_cwci_rt/mirrors/tarballs ] && command -v python3 >/dev/null 2>&1; then
-  python3 -c "import time; from pathlib import Path; import sys; sys.path.insert(0, '/_cwci_stage'); from local_action_server import LocalActionServer; s = LocalActionServer(Path('/_cwci_rt/mirrors/tarballs'), '127.0.0.1', 18992); s.start(); time.sleep({gate_exec_timeout + 30})" >/dev/null 2>&1 &
+  python3 -c "import time; from pathlib import Path; import sys; sys.path.insert(0, '/_cwci_stage'); from local_action_server import LocalActionServer; s = LocalActionServer(Path('/_cwci_rt/mirrors/tarballs'), '127.0.0.1', 18992); s.start(); time.sleep({max(7200, gate_exec_timeout * 3 + 120)})" >/dev/null 2>&1 &
   WG_LAS_PID=$!
   sleep 0.5
   LAS_ARGS=(--git-api-server-url http://127.0.0.1:18992/api/v1 --git-tarball-url "http://127.0.0.1:18992/{{0}}/archive/{{1}}.tar.gz" --git-zipball-url "http://127.0.0.1:18992/{{0}}/archive/{{1}}.zip")
