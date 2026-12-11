@@ -1670,7 +1670,7 @@ jobs:
             pkg_src = inspect.getsource(gha_packager.publish_gha_task)
             self.assertIn('CWCI_GHA_ENABLE_OFFICIAL_TESTS_OVERLAY", "0"', pkg_src)
             rec_src = inspect.getsource(gha_packager.record_once_freeze_image)
-            self.assertIn("max(5400,", rec_src)
+            self.assertIn("max(7200,", rec_src)
             self.assertIn("timeout=1500", rec_src)
 
     def test_v612_airgap_verifier_internal_bridge_and_hard_topology_bonus(self) -> None:

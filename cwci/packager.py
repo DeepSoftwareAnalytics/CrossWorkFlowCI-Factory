@@ -2776,7 +2776,7 @@ def run_eval_queue(cli, follow, workers=6):
             ready_tasks = {}
             task_priorities = {}
             for row in rows:
-                if auditor.is_pair_published_in_harbor_tasks(row):
+                if is_pair_published_in_harbor_tasks(row):
                     continue
                 build = directory(row, "builds")
                 receipt = build / "workflow-build/status.json"

@@ -101,6 +101,10 @@ python3 -m cwci.gha_engine.verifier \\
 
 VERIFIER_COMPOSE_YAML = """services:
   main:
+    ulimits:
+      nofile:
+        soft: 1048576
+        hard: 1048576
     environment:
       - CWCI_GHA_WORK_ROOT=${CWCI_GHA_WORK_ROOT:-/tmp/cwci_gha_work}
     volumes:
@@ -1314,6 +1318,7 @@ def generate_gha_dockerfile(
         "ENV YARN_ENABLE_GLOBAL_CACHE=true",
         "ENV YARN_ENABLE_NETWORK=false",
         "ENV BUN_INSTALL_CACHE_DIR=/opt/npm-cache/bun",
+        "ENV RUSTUP_PERMIT_COPY_RENAME=1",
         "ENV PNPM_STORE_DIR=/opt/npm-cache/pnpm-store",
         "ENV npm_config_store_dir=/opt/npm-cache/pnpm-store",
         "ENV npm_config_cache=/opt/npm-cache",
@@ -3472,6 +3477,8 @@ def record_once_freeze_image(
             "--label", f"cwci.gha.run={run_id}",
             "--cpus", os.environ.get("CWCI_GHA_JOB_CPUS", "8"),
             "--memory", os.environ.get("CWCI_GHA_JOB_MEMORY", "24g"),
+            "--ulimit", "nofile=1048576:1048576",
+            "-e", "RUSTUP_PERMIT_COPY_RENAME=1",
             "-e", f"CWCI_GHA_PRECOMPILE_DEPS={_resolve_precompile_deps_flag()}",
             "-e", "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1",
             "-e", "DOTNET_gcServer=0",
@@ -4211,9 +4218,9 @@ if [ -d /_rec/xdg/mise ]; then
     mv /root/.local/share/mise/bin/mise /usr/local/bin/mise.cwci-real 2>/dev/null || cp -f /root/.local/share/mise/bin/mise /usr/local/bin/mise.cwci-real
     cat > /usr/local/bin/mise <<'CWCI_MISE_SHIM'
 #!/bin/sh
-export MISE_DATA_DIR="${MISE_DATA_DIR:-/root/.local/share/mise}"
-export MISE_TRUSTED_CONFIG_PATHS="${MISE_TRUSTED_CONFIG_PATHS:-/}"
-export MISE_YES="${MISE_YES:-1}"
+export MISE_DATA_DIR="${{MISE_DATA_DIR:-/root/.local/share/mise}}"
+export MISE_TRUSTED_CONFIG_PATHS="${{MISE_TRUSTED_CONFIG_PATHS:-/}}"
+export MISE_YES="${{MISE_YES:-1}}"
 exec /usr/local/bin/mise.cwci-real "$@"
 CWCI_MISE_SHIM
     chmod 755 /usr/local/bin/mise /usr/local/bin/mise.cwci-real 2>/dev/null || true
