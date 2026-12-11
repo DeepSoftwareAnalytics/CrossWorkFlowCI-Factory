@@ -7086,7 +7086,7 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
         for sub in ("environment", "tests", "solution"):
             (staging / sub).mkdir()
 
-        candidates = [json.loads(Path(p).read_bytes()) for p in sorted(set(row["workflows"].values()))]
+        candidates = [json.loads(core.resolve_state_harvest_path(p).read_bytes()) for p in sorted(set(row["workflows"].values()))]
         render_task_instruction(candidates, staging)
         historical_logs_text = "\n".join(
             lp.read_text(encoding="utf-8", errors="replace")

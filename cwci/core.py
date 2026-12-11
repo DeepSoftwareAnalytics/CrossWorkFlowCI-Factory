@@ -1982,6 +1982,38 @@ def validate_behavioral_requirements(
     return errors
 
 
+def resolve_state_harvest_path(raw_path: str | Path) -> Path:
+    """Resolve a harvest/intake artifact path across dual-server HARDCI_STATE_DIR roots."""
+    p = Path(raw_path)
+    if p.is_file():
+        return p
+    s = str(raw_path)
+    state_dir = os.environ.get("HARDCI_STATE_DIR", "").strip()
+    for marker in ("/harvest/", "/harbor-intake/"):
+        if marker in s and state_dir:
+            rel = s.split(marker, 1)[1]
+            cand = Path(state_dir) / marker.strip("/") / rel
+            if cand.is_file():
+                return cand
+            # On-demand fetch from peer server if running on local Kickoff host
+            peer = os.environ.get("CWCI_PEER_HARVEST_HOST") or (
+                "jiangty9-156-15:/mnt/sda/home/jiangty9/CrossWorkflowCIBench/HardCI-300"
+                if os.environ.get("CWCI_KICKOFF_SERVER") == "local"
+                else ""
+            )
+            if peer and ":" in peer:
+                r_host, r_state = peer.split(":", 1)
+                r_file = f"{r_state.rstrip('/')}/{marker.strip('/')}/{rel}"
+                cand.parent.mkdir(parents=True, exist_ok=True)
+                tmp = cand.with_suffix(cand.suffix + f".{os.getpid()}.tmp")
+                res = subprocess.run(["scp", "-q", f"{r_host}:{r_file}", str(tmp)], capture_output=True, timeout=30)
+                if res.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 0:
+                    tmp.replace(cand)
+                    return cand
+                tmp.unlink(missing_ok=True)
+    return p
+
+
 def render_task_instruction(
     tasks,
     output,
@@ -2009,7 +2041,7 @@ def render_task_instruction(
                     raise ValueError(f"Conflicting job {job['id']}")
                 rows[job["id"]] = row
                 if job["conclusion"] == "failure":
-                    raw = gzip.decompress(Path(job["log"]).read_bytes())
+                    raw = gzip.decompress(resolve_state_harvest_path(job["log"]).read_bytes())
                     if hashlib.sha256(raw).hexdigest() != job["log_sha256"]:
                         raise ValueError(f"Corrupt log for job {job['id']}")
                     logs[job["id"]] = raw

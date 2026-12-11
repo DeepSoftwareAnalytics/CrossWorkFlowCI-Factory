@@ -1194,7 +1194,7 @@ def publish_task(row, build, receipt, campaign):
     try:
         for name in ("environment", "tests", "solution"):
             (staging/name).mkdir()
-        candidates = [json.loads(Path(path).read_bytes()) for path in sorted(set(row["workflows"].values()))]
+        candidates = [json.loads(core.resolve_state_harvest_path(path).read_bytes()) for path in sorted(set(row["workflows"].values()))]
         render_task_instruction(candidates, staging)
         historical_logs_text = "\n".join(
             lp.read_text(encoding="utf-8", errors="replace")
@@ -1398,7 +1398,7 @@ def build(row):
     if src["state"] != "sources_ready" or src["pair"] != key or set(src["workflows"]) != set(row["workflows"]):
         return
     # Scope and file contents are immutable for these exact Git trees.
-    materials = [Path(p).read_bytes() for p in sorted(set(row["workflows"].values()))]
+    materials = [core.resolve_state_harvest_path(p).read_bytes() for p in sorted(set(row["workflows"].values()))]
     candidates = [json.loads(data) for data in materials]
     scope = compiler.load_or_build(dest, row, src, candidates, STORE.parent / "upstream")
     approved_adapters = runtimes.applied(dest, scope)
