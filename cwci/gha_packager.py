@@ -4314,6 +4314,24 @@ for bcache in /root/.bun/install/cache /_rec/xdg/bun/install/cache /_rec/xdg/.bu
     cp -an "$bcache/." /opt/npm-cache/bun/ 2>/dev/null || true
   fi
 done
+for uvpy in /_rec/xdg/uv/python /root/.local/share/uv/python; do
+  if [ -d "$uvpy" ]; then
+    mkdir -p /opt/eco-cache/uv-python
+    cp -a "$uvpy/." /opt/eco-cache/uv-python/ 2>/dev/null || true
+  fi
+done
+if [ -d /opt/eco-cache/uv-python ]; then
+  ls -d /opt/eco-cache/uv-python/*/lib 2>/dev/null > /etc/ld.so.conf.d/cwci-uv-python.conf || true
+  for _lpy in /opt/eco-cache/uv-python/*/lib/libpython3.*.so*; do
+    [ -e "$_lpy" ] && ln -sf "$_lpy" /usr/local/lib/ 2>/dev/null || true
+  done
+  ldconfig 2>/dev/null || true
+  for _pyb in /opt/eco-cache/uv-python/*/bin/python3.[0-9]*; do
+    [ -x "$_pyb" ] || continue
+    _pybn=$(basename "$_pyb")
+    [ ! -e "/usr/local/bin/$_pybn" ] && ln -sf "$_pyb" "/usr/local/bin/$_pybn" 2>/dev/null || true
+  done
+fi
 for bindir in /opt/cwci-toolcache/*/*/*/bin /opt/cwci-toolcache/*/*/bin /opt/cwci-toolcache/*/*/* /root/.install-action/bin /root/.cargo-binstall/bin /root/.foundry/bin /root/.mise/shims /root/.local/share/mise/installs/*/*/bin /root/.local/share/mise/shims /root/setup-pnpm/node_modules/.bin /root/.local/share/pnpm /root/.bun/bin /root/.local/bin /root/.cargo/bin /go/bin /opt/eco-cache/pnpm; do
   if [ -d "$bindir" ]; then
     for exe in "$bindir"/*; do
@@ -5109,6 +5127,8 @@ echo "[cwci-record-once] Zero-leak assertions PASSED (orphan baseline commit=1, 
             "--change", "ENV GOSUMDB=off",
             "--change", "ENV GOTOOLCHAIN=local",
             "--change", "ENV UV_OFFLINE=1",
+            "--change", "ENV UV_CACHE_DIR=/opt/eco-cache/uv",
+            "--change", "ENV UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python",
             "--change", "ENV PIP_NO_INDEX=1",
             *(
                 [
@@ -5142,7 +5162,6 @@ echo "[cwci-record-once] Zero-leak assertions PASSED (orphan baseline commit=1, 
             "--change", "ENV NODE_OPTIONS=--require=/opt/harbor-cgroup-cpus.cjs",
             "--change", "ENV RUST_TEST_THREADS=8",
             "--change", "ENV PYTEST_XDIST_AUTO_NUM_WORKERS=4",
-            "--change", "ENV RUST_MIN_STACK=16777216",
             "--change", "ENV GOMAXPROCS=8",
             "--change", "ENV CARGO_PROFILE_DEV_DEBUG=0",
             "--change", "ENV CARGO_PROFILE_TEST_DEBUG=0",
