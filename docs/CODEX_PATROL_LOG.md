@@ -1220,3 +1220,389 @@ origin/main 与双机代码均为 5adc40e。双机各 284 项单测全部通过�
 
 - 2026-12-10 18:57:01 UTC+08:00 | published L/R 34/34 | builds 10/10 | unbuilt 100/148 | new unbuilt with source 90/132 | local free 403.0 GiB | eval containers 2 | alerts local_admission_failures(2), remote_admission_failures(1), unaudited_glm53_zeros(2): runs_nolog/langbot-app-langbot-2e44d882-461__fSfj63z, runs_wfonly/langbot-app-langbot-2e44d882-461__TuXwNBc
 - 2026-12-10 18:57:01 UTC+08:00 | local 新入库 cherryhq-cherry-studio-6dbd1456-59b35234-ac46a96acf-gha
+
+- 2026-12-10 19:12:01 UTC+08:00 | published L/R 34/34 | builds 10/10 | unbuilt 100/149 | new unbuilt with source 90/132 | local free 463.0 GiB | eval containers 2 | alerts local_admission_failures(1), remote_admission_failures(1), unaudited_glm53_zeros(2): runs_nolog/langbot-app-langbot-2e44d882-461__fSfj63z, runs_wfonly/langbot-app-langbot-2e44d882-461__TuXwNBc
+
+- 2026-12-10 19:27:01 UTC+08:00 | published L/R 35/35 | builds 10/10 | unbuilt 89/143 | new unbuilt with source 79/126 | local free 487.0 GiB | eval containers 2 | alerts remote_admission_failures(2), git_head_mismatch:local=1776c9b vs remote=7aea022, unaudited_glm53_zeros(2): runs_nolog/langbot-app-langbot-2e44d882-461__fSfj63z, runs_wfonly/langbot-app-langbot-2e44d882-461__TuXwNBc
+- 2026-12-10 19:27:01 UTC+08:00 | local 新入库 langbot-app-langbot-b264d46d-e77acfa3-bc724a2b7c-gha
+- 2026-12-10 19:27:01 UTC+08:00 | remote 新入库 langbot-app-langbot-b264d46d-e77acfa3-bc724a2b7c-gha.staging
+
+- 2026-12-10 19:42:01 UTC+08:00 | published L/R 35/35 | builds 12/10 | unbuilt 90/132 | new unbuilt with source 80/115 | local free 527.0 GiB | eval containers 4 | alerts remote_admission_failures(1), unaudited_glm53_zeros(2): runs_nolog/langbot-app-langbot-2e44d882-461__fSfj63z, runs_wfonly/langbot-app-langbot-2e44d882-461__TuXwNBc
+- 2026-12-10 19:42:01 UTC+08:00 | local Local reset stale: missing_img:pydantic/monty@97a6c901
+- 2026-12-10 19:42:01 UTC+08:00 | remote 新入库 langbot-app-langbot-b264d46d-e77acfa3-bc724a2b7c-gha
+- 2026-12-10 19:42:01 UTC+08:00 | remote Remote reset stale: legacy:dsx-ai-factory/nvke@7ff25b28
+
+- 2026-12-10 19:57:01 UTC+08:00 | published L/R 35/35 | builds 12/10 | unbuilt 55/130 | new unbuilt with source 46/113 | local free 521.0 GiB | eval containers 4 | alerts remote_admission_failures(1), unaudited_glm53_zeros(2): runs_nolog/langbot-app-langbot-2e44d882-461__fSfj63z, runs_wfonly/langbot-app-langbot-2e44d882-461__TuXwNBc
+- 2026-12-10 19:57:01 UTC+08:00 | local Local reset stale: legacy:Lumiwealth/lumibot@cdb1f50f, legacy:ai-dynamo/dynamo@aad28bed
+- 2026-12-10 19:57:01 UTC+08:00 | remote Remote reset stale: legacy:dsx-ai-factory/nvke@7ff25b28
+
+- 2026-12-10 20:12:01 UTC+08:00 | published L/R 35/35 | builds 12/10 | unbuilt 55/60 | new unbuilt with source 46/44 | local free 530.0 GiB | eval containers 2 | alerts unaudited_glm53_zeros(2): runs_nolog/langbot-app-langbot-2e44d882-461__fSfj63z, runs_wfonly/langbot-app-langbot-2e44d882-461__TuXwNBc
+- 2026-12-10 20:12:01 UTC+08:00 | local Local reset stale: legacy:Lumiwealth/lumibot@cdb1f50f, legacy:ai-dynamo/dynamo@aad28bed
+- 2026-12-10 20:12:01 UTC+08:00 | remote Remote reset stale: legacy:pola-rs/polars@b8bacd1c
+
+- 2026-12-10 20:27:00 UTC+08:00 | published L/R 36/36 | builds 12/10 | unbuilt 82/73 | new unbuilt with source 72/57 | local free 529.0 GiB | eval containers 2 | alerts unaudited_glm53_zeros(3): runs_nolog/langbot-app-langbot-2e44d882-461__fSfj63z, runs_wfonly/langbot-app-langbot-2e44d882-461__TuXwNBc, runs_wfonly/cherryhq-cherry-studio-6dbd1456__y6yuRUk
+- 2026-12-10 20:27:00 UTC+08:00 | local 新入库 langbot-app-langbot-467a7215-1df36a3b-5c951fd7c1-gha
+- 2026-12-10 20:27:00 UTC+08:00 | local Local reset stale: legacy:Lumiwealth/lumibot@cdb1f50f, legacy:ai-dynamo/dynamo@aad28bed, legacy:Lumiwealth/lumibot@0f618015
+- 2026-12-10 20:27:00 UTC+08:00 | remote 新入库 langbot-app-langbot-467a7215-1df36a3b-5c951fd7c1-gha
+- 2026-12-10 20:27:00 UTC+08:00 | remote Remote reset stale: legacy:pola-rs/polars@b8bacd1c
+
+- 2026-12-10 20:42:00 UTC+08:00 | published L/R 36/36 | builds 12/10 | unbuilt 82/132 | new unbuilt with source 72/112 | local free 523.0 GiB | eval containers 0 | alerts local_admission_failures(1), local_daemon_down:cwci scan, remote_admission_failures(1), unaudited_glm53_zeros(5): runs_nolog/langbot-app-langbot-2e44d882-461__fSfj63z, runs_nolog/langbot-app-langbot-467a7215-1df__ieDVncG, runs_wfonly/langbot-app-langbot-2e44d882-461__TuXwNBc, runs_wfonly/cherryhq-cherry-studio-6dbd1456__y6yuRUk, runs_wfonly/langbot-app-langbot-467a7215-1df__Kmp2vJZ
+- 2026-12-10 20:42:00 UTC+08:00 | local Local reset stale: legacy:Lumiwealth/lumibot@cdb1f50f, legacy:ai-dynamo/dynamo@aad28bed, legacy:Lumiwealth/lumibot@0f618015
+- 2026-12-10 20:42:00 UTC+08:00 | remote Remote reset stale: legacy:pola-rs/polars@b8bacd1c, legacy:dsx-ai-factory/nvke@7ff25b28
+
+- 2026-12-10 20:57:00 UTC+08:00 | published L/R 36/36 | builds 12/10 | unbuilt 82/131 | new unbuilt with source 72/112 | local free 530.0 GiB | eval containers 0 | alerts local_admission_failures(2), local_daemon_down:cwci scan, remote_admission_failures(2), unaudited_glm53_zeros(5): runs_nolog/langbot-app-langbot-2e44d882-461__fSfj63z, runs_nolog/langbot-app-langbot-467a7215-1df__ieDVncG, runs_wfonly/langbot-app-langbot-2e44d882-461__TuXwNBc, runs_wfonly/cherryhq-cherry-studio-6dbd1456__y6yuRUk, runs_wfonly/langbot-app-langbot-467a7215-1df__Kmp2vJZ
+- 2026-12-10 20:57:00 UTC+08:00 | local Local reset stale: legacy:Lumiwealth/lumibot@cdb1f50f, legacy:ai-dynamo/dynamo@aad28bed, legacy:Lumiwealth/lumibot@0f618015
+- 2026-12-10 20:57:00 UTC+08:00 | remote Remote reset stale: legacy:dsx-ai-factory/nvke@7ff25b28
+
+- 2026-12-10 21:12:00 UTC+08:00 | published L/R 36/36 | builds 12/10 | unbuilt 83/148 | new unbuilt with source 73/115 | local free 521.0 GiB | eval containers 1 | alerts local_admission_failures(2), local_daemon_down:cwci scan, remote_admission_failures(5), unaudited_glm53_zeros(5): runs_nolog/langbot-app-langbot-2e44d882-461__fSfj63z, runs_nolog/langbot-app-langbot-467a7215-1df__ieDVncG, runs_wfonly/langbot-app-langbot-2e44d882-461__TuXwNBc, runs_wfonly/cherryhq-cherry-studio-6dbd1456__y6yuRUk, runs_wfonly/langbot-app-langbot-467a7215-1df__Kmp2vJZ
+- 2026-12-10 21:12:00 UTC+08:00 | local Local reset stale: legacy:Lumiwealth/lumibot@cdb1f50f, legacy:ai-dynamo/dynamo@aad28bed, legacy:Lumiwealth/lumibot@0f618015
+- 2026-12-10 21:12:00 UTC+08:00 | remote Remote reset stale: legacy:qdrant/qdrant@1cce9ff1, legacy:pola-rs/polars@f70b0f08, legacy:qdrant/qdrant@38a09c69, legacy:dsx-ai-factory/nvke@7ff25b28
+
+- 2026-12-10 21:27:00 UTC+08:00 | published L/R 36/36 | builds 12/10 | unbuilt 83/150 | new unbuilt with source 73/115 | local free 540.0 GiB | eval containers 0 | alerts local_admission_failures(2), local_daemon_down:cwci scan, remote_admission_failures(5), unaudited_glm53_zeros(5): runs_nolog/langbot-app-langbot-2e44d882-461__fSfj63z, runs_nolog/langbot-app-langbot-467a7215-1df__ieDVncG, runs_wfonly/langbot-app-langbot-2e44d882-461__TuXwNBc, runs_wfonly/cherryhq-cherry-studio-6dbd1456__y6yuRUk, runs_wfonly/langbot-app-langbot-467a7215-1df__Kmp2vJZ
+- 2026-12-10 21:27:00 UTC+08:00 | local Local reset stale: legacy:Lumiwealth/lumibot@cdb1f50f, legacy:ai-dynamo/dynamo@aad28bed, legacy:Lumiwealth/lumibot@0f618015
+- 2026-12-10 21:27:00 UTC+08:00 | remote Remote reset stale: legacy:dsx-ai-factory/nvke@7ff25b28
+
+- 2026-12-10 21:42:00 UTC+08:00 | published L/R 36/36 | builds 14/13 | unbuilt 71/140 | new unbuilt with source 61/105 | local free 519.0 GiB | eval containers 2 | alerts local_admission_failures(1), remote_admission_failures(4), unaudited_glm53_zeros(5): runs_nolog/langbot-app-langbot-2e44d882-461__fSfj63z, runs_nolog/langbot-app-langbot-467a7215-1df__ieDVncG, runs_wfonly/langbot-app-langbot-2e44d882-461__TuXwNBc, runs_wfonly/cherryhq-cherry-studio-6dbd1456__y6yuRUk, runs_wfonly/langbot-app-langbot-467a7215-1df__Kmp2vJZ
+- 2026-12-10 21:42:00 UTC+08:00 | local Local reset stale: legacy:Lumiwealth/lumibot@cdb1f50f, legacy:ai-dynamo/dynamo@aad28bed, legacy:Lumiwealth/lumibot@0f618015
+- 2026-12-10 21:42:00 UTC+08:00 | remote Remote reset stale: legacy:pola-rs/polars@f70b0f08, legacy:pola-rs/polars@51b9cb06, legacy:pola-rs/polars@b8bacd1c, legacy:dsx-ai-factory/nvke@7ff25b28
+
+- 2026-12-10 21:57:01 UTC+08:00 | published L/R 36/36 | builds 13/10 | unbuilt 71/141 | new unbuilt with source 61/106 | local free 479.0 GiB | eval containers 0 | alerts local_admission_failures(1), remote_admission_failures(3), unaudited_glm53_zeros(5): runs_nolog/langbot-app-langbot-2e44d882-461__fSfj63z, runs_nolog/langbot-app-langbot-467a7215-1df__ieDVncG, runs_wfonly/langbot-app-langbot-2e44d882-461__TuXwNBc, runs_wfonly/cherryhq-cherry-studio-6dbd1456__y6yuRUk, runs_wfonly/langbot-app-langbot-467a7215-1df__Kmp2vJZ
+- 2026-12-10 21:57:01 UTC+08:00 | local Local reset stale: legacy:Lumiwealth/lumibot@cdb1f50f, legacy:ai-dynamo/dynamo@aad28bed, legacy:Lumiwealth/lumibot@0f618015
+- 2026-12-10 21:57:01 UTC+08:00 | remote Remote reset stale: legacy:pola-rs/polars@f70b0f08, legacy:pola-rs/polars@51b9cb06, legacy:pola-rs/polars@b8bacd1c, legacy:dsx-ai-factory/nvke@7ff25b28
+
+- 2026-12-10 22:12:00 UTC+08:00 | published L/R 36/36 | builds 6/10 | unbuilt 72/143 | new unbuilt with source 62/105 | local free 501.0 GiB | eval containers 0 | alerts local_admission_failures(1), remote_admission_failures(2), unaudited_glm53_zeros(5): runs_nolog/langbot-app-langbot-2e44d882-461__fSfj63z, runs_nolog/langbot-app-langbot-467a7215-1df__ieDVncG, runs_wfonly/langbot-app-langbot-2e44d882-461__TuXwNBc, runs_wfonly/cherryhq-cherry-studio-6dbd1456__y6yuRUk, runs_wfonly/langbot-app-langbot-467a7215-1df__Kmp2vJZ
+- 2026-12-10 22:12:00 UTC+08:00 | local Local reset stale: legacy:Lumiwealth/lumibot@cdb1f50f, legacy:ai-dynamo/dynamo@aad28bed, legacy:Lumiwealth/lumibot@0f618015
+- 2026-12-10 22:12:00 UTC+08:00 | remote Remote reset stale: legacy:pola-rs/polars@f70b0f08, legacy:pola-rs/polars@51b9cb06, legacy:pola-rs/polars@b8bacd1c, legacy:dsx-ai-factory/nvke@7ff25b28
+
+- 2026-12-10 22:27:00 UTC+08:00 | published L/R 36/36 | builds 12/9 | unbuilt 157/145 | new unbuilt with source 111/105 | local free 506.0 GiB | eval containers 0 | alerts local_admission_failures(3), remote_admission_failures(1), unaudited_glm53_zeros(5): runs_nolog/langbot-app-langbot-2e44d882-461__fSfj63z, runs_nolog/langbot-app-langbot-467a7215-1df__ieDVncG, runs_wfonly/langbot-app-langbot-2e44d882-461__TuXwNBc, runs_wfonly/cherryhq-cherry-studio-6dbd1456__y6yuRUk, runs_wfonly/langbot-app-langbot-467a7215-1df__Kmp2vJZ
+- 2026-12-10 22:27:00 UTC+08:00 | local Local reset stale: legacy:Lumiwealth/lumibot@61c3931f, legacy:Lumiwealth/lumibot@67550519, legacy:Lumiwealth/lumibot@cdb1f50f, legacy:ai-dynamo/dynamo@aad28bed, legacy:Lumiwealth/lumibot@0f618015
+- 2026-12-10 22:27:00 UTC+08:00 | remote Remote reset stale: legacy:dsx-ai-factory/nvke@7ff25b28
+
+- 2026-12-10 22:42:00 UTC+08:00 | published L/R 36/36 | builds 22/12 | unbuilt 156/247 | new unbuilt with source 136/129 | local free 488.0 GiB | eval containers 0 | alerts local_admission_failures(2), remote_admission_failures(1), unaudited_glm53_zeros(5): runs_nolog/langbot-app-langbot-2e44d882-461__fSfj63z, runs_nolog/langbot-app-langbot-467a7215-1df__ieDVncG, runs_wfonly/langbot-app-langbot-2e44d882-461__TuXwNBc, runs_wfonly/cherryhq-cherry-studio-6dbd1456__y6yuRUk, runs_wfonly/langbot-app-langbot-467a7215-1df__Kmp2vJZ
+- 2026-12-10 22:42:00 UTC+08:00 | local Local reset stale: legacy:Lumiwealth/lumibot@61c3931f, legacy:Lumiwealth/lumibot@67550519, legacy:Lumiwealth/lumibot@cdb1f50f, legacy:ai-dynamo/dynamo@aad28bed
+- 2026-12-10 22:42:00 UTC+08:00 | remote Remote reset stale: legacy:dsx-ai-factory/nvke@7ff25b28
+
+- 2026-12-10 22:57:00 UTC+08:00 | published L/R 36/36 | builds 14/12 | unbuilt 147/246 | new unbuilt with source 127/127 | local free 485.0 GiB | eval containers 0 | alerts local_admission_failures(3), remote_admission_failures(1), unaudited_glm53_zeros(5): runs_nolog/langbot-app-langbot-2e44d882-461__fSfj63z, runs_nolog/langbot-app-langbot-467a7215-1df__ieDVncG, runs_wfonly/langbot-app-langbot-2e44d882-461__TuXwNBc, runs_wfonly/cherryhq-cherry-studio-6dbd1456__y6yuRUk, runs_wfonly/langbot-app-langbot-467a7215-1df__Kmp2vJZ
+- 2026-12-10 22:57:00 UTC+08:00 | local Local reset stale: legacy:Lumiwealth/lumibot@61c3931f, legacy:Lumiwealth/lumibot@67550519, legacy:Lumiwealth/lumibot@cdb1f50f, legacy:ai-dynamo/dynamo@aad28bed, legacy:Lumiwealth/lumibot@0f618015
+- 2026-12-10 22:57:00 UTC+08:00 | remote Remote reset stale: legacy:pola-rs/polars@f70b0f08, legacy:pola-rs/polars@51b9cb06, legacy:pola-rs/polars@b8bacd1c, legacy:dsx-ai-factory/nvke@7ff25b28
+
+- 2026-12-10 23:12:02 UTC+08:00 | published L/R 37/37 | builds 19/12 | unbuilt 141/246 | new unbuilt with source 121/127 | local free 482.0 GiB | eval containers 0 | alerts local_admission_failures(4), unaudited_glm53_zeros(5): runs_nolog/langbot-app-langbot-2e44d882-461__fSfj63z, runs_nolog/langbot-app-langbot-467a7215-1df__ieDVncG, runs_wfonly/langbot-app-langbot-2e44d882-461__TuXwNBc, runs_wfonly/cherryhq-cherry-studio-6dbd1456__y6yuRUk, runs_wfonly/langbot-app-langbot-467a7215-1df__Kmp2vJZ
+- 2026-12-10 23:12:02 UTC+08:00 | local 新入库 community-shaders-skyrim-community-shaders-c52f0035-96f32d4f-09232aa3e9-gha
+- 2026-12-10 23:12:02 UTC+08:00 | local Local reset stale: legacy:Lumiwealth/lumibot@61c3931f, legacy:Lumiwealth/lumibot@67550519, legacy:Lumiwealth/lumibot@cdb1f50f, legacy:ai-dynamo/dynamo@aad28bed, legacy:Lumiwealth/lumibot@0f618015
+- 2026-12-10 23:12:02 UTC+08:00 | remote 新入库 community-shaders-skyrim-community-shaders-c52f0035-96f32d4f-09232aa3e9-gha
+- 2026-12-10 23:12:02 UTC+08:00 | remote Remote reset stale: legacy:pola-rs/polars@f70b0f08, legacy:pola-rs/polars@51b9cb06, legacy:pola-rs/polars@b8bacd1c, legacy:dsx-ai-factory/nvke@7ff25b28
+
+- 2026-12-10 23:27:00 UTC+08:00 | published L/R 39/38 | builds 20/5 | unbuilt 141/246 | new unbuilt with source 121/127 | local free 483.0 GiB | eval containers 2 | alerts local_admission_failures(1), git_head_mismatch:local=f9202de vs remote=6715c9b, unaudited_glm53_zeros(5): runs_nolog/langbot-app-langbot-2e44d882-461__fSfj63z, runs_nolog/langbot-app-langbot-467a7215-1df__ieDVncG, runs_wfonly/langbot-app-langbot-2e44d882-461__TuXwNBc, runs_wfonly/cherryhq-cherry-studio-6dbd1456__y6yuRUk, runs_wfonly/langbot-app-langbot-467a7215-1df__Kmp2vJZ
+- 2026-12-10 23:27:00 UTC+08:00 | local 新入库 community-shaders-skyrim-community-shaders-9d6e14d1-0232a2ac-092e9bf1f5-gha
+- 2026-12-10 23:27:00 UTC+08:00 | local 新入库 nats-io-nats-server-03ec3e85-f8659e9d-eedc52772b-gha
+- 2026-12-10 23:27:00 UTC+08:00 | local Local reset stale: legacy:Lumiwealth/lumibot@61c3931f, legacy:Lumiwealth/lumibot@67550519, legacy:Lumiwealth/lumibot@cdb1f50f, legacy:ai-dynamo/dynamo@aad28bed, legacy:Lumiwealth/lumibot@0f618015
+- 2026-12-10 23:27:00 UTC+08:00 | remote 新入库 community-shaders-skyrim-community-shaders-9d6e14d1-0232a2ac-092e9bf1f5-gha
+- 2026-12-10 23:27:00 UTC+08:00 | remote Remote reset stale: legacy:pola-rs/polars@f70b0f08, legacy:pola-rs/polars@51b9cb06, legacy:pola-rs/polars@b8bacd1c, legacy:dsx-ai-factory/nvke@7ff25b28
+
+- 2026-12-10 23:42:00 UTC+08:00 | published L/R 39/39 | builds 14/9 | unbuilt 117/224 | new unbuilt with source 94/104 | local free 475.0 GiB | eval containers 2 | alerts local_admission_failures(2), remote_admission_failures(1), unaudited_glm53_zeros(5): runs_nolog/langbot-app-langbot-2e44d882-461__fSfj63z, runs_nolog/langbot-app-langbot-467a7215-1df__ieDVncG, runs_wfonly/langbot-app-langbot-2e44d882-461__TuXwNBc, runs_wfonly/cherryhq-cherry-studio-6dbd1456__y6yuRUk, runs_wfonly/langbot-app-langbot-467a7215-1df__Kmp2vJZ
+- 2026-12-10 23:42:00 UTC+08:00 | local langwatch/langwatch@3db2fb9c..fc986221 | building | repair=1 feasible=True | langwatch-langwatch-3db2fb9c-fc986221-913194ca81-gha nop_offline_env_error nop=0.0 oracle=0.0
+- 2026-12-10 23:42:00 UTC+08:00 | local Local reset stale: legacy:langbot-app/LangBot@1a5a3cd8, legacy:Lumiwealth/lumibot@61c3931f, legacy:hatchet-dev/hatchet@09604a06, legacy:go-gitea/gitea@1454a715, legacy:zeronsh/zeron@06f2e327, legacy:yaklang/yakit@c4041104, legacy:Lumiwealth/lumibot@67550519, legacy:Lumiwealth/lumibot@cdb1f50f, legacy:yyjeqhc/webcodex@aa697a46, legacy:alloy-rs/alloy@2c594456, legacy:BytePioneer-AI/codex-host@a821714e, legacy:ai-dynamo/dynamo@aad28bed, legacy:Lumiwealth/lumibot@0f618015
+- 2026-12-10 23:42:00 UTC+08:00 | remote 新入库 nats-io-nats-server-03ec3e85-f8659e9d-eedc52772b-gha
+- 2026-12-10 23:42:00 UTC+08:00 | remote Remote reset stale: legacy:pola-rs/polars@f70b0f08, legacy:pola-rs/polars@51b9cb06, legacy:pola-rs/polars@b8bacd1c, legacy:dsx-ai-factory/nvke@7ff25b28
+
+- 2026-12-10 23:57:00 UTC+08:00 | published L/R 39/39 | builds 15/6 | unbuilt 135/225 | new unbuilt with source 101/104 | local free 461.0 GiB | eval containers 2 | alerts local_admission_failures(1), remote_admission_failures(1), unaudited_glm53_zeros(5): runs_nolog/langbot-app-langbot-2e44d882-461__fSfj63z, runs_nolog/langbot-app-langbot-467a7215-1df__ieDVncG, runs_wfonly/langbot-app-langbot-2e44d882-461__TuXwNBc, runs_wfonly/cherryhq-cherry-studio-6dbd1456__y6yuRUk, runs_wfonly/langbot-app-langbot-467a7215-1df__Kmp2vJZ
+- 2026-12-10 23:57:00 UTC+08:00 | remote Remote reset stale: legacy:pola-rs/polars@b8bacd1c
+
+- 2026-12-11 00:12:00 UTC+08:00 | published L/R 39/39 | builds 10/10 | unbuilt 150/226 | new unbuilt with source 110/104 | local free 465.0 GiB | eval containers 3 | alerts local_admission_failures(2), remote_daemon_down:cwci publish-accepted, remote_admission_failures(1), unaudited_glm53_zeros(4): runs_nolog/langbot-app-langbot-467a7215-1df__ieDVncG, runs_wfonly/langbot-app-langbot-2e44d882-461__TuXwNBc, runs_wfonly/cherryhq-cherry-studio-6dbd1456__y6yuRUk, runs_wfonly/langbot-app-langbot-467a7215-1df__Kmp2vJZ
+- 2026-12-11 00:12:00 UTC+08:00 | local langwatch/langwatch@3db2fb9c..fc986221 | filtered_out | repair=1 feasible=True | langwatch-langwatch-3db2fb9c-fc986221-913194ca81-gha nop_offline_env_error nop=0.0 oracle=0.0
+- 2026-12-11 00:12:00 UTC+08:00 | remote Remote reset stale: legacy:pola-rs/polars@b8bacd1c
+
+- 2026-12-11 00:27:01 UTC+08:00 | published L/R 39/39 | builds 5/2 | unbuilt 181/242 | new unbuilt with source 122/104 | local free 463.0 GiB | eval containers 4 | alerts local_admission_failures(1), remote_daemon_down:cwci scan, remote_admission_failures(1), unaudited_glm53_zeros(4): runs_nolog/langbot-app-langbot-467a7215-1df__ieDVncG, runs_nolog/nats-io-nats-server-03ec3e85-f86__mhhTmvG, runs_wfonly/cherryhq-cherry-studio-6dbd1456__y6yuRUk, runs_wfonly/langbot-app-langbot-467a7215-1df__Kmp2vJZ
+- 2026-12-11 00:27:01 UTC+08:00 | remote Remote reset stale: legacy:pola-rs/polars@b8bacd1c
+
+- 2026-12-11 00:42:00 UTC+08:00 | published L/R 39/39 | builds 8/0 | unbuilt 295/242 | new unbuilt with source 118/104 | local free 459.0 GiB | eval containers 4 | alerts local_admission_failures(2), remote_daemon_down:cwci scan, remote_daemon_down:cwci image-build, remote_admission_failures(1), unaudited_glm53_zeros(4): runs_nolog/langbot-app-langbot-467a7215-1df__ieDVncG, runs_nolog/nats-io-nats-server-03ec3e85-f86__mhhTmvG, runs_wfonly/cherryhq-cherry-studio-6dbd1456__y6yuRUk, runs_wfonly/langbot-app-langbot-467a7215-1df__Kmp2vJZ, remote_low_build_concurrency(active=0,source_ready=104)
+
+- 2026-12-11 00:57:00 UTC+08:00 | published L/R 39/39 | builds 3/7 | unbuilt 562/241 | new unbuilt with source 130/103 | local free 458.0 GiB | eval containers 5 | alerts local_admission_failures(2), remote_daemon_down:cwci scan, remote_admission_failures(1), unaudited_glm53_zeros(4): runs_nolog/langbot-app-langbot-467a7215-1df__ieDVncG, runs_nolog/nats-io-nats-server-03ec3e85-f86__mhhTmvG, runs_wfonly/cherryhq-cherry-studio-6dbd1456__y6yuRUk, runs_wfonly/langbot-app-langbot-467a7215-1df__Kmp2vJZ
+- 2026-12-11 00:57:00 UTC+08:00 | remote Remote reset stale: legacy:pola-rs/polars@b8bacd1c
+
+- 2026-12-11 01:12:00 UTC+08:00 | published L/R 39/39 | builds 8/7 | unbuilt 567/241 | new unbuilt with source 165/103 | local free 456.0 GiB | eval containers 0 | alerts local_admission_failures(1), remote_daemon_down:cwci scan, remote_admission_failures(1), unaudited_glm53_zeros(5): runs_nolog/langbot-app-langbot-467a7215-1df__ieDVncG, runs_nolog/nats-io-nats-server-03ec3e85-f86__mhhTmvG, runs_wfonly/cherryhq-cherry-studio-6dbd1456__y6yuRUk, runs_wfonly/langbot-app-langbot-467a7215-1df__Kmp2vJZ, runs_wfonly/nats-io-nats-server-03ec3e85-f86__YrBLpPH
+- 2026-12-11 01:12:00 UTC+08:00 | remote Remote reset stale: legacy:pola-rs/polars@b8bacd1c
+
+- 2026-12-11 01:27:01 UTC+08:00 | published L/R 39/39 | builds 9/5 | unbuilt 566/240 | new unbuilt with source 171/102 | local free 439.0 GiB | eval containers 0 | alerts local_admission_failures(1), remote_daemon_down:cwci scan, remote_admission_failures(1), unaudited_glm53_zeros(5): runs_nolog/langbot-app-langbot-467a7215-1df__ieDVncG, runs_nolog/nats-io-nats-server-03ec3e85-f86__mhhTmvG, runs_wfonly/cherryhq-cherry-studio-6dbd1456__y6yuRUk, runs_wfonly/langbot-app-langbot-467a7215-1df__Kmp2vJZ, runs_wfonly/nats-io-nats-server-03ec3e85-f86__YrBLpPH
+- 2026-12-11 01:27:01 UTC+08:00 | remote Remote reset stale: legacy:pola-rs/polars@b8bacd1c
+
+- 2026-12-11 01:42:00 UTC+08:00 | published L/R 39/39 | builds 8/4 | unbuilt 572/240 | new unbuilt with source 183/102 | local free 436.0 GiB | eval containers 0 | alerts remote_daemon_down:cwci scan, remote_admission_failures(2), unaudited_glm53_zeros(5): runs_nolog/langbot-app-langbot-467a7215-1df__ieDVncG, runs_nolog/nats-io-nats-server-03ec3e85-f86__mhhTmvG, runs_wfonly/cherryhq-cherry-studio-6dbd1456__y6yuRUk, runs_wfonly/langbot-app-langbot-467a7215-1df__Kmp2vJZ, runs_wfonly/nats-io-nats-server-03ec3e85-f86__YrBLpPH
+- 2026-12-11 01:42:00 UTC+08:00 | remote Remote reset stale: legacy:pola-rs/polars@b8bacd1c
+
+- 2026-12-11 01:57:00 UTC+08:00 | published L/R 39/39 | builds 11/0 | unbuilt 569/240 | new unbuilt with source 182/101 | local free 445.0 GiB | eval containers 0 | alerts local_admission_failures(1), remote_daemon_down:cwci scan, remote_admission_failures(3), unaudited_glm53_zeros(5): runs_nolog/langbot-app-langbot-467a7215-1df__ieDVncG, runs_nolog/nats-io-nats-server-03ec3e85-f86__mhhTmvG, runs_wfonly/cherryhq-cherry-studio-6dbd1456__y6yuRUk, runs_wfonly/langbot-app-langbot-467a7215-1df__Kmp2vJZ, runs_wfonly/nats-io-nats-server-03ec3e85-f86__YrBLpPH, remote_low_build_concurrency(active=0,source_ready=101)
+- 2026-12-11 01:57:00 UTC+08:00 | local Local reset stale: legacy:TanStack/db@183987fb
+- 2026-12-11 01:57:00 UTC+08:00 | remote Remote reset stale: legacy:pola-rs/polars@b8bacd1c
+
+- 2026-12-11 02:12:03 UTC+08:00 | published L/R 39/39 | builds 10/0 | unbuilt 740/240 | new unbuilt with source 269/102 | local free 425.0 GiB | eval containers 0 | alerts local_admission_failures(2), remote_daemon_down:cwci scan, remote_admission_failures(6), unaudited_glm53_zeros(5): runs_nolog/langbot-app-langbot-467a7215-1df__ieDVncG, runs_nolog/nats-io-nats-server-03ec3e85-f86__mhhTmvG, runs_wfonly/cherryhq-cherry-studio-6dbd1456__y6yuRUk, runs_wfonly/langbot-app-langbot-467a7215-1df__Kmp2vJZ, runs_wfonly/nats-io-nats-server-03ec3e85-f86__YrBLpPH, remote_low_build_concurrency(active=0,source_ready=102)
+- 2026-12-11 02:12:03 UTC+08:00 | local Local reset stale: legacy:TanStack/db@183987fb
+- 2026-12-11 02:12:03 UTC+08:00 | remote Remote reset stale: legacy:pola-rs/polars@b8bacd1c
+
+- 2026-12-11 02:27:00 UTC+08:00 | published L/R 39/39 | builds 17/0 | unbuilt 733/240 | new unbuilt with source 384/102 | local free 399.0 GiB | eval containers 0 | alerts local_admission_failures(4), remote_daemon_down:cwci scan, remote_admission_failures(6), unaudited_glm53_zeros(4): runs_nolog/langbot-app-langbot-467a7215-1df__ieDVncG, runs_nolog/nats-io-nats-server-03ec3e85-f86__mhhTmvG, runs_wfonly/langbot-app-langbot-467a7215-1df__Kmp2vJZ, runs_wfonly/nats-io-nats-server-03ec3e85-f86__YrBLpPH, remote_low_build_concurrency(active=0,source_ready=102)
+- 2026-12-11 02:27:00 UTC+08:00 | local Local reset stale: legacy:TanStack/db@183987fb
+- 2026-12-11 02:27:00 UTC+08:00 | remote Remote reset stale: legacy:pola-rs/polars@b8bacd1c
+
+- 2026-12-11 02:42:00 UTC+08:00 | published L/R 39/39 | builds 19/2 | unbuilt 714/234 | new unbuilt with source 526/128 | local free 385.0 GiB | eval containers 0 | alerts local_admission_failures(4), remote_daemon_down:cwci scan, remote_admission_failures(5), unaudited_glm53_zeros(2): runs_nolog/nats-io-nats-server-03ec3e85-f86__mhhTmvG, runs_wfonly/nats-io-nats-server-03ec3e85-f86__YrBLpPH
+- 2026-12-11 02:42:00 UTC+08:00 | local Local reset stale: legacy:qdrant/qdrant@79380b68, legacy:pola-rs/polars@0a8b73cd, legacy:pola-rs/polars@f70b0f08, legacy:qdrant/qdrant@1cce9ff1, legacy:pola-rs/polars@51b9cb06, legacy:TanStack/db@183987fb
+- 2026-12-11 02:42:00 UTC+08:00 | remote Remote reset stale: legacy:pola-rs/polars@b8bacd1c
+
+- 2026-12-11 02:57:00 UTC+08:00 | published L/R 39/39 | builds 13/4 | unbuilt 707/226 | new unbuilt with source 623/143 | local free 370.0 GiB | eval containers 0 | alerts local_admission_failures(1), remote_daemon_down:cwci scan, remote_admission_failures(4), unaudited_glm53_zeros(2): runs_nolog/nats-io-nats-server-03ec3e85-f86__mhhTmvG, runs_wfonly/nats-io-nats-server-03ec3e85-f86__YrBLpPH
+- 2026-12-11 02:57:00 UTC+08:00 | local Local reset stale: legacy:qdrant/qdrant@79380b68, legacy:pola-rs/polars@0a8b73cd, legacy:pola-rs/polars@f70b0f08, legacy:qdrant/qdrant@1cce9ff1, legacy:pola-rs/polars@51b9cb06, legacy:TanStack/db@183987fb
+- 2026-12-11 02:57:00 UTC+08:00 | remote Remote reset stale: legacy:pola-rs/polars@b8bacd1c
+
+- 2026-12-11 03:12:00 UTC+08:00 | published L/R 39/39 | builds 12/7 | unbuilt 711/223 | new unbuilt with source 627/209 | local free 365.0 GiB | eval containers 0 | alerts local_admission_failures(1), remote_daemon_down:cwci scan, unaudited_glm53_zeros(2): runs_nolog/nats-io-nats-server-03ec3e85-f86__mhhTmvG, runs_wfonly/nats-io-nats-server-03ec3e85-f86__YrBLpPH
+- 2026-12-11 03:12:00 UTC+08:00 | local Local reset stale: legacy:qdrant/qdrant@79380b68, legacy:pola-rs/polars@0a8b73cd, legacy:pola-rs/polars@f70b0f08, legacy:qdrant/qdrant@1cce9ff1, legacy:pola-rs/polars@51b9cb06, legacy:TanStack/db@183987fb
+- 2026-12-11 03:12:00 UTC+08:00 | remote Remote reset stale: legacy:pola-rs/polars@b8bacd1c
+
+- 2026-12-11 03:27:00 UTC+08:00 | published L/R 39/39 | builds 12/8 | unbuilt 721/220 | new unbuilt with source 637/210 | local free 337.0 GiB | eval containers 0 | alerts remote_daemon_down:cwci scan, unaudited_glm53_zeros(2): runs_nolog/nats-io-nats-server-03ec3e85-f86__mhhTmvG, runs_wfonly/nats-io-nats-server-03ec3e85-f86__YrBLpPH
+- 2026-12-11 03:27:00 UTC+08:00 | local Local reset stale: legacy:qdrant/qdrant@79380b68, legacy:pola-rs/polars@0a8b73cd, legacy:pola-rs/polars@f70b0f08, legacy:qdrant/qdrant@1cce9ff1, legacy:pola-rs/polars@51b9cb06, legacy:TanStack/db@183987fb
+- 2026-12-11 03:27:00 UTC+08:00 | remote Remote reset stale: legacy:pola-rs/polars@b8bacd1c
+
+- 2026-12-11 03:42:01 UTC+08:00 | published L/R 39/39 | builds 10/6 | unbuilt 731/218 | new unbuilt with source 647/207 | local free 334.0 GiB | eval containers 0 | alerts local_admission_failures(3), remote_daemon_down:cwci scan, unaudited_glm53_zeros(2): runs_nolog/nats-io-nats-server-03ec3e85-f86__mhhTmvG, runs_wfonly/nats-io-nats-server-03ec3e85-f86__YrBLpPH
+- 2026-12-11 03:42:01 UTC+08:00 | local Local reset stale: legacy:qdrant/qdrant@79380b68, legacy:pola-rs/polars@0a8b73cd, legacy:pola-rs/polars@f70b0f08, legacy:qdrant/qdrant@1cce9ff1, legacy:pola-rs/polars@51b9cb06, legacy:TanStack/db@183987fb
+- 2026-12-11 03:42:01 UTC+08:00 | remote Remote reset stale: legacy:pola-rs/polars@b8bacd1c
+
+- 2026-12-11 03:57:00 UTC+08:00 | published L/R 39/39 | builds 9/8 | unbuilt 726/217 | new unbuilt with source 642/207 | local free 348.0 GiB | eval containers 0 | alerts local_admission_failures(3), remote_daemon_down:cwci scan, remote_admission_failures(1), unaudited_glm53_zeros(2): runs_nolog/nats-io-nats-server-03ec3e85-f86__mhhTmvG, runs_wfonly/nats-io-nats-server-03ec3e85-f86__YrBLpPH
+- 2026-12-11 03:57:00 UTC+08:00 | local Local reset stale: legacy:qdrant/qdrant@79380b68, legacy:pola-rs/polars@0a8b73cd, legacy:pola-rs/polars@f70b0f08, legacy:qdrant/qdrant@1cce9ff1, legacy:pola-rs/polars@51b9cb06, legacy:TanStack/db@183987fb
+- 2026-12-11 03:57:00 UTC+08:00 | remote Remote reset stale: legacy:pola-rs/polars@b8bacd1c
+
+- 2026-12-11 04:12:00 UTC+08:00 | published L/R 39/39 | builds 6/7 | unbuilt 718/213 | new unbuilt with source 634/203 | local free 354.0 GiB | eval containers 0 | alerts local_admission_failures(4), remote_daemon_down:cwci scan, remote_admission_failures(3), unaudited_glm53_zeros(2): runs_nolog/nats-io-nats-server-03ec3e85-f86__mhhTmvG, runs_wfonly/nats-io-nats-server-03ec3e85-f86__YrBLpPH
+- 2026-12-11 04:12:00 UTC+08:00 | local Local reset stale: legacy:qdrant/qdrant@79380b68, legacy:pola-rs/polars@0a8b73cd, legacy:pola-rs/polars@f70b0f08, legacy:qdrant/qdrant@1cce9ff1, legacy:pola-rs/polars@51b9cb06, legacy:vimeo/psalm@5f5e4237, legacy:TanStack/db@183987fb
+- 2026-12-11 04:12:00 UTC+08:00 | remote Remote reset stale: legacy:pola-rs/polars@b8bacd1c
+
+- 2026-12-11 04:27:00 UTC+08:00 | published L/R 39/39 | builds 8/3 | unbuilt 701/206 | new unbuilt with source 617/195 | local free 334.0 GiB | eval containers 0 | alerts local_admission_failures(3), remote_daemon_down:cwci scan, remote_admission_failures(3), unaudited_glm53_zeros(2): runs_nolog/nats-io-nats-server-03ec3e85-f86__mhhTmvG, runs_wfonly/nats-io-nats-server-03ec3e85-f86__YrBLpPH
+- 2026-12-11 04:27:00 UTC+08:00 | local Local reset stale: legacy:vimeo/psalm@5f5e4237, legacy:TanStack/db@183987fb
+- 2026-12-11 04:27:00 UTC+08:00 | remote Remote reset stale: legacy:pola-rs/polars@b8bacd1c
+
+- 2026-12-11 04:42:00 UTC+08:00 | published L/R 39/39 | builds 13/6 | unbuilt 698/206 | new unbuilt with source 614/196 | local free 312.0 GiB | eval containers 0 | alerts remote_admission_failures(5), unaudited_glm53_zeros(2): runs_nolog/nats-io-nats-server-03ec3e85-f86__mhhTmvG, runs_wfonly/nats-io-nats-server-03ec3e85-f86__YrBLpPH
+- 2026-12-11 04:42:00 UTC+08:00 | local Local reset stale: legacy:TanStack/db@183987fb
+
+- 2026-12-11 04:57:00 UTC+08:00 | published L/R 39/39 | builds 9/6 | unbuilt 696/206 | new unbuilt with source 612/196 | local free 317.0 GiB | eval containers 0 | alerts local_admission_failures(2), remote_admission_failures(4), unaudited_glm53_zeros(2): runs_nolog/nats-io-nats-server-03ec3e85-f86__mhhTmvG, runs_wfonly/nats-io-nats-server-03ec3e85-f86__YrBLpPH
+- 2026-12-11 04:57:00 UTC+08:00 | local Local reset stale: legacy:TanStack/db@183987fb
+
+- 2026-12-11 05:12:00 UTC+08:00 | published L/R 39/39 | builds 10/7 | unbuilt 691/207 | new unbuilt with source 607/195 | local free 306.0 GiB | eval containers 0 | alerts local_admission_failures(2), remote_admission_failures(3), unaudited_glm53_zeros(2): runs_nolog/nats-io-nats-server-03ec3e85-f86__mhhTmvG, runs_wfonly/nats-io-nats-server-03ec3e85-f86__YrBLpPH
+- 2026-12-11 05:12:00 UTC+08:00 | local Local reset stale: legacy:TanStack/db@183987fb
+
+- 2026-12-11 05:27:00 UTC+08:00 | published L/R 39/39 | builds 11/2 | unbuilt 707/210 | new unbuilt with source 619/200 | local free 303.0 GiB | eval containers 0 | alerts local_admission_failures(2), remote_admission_failures(4), unaudited_glm53_zeros(2): runs_nolog/nats-io-nats-server-03ec3e85-f86__mhhTmvG, runs_wfonly/nats-io-nats-server-03ec3e85-f86__YrBLpPH
+- 2026-12-11 05:27:00 UTC+08:00 | local Local reset stale: legacy:TanStack/db@183987fb
+- 2026-12-11 05:27:00 UTC+08:00 | remote Remote reset stale: missing_img:qdrant/qdrant@38a09c69
+
+- 2026-12-11 05:42:00 UTC+08:00 | published L/R 39/39 | builds 11/3 | unbuilt 708/208 | new unbuilt with source 623/198 | local free 281.0 GiB | eval containers 0 | alerts local_admission_failures(2), remote_admission_failures(2), unaudited_glm53_zeros(2): runs_nolog/nats-io-nats-server-03ec3e85-f86__mhhTmvG, runs_wfonly/nats-io-nats-server-03ec3e85-f86__YrBLpPH
+- 2026-12-11 05:42:00 UTC+08:00 | local Local reset stale: legacy:TanStack/db@183987fb
+
+- 2026-12-11 05:57:00 UTC+08:00 | published L/R 39/39 | builds 11/3 | unbuilt 694/209 | new unbuilt with source 609/199 | local free 273.0 GiB | eval containers 0 | alerts local_admission_failures(2), unaudited_glm53_zeros(2): runs_nolog/nats-io-nats-server-03ec3e85-f86__mhhTmvG, runs_wfonly/nats-io-nats-server-03ec3e85-f86__YrBLpPH
+- 2026-12-11 05:57:00 UTC+08:00 | local Local reset stale: legacy:TanStack/db@183987fb
+
+- 2026-12-11 06:12:00 UTC+08:00 | published L/R 39/39 | builds 11/3 | unbuilt 690/209 | new unbuilt with source 605/199 | local free 273.0 GiB | eval containers 0 | alerts local_admission_failures(1), remote_admission_failures(1), unaudited_glm53_zeros(2): runs_nolog/nats-io-nats-server-03ec3e85-f86__mhhTmvG, runs_wfonly/nats-io-nats-server-03ec3e85-f86__YrBLpPH
+- 2026-12-11 06:12:00 UTC+08:00 | local Local reset stale: legacy:TanStack/db@183987fb
+
+- 2026-12-11 06:27:00 UTC+08:00 | published L/R 39/39 | builds 11/2 | unbuilt 693/209 | new unbuilt with source 605/199 | local free 269.0 GiB | eval containers 0 | alerts unaudited_glm53_zeros(1): runs_wfonly/nats-io-nats-server-03ec3e85-f86__YrBLpPH
+- 2026-12-11 06:27:00 UTC+08:00 | local Local reset stale: legacy:TanStack/db@183987fb
+
+- 2026-12-11 06:42:03 UTC+08:00 | published L/R 39/39 | builds 9/3 | unbuilt 691/206 | new unbuilt with source 607/196 | local free 264.0 GiB | eval containers 0 | alerts unaudited_glm53_zeros(1): runs_wfonly/nats-io-nats-server-03ec3e85-f86__YrBLpPH
+- 2026-12-11 06:42:03 UTC+08:00 | local Local reset stale: legacy:TanStack/db@183987fb
+
+- 2026-12-11 06:57:00 UTC+08:00 | published L/R 40/39 | builds 5/1 | unbuilt 692/209 | new unbuilt with source 608/199 | local free 273.0 GiB | eval containers 0 | alerts local_admission_failures(1), git_head_mismatch:local=7266d93 vs remote=e1d3bb3, unaudited_glm53_zeros(1): runs_wfonly/nats-io-nats-server-03ec3e85-f86__YrBLpPH, remote_low_build_concurrency(active=1,source_ready=199)
+- 2026-12-11 06:57:00 UTC+08:00 | local 新入库 langbot-app-langbot-f3169586-6283d213-19ac901165-gha
+- 2026-12-11 06:57:00 UTC+08:00 | local Local reset stale: legacy:TanStack/db@183987fb
+
+- 2026-12-11 07:12:00 UTC+08:00 | published L/R 40/40 | builds 7/0 | unbuilt 693/211 | new unbuilt with source 609/201 | local free 285.0 GiB | eval containers 0 | alerts local_admission_failures(1), remote_admission_failures(1), remote_low_build_concurrency(active=0,source_ready=201)
+- 2026-12-11 07:12:00 UTC+08:00 | local Local reset stale: legacy:TanStack/db@183987fb
+- 2026-12-11 07:12:00 UTC+08:00 | remote 新入库 langbot-app-langbot-f3169586-6283d213-19ac901165-gha
+
+- 2026-12-11 07:27:00 UTC+08:00 | published L/R 40/40 | builds 6/8 | unbuilt 695/193 | new unbuilt with source 611/183 | local free 278.0 GiB | eval containers 0 | alerts local_admission_failures(1)
+- 2026-12-11 07:27:00 UTC+08:00 | local Local reset stale: legacy:TanStack/db@183987fb
+
+- 2026-12-11 07:41:58 UTC+08:00 | published L/R 40/40 | builds 6/10 | unbuilt 701/192 | new unbuilt with source 617/182 | local free 244.0 GiB | eval containers 0 | alerts local_admission_failures(1)
+
+- 2026-12-11 07:56:58 UTC+08:00 | published L/R 40/40 | builds 6/5 | unbuilt 702/191 | new unbuilt with source 618/181 | local free 257.0 GiB | eval containers 0 | alerts none
+
+- 2026-12-11 08:11:58 UTC+08:00 | published L/R 40/40 | builds 4/9 | unbuilt 702/190 | new unbuilt with source 618/180 | local free 289.0 GiB | eval containers 0 | alerts none
+- 2026-12-11 08:11:58 UTC+08:00 | local Local reset stale: legacy:vimeo/psalm@5f5e4237
+
+- 2026-12-11 08:26:58 UTC+08:00 | published L/R 40/40 | builds 4/8 | unbuilt 690/190 | new unbuilt with source 606/180 | local free 282.0 GiB | eval containers 0 | alerts local_admission_failures(1)
+- 2026-12-11 08:26:58 UTC+08:00 | local Local reset stale: legacy:vimeo/psalm@5f5e4237
+
+- 2026-12-11 08:41:58 UTC+08:00 | published L/R 40/40 | builds 4/8 | unbuilt 687/189 | new unbuilt with source 603/179 | local free 284.0 GiB | eval containers 0 | alerts local_admission_failures(1), remote_admission_failures(1)
+
+- 2026-12-11 08:57:00 UTC+08:00 | published L/R 40/40 | builds 4/5 | unbuilt 686/188 | new unbuilt with source 602/178 | local free 293.0 GiB | eval containers 2 | alerts none
+
+- 2026-12-11 09:11:58 UTC+08:00 | published L/R 41/40 | builds 4/6 | unbuilt 684/189 | new unbuilt with source 600/179 | local free 274.0 GiB | eval containers 3 | alerts git_head_mismatch:local=044e418 vs remote=b61a67f
+- 2026-12-11 09:11:58 UTC+08:00 | local 新入库 halo-dev-halo-eabd7bbf-a168a6ca-29ed6149d2-gha
+
+- 2026-12-11 09:26:58 UTC+08:00 | published L/R 41/41 | builds 4/6 | unbuilt 690/190 | new unbuilt with source 605/180 | local free 266.0 GiB | eval containers 5 | alerts local_admission_failures(2)
+- 2026-12-11 09:26:58 UTC+08:00 | remote 新入库 halo-dev-halo-eabd7bbf-a168a6ca-29ed6149d2-gha
+
+- 2026-12-11 09:41:58 UTC+08:00 | published L/R 41/41 | builds 2/8 | unbuilt 706/186 | new unbuilt with source 622/176 | local free 284.0 GiB | eval containers 0 | alerts local_admission_failures(3), remote_admission_failures(2), unaudited_glm53_zeros(1): runs_nolog/halo-dev-halo-eabd7bbf-a168a6ca__zePJG3X
+- 2026-12-11 09:41:58 UTC+08:00 | local Local reset stale: missing_img:mongodb-js/mongodb-mcp-server@d1f63cc3, missing_img:mavlink/mavros@597347da, missing_img:sandbox-quantum/switch@e54a1666, missing_img:meilisearch/meilisearch@b43e1697
+
+- 2026-12-11 09:56:58 UTC+08:00 | published L/R 41/41 | builds 6/15 | unbuilt 698/188 | new unbuilt with source 613/178 | local free 284.0 GiB | eval containers 2 | alerts local_admission_failures(2), remote_admission_failures(2)
+- 2026-12-11 09:56:58 UTC+08:00 | remote Remote reset stale: missing_img:qdrant/qdrant@38a09c69
+
+- 2026-12-11 10:11:58 UTC+08:00 | published L/R 41/41 | builds 2/8 | unbuilt 700/186 | new unbuilt with source 614/176 | local free 311.0 GiB | eval containers 2 | alerts local_admission_failures(2), remote_admission_failures(1), git_head_mismatch:local=cd677d6 vs remote=8d90ad8
+- 2026-12-11 10:11:58 UTC+08:00 | local Local reset stale: missing_img:openstatusHQ/openstatus@2c4ffbb0, missing_img:fosrl/pangolin@a4a6ee36, missing_img:qdrant/qdrant@1cce9ff1
+
+- 2026-12-11 10:26:58 UTC+08:00 | published L/R 41/41 | builds 6/11 | unbuilt 689/186 | new unbuilt with source 605/176 | local free 295.0 GiB | eval containers 2 | alerts local_admission_failures(2)
+
+- 2026-12-11 10:41:58 UTC+08:00 | published L/R 41/None | builds 4/None | unbuilt 691/None | new unbuilt with source 607/None | local free 302.0 GiB | eval containers 0 | alerts local_admission_failures(3), remote_ssh_exception
+
+- 2026-12-11 10:56:59 UTC+08:00 | published L/R 41/41 | builds 6/9 | unbuilt 683/184 | new unbuilt with source 599/173 | local free 310.0 GiB | eval containers 0 | alerts local_admission_failures(3), remote_admission_failures(1)
+- 2026-12-11 10:56:59 UTC+08:00 | remote datamodel-code-generator/datamodel-code-generator@6a771276..8dd62b42 | filtered_out | repair=2 feasible=False | datamodel-code-generator-datamodel-code-generator-6a771276-8dd62b42-cd8b555bf0-gha nop_offline_env_error nop=0.0 oracle=None
+- 2026-12-11 10:56:59 UTC+08:00 | remote ModernRelay/omnigraph@211eb2cd..0881e10b | filtered_out | repair=1 feasible=False | modernrelay-omnigraph-211eb2cd-0881e10b-f95e9169d6-gha oracle_unexpected_reward nop=0.0 oracle=0.0
+- 2026-12-11 10:56:59 UTC+08:00 | remote cpamp-hq/cpamp@4df09d8e..f6ee69c2 | filtered_out | repair=1 feasible=True | cpamp-hq-cpamp-4df09d8e-f6ee69c2-e272004608-gha oracle_unexpected_reward nop=0.0 oracle=0.0
+- 2026-12-11 10:56:59 UTC+08:00 | remote cpamp-hq/cpamp@4df09d8e..43f0086b | filtered_out | repair=2 feasible=False | cpamp-hq-cpamp-4df09d8e-43f0086b-48dc83a928-gha oracle_unexpected_reward nop=0.0 oracle=0.0
+- 2026-12-11 10:56:59 UTC+08:00 | remote lance-format/lance@2e0573e0..fdddb34e | filtered_out | repair=0 feasible=True | lance-format-lance-2e0573e0-fdddb34e-54f25383ad-gha historical_diagnostic_mismatch nop=0.0 oracle=0.0
+- 2026-12-11 10:56:59 UTC+08:00 | remote dapr/dapr@bc39ba1f..3823a466 | filtered_out | repair=2 feasible=False | dapr-dapr-bc39ba1f-3823a466-257f03acb0-gha oracle_unexpected_reward nop=0.0 oracle=0.0
+- 2026-12-11 10:56:59 UTC+08:00 | remote rilldata/rill@c93d4e19..2e5162e0 | filtered_out | repair=1 feasible=False | rilldata-rill-c93d4e19-2e5162e0-5e1af37aa3-gha nop_offline_env_error nop=0.0 oracle=0.0
+- 2026-12-11 10:56:59 UTC+08:00 | remote aklivity/zilla@892ec134..1def1f38 | filtered_out | repair=1 feasible=False | aklivity-zilla-892ec134-1def1f38-3bf12d8deb-gha nop_offline_env_error nop=0.0 oracle=0.0
+- 2026-12-11 10:56:59 UTC+08:00 | remote MemTensor/memmy-agent@63b5fabb..473a19b1 | filtered_out | repair=1 feasible=False | memtensor-memmy-agent-63b5fabb-473a19b1-b0203bb5b6-gha nop_zero_jobs_executed nop=0.0 oracle=0.0
+- 2026-12-11 10:56:59 UTC+08:00 | remote dagucloud/dagu@f8a2a321..6889691b | image_ready | repair=1 feasible=True | dagucloud-dagu-f8a2a321-6889691b-7baa21d933-gha accepted nop=0.0 oracle=1.0
+- 2026-12-11 10:56:59 UTC+08:00 | remote inngest/inngest-js@ca4dc1f0..d16b49e9 | filtered_out | repair=2 feasible=False | inngest-inngest-js-ca4dc1f0-d16b49e9-0f53106630-gha nop_offline_env_error nop=0.0 oracle=0.0
+- 2026-12-11 10:56:59 UTC+08:00 | remote inngest/inngest-js@17c8180b..9b0126e1 | filtered_out | repair=2 feasible=False | inngest-inngest-js-17c8180b-9b0126e1-6b22ce53d0-gha nop_offline_env_error nop=0.0 oracle=0.0
+- 2026-12-11 10:56:59 UTC+08:00 | remote agentscope-ai/AgentTeams@4e829062..6ee1d442 | filtered_out | repair=1 feasible=False | agentscope-ai-agentteams-4e829062-6ee1d442-fdaa7cf86c-gha oracle_unexpected_reward nop=0.0 oracle=0.0
+- 2026-12-11 10:56:59 UTC+08:00 | remote Fei-Craft/DS-Bot@ac3c2fe8..6607882a | filtered_out | repair=None feasible=None | fei-craft-ds-bot-ac3c2fe8-6607882a-9823c5c6cf-gha nop_offline_env_error nop=0.0 oracle=0.0
+
+- 2026-12-11 11:11:58 UTC+08:00 | published L/R 41/41 | builds 21/12 | unbuilt 648/174 | new unbuilt with source 563/163 | local free 290.0 GiB | eval containers 0 | alerts local_admission_failures(2)
+- 2026-12-11 11:11:58 UTC+08:00 | remote Remote reset stale: legacy:TanStack/db@183987fb, legacy:dsx-ai-factory/nvke@7ff25b28
+
+- 2026-12-11 11:26:58 UTC+08:00 | published L/R 41/41 | builds 22/11 | unbuilt 648/174 | new unbuilt with source 563/163 | local free 290.0 GiB | eval containers 1 | alerts local_admission_failures(2)
+- 2026-12-11 11:26:58 UTC+08:00 | remote Remote reset stale: legacy:TanStack/db@183987fb, legacy:dsx-ai-factory/nvke@7ff25b28
+
+- 2026-12-11 11:41:58 UTC+08:00 | published L/R 41/None | builds 16/None | unbuilt 677/None | new unbuilt with source 592/None | local free 272.0 GiB | eval containers 0 | alerts local_admission_failures(1), remote_ssh_exception
+
+- 2026-12-11 11:56:58 UTC+08:00 | published L/R 41/41 | builds 18/22 | unbuilt 682/182 | new unbuilt with source 597/171 | local free 294.0 GiB | eval containers 18 | alerts remote_admission_failures(2), unaudited_glm53_zeros(1): runs_offline_log/modelengine-group-nexent-8b81661__wka35sU
+- 2026-12-11 11:56:58 UTC+08:00 | remote datamodel-code-generator/datamodel-code-generator@6a771276..8dd62b42 | filtered_out | repair=2 feasible=False | datamodel-code-generator-datamodel-code-generator-6a771276-8dd62b42-cd8b555bf0-gha nop_offline_env_error nop=0.0 oracle=None
+- 2026-12-11 11:56:58 UTC+08:00 | remote ModernRelay/omnigraph@211eb2cd..0881e10b | filtered_out | repair=1 feasible=False | modernrelay-omnigraph-211eb2cd-0881e10b-f95e9169d6-gha oracle_unexpected_reward nop=0.0 oracle=0.0
+- 2026-12-11 11:56:58 UTC+08:00 | remote cpamp-hq/cpamp@4df09d8e..f6ee69c2 | filtered_out | repair=1 feasible=True | cpamp-hq-cpamp-4df09d8e-f6ee69c2-e272004608-gha oracle_unexpected_reward nop=0.0 oracle=0.0
+- 2026-12-11 11:56:58 UTC+08:00 | remote cpamp-hq/cpamp@4df09d8e..43f0086b | filtered_out | repair=2 feasible=False | cpamp-hq-cpamp-4df09d8e-43f0086b-48dc83a928-gha oracle_unexpected_reward nop=0.0 oracle=0.0
+- 2026-12-11 11:56:58 UTC+08:00 | remote lance-format/lance@2e0573e0..fdddb34e | filtered_out | repair=0 feasible=True | lance-format-lance-2e0573e0-fdddb34e-54f25383ad-gha historical_diagnostic_mismatch nop=0.0 oracle=0.0
+- 2026-12-11 11:56:58 UTC+08:00 | remote dapr/dapr@bc39ba1f..3823a466 | filtered_out | repair=2 feasible=False | dapr-dapr-bc39ba1f-3823a466-257f03acb0-gha oracle_unexpected_reward nop=0.0 oracle=0.0
+- 2026-12-11 11:56:58 UTC+08:00 | remote rilldata/rill@c93d4e19..2e5162e0 | filtered_out | repair=1 feasible=False | rilldata-rill-c93d4e19-2e5162e0-5e1af37aa3-gha nop_offline_env_error nop=0.0 oracle=0.0
+- 2026-12-11 11:56:58 UTC+08:00 | remote aklivity/zilla@892ec134..1def1f38 | filtered_out | repair=1 feasible=False | aklivity-zilla-892ec134-1def1f38-3bf12d8deb-gha nop_offline_env_error nop=0.0 oracle=0.0
+- 2026-12-11 11:56:58 UTC+08:00 | remote MemTensor/memmy-agent@63b5fabb..473a19b1 | filtered_out | repair=1 feasible=False | memtensor-memmy-agent-63b5fabb-473a19b1-b0203bb5b6-gha nop_zero_jobs_executed nop=0.0 oracle=0.0
+- 2026-12-11 11:56:58 UTC+08:00 | remote dagucloud/dagu@f8a2a321..6889691b | image_ready | repair=1 feasible=True | dagucloud-dagu-f8a2a321-6889691b-7baa21d933-gha accepted nop=0.0 oracle=1.0
+- 2026-12-11 11:56:58 UTC+08:00 | remote inngest/inngest-js@ca4dc1f0..d16b49e9 | filtered_out | repair=2 feasible=False | inngest-inngest-js-ca4dc1f0-d16b49e9-0f53106630-gha nop_offline_env_error nop=0.0 oracle=0.0
+- 2026-12-11 11:56:58 UTC+08:00 | remote inngest/inngest-js@17c8180b..9b0126e1 | filtered_out | repair=2 feasible=False | inngest-inngest-js-17c8180b-9b0126e1-6b22ce53d0-gha nop_offline_env_error nop=0.0 oracle=0.0
+- 2026-12-11 11:56:58 UTC+08:00 | remote agentscope-ai/AgentTeams@4e829062..6ee1d442 | filtered_out | repair=1 feasible=False | agentscope-ai-agentteams-4e829062-6ee1d442-fdaa7cf86c-gha oracle_unexpected_reward nop=0.0 oracle=0.0
+- 2026-12-11 11:56:58 UTC+08:00 | remote Fei-Craft/DS-Bot@ac3c2fe8..6607882a | filtered_out | repair=None feasible=None | fei-craft-ds-bot-ac3c2fe8-6607882a-9823c5c6cf-gha nop_offline_env_error nop=0.0 oracle=0.0
+- 2026-12-11 11:56:58 UTC+08:00 | remote Remote reset stale: missing_img:qdrant/qdrant@43c68cf8, legacy:TanStack/db@183987fb, legacy:dsx-ai-factory/nvke@7ff25b28
+
+- 2026-12-11 12:11:58 UTC+08:00 | published L/R 41/41 | builds 18/15 | unbuilt 683/181 | new unbuilt with source 598/170 | local free 300.0 GiB | eval containers 4 | alerts local_admission_failures(3), remote_admission_failures(2), unaudited_glm53_zeros(1): runs_offline_log/modelengine-group-nexent-8b81661__wka35sU
+- 2026-12-11 12:11:58 UTC+08:00 | remote Remote reset stale: legacy:TanStack/db@183987fb, legacy:dsx-ai-factory/nvke@7ff25b28
+
+- 2026-12-11 12:26:58 UTC+08:00 | published L/R 41/41 | builds 12/10 | unbuilt 684/181 | new unbuilt with source 595/170 | local free 297.0 GiB | eval containers 4 | alerts local_admission_failures(3), remote_admission_failures(2), unaudited_glm53_zeros(1): runs_offline_log/modelengine-group-nexent-8b81661__wka35sU
+- 2026-12-11 12:26:58 UTC+08:00 | local Local reset stale: missing_img:mavlink/mavros@597347da, missing_img:qdrant/qdrant@79380b68, missing_img:qdrant/qdrant@1cce9ff1, missing_img:hummingbot/hummingbot@ce35e20e, missing_img:langbot-app/LangBot@50cbc3fa
+- 2026-12-11 12:26:58 UTC+08:00 | remote Remote reset stale: legacy:TanStack/db@183987fb, legacy:dsx-ai-factory/nvke@7ff25b28
+
+- 2026-12-11 12:41:58 UTC+08:00 | published L/R 41/42 | builds 17/10 | unbuilt 683/181 | new unbuilt with source 598/170 | local free 298.0 GiB | eval containers 3 | alerts local_daemon_down:cwci intake, local_daemon_down:cwci eval, remote_daemon_down:cwci intake, remote_admission_failures(1), git_head_mismatch:local=47e6deb vs remote=92e4c14, unaudited_glm53_zeros(1): runs_offline_log/modelengine-group-nexent-8b81661__wka35sU
+- 2026-12-11 12:41:58 UTC+08:00 | remote 新入库 pydantic-monty-e27653de-f6dca442-8c9cba9f28-gha
+- 2026-12-11 12:41:58 UTC+08:00 | remote Remote reset stale: legacy:TanStack/db@183987fb, legacy:dsx-ai-factory/nvke@7ff25b28
+
+- 2026-12-11 12:56:58 UTC+08:00 | published L/R 42/42 | builds 8/9 | unbuilt 687/181 | new unbuilt with source 602/171 | local free 331.0 GiB | eval containers 0 | alerts remote_admission_failures(1), git_head_mismatch:local=a14982a vs remote=411a0fe, unaudited_glm53_zeros(1): runs_offline_log/modelengine-group-nexent-8b81661__wka35sU
+- 2026-12-11 12:56:58 UTC+08:00 | local 新入库 pydantic-monty-e27653de-f6dca442-8c9cba9f28-gha
+- 2026-12-11 12:56:58 UTC+08:00 | local Local reset stale: missing_img:langbot-app/LangBot@50cbc3fa
+- 2026-12-11 12:56:58 UTC+08:00 | remote Remote reset stale: legacy:TanStack/db@183987fb, legacy:dsx-ai-factory/nvke@7ff25b28
+
+- 2026-12-11 13:11:58 UTC+08:00 | published L/R 42/42 | builds 26/12 | unbuilt 718/189 | new unbuilt with source 631/177 | local free 317.0 GiB | eval containers 0 | alerts remote_admission_failures(1), git_head_mismatch:local=fdfe091 vs remote=9c20709, unaudited_glm53_zeros(1): runs_offline_log/modelengine-group-nexent-8b81661__wka35sU
+- 2026-12-11 13:11:58 UTC+08:00 | remote Remote reset stale: legacy:TanStack/db@183987fb, legacy:dsx-ai-factory/nvke@7ff25b28
+
+- 2026-12-11 13:26:58 UTC+08:00 | published L/R 42/42 | builds 23/27 | unbuilt 725/189 | new unbuilt with source 627/177 | local free 311.0 GiB | eval containers 0 | alerts git_head_mismatch:local=28435f1 vs remote=832a3f1, unaudited_glm53_zeros(1): runs_offline_log/modelengine-group-nexent-8b81661__wka35sU
+- 2026-12-11 13:26:58 UTC+08:00 | remote Remote reset stale: legacy:TanStack/db@183987fb, legacy:dsx-ai-factory/nvke@7ff25b28
+
+- 2026-12-11 13:41:58 UTC+08:00 | published L/R 42/42 | builds 18/15 | unbuilt 722/189 | new unbuilt with source 622/177 | local free 310.0 GiB | eval containers 0 | alerts git_head_mismatch:local=28435f1 vs remote=832a3f1, unaudited_glm53_zeros(1): runs_offline_log/modelengine-group-nexent-8b81661__wka35sU
+- 2026-12-11 13:41:58 UTC+08:00 | local Local reset stale: legacy:vimeo/psalm@5f5e4237
+- 2026-12-11 13:41:58 UTC+08:00 | remote Remote reset stale: legacy:TanStack/db@183987fb, legacy:dsx-ai-factory/nvke@7ff25b28
+
+- 2026-12-11 13:56:58 UTC+08:00 | published L/R 42/None | builds 16/None | unbuilt 718/None | new unbuilt with source 620/None | local free 309.0 GiB | eval containers 0 | alerts remote_ssh_exception
+- 2026-12-11 13:56:58 UTC+08:00 | local Local reset stale: legacy:vimeo/psalm@5f5e4237
+
+- 2026-12-11 14:11:58 UTC+08:00 | published L/R 42/42 | builds 18/12 | unbuilt 713/189 | new unbuilt with source 617/177 | local free 300.0 GiB | eval containers 0 | alerts local_admission_failures(4), git_head_mismatch:local=44a188c vs remote=832a3f1, unaudited_glm53_zeros(1): runs_offline_log/modelengine-group-nexent-8b81661__wka35sU
+- 2026-12-11 14:11:58 UTC+08:00 | local Local reset stale: legacy:vimeo/psalm@5f5e4237
+- 2026-12-11 14:11:58 UTC+08:00 | remote datamodel-code-generator/datamodel-code-generator@6a771276..8dd62b42 | filtered_out | repair=2 feasible=False | datamodel-code-generator-datamodel-code-generator-6a771276-8dd62b42-cd8b555bf0-gha nop_offline_env_error nop=0.0 oracle=None
+- 2026-12-11 14:11:58 UTC+08:00 | remote ModernRelay/omnigraph@211eb2cd..0881e10b | filtered_out | repair=1 feasible=False | modernrelay-omnigraph-211eb2cd-0881e10b-f95e9169d6-gha oracle_unexpected_reward nop=0.0 oracle=0.0
+- 2026-12-11 14:11:58 UTC+08:00 | remote cpamp-hq/cpamp@4df09d8e..f6ee69c2 | filtered_out | repair=1 feasible=True | cpamp-hq-cpamp-4df09d8e-f6ee69c2-e272004608-gha oracle_unexpected_reward nop=0.0 oracle=0.0
+- 2026-12-11 14:11:58 UTC+08:00 | remote cpamp-hq/cpamp@4df09d8e..43f0086b | filtered_out | repair=2 feasible=False | cpamp-hq-cpamp-4df09d8e-43f0086b-48dc83a928-gha oracle_unexpected_reward nop=0.0 oracle=0.0
+- 2026-12-11 14:11:58 UTC+08:00 | remote lance-format/lance@2e0573e0..fdddb34e | filtered_out | repair=0 feasible=True | lance-format-lance-2e0573e0-fdddb34e-54f25383ad-gha historical_diagnostic_mismatch nop=0.0 oracle=0.0
+- 2026-12-11 14:11:58 UTC+08:00 | remote dapr/dapr@bc39ba1f..3823a466 | filtered_out | repair=2 feasible=False | dapr-dapr-bc39ba1f-3823a466-257f03acb0-gha oracle_unexpected_reward nop=0.0 oracle=0.0
+- 2026-12-11 14:11:58 UTC+08:00 | remote rilldata/rill@c93d4e19..2e5162e0 | filtered_out | repair=1 feasible=False | rilldata-rill-c93d4e19-2e5162e0-5e1af37aa3-gha nop_offline_env_error nop=0.0 oracle=0.0
+- 2026-12-11 14:11:58 UTC+08:00 | remote aklivity/zilla@892ec134..1def1f38 | filtered_out | repair=1 feasible=False | aklivity-zilla-892ec134-1def1f38-3bf12d8deb-gha nop_offline_env_error nop=0.0 oracle=0.0
+- 2026-12-11 14:11:58 UTC+08:00 | remote MemTensor/memmy-agent@63b5fabb..473a19b1 | filtered_out | repair=1 feasible=False | memtensor-memmy-agent-63b5fabb-473a19b1-b0203bb5b6-gha nop_zero_jobs_executed nop=0.0 oracle=0.0
+- 2026-12-11 14:11:58 UTC+08:00 | remote dagucloud/dagu@f8a2a321..6889691b | image_ready | repair=1 feasible=True | dagucloud-dagu-f8a2a321-6889691b-7baa21d933-gha accepted nop=0.0 oracle=1.0
+- 2026-12-11 14:11:58 UTC+08:00 | remote inngest/inngest-js@ca4dc1f0..d16b49e9 | filtered_out | repair=2 feasible=False | inngest-inngest-js-ca4dc1f0-d16b49e9-0f53106630-gha nop_offline_env_error nop=0.0 oracle=0.0
+- 2026-12-11 14:11:58 UTC+08:00 | remote inngest/inngest-js@17c8180b..9b0126e1 | filtered_out | repair=2 feasible=False | inngest-inngest-js-17c8180b-9b0126e1-6b22ce53d0-gha nop_offline_env_error nop=0.0 oracle=0.0
+- 2026-12-11 14:11:58 UTC+08:00 | remote agentscope-ai/AgentTeams@4e829062..6ee1d442 | filtered_out | repair=1 feasible=False | agentscope-ai-agentteams-4e829062-6ee1d442-fdaa7cf86c-gha oracle_unexpected_reward nop=0.0 oracle=0.0
+- 2026-12-11 14:11:58 UTC+08:00 | remote Fei-Craft/DS-Bot@ac3c2fe8..6607882a | filtered_out | repair=None feasible=None | fei-craft-ds-bot-ac3c2fe8-6607882a-9823c5c6cf-gha nop_offline_env_error nop=0.0 oracle=0.0
+- 2026-12-11 14:11:58 UTC+08:00 | remote Remote reset stale: legacy:TanStack/db@183987fb, legacy:dsx-ai-factory/nvke@7ff25b28
+
+- 2026-12-11 14:26:58 UTC+08:00 | published L/R 42/42 | builds 23/21 | unbuilt 712/189 | new unbuilt with source 616/177 | local free 280.0 GiB | eval containers 0 | alerts local_admission_failures(4), git_head_mismatch:local=eb2118f vs remote=70e5301, unaudited_glm53_zeros(1): runs_offline_log/modelengine-group-nexent-8b81661__wka35sU
+- 2026-12-11 14:26:58 UTC+08:00 | local Local reset stale: legacy:vimeo/psalm@5f5e4237
+- 2026-12-11 14:26:58 UTC+08:00 | remote Remote reset stale: legacy:TanStack/db@183987fb, legacy:dsx-ai-factory/nvke@7ff25b28
+
+- 2026-12-11 14:41:59 UTC+08:00 | published L/R 43/42 | builds 14/12 | unbuilt 709/186 | new unbuilt with source 613/174 | local free 295.0 GiB | eval containers 0 | alerts local_admission_failures(5), remote_admission_failures(1), git_head_mismatch:local=880324f vs remote=70e5301, unaudited_glm53_zeros(1): runs_offline_log/modelengine-group-nexent-8b81661__wka35sU
+- 2026-12-11 14:41:59 UTC+08:00 | local 新入库 langbot-app-langbot-6a43b909-1ba1cc46-9046f7de2a-gha
+- 2026-12-11 14:41:59 UTC+08:00 | remote Remote reset stale: legacy:TanStack/db@183987fb, legacy:dsx-ai-factory/nvke@7ff25b28
+
+- 2026-12-11 14:56:58 UTC+08:00 | published L/R 43/None | builds 15/None | unbuilt 718/None | new unbuilt with source 622/None | local free 281.0 GiB | eval containers 0 | alerts local_admission_failures(5), remote_ssh_exception
+
+- 2026-12-11 15:11:58 UTC+08:00 | published L/R 43/43 | builds 13/12 | unbuilt 721/206 | new unbuilt with source 625/181 | local free 279.0 GiB | eval containers 0 | alerts local_admission_failures(1), remote_admission_failures(3), git_head_mismatch:local=996937c vs remote=62ec70e, unaudited_glm53_zeros(1): runs_offline_log/modelengine-group-nexent-8b81661__wka35sU
+- 2026-12-11 15:11:58 UTC+08:00 | remote datamodel-code-generator/datamodel-code-generator@6a771276..8dd62b42 | filtered_out | repair=2 feasible=False | datamodel-code-generator-datamodel-code-generator-6a771276-8dd62b42-cd8b555bf0-gha nop_offline_env_error nop=0.0 oracle=None
+- 2026-12-11 15:11:58 UTC+08:00 | remote ModernRelay/omnigraph@211eb2cd..0881e10b | filtered_out | repair=1 feasible=False | modernrelay-omnigraph-211eb2cd-0881e10b-f95e9169d6-gha oracle_unexpected_reward nop=0.0 oracle=0.0
+- 2026-12-11 15:11:58 UTC+08:00 | remote cpamp-hq/cpamp@4df09d8e..f6ee69c2 | filtered_out | repair=1 feasible=True | cpamp-hq-cpamp-4df09d8e-f6ee69c2-e272004608-gha oracle_unexpected_reward nop=0.0 oracle=0.0
+- 2026-12-11 15:11:58 UTC+08:00 | remote cpamp-hq/cpamp@4df09d8e..43f0086b | filtered_out | repair=2 feasible=False | cpamp-hq-cpamp-4df09d8e-43f0086b-48dc83a928-gha oracle_unexpected_reward nop=0.0 oracle=0.0
+- 2026-12-11 15:11:58 UTC+08:00 | remote lance-format/lance@2e0573e0..fdddb34e | filtered_out | repair=0 feasible=True | lance-format-lance-2e0573e0-fdddb34e-54f25383ad-gha historical_diagnostic_mismatch nop=0.0 oracle=0.0
+- 2026-12-11 15:11:58 UTC+08:00 | remote dapr/dapr@bc39ba1f..3823a466 | filtered_out | repair=2 feasible=False | dapr-dapr-bc39ba1f-3823a466-257f03acb0-gha oracle_unexpected_reward nop=0.0 oracle=0.0
+- 2026-12-11 15:11:58 UTC+08:00 | remote rilldata/rill@c93d4e19..2e5162e0 | filtered_out | repair=1 feasible=False | rilldata-rill-c93d4e19-2e5162e0-5e1af37aa3-gha nop_offline_env_error nop=0.0 oracle=0.0
+- 2026-12-11 15:11:58 UTC+08:00 | remote aklivity/zilla@892ec134..1def1f38 | filtered_out | repair=1 feasible=False | aklivity-zilla-892ec134-1def1f38-3bf12d8deb-gha nop_offline_env_error nop=0.0 oracle=0.0
+- 2026-12-11 15:11:58 UTC+08:00 | remote MemTensor/memmy-agent@63b5fabb..473a19b1 | filtered_out | repair=1 feasible=False | memtensor-memmy-agent-63b5fabb-473a19b1-b0203bb5b6-gha nop_zero_jobs_executed nop=0.0 oracle=0.0
+- 2026-12-11 15:11:58 UTC+08:00 | remote dagucloud/dagu@f8a2a321..6889691b | image_ready | repair=1 feasible=True | dagucloud-dagu-f8a2a321-6889691b-7baa21d933-gha accepted nop=0.0 oracle=1.0
+- 2026-12-11 15:11:58 UTC+08:00 | remote inngest/inngest-js@ca4dc1f0..d16b49e9 | filtered_out | repair=2 feasible=False | inngest-inngest-js-ca4dc1f0-d16b49e9-0f53106630-gha nop_offline_env_error nop=0.0 oracle=0.0
+- 2026-12-11 15:11:58 UTC+08:00 | remote inngest/inngest-js@17c8180b..9b0126e1 | filtered_out | repair=2 feasible=False | inngest-inngest-js-17c8180b-9b0126e1-6b22ce53d0-gha nop_offline_env_error nop=0.0 oracle=0.0
+- 2026-12-11 15:11:58 UTC+08:00 | remote agentscope-ai/AgentTeams@4e829062..6ee1d442 | filtered_out | repair=1 feasible=False | agentscope-ai-agentteams-4e829062-6ee1d442-fdaa7cf86c-gha oracle_unexpected_reward nop=0.0 oracle=0.0
+- 2026-12-11 15:11:58 UTC+08:00 | remote Fei-Craft/DS-Bot@ac3c2fe8..6607882a | filtered_out | repair=None feasible=None | fei-craft-ds-bot-ac3c2fe8-6607882a-9823c5c6cf-gha nop_offline_env_error nop=0.0 oracle=0.0
+- 2026-12-11 15:11:58 UTC+08:00 | remote Remote reset stale: legacy:TanStack/db@183987fb, legacy:dsx-ai-factory/nvke@7ff25b28
+
+- 2026-12-11 15:26:59 UTC+08:00 | published L/R 43/None | builds 7/None | unbuilt 721/None | new unbuilt with source 625/None | local free 284.0 GiB | eval containers 0 | alerts local_admission_failures(2), remote_ssh_exception
+
+- 2026-12-11 15:41:58 UTC+08:00 | published L/R 43/None | builds 4/None | unbuilt 721/None | new unbuilt with source 625/None | local free 284.0 GiB | eval containers 0 | alerts local_admission_failures(2), remote_ssh_exception
+
+- 2026-12-11 15:56:58 UTC+08:00 | published L/R 43/43 | builds 8/5 | unbuilt 724/199 | new unbuilt with source 628/186 | local free 277.0 GiB | eval containers 6 | alerts local_admission_failures(3), remote_admission_failures(3), git_head_mismatch:local=996937c vs remote=62ec70e, unaudited_glm53_zeros(1): runs_offline_log/modelengine-group-nexent-8b81661__wka35sU
+- 2026-12-11 15:56:58 UTC+08:00 | remote datamodel-code-generator/datamodel-code-generator@6a771276..8dd62b42 | filtered_out | repair=2 feasible=False | datamodel-code-generator-datamodel-code-generator-6a771276-8dd62b42-cd8b555bf0-gha nop_offline_env_error nop=0.0 oracle=None
+- 2026-12-11 15:56:58 UTC+08:00 | remote ModernRelay/omnigraph@211eb2cd..0881e10b | filtered_out | repair=1 feasible=False | modernrelay-omnigraph-211eb2cd-0881e10b-f95e9169d6-gha oracle_unexpected_reward nop=0.0 oracle=0.0
+- 2026-12-11 15:56:58 UTC+08:00 | remote cpamp-hq/cpamp@4df09d8e..f6ee69c2 | filtered_out | repair=1 feasible=True | cpamp-hq-cpamp-4df09d8e-f6ee69c2-e272004608-gha oracle_unexpected_reward nop=0.0 oracle=0.0
+- 2026-12-11 15:56:58 UTC+08:00 | remote cpamp-hq/cpamp@4df09d8e..43f0086b | filtered_out | repair=2 feasible=False | cpamp-hq-cpamp-4df09d8e-43f0086b-48dc83a928-gha oracle_unexpected_reward nop=0.0 oracle=0.0
+- 2026-12-11 15:56:58 UTC+08:00 | remote lance-format/lance@2e0573e0..fdddb34e | filtered_out | repair=0 feasible=True | lance-format-lance-2e0573e0-fdddb34e-54f25383ad-gha historical_diagnostic_mismatch nop=0.0 oracle=0.0
+- 2026-12-11 15:56:58 UTC+08:00 | remote dapr/dapr@bc39ba1f..3823a466 | filtered_out | repair=2 feasible=False | dapr-dapr-bc39ba1f-3823a466-257f03acb0-gha oracle_unexpected_reward nop=0.0 oracle=0.0
+- 2026-12-11 15:56:58 UTC+08:00 | remote rilldata/rill@c93d4e19..2e5162e0 | filtered_out | repair=1 feasible=False | rilldata-rill-c93d4e19-2e5162e0-5e1af37aa3-gha nop_offline_env_error nop=0.0 oracle=0.0
+- 2026-12-11 15:56:58 UTC+08:00 | remote aklivity/zilla@892ec134..1def1f38 | filtered_out | repair=1 feasible=False | aklivity-zilla-892ec134-1def1f38-3bf12d8deb-gha nop_offline_env_error nop=0.0 oracle=0.0
+- 2026-12-11 15:56:58 UTC+08:00 | remote MemTensor/memmy-agent@63b5fabb..473a19b1 | filtered_out | repair=1 feasible=False | memtensor-memmy-agent-63b5fabb-473a19b1-b0203bb5b6-gha nop_zero_jobs_executed nop=0.0 oracle=0.0
+- 2026-12-11 15:56:58 UTC+08:00 | remote dagucloud/dagu@f8a2a321..6889691b | image_ready | repair=1 feasible=True | dagucloud-dagu-f8a2a321-6889691b-7baa21d933-gha accepted nop=0.0 oracle=1.0
+- 2026-12-11 15:56:58 UTC+08:00 | remote inngest/inngest-js@ca4dc1f0..d16b49e9 | filtered_out | repair=2 feasible=False | inngest-inngest-js-ca4dc1f0-d16b49e9-0f53106630-gha nop_offline_env_error nop=0.0 oracle=0.0
+- 2026-12-11 15:56:58 UTC+08:00 | remote inngest/inngest-js@17c8180b..9b0126e1 | filtered_out | repair=2 feasible=False | inngest-inngest-js-17c8180b-9b0126e1-6b22ce53d0-gha nop_offline_env_error nop=0.0 oracle=0.0
+- 2026-12-11 15:56:58 UTC+08:00 | remote agentscope-ai/AgentTeams@4e829062..6ee1d442 | filtered_out | repair=1 feasible=False | agentscope-ai-agentteams-4e829062-6ee1d442-fdaa7cf86c-gha oracle_unexpected_reward nop=0.0 oracle=0.0
+- 2026-12-11 15:56:58 UTC+08:00 | remote Fei-Craft/DS-Bot@ac3c2fe8..6607882a | filtered_out | repair=None feasible=None | fei-craft-ds-bot-ac3c2fe8-6607882a-9823c5c6cf-gha nop_offline_env_error nop=0.0 oracle=0.0
+- 2026-12-11 15:56:58 UTC+08:00 | remote Remote reset stale: legacy:TanStack/db@183987fb, legacy:dsx-ai-factory/nvke@7ff25b28
+
+- 2026-12-11 16:11:58 UTC+08:00 | published L/R 43/43 | builds 8/9 | unbuilt 727/199 | new unbuilt with source 631/185 | local free 261.0 GiB | eval containers 6 | alerts local_admission_failures(3), remote_admission_failures(5), git_head_mismatch:local=996937c vs remote=62ec70e, unaudited_glm53_zeros(1): runs_offline_log/modelengine-group-nexent-8b81661__wka35sU
+- 2026-12-11 16:11:58 UTC+08:00 | remote Remote reset stale: legacy:TanStack/db@183987fb, legacy:dsx-ai-factory/nvke@7ff25b28
+
+- 2026-12-11 16:26:58 UTC+08:00 | published L/R 43/None | builds 7/None | unbuilt 723/None | new unbuilt with source 627/None | local free 287.0 GiB | eval containers 0 | alerts local_admission_failures(4), remote_ssh_exception
+
+- 2026-12-11 16:41:58 UTC+08:00 | published L/R 43/43 | builds 2/3 | unbuilt 309/197 | new unbuilt with source 252/184 | local free 297.0 GiB | eval containers 0 | alerts local_admission_failures(4), remote_admission_failures(7), git_head_mismatch:local=97d4027 vs remote=930890d, unaudited_glm53_zeros(1): runs_offline_log/modelengine-group-nexent-8b81661__wka35sU
+- 2026-12-11 16:41:58 UTC+08:00 | local Local reset stale: legacy:TanStack/db@183987fb
+- 2026-12-11 16:41:58 UTC+08:00 | remote datamodel-code-generator/datamodel-code-generator@6a771276..8dd62b42 | filtered_out | repair=2 feasible=False | datamodel-code-generator-datamodel-code-generator-6a771276-8dd62b42-cd8b555bf0-gha nop_offline_env_error nop=0.0 oracle=None
+- 2026-12-11 16:41:58 UTC+08:00 | remote ModernRelay/omnigraph@211eb2cd..0881e10b | filtered_out | repair=1 feasible=False | modernrelay-omnigraph-211eb2cd-0881e10b-f95e9169d6-gha oracle_unexpected_reward nop=0.0 oracle=0.0
+- 2026-12-11 16:41:58 UTC+08:00 | remote cpamp-hq/cpamp@4df09d8e..f6ee69c2 | filtered_out | repair=1 feasible=True | cpamp-hq-cpamp-4df09d8e-f6ee69c2-e272004608-gha oracle_unexpected_reward nop=0.0 oracle=0.0
+- 2026-12-11 16:41:58 UTC+08:00 | remote cpamp-hq/cpamp@4df09d8e..43f0086b | filtered_out | repair=2 feasible=False | cpamp-hq-cpamp-4df09d8e-43f0086b-48dc83a928-gha oracle_unexpected_reward nop=0.0 oracle=0.0
+- 2026-12-11 16:41:58 UTC+08:00 | remote lance-format/lance@2e0573e0..fdddb34e | filtered_out | repair=0 feasible=True | lance-format-lance-2e0573e0-fdddb34e-54f25383ad-gha historical_diagnostic_mismatch nop=0.0 oracle=0.0
+- 2026-12-11 16:41:58 UTC+08:00 | remote dapr/dapr@bc39ba1f..3823a466 | filtered_out | repair=2 feasible=False | dapr-dapr-bc39ba1f-3823a466-257f03acb0-gha oracle_unexpected_reward nop=0.0 oracle=0.0
+- 2026-12-11 16:41:58 UTC+08:00 | remote rilldata/rill@c93d4e19..2e5162e0 | filtered_out | repair=1 feasible=False | rilldata-rill-c93d4e19-2e5162e0-5e1af37aa3-gha nop_offline_env_error nop=0.0 oracle=0.0
+- 2026-12-11 16:41:58 UTC+08:00 | remote aklivity/zilla@892ec134..1def1f38 | filtered_out | repair=1 feasible=False | aklivity-zilla-892ec134-1def1f38-3bf12d8deb-gha nop_offline_env_error nop=0.0 oracle=0.0
+- 2026-12-11 16:41:58 UTC+08:00 | remote MemTensor/memmy-agent@63b5fabb..473a19b1 | filtered_out | repair=1 feasible=False | memtensor-memmy-agent-63b5fabb-473a19b1-b0203bb5b6-gha nop_zero_jobs_executed nop=0.0 oracle=0.0
+- 2026-12-11 16:41:58 UTC+08:00 | remote dagucloud/dagu@f8a2a321..6889691b | image_ready | repair=1 feasible=True | dagucloud-dagu-f8a2a321-6889691b-7baa21d933-gha accepted nop=0.0 oracle=1.0
+- 2026-12-11 16:41:58 UTC+08:00 | remote inngest/inngest-js@ca4dc1f0..d16b49e9 | filtered_out | repair=2 feasible=False | inngest-inngest-js-ca4dc1f0-d16b49e9-0f53106630-gha nop_offline_env_error nop=0.0 oracle=0.0
+- 2026-12-11 16:41:58 UTC+08:00 | remote inngest/inngest-js@17c8180b..9b0126e1 | filtered_out | repair=2 feasible=False | inngest-inngest-js-17c8180b-9b0126e1-6b22ce53d0-gha nop_offline_env_error nop=0.0 oracle=0.0
+- 2026-12-11 16:41:58 UTC+08:00 | remote agentscope-ai/AgentTeams@4e829062..6ee1d442 | filtered_out | repair=1 feasible=False | agentscope-ai-agentteams-4e829062-6ee1d442-fdaa7cf86c-gha oracle_unexpected_reward nop=0.0 oracle=0.0
+- 2026-12-11 16:41:58 UTC+08:00 | remote Fei-Craft/DS-Bot@ac3c2fe8..6607882a | filtered_out | repair=None feasible=None | fei-craft-ds-bot-ac3c2fe8-6607882a-9823c5c6cf-gha nop_offline_env_error nop=0.0 oracle=0.0
+- 2026-12-11 16:41:58 UTC+08:00 | remote Remote reset stale: legacy:TanStack/db@183987fb, legacy:dsx-ai-factory/nvke@7ff25b28
+
+- 2026-12-11 16:56:58 UTC+08:00 | published L/R 43/43 | builds 2/2 | unbuilt 312/96 | new unbuilt with source 255/84 | local free 262.0 GiB | eval containers 6 | alerts local_admission_failures(6), remote_admission_failures(7), git_head_mismatch:local=97d4027 vs remote=930890d, unaudited_glm53_zeros(1): runs_offline_log/modelengine-group-nexent-8b81661__wka35sU
+- 2026-12-11 16:56:58 UTC+08:00 | local Local reset stale: legacy:narwhals-dev/narwhals@4aaba8f0, legacy:TanStack/db@183987fb

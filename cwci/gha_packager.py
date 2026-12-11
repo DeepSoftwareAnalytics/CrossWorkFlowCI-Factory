@@ -6428,7 +6428,7 @@ def build_gha_image(
     key = pair_key(row)
     package.mkdir(exist_ok=True)
 
-    if auditor.is_pair_published_in_harbor_tasks(row):
+    if auditor.is_pair_published_in_harbor_tasks(row) and os.environ.get("CWCI_ALLOW_REBUILD_PUBLISHED") != "1":
         out = dict(
             pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src.get("trees") or {},
             recipe="gha-runner", state="filtered_out", gha_prefiltered_v6=True,
