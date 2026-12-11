@@ -3931,7 +3931,7 @@ for p in glob.glob('/_rec/repo/pyproject.toml') + glob.glob('/_rec/repo/*/pyproj
         pass
 if reqs:
     subprocess.run(['python3', '-m', 'pip', 'download', '-d', '/opt/wheels', *sorted(reqs)], timeout=180)
-for rf in (glob.glob('/_rec/repo/requirements*.txt') + glob.glob('/_rec/repo/*/requirements*.txt'))[:4]:
+for rf in (glob.glob('/_rec/repo/requirements*.txt') + glob.glob('/_rec/repo/*/requirements*.txt') + glob.glob('/_rec/repo/*/*/requirements*.txt'))[:10]:
     subprocess.run(['python3', '-m', 'pip', 'download', '-d', '/opt/wheels', '-r', rf], timeout=180)
 PY_WHEELS
 fi
@@ -4097,23 +4097,22 @@ if [ "$_lock_changed" = "1" ]; then
     done
   fi
   if command -v cargo >/dev/null 2>&1 && find /_rec/wrong_warm -maxdepth 4 -name Cargo.lock -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
-    for _cl in $(find /_rec/wrong_warm -maxdepth 4 -name Cargo.lock -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 4); do
-      (cd "$(dirname "$_cl")" && CARGO_NET_OFFLINE=false timeout 180 cargo fetch || true)
+    for _cl in $(find /_rec/wrong_warm -maxdepth 4 -name Cargo.lock -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 6); do
+      (cd "$(dirname "$_cl")" && CARGO_NET_OFFLINE=false timeout 180 cargo fetch --locked || CARGO_NET_OFFLINE=false timeout 180 cargo fetch || true)
     done
   fi
   if command -v uv >/dev/null 2>&1 && find /_rec/wrong_warm -maxdepth 4 -name uv.lock -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
-    for _ul in $(find /_rec/wrong_warm -maxdepth 4 -name uv.lock -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 4); do
+    for _ul in $(find /_rec/wrong_warm -maxdepth 4 -name uv.lock -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 6); do
       _ud=$(dirname "$_ul")
       if [ -x /opt/venv/bin/python ]; then
         (cd "$_ud" && (UV_OFFLINE=0 timeout 150 uv sync --python /opt/venv/bin/python --all-packages --all-extras --all-groups --no-install-project || UV_OFFLINE=0 timeout 150 uv sync --python /opt/venv/bin/python --all-extras --all-groups --no-install-project || UV_OFFLINE=0 timeout 150 uv sync --python /opt/venv/bin/python --no-install-project || true))
-      else
-        (cd "$_ud" && (UV_OFFLINE=0 timeout 150 uv sync --all-packages --all-extras --all-groups --no-install-project || UV_OFFLINE=0 timeout 150 uv sync --all-extras --all-groups --no-install-project || UV_OFFLINE=0 timeout 150 uv sync --no-install-project || true))
       fi
+      (cd "$_ud" && (UV_OFFLINE=0 timeout 150 uv sync --all-packages --all-extras --all-groups --no-install-project || UV_OFFLINE=0 timeout 150 uv sync --all-extras --all-groups --no-install-project || UV_OFFLINE=0 timeout 150 uv sync --no-install-project || true))
     done
   fi
-  if command -v python3 >/dev/null 2>&1 && find /_rec/wrong_warm -maxdepth 3 -name 'requirements*.txt' -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
+  if command -v python3 >/dev/null 2>&1 && find /_rec/wrong_warm -maxdepth 4 -name 'requirements*.txt' -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
     mkdir -p /opt/wheels
-    for _rf in $(find /_rec/wrong_warm -maxdepth 3 -name 'requirements*.txt' -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 4); do
+    for _rf in $(find /_rec/wrong_warm -maxdepth 4 -name 'requirements*.txt' -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 10); do
       timeout 120 python3 -m pip download -d /opt/wheels -r "$_rf" 2>/dev/null || true
     done
   fi
@@ -4951,7 +4950,7 @@ echo "[cwci-record-once] Zero-leak assertions PASSED (orphan baseline commit=1, 
 """
         subprocess.run(
             ["docker", "exec", cname, "bash", "-c", sanitize_script],
-            stdout=log, stderr=subprocess.STDOUT, check=True, timeout=360,
+            stdout=log, stderr=subprocess.STDOUT, check=True, timeout=1200,
         )
 
         # Phase 3: Commit clean air-gapped runner_image with offline cache ENV restored
