@@ -3655,34 +3655,52 @@ fi
 if [ "$(basename "$0")" != "rustup" ]; then
   exec -a "$0" "$REAL_RU" "$@"
 fi
-if [ "${{CARGO_NET_OFFLINE:-}}" = "true" ] || [ "${{CARGO_NET_OFFLINE:-}}" = "1" ]; then
-  case "${{1:-}} ${{2:-}}" in
-    "toolchain install"|"toolchain link"|"install "*|"update "*|"default "*)
-      _TC=""
-      _SKIP=0
-      for _a in "$@"; do
-        if [ "$_SKIP" -eq 1 ]; then _SKIP=0; continue; fi
-        case "$_a" in
-          toolchain|install|link|update|default) ;;
-          --profile|-c|--component|-t|--target) _SKIP=1 ;;
-          -*) ;;
-          *) if [ -z "$_TC" ]; then _TC="$_a"; fi ;;
-        esac
-      done
-      if [ -n "$_TC" ]; then
-        for _rh in "${{RUSTUP_HOME:-/usr/local/rustup}}" /usr/local/rustup /root/.rustup; do
-          if ls "$_rh/toolchains/${{_TC}}"* >/dev/null 2>&1; then
+# Short-circuit toolchain install/update/default whenever the toolchain is ALREADY prebaked
+# in /usr/local/rustup/toolchains (both offline AND online Record-Once), because rustup updating
+# an existing lower-layer overlayfs toolchain directory triggers EXDEV (Invalid cross-device link)
+# when renaming share/doc or share/zsh into /usr/local/rustup/tmp/.
+case "${{1:-}} ${{2:-}}" in
+  "toolchain install"|"toolchain link"|"install "*|"update "*|"default "*)
+    _TC=""
+    _SKIP=0
+    _WANT_COMP=""
+    for _a in "$@"; do
+      if [ "$_SKIP" -eq 1 ]; then _SKIP=0; continue; fi
+      if [ "$_SKIP" -eq 2 ]; then _WANT_COMP="$_WANT_COMP $(echo "$_a" | tr ',' ' ')"; _SKIP=0; continue; fi
+      case "$_a" in
+        toolchain|install|link|update|default) ;;
+        --profile|-t|--target) _SKIP=1 ;;
+        -c|--component) _SKIP=2 ;;
+        --component=*) _WANT_COMP="$_WANT_COMP $(echo "${{_a#--component=}}" | tr ',' ' ')" ;;
+        -*) ;;
+        *) if [ -z "$_TC" ]; then _TC="$_a"; fi ;;
+      esac
+    done
+    if [ -n "$_TC" ]; then
+      for _rh in "${{RUSTUP_HOME:-/usr/local/rustup}}" /usr/local/rustup /root/.rustup; do
+        _TCD=$(ls -d "$_rh/toolchains/${{_TC}}"* 2>/dev/null | head -n 1 || true)
+        if [ -n "$_TCD" ]; then
+          _ALL_OK=1
+          for _wc in $_WANT_COMP; do
+            case "$_wc" in
+              rustfmt) [ -x "$_TCD/bin/rustfmt" ] || _ALL_OK=0 ;;
+              clippy) [ -x "$_TCD/bin/cargo-clippy" ] || _ALL_OK=0 ;;
+            esac
+          done
+          if [ "$_ALL_OK" -eq 1 ] || [ "${{CARGO_NET_OFFLINE:-}}" = "true" ] || [ "${{CARGO_NET_OFFLINE:-}}" = "1" ]; then
             exit 0
           fi
-        done
-      fi
-      ;;
-    "component add"|"target add")
+        fi
+      done
+    fi
+    ;;
+  "component add"|"target add")
+    if [ "${{CARGO_NET_OFFLINE:-}}" = "true" ] || [ "${{CARGO_NET_OFFLINE:-}}" = "1" ]; then
       "$REAL_RU" "$@" 2>/dev/null && exit 0
       exit 0
-      ;;
-  esac
-fi
+    fi
+    ;;
+esac
 exec -a "$0" "$REAL_RU" "$@"
 CWCI_RUSTUP_OFFLINE_SHIM
     chmod 755 "$_REAL_RUSTUP" 2>/dev/null || true
@@ -4772,34 +4790,52 @@ fi
 if [ "$(basename "$0")" != "rustup" ]; then
   exec -a "$0" "$REAL_RU" "$@"
 fi
-if [ "${{CARGO_NET_OFFLINE:-}}" = "true" ] || [ "${{CARGO_NET_OFFLINE:-}}" = "1" ]; then
-  case "${{1:-}} ${{2:-}}" in
-    "toolchain install"|"toolchain link"|"install "*|"update "*|"default "*)
-      _TC=""
-      _SKIP=0
-      for _a in "$@"; do
-        if [ "$_SKIP" -eq 1 ]; then _SKIP=0; continue; fi
-        case "$_a" in
-          toolchain|install|link|update|default) ;;
-          --profile|-c|--component|-t|--target) _SKIP=1 ;;
-          -*) ;;
-          *) if [ -z "$_TC" ]; then _TC="$_a"; fi ;;
-        esac
-      done
-      if [ -n "$_TC" ]; then
-        for _rh in "${{RUSTUP_HOME:-/usr/local/rustup}}" /usr/local/rustup /root/.rustup; do
-          if ls "$_rh/toolchains/${{_TC}}"* >/dev/null 2>&1; then
+# Short-circuit toolchain install/update/default whenever the toolchain is ALREADY prebaked
+# in /usr/local/rustup/toolchains (both offline AND online Record-Once), because rustup updating
+# an existing lower-layer overlayfs toolchain directory triggers EXDEV (Invalid cross-device link)
+# when renaming share/doc or share/zsh into /usr/local/rustup/tmp/.
+case "${{1:-}} ${{2:-}}" in
+  "toolchain install"|"toolchain link"|"install "*|"update "*|"default "*)
+    _TC=""
+    _SKIP=0
+    _WANT_COMP=""
+    for _a in "$@"; do
+      if [ "$_SKIP" -eq 1 ]; then _SKIP=0; continue; fi
+      if [ "$_SKIP" -eq 2 ]; then _WANT_COMP="$_WANT_COMP $(echo "$_a" | tr ',' ' ')"; _SKIP=0; continue; fi
+      case "$_a" in
+        toolchain|install|link|update|default) ;;
+        --profile|-t|--target) _SKIP=1 ;;
+        -c|--component) _SKIP=2 ;;
+        --component=*) _WANT_COMP="$_WANT_COMP $(echo "${{_a#--component=}}" | tr ',' ' ')" ;;
+        -*) ;;
+        *) if [ -z "$_TC" ]; then _TC="$_a"; fi ;;
+      esac
+    done
+    if [ -n "$_TC" ]; then
+      for _rh in "${{RUSTUP_HOME:-/usr/local/rustup}}" /usr/local/rustup /root/.rustup; do
+        _TCD=$(ls -d "$_rh/toolchains/${{_TC}}"* 2>/dev/null | head -n 1 || true)
+        if [ -n "$_TCD" ]; then
+          _ALL_OK=1
+          for _wc in $_WANT_COMP; do
+            case "$_wc" in
+              rustfmt) [ -x "$_TCD/bin/rustfmt" ] || _ALL_OK=0 ;;
+              clippy) [ -x "$_TCD/bin/cargo-clippy" ] || _ALL_OK=0 ;;
+            esac
+          done
+          if [ "$_ALL_OK" -eq 1 ] || [ "${{CARGO_NET_OFFLINE:-}}" = "true" ] || [ "${{CARGO_NET_OFFLINE:-}}" = "1" ]; then
             exit 0
           fi
-        done
-      fi
-      ;;
-    "component add"|"target add")
+        fi
+      done
+    fi
+    ;;
+  "component add"|"target add")
+    if [ "${{CARGO_NET_OFFLINE:-}}" = "true" ] || [ "${{CARGO_NET_OFFLINE:-}}" = "1" ]; then
       "$REAL_RU" "$@" 2>/dev/null && exit 0
       exit 0
-      ;;
-  esac
-fi
+    fi
+    ;;
+esac
 exec -a "$0" "$REAL_RU" "$@"
 CWCI_RUSTUP_OFFLINE_SHIM
     chmod 755 "$_REAL_RUSTUP" 2>/dev/null || true
@@ -5312,34 +5348,52 @@ fi
 if [ "$(basename "$0")" != "rustup" ]; then
   exec -a "$0" "$REAL_RU" "$@"
 fi
-if [ "${{CARGO_NET_OFFLINE:-}}" = "true" ] || [ "${{CARGO_NET_OFFLINE:-}}" = "1" ]; then
-  case "${{1:-}} ${{2:-}}" in
-    "toolchain install"|"toolchain link"|"install "*|"update "*|"default "*)
-      _TC=""
-      _SKIP=0
-      for _a in "$@"; do
-        if [ "$_SKIP" -eq 1 ]; then _SKIP=0; continue; fi
-        case "$_a" in
-          toolchain|install|link|update|default) ;;
-          --profile|-c|--component|-t|--target) _SKIP=1 ;;
-          -*) ;;
-          *) if [ -z "$_TC" ]; then _TC="$_a"; fi ;;
-        esac
-      done
-      if [ -n "$_TC" ]; then
-        for _rh in "${{RUSTUP_HOME:-/usr/local/rustup}}" /usr/local/rustup /root/.rustup; do
-          if ls "$_rh/toolchains/${{_TC}}"* >/dev/null 2>&1; then
+# Short-circuit toolchain install/update/default whenever the toolchain is ALREADY prebaked
+# in /usr/local/rustup/toolchains (both offline AND online Record-Once), because rustup updating
+# an existing lower-layer overlayfs toolchain directory triggers EXDEV (Invalid cross-device link)
+# when renaming share/doc or share/zsh into /usr/local/rustup/tmp/.
+case "${{1:-}} ${{2:-}}" in
+  "toolchain install"|"toolchain link"|"install "*|"update "*|"default "*)
+    _TC=""
+    _SKIP=0
+    _WANT_COMP=""
+    for _a in "$@"; do
+      if [ "$_SKIP" -eq 1 ]; then _SKIP=0; continue; fi
+      if [ "$_SKIP" -eq 2 ]; then _WANT_COMP="$_WANT_COMP $(echo "$_a" | tr ',' ' ')"; _SKIP=0; continue; fi
+      case "$_a" in
+        toolchain|install|link|update|default) ;;
+        --profile|-t|--target) _SKIP=1 ;;
+        -c|--component) _SKIP=2 ;;
+        --component=*) _WANT_COMP="$_WANT_COMP $(echo "${{_a#--component=}}" | tr ',' ' ')" ;;
+        -*) ;;
+        *) if [ -z "$_TC" ]; then _TC="$_a"; fi ;;
+      esac
+    done
+    if [ -n "$_TC" ]; then
+      for _rh in "${{RUSTUP_HOME:-/usr/local/rustup}}" /usr/local/rustup /root/.rustup; do
+        _TCD=$(ls -d "$_rh/toolchains/${{_TC}}"* 2>/dev/null | head -n 1 || true)
+        if [ -n "$_TCD" ]; then
+          _ALL_OK=1
+          for _wc in $_WANT_COMP; do
+            case "$_wc" in
+              rustfmt) [ -x "$_TCD/bin/rustfmt" ] || _ALL_OK=0 ;;
+              clippy) [ -x "$_TCD/bin/cargo-clippy" ] || _ALL_OK=0 ;;
+            esac
+          done
+          if [ "$_ALL_OK" -eq 1 ] || [ "${{CARGO_NET_OFFLINE:-}}" = "true" ] || [ "${{CARGO_NET_OFFLINE:-}}" = "1" ]; then
             exit 0
           fi
-        done
-      fi
-      ;;
-    "component add"|"target add")
+        fi
+      done
+    fi
+    ;;
+  "component add"|"target add")
+    if [ "${{CARGO_NET_OFFLINE:-}}" = "true" ] || [ "${{CARGO_NET_OFFLINE:-}}" = "1" ]; then
       "$REAL_RU" "$@" 2>/dev/null && exit 0
       exit 0
-      ;;
-  esac
-fi
+    fi
+    ;;
+esac
 exec -a "$0" "$REAL_RU" "$@"
 CWCI_RUSTUP_OFFLINE_SHIM
     chmod 755 "$_REAL_RUSTUP" 2>/dev/null || true
