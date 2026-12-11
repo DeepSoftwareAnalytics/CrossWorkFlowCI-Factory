@@ -5794,7 +5794,7 @@ def build_gha_incremental_overlay(
         if ms.get("npm_registry"):
             docker_cmd.extend(["-e", f"npm_config_registry={ms['npm_registry']}", "-e", f"NPM_CONFIG_REGISTRY={ms['npm_registry']}"])
         docker_cmd.extend([prev_tag, "sleep", str(max(1800, timeout_sec + 600))])
-        subprocess.run(docker_cmd, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=60)
+        subprocess.run(docker_cmd, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=600)
 
         apt_pkgs = repair_spec.get("extra_apt_packages") or []
         extra_cmds = repair_spec.get("extra_build_cmds") or []
