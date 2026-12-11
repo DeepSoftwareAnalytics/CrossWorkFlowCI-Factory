@@ -4442,6 +4442,14 @@ for pstore in /_rec/xdg/pnpm/store /root/.local/share/pnpm/store /_rec/xdg/.loca
     cp -an "$pstore/." /opt/npm-cache/pnpm-store/ 2>/dev/null || true
   fi
 done
+mkdir -p /root/.cache/pnpm
+for pmeta in /_rec/xdg/pnpm /_rec/xdg/.cache/pnpm; do
+  if [ -d "$pmeta" ]; then
+    for _md in "$pmeta"/metadata*; do
+      [ -e "$_md" ] && cp -an "$_md" /root/.cache/pnpm/ 2>/dev/null || true
+    done
+  fi
+done
 for ncache in /_rec/xdg/.npm /_rec/xdg/npm /root/.cache/npm; do
   if [ -d "$ncache" ] && [ ! -L "$ncache" ]; then
     cp -an "$ncache/." /opt/npm-cache/ 2>/dev/null || true
@@ -5432,6 +5440,8 @@ echo "[cwci-record-once] Zero-leak assertions PASSED (orphan baseline commit=1, 
             "--change", "WORKDIR /app",
             "--change", "LABEL cwci.gha.record=0",
             "--change", "LABEL cwci.gha.run=",
+            "--change", "ENV USER=root",
+            "--change", "ENV LOGNAME=root",
             "--change", "ENV CARGO_NET_OFFLINE=true",
             "--change", "ENV NPM_CONFIG_OFFLINE=true",
             "--change", "ENV npm_config_prefer_offline=true",
@@ -6011,6 +6021,8 @@ echo "[cwci-inc-repair] Thin overlay + zero-leak assertions PASSED."
             "--change", "WORKDIR /app",
             "--change", "LABEL cwci.gha.record=0",
             "--change", "LABEL cwci.gha.run=",
+            "--change", "ENV USER=root",
+            "--change", "ENV LOGNAME=root",
             "--change", "ENV CARGO_NET_OFFLINE=true",
             "--change", "ENV GOPROXY=file:///go/pkg/mod/cache/download",
             "--change", "ENV GOSUMDB=off",
@@ -6022,7 +6034,13 @@ echo "[cwci-inc-repair] Thin overlay + zero-leak assertions PASSED."
             "--change", "ENV npm_config_store_dir=/opt/npm-cache/pnpm-store",
             "--change", "ENV PNPM_MANAGE_PACKAGE_MANAGER_VERSIONS=false",
             "--change", "ENV YARN_ENABLE_NETWORK=false",
+            "--change", "ENV USER=root",
+            "--change", "ENV LOGNAME=root",
             "--change", "ENV UV_OFFLINE=1",
+            "--change", "ENV UV_CACHE_DIR=/opt/eco-cache/uv",
+            "--change", "ENV UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python",
+            "--change", "ENV XDG_CACHE_HOME=/root/.cache",
+            "--change", "ENV XDG_CONFIG_HOME=/etc/cwci-xdg",
             "--change", "ENV PIP_NO_INDEX=1",
             "--change", "ENV PIP_FIND_LINKS=/opt/wheels",
             "--change", "ENV UV_FIND_LINKS=/opt/wheels",
