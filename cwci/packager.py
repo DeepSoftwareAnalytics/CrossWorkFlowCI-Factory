@@ -2947,7 +2947,12 @@ def run_eval_queue(cli, follow, workers=6):
                 last_orphan_sweep = now
             if os.environ.get("HARDCI_IMAGE_ARCHIVE_DIR") and now - last_builder_prune >= 600:
                 archive_root = Path(os.environ["HARDCI_IMAGE_ARCHIVE_DIR"])
-                free_gb = shutil.disk_usage(archive_root if archive_root.exists() else Path("/")).free / (1024 ** 3)
+                docker_storage_probe = (
+                    Path("/mnt/sdc")
+                    if Path("/mnt/sdc/huangy956-docker").exists() or Path("/mnt/sdc/docker").exists()
+                    else (archive_root if archive_root.exists() else Path("/"))
+                )
+                free_gb = shutil.disk_usage(docker_storage_probe).free / (1024 ** 3)
                 if free_gb < 55.0:
                     try:
                         subprocess.run(
