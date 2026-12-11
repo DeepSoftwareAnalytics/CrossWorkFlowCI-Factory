@@ -790,7 +790,7 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
         lines.append("if [ \"${CWCI_IN_RECORD_ONCE:-0}\" != \"1\" ] || [ \"${CWCI_WARM_DELTA:-0}\" = \"1\" ]; then "
                      "for req in $(find . -maxdepth 3 \\( -name 'requirements*.txt' -o -name '*-requirements.txt' \\) -not -path '*/.git/*' -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 4); do "
                      '{ timeout 90 pip download -d /opt/wheels -r "$req"; _rrc=$?; [ "$_rrc" -eq 124 ] || timeout 90 pip install --cache-dir /opt/pip-cache --find-links /opt/wheels -r "$req" || true; }; done; fi')
-        lines.append("if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ]; then timeout 60 pip download -d /opt/wheels pytest pytest-asyncio pytest-xdist || true; fi")
+        lines.append("if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ]; then timeout 60 pip download -d /opt/wheels uv pip setuptools wheel typing-extensions pytest pytest-asyncio pytest-xdist || true; fi")
         lines.append("if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ]; then timeout 60 pip install --cache-dir /opt/pip-cache --find-links /opt/wheels pytest pytest-asyncio pytest-xdist || true; fi")
         lines.append("find /opt/pip-cache /root/.cache/pip /opt/eco-cache/uv -type f \\( -name '*.whl' -o -name '*.tar.gz' \\) -exec ln -sf {} /opt/wheels/ \\; 2>/dev/null || true")
     if "node" in tools:
@@ -1765,6 +1765,8 @@ def _evaluate_strict_killer_000_gate(
     wf_texts: dict[str, str] | None = None,
 ) -> str | None:
     """Return rejection reason if candidate is too easy / greenfield / single-job for 0/0/0 & 0/0/1 sprint."""
+    if os.environ.get("CWCI_ALLOW_REBUILD_PUBLISHED") == "1" and auditor.is_pair_published_in_harbor_tasks(row):
+        return None
     dev_patch = dest / "developer.patch"
     wrong_dir, right_dir = dest / "wrong", dest / "right"
     if dev_patch.is_file() and dev_patch.stat().st_size > 0:
@@ -4302,18 +4304,43 @@ CWCI_MISE_SHIM
     ln -sf /usr/local/bin/mise /root/.local/share/mise/bin/mise 2>/dev/null || true
   fi
 fi
-mkdir -p /opt/wheels
-for pcache in /opt/pip-cache /root/.cache/pip; do
+mkdir -p /opt/wheels /opt/eco-cache/uv /root/.cache
+for pcache in /opt/pip-cache /root/.cache/pip /_rec/xdg/pip; do
   if [ -d "$pcache" ]; then
     find "$pcache" -type f \\( -name '*.whl' -o -name '*.tar.gz' \\) -exec cp -n {{}} /opt/wheels/ \\; 2>/dev/null || true
   fi
 done
+for uvcache in /_rec/xdg/uv/cache /_rec/xdg/.cache/uv; do
+  if [ -d "$uvcache" ]; then
+    cp -an "$uvcache/." /opt/eco-cache/uv/ 2>/dev/null || true
+  fi
+done
+if [ -d /root/.cache/uv ] && [ ! -L /root/.cache/uv ]; then
+  cp -an /root/.cache/uv/. /opt/eco-cache/uv/ 2>/dev/null || true
+  rm -rf /root/.cache/uv
+fi
+ln -sfn /opt/eco-cache/uv /root/.cache/uv
+mkdir -p /opt/npm-cache/bun /root/.bun/install
 for bcache in /root/.bun/install/cache /_rec/xdg/bun/install/cache /_rec/xdg/.bun/install/cache; do
-  if [ -d "$bcache" ]; then
-    mkdir -p /opt/npm-cache/bun
+  if [ -d "$bcache" ] && [ ! -L "$bcache" ]; then
     cp -an "$bcache/." /opt/npm-cache/bun/ 2>/dev/null || true
   fi
 done
+rm -rf /root/.bun/install/cache 2>/dev/null || true
+ln -sfn /opt/npm-cache/bun /root/.bun/install/cache
+if [ ! -x /opt/eco-cache/bun/bun ]; then
+  for _bbin in /opt/eco-cache/bun-global/bin/bun /root/.bun/bin/bun /_rec/xdg/bun/bin/bun /_rec/run_*/_tool/bun/*/*/bun /_rec/run_*/_tool/bun/*/*/bin/bun; do
+    if [ -f "$_bbin" ] && [ -x "$_bbin" ]; then
+      mkdir -p /opt/eco-cache/bun
+      cp -fL "$_bbin" /opt/eco-cache/bun/bun && chmod 755 /opt/eco-cache/bun/bun
+      break
+    fi
+  done
+fi
+if [ -x /opt/eco-cache/bun/bun ]; then
+  ln -sfn /opt/eco-cache/bun/bun /usr/local/bin/bun
+  [ -e /usr/local/bin/bunx ] || ln -sfn /opt/eco-cache/bun/bun /usr/local/bin/bunx
+fi
 for uvpy in /_rec/xdg/uv/python /root/.local/share/uv/python; do
   if [ -d "$uvpy" ]; then
     mkdir -p /opt/eco-cache/uv-python
@@ -4332,7 +4359,7 @@ if [ -d /opt/eco-cache/uv-python ]; then
     [ ! -e "/usr/local/bin/$_pybn" ] && ln -sf "$_pyb" "/usr/local/bin/$_pybn" 2>/dev/null || true
   done
 fi
-for bindir in /opt/cwci-toolcache/*/*/*/bin /opt/cwci-toolcache/*/*/bin /opt/cwci-toolcache/*/*/* /root/.install-action/bin /root/.cargo-binstall/bin /root/.foundry/bin /root/.mise/shims /root/.local/share/mise/installs/*/*/bin /root/.local/share/mise/shims /root/setup-pnpm/node_modules/.bin /root/.local/share/pnpm /root/.bun/bin /root/.local/bin /root/.cargo/bin /go/bin /opt/eco-cache/pnpm; do
+for bindir in /opt/cwci-toolcache/*/*/*/bin /opt/cwci-toolcache/*/*/bin /opt/cwci-toolcache/*/*/* /root/.install-action/bin /root/.cargo-binstall/bin /root/.foundry/bin /root/.mise/shims /root/.local/share/mise/installs/*/*/bin /root/.local/share/mise/shims /root/setup-pnpm/node_modules/.bin /root/.local/share/pnpm /opt/eco-cache/bun /opt/eco-cache/bun-global/bin /root/.bun/bin /root/.local/bin /root/.cargo/bin /go/bin /opt/eco-cache/pnpm; do
   if [ -d "$bindir" ]; then
     for exe in "$bindir"/*; do
       [ -f "$exe" ] && [ -x "$exe" ] || continue
@@ -7211,7 +7238,7 @@ def build_gha_image(
                         common["reused_sibling_base"] = sibling_tag
                         log.write(f"[cwci-gha] Reusing warm same-repo sibling base image {sibling_tag} (0s toolchains, warm dep caches!)\n")
                     else:
-                        tc_cfg = int(os.environ.get("CWCI_TOOLCHAINS_BUILD_TIMEOUT", "1080") or 1080)
+                        tc_cfg = int(os.environ.get("CWCI_TOOLCHAINS_BUILD_TIMEOUT", "1600") or 1600)
                         tc_timeout = min(tc_cfg, _rem_build_sec(360))
                         try:
                             subprocess.run(
