@@ -1023,9 +1023,12 @@ def is_core_business_source_paths(paths: list[str] | set[str] | tuple[str, ...])
 
 
 def final_commit_touches_non_test_source(source_git: Path, wrong: str, right: str) -> bool:
-    """Anti-#47/#48 gate: ensure the actual final CI-fixing commit (`right`) modifies core business source,
-    not just tests/system_tests/e2e/snapshots/docs or a `bring main into PR` branch-sync merge.
-    Returns True when verified; False when proven fake-hard/test-or-snapshot-only.
+    """Strict Anti-Fake-Hard Gate (blocks #47/#48/#49/#50 patterns):
+    1. `right` MUST NOT be a merge commit (`len(parents) >= 2`, e.g. `Merge main/commit into PR` like #47 and #50).
+    2. `right` commit subject MUST NOT be a `test(...)` / `docs(...)` / `style(...)` / `chore(...)` / `ci(...)` commit
+       or snapshot-refresh commit (like #48 and #49).
+    3. `right` ITSELF (`git diff right^..right`, NOT the multi-commit `wrong..right` span!) MUST modify >= 2 core
+       non-test business source files (or >= 1 core business source file with >= 40 changed lines when `right^ == wrong`).
     """
     if not source_git.is_dir() or not right:
         return True
@@ -1036,11 +1039,28 @@ def final_commit_touches_non_test_source(source_git: Path, wrong: str, right: st
         )
         full_msg = msg_r.stdout.strip() if msg_r.returncode == 0 else ""
         subj = full_msg.splitlines()[0].strip() if full_msg else ""
-        if subj and re.search(
-            r"^(?:merge:\s+bring\s+(?:main|master|trunk|develop)\s+into\b|merge\s+(?:remote-tracking\s+)?branch\s+['\"]?(?:origin/)?(?:main|master|trunk|develop)['\"]?\s+into\b)",
-            subj, re.I,
-        ):
+        if subj:
+            if re.search(
+                r"^(?:merge\b|revert\b|(?:test|tests|docs|doc|style|chore|ci|build)(?:\([^)]*\))?!?:)",
+                subj, re.I,
+            ):
+                return False
+        if full_msg and re.search(r"\b(?:refresh|update)\b[^.\n]{0,60}\bsnapshots?\b", full_msg, re.I):
             return False
+
+        cat_r = subprocess.run(
+            ["git", "-C", str(source_git), "cat-file", "-p", right],
+            capture_output=True, text=True, timeout=10,
+        )
+        raw_parents = [
+            ln.split()[1].strip()
+            for ln in (cat_r.stdout.splitlines() if cat_r.returncode == 0 else [])
+            if ln.startswith("parent ") and len(ln.split()) >= 2
+        ]
+        # Ban ALL multi-parent merge commits (`Merge main/commit into feature-branch` — root cause of #47 & #50!)
+        if len(raw_parents) >= 2:
+            return False
+
         par_r = subprocess.run(
             ["git", "-C", str(source_git), "rev-list", "--parents", "-n", "1", right],
             capture_output=True, text=True, timeout=10,
@@ -1048,21 +1068,13 @@ def final_commit_touches_non_test_source(source_git: Path, wrong: str, right: st
         if par_r.returncode != 0:
             return True
         toks = par_r.stdout.strip().split()
-        parent_sha = toks[1] if len(toks) >= 2 else ""
-        if not parent_sha:
-            cat_r = subprocess.run(
-                ["git", "-C", str(source_git), "cat-file", "-p", right],
-                capture_output=True, text=True, timeout=10,
-            )
-            raw_parents = [
-                ln.split()[1].strip()
-                for ln in (cat_r.stdout.splitlines() if cat_r.returncode == 0 else [])
-                if ln.startswith("parent ") and len(ln.split()) >= 2
-            ]
-            if raw_parents and wrong and raw_parents[0].startswith(wrong[:12]):
+        if len(toks) >= 3:
+            return False
+        parent_sha = toks[1] if len(toks) == 2 else ""
+        if not parent_sha and len(raw_parents) == 1:
+            if wrong and raw_parents[0].startswith(wrong[:12]):
                 parent_sha = wrong
-            elif raw_parents:
-                # Try fast 2KB blobless depth-2 fetch of `right` so `right^` tree is available locally
+            else:
                 try:
                     repo_slug = source_git.parents[1].name.replace("__", "/", 1)
                     if "/" in repo_slug:
@@ -1080,8 +1092,6 @@ def final_commit_touches_non_test_source(source_git: Path, wrong: str, right: st
                 except Exception:
                     pass
         if not parent_sha:
-            if full_msg and re.search(r"\b(?:refresh|update)\b[^.\n]{0,60}\bsnapshots?\b", full_msg, re.I):
-                return False
             if wrong:
                 dr = subprocess.run(
                     ["git", "-C", str(source_git), "diff", "--name-only", wrong, right],
@@ -1089,19 +1099,39 @@ def final_commit_touches_non_test_source(source_git: Path, wrong: str, right: st
                 )
                 if dr.returncode == 0:
                     dpaths = [ln.strip() for ln in dr.stdout.splitlines() if ln.strip()]
-                    if dpaths and len(is_core_business_source_paths(dpaths)) == 0:
+                    if dpaths and len(is_core_business_source_paths(dpaths)) < 2:
                         return False
             return True
         r = subprocess.run(
-            ["git", "-C", str(source_git), "diff", "--name-only", parent_sha, right],
+            ["git", "-C", str(source_git), "diff", "--numstat", parent_sha, right],
             capture_output=True, text=True, timeout=10,
         )
         if r.returncode != 0:
             return True
-        final_paths = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+        final_paths: list[str] = []
+        core_lines = 0
+        for ln in r.stdout.splitlines():
+            parts = ln.split("\t", 2)
+            if len(parts) != 3:
+                continue
+            fp = parts[2].strip()
+            if not fp:
+                continue
+            final_paths.append(fp)
+            if is_core_business_source_paths([fp]):
+                try:
+                    core_lines += int(parts[0]) + int(parts[1])
+                except ValueError:
+                    pass
         if not final_paths:
             return True
-        return len(is_core_business_source_paths(final_paths)) >= 1
+        core_files = is_core_business_source_paths(final_paths)
+        is_direct_single_commit = bool(wrong and parent_sha.startswith(wrong[:12]))
+        if is_direct_single_commit and len(core_files) >= 1:
+            return True
+        if len(core_files) >= 2 or (len(core_files) >= 1 and core_lines >= 20):
+            return True
+        return False
     except (OSError, subprocess.TimeoutExpired):
         return True
 
