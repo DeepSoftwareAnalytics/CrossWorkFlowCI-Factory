@@ -7340,24 +7340,41 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         or "location searched: crates.io index" in ci_log
         or "you are in the offline mode (--offline)" in ci_log
     ):
+        direct_crates = sorted({
+            (m.group(1).strip(), m.group(2).strip())
+            for m in re.finditer(r"failed to download\s+`([A-Za-z0-9_-]+)\s+v([0-9][0-9A-Za-z.+-]*)`", ci_log)
+            if m.group(1).strip() and m.group(2).strip()
+        })[:10]
+        direct_crate_sh = ""
+        for cr_n, cr_v in direct_crates:
+            q_n, q_v = shlex.quote(cr_n), shlex.quote(cr_v)
+            direct_crate_sh += (
+                f"if curl -fsSL -m 20 -o /tmp/_cwci_{cr_n}.crate \"https://static.crates.io/crates/{cr_n}/{cr_n}-{cr_v}.crate\" 2>/dev/null; then "
+                f"  for _cd in /usr/local/cargo/registry/cache/index.crates.io-* /root/.cargo/registry/cache/index.crates.io-*; do "
+                f"    [ -d \"$_cd\" ] || continue; "
+                f"    cp -f /tmp/_cwci_{cr_n}.crate \"$_cd/{cr_n}-{cr_v}.crate\"; "
+                f"    mkdir -p \"$(dirname \"$_cd\")/../src/$(basename \"$_cd\")\"; "
+                f"    tar -xzf /tmp/_cwci_{cr_n}.crate -C \"$(dirname \"$_cd\")/../src/$(basename \"$_cd\")/\" 2>/dev/null || true; "
+                f"  done; rm -f /tmp/_cwci_{cr_n}.crate; "
+                f"fi; "
+            )
         feat_sets = sorted({
             m.group(1).strip()
             for m in re.finditer(r"--features(?:=|\s+)([A-Za-z0-9_,-]+)", ci_log)
             if m.group(1).strip()
         })[:4]
         feat_warm = "".join(
-            f"timeout 60 cargo metadata --features {shlex.quote(fs)} --format-version 1 >/dev/null 2>&1 || true; "
+            f"timeout 45 cargo metadata --features {shlex.quote(fs)} --format-version 1 >/dev/null 2>&1 || true; "
             for fs in feat_sets
         )
         cargo_fetch_cmd = (
             "export CARGO_NET_OFFLINE=false CARGO_HTTP_MULTIPLEXING=false CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse; "
-            "_manifests=$(find . -maxdepth 3 -name Cargo.lock -not -path '*/target/*' -exec sh -c 'f=\"$(dirname \"$1\")/Cargo.toml\"; [ -f \"$f\" ] && echo \"$f\"' _ {} \\; 2>/dev/null | sort -u | head -n 6); "
+            + direct_crate_sh
+            + "_manifests=$(find . -maxdepth 3 -name Cargo.lock -not -path '*/target/*' -exec sh -c 'f=\"$(dirname \"$1\")/Cargo.toml\"; [ -f \"$f\" ] && echo \"$f\"' _ {} \\; 2>/dev/null | sort -u | head -n 4); "
             "[ -z \"$_manifests\" ] && [ -f Cargo.toml ] && _manifests=./Cargo.toml; "
             "for _cmf in $_manifests; do "
-            "  timeout 90 cargo fetch --manifest-path \"$_cmf\" 2>/dev/null || "
-            "  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY CARGO_SOURCE_CRATES_IO_REPLACE_WITH=rsproxy-sparse CARGO_SOURCE_RSPROXY_SPARSE_REGISTRY=sparse+https://rsproxy.cn/index/ timeout 90 cargo fetch --manifest-path \"$_cmf\" 2>/dev/null || true; "
-            "  timeout 90 cargo metadata --all-features --manifest-path \"$_cmf\" --format-version 1 >/dev/null 2>&1 || "
-            "  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY CARGO_SOURCE_CRATES_IO_REPLACE_WITH=rsproxy-sparse CARGO_SOURCE_RSPROXY_SPARSE_REGISTRY=sparse+https://rsproxy.cn/index/ timeout 90 cargo metadata --all-features --manifest-path \"$_cmf\" --format-version 1 >/dev/null 2>&1 || true; "
+            "  timeout 60 cargo fetch --manifest-path \"$_cmf\" 2>/dev/null || true; "
+            "  timeout 60 cargo metadata --all-features --manifest-path \"$_cmf\" --format-version 1 >/dev/null 2>&1 || true; "
             "done; "
             "mkdir -p /usr/local/cargo /root/.cargo; "
             "for _cdir in registry git; do "
@@ -9624,12 +9641,12 @@ def _target_job_failed_in_outcomes(ci_eval: dict[str, Any], target_job_names: li
     for tname in target_job_names:
         raw_t = str(tname).strip().lower()
         base_t = raw_t.split("(", 1)[0].strip()
-        for out in outcomes:
-            out_l = out.lower()
-            if (len(raw_t) >= 3 and raw_t in out_l) or (len(base_t) >= 4 and base_t in out_l):
-                matched_any_target = True
-                if "status: failed" in out_l:
-                    return True
+        raw_hits = [out.lower() for out in outcomes if len(raw_t) >= 3 and raw_t in out.lower()]
+        hits = raw_hits if raw_hits else [out.lower() for out in outcomes if len(base_t) >= 4 and base_t in out.lower()]
+        for out_l in hits:
+            matched_any_target = True
+            if "status: failed" in out_l:
+                return True
     return False if matched_any_target else None
 
 
