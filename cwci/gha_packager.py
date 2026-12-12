@@ -96,8 +96,8 @@ fi
 #    (Normalizes harmless .NET Runner.Server MemoryCache ObjectDisposedException SIGABRT exit_code=-6/134
 #     ONLY when every workflow & job succeeded and "All Workflows finished successfully" was logged.)
 python3 -c '
-import sys
-from cwci.gha_engine import runner_engine, verifier
+import cwci.gha_engine.runner_engine as runner_engine
+import cwci.gha_engine.verifier as verifier
 _orig_run = runner_engine.run_workflows_airgapped
 def _patched_run(*a, **kw):
     res = _orig_run(*a, **kw)
