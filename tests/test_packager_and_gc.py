@@ -1840,6 +1840,10 @@ jobs:
             )
             rec_src_v890 = inspect.getsource(gha_packager.record_once_freeze_image)
             self.assertIn("precommit_target_job_unexpected_pass", rec_src_v890)
+            # v891: 1-shot first-pass cargo-hack, cargo-nextest, rust-toolchain alias, prisma warm, and /dev/shm staging
+            self.assertIn("cargo-hack-x86_64-unknown-linux-gnu.tar.gz", rec_src_v890)
+            self.assertIn("schema.prisma", rec_src_v890)
+            self.assertIn("/dev/shm/cwci-gha-stage-", rec_src_v890)
 
 
 if __name__ == "__main__":

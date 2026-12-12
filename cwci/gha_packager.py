@@ -3555,6 +3555,12 @@ def record_once_freeze_image(
     ep = EnginePaths.from_env()
     rt_root = ep.runner_client.parents[2]
     work_root = ep.shared_work_root
+    if not os.environ.get("CWCI_GHA_WORK_ROOT") and Path("/dev/shm").is_dir():
+        try:
+            if shutil.disk_usage("/dev/shm").free >= 32 * (1024 ** 3):
+                work_root = Path(f"/dev/shm/cwci-gha-stage-{os.getuid()}")
+        except OSError:
+            pass
     work_root.mkdir(parents=True, exist_ok=True)
 
     run_id = hashlib.sha256(f"{row['repository']}:{row['wrong']}:{row['right']}:{time.time_ns()}".encode()).hexdigest()[:12]
@@ -4119,7 +4125,14 @@ warm_checkout() (
   return "$rc"
 )
 
-cat > /_rec/warm-repair.sh <<'CWCI_WARM_REPAIR'
+cat > /_rec/warm-repair.sh <<'if find /_rec/repo -maxdepth 5 -name schema.prisma -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
+  mkdir -p /root/.cache/prisma
+  for _ps in $(find /_rec/repo -maxdepth 5 -name schema.prisma -not -path '*/node_modules/*' 2>/dev/null | head -n 4); do
+    _pdir=$(dirname "$(dirname "$_ps")")
+    (cd "$_pdir" && (XDG_CACHE_HOME=/root/.cache timeout 120 pnpm exec prisma generate --schema "$_ps" 2>/dev/null || XDG_CACHE_HOME=/root/.cache timeout 120 npx prisma generate --schema "$_ps" 2>/dev/null || true))
+  done
+fi
+CWCI_WARM_REPAIR'
 set -uo pipefail
 # Warm Go modules FIRST when go.mod exists so polyglot Go repos (e.g. gitea/superdb) never get starved by pnpm/pip before filling /go/pkg/mod/cache/download.
 if command -v go >/dev/null 2>&1 && find /_rec/repo -maxdepth 4 -name go.mod -not -path '*/vendor/*' -not -path '*/node_modules/*' -not -path '*/testdata/*' 2>/dev/null | grep -q .; then
@@ -4249,6 +4262,28 @@ if command -v rustup >/dev/null 2>&1; then
       timeout 180 rustup target add "$_wtgt" || true
     fi
   done
+  if grep -rqE 'cargo[- ]hack\\b' /_cwci_stage/norm_wf /_rec/repo/.github /_rec/repo/Makefile /_rec/repo/justfile 2>/dev/null; then
+    if ! command -v cargo-hack >/dev/null 2>&1; then
+      mkdir -p /root/.cargo/bin /usr/local/cargo/bin /usr/local/bin
+      (curl -fsSL --http1.1 --retry 4 --retry-all-errors --max-time 90 https://github.com/taiki-e/cargo-hack/releases/latest/download/cargo-hack-x86_64-unknown-linux-gnu.tar.gz | tar -xz -C /usr/local/bin && chmod 755 /usr/local/bin/cargo-hack && cp -f /usr/local/bin/cargo-hack /usr/local/cargo/bin/cargo-hack && cp -f /usr/local/bin/cargo-hack /root/.cargo/bin/cargo-hack) || true
+    fi
+  fi
+  if grep -rqE 'nextest\\b' /_cwci_stage/norm_wf /_rec/repo/.github /_rec/repo/Makefile /_rec/repo/justfile 2>/dev/null; then
+    if ! command -v cargo-nextest >/dev/null 2>&1; then
+      mkdir -p /root/.cargo/bin /usr/local/cargo/bin /usr/local/bin
+      (curl -fsSL --http1.1 --retry 4 --retry-all-errors --max-time 90 https://get.nexte.st/latest/linux | tar -xz -C /usr/local/bin && chmod 755 /usr/local/bin/cargo-nextest && cp -f /usr/local/bin/cargo-nextest /usr/local/cargo/bin/cargo-nextest && cp -f /usr/local/bin/cargo-nextest /root/.cargo/bin/cargo-nextest) || true
+    fi
+  fi
+  _fallback_tc=$(ls -d "$RUSTUP_HOME"/toolchains/*-x86_64-unknown-linux-gnu 2>/dev/null | head -n 1 || true)
+  if [ -n "$_fallback_tc" ]; then
+    for _rtf in $(find /_rec/repo -maxdepth 3 \\( -name rust-toolchain.toml -o -name rust-toolchain \\) -not -path '*/.git/*' -not -path '*/target/*' 2>/dev/null | head -n 6); do
+      _rtc=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*["\\x27]\\([0-9][0-9.]*\\)["\\x27].*/\\1/p' "$_rtf" 2>/dev/null | head -n1 || true)
+      if [ -n "$_rtc" ] && [ ! -d "$RUSTUP_HOME/toolchains/${{_rtc}}-x86_64-unknown-linux-gnu" ]; then
+        ln -sfn "$_fallback_tc" "$RUSTUP_HOME/toolchains/${{_rtc}}-x86_64-unknown-linux-gnu" || true
+        ln -sfn "$_fallback_tc" "$RUSTUP_HOME/toolchains/${{_rtc}}.0-x86_64-unknown-linux-gnu" || true
+      fi
+    done
+  fi
   if grep -rqE 'cargo[- ]llvm-cov' /_rec/repo/.github /_rec/repo/Makefile 2>/dev/null; then
     timeout 180 rustup component add llvm-tools-preview || true
     if ! command -v cargo-llvm-cov >/dev/null 2>&1; then
@@ -4408,6 +4443,13 @@ if [ -f /_rec/repo/uv.lock ] && command -v uv >/dev/null; then
   if grep -rq 'lowest-direct' .github 2>/dev/null && [ -x /opt/venv/bin/python ]; then
     UV_OFFLINE=0 timeout 120 uv sync --python /opt/venv/bin/python --resolution lowest-direct || true
   fi
+fi
+if find /_rec/repo -maxdepth 5 -name schema.prisma -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
+  mkdir -p /root/.cache/prisma
+  for _ps in $(find /_rec/repo -maxdepth 5 -name schema.prisma -not -path '*/node_modules/*' 2>/dev/null | head -n 4); do
+    _pdir=$(dirname "$(dirname "$_ps")")
+    (cd "$_pdir" && (XDG_CACHE_HOME=/root/.cache timeout 120 pnpm exec prisma generate --schema "$_ps" 2>/dev/null || XDG_CACHE_HOME=/root/.cache timeout 120 npx prisma generate --schema "$_ps" 2>/dev/null || true))
+  done
 fi
 CWCI_WARM_REPAIR
 warm_checkout 900 /_rec/warm-repair.sh || {{ [ ! -f /_rec/repo/gradlew ] || exit 1; }}
@@ -5879,6 +5921,12 @@ def build_gha_incremental_overlay(
 
     ep = EnginePaths.from_env()
     work_root = ep.shared_work_root
+    if not os.environ.get("CWCI_GHA_WORK_ROOT") and Path("/dev/shm").is_dir():
+        try:
+            if shutil.disk_usage("/dev/shm").free >= 32 * (1024 ** 3):
+                work_root = Path(f"/dev/shm/cwci-gha-stage-{os.getuid()}")
+        except OSError:
+            pass
     work_root.mkdir(parents=True, exist_ok=True)
     run_id = hashlib.sha256(f"inc:{row['repository']}:{prev_tag}:{final_tag}:{time.time_ns()}".encode()).hexdigest()[:12]
     cname = f"cwci-rec-inc-{run_id}"
