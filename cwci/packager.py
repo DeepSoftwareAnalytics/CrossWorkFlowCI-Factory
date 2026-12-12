@@ -2857,7 +2857,7 @@ def _run_direct_gha_verifier_trial(task: Path, harbor_agent: str, agent: str, jo
         toml_ver_sec = float((tdoc.get("verifier") or {}).get("timeout_sec") or 4800.0)
     except Exception:
         pass
-    ver_timeout = int(max(600.0, min(toml_ver_sec, float(os.environ.get("CWCI_FAST_VERIFIER_MAX_SEC", "1080") or 1080))))
+    ver_timeout = int(max(600.0, min(toml_ver_sec, float(os.environ.get("CWCI_FAST_VERIFIER_MAX_SEC", "1500") or 1500))))
 
     trial_name = f"{task_p.name[:32]}__fast{harbor_agent}{int(time.time() * 1000) % 100000:05d}"
     trial_dir = (job / trial_name).resolve()
@@ -2895,7 +2895,7 @@ def _run_direct_gha_verifier_trial(task: Path, harbor_agent: str, agent: str, jo
     if fail_repo_host is not None:
         extra_fast_mounts.extend(["-v", f"{fail_repo_host}:/fail_repo:ro"])
 
-    max_inner_sec = int(os.environ.get("CWCI_FAST_INNER_TIMEOUT_SEC", "900") or 900)
+    max_inner_sec = int(os.environ.get("CWCI_FAST_INNER_TIMEOUT_SEC", "1380") or 1380)
     try:
         spec_doc = json.loads((tests_dir / "verify_spec.json").read_text(encoding="utf-8"))
         fast_spec_doc = dict(spec_doc)
