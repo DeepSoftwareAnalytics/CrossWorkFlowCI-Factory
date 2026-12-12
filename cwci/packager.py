@@ -3407,6 +3407,7 @@ def run_eval_queue(cli, follow, workers=6):
     last_builder_prune = 0.0
     prev_cpu = _read_proc_stat_cpu()
     last_cap = workers
+    last_live_img_map: dict[str, str] = {}
     with ThreadPoolExecutor(max_workers=workers) as pool:
         while True:
             for key, future in list(active.items()):
@@ -3440,11 +3441,12 @@ def run_eval_queue(cli, follow, workers=6):
                 last_cap = effective_workers
             ready_tasks = {}
             task_priorities = {}
-            live_img_map: dict[str, str] | None = None
+            live_img_map: dict[str, str] = last_live_img_map
+            live_img_map_fresh = False
             try:
                 imgs_r = subprocess.run(
                     ["docker", "images", "--no-trunc", "--format", "{{.Repository}}:{{.Tag}}\t{{.ID}}"],
-                    capture_output=True, text=True, timeout=30,
+                    capture_output=True, text=True, timeout=90,
                 )
                 if imgs_r.returncode == 0:
                     live_img_map = {}
@@ -3452,8 +3454,11 @@ def run_eval_queue(cli, follow, workers=6):
                         if "\t" in _ln:
                             _t, _id = _ln.split("\t", 1)
                             live_img_map[_t.strip()] = _id.strip()
+                    last_live_img_map = live_img_map
+                    live_img_map_fresh = True
             except (OSError, subprocess.TimeoutExpired):
-                live_img_map = None
+                live_img_map = last_live_img_map
+                live_img_map_fresh = False
             for row in rows:
                 if is_pair_published_in_harbor_tasks(row):
                     continue
@@ -3494,7 +3499,7 @@ def run_eval_queue(cli, follow, workers=6):
                             logging.info("Syncing in-place repaired digest for %s (%s -> %s)", img_tag, str(image.get("image"))[:19], act_id[:19])
                             image["image"] = act_id
                             save(receipt, image)
-                        elif img_missing:
+                        elif img_missing and live_img_map_fresh:
                             acc_file = campaign / "accepted" / row["repository"].replace("/", "__") / (row["right"] + ".json")
                             pair_pfx = row["repository"].lower().replace("/", "-") + "-" + row["wrong"][:8] + "-" + row["right"][:8]
                             ev_root_chk = campaign / "evidence"
