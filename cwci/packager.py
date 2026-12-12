@@ -3283,7 +3283,7 @@ def run_eval_queue(cli, follow, workers=6):
                         "solution/solve.sh", "solution/reference.patch")):
                     continue
                 from cwci.publisher import is_single_job_non_sidecar_task
-                if os.environ.get("CWCI_BLOCK_SINGLE_REQUIRED_JOB", "0") == "1" and is_single_job_non_sidecar_task(task):
+                if os.environ.get("CWCI_BLOCK_SINGLE_REQUIRED_JOB", "1") == "1" and is_single_job_non_sidecar_task(task):
                     reclaimable.append((cfg, cfg["image"], False))
                     continue
                 if live_img_map is not None:

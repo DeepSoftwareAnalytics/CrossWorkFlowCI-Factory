@@ -464,7 +464,7 @@ def publish_once(
             dst_task = tasks_out / slug
             if dst_task.exists():
                 continue
-            if os.environ.get("CWCI_BLOCK_SINGLE_REQUIRED_JOB", "0") == "1" and is_single_job_non_sidecar_task(src_task):
+            if os.environ.get("CWCI_BLOCK_SINGLE_REQUIRED_JOB", "1") == "1" and is_single_job_non_sidecar_task(src_task):
                 logging.info("Skipping banned single-job non-sidecar task %s", slug)
                 continue
             pair_sig = (
