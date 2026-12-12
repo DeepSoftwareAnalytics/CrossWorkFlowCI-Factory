@@ -3464,7 +3464,7 @@ def run_eval_queue(cli, follow, workers=6):
     last_cap = workers
     last_live_img_map: dict[str, str] = {}
     last_img_size_gb_map: dict[str, float] = {}
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    with ThreadPoolExecutor(max_workers=max(workers, 16)) as pool:
         while True:
             for key, future in list(active.items()):
                 if future.done():
@@ -3485,9 +3485,9 @@ def run_eval_queue(cli, follow, workers=6):
             if throttle.get("drain_eval"):
                 effective_workers = 0
             else:
-                manual_cap = max(1, min(workers, int(throttle.get("eval_workers", workers))))
+                manual_cap = max(1, min(16, int(throttle.get("eval_workers", workers))))
                 min_ev = max(1, min(manual_cap, int(throttle.get("min_eval_workers", 4))))
-                effective_workers = min(manual_cap, _adaptive_worker_cap(workers, iowait_pct, lpc, min_workers=min_ev))
+                effective_workers = min(manual_cap, _adaptive_worker_cap(max(workers, manual_cap), iowait_pct, lpc, min_workers=min_ev))
             if effective_workers != last_cap:
                 print(
                     f"[io-throttle] eval workers {last_cap} -> {effective_workers} "
