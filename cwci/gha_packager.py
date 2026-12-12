@@ -7386,6 +7386,18 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         if cargo_fetch_cmd not in cmds:
             cmds.append(cargo_fetch_cmd)
             reasons.append("cargo:offline-submanifest-fetch")
+    m_rust_dated = re.search(r"static\.rust-lang\.org/dist/(\d{4}-\d{2}-\d{2})/channel-rust-(nightly|beta|stable)\.toml", ci_log, re.I)
+    if m_rust_dated:
+        dt_str, ch_str = m_rust_dated.group(1), m_rust_dated.group(2).lower()
+        tc_spec = f"{ch_str}-{dt_str}"
+        dated_cmd = (
+            f"export RUSTUP_HOME=\"${{RUSTUP_HOME:-/usr/local/rustup}}\" CARGO_HOME=\"${{CARGO_HOME:-/usr/local/cargo}}\"; "
+            f"rustup toolchain install {shlex.quote(tc_spec)} --profile minimal --component rustfmt --component clippy || "
+            f"rustup toolchain install {shlex.quote(tc_spec)} --profile minimal || true"
+        )
+        if dated_cmd not in cmds:
+            cmds.append(dated_cmd)
+            reasons.append(f"rustup:dated-toolchain:{tc_spec}")
     m_rust_named_chan = re.search(r"channel-rust-(stable|beta|nightly)\.toml", ci_log, re.I)
     if m_rust_named_chan:
         ch_name = m_rust_named_chan.group(1).lower()
@@ -9644,9 +9656,12 @@ def _target_job_failed_in_outcomes(ci_eval: dict[str, Any], target_job_names: li
         raw_hits = [out.lower() for out in outcomes if len(raw_t) >= 3 and raw_t in out.lower()]
         hits = raw_hits if raw_hits else [out.lower() for out in outcomes if len(base_t) >= 4 and base_t in out.lower()]
         for out_l in hits:
-            matched_any_target = True
+            if "status: skipped" in out_l or "status: cancelled" in out_l:
+                continue
             if "status: failed" in out_l:
                 return True
+            if "status: succeeded" in out_l:
+                matched_any_target = True
     return False if matched_any_target else None
 
 

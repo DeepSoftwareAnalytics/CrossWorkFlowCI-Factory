@@ -606,6 +606,7 @@ OFFLINE_ENV_ERROR_RE = re.compile(
     r"No matching distribution found for\s+[A-Za-z0-9_.\[\]-]+|"
     r"error:\s+Failed to download\s+`[A-Za-z0-9_.-]+==[A-Za-z0-9_.-]+`|"
     r"Failed:\s+\[cwci R5\] Service localhost port-bridge|"
+    r"could not download file from 'https://static\.rust-lang\.org/dist/|"
     r"line \d+:\s+bun:\s+command not found)",
     re.I,
 )
