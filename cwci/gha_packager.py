@@ -195,6 +195,8 @@ GHA_MISSING_LIB_OR_TOOL_RE = re.compile(
     r"cannot find -l[A-Za-z0-9_+-]+|"
     r"fatal error:\s*[A-Za-z0-9_./+-]+\.h:\s*No such file or directory|"
     r"(?:/bin/bash|/bin/sh|bash|sh):[^\n]*command not found|"
+    r"(?:/bin/bash|/bin/sh|bash|sh):\s*(?:\d+:\s*)?[A-Za-z0-9_./+-]+:\s*not found\b|"
+    r"Local package\.json exists,\s*but node_modules missing|"
     r"make:\s*\*\*\*[^\n]*Error 127\b|"
     r"ImportError:\s*lib[A-Za-z0-9_.+-]+\.so[^\n]*cannot open shared object file|"
     r"UnsatisfiedLinkError:\s*Failed to locate library:\s*lib[A-Za-z0-9_.+-]+\.so)",
@@ -8727,7 +8729,30 @@ command = "git -C /app ls-files --others --exclude-standard -z | xargs -0 -r git
 _GENERIC_STEMS = {
     "main", "index", "mod", "lib", "init", "__init__", "utils", "util",
     "common", "config", "types", "errors", "error", "client", "server", "test", "tests",
+    "build", "setup", "package", "cargo", "pyproject", "makefile", "cmakelists",
 }
+_GENERIC_L2_BASENAMES = {
+    "build.rs", "setup.py", "cargo.toml", "package.json", "pyproject.toml",
+    "makefile", "cmakelists.txt", "tsconfig.json", "dockerfile",
+}
+
+
+def _target_job_failed_in_outcomes(ci_eval: dict[str, Any], target_job_names: list[str] | tuple[str, ...]) -> bool | None:
+    """Return True if >=1 historical failing target job failed, False if target jobs ran and ALL succeeded, None if unmapped."""
+    outcomes = [str(o) for o in (ci_eval.get("job_outcomes") or ()) if str(o).strip()]
+    if not outcomes or not target_job_names:
+        return None
+    matched_any_target = False
+    for tname in target_job_names:
+        raw_t = str(tname).strip().lower()
+        base_t = raw_t.split("(", 1)[0].strip()
+        for out in outcomes:
+            out_l = out.lower()
+            if (len(raw_t) >= 3 and raw_t in out_l) or (len(base_t) >= 4 and base_t in out_l):
+                matched_any_target = True
+                if "status: failed" in out_l:
+                    return True
+    return False if matched_any_target else None
 
 
 def _matches_l2_gha_anchor(ci_log: str, ci_eval: dict[str, Any], cfg: dict[str, Any]) -> bool:
@@ -8736,6 +8761,8 @@ def _matches_l2_gha_anchor(ci_log: str, ci_eval: dict[str, Any], cfg: dict[str, 
         return False
     # Never pass L2 if failure happened in setup/install/checkout/cache/restore/download step or missing pkg/header/tool
     if GHA_FAILED_SETUP_STEP_RE.search(ci_log) or GHA_MISSING_LIB_OR_TOOL_RE.search(ci_log):
+        return False
+    if _target_job_failed_in_outcomes(ci_eval, cfg.get("target_job_names") or ()) is False:
         return False
     log_low = ci_log.lower()
 
@@ -8746,27 +8773,14 @@ def _matches_l2_gha_anchor(ci_log: str, ci_eval: dict[str, Any], cfg: dict[str, 
             continue
         bn = Path(rel_s).name.lower()
         stem = Path(rel_s).stem.lower()
-        if rel_s.lower() in log_low or (len(bn) >= 7 and bn in log_low):
+        if rel_s.lower() in log_low or (len(bn) >= 7 and bn not in _GENERIC_L2_BASENAMES and bn in log_low):
             return True
         if len(stem) >= 6 and stem not in _GENERIC_STEMS and stem in log_low:
             return True
 
     # Check 2: Did the exact historical target job execute and fail (`Completed with Status: Failed`) in a real build/test step?
-    failed_outcomes = [
-        str(o).lower() for o in (ci_eval.get("job_outcomes") or ())
-        if "status: failed" in str(o).lower()
-    ]
-    if failed_outcomes:
-        for tname in (cfg.get("target_job_names") or ()):
-            tl = str(tname).split("(", 1)[0].strip().lower()
-            if len(tl) >= 3 and any(tl in fo for fo in failed_outcomes):
-                return True
-        gha_jobs = (cfg.get("stage2_checklist") or {}).get("jobs") or {}
-        for jids in gha_jobs.values():
-            for jid in (jids or ()):
-                jl = str(jid).strip().lower()
-                if len(jl) >= 3 and any(jl in fo for fo in failed_outcomes):
-                    return True
+    if _target_job_failed_in_outcomes(ci_eval, cfg.get("target_job_names") or ()) is True:
+        return True
     return False
 
 
@@ -8797,6 +8811,15 @@ def assess_gha_side(side: str, wanted: int, jobs: Path, cfg: dict[str, Any]) -> 
             return "nop_execution_error"
         if not ci_eval.get("job_outcomes"):
             return "nop_zero_jobs_executed"
+        # Mandatory historical failing-job reproduction (#46 anti-false-admission gate):
+        # If the originally failing target job(s) ran and ALL succeeded on unfixed wrong_sha (timing flake!),
+        # while only an originally-passing sibling job failed, NEVER admit!
+        if _target_job_failed_in_outcomes(ci_eval, cfg.get("target_job_names") or ()) is False:
+            ci_log_tmp = (logs_dir / "gha_logs" / "ci_evaluation.log")
+            txt_tmp = ci_log_tmp.read_text(encoding="utf-8", errors="replace") if ci_log_tmp.is_file() else ""
+            if GHA_FAILED_SETUP_STEP_RE.search(txt_tmp) or GHA_MISSING_LIB_OR_TOOL_RE.search(txt_tmp):
+                return "nop_offline_env_error"
+            return "historical_diagnostic_mismatch"
         ci_log_file = logs_dir / "gha_logs" / "ci_evaluation.log"
         ci_log = ci_log_file.read_text(encoding="utf-8", errors="replace") if ci_log_file.is_file() else ""
         if GHA_SETUP_INFRA_ERROR_RE.search(ci_log):

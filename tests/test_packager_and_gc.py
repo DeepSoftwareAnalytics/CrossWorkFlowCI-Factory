@@ -1766,6 +1766,53 @@ jobs:
         self.assertGreater(auditor._fast_conversion_dispatch_bonus(clean_000), 40.0)
         self.assertLess(auditor._fast_conversion_dispatch_bonus(gui_trap), -40.0)
 
+    def test_v888_mandatory_target_job_nop_failure_blocks_task46_false_admission(self):
+        import json, tempfile
+        from pathlib import Path
+        from cwci import gha_packager
+
+        # Exact #46 scenario: historical failing job `Compose Tests - ubuntu-latest` SUCCEEDED on nop,
+        # while originally-passing sibling job `Engine Build` failed with `sh: 1: tsc: not found`
+        # and `patched_files` had a generic `crates/iii-fx-coverage/src/build.rs`.
+        with tempfile.TemporaryDirectory() as tmp:
+            jobs = Path(tmp) / "jobs"
+            vdir = jobs / "nop" / "trial-1" / "verifier"
+            (vdir / "gha_logs").mkdir(parents=True)
+            res_p = jobs / "nop" / "trial-1" / "result.json"
+            res_p.write_text("{}")
+            (jobs / "nop.json").write_text(json.dumps({"state": "scored", "reward": 0, "result": str(res_p)}))
+            (vdir / "gha_verdict.json").write_text(json.dumps({
+                "verdict": "FAIL",
+                "ci_evaluation": {
+                    "all_passed": False,
+                    "timed_out": False,
+                    "job_outcomes": [
+                        "[CI / Compose Tests - ubuntu-latest] Job Completed with Status: Succeeded",
+                        "[CI / Engine Build - x86_64-unknown-linux-gnu] Job Completed with Status: Failed",
+                    ],
+                },
+            }))
+            (vdir / "gha_logs" / "ci_evaluation.log").write_text(
+                "cargo:rerun-if-changed=build.rs\n"
+                "Local package.json exists, but node_modules missing, did you mean to install?\n"
+                "sh: 1: tsc: not found\n"
+                "thread 'main' panicked at engine/build.rs:59:9\n"
+            )
+            cfg = {
+                "target_job_names": ["Compose Tests - ubuntu-latest"],
+                "historical_fragments": ["assertion failed: started.elapsed() < Duration::from_millis(100)"],
+                "patched_files": ["crates/iii-fx-coverage/src/build.rs"],
+                "stage2_checklist": {"jobs": {"ci.yml": ["compose-test-matrix", "engine-build"]}},
+            }
+            outcome = gha_packager.assess_gha_side("nop", 0, jobs, cfg)
+            self.assertNotEqual(outcome, "ok")
+            self.assertEqual(outcome, "nop_offline_env_error")
+
+            # Even without `tsc: not found`, if target_job_names all succeeded while only a sibling failed, MUST return historical_diagnostic_mismatch!
+            (vdir / "gha_logs" / "ci_evaluation.log").write_text("cargo:rerun-if-changed=build.rs\nsibling failed\n")
+            outcome2 = gha_packager.assess_gha_side("nop", 0, jobs, cfg)
+            self.assertEqual(outcome2, "historical_diagnostic_mismatch")
+
 
 if __name__ == "__main__":
     import unittest
