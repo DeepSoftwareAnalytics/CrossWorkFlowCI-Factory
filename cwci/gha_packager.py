@@ -7348,8 +7348,14 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
             "export CARGO_NET_OFFLINE=false; "
             "for _cmf in $(find . -maxdepth 3 -name Cargo.toml -not -path '*/target/*' -not -path '*/.git/*' 2>/dev/null | head -n 16); do "
             "  cargo fetch --manifest-path \"$_cmf\" 2>/dev/null || true; "
+            "  cargo metadata --all-features --manifest-path \"$_cmf\" --format-version 1 >/dev/null 2>&1 || true; "
             "done; "
+            "cargo metadata --all-features --format-version 1 >/dev/null 2>&1 || true; "
             "cargo metadata --no-default-features --format-version 1 >/dev/null 2>&1 || true; "
+            "if [ -d /usr/local/cargo/registry ] && [ -d /root/.cargo ]; then "
+            "  cp -rn /usr/local/cargo/registry /root/.cargo/ 2>/dev/null || true; "
+            "  cp -rn /root/.cargo/registry /usr/local/cargo/ 2>/dev/null || true; "
+            "fi; "
             + feat_warm
         )
         if cargo_fetch_cmd not in cmds:
@@ -7482,6 +7488,22 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         if mvn_warm_cmd not in cmds:
             cmds.append(mvn_warm_cmd)
             reasons.append("maven:go-offline-plugins")
+    enotcached_pkgs = sorted({
+        m.group(1).strip().strip("/")
+        for m in re.finditer(r"request to https?://registry\.(?:npmjs\.org|npmmirror\.com)/(@?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?)\s+failed:\s+cache mode is 'only-if-cached'", ci_log)
+        if m.group(1).strip()
+    })[:12]
+    if enotcached_pkgs or "npm error code ENOTCACHED" in ci_log:
+        q_npms = " ".join(shlex.quote(p) for p in (enotcached_pkgs or ["corepack"]))
+        npm_cache_cmd = (
+            f"mkdir -p /opt/npm-cache /root/.npm && "
+            f"NPM_CONFIG_OFFLINE=false npm_config_offline=false npm_config_prefer_offline=false "
+            f"npm cache add --cache=/opt/npm-cache {q_npms} && "
+            f"(cp -rn /opt/npm-cache/_cacache /root/.npm/ 2>/dev/null || true)"
+        )
+        if npm_cache_cmd not in cmds:
+            cmds.append(npm_cache_cmd)
+            reasons.append("npm:enotcached:" + ",".join((enotcached_pkgs or ["corepack"])[:3]))
     return apts[:10], cmds[:4], ", ".join(reasons[:6])
 
 
