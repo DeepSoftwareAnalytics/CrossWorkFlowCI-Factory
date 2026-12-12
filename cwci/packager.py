@@ -3463,6 +3463,7 @@ def run_eval_queue(cli, follow, workers=6):
     prev_cpu = _read_proc_stat_cpu()
     last_cap = workers
     last_live_img_map: dict[str, str] = {}
+    last_img_size_gb_map: dict[str, float] = {}
     with ThreadPoolExecutor(max_workers=workers) as pool:
         while True:
             for key, future in list(active.items()):
@@ -3497,22 +3498,35 @@ def run_eval_queue(cli, follow, workers=6):
             ready_tasks = {}
             task_priorities = {}
             live_img_map: dict[str, str] = last_live_img_map
+            img_size_gb_map: dict[str, float] = dict(last_img_size_gb_map)
             live_img_map_fresh = False
             try:
                 imgs_r = subprocess.run(
-                    ["docker", "images", "--no-trunc", "--format", "{{.Repository}}:{{.Tag}}\t{{.ID}}"],
+                    ["docker", "images", "--no-trunc", "--format", "{{.Repository}}:{{.Tag}}\t{{.ID}}\t{{.Size}}"],
                     capture_output=True, text=True, timeout=90,
                 )
                 if imgs_r.returncode == 0:
                     live_img_map = {}
+                    new_sz_map: dict[str, float] = {}
                     for _ln in imgs_r.stdout.splitlines():
-                        if "\t" in _ln:
-                            _t, _id = _ln.split("\t", 1)
-                            live_img_map[_t.strip()] = _id.strip()
+                        _parts = _ln.split("\t")
+                        if len(_parts) >= 2:
+                            _tg = _parts[0].strip()
+                            live_img_map[_tg] = _parts[1].strip()
+                            if len(_parts) >= 3:
+                                _msz = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*(GB|MB|KB|B)\b", _parts[2], re.I)
+                                if _msz:
+                                    _val = float(_msz.group(1))
+                                    _u = _msz.group(2).upper()
+                                    new_sz_map[_tg] = _val if _u == "GB" else (_val / 1024.0 if _u == "MB" else _val / (1024.0 ** 2))
                     last_live_img_map = live_img_map
+                    if new_sz_map:
+                        last_img_size_gb_map = new_sz_map
+                        img_size_gb_map = new_sz_map
                     live_img_map_fresh = True
             except (OSError, subprocess.TimeoutExpired):
                 live_img_map = last_live_img_map
+                img_size_gb_map = dict(last_img_size_gb_map)
                 live_img_map_fresh = False
             for row in rows:
                 if is_pair_published_in_harbor_tasks(row):
@@ -3873,26 +3887,6 @@ def run_eval_queue(cli, follow, workers=6):
             )
             small_first = bool(throttle.get("small_images_first", False))
             max_fast_gb = float(throttle.get("max_fast_image_gb", 11.0) or 11.0)
-            img_size_gb_map: dict[str, float] = {}
-            if small_first:
-                try:
-                    sz_out = subprocess.run(
-                        ["docker", "images", "hardci-gha", "--format", "{{.Repository}}:{{.Tag}}\t{{.Size}}"],
-                        capture_output=True, text=True, timeout=15,
-                    )
-                    if sz_out.returncode == 0:
-                        for ln in sz_out.stdout.splitlines():
-                            if "\t" not in ln:
-                                continue
-                            tg_s, raw_sz = ln.split("\t", 1)
-                            m_sz = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*(GB|MB|KB|B)\b", raw_sz, re.I)
-                            if m_sz:
-                                val = float(m_sz.group(1))
-                                unit = m_sz.group(2).upper()
-                                gb = val if unit == "GB" else (val / 1024.0 if unit == "MB" else val / (1024.0 ** 2))
-                                img_size_gb_map[tg_s.strip()] = gb
-                except Exception:
-                    pass
 
             def _task_img_gb(tdir: Path) -> float:
                 if not img_size_gb_map:
@@ -3972,8 +3966,9 @@ def run_eval_queue(cli, follow, workers=6):
                 proven_zero_set = proven_zero_reward_repos()
                 candidates.sort(key=lambda item: (
                     item[5] == "nop",
+                    int(_task_img_gb(Path(item[4])) > 4.5) if small_first else 0,
+                    round(_task_img_gb(Path(item[4])), 1) if small_first else 0.0,
                     _small_000_eval_rank(Path(item[4])) if small_first else 0,
-                    int(_task_img_gb(Path(item[4])) // 2.5) if small_first else 0,
                     2 if auditor.HEAVY_GUI_ELECTRON_TRAP_RE.search(item[0]) else (0 if (_has_sidecar_svc(Path(item[4])) or auditor.CLEAN_ENV_000_PROVEN_OR_SIBLING_RE.search(item[0])) else 1),
                     not _has_sidecar_svc(Path(item[4])),
                     item[5] == "nop" and item[0].casefold() not in proven_zero_set and item[1] < 2,
