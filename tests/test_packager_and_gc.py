@@ -1911,6 +1911,10 @@ jobs:
                     packager.execute_locked(tp, "nop", jobs_d, "harbor")
                 self.assertTrue((jobs_d / "nop.json").is_file())
                 self.assertEqual(gha_packager.assess_gha_side("nop", 0, jobs_d, {"target_job_names": ["test"]}), "ok")
+            # v901: upfront pre-build pruning/filtering of GPG signed-commit & root-permission hazards + strict right_sha Record-Once pass gate
+            self.assertIsNotNone(gha_packager._job_hazard({"runs-on": "ubuntu-latest", "steps": [{"run": "./ci/sub/bin/ensure_signed.sh"}]}))
+            self.assertIsNotNone(gha_packager._job_hazard({"runs-on": "ubuntu-latest", "steps": [{"run": "git verify-commit HEAD"}]}))
+            self.assertNotIn("if prim_failed and not GHA_MISSING_LIB_OR_TOOL_RE", inspect.getsource(gha_packager.record_once_freeze_image))
             # v893: workflow-YAML generic setup replay, UV_CACHE_DIR persistence, generic cargo-<subcmd> & cp3XX uv repair, and hardcoded test-network pre-filter
             self.assertIn("PY_GENERIC_WF_REPLAY", rec_src_v890)
             self.assertIn("UV_CACHE_DIR=/opt/eco-cache/uv", rec_src_v890)

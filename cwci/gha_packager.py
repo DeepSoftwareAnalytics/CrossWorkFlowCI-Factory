@@ -1908,7 +1908,7 @@ def _evaluate_strict_killer_000_gate(
 _AUX_JOB = re.compile(
     r"(?:^|[\W_])(?:security[-_ ]?scan|govulncheck|codeql|trivy|grype|snyk|sonar(?:cloud|qube)?|"
     r"codecov|coveralls|docs(?:[-_ ]?(?:build|check|deploy|preview))?|publish|release|labeler|"
-    r"pr[-_ ]?title|changelog|cla[-_ ]?check)(?:$|[\W_])", re.I,
+    r"pr[-_ ]?title|changelog|cla[-_ ]?check|signed|verify[-_ ]?sign(?:ature|ed)?|commit[-_ ]?sign(?:ature)?)(?:$|[\W_])", re.I,
 )
 _CORE_JOB = re.compile(r"\b(?:pytest|ctest|compile|integration|tests?|build|jest|vitest|gradlew|mvnw?)\b", re.I)
 _OFFLINE_HAZARD = re.compile(
@@ -1926,6 +1926,7 @@ _OFFLINE_HAZARD = re.compile(
     r"|\b(?:sdkmanager|xcodebuild|xcrun\s+simctl|emulator\s+-avd|connectedAndroidTest|adb\s+devices)\b"
     r"|reactivecircus/android-emulator-runner|/cmdline-tools/|dl\.google\.com/android/repository/commandlinetools"
     r"|dominikh/staticcheck-action|\bgit\b[^\n;&|]*\b(?:clone|fetch)\b[^\n;&|]*https?://"
+    r"|\bensure_signed\.sh\b|\bgit\s+verify-(?:commit|tag)\b|\bgpg\s+--verify\b|\broot\s+permission\s+migration\s+regressions\b"
     r"|\bgh\s+(?:pr|issue|api|release|run|workflow|repo|auth|gist)\b|\bORCAMENTO_(?:MIN|SEGUNDOS)\b", re.I,
 )
 _PRIVATE_IMAGE_SECRET_RE = re.compile(r"\$\{\{\s*secrets\.", re.I)
@@ -4990,7 +4991,7 @@ echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitiz
             if dropped_siblings and out_meta is not None:
                 out_meta["dropped_sibling_jobs"] = dropped_siblings
                 log.write(f"[cwci-record-once] Auto-dropped failing optional sibling jobs: {dropped_siblings}\n")
-            if prim_failed and not GHA_MISSING_LIB_OR_TOOL_RE.search(rc_txt):
+            if prim_failed:
                 if re.search(
                     r"(?:curl:\s*\((?:6|7|28|35|52|56)\)|SSL_ERROR_SYSCALL|Could not resolve host|"
                     r"Connection reset by peer|TLS handshake timeout|ECONNRESET|ETIMEDOUT|"
