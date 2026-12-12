@@ -107,11 +107,14 @@ python3 -c '
 import os
 import cwci.gha_engine.runner_engine as runner_engine
 import cwci.gha_engine.verifier as verifier
+for _ek, _ev in (("npm_config_fetch_retries", "0"), ("NPM_CONFIG_FETCH_RETRIES", "0"), ("PNPM_FETCH_RETRIES", "0"), ("PNPM_CONFIG_FETCH_RETRIES", "0"), ("npm_config_fetch_timeout", "1500")):
+    os.environ[_ek] = _ev
 if "PNPM_CONFIG_FETCH_RETRIES=" not in runner_engine._OFFLINE_ENV_SH:
     runner_engine._OFFLINE_ENV_SH += (
-        "\nexport CARGO_BUILD_JOBS=" + os.environ.get("CWCI_CARGO_BUILD_JOBS", "16") + "\n"
-        "export npm_config_fetch_retries=0 NPM_CONFIG_FETCH_RETRIES=0 npm_config_fetch_timeout=2000\n"
-        "export PNPM_CONFIG_OFFLINE=true pnpm_config_offline=true PNPM_CONFIG_FETCH_RETRIES=0 pnpm_config_fetch_retries=0 PNPM_CONFIG_FETCH_TIMEOUT=2000\n"
+        "\nif [ -d /_cwci_offline_bin ]; then export PATH=\"/_cwci_offline_bin:${PATH//\\/_cwci_offline_bin:/}\"; fi\n"
+        "export CARGO_BUILD_JOBS=" + os.environ.get("CWCI_CARGO_BUILD_JOBS", "16") + "\n"
+        "export npm_config_fetch_retries=0 NPM_CONFIG_FETCH_RETRIES=0 npm_config_fetch_timeout=1500\n"
+        "export PNPM_FETCH_RETRIES=0 PNPM_CONFIG_OFFLINE=true pnpm_config_offline=true PNPM_CONFIG_FETCH_RETRIES=0 pnpm_config_fetch_retries=0 PNPM_CONFIG_FETCH_TIMEOUT=1500\n"
     )
 _orig_helpers = runner_engine._ensure_offline_runtime_helpers
 def _patched_helpers(sw):
@@ -130,8 +133,33 @@ def _patched_helpers(sw):
     )
     if not bun_p.exists() or bun_p.read_text(encoding="utf-8", errors="ignore") != bun_body:
         bun_p.write_text(bun_body, encoding="utf-8"); bun_p.chmod(0o755)
+    pnpm_p = bin_dir / "pnpm"
+    pnpm_body = (
+        "#!/usr/bin/env bash\n"
+        "_cp=\":${PATH}:\"; _cp=\"${_cp//:\\/_cwci_offline_bin:/:}\"; _cp=\"${_cp#:}\"; _cp=\"${_cp%:}\"\n"
+        "_rp=\"$(PATH=\"$_cp\" command -v pnpm 2>/dev/null || true)\"\n"
+        "if [ -z \"$_rp\" ]; then echo \"bash: pnpm: command not found\" >&2; exit 127; fi\n"
+        "_args=()\n"
+        "for _a in \"$@\"; do\n"
+        "  case \"$_a\" in --fetch-retries=*|--fetch-timeout=*|--fetch-retry-mintimeout=*|--fetch-retry-maxtimeout=*) ;; *) _args+=(\"$_a\") ;; esac\n"
+        "done\n"
+        "case \"${1:-}\" in install|i|fetch) _args+=(--config.fetch-retries=0 --config.fetch-timeout=1500) ;; esac\n"
+        "exec \"$_rp\" \"${_args[@]}\"\n"
+    )
+    if not pnpm_p.exists() or pnpm_p.read_text(encoding="utf-8", errors="ignore") != pnpm_body:
+        pnpm_p.write_text(pnpm_body, encoding="utf-8"); pnpm_p.chmod(0o755)
     return env_sh, bin_dir
 runner_engine._ensure_offline_runtime_helpers = _patched_helpers
+_orig_shim = runner_engine.ensure_airgap_docker_shim
+def _patched_shim(paths):
+    sp = _orig_shim(paths)
+    st = sp.read_text(encoding="utf-8")
+    _ah = "--add-host registry.npmjs.org:127.0.0.1 --add-host registry.npmmirror.com:127.0.0.1 --add-host registry.yarnpkg.com:127.0.0.1 --add-host pypi.org:127.0.0.1 --add-host files.pythonhosted.org:127.0.0.1 --add-host index.crates.io:127.0.0.1"
+    if "registry.npmjs.org:127.0.0.1" not in st:
+        st = st.replace("extra_args+=(--cap-drop=DAC_OVERRIDE", f"extra_args+=({_ah} --cap-drop=DAC_OVERRIDE")
+        sp.write_text(st, encoding="utf-8"); sp.chmod(0o755)
+    return sp
+runner_engine.ensure_airgap_docker_shim = _patched_shim
 _orig_run = runner_engine.run_workflows_airgapped
 def _patched_run(*a, **kw):
     res = _orig_run(*a, **kw)
@@ -7106,8 +7134,8 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         "([ -e /opt/eco-cache/pnpm/pnpm ] && ln -sfn /usr/local/bin/pnpm /opt/eco-cache/pnpm/pnpm || true))) && "
         "for pdir in $(find . -maxdepth 4 -name pnpm-lock.yaml -not -path '*/node_modules/*' -exec dirname {} \\; 2>/dev/null | sort -u | head -n 4); do "
         "(cd \"$pdir\" && XDG_CACHE_HOME=/root/.cache NPM_CONFIG_OFFLINE=false npm_config_offline=false "
-        "(timeout 120 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmmirror.com --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || "
-        "timeout 120 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || true))"
+        "(timeout 120 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || "
+        "timeout 120 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmmirror.com --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || true))"
         + pnpm_meta_step +
         "; done"
     )
