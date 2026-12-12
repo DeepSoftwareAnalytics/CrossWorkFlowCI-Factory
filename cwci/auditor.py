@@ -2606,6 +2606,8 @@ def run_review_queue(follow):
             ordered_ready = sorted(
                 queue["build_ready"],
                 key=lambda r: (
+                    0 if pair_in_runtime_shard(r, hard_policy) else 1,
+                    0 if _is_clean_env_000_candidate(r) else 1,
                     false_green_trap_priority_rank(r),
                     hard_multi_job_priority_tier(r, policy=hard_policy),
                     0 if _is_stier_row(r) else 1,

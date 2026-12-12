@@ -3197,6 +3197,7 @@ def run_eval_queue(cli, follow, workers=6):
                 proven_zero_set = proven_zero_reward_repos()
                 candidates.sort(key=lambda item: (
                     item[5] == "nop",
+                    2 if auditor.HEAVY_GUI_ELECTRON_TRAP_RE.search(item[0]) else (0 if auditor.CLEAN_ENV_000_PROVEN_OR_SIBLING_RE.search(item[0]) else 1),
                     item[5] == "nop" and item[0].casefold() not in proven_zero_set and item[1] < 3,
                     task_priorities.get(item[2], 1000),
                     item[0].casefold() in accepted_repos and item[0].casefold() not in proven_zero_set,
