@@ -3358,7 +3358,9 @@ def execute_locked(task, agent, jobs, cli):
                             needs_hot_check = False
                 if not needs_hot_check:
                     break
+                import importlib
                 from cwci import gha_packager as _gha_hot
+                _gha_hot = importlib.reload(_gha_hot)
                 if not _gha_hot.try_inline_eval_hot_repair(Path(task), harbor_agent, results[0].parent, jobs):
                     break
                 cleanup_trial_containers(job)
@@ -3739,6 +3741,25 @@ def run_eval_queue(cli, follow, workers=6):
                 parallel_nop_oracle = cfg.get("engine") == "gha-runner" and _par_flag
                 nop_receipt = jobs / "nop.json"
                 if parallel_nop_oracle:
+                    orc_receipt = jobs / "oracle.json"
+                    if orc_receipt.exists() and not retryable(orc_receipt):
+                        try:
+                            from cwci import gha_packager
+                            orc_outcome = gha_packager.assess_gha_side("oracle", 1, jobs, cfg)
+                            orc_ok = orc_outcome == "ok"
+                        except (OSError, KeyError, ValueError):
+                            orc_outcome = "error"
+                            orc_ok = False
+                        if not orc_ok:
+                            if (jobs, "nop") in active or (jobs, "nop") in inherited or (jobs / "nop").is_dir():
+                                cleanup_trial_containers(jobs / "nop")
+                            save(jobs / "admission.json", dict(
+                                repository=pair[0], wrong=pair[1], right=pair[2],
+                                status="oracle_unexpected_reward", task=str(task), controls=str(jobs),
+                                image=cfg["image"], coverage=cfg.get("coverage", {}),
+                            ))
+                            reclaimable.append((cfg, cfg["image"], False))
+                            continue
                     if nop_receipt.exists() and not retryable(nop_receipt):
                         try:
                             from cwci import gha_packager
