@@ -2811,6 +2811,10 @@ def _run_direct_gha_verifier_trial(task: Path, harbor_agent: str, agent: str, jo
         capture_output=True, timeout=30, check=False,
     )
     started_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    gha_root_env = os.environ.get("CWCI_GHA_ROOT") or ""
+    extra_mirror_mounts: list[str] = []
+    if gha_root_env and (Path(gha_root_env) / "mirrors" / "tarballs").is_dir():
+        extra_mirror_mounts = ["-v", f"{Path(gha_root_env).resolve() / 'mirrors'}:/opt/cwci_gha/mirrors:ro"]
     docker_cmd = [
         "docker", "run", "--rm",
         "--network", net_name,
@@ -2821,6 +2825,7 @@ def _run_direct_gha_verifier_trial(task: Path, harbor_agent: str, agent: str, jo
         "-e", f"CWCI_GHA_WORK_ROOT={work_root}",
         "-v", "/var/run/docker.sock:/var/run/docker.sock",
         "-v", f"{work_host}:{work_root}",
+        *extra_mirror_mounts,
         "-v", f"{tests_dir}:/tests:ro",
         "-v", f"{patch_file}:/tmp/agent_diff.patch:ro",
         "-v", f"{ver_dir}:/logs/verifier",
