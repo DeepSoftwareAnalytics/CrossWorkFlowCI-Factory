@@ -7547,13 +7547,13 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         m.group(1).strip()
         for pat in (
             r"No matching distribution found for\s+([A-Za-z0-9_.\[\]>=<~!-]+)",
-            r"error:\s+Failed to download\s+`([A-Za-z0-9_.-]+==[A-Za-z0-9_.-]+)`",
+            r"(?:error|cause):\s+Failed to download\s+`([A-Za-z0-9_.-]+==[A-Za-z0-9_.-]+)`",
         )
         for m in re.finditer(pat, ci_log)
         if m.group(1).strip() and not m.group(1).strip().startswith("-")
     })[:12]
     if missing_py_wheels:
-        q_wheels = " ".join(shlex.quote(w) for w in missing_py_wheels)
+        q_wheels = " ".join(shlex.quote(w) for w in (missing_py_wheels + ["hatchling", "setuptools", "wheel", "filelock", "editables", "pathspec", "pluggy", "packaging", "trove-classifiers"]))
         py_wheel_cmd = (
             f"mkdir -p /opt/wheels /opt/pip-wheelhouse /opt/eco-cache/uv && "
             f"(PIP_NO_INDEX=0 python3 -m pip download -d /opt/wheels -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com {q_wheels} || "

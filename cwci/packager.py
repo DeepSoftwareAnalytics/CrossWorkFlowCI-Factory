@@ -3995,10 +3995,21 @@ def run_eval_queue(cli, follow, workers=6):
                     return 1
                 return 2
 
+            def _sibling_started(cand_item) -> bool:
+                jdir = cand_item[6]
+                return (
+                    (jdir / "nop.json").exists()
+                    or (jdir / "oracle.json").exists()
+                    or (jdir, "nop") in active
+                    or (jdir, "oracle") in active
+                    or (jdir, "nop") in inherited
+                    or (jdir, "oracle") in inherited
+                )
+
             while len(active) + len(inherited) < effective_workers and candidates:
                 proven_zero_set = proven_zero_reward_repos()
                 candidates.sort(key=lambda item: (
-                    item[5] == "nop",
+                    not _sibling_started(item),
                     int(_task_img_gb(Path(item[4])) > 4.5) if small_first else 0,
                     round(_task_img_gb(Path(item[4])), 1) if small_first else 0.0,
                     _small_000_eval_rank(Path(item[4])) if small_first else 0,
@@ -4012,6 +4023,7 @@ def run_eval_queue(cli, follow, workers=6):
                     -min(item[1], 8) if item[1] < 900 else 0,
                     repo_load.get(item[0], 0) if item[5] == "nop" else 0,
                     item[2],
+                    item[5] == "nop",
                 ))
                 fast_cands = [
                     c for c in candidates
@@ -4022,16 +4034,19 @@ def run_eval_queue(cli, follow, workers=6):
                     if _is_eff_slow_cand(c[0], Path(c[4]), c[6], c[1])
                 ]
                 fast_eval_main_quota = max(1, effective_workers - max_slow_eval_slots)
-                fast_oracles = [c for c in fast_cands if c[5] != "nop"]
-                if fast_oracles:
-                    pool_cands = fast_oracles
+                fast_paired = [c for c in fast_cands if _sibling_started(c)]
+                slow_paired = [c for c in slow_cands if _sibling_started(c)]
+                if fast_paired:
+                    pool_cands = fast_paired
+                elif slow_paired:
+                    pool_cands = slow_paired
                 elif max_slow_eval_slots <= 0:
                     if not fast_cands:
                         break
                     pool_cands = fast_cands
                 elif active_slow_eval >= max_slow_eval_slots and fast_cands:
                     pool_cands = fast_cands
-                elif slow_cands and active_slow_eval == 0 and (len(active) + len(inherited)) >= fast_eval_main_quota:
+                elif slow_cands and active_slow_eval < max_slow_eval_slots and (len(active) + len(inherited)) >= fast_eval_main_quota:
                     pool_cands = slow_cands
                 elif fast_cands:
                     pool_cands = fast_cands
