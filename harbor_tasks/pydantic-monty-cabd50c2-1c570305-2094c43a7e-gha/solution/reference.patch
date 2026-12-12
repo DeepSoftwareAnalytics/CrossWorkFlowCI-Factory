@@ -1,0 +1,562 @@
+diff --git a/crates/monty/src/builtins/sorted.rs b/crates/monty/src/builtins/sorted.rs
+index 5c9b252c..17a91291 100644
+--- a/crates/monty/src/builtins/sorted.rs
++++ b/crates/monty/src/builtins/sorted.rs
+@@ -17,11 +17,8 @@ fn clone_items_with_checks(items: SequenceItems<'_>, heap: &Heap) -> Result<Vec<
+         return Err(Box::new((Vec::new(), e.into())));
+     }
+     let mut cloned = Vec::with_capacity(len);
+-    for (i, item) in items.cloned(heap).enumerate() {
+-        cloned.push(item);
+-        if let Err(e) = heap.tracker.check_time_every(i) {
+-            return Err(Box::new((cloned, e.into())));
+-        }
++    if let Err(err) = items.extend_cloned(&mut cloned, heap) {
++        return Err(Box::new((cloned, err)));
+     }
+     Ok(cloned)
+ }
+@@ -46,10 +43,7 @@ pub fn builtin_sorted(vm: &mut VM<'_>, args: ArgValues) -> RunResult<Value> {
+     }
+     let iterable = pos_iter.next().expect("checked pos_count == 1");
+ 
+-    let direct = SequenceItems::from_value_if(&iterable, vm.heap, |data| {
+-        matches!(data, HeapData::List(_) | HeapData::Tuple(_))
+-    });
+-    let items = if let Some(items) = direct {
++    let items = if let Some(items) = SequenceItems::from_value(&iterable, vm.heap) {
+         let res = clone_items_with_checks(items, vm.heap);
+         iterable.drop_with(vm);
+         match res {
+diff --git a/crates/monty/src/bytecode/vm/collections.rs b/crates/monty/src/bytecode/vm/collections.rs
+index 048c1c84..fbb40c92 100644
+--- a/crates/monty/src/bytecode/vm/collections.rs
++++ b/crates/monty/src/bytecode/vm/collections.rs
+@@ -4,7 +4,7 @@ use super::VM;
+ use crate::{
+     defer_drop, defer_drop_mut,
+     exception_private::{ExcType, ExcTypeExt, RunError, RunResult, SimpleException},
+-    heap::{DropGuard, DropWithContext, Heap, HeapData, HeapReadOutput},
++    heap::{DropGuard, DropWithContext, HeapData, HeapReadOutput},
+     intern::StringId,
+     resource_checks::check_estimated_size,
+     types::{
+@@ -476,8 +476,8 @@ impl VM<'_> {
+         let value = this.pop();
+         defer_drop!(value, this);
+ 
+-        // Fast path: tuple, list, push onto stack without a temporary vector.
+-        if let Some(items) = exact_sequence_items(value, this.heap) {
++        // Push built-in sequence items onto the stack without a temporary vector.
++        if let Some(items) = SequenceItems::from_value(value, this.heap) {
+             if items.len() != count {
+                 return Err(ExcType::unpack_size_error(count, items.len()));
+             }
+@@ -573,13 +573,12 @@ fn unpack_ex_too_few_error(min_needed: usize, actual: usize) -> RunError {
+     SimpleException::new_msg(ExcType::ValueError, message).into()
+ }
+ 
+-/// `a, b, c = value` as owned items: exactly `count` of them, with CPython's
+-/// unpack errors. Shared by `UNPACK_SEQUENCE` and native code that mirrors a
++/// `a, b, c = value` as owned items, with `ValueError` if the length differs.
++/// Shared by `UNPACK_SEQUENCE` and native code that mirrors a
+ /// Python unpack (`random.setstate`). Consumes at most `count + 1` items, so an
+ /// endless iterable still fails.
+ pub(crate) fn unpack_exact(value: &Value, count: usize, vm: &mut VM<'_>) -> RunResult<Vec<Value>> {
+-    // Fast path: tuple, list; unpack without iterator.
+-    if let Some(items) = exact_sequence_items(value, vm.heap) {
++    if let Some(items) = SequenceItems::from_value(value, vm.heap) {
+         if items.len() != count {
+             return Err(ExcType::unpack_size_error(count, items.len()));
+         }
+@@ -619,13 +618,6 @@ pub(crate) fn unpack_exact(value: &Value, count: usize, vm: &mut VM<'_>) -> RunR
+     }
+ }
+ 
+-/// Only exact lists and tuples report the known length when unpacking too many items.
+-fn exact_sequence_items<'a>(value: &Value, heap: &'a Heap) -> Option<SequenceItems<'a>> {
+-    SequenceItems::from_value_if(value, heap, |data| {
+-        matches!(data, HeapData::List(_) | HeapData::Tuple(_))
+-    })
+-}
+-
+ /// Creates the "too many values" ValueError when the total is unknown.
+ ///
+ /// Unpacking an iterator stops at the first surplus item, so unlike
+diff --git a/crates/monty/src/bytecode/vm/module_finder.rs b/crates/monty/src/bytecode/vm/module_finder.rs
+index cc05e10f..b54c58b6 100644
+--- a/crates/monty/src/bytecode/vm/module_finder.rs
++++ b/crates/monty/src/bytecode/vm/module_finder.rs
+@@ -329,13 +329,11 @@ impl VM<'_> {
+         })
+     }
+ 
+-    /// A package's `__path__` (a list or tuple) as directories joined to the
++    /// A package's `__path__` as directories joined to the
+     /// working directory, skipping anything that is not a `str` or that holds
+     /// a NUL byte (the host skips those too), up to the [`MAX_SEARCH_DIRS`] it searches.
+     fn search_path(&self, path: &Value) -> Vec<String> {
+-        let Some(dirs) = SequenceItems::from_value_if(path, self.heap, |data| {
+-            matches!(data, HeapData::List(_) | HeapData::Tuple(_))
+-        }) else {
++        let Some(dirs) = SequenceItems::from_value(path, self.heap) else {
+             return Vec::new();
+         };
+         dirs.filter_map(|dir| {
+diff --git a/crates/monty/src/modules/json/dump.rs b/crates/monty/src/modules/json/dump.rs
+index 69db5a32..21d4846b 100644
+--- a/crates/monty/src/modules/json/dump.rs
++++ b/crates/monty/src/modules/json/dump.rs
+@@ -381,7 +381,7 @@ fn check_separators_shape(value: &Value, vm: &VM<'_>) -> RunResult<bool> {
+     if matches!(value, Value::None) {
+         return Ok(false);
+     }
+-    let items = separator_items(value, vm.heap).ok_or_else(|| separators_not_iterable(value, vm))?;
++    let items = SequenceItems::from_value(value, vm.heap).ok_or_else(|| separators_not_iterable(value, vm))?;
+     check_separators_length(items.len())?;
+     Ok(true)
+ }
+@@ -391,17 +391,10 @@ fn separators_not_iterable(value: &Value, vm: &VM<'_>) -> RunError {
+     ExcType::type_error(format!("cannot unpack non-iterable {} object", value.py_type_name(vm)))
+ }
+ 
+-/// Returns the sequence types accepted by the encoder's separators parser.
+-fn separator_items<'a>(value: &Value, heap: &'a Heap) -> Option<SequenceItems<'a>> {
+-    SequenceItems::from_value_if(value, heap, |data| {
+-        matches!(data, HeapData::List(_) | HeapData::Tuple(_))
+-    })
+-}
+-
+ /// Converts the `separators=` pair for the encoder, after
+ /// [`check_separators_shape`] has accepted it; `None` keeps the defaults.
+ fn parse_separators_value(value: &Value, vm: &VM<'_>) -> RunResult<Option<(String, String)>> {
+-    let Some(items) = separator_items(value, vm.heap) else {
++    let Some(items) = SequenceItems::from_value(value, vm.heap) else {
+         return Ok(None);
+     };
+     Ok(Some((
+diff --git a/crates/monty/src/types/csv/writer.rs b/crates/monty/src/types/csv/writer.rs
+index 9914666d..ed0faf1f 100644
+--- a/crates/monty/src/types/csv/writer.rs
++++ b/crates/monty/src/types/csv/writer.rs
+@@ -16,7 +16,7 @@ use crate::{
+     defer_drop,
+     exception_private::{ExcType, ExcTypeExt, RunResult},
+     fstring::FormatFloat,
+-    heap::{ContainsHeap, DropWithContext, HeapData, HeapId, HeapRead},
++    heap::{ContainsHeap, DropGuard, DropWithContext, HeapData, HeapId, HeapRead},
+     intern::StaticStrings,
+     os_dispatch::{PendingEffect, PostConversionEffect},
+     string_builder::StringBuilder,
+@@ -28,7 +28,7 @@ use crate::{
+         sequence::SequenceItems,
+         str::allocate_string,
+     },
+-    value::{EitherStr, Value},
++    value::{EitherStr, VALUE_SIZE, Value},
+ };
+ 
+ /// A `_csv.writer`: the target, its `write` callable and the dialect.
+@@ -398,28 +398,29 @@ fn is_file(value: &Value, vm: &VM<'_>) -> bool {
+     matches!(value, Value::Ref(id) if matches!(vm.heap.get(*id), HeapData::OpenFile(_)))
+ }
+ 
+-/// The fields of one row, as `writerow`'s `iter(row)` sees them: a non-iterable row is
+-/// `_csv.Error`, unlike `writerows`' plain `TypeError`. A `list` or `tuple`, the usual row,
+-/// is copied without an iterator.
++/// Copies the row before field formatting can call Python. A non-iterable row raises `_csv.Error`.
+ fn row_items(row: &Value, vm: &mut VM<'_>) -> RunResult<Vec<Value>> {
+-    let direct = SequenceItems::from_value_if(row, vm.heap, |data| {
+-        matches!(data, HeapData::List(_) | HeapData::Tuple(_))
+-    });
+-    if let Some(items) = direct {
+-        items.to_vec(vm.heap)
+-    } else {
+-        let iterator = match row.py_iter(vm).and_then(|call| call.require_synchronous(vm)) {
+-            Ok(iterator) => iterator,
+-            Err(err) if err.is_catchable(ExcType::TypeError) => {
+-                return Err(ExcType::csv_error(format!(
+-                    "iterable expected, not {}",
+-                    row.py_type_name(vm)
+-                )));
+-            }
+-            Err(err) => return Err(err),
+-        };
+-        collect_owned_iterable(iterator, vm)
++    let mut fields = DropGuard::new(Vec::new(), vm);
++    let (output, vm) = fields.as_parts_mut();
++    if let Some(items) = SequenceItems::from_value(row, vm.heap) {
++        vm.heap
++            .tracker
++            .check_allocation(items.len().saturating_mul(VALUE_SIZE))?;
++        output.reserve_exact(items.len());
++        items.extend_cloned(output, vm.heap)?;
++        return Ok(fields.into_inner());
+     }
++    let iterator = match row.py_iter(vm).and_then(|call| call.require_synchronous(vm)) {
++        Ok(iterator) => iterator,
++        Err(err) if err.is_catchable(ExcType::TypeError) => {
++            return Err(ExcType::csv_error(format!(
++                "iterable expected, not {}",
++                row.py_type_name(vm)
++            )));
++        }
++        Err(err) => return Err(err),
++    };
++    collect_owned_iterable(iterator, vm)
+ }
+ 
+ /// `write(line)`: the host call of a file target, otherwise the bound `write`.
+diff --git a/crates/monty/src/types/decimal/py.rs b/crates/monty/src/types/decimal/py.rs
+index 6a329e59..ed9c3268 100644
+--- a/crates/monty/src/types/decimal/py.rs
++++ b/crates/monty/src/types/decimal/py.rs
+@@ -7,7 +7,7 @@
+ //! Implicit operands follow C `_decimal`: `int` converts exactly, anything else makes
+ //! an operator return `NotImplemented` and a method raise `TypeError`.
+ 
+-use std::{borrow::Cow, cmp::Ordering, fmt::Write, mem};
++use std::{array, borrow::Cow, cmp::Ordering, fmt::Write, mem};
+ 
+ use num_bigint::BigInt;
+ use num_integer::Integer;
+@@ -225,27 +225,28 @@ fn construct(value: &Value, ctx_id: HeapId, vm: &mut VM<'_>) -> RunResult<Decima
+ 
+ /// `Decimal((sign, digits, exponent))`, with C `_decimal`'s validation.
+ fn from_tuple(value: &Value, ctx_id: HeapId, vm: &mut VM<'_>) -> RunResult<Decimal> {
+-    let items = sequence_items(value, vm).expect("caller checked for a sequence");
+-    defer_drop!(items, vm);
+-    let [sign, digits, exponent] = items.as_slice() else {
++    let items = SequenceItems::from_value(value, vm.heap).expect("caller checked for a sequence");
++    if items.len() != 3 {
+         return Err(ExcType::value_error("argument must be a sequence of length 3"));
+-    };
++    }
++    let fields: [Value; 3] = array::from_fn(|index| items.clone_item(index, vm.heap));
++    defer_drop!(fields, vm);
++    let [sign, digits, exponent] = fields;
+     let sign = match sign {
+         Value::Int(0) | Value::Bool(false) => false,
+         Value::Int(1) | Value::Bool(true) => true,
+         _ => return Err(ExcType::value_error("sign must be an integer with the value 0 or 1")),
+     };
+-    let digit_values =
+-        sequence_items(digits, vm).ok_or_else(|| ExcType::value_error("coefficient must be a tuple of digits"))?;
+-    defer_drop!(digit_values, vm);
++    let digit_values = SequenceItems::from_value(digits, vm.heap)
++        .ok_or_else(|| ExcType::value_error("coefficient must be a tuple of digits"))?;
+     let mut coeff = String::with_capacity(digit_values.len());
+-    for digit in digit_values {
+-        let digit = match digit {
+-            Value::Int(d @ 0..=9) => u8::try_from(*d).expect("single digit"),
+-            // Python's tuple constructor accepts bool as an int digit.
+-            Value::Bool(b) => u8::from(*b),
+-            _ => return Err(ExcType::value_error("coefficient must be a tuple of digits")),
+-        };
++    let digits = digit_values.map(|digit| match digit {
++        Value::Int(d @ 0..=9) => Ok(u8::try_from(*d).expect("single digit")),
++        Value::Bool(b) => Ok(u8::from(*b)),
++        _ => Err(ExcType::value_error("coefficient must be a tuple of digits")),
++    });
++    for digit in digits {
++        let digit = digit?;
+         if !coeff.is_empty() || digit != 0 {
+             coeff.push(char::from(b'0' + digit));
+         }
+@@ -285,11 +286,6 @@ fn from_tuple(value: &Value, ctx_id: HeapId, vm: &mut VM<'_>) -> RunResult<Decim
+     }
+ }
+ 
+-fn sequence_items(value: &Value, vm: &VM<'_>) -> Option<Vec<Value>> {
+-    let items = SequenceItems::from_value(value, vm.heap)?;
+-    Some(items.cloned(vm.heap).collect())
+-}
+-
+ /// `Decimal.from_number(...)` and `Decimal.from_float(...)`.
+ pub(crate) fn class_method(
+     attr: &EitherStr,
+diff --git a/crates/monty/src/types/dict_view.rs b/crates/monty/src/types/dict_view.rs
+index dc56a9e0..09c20ea1 100644
+--- a/crates/monty/src/types/dict_view.rs
++++ b/crates/monty/src/types/dict_view.rs
+@@ -879,21 +879,12 @@ pub(crate) fn collect_iterable_to_set(value: Value, vm: &mut VM<'_>) -> Result<S
+     Ok(set_guard.into_inner())
+ }
+ 
+-/// Extracts and clones the `(key, value)` probe accepted by `dict_items.__contains__`.
+-///
+-/// CPython treats only 2-tuples as valid probes for items-view membership. Monty
+-/// also accepts namedtuples of length two so tuple-like runtime values behave
+-/// sensibly even though namedtuples are not modeled as a true tuple subclass.
++/// Clones the key and value of a two-element tuple or named tuple for item membership.
+ pub(crate) fn cloned_items_view_candidate(item: &Value, heap: &impl ContainsHeap) -> Option<(Value, Value)> {
+     let heap = heap.heap();
+-    let items = SequenceItems::from_value_if(item, heap, |data| {
+-        matches!(data, HeapData::Tuple(_) | HeapData::NamedTuple(_))
+-    })?;
++    let items = SequenceItems::from_tuple(heap.get(item.ref_id()?))?;
+     if items.len() != 2 {
+         return None;
+     }
+-    Some((
+-        items.map_item(0, |key| key.clone_with_heap(heap)),
+-        items.map_item(1, |value| value.clone_with_heap(heap)),
+-    ))
++    Some((items.clone_item(0, heap), items.clone_item(1, heap)))
+ }
+diff --git a/crates/monty/src/types/namedtuple.rs b/crates/monty/src/types/namedtuple.rs
+index 56af7ef1..fd9e077b 100644
+--- a/crates/monty/src/types/namedtuple.rs
++++ b/crates/monty/src/types/namedtuple.rs
+@@ -1130,9 +1130,7 @@ pub(crate) fn cmp_item_seqs(a: Vec<Value>, b: Vec<Value>, vm: &mut VM<'_>) -> Ru
+ /// Shared by named-tuple concatenation (`+`), whose result is always a plain
+ /// tuple regardless of which operand is the namedtuple.
+ fn cloned_tuple_like_items(value: &Value, vm: &VM<'_>) -> RunResult<Option<Vec<Value>>> {
+-    let items = SequenceItems::from_value_if(value, vm.heap, |data| {
+-        matches!(data, HeapData::Tuple(_) | HeapData::NamedTuple(_))
+-    });
++    let items = value.ref_id().and_then(|id| SequenceItems::from_tuple(vm.heap.get(id)));
+     items.map(|items| items.to_vec(vm.heap)).transpose()
+ }
+ 
+diff --git a/crates/monty/src/types/sequence.rs b/crates/monty/src/types/sequence.rs
+index fac8fe3b..0390fc14 100644
+--- a/crates/monty/src/types/sequence.rs
++++ b/crates/monty/src/types/sequence.rs
+@@ -15,21 +15,15 @@ impl<'a> SequenceItems<'a> {
+ 
+     /// Borrows list, tuple, and named tuple elements without invoking Python iteration.
+     pub(crate) fn from_value(value: &Value, heap: &'a Heap) -> Option<Self> {
+-        Self::from_value_if(value, heap, |_| true)
++        match heap.get(value.ref_id()?) {
++            HeapData::List(list) => Some(list.items()),
++            data => Self::from_tuple(data),
++        }
+     }
+ 
+-    /// Applies the caller's type restriction before borrowing sequence elements.
+-    pub(crate) fn from_value_if(
+-        value: &Value,
+-        heap: &'a Heap,
+-        accepts: impl FnOnce(&HeapData) -> bool,
+-    ) -> Option<Self> {
+-        let data = heap.get(value.ref_id()?);
+-        if !accepts(data) {
+-            return None;
+-        }
++    /// Borrows the elements of a plain or named tuple.
++    pub(crate) fn from_tuple(data: &'a HeapData) -> Option<Self> {
+         match data {
+-            HeapData::List(list) => Some(list.items()),
+             HeapData::Tuple(tuple) => Some(Self::from_slice(tuple.as_slice())),
+             HeapData::NamedTuple(tuple) => Some(Self::from_slice(tuple.items())),
+             _ => None,
+@@ -45,6 +39,12 @@ impl<'a> SequenceItems<'a> {
+         f(&self.0[index])
+     }
+ 
++    /// Returns an owned clone and retains any heap reference held by the element.
++    #[must_use]
++    pub(crate) fn clone_item(self, index: usize, heap: &Heap) -> Value {
++        self.map_item(index, |item| item.clone_with_heap(heap))
++    }
++
+     pub(crate) fn map<T>(self, f: impl FnMut(&Value) -> T) -> impl DoubleEndedIterator<Item = T> + ExactSizeIterator {
+         self.0.iter().map(f)
+     }
+@@ -58,6 +58,15 @@ impl<'a> SequenceItems<'a> {
+         Ok(self.cloned(heap).collect())
+     }
+ 
++    /// Appends clones with deadline checks. The caller owns the partial copy on error.
++    pub(crate) fn extend_cloned(self, output: &mut Vec<Value>, heap: &Heap) -> RunResult<()> {
++        for (index, item) in self.cloned(heap).enumerate() {
++            output.push(item);
++            heap.tracker.check_time_every(index)?;
++        }
++        Ok(())
++    }
++
+     pub(crate) fn cloned(self, heap: &Heap) -> impl DoubleEndedIterator<Item = Value> + ExactSizeIterator {
+         self.map(|item| item.clone_with_heap(heap))
+     }
+diff --git a/crates/monty/test_cases/collections__namedtuple.py b/crates/monty/test_cases/collections__namedtuple.py
+index b95a6fc6..93d87644 100644
+--- a/crates/monty/test_cases/collections__namedtuple.py
++++ b/crates/monty/test_cases/collections__namedtuple.py
+@@ -1,12 +1,12 @@
+ # Tests for `collections.namedtuple`.
+ #
+-# Every expectation here is derived from CPython 3.14. This file is dual-run
+-# against CPython and Monty, so both must agree exactly.
++# This file runs against CPython 3.14 and Monty.
+ #
+ # NOTE: construction arity/keyword errors are reported against the generated
+ # `__new__` (e.g. `Point.__new__() missing ...`), matching CPython 3.14 (see
+ # the `=== Construction errors ===` section).
+ 
++import sys
+ from collections import namedtuple
+ 
+ Point = namedtuple('Point', ['x', 'y'])
+@@ -59,15 +59,17 @@ assert (11, 22) == p, 'plain tuple equals equivalent namedtuple'
+ assert p in {11: 22}.items()
+ assert [11, 22] not in {11: 22}.items()
+ try:
+-    first, = p
++    (first,) = p
+     assert False, 'expected ValueError'
+ except ValueError as exc:
+-    assert str(exc) == 'too many values to unpack (expected 1)'
++    counts = 'expected 1, got 2' if sys.platform == 'monty' else 'expected 1'
++    assert str(exc) == f'too many values to unpack ({counts})'
+ assert Point(1, 2) == Point(1, 2), 'namedtuples with equal fields are equal'
+ assert Point(1, 2) != Point(1, 3), 'namedtuples with differing fields are unequal'
+ assert len(p) == 2, 'len is the field count'
+ assert list(p) == [11, 22], 'iteration yields values in field order'
+ assert tuple(p) == (11, 22), 'tuple() round-trips the values'
++assert sorted(Point(22, 11)) == [11, 22]
+ Empty = namedtuple('Empty', [])
+ assert bool(Empty()) is False, 'empty namedtuple is falsey'
+ assert bool(p) is True, 'non-empty namedtuple is truthy'
+diff --git a/crates/monty/test_cases/csv__writer.py b/crates/monty/test_cases/csv__writer.py
+index d7abf9e0..a9873074 100644
+--- a/crates/monty/test_cases/csv__writer.py
++++ b/crates/monty/test_cases/csv__writer.py
+@@ -1,5 +1,6 @@
+ import csv
+ import sys
++from collections import namedtuple
+ 
+ is_monty = sys.platform == 'monty'
+ 
+@@ -228,7 +229,9 @@ assert writer.writerow(['a', 'b']) == 5
+ assert writer.writerows([['c'], ['d']]) is None
+ assert writer.writerows([]) is None
+ assert writer.writerows(x for x in [['e']]) is None
+-assert sink.lines == ['a,b\r\n', 'c\r\n', 'd\r\n', 'e\r\n']
++Row = namedtuple('Row', 'left right')
++assert writer.writerow(Row('f', 'g')) == 5
++assert sink.lines == ['a,b\r\n', 'c\r\n', 'd\r\n', 'e\r\n', 'f,g\r\n']
+ # Each row is written as it arrives, so the rows before a failing one stay written.
+ sink = Sink()
+ writer = csv.writer(sink)
+diff --git a/crates/monty/test_cases/json__dumps_formatting.py b/crates/monty/test_cases/json__dumps_formatting.py
+index 925b782f..da526202 100644
+--- a/crates/monty/test_cases/json__dumps_formatting.py
++++ b/crates/monty/test_cases/json__dumps_formatting.py
+@@ -1,4 +1,5 @@
+ import json
++from collections import namedtuple
+ 
+ # === indent edge cases ===
+ assert json.dumps([1, 2], indent=False) == '[\n1,\n2\n]'
+@@ -20,6 +21,8 @@ assert json.dumps([1, 2], separators=(' , ', ' : ')) == '[1 , 2]'
+ 
+ # === separators as list ===
+ assert json.dumps({'a': 1}, separators=[',', ':']) == '{"a":1}'
++Separators = namedtuple('Separators', 'item key')
++assert json.dumps({'a': 1}, separators=Separators(',', ':')) == '{"a":1}'
+ 
+ # === indent with explicit separators ===
+ assert json.dumps({'a': 1}, indent=2, separators=(',', ': ')) == '{\n  "a": 1\n}'
+diff --git a/crates/monty/tests/file_import.rs b/crates/monty/tests/file_import.rs
+index 8843b0b6..2453635d 100644
+--- a/crates/monty/tests/file_import.rs
++++ b/crates/monty/tests/file_import.rs
+@@ -228,7 +228,10 @@ fn a_submodule_is_asked_with_the_package_path() {
+         ("/proj/pkg/__init__.py", ""),
+         ("/proj/pkg/sub.py", "value = 3\n"),
+         ("/proj/pkg/other.py", "value = 4\n"),
+-        ("/proj/far/__init__.py", "__path__ = ['elsewhere']\n"),
++        (
++            "/proj/far/__init__.py",
++            "from collections import namedtuple\n__path__ = namedtuple('SearchPath', 'directory')('elsewhere')\n",
++        ),
+         ("/proj/elsewhere/mod.py", "value = 5\n"),
+     ];
+     let mut imports = Vec::new();
+diff --git a/crates/monty/tests/snapshots/heap_reader_compile_fail__mutation_in_map_closure.snap b/crates/monty/tests/snapshots/heap_reader_compile_fail__mutation_in_map_closure.snap
+index 635266c4..1ae240c2 100644
+--- a/crates/monty/tests/snapshots/heap_reader_compile_fail__mutation_in_map_closure.snap
++++ b/crates/monty/tests/snapshots/heap_reader_compile_fail__mutation_in_map_closure.snap
+@@ -26,14 +26,14 @@ note: this call may capture more lifetimes than intended, because Rust 2024 has
+ 142 | |             })
+     | |______________^
+ note: you could use a `use<...>` bound to explicitly specify captures, but argument-position `impl Trait`s are not nameable
+-   --> crates/monty/src/types/sequence.rs:33:35
++   --> crates/monty/src/types/sequence.rs:48:35
+     |
+- 33 |     pub(crate) fn map<T>(self, f: impl FnMut(&Value) -> T) -> impl DoubleEndedIterator<Item = T> + ExactSizeIterator {
++ 48 |     pub(crate) fn map<T>(self, f: impl FnMut(&Value) -> T) -> impl DoubleEndedIterator<Item = T> + ExactSizeIterator {
+     |                                   ^^^^^^^^^^^^^^^^^^^^^^^
+ help: use the precise capturing `use<...>` syntax to make the captures explicit
+-   --> crates/monty/src/types/sequence.rs:33:24
++   --> crates/monty/src/types/sequence.rs:48:24
+     |
+- 33 -     pub(crate) fn map<T>(self, f: impl FnMut(&Value) -> T) -> impl DoubleEndedIterator<Item = T> + ExactSizeIterator {
+- 33 +     pub(crate) fn map<T, U: FnMut(&Value) -> T>(self, f: U) -> impl DoubleEndedIterator<Item = T> + ExactSizeIterator + use<T, U> {
++ 48 -     pub(crate) fn map<T>(self, f: impl FnMut(&Value) -> T) -> impl DoubleEndedIterator<Item = T> + ExactSizeIterator {
++ 48 +     pub(crate) fn map<T, U: FnMut(&Value) -> T>(self, f: U) -> impl DoubleEndedIterator<Item = T> + ExactSizeIterator + use<T, U> {
+     |
+ For more information about this error, try `rustc --explain E0500`.
+diff --git a/docs/limitations/json.md b/docs/limitations/json.md
+index 93c420b9..1d2b776a 100644
+--- a/docs/limitations/json.md
++++ b/docs/limitations/json.md
+@@ -79,6 +79,8 @@ has its `write` attribute called synchronously, under the same restrictions as
+ Supported kwargs, with CPython semantics: `indent`, `sort_keys`,
+ `ensure_ascii`, `allow_nan`, `separators`, `skipkeys`, `default`.
+ 
++Monty accepts a list, tuple, or named tuple for `separators`. CPython can unpack other iterables as well.
++
+ `default` is called synchronously, with the restrictions of a synchronous call (see [classes.md](classes.md)): a
+ callback that calls an external function or does host I/O raises `NotImplementedError`.
+ A `default` that returns its own argument raises `ValueError: Circular reference detected` for a heap value, as in
+diff --git a/docs/limitations/language.md b/docs/limitations/language.md
+index 8e7082fb..ad33fc4a 100644
+--- a/docs/limitations/language.md
++++ b/docs/limitations/language.md
+@@ -33,22 +33,25 @@ any code runs.
+ 
+ - **Template strings (t-strings)** — PEP 750.
+ 
+-## Starred unpacking
++## Unpacking
+ 
+ Anything Monty can iterate may follow a `*`, matching CPython: `[*xs]`,
+ `(*xs,)`, `{*xs}`, `f(*xs)`, `a, b = xs` and `a, *b = xs` all accept whatever
+ `list(xs)` accepts.
+ 
+-One message divergence: passing a non-iterable to a call, `f(*1)`, reports
++Passing a non-iterable to a call, `f(*1)`, reports
+ `TypeError: Value after * must be an iterable, not int`, the same wording as a
+ list literal. CPython instead names the callable by its module-qualified
+ `__qualname__`: `__main__.f() argument after * must be an iterable, not int`,
+ and correspondingly `__main__.C.m()`, `__main__.<lambda>()` or
+ `__main__.outer.<locals>.inner()`. Monty has neither function `__qualname__`
+ nor module-qualified names (see the class-name note in [collections.md](collections.md)), so
+-it reports the generic form. Every other unpacking form matches CPython
+-exactly, except for the comprehension target restriction in
+-[comprehensions.md](comprehensions.md).
++it reports the generic form.
++
++Unpacking a named tuple into too few targets reports its total length, for example
++`ValueError: too many values to unpack (expected 1, got 2)`. CPython omits `got 2` for named tuples.
++
++See [comprehensions.md](comprehensions.md) for the comprehension target restriction.
+ 
+ ## Source nesting depth
+ 
+diff --git a/docs/limitations/modules.md b/docs/limitations/modules.md
+index d1f6691e..fd480033 100644
+--- a/docs/limitations/modules.md
++++ b/docs/limitations/modules.md
+@@ -162,6 +162,7 @@ Differences from CPython:
+     A module whose body raises is dropped from the cache, so the next import runs it again.
+ - Each submodule of a file package is its own `import` call for the dotted name (`pkg.sub`), searching the package's
+     `__path__` directories, joined to the working directory.
++    Monty reads lists, tuples, and named tuples for `__path__`. CPython also searches other iterable paths.
+     Only the first 32 directories of `__path__` are searched; later entries are ignored.
+     Relative imports (`from . import x`) are rejected, so a package that uses them raises
+     `ImportError: attempted relative import with no known parent package` when imported.
