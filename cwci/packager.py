@@ -1797,8 +1797,60 @@ def proven_zero_reward_repos(policy: dict | None = None) -> set[str]:
     return set(DEFAULT_PROVEN_ZERO_REWARD_REPOS) | {str(r).strip().casefold() for r in custom if str(r).strip()}
 
 
+_SLOW_POOL_REPO_RE = re.compile(
+    r"(?:kividb|qdrant|quinn|infinity|clickhouse|stacks-core|alloy|boxlite|immich|"
+    r"oxicloud|agent-browser|salvo|xerj|duckdb-rs|voltius|sdk-rust|fallow|gajae|"
+    r"celeborn|gitea|maestro|cherry-studio|polars|lance|tikv|databend|risingwave|greptimedb)",
+    re.I,
+)
+_SLOW_ECOSYSTEM_CAT_RE = re.compile(r"(?:rust|cargo|cpp|cmake|meson|clang|sanitizer|pyo3|ffi|wasm|jvm|gradle|maven)", re.I)
+
+
 def _is_heavy_compile_repo(repo: str) -> bool:
-    return bool(HEAVY_COMPILE_REPOS_RE.search(str(repo or "").strip()))
+    s = str(repo or "").strip()
+    return bool(HEAVY_COMPILE_REPOS_RE.search(s) or _SLOW_POOL_REPO_RE.search(s) or auditor.HEAVY_GUI_ELECTRON_TRAP_RE.search(s))
+
+
+def _is_slow_build_pool_row(row: dict, has_warm_sib: bool = False) -> bool:
+    """Classify unbuilt tasks into Fast-Env Hard Pool (Go/Python/TS or Warm-Sibling) vs Slow-Env Heavy Pool."""
+    repo = str(row.get("repository") or "").strip()
+    if auditor.HEAVY_GUI_ELECTRON_TRAP_RE.search(repo):
+        return True
+    if has_warm_sib and not HEAVY_COMPILE_REPOS_RE.search(repo):
+        return False
+    if _is_heavy_compile_repo(repo):
+        return True
+    cats_blob = " ".join(str(c) for c in (row.get("hard_categories") or ()))
+    if not has_warm_sib and _SLOW_ECOSYSTEM_CAT_RE.search(cats_blob):
+        return True
+    return False
+
+
+def _is_slow_eval_pool_candidate(repo: str, task_dir: Path, jobs_dir: Path, est_jobs: int = 0) -> bool:
+    """Classify `image_ready` eval tasks into Fast Pool (~6-14m nop->oracle) vs Slow Pool (heavy Rust/C++/JVM)."""
+    if _is_heavy_compile_repo(repo):
+        return True
+    nop_p = jobs_dir / "nop.json"
+    if nop_p.is_file():
+        try:
+            dur = float(read(nop_p).get("verifier_duration_sec") or 0.0)
+            if dur >= 540.0:
+                return True
+        except Exception:
+            pass
+    vspec_p = task_dir / "tests" / "verify_spec.json"
+    if vspec_p.is_file():
+        try:
+            vdoc = read(vspec_p)
+            jmap = vdoc.get("jobs") or {}
+            jcnt = sum(len(v) for v in jmap.values() if isinstance(v, list)) if isinstance(jmap, dict) else 0
+            probe_txt = json.dumps(vdoc.get("test_execution_probe") or {})
+            is_rust_or_cpp_or_jvm = any(ext in probe_txt for ext in (".rs\"", ".cpp\"", ".cc\"", ".java\"", ".kt\""))
+            if is_rust_or_cpp_or_jvm and jcnt >= 4:
+                return True
+        except Exception:
+            pass
+    return est_jobs >= 6 and est_jobs < 900
 
 
 def _has_sibling_image_ready(repo: str) -> bool:
@@ -2328,15 +2380,34 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
             if proxy_guard.error or (pending_rows and len(running) < effective_workers):
                 proxy_guard.check()
             while not proxy_guard.paused and len(running) < effective_workers and pending_rows:
-                # Enforce 20% heavy-compile slow-lane cap so fast TS/Python/Go/Java repos never starve behind
-                # 30-50 min Rust/C++ builds (if ONLY heavy repos remain, still allow up to max_heavy_compile).
-                has_fast_pending = any(not _is_heavy_compile_repo(item[0]["repository"]) for item in pending_rows)
-                if active_heavy >= max_heavy_compile:
-                    eligible_now = [item for item in pending_rows if not _is_heavy_compile_repo(item[0]["repository"])]
-                    if not eligible_now:
-                        break
+                # Dual-Pool Build Scheduler (`v917`):
+                #   - Main force (`effective_workers - max_heavy_compile` slots): Fast-Env High-Difficulty builds
+                #     (Go/Python/TS multi-gate/DB-sidecar OR Warm-Sibling incremental builds, 3-12 min)
+                #   - Reserved 1-2 Slow-Pool slots (`max_heavy_compile`): Cold Rust/C++/JVM hardcore builds
+                for _it in pending_rows:
+                    _rn = _it[0]["repository"]
+                    if _rn not in sibling_ready_cache:
+                        sibling_ready_cache[_rn] = _has_sibling_image_ready(_rn)
+                fast_build_rows = [
+                    item for item in pending_rows
+                    if not _is_slow_build_pool_row(item[0], sibling_ready_cache.get(item[0]["repository"], False))
+                ]
+                slow_build_rows = [
+                    item for item in pending_rows
+                    if _is_slow_build_pool_row(item[0], sibling_ready_cache.get(item[0]["repository"], False))
+                ]
+                has_fast_pending = bool(fast_build_rows)
+                fast_main_quota = max(1, effective_workers - max_heavy_compile)
+                if active_heavy >= max_heavy_compile and fast_build_rows:
+                    eligible_now = fast_build_rows
+                elif slow_build_rows and active_heavy == 0 and len(running) >= fast_main_quota:
+                    eligible_now = slow_build_rows
+                elif fast_build_rows:
+                    eligible_now = fast_build_rows
                 else:
-                    eligible_now = pending_rows
+                    if active_heavy >= max_heavy_compile and effective_workers > 1:
+                        break
+                    eligible_now = slow_build_rows
                 prio_set = hard_priority_repos(hard_policy)
                 max_non_prio = int(hard_policy.get("max_non_priority_build_slots", 0) or 0)
                 if max_non_prio > 0:
@@ -3328,9 +3399,12 @@ def run_eval_queue(cli, follow, workers=6):
                 prev_cpu = curr_cpu
             lpc = _load_per_cpu()
             throttle = read(STORE / "throttle.json") if (STORE / "throttle.json").is_file() else {}
-            manual_cap = max(1, min(workers, int(throttle.get("eval_workers", workers))))
-            min_ev = max(1, min(manual_cap, int(throttle.get("min_eval_workers", 4))))
-            effective_workers = min(manual_cap, _adaptive_worker_cap(workers, iowait_pct, lpc, min_workers=min_ev))
+            if throttle.get("drain_eval"):
+                effective_workers = 0
+            else:
+                manual_cap = max(1, min(workers, int(throttle.get("eval_workers", workers))))
+                min_ev = max(1, min(manual_cap, int(throttle.get("min_eval_workers", 4))))
+                effective_workers = min(manual_cap, _adaptive_worker_cap(workers, iowait_pct, lpc, min_workers=min_ev))
             if effective_workers != last_cap:
                 print(
                     f"[io-throttle] eval workers {last_cap} -> {effective_workers} "
@@ -3679,12 +3753,39 @@ def run_eval_queue(cli, follow, workers=6):
                     repo = read(lock).get("repository", "") if lock.is_file() else ""
                 if repo:
                     repo_load[repo] = repo_load.get(repo, 0) + 1
+            default_slow_eval = 2 if effective_workers >= 5 else 1
+            max_slow_eval_slots = max(
+                1,
+                min(max(1, effective_workers), int(throttle.get("max_slow_eval_slots", default_slow_eval))),
+            )
+            active_slow_eval = 0
+            for jobs_dir, _ in set(active) | inherited:
+                act_slug = jobs_dir.parents[1].name
+                act_task_dir = campaign / "tasks" / act_slug
+                act_repo = task_repo.get(jobs_dir) or (
+                    read(act_task_dir / "environment.lock.json").get("repository", "")
+                    if (act_task_dir / "environment.lock.json").is_file() else ""
+                )
+                if _is_slow_eval_pool_candidate(act_repo, act_task_dir, jobs_dir):
+                    active_slow_eval += 1
+
+            def _has_sidecar_svc(tdir: Path) -> bool:
+                vsp = tdir / "tests" / "verify_spec.json"
+                if not vsp.is_file():
+                    return False
+                try:
+                    vd = read(vsp)
+                    return bool(vd.get("service_image_overrides") or vd.get("service_images"))
+                except Exception:
+                    return False
+
             while len(active) + len(inherited) < effective_workers and candidates:
                 proven_zero_set = proven_zero_reward_repos()
                 candidates.sort(key=lambda item: (
                     item[5] == "nop",
-                    2 if auditor.HEAVY_GUI_ELECTRON_TRAP_RE.search(item[0]) else (0 if auditor.CLEAN_ENV_000_PROVEN_OR_SIBLING_RE.search(item[0]) else 1),
-                    item[5] == "nop" and item[0].casefold() not in proven_zero_set and item[1] < 3,
+                    2 if auditor.HEAVY_GUI_ELECTRON_TRAP_RE.search(item[0]) else (0 if (_has_sidecar_svc(Path(item[4])) or auditor.CLEAN_ENV_000_PROVEN_OR_SIBLING_RE.search(item[0])) else 1),
+                    not _has_sidecar_svc(Path(item[4])),
+                    item[5] == "nop" and item[0].casefold() not in proven_zero_set and item[1] < 2,
                     task_priorities.get(item[2], 1000),
                     item[0].casefold() in accepted_repos and item[0].casefold() not in proven_zero_set,
                     item[5] == "nop" and repo_load.get(item[0], 0) > 0 and item[0].casefold() not in proven_zero_set,
@@ -3693,13 +3794,41 @@ def run_eval_queue(cli, follow, workers=6):
                     repo_load.get(item[0], 0) if item[5] == "nop" else 0,
                     item[2],
                 ))
-                chosen_idx = 0
-                if any(c[5] != "nop" or repo_load.get(c[0], 0) < 2 for c in candidates):
-                    for idx_c, cand in enumerate(candidates):
+                fast_cands = [
+                    c for c in candidates
+                    if not _is_slow_eval_pool_candidate(c[0], Path(c[4]), c[6], c[1])
+                ]
+                slow_cands = [
+                    c for c in candidates
+                    if _is_slow_eval_pool_candidate(c[0], Path(c[4]), c[6], c[1])
+                ]
+                fast_eval_main_quota = max(1, effective_workers - max_slow_eval_slots)
+                # Dual-Pool Eval Scheduler (`v917`):
+                #  1. Fast `oracle` (already passed `nop` in fast pool) ALWAYS runs immediately;
+                #  2. Main force (`effective_workers - max_slow_eval_slots` slots) runs Fast High-Difficulty `image_ready`;
+                #  3. Reserve 1-2 background slots (`max_slow_eval_slots`) for Slow Heavy `image_ready` without starving either pool.
+                fast_oracles = [c for c in fast_cands if c[5] != "nop"]
+                if fast_oracles:
+                    pool_cands = fast_oracles
+                elif active_slow_eval >= max_slow_eval_slots and fast_cands:
+                    pool_cands = fast_cands
+                elif slow_cands and active_slow_eval == 0 and (len(active) + len(inherited)) >= fast_eval_main_quota:
+                    pool_cands = slow_cands
+                elif fast_cands:
+                    pool_cands = fast_cands
+                else:
+                    pool_cands = slow_cands
+
+                chosen = pool_cands[0]
+                if any(c[5] != "nop" or repo_load.get(c[0], 0) < 2 for c in pool_cands):
+                    for cand in pool_cands:
                         if cand[5] != "nop" or repo_load.get(cand[0], 0) < 2:
-                            chosen_idx = idx_c
+                            chosen = cand
                             break
-                repo, _, _, key, target, agent, jobs = candidates.pop(chosen_idx)
+                candidates.remove(chosen)
+                repo, est_j, _, key, target, agent, jobs = chosen
+                if _is_slow_eval_pool_candidate(repo, Path(target), jobs, est_j):
+                    active_slow_eval += 1
                 active[key] = pool.submit(execute, target, agent, jobs, cli)
                 repo_load[repo] = repo_load.get(repo, 0) + 1
             save(campaign/"evaluation-status.json", dict(updated=time.time(), workers=workers,

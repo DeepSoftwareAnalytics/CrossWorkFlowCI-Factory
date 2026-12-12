@@ -2004,6 +2004,13 @@ jobs:
                 self.assertEqual(narrowed_spec["workflows"], ["ci.yml"])
                 self.assertEqual(narrowed_spec["jobs"], {"ci.yml": ["detect-changes", "unit-test"]})
 
+                # v917: Dual-Pool (Fast High-Difficulty Main Force + Reserved 1-2 Slow-Pool Slots)
+                self.assertFalse(packager._is_slow_build_pool_row({"repository": "riverqueue/river", "hard_categories": ["db_sidecar"]}, has_warm_sib=False))
+                self.assertTrue(packager._is_slow_build_pool_row({"repository": "kividbio/kividb", "hard_categories": ["rust"]}, has_warm_sib=False))
+                self.assertFalse(packager._is_slow_build_pool_row({"repository": "custom-rs/fast-crate", "hard_categories": ["rust"]}, has_warm_sib=True))
+                self.assertTrue(packager._is_slow_eval_pool_candidate("qdrant/qdrant", task_demo, td_p))
+                self.assertFalse(packager._is_slow_eval_pool_candidate("ag2ai/faststream", task_demo, td_p))
+
 
 if __name__ == "__main__":
     import unittest
