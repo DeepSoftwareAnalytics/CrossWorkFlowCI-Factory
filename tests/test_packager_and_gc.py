@@ -1870,6 +1870,12 @@ jobs:
                 "error: could not download file from 'https://static.rust-lang.org/dist/channel-rust-stable.toml.sha256'"
             )
             self.assertIn("rustup:channel-components:stable", rsn_rs_ch)
+            _, cmds_cfetch, rsn_cfetch = gha_packager._deterministic_missing_dep_repair(
+                "Run cargo test --test '*' --features tests-features,rusqlite\n"
+                "error: failed to download `ahash v0.8.17`\n"
+                "  attempting to make an HTTP request, but --offline was specified\n"
+            )
+            self.assertIn("cargo:offline-submanifest-fetch", rsn_cfetch)
             # v893: workflow-YAML generic setup replay, UV_CACHE_DIR persistence, generic cargo-<subcmd> & cp3XX uv repair, and hardcoded test-network pre-filter
             self.assertIn("PY_GENERIC_WF_REPLAY", rec_src_v890)
             self.assertIn("UV_CACHE_DIR=/opt/eco-cache/uv", rec_src_v890)

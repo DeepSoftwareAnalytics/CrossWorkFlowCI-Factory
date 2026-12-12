@@ -4357,6 +4357,9 @@ if command -v rustup >/dev/null 2>&1; then
       (curl -fsSL --http1.1 --retry 5 --retry-all-errors --retry-delay 2 --max-time 90 https://github.com/taiki-e/cargo-llvm-cov/releases/latest/download/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz | tar -xz -C /root/.cargo/bin && chmod +x /root/.cargo/bin/cargo-llvm-cov && ln -sf /root/.cargo/bin/cargo-llvm-cov /usr/local/bin/cargo-llvm-cov && ln -sf /root/.cargo/bin/cargo-llvm-cov /root/.install-action/bin/cargo-llvm-cov) || (curl -fsSL --http1.1 --retry 4 --retry-all-errors --retry-delay 2 --max-time 90 https://github.com/taiki-e/cargo-llvm-cov/releases/latest/download/cargo-llvm-cov-x86_64-unknown-linux-musl.tar.gz | tar -xz -C /root/.cargo/bin && chmod +x /root/.cargo/bin/cargo-llvm-cov && ln -sf /root/.cargo/bin/cargo-llvm-cov /usr/local/bin/cargo-llvm-cov && ln -sf /root/.cargo/bin/cargo-llvm-cov /root/.install-action/bin/cargo-llvm-cov) || (timeout 240 cargo install --locked cargo-llvm-cov || true)
     fi
   fi
+  for _cmf in $(find /_rec/repo -maxdepth 3 -name Cargo.toml -not -path '*/target/*' -not -path '*/.git/*' -not -path '*/examples/*' 2>/dev/null | head -n 12); do
+    timeout 180 cargo fetch --manifest-path "$_cmf" 2>/dev/null || true
+  done
 fi
 if command -v python3 >/dev/null 2>&1 && find /_rec/repo -maxdepth 2 -not -path '*/examples/*' -not -path '*/docs/*' \\( -name pyproject.toml -o -name requirements.txt -o -name setup.py \\) 2>/dev/null | grep -q .; then
   mkdir -p /opt/wheels /opt/pip-cache
@@ -7151,6 +7154,30 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         if hack_cmd not in cmds:
             cmds.append(hack_cmd)
             reasons.append("cargo:hack")
+    if (
+        "attempting to make an HTTP request, but --offline was specified" in ci_log
+        or "location searched: crates.io index" in ci_log
+    ):
+        feat_sets = sorted({
+            m.group(1).strip()
+            for m in re.finditer(r"--features(?:=|\s+)([A-Za-z0-9_,-]+)", ci_log)
+            if m.group(1).strip()
+        })[:6]
+        feat_warm = "".join(
+            f"CARGO_NET_OFFLINE=false cargo metadata --features {shlex.quote(fs)} --format-version 1 >/dev/null 2>&1 || true; "
+            for fs in feat_sets
+        )
+        cargo_fetch_cmd = (
+            "export CARGO_NET_OFFLINE=false; "
+            "for _cmf in $(find . -maxdepth 3 -name Cargo.toml -not -path '*/target/*' -not -path '*/.git/*' 2>/dev/null | head -n 16); do "
+            "  cargo fetch --manifest-path \"$_cmf\" 2>/dev/null || true; "
+            "done; "
+            "cargo metadata --no-default-features --format-version 1 >/dev/null 2>&1 || true; "
+            + feat_warm
+        )
+        if cargo_fetch_cmd not in cmds:
+            cmds.append(cargo_fetch_cmd)
+            reasons.append("cargo:offline-submanifest-fetch")
     m_rust_named_chan = re.search(r"channel-rust-(stable|beta|nightly)\.toml", ci_log, re.I)
     if m_rust_named_chan:
         ch_name = m_rust_named_chan.group(1).lower()
