@@ -7525,7 +7525,7 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         q_npms = " ".join(shlex.quote(p) for p in (enotcached_pkgs or ["corepack"]))
         npm_cache_cmd = (
             f"mkdir -p /opt/npm-cache /root/.npm && "
-            f"NPM_CONFIG_OFFLINE=false npm_config_offline=false npm_config_prefer_offline=false "
+            f"export NPM_CONFIG_OFFLINE=false npm_config_offline=false npm_config_prefer_offline=false && "
             f"(npm cache add --cache=/opt/npm-cache --registry=https://registry.npmmirror.com {q_npms} || "
             f"npm cache add --cache=/opt/npm-cache --registry=https://registry.npmjs.org {q_npms}) && "
             f"(cp -rn /opt/npm-cache/_cacache /root/.npm/ 2>/dev/null || true)"
