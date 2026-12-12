@@ -2125,6 +2125,10 @@ def collect(*, publish=True):
         if item_ci_dur > 0:
             item["max_ci_job_duration_sec"] = round(item_ci_dur, 1)
         item["cross_arch_or_multimod"] = cross_arch_or_multimod
+        if HEAVY_GUI_ELECTRON_TRAP_RE.search(str(item.get("repository") or "")):
+            item["kickoff_priority"] = 5000
+        elif _is_clean_env_000_candidate(item):
+            item["kickoff_priority"] = 1 if CLEAN_ENV_000_PROVEN_OR_SIBLING_RE.search(str(item.get("repository") or "")) else 10
         repair_id = item["repository"].casefold() + "@" + item["right"]
         if repair_id not in accepted_keys:
             if min_priority_score > 0 and total_score < min_priority_score:
