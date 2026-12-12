@@ -21,6 +21,7 @@ import tempfile
 import threading
 import time
 
+import cwci.auditor as auditor
 from cwci.auditor import (
     STORE,
     accepted_task_count,
@@ -3038,6 +3039,20 @@ def run_eval_queue(cli, follow, workers=6):
                 last_cap = effective_workers
             ready_tasks = {}
             task_priorities = {}
+            live_img_map: dict[str, str] | None = None
+            try:
+                imgs_r = subprocess.run(
+                    ["docker", "images", "--no-trunc", "--format", "{{.Repository}}:{{.Tag}}\t{{.ID}}"],
+                    capture_output=True, text=True, timeout=30,
+                )
+                if imgs_r.returncode == 0:
+                    live_img_map = {}
+                    for _ln in imgs_r.stdout.splitlines():
+                        if "\t" in _ln:
+                            _t, _id = _ln.split("\t", 1)
+                            live_img_map[_t.strip()] = _id.strip()
+            except (OSError, subprocess.TimeoutExpired):
+                live_img_map = None
             for row in rows:
                 if is_pair_published_in_harbor_tasks(row):
                     continue
@@ -3057,42 +3072,49 @@ def run_eval_queue(cli, follow, workers=6):
                         and image.get("recipe") in ("workflow-plan", "gha-runner") and image.get("image")):
                     img_tag = image.get("tag") or image.get("image_tag")
                     if image.get("recipe") == "gha-runner" and img_tag:
-                        try:
-                            insp_r = subprocess.run(
-                                ["docker", "image", "inspect", "--format", "{{.Id}}", img_tag],
-                                capture_output=True, text=True, timeout=25,
-                            )
-                        except subprocess.TimeoutExpired:
-                            insp_r = None
-                        if insp_r is not None:
-                            if insp_r.returncode == 0:
-                                act_id = insp_r.stdout.strip()
-                                if act_id.startswith("sha256:") and act_id != image.get("image"):
-                                    logging.info("Syncing in-place repaired digest for %s (%s -> %s)", img_tag, str(image.get("image"))[:19], act_id[:19])
-                                    image["image"] = act_id
-                                    save(receipt, image)
-                            elif "no such image" in (insp_r.stderr or "").lower():
-                                acc_file = campaign / "accepted" / row["repository"].replace("/", "__") / (row["right"] + ".json")
-                                pair_pfx = row["repository"].lower().replace("/", "-") + "-" + row["wrong"][:8] + "-" + row["right"][:8]
-                                ev_root_chk = campaign / "evidence"
-                                has_post_adm = False
-                                st_mtime = receipt.stat().st_mtime
-                                if ev_root_chk.is_dir():
-                                    for adm_p in ev_root_chk.glob(f"{pair_pfx}*/evaluations/*/admission.json"):
-                                        try:
-                                            if adm_p.stat().st_mtime >= st_mtime - 5:
-                                                has_post_adm = True
-                                                break
-                                        except OSError:
-                                            pass
-                                if not acc_file.exists() and not has_post_adm:
-                                    bak_p = receipt.parent / f"status.json.orphan_missing_img_{int(time.time())}"
-                                    logging.warning("Auto-invalidating orphaned image_ready receipt for %s (missing Docker image %s) so image-build rebuilds it", image["pair"], img_tag)
+                        if live_img_map is not None:
+                            act_id = live_img_map.get(img_tag, "")
+                            img_missing = not act_id
+                        else:
+                            act_id = ""
+                            img_missing = False
+                            try:
+                                insp_r = subprocess.run(
+                                    ["docker", "image", "inspect", "--format", "{{.Id}}", img_tag],
+                                    capture_output=True, text=True, timeout=25,
+                                )
+                                if insp_r.returncode == 0:
+                                    act_id = insp_r.stdout.strip()
+                                elif "no such image" in (insp_r.stderr or "").lower():
+                                    img_missing = True
+                            except subprocess.TimeoutExpired:
+                                pass
+                        if act_id.startswith("sha256:") and act_id != image.get("image"):
+                            logging.info("Syncing in-place repaired digest for %s (%s -> %s)", img_tag, str(image.get("image"))[:19], act_id[:19])
+                            image["image"] = act_id
+                            save(receipt, image)
+                        elif img_missing:
+                            acc_file = campaign / "accepted" / row["repository"].replace("/", "__") / (row["right"] + ".json")
+                            pair_pfx = row["repository"].lower().replace("/", "-") + "-" + row["wrong"][:8] + "-" + row["right"][:8]
+                            ev_root_chk = campaign / "evidence"
+                            has_post_adm = False
+                            st_mtime = receipt.stat().st_mtime
+                            if ev_root_chk.is_dir():
+                                for adm_p in ev_root_chk.glob(f"{pair_pfx}*/evaluations/*/admission.json"):
                                     try:
-                                        receipt.replace(bak_p)
+                                        if adm_p.stat().st_mtime >= st_mtime - 5:
+                                            has_post_adm = True
+                                            break
                                     except OSError:
                                         pass
-                                    continue
+                            if not acc_file.exists() and not has_post_adm:
+                                bak_p = receipt.parent / f"status.json.orphan_missing_img_{int(time.time())}"
+                                logging.warning("Auto-invalidating orphaned image_ready receipt for %s (missing Docker image %s) so image-build rebuilds it", image["pair"], img_tag)
+                                try:
+                                    receipt.replace(bak_p)
+                                except OSError:
+                                    pass
+                                continue
                     pub_key = (image["pair"], image["image"])
                     if pub_key in skipped_publish:
                         continue
@@ -3130,10 +3152,14 @@ def run_eval_queue(cli, follow, workers=6):
                 if is_single_job_non_sidecar_task(task):
                     reclaimable.append((cfg, cfg["image"], False))
                     continue
-                base = subprocess.run(["docker", "image", "inspect", "--format", "{{.Id}}",
-                                       cfg["image_tag"]], capture_output=True, text=True)
-                if base.returncode or base.stdout.strip() != cfg["image"]:
-                    continue
+                if live_img_map is not None:
+                    if live_img_map.get(cfg["image_tag"]) != cfg["image"]:
+                        continue
+                else:
+                    base = subprocess.run(["docker", "image", "inspect", "--format", "{{.Id}}",
+                                           cfg["image_tag"]], capture_output=True, text=True)
+                    if base.returncode or base.stdout.strip() != cfg["image"]:
+                        continue
                 # Packages are frozen when published. Detect changes before reusing a receipt.
                 try:
                     stamp = tuple((p, p.stat().st_mtime_ns, p.stat().st_size)
