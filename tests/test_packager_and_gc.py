@@ -1208,7 +1208,7 @@ jobs:
         gp_src = (Path(__file__).resolve().parents[1] / "cwci" / "gha_packager.py").read_text(encoding="utf-8")
         self.assertIn("opportunistic pre-seal timed out after 240s; proceeding with recorded cache", gp_src)
         self.assertIn("-size +8M -delete", gp_src)
-        self.assertIn("ENV RUST_TEST_THREADS=8", gp_src)
+        self.assertIn("ENV RUST_TEST_THREADS=4", gp_src)
         self.assertIn("docker_commit_slots", gp_src)
         args = cli.build_parser().parse_args(["image-build", "--follow", "--boost", "--lane", "2", "--workers", "4"])
         self.assertTrue(args.boost)
