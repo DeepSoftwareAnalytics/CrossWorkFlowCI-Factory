@@ -1568,13 +1568,13 @@ CLEAN_ENV_000_PROVEN_OR_SIBLING_RE = re.compile(
 )
 
 
-def _is_clean_env_000_candidate(row: dict) -> bool:
-    """True when a candidate has clean-env (zero DB/service sidecars, non-GUI) AND >=2 empirical 0/0/0~0/0/1 signals."""
+def _clean_env_000_signal_count(row: dict) -> int:
+    """Count pure structural 0/0/0~0/0/1 difficulty signals on a clean-env (zero-sidecar, non-GUI) candidate."""
     repo = str(row.get("repository") or "")
     if HEAVY_GUI_ELECTRON_TRAP_RE.search(repo):
-        return False
+        return 0
     if bool(row.get("has_service_sidecar")) or bool(row.get("services")):
-        return False
+        return 0
     signals = 0
     if bool(row.get("multi_failed_jobs")) or len(row.get("workflows") or ()) >= 2 or _row_job_count(row) >= 2:
         signals += 1
@@ -1588,7 +1588,12 @@ def _is_clean_env_000_candidate(row: dict) -> bool:
         signals += 1
     if CLEAN_ENV_000_PROVEN_OR_SIBLING_RE.search(repo):
         signals += 1
-    return signals >= 2
+    return signals
+
+
+def _is_clean_env_000_candidate(row: dict) -> bool:
+    """True when a candidate has clean-env (zero DB/service sidecars, non-GUI) AND >=2 empirical 0/0/0~0/0/1 signals."""
+    return _clean_env_000_signal_count(row) >= 2
 
 
 def _fast_conversion_dispatch_bonus(row: dict) -> float:
@@ -2127,8 +2132,12 @@ def collect(*, publish=True):
         item["cross_arch_or_multimod"] = cross_arch_or_multimod
         if HEAVY_GUI_ELECTRON_TRAP_RE.search(str(item.get("repository") or "")):
             item["kickoff_priority"] = 5000
-        elif _is_clean_env_000_candidate(item):
-            item["kickoff_priority"] = 1 if CLEAN_ENV_000_PROVEN_OR_SIBLING_RE.search(str(item.get("repository") or "")) else 10
+        else:
+            _sig_cnt = _clean_env_000_signal_count(item)
+            if _sig_cnt >= 3:
+                item["kickoff_priority"] = 1
+            elif _sig_cnt == 2:
+                item["kickoff_priority"] = 10
         repair_id = item["repository"].casefold() + "@" + item["right"]
         if repair_id not in accepted_keys:
             if min_priority_score > 0 and total_score < min_priority_score:

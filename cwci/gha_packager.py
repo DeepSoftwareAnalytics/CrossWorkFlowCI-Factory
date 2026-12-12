@@ -207,9 +207,50 @@ GHA_UNFIXABLE_REPO_NET_FETCH_RE = re.compile(
     r"FetchContent_(?:Populate|MakeAvailable)|"
     r"(?:\./|bash\s+|sh\s+)(?:tools|ci|scripts)/[A-Za-z0-9_./-]+\.sh[^\n]*(?:curl|wget|github\.com)|"
     r"\.github/actions/[^\n]*git\s+(?:fetch|clone)\s+https://github\.com/|"
-    r"pyodide[^\n]*xbuildenv)",
+    r"pyodide[^\n]*xbuildenv|"
+    r"failed fetching info:\s*Get\s+\"https?://|"
+    r"Download error:\s*Failed to fetch [^\n]+ from https?://)",
     re.I,
 )
+
+_HARDCODED_TEST_NET_URL_RE = re.compile(
+    r"https?://(?:temporal\.download/|github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/releases/download/|"
+    r"objects\.githubusercontent\.com/|storage\.googleapis\.com/(?!golang|flutter))",
+    re.I,
+)
+_TEST_HTTP_MOCK_RE = re.compile(
+    r"\b(?:httptest\.NewServer|nock\(|responses\.add|respx\.|wiremock|msw|setupServer|Mock Transport|mock_get)\b",
+    re.I,
+)
+
+
+def _detect_prebuild_hardcoded_test_network(dest: Path) -> str | None:
+    """Detect unmocked hardcoded external binary/asset download URLs inside patched or target test files."""
+    patch_p = dest / "developer.patch"
+    if not patch_p.is_file():
+        return None
+    try:
+        ptxt = patch_p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    test_paths = [
+        ln.split(" b/", 1)[1].strip()
+        for ln in ptxt.splitlines()
+        if ln.startswith("diff --git ") and " b/" in ln
+        and re.search(r"(?:_test\.go$|test_[^/]+\.py$|_test\.py$|\.(?:test|spec)\.[cm]?[jt]sx?$|/tests?/)", ln)
+    ]
+    for rel in test_paths[:16]:
+        fp = dest / "right" / rel
+        if not fp.is_file():
+            continue
+        try:
+            content = fp.read_text(encoding="utf-8", errors="replace")[:131072]
+        except OSError:
+            continue
+        m = _HARDCODED_TEST_NET_URL_RE.search(content)
+        if m and not _TEST_HTTP_MOCK_RE.search(content):
+            return f"prebuild_hardcoded_runtime_network_in_tests ({rel}: {m.group(0)[:60]})"
+    return None
 
 
 class PrimaryRecordFailedError(RuntimeError):
@@ -755,6 +796,8 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
     if "python" in tools:
         py_ver = str(tools["python"])
         lines.append("echo '[cwci-gha-warm] Warming Python environment & wheels...'")
+        lines.append("export UV_CACHE_DIR=/opt/eco-cache/uv UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python PIP_CACHE_DIR=/opt/pip-cache")
+        lines.append("mkdir -p /opt/eco-cache/uv /opt/eco-cache/uv-python /opt/pip-cache /opt/wheels /root/.cache && ln -sfn /opt/eco-cache/uv /root/.cache/uv")
         lines.append(
             f"if [ ! -d /opt/venv ]; then "
             f"(command -v uv >/dev/null 2>&1 && UV_PYTHON_DOWNLOADS=automatic uv venv --seed --python {shlex.quote(py_ver)} /opt/venv) "
@@ -4426,7 +4469,138 @@ CWCI_GW
   (cd "$_gdir" && chmod +x ./gradlew && GRADLE_USER_HOME="${{GRADLE_USER_HOME:-/root/.gradle}}" timeout 240 ./gradlew --no-daemon --no-configuration-cache -I /tmp/cwci_gradle_warm.init.gradle cwciResolveAllDeps || true)
   rm -f /tmp/cwci_gradle_warm.init.gradle
 done
-(cd /_rec/repo && CWCI_IN_RECORD_ONCE=1 bash /_cwci_stage/warm-gha.sh) || {{ [ ! -f /_rec/repo/gradlew ] || exit 1; }}
+(cd /_rec/repo && UV_CACHE_DIR=/opt/eco-cache/uv UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python PIP_CACHE_DIR=/opt/pip-cache npm_config_cache=/opt/npm-cache PNPM_STORE_DIR=/opt/npm-cache/pnpm-store CWCI_IN_RECORD_ONCE=1 bash /_cwci_stage/warm-gha.sh) || {{ [ ! -f /_rec/repo/gradlew ] || exit 1; }}
+python3 - <<'PY_GENERIC_WF_REPLAY' 2>/dev/null || true
+import glob, os, re, shlex, subprocess, yaml
+
+os.makedirs("/opt/eco-cache/uv", exist_ok=True)
+os.makedirs("/opt/eco-cache/uv-python", exist_ok=True)
+os.makedirs("/opt/wheels", exist_ok=True)
+os.makedirs("/opt/npm-cache/pnpm-store", exist_ok=True)
+base_env = dict(
+    os.environ,
+    UV_OFFLINE="0",
+    PIP_NO_INDEX="0",
+    NPM_CONFIG_OFFLINE="false",
+    CARGO_NET_OFFLINE="false",
+    UV_CACHE_DIR="/opt/eco-cache/uv",
+    UV_PYTHON_INSTALL_DIR="/opt/eco-cache/uv-python",
+    PIP_CACHE_DIR="/opt/pip-cache",
+    npm_config_cache="/opt/npm-cache",
+    PNPM_STORE_DIR="/opt/npm-cache/pnpm-store",
+    XDG_CACHE_HOME="/root/.cache",
+)
+
+py_versions = set()
+install_tools = set()
+uv_sync_cmds = set()
+pip_specs = set()
+workdir_node_installs = set()
+go_install_cmds = set()
+
+for wf_p in sorted(glob.glob("/_cwci_stage/norm_wf/*.yml") + glob.glob("/_cwci_stage/norm_wf/*.yaml")):
+    try:
+        doc = yaml.safe_load(open(wf_p, encoding="utf-8", errors="replace")) or {{}}
+    except Exception:
+        continue
+    jobs = (doc.get("jobs") or {{}}) if isinstance(doc, dict) else {{}}
+    for jdef in jobs.values():
+        if not isinstance(jdef, dict):
+            continue
+        mat = ((jdef.get("strategy") or {{}}).get("matrix") or {{}})
+        if isinstance(mat, dict):
+            for mk, mv in mat.items():
+                if "python" in str(mk).lower() and isinstance(mv, list):
+                    for item in mv:
+                        m = re.match(r"^(3\\.\\d{{1,2}})", str(item).strip())
+                        if m:
+                            py_versions.add(m.group(1))
+            for inc in (mat.get("include") or ()):
+                if isinstance(inc, dict):
+                    for mk, mv in inc.items():
+                        if "python" in str(mk).lower():
+                            m = re.match(r"^(3\\.\\d{{1,2}})", str(mv).strip())
+                            if m:
+                                py_versions.add(m.group(1))
+        j_wd = str(((jdef.get("defaults") or {{}}).get("run") or {{}}).get("working-directory") or "").strip()
+        for st in (jdef.get("steps") or ()):
+            if not isinstance(st, dict):
+                continue
+            uses = str(st.get("uses") or "").strip()
+            with_d = st.get("with") if isinstance(st.get("with"), dict) else {{}}
+            if "setup-python" in uses or "setup-uv" in uses:
+                pv = str(with_d.get("python-version") or "").strip()
+                for m in re.finditer(r"\\b(3\\.\\d{{1,2}})\\b", pv):
+                    py_versions.add(m.group(1))
+            if "taiki-e/install-action" in uses or "cargo-install" in uses:
+                raw_t = str(with_d.get("tool") or with_d.get("crate") or "")
+                for tok in re.split(r"[,\\s]+", raw_t):
+                    clean_t = tok.split("@", 1)[0].strip()
+                    if re.fullmatch(r"[a-zA-Z0-9_-]{{2,40}}", clean_t):
+                        install_tools.add(clean_t)
+            run_s = str(st.get("run") or "")
+            wd = str(st.get("working-directory") or j_wd or ".").strip()
+            if "${{" not in wd:
+                full_wd = os.path.normpath(os.path.join("/_rec/repo", wd))
+                if full_wd.startswith("/_rec/repo") and os.path.isdir(full_wd):
+                    if re.search(r"\\b(?:pnpm\\s+install|npm\\s+(?:ci|install)|yarn(?:\\s+install)?|npx\\s+prisma\\s+generate|pnpm\\s+(?:exec\\s+)?prisma\\s+generate)\\b", run_s):
+                        workdir_node_installs.add(full_wd)
+            for ln in run_s.splitlines():
+                s = ln.strip()
+                if not s or "${{" in s:
+                    continue
+                for m_uv in re.finditer(r"\\buv\\s+sync\\b([^;&|\\n]*)", s):
+                    uv_sync_cmds.add(m_uv.group(1).strip())
+                for m_go in re.finditer(r"\\bgo\\s+install\\s+([A-Za-z0-9_./-]+@[A-Za-z0-9_.-]+)", s):
+                    go_install_cmds.add(m_go.group(1))
+                for m_ci in re.finditer(r"\\bcargo\\s+install\\s+(?:--locked\\s+)?([a-zA-Z0-9_-]{{2,40}})", s):
+                    if m_ci.group(1) not in ("--path", "--git", "--root"):
+                        install_tools.add(m_ci.group(1))
+                for m_pip in re.finditer(r"\\b(?:pip|pip3|uv\\s+pip)\\s+install\\s+([^;&|\\n]+)", s):
+                    args_s = m_pip.group(1)
+                    for tok in shlex.split(args_s) if "'" not in args_s and '"' not in args_s else args_s.split():
+                        if tok.startswith("-") or tok in (".", "./") or "/" in tok or "[" in tok:
+                            continue
+                        if re.match(r"^[A-Za-z0-9_.-]+(?:[=<>!~]+[A-Za-z0-9_.*+-]+)?$", tok):
+                            pip_specs.add(tok)
+
+# 1. Generic workflow-declared Rust / CLI tools (zero per-tool hardcoding)
+for tool in sorted(install_tools)[:8]:
+    bin_name = tool
+    if subprocess.run(["sh", "-c", f"command -v {{shlex.quote(bin_name)}}"], stdout=subprocess.DEVNULL).returncode == 0:
+        continue
+    url = f"https://github.com/taiki-e/{{tool}}/releases/latest/download/{{tool}}-x86_64-unknown-linux-gnu.tar.gz"
+    cmd = (
+        f"mkdir -p /usr/local/bin /usr/local/cargo/bin /root/.cargo/bin && "
+        f"(curl -fsSL -m 60 {{shlex.quote(url)}} | tar -xz -C /usr/local/bin 2>/dev/null || "
+        f"(command -v cargo >/dev/null 2>&1 && timeout 180 cargo install --locked {{shlex.quote(tool)}} --root /usr/local 2>/dev/null) || true) && "
+        f"([ -x /usr/local/bin/{{shlex.quote(bin_name)}} ] && cp -f /usr/local/bin/{{shlex.quote(bin_name)}} /usr/local/cargo/bin/ && cp -f /usr/local/bin/{{shlex.quote(bin_name)}} /root/.cargo/bin/ || true)"
+    )
+    subprocess.run(["bash", "-c", cmd], env=base_env, timeout=200)
+
+# 2. Generic workflow-declared Go tools
+for gspec in sorted(go_install_cmds)[:6]:
+    subprocess.run(["bash", "-c", f"command -v go >/dev/null 2>&1 && GOBIN=/usr/local/bin timeout 120 go install {{shlex.quote(gspec)}} || true"], env=base_env, timeout=130)
+
+# 3. Generic workflow-declared pip specs -> /opt/wheels
+if pip_specs:
+    subprocess.run(["bash", "-c", "python3 -m pip download -d /opt/wheels " + " ".join(shlex.quote(x) for x in sorted(pip_specs)[:20]) + " || true"], env=base_env, timeout=180)
+
+# 4. Generic workflow-declared Python versions x uv sync variants -> /opt/eco-cache/uv
+if os.path.isfile("/_rec/repo/uv.lock") or os.path.isfile("/_rec/repo/pyproject.toml"):
+    if subprocess.run(["sh", "-c", "command -v uv"], stdout=subprocess.DEVNULL).returncode == 0:
+        for pv in sorted(py_versions)[:4]:
+            subprocess.run(["uv", "python", "install", pv], env=base_env, timeout=150)
+            for extra_flags in (["--all-packages", "--all-extras", "--all-groups"], ["--all-packages", "--only-dev"], *[shlex.split(c) for c in sorted(uv_sync_cmds)[:3]]):
+                clean_f = [f for f in extra_flags if f != "--python"]
+                t_env = dict(base_env, UV_PROJECT_ENVIRONMENT=f"/tmp/_cwci_wfreplay_{{pv}}")
+                subprocess.run(["uv", "sync", "--python", pv, "--no-install-project", *clean_f], cwd="/_rec/repo", env=t_env, timeout=150)
+                subprocess.run(["rm", "-rf", f"/tmp/_cwci_wfreplay_{{pv}}"])
+
+# 5. Generic workflow-declared sub-directory Node/Prisma installs
+for nwd in sorted(workdir_node_installs)[:6]:
+    subprocess.run(["bash", "-c", "if [ -f pnpm-lock.yaml ] && command -v pnpm >/dev/null 2>&1; then pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.manage-package-manager-versions=false || true; pnpm install --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.manage-package-manager-versions=false || true; elif [ -f package-lock.json ]; then npm ci --ignore-scripts --cache /opt/npm-cache || true; fi"], cwd=nwd, env=base_env, timeout=150)
+PY_GENERIC_WF_REPLAY
 if find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' 2>/dev/null | grep -q . && command -v pnpm >/dev/null 2>&1; then
   for pdir in $(find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null | sort -u | head -n 6); do
     (cd "$pdir" && pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false timeout 180 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.manage-package-manager-versions=false || true)
@@ -6787,25 +6961,44 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
     if ("ERR_PNPM_NO_OFFLINE_TARBALL" in ci_log or "ERR_PNPM_NO_OFFLINE_META" in ci_log or "ERR_PNPM_LOCKFILE_CONFIG_MISMATCH" in ci_log) and pnpm_full_cmd not in cmds:
         cmds.append(pnpm_full_cmd)
         reasons.append("pnpm:offline-store+meta")
-    if "Failed to download `" in ci_log and (
+    if (
+        "Failed to download `" in ci_log
+        or "requested data wasn't found in the cache" in ci_log
+    ) and (
         "Network connectivity is disabled" in ci_log
         or "UV_OFFLINE" in ci_log
         or "uv sync" in ci_log
+        or "files.pythonhosted.org" in ci_log
     ):
+        req_pys = sorted({f"3.{m.group(1)}" for m in re.finditer(r"-cp3(\d{1,2})-", ci_log) if 9 <= int(m.group(1)) <= 14})
+        py_loop_sh = ""
+        if req_pys:
+            py_str = " ".join(req_pys)
+            py_loop_sh = (
+                f" && for _rpv in {py_str}; do "
+                "(UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python timeout 120 uv python install \"$_rpv\" || true); "
+                "for _ul in $(find /tmp/inc_work -maxdepth 4 \\( -name uv.lock -o -name pyproject.toml \\) -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 6); do "
+                "(cd \"$(dirname \"$_ul\")\" && ("
+                "UV_PROJECT_ENVIRONMENT=\"/tmp/_uv_inc_${_rpv}\" UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 180 uv sync --python \"$_rpv\" --all-packages --all-extras --all-groups --no-install-project || true; "
+                "UV_PROJECT_ENVIRONMENT=\"/tmp/_uv_inc_${_rpv}\" UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 180 uv sync --python \"$_rpv\" --all-packages --only-dev --no-install-project || true; "
+                "rm -rf \"/tmp/_uv_inc_${_rpv}\")); done; done"
+            )
         uv_warm_cmd = (
-            "mkdir -p /opt/eco-cache/uv /root/.cache && "
+            "mkdir -p /opt/eco-cache/uv /opt/eco-cache/uv-python /root/.cache && "
             "([ -d /root/.cache/uv ] && [ ! -L /root/.cache/uv ] && cp -an /root/.cache/uv/. /opt/eco-cache/uv/ 2>/dev/null || true; "
             "[ ! -L /root/.cache/uv ] && rm -rf /root/.cache/uv || true) && "
             "ln -sfn /opt/eco-cache/uv /root/.cache/uv && "
             "for _ul in $(find /tmp/inc_work -maxdepth 4 \\( -name uv.lock -o -name pyproject.toml \\) -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 8); do "
             "(cd \"$(dirname \"$_ul\")\" && ("
             "UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 180 uv sync --all-packages --all-extras --all-groups --no-install-project || "
+            "UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 180 uv sync --all-packages --only-dev --no-install-project || "
             "UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 180 uv sync --dev --frozen --no-install-project || "
             "UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 180 uv sync || true)) && rm -rf \"$(dirname \"$_ul\")/.venv\" 2>/dev/null || true; done"
+            + py_loop_sh
         )
         if uv_warm_cmd not in cmds:
             cmds.append(uv_warm_cmd)
-            reasons.append("uv:offline-wheel-cache")
+            reasons.append("uv:offline-wheel-cache" + (f":{','.join(req_pys)}" if req_pys else ""))
     if "available for offline mode" in ci_log:
         gradle_warm_cmd = (
             "if [ -f /tmp/inc_work/gradlew ] && command -v java >/dev/null 2>&1; then "
@@ -6955,6 +7148,20 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         if tc_alias_cmd not in cmds:
             cmds.append(tc_alias_cmd)
             reasons.append(f"rustup:toolchain-alias:{req_rv}")
+    for m_csub in re.finditer(r"error:\s*no such command:\s*[`'\"]?([a-zA-Z0-9_-]{2,32})[`'\"]?\b", ci_log, re.I):
+        csub = m_csub.group(1).strip().lower()
+        if csub in ("nextest", "hack", "fmt", "clippy"):
+            continue
+        crate_bin = f"cargo-{csub}"
+        gen_cargo_cmd = (
+            f"mkdir -p /usr/local/bin /usr/local/cargo/bin /root/.cargo/bin && "
+            f"(curl -fsSL -m 90 https://github.com/taiki-e/{crate_bin}/releases/latest/download/{crate_bin}-x86_64-unknown-linux-gnu.tar.gz | tar -xz -C /usr/local/bin 2>/dev/null || "
+            f"CARGO_NET_OFFLINE=false timeout 240 cargo install --locked {crate_bin} --root /usr/local 2>/dev/null || true) && "
+            f"([ -x /usr/local/bin/{crate_bin} ] && cp -f /usr/local/bin/{crate_bin} /usr/local/cargo/bin/ && cp -f /usr/local/bin/{crate_bin} /root/.cargo/bin/ || true)"
+        )
+        if gen_cargo_cmd not in cmds:
+            cmds.append(gen_cargo_cmd)
+            reasons.append(f"cargo:{csub}")
     if "waitUntilGone(" in ci_log and "termination.process.test" in ci_log:
         pid1_reap_cmd = (
             "cat > /usr/local/bin/tail <<'CWCI_PID1_TAIL_SHIM'\n"
@@ -7605,6 +7812,18 @@ def build_gha_image(
                     )
                     save(receipt, out)
                     return out
+
+    # Pre-Build Unmocked Hardcoded Runtime Network URL Elimination (zero wasted eval slots on online-only tests)
+    _hc_net_reason = _detect_prebuild_hardcoded_test_network(dest)
+    if _hc_net_reason:
+        out = dict(
+            pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
+            recipe="gha-runner", state="filtered_out", gha_prefiltered_v6=True,
+            reason=_hc_net_reason,
+            updated=time.time(),
+        )
+        save(receipt, out)
+        return out
 
     # Pre-Build Timing-Assertion Flake Elimination (#46 early filter: 0s wasted on sub-second wall-clock race flakes)
     _pre_patch_txt = (dest / "developer.patch").read_text(encoding="utf-8", errors="replace") if (dest / "developer.patch").is_file() else ""

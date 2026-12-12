@@ -1844,6 +1844,28 @@ jobs:
             self.assertIn("cargo-hack-x86_64-unknown-linux-gnu.tar.gz", rec_src_v890)
             self.assertIn("schema.prisma", rec_src_v890)
             self.assertIn("/dev/shm/cwci-gha-stage-", rec_src_v890)
+            # v893: workflow-YAML generic setup replay, UV_CACHE_DIR persistence, generic cargo-<subcmd> & cp3XX uv repair, and hardcoded test-network pre-filter
+            self.assertIn("PY_GENERIC_WF_REPLAY", rec_src_v890)
+            self.assertIn("UV_CACHE_DIR=/opt/eco-cache/uv", rec_src_v890)
+            _, cmds_uv312, rsn_uv312 = gha_packager._deterministic_missing_dep_repair(
+                "cause: Network connectivity is disabled, but the requested data wasn't found in the cache:\n"
+                "  https://files.pythonhosted.org/packages/.../mypy-2.1.0-cp312-cp312-manylinux2014_x86_64.whl\n"
+                "error: no such command: `insta`\n"
+            )
+            self.assertIn("uv:offline-wheel-cache:3.12", rsn_uv312)
+            self.assertIn("cargo:insta", rsn_uv312)
+            self.assertTrue(gha_packager.GHA_UNFIXABLE_REPO_NET_FETCH_RE.search('failed fetching info: Get "https://temporal.download/cli/v1.6.1"'))
+            from cwci import auditor
+            brand_new_struct_000 = {
+                "repository": "unseen-org/unseen-compiler",
+                "multi_failed_jobs": True,
+                "fail_streak": 4,
+                "non_test_files_count": 6,
+                "non_test_lines_count": 240,
+                "has_service_sidecar": False,
+                "services": [],
+            }
+            self.assertGreaterEqual(auditor._clean_env_000_signal_count(brand_new_struct_000), 3)
 
 
 if __name__ == "__main__":
