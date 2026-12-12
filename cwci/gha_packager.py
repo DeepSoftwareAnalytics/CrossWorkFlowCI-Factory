@@ -9022,7 +9022,7 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
                 raw_gha_jobs = stripped_jobs
         eff_gha_wfs = [w for w in (receipt.get("gha_workflows") or []) if w in raw_gha_jobs] or list(raw_gha_jobs.keys())
         _kept_job_cnt = sum(len(v) for v in raw_gha_jobs.values() if isinstance(v, list))
-        _def_vsec = max(4560, int(MAX_VERIFIER_SEC - 120)) if _kept_job_cnt >= 2 else int(max(1800, MAX_VERIFIER_SEC - 120))
+        _def_vsec = 1200 if _kept_job_cnt >= 2 else 900
         _inner_vsec = int(receipt.get("verifier_timeout_sec") or _rep_ovr.get("verifier_timeout_sec") or _def_vsec)
         _vpar = int(receipt.get("verifier_parallel") or _rep_ovr.get("verifier_parallel") or 4)
         verify_spec: dict[str, Any] = {

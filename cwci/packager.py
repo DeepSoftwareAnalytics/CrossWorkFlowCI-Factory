@@ -2857,7 +2857,7 @@ def _run_direct_gha_verifier_trial(task: Path, harbor_agent: str, agent: str, jo
         toml_ver_sec = float((tdoc.get("verifier") or {}).get("timeout_sec") or 4800.0)
     except Exception:
         pass
-    ver_timeout = int(max(600.0, min(toml_ver_sec, 5400.0)))
+    ver_timeout = int(max(600.0, min(toml_ver_sec, float(os.environ.get("CWCI_FAST_VERIFIER_MAX_SEC", "1080") or 1080))))
 
     trial_name = f"{task_p.name[:32]}__fast{harbor_agent}{int(time.time() * 1000) % 100000:05d}"
     trial_dir = (job / trial_name).resolve()
@@ -2895,19 +2895,28 @@ def _run_direct_gha_verifier_trial(task: Path, harbor_agent: str, agent: str, jo
     if fail_repo_host is not None:
         extra_fast_mounts.extend(["-v", f"{fail_repo_host}:/fail_repo:ro"])
 
-    if (
-        harbor_agent == "oracle"
-        and os.environ.get("CWCI_FAST_ORACLE_SKIP_PROBE", "1").strip().lower() not in ("0", "false", "no")
-    ):
-        try:
-            spec_doc = json.loads((tests_dir / "verify_spec.json").read_text(encoding="utf-8"))
-            if not spec_doc.get("allow_workflow_edits") and spec_doc.get("always_run_test_probe"):
-                fast_spec_doc = dict(spec_doc, always_run_test_probe=False)
-                fast_spec_p = trial_dir / "fast_verify_spec.json"
-                fast_spec_p.write_text(json.dumps(fast_spec_doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-                extra_fast_mounts.extend(["-v", f"{fast_spec_p}:/tmp/fast_verify_spec.json:ro"])
-        except Exception:
-            pass
+    max_inner_sec = int(os.environ.get("CWCI_FAST_INNER_TIMEOUT_SEC", "900") or 900)
+    try:
+        spec_doc = json.loads((tests_dir / "verify_spec.json").read_text(encoding="utf-8"))
+        fast_spec_doc = dict(spec_doc)
+        spec_changed = False
+        if int(fast_spec_doc.get("timeout_sec") or 0) > max_inner_sec:
+            fast_spec_doc["timeout_sec"] = max_inner_sec
+            spec_changed = True
+        if (
+            harbor_agent == "oracle"
+            and os.environ.get("CWCI_FAST_ORACLE_SKIP_PROBE", "1").strip().lower() not in ("0", "false", "no")
+            and not fast_spec_doc.get("allow_workflow_edits")
+            and fast_spec_doc.get("always_run_test_probe")
+        ):
+            fast_spec_doc["always_run_test_probe"] = False
+            spec_changed = True
+        if spec_changed:
+            fast_spec_p = trial_dir / "fast_verify_spec.json"
+            fast_spec_p.write_text(json.dumps(fast_spec_doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            extra_fast_mounts.extend(["-v", f"{fast_spec_p}:/tmp/fast_verify_spec.json:ro"])
+    except Exception:
+        pass
 
     fast_entry_sh = (
         "set -euo pipefail; "
