@@ -1,0 +1,1054 @@
+diff --git a/internal/maintenance/job_rescuer_test.go b/internal/maintenance/job_rescuer_test.go
+index b5d40f8..1903295 100644
+--- a/internal/maintenance/job_rescuer_test.go
++++ b/internal/maintenance/job_rescuer_test.go
+@@ -7,6 +7,7 @@ import (
+ 	"math"
+ 	"sync/atomic"
+ 	"testing"
++	"testing/synctest"
+ 	"time"
+ 
+ 	"github.com/stretchr/testify/require"
+@@ -77,6 +78,14 @@ func (p *SimpleClientRetryPolicy) NextRetry(job *rivertype.JobRow) time.Time {
+ 	return job.AttemptedAt.Add(timeutil.SecondsAsDuration(retrySeconds))
+ }
+ 
++type jobRescuerExecutorMock struct {
++	riverdriver.Executor
++}
++
++func (e *jobRescuerExecutorMock) JobGetStuck(context.Context, *riverdriver.JobGetStuckParams) ([]*rivertype.JobRow, error) {
++	return nil, nil
++}
++
+ type jobRescuerPilotSpy struct {
+ 	riverpilot.StandardPilot
+ 
+@@ -359,16 +368,38 @@ func TestJobRescuer(t *testing.T) {
+ 	t.Run("CustomizableInterval", func(t *testing.T) {
+ 		t.Parallel()
+ 
+-		cleaner, _ := setup(t)
+-		cleaner.Config.Interval = 1 * time.Microsecond
+-
+-		require.NoError(t, cleaner.Start(ctx))
+-
+-		// This should trigger ~immediately every time:
+-		for i := range 5 {
+-			t.Logf("Iteration %d", i)
+-			cleaner.TestSignals.FetchedBatch.WaitOrTimeout()
+-		}
++		synctest.Test(t, func(t *testing.T) {
++			// Keep database I/O out of the fake-clock test so each interval runs
++			// only when time advances, without overflowing either test signal.
++			const interval = time.Minute
++			rescuer := NewRescuer(riversharedtest.BaseServiceArchetype(t), &JobRescuerConfig{
++				ClientRetryPolicy: &SimpleClientRetryPolicy{},
++				Interval:          interval,
++				WorkUnitFactoryFunc: func(string) workunit.WorkUnitFactory {
++					return nil
++				},
++			}, &jobRescuerExecutorMock{})
++			rescuer.StaggerStartupDisable(true)
++			rescuer.TestSignals.Init(t)
++			t.Cleanup(rescuer.Stop)
++
++			require.NoError(t, rescuer.Start(ctx))
++			synctest.Wait()
++			rescuer.TestSignals.FetchedBatch.WaitOrTimeout()
++			rescuer.TestSignals.UpdatedBatch.WaitOrTimeout()
++
++			for range 5 {
++				time.Sleep(interval - time.Nanosecond)
++				synctest.Wait()
++				rescuer.TestSignals.FetchedBatch.RequireEmpty()
++				rescuer.TestSignals.UpdatedBatch.RequireEmpty()
++
++				time.Sleep(time.Nanosecond)
++				synctest.Wait()
++				rescuer.TestSignals.FetchedBatch.WaitOrTimeout()
++				rescuer.TestSignals.UpdatedBatch.WaitOrTimeout()
++			}
++		})
+ 	})
+ 
+ 	t.Run("StopsImmediately", func(t *testing.T) {
+diff --git a/riverdriver/riverdrivertest/job_insert.go b/riverdriver/riverdrivertest/job_insert.go
+index 7bcf436..690e094 100644
+--- a/riverdriver/riverdrivertest/job_insert.go
++++ b/riverdriver/riverdrivertest/job_insert.go
+@@ -212,6 +212,62 @@ func exerciseJobInsert[TTx any](ctx context.Context, t *testing.T,
+ 			}
+ 		})
+ 
++		t.Run("MixedNewAndDuplicateJobs", func(t *testing.T) {
++			t.Parallel()
++
++			exec, _ := setup(ctx, t)
++
++			params := &riverdriver.JobInsertFastManyParams{}
++			for i := range 6 {
++				params.Jobs = append(params.Jobs, &riverdriver.JobInsertFastParams{
++					EncodedArgs: []byte(fmt.Sprintf(`{"index":%d}`, i)),
++					Kind:        "test_kind", MaxAttempts: 25, Metadata: []byte(fmt.Sprintf(`{"index":%d}`, i)),
++					Priority: 1, Queue: "default", State: rivertype.JobStateAvailable, Tags: []string{},
++				})
++			}
++			for _, i := range []byte{0, 2, 4} {
++				// Include bytes that aren't UTF-8 and differ only after a NUL.
++				params.Jobs[i].UniqueKey = []byte{0xff, 0x00, i, 0x80}
++				params.Jobs[i].UniqueStates = 0xff
++			}
++			params.Jobs[3].UniqueKey = params.Jobs[0].UniqueKey
++			params.Jobs[3].UniqueStates = 1 << 2 // Inactive for an available job.
++
++			// Seed in reverse order, so returning rows sorted by ID would be wrong.
++			seed, err := exec.JobInsertFastMany(ctx, &riverdriver.JobInsertFastManyParams{
++				Jobs: []*riverdriver.JobInsertFastParams{params.Jobs[4], params.Jobs[0]},
++			})
++			require.NoError(t, err)
++			results, err := exec.JobInsertFastMany(ctx, params)
++			require.NoError(t, err)
++			require.Len(t, results, len(params.Jobs))
++			require.Equal(t, seed[1].Job.ID, results[0].Job.ID)
++			require.Equal(t, seed[0].Job.ID, results[4].Job.ID)
++			for i, result := range results {
++				require.Equal(t, i == 0 || i == 4, result.UniqueSkippedAsDuplicate)
++				require.JSONEq(t, string(params.Jobs[i].EncodedArgs), string(result.Job.EncodedArgs))
++				require.Equal(t, params.Jobs[i].UniqueKey, result.Job.UniqueKey)
++				stored, err := exec.JobGetByID(ctx, &riverdriver.JobGetByIDParams{ID: result.Job.ID})
++				require.NoError(t, err)
++				for _, job := range []*rivertype.JobRow{result.Job, stored} {
++					metadata, err := sjson.DeleteBytes(job.Metadata, riverdriver.UniqueInsertMetadataKey)
++					require.NoError(t, err)
++					require.JSONEq(t, string(params.Jobs[i].Metadata), string(metadata))
++				}
++			}
++
++			// No new IDs are generated when every job conflicts.
++			duplicates, err := exec.JobInsertFastMany(ctx, &riverdriver.JobInsertFastManyParams{
++				Jobs: []*riverdriver.JobInsertFastParams{params.Jobs[4], params.Jobs[2], params.Jobs[0]},
++			})
++			require.NoError(t, err)
++			require.Len(t, duplicates, 3)
++			for i, original := range []int{4, 2, 0} {
++				require.True(t, duplicates[i].UniqueSkippedAsDuplicate)
++				require.Equal(t, results[original].Job.ID, duplicates[i].Job.ID)
++			}
++		})
++
+ 		t.Run("UniqueConflict", func(t *testing.T) {
+ 			t.Parallel()
+ 
+diff --git a/riverdriver/rivermysql/internal/dbbatch/job_insert.sql b/riverdriver/rivermysql/internal/dbbatch/job_insert.sql
+index 1df99f9..40879ba 100644
+--- a/riverdriver/rivermysql/internal/dbbatch/job_insert.sql
++++ b/riverdriver/rivermysql/internal/dbbatch/job_insert.sql
+@@ -1,13 +1,13 @@
+ INSERT INTO /* TEMPLATE: schema */river_job (
+     id, args, created_at, kind, max_attempts, metadata, priority, queue,
+-    scheduled_at, state, tags, unique_states
++    scheduled_at, state, tags, unique_key, unique_states
+ )
+ SELECT
+     batch.id, CAST(batch.args AS JSON),
+     COALESCE(batch.created_at, CONVERT_TZ(NOW(6), @@session.time_zone, '+00:00')),
+     batch.kind, batch.max_attempts, CAST(batch.metadata AS JSON), batch.priority, batch.queue,
+     COALESCE(batch.scheduled_at, CONVERT_TZ(NOW(6), @@session.time_zone, '+00:00')),
+-    batch.state, CAST(batch.tags AS JSON), NULLIF(batch.unique_states, 0)
++    batch.state, CAST(batch.tags AS JSON), UNHEX(NULLIF(batch.unique_key, '')), NULLIF(batch.unique_states, 0)
+ FROM JSON_TABLE(?, '$[*]' COLUMNS (
+     ordinal FOR ORDINALITY,
+     id BIGINT PATH '$.id' ERROR ON ERROR,
+@@ -21,6 +21,9 @@ FROM JSON_TABLE(?, '$[*]' COLUMNS (
+     scheduled_at DATETIME(6) PATH '$.scheduled_at' ERROR ON ERROR,
+     state LONGTEXT CHARACTER SET utf8mb4 PATH '$.state' ERROR ON ERROR,
+     tags LONGTEXT CHARACTER SET utf8mb4 PATH '$.tags' ERROR ON ERROR,
++    unique_active BOOLEAN PATH '$.unique_active' ERROR ON ERROR,
++    unique_key LONGTEXT PATH '$.unique_key' ERROR ON ERROR,
+     unique_states INT PATH '$.unique_states' ERROR ON ERROR
+ )) AS batch
+-ORDER BY batch.ordinal;
++ORDER BY batch.ordinal
++/* TEMPLATE: on_duplicate_key */;
+diff --git a/riverdriver/rivermysql/internal/dbbatch/job_insert_upsert.sql b/riverdriver/rivermysql/internal/dbbatch/job_insert_upsert.sql
+new file mode 100644
+index 0000000..2abfbf0
+--- /dev/null
++++ b/riverdriver/rivermysql/internal/dbbatch/job_insert_upsert.sql
+@@ -0,0 +1,20 @@
++-- MySQL cannot target a particular unique index. Only accept a conflict when
++-- both rows enforce River uniqueness for the same key. An invalid JSON document
++-- makes unrelated conflicts fail atomically, including outside strict SQL mode.
++ON DUPLICATE KEY UPDATE id = IF(
++    batch.unique_active
++    AND river_job.unique_key = UNHEX(batch.unique_key)
++    AND CASE river_job.state
++        WHEN 'available' THEN river_job.unique_states & (1 << 0)
++        WHEN 'cancelled' THEN river_job.unique_states & (1 << 1)
++        WHEN 'completed' THEN river_job.unique_states & (1 << 2)
++        WHEN 'discarded' THEN river_job.unique_states & (1 << 3)
++        WHEN 'pending'   THEN river_job.unique_states & (1 << 4)
++        WHEN 'retryable' THEN river_job.unique_states & (1 << 5)
++        WHEN 'running'   THEN river_job.unique_states & (1 << 6)
++        WHEN 'scheduled' THEN river_job.unique_states & (1 << 7)
++        ELSE 0
++    END >= 1,
++    river_job.id,
++    CAST('non-River unique constraint conflict' AS JSON)
++)
+diff --git a/riverdriver/rivermysql/internal/dbbatch/job_unique_key.sql b/riverdriver/rivermysql/internal/dbbatch/job_unique_key.sql
+new file mode 100644
+index 0000000..e5d042e
+--- /dev/null
++++ b/riverdriver/rivermysql/internal/dbbatch/job_unique_key.sql
+@@ -0,0 +1,16 @@
++-- Match the stored index expression, including its explicit string charset.
++CASE WHEN unique_key IS NOT NULL AND unique_states IS NOT NULL AND
++        CASE state
++            WHEN _utf8mb4'available' THEN unique_states & (1 << 0)
++            WHEN _utf8mb4'cancelled' THEN unique_states & (1 << 1)
++            WHEN _utf8mb4'completed' THEN unique_states & (1 << 2)
++            WHEN _utf8mb4'discarded' THEN unique_states & (1 << 3)
++            WHEN _utf8mb4'pending'   THEN unique_states & (1 << 4)
++            WHEN _utf8mb4'retryable' THEN unique_states & (1 << 5)
++            WHEN _utf8mb4'running'   THEN unique_states & (1 << 6)
++            WHEN _utf8mb4'scheduled' THEN unique_states & (1 << 7)
++            ELSE 0
++        END >= 1
++    THEN unique_key
++    ELSE NULL
++    END
+diff --git a/riverdriver/rivermysql/internal/dbsqlc/river_job.sql b/riverdriver/rivermysql/internal/dbsqlc/river_job.sql
+index 4adef21..1ab6cd2 100644
+--- a/riverdriver/rivermysql/internal/dbsqlc/river_job.sql
++++ b/riverdriver/rivermysql/internal/dbsqlc/river_job.sql
+@@ -42,12 +42,31 @@ WHERE id IN (sqlc.slice('id'))
+ ORDER BY id
+ FOR UPDATE;
+ 
++-- name: JobGetByInsertNonce :many
++-- Own writes are visible even in an older REPEATABLE READ snapshot. Do not use
++-- a locking read: the range can contain interleaved inserts from other sessions.
++SELECT *
++FROM /* TEMPLATE: schema */river_job
++WHERE id >= sqlc.arg('first_id')
++    AND JSON_UNQUOTE(JSON_EXTRACT(metadata, '$."river:unique_nonce"')) LIKE sqlc.arg('nonce_prefix')
++ORDER BY id;
++
+ -- name: JobGetByKindMany :many
+ SELECT *
+ FROM /* TEMPLATE: schema */river_job
+ WHERE kind IN (sqlc.slice('kind'))
+ ORDER BY id;
+ 
++-- name: JobGetByUniqueKeyManyForUpdate :many
++-- Match the expression in river_job_unique_idx so lookups use the unique index.
++-- A current read is needed for existing jobs committed after a caller's snapshot.
++-- Force the index to avoid locking unrelated rows if a table scan looks cheaper.
++SELECT *
++FROM /* TEMPLATE: schema */river_job FORCE INDEX (river_job_unique_idx)
++WHERE /* TEMPLATE_BEGIN: unique_key */ unique_key /* TEMPLATE_END */ IN (sqlc.slice('unique_keys'))
++ORDER BY id
++FOR UPDATE;
++
+ -- name: JobCancelExec :execresult
+ UPDATE /* TEMPLATE: schema */river_job
+ SET
+@@ -59,7 +78,8 @@ WHERE id = sqlc.arg('id')
+     AND finalized_at IS NULL;
+ 
+ -- name: JobClearUniqueNonce :exec
+-UPDATE /* TEMPLATE: schema */river_job
++-- Avoid a table scan locking other sessions' uncommitted inserts.
++UPDATE /* TEMPLATE: schema */river_job FORCE INDEX (PRIMARY)
+ SET metadata = JSON_REMOVE(metadata, '$."river:unique_nonce"')
+ WHERE id IN (sqlc.slice('id'));
+ 
+diff --git a/riverdriver/rivermysql/internal/dbsqlc/river_job.sql.go b/riverdriver/rivermysql/internal/dbsqlc/river_job.sql.go
+index f4a859f..083e018 100644
+--- a/riverdriver/rivermysql/internal/dbsqlc/river_job.sql.go
++++ b/riverdriver/rivermysql/internal/dbsqlc/river_job.sql.go
+@@ -34,11 +34,12 @@ func (q *Queries) JobCancelExec(ctx context.Context, db DBTX, arg *JobCancelExec
+ }
+ 
+ const jobClearUniqueNonce = `-- name: JobClearUniqueNonce :exec
+-UPDATE /* TEMPLATE: schema */river_job
++UPDATE /* TEMPLATE: schema */river_job FORCE INDEX (PRIMARY)
+ SET metadata = JSON_REMOVE(metadata, '$."river:unique_nonce"')
+ WHERE id IN (/*SLICE:id*/?)
+ `
+ 
++// Avoid a table scan locking other sessions' uncommitted inserts.
+ func (q *Queries) JobClearUniqueNonce(ctx context.Context, db DBTX, id []int64) error {
+ 	query := jobClearUniqueNonce
+ 	var queryParams []interface{}
+@@ -679,6 +680,63 @@ func (q *Queries) JobGetByIDManyOrdered(ctx context.Context, db DBTX, id []int64
+ 	return items, nil
+ }
+ 
++const jobGetByInsertNonce = `-- name: JobGetByInsertNonce :many
++SELECT id, args, attempt, attempted_at, attempted_by, created_at, errors, finalized_at, kind, max_attempts, metadata, priority, queue, state, scheduled_at, tags, unique_key, unique_states
++FROM /* TEMPLATE: schema */river_job
++WHERE id >= ?
++    AND JSON_UNQUOTE(JSON_EXTRACT(metadata, '$."river:unique_nonce"')) LIKE ?
++ORDER BY id
++`
++
++type JobGetByInsertNonceParams struct {
++	FirstID     int64
++	NoncePrefix []byte
++}
++
++// Own writes are visible even in an older REPEATABLE READ snapshot. Do not use
++// a locking read: the range can contain interleaved inserts from other sessions.
++func (q *Queries) JobGetByInsertNonce(ctx context.Context, db DBTX, arg *JobGetByInsertNonceParams) ([]*RiverJob, error) {
++	rows, err := db.QueryContext(ctx, jobGetByInsertNonce, arg.FirstID, arg.NoncePrefix)
++	if err != nil {
++		return nil, err
++	}
++	defer rows.Close()
++	var items []*RiverJob
++	for rows.Next() {
++		var i RiverJob
++		if err := rows.Scan(
++			&i.ID,
++			&i.Args,
++			&i.Attempt,
++			&i.AttemptedAt,
++			&i.AttemptedBy,
++			&i.CreatedAt,
++			&i.Errors,
++			&i.FinalizedAt,
++			&i.Kind,
++			&i.MaxAttempts,
++			&i.Metadata,
++			&i.Priority,
++			&i.Queue,
++			&i.State,
++			&i.ScheduledAt,
++			&i.Tags,
++			&i.UniqueKey,
++			&i.UniqueStates,
++		); err != nil {
++			return nil, err
++		}
++		items = append(items, &i)
++	}
++	if err := rows.Close(); err != nil {
++		return nil, err
++	}
++	if err := rows.Err(); err != nil {
++		return nil, err
++	}
++	return items, nil
++}
++
+ const jobGetByKindMany = `-- name: JobGetByKindMany :many
+ SELECT id, args, attempt, attempted_at, attempted_by, created_at, errors, finalized_at, kind, max_attempts, metadata, priority, queue, state, scheduled_at, tags, unique_key, unique_states
+ FROM /* TEMPLATE: schema */river_job
+@@ -738,6 +796,69 @@ func (q *Queries) JobGetByKindMany(ctx context.Context, db DBTX, kind []string)
+ 	return items, nil
+ }
+ 
++const jobGetByUniqueKeyManyForUpdate = `-- name: JobGetByUniqueKeyManyForUpdate :many
++SELECT id, args, attempt, attempted_at, attempted_by, created_at, errors, finalized_at, kind, max_attempts, metadata, priority, queue, state, scheduled_at, tags, unique_key, unique_states
++FROM /* TEMPLATE: schema */river_job FORCE INDEX (river_job_unique_idx)
++WHERE /* TEMPLATE_BEGIN: unique_key */ unique_key /* TEMPLATE_END */ IN (/*SLICE:unique_keys*/?)
++ORDER BY id
++FOR UPDATE
++`
++
++// Match the expression in river_job_unique_idx so lookups use the unique index.
++// A current read is needed for existing jobs committed after a caller's snapshot.
++// Force the index to avoid locking unrelated rows if a table scan looks cheaper.
++func (q *Queries) JobGetByUniqueKeyManyForUpdate(ctx context.Context, db DBTX, uniqueKeys []sql.NullString) ([]*RiverJob, error) {
++	query := jobGetByUniqueKeyManyForUpdate
++	var queryParams []interface{}
++	if len(uniqueKeys) > 0 {
++		for _, v := range uniqueKeys {
++			queryParams = append(queryParams, v)
++		}
++		query = strings.Replace(query, "/*SLICE:unique_keys*/?", strings.Repeat(",?", len(uniqueKeys))[1:], 1)
++	} else {
++		query = strings.Replace(query, "/*SLICE:unique_keys*/?", "NULL", 1)
++	}
++	rows, err := db.QueryContext(ctx, query, queryParams...)
++	if err != nil {
++		return nil, err
++	}
++	defer rows.Close()
++	var items []*RiverJob
++	for rows.Next() {
++		var i RiverJob
++		if err := rows.Scan(
++			&i.ID,
++			&i.Args,
++			&i.Attempt,
++			&i.AttemptedAt,
++			&i.AttemptedBy,
++			&i.CreatedAt,
++			&i.Errors,
++			&i.FinalizedAt,
++			&i.Kind,
++			&i.MaxAttempts,
++			&i.Metadata,
++			&i.Priority,
++			&i.Queue,
++			&i.State,
++			&i.ScheduledAt,
++			&i.Tags,
++			&i.UniqueKey,
++			&i.UniqueStates,
++		); err != nil {
++			return nil, err
++		}
++		items = append(items, &i)
++	}
++	if err := rows.Close(); err != nil {
++		return nil, err
++	}
++	if err := rows.Err(); err != nil {
++		return nil, err
++	}
++	return items, nil
++}
++
+ const jobGetCancelRequested = `-- name: JobGetCancelRequested :many
+ SELECT id FROM /* TEMPLATE: schema */river_job
+ WHERE id IN (/*SLICE:id*/?)
+diff --git a/riverdriver/rivermysql/river_mysql_driver.go b/riverdriver/rivermysql/river_mysql_driver.go
+index f805c30..4908e1c 100644
+--- a/riverdriver/rivermysql/river_mysql_driver.go
++++ b/riverdriver/rivermysql/river_mysql_driver.go
+@@ -610,62 +610,75 @@ func (e *Executor) JobInsertFastMany(ctx context.Context, params *riverdriver.Jo
+ 		baseCtx := ctx
+ 		ctx = schemaTemplateParam(ctx, params.Schema)
+ 		dbtx := templateReplaceWrapper{dbtx: e.driver.UnwrapTx(execTx), replacer: &e.driver.replacer}
+-		plainInsertCtx := schemaTemplateParam(baseCtx, params.Schema)
+-		plainInsertCtx = sqlctemplate.WithReplacements(plainInsertCtx, map[string]sqlctemplate.Replacement{
+-			"on_duplicate_key": {Value: ""},
+-		}, nil)
+-		uniqueInsertCtx := schemaTemplateParam(baseCtx, params.Schema)
+-		uniqueInsertCtx = sqlctemplate.WithReplacements(uniqueInsertCtx, map[string]sqlctemplate.Replacement{
+-			"on_duplicate_key": {Value: "ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(id)"},
+-		}, nil)
+-
+-		var idsWithNonce []int64
+-		ids := make([]int64, len(params.Jobs))
+-		for i, jobParams := range params.Jobs {
+-			// Only use MySQL's broad ON DUPLICATE KEY behavior when a River unique
+-			// key is present. Otherwise, a primary key conflict or a user-added
+-			// unique constraint must be returned as an error.
+-			insertCtx := plainInsertCtx
+-			if len(jobParams.UniqueKey) > 0 {
+-				insertCtx = uniqueInsertCtx
+-
+-				// Postgres can inspect xmax to determine whether an upsert inserted a
+-				// row. MySQL has no equivalent, so add a per-row nonce to metadata and
+-				// compare it with the selected result. Each input needs its own nonce
+-				// so duplicates within this batch are classified correctly.
+-				uniqueNonceByIndex[i] = randutil.Hex(8)
+-			}
+ 
+-			insertParams, err := jobInsertFastParams(jobParams, uniqueNonceByIndex[i])
++		var (
++			idsWithNonce []int64
++			jobs         []*dbsqlc.RiverJob
++		)
++		if jobInsertBatchSupported(params) {
++			var err error
++			jobs, err = jobInsertBatchReturning(baseCtx, dbtx, params, uniqueNonceByIndex)
+ 			if err != nil {
+ 				return err
+ 			}
++			idsWithNonce = sliceutil.Map(jobs, func(job *dbsqlc.RiverJob) int64 { return job.ID })
++		} else {
++			plainInsertCtx := schemaTemplateParam(baseCtx, params.Schema)
++			plainInsertCtx = sqlctemplate.WithReplacements(plainInsertCtx, map[string]sqlctemplate.Replacement{
++				"on_duplicate_key": {Value: ""},
++			}, nil)
++			uniqueInsertCtx := schemaTemplateParam(baseCtx, params.Schema)
++			uniqueInsertCtx = sqlctemplate.WithReplacements(uniqueInsertCtx, map[string]sqlctemplate.Replacement{
++				"on_duplicate_key": {Value: "ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(id)"},
++			}, nil)
++
++			ids := make([]int64, len(params.Jobs))
++			for i, jobParams := range params.Jobs {
++				// Only use MySQL's broad ON DUPLICATE KEY behavior when a River unique
++				// key is present. Otherwise, a primary key conflict or a user-added
++				// unique constraint must be returned as an error.
++				insertCtx := plainInsertCtx
++				if len(jobParams.UniqueKey) > 0 {
++					insertCtx = uniqueInsertCtx
++
++					// Postgres can inspect xmax to determine whether an upsert inserted a
++					// row. MySQL has no equivalent, so add a per-row nonce to metadata and
++					// compare it with the selected result. Each input needs its own nonce
++					// so duplicates within this batch are classified correctly.
++					uniqueNonceByIndex[i] = randutil.Hex(8)
++				}
+ 
+-			res, err := dbsqlc.New().JobInsertFast(insertCtx, dbtx, insertParams)
+-			if err != nil {
+-				return interpretError(err)
++				insertParams, err := jobInsertFastParams(jobParams, uniqueNonceByIndex[i])
++				if err != nil {
++					return err
++				}
++
++				res, err := dbsqlc.New().JobInsertFast(insertCtx, dbtx, insertParams)
++				if err != nil {
++					return interpretError(err)
++				}
++				ids[i], err = res.LastInsertId()
++				if err != nil {
++					return err
++				}
++				if uniqueNonceByIndex[i] != "" {
++					idsWithNonce = append(idsWithNonce, ids[i])
++				}
+ 			}
+-			ids[i], err = res.LastInsertId()
++
++			selected, err := dbsqlc.New().JobGetByIDManyForUpdate(ctx, dbtx, ids)
+ 			if err != nil {
+-				return err
++				return interpretError(err)
+ 			}
+-			if uniqueNonceByIndex[i] != "" {
+-				idsWithNonce = append(idsWithNonce, ids[i])
++			jobsByID := make(map[int64]*dbsqlc.RiverJob, len(selected))
++			for _, job := range selected {
++				jobsByID[job.ID] = job
+ 			}
++			jobs = sliceutil.Map(ids, func(id int64) *dbsqlc.RiverJob { return jobsByID[id] })
+ 		}
+ 
+-		jobs, err := dbsqlc.New().JobGetByIDManyForUpdate(ctx, dbtx, ids)
+-		if err != nil {
+-			return interpretError(err)
+-		}
+-
+-		jobsByID := make(map[int64]*dbsqlc.RiverJob, len(jobs))
+-		for _, j := range jobs {
+-			jobsByID[j.ID] = j
+-		}
+-
+-		for i, id := range ids {
+-			job, err := jobRowFromInternal(jobsByID[id])
++		for i, internal := range jobs {
++			job, err := jobRowFromInternal(internal)
+ 			if err != nil {
+ 				return err
+ 			}
+@@ -673,10 +686,9 @@ func (e *Executor) JobInsertFastMany(ctx context.Context, params *riverdriver.Jo
+ 			insertRes[i] = &riverdriver.JobInsertFastResult{Job: job}
+ 			if uniqueNonceByIndex[i] != "" {
+ 				uniqueSkippedAsDuplicate := gjson.GetBytes(job.Metadata, riverdriver.UniqueInsertMetadataKey).Str != uniqueNonceByIndex[i]
+-				riverUniqueConstraintConflict := bytes.Equal(job.UniqueKey, params.Jobs[i].UniqueKey) &&
+-					slices.Contains(job.UniqueStates, job.State) &&
+-					slices.Contains(uniquestates.UniqueBitmaskToStates(params.Jobs[i].UniqueStates), params.Jobs[i].State)
+-				if uniqueSkippedAsDuplicate && !riverUniqueConstraintConflict {
++				if uniqueSkippedAsDuplicate && (!bytes.Equal(job.UniqueKey, params.Jobs[i].UniqueKey) ||
++					!slices.Contains(job.UniqueStates, job.State) ||
++					params.Jobs[i].UniqueStates&uniquestates.UniqueStatesToBitmask([]rivertype.JobState{params.Jobs[i].State}) == 0) {
+ 					// Unlike Postgres and SQLite, MySQL's ON DUPLICATE KEY
+ 					// cannot target River's unique-job index. Reject a conflict
+ 					// on any other unique constraint instead of silently treating
+@@ -731,7 +743,8 @@ func (e *Executor) JobInsertFastManyNoReturning(ctx context.Context, params *riv
+ 		dbtx := templateReplaceWrapper{dbtx: e.driver.UnwrapTx(execTx), replacer: &e.driver.replacer}
+ 		insertCtx := schemaTemplateParam(baseCtx, params.Schema)
+ 		if len(params.Jobs) > 1 {
+-			return jobInsertBatch(insertCtx, dbtx, params)
++			_, err := jobInsertBatch(insertCtx, dbtx, params, nil)
++			return err
+ 		}
+ 		insertCtx = sqlctemplate.WithReplacements(insertCtx, map[string]sqlctemplate.Replacement{
+ 			"on_duplicate_key": {Value: ""},
+diff --git a/riverdriver/rivermysql/river_mysql_driver_batch.go b/riverdriver/rivermysql/river_mysql_driver_batch.go
+index d85af8b..620bc89 100644
+--- a/riverdriver/rivermysql/river_mysql_driver_batch.go
++++ b/riverdriver/rivermysql/river_mysql_driver_batch.go
+@@ -2,14 +2,24 @@ package rivermysql
+ 
+ import (
+ 	"context"
++	"database/sql"
+ 	_ "embed"
++	"encoding/hex"
+ 	"encoding/json"
+ 	"errors"
++	"fmt"
++	"strconv"
+ 	"time"
+ 
+ 	"github.com/go-sql-driver/mysql"
++	"github.com/tidwall/gjson"
++	"github.com/tidwall/sjson"
+ 
+ 	"github.com/riverqueue/river/riverdriver"
++	"github.com/riverqueue/river/riverdriver/rivermysql/internal/dbsqlc"
++	"github.com/riverqueue/river/rivershared/sqlctemplate"
++	"github.com/riverqueue/river/rivershared/uniquestates"
++	"github.com/riverqueue/river/rivershared/util/randutil"
+ 	"github.com/riverqueue/river/rivershared/util/sliceutil"
+ 	"github.com/riverqueue/river/rivertype"
+ )
+@@ -20,10 +30,14 @@ import (
+ var (
+ 	//go:embed internal/dbbatch/job_insert.sql
+ 	jobInsertBatchSQL string
++	//go:embed internal/dbbatch/job_insert_upsert.sql
++	jobInsertBatchUpsertSQL string
+ 	//go:embed internal/dbbatch/job_rescue.sql
+ 	jobRescueBatchSQL string
+ 	//go:embed internal/dbbatch/job_set_state.sql
+ 	jobSetStateBatchSQL string
++	//go:embed internal/dbbatch/job_unique_key.sql
++	jobUniqueKeySQL string
+ 	//go:embed internal/dbbatch/notification_insert.sql
+ 	notificationInsertBatchSQL string
+ )
+@@ -65,7 +79,7 @@ func isNoDatabaseSelected(err error) bool {
+ 	return errors.As(err, &mysqlErr) && mysqlErr.Number == 1046
+ }
+ 
+-func jobInsertBatch(ctx context.Context, dbtx templateReplaceWrapper, params *riverdriver.JobInsertFastManyParams) error {
++func jobInsertBatch(ctx context.Context, dbtx templateReplaceWrapper, params *riverdriver.JobInsertFastManyParams, nonces []string) (sql.Result, error) {
+ 	// JSON documents travel as strings, then CAST back to JSON in SQL. This
+ 	// preserves JSON null (distinct from SQL NULL), large integers, and the
+ 	// database's validation of malformed JSON without decoding job arguments.
+@@ -81,13 +95,23 @@ func jobInsertBatch(ctx context.Context, dbtx templateReplaceWrapper, params *ri
+ 		ScheduledAt  *string            `json:"scheduled_at"`
+ 		State        rivertype.JobState `json:"state"`
+ 		Tags         string             `json:"tags"`
++		UniqueActive bool               `json:"unique_active"`
++		UniqueKey    string             `json:"unique_key"`
+ 		UniqueStates byte               `json:"unique_states"`
+ 	}
+ 	rows := make([]row, len(params.Jobs))
++	upsert := ""
+ 	for i, job := range params.Jobs {
+ 		tags, err := json.Marshal(job.Tags)
+ 		if err != nil {
+-			return err
++			return nil, err
++		}
++		metadata := sliceutil.FirstNonEmpty(job.Metadata, []byte("{}"))
++		if nonces != nil {
++			metadata, err = sjson.SetBytes(metadata, riverdriver.UniqueInsertMetadataKey, nonces[i])
++			if err != nil {
++				return nil, err
++			}
+ 		}
+ 		rows[i] = row{
+ 			ID:           job.ID,
+@@ -95,16 +119,108 @@ func jobInsertBatch(ctx context.Context, dbtx templateReplaceWrapper, params *ri
+ 			CreatedAt:    batchTime(job.CreatedAt),
+ 			Kind:         job.Kind,
+ 			MaxAttempts:  job.MaxAttempts,
+-			Metadata:     string(sliceutil.FirstNonEmpty(job.Metadata, []byte("{}"))),
++			Metadata:     string(metadata),
+ 			Priority:     job.Priority,
+ 			Queue:        job.Queue,
+ 			ScheduledAt:  batchTime(job.ScheduledAt),
+ 			State:        job.State,
+ 			Tags:         string(tags),
++			UniqueActive: job.UniqueStates&uniquestates.UniqueStatesToBitmask([]rivertype.JobState{job.State}) != 0,
++			UniqueKey:    hex.EncodeToString(job.UniqueKey),
+ 			UniqueStates: job.UniqueStates,
+ 		}
++		if len(job.UniqueKey) > 0 {
++			upsert = jobInsertBatchUpsertSQL
++		}
++	}
++	encoded, err := json.Marshal(rows)
++	if err != nil {
++		return nil, err
+ 	}
+-	return execJSONBatch(ctx, dbtx, jobInsertBatchSQL, rows)
++	ctx = sqlctemplate.WithReplacements(ctx, map[string]sqlctemplate.Replacement{
++		"on_duplicate_key": {Stable: true, Value: upsert},
++	}, nil)
++	result, err := dbtx.ExecContext(ctx, jobInsertBatchSQL, encoded)
++	return result, interpretError(err)
++}
++
++func jobInsertBatchReturning(ctx context.Context, dbtx templateReplaceWrapper, params *riverdriver.JobInsertFastManyParams, nonces []string) ([]*dbsqlc.RiverJob, error) {
++	// Use the first generated ID only as a lower bound, never to infer the
++	// remaining IDs: concurrent INSERT ... SELECT statements may interleave them.
++	// A per-input nonce preserves order and distinguishes newly inserted jobs.
++	// The caller removes these temporary nonces before committing.
++	prefix := randutil.Hex(16) + ":"
++	for i := range nonces {
++		nonces[i] = prefix + strconv.Itoa(i)
++	}
++	result, err := jobInsertBatch(schemaTemplateParam(ctx, params.Schema), dbtx, params, nonces)
++	if err != nil {
++		return nil, err
++	}
++	firstID, err := result.LastInsertId()
++	if err != nil {
++		return nil, err
++	}
++	jobsByNonce := make(map[string]*dbsqlc.RiverJob, len(nonces))
++	if firstID != 0 {
++		jobs, err := dbsqlc.New().JobGetByInsertNonce(schemaTemplateParam(ctx, params.Schema), dbtx, &dbsqlc.JobGetByInsertNonceParams{
++			FirstID: firstID, NoncePrefix: []byte(prefix + "%"),
++		})
++		if err != nil {
++			return nil, interpretError(err)
++		}
++		for _, job := range jobs {
++			jobsByNonce[gjson.GetBytes(job.Metadata, riverdriver.UniqueInsertMetadataKey).String()] = job
++		}
++	}
++
++	inserted := make([]*dbsqlc.RiverJob, len(nonces))
++	var missingKeys []sql.NullString
++	for i, nonce := range nonces {
++		inserted[i] = jobsByNonce[nonce]
++		if inserted[i] == nil && len(params.Jobs[i].UniqueKey) > 0 {
++			missingKeys = append(missingKeys, sql.NullString{String: string(params.Jobs[i].UniqueKey), Valid: true})
++		}
++	}
++	if len(missingKeys) > 0 {
++		lookupCtx := sqlctemplate.WithReplacements(schemaTemplateParam(ctx, params.Schema), map[string]sqlctemplate.Replacement{
++			"unique_key": {Stable: true, Value: "(" + jobUniqueKeySQL + ")"},
++		}, nil)
++		jobs, err := dbsqlc.New().JobGetByUniqueKeyManyForUpdate(lookupCtx, dbtx, missingKeys)
++		if err != nil {
++			return nil, interpretError(err)
++		}
++		jobsByKey := make(map[string]*dbsqlc.RiverJob, len(jobs))
++		for _, job := range jobs {
++			jobsByKey[job.UniqueKey.String] = job
++		}
++		for i, job := range params.Jobs {
++			if inserted[i] == nil {
++				inserted[i] = jobsByKey[string(job.UniqueKey)]
++			}
++		}
++	}
++	for i, job := range inserted {
++		if job == nil {
++			return nil, fmt.Errorf("could not find job inserted at index %d", i)
++		}
++	}
++	return inserted, nil
++}
++
++func jobInsertBatchSupported(params *riverdriver.JobInsertFastManyParams) bool {
++	if len(params.Jobs) < 2 {
++		return false
++	}
++	for _, job := range params.Jobs {
++		// Explicit IDs may precede the first generated ID. Preserve non-object
++		// metadata and caller-supplied reserved keys through the sequential path.
++		if job.ID != nil || (len(job.Metadata) > 0 && (!json.Valid(job.Metadata) || !gjson.ParseBytes(job.Metadata).IsObject())) ||
++			gjson.GetBytes(job.Metadata, riverdriver.UniqueInsertMetadataKey).Exists() {
++			return false
++		}
++	}
++	return true
+ }
+ 
+ func jobRescueBatch(ctx context.Context, dbtx templateReplaceWrapper, params *riverdriver.JobRescueManyParams) error {
+diff --git a/riverdriver/rivermysql/river_mysql_driver_batch_test.go b/riverdriver/rivermysql/river_mysql_driver_batch_test.go
+index e5f7ae1..2831453 100644
+--- a/riverdriver/rivermysql/river_mysql_driver_batch_test.go
++++ b/riverdriver/rivermysql/river_mysql_driver_batch_test.go
+@@ -1,6 +1,8 @@
+ package rivermysql
+ 
+ import (
++	"context"
++	"fmt"
+ 	"testing"
+ 	"time"
+ 
+@@ -8,6 +10,7 @@ import (
+ 
+ 	"github.com/riverqueue/river/riverdbtest"
+ 	"github.com/riverqueue/river/riverdriver"
++	"github.com/riverqueue/river/riverdriver/rivermysql/internal/dbsqlc"
+ 	"github.com/riverqueue/river/rivershared/riversharedtest"
+ 	"github.com/riverqueue/river/rivertype"
+ )
+@@ -78,6 +81,215 @@ func TestJobInsertBatch(t *testing.T) {
+ 	})
+ }
+ 
++func TestJobInsertBatchReturning(t *testing.T) {
++	t.Parallel()
++
++	riversharedtest.SkipIfMySQLNotEnabled(t)
++
++	type testBundle struct {
++		driver *Driver
++		params *riverdriver.JobInsertFastManyParams
++	}
++	setup := func(t *testing.T) *testBundle {
++		t.Helper()
++
++		ctx := t.Context()
++		driver := New(riversharedtest.DBPoolMySQL(ctx, t))
++		params := &riverdriver.JobInsertFastManyParams{Schema: riverdbtest.TestSchema(ctx, t, driver, nil)}
++		for i := range byte(2) {
++			params.Jobs = append(params.Jobs, &riverdriver.JobInsertFastParams{
++				EncodedArgs: []byte(fmt.Sprintf(`{"index":%d}`, i)),
++				Kind:        "batch", MaxAttempts: 25, Metadata: []byte(`{"id":9007199254740993}`),
++				Priority: 1, Queue: "default", State: rivertype.JobStateAvailable,
++				UniqueKey: []byte{0xff, 0, i}, UniqueStates: 0xff,
++			})
++		}
++		return &testBundle{driver: driver, params: params}
++	}
++
++	t.Run("AutoIncrementGaps", func(t *testing.T) {
++		t.Parallel()
++
++		bundle := setup(t)
++		ctx := t.Context()
++		tx, err := bundle.driver.dbPool.BeginTx(ctx, nil)
++		require.NoError(t, err)
++		t.Cleanup(func() {
++			_, _ = tx.ExecContext(context.Background(), "SET SESSION auto_increment_increment = DEFAULT")
++			_ = tx.Rollback()
++		})
++		_, err = tx.ExecContext(ctx, "SET SESSION auto_increment_increment = 7")
++		require.NoError(t, err)
++		results, err := bundle.driver.UnwrapExecutor(tx).JobInsertFastMany(ctx, bundle.params)
++		require.NoError(t, err)
++		require.Len(t, results, 2)
++		require.Equal(t, int64(7), results[1].Job.ID-results[0].Job.ID)
++		for i, result := range results {
++			require.False(t, result.UniqueSkippedAsDuplicate)
++			require.JSONEq(t, string(bundle.params.Jobs[i].EncodedArgs), string(result.Job.EncodedArgs))
++			require.JSONEq(t, string(bundle.params.Jobs[i].Metadata), string(result.Job.Metadata))
++			stored, err := bundle.driver.UnwrapExecutor(tx).JobGetByID(ctx, &riverdriver.JobGetByIDParams{
++				ID: result.Job.ID, Schema: bundle.params.Schema,
++			})
++			require.NoError(t, err)
++			require.JSONEq(t, string(bundle.params.Jobs[i].Metadata), string(stored.Metadata))
++		}
++	})
++
++	t.Run("ConcurrentBatches", func(t *testing.T) {
++		t.Parallel()
++
++		bundle := setup(t)
++		for worker := range 4 {
++			t.Run(fmt.Sprintf("Worker%d", worker), func(t *testing.T) {
++				t.Parallel()
++
++				for iteration := range 10 {
++					params := &riverdriver.JobInsertFastManyParams{Schema: bundle.params.Schema}
++					for i := range 20 {
++						job := *bundle.params.Jobs[0]
++						job.EncodedArgs = fmt.Appendf(nil, `{"worker":%d,"iteration":%d,"index":%d}`, worker, iteration, i)
++						job.UniqueKey = nil
++						if i%2 == 0 {
++							job.UniqueKey = fmt.Appendf(nil, "%d/%d/%d", worker, iteration, i)
++						}
++						params.Jobs = append(params.Jobs, &job)
++					}
++					results, err := bundle.driver.GetExecutor().JobInsertFastMany(t.Context(), params)
++					require.NoError(t, err)
++					require.Len(t, results, len(params.Jobs))
++					for i, result := range results {
++						require.False(t, result.UniqueSkippedAsDuplicate)
++						require.JSONEq(t, string(params.Jobs[i].EncodedArgs), string(result.Job.EncodedArgs))
++					}
++				}
++			})
++		}
++	})
++
++	t.Run("CurrentRead", func(t *testing.T) {
++		t.Parallel()
++
++		bundle := setup(t)
++		ctx := t.Context()
++		tx, err := bundle.driver.GetExecutor().Begin(ctx)
++		require.NoError(t, err)
++		t.Cleanup(func() { _ = tx.Rollback(ctx) })
++		_, err = tx.JobCountByState(ctx, &riverdriver.JobCountByStateParams{Schema: bundle.params.Schema, State: rivertype.JobStateAvailable})
++		require.NoError(t, err) // Establish a snapshot before the duplicate exists.
++		seed, err := bundle.driver.GetExecutor().JobInsertFastMany(ctx, &riverdriver.JobInsertFastManyParams{
++			Jobs: bundle.params.Jobs[:1], Schema: bundle.params.Schema,
++		})
++		require.NoError(t, err)
++
++		results, err := tx.JobInsertFastMany(ctx, bundle.params)
++		require.NoError(t, err)
++		require.Len(t, results, 2)
++		require.True(t, results[0].UniqueSkippedAsDuplicate)
++		require.Equal(t, seed[0].Job.ID, results[0].Job.ID)
++		require.False(t, results[1].UniqueSkippedAsDuplicate)
++	})
++
++	t.Run("NonObjectAndReservedMetadata", func(t *testing.T) {
++		t.Parallel()
++
++		bundle := setup(t)
++		for _, metadata := range []string{`null`, `[1,2]`, `{"river:unique_nonce":"caller"}`} {
++			for _, job := range bundle.params.Jobs {
++				job.Metadata = []byte(metadata)
++				job.UniqueKey = nil
++			}
++			results, err := bundle.driver.GetExecutor().JobInsertFastMany(t.Context(), bundle.params)
++			require.NoError(t, err)
++			require.Len(t, results, 2)
++			for _, result := range results {
++				require.False(t, result.UniqueSkippedAsDuplicate)
++				require.JSONEq(t, metadata, string(result.Job.Metadata))
++			}
++		}
++	})
++
++	t.Run("ReadDoesNotLockOtherInserts", func(t *testing.T) {
++		t.Parallel()
++
++		bundle := setup(t)
++		for _, job := range bundle.params.Jobs {
++			job.UniqueKey = nil
++		}
++		ctx := t.Context()
++		tx, err := bundle.driver.dbPool.BeginTx(ctx, nil)
++		require.NoError(t, err)
++		t.Cleanup(func() { _ = tx.Rollback() })
++		dbtx := templateReplaceWrapper{dbtx: tx, replacer: &bundle.driver.replacer}
++		result, err := jobInsertBatch(schemaTemplateParam(ctx, bundle.params.Schema), dbtx, bundle.params, []string{"test:0", "test:1"})
++		require.NoError(t, err)
++		firstID, err := result.LastInsertId()
++		require.NoError(t, err)
++
++		otherTx, err := bundle.driver.GetExecutor().Begin(ctx)
++		require.NoError(t, err)
++		t.Cleanup(func() { _ = otherTx.Rollback(ctx) })
++		_, err = otherTx.JobInsertFastMany(ctx, bundle.params)
++		require.NoError(t, err)
++
++		// The primary-key range includes another session's uncommitted jobs.
++		// Locking the whole range here could deadlock concurrent insertions.
++		readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
++		defer cancel()
++		rows, err := dbsqlc.New().JobGetByInsertNonce(schemaTemplateParam(readCtx, bundle.params.Schema), dbtx,
++			&dbsqlc.JobGetByInsertNonceParams{FirstID: firstID, NoncePrefix: []byte("test:%")})
++		require.NoError(t, err)
++		require.Len(t, rows, 2)
++	})
++
++	t.Run("UniqueLookupUsesIndex", func(t *testing.T) {
++		t.Parallel()
++
++		bundle := setup(t)
++		ctx := t.Context()
++		_, err := bundle.driver.GetExecutor().JobInsertFastMany(ctx, bundle.params)
++		require.NoError(t, err)
++		var plan string
++		err = bundle.driver.dbPool.QueryRowContext(ctx,
++			"EXPLAIN FORMAT=JSON SELECT id FROM "+mysqlIdentifier(bundle.params.Schema)+".river_job WHERE ("+jobUniqueKeySQL+") IN (?, ?)",
++			bundle.params.Jobs[0].UniqueKey, bundle.params.Jobs[1].UniqueKey).Scan(&plan)
++		require.NoError(t, err)
++		require.Contains(t, plan, `"key": "river_job_unique_idx"`)
++	})
++
++	t.Run("UnrelatedUniqueConflictIsAtomic", func(t *testing.T) {
++		t.Parallel()
++
++		bundle := setup(t)
++		ctx := t.Context()
++		exec := bundle.driver.GetExecutor()
++		require.NoError(t, exec.Exec(ctx, "CREATE UNIQUE INDEX kind_unique ON "+mysqlIdentifier(bundle.params.Schema)+".river_job (kind)"))
++		t.Cleanup(func() {
++			require.NoError(t, exec.Exec(context.Background(), "DROP INDEX kind_unique ON "+mysqlIdentifier(bundle.params.Schema)+".river_job"))
++		})
++		_, err := exec.JobInsertFastMany(ctx, &riverdriver.JobInsertFastManyParams{Jobs: bundle.params.Jobs[:1], Schema: bundle.params.Schema})
++		require.NoError(t, err)
++		bundle.params.Jobs[0].Kind = "new_kind"
++		bundle.params.Jobs[0].UniqueKey = []byte("new_key")
++
++		tx, err := bundle.driver.dbPool.BeginTx(ctx, nil)
++		require.NoError(t, err)
++		t.Cleanup(func() {
++			_, _ = tx.ExecContext(context.Background(), "SET SESSION sql_mode = DEFAULT")
++			_ = tx.Rollback()
++		})
++		// Conflict rejection must not depend on strict SQL mode.
++		_, err = tx.ExecContext(ctx, "SET SESSION sql_mode = ''")
++		require.NoError(t, err)
++		txExec := bundle.driver.UnwrapExecutor(tx)
++		_, err = txExec.JobInsertFastMany(ctx, bundle.params)
++		require.ErrorContains(t, err, "Invalid JSON text")
++		count, err := txExec.JobCountByState(ctx, &riverdriver.JobCountByStateParams{Schema: bundle.params.Schema, State: rivertype.JobStateAvailable})
++		require.NoError(t, err)
++		require.Equal(t, 1, count)
++	})
++}
++
+ func TestJobSetStateBatch(t *testing.T) {
+ 	t.Parallel()
+ 
+diff --git a/riverdriver/rivermysql/river_mysql_driver_benchmark_test.go b/riverdriver/rivermysql/river_mysql_driver_benchmark_test.go
+index c0399e5..9a43426 100644
+--- a/riverdriver/rivermysql/river_mysql_driver_benchmark_test.go
++++ b/riverdriver/rivermysql/river_mysql_driver_benchmark_test.go
+@@ -153,6 +153,54 @@ func BenchmarkJobGetAvailableKnownKinds(b *testing.B) {
+ 	}
+ }
+ 
++// BenchmarkJobInsertManyReturning measures the path used by standard InsertMany,
++// including fetching returned jobs and classifying uniqueness conflicts.
++func BenchmarkJobInsertManyReturning(b *testing.B) {
++	riversharedtest.SkipIfMySQLNotEnabled(b)
++
++	ctx := b.Context()
++	driver := New(riversharedtest.DBPoolMySQL(ctx, b))
++	schema := riverdbtest.TestSchema(ctx, b, driver, nil)
++	exec := driver.GetExecutor()
++	for _, mode := range []string{"MixedDuplicates", "Plain", "Unique"} {
++		for _, size := range []int{1, 10, 100, 1000} {
++			b.Run(fmt.Sprintf("%s/%d", mode, size), func(b *testing.B) {
++				params := &riverdriver.JobInsertFastManyParams{Schema: schema}
++				for i := range size {
++					job := &riverdriver.JobInsertFastParams{
++						EncodedArgs: []byte(fmt.Sprintf(`{"message":"benchmark","index":%d}`, i)),
++						Kind:        "benchmark",
++						MaxAttempts: 25,
++						Priority:    1,
++						Queue:       "default",
++						State:       rivertype.JobStateAvailable,
++						Tags:        []string{"benchmark"},
++					}
++					if mode != "Plain" {
++						job.UniqueKey = fmt.Appendf(nil, "%s/%d/%d", mode, size, i)
++						job.UniqueStates = 0xff
++					}
++					params.Jobs = append(params.Jobs, job)
++					if mode == "MixedDuplicates" && i%2 == 0 {
++						_, err := exec.JobInsertFastMany(ctx, &riverdriver.JobInsertFastManyParams{Jobs: []*riverdriver.JobInsertFastParams{job}, Schema: schema})
++						require.NoError(b, err)
++					}
++				}
++
++				b.ReportAllocs()
++				for b.Loop() {
++					tx, err := exec.Begin(ctx)
++					require.NoError(b, err)
++					jobs, err := tx.JobInsertFastMany(ctx, params)
++					require.NoError(b, err)
++					require.Len(b, jobs, size)
++					require.NoError(b, tx.Rollback(ctx))
++				}
++			})
++		}
++	}
++}
++
+ func BenchmarkListenerNotificationDrain(b *testing.B) {
+ 	riversharedtest.SkipIfMySQLNotEnabled(b)
+ 
