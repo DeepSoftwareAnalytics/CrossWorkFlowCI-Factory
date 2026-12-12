@@ -2989,6 +2989,24 @@ def _run_direct_gha_verifier_trial(task: Path, harbor_agent: str, agent: str, jo
     reward_val = None
     reward_json_p = ver_dir / "reward.json"
     reward_txt_p = ver_dir / "reward.txt"
+    verdict_json_p = ver_dir / "gha_verdict.json"
+    if exc_info is None and verdict_json_p.is_file():
+        try:
+            vdoc = json.loads(verdict_json_p.read_text(encoding="utf-8"))
+            ci_ev = vdoc.get("ci_evaluation") or {}
+            if (
+                not ci_ev.get("all_passed")
+                and not ci_ev.get("timed_out")
+                and ci_ev.get("exit_code") in (-6, 134)
+                and not ci_ev.get("job_outcomes")
+                and float(ci_ev.get("elapsed_sec") or 0.0) < 45.0
+            ):
+                exc_info = {
+                    "exception_type": "RunnerStartupCrashError",
+                    "exception_message": f"transient Runner.Client startup SIGABRT (exit_code={ci_ev.get('exit_code')}, elapsed={ci_ev.get('elapsed_sec')}s) before any job executed",
+                }
+        except Exception:
+            pass
     if exc_info is None:
         if reward_json_p.is_file():
             try:
@@ -3243,7 +3261,11 @@ def run_eval_queue(cli, follow, workers=6):
                             has_post_adm = False
                             st_mtime = receipt.stat().st_mtime
                             if ev_root_chk.is_dir():
-                                for adm_p in ev_root_chk.glob(f"{pair_pfx}*/evaluations/*/admission.json"):
+                                try:
+                                    adm_iter = list(ev_root_chk.glob(f"{pair_pfx}*/evaluations/*/admission.json"))
+                                except OSError:
+                                    adm_iter = []
+                                for adm_p in adm_iter:
                                     try:
                                         if adm_p.stat().st_mtime >= st_mtime - 5:
                                             has_post_adm = True
@@ -3492,7 +3514,11 @@ def run_eval_queue(cli, follow, workers=6):
                 for p in (campaign / "accepted").glob("*/*.json")
             } if (campaign / "accepted").is_dir() else set()
             failed_repo_counts = {}
-            for adm_p in (campaign / "evidence").glob("*/evaluations/*/admission.json") if (campaign / "evidence").is_dir() else ():
+            try:
+                all_adm_paths = list((campaign / "evidence").glob("*/evaluations/*/admission.json")) if (campaign / "evidence").is_dir() else []
+            except OSError:
+                all_adm_paths = []
+            for adm_p in all_adm_paths:
                 try:
                     old_slug = adm_p.parents[2].name
                     if old_slug.endswith("-gha"):
