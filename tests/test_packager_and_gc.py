@@ -1813,6 +1813,16 @@ jobs:
             outcome2 = gha_packager.assess_gha_side("nop", 0, jobs, cfg)
             self.assertEqual(outcome2, "historical_diagnostic_mismatch")
 
+            # v889: cargo:hack & rustup:toolchain-alias deterministic repairs
+            _, cmds_hk, rsn_hk = gha_packager._deterministic_missing_dep_repair(
+                "error: no such command: `hack`\n"
+                "error: could not download file from 'https://static.rust-lang.org/dist/channel-rust-1.94.toml.sha256'\n"
+            )
+            self.assertIn("cargo:hack", rsn_hk)
+            self.assertIn("rustup:toolchain-alias:1.94", rsn_hk)
+            self.assertTrue(any("cargo-hack" in c for c in cmds_hk))
+            self.assertTrue(any("1.94-x86_64-unknown-linux-gnu" in c for c in cmds_hk))
+
 
 if __name__ == "__main__":
     import unittest

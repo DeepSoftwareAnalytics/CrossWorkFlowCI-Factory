@@ -2891,7 +2891,8 @@ def run_eval_queue(cli, follow, workers=6):
             lpc = _load_per_cpu()
             throttle = read(STORE / "throttle.json") if (STORE / "throttle.json").is_file() else {}
             manual_cap = max(1, min(workers, int(throttle.get("eval_workers", workers))))
-            effective_workers = min(manual_cap, _adaptive_worker_cap(workers, iowait_pct, lpc, min_workers=4))
+            min_ev = max(1, min(manual_cap, int(throttle.get("min_eval_workers", 4))))
+            effective_workers = min(manual_cap, _adaptive_worker_cap(workers, iowait_pct, lpc, min_workers=min_ev))
             if effective_workers != last_cap:
                 print(
                     f"[io-throttle] eval workers {last_cap} -> {effective_workers} "
@@ -3085,6 +3086,20 @@ def run_eval_queue(cli, follow, workers=6):
                             continue
                     next_roles = tuple(r for r in roles if due(jobs / (r + ".json")))
                 elif due(nop_receipt):
+                    orc_receipt = jobs / "oracle.json"
+                    if cfg.get("engine") == "gha-runner" and orc_receipt.exists() and not retryable(orc_receipt):
+                        try:
+                            from cwci import gha_packager
+                            if gha_packager.assess_gha_side("oracle", 1, jobs, cfg) != "ok":
+                                save(jobs / "admission.json", dict(
+                                    repository=pair[0], wrong=pair[1], right=pair[2],
+                                    status="oracle_unexpected_reward", task=str(task), controls=str(jobs),
+                                    image=cfg["image"], coverage=cfg.get("coverage", {}),
+                                ))
+                                reclaimable.append((cfg, cfg["image"], False))
+                                continue
+                        except (OSError, KeyError, ValueError):
+                            pass
                     next_roles = ("nop",)
                 elif retryable(nop_receipt) or (jobs, "nop") in active or (jobs, "nop") in inherited or not nop_receipt.exists():
                     next_roles = ()

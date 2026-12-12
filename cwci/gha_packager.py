@@ -6862,6 +6862,30 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         if elec_cmd not in cmds:
             cmds.append(elec_cmd)
             reasons.append("electron:offline-binary-cache")
+    if re.search(r"error:\s*no such command:\s*[`'\"]?hack[`'\"]?\b", ci_log, re.I):
+        hack_cmd = (
+            "mkdir -p /usr/local/bin /usr/local/cargo/bin /root/.cargo/bin && "
+            "(curl -fsSL -m 120 https://github.com/taiki-e/cargo-hack/releases/latest/download/cargo-hack-x86_64-unknown-linux-gnu.tar.gz "
+            "| tar -xz -C /usr/local/bin && chmod 755 /usr/local/bin/cargo-hack "
+            "&& cp -f /usr/local/bin/cargo-hack /usr/local/cargo/bin/cargo-hack "
+            "&& cp -f /usr/local/bin/cargo-hack /root/.cargo/bin/cargo-hack)"
+        )
+        if hack_cmd not in cmds:
+            cmds.append(hack_cmd)
+            reasons.append("cargo:hack")
+    m_rust_chan = re.search(r"channel-rust-([0-9]+(?:\.[0-9]+){1,2})\.toml", ci_log, re.I)
+    if m_rust_chan:
+        req_rv = m_rust_chan.group(1)
+        tc_alias_cmd = (
+            f"_base_tc=$(ls -d /usr/local/rustup/toolchains/*-x86_64-unknown-linux-gnu 2>/dev/null | head -n 1); "
+            f"if [ -n \"$_base_tc\" ]; then "
+            f"ln -sfn \"$_base_tc\" \"/usr/local/rustup/toolchains/{req_rv}-x86_64-unknown-linux-gnu\"; "
+            f"ln -sfn \"$_base_tc\" \"/usr/local/rustup/toolchains/{req_rv}.0-x86_64-unknown-linux-gnu\"; "
+            f"fi"
+        )
+        if tc_alias_cmd not in cmds:
+            cmds.append(tc_alias_cmd)
+            reasons.append(f"rustup:toolchain-alias:{req_rv}")
     if "waitUntilGone(" in ci_log and "termination.process.test" in ci_log:
         pid1_reap_cmd = (
             "cat > /usr/local/bin/tail <<'CWCI_PID1_TAIL_SHIM'\n"
