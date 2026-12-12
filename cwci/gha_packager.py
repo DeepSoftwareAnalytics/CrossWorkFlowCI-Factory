@@ -683,8 +683,8 @@ def detect_repo_ecosystems(
         "has_taplo": bool(re.search(r"\btaplo\b", wf_blob)),
         "php_version": php_version,
         "apt_packages": sorted(apt_pkgs),
-        "go_mod_dirs": sorted({str(Path(f).parent) for f in files if Path(f).name == "go.mod"})[:12],
-        "pkg_json_dirs": sorted({str(Path(f).parent) for f in files if Path(f).name == "package.json" and "node_modules" not in f})[:8],
+        "go_mod_dirs": sorted({str(Path(f).parent) for f in files if Path(f).name == "go.mod"})[:64],
+        "pkg_json_dirs": sorted({str(Path(f).parent) for f in files if Path(f).name == "package.json" and "node_modules" not in f})[:24],
         "workflow_setup_cmds": _extract_workflow_setup_commands(wf_texts),
     }
 
@@ -5183,8 +5183,11 @@ _wg_idx=0
 for _wf_f in /_rec/wrong_norm_wf/*.yml /_rec/wrong_norm_wf/*.yaml; do
   [ -f "$_wf_f" ] || continue
   _wg_idx=$((_wg_idx + 1))
-  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u JAVA_TOOL_OPTIONS \\
-    PATH="$REC_PATH" XDG_CACHE_HOME=/root/.cache UV_CACHE_DIR=/opt/eco-cache/uv UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python \\
+  mkdir -p /tmp/_cwci_gh_home
+  env -u JAVA_TOOL_OPTIONS HOME=/tmp/_cwci_gh_home \\
+    http_proxy=http://127.0.0.1:9 https_proxy=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9 \\
+    NO_PROXY=localhost,127.0.0.1,::1 no_proxy=localhost,127.0.0.1,::1 \\
+    PATH="$REC_PATH" XDG_CACHE_HOME=/root/.cache XDG_DATA_HOME=/root/.local/share UV_CACHE_DIR=/opt/eco-cache/uv UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python \\
     CARGO_NET_OFFLINE=true NPM_CONFIG_OFFLINE=true npm_config_prefer_offline=true \\
     YARN_ENABLE_NETWORK=false UV_OFFLINE=1 PIP_NO_INDEX=1 PIP_FIND_LINKS=/opt/wheels UV_FIND_LINKS=/opt/wheels \\
     GOPROXY=file:///go/pkg/mod/cache/download GOSUMDB=off GOTOOLCHAIN=local \\
@@ -5298,8 +5301,11 @@ _cf_idx=0
 for _wf_f in /_rec/wrong_norm_wf/*.yml /_rec/wrong_norm_wf/*.yaml; do
   [ -f "$_wf_f" ] || continue
   _cf_idx=$((_cf_idx + 1))
-  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u JAVA_TOOL_OPTIONS \\
-    PATH="$REC_PATH" XDG_CACHE_HOME=/root/.cache UV_CACHE_DIR=/opt/eco-cache/uv UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python \\
+  mkdir -p /tmp/_cwci_gh_home
+  env -u JAVA_TOOL_OPTIONS HOME=/tmp/_cwci_gh_home \\
+    http_proxy=http://127.0.0.1:9 https_proxy=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9 \\
+    NO_PROXY=localhost,127.0.0.1,::1 no_proxy=localhost,127.0.0.1,::1 \\
+    PATH="$REC_PATH" XDG_CACHE_HOME=/root/.cache XDG_DATA_HOME=/root/.local/share UV_CACHE_DIR=/opt/eco-cache/uv UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python \\
     CARGO_NET_OFFLINE=true NPM_CONFIG_OFFLINE=true npm_config_prefer_offline=true \\
     YARN_ENABLE_NETWORK=false UV_OFFLINE=1 PIP_NO_INDEX=1 PIP_FIND_LINKS=/opt/wheels UV_FIND_LINKS=/opt/wheels \\
     GOPROXY=file:///go/pkg/mod/cache/download GOSUMDB=off GOTOOLCHAIN=local \\
@@ -5483,8 +5489,11 @@ _rg_idx=0
 for _wf_f in /_rec/wrong_norm_wf/*.yml /_rec/wrong_norm_wf/*.yaml; do
   [ -f "$_wf_f" ] || continue
   _rg_idx=$((_rg_idx + 1))
-  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u JAVA_TOOL_OPTIONS \\
-    PATH="$REC_PATH" XDG_CACHE_HOME=/root/.cache UV_CACHE_DIR=/opt/eco-cache/uv UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python \\
+  mkdir -p /tmp/_cwci_gh_home
+  env -u JAVA_TOOL_OPTIONS HOME=/tmp/_cwci_gh_home \\
+    http_proxy=http://127.0.0.1:9 https_proxy=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9 \\
+    NO_PROXY=localhost,127.0.0.1,::1 no_proxy=localhost,127.0.0.1,::1 \\
+    PATH="$REC_PATH" XDG_CACHE_HOME=/root/.cache XDG_DATA_HOME=/root/.local/share UV_CACHE_DIR=/opt/eco-cache/uv UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python \\
     CARGO_NET_OFFLINE=true NPM_CONFIG_OFFLINE=true npm_config_prefer_offline=true \\
     YARN_ENABLE_NETWORK=false UV_OFFLINE=1 PIP_NO_INDEX=1 PIP_FIND_LINKS=/opt/wheels UV_FIND_LINKS=/opt/wheels \\
     GOPROXY=file:///go/pkg/mod/cache/download GOSUMDB=off GOTOOLCHAIN=local \\
@@ -6030,6 +6039,7 @@ echo "[cwci-record-once] Zero-leak assertions PASSED (orphan baseline commit=1, 
             "--change", "ENV pnpm_config_store_dir=/opt/npm-cache/pnpm-store",
             "--change", "ENV PNPM_CONFIG_STORE_DIR=/opt/npm-cache/pnpm-store",
             "--change", "ENV XDG_CACHE_HOME=/root/.cache",
+            "--change", "ENV XDG_DATA_HOME=/root/.local/share",
             "--change", "ENV XDG_CONFIG_HOME=/etc/cwci-xdg",
             "--change", "ENV npm_config_minimum_release_age=0",
             "--change", "ENV pnpm_config_minimum_release_age=0",
@@ -6625,6 +6635,7 @@ echo "[cwci-inc-repair] Thin overlay + zero-leak assertions PASSED."
             "--change", "ENV UV_CACHE_DIR=/opt/eco-cache/uv",
             "--change", "ENV UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python",
             "--change", "ENV XDG_CACHE_HOME=/root/.cache",
+            "--change", "ENV XDG_DATA_HOME=/root/.local/share",
             "--change", "ENV XDG_CONFIG_HOME=/etc/cwci-xdg",
             "--change", "ENV PIP_NO_INDEX=1",
             "--change", "ENV PIP_FIND_LINKS=/opt/wheels",
