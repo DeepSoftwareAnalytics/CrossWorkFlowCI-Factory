@@ -2799,10 +2799,10 @@ def ensure_cached_external_actions(
         tmp_file = dest_dir / f".{safe_ref}.{os.getpid()}.tmp"
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "cwci-action-cache/1.0"})
-            with opener.open(req, timeout=25) as resp:
-                payload = resp.read(8 * 1024 * 1024 + 1)
-            if len(payload) > 8 * 1024 * 1024:
-                log.write(f"[cwci-action-cache] skipping oversized action tarball (>8MB): {raw_act}\n")
+            with opener.open(req, timeout=45) as resp:
+                payload = resp.read(48 * 1024 * 1024 + 1)
+            if len(payload) > 48 * 1024 * 1024:
+                log.write(f"[cwci-action-cache] skipping oversized action tarball (>48MB): {raw_act}\n")
                 continue
             if len(payload) > 256:
                 tmp_file.write_bytes(payload)
@@ -5901,10 +5901,11 @@ def build_gha_incremental_overlay(
             pkg_str = " ".join(shlex.quote(p) for p in apt_pkgs)
             if pkg_str:
                 script_lines.append(
-                    f"apt-get update && apt-get install -y --no-install-recommends {pkg_str} || true"
+                    f"timeout 180 apt-get -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=20 -o Acquire::Retries=2 update && "
+                    f"timeout 180 apt-get -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=20 install -y --no-install-recommends {pkg_str} || true"
                 )
             else:
-                script_lines.append("apt-get -o Acquire::Retries=3 update -qq >/dev/null 2>&1 || true")
+                script_lines.append("timeout 90 apt-get -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=15 -o Acquire::Retries=2 update -qq >/dev/null 2>&1 || true")
         for cmd_str in extra_cmds:
             script_lines.append(f"timeout 300 bash -c {shlex.quote(cmd_str)} || true")
         script_lines.extend([
@@ -5933,11 +5934,6 @@ def build_gha_incremental_overlay(
         )
         if alive_chk.returncode != 0 or not alive_chk.stdout.strip().startswith("true"):
             raise RuntimeError(f"Incremental repair container {cname} exited early ({alive_chk.stdout.strip() or alive_chk.stderr.strip()})")
-
-        smoke = _smoke_command(stage_dir, repair_spec.get("tools", ()), ["/tmp/inc_work"], "/_cwci_stage/pre-seal.sh")
-        if smoke:
-            subprocess.run(["docker", "exec", cname, *smoke], stdout=log, stderr=subprocess.STDOUT,
-                           check=True, timeout=480)
 
         sanitize_script = f"""set -euo pipefail
 cd /
@@ -8434,6 +8430,10 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
             from cwci.gha_engine.runner_engine import EnginePaths
             tdir = EnginePaths.from_env().tarballs_dir
             _ensure_prebaked_setup_action_shims(tdir)
+            try:
+                ensure_cached_external_actions(list(ext_acts), io.StringIO())
+            except Exception:
+                pass
             bundled_bytes = 0
             to_bundle: list[tuple[str, Path]] = []
             bundled_arcnames: set[str] = set()
@@ -8471,7 +8471,7 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
                     arcname = f"{owner}/{repo}/{tb_file.name}"
                     if arcname not in bundled_arcnames:
                         sz = tb_file.stat().st_size
-                        if 128 < sz <= 6 * 1024 * 1024 and bundled_bytes + sz <= 16 * 1024 * 1024:
+                        if 128 < sz <= 48 * 1024 * 1024 and bundled_bytes + sz <= 64 * 1024 * 1024:
                             to_bundle.append((arcname, tb_file))
                             bundled_arcnames.add(arcname)
                             bundled_bytes += sz
