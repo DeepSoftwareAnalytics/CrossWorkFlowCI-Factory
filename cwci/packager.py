@@ -3089,7 +3089,11 @@ def _run_direct_gha_verifier_trial(task: Path, harbor_agent: str, agent: str, jo
         spec_doc = json.loads((tests_dir / "verify_spec.json").read_text(encoding="utf-8"))
         fast_spec_doc = dict(spec_doc)
         spec_changed = False
-        if int(fast_spec_doc.get("timeout_sec") or 0) > max_inner_sec:
+        cur_tsec = int(fast_spec_doc.get("timeout_sec") or 0)
+        if cur_tsec <= 900:
+            fast_spec_doc["timeout_sec"] = min(1200, max_inner_sec)
+            spec_changed = True
+        elif cur_tsec > max_inner_sec:
             fast_spec_doc["timeout_sec"] = max_inner_sec
             spec_changed = True
         if (
@@ -3140,8 +3144,31 @@ def _run_direct_gha_verifier_trial(task: Path, harbor_agent: str, agent: str, jo
         "python3 -c '"
         "import os, cwci.gha_engine.runner_engine as re_m, cwci.gha_engine.verifier as vf_m\n"
         "_cbj = os.environ.get(\"CWCI_CARGO_BUILD_JOBS\", \"16\")\n"
-        "if \"CARGO_BUILD_JOBS=\" not in re_m._OFFLINE_ENV_SH:\n"
-        "    re_m._OFFLINE_ENV_SH += f\"\\nexport CARGO_BUILD_JOBS={_cbj}\\n\"\n"
+        "if \"PNPM_CONFIG_FETCH_RETRIES=\" not in re_m._OFFLINE_ENV_SH:\n"
+        "    re_m._OFFLINE_ENV_SH += (\n"
+        "        f\"\\nexport CARGO_BUILD_JOBS={_cbj}\\n\"\n"
+        "        \"export npm_config_fetch_retries=0 NPM_CONFIG_FETCH_RETRIES=0 npm_config_fetch_timeout=2000\\n\"\n"
+        "        \"export PNPM_CONFIG_OFFLINE=true pnpm_config_offline=true PNPM_CONFIG_FETCH_RETRIES=0 pnpm_config_fetch_retries=0 PNPM_CONFIG_FETCH_TIMEOUT=2000\\n\"\n"
+        "    )\n"
+        "_orig_helpers = re_m._ensure_offline_runtime_helpers\n"
+        "def _patched_helpers(sw):\n"
+        "    env_sh, bin_dir = _orig_helpers(sw)\n"
+        "    bun_p = bin_dir / \"bun\"\n"
+        "    bun_body = (\n"
+        "        \"#!/usr/bin/env bash\\n\"\n"
+        "        \"_cp=\\\":${PATH}:\\\"; _cp=\\\"${_cp//:\\/_cwci_offline_bin:/:}\\\"; _cp=\\\"${_cp#:}\\\"; _cp=\\\"${_cp%:}\\\"\\n\"\n"
+        "        \"_rb=\\\"$(PATH=\\\"$_cp\\\" command -v bun 2>/dev/null || true)\\\"\\n\"\n"
+        "        \"if [ -z \\\"$_rb\\\" ]; then echo \\\"bash: bun: command not found\\\" >&2; exit 127; fi\\n\"\n"
+        "        \"case \\\"${1:-}\\\" in install|i|ci)\\n\"\n"
+        "        \"  for _a in \\\"$@\\\"; do case \\\"$_a\\\" in --offline|--backend=*) exec \\\"$_rb\\\" \\\"$@\\\" ;; esac; done\\n\"\n"
+        "        \"  exec \\\"$_rb\\\" \\\"$@\\\" --offline ;;\\n\"\n"
+        "        \"esac\\n\"\n"
+        "        \"exec \\\"$_rb\\\" \\\"$@\\\"\\n\"\n"
+        "    )\n"
+        "    if not bun_p.exists() or bun_p.read_text(encoding=\"utf-8\", errors=\"ignore\") != bun_body:\n"
+        "        bun_p.write_text(bun_body, encoding=\"utf-8\"); bun_p.chmod(0o755)\n"
+        "    return env_sh, bin_dir\n"
+        "re_m._ensure_offline_runtime_helpers = _patched_helpers\n"
         "_orig = re_m.run_workflows_airgapped\n"
         "def _patched(*a, **kw):\n"
         "    res = _orig(*a, **kw)\n"

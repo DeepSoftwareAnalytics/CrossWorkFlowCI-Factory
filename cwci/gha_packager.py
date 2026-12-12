@@ -104,8 +104,34 @@ fi
 #    (Normalizes harmless .NET Runner.Server MemoryCache ObjectDisposedException SIGABRT exit_code=-6/134
 #     ONLY when every workflow & job succeeded and "All Workflows finished successfully" was logged.)
 python3 -c '
+import os
 import cwci.gha_engine.runner_engine as runner_engine
 import cwci.gha_engine.verifier as verifier
+if "PNPM_CONFIG_FETCH_RETRIES=" not in runner_engine._OFFLINE_ENV_SH:
+    runner_engine._OFFLINE_ENV_SH += (
+        "\nexport CARGO_BUILD_JOBS=" + os.environ.get("CWCI_CARGO_BUILD_JOBS", "16") + "\n"
+        "export npm_config_fetch_retries=0 NPM_CONFIG_FETCH_RETRIES=0 npm_config_fetch_timeout=2000\n"
+        "export PNPM_CONFIG_OFFLINE=true pnpm_config_offline=true PNPM_CONFIG_FETCH_RETRIES=0 pnpm_config_fetch_retries=0 PNPM_CONFIG_FETCH_TIMEOUT=2000\n"
+    )
+_orig_helpers = runner_engine._ensure_offline_runtime_helpers
+def _patched_helpers(sw):
+    env_sh, bin_dir = _orig_helpers(sw)
+    bun_p = bin_dir / "bun"
+    bun_body = (
+        "#!/usr/bin/env bash\n"
+        "_cp=\":${PATH}:\"; _cp=\"${_cp//:\\/_cwci_offline_bin:/:}\"; _cp=\"${_cp#:}\"; _cp=\"${_cp%:}\"\n"
+        "_rb=\"$(PATH=\"$_cp\" command -v bun 2>/dev/null || true)\"\n"
+        "if [ -z \"$_rb\" ]; then echo \"bash: bun: command not found\" >&2; exit 127; fi\n"
+        "case \"${1:-}\" in install|i|ci)\n"
+        "  for _a in \"$@\"; do case \"$_a\" in --offline|--backend=*) exec \"$_rb\" \"$@\" ;; esac; done\n"
+        "  exec \"$_rb\" \"$@\" --offline ;;\n"
+        "esac\n"
+        "exec \"$_rb\" \"$@\"\n"
+    )
+    if not bun_p.exists() or bun_p.read_text(encoding="utf-8", errors="ignore") != bun_body:
+        bun_p.write_text(bun_body, encoding="utf-8"); bun_p.chmod(0o755)
+    return env_sh, bin_dir
+runner_engine._ensure_offline_runtime_helpers = _patched_helpers
 _orig_run = runner_engine.run_workflows_airgapped
 def _patched_run(*a, **kw):
     res = _orig_run(*a, **kw)
