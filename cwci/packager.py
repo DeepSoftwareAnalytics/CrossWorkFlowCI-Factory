@@ -2805,10 +2805,15 @@ def _run_direct_gha_verifier_trial(task: Path, harbor_agent: str, agent: str, jo
         pass
 
     cname = re.sub(r"[^a-z0-9_.-]+", "-", f"{trial_name.lower()}-verifier-1").strip("-")
+    net_name = f"{cname[:48]}-airgap"
+    subprocess.run(
+        ["docker", "network", "create", "--internal", "--label", "cwci.gha=1", net_name],
+        capture_output=True, timeout=30, check=False,
+    )
     started_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     docker_cmd = [
         "docker", "run", "--rm",
-        "--network", "none",
+        "--network", net_name,
         "--name", cname,
         "--label", f"cwci.fast_eval_jobs={jobs.resolve()}",
         "--label", f"cwci.fast_eval_role={agent}",
@@ -2825,7 +2830,7 @@ def _run_direct_gha_verifier_trial(task: Path, harbor_agent: str, agent: str, jo
     exc_info = None
     try:
         with (jobs / (agent + ".log")).open("a", encoding="utf-8") as log:
-            log.write(f"[cwci-fast-verifier] starting {cname} ({harbor_agent}) at {started_iso}\n")
+            log.write(f"[cwci-fast-verifier] starting {cname} ({harbor_agent}) on internal bridge {net_name} at {started_iso}\n")
             log.flush()
             proc = subprocess.run(
                 docker_cmd,
@@ -2841,6 +2846,8 @@ def _run_direct_gha_verifier_trial(task: Path, harbor_agent: str, agent: str, jo
             "exception_message": f"direct gha-verifier exceeded {ver_timeout + 120}s budget",
         }
         proc = None
+    finally:
+        subprocess.run(["docker", "network", "rm", net_name], capture_output=True, timeout=20, check=False)
 
     finished_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     reward_val = None

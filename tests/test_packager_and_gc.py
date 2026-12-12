@@ -1891,6 +1891,7 @@ jobs:
                 def _fake_drun(cmd, **kw):
                     if cmd[:2] != ["docker", "run"]:
                         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                    self.assertTrue(cmd[cmd.index("--network") + 1].endswith("-airgap"))
                     v_mount = [a for a in cmd if a.endswith(":/logs/verifier")][0].split(":/logs/verifier")[0]
                     vp = Path(v_mount)
                     (vp / "gha_logs").mkdir(parents=True, exist_ok=True)
