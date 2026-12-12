@@ -2282,6 +2282,15 @@ def select_target_workflows_and_jobs(
                     }
                     if feasible_matched:
                         matched_ids = feasible_matched
+                if len(matched_ids) >= 4:
+                    core_non_drag = {
+                        jid for jid in matched_ids
+                        if not REDUNDANT_DRAG_SIBLING_RE.search(jid)
+                        and not REDUNDANT_DRAG_SIBLING_RE.search(str((all_jobs.get(jid) or {}).get("name") or ""))
+                        and "compatibility" not in jid.lower()
+                    }
+                    if len(core_non_drag) >= 2:
+                        matched_ids = core_non_drag
 
             definitions[wf_base] = all_jobs
             historical.setdefault(wf_base, set()).update(matched_ids)
@@ -8907,7 +8916,34 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
                 _rep_ovr = json.loads((build / "gha-model-repair.json").read_text(encoding="utf-8")) or {}
             except Exception:
                 _rep_ovr = {}
-        _kept_job_cnt = sum(len(v) for v in (receipt.get("gha_jobs") or {}).values() if isinstance(v, list))
+        _rt_pol_pub = read(auditor.STORE / "policy.json") if (auditor.STORE / "policy.json").is_file() else {}
+        _keep_opt_sibs = (
+            bool(_rt_pol_pub["include_siblings"])
+            if "include_siblings" in _rt_pol_pub
+            else (os.environ.get("CWCI_GHA_INCLUDE_SIBLINGS", "0") == "1")
+        )
+        raw_gha_jobs: dict[str, list[str]] = {
+            wf_k: list(jlist) for wf_k, jlist in (receipt.get("gha_jobs") or {}).items() if isinstance(jlist, list)
+        }
+        if not _keep_opt_sibs:
+            opt_map = receipt.get("optional_siblings") or {}
+            stripped_jobs: dict[str, list[str]] = {}
+            for wf_k, jlist in raw_gha_jobs.items():
+                opt_set = set(opt_map.get(wf_k) or ())
+                req_only = [j for j in jlist if j not in opt_set]
+                if len(req_only) >= 4:
+                    non_drag = [
+                        j for j in req_only
+                        if not REDUNDANT_DRAG_SIBLING_RE.search(j) and "compatibility" not in j.lower()
+                    ]
+                    if len(non_drag) >= 2:
+                        req_only = non_drag
+                if req_only:
+                    stripped_jobs[wf_k] = req_only
+            if stripped_jobs:
+                raw_gha_jobs = stripped_jobs
+        eff_gha_wfs = [w for w in (receipt.get("gha_workflows") or []) if w in raw_gha_jobs] or list(raw_gha_jobs.keys())
+        _kept_job_cnt = sum(len(v) for v in raw_gha_jobs.values() if isinstance(v, list))
         _def_vsec = max(4560, int(MAX_VERIFIER_SEC - 120)) if _kept_job_cnt >= 2 else int(max(1800, MAX_VERIFIER_SEC - 120))
         _inner_vsec = int(receipt.get("verifier_timeout_sec") or _rep_ovr.get("verifier_timeout_sec") or _def_vsec)
         _vpar = int(receipt.get("verifier_parallel") or _rep_ovr.get("verifier_parallel") or 4)
@@ -8916,8 +8952,8 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
             "repo_slug": row["repository"],
             "runner_label": "ci-runner",
             "runner_image": tag,
-            "workflows": receipt.get("gha_workflows") or [],
-            "jobs": receipt.get("gha_jobs") or {},
+            "workflows": eff_gha_wfs,
+            "jobs": raw_gha_jobs,
             "service_image_overrides": receipt.get("service_image_overrides") or {},
             "allow_workflow_edits": bool(touches_workflow),
             "protected_test_files": protected_test_files,
