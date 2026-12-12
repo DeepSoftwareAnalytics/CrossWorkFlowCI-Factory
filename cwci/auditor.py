@@ -1023,21 +1023,24 @@ def is_core_business_source_paths(paths: list[str] | set[str] | tuple[str, ...])
 
 
 def final_commit_touches_non_test_source(source_git: Path, wrong: str, right: str) -> bool:
-    """Anti-#47 gate: ensure the actual final CI-fixing commit (`right`) modifies core business source,
-    not just tests/system_tests/e2e/docs or a `bring main into PR` branch-sync merge pulling unrelated main features.
-    Returns True when verified or when git history is grafted without parents; False when proven fake-hard/test-only.
+    """Anti-#47/#48 gate: ensure the actual final CI-fixing commit (`right`) modifies core business source,
+    not just tests/system_tests/e2e/snapshots/docs or a `bring main into PR` branch-sync merge.
+    Returns True when verified; False when proven fake-hard/test-or-snapshot-only.
     """
     if not source_git.is_dir() or not right:
         return True
     try:
-        subj_r = subprocess.run(
-            ["git", "-C", str(source_git), "log", "-n", "1", "--format=%s", right],
+        msg_r = subprocess.run(
+            ["git", "-C", str(source_git), "log", "-n", "1", "--format=%B", right],
             capture_output=True, text=True, timeout=10,
         )
-        if subj_r.returncode == 0:
-            subj = subj_r.stdout.strip()
-            if re.search(r"^(?:merge:\s+bring\s+(?:main|master|trunk|develop)\s+into\b|merge\s+(?:remote-tracking\s+)?branch\s+['\"]?(?:origin/)?(?:main|master|trunk|develop)['\"]?\s+into\b)", subj, re.I):
-                return False
+        full_msg = msg_r.stdout.strip() if msg_r.returncode == 0 else ""
+        subj = full_msg.splitlines()[0].strip() if full_msg else ""
+        if subj and re.search(
+            r"^(?:merge:\s+bring\s+(?:main|master|trunk|develop)\s+into\b|merge\s+(?:remote-tracking\s+)?branch\s+['\"]?(?:origin/)?(?:main|master|trunk|develop)['\"]?\s+into\b)",
+            subj, re.I,
+        ):
+            return False
         par_r = subprocess.run(
             ["git", "-C", str(source_git), "rev-list", "--parents", "-n", "1", right],
             capture_output=True, text=True, timeout=10,
@@ -1045,8 +1048,40 @@ def final_commit_touches_non_test_source(source_git: Path, wrong: str, right: st
         if par_r.returncode != 0:
             return True
         toks = par_r.stdout.strip().split()
-        if len(toks) < 2:
-            # Grafted shallow commit without parent object locally: check wrong..right diff if available
+        parent_sha = toks[1] if len(toks) >= 2 else ""
+        if not parent_sha:
+            cat_r = subprocess.run(
+                ["git", "-C", str(source_git), "cat-file", "-p", right],
+                capture_output=True, text=True, timeout=10,
+            )
+            raw_parents = [
+                ln.split()[1].strip()
+                for ln in (cat_r.stdout.splitlines() if cat_r.returncode == 0 else [])
+                if ln.startswith("parent ") and len(ln.split()) >= 2
+            ]
+            if raw_parents and wrong and raw_parents[0].startswith(wrong[:12]):
+                parent_sha = wrong
+            elif raw_parents:
+                # Try fast 2KB blobless depth-2 fetch of `right` so `right^` tree is available locally
+                try:
+                    repo_slug = source_git.parents[1].name.replace("__", "/", 1)
+                    if "/" in repo_slug:
+                        subprocess.run(
+                            ["git", "-C", str(source_git), "-c", "credential.helper=", "fetch", "--no-tags",
+                             "--filter=blob:none", "--depth=2", f"https://github.com/{repo_slug}.git", right],
+                            capture_output=True, timeout=12, check=False,
+                        )
+                        chk_p = subprocess.run(
+                            ["git", "-C", str(source_git), "cat-file", "-e", raw_parents[0] + "^{tree}"],
+                            capture_output=True, timeout=5,
+                        )
+                        if chk_p.returncode == 0:
+                            parent_sha = raw_parents[0]
+                except Exception:
+                    pass
+        if not parent_sha:
+            if full_msg and re.search(r"\b(?:refresh|update)\b[^.\n]{0,60}\bsnapshots?\b", full_msg, re.I):
+                return False
             if wrong:
                 dr = subprocess.run(
                     ["git", "-C", str(source_git), "diff", "--name-only", wrong, right],
@@ -1058,7 +1093,7 @@ def final_commit_touches_non_test_source(source_git: Path, wrong: str, right: st
                         return False
             return True
         r = subprocess.run(
-            ["git", "-C", str(source_git), "diff", "--name-only", toks[1], right],
+            ["git", "-C", str(source_git), "diff", "--name-only", parent_sha, right],
             capture_output=True, text=True, timeout=10,
         )
         if r.returncode != 0:
@@ -2534,7 +2569,7 @@ def stage(row):
                     mirror_missing = [sha for sha in missing if subprocess.run(
                         ["git", "-C", str(mirror), "cat-file", "-e", sha + "^{commit}"], capture_output=True).returncode]
                     if mirror_missing:
-                        git("-c", "credential.helper=", "fetch", "--no-tags", "--depth=1",
+                        git("-c", "credential.helper=", "fetch", "--no-tags", "--depth=2",
                             "https://github.com/" + row["repository"] + ".git", *mirror_missing,
                             repo_dir=mirror, timeout=300)
                 alt_file = repo / "objects" / "info" / "alternates"
@@ -2544,12 +2579,12 @@ def stage(row):
                 if alt_target not in existing_alts:
                     alt_file.write_text("\n".join([*existing_alts, alt_target]) + "\n")
                 # Materialize only the tiny commit/tree metadata refs locally while sharing blobs via alternates.
-                git("fetch", "--no-tags", "--depth=1", str(mirror), *missing, repo_dir=repo, timeout=120)
+                git("fetch", "--no-tags", "--depth=2", str(mirror), *missing, repo_dir=repo, timeout=120)
                 fetched_via_mirror = True
             except Exception:
                 fetched_via_mirror = False
             if not fetched_via_mirror:
-                git("-c", "credential.helper=", "fetch", "--no-tags", "--depth=1",
+                git("-c", "credential.helper=", "fetch", "--no-tags", "--depth=2",
                     "https://github.com/" + row["repository"] + ".git", *missing)
         trees = {}
         configs = {}
