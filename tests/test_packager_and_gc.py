@@ -1655,8 +1655,23 @@ jobs:
                 "cross_layer_edit": True, "ci_job_count": 3, "workflows": {"a.yml": "x", "b.yml": "y"},
             }
             from cwci import packager
-            ranked = packager._prioritize_hardcore_with_repo_diversity([easy_big, hard_multi])
-            self.assertEqual(ranked[0]["repository"], "org/hard-multi-gate")
+            clean_hard_000 = {
+                "repository": "SeaQL/sea-orm",
+                "wrong": "55555555", "right": "66666666",
+                "non_test_files_count": 12, "non_test_lines_count": 310,
+                "fail_streak": 4, "multi_failed_jobs": True, "has_service_sidecar": False,
+                "is_deep_kernel": True, "ci_job_count": 3, "workflows": {"ci.yml": "z"},
+            }
+            heavy_gui = {
+                "repository": "RunMaestro/Maestro",
+                "wrong": "77777777", "right": "88888888",
+                "non_test_files_count": 15, "non_test_lines_count": 400,
+                "fail_streak": 4, "multi_failed_jobs": True, "has_service_sidecar": False,
+                "ci_job_count": 3, "workflows": {"ci.yml": "w"},
+            }
+            ranked = packager._prioritize_hardcore_with_repo_diversity([easy_big, heavy_gui, hard_multi, clean_hard_000])
+            self.assertEqual(ranked[0]["repository"], "SeaQL/sea-orm")
+            self.assertEqual(ranked[1]["repository"], "org/hard-multi-gate")
 
             # 6) v867: 3-round bounded iterative repair for nop -> oracle failures + deterministic pnpm/uv/gradle cache repair
             plan_src = inspect.getsource(gha_packager.plan_gha_incremental_repair)

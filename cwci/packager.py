@@ -1843,31 +1843,81 @@ def _all_build_ready_rows(store: Path) -> list[dict]:
     return merged
 
 
+_HEAVY_ENV_REPO_TOKENS = (
+    "maestro", "deepchat", "cherry-studio", "screenpipe", "cc-switch",
+    "jetbrains", "whisper-money", "ethereumjs-monorepo", "immich", "librechat",
+)
+
+_PROVEN_000_CLEAN_REPOS = {
+    "seaql/sea-orm", "pydantic/monty", "zizmorcore/zizmor", "infiniflow/infinity",
+    "nvidia/nvflare", "fosrl/pangolin", "charmbracelet/crush", "docling-project/docling",
+    "quinn-rs/quinn", "rustpython/rustpython", "nats-io/nats-server", "gnolang/gno",
+    "kividbio/kividb", "uiua-lang/uiua", "vercel-labs/scriptc", "bytepioneer-ai/codex-host",
+    "effect-ts/effect", "unocss/unocss", "samchon/typia", "halo-dev/halo",
+}
+
+
 def _hardcore_dispatch_tier(row: dict) -> tuple[int, float]:
-    """Tier 0 = multi-gate/sidecar/high-streak/deep-kernel 0/0/0 killers; Tier 2 = 1-shot single-job tasks."""
+    """2-Axis Dispatch Ranking (v885):
+    Tier 0 = Clean-Env (no DB sidecars / no GUI-Electron) + >=3 empirical 0/0/0~0/0/1 difficulty signals (the 61 prime tasks);
+    Tier 1 = Clean-Env 2-signal multi-gate tasks or non-GUI sidecar hard tasks;
+    Tier 2 = Heavy GUI/Electron/monorepo tasks or 1-signal large single-job tasks;
+    Tier 3 = Trivial 1-shot single-job tasks.
+    """
+    repo_cf = str(row.get("repository") or "").casefold()
     has_svc = bool(row.get("has_service_sidecar"))
-    multi_j = bool(row.get("multi_failed_jobs") or row.get("partial_matrix_failure") or int(row.get("ci_job_count") or 0) >= 2 or len(row.get("workflows") or ()) >= 2)
+    is_heavy_gui = any(tok in repo_cf for tok in _HEAVY_ENV_REPO_TOKENS)
+    clean_env = (not has_svc) and (not is_heavy_gui)
+
+    ci_jobs = int(row.get("ci_job_count") or 0)
+    wfs = row.get("workflows") or ()
+    multi_j = bool(
+        row.get("multi_failed_jobs")
+        or row.get("partial_matrix_failure")
+        or ci_jobs >= 2
+        or len(wfs) >= 2
+    )
+    strong_multi_j = bool(
+        row.get("multi_failed_jobs")
+        or row.get("partial_matrix_failure")
+        or ci_jobs >= 3
+        or len(wfs) >= 2
+    )
     streak = int(row.get("fail_streak") or 1)
     deep = bool(row.get("is_deep_kernel") or row.get("cross_layer_edit") or row.get("seesaw"))
     ntl = int(row.get("non_test_lines_count") or row.get("total_changes") or 0)
     ntf = int(row.get("non_test_files_count") or row.get("changed_files_count") or 0)
-    if row.get("salvage_override"):
-        return (0, -1000.0)
-    if (has_svc or multi_j) and (streak >= 2 or deep or ntl >= 150):
+
+    hits = sum([
+        (ntf >= 5 and ntl >= 220),
+        strong_multi_j,
+        (streak >= 3),
+        deep,
+    ])
+
+    if clean_env and (hits >= 3 or (hits >= 2 and ntf >= 6 and ntl >= 280)):
         tier = 0
-    elif streak >= 3 and ntf >= 3 and ntl >= 120:
-        tier = 0
-    elif has_svc or multi_j or streak >= 2 or deep:
+    elif (not is_heavy_gui) and (
+        hits >= 2
+        or ((has_svc or multi_j) and (streak >= 2 or deep or ntl >= 150))
+        or (streak >= 3 and ntf >= 3 and ntl >= 120)
+    ):
         tier = 1
-    else:
+    elif is_heavy_gui or has_svc or multi_j or streak >= 2 or deep or ntl >= 250:
         tier = 2
+    else:
+        tier = 3
+
     pts = (
-        (45.0 if has_svc else 0.0)
-        + (40.0 if multi_j else 0.0)
-        + min(streak, 8) * 9.0
+        (60.0 if clean_env else 0.0)
+        + (55.0 if strong_multi_j else (30.0 if multi_j else 0.0))
+        + (35.0 if repo_cf in _PROVEN_000_CLEAN_REPOS else 0.0)
+        + hits * 20.0
+        + min(streak, 10) * 9.0
         + (25.0 if deep else 0.0)
-        + min(ntl, 600) * 0.05
+        + min(ntl, 800) * 0.05
         + float(row.get("priority_score") or row.get("hard_score") or 0.0) * 0.3
+        - (45.0 if is_heavy_gui else 0.0)
     )
     return (tier, -pts)
 

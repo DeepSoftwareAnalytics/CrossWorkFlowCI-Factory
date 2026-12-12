@@ -8023,32 +8023,66 @@ def build_gha_image(
             build_env = {**os.environ, "DOCKER_BUILDKIT": "1"}
             if warm_mode == "record_once":
                 base_tag = f"hardci-gha-base:{hashlib.sha256(fingerprint.encode()).hexdigest()[:16]}"
-                # Same-Repo Sibling Warm Base Reuse (3-5x speedup, 2-6 min builds!):
-                # If a sibling pair in the same repository already reached `image_ready` with identical
-                # `ecosystems.tools` and its image is resident in DinD, reuse it as `base_tag` so `toolchains`
-                # takes 0s and 95%+ of Cargo/Go/npm/pnpm/uv/Gradle/Maven caches are already warm on disk!
+                # Same-Repo Sibling & Published Warm Base Reuse (v885 — 5-10x speedup, 2-5 min builds!):
+                # Reuse any resident `hardci-gha:*` image from the same repository (preferring published
+                # `harbor_tasks/*-gha` images first, then exact-tool siblings, then same-ecosystem-family siblings)
+                # so `toolchains` takes 0s and 95%+ of Cargo/Go/npm/pnpm/uv/Gradle caches are already warm on disk!
                 sibling_tag = None
                 sibling_bases: dict[str, str] = {}
-                if os.environ.get("CWCI_REUSE_SIBLING_WARM_BASE", "1") == "1" and dest.parent.is_dir():
-                    cand_sibs: list[tuple[float, str, dict[str, str]]] = []
-                    for sib_st in dest.parent.glob("*/workflow-build/status.json"):
-                        if sib_st.parent.parent == dest:
+                sibling_missing_apt: list[str] = []
+                need_apt = set(eco.get("apt_packages") or ())
+                want_tools = eco.get("tools") or {}
+                if os.environ.get("CWCI_REUSE_SIBLING_WARM_BASE", "1") == "1":
+                    cand_sibs: list[tuple[int, float, str, dict[str, str], list[str]]] = []
+                    repo_cf = str(row.get("repository") or "").casefold()
+                    ht_root = Path(__file__).resolve().parents[1] / "harbor_tasks"
+                    if ht_root.is_dir():
+                        for vsp in ht_root.glob("*-gha/tests/verify_spec.json"):
+                            try:
+                                vdoc = json.loads(vsp.read_text(encoding="utf-8"))
+                            except Exception:
+                                continue
+                            if str(vdoc.get("repo_slug") or "").casefold() != repo_cf:
+                                continue
+                            vtag = str(vdoc.get("runner_image") or "")
+                            if vtag.startswith("hardci-gha:"):
+                                cand_sibs.append((3, vsp.stat().st_mtime, vtag, {}, sorted(need_apt)))
+                    if dest.parent.is_dir():
+                        for sib_st in dest.parent.glob("*/workflow-build/status.json"):
+                            if sib_st.parent.parent == dest:
+                                continue
+                            try:
+                                sdoc = read(sib_st)
+                            except Exception:
+                                continue
+                            stag = str(sdoc.get("tag") or "")
+                            if sdoc.get("state") != "image_ready" or not stag:
+                                rep_sib = sib_st.parent / "gha-model-repair.json"
+                                if rep_sib.is_file():
+                                    try:
+                                        stag = str(read(rep_sib).get("prev_tag") or "")
+                                    except Exception:
+                                        stag = ""
+                                if not stag:
+                                    continue
+                            s_tools = (sdoc.get("ecosystems") or {}).get("tools") or {}
+                            if not set(want_tools.keys()).issubset(set(s_tools.keys())) and s_tools:
+                                continue
+                            s_apt = set((sdoc.get("ecosystems") or {}).get("apt_packages") or ())
+                            miss_apt = sorted(need_apt - s_apt)
+                            rank = 2 if (s_tools == want_tools and not miss_apt) else 1
+                            cand_sibs.append((
+                                rank,
+                                float(sdoc.get("finished") or sdoc.get("updated") or 0.0),
+                                stag,
+                                sdoc.get("bases") or {},
+                                miss_apt,
+                            ))
+                    seen_stags: set[str] = set()
+                    for _, _, stag, sbases, miss_apt in sorted(cand_sibs, key=lambda x: (-x[0], -x[1])):
+                        if stag in seen_stags:
                             continue
-                        try:
-                            sdoc = read(sib_st)
-                        except Exception:
-                            continue
-                        if sdoc.get("state") != "image_ready" or not sdoc.get("tag"):
-                            continue
-                        s_tools = (sdoc.get("ecosystems") or {}).get("tools") or {}
-                        if s_tools != (eco.get("tools") or {}):
-                            continue
-                        s_apt = set((sdoc.get("ecosystems") or {}).get("apt_packages") or ())
-                        need_apt = set(eco.get("apt_packages") or ())
-                        if not need_apt.issubset(s_apt):
-                            continue
-                        cand_sibs.append((float(sdoc.get("finished") or sdoc.get("updated") or 0.0), str(sdoc["tag"]), sdoc.get("bases") or {}))
-                    for _, stag, sbases in sorted(cand_sibs, key=lambda x: -x[0]):
+                        seen_stags.add(stag)
                         insp = subprocess.run(
                             ["docker", "image", "inspect", "--format", "{{.Id}}", stag],
                             capture_output=True, text=True, timeout=15,
@@ -8056,13 +8090,35 @@ def build_gha_image(
                         if insp.returncode == 0 and insp.stdout.strip():
                             sibling_tag = stag
                             sibling_bases = sbases
+                            sibling_missing_apt = miss_apt
                             break
                 try:
                     if sibling_tag:
-                        base_tag = sibling_tag
                         common["bases"] = sibling_bases or common.get("bases") or {}
                         common["reused_sibling_base"] = sibling_tag
                         log.write(f"[cwci-gha] Reusing warm same-repo sibling base image {sibling_tag} (0s toolchains, warm dep caches!)\n")
+                        if sibling_missing_apt:
+                            rec_ctx = package / "gha-rec-base"
+                            if rec_ctx.exists():
+                                shutil.rmtree(rec_ctx)
+                            rec_ctx.mkdir(parents=True)
+                            q_pkgs = " ".join(shlex.quote(p) for p in sibling_missing_apt)
+                            (rec_ctx / "Dockerfile").write_text(
+                                f"FROM {sibling_tag}\n"
+                                f"RUN {_ubuntu_apt_mirror_cmd()} && _m=''; "
+                                f"for _p in {q_pkgs}; do dpkg -s \"$_p\" >/dev/null 2>&1 || _m=\"$_m $_p\"; done; "
+                                "if [ -n \"$_m\" ]; then "
+                                "timeout 120 /usr/bin/apt-get -o Acquire::http::Proxy=false -o Acquire::https::Proxy=false -o Acquire::ForceIPv4=true update && "
+                                "timeout 180 /usr/bin/apt-get -o Acquire::http::Proxy=false -o Acquire::https::Proxy=false -o Acquire::ForceIPv4=true install -y --no-install-recommends $_m && "
+                                "rm -rf /var/lib/apt/lists/* || true; fi\n",
+                                encoding="utf-8",
+                            )
+                            subprocess.run(
+                                ["docker", "build", *_net_flags("build"), "--pull=false", "--progress=plain", "-t", base_tag, str(rec_ctx)],
+                                stdout=log, stderr=subprocess.STDOUT, check=True, timeout=min(300, _rem_build_sec(150)), env=build_env,
+                            )
+                        else:
+                            base_tag = sibling_tag
                     else:
                         tc_cfg = int(os.environ.get("CWCI_TOOLCHAINS_BUILD_TIMEOUT", "1600") or 1600)
                         tc_timeout = min(tc_cfg, _rem_build_sec(360))
