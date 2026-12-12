@@ -1945,6 +1945,65 @@ jobs:
             }
             self.assertGreaterEqual(auditor._clean_env_000_signal_count(brand_new_struct_000), 3)
 
+            # v915: ci-bench-test v2 <20m pipeline alignment with strict anti-difficulty-dilution guardrails:
+            #  (a) CARGO_TARGET_DIR=target (never empty string!),
+            #  (b) matrix_pin preserves functional axes + version-specific failures, pins uniform multi-gate version axes to 1,
+            #  (c) internal `nop` narrows to target failing job + transitive `needs:` closure (`oracle` untouched),
+            #  (d) Go multi-module & Python wheel deterministic inline eval hot-repair rules.
+            self.assertNotIn('"ENV CARGO_TARGET_DIR="', inspect.getsource(gha_packager))
+            self.assertIn('"ENV CARGO_TARGET_DIR=target"', inspect.getsource(gha_packager))
+            _, cmds_go22, rsn_go22 = gha_packager._deterministic_missing_dep_repair(
+                "otel.go:21:2: reading file:///go/pkg/mod/cache/download/go.opentelemetry.io/contrib/propagators/aws/@v/v1.42.0.zip: no such file or directory"
+            )
+            self.assertIn("go:deep-multimodule-download", rsn_go22)
+            self.assertTrue(any("go mod download all" in c for c in cmds_go22))
+            with tempfile.TemporaryDirectory() as td_v2:
+                td_p = Path(td_v2)
+                wfd = td_p / "wrong" / ".github" / "workflows"
+                wfd.mkdir(parents=True)
+                (wfd / "ci.yml").write_text(
+                    "on: push\njobs:\n"
+                    "  detect-changes:\n    runs-on: ubuntu-latest\n    steps: [{run: echo ok}]\n"
+                    "  check:\n    runs-on: ubuntu-latest\n    steps: [{run: go vet ./...}]\n"
+                    "  unit-test:\n    needs: [detect-changes]\n    runs-on: ubuntu-latest\n"
+                    "    strategy:\n      matrix:\n        go-version: ['oldstable', 'stable']\n        db: ['postgres', 'sqlite']\n"
+                    "    steps: [{run: go test ./...}]\n",
+                    encoding="utf-8",
+                )
+                # Uniform failure across versions -> `go-version` pinned to 1, functional `db` NEVER pinned!
+                pins_uni = gha_packager.extract_auto_matrix_pin(
+                    td_p, ["ci.yml"], {"ci.yml": ["check", "unit-test"]},
+                    [{"target_job": {"name": "check"}}],
+                )
+                self.assertEqual(len(pins_uni.get("go-version") or []), 1)
+                self.assertNotIn("db", pins_uni)
+                # Version-specific failure (`oldstable` only) -> MUST preserve `oldstable` + primary!
+                pins_ver = gha_packager.extract_auto_matrix_pin(
+                    td_p, ["ci.yml"], {"ci.yml": ["check", "unit-test"]},
+                    [{"target_job": {"name": "unit-test (oldstable, postgres)"}}],
+                )
+                self.assertIn("oldstable", pins_ver.get("go-version") or [])
+                self.assertEqual(len(pins_ver.get("go-version") or []), 2)
+
+                # Target-job-only fast `nop` keeps `unit-test` + `needs: detect-changes` and skips `check` + `aux.yml`
+                task_demo = td_p / "demo-gha"
+                task_demo.mkdir()
+                (task_demo / "environment.lock.json").write_text(
+                    json.dumps({"target_job_names": ["CI / unit-test (stable, postgres)"]}),
+                    encoding="utf-8",
+                )
+                narrowed_spec = packager._narrow_nop_spec_to_target_jobs(
+                    task_demo,
+                    td_p / "wrong",
+                    {
+                        "workflows": ["ci.yml", "aux.yml"],
+                        "jobs": {"ci.yml": ["detect-changes", "check", "unit-test"], "aux.yml": ["lint"]},
+                    },
+                )
+                self.assertIsNotNone(narrowed_spec)
+                self.assertEqual(narrowed_spec["workflows"], ["ci.yml"])
+                self.assertEqual(narrowed_spec["jobs"], {"ci.yml": ["detect-changes", "unit-test"]})
+
 
 if __name__ == "__main__":
     import unittest

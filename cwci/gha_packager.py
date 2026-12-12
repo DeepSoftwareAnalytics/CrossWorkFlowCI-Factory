@@ -2663,13 +2663,31 @@ def _dual_type_matrix_pin(pin_map: dict[str, list[Any]] | None) -> dict[str, lis
     return out
 
 
+_PURE_RUNTIME_VERSION_AXIS_RE = re.compile(
+    r"^(?:go(?:-?version)?|python(?:-?version)?|node(?:-?version)?|ruby(?:-?version)?|"
+    r"java(?:-?version)?|jdk(?:-?version)?|php(?:-?version)?|dotnet(?:-?version)?|"
+    r"elixir(?:-?version)?|otp(?:-?version)?|os|runner|ubuntu|fips)$",
+    re.I,
+)
+
+
 def extract_auto_matrix_pin(
     dest: Path,
     wf_names: list[str],
     jobs_map: dict[str, list[str]],
     candidates: list[dict[str, Any]],
 ) -> dict[str, list[Any]]:
-    """Auto-pin wide CI matrices (`> 2` combinations) to the failed Linux tuple(s) + 1 representative value."""
+    """Auto-pin CI matrices aligned with ci-bench-test v2 while preserving 100% evaluation difficulty.
+
+    Anti-difficulty-dilution guardrails:
+      1. Functional / backend / feature / shard matrix dimensions (`db`, `tls`, `backend`, `shard`, `io_model`, etc.)
+         are NEVER collapsed to 1 value.
+      2. If only a specific language runtime version failed historically (`0 < len(matched) < len(lvals)`, e.g.
+         `oldstable` or `3.10` or `msrv` compatibility bug), BOTH the failed version and primary version are kept.
+      3. Redundant runtime-version axes (`python-version`, `go-version`, `node-version`, `fips`) are pinned to 1
+         primary version ONLY when all versions fail identically AND the task already retains multi-job /
+         multi-workflow / service-sidecar / functional-matrix topology (`has_multi_gate_topology`).
+    """
     hist_names: list[str] = []
     for cand in candidates:
         tname = str((cand.get("target_job") or {}).get("name") or "").strip()
@@ -2696,6 +2714,24 @@ def extract_auto_matrix_pin(
     if not wf_dir.is_dir():
         return pins
 
+    total_kept_yaml_jobs = 0
+    has_any_service_sidecar = False
+    for wf_base in wf_names:
+        wf_file = wf_dir / wf_base
+        if not wf_file.is_file():
+            continue
+        doc = load_workflow(wf_file.read_bytes())
+        all_jobs = (doc.get("jobs") or {}) if isinstance(doc, dict) else {}
+        allowed = jobs_map.get(wf_base)
+        for jid, jdef in all_jobs.items():
+            if allowed and jid not in allowed:
+                continue
+            if not isinstance(jdef, dict):
+                continue
+            total_kept_yaml_jobs += 1
+            if jdef.get("services"):
+                has_any_service_sidecar = True
+
     for wf_base in wf_names:
         wf_file = wf_dir / wf_base
         if not wf_file.is_file():
@@ -2721,6 +2757,7 @@ def extract_auto_matrix_pin(
                 filtered_dims: dict[str, list[Any]] = {}
                 total_combos = 1
                 needs_pin = False
+                has_functional_multi_axis = False
                 for mk, mv in list_dims.items():
                     linux_vals = [
                         v for v in mv
@@ -2738,8 +2775,22 @@ def extract_auto_matrix_pin(
                     if linux_vals:
                         filtered_dims[mk] = linux_vals
                         total_combos *= len(linux_vals)
-                if total_combos > 2 or needs_pin:
+                        if len(linux_vals) >= 2 and not _PURE_RUNTIME_VERSION_AXIS_RE.match(str(mk).strip()):
+                            has_functional_multi_axis = True
+                has_multi_gate_topology = (
+                    len(wf_names) >= 2
+                    or total_kept_yaml_jobs >= 2
+                    or has_any_service_sidecar
+                    or has_functional_multi_axis
+                )
+                if total_combos >= 2 or needs_pin:
                     for mk, lvals in filtered_dims.items():
+                        is_pure_ver_axis = bool(_PURE_RUNTIME_VERSION_AXIS_RE.match(str(mk).strip()))
+                        # Anti-dilution Guardrail #1: NEVER pin functional/backend/feature/shard axes!
+                        if not is_pure_ver_axis:
+                            if len(lvals) < len(list_dims[mk]):
+                                pins[mk] = list(lvals)
+                            continue
                         if len(lvals) <= 1 and len(lvals) == len(list_dims[mk]):
                             continue
                         matched = []
@@ -2747,10 +2798,34 @@ def extract_auto_matrix_pin(
                             sv = str(v).strip().lower()
                             if sv and re.search(rf"(?<![a-z0-9.]){re.escape(sv)}(?![a-z0-9.])", hist_blob):
                                 matched.append(v)
-                        chosen = matched[:2] if matched else [_pick_representative_linux_matrix_val(mk, lvals)]
+                        rep_val = (
+                            "false" if str(mk).strip().lower() == "fips" and "false" in [str(x).lower() for x in lvals]
+                            else _pick_representative_linux_matrix_val(mk, lvals)
+                        )
+                        if str(mk).strip().lower() == "fips":
+                            for xv in lvals:
+                                if str(xv).lower() == "false":
+                                    rep_val = xv
+                                    break
+                        # Anti-dilution Guardrail #2: version-specific failure -> keep failed version + primary!
+                        is_version_specific_bug = 0 < len(matched) < len(lvals)
+                        if is_version_specific_bug or not has_multi_gate_topology:
+                            chosen = list(matched[:2]) if matched else [rep_val]
+                            if is_version_specific_bug and rep_val not in chosen and len(chosen) < 2:
+                                chosen.append(rep_val)
+                            if not has_multi_gate_topology and len(chosen) < 2 and len(lvals) >= 2:
+                                for xv in lvals:
+                                    if xv not in chosen:
+                                        chosen.append(xv)
+                                        break
+                            max_keep = 2
+                        else:
+                            # All runtime versions failed identically & multi-gate topology already exists -> pin 1 primary version (ci-bench-test v2)
+                            chosen = [rep_val]
+                            max_keep = 1
                         prev = pins.get(mk, [])
                         for item in chosen:
-                            if item not in prev and len(prev) < 2:
+                            if item not in prev and len(prev) < max_keep:
                                 prev.append(item)
                         pins[mk] = prev
             elif isinstance(matrix.get("include"), list) and len(matrix["include"]) > 2:
@@ -6000,9 +6075,10 @@ echo "[cwci-record-once] Zero-leak assertions PASSED (orphan baseline commit=1, 
             "--change", "ENV USER=root",
             "--change", "ENV LOGNAME=root",
             "--change", "ENV CARGO_NET_OFFLINE=true",
-            "--change", "ENV CARGO_TARGET_DIR=",
+            "--change", "ENV CARGO_TARGET_DIR=target",
             "--change", "ENV CARGO_BUILD_JOBS=4",
             "--change", "ENV RUST_TEST_THREADS=4",
+            "--change", "ENV NEXTEST_TEST_THREADS=4",
             "--change", "ENV CWCI_MAX_NODE_CPUS=8",
             "--change", "ENV PYTEST_XDIST_AUTO_NUM_WORKERS=4",
             "--change", "ENV NPM_CONFIG_OFFLINE=true",
@@ -6614,9 +6690,10 @@ echo "[cwci-inc-repair] Thin overlay + zero-leak assertions PASSED."
             "--change", "ENV USER=root",
             "--change", "ENV LOGNAME=root",
             "--change", "ENV CARGO_NET_OFFLINE=true",
-            "--change", "ENV CARGO_TARGET_DIR=",
+            "--change", "ENV CARGO_TARGET_DIR=target",
             "--change", "ENV CARGO_BUILD_JOBS=4",
             "--change", "ENV RUST_TEST_THREADS=4",
+            "--change", "ENV NEXTEST_TEST_THREADS=4",
             "--change", "ENV CWCI_MAX_NODE_CPUS=8",
             "--change", "ENV PYTEST_XDIST_AUTO_NUM_WORKERS=4",
             "--change", "ENV GOPROXY=file:///go/pkg/mod/cache/download",
@@ -7345,7 +7422,143 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         if pid1_reap_cmd not in cmds:
             cmds.append(pid1_reap_cmd)
             reasons.append("pid1:orphan-zombie-reaper")
+    if (
+        "reading file:///go/pkg/mod/cache/download/" in ci_log
+        or "cannot load module " in ci_log
+        or ("go: " in ci_log and "GOPROXY=file:///go/pkg/mod/cache/download" in ci_log and "no such file or directory" in ci_log)
+    ):
+        go_deep_cmd = (
+            "export PATH=\"/usr/local/go/bin:/root/go/bin:$PATH\" GOSUMDB=off && "
+            "for _gm in $(find /tmp/inc_work -maxdepth 5 -name go.mod -not -path '*/vendor/*' 2>/dev/null | sort | head -n 64); do "
+            "(cd \"$(dirname \"$_gm\")\" && timeout 180 go mod download all || true); done"
+        )
+        if go_deep_cmd not in cmds:
+            cmds.append(go_deep_cmd)
+            reasons.append("go:deep-multimodule-download")
+    missing_py_wheels = sorted({
+        m.group(1).strip()
+        for m in re.finditer(r"No matching distribution found for\s+([A-Za-z0-9_.\[\]-]+)", ci_log)
+        if m.group(1).strip() and not m.group(1).strip().startswith("-")
+    })[:12]
+    if missing_py_wheels:
+        q_wheels = " ".join(shlex.quote(w) for w in missing_py_wheels)
+        py_wheel_cmd = (
+            f"mkdir -p /opt/wheels && "
+            f"(PIP_NO_INDEX=0 python3 -m pip download -d /opt/wheels {q_wheels} || "
+            f"UV_OFFLINE=0 PIP_NO_INDEX=0 uv pip install --system {q_wheels} || true)"
+        )
+        if py_wheel_cmd not in cmds:
+            cmds.append(py_wheel_cmd)
+            reasons.append("pip:wheels:" + ",".join(missing_py_wheels[:3]))
     return apts[:10], cmds[:4], ", ".join(reasons[:6])
+
+
+def try_inline_eval_hot_repair(task_dir: Path, side: str, trial_dir: Path, jobs: Path) -> bool:
+    """ci-bench-test v2 inline single-task hot-repair inside `eval` (30-90s, 0 round-trip to model-build/image-build).
+
+    When `nop` or `oracle` hits a deterministic missing offline dependency (Go submodule, Cargo crate,
+    Python wheel/uv cache, pnpm store tarball, or Ubuntu `-dev` package), patches the existing `hardci-gha:<tag>`
+    in-place under a per-tag file lock, updates `environment.lock.json` + `workflow-build/status.json` digest,
+    and returns True so `execute_locked` immediately re-runs ONLY the failed side in the same eval slot.
+    """
+    if os.environ.get("CWCI_INLINE_EVAL_HOT_REPAIR", "1").strip().lower() in ("0", "false", "no"):
+        return False
+    lock_p = task_dir / "environment.lock.json"
+    if not lock_p.is_file():
+        return False
+    ci_log_p = trial_dir / "verifier" / "gha_logs" / "ci_evaluation.log"
+    if not ci_log_p.is_file():
+        return False
+    try:
+        ci_log = ci_log_p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    apts, cmds, reason = _deterministic_missing_dep_repair(ci_log)
+    if not apts and not cmds:
+        return False
+
+    cfg = read(lock_p)
+    tag = str(cfg.get("image_tag") or "")
+    repo = str(cfg.get("repository") or "")
+    wrong = str(cfg.get("fault") or "")
+    right = str(cfg.get("repair") or "")
+    if not (tag.startswith("hardci-gha:") and repo and wrong and right):
+        return False
+
+    hist_p = jobs / "_inline_hot_repairs.json"
+    hist: dict[str, Any] = read(hist_p) if hist_p.is_file() else {"rounds": []}
+    rounds: list[dict[str, Any]] = list(hist.get("rounds") or [])
+    max_rounds = int(os.environ.get("CWCI_INLINE_EVAL_MAX_HOT_REPAIRS", "2") or 2)
+    sig = hashlib.sha256(json.dumps({"apts": apts, "cmds": cmds}, sort_keys=True).encode()).hexdigest()[:16]
+    if len(rounds) >= max_rounds or any(r.get("sig") == sig for r in rounds):
+        return False
+
+    build_dir = auditor.STORE / "builds" / repo.replace("/", "__") / f"{wrong}..{right}"
+    status_p = build_dir / "workflow-build" / "status.json"
+    source_git = build_dir / "source.git"
+
+    safe_tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", tag)
+    tag_lock_p = Path(tempfile.gettempdir()) / f"cwci-inline-hotrepair-{safe_tag}.lock"
+    with tag_lock_p.open("a") as flock_f:
+        fcntl.flock(flock_f, fcntl.LOCK_EX)
+        tmp_tar_dir = Path(tempfile.mkdtemp(prefix="cwci_hotrep_tars_"))
+        try:
+            fault_tar = tmp_tar_dir / "fault.tar"
+            repair_tar = tmp_tar_dir / "repair.tar"
+            if source_git.is_dir():
+                with fault_tar.open("wb") as fs:
+                    subprocess.run(["git", "-C", str(source_git), "archive", wrong], stdout=fs, check=True, timeout=180)
+                with repair_tar.open("wb") as rs:
+                    subprocess.run(["git", "-C", str(source_git), "archive", right], stdout=rs, check=True, timeout=180)
+            else:
+                with fault_tar.open("wb") as fs:
+                    subprocess.run(
+                        ["docker", "run", "--rm", "--network", "none", tag, "git", "-C", "/app", "archive", "--format=tar", "HEAD"],
+                        stdout=fs, check=True, timeout=180,
+                    )
+            st_doc = read(status_p) if status_p.is_file() else {}
+            tools = ((st_doc.get("ecosystems") or {}).get("tools")) or {}
+            row_stub = {"repository": repo, "wrong": wrong, "right": right}
+            thin_spec = {
+                "tools": tools,
+                "extra_apt_packages": apts,
+                "extra_build_cmds": cmds,
+                "extra_env": {},
+            }
+            with (jobs / (side + ".log")).open("a", encoding="utf-8") as log_f:
+                log_f.write(f"[cwci-inline-hot-repair] side={side} tag={tag} reason={reason}\n")
+                log_f.flush()
+                new_id = build_gha_incremental_overlay(
+                    row_stub, fault_tar, tag, tag, thin_spec, log_f, timeout_sec=360,
+                )
+            cfg["image"] = new_id
+            save(lock_p, cfg)
+            if status_p.is_file():
+                st_doc["image"] = new_id
+                save(status_p, st_doc)
+            rounds.append({
+                "side": side,
+                "sig": sig,
+                "reason": reason,
+                "new_image": new_id,
+                "ts": time.time(),
+            })
+            save(hist_p, {"rounds": rounds})
+            try:
+                from cwci import packager as _pkg_mod
+                new_pk = _pkg_mod.package_key(task_dir)
+                new_jobs_link = jobs.parent / new_pk
+                if new_pk and new_jobs_link != jobs and not new_jobs_link.exists():
+                    os.symlink(jobs.resolve().name, new_jobs_link)
+            except Exception:
+                pass
+            logging.info("Inline eval hot-repair succeeded on %s (%s): %s -> %s", task_dir.name, side, reason, new_id[:19])
+            return True
+        except Exception as exc:
+            logging.warning("Inline eval hot-repair failed on %s (%s): %s", task_dir.name, side, exc)
+            return False
+        finally:
+            shutil.rmtree(tmp_tar_dir, ignore_errors=True)
 
 
 def plan_gha_incremental_repair(
@@ -9004,8 +9217,9 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
         if not _keep_opt_sibs:
             opt_map = receipt.get("optional_siblings") or {}
             _pub_drag_re = re.compile(
-                r"(?:^|[-_\s/()])(?:coverage|cov|codecov|llvm-cov|bench|benchmark|benchmarks|"
-                r"compatibility|compat|wasm|wasm32|wasm-pack|sdist|wheels?|fuzz|fuzzing|soak|stress|nightly|miri)(?:$|[-_\s/()])",
+                r"(?:^|[-_\s/()])(?:coverage|cov|codecov|coveralls|llvm-cov|bench|benchmark|benchmarks|"
+                r"compatibility|compat|wasm|wasm32|wasm-pack|sdist|wheels?|fuzz|fuzzing|soak|stress|nightly|miri|"
+                r"cloud[-_]test|govulncheck|snyk|sonar(?:cloud|qube)?|codeql|dependabot|ossf[-_]scorecard|trivy[-_]?scan)(?:$|[-_\s/()])",
                 re.I,
             )
             _pub_core_test_re = re.compile(

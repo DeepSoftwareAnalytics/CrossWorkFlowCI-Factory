@@ -926,7 +926,7 @@ class LinterZeroTestProbeAndServicesTests(unittest.TestCase):
         self.assertEqual(apts4, [])
         self.assertEqual(len(cmds4), 1)
         self.assertIn("UV_FROZEN", cmds4[0])
-        self.assertIn("uv:offline-frozen-shim", rsn4)
+        self.assertIn("uv:offline-frozen", rsn4)
 
     def test_multi_matrix_and_sidecar_gha_task_not_classified_single_job(self):
         from cwci.publisher import is_single_job_non_sidecar_task

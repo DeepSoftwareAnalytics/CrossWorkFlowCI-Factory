@@ -1802,7 +1802,16 @@ def _is_heavy_compile_repo(repo: str) -> bool:
 
 
 def _has_sibling_image_ready(repo: str) -> bool:
-    """Fast check whether this repository already has a warm `image_ready` build we can compound from."""
+    """Fast check whether this repository already has a warm `image_ready` or published `harbor_tasks` build."""
+    repo_cf = str(repo or "").strip().casefold()
+    if not repo_cf:
+        return False
+    ht_root = Path(__file__).resolve().parents[1] / "harbor_tasks"
+    repo_slug_pfx = repo_cf.replace("/", "-") + "-"
+    if ht_root.is_dir():
+        for td in ht_root.glob(f"{repo_slug_pfx}*-gha"):
+            if td.is_dir():
+                return True
     repo_dir = STORE / "builds" / str(repo or "").replace("/", "__")
     if not repo_dir.is_dir():
         return False
@@ -2451,9 +2460,14 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                                                 else (3 if (not is_heavy and (archetype_000_tier == 0 or (is_proven_zero and has_warm_sib and archetype_000_tier <= 1)))
                                                       else (4 + archetype_000_tier + (2 if (is_heavy and has_fast_pending) else 0)))))))
                     )
+                    prefer_warm_sib = os.environ.get("CWCI_PRIORITIZE_WARM_SIBLING_BUILDS", "1").strip().lower() not in ("0", "false", "no")
+                    has_any_sib_eligible = prefer_warm_sib and any(
+                        sibling_ready_cache.get(x[0]["repository"]) for x in eligible_now
+                    )
                     return (
                         active_repos.get(repo_name, 0) >= repo_cap,
                         bool(item[5]),
+                        (not has_warm_sib) if has_any_sib_eligible else False,
                         priority_000_ladder,
                         min_cat_active > 0 if (cats and not allow_dual_warm_chain and not is_pure_000) else False,
                         not is_hard_priority if not is_pure_000 else False,
@@ -2834,6 +2848,98 @@ def _prepare_host_fail_repo_for_fast_verifier(task_p: Path, jobs: Path) -> Path 
         return None
 
 
+def _narrow_nop_spec_to_target_jobs(
+    task_p: Path,
+    fail_repo_host: Path | None,
+    spec_doc: dict,
+) -> dict | None:
+    """For internal `nop` QA only: run ONLY the historically failing target job(s) (+ transitive `needs:` closure).
+
+    `oracle` and exported `tests/verify_spec.json` continue running 100% of all required workflows & jobs,
+    preserving 100% agent evaluation difficulty while cutting internal `nop` verification wall-clock by 40-70%.
+    """
+    lock_p = task_p / "environment.lock.json"
+    if not lock_p.is_file():
+        return None
+    try:
+        cfg = read(lock_p)
+    except Exception:
+        return None
+    target_names = [str(x).strip().lower() for x in (cfg.get("target_job_names") or ()) if str(x).strip()]
+    jobs_map = spec_doc.get("jobs")
+    if not target_names or not isinstance(jobs_map, dict):
+        return None
+    orig_total = sum(len(v) for v in jobs_map.values() if isinstance(v, list))
+    if orig_total <= 1:
+        return None
+
+    target_tokens: set[str] = set()
+    for tn in target_names:
+        base_tn = tn.split("(", 1)[0].strip()
+        if "/" in base_tn:
+            base_tn = base_tn.rsplit("/", 1)[-1].strip()
+        if base_tn:
+            target_tokens.add(base_tn)
+        target_tokens.add(tn)
+
+    wf_root = (fail_repo_host / ".github" / "workflows") if (fail_repo_host and (fail_repo_host / ".github" / "workflows").is_dir()) else None
+    narrowed_jobs: dict[str, list[str]] = {}
+    for wf_name, jlist in jobs_map.items():
+        if not isinstance(jlist, list) or not jlist:
+            continue
+        wf_doc = {}
+        if wf_root and (wf_root / wf_name).is_file():
+            try:
+                wf_doc = load_workflow((wf_root / wf_name).read_bytes()) or {}
+            except Exception:
+                wf_doc = {}
+        yaml_jobs = (wf_doc.get("jobs") or {}) if isinstance(wf_doc, dict) else {}
+
+        matched_jids: set[str] = set()
+        for jid in jlist:
+            jid_l = str(jid).strip().lower()
+            jdef = yaml_jobs.get(jid) if isinstance(yaml_jobs, dict) else None
+            jdisp = str((jdef or {}).get("name") or "").split("(", 1)[0].strip().lower() if isinstance(jdef, dict) else ""
+            if (
+                jid_l in target_tokens
+                or (jdisp and jdisp in target_tokens)
+                or any(jid_l == tok or (len(jid_l) >= 4 and (tok.endswith(f"/ {jid_l}") or tok.startswith(f"{jid_l} ("))) for tok in target_names)
+                or (jdisp and any(jdisp == tok or tok.startswith(f"{jdisp} (") or f"/ {jdisp}" in tok for tok in target_names))
+            ):
+                matched_jids.add(jid)
+
+        if not matched_jids:
+            continue
+
+        # Transitively include upstream `needs:` dependencies within this workflow
+        closure = set(matched_jids)
+        queue = list(matched_jids)
+        while queue:
+            cur = queue.pop(0)
+            jdef = yaml_jobs.get(cur) if isinstance(yaml_jobs, dict) else None
+            if not isinstance(jdef, dict):
+                continue
+            raw_needs = jdef.get("needs")
+            needs_list = [raw_needs] if isinstance(raw_needs, str) else (list(raw_needs) if isinstance(raw_needs, list) else [])
+            for nd in needs_list:
+                nd_s = str(nd).strip()
+                if nd_s and nd_s not in closure and (nd_s in jlist or nd_s in yaml_jobs):
+                    closure.add(nd_s)
+                    queue.append(nd_s)
+
+        ordered = [j for j in jlist if j in closure] + [j for j in sorted(closure) if j not in jlist]
+        if ordered:
+            narrowed_jobs[wf_name] = ordered
+
+    new_total = sum(len(v) for v in narrowed_jobs.values())
+    if 0 < new_total < orig_total:
+        out = dict(spec_doc)
+        out["workflows"] = [w for w in (spec_doc.get("workflows") or list(narrowed_jobs.keys())) if w in narrowed_jobs] or list(narrowed_jobs.keys())
+        out["jobs"] = narrowed_jobs
+        return out
+    return None
+
+
 def _run_direct_gha_verifier_trial(task: Path, harbor_agent: str, agent: str, jobs: Path, job: Path) -> bool:
     """Bypass Harbor's redundant 15GB env-main + BuildKit rebuilds for Engine-B nop/oracle QA.
 
@@ -2903,6 +3009,14 @@ def _run_direct_gha_verifier_trial(task: Path, harbor_agent: str, agent: str, jo
         if int(fast_spec_doc.get("timeout_sec") or 0) > max_inner_sec:
             fast_spec_doc["timeout_sec"] = max_inner_sec
             spec_changed = True
+        if (
+            harbor_agent == "nop"
+            and os.environ.get("CWCI_FAST_NOP_TARGET_JOBS_ONLY", "1").strip().lower() not in ("0", "false", "no")
+        ):
+            narrowed = _narrow_nop_spec_to_target_jobs(task_p, fail_repo_host, fast_spec_doc)
+            if narrowed is not None:
+                fast_spec_doc = narrowed
+                spec_changed = True
         if (
             harbor_agent == "oracle"
             and os.environ.get("CWCI_FAST_ORACLE_SKIP_PROBE", "1").strip().lower() not in ("0", "false", "no")
@@ -3066,9 +3180,35 @@ def execute_locked(task, agent, jobs, cli):
             and harbor_agent in ("nop", "oracle")
             and os.environ.get("CWCI_DIRECT_GHA_VERIFIER", "1").strip().lower() not in ("0", "false", "no")
         )
-        if use_direct_fast and _run_direct_gha_verifier_trial(Path(task), harbor_agent, agent, jobs, job):
-            cleanup_trial_containers(job)
-            results = list(job.glob("*/result.json"))
+        if use_direct_fast:
+            max_inline_tries = 1 + int(os.environ.get("CWCI_INLINE_EVAL_MAX_HOT_REPAIRS", "2") or 2)
+            for _inline_idx in range(max_inline_tries):
+                if _run_direct_gha_verifier_trial(Path(task), harbor_agent, agent, jobs, job):
+                    cleanup_trial_containers(job)
+                    results = list(job.glob("*/result.json"))
+                if len(results) != 1 or _inline_idx + 1 >= max_inline_tries:
+                    break
+                trial_doc = read(results[0])
+                r_val = (trial_doc.get("verifier_result") or {}).get("rewards", {}).get("reward")
+                want_val = 0 if harbor_agent == "nop" else 1
+                needs_hot_check = (r_val != want_val)
+                if not needs_hot_check and harbor_agent == "nop":
+                    ci_log_chk = results[0].parent / "verifier" / "gha_logs" / "ci_evaluation.log"
+                    if ci_log_chk.is_file():
+                        try:
+                            txt_chk = ci_log_chk.read_text(encoding="utf-8", errors="replace")
+                            needs_hot_check = bool(OFFLINE_ENV_ERROR_RE.search(txt_chk))
+                        except OSError:
+                            needs_hot_check = False
+                if not needs_hot_check:
+                    break
+                from cwci import gha_packager as _gha_hot
+                if not _gha_hot.try_inline_eval_hot_repair(Path(task), harbor_agent, results[0].parent, jobs):
+                    break
+                cleanup_trial_containers(job)
+                if job.exists():
+                    job.rename(jobs / f"{agent}-hotrepaired-{_inline_idx + 1}-{time.time_ns()}")
+                results = []
         if not results:
             probe_img = "alpine:3.23.4@sha256:5b10f432ef3da1b8d4c7eb6c487f2f5a8f096bc91145e68878dd4a5019afde11"
             for _probe_try in range(2):
