@@ -7278,23 +7278,16 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         if nextest_cmd not in cmds:
             cmds.append(nextest_cmd)
             reasons.append("cargo:nextest")
-    if (
+    if "x86_64-unknown-linux-musl" in ci_log and (
         "attempting to make an HTTP request, but --offline was specified" in ci_log
-        or "offline mode (via `--offline`) can sometimes cause surprising resolution failures" in ci_log
         or "error: no matching package named `" in ci_log
+        or "can't find crate for `std`" in ci_log
     ):
-        musl_part = ""
-        if "x86_64-unknown-linux-musl" in ci_log:
-            _add_apt("musl-tools", "rust:musl-tools")
-            musl_part = "for _tc in $(rustup toolchain list 2>/dev/null | awk '{print $1}'); do rustup target add x86_64-unknown-linux-musl --toolchain \"$_tc\" 2>/dev/null || true; done; "
-        cargo_deep_cmd = (
-            musl_part
-            + "for _ct in $(find /tmp/inc_work -maxdepth 4 -name Cargo.toml -not -path '*/target/*' 2>/dev/null | sort | head -n 64); do "
-            "(cd \"$(dirname \"$_ct\")\" && (CARGO_HOME=/root/.cargo CARGO_NET_OFFLINE=false timeout 240 cargo fetch --locked || CARGO_HOME=/root/.cargo CARGO_NET_OFFLINE=false timeout 240 cargo fetch || true)); done"
-        )
-        if cargo_deep_cmd not in cmds:
-            cmds.append(cargo_deep_cmd)
-            reasons.append("cargo:deep-subworkspace-fetch")
+        _add_apt("musl-tools", "rust:musl-tools")
+        musl_cmd = "for _tc in $(rustup toolchain list 2>/dev/null | awk '{print $1}'); do rustup target add x86_64-unknown-linux-musl --toolchain \"$_tc\" 2>/dev/null || true; done"
+        if musl_cmd not in cmds:
+            cmds.append(musl_cmd)
+            reasons.append("rust:musl-target")
     if "binaries.prisma.sh" in ci_log:
         prisma_cmd = (
             "mkdir -p /root/.cache/prisma && "
@@ -7342,6 +7335,8 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
             reasons.append("cargo:hack")
     if (
         "attempting to make an HTTP request, but --offline was specified" in ci_log
+        or "offline mode (via `--offline`) can sometimes cause surprising resolution failures" in ci_log
+        or "error: no matching package named `" in ci_log
         or "location searched: crates.io index" in ci_log
         or "you are in the offline mode (--offline)" in ci_log
     ):
@@ -7349,19 +7344,21 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
             m.group(1).strip()
             for m in re.finditer(r"--features(?:=|\s+)([A-Za-z0-9_,-]+)", ci_log)
             if m.group(1).strip()
-        })[:6]
+        })[:4]
         feat_warm = "".join(
-            f"CARGO_NET_OFFLINE=false CARGO_HTTP_MULTIPLEXING=false cargo metadata --features {shlex.quote(fs)} --format-version 1 >/dev/null 2>&1 || true; "
+            f"timeout 60 cargo metadata --features {shlex.quote(fs)} --format-version 1 >/dev/null 2>&1 || true; "
             for fs in feat_sets
         )
         cargo_fetch_cmd = (
-            "export CARGO_NET_OFFLINE=false CARGO_HTTP_MULTIPLEXING=false; "
-            "for _cmf in $(find . -maxdepth 3 -name Cargo.toml -not -path '*/target/*' -not -path '*/.git/*' 2>/dev/null | head -n 16); do "
-            "  cargo fetch --manifest-path \"$_cmf\" 2>/dev/null || true; "
-            "  cargo metadata --all-features --manifest-path \"$_cmf\" --format-version 1 >/dev/null 2>&1 || true; "
+            "export CARGO_NET_OFFLINE=false CARGO_HTTP_MULTIPLEXING=false CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse; "
+            "_manifests=$(find . -maxdepth 3 -name Cargo.lock -not -path '*/target/*' -exec sh -c 'f=\"$(dirname \"$1\")/Cargo.toml\"; [ -f \"$f\" ] && echo \"$f\"' _ {} \\; 2>/dev/null | sort -u | head -n 6); "
+            "[ -z \"$_manifests\" ] && [ -f Cargo.toml ] && _manifests=./Cargo.toml; "
+            "for _cmf in $_manifests; do "
+            "  timeout 90 cargo fetch --manifest-path \"$_cmf\" 2>/dev/null || "
+            "  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY CARGO_SOURCE_CRATES_IO_REPLACE_WITH=rsproxy-sparse CARGO_SOURCE_RSPROXY_SPARSE_REGISTRY=sparse+https://rsproxy.cn/index/ timeout 90 cargo fetch --manifest-path \"$_cmf\" 2>/dev/null || true; "
+            "  timeout 90 cargo metadata --all-features --manifest-path \"$_cmf\" --format-version 1 >/dev/null 2>&1 || "
+            "  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY CARGO_SOURCE_CRATES_IO_REPLACE_WITH=rsproxy-sparse CARGO_SOURCE_RSPROXY_SPARSE_REGISTRY=sparse+https://rsproxy.cn/index/ timeout 90 cargo metadata --all-features --manifest-path \"$_cmf\" --format-version 1 >/dev/null 2>&1 || true; "
             "done; "
-            "cargo metadata --all-features --format-version 1 >/dev/null 2>&1 || true; "
-            "cargo metadata --no-default-features --format-version 1 >/dev/null 2>&1 || true; "
             "mkdir -p /usr/local/cargo /root/.cargo; "
             "for _cdir in registry git; do "
             "  [ -d \"/usr/local/cargo/$_cdir\" ] && cp -rn \"/usr/local/cargo/$_cdir\" /root/.cargo/ 2>/dev/null || true; "
