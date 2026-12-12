@@ -6774,6 +6774,8 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         if deno_cmd not in cmds:
             cmds.append(deno_cmd)
             reasons.append("cmd:deno")
+    if "Could not find `protoc`" in ci_log or "protoc: command not found" in ci_log:
+        _add_apt("protobuf-compiler", "rust:prost-protoc")
     if (
         "no such command: `nextest`" in ci_log
         or "cargo-nextest: not found" in ci_log
