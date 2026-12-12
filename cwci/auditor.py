@@ -968,8 +968,8 @@ MESSAGING_STORAGE_RE = re.compile(
 )
 CI_BUILD_CONFIG_RE = FILTERS["ci_build"]
 TEST_OR_DATA_PATH_RE = re.compile(
-    r"(^|/)(?:[a-z0-9]+[-_])?tests?/|(^|/)e2e/|__tests__|_test\.(?:go|py|rs)$|"
-    r"(?:^|/)test_[^/]+\.(?:py|rs|rb)$|\.test\.[jt]sx?$|\.spec\.[jt]sx?$|test-data/",
+    r"(^|/)(?:[a-z0-9]+[-_])?tests?/|(^|/)(?:test[-_]?cases?|testdata|test-data|fixtures?|snapshots?|mocks?|benchmarks?|e2e)/|"
+    r"__tests__|_test\.(?:go|py|rs)$|(?:^|/)test_[^/]+\.(?:py|rs|rb)$|\.test\.[jt]sx?$|\.spec\.[jt]sx?$",
     re.I,
 )
 NON_CORE_BASELINE_OR_ASSET_RE = re.compile(
