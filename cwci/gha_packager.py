@@ -1,6 +1,7 @@
 """Automatic Warm-Snapshot runner_image builder, verify_spec generator, and Harbor 1.4 Separate-Verifier packager (Engine B)."""
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import logging
