@@ -1843,7 +1843,29 @@ jobs:
             # v891: 1-shot first-pass cargo-hack, cargo-nextest, rust-toolchain alias, prisma warm, and /dev/shm staging
             self.assertIn("cargo-hack-x86_64-unknown-linux-gnu.tar.gz", rec_src_v890)
             self.assertIn("schema.prisma", rec_src_v890)
-            self.assertIn("/dev/shm/cwci-gha-stage-", rec_src_v890)
+            self.assertIn("_resolve_gha_stage_work_root", rec_src_v890)
+            # v894: DinD DOCKER_HOST must stay on ep.shared_work_root instead of host /dev/shm
+            import os
+            from types import SimpleNamespace
+            with tempfile.TemporaryDirectory() as td_ep:
+                fake_ep = SimpleNamespace(shared_work_root=Path(td_ep) / "shared_dind_work")
+                old_dh = os.environ.get("DOCKER_HOST")
+                old_wr = os.environ.get("CWCI_GHA_WORK_ROOT")
+                try:
+                    os.environ.pop("CWCI_GHA_WORK_ROOT", None)
+                    os.environ["DOCKER_HOST"] = "unix:///mnt/sda/home/jiangty9/CrossWorkflowCIBench/dind/sock/docker.sock"
+                    self.assertEqual(gha_packager._resolve_gha_stage_work_root(fake_ep), fake_ep.shared_work_root)
+                finally:
+                    if old_dh is None:
+                        os.environ.pop("DOCKER_HOST", None)
+                    else:
+                        os.environ["DOCKER_HOST"] = old_dh
+                    if old_wr is not None:
+                        os.environ["CWCI_GHA_WORK_ROOT"] = old_wr
+                empty_jf = Path(td_ep) / "empty.json"
+                empty_jf.write_bytes(b"")
+                from cwci import auditor as _aud_mod
+                self.assertEqual(_aud_mod.read(empty_jf), {})
             # v893: workflow-YAML generic setup replay, UV_CACHE_DIR persistence, generic cargo-<subcmd> & cp3XX uv repair, and hardcoded test-network pre-filter
             self.assertIn("PY_GENERIC_WF_REPLAY", rec_src_v890)
             self.assertIn("UV_CACHE_DIR=/opt/eco-cache/uv", rec_src_v890)

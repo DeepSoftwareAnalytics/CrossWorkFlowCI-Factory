@@ -3564,6 +3564,23 @@ def _run_serialized_docker_commit(
             lf.close()
 
 
+def _resolve_gha_stage_work_root(ep) -> Path:
+    """Use /dev/shm RAM staging only when talking to the host's native dockerd.
+    When DOCKER_HOST targets a DinD socket (e.g. remote jiangty9-156-15), /dev/shm inside
+    DinD is isolated from host /dev/shm, so we must stage under ep.shared_work_root."""
+    work_root = ep.shared_work_root
+    docker_host = (os.environ.get("DOCKER_HOST") or "").strip()
+    is_host_dockerd = docker_host in ("", "unix:///var/run/docker.sock", "unix:///run/docker.sock")
+    if is_host_dockerd and not os.environ.get("CWCI_GHA_WORK_ROOT") and Path("/dev/shm").is_dir():
+        try:
+            if shutil.disk_usage("/dev/shm").free >= 32 * (1024 ** 3):
+                work_root = Path(f"/dev/shm/cwci-gha-stage-{os.getuid()}")
+        except OSError:
+            pass
+    work_root.mkdir(parents=True, exist_ok=True)
+    return work_root
+
+
 def record_once_freeze_image(
     row: dict[str, Any],
     dest: Path,
@@ -3597,14 +3614,7 @@ def record_once_freeze_image(
 
     ep = EnginePaths.from_env()
     rt_root = ep.runner_client.parents[2]
-    work_root = ep.shared_work_root
-    if not os.environ.get("CWCI_GHA_WORK_ROOT") and Path("/dev/shm").is_dir():
-        try:
-            if shutil.disk_usage("/dev/shm").free >= 32 * (1024 ** 3):
-                work_root = Path(f"/dev/shm/cwci-gha-stage-{os.getuid()}")
-        except OSError:
-            pass
-    work_root.mkdir(parents=True, exist_ok=True)
+    work_root = _resolve_gha_stage_work_root(ep)
 
     run_id = hashlib.sha256(f"{row['repository']}:{row['wrong']}:{row['right']}:{time.time_ns()}".encode()).hexdigest()[:12]
     cname = f"cwci-rec-{run_id}"
@@ -6094,14 +6104,7 @@ def build_gha_incremental_overlay(
     from cwci.gha_engine.runner_engine import EnginePaths
 
     ep = EnginePaths.from_env()
-    work_root = ep.shared_work_root
-    if not os.environ.get("CWCI_GHA_WORK_ROOT") and Path("/dev/shm").is_dir():
-        try:
-            if shutil.disk_usage("/dev/shm").free >= 32 * (1024 ** 3):
-                work_root = Path(f"/dev/shm/cwci-gha-stage-{os.getuid()}")
-        except OSError:
-            pass
-    work_root.mkdir(parents=True, exist_ok=True)
+    work_root = _resolve_gha_stage_work_root(ep)
     run_id = hashlib.sha256(f"inc:{row['repository']}:{prev_tag}:{final_tag}:{time.time_ns()}".encode()).hexdigest()[:12]
     cname = f"cwci-rec-inc-{run_id}"
     stage_dir = Path(tempfile.mkdtemp(prefix=f"inc_stage_{run_id}_", dir=str(work_root)))

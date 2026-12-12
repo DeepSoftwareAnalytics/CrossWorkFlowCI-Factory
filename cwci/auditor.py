@@ -2371,7 +2371,20 @@ def directory(row, stage):
 
 
 def read(path):
-    return json.loads(path.read_bytes())
+    for attempt in range(2):
+        try:
+            raw = path.read_bytes()
+            if not raw or not raw.strip():
+                if attempt == 0:
+                    time.sleep(0.05)
+                    continue
+                return {}
+            return json.loads(raw)
+        except (json.JSONDecodeError, OSError):
+            if attempt == 0:
+                time.sleep(0.05)
+                continue
+            raise
 
 
 def review_packet_evidence(row):
