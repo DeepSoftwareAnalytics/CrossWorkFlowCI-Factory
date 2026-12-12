@@ -5901,11 +5901,11 @@ def build_gha_incremental_overlay(
             pkg_str = " ".join(shlex.quote(p) for p in apt_pkgs)
             if pkg_str:
                 script_lines.append(
-                    f"timeout 180 apt-get -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=20 -o Acquire::Retries=2 update && "
-                    f"timeout 180 apt-get -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=20 install -y --no-install-recommends {pkg_str} || true"
+                    f"timeout 180 apt-get -o Acquire::http::Proxy=false -o Acquire::https::Proxy=false -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=20 -o Acquire::Retries=2 update && "
+                    f"timeout 180 apt-get -o Acquire::http::Proxy=false -o Acquire::https::Proxy=false -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=20 install -y --no-install-recommends {pkg_str} || true"
                 )
             else:
-                script_lines.append("timeout 90 apt-get -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=15 -o Acquire::Retries=2 update -qq >/dev/null 2>&1 || true")
+                script_lines.append("timeout 90 apt-get -o Acquire::http::Proxy=false -o Acquire::https::Proxy=false -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=15 -o Acquire::Retries=2 update -qq >/dev/null 2>&1 || true")
         for cmd_str in extra_cmds:
             script_lines.append(f"timeout 300 bash -c {shlex.quote(cmd_str)} || true")
         script_lines.extend([
@@ -7425,6 +7425,13 @@ def build_gha_image(
             if not bad_list or wf_k not in jobs_map:
                 continue
             allowed_drop = set(bad_list) & set(optional_siblings.get(wf_k) or ())
+            wf_file_chk = dest / "wrong" / ".github" / "workflows" / wf_k
+            if wf_file_chk.is_file():
+                wf_txt_chk = wf_file_chk.read_text(encoding="utf-8", errors="replace")
+                for cand_j in bad_list:
+                    if cand_j not in allowed_drop and cand_j in jobs_map[wf_k]:
+                        if check_workflow_offline_infeasible(wf_txt_chk, repo_slug=row["repository"], target_job_names=[cand_j]):
+                            allowed_drop.add(cand_j)
             if not allowed_drop:
                 continue
             rem = [j for j in jobs_map[wf_k] if j not in allowed_drop]
