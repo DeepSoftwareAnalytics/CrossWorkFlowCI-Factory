@@ -7057,25 +7057,33 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         cmd_name = m.group(1)
         if cmd_name in DETERMINISTIC_CMD_APT_MAP:
             _add_apt(DETERMINISTIC_CMD_APT_MAP[cmd_name], f"cmd:{cmd_name}")
+    need_pnpm_meta = "ERR_PNPM_NO_OFFLINE_META" in ci_log
+    pnpm_meta_step = (
+        " && (cd \"$pdir\" && XDG_CACHE_HOME=/root/.cache NPM_CONFIG_OFFLINE=false npm_config_offline=false "
+        "timeout 120 pnpm install --ignore-scripts --lockfile-only --store-dir=/opt/npm-cache/pnpm-store "
+        "--config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || true)"
+        if need_pnpm_meta
+        else ""
+    )
     pnpm_full_cmd = (
         "mkdir -p /usr/local/lib/node_modules/pnpm /opt/npm-cache/pnpm-store && "
-        "_pm_ver=$(sed -n 's/.*\"packageManager\"[[:space:]]*:[[:space:]]*\"pnpm@\\([0-9][0-9.]*\\).*/\\1/p' /tmp/inc_work/package.json 2>/dev/null | head -n1 || true) && "
+        "_pm_ver=$(sed -n 's/.*\"packageManager\"[[:space:]]*:[[:space:]]*\"pnpm@\\([0-9][0-9.]*\\).*/\\1/p' ./package.json 2>/dev/null | head -n1 || true) && "
         "case \"$_pm_ver\" in 8) _pm_ver=8.15.9 ;; 9) _pm_ver=9.15.9 ;; 10|\"\") _pm_ver=10.27.0 ;; 11) _pm_ver=11.7.0 ;; 12) _pm_ver=12.28.0 ;; esac && "
         "_cur_pnpm=$(pnpm --version 2>/dev/null || true) && "
         "([ \"$_cur_pnpm\" = \"$_pm_ver\" ] || ("
         "rm -rf /usr/local/lib/node_modules/pnpm/* && "
-        "(curl -fsSL -m 25 \"https://registry.npmjs.org/pnpm/-/pnpm-${_pm_ver}.tgz\" | tar -xzf - --strip-components=1 -C /usr/local/lib/node_modules/pnpm || "
-        "env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY curl -fsSL -m 25 \"https://registry.npmmirror.com/pnpm/-/pnpm-${_pm_ver}.tgz\" | tar -xzf - --strip-components=1 -C /usr/local/lib/node_modules/pnpm) && "
+        "(env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY curl -fsSL -m 25 \"https://registry.npmmirror.com/pnpm/-/pnpm-${_pm_ver}.tgz\" | tar -xzf - --strip-components=1 -C /usr/local/lib/node_modules/pnpm || "
+        "curl -fsSL -m 25 \"https://registry.npmjs.org/pnpm/-/pnpm-${_pm_ver}.tgz\" | tar -xzf - --strip-components=1 -C /usr/local/lib/node_modules/pnpm) && "
         "chmod +x /usr/local/lib/node_modules/pnpm/bin/pnpm.cjs /usr/local/lib/node_modules/pnpm/bin/pnpx.cjs && "
         "ln -sf /usr/local/lib/node_modules/pnpm/bin/pnpm.cjs /usr/local/bin/pnpm && "
         "ln -sf /usr/local/lib/node_modules/pnpm/bin/pnpx.cjs /usr/local/bin/pnpx && "
         "([ -e /opt/eco-cache/pnpm/pnpm ] && ln -sfn /usr/local/bin/pnpm /opt/eco-cache/pnpm/pnpm || true))) && "
-        "for pdir in $(find /tmp/inc_work -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' -exec dirname {} \\; 2>/dev/null | sort -u | head -n 6); do "
+        "for pdir in $(find . -maxdepth 4 -name pnpm-lock.yaml -not -path '*/node_modules/*' -exec dirname {} \\; 2>/dev/null | sort -u | head -n 4); do "
         "(cd \"$pdir\" && XDG_CACHE_HOME=/root/.cache NPM_CONFIG_OFFLINE=false npm_config_offline=false "
-        "pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || true) && "
-        "(cd \"$pdir\" && XDG_CACHE_HOME=/root/.cache NPM_CONFIG_OFFLINE=false npm_config_offline=false "
-        "pnpm install --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || true); "
-        "done"
+        "(timeout 120 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmmirror.com --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || "
+        "timeout 120 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || true))"
+        + pnpm_meta_step +
+        "; done"
     )
     for m in re.finditer(r"(?:^|\s|:\s*)([A-Za-z0-9_.-]+):\s+command not found\b", ci_log, re.M):
         cmd_name = m.group(1).strip()
@@ -7472,8 +7480,8 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         or ("go: " in ci_log and "GOPROXY=file:///go/pkg/mod/cache/download" in ci_log and "no such file or directory" in ci_log)
     ):
         go_deep_cmd = (
-            "export PATH=\"/usr/local/go/bin:/root/go/bin:$PATH\" GOSUMDB=off && "
-            "for _gm in $(find /tmp/inc_work -maxdepth 5 -name go.mod -not -path '*/vendor/*' 2>/dev/null | sort | head -n 64); do "
+            "export PATH=\"/usr/local/go/bin:/root/go/bin:$PATH\" GOPROXY=\"https://goproxy.cn,https://proxy.golang.org,direct\" GOSUMDB=off && "
+            "for _gm in $(find . -maxdepth 5 -name go.mod -not -path '*/vendor/*' 2>/dev/null | sort | head -n 64); do "
             "(cd \"$(dirname \"$_gm\")\" && timeout 180 go mod download all || true); done"
         )
         if go_deep_cmd not in cmds:
