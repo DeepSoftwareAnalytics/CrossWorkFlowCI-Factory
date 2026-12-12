@@ -6826,6 +6826,18 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         if cargo_deep_cmd not in cmds:
             cmds.append(cargo_deep_cmd)
             reasons.append("cargo:deep-subworkspace-fetch")
+    if "binaries.prisma.sh" in ci_log:
+        prisma_cmd = (
+            "mkdir -p /root/.cache/prisma && "
+            "for _ps in $(find /tmp/inc_work -maxdepth 5 -name schema.prisma -not -path '*/node_modules/*' 2>/dev/null | head -n 6); do "
+            "_pdir=$(dirname \"$(dirname \"$_ps\")\"); "
+            "(cd /tmp/inc_work && (XDG_CACHE_HOME=/root/.cache pnpm install --prefer-offline 2>/dev/null || npm install --prefer-offline 2>/dev/null || true)); "
+            "(cd \"$_pdir\" && (XDG_CACHE_HOME=/root/.cache pnpm exec prisma generate --schema \"$_ps\" || XDG_CACHE_HOME=/root/.cache npx --no-install prisma generate --schema \"$_ps\" || true)); "
+            "done"
+        )
+        if prisma_cmd not in cmds:
+            cmds.append(prisma_cmd)
+            reasons.append("prisma:offline-engine-cache")
     if "Electron failed to install correctly" in ci_log:
         elec_cmd = (
             "mkdir -p /root/.cache/electron && "
