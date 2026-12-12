@@ -1876,6 +1876,40 @@ jobs:
                 "  attempting to make an HTTP request, but --offline was specified\n"
             )
             self.assertIn("cargo:offline-submanifest-fetch", rsn_cfetch)
+            # v897: direct fast airgapped gha-verifier bypasses redundant Harbor 15GB env-main rebuilds
+            import subprocess
+            from unittest.mock import patch as _mpatch
+            with tempfile.TemporaryDirectory() as td_fast:
+                tp = Path(td_fast) / "demo-task-gha"
+                (tp / "tests").mkdir(parents=True)
+                (tp / "solution").mkdir(parents=True)
+                (tp / "task.toml").write_text('[verifier]\ntimeout_sec = 1800.0\n')
+                (tp / "tests" / "test.sh").write_text("#!/bin/bash\nexit 0\n")
+                (tp / "tests" / "verify_spec.json").write_text('{"task_id":"demo"}\n')
+                (tp / "solution" / "reference.patch").write_text("diff --git a/a.rs b/a.rs\n")
+                jobs_d = Path(td_fast) / "eval_hash"
+                def _fake_drun(cmd, **kw):
+                    if cmd[:2] != ["docker", "run"]:
+                        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                    v_mount = [a for a in cmd if a.endswith(":/logs/verifier")][0].split(":/logs/verifier")[0]
+                    vp = Path(v_mount)
+                    (vp / "gha_logs").mkdir(parents=True, exist_ok=True)
+                    (vp / "reward.json").write_text('{"reward": 0.0}\n')
+                    (vp / "gha_verdict.json").write_text(json.dumps({
+                        "reward": 0.0,
+                        "ci_evaluation": {
+                            "all_passed": False,
+                            "timed_out": False,
+                            "job_outcomes": ["[CI / test] Job Completed with Status: Failed"],
+                        },
+                    }))
+                    (vp / "gha_logs" / "ci_evaluation.log").write_text("assertion failed: 1 == 2\n")
+                    return subprocess.CompletedProcess(cmd, 0)
+                from cwci import packager
+                with _mpatch("cwci.packager.subprocess.run", side_effect=_fake_drun):
+                    packager.execute_locked(tp, "nop", jobs_d, "harbor")
+                self.assertTrue((jobs_d / "nop.json").is_file())
+                self.assertEqual(gha_packager.assess_gha_side("nop", 0, jobs_d, {"target_job_names": ["test"]}), "ok")
             # v893: workflow-YAML generic setup replay, UV_CACHE_DIR persistence, generic cargo-<subcmd> & cp3XX uv repair, and hardcoded test-network pre-filter
             self.assertIn("PY_GENERIC_WF_REPLAY", rec_src_v890)
             self.assertIn("UV_CACHE_DIR=/opt/eco-cache/uv", rec_src_v890)

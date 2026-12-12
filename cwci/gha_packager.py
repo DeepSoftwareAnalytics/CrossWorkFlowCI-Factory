@@ -8843,11 +8843,13 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
             )
 
         tag = receipt["tag"]
-        # Agent environment Dockerfile wraps Warm-Snapshot runner_image + read-only /ci_context
-        (staging / "environment" / "Dockerfile").write_text(
-            f"FROM {tag}\nWORKDIR /app\nCOPY ci_context /ci_context\nRUN chmod -R a-w /ci_context\n",
-            encoding="utf-8",
-        )
+        # Default to zero-layer no_log Dockerfile (0-byte BuildKit context, instant image reuse)
+        if os.environ.get("CWCI_INCLUDE_CI_CONTEXT_IN_DOCKERFILE", "0").strip().lower() in ("1", "true", "yes"):
+            df_body = f"FROM {tag}\nWORKDIR /app\nCOPY ci_context /ci_context\nRUN chmod -R a-w /ci_context\n"
+        else:
+            df_body = f"FROM {tag}\nWORKDIR /app\n"
+            (staging / "environment" / ".dockerignore").write_text("*\n", encoding="utf-8")
+        (staging / "environment" / "Dockerfile").write_text(df_body, encoding="utf-8")
 
         # Solution
         (staging / "solution" / "solve.sh").write_text(

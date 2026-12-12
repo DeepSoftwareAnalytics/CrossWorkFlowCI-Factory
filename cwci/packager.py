@@ -2761,6 +2761,124 @@ def archive_and_reclaim_image(cfg, image_id, is_accepted, in_use_ids):
         subprocess.run(["docker", "image", "rm", tag], capture_output=True)
 
 
+def _run_direct_gha_verifier_trial(task: Path, harbor_agent: str, agent: str, jobs: Path, job: Path) -> bool:
+    """Bypass Harbor's redundant 15GB env-main + BuildKit rebuilds for Engine-B nop/oracle QA.
+
+    Runs the frozen `cwci/gha-verifier:v1` container directly with `--network none` against
+    either an empty patch (`nop`) or `solution/reference.patch` (`oracle`), writing a
+    100% Harbor-compatible `result.json` + `verifier/{reward.json,gha_verdict.json,gha_logs/}`.
+    Cuts per-side wall-clock from 15-30 min down to pure CI runtime (~3.5-5.5 min).
+    """
+    task_p = Path(task).resolve()
+    tests_dir = task_p / "tests"
+    if not (tests_dir / "test.sh").is_file() or not (tests_dir / "verify_spec.json").is_file():
+        return False
+    ref_patch = task_p / "solution" / "reference.patch"
+    if harbor_agent != "nop" and not ref_patch.is_file():
+        return False
+
+    toml_ver_sec = 4800.0
+    try:
+        import tomllib as _tl
+        tdoc = _tl.loads((task_p / "task.toml").read_text(encoding="utf-8"))
+        toml_ver_sec = float((tdoc.get("verifier") or {}).get("timeout_sec") or 4800.0)
+    except Exception:
+        pass
+    ver_timeout = int(max(600.0, min(toml_ver_sec, 5400.0)))
+
+    trial_name = f"{task_p.name[:32]}__fast{harbor_agent}{int(time.time() * 1000) % 100000:05d}"
+    trial_dir = (job / trial_name).resolve()
+    ver_dir = trial_dir / "verifier"
+    ver_dir.mkdir(parents=True, exist_ok=True)
+    patch_file = trial_dir / "agent_diff.patch"
+    if harbor_agent == "nop":
+        patch_file.write_text("", encoding="utf-8")
+    else:
+        shutil.copyfile(ref_patch, patch_file)
+
+    work_root = os.environ.get("CWCI_GHA_WORK_ROOT") or "/tmp/cwci_gha_work"
+    work_host = os.environ.get("CWCI_GHA_WORK_HOST_DIR") or work_root
+    try:
+        Path(work_root).mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+
+    cname = re.sub(r"[^a-z0-9_.-]+", "-", f"{trial_name.lower()}-verifier-1").strip("-")
+    started_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    docker_cmd = [
+        "docker", "run", "--rm",
+        "--network", "none",
+        "--name", cname,
+        "--label", f"cwci.fast_eval_jobs={jobs.resolve()}",
+        "--label", f"cwci.fast_eval_role={agent}",
+        "--ulimit", "nofile=1048576:1048576",
+        "-e", f"CWCI_GHA_WORK_ROOT={work_root}",
+        "-v", "/var/run/docker.sock:/var/run/docker.sock",
+        "-v", f"{work_host}:{work_root}",
+        "-v", f"{tests_dir}:/tests:ro",
+        "-v", f"{patch_file}:/tmp/agent_diff.patch:ro",
+        "-v", f"{ver_dir}:/logs/verifier",
+        "cwci/gha-verifier:v1",
+        "bash", "-c", "bash /tests/test.sh; rc=$?; chmod -R a+rwX /logs/verifier 2>/dev/null || true; exit $rc",
+    ]
+    exc_info = None
+    try:
+        with (jobs / (agent + ".log")).open("a", encoding="utf-8") as log:
+            log.write(f"[cwci-fast-verifier] starting {cname} ({harbor_agent}) at {started_iso}\n")
+            log.flush()
+            proc = subprocess.run(
+                docker_cmd,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                timeout=ver_timeout + 120,
+                check=False,
+            )
+    except subprocess.TimeoutExpired:
+        subprocess.run(["docker", "rm", "-f", cname], capture_output=True, timeout=30, check=False)
+        exc_info = {
+            "exception_type": "VerifierTimeoutError",
+            "exception_message": f"direct gha-verifier exceeded {ver_timeout + 120}s budget",
+        }
+        proc = None
+
+    finished_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    reward_val = None
+    reward_json_p = ver_dir / "reward.json"
+    reward_txt_p = ver_dir / "reward.txt"
+    if exc_info is None:
+        if reward_json_p.is_file():
+            try:
+                reward_val = float(json.loads(reward_json_p.read_text(encoding="utf-8")).get("reward"))
+            except Exception:
+                reward_val = None
+        if reward_val is None and reward_txt_p.is_file():
+            try:
+                reward_val = float(reward_txt_p.read_text(encoding="utf-8").strip())
+            except Exception:
+                reward_val = None
+        if reward_val is None:
+            rc_code = proc.returncode if proc is not None else -1
+            exc_info = {
+                "exception_type": "VerifierRuntimeError",
+                "exception_message": f"direct gha-verifier exited rc={rc_code} without reward.json",
+            }
+
+    save(trial_dir / "result.json", {
+        "task_name": task_p.name,
+        "trial_name": trial_name,
+        "verifier_environment_mode": "direct_fast_airgapped",
+        "started_at": started_iso,
+        "finished_at": finished_iso,
+        "verifier": {
+            "started_at": started_iso,
+            "finished_at": finished_iso,
+        },
+        "verifier_result": ({"rewards": {"reward": reward_val}} if reward_val is not None else None),
+        "exception_info": exc_info,
+    })
+    return True
+
+
 def execute_locked(task, agent, jobs, cli):
     jobs.mkdir(parents=True, exist_ok=True)
     job = jobs / agent
@@ -2781,34 +2899,43 @@ def execute_locked(task, agent, jobs, cli):
     is_gha_task = (Path(task) / "tests" / "verify_spec.json").is_file()
     if not results:
         harbor_agent = ("oracle" if is_gha_task else "nop") if agent == "developer" else agent
-        probe_img = "alpine:3.23.4@sha256:5b10f432ef3da1b8d4c7eb6c487f2f5a8f096bc91145e68878dd4a5019afde11"
-        for _probe_try in range(2):
-            if is_gha_task:
-                try:
-                    subprocess.run(
-                        ["docker", "container", "run", "--rm", probe_img, "true"],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180, check=False,
-                    )
-                except Exception:
-                    pass
-            with (jobs / (agent + ".log")).open("a") as log:
-                subprocess.run([cli, "run", "-p", str(task), "-a", harbor_agent, "--jobs-dir", str(jobs),
-                                "--job-name", agent, "--environment-build-timeout-multiplier", "3.0"],
-                               stdout=log, stderr=subprocess.STDOUT, check=False)
+        use_direct_fast = (
+            is_gha_task
+            and harbor_agent in ("nop", "oracle")
+            and os.environ.get("CWCI_DIRECT_GHA_VERIFIER", "1").strip().lower() not in ("0", "false", "no")
+        )
+        if use_direct_fast and _run_direct_gha_verifier_trial(Path(task), harbor_agent, agent, jobs, job):
             cleanup_trial_containers(job)
             results = list(job.glob("*/result.json"))
-            if results:
+        if not results:
+            probe_img = "alpine:3.23.4@sha256:5b10f432ef3da1b8d4c7eb6c487f2f5a8f096bc91145e68878dd4a5019afde11"
+            for _probe_try in range(2):
+                if is_gha_task:
+                    try:
+                        subprocess.run(
+                            ["docker", "container", "run", "--rm", probe_img, "true"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180, check=False,
+                        )
+                    except Exception:
+                        pass
+                with (jobs / (agent + ".log")).open("a") as log:
+                    subprocess.run([cli, "run", "-p", str(task), "-a", harbor_agent, "--jobs-dir", str(jobs),
+                                    "--job-name", agent, "--environment-build-timeout-multiplier", "3.0"],
+                                   stdout=log, stderr=subprocess.STDOUT, check=False)
+                cleanup_trial_containers(job)
+                results = list(job.glob("*/result.json"))
+                if results:
+                    break
+                try:
+                    tail_txt = (jobs / (agent + ".log")).read_text(encoding="utf-8", errors="replace")[-2000:]
+                except OSError:
+                    tail_txt = ""
+                if _probe_try == 0 and "network_mode='no-network' is not supported" in tail_txt:
+                    if job.exists():
+                        job.rename(jobs / f"{agent}-probe-retry-{time.time_ns()}")
+                    time.sleep(5)
+                    continue
                 break
-            try:
-                tail_txt = (jobs / (agent + ".log")).read_text(encoding="utf-8", errors="replace")[-2000:]
-            except OSError:
-                tail_txt = ""
-            if _probe_try == 0 and "network_mode='no-network' is not supported" in tail_txt:
-                if job.exists():
-                    job.rename(jobs / f"{agent}-probe-retry-{time.time_ns()}")
-                time.sleep(5)
-                continue
-            break
     payload = {"agent": agent, "state": "evaluation_error", "finished": time.time(),"attempt": attempt}
     if len(results) == 1:
         trial = read(results[0])
@@ -2849,11 +2976,20 @@ def running_controls(campaign, proc=Path("/proc")):
             if pid.stat().st_uid != os.getuid():
                 continue
             argv = os.fsdecode((pid/"cmdline").read_bytes()).split("\0")
-            if not any(Path(arg).name == "harbor" and argv[i+1:i+2] == ["run"]
-                       for i,arg in enumerate(argv[:3])):
+            jobs = None
+            role = None
+            if any(Path(arg).name == "harbor" and argv[i+1:i+2] == ["run"]
+                   for i,arg in enumerate(argv[:3])):
+                jobs = Path(argv[argv.index("--jobs-dir") + 1])
+                role = argv[argv.index("--job-name") + 1]
+            elif any(a.startswith("cwci.fast_eval_jobs=") for a in argv):
+                for a in argv:
+                    if a.startswith("cwci.fast_eval_jobs="):
+                        jobs = Path(a.split("=", 1)[1])
+                    elif a.startswith("cwci.fast_eval_role="):
+                        role = a.split("=", 1)[1]
+            if jobs is None or role is None:
                 continue
-            jobs = Path(argv[argv.index("--jobs-dir") + 1])
-            role = argv[argv.index("--job-name") + 1]
         except (OSError, ValueError, IndexError):
             continue
         if jobs.is_relative_to(campaign/"evidence") and role in {"nop", "oracle", "developer"}:
