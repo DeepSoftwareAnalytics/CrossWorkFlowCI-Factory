@@ -1100,11 +1100,30 @@ def api(endpoint,*args,**kwargs):
         if value is not None:
             return value
     return github_api(endpoint,*args,**kwargs)
-LANGUAGES = list((MINING_CONFIG.get("repo_selection") or {}).get("discovery_languages") or [
-    "Rust", "Go", "Python", "TypeScript", "Java", "C++", "Ruby", "PHP",
-    "JavaScript", "C#", "Kotlin", "Scala", "C", "Swift", "R",
+_RAW_LANGUAGES = list((MINING_CONFIG.get("repo_selection") or {}).get("discovery_languages") or [
+    "Go", "Python", "TypeScript", "JavaScript", "PHP", "Ruby",
+    "Rust", "Java", "C#", "Kotlin", "Scala", "C++", "C", "Swift", "R",
 ])
-DISCOVERY_QUERIES = list((MINING_CONFIG.get("repo_selection") or {}).get("discovery_queries") or [])
+if os.environ.get("CWCI_SMALL_IMAGE_000_PRIORITY", "1").strip().lower() not in ("0", "false", "no"):
+    _SMALL_FIRST_LANGS = ["Go", "Python", "TypeScript", "JavaScript", "PHP", "Ruby"]
+    LANGUAGES = [l for l in _SMALL_FIRST_LANGS if l in _RAW_LANGUAGES] + [l for l in _RAW_LANGUAGES if l not in _SMALL_FIRST_LANGS]
+else:
+    LANGUAGES = _RAW_LANGUAGES
+_SMALL_000_QUERIES = [
+    'language:"Go" topic:postgresql stars:>=1000 size:2000..160000 fork:false archived:false',
+    'language:"Python" topic:fastapi stars:>=1000 size:2000..160000 fork:false archived:false',
+    'language:"TypeScript" topic:monorepo stars:>=1000 size:2000..160000 fork:false archived:false',
+    'language:"Go" topic:distributed-systems stars:>=800 size:2000..160000 fork:false archived:false',
+    'language:"Python" topic:asyncio stars:>=1000 size:2000..160000 fork:false archived:false',
+    'language:"TypeScript" topic:graphql stars:>=1000 size:2000..160000 fork:false archived:false',
+    'language:"Go" topic:grpc stars:>=1000 size:2000..160000 fork:false archived:false',
+    'language:"Python" topic:sqlalchemy stars:>=800 size:2000..160000 fork:false archived:false',
+]
+DISCOVERY_QUERIES = (
+    _SMALL_000_QUERIES + list((MINING_CONFIG.get("repo_selection") or {}).get("discovery_queries") or [])
+    if os.environ.get("CWCI_SMALL_IMAGE_000_PRIORITY", "1").strip().lower() not in ("0", "false", "no")
+    else list((MINING_CONFIG.get("repo_selection") or {}).get("discovery_queries") or [])
+)
 
 
 def _accepted_category_counts():
@@ -1216,7 +1235,12 @@ def expand():
         lang = LANGUAGES[lang_cursor % len(LANGUAGES)]
         bucket = stars[(lang_cursor // len(LANGUAGES)) % len(stars)]
         page = 1 + lang_cursor // (len(LANGUAGES) * len(stars))
-        query = f'language:"{lang}" stars:{bucket} size:>=2000 pushed:>={active} fork:false archived:false is:public'
+        size_q = (
+            "size:2000..180000"
+            if os.environ.get("CWCI_SMALL_IMAGE_000_PRIORITY", "1").strip().lower() not in ("0", "false", "no")
+            else "size:>=2000"
+        )
+        query = f'language:"{lang}" stars:{bucket} {size_q} pushed:>={active} fork:false archived:false is:public'
         ep = "search/repositories?" + urlencode(dict(q=query, sort="updated", order="desc", per_page=60, page=page))
     found = api(ep)
     for r in found.get("items") or []:

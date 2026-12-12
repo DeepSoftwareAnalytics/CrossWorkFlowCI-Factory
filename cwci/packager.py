@@ -3531,6 +3531,33 @@ def run_eval_queue(cli, follow, workers=6):
                     except (KeyError, OSError, ValueError, subprocess.SubprocessError) as exc:
                         skipped_publish.add(pub_key)
                         logging.warning("Skipping Harbor package for %s: %s", image["pair"], exc)
+            # v931: Also pick up any already-packaged GHA task whose Docker image is live in DinD
+            # even if `workflow-build/status.json` was rotated during salvage/reset.
+            if live_img_map and (campaign / "tasks").is_dir():
+                for existing_td in sorted((campaign / "tasks").glob("*-gha")):
+                    if existing_td in ready_tasks:
+                        continue
+                    ex_lp = existing_td / "environment.lock.json"
+                    if not ex_lp.is_file():
+                        continue
+                    try:
+                        ex_cfg = read(ex_lp)
+                        ex_tag = str(ex_cfg.get("image_tag") or "")
+                        ex_repo = str(ex_cfg.get("repository") or "")
+                        ex_wrong = str(ex_cfg.get("fault") or "")
+                        ex_right = str(ex_cfg.get("repair") or "")
+                        if not (ex_tag and ex_repo and ex_wrong and ex_right) or ex_tag not in live_img_map:
+                            continue
+                        if is_pair_published_in_harbor_tasks({"repository": ex_repo, "wrong": ex_wrong, "right": ex_right}):
+                            continue
+                        live_id = live_img_map[ex_tag]
+                        if ex_cfg.get("image") != live_id:
+                            ex_cfg["image"] = live_id
+                            save(ex_lp, ex_cfg)
+                        ready_tasks[existing_td] = live_id
+                        task_priorities.setdefault(existing_td.name, 900)
+                    except Exception:
+                        continue
             inherited = running_controls(campaign) - active.keys()
             task_repo = {}
             candidates = []
@@ -3847,10 +3874,45 @@ def run_eval_queue(cli, follow, workers=6):
                 except Exception:
                     return False
 
+            def _small_000_eval_rank(tdir: Path) -> int:
+                """Rank small-image `0/0/0` traits first (0=Pure 0/0/0 small, 1=Strong multi-file small, 2=Other)."""
+                gb = _task_img_gb(tdir)
+                vsp = tdir / "tests" / "verify_spec.json"
+                patch_p = tdir / "solution" / "reference.patch"
+                wf_cnt, job_cnt, has_svc = 1, 0, False
+                if vsp.is_file():
+                    try:
+                        vd = read(vsp)
+                        wf_cnt = len(vd.get("workflows") or [])
+                        job_cnt = sum(len(v) for v in (vd.get("jobs") or {}).values())
+                        has_svc = bool(vd.get("service_image_overrides") or vd.get("service_images"))
+                    except Exception:
+                        pass
+                src_f, src_l = 0, 0
+                if patch_p.is_file():
+                    try:
+                        cur_is_src = False
+                        for pln in patch_p.read_text(encoding="utf-8", errors="replace").splitlines():
+                            if pln.startswith("diff --git "):
+                                rel_p = pln.split()[-1][2:]
+                                cur_is_src = not (auditor.TEST_OR_DATA_PATH_RE.search(rel_p) or rel_p.endswith(".md") or rel_p.startswith(".github/"))
+                                if cur_is_src:
+                                    src_f += 1
+                            elif cur_is_src and ((pln.startswith("+") and not pln.startswith("+++")) or (pln.startswith("-") and not pln.startswith("---"))):
+                                src_l += 1
+                    except Exception:
+                        pass
+                if gb <= 8.5 and (has_svc or wf_cnt >= 2 or job_cnt >= 3 or src_f >= 8) and src_f >= 5 and src_l >= 120:
+                    return 0
+                if gb <= 9.5 and src_f >= 4 and src_l >= 80:
+                    return 1
+                return 2
+
             while len(active) + len(inherited) < effective_workers and candidates:
                 proven_zero_set = proven_zero_reward_repos()
                 candidates.sort(key=lambda item: (
                     item[5] == "nop",
+                    _small_000_eval_rank(Path(item[4])) if small_first else 0,
                     int(_task_img_gb(Path(item[4])) // 2.5) if small_first else 0,
                     2 if auditor.HEAVY_GUI_ELECTRON_TRAP_RE.search(item[0]) else (0 if (_has_sidecar_svc(Path(item[4])) or auditor.CLEAN_ENV_000_PROVEN_OR_SIBLING_RE.search(item[0])) else 1),
                     not _has_sidecar_svc(Path(item[4])),
