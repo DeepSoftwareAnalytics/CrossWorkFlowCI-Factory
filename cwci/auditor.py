@@ -968,7 +968,8 @@ MESSAGING_STORAGE_RE = re.compile(
 )
 CI_BUILD_CONFIG_RE = FILTERS["ci_build"]
 TEST_OR_DATA_PATH_RE = re.compile(
-    r"(^|/)tests?/|__tests__|_test\.go$|\.test\.[jt]sx?$|\.spec\.[jt]sx?$|test-data/",
+    r"(^|/)(?:[a-z0-9]+[-_])?tests?/|(^|/)e2e/|__tests__|_test\.(?:go|py|rs)$|"
+    r"(?:^|/)test_[^/]+\.(?:py|rs|rb)$|\.test\.[jt]sx?$|\.spec\.[jt]sx?$|test-data/",
     re.I,
 )
 NON_CORE_BASELINE_OR_ASSET_RE = re.compile(
@@ -1011,6 +1012,36 @@ def non_test_changed_files(task: dict) -> set[str]:
         and not NON_CORE_BASELINE_OR_ASSET_RE.search(p)
         and not p.lower().endswith(DOC_FILE_EXTS)
     }
+
+
+def is_core_business_source_paths(paths: list[str] | set[str] | tuple[str, ...]) -> set[str]:
+    """Return paths that are genuine core business source files (excluding tests, docs, and .github/ CI configs)."""
+    return {
+        p for p in non_test_changed_files({"raw_changed_files": list(paths)})
+        if not p.startswith(".github/") and not CI_BUILD_CONFIG_RE.search(p)
+    }
+
+
+def final_commit_touches_non_test_source(source_git: Path, wrong: str, right: str) -> bool:
+    """Anti-#47 gate: ensure the actual final CI-fixing commit (`right`) modifies core business source,
+    not just tests/system_tests/e2e/docs after an earlier unrelated feature commit in `wrong..right`.
+    Returns True when verified or when git history is unavailable locally; False when `right` is proven test/doc-only.
+    """
+    if not source_git.is_dir() or not right:
+        return True
+    try:
+        r = subprocess.run(
+            ["git", "-C", str(source_git), "diff-tree", "--no-commit-id", "--name-only", "-r", "-m", "--first-parent", right],
+            capture_output=True, text=True, timeout=10,
+        )
+        if r.returncode != 0:
+            return True
+        final_paths = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+        if not final_paths:
+            return True
+        return len(is_core_business_source_paths(final_paths)) >= 1
+    except (OSError, subprocess.TimeoutExpired):
+        return True
 
 
 # Explicit domain evidence is required for the lower production floor.
@@ -2264,20 +2295,28 @@ def collect(*, publish=True):
                     if rec_min > 0 and rec_min <= min_eff_lines:
                         queue = "excluded_outside_scope"
         if rule_only_intake and queue == "pending_causal_review":
-            # Zero-LLM fast track (Screw 1): golden-domain tasks that passed hard_source_gate promote directly;
-            # non-golden leaf/app repos must ALSO carry a hard CI topology or high-indirection signal.
-            _hf_v2_q = hard_funnel_v2_enabled(policy)
-            _dr_q = row.get("log_patch_disjoint_ratio")
-            has_hard_ci_signal = bool(
-                row.get("multi_failed_jobs")
-                or streak >= 2
-                or row.get("has_service_sidecar")
-                or (_hf_v2_q and _dr_q is not None and float(_dr_q) >= 0.5)
-            )
-            if row.get("golden_domain") or has_hard_ci_signal:
-                queue = "build_ready"
-            else:
+            # v938 Anti-#47 gate: reject any candidate whose final CI-fixing commit (`right`) only modified
+            # tests/system_tests/e2e/docs, and require causal semantic approval for multi-commit spans when
+            # local source.git has not yet proven `right` itself modifies core business source.
+            build_git = store / "builds" / row["repository"].replace("/", "__") / f"{row['wrong']}..{row['right']}" / "source.git"
+            if build_git.is_dir() and not final_commit_touches_non_test_source(build_git, row["wrong"], row["right"]):
                 queue = "excluded_simple"
+            elif int(row.get("commit_count", 1) or 1) >= 2 and not build_git.is_dir():
+                # Multi-commit span without local git verification must wait for `semantic` causal review
+                pass
+            else:
+                _hf_v2_q = hard_funnel_v2_enabled(policy)
+                _dr_q = row.get("log_patch_disjoint_ratio")
+                has_hard_ci_signal = bool(
+                    row.get("multi_failed_jobs")
+                    or streak >= 2
+                    or row.get("has_service_sidecar")
+                    or (_hf_v2_q and _dr_q is not None and float(_dr_q) >= 0.5)
+                )
+                if row.get("golden_domain") or has_hard_ci_signal:
+                    queue = "build_ready"
+                else:
+                    queue = "excluded_simple"
         # Hard floor on non-accepted build_ready tasks: block tiny tasks even if LLM said hard,
         # while preserving verdaccio-caliber (127L) and sea-orm-caliber (56L, golden) monsters.
         if queue == "build_ready" and not is_priority_hard_salvage and pair_key(row) not in accepted_keys and (nt_lines > 0 or nt_files > 0):

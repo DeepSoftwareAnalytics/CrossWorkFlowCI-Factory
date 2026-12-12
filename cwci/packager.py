@@ -1181,6 +1181,10 @@ def write_tracked_paths(build, sha, task):
 
 def publish_task(row, build, receipt, campaign):
     """Publish a complete package atomically, leaving execution to the independent evaluator."""
+    if os.environ.get("CWCI_ENFORCE_FINAL_COMMIT_SOURCE_GATE", "1") != "0":
+        src_git = Path(build) / "source.git"
+        if src_git.is_dir() and not auditor.final_commit_touches_non_test_source(src_git, row.get("wrong", ""), row.get("right", "")):
+            raise ValueError(f"final_commit_test_only_fix: right_sha {row.get('right', '')[:8]} modifies zero core business source files")
     if receipt.get("recipe") == "gha-runner":
         from cwci import gha_packager
         return gha_packager.publish_gha_task(row, build, receipt, campaign)
@@ -3658,6 +3662,11 @@ def run_eval_queue(cli, follow, workers=6):
                 if os.environ.get("CWCI_BLOCK_SINGLE_REQUIRED_JOB", "1") == "1" and is_single_job_non_sidecar_task(task):
                     reclaimable.append((cfg, cfg["image"], False))
                     continue
+                if os.environ.get("CWCI_ENFORCE_FINAL_COMMIT_SOURCE_GATE", "1") != "0" and pair[0] and pair[1] and pair[2]:
+                    cand_git = STORE / "builds" / str(pair[0]).replace("/", "__") / f"{pair[1]}..{pair[2]}" / "source.git"
+                    if cand_git.is_dir() and not auditor.final_commit_touches_non_test_source(cand_git, str(pair[1]), str(pair[2])):
+                        reclaimable.append((cfg, cfg["image"], False))
+                        continue
                 if live_img_map is not None:
                     if live_img_map.get(cfg["image_tag"]) != cfg["image"]:
                         continue
