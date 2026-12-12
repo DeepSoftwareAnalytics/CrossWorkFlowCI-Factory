@@ -7451,6 +7451,37 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         if py_wheel_cmd not in cmds:
             cmds.append(py_wheel_cmd)
             reasons.append("pip:wheels:" + ",".join(missing_py_wheels[:3]))
+    missing_uv_interps = sorted({
+        m.group(1).strip()
+        for m in re.finditer(r"No interpreter found for Python\s+(3\.\d{1,2})\s+in managed installations", ci_log)
+        if 9 <= int(m.group(1).split(".")[1]) <= 14
+    })
+    if missing_uv_interps:
+        uv_py_vers = " ".join(shlex.quote(v) for v in missing_uv_interps)
+        uv_interp_cmd = (
+            f"mkdir -p /opt/eco-cache/uv /opt/eco-cache/uv-python /root/.cache && "
+            f"ln -sfn /opt/eco-cache/uv /root/.cache/uv && "
+            f"for _uvp in {uv_py_vers}; do "
+            f"(UV_OFFLINE=0 UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python timeout 180 uv python install \"$_uvp\" || true); "
+            f"for _ul in $(find /tmp/inc_work -maxdepth 4 \\( -name uv.lock -o -name pyproject.toml \\) -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 6); do "
+            f"(cd \"$(dirname \"$_ul\")\" && ("
+            f"UV_PROJECT_ENVIRONMENT=\"/tmp/_uv_py_${{_uvp}}\" UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python "
+            f"timeout 180 uv sync --python \"$_uvp\" --all-packages --all-extras --all-groups --no-install-project || "
+            f"UV_PROJECT_ENVIRONMENT=\"/tmp/_uv_py_${{_uvp}}\" UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python "
+            f"timeout 180 uv sync --python \"$_uvp\" --dev --no-install-project || true; "
+            f"rm -rf \"/tmp/_uv_py_${{_uvp}}\")); done; done"
+        )
+        if uv_interp_cmd not in cmds:
+            cmds.append(uv_interp_cmd)
+            reasons.append("uv:python-interpreters:" + ",".join(missing_uv_interps))
+    if "Cannot access central (https://repo.maven.apache.org/maven2) in offline mode" in ci_log:
+        mvn_warm_cmd = (
+            "for _pom in $(find /tmp/inc_work -maxdepth 3 -name pom.xml 2>/dev/null | sort | head -n 6); do "
+            "(cd \"$(dirname \"$_pom\")\" && timeout 300 mvn -B dependency:go-offline test-compile -DskipTests -Drat.skip=true -Denforcer.skip=true || true); done"
+        )
+        if mvn_warm_cmd not in cmds:
+            cmds.append(mvn_warm_cmd)
+            reasons.append("maven:go-offline-plugins")
     return apts[:10], cmds[:4], ", ".join(reasons[:6])
 
 
