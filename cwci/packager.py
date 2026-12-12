@@ -3337,8 +3337,9 @@ def execute_locked(task, agent, jobs, cli):
             and os.environ.get("CWCI_DIRECT_GHA_VERIFIER", "1").strip().lower() not in ("0", "false", "no")
         )
         if use_direct_fast:
-            max_inline_tries = 1 + int(os.environ.get("CWCI_INLINE_EVAL_MAX_HOT_REPAIRS", "2") or 2)
+            max_inline_tries = 2 + int(os.environ.get("CWCI_INLINE_EVAL_MAX_HOT_REPAIRS", "2") or 2)
             for _inline_idx in range(max_inline_tries):
+                _trial_started_at = time.time()
                 if _run_direct_gha_verifier_trial(Path(task), harbor_agent, agent, jobs, job):
                     cleanup_trial_containers(job)
                     results = list(job.glob("*/result.json"))
@@ -3361,7 +3362,9 @@ def execute_locked(task, agent, jobs, cli):
                 import importlib
                 from cwci import gha_packager as _gha_hot
                 _gha_hot = importlib.reload(_gha_hot)
-                if not _gha_hot.try_inline_eval_hot_repair(Path(task), harbor_agent, results[0].parent, jobs):
+                if not _gha_hot.try_inline_eval_hot_repair(
+                    Path(task), harbor_agent, results[0].parent, jobs, trial_started_at=_trial_started_at,
+                ):
                     break
                 cleanup_trial_containers(job)
                 if job.exists():

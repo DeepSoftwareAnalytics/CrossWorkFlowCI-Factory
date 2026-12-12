@@ -7728,7 +7728,9 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
     return apts[:10], cmds[:6], ", ".join(reasons[:8])
 
 
-def try_inline_eval_hot_repair(task_dir: Path, side: str, trial_dir: Path, jobs: Path) -> bool:
+def try_inline_eval_hot_repair(
+    task_dir: Path, side: str, trial_dir: Path, jobs: Path, *, trial_started_at: float = 0.0,
+) -> bool:
     """ci-bench-test v2 inline single-task hot-repair inside `eval` (30-90s, 0 round-trip to model-build/image-build).
 
     When `nop` or `oracle` hits a deterministic missing offline dependency (Go submodule, Cargo crate,
@@ -7761,12 +7763,8 @@ def try_inline_eval_hot_repair(task_dir: Path, side: str, trial_dir: Path, jobs:
         return False
 
     hist_p = jobs / "_inline_hot_repairs.json"
-    hist: dict[str, Any] = read(hist_p) if hist_p.is_file() else {"rounds": []}
-    rounds: list[dict[str, Any]] = list(hist.get("rounds") or [])
     max_rounds = int(os.environ.get("CWCI_INLINE_EVAL_MAX_HOT_REPAIRS", "2") or 2)
     sig = hashlib.sha256(json.dumps({"apts": apts, "cmds": cmds}, sort_keys=True).encode()).hexdigest()[:16]
-    if len(rounds) >= max_rounds or any(r.get("sig") == sig for r in rounds):
-        return False
 
     build_dir = auditor.STORE / "builds" / repo.replace("/", "__") / f"{wrong}..{right}"
     status_p = build_dir / "workflow-build" / "status.json"
@@ -7776,6 +7774,12 @@ def try_inline_eval_hot_repair(task_dir: Path, side: str, trial_dir: Path, jobs:
     tag_lock_p = Path(tempfile.gettempdir()) / f"cwci-inline-hotrepair-{safe_tag}.lock"
     with tag_lock_p.open("a") as flock_f:
         fcntl.flock(flock_f, fcntl.LOCK_EX)
+        hist: dict[str, Any] = read(hist_p) if hist_p.is_file() else {"rounds": []}
+        rounds: list[dict[str, Any]] = list(hist.get("rounds") or [])
+        if trial_started_at > 0 and any(float(r.get("ts") or 0) >= trial_started_at for r in rounds):
+            return True
+        if len(rounds) >= max_rounds or any(r.get("sig") == sig for r in rounds):
+            return False
         tmp_tar_dir = Path(tempfile.mkdtemp(prefix="cwci_hotrep_tars_"))
         try:
             fault_tar = tmp_tar_dir / "fault.tar"
