@@ -6695,14 +6695,20 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
     if ("ERR_PNPM_NO_OFFLINE_TARBALL" in ci_log or "ERR_PNPM_NO_OFFLINE_META" in ci_log or "ERR_PNPM_LOCKFILE_CONFIG_MISMATCH" in ci_log) and pnpm_full_cmd not in cmds:
         cmds.append(pnpm_full_cmd)
         reasons.append("pnpm:offline-store+meta")
-    if "Failed to download `" in ci_log and "Network connectivity is disabled" in ci_log:
+    if "Failed to download `" in ci_log and (
+        "Network connectivity is disabled" in ci_log
+        or "UV_OFFLINE" in ci_log
+        or "uv sync" in ci_log
+    ):
         uv_warm_cmd = (
             "mkdir -p /opt/eco-cache/uv /root/.cache && "
             "([ -d /root/.cache/uv ] && [ ! -L /root/.cache/uv ] && cp -an /root/.cache/uv/. /opt/eco-cache/uv/ 2>/dev/null || true; "
             "[ ! -L /root/.cache/uv ] && rm -rf /root/.cache/uv || true) && "
             "ln -sfn /opt/eco-cache/uv /root/.cache/uv && "
-            "for _ul in $(find /tmp/inc_work -maxdepth 4 \\( -name uv.lock -o -name pyproject.toml \\) -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 6); do "
-            "(cd \"$(dirname \"$_ul\")\" && (UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 180 uv sync --all-packages --all-extras --all-groups --no-install-project || "
+            "for _ul in $(find /tmp/inc_work -maxdepth 4 \\( -name uv.lock -o -name pyproject.toml \\) -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 8); do "
+            "(cd \"$(dirname \"$_ul\")\" && ("
+            "UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 180 uv sync --all-packages --all-extras --all-groups --no-install-project || "
+            "UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 180 uv sync --dev --frozen --no-install-project || "
             "UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 180 uv sync || true)) && rm -rf \"$(dirname \"$_ul\")/.venv\" 2>/dev/null || true; done"
         )
         if uv_warm_cmd not in cmds:
@@ -6769,8 +6775,21 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
             cmds.append(deno_cmd)
             reasons.append("cmd:deno")
     if (
+        "no such command: `nextest`" in ci_log
+        or "cargo-nextest: not found" in ci_log
+        or "cargo-nextest: command not found" in ci_log
+    ):
+        nextest_cmd = (
+            "curl -fsSL -m 180 https://get.nexte.st/latest/linux | tar -xzf - -C /usr/local/bin && "
+            "chmod 755 /usr/local/bin/cargo-nextest"
+        )
+        if nextest_cmd not in cmds:
+            cmds.append(nextest_cmd)
+            reasons.append("cargo:nextest")
+    if (
         "attempting to make an HTTP request, but --offline was specified" in ci_log
         or "offline mode (via `--offline`) can sometimes cause surprising resolution failures" in ci_log
+        or "error: no matching package named `" in ci_log
     ):
         musl_part = ""
         if "x86_64-unknown-linux-musl" in ci_log:
@@ -6779,7 +6798,7 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         cargo_deep_cmd = (
             musl_part
             + "for _ct in $(find /tmp/inc_work -maxdepth 4 -name Cargo.toml -not -path '*/target/*' 2>/dev/null | sort | head -n 64); do "
-            "(cd \"$(dirname \"$_ct\")\" && (CARGO_NET_OFFLINE=false timeout 240 cargo fetch --locked || CARGO_NET_OFFLINE=false timeout 240 cargo fetch || true)); done"
+            "(cd \"$(dirname \"$_ct\")\" && (CARGO_HOME=/root/.cargo CARGO_NET_OFFLINE=false timeout 240 cargo fetch --locked || CARGO_HOME=/root/.cargo CARGO_NET_OFFLINE=false timeout 240 cargo fetch || true)); done"
         )
         if cargo_deep_cmd not in cmds:
             cmds.append(cargo_deep_cmd)
@@ -6992,7 +7011,16 @@ def plan_gha_incremental_repair(
         job_outcomes,
         adm_status,
     )
-    if failed_opt_sibs:
+    _pre_apts, _pre_cmds, _ = _deterministic_missing_dep_repair(ci_full)
+    _has_fresh_det_fix = bool(
+        cur_round < max_rounds
+        and not GHA_UNFIXABLE_REPO_NET_FETCH_RE.search(ci_full)
+        and (
+            [p for p in _pre_apts if p not in set(prev_repair.get("extra_apt_packages") or [])]
+            or [c for c in _pre_cmds if c not in set(prev_repair.get("extra_build_cmds") or [])]
+        )
+    )
+    if failed_opt_sibs and not _has_fresh_det_fix:
         merged_sibs: dict[str, list[str]] = {k: list(v) for k, v in prev_prune_siblings.items()}
         for wf_k, bad_list in failed_opt_sibs.items():
             merged_sibs[wf_k] = sorted(set(merged_sibs.get(wf_k) or []) | set(bad_list))

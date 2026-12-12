@@ -1685,6 +1685,19 @@ jobs:
                 gha_packager._ensure_prebaked_setup_action_shims(tdir_tmp)
                 self.assertTrue((tdir_tmp / "pnpm" / "action-setup" / "v4.tar.gz").is_file())
 
+            # 8) v878: cargo-nextest binary auto-install, root CARGO_HOME crate fetch, and uv --dev --frozen wheel cache
+            apts_nx, cmds_nx, rsn_nx = gha_packager._deterministic_missing_dep_repair(
+                "error: no such command: `nextest`\nerror: no matching package named `ahash` found\n"
+            )
+            self.assertIn("cargo:nextest", rsn_nx)
+            self.assertIn("cargo:deep-subworkspace-fetch", rsn_nx)
+            self.assertTrue(any("CARGO_HOME=/root/.cargo" in c for c in cmds_nx))
+            apts_uv, cmds_uv, rsn_uv = gha_packager._deterministic_missing_dep_repair(
+                "Run uv sync --dev --frozen\n  × Failed to download `litellm==1.110.2`\n"
+            )
+            self.assertIn("uv:offline-wheel-cache", rsn_uv)
+            self.assertTrue(any("--dev --frozen" in c for c in cmds_uv))
+
 
 if __name__ == "__main__":
     import unittest
