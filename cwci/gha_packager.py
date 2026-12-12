@@ -9366,8 +9366,16 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
                 raw_gha_jobs = stripped_jobs
         eff_gha_wfs = [w for w in (receipt.get("gha_workflows") or []) if w in raw_gha_jobs] or list(raw_gha_jobs.keys())
         _kept_job_cnt = sum(len(v) for v in raw_gha_jobs.values() if isinstance(v, list))
-        _def_vsec = 1200 if _kept_job_cnt >= 2 else 900
-        _inner_vsec = int(receipt.get("verifier_timeout_sec") or _rep_ovr.get("verifier_timeout_sec") or _def_vsec)
+        _is_heavy_rust_or_cov = "rust" in (((receipt.get("ecosystems") or {}).get("tools")) or {}) or any(
+            "cov" in str(j).lower() or "sanitize" in str(j).lower()
+            for jl in raw_gha_jobs.values() if isinstance(jl, list) for j in jl
+        )
+        _def_vsec = 1800 if (_kept_job_cnt >= 2 and _is_heavy_rust_or_cov) else (1200 if _kept_job_cnt >= 2 else 900)
+        _inner_vsec = max(
+            _def_vsec,
+            int(_rep_ovr.get("verifier_timeout_sec") or 0),
+            int(receipt.get("verifier_timeout_sec") or 0),
+        )
         _vpar = int(receipt.get("verifier_parallel") or _rep_ovr.get("verifier_parallel") or 4)
         verify_spec: dict[str, Any] = {
             "task_id": slug,
