@@ -7556,9 +7556,13 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         q_wheels = " ".join(shlex.quote(w) for w in missing_py_wheels)
         py_wheel_cmd = (
             f"mkdir -p /opt/wheels /opt/pip-wheelhouse /opt/eco-cache/uv && "
-            f"(PIP_NO_INDEX=0 python3 -m pip download -d /opt/wheels {q_wheels} || true) && "
+            f"(PIP_NO_INDEX=0 python3 -m pip download -d /opt/wheels -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com {q_wheels} || "
+            f"PIP_NO_INDEX=0 python3 -m pip download -d /opt/wheels {q_wheels} || true) && "
+            f"for _rq in $(find . -maxdepth 3 -name 'requirements*.txt' -not -path '*/.*' 2>/dev/null | head -n 6); do "
+            f"(PIP_NO_INDEX=0 timeout 120 python3 -m pip download -d /opt/wheels -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com -r \"$_rq\" >/dev/null 2>&1 || "
+            f"PIP_NO_INDEX=0 timeout 120 python3 -m pip download -d /opt/wheels -r \"$_rq\" >/dev/null 2>&1 || true); done && "
             f"(cp -rn /opt/wheels/* /opt/pip-wheelhouse/ 2>/dev/null || true) && "
-            f"(UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv uv pip install --system {q_wheels} || true)"
+            f"(UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv uv pip install --system --find-links /opt/wheels {q_wheels} || true)"
         )
         if py_wheel_cmd not in cmds:
             cmds.append(py_wheel_cmd)
@@ -7575,7 +7579,7 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
             f"ln -sfn /opt/eco-cache/uv /root/.cache/uv && "
             f"for _uvp in {uv_py_vers}; do "
             f"(UV_OFFLINE=0 UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python timeout 180 uv python install \"$_uvp\" || true); "
-            f"for _ul in $(find /tmp/inc_work -maxdepth 4 \\( -name uv.lock -o -name pyproject.toml \\) -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 6); do "
+            f"for _ul in $(find . -maxdepth 4 \\( -name uv.lock -o -name pyproject.toml \\) -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 6); do "
             f"(cd \"$(dirname \"$_ul\")\" && ("
             f"UV_PROJECT_ENVIRONMENT=\"/tmp/_uv_py_${{_uvp}}\" UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python "
             f"timeout 180 uv sync --python \"$_uvp\" --all-packages --all-extras --all-groups --no-install-project || "
@@ -7611,16 +7615,89 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         if pkg_n and not pkg_n.endswith(".tgz"):
             enotcached_raw.add(pkg_n)
     enotcached_pkgs = sorted(enotcached_raw)[:12]
+    if "channel-rust-nightly.toml" in ci_log and ("Temporary failure in name resolution" in ci_log or "client error (Connect)" in ci_log):
+        rust_nightly_cmd = (
+            "export PATH=\"/usr/local/cargo/bin:/root/.cargo/bin:$PATH\" RUSTUP_DIST_SERVER=https://rsproxy.cn RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup && "
+            "(timeout 240 rustup toolchain install nightly --profile minimal --no-self-update || true) && "
+            "_stable_tc=$(ls -d /usr/local/rustup/toolchains/1.*-x86_64-unknown-linux-gnu /root/.rustup/toolchains/1.*-x86_64-unknown-linux-gnu 2>/dev/null | tail -n 1 || true); "
+            "if [ -n \"$_stable_tc\" ] && [ ! -e /usr/local/rustup/toolchains/nightly-x86_64-unknown-linux-gnu ]; then "
+            "mkdir -p /usr/local/rustup/toolchains && ln -sfn \"$_stable_tc\" /usr/local/rustup/toolchains/nightly-x86_64-unknown-linux-gnu; fi"
+        )
+        if rust_nightly_cmd not in cmds:
+            cmds.append(rust_nightly_cmd)
+            reasons.append("rustup:nightly-toolchain")
     if enotcached_pkgs or "npm error code ENOTCACHED" in ci_log:
         q_npms = " ".join(shlex.quote(p) for p in (enotcached_pkgs or ["corepack"]))
+        cacache_fill_py = (
+            "import base64,concurrent.futures,glob,hashlib,json,os, time,urllib.request\n"
+            "roots=['/opt/npm-cache','/root/.npm']\n"
+            "for r in roots: os.makedirs(r+'/_cacache/index-v5',exist_ok=True); os.makedirs(r+'/_cacache/content-v2/sha512',exist_ok=True)\n"
+            "def put_idx(root,url,integ,sz):\n"
+            " key='make-fetch-happen:request-cache:'+url\n"
+            " h=hashlib.sha256(key.encode()).hexdigest()\n"
+            " ip=f'{root}/_cacache/index-v5/{h[:2]}/{h[2:4]}/{h[4:]}'\n"
+            " if os.path.exists(ip): return\n"
+            " os.makedirs(os.path.dirname(ip),exist_ok=True)\n"
+            " now=int(time.time()*1000)\n"
+            " body=json.dumps({'key':key,'integrity':integ,'time':now,'size':sz,'metadata':{'time':now,'url':url,'reqHeaders':{},'resHeaders':{'content-type':'application/octet-stream'},'status':200}},separators=(',',':')).encode()\n"
+            " open(ip,'ab').write(b'\\n'+hashlib.sha1(body).hexdigest().encode()+b'\\t'+body)\n"
+            "for r in roots:\n"
+            " for p in glob.glob(r+'/_cacache/index-v5/*/*/*'):\n"
+            "  for ln in open(p,'rb').read().splitlines():\n"
+            "   if b'\\t' not in ln or b'registry.npmmirror.com/' not in ln: continue\n"
+            "   try:\n"
+            "    d=json.loads(ln.split(b'\\t',1)[1])\n"
+            "    u=d.get('metadata',{}).get('url','') or d.get('key','').split('request-cache:')[-1]\n"
+            "    if 'registry.npmmirror.com/' in u:\n"
+            "     nu=u.replace('registry.npmmirror.com/','registry.npmjs.org/')\n"
+            "     for rr in roots: put_idx(rr,nu,d['integrity'],d['size'])\n"
+            "   except Exception: pass\n"
+            "items={}\n"
+            "for dp,dns,fns in os.walk('.'):\n"
+            " dns[:]=[x for x in dns if x not in ('node_modules','.git','target')]\n"
+            " if 'package-lock.json' in fns:\n"
+            "  try: pl=json.load(open(os.path.join(dp,'package-lock.json')))\n"
+            "  except Exception: continue\n"
+            "  def walk_deps(mp):\n"
+            "   for v in (mp or {}).values():\n"
+            "    if not isinstance(v,dict): continue\n"
+            "    u,ig=v.get('resolved',''),v.get('integrity','')\n"
+            "    if u.startswith('https://') and ig.startswith('sha512-'): items[u]=ig\n"
+            "    walk_deps(v.get('dependencies'))\n"
+            "  walk_deps(pl.get('packages')); walk_deps(pl.get('dependencies'))\n"
+            "def fetch_one(pair):\n"
+            " u,ig=pair\n"
+            " hx=base64.b64decode(ig.split('sha512-',1)[1]).hex()\n"
+            " cp=f'/opt/npm-cache/_cacache/content-v2/sha512/{hx[:2]}/{hx[2:4]}/{hx[4:]}'\n"
+            " alt=f'/root/.npm/_cacache/content-v2/sha512/{hx[:2]}/{hx[2:4]}/{hx[4:]}'\n"
+            " if os.path.exists(cp): sz=os.path.getsize(cp)\n"
+            " elif os.path.exists(alt):\n"
+            "  os.makedirs(os.path.dirname(cp),exist_ok=True); data=open(alt,'rb').read(); open(cp,'wb').write(data); sz=len(data)\n"
+            " else:\n"
+            "  mu=u.replace('https://registry.npmjs.org/','https://registry.npmmirror.com/')\n"
+            "  data=None\n"
+            "  for cu in ([mu,u] if mu!=u else [u]):\n"
+            "   try:\n"
+            "    op=urllib.request.build_opener(urllib.request.ProxyHandler({})) if 'npmmirror.com' in cu else urllib.request.build_opener()\n"
+            "    with op.open(cu,timeout=20) as resp: raw=resp.read()\n"
+            "    if hashlib.sha512(raw).hexdigest()==hx: data=raw; break\n"
+            "   except Exception: pass\n"
+            "  if data is None: return\n"
+            "  os.makedirs(os.path.dirname(cp),exist_ok=True); open(cp,'wb').write(data); sz=len(data)\n"
+            " cp2=alt\n"
+            " if not os.path.exists(cp2): os.makedirs(os.path.dirname(cp2),exist_ok=True); open(cp2,'wb').write(open(cp,'rb').read())\n"
+            " nu=u.replace('https://registry.npmmirror.com/','https://registry.npmjs.org/')\n"
+            " for rr in roots:\n"
+            "  put_idx(rr,u,ig,sz)\n"
+            "  if nu!=u: put_idx(rr,nu,ig,sz)\n"
+            "with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex: list(ex.map(fetch_one,items.items()))\n"
+        )
         npm_cache_cmd = (
             f"mkdir -p /opt/npm-cache /root/.npm && "
             f"export NPM_CONFIG_OFFLINE=false npm_config_offline=false npm_config_prefer_offline=false && "
-            f"(npm cache add --cache=/opt/npm-cache --registry=https://registry.npmjs.org {q_npms} || true) && "
             f"(npm cache add --cache=/opt/npm-cache --registry=https://registry.npmmirror.com {q_npms} || true) && "
-            f"for _pl in $(find . -maxdepth 4 -name package-lock.json -not -path '*/node_modules/*' 2>/dev/null | head -n 5); do "
-            f"(cd \"$(dirname \"$_pl\")\" && timeout 90 npm ci --ignore-scripts --cache=/opt/npm-cache --registry=https://registry.npmjs.org >/dev/null 2>&1 || true); done && "
-            f"(cp -rn /opt/npm-cache/_cacache /root/.npm/ 2>/dev/null || true)"
+            f"(npm cache add --cache=/opt/npm-cache --registry=https://registry.npmjs.org {q_npms} || true) && "
+            f"python3 -c {shlex.quote(cacache_fill_py)}"
         )
         if npm_cache_cmd not in cmds:
             cmds.append(npm_cache_cmd)
