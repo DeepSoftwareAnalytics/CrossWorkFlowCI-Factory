@@ -2011,6 +2011,27 @@ jobs:
                 self.assertTrue(packager._is_slow_eval_pool_candidate("qdrant/qdrant", task_demo, td_p))
                 self.assertFalse(packager._is_slow_eval_pool_candidate("ag2ai/faststream", task_demo, td_p))
 
+                # v920: Offline cache-miss detection + deterministic inline hot-repair patterns
+                from cwci import gha_packager
+                sample_log = "\n".join([
+                    "can't checkout from 'https://github.com/AgentWorkforce/relaycast.git': you are in the offline mode (--offline)",
+                    "npm error code ENOTCACHED",
+                    "npm error request to https://registry.npmmirror.com/zwitch/-/zwitch-2.0.4.tgz failed: cache mode is 'only-if-cached'",
+                    "error: Failed to download `ruff==0.16.4`",
+                    "Package 'json-glib-1.0', required by 'virtual:world', not found",
+                    "[Test / API Tests] Failed: [cwci R5] Service localhost port-bridge",
+                    "/__w/_temp/run.sh: line 10: bun: command not found",
+                ])
+                for line in sample_log.splitlines():
+                    if "ENOTCACHED" in line or "json-glib" in line:
+                        continue
+                    self.assertIsNotNone(packager.OFFLINE_ENV_ERROR_RE.search(line), msg=f"missed offline line: {line}")
+                apts_920, cmds_920, reason_920 = gha_packager._deterministic_missing_dep_repair(sample_log)
+                self.assertIn("libjson-glib-dev", apts_920)
+                self.assertIn("cargo:offline-submanifest-fetch", reason_920)
+                self.assertIn("zwitch@2.0.4", " ".join(cmds_920))
+                self.assertIn("ruff==0.16.4", " ".join(cmds_920))
+
 
 if __name__ == "__main__":
     import unittest

@@ -596,10 +596,17 @@ def job_expectations(plan, candidates):
 
 
 OFFLINE_ENV_ERROR_RE = re.compile(
-    r"(?:ENOTCACHED|EAI_AGAIN|ERR_PNPM_NO_OFFLINE_TARBALL|No space left on device|"
+    r"(?:ENOTCACHED|cache mode is 'only-if-cached'|EAI_AGAIN|ERR_PNPM_NO_OFFLINE_TARBALL|No space left on device|"
     r"could not resolve host|Temporary failure in name resolution|"
     r"lookup\s+[a-z0-9_-]+\.[a-z0-9_.-]+[^\n]*?:\s*no such host|"
-    r"No interpreter found for Python|getaddrinfo\s+(?:ENOTFOUND|EAI_AGAIN))",
+    r"No interpreter found for Python|getaddrinfo\s+(?:ENOTFOUND|EAI_AGAIN)|"
+    r"attempting to make an HTTP request,\s*but --offline was specified|"
+    r"you are in the offline mode \(--offline\)|"
+    r"Cannot access [^\n]+ in offline mode and the artifact|"
+    r"No matching distribution found for\s+[A-Za-z0-9_.\[\]-]+|"
+    r"error:\s+Failed to download\s+`[A-Za-z0-9_.-]+==[A-Za-z0-9_.-]+`|"
+    r"Failed:\s+\[cwci R5\] Service localhost port-bridge|"
+    r"line \d+:\s+bun:\s+command not found)",
     re.I,
 )
 SPECIFIC_ANCHOR_RE = re.compile(

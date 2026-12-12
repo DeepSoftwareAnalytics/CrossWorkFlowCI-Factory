@@ -6938,6 +6938,11 @@ DETERMINISTIC_PKGCONFIG_APT_MAP: dict[str, str] = {
     "pango": "libpango1.0-dev",
     "gdk-pixbuf-2.0": "libgdk-pixbuf-2.0-dev",
     "glib-2.0": "libglib2.0-dev",
+    "json-glib-1.0": "libjson-glib-dev",
+    "libsoup-3.0": "libsoup-3.0-dev",
+    "javascriptcoregtk-4.1": "libjavascriptcoregtk-4.1-dev",
+    "gtk4": "libgtk-4-dev",
+    "atk": "libatk1.0-dev",
     "libpq": "libpq-dev",
     "zlib": "zlib1g-dev",
     "bzip2": "libbz2-dev",
@@ -7030,7 +7035,10 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
             apts.append(pkg)
             reasons.append(why)
 
-    for m in re.finditer(r"Package\s+['`\"]?([A-Za-z0-9_.+-]+)['`\"]?\s+was not found in the pkg-config search path", ci_log):
+    for m in re.finditer(
+        r"Package\s+['`\"]?([A-Za-z0-9_.+-]+)['`\"]?(?:\s+was not found in the pkg-config search path|,\s*required by\s+['`\"]?[^'`\"]+['`\"]?,\s*not found)",
+        ci_log,
+    ):
         pkg = DETERMINISTIC_PKGCONFIG_APT_MAP.get(m.group(1).lower())
         if pkg:
             _add_apt(pkg, f"pkg-config:{m.group(1)}->{pkg}")
@@ -7334,6 +7342,7 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
     if (
         "attempting to make an HTTP request, but --offline was specified" in ci_log
         or "location searched: crates.io index" in ci_log
+        or "you are in the offline mode (--offline)" in ci_log
     ):
         feat_sets = sorted({
             m.group(1).strip()
@@ -7341,21 +7350,22 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
             if m.group(1).strip()
         })[:6]
         feat_warm = "".join(
-            f"CARGO_NET_OFFLINE=false cargo metadata --features {shlex.quote(fs)} --format-version 1 >/dev/null 2>&1 || true; "
+            f"CARGO_NET_OFFLINE=false CARGO_HTTP_MULTIPLEXING=false cargo metadata --features {shlex.quote(fs)} --format-version 1 >/dev/null 2>&1 || true; "
             for fs in feat_sets
         )
         cargo_fetch_cmd = (
-            "export CARGO_NET_OFFLINE=false; "
+            "export CARGO_NET_OFFLINE=false CARGO_HTTP_MULTIPLEXING=false; "
             "for _cmf in $(find . -maxdepth 3 -name Cargo.toml -not -path '*/target/*' -not -path '*/.git/*' 2>/dev/null | head -n 16); do "
             "  cargo fetch --manifest-path \"$_cmf\" 2>/dev/null || true; "
             "  cargo metadata --all-features --manifest-path \"$_cmf\" --format-version 1 >/dev/null 2>&1 || true; "
             "done; "
             "cargo metadata --all-features --format-version 1 >/dev/null 2>&1 || true; "
             "cargo metadata --no-default-features --format-version 1 >/dev/null 2>&1 || true; "
-            "if [ -d /usr/local/cargo/registry ] && [ -d /root/.cargo ]; then "
-            "  cp -rn /usr/local/cargo/registry /root/.cargo/ 2>/dev/null || true; "
-            "  cp -rn /root/.cargo/registry /usr/local/cargo/ 2>/dev/null || true; "
-            "fi; "
+            "mkdir -p /usr/local/cargo /root/.cargo; "
+            "for _cdir in registry git; do "
+            "  [ -d \"/usr/local/cargo/$_cdir\" ] && cp -rn \"/usr/local/cargo/$_cdir\" /root/.cargo/ 2>/dev/null || true; "
+            "  [ -d \"/root/.cargo/$_cdir\" ] && cp -rn \"/root/.cargo/$_cdir\" /usr/local/cargo/ 2>/dev/null || true; "
+            "done; "
             + feat_warm
         )
         if cargo_fetch_cmd not in cmds:
@@ -7444,15 +7454,20 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
             reasons.append("go:deep-multimodule-download")
     missing_py_wheels = sorted({
         m.group(1).strip()
-        for m in re.finditer(r"No matching distribution found for\s+([A-Za-z0-9_.\[\]-]+)", ci_log)
+        for pat in (
+            r"No matching distribution found for\s+([A-Za-z0-9_.\[\]>=<~!-]+)",
+            r"error:\s+Failed to download\s+`([A-Za-z0-9_.-]+==[A-Za-z0-9_.-]+)`",
+        )
+        for m in re.finditer(pat, ci_log)
         if m.group(1).strip() and not m.group(1).strip().startswith("-")
     })[:12]
     if missing_py_wheels:
         q_wheels = " ".join(shlex.quote(w) for w in missing_py_wheels)
         py_wheel_cmd = (
-            f"mkdir -p /opt/wheels && "
-            f"(PIP_NO_INDEX=0 python3 -m pip download -d /opt/wheels {q_wheels} || "
-            f"UV_OFFLINE=0 PIP_NO_INDEX=0 uv pip install --system {q_wheels} || true)"
+            f"mkdir -p /opt/wheels /opt/pip-wheelhouse /opt/eco-cache/uv && "
+            f"(PIP_NO_INDEX=0 python3 -m pip download -d /opt/wheels {q_wheels} || true) && "
+            f"(cp -rn /opt/wheels/* /opt/pip-wheelhouse/ 2>/dev/null || true) && "
+            f"(UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv uv pip install --system {q_wheels} || true)"
         )
         if py_wheel_cmd not in cmds:
             cmds.append(py_wheel_cmd)
@@ -7488,23 +7503,59 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         if mvn_warm_cmd not in cmds:
             cmds.append(mvn_warm_cmd)
             reasons.append("maven:go-offline-plugins")
-    enotcached_pkgs = sorted({
-        m.group(1).strip().strip("/")
-        for m in re.finditer(r"request to https?://registry\.(?:npmjs\.org|npmmirror\.com)/(@?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?)\s+failed:\s+cache mode is 'only-if-cached'", ci_log)
-        if m.group(1).strip()
-    })[:12]
+    enotcached_raw: set[str] = set()
+    for m_tgz in re.finditer(
+        r"request to https?://[^/\s]+/((?:@[^/\s]+/)?[^/\s]+)/-/[^/\s]+-(\d+\.\d+\.\d+[^/\s]*?)\.tgz\s+failed:\s+cache mode is 'only-if-cached'",
+        ci_log,
+    ):
+        pkg_n = m_tgz.group(1).strip().replace("%2f", "/").replace("%2F", "/")
+        pkg_v = m_tgz.group(2).strip()
+        if pkg_n and pkg_v:
+            enotcached_raw.add(f"{pkg_n}@{pkg_v}")
+    for m_meta in re.finditer(
+        r"request to https?://[^/\s]+/(@?[A-Za-z0-9_.-]+(?:(?:/|%2[fF])[A-Za-z0-9_.-]+)?)\s+failed:\s+cache mode is 'only-if-cached'",
+        ci_log,
+    ):
+        pkg_n = m_meta.group(1).strip().strip("/").replace("%2f", "/").replace("%2F", "/")
+        if pkg_n and not pkg_n.endswith(".tgz"):
+            enotcached_raw.add(pkg_n)
+    enotcached_pkgs = sorted(enotcached_raw)[:12]
     if enotcached_pkgs or "npm error code ENOTCACHED" in ci_log:
         q_npms = " ".join(shlex.quote(p) for p in (enotcached_pkgs or ["corepack"]))
         npm_cache_cmd = (
             f"mkdir -p /opt/npm-cache /root/.npm && "
             f"NPM_CONFIG_OFFLINE=false npm_config_offline=false npm_config_prefer_offline=false "
-            f"npm cache add --cache=/opt/npm-cache {q_npms} && "
+            f"(npm cache add --cache=/opt/npm-cache --registry=https://registry.npmmirror.com {q_npms} || "
+            f"npm cache add --cache=/opt/npm-cache --registry=https://registry.npmjs.org {q_npms}) && "
             f"(cp -rn /opt/npm-cache/_cacache /root/.npm/ 2>/dev/null || true)"
         )
         if npm_cache_cmd not in cmds:
             cmds.append(npm_cache_cmd)
             reasons.append("npm:enotcached:" + ",".join((enotcached_pkgs or ["corepack"])[:3]))
-    return apts[:10], cmds[:4], ", ".join(reasons[:6])
+    if "Failed: [cwci R5] Service localhost port-bridge" in ci_log:
+        r5_node_cmd = (
+            "_nb=$(command -v node 2>/dev/null || ls /opt/hostedtoolcache/node/*/*/bin/node /root/.nvm/versions/node/*/bin/node /opt/eco-cache/*/bin/node 2>/dev/null | head -n 1 || true); "
+            "if [ -n \"$_nb\" ] && [ -x \"$_nb\" ]; then ln -sfn \"$_nb\" /usr/local/bin/node; "
+            "else (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nodejs >/dev/null 2>&1 || true); fi"
+        )
+        if r5_node_cmd not in cmds:
+            cmds.append(r5_node_cmd)
+            reasons.append("r5:port-bridge-node")
+    if re.search(r"line \d+:\s+bun:\s+command not found", ci_log):
+        bun_fix_cmd = (
+            "mkdir -p /opt/npm-cache/bun /opt/eco-cache/bun && export BUN_INSTALL_CACHE_DIR=/opt/npm-cache/bun && "
+            "(NPM_CONFIG_OFFLINE=false npm_config_offline=false npm install -g --prefix /opt/eco-cache/bun-global --registry=https://registry.npmmirror.com bun || "
+            "NPM_CONFIG_OFFLINE=false npm_config_offline=false npm install -g --prefix /opt/eco-cache/bun-global bun || "
+            "(curl -fsSL https://bun.sh/install | BUN_INSTALL=/opt/eco-cache/bun-global bash)) && "
+            "ln -sfn /opt/eco-cache/bun-global/bin/bun /opt/eco-cache/bun/bun && "
+            "ln -sfn /opt/eco-cache/bun/bun /usr/local/bin/bun && "
+            "for _bl in $(find . -maxdepth 3 \\( -name bun.lock -o -name bun.lockb \\) -not -path '*/node_modules/*' 2>/dev/null | head -n 4); do "
+            "(cd \"$(dirname \"$_bl\")\" && timeout 150 /usr/local/bin/bun install --frozen-lockfile || timeout 150 /usr/local/bin/bun install || true); done"
+        )
+        if bun_fix_cmd not in cmds:
+            cmds.append(bun_fix_cmd)
+            reasons.append("bun:install-and-cache")
+    return apts[:10], cmds[:6], ", ".join(reasons[:8])
 
 
 def try_inline_eval_hot_repair(task_dir: Path, side: str, trial_dir: Path, jobs: Path) -> bool:
