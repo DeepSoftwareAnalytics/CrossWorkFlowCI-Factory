@@ -6340,7 +6340,7 @@ def build_gha_incremental_overlay(
             docker_cmd.extend(["-e", f"PIP_INDEX_URL={ms['pypi_index']}", "-e", f"UV_DEFAULT_INDEX={ms['pypi_index']}", "-e", "UV_HTTP_TIMEOUT=120"])
         if ms.get("npm_registry"):
             docker_cmd.extend(["-e", f"npm_config_registry={ms['npm_registry']}", "-e", f"NPM_CONFIG_REGISTRY={ms['npm_registry']}"])
-        docker_cmd.extend([prev_tag, "sleep", str(max(1800, timeout_sec + 600))])
+        docker_cmd.extend([prev_tag, "sleep", str(max(14400, timeout_sec + 7200))])
         subprocess.run(docker_cmd, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=600)
 
         apt_pkgs = repair_spec.get("extra_apt_packages") or []
@@ -6745,11 +6745,12 @@ echo "[cwci-inc-repair] Thin overlay + zero-leak assertions PASSED."
             if SAFE_ENV_KEY_RE.match(ek) and ek not in FORBIDDEN_ENV_KEYS and "\n" not in str(ev):
                 commit_cmd.extend(["--change", f"ENV {ek}={ev}"])
         commit_cmd.extend([cname, final_tag])
+        # Thin incremental overlays only commit a small delta layer — always use fast commit lane (`is_heavy=False`)
         res = _run_serialized_docker_commit(
             commit_cmd,
             timeout=1500,
             log=log,
-            is_heavy=bool(_HEAVY_COMMIT_REPO_RE.search(str(row.get("repository") or "").strip())),
+            is_heavy=False,
         )
         if res.returncode != 0:
             raise subprocess.CalledProcessError(res.returncode, commit_cmd, output=res.stdout, stderr=res.stderr)
