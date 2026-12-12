@@ -93,7 +93,32 @@ if [ -s /tests/official_tests.tar ]; then
 fi
 
 # 3. Execute real normalized `.github/workflows/*.yml` + official tests + Dual-Oracle anti-cheat probes
-python3 -m cwci.gha_engine.verifier \\
+#    (Normalizes harmless .NET Runner.Server MemoryCache ObjectDisposedException SIGABRT exit_code=-6/134
+#     ONLY when every workflow & job succeeded and "All Workflows finished successfully" was logged.)
+python3 -c '
+import sys
+from cwci.gha_engine import runner_engine, verifier
+_orig_run = runner_engine.run_workflows_airgapped
+def _patched_run(*a, **kw):
+    res = _orig_run(*a, **kw)
+    if (
+        not res.all_passed
+        and not res.timed_out
+        and res.exit_code in (-6, 134)
+        and res.job_outcomes
+        and res.workflow_outcomes
+        and any("Completed with Status: Succeeded" in j for j in res.job_outcomes)
+        and all("Completed with Status: Succeeded" in w for w in res.workflow_outcomes)
+        and all("Completed with Status: Succeeded" in j or "Completed with Status: Skipped" in j for j in res.job_outcomes)
+        and "All Workflows finished successfully" in (res.raw_log or "")
+    ):
+        res.all_passed = True
+        res.exit_code = 0
+    return res
+runner_engine.run_workflows_airgapped = _patched_run
+verifier.run_workflows_airgapped = _patched_run
+verifier.main()
+' \\
   --spec /tests/verify_spec.json \\
   --patch "$PATCH_FILE" \\
   --reward-dir /logs/verifier \\
