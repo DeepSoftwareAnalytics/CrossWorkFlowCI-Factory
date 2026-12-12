@@ -7280,8 +7280,9 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         or "cargo-nextest: command not found" in ci_log
     ):
         nextest_cmd = (
-            "curl -fsSL -m 180 https://get.nexte.st/latest/linux | tar -xzf - -C /usr/local/bin && "
-            "chmod 755 /usr/local/bin/cargo-nextest"
+            "mkdir -p /usr/local/bin /root/.cargo/bin /usr/local/cargo/bin && "
+            "CARGO_HOME=/root/.cargo curl -fsSL -m 180 https://get.nexte.st/latest/linux | tar -xzf - -C /usr/local/bin && "
+            "chmod 755 /usr/local/bin/cargo-nextest && cp -f /usr/local/bin/cargo-nextest /root/.cargo/bin/ && cp -f /usr/local/bin/cargo-nextest /usr/local/cargo/bin/"
         )
         if nextest_cmd not in cmds:
             cmds.append(nextest_cmd)
