@@ -1024,14 +1024,41 @@ def is_core_business_source_paths(paths: list[str] | set[str] | tuple[str, ...])
 
 def final_commit_touches_non_test_source(source_git: Path, wrong: str, right: str) -> bool:
     """Anti-#47 gate: ensure the actual final CI-fixing commit (`right`) modifies core business source,
-    not just tests/system_tests/e2e/docs after an earlier unrelated feature commit in `wrong..right`.
-    Returns True when verified or when git history is unavailable locally; False when `right` is proven test/doc-only.
+    not just tests/system_tests/e2e/docs or a `bring main into PR` branch-sync merge pulling unrelated main features.
+    Returns True when verified or when git history is grafted without parents; False when proven fake-hard/test-only.
     """
     if not source_git.is_dir() or not right:
         return True
     try:
+        subj_r = subprocess.run(
+            ["git", "-C", str(source_git), "log", "-n", "1", "--format=%s", right],
+            capture_output=True, text=True, timeout=10,
+        )
+        if subj_r.returncode == 0:
+            subj = subj_r.stdout.strip()
+            if re.search(r"^(?:merge:\s+bring\s+(?:main|master|trunk|develop)\s+into\b|merge\s+(?:remote-tracking\s+)?branch\s+['\"]?(?:origin/)?(?:main|master|trunk|develop)['\"]?\s+into\b)", subj, re.I):
+                return False
+        par_r = subprocess.run(
+            ["git", "-C", str(source_git), "rev-list", "--parents", "-n", "1", right],
+            capture_output=True, text=True, timeout=10,
+        )
+        if par_r.returncode != 0:
+            return True
+        toks = par_r.stdout.strip().split()
+        if len(toks) < 2:
+            # Grafted shallow commit without parent object locally: check wrong..right diff if available
+            if wrong:
+                dr = subprocess.run(
+                    ["git", "-C", str(source_git), "diff", "--name-only", wrong, right],
+                    capture_output=True, text=True, timeout=10,
+                )
+                if dr.returncode == 0:
+                    dpaths = [ln.strip() for ln in dr.stdout.splitlines() if ln.strip()]
+                    if dpaths and len(is_core_business_source_paths(dpaths)) == 0:
+                        return False
+            return True
         r = subprocess.run(
-            ["git", "-C", str(source_git), "diff-tree", "--no-commit-id", "--name-only", "-r", "-m", "--first-parent", right],
+            ["git", "-C", str(source_git), "diff", "--name-only", toks[1], right],
             capture_output=True, text=True, timeout=10,
         )
         if r.returncode != 0:
