@@ -2128,6 +2128,7 @@ def select_target_workflows_and_jobs(
     include_siblings: bool | None = None,
     max_jobs_per_workflow: int = 8,
     optional_siblings_out: dict[str, list[str]] | None = None,
+    single_job_light_gate: bool = False,
 ) -> tuple[list[str], dict[str, list[str]], list[list[str]]]:
     """Extract primary workflow basenames, all failing target Linux job IDs (+ needs closure), and error fragments."""
     if include_siblings is None:
@@ -2206,7 +2207,7 @@ def select_target_workflows_and_jobs(
                             or h_low.startswith(jdisp_low + " (")
                             or h_low.startswith(jid.lower() + " (")
                             or tpl_hit
-                            or (len(jprefix) >= 6 and h_low.startswith(jprefix))
+                            or ("${{" in jdisp_low and len(jprefix) >= 6 and h_low.startswith(jprefix))
                         ):
                             matched_ids.add(jid)
 
@@ -2282,14 +2283,23 @@ def select_target_workflows_and_jobs(
                     }
                     if feasible_matched:
                         matched_ids = feasible_matched
-                if len(matched_ids) >= 4:
+                if len(matched_ids) >= 2:
+                    _drag_re = re.compile(
+                        r"(?:^|[-_\s/()])(?:coverage|cov|codecov|llvm-cov|bench|benchmark|benchmarks|"
+                        r"compatibility|compat|wasm|wasm32|wasm-pack|sdist|wheels?|fuzz|fuzzing|soak|stress|nightly|miri)(?:$|[-_\s/()])",
+                        re.I,
+                    )
                     core_non_drag = {
                         jid for jid in matched_ids
-                        if not REDUNDANT_DRAG_SIBLING_RE.search(jid)
-                        and not REDUNDANT_DRAG_SIBLING_RE.search(str((all_jobs.get(jid) or {}).get("name") or ""))
-                        and "compatibility" not in jid.lower()
+                        if not _drag_re.search(jid)
+                        and not _drag_re.search(str((all_jobs.get(jid) or {}).get("name") or ""))
                     }
-                    if len(core_non_drag) >= 2:
+                    has_core_test_in_non_drag = any(
+                        bool(re.search(r"(?:^|[-_\s/()])(?:test|tests|unit|pytest|vitest|jest|rust|go|python|node|spec)(?:$|[-_\s/()])", jid, re.I))
+                        or bool(_REAL_CI_CMD_RE.search(yaml.safe_dump((all_jobs.get(jid) or {}).get("steps") or [])))
+                        for jid in core_non_drag
+                    )
+                    if core_non_drag and has_core_test_in_non_drag:
                         matched_ids = core_non_drag
 
             definitions[wf_base] = all_jobs
@@ -2434,6 +2444,45 @@ def select_target_workflows_and_jobs(
                 optional_siblings_out[wf] = sorted(optional)
             else:
                 optional_siblings_out.pop(wf, None)
+
+    if single_job_light_gate and not include_siblings:
+        non_empty_wfs = [w for w, jl in jobs_map.items() if jl]
+        total_req_jobs = sum(len(jobs_map[w]) for w in non_empty_wfs)
+        has_svc_any = bool(row.get("has_service_sidecar") or row.get("services")) or any(
+            bool((definitions.get(w, {}).get(j) or {}).get("services"))
+            for w in non_empty_wfs
+            for j in jobs_map[w]
+            if isinstance(definitions.get(w, {}).get(j), dict)
+        )
+        if len(non_empty_wfs) == 1 and total_req_jobs == 1 and not has_svc_any:
+            wf0 = non_empty_wfs[0]
+            all_j0 = definitions.get(wf0) or {}
+            kept0 = set(jobs_map[wf0])
+            _light_re = re.compile(
+                r"(?:^|[-_\s/()])(?:lint|check|fmt|format|style|typecheck|tsc|mypy|ruff|eslint|biome|clippy|vet|validate)(?:$|[-_\s/()])",
+                re.I,
+            )
+            light_cands = []
+            for idx0, (jid0, jdef0) in enumerate(all_j0.items()):
+                if jid0 in kept0 or not isinstance(jdef0, dict):
+                    continue
+                if not _is_job_offline_sibling_candidate(jid0, jdef0) or _job_hazard(jdef0):
+                    continue
+                if _is_heavy_compile_job(jid0, jdef0) or _is_redundant_drag_sibling_job(jid0, jdef0):
+                    continue
+                jdisp0 = str(jdef0.get("name") or "")
+                if not (_light_re.search(jid0) or _light_re.search(jdisp0)):
+                    continue
+                nd0 = jdef0.get("needs")
+                deps0 = [nd0] if isinstance(nd0, str) else (list(nd0) if isinstance(nd0, list) else [])
+                if all(d in kept0 for d in deps0):
+                    light_cands.append((_sibling_heterogeneity_rank(jid0, jdef0, idx0), jid0))
+            if light_cands:
+                light_cands.sort(key=lambda x: x[0])
+                chosen_light = light_cands[0][1]
+                jobs_map[wf0] = sorted(kept0 | {chosen_light})
+                if optional_siblings_out is not None:
+                    optional_siblings_out[wf0] = sorted(set(optional_siblings_out.get(wf0) or ()) | {chosen_light})
 
     return wf_names, jobs_map, fragments
 
@@ -7844,7 +7893,10 @@ def build_gha_image(
     )
     optional_siblings: dict[str, list[str]] = {}
     primary_wfs, jobs_map, historical_fragments = select_target_workflows_and_jobs(
-        dest, row, candidates, scope, include_siblings=_inc_sib, optional_siblings_out=optional_siblings,
+        dest, row, candidates, scope,
+        include_siblings=_inc_sib,
+        optional_siblings_out=optional_siblings,
+        single_job_light_gate=(not bool(_inc_sib)),
     )
     # Apply Rule 6.3 pruned optional sibling jobs (strictly constrained to optional_siblings; never removes required jobs)
     pruned_siblings = repair_doc.get("prune_sibling_jobs") or {}
@@ -8927,20 +8979,46 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
         }
         if not _keep_opt_sibs:
             opt_map = receipt.get("optional_siblings") or {}
+            _pub_drag_re = re.compile(
+                r"(?:^|[-_\s/()])(?:coverage|cov|codecov|llvm-cov|bench|benchmark|benchmarks|"
+                r"compatibility|compat|wasm|wasm32|wasm-pack|sdist|wheels?|fuzz|fuzzing|soak|stress|nightly|miri)(?:$|[-_\s/()])",
+                re.I,
+            )
+            _pub_core_test_re = re.compile(
+                r"(?:^|[-_\s/()])(?:test|tests|unit|pytest|vitest|jest|rust|go|python|node|spec)(?:$|[-_\s/()])",
+                re.I,
+            )
+            _pub_light_re = re.compile(
+                r"(?:^|[-_\s/()])(?:lint|check|fmt|format|style|typecheck|tsc|mypy|ruff|eslint|biome|clippy|vet|validate)(?:$|[-_\s/()])",
+                re.I,
+            )
             stripped_jobs: dict[str, list[str]] = {}
             for wf_k, jlist in raw_gha_jobs.items():
                 opt_set = set(opt_map.get(wf_k) or ())
                 req_only = [j for j in jlist if j not in opt_set]
-                if len(req_only) >= 4:
-                    non_drag = [
-                        j for j in req_only
-                        if not REDUNDANT_DRAG_SIBLING_RE.search(j) and "compatibility" not in j.lower()
-                    ]
-                    if len(non_drag) >= 2:
+                if len(req_only) >= 2:
+                    non_drag = [j for j in req_only if not _pub_drag_re.search(j)]
+                    if non_drag and any(_pub_core_test_re.search(j) for j in non_drag):
                         req_only = non_drag
                 if req_only:
                     stripped_jobs[wf_k] = req_only
             if stripped_jobs:
+                has_pub_svc = bool(
+                    receipt.get("service_image_overrides")
+                    or row.get("has_service_sidecar")
+                    or row.get("services")
+                )
+                if len(stripped_jobs) == 1 and sum(len(v) for v in stripped_jobs.values()) == 1 and not has_pub_svc:
+                    wf0 = next(iter(stripped_jobs))
+                    opt_cands = [
+                        j for j in (opt_map.get(wf0) or ())
+                        if j in (raw_gha_jobs.get(wf0) or ())
+                        and j not in stripped_jobs[wf0]
+                        and _pub_light_re.search(j)
+                        and not _pub_drag_re.search(j)
+                    ]
+                    if opt_cands:
+                        stripped_jobs[wf0] = stripped_jobs[wf0] + [opt_cands[0]]
                 raw_gha_jobs = stripped_jobs
         eff_gha_wfs = [w for w in (receipt.get("gha_workflows") or []) if w in raw_gha_jobs] or list(raw_gha_jobs.keys())
         _kept_job_cnt = sum(len(v) for v in raw_gha_jobs.values() if isinstance(v, list))

@@ -2886,7 +2886,9 @@ def _run_direct_gha_verifier_trial(task: Path, harbor_agent: str, agent: str, jo
     gha_root_env = os.environ.get("CWCI_GHA_ROOT") or ""
     extra_mirror_mounts: list[str] = []
     if gha_root_env and (Path(gha_root_env) / "mirrors" / "tarballs").is_dir():
-        extra_mirror_mounts = ["-v", f"{Path(gha_root_env).resolve() / 'mirrors'}:/opt/cwci_gha/mirrors:ro"]
+        # Mount at /opt/cwci_host_mirrors (NEVER /opt/cwci_gha/mirrors!) so prebaked actions/checkout@v4
+        # inside cwci/gha-verifier:v1 are never shadowed by a partial host tarball directory!
+        extra_mirror_mounts = ["-v", f"{Path(gha_root_env).resolve() / 'mirrors'}:/opt/cwci_host_mirrors:ro"]
 
     extra_fast_mounts: list[str] = []
     fail_repo_host = _prepare_host_fail_repo_for_fast_verifier(task_p, jobs)
@@ -2911,8 +2913,9 @@ def _run_direct_gha_verifier_trial(task: Path, harbor_agent: str, agent: str, jo
         "set -euo pipefail; "
         "if python3 -c \"import urllib.request; urllib.request.urlopen('https://github.com', timeout=2)\" 2>/dev/null; then "
         "echo 'FATAL: verifier container has external internet access!' >&2; exit 1; fi; "
-        "if [ -s /tests/extra_action_tarballs.tar ] && [ -w /opt/cwci_gha/mirrors/tarballs ]; then "
-        "tar -xf /tests/extra_action_tarballs.tar -C /opt/cwci_gha/mirrors/tarballs 2>/dev/null || true; fi; "
+        "mkdir -p /opt/cwci_gha/mirrors/tarballs 2>/dev/null || true; "
+        "if [ -d /opt/cwci_host_mirrors/tarballs ]; then cp -rn /opt/cwci_host_mirrors/tarballs/* /opt/cwci_gha/mirrors/tarballs/ 2>/dev/null || true; fi; "
+        "if [ -s /tests/extra_action_tarballs.tar ]; then tar -xf /tests/extra_action_tarballs.tar -C /opt/cwci_gha/mirrors/tarballs 2>/dev/null || true; fi; "
         "SPEC_P=/tests/verify_spec.json; [ -s /tmp/fast_verify_spec.json ] && SPEC_P=/tmp/fast_verify_spec.json; "
         "EX_ARGS=(); [ -s /tests/official_tests.tar ] && EX_ARGS+=(--official-tests /tests/official_tests.tar); "
         "[ -d /fail_repo/.git ] && EX_ARGS+=(--fail-repo /fail_repo); "

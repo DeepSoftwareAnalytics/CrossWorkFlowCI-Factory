@@ -1918,8 +1918,10 @@ jobs:
             # v903: host --fail-repo fast extraction + internal oracle probe skip + repair.tar overlay warm + boost_build_workers=0 drain
             self.assertIn("--fail-repo /fail_repo", inspect.getsource(packager._run_direct_gha_verifier_trial))
             self.assertIn("fast_verify_spec.json", inspect.getsource(packager._run_direct_gha_verifier_trial))
+            self.assertIn("/opt/cwci_host_mirrors:ro", inspect.getsource(packager._run_direct_gha_verifier_trial))
             self.assertIn("inc_work_right", inspect.getsource(gha_packager.build_gha_incremental_overlay))
             self.assertIn("boost_build_workers", inspect.getsource(packager))
+            self.assertIn("single_job_light_gate", inspect.getsource(gha_packager.select_target_workflows_and_jobs))
             # v893: workflow-YAML generic setup replay, UV_CACHE_DIR persistence, generic cargo-<subcmd> & cp3XX uv repair, and hardcoded test-network pre-filter
             self.assertIn("PY_GENERIC_WF_REPLAY", rec_src_v890)
             self.assertIn("UV_CACHE_DIR=/opt/eco-cache/uv", rec_src_v890)
