@@ -7616,8 +7616,10 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         npm_cache_cmd = (
             f"mkdir -p /opt/npm-cache /root/.npm && "
             f"export NPM_CONFIG_OFFLINE=false npm_config_offline=false npm_config_prefer_offline=false && "
-            f"(npm cache add --cache=/opt/npm-cache --registry=https://registry.npmmirror.com {q_npms} || "
-            f"npm cache add --cache=/opt/npm-cache --registry=https://registry.npmjs.org {q_npms}) && "
+            f"(npm cache add --cache=/opt/npm-cache --registry=https://registry.npmjs.org {q_npms} || true) && "
+            f"(npm cache add --cache=/opt/npm-cache --registry=https://registry.npmmirror.com {q_npms} || true) && "
+            f"for _pl in $(find . -maxdepth 4 -name package-lock.json -not -path '*/node_modules/*' 2>/dev/null | head -n 5); do "
+            f"(cd \"$(dirname \"$_pl\")\" && timeout 90 npm ci --ignore-scripts --cache=/opt/npm-cache --registry=https://registry.npmjs.org >/dev/null 2>&1 || true); done && "
             f"(cp -rn /opt/npm-cache/_cacache /root/.npm/ 2>/dev/null || true)"
         )
         if npm_cache_cmd not in cmds:
