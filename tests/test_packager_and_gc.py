@@ -1866,6 +1866,10 @@ jobs:
                 empty_jf.write_bytes(b"")
                 from cwci import auditor as _aud_mod
                 self.assertEqual(_aud_mod.read(empty_jf), {})
+            _, cmds_rs_ch, rsn_rs_ch = gha_packager._deterministic_missing_dep_repair(
+                "error: could not download file from 'https://static.rust-lang.org/dist/channel-rust-stable.toml.sha256'"
+            )
+            self.assertIn("rustup:channel-components:stable", rsn_rs_ch)
             # v893: workflow-YAML generic setup replay, UV_CACHE_DIR persistence, generic cargo-<subcmd> & cp3XX uv repair, and hardcoded test-network pre-filter
             self.assertIn("PY_GENERIC_WF_REPLAY", rec_src_v890)
             self.assertIn("UV_CACHE_DIR=/opt/eco-cache/uv", rec_src_v890)

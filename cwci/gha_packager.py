@@ -4284,11 +4284,24 @@ if command -v rustup >/dev/null 2>&1; then
     ln -s /usr/local/rustup /root/.rustup || true
   fi
   export RUSTUP_HOME="${{RUSTUP_HOME:-/usr/local/rustup}}"
-  if ! rustup show active-toolchain >/dev/null 2>&1; then
+  _prim_real_tc=""
+  for _rtcd in "$RUSTUP_HOME"/toolchains/*-x86_64-unknown-linux-gnu; do
+    if [ -d "$_rtcd" ] && [ ! -L "$_rtcd" ]; then
+      _rtcn=$(basename "$_rtcd")
+      [ -z "$_prim_real_tc" ] && _prim_real_tc="$_rtcn"
+      timeout 180 rustup component add --toolchain "$_rtcn" rustfmt clippy || true
+    fi
+  done
+  if [ -n "$_prim_real_tc" ]; then
+    rustup default "$_prim_real_tc" || true
+  elif ! rustup show active-toolchain >/dev/null 2>&1; then
     _rt=$(rustup toolchain list 2>/dev/null | head -n1 | awk '{{print $1}}')
     [ -n "$_rt" ] && rustup default "$_rt" || true
   fi
   timeout 180 rustup component add rustfmt clippy || true
+  if ! cargo fmt --version >/dev/null 2>&1 || ! cargo clippy --version >/dev/null 2>&1; then
+    timeout 300 rustup toolchain install stable --profile minimal --component rustfmt --component clippy && rustup default stable || true
+  fi
   if grep -rqE 'toolchain:[[:space:]]*.?nightly|\\+nightly' /_cwci_stage/norm_wf /_rec/repo/.github/workflows /_rec/repo/Makefile /_rec/repo/justfile 2>/dev/null; then
     timeout 360 rustup toolchain install nightly --profile minimal --component rustfmt || (RUSTUP_DIST_SERVER=https://static.rust-lang.org RUSTUP_UPDATE_ROOT=https://static.rust-lang.org/rustup timeout 360 rustup toolchain install nightly --profile minimal --component rustfmt) || true
   fi
@@ -7138,6 +7151,26 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         if hack_cmd not in cmds:
             cmds.append(hack_cmd)
             reasons.append("cargo:hack")
+    m_rust_named_chan = re.search(r"channel-rust-(stable|beta|nightly)\.toml", ci_log, re.I)
+    if m_rust_named_chan:
+        ch_name = m_rust_named_chan.group(1).lower()
+        ch_fix_cmd = (
+            "export RUSTUP_HOME=\"${RUSTUP_HOME:-/usr/local/rustup}\"; "
+            "for _rtcd in \"$RUSTUP_HOME\"/toolchains/*-x86_64-unknown-linux-gnu; do "
+            "  if [ -d \"$_rtcd\" ] && [ ! -L \"$_rtcd\" ]; then "
+            "    _rtcn=$(basename \"$_rtcd\"); "
+            "    rustup default \"$_rtcn\" 2>/dev/null || true; "
+            "    rustup component add --toolchain \"$_rtcn\" rustfmt clippy 2>/dev/null || true; "
+            "  fi; "
+            "done; "
+            f"if ! cargo fmt --version >/dev/null 2>&1 || ! cargo clippy --version >/dev/null 2>&1; then "
+            f"  rm -f \"$RUSTUP_HOME/toolchains/{ch_name}-x86_64-unknown-linux-gnu\" 2>/dev/null || true; "
+            f"  rustup toolchain install {ch_name} --profile minimal --component rustfmt --component clippy && rustup default {ch_name} || true; "
+            f"fi"
+        )
+        if ch_fix_cmd not in cmds:
+            cmds.append(ch_fix_cmd)
+            reasons.append(f"rustup:channel-components:{ch_name}")
     m_rust_chan = re.search(r"channel-rust-([0-9]+(?:\.[0-9]+){1,2})\.toml", ci_log, re.I)
     if m_rust_chan:
         req_rv = m_rust_chan.group(1)
