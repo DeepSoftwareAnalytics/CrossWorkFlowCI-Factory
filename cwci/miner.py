@@ -843,6 +843,15 @@ def is_trivial_only_failure(job_name, step_names):
     return bool(TRIVIAL_CHECK_RE.search(combined) and not SUBSTANTIVE_CHECK_RE.search(combined))
 
 
+TIMING_ASSERT_FLAKE_LOG_RE = re.compile(
+    r"(?:\.elapsed\(\)\s*<=?\s*Duration::from_(?:millis|micros)\s*\(\s*\d+\s*\)|"
+    r"performance\.now\(\)[^\n]{0,80}toBeLessThan|"
+    r"Date\.now\(\)[^\n]{0,80}toBeLessThan|"
+    r"AssertionError:[^\n]{0,80}\btook\s+\d+(?:\.\d+)?\s*ms\b[^\n]{0,40}\bexpected\s*<)",
+    re.I,
+)
+
+
 def is_transient_infra_log(log_text, patch_text=""):
     if not log_text:
         return False
@@ -851,6 +860,9 @@ def is_transient_infra_log(log_text, patch_text=""):
         return True
     m = TRANSIENT_NET_LOG_RE.search(safe_log)
     if m and m.group(0) not in (patch_text or ""):
+        return True
+    mt = TIMING_ASSERT_FLAKE_LOG_RE.search(safe_log)
+    if mt and mt.group(0) not in (patch_text or ""):
         return True
     return False
 

@@ -5104,6 +5104,27 @@ fi
                             raise PrimaryRecordFailedError(
                                 "precommit_nop_offline_env_unhealable: wrong_sha still hit offline setup/missing-tool error after self-heal"
                             )
+                        wrong_rc_txt = wrong_rc_txt2
+
+                    # Mandatory Historical Target-Job Failure Check BEFORE `docker commit` (`v890` #46 early kill):
+                    # Extract originally failing job names from `row['workflows']` candidate metadata; if all of them
+                    # passed (`Status: Succeeded`) on `wrong_sha` while only a sibling job failed, abort before commit!
+                    _pre_target_jnames: list[str] = []
+                    for _cpath in (row.get("workflows") or {}).values():
+                        try:
+                            _cdoc = json.loads(Path(str(_cpath)).read_bytes()) if Path(str(_cpath)).is_file() else {}
+                            for _wfe in (_cdoc.get("workflows") or ()):
+                                for _fj in (_wfe.get("fault_jobs") or ()):
+                                    if _fj.get("conclusion") == "failure" and _fj.get("name"):
+                                        _pre_target_jnames.append(str(_fj["name"]))
+                        except Exception:
+                            pass
+                    if _pre_target_jnames:
+                        _wg_outcomes = [ln.strip() for ln in wrong_rc_txt.splitlines() if "Job Completed with Status:" in ln]
+                        if _target_job_failed_in_outcomes({"job_outcomes": _wg_outcomes}, list(dict.fromkeys(_pre_target_jnames))) is False:
+                            raise PrimaryRecordFailedError(
+                                "precommit_target_job_unexpected_pass: historical failing target job(s) passed offline on wrong_sha before commit"
+                            )
 
                     # Pre-Commit Air-Gapped `right_sha` (`oracle`) Verification Gate (`v861`):
                     # Never commit a 15GB `image_ready` image only to discover 60m later in Harbor that `oracle` cannot pass air-gapped!
@@ -7536,6 +7557,27 @@ def build_gha_image(
                     )
                     save(receipt, out)
                     return out
+
+    # Pre-Build Timing-Assertion Flake Elimination (#46 early filter: 0s wasted on sub-second wall-clock race flakes)
+    _pre_patch_txt = (dest / "developer.patch").read_text(encoding="utf-8", errors="replace") if (dest / "developer.patch").is_file() else ""
+    _flake_re = re.compile(
+        r"(?:\.elapsed\(\)\s*<=?\s*Duration::from_(?:millis|micros)\s*\(\s*\d+\s*\)|"
+        r"performance\.now\(\)[^\n]{0,80}toBeLessThan|"
+        r"Date\.now\(\)[^\n]{0,80}toBeLessThan|"
+        r"AssertionError:[^\n]{0,80}\btook\s+\d+(?:\.\d+)?\s*ms\b[^\n]{0,40}\bexpected\s*<)",
+        re.I,
+    )
+    for _frag in (historical_fragments or ()):
+        _mf = _flake_re.search(str(_frag))
+        if _mf and _mf.group(0) not in _pre_patch_txt:
+            out = dict(
+                pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
+                recipe="gha-runner", state="filtered_out", gha_prefiltered_v6=True,
+                reason=f"prebuild_timing_assertion_flake ({_mf.group(0)[:80]})",
+                updated=time.time(),
+            )
+            save(receipt, out)
+            return out
 
     # Pre-Build Hard Pre-Filter on primary workflows & target jobs (<0.1s, saves 10-15m wasted builds)
     wf_texts: dict[str, str] = {}

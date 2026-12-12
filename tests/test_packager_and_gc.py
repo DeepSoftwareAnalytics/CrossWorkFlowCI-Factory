@@ -1823,6 +1823,24 @@ jobs:
             self.assertTrue(any("cargo-hack" in c for c in cmds_hk))
             self.assertTrue(any("1.94-x86_64-unknown-linux-gnu" in c for c in cmds_hk))
 
+            # v890: upfront scan-time & pre-commit elimination of #46-type timing flakes & target-job passes
+            import inspect
+            from cwci import miner
+            self.assertTrue(
+                miner.is_transient_infra_log(
+                    "thread 'record::tests::stop' panicked: assertion failed: started.elapsed() < Duration::from_millis(100)",
+                    patch_text="diff --git a/crates/fx/lib.rs b/crates/fx/lib.rs\n+pub fn run() {}\n",
+                )
+            )
+            self.assertFalse(
+                miner.is_transient_infra_log(
+                    "assertion failed: started.elapsed() < Duration::from_millis(100)",
+                    patch_text="-assert!(started.elapsed() < Duration::from_millis(100));\n+assert!(started.elapsed() < Duration::from_millis(500));\n",
+                )
+            )
+            rec_src_v890 = inspect.getsource(gha_packager.record_once_freeze_image)
+            self.assertIn("precommit_target_job_unexpected_pass", rec_src_v890)
+
 
 if __name__ == "__main__":
     import unittest
