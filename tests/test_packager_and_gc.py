@@ -1915,6 +1915,11 @@ jobs:
             self.assertIsNotNone(gha_packager._job_hazard({"runs-on": "ubuntu-latest", "steps": [{"run": "./ci/sub/bin/ensure_signed.sh"}]}))
             self.assertIsNotNone(gha_packager._job_hazard({"runs-on": "ubuntu-latest", "steps": [{"run": "git verify-commit HEAD"}]}))
             self.assertNotIn("if prim_failed and not GHA_MISSING_LIB_OR_TOOL_RE", inspect.getsource(gha_packager.record_once_freeze_image))
+            # v903: host --fail-repo fast extraction + internal oracle probe skip + repair.tar overlay warm + boost_build_workers=0 drain
+            self.assertIn("--fail-repo /fail_repo", inspect.getsource(packager._run_direct_gha_verifier_trial))
+            self.assertIn("fast_verify_spec.json", inspect.getsource(packager._run_direct_gha_verifier_trial))
+            self.assertIn("inc_work_right", inspect.getsource(gha_packager.build_gha_incremental_overlay))
+            self.assertIn("boost_build_workers", inspect.getsource(packager))
             # v893: workflow-YAML generic setup replay, UV_CACHE_DIR persistence, generic cargo-<subcmd> & cp3XX uv repair, and hardcoded test-network pre-filter
             self.assertIn("PY_GENERIC_WF_REPLAY", rec_src_v890)
             self.assertIn("UV_CACHE_DIR=/opt/eco-cache/uv", rec_src_v890)

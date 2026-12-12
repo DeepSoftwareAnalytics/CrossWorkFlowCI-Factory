@@ -91,6 +91,13 @@ EXTRA_ARGS=()
 if [ -s /tests/official_tests.tar ]; then
   EXTRA_ARGS+=(--official-tests /tests/official_tests.tar)
 fi
+if [ -d /fail_repo/.git ]; then
+  EXTRA_ARGS+=(--fail-repo /fail_repo)
+fi
+SPEC_FILE="/tests/verify_spec.json"
+if [ -s /tmp/fast_verify_spec.json ]; then
+  SPEC_FILE="/tmp/fast_verify_spec.json"
+fi
 
 # 3. Execute real normalized `.github/workflows/*.yml` + official tests + Dual-Oracle anti-cheat probes
 #    (Normalizes harmless .NET Runner.Server MemoryCache ObjectDisposedException SIGABRT exit_code=-6/134
@@ -119,7 +126,7 @@ runner_engine.run_workflows_airgapped = _patched_run
 verifier.run_workflows_airgapped = _patched_run
 verifier.main()
 ' \\
-  --spec /tests/verify_spec.json \\
+  --spec "$SPEC_FILE" \\
   --patch "$PATCH_FILE" \\
   --reward-dir /logs/verifier \\
   "${EXTRA_ARGS[@]}"
@@ -6126,6 +6133,9 @@ def build_gha_incremental_overlay(
     cname = f"cwci-rec-inc-{run_id}"
     stage_dir = Path(tempfile.mkdtemp(prefix=f"inc_stage_{run_id}_", dir=str(work_root)))
     shutil.copy2(fault_tar, stage_dir / "fault.tar")
+    repair_tar = fault_tar.parent / "repair.tar"
+    if repair_tar.is_file():
+        shutil.copy2(repair_tar, stage_dir / "repair.tar")
 
     ms = mirror_settings()
     proxy_url = _resolve_container_reachable_proxy()
@@ -6187,6 +6197,7 @@ def build_gha_incremental_overlay(
             "set -uo pipefail",
             "mkdir -p /tmp/inc_work /opt/wheels /opt/pip-cache",
             "tar -xf /_cwci_stage/fault.tar -C /tmp/inc_work",
+            "if [ -s /_cwci_stage/repair.tar ]; then mkdir -p /tmp/inc_work_right && tar -xf /_cwci_stage/repair.tar -C /tmp/inc_work_right; fi",
             "install -d -m 1777 /ci-scratch",
             "cd /tmp/inc_work",
             _ubuntu_apt_mirror_cmd(),
@@ -6201,7 +6212,8 @@ def build_gha_incremental_overlay(
             else:
                 script_lines.append("timeout 90 apt-get -o Acquire::http::Proxy=false -o Acquire::https::Proxy=false -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=15 -o Acquire::Retries=2 update -qq >/dev/null 2>&1 || true")
         for cmd_str in extra_cmds:
-            script_lines.append(f"timeout 300 bash -c {shlex.quote(cmd_str)} || true")
+            script_lines.append(f"(cd /tmp/inc_work && timeout 300 bash -c {shlex.quote(cmd_str)}) || true")
+            script_lines.append(f"if [ -d /tmp/inc_work_right ]; then (cd /tmp/inc_work_right && timeout 300 bash -c {shlex.quote(cmd_str)}) || true; fi")
         script_lines.extend([
             "for pcache in /opt/pip-cache /root/.cache/pip; do",
             "  if [ -d \"$pcache\" ]; then",

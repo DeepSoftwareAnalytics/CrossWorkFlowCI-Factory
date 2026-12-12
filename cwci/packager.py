@@ -2107,10 +2107,16 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
             iowait_pct = iowait_ema
             lpc = _load_per_cpu()
             throttle = read(STORE / "throttle.json") if (STORE / "throttle.json").is_file() else {}
-            manual_cap = max(1, min(workers, int(throttle.get("build_workers", workers))))
-            default_floor = 1 if boost else max(4, (manual_cap * 3) // 5)
-            min_w = max(1, min(manual_cap, int(throttle.get("min_build_workers", default_floor))))
-            effective_workers = min(manual_cap, _adaptive_worker_cap(workers, iowait_pct, lpc, min_workers=min_w))
+            cap_key = "boost_build_workers" if (boost and "boost_build_workers" in throttle) else "build_workers"
+            raw_manual_cap = int(throttle.get(cap_key, workers))
+            if raw_manual_cap <= 0:
+                manual_cap = 0
+                effective_workers = 0
+            else:
+                manual_cap = max(1, min(workers, raw_manual_cap))
+                default_floor = 1 if boost else max(4, (manual_cap * 3) // 5)
+                min_w = max(1, min(manual_cap, int(throttle.get("min_build_workers", default_floor))))
+                effective_workers = min(manual_cap, _adaptive_worker_cap(workers, iowait_pct, lpc, min_workers=min_w))
             if effective_workers != last_cap:
                 print(
                     f"[io-throttle] image-build workers {last_cap} -> {effective_workers} "
@@ -2762,6 +2768,72 @@ def archive_and_reclaim_image(cfg, image_id, is_accepted, in_use_ids):
         subprocess.run(["docker", "image", "rm", tag], capture_output=True)
 
 
+def _prepare_host_fail_repo_for_fast_verifier(task_p: Path, jobs: Path) -> Path | None:
+    """Materialize `fail_sha` directly on the host so `verifier.py --fail-repo` skips booting a 15GB container."""
+    cached = (jobs / "_cached_fail_repo").resolve()
+    if (cached / ".git").is_dir():
+        return cached
+    lock_p = task_p / "environment.lock.json"
+    if not lock_p.is_file():
+        return None
+    try:
+        cfg = read(lock_p) or {}
+        repo = str(cfg.get("repository") or "").strip()
+        fault = str(cfg.get("fault") or "").strip()
+        repair = str(cfg.get("repair") or "").strip()
+        if not (repo and fault and repair):
+            return None
+        bdir = directory({"repository": repo, "wrong": fault, "right": repair}, "builds")
+        fault_tar = bdir / "workflow-build" / "gha-context" / "fault.tar"
+        src_git = bdir / "source.git"
+        if not fault_tar.is_file() and not src_git.is_dir():
+            return None
+        jobs.mkdir(parents=True, exist_ok=True)
+        tmp_dir = Path(tempfile.mkdtemp(prefix="_fail_repo_tmp_", dir=str(jobs)))
+        try:
+            if fault_tar.is_file():
+                subprocess.run(["tar", "-xf", str(fault_tar), "-C", str(tmp_dir)], check=True, capture_output=True, timeout=120)
+            else:
+                p1 = subprocess.Popen(
+                    ["git", "-C", str(src_git), "archive", "--format=tar", fault],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+                p2 = subprocess.Popen(["tar", "-x", "-C", str(tmp_dir)], stdin=p1.stdout, stderr=subprocess.PIPE)
+                assert p1.stdout is not None
+                p1.stdout.close()
+                p2.communicate(timeout=120)
+                p1.communicate(timeout=120)
+                if p1.returncode != 0 or p2.returncode != 0:
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                    return None
+            shutil.rmtree(tmp_dir / ".git", ignore_errors=True)
+            subprocess.run(["git", "init", "-q", "--template=", "."], cwd=tmp_dir, check=True, capture_output=True, timeout=30)
+            subprocess.run(["git", "symbolic-ref", "HEAD", "refs/heads/main"], cwd=tmp_dir, check=True, capture_output=True, timeout=30)
+            subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "add", "-f", "-A"], cwd=tmp_dir, check=True, capture_output=True, timeout=60)
+            subprocess.run(
+                ["git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false",
+                 "-c", "user.name=Baseline", "-c", "user.email=baseline@localhost",
+                 "commit", "-qm", "baseline", "--allow-empty"],
+                cwd=tmp_dir, check=True, capture_output=True, timeout=60,
+            )
+            if (cached / ".git").is_dir():
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                return cached
+            try:
+                tmp_dir.replace(cached)
+            except OSError:
+                if not (cached / ".git").is_dir():
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                    return None
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+            return cached if (cached / ".git").is_dir() else None
+        except Exception:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            return None
+    except Exception:
+        return None
+
+
 def _run_direct_gha_verifier_trial(task: Path, harbor_agent: str, agent: str, jobs: Path, job: Path) -> bool:
     """Bypass Harbor's redundant 15GB env-main + BuildKit rebuilds for Engine-B nop/oracle QA.
 
@@ -2815,6 +2887,52 @@ def _run_direct_gha_verifier_trial(task: Path, harbor_agent: str, agent: str, jo
     extra_mirror_mounts: list[str] = []
     if gha_root_env and (Path(gha_root_env) / "mirrors" / "tarballs").is_dir():
         extra_mirror_mounts = ["-v", f"{Path(gha_root_env).resolve() / 'mirrors'}:/opt/cwci_gha/mirrors:ro"]
+
+    extra_fast_mounts: list[str] = []
+    fail_repo_host = _prepare_host_fail_repo_for_fast_verifier(task_p, jobs)
+    if fail_repo_host is not None:
+        extra_fast_mounts.extend(["-v", f"{fail_repo_host}:/fail_repo:ro"])
+
+    if (
+        harbor_agent == "oracle"
+        and os.environ.get("CWCI_FAST_ORACLE_SKIP_PROBE", "1").strip().lower() not in ("0", "false", "no")
+    ):
+        try:
+            spec_doc = json.loads((tests_dir / "verify_spec.json").read_text(encoding="utf-8"))
+            if not spec_doc.get("allow_workflow_edits") and spec_doc.get("always_run_test_probe"):
+                fast_spec_doc = dict(spec_doc, always_run_test_probe=False)
+                fast_spec_p = trial_dir / "fast_verify_spec.json"
+                fast_spec_p.write_text(json.dumps(fast_spec_doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                extra_fast_mounts.extend(["-v", f"{fast_spec_p}:/tmp/fast_verify_spec.json:ro"])
+        except Exception:
+            pass
+
+    fast_entry_sh = (
+        "set -euo pipefail; "
+        "if python3 -c \"import urllib.request; urllib.request.urlopen('https://github.com', timeout=2)\" 2>/dev/null; then "
+        "echo 'FATAL: verifier container has external internet access!' >&2; exit 1; fi; "
+        "if [ -s /tests/extra_action_tarballs.tar ] && [ -w /opt/cwci_gha/mirrors/tarballs ]; then "
+        "tar -xf /tests/extra_action_tarballs.tar -C /opt/cwci_gha/mirrors/tarballs 2>/dev/null || true; fi; "
+        "SPEC_P=/tests/verify_spec.json; [ -s /tmp/fast_verify_spec.json ] && SPEC_P=/tmp/fast_verify_spec.json; "
+        "EX_ARGS=(); [ -s /tests/official_tests.tar ] && EX_ARGS+=(--official-tests /tests/official_tests.tar); "
+        "[ -d /fail_repo/.git ] && EX_ARGS+=(--fail-repo /fail_repo); "
+        "set +e; "
+        "python3 -c '"
+        "import cwci.gha_engine.runner_engine as re_m, cwci.gha_engine.verifier as vf_m\n"
+        "_orig = re_m.run_workflows_airgapped\n"
+        "def _patched(*a, **kw):\n"
+        "    res = _orig(*a, **kw)\n"
+        "    if (not res.all_passed and not res.timed_out and res.exit_code in (-6, 134) and res.job_outcomes and res.workflow_outcomes "
+        "and any(\"Completed with Status: Succeeded\" in j for j in res.job_outcomes) "
+        "and all(\"Completed with Status: Succeeded\" in w for w in res.workflow_outcomes) "
+        "and all(\"Completed with Status: Succeeded\" in j or \"Completed with Status: Skipped\" in j for j in res.job_outcomes) "
+        "and \"All Workflows finished successfully\" in (res.raw_log or \"\")):\n"
+        "        res.all_passed = True; res.exit_code = 0\n"
+        "    return res\n"
+        "re_m.run_workflows_airgapped = _patched; vf_m.run_workflows_airgapped = _patched; vf_m.main()"
+        "' --spec \"$SPEC_P\" --patch /tmp/agent_diff.patch --reward-dir /logs/verifier \"${EX_ARGS[@]}\"; "
+        "rc=$?; chmod -R a+rwX /logs/verifier 2>/dev/null || true; exit $rc"
+    )
     docker_cmd = [
         "docker", "run", "--rm",
         "--network", net_name,
@@ -2826,11 +2944,12 @@ def _run_direct_gha_verifier_trial(task: Path, harbor_agent: str, agent: str, jo
         "-v", "/var/run/docker.sock:/var/run/docker.sock",
         "-v", f"{work_host}:{work_root}",
         *extra_mirror_mounts,
+        *extra_fast_mounts,
         "-v", f"{tests_dir}:/tests:ro",
         "-v", f"{patch_file}:/tmp/agent_diff.patch:ro",
         "-v", f"{ver_dir}:/logs/verifier",
         "cwci/gha-verifier:v1",
-        "bash", "-c", "bash /tests/test.sh; rc=$?; chmod -R a+rwX /logs/verifier 2>/dev/null || true; exit $rc",
+        "bash", "-c", fast_entry_sh,
     ]
     exc_info = None
     try:
