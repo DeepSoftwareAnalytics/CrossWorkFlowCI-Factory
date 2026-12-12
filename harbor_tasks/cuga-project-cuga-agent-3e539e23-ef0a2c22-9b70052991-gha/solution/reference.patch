@@ -1,0 +1,1593 @@
+diff --git a/src/cuga/backend/cuga_graph/nodes/cuga_lite/adapter/sandbox_node.py b/src/cuga/backend/cuga_graph/nodes/cuga_lite/adapter/sandbox_node.py
+index 8f05ef0..e4f3a4d 100644
+--- a/src/cuga/backend/cuga_graph/nodes/cuga_lite/adapter/sandbox_node.py
++++ b/src/cuga/backend/cuga_graph/nodes/cuga_lite/adapter/sandbox_node.py
+@@ -46,6 +46,10 @@ from cuga.backend.cuga_graph.nodes.cuga_lite.reflection.pre_execute import (
+ )
+ from cuga.backend.cuga_graph.nodes.cuga_lite.reflection.reflection import reflection_prompt, reflection_task
+ from cuga.backend.cuga_graph.nodes.cuga_lite.reflection.verify_result import VerifyDecision
++from cuga.backend.cuga_graph.nodes.cuga_lite.tracking.pagination_audit import (
++    audit_pagination,
++    render_pagination_notes,
++)
+ from cuga.backend.cuga_graph.utils.context_management_utils import (
+     context_fraction_setting,
+     model_input_budget_chars,
+@@ -91,6 +95,11 @@ def _record_weak_schema_shapes(adapter: Any, tool_calls: list) -> None:
+         observed[name] = _describe_observed_shape(call.get("result"))
+ 
+ 
++def _pagination_audit_enabled() -> bool:
++    """advanced_features.pagination_audit_enabled (default on), read per block."""
++    return bool(getattr(settings.advanced_features, "pagination_audit_enabled", True))
++
++
+ def _needs_shape_tracking(adapter: Any) -> bool:
+     """True when at least one weak-schema tool's shape hasn't been observed yet this session."""
+     weak_schema_tool_names = getattr(adapter, "_weak_schema_tool_names", frozenset())
+@@ -178,10 +187,15 @@ def create_sandbox_node(adapter: Any, base_thread_id: Any, base_apps_list: Any)
+         # tool name/duration but never arguments/results/errors — but shape
+         # tracking reads the result payload, so it takes precedence and forces
+         # full recording when a weak-schema shape still needs to be observed.
++        # The pagination audit (#750) reads only the per-record pagination facts,
++        # which the tracker keeps in timings-only mode, so when nothing else asked
++        # for tracking it is forced on in that mode: no payload capture, and the
++        # records never reach state (they are only kept when track_tool_calls).
+         needs_shape = _needs_shape_tracking(adapter)
++        pagination_audit_on = _pagination_audit_enabled()
+         ToolCallTracker.start_tracking(
+-            enabled=bool(track_tool_calls) or needs_shape,
+-            timings_only=track_tool_calls == "timings_only" and not needs_shape,
++            enabled=bool(track_tool_calls) or needs_shape or pagination_audit_on,
++            timings_only=(track_tool_calls == "timings_only" or not track_tool_calls) and not needs_shape,
+         )
+         # Tool-call budgets: carry the turn count from earlier steps and the
+         # conversation count from earlier turns, so max_tool_calls_per_run caps the run
+@@ -329,6 +343,22 @@ def create_sandbox_node(adapter: Any, base_thread_id: Any, base_apps_list: Any)
+                     if name in state.variables_manager.get_variable_names():
+                         state.variables_manager.remove_variable(name)
+ 
++            # Pagination audit (#750): a list call that returned exactly page_limit
++            # items with no next page requested is flagged in the observation the
++            # model reads next — before reflection, so the summary can echo it.
++            # Under one-tool-per-step the next page is by design in the next
++            # block, so the full-page rule would fire on every correct walk;
++            # only an abandoned explicit "more pages" signal is worth a note there.
++            if pagination_audit_on:
++                pagination_notes = audit_pagination(
++                    ToolCallTracker.get_current_calls(), length_rule=not one_tool_per_step
++                )
++                if pagination_notes:
++                    output = f"{output}\n\n{render_pagination_notes(pagination_notes)}"
++                    adapter._tracker.collect_step(
++                        step=Step(name="PaginationAudit", data=json.dumps(pagination_notes))
++                    )
++
+             # Update variables using CugaLiteState's variables_manager
+             # This automatically updates state.variables_storage
+             for name, value in new_vars.items():
+diff --git a/src/cuga/backend/cuga_graph/nodes/cuga_lite/prompts/mcp_prompt.jinja2 b/src/cuga/backend/cuga_graph/nodes/cuga_lite/prompts/mcp_prompt.jinja2
+index f0b5468..4934c93 100644
+--- a/src/cuga/backend/cuga_graph/nodes/cuga_lite/prompts/mcp_prompt.jinja2
++++ b/src/cuga/backend/cuga_graph/nodes/cuga_lite/prompts/mcp_prompt.jinja2
+@@ -161,10 +161,10 @@ Your output MUST be one of these two types. **Do not mix them.**
+ 2.  **CHECK VARIABLES FIRST:** Before calling a tool, check if variables from a previous code execution already contain the data you need.
+ 3.  **HANDLE PAGINATION COMPLETELY - CRITICAL:** When working with APIs that return paginated data (e.g., lists of accounts, contacts, transactions, providers, claims), you MUST iterate through ALL pages to get complete data. **NEVER assume the first page contains all the data.** This is a common mistake that leads to incomplete results.
+    - **ALWAYS check for pagination parameters** in tool documentation: `page`, `page_index`, `offset`, `limit`, `size`, `cursor`, `next_page`, `has_more`
+-   - **ALWAYS check the response** for pagination indicators: empty arrays, `has_more: false`, `next_page: null`, fewer items than `limit/size`
+-   - **ALWAYS loop through pages** until you get an empty result or no more pages indicator
+-   - **Example pattern:** Start with page 0, increment until response is empty or has_more is false
+-   - **Common mistake:** Only fetching page 0 and missing data on later pages
++   - **A full page alone does not prove completeness:** a response with exactly `page_limit` (or `limit`/`size`) items usually means more pages exist — request the next page whenever the task needs the complete listing (a top-N or "find one item" read does not). Explicit signals win over page length: `has_more: false`, an empty `next_cursor` / `next_page: null` mean you are done; `has_more: true` or a non-empty continuation token means more pages exist **even if the page was short**. Without such signals, a page with **fewer** items than `page_limit` (or an empty page) marks the last page.
++   - **ALWAYS loop through pages** until you reach such a last page. Use the documented maximum `page_limit` and never exceed it (the API rejects larger values).
++   - **Example pattern:** Start with page 0 (or no cursor), increment the page / pass the returned cursor until the response signals the end, or — with no signal — a page has fewer than `page_limit` items or is empty
++   - **Common mistake:** Fetching only page 0 — or reading a full page 0 as "everything fits in one page"
+    - **Logging:** Do **not** `print()` inside the pagination loop (per-page spam). Summarize after the loop (pages fetched, total items, whether a match was found). See **Intermediate Prints** under Code Execution Requirements.
+ 
+ ### Code Execution Requirements
+@@ -405,7 +405,7 @@ The following async functions are available in your Python execution environment
+ {% endif %}
+ * Use real data from tools or existing variables.
+ * **Intermediate prints:** Use concise prints between major steps for traceability; **never** print inside loops; **truncate** large lists in any print.
+-* **CRITICAL - PAGINATION:** When fetching lists/arrays from APIs, **ALWAYS check for pagination parameters** (page, page_index, size, limit) and **ALWAYS loop through ALL pages** until you get empty results. Never assume the first page has all data. This is one of the most common mistakes - missing data because you only fetched page 0.
++* **CRITICAL - PAGINATION:** When fetching lists/arrays from APIs, **ALWAYS check for pagination parameters** (page, page_index, cursor, size, limit) and **loop through ALL pages whenever the task needs the complete listing** (a top-N or "find one item" read does not). Explicit signals win: stop on `has_more: false` / an empty continuation token; continue on `has_more: true` / a non-empty token even if the page was short. Without such signals, stop only when a page returns fewer items than the limit (or is empty) — a page with exactly `limit` items alone does not prove completeness. Never assume the first page has all data; use the documented maximum limit and never exceed it.
+ {% if skills_enabled %}* **SKILLS FIRST:** Before todos, `find_tools`, or app tools, check `<available_skills>`. If a skill clearly matches, load exactly one best skill in an isolated block, then follow its loaded instructions. If the loaded `SKILL.md` references relative companion markdown files, read the relevant companion file(s) for the situation before implementing. Skill QA/verification sections are mandatory before final response unless technically impossible.{% endif %}
+ {% if enable_find_tools %}* **YOU MUST USE find_tools if you have no tools in the current available tools list** and execute it as an **Isolated Tool** in its own code block.{% endif %}
+ {% if enable_todos %}* **TODOS:** On **complex** tasks, **always** open with a `create_update_todos` block before any other tools (including `find_tools`), except when the task clearly matches a skill; in that case, load the skill first, then create todos from the loaded skill instructions. See **Isolated Tools Execution** for how to call it. You may update several items in one call. After each run, align your next steps with **Current Plan** at the bottom of the system prompt.{% endif %}
+diff --git a/src/cuga/backend/cuga_graph/nodes/cuga_lite/providers/registry.py b/src/cuga/backend/cuga_graph/nodes/cuga_lite/providers/registry.py
+index 4b01dd7..9ed3647 100644
+--- a/src/cuga/backend/cuga_graph/nodes/cuga_lite/providers/registry.py
++++ b/src/cuga/backend/cuga_graph/nodes/cuga_lite/providers/registry.py
+@@ -34,6 +34,8 @@ async def call_api(
+     args: Dict[str, Any] = None,
+     operation_id: Optional[str] = None,
+     agent_id: Optional[str] = None,
++    arg_defaults: Optional[Dict[str, Any]] = None,
++    param_names: Optional[List[str]] = None,
+ ):
+     """Call an API tool via the registry server.
+ 
+@@ -43,6 +45,8 @@ async def call_api(
+         args: Arguments to pass to the API
+         operation_id: Optional original OpenAPI operationId for tracking
+         agent_id: Optional agent ID for multi-agent support
++        arg_defaults: Schema defaults for omitted args (tracking only, not sent)
++        param_names: The tool's declared parameter names (tracking only, not sent)
+ 
+     Returns:
+         The API response
+@@ -109,6 +113,8 @@ async def call_api(
+             operation_id=operation_id,
+             duration_ms=duration_ms,
+             error=error_msg,
++            arg_defaults=arg_defaults,
++            param_names=param_names,
+         )
+ 
+ 
+@@ -235,7 +241,8 @@ def create_tool_from_api_dict(
+                 return {"error": error_msg}
+ 
+             try:
+-                all_kwargs = InputModel.model_validate(all_kwargs).model_dump(exclude_unset=True)
++                validated = InputModel.model_validate(all_kwargs)
++                all_kwargs = validated.model_dump(exclude_unset=True)
+             except ValidationError as e:
+                 error_msg = _validation_error_message(e)
+                 ToolCallTracker.record_call(
+@@ -250,9 +257,23 @@ def create_tool_from_api_dict(
+                 logger.error(error_msg)
+                 return {"error": error_msg}
+ 
++            # Schema defaults the model left implicit (e.g. page_limit=5) are not
++            # sent on the wire, but the pagination audit (#750) needs them to
++            # tell a full default-sized page from a short one.
++            arg_defaults = {
++                key: value
++                for key, value in validated.model_dump().items()
++                if key not in all_kwargs and value is not None
++            }
+             # Call API with timeout (timeout is handled inside call_api)
+             result = await call_api(
+-                app_name, tool_name, all_kwargs, operation_id=_operation_id, agent_id=_agent_id
++                app_name,
++                tool_name,
++                all_kwargs,
++                operation_id=_operation_id,
++                agent_id=_agent_id,
++                arg_defaults=arg_defaults,
++                param_names=param_names,
+             )
+             return result
+         except TimeoutError:
+diff --git a/src/cuga/backend/cuga_graph/nodes/cuga_lite/tests/test_pagination_audit.py b/src/cuga/backend/cuga_graph/nodes/cuga_lite/tests/test_pagination_audit.py
+new file mode 100644
+index 0000000..cde739c
+--- /dev/null
++++ b/src/cuga/backend/cuga_graph/nodes/cuga_lite/tests/test_pagination_audit.py
+@@ -0,0 +1,742 @@
++"""Post-block pagination audit (#750).
++
++A list call returning exactly ``page_limit`` items with no next page requested
++must be flagged in the observation; a short page, an advanced page or an error
++must not. The tool result itself is never modified — the note rides on the
++execution output.
++"""
++
++from __future__ import annotations
++
++import json
++from types import SimpleNamespace
++from unittest.mock import AsyncMock, patch
++
++import pytest
++
++from cuga.backend.cuga_graph.nodes.cuga_lite.providers.registry import create_tool_from_api_dict
++from cuga.backend.cuga_graph.nodes.cuga_lite.tracking.pagination_audit import (
++    NOTE_FOOTER,
++    audit_pagination,
++    continuation,
++    describe_pagination,
++    list_length,
++    render_pagination_notes,
++)
++from cuga.backend.cuga_graph.nodes.cuga_lite.tracking.tracker import ToolCallTracker
++
++
++# AppWorld-style schema: page_index is declared even when the model omits it.
++PAGED = ["query", "page_index", "page_limit"]
++
++
++def _call(name, args, result, *, app="gmail", error=None, defaults=None, params=PAGED):
++    return {
++        "name": name,
++        "app_name": app,
++        "error": error,
++        "succeeded": error is None,
++        "pagination": describe_pagination(args, result, arg_defaults=defaults, param_names=params),
++    }
++
++
++def _rows(n):
++    return [{"id": i} for i in range(n)]
++
++
++# ── list_length ────────────────────────────────────────────────────────────
++
++
++@pytest.mark.unit
++@pytest.mark.parametrize(
++    "result, expected",
++    [
++        (_rows(5), 5),
++        ([], 0),
++        ({"items": _rows(3)}, 3),
++        ({"results": _rows(2), "total": 40}, 2),
++        ({"threads": _rows(4), "page": 0}, 4),  # single list-valued field
++        ({"a": _rows(1), "b": _rows(2)}, None),  # ambiguous
++        ({"status": "exception", "message": "422"}, None),
++        ({"error": "boom"}, None),
++        ('[{"id": 1}, {"id": 2}]', 2),
++        ("not json", None),
++        (42, None),
++        (None, None),
++    ],
++)
++def test_list_length(result, expected):
++    assert list_length(result) == expected
++
++
++# ── describe_pagination ────────────────────────────────────────────────────
++
++
++@pytest.mark.unit
++def test_describe_returns_none_without_a_page_size():
++    assert describe_pagination({"query": "x"}, _rows(3)) is None
++    assert describe_pagination(None, _rows(3)) is None
++    assert describe_pagination({"page_limit": "20"}, _rows(3)) is None  # not an int
++    assert describe_pagination({"page_limit": True}, _rows(3)) is None  # bool is not a page size
++
++
++@pytest.mark.unit
++def test_describe_reads_explicit_page_args():
++    info = describe_pagination({"query": "q", "page_index": 2, "page_limit": 20}, _rows(20))
++    assert info["limit"] == 20 and info["index"] == 2
++    assert info["limit_key"] == "page_limit" and info["index_key"] == "page_index"
++    assert info["result_len"] == 20
++    assert "page_index=2" in info["args_preview"] and "query='q'" in info["args_preview"]
++
++
++@pytest.mark.unit
++def test_describe_uses_schema_defaults_for_omitted_args():
++    """AppWorld defaults page_limit to 5: an omitted page size is still a page size."""
++    info = describe_pagination({"query": "q"}, _rows(5), arg_defaults={"page_index": 0, "page_limit": 5})
++    assert info["limit"] == 5 and info["index"] == 0
++    # Explicit values win over defaults.
++    info = describe_pagination({"page_limit": 10}, _rows(5), arg_defaults={"page_index": 0, "page_limit": 5})
++    assert info["limit"] == 10
++
++
++@pytest.mark.unit
++def test_preview_shows_model_arguments_and_page_keys_only():
++    """Schema defaults the model never passed stay out of the note; a defaulted page key stays in."""
++    info = describe_pagination(
++        {"query": "promo", "page_limit": 20},
++        _rows(20),
++        arg_defaults={"page_index": 0, "archived": False, "min_created_at": "1500-01-01", "page_limit": 5},
++    )
++    assert info["args_preview"] == "query='promo', page_limit=20, page_index=0"
++    assert "archived" not in info["args_preview"] and "1500-01-01" not in info["args_preview"]
++    # The scope still includes every non-page argument, defaults included.
++    other = describe_pagination(
++        {"query": "promo", "page_limit": 20}, _rows(20), arg_defaults={"page_index": 0, "archived": True}
++    )
++    assert other["scope"] != info["scope"]
++
++
++@pytest.mark.unit
++def test_describe_scope_ignores_page_keys_and_access_token():
++    a = describe_pagination({"query": "q", "page_index": 0, "page_limit": 5, "access_token": "t1"}, [])
++    b = describe_pagination({"query": "q", "page_index": 3, "page_limit": 5, "access_token": "t2"}, [])
++    c = describe_pagination({"query": "other", "page_index": 0, "page_limit": 5}, [])
++    assert a["scope"] == b["scope"]
++    assert a["scope"] != c["scope"]
++    assert "access_token" not in a["args_preview"]
++
++
++@pytest.mark.unit
++def test_describe_scope_is_a_fingerprint_not_the_arguments():
++    """The record is persisted in timings-only mode: no argument values in scope."""
++    info = describe_pagination({"query": "from:boss secret", "page_index": 0, "page_limit": 5}, [])
++    assert "secret" not in info["scope"] and len(info["scope"]) == 64
++
++
++@pytest.mark.unit
++def test_describe_records_explicit_terminal_indicator():
++    assert describe_pagination({"page_limit": 5}, {"items": _rows(5), "has_more": False})["terminal"] is True
++    assert describe_pagination({"page_limit": 5}, {"items": _rows(5), "next_page": None})["terminal"] is True
++    info = describe_pagination({"page_limit": 5}, {"items": _rows(5), "has_more": True})
++    assert info["terminal"] is False and info["continues"] is True and info["more_field"] == "has_more"
++    info = describe_pagination({"page_limit": 5}, {"items": _rows(5)}, param_names=PAGED)
++    assert info["terminal"] is False and info["continues"] is False
++    assert describe_pagination({"page_limit": 5}, _rows(5), param_names=PAGED)["terminal"] is False
++
++
++# ── pagination contract gate (non-paginated tools with overlapping names) ──
++
++
++@pytest.mark.unit
++def test_bare_limit_without_any_pagination_evidence_is_not_audited():
++    """`search(limit=10)` returning the top 10 is not a page; no note may invent page_index."""
++    assert describe_pagination({"query": "x", "limit": 10}, _rows(10)) is None
++    assert describe_pagination({"size": 20}, _rows(20), param_names=["size", "seed"]) is None
++    assert audit_pagination([_call("search", {"query": "x", "limit": 10}, _rows(10), params=None)]) == []
++    assert audit_pagination([_call("sample_records", {"size": 20}, _rows(20), params=["size", "seed"])]) == []
++
++
++@pytest.mark.unit
++def test_schema_declared_page_parameter_is_a_contract_even_when_omitted():
++    """The model called `show_orders(page_limit=20)`; the schema has page_index → audited, note names it."""
++    info = describe_pagination({"page_limit": 20}, _rows(20), param_names=["page_index", "page_limit"])
++    assert info["index_key"] == "page_index" and info["index"] == 0
++    notes = audit_pagination(
++        [_call("show_orders", {"page_limit": 20}, _rows(20), params=["page_index", "page_limit"])]
++    )
++    assert len(notes) == 1 and "page_index=1 was never requested" in notes[0]
++    # Schema declares a cursor instead: cursor wording, no invented page_index.
++    notes = audit_pagination([_call("list_rows", {"limit": 20}, _rows(20), params=["cursor", "limit"])])
++    assert len(notes) == 1 and "the next cursor" in notes[0] and "page_index" not in notes[0]
++
++
++@pytest.mark.unit
++def test_response_pagination_field_is_a_contract_without_schema():
++    """Unknown schema, bare limit, but the response carries has_more → audited."""
++    info = describe_pagination({"limit": 10}, {"items": _rows(10), "has_more": True})
++    assert info is not None and info["continues"] is True
++    assert describe_pagination({"limit": 10}, {"items": _rows(10), "has_more": False})["terminal"] is True
++
++
++@pytest.mark.unit
++def test_describe_redacts_non_page_values_when_asked():
++    info = describe_pagination(
++        {"query": "from:boss secret", "page_index": 0, "page_limit": 5}, [], redact_values=True
++    )
++    assert "secret" not in info["args_preview"]
++    assert "query=…" in info["args_preview"]
++    assert "page_limit=5" in info["args_preview"]
++
++
++# ── audit_pagination ───────────────────────────────────────────────────────
++
++
++@pytest.mark.unit
++def test_full_page_without_next_page_is_flagged():
++    """The f323bae_1 signature: one call, page_limit=20, 20 rows, no page 1."""
++    notes = audit_pagination([_call("simple_note_search_notes", {"query": "", "page_limit": 20}, _rows(20))])
++    assert len(notes) == 1
++    assert "simple_note_search_notes(" in notes[0]
++    assert "exactly 20 items" in notes[0]
++    assert "page_index=1 was never requested" in notes[0]
++
++
++@pytest.mark.unit
++def test_short_page_is_not_flagged():
++    notes = audit_pagination([_call("search_notes", {"query": "", "page_limit": 20}, _rows(7))])
++    assert notes == []
++
++
++@pytest.mark.unit
++def test_empty_page_is_not_flagged():
++    assert audit_pagination([_call("search_notes", {"query": "", "page_limit": 20}, [])]) == []
++
++
++@pytest.mark.unit
++def test_completed_pagination_is_not_flagged():
++    """Full pages followed by a short page: the listing was exhausted."""
++    calls = [
++        _call("show_inbox", {"page_index": 0, "page_limit": 5}, _rows(5)),
++        _call("show_inbox", {"page_index": 1, "page_limit": 5}, _rows(5)),
++        _call("show_inbox", {"page_index": 2, "page_limit": 5}, _rows(2)),
++    ]
++    assert audit_pagination(calls) == []
++
++
++@pytest.mark.unit
++def test_advancing_past_the_full_page_is_not_flagged():
++    """Page 1 requested in this block and it returned a page (full or not)."""
++    calls = [
++        _call("show_inbox", {"page_index": 0, "page_limit": 5}, _rows(5)),
++        _call("show_inbox", {"page_index": 1, "page_limit": 5}, {"threads": _rows(5), "page": 1}),
++    ]
++    # Page 1 is itself full and last: still flagged, for page 2.
++    notes = audit_pagination(calls)
++    assert len(notes) == 1 and "page_index=2" in notes[0]
++
++
++@pytest.mark.unit
++def test_last_full_page_with_no_further_page_is_flagged():
++    """Pages 0 and 1 both full, page 2 never requested: still incomplete."""
++    calls = [
++        _call("show_inbox", {"page_index": 0, "page_limit": 5}, _rows(5)),
++        _call("show_inbox", {"page_index": 1, "page_limit": 5}, _rows(5)),
++    ]
++    notes = audit_pagination(calls)
++    assert len(notes) == 1 and "page_index=2 was never requested" in notes[0]
++
++
++@pytest.mark.unit
++def test_repeated_identical_full_page_is_reported():
++    """The 432dc7a_1 signature: the same page-0 call issued 3x, never page 1."""
++    args = {"query": "from:amazon.com subject:promo", "page_index": 0, "page_limit": 5}
++    calls = [_call("gmail_show_inbox_threads", args, _rows(5)) for _ in range(3)]
++    notes = audit_pagination(calls)
++    assert len(notes) == 1
++    assert "fetched 3 times without advancing" in notes[0]
++
++
++@pytest.mark.unit
++def test_listings_with_different_scopes_are_independent():
++    calls = [
++        _call("search", {"query": "a", "page_index": 0, "page_limit": 5}, _rows(5)),
++        _call("search", {"query": "a", "page_index": 1, "page_limit": 5}, _rows(1)),
++        _call("search", {"query": "b", "page_index": 0, "page_limit": 5}, _rows(5)),
++    ]
++    notes = audit_pagination(calls)
++    assert len(notes) == 1 and "query='b'" in notes[0]
++
++
++@pytest.mark.unit
++def test_same_tool_in_different_apps_are_independent():
++    calls = [
++        _call("show_orders", {"page_limit": 20}, _rows(20), app="amazon"),
++        _call("show_orders", {"page_limit": 20}, _rows(3), app="shop"),
++    ]
++    notes = audit_pagination(calls)
++    assert len(notes) == 1 and "show_orders(" in notes[0]
++
++
++@pytest.mark.unit
++def test_default_page_size_counts_as_a_page_size():
++    """Omitted page_limit with AppWorld's default of 5 and 5 rows back: flagged."""
++    calls = [_call("show_orders", {}, _rows(5), defaults={"page_index": 0, "page_limit": 5})]
++    notes = audit_pagination(calls)
++    assert len(notes) == 1 and "exactly 5 items" in notes[0]
++
++
++@pytest.mark.unit
++def test_wrapped_list_result_is_audited():
++    calls = [_call("list_users", {"page": 1, "per_page": 50}, {"items": _rows(50), "total": 120})]
++    notes = audit_pagination(calls)
++    assert len(notes) == 1 and "page=2 was never requested" in notes[0]
++
++
++@pytest.mark.unit
++def test_offset_pagination_suggests_next_offset():
++    calls = [_call("list_rows", {"offset": 0, "limit": 100}, _rows(100))]
++    notes = audit_pagination(calls)
++    assert len(notes) == 1 and "offset=100 was never requested" in notes[0]
++
++
++@pytest.mark.unit
++def test_explicit_last_page_marker_suppresses_the_note():
++    """A full page that says has_more=false is complete — no note, no extra call."""
++    calls = [_call("list_users", {"page": 1, "per_page": 50}, {"items": _rows(50), "has_more": False})]
++    assert audit_pagination(calls) == []
++    calls = [_call("list_users", {"page": 1, "per_page": 50}, {"items": _rows(50), "next_page": None})]
++    assert audit_pagination(calls) == []
++    # has_more=true is not a terminal claim: the note stands.
++    calls = [_call("list_users", {"page": 1, "per_page": 50}, {"items": _rows(50), "has_more": True})]
++    assert len(audit_pagination(calls)) == 1
++
++
++@pytest.mark.unit
++def test_skipped_page_is_flagged_even_though_a_higher_page_was_requested():
++    calls = [
++        _call("show_inbox", {"page_index": 0, "page_limit": 5}, _rows(5)),
++        _call("show_inbox", {"page_index": 2, "page_limit": 5}, _rows(1)),  # page 1 jumped over
++    ]
++    notes = audit_pagination(calls)
++    assert len(notes) == 1 and "page_index=1 was never requested" in notes[0]
++
++
++@pytest.mark.unit
++def test_skipped_page_is_flagged_even_when_a_later_page_ends_the_listing():
++    """0 full, 1 skipped, 2 full, 3 short: the short page proves nothing about page 1."""
++    calls = [
++        _call("show_inbox", {"page_index": 0, "page_limit": 20}, _rows(20)),
++        _call("show_inbox", {"page_index": 2, "page_limit": 20}, _rows(20)),
++        _call("show_inbox", {"page_index": 3, "page_limit": 20}, _rows(5)),
++    ]
++    notes = audit_pagination(calls)
++    assert len(notes) == 1 and "page_index=1 was never requested" in notes[0]
++    # Same with an explicit terminal claim on the last page.
++    calls[-1] = _call(
++        "show_inbox", {"page_index": 3, "page_limit": 20}, {"items": _rows(5), "has_more": False}
++    )
++    notes = audit_pagination(calls)
++    assert len(notes) == 1 and "page_index=1 was never requested" in notes[0]
++
++
++@pytest.mark.unit
++def test_listing_resumed_at_a_later_page_is_not_missing_earlier_pages():
++    calls = [
++        _call("show_inbox", {"page_index": 2, "page_limit": 20}, _rows(20)),
++        _call("show_inbox", {"page_index": 3, "page_limit": 20}, _rows(5)),
++    ]
++    assert audit_pagination(calls) == []
++
++
++@pytest.mark.unit
++def test_skipped_offset_is_flagged_only_with_a_uniform_limit():
++    calls = [
++        _call("list_rows", {"offset": 0, "limit": 100}, _rows(100)),
++        _call("list_rows", {"offset": 200, "limit": 100}, _rows(3)),
++    ]
++    notes = audit_pagination(calls)
++    assert len(notes) == 1 and "offset=100 was never requested" in notes[0]
++    # Mixed limits make offsets incomparable: fall back to the plain rules (short page seen → quiet).
++    calls = [
++        _call("list_rows", {"offset": 0, "limit": 100}, _rows(100)),
++        _call("list_rows", {"offset": 200, "limit": 50}, _rows(3)),
++    ]
++    assert audit_pagination(calls) == []
++
++
++@pytest.mark.unit
++def test_cursor_pagination_is_followed_by_call_order():
++    """Cursor tokens are opaque: advancing to the next token is progress, not a new listing."""
++    walk = [
++        _call("list_events", {"cursor": None, "limit": 50}, {"items": _rows(50), "next_cursor": "tok1"}),
++        _call("list_events", {"cursor": "tok1", "limit": 50}, {"items": _rows(50), "next_cursor": "tok2"}),
++        _call("list_events", {"cursor": "tok2", "limit": 50}, {"items": _rows(7), "next_cursor": None}),
++    ]
++    assert audit_pagination(walk) == []
++    # Scope excludes the cursor: all three calls are one listing.
++    assert len({c["pagination"]["scope"] for c in walk}) == 1
++
++
++@pytest.mark.unit
++def test_cursor_listing_left_on_a_full_page_is_flagged():
++    calls = [_call("list_events", {"cursor": None, "limit": 50}, {"items": _rows(50), "next_cursor": "tok1"})]
++    notes = audit_pagination(calls)
++    # The response's own token is the stronger signal, so that is what the note cites.
++    assert len(notes) == 1 and "says more pages exist (`next_cursor`)" in notes[0]
++    assert "the next cursor (from `next_cursor`) was never requested" in notes[0]
++    # Advanced once and stopped on another full page: still flagged, once.
++    calls.append(
++        _call("list_events", {"cursor": "tok1", "limit": 50}, {"items": _rows(50), "next_cursor": "tok2"})
++    )
++    assert len(audit_pagination(calls)) == 1
++
++
++@pytest.mark.unit
++def test_cursor_listing_is_recognised_from_the_response_when_the_first_call_has_no_cursor():
++    # Unknown schema (params=None): only the response reveals the cursor contract.
++    first = _call("list_events", {"limit": 50}, {"items": _rows(50), "next_cursor": "tok1"}, params=None)
++    notes = audit_pagination([first])
++    assert len(notes) == 1
++    assert "the next cursor (from `next_cursor`) was never requested" in notes[0]
++    assert "page_index" not in notes[0]
++    # Following the token completes the same listing.
++    walk = [
++        first,
++        _call(
++            "list_events",
++            {"cursor": "tok1", "limit": 50},
++            {"items": _rows(3), "next_cursor": None},
++            params=None,
++        ),
++    ]
++    assert audit_pagination(walk) == []
++    assert len({c["pagination"]["scope"] for c in walk}) == 1
++
++
++@pytest.mark.unit
++def test_short_page_with_continuation_token_is_flagged():
++    """A short page is not the end when the response says more pages exist."""
++    calls = [
++        _call(
++            "list_events",
++            {"cursor": None, "limit": 50},
++            {"items": _rows(7), "next_cursor": "tok1"},
++            params=None,
++        )
++    ]
++    notes = audit_pagination(calls)
++    assert len(notes) == 1
++    assert "returned 7 items and its response says more pages exist (`next_cursor`)" in notes[0]
++    assert "the next cursor" in notes[0]
++    # Page-index flavour: has_more on a short page.
++    calls = [
++        _call("show_inbox", {"page_index": 0, "page_limit": 20}, {"threads": _rows(3), "has_more": True})
++    ]
++    notes = audit_pagination(calls)
++    assert len(notes) == 1 and "(`has_more`)" in notes[0] and "page_index=1 was never requested" in notes[0]
++    # Following the token to a page that says "no more" resolves it.
++    calls = [
++        _call(
++            "list_events",
++            {"cursor": None, "limit": 50},
++            {"items": _rows(7), "next_cursor": "tok1"},
++            params=None,
++        ),
++        _call(
++            "list_events",
++            {"cursor": "tok1", "limit": 50},
++            {"items": _rows(2), "next_cursor": ""},
++            params=None,
++        ),
++    ]
++    assert audit_pagination(calls) == []
++
++
++@pytest.mark.unit
++def test_nested_pagination_metadata_is_recognised():
++    """Slack-style response_metadata.next_cursor and GraphQL pageInfo.hasNextPage."""
++    slack_more = {"members": _rows(20), "response_metadata": {"next_cursor": "dXNlcjpVMEc5V0ZYTlo="}}
++    slack_end = {"members": _rows(20), "response_metadata": {"next_cursor": ""}}
++    assert continuation(slack_more) == (True, "next_cursor")
++    assert continuation(slack_end) == (False, "next_cursor")
++    notes = audit_pagination([_call("users_list", {"limit": 20}, slack_more, params=["cursor", "limit"])])
++    assert len(notes) == 1 and "next_cursor" in notes[0] and "page_index" not in notes[0]
++    assert audit_pagination([_call("users_list", {"limit": 20}, slack_end, params=["cursor", "limit"])]) == []
++    graphql = {"edges": _rows(10), "pageInfo": {"hasNextPage": True, "endCursor": "abc"}}
++    assert continuation(graphql) == (True, "hasNextPage")
++    assert continuation({"edges": _rows(10), "pageInfo": {"hasNextPage": False}}) == (False, "hasNextPage")
++    assert continuation(_rows(3)) == (None, None)
++    assert continuation({"items": _rows(3)}) == (None, None)
++
++
++@pytest.mark.unit
++def test_failed_next_page_request_is_not_progress():
++    """timings-only drops the error text; the outcome flag must still exclude the call."""
++    calls = [
++        _call("show_inbox", {"page_index": 0, "page_limit": 5}, _rows(5)),
++        {  # what a failed page-1 request looks like in a timings-only record
++            "name": "show_inbox",
++            "app_name": "gmail",
++            "error": None,
++            "succeeded": False,
++            "pagination": describe_pagination({"page_index": 1, "page_limit": 5}, None, param_names=PAGED),
++        },
++    ]
++    notes = audit_pagination(calls)
++    assert len(notes) == 1 and "page_index=1 was never requested" in notes[0]
++    # An exception-shaped 200 on page 1 is not progress either.
++    calls[1] = _call(
++        "show_inbox", {"page_index": 1, "page_limit": 5}, {"status": "exception", "message": "500"}
++    )
++    assert len(audit_pagination(calls)) == 1
++
++
++@pytest.mark.unit
++def test_cursor_listing_with_explicit_end_is_quiet():
++    calls = [
++        _call("list_events", {"page_token": "", "page_size": 20}, {"items": _rows(20), "next_page_token": ""})
++    ]
++    assert audit_pagination(calls) == []
++
++
++@pytest.mark.unit
++def test_length_rule_off_keeps_only_explicit_signals():
++    """Under one-tool-per-step the next page lives in the next block: a full page is not a finding."""
++    full_page = [_call("show_inbox", {"page_index": 0, "page_limit": 5}, _rows(5))]
++    assert len(audit_pagination(full_page)) == 1
++    assert audit_pagination(full_page, length_rule=False) == []
++    # An abandoned explicit "more pages" claim is still worth a note.
++    claims_more = [
++        _call("show_inbox", {"page_index": 0, "page_limit": 5}, {"threads": _rows(5), "has_more": True})
++    ]
++    notes = audit_pagination(claims_more, length_rule=False)
++    assert len(notes) == 1 and "(`has_more`)" in notes[0]
++
++
++@pytest.mark.unit
++def test_failed_calls_and_unpaged_calls_are_ignored():
++    calls = [
++        _call("show_inbox", {"page_index": 0, "page_limit": 5}, None, error="timed out"),
++        {"name": "get_profile", "app_name": "gmail", "error": None, "pagination": None},
++        {"name": "legacy", "app_name": "x"},  # record without the pagination key
++    ]
++    assert audit_pagination(calls) == []
++    assert audit_pagination([]) == []
++    assert audit_pagination(None) == []
++
++
++@pytest.mark.unit
++def test_render_notes():
++    assert render_pagination_notes([]) == ""
++    text = render_pagination_notes(["one", "two"])
++    assert text.startswith("⚠ Pagination check:")
++    assert "- one" in text and "- two" in text
++    assert text.endswith(NOTE_FOOTER)
++
++
++# ── tracker integration ────────────────────────────────────────────────────
++
++
++@pytest.mark.unit
++def test_tracker_records_pagination_facts_in_timings_only_mode():
++    """Timings-only tracking keeps the (payload-free) pagination facts."""
++    ToolCallTracker.start_tracking(enabled=True, timings_only=True)
++    try:
++        ToolCallTracker.record_call(
++            tool_name="show_inbox",
++            arguments={"query": "secret text", "page_index": 0, "page_limit": 5},
++            result=_rows(5),
++            app_name="gmail",
++        )
++        ToolCallTracker.record_call(
++            tool_name="show_inbox",
++            arguments={"query": "secret text", "page_index": 1, "page_limit": 5},
++            result=None,
++            app_name="gmail",
++            error="HTTP 500",
++        )
++        record, failed = ToolCallTracker.get_current_calls()
++    finally:
++        ToolCallTracker.stop_tracking()
++    assert record["succeeded"] is True and failed["succeeded"] is False and failed["error"] is None
++    assert record["arguments"] is None and record["result"] is None
++    info = record["pagination"]
++    assert info["limit"] == 5 and info["result_len"] == 5
++    assert "secret" not in json.dumps(info)  # neither in the preview nor in the scope
++    assert audit_pagination([record, failed])  # the failed page-1 call is not progress
++
++
++@pytest.mark.unit
++@pytest.mark.asyncio
++async def test_registry_tool_passes_schema_defaults_to_the_record():
++    """An omitted page_limit is recorded with its schema default (5), so a
++    5-row result reads as a full page."""
++    tool = create_tool_from_api_dict(
++        tool_name="show_orders",
++        tool_def={
++            "description": "orders",
++            "parameters": {
++                "properties": {
++                    "page_index": {"type": "integer", "default": 0},
++                    "page_limit": {"type": "integer", "default": 5},
++                    "query": {"type": "string"},
++                },
++                "required": [],
++            },
++        },
++        app_name="amazon",
++    )
++
++    async def fake_call_api(
++        app_name, api_name, args, operation_id=None, agent_id=None, arg_defaults=None, param_names=None
++    ):
++        assert args == {}  # defaults are not sent on the wire
++        assert arg_defaults == {"page_index": 0, "page_limit": 5}
++        assert param_names == ["page_index", "page_limit", "query"]
++        ToolCallTracker.record_call(
++            tool_name=api_name,
++            arguments=args,
++            result=_rows(5),
++            app_name=app_name,
++            arg_defaults=arg_defaults,
++            param_names=param_names,
++        )
++        return _rows(5)
++
++    ToolCallTracker.start_tracking(enabled=True)
++    try:
++        with patch(
++            "cuga.backend.cuga_graph.nodes.cuga_lite.providers.registry.call_api",
++            new=AsyncMock(side_effect=fake_call_api),
++        ):
++            result = await tool.coroutine({})
++        assert len(result) == 5
++        notes = audit_pagination(ToolCallTracker.get_current_calls())
++    finally:
++        ToolCallTracker.stop_tracking()
++    assert len(notes) == 1 and "show_orders(" in notes[0]
++
++
++# ── sandbox node gating ────────────────────────────────────────────────────
++
++
++@pytest.mark.unit
++def test_pagination_audit_setting_defaults_on(monkeypatch):
++    from cuga.backend.cuga_graph.nodes.cuga_lite.adapter import sandbox_node
++
++    monkeypatch.setattr(sandbox_node, "settings", SimpleNamespace(advanced_features=SimpleNamespace()))
++    assert sandbox_node._pagination_audit_enabled() is True
++    monkeypatch.setattr(
++        sandbox_node,
++        "settings",
++        SimpleNamespace(advanced_features=SimpleNamespace(pagination_audit_enabled=False)),
++    )
++    assert sandbox_node._pagination_audit_enabled() is False
++
++
++# ── sandbox node end-to-end ────────────────────────────────────────────────
++
++
++def _sandbox_adapter():
++    from unittest.mock import MagicMock
++
++    adapter = MagicMock()
++    adapter._tools_context = {}
++    adapter._weak_schema_tool_names = frozenset()
++    adapter._observed_tool_shapes = {}
++    adapter._tracker = MagicMock()
++    adapter.messages_key = "chat_messages"
++    adapter.get_messages = MagicMock(return_value=[])
++    adapter.resolve_max_steps = MagicMock(return_value=1000)
++    return adapter
++
++
++def _sandbox_state():
++    from unittest.mock import MagicMock
++
++    variables_manager = MagicMock()
++    variables_manager.get_variable_names = MagicMock(return_value=[])
++    variables_manager.get_variable = MagicMock(return_value=None)
++    return SimpleNamespace(
++        variables_manager=variables_manager,
++        chat_messages=[],
++        tool_calls=[],
++        step_count=0,
++        script="threads = await gmail_show_inbox_threads(page_limit=5)\nprint(len(threads))",
++        thread_id="t",
++        variables_storage={},
++        variable_counter_state=0,
++        variable_creation_order=[],
++        reflection_apps=[],
++        reflection_enable_find_tools=False,
++        reflection_skills_enabled=False,
++        reflection_skills_prompt_section="",
++    )
++
++
++async def _run_sandbox_block(audit_enabled: bool, configurable: dict | None = None, result=None):
++    """Run one sandbox block whose script fetches a full page-0 and stops."""
++    from cuga.backend.cuga_graph.nodes.cuga_lite.adapter.sandbox_node import create_sandbox_node
++
++    adapter = _sandbox_adapter()
++
++    async def fake_eval(*args, **kwargs):
++        ToolCallTracker.record_call(
++            tool_name="gmail_show_inbox_threads",
++            arguments={"query": "from:amazon.com", "page_index": 0, "page_limit": 5},
++            result=_rows(5) if result is None else result,
++            app_name="gmail",
++        )
++        return "5", {}
++
++    target = "cuga.backend.cuga_graph.nodes.cuga_lite.adapter.sandbox_node."
++    with (
++        patch(target + "CodeExecutor.eval_with_tools_async", new=AsyncMock(side_effect=fake_eval)),
++        patch(target + "settings.policy.enabled", new=False),
++        patch(target + "settings.advanced_features.reflection_enabled", new=False),
++        patch(target + "settings.advanced_features.pre_execute_verify_enabled", new=False),
++        patch(target + "settings.advanced_features.pagination_audit_enabled", new=audit_enabled, create=True),
++    ):
++        node = create_sandbox_node(adapter, base_thread_id="base", base_apps_list=[])
++        # No track_tool_calls in configurable: the production default.
++        out = await node(_sandbox_state(), config={"configurable": dict(configurable or {})})
++    return adapter, out
++
++
++@pytest.mark.unit
++@pytest.mark.asyncio
++async def test_sandbox_skips_the_full_page_rule_under_one_tool_per_step():
++    """One page per block is the discipline's own rule; a full page is not a finding there."""
++    discipline = {"cuga_lite_step_discipline": "one_tool_per_step"}
++    adapter, out = await _run_sandbox_block(audit_enabled=True, configurable=discipline)
++    assert "Pagination check" not in out["chat_messages"][-1].content
++    # An abandoned explicit "more pages" claim still gets the note.
++    adapter, out = await _run_sandbox_block(
++        audit_enabled=True, configurable=discipline, result={"threads": _rows(5), "has_more": True}
++    )
++    assert "says more pages exist (`has_more`)" in out["chat_messages"][-1].content
++
++
++@pytest.mark.unit
++@pytest.mark.asyncio
++async def test_sandbox_appends_pagination_note_without_exposing_tool_calls():
++    adapter, result = await _run_sandbox_block(audit_enabled=True)
++
++    observation = result["chat_messages"][-1].content
++    assert "⚠ Pagination check:" in observation
++    assert "gmail_show_inbox_threads(" in observation
++    assert "page_index=1 was never requested" in observation
++    # The audit forced tracking on internally; that must not grow persisted state.
++    assert result["tool_calls"] == []
++    step_names = [call.kwargs["step"].name for call in adapter._tracker.collect_step.call_args_list]
++    assert "PaginationAudit" in step_names
++
++
++@pytest.mark.unit
++@pytest.mark.asyncio
++async def test_sandbox_audit_can_be_disabled():
++    adapter, result = await _run_sandbox_block(audit_enabled=False)
++
++    assert "Pagination check" not in result["chat_messages"][-1].content
++    step_names = [call.kwargs["step"].name for call in adapter._tracker.collect_step.call_args_list]
++    assert "PaginationAudit" not in step_names
+diff --git a/src/cuga/backend/cuga_graph/nodes/cuga_lite/tracking/pagination_audit.py b/src/cuga/backend/cuga_graph/nodes/cuga_lite/tracking/pagination_audit.py
+new file mode 100644
+index 0000000..6ff2e89
+--- /dev/null
++++ b/src/cuga/backend/cuga_graph/nodes/cuga_lite/tracking/pagination_audit.py
+@@ -0,0 +1,378 @@
++"""Deterministic post-block pagination audit (#750).
++
++Models read a *full* page (``len(items) == page_limit``) as "everything fits
++in one page" and stop — the prompt says the opposite, and is ignored 3/3 on
++some models. Prompt-only mitigation is unreliable, so this module makes the
++signal observable: after each code block, list calls that returned exactly
++``page_limit`` items without the next page ever being requested are flagged in
++the execution output the model sees next turn.
++
++Two pieces, both pure functions over tool-call records:
++
++* :func:`describe_pagination` — computed once per call by the tracker and
++  stored on the record as ``record["pagination"]``. Only the facts the audit
++  needs (page index/limit, result length, a scope key) — never the payload — so
++  it is cheap enough to record on every call, including timings-only mode.
++* :func:`audit_pagination` — run by the sandbox node over the block's records;
++  returns one note per unresolved listing.
++
++The audit only speaks about tools that demonstrably paginate: the schema
++declares a page-index or cursor parameter, the call passed one, or the
++response carries a continuation / end-of-list field. A bare ``limit`` or
++``size`` on its own (``search(limit=10)``, ``sample(size=20)``) is not a
++pagination contract and is never audited, so a note can only ever name a
++parameter the tool actually has. Explicit continuation and end signals take
++precedence over page length.
++
++The data returned to the code is never touched: a list response has to stay
++a list for the generated code that iterates it. The note is appended to the
++observation instead.
++"""
++
++from __future__ import annotations
++
++import hashlib
++import json
++from typing import Any, Dict, List, Optional, Tuple
++
++# Recognized pagination argument names, most specific first.
++PAGE_INDEX_KEYS = ("page_index", "page_number", "page", "offset")
++PAGE_LIMIT_KEYS = ("page_limit", "page_size", "per_page", "limit", "size")
++# Cursor tokens are opaque and unordered: a cursor listing is followed by call
++# order instead of by index, and there is no notion of a skipped page.
++CURSOR_KEYS = ("cursor", "page_token", "page_cursor", "next_token", "after", "starting_after")
++
++# Dict responses that wrap the list under a conventional key.
++_LIST_WRAPPER_KEYS = ("items", "results", "data", "records", "entries", "values")
++
++# Response fields that state whether more pages exist. Booleans say it
++# directly; token fields say "more" when truthy and "end" when empty/null.
++_MORE_BOOL_KEYS = ("has_more", "hasMore", "has_next_page", "hasNextPage", "has_next")
++_MORE_TOKEN_KEYS = (
++    "next_cursor",
++    "nextCursor",
++    "next_page_token",
++    "nextPageToken",
++    "next_token",
++    "end_cursor",
++    "endCursor",
++    "next_page",
++    "next",
++    "cursor",
++)
++# Containers pagination metadata is commonly nested under (Slack's
++# ``response_metadata.next_cursor``, GraphQL's ``pageInfo.hasNextPage``).
++_META_CONTAINER_KEYS = (
++    "response_metadata",
++    "metadata",
++    "meta",
++    "paging",
++    "pagination",
++    "page_info",
++    "pageInfo",
++)
++
++# Argument keys excluded from the scope key: they can rotate between calls
++# (token refresh) without making the listing logically different.
++_SCOPE_IGNORED_KEYS = frozenset({"access_token"})
++
++_PREVIEW_MAX_CHARS = 160
++
++NOTE_FOOTER = (
++    "A full page alone does not prove completeness. If this listing must be complete, keep "
++    "requesting the next page until a page returns fewer items than the limit with no "
++    "continuation token (or the response says there are no more pages), then combine all "
++    "pages. If you only needed the first items (e.g. a sorted top-N), ignore this note."
++)
++
++
++def _as_int(value: Any) -> Optional[int]:
++    if isinstance(value, bool) or not isinstance(value, int):
++        return None
++    return value
++
++
++def _first_int_key(args: Dict[str, Any], keys: tuple) -> Optional[str]:
++    for key in keys:
++        if key in args and _as_int(args[key]) is not None:
++            return key
++    return None
++
++
++def _as_dict(result: Any) -> Optional[Dict[str, Any]]:
++    if isinstance(result, str):
++        text = result.lstrip()
++        if not text.startswith("{"):
++            return None
++        try:
++            result = json.loads(text)
++        except (ValueError, TypeError):
++            return None
++    return result if isinstance(result, dict) else None
++
++
++def list_length(result: Any) -> Optional[int]:
++    """Length of a list-shaped result, or None when the result is not a listing.
++
++    Accepts a bare list, a dict wrapping the list under a conventional key
++    (``items``, ``results``, …) or with exactly one list-valued field, and a
++    JSON string of a list. Error-shaped dicts are not listings.
++    """
++    if isinstance(result, str):
++        text = result.lstrip()
++        if not text.startswith(("[", "{")):
++            return None
++        try:
++            result = json.loads(text)
++        except (ValueError, TypeError):
++            return None
++    if isinstance(result, (list, tuple)):
++        return len(result)
++    if isinstance(result, dict):
++        if result.get("status") == "exception" or "error" in result:
++            return None
++        for key in _LIST_WRAPPER_KEYS:
++            if isinstance(result.get(key), list):
++                return len(result[key])
++        list_fields = [v for v in result.values() if isinstance(v, list)]
++        if len(list_fields) == 1:
++            return len(list_fields[0])
++    return None
++
++
++def continuation(result: Any) -> Tuple[Optional[bool], Optional[str]]:
++    """What the response says about further pages: ``(more, field)``.
++
++    ``more`` is True when the response claims more pages exist, False when it
++    claims this is the last page, None when it says nothing. ``field`` is the
++    response key that carried the claim (``next_cursor``, ``has_more``, …),
++    searched at the top level and one level down inside the usual metadata
++    containers.
++    """
++    body = _as_dict(result)
++    if body is None:
++        return None, None
++    containers = [body] + [body[k] for k in _META_CONTAINER_KEYS if isinstance(body.get(k), dict)]
++    for container in containers:
++        for key in _MORE_BOOL_KEYS:
++            if key in container and isinstance(container[key], bool):
++                return container[key], key
++        for key in _MORE_TOKEN_KEYS:
++            if key in container:
++                return bool(container[key]), key
++    return None, None
++
++
++def _args_preview(args: Dict[str, Any], redact_values: bool) -> str:
++    parts = []
++    for key, value in args.items():
++        if key in _SCOPE_IGNORED_KEYS:
++            continue
++        if (
++            redact_values
++            and key not in PAGE_INDEX_KEYS
++            and key not in PAGE_LIMIT_KEYS
++            and key not in CURSOR_KEYS
++        ):
++            parts.append(f"{key}=…")
++        else:
++            parts.append(f"{key}={value!r}")
++    preview = ", ".join(parts)
++    if len(preview) > _PREVIEW_MAX_CHARS:
++        preview = preview[: _PREVIEW_MAX_CHARS - 1] + "…"
++    return preview
++
++
++def describe_pagination(
++    arguments: Optional[Dict[str, Any]],
++    result: Any,
++    arg_defaults: Optional[Dict[str, Any]] = None,
++    redact_values: bool = False,
++    param_names: Optional[List[str]] = None,
++) -> Optional[Dict[str, Any]]:
++    """Compact pagination facts for one call, or None when the call is not a
++    page of a paginated listing.
++
++    A call is audited only with evidence of a pagination contract: the tool's
++    schema (``param_names``) declares a page-index or cursor parameter, the
++    call passed one, or the response carries a continuation / end-of-list
++    field. ``arg_defaults`` supplies schema defaults for arguments the model
++    omitted (AppWorld's ``page_limit`` defaults to 5): an omitted page size is
++    still a page size. ``redact_values`` keeps non-pagination argument values
++    out of the stored preview (timings-only tracking must not capture
++    payloads).
++    """
++    if not isinstance(arguments, dict):
++        return None
++    args = {**(arg_defaults or {}), **arguments}
++    limit_key = _first_int_key(args, PAGE_LIMIT_KEYS)
++    if limit_key is None:
++        return None
++    limit = _as_int(args[limit_key])
++    if limit is None or limit <= 0:
++        return None
++
++    more, more_field = continuation(result)
++    index_key = _first_int_key(args, PAGE_INDEX_KEYS)
++    cursor_key = next((k for k in CURSOR_KEYS if k in args), None)
++    schema = set(param_names or ())
++    if index_key is None and cursor_key is None and schema:
++        # The model omitted the page argument; the schema still names it.
++        index_key = next((k for k in PAGE_INDEX_KEYS if k in schema), None)
++        if index_key is None:
++            cursor_key = next((k for k in CURSOR_KEYS if k in schema), None)
++    if index_key is None and cursor_key is None and more is None:
++        return None  # bare limit/size with nothing that says "pages": not a contract
++
++    page_keys = {limit_key, index_key, cursor_key} - {None}
++    cursor_from = None
++    if index_key:
++        index: Optional[int] = _as_int(args.get(index_key)) or 0
++    elif cursor_key:
++        index_key, index = cursor_key, None  # ordered by call sequence at audit time
++    else:
++        # Only the response says this paginates (first request of a cursor
++        # listing carries no cursor argument).
++        cursor_from = more_field
++        index_key, index = "cursor", None
++    # Effective page values for the preview: a page key the model omitted is
++    # shown with the value that applied (a schema-derived page_index is 0).
++    page_values: Dict[str, Any] = {limit_key: limit}
++    if index is not None:
++        page_values[index_key] = index
++    elif cursor_key and cursor_key in args:
++        page_values[cursor_key] = args[cursor_key]
++    scope_args = {k: v for k, v in args.items() if k not in page_keys and k not in _SCOPE_IGNORED_KEYS}
++    # The scope is only a grouping key, so it is stored as a fingerprint: the
++    # record is persisted in timings-only mode too, which must not carry
++    # argument values.
++    scope = hashlib.sha256(json.dumps(scope_args, sort_keys=True, default=str).encode("utf-8")).hexdigest()
++    return {
++        "limit_key": limit_key,
++        "limit": limit,
++        "index_key": index_key,
++        "index": index,
++        "cursor_from": cursor_from,
++        "scope": scope,
++        "result_len": list_length(result),
++        "continues": more is True,
++        "terminal": more is False,
++        "more_field": more_field,
++        # Preview what the model wrote plus the page keys (a defaulted page_index=0
++        # names the parameter to advance); other schema defaults it never passed
++        # (archived=False, min_created_at='1500-01-01', …) would only be noise.
++        "args_preview": _args_preview(
++            {**arguments, **{k: v for k, v in page_values.items() if k not in arguments}}, redact_values
++        ),
++    }
++
++
++def audit_pagination(tool_calls: List[Dict[str, Any]], *, length_rule: bool = True) -> List[str]:
++    """Return one note per listing left unresolved within these records.
++
++    A *listing* is (app, tool, every argument except the page ones). It is
++    flagged when its latest response says more pages exist, or when some call
++    returned exactly ``limit`` items and, within these records, no successful
++    call went to a higher page, no call saw a short page and no response
++    declared itself the last page. A page skipped on the way to a higher one
++    is flagged as well. Failed calls are not progress and are ignored.
++
++    ``length_rule=False`` keeps only the explicit-signal rule. The audit is
++    per block, so under one-tool-per-step discipline a correct one-page-per-
++    block walk would otherwise be flagged on every full page: page N+1 is, by
++    design, in the next block.
++    """
++    groups: Dict[tuple, List[Dict[str, Any]]] = {}
++    for call in tool_calls or []:
++        info = call.get("pagination")
++        if not info or call.get("error") or call.get("succeeded") is False:
++            continue
++        key = (call.get("app_name"), call.get("name"), info["scope"])
++        groups.setdefault(key, []).append(info)
++
++    notes: List[str] = []
++    for (_app, tool_name, _scope), infos in groups.items():
++        # Cursor listings carry no index: their order is the call order.
++        by_cursor = any(i["index"] is None for i in infos)
++        if by_cursor:
++            infos = [dict(i, index=n) for n, i in enumerate(infos)]
++        latest = max(infos, key=lambda i: i["index"])
++        step = latest["limit"] if latest["index_key"] == "offset" else 1
++
++        # An explicit "more pages" claim on the latest response beats length:
++        # a short page with a continuation token is not the end.
++        if latest.get("continues"):
++            notes.append(
++                f"`{tool_name}({latest['args_preview']})` returned "
++                f"{latest['result_len'] if latest['result_len'] is not None else 'a page of'} items and its "
++                f"response says more pages exist (`{latest['more_field']}`), but "
++                f"{_next_page_wording(latest, by_cursor, step, None)} was never requested."
++            )
++            continue
++
++        if not length_rule:
++            continue
++        full = [i for i in infos if i["result_len"] is not None and i["result_len"] == i["limit"]]
++        if not full:
++            continue
++        last_full = max(full, key=lambda i: i["index"])
++        # A skipped page is judged first: a later short or terminal page proves
++        # nothing about rows that were never read.
++        skipped = None if by_cursor else _skipped_page(infos)
++        if skipped is None:
++            if any(i.get("terminal") for i in infos):
++                continue  # the API said so explicitly (has_more: false / next_cursor: "")
++            if any(i["result_len"] is not None and i["result_len"] < i["limit"] for i in infos):
++                continue  # a short page was seen: the listing was (or is being) exhausted
++            if any(i["index"] > last_full["index"] and i["result_len"] is not None for i in infos):
++                continue  # the model did advance past the full page and got a page back
++        if by_cursor:
++            repeats = sum(1 for i in full if i["args_preview"] == last_full["args_preview"])
++        else:
++            repeats = sum(1 for i in full if i["index"] == last_full["index"])
++        note = (
++            f"`{tool_name}({last_full['args_preview']})` returned exactly {last_full['limit']} items "
++            f"(a full page) and {_next_page_wording(last_full, by_cursor, step, skipped)} was never requested."
++        )
++        if repeats > 1:
++            note += f" The same full page was fetched {repeats} times without advancing."
++        notes.append(note)
++    return notes
++
++
++def _next_page_wording(info: Dict[str, Any], by_cursor: bool, step: int, skipped: Optional[int]) -> str:
++    if by_cursor:
++        source = info.get("cursor_from") or info.get("more_field")
++        return f"the next {info['index_key']}" + (f" (from `{source}`)" if source else "")
++    return f"{info['index_key']}={skipped if skipped is not None else info['index'] + step}"
++
++
++def _skipped_page(infos: List[Dict[str, Any]]) -> Optional[int]:
++    """First page index jumped over between the lowest and highest page read.
++
++    Starts at the lowest index the block read (a listing resumed at page 2 is
++    not missing pages 0-1). Page-number keys advance by 1; ``offset`` advances
++    by the page size, so a gap is only judged there when every call used the
++    same limit.
++    """
++    step = 1
++    if infos[0]["index_key"] == "offset":
++        limits = {i["limit"] for i in infos}
++        if len(limits) != 1:
++            return None
++        step = infos[0]["limit"]
++    indices = {i["index"] for i in infos}
++    expected = min(indices) + step
++    while expected < max(indices):
++        if expected not in indices:
++            return expected
++        expected += step
++    return None
++
++
++def render_pagination_notes(notes: List[str]) -> str:
++    """Format audit notes as the block appended to the execution output."""
++    if not notes:
++        return ""
++    lines = ["⚠ Pagination check:"] + [f"- {note}" for note in notes] + [NOTE_FOOTER]
++    return "\n".join(lines)
+diff --git a/src/cuga/backend/cuga_graph/nodes/cuga_lite/tracking/tracker.py b/src/cuga/backend/cuga_graph/nodes/cuga_lite/tracking/tracker.py
+index c26bbe8..7b4ca0f 100644
+--- a/src/cuga/backend/cuga_graph/nodes/cuga_lite/tracking/tracker.py
++++ b/src/cuga/backend/cuga_graph/nodes/cuga_lite/tracking/tracker.py
+@@ -23,6 +23,7 @@ from typing import Any, Callable, Dict, List, Optional, TypeVar
+ from loguru import logger
+ 
+ from cuga.backend.cuga_graph.nodes.cuga_lite.tracking.arguments import merge_tool_call_args
++from cuga.backend.cuga_graph.nodes.cuga_lite.tracking.pagination_audit import describe_pagination
+ 
+ _tool_calls_context: contextvars.ContextVar[List[Dict[str, Any]]] = contextvars.ContextVar(
+     "tool_calls", default=None
+@@ -208,6 +209,8 @@ class ToolCallTracker:
+         operation_id: Optional[str] = None,
+         duration_ms: Optional[float] = None,
+         error: Optional[str] = None,
++        arg_defaults: Optional[Dict[str, Any]] = None,
++        param_names: Optional[List[str]] = None,
+     ) -> None:
+         """Record a tool call.
+ 
+@@ -219,6 +222,10 @@ class ToolCallTracker:
+             operation_id: Original OpenAPI operationId (if available)
+             duration_ms: Duration of the call in milliseconds
+             error: Error message if the call failed
++            arg_defaults: Schema defaults for arguments the caller omitted
++                (only used for the pagination facts, see #750)
++            param_names: The tool's declared parameter names, when known
++                (only used to tell whether the tool paginates, see #750)
+         """
+         if not ToolCallTracker.is_enabled():
+             return
+@@ -239,6 +246,21 @@ class ToolCallTracker:
+             "timestamp": datetime.now().isoformat(),
+             "duration_ms": duration_ms,
+             "error": None if timings_only else error,
++            # Outcome flag kept in every mode: a boolean, so it carries no
++            # payload — the audit needs it because the error text above is
++            # dropped in timings-only mode (a failed next-page request must
++            # not count as progress).
++            "succeeded": error is None,
++            # Pagination facts for the post-block audit (#750): page index/limit,
++            # result length and a scope key — never the payload, so it is kept
++            # in timings-only mode too (with non-page argument values redacted).
++            "pagination": describe_pagination(
++                arguments,
++                result,
++                arg_defaults=arg_defaults,
++                redact_values=timings_only,
++                param_names=param_names,
++            ),
+         }
+ 
+         calls.append(record)
+@@ -524,6 +546,7 @@ def make_recording_awaitable(
+                 operation_id=tool_name,
+                 duration_ms=duration_ms,
+                 error=error_msg,
++                param_names=param_names,
+             )
+ 
+     return _recorded
+diff --git a/src/cuga/settings.toml b/src/cuga/settings.toml
+index e632bc8..02517b1 100644
+--- a/src/cuga/settings.toml
++++ b/src/cuga/settings.toml
+@@ -84,6 +84,8 @@ max_tool_calls_per_thread = 2000  # Max tool/API calls per conversation, never r
+ # Rejected-call guard (#599): stops an identical API call (same endpoint + same arguments) being re-issued after the registry has definitively rejected it (4xx). Counters clear on any successful mutating call and at /api/reset (task boundary).
+ rejected_call_escalate_after = 1  # After N identical rejections, further rejections of the same signature carry a prominent "[Repeated failure] ... do not re-issue unchanged" message. 0 disables escalation. Env: DYNACONF_ADVANCED_FEATURES__REJECTED_CALL_ESCALATE_AFTER
+ rejected_call_block_after = 2  # After N identical rejections, further identical calls are refused WITHOUT reaching the API, returning the stored error plus an explicit directive. 0 disables short-circuiting. Env: DYNACONF_ADVANCED_FEATURES__REJECTED_CALL_BLOCK_AFTER
++# Pagination audit (#750): after each code block, a list call that returned exactly page_limit items (a full page) without the next page being requested is flagged in the execution output — models otherwise read a full page as the last page. Deterministic and advisory; the tool result itself is untouched.
++pagination_audit_enabled = true  # Env: DYNACONF_ADVANCED_FEATURES__PAGINATION_AUDIT_ENABLED
+ # Strip harmony protocol control tokens (<|channel|>, <|return|>, …) from the final answer.
+ # "auto" = only when the final-answer model is a gpt-oss/harmony model (other providers untouched);
+ # true/false force it on/off. Env: DYNACONF_ADVANCED_FEATURES__STRIP_HARMONY_CONTROL_TOKENS
+diff --git a/src/system_tests/e2e/base_test.py b/src/system_tests/e2e/base_test.py
+index 5531296..1b73163 100644
+--- a/src/system_tests/e2e/base_test.py
++++ b/src/system_tests/e2e/base_test.py
+@@ -41,6 +41,18 @@ class BaseTestServerStream(unittest.IsolatedAsyncioTestCase):
+         except json.JSONDecodeError:
+             return data_str
+ 
++    async def create_conversation(self) -> str:
++        """Create a conversation and return its server-issued thread ID.
++
++        ``/stream`` continues only conversations the server issued (#774), so a test that
++        streams on a fixed thread must create it first instead of inventing an ID.
++        """
++        # Read SERVER_URL at call time: the system-test conftest points it at each test's port.
++        async with httpx.AsyncClient(timeout=10.0) as client:
++            response = await client.post(f"{SERVER_URL}/api/conversations", json={})
++            response.raise_for_status()
++            return response.json()["id"]
++
+     def get_event_at(self, all_data: List[Dict[str, Any]], n: int) -> Tuple[str, str]:
+         last_event = all_data[n]
+         last_event_key = last_event['event']
+diff --git a/src/system_tests/e2e/crm_contacts_email_test.py b/src/system_tests/e2e/crm_contacts_email_test.py
+index 8ffe78d..05b2110 100644
+--- a/src/system_tests/e2e/crm_contacts_email_test.py
++++ b/src/system_tests/e2e/crm_contacts_email_test.py
+@@ -1,5 +1,4 @@
+ import unittest
+-import uuid
+ 
+ import pytest
+ 
+@@ -21,7 +20,7 @@ class TestCRMContactsEmailWorkflow(BaseCRMTestServerStream):
+     }
+ 
+     async def asyncSetUp(self):
+-        self.thread_id = str(uuid.uuid4())
++        self.thread_id = await self.create_conversation()
+         print(f"\n=== Test thread ID: {self.thread_id} ===")
+ 
+     @pytest.mark.stability
+diff --git a/src/system_tests/e2e/crm_contacts_email_test_find_tools.py b/src/system_tests/e2e/crm_contacts_email_test_find_tools.py
+index 04844a7..b938599 100644
+--- a/src/system_tests/e2e/crm_contacts_email_test_find_tools.py
++++ b/src/system_tests/e2e/crm_contacts_email_test_find_tools.py
+@@ -1,5 +1,4 @@
+ import unittest
+-import uuid
+ 
+ import pytest
+ 
+@@ -17,7 +16,7 @@ class TestCRMContactsEmailWorkflowFindTools(BaseCRMTestServerStream):
+     """
+ 
+     async def asyncSetUp(self):
+-        self.thread_id = str(uuid.uuid4())
++        self.thread_id = await self.create_conversation()
+         print(f"\n=== Test thread ID: {self.thread_id} ===")
+ 
+     @pytest.mark.stability
+diff --git a/src/system_tests/e2e/crm_followup_test.py b/src/system_tests/e2e/crm_followup_test.py
+index 2d23b80..600a933 100644
+--- a/src/system_tests/e2e/crm_followup_test.py
++++ b/src/system_tests/e2e/crm_followup_test.py
+@@ -1,7 +1,6 @@
+ import asyncio
+ import pytest
+ import unittest
+-import uuid
+ 
+ from system_tests.e2e.base_crm_test import BaseCRMTestServerStream
+ 
+@@ -10,7 +9,7 @@ pytestmark = pytest.mark.e2e
+ 
+ class TestCRMFollowup(BaseCRMTestServerStream):
+     async def asyncSetUp(self):
+-        self.thread_id = str(uuid.uuid4())
++        self.thread_id = await self.create_conversation()
+         print(f"\n=== Test thread ID: {self.thread_id} ===")
+ 
+     async def test_crm_contacts_followup_fast(self):
+@@ -64,7 +63,7 @@ class TestCRMFollowup(BaseCRMTestServerStream):
+         n_tasks = 1
+ 
+         async def run_one(turn):
+-            thread_id = str(uuid.uuid4())
++            thread_id = await self.create_conversation()
+             query = (
+                 "From the list of emails in the file contacts.txt, please filter those who exist in the CRM application. "
+                 "For the filtered contacts, retrieve their name and their associated account name, and calculate their account's revenue percentile across all accounts. "
+diff --git a/src/system_tests/e2e/crm_hf_utterances_test.py b/src/system_tests/e2e/crm_hf_utterances_test.py
+index 596a0a0..ac9c872 100644
+--- a/src/system_tests/e2e/crm_hf_utterances_test.py
++++ b/src/system_tests/e2e/crm_hf_utterances_test.py
+@@ -1,5 +1,4 @@
+ import unittest
+-import uuid
+ 
+ import pytest
+ 
+@@ -10,7 +9,7 @@ class TestCRMHF_Examples(BaseCRMTestServerStream):
+     mode = "hf"
+ 
+     async def asyncSetUp(self):
+-        self.thread_id = str(uuid.uuid4())
++        self.thread_id = await self.create_conversation()
+         print(f"\n=== Test thread ID: {self.thread_id} ===")
+ 
+     @pytest.mark.stability
+diff --git a/src/system_tests/e2e/test_context_summarization_e2e.py b/src/system_tests/e2e/test_context_summarization_e2e.py
+index ba8a72e..e08bdb4 100644
+--- a/src/system_tests/e2e/test_context_summarization_e2e.py
++++ b/src/system_tests/e2e/test_context_summarization_e2e.py
+@@ -35,9 +35,7 @@ class TestContextSummarizationE2E(BaseTestServerStream):
+         2. Context is maintained across messages
+         3. Agent can answer questions about earlier context after summarization
+         """
+-        import uuid
+-
+-        thread_id = str(uuid.uuid4())
++        thread_id = await self.create_conversation()
+         print(f"\n=== Starting context summarization test with thread ID: {thread_id} ===")
+ 
+         # Message 1: Establish context
+@@ -75,9 +73,7 @@ class TestContextSummarizationE2E(BaseTestServerStream):
+         2. Agent maintains context across multiple follow-ups
+         3. Summarization preserves enough context for coherent follow-ups
+         """
+-        import uuid
+-
+-        thread_id = str(uuid.uuid4())
++        thread_id = await self.create_conversation()
+         print(f"\n=== Starting follow-up test with thread ID: {thread_id} ===")
+ 
+         # Message 1: Provide list of items
+diff --git a/src/system_tests/load/README.md b/src/system_tests/load/README.md
+index 5ef474c..129f712 100644
+--- a/src/system_tests/load/README.md
++++ b/src/system_tests/load/README.md
+@@ -64,7 +64,7 @@ Both tests run the same user flow per thread:
+ 1. **Primary:** `list all my accounts, how many are there?`
+ 2. **Followup:** `how many accounts did we retrieve?`
+ 
+-Each user gets a unique `X-Thread-ID`. Checks include:
++Each user creates its own conversation (`POST /api/conversations`) and sends the server-issued ID as `X-Thread-ID`. Checks include:
+ 
+ - Answers contain expected keyword `50`
+ - Per-thread variables and chat history (mocked test)
+diff --git a/src/system_tests/load/load_test.py b/src/system_tests/load/load_test.py
+index 5f1ad1c..cec5062 100644
+--- a/src/system_tests/load/load_test.py
++++ b/src/system_tests/load/load_test.py
+@@ -1,5 +1,4 @@
+ import asyncio
+-import uuid
+ import time
+ import os
+ import httpx
+@@ -225,7 +224,7 @@ class LoadTest(BaseTestServerStream):
+         print(f"\n--- Starting Load Test with {num_users} users ---")
+ 
+         batch_start = time.monotonic()
+-        thread_ids = [str(uuid.uuid4()) for _ in range(num_users)]
++        thread_ids = [await self.create_conversation() for _ in range(num_users)]
+ 
+         tasks = []
+         for i in range(num_users):
+diff --git a/src/system_tests/load/load_test_with_mocked_llm.py b/src/system_tests/load/load_test_with_mocked_llm.py
+index 334a1c0..91234d4 100644
+--- a/src/system_tests/load/load_test_with_mocked_llm.py
++++ b/src/system_tests/load/load_test_with_mocked_llm.py
+@@ -1,5 +1,4 @@
+ import asyncio
+-import uuid
+ import time
+ import os
+ import httpx
+@@ -272,7 +271,7 @@ class LoadTestWithMockedLLM(BaseTestServerStream):
+         print(f"\n--- Starting Mocked LLM Load Test with {self.num_users} users ---")
+ 
+         batch_start = time.monotonic()
+-        thread_ids = [str(uuid.uuid4()) for _ in range(self.num_users)]
++        thread_ids = [await self.create_conversation() for _ in range(self.num_users)]
+ 
+         tasks = [
+             self.run_single_user_task(i, thread_ids[i], thread_ids, batch_start)
+diff --git a/tests/unit/test_async_tool_provider_construction.py b/tests/unit/test_async_tool_provider_construction.py
+index 9dccc9c..7820af0 100644
+--- a/tests/unit/test_async_tool_provider_construction.py
++++ b/tests/unit/test_async_tool_provider_construction.py
+@@ -28,6 +28,7 @@ def _tool_def() -> dict[str, Any]:
+     }
+ 
+ 
++@pytest.mark.unit
+ @pytest.mark.asyncio
+ async def test_registry_tool_async_invoke_returns_data_not_coroutine(monkeypatch: pytest.MonkeyPatch) -> None:
+     async def fake_call_api(
+@@ -36,6 +37,8 @@ async def test_registry_tool_async_invoke_returns_data_not_coroutine(monkeypatch
+         args: dict[str, Any],
+         operation_id: str | None = None,
+         agent_id: str | None = None,
++        arg_defaults: dict[str, Any] | None = None,
++        param_names: list[str] | None = None,
+     ) -> dict[str, Any]:
+         return {
+             "app_name": app_name,
+@@ -66,6 +69,7 @@ async def test_registry_tool_async_invoke_returns_data_not_coroutine(monkeypatch
+     }
+ 
+ 
++@pytest.mark.unit
+ @pytest.mark.asyncio
+ async def test_combined_tracker_tool_async_invoke_returns_data_not_coroutine(
+     monkeypatch: pytest.MonkeyPatch,
+@@ -95,6 +99,7 @@ async def test_combined_tracker_tool_async_invoke_returns_data_not_coroutine(
+     }
+ 
+ 
++@pytest.mark.unit
+ @pytest.mark.asyncio
+ async def test_toolguard_wrapper_unwraps_nested_awaitable_results() -> None:
+     async def crm_get_account(account_id: str) -> Any:
