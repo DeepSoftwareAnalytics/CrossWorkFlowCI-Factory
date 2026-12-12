@@ -1,0 +1,468 @@
+diff --git a/lib/common/io_bridge_object_store/src/http_stats.rs b/lib/common/io_bridge_object_store/src/http_stats.rs
+index b71d9e7..17fcbd5 100644
+--- a/lib/common/io_bridge_object_store/src/http_stats.rs
++++ b/lib/common/io_bridge_object_store/src/http_stats.rs
+@@ -64,7 +64,9 @@ pub struct HttpRequestStatsSnapshot {
+     requests: [[u64; STATUSES]; CLASSES],
+     /// Request body bytes of every attempt.
+     pub bytes_sent: u64,
+-    /// Response `Content-Length` of every response, which a dropped download may not have read.
++    /// Response `Content-Length` of every response except HEADs, whose `Content-Length` is the
++    /// object's size rather than a body. A dropped download still counts its full length, an
++    /// upper bound on what S3 sent.
+     pub bytes_received: u64,
+ }
+ 
+@@ -140,19 +142,23 @@ struct CountingService(HttpClient);
+ impl HttpService for CountingService {
+     async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+         let class = classify(request.method(), request.uri().query());
++        // A HEAD's `Content-Length` is the size of the object, but no body follows.
++        let has_body = request.method() != Method::HEAD;
+         let sent = request.body().content_length() as u64;
+         let result = self.0.execute(request).await;
+         match &result {
+             Ok(response) => {
+                 record(class, status_of(response.status()));
+                 STATS.bytes_sent.fetch_add(sent, Ordering::Relaxed);
+-                let received = response
+-                    .headers()
+-                    .get(http::header::CONTENT_LENGTH)
+-                    .and_then(|value| value.to_str().ok())
+-                    .and_then(|value| value.parse::<u64>().ok())
+-                    .unwrap_or(0);
+-                STATS.bytes_received.fetch_add(received, Ordering::Relaxed);
++                if has_body {
++                    let received = response
++                        .headers()
++                        .get(http::header::CONTENT_LENGTH)
++                        .and_then(|value| value.to_str().ok())
++                        .and_then(|value| value.parse::<u64>().ok())
++                        .unwrap_or(0);
++                    STATS.bytes_received.fetch_add(received, Ordering::Relaxed);
++                }
+             }
+             Err(_) => record(class, RequestStatus::TransportError),
+         }
+diff --git a/lib/common/io_bridge_object_store/src/http_stats/tests.rs b/lib/common/io_bridge_object_store/src/http_stats/tests.rs
+index 6898cad..8c072fa 100644
+--- a/lib/common/io_bridge_object_store/src/http_stats/tests.rs
++++ b/lib/common/io_bridge_object_store/src/http_stats/tests.rs
+@@ -36,10 +36,25 @@ fn classifies_by_s3_price_class() {
+ 
+ /// Serves `responses` in order, one connection each, ignoring request bodies (none are sent).
+ fn stub_server(responses: Vec<(u16, String)>) -> String {
++    stub_server_raw(
++        responses
++            .into_iter()
++            .map(|(status, body)| {
++                format!(
++                    "HTTP/1.1 {status} Stub\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
++                    body.len()
++                )
++            })
++            .collect(),
++    )
++}
++
++/// Serves raw HTTP `responses` in order, one connection each.
++fn stub_server_raw(responses: Vec<String>) -> String {
+     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+     let endpoint = format!("http://{}", listener.local_addr().unwrap());
+     std::thread::spawn(move || {
+-        for (status, body) in responses {
++        for response in responses {
+             let Ok((mut stream, _)) = listener.accept() else {
+                 return;
+             };
+@@ -50,10 +65,6 @@ fn stub_server(responses: Vec<(u16, String)>) -> String {
+                     break;
+                 }
+             }
+-            let response = format!(
+-                "HTTP/1.1 {status} Stub\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+-                body.len()
+-            );
+             let _ = stream.write_all(response.as_bytes());
+         }
+     });
+@@ -126,3 +137,26 @@ async fn store_counts_retries_and_list_pages() {
+     assert!(delta(RequestClass::List, RequestStatus::Ok) >= 2);
+     assert!(after.bytes_received - before.bytes_received >= 5);
+ }
++
++/// A HEAD's `Content-Length` is the object's size, not a body: it adds nothing to the bytes
++/// received. Bounds, not exact deltas: other tests in this process share the counters.
++#[tokio::test]
++async fn head_adds_no_received_bytes() {
++    const OBJECT_SIZE: u64 = 1 << 30;
++    let endpoint = stub_server_raw(vec![format!(
++        "HTTP/1.1 200 Stub\r\ncontent-length: {OBJECT_SIZE}\r\netag: \"e\"\r\n\
++         last-modified: Thu, 01 Jan 2026 00:00:00 GMT\r\nconnection: close\r\n\r\n"
++    )]);
++    let store = store(endpoint);
++
++    let before = http_request_stats();
++    let meta = store.head(&Path::from("key")).await.unwrap();
++    let after = http_request_stats();
++
++    assert_eq!(meta.size, OBJECT_SIZE);
++    assert!(
++        after.requests(RequestClass::Get, RequestStatus::Ok)
++            > before.requests(RequestClass::Get, RequestStatus::Ok)
++    );
++    assert!(after.bytes_received - before.bytes_received < OBJECT_SIZE);
++}
+diff --git a/lib/edge/src/update_only/metering_tests.rs b/lib/edge/src/update_only/metering_tests.rs
+index 0055b96..b643fc1 100644
+--- a/lib/edge/src/update_only/metering_tests.rs
++++ b/lib/edge/src/update_only/metering_tests.rs
+@@ -228,7 +228,7 @@ fn dense_datatypes_and_quantization_have_separate_byte_sizes() {
+ }
+ 
+ #[test]
+-fn multivectors_without_hnsw_have_no_indexing_charge_even_with_quantization() {
++fn multivectors_without_hnsw_charge_their_quantized_copy_only() {
+     let mut config = test_config();
+     let params = config.vectors.get_mut(VECTOR_NAME).unwrap();
+     params.size = 3;
+@@ -241,16 +241,27 @@ fn multivectors_without_hnsw_have_no_indexing_charge_even_with_quantization() {
+         payload_m: Some(0),
+         ..Default::default()
+     });
+-    config.quantization_config = Some(serde_json::from_str(r#"{"binary":{}}"#).unwrap());
+     let point = resolved(VectorInternal::MultiDense(
+         MultiDenseVectorInternal::new_unchecked(vec![vec![1.0; 3], vec![2.0; 3]]),
+     ));
++
++    // No graph and no quantized copy: nothing indexes the vectors.
++    assert_eq!(
++        UpdateMetering::new(&config, []).measure(&point).unwrap(),
++        UpdateBytes {
++            updated_bytes: 14,
++            indexed_bytes: 0
++        }
++    );
++
++    // The quantized copy is built without a graph too: 2 rows of 3 bits, a byte each.
++    config.quantization_config = Some(serde_json::from_str(r#"{"binary":{}}"#).unwrap());
+     let metering = UpdateMetering::new(&config, []);
+     assert_eq!(
+         metering.measure(&point).unwrap(),
+         UpdateBytes {
+             updated_bytes: 14,
+-            indexed_bytes: 0
++            indexed_bytes: 2
+         }
+     );
+ 
+@@ -263,7 +274,18 @@ fn multivectors_without_hnsw_have_no_indexing_charge_even_with_quantization() {
+         metering.measure(&retained).unwrap(),
+         UpdateBytes {
+             updated_bytes: 14,
+-            indexed_bytes: 0
++            indexed_bytes: 2
++        }
++    );
++
++    // ColBERT-like rows at the serverless default: 8-bit turbo, a byte per dimension.
++    config.quantization_config =
++        Some(serde_json::from_str(r#"{"turbo":{"bits":"bits8"}}"#).unwrap());
++    assert_eq!(
++        UpdateMetering::new(&config, []).measure(&retained).unwrap(),
++        UpdateBytes {
++            updated_bytes: 14,
++            indexed_bytes: 6
+         }
+     );
+ }
+diff --git a/lib/segment/src/data_types/update_metering.rs b/lib/segment/src/data_types/update_metering.rs
+index b9e1394..a4335fd 100644
+--- a/lib/segment/src/data_types/update_metering.rs
++++ b/lib/segment/src/data_types/update_metering.rs
+@@ -24,7 +24,8 @@ use crate::vector_storage::turbo::shared;
+ pub struct UpdateBytes {
+     /// Payload JSON and stored vectors, excluding storage overhead.
+     pub updated_bytes: u64,
+-    /// Indexed payload values and vectors, quantized when configured.
++    /// Indexed payload values and vectors: the quantized copy when quantization is configured
++    /// (with or without an HNSW graph), otherwise the stored vectors of HNSW-indexed fields.
+     pub indexed_bytes: u64,
+ }
+ 
+@@ -173,12 +174,15 @@ impl DenseMeter {
+                 shared::quantized_vector_size(*size, *distance, shared::tq_bits(datatype))
+             }
+         };
+-        let index_bytes_per_row = if !is_hnsw_indexed(index) {
+-            0
+-        } else if let Some(quantization) = quantization_config {
++        // A quantized copy is built whether or not there is an HNSW graph (multivectors keep one
++        // for rescoring without a graph), so it is indexed data either way. Without quantization,
++        // only a graph indexes the stored vectors.
++        let index_bytes_per_row = if let Some(quantization) = quantization_config {
+             quantized_bits_per_row(quantization, *size).div_ceil(BYTE_BITS)
+-        } else {
++        } else if is_hnsw_indexed(index) {
+             storage_bytes_per_row
++        } else {
++            0
+         };
+         Self {
+             raw_bytes_per_row,
+diff --git a/lib/shard/src/segment_holder/mod.rs b/lib/shard/src/segment_holder/mod.rs
+index 81b4408..90c9ed2 100644
+--- a/lib/shard/src/segment_holder/mod.rs
++++ b/lib/shard/src/segment_holder/mod.rs
+@@ -1119,12 +1119,77 @@ impl SegmentHolder {
+     /// 2. this leaves older point versions in place, which may accidentally be revived by some
+     ///    other operation later.
+     pub fn apply_points_with_conditional_move<'op, F, G>(
++        &self,
++        op_num: SeqNumberType,
++        ids: &[PointIdType],
++        point_operation: F,
++        point_cow_operation: G,
++        max_segment_size_bytes: Option<NonZeroUsize>,
++    ) -> OperationResult<AHashSet<PointIdType>>
++    where
++        F: FnMut(PointIdType, &mut RwLockWriteGuard<dyn SegmentEntry>) -> OperationResult<bool>,
++        G: FnMut(
++            PointIdType,
++            &mut SmallVec<[(VectorNameBuf, Vec<u8>); 1]>,
++            &mut NamedVectors<'op>,
++            &mut Payload,
++        ),
++    {
++        self.apply_points_with_conditional_move_impl(
++            op_num,
++            ids,
++            point_operation,
++            point_cow_operation,
++            max_segment_size_bytes,
++            true,
++        )
++    }
++
++    /// Same as [`Self::apply_points_with_conditional_move`], for operations that
++    /// replace the whole point (upsert).
++    ///
++    /// A moved point's existing vectors and payload are not read from the source
++    /// segment: `point_cow_operation` receives empty buffers and must fill in the
++    /// complete new point. This avoids reading data that would be discarded anyway,
++    /// which on cold (evicted) storages means random disk reads per moved point.
++    pub fn apply_points_with_conditional_replace<'op, F, G>(
++        &self,
++        op_num: SeqNumberType,
++        ids: &[PointIdType],
++        point_operation: F,
++        point_cow_operation: G,
++        max_segment_size_bytes: Option<NonZeroUsize>,
++    ) -> OperationResult<AHashSet<PointIdType>>
++    where
++        F: FnMut(PointIdType, &mut RwLockWriteGuard<dyn SegmentEntry>) -> OperationResult<bool>,
++        G: FnMut(
++            PointIdType,
++            &mut SmallVec<[(VectorNameBuf, Vec<u8>); 1]>,
++            &mut NamedVectors<'op>,
++            &mut Payload,
++        ),
++    {
++        self.apply_points_with_conditional_move_impl(
++            op_num,
++            ids,
++            point_operation,
++            point_cow_operation,
++            max_segment_size_bytes,
++            false,
++        )
++    }
++
++    /// `read_source_point`: whether the CoW move reads the point's existing
++    /// vectors and payload from the source segment and hands them to
++    /// `point_cow_operation`. If `false`, the callback gets empty buffers.
++    fn apply_points_with_conditional_move_impl<'op, F, G>(
+         &self,
+         op_num: SeqNumberType,
+         ids: &[PointIdType],
+         mut point_operation: F,
+         mut point_cow_operation: G,
+         max_segment_size_bytes: Option<NonZeroUsize>,
++        read_source_point: bool,
+     ) -> OperationResult<AHashSet<PointIdType>>
+     where
+         F: FnMut(PointIdType, &mut RwLockWriteGuard<dyn SegmentEntry>) -> OperationResult<bool>,
+@@ -1177,28 +1242,41 @@ impl SegmentHolder {
+                         // operation does not touch travel verbatim, avoiding
+                         // the lossy dequantize→requantize round-trip of
+                         // TurboQuant-as-datatype storages.
+-                        let mut record = write_segment
+-                            .retrieve_raw(
+-                                &[point_id],
+-                                &WithVector::Bool(true),
+-
+-                                &stopped,
+-                                DeferredBehavior::WithDeferred,
+-                            )?
+-                            .remove(&point_id)
+-                            .ok_or(OperationError::PointIdError {
+-                                missed_point_id: point_id,
+-                            })?;
+-
+-                        let mut raw_vectors = record.vectors.take().unwrap_or_default();
+-                        // The `SetPayload` callback below merges into the parsed
+-                        // payload, so a stored blob is decoded here.
+-                        let mut payload = record
+-                            .payload
+-                            .as_ref()
+-                            .map(RawPayload::decode)
+-                            .transpose()?
+-                            .unwrap_or_default();
++                        let (mut raw_vectors, mut payload) = if read_source_point {
++                            let mut record = write_segment
++                                .retrieve_raw(
++                                    &[point_id],
++                                    &WithVector::Bool(true),
++
++                                    &stopped,
++                                    DeferredBehavior::WithDeferred,
++                                )?
++                                .remove(&point_id)
++                                .ok_or(OperationError::PointIdError {
++                                    missed_point_id: point_id,
++                                })?;
++
++                            let raw_vectors = record.vectors.take().unwrap_or_default();
++                            // The `SetPayload` callback below merges into the parsed
++                            // payload, so a stored blob is decoded here.
++                            let payload = record
++                                .payload
++                                .as_ref()
++                                .map(RawPayload::decode)
++                                .transpose()?
++                                .unwrap_or_default();
++                            (raw_vectors, payload)
++                        } else {
++                            // The whole point is replaced: nothing of the source
++                            // survives, so only check that the point exists here
++                            // (including a deferred head, like the read branch).
++                            if !write_segment.has_point(point_id, DeferredBehavior::WithDeferred) {
++                                return Err(OperationError::PointIdError {
++                                    missed_point_id: point_id,
++                                });
++                            }
++                            (SmallVec::new(), Payload::default())
++                        };
+                         let mut updated_vectors = NamedVectors::default();
+ 
+                         point_cow_operation(
+diff --git a/lib/shard/src/segment_holder/tests.rs b/lib/shard/src/segment_holder/tests.rs
+index 86750b5..2f80de2 100644
+--- a/lib/shard/src/segment_holder/tests.rs
++++ b/lib/shard/src/segment_holder/tests.rs
+@@ -93,6 +93,78 @@ fn test_apply_to_appendable() {
+     assert!(!immutable_segment.has_point(12.into(), common::types::DeferredBehavior::WithDeferred));
+ }
+ 
++/// A whole-point replace (upsert) must not read the moved point's old data:
++/// the CoW callback gets empty buffers, while the regular move pre-fills them.
++#[test]
++fn test_conditional_replace_does_not_read_source_point() {
++    let dir = Builder::new().prefix("segment_dir").tempdir().unwrap();
++    let _scope = ambient::test_guard();
++
++    let mut immutable_segment = build_segment_2(dir.path()); // has points 11 and 12
++    immutable_segment.appendable_flag = false;
++
++    let mut holder = SegmentHolder::default();
++    let appendable_id = holder.add_new(empty_segment(dir.path()));
++    let immutable_id = holder.add_new(immutable_segment);
++
++    let new_vector = vec![0.0, 0.0, 1.0, 0.0];
++    let new_payload = payload_json! {"replaced": true};
++
++    // Regular move: the callback sees the existing vector.
++    ambient::test(|| {
++        holder.apply_points_with_conditional_move(
++            100,
++            &[11.into()],
++            |_, _| unreachable!("point is in a non-appendable segment"),
++            |_, raw_vectors, _, _| {
++                assert_eq!(raw_vectors.len(), 1, "move must hand over the old vector");
++            },
++            None,
++        )
++    })
++    .unwrap();
++
++    // Replace: the callback gets nothing of the old point and writes it whole.
++    let mut moved = Vec::new();
++    ambient::test(|| {
++        holder.apply_points_with_conditional_replace(
++            101,
++            &[12.into()],
++            |_, _| unreachable!("point is in a non-appendable segment"),
++            |point_id, raw_vectors, updated_vectors, payload| {
++                assert!(raw_vectors.is_empty(), "replace must not read old vectors");
++                assert!(payload.is_empty(), "replace must not read old payload");
++                updated_vectors.insert(
++                    DEFAULT_VECTOR_NAME.into(),
++                    VectorInternal::from(new_vector.clone()),
++                );
++                *payload = new_payload.clone();
++                moved.push(point_id);
++            },
++            None,
++        )
++    })
++    .unwrap();
++    assert_eq!(moved, vec![PointIdType::from(12)]);
++
++    let immutable_segment = holder.get(immutable_id).unwrap().get();
++    assert!(
++        !immutable_segment
++            .read()
++            .has_point(12.into(), common::types::DeferredBehavior::WithDeferred)
++    );
++
++    let appendable_segment = holder.get(appendable_id).unwrap().get();
++    let appendable_segment = appendable_segment.read();
++    assert_eq!(
++        appendable_segment
++            .vector(DEFAULT_VECTOR_NAME, 12.into())
++            .unwrap(),
++        Some(VectorInternal::from(new_vector)),
++    );
++    assert_eq!(appendable_segment.payload(12.into()).unwrap(), new_payload);
++}
++
+ /// Test applying points and conditionally moving them if operation versions are off
+ ///
+ /// More specifically, this tests the move is still applied correctly even if segments already
+diff --git a/lib/shard/src/update/points/upsert.rs b/lib/shard/src/update/points/upsert.rs
+index a2a8c67..cc7b6ab 100644
+--- a/lib/shard/src/update/points/upsert.rs
++++ b/lib/shard/src/update/points/upsert.rs
+@@ -168,9 +168,10 @@ pub(super) trait PointToUpsert {
+         )
+     }
+ 
+-    /// Adapter for the copy-on-write move callback, which hands over buffers
+-    /// pre-filled with the point's existing data. An upsert replaces the
+-    /// whole point, so the pre-filled content is discarded.
++    /// Adapter for the copy-on-write move callback. An upsert replaces the
++    /// whole point, so it moves via
++    /// [`SegmentHolder::apply_points_with_conditional_replace`], which does not
++    /// read the old point; any content in the buffers is discarded anyway.
+     fn write_moved<'op>(
+         &'op self,
+         raw_vectors: &mut SmallVec<[(VectorNameBuf, Vec<u8>); 1]>,
+@@ -216,7 +217,7 @@ where
+ 
+     for ids_chunk in ids.chunks(UPDATE_OP_CHUNK_SIZE) {
+         // Update points in writable segments
+-        let updated_points = segments.apply_points_with_conditional_move(
++        let updated_points = segments.apply_points_with_conditional_replace(
+             op_num,
+             ids_chunk,
+             |id, write_segment| points_map[&id].upsert_into(write_segment, op_num),
