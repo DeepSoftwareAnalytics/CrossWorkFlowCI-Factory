@@ -3079,7 +3079,7 @@ def _run_direct_gha_verifier_trial(task: Path, harbor_agent: str, agent: str, jo
     if fail_repo_host is not None:
         extra_fast_mounts.extend(["-v", f"{fail_repo_host}:/fail_repo:ro"])
 
-    max_inner_sec = int(os.environ.get("CWCI_FAST_INNER_TIMEOUT_SEC", "1380") or 1380)
+    max_inner_sec = int(os.environ.get("CWCI_FAST_INNER_TIMEOUT_SEC", "1860") or 1860)
     try:
         spec_doc = json.loads((tests_dir / "verify_spec.json").read_text(encoding="utf-8"))
         fast_spec_doc = dict(spec_doc)
