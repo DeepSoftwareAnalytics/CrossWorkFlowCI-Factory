@@ -3095,14 +3095,21 @@ def _run_direct_gha_verifier_trial(task: Path, harbor_agent: str, agent: str, jo
             if narrowed is not None:
                 fast_spec_doc = narrowed
                 spec_changed = True
-        if (
+        skip_oracle_redundant_passes = (
             harbor_agent == "oracle"
             and os.environ.get("CWCI_FAST_ORACLE_SKIP_PROBE", "1").strip().lower() not in ("0", "false", "no")
             and not fast_spec_doc.get("allow_workflow_edits")
-            and fast_spec_doc.get("always_run_test_probe")
-        ):
-            fast_spec_doc["always_run_test_probe"] = False
-            spec_changed = True
+        )
+        if skip_oracle_redundant_passes:
+            if (
+                fast_spec_doc.get("always_run_test_probe")
+                or fast_spec_doc.get("test_execution_probe")
+                or fast_spec_doc.get("official_tests_tar")
+            ):
+                fast_spec_doc["always_run_test_probe"] = False
+                fast_spec_doc["test_execution_probe"] = None
+                fast_spec_doc.pop("official_tests_tar", None)
+                spec_changed = True
         if spec_changed:
             fast_spec_p = trial_dir / "fast_verify_spec.json"
             fast_spec_p.write_text(json.dumps(fast_spec_doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -3110,6 +3117,10 @@ def _run_direct_gha_verifier_trial(task: Path, harbor_agent: str, agent: str, jo
     except Exception:
         pass
 
+    pass_ot_flag = "0" if (
+        harbor_agent == "oracle"
+        and os.environ.get("CWCI_FAST_ORACLE_SKIP_PROBE", "1").strip().lower() not in ("0", "false", "no")
+    ) else "1"
     fast_entry_sh = (
         "set -euo pipefail; "
         "if python3 -c \"import urllib.request; urllib.request.urlopen('https://github.com', timeout=2)\" 2>/dev/null; then "
@@ -3118,7 +3129,7 @@ def _run_direct_gha_verifier_trial(task: Path, harbor_agent: str, agent: str, jo
         "if [ -d /opt/cwci_host_mirrors/tarballs ]; then cp -rn /opt/cwci_host_mirrors/tarballs/* /opt/cwci_gha/mirrors/tarballs/ 2>/dev/null || true; fi; "
         "if [ -s /tests/extra_action_tarballs.tar ]; then tar -xf /tests/extra_action_tarballs.tar -C /opt/cwci_gha/mirrors/tarballs 2>/dev/null || true; fi; "
         "SPEC_P=/tests/verify_spec.json; [ -s /tmp/fast_verify_spec.json ] && SPEC_P=/tmp/fast_verify_spec.json; "
-        "EX_ARGS=(); [ -s /tests/official_tests.tar ] && EX_ARGS+=(--official-tests /tests/official_tests.tar); "
+        f"EX_ARGS=(); [ \"{pass_ot_flag}\" = \"1\" ] && [ -s /tests/official_tests.tar ] && EX_ARGS+=(--official-tests /tests/official_tests.tar); "
         "[ -d /fail_repo/.git ] && EX_ARGS+=(--fail-repo /fail_repo); "
         "set +e; "
         "python3 -c '"
