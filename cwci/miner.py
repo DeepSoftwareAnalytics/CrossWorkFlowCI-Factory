@@ -1209,6 +1209,11 @@ def expand():
     found = api(ep)
     for r in found.get("items") or []:
         full_name = r.get("full_name") or ""
+        desc_blob = " ".join([
+            full_name,
+            str(r.get("description") or ""),
+            " ".join(str(t) for t in (r.get("topics") or ()) if t),
+        ])
         if (
             full_name
             and full_name.casefold() not in EXCLUDE_REPOS
@@ -1217,6 +1222,7 @@ def expand():
             and not r.get("archived")
             and int(r.get("stargazers_count", 0) or 0) >= effective_min_stars(full_name)
             and not re.search(r"exploit|pentest|malware|offensive|cve-\d", full_name, re.I)
+            and not _GUI_OR_HEAVY_TRAP_META_RE.search(desc_blob)
         ):
             state["repos"].append(full_name)
     state["repos"] = list(dict.fromkeys(state["repos"]))
@@ -2781,7 +2787,15 @@ def head_poll_interval(previous, rows, found):
 
 
 def _load_flagship_repos():
-    """Load flagship heavy repos declaratively from configs/mining.*.json (zero repo names hardcoded in Python)."""
+    """Load flagship heavy repos declaratively from configs/mining.*.json (zero repo names hardcoded in Python).
+
+    When the active mining config defines `repo_selection.flagship_repos` (e.g. our validated clean-env
+    0/0/0 & 0/0/1 winners + direct sibling engines), put `cfg_flagships` exclusively into Priority 1 so
+    all 6 x 15-day slices of proven 0/0/0-gene repos are excavated BEFORE the 500+ generic systems seeds.
+    """
+    cfg_flagships = list((MINING_CONFIG.get("repo_selection") or {}).get("flagship_repos") or [])
+    if cfg_flagships:
+        return [r for r in dict.fromkeys(cfg_flagships) if r.casefold() not in EXCLUDE_REPOS]
     sys_cfg_path = Path(__file__).resolve().parents[1] / "configs" / "mining.systems_60d.json"
     sys_seeds = []
     if sys_cfg_path.is_file():
@@ -2789,13 +2803,13 @@ def _load_flagship_repos():
             sys_seeds = list((json.loads(sys_cfg_path.read_text()).get("repo_selection") or {}).get("seed_repos") or [])
         except Exception:
             sys_seeds = []
-    cfg_flagships = list((MINING_CONFIG.get("repo_selection") or {}).get("flagship_repos") or [])
-    return list(dict.fromkeys([*sys_seeds, *cfg_flagships]))
+    return [r for r in dict.fromkeys(sys_seeds) if r.casefold() not in EXCLUDE_REPOS]
 
 
 FLAGSHIP_REPOS = _load_flagship_repos()
 
 
+CLEAN_000_CORE_LANGUAGES = {"rust", "go"}
 HIGH_CONVERT_LANGUAGES = {"go", "python", "rust", "typescript", "javascript", "java", "php"}
 LOW_CONVERT_LANGUAGES = {"swift", "objective-c", "dart", "c#", "kotlin", "html", "css", "scss", "shell", "powershell", "jupyter notebook", "hcl", "tex"}
 
@@ -2805,14 +2819,30 @@ _SKIP_DISCOVERED_LANGUAGES = frozenset({
     "markdown", "tex", "jupyter notebook", "powershell", "batchfile", "vim script",
 })
 
+_GUI_OR_HEAVY_TRAP_META_RE = re.compile(
+    r"\b(?:electron|electron-app|tauri|desktop-app|desktop-client|flutter|react-native|"
+    r"android-app|ios-app|macos-app|windows-app|webview|jetbrains-plugin|intellij-plugin|"
+    r"vscode-extension|chrome-extension|browser-extension|wordpress|woocommerce|shopify)\b",
+    re.I,
+)
+
+_CLEAN_000_LOOKALIKE_META_RE = re.compile(
+    r"\b(?:compiler|interpreter|vm|bytecode|wasm|webassembly|parser|lexer|ast|linter|"
+    r"static-analysis|typechecker|type-checker|orm|query-engine|sql|raft|consensus|quic|"
+    r"protocol|bundler|transpiler|storage-engine|lsm|vector-search|distributed)\b",
+    re.I,
+)
+
 
 def _rank_discovered_repos(repos_list):
-    """Prioritize actively-pushed high-compilability languages & higher stars using local metadata cache (0 API calls)."""
+    """Prioritize clean-env 0/0/0-lookalike languages (Rust/Go compilers/protocols/ORMs) & skip GUI/Electron traps (0 API calls)."""
     now_dt = datetime.now(timezone.utc)
     cutoff_120d = (now_dt - timedelta(days=120)).strftime("%Y-%m-%d")
     cutoff_30d = (now_dt - timedelta(days=30)).strftime("%Y-%m-%d")
     ranked = []
     for idx, repo in enumerate(repos_list):
+        if repo.casefold() in EXCLUDE_REPOS:
+            continue
         md_path = CACHE / (hashlib.sha256(repo.encode()).hexdigest() + ".json")
         if md_path.is_file():
             try:
@@ -2823,24 +2853,36 @@ def _rank_discovered_repos(repos_list):
                     lang = str(md.get("language") or "").strip().casefold()
                     if lang in _SKIP_DISCOVERED_LANGUAGES:
                         continue
+                    meta_blob = " ".join([
+                        repo,
+                        str(md.get("description") or ""),
+                        " ".join(str(t) for t in (md.get("topics") or ()) if t),
+                    ])
+                    if _GUI_OR_HEAVY_TRAP_META_RE.search(meta_blob):
+                        continue
                     pushed = str(md.get("pushed_at") or "")[:10]
                     if pushed and pushed < cutoff_120d:
                         continue
                     stars = int(md.get("stargazers_count") or 0)
-                    if lang in HIGH_CONVERT_LANGUAGES:
+                    has_000_gene = bool(_CLEAN_000_LOOKALIKE_META_RE.search(meta_blob))
+                    if lang in CLEAN_000_CORE_LANGUAGES or (lang in HIGH_CONVERT_LANGUAGES and has_000_gene):
+                        tier = -1
+                    elif lang in HIGH_CONVERT_LANGUAGES:
                         tier = 0
                     elif lang in LOW_CONVERT_LANGUAGES:
                         tier = 2
                     else:
                         tier = 1
                     recent_30d = 0 if (pushed and pushed >= cutoff_30d) else 1
-                    ranked.append((tier, recent_30d, -stars, idx, repo))
+                    ranked.append((tier, 0 if has_000_gene else 1, recent_30d, -stars, idx, repo))
                     continue
             except Exception:
                 pass
-        ranked.append((1, 1, 0, idx, repo))
+        if _GUI_OR_HEAVY_TRAP_META_RE.search(repo):
+            continue
+        ranked.append((1, 1, 1, 0, idx, repo))
     ranked.sort()
-    return [r for _, _, _, _, r in ranked]
+    return [r for *_, r in ranked]
 
 
 def schedule(progress, now, polling):
@@ -3058,8 +3100,22 @@ def run_scanner():
                     reserve_request("rate_limit")
                     time.sleep(5)
             except AccessDenied as exc:
+                msg_exc = str(exc)
+                # Multi-token pool resilience: if an in-flight worker hit RESERVE on one token while
+                # other tokens in the pool still have quota, rotate via reserve_request instead of pausing!
+                if "预留线" in msg_exc and len(_load_token_pool()) > 1:
+                    try:
+                        reserve_request("rate_limit")
+                        print("Rotated active GitHub token after in-flight reserve hit:", msg_exc[:120], flush=True)
+                        continue
+                    except AccessDenied as rot_exc:
+                        msg_exc = str(rot_exc)
                 if not (STORE / "pause.json").exists():
-                    pause(str(exc), None, session)
+                    rem_val = read(STORE / "budget.json", {}).get("remaining")
+                    if not isinstance(rem_val, int):
+                        m_rem = re.search(r"余额\s*(\d+)\s*次", msg_exc)
+                        rem_val = int(m_rem.group(1)) if m_rem else 0
+                    pause(msg_exc, min(int(rem_val), RESERVE), session)
                 return
             except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
                 print("Transient scan error:", str(exc)[:150], flush=True)
@@ -3081,11 +3137,14 @@ def release_pause(reset):
     pause = STORE / "pause.json"
     snapshot = pause.read_bytes()
     record = json.loads(snapshot)
-    allowed_accounts = {ACCOUNT, "token-pool"} if _tokens_only_mode() else {ACCOUNT}
-    if (record.get("account") not in allowed_accounts or not isinstance(record.get("remaining"), int)
-            or record["remaining"] > record.get("reserve", RESERVE) or "预留线" not in record.get("reason", "")):
+    allowed_accounts = {ACCOUNT, "token-pool"} if (_tokens_only_mode() or os.environ.get("HARDCI_GH_TOKENS_FILE")) else {ACCOUNT}
+    rec_rem = record.get("remaining")
+    rem_ok = (rec_rem is None and "预留线" in record.get("reason", "")) or (
+        isinstance(rec_rem, int) and rec_rem <= record.get("reserve", RESERVE)
+    )
+    if (record.get("account") not in allowed_accounts or not rem_ok or "预留线" not in record.get("reason", "")):
         raise SystemExit("Pause requires separate review")
-    if record["remaining"] > RESERVE and not _tokens_only_mode() and not os.environ.get("HARDCI_GH_TOKENS_FILE"):
+    if isinstance(rec_rem, int) and rec_rem > RESERVE and not _tokens_only_mode() and not os.environ.get("HARDCI_GH_TOKENS_FILE"):
         try:
             live = json.loads(subprocess.check_output(["gh","api","rate_limit"],timeout=40))["resources"]["core"]
             reset = 0 if live["remaining"] > RESERVE else live["reset"]

@@ -20,6 +20,8 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
             continue
         if isinstance(v, dict) and isinstance(merged.get(k), dict):
             merged[k] = _deep_merge(merged[k], v)
+        elif k == "exclude_repos" and isinstance(v, list) and isinstance(merged.get(k), list):
+            merged[k] = list(dict.fromkeys([*merged[k], *v]))
         else:
             merged[k] = v
     return merged

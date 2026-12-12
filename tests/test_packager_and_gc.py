@@ -1713,6 +1713,59 @@ jobs:
             self.assertIn("uv:offline-wheel-cache", rsn_uv)
             self.assertTrue(any("--dev --frozen" in c for c in cmds_uv))
 
+    def test_v886_clean_env_000_lookalike_mining_and_auditor_priority(self):
+        from pathlib import Path
+        from unittest import mock
+        from cwci import auditor, config, miner
+
+        cfg_path = Path(__file__).resolve().parents[1] / "configs" / "mining.triple_fail_000.json"
+        merged = config.load_mining_config(cfg_path)
+        sel = merged["repo_selection"]
+        # Parent exclude_repos (e.g. torvalds/linux) AND child GUI/Electron traps must both be present
+        excl_cf = {r.casefold() for r in sel["exclude_repos"]}
+        self.assertIn("torvalds/linux", excl_cf)
+        self.assertIn("cherryhq/cherry-studio", excl_cf)
+        self.assertIn("runmaestro/maestro", excl_cf)
+        self.assertIn("ethereumjs/ethereumjs-monorepo", excl_cf)
+
+        # Flagship repos put our proven 0/0/0 winners & direct clean-env lookalikes FIRST
+        with mock.patch.object(miner, "MINING_CONFIG", merged), \
+             mock.patch.object(miner, "EXCLUDE_REPOS", excl_cf):
+            flags = miner._load_flagship_repos()
+            self.assertEqual(flags[0], "pydantic/monty")
+            self.assertIn("zizmorcore/zizmor", flags[:5])
+            self.assertIn("SeaQL/sea-orm", flags[:5])
+            self.assertNotIn("CherryHQ/cherry-studio", flags)
+            ranked_disc = miner._rank_discovered_repos([
+                "some-org/electron-desktop-app",
+                "CherryHQ/cherry-studio",
+                "foo-rs/wasm-compiler",
+            ])
+            self.assertEqual(ranked_disc, ["foo-rs/wasm-compiler"])
+
+        clean_000 = {
+            "repository": "pydantic/monty",
+            "multi_failed_jobs": True,
+            "fail_streak": 3,
+            "non_test_files_count": 6,
+            "non_test_lines_count": 260,
+            "has_service_sidecar": False,
+            "services": [],
+        }
+        gui_trap = {
+            "repository": "CherryHQ/cherry-studio",
+            "multi_failed_jobs": True,
+            "fail_streak": 4,
+            "non_test_files_count": 10,
+            "non_test_lines_count": 500,
+            "has_service_sidecar": False,
+            "services": [],
+        }
+        self.assertTrue(auditor._is_clean_env_000_candidate(clean_000))
+        self.assertFalse(auditor._is_clean_env_000_candidate(gui_trap))
+        self.assertGreater(auditor._fast_conversion_dispatch_bonus(clean_000), 40.0)
+        self.assertLess(auditor._fast_conversion_dispatch_bonus(gui_trap), -40.0)
+
 
 if __name__ == "__main__":
     import unittest

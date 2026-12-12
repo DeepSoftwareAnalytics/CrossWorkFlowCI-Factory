@@ -2998,10 +2998,13 @@ def run_eval_queue(cli, follow, workers=6):
                 if base.returncode or base.stdout.strip() != cfg["image"]:
                     continue
                 # Packages are frozen when published. Detect changes before reusing a receipt.
-                stamp = tuple((p, p.stat().st_mtime_ns, p.stat().st_size)
-                              for p in sorted(task.rglob("*")) if p.is_file())
-                if task not in signatures or stamp != signatures[task][0]:
-                    signatures[task] = stamp, package_key(task)
+                try:
+                    stamp = tuple((p, p.stat().st_mtime_ns, p.stat().st_size)
+                                  for p in sorted(task.rglob("*")) if p.is_file())
+                    if task not in signatures or stamp != signatures[task][0]:
+                        signatures[task] = stamp, package_key(task)
+                except OSError:
+                    continue
                 jobs = campaign / "evidence" / task.name / "evaluations" / signatures[task][1]
                 task_repo[jobs] = pair[0]
                 plan = read(task / "workflow-plan.json") if (task / "workflow-plan.json").is_file() else []

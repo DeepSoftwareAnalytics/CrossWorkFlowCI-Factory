@@ -1544,13 +1544,65 @@ HEAVY_SLOW_MONOLITH_RE = re.compile(
     re.I,
 )
 
+HEAVY_GUI_ELECTRON_TRAP_RE = re.compile(
+    r"(?:cherryhq/cherry-studio|runmaestro/maestro|thinkinaixyz/deepchat|mediar-ai/screenpipe|"
+    r"farion1231/cc-switch|ethereumjs/ethereumjs-monorepo|whisper-money/whisper-money|"
+    r"zhukunpenglinyutong/jetbrains-cc-gui|dolthub/go-mysql-server)",
+    re.I,
+)
+
+CLEAN_ENV_000_PROVEN_OR_SIBLING_RE = re.compile(
+    r"(?:pydantic/monty|zizmorcore/zizmor|seaql/sea-orm|seaql/sea-query|qdrant/qdrant|"
+    r"nats-io/nats-server|halo-dev/halo|graphile/crystal|longbridge/gpui-kit|montferret/ferret|"
+    r"prefecthq/fastmcp|gnolang/gno|kividbio/kividb|openfrontio/openfrontio|uiua-lang/uiua|"
+    r"verdaccio/verdaccio|mhsanaei/3x-ui|langbot-app/langbot|iii-hq/iii|quinn-rs/quinn|"
+    r"rustpython/rustpython|typst/typst|gleam-lang/gleam|nushell/nushell|ast-grep/ast-grep|"
+    r"oxc-project/oxc|biomejs/biome|swc-project/swc|astral-sh/ruff|astral-sh/uv|astral-sh/ty|"
+    r"automattic/harper|tokio-rs/tokio|launchbadge/sqlx|diesel-rs/diesel|databendlabs/openraft|"
+    r"foyer-rs/foyer|meilisearch/meilisearch|zellij-org/zellij|clap-rs/clap|alloy-rs/alloy|"
+    r"bufbuild/protocompile|cockroachdb/pebble|rqlite/rqlite|wazero/wazero|etcd-io/raft|"
+    r"caddyserver/caddy|charmbracelet/crush|fosrl/pangolin|temporalio/sdk-go|riverqueue/river|"
+    r"go-gorm/gorm|opentofu/opentofu|effect-ts/effect|samchon/typia|unocss/unocss|"
+    r"vitest-dev/vitest|rollup/rollup|rolldown/rolldown|evanw/esbuild|drizzle-team/drizzle-orm)",
+    re.I,
+)
+
+
+def _is_clean_env_000_candidate(row: dict) -> bool:
+    """True when a candidate has clean-env (zero DB/service sidecars, non-GUI) AND >=2 empirical 0/0/0~0/0/1 signals."""
+    repo = str(row.get("repository") or "")
+    if HEAVY_GUI_ELECTRON_TRAP_RE.search(repo):
+        return False
+    if bool(row.get("has_service_sidecar")) or bool(row.get("services")):
+        return False
+    signals = 0
+    if bool(row.get("multi_failed_jobs")) or len(row.get("workflows") or ()) >= 2 or _row_job_count(row) >= 2:
+        signals += 1
+    if int(row.get("fail_streak") or 1) >= 3 or bool(row.get("seesaw")):
+        signals += 1
+    if int(row.get("non_test_files_count") or row.get("changed_files_count") or 0) >= 4:
+        signals += 1
+    if int(row.get("non_test_lines_count") or row.get("total_changes") or 0) >= 180:
+        signals += 1
+    if bool(row.get("partial_matrix_failure")) or bool(row.get("cross_layer_edit")):
+        signals += 1
+    if CLEAN_ENV_000_PROVEN_OR_SIBLING_RE.search(repo):
+        signals += 1
+    return signals >= 2
+
 
 def _fast_conversion_dispatch_bonus(row: dict) -> float:
-    """Prefer fast-building (3-10m), high-conversion core repos over 30-45m C++/Java monoliths."""
+    """Prefer fast-building clean-env (services=[]) 0/0/0-gene repos (18/18 empirical 0/0/0 & 0/0/1 winners!) over GUI/sidecar traps."""
     repo = str(row.get("repository", ""))
     bonus = 0.0
-    if HEAVY_SLOW_MONOLITH_RE.search(repo):
+    if HEAVY_GUI_ELECTRON_TRAP_RE.search(repo):
+        bonus -= 48.0
+    elif HEAVY_SLOW_MONOLITH_RE.search(repo):
         bonus -= 14.0
+    if _is_clean_env_000_candidate(row):
+        bonus += 38.0
+        if CLEAN_ENV_000_PROVEN_OR_SIBLING_RE.search(repo):
+            bonus += 14.0
     dur = float(row.get("ci_job_duration_sec") or 0.0)
     if 0 < dur <= 420:
         bonus += 6.0
@@ -3327,7 +3379,9 @@ def run_semantic_queue(follow,workers):
                 comp_status = _static_compilability_status(row, compilability_cache)
                 if directed:
                     bucket = 3
-                elif is_stier and comp_status != "uncompilable":
+                elif HEAVY_GUI_ELECTRON_TRAP_RE.search(str(row.get("repository") or "")):
+                    bucket = 2
+                elif (is_stier or _is_clean_env_000_candidate(row)) and comp_status != "uncompilable":
                     bucket = 0
                 elif row["repository"].casefold() in demoted_repos or comp_status == "uncompilable":
                     bucket = 2
@@ -3340,6 +3394,8 @@ def run_semantic_queue(follow,workers):
             for b in eligible:
                 b.sort(
                     key=lambda it: (
+                        0 if _is_clean_env_000_candidate(it[0]) else 1,
+                        0 if CLEAN_ENV_000_PROVEN_OR_SIBLING_RE.search(str(it[0].get("repository") or "")) else 1,
                         0 if ((int(it[0].get("non_test_lines_count") or 0) >= 350 and int(it[0].get("non_test_files_count") or 0) >= 4)
                               or ((bool(it[0].get("multi_failed_jobs")) or len(it[0].get("workflows") or ()) >= 2)
                                   and int(it[0].get("non_test_lines_count") or 0) >= 200)
