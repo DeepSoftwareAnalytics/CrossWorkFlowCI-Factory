@@ -7395,6 +7395,7 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         if cargo_fetch_cmd not in cmds:
             cmds.append(cargo_fetch_cmd)
             reasons.append("cargo:deep-subworkspace-fetch")
+            reasons.append("cargo:offline-submanifest-fetch")
     m_rust_dated = re.search(r"static\.rust-lang\.org/dist/(\d{4}-\d{2}-\d{2})/channel-rust-(nightly|beta|stable)\.toml", ci_log, re.I)
     if m_rust_dated:
         dt_str, ch_str = m_rust_dated.group(1), m_rust_dated.group(2).lower()
