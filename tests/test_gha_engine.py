@@ -3809,6 +3809,23 @@ jobs:
             df = (ctx / "Dockerfile").read_text(encoding="utf-8")
             self.assertIn("/opt/eco-cache/bun/bun /usr/local/bin/bun", df)
 
+    def test_repaired_key_does_not_reuse_the_previous_control_pair(self):
+        from cwci import packager
+
+        with tempfile.TemporaryDirectory() as td:
+            evaluations = Path(td)
+            old = evaluations / "old"
+            old.mkdir()
+            (old / "nop.json").write_text('{"state":"scored"}')
+            (evaluations / "new").symlink_to(old.name, target_is_directory=True)
+            jobs = packager.control_jobs_for_key(evaluations, "new")
+            jobs.mkdir()
+            self.assertFalse((jobs / "nop.json").exists())
+            self.assertEqual(packager.control_jobs_for_key(evaluations, "new"), jobs)
+            self.assertEqual(packager.control_jobs_for_key(evaluations, "old"), old)
+            self.assertEqual(packager.control_jobs_for_key(evaluations, "fresh"), evaluations / "fresh")
+            self.assertTrue((old / "nop.json").is_file())
+
     def test_missing_wheel_blocks_inline_retag(self):
         log = "ERROR: No matching distribution found for chromadb<2,>=1.5.4"
         required = gha_packager._missing_pip_requirements(log)

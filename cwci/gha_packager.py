@@ -7899,7 +7899,7 @@ def try_inline_eval_hot_repair(
     if not (tag.startswith("hardci-gha:") and repo and wrong and right):
         return False
 
-    hist_p = jobs / "_inline_hot_repairs.json"
+    hist_p = jobs.parent.parent / "_inline_hot_repairs.json"
     max_rounds = int(os.environ.get("CWCI_INLINE_EVAL_MAX_HOT_REPAIRS", "2") or 2)
     sig = hashlib.sha256(json.dumps({"apts": apts, "cmds": cmds}, sort_keys=True).encode()).hexdigest()[:16]
 
@@ -7911,7 +7911,13 @@ def try_inline_eval_hot_repair(
     tag_lock_p = Path(tempfile.gettempdir()) / f"cwci-inline-hotrepair-{safe_tag}.lock"
     with tag_lock_p.open("a") as flock_f:
         fcntl.flock(flock_f, fcntl.LOCK_EX)
-        hist: dict[str, Any] = read(hist_p) if hist_p.is_file() else {"rounds": []}
+        if hist_p.is_file():
+            hist = read(hist_p)
+        else:
+            # Read the old ledger even when the scheduler has just isolated a
+            # pre-existing package-key alias into a fresh recheck directory.
+            legacy = jobs.with_name(jobs.name.removesuffix("-recheck")) / "_inline_hot_repairs.json"
+            hist = read(legacy) if legacy.is_file() else {"rounds": []}
         rounds: list[dict[str, Any]] = list(hist.get("rounds") or [])
         if trial_started_at > 0 and any(float(r.get("ts") or 0) >= trial_started_at for r in rounds):
             return True
@@ -7951,8 +7957,12 @@ def try_inline_eval_hot_repair(
             cfg["image"] = new_id
             save(lock_p, cfg)
             if status_p.is_file():
-                st_doc["image"] = new_id
-                save(status_p, st_doc)
+                with (build_dir / "image-build.lock").open("a") as build_lock:
+                    fcntl.flock(build_lock, fcntl.LOCK_EX)
+                    current = read(status_p) if status_p.is_file() else {}
+                    if current.get("state") == "image_ready" and current.get("tag") == tag:
+                        current["image"] = new_id
+                        save(status_p, current)
             rounds.append({
                 "side": side,
                 "sig": sig,
@@ -7961,14 +7971,6 @@ def try_inline_eval_hot_repair(
                 "ts": time.time(),
             })
             save(hist_p, {"rounds": rounds})
-            try:
-                from cwci import packager as _pkg_mod
-                new_pk = _pkg_mod.package_key(task_dir)
-                new_jobs_link = jobs.parent / new_pk
-                if new_pk and new_jobs_link != jobs and not new_jobs_link.exists():
-                    os.symlink(jobs.resolve().name, new_jobs_link)
-            except Exception:
-                pass
             logging.info("Inline eval hot-repair succeeded on %s (%s): %s -> %s", task_dir.name, side, reason, new_id[:19])
             return True
         except Exception as exc:

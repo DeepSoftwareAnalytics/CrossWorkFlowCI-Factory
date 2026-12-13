@@ -2813,6 +2813,13 @@ def package_key(task):
     return signature.hexdigest()
 
 
+def control_jobs_for_key(evaluations: Path, key: str) -> Path:
+    jobs = evaluations / key
+    # Older inline repairs linked this key to controls run on a different image.
+    # Leave the old evidence accessible and start an independent control pair.
+    return evaluations / (key + "-recheck") if jobs.is_symlink() else jobs
+
+
 def retryable(receipt):
     if not receipt.exists():
         return True
@@ -3591,6 +3598,9 @@ def execute_locked(task, agent, jobs, cli):
                     Path(task), harbor_agent, results[0].parent, jobs, trial_started_at=_trial_started_at,
                 ):
                     break
+                if jobs != control_jobs_for_key(jobs.parent, package_key(Path(task))):
+                    # The repaired image gets both controls under its new key.
+                    break
                 cleanup_trial_containers(job)
                 if job.exists():
                     job.rename(jobs / f"{agent}-hotrepaired-{_inline_idx + 1}-{time.time_ns()}")
@@ -3933,7 +3943,7 @@ def run_eval_queue(cli, follow, workers=6):
                         signatures[task] = stamp, package_key(task)
                 except OSError:
                     continue
-                jobs = campaign / "evidence" / task.name / "evaluations" / signatures[task][1]
+                jobs = control_jobs_for_key(campaign / "evidence" / task.name / "evaluations", signatures[task][1])
                 task_repo[jobs] = pair[0]
                 plan = read(task / "workflow-plan.json") if (task / "workflow-plan.json").is_file() else []
                 roles = ("nop", "oracle", "developer") if cfg.get("developer_task") else ("nop", "oracle")
