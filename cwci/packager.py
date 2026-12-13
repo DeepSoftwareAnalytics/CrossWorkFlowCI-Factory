@@ -3170,9 +3170,9 @@ def _run_direct_gha_verifier_trial(
         toml_ver_sec = float((tdoc.get("verifier") or {}).get("timeout_sec") or 4800.0)
     except Exception:
         pass
-    e2e_budget_sec = int(os.environ.get("CWCI_TASK_E2E_BUDGET_SEC", "1200") or 1200)
+    e2e_budget_sec = int(os.environ.get("CWCI_TASK_E2E_BUDGET_SEC", "1600") or 1600)
     b_elapsed = _task_build_elapsed_sec(task_p, default_sec=480.0)
-    rem_e2e_sec = max(540, int(e2e_budget_sec - min(b_elapsed, 600.0) - 45))
+    rem_e2e_sec = max(900, int(e2e_budget_sec - min(b_elapsed, 660.0) - 45))
     if max_wall_sec is not None:
         rem_e2e_sec = max(180, min(rem_e2e_sec, int(max_wall_sec)))
     ver_timeout = int(
@@ -3181,7 +3181,7 @@ def _run_direct_gha_verifier_trial(
             min(
                 toml_ver_sec,
                 float(rem_e2e_sec + 45),
-                float(os.environ.get("CWCI_FAST_VERIFIER_MAX_SEC", "600") or 600),
+                float(os.environ.get("CWCI_FAST_VERIFIER_MAX_SEC", "960") or 960),
             ),
         )
     )
@@ -3222,7 +3222,7 @@ def _run_direct_gha_verifier_trial(
     if fail_repo_host is not None:
         extra_fast_mounts.extend(["-v", f"{fail_repo_host}:/fail_repo:ro"])
 
-    cfg_inner_sec = int(os.environ.get("CWCI_FAST_INNER_TIMEOUT_SEC", "540") or 540)
+    cfg_inner_sec = int(os.environ.get("CWCI_FAST_INNER_TIMEOUT_SEC", "900") or 900)
     max_inner_sec = max(180, min(cfg_inner_sec, rem_e2e_sec, max(180, ver_timeout - 45)))
     try:
         spec_doc = json.loads((tests_dir / "verify_spec.json").read_text(encoding="utf-8"))
@@ -3481,9 +3481,9 @@ def execute_locked(task, agent, jobs, cli):
         )
         if use_direct_fast:
             eval_t0 = time.monotonic()
-            e2e_cap = int(os.environ.get("CWCI_TASK_E2E_BUDGET_SEC", "1200") or 1200)
+            e2e_cap = int(os.environ.get("CWCI_TASK_E2E_BUDGET_SEC", "1600") or 1600)
             b_sec = _task_build_elapsed_sec(Path(task), default_sec=480.0)
-            eval_wall_cap = max(600, int(e2e_cap - min(b_sec, 600.0)))
+            eval_wall_cap = max(1200, int(e2e_cap - min(b_sec, 660.0)))
             max_inline_tries = 1 + int(os.environ.get("CWCI_INLINE_EVAL_MAX_HOT_REPAIRS", "1") or 1)
             for _inline_idx in range(max_inline_tries):
                 _rem_wall = int(eval_wall_cap - (time.monotonic() - eval_t0))
