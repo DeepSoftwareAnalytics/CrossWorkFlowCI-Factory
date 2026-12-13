@@ -347,8 +347,8 @@ GHA_REPAIRABLE_STATUSES = {
     "developer_unexpected_reward",
     "historical_diagnostic_mismatch",
 }
-MAX_SINGLE_BUILD_SEC = int(os.environ.get("CWCI_MAX_SINGLE_BUILD_SEC", "1800") or 1800)
-MAX_HEAVY_BUILD_SEC = int(os.environ.get("CWCI_MAX_HEAVY_BUILD_SEC", "2400") or 2400)
+MAX_SINGLE_BUILD_SEC = int(os.environ.get("CWCI_MAX_SINGLE_BUILD_SEC", "660") or 660)
+MAX_HEAVY_BUILD_SEC = int(os.environ.get("CWCI_MAX_HEAVY_BUILD_SEC", "720") or 720)
 MAX_GHA_REPAIR_ROUNDS = 3
 MAX_GHA_SAME_SIG_RETRIES = 2
 
@@ -4084,8 +4084,8 @@ def record_once_freeze_image(
         subprocess.run(docker_cmd, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=900)
 
         eff_exec_timeout = int(exec_wall_timeout) if exec_wall_timeout is not None else min(MAX_SINGLE_BUILD_SEC - 90, int(timeout_sec) + 240)
-        warm_repair_budget = 900 if fast_warm_flag == "1" else min(420, max(180, eff_exec_timeout // 3))
-        warm_delta_budget = 300 if fast_warm_flag == "1" else 150
+        warm_repair_budget = 900 if fast_warm_flag == "1" else min(210, max(110, eff_exec_timeout // 3))
+        warm_delta_budget = 300 if fast_warm_flag == "1" else 75
         runner_wf_timeout = max(150, min(int(timeout_sec), eff_exec_timeout - warm_repair_budget - 40))
 
         record_script = f"""set -uo pipefail
@@ -9004,11 +9004,11 @@ def build_gha_image(
                     break
         _is_priority_repo = (row.get("repository") or "").casefold() in auditor.hard_priority_repos(_hard_policy)
         if _is_priority_repo:
-            prio_cap = int(os.environ.get("CWCI_MAX_PRIORITY_BUILD_SEC", "2400") or 2400)
+            prio_cap = int(os.environ.get("CWCI_MAX_PRIORITY_BUILD_SEC", "720") or 720)
             if prio_cap > max_single_sec:
                 max_single_sec = prio_cap
         else:
-            default_np_cap = "2100" if is_heavy_hard_task else "1800"
+            default_np_cap = "720" if is_heavy_hard_task else "660"
             non_prio_cap = int(os.environ.get("CWCI_MAX_NON_PRIORITY_BUILD_SEC", default_np_cap) or default_np_cap)
             if non_prio_cap > 0:
                 max_single_sec = min(max_single_sec, non_prio_cap)
@@ -9241,7 +9241,7 @@ def build_gha_image(
                             stdout=log, stderr=subprocess.STDOUT, check=True, timeout=min(600, _rem_build_sec(150)), env=build_env,
                         )
                     rec_wall_budget = _rem_build_sec(90)
-                    default_rc_to = "1500" if is_heavy_hard_task else "1200"
+                    default_rc_to = "540" if is_heavy_hard_task else "480"
                     cfg_rec_timeout = int(os.environ.get("HARDCI_GHA_RECORD_TIMEOUT", default_rc_to) or default_rc_to)
                     eff_rc_timeout = min(cfg_rec_timeout, max(90, rec_wall_budget - 60))
                     rec_meta: dict[str, Any] = {}
@@ -9716,7 +9716,7 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
             "cov" in str(j).lower() or "sanitize" in str(j).lower()
             for jl in raw_gha_jobs.values() if isinstance(jl, list) for j in jl
         )
-        _def_vsec = int(os.environ.get("CWCI_DEFAULT_VERIFIER_TIMEOUT_SEC", "1800") or 1800)
+        _def_vsec = int(os.environ.get("CWCI_DEFAULT_VERIFIER_TIMEOUT_SEC", "540") or 540)
         _inner_vsec = max(
             _def_vsec,
             int(_rep_ovr.get("verifier_timeout_sec") or 0),

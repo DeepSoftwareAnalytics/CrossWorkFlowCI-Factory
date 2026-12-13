@@ -2039,9 +2039,9 @@ jobs:
                 self.assertIn("ruff==0.16.4", " ".join(cmds_920))
                 self.assertIn("mypy-extensions", " ".join(cmds_920))
 
-                # v957: Relaxed 1800s verifier inner timeout & 1800-2400s build caps for complex multi-job CI tasks
-                self.assertLessEqual(gha_packager.MAX_SINGLE_BUILD_SEC, 1800)
-                self.assertLessEqual(gha_packager.MAX_HEAVY_BUILD_SEC, 2400)
+                # v964: Zero slow pool + strict <= 15-20 min (1200s) fast-only task pipeline
+                self.assertLessEqual(gha_packager.MAX_SINGLE_BUILD_SEC, 720)
+                self.assertLessEqual(gha_packager.MAX_HEAVY_BUILD_SEC, 780)
                 (task_demo / "environment.lock.json").write_text(json.dumps({"build_elapsed_sec": 660.0}))
                 self.assertAlmostEqual(packager._task_build_elapsed_sec(task_demo), 660.0)
 

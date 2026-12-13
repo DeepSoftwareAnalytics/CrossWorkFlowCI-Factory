@@ -1829,14 +1829,72 @@ def _is_heavy_compile_repo(repo: str) -> bool:
     return bool(HEAVY_COMPILE_REPOS_RE.search(s) or _SLOW_POOL_REPO_RE.search(s) or auditor.HEAVY_GUI_ELECTRON_TRAP_RE.search(s))
 
 
+_BUILD_FS_CLASS_CACHE: dict[str, tuple[bool, bool]] = {}
+
+
+def _classify_repo_build_fs(bdir: Path, wrong_sha: str = "HEAD") -> tuple[bool, bool]:
+    """Return `(is_pnpm_monorepo, is_cold_heavy_lang)` cached per build directory."""
+    ck = f"{bdir}:{wrong_sha[:12]}"
+    if ck in _BUILD_FS_CLASS_CACHE:
+        return _BUILD_FS_CLASS_CACHE[ck]
+    is_pnpm_mono = False
+    is_heavy_lang = False
+    wdir = bdir / "wrong"
+    if wdir.is_dir():
+        if (wdir / "pnpm-workspace.yaml").is_file():
+            is_pnpm_mono = True
+        elif (wdir / "pnpm-lock.yaml").is_file():
+            try:
+                is_pnpm_mono = (wdir / "pnpm-lock.yaml").stat().st_size > 80000
+            except OSError:
+                is_pnpm_mono = True
+        is_heavy_lang = any(
+            (wdir / fn).is_file() for fn in ("Cargo.toml", "CMakeLists.txt", "pom.xml", "build.gradle", "build.gradle.kts")
+        )
+    elif (bdir / "source.git").is_dir():
+        try:
+            res = subprocess.run(
+                ["git", "-C", str(bdir / "source.git"), "ls-tree", "-l", wrong_sha or "HEAD"],
+                capture_output=True, text=True, timeout=5,
+            )
+            for ln in res.stdout.splitlines():
+                parts = ln.split(None, 4)
+                if len(parts) < 5:
+                    continue
+                sz_s, fname = parts[3], parts[4].strip()
+                if fname == "pnpm-workspace.yaml":
+                    is_pnpm_mono = True
+                elif fname == "pnpm-lock.yaml":
+                    try:
+                        if int(sz_s) > 80000:
+                            is_pnpm_mono = True
+                    except ValueError:
+                        is_pnpm_mono = True
+                elif fname in ("Cargo.toml", "CMakeLists.txt", "pom.xml", "build.gradle", "build.gradle.kts"):
+                    is_heavy_lang = True
+        except Exception:
+            pass
+    _BUILD_FS_CLASS_CACHE[ck] = (is_pnpm_mono, is_heavy_lang)
+    return is_pnpm_mono, is_heavy_lang
+
+
 def _is_slow_build_pool_row(row: dict, has_warm_sib: bool = False) -> bool:
-    """Classify unbuilt tasks into Fast-Env Hard Pool (Go/Python/TS or Warm-Sibling) vs Slow-Env Heavy Pool."""
+    """Classify unbuilt tasks into Fast-Env Hard Pool (15-20m Go/Python/light-TS or Warm-Sibling) vs Slow-Env Heavy Pool."""
     repo = str(row.get("repository") or "").strip()
     if auditor.HEAVY_GUI_ELECTRON_TRAP_RE.search(repo):
         return True
+    is_pnpm_mono, is_heavy_lang = False, False
+    if row.get("wrong") and row.get("right"):
+        try:
+            bdir = directory(row, "builds")
+            is_pnpm_mono, is_heavy_lang = _classify_repo_build_fs(bdir, str(row.get("wrong") or "HEAD"))
+        except Exception:
+            pass
+    if is_pnpm_mono:
+        return True
     if has_warm_sib and not HEAVY_COMPILE_REPOS_RE.search(repo):
         return False
-    if _is_heavy_compile_repo(repo):
+    if is_heavy_lang or _is_heavy_compile_repo(repo):
         return True
     cats_blob = " ".join(str(c) for c in (row.get("hard_categories") or ()))
     if not has_warm_sib and _SLOW_ECOSYSTEM_CAT_RE.search(cats_blob):
@@ -2256,8 +2314,7 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                 max_heavy_compile = max(0, int(_hc_override))
             else:
                 max_heavy_compile = int(
-                    os.environ.get("CWCI_MAX_HEAVY_COMPILE_SLOTS", str(max(1, effective_workers // 3)))
-                    or max(1, effective_workers // 3)
+                    os.environ.get("CWCI_MAX_HEAVY_COMPILE_SLOTS", "0") or 0
                 )
             sibling_ready_cache: dict[str, bool] = {}
             pass
@@ -2325,7 +2382,11 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                     status.get("state") == "image_ready"
                     and (package / "gha-model-repair.json").is_file()
                 )
-                if not has_local_image_repair and not pair_in_runtime_shard(row, hard_policy):
+                has_local_fast_sources = (
+                    (dest / "source-status.json").is_file()
+                    and int(row.get("kickoff_priority", 1000) or 1000) <= -200
+                )
+                if not has_local_image_repair and not has_local_fast_sources and not pair_in_runtime_shard(row, hard_policy):
                     continue
                 accepted = STORE / CAMPAIGN_NAME / "accepted" / row["repository"].replace("/", "__") / (row["right"]+".json")
                 source = dest/"source-status.json"
@@ -3109,9 +3170,9 @@ def _run_direct_gha_verifier_trial(
         toml_ver_sec = float((tdoc.get("verifier") or {}).get("timeout_sec") or 4800.0)
     except Exception:
         pass
-    e2e_budget_sec = int(os.environ.get("CWCI_TASK_E2E_BUDGET_SEC", "3600") or 3600)
+    e2e_budget_sec = int(os.environ.get("CWCI_TASK_E2E_BUDGET_SEC", "1200") or 1200)
     b_elapsed = _task_build_elapsed_sec(task_p, default_sec=480.0)
-    rem_e2e_sec = max(1800, int(e2e_budget_sec - min(b_elapsed, 1200.0) - 45))
+    rem_e2e_sec = max(540, int(e2e_budget_sec - min(b_elapsed, 600.0) - 45))
     if max_wall_sec is not None:
         rem_e2e_sec = max(180, min(rem_e2e_sec, int(max_wall_sec)))
     ver_timeout = int(
@@ -3120,7 +3181,7 @@ def _run_direct_gha_verifier_trial(
             min(
                 toml_ver_sec,
                 float(rem_e2e_sec + 45),
-                float(os.environ.get("CWCI_FAST_VERIFIER_MAX_SEC", "1860") or 1860),
+                float(os.environ.get("CWCI_FAST_VERIFIER_MAX_SEC", "600") or 600),
             ),
         )
     )
@@ -3161,7 +3222,7 @@ def _run_direct_gha_verifier_trial(
     if fail_repo_host is not None:
         extra_fast_mounts.extend(["-v", f"{fail_repo_host}:/fail_repo:ro"])
 
-    cfg_inner_sec = int(os.environ.get("CWCI_FAST_INNER_TIMEOUT_SEC", "1800") or 1800)
+    cfg_inner_sec = int(os.environ.get("CWCI_FAST_INNER_TIMEOUT_SEC", "540") or 540)
     max_inner_sec = max(180, min(cfg_inner_sec, rem_e2e_sec, max(180, ver_timeout - 45)))
     try:
         spec_doc = json.loads((tests_dir / "verify_spec.json").read_text(encoding="utf-8"))
@@ -3420,10 +3481,10 @@ def execute_locked(task, agent, jobs, cli):
         )
         if use_direct_fast:
             eval_t0 = time.monotonic()
-            e2e_cap = int(os.environ.get("CWCI_TASK_E2E_BUDGET_SEC", "3600") or 3600)
+            e2e_cap = int(os.environ.get("CWCI_TASK_E2E_BUDGET_SEC", "1200") or 1200)
             b_sec = _task_build_elapsed_sec(Path(task), default_sec=480.0)
-            eval_wall_cap = max(2400, int(e2e_cap - min(b_sec, 1200.0)))
-            max_inline_tries = 1 + int(os.environ.get("CWCI_INLINE_EVAL_MAX_HOT_REPAIRS", "2") or 2)
+            eval_wall_cap = max(600, int(e2e_cap - min(b_sec, 600.0)))
+            max_inline_tries = 1 + int(os.environ.get("CWCI_INLINE_EVAL_MAX_HOT_REPAIRS", "1") or 1)
             for _inline_idx in range(max_inline_tries):
                 _rem_wall = int(eval_wall_cap - (time.monotonic() - eval_t0))
                 if _inline_idx > 0 and _rem_wall < 180:
@@ -4016,7 +4077,7 @@ def run_eval_queue(cli, follow, workers=6):
                     repo = read(lock).get("repository", "") if lock.is_file() else ""
                 if repo:
                     repo_load[repo] = repo_load.get(repo, 0) + 1
-            default_slow_eval = 2 if effective_workers >= 5 else 1
+            default_slow_eval = 0
             max_slow_eval_slots = max(
                 0,
                 min(max(1, effective_workers), int(throttle.get("max_slow_eval_slots", default_slow_eval))),
@@ -4052,9 +4113,9 @@ def run_eval_queue(cli, follow, workers=6):
                     lp = tdir / "environment.lock.json"
                     if lp.is_file():
                         ld = read(lp)
-                        bdir = STORE / "builds" / str(ld.get("repository", "")).replace("/", "__") / f"{ld.get('fault', '')}..{ld.get('repair', '')}"
-                        wdir = bdir / "wrong"
-                        has_pnpm = (wdir / "pnpm-lock.yaml").is_file() or (wdir / "pnpm-workspace.yaml").is_file()
+                        wrong_s = str(ld.get("fault", ""))
+                        bdir = STORE / "builds" / str(ld.get("repository", "")).replace("/", "__") / f"{wrong_s}..{ld.get('repair', '')}"
+                        has_pnpm, _ = _classify_repo_build_fs(bdir, wrong_s or "HEAD")
                         stp = bdir / "workflow-build" / "status.json"
                         tools = set((((read(stp) if stp.is_file() else {}).get("ecosystems") or {}).get("tools") or {}).keys())
                         if has_pnpm:
