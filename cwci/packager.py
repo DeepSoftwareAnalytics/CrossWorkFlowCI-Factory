@@ -2170,6 +2170,20 @@ class _ProxyDispatchGuard:
         self.next_probe = time.monotonic() + (30 if paused else 60)
 
 
+def _distinct_admissions(paths):
+    """An in-place repair links additional package keys to the same evaluation."""
+    seen = set()
+    for path in paths:
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        key = (stat.st_dev, stat.st_ino)
+        if key not in seen:
+            seen.add(key)
+            yield path
+
+
 def _scan_failed_admission_counts(store: Path) -> dict[str, int]:
     """Map '<repo_slug>-<wrong8>-<right8>' -> count of non-accepted admission.json files under evidence."""
     counts: dict[str, int] = {}
@@ -2202,7 +2216,7 @@ def _scan_failed_admission_counts(store: Path) -> dict[str, int]:
         eval_dir = task_dir / "evaluations"
         if not eval_dir.is_dir():
             continue
-        for adm in eval_dir.glob("*/admission.json"):
+        for adm in _distinct_admissions(eval_dir.glob("*/admission.json")):
             try:
                 data = read(adm)
             except Exception:
@@ -3903,7 +3917,7 @@ def run_eval_queue(cli, follow, workers=6):
                 ev_root = campaign / "evidence"
                 pair_prefix = pair[0].lower().replace("/", "-") + "-" + pair[1][:8] + "-" + pair[2][:8]
                 if ev_root.is_dir():
-                    for adm_old in ev_root.glob(f"{pair_prefix}*/evaluations/*/admission.json"):
+                    for adm_old in _distinct_admissions(ev_root.glob(f"{pair_prefix}*/evaluations/*/admission.json")):
                         try:
                             if cfg.get("engine_v6"):
                                 old_slug = adm_old.parents[2].name
@@ -4077,7 +4091,7 @@ def run_eval_queue(cli, follow, workers=6):
                 all_adm_paths = list((campaign / "evidence").glob("*/evaluations/*/admission.json")) if (campaign / "evidence").is_dir() else []
             except OSError:
                 all_adm_paths = []
-            for adm_p in all_adm_paths:
+            for adm_p in _distinct_admissions(all_adm_paths):
                 try:
                     old_slug = adm_p.parents[2].name
                     if old_slug.endswith("-gha"):

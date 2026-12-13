@@ -4005,6 +4005,8 @@ jobs:
                 adm = ev / f"owner-repo-12345678-abcdef12-{h}-gha" / "evaluations" / "run1" / "admission.json"
                 adm.parent.mkdir(parents=True, exist_ok=True)
                 adm.write_text(json.dumps({"status": st}), encoding="utf-8")
+                (adm.parent.parent / "repaired-key").symlink_to("run1", target_is_directory=True)
+                (adm.parent.parent / "second-key").symlink_to("repaired-key", target_is_directory=True)
             acc = ev / "owner-repo-99999999-88888888-cccc3333cc-gha" / "evaluations" / "run1" / "admission.json"
             acc.parent.mkdir(parents=True, exist_ok=True)
             acc.write_text(json.dumps({"status": "accepted"}), encoding="utf-8")
