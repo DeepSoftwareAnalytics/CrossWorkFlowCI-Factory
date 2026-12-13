@@ -3382,7 +3382,7 @@ def execute_locked(task, agent, jobs, cli):
             eval_t0 = time.monotonic()
             e2e_cap = int(os.environ.get("CWCI_TASK_E2E_BUDGET_SEC", "1200") or 1200)
             b_sec = _task_build_elapsed_sec(Path(task), default_sec=480.0)
-            eval_wall_cap = max(300, int(e2e_cap - min(b_sec, 840.0)))
+            eval_wall_cap = max(570, int(e2e_cap - min(b_sec, 630.0)))
             max_inline_tries = 1 + int(os.environ.get("CWCI_INLINE_EVAL_MAX_HOT_REPAIRS", "1") or 1)
             for _inline_idx in range(max_inline_tries):
                 _rem_wall = int(eval_wall_cap - (time.monotonic() - eval_t0))

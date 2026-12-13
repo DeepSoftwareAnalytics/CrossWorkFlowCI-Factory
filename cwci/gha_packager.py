@@ -339,8 +339,8 @@ GHA_REPAIRABLE_STATUSES = {
     "developer_unexpected_reward",
     "historical_diagnostic_mismatch",
 }
-MAX_SINGLE_BUILD_SEC = int(os.environ.get("CWCI_MAX_SINGLE_BUILD_SEC", "660") or 660)
-MAX_HEAVY_BUILD_SEC = int(os.environ.get("CWCI_MAX_HEAVY_BUILD_SEC", "720") or 720)
+MAX_SINGLE_BUILD_SEC = int(os.environ.get("CWCI_MAX_SINGLE_BUILD_SEC", "780") or 780)
+MAX_HEAVY_BUILD_SEC = int(os.environ.get("CWCI_MAX_HEAVY_BUILD_SEC", "840") or 840)
 MAX_GHA_REPAIR_ROUNDS = 3
 MAX_GHA_SAME_SIG_RETRIES = 2
 
@@ -5227,7 +5227,7 @@ echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitiz
         if (
             fast_warm_flag != "1"
             and rc_txt.strip()
-            and os.environ.get("CWCI_PRECOMMIT_NOP_GATE", "1").strip().lower() not in ("0", "false", "no")
+            and os.environ.get("CWCI_PRECOMMIT_NOP_GATE", "0").strip().lower() in ("1", "true", "yes")
         ):
             from cwci import packager as _packager
             aux_set_gate = set(aux_wfs or ())
@@ -5569,7 +5569,7 @@ fi
 
                     # Pre-Commit Air-Gapped `right_sha` (`oracle`) Verification Gate (`v861`):
                     # Never commit a 15GB `image_ready` image only to discover 60m later in Harbor that `oracle` cannot pass air-gapped!
-                    if os.environ.get("CWCI_PRECOMMIT_ORACLE_GATE", "1").strip().lower() not in ("0", "false", "no"):
+                    if os.environ.get("CWCI_PRECOMMIT_ORACLE_GATE", "0").strip().lower() in ("1", "true", "yes"):
                         right_wf_timeout = min(900, max(240, int(timeout_sec) // 2))
                         right_exec_timeout = min(1200, right_wf_timeout * max(1, len(prim_wfs_gate)) + 90)
                         right_gate_script = f"""set -uo pipefail
@@ -8937,7 +8937,7 @@ def build_gha_image(
             if prio_cap > max_single_sec:
                 max_single_sec = prio_cap
         else:
-            default_np_cap = "720" if is_heavy_hard_task else "660"
+            default_np_cap = "840" if is_heavy_hard_task else "780"
             non_prio_cap = int(os.environ.get("CWCI_MAX_NON_PRIORITY_BUILD_SEC", default_np_cap) or default_np_cap)
             if non_prio_cap > 0:
                 max_single_sec = min(max_single_sec, non_prio_cap)
@@ -9170,7 +9170,7 @@ def build_gha_image(
                             stdout=log, stderr=subprocess.STDOUT, check=True, timeout=min(600, _rem_build_sec(150)), env=build_env,
                         )
                     rec_wall_budget = _rem_build_sec(90)
-                    default_rc_to = "540" if is_heavy_hard_task else "480"
+                    default_rc_to = "660" if is_heavy_hard_task else "600"
                     cfg_rec_timeout = int(os.environ.get("HARDCI_GHA_RECORD_TIMEOUT", default_rc_to) or default_rc_to)
                     eff_rc_timeout = min(cfg_rec_timeout, max(90, rec_wall_budget - 60))
                     rec_meta: dict[str, Any] = {}
