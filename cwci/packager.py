@@ -3462,7 +3462,7 @@ def _run_direct_gha_verifier_trial(
         "if python3 -c \"import urllib.request; urllib.request.urlopen('https://github.com', timeout=2)\" 2>/dev/null; then "
         "echo 'FATAL: verifier container has external internet access!' >&2; exit 1; fi; "
         "mkdir -p /opt/cwci_gha/mirrors/tarballs 2>/dev/null || true; "
-        "if [ -d /opt/cwci_host_mirrors/tarballs ]; then cp -rn /opt/cwci_host_mirrors/tarballs/* /opt/cwci_gha/mirrors/tarballs/ 2>/dev/null || true; fi; "
+        "if [ -d /opt/cwci_host_mirrors/tarballs ]; then cp -rsn /opt/cwci_host_mirrors/tarballs/* /opt/cwci_gha/mirrors/tarballs/ 2>/dev/null || cp -rn /opt/cwci_host_mirrors/tarballs/* /opt/cwci_gha/mirrors/tarballs/ 2>/dev/null || true; fi; "
         "if [ -s /tests/extra_action_tarballs.tar ]; then tar -xf /tests/extra_action_tarballs.tar -C /opt/cwci_gha/mirrors/tarballs 2>/dev/null || true; fi; "
         "SPEC_P=/tests/verify_spec.json; [ -s /tmp/fast_verify_spec.json ] && SPEC_P=/tmp/fast_verify_spec.json; "
         f"EX_ARGS=(); [ \"{pass_ot_flag}\" = \"1\" ] && [ -s /tests/official_tests.tar ] && EX_ARGS+=(--official-tests /tests/official_tests.tar); "

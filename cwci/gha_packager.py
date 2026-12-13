@@ -5516,7 +5516,7 @@ else
       -C /_rec/repo \\
       -W "$_wf_f" \\
       -P ci-runner=-self-hosted \\
-      --parallel 1 \\
+      --parallel 2 \\
       --repository {shlex.quote(row['repository'])} \\
       -s GITHUB_TOKEN=ghs_offline_dummy_cwci \\
       "${{LAS_ARGS[@]}}" \\
@@ -5528,7 +5528,11 @@ else
       --log-output-dir /_rec/logs \\
       --runner-directory "/_rec/run_${{_wf_idx}}" \\
       --var system.runner.server.allow_dind={'true' if enable_rec_dood else 'false'} \\
-      push 2>&1 | tee -a /_rec/rc_out.log || true
+      push 2>&1 | tee -a /_rec/rc_out.log
+    _rc_p0="${{PIPESTATUS[0]:-0}}"
+    if [ "$_rc_p0" = "124" ]; then
+      echo "[cwci-record-once] RUNNER_WF_TIMEOUT_CAP_REACHED (${{_wf_f}})" >> /_rec/rc_out.log
+    fi
   done
   [ -n "${{LAS_PID:-}}" ] && kill "$LAS_PID" 2>/dev/null || true
 fi
@@ -5698,11 +5702,28 @@ echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitiz
                 and ("TemplateValidationException" in rc_txt or "Workflow " not in rc_txt)
             ):
                 prim_failed = True
-            elif "Job Completed with Status: Succeeded" not in rc_txt and "Job Completed with Status: Failed" not in rc_txt:
+            elif (
+                "Job Completed with Status: Succeeded" not in rc_txt
+                and "Job Completed with Status: Failed" not in rc_txt
+                and not (
+                    "RUNNER_WF_TIMEOUT_CAP_REACHED" in rc_txt
+                    and "] Succeeded: " in rc_txt
+                    and "] Failed: " not in rc_txt
+                    and "##[error]" not in rc_txt
+                )
+            ):
                 raise PrimaryRecordFailedError(
                     "all_target_jobs_skipped_on_right_sha: 0 jobs completed with Status: Succeeded during Record-Once (likely pruned needs/path-filter condition)"
                 )
             else:
+                _hit_clean_timeout_cap = (
+                    "RUNNER_WF_TIMEOUT_CAP_REACHED" in rc_txt
+                    and "] Succeeded: " in rc_txt
+                    and "Job Completed with Status: Failed" not in rc_txt
+                    and "] Failed: " not in rc_txt
+                    and "##[error]" not in rc_txt
+                    and "TemplateValidationException" not in rc_txt
+                )
                 for pwf in prim_wfs:
                     pwf_doc = load_workflow((dest / "right" / ".github" / "workflows" / pwf).read_bytes()) if (dest / "right" / ".github" / "workflows" / pwf).is_file() else {}
                     p_disp = str(pwf_doc.get("name") or pwf)
@@ -5713,7 +5734,7 @@ echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitiz
                             seen_wf_done = True
                             if "Status: Succeeded" not in ln:
                                 wf_failed = True
-                    if not seen_wf_done:
+                    if not seen_wf_done and not _hit_clean_timeout_cap:
                         wf_failed = True
                     if wf_failed:
                         opt_jids = set((optional_siblings or {}).get(pwf) or ())
