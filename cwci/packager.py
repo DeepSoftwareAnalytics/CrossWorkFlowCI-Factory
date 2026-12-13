@@ -3278,14 +3278,20 @@ def _run_direct_gha_verifier_trial(
                 check=False,
             )
     except subprocess.TimeoutExpired:
-        subprocess.run(["docker", "rm", "-f", cname], capture_output=True, timeout=30, check=False)
+        try:
+            subprocess.run(["docker", "rm", "-f", cname], capture_output=True, timeout=30, check=False)
+        except subprocess.SubprocessError:
+            pass
         exc_info = {
             "exception_type": "VerifierTimeoutError",
             "exception_message": f"direct gha-verifier exceeded {max_inner_sec + 45}s budget",
         }
         proc = None
     finally:
-        subprocess.run(["docker", "network", "rm", net_name], capture_output=True, timeout=20, check=False)
+        try:
+            subprocess.run(["docker", "network", "rm", net_name], capture_output=True, timeout=20, check=False)
+        except subprocess.SubprocessError:
+            pass
 
     finished_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     reward_val = None
@@ -3655,6 +3661,18 @@ def run_eval_queue(cli, follow, workers=6):
                     except (KeyError, OSError, ValueError, subprocess.SubprocessError) as exc:
                         skipped_publish.add(pub_key)
                         logging.warning("Skipping Harbor package for %s: %s", image["pair"], exc)
+                        if "final_commit_test_only_fix" in str(exc):
+                            try:
+                                _rcp = build / "workflow-build" / "status.json"
+                                if _rcp.is_file():
+                                    _rdoc = read(_rcp)
+                                    _rdoc["state"] = "filtered_out"
+                                    _rdoc["gha_prefiltered_v6"] = True
+                                    _rdoc["reason"] = str(exc)
+                                    _rdoc["updated"] = time.time()
+                                    save(_rcp, _rdoc)
+                            except Exception:
+                                pass
             # v931: Also pick up any already-packaged GHA task whose Docker image is live in DinD
             # even if `workflow-build/status.json` was rotated during salvage/reset.
             if live_img_map and (campaign / "tasks").is_dir():

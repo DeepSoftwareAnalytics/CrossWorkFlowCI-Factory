@@ -3709,10 +3709,11 @@ def _run_serialized_docker_commit(
 
     lock_path = Path(os.environ.get("CWCI_DOCKER_COMMIT_LOCK", "/tmp/cwci-docker-commit.lock"))
     lock_path.parent.mkdir(parents=True, exist_ok=True)
+    default_slots = "3" if (os.cpu_count() or 1) >= 32 else "2"
     try:
-        slots = max(1, int(os.environ.get("CWCI_DOCKER_COMMIT_SLOTS", "1") or 1))
+        slots = max(1, int(os.environ.get("CWCI_DOCKER_COMMIT_SLOTS", default_slots) or default_slots))
     except ValueError:
-        slots = 1
+        slots = 2
     try:
         from cwci import auditor as _cwci_auditor
         _thr_p = _cwci_auditor.STORE / "throttle.json"
@@ -4377,14 +4378,7 @@ warm_checkout() (
   return "$rc"
 )
 
-cat > /_rec/warm-repair.sh <<'if find /_rec/repo -maxdepth 5 -name schema.prisma -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
-  mkdir -p /root/.cache/prisma
-  for _ps in $(find /_rec/repo -maxdepth 5 -name schema.prisma -not -path '*/node_modules/*' 2>/dev/null | head -n 4); do
-    _pdir=$(dirname "$(dirname "$_ps")")
-    (cd "$_pdir" && (XDG_CACHE_HOME=/root/.cache timeout 120 pnpm exec prisma generate --schema "$_ps" 2>/dev/null || XDG_CACHE_HOME=/root/.cache timeout 120 npx prisma generate --schema "$_ps" 2>/dev/null || true))
-  done
-fi
-CWCI_WARM_REPAIR'
+cat > /_rec/warm-repair.sh <<'CWCI_WARM_REPAIR'
 set -uo pipefail
 # Warm Go modules FIRST when go.mod exists so polyglot Go repos (e.g. gitea/superdb) never get starved by pnpm/pip before filling /go/pkg/mod/cache/download.
 if command -v go >/dev/null 2>&1 && find /_rec/repo -maxdepth 4 -name go.mod -not -path '*/vendor/*' -not -path '*/node_modules/*' -not -path '*/testdata/*' 2>/dev/null | grep -q .; then
@@ -6422,7 +6416,8 @@ def build_gha_incremental_overlay(
             script_lines.append(f"(cd /tmp/inc_work && timeout 300 bash -c {shlex.quote(cmd_str)}) || true")
             script_lines.append(f"if [ -d /tmp/inc_work_right ]; then (cd /tmp/inc_work_right && timeout 300 bash -c {shlex.quote(cmd_str)}) || true; fi")
         script_lines.extend([
-            "for pcache in /opt/pip-cache /root/.cache/pip; do",
+            "mkdir -p /opt/eco-cache/uv /root/.cache && ln -sfn /opt/eco-cache/uv /root/.cache/uv 2>/dev/null || true",
+            "for pcache in /opt/pip-cache /root/.cache/pip /opt/eco-cache/uv; do",
             "  if [ -d \"$pcache\" ]; then",
             "    find \"$pcache\" -type f \\( -name '*.whl' -o -name '*.tar.gz' \\) -exec cp -n {} /opt/wheels/ \\; 2>/dev/null || true",
             "  fi",
@@ -8708,6 +8703,18 @@ def build_gha_image(
                 pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
                 recipe="gha-runner", state="filtered_out", gha_prefiltered_v6=True,
                 reason="prebuild_event_guard_zero_jobs_on_push",
+                updated=time.time(),
+            )
+            save(receipt, out)
+            return out
+
+    # Pre-build Anti-Fake-Hard Final-Commit Source Gate (v944/v946): filter pre-v944 queue rows BEFORE docker build!
+    if os.environ.get("CWCI_ENFORCE_FINAL_COMMIT_SOURCE_GATE", "1") != "0" and (dest / "source.git").is_dir():
+        if not auditor.final_commit_touches_non_test_source(dest / "source.git", str(row.get("wrong") or ""), str(row.get("right") or "")):
+            out = dict(
+                pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
+                recipe="gha-runner", state="filtered_out", gha_prefiltered_v6=True,
+                reason=f"final_commit_test_only_fix: right_sha {str(row.get('right') or '')[:8]} modifies zero core business source files",
                 updated=time.time(),
             )
             save(receipt, out)

@@ -86,10 +86,10 @@ def live_proc_harbor_prefixes(proc: Path = Path("/proc")) -> set[str]:
 
 
 def live_proc_cwci_rec_names(proc: Path = Path("/proc")) -> set[str]:
-    """Collect active `cwci-rec-<hex>` container names currently referenced by live host processes."""
+    """Collect active `cwci-rec-<hex>` and `cwci-rec-inc-<hex>` container names referenced by live host processes."""
     names: set[str] = set()
     uid = os.getuid()
-    pat = re.compile(r"cwci-rec-[0-9a-f]{8,24}")
+    pat = re.compile(r"cwci-rec-(?:inc-)?[0-9a-f]{8,24}")
     for entry in proc.iterdir() if proc.is_dir() else ():
         if not entry.name.isdecimal():
             continue
@@ -143,6 +143,7 @@ def reap_containers(
     max_probe_age: int = 240,
     harbor_grace_sec: int = 240,
     max_eval_age: int = 1500,
+    max_record_age: int = 1500,
     dry_run: bool = False,
 ) -> tuple[list[str], set[str]]:
     """Reap stopped, leaked probe, and orphaned Harbor containers; return (reaped_names, mounted_host_paths)."""
@@ -222,7 +223,7 @@ def reap_containers(
                 live_mounts.update(mount_srcs)
             continue
         reap = False
-        if is_gha_record and created_age >= 120 and lname not in active_recs:
+        if is_gha_record and created_age >= max_record_age and lname not in active_recs:
             reap = True
         elif is_gha_child and created_age >= max_eval_age:
             reap = True
