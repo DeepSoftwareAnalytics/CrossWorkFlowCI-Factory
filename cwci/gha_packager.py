@@ -101,12 +101,13 @@ if [ -s /tmp/fast_verify_spec.json ]; then
 fi
 
 # 3. Execute real normalized `.github/workflows/*.yml` + official tests + Dual-Oracle anti-cheat probes
+git config --global gc.auto 0 2>/dev/null || true
 python3 - --spec "$SPEC_FILE" --patch "$PATCH_FILE" --reward-dir /logs/verifier "${EXTRA_ARGS[@]}" <<'CWCI_VERIFY_PY'
 import os
 import cwci.gha_engine.runner_engine as runner_engine
 import cwci.gha_engine.verifier as verifier
 
-for _ek, _ev in (("npm_config_fetch_retries", "0"), ("NPM_CONFIG_FETCH_RETRIES", "0"), ("PNPM_FETCH_RETRIES", "0"), ("PNPM_CONFIG_FETCH_RETRIES", "0"), ("npm_config_fetch_timeout", "1500")):
+for _ek, _ev in (("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", "gc.auto"), ("GIT_CONFIG_VALUE_0", "0"), ("npm_config_fetch_retries", "0"), ("NPM_CONFIG_FETCH_RETRIES", "0"), ("PNPM_FETCH_RETRIES", "0"), ("PNPM_CONFIG_FETCH_RETRIES", "0"), ("npm_config_fetch_timeout", "1500")):
     os.environ[_ek] = _ev
 if "PNPM_CONFIG_FETCH_RETRIES=" not in runner_engine._OFFLINE_ENV_SH:
     runner_engine._OFFLINE_ENV_SH += (

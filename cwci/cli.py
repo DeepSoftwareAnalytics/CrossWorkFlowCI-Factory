@@ -128,6 +128,8 @@ def cmd_image_build(args: argparse.Namespace) -> None:
 
 
 def cmd_image_build_one(_args: argparse.Namespace) -> None:
+    import time
+    import yaml
     from cwci import auditor, packager
 
     row = json.load(sys.stdin)
@@ -136,9 +138,14 @@ def cmd_image_build_one(_args: argparse.Namespace) -> None:
     dest = auditor.directory(row, "builds")
     st_file = dest / "workflow-build" / "status.json"
     if not st_file.is_file():
+        has_local_ready = (
+            (dest / "source.git").is_dir()
+            and (dest / "wrong").is_dir()
+            and (dest / "right").is_dir()
+        )
         pol_p = auditor.STORE / "policy.json"
         pol = auditor.read(pol_p) if pol_p.is_file() else {}
-        if not auditor.pair_in_runtime_shard(row, pol):
+        if not has_local_ready and not auditor.pair_in_runtime_shard(row, pol):
             return
     dest.mkdir(parents=True, exist_ok=True)
     with (dest / "image-build.lock").open("a") as lock:
@@ -146,7 +153,21 @@ def cmd_image_build_one(_args: argparse.Namespace) -> None:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
-        packager.build(row)
+        try:
+            packager.build(row)
+        except yaml.YAMLError as exc:
+            st_file.parent.mkdir(parents=True, exist_ok=True)
+            auditor.save(
+                st_file,
+                {
+                    "pair": auditor.pair_key(row),
+                    "state": "filtered_out",
+                    "gha_prefiltered_v6": True,
+                    "reason": f"invalid_workflow_yaml: {str(exc)[:240]}",
+                    "finished": time.time(),
+                    "updated": time.time(),
+                },
+            )
 
 
 def cmd_eval(args: argparse.Namespace) -> None:
