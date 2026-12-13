@@ -870,9 +870,9 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
             "_CWCI_MPVS=$({ "
             "if [ -f .python-version ]; then sed -E 's/#.*//; s/^[[:space:]]+//; s/[[:space:]]+$//' .python-version | "
             "grep -xE '3\\.(10|11|12|13|14)(\\.[0-9]+)?'; fi; "
-            "grep -hiE 'python[-_ ]?version|requires-python|UV_PYTHON' .github/workflows/*.yml .github/workflows/*.yaml pyproject.toml 2>/dev/null | "
+            "grep -hiE 'python[-_ ]?version|UV_PYTHON' .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null | "
             "grep -oE '3\\.(10|11|12|13|14)(\\.[0-9]+)?'; "
-            "} | sort -u); "
+            "} | sort -u | head -n 2); "
             "for _mpv in $_CWCI_MPVS; do "
             "(UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python UV_PYTHON_DOWNLOADS=automatic timeout 180 uv python install \"$_mpv\" || true); done; "
             "ls -d /opt/eco-cache/uv-python/*/lib /root/.local/share/uv/python/*/lib 2>/dev/null > /etc/ld.so.conf.d/cwci-python.conf || true; "
@@ -3591,7 +3591,27 @@ DIRECT_PACKAGE_HOSTS = (
 
 
 def _warm_no_proxy(existing: str) -> str:
+    cn_cdn_hosts = (
+        "cdn.npmmirror.com",
+        ".npmmirror.com",
+        "files.npmmirror.com",
+        "registry.npmmirror.com",
+        "mirrors.aliyun.com",
+        ".aliyun.com",
+        ".aliyuncs.com",
+        "pypi.tuna.tsinghua.edu.cn",
+        ".tsinghua.edu.cn",
+        "mirrors.cloud.tencent.com",
+        ".myqcloud.com",
+        ".tencent.com",
+        "mirrors.ustc.edu.cn",
+        ".ustc.edu.cn",
+        ".huaweicloud.com",
+        "goproxy.cn",
+        "sum.golang.google.cn",
+    )
     entries = [entry.strip() for entry in existing.split(",") if entry.strip()]
+    entries.extend(cn_cdn_hosts)
     # On remote jiangty9-156-15, direct non-proxied TCP to rsproxy.cn stalls (<10B/30s);
     # keep rsproxy.cn off no_proxy there so Cargo/Rustup route via the container proxy.
     is_remote_host = (
@@ -4047,6 +4067,11 @@ def record_once_freeze_image(
 
         docker_cmd.extend([base_tag, "sleep", str(max(10800, int(timeout_sec) + 1800))])
         subprocess.run(docker_cmd, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=900)
+
+        eff_exec_timeout = int(exec_wall_timeout) if exec_wall_timeout is not None else min(MAX_SINGLE_BUILD_SEC - 90, int(timeout_sec) + 240)
+        warm_repair_budget = 900 if fast_warm_flag == "1" else min(210, max(110, eff_exec_timeout // 3))
+        warm_delta_budget = 300 if fast_warm_flag == "1" else 75
+        runner_wf_timeout = max(150, min(int(timeout_sec), eff_exec_timeout - warm_repair_budget - 40))
 
         record_script = f"""set -uo pipefail
 {IMPORT_DEPENDENCY_SEED}
@@ -4845,7 +4870,7 @@ if find /_rec/repo -maxdepth 5 -name schema.prisma -not -path '*/node_modules/*'
   done
 fi
 CWCI_WARM_REPAIR
-warm_checkout 900 /_rec/warm-repair.sh || {{ [ ! -f /_rec/repo/gradlew ] || exit 1; }}
+warm_checkout {warm_repair_budget} /_rec/warm-repair.sh || {{ [ ! -f /_rec/repo/gradlew ] || exit 1; }}
 [ ! -d /etc/cwci-xdg/pnpm ] || export XDG_CONFIG_HOME=/etc/cwci-xdg
 git -C /_rec/repo clean -ffdx 2>/dev/null || true
 git -C /_rec/repo checkout -- . 2>/dev/null || true
@@ -4917,7 +4942,7 @@ if [ "$_lock_changed" = "1" ]; then
     done
   fi
 CWCI_WARM_DELTA_SCRIPT
-  warm_checkout 300 /_rec/warm-delta.sh || true
+  warm_checkout {warm_delta_budget} /_rec/warm-delta.sh || true
 fi
 
 if [ "{fast_warm_flag}" = "1" ]; then
@@ -4947,7 +4972,7 @@ else
     [ -f "$_wf_f" ] || continue
     _wf_idx=$((_wf_idx + 1))
     env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY PATH="$REC_PATH" \\
-      XDG_DATA_HOME=/_rec/xdg timeout {int(timeout_sec)} /_rec/rs/Runner.Client \\
+      XDG_DATA_HOME=/_rec/xdg timeout {int(runner_wf_timeout)} /_rec/rs/Runner.Client \\
       -C /_rec/repo \\
       -W "$_wf_f" \\
       -P ci-runner=-self-hosted \\
@@ -5081,7 +5106,6 @@ for bindir in /opt/cwci-toolcache/*/*/*/bin /opt/cwci-toolcache/*/*/bin /opt/cwc
 done
 echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitization..."
 """
-        eff_exec_timeout = int(exec_wall_timeout) if exec_wall_timeout is not None else min(MAX_SINGLE_BUILD_SEC - 90, int(timeout_sec) + 240)
         try:
             subprocess.run(
                 ["docker", "exec", cname, "bash", "-c", record_script],
