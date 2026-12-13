@@ -76,7 +76,9 @@ class QuotaResumeTest(unittest.TestCase):
     def test_capacity_never_spends_the_last_reserve(self):
         from cwci import miner
         r = miner.RESERVE
-        self.assertGreaterEqual(r, 200)
+        self.assertGreaterEqual(r, 300)
+        self.assertFalse(miner._is_full_reset(4999, 5000))
+        self.assertTrue(miner._is_full_reset(5000, 5000))
         self.assertEqual(
             [miner.capacity(n) for n in (r - 1, r, r + 1, r + 5, r + miner.WORKERS + 1)],
             [0, 0, 1, min(5, miner.WORKERS), miner.WORKERS],

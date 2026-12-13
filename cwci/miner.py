@@ -2381,7 +2381,7 @@ from urllib.parse import urlencode
 
 STORE = ROOT / "harvest" / "readonly-scan"
 ACCOUNT = OWNER
-RESERVE = max(100, int(os.environ.get("HARDCI_API_RESERVE", "200")))
+RESERVE = max(300, int(os.environ.get("HARDCI_API_RESERVE", "300")))
 WORKERS = max(1, min(256, int(os.environ.get("HARDCI_SCAN_WORKERS", "6"))))
 REFRESH = 15 * 60
 BALANCE_CHECK = 120
@@ -2576,9 +2576,9 @@ def scan(target, cutoff):
 
 
 def _is_full_reset(remaining: int, limit: int = 5000) -> bool:
-    """Return True only when an account's hourly core quota has genuinely reset to full (~5000)."""
+    """Return True strictly when an account's hourly core quota has fully reset back to 5000 (limit)."""
     cap = max(RESERVE + 100, int(limit or 5000))
-    return remaining >= cap - 50
+    return remaining >= cap
 
 
 _MEM_BUDGET_LOCK = threading.Lock()
@@ -3227,6 +3227,12 @@ def release_pause(reset):
                     if not ready:
                         tb["cooldown_until"] = rst
                         new_tokens[tid] = tb
+                        continue
+                    if tid != "default":
+                        # Zero-quota unlock for token-pool PATs so `remaining` stays strictly 5000 upon full reset!
+                        new_tokens[tid] = tb
+                        if best is None or rem > best[0]:
+                            best = (rem, rst, tid, tid)
                         continue
                 raw = subprocess.check_output(["gh", "api", "--include", "user"], **kwargs)
                 head, _, body = raw.replace(b"\r\n", b"\n").partition(b"\n\n")
