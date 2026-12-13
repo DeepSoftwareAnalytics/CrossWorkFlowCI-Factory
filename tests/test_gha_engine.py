@@ -3809,6 +3809,27 @@ jobs:
             df = (ctx / "Dockerfile").read_text(encoding="utf-8")
             self.assertIn("/opt/eco-cache/bun/bun /usr/local/bin/bun", df)
 
+    def test_direct_control_runs_the_scheduled_digest(self):
+        from cwci import packager
+
+        digest = "sha256:" + "a" * 64
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            task = root / "task"
+            tests = task / "tests"
+            tests.mkdir(parents=True)
+            (tests / "test.sh").touch()
+            (tests / "verify_spec.json").write_text(json.dumps({"runner_image": "hardci-gha:mutable"}))
+            jobs = root / "jobs"
+            with patch.dict(os.environ, CWCI_GHA_WORK_ROOT=td), \
+                 patch.object(packager, "_prepare_host_fail_repo_for_fast_verifier", return_value=None), \
+                 patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+                self.assertTrue(packager._run_direct_gha_verifier_trial(
+                    task, "nop", "nop", jobs, jobs / "nop", expected_image=digest,
+                ))
+            spec = next((jobs / "nop").glob("*/fast_verify_spec.json"))
+            self.assertEqual(json.loads(spec.read_text())["runner_image"], digest)
+
     def test_repaired_key_does_not_reuse_the_previous_control_pair(self):
         from cwci import packager
 

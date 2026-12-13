@@ -2835,14 +2835,14 @@ def due(receipt):
             and time.time()>=r.get("finished",0)+60*2**(r.get("attempt",1)-1))
 
 
-def execute(task, agent, jobs, cli):
+def execute(task, agent, jobs, cli, *, expected_image=None):
     jobs.mkdir(parents=True,exist_ok=True)
     with (jobs/(agent+".lock")).open("a") as lock:
         try:
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:
             return
-        execute_locked(task,agent,jobs,cli)
+        execute_locked(task,agent,jobs,cli,expected_image=expected_image)
 
 
 def cleanup_trial_containers(jobs):
@@ -3227,6 +3227,7 @@ def _run_direct_gha_verifier_trial(
     job: Path,
     *,
     max_wall_sec: int | None = None,
+    expected_image: str | None = None,
 ) -> bool:
     """Bypass Harbor's redundant 15GB env-main + BuildKit rebuilds for Engine-B nop/oracle QA.
 
@@ -3308,6 +3309,11 @@ def _run_direct_gha_verifier_trial(
         spec_doc = json.loads((tests_dir / "verify_spec.json").read_text(encoding="utf-8"))
         fast_spec_doc = dict(spec_doc)
         spec_changed = False
+        if expected_image:
+            if not re.fullmatch(r"sha256:[0-9a-f]{64}", expected_image):
+                raise ValueError("Invalid admission runner image digest")
+            fast_spec_doc["runner_image"] = expected_image
+            spec_changed = True
         cur_tsec = int(fast_spec_doc.get("timeout_sec") or 0)
         if cur_tsec != max_inner_sec:
             fast_spec_doc["timeout_sec"] = max_inner_sec
@@ -3340,7 +3346,8 @@ def _run_direct_gha_verifier_trial(
             fast_spec_p.write_text(json.dumps(fast_spec_doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
             extra_fast_mounts.extend(["-v", f"{fast_spec_p}:/tmp/fast_verify_spec.json:ro"])
     except Exception:
-        pass
+        if expected_image:
+            raise
 
     pass_ot_flag = "0" if (
         harbor_agent == "oracle"
@@ -3534,7 +3541,7 @@ def _run_direct_gha_verifier_trial(
     return True
 
 
-def execute_locked(task, agent, jobs, cli):
+def execute_locked(task, agent, jobs, cli, *, expected_image=None):
     jobs.mkdir(parents=True, exist_ok=True)
     job = jobs / agent
     receipt = jobs / (agent + ".json")
@@ -3571,7 +3578,8 @@ def execute_locked(task, agent, jobs, cli):
                     break
                 _trial_started_at = time.time()
                 if _run_direct_gha_verifier_trial(
-                    Path(task), harbor_agent, agent, jobs, job, max_wall_sec=max(180, _rem_wall - 30)
+                    Path(task), harbor_agent, agent, jobs, job, max_wall_sec=max(180, _rem_wall - 30),
+                    expected_image=expected_image,
                 ):
                     cleanup_trial_containers(job)
                     results = list(job.glob("*/result.json"))
@@ -3898,6 +3906,7 @@ def run_eval_queue(cli, follow, workers=6):
                         continue
             inherited = running_controls(campaign) - active.keys()
             task_repo = {}
+            task_images = {}
             candidates = []
             reclaimable = []
             in_use_ids = set()
@@ -3945,6 +3954,8 @@ def run_eval_queue(cli, follow, workers=6):
                     continue
                 jobs = control_jobs_for_key(campaign / "evidence" / task.name / "evaluations", signatures[task][1])
                 task_repo[jobs] = pair[0]
+                if cfg.get("engine_v6"):
+                    task_images[jobs] = cfg["image"]
                 plan = read(task / "workflow-plan.json") if (task / "workflow-plan.json").is_file() else []
                 roles = ("nop", "oracle", "developer") if cfg.get("developer_task") else ("nop", "oracle")
                 existing = [jobs / (role + ".json") for role in roles if (jobs / (role + ".json")).exists()]
@@ -4356,7 +4367,7 @@ def run_eval_queue(cli, follow, workers=6):
                 repo, est_j, _, key, target, agent, jobs = chosen
                 if _is_slow_eval_pool_candidate(repo, Path(target), jobs, est_j):
                     active_slow_eval += 1
-                active[key] = pool.submit(execute, target, agent, jobs, cli)
+                active[key] = pool.submit(execute, target, agent, jobs, cli, expected_image=task_images.get(jobs))
                 repo_load[repo] = repo_load.get(repo, 0) + 1
             save(campaign/"evaluation-status.json", dict(updated=time.time(), workers=workers,
                  effective_workers=effective_workers, iowait_pct=iowait_pct, load_per_cpu=lpc,
