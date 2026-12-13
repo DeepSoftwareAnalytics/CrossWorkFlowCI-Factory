@@ -1,0 +1,531 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 2146906..6257651 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -4,6 +4,12 @@
+ 
+ ### Fixes
+ 
++- **模型选择器里也能看见活动标签了**：卡片上的模型行一直有 `夜间折扣` / `独家限免` 这类胶囊，但**真正做选择的地方**（输入框旁的模型选择器）只有一个队列图标，于是同一次促销在卡片里写着、在选择器里看不见 —— 而选择器恰恰是用户决定「今天用哪个」的那一屏。
++  - **零新请求、零硬编码**：促销候选本来就跟在 label slot 已经在拉的那个 usage 响应里（`WorkBuddyWebModel.promos`，`src/web-status.ts:672` 透传）。原来的 `levelsNow()` 只取了 `busyLevels`，把同一份 `models[]` 里的 `promos` 丢掉了；现在合并成 `statusNow()` 一次取回 `{ levels, promos }`。文案与颜色全部来自上游（`parseWorkBuddyPromos` 解析的 `/v3/config`），插件不判断「什么时候该免费」。
++  - **用时钟判定，不在拉取时冻结**：`selectPromoBadge(promos, Date.now())` 在**渲染时**求值，并挂一个共享的 60 秒 ticker（首个订阅建立、最后一个卸载清掉，`unref()` 不吊住进程）重算 —— 否则 23:59 拉到的「夜间折扣」会一直挂到第二天早上。
++  - **窄行说短词**：菜单行（`placement: 'option'`）用上游给的 `shortLabel`（`夜间` / `限免`），输入框触发器（`trigger`）用完整 `label`（`夜间折扣` / `独家限免`）；胶囊整体不截断，只对文字做省略号（`.dsm-workbuddy-model-label-promo` 限宽 6em，内层 `-text` 省略），避免把同一行里宿主的勾选、推理档位挤出去。顺序固定为**名字 → 促销 → 队列图标**：活动说「多少钱」，图标说「堵不堵」，是两个问题。
++  - 顺带统一计费倍率写法：卡片原来是 `(0.00x)`，选择器是 `x0.00`，同一个数字两种写法；卡片改为 `x0.00`（`src/client/WorkBuddyCard.tsx`）。
++  - `tests/model-label-slot.spec.tsx` 新增三条：①胶囊在名字之后、带上游色 `#009273`、且队列图标仍在；②`option` 用短词、`trigger` 用完整词；③`validUntil` 已过的活动**一个像素都不画**。都用 `mount` + `settle()` 而不是 `renderToStaticMarkup`：促销是在 `useEffect` 拉回来的，静态渲染跑不到那里。
+ - **三个「能力开关」搬进自己的「能力」分区，不再挤在「账号」面板顶部**：CLI 干活、模型自主生图、积分读数（含「显示位置」picker）原来平铺在「账号」面板的分区 tab 下面就着，和账号表格抢同一屏。这些开关**授权的是插件能替你做什么**（其中两个直接花钱、注册工具），而且点一下**当场生效** —— 它们既不属于「哪个账号服务这个 tab」，也不属于任何写着「点保存才生效」的区块。
+   - 新增第四个分区 tab「能力」（介于「模型」与「诊断」之间），面板内容为一句说明（「插件可以替你做什么。这些开关点一下立即生效 —— 这一区里没有保存按钮。」）加那三组开关，顺序按代价排：**先花钱（CLI / 生图），再显示（积分读数）**。
+   - 这样每个开关都有地方长自己的子选项 —— CLI 的工作目录、生图的尺寸或价格上限 —— 而不用继续在表格上方那一小条里越堆越长。
+diff --git a/README.en.md b/README.en.md
+index e8f57b3..7870117 100644
+--- a/README.en.md
++++ b/README.en.md
+@@ -33,7 +33,7 @@ It depends on the WorkBuddy client's own endpoints (not a public API), so the pl
+ - **Tabbed settings card** — the card's top carries a "Domestic / Global" tab bar; each tab holds its own account pool and model management. Account, directory, selection, and unsaved drafts are fully isolated per tab — switching accounts or refreshing models on one tab never touches the other side's runtime catalog or sessions.
+ - **Switch either provider off on its own** — each tab carries an on/off checkbox (both checked by default). Unchecking one **withdraws that provider from DSH's model picker entirely** (it is not merely a hidden tab): its adapter route and its "Settings → Models" directory entry are both pulled, and startup no longer sends pointless requests for it. Account, credits, directory, and selection are all kept, and re-checking restores everything. The typical use is "I have no use for the international side" — switch it off and keep the picker clean. Note: a session that had already selected a model from the switched-off provider will report `NO_ADAPTER` on its next call; the card states this plainly on the switched-off tab instead of failing silently.
+ - **Model management** — refresh the full catalog from upstream and enable or disable each model individually; refresh is a draft operation that only takes effect on save. Upstream also reports credit multiplier, context/output limits, and reasoning efforts; **image input is decided by a vendor-verified table**: a refresh pre-checks only models the vendor's own documentation calls natively multimodal, leaves documented text-only models unchecked, and treats anything without a vendor source as unverified and unchecked rather than guessing. Upstream's `supportsImages` is a *platform* declaration, not the model's capability, so it does not drive that decision at all. You can still tick any box by hand, and your selection is kept locally. **Every model row also carries a “Can disable” (`off`) checkbox**: it decides whether that model gets the “turn thinking off entirely” level. The default comes from a reviewed built-in table (the 9 models that claim the capability but answer HTTP 400 for it start unticked), and you can change it per model — **untick** for a model you do not need the level on. **The 9 tabled models cannot be ticked at all** (their row is marked "refuses off" with an explanatory tooltip): the level is not merely an extra option — pi-ai uses it as the DEFAULT for every request that names no tier, and a compaction summary is exactly such a request, so one tick made every `/compact` for that model fail with HTTP 400 / code 11133 (issue #83). Models outside the table are still decided entirely by your selection and their own declaration; your ticks are saved on first save and recomputed no further.
+-- **Campaign badges on model rows** — the upstream model catalog carries campaign information (free trials, night discounts, limited-time free use, subscription-only tiers, and the like). The plugin adds **no extra request** (it reuses the catalog configuration it already fetches when refreshing models) and draws a pill badge right on the model row: the upstream supplies both the colour and the wording, and hovering shows the upstream's campaign text, its start/end dates, and its daily window (e.g. “night 23:00–7:50”). **A badge is a function of the current moment**: it shows only inside the window the upstream declares and disappears on its own when that window closes; a window that crosses midnight is judged in the timezone the upstream declared; when several campaigns hit the same model, only the highest-priority one is drawn. A benefit marker without an end date (such as “subscription only”) stays until upstream withdraws it. **A badge is a hint, not behaviour** — it reports the campaign and discount upstream currently advertises, and makes no choice for you. (Both regions' catalogs ship the campaign fields: read as the app, the CN `/v3/config` carries 8 promotions + 1 tier badge and the global one carries 5 + 1; the evidence and the decision rules are written up in [docs/PROMO_BADGE.md](docs/PROMO_BADGE.md).)
++- **Campaign badges on model rows** — the upstream model catalog carries campaign information (free trials, night discounts, limited-time free use, subscription-only tiers, and the like). The plugin adds **no extra request** (it reuses the catalog configuration it already fetches when refreshing models) and draws a pill badge right on the model row: the upstream supplies both the colour and the wording, and hovering shows the upstream's campaign text, its start/end dates, and its daily window (e.g. “night 23:00–7:50”). **A badge is a function of the current moment**: it shows only inside the window the upstream declares and disappears on its own when that window closes; a window that crosses midnight is judged in the timezone the upstream declared; when several campaigns hit the same model, only the highest-priority one is drawn. A benefit marker without an end date (such as “subscription only”) stays until upstream withdraws it. **A badge is a hint, not behaviour** — it reports the campaign and discount upstream currently advertises, and makes no choice for you. **The same badge now appears in the DSH model picker**: every menu row draws the identical pill after the model name and before the load icon — menu rows use the upstream's short wording ("night", "free"), the composer trigger beside the input uses the full one ("night discount", "exclusive free"); judged from the same data at the same clock, because the screen where the model is chosen is exactly where "is it free right now" matters most. (Both regions' catalogs ship the campaign fields: read as the app, the CN `/v3/config` carries 8 promotions + 1 tier badge and the global one carries 5 + 1; the evidence and the decision rules are written up in [docs/PROMO_BADGE.md](docs/PROMO_BADGE.md).)
+ - **Model load on model rows** — the upstream answers "how busy is this model right now" from a separate read-only probe (`POST /v2/chat/busy`, up to 50 ids per call, free, no account state touched). The plugin asks it once per catalog refresh and appends the level after the multiplier: `Hy4 preview · x0.29 · 极度拥堵`. **Only `busy` / `congested` / `unavailable` are drawn**: `idle` has a word but stays off the row — 7 of 20 models were idle when measured, so a badge on every row would be decoration rather than a warning; `normal` and the probe's own `unknown` draw nothing, and **"we were told nothing" is never reported as "all good"**. **The level is not persisted**: the catalog is a fact that survives a restart, a load level is a fact about that minute, so it is stamped onto the runtime catalog only and dies with the process; a failed probe logs one warning and never blocks the refresh. Measured: the probe answers byte-identically under the CLI and the app identity, the 50-id ceiling is real (62 ids → HTTP 400), and 19 models come back in 186 ms.
+ - **Queueing tells you your position** — upstream expresses a queue with three business codes (`6020` waiting, `6021` queue full, `6022` this user already at the maximum). Instead of passing along a raw upstream error, the plugin says "模型排队中：你排在第 8777 位，队列共 9021 个请求；约 7 秒后自动重试". **A queue does not trigger failover**: the line is shared platform-wide and bound to the model, so another account is handed the same position — no account-pool rotation, no extra requests burned. (The upstream's `/v2/chat/queue/status` returns an i18n KEY rather than a sentence, so the plugin never relays its `message` and always uses its own wording.) **The "resend once it is your turn" half is not implemented** — that needs the queue answer's real envelope on the OpenAI-compatible channel, and writing it unmeasured would mean code that never runs.
+ - **Tabbed settings card (accounts / models / capabilities / diagnostics)** — the card used to be a single 3,500-pixel column that mixed two things with completely different commit semantics: **operating accounts** (who is serving, how much is left, switch order, check-in log) and **editing the catalog** (ticking models, context budgets, reasoning tiers, turning thinking off). An account change takes effect on the click; a catalog change is a draft that needs Save — so the Save button often sat three screens away from the thing it saves. Now each tab does one thing, and **switching tabs neither refetches nor drops an unsaved draft** (inactive panels stay mounted and are merely `hidden`, so they also leave the accessibility tree). The third tab, Capabilities, holds the **grants**: let the plugin drive the local CodeBuddy CLI, let the model buy an image on its own, where the credit readout is drawn. Each takes effect on the click and never passes through Save, and each is expected to grow sub-options of its own (a working directory for the CLI route, a size or price cap for the image tool) — which is why they no longer share one thin strip above the account table. The fourth tab, Diagnostics, is a read-only fact table: current region, upstream host, the account actually serving (by NAME, never by id), sign-in validity, how many models the catalog holds, how many are enabled, the pool switch, and the **raw text** of the upstream's most recent error (quoted, never translated or summarised) — its only reason to exist is to be pasted into a bug report, so it contains no control that changes a setting.
+diff --git a/README.md b/README.md
+index 07c1f4a..46901d4 100644
+--- a/README.md
++++ b/README.md
+@@ -41,7 +41,7 @@
+ - **可单独关闭任一版本供应商** —— 每个 tab 右侧有一个勾选框（默认都勾选）。**取消勾选即把该供应商从 DSH 模型选择器里彻底撤掉**（不是只藏起 tab）：它的路由与「设置 → 模型」页的目录条目一并摘除，启动时也不再为它发无用请求。账号、积分、目录与勾选**全部保留**，重新勾选即完整恢复。典型用法是「我根本用不到国际版」——关掉它，让选择器干净。注意：若某会话此前选中的正是被关闭供应商的模型，该会话再调用会报 `NO_ADAPTER`，卡片会在关闭态的 tab 上明确提示这一点，不会静默失败。
+ - **设置卡片分四栏：账号 / 模型 / 能力 / 诊断** —— 原来这张卡片是一列 3000 多像素的长页，把两类互不相干的事情混排在一起：**运维账号**（谁在服务、还剩多少、切换顺序、签到日志）与**编辑目录**（勾模型、上下文预算、推理档、关闭思考）。它们连提交语义都不同——账号改动点一下即生效，目录改动是草稿、必须点保存——所以「保存」按钮常常离它要保存的东西隔着三屏。现在分栏，一栏只做一件事；**切栏既不会重新拉取，也不会丢掉未保存的目录草稿**（非活动栏留在页面里，只是通过 `hidden` 不可见，因此也不进入无障碍树）。第三栏「能力」放的是**授权类开关**——允许调用本机 CodeBuddy CLI、允许模型自主生图、积分读数显示在哪——它们点一下即生效、从不经过保存，而且每一个都留着长自己子选项的位置（CLI 的工作目录、生图的尺寸或价格上限），所以不挤在账号表格上方那一小条里。第四栏「诊断」是只读的事实表：当前区域、上游域名、真正在服务的账号名、登录有效期、目录里共几个模型、启用了几个、账号池开关，以及上游最近一次错误的**原文**（原样引用，不翻译、不概括）——这一栏存在的唯一理由就是能被整段贴进问题反馈，所以里面没有任何会改设置的控件。
+ - **模型管理** —— 从上游刷新完整模型目录，逐项勾选启用或禁用；刷新是草稿操作，点保存才生效。上游同时给出积分倍率、上下文/输出上限与推理档位；**图片输入按厂商核验表判定**：刷新时只有厂商文档明确写为原生多模态的模型才自动勾选，文档写明纯文本的不勾，**没有厂商资料的一律按「未核实」不猜**（上游的 `supportsImages` 是平台侧声明，不等于模型能看图，不参与判定）。用户仍可随时手动勾选，勾选状态保存在本地。**每个模型行还有「可关闭思考」（`off`）勾选框**：决定要不要为该模型提供「完全关闭思考」这一档位。默认由内置复核名单给出（上游声称可关闭、实测却对它返回 HTTP 400 的 9 个模型默认不勾），你可以按模型改勾/取消——**取消**用于当前不需要该档位的模型；**名单内那 9 个模型不可勾选**（行上标「拒绝 off」，悬停有说明）：该档位被勾上后不只是多一个选项，pi-ai 会把它当作**所有未指定档位请求的默认值**，压缩摘要请求正属于这一类，勾一次等于让该模型的每一次 `/compact` 都 400 / 11133（issue #83）。名单外的模型仍完全由你的勾选与自身声明决定；首次保存即写入你的勾选，之后不再重算。
+-- **模型行上的活动徽标** —— 上游的模型目录里带着活动信息（免费试用、夜间折扣、限时免费、订阅优先等），插件**不新增任何请求**（复用刷新模型时本来就会拉的那份目录配置），直接在模型行上画一枚胶囊徽标：颜色与文案都由上游给出，悬停能看到上游的活动说明、活动的起止日期与每日生效时段（例如「夜间 23:00–7:50」）。**徽标是「此刻」的函数**：活动只在它自己声明的时间窗内显示，窗口一关徽标就自己消失；跨零点的时段按上游声明的时区判断；同一个模型命中多条活动时只画优先级最高的那条。上游没给结束时间的权益标记（如「订阅优先」）则常驻，直到上游把它下架。**徽标只是提示，不改变模型行为**——它标注的是上游此刻给出的活动与折扣，不替你做选择。（两个区域的上游目录都下发活动字段：国内版按 App 身份读 `/v3/config` 时带 8 条促销 + 1 条等级标记，国际版带 5 条 + 1 条；取证与判定规则见 [docs/PROMO_BADGE.md](docs/PROMO_BADGE.md)。）
++- **模型行上的活动徽标** —— 上游的模型目录里带着活动信息（免费试用、夜间折扣、限时免费、订阅优先等），插件**不新增任何请求**（复用刷新模型时本来就会拉的那份目录配置），直接在模型行上画一枚胶囊徽标：颜色与文案都由上游给出，悬停能看到上游的活动说明、活动的起止日期与每日生效时段（例如「夜间 23:00–7:50」）。**徽标是「此刻」的函数**：活动只在它自己声明的时间窗内显示，窗口一关徽标就自己消失；跨零点的时段按上游声明的时区判断；同一个模型命中多条活动时只画优先级最高的那条。上游没给结束时间的权益标记（如「订阅优先」）则常驻，直到上游把它下架。**徽标只是提示，不改变模型行为**——它标注的是上游此刻给出的活动与折扣，不替你做选择。**同一枚徽标也出现在 DSH 的模型选择器里**：菜单每一行都在模型名之后、队列图标之前画同样的胶囊 —— 菜单行用上游的短词（「夜间」「限免」），输入框旁那个触发器用完整词（「夜间折扣」「独家限免」）；判定用的是同一份数据、同一个时钟，因为选模型的那一屏正好是最该看到「现在免费吗」的地方。（两个区域的上游目录都下发活动字段：国内版按 App 身份读 `/v3/config` 时带 8 条促销 + 1 条等级标记，国际版带 5 条 + 1 条；取证与判定规则见 [docs/PROMO_BADGE.md](docs/PROMO_BADGE.md)。）
+ - **模型行上的繁忙程度** —— 上游另有一条只读探针（`POST /v2/chat/busy`，一次最多 50 个 id，免费、不动账号状态）回答「这个模型此刻多忙」，插件在每次刷新目录时顺带问一次，把等级拼在倍率后面：`Hy4 preview · x0.29 · 极度拥堵`。**只画 `busy` / `congested` / `unavailable`**（轻微拥堵 / 极度拥堵 / 不可用）：`idle` 有词但不画——实测 20 个模型里 7 个空闲，每行都挂就成了装饰而不是警告；`normal` 与探针没回答的 `unknown` 一律不画，**「没被告知」不会被当成「一切正常」**。**等级不落盘**：目录是能活过重启的事实，负载只是那一分钟的事实，所以等级只盖在运行时目录上、随进程消失，探针失败只记一条 warn，绝不挡住目录刷新。实测这条探针在 CLI 与 App 两种身份下答案逐字节相同，50 个 id 的上限也真实存在（62 个 → HTTP 400），19 个模型 186 ms 返回。
+ - **排队时说清楚你排在第几位** —— 上游用三个业务码表达排队（`6020` 等待、`6021` 队列满、`6022` 已达上限）。撞上它们时，插件不再给一句上游报错，而是「模型排队中：你排在第 8777 位，队列共 9021 个请求。请稍后重新发送这条消息，或换一个模型」。**排队不会触发换号**：队列跟随的是模型与平台级的队伍，换个账号拿到的还是同一个位次，所以这里既不走账号池也不额外烧请求（上游 `/v2/chat/queue/status` 回的 `message` 是 i18n key 而不是人话，插件因此从不转述它，只用自己的措辞）。**排队不会自动重发，也不会被自动重试**——插件没有排队轮询循环（它需要排队答案在 OpenAI 兼容通道上的真实信封，没测到就不写），并且明确告诉宿主不要重试（`x-should-retry: false`）：一次排队在几千位之后，重试十几次也轮不到，只会把真实请求白白花掉。位次报出来，由你决定是重发还是换模型。
+ - **模型可用性测试（含冷却恢复时间）** —— 限量模型的冷却时间过去只能靠反复试错去猜。现在每个模型行有一个「测试」按钮，直接告诉你它此刻能否使用、不能用时何时恢复。**它发的是一条真实体积的请求（约 25k 输入 token）**，而不是「发个 ping 看通不通」——因为上游的限流**按请求体积触发**（实测约 20k 能过、约 30k 被拒），小请求看着正常、长对话里却可能每次都被拒，那正是「测试通过、实际被限」的来源。**恢复时间的来源**：上游的 429 **不带** `Retry-After` 响应头（也没有 `X-RateLimit-*`），但它把重置时间写在**响应体**里——`{"code":6004,"msg":"…将在 2026-09-30 02:30:30 UTC+8 重置…"}`。插件从响应体解析该时间（并按其声明的 UTC 偏移换算，不受你本机时区影响），因此卡片能直接显示「✗ 被限流 · 2026/9/30 02:30:30 之后可再用」。三处来源都没说时，插件**不编造倒计时**，如实显示「上游未给出何时恢复」。限流**不会**去借月周期包的刷新时间（那会让人为几秒的限流去等几周）。探测在后台发起，**凭据不会传到页面**；结果不写入设置，也不改变你已保存的勾选。
+diff --git a/src/client/WorkBuddyCard.tsx b/src/client/WorkBuddyCard.tsx
+index e17ca62..56fa50d 100644
+--- a/src/client/WorkBuddyCard.tsx
++++ b/src/client/WorkBuddyCard.tsx
+@@ -2178,7 +2178,12 @@ export function WorkBuddyCard({ t, settingsScope, view }: WorkBuddyCardProps & {
+                                   <span className="dsm-workbuddy-model-name">
+                                     {model.name}
+                                     {model.creditMultiplier === undefined ? null
+-                                      : <span className="dsm-workbuddy-model-name-rate">({model.creditMultiplier.toFixed(2)}x)</span>}
++                                      // The SAME token the picker shows: the label slot
++                                      // appends `x0.00` to the model name (see
++                                      // `adapter.ts`), and a card saying `(0.00x)` would
++                                      // make one number look like two. The 7px gap above
++                                      // already separates it from the name, so no dot.
++                                      : <span className="dsm-workbuddy-model-name-rate">x{model.creditMultiplier.toFixed(2)}</span>}
+                                   </span>
+                                   {/* The upstream's own promotion badge, when one
+                                       holds for this model right now. It sits NEXT
+diff --git a/src/client/WorkBuddyModelLabel.tsx b/src/client/WorkBuddyModelLabel.tsx
+index 58fa5d9..aa3595d 100644
+--- a/src/client/WorkBuddyModelLabel.tsx
++++ b/src/client/WorkBuddyModelLabel.tsx
+@@ -1,32 +1,54 @@
+ /**
+- * The load-level badge in the HOST's model picker.
++ * The HOST's model picker label: the catalog name, the upstream's promotion
++ * badge, and the load-level icon.
+  *
+  * WHY A SLOT. The host renders the model name as a plain string, so the only
+  * thing a provider can put there is a character — and a character's colour is
+  * the emoji font's business, not ours. The host therefore offers exactly one
+  * seam for this: the `conversation.input.model.label` slot, whose contract is
+  * "render non-interactive inline content such as a coloured name or badge"
+- * while the picker keeps owning clicks, focus, check marks and the rest. The
+- * shipped example is the official DeepSeek "1017" release badge — a coloured
+- * marker next to a model name — which is the same job.
++ * while the picker keeps owning clicks, focus, check marks and the accessibility
++ * text. The shipped example is the official DeepSeek "1017" release badge — a
++ * coloured marker next to a model name — which is the same job.
++ *
++ * WHY THE BADGE BELONGS HERE AT ALL. The picker is where the choice is made,
++ * and a time-boxed promotion is a choice criterion: "free until the 25th" and
++ * "half price at night" both change which row you click. The card already drew
++ * these badges, but the card is the settings surface — by the time you read
++ * them there you have already picked. The badge is not decoration added here;
++ * it is the same upstream fact, moved to the place where it can still change a
++ * decision.
+  *
+  * WHY A SEPARATE FETCH. The slot is rendered by the host, outside the plugin's
+  * card, so it cannot read the card's React state. It therefore asks the Host
+- * for the load levels itself. The levels are a fact about this minute, so the
+- * answer is cached briefly: a picker that re-fetches on every re-render would
+- * be wasteful, and a level that is a few seconds old is still true.
++ * for the snapshot itself — and asks for the SAME route the card polls
++ * (`WORKBUDDY_USAGE_PATH`), which carries both the load levels and each model's
++ * unresolved promotions. One request, both facts. The answer is cached briefly:
++ * a picker that re-fetched on every re-render would be wasteful, and a level
++ * that is a few seconds old is still true.
++ *
++ * WHY THE CLOCK IS RE-READ ON EVERY RENDER. A promotion's badge is a function
++ * of the clock (a night window opens and closes; a campaign expires). Resolving
++ * it once at fetch time and holding it would leave "夜间折扣" on the composer
++ * button the next morning — the exact overstatement `src/promo.ts` refuses to
++ * make. The snapshot is therefore fetched once and the BADGE is resolved at
++ * render time; a shared one-minute ticker re-renders the mounted labels so a
++ * window edge is picked up without one timer per model row.
+  *
+  * WHY THE HOST STILL OWNS THE NAME. The contract says to keep `model.name` as
+  * the text and render the addition beside it, so this component returns the
+- * name followed by the badge — it never replaces the name, and it renders
+- * nothing at all for a provider that is not ours.
++ * name first — it never replaces it, and it renders nothing at all for a
++ * provider that is not ours.
+  */
+ import { useEffect, useState } from 'react'
+ import type { ReactElement } from 'react'
+ import { busyIcon } from './busy-icon.tsx'
+ import type { WorkBuddyBusyLevel } from '../busy.ts'
++import type { WorkBuddyPromo } from '../promo.ts'
++import { selectPromoBadge } from '../promo.ts'
++import { promoBadgeColor, promoBadgeLabel, promoBadgeShortLabel, promoBadgeTooltip, uiLanguage } from './promo-badge.ts'
+ import { withWorkBuddyRegion, WORKBUDDY_USAGE_PATH } from '../status-paths.ts'
+-import type { WorkBuddyWebRegion } from '../status-paths.ts'
++import type { WorkBuddyWebModel, WorkBuddyWebRegion } from '../status-paths.ts'
+ 
+ /** The provider ids this plugin registers, and the region each one serves. */
+ const PROVIDER_REGIONS: ReadonlyMap<string, WorkBuddyWebRegion> = new Map([
+@@ -46,52 +68,143 @@ export function regionOfProvider(providerId: string): WorkBuddyWebRegion | undef
+   return PROVIDER_REGIONS.get(providerId)
+ }
+ 
+-/** How long a fetched level set is trusted, in milliseconds. */
++/** How long a fetched snapshot is trusted, in milliseconds. */
+ const CACHE_MS = 60_000
+ 
+-/** The levels per region, by model id, plus when each set was read. */
+-const caches = new Map<WorkBuddyWebRegion, { levels: Record<string, WorkBuddyBusyLevel>, at: number }>()
++/** How often a mounted label re-reads the clock, in milliseconds. */
++const TICK_MS = 60_000
++
++/**
++ * The two facts one label needs, as read from the Host.
++ *
++ * Both ride on the SAME usage response: `busyLevels` is per region, and each
++ * model carries its own `promos` UNRESOLVED — the badge is resolved against the
++ * clock by the renderer, not by the Host.
++ */
++interface StatusSnapshot {
++  levels: Readonly<Record<string, WorkBuddyBusyLevel>>
++  promos: Readonly<Record<string, readonly WorkBuddyPromo[]>>
++}
++
++/** The snapshot per region, plus when it was read. */
++const caches = new Map<WorkBuddyWebRegion, { snapshot: StatusSnapshot, at: number }>()
+ 
+ /**
+- * The levels, read from the Host once and reused briefly.
++ * The snapshot, read from the Host once and reused briefly.
+  *
+  * `undefined` means "not known" — the caller renders nothing rather than
+- * guessing, because a badge that claims a level the upstream never stated is
+- * worse than no badge.
++ * guessing, because a badge that claims a level or a promotion the upstream
++ * never stated is worse than no badge.
+  */
+-async function levelsNow(region: WorkBuddyWebRegion): Promise<Record<string, WorkBuddyBusyLevel> | undefined> {
++async function statusNow(region: WorkBuddyWebRegion): Promise<StatusSnapshot | undefined> {
+   const cached = caches.get(region)
+-  if (cached !== undefined && Date.now() - cached.at < CACHE_MS) return cached.levels
++  if (cached !== undefined && Date.now() - cached.at < CACHE_MS) return cached.snapshot
+   try {
+     // The answer is per REGION: the two gateways are separate catalogs with
+-    // separate load, so asking without the region would show one region's
+-    // levels on the other's models.
++    // separate load and separate promotions, so asking without the region
++    // would show one region's facts on the other's models.
+     const response = await fetch(withWorkBuddyRegion(WORKBUDDY_USAGE_PATH, region), {
+       headers: { accept: 'application/json' },
+       credentials: 'same-origin',
+     })
+     if (!response.ok) return undefined
+-    const body = await response.json() as { busyLevels?: Record<string, WorkBuddyBusyLevel> }
+-    const levels = body.busyLevels
+-    if (levels === undefined || levels === null) return undefined
+-    caches.set(region, { levels, at: Date.now() })
+-    return levels
++    const body = await response.json() as {
++      busyLevels?: Record<string, WorkBuddyBusyLevel>
++      models?: readonly WorkBuddyWebModel[]
++    }
++    // Missing levels are an empty set, not an error: the promotions often ride
++    // along on a response whose probe has not run, and losing them because the
++    // probe is cold would be a second, unrelated failure.
++    const promos: Record<string, readonly WorkBuddyPromo[]> = {}
++    for (const model of body.models ?? []) {
++      if (model.promos !== undefined) promos[model.id] = model.promos
++    }
++    const snapshot: StatusSnapshot = { levels: body.busyLevels ?? {}, promos }
++    caches.set(region, { snapshot, at: Date.now() })
++    return snapshot
+   } catch {
+     // The Host is unreachable or refused: no badge. Never a made-up one.
+     return undefined
+   }
+ }
+ 
+-/** Forget the cached levels; used by the tests. */
++/** Forget the cached snapshots; used by the tests. */
+ export function resetBusyLevelCache(): void {
+   caches.clear()
+ }
+ 
++/** One shared minute ticker, so N mounted labels cost one timer, not N. */
++const minuteTicker: { timer: ReturnType<typeof setInterval> | undefined, listeners: Set<() => void> } = {
++  timer: undefined,
++  listeners: new Set(),
++}
++
++/**
++ * Re-render the caller once a minute while it is mounted.
++ *
++ * @param listener - The callback to run at each tick.
++ * @returns The unsubscribe function, which stops the shared timer when the last
++ *          listener leaves.
++ */
++function subscribeMinute(listener: () => void): () => void {
++  minuteTicker.listeners.add(listener)
++  if (minuteTicker.timer === undefined) {
++    minuteTicker.timer = setInterval(() => {
++      for (const each of [...minuteTicker.listeners]) each()
++    }, TICK_MS)
++    // A pending interval keeps the Node event loop alive. This one exists for
++    // the UI, so it must never be the reason a test run or a CLI command hangs.
++    const handle = minuteTicker.timer as unknown as { unref?: () => void }
++    handle.unref?.()
++  }
++  return () => {
++    minuteTicker.listeners.delete(listener)
++    if (minuteTicker.listeners.size === 0 && minuteTicker.timer !== undefined) {
++      clearInterval(minuteTicker.timer)
++      minuteTicker.timer = undefined
++    }
++  }
++}
++
++/**
++ * The upstream's promotion badge, as the picker draws it.
++ *
++ * Reuses the card's chip class so the two surfaces cannot drift apart, and adds
++ * one modifier for the two things a menu row changes: the chip must fit a row
++ * that is one line wide (see `.dsm-workbuddy-model-label-promo` in the card's
++ * stylesheet), and it is the only place the full tooltip is available.
++ *
++ * @param props - The resolved promotion, and whether space is tight.
++ * @returns The chip.
++ */
++function PromoBadge(props: { promo: WorkBuddyPromo, compact: boolean }): ReactElement {
++  const { promo, compact } = props
++  const language = uiLanguage()
++  const label = compact ? promoBadgeShortLabel(promo, language) : promoBadgeLabel(promo, language)
++  const color = promoBadgeColor(promo)
++  const tooltip = promoBadgeTooltip(promo, language)
++  // A custom property cannot be written as an object literal in React's
++  // `CSSProperties` type, so the style is built as a plain record first.
++  const style: Record<string, string> | undefined = color === undefined
++    ? undefined
++    : { '--dsm-workbuddy-promo-color': color }
++  return (
++    <span
++      className="dsm-workbuddy-model-promo dsm-workbuddy-model-label-promo"
++      title={tooltip === '' ? undefined : tooltip}
++      style={style}
++    >
++      <span className="dsm-workbuddy-model-label-promo-text">{label}</span>
++    </span>
++  )
++}
++
+ /**
+  * The label for one model row in the host's picker.
+  *
+  * @param props - The host's model identity and the placement of this label.
+- * @returns The catalog name, followed by the load badge when there is one.
++ * @returns The catalog name, the promotion chip when one holds, and the load
++ *          badge when the probe reported one.
+  */
+ export function WorkBuddyModelLabel(props: {
+   provider: { id: string, name: string }
+@@ -99,38 +212,56 @@ export function WorkBuddyModelLabel(props: {
+   placement: 'trigger' | 'menu' | 'option'
+   selected: boolean
+ }): ReactElement {
+-  const { provider, model } = props
++  const { provider, model, placement } = props
+   const region = regionOfProvider(provider.id)
+   if (region === undefined) {
+     // Another provider's model: the host renders the plain name.
+     return <span>{model.name}</span>
+   }
+-  return <WorkBuddyModelLabelInner modelId={model.id} name={model.name} region={region} />
++  return <WorkBuddyModelLabelInner
++    modelId={model.id}
++    name={model.name}
++    region={region}
++    compact={placement !== 'trigger'}
++  />
+ }
+ 
+-/** The stateful half: fetches the levels, then renders the badge. */
++/** The stateful half: fetches the snapshot, then renders what holds right now. */
+ function WorkBuddyModelLabelInner(props: {
+   modelId: string
+   name: string
+   region: WorkBuddyWebRegion
++  compact: boolean
+ }): ReactElement {
+-  const { modelId, name, region } = props
+-  const [level, setLevel] = useState<WorkBuddyBusyLevel | undefined>(undefined)
++  const { modelId, name, region, compact } = props
++  const [snapshot, setSnapshot] = useState<StatusSnapshot | undefined>(undefined)
++  const [, setTick] = useState(0)
+ 
+   useEffect(() => {
+     let live = true
+-    void levelsNow(region).then(levels => {
++    void statusNow(region).then(next => {
+       // Superseded while in flight: a newer answer must not be overwritten by
+       // an older one.
+-      if (!live || levels === undefined) return
+-      setLevel(levels[modelId])
++      if (!live || next === undefined) return
++      setSnapshot(next)
+     })
+     return () => { live = false }
+   }, [modelId, region])
+ 
++  // The clock is an input to the badge, so the component has to re-read it
++  // while it is mounted. One shared timer for every label keeps an open menu
++  // with twenty rows from starting twenty intervals.
++  useEffect(() => subscribeMinute(() => setTick(count => count + 1)), [])
++
++  const level = snapshot?.levels[modelId]
++  // Resolved against NOW, not against the fetch: a night window that opened
++  // after this snapshot was cached still shows, and one that closed stops.
++  const promo = snapshot === undefined ? undefined : selectPromoBadge(snapshot.promos[modelId], Date.now())
++
+   return (
+     <span className="dsm-workbuddy-model-label">
+       <span>{name}</span>
++      {promo === undefined ? null : <PromoBadge promo={promo} compact={compact} />}
+       {level === undefined ? null : busyIcon(level, 'zh')}
+     </span>
+   )
+diff --git a/src/client/promo-badge.ts b/src/client/promo-badge.ts
+index b7db3ad..e454fc0 100644
+--- a/src/client/promo-badge.ts
++++ b/src/client/promo-badge.ts
+@@ -60,6 +60,24 @@ export function promoBadgeLabel(promo: WorkBuddyPromo, language?: string): strin
+   return badge.label
+ }
+ 
++/**
++ * The badge's wording where the chip has to fit a narrow row.
++ *
++ * The model picker's rows are one line wide and already carry the model name,
++ * the credit rate and the load icon, so a four-character label ("夜间折扣") can
++ * push the check mark out of the row. The upstream publishes a compact wording
++ * for exactly this case (`shortLabel`), and when it does not, the full label is
++ * still better than a cropped one: an ellipsis in a menu row reads as a
++ * truncated word, while the full label is at worst tight.
++ */
++export function promoBadgeShortLabel(promo: WorkBuddyPromo, language?: string): string {
++  const badge = promo.badge
++  const short = isEnglish(language)
++    ? (badge.shortLabelEn ?? badge.shortLabel)
++    : badge.shortLabel
++  return short ?? promoBadgeLabel(promo, language)
++}
++
+ /**
+  * The chip's colour, when the upstream published a usable one.
+  *
+diff --git a/src/client/styles.ts b/src/client/styles.ts
+index 4cf2500..5a9b2eb 100644
+--- a/src/client/styles.ts
++++ b/src/client/styles.ts
+@@ -293,7 +293,15 @@ export const WORKBUDDY_CARD_CSS = `
+    one the brand colour stands in. "flex:none" keeps the badge whole while the
+    model name beside it truncates with an ellipsis. The plain background comes
+    first so an engine without color-mix still gets a readable chip. */
+-.dsm-workbuddy-model-label{display:inline-flex;align-items:center;gap:4px;white-space:nowrap;vertical-align:baseline}
++.dsm-workbuddy-model-label{display:inline-flex;align-items:center;gap:5px;white-space:nowrap;vertical-align:baseline}
++/* The same chip, inside the HOST's picker. A model row there is one line wide
++   and already carries the name, the check mark and the load icon, so the chip
++   gets a hard ceiling and the TEXT inside it truncates — the chip itself must
++   stay whole, because a half-drawn pill reads as a rendering bug. "6em" at the
++   chip's 10px is about six characters: enough for "夜间折扣", not enough for a
++   label to push the row's own controls out of view. */
++.dsm-workbuddy-model-label-promo{max-width:6em;overflow:hidden}
++.dsm-workbuddy-model-label-promo-text{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+ .dsm-workbuddy-busy{flex:none;display:inline-flex;align-items:center;block-size:12px;color:var(--dsm-workbuddy-busy-color);vertical-align:-2px}
+ .dsm-workbuddy-busy svg{display:block;block-size:12px;inline-size:auto}
+ .dsm-workbuddy-model-promo{flex:none;display:inline-flex;align-items:center;padding:0 7px;border-radius:999px;font-size:10px;line-height:16px;font-weight:600;white-space:nowrap;color:var(--dsm-workbuddy-promo-color,var(--dsw-alias-brand-primary,#5686fe));background:rgba(255,255,255,.08);background:color-mix(in srgb,var(--dsm-workbuddy-promo-color,var(--dsw-alias-brand-primary,#5686fe)) 16%,transparent);border:1px solid transparent;border-color:color-mix(in srgb,var(--dsm-workbuddy-promo-color,var(--dsw-alias-brand-primary,#5686fe)) 40%,transparent)}
+diff --git a/tests/card-credits-switch.spec.tsx b/tests/card-credits-switch.spec.tsx
+index 5606bb2..77a0721 100644
+--- a/tests/card-credits-switch.spec.tsx
++++ b/tests/card-credits-switch.spec.tsx
+@@ -303,7 +303,7 @@ describe('the readout renders as preference lines, not as the pool heading\'s ex
+   const renderCapabilities = async () => {
+     const m = await renderPool(usageWithPool('cn'), { regions: { cn: {} } })
+     const cnTab = m.container.querySelectorAll('.dsm-workbuddy-tab')[0]
+-    if (cnTab !== null && !cnTab.classList.contains('dsm-workbuddy-tab-active')) {
++    if (cnTab !== undefined && !cnTab.classList.contains('dsm-workbuddy-tab-active')) {
+       await m.click(cnTab)
+     }
+     return m
+diff --git a/tests/model-label-slot.spec.tsx b/tests/model-label-slot.spec.tsx
+index bcd83eb..07be064 100644
+--- a/tests/model-label-slot.spec.tsx
++++ b/tests/model-label-slot.spec.tsx
+@@ -22,6 +22,7 @@
+ import { afterEach, describe, expect, it, vi } from 'vitest'
+ import { regionOfProvider, WorkBuddyModelLabel, resetBusyLevelCache } from '../src/client/WorkBuddyModelLabel.tsx'
+ import { renderToStaticMarkup } from 'react-dom/server'
++import { mount } from './pool-render-helpers.tsx'
+ 
+ afterEach(() => {
+   vi.unstubAllGlobals()
+@@ -114,3 +115,99 @@ describe('the model label in the host picker', () => {
+     expect(markup).not.toContain('dsm-workbuddy-busy')
+   })
+ })
++
++/** A promotion in the shape the usage route carries it in (already parsed). */
++function promo(overrides: Record<string, unknown> = {}): Record<string, unknown> {
++  return {
++    id: 'night-discount',
++    source: 'promotion',
++    modelIds: ['model-a'],
++    badge: { label: '夜间折扣', shortLabel: '夜间', color: '#009273' },
++    schedule: { timezone: 'Asia/Shanghai', daily: [{ start: '00:00', end: '24:00' }] },
++    priority: 5,
++    ...overrides,
++  }
++}
++
++/** The same usage body, with promotions on the model. */
++function usageWithPromos(promos: readonly unknown[]): Record<string, unknown> {
++  const body = usageWithLevels({ 'model-a': 'normal' })
++  return { ...body, models: [{ id: 'model-a', name: 'Model A', promos }] }
++}
++
++/**
++ * The promotion badge, in the picker.
++ *
++ * The card has drawn these badges for a while; this is the SAME upstream fact
++ * rendered where the choice is actually made. Three properties matter, and all
++ * three are about not overstating the offer:
++ *
++ * 1. It is the upstream's own wording and colour, beside the name — the host's
++ *    contract keeps `model.name` as the text.
++ * 2. It is resolved against the CLOCK at render time, not frozen when the
++ *    snapshot was fetched, so an ended campaign cannot outlive itself.
++ * 3. A narrow row gets the upstream's compact wording, because a four-character
++ *    label would push the row's own controls out.
++ */
++describe('the promotion badge in the host picker', () => {
++  it('draws the upstream\'s chip beside the name, with its own colour', async () => {
++    vi.stubGlobal('fetch', async () => ({
++      ok: true,
++      status: 200,
++      json: async () => usageWithPromos([promo()]),
++    }))
++    const view = await mount(WorkBuddyModelLabel, { ...props, placement: 'option' })
++    await view.settle()
++    const html = view.html()
++    expect(view.text()).toContain('Model A')
++    expect(view.text()).toContain('夜间')
++    // The upstream's colour reaches the chip as a custom property, which is how
++    // the shared chip class picks it up.
++    expect(html).toContain('--dsm-workbuddy-promo-color')
++    expect(html).toContain('#009273')
++    // The load icon stays: a promotion says what it costs, the icon says how
++    // busy it is, and they are different questions.
++    expect(html).toContain('dsm-workbuddy-busy')
++    // The chip comes after the name, never instead of it.
++    expect(html.indexOf('Model A')).toBeLessThan(html.indexOf('dsm-workbuddy-model-label-promo'))
++    await view.unmount()
++  })
++
++  it('prefers the compact wording in a narrow row and the full one on the trigger', async () => {
++    vi.stubGlobal('fetch', async () => ({
++      ok: true,
++      status: 200,
++      json: async () => usageWithPromos([promo()]),
++    }))
++    const row = await mount(WorkBuddyModelLabel, { ...props, placement: 'option' })
++    await row.settle()
++    expect(row.text()).toContain('夜间')
++    expect(row.text()).not.toContain('夜间折扣')
++    await row.unmount()
++
++    // The composer trigger has the width for the upstream's full wording, and
++    // it is the line the user reads without opening anything.
++    resetBusyLevelCache()
++    const trigger = await mount(WorkBuddyModelLabel, { ...props, placement: 'trigger' })
++    await trigger.settle()
++    expect(trigger.text()).toContain('夜间折扣')
++    await trigger.unmount()
++  })
++
++  it('draws NOTHING once the promotion is over', async () => {
++    vi.stubGlobal('fetch', async () => ({
++      ok: true,
++      status: 200,
++      json: async () => usageWithPromos([
++        // A campaign that ended a minute ago: `validUntil` is exclusive, so it
++        // is over at that instant. A standing badge must not survive it.
++        promo({ schedule: { timezone: 'Asia/Shanghai', validUntil: Date.now() - 60_000 } }),
++      ]),
++    }))
++    const view = await mount(WorkBuddyModelLabel, { ...props, placement: 'trigger' })
++    await view.settle()
++    expect(view.text()).toContain('Model A')
++    expect(view.html()).not.toContain('dsm-workbuddy-model-label-promo')
++    await view.unmount()
++  })
++})
