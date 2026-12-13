@@ -2486,11 +2486,12 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                     seen[key] = stamp
                     continue
                 compiler_upgraded = (
-                    status.get("state") in ("build_failed", "unsupported", "filtered_out")
+                    os.environ.get("CWCI_AUTO_REBUILD_ON_CODE_CHANGE", "0").strip().lower() in ("1", "true", "yes")
+                    and status.get("state") in ("build_failed", "unsupported", "filtered_out")
                     and not status.get("gha_prefiltered_v6")
                     and status.get("compiler") != cur_comp_ver
                 )
-                max_attempts = 2 if (status.get("engine_v6") or os.environ.get("HARDCI_ENGINE") == "gha") else 3
+                max_attempts = int(os.environ.get("CWCI_MAX_BUILD_ATTEMPTS", "1") or 1)
                 retry_due = (
                     compiler_upgraded
                     or (
@@ -2824,14 +2825,16 @@ def retryable(receipt):
     if not receipt.exists():
         return True
     r = read(receipt)
-    return r.get("state") == "evaluation_error" and r.get("attempt", 1) < 2
+    max_att = int(os.environ.get("CWCI_MAX_EVAL_ATTEMPTS", "1") or 1)
+    return r.get("state") == "evaluation_error" and r.get("attempt", 1) < max_att
 
 
 def due(receipt):
     if not receipt.exists():
         return True
     r=read(receipt)
-    return (r.get("state")=="evaluation_error" and r.get("attempt",1)<2
+    max_att = int(os.environ.get("CWCI_MAX_EVAL_ATTEMPTS", "1") or 1)
+    return (r.get("state")=="evaluation_error" and r.get("attempt",1)<max_att
             and time.time()>=r.get("finished",0)+60*2**(r.get("attempt",1)-1))
 
 
@@ -3592,7 +3595,7 @@ def execute_locked(task, agent, jobs, cli, *, expected_image=None):
                 e2e_cap = max(e2e_cap, _th_vsec_outer * 2)
             b_sec = _task_build_elapsed_sec(Path(task), default_sec=480.0)
             eval_wall_cap = max(2460, _th_vsec_outer + 60, int(e2e_cap - min(b_sec, 660.0)))
-            max_inline_tries = 1 + int(os.environ.get("CWCI_INLINE_EVAL_MAX_HOT_REPAIRS", "1") or 1)
+            max_inline_tries = 1 + int(os.environ.get("CWCI_INLINE_EVAL_MAX_HOT_REPAIRS", "0") or 0)
             for _inline_idx in range(max_inline_tries):
                 _rem_wall = int(eval_wall_cap - (time.monotonic() - eval_t0))
                 if _inline_idx > 0 and _rem_wall < 180:
@@ -3973,7 +3976,16 @@ def run_eval_queue(cli, follow, workers=6):
                         signatures[task] = stamp, package_key(task)
                 except OSError:
                     continue
-                jobs = control_jobs_for_key(campaign / "evidence" / task.name / "evaluations", signatures[task][1])
+                ev_slug_evals = campaign / "evidence" / task.name / "evaluations"
+                if ev_slug_evals.is_dir():
+                    _prior_slug_adms = [
+                        _ap for _ap in ev_slug_evals.glob("*/admission.json")
+                        if str((read(_ap) or {}).get("status") or "") not in ("", "evaluating")
+                    ]
+                    if _prior_slug_adms:
+                        reclaimable.append((cfg, cfg["image"], accepted.exists()))
+                        continue
+                jobs = control_jobs_for_key(ev_slug_evals, signatures[task][1])
                 task_repo[jobs] = pair[0]
                 if cfg.get("engine_v6"):
                     task_images[jobs] = cfg["image"]
@@ -3983,9 +3995,7 @@ def run_eval_queue(cli, follow, workers=6):
                 admission = jobs / "admission.json"
                 if admission.exists():
                     adm_status = str(read(admission).get("status", ""))
-                    policy_mtime = Path(__file__).stat().st_mtime_ns
-                    if ((adm_status == "historical_diagnostic_mismatch" and admission.stat().st_mtime_ns < policy_mtime)
-                            or (adm_status.endswith("_execution_error") and any(retryable(p) for p in existing))):
+                    if adm_status.endswith("_execution_error") and any(retryable(p) for p in existing):
                         admission.unlink(missing_ok=True)
                 if (cfg.get("developer_task") or cfg.get("engine") == "gha-runner") and existing and not any(retryable(p) for p in existing):
                     if not admission.exists() or max(p.stat().st_mtime_ns for p in existing) > admission.stat().st_mtime_ns:
