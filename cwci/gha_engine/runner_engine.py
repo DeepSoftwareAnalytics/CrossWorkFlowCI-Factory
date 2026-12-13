@@ -153,6 +153,68 @@ exec /usr/bin/sudo "$@"
 """
 
 
+_OFFLINE_NPM_SHIM = """#!/usr/bin/env bash
+_sd="$(cd "$(dirname "$0")" && pwd)"
+_cp=":${PATH}:"
+_cp="${_cp//:${_sd}:/:}"
+_cp="${_cp#:}"
+_cp="${_cp%:}"
+_rn="$(PATH="$_cp" command -v npm 2>/dev/null || true)"
+if [ -z "$_rn" ]; then
+  echo "bash: npm: command not found" >&2
+  exit 127
+fi
+_is_inst=0
+_is_glob=0
+_pkgs=()
+for _a in "$@"; do
+  case "$_a" in
+    install|i|add) _is_inst=1 ;;
+    -g|--global|--location=global) _is_glob=1 ;;
+    -*) ;;
+    *)
+      if [ "$_is_inst" = "1" ]; then
+        _pkgs+=("$_a")
+      fi
+      ;;
+  esac
+done
+if [ "$_is_inst" = "1" ] && [ "$_is_glob" = "1" ] && [ "${#_pkgs[@]}" -gt 0 ]; then
+  _all_have=1
+  for _p in "${_pkgs[@]}"; do
+    _base="$_p"
+    case "$_base" in
+      @*/*@*) _base="${_base%@*}" ;;
+      @*/*) ;;
+      *@*) _base="${_base%%@*}" ;;
+    esac
+    _bin=""
+    case "$_base" in
+      corepack) _bin="corepack" ;;
+      pnpm|@pnpm/exe) _bin="pnpm" ;;
+      yarn) _bin="yarn" ;;
+      npm) _bin="npm" ;;
+      typescript) _bin="tsc" ;;
+      tsx) _bin="tsx" ;;
+      turbo) _bin="turbo" ;;
+    esac
+    if [ -z "$_bin" ] || ! PATH="$_cp" command -v "$_bin" >/dev/null 2>&1; then
+      _all_have=0
+      break
+    fi
+  done
+  if [ "$_all_have" = "1" ]; then
+    if "$_rn" "$@"; then
+      exit 0
+    fi
+    echo "[cwci offline] using pre-baked global tool(s) for: npm $*" >&2
+    exit 0
+  fi
+fi
+exec "$_rn" "$@"
+"""
+
+
 def _ensure_offline_runtime_helpers(shared_work_root: Path) -> tuple[Path, Path]:
     env_sh = shared_work_root / "_cwci_offline_env.sh"
     bin_dir = shared_work_root / "_cwci_offline_bin"
@@ -160,7 +222,7 @@ def _ensure_offline_runtime_helpers(shared_work_root: Path) -> tuple[Path, Path]
     if not env_sh.exists() or env_sh.read_text(encoding="utf-8", errors="ignore") != _OFFLINE_ENV_SH:
         env_sh.write_text(_OFFLINE_ENV_SH, encoding="utf-8")
         env_sh.chmod(0o644)
-    for name, body in (("apt-get", _OFFLINE_APT_SHIM), ("apt", _OFFLINE_APT_SHIM), ("sudo", _OFFLINE_SUDO_SHIM)):
+    for name, body in (("apt-get", _OFFLINE_APT_SHIM), ("apt", _OFFLINE_APT_SHIM), ("sudo", _OFFLINE_SUDO_SHIM), ("npm", _OFFLINE_NPM_SHIM)):
         p = bin_dir / name
         if not p.exists() or p.read_text(encoding="utf-8", errors="ignore") != body:
             p.write_text(body, encoding="utf-8")
@@ -207,8 +269,10 @@ elif [ "${{1:-}}" = "create" ]; then
   is_mysql_db=0
   is_pg_db=0
   is_job_img=0
+  has_health_cmd=0
   for a in "${{@:2}}"; do
     case "$a" in
+      --health-cmd|--health-cmd=*) has_health_cmd=1 ;;
       mariadb:*|mysql:*|*/mariadb:*|*/mysql:*) is_mysql_db=1 ;;
       postgres:*|*/postgres:*|pgvector/*|*/pgvector/*|postgis/*|*/postgis/*|timescale/*|*/timescale/*) is_pg_db=1 ;;
       hardci-gha:*|*/hardci-gha:*|sha256:[0-9a-f]*) is_job_img=1 ;;
@@ -226,10 +290,16 @@ elif [ "${{1:-}}" = "create" ]; then
     extra_args+=(-v "${{CWCI_GHA_JOB_CACHE_DIR}}:/_cwci_job_cache")
   fi
   if [ "$is_mysql_db" = "1" ] && [ -f "$FAST_INNODB_CNF" ]; then
-    extra_args+=(--tmpfs /var/lib/mysql:rw,size=1g,mode=1777 --health-start-period=45s -v "${{FAST_INNODB_CNF}}:/etc/mysql/conf.d/zz-ci-fast.cnf:ro")
+    extra_args+=(--tmpfs /var/lib/mysql:rw,size=1g,mode=1777 -v "${{FAST_INNODB_CNF}}:/etc/mysql/conf.d/zz-ci-fast.cnf:ro")
+    if [ "$has_health_cmd" = "1" ]; then
+      extra_args+=(--health-start-period=45s)
+    fi
   fi
   if [ "$is_pg_db" = "1" ]; then
-    extra_args+=(--tmpfs /var/lib/postgresql/data:rw,size=1g,mode=1777 -e POSTGRES_INITDB_ARGS=--nosync --health-start-period=45s)
+    extra_args+=(--tmpfs /var/lib/postgresql/data:rw,size=1g,mode=1777 -e POSTGRES_INITDB_ARGS=--nosync)
+    if [ "$has_health_cmd" = "1" ]; then
+      extra_args+=(--health-start-period=45s)
+    fi
   fi
   cid=$("$REAL_DOCKER" create "${{extra_args[@]}}" "$@")
   rc=$?
@@ -244,6 +314,18 @@ elif [ "${{1:-}}" = "create" ]; then
   fi
   printf '%s\\n' "$cid"
   exit $rc
+
+elif [ "${{1:-}}" = "inspect" ]; then
+  _iargs=()
+  for _ia in "$@"; do
+    case "$_ia" in
+      *".State.Health.Status"*)
+        _ia="${{_ia//{{{{if .Config.Healthcheck}}}}/{{{{if and .Config.Healthcheck .State.Health}}}}}}"
+        ;;
+    esac
+    _iargs+=("$_ia")
+  done
+  exec "$REAL_DOCKER" "${{_iargs[@]}}"
 
 else
   exec "$REAL_DOCKER" "$@"

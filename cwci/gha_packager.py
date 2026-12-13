@@ -2358,6 +2358,15 @@ def _job_hazard(job: dict, wf_default_shell: str = "") -> str | None:
         step_shell = str(step.get("shell") or "").strip()
         if re.match(r"^(?:pwsh|powershell|cmd)(?:\s|$)", step_shell, re.I):
             return f"unsupported_shell:{step_shell.split()[0]}"
+        coe = step.get("continue-on-error")
+        is_coe = (coe is True) or (str(coe or "").strip().lower() == "true")
+        raw_run = str(step.get("run", ""))
+        if not is_coe and raw_run:
+            for seg in raw_run.splitlines():
+                seg_s = seg.strip()
+                if seg_s and not seg_s.startswith("#") and "||" not in seg_s:
+                    if re.search(r"\b(?:pnpm|npm|yarn\s+npm|cargo)\s+audit\b|\bpip-audit\b", seg_s):
+                        return "live_cve_audit"
         action = str(step.get("uses", ""))
         fields.append(action)
         if action.lower().startswith("actions/github-script@"):
@@ -2424,6 +2433,17 @@ def _detect_prebuild_job_offline_unrunnable(
         for step in steps:
             if not isinstance(step, dict):
                 continue
+            raw_run = str(step.get("run") or "")
+            if "paraglide-js" in raw_run or "inlang" in raw_run or "build:i18n" in raw_run or "web-test-code-quality" in raw_run:
+                for side_dir in ("wrong", "right"):
+                    base_d = dest / side_dir
+                    if base_d.is_dir():
+                        for inl_p in base_d.glob("**/project.inlang/settings.json"):
+                            try:
+                                if "https://cdn.jsdelivr.net/" in inl_p.read_text(encoding="utf-8", errors="ignore"):
+                                    return "inlang_live_cdn_plugin"
+                            except OSError:
+                                pass
             uses = str(step.get("uses") or "").strip()
             with_cfg = step.get("with") if isinstance(step.get("with"), dict) else {}
             if uses.lower().startswith("actions/checkout"):
@@ -4389,6 +4409,29 @@ if [ -d /root/.cache/uv ] && [ ! -L /root/.cache/uv ]; then
 fi
 ln -sfn /opt/eco-cache/uv /root/.cache/uv
 ln -sfn /root/.cache/pnpm /_rec/xdg/pnpm
+if [ -x /usr/local/bin/uv ] && [ ! -e /usr/local/bin/uv.cwci-real ] && [ "$(head -c 2 /usr/local/bin/uv 2>/dev/null || true)" != "#!" ]; then
+  mv /usr/local/bin/uv /usr/local/bin/uv.cwci-real
+fi
+if [ -x /usr/local/bin/uv.cwci-real ]; then
+  cat > /usr/local/bin/uv <<'CWCI_UV_EARLY_SHIM'
+#!/bin/sh
+if [ "${{UV_OFFLINE:-}}" = "1" ]; then
+  export UV_FIND_LINKS="${{UV_FIND_LINKS:-/opt/wheels}}"
+  export UV_LINK_MODE="${{UV_LINK_MODE:-symlink}}"
+  case "${{1:-}}" in
+    sync|run)
+      if [ -f uv.lock ] || [ -f ../uv.lock ] || [ -f ../../uv.lock ]; then
+        export UV_FROZEN="${{UV_FROZEN:-1}}"
+      else
+        unset UV_FROZEN
+      fi
+      ;;
+  esac
+fi
+exec /usr/local/bin/uv.cwci-real "$@"
+CWCI_UV_EARLY_SHIM
+  chmod 755 /usr/local/bin/uv 2>/dev/null || true
+fi
 cat > /opt/harbor-cgroup-cpus.cjs <<'CWCI_EARLY_NODE_CPUS_CJS'
 const os = require('node:os');
 try {{
@@ -4535,6 +4578,8 @@ CWCI_CURL_UV_OFFLINE_SHIM
 fi
 if [ -x /usr/local/bin/uv ] && [ ! -e /usr/local/bin/uv.cwci-real ] && [ "$(head -c 2 /usr/local/bin/uv 2>/dev/null || true)" != "#!" ]; then
   mv /usr/local/bin/uv /usr/local/bin/uv.cwci-real
+fi
+if [ -x /usr/local/bin/uv.cwci-real ]; then
   cat > /usr/local/bin/uv <<'CWCI_UV_OFFLINE_SHIM'
 #!/bin/sh
 if [ "${{UV_OFFLINE:-}}" = "1" ]; then
@@ -6446,6 +6491,8 @@ CWCI_CURL_UV_OFFLINE_SHIM
 fi
 if [ -x /usr/local/bin/uv ] && [ ! -e /usr/local/bin/uv.cwci-real ] && [ "$(head -c 2 /usr/local/bin/uv 2>/dev/null || true)" != "#!" ]; then
   mv /usr/local/bin/uv /usr/local/bin/uv.cwci-real
+fi
+if [ -x /usr/local/bin/uv.cwci-real ]; then
   cat > /usr/local/bin/uv <<'CWCI_UV_OFFLINE_SHIM'
 #!/bin/sh
 if [ "${{UV_OFFLINE:-}}" = "1" ]; then
@@ -7121,6 +7168,8 @@ CWCI_CURL_UV_OFFLINE_SHIM
 fi
 if [ -x /usr/local/bin/uv ] && [ ! -e /usr/local/bin/uv.cwci-real ] && [ "$(head -c 2 /usr/local/bin/uv 2>/dev/null || true)" != "#!" ]; then
   mv /usr/local/bin/uv /usr/local/bin/uv.cwci-real
+fi
+if [ -x /usr/local/bin/uv.cwci-real ]; then
   cat > /usr/local/bin/uv <<'CWCI_UV_OFFLINE_SHIM'
 #!/bin/sh
 if [ "${{UV_OFFLINE:-}}" = "1" ]; then
