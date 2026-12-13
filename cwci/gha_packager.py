@@ -9732,23 +9732,51 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
                     if _ord:
                         _causal_jobs[_wfk] = _ord
                 if _causal_jobs:
+                    # Preserve multi-job / cross-workflow regression siblings!
+                    # Keep all historically failing jobs + `needs:` DAG (`_causal_jobs`), AND retain offline-verified
+                    # Linux sibling regression jobs (`lint/typecheck/check/build/unit-test` from `stripped_jobs` / `raw_gha_jobs`,
+                    # excluding `_pub_drag_re` and `dropped_sibling_jobs`) up to `max_total_jobs` (default 5) so multi-job
+                    # and multi-workflow CI regression checks are preserved within the 15-min fast budget.
+                    _max_multi_jobs = int(os.environ.get("CWCI_GHA_MAX_KEPT_JOBS", "5") or 5)
+                    _dropped_map = {
+                        wk: set(bl or ())
+                        for wk, bl in ((receipt.get("dropped_sibling_jobs") or {}).items())
+                    }
+                    _cur_cnt = sum(len(v) for v in _causal_jobs.values())
+                    # Pass 1: retain light lint/typecheck/check/vet/clippy siblings, then core test/build siblings across workflows
+                    _pub_core_sib_re = re.compile(
+                        r"(?:^|[-_\s/()])(?:test|tests|unit|pytest|vitest|jest|rust|go|python|node|spec|build|compile)(?:$|[-_\s/()])",
+                        re.I,
+                    )
+                    for _pass_re in (_pub_light_re, _pub_core_sib_re):
+                        if _cur_cnt >= _max_multi_jobs:
+                            break
+                        for _wfk, _jl in stripped_jobs.items():
+                            _bad_set = _dropped_map.get(_wfk, set())
+                            for _sj in _jl:
+                                if _cur_cnt >= _max_multi_jobs:
+                                    break
+                                if _sj in _bad_set or _pub_drag_re.search(_sj):
+                                    continue
+                                if _sj in (_causal_jobs.get(_wfk) or ()):
+                                    continue
+                                if _pass_re.search(_sj):
+                                    _causal_jobs.setdefault(_wfk, []).append(_sj)
+                                    _cur_cnt += 1
+                    # Also check `raw_gha_jobs` light siblings if still single-job
+                    if _cur_cnt < 2:
+                        for _wfk, _jl in raw_gha_jobs.items():
+                            _bad_set = _dropped_map.get(_wfk, set())
+                            for _sj in _jl:
+                                if _cur_cnt >= _max_multi_jobs:
+                                    break
+                                if _sj in _bad_set or _pub_drag_re.search(_sj):
+                                    continue
+                                if _sj not in (_causal_jobs.get(_wfk) or ()) and _pub_light_re.search(_sj):
+                                    _causal_jobs.setdefault(_wfk, []).append(_sj)
+                                    _cur_cnt += 1
                     stripped_jobs = _causal_jobs
             if stripped_jobs:
-                has_pub_svc = bool(
-                    receipt.get("service_image_overrides")
-                    or row.get("has_service_sidecar")
-                    or row.get("services")
-                )
-                if len(stripped_jobs) == 1 and sum(len(v) for v in stripped_jobs.values()) == 1 and not has_pub_svc:
-                    wf0 = next(iter(stripped_jobs))
-                    opt_cands = [
-                        j for j in (raw_gha_jobs.get(wf0) or ())
-                        if j not in stripped_jobs[wf0]
-                        and _pub_light_re.search(j)
-                        and not _pub_drag_re.search(j)
-                    ]
-                    if opt_cands:
-                        stripped_jobs[wf0] = stripped_jobs[wf0] + [opt_cands[0]]
                 raw_gha_jobs = stripped_jobs
         eff_gha_wfs = [w for w in (receipt.get("gha_workflows") or []) if w in raw_gha_jobs] or list(raw_gha_jobs.keys())
         _kept_job_cnt = sum(len(v) for v in raw_gha_jobs.values() if isinstance(v, list))
