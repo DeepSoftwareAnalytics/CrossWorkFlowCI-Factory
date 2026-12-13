@@ -2095,6 +2095,98 @@ jobs:
                     gha_packager._job_hazard({"runs-on": "ubuntu-latest", "steps": [{"run": "cargo +nightly miri test"}]})
                 )
 
+    def test_v1007_fast_entry_sh_and_offline_shims_bash_and_python_syntax(self):
+        import ast, inspect, subprocess, tempfile
+        from pathlib import Path
+        from cwci import gha_packager, packager
+        from cwci.gha_engine import runner_engine
+
+        # 1) UNIVERSAL_GHA_TEST_SH must pass bash -n and its embedded python heredoc must compile cleanly
+        subprocess.run(["bash", "-n"], input=gha_packager.UNIVERSAL_GHA_TEST_SH, text=True, check=True)
+        _, _, heredoc_rest = gha_packager.UNIVERSAL_GHA_TEST_SH.partition("<<'CWCI_VERIFY_PY'\n")
+        heredoc_py, _, _ = heredoc_rest.partition("\nCWCI_VERIFY_PY\n")
+        self.assertTrue(heredoc_py.strip())
+        compile(heredoc_py, "<UNIVERSAL_GHA_TEST_SH_PY>", "exec")
+
+        # 2) Extract fast_entry_sh AST literal from _run_direct_gha_verifier_trial and verify ZERO single quotes
+        # inside python3 -c '...', valid bash -n, valid python compile, and valid bash -n on generated shims!
+        fn_src = inspect.getsource(packager._run_direct_gha_verifier_trial)
+        tree = ast.parse("def _w():\n" + "\n".join("    " + l for l in fn_src.splitlines()))
+        fast_entry_node = None
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name) and tgt.id == "fast_entry_sh":
+                        fast_entry_node = node.value
+                        break
+        self.assertIsNotNone(fast_entry_node)
+        # Replace JoinedStr f-string segment (pass_ot_flag) with "1" to evaluate full bash script string
+        parts = []
+        values = fast_entry_node.elts if isinstance(fast_entry_node, ast.Tuple) else [fast_entry_node]
+        def _eval_str(n):
+            if isinstance(n, ast.Constant) and isinstance(n.value, str):
+                return n.value
+            if isinstance(n, ast.JoinedStr):
+                out = []
+                for v in n.values:
+                    out.append(v.value if isinstance(v, ast.Constant) else "1")
+                return "".join(out)
+            raise AssertionError(f"unexpected AST node in fast_entry_sh: {ast.dump(n)}")
+        fast_sh = _eval_str(fast_entry_node)
+        subprocess.run(["bash", "-n"], input=fast_sh, text=True, check=True)
+        marker_start = "python3 -c '"
+        marker_end = "' --spec \"$SPEC_P\""
+        self.assertIn(marker_start, fast_sh)
+        self.assertIn(marker_end, fast_sh)
+        py_payload = fast_sh.split(marker_start, 1)[1].split(marker_end, 1)[0]
+        self.assertNotIn("'", py_payload, "Single quote inside fast_entry_sh python3 -c '...' breaks bash quoting!")
+        compile(py_payload, "<fast_entry_sh_py>", "exec")
+
+        # Execute the shim-patching helpers from py_payload in an isolated namespace on a temp EnginePaths
+        with tempfile.TemporaryDirectory() as tmp:
+            sw = Path(tmp) / "sw"
+            shim_d = Path(tmp) / "shim"
+            sw.mkdir()
+            shim_d.mkdir()
+            ep = runner_engine.EnginePaths(
+                runner_client=Path(tmp) / "Runner.Client",
+                tarballs_dir=Path(tmp) / "tb",
+                mirrors_dir=Path(tmp) / "mir",
+                shim_dir=shim_d,
+                fast_innodb_shared_path=sw / "fast.cnf",
+                shared_work_root=sw,
+                node20_dir=Path(tmp) / "node20",
+            )
+            py_no_main = py_payload.replace("vf_m.main()", "None")
+            orig_env = runner_engine._OFFLINE_ENV_SH
+            orig_h = runner_engine._ensure_offline_runtime_helpers
+            orig_s = runner_engine.ensure_airgap_docker_shim
+            orig_n = runner_engine.normalize_repo_workflows
+            orig_r = runner_engine.run_workflows_airgapped
+            try:
+                exec(compile(py_no_main, "<fast_entry_exec>", "exec"), {})
+                shim_path = runner_engine.ensure_airgap_docker_shim(ep)
+                shim_txt = shim_path.read_text(encoding="utf-8")
+                self.assertIn("elif [ \"${1:-}\" = \"start\" ]; then", shim_txt)
+                self.assertIn("elif [ \"${1:-}\" = \"inspect\" ]; then", shim_txt)
+                pnpm_txt = (sw / "_cwci_offline_bin" / "pnpm").read_text(encoding="utf-8")
+                self.assertIn("grep -q \"#!\"", pnpm_txt)
+                for sh_file in [
+                    shim_path,
+                    sw / "_cwci_offline_env.sh",
+                    sw / "_cwci_offline_bin" / "bun",
+                    sw / "_cwci_offline_bin" / "pnpm",
+                    sw / "_cwci_offline_bin" / "npm",
+                ]:
+                    self.assertTrue(sh_file.is_file(), f"missing {sh_file}")
+                    subprocess.run(["bash", "-n", str(sh_file)], check=True)
+            finally:
+                runner_engine._OFFLINE_ENV_SH = orig_env
+                runner_engine._ensure_offline_runtime_helpers = orig_h
+                runner_engine.ensure_airgap_docker_shim = orig_s
+                runner_engine.normalize_repo_workflows = orig_n
+                runner_engine.run_workflows_airgapped = orig_r
+
 
 if __name__ == "__main__":
     import unittest
