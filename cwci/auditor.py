@@ -1839,6 +1839,19 @@ def pair_in_runtime_shard(row: dict, policy: dict | None) -> bool:
     if not isinstance(policy, dict) or row.get("force_local_shard"):
         return True
     try:
+        host_shard_total = int(os.environ.get("HARDCI_SHARD_TOTAL", "1") or "1")
+    except (TypeError, ValueError):
+        host_shard_total = 1
+    if host_shard_total > 1:
+        repo_cf = str(row.get("repository") or "").strip().casefold()
+        is_shared_prio = bool(row.get("kickoff_priority")) or (
+            bool(repo_cf) and repo_cf in hard_priority_repos(policy)
+        )
+        if not is_shared_prio:
+            # Non-priority repos are already partitioned exclusively at the repository level
+            # by core.repo_in_shard(repo); applying an orthogonal pair hash would orphan 50% of pairs.
+            return core.repo_in_shard(repo_cf)
+    try:
         total = int(policy.get("pair_shard_total") or 0)
         idx = int(policy.get("pair_shard_index") or 0)
     except (TypeError, ValueError):

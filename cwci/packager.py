@@ -2260,9 +2260,11 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
             failed_adm_counts = _scan_failed_admission_counts(STORE)
             quarantine_after = int(os.environ.get("CWCI_QUARANTINE_AFTER_EVAL_FAILURES", "4") or 0)
             pending_rows = []
+            prio_set_all = hard_priority_repos(hard_policy)
             for row in _load_build_ready_rows(STORE):
                 is_salvage = bool(row.get("salvage_override"))
-                if not is_salvage and not row.get("kickoff_priority") and not core.repo_in_shard(row["repository"]):
+                is_shared_prio = bool(row.get("kickoff_priority")) or row["repository"].casefold() in prio_set_all
+                if not is_salvage and not is_shared_prio and not core.repo_in_shard(row["repository"]):
                     continue
                 _hf_v2_b = os.environ.get("CWCI_HARD_FUNNEL_V2", "").strip().lower() in ("1", "true", "yes")
                 _default_min_l = "35" if _hf_v2_b else "80"
@@ -2304,7 +2306,8 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                         or len(row.get("workflows") or ()) >= 2
                         or row.get("has_service_sidecar")
                         or (_np_tl == 0 and _np_ntl >= 80)
-                        or (_np_ntf >= 5 and _np_ntl >= 180)
+                        or (_np_ntf >= 4 and _np_ntl >= 80)
+                        or (_np_ntf >= 3 and _np_ntl >= 180)
                     ):
                         continue
                 key = pair_key(row)
