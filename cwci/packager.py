@@ -2561,11 +2561,14 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                         sibling_ready_cache.get(x[0]["repository"]) for x in eligible_now
                     )
                     small_build_prio = os.environ.get("CWCI_SMALL_IMAGE_000_PRIORITY", "1").strip().lower() not in ("0", "false", "no")
+                    is_rescue_priority = int(r.get("kickoff_priority", 1000) or 1000) < 0
                     return (
                         active_repos.get(repo_name, 0) >= repo_cap,
                         bool(item[5]),
-                        bool(is_heavy) if (small_build_prio and has_fast_pending) else False,
+                        not is_rescue_priority,
+                        bool(is_heavy) if (small_build_prio and (has_fast_pending or is_rescue_priority)) else False,
                         (not has_warm_sib) if has_any_sib_eligible else False,
+                        int(r.get("kickoff_priority", 1000) or 1000) if is_rescue_priority else 0,
                         priority_000_ladder,
                         min_cat_active > 0 if (cats and not allow_dual_warm_chain and not is_pure_000) else False,
                         not is_hard_priority if not is_pure_000 else False,
@@ -4086,6 +4089,7 @@ def run_eval_queue(cli, follow, workers=6):
                 proven_zero_set = proven_zero_reward_repos()
                 candidates.sort(key=lambda item: (
                     not _sibling_started(item),
+                    task_priorities.get(item[2], 1000) >= 0,
                     (0 if _task_img_gb(Path(item[4])) <= 2.5 else (1 if _task_img_gb(Path(item[4])) <= max_fast_gb else 2)) if small_first else 0,
                     round(_task_img_gb(Path(item[4])), 1) if small_first else 0.0,
                     int(_task_build_elapsed_sec(Path(item[4]), default_sec=300.0) // 120) if small_first else 0,
