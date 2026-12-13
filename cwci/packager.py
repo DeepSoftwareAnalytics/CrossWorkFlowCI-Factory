@@ -3073,7 +3073,7 @@ def _run_direct_gha_verifier_trial(
         pass
     e2e_budget_sec = int(os.environ.get("CWCI_TASK_E2E_BUDGET_SEC", "1200") or 1200)
     b_elapsed = _task_build_elapsed_sec(task_p, default_sec=480.0)
-    rem_e2e_sec = max(240, int(e2e_budget_sec - min(b_elapsed, 840.0) - 45))
+    rem_e2e_sec = max(540, int(e2e_budget_sec - min(b_elapsed, 600.0) - 45))
     if max_wall_sec is not None:
         rem_e2e_sec = max(180, min(rem_e2e_sec, int(max_wall_sec)))
     ver_timeout = int(
