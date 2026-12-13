@@ -2724,14 +2724,21 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                     build_eco_tier = sibling_ready_cache[_eco_key] if prio_gpr else 0
                     is_rescue_priority = int(r.get("kickoff_priority", 1000) or 1000) < 0
                     in_own_shard = pair_in_runtime_shard(r, hard_policy)
+                    is_light_000_front = (
+                        not is_heavy
+                        and build_eco_tier <= 1
+                        and (priority_000_ladder <= 3 or is_pure_000 or is_proven_zero or is_fast_000_gene)
+                    )
                     return (
                         active_repos.get(repo_name, 0) >= repo_cap,
-                        not in_own_shard and not is_rescue_priority and not has_warm_sib and build_eco_tier > 0 and priority_000_ladder > 1,
+                        not in_own_shard and not is_rescue_priority and not has_warm_sib and not is_light_000_front and build_eco_tier > 0 and priority_000_ladder > 1,
                         bool(item[5]),
+                        not is_rescue_priority and not is_light_000_front,
+                        priority_000_ladder if is_light_000_front else 99,
                         build_eco_tier,
                         not is_rescue_priority,
                         bool(is_heavy) if (small_build_prio and (has_fast_pending or is_rescue_priority)) else False,
-                        (not has_warm_sib) if has_any_sib_eligible else False,
+                        (not has_warm_sib) if (has_any_sib_eligible and not is_light_000_front) else False,
                         int(r.get("kickoff_priority", 1000) or 1000) if is_rescue_priority else 0,
                         priority_000_ladder,
                         min_cat_active > 0 if (cats and not allow_dual_warm_chain and not is_pure_000) else False,
@@ -4358,6 +4365,7 @@ def run_eval_queue(cli, follow, workers=6):
                 proven_zero_set = proven_zero_reward_repos()
                 candidates.sort(key=lambda item: (
                     not _sibling_started(item),
+                    _small_000_eval_rank(Path(item[4])) if small_first else 0,
                     _eval_eco_tier(Path(item[4])),
                     task_priorities.get(item[2], 1000) >= 0,
                     task_priorities.get(item[2], 1000) if task_priorities.get(item[2], 1000) < 0 else 0,

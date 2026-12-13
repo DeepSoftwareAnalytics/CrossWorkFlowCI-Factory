@@ -4920,15 +4920,19 @@ if find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*
 fi
 if [ -f /_rec/repo/uv.lock ] && command -v uv >/dev/null; then
   cd /_rec/repo || exit 1
-  if grep -qF '[tool.uv.workspace]' pyproject.toml 2>/dev/null; then
-    [ -x /opt/venv/bin/python ] && UV_OFFLINE=0 timeout 120 uv sync --python /opt/venv/bin/python --locked --all-packages --all-groups || true
-    for _uvpy in $(grep -rhoE '3\\.(11|12|13|14)' .github/workflows 2>/dev/null | sort -u | head -n 3); do
-      UV_OFFLINE=0 timeout 120 uv sync --python "$_uvpy" --locked --all-packages --all-groups --no-install-project || true
-    done
-  fi
+  [ -x /opt/venv/bin/python ] && (UV_OFFLINE=0 timeout 150 uv sync --python /opt/venv/bin/python --locked --all-packages --all-extras --all-groups --no-install-project || UV_OFFLINE=0 timeout 150 uv sync --python /opt/venv/bin/python --all-extras --all-groups --no-install-project || true)
+  UV_OFFLINE=0 timeout 150 uv sync --locked --all-packages --all-extras --all-groups --no-install-project || UV_OFFLINE=0 timeout 150 uv sync --all-extras --all-groups --no-install-project || true
+  for _uvpy in $(grep -rhoE '3\\.(11|12|13)' .github/workflows 2>/dev/null | sort -u | head -n 2); do
+    UV_OFFLINE=0 timeout 120 uv sync --python "$_uvpy" --all-extras --all-groups --no-install-project || true
+  done
   if grep -rq 'lowest-direct' .github 2>/dev/null && [ -x /opt/venv/bin/python ]; then
     UV_OFFLINE=0 timeout 120 uv sync --python /opt/venv/bin/python --resolution lowest-direct || true
   fi
+elif [ -f /_rec/repo/pyproject.toml ] && command -v python3 >/dev/null; then
+  mkdir -p /opt/wheels
+  for _ex in ".[dev]" ".[test]" ".[tests]" ".[ci]"; do
+    (cd /_rec/repo && timeout 90 python3 -m pip download --find-links /opt/wheels -d /opt/wheels --no-build-isolation "$_ex" >/dev/null 2>&1 || true)
+  done
 fi
 if find /_rec/repo -maxdepth 5 -name schema.prisma -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
   mkdir -p /root/.cache/prisma
