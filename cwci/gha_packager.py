@@ -9448,7 +9448,10 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
             df_body = f"FROM {tag}\nWORKDIR /app\nCOPY ci_context /ci_context\nRUN chmod -R a-w /ci_context\n"
         else:
             df_body = f"FROM {tag}\nWORKDIR /app\n"
-            (staging / "environment" / ".dockerignore").write_text("*\n", encoding="utf-8")
+            (staging / "environment" / ".dockerignore").write_text(
+                "*\n!Dockerfile\n!codex*\n!offline_ci_failure.log\n!ci_context\n!ci_context/**\n",
+                encoding="utf-8",
+            )
         (staging / "environment" / "Dockerfile").write_text(df_body, encoding="utf-8")
 
         # Solution
