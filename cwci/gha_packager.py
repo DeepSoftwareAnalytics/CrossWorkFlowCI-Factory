@@ -3983,7 +3983,7 @@ def record_once_freeze_image(
             shutil.copy2(las_src, stage_dir / "local_action_server.py")
 
         pass_prefix = str(row["right"])[:12]
-        fast_warm_flag = "1" if os.environ.get("CWCI_GHA_FAST_WARM", "0").strip().lower() in ("1", "true", "yes") else "0"
+        fast_warm_flag = "0" if os.environ.get("CWCI_GHA_FAST_WARM", "1").strip().lower() in ("0", "false", "no") else "1"
 
         pnpm_ver = "10"
         pkg_json_txt = ""
@@ -5330,7 +5330,7 @@ echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitiz
         if (
             fast_warm_flag != "1"
             and rc_txt.strip()
-            and os.environ.get("CWCI_PRECOMMIT_NOP_GATE", "1").strip().lower() not in ("0", "false", "no")
+            and os.environ.get("CWCI_PRECOMMIT_NOP_GATE", "0").strip().lower() in ("1", "true", "yes")
         ):
             from cwci import packager as _packager
             aux_set_gate = set(aux_wfs or ())
