@@ -1753,30 +1753,31 @@ def _detect_pure_000_signal(dest: Path, row: dict, est_jobs: int) -> tuple[bool,
 
     bonus = 0.0
     is_pure = False
-    # Archetype 2: Cross-Job upload-artifact -> download-artifact clean-room consumer (monty, verdaccio 1/0/0, rollup)
-    if has_artifact_chain and (multi_jobs or est_jobs >= 2) and nt_files >= 4 and nt_lines >= 95:
+    small_000_mode = os.environ.get("CWCI_SMALL_IMAGE_000_PRIORITY", "1").strip().lower() not in ("0", "false", "no")
+    # Archetype 2 (Type 3): Cross-Job upload-artifact -> download-artifact clean-room consumer (verdaccio, monty, rollup)
+    if has_artifact_chain and (multi_jobs or est_jobs >= 2) and nt_files >= 3 and nt_lines >= 80:
         is_pure = True
-        bonus += 75.0
-    # Archetype 1: 1-2 shot heavy compile / large matrix systems (monty, kividb, tokio, openraft, gpui-kit, infinity)
-    if is_heavy and (multi_jobs or est_jobs >= 2) and nt_files >= 4 and nt_lines >= 100:
-        is_pure = True
-        bonus += 65.0
-    # Archetype 4: 4+ orthogonal CI gates seesaw (graphile/crystal 0/0/0)
-    if ((est_jobs >= 4 or len(row.get("workflows") or ()) >= 2) and (has_seesaw_gate or nt_files >= 6) and nt_files >= 4 and nt_lines >= 120):
+        bonus += 85.0 if not is_heavy else 45.0
+    # Archetype 1: Heavy compile systems only prioritized when NOT in small-image sprint (except compact <6GB Rust like monty/uiua/zizmor)
+    if is_heavy and not small_000_mode and (multi_jobs or est_jobs >= 2) and nt_files >= 4 and nt_lines >= 100:
         is_pure = True
         bonus += 65.0
-    # Archetype 5: Non-DB sandbox-unrunnable / hand-edit-only CI contracts (cross-OS/arch, multi-runtime matrix, cluster/VM/ABI codegen)
-    if has_non_db_unrunnable and (multi_jobs or est_jobs >= 2) and nt_files >= 4 and nt_lines >= 95:
+    # Archetype 4 (Type 4): 4+ orthogonal CI gates / multi-workflow seesaw (graphile/crystal 0/0/0, iii-hq/iii, nexent)
+    if ((est_jobs >= 3 or len(row.get("workflows") or ()) >= 2) and (has_seesaw_gate or nt_files >= 5) and nt_files >= 3 and nt_lines >= 90):
         is_pure = True
-        bonus += 65.0
-    # Archetype 3 Multi-Layer 0/0/0 Upgrade: CI sidecar + multi-layer >=6F/180L (or t_lines==0 / disjoint>=0.5 across >=5F/140L)
+        bonus += 80.0 if not is_heavy else 40.0
+    # Archetype 5 (Type 5): Non-DB sandbox-unrunnable / hand-edit-only CI contracts (cross-OS/arch, multi-runtime matrix, compiler/WASM/ABI codegen)
+    if has_non_db_unrunnable and (multi_jobs or est_jobs >= 2) and nt_files >= 3 and nt_lines >= 80:
+        is_pure = True
+        bonus += 75.0 if not is_heavy else 40.0
+    # Archetype 3 (Types 1 & 2): DB / Redis / MQ / Auth sidecar + multi-layer core source fix (sea-orm, river, fastmcp)
     if has_svc and (
-        (nt_files >= 6 and nt_lines >= 180)
-        or (t_lines == 0 and nt_files >= 5 and nt_lines >= 140)
-        or (disjoint >= 0.5 and nt_files >= 5 and nt_lines >= 140)
+        (nt_files >= 4 and nt_lines >= 120)
+        or (t_lines == 0 and nt_files >= 3 and nt_lines >= 90)
+        or (disjoint >= 0.45 and nt_files >= 3 and nt_lines >= 90)
     ):
         is_pure = True
-        bonus += 60.0
+        bonus += 80.0 if not is_heavy else 40.0
     # Deep zero-test multi-job cross-layer refactor (no test hint in diff + >=5F/160L + disjoint>=0.5)
     if t_lines == 0 and (multi_jobs or est_jobs >= 3) and nt_files >= 5 and nt_lines >= 160 and disjoint >= 0.45:
         is_pure = True
