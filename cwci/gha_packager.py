@@ -9716,7 +9716,7 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
             "cov" in str(j).lower() or "sanitize" in str(j).lower()
             for jl in raw_gha_jobs.values() if isinstance(jl, list) for j in jl
         )
-        _def_vsec = 1800 if (_kept_job_cnt >= 2 and _is_heavy_rust_or_cov) else (1200 if _kept_job_cnt >= 2 else 900)
+        _def_vsec = int(os.environ.get("CWCI_DEFAULT_VERIFIER_TIMEOUT_SEC", "1800") or 1800)
         _inner_vsec = max(
             _def_vsec,
             int(_rep_ovr.get("verifier_timeout_sec") or 0),

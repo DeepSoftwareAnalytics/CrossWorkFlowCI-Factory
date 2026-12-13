@@ -3138,7 +3138,7 @@ def _run_direct_gha_verifier_trial(
         fast_spec_doc = dict(spec_doc)
         spec_changed = False
         cur_tsec = int(fast_spec_doc.get("timeout_sec") or 0)
-        if cur_tsec <= 0 or cur_tsec > max_inner_sec:
+        if cur_tsec != max_inner_sec:
             fast_spec_doc["timeout_sec"] = max_inner_sec
             spec_changed = True
         if (
