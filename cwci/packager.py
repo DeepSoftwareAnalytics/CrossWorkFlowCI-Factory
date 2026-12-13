@@ -3576,7 +3576,8 @@ def execute_locked(task, agent, jobs, cli):
             )
         else:
             eff_max_ver_sec = MAX_VERIFIER_SEC
-        if ver_sec is not None and ver_sec > eff_max_ver_sec:
+        _exc_str = str(payload.get("exception") or "").lower()
+        if (ver_sec is not None and ver_sec > eff_max_ver_sec) or ("timed out" in _exc_str or "timeoutexpired" in _exc_str):
             payload["state"] = "verifier_exceeded_15m_budget"
         elif trial.get("finished_at") and not payload["exception"] and reward in (0, 1):
             payload["state"] = "scored"
