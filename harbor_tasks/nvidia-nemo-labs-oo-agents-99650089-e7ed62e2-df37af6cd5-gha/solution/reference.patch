@@ -1,0 +1,1900 @@
+diff --git a/docs/model-configuration.md b/docs/model-configuration.md
+index 77818dd..5a88de5 100644
+--- a/docs/model-configuration.md
++++ b/docs/model-configuration.md
+@@ -114,7 +114,10 @@ automatic checks if you later want to test the endpoint.
+ **New default: text-only.** Previously attachments were forwarded without an
+ explicit declaration. Existing multimodal entries and direct Python clients
+ must opt in to keep sending media; no model names, catalogue metadata, endpoint
+-responses or successful probes enable inputs automatically.
++responses or unrequested probes enable inputs implicitly. In Connect's explicitly
++approved **TEST** mode, successful generated-media self-reports add permissions
++to the reviewed list before saving; the library's probe results alone never
++mutate declarations. See [Connect media setup](model-connect.md#choose-media-inputs-during-setup).
+ 
+ ```yaml
+ models:
+diff --git a/packages/nooa-cli/src/nooa_cli/commands/_connect_wizard.py b/packages/nooa-cli/src/nooa_cli/commands/_connect_wizard.py
+index d88734f..359fef6 100644
+--- a/packages/nooa-cli/src/nooa_cli/commands/_connect_wizard.py
++++ b/packages/nooa-cli/src/nooa_cli/commands/_connect_wizard.py
+@@ -55,6 +55,7 @@ class WizardState:
+     levels: Any = None
+     levels_file: Any = None
+     media_inputs: Any = None
++    inherit_media_inputs: bool = False
+     test_media_inputs: Any = None
+     model: Any = None
+     no_catalogue: Any = None
+@@ -795,7 +796,22 @@ def configure_media_inputs(state: WizardState) -> bool:
+     if state.media_inputs is not None:
+         state.media_inputs = prompts.parse_media_inputs(state.media_inputs)
+         return True
+-    previous = validate_media_inputs((state.editing or {}).get("media_inputs"))
++    previous_entry = state.editing or (
++        (state.data or {}).get("models", {}).get(state.alias) if state.alias else None
++    )
++    previous = ()
++    if previous_entry and state.model and state.api_style:
++        route = connect.plan(
++            state.alias or "candidate",
++            state.model,
++            state.api_style,
++            state.endpoint,
++            state.api_key_env or "",
++            existing_entry=previous_entry,
++        ).entry
++        previous = validate_media_inputs(route["media_inputs"])
++    elif state.editing:
++        previous = validate_media_inputs(state.editing.get("media_inputs"))
+     if state.test_media_inputs is not None:
+         state.test_media_inputs = prompts.parse_media_inputs(state.test_media_inputs)
+     elif not state.yes and state.approval == "all":
+@@ -807,6 +823,9 @@ def configure_media_inputs(state: WizardState) -> bool:
+             return True
+     if state.test_media_inputs:
+         # Retesting is evidence collection, not permission revocation.
++        # Resolve again after model/interface selection; this list is the menu
++        # preview, not permission to forward to a subsequently changed route.
++        state.inherit_media_inputs = True
+         state.media_inputs = list(previous)
+         view.line(
+             "Selected media tests: "
+@@ -814,12 +833,23 @@ def configure_media_inputs(state: WizardState) -> bool:
+             + ". Uses the approved token budget."
+         )
+     else:
++        state.inherit_media_inputs = bool(state.yes)
+         state.media_inputs = list(previous) if state.yes else prompts.choose_media_inputs(previous)
+     return True
+ 
+ 
+ def configure_checks(state: WizardState) -> bool:
+     """Configure checks; return False when the user cancels."""
++    if state.media_inputs is None or state.inherit_media_inputs:
++        previous = connect.plan(
++            state.alias or "candidate",
++            state.model,
++            state.api_style,
++            state.endpoint,
++            state.api_key_env,
++            existing_entry=state.existing,
++        ).entry
++        state.media_inputs = previous["media_inputs"]
+     if state.levels_file and (state.levels or state.reasoning_template):
+         raise click.UsageError("Use either --levels-file or --reasoning-template with --levels.")
+     state.patches = None
+diff --git a/packages/nooa-cli/tests/test_connect_coderabbit_budget.py b/packages/nooa-cli/tests/test_connect_coderabbit_budget.py
+new file mode 100644
+index 0000000..6022105
+--- /dev/null
++++ b/packages/nooa-cli/tests/test_connect_coderabbit_budget.py
+@@ -0,0 +1,58 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# SPDX-License-Identifier: Apache-2.0
++"""Local skipped media must not create wizard insufficient-budget warnings."""
++
++from dataclasses import replace
++
++import httpx
++import pytest
++from nooa_cli.commands import _connect_wizard as wizard
++
++from nooa.unifiedllm import connect
++from tests.unifiedllm.connect.connect_http import mock_http, response_body
++
++
++@pytest.mark.parametrize("style", ["responses", "anthropic"])
++def test_local_media_skips_do_not_warn_or_consume_budget(monkeypatch, capsys, style):
++    """Exercise wizard display/execution without saving config or live calls."""
++    sent = []
++    mock_http(
++        monkeypatch,
++        lambda request: sent.append(request) or httpx.Response(200, json=response_body(style)),
++    )
++    proposal = connect.plan(
++        "local",
++        "model",
++        style,
++        "https://api.test/v1",
++        "",
++        reply_tokens=1000,
++        test_media_inputs=["audio", "video"],
++        budget_tokens=3024,
++    )
++    state = wizard.WizardState(
++        api_key="fake",
++        proposal=connect.refresh_plan(proposal),
++        approval="all",
++        media_inputs=[],
++        test_media_inputs=["audio", "video"],
++        interface_spent=0,
++        yes=True,
++    )
++    state.remaining_estimate = state.proposal.token_estimate
++    assert wizard.run_checks(state)
++    output = capsys.readouterr()
++    assert "approved budget is too small" not in output.err + output.out
++    assert len(sent) == 2
++    assert state.result.entry["provenance"]["tokens_charged_to_budget"] == 3024
++    for kind in ("audio", "video"):
++        assert (
++            state.result.entry["provenance"]["probes"]["media:" + kind]["outcome"] == "not_probed"
++        )
++    assert "Audio input: Skipped" in output.out and "Video input: Skipped" in output.out
++    # A genuinely insufficient runnable budget still warns.
++    state.proposal = replace(proposal, budget_tokens=3023)
++    state.remaining_estimate = state.proposal.token_estimate
++    assert wizard.run_checks(state)
++    output = capsys.readouterr()
++    assert "approved budget is too small" in output.err + output.out
+diff --git a/packages/nooa-cli/tests/test_connect_media_onboarding.py b/packages/nooa-cli/tests/test_connect_media_onboarding.py
+index 7694792..7121380 100644
+--- a/packages/nooa-cli/tests/test_connect_media_onboarding.py
++++ b/packages/nooa-cli/tests/test_connect_media_onboarding.py
+@@ -20,6 +20,7 @@ from tests.unifiedllm.connect.connect_http import mock_http, response_body
+ 
+ @pytest.fixture(autouse=True)
+ def isolated(monkeypatch, tmp_path):
++    monkeypatch.setenv("NOOA_CONNECT_TEST_API_KEY", "offline-dummy")
+     monkeypatch.setenv("NEMO_OO_USER_DIR", str(tmp_path / "user"))
+     monkeypatch.setenv("NEMO_OO_PROJECT_DIR", str(tmp_path / "project"))
+     monkeypatch.setattr(llm_config, "llm_config_chain", lambda: [])
+@@ -35,7 +36,7 @@ def options(path):
+         "--api-style",
+         "chat",
+         "--api-key-env",
+-        "",
++        "NOOA_CONNECT_TEST_API_KEY",
+         "--no-catalogue",
+         "--max-tokens",
+         "1000",
+@@ -255,6 +256,8 @@ def test_stage_plan_preview_media_and_check_save_roundtrip(monkeypatch, tmp_path
+     calls = fake_http(monkeypatch)
+     base = [
+         "model",
++        "--api-key-env",
++        "NOOA_CONNECT_TEST_API_KEY",
+         "--endpoint",
+         "https://api.test/v1",
+         "--api-style",
+@@ -288,7 +291,12 @@ def test_stage_plan_preview_media_and_check_save_roundtrip(monkeypatch, tmp_path
+ 
+ 
+ def test_library_existing_entry_declarations_preserved_when_omitted():
+-    original = {"media_inputs": ["audio", "video"]}
++    original = {
++        "model_name": "openai/model",
++        "api_style": "chat",
++        "api_base": "https://api.test/v1",
++        "media_inputs": ["audio", "video"],
++    }
+     assert connect.plan(
+         "local", "model", "chat", "https://api.test/v1", "", existing_entry=original
+     ).entry["media_inputs"] == ["audio", "video"]
+@@ -312,7 +320,7 @@ def test_edit_retest_preserves_prior_permissions_even_if_not_passed(
+         "model_name": "openai/model",
+         "api_style": "chat",
+         "api_base": "https://api.test/v1",
+-        "api_key_env": "",
++        "api_key_env": "NOOA_CONNECT_TEST_API_KEY",
+         "media_inputs": ["image", "audio", "video"],
+         "max_tokens": 1000,
+     }
+@@ -355,7 +363,7 @@ def test_guided_edit_all_formats_retains_prior_declarations(
+         "model_name": "openai/model",
+         "api_style": "chat",
+         "api_base": "https://api.test/v1",
+-        "api_key_env": "",
++        "api_key_env": "NOOA_CONNECT_TEST_API_KEY",
+         "media_inputs": ["audio", "video"],
+         "max_tokens": 1000,
+     }
+@@ -424,7 +432,7 @@ def test_http_failure_displays_effective_setting_without_changing_evidence(
+                             "model_name": "openai/model",
+                             "api_style": "chat",
+                             "api_base": "https://api.test/v1",
+-                            "api_key_env": "",
++                            "api_key_env": "NOOA_CONNECT_TEST_API_KEY",
+                             "max_tokens": 1000,
+                             "media_inputs": previous,
+                         }
+@@ -553,7 +561,7 @@ def test_final_review_can_disable_retained_enabled_failed_input(monkeypatch, tmp
+                         "model_name": "openai/model",
+                         "api_style": "chat",
+                         "api_base": "https://api.test/v1",
+-                        "api_key_env": "",
++                        "api_key_env": "NOOA_CONNECT_TEST_API_KEY",
+                         "max_tokens": 1000,
+                         "media_inputs": ["image"],
+                     }
+@@ -675,7 +683,7 @@ def test_typed_test_all_failed_video_permission_is_accurate(
+                             "api_style": "chat",
+                             "client_type": "completion",
+                             "api_base": "https://api.test/v1",
+-                            "api_key_env": "",
++                            "api_key_env": "NOOA_CONNECT_TEST_API_KEY",
+                             "max_tokens": 1000,
+                             "media_inputs": previous,
+                         }
+@@ -759,7 +767,7 @@ def test_typed_media_stage_json_acceptance_and_native_validation(
+             "--api-style",
+             "chat",
+             "--api-key-env",
+-            "",
++            "NOOA_CONNECT_TEST_API_KEY",
+             "--max-tokens",
+             "1000",
+             "--budget-tokens",
+@@ -828,7 +836,7 @@ def test_test_all_boolean_access_summary_and_retained_permissions(monkeypatch, t
+                             "model_name": "openai/model",
+                             "api_style": "chat",
+                             "api_base": "https://api.test/v1",
+-                            "api_key_env": "",
++                            "api_key_env": "NOOA_CONNECT_TEST_API_KEY",
+                             "max_tokens": 1000,
+                             "media_inputs": previous,
+                         }
+@@ -876,3 +884,62 @@ def test_test_all_boolean_access_summary_and_retained_permissions(monkeypatch, t
+         )
+         == 4
+     )
++
++
++@pytest.mark.parametrize(
++    "change,flag,expected",
++    [
++        (None, None, ["image", "pdf"]),
++        (None, "", []),
++        ("model", None, []),
++        ("endpoint", None, []),
++        ("api-style", None, []),
++    ],
++)
++def test_ordinary_yes_reconnect_route_local_omission(monkeypatch, tmp_path, change, flag, expected):
++    path = tmp_path / "models.yaml"
++    entry = {
++        "model_name": "openai/model",
++        "api_style": "chat",
++        "api_base": "https://api.test/v1",
++        "api_key_env": "NOOA_CONNECT_TEST_API_KEY",
++        "media_inputs": ["image", "pdf"],
++        "max_tokens": 1000,
++    }
++    path.write_text(yaml.safe_dump({"models": {"local": entry}}))
++    args = options(path) + ["--yes", "--no-probe"]
++    if change == "model":
++        args[0] = "other"
++    elif change:
++        key = "--" + change
++        args[args.index(key) + 1] = "https://other.test/v1" if change == "endpoint" else "responses"
++    if flag is not None:
++        args += ["--media-inputs", flag]
++    result = CliRunner().invoke(command, args)
++    assert result.exit_code == 0, result.output
++    assert yaml.safe_load(path.read_text())["models"]["local"]["media_inputs"] == expected
++
++
++@pytest.mark.parametrize("answer", ['{"value":false}', "invalid"])
++def test_ordinary_yes_reconnect_failed_retest_retains_permissions(monkeypatch, tmp_path, answer):
++    fake_http(monkeypatch, answer)
++    path = tmp_path / "models.yaml"
++    path.write_text(
++        yaml.safe_dump(
++            {
++                "models": {
++                    "local": {
++                        "model_name": "openai/model",
++                        "api_style": "chat",
++                        "api_base": "https://api.test/v1",
++                        "api_key_env": "NOOA_CONNECT_TEST_API_KEY",
++                        "media_inputs": ["image", "pdf"],
++                        "max_tokens": 1000,
++                    }
++                }
++            }
++        )
++    )
++    result = CliRunner().invoke(command, options(path) + ["--yes", "--test-media-inputs", "image"])
++    assert result.exit_code == 0, result.output
++    assert yaml.safe_load(path.read_text())["models"]["local"]["media_inputs"] == ["image", "pdf"]
+diff --git a/src/nooa/config/model_config.py b/src/nooa/config/model_config.py
+index 8bb8f1e..09d29e2 100644
+--- a/src/nooa/config/model_config.py
++++ b/src/nooa/config/model_config.py
+@@ -20,7 +20,7 @@ from typing import Any
+ 
+ from pydantic import BaseModel, ConfigDict
+ 
+-from nooa.unifiedllm.media_inputs import MediaInputs
++from nooa.media_inputs import MediaInputs
+ 
+ 
+ class ModelConfig(BaseModel):
+diff --git a/src/nooa/media_inputs.py b/src/nooa/media_inputs.py
+new file mode 100644
+index 0000000..4168511
+--- /dev/null
++++ b/src/nooa/media_inputs.py
+@@ -0,0 +1,88 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# SPDX-License-Identifier: Apache-2.0
++"""Explicit, route-local media permissions; no discovery or payload inspection."""
++
++from collections.abc import Mapping
++from typing import Annotated, Any, Literal
++
++from pydantic import BeforeValidator
++
++MediaInput = Literal["image", "audio", "video", "pdf"]
++
++
++def validate_media_inputs(value: Any) -> tuple[MediaInput, ...]:
++    """Absent/null/empty is text-only; reject strings, unknowns and duplicates."""
++    if value is None:
++        return ()
++    if not isinstance(value, (list, tuple)):
++        raise ValueError("media_inputs must be a list of image, audio, video, pdf")
++    if any(
++        not isinstance(item, str) or item not in {"image", "audio", "video", "pdf"}
++        for item in value
++    ):
++        raise ValueError("media_inputs values must be image, audio, video, pdf")
++    if len(set(value)) != len(value):
++        raise ValueError("media_inputs must not contain duplicates")
++    return tuple(value)
++
++
++MediaInputs = Annotated[tuple[MediaInput, ...], BeforeValidator(validate_media_inputs)]
++
++_KINDS = {
++    "image_url": "image",
++    "input_image": "image",
++    "image": "image",
++    "input_audio": "audio",
++    "audio": "audio",
++    "output_audio": "audio",
++    "video_url": "video",
++    "input_video": "video",
++    "video": "video",
++    "file": "file",
++    "input_file": "file",
++    "document": "file",
++}
++
++
++def _mime(block: Mapping[str, Any]) -> str | None:
++    # Compare ALL documented hints/data URLs: a PDF label must not hide a
++    # conflicting Word data URL. Unknown bytes are never fetched or decoded.
++    nodes = [block]
++    kind = block.get("type")
++    keys = {
++        "image_url": ("image_url",),
++        "image": ("source",),
++        "video_url": ("video_url",),
++        "video": ("source",),
++        "input_audio": ("input_audio",),
++        "audio": ("source",),
++        "file": ("file",),
++        "document": ("source",),
++    }.get(kind, ())
++    for key in keys:
++        if isinstance(block.get(key), Mapping):
++            nodes.append(block[key])
++    hints = set()
++    for node in nodes:
++        for key in ("mime_type", "media_type", "format"):
++            value = node.get(key)
++            if isinstance(value, str) and "/" in value:
++                hints.add(value.lower())
++        for key in ("url", "file_data", "image_url", "file_url", "video_url"):
++            value = node.get(key)
++            if isinstance(value, str) and value.startswith("data:"):
++                hints.add(value[5:].split(";", 1)[0].split(",", 1)[0].lower())
++    return next(iter(hints)) if len(hints) == 1 else "conflicting/unsupported" if hints else None
++
++
++def attachment_kind(block: Mapping[str, Any]) -> str | None:
++    """Known wire kinds; PDF requires exactly application/pdf, not a suffix/id."""
++    kind = _KINDS.get(block.get("type"))
++    if kind is None:
++        return None
++    mime = _mime(block)
++    if kind == "file":
++        return "pdf" if mime == "application/pdf" else "file"
++    if mime is not None and not mime.startswith(kind + "/"):
++        return "file"  # mismatched declarations never broaden permissions
++    return kind
+diff --git a/src/nooa/runtime/media_capture.py b/src/nooa/runtime/media_capture.py
+index 5f8df64..be9f277 100644
+--- a/src/nooa/runtime/media_capture.py
++++ b/src/nooa/runtime/media_capture.py
+@@ -20,7 +20,11 @@ import contextvars
+ import io
+ from typing import Any
+ 
+-from nooa.unifiedllm.media_inputs import MediaInputs, attachment_kind, validate_media_inputs
++from nooa.media_inputs import MediaInputs, attachment_kind, validate_media_inputs
++
++
++class MediaPermissionError(ValueError):
++    """An attachment is disabled or has contradictory known category metadata."""
+ 
+ 
+ class _MediaBuffer:
+@@ -47,14 +51,14 @@ class _MediaBuffer:
+         kind = attachment_kind(block)
+         if self.media_inputs is not None and kind is not None and kind not in self.media_inputs:
+             if kind == "file":
+-                raise ValueError(
++                raise MediaPermissionError(
+                     "Cannot show file: only PDF files with MIME type application/pdf are "
+                     "supported as file input. Use a PDF and enable media_inputs: [pdf] in "
+                     "this model's llm_config.yaml entry (include any other inputs you want "
+                     "to keep), or select PDF with nooa connect. For a Python client pass "
+                     'media_inputs=["pdf"]. Only enable types your endpoint supports.'
+                 )
+-            raise ValueError(
++            raise MediaPermissionError(
+                 f"Cannot show {kind}: {kind} input is not enabled for the current model. "
+                 f"Add media_inputs: [{kind}] to this model's llm_config.yaml entry "
+                 "(include any other inputs you want to keep), or select it with nooa connect. "
+@@ -88,6 +92,20 @@ def media_to_content_block(media: Any) -> dict[str, Any]:
+     if not isinstance(media, Media):
+         raise TypeError(f"Expected Media (Image/Audio/Video/File), got {type(media).__name__}")
+ 
++    # Validate known metadata before lossy Audio/URL Video conversion. No
++    # byte sniffing or URL fetching; File retains the PDF-only filter policy.
++    if isinstance(media, (Image, Audio, Video)):
++        kind = media.modality
++        metadata = {
++            "type": {"image": "input_image", "audio": "input_audio", "video": "input_video"}[kind],
++            "media_type": media.media_type,
++            "url": media.data_url,
++        }
++        if attachment_kind(metadata) != kind:
++            raise MediaPermissionError(
++                f"Cannot show {kind}: known MIME metadata does not match its media category"
++            )
++
+     if isinstance(media, Image):
+         image_url_dict: dict[str, Any] = {"url": media.data_url}
+         # Add format hint — used by Anthropic/Bedrock/Vertex AI, ignored by OpenAI
+diff --git a/src/nooa/strategies/prefill.py b/src/nooa/strategies/prefill.py
+index 0988bd9..dd3bc8f 100644
+--- a/src/nooa/strategies/prefill.py
++++ b/src/nooa/strategies/prefill.py
+@@ -160,7 +160,17 @@ class InspectInputsPrefill:
+             code_lines.append(f'print(f"\\n{param} ({{type({param}).__name__}}):")')
+             # Auto-show Media parameters (images, audio, files) so the LLM perceives them
+             if _is_media(call.kwargs.get(param)):
+-                code_lines.append(f"show({param})")
++                # Recover only automatic attachment policy denial, not arbitrary
++                # errors or explicit user show() calls.
++                code_lines.extend(
++                    [
++                        "from nooa.runtime.media_capture import MediaPermissionError as _PrefillMediaPermissionError",
++                        "try:",
++                        f"    show({param})",
++                        "except _PrefillMediaPermissionError as _prefill_media_error:",
++                        '    print(f"[Attachment not inspected: {_prefill_media_error}]")',
++                    ]
++                )
+             else:
+                 # Honor per-parameter spec() overrides from Annotated metadata.
+                 p_spec = call.param_specs.get(param, {})
+diff --git a/src/nooa/unifiedllm/connect/__init__.py b/src/nooa/unifiedllm/connect/__init__.py
+index 74b1548..859c7f7 100644
+--- a/src/nooa/unifiedllm/connect/__init__.py
++++ b/src/nooa/unifiedllm/connect/__init__.py
+@@ -793,8 +793,34 @@ def entry_warnings(entry: dict) -> list[str]:
+     return warnings
+ 
+ 
++def same_media_route(previous: dict, entry: dict) -> bool:
++    """Permissions belong to the normalized model/endpoint/interface, not credentials."""
++
++    def route(value):
++        style = value.get("api_style") or (
++            "responses" if value.get("client_type") == "responses" else "chat"
++        )
++        endpoint = value.get("api_base")
++        if not endpoint or not value.get("model_name"):
++            return None
++        endpoint = normalize_endpoint(endpoint)
++        if style == "anthropic":
++            endpoint = endpoint.removesuffix("/v1")
++        return (
++            value["model_name"],
++            endpoint,
++            style,
++            value.get("client_type", "responses" if style == "responses" else "completion"),
++        )
++
++    old = route(previous)
++    return old is not None and old == route(entry)
++
++
+ def configured_reply_cap(entry: dict, level: str | None = None) -> int:
+     """The saved request cap, optionally replaced by a selected reasoning level."""
++    if level is None:
++        level = entry.get("reasoning_level")
+     settings = entry.get("reasoning_levels", {}).get(level, {})
+     return next((settings[k] for k in REPLY_CAP_KEYS if k in settings), entry["max_tokens"])
+ 
+@@ -811,11 +837,10 @@ def refresh_plan(proposal: ConnectPlan) -> ConnectPlan:
+     for probe in proposal.probes:
+         body = deepcopy(probe.body)
+         if probe.uses_configured_cap:
+-            settings = (
+-                entry.get("reasoning_levels", {}).get(probe.name.removeprefix("level:"), {})
+-                if probe.name.startswith("level:")
+-                else {}
++            level = (
++                probe.name[6:] if probe.name.startswith("level:") else entry.get("reasoning_level")
+             )
++            settings = entry.get("reasoning_levels", {}).get(level, {})
+             body.update(settings)
+             cap = configured_reply_cap(
+                 entry, probe.name[6:] if probe.name.startswith("level:") else None
+@@ -830,7 +855,9 @@ def refresh_plan(proposal: ConnectPlan) -> ConnectPlan:
+                 probe, body=body, token_estimate=probe.input_reservation + cap, timeout_seconds=120
+             )
+         probes.append(probe)
+-    estimate = sum(p.token_estimate for p in probes)
++    # Skips stay reviewable with full per-probe reservations/caps so removing a
++    # skip later cannot bypass execution budget or approved-cap checks.
++    estimate = sum(p.token_estimate for p in probes if not p.skip_reason)
+     if proposal.session_checks:
+         from ._session import reply_budget
+ 
+@@ -894,19 +921,15 @@ def plan(
+     vendor = "anthropic" if api_style == "anthropic" else "openai"
+     entry: dict[str, Any] = {
+         "model_name": f"{vendor}/{model}",
+-        "media_inputs": list(
+-            validate_media_inputs(
+-                existing_entry.get("media_inputs")
+-                if media_inputs is None and existing_entry
+-                else media_inputs
+-            )
+-        ),
++        "media_inputs": list(validate_media_inputs(media_inputs)),
+         "client_type": "responses" if api_style == "responses" else "completion",
+         "api_style": api_style,
+         # The Messages runtime adds /v1/messages; Chat/Responses expect an API base.
+         "api_base": api_base.removesuffix("/v1") if api_style == "anthropic" else api_base,
+         "api_key_env": api_key_env,
+     }
++    if media_inputs is None and existing_entry and same_media_route(existing_entry, entry):
++        entry["media_inputs"] = list(validate_media_inputs(existing_entry.get("media_inputs")))
+     provenance: dict[str, Any] = {
+         "probes": {},
+         "requests_accepted": [],
+@@ -1095,8 +1118,13 @@ def plan(
+             rates = [float(catalogue["pricing"][key]) for key in ("prompt", "completion")]
+             if all(math.isfinite(rate) and rate >= 0 for rate in rates):
+                 price = (
+-                    sum(probe.input_reservation for probe in probes) * rates[0]
+-                    + sum(probe.token_estimate - probe.input_reservation for probe in probes)
++                    sum(probe.input_reservation for probe in probes if not probe.skip_reason)
++                    * rates[0]
++                    + sum(
++                        probe.token_estimate - probe.input_reservation
++                        for probe in probes
++                        if not probe.skip_reason
++                    )
+                     * rates[1]
+                 )
+         except (ValueError, TypeError, KeyError):
+@@ -1144,6 +1172,13 @@ async def _run_probe(alias: str, entry: dict, probe: Probe, api_key: str | None)
+                 params.pop(key, None)
+         # A level can set the cap itself; do not pass a conflicting override.
+         params["reasoning_level"] = label
++    elif selected := entry.get("reasoning_level"):
++        settings = entry.get("reasoning_levels", {}).get(selected, {})
++        for key in settings:
++            params.pop(key, None)
++        if REPLY_CAP_KEYS & settings.keys():
++            for key in REPLY_CAP_KEYS:
++                params.pop(key, None)
+     client = client_from_config(
+         alias,
+         {**entry, "media_inputs": [probe.name[6:]]} if probe.name.startswith("media:") else entry,
+@@ -1160,13 +1195,19 @@ async def _run_probe(alias: str, entry: dict, probe: Probe, api_key: str | None)
+     output_settings_sent = []
+     response_status = []
+     reply_evidence = {}
++    schema_carrier = None
++    schema_completed = False
++    schema_value = None
+     send_started = False
+ 
+     async def capture_status(response):
++        nonlocal schema_completed, schema_value
+         response_status.append(response.status_code)
+         if typed_media_check and response.is_success:
+             # Keep envelope facts even when native schema validation fails.
+-            # Never parse/score the answer here or retain provider reply text.
++            # Do not score access or retain reply text. Only correlate a schema
++            # carrier with the exact requested output contract; native Predict
++            # still has to validate and return that same boolean.
+             await response.aread()
+             try:
+                 body = response.json()
+@@ -1185,6 +1226,19 @@ async def _run_probe(alias: str, entry: dict, probe: Probe, api_key: str | None)
+                     finish = choice.get("finish_reason")
+                     final = choice.get("message", {}).get("content")
+                 elif body.get("type") == "message":
++                    blocks = body.get("content", [])
++                    carriers = [b for b in blocks if b.get("type") == "tool_use"]
++                    schema_completed = bool(
++                        schema_carrier
++                        and body.get("stop_reason") == "tool_use"
++                        and len(carriers) == 1
++                        and carriers[0].get("name") == schema_carrier
++                        and isinstance(carriers[0].get("input"), dict)
++                        and set(carriers[0]["input"]) == {"value"}
++                        and type(carriers[0]["input"]["value"]) is bool
++                    )
++                    if schema_completed:
++                        schema_value = carriers[0]["input"]["value"]
+                     finish = {
+                         "end_turn": "stop",
+                         "max_tokens": "length",
+@@ -1224,7 +1278,7 @@ async def _run_probe(alias: str, entry: dict, probe: Probe, api_key: str | None)
+                 pass
+ 
+     async def capture(request):
+-        nonlocal send_started
++        nonlocal send_started, schema_carrier
+         from nooa.unifiedllm.connect._session import settings_on_wire
+ 
+         if typed and send_started:
+@@ -1265,6 +1319,20 @@ async def _run_probe(alias: str, entry: dict, probe: Probe, api_key: str | None)
+                 **(resolved.get("extra_body") or {}),
+             }
+         wire = json.loads(request.content)
++        if typed_media_check and entry["api_style"] == "anthropic":
++            tools = wire.get("tools", [])
++            choice = wire.get("tool_choice", {})
++            if len(tools) == 1 and choice.get("type") == "tool":
++                tool = tools[0]
++                schema = tool.get("input_schema", {})
++                if (
++                    tool.get("name") == choice.get("name")
++                    and schema.get("type") == "object"
++                    and schema.get("required") == ["value"]
++                    and set(schema.get("properties", {})) == {"value"}
++                    and schema["properties"]["value"].get("type") == "boolean"
++                ):
++                    schema_carrier = tool["name"]
+         observed = settings_on_wire(expected, wire)
+         output_settings_sent.append(observed)
+         if probe.name.startswith("media:"):
+@@ -1300,6 +1368,17 @@ async def _run_probe(alias: str, entry: dict, probe: Probe, api_key: str | None)
+             response.parsed = result  # Transient native method result, never persisted.
+         else:
+             response = await client.acall(messages=messages, **params)
++        if (
++            typed_media_check
++            and schema_completed
++            and type(response.parsed) is bool
++            and response.parsed is schema_value
++            and not response.tool_calls
++            and response.finish_reason == "stop"
++        ):
++            # Exact requested schema output is a completed typed answer, not an
++            # actionable tool call. Baseline/legacy normalization is unchanged.
++            reply_evidence.update(finish_reason="stop", final_answer_observed=True)
+         transport = getattr(client, "transport", "litellm")
+         observed = (len(settings_sent) == 1 and all(settings_sent)) if settings_sent else None
+         response.metadata["connect_evidence"] = {
+@@ -1356,6 +1435,23 @@ async def check_stage(
+     """
+     if stage not in {"routing", "tools", "reasoning", "media", "session", "all"}:
+         raise ValueError("Unknown check stage")
++    # A selected level already present in the approved plan can supply the
++    # routing/media cap. Never reapprove an edited cap merely by running a stage;
++    # callers must explicitly refresh/review such edits first.
++    level = proposal.entry.get("reasoning_level")
++    planned_level = next((p for p in proposal.probes if p.name == f"level:{level}"), None)
++    if planned_level and configured_reply_cap(proposal.entry) == (
++        planned_level.token_estimate - planned_level.input_reservation
++    ):
++        refreshed = refresh_plan(proposal)
++        proposal = replace(
++            refreshed,
++            # Existing level probes keep their independently approved caps.
++            probes=tuple(
++                old if old.name.startswith("level:") else new
++                for old, new in zip(proposal.probes, refreshed.probes, strict=True)
++            ),
++        )
+     probes = tuple(
+         p
+         for p in proposal.probes
+diff --git a/src/nooa/unifiedllm/connect/_media.py b/src/nooa/unifiedllm/connect/_media.py
+index e630f34..9ddfe56 100644
+--- a/src/nooa/unifiedllm/connect/_media.py
++++ b/src/nooa/unifiedllm/connect/_media.py
+@@ -142,6 +142,12 @@ def exception_reason(record, kind, exc):
+         current = current.__cause__ or current.__context__
+     if record.get("timeout_kind"):
+         cause = "Timed out; server receipt and completion are unknown"
++    elif isinstance(observed_status := getattr(exc, "_connect_http_status", None), int) and not (
++        200 <= observed_status < 300
++    ):
++        # Response-hook evidence is authoritative even if SDK translation chains
++        # a connection error. status_code alone may be a synthetic transport 500.
++        cause = f"Service returned HTTP {observed_status}"
+     elif connection_error:
+         # SDKs can assign synthetic HTTP 500 to transport failures.
+         cause = "Could not connect to the service"
+diff --git a/src/nooa/unifiedllm/media_inputs.py b/src/nooa/unifiedllm/media_inputs.py
+index ce7e4fc..6b135c8 100644
+--- a/src/nooa/unifiedllm/media_inputs.py
++++ b/src/nooa/unifiedllm/media_inputs.py
+@@ -3,93 +3,14 @@
+ """Explicit, route-local media permissions; no discovery or payload inspection."""
+ 
+ from collections.abc import Mapping
+-from typing import Annotated, Any, Literal
+-
+-from pydantic import BeforeValidator
++from typing import Any
+ 
+ from nooa.llm_types import CacheBoundary, LLMResponse
++from nooa.media_inputs import MediaInput, attachment_kind
++from nooa.media_inputs import MediaInputs as MediaInputs
++from nooa.media_inputs import validate_media_inputs as validate_media_inputs
+ from nooa.unifiedllm.errors import ReasoningReplayError
+ 
+-MediaInput = Literal["image", "audio", "video", "pdf"]
+-
+-
+-def validate_media_inputs(value: Any) -> tuple[MediaInput, ...]:
+-    """Absent/null/empty is text-only; reject strings, unknowns and duplicates."""
+-    if value is None:
+-        return ()
+-    if not isinstance(value, (list, tuple)):
+-        raise ValueError("media_inputs must be a list of image, audio, video, pdf")
+-    if any(
+-        not isinstance(item, str) or item not in {"image", "audio", "video", "pdf"}
+-        for item in value
+-    ):
+-        raise ValueError("media_inputs values must be image, audio, video, pdf")
+-    if len(set(value)) != len(value):
+-        raise ValueError("media_inputs must not contain duplicates")
+-    return tuple(value)
+-
+-
+-MediaInputs = Annotated[tuple[MediaInput, ...], BeforeValidator(validate_media_inputs)]
+-
+-_KINDS = {
+-    "image_url": "image",
+-    "input_image": "image",
+-    "image": "image",
+-    "input_audio": "audio",
+-    "audio": "audio",
+-    "output_audio": "audio",
+-    "video_url": "video",
+-    "input_video": "video",
+-    "video": "video",
+-    "file": "file",
+-    "input_file": "file",
+-    "document": "file",
+-}
+-
+-
+-def _mime(block: Mapping[str, Any]) -> str | None:
+-    # Compare ALL documented hints/data URLs: a PDF label must not hide a
+-    # conflicting Word data URL. Unknown bytes are never fetched or decoded.
+-    nodes = [block]
+-    kind = block.get("type")
+-    keys = {
+-        "image_url": ("image_url",),
+-        "image": ("source",),
+-        "video_url": ("video_url",),
+-        "video": ("source",),
+-        "input_audio": ("input_audio",),
+-        "audio": ("source",),
+-        "file": ("file",),
+-        "document": ("source",),
+-    }.get(kind, ())
+-    for key in keys:
+-        if isinstance(block.get(key), Mapping):
+-            nodes.append(block[key])
+-    hints = set()
+-    for node in nodes:
+-        for key in ("mime_type", "media_type", "format"):
+-            value = node.get(key)
+-            if isinstance(value, str) and "/" in value:
+-                hints.add(value.lower())
+-        for key in ("url", "file_data", "image_url", "file_url", "video_url"):
+-            value = node.get(key)
+-            if isinstance(value, str) and value.startswith("data:"):
+-                hints.add(value[5:].split(";", 1)[0].split(",", 1)[0].lower())
+-    return next(iter(hints)) if len(hints) == 1 else "conflicting/unsupported" if hints else None
+-
+-
+-def attachment_kind(block: Mapping[str, Any]) -> str | None:
+-    """Known wire kinds; PDF requires exactly application/pdf, not a suffix/id."""
+-    kind = _KINDS.get(block.get("type"))
+-    if kind is None:
+-        return None
+-    mime = _mime(block)
+-    if kind == "file":
+-        return "pdf" if mime == "application/pdf" else "file"
+-    if mime is not None and not mime.startswith(kind + "/"):
+-        return "file"  # mismatched declarations never broaden permissions
+-    return kind
+-
+ 
+ def filter_media_messages(messages, enabled: tuple[MediaInput, ...]):
+     """Filter public attachment slots on a new request view, keeping turn objects.
+diff --git a/src/nooa/unifiedllm/unifiedllm.py b/src/nooa/unifiedllm/unifiedllm.py
+index 6ef39d8..6d3f10f 100644
+--- a/src/nooa/unifiedllm/unifiedllm.py
++++ b/src/nooa/unifiedllm/unifiedllm.py
+@@ -2625,8 +2625,25 @@ class ResponsesClient(UnifiedLLM):
+                         block["detail"] = image["detail"]
+                 block["type"] = "input_image"
+             elif block.get("type") == "file":
+-                file = block.pop("file")
+-                block.update(file)
++                file = block.get("file")
++                if not isinstance(file, Mapping):
++                    raise ValueError(
++                        "Responses file content requires a nested 'file' mapping; "
++                        "use {'type': 'file', 'file': {...}} or a native "
++                        "{'type': 'input_file', ...} block."
++                    )
++                if not any(file.get(key) for key in ("file_data", "file_id", "file_url")):
++                    raise ValueError(
++                        "Responses file mapping requires file_data, file_id or file_url."
++                    )
++                block.pop("file")
++                block.update(
++                    {
++                        key: value
++                        for key, value in file.items()
++                        if key in {"detail", "file_data", "file_id", "file_url", "filename"}
++                    }
++                )
+                 block["type"] = "input_file"
+         return result
+ 
+diff --git a/tests/runtime/test_show_media_permissions.py b/tests/runtime/test_show_media_permissions.py
+index 95bba1b..6c24716 100644
+--- a/tests/runtime/test_show_media_permissions.py
++++ b/tests/runtime/test_show_media_permissions.py
+@@ -136,9 +136,12 @@ async def test_exact_pdf_and_unknown_files(obj, kind, allowed):
+         assert attachment_kind(result.images[0]) == kind
+     else:
+         assert isinstance(result.error, ValueError)
+-        assert "file input" in str(result.error)
+-        assert "application/pdf" in str(result.error)
+-        assert "media_inputs: [pdf]" in str(result.error)
++        if isinstance(obj, Image):
++            assert "known MIME metadata does not match" in str(result.error)
++        else:
++            assert "file input" in str(result.error)
++            assert "application/pdf" in str(result.error)
++            assert "media_inputs: [pdf]" in str(result.error)
+         assert "media_inputs: [file]" not in str(result.error)
+         assert "[shown:" not in result.stdout
+ 
+@@ -285,11 +288,11 @@ async def test_prefill_auto_show_obeys_policy(enabled):
+     outputs = [e for e in agent.event_manager.values() if isinstance(e, PythonOutput)]
+     prefill = outputs[0]
+     assert bool(prefill.images) == enabled
+-    assert (prefill.execution_status is ResultStatus.COMPLETE) == enabled
++    assert prefill.execution_status is ResultStatus.COMPLETE
+     assert bool(blocks(client.calls[0].messages)) == enabled
+     if not enabled:
+         assert (
+-            "Cannot show image: image input is not enabled for the current model." in prefill.error
++            "Cannot show image: image input is not enabled for the current model." in prefill.stdout
+         )
+         assert "[shown:" not in prefill.stdout
+ 
+@@ -393,3 +396,153 @@ async def test_sandbox_executor_per_cell_policy_switch_and_cap():
+         assert "[shown:" not in reset.stdout
+     finally:
+         await executor.aclose()
++
++
++@pytest.mark.parametrize("backend", [None, pytest.param("sandbox", marks=pytest.mark.sandbox)])
++async def test_prefill_denial_keeps_later_text_enabled_media_and_return_doc(backend):
++    from pydantic import BaseModel
++
++    class InspectionResult(BaseModel):
++        summary: str
++
++    client = FakeLLMClient(
++        [response("return_result({'summary': 'done'})")],
++        strict_exhaustion=True,
++        media_inputs=["audio"],
++    )
++
++    from nooa.runtime.sandbox.config import SandboxConfig
++
++    config = CodeActConfig(max_iterations=2)
++    if backend:
++        config = CodeActConfig(
++            max_iterations=2,
++            execution_backend=backend,
++            sandbox=SandboxConfig(require=False, network=True, filesystem=False),
++        )
++
++    class InspectAgent(Agent, llm=client):
++        @strategy(CodeActStrategy(config=config))
++        async def inspect(self, image: Image, text: str, audio: Audio) -> InspectionResult:
++            """Inspect inputs."""
++            ...
++
++    agent = InspectAgent()
++    result = await agent.inspect(MEDIA[0], "IMPORTANT_TEXT_AFTER_DISABLED_MEDIA", MEDIA[1])
++    assert result.summary == "done"
++    prefill = next(e for e in agent.event_manager.values() if isinstance(e, PythonOutput))
++    assert prefill.execution_status is ResultStatus.COMPLETE and not prefill.error
++    assert "IMPORTANT_TEXT_AFTER_DISABLED_MEDIA" in prefill.stdout
++    assert "Return type:" in prefill.stdout and "summary" in prefill.stdout
++    assert [attachment_kind(b) for b in prefill.images] == ["audio"]
++    assert "IMPORTANT_TEXT_AFTER_DISABLED_MEDIA" in str(client.calls[0].messages)
++    assert [attachment_kind(b) for b in blocks(client.calls[0].messages)] == ["audio"]
++    # Automatic recovery must not change explicit user-cell behavior.
++    agent.attachment = MEDIA[0]
++    explicit = await agent.runtime.execute_code("show(self.attachment)")
++    assert isinstance(explicit.error, ValueError) and not explicit.images
++
++
++@pytest.mark.parametrize(
++    "cls,mime",
++    [
++        (Image, "application/pdf"),
++        (Audio, "application/pdf"),
++        (Video, "application/pdf"),
++        (Audio, "video/mp4"),
++        (Video, "audio/wav"),
++    ],
++)
++@pytest.mark.parametrize("source", ["bytes", "url", "conflicting_data_url"])
++async def test_known_python_mime_conflicts_fail_show_and_predict(cls, mime, source):
++    from nooa.runtime.media_capture import MediaPermissionError, media_to_content_block
++    from nooa.strategies.predict import PredictStrategy
++
++    if source == "bytes":
++        obj = cls.from_bytes(b"not-sniffed", media_type=mime)
++    elif source == "url":
++        obj = cls.from_url("https://example.invalid/media", media_type=mime)
++    else:
++        obj = cls("data:application/pdf;base64,eA==", f"{cls._modality}/valid")
++    with pytest.raises(MediaPermissionError, match="known MIME metadata"):
++        media_to_content_block(obj)
++    client = FakeLLMClient(media_inputs=ALL)
++    agent = MediaAgent(llm=client)
++    agent.attachment = obj
++    result = await agent.runtime.execute_code("show(self.attachment)")
++    assert isinstance(result.error, MediaPermissionError) and not result.images
++
++    class PredictAgent(Agent, llm=client):
++        @strategy(PredictStrategy())
++        async def inspect(self, attachment) -> str:
++            """Inspect attachment."""
++            ...
++
++    with pytest.raises(MediaPermissionError):
++        await PredictAgent().inspect(obj)
++    assert client.call_count == 0
++
++
++@pytest.mark.parametrize("obj,kind", list(zip(MEDIA, ALL, strict=True)))
++async def test_matching_python_mime_predict_show_symmetry(obj, kind):
++    from nooa.strategies.predict import PredictStrategy
++
++    client = FakeLLMClient([LLMResponse(content='{"value":"done"}')], media_inputs=[kind])
++    agent = MediaAgent(llm=client)
++    agent.attachment = obj
++    captured = await agent.runtime.execute_code("show(self.attachment)")
++    assert captured.error is None and attachment_kind(captured.images[0]) == kind
++
++    class PredictAgent(Agent, llm=client):
++        @strategy(PredictStrategy())
++        async def inspect(self, attachment) -> str:
++            """Inspect attachment."""
++            ...
++
++    assert await PredictAgent().inspect(obj) == "done"
++    assert [attachment_kind(b) for b in blocks(client.calls[0].messages)] == [kind]
++
++
++async def test_unrelated_auto_show_error_not_swallowed(monkeypatch):
++    from nooa.runtime import media_capture
++
++    def broken(media):
++        raise RuntimeError("unrelated conversion failure")
++
++    monkeypatch.setattr(media_capture, "media_to_content_block", broken)
++    client = FakeLLMClient([response("return_result('done')")], media_inputs=["image"])
++
++    class InspectAgent(Agent, llm=client):
++        @strategy(CodeActStrategy(config=CodeActConfig(max_iterations=2)))
++        async def inspect(self, image: Image, text: str) -> str:
++            """Inspect inputs."""
++            ...
++
++    agent = InspectAgent()
++    assert await agent.inspect(MEDIA[0], "LATER_TEXT") == "done"
++    prefill = next(e for e in agent.event_manager.values() if isinstance(e, PythonOutput))
++    assert prefill.execution_status is ResultStatus.ERROR
++    assert "unrelated conversion failure" in prefill.error
++    assert "LATER_TEXT" not in prefill.stdout
++
++
++@pytest.mark.sandbox
++async def test_worker_rejects_known_mime_conflict_before_capture():
++    from nooa.runtime.sandbox.config import SandboxConfig
++    from nooa.runtime.sandbox.executor import SandboxedExecutor
++
++    agent = MediaAgent(llm=FakeLLMClient(media_inputs=ALL))
++    executor = SandboxedExecutor(
++        agent, SandboxConfig(require=False, network=True, filesystem=False), cell_timeout=15
++    )
++    try:
++        for source in (
++            "Audio.from_bytes(b'pdf', media_type='application/pdf')",
++            "Video.from_url('https://example.invalid/video', media_type='application/pdf')",
++        ):
++            result = await executor.run_cell(f"show({source})", media_inputs=ALL)
++            assert result.error is not None and not result.images
++            assert "known MIME metadata does not match" in str(result.error)
++            assert "[shown:" not in result.stdout
++    finally:
++        await executor.aclose()
+diff --git a/tests/unifiedllm/connect/connect_http.py b/tests/unifiedllm/connect/connect_http.py
+index 18bd76b..2382f70 100644
+--- a/tests/unifiedllm/connect/connect_http.py
++++ b/tests/unifiedllm/connect/connect_http.py
+@@ -9,12 +9,22 @@ import httpx
+ 
+ def mock_http(monkeypatch, handle):
+     original = httpx.AsyncClient.__init__
++    original_send = httpx.AsyncClient.send
+ 
+     def init(self, **kwargs):
+         kwargs["transport"] = httpx.MockTransport(handle)
++        kwargs["trust_env"] = False  # Proxy mounts must not bypass the mock transport.
+         original(self, **kwargs)
+ 
++    async def send(self, request, **kwargs):
++        # A credential-less SDK can fall back to a cached, unmocked client.
++        # Fail before I/O rather than allowing an accidental provider call.
++        if not isinstance(self._transport, httpx.MockTransport):
++            raise AssertionError("Connect HTTP tests require a mocked SDK transport")
++        return await original_send(self, request, **kwargs)
++
+     monkeypatch.setattr(httpx.AsyncClient, "__init__", init)
++    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+ 
+ 
+ def mock_post(monkeypatch, post):
+diff --git a/tests/unifiedllm/connect/test_connect_coderabbit_contracts.py b/tests/unifiedllm/connect/test_connect_coderabbit_contracts.py
+new file mode 100644
+index 0000000..0c6fb41
+--- /dev/null
++++ b/tests/unifiedllm/connect/test_connect_coderabbit_contracts.py
+@@ -0,0 +1,256 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# SPDX-License-Identifier: Apache-2.0
++"""Approved CodeRabbit regressions: skip accounting and Responses file projection."""
++
++import base64
++import copy
++import json
++from dataclasses import replace
++
++import httpx
++import pytest
++
++from nooa.unifiedllm import ResponsesClient, connect
++from nooa.unifiedllm.connect import _session
++from nooa.unifiedllm.connect._records import text_baseline_passed
++from tests.unifiedllm.connect.connect_http import mock_http, response_body
++
++
++def proposal(style, **kwargs):
++    """Build a detached plan with a known reply cap and catalogue prices."""
++    return connect.plan(
++        "local",
++        "model",
++        style,
++        "https://api.test/v1",
++        "",
++        reply_tokens=1000,
++        catalogue={"pricing": {"prompt": "0.001", "completion": "0.002"}},
++        **kwargs,
++    )
++
++
++@pytest.mark.parametrize("style", ["responses", "anthropic"])
++def test_local_skips_have_no_aggregate_cost_but_keep_safe_reservations(style):
++    """Only runnable probes contribute tokens/price, including after cap edits."""
++    baseline = proposal(style)
++    media = proposal(style, test_media_inputs=["audio", "video"])
++    assert media.token_estimate == baseline.token_estimate
++    assert media.price_estimate == baseline.price_estimate
++    skips = tuple(p for p in media.probes if p.skip_reason)
++    assert [p.name for p in skips] == ["media:audio", "media:video"]
++    assert all(p.input_reservation == 4096 and p.token_estimate == 5096 for p in skips)
++    only_skips = connect.refresh_plan(replace(media, probes=skips))
++    assert only_skips.token_estimate == 0
++    # Refresh still approves the full per-probe cap, even for local skips.
++    cap_key = "max_output_tokens" if style == "responses" else "max_tokens"
++    entry = copy.deepcopy(media.entry)
++    entry["max_tokens"] = 2000
++    refreshed = connect.refresh_plan(replace(media, entry=entry))
++    assert refreshed.token_estimate == 2 * (512 + 2000)
++    assert all(
++        p.body[cap_key] == 2000 and p.token_estimate == 6096
++        for p in refreshed.probes
++        if p.skip_reason
++    )
++
++
++@pytest.mark.parametrize("style", ["responses", "anthropic"])
++def test_session_remaining_budget_excludes_local_skips(monkeypatch, style):
++    """Planning and refresh pass real remaining budget to session reservation."""
++    remaining = []
++
++    def reply_budget(entry, tokens):
++        """Expose the remaining budget passed by each planning path."""
++        remaining.append(tokens)
++        return 1000, 1000, 17
++
++    monkeypatch.setattr(_session, "reply_budget", reply_budget)
++    media = proposal(
++        style, budget_tokens=4000, session_checks=True, test_media_inputs=["audio", "video"]
++    )
++    assert remaining == [4000 - 3024]
++    assert media.token_estimate == 3024 + 3 * 17 and media.price_estimate is None
++    remaining.clear()
++    refreshed = connect.refresh_plan(media)
++    assert remaining == [4000 - 3024]
++    assert refreshed.token_estimate == media.token_estimate
++
++
++@pytest.mark.parametrize("style", ["chat", "responses", "anthropic"])
++@pytest.mark.parametrize("delta", [-1, 0])
++async def test_runnable_boundary_and_local_skips_remain_visible(monkeypatch, style, delta):
++    """A runnable image still requires its full reservation at the exact boundary."""
++    sent = []
++
++    def handle(request):
++        """Return native typed responses through the actual SDK transport."""
++        sent.append(json.loads(request.content))
++        return httpx.Response(
++            200, json=response_body(style, '{"value":323}' if len(sent) == 1 else '{"value":true}')
++        )
++
++    mock_http(monkeypatch, handle)
++    media = proposal(
++        style, test_media_inputs=["image", "audio", "video"], budget_tokens=1512 + 5096 + delta
++    )
++    # Stage excludes the tools probe; routing + image are the exact boundary.
++    result = await connect.check_stage(media, "media", api_key="fake")
++    records = result.entry["provenance"]["probes"]
++    assert text_baseline_passed(records["routing"])
++    assert len(sent) == (1 if delta < 0 else 2)
++    image = records["media:image"]
++    assert image.get("reason") == "budget exhausted" if delta < 0 else image["outcome"] == "passed"
++    assert result.entry["provenance"]["tokens_charged_to_budget"] == (1512 if delta < 0 else 6608)
++    for kind in ("audio", "video"):
++        record = records["media:" + kind]
++        assert record["outcome"] == "not_probed"
++        if style != "chat":
++            skip = next(p for p in media.probes if p.name == "media:" + kind)
++            assert record["reason"] == skip.skip_reason
++        else:
++            assert record["reason"] == "budget exhausted"
++
++
++@pytest.mark.parametrize("refresh", [False, True])
++@pytest.mark.parametrize("delta", [-1, 0])
++async def test_removed_skip_restores_full_execution_budget(monkeypatch, refresh, delta):
++    """Removing a skip cannot inherit a zero reservation or bypass cap safety."""
++    sent = []
++    mock_http(
++        monkeypatch,
++        lambda request: (
++            sent.append(request) or httpx.Response(200, json=response_body("responses"))
++        ),
++    )
++    media = proposal("responses", test_media_inputs=["audio"])
++    skip = next(p for p in media.probes if p.skip_reason)
++    # Turn this into a runnable planned check; no media transport support is implied.
++    runnable = replace(
++        skip, name="reintroduced", skip_reason=None, body=copy.deepcopy(media.probes[0].body)
++    )
++    changed = replace(media, probes=(runnable,), budget_tokens=5096 + delta)
++    if refresh:
++        changed = connect.refresh_plan(changed)
++        assert changed.token_estimate == 5096
++    result = await connect.run(changed, approved="all", api_key="fake")
++    record = result.entry["provenance"]["probes"]["reintroduced"]
++    assert len(sent) == (0 if delta < 0 else 1)
++    if delta < 0:
++        assert record["reason"] == "budget exhausted"
++    sent.clear()
++    unsafe = replace(runnable, body={**runnable.body, "max_output_tokens": 2000})
++    result = await connect.run(
++        replace(changed, probes=(unsafe,), budget_tokens=10000), approved="all", api_key="fake"
++    )
++    assert not sent
++    assert "cap" in result.entry["provenance"]["probes"]["reintroduced"]["reason"]
++
++
++@pytest.mark.parametrize(
++    "block",
++    [
++        {"type": "file"},
++        {"type": "file", "file": None},
++        {"type": "file", "file": "private-payload"},
++        {"type": "file", "file": 7},
++        {"type": "file", "file": []},
++        {"type": "file", "file": {}},
++        {"type": "file", "file_data": "data:application/pdf;base64,eA=="},
++        {"type": "file", "file": {"filename": "private.pdf", "unknown": "private-payload"}},
++    ],
++)
++@pytest.mark.parametrize("mode", ["projection", "sync", "async"])
++async def test_malformed_file_wrapper_fails_locally_without_history_mutation(
++    monkeypatch, block, mode
++):
++    """Malformed/flat type:file wrappers fail clearly before SDK dispatch."""
++    sent = []
++    mock_http(
++        monkeypatch,
++        lambda request: (
++            sent.append(request) or httpx.Response(200, json=response_body("responses"))
++        ),
++    )
++    # Known PDF metadata admits the wrapper so sync/async exercise projection,
++    # rather than the intentional generic-file policy notice before dispatch.
++    admitted = {"mime_type": "application/pdf", **copy.deepcopy(block)}
++    history = [{"role": "user", "content": [admitted]}]
++    original = copy.deepcopy(history)
++    client = ResponsesClient(
++        "openai/model", api_key="fake", api_base="https://api.test/v1", media_inputs=["pdf"]
++    )
++    try:
++        with pytest.raises(ValueError, match="Responses file.*(?:mapping|requires)") as exc:
++            if mode == "projection":
++                client._transform_messages(history)
++            elif mode == "sync":
++                client.call(history)
++            else:
++                await client.acall(history)
++        assert "private-payload" not in str(exc.value) and "private.pdf" not in str(exc.value)
++    finally:
++        await client.aclose()
++    assert not sent and history == original
++
++
++@pytest.mark.parametrize("native", [False, True])
++@pytest.mark.parametrize("mode", ["projection", "sync", "async"])
++async def test_valid_file_projection_is_owned_and_preserves_pdf_bytes(monkeypatch, native, mode):
++    """Nested supported keys and admitted native input_file survive SDK dispatch."""
++    payload = b"%PDF-1.4 original bytes"
++    data = "data:application/pdf;base64," + base64.b64encode(payload).decode()
++    fields = {"file_data": data, "filename": "original.pdf"}
++    block = (
++        {"type": "input_file", **fields}
++        if native
++        else {
++            "type": "file",
++            "file": {
++                **fields,
++                "format": "application/pdf",
++                "unknown": {"file_url": "https://not-forwarded.invalid"},
++            },
++        }
++    )
++    messages = [{"role": "user", "content": [block]}]
++    original = copy.deepcopy(messages)
++    sent = []
++
++    def handle(request):
++        """Capture the projected payload below the SDK without a live call."""
++        sent.append(json.loads(request.content))
++        return httpx.Response(200, json=response_body("responses"))
++
++    mock_http(monkeypatch, handle)
++    sync_init = httpx.Client.__init__
++
++    def init(client, **kwargs):
++        """Give the sync SDK the same mock-only transport."""
++        kwargs["transport"] = httpx.MockTransport(handle)
++        sync_init(client, **kwargs)
++
++    monkeypatch.setattr(httpx.Client, "__init__", init)
++    client = ResponsesClient(
++        "openai/model", api_key="fake", api_base="https://api.test/v1", media_inputs=["pdf"]
++    )
++    try:
++        projected, _ = client._transform_messages(messages, media_inputs=("pdf",))
++        expected = {"type": "input_file", **fields}
++        assert projected[0]["content"] == [expected]
++        projected[0]["content"][0]["filename"] = "edited.pdf"
++        assert messages == original
++        if mode == "sync":
++            client.call(messages)
++        elif mode == "async":
++            await client.acall(messages)
++        if mode != "projection":
++            assert len(sent) == 1 and sent[0]["input"][0]["content"] == [expected]
++        denied, _ = client._transform_messages(
++            client._prepare_media_messages(messages, {"media_inputs": []}), media_inputs=()
++        )
++        assert denied[0]["content"][0]["type"] == "input_text"
++        assert "input disabled" in denied[0]["content"][0]["text"]
++    finally:
++        await client.aclose()
++    assert messages == original
+diff --git a/tests/unifiedllm/connect/test_connect_http_evidence.py b/tests/unifiedllm/connect/test_connect_http_evidence.py
+new file mode 100644
+index 0000000..998f339
+--- /dev/null
++++ b/tests/unifiedllm/connect/test_connect_http_evidence.py
+@@ -0,0 +1,90 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# SPDX-License-Identifier: Apache-2.0
++"""Direct HTTP evidence outranks incidental SDK connection-error chains."""
++
++import httpx
++import pytest
++from litellm import InternalServerError
++
++from nooa.unifiedllm.connect._media import exception_reason
++
++
++@pytest.mark.parametrize("observed_status", [None, 422, 500])
++def test_observed_http_status_distinguished_from_synthetic_transport_status(observed_status):
++    exc = InternalServerError(message="private", model="model", llm_provider="openai")
++    exc.__cause__ = httpx.ConnectError("private connection details")
++    if observed_status is not None:
++        exc._connect_http_status = observed_status
++    record = {"status_code": observed_status or 500, "error": "InternalServerError"}
++    cause = (
++        "Could not connect to the service"
++        if observed_status is None
++        else f"Service returned HTTP {observed_status}"
++    )
++    assert exception_reason(record, "image", exc) == f"{cause}; image support was not confirmed"
++
++
++def test_accepted_response_parse_failure_retains_final_answer_diagnostic():
++    exc = ValueError("private")
++    exc._connect_http_status = 200
++    record = {"request_accepted": True, "finish_reason": "stop", "final_answer_observed": False}
++    assert (
++        exception_reason(record, "pdf", exc)
++        == "No final answer returned; pdf support was not confirmed"
++    )
++
++
++async def test_mock_http_rejects_cached_unmocked_client_before_io(monkeypatch):
++    from tests.unifiedllm.connect.connect_http import mock_http
++
++    cached = httpx.AsyncClient(trust_env=False)
++    try:
++        mock_http(monkeypatch, lambda request: httpx.Response(200))
++        with pytest.raises(AssertionError, match="mocked SDK transport"):
++            await cached.get("https://api.test/v1")
++        async with httpx.AsyncClient() as mocked:
++            assert (await mocked.get("https://api.test/v1")).status_code == 200
++    finally:
++        await cached.aclose()
++
++
++@pytest.mark.parametrize("kind", ["image", "video"])
++async def test_captured_422_survives_sdk_connection_error_chain(monkeypatch, kind):
++    from nooa.unifiedllm import connect
++    from tests.unifiedllm.connect.connect_http import mock_http, response_body
++
++    sent = []
++
++    def handle(request):
++        sent.append(request)
++        if len(sent) == 1:
++            return httpx.Response(200, json=response_body("chat"))
++        return httpx.Response(422, json={"error": {"message": "request rejected"}})
++
++    mock_http(monkeypatch, handle)
++    original = connect._run_probe
++
++    async def chained(*args):
++        try:
++            return await original(*args)
++        except Exception as exc:
++            assert exc._connect_http_status == 422  # Actual response-hook evidence.
++            exc.__cause__ = httpx.ConnectError("private incidental cause")
++            raise
++
++    monkeypatch.setattr(connect, "_run_probe", chained)
++    proposal = connect.plan(
++        "local",
++        "model",
++        "chat",
++        "https://api.test/v1",
++        "",
++        reply_tokens=1000,
++        test_media_inputs=[kind],
++    )
++    result = await connect.check_stage(proposal, "media", api_key="fake")
++    record = result.entry["provenance"]["probes"]["media:" + kind]
++    assert len(sent) == 2
++    assert record["status_code"] == 422 and record["outcome"] == "inconclusive"
++    assert record["reason"] == f"Service returned HTTP 422; {kind} support was not confirmed"
++    assert "private" not in repr(result)
+diff --git a/tests/unifiedllm/connect/test_connect_review_contracts.py b/tests/unifiedllm/connect/test_connect_review_contracts.py
+new file mode 100644
+index 0000000..b3ca4bb
+--- /dev/null
++++ b/tests/unifiedllm/connect/test_connect_review_contracts.py
+@@ -0,0 +1,250 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# SPDX-License-Identifier: Apache-2.0
++"""Review regressions through native Predict/SDK; 9/10 remain compatibility controls."""
++
++import json
++
++import httpx
++import pytest
++
++from nooa.unifiedllm import connect
++from nooa.unifiedllm.connect._records import text_baseline_passed
++from tests.unifiedllm.connect.connect_http import mock_http, response_body
++
++
++def plan(style="chat", **kw):
++    return connect.plan("local", "model", style, "https://api.test/v1", "", reply_tokens=1000, **kw)
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("kind", ["image", "pdf"])
++@pytest.mark.parametrize("value", [True, False])
++async def test_schema_tool(monkeypatch, kind, value):
++    sent = []
++
++    def handle(req):
++        sent.append(json.loads(req.content))
++        body = response_body("anthropic")
++        body["stop_reason"] = "tool_use"
++        body["content"] = [
++            {
++                "type": "tool_use",
++                "id": "schema",
++                "name": "json_tool_call",
++                "input": {"value": 323 if len(sent) == 1 else value},
++            }
++        ]
++        return httpx.Response(200, json=body)
++
++    mock_http(monkeypatch, handle)
++    result = await connect.check_stage(
++        plan("anthropic", test_media_inputs=[kind]), "media", api_key="fake"
++    )
++    records = result.entry["provenance"]["probes"]
++    r = records["media:" + kind]
++    print("SCHEMA", kind, value, json.dumps(connect.public_record(r)))
++    assert text_baseline_passed(records["routing"]) and len(sent) == 2
++    assert r["typed_result_validated"] is True and r["access_reported"] is value
++    assert r["outcome"] == ("passed" if value else "unavailable")
++    assert r["finish_reason"] == "stop" and r["final_answer_observed"]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("value", ["323", 323.0])
++async def test_coercion(monkeypatch, value):
++    mock_http(
++        monkeypatch,
++        lambda req: httpx.Response(200, json=response_body("chat", json.dumps({"value": value}))),
++    )
++    result = await connect.check_stage(plan(), "routing", api_key="fake")
++    r = result.entry["provenance"]["probes"]["routing"]
++    print("COERCION", repr(value), text_baseline_passed(r))
++    assert text_baseline_passed(r)
++
++
++@pytest.mark.asyncio
++async def test_selected_cap(monkeypatch):
++    sent = []
++    mock_http(
++        monkeypatch, lambda req: sent.append(req) or httpx.Response(200, json=response_body("chat"))
++    )
++    p = plan(reasoning_levels={"high": {"reasoning_effort": "high", "max_tokens": 2000}})
++    p.entry["reasoning_level"] = "high"
++    result = await connect.check_stage(p, "routing", api_key="fake")
++    r = result.entry["provenance"]["probes"]["routing"]
++    print("CAP", json.dumps(connect.public_record(r)), "sends", len(sent))
++    assert len(sent) == 1 and text_baseline_passed(r)
++    assert json.loads(sent[0].content)["max_tokens"] == 2000
++    assert r["configured_reply_tokens"] == r["tested_reply_tokens"] == 2000
++    assert result.entry["provenance"]["tokens_charged_to_budget"] == 2512
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("finish", [None, "unrecognized"])
++async def test_missing_finish(monkeypatch, finish):
++    def handle(req):
++        body = response_body("chat")
++        body["choices"][0]["finish_reason"] = finish
++        return httpx.Response(200, json=body)
++
++    mock_http(monkeypatch, handle)
++    result = await connect.check_stage(plan(), "routing", api_key="fake")
++    r = result.entry["provenance"]["probes"]["routing"]
++    print("FINISH", repr(finish), json.dumps(connect.public_record(r)))
++    assert text_baseline_passed(r)
++
++
++@pytest.mark.parametrize(
++    "mode", ["unrelated", "multiple", "length", "reasoning_only", "non_boolean"]
++)
++async def test_anthropic_schema_carrier_is_not_arbitrary_tool_completion(monkeypatch, mode):
++    sent = []
++
++    def handle(req):
++        sent.append(json.loads(req.content))
++        body = response_body("anthropic")
++        if len(sent) == 1:
++            return httpx.Response(200, json=body)
++        body["stop_reason"] = "tool_use"
++        carrier = {
++            "type": "tool_use",
++            "id": "schema",
++            "name": "json_tool_call",
++            "input": {"value": True},
++        }
++        body["content"] = [carrier]
++        if mode == "unrelated":
++            carrier["name"] = "user_tool"
++        elif mode == "multiple":
++            body["content"].append({**carrier, "id": "other", "name": "user_tool"})
++        elif mode == "length":
++            body["stop_reason"] = "max_tokens"
++        elif mode == "reasoning_only":
++            body["stop_reason"] = "end_turn"
++            body["content"] = [
++                {"type": "thinking", "thinking": '{"value":true}', "signature": "sig"}
++            ]
++        else:
++            carrier["input"]["value"] = "true"
++        return httpx.Response(200, json=body)
++
++    mock_http(monkeypatch, handle)
++    result = await connect.check_stage(
++        plan("anthropic", test_media_inputs=["image"]), "media", api_key="fake"
++    )
++    assert len(sent) == 2
++    assert result.entry["provenance"]["probes"]["media:image"]["outcome"] == "inconclusive"
++
++
++@pytest.mark.parametrize("style", ["chat", "responses", "anthropic"])
++@pytest.mark.parametrize("cap", [500, 2000])
++async def test_selected_cap_media_budget_and_actual_saved_config(monkeypatch, style, cap):
++    sent = []
++
++    def handle(req):
++        sent.append(json.loads(req.content))
++        return httpx.Response(
++            200, json=response_body(style, '{"value":323}' if len(sent) == 1 else '{"value":true}')
++        )
++
++    mock_http(monkeypatch, handle)
++    cap_key = "max_output_tokens" if style == "responses" else "max_tokens"
++    proposal = plan(
++        style, test_media_inputs=["image"], reasoning_levels={"selected": {cap_key: cap}}
++    )
++    proposal.entry["reasoning_level"] = "selected"
++    approved = 512 + cap + 4096 + cap
++    from dataclasses import replace
++
++    refreshed = connect.refresh_plan(replace(proposal, budget_tokens=approved))
++    assert all(
++        p.body[cap_key] == cap for p in refreshed.probes if p.name in {"routing", "media:image"}
++    )
++    result = await connect.check_stage(refreshed, "media", api_key="fake")
++    records = result.entry["provenance"]["probes"]
++    assert len(sent) == 2 and all(w[cap_key] == cap for w in sent)
++    assert text_baseline_passed(records["routing"])
++    assert records["media:image"]["outcome"] == "passed"
++    assert result.entry["provenance"]["tokens_charged_to_budget"] == approved
++    assert result.entry["max_tokens"] == 1000 and result.entry["reasoning_level"] == "selected"
++    assert records["routing"]["baseline_config"]["reasoning_levels"]["selected"][cap_key] == cap
++    sent.clear()
++    too_small = await connect.check_stage(
++        replace(refreshed, budget_tokens=approved - 1), "media", api_key="fake"
++    )
++    assert len(sent) == 1
++    assert too_small.entry["provenance"]["probes"]["media:image"]["reason"] == "budget exhausted"
++
++
++async def test_responses_pdf_sdk_projects_only_supported_file_keys(monkeypatch):
++    import base64
++
++    from nooa.media import File
++    from nooa.runtime.media_capture import media_to_content_block
++    from nooa.unifiedllm import ResponsesClient
++
++    payload = b"%PDF-1.4 original bytes"
++    block = media_to_content_block(File.from_bytes(payload, media_type="application/pdf"))
++    assert block["file"]["format"] == "application/pdf"
++    sent = []
++
++    def handle(req):
++        wire = json.loads(req.content)
++        sent.append(wire)
++        files = [
++            b for m in wire["input"] for b in m.get("content", []) if b.get("type") == "input_file"
++        ]
++        assert len(files) == 1
++        assert set(files[0]) <= {"type", "detail", "file_data", "file_id", "file_url", "filename"}
++        assert "format" not in files[0]
++        assert base64.b64decode(files[0]["file_data"].split(",", 1)[1]) == payload
++        return httpx.Response(200, json=response_body("responses"))
++
++    mock_http(monkeypatch, handle)
++    client = ResponsesClient(
++        "openai/model", api_base="https://api.test/v1", api_key="fake", media_inputs=["pdf"]
++    )
++    try:
++        await client.acall([{"role": "user", "content": [block]}])
++    finally:
++        await client.aclose()
++    assert len(sent) == 1 and block["file"]["format"] == "application/pdf"
++    from nooa.unifiedllm.media_inputs import filter_media_messages
++
++    generic = media_to_content_block(File.from_bytes(b"not a PDF", media_type="application/msword"))
++    filtered = filter_media_messages([{"role": "user", "content": [generic]}], ("pdf",))
++    assert filtered[0]["content"][0]["type"] == "text"
++
++
++async def test_stage_does_not_reapprove_mutated_selected_cap(monkeypatch):
++    sent = []
++    mock_http(
++        monkeypatch, lambda req: sent.append(req) or httpx.Response(200, json=response_body("chat"))
++    )
++    proposal = plan(reasoning_levels={"high": {"max_tokens": 2000}})
++    proposal.entry["reasoning_level"] = "high"
++    proposal.entry["reasoning_levels"]["high"]["max_tokens"] = 100000
++    result = await connect.check_stage(proposal, "routing", api_key="fake")
++    assert not sent
++    assert not text_baseline_passed(result.entry["provenance"]["probes"]["routing"])
++
++
++async def test_selected_alternate_chat_cap_spelling(monkeypatch):
++    sent = []
++
++    def handle(req):
++        sent.append(json.loads(req.content))
++        return httpx.Response(
++            200, json=response_body("chat", '{"value":323}' if len(sent) == 1 else '{"value":true}')
++        )
++
++    mock_http(monkeypatch, handle)
++    proposal = plan(
++        test_media_inputs=["image"], reasoning_levels={"selected": {"max_completion_tokens": 2000}}
++    )
++    proposal.entry["reasoning_level"] = "selected"
++    result = await connect.check_stage(proposal, "media", api_key="fake")
++    assert len(sent) == 2
++    assert all(w["max_completion_tokens"] == 2000 and "max_tokens" not in w for w in sent)
++    assert text_baseline_passed(result.entry["provenance"]["probes"]["routing"])
++    assert result.entry["provenance"]["probes"]["media:image"]["outcome"] == "passed"
+diff --git a/tests/unifiedllm/connect/test_connect_review_routes.py b/tests/unifiedllm/connect/test_connect_review_routes.py
+new file mode 100644
+index 0000000..fde7da9
+--- /dev/null
++++ b/tests/unifiedllm/connect/test_connect_review_routes.py
+@@ -0,0 +1,77 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# SPDX-License-Identifier: Apache-2.0
++"""Permission inheritance is restricted to the same normalized route."""
++
++from copy import deepcopy
++
++import pytest
++
++from nooa.unifiedllm import connect
++from nooa.unifiedllm.registry import client_from_config
++
++OLD = {
++    "model_name": "openai/model",
++    "api_base": "https://api.test/v1",
++    "api_style": "chat",
++    "client_type": "completion",
++    "api_key_env": "",
++    "media_inputs": ["image", "pdf"],
++    "max_tokens": 1000,
++}
++
++
++@pytest.mark.parametrize(
++    "model,style,endpoint,expected",
++    [
++        ("model", "chat", "https://api.test/v1/", ["image", "pdf"]),
++        ("other", "chat", "https://api.test/v1", []),
++        ("model", "responses", "https://api.test/v1", []),
++        ("model", "anthropic", "https://api.test/v1", []),
++        ("model", "chat", "https://other.test/v1", []),
++    ],
++)
++async def test_route_local_plan_and_history(model, style, endpoint, expected):
++    original = deepcopy(OLD)
++    proposal = connect.plan("local", model, style, endpoint, "NEW_KEY", existing_entry=original)
++    assert proposal.entry["media_inputs"] == expected
++    client = client_from_config("local", proposal.entry, api_key="fake")
++    history = [
++        {
++            "role": "user",
++            "content": [
++                {"type": "image_url", "image_url": {"url": "data:image/png;base64,eA=="}},
++            ],
++        }
++    ]
++    before = deepcopy(history)
++    try:
++        projected = client._prepare_media_messages(history, dict(client.config))
++        assert projected[0]["content"][0]["type"] == ("image_url" if expected else "text")
++        assert history == before and original == OLD
++    finally:
++        await client.aclose()
++    explicit = connect.plan(
++        "local", model, style, endpoint, "", existing_entry=original, media_inputs=["audio"]
++    )
++    assert explicit.entry["media_inputs"] == ["audio"]
++    cleared = connect.plan(
++        "local", model, style, endpoint, "", existing_entry=original, media_inputs=[]
++    )
++    assert cleared.entry["media_inputs"] == []
++
++
++def test_missing_identity_or_changed_client_type_cannot_inherit():
++    for previous in ({"media_inputs": ["image"]}, {**OLD, "client_type": "custom"}):
++        assert (
++            connect.plan(
++                "local", "model", "chat", "https://api.test/v1", "", existing_entry=previous
++            ).entry["media_inputs"]
++            == []
++        )
++
++
++def test_anthropic_normalized_endpoint_keeps_permission():
++    old = {**OLD, "model_name": "anthropic/model", "api_style": "anthropic"}
++    assert connect.plan(
++        "local", "model", "anthropic", "https://api.test/v1/", "", existing_entry=old
++    ).entry["media_inputs"] == ["image", "pdf"]
+diff --git a/tests/unifiedllm/connect/test_connect_typed_baseline.py b/tests/unifiedllm/connect/test_connect_typed_baseline.py
+index 8c65ae0..07a753d 100644
+--- a/tests/unifiedllm/connect/test_connect_typed_baseline.py
++++ b/tests/unifiedllm/connect/test_connect_typed_baseline.py
+@@ -148,6 +148,7 @@ async def test_discovery_acceptance_cannot_be_reused_as_typed_baseline(monkeypat
+             "https://api.test/v1",
+             "",
+             styles=("chat",),
++            api_key="fake",
+             output_tokens=1000,
+         )
+     ]
+diff --git a/tests/unit/test_media_policy_imports.py b/tests/unit/test_media_policy_imports.py
+new file mode 100644
+index 0000000..e8ae42c
+--- /dev/null
++++ b/tests/unit/test_media_policy_imports.py
+@@ -0,0 +1,42 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++# SPDX-License-Identifier: Apache-2.0
++"""Media policy stays usable without the optional LLM and media stacks."""
++
++import subprocess
++import sys
++
++import pytest
++
++
++@pytest.mark.parametrize("statement", ["import nooa", "import nooa.runtime"])
++def test_policy_import_without_llm_or_media_dependencies(statement):
++    code = f"""
++import importlib.abc
++import sys
++class MissingOptionalDependencies(importlib.abc.MetaPathFinder):
++    def find_spec(self, fullname, path=None, target=None):
++        if fullname.split('.')[0] in {{'litellm', 'openai', 'anthropic', 'PIL', 'numpy'}}:
++            raise ImportError('optional dependency intentionally unavailable')
++sys.meta_path.insert(0, MissingOptionalDependencies())
++{statement}
++from nooa.config.model_config import ModelConfig
++from nooa.runtime.media_capture import _MediaBuffer
++assert ModelConfig(media_inputs=['pdf']).media_inputs == ('pdf',)
++assert 'media_inputs' in ModelConfig.model_json_schema()['properties']
++assert _MediaBuffer(1, media_inputs=['image']).media_inputs == ('image',)
++assert not any(m in sys.modules for m in ('litellm', 'nooa.unifiedllm'))
++"""
++    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
++    assert result.returncode == 0, result.stderr
++
++
++def test_public_policy_types_retain_identity_and_validation():
++    from nooa import media_inputs as policy
++    from nooa.config.model_config import ModelConfig
++    from nooa.unifiedllm import media_inputs as public
++
++    assert public.MediaInputs is policy.MediaInputs
++    assert public.validate_media_inputs is policy.validate_media_inputs
++    assert public.attachment_kind is policy.attachment_kind
++    with pytest.raises(ValueError, match="duplicates"):
++        ModelConfig(media_inputs=["image", "image"])
+diff --git a/tests/unit/test_remaining_gaps.py b/tests/unit/test_remaining_gaps.py
+index d65d80c..44d3011 100644
+--- a/tests/unit/test_remaining_gaps.py
++++ b/tests/unit/test_remaining_gaps.py
+@@ -960,7 +960,7 @@ class TestMediaCapture:
+         from nooa.media import Image
+ 
+         return Image(
+-            data_url="data:image/png;base64,abc123",
++            data_url=f"data:{media_type};base64,abc123",
+             media_type=media_type,
+             vendor_metadata=vendor_metadata,
+         )
+@@ -968,7 +968,7 @@ class TestMediaCapture:
+     def _make_audio(self, media_type="audio/wav"):
+         from nooa.media import Audio
+ 
+-        return Audio(data_url="data:audio/wav;base64,abc123", media_type=media_type)
++        return Audio(data_url=f"data:{media_type};base64,abc123", media_type=media_type)
+ 
+     def _make_file(self):
+         from nooa.media import File
+@@ -991,13 +991,13 @@ class TestMediaCapture:
+         block = media_to_content_block(img)
+         assert block["image_url"]["format"] == "image/jpeg"
+ 
+-    def test_image_content_block_skips_octet_stream_format(self):
+-        """media_type=application/octet-stream should not add 'format' key."""
+-        from nooa.runtime.media_capture import media_to_content_block
++    def test_image_content_block_rejects_octet_stream_metadata(self):
++        """Known non-image metadata cannot be shown as an image."""
++        from nooa.runtime.media_capture import MediaPermissionError, media_to_content_block
+ 
+         img = self._make_image(media_type="application/octet-stream")
+-        block = media_to_content_block(img)
+-        assert "format" not in block["image_url"]
++        with pytest.raises(MediaPermissionError, match="known MIME metadata"):
++            media_to_content_block(img)
+ 
+     def test_image_content_block_vendor_metadata_merged(self):
+         """vendor_metadata is merged into image_url dict."""

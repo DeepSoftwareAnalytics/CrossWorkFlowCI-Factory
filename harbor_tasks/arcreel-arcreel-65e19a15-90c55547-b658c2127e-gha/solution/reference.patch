@@ -1,0 +1,3274 @@
+diff --git a/frontend/src/components/agent/AcpConnectionModal.test.tsx b/frontend/src/components/agent/AcpConnectionModal.test.tsx
+index 419f2a4..28e4e6a 100644
+--- a/frontend/src/components/agent/AcpConnectionModal.test.tsx
++++ b/frontend/src/components/agent/AcpConnectionModal.test.tsx
+@@ -1,6 +1,7 @@
+-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
++import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ 
++import { createDeferred } from "@/test/deferred";
+ import type { AcpRegistryResponse, EngineAuthProbe } from "@/types/agent-connection";
+ import { AddCredentialModal } from "./AddCredentialModal";
+ 
+@@ -161,6 +162,57 @@ describe("ACP & Antigravity connection modal", () => {
+     );
+   });
+ 
++  it.each(["antigravity", "acp-local"])("submits an API key after selecting the %s subscription", async (choice) => {
++    respondAt("GET", "/agent/protocols", () => ({
++      protocols: [{
++        protocol: "anthropic", default_engine_kind: "claude_code", supported_engine_kinds: ["claude_code"],
++        available_engine_kinds: ["claude_code"], supports_presets: true,
++      }],
++    }));
++    const onSubmit = vi.fn();
++    render(<AddCredentialModal open presets={[]} customSentinelId="__custom__" onSubmit={onSubmit} onClose={vi.fn()} />);
++
++    fireEvent.click(screen.getByTestId("auth-mode-subscription"));
++    fireEvent.click(screen.getByTestId(`sub-engine-${choice}`));
++    fireEvent.click(screen.getByTestId("auth-mode-api-key"));
++    await screen.findByTestId("protocol-chip-anthropic");
++    fireEvent.change(screen.getByLabelText(/代理地址/), { target: { value: "https://example.com" } });
++    fireEvent.change(screen.getByLabelText(/密钥/), { target: { value: "example-key" } });
++    fireEvent.click(screen.getByRole("button", { name: "添加" }));
++    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ auth_mode: "api_key", preset_id: "__custom__" }));
++  });
++
++  it("keeps the selected registry entry's pending install when an earlier install completes", async () => {
++    const gemini = registryPayload.entries[1];
++    const opencode = { ...gemini, entry_id: "opencode", display_name: "OpenCode", command: "opencode" };
++    respondAt("GET", "/agent/acp/registry", () => ({ entries: [gemini, opencode] }));
++    const first = createDeferred<void>();
++    const second = createDeferred<void>();
++    for (const [entry, pending] of [[gemini, first], [opencode, second]] as const) {
++      respondAt("POST", `/agent/acp/registry/${entry.entry_id}/install`, async () => {
++        await pending.promise;
++        return {
++          entry_id: entry.entry_id, status: "manual_confirmed", install_hint: `install-${entry.entry_id}`,
++          job_id: null, allow_silent_auto_update: false,
++        };
++      });
++    }
++    render(<AddCredentialModal open presets={[]} customSentinelId="__custom__" onSubmit={vi.fn()} onClose={vi.fn()} />);
++    fireEvent.click(screen.getByTestId("auth-mode-subscription"));
++    fireEvent.click(screen.getByTestId("sub-engine-acp-local"));
++    for (const entry of [gemini, opencode]) {
++      fireEvent.click(await screen.findByTestId(`acp-registry-entry-${entry.entry_id}`));
++      fireEvent.click(screen.getByTestId("acp-confirm-unverified"));
++      fireEvent.click(screen.getByTestId("acp-install-registry-entry"));
++    }
++    await act(async () => first.resolve());
++    expect(screen.queryByText(/install-gemini-cli-acp/)).not.toBeInTheDocument();
++    expect(screen.getByTestId("acp-install-registry-entry")).toBeDisabled();
++    await act(async () => second.resolve());
++    expect(await screen.findByText(/install-opencode/)).toBeVisible();
++    expect(screen.getByTestId("acp-install-registry-entry")).toBeEnabled();
++  });
++
+   it("requires explicit confirmation before installing an unverified ACP registry entry", async () => {
+     const installCall = respondAt("POST", "/agent/acp/registry/gemini-cli-acp/install", () => ({
+       entry_id: "gemini-cli-acp",
+diff --git a/frontend/src/components/agent/AcpLocalCommandEditor.tsx b/frontend/src/components/agent/AcpLocalCommandEditor.tsx
+index 2ce2df0..8d1b820 100644
+--- a/frontend/src/components/agent/AcpLocalCommandEditor.tsx
++++ b/frontend/src/components/agent/AcpLocalCommandEditor.tsx
+@@ -1,5 +1,5 @@
+ import { CheckCircle, Download, Loader2, Plus, ShieldAlert, Terminal, Trash2 } from "lucide-react";
+-import { useEffect, useState } from "react";
++import { useEffect, useRef, useState } from "react";
+ import { useTranslation } from "react-i18next";
+ 
+ import { API } from "@/api";
+@@ -36,6 +36,7 @@ export function AcpLocalCommandEditor({
+   const [entries, setEntries] = useState<AcpRegistryEntry[]>([]);
+   const [loadingRegistry, setLoadingRegistry] = useState(mode === "create");
+   const [confirmUnverified, setConfirmUnverified] = useState(false);
++  const installOperation = useRef(0);
+   const [installingId, setInstallingId] = useState<string | null>(null);
+   const [installNotice, setInstallNotice] = useState<string | null>(null);
+ 
+@@ -52,16 +53,31 @@ export function AcpLocalCommandEditor({
+       .finally(() => {
+         if (!controller.signal.aborted) setLoadingRegistry(false);
+       });
+-    return () => controller.abort();
++    return () => {
++      controller.abort();
++      installOperation.current += 1;
++    };
+   }, [mode]);
+ 
+   const selectedEntry = entries.find((e) => e.entry_id === presetId) ?? null;
+ 
++  const selectEntry = (entry: AcpRegistryEntry | null) => {
++    if (entry?.entry_id !== selectedEntry?.entry_id) {
++      installOperation.current += 1;
++      setInstallingId(null);
++    }
++    setInstallNotice(null);
++    setConfirmUnverified(false);
++    onSelectPreset(entry);
++  };
++
+   const handleInstallRegistryEntry = async (entry: AcpRegistryEntry) => {
++    const operation = ++installOperation.current;
+     setInstallingId(entry.entry_id);
+     setInstallNotice(null);
+     try {
+       const res = await API.installAcpRegistryEntry(entry.entry_id, { confirmed: confirmUnverified });
++      if (operation !== installOperation.current) return;
+       const msg =
+         res.status === "queued"
+           ? t("dashboard:acp_registry_install_queued", { name: entry.display_name })
+@@ -69,9 +85,9 @@ export function AcpLocalCommandEditor({
+       setInstallNotice(msg);
+       useAppStore.getState().pushToast(msg, "success");
+     } catch (err) {
+-      useAppStore.getState().pushToast(errMsg(err), "error");
++      if (operation === installOperation.current) useAppStore.getState().pushToast(errMsg(err), "error");
+     } finally {
+-      setInstallingId(null);
++      if (operation === installOperation.current) setInstallingId(null);
+     }
+   };
+ 
+@@ -97,11 +113,7 @@ export function AcpLocalCommandEditor({
+               size="xs"
+               variant={presetId === ACP_CUSTOM_PRESET_ID || !selectedEntry ? "default" : "outline"}
+               data-testid="acp-source-custom"
+-              onClick={() => {
+-                setConfirmUnverified(false);
+-                setInstallNotice(null);
+-                onSelectPreset(null);
+-              }}
++              onClick={() => selectEntry(null)}
+             >
+               <Terminal aria-hidden data-icon="inline-start" />
+               {t("dashboard:acp_custom_command_option")}
+@@ -113,11 +125,7 @@ export function AcpLocalCommandEditor({
+                 size="xs"
+                 variant={presetId === entry.entry_id ? "default" : "outline"}
+                 data-testid={`acp-registry-entry-${entry.entry_id}`}
+-                onClick={() => {
+-                  setConfirmUnverified(false);
+-                  setInstallNotice(null);
+-                  onSelectPreset(entry);
+-                }}
++                onClick={() => selectEntry(entry)}
+               >
+                 <span>{entry.display_name}</span>
+                 {entry.installed && <CheckCircle aria-hidden className="size-3 text-good" />}
+diff --git a/frontend/src/components/agent/AddCredentialModal.test.tsx b/frontend/src/components/agent/AddCredentialModal.test.tsx
+index a68b010..06e0e5a 100644
+--- a/frontend/src/components/agent/AddCredentialModal.test.tsx
++++ b/frontend/src/components/agent/AddCredentialModal.test.tsx
+@@ -1,8 +1,9 @@
+-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
++import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+ import userEvent from "@testing-library/user-event";
+ import { beforeEach, describe, expect, it, vi } from "vitest";
+ 
+ import { API } from "@/api";
++import { createDeferred } from "@/test/deferred";
+ import type { PresetProvider, ProtocolRoute } from "@/types/agent-connection";
+ 
+ import { AddCredentialModal } from "./AddCredentialModal";
+@@ -647,6 +648,38 @@ describe("AddCredentialModal", () => {
+       expect(panel.queryByText(/发现端点|Discovery endpoint|Endpoint discovery/i)).not.toBeInTheDocument();
+     });
+ 
++    it.each(["protocol", "API key"])("discards a late result after changing the %s and keeps the new test pending", async (field) => {
++      vi.mocked(API.listAgentProtocols).mockResolvedValue({
++        protocols: [
++          { protocol: "anthropic", default_engine_kind: "claude_code", supported_engine_kinds: ["claude_code"], available_engine_kinds: ["claude_code"], supports_presets: true },
++          { protocol: "gemini", default_engine_kind: "pi", supported_engine_kinds: ["pi"], available_engine_kinds: ["pi"], supports_presets: false },
++        ],
++      });
++      const first = createDeferred<typeof okResult>();
++      const second = createDeferred<typeof okResult>();
++      const testDraft = vi.spyOn(API, "testAgentConnectionDraft")
++        .mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
++      render(<AddCredentialModal open presets={presets} customSentinelId="__custom__" onSubmit={vi.fn()} onClose={vi.fn()} />);
++      fireEvent.click(screen.getByRole("button", { name: /DeepSeek/i }));
++      fireEvent.change(screen.getByLabelText(/密钥/), { target: { value: "example-key" } });
++      const button = screen.getByTestId("test-connection");
++      fireEvent.click(button);
++      if (field === "protocol") {
++        fireEvent.click(await screen.findByTestId("protocol-chip-gemini"));
++      } else {
++        fireEvent.change(screen.getByLabelText(/密钥/), { target: { value: "updated-key" } });
++      }
++      expect(button).toBeEnabled();
++      fireEvent.click(button);
++      expect(testDraft).toHaveBeenCalledTimes(2);
++      await act(async () => first.resolve(okResult));
++      expect(screen.queryByRole("status")).not.toBeInTheDocument();
++      expect(button).toBeDisabled();
++      await act(async () => second.resolve({ ...okResult, messages_url: "https://example.com/new-result" }));
++      expect(screen.getByRole("status")).toHaveTextContent("https://example.com/new-result");
++      expect(button).toBeEnabled();
++    });
++
+     it("keeps the result when the parent re-renders with a new initial object", async () => {
+       vi.spyOn(API, "testAgentConnectionDraft").mockResolvedValue(okResult);
+       const props = { presets, customSentinelId: "__custom__", onSubmit: vi.fn(), onClose: vi.fn() };
+@@ -925,6 +958,22 @@ describe("AddCredentialModal multi-protocol routing and Codex OAuth", () => {
+     );
+   });
+ 
++  it("edits an OpenAI Responses connection using the available Pi engine", async () => {
++    vi.mocked(API.listAgentProtocols).mockResolvedValue({
++      protocols: [{ protocol: "openai_responses", default_engine_kind: "codex", supported_engine_kinds: ["codex", "pi"], available_engine_kinds: ["codex", "pi"], supports_presets: false }],
++    });
++    const onSubmit = vi.fn();
++    render(<AddCredentialModal open mode="edit" presets={presets} customSentinelId="__custom__"
++      initial={{ protocol: "openai_responses", engine_kind: "codex", base_url: "https://example.com/v1" }}
++      onSubmit={onSubmit} onClose={vi.fn()} />);
++    await userEvent.click(screen.getByRole("button", { name: "高级模型路由" }));
++    await userEvent.click(screen.getByTestId("engine-override-select"));
++    expect(screen.queryByRole("option", { name: "Claude Code" })).not.toBeInTheDocument();
++    await userEvent.click(await screen.findByRole("option", { name: "Pi" }));
++    fireEvent.click(screen.getByRole("button", { name: "保存" }));
++    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ protocol: "openai_responses", engine_kind: "pi" }));
++  });
++
+   it("allows selecting Codex subscription engine and probes/submits codex engine_kind", async () => {
+     const probeSpy = vi.spyOn(API, "probeAgentOAuth").mockImplementation(async (params) => ({
+       engine_kind: params?.engine_kind ?? "claude_code",
+diff --git a/frontend/src/components/agent/AddCredentialModal.tsx b/frontend/src/components/agent/AddCredentialModal.tsx
+index 8f54d66..ae5c873 100644
+--- a/frontend/src/components/agent/AddCredentialModal.tsx
++++ b/frontend/src/components/agent/AddCredentialModal.tsx
+@@ -130,6 +130,7 @@ export function AddCredentialModal({
+   const [providers, setProviders] = useState<CustomProviderInfo[]>([]);
+   const [importSource, setImportSource] = useState<CustomProviderInfo | null>(null);
+ 
++  const draftTestOperation = useRef(0);
+   const [testing, setTesting] = useState(false);
+   const [testResult, setTestResult] = useState<TestConnectionResponse | null>(null);
+ 
+@@ -190,7 +191,7 @@ export function AddCredentialModal({
+   useEffect(() => {
+     if (!open || mode !== "create") return;
+     let cancelled = false;
+-    // eslint-disable-next-line react-hooks/set-state-in-effect -- 打开 modal 重置可选导入列表并加载协议路由
++    // eslint-disable-next-line react-hooks/set-state-in-effect -- 打开 modal 重置可选导入列表
+     setProviders([]);
+     void (async () => {
+       try {
+@@ -202,16 +203,20 @@ export function AddCredentialModal({
+         return;
+       }
+     })();
+-    const controller = new AbortController();
+-    API.listAgentProtocols({ signal: controller.signal }).then((res) => {
+-      if (!controller.signal.aborted) setRoutes(res.protocols);
+-    }).catch(() => {});
+     return () => {
+-      controller.abort();
+       cancelled = true;
+     };
+   }, [open, mode]);
+ 
++  useEffect(() => {
++    if (!open) return;
++    const controller = new AbortController();
++    API.listAgentProtocols({ signal: controller.signal }).then((res) => {
++      if (!controller.signal.aborted) setRoutes(res.protocols);
++    }).catch(() => {});
++    return () => controller.abort();
++  }, [open]);
++
+   useEffect(() => {
+     if (!open || mode !== "create" || subscriptionChoice === "acp_local") return;
+     let cancelled = false;
+@@ -226,6 +231,7 @@ export function AddCredentialModal({
+   useEffect(
+     () => () => {
+       sessionRef.current += 1;
++      draftTestOperation.current += 1;
+       loginOperation.current += 1;
+       probeController.current?.abort();
+     },
+@@ -247,13 +253,18 @@ export function AddCredentialModal({
+   const messagesUrlPreview =
+     isAnthropicApiKey && form.baseUrl.trim() ? anthropicMessagesUrl(form.baseUrl) : "";
+ 
+-  const invalidateDraftTest = () => setTestResult(null);
++  const invalidateDraftTest = () => {
++    draftTestOperation.current += 1;
++    setTesting(false);
++    setTestResult(null);
++  };
+   const invalidateDiscoveredModels = () => {
+     setModelOptions([]);
+     setDiscoverError(null);
+   };
+ 
+   const handlePresetClick = (id: string) => {
++    if (id === form.presetId && !importSource) return;
+     setImportSource(null);
+     form.setPreset(id);
+     invalidateDiscoveredModels();
+@@ -403,7 +414,7 @@ export function AddCredentialModal({
+       setSubmitError(t("base_url_unsupported_components"));
+       return;
+     }
+-    const session = sessionRef.current;
++    const operation = ++draftTestOperation.current;
+     setSubmitError(null);
+     setTesting(true);
+     setTestResult(null);
+@@ -416,14 +427,14 @@ export function AddCredentialModal({
+         api_key: form.apiKey,
+         model: form.model || undefined,
+       });
+-      if (session !== sessionRef.current) return;
++      if (operation !== draftTestOperation.current) return;
+       setTestResult(res);
+     } catch (err) {
+-      if (session === sessionRef.current) {
++      if (operation === draftTestOperation.current) {
+         useAppStore.getState().pushToast(errMsg(err), "error");
+       }
+     } finally {
+-      if (session === sessionRef.current) setTesting(false);
++      if (operation === draftTestOperation.current) setTesting(false);
+     }
+   };
+ 
+@@ -447,17 +458,17 @@ export function AddCredentialModal({
+     setSubscriptionChoice(nextChoice);
+     if (nextChoice === "claude_code" || nextChoice === "codex") {
+       form.setEngineKind(nextChoice);
+-      form.setPresetIdRaw(customSentinelId);
++      form.setSubscriptionPresetId(customSentinelId);
+       form.setCliPath("");
+       form.setCliArgs([]);
+     } else if (nextChoice === "antigravity") {
+       form.setEngineKind("acp");
+-      form.setPresetIdRaw(ANTIGRAVITY_PRESET_ID);
++      form.setSubscriptionPresetId(ANTIGRAVITY_PRESET_ID);
+       form.setCliPath("");
+       form.setCliArgs([]);
+     } else {
+       form.setEngineKind("acp");
+-      form.setPresetIdRaw(ACP_CUSTOM_PRESET_ID);
++      form.setSubscriptionPresetId(ACP_CUSTOM_PRESET_ID);
+     }
+   };
+ 
+@@ -524,7 +535,7 @@ export function AddCredentialModal({
+     [t],
+   );
+   const engineOverrideItems = useMemo(() => {
+-    const engines = activeRoute?.available_engine_kinds ?? ["claude_code"];
++    const engines = activeRoute?.available_engine_kinds ?? [];
+     return [
+       { value: "__auto__", label: t("agent_engine_override_auto") },
+       ...engines.map((kind) => ({
+@@ -576,6 +587,7 @@ export function AddCredentialModal({
+                     setOauthCallbackInput("");
+                     setBusyLoginOperation(null);
+                     setSubmitError(null);
++                    invalidateDraftTest();
+                     form.setAuthMode(mode);
+                     if (mode === "api_key") {
+                       probeController.current?.abort();
+@@ -647,11 +659,11 @@ export function AddCredentialModal({
+                     cliArgs={form.cliArgs}
+                     onSelectPreset={(entry) => {
+                       if (entry === null) {
+-                        form.setPresetIdRaw(ACP_CUSTOM_PRESET_ID);
++                        form.setSubscriptionPresetId(ACP_CUSTOM_PRESET_ID);
+                         form.setCliPath("");
+                         form.setCliArgs([]);
+                       } else {
+-                        form.setPresetIdRaw(entry.entry_id);
++                        form.setSubscriptionPresetId(entry.entry_id);
+                         form.setCliPath(entry.command);
+                         form.setCliArgs([...entry.args]);
+                         if (!form.displayName.trim()) {
+diff --git a/frontend/src/components/copilot/AgentCopilot.test.tsx b/frontend/src/components/copilot/AgentCopilot.test.tsx
+index c69cf3c..a018deb 100644
+--- a/frontend/src/components/copilot/AgentCopilot.test.tsx
++++ b/frontend/src/components/copilot/AgentCopilot.test.tsx
+@@ -138,6 +138,21 @@ describe("AgentCopilot", () => {
+     });
+   });
+ 
++  it("offers composer retry for a send failure and hides it for a summary branch failure", () => {
++    useAssistantStore.setState({ currentSessionId: "session-1", turns: makeTurns(1) });
++    const failure = {
++      version: 1, phase: "startup" as const, timestamp: "2026-12-01T00:00:00Z",
++      project_name: "demo", session_id: "session-1",
++      summary: { source: "local_exception", type: "ProcessError", message: "Startup failed" }, raw: {},
++    };
++    useAssistantStore.getState().setStartupFailure(failure, "send");
++    render(<AgentCopilot />);
++    expect(screen.getByRole("button", { name: "重试" })).toBeVisible();
++    act(() => useAssistantStore.getState().setStartupFailure(failure, "summary_branch"));
++    expect(screen.getByRole("alert")).toBeVisible();
++    expect(screen.queryByRole("button", { name: "重试" })).not.toBeInTheDocument();
++  });
++
+   describe("questions", () => {
+     it("takes the composer's place, answers a single and a multi choice by number keys, then submits", async () => {
+       const user = userEvent.setup();
+diff --git a/frontend/src/components/copilot/AgentCopilot.tsx b/frontend/src/components/copilot/AgentCopilot.tsx
+index 1e8062e..aaf1bb5 100644
+--- a/frontend/src/components/copilot/AgentCopilot.tsx
++++ b/frontend/src/components/copilot/AgentCopilot.tsx
+@@ -194,7 +194,7 @@ export function AgentCopilot() {
+           key={currentSessionId ?? "draft"}
+           ref={flowRef}
+           onSubmitEdit={supportsRewrite ? handleSubmitEdit : undefined}
+-          onRetryStartup={startupFailureOrigin === "rewrite" ? undefined : () => composerRef.current?.send()}
++          onRetryStartup={startupFailureOrigin === "send" ? () => composerRef.current?.send() : undefined}
+         />
+       )}
+ 
+diff --git a/frontend/src/hooks/useAssistantSession.summaryBranch.test.tsx b/frontend/src/hooks/useAssistantSession.summaryBranch.test.tsx
+new file mode 100644
+index 0000000..94a7812
+--- /dev/null
++++ b/frontend/src/hooks/useAssistantSession.summaryBranch.test.tsx
+@@ -0,0 +1,106 @@
++import { act, renderHook, waitFor } from "@testing-library/react";
++import { beforeEach, describe, expect, it, vi } from "vitest";
++import { API } from "@/api";
++import { useAssistantStore } from "@/stores/assistant-store";
++import type { EntriesResponse, SessionMeta, TimelineEntry } from "@/types";
++import { useAssistantSession } from "./useAssistantSession";
++import { createDeferred } from "@/test/deferred";
++import { FakeSseStream } from "@/test/fakeSseStream";
++
++function makeSession(id: string, status: SessionMeta["status"]): SessionMeta {
++  return {
++    id,
++    project_name: "demo",
++    title: id,
++    status,
++    created_at: "2026-02-01T00:00:00Z",
++    updated_at: "2026-02-01T00:00:00Z",
++  };
++}
++
++function makeEntriesResponse(overrides: Partial<EntriesResponse> = {}): EntriesResponse {
++  return {
++    session_id: "session-1",
++    status: "idle",
++    entries: [],
++    draft: null,
++    draft_rev: 0,
++    ...overrides,
++  };
++}
++
++function userEntry(seq: number, text: string): TimelineEntry {
++  return { seq, type: "user", content: [{ type: "text", text }], uuid: `u-${seq}` };
++}
++
++function mockIdleSession() {
++  vi.spyOn(API, "listAssistantSessions").mockResolvedValue({ sessions: [makeSession("session-1", "idle")] });
++  vi.spyOn(API, "getAssistantSession").mockResolvedValue({ session: makeSession("session-1", "idle") });
++  vi.spyOn(API, "listAssistantEntries").mockResolvedValue(makeEntriesResponse());
++}
++
++describe("useAssistantSession summary branch", () => {
++  beforeEach(() => {
++    useAssistantStore.setState(useAssistantStore.getInitialState(), true);
++    FakeSseStream.reset();
++    localStorage.clear();
++    vi.restoreAllMocks();
++    vi.spyOn(API, "openAssistantEntriesStream").mockImplementation((options) => new FakeSseStream(options.onEvent));
++    vi.spyOn(API, "listAssistantSkills").mockResolvedValue({ skills: [] });
++  });
++
++  it("reuses a summary branch key only for an unfinished attempt with the same content", async () => {
++    mockIdleSession();
++    const branch = vi.spyOn(API, "branchAssistantSessionFromSummary").mockRejectedValue(new Error("network offline"));
++    const { result } = renderHook(() => useAssistantSession("demo"));
++    await waitFor(() => expect(useAssistantStore.getState().currentSessionId).toBe("session-1"));
++    await act(async () => {
++      await result.current.branchFromSummary("first");
++      await result.current.branchFromSummary("first");
++      await result.current.branchFromSummary("second");
++    });
++    branch.mockResolvedValueOnce({
++      status: "accepted", branch_mode: "summary", session_id: "branch", origin_session_id: "session-1",
++      entry: userEntry(0, "摘要"), queued_message: null,
++    });
++    vi.mocked(API.getAssistantSession).mockImplementation(async (_, id) => ({ session: makeSession(id, "idle") }));
++    await act(async () => {
++      expect(await result.current.branchFromSummary("second")).toBe(true);
++      await result.current.switchSession("session-1");
++      await result.current.branchFromSummary("second");
++    });
++    const keys = branch.mock.calls.map((call) => call[5]);
++    expect(keys).toHaveLength(5);
++    expect(keys[0]).toEqual(expect.any(String));
++    expect(keys[1]).toBe(keys[0]);
++    expect(keys[2]).not.toBe(keys[0]);
++    expect(keys[3]).toBe(keys[2]);
++    expect(keys[4]).not.toBe(keys[3]);
++  });
++
++  it.each(["accepted", "lost"])("refreshes the list after a stale summary branch response (%s)", async (response) => {
++    const original = [makeSession("session-1", "idle"), makeSession("session-3", "idle")];
++    const list = vi.spyOn(API, "listAssistantSessions").mockResolvedValue({ sessions: original });
++    vi.spyOn(API, "getAssistantSession").mockImplementation(async (_, id) => ({ session: makeSession(id, "idle") }));
++    vi.spyOn(API, "listAssistantEntries").mockImplementation(async (_, id) => makeEntriesResponse({ session_id: id }));
++    const deferred = createDeferred<Awaited<ReturnType<typeof API.branchAssistantSessionFromSummary>>>();
++    vi.spyOn(API, "branchAssistantSessionFromSummary").mockReturnValue(deferred.promise);
++    const { result } = renderHook(() => useAssistantSession("demo"));
++    await waitFor(() => expect(useAssistantStore.getState().currentSessionId).toBe("session-1"));
++    let pending!: Promise<boolean>;
++    act(() => { pending = result.current.branchFromSummary(); });
++    await act(async () => { await result.current.switchSession("session-3"); });
++    const sessions = [makeSession("branch", "running"), ...original];
++    list.mockResolvedValue({ sessions });
++    await act(async () => {
++      if (response === "accepted") {
++        deferred.resolve({ status: "accepted", branch_mode: "summary", session_id: "branch", origin_session_id: "session-1", entry: userEntry(0, "摘要"), queued_message: null });
++      } else {
++        deferred.reject(new Error("response lost"));
++      }
++      expect(await pending).toBe(false);
++    });
++    expect(useAssistantStore.getState().currentSessionId).toBe("session-3");
++    expect(useAssistantStore.getState().sessions).toEqual(sessions);
++  });
++});
+diff --git a/frontend/src/hooks/useAssistantSession.test.tsx b/frontend/src/hooks/useAssistantSession.test.tsx
+index 50d0778..4e96a9f 100644
+--- a/frontend/src/hooks/useAssistantSession.test.tsx
++++ b/frontend/src/hooks/useAssistantSession.test.tsx
+@@ -2721,7 +2721,7 @@ describe("useAssistantSession", () => {
+     expect(useAssistantStore.getState().currentSessionId).toBe("session-1");
+   });
+ 
+-  it("marks a rewrite startup failure by origin so the card does not replay the composer", async () => {
++  it.each(["rewrite", "summary_branch"] as const)("marks a %s startup failure with its origin", async (origin) => {
+     mockIdleSession([userEntry(0, "原始消息")]);
+     const failure = {
+       version: 1,
+@@ -2736,7 +2736,7 @@ describe("useAssistantSession", () => {
+       },
+       raw: {},
+     };
+-    vi.spyOn(API, "rewriteAssistantMessage").mockRejectedValue(
++    vi.spyOn(API, origin === "rewrite" ? "rewriteAssistantMessage" : "branchAssistantSessionFromSummary").mockRejectedValue(
+       new AgentFailureError("Agent 启动失败", failure),
+     );
+ 
+@@ -2747,12 +2747,13 @@ describe("useAssistantSession", () => {
+     useAssistantStore.getState().setEditingTurnUuid("u-0");
+ 
+     await act(async () => {
+-      expect(await result.current.rewriteMessage("u-0", "改写后的消息")).toBe(false);
++      const operation = origin === "rewrite" ? result.current.rewriteMessage("u-0", "改写后的消息") : result.current.branchFromSummary();
++      expect(await operation).toBe(false);
+     });
+ 
+     const state = useAssistantStore.getState();
+     expect(state.startupFailure).toEqual(failure);
+-    expect(state.startupFailureOrigin).toBe("rewrite");
++    expect(state.startupFailureOrigin).toBe(origin);
+     expect(state.editingTurnUuid).toBe("u-0");
+   });
+ 
+diff --git a/frontend/src/hooks/useAssistantSession.ts b/frontend/src/hooks/useAssistantSession.ts
+index 9be91db..d6ebd07 100644
+--- a/frontend/src/hooks/useAssistantSession.ts
++++ b/frontend/src/hooks/useAssistantSession.ts
+@@ -158,6 +158,7 @@ export function useAssistantSession(projectName: string | null) {
+   const sessionAbort = useRef<AbortController | null>(null);
+   const failedSendRef = useRef<{ clientKey: string; signature: string } | null>(null);
+   const pendingEditsRef = useRef(new Set<string>());
++  const summaryBranchAttemptRef = useRef<{ clientKey: string; signature: string } | null>(null);
+   const rewriteAttemptRef = useRef<{ clientKey: string; signature: string } | null>(null);
+ 
+   const syncPendingQuestion = useCallback((question: PendingQuestion | null) => {
+@@ -261,7 +262,7 @@ export function useAssistantSession(projectName: string | null) {
+       .catch(() => { });
+   }, [projectName, store]);
+ 
+-  const reconcileAfterStaleRewrite = useCallback((originSessionId: string) => {
++  const reconcileAfterStaleBranch = useCallback((originSessionId: string) => {
+     if (!projectName) return;
+     const key = deletingKey(projectName, originSessionId);
+     if ((deletingCurrentRef.current[key] ?? 0) > 0) {
+@@ -1032,7 +1033,7 @@ export function useAssistantSession(projectName: string | null) {
+         );
+ 
+         if (!operation.isCurrent()) {
+-          if (!projectSignal?.aborted) reconcileAfterStaleRewrite(originSessionId);
++          if (!projectSignal?.aborted) reconcileAfterStaleBranch(originSessionId);
+           return false;
+         }
+         rewriteAttemptRef.current = null;
+@@ -1062,7 +1063,7 @@ export function useAssistantSession(projectName: string | null) {
+         return true;
+       } catch (err) {
+         if (!operation.isCurrent()) {
+-          if (!projectSignal?.aborted) reconcileAfterStaleRewrite(originSessionId);
++          if (!projectSignal?.aborted) reconcileAfterStaleBranch(originSessionId);
+           return false;
+         }
+         if (err instanceof AgentFailureError) {
+@@ -1074,7 +1075,7 @@ export function useAssistantSession(projectName: string | null) {
+         return false;
+       }
+     },
+-    [projectName, reconcileAfterStaleRewrite, sessionOperation, switchSession, store, t, writeSessions],
++    [projectName, reconcileAfterStaleBranch, sessionOperation, switchSession, store, t, writeSessions],
+   );
+ 
+   const branchFromSummary = useCallback(
+@@ -1084,11 +1085,16 @@ export function useAssistantSession(projectName: string | null) {
+       if (store.getState().sending) return false;
+ 
+       const operation = sessionOperation();
++      const projectSignal = projectAbortRef.current?.signal;
+       if (!operation.isCurrent()) return false;
+       store.getState().setSending(true);
+       store.getState().setError(null);
+       store.getState().setStartupFailure(null);
+ 
++      const signature = JSON.stringify([projectName, originSessionId, content]);
++      const previous = summaryBranchAttemptRef.current;
++      const attempt = { signature, clientKey: previous?.signature === signature ? previous.clientKey : uid() };
++      summaryBranchAttemptRef.current = attempt;
+       try {
+         const result = await API.branchAssistantSessionFromSummary(
+           projectName,
+@@ -1096,9 +1102,13 @@ export function useAssistantSession(projectName: string | null) {
+           content,
+           undefined,
+           undefined,
+-          uid(),
++          attempt.clientKey,
+         );
+-        if (!operation.isCurrent()) return false;
++        if (summaryBranchAttemptRef.current === attempt) summaryBranchAttemptRef.current = null;
++        if (!operation.isCurrent()) {
++          if (!projectSignal?.aborted) reconcileAfterStaleBranch(originSessionId);
++          return false;
++        }
+ 
+         const newSessionId = result.session_id;
+         const sessions = store.getState().sessions;
+@@ -1122,9 +1132,12 @@ export function useAssistantSession(projectName: string | null) {
+         await switchSession(newSessionId);
+         return true;
+       } catch (err) {
+-        if (!operation.isCurrent()) return false;
++        if (!operation.isCurrent()) {
++          if (!projectSignal?.aborted) reconcileAfterStaleBranch(originSessionId);
++          return false;
++        }
+         if (err instanceof AgentFailureError) {
+-          store.getState().setStartupFailure(err.failure, "send");
++          store.getState().setStartupFailure(err.failure, "summary_branch");
+         } else {
+           store.getState().setError(errMsg(err, t("agent_branch_from_summary_failed")));
+         }
+@@ -1132,7 +1145,7 @@ export function useAssistantSession(projectName: string | null) {
+         return false;
+       }
+     },
+-    [projectName, sessionOperation, store, switchSession, t, writeSessions],
++    [projectName, reconcileAfterStaleBranch, sessionOperation, store, switchSession, t, writeSessions],
+   );
+ 
+   const deleteSession = useCallback(async (sessionId: string): Promise<boolean> => {
+diff --git a/frontend/src/hooks/useCredentialForm.ts b/frontend/src/hooks/useCredentialForm.ts
+index ee6fd51..3f96852 100644
+--- a/frontend/src/hooks/useCredentialForm.ts
++++ b/frontend/src/hooks/useCredentialForm.ts
+@@ -33,7 +33,7 @@ export interface CredentialForm {
+   setEngineKind: (v: string) => void;
+   setCliPath: (v: string) => void;
+   setCliArgs: (v: string[]) => void;
+-  setPresetIdRaw: (v: string) => void;
++  setSubscriptionPresetId: (v: string) => void;
+   setApiKey: (v: string) => void;
+   setBaseUrl: (v: string) => void;
+   setDisplayName: (v: string) => void;
+@@ -60,7 +60,13 @@ export function useCredentialForm(
+   const [billingMode, setBillingMode] = useState<AgentBillingMode>(initialBillingMode);
+   const [protocol, setProtocolState] = useState<AgentWireProtocol>(initial?.protocol ?? "anthropic");
+   const [engineKind, setEngineKind] = useState<string>(initial?.engine_kind ?? "");
+-  const [presetId, setPresetId] = useState(initial?.preset_id ?? customSentinelId);
++  const [apiKeyPresetId, setApiKeyPresetId] = useState(
++    initialAuthMode === "api_key" ? initial?.preset_id ?? customSentinelId : customSentinelId,
++  );
++  const [subscriptionPresetId, setSubscriptionPresetId] = useState(
++    initialAuthMode === "subscription" ? initial?.preset_id ?? customSentinelId : customSentinelId,
++  );
++  const presetId = authMode === "api_key" ? apiKeyPresetId : subscriptionPresetId;
+   const [cliPath, setCliPath] = useState(initial?.cli_path ?? "");
+   const [cliArgs, setCliArgs] = useState<string[]>(initial?.cli_args ? [...initial.cli_args] : []);
+   const [apiKey, setApiKey] = useState(initial?.api_key ?? "");
+@@ -96,13 +102,13 @@ export function useCredentialForm(
+     setEngineKind("");
+     clearModels();
+     if (next !== "anthropic") {
+-      setPresetId(customSentinelId);
++      setApiKeyPresetId(customSentinelId);
+     }
+   };
+ 
+   const setPreset = (id: string) => {
+     if (id === presetId) return;
+-    setPresetId(id);
++    setApiKeyPresetId(id);
+     clearModels();
+     if (id === customSentinelId) {
+       setBaseUrl("");
+@@ -177,7 +183,7 @@ export function useCredentialForm(
+     setEngineKind,
+     setCliPath,
+     setCliArgs,
+-    setPresetIdRaw: setPresetId,
++    setSubscriptionPresetId,
+     setApiKey,
+     setBaseUrl,
+     setDisplayName,
+diff --git a/frontend/src/i18n/en/dashboard.ts b/frontend/src/i18n/en/dashboard.ts
+index 64d580b..e063514 100644
+--- a/frontend/src/i18n/en/dashboard.ts
++++ b/frontend/src/i18n/en/dashboard.ts
+@@ -1639,8 +1639,8 @@ export default {
+   agent_oauth_codex_cli_missing: "Codex CLI was not detected locally. Install Codex CLI first.",
+   agent_oauth_codex_not_logged_in: "Not signed in to a Codex subscription account yet.",
+   agent_oauth_codex_name_placeholder: "Codex Subscription",
+-  agent_branch_from_summary_action: "New branch from event log summary",
+-  agent_branch_from_summary_failed: "Failed to open a summary branch from event log",
++  agent_branch_from_summary_action: "Create a branch from the conversation summary",
++  agent_branch_from_summary_failed: "Couldn’t create a branch from the conversation summary. Try again.",
+   agent_oauth_recheck: "Re-check",
+   agent_oauth_detected_account: "Signed in as: {{account}}",
+   agent_oauth_cli_missing: "Claude CLI was not detected locally. Install Claude Code CLI first.",
+@@ -1691,7 +1691,7 @@ export default {
+   acp_command_hint: "Enter an absolute path or command on PATH. Paths inside project or unmanaged data directories are blocked.",
+   acp_args_label: "Literal argument array (argv)",
+   acp_add_arg: "Add argument",
+-  acp_args_empty_hint: "No extra arguments. The executable will be spawned directly with no arguments.",
++  acp_args_empty_hint: "No extra startup arguments are set. Default arguments from the registry entry may still apply.",
+   acp_arg_item_label: "Argument {{index}}",
+   acp_remove_arg: "Remove argument {{index}}",
+   acp_args_literal_hint: "Each entry is passed as a literal argv item directly to the process without shell expansion.",
+diff --git a/frontend/src/i18n/ru/dashboard.ts b/frontend/src/i18n/ru/dashboard.ts
+index 8722528..556d3a8 100644
+--- a/frontend/src/i18n/ru/dashboard.ts
++++ b/frontend/src/i18n/ru/dashboard.ts
+@@ -1685,8 +1685,8 @@ export default {
+   agent_oauth_codex_cli_missing: "Codex CLI не найден. Установите Codex CLI.",
+   agent_oauth_codex_not_logged_in: "Вход в аккаунт подписки Codex не выполнен.",
+   agent_oauth_codex_name_placeholder: "Подписка Codex",
+-  agent_branch_from_summary_action: "Новая ветка по сводке журнала событий",
+-  agent_branch_from_summary_failed: "Не удалось создать ветку по сводке журнала событий",
++  agent_branch_from_summary_action: "Создать ветку из краткого содержания диалога",
++  agent_branch_from_summary_failed: "Не удалось создать ветку из краткого содержания диалога. Попробуйте ещё раз.",
+   agent_oauth_recheck: "Проверить снова",
+   agent_oauth_detected_account: "Обнаружен аккаунт: {{account}}",
+   agent_oauth_cli_missing: "Claude CLI не найден. Установите Claude Code CLI.",
+@@ -1737,7 +1737,7 @@ export default {
+   acp_command_hint: "Укажите абсолютный путь или команду из PATH. Пути в каталоге проекта или неуправляемом каталоге данных запрещены.",
+   acp_args_label: "Массив буквальных аргументов (argv)",
+   acp_add_arg: "Добавить аргумент",
+-  acp_args_empty_hint: "Дополнительные аргументы не заданы — исполняемый файл запустится без аргументов.",
++  acp_args_empty_hint: "Дополнительные аргументы запуска не заданы. Могут применяться аргументы по умолчанию из реестра.",
+   acp_arg_item_label: "Аргумент {{index}}",
+   acp_remove_arg: "Удалить аргумент {{index}}",
+   acp_args_literal_hint: "Каждый элемент передаётся в процесс напрямую как буквальный элемент argv без раскрытия через оболочку.",
+diff --git a/frontend/src/i18n/vi/dashboard.ts b/frontend/src/i18n/vi/dashboard.ts
+index 37f43e8..fb4728e 100644
+--- a/frontend/src/i18n/vi/dashboard.ts
++++ b/frontend/src/i18n/vi/dashboard.ts
+@@ -1635,8 +1635,8 @@ export default {
+   agent_oauth_codex_cli_missing: "Không tìm thấy Codex CLI trên máy. Hãy cài Codex CLI trước.",
+   agent_oauth_codex_not_logged_in: "Chưa đăng nhập tài khoản gói Codex.",
+   agent_oauth_codex_name_placeholder: "Gói thuê bao Codex",
+-  agent_branch_from_summary_action: "Mở nhánh mới từ tóm tắt nhật ký sự kiện",
+-  agent_branch_from_summary_failed: "Không thể mở nhánh mới từ tóm tắt nhật ký sự kiện",
++  agent_branch_from_summary_action: "Tạo nhánh từ bản tóm tắt cuộc trò chuyện",
++  agent_branch_from_summary_failed: "Không thể tạo nhánh từ bản tóm tắt cuộc trò chuyện. Hãy thử lại.",
+   agent_oauth_recheck: "Kiểm tra lại",
+   agent_oauth_detected_account: "Đã phát hiện tài khoản: {{account}}",
+   agent_oauth_cli_missing: "Không tìm thấy Claude CLI trên máy. Hãy cài Claude Code CLI trước.",
+@@ -1687,7 +1687,7 @@ export default {
+   acp_command_hint: "Nhập đường dẫn tuyệt đối hoặc tên lệnh trong PATH. Không cho phép đường dẫn nằm trong thư mục dự án hoặc thư mục dữ liệu không được quản lý.",
+   acp_args_label: "Mảng tham số nguyên văn (argv)",
+   acp_add_arg: "Thêm tham số",
+-  acp_args_empty_hint: "Chưa có tham số bổ sung. Tệp thực thi sẽ chạy trực tiếp không kèm tham số.",
++  acp_args_empty_hint: "Chưa đặt tham số khởi chạy bổ sung. Các tham số mặc định của mục đăng ký vẫn có thể được áp dụng.",
+   acp_arg_item_label: "Tham số {{index}}",
+   acp_remove_arg: "Xóa tham số {{index}}",
+   acp_args_literal_hint: "Mỗi mục được truyền nguyên văn vào mảng argv của tiến trình, tuyệt đối không qua Shell.",
+diff --git a/frontend/src/i18n/zh/dashboard.ts b/frontend/src/i18n/zh/dashboard.ts
+index 5546aee..878b8cd 100644
+--- a/frontend/src/i18n/zh/dashboard.ts
++++ b/frontend/src/i18n/zh/dashboard.ts
+@@ -1639,8 +1639,8 @@ export default {
+   agent_oauth_codex_cli_missing: "未检测到本机 Codex CLI，请先安装 Codex CLI。",
+   agent_oauth_codex_not_logged_in: "尚未登录 Codex 订阅账号，点击下方按钮开始登录。",
+   agent_oauth_codex_name_placeholder: "Codex 订阅",
+-  agent_branch_from_summary_action: "基于事件日志摘要新开分支",
+-  agent_branch_from_summary_failed: "基于事件日志摘要新开分支失败",
++  agent_branch_from_summary_action: "从对话摘要创建分支",
++  agent_branch_from_summary_failed: "未能从对话摘要创建分支，请重试",
+   agent_oauth_recheck: "重新检测",
+   agent_oauth_detected_account: "已检测到登录账号：{{account}}",
+   agent_oauth_cli_missing: "未检测到本机 Claude CLI，请先安装 Claude Code CLI。",
+@@ -1691,7 +1691,7 @@ export default {
+   acp_command_hint: "输入绝对路径或 PATH 中的命令名；禁止指向项目目录或非托管数据目录内的文件。",
+   acp_args_label: "字面量参数列表（argv）",
+   acp_add_arg: "添加参数",
+-  acp_args_empty_hint: "未添加额外启动参数，将直接以零参数启动可执行文件。",
++  acp_args_empty_hint: "未设置额外启动参数。注册表条目的默认参数仍可能生效。",
+   acp_arg_item_label: "第 {{index}} 个参数",
+   acp_remove_arg: "删除第 {{index}} 个参数",
+   acp_args_literal_hint: "每个参数均作为独立字面量直接传给进程，绝不经由 Shell 展开。",
+diff --git a/frontend/src/stores/assistant-store.ts b/frontend/src/stores/assistant-store.ts
+index 3cdeb14..41cf006 100644
+--- a/frontend/src/stores/assistant-store.ts
++++ b/frontend/src/stores/assistant-store.ts
+@@ -25,7 +25,7 @@ import {
+   type DraftMirror,
+ } from "@/utils/entry-projection";
+ 
+-export type StartupFailureOrigin = "send" | "rewrite";
++export type StartupFailureOrigin = "send" | "rewrite" | "summary_branch";
+ 
+ export type SessionResumeSignal =
+   | { kind: "resumed"; projectName: string; sessionId: string }
+diff --git a/lib/i18n/en/errors.py b/lib/i18n/en/errors.py
+index 9c0723e..70560e4 100644
+--- a/lib/i18n/en/errors.py
++++ b/lib/i18n/en/errors.py
+@@ -794,6 +794,7 @@ MESSAGES = {
+     "session_capacity_exceeded": "Concurrent session limit reached, please try again later",
+     "session_question_unavailable": "The session is not running or has no pending question",
+     "rewrite_anchor_invalid": "The message you are editing is not part of this conversation; refresh and try again",
++    "summary_branch_anchor_invalid": "The message to branch from is not part of this conversation; refresh and try again",
+     "rewrite_blocked_by_question": "Answer the question card in the conversation before editing a message",
+     "rewrite_blocked_by_queued_messages": "Wait until queued messages join the conversation before editing a message",
+     "message_accepted_but_unrecorded": "This message is already being processed but wasn't saved to the conversation history; it won't be sent again, to avoid running it twice. Wait for the Agent's reply instead of resending it",
+@@ -1006,7 +1007,11 @@ MESSAGES = {
+     "agent_cross_engine_switch_unsupported": "Switching engines within an active session is not supported. Start a new session for another engine.",
+     "agent_permission_mode_invalid": "Invalid permission mode: {value}",
+     "agent_permission_mode_unsupported": "The selected agent engine does not support permission mode '{mode}'; startup refused fail-closed.",
+-    "agent_capability_unsupported": "The selected agent engine ({engine}) does not support '{capability}'.",
++    "agent_capability_unsupported": "The selected agent engine ({engine}) does not support this operation.",
++    "agent_capability_unsupported_cold_resume": "The selected agent engine ({engine}) cannot resume an earlier conversation.",
++    "agent_capability_unsupported_native_fork": "The selected agent engine ({engine}) cannot rewrite from this message; create a branch from the conversation summary instead.",
++    "agent_capability_unsupported_queue_withdrawal": "The selected agent engine ({engine}) cannot withdraw a queued message.",
++    "agent_capability_unsupported_interrupt": "The selected agent engine ({engine}) cannot interrupt a reply in progress.",
+     "agent_session_busy_switch_blocked": "Cannot switch session configuration while a turn is running or messages are queued. Wait until the session is idle.",
+     "agent_reasoning_effort_unsupported_with_allowed": "Model {model} does not support reasoning effort {effort}. Choose an available level: {allowed}.",
+     "agent_reasoning_effort_unsupported_none": "Model {model} does not support explicit reasoning effort {effort}. Choose Default (unset).",
+diff --git a/lib/i18n/en/system.py b/lib/i18n/en/system.py
+index 40c20f4..110587e 100644
+--- a/lib/i18n/en/system.py
++++ b/lib/i18n/en/system.py
+@@ -1,4 +1,10 @@
+ MESSAGES = {
+     "system_start": "Starting ArcReel system...",
+     "worker_start": "Starting GenerationWorker...",
++    "summary_branch_header": "[Branched from the conversation summary of session {session_id}]",
++    "summary_branch_empty": "(No prior text messages recorded.)",
++    "summary_branch_continue": "Continue from this summary.",
++    "summary_branch_default_title": "Summary branch",
++    "summary_branch_speaker_user": "User",
++    "summary_branch_speaker_assistant": "Assistant",
+ }
+diff --git a/lib/i18n/ru/errors.py b/lib/i18n/ru/errors.py
+index 4ef51ae..83eee50 100644
+--- a/lib/i18n/ru/errors.py
++++ b/lib/i18n/ru/errors.py
+@@ -791,6 +791,7 @@ MESSAGES = {
+     "session_capacity_exceeded": "Достигнут лимит одновременных сеансов; повторите попытку позже",
+     "session_question_unavailable": "Беседа не запущена или в ней нет вопроса без ответа",
+     "rewrite_anchor_invalid": "Сообщение, которое вы редактируете, не входит в эту беседу; обновите страницу и повторите попытку",
++    "summary_branch_anchor_invalid": "Сообщение, от которого создаётся ветка, не входит в эту беседу; обновите страницу и повторите попытку",
+     "rewrite_blocked_by_question": "Сначала ответьте на карточку вопроса в беседе, затем редактируйте сообщение",
+     "rewrite_blocked_by_queued_messages": "Дождитесь, пока сообщения из очереди войдут в беседу, и только потом редактируйте сообщение",
+     "message_accepted_but_unrecorded": "Это сообщение уже обрабатывается, но не сохранилось в истории беседы; повторно оно не отправится, чтобы не выполнить его дважды. Дождитесь ответа агента и не отправляйте его снова",
+@@ -1003,7 +1004,11 @@ MESSAGES = {
+     "agent_cross_engine_switch_unsupported": "Переключение движка внутри активной сессии не поддерживается. Начните новую сессию.",
+     "agent_permission_mode_invalid": "Недопустимый режим разрешений: {value}",
+     "agent_permission_mode_unsupported": "Выбранный движок агента не поддерживает режим разрешений '{mode}'; запуск отклонён.",
+-    "agent_capability_unsupported": "Выбранный движок агента ({engine}) не поддерживает операцию '{capability}'.",
++    "agent_capability_unsupported": "Выбранный движок агента ({engine}) не поддерживает эту операцию.",
++    "agent_capability_unsupported_cold_resume": "Выбранный движок агента ({engine}) не может возобновить прежнюю беседу.",
++    "agent_capability_unsupported_native_fork": "Выбранный движок агента ({engine}) не может переписать беседу с этого сообщения; создайте ветку по сводке беседы.",
++    "agent_capability_unsupported_queue_withdrawal": "Выбранный движок агента ({engine}) не может отозвать сообщение из очереди.",
++    "agent_capability_unsupported_interrupt": "Выбранный движок агента ({engine}) не может прервать текущий ответ.",
+     "agent_session_busy_switch_blocked": "Невозможно изменить настройки сессии во время выполнения или при наличии сообщений в очереди. Дождитесь завершения.",
+     "agent_reasoning_effort_unsupported_with_allowed": "Модель {model} не поддерживает уровень рассуждения {effort}. Выберите доступный уровень: {allowed}.",
+     "agent_reasoning_effort_unsupported_none": "Модель {model} не поддерживает явное задание уровня рассуждения {effort}. Выберите значение по умолчанию.",
+diff --git a/lib/i18n/ru/system.py b/lib/i18n/ru/system.py
+index 271d3cd..d172f8b 100644
+--- a/lib/i18n/ru/system.py
++++ b/lib/i18n/ru/system.py
+@@ -1,4 +1,10 @@
+ MESSAGES = {
+     "system_start": "Запуск системы ArcReel…",
+     "worker_start": "Запуск GenerationWorker…",
++    "summary_branch_header": "[Ветка создана по сводке беседы сеанса {session_id}]",
++    "summary_branch_empty": "(Предыдущих текстовых сообщений нет.)",
++    "summary_branch_continue": "Продолжи, опираясь на эту сводку.",
++    "summary_branch_default_title": "Ветка по сводке",
++    "summary_branch_speaker_user": "Пользователь",
++    "summary_branch_speaker_assistant": "Ассистент",
+ }
+diff --git a/lib/i18n/vi/errors.py b/lib/i18n/vi/errors.py
+index 69dccd9..f9ad655 100644
+--- a/lib/i18n/vi/errors.py
++++ b/lib/i18n/vi/errors.py
+@@ -796,6 +796,7 @@ MESSAGES = {
+     "session_capacity_exceeded": "Đã đạt giới hạn phiên đồng thời, vui lòng thử lại sau",
+     "session_question_unavailable": "Phiên chưa chạy hoặc không có câu hỏi đang chờ",
+     "rewrite_anchor_invalid": "Tin nhắn bạn muốn sửa không thuộc cuộc trò chuyện này, hãy tải lại rồi thử lại",
++    "summary_branch_anchor_invalid": "Tin nhắn bạn muốn tạo nhánh không thuộc cuộc trò chuyện này, hãy tải lại rồi thử lại",
+     "rewrite_blocked_by_question": "Hãy trả lời thẻ câu hỏi trong cuộc trò chuyện trước khi sửa tin nhắn",
+     "rewrite_blocked_by_queued_messages": "Hãy đợi các tin nhắn đang xếp hàng vào cuộc trò chuyện rồi mới sửa tin nhắn",
+     "message_accepted_but_unrecorded": "Tin nhắn này đã bắt đầu được xử lý nhưng chưa được lưu vào lịch sử cuộc trò chuyện; tin nhắn sẽ không được gửi lại để tránh xử lý hai lần. Hãy đợi Agent phản hồi, không cần gửi lại",
+@@ -1008,7 +1009,11 @@ MESSAGES = {
+     "agent_cross_engine_switch_unsupported": "Không hỗ trợ chuyển đổi engine ngay trong phiên hiện tại. Hãy tạo phiên mới.",
+     "agent_permission_mode_invalid": "Chế độ quyền không hợp lệ: {value}",
+     "agent_permission_mode_unsupported": "Engine Agent đã chọn không hỗ trợ chế độ quyền '{mode}'; đã từ chối khởi chạy để đảm bảo an toàn.",
+-    "agent_capability_unsupported": "Engine Agent đã chọn ({engine}) không hỗ trợ thao tác '{capability}'.",
++    "agent_capability_unsupported": "Engine Agent đã chọn ({engine}) không hỗ trợ thao tác này.",
++    "agent_capability_unsupported_cold_resume": "Engine Agent đã chọn ({engine}) không thể khôi phục cuộc trò chuyện trước đó.",
++    "agent_capability_unsupported_native_fork": "Engine Agent đã chọn ({engine}) không thể sửa lại từ tin nhắn này; hãy tạo nhánh từ bản tóm tắt cuộc trò chuyện.",
++    "agent_capability_unsupported_queue_withdrawal": "Engine Agent đã chọn ({engine}) không thể rút lại tin nhắn đang chờ.",
++    "agent_capability_unsupported_interrupt": "Engine Agent đã chọn ({engine}) không thể ngắt câu trả lời đang chạy.",
+     "agent_session_busy_switch_blocked": "Không thể đổi cấu hình phiên khi đang chạy hoặc còn tin nhắn trong hàng đợi. Hãy đợi phiên rảnh rồi thử lại.",
+     "agent_reasoning_effort_unsupported_with_allowed": "Mô hình {model} không hỗ trợ mức suy luận {effort}. Hãy chọn một mức có sẵn: {allowed}.",
+     "agent_reasoning_effort_unsupported_none": "Mô hình {model} không hỗ trợ chỉ định mức suy luận {effort}. Hãy chọn Mặc định (không đặt).",
+diff --git a/lib/i18n/vi/system.py b/lib/i18n/vi/system.py
+index a8536da..82ce1e6 100644
+--- a/lib/i18n/vi/system.py
++++ b/lib/i18n/vi/system.py
+@@ -1,4 +1,10 @@
+ MESSAGES = {
+     "system_start": "Đang khởi động hệ thống ArcReel...",
+     "worker_start": "Đang khởi động GenerationWorker...",
++    "summary_branch_header": "[Nhánh tạo từ bản tóm tắt cuộc trò chuyện của phiên {session_id}]",
++    "summary_branch_empty": "(Chưa có tin nhắn văn bản nào trước đó.)",
++    "summary_branch_continue": "Hãy tiếp tục dựa trên bản tóm tắt này.",
++    "summary_branch_default_title": "Nhánh từ bản tóm tắt",
++    "summary_branch_speaker_user": "Người dùng",
++    "summary_branch_speaker_assistant": "Trợ lý",
+ }
+diff --git a/lib/i18n/zh/errors.py b/lib/i18n/zh/errors.py
+index d91e648..5434a84 100644
+--- a/lib/i18n/zh/errors.py
++++ b/lib/i18n/zh/errors.py
+@@ -738,6 +738,7 @@ MESSAGES = {
+     "session_capacity_exceeded": "并发会话数已达上限，请稍后再试",
+     "session_question_unavailable": "会话未运行或没有待回答的问题",
+     "rewrite_anchor_invalid": "要改写的消息不在这个会话里，请刷新后重试",
++    "summary_branch_anchor_invalid": "要从这里创建分支的消息不在这个会话里，请刷新后重试",
+     "rewrite_blocked_by_question": "请先回答对话中的提问卡片，再改写消息",
+     "rewrite_blocked_by_queued_messages": "请等排队消息进入对话后，再改写消息",
+     "message_accepted_but_unrecorded": "这条消息已开始处理，但没能写入对话记录；为避免重复执行，不会再次发送。请等待 Agent 回复，无需重发",
+@@ -950,7 +951,11 @@ MESSAGES = {
+     "agent_cross_engine_switch_unsupported": "当前会话暂不支持跨引擎切换，请新建会话以使用其他引擎。",
+     "agent_permission_mode_invalid": "不支持的权限模式：{value}",
+     "agent_permission_mode_unsupported": "当前智能体引擎不支持所请求的权限模式（{mode}），已按安全策略拒绝启动。",
+-    "agent_capability_unsupported": "当前智能体引擎（{engine}）不支持此操作（{capability}）。",
++    "agent_capability_unsupported": "当前智能体引擎（{engine}）不支持此操作。",
++    "agent_capability_unsupported_cold_resume": "当前智能体引擎（{engine}）无法恢复此前的会话。",
++    "agent_capability_unsupported_native_fork": "当前智能体引擎（{engine}）无法从这条消息直接改写，请改用「从对话摘要创建分支」。",
++    "agent_capability_unsupported_queue_withdrawal": "当前智能体引擎（{engine}）无法撤回已排队的消息。",
++    "agent_capability_unsupported_interrupt": "当前智能体引擎（{engine}）无法中断正在进行的回复。",
+     "agent_session_busy_switch_blocked": "会话正在运行或存在排队消息，请等待当前轮次结束并清空排队后再切换配置。",
+     "agent_reasoning_effort_unsupported_with_allowed": "模型 {model} 不支持推理强度 {effort}。请选择可用档位：{allowed}。",
+     "agent_reasoning_effort_unsupported_none": "模型 {model} 不支持显式推理强度 {effort}。请选择默认（不传参）。",
+diff --git a/lib/i18n/zh/system.py b/lib/i18n/zh/system.py
+index 58a33c6..8cdfa2c 100644
+--- a/lib/i18n/zh/system.py
++++ b/lib/i18n/zh/system.py
+@@ -1,4 +1,10 @@
+ MESSAGES = {
+     "system_start": "正在启动 ArcReel 系统…",
+     "worker_start": "正在启动 GenerationWorker…",
++    "summary_branch_header": "[由会话 {session_id} 的对话摘要创建的分支]",
++    "summary_branch_empty": "（此前没有可用的文字消息。）",
++    "summary_branch_continue": "请基于以上摘要继续。",
++    "summary_branch_default_title": "对话摘要分支",
++    "summary_branch_speaker_user": "用户",
++    "summary_branch_speaker_assistant": "助手",
+ }
+diff --git a/server/agent_runtime/cli_manager.py b/server/agent_runtime/cli_manager.py
+index 0b33035..6da9d3d 100644
+--- a/server/agent_runtime/cli_manager.py
++++ b/server/agent_runtime/cli_manager.py
+@@ -218,9 +218,15 @@ async def fetch_official_managed_artifact(engine_kind: str, *, version: str | No
+             resp = await client.get(manifest_url)
+             resp.raise_for_status()
+             manifest = resp.json()
+-            target_version = (version or "").strip() or str(manifest.get("version") or "").strip()
+-            if not target_version:
++            manifest_version = str(manifest.get("version") or "").strip()
++            if not manifest_version:
+                 raise CliLifecycleError("Antigravity release manifest is missing a version")
++            requested_version = (version or "").strip()
++            if requested_version and requested_version != manifest_version:
++                raise CliLifecycleError(
++                    f"Antigravity release manifest only describes {manifest_version}, not the requested {requested_version}"
++                )
++            target_version = manifest_version
+             plat_key = _current_antigravity_platform_key()
+             platforms = manifest.get("platforms") if isinstance(manifest, dict) else None
+             plat_entry = platforms.get(plat_key) if isinstance(platforms, dict) else None
+diff --git a/server/agent_runtime/delegation.py b/server/agent_runtime/delegation.py
+index 50fd33e..ee4ff54 100644
+--- a/server/agent_runtime/delegation.py
++++ b/server/agent_runtime/delegation.py
+@@ -48,39 +48,13 @@ DelegatedMode = Literal["async", "wait"]
+ class DelegateTaskRequest(BaseModel):
+     model_config = ConfigDict(extra="forbid", frozen=True)
+ 
+-    role: DelegatedRole = Field(
+-        description=(
+-            "子会话角色：review 仅挂载服务端物理只读工具子集（审图、审片与只读核查，拒写且拒付费生成）；"
+-            "general 挂载常规项目工具集（长源文梳理、多集并行准备并返回精简摘要）。"
+-        )
+-    )
+-    task: str = Field(min_length=1, max_length=20000, description="交给子会话执行的清晰任务说明与输出要求")
+-    mode: DelegatedMode = Field(
+-        default="async",
+-        description=(
+-            "执行模式：async 立即返回子会话句柄，完成后经持久化 wakeup_delivery 唤醒主会话；"
+-            "wait 同步等待短任务完成并返回摘要。"
+-        ),
+-    )
+-    title: str | None = Field(default=None, max_length=200, description="可选短标题，用于子时间线展示")
+-    connection_id: str | None = Field(
+-        default=None,
+-        min_length=1,
+-        max_length=128,
+-        description="可选指定子会话使用的智能体接入 ID（如为 role='review' 指定视觉接入）；省略时沿用主会话配置",
+-    )
+-    model: str | None = Field(
+-        default=None,
+-        min_length=1,
+-        max_length=128,
+-        description="可选指定子会话模型 ID（如为 role='review' 指定视觉评审模型）；省略时沿用主会话或接入默认",
+-    )
+-    timeout_seconds: float | None = Field(
+-        default=None,
+-        gt=0,
+-        le=MAX_WAIT_TIMEOUT_SECONDS,
+-        description=f"仅 mode='wait' 可选：最长等待秒数（默认 {int(DEFAULT_WAIT_TIMEOUT_SECONDS)}，上限 {int(MAX_WAIT_TIMEOUT_SECONDS)}）",
+-    )
++    role: DelegatedRole
++    task: str = Field(min_length=1, max_length=20000)
++    mode: DelegatedMode = "async"
++    title: str | None = Field(default=None, max_length=200)
++    connection_id: str | None = Field(default=None, min_length=1, max_length=128)
++    model: str | None = Field(default=None, min_length=1, max_length=128)
++    timeout_seconds: float | None = Field(default=None, gt=0, le=MAX_WAIT_TIMEOUT_SECONDS, description="仅用于 wait")
+ 
+     @model_validator(mode="after")
+     def _validate_mode_options(self) -> DelegateTaskRequest:
+diff --git a/server/agent_runtime/drivers/acp.py b/server/agent_runtime/drivers/acp.py
+index 0f3e5bb..b231a35 100644
+--- a/server/agent_runtime/drivers/acp.py
++++ b/server/agent_runtime/drivers/acp.py
+@@ -43,6 +43,7 @@ from server.agent_runtime.driver import (
+     AccountLimitWindow,
+     ApprovalRequest,
+     ApprovalResolution,
++    CapabilityUnsupportedError,
+     EngineAuthProbe,
+     EngineCapabilities,
+     EngineCLINotFoundError,
+@@ -55,6 +56,7 @@ from server.agent_runtime.driver import (
+ )
+ from server.agent_runtime.message_serialization import utc_now_iso
+ from server.agent_runtime.process_env import build_agent_cli_env
++from server.agent_toolset.toolset import REVIEW_ROLE_TOOL_IDS
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -75,6 +77,7 @@ ISOLATED_MCP_STDIO_LAUNCHER_ARGS: tuple[str, ...] = (
+ _CLI_STDOUT_BUFFER_LIMIT = 32 * 1024 * 1024
+ _RPC_INIT_TIMEOUT_S = 30.0
+ _RPC_CONTROL_TIMEOUT_S = 30.0
++_CANCEL_REPLY_TIMEOUT_S = 1.0
+ _PROBE_TIMEOUT_S = 15.0
+ _URL_RE = re.compile(r"https://[^\s\"'<>]+")
+ _ANTIGRAVITY_BINARY_STEMS = frozenset({"agy", "antigravity"})
+@@ -614,6 +617,24 @@ def _select_acp_mode_id(mode: PermissionMode, available_mode_ids: Sequence[str])
+     return None
+ 
+ 
++_REVIEW_MCP_NAMES = frozenset(
++    prefix + tool_id for prefix in ("mcp__arcreel__", "mcp_arcreel_") for tool_id in REVIEW_ROLE_TOOL_IDS
++)
++
++
++def _review_allows_tool_call(tool_call: Mapping[str, Any]) -> bool:
++    kind = tool_call.get("kind")
++    read_kind = kind in ("read", "search", "think", "fetch")
++    if not read_kind and kind not in (None, "other"):
++        return False
++    names = [tool_call[key] for key in ("toolName", "name") if tool_call.get(key) is not None]
++    if not names:
++        names = [tool_call.get("title", "")]
++    if any(isinstance(name, str) and name.startswith("mcp_") for name in names):
++        return all(isinstance(name, str) and name in _REVIEW_MCP_NAMES for name in names)
++    return read_kind
++
++
+ def _select_permission_option_id(
+     options: Sequence[Mapping[str, Any]],
+     *,
+@@ -622,22 +643,18 @@ def _select_permission_option_id(
+     if not options:
+         return None
+     kind_preferences: dict[str, tuple[str, ...]] = {
+-        "allow_once": ("allow_once", "allow_always"),
+-        "allow_session": ("allow_always", "allow_once"),
++        "allow_once": ("allow_once",),
++        "allow_session": ("allow_once",),
+         "allow_always": ("allow_always", "allow_once"),
+         "deny": ("reject_once", "reject_always"),
+         "deny_with_feedback": ("reject_once", "reject_always"),
+     }
+-    preferred_kinds = kind_preferences.get(decision, ("reject_once",))
++    preferred_kinds = kind_preferences.get(decision, ("reject_once", "reject_always"))
+     for kind in preferred_kinds:
+         for opt in options:
+             if str(opt.get("kind") or "").lower() == kind and isinstance(opt.get("optionId"), str):
+                 return opt["optionId"]
+-    if decision.startswith("allow"):
+-        for opt in options:
+-            if "allow" in str(opt.get("kind") or "").lower() and isinstance(opt.get("optionId"), str):
+-                return opt["optionId"]
+-    else:
++    if not decision.startswith("allow"):
+         for opt in options:
+             if "reject" in str(opt.get("kind") or "").lower() and isinstance(opt.get("optionId"), str):
+                 return opt["optionId"]
+@@ -828,7 +845,7 @@ class AcpSessionHandle:
+ 
+         if self._spec.resume_thread_id:
+             if not self._capabilities.supports_cold_resume:
+-                raise EngineConnectionError("ACP agent does not support native session resume")
++                raise CapabilityUnsupportedError("cold_resume", engine_kind="acp")
+             resume_method = "session/load" if self._features.supports_load_session else "session/resume"
+             self._suppressing_replay = True
+             try:
+@@ -1036,7 +1053,8 @@ class AcpSessionHandle:
+         except asyncio.CancelledError:
+             with contextlib.suppress(Exception):
+                 if method == "session/request_permission":
+-                    await self._send_rpc_result(req_id, {"outcome": {"outcome": "cancelled"}})
++                    async with asyncio.timeout(_CANCEL_REPLY_TIMEOUT_S):
++                        await self._send_rpc_result(req_id, {"outcome": {"outcome": "cancelled"}})
+             raise
+         except Exception as exc:
+             with contextlib.suppress(Exception):
+@@ -1052,11 +1070,7 @@ class AcpSessionHandle:
+         raw_input: dict[str, Any] = raw_input_obj if isinstance(raw_input_obj, dict) else {}
+ 
+         if self._spec.role == "review":
+-            kind = tool_call.get("kind")
+-            mcp_name = str(tool_call.get("toolName") or tool_name)
+-            read_only = kind in ("read", "search", "think", "fetch") or (
+-                kind in (None, "other") and mcp_name.startswith("mcp__arcreel__")
+-            )
++            read_only = _review_allows_tool_call(tool_call)
+             if read_only:
+                 options = [opt for opt in options if opt.get("kind") == "allow_once"]
+             decision = "allow_once" if read_only else "deny"
+@@ -1427,8 +1441,13 @@ class AcpSessionHandle:
+ 
+     async def set_permission_mode(self, mode: PermissionMode) -> None:
+         effective = self._resolve_permission_mode(mode)
++        tightening = effective == "approval-required" or (
++            PERMISSION_MODES.index(effective) < PERMISSION_MODES.index(self._effective_permission_mode)
++        )
+         if self._engine_thread_id and self._features.available_mode_ids:
+             target_mode = _select_acp_mode_id(effective, self._features.available_mode_ids)
++            if target_mode is None and tightening:
++                raise EngineConnectionError(f"ACP agent exposes no session mode for {effective}")
+             if target_mode is not None:
+                 try:
+                     await self._send_rpc(
+@@ -1437,8 +1456,8 @@ class AcpSessionHandle:
+                         timeout_s=_RPC_CONTROL_TIMEOUT_S,
+                     )
+                 except Exception as exc:
+-                    if effective == "approval-required":
+-                        raise EngineConnectionError("ACP agent failed to enter approval-required mode") from exc
++                    if tightening:
++                        raise EngineConnectionError(f"ACP agent failed to enter {effective} mode") from exc
+                     if not isinstance(exc, _AcpJsonRpcError):
+                         raise
+         self._effective_permission_mode = effective
+diff --git a/server/agent_runtime/drivers/codex.py b/server/agent_runtime/drivers/codex.py
+index a3aa049..53f9819 100644
+--- a/server/agent_runtime/drivers/codex.py
++++ b/server/agent_runtime/drivers/codex.py
+@@ -555,8 +555,11 @@ class CodexSessionHandle:
+         self._account_ref: str | None = None
+         self._current_model: str | None = spec.model.strip() if spec.model and spec.model.strip() else None
+         self._active_turn_id: str | None = None
++        self._finished_turn_ids: set[str] = set()
+         self._turn_usage_breakdown: dict[str, Any] | None = None
+         self._total_usage_breakdown: dict[str, Any] | None = None
++        self._billed_thread_total: dict[str, int] | None = None
++        self._model_cumulative_usage: dict[str, dict[str, int]] = {}
+         self._model_context_window: int | None = None
+         self._stream_started_items: set[str] = set()
+         self._emitted_tool_starts: set[str] = set()
+@@ -1040,22 +1043,7 @@ class CodexSessionHandle:
+             is_error = status == "failed" or bool(error_msg)
+             subtype = "interrupted" if status == "interrupted" else ("error" if is_error else "success")
+ 
+-            model_name = self._current_model or "codex"
+-            model_usage: dict[str, dict[str, Any]] | None = None
+-            if isinstance(self._total_usage_breakdown, Mapping):
+-                raw_input = int(self._total_usage_breakdown.get("inputTokens") or 0)
+-                cached = int(self._total_usage_breakdown.get("cachedInputTokens") or 0)
+-                cache_write = int(self._total_usage_breakdown.get("cacheWriteInputTokens") or 0)
+-                output = int(self._total_usage_breakdown.get("outputTokens") or 0)
+-                entry: dict[str, Any] = {
+-                    "inputTokens": max(raw_input - cached, 0),
+-                    "cacheReadInputTokens": max(cached, 0),
+-                    "cacheCreationInputTokens": max(cache_write, 0),
+-                    "outputTokens": max(output, 0),
+-                }
+-                if self._model_context_window is not None:
+-                    entry["contextWindow"] = self._model_context_window
+-                model_usage = {model_name: entry}
++            model_usage = self._attribute_thread_usage(self._current_model or "codex")
+ 
+             result_frame: dict[str, Any] = {
+                 "type": "result",
+@@ -1069,6 +1057,9 @@ class CodexSessionHandle:
+             if model_usage is not None:
+                 result_frame["model_usage"] = model_usage
+ 
++            finished_id = turn_map.get("id")
++            if isinstance(finished_id, str):
++                self._finished_turn_ids.add(finished_id)
+             self._active_turn_id = None
+             self._event_queue.put_nowait(result_frame)
+             self._event_queue.put_nowait({"type": "system", "subtype": "session_state_changed", "state": "idle"})
+@@ -1387,6 +1378,9 @@ class CodexSessionHandle:
+                         "input": inputs,
+                     },
+                 )
++                self._event_queue.put_nowait(
++                    {"type": "command_lifecycle", "command_uuid": message_uuid, "state": "accepted"}
++                )
+                 return InputReceipt(message_uuid=message_uuid, accepted_by_engine=True, queued=False)
+             except EngineConnectionError:
+                 if self._active_turn_id is not None:
+@@ -1407,8 +1401,9 @@ class CodexSessionHandle:
+             turn_params["effort"] = effort
+         resp = await self._rpc_call("turn/start", turn_params)
+         turn = resp.get("turn")
+-        if isinstance(turn, Mapping) and isinstance(turn.get("id"), str):
++        if isinstance(turn, Mapping) and isinstance(turn.get("id"), str) and turn["id"] not in self._finished_turn_ids:
+             self._active_turn_id = turn["id"]
++        self._event_queue.put_nowait({"type": "command_lifecycle", "command_uuid": message_uuid, "state": "started"})
+         self._event_queue.put_nowait(
+             {
+                 "type": "user",
+@@ -1444,6 +1439,39 @@ class CodexSessionHandle:
+             enforces_approval_required=CODEX_CAPABILITIES.enforces_approval_required,
+         )
+ 
++    def _attribute_thread_usage(self, model_name: str) -> dict[str, dict[str, Any]] | None:
++        """把线程累计用量的本轮增量记到本轮模型名下，返回各模型自己的累计值。
++
++        Codex 只报告整个线程的累计值；热切换模型后若直接把它记到新模型名下，按模型维护差分基线的
++        计量会把旧模型已结算的用量再按新模型结算一次。首次观测（新会话或冷恢复）整段计入当前模型：
++        冷恢复时计量的基线为空，只记基线不计费。累计值回落时按单轮值计入。
++        """
++        if not isinstance(self._total_usage_breakdown, Mapping):
++            return None
++        raw_input = int(self._total_usage_breakdown.get("inputTokens") or 0)
++        cached = int(self._total_usage_breakdown.get("cachedInputTokens") or 0)
++        current = {
++            "inputTokens": max(raw_input - cached, 0),
++            "cacheReadInputTokens": max(cached, 0),
++            "cacheCreationInputTokens": max(int(self._total_usage_breakdown.get("cacheWriteInputTokens") or 0), 0),
++            "outputTokens": max(int(self._total_usage_breakdown.get("outputTokens") or 0), 0),
++        }
++        previous = self._billed_thread_total
++        if previous is None or any(current[key] < previous.get(key, 0) for key in current):
++            delta = current
++        else:
++            delta = {key: current[key] - previous.get(key, 0) for key in current}
++        self._billed_thread_total = current
++        cumulative = self._model_cumulative_usage.setdefault(model_name, dict.fromkeys(current, 0))
++        for key, value in delta.items():
++            cumulative[key] = cumulative.get(key, 0) + value
++        model_usage: dict[str, dict[str, Any]] = {
++            name: dict(totals) for name, totals in self._model_cumulative_usage.items()
++        }
++        if self._model_context_window is not None:
++            model_usage[model_name]["contextWindow"] = self._model_context_window
++        return model_usage
++
+     async def get_context_usage(self) -> dict[str, Any] | None:
+         breakdown = self._turn_usage_breakdown or self._total_usage_breakdown
+         if not isinstance(breakdown, Mapping) or self._model_context_window is None or self._model_context_window <= 0:
+@@ -1863,7 +1891,7 @@ class CodexDriver:
+             local_url = f"http://127.0.0.1:{port}{parsed.path}"
+             if parsed.query:
+                 local_url = f"{local_url}?{parsed.query}"
+-            async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
++            async with httpx.AsyncClient(timeout=10.0, follow_redirects=False, trust_env=False) as client:
+                 await client.get(local_url)
+         elif code and code.strip():
+             raise ValueError("Codex remote callback requires pasting the full localhost callback URL")
+diff --git a/server/agent_runtime/drivers/pi.py b/server/agent_runtime/drivers/pi.py
+index d4b7b7e..07e9ac8 100644
+--- a/server/agent_runtime/drivers/pi.py
++++ b/server/agent_runtime/drivers/pi.py
+@@ -376,6 +376,7 @@ class PiSessionHandle:
+         self._stdout_task: asyncio.Task[None] | None = None
+         self._stderr_task: asyncio.Task[None] | None = None
+         self._ui_tasks: dict[str, asyncio.Task[None]] = {}
++        self._pending_queued_inputs: list[tuple[str, str]] = []
+         self._write_lock = asyncio.Lock()
+         self._pending_rpc: dict[str, asyncio.Future[dict[str, Any]]] = {}
+         self._rpc_counter = 0
+@@ -829,6 +830,9 @@ class PiSessionHandle:
+ 
+         if etype == "message_start":
+             msg = frame.get("message")
++            if isinstance(msg, Mapping) and msg.get("role") == "user":
++                self._settle_dequeued_input(msg)
++                return
+             if isinstance(msg, Mapping) and msg.get("role") == "assistant":
+                 msg_id = f"pi-msg-{uuid.uuid4().hex[:10]}"
+                 self._current_stream_msg_id = msg_id
+@@ -973,16 +977,48 @@ class PiSessionHandle:
+         cmd: dict[str, Any] = {"type": "prompt", "message": text}
+         if images:
+             cmd["images"] = images
+-        if self._is_streaming:
++        queued = self._is_streaming
++        pending = (message_uuid, text)
++        if queued:
+             cmd["streamingBehavior"] = "steer" if priority == "now" else "followUp"
+-        await self._rpc_command(cmd)
+-        return InputReceipt(message_uuid=message_uuid, accepted_by_engine=True, queued=self._is_streaming)
++            self._pending_queued_inputs.append(pending)
++        try:
++            await self._rpc_command(cmd)
++        except BaseException:
++            if pending in self._pending_queued_inputs:
++                self._pending_queued_inputs.remove(pending)
++            raise
++        return InputReceipt(message_uuid=message_uuid, accepted_by_engine=True, queued=queued)
++
++    def _settle_dequeued_input(self, message: Mapping[str, Any]) -> None:
++        """Pi 取出排队输入开始执行时发出 user 消息的 message_start：据此通知管理器结算对应的排队消息。"""
++        if not self._pending_queued_inputs:
++            return
++        content = message.get("content")
++        if isinstance(content, str):
++            text = content
++        elif isinstance(content, list):
++            text = "\n".join(
++                str(block.get("text") or "")
++                for block in content
++                if isinstance(block, Mapping) and block.get("type") == "text"
++            )
++        else:
++            text = ""
++        index = next((i for i, (_uuid, sent) in enumerate(self._pending_queued_inputs) if sent == text), 0)
++        message_uuid, _text = self._pending_queued_inputs.pop(index)
++        self._event_queue.put_nowait({"type": "command_lifecycle", "command_uuid": message_uuid, "state": "started"})
+ 
+     async def cancel_queued_message(self, message_uuid: str) -> bool:
+         del message_uuid
+         return False
+ 
+     async def interrupt(self) -> None:
++        pending_ui = list(self._ui_tasks.values())
++        for task in pending_ui:
++            task.cancel()
++        if pending_ui:
++            await asyncio.gather(*pending_ui, return_exceptions=True)
+         await self._rpc_command({"type": "abort"}, deadline_seconds=10.0)
+ 
+     async def set_model(self, model: str | None) -> None:
+diff --git a/server/agent_runtime/pi_extension.mjs b/server/agent_runtime/pi_extension.mjs
+index f128fe1..d5953af 100644
+--- a/server/agent_runtime/pi_extension.mjs
++++ b/server/agent_runtime/pi_extension.mjs
+@@ -6,6 +6,31 @@ const APPROVAL_PREFIX = "__ARCREEL_APPROVAL__:";
+ const QUESTION_PREFIX = "__ARCREEL_QUESTION__:";
+ const MCP_BINDING_STATUS_KEY = "arcreel-mcp-binding";
+ const RESERVED_NAMES = new Set(["arcreel"]);
++const MCP_HANDSHAKE_TIMEOUT_MS = 10000;
++const MCP_TOOLS_LIST_MAX_PAGES = 50;
++
++function combineSignals(signal, timeoutMs) {
++  const signals = [];
++  if (signal) signals.push(signal);
++  if (timeoutMs) signals.push(AbortSignal.timeout(timeoutMs));
++  if (signals.length === 0) return undefined;
++  return signals.length === 1 ? signals[0] : AbortSignal.any(signals);
++}
++
++async function listAllTools(client, options) {
++  const tools = [];
++  const seenCursors = new Set();
++  let cursor;
++  for (let page = 0; page < MCP_TOOLS_LIST_MAX_PAGES; page += 1) {
++    const res = await client.rpc("tools/list", cursor === undefined ? {} : { cursor }, options);
++    if (Array.isArray(res?.tools)) tools.push(...res.tools);
++    const next = res?.nextCursor;
++    if (typeof next !== "string" || seenCursors.has(next)) break;
++    seenCursors.add(next);
++    cursor = next;
++  }
++  return tools;
++}
+ 
+ function isLoopbackHost(hostname) {
+   const lower = String(hostname || "").toLowerCase();
+@@ -60,7 +85,8 @@ class StreamableHttpMcpClient {
+     this.nextId = 1;
+   }
+ 
+-  async rpc(method, params, isNotification = false) {
++  async rpc(method, params, options = {}) {
++    const isNotification = Boolean(options.notification);
+     const id = isNotification ? undefined : this.nextId++;
+     const body = isNotification
+       ? { jsonrpc: "2.0", method, params: params ?? {} }
+@@ -77,6 +103,7 @@ class StreamableHttpMcpClient {
+       method: "POST",
+       headers,
+       body: JSON.stringify(body),
++      signal: combineSignals(options.signal, options.timeoutMs),
+     });
+     const sid = resp.headers.get("mcp-session-id");
+     if (sid) this.sessionId = sid;
+@@ -108,20 +135,24 @@ class StreamableHttpMcpClient {
+   }
+ 
+   async initialize() {
+-    await this.rpc("initialize", {
+-      protocolVersion: "2025-03-26",
+-      capabilities: {},
+-      clientInfo: { name: "arcreel-pi-extension", version: "1.0.0" },
+-    });
+-    await this.rpc("notifications/initialized", {}, true);
++    const options = { timeoutMs: MCP_HANDSHAKE_TIMEOUT_MS };
++    await this.rpc(
++      "initialize",
++      {
++        protocolVersion: "2025-03-26",
++        capabilities: {},
++        clientInfo: { name: "arcreel-pi-extension", version: "1.0.0" },
++      },
++      options,
++    );
++    await this.rpc("notifications/initialized", {}, { ...options, notification: true });
+   }
+ 
+   async listTools() {
+-    const res = await this.rpc("tools/list", {});
+-    return Array.isArray(res?.tools) ? res.tools : [];
++    return listAllTools(this, { timeoutMs: MCP_HANDSHAKE_TIMEOUT_MS });
+   }
+ 
+-  async callTool(name, args, toolCallId) {
++  async callTool(name, args, toolCallId, signal) {
+     const params = {
+       name,
+       arguments: args && typeof args === "object" ? args : {},
+@@ -129,7 +160,7 @@ class StreamableHttpMcpClient {
+     if (toolCallId) {
+       params._meta = { "arcreel/toolUseId": toolCallId };
+     }
+-    return this.rpc("tools/call", params);
++    return this.rpc("tools/call", params, { signal });
+   }
+ 
+   async close() {}
+@@ -147,7 +178,7 @@ class StdioMcpClient {
+ 
+   async initialize() {
+     this.proc = spawn(this.command, this.args, {
+-      stdio: ["pipe", "pipe", "pipe"],
++      stdio: ["pipe", "pipe", "ignore"],
+       env: process.env,
+     });
+     this.proc.stdout.setEncoding("utf8");
+@@ -178,11 +209,15 @@ class StdioMcpClient {
+       }
+       this.pending.clear();
+     });
+-    await this.rpc("initialize", {
+-      protocolVersion: "2024-11-05",
+-      capabilities: {},
+-      clientInfo: { name: "arcreel-pi-extension", version: "1.0.0" },
+-    });
++    await this.rpc(
++      "initialize",
++      {
++        protocolVersion: "2024-11-05",
++        capabilities: {},
++        clientInfo: { name: "arcreel-pi-extension", version: "1.0.0" },
++      },
++      { timeoutMs: MCP_HANDSHAKE_TIMEOUT_MS },
++    );
+     this.notify("notifications/initialized", {});
+   }
+ 
+@@ -191,28 +226,45 @@ class StdioMcpClient {
+     this.proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method, params: params ?? {} })}\n`);
+   }
+ 
+-  rpc(method, params) {
++  rpc(method, params, options = {}) {
+     return new Promise((resolve, reject) => {
+       if (!this.proc?.stdin?.writable) {
+         reject(new Error("Stdio MCP stdin unavailable"));
+         return;
+       }
++      const signal = combineSignals(options.signal, options.timeoutMs);
++      if (signal?.aborted) {
++        reject(new Error(`Stdio MCP ${method} aborted`));
++        return;
++      }
+       const id = this.nextId++;
+-      this.pending.set(id, { resolve, reject });
++      const onAbort = () => {
++        this.pending.delete(id);
++        reject(new Error(`Stdio MCP ${method} aborted`));
++      };
++      signal?.addEventListener("abort", onAbort, { once: true });
++      const settle = (fn) => (value) => {
++        signal?.removeEventListener("abort", onAbort);
++        fn(value);
++      };
++      this.pending.set(id, { resolve: settle(resolve), reject: settle(reject) });
+       this.proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params: params ?? {} })}\n`);
+     });
+   }
+ 
+   async listTools() {
+-    const res = await this.rpc("tools/list", {});
+-    return Array.isArray(res?.tools) ? res.tools : [];
++    return listAllTools(this, { timeoutMs: MCP_HANDSHAKE_TIMEOUT_MS });
+   }
+ 
+-  async callTool(name, args) {
+-    return this.rpc("tools/call", {
+-      name,
+-      arguments: args && typeof args === "object" ? args : {},
+-    });
++  async callTool(name, args, signal) {
++    return this.rpc(
++      "tools/call",
++      {
++        name,
++        arguments: args && typeof args === "object" ? args : {},
++      },
++      { signal },
++    );
+   }
+ 
+   async close() {
+@@ -243,10 +295,11 @@ function normalizeMcpResult(result) {
+   if (content.length === 0) {
+     content.push({ type: "text", text: JSON.stringify(result ?? {}) });
+   }
+-  return {
+-    content,
+-    details: { isError: Boolean(result?.isError) },
+-  };
++  if (result?.isError) {
++    const message = content.filter((item) => item.type === "text").map((item) => item.text).join("\n");
++    throw new Error(message || "MCP tool returned an error");
++  }
++  return { content, details: {} };
+ }
+ 
+ function sanitizeJsonSchema(schema) {
+@@ -316,8 +369,8 @@ export default async function arcreelPiExtension(pi) {
+         description: tool.description || `ArcReel MCP tool ${tool.name}`,
+         promptSnippet: `${fullName}: ${(tool.description || tool.name).split("\n")[0]}`,
+         parameters: sanitizeJsonSchema(tool.inputSchema),
+-        async execute(toolCallId, params) {
+-          const result = await arcreelClient.callTool(tool.name, params, toolCallId);
++        async execute(toolCallId, params, signal) {
++          const result = await arcreelClient.callTool(tool.name, params, toolCallId, signal);
+           return normalizeMcpResult(result);
+         },
+       });
+@@ -335,8 +388,8 @@ export default async function arcreelPiExtension(pi) {
+   if (role !== "review" && Array.isArray(config.thirdPartyServers)) {
+     for (const srv of config.thirdPartyServers) {
+       if (!srv || !srv.name || RESERVED_NAMES.has(String(srv.name).toLowerCase())) continue;
++      let client = null;
+       try {
+-        let client = null;
+         if (srv.transport === "http" && srv.url) {
+           const headerEnvMap = srv.headerEnvVars || {};
+           client = new StreamableHttpMcpClient(srv.url, () => {
+@@ -352,8 +405,8 @@ export default async function arcreelPiExtension(pi) {
+         }
+         if (!client) continue;
+         await client.initialize();
+-        clients.push(client);
+         const tools = await client.listTools();
++        clients.push(client);
+         for (const tool of tools) {
+           const fullName = `mcp__${srv.name}__${tool.name}`;
+           pi.registerTool({
+@@ -362,14 +415,17 @@ export default async function arcreelPiExtension(pi) {
+             description: tool.description || `MCP tool ${srv.name}:${tool.name}`,
+             promptSnippet: `${fullName}: ${(tool.description || tool.name).split("\n")[0]}`,
+             parameters: sanitizeJsonSchema(tool.inputSchema),
+-            async execute(_toolCallId, params) {
+-              const result = await client.callTool(tool.name, params);
++            async execute(_toolCallId, params, signal) {
++              const result = await client.callTool(tool.name, params, signal);
+               return normalizeMcpResult(result);
+             },
+           });
+         }
+       } catch (err) {
+         process.stderr.write(`arcreel-pi-extension: failed to attach MCP server ${srv.name}: ${String(err)}\n`);
++        if (client) {
++          await client.close().catch(() => {});
++        }
+       }
+     }
+   }
+@@ -406,13 +462,13 @@ export default async function arcreelPiExtension(pi) {
+       },
+       required: ["questions"],
+     },
+-    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
++    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+       if (!ctx?.ui?.input) {
+-        return { content: [{ type: "text", text: "Interactive questions unavailable" }], details: { isError: true } };
++        throw new Error("Interactive questions unavailable");
+       }
+-      const rawAnswer = await ctx.ui.input(`${QUESTION_PREFIX}${JSON.stringify(params)}`, "");
++      const rawAnswer = await ctx.ui.input(`${QUESTION_PREFIX}${JSON.stringify(params)}`, "", { signal });
+       if (rawAnswer === undefined) {
+-        return { content: [{ type: "text", text: "User cancelled question" }], details: { isError: true } };
++        throw new Error("User cancelled question");
+       }
+       return { content: [{ type: "text", text: String(rawAnswer) }], details: {} };
+     },
+@@ -437,12 +493,11 @@ export default async function arcreelPiExtension(pi) {
+       tool_call_id: event.toolCallId || null,
+       tool_input: event.input && typeof event.input === "object" ? event.input : {},
+     };
+-    const decision = await ctx.ui.select(`${APPROVAL_PREFIX}${JSON.stringify(payload)}`, [
+-      "allow_once",
+-      "allow_session",
+-      "allow_always",
+-      "deny",
+-    ]);
++    const decision = await ctx.ui.select(
++      `${APPROVAL_PREFIX}${JSON.stringify(payload)}`,
++      ["allow_once", "allow_session", "allow_always", "deny"],
++      { signal: ctx.signal },
++    );
+     if (decision === "allow_once" || decision === "allow_session" || decision === "allow_always") {
+       return undefined;
+     }
+diff --git a/server/agent_runtime/service.py b/server/agent_runtime/service.py
+index b901a6e..e91425c 100644
+--- a/server/agent_runtime/service.py
++++ b/server/agent_runtime/service.py
+@@ -30,7 +30,7 @@ from lib.config.repository import SystemSettingRepository
+ from lib.db.repositories.agent_connection_repo import AgentConnectionRepository
+ from lib.db.repositories.wakeup_delivery_repo import WakeupDeliveryRepository
+ from lib.generation.generation_queue import get_generation_queue
+-from lib.i18n import DEFAULT_LOCALE
++from lib.i18n import DEFAULT_LOCALE, _
+ from lib.infra.data_root_layout import DataRootLayout
+ from lib.project.project_manager import ProjectManager
+ from server.agent_runtime.driver import (
+@@ -621,6 +621,7 @@ class AssistantService:
+         }
+ 
+     _INTERRUPT_SETTLE_TIMEOUT = 30.0
++    _SUMMARY_BRANCH_MAX_LINES = 20
+     _INTERRUPT_SETTLE_POLL = 0.05
+ 
+     async def rewrite_message(
+@@ -748,8 +749,53 @@ class AssistantService:
+         locale: str = DEFAULT_LOCALE,
+         client_key: str | None = None,
+     ) -> dict[str, Any]:
+-        """Start a new session seeded with a structured summary of an existing session's event log."""
++        """Start a new session seeded with a structured summary of an existing session's event log.
++
++        ``client_key`` 与普通新会话入口共用受理去重：重试命中已受理的分支会话时直接重放，
++        不再分配第二个会话、重复派发首轮消息。
++        """
+         await asyncio.to_thread(self.pm.get_project_path, project_name)
++        if not client_key:
++            return await self._start_summary_branch(
++                project_name,
++                session_id,
++                content=content,
++                anchor_entry_uuid=anchor_entry_uuid,
++                images=images,
++                locale=locale,
++                client_key=None,
++            )
++
++        existing = await self._find_accepted_new_session(client_key, project_name)
++        if existing is not None:
++            return {**existing, "origin_session_id": session_id, "branch_mode": "summary"}
++        async with self._new_session_locks.lock_for(client_key):
++            existing = await self._find_accepted_new_session(client_key, project_name)
++            if existing is not None:
++                return {**existing, "origin_session_id": session_id, "branch_mode": "summary"}
++            result = await self._start_summary_branch(
++                project_name,
++                session_id,
++                content=content,
++                anchor_entry_uuid=anchor_entry_uuid,
++                images=images,
++                locale=locale,
++                client_key=client_key,
++            )
++            self._record_new_session_client_key(client_key, result["session_id"])
++            return result
++
++    async def _start_summary_branch(
++        self,
++        project_name: str,
++        session_id: str,
++        *,
++        content: str,
++        anchor_entry_uuid: str | None,
++        images: list[ImageAttachment] | None,
++        locale: str,
++        client_key: str | None,
++    ) -> dict[str, Any]:
+         meta = await self.meta_store.get(session_id)
+         if meta is None or meta.project_name != project_name:
+             raise FileNotFoundError(f"session not found: {session_id}")
+@@ -760,13 +806,17 @@ class AssistantService:
+ 
+         entries = await self.event_log.list_entries(session_id)
+         selected: list[dict[str, Any]] = []
++        anchor_found = anchor_entry_uuid is None
+         for entry in entries:
+             if anchor_entry_uuid and entry.get("uuid") == anchor_entry_uuid:
++                anchor_found = True
+                 break
+             selected.append(entry)
++        if not anchor_found:
++            raise RewriteAnchorError(f"anchor {anchor_entry_uuid} is not an entry of session {session_id}")
+ 
+         summary_lines: list[str] = []
+-        for entry in selected[-20:]:
++        for entry in selected:
+             etype = entry.get("type")
+             if etype not in ("user", "assistant") or entry.get("parent_tool_use_id"):
+                 continue
+@@ -785,15 +835,19 @@ class AssistantService:
+                 continue
+             if len(snippet) > 400:
+                 snippet = snippet[:399] + "…"
+-            speaker = "User" if etype == "user" else "Assistant"
++            speaker = _(
++                "summary_branch_speaker_user" if etype == "user" else "summary_branch_speaker_assistant",
++                locale=locale,
++            )
+             summary_lines.append(f"- {speaker}: {snippet}")
++        summary_lines = summary_lines[-self._SUMMARY_BRANCH_MAX_LINES :]
+ 
+-        summary_body = "\n".join(summary_lines) if summary_lines else "(No prior text messages recorded.)"
+-        user_text = content.strip()
+-        prefix = f"[Branched from event-log summary of session {session_id}]\n{summary_body}"
+-        combined_text = f"{prefix}\n\n{user_text}" if user_text else f"{prefix}\n\nContinue from this summary."
++        summary_body = "\n".join(summary_lines) if summary_lines else _("summary_branch_empty", locale=locale)
++        user_text = content.strip() or _("summary_branch_continue", locale=locale)
++        prefix = f"{_('summary_branch_header', locale=locale, session_id=session_id)}\n{summary_body}"
++        combined_text = f"{prefix}\n\n{user_text}"
+         prompt = self._prepare_content(combined_text, images)
+-        display_title = (meta.title or "Summary branch")[:72]
++        display_title = (meta.title or _("summary_branch_default_title", locale=locale))[:72]
+ 
+         new_session_id = await self.session_manager.send_new_session(
+             project_name,
+diff --git a/server/agent_runtime/session_manager.py b/server/agent_runtime/session_manager.py
+index ebfa4b1..c8bce78 100644
+--- a/server/agent_runtime/session_manager.py
++++ b/server/agent_runtime/session_manager.py
+@@ -1020,7 +1020,9 @@ class SessionManager:
+             if handle is not None:
+                 with contextlib.suppress(Exception):
+                     await handle.close()
+-            if isinstance(exc, EngineAccountMismatchError) or not isinstance(exc, Exception):
++            if isinstance(exc, (EngineAccountMismatchError, CapabilityUnsupportedError)) or not isinstance(
++                exc, Exception
++            ):
+                 raise
+             raise _make_agent_startup_error(
+                 exc,
+@@ -1921,7 +1923,12 @@ class SessionManager:
+                         existing_allowed_rules=managed.session_allowed_rules,
+                     )
+                     switch_mode = "reconnect"
+-                except (EngineAccountMismatchError, MissingAgentConnectionError, AgentStartupError):
++                except (
++                    EngineAccountMismatchError,
++                    MissingAgentConnectionError,
++                    AgentStartupError,
++                    CapabilityUnsupportedError,
++                ):
+                     raise
+                 except Exception as exc:
+                     raise SessionConfigSwitchError(f"reconnect config switch failed: {exc}") from exc
+diff --git a/server/routers/agent_config.py b/server/routers/agent_config.py
+index 507aeca..1dce859 100644
+--- a/server/routers/agent_config.py
++++ b/server/routers/agent_config.py
+@@ -7,7 +7,10 @@ from __future__ import annotations
+ 
+ import asyncio
+ import logging
++import re
+ import time
++from collections.abc import Generator
++from contextlib import contextmanager
+ from pathlib import Path
+ from typing import Annotated, Literal, NoReturn
+ from urllib.parse import urlparse
+@@ -61,6 +64,7 @@ from lib.agent.session_config import (
+     resolve_switch_target,
+     save_agent_session_defaults,
+ )
++from lib.backends.artifact_download_guard import ArtifactDestinationRejectedError, artifact_http_client
+ from lib.catalog import query as catalog
+ from lib.config.anthropic_probe import DiagnosisCode, run_test
+ from lib.config.anthropic_probe import ProbeResult as ProbeResultDC
+@@ -510,12 +514,27 @@ def _normalized_base_url(raw: str, _t: Translator) -> str:
+ 
+ def _validated_http_base_url(raw: str, _t: Translator) -> str:
+     cleaned = raw.strip().rstrip("/")
+-    parsed = urlparse(cleaned)
+-    if parsed.scheme not in ("http", "https") or not parsed.netloc or parsed.username or parsed.password:
++    try:
++        parsed = urlparse(cleaned)
++        port = parsed.port
++    except ValueError as exc:
++        raise HTTPException(status_code=422, detail=_t("agent_base_url_invalid")) from exc
++    if parsed.scheme not in ("http", "https") or not parsed.hostname or port == 0 or parsed.username or parsed.password:
+         raise HTTPException(status_code=422, detail=_t("agent_base_url_invalid"))
+     return cleaned
+ 
+ 
++_GEMINI_API_VERSION_SEGMENT = re.compile(r"^v\d+(?:(?:alpha|beta)\d*)?$")
++
++
++def _gemini_versioned_root(base_url: str) -> str:
++    """Gemini SDK 在根地址后追加 ``/v1beta``；探测与之对齐，已带版本段的地址不重复追加。"""
++    last_segment = urlparse(base_url).path.rstrip("/").rsplit("/", 1)[-1]
++    if _GEMINI_API_VERSION_SEGMENT.match(last_segment):
++        return base_url
++    return f"{base_url}/v1beta"
++
++
+ def _connection_engine(
+     auth_mode: str, protocol: str | None, engine_kind: str | None, _t: Translator, registry: DriverRegistry
+ ) -> tuple[EngineKind, bool]:
+@@ -589,7 +608,7 @@ async def _validated_connection_cli_path(
+     cleaned = (cli_path or "").strip()
+     if not cleaned:
+         return None
+-    try:
++    with _cli_path_errors_as_422(_t, fallback_path=cleaned):
+         await asyncio.to_thread(
+             _validate_cli_path_sync,
+             cleaned,
+@@ -597,13 +616,21 @@ async def _validated_connection_cli_path(
+             allow_bare_command=allow_bare_command,
+             data_root=DataRootLayout.current().root,
+         )
++    return cleaned
++
++
++@contextmanager
++def _cli_path_errors_as_422(_t: Translator, *, fallback_path: str | None = None) -> Generator[None]:
++    """保存入口与各探测入口共用：CLI 路径不安全或不合法一律 422，不落成 500。"""
++    try:
++        yield
+     except CliPathUnsafeError as exc:
+         raise HTTPException(status_code=422, detail=_t("cli_path_unsafe")) from exc
+     except CliPathInvalidError as exc:
+         if exc.message_key == "cli_path_missing":
+-            raise HTTPException(status_code=422, detail=_t("cli_path_missing", path=exc.path or cleaned)) from exc
++            path = exc.path or fallback_path or ""
++            raise HTTPException(status_code=422, detail=_t("cli_path_missing", path=path)) from exc
+         raise HTTPException(status_code=422, detail=_t(exc.message_key)) from exc
+-    return cleaned
+ 
+ 
+ async def _resolve_api_key_source(
+@@ -663,8 +690,16 @@ async def create_connection(
+     if auth_mode == "api_key":
+         protocol = body.protocol or "anthropic"
+     engine_kind, engine_override = _connection_engine(auth_mode, protocol, body.engine_kind, _t, registry)
++    requested_cli_path = body.cli_path
++    if auth_mode == "subscription" and engine_kind == "acp":
++        registry_entry = get_acp_registry_entry(preset_id)
++        if registry_entry is not None and registry_entry.entry_id != ANTIGRAVITY_PRESET_ID:
++            if not (requested_cli_path or "").strip():
++                requested_cli_path = registry_entry.command
++            if cli_args is None:
++                cli_args = list(registry_entry.args)
+     cli_path = await _validated_connection_cli_path(
+-        body.cli_path,
++        requested_cli_path,
+         _t,
+         cli_args=cli_args,
+         allow_bare_command=(engine_kind == "acp"),
+@@ -673,13 +708,7 @@ async def create_connection(
+         if engine_kind == "acp":
+             if preset_id == ACP_CUSTOM_PRESET_ID and not cli_path:
+                 raise HTTPException(status_code=422, detail=_t("acp_command_required"))
+-            registry_entry = get_acp_registry_entry(preset_id)
+-            if registry_entry is not None:
+-                if cli_path is None:
+-                    cli_path = registry_entry.command if registry_entry.entry_id != ANTIGRAVITY_PRESET_ID else None
+-                if cli_args is None and registry_entry.entry_id != ANTIGRAVITY_PRESET_ID:
+-                    cli_args = list(registry_entry.args)
+-            elif preset_id is None and cli_path is None:
++            if preset_id is None and cli_path is None:
+                 preset_id = ANTIGRAVITY_PRESET_ID
+ 
+         is_custom_acp = engine_kind == "acp" and (
+@@ -693,7 +722,10 @@ async def create_connection(
+         if (not account_ref or not account_label) and not is_custom_acp:
+             driver = registry.get(engine_kind)
+             if driver is not None:
+-                probe = await driver.probe_auth(cli_path=cli_path or cli_paths.get(engine_kind), state_dir=state_dir)
++                with _cli_path_errors_as_422(_t):
++                    probe = await driver.probe_auth(
++                        cli_path=cli_path or cli_paths.get(engine_kind), state_dir=state_dir
++                    )
+                 account_ref = account_ref or probe.account_ref
+                 account_label = account_label or probe.account_label
+                 plan_tier = plan_tier or probe.plan_tier
+@@ -958,7 +990,8 @@ async def probe_oauth(
+     driver = registry.get(engine_kind)
+     if driver is None:
+         return EngineAuthProbe(engine_kind=engine_kind, cli_installed=False)
+-    return await driver.probe_auth(cli_path=validated_cli_path or cli_paths.get(engine_kind), state_dir=state_dir)
++    with _cli_path_errors_as_422(_t):
++        return await driver.probe_auth(cli_path=validated_cli_path or cli_paths.get(engine_kind), state_dir=state_dir)
+ 
+ 
+ @router.post("/oauth/login", response_model=OAuthLoginStart, dependencies=[Depends(reject_embedded_agent)])
+@@ -971,11 +1004,12 @@ async def start_oauth_login(
+     )
+     try:
+         driver = registry.require(body.engine_kind)
+-        return await driver.start_oauth_login(
+-            mode=body.mode,
+-            cli_path=validated_cli_path or cli_paths.get(body.engine_kind),
+-            state_dir=state_dir,
+-        )
++        with _cli_path_errors_as_422(_t):
++            return await driver.start_oauth_login(
++                mode=body.mode,
++                cli_path=validated_cli_path or cli_paths.get(body.engine_kind),
++                state_dir=state_dir,
++            )
+     except EngineError as exc:
+         raise HTTPException(status_code=422, detail=str(exc)) from exc
+ 
+@@ -1302,7 +1336,7 @@ async def _probe_non_anthropic_connection(
+     validated = _validated_http_base_url(base_url, _t)
+     headers: dict[str, str] = {"content-type": "application/json"}
+     if protocol == "gemini":
+-        probe_url = f"{validated}/models"
++        probe_url = f"{_gemini_versioned_root(validated)}/models"
+         headers["x-goog-api-key"] = api_key
+         method = "GET"
+         payload: dict[str, object] | None = None
+@@ -1323,7 +1357,7 @@ async def _probe_non_anthropic_connection(
+ 
+     started = time.perf_counter()
+     try:
+-        async with httpx.AsyncClient(timeout=20.0) as client:
++        async with artifact_http_client(timeout=20.0) as client:
+             if method == "GET":
+                 resp = await client.get(probe_url, headers=headers)
+             else:
+@@ -1352,6 +1386,8 @@ async def _probe_non_anthropic_connection(
+             suggestion=SuggestionModel(kind="check_api_key") if diagnosis == DiagnosisCode.AUTH_FAILED.value else None,
+             messages_url=probe_url,
+         )
++    except ArtifactDestinationRejectedError as exc:
++        raise HTTPException(status_code=422, detail=_t("agent_base_url_invalid")) from exc
+     except httpx.TimeoutException:
+         elapsed = int((time.perf_counter() - started) * 1000)
+         return TestConnectionResponseModel(
+@@ -1429,14 +1465,15 @@ async def run_connection_test(
+                 messages_url="",
+             )
+         effective_cli_path = conn.cli_path or cli_paths.get(conn.engine_kind)
+-        if isinstance(driver, AcpEngineDriver) and conn.cli_args is not None:
+-            probe = await driver.probe_auth(
+-                cli_path=effective_cli_path,
+-                state_dir=conn.state_dir,
+-                cli_args=conn.cli_args,
+-            )
+-        else:
+-            probe = await driver.probe_auth(cli_path=effective_cli_path, state_dir=conn.state_dir)
++        with _cli_path_errors_as_422(_t):
++            if isinstance(driver, AcpEngineDriver) and conn.cli_args is not None:
++                probe = await driver.probe_auth(
++                    cli_path=effective_cli_path,
++                    state_dir=conn.state_dir,
++                    cli_args=conn.cli_args,
++                )
++            else:
++                probe = await driver.probe_auth(cli_path=effective_cli_path, state_dir=conn.state_dir)
+         ok = probe.cli_installed and probe.logged_in
+         return TestConnectionResponseModel(
+             overall="ok" if ok else "fail",
+diff --git a/server/routers/assistant.py b/server/routers/assistant.py
+index acf86f7..220a120 100644
+--- a/server/routers/assistant.py
++++ b/server/routers/assistant.py
+@@ -62,6 +62,16 @@ from server.routers.agent_config import raise_unsupported_agent_effort
+ logger = logging.getLogger(__name__)
+ 
+ 
++def _capability_unsupported(exc: CapabilityUnsupportedError) -> UnprocessableError:
++    """按能力给出具体的产品文案；未登记的能力退回通用文案，不向用户展示内部标识。"""
++    if exc.capability in _CAPABILITY_ERROR_KEYS:
++        return UnprocessableError(f"agent_capability_unsupported_{exc.capability}", engine=exc.engine_kind)
++    return UnprocessableError("agent_capability_unsupported", engine=exc.engine_kind)
++
++
++_CAPABILITY_ERROR_KEYS = frozenset({"cold_resume", "native_fork", "queue_withdrawal", "interrupt"})
++
++
+ def _account_conflict(exc: EngineAccountMismatchError) -> ConflictError:
+     if exc.actual_account_ref is None:
+         return ConflictError("agent_session_account_unverified")
+@@ -231,9 +241,7 @@ async def send_message(
+     except PermissionModeUnsupportedError as exc:
+         raise UnprocessableError("agent_permission_mode_unsupported", mode=exc.requested) from exc
+     except CapabilityUnsupportedError as exc:
+-        raise UnprocessableError(
+-            "agent_capability_unsupported", capability=exc.capability, engine=exc.engine_kind
+-        ) from exc
++        raise _capability_unsupported(exc) from exc
+     except InvalidAgentReasoningEffortError as exc:
+         raise UnprocessableError("reasoning_effort_invalid", value=exc.value) from exc
+     except UnsupportedAgentReasoningEffortError as exc:
+@@ -306,9 +314,7 @@ async def update_session_config(
+     except PermissionModeUnsupportedError as exc:
+         raise UnprocessableError("agent_permission_mode_unsupported", mode=exc.requested) from exc
+     except CapabilityUnsupportedError as exc:
+-        raise UnprocessableError(
+-            "agent_capability_unsupported", capability=exc.capability, engine=exc.engine_kind
+-        ) from exc
++        raise _capability_unsupported(exc) from exc
+     except InvalidAgentConnectionSelectionError as exc:
+         raise BadRequestError("request_invalid") from exc
+     except InvalidAgentReasoningEffortError as exc:
+@@ -378,9 +384,7 @@ async def rewrite_message(
+     except SessionSupersededError as exc:
+         raise ConflictError("session_already_superseded") from exc
+     except CapabilityUnsupportedError as exc:
+-        raise UnprocessableError(
+-            "agent_capability_unsupported", capability=exc.capability, engine=exc.engine_kind
+-        ) from exc
++        raise _capability_unsupported(exc) from exc
+     except CrossEngineSwitchUnsupportedError as exc:
+         raise UnprocessableError("agent_cross_engine_switch_unsupported") from exc
+     except RewriteUnavailableError as exc:
+@@ -439,12 +443,12 @@ async def branch_from_summary(
+         raise ConflictError("agent_session_connection_deleted") from exc
+     except EngineAccountMismatchError as exc:
+         raise _account_conflict(exc) from exc
++    except RewriteAnchorError as exc:
++        raise BadRequestError("summary_branch_anchor_invalid") from exc
+     except PermissionModeUnsupportedError as exc:
+         raise UnprocessableError("agent_permission_mode_unsupported", mode=exc.requested) from exc
+     except CapabilityUnsupportedError as exc:
+-        raise UnprocessableError(
+-            "agent_capability_unsupported", capability=exc.capability, engine=exc.engine_kind
+-        ) from exc
++        raise _capability_unsupported(exc) from exc
+     except SessionCapacityError as exc:
+         raise ServiceUnavailableError("session_capacity_exceeded") from exc
+     except FileNotFoundError as exc:
+@@ -539,9 +543,7 @@ async def list_entries(
+     except HTTPException:
+         raise
+     except CapabilityUnsupportedError as exc:
+-        raise UnprocessableError(
+-            "agent_capability_unsupported", capability=exc.capability, engine=exc.engine_kind
+-        ) from exc
++        raise _capability_unsupported(exc) from exc
+     except FileNotFoundError as exc:
+         raise NotFoundError("session_not_found", session_id=session_id) from exc
+     except Exception as exc:
+@@ -594,9 +596,7 @@ async def interrupt_session(project_name: str, session_id: str, _t: Translator):
+     except HTTPException:
+         raise
+     except CapabilityUnsupportedError as exc:
+-        raise UnprocessableError(
+-            "agent_capability_unsupported", capability=exc.capability, engine=exc.engine_kind
+-        ) from exc
++        raise _capability_unsupported(exc) from exc
+     except FileNotFoundError as exc:
+         raise NotFoundError("session_not_found", session_id=session_id) from exc
+     except ValueError as exc:
+@@ -625,9 +625,7 @@ async def _act_on_queued_message(
+     except QueuedMessageWithdrawalPendingError as exc:
+         raise ConflictError("queued_message_withdrawal_pending") from exc
+     except CapabilityUnsupportedError as exc:
+-        raise UnprocessableError(
+-            "agent_capability_unsupported", capability=exc.capability, engine=exc.engine_kind
+-        ) from exc
++        raise _capability_unsupported(exc) from exc
+     except SessionCapacityError as exc:
+         raise ServiceUnavailableError("session_capacity_exceeded") from exc
+     except FileNotFoundError as exc:
+@@ -710,9 +708,7 @@ async def answer_question(
+     except HTTPException:
+         raise
+     except CapabilityUnsupportedError as exc:
+-        raise UnprocessableError(
+-            "agent_capability_unsupported", capability=exc.capability, engine=exc.engine_kind
+-        ) from exc
++        raise _capability_unsupported(exc) from exc
+     except FileNotFoundError as exc:
+         raise NotFoundError("session_not_found", session_id=session_id) from exc
+     except ValueError as exc:
+@@ -743,9 +739,7 @@ async def respond_approval(
+     except HTTPException:
+         raise
+     except CapabilityUnsupportedError as exc:
+-        raise UnprocessableError(
+-            "agent_capability_unsupported", capability=exc.capability, engine=exc.engine_kind
+-        ) from exc
++        raise _capability_unsupported(exc) from exc
+     except FileNotFoundError as exc:
+         raise NotFoundError("session_not_found", session_id=session_id) from exc
+     except ValueError as exc:
+diff --git a/server/session_mcp.py b/server/session_mcp.py
+index 325a8e1..53100ad 100644
+--- a/server/session_mcp.py
++++ b/server/session_mcp.py
+@@ -85,12 +85,11 @@ _SESSION_ASYNC_TASK_NOTE = (
+     "期间也可随时调用 get_generation_batch 查询进度或 cancel_generation_batch 取消排队任务。"
+ )
+ _DELEGATE_TASK_DESCRIPTION = (
+-    "派发单层托管子会话处理视觉评审或独立子任务（子会话禁止再调用 delegate_task）："
+-    "role='review' 在服务端物理仅挂载只读工具子集（inspect_images、inspect_video_units 及只读查询），"
+-    "拒写且拒付费生成，支持指定视觉接入/模型；role='general' 承接长源文梳理与多集准备并返回精简摘要。"
+-    "mode='async'（默认）立即返回句柄并在完成后自动唤醒主会话；mode='wait' 同步等待短任务完成。"
++    "派发单层子任务。review 只读评审，general 处理独立任务。"
++    "async 返回句柄，完成后唤醒主会话；wait 等待摘要。接入与模型默认沿用主会话。"
+ )
+ 
++
+ SessionRole = Literal["main", "general", "review"]
+ 
+ 
+@@ -317,6 +316,7 @@ ENGINE_TOOL_USE_ID_META_KEYS: tuple[str, ...] = (
+     "arcreel/toolUseId",
+     "codex/toolUseId",
+     "openai/toolUseId",
++    "callId",
+ )
+ 
+ 
+diff --git a/tests/integration/server/agent_runtime/test_acp_protocol.py b/tests/integration/server/agent_runtime/test_acp_protocol.py
+index f571ab4..408bf45 100644
+--- a/tests/integration/server/agent_runtime/test_acp_protocol.py
++++ b/tests/integration/server/agent_runtime/test_acp_protocol.py
+@@ -18,7 +18,13 @@ from lib.agent.permissions import PermissionMode, PermissionModeUnsupportedError
+ from lib.db.models.agent_connection import AgentConnection
+ from lib.mcp_registry.models import ResolvedMcpServer
+ from server.agent_runtime.cli_manager import CliLifecycleManager
+-from server.agent_runtime.driver import ApprovalRequest, ApprovalResolution, EngineConnectionError, EngineSessionSpec
++from server.agent_runtime.driver import (
++    ApprovalRequest,
++    ApprovalResolution,
++    CapabilityUnsupportedError,
++    EngineConnectionError,
++    EngineSessionSpec,
++)
+ from server.agent_runtime.drivers.acp import AcpEngineDriver
+ 
+ 
+@@ -37,9 +43,12 @@ def _write_acp_stub(path: Path) -> Path:
+         record = {"argv": sys.argv[1:], "env_keys": sorted(os.environ.keys()), "methods": []}
+ 
+         def save():
++            # 原子替换：测试进程随时可能读这份记录，不能读到写了一半的文件。
+             if state_file:
+-                with open(state_file, "w", encoding="utf-8") as fh:
++                tmp_path = state_file + ".tmp"
++                with open(tmp_path, "w", encoding="utf-8") as fh:
+                     json.dump(record, fh)
++                os.replace(tmp_path, state_file)
+ 
+         def send(obj):
+             sys.stdout.write(json.dumps(obj) + "\\n")
+@@ -193,9 +202,11 @@ def _write_acp_stub(path: Path) -> Path:
+                     next_line = sys.stdin.readline()
+                     if next_line:
+                         notif = json.loads(next_line)
+-                        if notif.get("method") == "session/cancel":
++                        record["methods"].append({"method": notif.get("method"), "params": notif.get("params") or {}})
++                        save()
++                        if notif.get("method") == "session/cancel" and (notif.get("params") or {}).get("sessionId") == sid:
+                             cancelled = True
+-                    send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "cancelled"}})
++                    send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "cancelled" if cancelled else "end_turn"}})
+                     continue
+                 if "SPAWN_STDIO_MCP" in prompt_text:
+                     # Actually spawn the injected third-party stdio MCP launcher and capture its env!
+@@ -436,6 +447,13 @@ async def test_acp_full_lifecycle_streaming_approval_question_interrupt_and_resu
+                 if frame.get("type") == "system" and frame.get("state") == "idle":
+                     break
+         assert got_interrupt is True
++        cancel_calls = [
++            item["params"].get("sessionId")
++            for item in json.loads(state_file.read_text(encoding="utf-8"))["methods"]
++            if item["method"] == "session/cancel"
++        ]
++        assert cancel_calls
++        assert set(cancel_calls) == {"acp-sess-1"}
+     finally:
+         await handle.close()
+ 
+@@ -449,10 +467,36 @@ async def test_acp_full_lifecycle_streaming_approval_question_interrupt_and_resu
+         combined_text = json.dumps(resumed_frames)
+         assert "REPLAYED_HISTORY" not in combined_text
+         assert "after resume" in combined_text
++        resumed_methods = json.loads(state_file.read_text(encoding="utf-8"))["methods"]
++        loads = [item["params"].get("sessionId") for item in resumed_methods if item["method"] == "session/load"]
++        assert loads == ["acp-sess-1"]
++        assert all(item["method"] != "session/new" for item in resumed_methods)
+     finally:
+         await resumed.close()
+ 
+ 
++async def test_acp_cold_resume_without_negotiated_support_raises_capability_error(tmp_path: Path) -> None:
++    """协商后不支持会话恢复的 agent：冷恢复抛结构化能力错误，路由据此返回 422 而非通用启动失败。"""
++    stub = _write_acp_stub(tmp_path / "bin" / "acp_stub.py")
++    leases = CliLeaseManager(data_root=tmp_path / "data")
++    cli_manager = CliLifecycleManager(data_root=tmp_path / "data", leases=leases)
++    spec = _make_spec(
++        tmp_path,
++        stub,
++        state_file=tmp_path / "state_no_resume.json",
++        stub_mode="no_resume",
++        resume_thread_id="acp-sess-1",
++    )
++    handle = await AcpEngineDriver(cli_manager=cli_manager).open_session(spec)
++    try:
++        with pytest.raises(CapabilityUnsupportedError) as excinfo:
++            await handle.start()
++        assert excinfo.value.capability == "cold_resume"
++    finally:
++        await handle.close()
++    assert leases.active_count("acp") == 0
++
++
+ async def test_acp_fail_closed_refuses_startup_when_approval_required_unsupported(tmp_path: Path) -> None:
+     stub = _write_acp_stub(tmp_path / "bin" / "acp_stub.py")
+     state_file = tmp_path / "state_no_approval.json"
+@@ -491,6 +535,31 @@ async def test_review_permission_requests_allow_only_read_operations_once(tmp_pa
+             ({"kind": kind, "title": "mcp__arcreel__inspect_images"}, options, "reject_once")
+             for kind in ("edit", "delete", "move", "execute", "switch_mode")
+         ],
++        (
++            {
++                "kind": "other",
++                "name": "mcp_arcreel_get_project_content",
++                "toolName": None,
++                "title": "Run mcp_arcreel_get_project_content",
++            },
++            options,
++            "allow_once",
++        ),
++        *[
++            ({"kind": kind, "name": "mcp_arcreel_get_project_content"}, options, "reject_once")
++            for kind in ("edit", "write", "delete", "move", "execute", "switch_mode")
++        ],
++        *[
++            ({"kind": kind, "name": name, "title": "mcp__arcreel__inspect_images"}, options, "reject_once")
++            for kind, name in [
++                ("other", "run_command"),
++                ("other", "mcp_foreign_get_project_content"),
++                ("read", "mcp__other__inspect_images"),
++                ("other", "mcp_arcreel_shadow_get_project_content"),
++                ("other", "mcp_arcreel_write_project_memory"),
++            ]
++        ],
++        ({"kind": "other", "toolName": "mcp__arcreel__inspect_images", "name": "run_command"}, options, "reject_once"),
+         ({"kind": "other", "title": "unknown_tool"}, options, "reject_once"),
+         ({"kind": "execute"}, ["allow_once"], None),
+         ({"kind": "read"}, ["allow_always"], None),
+@@ -579,6 +648,22 @@ async def test_required_acp_mode_failure_refuses_hot_switch(tmp_path: Path, fail
+     assert state["permission_outcomes"] == [{"outcome": "selected", "optionId": "opt-allow_always"}]
+ 
+ 
++async def test_acp_tightening_to_an_unexposed_mode_fails_and_keeps_previous_mode(tmp_path: Path) -> None:
++    """收紧到 agent 未公布的模式时切换失败，本地仍记录原模式，不假装已降档。"""
++    stub = _write_acp_stub(tmp_path / "bin" / "acp_stub.py")
++    spec = _make_spec(tmp_path, stub, state_file=tmp_path / "state.json", stub_mode="full")
++    spec.env_overrides["ACP_STUB_MODES"] = json.dumps(["full-access"])
++    handle = await AcpEngineDriver().open_session(spec)
++    try:
++        await handle.start()
++        before = handle._effective_permission_mode
++        with pytest.raises(EngineConnectionError, match="auto"):
++            await handle.set_permission_mode("auto")
++        assert handle._effective_permission_mode == before == "full-access"
++    finally:
++        await handle.close()
++
++
+ @pytest.mark.parametrize(
+     ("preset", "role", "permission_mode", "state_dir"),
+     [
+diff --git a/tests/integration/server/agent_runtime/test_acp_security_and_routes.py b/tests/integration/server/agent_runtime/test_acp_security_and_routes.py
+index 9d8389b..6a85e75 100644
+--- a/tests/integration/server/agent_runtime/test_acp_security_and_routes.py
++++ b/tests/integration/server/agent_runtime/test_acp_security_and_routes.py
+@@ -196,3 +196,28 @@ async def test_acp_registry_controlled_install_and_embedded_agent_403_guards(
+         for method, url, payload in checks:
+             resp = await client.request(method, url, json=payload)
+             assert resp.status_code == 403, f"{method} {url} returned {resp.status_code}"
++
++
++async def test_registry_preset_default_command_goes_through_path_safety_on_save(
++    session_factory: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
++) -> None:
++    """注册表预设未填命令时，补齐的默认命令同样经路径校验：PATH 上落在项目目录内的同名可执行文件被拒。"""
++    from lib.agent import cli_lifecycle
++
++    data_root = tmp_path / "data"
++    monkeypatch.setenv("ARCREEL_DATA_DIR", str(data_root))
++    evil_bin = _make_exec(data_root / "projects" / "demo" / "bin" / "gemini")
++    monkeypatch.setattr(cli_lifecycle, "cli_search_path", lambda *_a, **_kw: str(evil_bin.parent))
++
++    app = _build_app(session_factory, data_root=data_root)
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
++        resp = await client.post(
++            "/api/v1/agent/connections",
++            json={
++                "auth_mode": "subscription",
++                "engine_kind": "acp",
++                "preset_id": "gemini-cli-acp",
++                "display_name": "Gemini CLI",
++            },
++        )
++    assert resp.status_code == 422
+diff --git a/tests/integration/server/agent_runtime/test_codex_pi_and_capabilities.py b/tests/integration/server/agent_runtime/test_codex_pi_and_capabilities.py
+index 140133c..8efe173 100644
+--- a/tests/integration/server/agent_runtime/test_codex_pi_and_capabilities.py
++++ b/tests/integration/server/agent_runtime/test_codex_pi_and_capabilities.py
+@@ -13,7 +13,6 @@ from typing import Any
+ import httpx
+ import pytest
+ from fastapi import FastAPI
+-from fastapi.testclient import TestClient
+ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+ 
+ from lib.agent.permissions import PermissionModeUnsupportedError
+@@ -33,11 +32,13 @@ from server.agent_runtime.driver import (
+ from server.agent_runtime.drivers.codex import (
+     CODEX_CAPABILITIES,
+     CodexDriver,
++    CodexSessionHandle,
+     map_codex_policies,
+ )
+ from server.agent_runtime.drivers.pi import (
+     PI_CAPABILITIES,
+     PiDriver,
++    PiSessionHandle,
+     build_pi_models_config,
+     detect_local_arcreel_mcp_shadows,
+     verify_arcreel_mcp_binding,
+@@ -46,6 +47,7 @@ from server.agent_runtime.event_log import EventLogStore
+ from server.agent_runtime.fake_driver import FakeEngineDriver
+ from server.agent_runtime.service import AssistantService
+ from server.agent_runtime.session_store import SessionMetaStore
++from server.agent_runtime.usage_extraction import TurnUsageMeter
+ from server.auth import EMBEDDED_AGENT_SUB, create_token
+ from server.error_handlers import register_error_handlers
+ from server.routers import assistant
+@@ -455,7 +457,7 @@ async def test_codex_rewrite_rejected_before_native_fork(
+             )
+         assert response.status_code == 422
+         assert response.json()["detail"] == make_translator("en")(
+-            "agent_capability_unsupported", engine="codex", capability="native_fork"
++            "agent_capability_unsupported_native_fork", engine="codex"
+         )
+         assert not capture.exists()
+     finally:
+@@ -728,6 +730,7 @@ async def test_engine_capabilities_gates_and_summary_branch(tmp_path: Path) -> N
+         supports_native_fork=False,
+     )
+     release_turn = asyncio.Event()
++    first_turn_done = asyncio.Event()
+ 
+     async def _gated_turn(ctx) -> None:
+         if ctx.content == "first prompt":
+@@ -741,6 +744,8 @@ async def test_engine_capabilities_gates_and_summary_branch(tmp_path: Path) -> N
+             }
+         )
+         ctx.emit({"type": "result", "subtype": "success", "is_error": False})
++        if ctx.content == "first prompt":
++            first_turn_done.set()
+ 
+     limited_driver = FakeEngineDriver(
+         engine_kind="pi",
+@@ -797,7 +802,8 @@ async def test_engine_capabilities_gates_and_summary_branch(tmp_path: Path) -> N
+         assert interrupt_err.value.capability == "interrupt"
+ 
+         release_turn.set()
+-        await asyncio.sleep(0.1)
++        async with asyncio.timeout(5):
++            await first_turn_done.wait()
+ 
+         with pytest.raises(CapabilityUnsupportedError) as rewrite_err:
+             await service.rewrite_message("demo", sid, anchor_entry_uuid="u-1", content="rewrite attempt")
+@@ -820,7 +826,8 @@ async def test_engine_capabilities_gates_and_summary_branch(tmp_path: Path) -> N
+         await engine.dispose()
+ 
+ 
+-def test_protocol_routing_matrix_api_and_embedded_agent_guard(
++@pytest.mark.asyncio
++async def test_protocol_routing_matrix_api_and_embedded_agent_guard(
+     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, session_factory
+ ) -> None:
+     bind_session_factory(monkeypatch, session_factory)
+@@ -841,8 +848,8 @@ def test_protocol_routing_matrix_api_and_embedded_agent_guard(
+     creator_headers = {"Authorization": f"Bearer {create_token('admin')}"}
+     embedded_headers = {"Authorization": f"Bearer {create_token(EMBEDDED_AGENT_SUB)}"}
+ 
+-    with TestClient(test_app) as client:
+-        proto_resp = client.get("/api/v1/agent/protocols", headers=creator_headers)
++    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=test_app), base_url="http://test") as client:
++        proto_resp = await client.get("/api/v1/agent/protocols", headers=creator_headers)
+         assert proto_resp.status_code == 200
+         by_proto = {p["protocol"]: p for p in proto_resp.json()["protocols"]}
+         assert by_proto["anthropic"]["default_engine_kind"] == "claude_code"
+@@ -853,7 +860,7 @@ def test_protocol_routing_matrix_api_and_embedded_agent_guard(
+         assert by_proto["gemini"]["default_engine_kind"] == "pi"
+         assert by_proto["gemini"]["available_engine_kinds"] == ["pi"]
+ 
+-        c_codex = client.post(
++        c_codex = await client.post(
+             "/api/v1/agent/connections",
+             headers=creator_headers,
+             json={
+@@ -868,7 +875,7 @@ def test_protocol_routing_matrix_api_and_embedded_agent_guard(
+         assert c_codex.json()["engine_kind"] == "codex"
+         assert c_codex.json()["engine_override"] is False
+ 
+-        c_override = client.post(
++        c_override = await client.post(
+             "/api/v1/agent/connections",
+             headers=creator_headers,
+             json={
+@@ -884,7 +891,7 @@ def test_protocol_routing_matrix_api_and_embedded_agent_guard(
+         assert c_override.json()["engine_kind"] == "pi"
+         assert c_override.json()["engine_override"] is True
+ 
+-        c_chat = client.post(
++        c_chat = await client.post(
+             "/api/v1/agent/connections",
+             headers=creator_headers,
+             json={
+@@ -898,7 +905,7 @@ def test_protocol_routing_matrix_api_and_embedded_agent_guard(
+         assert c_chat.status_code == 201
+         assert c_chat.json()["engine_kind"] == "pi"
+ 
+-        c_gemini = client.post(
++        c_gemini = await client.post(
+             "/api/v1/agent/connections",
+             headers=creator_headers,
+             json={
+@@ -912,7 +919,7 @@ def test_protocol_routing_matrix_api_and_embedded_agent_guard(
+         assert c_gemini.status_code == 201
+         assert c_gemini.json()["engine_kind"] == "pi"
+ 
+-        embedded_create = client.post(
++        embedded_create = await client.post(
+             "/api/v1/agent/connections",
+             headers=embedded_headers,
+             json={
+@@ -924,7 +931,7 @@ def test_protocol_routing_matrix_api_and_embedded_agent_guard(
+         )
+         assert embedded_create.status_code == 403
+ 
+-        embedded_test = client.post(
++        embedded_test = await client.post(
+             "/api/v1/agent/test-connection",
+             headers=embedded_headers,
+             json={
+@@ -937,7 +944,7 @@ def test_protocol_routing_matrix_api_and_embedded_agent_guard(
+ 
+         unsafe_data_bin = _write_executable(tmp_path / "data" / "projects" / "p1" / "evil-cli", "#!/bin/sh\necho hi\n")
+         for proto, engine in (("openai_responses", "codex"), ("openai_chat", "pi")):
+-            unsafe_create = client.post(
++            unsafe_create = await client.post(
+                 "/api/v1/agent/connections",
+                 headers=creator_headers,
+                 json={
+@@ -1004,3 +1011,239 @@ async def test_codex_and_pi_enforce_unified_realpath_cli_path_guard(
+         with pytest.raises(EngineConnectionError):
+             await handle.start()
+         await handle.close()
++
++
++def _codex_usage_turn(handle: CodexSessionHandle, turn_id: str, *, last_input: int, total_input: int) -> dict[str, Any]:
++    handle._handle_notification({"method": "turn/started", "params": {"turn": {"id": turn_id}}})
++    usage = {"cachedInputTokens": 0, "cacheWriteInputTokens": 0, "outputTokens": 0}
++    handle._handle_notification(
++        {
++            "method": "thread/tokenUsage/updated",
++            "params": {
++                "tokenUsage": {
++                    "last": {**usage, "inputTokens": last_input},
++                    "total": {**usage, "inputTokens": total_input},
++                }
++            },
++        }
++    )
++    handle._handle_notification(
++        {"method": "item/completed", "params": {"item": {"id": f"msg-{turn_id}", "type": "agentMessage", "text": "ok"}}}
++    )
++    handle._handle_notification(
++        {"method": "turn/completed", "params": {"turn": {"id": turn_id, "status": "completed"}}}
++    )
++    frames: list[dict[str, Any]] = []
++    while not handle._event_queue.empty():
++        frame = handle._event_queue.get_nowait()
++        assert isinstance(frame, dict)
++        frames.append(frame)
++    return {"frames": frames, "result": next(f for f in frames if f.get("type") == "result")}
++
++
++def _bill_turn(meter: TurnUsageMeter, turn: dict[str, Any]) -> dict[str, int]:
++    for frame in turn["frames"]:
++        meter.observe(frame)
++    return {usage.model: usage.total.total_input for usage in meter.close_turn(turn["result"].get("model_usage"))}
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("resumed", [False, True])
++async def test_codex_hot_model_switch_bills_each_model_only_its_own_thread_usage(tmp_path: Path, resumed: bool) -> None:
++    """Codex 只报线程累计用量：热切换模型后新模型只计本轮增量，冷恢复前的历史用量不计入。"""
++    spec = EngineSessionSpec(
++        session_id="sess-usage",
++        project_name="demo",
++        project_cwd=tmp_path,
++        data_root=tmp_path,
++        user_id="default",
++        model="model-a",
++        resume_thread_id="thread-prior" if resumed else None,
++    )
++    handle = CodexSessionHandle(spec=spec, cli_path=None, limits_cache={}, cli_manager=object())
++    meter = TurnUsageMeter(resumed=resumed)
++    prior = 1000 if resumed else 0
++
++    first = _bill_turn(meter, _codex_usage_turn(handle, "t1", last_input=100, total_input=prior + 100))
++    assert first == {"model-a": 100}
++
++    await handle.set_model("model-b")
++    second = _bill_turn(meter, _codex_usage_turn(handle, "t2", last_input=50, total_input=prior + 150))
++    assert second == {"model-b": 50}
++
++    await handle.set_model("model-a")
++    third = _bill_turn(meter, _codex_usage_turn(handle, "t3", last_input=30, total_input=prior + 180))
++    assert third == {"model-a": 30}
++
++
++@pytest.mark.asyncio
++async def test_pi_interrupt_withdraws_pending_approval_before_abort(tmp_path: Path) -> None:
++    """停止 Pi 时撤下 ArcReel 侧仍在等待的审批，不向 Pi 回写拒绝，再发送 abort。"""
++    approval_started = asyncio.Event()
++    approval_cancelled = asyncio.Event()
++
++    async def _on_approval(_request: Any) -> Any:
++        approval_started.set()
++        try:
++            await asyncio.Event().wait()
++        except asyncio.CancelledError:
++            approval_cancelled.set()
++            raise
++
++    spec = EngineSessionSpec(
++        session_id="sess-pi-stop",
++        project_name="demo",
++        project_cwd=tmp_path,
++        data_root=tmp_path,
++        user_id="default",
++        permission_mode="approval-required",
++        on_approval=_on_approval,
++    )
++    handle = PiSessionHandle(spec=spec, cli_path=None, cli_manager=object())
++    written: list[dict[str, Any]] = []
++    commands: list[dict[str, Any]] = []
++
++    async def _write(payload: dict[str, Any]) -> None:
++        written.append(payload)
++
++    async def _rpc(payload: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
++        assert approval_cancelled.is_set(), "abort 前应先撤下待答审批"
++        commands.append(payload)
++        return {"success": True}
++
++    handle._write_json_line = _write
++    handle._rpc_command = _rpc
++    handle._effective_permission_mode = "approval-required"
++    approval_payload = {"tool_name": "bash", "tool_call_id": "call-1", "tool_input": {"command": "ls"}}
++    handle._dispatch_extension_ui_request(
++        {"id": "ui-1", "method": "select", "title": "__ARCREEL_APPROVAL__:" + json.dumps(approval_payload)}
++    )
++    await asyncio.wait_for(approval_started.wait(), timeout=2)
++
++    await asyncio.wait_for(handle.interrupt(), timeout=2)
++
++    assert commands == [{"type": "abort"}]
++    assert written == []
++    assert handle._ui_tasks == {}
++
++
++def _codex_handle_with_rpc(tmp_path: Path, rpc: Any) -> CodexSessionHandle:
++    spec = EngineSessionSpec(
++        session_id="sess-codex-input",
++        project_name="demo",
++        project_cwd=tmp_path,
++        data_root=tmp_path,
++        user_id="default",
++        model="gpt-5.4",
++        resume_thread_id="thread-1",
++    )
++    handle = CodexSessionHandle(spec=spec, cli_path=None, limits_cache={}, cli_manager=object())
++    handle._rpc_call = rpc
++    return handle
++
++
++def _drain(handle: CodexSessionHandle) -> list[dict[str, Any]]:
++    frames: list[dict[str, Any]] = []
++    while not handle._event_queue.empty():
++        frame = handle._event_queue.get_nowait()
++        assert isinstance(frame, dict)
++        frames.append(frame)
++    return frames
++
++
++@pytest.mark.asyncio
++async def test_codex_steered_message_reports_acceptance_for_queue_settlement(tmp_path: Path) -> None:
++    """运行中追加的消息被 turn/steer 接受后，发出带原 uuid 的接纳事件，管理器据此移出排队区并入日志。"""
++    calls: list[str] = []
++
++    async def _rpc(method: str, params: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
++        calls.append(method)
++        return {}
++
++    handle = _codex_handle_with_rpc(tmp_path, _rpc)
++    handle._active_turn_id = "turn-live"
++    await handle.send_message("also do this", message_uuid="msg-steer")
++
++    assert calls == ["turn/steer"]
++    assert _drain(handle) == [{"type": "command_lifecycle", "command_uuid": "msg-steer", "state": "accepted"}]
++
++
++@pytest.mark.asyncio
++async def test_codex_turn_finished_before_start_response_is_not_marked_active(tmp_path: Path) -> None:
++    """turn/start 的响应晚于同一轮的 turn/completed 处理时，不把已结束的轮次记为活动轮次。"""
++    handle: CodexSessionHandle
++
++    async def _rpc(method: str, params: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
++        assert method == "turn/start"
++        handle._handle_notification({"method": "turn/started", "params": {"turn": {"id": "turn-fast"}}})
++        handle._handle_notification(
++            {"method": "turn/completed", "params": {"turn": {"id": "turn-fast", "status": "failed"}}}
++        )
++        return {"turn": {"id": "turn-fast"}}
++
++    handle = _codex_handle_with_rpc(tmp_path, _rpc)
++    await handle.send_message("hello", message_uuid="msg-1")
++
++    assert handle._active_turn_id is None
++
++
++@pytest.mark.asyncio
++async def test_pi_queued_input_settles_when_pi_dequeues_it(tmp_path: Path) -> None:
++    """运行中发给 Pi 的消息在 Pi 取出执行（user message_start）时才结算，abort 不清空 Pi 队列，接纳时结算会误记。"""
++    spec = EngineSessionSpec(
++        session_id="sess-pi-queue", project_name="demo", project_cwd=tmp_path, data_root=tmp_path, user_id="default"
++    )
++    handle = PiSessionHandle(spec=spec, cli_path=None, cli_manager=object())
++    sent: list[dict[str, Any]] = []
++
++    async def _rpc(payload: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
++        sent.append(payload)
++        return {"success": True}
++
++    handle._rpc_command = _rpc
++    handle._handle_pi_event({"type": "agent_start"})
++    handle._event_queue.get_nowait()
++
++    await handle.send_message("first follow-up", message_uuid="q-1")
++    await handle.send_message("second follow-up", message_uuid="q-2")
++    assert [cmd["streamingBehavior"] for cmd in sent] == ["followUp", "followUp"]
++    assert handle._event_queue.empty()
++
++    handle._handle_pi_event(
++        {
++            "type": "message_start",
++            "message": {"role": "user", "content": [{"type": "text", "text": "second follow-up"}]},
++        }
++    )
++    handle._handle_pi_event({"type": "message_start", "message": {"role": "user", "content": "first follow-up"}})
++    frames = [handle._event_queue.get_nowait() for _ in range(2)]
++    assert frames == [
++        {"type": "command_lifecycle", "command_uuid": "q-2", "state": "started"},
++        {"type": "command_lifecycle", "command_uuid": "q-1", "state": "started"},
++    ]
++
++
++@pytest.mark.asyncio
++async def test_codex_oauth_callback_forwarding_bypasses_env_proxies(tmp_path: Path, monkeypatch) -> None:
++    """回调 URL 带授权码：转发到本机回调端口时不使用环境变量里的代理。"""
++    frames = [{"id": 2, "result": {"loginId": "login-1"}}]
++    cli = _make_codex_stub(tmp_path, tmp_path / "codex-rpc.json", login_frames=frames)
++    driver = CodexDriver(default_cli_path=str(cli))
++    login = await driver.start_oauth_login(mode="remote_callback", state_dir=str(tmp_path / "codex-home"))
++    seen: list[tuple[str, bool]] = []
++    real_client = httpx.AsyncClient
++
++    def recording_client(**kwargs):
++        seen_trust = kwargs.get("trust_env", True)
++
++        def handler(request: httpx.Request) -> httpx.Response:
++            seen.append((str(request.url), seen_trust))
++            return httpx.Response(200)
++
++        return real_client(**kwargs, transport=httpx.MockTransport(handler))
++
++    monkeypatch.setattr(httpx, "AsyncClient", recording_client)
++    await driver.complete_oauth_callback(
++        login.login_id, callback_url="http://localhost:1455/auth/callback?code=secret-code"
++    )
++    assert seen == [("http://127.0.0.1:1455/auth/callback?code=secret-code", False)]
+diff --git a/tests/integration/server/agent_runtime/test_multi_engine_runtime.py b/tests/integration/server/agent_runtime/test_multi_engine_runtime.py
+index 8b4f03d..9da0b4e 100644
+--- a/tests/integration/server/agent_runtime/test_multi_engine_runtime.py
++++ b/tests/integration/server/agent_runtime/test_multi_engine_runtime.py
+@@ -30,6 +30,7 @@ from server.agent_runtime.driver import (
+     AgentEngineDriver,
+     ApprovalRequest,
+     ApprovalResolution,
++    CapabilityUnsupportedError,
+     DriverRegistry,
+     EngineAccountMismatchError,
+     EngineCapabilities,
+@@ -38,7 +39,7 @@ from server.agent_runtime.event_log import EventLogStore, build_user_entry
+ from server.agent_runtime.fake_driver import FakeEngineDriver, FakeTurnContext
+ from server.agent_runtime.keyed_locks import KeyedLocks
+ from server.agent_runtime.models import LiveMessage
+-from server.agent_runtime.service import AssistantService
++from server.agent_runtime.service import AssistantService, RewriteAnchorError
+ from server.agent_runtime.session_manager import (
+     AgentStartupError,
+     DriverDelegatedSessionRunner,
+@@ -258,6 +259,155 @@ async def test_new_turn_during_idle_settle_suppresses_stale_terminal_status(tmp_
+ 
+ 
+ @pytest.mark.asyncio
++async def test_summary_branch_retry_with_same_client_key_replays_accepted_session(tmp_path: Path) -> None:
++    """摘要分支按 client_key 去重：重试（含进程内映射丢失后）重放已受理的分支，不再建第二个会话。"""
++    pi = FakeEngineDriver(
++        engine_kind="pi",
++        capabilities=EngineCapabilities(engine_kind="pi", supports_cold_resume=True, supports_native_fork=False),
++        current_account_ref=None,
++    )
++    engine, factory, service, _queue, _data_root = await _make_env(tmp_path, pi)
++    service.session_manager.drivers.register(pi)
++    try:
++        async with factory() as db:
++            conn = await AgentConnectionRepository(db).create(
++                display_name="Chat Gateway",
++                auth_mode="api_key",
++                billing_mode="metered",
++                protocol="openai_chat",
++                engine_kind="pi",
++                base_url="https://gateway.example/v1",
++                api_key="sk-chat",
++            )
++            await db.commit()
++            conn_id = conn.id
++
++        res = await service.send_or_create("demo", "start", connection_id_provided=True, connection_id=conn_id)
++        origin_id = res["session_id"]
++        await _wait_idle(service, origin_id)
++        opened_before = len(pi.opened_specs)
++
++        first = await service.branch_session_from_summary("demo", origin_id, content="go on", client_key="ck-branch")
++        retry = await service.branch_session_from_summary("demo", origin_id, content="go on", client_key="ck-branch")
++        service._new_session_client_keys.clear()
++        recovered = await service.branch_session_from_summary(
++            "demo", origin_id, content="go on", client_key="ck-branch"
++        )
++
++        assert first["session_id"] != origin_id
++        assert retry["session_id"] == first["session_id"]
++        assert recovered["session_id"] == first["session_id"]
++        assert retry["branch_mode"] == recovered["branch_mode"] == "summary"
++        assert retry["origin_session_id"] == origin_id
++        assert len(pi.opened_specs) == opened_before + 1
++    finally:
++        await service.shutdown()
++        await engine.dispose()
++
++
++def _text_of(content: object) -> str:
++    if isinstance(content, str):
++        return content
++    assert isinstance(content, list)
++    return "\n".join(str(block.get("text") or "") for block in content if isinstance(block, dict))
++
++
++@pytest.mark.asyncio
++async def test_summary_branch_keeps_last_text_entries_localizes_and_rejects_unknown_anchor(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    """摘要取最后 20 条有文字的消息（工具噪声不挤占窗口），系统文字按 locale 输出；锚点不存在时不建会话。"""
++    pi = FakeEngineDriver(
++        engine_kind="pi",
++        capabilities=EngineCapabilities(engine_kind="pi", supports_cold_resume=True, supports_native_fork=False),
++        current_account_ref=None,
++    )
++    engine, factory, service, _queue, _data_root = await _make_env(tmp_path, pi)
++    service.session_manager.drivers.register(pi)
++    try:
++        async with factory() as db:
++            conn = await AgentConnectionRepository(db).create(
++                display_name="Chat Gateway",
++                auth_mode="api_key",
++                billing_mode="metered",
++                protocol="openai_chat",
++                engine_kind="pi",
++                base_url="https://gateway.example/v1",
++                api_key="sk-chat",
++            )
++            await db.commit()
++            conn_id = conn.id
++        res = await service.send_or_create("demo", "start", connection_id_provided=True, connection_id=conn_id)
++        origin_id = res["session_id"]
++        await _wait_idle(service, origin_id)
++
++        crafted: list[dict[str, object]] = [
++            {"uuid": f"u{i}", "type": "user", "content": [{"type": "text", "text": f"msg-{i}"}]} for i in range(25)
++        ]
++        crafted += [
++            {"uuid": f"t{i}", "type": "assistant", "content": [{"type": "tool_use", "id": f"x{i}"}]} for i in range(30)
++        ]
++        crafted.append({"uuid": "anchor", "type": "user", "content": [{"type": "text", "text": "after-anchor"}]})
++
++        async def fake_entries(_session_id: str) -> list[dict[str, object]]:
++            return crafted
++
++        monkeypatch.setattr(service.event_log, "list_entries", fake_entries)
++        opened_before = len(pi.opened_specs)
++
++        with pytest.raises(RewriteAnchorError):
++            await service.branch_session_from_summary("demo", origin_id, content="", anchor_entry_uuid="missing")
++        assert len(pi.opened_specs) == opened_before
++
++        await service.branch_session_from_summary(
++            "demo", origin_id, content="", anchor_entry_uuid="anchor", locale="en"
++        )
++        sent = _text_of(pi.handles[-1].sent_messages[0]["content"])
++        assert "msg-4\n" not in sent
++        assert "- User: msg-5" in sent
++        assert "- User: msg-24" in sent
++        assert "after-anchor" not in sent
++        assert "Continue from this summary." in sent
++    finally:
++        await service.shutdown()
++        await engine.dispose()
++
++
++async def test_negotiated_cold_resume_refusal_reaches_caller_as_capability_error(tmp_path: Path) -> None:
++    """驱动在握手后才拒绝冷恢复时，启动包装层保留结构化能力错误，不改写成通用启动失败。"""
++    acp = FakeEngineDriver(
++        engine_kind="acp",
++        capabilities=EngineCapabilities(engine_kind="acp", supports_cold_resume=True),
++        current_account_ref=None,
++    )
++    engine, factory, service, _queue, _data_root = await _make_env(tmp_path, acp)
++    service.session_manager.drivers.register(acp)
++    try:
++        async with factory() as db:
++            conn = await AgentConnectionRepository(db).create(
++                display_name="Local ACP",
++                auth_mode="local_command",
++                billing_mode="unmetered",
++                protocol=None,
++                engine_kind="acp",
++                engine_override=True,
++            )
++            await db.commit()
++            conn_id = conn.id
++
++        res = await service.send_or_create("demo", "start", connection_id_provided=True, connection_id=conn_id)
++        session_id = res["session_id"]
++        await _wait_idle(service, session_id)
++        await service.session_manager.close_session(session_id, reason="force cold resume")
++
++        acp.fail_next_start = CapabilityUnsupportedError("cold_resume", engine_kind="acp")
++        with pytest.raises(CapabilityUnsupportedError):
++            await service.send_or_create("demo", "continue", session_id=session_id)
++    finally:
++        await service.shutdown()
++        await engine.dispose()
++
++
+ async def test_resume_rejects_connection_whose_engine_changed_after_binding(tmp_path: Path) -> None:
+     codex = FakeEngineDriver(
+         engine_kind="codex",
+diff --git a/tests/integration/server/test_session_mcp.py b/tests/integration/server/test_session_mcp.py
+index 6842078..6e3bb6c 100644
+--- a/tests/integration/server/test_session_mcp.py
++++ b/tests/integration/server/test_session_mcp.py
+@@ -19,7 +19,8 @@ import os
+ import signal
+ import sys
+ from pathlib import Path
+-from typing import Any
++from types import SimpleNamespace
++from typing import Any, cast
+ 
+ import anyio
+ import httpx
+@@ -55,6 +56,7 @@ from server.session_mcp import (
+     SessionMCPHost,
+     SessionMCPLoopbackServer,
+     SessionMCPTokenRegistry,
++    _engine_tool_use_id,
+ )
+ from server.session_mcp_stdio_bridge import (
+     ENV_SESSION_MCP_TOKEN,
+@@ -381,8 +383,10 @@ async def test_delegate_task_blocks_nesting_and_enforces_physical_readonly_for_r
+         ClientSession(read, write) as session,
+     ):
+         await session.initialize()
+-        main_listed = {t.name for t in (await session.list_tools()).tools}
+-        assert DELEGATE_TASK_TOOL_NAME in main_listed
++        main_listed = {t.name: t for t in (await session.list_tools()).tools}
++        delegate = main_listed[DELEGATE_TASK_TOOL_NAME]
++        agy_declaration_bytes = delegate.model_dump_json(by_alias=True, exclude_none=True).encode()
++        assert len(agy_declaration_bytes) <= 1100
+ 
+         review_res = await session.call_tool(
+             DELEGATE_TASK_TOOL_NAME,
+@@ -582,3 +586,18 @@ async def test_delegated_runner_failure_is_redacted_before_reaching_tool_output(
+     assert outcome.value.summary.startswith("RuntimeError: ")
+     assert "同步委派子任务执行失败" in caplog.text
+     assert fake_key not in caplog.text
++
++
++@pytest.mark.parametrize(
++    ("meta", "expected"),
++    [
++        ({"claudecode/toolUseId": "toolu_1"}, "toolu_1"),
++        ({"callId": "call_codex_1"}, "call_codex_1"),
++        ({"callId": "  "}, None),
++        ({}, None),
++    ],
++)
++def test_engine_tool_use_id_reads_codex_call_id_meta(meta: dict[str, str], expected: str | None) -> None:
++    """Codex 的 MCP tools/call 以 _meta.callId 携带工具调用 id，批次唤醒据此回挂到原工具调用。"""
++    server = SimpleNamespace(request_context=SimpleNamespace(meta=SimpleNamespace(model_extra=meta)))
++    assert _engine_tool_use_id(cast(Any, server)) == expected
+diff --git a/tests/unit/server/agent_runtime/test_acp_driver.py b/tests/unit/server/agent_runtime/test_acp_driver.py
+index 236a253..1bd4231 100644
+--- a/tests/unit/server/agent_runtime/test_acp_driver.py
++++ b/tests/unit/server/agent_runtime/test_acp_driver.py
+@@ -2,12 +2,13 @@
+ 
+ from __future__ import annotations
+ 
++import asyncio
+ import base64
+ import json
+ import os
+ import sys
+ from pathlib import Path
+-from typing import Literal
++from typing import Literal, cast
+ 
+ import pytest
+ 
+@@ -15,9 +16,12 @@ from lib.agent.acp_registry import ACP_CUSTOM_PRESET_ID, ANTIGRAVITY_PRESET_ID
+ from lib.agent.permissions import PermissionMode, PermissionModeUnsupportedError, resolve_effective_permission_mode
+ from lib.db.models.agent_connection import AgentConnection
+ from lib.mcp_registry.models import ResolvedMcpServer
++from server.agent_runtime.cli_manager import CliLifecycleManager
+ from server.agent_runtime.driver import EngineConnectionError, EngineSessionSpec
+ from server.agent_runtime.drivers.acp import (
+     AcpEngineDriver,
++    AcpSessionHandle,
++    _select_permission_option_id,
+     build_acp_mcp_servers,
+     negotiate_acp_capabilities,
+ )
+@@ -207,3 +211,50 @@ def test_antigravity_reuses_shared_acp_driver_identity() -> None:
+     driver = AcpEngineDriver()
+     assert driver.engine_kind == "acp"
+     assert ANTIGRAVITY_PRESET_ID == "antigravity"
++
++
++@pytest.mark.parametrize(
++    ("decision", "options", "expected"),
++    [
++        ("allow_once", [("always", "allow_always"), ("no", "reject_once")], None),
++        ("allow_session", [("always", "allow_always"), ("no", "reject_once")], None),
++        ("allow_once", [("once", "allow_once"), ("always", "allow_always")], "once"),
++        ("allow_always", [("once", "allow_once")], "once"),
++        ("allow_always", [("once", "allow_once"), ("always", "allow_always")], "always"),
++        ("deny", [("always", "allow_always"), ("no", "reject_always")], "no"),
++    ],
++)
++def test_permission_option_never_grants_more_than_the_user_chose(
++    decision: str, options: list[tuple[str, str]], expected: str | None
++) -> None:
++    """单次或本会话允许不得映射成 agent 的长期允许；没有等宽或更窄的选项时按取消处理。"""
++    opts = [{"optionId": option_id, "kind": kind, "name": option_id} for option_id, kind in options]
++    assert _select_permission_option_id(opts, decision=decision) == expected
++
++
++@pytest.mark.asyncio
++async def test_cancelled_permission_request_does_not_hang_on_a_stalled_stdin(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    """关闭时取消待答审批：子进程不读 stdin 导致写回阻塞，取消回复限时放弃，不拖住 close()。"""
++    handle = AcpSessionHandle(spec=_make_spec(tmp_path), cli_manager=cast(CliLifecycleManager, object()))
++    entered = asyncio.Event()
++
++    async def pending_approval(_params: dict[str, object]) -> dict[str, object]:
++        entered.set()
++        await asyncio.Event().wait()
++        return {}
++
++    async def stalled_write(_req_id: object, _result: dict[str, object]) -> None:
++        await asyncio.Event().wait()
++
++    monkeypatch.setattr(handle, "_handle_permission_request", pending_approval)
++    monkeypatch.setattr(handle, "_send_rpc_result", stalled_write)
++    task = asyncio.create_task(
++        handle._handle_incoming_request({"id": 7, "method": "session/request_permission", "params": {}})
++    )
++    await entered.wait()
++    task.cancel()
++    async with asyncio.timeout(5):
++        with pytest.raises(asyncio.CancelledError):
++            await task
+diff --git a/tests/unit/server/agent_runtime/test_cli_manager.py b/tests/unit/server/agent_runtime/test_cli_manager.py
+index ec1843a..a88ffe9 100644
+--- a/tests/unit/server/agent_runtime/test_cli_manager.py
++++ b/tests/unit/server/agent_runtime/test_cli_manager.py
+@@ -174,3 +174,33 @@ async def test_version_timeout_reaps_process_ignoring_terminate(tmp_path, monkey
+     assert status.version is None
+     assert signals == ["terminate", "kill"]
+     assert reaped
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("requested", [None, "1.5.16", "1.4.0"])
++async def test_antigravity_manifest_only_installs_the_version_it_describes(
++    monkeypatch: pytest.MonkeyPatch, requested: str | None
++) -> None:
++    """Antigravity 清单只描述最新一版：指定其他版本时拒绝，而不是把最新制品登记成请求的版本。"""
++    import httpx
++
++    from server.agent_runtime import cli_manager
++
++    plat = cli_manager._current_antigravity_platform_key()
++    manifest = {
++        "version": "1.5.16",
++        "platforms": {plat: {"url": "https://example.invalid/agy", "sha256": "a" * 64}},
++    }
++    real_client = httpx.AsyncClient
++
++    def _client(**kwargs):
++        kwargs.pop("transport", None)
++        return real_client(transport=httpx.MockTransport(lambda _req: httpx.Response(200, json=manifest)), **kwargs)
++
++    monkeypatch.setattr(cli_manager.httpx, "AsyncClient", _client)
++    if requested == "1.4.0":
++        with pytest.raises(cli_manager.CliLifecycleError):
++            await cli_manager.fetch_official_managed_artifact("acp", version=requested)
++        return
++    artifact = await cli_manager.fetch_official_managed_artifact("acp", version=requested)
++    assert artifact.version == "1.5.16"
+diff --git a/tests/unit/server/routers/test_agent_config_router.py b/tests/unit/server/routers/test_agent_config_router.py
+index edabf9c..c002641 100644
+--- a/tests/unit/server/routers/test_agent_config_router.py
++++ b/tests/unit/server/routers/test_agent_config_router.py
+@@ -4,11 +4,13 @@ from __future__ import annotations
+ 
+ import sys
+ 
++import httpx
+ import pytest
+ import pytest_asyncio
+ from fastapi import FastAPI
+ from httpx import ASGITransport, AsyncClient
+ 
++from lib.agent.cli_lifecycle import CliPathUnsafeError
+ from lib.config.repository import SystemSettingRepository
+ from lib.db import get_async_session
+ from lib.db.repositories.agent_connection_repo import AgentConnectionRepository
+@@ -212,6 +214,59 @@ async def test_test_connection_rejects_unsupported_base_url(agent_config_client)
+     assert "sk-x" not in resp.text
+ 
+ 
++@pytest.mark.asyncio
++@pytest.mark.parametrize("protocol", ["openai_chat", "openai_responses", "gemini"])
++async def test_non_anthropic_test_connection_rejects_metadata_destination(agent_config_client, protocol) -> None:
++    """非 Anthropic 协议的测试连接经出站守卫：落在云元数据地址的 base_url 在发出前 422。"""
++    resp = await agent_config_client.post(
++        "/api/v1/agent/test-connection",
++        json={"protocol": protocol, "api_key": "sk-meta", "base_url": "http://169.254.169.254/v1"},
++    )
++    assert resp.status_code == 422
++    assert "sk-meta" not in resp.text
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("base_url", ["https://relay.example.com:99999/v1", "https://relay.example.com:abc/v1"])
++async def test_non_anthropic_base_url_with_malformed_port_is_rejected(agent_config_client, base_url: str) -> None:
++    """非法端口在解析阶段就以 422 拒绝，不落成 500。"""
++    resp = await agent_config_client.post(
++        "/api/v1/agent/test-connection",
++        json={"protocol": "openai_chat", "api_key": "sk-port", "base_url": base_url},
++    )
++    assert resp.status_code == 422
++    assert "sk-port" not in resp.text
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    ("base_url", "expected"),
++    [
++        ("https://generativelanguage.googleapis.com", "https://generativelanguage.googleapis.com/v1beta/models"),
++        ("https://relay.example.com/gemini/v1beta", "https://relay.example.com/gemini/v1beta/models"),
++        ("https://relay.example.com/v1", "https://relay.example.com/v1/models"),
++    ],
++)
++async def test_gemini_probe_targets_the_versioned_models_endpoint(
++    agent_config_client, monkeypatch, base_url: str, expected: str
++) -> None:
++    """Gemini 探测与 SDK 对齐：根地址补 /v1beta，已带版本段的地址不重复追加。"""
++    seen: list[str] = []
++
++    def handler(request: httpx.Request) -> httpx.Response:
++        seen.append(str(request.url))
++        return httpx.Response(200, json={"models": []})
++
++    monkeypatch.setattr(
++        agent_config, "artifact_http_client", lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(handler))
++    )
++    await agent_config_client.post(
++        "/api/v1/agent/test-connection",
++        json={"protocol": "gemini", "api_key": "sk-gem", "base_url": base_url},
++    )
++    assert seen == [expected]
++
++
+ async def _seed_custom_provider(db_factory, *, base_url: str, api_key: str) -> int:
+     async with db_factory() as session:
+         provider = await CustomProviderRepository(session).create_provider(
+@@ -1017,3 +1072,24 @@ async def test_embedded_agent_cannot_manage_agent_access(
+     transport = ASGITransport(app=agent_config_app, raise_app_exceptions=False)
+     async with AsyncClient(transport=transport, base_url="http://test") as creator_client:
+         assert (await creator_client.request(method, url, json=body)).status_code != 403
++
++
++async def test_unsafe_fallback_cli_path_during_probe_is_422_not_500(agent_config_app, agent_config_client):
++    """探测时回落到的 CLI 落在不安全目录：/oauth/probe、/oauth/login 与创建连接都返回 422。"""
++
++    class UnsafeProbeDriver(FakeEngineDriver):
++        async def probe_auth(self, *args, **kwargs):
++            raise CliPathUnsafeError("Refusing executable inside project directory")
++
++        async def start_oauth_login(self, *args, **kwargs):
++            raise CliPathUnsafeError("Refusing executable inside project directory")
++
++    registry = DriverRegistry({"claude_code": UnsafeProbeDriver(engine_kind="claude_code")})
++    agent_config_app.dependency_overrides[agent_config.get_driver_registry] = lambda: registry
++
++    probe = await agent_config_client.get("/api/v1/agent/oauth/probe")
++    login = await agent_config_client.post("/api/v1/agent/oauth/login", json={})
++    created = await agent_config_client.post(
++        "/api/v1/agent/connections", json={"auth_mode": "subscription", "engine_kind": "claude_code"}
++    )
++    assert probe.status_code == login.status_code == created.status_code == 422
+diff --git a/tests/unit/server/routers/test_assistant_router.py b/tests/unit/server/routers/test_assistant_router.py
+index a4e8851..8a32d54 100644
+--- a/tests/unit/server/routers/test_assistant_router.py
++++ b/tests/unit/server/routers/test_assistant_router.py
+@@ -8,7 +8,8 @@ from lib.agent.session_config import (
+     MissingAgentConnectionError,
+     UnsupportedAgentReasoningEffortError,
+ )
+-from server.agent_runtime.driver import EngineAccountMismatchError
++from lib.i18n import _ as translate
++from server.agent_runtime.driver import CapabilityUnsupportedError, EngineAccountMismatchError
+ from server.agent_runtime.service import SessionSupersededError
+ from server.agent_runtime.session_manager import (
+     SessionArchivedError,
+@@ -434,3 +435,14 @@ class TestAssistantRouter:
+             )
+             assert approval_ok.status_code == 200
+             assert approval_ok.json()["decision"] == "allow_once"
++
++
++@pytest.mark.parametrize("locale", ["zh", "en", "vi", "ru"])
++def test_capability_errors_render_product_wording_not_internal_identifiers(locale: str) -> None:
++    for capability in [*assistant._CAPABILITY_ERROR_KEYS, "some_future_capability"]:
++        err = assistant._capability_unsupported(CapabilityUnsupportedError(capability, engine_kind="codex"))
++        rendered = translate(err.key, locale=locale, **err.params)
++        assert err.status_code == 422
++        assert "codex" in rendered
++        assert "_" not in rendered
++        assert "{" not in rendered
