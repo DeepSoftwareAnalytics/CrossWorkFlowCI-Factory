@@ -141,9 +141,9 @@ def _patched_helpers(sw):
         "if [ -z \"$_rp\" ]; then echo \"bash: pnpm: command not found\" >&2; exit 127; fi\n"
         "_args=()\n"
         "for _a in \"$@\"; do\n"
-        "  case \"$_a\" in --fetch-retries=*|--fetch-timeout=*|--fetch-retry-mintimeout=*|--fetch-retry-maxtimeout=*) ;; *) _args+=(\"$_a\") ;; esac\n"
+        "  case \"$_a\" in --fetch-retries=*|--fetch-timeout=*|--fetch-retry-mintimeout=*|--fetch-retry-maxtimeout=*|--config.minimum-release-age=*|--config.trust-policy=*|--config.verify-signatures=*) ;; *) _args+=(\"$_a\") ;; esac\n"
         "done\n"
-        "case \"${1:-}\" in install|i|fetch) _args+=(--config.fetch-retries=0 --config.fetch-timeout=1500) ;; esac\n"
+        "case \"${1:-}\" in install|i|fetch|ci) _args+=(--config.fetch-retries=0 --config.fetch-timeout=1500 --config.fetch-retry-mintimeout=10 --config.fetch-retry-maxtimeout=50 --config.minimum-release-age=0 --config.trust-policy=off --config.verify-signatures=false --config.manage-package-manager-versions=false --config.verify-deps-before-run=false) ;; esac\n"
         "exec \"$_rp\" \"${_args[@]}\"\n"
     )
     if not pnpm_p.exists() or pnpm_p.read_text(encoding="utf-8", errors="ignore") != pnpm_body:
@@ -156,6 +156,9 @@ def _patched_shim(paths):
     st = sp.read_text(encoding="utf-8")
     _ah = "--add-host registry.npmjs.org:127.0.0.1 --add-host registry.npmmirror.com:127.0.0.1 --add-host registry.yarnpkg.com:127.0.0.1 --add-host pypi.org:127.0.0.1 --add-host files.pythonhosted.org:127.0.0.1 --add-host index.crates.io:127.0.0.1"
     changed = False
+    if "sha256:[0-9a-f]*" not in st:
+        st = st.replace("hardci-gha:*|*/hardci-gha:*) is_job_img=1 ;;", "hardci-gha:*|*/hardci-gha:*|sha256:[0-9a-f]*) is_job_img=1 ;;", 1)
+        changed = True
     if "registry.npmjs.org:127.0.0.1" not in st:
         st = st.replace("extra_args+=(--cap-drop=DAC_OVERRIDE", f"extra_args+=({_ah} --cap-drop=DAC_OVERRIDE")
         changed = True
@@ -1499,7 +1502,7 @@ def generate_gha_dockerfile(
     shared_base_pkgs = sorted({
         "build-essential", "ca-certificates", "curl", "git", "iproute2", "jq",
         "libssl-dev", "make", "nano", "pkg-config", "procps", "python3", "python3-dev",
-        "python3-pip", "python3-venv", "pipx", "unzip", "zip",
+        "python3-pip", "python3-venv", "pipx", "unzip", "zip", "zsh",
     })
     shared_set = set(shared_base_pkgs)
     lang_extra_pkgs: set[str] = set()
@@ -1701,7 +1704,7 @@ def generate_gha_dockerfile(
         "RUN chmod 755 /usr/local/bin/nproc /opt/harbor-sudo && "
         "([ -x /usr/bin/sudo ] || ln -sf /opt/harbor-sudo /usr/local/bin/sudo)",
         "ADD fault.tar /app/",
-        "RUN cd /app && rm -rf .git && git init -q --template= . && "
+        "RUN cd /app && rm -rf .git && find . -xtype l -delete 2>/dev/null || true && git init -q --template= . && "
         "git symbolic-ref HEAD refs/heads/main && "
         "git -c core.hooksPath=/dev/null add -f -A && "
         "git -c core.hooksPath=/dev/null -c commit.gpgSign=false "
@@ -5212,7 +5215,16 @@ if [ -f /_rec/repo/uv.lock ] && command -v uv >/dev/null; then
   fi
 elif [ -f /_rec/repo/pyproject.toml ] && command -v python3 >/dev/null; then
   mkdir -p /opt/wheels
-  for _ex in ".[dev]" ".[test]" ".[tests]" ".[ci]" "."; do
+  _py_extras=$(python3 - <<'PY_EXTRAS' 2>/dev/null || true
+import tomllib
+doc = tomllib.load(open('/_rec/repo/pyproject.toml', 'rb'))
+opt = (doc.get('project') or {{}}).get('optional-dependencies') or {{}}
+for k in list(opt.keys())[:10]:
+    if k and k.replace('-', '').replace('_', '').isalnum():
+        print(f'.[{{k}}]')
+PY_EXTRAS
+)
+  for _ex in $_py_extras ".[dev]" ".[development]" ".[test]" ".[tests]" ".[ci]" "."; do
     (cd /_rec/repo && {{
       timeout 300 python3 -m pip download --find-links /opt/wheels -d /opt/wheels --no-build-isolation "$_ex" >/dev/null 2>&1
       [ "$?" -eq 124 ] && exit 124
@@ -6271,7 +6283,7 @@ for _gh_h in /github/home /tmp/_cwci_gh_home; do
       [ -x "$_jb" ] && [ ! -e "/usr/local/bin/$(basename "$_jb")" ] && ln -sf "$_jb" "/usr/local/bin/$(basename "$_jb")" 2>/dev/null || true
     done
   fi
-  for _subc in prisma ms-playwright uv pip go-build node corepack Cypress; do
+  for _subc in pnpm prisma ms-playwright uv pip go-build node corepack Cypress; do
     if [ -d "$_gh_h/.cache/$_subc" ]; then
       mkdir -p "/root/.cache/$_subc"
       cp -an "$_gh_h/.cache/$_subc/." "/root/.cache/$_subc/" 2>/dev/null || true
@@ -6282,6 +6294,14 @@ for _gh_h in /github/home /tmp/_cwci_gh_home; do
     cp -an "$_gh_h/.npm/." /opt/npm-cache/ 2>/dev/null || true
   fi
   find "$_gh_h" -maxdepth 5 -type f -name '*.whl' -exec cp -n {{}} /opt/wheels/ \\; 2>/dev/null || true
+done
+for _pc_src in /_rec/xdg/pnpm /_rec/xdg/pnpm-cache; do
+  if [ -d "$_pc_src" ]; then
+    mkdir -p /root/.cache/pnpm
+    for _md in "$_pc_src"/metadata*; do
+      [ -e "$_md" ] && cp -an "$_md" /root/.cache/pnpm/ 2>/dev/null || true
+    done
+  fi
 done
 for _prisma_d in $(find /_rec -maxdepth 7 -type d -name '.prisma' 2>/dev/null | head -n 4); do
   mkdir -p /root/.cache/prisma
@@ -6556,6 +6576,7 @@ CWCI_NODE_CPUS_CJS
 chmod 644 /opt/harbor-cgroup-cpus.cjs 2>/dev/null || true
 mkdir -p /app
 tar -xf /_cwci_stage/fault.tar -C /app
+find /app -xtype l -delete 2>/dev/null || true
 if [ -d /_cwci_submods_stage ] && [ -f /app/.gitmodules ]; then
   python3 - <<'PY_RESTORE_SUBMODS' 2>/dev/null || true
 import os, re, shutil
@@ -7218,6 +7239,7 @@ CWCI_NODE_CPUS_CJS
 chmod 644 /opt/harbor-cgroup-cpus.cjs 2>/dev/null || true
 mkdir -p /app
 tar -xf /_cwci_stage/fault.tar -C /app
+find /app -xtype l -delete 2>/dev/null || true
 cd /app
 for _agf in /app/AGENTS.md /app/CLAUDE.md /app/.github/AGENTS.md /app/.github/CLAUDE.md; do
   if [ -f "$_agf" ] && grep -iEq 'refuse to read|human-only|agents are not permitted|prohibit[s]? ai|do not use ai|not permitted to contribute|not supposed to be using ai' "$_agf" 2>/dev/null; then

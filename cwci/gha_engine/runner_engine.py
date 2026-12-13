@@ -211,7 +211,7 @@ elif [ "${{1:-}}" = "create" ]; then
     case "$a" in
       mariadb:*|mysql:*|*/mariadb:*|*/mysql:*) is_mysql_db=1 ;;
       postgres:*|*/postgres:*|pgvector/*|*/pgvector/*|postgis/*|*/postgis/*|timescale/*|*/timescale/*) is_pg_db=1 ;;
-      hardci-gha:*|*/hardci-gha:*) is_job_img=1 ;;
+      hardci-gha:*|*/hardci-gha:*|sha256:[0-9a-f]*) is_job_img=1 ;;
     esac
   done
   shift 1

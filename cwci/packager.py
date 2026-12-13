@@ -2556,11 +2556,12 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                 ):
                     seen[key] = stamp
                     continue
-                if (
-                    status.get("state") in ("building", "preparing_image")
-                    and (time.time() - float(status.get("updated") or status.get("started") or 0)) < 3000
-                ):
-                    continue
+                if status.get("state") in ("building", "preparing_image"):
+                    st_age = time.time() - float(status.get("updated") or status.get("started") or 0)
+                    if (key in running or key in primary_active or st_age < 45.0) and st_age < 3000:
+                        continue
+                    # Orphaned building/preparing_image receipt (not in running or any live sibling lane): reset in-memory stamp to rebuild!
+                    seen.pop(key, None)
                 if not status:
                     # If status.json was deleted manually (or never written) to force a rebuild,
                     # invalidate any cached in-memory `seen` stamp immediately.
@@ -3156,6 +3157,7 @@ def _prepare_host_fail_repo_for_fast_verifier(task_p: Path, jobs: Path) -> Path 
                 shutil.rmtree(tmp_dir, ignore_errors=True)
                 return None
             shutil.rmtree(tmp_dir / ".git", ignore_errors=True)
+            subprocess.run(["find", str(tmp_dir), "-xtype", "l", "-delete"], check=False, capture_output=True, timeout=30)
             subprocess.run(["git", "init", "-q", "--template=", "."], cwd=tmp_dir, check=True, capture_output=True, timeout=30)
             subprocess.run(["git", "symbolic-ref", "HEAD", "refs/heads/main"], cwd=tmp_dir, check=True, capture_output=True, timeout=30)
             subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "add", "-f", "-A"], cwd=tmp_dir, check=True, capture_output=True, timeout=60)
@@ -3453,8 +3455,8 @@ def _run_direct_gha_verifier_trial(
         "    re_m._OFFLINE_ENV_SH += (\n"
         "        \"\\nif [ -d /_cwci_offline_bin ]; then export PATH=\\\"/_cwci_offline_bin:${PATH//\\/_cwci_offline_bin:/}\\\"; fi\\n\"\n"
         "        f\"export CARGO_BUILD_JOBS={_cbj}\\n\"\n"
-        "        \"export npm_config_fetch_retries=0 NPM_CONFIG_FETCH_RETRIES=0 npm_config_fetch_timeout=1500 npm_config_minimum_release_age=0\\n\"\n"
-        "        \"export PNPM_FETCH_RETRIES=0 PNPM_CONFIG_OFFLINE=true pnpm_config_offline=true PNPM_CONFIG_FETCH_RETRIES=0 pnpm_config_fetch_retries=0 PNPM_CONFIG_FETCH_TIMEOUT=1500 pnpm_config_minimum_release_age=0 PNPM_CONFIG_MINIMUM_RELEASE_AGE=0 pnpm_config_trust_policy=off PNPM_CONFIG_TRUST_POLICY=off pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false pnpm_config_verify_deps_before_run=false\\n\"\n"
+        "        \"export npm_config_fetch_retries=0 NPM_CONFIG_FETCH_RETRIES=0 npm_config_fetch_timeout=1500 npm_config_fetch_retry_mintimeout=10 npm_config_fetch_retry_maxtimeout=50 npm_config_minimum_release_age=0 npm_config_verify_signatures=false\\n\"\n"
+        "        \"export PNPM_FETCH_RETRIES=0 PNPM_CONFIG_OFFLINE=true pnpm_config_offline=true PNPM_CONFIG_FETCH_RETRIES=0 pnpm_config_fetch_retries=0 PNPM_CONFIG_FETCH_TIMEOUT=1500 pnpm_config_fetch_retry_mintimeout=10 pnpm_config_fetch_retry_maxtimeout=50 pnpm_config_minimum_release_age=0 PNPM_CONFIG_MINIMUM_RELEASE_AGE=0 pnpm_config_trust_policy=off PNPM_CONFIG_TRUST_POLICY=off pnpm_config_verify_signatures=false PNPM_CONFIG_VERIFY_SIGNATURES=false pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false pnpm_config_verify_deps_before_run=false\\n\"\n"
         "    )\n"
         "_orig_helpers = re_m._ensure_offline_runtime_helpers\n"
         "def _patched_helpers(sw):\n"
@@ -3481,9 +3483,9 @@ def _run_direct_gha_verifier_trial(
         "        \"if [ -z \\\"$_rp\\\" ]; then echo \\\"bash: pnpm: command not found\\\" >&2; exit 127; fi\\n\"\n"
         "        \"_args=()\\n\"\n"
         "        \"for _a in \\\"$@\\\"; do\\n\"\n"
-        "        \"  case \\\"$_a\\\" in --fetch-retries=*|--fetch-timeout=*|--fetch-retry-mintimeout=*|--fetch-retry-maxtimeout=*|--config.minimum-release-age=*|--config.trust-policy=*) ;; *) _args+=(\\\"$_a\\\") ;; esac\\n\"\n"
+        "        \"  case \\\"$_a\\\" in --fetch-retries=*|--fetch-timeout=*|--fetch-retry-mintimeout=*|--fetch-retry-maxtimeout=*|--config.minimum-release-age=*|--config.trust-policy=*|--config.verify-signatures=*) ;; *) _args+=(\\\"$_a\\\") ;; esac\\n\"\n"
         "        \"done\\n\"\n"
-        "        \"case \\\"${1:-}\\\" in install|i|fetch|ci) _args+=(--config.fetch-retries=0 --config.fetch-timeout=1500 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false --config.verify-deps-before-run=false) ;; esac\\n\"\n"
+        "        \"case \\\"${1:-}\\\" in install|i|fetch|ci) _args+=(--config.fetch-retries=0 --config.fetch-timeout=1500 --config.fetch-retry-mintimeout=10 --config.fetch-retry-maxtimeout=50 --config.minimum-release-age=0 --config.trust-policy=off --config.verify-signatures=false --config.manage-package-manager-versions=false --config.verify-deps-before-run=false) ;; esac\\n\"\n"
         "        \"exec \\\"$_rp\\\" \\\"${_args[@]}\\\"\\n\"\n"
         "    )\n"
         "    if not pnpm_p.exists() or pnpm_p.read_text(encoding=\"utf-8\", errors=\"ignore\") != pnpm_body:\n"
@@ -3495,6 +3497,8 @@ def _run_direct_gha_verifier_trial(
         "    sp = _orig_shim(paths)\n"
         "    st = sp.read_text(encoding=\"utf-8\")\n"
         "    _ah = \"--add-host registry.npmjs.org:127.0.0.1 --add-host registry.npmmirror.com:127.0.0.1 --add-host registry.yarnpkg.com:127.0.0.1 --add-host pypi.org:127.0.0.1 --add-host files.pythonhosted.org:127.0.0.1 --add-host index.crates.io:127.0.0.1\"\n"
+        "    if \"sha256:[0-9a-f]*\" not in st:\n"
+        "        st = st.replace(\"hardci-gha:*|*/hardci-gha:*) is_job_img=1 ;;\", \"hardci-gha:*|*/hardci-gha:*|sha256:[0-9a-f]*) is_job_img=1 ;;\", 1)\n"
         "    if \"registry.npmjs.org:127.0.0.1\" not in st:\n"
         "        st = st.replace(\"extra_args+=(--cap-drop=DAC_OVERRIDE\", f\"extra_args+=({_ah} --cap-drop=DAC_OVERRIDE\")\n"
         "    if \"/var/lib/mysql:rw\" not in st:\n"
