@@ -1841,38 +1841,44 @@ def _classify_repo_build_fs(bdir: Path, wrong_sha: str = "HEAD") -> tuple[bool, 
         return _BUILD_FS_CLASS_CACHE[ck]
     is_pnpm_mono = False
     is_heavy_lang = False
+    _heavy_manifests = {"Cargo.toml", "CMakeLists.txt", "pom.xml", "build.gradle", "build.gradle.kts", "pubspec.yaml", "WORKSPACE", "MODULE.bazel"}
     wdir = bdir / "wrong"
     if wdir.is_dir():
         if (wdir / "pnpm-workspace.yaml").is_file():
             is_pnpm_mono = True
         elif (wdir / "pnpm-lock.yaml").is_file():
             try:
-                is_pnpm_mono = (wdir / "pnpm-lock.yaml").stat().st_size > 80000
+                if (wdir / "pnpm-lock.yaml").stat().st_size > 80000:
+                    is_pnpm_mono = True
             except OSError:
                 is_pnpm_mono = True
-        is_heavy_lang = any(
-            (wdir / fn).is_file() for fn in ("Cargo.toml", "CMakeLists.txt", "pom.xml", "build.gradle", "build.gradle.kts")
-        )
-    elif (bdir / "source.git").is_dir():
+        if any((wdir / fn).is_file() for fn in _heavy_manifests):
+            is_heavy_lang = True
+    # Always inspect `source.git` as well because `wrong/` is sparse-checked-out (often only `.github/` before build)!
+    if (not is_pnpm_mono or not is_heavy_lang) and (bdir / "source.git").is_dir():
         try:
             res = subprocess.run(
-                ["git", "-C", str(bdir / "source.git"), "ls-tree", "-l", wrong_sha or "HEAD"],
-                capture_output=True, text=True, timeout=5,
+                ["git", "-C", str(bdir / "source.git"), "ls-tree", "-r", "-l", wrong_sha or "HEAD"],
+                capture_output=True, text=True, timeout=8,
             )
             for ln in res.stdout.splitlines():
                 parts = ln.split(None, 4)
                 if len(parts) < 5:
                     continue
-                sz_s, fname = parts[3], parts[4].strip()
+                sz_s, fpath = parts[3], parts[4].strip()
+                if fpath.count("/") > 2:
+                    continue
+                fname = fpath.rsplit("/", 1)[-1]
                 if fname == "pnpm-workspace.yaml":
                     is_pnpm_mono = True
-                elif fname == "pnpm-lock.yaml":
+                elif fname in ("pnpm-lock.yaml", "yarn.lock") or (fname == "package-lock.json" and fpath.count("/") == 0):
+                    lim = 80000 if fname == "pnpm-lock.yaml" else (250000 if fname == "yarn.lock" else 600000)
                     try:
-                        if int(sz_s) > 80000:
+                        if int(sz_s) > lim:
                             is_pnpm_mono = True
                     except ValueError:
-                        is_pnpm_mono = True
-                elif fname in ("Cargo.toml", "CMakeLists.txt", "pom.xml", "build.gradle", "build.gradle.kts"):
+                        pass
+                elif fname in _heavy_manifests:
                     is_heavy_lang = True
         except Exception:
             pass
