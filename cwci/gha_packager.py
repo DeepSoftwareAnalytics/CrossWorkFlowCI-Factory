@@ -1991,6 +1991,9 @@ def _evaluate_strict_killer_000_gate(
         return f"prebuild_greenfield_feature_shallow_src_del (+{c_add}/-{c_del} in {cf}F with {tf} test files; likely stale test fixture)"
     if tf > 0 and not has_svc and c_del < 15 and t_tot > c_tot:
         return f"prebuild_test_dominated_shallow_src_del (code +{c_add}/-{c_del} vs test +{t_add}/-{t_del})"
+    all_kept_jids = [str(j) for jl in jobs_map.values() for j in jl if j]
+    if all_kept_jids and all(_AUX_JOB.search(j) and not _CORE_JOB.search(j) for j in all_kept_jids):
+        return f"prebuild_aux_only_jobs_infeasible ({all_kept_jids})"
     return None
 
 
@@ -4121,8 +4124,8 @@ def record_once_freeze_image(
         subprocess.run(docker_cmd, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=900)
 
         eff_exec_timeout = int(exec_wall_timeout) if exec_wall_timeout is not None else min(MAX_SINGLE_BUILD_SEC - 90, int(timeout_sec) + 240)
-        warm_repair_budget = 900 if fast_warm_flag == "1" else min(210, max(110, eff_exec_timeout // 3))
-        warm_delta_budget = 300 if fast_warm_flag == "1" else 75
+        warm_repair_budget = 900 if fast_warm_flag == "1" else min(240, max(120, eff_exec_timeout // 3))
+        warm_delta_budget = 300 if fast_warm_flag == "1" else 240
         runner_wf_timeout = max(150, min(int(timeout_sec), eff_exec_timeout - warm_repair_budget - 40))
 
         record_script = f"""set -uo pipefail
@@ -4989,10 +4992,13 @@ if [ "$_lock_changed" = "1" ]; then
       (cd "$_ud" && (UV_OFFLINE=0 timeout 150 uv sync --all-packages --all-extras --all-groups --no-install-project || UV_OFFLINE=0 timeout 150 uv sync --all-extras --all-groups --no-install-project || UV_OFFLINE=0 timeout 150 uv sync --no-install-project || true))
     done
   fi
-  if command -v python3 >/dev/null 2>&1 && find /_rec/wrong_warm -maxdepth 4 -name 'requirements*.txt' -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
+  if command -v python3 >/dev/null 2>&1 && find /_rec/wrong_warm -maxdepth 4 \( -name 'requirements*.txt' -o -name pyproject.toml \) -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
     mkdir -p /opt/wheels
     for _rf in $(find /_rec/wrong_warm -maxdepth 4 -name 'requirements*.txt' -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 10); do
-      timeout 120 python3 -m pip download -d /opt/wheels -r "$_rf" 2>/dev/null || true
+      timeout 120 python3 -m pip download --find-links /opt/wheels -d /opt/wheels -r "$_rf" 2>/dev/null || true
+    done
+    for _pf in $(find /_rec/wrong_warm -maxdepth 3 -name pyproject.toml -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 4); do
+      (cd "$(dirname "$_pf")" && timeout 120 python3 -m pip download --find-links /opt/wheels -d /opt/wheels --no-build-isolation . 2>/dev/null || true)
     done
   fi
   if find /_rec/wrong_warm -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' 2>/dev/null | grep -q . && command -v pnpm >/dev/null 2>&1; then
@@ -5209,6 +5215,10 @@ echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitiz
                 and ("TemplateValidationException" in rc_txt or "Workflow " not in rc_txt)
             ):
                 prim_failed = True
+            elif "Job Completed with Status: Succeeded" not in rc_txt:
+                raise PrimaryRecordFailedError(
+                    "all_target_jobs_skipped_on_right_sha: 0 jobs completed with Status: Succeeded during Record-Once (likely pruned needs/path-filter condition)"
+                )
             else:
                 for pwf in prim_wfs:
                     pwf_doc = load_workflow((dest / "right" / ".github" / "workflows" / pwf).read_bytes()) if (dest / "right" / ".github" / "workflows" / pwf).is_file() else {}
@@ -5320,7 +5330,7 @@ echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitiz
         if (
             fast_warm_flag != "1"
             and rc_txt.strip()
-            and os.environ.get("CWCI_PRECOMMIT_NOP_GATE", "0").strip().lower() in ("1", "true", "yes")
+            and os.environ.get("CWCI_PRECOMMIT_NOP_GATE", "1").strip().lower() not in ("0", "false", "no")
         ):
             from cwci import packager as _packager
             aux_set_gate = set(aux_wfs or ())
@@ -5466,6 +5476,10 @@ done
                     if "Job Completed with Status:" not in wrong_rc_txt:
                         raise PrimaryRecordFailedError(
                             "precommit_nop_zero_jobs_executed: 0 jobs executed offline on wrong_sha before commit"
+                        )
+                    if "Job Completed with Status: Failed" not in wrong_rc_txt:
+                        raise PrimaryRecordFailedError(
+                            "precommit_nop_no_job_failed: all executed jobs passed or were skipped offline on wrong_sha before commit"
                         )
                     # Counterfactual Anti-Stale-Test-Fixture Bypass Check (`v800`, eliminates #35-style easy passes):
                     # When `developer.patch` touches test files and has shallow core deletions (`code_del < 60`),
@@ -5884,6 +5898,33 @@ if [ -f /_rec/repo/package.json ]; then
     fi
   fi
 fi
+# Preserve runtime tool/engine caches downloaded under $HOME (/github/home or /tmp/_cwci_gh_home)
+# before wiping /github and /_rec, while strictly excluding any .git or repo workspace code.
+for _gh_h in /github/home /tmp/_cwci_gh_home; do
+  [ -d "$_gh_h" ] || continue
+  if [ -d "$_gh_h/.local/bin" ]; then
+    mkdir -p /root/.local/bin
+    cp -an "$_gh_h/.local/bin/." /root/.local/bin/ 2>/dev/null || true
+    for _jb in /root/.local/bin/*; do
+      [ -x "$_jb" ] && [ ! -e "/usr/local/bin/$(basename "$_jb")" ] && ln -sf "$_jb" "/usr/local/bin/$(basename "$_jb")" 2>/dev/null || true
+    done
+  fi
+  for _subc in prisma ms-playwright uv pip go-build node corepack Cypress; do
+    if [ -d "$_gh_h/.cache/$_subc" ]; then
+      mkdir -p "/root/.cache/$_subc"
+      cp -an "$_gh_h/.cache/$_subc/." "/root/.cache/$_subc/" 2>/dev/null || true
+    fi
+  done
+  if [ -d "$_gh_h/.npm" ]; then
+    mkdir -p /opt/npm-cache
+    cp -an "$_gh_h/.npm/." /opt/npm-cache/ 2>/dev/null || true
+  fi
+  find "$_gh_h" -maxdepth 5 -type f -name '*.whl' -exec cp -n {{}} /opt/wheels/ \; 2>/dev/null || true
+done
+for _prisma_d in $(find /_rec -maxdepth 7 -type d -name '.prisma' 2>/dev/null | head -n 4); do
+  mkdir -p /root/.cache/prisma
+  cp -an "$_prisma_d/." /root/.cache/prisma/ 2>/dev/null || true
+done
 rm -rf /app /_rec /_work /github /tmp/* /tmp/.[!.]* /var/tmp/* /root/.bash_history /root/.gitconfig /root/.aspnet /var/cache/apt/archives/* 2>/dev/null || true
 rm -rf /opt/cargo-target/llvm-cov-target /opt/cargo-target/*/incremental /opt/cargo-target/*/*/incremental /opt/cargo-target/debug/examples /opt/cargo-target/release/examples 2>/dev/null || true
 find /opt/cargo-target/debug/deps /opt/cargo-target/release/deps -maxdepth 1 -type f -executable ! -name '*.so' ! -name '*.so.*' ! -name '*.dylib' ! -name '*.rlib' ! -name '*.rmeta' ! -name '*.a' -size +8M -delete 2>/dev/null || true
@@ -9800,13 +9841,24 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
                         _cdef = _yjobs.get(_cur) if isinstance(_yjobs, dict) else None
                         if not isinstance(_cdef, dict):
                             continue
+                        _cur_if = str(_cdef.get("if") or "")
                         _rn = _cdef.get("needs")
                         _nlist = [_rn] if isinstance(_rn, str) else (list(_rn) if isinstance(_rn, list) else [])
                         for _nd in _nlist:
                             _nds = str(_nd).strip()
-                            if _nds and _nds not in _clos and (_nds in _jl or _nds in _yjobs):
-                                _clos.add(_nds)
-                                _q.append(_nds)
+                            if not _nds or _nds in _clos or not (_nds in _jl or _nds in _yjobs):
+                                continue
+                            _ndef = _yjobs.get(_nds) if isinstance(_yjobs, dict) else None
+                            if isinstance(_ndef, dict):
+                                _nsteps = _ndef.get("steps") if isinstance(_ndef.get("steps"), list) else []
+                                _is_path_router = any(
+                                    isinstance(_st, dict) and re.search(r"paths-filter|changed-files", str(_st.get("uses") or ""), re.I)
+                                    for _st in _nsteps
+                                )
+                                if _is_path_router and f"needs.{_nds}." not in _cur_if and f"needs['{_nds}']" not in _cur_if:
+                                    continue
+                            _clos.add(_nds)
+                            _q.append(_nds)
                     _ord = [j for j in _jl if j in _clos] + [j for j in sorted(_clos) if j not in _jl and j in (raw_gha_jobs.get(_wfk) or ())]
                     if _ord:
                         _causal_jobs[_wfk] = _ord
