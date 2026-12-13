@@ -1,0 +1,1455 @@
+diff --git a/apps/erp/app/modules/inventory/AGENTS.md b/apps/erp/app/modules/inventory/AGENTS.md
+index b28ce24a..f2d1fc9e 100644
+--- a/apps/erp/app/modules/inventory/AGENTS.md
++++ b/apps/erp/app/modules/inventory/AGENTS.md
+@@ -118,7 +118,7 @@ A blocking rule is data, not an error: `post`, `create`, `setStatus` and `adjust
+ - `generatePickingList` / `getPickingListAvailability` / `getPickingSchedule` — picking operations
+ - `getDefaultStorageUnitOrStorageUnitWithHighestQuantity` — picking defaults
+ - `getTrackedEntities` / `getTrackedEntityExpirations` / `getShelfLifeForItems` — tracking and expiry
+-- `planInventoryCountPost` (pure, `inventory.plan-post.test.ts`) — the delta per line, and `moves`: a tracked entity short in one bin and over in another moves the matched quantity. `postInventoryCount` books a move as 2 `Transfer` rows with `documentType` `Inventory Count` (no journal, no cost layer); an Unexpected serial with no line elsewhere moves from the bin that holds its stock at the location; a `Consumed` unit comes back `Available`; an unknown number is created; `Rejected`/`Scrapped` units, a serial counted in 2 bins, and a serial at another location refuse with `invalidLineIds` (mapped to `invalidGroupIds` by `inventoryCountPostingFailure`)
++- `planInventoryCountPost` (pure, `inventory.plan-post.test.ts`) — the delta per line, and `moves`: a tracked entity short in one bin and over in another moves the matched quantity. `postInventoryCount` books a move as 2 `Transfer` rows with `documentType` `Inventory Count` (no journal, no cost layer); an Unexpected serial with no line elsewhere moves from the bin that holds its stock at the location; a `Consumed` unit comes back `Available`; an unknown number is created; `Rejected`/`Scrapped` units, a serial counted in 2 bins, and a serial at another location refuse with `invalidLineIds`, which the count sheet highlights
+ - `generateInventoryCountLines` — Kysely; aggregates `itemLedger` on-hand into `inventoryCountLine` rows, scoped by the optional `storageUnitIds` + `itemType`. Excludes `Rejected` and `Consumed` tracked lots (status-aware, matching `quantityOnHand`); non-tracked rows (NULL status) always included. `getInventoryCountLines` reads the `inventoryCountLines` view (joins item + subtype tables on `id = item."readableId"` — the same predicate `get_inventory_quantities` uses, all LEFT — + `storageUnit`) so the detail table can apply generic column filters on flat columns.
+ 
+ ## Key Exports
+diff --git a/apps/erp/app/modules/inventory/inventory.plan-import.test.ts b/apps/erp/app/modules/inventory/inventory.plan-import.test.ts
+index 8a96156d..00256be4 100644
+--- a/apps/erp/app/modules/inventory/inventory.plan-import.test.ts
++++ b/apps/erp/app/modules/inventory/inventory.plan-import.test.ts
+@@ -8,7 +8,12 @@ import {
+   type CountImportLine,
+   planInventoryCountImport
+ } from "./inventory.service";
+-import { parseInventoryCountCsv } from "./inventory.utils";
++import {
++  parseInventoryCountCsv,
++  protectCsvIdentifier,
++  readCsvIdentifier,
++  spreadBatchCount
++} from "./inventory.utils";
+ 
+ const items: CountImportItem[] = [
+   {
+@@ -47,6 +52,7 @@ const line = (overrides: Partial<CountImportLine>): CountImportLine => ({
+   trackedEntityId: null,
+   readableId: null,
+   foundDuringCount: false,
++  systemQuantity: 1,
+   unnumberedSince: null,
+   ...overrides
+ });
+@@ -212,3 +218,108 @@ describe("planInventoryCountImport", () => {
+     });
+   });
+ });
++
++describe("review fixes", () => {
++  it("spreads a batch count over the parts in a bin, surplus on the last", () => {
++    const parts = [
++      { id: "a", systemQuantity: 6 },
++      { id: "b", systemQuantity: 4 }
++    ];
++    expect(spreadBatchCount(parts, 10)).toEqual([
++      { lineId: "a", countedQuantity: 6 },
++      { lineId: "b", countedQuantity: 4 }
++    ]);
++    expect(spreadBatchCount(parts, 8)).toEqual([
++      { lineId: "a", countedQuantity: 6 },
++      { lineId: "b", countedQuantity: 2 }
++    ]);
++    expect(spreadBatchCount(parts, 3)).toEqual([
++      { lineId: "a", countedQuantity: 3 },
++      { lineId: "b", countedQuantity: 0 }
++    ]);
++    expect(spreadBatchCount(parts, 12)).toEqual([
++      { lineId: "a", countedQuantity: 6 },
++      { lineId: "b", countedQuantity: 6 }
++    ]);
++  });
++
++  it("spreads an imported batch row over the batch's parts in the bin", () => {
++    const result = planInventoryCountImport({
++      rows: [row(2, "BAT", "A1", "LOT-1", 10)],
++      items,
++      storageUnits,
++      entities: [
++        { id: "l1", itemId: "bat", readableId: "LOT-1" },
++        { id: "l2", itemId: "bat", readableId: "LOT-1" }
++      ],
++      lines: [
++        line({
++          id: "p1",
++          itemId: "bat",
++          trackedEntityId: "l1",
++          readableId: "LOT-1",
++          systemQuantity: 6
++        }),
++        line({
++          id: "p2",
++          itemId: "bat",
++          trackedEntityId: "l2",
++          readableId: "LOT-1",
++          systemQuantity: 4
++        })
++      ]
++    });
++    expect("updates" in result && result.updates).toEqual([
++      { lineId: "p1", countedQuantity: 6 },
++      { lineId: "p2", countedQuantity: 4 }
++    ]);
++  });
++
++  it("refuses an untracked item listed twice in one storage unit", () => {
++    expect(
++      plan([row(2, "INV", "A1", "", 3), row(3, "INV", "A1", "", 4)])
++    ).toEqual({
++      errors: [{ line: 3, message: "INV is listed twice in this storage unit" }]
++    });
++  });
++
++  it("refuses a new serial number listed in 2 storage units", () => {
++    expect(
++      plan([row(2, "SER", "A1", "SN-NEW", 1), row(3, "SER", "B2", "SN-NEW", 1)])
++    ).toEqual({
++      errors: [
++        {
++          line: 3,
++          message:
++            "SN-NEW is listed in 2 storage units. A serial number is one unit."
++        }
++      ]
++    });
++  });
++
++  it("allows a new batch number in 2 storage units", () => {
++    const result = plan([
++      row(2, "BAT", "A1", "LOT-NEW", 3),
++      row(3, "BAT", "B2", "LOT-NEW", 2)
++    ]);
++    expect(
++      "inserts" in result && result.inserts.map((i) => i.storageUnitId)
++    ).toEqual(["A1", "B2"]);
++  });
++
++  it("round-trips an identifier that starts with a formula character", () => {
++    expect(protectCsvIdentifier("-LOT")).toBe("'-LOT");
++    expect(readCsvIdentifier("'-LOT")).toBe("-LOT");
++    expect(protectCsvIdentifier("SN-1")).toBe("SN-1");
++    expect(readCsvIdentifier("'quoted")).toBe("'quoted");
++    const csv =
++      "Item,Storage Unit,Serial / Batch,Counted Quantity\nBAT,A1,'-LOT,4";
++    expect(parseInventoryCountCsv(csv).rows[0].code).toBe("-LOT");
++  });
++
++  it("refuses a file that does not parse", () => {
++    const csv =
++      'Item,Storage Unit,Serial / Batch,Counted Quantity\nSER,A1,"SN-1,1';
++    expect(parseInventoryCountCsv(csv).errors.length).toBeGreaterThan(0);
++  });
++});
+diff --git a/apps/erp/app/modules/inventory/inventory.server.ts b/apps/erp/app/modules/inventory/inventory.server.ts
+index a2e83244..1e186db6 100644
+--- a/apps/erp/app/modules/inventory/inventory.server.ts
++++ b/apps/erp/app/modules/inventory/inventory.server.ts
+@@ -2988,7 +2988,7 @@ export const postInventoryCount = defineServiceFn({
+       service.postInventoryCount
+     );
+     if (posted.error) {
+-      return await service.inventoryCountPostingFailure(ctx, posted.error);
++      return service.inventoryCountPostingFailure(ctx, posted.error);
+     }
+     return { inventoryCountId };
+   }
+@@ -5579,18 +5579,34 @@ export const getInventoryCountGroups = defineServiceFn({
+     if (header.error || !header.data) {
+       return ctx.error("notFound", "Inventory count not found", header.error);
+     }
++    const blind = utils.isBlindCountEntry(header.data);
++    // A blind count withholds what the system expects: the values, and any
++    // filter or sort on them, which would reveal them through the rows.
++    const args = payload(ctx, input).build() as {
++      filters?: { column: string }[];
++      sorts?: { sortBy: string }[];
++    };
++    if (blind) {
++      args.filters = args.filters?.filter(
++        (filter) => !utils.BLIND_COUNT_GROUP_COLUMNS.includes(filter.column)
++      );
++      args.sorts = args.sorts?.filter(
++        (sort) => !utils.BLIND_COUNT_GROUP_COLUMNS.includes(sort.sortBy)
++      );
++    }
+     const groups = await service.getInventoryCountGroups(
+       ctx.asCaller.supabase,
+       input.inventoryCountId as never,
+       ctx.company.id,
+-      payload(ctx, input).build() as never
++      args as never
+     );
+-    if (utils.isBlindCountEntry(header.data) && groups.data) {
++    if (blind && groups.data) {
+       groups.data = groups.data.map((group) => ({
+         ...group,
+         expectedQuantity: null,
+         variance: null,
+-        missingCount: null
++        missingCount: null,
++        notCountedCount: null
+       }));
+     }
+     return paged(ctx, groups);
+diff --git a/apps/erp/app/modules/inventory/inventory.service.ts b/apps/erp/app/modules/inventory/inventory.service.ts
+index 11b0f5d3..6a25ceed 100644
+--- a/apps/erp/app/modules/inventory/inventory.service.ts
++++ b/apps/erp/app/modules/inventory/inventory.service.ts
+@@ -235,6 +235,7 @@ import {
+   type InventoryCountCsvRow,
+   inventoryCountGroupId,
+   receivingSearchTerms,
++  spreadBatchCount,
+   writeOffRestoreQuantity
+ } from "./inventory.utils";
+ import { renderPackingSlip } from "./packing-slip.pdf";
+@@ -3061,12 +3062,20 @@ export async function recordInventoryCountUnit(
+       const quantity = isSerial ? 1 : args.quantity;
+       const lines = await trx
+         .selectFrom("inventoryCountLine")
+-        .select(["id", "storageUnitId", "trackedEntityId", "countedQuantity"])
++        .select([
++          "id",
++          "storageUnitId",
++          "trackedEntityId",
++          "countedQuantity",
++          "systemQuantity"
++        ])
+         .where("inventoryCountId", "=", inventoryCountId)
+         .where("companyId", "=", companyId)
+         .where("trackedEntityId", "in", resolved.trackedEntityIds)
++        .orderBy("id")
+         .execute();
+-      const here = lines.find(inBin);
++      const hereLines = lines.filter(inBin);
++      const here = hereLines[0];
+       if (here && isSerial && Number(here.countedQuantity) === 1) {
+         return {
+           outcome: "alreadyCounted",
+@@ -3077,6 +3086,36 @@ export async function recordInventoryCountUnit(
+       if (quantity === undefined) {
+         return { outcome: "needsQuantity", itemId: resolved.itemId };
+       }
++      // 2 or more parts of one split batch in this bin: the count covers them
++      // all, so spread it over them.
++      if (hereLines.length > 1) {
++        const spread = spreadBatchCount(
++          hereLines.map((line) => ({
++            id: line.id,
++            systemQuantity: Number(line.systemQuantity)
++          })),
++          round(quantity)
++        );
++        await sql`
++          UPDATE "inventoryCountLine" AS icl
++          SET "countedQuantity" = v."countedQuantity",
++              "countedBy" = ${userId},
++              "countedAt" = ${now},
++              "updatedBy" = ${userId},
++              "updatedAt" = ${now}
++          FROM (VALUES ${sql.join(
++            spread.map(
++              (part) => sql`(${part.lineId}, ${part.countedQuantity}::numeric)`
++            )
++          )}) AS v("id", "countedQuantity")
++          WHERE icl."id" = v."id" AND icl."companyId" = ${companyId}
++        `.execute(trx);
++        return {
++          outcome: "counted",
++          lineId: hereLines[0].id,
++          groupId: groupId(resolved.itemId)
++        };
++      }
+       if (here) {
+         await setCounted(here.id, round(quantity));
+         return {
+@@ -3152,15 +3191,22 @@ export async function recordInventoryCountUnit(
+     if (quantity === undefined) {
+       return { outcome: "needsQuantity", itemId: item.id };
+     }
+-    const existing = await trx
++    // A new serial is one unit: once on the count, anywhere. A new batch
++    // number can sit in several bins: one line per bin.
++    let existingQuery = trx
+       .selectFrom("inventoryCountLine")
+       .select(["id", "storageUnitId"])
+       .where("inventoryCountId", "=", inventoryCountId)
+       .where("companyId", "=", companyId)
+       .where("itemId", "=", item.id)
+       .where("trackedEntityId", "is", null)
+-      .where("readableId", "=", args.code.trim())
+-      .executeTakeFirst();
++      .where("readableId", "=", args.code.trim());
++    if (item.itemTrackingType === "Batch") {
++      existingQuery = storageUnitId
++        ? existingQuery.where("storageUnitId", "=", storageUnitId)
++        : existingQuery.where("storageUnitId", "is", null);
++    }
++    const existing = await existingQuery.executeTakeFirst();
+     if (existing) {
+       if (item.itemTrackingType === "Serial") {
+         return {
+@@ -3384,6 +3430,7 @@ export type CountImportLine = {
+   trackedEntityId: string | null;
+   readableId: string | null;
+   foundDuringCount: boolean;
++  systemQuantity: number;
+   // Set only for a snapshot unit with no serial number: its age, oldest first.
+   unnumberedSince: string | null;
+ };
+@@ -3433,6 +3480,7 @@ export function planInventoryCountImport(input: {
+   };
+   const resolved: Resolved[] = [];
+   const seen = new Set<string>();
++  const newSerials = new Set<string>();
+   for (const row of input.rows) {
+     const items = resolveItem(row.item);
+     if (items.length === 0) {
+@@ -3482,15 +3530,37 @@ export function planInventoryCountImport(input: {
+       });
+       continue;
+     }
++    // A unit, or an untracked item, is listed once per storage unit. Serial
++    // rows with no number are units with no serial number and add up.
+     const unitKey = `${key(item.id, storageUnitId)}:${row.code}`;
+-    if (row.code && seen.has(unitKey)) {
++    if ((row.code || !tracked) && seen.has(unitKey)) {
+       errors.push({
+         line: row.line,
+-        message: `${row.code} is listed twice in this storage unit`
++        message: row.code
++          ? `${row.code} is listed twice in this storage unit`
++          : `${row.item} is listed twice in this storage unit`
+       });
+       continue;
+     }
+     seen.add(unitKey);
++    // A serial number Carbon does not know is one new unit: one row only.
++    if (
++      item.itemTrackingType === "Serial" &&
++      row.code &&
++      !input.entities.some(
++        (entity) => entity.itemId === item.id && entity.readableId === row.code
++      )
++    ) {
++      const newSerialKey = `${item.id}:${row.code}`;
++      if (newSerials.has(newSerialKey)) {
++        errors.push({
++          line: row.line,
++          message: `${row.code} is listed in 2 storage units. A serial number is one unit.`
++        });
++        continue;
++      }
++      newSerials.add(newSerialKey);
++    }
+     resolved.push({ ...row, item, storageUnitId });
+   }
+ 
+@@ -3536,10 +3606,19 @@ export function planInventoryCountImport(input: {
+     const entityIds = input.entities
+       .filter((e) => e.itemId === row.item.id && e.readableId === row.code)
+       .map((e) => e.id);
++    // A split batch keeps its number on every part: 2 or more parts can sit
++    // in one bin, and the row counts them all.
++    const parts = groupLines
++      .filter((l) => l.trackedEntityId && entityIds.includes(l.trackedEntityId))
++      .sort((a, b) => a.id.localeCompare(b.id));
++    if (parts.length > 1) {
++      for (const part of spreadBatchCount(parts, row.quantity)) {
++        updates.set(part.lineId, part.countedQuantity);
++      }
++      continue;
++    }
+     const here =
+-      groupLines.find(
+-        (l) => l.trackedEntityId && entityIds.includes(l.trackedEntityId)
+-      ) ??
++      parts[0] ??
+       groupLines.find((l) => !l.trackedEntityId && l.readableId === row.code);
+     if (here) {
+       updates.set(here.id, row.quantity);
+@@ -3689,6 +3768,7 @@ export async function importInventoryCountRows(
+           "inventoryCountLine.trackedEntityId",
+           "inventoryCountLine.readableId",
+           "inventoryCountLine.foundDuringCount",
++          "inventoryCountLine.systemQuantity",
+           "trackedEntity.readableId as entityReadableId",
+           "trackedEntity.createdAt as entityCreatedAt"
+         ])
+@@ -3728,9 +3808,13 @@ export async function importInventoryCountRows(
+         trackedEntityId: line.trackedEntityId,
+         readableId: line.readableId,
+         foundDuringCount: line.foundDuringCount,
++        systemQuantity: Number(line.systemQuantity),
++        // Kysely reads a timestamp as a Date: sort on its ISO text.
+         unnumberedSince:
+           line.trackedEntityId && line.entityReadableId === null
+-            ? String(line.entityCreatedAt)
++            ? (line.entityCreatedAt as unknown) instanceof Date
++              ? (line.entityCreatedAt as unknown as Date).toISOString()
++              : String(line.entityCreatedAt)
+             : null
+       }))
+     });
+@@ -6372,31 +6456,14 @@ export function postingFailure(
+  * A count that cannot post names the lines to fix, so the page can mark them;
+  * the count stays Pending. Any other failure is an error.
+  */
+-export async function inventoryCountPostingFailure(
++export function inventoryCountPostingFailure(
+   ctx: ServiceContext,
+   error: ServerFnError
+-): Promise<
+-  | { invalidLineIds: string[]; invalidGroupIds: string[]; message: string }
+-  | CarbonError
+-> {
++): { invalidLineIds: string[]; message: string } | CarbonError {
+   const message = getErrorMessage(error, "Failed to post inventory count");
+   const invalidLineIds = error.body.invalidLineIds;
+   if (Array.isArray(invalidLineIds)) {
+-    // The count sheet shows groups, so name the groups that hold the lines.
+-    const lines =
+-      invalidLineIds.length > 0
+-        ? await ctx.asSystem.pg
+-            .selectFrom("inventoryCountLine")
+-            .select(["inventoryCountId", "itemId", "storageUnitId"])
+-            .where("id", "in", invalidLineIds as string[])
+-            .where("companyId", "=", ctx.company.id)
+-            .execute()
+-        : [];
+-    return {
+-      invalidLineIds: invalidLineIds as string[],
+-      invalidGroupIds: [...new Set(lines.map(inventoryCountGroupId))],
+-      message
+-    };
++    return { invalidLineIds: invalidLineIds as string[], message };
+   }
+   return serverFnFailure(ctx, error, message);
+ }
+@@ -8412,6 +8479,9 @@ export async function postInventoryCount(
+         .execute();
+     }
+ 
++    // New batches this post created, by item and number.
++    const createdBatches = new Map<string, string>();
++
+     // Post the reviewed variance for each line as an inventory adjustment,
+     // booked through the shared core (ledger + cost layers + journal).
+     for (const { line, delta } of planned) {
+@@ -8423,15 +8493,27 @@ export async function postInventoryCount(
+       }
+ 
+       // A serial or batch number Carbon did not know: create the unit, with
+-      // no quantity yet; the adjustment below gives it its stock.
++      // no quantity yet; the adjustment below gives it its stock. A new batch
++      // counted in 2 bins is one batch: the second line uses the first's.
+       let trackedEntityId = line.trackedEntityId;
++      const newBatchKey = `${line.itemId}:${line.readableId}`;
+       const trackingType = trackingTypeByItem.get(line.itemId);
+-      if (
++      const isNewUnit =
+         !trackedEntityId &&
+-        line.readableId &&
++        Boolean(line.readableId) &&
+         delta > 0 &&
+-        (trackingType === "Serial" || trackingType === "Batch")
+-      ) {
++        (trackingType === "Serial" || trackingType === "Batch");
++      const createdBatchId =
++        trackingType === "Batch" ? createdBatches.get(newBatchKey) : undefined;
++      if (isNewUnit && createdBatchId) {
++        trackedEntityId = createdBatchId;
++        await trx
++          .updateTable("inventoryCountLine")
++          .set({ trackedEntityId })
++          .where("id", "=", line.id)
++          .where("companyId", "=", companyId)
++          .execute();
++      } else if (isNewUnit && line.readableId) {
+         const taken = await trx
+           .selectFrom("trackedEntity")
+           .select("id")
+@@ -8446,6 +8528,9 @@ export async function postInventoryCount(
+           );
+         }
+         trackedEntityId = nanoid();
++        if (trackingType === "Batch") {
++          createdBatches.set(newBatchKey, trackedEntityId);
++        }
+         await trx
+           .insertInto("trackedEntity")
+           .values({
+diff --git a/apps/erp/app/modules/inventory/inventory.utils.ts b/apps/erp/app/modules/inventory/inventory.utils.ts
+index c08302c9..5a5c54f9 100644
+--- a/apps/erp/app/modules/inventory/inventory.utils.ts
++++ b/apps/erp/app/modules/inventory/inventory.utils.ts
+@@ -4,6 +4,7 @@
+ 
+ import type { Database } from "@carbon/database";
+ import { parseCsvLines } from "@carbon/files/csv";
++import { round } from "@carbon/utils";
+ import type { SupabaseClient } from "@supabase/supabase-js";
+ import { getItemStorageUnitQuantities } from "../items/items.utils";
+ 
+@@ -343,6 +344,14 @@ export function inventoryCountGroupId(line: {
+   return `${line.inventoryCountId}:${line.itemId}:${line.storageUnitId ?? ""}`;
+ }
+ 
++// The count group columns a blind count withholds until it is posted.
++export const BLIND_COUNT_GROUP_COLUMNS: string[] = [
++  "expectedQuantity",
++  "variance",
++  "missingCount",
++  "notCountedCount"
++];
++
+ // A blind count withholds what the system expects until it is posted.
+ export function isBlindCountEntry(count: {
+   isBlind: boolean | null;
+@@ -377,7 +386,16 @@ export function parseInventoryCountCsv(text: string): {
+   rows: InventoryCountCsvRow[];
+   errors: InventoryCountCsvError[];
+ } {
+-  const { lines } = parseCsvLines(text);
++  const { lines, errors: syntaxErrors } = parseCsvLines(text);
++  if (syntaxErrors.length > 0) {
++    return {
++      rows: [],
++      errors: syntaxErrors.map((error) => ({
++        line: (error.row ?? 0) + 1,
++        message: `The file cannot be read: ${error.message}`
++      }))
++    };
++  }
+   const [header, ...body] = lines;
+   if (!header) {
+     return { rows: [], errors: [{ line: 1, message: "The file is empty" }] };
+@@ -406,7 +424,7 @@ export function parseInventoryCountCsv(text: string): {
+   const rows: InventoryCountCsvRow[] = [];
+   const errors: InventoryCountCsvError[] = [];
+   for (const { line, cells } of body) {
+-    const item = cells[itemAt]?.trim() ?? "";
++    const item = readCsvIdentifier(cells[itemAt]?.trim() ?? "");
+     const quantityText = cells[quantityAt]?.trim() ?? "";
+     if (!item) {
+       errors.push({ line, message: "Item is required" });
+@@ -424,10 +442,44 @@ export function parseInventoryCountCsv(text: string): {
+     rows.push({
+       line,
+       item,
+-      storageUnit: cells[unitAt]?.trim() ?? "",
+-      code: cells[codeAt]?.trim() ?? "",
++      storageUnit: readCsvIdentifier(cells[unitAt]?.trim() ?? ""),
++      code: readCsvIdentifier(cells[codeAt]?.trim() ?? ""),
+       quantity
+     });
+   }
+   return { rows, errors };
+ }
++
++// A batch split keeps its number on every part, so one bin can hold 2 or more
++// parts of one batch. A count of that number covers all of them: fill each
++// part up to its expected quantity in the given order, put any surplus on the
++// last part, and count the parts left over as 0.
++export function spreadBatchCount(
++  parts: { id: string; systemQuantity: number }[],
++  counted: number
++): { lineId: string; countedQuantity: number }[] {
++  let left = counted;
++  return parts.map((part, index) => {
++    const isLast = index === parts.length - 1;
++    const take = round(
++      isLast ? left : Math.min(left, Math.max(Number(part.systemQuantity), 0))
++    );
++    left = round(left - take);
++    return { lineId: part.id, countedQuantity: take };
++  });
++}
++
++// A spreadsheet runs a cell that starts with =, +, - or @, so the CSV encoder
++// strips those characters. A serial or batch number can start with one, so the
++// export puts an apostrophe in front, and the import takes it off again.
++const CSV_FORMULA_START = /^[=+\-@]/;
++export function protectCsvIdentifier(value: string): string {
++  return CSV_FORMULA_START.test(value) && Number.isNaN(Number(value))
++    ? `'${value}`
++    : value;
++}
++export function readCsvIdentifier(value: string): string {
++  return value.startsWith("'") && CSV_FORMULA_START.test(value.slice(1))
++    ? value.slice(1)
++    : value;
++}
+diff --git a/apps/erp/app/modules/inventory/ui/InventoryCount/InventoryCountLines.tsx b/apps/erp/app/modules/inventory/ui/InventoryCount/InventoryCountLines.tsx
+index 950fc9d1..47f132e5 100644
+--- a/apps/erp/app/modules/inventory/ui/InventoryCount/InventoryCountLines.tsx
++++ b/apps/erp/app/modules/inventory/ui/InventoryCount/InventoryCountLines.tsx
+@@ -43,7 +43,10 @@ import { useStorageUnits } from "~/components/Form/StorageUnit";
+ import { useFilters } from "~/components/Table/components/Filter/useFilters";
+ import { useUrlParams } from "~/hooks";
+ import { inventoryItemTypes } from "~/modules/inventory/inventory.models";
+-import { inventoryCountGroupId } from "~/modules/inventory/inventory.utils";
++import {
++  inventoryCountGroupId,
++  inventoryCountLineState
++} from "~/modules/inventory/inventory.utils";
+ import type {
+   InventoryCountGroupSummary,
+   InventoryCountLine
+@@ -611,20 +614,36 @@ const InventoryCountLines = ({
+               storageUnitId: first.storageUnitId ?? null
+             })
+           ];
+-        const units = Number(summary?.lineCount ?? groupLines.length);
++        // The loader sends summaries with the first page only. A group first
++        // loaded on a later page is summed from its loaded lines.
++        const local = { Found: 0, Missing: 0, Unexpected: 0, "Not counted": 0 };
++        for (const line of groupLines) {
++          local[
++            inventoryCountLineState({
++              countedQuantity:
++                line.countedQuantity === null
++                  ? null
++                  : Number(line.countedQuantity),
++              foundDuringCount: Boolean(line.foundDuringCount)
++            })
++          ] += 1;
++        }
++        const units = summary ? Number(summary.lineCount) : groupLines.length;
++        const missing = summary
++          ? Number(summary.missingCount ?? 0)
++          : local.Missing;
++        const foundHere = summary
++          ? Number(summary.unexpectedCount ?? 0)
++          : local.Unexpected;
+         const counted =
+-          Number(summary?.foundCount ?? 0) +
+-          Number(summary?.unexpectedCount ?? 0) +
+-          Number(summary?.missingCount ?? 0);
++          (summary ? Number(summary.foundCount ?? 0) : local.Found) +
++          foundHere +
++          missing;
+         const parts = [
+           units === 1 ? t`1 unit` : t`${units} units`,
+           t`${counted} counted`,
+-          Number(summary?.missingCount ?? 0) > 0
+-            ? t`${summary?.missingCount} missing`
+-            : null,
+-          Number(summary?.unexpectedCount ?? 0) > 0
+-            ? t`${summary?.unexpectedCount} found here`
+-            : null
++          missing > 0 ? t`${missing} missing` : null,
++          foundHere > 0 ? t`${foundHere} found here` : null
+         ].filter(Boolean);
+         return (
+           <button
+diff --git a/apps/erp/app/routes/api+/inventory-count.$id[.]csv.tsx b/apps/erp/app/routes/api+/inventory-count.$id[.]csv.tsx
+index 36947586..013dda4c 100644
+--- a/apps/erp/app/routes/api+/inventory-count.$id[.]csv.tsx
++++ b/apps/erp/app/routes/api+/inventory-count.$id[.]csv.tsx
+@@ -9,7 +9,8 @@ import type { LoaderFunctionArgs } from "react-router";
+ import {
+   INVENTORY_COUNT_CSV_COLUMNS,
+   inventoryCountLineState,
+-  isBlindCountEntry
++  isBlindCountEntry,
++  protectCsvIdentifier
+ } from "~/modules/inventory/inventory.utils";
+ import { getDatabaseClient } from "~/services/database.server";
+ 
+@@ -71,9 +72,11 @@ export async function loader({ request, params }: LoaderFunctionArgs) {
+     if (blind && (state === "Not counted" || state === "Missing")) return [];
+     return [
+       {
+-        Item: line.itemReadableIdWithRevision,
+-        "Storage Unit": line.storageUnitName ?? "",
+-        "Serial / Batch": line.assignedReadableId ?? line.readableId ?? "",
++        Item: protectCsvIdentifier(line.itemReadableIdWithRevision ?? ""),
++        "Storage Unit": protectCsvIdentifier(line.storageUnitName ?? ""),
++        "Serial / Batch": protectCsvIdentifier(
++          line.assignedReadableId ?? line.readableId ?? ""
++        ),
+         "Counted Quantity": counted ?? "",
+         State: state,
+         "Item Name": line.itemName
+diff --git a/apps/erp/app/routes/api+/mcp+/lib/tool-manifest.digest.json b/apps/erp/app/routes/api+/mcp+/lib/tool-manifest.digest.json
+index 1bca6376..cb473708 100644
+--- a/apps/erp/app/routes/api+/mcp+/lib/tool-manifest.digest.json
++++ b/apps/erp/app/routes/api+/mcp+/lib/tool-manifest.digest.json
+@@ -267,7 +267,7 @@
+     {"name":"inventory_pickPickingListLineEntity","classification":"WRITE","schema":"5a008770ac64","response":"3797626bd17e","permission":"inventory:update","paginates":false},
+     {"name":"inventory_pickStockTransferLine","classification":"WRITE","schema":"0d3ec0c22afe","response":"7ad8a3f49853","permission":"inventory:create","paginates":false},
+     {"name":"inventory_pickStockTransferLineEntity","classification":"WRITE","schema":"d077ae617fd9","response":"7ad8a3f49853","permission":"inventory:update","paginates":false},
+-    {"name":"inventory_postInventoryCount","classification":"WRITE","schema":"e354150046fe","response":"e20c4161bb9c","permission":"inventory:update","paginates":false},
++    {"name":"inventory_postInventoryCount","classification":"WRITE","schema":"e354150046fe","response":"08fce539083e","permission":"inventory:update","paginates":false},
+     {"name":"inventory_postReceipt","classification":"WRITE","schema":"748c476fdf2b","response":"727cf771e24b","permission":"inventory:update","paginates":false},
+     {"name":"inventory_postShipment","classification":"WRITE","schema":"c5945bba6ca6","response":"d2fbdd9c8de9","permission":"inventory:update","paginates":false},
+     {"name":"inventory_recordInventoryCountScan","classification":"WRITE","schema":"cc5a5a921a52","response":"512a14c5a380","permission":"inventory:update","paginates":false},
+diff --git a/apps/erp/test/database/inventory-count-scan.test.ts b/apps/erp/test/database/inventory-count-scan.test.ts
+index 583e6366..82ac162d 100644
+--- a/apps/erp/test/database/inventory-count-scan.test.ts
++++ b/apps/erp/test/database/inventory-count-scan.test.ts
+@@ -10,9 +10,11 @@ import { expect } from "vitest";
+ import {
+   generateInventoryCountLines,
+   importInventoryCountRows,
++  postInventoryCount,
+   recordInventoryCountUnit,
+   removeInventoryCountUnit
+ } from "../../app/modules/inventory/inventory.service";
++import { invokePosting } from "../../app/modules/shared/shared.service";
+ import { alwaysPostFixture, type Fixture, USER } from "./fixtures/always-post";
+ import { countUnits, draftCount } from "./fixtures/count-units";
+ import { databaseTest } from "./fixtures/local-database";
+@@ -340,3 +342,116 @@ databaseTest("the snapshot leaves out a unit with no stock left in a bin", async
+     await f.cleanup();
+   }
+ });
++
++databaseTest(
++  "a batch scan spreads its count over the batch's parts in the bin",
++  async () => {
++    const f = await alwaysPostFixture();
++    try {
++      const units = await countUnits(f);
++      // A second part of LOT-1 (a split keeps the number) holds 4 in A1.
++      await f.db
++        .insertInto("trackedEntity")
++        .values({
++          id: `${f.prefix}-te-LOT-1b`,
++          readableId: units.number("LOT-1"),
++          itemId: units.batchItemId,
++          quantity: 4,
++          status: "Available",
++          sourceDocument: "Item",
++          sourceDocumentId: units.batchItemId,
++          companyId: f.companyId,
++          createdBy: USER
++        })
++        .execute();
++      await f.db
++        .insertInto("itemLedger")
++        .values({
++          postingDate: f.today,
++          entryType: "Positive Adjmt.",
++          itemId: units.batchItemId,
++          locationId: f.locationId,
++          storageUnitId: units.binA,
++          trackedEntityId: `${f.prefix}-te-LOT-1b`,
++          quantity: 4,
++          companyId: f.companyId,
++          createdBy: USER
++        })
++        .execute();
++      const countId = await draftCount(f, "1", (args) =>
++        generateInventoryCountLines(f.db, args)
++      );
++      const result = await recordInventoryCountUnit(f.db, {
++        inventoryCountId: countId,
++        companyId: f.companyId,
++        userId: USER,
++        storageUnitId: units.binA,
++        code: units.number("LOT-1"),
++        quantity: 14
++      });
++      expect(result?.outcome).toBe("counted");
++      const parts = await f.db
++        .selectFrom("inventoryCountLine")
++        .select(["systemQuantity", "countedQuantity"])
++        .where("inventoryCountId", "=", countId)
++        .where("itemId", "=", units.batchItemId)
++        .execute();
++      expect(parts).toHaveLength(2);
++      for (const part of parts) {
++        expect(part.countedQuantity).toBe(part.systemQuantity);
++      }
++    } finally {
++      await f.cleanup();
++    }
++  }
++);
++
++databaseTest(
++  "a new batch number counted in 2 bins posts as one batch",
++  async () => {
++    const f = await alwaysPostFixture();
++    try {
++      const units = await countUnits(f);
++      const countId = await draftCount(f, "1", (args) =>
++        generateInventoryCountLines(f.db, args)
++      );
++      const code = units.number("LOT-NEW");
++      for (const [storageUnitId, quantity] of [
++        [units.binA, 3],
++        [units.binB, 2]
++      ] as const) {
++        const result = await recordInventoryCountUnit(f.db, {
++          inventoryCountId: countId,
++          companyId: f.companyId,
++          userId: USER,
++          storageUnitId,
++          code,
++          itemId: units.batchItemId,
++          quantity
++        });
++        expect(result?.outcome).toBe("added");
++      }
++      await f.db
++        .updateTable("inventoryCount")
++        .set({ status: "Pending" })
++        .where("id", "=", countId)
++        .execute();
++      const posted = await invokePosting(
++        f.service,
++        "post-inventory-count",
++        { inventoryCountId: countId },
++        postInventoryCount
++      );
++      expect(posted.error).toBeNull();
++      const batches = await f.db
++        .selectFrom("trackedEntity")
++        .select(["id", "quantity"])
++        .where("companyId", "=", f.companyId)
++        .where("readableId", "=", code)
++        .execute();
++      expect(batches).toEqual([{ id: batches[0].id, quantity: 5 }]);
++    } finally {
++      await f.cleanup();
++    }
++  }
++);
+diff --git a/packages/database/supabase/migrations/20261030161119_inventory-count-tracked-units.sql b/packages/database/supabase/migrations/20261030161119_inventory-count-tracked-units.sql
+index cae33e73..ec487bb2 100644
+--- a/packages/database/supabase/migrations/20261030161119_inventory-count-tracked-units.sql
++++ b/packages/database/supabase/migrations/20261030161119_inventory-count-tracked-units.sql
+@@ -16,9 +16,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS "inventoryCountLine_unit_key"
+   NULLS NOT DISTINCT
+   WHERE "trackedEntityId" IS NOT NULL;
+ 
+--- One line per new serial or batch number per item in a count.
++-- One line per new serial or batch number per item and bin in a count. A new
++-- batch number can be found in 2 bins; the app keeps a new serial to one.
+ CREATE UNIQUE INDEX IF NOT EXISTS "inventoryCountLine_newUnit_key"
+-  ON "inventoryCountLine" ("inventoryCountId", "itemId", "readableId")
++  ON "inventoryCountLine" ("inventoryCountId", "itemId", "storageUnitId", "readableId")
++  NULLS NOT DISTINCT
+   WHERE "trackedEntityId" IS NULL AND "readableId" IS NOT NULL;
+ 
+ CREATE INDEX IF NOT EXISTS "inventoryCountLine_group_idx"
+diff --git a/packages/jobs/manifests/schema.json b/packages/jobs/manifests/schema.json
+index 41501165..de806330 100644
+--- a/packages/jobs/manifests/schema.json
++++ b/packages/jobs/manifests/schema.json
+@@ -5,7 +5,7 @@
+   "sourceCompanyId": "schema-baseline",
+   "sourceCompanyGroupId": null,
+   "sourceCompanyName": null,
+-  "exportedAt": "2026-10-30T18:16:08.726Z",
++  "exportedAt": "2026-10-31T02:41:58.395Z",
+   "exportedBy": "schema-baseline",
+   "label": "schema baseline",
+   "includeStorage": "none",
+diff --git a/packages/locale/locales/de/erp.po b/packages/locale/locales/de/erp.po
+index 7449a0d4..988484ab 100644
+--- a/packages/locale/locales/de/erp.po
++++ b/packages/locale/locales/de/erp.po
+@@ -280,10 +280,6 @@ msgstr "{0} zu buchende Einträge · {amount}"
+ msgid "{0} entries to recognize · {amount}"
+ msgstr "{0} Einträge zur Erfassung · {amount}"
+ 
+-#. placeholder {0}: summary?.unexpectedCount
+-msgid "{0} found here"
+-msgstr ""
+-
+ #. placeholder {0}: nameOf(lineId)
+ msgid "{0} has <0/> left to invoice."
+ msgstr "{0} hat <0/> übrig zu fakturieren."
+@@ -342,10 +338,6 @@ msgstr "{0} Positionen"
+ msgid "{0} lines to map"
+ msgstr "{0} Zeilen zum Zuordnen"
+ 
+-#. placeholder {0}: summary?.missingCount
+-msgid "{0} missing"
+-msgstr ""
+-
+ #. placeholder {0}: (asset as any).taxUsefulLifeMonths
+ #. placeholder {0}: asset.usefulLifeMonths
+ msgid "{0} months"
+@@ -691,6 +683,9 @@ msgstr "{excluded, plural, one {# Zeile ausgeschlossen} other {# Zeilen ausgesch
+ msgid "{failed} of {0} print jobs failed"
+ msgstr "{failed} von {0} Druckaufträgen fehlgeschlagen"
+ 
++msgid "{foundHere} found here"
++msgstr ""
++
+ msgid "{hidden, plural, one {And # more record.} other {And # more records.}}"
+ msgstr "{hidden, plural, one {Und # weiterer Datensatz.} other {Und # weitere Datensätze.}}"
+ 
+@@ -756,6 +751,9 @@ msgstr "{methodsMissingPullFrom, plural, one {# aktive Methode hat Materialien o
+ msgid "{mismatchCount} months with mismatched totals"
+ msgstr "{mismatchCount} Monate mit abweichenden Summen"
+ 
++msgid "{missing} missing"
++msgstr ""
++
+ msgid "{missingCount} journals missing in the provider"
+ msgstr "{missingCount} fehlende Buchungssätze beim Anbieter"
+ 
+diff --git a/packages/locale/locales/en/erp.po b/packages/locale/locales/en/erp.po
+index 3884e12a..b4e491ae 100644
+--- a/packages/locale/locales/en/erp.po
++++ b/packages/locale/locales/en/erp.po
+@@ -280,10 +280,6 @@ msgstr "{0} entries to post · {amount}"
+ msgid "{0} entries to recognize · {amount}"
+ msgstr "{0} entries to recognize · {amount}"
+ 
+-#. placeholder {0}: summary?.unexpectedCount
+-msgid "{0} found here"
+-msgstr "{0} found here"
+-
+ #. placeholder {0}: nameOf(lineId)
+ msgid "{0} has <0/> left to invoice."
+ msgstr "{0} has <0/> left to invoice."
+@@ -342,10 +338,6 @@ msgstr "{0} lines"
+ msgid "{0} lines to map"
+ msgstr "{0} lines to map"
+ 
+-#. placeholder {0}: summary?.missingCount
+-msgid "{0} missing"
+-msgstr "{0} missing"
+-
+ #. placeholder {0}: (asset as any).taxUsefulLifeMonths
+ #. placeholder {0}: asset.usefulLifeMonths
+ msgid "{0} months"
+@@ -691,6 +683,9 @@ msgstr "{excluded, plural, one {# row excluded} other {# rows excluded}}"
+ msgid "{failed} of {0} print jobs failed"
+ msgstr "{failed} of {0} print jobs failed"
+ 
++msgid "{foundHere} found here"
++msgstr "{foundHere} found here"
++
+ msgid "{hidden, plural, one {And # more record.} other {And # more records.}}"
+ msgstr "{hidden, plural, one {And # more record.} other {And # more records.}}"
+ 
+@@ -756,6 +751,9 @@ msgstr "{methodsMissingPullFrom, plural, one {# active method has materials with
+ msgid "{mismatchCount} months with mismatched totals"
+ msgstr "{mismatchCount} months with mismatched totals"
+ 
++msgid "{missing} missing"
++msgstr "{missing} missing"
++
+ msgid "{missingCount} journals missing in the provider"
+ msgstr "{missingCount} journals missing in the provider"
+ 
+diff --git a/packages/locale/locales/es/erp.po b/packages/locale/locales/es/erp.po
+index 1060670f..eac45211 100644
+--- a/packages/locale/locales/es/erp.po
++++ b/packages/locale/locales/es/erp.po
+@@ -280,10 +280,6 @@ msgstr "{0} asientos para contabilizar · {amount}"
+ msgid "{0} entries to recognize · {amount}"
+ msgstr "{0} asientos a reconocer · {amount}"
+ 
+-#. placeholder {0}: summary?.unexpectedCount
+-msgid "{0} found here"
+-msgstr ""
+-
+ #. placeholder {0}: nameOf(lineId)
+ msgid "{0} has <0/> left to invoice."
+ msgstr "{0} tiene <0/> pendiente de facturación."
+@@ -342,10 +338,6 @@ msgstr "{0} líneas"
+ msgid "{0} lines to map"
+ msgstr "{0} líneas para mapear"
+ 
+-#. placeholder {0}: summary?.missingCount
+-msgid "{0} missing"
+-msgstr ""
+-
+ #. placeholder {0}: (asset as any).taxUsefulLifeMonths
+ #. placeholder {0}: asset.usefulLifeMonths
+ msgid "{0} months"
+@@ -691,6 +683,9 @@ msgstr "{excluded, plural, one {# fila excluida} other {# filas excluidas}}"
+ msgid "{failed} of {0} print jobs failed"
+ msgstr "{failed} de {0} trabajos de impresión fallaron"
+ 
++msgid "{foundHere} found here"
++msgstr ""
++
+ msgid "{hidden, plural, one {And # more record.} other {And # more records.}}"
+ msgstr "{hidden, plural, one {Y # registro más.} other {Y # registros más.}}"
+ 
+@@ -756,6 +751,9 @@ msgstr "{methodsMissingPullFrom, plural, one {# método activo tiene materiales
+ msgid "{mismatchCount} months with mismatched totals"
+ msgstr "{mismatchCount} meses con totales no coincidentes"
+ 
++msgid "{missing} missing"
++msgstr ""
++
+ msgid "{missingCount} journals missing in the provider"
+ msgstr "{missingCount} asientos faltantes en el proveedor"
+ 
+diff --git a/packages/locale/locales/fr/erp.po b/packages/locale/locales/fr/erp.po
+index f36e0fc0..52b3880f 100644
+--- a/packages/locale/locales/fr/erp.po
++++ b/packages/locale/locales/fr/erp.po
+@@ -280,10 +280,6 @@ msgstr "{0} écritures à comptabiliser · {amount}"
+ msgid "{0} entries to recognize · {amount}"
+ msgstr "{0} écritures à reconnaître · {amount}"
+ 
+-#. placeholder {0}: summary?.unexpectedCount
+-msgid "{0} found here"
+-msgstr ""
+-
+ #. placeholder {0}: nameOf(lineId)
+ msgid "{0} has <0/> left to invoice."
+ msgstr "{0} a <0/> à facturer."
+@@ -342,10 +338,6 @@ msgstr "{0} lignes"
+ msgid "{0} lines to map"
+ msgstr "{0} lignes à mapper"
+ 
+-#. placeholder {0}: summary?.missingCount
+-msgid "{0} missing"
+-msgstr ""
+-
+ #. placeholder {0}: (asset as any).taxUsefulLifeMonths
+ #. placeholder {0}: asset.usefulLifeMonths
+ msgid "{0} months"
+@@ -691,6 +683,9 @@ msgstr "{excluded, plural, one {# ligne exclue} other {# lignes exclues}}"
+ msgid "{failed} of {0} print jobs failed"
+ msgstr "{failed} sur {0} travaux d'impression ont échoué"
+ 
++msgid "{foundHere} found here"
++msgstr ""
++
+ msgid "{hidden, plural, one {And # more record.} other {And # more records.}}"
+ msgstr "{hidden, plural, one {Et # enregistrement de plus.} other {Et # enregistrements de plus.}}"
+ 
+@@ -756,6 +751,9 @@ msgstr "{methodsMissingPullFrom, plural, one {# méthode active a des matériaux
+ msgid "{mismatchCount} months with mismatched totals"
+ msgstr "{mismatchCount} mois avec des totaux non concordants"
+ 
++msgid "{missing} missing"
++msgstr ""
++
+ msgid "{missingCount} journals missing in the provider"
+ msgstr "{missingCount} écritures manquantes du fournisseur"
+ 
+diff --git a/packages/locale/locales/hi/erp.po b/packages/locale/locales/hi/erp.po
+index 2624e45d..9404c203 100644
+--- a/packages/locale/locales/hi/erp.po
++++ b/packages/locale/locales/hi/erp.po
+@@ -280,10 +280,6 @@ msgstr "{0} प्रविष्टियाँ पोस्ट करने 
+ msgid "{0} entries to recognize · {amount}"
+ msgstr "{0} प्रविष्टियों को पहचानने के लिए · {amount}"
+ 
+-#. placeholder {0}: summary?.unexpectedCount
+-msgid "{0} found here"
+-msgstr ""
+-
+ #. placeholder {0}: nameOf(lineId)
+ msgid "{0} has <0/> left to invoice."
+ msgstr "{0} के पास चालान करने के लिए <0/> बचा है।"
+@@ -342,10 +338,6 @@ msgstr "{0} पंक्तियां"
+ msgid "{0} lines to map"
+ msgstr "{0} लाइनें मैप करने के लिए"
+ 
+-#. placeholder {0}: summary?.missingCount
+-msgid "{0} missing"
+-msgstr ""
+-
+ #. placeholder {0}: (asset as any).taxUsefulLifeMonths
+ #. placeholder {0}: asset.usefulLifeMonths
+ msgid "{0} months"
+@@ -691,6 +683,9 @@ msgstr "{excluded, plural, one {# पंक्ति बाहर रखी ग
+ msgid "{failed} of {0} print jobs failed"
+ msgstr "{0} में से {failed} प्रिंट जॉब विफल रहे"
+ 
++msgid "{foundHere} found here"
++msgstr ""
++
+ msgid "{hidden, plural, one {And # more record.} other {And # more records.}}"
+ msgstr "{hidden, plural, one {और # अधिक रिकॉर्ड।} other {और # अधिक रिकॉर्ड।}}"
+ 
+@@ -756,6 +751,9 @@ msgstr "{methodsMissingPullFrom, plural, one {# सक्रिय विधि
+ msgid "{mismatchCount} months with mismatched totals"
+ msgstr "{mismatchCount} महीने बेमेल कुल के साथ"
+ 
++msgid "{missing} missing"
++msgstr ""
++
+ msgid "{missingCount} journals missing in the provider"
+ msgstr "प्रदाता में {missingCount} जर्नल गायब हैं"
+ 
+diff --git a/packages/locale/locales/it/erp.po b/packages/locale/locales/it/erp.po
+index d5397a37..da64cae7 100644
+--- a/packages/locale/locales/it/erp.po
++++ b/packages/locale/locales/it/erp.po
+@@ -280,10 +280,6 @@ msgstr "{0} voci da registrare · {amount}"
+ msgid "{0} entries to recognize · {amount}"
+ msgstr "{0} scritture da riconoscere · {amount}"
+ 
+-#. placeholder {0}: summary?.unexpectedCount
+-msgid "{0} found here"
+-msgstr ""
+-
+ #. placeholder {0}: nameOf(lineId)
+ msgid "{0} has <0/> left to invoice."
+ msgstr "{0} ha <0/> rimasto da fatturare."
+@@ -342,10 +338,6 @@ msgstr "{0} righe"
+ msgid "{0} lines to map"
+ msgstr "{0} righe da mappare"
+ 
+-#. placeholder {0}: summary?.missingCount
+-msgid "{0} missing"
+-msgstr ""
+-
+ #. placeholder {0}: (asset as any).taxUsefulLifeMonths
+ #. placeholder {0}: asset.usefulLifeMonths
+ msgid "{0} months"
+@@ -691,6 +683,9 @@ msgstr "{excluded, plural, one {# riga esclusa} other {# righe escluse}}"
+ msgid "{failed} of {0} print jobs failed"
+ msgstr "{failed} di {0} stampe non riuscite"
+ 
++msgid "{foundHere} found here"
++msgstr ""
++
+ msgid "{hidden, plural, one {And # more record.} other {And # more records.}}"
+ msgstr "{hidden, plural, one {E # altro record.} other {E # altri record.}}"
+ 
+@@ -756,6 +751,9 @@ msgstr "{methodsMissingPullFrom, plural, one {# metodo attivo ha materiali senza
+ msgid "{mismatchCount} months with mismatched totals"
+ msgstr "{mismatchCount} mesi con totali non corrispondenti"
+ 
++msgid "{missing} missing"
++msgstr ""
++
+ msgid "{missingCount} journals missing in the provider"
+ msgstr "{missingCount} prima nota mancanti nel provider"
+ 
+diff --git a/packages/locale/locales/ja/erp.po b/packages/locale/locales/ja/erp.po
+index 6f8b7adc..47666c0e 100644
+--- a/packages/locale/locales/ja/erp.po
++++ b/packages/locale/locales/ja/erp.po
+@@ -280,10 +280,6 @@ msgstr "{0}件の仕訳を転記 · {amount}"
+ msgid "{0} entries to recognize · {amount}"
+ msgstr "{0}件の認識対象明細 · {amount}"
+ 
+-#. placeholder {0}: summary?.unexpectedCount
+-msgid "{0} found here"
+-msgstr ""
+-
+ #. placeholder {0}: nameOf(lineId)
+ msgid "{0} has <0/> left to invoice."
+ msgstr "{0}には<0/>の請求残があります。"
+@@ -342,10 +338,6 @@ msgstr "{0} 明細"
+ msgid "{0} lines to map"
+ msgstr "{0}件のラインをマップします"
+ 
+-#. placeholder {0}: summary?.missingCount
+-msgid "{0} missing"
+-msgstr ""
+-
+ #. placeholder {0}: (asset as any).taxUsefulLifeMonths
+ #. placeholder {0}: asset.usefulLifeMonths
+ msgid "{0} months"
+@@ -691,6 +683,9 @@ msgstr "{excluded, plural, one {# 行除外} other {# 行除外}}"
+ msgid "{failed} of {0} print jobs failed"
+ msgstr "{0} 件中 {failed} 件の印刷ジョブが失敗しました"
+ 
++msgid "{foundHere} found here"
++msgstr ""
++
+ msgid "{hidden, plural, one {And # more record.} other {And # more records.}}"
+ msgstr "{hidden, plural, one {他に # 件のレコード} other {他に # 件のレコード}}"
+ 
+@@ -756,6 +751,9 @@ msgstr "{methodsMissingPullFrom, plural, one {#個の有効な製法に引き出
+ msgid "{mismatchCount} months with mismatched totals"
+ msgstr "{mismatchCount}ヶ月の合計が一致していません"
+ 
++msgid "{missing} missing"
++msgstr ""
++
+ msgid "{missingCount} journals missing in the provider"
+ msgstr "プロバイダーに {missingCount} 件の仕訳が不足しています"
+ 
+diff --git a/packages/locale/locales/ko/erp.po b/packages/locale/locales/ko/erp.po
+index f8da4458..86b9c98e 100644
+--- a/packages/locale/locales/ko/erp.po
++++ b/packages/locale/locales/ko/erp.po
+@@ -280,10 +280,6 @@ msgstr "{0}개 항목을 전기할 · {amount}"
+ msgid "{0} entries to recognize · {amount}"
+ msgstr "{0}개의 인식할 항목 · {amount}"
+ 
+-#. placeholder {0}: summary?.unexpectedCount
+-msgid "{0} found here"
+-msgstr ""
+-
+ #. placeholder {0}: nameOf(lineId)
+ msgid "{0} has <0/> left to invoice."
+ msgstr "{0}은(는) 송장 발행할 <0/>이(가) 남아 있습니다."
+@@ -342,10 +338,6 @@ msgstr "{0} 라인"
+ msgid "{0} lines to map"
+ msgstr "매핑할 라인 {0}개"
+ 
+-#. placeholder {0}: summary?.missingCount
+-msgid "{0} missing"
+-msgstr ""
+-
+ #. placeholder {0}: (asset as any).taxUsefulLifeMonths
+ #. placeholder {0}: asset.usefulLifeMonths
+ msgid "{0} months"
+@@ -691,6 +683,9 @@ msgstr "{excluded, plural, one {# 행 제외됨} other {# 행 제외됨}}"
+ msgid "{failed} of {0} print jobs failed"
+ msgstr "인쇄 작업 {0}개 중 {failed}개가 실패했습니다"
+ 
++msgid "{foundHere} found here"
++msgstr ""
++
+ msgid "{hidden, plural, one {And # more record.} other {And # more records.}}"
+ msgstr "{hidden, plural, one {그리고 # 개 이상의 기록.} other {그리고 # 개 이상의 기록.}}"
+ 
+@@ -756,6 +751,9 @@ msgstr "{methodsMissingPullFrom, plural, one {# 개의 활성 방법이 출처
+ msgid "{mismatchCount} months with mismatched totals"
+ msgstr "총액이 일치하지 않는 {mismatchCount}개월"
+ 
++msgid "{missing} missing"
++msgstr ""
++
+ msgid "{missingCount} journals missing in the provider"
+ msgstr "{missingCount}개의 전표가 공급자에서 누락됨"
+ 
+diff --git a/packages/locale/locales/pl/erp.po b/packages/locale/locales/pl/erp.po
+index c619cd14..f55ffe09 100644
+--- a/packages/locale/locales/pl/erp.po
++++ b/packages/locale/locales/pl/erp.po
+@@ -280,10 +280,6 @@ msgstr "{0} wpisów do zaksięgowania · {amount}"
+ msgid "{0} entries to recognize · {amount}"
+ msgstr "{0} wpisów do rozpoznania · {amount}"
+ 
+-#. placeholder {0}: summary?.unexpectedCount
+-msgid "{0} found here"
+-msgstr ""
+-
+ #. placeholder {0}: nameOf(lineId)
+ msgid "{0} has <0/> left to invoice."
+ msgstr "{0} ma <0/> pozostało do zafakturowania."
+@@ -342,10 +338,6 @@ msgstr "{0} pozycji"
+ msgid "{0} lines to map"
+ msgstr "{0} linii do mapowania"
+ 
+-#. placeholder {0}: summary?.missingCount
+-msgid "{0} missing"
+-msgstr ""
+-
+ #. placeholder {0}: (asset as any).taxUsefulLifeMonths
+ #. placeholder {0}: asset.usefulLifeMonths
+ msgid "{0} months"
+@@ -691,6 +683,9 @@ msgstr "{excluded, plural, one {# wiersz wyłączony} other {# wierszy wyłączo
+ msgid "{failed} of {0} print jobs failed"
+ msgstr "{failed} z {0} zadań drukowania nie powiodło się"
+ 
++msgid "{foundHere} found here"
++msgstr ""
++
+ msgid "{hidden, plural, one {And # more record.} other {And # more records.}}"
+ msgstr "{hidden, plural, one {I jeszcze # rekord.} other {I jeszcze # rekordy.}}"
+ 
+@@ -756,6 +751,9 @@ msgstr "{methodsMissingPullFrom, plural, one {# aktywna metoda ma materiały bez
+ msgid "{mismatchCount} months with mismatched totals"
+ msgstr "{mismatchCount} miesięcy z niezgodnymi sumami"
+ 
++msgid "{missing} missing"
++msgstr ""
++
+ msgid "{missingCount} journals missing in the provider"
+ msgstr "Brakuje {missingCount} dowodów księgowych u dostawcy"
+ 
+diff --git a/packages/locale/locales/pt/erp.po b/packages/locale/locales/pt/erp.po
+index af2562e5..dfdae4f6 100644
+--- a/packages/locale/locales/pt/erp.po
++++ b/packages/locale/locales/pt/erp.po
+@@ -280,10 +280,6 @@ msgstr "{0} lançamentos para contabilizar · {amount}"
+ msgid "{0} entries to recognize · {amount}"
+ msgstr "{0} lançamentos para reconhecer · {amount}"
+ 
+-#. placeholder {0}: summary?.unexpectedCount
+-msgid "{0} found here"
+-msgstr ""
+-
+ #. placeholder {0}: nameOf(lineId)
+ msgid "{0} has <0/> left to invoice."
+ msgstr "{0} tem <0/> para faturar."
+@@ -342,10 +338,6 @@ msgstr "{0} linhas"
+ msgid "{0} lines to map"
+ msgstr "{0} linhas para mapear"
+ 
+-#. placeholder {0}: summary?.missingCount
+-msgid "{0} missing"
+-msgstr ""
+-
+ #. placeholder {0}: (asset as any).taxUsefulLifeMonths
+ #. placeholder {0}: asset.usefulLifeMonths
+ msgid "{0} months"
+@@ -691,6 +683,9 @@ msgstr "{excluded, plural, one {# linha excluída} other {# linhas excluídas}}"
+ msgid "{failed} of {0} print jobs failed"
+ msgstr "{failed} de {0} trabalhos de impressão falharam"
+ 
++msgid "{foundHere} found here"
++msgstr ""
++
+ msgid "{hidden, plural, one {And # more record.} other {And # more records.}}"
+ msgstr "{hidden, plural, one {E # mais registro.} other {E # mais registros.}}"
+ 
+@@ -756,6 +751,9 @@ msgstr "{methodsMissingPullFrom, plural, one {# método ativo tem materiais sem
+ msgid "{mismatchCount} months with mismatched totals"
+ msgstr "{mismatchCount} meses com totais não correspondentes"
+ 
++msgid "{missing} missing"
++msgstr ""
++
+ msgid "{missingCount} journals missing in the provider"
+ msgstr "{missingCount} diários faltando no fornecedor"
+ 
+diff --git a/packages/locale/locales/ru/erp.po b/packages/locale/locales/ru/erp.po
+index b807448b..16270436 100644
+--- a/packages/locale/locales/ru/erp.po
++++ b/packages/locale/locales/ru/erp.po
+@@ -280,10 +280,6 @@ msgstr "{0} записей к проведению · {amount}"
+ msgid "{0} entries to recognize · {amount}"
+ msgstr "{0} записей к признанию · {amount}"
+ 
+-#. placeholder {0}: summary?.unexpectedCount
+-msgid "{0} found here"
+-msgstr ""
+-
+ #. placeholder {0}: nameOf(lineId)
+ msgid "{0} has <0/> left to invoice."
+ msgstr "{0} остаток счета-фактуры: <0/>."
+@@ -342,10 +338,6 @@ msgstr "{0} строк"
+ msgid "{0} lines to map"
+ msgstr "{0} строк для сопоставления"
+ 
+-#. placeholder {0}: summary?.missingCount
+-msgid "{0} missing"
+-msgstr ""
+-
+ #. placeholder {0}: (asset as any).taxUsefulLifeMonths
+ #. placeholder {0}: asset.usefulLifeMonths
+ msgid "{0} months"
+@@ -691,6 +683,9 @@ msgstr "{excluded, plural, one {# строка исключена} other {# ст
+ msgid "{failed} of {0} print jobs failed"
+ msgstr "Не удалось выполнить {failed} из {0} заданий печати"
+ 
++msgid "{foundHere} found here"
++msgstr ""
++
+ msgid "{hidden, plural, one {And # more record.} other {And # more records.}}"
+ msgstr "{hidden, plural, one {Еще # запись.} other {Еще # записей.}}"
+ 
+@@ -756,6 +751,9 @@ msgstr "{methodsMissingPullFrom, plural, one {# активный метод им
+ msgid "{mismatchCount} months with mismatched totals"
+ msgstr "{mismatchCount} месяцев с несовпадающими итогами"
+ 
++msgid "{missing} missing"
++msgstr ""
++
+ msgid "{missingCount} journals missing in the provider"
+ msgstr "{missingCount} операций не найдено в поставщике"
+ 
+diff --git a/packages/locale/locales/tr/erp.po b/packages/locale/locales/tr/erp.po
+index 20f5039b..80271fa1 100644
+--- a/packages/locale/locales/tr/erp.po
++++ b/packages/locale/locales/tr/erp.po
+@@ -280,10 +280,6 @@ msgstr "{0} muhasebe fişi muhasebeleştirilecek · {amount}"
+ msgid "{0} entries to recognize · {amount}"
+ msgstr "{0} muhasebeleştirilecek kayıt · {amount}"
+ 
+-#. placeholder {0}: summary?.unexpectedCount
+-msgid "{0} found here"
+-msgstr ""
+-
+ #. placeholder {0}: nameOf(lineId)
+ msgid "{0} has <0/> left to invoice."
+ msgstr "{0}'ın faturalandırılacak <0/> kalması var."
+@@ -342,10 +338,6 @@ msgstr "{0} satır"
+ msgid "{0} lines to map"
+ msgstr "{0} satır eşlenecek"
+ 
+-#. placeholder {0}: summary?.missingCount
+-msgid "{0} missing"
+-msgstr ""
+-
+ #. placeholder {0}: (asset as any).taxUsefulLifeMonths
+ #. placeholder {0}: asset.usefulLifeMonths
+ msgid "{0} months"
+@@ -691,6 +683,9 @@ msgstr "{excluded, plural, one {# satır hariç tutuldu} other {# satır hariç
+ msgid "{failed} of {0} print jobs failed"
+ msgstr "{0} yazdırma işinden {failed} tanesi başarısız oldu"
+ 
++msgid "{foundHere} found here"
++msgstr ""
++
+ msgid "{hidden, plural, one {And # more record.} other {And # more records.}}"
+ msgstr "{hidden, plural, one {Ve # daha fazla kayıt.} other {Ve # daha fazla kayıt.}}"
+ 
+@@ -756,6 +751,9 @@ msgstr "{methodsMissingPullFrom, plural, one {# aktif yöntemin çekme kaynağı
+ msgid "{mismatchCount} months with mismatched totals"
+ msgstr "{mismatchCount} ay tutarları uyuşmazlığı"
+ 
++msgid "{missing} missing"
++msgstr ""
++
+ msgid "{missingCount} journals missing in the provider"
+ msgstr "{missingCount} muhasebe fişi sağlayıcıda eksik"
+ 
+diff --git a/packages/locale/locales/zh/erp.po b/packages/locale/locales/zh/erp.po
+index 2e8ced9a..e5f38576 100644
+--- a/packages/locale/locales/zh/erp.po
++++ b/packages/locale/locales/zh/erp.po
+@@ -280,10 +280,6 @@ msgstr "{0} 张凭证待过账 · {amount}"
+ msgid "{0} entries to recognize · {amount}"
+ msgstr "{0} 项待确认分录 · {amount}"
+ 
+-#. placeholder {0}: summary?.unexpectedCount
+-msgid "{0} found here"
+-msgstr ""
+-
+ #. placeholder {0}: nameOf(lineId)
+ msgid "{0} has <0/> left to invoice."
+ msgstr "{0} 还有 <0/> 待开票"
+@@ -342,10 +338,6 @@ msgstr "{0} 行"
+ msgid "{0} lines to map"
+ msgstr "{0} 行待映射"
+ 
+-#. placeholder {0}: summary?.missingCount
+-msgid "{0} missing"
+-msgstr ""
+-
+ #. placeholder {0}: (asset as any).taxUsefulLifeMonths
+ #. placeholder {0}: asset.usefulLifeMonths
+ msgid "{0} months"
+@@ -691,6 +683,9 @@ msgstr "{excluded, plural, one {# 行已排除} other {# 行已排除}}"
+ msgid "{failed} of {0} print jobs failed"
+ msgstr "{0} 个打印任务中有 {failed} 个失败"
+ 
++msgid "{foundHere} found here"
++msgstr ""
++
+ msgid "{hidden, plural, one {And # more record.} other {And # more records.}}"
+ msgstr "{hidden, plural, one {还有 # 条记录。} other {还有 # 条记录。}}"
+ 
+@@ -756,6 +751,9 @@ msgstr "{methodsMissingPullFrom, plural, one {# 个启用的方法有物料没
+ msgid "{mismatchCount} months with mismatched totals"
+ msgstr "{mismatchCount}个月的总计不匹配"
+ 
++msgid "{missing} missing"
++msgstr ""
++
+ msgid "{missingCount} journals missing in the provider"
+ msgstr "提供商中缺少{missingCount}个凭证"
+ 
