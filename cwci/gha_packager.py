@@ -6357,7 +6357,10 @@ def build_gha_incremental_overlay(
             "-e", "DEBIAN_FRONTEND=noninteractive",
             "-e", "PIP_CACHE_DIR=/opt/pip-cache",
             "-e", "PIP_NO_INDEX=0",
+            "-e", "PIP_FIND_LINKS=",
             "-e", "UV_OFFLINE=0",
+            "-e", "UV_FIND_LINKS=",
+            "-e", "UV_PYTHON=",
             "-e", "NPM_CONFIG_OFFLINE=false",
             "-e", "npm_config_offline=false",
             "-e", "NPM_CONFIG_PREFER_OFFLINE=false",
@@ -7257,7 +7260,10 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
             "for _ul in $(find /tmp/inc_work -maxdepth 4 \\( -name uv.lock -o -name pyproject.toml \\) -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 4); do "
             "(cd \"$(dirname \"$_ul\")\" && ("
             "UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 90 uv sync --all-packages --all-extras --all-groups --no-install-project || "
-            "UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 60 uv sync --dev --frozen --no-install-project || true)) && rm -rf \"$(dirname \"$_ul\")/.venv\" 2>/dev/null || true; done"
+            "UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 60 uv sync --dev --frozen --no-install-project || true); "
+            "for _upy in /opt/eco-cache/uv-python/*/bin/python3; do [ -x \"$_upy\" ] || continue; "
+            "UV_PROJECT_ENVIRONMENT=\"/tmp/_uv_auto_$(basename $(dirname $(dirname $_upy)))\" UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 75 uv sync --python \"$_upy\" --all-packages --all-extras --all-groups --no-install-project || true; "
+            "rm -rf \"/tmp/_uv_auto_$(basename $(dirname $(dirname $_upy)))\"; done) && rm -rf \"$(dirname \"$_ul\")/.venv\" 2>/dev/null || true; done"
             + py_loop_sh
         )
         if uv_warm_cmd not in cmds:
@@ -7553,11 +7559,12 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         q_wheels = " ".join(shlex.quote(w) for w in (missing_py_wheels + ["hatchling", "setuptools", "wheel", "filelock", "editables", "pathspec", "pluggy", "packaging", "trove-classifiers"]))
         py_wheel_cmd = (
             f"mkdir -p /opt/wheels /opt/pip-wheelhouse /opt/eco-cache/uv && "
-            f"(PIP_NO_INDEX=0 python3 -m pip download -d /opt/wheels -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com {q_wheels} || "
-            f"PIP_NO_INDEX=0 python3 -m pip download -d /opt/wheels {q_wheels} || true) && "
+            f"for _wh in {q_wheels}; do "
+            f"(PIP_NO_INDEX=0 python3 -m pip download -d /opt/wheels -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com \"$_wh\" >/dev/null 2>&1 || "
+            f"PIP_NO_INDEX=0 python3 -m pip download -d /opt/wheels -i https://pypi.org/simple/ \"$_wh\" >/dev/null 2>&1 || true); done && "
             f"for _rq in $(find . -maxdepth 3 -name 'requirements*.txt' -not -path '*/.*' 2>/dev/null | head -n 6); do "
-            f"(PIP_NO_INDEX=0 timeout 120 python3 -m pip download -d /opt/wheels -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com -r \"$_rq\" >/dev/null 2>&1 || "
-            f"PIP_NO_INDEX=0 timeout 120 python3 -m pip download -d /opt/wheels -r \"$_rq\" >/dev/null 2>&1 || true); done && "
+            f"(PIP_NO_INDEX=0 timeout 90 python3 -m pip download -d /opt/wheels -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com -r \"$_rq\" >/dev/null 2>&1 || "
+            f"PIP_NO_INDEX=0 timeout 90 python3 -m pip download -d /opt/wheels -i https://pypi.org/simple/ -r \"$_rq\" >/dev/null 2>&1 || true); done && "
             f"(cp -rn /opt/wheels/* /opt/pip-wheelhouse/ 2>/dev/null || true) && "
             f"(UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv uv pip install --system --find-links /opt/wheels {q_wheels} || true)"
         )
