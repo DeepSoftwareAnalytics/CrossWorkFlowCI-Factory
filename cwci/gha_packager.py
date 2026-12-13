@@ -113,6 +113,7 @@ if "PNPM_CONFIG_FETCH_RETRIES=" not in runner_engine._OFFLINE_ENV_SH:
     runner_engine._OFFLINE_ENV_SH += (
         "\nif [ -d /_cwci_offline_bin ]; then case \"$PATH\" in /_cwci_offline_bin:*) ;; *) export PATH=\"/_cwci_offline_bin:$PATH\" ;; esac; fi\n"
         "if [ -d /root/.cache/mongodb-binaries ]; then export MONGOMS_DOWNLOAD_DIR=/root/.cache/mongodb-binaries npm_config_mongoms_download_dir=/root/.cache/mongodb-binaries; fi\n"
+        "export TURBO_CONCURRENCY=\"${TURBO_CONCURRENCY:-4}\"\n"
         "export CARGO_BUILD_JOBS=" + os.environ.get("CWCI_CARGO_BUILD_JOBS", "16") + "\n"
         "export npm_config_fetch_retries=0 NPM_CONFIG_FETCH_RETRIES=0 npm_config_fetch_timeout=1500 npm_config_minimum_release_age=0 npm_config_verify_signatures=false\n"
         "export PNPM_FETCH_RETRIES=0 PNPM_CONFIG_OFFLINE=true pnpm_config_offline=true PNPM_CONFIG_FETCH_RETRIES=0 pnpm_config_fetch_retries=0 PNPM_CONFIG_FETCH_TIMEOUT=1500 pnpm_config_minimum_release_age=0 PNPM_CONFIG_MINIMUM_RELEASE_AGE=0 pnpm_config_trust_policy=off PNPM_CONFIG_TRUST_POLICY=off pnpm_config_verify_signatures=false PNPM_CONFIG_VERIFY_SIGNATURES=false pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false pnpm_config_verify_deps_before_run=false\n"
@@ -491,6 +492,23 @@ def _detect_prebuild_hardcoded_test_network(
                     run_s = str(st.get("run") or "")
                     if re.search(r"\bpytest\b[^\n]*(?:\b\S*_online\.py\b|-m\s+['\"]?online['\"]?(?:\s|$))", run_s, re.I) and "not online" not in run_s.lower():
                         return f"prebuild_pure_online_live_network_tests ({wf_base}/{jid})"
+                    for sm in re.finditer(r"(?:(?:bash|sh)\s+(?:\./)?|\./)((?:scripts|\.github/scripts)/[A-Za-z0-9_./-]+\.sh)\b", run_s):
+                        srel = sm.group(1)
+                        if ".." in srel.split("/"):
+                            continue
+                        stxt = ""
+                        sfp = dest / "right" / srel
+                        if sfp.is_file():
+                            try:
+                                stxt = sfp.read_text(encoding="utf-8", errors="replace")[:32768]
+                            except OSError:
+                                stxt = ""
+                        elif right_sha and (dest / "source.git").is_dir():
+                            stxt = _git_show_text(dest / "source.git", right_sha, srel, limit=32768)
+                        if stxt and re.search(r"https://api\.github\.com/repos/[^\s\"']+/releases|\bgh\s+(?:api|release\s+download)\b", stxt):
+                            _api_m = re.search(r"https://api\.github\.com/repos/[^\s\"']+/releases|\bgh\s+(?:api|release\s+download)\b", stxt)
+                            if _api_m and "command -v " not in stxt[:_api_m.start()]:
+                                return f"prebuild_repo_script_live_github_api ({wf_base}/{jid}: {srel})"
     return None
 
 
@@ -502,7 +520,7 @@ class PrimaryRecordFailedError(RuntimeError):
 ONLINE_NET_FLAKE_RE = re.compile(
     r"ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|ECONNREFUSED|socket hang up|Unexpected EOF|unexpected EOF"
     r"|Idle timeout reached for host|SSL_ERROR_SYSCALL|TLS handshake timeout|tls handshake"
-    r"|Connection reset by peer|Tarball download average speed|error sending request"
+    r"|Connection reset by peer|error sending request"
     r"|Could not resolve host|fetch failed|502 Bad Gateway|503 Service Unavailable|504 Gateway"
     r"|ERR_STREAM_DESTROYED|early EOF|RPC failed; curl",
 )
@@ -10170,7 +10188,9 @@ def build_gha_image(
             _net_txt = logpath.read_text(encoding="utf-8", errors="replace")[-400000:] if logpath.is_file() else ""
         except OSError:
             pass
-        _m_net = ONLINE_NET_FLAKE_RE.search(_net_txt + "\n" + str(exc))
+        _rc_pos = _net_txt.rfind("[cwci-record-once] Starting online Runner.Client pass")
+        _rc_net_txt = _net_txt[_rc_pos:] if _rc_pos >= 0 else _net_txt
+        _m_net = ONLINE_NET_FLAKE_RE.search(_rc_net_txt + "\n" + str(exc))
         _m_infra = re.search(
             r"CWCI_INFRA_TAR_EXTRACT_FAILED|tar:\s+Error is not recoverable|no available IPv4 addresses|no space left on device",
             _net_txt + "\n" + str(exc),

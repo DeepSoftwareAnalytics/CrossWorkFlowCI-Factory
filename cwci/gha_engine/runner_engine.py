@@ -112,6 +112,7 @@ fi
 if [ -d /root/.cache/mongodb-binaries ]; then
   export MONGOMS_DOWNLOAD_DIR=/root/.cache/mongodb-binaries npm_config_mongoms_download_dir=/root/.cache/mongodb-binaries
 fi
+export TURBO_CONCURRENCY="${TURBO_CONCURRENCY:-4}"
 """
 
 _OFFLINE_APT_SHIM = """#!/usr/bin/env bash
