@@ -1,0 +1,2346 @@
+diff --git a/apps/erp/app/hooks/useCompanySettings.tsx b/apps/erp/app/hooks/useCompanySettings.tsx
+index 24d9cdf..afe7841 100644
+--- a/apps/erp/app/hooks/useCompanySettings.tsx
++++ b/apps/erp/app/hooks/useCompanySettings.tsx
+@@ -26,6 +26,7 @@ type CompanySettings = Partial<
+     | "allowLowercaseItemIds"
+     | "digitalQuoteEnabled"
+     | "digitalQuoteIncludesPurchaseOrders"
++    | "includeSupplierPartFiles"
+     | "mrpRunTime"
+     | "requireBackflushStorageUnit"
+     | "requireCustomerContactEmail"
+diff --git a/apps/erp/app/modules/purchasing/AGENTS.md b/apps/erp/app/modules/purchasing/AGENTS.md
+index 955531b..db56155 100644
+--- a/apps/erp/app/modules/purchasing/AGENTS.md
++++ b/apps/erp/app/modules/purchasing/AGENTS.md
+@@ -90,8 +90,8 @@ Each is a `defineServiceFn` const in `purchasing.server.ts`. The route calls it
+ - **Line dates** — every PO line keeps its own `requiredDate` (requested), `promisedDate` and `receivedDate` (delivery; receipt posting also sets it), mapped to the order's `receiptRequestedDate` / `receiptPromisedDate` / `deliveryDate` by `purchaseOrderLineDateOfOrderDate` (`purchasing.models.ts`). A new line starts on the order's requested and promised dates (`upsertPurchaseOrderLine` fills them when absent; both line forms default them). A changed order date is copied by `cascadePurchaseOrderDateToLines` (`purchasing.service.ts`) to every line whose date is empty or still the order's previous one, in the transaction that writes the delivery row; a line given its own date keeps it, and received-complete lines keep their requested and promised dates. An order whose date is not changing moves no line, so saving the Shipping card fills no empty line. The delivery date is when the goods arrived (receipt posting sets the order's), so it reaches only lines with something received (`quantityReceived > 0`). Receipt posting also overwrites a line's `receivedDate` with the posting day on every receipt, so a hand-corrected delivery date lasts until the line's next receipt. Pinned by `apps/erp/test/database/purchase-order-line-dates.test.ts`. A saved line's dates save one at a time (`updatePurchaseOrderLineDate`), outside the line form's submit: the requested date is fixed once the order is released, the promised date once the line is received complete or the order fully received, and the delivery date stays correctable. The line page edits them in the form's Dates section (`PurchaseOrderLineDateFields`); the order summary edits each line's promised date in place (`PurchaseOrderLinePromisedDate`). The line details route drops the date fields from its update, because `updatePurchaseOrderLineRestatingCompletion` sanitizes a missing field to null.
+ - Purchase orders — `updatePurchaseOrder` (the details form: header columns only, never `status`, refused on a finalized order), `updatePurchaseOrders` (one field of the properties panel, refused on a released order except `deliveryDate`, and `receiptPromisedDate` until the order is fully received: `isPurchaseOrderPromisedDateEditable`. A new requested, promised or delivery date also moves the order's lines — see Line dates), `updatePurchaseOrderDelivery` (the Shipping card, `$orderId.delivery.tsx`; refused on a released order; cascades its three dates the same way), `updatePurchaseOrderLineDate` (one date of one line, `$orderId.$lineId.date.tsx`; `purchaseOrderLineDateRefusal`), `deletePurchaseOrders` (Draft / Planned, or Needs Approval by its requester — `purchaseOrderDeleteRefusal` in `purchasing.models.ts`; cancels the pending approvals in the delete's transaction), `finalizePurchaseOrderAndNotify` (a refusal when Send Via is Email and the supplier contact has no email (`supplierContactHasEmail`; `sendSupplierQuoteToSupplier` and `decidePurchaseOrderApproval` refuse the same; `finalizePurchasingRfqAndNotify` instead creates every quote and skips the email for such a contact), party contact and supplier approval rules, the approval rule or the planning bypass, then prices, the PDF document and the email; the email attaches the new PDF, the supplier interaction's files without the PDFs stored for its orders (`withoutStoredPurchaseOrderPdfs`: every order converted from one supplier quote shares the folder) and the default attachments, and the PO page's Finalize list shows the same files; an order that needs approval is never released: `submitPurchaseOrderForApproval` sets Needs Approval and opens the request in one transaction, and the approvers are notified after it commits), `decidePurchaseOrderApproval`, `reopenPurchaseOrder` (Draft / Planned, optionally as a revision; `delete` permission from a released status), `closePurchaseOrderAndApprovals`, `shortClosePurchaseOrderLine` (Stop/Resume Receiving on one line, `$orderId.$lineId.receiving.tsx`; the refusals are the service function's — released order only). The status route takes only Draft, Planned and Closed.
+ - Return orders — `updateReturnOrders`, `confirmReturnOrder` (stores the PDF; a failed PDF is a `warning`), `cancelReturnOrder`, `reopenReturnOrder`, `addReturnOrderLine` (Draft only), `updateReturnOrderLine` (post-confirm locks: `lockedReturnLineField`).
+-- RFQs — `createPurchasingRfq`, `updatePurchasingRfqs`, `cancelPurchasingRfq` (cancels the linked supplier quotes), `finalizePurchasingRfqAndNotify` (`service.finalizePurchasingRfq`, ported from `finalize-purchasing-rfq`, then the emails: the RFQ and line documents, and each line item's files from `getItemSupplierFiles` — its model's original CAD file (`getItemModelFiles`) and every file on its Files tab (`${companyId}/parts/${itemId}`, where Onshape drawing PDFs land), less the storage paths in `excludedFiles` (both send dialogs list the files with `SupplierFilesPicker`, read through `listItemSupplierFiles` at `api+/purchasing.supplier-files.ts`, all ticked; each unticked file is sent as `excludedFiles`) — attached in line order while the total stays under `PO_EMAIL_ATTACHMENT_LIMIT_MB` (`supplierFileEmailParts`, `splitRfqFileAttachments`), the rest signed for 7 days and listed as links in the body; a model with no known size goes as a link, one whose attachment cannot be signed falls back to a link, and one with no link either is named in the body). The RFQ PDF (`file+/purchasing-rfq+/$id[.]pdf.tsx`, template type `purchasingRfq`, the header's PDF action at any status) is a letter for suppliers who quote in their own format: letterhead, date, reference and due date, what the quotation should include, the delivery address and the buyer to send it to (the RFQ's assignee, else its author), a ruled table of each line's quantity breaks in its purchase unit, then the notes and a sign-off (the notes block) and the terms on their own page. It has no price cells; the share page is where a supplier enters prices. Both share pages (`share+/purchasing-rfq.$id.tsx`, `share+/supplier-quote.$id.tsx`) show the line's purchase unit (else inventory unit) beside each quantity.
+-- Supplier quotes — `updateSupplierQuotes`, `finalizeSupplierQuoteWithLink`, `sendSupplierQuoteToSupplier` (its email attaches the same line item files as the RFQ email; the share page lists them per line, signed for an hour, and ignores `excludedFiles`: unticking trims the email only); `submitDigitalSupplierQuote` / `declineDigitalSupplierQuote` / `updateDigitalSupplierQuoteLineNotes` / `recordSupplierQuoteLinkVisit` (system only, not published: the supplier's share link runs them through `shareLinkContext`, `~/modules/service-context.server`; submit refuses a line that is not the quote's).
++- RFQs — `createPurchasingRfq`, `updatePurchasingRfqs`, `cancelPurchasingRfq` (cancels the linked supplier quotes), `finalizePurchasingRfqAndNotify` (`service.finalizePurchasingRfq`, ported from `finalize-purchasing-rfq`, then the emails: the RFQ and line documents, and the picked part files: `partFiles`, storage paths kept only when `getItemSupplierFiles` finds them among the line items' files — each item's model original CAD file (`getItemModelFiles`) and every file on its Files tab (`${companyId}/parts/${itemId}`, where Onshape drawing PDFs land); left out, none are shared. Both send dialogs list the files with `SupplierFilesPicker` (read through `listItemSupplierFiles` at `api+/purchasing.supplier-files.ts`), ticked by default when `companySettings.includeSupplierPartFiles` is on (the default). The picked paths are saved on each new quote as `supplierQuote.sharedFilePaths` in the `finalize-purchasing-rfq` transaction — attached in line order while the total stays under `PO_EMAIL_ATTACHMENT_LIMIT_MB` (`supplierFileEmailParts`, `splitRfqFileAttachments`), the rest signed for 7 days and listed as links in the body; a file with no known size goes as a link, each file is signed once (7 days, `EMAIL_ATTACHMENT_URL_SECONDS`), and one that cannot be signed is named in the body). The RFQ PDF (`file+/purchasing-rfq+/$id[.]pdf.tsx`, template type `purchasingRfq`, the header's PDF action at any status) is a letter for suppliers who quote in their own format: letterhead, date, reference and due date, what the quotation should include, the delivery address and the buyer to send it to (the RFQ's assignee, else its author), a ruled table of each line's quantity breaks in its purchase unit, then the notes and a sign-off (the notes block) and the terms on their own page. It has no price cells; the share page is where a supplier enters prices. Both share pages (`share+/purchasing-rfq.$id.tsx`, `share+/supplier-quote.$id.tsx`) show the line's purchase unit (else inventory unit) beside each quantity.
++- Supplier quotes — `updateSupplierQuotes`, `finalizeSupplierQuoteWithLink`, `sendSupplierQuoteToSupplier` (its email attaches the picked `partFiles` the same way, and a send with `partFiles` replaces the quote's `sharedFilePaths`; the share page lists only `sharedFilePaths`, per line, signed for an hour); `submitDigitalSupplierQuote` / `declineDigitalSupplierQuote` / `updateDigitalSupplierQuoteLineNotes` / `recordSupplierQuoteLinkVisit` (system only, not published: the supplier's share link runs them through `shareLinkContext`, `~/modules/service-context.server`; submit refuses a line that is not the quote's).
+ - Suppliers — `requestSupplierApproval`, `deactivateSupplier`, `decideSupplierApproval`.
+ - Planning — `orderPlannedPurchases` (suggestions to Planned POs, one per supplier per week), `updatePlanningPurchaseOrderLine`, `applyPlanningActions`, `dismissPurchasingPlanningActions`, `reopenPurchasingPlanningActions`, `assignPurchasingPlanningActions`. The route answers `{ success, message }`, the shape `usePlanningActions` (production module, shared with production planning) reads.
+ - Leases — see Leases.
+diff --git a/apps/erp/app/modules/purchasing/purchasing.models.test.ts b/apps/erp/app/modules/purchasing/purchasing.models.test.ts
+index 42446e7..88e698a 100644
+--- a/apps/erp/app/modules/purchasing/purchasing.models.test.ts
++++ b/apps/erp/app/modules/purchasing/purchasing.models.test.ts
+@@ -654,15 +654,26 @@ describe("orderItemSupplierFiles", () => {
+     ]);
+   });
+ 
+-  it("leaves out the unticked paths and items not asked for", () => {
++  it("keeps only the ticked paths of the items asked for", () => {
+     const files = [
+       file("a", "a/model.step"),
+       file("a", "a/drawing.pdf"),
+       file("c", "c/drawing.pdf")
+     ];
+     expect(
+-      orderItemSupplierFiles(["a"], files, ["a/drawing.pdf"]).map((f) => f.path)
+-    ).toEqual(["a/model.step"]);
++      orderItemSupplierFiles(["a"], files, [
++        "a/drawing.pdf",
++        // Another item's file, or any other path, is never shared.
++        "c/drawing.pdf",
++        "other-company/secret.pdf"
++      ]).map((f) => f.path)
++    ).toEqual(["a/drawing.pdf"]);
++  });
++
++  it("shares nothing when nothing is ticked", () => {
++    expect(
++      orderItemSupplierFiles(["a"], [file("a", "a/model.step")], [])
++    ).toEqual([]);
+   });
+ });
+ 
+diff --git a/apps/erp/app/modules/purchasing/purchasing.models.ts b/apps/erp/app/modules/purchasing/purchasing.models.ts
+index daafce8..c133bc0 100644
+--- a/apps/erp/app/modules/purchasing/purchasing.models.ts
++++ b/apps/erp/app/modules/purchasing/purchasing.models.ts
+@@ -188,7 +188,7 @@ export const supplierQuoteFinalizeValidator = z
+     notification: z.enum(["Email", "Share"]).optional(),
+     supplierContact: zfd.text(z.string().optional()),
+     cc: z.array(z.string()).optional(),
+-    excludedFiles: z.array(z.string()).optional()
++    partFiles: z.array(z.string()).optional()
+   })
+   .refine(
+     (data) => (data.notification === "Email" ? data.supplierContact : true),
+@@ -730,7 +730,7 @@ export const purchasingRfqFinalizeValidator = z.object({
+       contactId: zfd.text(z.string().optional())
+     })
+   ),
+-  excludedFiles: z.array(z.string()).optional()
++  partFiles: z.array(z.string()).optional()
+ });
+ 
+ // RFQ Status Helpers
+@@ -1769,15 +1769,16 @@ export const leasePurchaseValidator = z.object({
+ 
+ /**
+  * The files a supplier gets, in item order (first appearance in `itemIds`),
+- * each item's files in the order given, less those whose `path` is in
+- * `excludedPaths` (the files the sender unticked).
++ * each item's files in the order given. With `onlyPaths`, just the files whose
++ * `path` is in it (the files the sender ticked); a path that is not one of
++ * these items' files is ignored.
+  */
+ export function orderItemSupplierFiles<
+   T extends { itemId: string; path: string }
+->(itemIds: string[], files: T[], excludedPaths: string[] = []): T[] {
+-  const excluded = new Set(excludedPaths);
++>(itemIds: string[], files: T[], onlyPaths?: string[]): T[] {
++  const only = onlyPaths ? new Set(onlyPaths) : null;
+   const byItem = groupBy(
+-    files.filter((file) => !excluded.has(file.path)),
++    only ? files.filter((file) => only.has(file.path)) : files,
+     (file) => file.itemId
+   );
+   return [...new Set(itemIds)].flatMap((itemId) => byItem[itemId] ?? []);
+diff --git a/apps/erp/app/modules/purchasing/purchasing.server.ts b/apps/erp/app/modules/purchasing/purchasing.server.ts
+index 997d5b2..6dd80bd 100644
+--- a/apps/erp/app/modules/purchasing/purchasing.server.ts
++++ b/apps/erp/app/modules/purchasing/purchasing.server.ts
+@@ -317,17 +317,22 @@ export const cancelPurchasingRfq = defineServiceFn({
+  *
+  * @remarks
+  * Each item's model, then the files on its Files tab, as
+- * `getItemSupplierFiles` finds them. A file's `path` is what
+- * `excludedFiles` takes on `finalizePurchasingRfqAndNotify` and
+- * `sendSupplierQuoteToSupplier`.
++ * `getItemSupplierFiles` finds them. A file's `path` is what `partFiles`
++ * takes on `finalizePurchasingRfqAndNotify` and `sendSupplierQuoteToSupplier`.
++ * `includeSupplierPartFiles` (company settings) is whether the send dialogs
++ * start with every file ticked.
+  *
+  * @mcp read
+  */
+ export const listItemSupplierFiles = defineServiceFn({
+   input: z.object({ itemIds: z.array(z.string()) }),
+-  // Parts too: the list is the items' Files tabs.
+-  permission: { view: ["purchasing", "parts"] },
++  permission: { view: "purchasing" },
+   async run(ctx, { itemIds }) {
++    // Parts too: the list is the items' Files tabs. Checked here so the
++    // published permission stays one module.
++    if (!ctx.can({ view: "parts" })) {
++      return ctx.error("forbidden", "You do not have permission to do this");
++    }
+     const files = await service.getItemSupplierFiles(
+       ctx.asSystem.supabase,
+       ctx.asSystem.pg,
+@@ -351,17 +356,21 @@ export const listItemSupplierFiles = defineServiceFn({
+  * share link, and marks the RFQ Requested, in one transaction
+  * (`finalize-purchasing-rfq`, which refuses an RFQ that is not Draft). Then,
+  * for each supplier with a `contactId`, emails the contact the quote's link
+- * with the RFQ's documents and each line item's files attached, less the
+- * storage paths in `excludedFiles`; a failed email is logged and the rest
++ * with the RFQ's documents attached; a failed email is logged and the rest
+  * still go. Refused when the RFQ has no lines.
+  *
++ * `partFiles` are the storage paths of the line items' files to share
++ * (`listItemSupplierFiles`); a path that is not one of them is ignored, and
++ * none are shared when it is left out. They go in each email and are saved
++ * on each quote (`sharedFilePaths`), whose share page lists only them.
++ *
+  * @mcp
+  */
+ export const finalizePurchasingRfqAndNotify = defineServiceFn({
+   input: purchasingRfqFinalizeValidator.extend({ rfqId: z.string() }),
+   permission: { create: "purchasing" },
+ 
+-  async run(ctx, { rfqId, suppliers, excludedFiles }) {
++  async run(ctx, { rfqId, suppliers, partFiles }) {
+     const client = ctx.asSystem.supabase;
+     const companyId = ctx.company.id;
+     const userId = ctx.auditUserId;
+@@ -382,15 +391,24 @@ export const finalizePurchasingRfqAndNotify = defineServiceFn({
+       return ctx.error("rule", "No line items found for this RFQ");
+     }
+ 
+-    const [company, user] = await Promise.all([
++    const [company, user, sharedFiles] = await Promise.all([
+       getCompany(client, companyId),
+-      getUser(client, userId)
++      getUser(client, userId),
++      service.getItemSupplierFiles(
++        client,
++        ctx.asSystem.pg,
++        companyId,
++        (lines.data ?? []).flatMap((line) =>
++          line.itemId ? [line.itemId] : []
++        ),
++        partFiles ?? []
++      )
+     ]);
+ 
+     const finalize = await invokePosting(
+       ctx,
+       "finalize-purchasing-rfq",
+-      { rfqId },
++      { rfqId, sharedFilePaths: sharedFiles.map((file) => file.path) },
+       service.finalizePurchasingRfq
+     );
+     if (finalize.error) {
+@@ -441,21 +459,12 @@ export const finalizePurchasingRfqAndNotify = defineServiceFn({
+           (lines.data ?? []).flatMap((line) => (line.id ? [line.id] : []))
+         ))
+       ];
+-      // Each part's model and Files-tab files, less the ones the sender
+-      // unticked: attached while the email stays under the limit, download
+-      // links past it.
++      // The picked part files: attached while the email stays under the
++      // limit, download links past it.
+       const itemFiles = await service.supplierFileEmailParts(
+         client,
+         companyId,
+-        await service.getItemSupplierFiles(
+-          client,
+-          ctx.asSystem.pg,
+-          companyId,
+-          (lines.data ?? []).flatMap((line) =>
+-            line.itemId ? [line.itemId] : []
+-          ),
+-          excludedFiles
+-        ),
++        sharedFiles,
+         attachments.reduce((sum, file) => sum + (file.size ?? 0), 0)
+       );
+       const notesHtml = tiptapToHTML(
+@@ -673,9 +682,14 @@ export const finalizeSupplierQuoteWithLink = defineServiceFn({
+  * Makes sure the quote has a share link and stamps it sent; the status stays
+  * as it is. With `notification` Email, emails `supplierContact` (required
+  * then) the link, copying `cc`, with the interaction's and the lines'
+- * documents and each line item's files attached (`supplierFileEmailParts`),
+- * less the storage paths in `excludedFiles`. Share sends nothing: the link is
+- * shared by hand.
++ * documents and the picked part files attached (`supplierFileEmailParts`).
++ * Share sends nothing: the link is shared by hand.
++ *
++ * `partFiles` are the storage paths of the line items' files to share
++ * (`listItemSupplierFiles`); a path that is not one of them is ignored. When
++ * sent, they replace the quote's `sharedFilePaths` (what its share page
++ * lists); left out, the email carries no part files and the quote keeps
++ * the ones it had.
+  *
+  * @mcp
+  */
+@@ -687,7 +701,7 @@ export const sendSupplierQuoteToSupplier = defineServiceFn({
+ 
+   async run(
+     ctx,
+-    { supplierQuoteId, notification, supplierContact, cc, excludedFiles }
++    { supplierQuoteId, notification, supplierContact, cc, partFiles }
+   ) {
+     const client = ctx.asSystem.supabase;
+     const companyId = ctx.company.id;
+@@ -728,10 +742,31 @@ export const sendSupplierQuoteToSupplier = defineServiceFn({
+     });
+     if (link instanceof CarbonError) return link;
+ 
++    const lines = await service.getSupplierQuoteLines(client, supplierQuoteId);
++    if (lines.error) {
++      return ctx.error(
++        "internal",
++        "Failed to load supplier quote lines",
++        lines.error
++      );
++    }
++    const sharedFiles = partFiles
++      ? await service.getItemSupplierFiles(
++          client,
++          ctx.asSystem.pg,
++          companyId,
++          (lines.data ?? []).flatMap((line) =>
++            line.itemId ? [line.itemId] : []
++          ),
++          partFiles
++        )
++      : [];
++
+     const send = await service.sendSupplierQuote(
+       client,
+       supplierQuoteId,
+-      userId
++      userId,
++      partFiles ? sharedFiles.map((file) => file.path) : undefined
+     );
+     if (send.error) {
+       return ctx.error("internal", "Failed to send supplier quote", send.error);
+@@ -742,11 +777,10 @@ export const sendSupplierQuoteToSupplier = defineServiceFn({
+       return ctx.error("validation", "Supplier contact is required for email");
+     }
+ 
+-    const [company, contact, user, lines] = await Promise.all([
++    const [company, contact, user] = await Promise.all([
+       getCompany(client, companyId),
+       service.getSupplierContact(client, supplierContact, companyId),
+-      getUser(client, userId),
+-      service.getSupplierQuoteLines(client, supplierQuoteId)
++      getUser(client, userId)
+     ]);
+     if (!company.data || !contact.data?.contact || !user.data) {
+       return ctx.error(
+@@ -775,15 +809,7 @@ export const sendSupplierQuoteToSupplier = defineServiceFn({
+     const itemFiles = await service.supplierFileEmailParts(
+       client,
+       companyId,
+-      await service.getItemSupplierFiles(
+-        client,
+-        ctx.asSystem.pg,
+-        companyId,
+-        (lines.data ?? []).flatMap((line) =>
+-          line.itemId ? [line.itemId] : []
+-        ),
+-        excludedFiles
+-      ),
++      sharedFiles,
+       attachments.reduce((sum, file) => sum + (file.size ?? 0), 0)
+     );
+ 
+diff --git a/apps/erp/app/modules/purchasing/purchasing.service.ts b/apps/erp/app/modules/purchasing/purchasing.service.ts
+index c849f90..767f31c 100644
+--- a/apps/erp/app/modules/purchasing/purchasing.service.ts
++++ b/apps/erp/app/modules/purchasing/purchasing.service.ts
+@@ -1659,13 +1659,15 @@ export async function finalizePurchaseOrder(
+ export async function sendSupplierQuote(
+   client: SupabaseClient<Database>,
+   supplierQuoteId: string,
+-  userId: string
++  userId: string,
++  sharedFilePaths?: string[]
+ ) {
+   // Send keeps status as Draft, just updates timestamp
+   const quoteUpdate = await requireAffected(
+     client
+       .from("supplierQuote")
+       .update({
++        ...(sharedFilePaths ? { sharedFilePaths } : {}),
+         updatedAt: datetime.timestamp(),
+         updatedBy: userId
+       })
+@@ -6691,14 +6693,15 @@ export async function getItemModelFiles(
+ /**
+  * Every file a supplier gets with each item, in item order: the model's
+  * original CAD file (`getItemModelFiles`), then each file on the item's Files
+- * tab (`${companyId}/parts/${itemId}`: drawings, other models, specs).
++ * tab (`${companyId}/parts/${itemId}`: drawings, other models, specs). With
++ * `onlyPaths`, just those of them (`orderItemSupplierFiles`).
+  */
+ export async function getItemSupplierFiles(
+   client: SupabaseClient<Database>,
+   db: Kysely<KyselyDatabase>,
+   companyId: string,
+   itemIds: string[],
+-  excludedPaths: string[] = []
++  onlyPaths?: string[]
+ ): Promise<ItemSupplierFile[]> {
+   const ids = [...new Set(itemIds)];
+   if (ids.length === 0) return [];
+@@ -6729,7 +6732,7 @@ export async function getItemSupplierFiles(
+           : [];
+       })
+     ],
+-    excludedPaths
++    onlyPaths
+   );
+ }
+ 
+@@ -6809,7 +6812,10 @@ export async function signItemFile(
+   client: SupabaseClient<Database>,
+   companyId: string,
+   file: { bucket: string; path: string },
+-  seconds: number
++  seconds: number,
++  // A file name: the link downloads under it instead of opening inline (a
++  // cross-origin <a download> is ignored).
++  download?: string
+ ): Promise<string | null> {
+   const bucket =
+     file.bucket === TEMP_STAGING_BUCKET
+@@ -6824,7 +6830,12 @@ export async function signItemFile(
+     });
+     return null;
+   }
+-  return data.signedUrl;
++  if (!download) return data.signedUrl;
++  // Set here, not through createSignedUrl's `download` option: that encodes
++  // the name twice, so `A+B.pdf` would download as `A%2BB.pdf`.
++  const url = new URL(data.signedUrl);
++  url.searchParams.set("download", download);
++  return url.toString();
+ }
+ 
+ /** The statuses of records an edit is about to touch, for a lock check. */
+@@ -7647,7 +7658,9 @@ export async function finalizeSupplierQuote(
+   return { success: true };
+ }
+ export const finalizePurchasingRfqInput = z.object({
+-  rfqId: z.string()
++  rfqId: z.string(),
++  // The part files each new supplier quote is shared with.
++  sharedFilePaths: z.array(z.string()).default([])
+ });
+ 
+ const ITEM_TYPES = [
+@@ -7679,7 +7692,7 @@ export async function finalizePurchasingRfq(
+   ctx: ServiceContext,
+   raw: z.input<typeof finalizePurchasingRfqInput>
+ ) {
+-  const { rfqId } = finalizePurchasingRfqInput.parse(raw);
++  const { rfqId, sharedFilePaths } = finalizePurchasingRfqInput.parse(raw);
+   const db = ctx.asSystem.pg;
+   const companyId = ctx.company.id;
+   const userId = ctx.auditUserId;
+@@ -7749,6 +7762,7 @@ export async function finalizePurchasingRfq(
+           exchangeRateUpdatedAt: now,
+           quotedDate: now,
+           supplierQuoteType: "Purchase",
++          sharedFilePaths,
+           companyId,
+           createdBy: userId,
+           updatedBy: userId
+diff --git a/apps/erp/app/modules/purchasing/ui/PurchasingRfq/FinalizeRFQModal.tsx b/apps/erp/app/modules/purchasing/ui/PurchasingRfq/FinalizeRFQModal.tsx
+index 76fbfe4..3ff1144 100644
+--- a/apps/erp/app/modules/purchasing/ui/PurchasingRfq/FinalizeRFQModal.tsx
++++ b/apps/erp/app/modules/purchasing/ui/PurchasingRfq/FinalizeRFQModal.tsx
+@@ -147,7 +147,7 @@ const FinalizeRFQModal = ({
+                 ))}
+               </VStack>
+ 
+-              {canEmail && <SupplierFilesPicker lines={lines} />}
++              <SupplierFilesPicker lines={lines} />
+ 
+               <div className="text-sm text-muted-foreground">
+                 {lines.length} line item{lines.length !== 1 ? "s" : ""} will be
+diff --git a/apps/erp/app/modules/purchasing/ui/PurchasingRfq/PurchasingRFQHeader.tsx b/apps/erp/app/modules/purchasing/ui/PurchasingRfq/PurchasingRFQHeader.tsx
+index 69dace8..a9698c2 100644
+--- a/apps/erp/app/modules/purchasing/ui/PurchasingRfq/PurchasingRFQHeader.tsx
++++ b/apps/erp/app/modules/purchasing/ui/PurchasingRfq/PurchasingRFQHeader.tsx
+@@ -40,7 +40,6 @@ import { usePanels } from "~/components/Layout";
+ import { RecordAction, RecordHeader } from "~/components/Layout/RecordHeader";
+ import ConfirmDelete from "~/components/Modals/ConfirmDelete";
+ import { usePermissions, useRouteData } from "~/hooks";
+-import { useIntegrations } from "~/hooks/useIntegrations";
+ import { path } from "~/utils/path";
+ import { isRfqLocked } from "../../purchasing.models";
+ import type { PurchasingRFQ, PurchasingRFQLine } from "../../types";
+@@ -61,9 +60,6 @@ const PurchasingRFQHeader = () => {
+   const { toggleExplorer, toggleProperties } = usePanels();
+ 
+   const permissions = usePermissions();
+-  const integrations = useIntegrations();
+-  const canEmail = integrations.has("email");
+-  const finalizeFetcher = useFetcher<{ error: string | null }>();
+ 
+   const routeData = useRouteData<{
+     rfqSummary: PurchasingRFQ;
+@@ -216,60 +212,21 @@ const PurchasingRFQHeader = () => {
+             )}
+ 
+             {hasSuppliers ? (
+-              canEmail ? (
+-                // With Resend: Open modal for contact selection
+-                <RecordAction slot={finalizeSlot}>
+-                  <Button
+-                    isDisabled={
+-                      status !== "Draft" ||
+-                      routeData?.lines?.length === 0 ||
+-                      !permissions.can("create", "purchasing")
+-                    }
+-                    leftIcon={<LuSend />}
+-                    variant={status === "Draft" ? "primary" : "secondary"}
+-                    onClick={finalizeModal.onOpen}
+-                  >
+-                    <Trans>Finalize</Trans>
+-                  </Button>
+-                </RecordAction>
+-              ) : (
+-                // Without Resend: Submit directly
+-                <RecordAction slot={finalizeSlot}>
+-                  <finalizeFetcher.Form
+-                    method="post"
+-                    action={path.to.purchasingRfqFinalize(rfqId)}
+-                  >
+-                    {routeData?.suppliers?.map((supplier, index) => (
+-                      <span key={supplier.id}>
+-                        <input
+-                          type="hidden"
+-                          name={`suppliers[${index}].supplierId`}
+-                          value={supplier.supplierId}
+-                        />
+-                        <input
+-                          type="hidden"
+-                          name={`suppliers[${index}].rfqSupplierId`}
+-                          value={supplier.id}
+-                        />
+-                      </span>
+-                    ))}
+-                    <Button
+-                      type="submit"
+-                      isDisabled={
+-                        status !== "Draft" ||
+-                        routeData?.lines?.length === 0 ||
+-                        !permissions.can("create", "purchasing") ||
+-                        finalizeFetcher.state !== "idle"
+-                      }
+-                      isLoading={finalizeFetcher.state !== "idle"}
+-                      leftIcon={<LuSend />}
+-                      variant={status === "Draft" ? "primary" : "secondary"}
+-                    >
+-                      <Trans>Finalize</Trans>
+-                    </Button>
+-                  </finalizeFetcher.Form>
+-                </RecordAction>
+-              )
++              // The dialog picks the part files to share, with or without email.
++              <RecordAction slot={finalizeSlot}>
++                <Button
++                  isDisabled={
++                    status !== "Draft" ||
++                    routeData?.lines?.length === 0 ||
++                    !permissions.can("create", "purchasing")
++                  }
++                  leftIcon={<LuSend />}
++                  variant={status === "Draft" ? "primary" : "secondary"}
++                  onClick={finalizeModal.onOpen}
++                >
++                  <Trans>Finalize</Trans>
++                </Button>
++              </RecordAction>
+             ) : (
+               <RecordAction slot={finalizeSlot}>
+                 <Button
+diff --git a/apps/erp/app/modules/purchasing/ui/SupplierQuote/SupplierFilesPicker.tsx b/apps/erp/app/modules/purchasing/ui/SupplierQuote/SupplierFilesPicker.tsx
+index 612d144..e2f4015 100644
+--- a/apps/erp/app/modules/purchasing/ui/SupplierQuote/SupplierFilesPicker.tsx
++++ b/apps/erp/app/modules/purchasing/ui/SupplierQuote/SupplierFilesPicker.tsx
+@@ -5,8 +5,10 @@
+ import { convertKbToString } from "@carbon/files";
+ import { useLoaderQuery } from "@carbon/query";
+ import { Button, Checkbox, Spinner } from "@carbon/react";
++import { round } from "@carbon/utils";
+ import { Trans } from "@lingui/react/macro";
+ import { useState } from "react";
++import { useCompanySettings } from "~/hooks/useCompanySettings";
+ import type { loader } from "~/routes/api+/purchasing.supplier-files";
+ import { path } from "~/utils/path";
+ 
+@@ -15,8 +17,11 @@ type SupplierFilesPickerProps = {
+ };
+ 
+ /**
+- * The part files sent with an RFQ or supplier quote, all ticked. Each
+- * unticked file goes in the form as `excludedFiles`.
++ * The part files an RFQ or supplier quote can be sent with. They start ticked
++ * when the company's `includeSupplierPartFiles` is on, unticked when off; each
++ * ticked file goes in the form as `partFiles`, and only those are shared.
++ * `partFilesListed` tells the send route the list was shown, so nothing
++ * ticked is an explicit empty selection.
+  */
+ const SupplierFilesPicker = ({ lines }: SupplierFilesPickerProps) => {
+   const itemIds = [
+@@ -28,13 +33,22 @@ const SupplierFilesPicker = ({ lines }: SupplierFilesPickerProps) => {
+   const query = useLoaderQuery<typeof loader>(
+     itemIds.length > 0 ? path.to.api.supplierFiles(itemIds) : null
+   );
+-  const [excluded, setExcluded] = useState<string[]>([]);
++  const tickedByDefault =
++    useCompanySettings()?.includeSupplierPartFiles ?? true;
++  // The files the user flipped away from the default, so the default still
++  // applies to a list that loads after the dialog opens.
++  const [flipped, setFlipped] = useState<string[]>([]);
++  const isTicked = (filePath: string) =>
++    tickedByDefault !== flipped.includes(filePath);
+ 
+   if (itemIds.length === 0) return null;
+   if (query.isError) {
+     return (
+       <div className="flex w-full items-center justify-between gap-2 text-sm text-muted-foreground">
+-        <Trans>Couldn't load the part files. All of them will be sent.</Trans>
++        <Trans>Couldn't load the part files, so none will be sent.</Trans>
++        {/* Listed as an empty pick: the quote stops sharing its old files
++            too, as the message says. */}
++        <input type="hidden" name="partFilesListed" value="true" />
+         <Button variant="secondary" size="sm" onClick={() => query.refetch()}>
+           <Trans>Retry</Trans>
+         </Button>
+@@ -52,7 +66,7 @@ const SupplierFilesPicker = ({ lines }: SupplierFilesPickerProps) => {
+ 
+   const files = query.data.files;
+   if (files.length === 0) return null;
+-  const included = files.filter((file) => !excluded.includes(file.path)).length;
++  const ticked = files.filter((file) => isTicked(file.path));
+ 
+   return (
+     <div className="w-full">
+@@ -62,7 +76,7 @@ const SupplierFilesPicker = ({ lines }: SupplierFilesPickerProps) => {
+         </span>
+         <span className="text-xs tabular-nums text-muted-foreground">
+           <Trans>
+-            {included} of {files.length} included
++            {ticked.length} of {files.length} included
+           </Trans>
+         </span>
+       </div>
+@@ -71,10 +85,10 @@ const SupplierFilesPicker = ({ lines }: SupplierFilesPickerProps) => {
+           <li key={file.path}>
+             <label className="flex cursor-pointer items-center gap-3 px-3 py-2 text-sm">
+               <Checkbox
+-                checked={!excluded.includes(file.path)}
+-                onCheckedChange={(checked) =>
+-                  setExcluded((current) =>
+-                    checked
++                checked={isTicked(file.path)}
++                onCheckedChange={() =>
++                  setFlipped((current) =>
++                    current.includes(file.path)
+                       ? current.filter((path) => path !== file.path)
+                       : [...current, file.path]
+                   )
+@@ -86,19 +100,20 @@ const SupplierFilesPicker = ({ lines }: SupplierFilesPickerProps) => {
+               </span>
+               <span className="w-16 shrink-0 text-right font-mono text-xs text-muted-foreground">
+                 {Number.isFinite(file.size)
+-                  ? convertKbToString(Math.floor(file.size / 1024))
++                  ? convertKbToString(round(file.size / 1024, 0))
+                   : null}
+               </span>
+             </label>
+           </li>
+         ))}
+       </ul>
+-      {excluded.map((filePath, index) => (
++      <input type="hidden" name="partFilesListed" value="true" />
++      {ticked.map((file, index) => (
+         <input
+-          key={filePath}
++          key={file.path}
+           type="hidden"
+-          name={`excludedFiles[${index}]`}
+-          value={filePath}
++          name={`partFiles[${index}]`}
++          value={file.path}
+         />
+       ))}
+     </div>
+diff --git a/apps/erp/app/modules/settings/settings.server.ts b/apps/erp/app/modules/settings/settings.server.ts
+index b72bb7b..981ba42 100644
+--- a/apps/erp/app/modules/settings/settings.server.ts
++++ b/apps/erp/app/modules/settings/settings.server.ts
+@@ -477,7 +477,9 @@ export const updateProductionSettings = defineServiceFn({
+  * Writes the fields sent and leaves the rest: whether documents print the
+  * centralized payables billing address, that address itself (a null field
+  * clears it), whether a supplier needs a contact with an email before its
+- * documents issue, whether every supplier contact needs an email, whether approving a purchase order needs the approver's
++ * documents issue, whether every supplier contact needs an email, whether the
++ * RFQ and supplier quote send dialogs start with every part file ticked,
++ * whether approving a purchase order needs the approver's
+  * signature on file, when a purchase updates the item's price (on invoice post
+  * or on order finalize), whether a receipt updates the supplier lead time,
+  * whether supplier readable ids show, who is notified about supplier quotes,
+@@ -491,6 +493,7 @@ export const updatePurchasingSettings = defineServiceFn({
+     accountsPayableBillingAddress: billingAddressInput.optional(),
+     requireSupplierContactAndLocation: z.boolean().optional(),
+     requireSupplierContactEmail: z.boolean().optional(),
++    includeSupplierPartFiles: z.boolean().optional(),
+     requirePurchaseOrderApprovalSignature: z.boolean().optional(),
+     purchasePriceUpdateTiming: z
+       .enum(purchasePriceUpdateTimingTypes)
+diff --git a/apps/erp/app/routes/api+/mcp+/lib/tool-manifest.digest.json b/apps/erp/app/routes/api+/mcp+/lib/tool-manifest.digest.json
+index 73c8761..7b430df 100644
+--- a/apps/erp/app/routes/api+/mcp+/lib/tool-manifest.digest.json
++++ b/apps/erp/app/routes/api+/mcp+/lib/tool-manifest.digest.json
+@@ -1044,7 +1044,7 @@
+     {"name":"purchasing_dismissPurchasingPlanningActions","classification":"WRITE","schema":"8c0c1ffe0fab","response":"fb4223d67640","permission":"purchasing:update","paginates":false},
+     {"name":"purchasing_duplicatePurchaseOrder","classification":"WRITE","schema":"95bc69935968","response":"f5212679d580","permission":"purchasing:create","paginates":false},
+     {"name":"purchasing_finalizePurchaseOrderAndNotify","classification":"WRITE","schema":"9f1cc7c6b5b5","response":"162fe1549aed","permission":"purchasing:create+update","paginates":false},
+-    {"name":"purchasing_finalizePurchasingRfqAndNotify","classification":"WRITE","schema":"2b8330c8728d","response":"094107e7128f","permission":"purchasing:create","paginates":false},
++    {"name":"purchasing_finalizePurchasingRfqAndNotify","classification":"WRITE","schema":"0961aac433ba","response":"094107e7128f","permission":"purchasing:create","paginates":false},
+     {"name":"purchasing_finalizeSupplierQuoteWithLink","classification":"WRITE","schema":"5db39f9abf41","response":"5db39f9abf41","permission":"purchasing:create","paginates":false},
+     {"name":"purchasing_getCreditableQuantitiesForPurchaseReturn","classification":"READ","schema":"a753b03bbe25","response":"1e97e6c72b1d","permission":"purchasing:view","paginates":false},
+     {"name":"purchasing_getDefaultAttachmentsForPO","classification":"READ","schema":"b49b3ad8f459","response":"6568f0b88496","permission":"purchasing:view","paginates":false},
+@@ -1071,7 +1071,7 @@
+     {"name":"purchasing_getPurchaseReturnOrderLineTrackedEntities","classification":"READ","schema":"72a93572f55f","response":"7c681886c392","permission":"purchasing:view","paginates":false},
+     {"name":"purchasing_getPurchaseReturnOrders","classification":"READ","schema":"0b74f1d988c8","response":"248fa6073d74","permission":"purchasing:view","paginates":true},
+     {"name":"purchasing_getPurchaseReturnOrderShipments","classification":"READ","schema":"a753b03bbe25","response":"fcf875f84b9b","permission":"purchasing:view","paginates":false},
+-    {"name":"purchasing_getPurchasingDocumentsAssignedToMe","classification":"READ","schema":"31b84d65b2ac","response":"da511db6b83a","permission":"purchasing:view","paginates":false},
++    {"name":"purchasing_getPurchasingDocumentsAssignedToMe","classification":"READ","schema":"31b84d65b2ac","response":"b5e7add9e00f","permission":"purchasing:view","paginates":false},
+     {"name":"purchasing_getPurchasingPlanning","classification":"READ","schema":"7e0c1b77d0c7","response":"bef628e936f4","permission":"purchasing:view","paginates":true},
+     {"name":"purchasing_getPurchasingRFQ","classification":"READ","schema":"7f8214d1083f","response":"08cb90c207da","permission":"purchasing:view","paginates":false},
+     {"name":"purchasing_getPurchasingRFQLine","classification":"READ","schema":"e2b1df794940","response":"453aec159c67","permission":"purchasing:view","paginates":false},
+@@ -1094,7 +1094,7 @@
+     {"name":"purchasing_getSupplierProcessesByProcess","classification":"READ","schema":"0902b09a4cf2","response":"c2eb609c8ad1","permission":"purchasing:view","paginates":false},
+     {"name":"purchasing_getSupplierProcessesBySupplier","classification":"READ","schema":"32148b54dc00","response":"c2eb609c8ad1","permission":"purchasing:view","paginates":false},
+     {"name":"purchasing_getSupplierQuote","classification":"READ","schema":"bb086c35d51f","response":"903106f4ab48","permission":"purchasing:view","paginates":false},
+-    {"name":"purchasing_getSupplierQuoteByExternalLinkId","classification":"READ","schema":"80bc065f740d","response":"0276bbe00656","permission":"purchasing:view","paginates":false},
++    {"name":"purchasing_getSupplierQuoteByExternalLinkId","classification":"READ","schema":"80bc065f740d","response":"d295247303e5","permission":"purchasing:view","paginates":false},
+     {"name":"purchasing_getSupplierQuoteLine","classification":"READ","schema":"538890e44c4d","response":"8274b1f62041","permission":"purchasing:view","paginates":false},
+     {"name":"purchasing_getSupplierQuoteLinePrices","classification":"READ","schema":"538890e44c4d","response":"22abc40c4789","permission":"purchasing:view","paginates":false},
+     {"name":"purchasing_getSupplierQuoteLinePricesByQuoteId","classification":"READ","schema":"bb086c35d51f","response":"22abc40c4789","permission":"purchasing:view","paginates":false},
+@@ -1115,7 +1115,7 @@
+     {"name":"purchasing_insertSupplierContact","classification":"WRITE","schema":"25bb9ebc9d6d","response":"3797626bd17e","permission":"purchasing:create","paginates":false},
+     {"name":"purchasing_insertSupplierLocation","classification":"WRITE","schema":"dde466fccc73","response":"3797626bd17e","permission":"purchasing:create","paginates":false},
+     {"name":"purchasing_insertSupplierQuote","classification":"WRITE","schema":"dbeb275e42c3","response":"77e21c1e2e32","permission":"purchasing:create","paginates":false},
+-    {"name":"purchasing_listItemSupplierFiles","classification":"READ","schema":"c4ca22fd1816","response":"6e371b5c94e0","permission":"none","paginates":false},
++    {"name":"purchasing_listItemSupplierFiles","classification":"READ","schema":"c4ca22fd1816","response":"6e371b5c94e0","permission":"purchasing:view","paginates":false},
+     {"name":"purchasing_modifyLease","classification":"WRITE","schema":"b20798c327c0","response":"9fb51372ff53","permission":"purchasing:update","paginates":false},
+     {"name":"purchasing_orderPlannedPurchases","classification":"WRITE","schema":"9a8cf9b77e67","response":"783cfed7484c","permission":"purchasing:create","paginates":false},
+     {"name":"purchasing_overrideLeaseLineClassification","classification":"WRITE","schema":"0fd57b2fd3ce","response":"b75a6f5aff44","permission":"accounting:update","paginates":false},
+@@ -1125,7 +1125,7 @@
+     {"name":"purchasing_reopenPurchasingPlanningActions","classification":"WRITE","schema":"8c0c1ffe0fab","response":"fb4223d67640","permission":"purchasing:update","paginates":false},
+     {"name":"purchasing_reopenReturnOrder","classification":"WRITE","schema":"4f136a34c4d8","response":"11b028f16d94","permission":"purchasing:update","paginates":false},
+     {"name":"purchasing_requestSupplierApproval","classification":"WRITE","schema":"eef1a778cb50","response":"67043a31b1b5","permission":"purchasing:update","paginates":false},
+-    {"name":"purchasing_sendSupplierQuoteToSupplier","classification":"WRITE","schema":"5ddf48cbe7b9","response":"5db39f9abf41","permission":"purchasing:create","paginates":false},
++    {"name":"purchasing_sendSupplierQuoteToSupplier","classification":"WRITE","schema":"4fded535ffd8","response":"5db39f9abf41","permission":"purchasing:create","paginates":false},
+     {"name":"purchasing_shortClosePurchaseOrderLine","classification":"WRITE","schema":"82c82169862f","response":"13ea9dd28680","permission":"purchasing:update","paginates":false},
+     {"name":"purchasing_shortClosePurchaseReturnOrderLine","classification":"WRITE","schema":"09e41a247ae3","response":"none","permission":"purchasing:update","paginates":false},
+     {"name":"purchasing_terminateLeaseLine","classification":"DESTRUCTIVE","schema":"6f4dd720312a","response":"bb4487ea3e25","permission":"purchasing:update","paginates":false},
+@@ -1687,7 +1687,7 @@
+     {"name":"settings_getApiKeys","classification":"WRITE","schema":"cd40ae40fad5","response":"14fbafc2ddf8","permission":"users:update","paginates":true},
+     {"name":"settings_getCompanies","classification":"READ","schema":"31b84d65b2ac","response":"5783a32e0f4a","permission":"settings:view","paginates":false},
+     {"name":"settings_getCompany","classification":"READ","schema":"31b84d65b2ac","response":"81a93f0029ec","permission":"settings:view","paginates":false},
+-    {"name":"settings_getCompanySettings","classification":"READ","schema":"31b84d65b2ac","response":"84eca3963cf4","permission":"settings:view","paginates":false},
++    {"name":"settings_getCompanySettings","classification":"READ","schema":"31b84d65b2ac","response":"323a6b7b594e","permission":"settings:view","paginates":false},
+     {"name":"settings_getConfig","classification":"READ","schema":"31b84d65b2ac","response":"aa1021ff34cf","permission":"settings:view","paginates":false},
+     {"name":"settings_getCurrentSequence","classification":"READ","schema":"31018ffa701d","response":"00404e686415","permission":"settings:view","paginates":false},
+     {"name":"settings_getCustomField","classification":"READ","schema":"7f8214d1083f","response":"a533a796c094","permission":"settings:view","paginates":false},
+@@ -1731,7 +1731,7 @@
+     {"name":"settings_updatePostingSync","classification":"WRITE","schema":"a545e3ef8da3","response":"f95fa90d0071","permission":"settings:update","paginates":false},
+     {"name":"settings_updateProductionSettings","classification":"WRITE","schema":"1ba094b13528","response":"c1002c089757","permission":"settings:update","paginates":false},
+     {"name":"settings_updateProjectSettings","classification":"WRITE","schema":"f114ae03b45f","response":"6272fb40a5ae","permission":"settings:update","paginates":false},
+-    {"name":"settings_updatePurchasingSettings","classification":"WRITE","schema":"6c1e29776dce","response":"8720aa02986a","permission":"settings:update","paginates":false},
++    {"name":"settings_updatePurchasingSettings","classification":"WRITE","schema":"f39b9dd27012","response":"42056841731d","permission":"settings:update","paginates":false},
+     {"name":"settings_updateQualitySettings","classification":"WRITE","schema":"1bcfa3043aa1","response":"e87697c359ae","permission":"settings:update","paginates":false},
+     {"name":"settings_updateResourcesSettings","classification":"WRITE","schema":"ba1b98fe944a","response":"ec0f37163627","permission":"settings:update","paginates":false},
+     {"name":"settings_updateSalesSettings","classification":"WRITE","schema":"2fe649327678","response":"6e4410715c99","permission":"settings:update","paginates":false},
+diff --git a/apps/erp/app/routes/api+/purchasing.supplier-files.ts b/apps/erp/app/routes/api+/purchasing.supplier-files.ts
+index cd53ad0..c88bd02 100644
+--- a/apps/erp/app/routes/api+/purchasing.supplier-files.ts
++++ b/apps/erp/app/routes/api+/purchasing.supplier-files.ts
+@@ -9,5 +9,10 @@ export async function loader({ request }: LoaderFunctionArgs) {
+   const itemIds = new URL(request.url).searchParams.getAll("itemId");
+   const api = await carbon(request);
+   const result = await api.purchasing.listItemSupplierFiles({ itemIds });
+-  return { files: result.data ?? [] };
++  // A failed lookup is an error, so the send dialog shows it with Retry rather
++  // than an empty list.
++  if (result.error) {
++    throw new Response("Failed to list the part files", { status: 500 });
++  }
++  return { files: result.data };
+ }
+diff --git a/apps/erp/app/routes/share+/supplier-quote.$id.tsx b/apps/erp/app/routes/share+/supplier-quote.$id.tsx
+index 6d20ef2..8e70bc1 100644
+--- a/apps/erp/app/routes/share+/supplier-quote.$id.tsx
++++ b/apps/erp/app/routes/share+/supplier-quote.$id.tsx
+@@ -4,6 +4,7 @@
+ 
+ import { getCarbonServiceRole } from "@carbon/auth/client.server";
+ import { Input, TextArea, ValidatedForm } from "@carbon/form";
++import { getLogger } from "@carbon/logger";
+ import { useAction } from "@carbon/query";
+ import type { JSONContent } from "@carbon/react";
+ import {
+@@ -78,6 +79,7 @@ import { getBase64ImageFromSupabase } from "~/modules/shared/shared.service";
+ import type { action } from "~/routes/api+/purchasing.digital-quote.$id";
+ import { path } from "~/utils/path";
+ 
++const logger = getLogger("erp", "share", "supplier-quote");
+ export const meta = () => {
+   return [{ title: "Supplier Quote" }];
+ };
+@@ -144,29 +146,41 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
+     getSupplierQuoteLinePricesByQuoteId(serviceRole, quote.data.id)
+   ]);
+ 
+-  // Each line item's model and Files-tab files, the ones the RFQ email
+-  // attaches, as links signed for an hour (a reload signs them again).
+-  const filesPromise = ctx
+-    ? getItemSupplierFiles(
+-        ctx.asSystem.supabase,
+-        ctx.asSystem.pg,
+-        quote.data.companyId,
+-        (quoteLines.data ?? []).flatMap((line) =>
+-          line.itemId ? [line.itemId] : []
++  // The part files the quote was shared with (`sharedFilePaths`, picked when
++  // it was sent), as links signed for an hour (a reload signs them again).
++  const filesPromise =
++    ctx && quote.data.sharedFilePaths.length > 0
++      ? getItemSupplierFiles(
++          ctx.asSystem.supabase,
++          ctx.asSystem.pg,
++          quote.data.companyId,
++          (quoteLines.data ?? []).flatMap((line) =>
++            line.itemId ? [line.itemId] : []
++          ),
++          quote.data.sharedFilePaths
+         )
+-      ).then((files) =>
+-        async.map(files, async (file) => ({
+-          itemId: file.itemId,
+-          filename: file.filename,
+-          url: await signItemFile(
+-            ctx.asSystem.supabase,
+-            quote.data.companyId,
+-            file,
+-            3600
++          .then((files) =>
++            async.map(files, async (file) => ({
++              itemId: file.itemId,
++              filename: file.filename,
++              url: await signItemFile(
++                ctx.asSystem.supabase,
++                quote.data.companyId,
++                file,
++                3600,
++                file.filename
++              )
++            }))
+           )
+-        }))
+-      )
+-    : Promise.resolve([]);
++          // The quote page stays usable when its files can't be read.
++          .catch((error) => {
++            logger.error("Failed to read a supplier quote's part files", {
++              supplierQuoteId: quote.data.id,
++              error
++            });
++            return [];
++          })
++      : Promise.resolve([]);
+ 
+   const thumbnailPaths = quoteLines.data?.reduce<Record<string, string | null>>(
+     (acc, line) => {
+diff --git a/apps/erp/app/routes/x+/settings+/purchasing.tsx b/apps/erp/app/routes/x+/settings+/purchasing.tsx
+index d4afa15..d6df2dd 100644
+--- a/apps/erp/app/routes/x+/settings+/purchasing.tsx
++++ b/apps/erp/app/routes/x+/settings+/purchasing.tsx
+@@ -107,6 +107,7 @@ const purchasingSettingsForm = z.discriminatedUnion("intent", [
+     "requireSupplierContactEmailToggle",
+     "requireSupplierContactEmail"
+   ),
++  settingsToggle("includeSupplierPartFilesToggle", "includeSupplierPartFiles"),
+   settingsToggle(
+     "requirePurchaseOrderApprovalSignatureToggle",
+     "requirePurchaseOrderApprovalSignature"
+@@ -172,6 +173,12 @@ export default function PurchasingSettingsRoute() {
+             ? t`Supplier contact requirement enabled`
+             : t`Supplier contact requirement disabled`
+         );
++      } else if (data.includeSupplierPartFiles !== undefined) {
++        toast.success(
++          data.includeSupplierPartFiles
++            ? t`Part files attached automatically`
++            : t`Part files attached only when picked`
++        );
+       } else if (data.requireSupplierContactEmail !== undefined) {
+         toast.success(
+           data.requireSupplierContactEmail
+@@ -274,6 +281,25 @@ export default function PurchasingSettingsRoute() {
+     [toggleFetcher]
+   );
+ 
++  const includeSupplierPartFiles = useSavedToggle(
++    toggleFetcher,
++    "includeSupplierPartFilesToggle",
++    companySettings.includeSupplierPartFiles ?? true
++  );
++
++  const handleIncludeSupplierPartFilesToggle = useCallback(
++    (checked: boolean) => {
++      toggleFetcher.submit(
++        {
++          intent: "includeSupplierPartFilesToggle",
++          enabled: checked.toString()
++        },
++        { method: "POST" }
++      );
++    },
++    [toggleFetcher]
++  );
++
+   const handleRequireSupplierContactToggle = useCallback(
+     (checked: boolean) => {
+       toggleFetcher.submit(
+@@ -367,6 +393,52 @@ export default function PurchasingSettingsRoute() {
+           </ValidatedForm>
+         </Card>
+ 
++        <Card>
++          <CardHeader>
++            <CardTitle>
++              <Trans>Attach Part Files Automatically</Trans>
++            </CardTitle>
++            <CardDescription>
++              <Trans>
++                Sending an RFQ or a supplier quote lists each line item's model
++                and the files on its Files tab, such as drawings. Only the files
++                ticked there are attached to the email and shown on the
++                supplier's quote page.
++              </Trans>
++            </CardDescription>
++          </CardHeader>
++          <CardContent>
++            <HStack className="justify-between items-center">
++              <VStack className="items-start" spacing={1}>
++                <span className="font-medium">
++                  {includeSupplierPartFiles ? (
++                    <Trans>Part files are attached automatically</Trans>
++                  ) : (
++                    <Trans>Part files are attached only when picked</Trans>
++                  )}
++                </span>
++                <span className="text-sm text-muted-foreground">
++                  {includeSupplierPartFiles ? (
++                    <Trans>
++                      Every part file starts ticked; untick any you don't want
++                      to send.
++                    </Trans>
++                  ) : (
++                    <Trans>
++                      Every part file starts unticked; tick the ones to send.
++                    </Trans>
++                  )}
++                </span>
++              </VStack>
++              <Switch
++                checked={includeSupplierPartFiles}
++                onCheckedChange={handleIncludeSupplierPartFilesToggle}
++                disabled={toggleFetcher.state !== "idle"}
++              />
++            </HStack>
++          </CardContent>
++        </Card>
++
+         <Card>
+           <CardHeader>
+             <CardTitle>
+diff --git a/apps/erp/app/routes/x+/supplier-quote+/$id.send.tsx b/apps/erp/app/routes/x+/supplier-quote+/$id.send.tsx
+index b6b1387..c9133f1 100644
+--- a/apps/erp/app/routes/x+/supplier-quote+/$id.send.tsx
++++ b/apps/erp/app/routes/x+/supplier-quote+/$id.send.tsx
+@@ -17,6 +17,11 @@ export async function action(args: ActionFunctionArgs) {
+   const api = await carbon(args.request);
+   const result = await api.purchasing.sendSupplierQuoteToSupplier({
+     ...input.data,
++    // The dialog listed the part files but none is ticked: share none, rather
++    // than keep what the quote was shared with before.
++    partFiles:
++      input.data.partFiles ??
++      (input.formData?.has("partFilesListed") ? [] : undefined),
+     supplierQuoteId: id
+   });
+   return respond(args.request, result).redirect(path.to.supplierQuote(id), {
+diff --git a/docs/content/docs/reference/supplier-quotes.mdx b/docs/content/docs/reference/supplier-quotes.mdx
+index 6f2d0a8..86a76cc 100644
+--- a/docs/content/docs/reference/supplier-quotes.mdx
++++ b/docs/content/docs/reference/supplier-quotes.mdx
+@@ -9,7 +9,7 @@ Each RFQ exchange stores one quote per supplier. You can compare the responses a
+ 
+ ## Where a quote comes from
+ 
+-Most quotes are the response half of an RFQ. You send a purchasing RFQ to several suppliers, and each supplier's reply becomes its own supplier quote, all hanging off the same request. The RFQ email, and the email you send from a supplier quote, carry the files attached to the request and its lines, plus each part's original CAD file (the file you uploaded or pushed from CAD) and every file on the part's Files tab, such as drawing PDFs. The send dialog lists these part files, all ticked; untick a file to leave it out of the email. Files go in as attachments while the email stays under 25 MB; the rest are download links in the email that work for 7 days. The supplier's quote page lists every part file on each line, including any you left out of the email. A quote can also be entered directly, without a preceding RFQ, when you already have pricing to record.
++Most quotes are the response half of an RFQ. You send a purchasing RFQ to several suppliers, and each supplier's reply becomes its own supplier quote, all hanging off the same request. The RFQ email, and the email you send from a supplier quote, carry the files attached to the request and its lines, plus the part files you pick. The send dialog lists each part's original CAD file (the file you uploaded or pushed from CAD) and every file on the part's Files tab, such as drawing PDFs; only the files you tick are shared. Whether they start ticked is the **Attach Part Files Automatically** setting under Settings → Purchasing (on by default). Files go in as attachments while the email stays under 25 MB; the rest are download links in the email that work for 7 days. The supplier's quote page lists the same part files on each line. A quote can also be entered directly, without a preceding RFQ, when you already have pricing to record.
+ 
+ Either way the quote lives under a **supplier interaction**, the umbrella record that ties this supplier's quote, RFQ, and any resulting purchase order together so you can trace the whole exchange in one place.
+ 
+diff --git a/packages/database/src/swagger-docs-schema.ts b/packages/database/src/swagger-docs-schema.ts
+index 76974a0..40e8c13 100644
+--- a/packages/database/src/swagger-docs-schema.ts
++++ b/packages/database/src/swagger-docs-schema.ts
+@@ -72024,6 +72024,9 @@ export default {
+           {
+             $ref: "#/parameters/rowFilter.supplierQuote.externalLinkId"
+           },
++          {
++            $ref: "#/parameters/rowFilter.supplierQuote.sharedFilePaths"
++          },
+           {
+             $ref: "#/parameters/select"
+           },
+@@ -72161,6 +72164,9 @@ export default {
+           {
+             $ref: "#/parameters/rowFilter.supplierQuote.externalLinkId"
+           },
++          {
++            $ref: "#/parameters/rowFilter.supplierQuote.sharedFilePaths"
++          },
+           {
+             $ref: "#/parameters/preferReturn"
+           }
+@@ -72252,6 +72258,9 @@ export default {
+           {
+             $ref: "#/parameters/rowFilter.supplierQuote.externalLinkId"
+           },
++          {
++            $ref: "#/parameters/rowFilter.supplierQuote.sharedFilePaths"
++          },
+           {
+             $ref: "#/parameters/body.supplierQuote"
+           },
+@@ -116541,6 +116550,9 @@ export default {
+           {
+             $ref: "#/parameters/rowFilter.companySettings.requireCustomerContactEmail"
+           },
++          {
++            $ref: "#/parameters/rowFilter.companySettings.includeSupplierPartFiles"
++          },
+           {
+             $ref: "#/parameters/select"
+           },
+@@ -116876,6 +116888,9 @@ export default {
+           {
+             $ref: "#/parameters/rowFilter.companySettings.requireCustomerContactEmail"
+           },
++          {
++            $ref: "#/parameters/rowFilter.companySettings.includeSupplierPartFiles"
++          },
+           {
+             $ref: "#/parameters/preferReturn"
+           }
+@@ -117165,6 +117180,9 @@ export default {
+           {
+             $ref: "#/parameters/rowFilter.companySettings.requireCustomerContactEmail"
+           },
++          {
++            $ref: "#/parameters/rowFilter.companySettings.includeSupplierPartFiles"
++          },
+           {
+             $ref: "#/parameters/body.companySettings"
+           },
+@@ -168833,7 +168851,8 @@ export default {
+         "createdAt",
+         "createdBy",
+         "supplierInteractionId",
+-        "supplierQuoteType"
++        "supplierQuoteType",
++        "sharedFilePaths"
+       ],
+       properties: {
+         id: {
+@@ -168966,6 +168985,13 @@ export default {
+             "Note:\nThis is a Foreign Key to `externalLink.id`.<fk table='externalLink' column='id'/>",
+           format: "uuid",
+           type: "string"
++        },
++        sharedFilePaths: {
++          format: "text[]",
++          items: {
++            type: "string"
++          },
++          type: "array"
+         }
+       },
+       type: "object"
+@@ -190343,7 +190369,8 @@ export default {
+         "useCalendarWeeks",
+         "kanbanLabelSize",
+         "requireSupplierContactEmail",
+-        "requireCustomerContactEmail"
++        "requireCustomerContactEmail",
++        "includeSupplierPartFiles"
+       ],
+       properties: {
+         id: {
+@@ -190835,6 +190862,11 @@ export default {
+           default: false,
+           format: "boolean",
+           type: "boolean"
++        },
++        includeSupplierPartFiles: {
++          default: true,
++          format: "boolean",
++          type: "boolean"
+         }
+       },
+       type: "object"
+@@ -229369,6 +229401,12 @@ export default {
+       in: "query",
+       type: "string"
+     },
++    "rowFilter.supplierQuote.sharedFilePaths": {
++      name: "sharedFilePaths",
++      required: false,
++      in: "query",
++      type: "string"
++    },
+     "body.nonConformanceItem": {
+       name: "nonConformanceItem",
+       description: "nonConformanceItem",
+@@ -253710,6 +253748,12 @@ export default {
+       in: "query",
+       type: "string"
+     },
++    "rowFilter.companySettings.includeSupplierPartFiles": {
++      name: "includeSupplierPartFiles",
++      required: false,
++      in: "query",
++      type: "string"
++    },
+     "body.part": {
+       name: "part",
+       description: "part",
+diff --git a/packages/database/src/types.ts b/packages/database/src/types.ts
+index b10b86b..93c5e7c 100644
+--- a/packages/database/src/types.ts
++++ b/packages/database/src/types.ts
+@@ -8471,6 +8471,7 @@ export type Database = {
+           id: string
+           includeMaterialsOnTraveler: boolean
+           includeOperationsOnTraveler: boolean
++          includeSupplierPartFiles: boolean
+           incompletePickingListPolicy: string
+           inventoryJobCompletedNotificationGroup: string[]
+           inventoryShelfLife: Json
+@@ -8565,6 +8566,7 @@ export type Database = {
+           id: string
+           includeMaterialsOnTraveler?: boolean
+           includeOperationsOnTraveler?: boolean
++          includeSupplierPartFiles?: boolean
+           incompletePickingListPolicy?: string
+           inventoryJobCompletedNotificationGroup?: string[]
+           inventoryShelfLife?: Json
+@@ -8659,6 +8661,7 @@ export type Database = {
+           id?: string
+           includeMaterialsOnTraveler?: boolean
+           includeOperationsOnTraveler?: boolean
++          includeSupplierPartFiles?: boolean
+           incompletePickingListPolicy?: string
+           inventoryJobCompletedNotificationGroup?: string[]
+           inventoryShelfLife?: Json
+@@ -77084,6 +77087,7 @@ export type Database = {
+           internalNotes: Json | null
+           quotedDate: string
+           revisionId: number
++          sharedFilePaths: string[]
+           status: Database["public"]["Enums"]["supplierQuoteStatus"]
+           supplierContactId: string | null
+           supplierId: string
+@@ -77112,6 +77116,7 @@ export type Database = {
+           internalNotes?: Json | null
+           quotedDate?: string
+           revisionId?: number
++          sharedFilePaths?: string[]
+           status?: Database["public"]["Enums"]["supplierQuoteStatus"]
+           supplierContactId?: string | null
+           supplierId: string
+@@ -77140,6 +77145,7 @@ export type Database = {
+           internalNotes?: Json | null
+           quotedDate?: string
+           revisionId?: number
++          sharedFilePaths?: string[]
+           status?: Database["public"]["Enums"]["supplierQuoteStatus"]
+           supplierContactId?: string | null
+           supplierId?: string
+diff --git a/packages/database/supabase/migrations/20261105173214_supplier-part-files.sql b/packages/database/supabase/migrations/20261105173214_supplier-part-files.sql
+new file mode 100644
+index 0000000..674232f
+--- /dev/null
++++ b/packages/database/supabase/migrations/20261105173214_supplier-part-files.sql
+@@ -0,0 +1,14 @@
++-- Part files (a line item's model and the files on its Files tab) go to a
++-- supplier only when picked in the send dialog.
++--
++-- "includeSupplierPartFiles": whether the RFQ and supplier quote send dialogs
++-- start with every part file ticked. On by default: the RFQ email already
++-- attached each part's model.
++--
++-- "sharedFilePaths": the storage paths of the part files a supplier quote was
++-- sent with. Its share page lists only these.
++ALTER TABLE "companySettings"
++  ADD COLUMN IF NOT EXISTS "includeSupplierPartFiles" BOOLEAN NOT NULL DEFAULT true;
++
++ALTER TABLE "supplierQuote"
++  ADD COLUMN IF NOT EXISTS "sharedFilePaths" TEXT[] NOT NULL DEFAULT '{}';
+diff --git a/packages/jobs/manifests/schema.json b/packages/jobs/manifests/schema.json
+index a247b5c..cb6b742 100644
+--- a/packages/jobs/manifests/schema.json
++++ b/packages/jobs/manifests/schema.json
+@@ -1,11 +1,11 @@
+ {
+   "kind": "carbon-company-backup",
+   "version": 1,
+-  "schemaVersion": "20261105132043",
++  "schemaVersion": "20261105173214",
+   "sourceCompanyId": "schema-baseline",
+   "sourceCompanyGroupId": null,
+   "sourceCompanyName": null,
+-  "exportedAt": "2026-11-05T14:28:45.351Z",
++  "exportedAt": "2026-11-05T17:53:56.167Z",
+   "exportedBy": "schema-baseline",
+   "label": "schema baseline",
+   "includeStorage": "none",
+@@ -512,7 +512,8 @@
+         "serviceLaborCostRate",
+         "serviceLaborBillRate",
+         "requireSupplierContactEmail",
+-        "requireCustomerContactEmail"
++        "requireCustomerContactEmail",
++        "includeSupplierPartFiles"
+       ]
+     },
+     {
+@@ -8809,7 +8810,8 @@
+         "updatedBy",
+         "supplierInteractionId",
+         "supplierQuoteType",
+-        "externalLinkId"
++        "externalLinkId",
++        "sharedFilePaths"
+       ]
+     },
+     {
+diff --git a/packages/locale/locales/de/erp.po b/packages/locale/locales/de/erp.po
+index 934720d..dfb33b1 100644
+--- a/packages/locale/locales/de/erp.po
++++ b/packages/locale/locales/de/erp.po
+@@ -531,6 +531,11 @@ msgstr "{0} von {1} fertiggestellt"
+ msgid "{0} of {1} h"
+ msgstr "{0} von {1} h"
+ 
++#. placeholder {0}: ticked.length
++#. placeholder {1}: files.length
++msgid "{0} of {1} included"
++msgstr ""
++
+ #. placeholder {0}: mappingReadiness.mapped
+ #. placeholder {1}: mappingReadiness.required
+ msgid "{0} of {1} posting accounts mapped"
+@@ -957,10 +962,6 @@ msgstr "{hours} h"
+ msgid "{hours} h × {rate}"
+ msgstr "{hours} h × {rate}"
+ 
+-#. placeholder {0}: files.length
+-msgid "{included} of {0} included"
+-msgstr ""
+-
+ msgid "{inserted, plural, one {# part created} other {# parts created}}"
+ msgstr "{inserted, plural, one {# Teil erstellt} other {# Teile erstellt}}"
+ 
+@@ -4913,6 +4914,9 @@ msgstr "Datei anhängen"
+ msgid "Attach Job"
+ msgstr "Fertigungsauftrag anhängen"
+ 
++msgid "Attach Part Files Automatically"
++msgstr ""
++
+ msgid "Attachment"
+ msgstr "Anhang"
+ 
+@@ -8135,7 +8139,7 @@ msgstr "Konnte zugehörige Dokumente nicht laden. Aktualisieren Sie den Bereich,
+ msgid "Couldn't load the choices for this field."
+ msgstr "Die Auswahlmöglichkeiten für dieses Feld konnten nicht geladen werden."
+ 
+-msgid "Couldn't load the part files. All of them will be sent."
++msgid "Couldn't load the part files, so none will be sent."
+ msgstr ""
+ 
+ msgid "Couldn't load the provider's dimension targets — check the connection and reload."
+@@ -11851,6 +11855,12 @@ msgstr "Jede Position verbucht, was sie fakturiert."
+ msgid "Every match"
+ msgstr "Jede Übereinstimmung"
+ 
++msgid "Every part file starts ticked; untick any you don't want to send."
++msgstr ""
++
++msgid "Every part file starts unticked; tick the ones to send."
++msgstr ""
++
+ msgid "Every posted journal line in a period"
+ msgstr "Jede gebuchte Journalzeile in einem Zeitraum"
+ 
+@@ -20518,6 +20528,18 @@ msgstr "Teil-Feld"
+ msgid "Part files"
+ msgstr ""
+ 
++msgid "Part files are attached automatically"
++msgstr ""
++
++msgid "Part files are attached only when picked"
++msgstr ""
++
++msgid "Part files attached automatically"
++msgstr ""
++
++msgid "Part files attached only when picked"
++msgstr ""
++
+ msgid "Part ID"
+ msgstr "Teile-ID"
+ 
+@@ -25443,6 +25465,9 @@ msgstr "Absender-E-Mail"
+ msgid "Sender Name"
+ msgstr "Absendername"
+ 
++msgid "Sending an RFQ or a supplier quote lists each line item's model and the files on its Files tab, such as drawings. Only the files ticked there are attached to the email and shown on the supplier's quote page."
++msgstr ""
++
+ msgid "Sending defective units back to an earlier operation to be corrected instead of scrapping them."
+ msgstr "Defekte Einheiten zur Korrektur an einen früheren Arbeitsschritt zurückschicken, anstatt sie zu verschrotten."
+ 
+diff --git a/packages/locale/locales/en/erp.po b/packages/locale/locales/en/erp.po
+index 2b5f236..9494ab9 100644
+--- a/packages/locale/locales/en/erp.po
++++ b/packages/locale/locales/en/erp.po
+@@ -531,6 +531,11 @@ msgstr "{0} of {1} complete"
+ msgid "{0} of {1} h"
+ msgstr "{0} of {1} h"
+ 
++#. placeholder {0}: ticked.length
++#. placeholder {1}: files.length
++msgid "{0} of {1} included"
++msgstr "{0} of {1} included"
++
+ #. placeholder {0}: mappingReadiness.mapped
+ #. placeholder {1}: mappingReadiness.required
+ msgid "{0} of {1} posting accounts mapped"
+@@ -957,10 +962,6 @@ msgstr "{hours} h"
+ msgid "{hours} h × {rate}"
+ msgstr "{hours} h × {rate}"
+ 
+-#. placeholder {0}: files.length
+-msgid "{included} of {0} included"
+-msgstr "{included} of {0} included"
+-
+ msgid "{inserted, plural, one {# part created} other {# parts created}}"
+ msgstr "{inserted, plural, one {# part created} other {# parts created}}"
+ 
+@@ -4913,6 +4914,9 @@ msgstr "Attach File"
+ msgid "Attach Job"
+ msgstr "Attach Job"
+ 
++msgid "Attach Part Files Automatically"
++msgstr "Attach Part Files Automatically"
++
+ msgid "Attachment"
+ msgstr "Attachment"
+ 
+@@ -8135,8 +8139,8 @@ msgstr "Couldn't load related documents. Refresh before creating a new one to av
+ msgid "Couldn't load the choices for this field."
+ msgstr "Couldn't load the choices for this field."
+ 
+-msgid "Couldn't load the part files. All of them will be sent."
+-msgstr "Couldn't load the part files. All of them will be sent."
++msgid "Couldn't load the part files, so none will be sent."
++msgstr "Couldn't load the part files, so none will be sent."
+ 
+ msgid "Couldn't load the provider's dimension targets — check the connection and reload."
+ msgstr "Couldn't load the provider's dimension targets — check the connection and reload."
+@@ -11851,6 +11855,12 @@ msgstr "Every line recognizes what it bills."
+ msgid "Every match"
+ msgstr "Every match"
+ 
++msgid "Every part file starts ticked; untick any you don't want to send."
++msgstr "Every part file starts ticked; untick any you don't want to send."
++
++msgid "Every part file starts unticked; tick the ones to send."
++msgstr "Every part file starts unticked; tick the ones to send."
++
+ msgid "Every posted journal line in a period"
+ msgstr "Every posted journal line in a period"
+ 
+@@ -20518,6 +20528,18 @@ msgstr "Part field"
+ msgid "Part files"
+ msgstr "Part files"
+ 
++msgid "Part files are attached automatically"
++msgstr "Part files are attached automatically"
++
++msgid "Part files are attached only when picked"
++msgstr "Part files are attached only when picked"
++
++msgid "Part files attached automatically"
++msgstr "Part files attached automatically"
++
++msgid "Part files attached only when picked"
++msgstr "Part files attached only when picked"
++
+ msgid "Part ID"
+ msgstr "Part ID"
+ 
+@@ -25443,6 +25465,9 @@ msgstr "Sender Email"
+ msgid "Sender Name"
+ msgstr "Sender Name"
+ 
++msgid "Sending an RFQ or a supplier quote lists each line item's model and the files on its Files tab, such as drawings. Only the files ticked there are attached to the email and shown on the supplier's quote page."
++msgstr "Sending an RFQ or a supplier quote lists each line item's model and the files on its Files tab, such as drawings. Only the files ticked there are attached to the email and shown on the supplier's quote page."
++
+ msgid "Sending defective units back to an earlier operation to be corrected instead of scrapping them."
+ msgstr "Sending defective units back to an earlier operation to be corrected instead of scrapping them."
+ 
+diff --git a/packages/locale/locales/es/erp.po b/packages/locale/locales/es/erp.po
+index 1ca992a..1d7a084 100644
+--- a/packages/locale/locales/es/erp.po
++++ b/packages/locale/locales/es/erp.po
+@@ -531,6 +531,11 @@ msgstr "{0} de {1} completado"
+ msgid "{0} of {1} h"
+ msgstr "{0} de {1} h"
+ 
++#. placeholder {0}: ticked.length
++#. placeholder {1}: files.length
++msgid "{0} of {1} included"
++msgstr ""
++
+ #. placeholder {0}: mappingReadiness.mapped
+ #. placeholder {1}: mappingReadiness.required
+ msgid "{0} of {1} posting accounts mapped"
+@@ -957,10 +962,6 @@ msgstr "{hours} h"
+ msgid "{hours} h × {rate}"
+ msgstr "{hours} h × {rate}"
+ 
+-#. placeholder {0}: files.length
+-msgid "{included} of {0} included"
+-msgstr ""
+-
+ msgid "{inserted, plural, one {# part created} other {# parts created}}"
+ msgstr "{inserted, plural, one {# pieza creada} other {# piezas creadas}}"
+ 
+@@ -4913,6 +4914,9 @@ msgstr "Adjuntar archivo"
+ msgid "Attach Job"
+ msgstr "Adjuntar orden de trabajo"
+ 
++msgid "Attach Part Files Automatically"
++msgstr ""
++
+ msgid "Attachment"
+ msgstr "Adjunto"
+ 
+@@ -8135,7 +8139,7 @@ msgstr "No se pudieron cargar los documentos relacionados. Actualice antes de cr
+ msgid "Couldn't load the choices for this field."
+ msgstr "No se pudieron cargar las opciones para este campo."
+ 
+-msgid "Couldn't load the part files. All of them will be sent."
++msgid "Couldn't load the part files, so none will be sent."
+ msgstr ""
+ 
+ msgid "Couldn't load the provider's dimension targets — check the connection and reload."
+@@ -11851,6 +11855,12 @@ msgstr "Cada línea reconoce lo que factura."
+ msgid "Every match"
+ msgstr "Cada coincidencia"
+ 
++msgid "Every part file starts ticked; untick any you don't want to send."
++msgstr ""
++
++msgid "Every part file starts unticked; tick the ones to send."
++msgstr ""
++
+ msgid "Every posted journal line in a period"
+ msgstr "Cada línea de asiento contabilizada en un período"
+ 
+@@ -20518,6 +20528,18 @@ msgstr "Campo de pieza"
+ msgid "Part files"
+ msgstr ""
+ 
++msgid "Part files are attached automatically"
++msgstr ""
++
++msgid "Part files are attached only when picked"
++msgstr ""
++
++msgid "Part files attached automatically"
++msgstr ""
++
++msgid "Part files attached only when picked"
++msgstr ""
++
+ msgid "Part ID"
+ msgstr "ID de Pieza"
+ 
+@@ -25443,6 +25465,9 @@ msgstr "Correo del remitente"
+ msgid "Sender Name"
+ msgstr "Nombre del remitente"
+ 
++msgid "Sending an RFQ or a supplier quote lists each line item's model and the files on its Files tab, such as drawings. Only the files ticked there are attached to the email and shown on the supplier's quote page."
++msgstr ""
++
+ msgid "Sending defective units back to an earlier operation to be corrected instead of scrapping them."
+ msgstr "Envío de unidades defectuosas a una operación anterior para ser corregidas en lugar de desechadas."
+ 
+diff --git a/packages/locale/locales/fr/erp.po b/packages/locale/locales/fr/erp.po
+index cc13454..8f7fa52 100644
+--- a/packages/locale/locales/fr/erp.po
++++ b/packages/locale/locales/fr/erp.po
+@@ -531,6 +531,11 @@ msgstr "{0} sur {1} terminés"
+ msgid "{0} of {1} h"
+ msgstr "{0} sur {1} h"
+ 
++#. placeholder {0}: ticked.length
++#. placeholder {1}: files.length
++msgid "{0} of {1} included"
++msgstr ""
++
+ #. placeholder {0}: mappingReadiness.mapped
+ #. placeholder {1}: mappingReadiness.required
+ msgid "{0} of {1} posting accounts mapped"
+@@ -957,10 +962,6 @@ msgstr "{hours} h"
+ msgid "{hours} h × {rate}"
+ msgstr "{hours} h × {rate}"
+ 
+-#. placeholder {0}: files.length
+-msgid "{included} of {0} included"
+-msgstr ""
+-
+ msgid "{inserted, plural, one {# part created} other {# parts created}}"
+ msgstr "{inserted, plural, one {# pièce créée} other {# pièces créées}}"
+ 
+@@ -4913,6 +4914,9 @@ msgstr "Joindre un fichier"
+ msgid "Attach Job"
+ msgstr "Rattacher un ordre de fabrication"
+ 
++msgid "Attach Part Files Automatically"
++msgstr ""
++
+ msgid "Attachment"
+ msgstr "Pièce jointe"
+ 
+@@ -8135,7 +8139,7 @@ msgstr "Impossible de charger les documents associés. Actualisez avant de crée
+ msgid "Couldn't load the choices for this field."
+ msgstr "Impossible de charger les choix pour ce champ."
+ 
+-msgid "Couldn't load the part files. All of them will be sent."
++msgid "Couldn't load the part files, so none will be sent."
+ msgstr ""
+ 
+ msgid "Couldn't load the provider's dimension targets — check the connection and reload."
+@@ -11851,6 +11855,12 @@ msgstr "Chaque ligne reconnaît ce qu'elle facture."
+ msgid "Every match"
+ msgstr "Chaque correspondance"
+ 
++msgid "Every part file starts ticked; untick any you don't want to send."
++msgstr ""
++
++msgid "Every part file starts unticked; tick the ones to send."
++msgstr ""
++
+ msgid "Every posted journal line in a period"
+ msgstr "Chaque ligne d'écriture comptabilisée sur une période"
+ 
+@@ -20518,6 +20528,18 @@ msgstr "Champ pièce"
+ msgid "Part files"
+ msgstr ""
+ 
++msgid "Part files are attached automatically"
++msgstr ""
++
++msgid "Part files are attached only when picked"
++msgstr ""
++
++msgid "Part files attached automatically"
++msgstr ""
++
++msgid "Part files attached only when picked"
++msgstr ""
++
+ msgid "Part ID"
+ msgstr "ID de pièce"
+ 
+@@ -25443,6 +25465,9 @@ msgstr "Email de l'expéditeur"
+ msgid "Sender Name"
+ msgstr "Nom de l'expéditeur"
+ 
++msgid "Sending an RFQ or a supplier quote lists each line item's model and the files on its Files tab, such as drawings. Only the files ticked there are attached to the email and shown on the supplier's quote page."
++msgstr ""
++
+ msgid "Sending defective units back to an earlier operation to be corrected instead of scrapping them."
+ msgstr "Renvoi des unités défectueuses à une opération antérieure pour correction au lieu d'être mises au rebut."
+ 
+diff --git a/packages/locale/locales/hi/erp.po b/packages/locale/locales/hi/erp.po
+index 823c6c1..0d98a59 100644
+--- a/packages/locale/locales/hi/erp.po
++++ b/packages/locale/locales/hi/erp.po
+@@ -531,6 +531,11 @@ msgstr "{1} में से {0} पूर्ण"
+ msgid "{0} of {1} h"
+ msgstr "{0} में से {1} h"
+ 
++#. placeholder {0}: ticked.length
++#. placeholder {1}: files.length
++msgid "{0} of {1} included"
++msgstr ""
++
+ #. placeholder {0}: mappingReadiness.mapped
+ #. placeholder {1}: mappingReadiness.required
+ msgid "{0} of {1} posting accounts mapped"
+@@ -957,10 +962,6 @@ msgstr "{hours} घं"
+ msgid "{hours} h × {rate}"
+ msgstr "{hours} घंटे × {rate}"
+ 
+-#. placeholder {0}: files.length
+-msgid "{included} of {0} included"
+-msgstr ""
+-
+ msgid "{inserted, plural, one {# part created} other {# parts created}}"
+ msgstr "{inserted, plural, one {# पार्ट बनाया गया} other {# पार्ट्स बनाए गए}}"
+ 
+@@ -4913,6 +4914,9 @@ msgstr "फ़ाइल संलग्न करें"
+ msgid "Attach Job"
+ msgstr "जॉब संलग्न करें"
+ 
++msgid "Attach Part Files Automatically"
++msgstr ""
++
+ msgid "Attachment"
+ msgstr "अनुलग्नक"
+ 
+@@ -8135,7 +8139,7 @@ msgstr "संबंधित दस्तावेज़ लोड नहीं
+ msgid "Couldn't load the choices for this field."
+ msgstr "इस फ़ील्ड के लिए विकल्प लोड नहीं किए जा सके।"
+ 
+-msgid "Couldn't load the part files. All of them will be sent."
++msgid "Couldn't load the part files, so none will be sent."
+ msgstr ""
+ 
+ msgid "Couldn't load the provider's dimension targets — check the connection and reload."
+@@ -11851,6 +11855,12 @@ msgstr "प्रत्येक पंक्ति जो बिल करत
+ msgid "Every match"
+ msgstr "हर मेल"
+ 
++msgid "Every part file starts ticked; untick any you don't want to send."
++msgstr ""
++
++msgid "Every part file starts unticked; tick the ones to send."
++msgstr ""
++
+ msgid "Every posted journal line in a period"
+ msgstr "किसी अवधि की प्रत्येक पोस्ट की गई जर्नल पंक्ति"
+ 
+@@ -20518,6 +20528,18 @@ msgstr "पार्ट फील्ड"
+ msgid "Part files"
+ msgstr ""
+ 
++msgid "Part files are attached automatically"
++msgstr ""
++
++msgid "Part files are attached only when picked"
++msgstr ""
++
++msgid "Part files attached automatically"
++msgstr ""
++
++msgid "Part files attached only when picked"
++msgstr ""
++
+ msgid "Part ID"
+ msgstr "पार्ट आईडी"
+ 
+@@ -25443,6 +25465,9 @@ msgstr "भेजने वाले का ईमेल"
+ msgid "Sender Name"
+ msgstr "भेजने वाले का नाम"
+ 
++msgid "Sending an RFQ or a supplier quote lists each line item's model and the files on its Files tab, such as drawings. Only the files ticked there are attached to the email and shown on the supplier's quote page."
++msgstr ""
++
+ msgid "Sending defective units back to an earlier operation to be corrected instead of scrapping them."
+ msgstr "दोषपूर्ण इकाइयों को उन्हें स्क्रैप करने के बजाय सुधारने के लिए पहली ऑपरेशन में वापस भेजना।"
+ 
+diff --git a/packages/locale/locales/it/erp.po b/packages/locale/locales/it/erp.po
+index cf8327d..910ec0e 100644
+--- a/packages/locale/locales/it/erp.po
++++ b/packages/locale/locales/it/erp.po
+@@ -531,6 +531,11 @@ msgstr "{0} di {1} completate"
+ msgid "{0} of {1} h"
+ msgstr "{0} di {1} h"
+ 
++#. placeholder {0}: ticked.length
++#. placeholder {1}: files.length
++msgid "{0} of {1} included"
++msgstr ""
++
+ #. placeholder {0}: mappingReadiness.mapped
+ #. placeholder {1}: mappingReadiness.required
+ msgid "{0} of {1} posting accounts mapped"
+@@ -957,10 +962,6 @@ msgstr "{hours} h"
+ msgid "{hours} h × {rate}"
+ msgstr "{hours} h × {rate}"
+ 
+-#. placeholder {0}: files.length
+-msgid "{included} of {0} included"
+-msgstr ""
+-
+ msgid "{inserted, plural, one {# part created} other {# parts created}}"
+ msgstr "{inserted, plural, one {# componente creato} other {# componenti creati}}"
+ 
+@@ -4913,6 +4914,9 @@ msgstr "Allega File"
+ msgid "Attach Job"
+ msgstr "Allega Ordine di produzione"
+ 
++msgid "Attach Part Files Automatically"
++msgstr ""
++
+ msgid "Attachment"
+ msgstr "Allegato"
+ 
+@@ -8135,7 +8139,7 @@ msgstr "Impossibile caricare i documenti correlati. Aggiorna prima di crearne un
+ msgid "Couldn't load the choices for this field."
+ msgstr "Impossibile caricare le scelte per questo campo."
+ 
+-msgid "Couldn't load the part files. All of them will be sent."
++msgid "Couldn't load the part files, so none will be sent."
+ msgstr ""
+ 
+ msgid "Couldn't load the provider's dimension targets — check the connection and reload."
+@@ -11851,6 +11855,12 @@ msgstr "Ogni riga riconosce quello che fattura."
+ msgid "Every match"
+ msgstr "Ogni corrispondenza"
+ 
++msgid "Every part file starts ticked; untick any you don't want to send."
++msgstr ""
++
++msgid "Every part file starts unticked; tick the ones to send."
++msgstr ""
++
+ msgid "Every posted journal line in a period"
+ msgstr "Ogni riga di registrazione contabilizzata in un periodo"
+ 
+@@ -20518,6 +20528,18 @@ msgstr "Campo componente"
+ msgid "Part files"
+ msgstr ""
+ 
++msgid "Part files are attached automatically"
++msgstr ""
++
++msgid "Part files are attached only when picked"
++msgstr ""
++
++msgid "Part files attached automatically"
++msgstr ""
++
++msgid "Part files attached only when picked"
++msgstr ""
++
+ msgid "Part ID"
+ msgstr "ID Parte"
+ 
+@@ -25443,6 +25465,9 @@ msgstr "Email del mittente"
+ msgid "Sender Name"
+ msgstr "Nome del mittente"
+ 
++msgid "Sending an RFQ or a supplier quote lists each line item's model and the files on its Files tab, such as drawings. Only the files ticked there are attached to the email and shown on the supplier's quote page."
++msgstr ""
++
+ msgid "Sending defective units back to an earlier operation to be corrected instead of scrapping them."
+ msgstr "Invio di unità difettose a un'operazione precedente per la correzione anziché lo scarto."
+ 
+diff --git a/packages/locale/locales/ja/erp.po b/packages/locale/locales/ja/erp.po
+index b25fbbf..75465e6 100644
+--- a/packages/locale/locales/ja/erp.po
++++ b/packages/locale/locales/ja/erp.po
+@@ -531,6 +531,11 @@ msgstr "{0}/{1}完了"
+ msgid "{0} of {1} h"
+ msgstr "{0} / {1} h"
+ 
++#. placeholder {0}: ticked.length
++#. placeholder {1}: files.length
++msgid "{0} of {1} included"
++msgstr ""
++
+ #. placeholder {0}: mappingReadiness.mapped
+ #. placeholder {1}: mappingReadiness.required
+ msgid "{0} of {1} posting accounts mapped"
+@@ -957,10 +962,6 @@ msgstr "{hours}時間"
+ msgid "{hours} h × {rate}"
+ msgstr "{hours} h × {rate}"
+ 
+-#. placeholder {0}: files.length
+-msgid "{included} of {0} included"
+-msgstr ""
+-
+ msgid "{inserted, plural, one {# part created} other {# parts created}}"
+ msgstr "{inserted, plural, one {# 部品を作成} other {# 部品を作成}}"
+ 
+@@ -4913,6 +4914,9 @@ msgstr "ファイルを添付"
+ msgid "Attach Job"
+ msgstr "製造指図を添付"
+ 
++msgid "Attach Part Files Automatically"
++msgstr ""
++
+ msgid "Attachment"
+ msgstr "添付ファイル"
+ 
+@@ -8135,7 +8139,7 @@ msgstr "関連ドキュメントを読み込めませんでした。新しいも
+ msgid "Couldn't load the choices for this field."
+ msgstr "このフィールドの選択肢を読み込めませんでした。"
+ 
+-msgid "Couldn't load the part files. All of them will be sent."
++msgid "Couldn't load the part files, so none will be sent."
+ msgstr ""
+ 
+ msgid "Couldn't load the provider's dimension targets — check the connection and reload."
+@@ -11851,6 +11855,12 @@ msgstr "すべての明細は請求する金額を認識しています。"
+ msgid "Every match"
+ msgstr "すべてのマッチ"
+ 
++msgid "Every part file starts ticked; untick any you don't want to send."
++msgstr ""
++
++msgid "Every part file starts unticked; tick the ones to send."
++msgstr ""
++
+ msgid "Every posted journal line in a period"
+ msgstr "期間内のすべての転記済み仕訳明細"
+ 
+@@ -20518,6 +20528,18 @@ msgstr "部品フィールド"
+ msgid "Part files"
+ msgstr ""
+ 
++msgid "Part files are attached automatically"
++msgstr ""
++
++msgid "Part files are attached only when picked"
++msgstr ""
++
++msgid "Part files attached automatically"
++msgstr ""
++
++msgid "Part files attached only when picked"
++msgstr ""
++
+ msgid "Part ID"
+ msgstr "部品ID"
+ 
+@@ -25443,6 +25465,9 @@ msgstr "送信者メールアドレス"
+ msgid "Sender Name"
+ msgstr "送信者名"
+ 
++msgid "Sending an RFQ or a supplier quote lists each line item's model and the files on its Files tab, such as drawings. Only the files ticked there are attached to the email and shown on the supplier's quote page."
++msgstr ""
++
+ msgid "Sending defective units back to an earlier operation to be corrected instead of scrapping them."
+ msgstr "不良ユニットをスクラップするのではなく、以前の操作に戻して修正する。"
+ 
+diff --git a/packages/locale/locales/ko/erp.po b/packages/locale/locales/ko/erp.po
+index 91debfe..58dadc3 100644
+--- a/packages/locale/locales/ko/erp.po
++++ b/packages/locale/locales/ko/erp.po
+@@ -531,6 +531,11 @@ msgstr "{0}/{1} 완료됨"
+ msgid "{0} of {1} h"
+ msgstr "{0}/{1} h"
+ 
++#. placeholder {0}: ticked.length
++#. placeholder {1}: files.length
++msgid "{0} of {1} included"
++msgstr ""
++
+ #. placeholder {0}: mappingReadiness.mapped
+ #. placeholder {1}: mappingReadiness.required
+ msgid "{0} of {1} posting accounts mapped"
+@@ -957,10 +962,6 @@ msgstr "{hours}시간"
+ msgid "{hours} h × {rate}"
+ msgstr "{hours}시간 × {rate}"
+ 
+-#. placeholder {0}: files.length
+-msgid "{included} of {0} included"
+-msgstr ""
+-
+ msgid "{inserted, plural, one {# part created} other {# parts created}}"
+ msgstr "{inserted, plural, one {# 부품 생성} other {# 부품 생성}}"
+ 
+@@ -4913,6 +4914,9 @@ msgstr "파일 첨부"
+ msgid "Attach Job"
+ msgstr "작업 지시 첨부"
+ 
++msgid "Attach Part Files Automatically"
++msgstr ""
++
+ msgid "Attachment"
+ msgstr "첨부 파일"
+ 
+@@ -8135,7 +8139,7 @@ msgstr "관련 문서를 로드할 수 없습니다. 새 문서를 생성하기
+ msgid "Couldn't load the choices for this field."
+ msgstr "이 필드의 선택 항목을 로드할 수 없습니다."
+ 
+-msgid "Couldn't load the part files. All of them will be sent."
++msgid "Couldn't load the part files, so none will be sent."
+ msgstr ""
+ 
+ msgid "Couldn't load the provider's dimension targets — check the connection and reload."
+@@ -11851,6 +11855,12 @@ msgstr "모든 라인이 청구한 것을 인식합니다."
+ msgid "Every match"
+ msgstr "모든 일치"
+ 
++msgid "Every part file starts ticked; untick any you don't want to send."
++msgstr ""
++
++msgid "Every part file starts unticked; tick the ones to send."
++msgstr ""
++
+ msgid "Every posted journal line in a period"
+ msgstr "기간 내 전기된 모든 분개 라인"
+ 
+@@ -20518,6 +20528,18 @@ msgstr "부품 필드"
+ msgid "Part files"
+ msgstr ""
+ 
++msgid "Part files are attached automatically"
++msgstr ""
++
++msgid "Part files are attached only when picked"
++msgstr ""
++
++msgid "Part files attached automatically"
++msgstr ""
++
++msgid "Part files attached only when picked"
++msgstr ""
++
+ msgid "Part ID"
+ msgstr "품목 ID"
+ 
+@@ -25443,6 +25465,9 @@ msgstr "보낸이 이메일"
+ msgid "Sender Name"
+ msgstr "보낸이 이름"
+ 
++msgid "Sending an RFQ or a supplier quote lists each line item's model and the files on its Files tab, such as drawings. Only the files ticked there are attached to the email and shown on the supplier's quote page."
++msgstr ""
++
+ msgid "Sending defective units back to an earlier operation to be corrected instead of scrapping them."
+ msgstr "불량 유닛을 폐기하는 대신 이전 공정작업으로 되돌려 수정하는 것입니다."
+ 
+diff --git a/packages/locale/locales/pl/erp.po b/packages/locale/locales/pl/erp.po
+index 643ca90..293de5f 100644
+--- a/packages/locale/locales/pl/erp.po
++++ b/packages/locale/locales/pl/erp.po
+@@ -531,6 +531,11 @@ msgstr "{0} z {1} zakończone"
+ msgid "{0} of {1} h"
+ msgstr "{0} z {1} h"
+ 
++#. placeholder {0}: ticked.length
++#. placeholder {1}: files.length
++msgid "{0} of {1} included"
++msgstr ""
++
+ #. placeholder {0}: mappingReadiness.mapped
+ #. placeholder {1}: mappingReadiness.required
+ msgid "{0} of {1} posting accounts mapped"
+@@ -957,10 +962,6 @@ msgstr "{hours} h"
+ msgid "{hours} h × {rate}"
+ msgstr "{hours} h × {rate}"
+ 
+-#. placeholder {0}: files.length
+-msgid "{included} of {0} included"
+-msgstr ""
+-
+ msgid "{inserted, plural, one {# part created} other {# parts created}}"
+ msgstr "{inserted, plural, one {# część utworzona} other {# części utworzone}}"
+ 
+@@ -4913,6 +4914,9 @@ msgstr "Dolacz plik"
+ msgid "Attach Job"
+ msgstr "Załącz zlecenie produkcyjne"
+ 
++msgid "Attach Part Files Automatically"
++msgstr ""
++
+ msgid "Attachment"
+ msgstr "Załącznik"
+ 
+@@ -8135,7 +8139,7 @@ msgstr "Nie można załadować powiązanych dokumentów. Odśwież przed utworze
+ msgid "Couldn't load the choices for this field."
+ msgstr "Nie można było załadować opcji dla tego pola."
+ 
+-msgid "Couldn't load the part files. All of them will be sent."
++msgid "Couldn't load the part files, so none will be sent."
+ msgstr ""
+ 
+ msgid "Couldn't load the provider's dimension targets — check the connection and reload."
+@@ -11851,6 +11855,12 @@ msgstr "Każda Pozycja ujmuje to, co faktury."
+ msgid "Every match"
+ msgstr "Każde dopasowanie"
+ 
++msgid "Every part file starts ticked; untick any you don't want to send."
++msgstr ""
++
++msgid "Every part file starts unticked; tick the ones to send."
++msgstr ""
++
+ msgid "Every posted journal line in a period"
+ msgstr "Każdy zaksięgowany wiersz dziennika w okresie"
+ 
+@@ -20518,6 +20528,18 @@ msgstr "Pole Część"
+ msgid "Part files"
+ msgstr ""
+ 
++msgid "Part files are attached automatically"
++msgstr ""
++
++msgid "Part files are attached only when picked"
++msgstr ""
++
++msgid "Part files attached automatically"
++msgstr ""
++
++msgid "Part files attached only when picked"
++msgstr ""
++
+ msgid "Part ID"
+ msgstr "Identyfikator części"
+ 
+@@ -25443,6 +25465,9 @@ msgstr "Email nadawcy"
+ msgid "Sender Name"
+ msgstr "Nazwa nadawcy"
+ 
++msgid "Sending an RFQ or a supplier quote lists each line item's model and the files on its Files tab, such as drawings. Only the files ticked there are attached to the email and shown on the supplier's quote page."
++msgstr ""
++
+ msgid "Sending defective units back to an earlier operation to be corrected instead of scrapping them."
+ msgstr "Odesłanie uszkodzonych jednostek do wcześniejszej operacji do poprawy zamiast ich złomowania."
+ 
+diff --git a/packages/locale/locales/pt/erp.po b/packages/locale/locales/pt/erp.po
+index e11b3f8..15017f0 100644
+--- a/packages/locale/locales/pt/erp.po
++++ b/packages/locale/locales/pt/erp.po
+@@ -531,6 +531,11 @@ msgstr "{0} de {1} concluído"
+ msgid "{0} of {1} h"
+ msgstr "{0} de {1} h"
+ 
++#. placeholder {0}: ticked.length
++#. placeholder {1}: files.length
++msgid "{0} of {1} included"
++msgstr ""
++
+ #. placeholder {0}: mappingReadiness.mapped
+ #. placeholder {1}: mappingReadiness.required
+ msgid "{0} of {1} posting accounts mapped"
+@@ -957,10 +962,6 @@ msgstr "{hours} h"
+ msgid "{hours} h × {rate}"
+ msgstr "{hours} h × {rate}"
+ 
+-#. placeholder {0}: files.length
+-msgid "{included} of {0} included"
+-msgstr ""
+-
+ msgid "{inserted, plural, one {# part created} other {# parts created}}"
+ msgstr "{inserted, plural, one {# peça criada} other {# peças criadas}}"
+ 
+@@ -4913,6 +4914,9 @@ msgstr "Anexar Arquivo"
+ msgid "Attach Job"
+ msgstr "Anexar Ordem de Produção"
+ 
++msgid "Attach Part Files Automatically"
++msgstr ""
++
+ msgid "Attachment"
+ msgstr "Anexo"
+ 
+@@ -8135,7 +8139,7 @@ msgstr "Não foi possível carregar os documentos relacionados. Atualize antes d
+ msgid "Couldn't load the choices for this field."
+ msgstr "Não foi possível carregar as opções para este campo."
+ 
+-msgid "Couldn't load the part files. All of them will be sent."
++msgid "Couldn't load the part files, so none will be sent."
+ msgstr ""
+ 
+ msgid "Couldn't load the provider's dimension targets — check the connection and reload."
+@@ -11851,6 +11855,12 @@ msgstr "Todas as linhas reconhecem o que elas faturam."
+ msgid "Every match"
+ msgstr "Cada correspondência"
+ 
++msgid "Every part file starts ticked; untick any you don't want to send."
++msgstr ""
++
++msgid "Every part file starts unticked; tick the ones to send."
++msgstr ""
++
+ msgid "Every posted journal line in a period"
+ msgstr "Cada linha de lançamento contabilizada em um período"
+ 
+@@ -20518,6 +20528,18 @@ msgstr "Campo Peça"
+ msgid "Part files"
+ msgstr ""
+ 
++msgid "Part files are attached automatically"
++msgstr ""
++
++msgid "Part files are attached only when picked"
++msgstr ""
++
++msgid "Part files attached automatically"
++msgstr ""
++
++msgid "Part files attached only when picked"
++msgstr ""
++
+ msgid "Part ID"
+ msgstr "ID da Peça"
+ 
+@@ -25443,6 +25465,9 @@ msgstr "Email do Remetente"
+ msgid "Sender Name"
+ msgstr "Nome do Remetente"
+ 
++msgid "Sending an RFQ or a supplier quote lists each line item's model and the files on its Files tab, such as drawings. Only the files ticked there are attached to the email and shown on the supplier's quote page."
++msgstr ""
++
+ msgid "Sending defective units back to an earlier operation to be corrected instead of scrapping them."
+ msgstr "Envio de unidades com defeito de volta para uma operação anterior para correção em vez de sucata."
+ 
+diff --git a/packages/locale/locales/ru/erp.po b/packages/locale/locales/ru/erp.po
+index 60c6343..a32a19c 100644
+--- a/packages/locale/locales/ru/erp.po
++++ b/packages/locale/locales/ru/erp.po
+@@ -531,6 +531,11 @@ msgstr "{0} из {1} завершено"
+ msgid "{0} of {1} h"
+ msgstr "{0} из {1} ч"
+ 
++#. placeholder {0}: ticked.length
++#. placeholder {1}: files.length
++msgid "{0} of {1} included"
++msgstr ""
++
+ #. placeholder {0}: mappingReadiness.mapped
+ #. placeholder {1}: mappingReadiness.required
+ msgid "{0} of {1} posting accounts mapped"
+@@ -957,10 +962,6 @@ msgstr "{hours} ч"
+ msgid "{hours} h × {rate}"
+ msgstr "{hours} h × {rate}"
+ 
+-#. placeholder {0}: files.length
+-msgid "{included} of {0} included"
+-msgstr ""
+-
+ msgid "{inserted, plural, one {# part created} other {# parts created}}"
+ msgstr "{inserted, plural, one {# деталь создана} other {# детали созданы}}"
+ 
+@@ -4913,6 +4914,9 @@ msgstr "Прикрепить файл"
+ msgid "Attach Job"
+ msgstr "Прикрепить производственный заказ"
+ 
++msgid "Attach Part Files Automatically"
++msgstr ""
++
+ msgid "Attachment"
+ msgstr "Вложение"
+ 
+@@ -8135,7 +8139,7 @@ msgstr "Не удалось загрузить связанные докумен
+ msgid "Couldn't load the choices for this field."
+ msgstr "Не удалось загрузить варианты для этого поля."
+ 
+-msgid "Couldn't load the part files. All of them will be sent."
++msgid "Couldn't load the part files, so none will be sent."
+ msgstr ""
+ 
+ msgid "Couldn't load the provider's dimension targets — check the connection and reload."
+@@ -11851,6 +11855,12 @@ msgstr "Каждая строка признает выставленную су
+ msgid "Every match"
+ msgstr "Каждое совпадение"
+ 
++msgid "Every part file starts ticked; untick any you don't want to send."
++msgstr ""
++
++msgid "Every part file starts unticked; tick the ones to send."
++msgstr ""
++
+ msgid "Every posted journal line in a period"
+ msgstr "Все проведённые строки журнала за период"
+ 
+@@ -20518,6 +20528,18 @@ msgstr "Поле детали"
+ msgid "Part files"
+ msgstr ""
+ 
++msgid "Part files are attached automatically"
++msgstr ""
++
++msgid "Part files are attached only when picked"
++msgstr ""
++
++msgid "Part files attached automatically"
++msgstr ""
++
++msgid "Part files attached only when picked"
++msgstr ""
++
+ msgid "Part ID"
+ msgstr "ID детали"
+ 
+@@ -25443,6 +25465,9 @@ msgstr "Email отправителя"
+ msgid "Sender Name"
+ msgstr "Имя отправителя"
+ 
++msgid "Sending an RFQ or a supplier quote lists each line item's model and the files on its Files tab, such as drawings. Only the files ticked there are attached to the email and shown on the supplier's quote page."
++msgstr ""
++
+ msgid "Sending defective units back to an earlier operation to be corrected instead of scrapping them."
+ msgstr "Отправка дефектных единиц на более раннюю операцию для исправления вместо их утилизации."
+ 
+diff --git a/packages/locale/locales/tr/erp.po b/packages/locale/locales/tr/erp.po
+index 3c7cec5..cd9c57b 100644
+--- a/packages/locale/locales/tr/erp.po
++++ b/packages/locale/locales/tr/erp.po
+@@ -531,6 +531,11 @@ msgstr "{0}/{1} tamamlandı"
+ msgid "{0} of {1} h"
+ msgstr "{0} / {1} h"
+ 
++#. placeholder {0}: ticked.length
++#. placeholder {1}: files.length
++msgid "{0} of {1} included"
++msgstr ""
++
+ #. placeholder {0}: mappingReadiness.mapped
+ #. placeholder {1}: mappingReadiness.required
+ msgid "{0} of {1} posting accounts mapped"
+@@ -957,10 +962,6 @@ msgstr "{hours} s"
+ msgid "{hours} h × {rate}"
+ msgstr "{hours} s × {rate}"
+ 
+-#. placeholder {0}: files.length
+-msgid "{included} of {0} included"
+-msgstr ""
+-
+ msgid "{inserted, plural, one {# part created} other {# parts created}}"
+ msgstr "{inserted, plural, one {# parça oluşturuldu} other {# parça oluşturuldu}}"
+ 
+@@ -4913,6 +4914,9 @@ msgstr "Dosya Ekle"
+ msgid "Attach Job"
+ msgstr "İş Emrini Bağla"
+ 
++msgid "Attach Part Files Automatically"
++msgstr ""
++
+ msgid "Attachment"
+ msgstr "Ek"
+ 
+@@ -8135,7 +8139,7 @@ msgstr "İlgili belgeler yüklenemedi. Yinelemelerden kaçınmak için yeni bir
+ msgid "Couldn't load the choices for this field."
+ msgstr "Bu alan için seçenekler yüklenemedi."
+ 
+-msgid "Couldn't load the part files. All of them will be sent."
++msgid "Couldn't load the part files, so none will be sent."
+ msgstr ""
+ 
+ msgid "Couldn't load the provider's dimension targets — check the connection and reload."
+@@ -11851,6 +11855,12 @@ msgstr "Her satır faturaladığı şeyi muhasebeleştirir."
+ msgid "Every match"
+ msgstr "Her eşleşme"
+ 
++msgid "Every part file starts ticked; untick any you don't want to send."
++msgstr ""
++
++msgid "Every part file starts unticked; tick the ones to send."
++msgstr ""
++
+ msgid "Every posted journal line in a period"
+ msgstr "Bir dönemdeki tüm kayıtlı yevmiye satırları"
+ 
+@@ -20518,6 +20528,18 @@ msgstr "Parça Alanı"
+ msgid "Part files"
+ msgstr ""
+ 
++msgid "Part files are attached automatically"
++msgstr ""
++
++msgid "Part files are attached only when picked"
++msgstr ""
++
++msgid "Part files attached automatically"
++msgstr ""
++
++msgid "Part files attached only when picked"
++msgstr ""
++
+ msgid "Part ID"
+ msgstr "Parça Kimliği"
+ 
+@@ -25443,6 +25465,9 @@ msgstr "Gönderici E-postası"
+ msgid "Sender Name"
+ msgstr "Gönderici Adı"
+ 
++msgid "Sending an RFQ or a supplier quote lists each line item's model and the files on its Files tab, such as drawings. Only the files ticked there are attached to the email and shown on the supplier's quote page."
++msgstr ""
++
+ msgid "Sending defective units back to an earlier operation to be corrected instead of scrapping them."
+ msgstr "Hatalı ürünleri hurdalanması yerine, daha önceki bir operasyona düzeltilmesi için geri göndermek."
+ 
+diff --git a/packages/locale/locales/zh/erp.po b/packages/locale/locales/zh/erp.po
+index dd80f0d..9c2c038 100644
+--- a/packages/locale/locales/zh/erp.po
++++ b/packages/locale/locales/zh/erp.po
+@@ -531,6 +531,11 @@ msgstr "{0} / {1} 已完成"
+ msgid "{0} of {1} h"
+ msgstr "{0} / {1} h"
+ 
++#. placeholder {0}: ticked.length
++#. placeholder {1}: files.length
++msgid "{0} of {1} included"
++msgstr ""
++
+ #. placeholder {0}: mappingReadiness.mapped
+ #. placeholder {1}: mappingReadiness.required
+ msgid "{0} of {1} posting accounts mapped"
+@@ -957,10 +962,6 @@ msgstr "{hours} h"
+ msgid "{hours} h × {rate}"
+ msgstr "{hours} h × {rate}"
+ 
+-#. placeholder {0}: files.length
+-msgid "{included} of {0} included"
+-msgstr ""
+-
+ msgid "{inserted, plural, one {# part created} other {# parts created}}"
+ msgstr "{inserted, plural, one {已创建 # 个零件} other {已创建 # 个零件}}"
+ 
+@@ -4913,6 +4914,9 @@ msgstr "附加文件"
+ msgid "Attach Job"
+ msgstr "关联工单"
+ 
++msgid "Attach Part Files Automatically"
++msgstr ""
++
+ msgid "Attachment"
+ msgstr "附件"
+ 
+@@ -8135,7 +8139,7 @@ msgstr "无法加载相关文档。创建新文档前请刷新以避免重复。
+ msgid "Couldn't load the choices for this field."
+ msgstr "无法加载此字段的选项。"
+ 
+-msgid "Couldn't load the part files. All of them will be sent."
++msgid "Couldn't load the part files, so none will be sent."
+ msgstr ""
+ 
+ msgid "Couldn't load the provider's dimension targets — check the connection and reload."
+@@ -11851,6 +11855,12 @@ msgstr "每行都确认其计费内容"
+ msgid "Every match"
+ msgstr "每次匹配"
+ 
++msgid "Every part file starts ticked; untick any you don't want to send."
++msgstr ""
++
++msgid "Every part file starts unticked; tick the ones to send."
++msgstr ""
++
+ msgid "Every posted journal line in a period"
+ msgstr "某一期间内的所有已过账日记账明细"
+ 
+@@ -20518,6 +20528,18 @@ msgstr "零件字段"
+ msgid "Part files"
+ msgstr ""
+ 
++msgid "Part files are attached automatically"
++msgstr ""
++
++msgid "Part files are attached only when picked"
++msgstr ""
++
++msgid "Part files attached automatically"
++msgstr ""
++
++msgid "Part files attached only when picked"
++msgstr ""
++
+ msgid "Part ID"
+ msgstr "零件ID"
+ 
+@@ -25443,6 +25465,9 @@ msgstr "发件人电子邮件"
+ msgid "Sender Name"
+ msgstr "发件人名称"
+ 
++msgid "Sending an RFQ or a supplier quote lists each line item's model and the files on its Files tab, such as drawings. Only the files ticked there are attached to the email and shown on the supplier's quote page."
++msgstr ""
++
+ msgid "Sending defective units back to an earlier operation to be corrected instead of scrapping them."
+ msgstr "将有缺陷的单位送回较早的操作进行更正，而不是报废。"
+ 
