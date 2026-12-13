@@ -2026,15 +2026,25 @@ def _all_build_ready_rows(store: Path) -> list[dict]:
         return base_rows
     if not isinstance(extra, list):
         return base_rows
-    seen = {pair_key(r) for r in base_rows if isinstance(r, dict) and r.get("repository") and r.get("wrong") and r.get("right")}
-    merged = list(base_rows)
+    by_key: dict[str, int] = {}
+    merged: list[dict] = []
+    for r in base_rows:
+        if isinstance(r, dict) and r.get("repository") and r.get("wrong") and r.get("right"):
+            by_key[pair_key(r)] = len(merged)
+        merged.append(r)
     for row in extra:
         if not isinstance(row, dict) or not (row.get("repository") and row.get("wrong") and row.get("right")):
             continue
         k = pair_key(row)
-        if k in seen:
+        if k in by_key:
+            ex = dict(merged[by_key[k]])
+            if "kickoff_priority" in row:
+                ex["kickoff_priority"] = row["kickoff_priority"]
+            if row.get("salvage_override"):
+                ex["salvage_override"] = True
+            merged[by_key[k]] = ex
             continue
-        seen.add(k)
+        by_key[k] = len(merged)
         tagged = dict(row)
         tagged.setdefault("salvage_override", True)
         merged.append(tagged)
@@ -2753,15 +2763,15 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                     )
                     return (
                         active_repos.get(repo_name, 0) >= repo_cap,
+                        not is_rescue_priority,
+                        int(r.get("kickoff_priority", 1000) or 1000) if is_rescue_priority else 0,
                         not in_own_shard and not is_rescue_priority,
                         bool(item[5]),
                         not is_rescue_priority and not is_light_000_front,
                         priority_000_ladder if is_light_000_front else 99,
                         build_eco_tier,
-                        not is_rescue_priority,
                         bool(is_heavy) if (small_build_prio and (has_fast_pending or is_rescue_priority)) else False,
                         (not has_warm_sib) if (has_any_sib_eligible and not is_light_000_front) else False,
-                        int(r.get("kickoff_priority", 1000) or 1000) if is_rescue_priority else 0,
                         priority_000_ladder,
                         min_cat_active > 0 if (cats and not allow_dual_warm_chain and not is_pure_000) else False,
                         not is_hard_priority if not is_pure_000 else False,

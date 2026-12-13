@@ -8886,8 +8886,17 @@ def build_gha_image(
         prior_receipt.get("state") == "image_ready"
         and (package / "gha-model-repair.json").is_file()
     )
+    _has_local_fast_src = (
+        int(row.get("kickoff_priority", 1000) or 1000) <= -200
+        or (
+            os.environ.get("CWCI_ALLOW_LOCAL_READY_SOURCE_STEAL", "1").strip().lower() not in ("0", "false", "no")
+            and (dest / "source-status.json").is_file()
+            and (dest / "source.git").is_dir()
+            and read(dest / "source-status.json").get("state") == "sources_ready"
+        )
+    )
     _early_policy = read(auditor.STORE / "policy.json") if (auditor.STORE / "policy.json").is_file() else {}
-    if not _has_local_image_repair and not auditor.pair_in_runtime_shard(row, _early_policy):
+    if not _has_local_image_repair and not _has_local_fast_src and not auditor.pair_in_runtime_shard(row, _early_policy):
         return dict(
             pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src.get("trees") or {},
             recipe="gha-runner", state="shard_deferred",
