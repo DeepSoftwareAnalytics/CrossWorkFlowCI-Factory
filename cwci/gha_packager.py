@@ -658,6 +658,7 @@ def detect_repo_ecosystems(
             order.append(lang)
 
     apt_pkgs = set(_extract_apt_packages_from_workflows(wf_texts))
+    apt_pkgs.add("locales")
     if has_cpp or has_rust or has_python:
         apt_pkgs.update(("build-essential", "pkg-config", "file"))
     if has_rust:
@@ -4251,6 +4252,8 @@ if [ "${{UV_OFFLINE:-}}" = "1" ]; then
     sync|run)
       if [ -f uv.lock ] || [ -f ../uv.lock ] || [ -f ../../uv.lock ]; then
         export UV_FROZEN="${{UV_FROZEN:-1}}"
+      else
+        unset UV_FROZEN
       fi
       ;;
   esac
@@ -5973,6 +5976,8 @@ if [ "${{UV_OFFLINE:-}}" = "1" ]; then
     sync|run)
       if [ -f uv.lock ] || [ -f ../uv.lock ] || [ -f ../../uv.lock ]; then
         export UV_FROZEN="${{UV_FROZEN:-1}}"
+      else
+        unset UV_FROZEN
       fi
       ;;
   esac
@@ -6623,6 +6628,8 @@ if [ "${{UV_OFFLINE:-}}" = "1" ]; then
     sync|run)
       if [ -f uv.lock ] || [ -f ../uv.lock ] || [ -f ../../uv.lock ]; then
         export UV_FROZEN="${{UV_FROZEN:-1}}"
+      else
+        unset UV_FROZEN
       fi
       ;;
   esac
@@ -7319,7 +7326,10 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         if gradle_warm_cmd not in cmds:
             cmds.append(gradle_warm_cmd)
             reasons.append("gradle:offline-testClasses-cache")
-    if "No solution found when resolving dependencies" in ci_log:
+    if (
+        "No solution found when resolving dependencies" in ci_log
+        or "Unable to find lockfile at `uv.lock`, but `UV_FROZEN=1` was provided" in ci_log
+    ):
         uv_frozen_cmd = (
             "mkdir -p /opt/eco-cache/uv /root/.cache && ln -sfn /opt/eco-cache/uv /root/.cache/uv && "
             "for _ul in $(find /tmp/inc_work -maxdepth 4 \\( -name uv.lock -o -name pyproject.toml \\) -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 6); do "
@@ -7329,7 +7339,7 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
             "mv /usr/local/bin/uv /usr/local/bin/uv.cwci-real; fi && "
             "if [ -x /usr/local/bin/uv.cwci-real ]; then "
             "printf '#!/bin/sh\\nif [ \"${UV_OFFLINE:-}\" = \"1\" ]; then export UV_FIND_LINKS=\"${UV_FIND_LINKS:-/opt/wheels}\" UV_CACHE_DIR=\"${UV_CACHE_DIR:-/opt/eco-cache/uv}\"; "
-            "case \" $* \" in *\" sync \"*|*\" run \"*) export UV_FROZEN=\"${UV_FROZEN:-1}\" ;; esac; fi\\n"
+            "case \" $* \" in *\" sync \"*|*\" run \"*) if [ -f uv.lock ] || [ -f ../uv.lock ] || [ -f ../../uv.lock ]; then export UV_FROZEN=\"${UV_FROZEN:-1}\"; else unset UV_FROZEN; fi ;; esac; fi\\n"
             "exec /usr/local/bin/uv.cwci-real \"$@\"\\n' > /usr/local/bin/uv && chmod 755 /usr/local/bin/uv; fi"
         )
         if uv_frozen_cmd not in cmds:
@@ -7377,6 +7387,9 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
     ):
         _add_apt("protobuf-compiler", "rust:prost-protoc")
         _add_apt("libprotobuf-dev", "rust:prost-protoc-dev")
+    if re.search(r"\blocale:\s+(?:command\s+)?not found", ci_log, re.I):
+        _add_apt("locales", "cmd:locale")
+        _add_apt("libc-bin", "cmd:locale-bin")
     if re.search(r"(?:sh:\s+\d+:\s+|line \d+:\s+|\b)turbo:\s+(?:command\s+)?not found", ci_log, re.I):
         turbo_cmd = (
             "mkdir -p /opt/eco-cache/turbo-global /usr/local/bin && "
@@ -9573,6 +9586,19 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
             if "include_siblings" in _rt_pol_pub
             else (os.environ.get("CWCI_GHA_INCLUDE_SIBLINGS", "0") == "1")
         )
+        target_job_names: list[str] = []
+        for cand in candidates:
+            tj = str((cand.get("target_job") or {}).get("name") or "").strip()
+            if tj and tj not in target_job_names:
+                target_job_names.append(tj)
+            for wfe in (cand.get("workflows") or []):
+                if isinstance(wfe, dict):
+                    for fj in (wfe.get("fault_jobs") or []):
+                        if isinstance(fj, dict) and fj.get("conclusion") == "failure" and fj.get("name"):
+                            fn = str(fj["name"]).strip()
+                            if fn and fn not in target_job_names:
+                                target_job_names.append(fn)
+
         raw_gha_jobs: dict[str, list[str]] = {
             wf_k: list(jlist) for wf_k, jlist in (receipt.get("gha_jobs") or {}).items() if isinstance(jlist, list)
         }
@@ -9581,7 +9607,9 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
             _pub_drag_re = re.compile(
                 r"(?:^|[-_\s/()])(?:coverage|cov|codecov|coveralls|llvm-cov|bench|benchmark|benchmarks|"
                 r"compatibility|compat|wasm|wasm32|wasm-pack|sdist|wheels?|fuzz|fuzzing|soak|stress|nightly|miri|"
-                r"cloud[-_]test|govulncheck|snyk|sonar(?:cloud|qube)?|codeql|dependabot|ossf[-_]scorecard|trivy[-_]?scan)(?:$|[-_\s/()])",
+                r"cloud[-_]test|govulncheck|snyk|sonar(?:cloud|qube)?|codeql|dependabot|ossf[-_]scorecard|trivy[-_]?scan|"
+                r"guard|ref[-_]guard|trusted[-_]workflow|changes|paths[-_]filter|checksums?|manifests?|installer|"
+                r"release|deploy|publish)(?:$|[-_\s/()])",
                 re.I,
             )
             _pub_core_test_re = re.compile(
@@ -9602,6 +9630,69 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
                         req_only = non_drag
                 if req_only:
                     stripped_jobs[wf_k] = req_only
+            # Symmetric causal target-job DAG narrowing (`nop`, `oracle`, AND Harbor run the exact same causal DAG):
+            # Keep every historically failing target job + its transitive upstream `needs:` dependency chain
+            # (+ 1 light lint/typecheck sibling below when single-job), eliminating unrelated sibling suites / PR guards.
+            if (
+                stripped_jobs
+                and target_job_names
+                and os.environ.get("CWCI_GHA_CAUSAL_TARGET_DAG_ONLY", "1").strip().lower() not in ("0", "false", "no")
+                and sum(len(v) for v in stripped_jobs.values()) > 1
+            ):
+                _t_lows = [t.lower() for t in target_job_names]
+                _t_toks: set[str] = set()
+                for _tn in _t_lows:
+                    _btn = _tn.split("(", 1)[0].strip()
+                    if "/" in _btn:
+                        _btn = _btn.rsplit("/", 1)[-1].strip()
+                    if _btn:
+                        _t_toks.add(_btn)
+                    _t_toks.add(_tn)
+                _wf_dir_w = build / "wrong" / ".github" / "workflows"
+                _causal_jobs: dict[str, list[str]] = {}
+                for _wfk, _jl in stripped_jobs.items():
+                    _yjobs: dict[str, Any] = {}
+                    _wfp = _wf_dir_w / _wfk
+                    if _wfp.is_file():
+                        try:
+                            _wdoc = load_workflow(_wfp.read_bytes()) or {}
+                            if isinstance(_wdoc, dict) and isinstance(_wdoc.get("jobs"), dict):
+                                _yjobs = _wdoc["jobs"]
+                        except Exception:
+                            _yjobs = {}
+                    _matched: set[str] = set()
+                    for _jid in _jl:
+                        _jl_s = str(_jid).strip().lower()
+                        _jdef = _yjobs.get(_jid) if isinstance(_yjobs, dict) else None
+                        _jdisp = str((_jdef or {}).get("name") or "").split("(", 1)[0].strip().lower() if isinstance(_jdef, dict) else ""
+                        if (
+                            _jl_s in _t_toks
+                            or (_jdisp and _jdisp in _t_toks)
+                            or any(_jl_s == _tk or (len(_jl_s) >= 4 and (_tk.endswith(f"/ {_jl_s}") or _tk.startswith(f"{_jl_s} ("))) for _tk in _t_lows)
+                            or (_jdisp and any(_jdisp == _tk or _tk.startswith(f"{_jdisp} (") or f"/ {_jdisp}" in _tk for _tk in _t_lows))
+                        ):
+                            _matched.add(_jid)
+                    if not _matched:
+                        continue
+                    _clos = set(_matched)
+                    _q = list(_matched)
+                    while _q:
+                        _cur = _q.pop(0)
+                        _cdef = _yjobs.get(_cur) if isinstance(_yjobs, dict) else None
+                        if not isinstance(_cdef, dict):
+                            continue
+                        _rn = _cdef.get("needs")
+                        _nlist = [_rn] if isinstance(_rn, str) else (list(_rn) if isinstance(_rn, list) else [])
+                        for _nd in _nlist:
+                            _nds = str(_nd).strip()
+                            if _nds and _nds not in _clos and (_nds in _jl or _nds in _yjobs):
+                                _clos.add(_nds)
+                                _q.append(_nds)
+                    _ord = [j for j in _jl if j in _clos] + [j for j in sorted(_clos) if j not in _jl and j in (raw_gha_jobs.get(_wfk) or ())]
+                    if _ord:
+                        _causal_jobs[_wfk] = _ord
+                if _causal_jobs:
+                    stripped_jobs = _causal_jobs
             if stripped_jobs:
                 has_pub_svc = bool(
                     receipt.get("service_image_overrides")
@@ -9611,9 +9702,8 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
                 if len(stripped_jobs) == 1 and sum(len(v) for v in stripped_jobs.values()) == 1 and not has_pub_svc:
                     wf0 = next(iter(stripped_jobs))
                     opt_cands = [
-                        j for j in (opt_map.get(wf0) or ())
-                        if j in (raw_gha_jobs.get(wf0) or ())
-                        and j not in stripped_jobs[wf0]
+                        j for j in (raw_gha_jobs.get(wf0) or ())
+                        if j not in stripped_jobs[wf0]
                         and _pub_light_re.search(j)
                         and not _pub_drag_re.search(j)
                     ]
@@ -9808,19 +9898,6 @@ command = "git -C /app ls-files --others --exclude-standard -z | xargs -0 -r git
                 if temp_control.exists():
                     shutil.rmtree(temp_control)
             control_str = str(control)
-
-        target_job_names: list[str] = []
-        for cand in candidates:
-            tj = str((cand.get("target_job") or {}).get("name") or "").strip()
-            if tj and tj not in target_job_names:
-                target_job_names.append(tj)
-            for wfe in (cand.get("workflows") or []):
-                if isinstance(wfe, dict):
-                    for fj in (wfe.get("fault_jobs") or []):
-                        if isinstance(fj, dict) and fj.get("conclusion") == "failure" and fj.get("name"):
-                            fn = str(fj["name"]).strip()
-                            if fn and fn not in target_job_names:
-                                target_job_names.append(fn)
 
         save(
             staging / "environment.lock.json",
