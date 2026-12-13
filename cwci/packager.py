@@ -3623,7 +3623,7 @@ def run_eval_queue(cli, follow, workers=6):
     last_builder_prune = 0.0
     prev_cpu = _read_proc_stat_cpu()
     last_cap = workers
-    last_live_img_map: dict[str, str] = {}
+    last_live_img_map: dict[str, str] | None = None
     last_img_size_gb_map: dict[str, float] = {}
     with ThreadPoolExecutor(max_workers=max(workers, 16)) as pool:
         while True:
@@ -3658,12 +3658,17 @@ def run_eval_queue(cli, follow, workers=6):
                 last_cap = effective_workers
             ready_tasks = {}
             task_priorities = {}
-            live_img_map: dict[str, str] = last_live_img_map
+            live_img_map: dict[str, str] | None = last_live_img_map
             img_size_gb_map: dict[str, float] = dict(last_img_size_gb_map)
             live_img_map_fresh = False
             try:
+                _img_fmt = (
+                    "{{.Repository}}:{{.Tag}}\t{{.ID}}"
+                    if os.environ.get("CWCI_FAST_DOCKER_IMAGES_LS", "1").strip().lower() not in ("0", "false", "no")
+                    else "{{.Repository}}:{{.Tag}}\t{{.ID}}\t{{.Size}}"
+                )
                 imgs_r = subprocess.run(
-                    ["docker", "images", "--no-trunc", "--format", "{{.Repository}}:{{.Tag}}\t{{.ID}}\t{{.Size}}"],
+                    ["docker", "images", "--no-trunc", "--format", _img_fmt],
                     capture_output=True, text=True, timeout=90,
                 )
                 if imgs_r.returncode == 0:
