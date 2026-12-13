@@ -3172,9 +3172,9 @@ def _run_direct_gha_verifier_trial(
         toml_ver_sec = float((tdoc.get("verifier") or {}).get("timeout_sec") or 4800.0)
     except Exception:
         pass
-    e2e_budget_sec = int(os.environ.get("CWCI_TASK_E2E_BUDGET_SEC", "1600") or 1600)
+    e2e_budget_sec = int(os.environ.get("CWCI_TASK_E2E_BUDGET_SEC", "3600") or 3600)
     b_elapsed = _task_build_elapsed_sec(task_p, default_sec=480.0)
-    rem_e2e_sec = max(900, int(e2e_budget_sec - min(b_elapsed, 660.0) - 45))
+    rem_e2e_sec = max(1800, int(e2e_budget_sec - min(b_elapsed, 660.0) - 45))
     if max_wall_sec is not None:
         rem_e2e_sec = max(180, min(rem_e2e_sec, int(max_wall_sec)))
     ver_timeout = int(
@@ -3182,8 +3182,8 @@ def _run_direct_gha_verifier_trial(
             240.0,
             min(
                 toml_ver_sec,
-                float(rem_e2e_sec + 45),
-                float(os.environ.get("CWCI_FAST_VERIFIER_MAX_SEC", "960") or 960),
+                float(rem_e2e_sec + 60),
+                float(os.environ.get("CWCI_FAST_VERIFIER_MAX_SEC", "1860") or 1860),
             ),
         )
     )
@@ -3224,7 +3224,7 @@ def _run_direct_gha_verifier_trial(
     if fail_repo_host is not None:
         extra_fast_mounts.extend(["-v", f"{fail_repo_host}:/fail_repo:ro"])
 
-    cfg_inner_sec = int(os.environ.get("CWCI_FAST_INNER_TIMEOUT_SEC", "900") or 900)
+    cfg_inner_sec = int(os.environ.get("CWCI_FAST_INNER_TIMEOUT_SEC", "1800") or 1800)
     max_inner_sec = max(180, min(cfg_inner_sec, rem_e2e_sec, max(180, ver_timeout - 45)))
     try:
         spec_doc = json.loads((tests_dir / "verify_spec.json").read_text(encoding="utf-8"))

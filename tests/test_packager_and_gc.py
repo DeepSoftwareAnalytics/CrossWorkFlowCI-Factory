@@ -2039,9 +2039,9 @@ jobs:
                 self.assertIn("ruff==0.16.4", " ".join(cmds_920))
                 self.assertIn("mypy-extensions", " ".join(cmds_920))
 
-                # v965: Zero slow pool + 15-min (900s) fast-task build & verifier cap
-                self.assertLessEqual(gha_packager.MAX_SINGLE_BUILD_SEC, 900)
-                self.assertLessEqual(gha_packager.MAX_HEAVY_BUILD_SEC, 960)
+                # v973: Uniform 30-min (1800s) build & verifier timeout cap
+                self.assertLessEqual(gha_packager.MAX_SINGLE_BUILD_SEC, 1800)
+                self.assertLessEqual(gha_packager.MAX_HEAVY_BUILD_SEC, 1800)
                 (task_demo / "environment.lock.json").write_text(json.dumps({"build_elapsed_sec": 660.0}))
                 self.assertAlmostEqual(packager._task_build_elapsed_sec(task_demo), 660.0)
 
