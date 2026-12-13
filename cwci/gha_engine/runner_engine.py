@@ -209,9 +209,6 @@ if [ "$_is_inst" = "1" ] && [ "$_is_glob" = "1" ] && [ "${#_pkgs[@]}" -gt 0 ]; t
     fi
   done
   if [ "$_all_have" = "1" ]; then
-    if "$_rn" "$@"; then
-      exit 0
-    fi
     echo "[cwci offline] using pre-baked global tool(s) for: npm $*" >&2
     exit 0
   fi

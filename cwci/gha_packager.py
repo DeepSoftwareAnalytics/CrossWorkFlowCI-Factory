@@ -141,9 +141,14 @@ def _patched_helpers(sw):
         "#!/usr/bin/env bash\n"
         "_sd=\"$(cd \"$(dirname \"$0\")\" && pwd)\"; _cp=\":${PATH}:\"; _cp=\"${_cp//:${_sd}:/:}\"; _cp=\"${_cp#:}\"; _cp=\"${_cp%:}\"\n"
         "_rp=\"\"; IFS=: read -ra _pdirs <<< \"$_cp\"\n"
-        "for _pd in \"${_pdirs[@]}\" /opt/eco-cache/pnpm; do\n"
+        "for _pd in \"${_pdirs[@]}\" /opt/eco-cache/pnpm /root/.local/share/pnpm; do\n"
         "  if [ -n \"$_pd\" ] && [ -f \"$_pd/pnpm\" ] && \"$_pd/pnpm\" --version >/dev/null 2>&1; then _rp=\"$_pd/pnpm\"; break; fi\n"
         "done\n"
+        "if [ -z \"$_rp\" ]; then\n"
+        "  for _pcjs in /root/.cache/node/corepack/v1/pnpm/*/bin/pnpm.cjs /root/.cache/node/corepack/pnpm/*/bin/pnpm.cjs /opt/eco-cache/corepack/v1/pnpm/*/bin/pnpm.cjs /usr/local/lib/node_modules/pnpm/bin/pnpm.cjs; do\n"
+        "    if [ -f \"$_pcjs\" ] && node \"$_pcjs\" --version >/dev/null 2>&1; then _rp=\"$_pcjs\"; break; fi\n"
+        "  done\n"
+        "fi\n"
         "[ -n \"$_rp\" ] || _rp=\"$(PATH=\"$_cp\" command -v pnpm 2>/dev/null || true)\"\n"
         "if [ -z \"$_rp\" ]; then echo \"bash: pnpm: command not found\" >&2; exit 127; fi\n"
         "_args=()\n"
@@ -179,7 +184,6 @@ def _patched_helpers(sw):
         "    if [ -z \"$_bin\" ] || ! PATH=\"$_cp\" command -v \"$_bin\" >/dev/null 2>&1; then _all_have=0; break; fi\n"
         "  done\n"
         "  if [ \"$_all_have\" = \"1\" ]; then\n"
-        "    if \"$_rn\" \"$@\"; then exit 0; fi\n"
         "    echo \"[cwci offline] using pre-baked global tool(s) for: npm $*\" >&2; exit 0\n"
         "  fi\n"
         "fi\n"
@@ -1102,9 +1106,9 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
             "_CWCI_MPVS=$({ "
             "if [ -f .python-version ]; then sed -E 's/#.*//; s/^[[:space:]]+//; s/[[:space:]]+$//' .python-version | "
             "grep -xE '3\\.(10|11|12|13|14)(\\.[0-9]+)?'; fi; "
-            "grep -hiE 'python[-_ ]?version|UV_PYTHON' .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null | "
+            "grep -hiEA 6 'python[-_ ]?version|UV_PYTHON' .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null | "
             "grep -oE '3\\.(10|11|12|13|14)(\\.[0-9]+)?'; "
-            "} | sort -u | head -n 2); "
+            "} | sort -u | head -n 5); "
             "for _mpv in $_CWCI_MPVS; do "
             "(UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python UV_PYTHON_DOWNLOADS=automatic timeout 180 uv python install \"$_mpv\" || true); done; "
             "ls -d /opt/eco-cache/uv-python/*/lib /root/.local/share/uv/python/*/lib 2>/dev/null > /etc/ld.so.conf.d/cwci-python.conf || true; "
@@ -1137,11 +1141,13 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
             "grep -hoE 'uv sync [^\\n;&|]*--(no-extra|extra)[^\\n;&|]*' .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null | sort -u | head -n 2 | while IFS= read -r _ucmd; do "
             "(cd \"$_udir\" && UV_PYTHON_DOWNLOADS=automatic timeout 120 sh -c \"$_ucmd\" || true); done; "
             "grep -hoE 'uv sync [^\\n;&|]*--(all-packages|only-dev)[^\\n;&|]*' .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null | sort -u | head -n 2 | while IFS= read -r _ucmd2; do "
-            "(cd \"$_udir\" && UV_PYTHON_DOWNLOADS=automatic timeout 120 sh -c \"$_ucmd2\" || true); done; "
-            "for _mpv in ${_CWCI_MPVS:-}; do "
-            "(cd \"$_udir\" && { UV_PROJECT_ENVIRONMENT=\"/tmp/_cwci_uv_${_mpv}\" UV_PYTHON_DOWNLOADS=automatic timeout 90 uv sync --python \"$_mpv\" --all-packages --all-extras --all-groups --frozen --no-install-project || "
-            "UV_PROJECT_ENVIRONMENT=\"/tmp/_cwci_uv_${_mpv}\" UV_PYTHON_DOWNLOADS=automatic timeout 90 uv sync --python \"$_mpv\" --all-groups --frozen --no-install-project || true; }); "
-            "rm -rf \"/tmp/_cwci_uv_${_mpv}\"; done; fi; "
+            "(cd \"$_udir\" && UV_PYTHON_DOWNLOADS=automatic timeout 120 sh -c \"$_ucmd2\" || true); done; fi; "
+            "for _mpv in ${_CWCI_MPVS:-} /opt/eco-cache/uv-python/*/bin/python3 /root/.local/share/uv/python/*/bin/python3; do "
+            "[ -n \"$_mpv\" ] || continue; case \"$_mpv\" in /*) [ -x \"$_mpv\" ] || continue ;; esac; "
+            "(cd \"$_udir\" && { UV_PROJECT_ENVIRONMENT=\"/tmp/_cwci_uv_$(basename \"$_mpv\")\" UV_PYTHON_DOWNLOADS=automatic timeout 240 uv sync --python \"$_mpv\" --all-packages --all-extras --all-groups --frozen --no-install-project || "
+            "UV_PROJECT_ENVIRONMENT=\"/tmp/_cwci_uv_$(basename \"$_mpv\")\" UV_PYTHON_DOWNLOADS=automatic timeout 240 uv sync --python \"$_mpv\" --all-extras --all-groups --frozen --no-install-project || "
+            "UV_PROJECT_ENVIRONMENT=\"/tmp/_cwci_uv_$(basename \"$_mpv\")\" UV_PYTHON_DOWNLOADS=automatic timeout 240 uv sync --python \"$_mpv\" --all-groups --frozen --no-install-project || true; }); "
+            "rm -rf \"/tmp/_cwci_uv_$(basename \"$_mpv\")\"; done; "
             "done; "
             "if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ]; then "
             "grep -hoE 'uv pip install [^\\n;&|]+' .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null | grep -vE '\\-e\\b| \\.$' | sort -u | head -n 3 | while IFS= read -r _upcmd; do "
@@ -1420,7 +1426,8 @@ CHECK_NPM_LOCK
                                 if (( ${#pins[@]} )); then env -u UV_PYTHON -u VIRTUAL_ENV uv python install "${pins[@]}" || true; else env -u UV_PYTHON -u VIRTUAL_ENV uv python install || true; fi
                                 if [[ -f uv.lock ]]; then
                                     _uv_tmp=$(mktemp -d /tmp/cwci-uv-rep-XXXXXX)
-                                    (env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=0 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --locked --all-extras --all-groups --no-install-project ||
+                                    (env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=0 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --locked --all-packages --all-extras --all-groups --no-install-project ||
+                                     env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=0 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --locked --all-extras --all-groups --no-install-project ||
                                      env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=0 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --no-install-project) || true
                                     rm -rf "$_uv_tmp"
                                 fi
@@ -1433,7 +1440,8 @@ CHECK_NPM_LOCK
                                 if [[ -f uv.lock ]]; then
                                     _uv_tmp=$(mktemp -d /tmp/cwci-uv-pf-XXXXXX)
                                     _uv_rc=0
-                                    (env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=1 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --offline --locked --all-extras --all-groups --no-install-project ||
+                                    (env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=1 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --offline --locked --all-packages --all-extras --all-groups --no-install-project ||
+                                     env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=1 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --offline --locked --all-extras --all-groups --no-install-project ||
                                      env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=1 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --offline --no-install-project) || _uv_rc=$?
                                     rm -rf "$_uv_tmp"
                                     [[ $_uv_rc -eq 0 ]] || exit 1

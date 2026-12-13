@@ -3515,9 +3515,14 @@ def _run_direct_gha_verifier_trial(
         "        \"#!/usr/bin/env bash\\n\"\n"
         "        \"_sd=\\\"$(cd \\\"$(dirname \\\"$0\\\")\\\" && pwd)\\\"; _cp=\\\":${PATH}:\\\"; _cp=\\\"${_cp//:${_sd}:/:}\\\"; _cp=\\\"${_cp#:}\\\"; _cp=\\\"${_cp%:}\\\"\\n\"\n"
         "        \"_rp=\\\"\\\"; IFS=: read -ra _pdirs <<< \\\"$_cp\\\"\\n\"\n"
-        "        \"for _pd in \\\"${_pdirs[@]}\\\" /opt/eco-cache/pnpm; do\\n\"\n"
+        "        \"for _pd in \\\"${_pdirs[@]}\\\" /opt/eco-cache/pnpm /root/.local/share/pnpm; do\\n\"\n"
         "        \"  if [ -n \\\"$_pd\\\" ] && [ -f \\\"$_pd/pnpm\\\" ] && \\\"$_pd/pnpm\\\" --version >/dev/null 2>&1; then _rp=\\\"$_pd/pnpm\\\"; break; fi\\n\"\n"
         "        \"done\\n\"\n"
+        "        \"if [ -z \\\"$_rp\\\" ]; then\\n\"\n"
+        "        \"  for _pcjs in /root/.cache/node/corepack/v1/pnpm/*/bin/pnpm.cjs /root/.cache/node/corepack/pnpm/*/bin/pnpm.cjs /opt/eco-cache/corepack/v1/pnpm/*/bin/pnpm.cjs /usr/local/lib/node_modules/pnpm/bin/pnpm.cjs; do\\n\"\n"
+        "        \"    if [ -f \\\"$_pcjs\\\" ] && node \\\"$_pcjs\\\" --version >/dev/null 2>&1; then _rp=\\\"$_pcjs\\\"; break; fi\\n\"\n"
+        "        \"  done\\n\"\n"
+        "        \"fi\\n\"\n"
         "        \"[ -n \\\"$_rp\\\" ] || _rp=\\\"$(PATH=\\\"$_cp\\\" command -v pnpm 2>/dev/null || true)\\\"\\n\"\n"
         "        \"if [ -z \\\"$_rp\\\" ]; then echo \\\"bash: pnpm: command not found\\\" >&2; exit 127; fi\\n\"\n"
         "        \"_args=()\\n\"\n"
@@ -3553,7 +3558,6 @@ def _run_direct_gha_verifier_trial(
         "        \"    if [ -z \\\"$_bin\\\" ] || ! PATH=\\\"$_cp\\\" command -v \\\"$_bin\\\" >/dev/null 2>&1; then _all_have=0; break; fi\\n\"\n"
         "        \"  done\\n\"\n"
         "        \"  if [ \\\"$_all_have\\\" = \\\"1\\\" ]; then\\n\"\n"
-        "        \"    if \\\"$_rn\\\" \\\"$@\\\"; then exit 0; fi\\n\"\n"
         "        \"    echo \\\"[cwci offline] using pre-baked global tool(s) for: npm $*\\\" >&2; exit 0\\n\"\n"
         "        \"  fi\\n\"\n"
         "        \"fi\\n\"\n"
@@ -4428,7 +4432,7 @@ def run_eval_queue(cli, follow, workers=6):
             } if (campaign / "accepted").is_dir() else set()
             failed_repo_counts = {}
             try:
-                all_adm_paths = list((campaign / "evidence").glob("*/evaluations/*/admission.json")) if (campaign / "evidence").is_dir() else []
+                all_adm_paths = list((campaign / "evidence").glob("[!.]*/evaluations/*/admission.json")) if (campaign / "evidence").is_dir() else []
             except OSError:
                 all_adm_paths = []
             for adm_p in _distinct_admissions(all_adm_paths):
