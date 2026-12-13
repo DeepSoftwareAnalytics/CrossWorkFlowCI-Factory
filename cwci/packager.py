@@ -2758,7 +2758,7 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                 pending_rows.remove(best)
                 row, key, stamp, _, _, _ = best
                 dispatch_count += 1
-                running[key] = pool.submit(dispatch, row)
+                running[key] = pool.submit(dispatch, {**row, "force_local_shard": True})
                 running_cats[key] = list(row.get("hard_categories") or ())
                 seen[key] = stamp
                 active_repos[row["repository"]] = active_repos.get(row["repository"], 0) + 1
