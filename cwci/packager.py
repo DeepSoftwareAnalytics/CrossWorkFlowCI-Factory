@@ -1969,9 +1969,11 @@ def _is_slow_eval_pool_candidate(repo: str, task_dir: Path, jobs_dir: Path, est_
             is_rust_or_cpp_or_jvm = any(ext in probe_txt for ext in (".rs\"", ".cpp\"", ".cc\"", ".java\"", ".kt\""))
             if is_rust_or_cpp_or_jvm and jcnt >= 4:
                 return True
+            if jcnt > 0:
+                return jcnt >= 7
         except Exception:
             pass
-    return est_jobs >= 6 and est_jobs < 900
+    return est_jobs >= 7 and est_jobs < 900
 
 
 def _has_sibling_image_ready(repo: str) -> bool:
@@ -2443,6 +2445,7 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                 )
                 has_local_fast_sources = (
                     (dest / "source-status.json").is_file()
+                    and (dest / "source.git").is_dir()
                     and (
                         int(row.get("kickoff_priority", 1000) or 1000) <= -200
                         or (
@@ -4136,7 +4139,16 @@ def run_eval_queue(cli, follow, workers=6):
                     if key not in active and key not in inherited and key not in seen_cand_keys:
                         seen_cand_keys.add(key)
                         target = Path(cfg["developer_task"]) if agent == "developer" else task
-                        est_eval_jobs = len(cfg.get("target_job_names") or ()) or len(plan) or 999
+                        _vs_p = task / "tests" / "verify_spec.json"
+                        _vs_jcnt = 0
+                        if _vs_p.is_file():
+                            try:
+                                _vs_jm = (read(_vs_p) or {}).get("jobs") or {}
+                                if isinstance(_vs_jm, dict):
+                                    _vs_jcnt = sum(len(v) for v in _vs_jm.values() if isinstance(v, list))
+                            except Exception:
+                                _vs_jcnt = 0
+                        est_eval_jobs = _vs_jcnt or len(cfg.get("target_job_names") or ()) or len(plan) or 999
                         candidates.append((pair[0], est_eval_jobs, task.name, key, target, agent, jobs))
             for rec_cfg, rec_id, rec_acc in reclaimable:
                 rec_tag = str(rec_cfg.get("image_tag") or "")
