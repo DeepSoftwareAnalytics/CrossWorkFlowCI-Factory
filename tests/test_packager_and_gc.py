@@ -2032,6 +2032,12 @@ jobs:
                 self.assertIn("zwitch@2.0.4", " ".join(cmds_920))
                 self.assertIn("ruff==0.16.4", " ".join(cmds_920))
 
+                # v945: Strict <= 20-min (1200s) single-task E2E budget (build <= 660-720s + parallel nop/oracle <= rem_e2e_sec)
+                self.assertLessEqual(gha_packager.MAX_SINGLE_BUILD_SEC, 720)
+                self.assertLessEqual(gha_packager.MAX_HEAVY_BUILD_SEC, 780)
+                (task_demo / "environment.lock.json").write_text(json.dumps({"build_elapsed_sec": 660.0}))
+                self.assertAlmostEqual(packager._task_build_elapsed_sec(task_demo), 660.0)
+
 
 if __name__ == "__main__":
     import unittest

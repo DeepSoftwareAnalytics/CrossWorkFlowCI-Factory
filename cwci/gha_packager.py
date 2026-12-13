@@ -339,8 +339,8 @@ GHA_REPAIRABLE_STATUSES = {
     "developer_unexpected_reward",
     "historical_diagnostic_mismatch",
 }
-MAX_SINGLE_BUILD_SEC = int(os.environ.get("CWCI_MAX_SINGLE_BUILD_SEC", "2700") or 2700)
-MAX_HEAVY_BUILD_SEC = int(os.environ.get("CWCI_MAX_HEAVY_BUILD_SEC", "2700") or 2700)
+MAX_SINGLE_BUILD_SEC = int(os.environ.get("CWCI_MAX_SINGLE_BUILD_SEC", "660") or 660)
+MAX_HEAVY_BUILD_SEC = int(os.environ.get("CWCI_MAX_HEAVY_BUILD_SEC", "720") or 720)
 MAX_GHA_REPAIR_ROUNDS = 3
 MAX_GHA_SAME_SIG_RETRIES = 2
 
@@ -8909,8 +8909,6 @@ def build_gha_image(
         default_cap = MAX_HEAVY_BUILD_SEC if is_heavy_hard_task else MAX_SINGLE_BUILD_SEC
         env_key = "CWCI_MAX_HEAVY_BUILD_SEC" if is_heavy_hard_task else "CWCI_MAX_SINGLE_BUILD_SEC"
         max_single_sec = int(os.environ.get(env_key, str(default_cap)) or default_cap)
-        if is_heavy_hard_task and max_single_sec < 3600:
-            max_single_sec = 3600
         _hard_policy: dict[str, Any] = {}
         for _cand_pol in (auditor.STORE / "policy.json", auditor.STORE.parent / "harbor-intake" / "policy.json"):
             if _cand_pol.is_file():
@@ -8919,11 +8917,11 @@ def build_gha_image(
                     break
         _is_priority_repo = (row.get("repository") or "").casefold() in auditor.hard_priority_repos(_hard_policy)
         if _is_priority_repo:
-            prio_cap = int(os.environ.get("CWCI_MAX_PRIORITY_BUILD_SEC", "9600") or 9600)
+            prio_cap = int(os.environ.get("CWCI_MAX_PRIORITY_BUILD_SEC", "780") or 780)
             if prio_cap > max_single_sec:
                 max_single_sec = prio_cap
         else:
-            default_np_cap = "2700" if is_heavy_hard_task else "1800"
+            default_np_cap = "720" if is_heavy_hard_task else "660"
             non_prio_cap = int(os.environ.get("CWCI_MAX_NON_PRIORITY_BUILD_SEC", default_np_cap) or default_np_cap)
             if non_prio_cap > 0:
                 max_single_sec = min(max_single_sec, non_prio_cap)
@@ -9156,7 +9154,7 @@ def build_gha_image(
                             stdout=log, stderr=subprocess.STDOUT, check=True, timeout=min(600, _rem_build_sec(150)), env=build_env,
                         )
                     rec_wall_budget = _rem_build_sec(90)
-                    default_rc_to = "2100" if is_heavy_hard_task else "1800"
+                    default_rc_to = "540" if is_heavy_hard_task else "480"
                     cfg_rec_timeout = int(os.environ.get("HARDCI_GHA_RECORD_TIMEOUT", default_rc_to) or default_rc_to)
                     eff_rc_timeout = min(cfg_rec_timeout, max(90, rec_wall_budget - 60))
                     rec_meta: dict[str, Any] = {}
@@ -9235,7 +9233,15 @@ def build_gha_image(
                         env={**os.environ, "DOCKER_BUILDKIT": "0"},
                     )
                 image_id = (package / "gha-image-id").read_text().strip()
-            done_doc = dict(common, state="image_ready", tag=tag, image=image_id, warm_mode=warm_mode, finished=time.time())
+            done_doc = dict(
+                common,
+                state="image_ready",
+                tag=tag,
+                image=image_id,
+                warm_mode=warm_mode,
+                build_elapsed_sec=round(time.monotonic() - build_t0, 1),
+                finished=time.time(),
+            )
             save(receipt, done_doc)
             return done_doc
     except PrimaryRecordFailedError as exc:
@@ -9749,6 +9755,7 @@ command = "git -C /app ls-files --others --exclude-standard -z | xargs -0 -r git
                 repair=row["right"],
                 image_tag=tag,
                 image=receipt["image"],
+                build_elapsed_sec=float(receipt.get("build_elapsed_sec") or 0.0),
                 bases=receipt.get("bases") or {},
                 network="none",
                 historical_fragments=receipt.get("historical_fragments") or [],

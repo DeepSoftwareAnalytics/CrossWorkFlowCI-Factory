@@ -3027,7 +3027,27 @@ def _narrow_nop_spec_to_target_jobs(
     return None
 
 
-def _run_direct_gha_verifier_trial(task: Path, harbor_agent: str, agent: str, jobs: Path, job: Path) -> bool:
+def _task_build_elapsed_sec(task_p: Path, default_sec: float = 480.0) -> float:
+    """Return recorded Phase-1 image-build duration (or conservative default) for 20-min E2E budget coupling."""
+    try:
+        lk = json.loads((task_p / "environment.lock.json").read_text(encoding="utf-8"))
+        val = float(lk.get("build_elapsed_sec") or 0.0)
+        if val > 0:
+            return val
+    except Exception:
+        pass
+    return default_sec
+
+
+def _run_direct_gha_verifier_trial(
+    task: Path,
+    harbor_agent: str,
+    agent: str,
+    jobs: Path,
+    job: Path,
+    *,
+    max_wall_sec: int | None = None,
+) -> bool:
     """Bypass Harbor's redundant 15GB env-main + BuildKit rebuilds for Engine-B nop/oracle QA.
 
     Runs the frozen `cwci/gha-verifier:v1` container directly with `--network none` against
@@ -3050,7 +3070,21 @@ def _run_direct_gha_verifier_trial(task: Path, harbor_agent: str, agent: str, jo
         toml_ver_sec = float((tdoc.get("verifier") or {}).get("timeout_sec") or 4800.0)
     except Exception:
         pass
-    ver_timeout = int(max(600.0, min(toml_ver_sec, float(os.environ.get("CWCI_FAST_VERIFIER_MAX_SEC", "1500") or 1500))))
+    e2e_budget_sec = int(os.environ.get("CWCI_TASK_E2E_BUDGET_SEC", "1200") or 1200)
+    b_elapsed = _task_build_elapsed_sec(task_p, default_sec=480.0)
+    rem_e2e_sec = max(240, int(e2e_budget_sec - min(b_elapsed, 840.0) - 45))
+    if max_wall_sec is not None:
+        rem_e2e_sec = max(180, min(rem_e2e_sec, int(max_wall_sec)))
+    ver_timeout = int(
+        max(
+            240.0,
+            min(
+                toml_ver_sec,
+                float(rem_e2e_sec + 45),
+                float(os.environ.get("CWCI_FAST_VERIFIER_MAX_SEC", "600") or 600),
+            ),
+        )
+    )
 
     trial_name = f"{task_p.name[:32]}__fast{harbor_agent}{int(time.time() * 1000) % 100000:05d}"
     trial_dir = (job / trial_name).resolve()
@@ -3088,16 +3122,14 @@ def _run_direct_gha_verifier_trial(task: Path, harbor_agent: str, agent: str, jo
     if fail_repo_host is not None:
         extra_fast_mounts.extend(["-v", f"{fail_repo_host}:/fail_repo:ro"])
 
-    max_inner_sec = int(os.environ.get("CWCI_FAST_INNER_TIMEOUT_SEC", "1860") or 1860)
+    cfg_inner_sec = int(os.environ.get("CWCI_FAST_INNER_TIMEOUT_SEC", "540") or 540)
+    max_inner_sec = max(180, min(cfg_inner_sec, rem_e2e_sec, max(180, ver_timeout - 45)))
     try:
         spec_doc = json.loads((tests_dir / "verify_spec.json").read_text(encoding="utf-8"))
         fast_spec_doc = dict(spec_doc)
         spec_changed = False
         cur_tsec = int(fast_spec_doc.get("timeout_sec") or 0)
-        if cur_tsec <= 900:
-            fast_spec_doc["timeout_sec"] = min(1200, max_inner_sec)
-            spec_changed = True
-        elif cur_tsec > max_inner_sec:
+        if cur_tsec <= 0 or cur_tsec > max_inner_sec:
             fast_spec_doc["timeout_sec"] = max_inner_sec
             spec_changed = True
         if (
@@ -3108,12 +3140,12 @@ def _run_direct_gha_verifier_trial(task: Path, harbor_agent: str, agent: str, jo
             if narrowed is not None:
                 fast_spec_doc = narrowed
                 spec_changed = True
-        skip_oracle_redundant_passes = (
-            harbor_agent == "oracle"
+        skip_fast_admission_probe = (
+            harbor_agent in ("nop", "oracle")
             and os.environ.get("CWCI_FAST_ORACLE_SKIP_PROBE", "1").strip().lower() not in ("0", "false", "no")
             and not fast_spec_doc.get("allow_workflow_edits")
         )
-        if skip_oracle_redundant_passes:
+        if skip_fast_admission_probe:
             if (
                 fast_spec_doc.get("always_run_test_probe")
                 or fast_spec_doc.get("test_execution_probe")
@@ -3242,14 +3274,14 @@ def _run_direct_gha_verifier_trial(task: Path, harbor_agent: str, agent: str, jo
                 docker_cmd,
                 stdout=log,
                 stderr=subprocess.STDOUT,
-                timeout=ver_timeout + 120,
+                timeout=max_inner_sec + 45,
                 check=False,
             )
     except subprocess.TimeoutExpired:
         subprocess.run(["docker", "rm", "-f", cname], capture_output=True, timeout=30, check=False)
         exc_info = {
             "exception_type": "VerifierTimeoutError",
-            "exception_message": f"direct gha-verifier exceeded {ver_timeout + 120}s budget",
+            "exception_message": f"direct gha-verifier exceeded {max_inner_sec + 45}s budget",
         }
         proc = None
     finally:
@@ -3337,10 +3369,19 @@ def execute_locked(task, agent, jobs, cli):
             and os.environ.get("CWCI_DIRECT_GHA_VERIFIER", "1").strip().lower() not in ("0", "false", "no")
         )
         if use_direct_fast:
-            max_inline_tries = 2 + int(os.environ.get("CWCI_INLINE_EVAL_MAX_HOT_REPAIRS", "2") or 2)
+            eval_t0 = time.monotonic()
+            e2e_cap = int(os.environ.get("CWCI_TASK_E2E_BUDGET_SEC", "1200") or 1200)
+            b_sec = _task_build_elapsed_sec(Path(task), default_sec=480.0)
+            eval_wall_cap = max(300, int(e2e_cap - min(b_sec, 840.0)))
+            max_inline_tries = 1 + int(os.environ.get("CWCI_INLINE_EVAL_MAX_HOT_REPAIRS", "1") or 1)
             for _inline_idx in range(max_inline_tries):
+                _rem_wall = int(eval_wall_cap - (time.monotonic() - eval_t0))
+                if _inline_idx > 0 and _rem_wall < 180:
+                    break
                 _trial_started_at = time.time()
-                if _run_direct_gha_verifier_trial(Path(task), harbor_agent, agent, jobs, job):
+                if _run_direct_gha_verifier_trial(
+                    Path(task), harbor_agent, agent, jobs, job, max_wall_sec=max(180, _rem_wall - 30)
+                ):
                     cleanup_trial_containers(job)
                     results = list(job.glob("*/result.json"))
                 if len(results) != 1 or _inline_idx + 1 >= max_inline_tries:
