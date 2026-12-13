@@ -339,8 +339,8 @@ GHA_REPAIRABLE_STATUSES = {
     "developer_unexpected_reward",
     "historical_diagnostic_mismatch",
 }
-MAX_SINGLE_BUILD_SEC = int(os.environ.get("CWCI_MAX_SINGLE_BUILD_SEC", "780") or 780)
-MAX_HEAVY_BUILD_SEC = int(os.environ.get("CWCI_MAX_HEAVY_BUILD_SEC", "840") or 840)
+MAX_SINGLE_BUILD_SEC = int(os.environ.get("CWCI_MAX_SINGLE_BUILD_SEC", "720") or 720)
+MAX_HEAVY_BUILD_SEC = int(os.environ.get("CWCI_MAX_HEAVY_BUILD_SEC", "780") or 780)
 MAX_GHA_REPAIR_ROUNDS = 3
 MAX_GHA_SAME_SIG_RETRIES = 2
 
@@ -8937,7 +8937,7 @@ def build_gha_image(
             if prio_cap > max_single_sec:
                 max_single_sec = prio_cap
         else:
-            default_np_cap = "840" if is_heavy_hard_task else "780"
+            default_np_cap = "780" if is_heavy_hard_task else "720"
             non_prio_cap = int(os.environ.get("CWCI_MAX_NON_PRIORITY_BUILD_SEC", default_np_cap) or default_np_cap)
             if non_prio_cap > 0:
                 max_single_sec = min(max_single_sec, non_prio_cap)
@@ -9170,7 +9170,7 @@ def build_gha_image(
                             stdout=log, stderr=subprocess.STDOUT, check=True, timeout=min(600, _rem_build_sec(150)), env=build_env,
                         )
                     rec_wall_budget = _rem_build_sec(90)
-                    default_rc_to = "660" if is_heavy_hard_task else "600"
+                    default_rc_to = "600" if is_heavy_hard_task else "540"
                     cfg_rec_timeout = int(os.environ.get("HARDCI_GHA_RECORD_TIMEOUT", default_rc_to) or default_rc_to)
                     eff_rc_timeout = min(cfg_rec_timeout, max(90, rec_wall_budget - 60))
                     rec_meta: dict[str, Any] = {}
