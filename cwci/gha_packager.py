@@ -8517,22 +8517,17 @@ def build_gha_image(
             save(receipt, out)
             return out
 
-    _only_failing_jobs = os.environ.get("CWCI_GHA_FAILING_JOBS_ONLY", "1").strip().lower() not in ("0", "false", "no")
     _inc_sib: bool | None = (
-        False
-        if _only_failing_jobs
-        else (
-            bool(_rt_policy["include_siblings"])
-            if "include_siblings" in _rt_policy
-            else None
-        )
+        bool(_rt_policy["include_siblings"])
+        if "include_siblings" in _rt_policy
+        else None
     )
     optional_siblings: dict[str, list[str]] = {}
     primary_wfs, jobs_map, historical_fragments = select_target_workflows_and_jobs(
         dest, row, candidates, scope,
         include_siblings=_inc_sib,
         optional_siblings_out=optional_siblings,
-        single_job_light_gate=(False if _only_failing_jobs else (not bool(_inc_sib))),
+        single_job_light_gate=(not bool(_inc_sib)),
     )
     # Apply Rule 6.3 pruned optional sibling jobs (strictly constrained to optional_siblings; never removes required jobs)
     pruned_siblings = repair_doc.get("prune_sibling_jobs") or {}
@@ -9737,10 +9732,27 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
                     if _ord:
                         _causal_jobs[_wfk] = _ord
                 if _causal_jobs:
-                    # Strictly keep ONLY historically failing target job(s) + their transitive `needs:` dependency chain
-                    # (zero extra sibling jobs in build, nop, oracle, or Harbor verification for maximum build & eval speed).
                     stripped_jobs = _causal_jobs
             if stripped_jobs:
+                has_pub_svc = bool(
+                    receipt.get("service_image_overrides")
+                    or row.get("has_service_sidecar")
+                    or row.get("services")
+                )
+                # Only when a non-sidecar task is down to 1 single job, supplement at most 1 lightweight
+                # `lint / typecheck / check / fmt / clippy / vet` sibling from the same workflow.
+                if len(stripped_jobs) == 1 and sum(len(v) for v in stripped_jobs.values()) == 1 and not has_pub_svc:
+                    wf0 = next(iter(stripped_jobs))
+                    _bad0 = set(((receipt.get("dropped_sibling_jobs") or {}).get(wf0)) or ())
+                    opt_cands = [
+                        j for j in (raw_gha_jobs.get(wf0) or ())
+                        if j not in stripped_jobs[wf0]
+                        and j not in _bad0
+                        and _pub_light_re.search(j)
+                        and not _pub_drag_re.search(j)
+                    ]
+                    if opt_cands:
+                        stripped_jobs[wf0] = stripped_jobs[wf0] + [opt_cands[0]]
                 raw_gha_jobs = stripped_jobs
         eff_gha_wfs = [w for w in (receipt.get("gha_workflows") or []) if w in raw_gha_jobs] or list(raw_gha_jobs.keys())
         _kept_job_cnt = sum(len(v) for v in raw_gha_jobs.values() if isinstance(v, list))
