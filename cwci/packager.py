@@ -1834,10 +1834,16 @@ def _is_heavy_compile_repo(repo: str) -> bool:
 _BUILD_FS_CLASS_CACHE: dict[str, tuple[bool, bool]] = {}
 
 
+_LIGHT_RUST_CLI_RE = re.compile(r"(?:^|/)zizmor$", re.I)
+
+
 def _classify_repo_build_fs(bdir: Path, wrong_sha: str = "HEAD") -> tuple[bool, bool]:
     """Return `(is_pnpm_monorepo, is_cold_heavy_lang)` cached per build directory."""
-    _fast_warm = os.environ.get("CWCI_GHA_FAST_WARM", "1").strip().lower() not in ("0", "false", "no")
-    ck = f"{bdir}:{wrong_sha[:12]}:{int(_fast_warm)}"
+    _fast_rec = (
+        os.environ.get("CWCI_GHA_FAST_WARM", "0").strip().lower() not in ("0", "false", "no")
+        or int(os.environ.get("HARDCI_GHA_RECORD_TIMEOUT", "480") or 480) <= 600
+    )
+    ck = f"{bdir}:{wrong_sha[:12]}:{int(_fast_rec)}"
     if ck in _BUILD_FS_CLASS_CACHE:
         return _BUILD_FS_CLASS_CACHE[ck]
     is_pnpm_mono = False
@@ -1911,12 +1917,12 @@ def _classify_repo_build_fs(bdir: Path, wrong_sha: str = "HEAD") -> tuple[bool, 
     if has_root_go_or_py and not has_root_cargo:
         is_heavy_lang = False
     else:
-        _ws_pkg_lim = 8 if (_fast_warm and not is_heavy_lang) else 5
+        _ws_pkg_lim = 18 if (_fast_rec and not is_heavy_lang) else 5
         if root_pnpm_ws and (pkg_json_count >= _ws_pkg_lim or not (bdir / "source.git").is_dir()):
             is_pnpm_mono = True
         elif root_lock_kind:
-            if _fast_warm and not is_heavy_lang:
-                lim = 900000 if root_lock_kind == "pnpm-lock.yaml" else (1000000 if root_lock_kind == "yarn.lock" else 2000000)
+            if _fast_rec and not is_heavy_lang:
+                lim = 2500000 if root_lock_kind == "pnpm-lock.yaml" else (2500000 if root_lock_kind == "yarn.lock" else 4500000)
             else:
                 lim = 400000 if root_lock_kind == "pnpm-lock.yaml" else (600000 if root_lock_kind == "yarn.lock" else 1800000)
             if root_max_lock > lim:
@@ -1930,6 +1936,8 @@ def _is_slow_build_pool_row(row: dict, has_warm_sib: bool = False) -> bool:
     repo = str(row.get("repository") or "").strip()
     if auditor.HEAVY_GUI_ELECTRON_TRAP_RE.search(repo):
         return True
+    if _LIGHT_RUST_CLI_RE.search(repo):
+        return False
     is_pnpm_mono, is_heavy_lang = False, False
     has_fs_probe = False
     if row.get("wrong") and row.get("right"):
@@ -4318,8 +4326,6 @@ def run_eval_queue(cli, follow, workers=6):
 
             def _is_eff_slow_cand(repo_s: str, tdir: Path, jobs_p: Path, est_jobs: int = 0) -> bool:
                 if _is_slow_eval_pool_candidate(repo_s, tdir, jobs_p, est_jobs):
-                    return True
-                if _prio_gpr_eval and _eval_eco_tier(tdir) >= 2:
                     return True
                 if small_first and _task_img_gb(tdir) > max_fast_gb:
                     return True

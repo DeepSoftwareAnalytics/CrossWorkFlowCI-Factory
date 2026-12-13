@@ -1206,7 +1206,8 @@ jobs:
         from pathlib import Path
         from cwci import cli
         gp_src = (Path(__file__).resolve().parents[1] / "cwci" / "gha_packager.py").read_text(encoding="utf-8")
-        self.assertIn("opportunistic pre-seal timed out after 240s; proceeding with recorded cache", gp_src)
+        self.assertIn("precommit_offline_preflight_failed: pre-seal offline dependency check failed", gp_src)
+        self.assertIn("opportunistic pre-seal timed out after 720s; proceeding with recorded cache", gp_src)
         self.assertIn("-size +8M -delete", gp_src)
         self.assertIn("ENV RUST_TEST_THREADS=4", gp_src)
         self.assertIn("docker_commit_slots", gp_src)
@@ -2072,6 +2073,27 @@ jobs:
                 self.assertLessEqual(gha_packager.MAX_HEAVY_BUILD_SEC, 2400)
                 (task_demo / "environment.lock.json").write_text(json.dumps({"build_elapsed_sec": 660.0}))
                 self.assertAlmostEqual(packager._task_build_elapsed_sec(task_demo), 660.0)
+
+                # v992: 3-step directive unit checks (offline preflight, 4 pre-build static filters, 480s cap)
+                self.assertIn("pnpm install -r --include-workspace-root --offline", gha_packager._WARM_SMOKE_SCRIPT)
+                self.assertIn("uv sync --offline --locked", gha_packager._WARM_SMOKE_SCRIPT)
+                self.assertIsNotNone(
+                    gha_packager._find_unclosed_gha_expr_in_scalar(
+                        """echo '[cwci offline R4] "+${{ github.event_name == push '&& format('refs/heads/{0}', 'dev') }}"'"""
+                    )
+                )
+                self.assertIsNone(
+                    gha_packager._find_unclosed_gha_expr_in_scalar(
+                        """echo "${{ github.event_name == 'push' && format('refs/heads/{0}', 'dev') }}" """
+                    )
+                )
+                self.assertEqual(
+                    gha_packager._job_hazard({"runs-on": "ubuntu-latest", "steps": [{"shell": "pwsh", "run": "Write-Host hi"}]}),
+                    "unsupported_shell:pwsh",
+                )
+                self.assertIsNotNone(
+                    gha_packager._job_hazard({"runs-on": "ubuntu-latest", "steps": [{"run": "cargo +nightly miri test"}]})
+                )
 
 
 if __name__ == "__main__":

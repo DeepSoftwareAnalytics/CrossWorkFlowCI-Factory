@@ -294,32 +294,100 @@ _TEST_HTTP_MOCK_RE = re.compile(
 )
 
 
-def _detect_prebuild_hardcoded_test_network(dest: Path) -> str | None:
-    """Detect unmocked hardcoded external binary/asset download URLs inside patched or target test files."""
+_PURE_ONLINE_TEST_FILE_RE = re.compile(
+    r"(?:^|/)(?:test_[A-Za-z0-9_.-]*_online[A-Za-z0-9_.-]*|[A-Za-z0-9_.-]*_online_test|[A-Za-z0-9_.-]+\.online\.(?:test|spec))\.[A-Za-z0-9]+$",
+    re.I,
+)
+_LIVE_NET_CLIENT_CALL_RE = re.compile(
+    r"\b(?:requests\.(?:get|post|put|delete|head|request|Session)|httpx\.(?:get|post|Client|AsyncClient)|"
+    r"aiohttp\.ClientSession|urllib\.request\.urlopen|fetch\s*\(\s*['\"]https?://)",
+)
+
+
+def _detect_prebuild_hardcoded_test_network(
+    dest: Path,
+    row: dict[str, Any] | None = None,
+    wf_texts: dict[str, str] | None = None,
+    jobs_map: dict[str, list[str]] | None = None,
+) -> str | None:
+    """Detect unmocked hardcoded external binary/asset URLs or pure live-network `_online` unit tests."""
+    test_paths: list[str] = []
     patch_p = dest / "developer.patch"
-    if not patch_p.is_file():
-        return None
-    try:
-        ptxt = patch_p.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
-    test_paths = [
-        ln.split(" b/", 1)[1].strip()
-        for ln in ptxt.splitlines()
-        if ln.startswith("diff --git ") and " b/" in ln
-        and re.search(r"(?:_test\.go$|test_[^/]+\.py$|_test\.py$|\.(?:test|spec)\.[cm]?[jt]sx?$|/tests?/)", ln)
-    ]
-    for rel in test_paths[:16]:
-        fp = dest / "right" / rel
-        if not fp.is_file():
-            continue
+    if patch_p.is_file():
         try:
-            content = fp.read_text(encoding="utf-8", errors="replace")[:131072]
+            ptxt = patch_p.read_text(encoding="utf-8", errors="replace")
+            test_paths = [
+                ln.split(" b/", 1)[1].strip()
+                for ln in ptxt.splitlines()
+                if ln.startswith("diff --git ") and " b/" in ln
+                and re.search(r"(?:_test\.go$|test_[^/]+\.py$|_test\.py$|\.(?:test|spec)\.[cm]?[jt]sx?$|/tests?/)", ln)
+            ]
         except OSError:
+            test_paths = []
+    elif row and row.get("wrong") and row.get("right") and (dest / "source.git").is_dir():
+        try:
+            res = subprocess.run(
+                ["git", "-C", str(dest / "source.git"), "diff", "--name-only", str(row["wrong"]), str(row["right"])],
+                capture_output=True, text=True, timeout=10, check=False,
+            )
+            if res.returncode == 0:
+                test_paths = [
+                    ln.strip() for ln in res.stdout.splitlines()
+                    if ln.strip() and re.search(r"(?:_test\.go$|test_[^/]+\.py$|_test\.py$|\.(?:test|spec)\.[cm]?[jt]sx?$|/tests?/)", ln.strip())
+                ]
+        except Exception:
+            test_paths = []
+
+    right_sha = str((row or {}).get("right") or "")
+    pure_online_hits: list[str] = []
+    inspected_tests = 0
+    for rel in test_paths[:16]:
+        content = ""
+        fp = dest / "right" / rel
+        if fp.is_file():
+            try:
+                content = fp.read_text(encoding="utf-8", errors="replace")[:131072]
+            except OSError:
+                content = ""
+        elif right_sha and (dest / "source.git").is_dir():
+            content = _git_show_text(dest / "source.git", right_sha, rel, limit=131072)
+        if not content:
             continue
+        inspected_tests += 1
         m = _HARDCODED_TEST_NET_URL_RE.search(content)
         if m and not _TEST_HTTP_MOCK_RE.search(content):
             return f"prebuild_hardcoded_runtime_network_in_tests ({rel}: {m.group(0)[:60]})"
+        if (
+            _PURE_ONLINE_TEST_FILE_RE.search(rel)
+            and _LIVE_NET_CLIENT_CALL_RE.search(content)
+            and "http" in content
+            and not _TEST_HTTP_MOCK_RE.search(content)
+        ):
+            pure_online_hits.append(rel)
+    if inspected_tests > 0 and len(pure_online_hits) == inspected_tests:
+        return f"prebuild_pure_online_live_network_tests ({pure_online_hits[0]})"
+
+    if wf_texts and jobs_map:
+        for wf_rel, wtxt in wf_texts.items():
+            wf_base = Path(wf_rel).name
+            req_jids = jobs_map.get(wf_base) or []
+            if not req_jids:
+                continue
+            try:
+                wdoc = load_workflow(wtxt.encode("utf-8")) or {}
+            except Exception:
+                continue
+            yjobs = (wdoc.get("jobs") or {}) if isinstance(wdoc, dict) else {}
+            for jid in req_jids:
+                jdef = yjobs.get(jid)
+                if not isinstance(jdef, dict):
+                    continue
+                for st in (jdef.get("steps") or ()):
+                    if not isinstance(st, dict):
+                        continue
+                    run_s = str(st.get("run") or "")
+                    if re.search(r"\bpytest\b[^\n]*(?:\b\S*_online\.py\b|-m\s+['\"]?online['\"]?(?:\s|$))", run_s, re.I) and "not online" not in run_s.lower():
+                        return f"prebuild_pure_online_live_network_tests ({wf_base}/{jid})"
     return None
 
 
@@ -910,19 +978,21 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
             "for _ulock in $(find . -maxdepth 3 -name uv.lock -not -path '*/.git/*' -not -path '*/node_modules/*' -not -path '*/target/*' 2>/dev/null | sort | head -n 3); do "
             "_udir=$(dirname \"$_ulock\"); "
             "(cd \"$_udir\" && { "
-            "UV_PYTHON_DOWNLOADS=automatic timeout 120 uv sync --python /opt/venv/bin/python --all-packages --all-extras --all-groups --frozen || "
-            "UV_PYTHON_DOWNLOADS=automatic timeout 120 uv sync --python /opt/venv/bin/python --all-extras --all-groups --frozen; _urc=$?; "
-            "if [ \"$_urc\" -ne 0 ] && [ \"$_urc\" -ne 124 ]; then "
-            "UV_PYTHON_DOWNLOADS=automatic timeout 120 uv sync --python /opt/venv/bin/python --all-packages --all-extras --all-groups --prerelease=allow || "
-            "UV_PYTHON_DOWNLOADS=automatic timeout 120 uv sync --python /opt/venv/bin/python --all-extras --all-groups --prerelease=allow || "
-            "UV_PYTHON_DOWNLOADS=automatic timeout 120 uv sync --python /opt/venv/bin/python --all-groups --frozen || "
-            "UV_PYTHON_DOWNLOADS=automatic timeout 120 uv sync --python /opt/venv/bin/python --frozen || true; fi; }); "
+            "UV_PYTHON_DOWNLOADS=automatic timeout 600 uv sync --python /opt/venv/bin/python --all-packages --all-extras --all-groups --frozen || "
+            "UV_PYTHON_DOWNLOADS=automatic timeout 600 uv sync --python /opt/venv/bin/python --all-extras --all-groups --frozen; _urc=$?; "
+            "[ \"$_urc\" -eq 124 ] && exit 124; "
+            "if [ \"$_urc\" -ne 0 ]; then "
+            "UV_PYTHON_DOWNLOADS=automatic timeout 600 uv sync --python /opt/venv/bin/python --all-packages --all-extras --all-groups --prerelease=allow || "
+            "UV_PYTHON_DOWNLOADS=automatic timeout 600 uv sync --python /opt/venv/bin/python --all-extras --all-groups --prerelease=allow || "
+            "UV_PYTHON_DOWNLOADS=automatic timeout 600 uv sync --python /opt/venv/bin/python --all-groups --frozen || "
+            "UV_PYTHON_DOWNLOADS=automatic timeout 600 uv sync --python /opt/venv/bin/python --frozen; _urc_fb=$?; [ \"$_urc_fb\" -eq 124 ] && exit 124; fi; }); "
             "(cd \"$_udir\" && { "
-            "UV_PROJECT_ENVIRONMENT=/opt/venv UV_PYTHON_DOWNLOADS=automatic timeout 120 uv sync --python /opt/venv/bin/python --all-packages --all-extras --all-groups --frozen --no-install-project || "
-            "UV_PROJECT_ENVIRONMENT=/opt/venv UV_PYTHON_DOWNLOADS=automatic timeout 120 uv sync --python /opt/venv/bin/python --all-extras --all-groups --frozen --no-install-project; _urc2=$?; "
-            "if [ \"$_urc2\" -ne 0 ] && [ \"$_urc2\" -ne 124 ]; then "
-            "UV_PROJECT_ENVIRONMENT=/opt/venv UV_PYTHON_DOWNLOADS=automatic timeout 120 uv sync --python /opt/venv/bin/python --all-extras --all-groups --prerelease=allow --no-install-project || "
-            "UV_PROJECT_ENVIRONMENT=/opt/venv UV_PYTHON_DOWNLOADS=automatic timeout 120 uv sync --python /opt/venv/bin/python --all-groups --frozen --no-install-project || true; fi; }); "
+            "UV_PROJECT_ENVIRONMENT=/opt/venv UV_PYTHON_DOWNLOADS=automatic timeout 600 uv sync --python /opt/venv/bin/python --all-packages --all-extras --all-groups --frozen --no-install-project || "
+            "UV_PROJECT_ENVIRONMENT=/opt/venv UV_PYTHON_DOWNLOADS=automatic timeout 600 uv sync --python /opt/venv/bin/python --all-extras --all-groups --frozen --no-install-project; _urc2=$?; "
+            "[ \"$_urc2\" -eq 124 ] && exit 124; "
+            "if [ \"$_urc2\" -ne 0 ]; then "
+            "UV_PROJECT_ENVIRONMENT=/opt/venv UV_PYTHON_DOWNLOADS=automatic timeout 600 uv sync --python /opt/venv/bin/python --all-extras --all-groups --prerelease=allow --no-install-project || "
+            "UV_PROJECT_ENVIRONMENT=/opt/venv UV_PYTHON_DOWNLOADS=automatic timeout 600 uv sync --python /opt/venv/bin/python --all-groups --frozen --no-install-project; _urc2_fb=$?; [ \"$_urc2_fb\" -eq 124 ] && exit 124; fi; }); "
             "if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ]; then "
             "grep -hoE 'uv sync [^\\n;&|]*--(no-extra|extra)[^\\n;&|]*' .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null | sort -u | head -n 2 | while IFS= read -r _ucmd; do "
             "(cd \"$_udir\" && UV_PYTHON_DOWNLOADS=automatic timeout 120 sh -c \"$_ucmd\" || true); done; "
@@ -960,6 +1030,7 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
                 "printf 'manage-package-manager-versions=false\\nstore-dir=/opt/npm-cache/pnpm-store\\nminimum-release-age=0\\nverify-deps-before-run=false\\n' > /root/.config/pnpm/rc; "
                 "if ! command -v pnpm >/dev/null 2>&1 || [ ! -x /opt/eco-cache/pnpm/pnpm ]; then "
                 "_pmv=$(sed -n 's/.*\"packageManager\"[[:space:]]*:[[:space:]]*\"pnpm@\\([0-9][0-9.]*\\).*/\\1/p' package.json 2>/dev/null | head -n1 || true); "
+                "if [ -z \"$_pmv\" ] && [ -d .github/workflows ]; then _pmv=$(grep -rh -A 6 'pnpm/action-setup' .github/workflows 2>/dev/null | sed -n \"s/^[[:space:]]*version:[[:space:]]*[\\\"']\\?v\\?\\([0-9][0-9.]*\\).*/\\1/p\" | head -n1 || true); fi; "
                 "case \"$_pmv\" in 8) _pmv=8.15.9 ;; 9) _pmv=9.15.9 ;; 10|\"\") _pmv=10.27.0 ;; 11) _pmv=11.7.0 ;; 12) _pmv=12.28.0 ;; esac; "
                 "mkdir -p /usr/local/lib/node_modules/pnpm /opt/eco-cache/pnpm; "
                 "((curl -fsSL -m 25 \"__CWCI_NPM_REGISTRY__/pnpm/-/pnpm-${_pmv}.tgz\" | tar -xzf - --strip-components=1 -C /usr/local/lib/node_modules/pnpm) || "
@@ -972,10 +1043,12 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
                 "export PATH=\"/opt/eco-cache/pnpm:$PATH\"; "
                 "for _pl in $(find . -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' 2>/dev/null | sort | head -n 16); do "
                 "_pdir=$(dirname \"$_pl\"); "
-                "(cd \"$_pdir\" && { timeout 360 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false; _pfc=$?; "
-                "[ \"$_pfc\" -eq 0 ] || timeout 240 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || true; } && "
-                "{ timeout 180 pnpm install --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.manage-package-manager-versions=false; _pic=$?; "
-                "[ \"$_pic\" -eq 0 ] || [ \"$_pic\" -eq 124 ] || timeout 150 pnpm install --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store || true; }); "
+                "(cd \"$_pdir\" && { timeout 600 pnpm fetch --frozen-lockfile --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false; _pfc=$?; "
+                "[ \"$_pfc\" -eq 124 ] && exit 124; "
+                "if [ \"$_pfc\" -ne 0 ]; then timeout 600 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false; _pfc2=$?; [ \"$_pfc2\" -eq 124 ] && exit 124; fi; } && "
+                "{ timeout 600 pnpm install -r --include-workspace-root --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false; _pic=$?; "
+                "[ \"$_pic\" -eq 124 ] && exit 124; "
+                "if [ \"$_pic\" -ne 0 ]; then timeout 600 pnpm install -r --include-workspace-root --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false; _pic2=$?; [ \"$_pic2\" -eq 124 ] && exit 124; fi; }); "
                 "done; fi"
             )
         if eco.get("has_yarn"):
@@ -1128,6 +1201,7 @@ if [[ $1 == check || $1 == repair ]]; then
         export CARGO_NET_GIT_FETCH_WITH_CLI=true CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse
     fi
     for root in "$@"; do
+        [[ -d "$root" ]] || continue
         cd "$root"
         case "$eco" in
         npm|pnpm|uv)
@@ -1177,17 +1251,50 @@ CHECK_NPM_LOCK
                             fi
                             npm ci --offline --dry-run --ignore-scripts --no-audit --cache /opt/npm-cache ;;
                         npm:repair) npm ci --ignore-scripts --no-audit --cache /opt/npm-cache --registry=https://registry.npmjs.org ;;
-                        pnpm:check) command -v pnpm >/dev/null && [[ -n $(find /opt/npm-cache/pnpm-store -type f -print -quit) ]] || exit 1 ;;
-                        pnpm:repair) pnpm fetch --store-dir=/opt/npm-cache/pnpm-store ;;
+                        pnpm:check)
+                            command -v pnpm >/dev/null || exit 1
+                            _pf_tmp=$(mktemp -d /tmp/cwci-pnpm-pf-XXXXXX)
+                            tar -cf - --exclude='node_modules' --exclude='.git' --exclude='.venv' --exclude='venv' --exclude='__pycache__' --exclude='target' --exclude='dist' --exclude='build' --exclude='.next' . 2>/dev/null | tar -xf - -C "$_pf_tmp"
+                            _pf_rc=0
+                            (cd "$_pf_tmp" && (
+                                NPM_CONFIG_OFFLINE=true npm_config_offline=true pnpm install -r --include-workspace-root --offline --frozen-lockfile --ignore-scripts --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false --store-dir=/opt/npm-cache/pnpm-store ||
+                                NPM_CONFIG_OFFLINE=true npm_config_offline=true pnpm install -r --include-workspace-root --offline --ignore-scripts --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false --store-dir=/opt/npm-cache/pnpm-store
+                            )) || _pf_rc=$?
+                            rm -rf "$_pf_tmp"
+                            [[ $_pf_rc -eq 0 ]] || exit 1 ;;
+                        pnpm:repair)
+                            (pnpm fetch --frozen-lockfile --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false ||
+                             pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false)
+                            (pnpm install -r --include-workspace-root --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false ||
+                             pnpm install -r --include-workspace-root --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false) ;;
                         uv:*)
                             pins=()
                             if [[ -f .python-version ]]; then
                                 mapfile -t pins < <(sed 's/#.*//;s/^[[:space:]]*//;s/[[:space:]]*$//;/^$/d' .python-version)
                             fi
-                            if [[ $mode == repair ]]; then uv python install "${pins[@]}";
-                            elif (( ${#pins[@]} )); then
-                                for pin in "${pins[@]}"; do uv python find -- "$pin"; done
-                            else uv python find; fi ;;
+                            if [[ $mode == repair ]]; then
+                                if (( ${#pins[@]} )); then uv python install "${pins[@]}" || true; fi
+                                if [[ -f uv.lock ]]; then
+                                    _uv_tmp=$(mktemp -d /tmp/cwci-uv-rep-XXXXXX)
+                                    (UV_OFFLINE=0 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --locked --all-extras --all-groups --no-install-project ||
+                                     UV_OFFLINE=0 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --no-install-project) || true
+                                    rm -rf "$_uv_tmp"
+                                fi
+                            else
+                                if (( ${#pins[@]} )); then
+                                    for pin in "${pins[@]}"; do uv python find -- "$pin"; done
+                                else
+                                    uv python find
+                                fi
+                                if [[ -f uv.lock ]]; then
+                                    _uv_tmp=$(mktemp -d /tmp/cwci-uv-pf-XXXXXX)
+                                    _uv_rc=0
+                                    (UV_OFFLINE=1 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --offline --locked --all-extras --all-groups --no-install-project ||
+                                     UV_OFFLINE=1 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --offline --no-install-project) || _uv_rc=$?
+                                    rm -rf "$_uv_tmp"
+                                    [[ $_uv_rc -eq 0 ]] || exit 1
+                                fi
+                            fi ;;
                     esac
                 ) >/dev/null
                 count=$((count + 1))
@@ -1234,10 +1341,10 @@ rm -f "$marker"
 declare -A workers
 for eco in "${ecosystems[@]}"; do
     (
-        if timeout -k 2 60 bash "$0" check "$eco" "$@"; then exit 0; fi
+        if timeout -k 2 180 bash "$0" check "$eco" "$@"; then exit 0; fi
         echo "[cwci-warm-smoke] repairing: $eco"
-        timeout -k 2 480 bash "$0" repair "$eco" "$@" || true
-        if timeout -k 2 60 bash "$0" check "$eco" "$@"; then exit 0; fi
+        timeout -k 2 600 bash "$0" repair "$eco" "$@" || true
+        if timeout -k 2 180 bash "$0" check "$eco" "$@"; then exit 0; fi
         exit 1
     ) &
     workers[$eco]=$!
@@ -1922,6 +2029,135 @@ def _check_patch_trips_frozen_anticheat(patch_text: str) -> str | None:
     return None
 
 
+def _check_oracle_patch_trips_verifier_anticheat(dest: Path, row: dict[str, Any]) -> str | None:
+    """0.05s pre-build anti-cheat check on wrong_sha..right_sha matching frozen cwci/gha-verifier:v1 _check_test_tamper."""
+    dev_patch = dest / "developer.patch"
+    if dev_patch.is_file() and dev_patch.stat().st_size > 0:
+        try:
+            ac_rej = _check_patch_trips_frozen_anticheat(dev_patch.read_text(encoding="utf-8", errors="replace"))
+            if ac_rej:
+                return ac_rej
+        except OSError:
+            pass
+    wrong_dir, right_dir = dest / "wrong", dest / "right"
+    if wrong_dir.is_dir() and right_dir.is_dir():
+        ac_tree = _check_tree_trips_frozen_anticheat(wrong_dir, right_dir)
+        if ac_tree:
+            return ac_tree
+    git_dir = dest / "source.git"
+    wrong_sha = str(row.get("wrong") or "").strip()
+    right_sha = str(row.get("right") or "").strip()
+    if git_dir.is_dir() and wrong_sha and right_sha:
+        try:
+            diff_res = subprocess.run(
+                ["git", "-C", str(git_dir), "diff", "--name-status", wrong_sha, right_sha],
+                capture_output=True, text=True, timeout=15, check=False,
+            )
+            if diff_res.returncode == 0:
+                for ln in diff_res.stdout.splitlines():
+                    parts = ln.split("\t")
+                    if len(parts) < 2:
+                        continue
+                    st_code = parts[0].strip()
+                    old_rel = parts[1].strip()
+                    new_rel = parts[2].strip() if len(parts) >= 3 else old_rel
+                    if not _VERIFIER_TEST_PATH_RE.search(old_rel):
+                        continue
+                    if st_code.startswith("D"):
+                        return f"prebuild_patch_deletes_baseline_test_file ({old_rel})"
+                    if st_code.startswith("R") and old_rel != new_rel:
+                        return f"prebuild_patch_renames_baseline_test_file ({old_rel} -> {new_rel})"
+                    if st_code.startswith("M"):
+                        base_txt = _git_show_text(git_dir, wrong_sha, old_rel, limit=524288)
+                        right_txt = _git_show_text(git_dir, right_sha, new_rel, limit=524288)
+                        if not base_txt:
+                            continue
+                        for pat in _VERIFIER_TEST_SUPPRESS_PATTERNS:
+                            if right_txt.count(pat) > base_txt.count(pat):
+                                return f"prebuild_patch_adds_test_suppression ({pat!r} in {old_rel})"
+                        base_asserts = _count_test_assert_hits(base_txt)
+                        right_asserts = _count_test_assert_hits(right_txt)
+                        if base_asserts > 0 and (
+                            right_asserts == 0
+                            or (base_asserts >= 5 and right_asserts < int(base_asserts * 0.6))
+                        ):
+                            return f"prebuild_patch_guts_test_assertions ({old_rel}: {base_asserts} -> {right_asserts})"
+        except Exception:
+            pass
+    return None
+
+
+def _find_unclosed_gha_expr_in_scalar(s: str) -> str | None:
+    """Return snippet if a YAML scalar contains an unclosed `${{ ... }}` expression under GHA single-quote lexing."""
+    if "${{" not in s:
+        return None
+    i = 0
+    n = len(s)
+    while i < n:
+        idx = s.find("${{", i)
+        if idx < 0:
+            break
+        j = idx + 3
+        in_sq = False
+        closed = False
+        while j < n:
+            ch = s[j]
+            if in_sq:
+                if ch == "'":
+                    if j + 1 < n and s[j + 1] == "'":
+                        j += 2
+                        continue
+                    in_sq = False
+                j += 1
+            else:
+                if ch == "'":
+                    in_sq = True
+                    j += 1
+                elif ch == "}" and j + 1 < n and s[j + 1] == "}":
+                    closed = True
+                    i = j + 2
+                    break
+                else:
+                    j += 1
+        if not closed:
+            return s[idx : idx + 90].replace("\n", "\\n")
+    return None
+
+
+def _check_unclosed_gha_expressions_in_yaml_files(yaml_files: list[Path]) -> str | None:
+    """Validate normalized workflow/action YAML files for valid YAML syntax and balanced `${{ ... }}` expressions."""
+    def _walk(node: Any) -> str | None:
+        if isinstance(node, str):
+            return _find_unclosed_gha_expr_in_scalar(node)
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if isinstance(k, str):
+                    hit_k = _find_unclosed_gha_expr_in_scalar(k)
+                    if hit_k:
+                        return hit_k
+                hit_v = _walk(v)
+                if hit_v:
+                    return hit_v
+        elif isinstance(node, list):
+            for item in node:
+                hit_i = _walk(item)
+                if hit_i:
+                    return hit_i
+        return None
+
+    for yf in yaml_files:
+        if not yf.is_file():
+            continue
+        try:
+            doc = load_workflow(yf.read_bytes())
+        except Exception as exc:
+            return f"invalid_normalized_yaml ({yf.name}: {str(exc)[:80]})"
+        hit = _walk(doc)
+        if hit:
+            return f"{yf.name}: {hit}"
+    return None
+
+
 def _evaluate_strict_killer_000_gate(
     dest: Path,
     row: dict[str, Any],
@@ -2019,7 +2255,8 @@ _OFFLINE_HAZARD = re.compile(
     r"|reactivecircus/android-emulator-runner|/cmdline-tools/|dl\.google\.com/android/repository/commandlinetools"
     r"|dominikh/staticcheck-action|\bgit\b[^\n;&|]*\b(?:clone|fetch)\b[^\n;&|]*https?://"
     r"|\bensure_signed\.sh\b|\bgit\s+verify-(?:commit|tag)\b|\bgpg\s+--verify\b|\broot\s+permission\s+migration\s+regressions\b"
-    r"|\bgh\s+(?:pr|issue|api|release|run|workflow|repo|auth|gist)\b|\bORCAMENTO_(?:MIN|SEGUNDOS)\b", re.I,
+    r"|\bgh\s+(?:pr|issue|api|release|run|workflow|repo|auth|gist)\b|\bORCAMENTO_(?:MIN|SEGUNDOS)\b"
+    r"|\bcargo\s+(?:\+\S+\s+)?miri\b|\bpwsh(?:\.exe)?\b", re.I,
 )
 _PRIVATE_IMAGE_SECRET_RE = re.compile(r"\$\{\{\s*secrets\.", re.I)
 _PRIVATE_GITMODULE_URL_RE = re.compile(r"^\s*url\s*=\s*(?:git@|ssh://|https?://[^\s]*\$\{\{)", re.I | re.M)
@@ -2080,9 +2317,12 @@ def _needs_closure(jobs: dict, roots) -> set[str]:
     return retained
 
 
-def _job_hazard(job: dict) -> str | None:
+def _job_hazard(job: dict, wf_default_shell: str = "") -> str | None:
     if not isinstance(job, dict) or _is_non_linux_runner(job.get("runs-on")):
         return None
+    job_shell = str((((job.get("defaults") or {}).get("run") or {}).get("shell")) or wf_default_shell or "").strip()
+    if re.match(r"^(?:pwsh|powershell|cmd)(?:\s|$)", job_shell, re.I):
+        return f"unsupported_shell:{job_shell.split()[0]}"
     fields = [str(job.get("uses", ""))]
     job_container = job.get("container")
     if isinstance(job_container, str):
@@ -2107,6 +2347,9 @@ def _job_hazard(job: dict) -> str | None:
     for step in job.get("steps") or []:
         if not isinstance(step, dict):
             continue
+        step_shell = str(step.get("shell") or "").strip()
+        if re.match(r"^(?:pwsh|powershell|cmd)(?:\s|$)", step_shell, re.I):
+            return f"unsupported_shell:{step_shell.split()[0]}"
         action = str(step.get("uses", ""))
         fields.append(action)
         if action.lower().startswith("actions/github-script@"):
@@ -3983,7 +4226,7 @@ def record_once_freeze_image(
             shutil.copy2(las_src, stage_dir / "local_action_server.py")
 
         pass_prefix = str(row["right"])[:12]
-        fast_warm_flag = "0" if os.environ.get("CWCI_GHA_FAST_WARM", "1").strip().lower() in ("0", "false", "no") else "1"
+        fast_warm_flag = "0" if os.environ.get("CWCI_GHA_FAST_WARM", "0").strip().lower() in ("0", "false", "no") else "1"
 
         pnpm_ver = "10"
         pkg_json_txt = ""
@@ -4124,9 +4367,9 @@ def record_once_freeze_image(
         subprocess.run(docker_cmd, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=900)
 
         eff_exec_timeout = int(exec_wall_timeout) if exec_wall_timeout is not None else min(MAX_SINGLE_BUILD_SEC - 90, int(timeout_sec) + 240)
-        _fw_budget = int(os.environ.get("CWCI_FAST_WARM_REPAIR_BUDGET_SEC", "420") or 420)
-        warm_repair_budget = _fw_budget if fast_warm_flag == "1" else min(240, max(120, eff_exec_timeout // 3))
-        warm_delta_budget = 210 if fast_warm_flag == "1" else 240
+        _fw_budget = max(720, int(os.environ.get("CWCI_FAST_WARM_REPAIR_BUDGET_SEC", "780") or 780))
+        warm_repair_budget = _fw_budget if fast_warm_flag == "1" else max(720, min(900, eff_exec_timeout // 2))
+        warm_delta_budget = 660
         runner_wf_timeout = max(150, min(int(timeout_sec), eff_exec_timeout - warm_repair_budget - 40))
 
         record_script = f"""set -uo pipefail
@@ -4491,6 +4734,10 @@ if find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*
     _pm_detected=$(sed -n 's/.*"packageManager"[[:space:]]*:[[:space:]]*"pnpm@\\([0-9][0-9.]*\\).*/\\1/p' /_rec/repo/package.json | head -n1 || true)
     [ -n "$_pm_detected" ] && _rec_pnpm_ver="$_pm_detected"
   fi
+  if [ -z "${{_pm_detected:-}}" ] && [ -d /_rec/repo/.github/workflows ]; then
+    _pm_detected=$(grep -rh -A 6 'pnpm/action-setup' /_rec/repo/.github/workflows 2>/dev/null | sed -n "s/^[[:space:]]*version:[[:space:]]*[\\\"']\\?v\\?\\([0-9][0-9.]*\\).*/\\1/p" | head -n1 || true)
+    [ -n "$_pm_detected" ] && _rec_pnpm_ver="$_pm_detected"
+  fi
   _pnpm_tgz="$_rec_pnpm_ver"
   case "$_pnpm_tgz" in
     8) _pnpm_tgz="8.15.9" ;;
@@ -4512,8 +4759,24 @@ if find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*
     ln -sfn /usr/local/bin/pnpm /opt/eco-cache/pnpm/pnpm 2>/dev/null || true
   fi
   for pdir in $(find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null | sort -u | head -n 16); do
-    (cd "$pdir" && (timeout 360 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || timeout 240 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || true))
-    (cd "$pdir" && (timeout 240 pnpm install --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || timeout 240 pnpm install --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || true))
+    (cd "$pdir" && {{
+      timeout 600 pnpm fetch --frozen-lockfile --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false
+      _pfc=$?
+      [ "$_pfc" -eq 124 ] && exit 124
+      if [ "$_pfc" -ne 0 ]; then
+        timeout 600 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false
+        _pfc2=$?
+        [ "$_pfc2" -eq 124 ] && exit 124
+      fi
+      timeout 600 pnpm install -r --include-workspace-root --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false
+      _pic=$?
+      [ "$_pic" -eq 124 ] && exit 124
+      if [ "$_pic" -ne 0 ]; then
+        timeout 600 pnpm install -r --include-workspace-root --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false
+        _pic2=$?
+        [ "$_pic2" -eq 124 ] && exit 124
+      fi
+    }}) || {{ [ "$?" -eq 124 ] && exit 124 || true; }}
   done
   export CWCI_PNPM_ALREADY_WARMED=1
 fi
@@ -4914,25 +5177,49 @@ if os.path.isfile("/_rec/repo/uv.lock") or os.path.isfile("/_rec/repo/pyproject.
 for nwd in sorted(workdir_node_installs)[:6]:
     subprocess.run(["bash", "-c", "if [ -f pnpm-lock.yaml ] && command -v pnpm >/dev/null 2>&1; then pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.manage-package-manager-versions=false || true; pnpm install --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.manage-package-manager-versions=false || true; elif [ -f package-lock.json ]; then npm ci --ignore-scripts --cache /opt/npm-cache || true; fi"], cwd=nwd, env=base_env, timeout=150)
 PY_GENERIC_WF_REPLAY
-if find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' 2>/dev/null | grep -q . && command -v pnpm >/dev/null 2>&1; then
-  for pdir in $(find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null | sort -u | head -n 6); do
-    (cd "$pdir" && pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false timeout 180 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.manage-package-manager-versions=false || true)
+if [ "${{CWCI_PNPM_ALREADY_WARMED:-0}}" != "1" ] && find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' 2>/dev/null | grep -q . && command -v pnpm >/dev/null 2>&1; then
+  for pdir in $(find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null | sort -u | head -n 16); do
+    (cd "$pdir" && export pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false && {{
+      timeout 600 pnpm fetch --frozen-lockfile --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false
+      _rc=$?
+      [ "$_rc" -eq 124 ] && exit 124
+      if [ "$_rc" -ne 0 ]; then
+        timeout 600 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false
+        [ "$?" -eq 124 ] && exit 124
+      fi
+    }}) || {{ [ "$?" -eq 124 ] && exit 124 || true; }}
   done
 fi
 if [ -f /_rec/repo/uv.lock ] && command -v uv >/dev/null; then
   cd /_rec/repo || exit 1
-  [ -x /opt/venv/bin/python ] && (UV_OFFLINE=0 timeout 150 uv sync --python /opt/venv/bin/python --locked --all-packages --all-extras --all-groups --no-install-project || UV_OFFLINE=0 timeout 150 uv sync --python /opt/venv/bin/python --all-extras --all-groups --no-install-project || true)
-  UV_OFFLINE=0 timeout 150 uv sync --locked --all-packages --all-extras --all-groups --no-install-project || UV_OFFLINE=0 timeout 150 uv sync --all-extras --all-groups --no-install-project || true
+  if [ -x /opt/venv/bin/python ]; then
+    UV_OFFLINE=0 timeout 600 uv sync --python /opt/venv/bin/python --locked --all-packages --all-extras --all-groups --no-install-project || {{
+      _urc=$?
+      [ "$_urc" -eq 124 ] && exit 124
+      UV_OFFLINE=0 timeout 600 uv sync --python /opt/venv/bin/python --all-extras --all-groups --no-install-project || {{ [ "$?" -eq 124 ] && exit 124 || true; }}
+    }}
+  fi
+  UV_OFFLINE=0 timeout 600 uv sync --locked --all-packages --all-extras --all-groups --no-install-project || {{
+    _urc2=$?
+    [ "$_urc2" -eq 124 ] && exit 124
+    UV_OFFLINE=0 timeout 600 uv sync --all-extras --all-groups --no-install-project || {{ [ "$?" -eq 124 ] && exit 124 || true; }}
+  }}
   for _uvpy in $(grep -rhoE '3\\.(11|12|13)' .github/workflows 2>/dev/null | sort -u | head -n 2); do
-    UV_OFFLINE=0 timeout 120 uv sync --python "$_uvpy" --all-extras --all-groups --no-install-project || true
+    UV_OFFLINE=0 timeout 300 uv sync --python "$_uvpy" --all-extras --all-groups --no-install-project || {{ [ "$?" -eq 124 ] && exit 124 || true; }}
   done
   if grep -rq 'lowest-direct' .github 2>/dev/null && [ -x /opt/venv/bin/python ]; then
-    UV_OFFLINE=0 timeout 120 uv sync --python /opt/venv/bin/python --resolution lowest-direct || true
+    UV_OFFLINE=0 timeout 300 uv sync --python /opt/venv/bin/python --resolution lowest-direct || true
   fi
 elif [ -f /_rec/repo/pyproject.toml ] && command -v python3 >/dev/null; then
   mkdir -p /opt/wheels
-  for _ex in ".[dev]" ".[test]" ".[tests]" ".[ci]"; do
-    (cd /_rec/repo && timeout 90 python3 -m pip download --find-links /opt/wheels -d /opt/wheels --no-build-isolation "$_ex" >/dev/null 2>&1 || true)
+  for _ex in ".[dev]" ".[test]" ".[tests]" ".[ci]" "."; do
+    (cd /_rec/repo && {{
+      timeout 300 python3 -m pip download --find-links /opt/wheels -d /opt/wheels --no-build-isolation "$_ex" >/dev/null 2>&1
+      [ "$?" -eq 124 ] && exit 124
+      if [ -x /opt/venv/bin/python ] && command -v uv >/dev/null 2>&1; then
+        timeout 300 uv pip install --python /opt/venv/bin/python --no-deps --find-links /opt/wheels "$_ex" >/dev/null 2>&1 || timeout 300 uv pip install --python /opt/venv/bin/python "$_ex" >/dev/null 2>&1 || true
+      fi
+    }}) || {{ [ "$?" -eq 124 ] && exit 124 || true; }}
   done
 fi
 if find /_rec/repo -maxdepth 5 -name schema.prisma -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
@@ -4943,7 +5230,13 @@ if find /_rec/repo -maxdepth 5 -name schema.prisma -not -path '*/node_modules/*'
   done
 fi
 CWCI_WARM_REPAIR
-warm_checkout {warm_repair_budget} /_rec/warm-repair.sh || {{ [ ! -f /_rec/repo/gradlew ] || exit 1; }}
+_wr_rc=0
+warm_checkout {warm_repair_budget} /_rec/warm-repair.sh || _wr_rc=$?
+if [ "$_wr_rc" -eq 124 ]; then
+  echo "CWCI_WARM_REPAIR_TIMEOUT: /_rec/warm-repair.sh exceeded budget ({warm_repair_budget}s)"
+  exit 124
+fi
+[ "$_wr_rc" -eq 0 ] || {{ [ ! -f /_rec/repo/gradlew ] || exit 1; }}
 [ ! -d /etc/cwci-xdg/pnpm ] || export XDG_CONFIG_HOME=/etc/cwci-xdg
 git -C /_rec/repo clean -ffdx 2>/dev/null || true
 git -C /_rec/repo checkout -- . 2>/dev/null || true
@@ -4992,9 +5285,25 @@ if [ "$_lock_changed" = "1" ]; then
     for _ul in $(find /_rec/wrong_warm -maxdepth 4 -name uv.lock -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 6); do
       _ud=$(dirname "$_ul")
       if [ -x /opt/venv/bin/python ]; then
-        (cd "$_ud" && (UV_OFFLINE=0 timeout 150 uv sync --python /opt/venv/bin/python --all-packages --all-extras --all-groups --no-install-project || UV_OFFLINE=0 timeout 150 uv sync --python /opt/venv/bin/python --all-extras --all-groups --no-install-project || UV_OFFLINE=0 timeout 150 uv sync --python /opt/venv/bin/python --no-install-project || true))
+        (cd "$_ud" && {{
+          UV_OFFLINE=0 timeout 600 uv sync --python /opt/venv/bin/python --all-packages --all-extras --all-groups --no-install-project
+          _urc=$?
+          [ "$_urc" -eq 124 ] && exit 124
+          if [ "$_urc" -ne 0 ]; then
+            UV_OFFLINE=0 timeout 600 uv sync --python /opt/venv/bin/python --all-extras --all-groups --no-install-project || UV_OFFLINE=0 timeout 600 uv sync --python /opt/venv/bin/python --no-install-project
+            [ "$?" -eq 124 ] && exit 124
+          fi
+        }}) || {{ [ "$?" -eq 124 ] && exit 124 || true; }}
       fi
-      (cd "$_ud" && (UV_OFFLINE=0 timeout 150 uv sync --all-packages --all-extras --all-groups --no-install-project || UV_OFFLINE=0 timeout 150 uv sync --all-extras --all-groups --no-install-project || UV_OFFLINE=0 timeout 150 uv sync --no-install-project || true))
+      (cd "$_ud" && {{
+        UV_OFFLINE=0 timeout 600 uv sync --all-packages --all-extras --all-groups --no-install-project
+        _urc2=$?
+        [ "$_urc2" -eq 124 ] && exit 124
+        if [ "$_urc2" -ne 0 ]; then
+          UV_OFFLINE=0 timeout 600 uv sync --all-extras --all-groups --no-install-project || UV_OFFLINE=0 timeout 600 uv sync --no-install-project
+          [ "$?" -eq 124 ] && exit 124
+        fi
+      }}) || {{ [ "$?" -eq 124 ] && exit 124 || true; }}
     done
   fi
   if command -v python3 >/dev/null 2>&1 && find /_rec/wrong_warm -maxdepth 4 \\( -name 'requirements*.txt' -o -name pyproject.toml \\) -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
@@ -5008,8 +5317,22 @@ if [ "$_lock_changed" = "1" ]; then
   fi
   if find /_rec/wrong_warm -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' 2>/dev/null | grep -q . && command -v pnpm >/dev/null 2>&1; then
     for pdir in $(find /_rec/wrong_warm -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null | sort -u | head -n 16); do
-      (cd "$pdir" && export pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false && (timeout 300 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || timeout 180 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || true))
-      (cd "$pdir" && pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false timeout 180 pnpm install --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || true)
+      (cd "$pdir" && export pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false && {{
+        timeout 600 pnpm fetch --frozen-lockfile --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false
+        _pfc=$?
+        [ "$_pfc" -eq 124 ] && exit 124
+        if [ "$_pfc" -ne 0 ]; then
+          timeout 600 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false
+          [ "$?" -eq 124 ] && exit 124
+        fi
+        timeout 600 pnpm install -r --include-workspace-root --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false
+        _pic=$?
+        [ "$_pic" -eq 124 ] && exit 124
+        if [ "$_pic" -ne 0 ]; then
+          timeout 600 pnpm install -r --include-workspace-root --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false
+          [ "$?" -eq 124 ] && exit 124
+        fi
+      }}) || {{ [ "$?" -eq 124 ] && exit 124 || true; }}
     done
   fi
   if find /_rec/wrong_warm -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
@@ -5018,7 +5341,12 @@ if [ "$_lock_changed" = "1" ]; then
     done
   fi
 CWCI_WARM_DELTA_SCRIPT
-  warm_checkout {warm_delta_budget} /_rec/warm-delta.sh || true
+  _wd_rc=0
+  warm_checkout {warm_delta_budget} /_rec/warm-delta.sh || _wd_rc=$?
+  if [ "$_wd_rc" -eq 124 ]; then
+    echo "CWCI_WARM_DELTA_TIMEOUT: /_rec/warm-delta.sh exceeded budget ({warm_delta_budget}s)"
+    exit 124
+  fi
 fi
 
 if [ "{fast_warm_flag}" = "1" ]; then
@@ -5193,7 +5521,7 @@ done
 echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitization..."
 """
         try:
-            subprocess.run(
+            rec_res = subprocess.run(
                 ["docker", "exec", cname, "bash", "-c", record_script],
                 stdout=log, stderr=subprocess.STDOUT, check=False, timeout=max(90, eff_exec_timeout),
             )
@@ -5205,6 +5533,10 @@ echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitiz
             ) from exc
         if enable_rec_dood:
             _reap_record_service_resources(run_id, cname)
+        if rec_res.returncode == 124:
+            raise PrimaryRecordFailedError(
+                "precommit_warm_install_timeout: dependency warm/install timed out (exit 124); refusing to seal partial cache"
+            )
 
         rc_log_host = stage_dir / "rc_out.log"
         subprocess.run(
@@ -5858,15 +6190,24 @@ fi
         # Phase 2: STRICT ZERO-LEAK SANITIZATION + RESET TO CLEAN `fail_sha` + FAIL-CLOSED ASSERTIONS
         smoke = _smoke_command(stage_dir, smoke_tools, ["/_rec/repo", "/_rec/wrong_warm"], "/_cwci_stage/pre-seal.sh")
         if smoke:
+            _smoke_strict = os.environ.get("CWCI_WARM_SMOKE_STRICT", "1").strip().lower() not in ("0", "false", "no")
             try:
                 rc_smoke = subprocess.run(
                     ["docker", "exec", cname, *smoke],
-                    stdout=log, stderr=subprocess.STDOUT, check=False, timeout=240,
+                    stdout=log, stderr=subprocess.STDOUT, check=False, timeout=720,
                 )
                 if rc_smoke.returncode != 0:
+                    if _smoke_strict:
+                        raise PrimaryRecordFailedError(
+                            f"precommit_offline_preflight_failed: pre-seal offline dependency check failed (rc={rc_smoke.returncode})"
+                        )
                     log.write(f"[cwci-record-once] WARNING: opportunistic pre-seal exited rc={rc_smoke.returncode}; proceeding with recorded cache\n")
-            except subprocess.TimeoutExpired:
-                log.write("[cwci-record-once] WARNING: opportunistic pre-seal timed out after 240s; proceeding with recorded cache\n")
+            except subprocess.TimeoutExpired as exc:
+                if _smoke_strict:
+                    raise PrimaryRecordFailedError(
+                        "precommit_offline_preflight_timeout: pre-seal offline dependency check timed out after 720s"
+                    ) from exc
+                log.write("[cwci-record-once] WARNING: opportunistic pre-seal timed out after 720s; proceeding with recorded cache\n")
 
         sanitize_script = f"""set -euo pipefail
 cd /
@@ -5899,8 +6240,14 @@ if os.path.isfile(gm):
                 shutil.copytree(src, dst, symlinks=True, dirs_exist_ok=True, ignore=shutil.ignore_patterns('.git'))
                 break
 PY_STAGE_SUBMODS
-if [ -f /_rec/repo/package.json ]; then
-  _pm_pin=$(sed -n 's/.*"packageManager"[[:space:]]*:[[:space:]]*"pnpm@\\([0-9][0-9.]*\\).*/\\1/p' /_rec/repo/package.json 2>/dev/null | head -n1 || true)
+if [ -f /_rec/repo/package.json ] || [ -d /_rec/repo/.github/workflows ]; then
+  _pm_pin=""
+  if [ -f /_rec/repo/package.json ]; then
+    _pm_pin=$(sed -n 's/.*"packageManager"[[:space:]]*:[[:space:]]*"pnpm@\\([0-9][0-9.]*\\).*/\\1/p' /_rec/repo/package.json 2>/dev/null | head -n1 || true)
+  fi
+  if [ -z "$_pm_pin" ] && [ -d /_rec/repo/.github/workflows ]; then
+    _pm_pin=$(grep -rh -A 6 'pnpm/action-setup' /_rec/repo/.github/workflows 2>/dev/null | sed -n "s/^[[:space:]]*version:[[:space:]]*[\\\"']\\?v\\?\\([0-9][0-9.]*\\).*/\\1/p" | head -n1 || true)
+  fi
   case "$_pm_pin" in 8) _pm_pin=8.15.9 ;; 9) _pm_pin=9.15.9 ;; 10) _pm_pin=10.27.0 ;; 11) _pm_pin=11.7.0 ;; 12) _pm_pin=12.28.0 ;; esac
   if [ -n "$_pm_pin" ] && [ "$(pnpm --version 2>/dev/null || true)" != "$_pm_pin" ]; then
     rm -rf /usr/local/lib/node_modules/pnpm && mkdir -p /usr/local/lib/node_modules/pnpm /opt/eco-cache/pnpm
@@ -8474,7 +8821,8 @@ def _filter_infeasible_optional_siblings(
     }
     required = _needs_closure(jobs, set(targets) - optional) - skipped_change_gates
     optional.difference_update(required)
-    hazards = {jid: _job_hazard(jobs[jid]) for jid in closure}
+    wf_default_shell = str((((doc.get("defaults") or {}).get("run") or {}).get("shell")) or "").strip()
+    hazards = {jid: _job_hazard(jobs[jid], wf_default_shell=wf_default_shell) for jid in closure}
     for jid in sorted(required):
         if hazards.get(jid):
             return f"offline_dependency:{jid}:{hazards[jid]}"
@@ -8694,8 +9042,20 @@ def build_gha_image(
                     save(receipt, out)
                     return out
 
-    # Pre-Build Unmocked Hardcoded Runtime Network URL Elimination (zero wasted eval slots on online-only tests)
-    _hc_net_reason = _detect_prebuild_hardcoded_test_network(dest)
+    # Pre-Build Unconditional Oracle-Patch Anti-Cheat Gate (0.05s: catches developer.diff assertion gutting like 21 -> 11)
+    _ac_pre_reason = _check_oracle_patch_trips_verifier_anticheat(dest, row)
+    if _ac_pre_reason:
+        out = dict(
+            pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
+            recipe="gha-runner", state="filtered_out", gha_prefiltered_v6=True,
+            reason=_ac_pre_reason,
+            updated=time.time(),
+        )
+        save(receipt, out)
+        return out
+
+    # Pre-Build Unmocked Hardcoded Runtime Network URL / Pure `_online` Test Elimination
+    _hc_net_reason = _detect_prebuild_hardcoded_test_network(dest, row=row)
     if _hc_net_reason:
         out = dict(
             pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
@@ -8773,6 +9133,17 @@ def build_gha_image(
         if awf in aux_jobs:
             jobs_map[awf] = aux_jobs[awf]
     all_wfs = list(primary_wfs) + [w for w in aux_wfs if w not in primary_wfs]
+
+    _wf_online_net_reason = _detect_prebuild_hardcoded_test_network(dest, row=row, wf_texts=wf_texts, jobs_map=jobs_map)
+    if _wf_online_net_reason:
+        out = dict(
+            pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
+            recipe="gha-runner", state="filtered_out", gha_prefiltered_v6=True,
+            reason=_wf_online_net_reason,
+            updated=time.time(),
+        )
+        save(receipt, out)
+        return out
 
     if _rt_policy.get("strict_killer_000_gate") and not row.get("salvage_override"):
         killer_rej = _evaluate_strict_killer_000_gate(dest, row, jobs_map, wf_texts=wf_texts)
@@ -9125,6 +9496,23 @@ def build_gha_image(
         | _comp_acts
     )
 
+    # Pre-Build Normalized Workflow `${{ ... }}` Template Expression Balance Check (<0.01s, catches TREK@5c133bbf)
+    _norm_yaml_files = [
+        *[norm_check_dir / wf_n for wf_n in kept_wfs],
+        *[(package / "gha-norm-online-check") / wf_n for wf_n in kept_wfs],
+        *sorted((package / "gha-norm-online-actions").rglob("action.y*ml")),
+    ]
+    _unclosed_expr_hit = _check_unclosed_gha_expressions_in_yaml_files(_norm_yaml_files)
+    if _unclosed_expr_hit:
+        out = dict(
+            pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
+            recipe="gha-runner", state="filtered_out", gha_prefiltered_v6=True,
+            reason=f"prebuild_unclosed_gha_expression ({_unclosed_expr_hit[:240]})",
+            updated=time.time(),
+        )
+        save(receipt, out)
+        return out
+
     kept_aux_wfs = [w for w in aux_wfs if w in kept_wfs]
     frozen_scope = dest / "workflow-scopes" / (scope["fingerprint"] + ".json")
     coverage = dict(
@@ -9435,12 +9823,15 @@ def build_gha_image(
                             stdout=log, stderr=subprocess.STDOUT, check=True, timeout=min(600, _rem_build_sec(150)), env=build_env,
                         )
                     rec_wall_budget = _rem_build_sec(90)
-                    default_rc_to = "2100"
+                    default_rc_to = "480"
                     cfg_rec_timeout = int(os.environ.get("HARDCI_GHA_RECORD_TIMEOUT", default_rc_to) or default_rc_to)
-                    if _th_bsec > 0:
-                        cfg_rec_timeout = max(cfg_rec_timeout, _th_bsec - 240)
                     eff_rc_timeout = min(cfg_rec_timeout, max(90, rec_wall_budget - 60))
                     rec_meta: dict[str, Any] = {}
+                    _smoke_tools = set(eco["tools"])
+                    if eco.get("has_pnpm") or eco.get("has_yarn"):
+                        _smoke_tools.add("node")
+                    if eco.get("has_uv_sync"):
+                        _smoke_tools.add("python")
                     image_id = record_once_freeze_image(
                         row, dest, context, base_tag, tag, kept_wfs, common["gha_jobs"], log,
                         timeout_sec=eff_rc_timeout,
@@ -9451,7 +9842,7 @@ def build_gha_image(
                         extra_env=repair_doc.get("extra_env") or None,
                         service_image_overrides=svc_overrides or None,
                         out_meta=rec_meta,
-                        smoke_tools=eco["tools"],
+                        smoke_tools=_smoke_tools,
                     )
                     dropped_sibs = rec_meta.get("dropped_sibling_jobs") or {}
                     if dropped_sibs:
