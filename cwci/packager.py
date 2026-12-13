@@ -1906,7 +1906,7 @@ def _classify_repo_build_fs(bdir: Path, wrong_sha: str = "HEAD") -> tuple[bool, 
                     is_heavy_lang = True
                     if fname == "Cargo.toml":
                         has_root_cargo = True
-            if root_pnpm_ws and top_dirs:
+            if root_pnpm_ws and top_dirs and not (_fast_rec and root_lock_kind):
                 sub_res = subprocess.run(
                     ["git", "-C", str(bdir / "source.git"), "ls-tree", "-r", "--name-only", wrong_sha or "HEAD", "--", *top_dirs[:8]],
                     capture_output=True, text=True, timeout=5,
@@ -2484,24 +2484,6 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                 dest = directory(row, "builds")
                 package = dest/"workflow-build"
                 status = read(package/"status.json") if (package/"status.json").exists() else {}
-                has_local_image_repair = (
-                    status.get("state") == "image_ready"
-                    and (package / "gha-model-repair.json").is_file()
-                )
-                has_local_fast_sources = (
-                    (dest / "source-status.json").is_file()
-                    and (dest / "source.git").is_dir()
-                    and (
-                        int(row.get("kickoff_priority", 1000) or 1000) <= -200
-                        or (
-                            os.environ.get("CWCI_ALLOW_LOCAL_READY_SOURCE_STEAL", "1").strip().lower() not in ("0", "false", "no")
-                            and read(dest / "source-status.json").get("state") == "sources_ready"
-                            and not _is_slow_build_pool_row(row, _has_sibling_image_ready(row["repository"]))
-                        )
-                    )
-                )
-                if not has_local_image_repair and not has_local_fast_sources and not pair_in_runtime_shard(row, hard_policy):
-                    continue
                 accepted = STORE / CAMPAIGN_NAME / "accepted" / row["repository"].replace("/", "__") / (row["right"]+".json")
                 source = dest/"source-status.json"
                 if key in running or key in primary_active or accepted.exists() or not source.exists() or read(source).get("state") != "sources_ready":
@@ -2556,6 +2538,24 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                 ):
                     seen[key] = stamp
                     continue
+                has_local_image_repair = (
+                    status.get("state") == "image_ready"
+                    and (package / "gha-model-repair.json").is_file()
+                )
+                if not has_local_image_repair and not pair_in_runtime_shard(row, hard_policy):
+                    has_local_fast_sources = (
+                        (dest / "source-status.json").is_file()
+                        and (dest / "source.git").is_dir()
+                        and (
+                            int(row.get("kickoff_priority", 1000) or 1000) <= -200
+                            or (
+                                os.environ.get("CWCI_ALLOW_LOCAL_READY_SOURCE_STEAL", "1").strip().lower() not in ("0", "false", "no")
+                                and not _is_slow_build_pool_row(row, _has_sibling_image_ready(row["repository"]))
+                            )
+                        )
+                    )
+                    if not has_local_fast_sources:
+                        continue
                 if status.get("state") in ("building", "preparing_image"):
                     st_age = time.time() - float(status.get("updated") or status.get("started") or 0)
                     if (key in running or key in primary_active or st_age < 45.0) and st_age < 3000:
