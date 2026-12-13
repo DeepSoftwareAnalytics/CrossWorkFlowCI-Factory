@@ -9732,49 +9732,31 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
                     if _ord:
                         _causal_jobs[_wfk] = _ord
                 if _causal_jobs:
-                    # Preserve multi-job / cross-workflow regression siblings!
-                    # Keep all historically failing jobs + `needs:` DAG (`_causal_jobs`), AND retain offline-verified
-                    # Linux sibling regression jobs (`lint/typecheck/check/build/unit-test` from `stripped_jobs` / `raw_gha_jobs`,
-                    # excluding `_pub_drag_re` and `dropped_sibling_jobs`) up to `max_total_jobs` (default 5) so multi-job
-                    # and multi-workflow CI regression checks are preserved within the 15-min fast budget.
-                    _max_multi_jobs = int(os.environ.get("CWCI_GHA_MAX_KEPT_JOBS", "5") or 5)
+                    # Preserve multi-job regression WITHOUT adding heavy test/compile build-time or eval-time drag:
+                    # Keep all historically failing jobs + `needs:` DAG (`_causal_jobs`), plus at most 1-2 lightweight
+                    # `lint / typecheck / check / fmt / clippy / vet` siblings from the SAME workflow (never extra heavy
+                    # `test / build` suites or extra DB-sidecar workflows).
+                    _max_light_add = int(os.environ.get("CWCI_GHA_MAX_LIGHT_SIBLINGS", "2") or 2)
                     _dropped_map = {
                         wk: set(bl or ())
                         for wk, bl in ((receipt.get("dropped_sibling_jobs") or {}).items())
                     }
-                    _cur_cnt = sum(len(v) for v in _causal_jobs.values())
-                    # Pass 1: retain light lint/typecheck/check/vet/clippy siblings, then core test/build siblings across workflows
-                    _pub_core_sib_re = re.compile(
-                        r"(?:^|[-_\s/()])(?:test|tests|unit|pytest|vitest|jest|rust|go|python|node|spec|build|compile)(?:$|[-_\s/()])",
-                        re.I,
-                    )
-                    for _pass_re in (_pub_light_re, _pub_core_sib_re):
-                        if _cur_cnt >= _max_multi_jobs:
-                            break
-                        for _wfk, _jl in stripped_jobs.items():
-                            _bad_set = _dropped_map.get(_wfk, set())
-                            for _sj in _jl:
-                                if _cur_cnt >= _max_multi_jobs:
-                                    break
-                                if _sj in _bad_set or _pub_drag_re.search(_sj):
-                                    continue
-                                if _sj in (_causal_jobs.get(_wfk) or ()):
-                                    continue
-                                if _pass_re.search(_sj):
-                                    _causal_jobs.setdefault(_wfk, []).append(_sj)
-                                    _cur_cnt += 1
-                    # Also check `raw_gha_jobs` light siblings if still single-job
-                    if _cur_cnt < 2:
-                        for _wfk, _jl in raw_gha_jobs.items():
-                            _bad_set = _dropped_map.get(_wfk, set())
-                            for _sj in _jl:
-                                if _cur_cnt >= _max_multi_jobs:
-                                    break
-                                if _sj in _bad_set or _pub_drag_re.search(_sj):
-                                    continue
-                                if _sj not in (_causal_jobs.get(_wfk) or ()) and _pub_light_re.search(_sj):
-                                    _causal_jobs.setdefault(_wfk, []).append(_sj)
-                                    _cur_cnt += 1
+                    _added_light = 0
+                    for _wfk in list(_causal_jobs.keys()):
+                        _bad_set = _dropped_map.get(_wfk, set())
+                        _cand_pool = list(stripped_jobs.get(_wfk) or ()) + [
+                            j for j in (raw_gha_jobs.get(_wfk) or ()) if j not in (stripped_jobs.get(_wfk) or ())
+                        ]
+                        for _sj in _cand_pool:
+                            if _added_light >= _max_light_add:
+                                break
+                            if _sj in _bad_set or _pub_drag_re.search(_sj):
+                                continue
+                            if _sj in (_causal_jobs.get(_wfk) or ()):
+                                continue
+                            if _pub_light_re.search(_sj):
+                                _causal_jobs[_wfk].append(_sj)
+                                _added_light += 1
                     stripped_jobs = _causal_jobs
             if stripped_jobs:
                 raw_gha_jobs = stripped_jobs
