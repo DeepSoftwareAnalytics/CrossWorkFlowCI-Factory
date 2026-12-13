@@ -1841,21 +1841,31 @@ def _classify_repo_build_fs(bdir: Path, wrong_sha: str = "HEAD") -> tuple[bool, 
         return _BUILD_FS_CLASS_CACHE[ck]
     is_pnpm_mono = False
     is_heavy_lang = False
+    has_root_go_or_py = False
+    root_pnpm_ws = False
+    root_max_lock = 0
+    root_lock_kind = ""
+    pkg_json_count = 0
+    _go_py_roots = {"go.mod", "pyproject.toml", "uv.lock", "setup.py", "requirements.txt"}
     _heavy_manifests = {"Cargo.toml", "CMakeLists.txt", "pom.xml", "build.gradle", "build.gradle.kts", "pubspec.yaml", "WORKSPACE", "MODULE.bazel"}
     wdir = bdir / "wrong"
     if wdir.is_dir():
+        if any((wdir / fn).is_file() for fn in _go_py_roots):
+            has_root_go_or_py = True
         if (wdir / "pnpm-workspace.yaml").is_file():
-            is_pnpm_mono = True
-        elif (wdir / "pnpm-lock.yaml").is_file():
-            try:
-                if (wdir / "pnpm-lock.yaml").stat().st_size > 80000:
-                    is_pnpm_mono = True
-            except OSError:
-                is_pnpm_mono = True
+            root_pnpm_ws = True
+        for lfn in ("pnpm-lock.yaml", "yarn.lock", "package-lock.json"):
+            if (wdir / lfn).is_file():
+                try:
+                    sz = (wdir / lfn).stat().st_size
+                    if sz > root_max_lock:
+                        root_max_lock, root_lock_kind = sz, lfn
+                except OSError:
+                    pass
         if any((wdir / fn).is_file() for fn in _heavy_manifests):
             is_heavy_lang = True
     # Always inspect `source.git` as well because `wrong/` is sparse-checked-out (often only `.github/` before build)!
-    if (not is_pnpm_mono or not is_heavy_lang) and (bdir / "source.git").is_dir():
+    if (bdir / "source.git").is_dir():
         try:
             res = subprocess.run(
                 ["git", "-C", str(bdir / "source.git"), "ls-tree", "-r", "-l", wrong_sha or "HEAD"],
@@ -1866,22 +1876,46 @@ def _classify_repo_build_fs(bdir: Path, wrong_sha: str = "HEAD") -> tuple[bool, 
                 if len(parts) < 5:
                     continue
                 sz_s, fpath = parts[3], parts[4].strip()
-                if fpath.count("/") > 2:
+                depth = fpath.count("/")
+                if depth > 2:
                     continue
                 fname = fpath.rsplit("/", 1)[-1]
-                if fname == "pnpm-workspace.yaml":
-                    is_pnpm_mono = True
-                elif fname in ("pnpm-lock.yaml", "yarn.lock") or (fname == "package-lock.json" and fpath.count("/") == 0):
-                    lim = 80000 if fname == "pnpm-lock.yaml" else (250000 if fname == "yarn.lock" else 600000)
+                if depth == 0 and fname in _go_py_roots:
+                    has_root_go_or_py = True
+                elif depth == 0 and fname == "pnpm-workspace.yaml":
+                    root_pnpm_ws = True
+                elif fname == "package.json":
+                    pkg_json_count += 1
+                elif depth == 0 and fname in ("pnpm-lock.yaml", "yarn.lock", "package-lock.json"):
                     try:
-                        if int(sz_s) > lim:
-                            is_pnpm_mono = True
+                        sz = int(sz_s)
+                        if sz > root_max_lock:
+                            root_max_lock, root_lock_kind = sz, fname
                     except ValueError:
                         pass
-                elif fname in _heavy_manifests:
+                elif depth <= 1 and fname in _heavy_manifests:
                     is_heavy_lang = True
         except Exception:
             pass
+    has_root_cargo = (wdir / "Cargo.toml").is_file() if wdir.is_dir() else False
+    if (bdir / "source.git").is_dir() and not has_root_cargo and is_heavy_lang:
+        try:
+            _rls = subprocess.run(
+                ["git", "-C", str(bdir / "source.git"), "ls-tree", "--name-only", wrong_sha or "HEAD"],
+                capture_output=True, text=True, timeout=4,
+            ).stdout.splitlines()
+            has_root_cargo = "Cargo.toml" in _rls
+        except Exception:
+            pass
+    if has_root_go_or_py and not has_root_cargo:
+        is_heavy_lang = False
+    else:
+        if root_pnpm_ws and (pkg_json_count >= 5 or not (bdir / "source.git").is_dir()):
+            is_pnpm_mono = True
+        elif root_lock_kind:
+            lim = 400000 if root_lock_kind == "pnpm-lock.yaml" else (600000 if root_lock_kind == "yarn.lock" else 1800000)
+            if root_max_lock > lim:
+                is_pnpm_mono = True
     _BUILD_FS_CLASS_CACHE[ck] = (is_pnpm_mono, is_heavy_lang)
     return is_pnpm_mono, is_heavy_lang
 
@@ -1892,9 +1926,11 @@ def _is_slow_build_pool_row(row: dict, has_warm_sib: bool = False) -> bool:
     if auditor.HEAVY_GUI_ELECTRON_TRAP_RE.search(repo):
         return True
     is_pnpm_mono, is_heavy_lang = False, False
+    has_fs_probe = False
     if row.get("wrong") and row.get("right"):
         try:
             bdir = directory(row, "builds")
+            has_fs_probe = (bdir / "source.git").is_dir() or any((bdir / "wrong" / fn).exists() for fn in ("go.mod", "pyproject.toml", "package.json", "Cargo.toml", "pom.xml", "CMakeLists.txt"))
             is_pnpm_mono, is_heavy_lang = _classify_repo_build_fs(bdir, str(row.get("wrong") or "HEAD"))
         except Exception:
             pass
@@ -1904,21 +1940,22 @@ def _is_slow_build_pool_row(row: dict, has_warm_sib: bool = False) -> bool:
         return False
     if is_heavy_lang or _is_heavy_compile_repo(repo):
         return True
-    cats_blob = " ".join(str(c) for c in (row.get("hard_categories") or ()))
-    if not has_warm_sib and _SLOW_ECOSYSTEM_CAT_RE.search(cats_blob):
-        return True
+    if not has_fs_probe:
+        cats_blob = " ".join(str(c) for c in (row.get("hard_categories") or ()))
+        if not has_warm_sib and _SLOW_ECOSYSTEM_CAT_RE.search(cats_blob):
+            return True
     return False
 
 
 def _is_slow_eval_pool_candidate(repo: str, task_dir: Path, jobs_dir: Path, est_jobs: int = 0) -> bool:
-    """Classify `image_ready` eval tasks into Fast Pool (~6-14m nop->oracle) vs Slow Pool (heavy Rust/C++/JVM)."""
+    """Classify `image_ready` eval tasks into Fast Pool (<=25m nop->oracle) vs Slow Pool (heavy Rust/C++/JVM)."""
     if _is_heavy_compile_repo(repo):
         return True
     nop_p = jobs_dir / "nop.json"
     if nop_p.is_file():
         try:
             dur = float(read(nop_p).get("verifier_duration_sec") or 0.0)
-            if dur >= 540.0:
+            if dur >= 1500.0:
                 return True
         except Exception:
             pass
@@ -2406,7 +2443,14 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                 )
                 has_local_fast_sources = (
                     (dest / "source-status.json").is_file()
-                    and int(row.get("kickoff_priority", 1000) or 1000) <= -200
+                    and (
+                        int(row.get("kickoff_priority", 1000) or 1000) <= -200
+                        or (
+                            os.environ.get("CWCI_ALLOW_LOCAL_READY_SOURCE_STEAL", "1").strip().lower() not in ("0", "false", "no")
+                            and read(dest / "source-status.json").get("state") == "sources_ready"
+                            and not _is_slow_build_pool_row(row, _has_sibling_image_ready(row["repository"]))
+                        )
+                    )
                 )
                 if not has_local_image_repair and not has_local_fast_sources and not pair_in_runtime_shard(row, hard_policy):
                     continue
@@ -2653,7 +2697,7 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                             _has_pnpm_b = (_wdir / "pnpm-lock.yaml").is_file() or (_wdir / "pnpm-workspace.yaml").is_file()
                             _has_gp_b = any((_wdir / _fn).is_file() for _fn in ("go.mod", "pyproject.toml", "uv.lock", "requirements.txt", "setup.py"))
                             _has_rs_b = (_wdir / "Cargo.toml").is_file()
-                        elif (dest_for_sig / "source.git").is_dir():
+                        if not (_has_pnpm_b or _has_gp_b or _has_rs_b) and (dest_for_sig / "source.git").is_dir():
                             try:
                                 _ls = set(subprocess.run(
                                     ["git", "-C", str(dest_for_sig / "source.git"), "ls-tree", "--name-only", str(r.get("wrong", "HEAD"))],
@@ -2665,12 +2709,14 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                             except Exception:
                                 pass
                         sibling_ready_cache[_eco_key] = (
-                            2 if _has_pnpm_b else (0 if (_has_gp_b or (_has_rs_b and has_warm_sib)) else 1)
+                            2 if (_has_pnpm_b and not _has_gp_b) else (0 if (_has_gp_b or (_has_rs_b and has_warm_sib)) else 1)
                         )
                     build_eco_tier = sibling_ready_cache[_eco_key] if prio_gpr else 0
                     is_rescue_priority = int(r.get("kickoff_priority", 1000) or 1000) < 0
+                    in_own_shard = pair_in_runtime_shard(r, hard_policy)
                     return (
                         active_repos.get(repo_name, 0) >= repo_cap,
+                        not in_own_shard and not is_rescue_priority,
                         bool(item[5]),
                         build_eco_tier,
                         not is_rescue_priority,
