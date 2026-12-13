@@ -1972,15 +1972,17 @@ def _evaluate_strict_killer_000_gate(
         re.search(r"actions/upload-artifact", wf_blob, re.I)
         and re.search(r"actions/download-artifact", wf_blob, re.I)
     )
-    is_multi_gate_or_artifact = total_jobs >= 3 or has_cross_job_artifact
-    is_deep_multi_job = total_jobs >= 2 and c_tot >= 200
-    is_deep_two_file_rewrite = (total_jobs >= 2 or has_svc or num_wfs >= 2) and c_tot >= 180 and c_del >= 25
+    is_multi_gate_or_artifact = total_jobs >= 2 or has_cross_job_artifact
+    is_deep_two_file_rewrite = c_tot >= 150 and c_del >= 15
 
-    min_cf = (
-        2 if is_deep_two_file_rewrite
-        else (3 if (has_svc or num_wfs >= 2 or is_deep_multi_job) else (4 if is_multi_gate_or_artifact else 5))
-    )
-    min_ctot = 80 if (has_svc or num_wfs >= 2) else (95 if is_multi_gate_or_artifact else 150)
+    if total_jobs >= 2 or has_svc or num_wfs >= 2:
+        min_cf = 2 if is_deep_two_file_rewrite else 3
+        min_ctot = 80
+    else:
+        # Under failing-jobs-only (+ 1 light lint sibling when present), genuine single-job
+        # hardcore multi-file fixes (e.g. >=3F/95L or 2F/180L deep rewrite) are valid hard tasks.
+        min_cf = 2 if (c_tot >= 180 and c_del >= 20) else 3
+        min_ctot = 95
     if cf < min_cf or c_tot < min_ctot:
         return f"prebuild_too_easy_for_000_sprint (real code diff {cf}F/{c_tot}L [+{c_add}/-{c_del}] below {min_cf}F/{min_ctot}L)"
     if c_add < 25:
@@ -1989,8 +1991,6 @@ def _evaluate_strict_killer_000_gate(
         return f"prebuild_greenfield_feature_shallow_src_del (+{c_add}/-{c_del} in {cf}F with {tf} test files; likely stale test fixture)"
     if tf > 0 and not has_svc and c_del < 15 and t_tot > c_tot:
         return f"prebuild_test_dominated_shallow_src_del (code +{c_add}/-{c_del} vs test +{t_add}/-{t_del})"
-    if total_jobs < 2 and num_wfs < 2 and not has_svc:
-        return f"prebuild_single_job_too_easy_for_000_sprint (kept_jobs={total_jobs}, code={cf}F/{c_tot}L)"
     return None
 
 

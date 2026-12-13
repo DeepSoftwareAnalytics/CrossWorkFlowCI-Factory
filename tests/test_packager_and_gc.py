@@ -1510,18 +1510,19 @@ jobs:
             ok = gha_packager._evaluate_strict_killer_000_gate(dest, {}, {"ci.yml": ["lint", "test"]})
             self.assertIsNone(ok)
 
-            # Case 3: 4F/140L rejected by upgraded 5F/150L super-hard floor, and 5F/175L single-job rejected by multi-job floor
+            # Case 3: Under failing-job-only policy (v978), 5F/175L bi-directional single-job passes,
+            # while shallow 2F/70L is rejected by prebuild_too_easy_for_000_sprint
             for i in range(5):
                 (w / "src" / f"m{i}.py").write_text("broken = 1\n" * 10)
                 (r / "src" / f"m{i}.py").write_text("fixed = 2\n" * 25)
-            rej_single = gha_packager._evaluate_strict_killer_000_gate(dest, {}, {"ci.yml": ["test"]})
-            self.assertIsNotNone(rej_single)
-            self.assertIn("prebuild_single_job_too_easy_for_000_sprint", rej_single)
-            (w / "src" / "m4.py").unlink()
-            (r / "src" / "m4.py").unlink()
-            rej_4f = gha_packager._evaluate_strict_killer_000_gate(dest, {}, {"ci.yml": ["lint", "test"]})
-            self.assertIsNotNone(rej_4f)
-            self.assertIn("prebuild_too_easy_for_000_sprint", rej_4f)
+            ok_single_hard = gha_packager._evaluate_strict_killer_000_gate(dest, {}, {"ci.yml": ["test"]})
+            self.assertIsNone(ok_single_hard)
+            for i in (2, 3, 4):
+                (w / "src" / f"m{i}.py").unlink()
+                (r / "src" / f"m{i}.py").unlink()
+            rej_2f = gha_packager._evaluate_strict_killer_000_gate(dest, {}, {"ci.yml": ["lint", "test"]})
+            self.assertIsNotNone(rej_2f)
+            self.assertIn("prebuild_too_easy_for_000_sprint", rej_2f)
 
             # Case 4: Sparse workflow-only `wrong`/`right` directory with `developer.patch` present parses `developer.patch`
             sparse = Path(tmp) / "sparse"

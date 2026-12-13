@@ -2716,7 +2716,7 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                     in_own_shard = pair_in_runtime_shard(r, hard_policy)
                     return (
                         active_repos.get(repo_name, 0) >= repo_cap,
-                        not in_own_shard and not is_rescue_priority,
+                        not in_own_shard and not is_rescue_priority and not has_warm_sib and priority_000_ladder > 1,
                         bool(item[5]),
                         build_eco_tier,
                         not is_rescue_priority,
