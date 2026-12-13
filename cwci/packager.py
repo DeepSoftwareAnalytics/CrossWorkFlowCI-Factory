@@ -611,6 +611,8 @@ OFFLINE_ENV_ERROR_RE = re.compile(
     r"\blocale:\s+(?:command\s+)?not found|"
     r"Failed:\s+\[cwci R5\] Service localhost port-bridge|"
     r"could not download file from 'https://static\.rust-lang\.org/dist/|"
+    r"apt-install:\s+no apt source under /etc/apt fetches from the Ubuntu archive|"
+    r"The user requested \(constraint\)\s+[A-Za-z0-9_.\[\]-]+==|"
     r"sh:\s+\d+:\s+(?:turbo|protoc|nextest|cargo-nextest|pnpm|bun|tsx|vitest|playwright|pytest|fumadocs-mdx):\s+not found|"
     r"line \d+:\s+(?:bun|protoc|turbo):\s+command not found)",
     re.I,

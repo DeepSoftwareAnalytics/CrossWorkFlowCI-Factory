@@ -4628,17 +4628,24 @@ if command -v python3 >/dev/null 2>&1; then
   python3 - <<'PY_WF_REQS' 2>/dev/null || true
 import glob, os, re, shutil, subprocess, tempfile
 wf_reqs = []
+wf_constrained = []
 for wf in glob.glob('/_cwci_stage/norm_wf/*.yml') + glob.glob('/_cwci_stage/norm_wf/*.yaml') + glob.glob('/_rec/repo/.github/workflows/*.yml') + glob.glob('/_rec/repo/.github/workflows/*.yaml'):
     try:
         txt = open(wf, encoding='utf-8', errors='replace').read()
     except Exception:
         continue
-    for m in re.finditer(r'(?:-r|--requirement)\\s+[\'"]?([A-Za-z0-9_./-]+\\.txt)[\'"]?', txt):
-        rel = m.group(1).lstrip('./')
-        full = os.path.join('/_rec/repo', rel)
-        if os.path.isfile(full) and full not in wf_reqs:
-            wf_reqs.append(full)
-if wf_reqs:
+    for ln in txt.splitlines():
+        r_hits = [m.group(1).lstrip('./') for m in re.finditer(r'(?:-r|--requirement)\\s+[\'"]?([A-Za-z0-9_./-]+\\.txt)[\'"]?', ln)]
+        c_hits = [m.group(1).lstrip('./') for m in re.finditer(r'(?:-c|--constraint)\\s+[\'"]?([A-Za-z0-9_./-]+\\.txt)[\'"]?', ln)]
+        for rel in r_hits:
+            full = os.path.join('/_rec/repo', rel)
+            if os.path.isfile(full) and full not in wf_reqs:
+                wf_reqs.append(full)
+            for crel in c_hits:
+                cfull = os.path.join('/_rec/repo', crel)
+                if os.path.isfile(full) and os.path.isfile(cfull) and (full, cfull) not in wf_constrained:
+                    wf_constrained.append((full, cfull))
+if wf_reqs or wf_constrained:
     os.makedirs('/opt/wheels', exist_ok=True)
     pip_cmd = ['python3', '-m', 'pip']
     tmp_venv = None
@@ -4647,10 +4654,14 @@ if wf_reqs:
         if subprocess.run(['python3', '-m', 'venv', tmp_venv], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
             pip_cmd = [os.path.join(tmp_venv, 'bin', 'python'), '-m', 'pip']
     try:
-        for rf in wf_reqs[:4]:
-            rc = subprocess.run([*pip_cmd, 'download', '--only-binary', ':all:', '-d', '/opt/wheels', '-r', rf], timeout=180).returncode
+        for rf, cf in wf_constrained[:4]:
+            rc = subprocess.run([*pip_cmd, 'download', '--only-binary', ':all:', '--find-links', '/opt/wheels', '-d', '/opt/wheels', '-r', rf, '-c', cf], timeout=180).returncode
             if rc != 0:
-                subprocess.run([*pip_cmd, 'download', '-d', '/opt/wheels', '-r', rf], timeout=180)
+                subprocess.run([*pip_cmd, 'download', '--find-links', '/opt/wheels', '-d', '/opt/wheels', '-r', rf, '-c', cf], timeout=180)
+        for rf in wf_reqs[:4]:
+            rc = subprocess.run([*pip_cmd, 'download', '--only-binary', ':all:', '--find-links', '/opt/wheels', '-d', '/opt/wheels', '-r', rf], timeout=180).returncode
+            if rc != 0:
+                subprocess.run([*pip_cmd, 'download', '--find-links', '/opt/wheels', '-d', '/opt/wheels', '-r', rf], timeout=180)
     finally:
         if tmp_venv:
             shutil.rmtree(tmp_venv, ignore_errors=True)
@@ -7181,9 +7192,9 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         "ln -sf /usr/local/lib/node_modules/pnpm/bin/pnpx.cjs /usr/local/bin/pnpx && "
         "([ -e /opt/eco-cache/pnpm/pnpm ] && ln -sfn /usr/local/bin/pnpm /opt/eco-cache/pnpm/pnpm || true))) && "
         "for pdir in $(find . -maxdepth 4 -name pnpm-lock.yaml -not -path '*/node_modules/*' -exec dirname {} \\; 2>/dev/null | sort -u | head -n 4); do "
-        "(cd \"$pdir\" && XDG_CACHE_HOME=/root/.cache NPM_CONFIG_OFFLINE=false npm_config_offline=false "
-        "(timeout 120 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || "
-        "timeout 120 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmmirror.com --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || true))"
+        "(cd \"$pdir\" && export XDG_CACHE_HOME=/root/.cache NPM_CONFIG_OFFLINE=false npm_config_offline=false && "
+        "(timeout 120 pnpm fetch --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || "
+        "timeout 120 pnpm fetch --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmmirror.com --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || true))"
         + pnpm_meta_step +
         "; done"
     )
@@ -7435,6 +7446,35 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         if prisma_cmd not in cmds:
             cmds.append(prisma_cmd)
             reasons.append("prisma:offline-engine-cache")
+    if "The user requested (constraint)" in ci_log or ("ResolutionImpossible" in ci_log and "/opt/wheels" in ci_log):
+        pip_con_cmd = (
+            "python3 -c \"import glob,os,re,subprocess\n"
+            "py=next((p for p in ['/opt/python/bin/python','/usr/local/bin/python','/usr/bin/python3'] if os.path.exists(p)),'python3')\n"
+            "pairs=[]\n"
+            "for wf in glob.glob('.github/workflows/*.y*ml'):\n"
+            " for ln in open(wf,errors='replace').read().splitlines():\n"
+            "  rs=[m.group(1).lstrip('./') for m in re.finditer(r'(?:-r|--requirement)\\\\s+[\\\\x27\\\\x22]?([A-Za-z0-9_./-]+\\\\.txt)',ln)]\n"
+            "  cs=[m.group(1).lstrip('./') for m in re.finditer(r'(?:-c|--constraint)\\\\s+[\\\\x27\\\\x22]?([A-Za-z0-9_./-]+\\\\.txt)',ln)]\n"
+            "  for r in rs:\n"
+            "   for c in cs:\n"
+            "    if os.path.isfile(r) and os.path.isfile(c) and (r,c) not in pairs: pairs.append((r,c))\n"
+            "for r,c in pairs[:4]:\n"
+            " subprocess.run([py,'-m','pip','download','--isolated','--find-links','/opt/wheels','-d','/opt/wheels','--index-url','https://pypi.org/simple','-r',r,'-c',c],timeout=150)\n\""
+        )
+        if pip_con_cmd not in cmds:
+            cmds.append(pip_con_cmd)
+            reasons.append("pip:constrained-wheel-cache")
+    if "apt-install: no apt source under /etc/apt fetches from the Ubuntu archive" in ci_log:
+        apt_arch_cmd = (
+            "mkdir -p /etc/apt/sources.list.d && "
+            "echo 'deb http://archive.ubuntu.com/ubuntu noble main universe' > /etc/apt/sources.list.d/cwci-ubuntu-archive.list && "
+            "_pkgs=$(grep -rhoE 'apt-install\\.sh\"?[[:space:]]+[^#]+' .github/ 2>/dev/null | sed 's/.*apt-install\\.sh\"\\?//' | tr '\\\\\\n' '  ' | tr -s ' ' || true); "
+            "if [ -n \"$_pkgs\" ]; then apt-get -o Acquire::http::Proxy=false -o Acquire::https::Proxy=false update -qq 2>/dev/null || true; "
+            "apt-get -o Acquire::http::Proxy=false -o Acquire::https::Proxy=false install -y --no-install-recommends $_pkgs 2>/dev/null || true; fi"
+        )
+        if apt_arch_cmd not in cmds:
+            cmds.append(apt_arch_cmd)
+            reasons.append("apt:ubuntu-archive-source+deps")
     if "Electron failed to install correctly" in ci_log:
         elec_cmd = (
             "mkdir -p /root/.cache/electron && "
