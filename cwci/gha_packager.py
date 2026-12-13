@@ -4992,7 +4992,7 @@ if [ "$_lock_changed" = "1" ]; then
       (cd "$_ud" && (UV_OFFLINE=0 timeout 150 uv sync --all-packages --all-extras --all-groups --no-install-project || UV_OFFLINE=0 timeout 150 uv sync --all-extras --all-groups --no-install-project || UV_OFFLINE=0 timeout 150 uv sync --no-install-project || true))
     done
   fi
-  if command -v python3 >/dev/null 2>&1 && find /_rec/wrong_warm -maxdepth 4 \( -name 'requirements*.txt' -o -name pyproject.toml \) -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
+  if command -v python3 >/dev/null 2>&1 && find /_rec/wrong_warm -maxdepth 4 \\( -name 'requirements*.txt' -o -name pyproject.toml \\) -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
     mkdir -p /opt/wheels
     for _rf in $(find /_rec/wrong_warm -maxdepth 4 -name 'requirements*.txt' -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 10); do
       timeout 120 python3 -m pip download --find-links /opt/wheels -d /opt/wheels -r "$_rf" 2>/dev/null || true
@@ -5919,7 +5919,7 @@ for _gh_h in /github/home /tmp/_cwci_gh_home; do
     mkdir -p /opt/npm-cache
     cp -an "$_gh_h/.npm/." /opt/npm-cache/ 2>/dev/null || true
   fi
-  find "$_gh_h" -maxdepth 5 -type f -name '*.whl' -exec cp -n {{}} /opt/wheels/ \; 2>/dev/null || true
+  find "$_gh_h" -maxdepth 5 -type f -name '*.whl' -exec cp -n {{}} /opt/wheels/ \\; 2>/dev/null || true
 done
 for _prisma_d in $(find /_rec -maxdepth 7 -type d -name '.prisma' 2>/dev/null | head -n 4); do
   mkdir -p /root/.cache/prisma
