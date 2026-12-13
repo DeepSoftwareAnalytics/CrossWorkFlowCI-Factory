@@ -347,8 +347,8 @@ GHA_REPAIRABLE_STATUSES = {
     "developer_unexpected_reward",
     "historical_diagnostic_mismatch",
 }
-MAX_SINGLE_BUILD_SEC = int(os.environ.get("CWCI_MAX_SINGLE_BUILD_SEC", "720") or 720)
-MAX_HEAVY_BUILD_SEC = int(os.environ.get("CWCI_MAX_HEAVY_BUILD_SEC", "780") or 780)
+MAX_SINGLE_BUILD_SEC = int(os.environ.get("CWCI_MAX_SINGLE_BUILD_SEC", "1800") or 1800)
+MAX_HEAVY_BUILD_SEC = int(os.environ.get("CWCI_MAX_HEAVY_BUILD_SEC", "2400") or 2400)
 MAX_GHA_REPAIR_ROUNDS = 3
 MAX_GHA_SAME_SIG_RETRIES = 2
 
@@ -682,7 +682,13 @@ def detect_repo_ecosystems(
         apt_pkgs.add("shellcheck")
     if "/usr/bin/time" in wf_blob or re.search(r"\bcommand\s+time\b|\bgnu\s+time\b", wf_blob, re.I):
         apt_pkgs.add("time")
-    if re.search(r"\b(?:setup[-_]?protoc|protoc|protobuf)\b", wf_blob, re.I) or any(f.endswith(".proto") for f in fset):
+    if (
+        has_rust
+        or has_go
+        or has_cpp
+        or re.search(r"\b(?:setup[-_]?protoc|protoc|protobuf)\b", wf_blob, re.I)
+        or any(f.endswith(".proto") for f in fset)
+    ):
         apt_pkgs.update(("protobuf-compiler", "libprotobuf-dev"))
     if re.search(r"\b(?:get[-_]?z3|z3)\b", wf_blob, re.I):
         apt_pkgs.add("z3")
@@ -4077,8 +4083,8 @@ def record_once_freeze_image(
         subprocess.run(docker_cmd, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=900)
 
         eff_exec_timeout = int(exec_wall_timeout) if exec_wall_timeout is not None else min(MAX_SINGLE_BUILD_SEC - 90, int(timeout_sec) + 240)
-        warm_repair_budget = 900 if fast_warm_flag == "1" else min(210, max(110, eff_exec_timeout // 3))
-        warm_delta_budget = 300 if fast_warm_flag == "1" else 75
+        warm_repair_budget = 900 if fast_warm_flag == "1" else min(420, max(180, eff_exec_timeout // 3))
+        warm_delta_budget = 300 if fast_warm_flag == "1" else 150
         runner_wf_timeout = max(150, min(int(timeout_sec), eff_exec_timeout - warm_repair_budget - 40))
 
         record_script = f"""set -uo pipefail
@@ -7365,8 +7371,22 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         if deno_cmd not in cmds:
             cmds.append(deno_cmd)
             reasons.append("cmd:deno")
-    if "Could not find `protoc`" in ci_log or "protoc: command not found" in ci_log:
+    if (
+        "Could not find `protoc`" in ci_log
+        or re.search(r"\bprotoc:\s+(?:command\s+)?not found|failed to invoke protoc", ci_log, re.I)
+    ):
         _add_apt("protobuf-compiler", "rust:prost-protoc")
+        _add_apt("libprotobuf-dev", "rust:prost-protoc-dev")
+    if re.search(r"(?:sh:\s+\d+:\s+|line \d+:\s+|\b)turbo:\s+(?:command\s+)?not found", ci_log, re.I):
+        turbo_cmd = (
+            "mkdir -p /opt/eco-cache/turbo-global /usr/local/bin && "
+            "(NPM_CONFIG_OFFLINE=false npm_config_offline=false npm install -g --prefix /opt/eco-cache/turbo-global --registry=https://registry.npmjs.org turbo || "
+            "NPM_CONFIG_OFFLINE=false npm_config_offline=false npm install -g --prefix /opt/eco-cache/turbo-global --registry=https://registry.npmmirror.com turbo) && "
+            "ln -sfn /opt/eco-cache/turbo-global/bin/turbo /usr/local/bin/turbo"
+        )
+        if turbo_cmd not in cmds:
+            cmds.append(turbo_cmd)
+            reasons.append("cmd:turbo")
     if (
         "no such command: `nextest`" in ci_log
         or "cargo-nextest: not found" in ci_log
@@ -7587,6 +7607,7 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         for pat in (
             r"No matching distribution found for\s+([A-Za-z0-9_.\[\]>=<~!-]+)",
             r"(?:error|cause):\s+Failed to download\s+`([A-Za-z0-9_.-]+==[A-Za-z0-9_.-]+)`",
+            r"Because\s+([A-Za-z0-9_.-]+)\s+was not found in the cache",
         )
         for m in re.finditer(pat, ci_log)
         if m.group(1).strip() and not m.group(1).strip().startswith("-")
@@ -7596,11 +7617,11 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         py_wheel_cmd = (
             f"mkdir -p /opt/wheels /opt/pip-wheelhouse /opt/eco-cache/uv && "
             f"for _wh in {q_wheels}; do "
-            f"(PIP_NO_INDEX=0 python3 -m pip download -d /opt/wheels -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com \"$_wh\" >/dev/null 2>&1 || "
-            f"PIP_NO_INDEX=0 python3 -m pip download -d /opt/wheels -i https://pypi.org/simple/ \"$_wh\" >/dev/null 2>&1 || true); done && "
+            f"(PIP_NO_INDEX=0 python3 -m pip download -d /opt/wheels -i https://pypi.org/simple/ \"$_wh\" >/dev/null 2>&1 || "
+            f"PIP_NO_INDEX=0 python3 -m pip download -d /opt/wheels -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com \"$_wh\" >/dev/null 2>&1 || true); done && "
             f"for _rq in $(find . -maxdepth 3 -name 'requirements*.txt' -not -path '*/.*' 2>/dev/null | head -n 6); do "
-            f"(PIP_NO_INDEX=0 timeout 90 python3 -m pip download -d /opt/wheels -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com -r \"$_rq\" >/dev/null 2>&1 || "
-            f"PIP_NO_INDEX=0 timeout 90 python3 -m pip download -d /opt/wheels -i https://pypi.org/simple/ -r \"$_rq\" >/dev/null 2>&1 || true); done && "
+            f"(PIP_NO_INDEX=0 timeout 90 python3 -m pip download -d /opt/wheels -i https://pypi.org/simple/ -r \"$_rq\" >/dev/null 2>&1 || "
+            f"PIP_NO_INDEX=0 timeout 90 python3 -m pip download -d /opt/wheels -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com -r \"$_rq\" >/dev/null 2>&1 || true); done && "
             f"(cp -rn /opt/wheels/* /opt/pip-wheelhouse/ 2>/dev/null || true) && "
             f"(UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv uv pip install --system --find-links /opt/wheels {q_wheels} || true)"
         )
@@ -7715,11 +7736,12 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
             "  os.makedirs(os.path.dirname(cp),exist_ok=True); data=open(alt,'rb').read(); open(cp,'wb').write(data); sz=len(data)\n"
             " else:\n"
             "  mu=u.replace('https://registry.npmjs.org/','https://registry.npmmirror.com/')\n"
+            "  nu_first=u.replace('https://registry.npmmirror.com/','https://registry.npmjs.org/')\n"
             "  data=None\n"
-            "  for cu in ([mu,u] if mu!=u else [u]):\n"
+            "  for cu in ([nu_first,mu] if nu_first!=mu else [u]):\n"
             "   try:\n"
             "    op=urllib.request.build_opener(urllib.request.ProxyHandler({})) if 'npmmirror.com' in cu else urllib.request.build_opener()\n"
-            "    with op.open(cu,timeout=20) as resp: raw=resp.read()\n"
+            "    with op.open(cu,timeout=25) as resp: raw=resp.read()\n"
             "    if hashlib.sha512(raw).hexdigest()==hx: data=raw; break\n"
             "   except Exception: pass\n"
             "  if data is None: return\n"
@@ -7735,8 +7757,8 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         npm_cache_cmd = (
             f"mkdir -p /opt/npm-cache /root/.npm && "
             f"export NPM_CONFIG_OFFLINE=false npm_config_offline=false npm_config_prefer_offline=false && "
-            f"(npm cache add --cache=/opt/npm-cache --registry=https://registry.npmmirror.com {q_npms} || true) && "
             f"(npm cache add --cache=/opt/npm-cache --registry=https://registry.npmjs.org {q_npms} || true) && "
+            f"(npm cache add --cache=/opt/npm-cache --registry=https://registry.npmmirror.com {q_npms} || true) && "
             f"python3 -c {shlex.quote(cacache_fill_py)}"
         )
         if npm_cache_cmd not in cmds:
@@ -8969,11 +8991,11 @@ def build_gha_image(
                     break
         _is_priority_repo = (row.get("repository") or "").casefold() in auditor.hard_priority_repos(_hard_policy)
         if _is_priority_repo:
-            prio_cap = int(os.environ.get("CWCI_MAX_PRIORITY_BUILD_SEC", "780") or 780)
+            prio_cap = int(os.environ.get("CWCI_MAX_PRIORITY_BUILD_SEC", "2400") or 2400)
             if prio_cap > max_single_sec:
                 max_single_sec = prio_cap
         else:
-            default_np_cap = "780" if is_heavy_hard_task else "720"
+            default_np_cap = "2100" if is_heavy_hard_task else "1800"
             non_prio_cap = int(os.environ.get("CWCI_MAX_NON_PRIORITY_BUILD_SEC", default_np_cap) or default_np_cap)
             if non_prio_cap > 0:
                 max_single_sec = min(max_single_sec, non_prio_cap)
@@ -9206,7 +9228,7 @@ def build_gha_image(
                             stdout=log, stderr=subprocess.STDOUT, check=True, timeout=min(600, _rem_build_sec(150)), env=build_env,
                         )
                     rec_wall_budget = _rem_build_sec(90)
-                    default_rc_to = "600" if is_heavy_hard_task else "540"
+                    default_rc_to = "1500" if is_heavy_hard_task else "1200"
                     cfg_rec_timeout = int(os.environ.get("HARDCI_GHA_RECORD_TIMEOUT", default_rc_to) or default_rc_to)
                     eff_rc_timeout = min(cfg_rec_timeout, max(90, rec_wall_budget - 60))
                     rec_meta: dict[str, Any] = {}

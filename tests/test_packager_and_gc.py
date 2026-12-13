@@ -2018,6 +2018,9 @@ jobs:
                     "npm error code ENOTCACHED",
                     "npm error request to https://registry.npmmirror.com/zwitch/-/zwitch-2.0.4.tgz failed: cache mode is 'only-if-cached'",
                     "error: Failed to download `ruff==0.16.4`",
+                    "Because mypy-extensions was not found in the cache and you require mypy",
+                    "Could not find `protoc`. If `protoc` is installed, try setting the `PROTOC` environment variable.",
+                    "sh: 1: turbo: not found",
                     "Package 'json-glib-1.0', required by 'virtual:world', not found",
                     "[Test / API Tests] Failed: [cwci R5] Service localhost port-bridge",
                     "/__w/_temp/run.sh: line 10: bun: command not found",
@@ -2028,13 +2031,17 @@ jobs:
                     self.assertIsNotNone(packager.OFFLINE_ENV_ERROR_RE.search(line), msg=f"missed offline line: {line}")
                 apts_920, cmds_920, reason_920 = gha_packager._deterministic_missing_dep_repair(sample_log)
                 self.assertIn("libjson-glib-dev", apts_920)
+                self.assertIn("protobuf-compiler", apts_920)
+                self.assertIn("libprotobuf-dev", apts_920)
                 self.assertIn("cargo:offline-submanifest-fetch", reason_920)
+                self.assertIn("cmd:turbo", reason_920)
                 self.assertIn("zwitch@2.0.4", " ".join(cmds_920))
                 self.assertIn("ruff==0.16.4", " ".join(cmds_920))
+                self.assertIn("mypy-extensions", " ".join(cmds_920))
 
-                # v945: Strict <= 20-min (1200s) single-task E2E budget (build <= 660-720s + parallel nop/oracle <= rem_e2e_sec)
-                self.assertLessEqual(gha_packager.MAX_SINGLE_BUILD_SEC, 720)
-                self.assertLessEqual(gha_packager.MAX_HEAVY_BUILD_SEC, 780)
+                # v957: Relaxed 1800s verifier inner timeout & 1800-2400s build caps for complex multi-job CI tasks
+                self.assertLessEqual(gha_packager.MAX_SINGLE_BUILD_SEC, 1800)
+                self.assertLessEqual(gha_packager.MAX_HEAVY_BUILD_SEC, 2400)
                 (task_demo / "environment.lock.json").write_text(json.dumps({"build_elapsed_sec": 660.0}))
                 self.assertAlmostEqual(packager._task_build_elapsed_sec(task_demo), 660.0)
 
