@@ -2585,7 +2585,7 @@ def stage(row):
     if receipt.exists():
         old = read(receipt)
         if old.get("pair") == key and old.get("workflows") == paths:
-            if old.get("state") == "sources_ready" or old.get("retry_after", 0) > time.time():
+            if (old.get("state") == "sources_ready" and (dest / "source.git").is_dir()) or old.get("retry_after", 0) > time.time():
                 return
     repo = dest / "source.git"
     def git(*args, repo_dir=repo, timeout=300):
@@ -2773,8 +2773,19 @@ def run_review_queue(follow):
                 )
 
             hard_policy = read(STORE / "policy.json") if (STORE / "policy.json").is_file() else {}
+            merged_ready_rows = list(queue["build_ready"])
+            try:
+                from cwci import packager as _pkg_mod
+                seen_ready_keys = {pair_key(r) for r in merged_ready_rows}
+                for extra_row in _pkg_mod._load_build_ready_rows(STORE):
+                    ek = pair_key(extra_row)
+                    if ek not in seen_ready_keys:
+                        seen_ready_keys.add(ek)
+                        merged_ready_rows.append(extra_row)
+            except Exception:
+                pass
             ordered_ready = sorted(
-                queue["build_ready"],
+                merged_ready_rows,
                 key=lambda r: (
                     0 if pair_in_runtime_shard(r, hard_policy) else 1,
                     0 if _is_clean_env_000_candidate(r) else 1,
@@ -2786,9 +2797,15 @@ def run_review_queue(follow):
             )
             for row in ordered_ready:
                 key = (pair_key(row), tuple(sorted(row["workflows"])))
-                receipt = directory(row, "builds") / "source-status.json"
+                bdest = directory(row, "builds")
+                receipt = bdest / "source-status.json"
+                pkg_st_path = bdest / "workflow-build" / "status.json"
+                pkg_state = (read(pkg_st_path).get("state") if pkg_st_path.is_file() else None)
+                acc_path = STORE / CAMPAIGN_NAME / "accepted" / row["repository"].replace("/", "__") / (row["right"] + ".json")
+                is_terminal_build = pkg_state in ("image_ready", "filtered_out") or acc_path.is_file()
+                has_source_git = (bdest / "source.git").is_dir()
                 if key in staged:
-                    if receipt.exists():
+                    if receipt.exists() and (has_source_git or is_terminal_build):
                         scopes.observe(row)
                         continue
                     staged.discard(key)
@@ -2796,12 +2813,14 @@ def run_review_queue(follow):
                     continue
                 state = read(receipt) if receipt.exists() else {}
                 if state.get("pair") == key[0] and state.get("workflows") == list(key[1]):
-                    if state.get("state") == "sources_ready":
+                    if state.get("state") == "sources_ready" and (has_source_git or is_terminal_build):
                         staged.add(key)
                         scopes.observe(row)
                         continue
                     if state.get("retry_after", 0) > time.time():
                         continue
+                if is_terminal_build:
+                    continue
                 running[key] = sources.submit(stage, row)
 
             # Pre-stage git sources for S-tier (`>=350L` / `multi_failed_jobs`) candidates in

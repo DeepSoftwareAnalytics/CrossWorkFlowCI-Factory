@@ -1110,14 +1110,22 @@ if os.environ.get("CWCI_SMALL_IMAGE_000_PRIORITY", "1").strip().lower() not in (
 else:
     LANGUAGES = _RAW_LANGUAGES
 _SMALL_000_QUERIES = [
-    'language:"Go" topic:postgresql stars:>=1000 size:2000..160000 fork:false archived:false',
-    'language:"Python" topic:fastapi stars:>=1000 size:2000..160000 fork:false archived:false',
-    'language:"TypeScript" topic:monorepo stars:>=1000 size:2000..160000 fork:false archived:false',
-    'language:"Go" topic:distributed-systems stars:>=800 size:2000..160000 fork:false archived:false',
-    'language:"Python" topic:asyncio stars:>=1000 size:2000..160000 fork:false archived:false',
-    'language:"TypeScript" topic:graphql stars:>=1000 size:2000..160000 fork:false archived:false',
-    'language:"Go" topic:grpc stars:>=1000 size:2000..160000 fork:false archived:false',
-    'language:"Python" topic:sqlalchemy stars:>=800 size:2000..160000 fork:false archived:false',
+    'language:"Go" topic:postgresql stars:250..45000 size:1500..160000 fork:false archived:false',
+    'language:"Python" topic:fastapi stars:300..50000 size:1500..150000 fork:false archived:false',
+    'language:"Go" topic:distributed-systems stars:250..45000 size:1500..160000 fork:false archived:false',
+    'language:"Python" topic:asyncio stars:250..50000 size:1500..150000 fork:false archived:false',
+    'language:"Go" topic:grpc stars:250..45000 size:1500..160000 fork:false archived:false',
+    'language:"Python" topic:sqlalchemy stars:250..50000 size:1500..150000 fork:false archived:false',
+    'language:"Go" topic:redis stars:250..45000 size:1500..160000 fork:false archived:false',
+    'language:"Python" topic:mcp stars:250..50000 size:1500..140000 fork:false archived:false',
+    'language:"TypeScript" topic:mcp stars:250..50000 size:1500..80000 fork:false archived:false',
+    'language:"Go" topic:proxy stars:250..40000 size:1500..160000 fork:false archived:false',
+    'language:"Python" topic:redis stars:250..50000 size:1500..150000 fork:false archived:false',
+    'language:"Go" topic:oauth2 stars:250..45000 size:1500..160000 fork:false archived:false',
+    'language:"Python" topic:pydantic stars:250..50000 size:1500..140000 fork:false archived:false',
+    'language:"TypeScript" topic:graphql stars:300..50000 size:1500..80000 fork:false archived:false',
+    'language:"Go" topic:kubernetes stars:300..35000 size:1500..150000 fork:false archived:false',
+    'language:"Python" topic:pytest stars:250..50000 size:1500..140000 fork:false archived:false',
 ]
 DISCOVERY_QUERIES = (
     _SMALL_000_QUERIES + list((MINING_CONFIG.get("repo_selection") or {}).get("discovery_queries") or [])
@@ -1243,6 +1251,7 @@ def expand():
         query = f'language:"{lang}" stars:{bucket} {size_q} pushed:>={active} fork:false archived:false is:public'
         ep = "search/repositories?" + urlencode(dict(q=query, sort="updated", order="desc", per_page=60, page=page))
     found = api(ep)
+    fresh_found = []
     for r in found.get("items") or []:
         full_name = r.get("full_name") or ""
         desc_blob = " ".join([
@@ -1260,8 +1269,21 @@ def expand():
             and not re.search(r"exploit|pentest|malware|offensive|cve-\d", full_name, re.I)
             and not _GUI_OR_HEAVY_TRAP_META_RE.search(desc_blob)
         ):
-            state["repos"].append(full_name)
-    state["repos"] = list(dict.fromkeys(state["repos"]))
+            md_cache_path = CACHE / (hashlib.sha256(full_name.encode()).hexdigest() + ".json")
+            if not md_cache_path.is_file():
+                try:
+                    save(md_cache_path, r)
+                except Exception:
+                    pass
+            fresh_found.append(full_name)
+    existing_repos = list(state.get("repos") or [])
+    seen_cf = set()
+    merged_repos = []
+    for rn in [*fresh_found, *existing_repos]:
+        if isinstance(rn, str) and rn.casefold() not in seen_cf:
+            seen_cf.add(rn.casefold())
+            merged_repos.append(rn)
+    state["repos"] = merged_repos
     state["cursor"] += 1
     save(path, state)
     return True
@@ -1374,7 +1396,9 @@ def inspect_pair(repo, w, bad, good, fetch=api, meta=None):
     )
     prev_reason = str(previous.get("reason") or "") if previous else ""
     if previous and prev_reason not in RECHECK_REASONS and not (
-        same_pr_amend_ok and prev_reason in ("wrong commit is not an ancestor", "repair commit is not ahead of failing commit")
+        same_pr_amend_ok
+        and not previous.get("amend_checked")
+        and prev_reason in ("wrong commit is not an ancestor", "repair commit is not ahead of failing commit")
     ):
         m_prev = re.fullmatch(r"fewer than (\d+) effective lines", str(previous.get("reason") or ""))
         if not m_prev:
@@ -1383,8 +1407,12 @@ def inspect_pair(repo, w, bad, good, fetch=api, meta=None):
         cur_min = int(cur_policy.get("minimum_developer_effective_lines", MIN_EFFECTIVE_LINES))
         if int(m_prev.group(1)) <= cur_min:
             return False
+    amend_checked = False
     def skip(reason):
-        save(dest / "assessment.json", dict(eligible=False, reason=reason))
+        rec = dict(eligible=False, reason=reason)
+        if amend_checked:
+            rec["amend_checked"] = True
+        save(dest / "assessment.json", rec)
         return False
     if int(good.get("run_attempt") or 1) != 1:
         return skip("passing run required re-run attempt > 1 (flaky)")
@@ -1411,6 +1439,8 @@ def inspect_pair(repo, w, bad, good, fetch=api, meta=None):
     else:
         local_cmp = None
         if os.environ.get("CWCI_LOCAL_GIT_COMPARE") == "1":
+            if same_pr_amend_ok:
+                amend_checked = True
             local_cmp = _blobless_git_range(
                 repo, a, b, max_commits=max_commits, head_repo=head_repo, allow_same_base_amend=same_pr_amend_ok
             )
@@ -1423,6 +1453,7 @@ def inspect_pair(repo, w, bad, good, fetch=api, meta=None):
         else:
             compare, reason = github_range(repo, a, b, fetch, max_commits=max_commits, head_repo=head_repo)
             if reason == "wrong commit is not an ancestor" and same_pr_amend_ok:
+                amend_checked = True
                 amend_cmp = _blobless_git_range(
                     repo, a, b, max_commits=max_commits, head_repo=head_repo, allow_same_base_amend=True
                 )
@@ -2349,9 +2380,9 @@ def follow_scanned_repositories():
             try:
                 pass
                 accepted = read(ROOT / "accepted.json", [])
-                repos = sorted({task["repository"] for task in accepted})
-                indexes = [OUT / (repo.replace("/", "__") + ".json") for repo in repos]
-                stamps = {p: p.stat().st_mtime_ns for p in indexes if p.exists()}
+                acc_indexes = [OUT / (task["repository"].replace("/", "__") + ".json") for task in accepted if isinstance(task, dict) and task.get("repository")]
+                all_indexes = list(dict.fromkeys([*acc_indexes, *(OUT.glob("*.json") if OUT.is_dir() else ())]))
+                stamps = {p: p.stat().st_mtime_ns for p in all_indexes if p.exists()}
                 changed = [p for p, stamp in stamps.items() if seen.get(p.name) != stamp]
                 if changed:
                     prefilter_history(indexes=changed, workers=VERIFY_WORKERS)
@@ -2865,19 +2896,53 @@ _GUI_OR_HEAVY_TRAP_META_RE = re.compile(
 _CLEAN_000_LOOKALIKE_META_RE = re.compile(
     r"\b(?:compiler|interpreter|vm|bytecode|wasm|webassembly|parser|lexer|ast|linter|"
     r"static-analysis|typechecker|type-checker|orm|query-engine|sql|raft|consensus|quic|"
-    r"protocol|bundler|transpiler|storage-engine|lsm|vector-search|distributed)\b",
+    r"protocol|bundler|transpiler|storage-engine|lsm|vector-search|distributed|postgres|"
+    r"postgresql|redis|grpc|oauth2|oidc|mcp|scheduler|queue|workflow|proxy|gateway)\b",
+    re.I,
+)
+
+_HEAVY_COMPILE_SCAN_SKIP_LANGS = frozenset({
+    "c", "c++", "java", "kotlin", "scala", "c#", "cuda", "fortran",
+})
+
+_HEAVY_COMPILE_SCAN_SKIP_REPO_RE = re.compile(
+    r"(?:^|/)(?:duckdb|php-src|clickhouse|rocksdb|cockroach|tidb|tikv|polars|qdrant|kividb|"
+    r"mautic|geoai|llvm|pytorch|tensorflow|servo|chromium|puppeteer|playwright|electron|"
+    r"meshtastic|firmware|operating-system|iced|zellij|typst|nushell|gleam|rustpython|"
+    r"oxc|biome|swc|ruff|tinymist|alloy|turso|tokio|litgpt|peft|vllm|sglang|s2n-tls|prism)(?:$|[-_])",
     re.I,
 )
 
 
+def _is_fast_pool_only_scan() -> bool:
+    return (
+        os.environ.get("CWCI_SMALL_IMAGE_000_PRIORITY", "1").strip().lower() not in ("0", "false", "no")
+        and int(os.environ.get("CWCI_MAX_HEAVY_COMPILE_SLOTS", "0") or 0) <= 0
+    )
+
+
+def _skip_repo_for_fast_scan(repo: str, lang: str = "") -> bool:
+    if not _is_fast_pool_only_scan():
+        return False
+    if _GUI_OR_HEAVY_TRAP_META_RE.search(repo) or _HEAVY_COMPILE_SCAN_SKIP_REPO_RE.search(repo):
+        return True
+    if lang and lang in _HEAVY_COMPILE_SCAN_SKIP_LANGS:
+        return True
+    return False
+
+
 def _rank_discovered_repos(repos_list):
-    """Prioritize clean-env 0/0/0-lookalike languages (Rust/Go compilers/protocols/ORMs) & skip GUI/Electron traps (0 API calls)."""
+    """Prioritize fast-buildable 0/0/0-lookalike Go/Python/TS repos & skip heavy compile / GUI traps (0 API calls)."""
     now_dt = datetime.now(timezone.utc)
     cutoff_120d = (now_dt - timedelta(days=120)).strftime("%Y-%m-%d")
     cutoff_30d = (now_dt - timedelta(days=30)).strftime("%Y-%m-%d")
+    fast_only = _is_fast_pool_only_scan()
+    fast_core_langs = {"go", "python", "typescript", "javascript"}
     ranked = []
     for idx, repo in enumerate(repos_list):
         if repo.casefold() in EXCLUDE_REPOS:
+            continue
+        if _skip_repo_for_fast_scan(repo):
             continue
         md_path = CACHE / (hashlib.sha256(repo.encode()).hexdigest() + ".json")
         if md_path.is_file():
@@ -2887,7 +2952,7 @@ def _rank_discovered_repos(repos_list):
                     if md.get("archived") or md.get("fork"):
                         continue
                     lang = str(md.get("language") or "").strip().casefold()
-                    if lang in _SKIP_DISCOVERED_LANGUAGES:
+                    if lang in _SKIP_DISCOVERED_LANGUAGES or _skip_repo_for_fast_scan(repo, lang):
                         continue
                     meta_blob = " ".join([
                         repo,
@@ -2901,14 +2966,26 @@ def _rank_discovered_repos(repos_list):
                         continue
                     stars = int(md.get("stargazers_count") or 0)
                     has_000_gene = bool(_CLEAN_000_LOOKALIKE_META_RE.search(meta_blob))
-                    if lang in CLEAN_000_CORE_LANGUAGES or (lang in HIGH_CONVERT_LANGUAGES and has_000_gene):
-                        tier = -1
-                    elif lang in HIGH_CONVERT_LANGUAGES:
-                        tier = 0
-                    elif lang in LOW_CONVERT_LANGUAGES:
-                        tier = 2
+                    if fast_only:
+                        if lang in fast_core_langs and has_000_gene:
+                            tier = -2
+                        elif lang in fast_core_langs:
+                            tier = -1
+                        elif lang == "rust" and has_000_gene and int(md.get("size") or 0) <= 35000:
+                            tier = 0
+                        elif lang in LOW_CONVERT_LANGUAGES or lang == "rust":
+                            tier = 2
+                        else:
+                            tier = 1
                     else:
-                        tier = 1
+                        if lang in CLEAN_000_CORE_LANGUAGES or (lang in HIGH_CONVERT_LANGUAGES and has_000_gene):
+                            tier = -1
+                        elif lang in HIGH_CONVERT_LANGUAGES:
+                            tier = 0
+                        elif lang in LOW_CONVERT_LANGUAGES:
+                            tier = 2
+                        else:
+                            tier = 1
                     recent_30d = 0 if (pushed and pushed >= cutoff_30d) else 1
                     ranked.append((tier, 0 if has_000_gene else 1, recent_30d, -stars, idx, repo))
                     continue
@@ -2916,7 +2993,7 @@ def _rank_discovered_repos(repos_list):
                 pass
         if _GUI_OR_HEAVY_TRAP_META_RE.search(repo):
             continue
-        ranked.append((1, 1, 1, 0, idx, repo))
+        ranked.append((2 if fast_only else 1, 1, 1, 0, idx, repo))
     ranked.sort()
     return [r for *_, r in ranked]
 
@@ -3003,20 +3080,36 @@ def schedule(progress, now, polling):
                 if len(prioritized_jobs) >= WORKERS * 6:
                     return
 
-    # Priority 1: Full 88-day repo-level excavation (6 x 15-day slices, 3-4 API calls/slice)
-    # across all flagship heavy repos first (polars, gitea, duckdb, grafana, etcd, sqlx, etc.).
+    def _repo_cached_lang(rname: str) -> str:
+        mp = CACHE / (hashlib.sha256(rname.encode()).hexdigest() + ".json")
+        if mp.is_file():
+            try:
+                return str((json.loads(mp.read_bytes()) or {}).get("language") or "").strip().casefold()
+            except Exception:
+                return ""
+        return ""
+
+    if _is_fast_pool_only_scan():
+        flagship_repos = [r for r in flagship_repos if not _skip_repo_for_fast_scan(r, _repo_cached_lang(r))]
+        other_seed_repos = [r for r in other_seed_repos if not _skip_repo_for_fast_scan(r, _repo_cached_lang(r))]
+
+    # Priority 1: Full 88-day repo-level excavation across fast-buildable flagship 0/0/0-gene repos.
     _enqueue_fast15(flagship_repos, chunks=range(6))
 
-    # Priority 2: Full 88-day repo-level excavation (6 x 15-day slices) across remaining curated seeds.
+    # Priority 2 (when fast-pool mode active): Search-discovered active Go/Python/TS 0/0/0-gene repos
+    # BEFORE generic systems_60d fallback seeds so newly discovered repos enter intake immediately!
+    discovered_limit = max(0, int(os.environ.get("HARDCI_DISCOVERED_LIMIT", "25000")))
+    if _is_fast_pool_only_scan() and discovered_limit and len(prioritized_jobs) < WORKERS * 6:
+        raw_discovered = [r for r in read(HARVEST_STORE / "repositories.json", {}).get("repos", [])
+                          if isinstance(r, str) and r.casefold() not in seed_set]
+        discovered = _rank_discovered_repos(raw_discovered)[:discovered_limit]
+        _enqueue_fast15(discovered, chunks=range(6))
+
+    # Priority 3: Remaining curated seeds (filtered for fast-buildable languages when heavy slots == 0).
     if len(prioritized_jobs) < WORKERS * 6:
         _enqueue_fast15(other_seed_repos, chunks=range(6))
 
-    # Priority 3: Fast 15-day repo-level excavation across search-discovered active repositories
-    # (runs-first lazy scan, ranked by high-compilability language + stars from local metadata cache).
-    # Rank ALL discovered repos BEFORE applying limit so newly discovered repos past index 3000
-    # are never permanently starved behind already-scanned repos.
-    discovered_limit = max(0, int(os.environ.get("HARDCI_DISCOVERED_LIMIT", "25000")))
-    if discovered_limit and len(prioritized_jobs) < WORKERS * 6:
+    if not _is_fast_pool_only_scan() and discovered_limit and len(prioritized_jobs) < WORKERS * 6:
         raw_discovered = [r for r in read(HARVEST_STORE / "repositories.json", {}).get("repos", [])
                           if isinstance(r, str) and r.casefold() not in seed_set]
         discovered = _rank_discovered_repos(raw_discovered)[:discovered_limit]
@@ -3101,9 +3194,20 @@ def run_scanner():
                     except Exception as exc:
                         retry_at[(kind, repo, item)] = now + 60
                         print("Retry after one minute:", kind, repo, str(exc)[:150], flush=True)
+                # Dispatch continuous repo discovery FIRST (every 15s) so 20k cached repos never starve new discovery!
+                if (len(outstanding) < WORKERS and discovery_job not in outstanding.values()
+                        and now >= max(search_at, retry_at.get(discovery_job, 0))):
+                    outstanding[pool.submit(expand)] = discovery_job
+                    search_at = now + 15
                 busy = {job[1] for job in outstanding.values()}
+                reserve_disc_slot = 1 if (
+                    WORKERS >= 4
+                    and discovery_job not in outstanding.values()
+                    and now + 6 >= max(search_at, retry_at.get(discovery_job, 0))
+                ) else 0
+                scan_worker_cap = max(1, WORKERS - reserve_disc_slot)
                 for _ in range(len(queue)):
-                    if len(outstanding) >= WORKERS:
+                    if len(outstanding) >= scan_worker_cap:
                         break
                     job = queue.popleft()
                     kind, repo, item = job
@@ -3118,11 +3222,6 @@ def run_scanner():
                               else pool.submit(work, (repo, item)))
                     outstanding[future] = job
                     busy.add(repo)
-                # Existing repo work has priority. A single search may use one spare slot.
-                if (len(outstanding) < WORKERS and discovery_job not in outstanding.values()
-                        and now >= max(search_at, retry_at.get(discovery_job, 0))):
-                    outstanding[pool.submit(expand)] = discovery_job
-                    search_at = now + 60
                 budget = read(STORE / "budget.json", {})
                 if not (STORE / "pause.json").exists():
                     acct = "token-pool" if _tokens_only_mode() else ACCOUNT
