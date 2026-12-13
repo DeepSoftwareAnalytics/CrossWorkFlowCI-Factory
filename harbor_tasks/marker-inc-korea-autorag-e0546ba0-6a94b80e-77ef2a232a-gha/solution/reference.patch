@@ -1,0 +1,1463 @@
+diff --git a/src/agent/visual-parse-runtime.ts b/src/agent/visual-parse-runtime.ts
+index 93c30ed..e2eb149 100644
+--- a/src/agent/visual-parse-runtime.ts
++++ b/src/agent/visual-parse-runtime.ts
+@@ -7,9 +7,16 @@ import type { LanguageTag } from "../language.ts";
+ import type { VisualMirrorSyncOptions } from "../mirror/visual-mirror.ts";
+ import { tesseractCachePathFor } from "../parser/defaults.ts";
+ import { createDefaultPageRenderer, type PageRenderer } from "../parser/page-render.ts";
++import {
++	createRemoteApiOcrExtractor,
++	findOfficialRemoteOcrModel,
++	isOfficialRemoteOcrProvider,
++	type RemoteOcrProviderId,
++} from "../parser/remote-ocr.ts";
+ import {
+ 	createOcrVisualPageExtractor,
+ 	createVlmVisualPageExtractor,
++	type LocalOcrEngine,
+ 	type VisualExtractorKind,
+ 	type VisualPageExtractor,
+ } from "../parser/visual-extractor.ts";
+@@ -43,6 +50,27 @@ export interface VisualParseResolvedModel {
+ export interface VisualParseExtractorAgentConfig {
+ 	readonly kind: VisualExtractorKind;
+ 	readonly model?: VisualParseExtractorModelRef | VisualParseResolvedModel;
++	readonly engine?: LocalOcrEngine;
++	readonly languages?: readonly LanguageTag[];
++	readonly timeoutMs?: number;
++	readonly cachePath?: string;
++}
++
++export interface VisualParseOcrAgentConfig {
++	/**
++	 * `"auto"` (PP-OCRv5 for ko/en else Tesseract), `"kordoc"` (PP-OCRv5), `"tesseract"`,
++	 * `"api"` (official provider OCR/document-parsing API: Mistral OCR, NVIDIA Nemotron Parse, Upstage Document Parse, Z.AI GLM-OCR),
++	 * or `"vlm"` (generic remote vision-model OCR).
++	 */
++	readonly engine?: LocalOcrEngine | "api" | "vlm";
++	/** Official provider OCR API provider id when `engine === "api"` (e.g. `"mistral"`, `"nvidia"`, `"upstage"`, `"zai"`). */
++	readonly provider?: string;
++	/** Remote OCR model id (`engine === "api"`) or vision model reference (`engine === "vlm"`). */
++	readonly model?: string | VisualParseExtractorModelRef | VisualParseResolvedModel;
++	/** Optional base URL override for official remote OCR APIs. */
++	readonly baseUrl?: string;
++	/** Optional API key env var override for official remote OCR APIs. */
++	readonly apiKeyEnv?: string;
+ 	readonly languages?: readonly LanguageTag[];
+ 	readonly timeoutMs?: number;
+ 	readonly cachePath?: string;
+@@ -55,7 +83,9 @@ export interface VisualParseAgentOptions {
+ 	readonly threshold?: number;
+ 	readonly gate?: VisualParseGateAgentConfig | VisualPageGate;
+ 	readonly extractor?: VisualParseExtractorAgentConfig | VisualPageExtractor;
+-	/** Optional dedicated OCR extractor seam when `extractor` is VLM (defaults to local Tesseract OCR). */
++	/** Independent OCR configuration for `ocr`-routed pages (local PP-OCRv5/Tesseract, remote OCR model, or `false` to disable OCR). */
++	readonly ocr?: VisualParseOcrAgentConfig | false;
++	/** Optional dedicated OCR extractor seam when `extractor` is VLM (defaults to local auto PP-OCRv5/Tesseract OCR). */
+ 	readonly ocrExtractor?: VisualPageExtractor;
+ 	readonly renderer?: PageRenderer;
+ 	readonly maxPagesPerFile?: number;
+@@ -156,6 +186,42 @@ async function resolveVlmModelRef(
+ 	return { model, ...(apiKey !== undefined ? { apiKey } : {}) };
+ }
+ 
++async function resolveProviderApiKey(input: {
++	readonly provider: string;
++	readonly apiKeyEnv?: string;
++	readonly defaultApiKeyEnv?: string;
++	readonly agentDir: string;
++	readonly env?: NodeJS.ProcessEnv;
++}): Promise<string | undefined> {
++	const env = input.env ?? process.env;
++	if (input.apiKeyEnv !== undefined && env[input.apiKeyEnv]) return env[input.apiKeyEnv];
++	if (input.defaultApiKeyEnv !== undefined && env[input.defaultApiKeyEnv]) return env[input.defaultApiKeyEnv];
++	const envMap = Object.fromEntries(
++		Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined),
++	);
++	const fromEnv = getEnvApiKey(input.provider, envMap) ?? env[envKeyNameForProvider(input.provider)];
++	if (fromEnv) return fromEnv;
++	if (env.AUTORAG_AUTH_MODE === "environment") return undefined;
++	try {
++		const runtime = await ModelRuntime.create({
++			authPath: join(input.agentDir, "auth.json"),
++			modelsPath: join(input.agentDir, "models.json"),
++			allowModelNetwork: false,
++		});
++		const auth = await runtime.getAuth(input.provider);
++		if (auth !== undefined && "key" in auth && typeof auth.key === "string") return auth.key;
++		if (auth !== undefined && "access" in auth && typeof auth.access === "string") return auth.access;
++		if (auth !== undefined && "auth" in auth) {
++			const nested = (auth as { auth?: { apiKey?: unknown; access?: unknown } }).auth;
++			if (typeof nested?.apiKey === "string") return nested.apiKey;
++			if (typeof nested?.access === "string") return nested.access;
++		}
++	} catch {
++		// Fall through; caller reports missing API key clearly.
++	}
++	return undefined;
++}
++
+ /**
+  * Resolve `visualParse` agent options into concrete `VisualMirrorSyncOptions` (gate + extractor + renderer).
+  * Returns `undefined` when visual parsing is disabled or unconfigured.
+@@ -195,30 +261,110 @@ export async function resolveVisualParseSyncOptions(input: {
+ 				...(input.env !== undefined ? { env: input.env } : {}),
+ 			});
+ 
+-	const defaultOcrExtractor = (): VisualPageExtractor =>
+-		visualParse.ocrExtractor ??
+-		createOcrVisualPageExtractor({
+-			languages:
+-				!isVisualPageExtractor(visualParse.extractor) && visualParse.extractor?.languages !== undefined
+-					? visualParse.extractor.languages
+-					: input.languages,
+-			timeoutMs: !isVisualPageExtractor(visualParse.extractor) ? visualParse.extractor?.timeoutMs : undefined,
++	const resolveOcrConfig = async (
++		ocrConfig: VisualParseOcrAgentConfig | false | undefined,
++		fallbackExtractorConfig: VisualParseExtractorAgentConfig | undefined,
++	): Promise<VisualPageExtractor | undefined> => {
++		if (visualParse.ocrExtractor !== undefined) return visualParse.ocrExtractor;
++		if (ocrConfig === false) return undefined;
++		const inferredProvider =
++			ocrConfig?.provider ??
++			(typeof ocrConfig?.model === "object" && ocrConfig.model !== null && !isResolvedModel(ocrConfig.model)
++				? ocrConfig.model.provider
++				: undefined);
++		const inferredModelId =
++			typeof ocrConfig?.model === "string"
++				? ocrConfig.model
++				: typeof ocrConfig?.model === "object" && ocrConfig.model !== null && !isResolvedModel(ocrConfig.model)
++					? ocrConfig.model.id
++					: undefined;
++		const matchesOfficialApi =
++			inferredProvider !== undefined &&
++			inferredModelId !== undefined &&
++			findOfficialRemoteOcrModel(inferredProvider, inferredModelId) !== undefined;
++		const engine =
++			ocrConfig?.engine ??
++			(ocrConfig?.provider !== undefined || matchesOfficialApi
++				? "api"
++				: ocrConfig?.model !== undefined
++					? "vlm"
++					: (fallbackExtractorConfig?.engine ?? "auto"));
++		if (engine === "api") {
++			const providerId = inferredProvider;
++			const modelId = inferredModelId;
++			if (providerId === undefined || !isOfficialRemoteOcrProvider(providerId)) {
++				throw new Error(
++					`Unsupported visualParse.ocr.provider "${providerId ?? ""}". Supported official OCR API providers: mistral, nvidia, upstage, zai.`,
++				);
++			}
++			if (modelId === undefined || modelId.trim().length === 0) {
++				throw new Error(`visualParse.ocr.model is required when visualParse.ocr.engine is "api".`);
++			}
++			const spec = findOfficialRemoteOcrModel(providerId, modelId);
++			const modelRef =
++				typeof ocrConfig?.model === "object" && ocrConfig.model !== null && !isResolvedModel(ocrConfig.model)
++					? ocrConfig.model
++					: undefined;
++			const apiKey = await resolveProviderApiKey({
++				provider: providerId,
++				apiKeyEnv: ocrConfig?.apiKeyEnv ?? modelRef?.apiKeyEnv,
++				defaultApiKeyEnv: spec?.defaultApiKeyEnv,
++				agentDir,
++				env: input.env,
++			});
++			if (apiKey === undefined || apiKey.trim().length === 0) {
++				throw new Error(
++					`Missing API key for remote OCR provider "${providerId}" (expected ${ocrConfig?.apiKeyEnv ?? spec?.defaultApiKeyEnv ?? envKeyNameForProvider(providerId)}).`,
++				);
++			}
++			return createRemoteApiOcrExtractor({
++				provider: providerId as RemoteOcrProviderId,
++				model: modelId,
++				apiKey,
++				baseUrl: ocrConfig?.baseUrl ?? modelRef?.baseUrl ?? spec?.defaultBaseUrl,
++				...(ocrConfig?.timeoutMs !== undefined ? { timeoutMs: ocrConfig.timeoutMs } : {}),
++			});
++		}
++		if (engine === "vlm") {
++			const modelSpec = ocrConfig?.model ?? fallbackExtractorConfig?.model;
++			if (modelSpec === undefined || typeof modelSpec === "string") {
++				throw new Error("visualParse.ocr.model is required when visualParse.ocr.engine is 'vlm'.");
++			}
++			const resolved = isResolvedModel(modelSpec)
++				? modelSpec
++				: await resolveVlmModelRef(modelSpec, agentDir, input.env);
++			return createVlmVisualPageExtractor({
++				model: resolved.model,
++				mode: "ocr",
++				...(resolved.apiKey !== undefined ? { apiKey: resolved.apiKey } : {}),
++				...(ocrConfig?.timeoutMs !== undefined ? { timeoutMs: ocrConfig.timeoutMs } : {}),
++			});
++		}
++		return createOcrVisualPageExtractor({
++			engine,
++			languages: ocrConfig?.languages ?? fallbackExtractorConfig?.languages ?? input.languages,
++			timeoutMs: ocrConfig?.timeoutMs ?? fallbackExtractorConfig?.timeoutMs,
+ 			cachePath:
+-				(!isVisualPageExtractor(visualParse.extractor) ? visualParse.extractor?.cachePath : undefined) ??
+-				tesseractCachePathFor(input.workspaceRoot),
++				ocrConfig?.cachePath ?? fallbackExtractorConfig?.cachePath ?? tesseractCachePathFor(input.workspaceRoot),
+ 		});
++	};
+ 
+ 	let vlmExtractor: VisualPageExtractor | undefined;
+ 	let ocrExtractor: VisualPageExtractor | undefined;
+ 	if (isVisualPageExtractor(visualParse.extractor)) {
+ 		if (visualParse.extractor.kind === "vlm") {
+ 			vlmExtractor = visualParse.extractor;
+-			ocrExtractor = visualParse.ocrExtractor;
++			ocrExtractor =
++				visualParse.ocr !== undefined
++					? await resolveOcrConfig(visualParse.ocr, undefined)
++					: visualParse.ocrExtractor;
+ 		} else {
+ 			ocrExtractor = visualParse.extractor;
+ 		}
+-	} else if (visualParse.extractor === undefined || visualParse.extractor.kind === "ocr") {
+-		ocrExtractor = defaultOcrExtractor();
++	} else if (visualParse.extractor === undefined) {
++		ocrExtractor = await resolveOcrConfig(visualParse.ocr, undefined);
++	} else if (visualParse.extractor.kind === "ocr") {
++		ocrExtractor = await resolveOcrConfig(visualParse.ocr, visualParse.extractor);
+ 	} else {
+ 		if (visualParse.extractor.model === undefined) {
+ 			throw new Error("visualParse.extractor.model is required when visualParse.extractor.kind is 'vlm'.");
+@@ -231,8 +377,11 @@ export async function resolveVisualParseSyncOptions(input: {
+ 			...(resolved.apiKey !== undefined ? { apiKey: resolved.apiKey } : {}),
+ 			...(visualParse.extractor.timeoutMs !== undefined ? { timeoutMs: visualParse.extractor.timeoutMs } : {}),
+ 		});
+-		// When VLM mode is configured, scanned/handwritten/missing-text pages route to local OCR automatically.
+-		ocrExtractor = defaultOcrExtractor();
++		// When VLM mode is configured, `ocr`-routed pages use the configured OCR engine/model (or local auto OCR unless `ocr: false`).
++		ocrExtractor = await resolveOcrConfig(visualParse.ocr, undefined);
++	}
++	if (vlmExtractor === undefined && ocrExtractor === undefined) {
++		return undefined;
+ 	}
+ 
+ 	const renderer =
+diff --git a/src/cli/config.ts b/src/cli/config.ts
+index e7f90c0..16fc73a 100644
+--- a/src/cli/config.ts
++++ b/src/cli/config.ts
+@@ -184,12 +184,29 @@ export interface VisualParseExtractorCliConfig {
+ 	kind: "vlm" | "ocr";
+ 	/** Vision chat model reference (required when `kind` is `"vlm"`). */
+ 	model?: AgentModelConfig;
++	/** Local OCR engine when `kind` is `"ocr"` (`"auto"` | `"kordoc"` | `"tesseract"`). */
++	engine?: "auto" | "kordoc" | "tesseract";
+ 	/** Document languages for `"ocr"` extraction; inherits global `languages` when omitted. */
+ 	languages?: LanguageTag[];
+ 	/** Per-page extraction timeout in milliseconds. */
+ 	timeoutMs?: number;
+ }
+ 
++export interface VisualParseOcrCliConfig {
++	/**
++	 * `"auto"` (PP-OCRv5 for ko/en else Tesseract), `"kordoc"` (PP-OCRv5), `"tesseract"`,
++	 * `"api"` (official provider OCR/document-parsing API: Mistral OCR, NVIDIA Nemotron Parse, Upstage Document Parse, Z.AI GLM-OCR),
++	 * or `"vlm"` (generic remote vision model used as an OCR transcriber).
++	 */
++	engine?: "auto" | "kordoc" | "tesseract" | "api" | "vlm";
++	/** Remote OCR model reference when `engine` is `"api"` (official OCR API) or `"vlm"` (vision chat model). */
++	model?: AgentModelConfig;
++	/** Document languages for local OCR; inherits global `languages` when omitted. */
++	languages?: LanguageTag[];
++	/** Per-page OCR timeout in milliseconds. */
++	timeoutMs?: number;
++}
++
+ export interface VisualParseCliConfig {
+ 	/** `false` disables visual-rich mirror enrichment; missing means enabled when the block is present. */
+ 	enabled?: boolean;
+@@ -198,6 +215,8 @@ export interface VisualParseCliConfig {
+ 	/** Optional gate override (defaults to the single configured `jev` decision model). */
+ 	gate?: VisualParseGateCliConfig;
+ 	extractor?: VisualParseExtractorCliConfig;
++	/** Independent OCR configuration for `ocr`-routed pages (local engine, remote OCR model, or `false` to disable). */
++	ocr?: VisualParseOcrCliConfig | false;
+ 	/** Cap on pages inspected per document (default 50). */
+ 	maxPagesPerFile?: number;
+ 	/** Maximum width in pixels for rendered pages (default 1024). */
+@@ -1599,6 +1618,7 @@ const VISUAL_PARSE_FIELDS: Readonly<Record<string, true>> = {
+ 	threshold: true,
+ 	gate: true,
+ 	extractor: true,
++	ocr: true,
+ 	maxPagesPerFile: true,
+ 	maxWidthPx: true,
+ 	concurrency: true,
+@@ -1616,10 +1636,30 @@ const VISUAL_PARSE_GATE_FIELDS: Readonly<Record<string, true>> = {
+ const VISUAL_PARSE_EXTRACTOR_FIELDS: Readonly<Record<string, true>> = {
+ 	kind: true,
+ 	model: true,
++	engine: true,
++	languages: true,
++	timeoutMs: true,
++};
++
++const VISUAL_PARSE_OCR_FIELDS: Readonly<Record<string, true>> = {
++	engine: true,
++	model: true,
+ 	languages: true,
+ 	timeoutMs: true,
+ };
+ 
++const VISUAL_PARSE_LOCAL_OCR_ENGINES: Readonly<Record<string, true>> = {
++	auto: true,
++	kordoc: true,
++	tesseract: true,
++};
++
++const VISUAL_PARSE_OCR_ENGINES: Readonly<Record<string, true>> = {
++	...VISUAL_PARSE_LOCAL_OCR_ENGINES,
++	api: true,
++	vlm: true,
++};
++
+ export function normalizeVisualParseConfig(raw: unknown, path = "visualParse"): VisualParseCliConfig | false {
+ 	if (raw === false) return false;
+ 	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+@@ -1706,6 +1746,12 @@ export function normalizeVisualParseConfig(raw: unknown, path = "visualParse"):
+ 		if (extractor.kind === "vlm" && extractor.model === undefined && out.enabled !== false) {
+ 			throw new ConfigError(`${path}.extractor.model is required when ${path}.extractor.kind is "vlm"`);
+ 		}
++		if (extRecord.engine !== undefined) {
++			if (typeof extRecord.engine !== "string" || VISUAL_PARSE_LOCAL_OCR_ENGINES[extRecord.engine] !== true) {
++				throw new ConfigError(`${path}.extractor.engine must be "auto", "kordoc", or "tesseract"`);
++			}
++			extractor.engine = extRecord.engine as VisualParseExtractorCliConfig["engine"];
++		}
+ 		if (extRecord.languages !== undefined) {
+ 			extractor.languages = normalizeConfigLanguages(extRecord.languages);
+ 		}
+@@ -1721,6 +1767,49 @@ export function normalizeVisualParseConfig(raw: unknown, path = "visualParse"):
+ 		}
+ 		out.extractor = extractor;
+ 	}
++	if (record.ocr !== undefined) {
++		if (record.ocr === false) {
++			out.ocr = false;
++		} else {
++			if (typeof record.ocr !== "object" || record.ocr === null || Array.isArray(record.ocr)) {
++				throw new ConfigError(`${path}.ocr must be false or an object`);
++			}
++			const ocrRecord = record.ocr as Record<string, unknown>;
++			for (const key of Object.keys(ocrRecord)) {
++				if (VISUAL_PARSE_OCR_FIELDS[key] !== true) {
++					throw new ConfigError(`Unknown field '${path}.ocr.${key}'`);
++				}
++			}
++			const ocr: VisualParseOcrCliConfig = {};
++			if (ocrRecord.engine !== undefined) {
++				if (typeof ocrRecord.engine !== "string" || VISUAL_PARSE_OCR_ENGINES[ocrRecord.engine] !== true) {
++					throw new ConfigError(`${path}.ocr.engine must be "auto", "kordoc", "tesseract", "api", or "vlm"`);
++				}
++				ocr.engine = ocrRecord.engine as VisualParseOcrCliConfig["engine"];
++			}
++			if (ocrRecord.model !== undefined) {
++				const parsedModel = modelReference(ocrRecord.model, `${path}.ocr.model`);
++				if (parsedModel !== undefined) ocr.model = parsedModel;
++			}
++			if ((ocr.engine === "vlm" || ocr.engine === "api") && ocr.model === undefined && out.enabled !== false) {
++				throw new ConfigError(`${path}.ocr.model is required when ${path}.ocr.engine is "${ocr.engine}"`);
++			}
++			if (ocrRecord.languages !== undefined) {
++				ocr.languages = normalizeConfigLanguages(ocrRecord.languages);
++			}
++			if (ocrRecord.timeoutMs !== undefined) {
++				if (
++					typeof ocrRecord.timeoutMs !== "number" ||
++					!Number.isInteger(ocrRecord.timeoutMs) ||
++					ocrRecord.timeoutMs <= 0
++				) {
++					throw new ConfigError(`${path}.ocr.timeoutMs must be a positive integer`);
++				}
++				ocr.timeoutMs = ocrRecord.timeoutMs;
++			}
++			out.ocr = ocr;
++		}
++	}
+ 	for (const field of [
+ 		"maxPagesPerFile",
+ 		"maxWidthPx",
+@@ -1796,6 +1885,7 @@ export function buildAgentOptions(config: CliConfig, agentDir?: string): Omit<Au
+ 						...(config.visualParse.threshold !== undefined ? { threshold: config.visualParse.threshold } : {}),
+ 						...(config.visualParse.gate !== undefined ? { gate: config.visualParse.gate } : {}),
+ 						...(config.visualParse.extractor !== undefined ? { extractor: config.visualParse.extractor } : {}),
++						...(config.visualParse.ocr !== undefined ? { ocr: config.visualParse.ocr } : {}),
+ 						...(config.visualParse.maxPagesPerFile !== undefined
+ 							? { maxPagesPerFile: config.visualParse.maxPagesPerFile }
+ 							: {}),
+diff --git a/src/mirror/visual-mirror.ts b/src/mirror/visual-mirror.ts
+index dcb1aba..2edf6bc 100644
+--- a/src/mirror/visual-mirror.ts
++++ b/src/mirror/visual-mirror.ts
+@@ -33,8 +33,11 @@ export const DEFAULT_VISUAL_FILE_CONCURRENCY = 3;
+ export class AsyncSemaphore {
+ 	private active = 0;
+ 	private readonly queue: Array<() => void> = [];
++	private readonly max: number;
+ 
+-	constructor(private readonly max: number) {}
++	constructor(max: number) {
++		this.max = max;
++	}
+ 
+ 	async run<T>(fn: () => Promise<T>): Promise<T> {
+ 		if (this.active >= this.max) {
+@@ -464,7 +467,8 @@ export async function syncVisualMirrorForFile(input: {
+ 		readonly probability: number;
+ 		readonly targetExtractor: VisualPageExtractor;
+ 	}): void => {
+-		const limiter = args.targetExtractor.kind === "ocr" ? ocrLimiter : vlmLimiter;
++		const isLocalOcr = args.targetExtractor.kind === "ocr" && args.targetExtractor.remote !== true;
++		const limiter = isLocalOcr ? ocrLimiter : vlmLimiter;
+ 		const job = limiter.run(async () => {
+ 			if (input.signal?.aborted) throw abortReason(input.signal);
+ 			try {
+diff --git a/src/parser/index.ts b/src/parser/index.ts
+index 74bcc6d..ea98d34 100644
+--- a/src/parser/index.ts
++++ b/src/parser/index.ts
+@@ -32,6 +32,16 @@ export {
+ } from "./page-render.ts";
+ export { PlainTextParser } from "./plain-text.ts";
+ export { ParserRegistry } from "./registry.ts";
++export {
++	createRemoteApiOcrExtractor,
++	findOfficialRemoteOcrModel,
++	isOfficialRemoteOcrProvider,
++	OFFICIAL_REMOTE_OCR_MODELS,
++	type OfficialRemoteOcrModelSpec,
++	officialRemoteOcrModelsFor,
++	type RemoteApiOcrExtractorOptions,
++	type RemoteOcrProviderId,
++} from "./remote-ocr.ts";
+ export { SPREADSHEET_EXTENSIONS, SpreadsheetParser, type SpreadsheetParserOptions } from "./spreadsheet.ts";
+ export {
+ 	type ParseDiagnostic,
+@@ -43,6 +53,7 @@ export {
+ export {
+ 	createOcrVisualPageExtractor,
+ 	createVlmVisualPageExtractor,
++	type LocalOcrEngine,
+ 	type OcrVisualPageExtractorOptions,
+ 	type VisualExtractInput,
+ 	type VisualExtractorKind,
+diff --git a/src/parser/remote-ocr.ts b/src/parser/remote-ocr.ts
+new file mode 100644
+index 0000000..c25aa71
+--- /dev/null
++++ b/src/parser/remote-ocr.ts
+@@ -0,0 +1,473 @@
++import { createHash } from "node:crypto";
++import { normalizeMarkdown } from "./text.ts";
++import type { VisualExtractInput, VisualExtractResult, VisualPageExtractor } from "./visual-extractor.ts";
++
++/**
++ * Official dedicated remote OCR / document-parsing providers supported natively via their provider APIs.
++ *
++ * Unlike general chat LLMs, these are purpose-built OCR / document parsing APIs:
++ * - `mistral`: Mistral OCR (`POST /v1/ocr`) — `mistral-ocr-latest`, `mistral-ocr-2512`
++ * - `nvidia`: NVIDIA NIM Nemotron Parse (`POST /v1/chat/completions` with `markdown_no_bbox` tool) — `nvidia/nemotron-parse`
++ * - `upstage`: Upstage Document Parse (`POST /v1/document-digitization` multipart) — `document-parse`, `ocr`
++ * - `zai`: Z.AI GLM-OCR Layout Parsing (`POST /api/paas/v4/layout_parsing`) — `glm-ocr`
++ */
++export type RemoteOcrProviderId = "mistral" | "nvidia" | "upstage" | "zai";
++
++export interface OfficialRemoteOcrModelSpec {
++	readonly provider: RemoteOcrProviderId;
++	readonly id: string;
++	readonly label: string;
++	readonly defaultBaseUrl: string;
++	readonly defaultApiKeyEnv: string;
++}
++
++export const OFFICIAL_REMOTE_OCR_MODELS: Readonly<Record<RemoteOcrProviderId, readonly OfficialRemoteOcrModelSpec[]>> =
++	{
++		mistral: [
++			{
++				provider: "mistral",
++				id: "mistral-ocr-latest",
++				label: "Mistral OCR (latest)",
++				defaultBaseUrl: "https://api.mistral.ai",
++				defaultApiKeyEnv: "MISTRAL_API_KEY",
++			},
++			{
++				provider: "mistral",
++				id: "mistral-ocr-2512",
++				label: "Mistral OCR 3 (2512)",
++				defaultBaseUrl: "https://api.mistral.ai",
++				defaultApiKeyEnv: "MISTRAL_API_KEY",
++			},
++		],
++		nvidia: [
++			{
++				provider: "nvidia",
++				id: "nvidia/nemotron-parse",
++				label: "NVIDIA Nemotron Parse",
++				defaultBaseUrl: "https://integrate.api.nvidia.com/v1",
++				defaultApiKeyEnv: "NVIDIA_API_KEY",
++			},
++		],
++		upstage: [
++			{
++				provider: "upstage",
++				id: "document-parse",
++				label: "Upstage Document Parse",
++				defaultBaseUrl: "https://api.upstage.ai",
++				defaultApiKeyEnv: "UPSTAGE_API_KEY",
++			},
++			{
++				provider: "upstage",
++				id: "ocr",
++				label: "Upstage Document OCR",
++				defaultBaseUrl: "https://api.upstage.ai",
++				defaultApiKeyEnv: "UPSTAGE_API_KEY",
++			},
++		],
++		zai: [
++			{
++				provider: "zai",
++				id: "glm-ocr",
++				label: "GLM-OCR (Z.AI)",
++				defaultBaseUrl: "https://api.z.ai",
++				defaultApiKeyEnv: "ZAI_API_KEY",
++			},
++		],
++	};
++
++export function isOfficialRemoteOcrProvider(provider: string): provider is RemoteOcrProviderId {
++	return Object.hasOwn(OFFICIAL_REMOTE_OCR_MODELS, provider);
++}
++
++export function officialRemoteOcrModelsFor(provider: string): readonly OfficialRemoteOcrModelSpec[] {
++	return isOfficialRemoteOcrProvider(provider) ? OFFICIAL_REMOTE_OCR_MODELS[provider] : [];
++}
++
++export function findOfficialRemoteOcrModel(provider: string, modelId: string): OfficialRemoteOcrModelSpec | undefined {
++	return officialRemoteOcrModelsFor(provider).find((entry) => entry.id === modelId);
++}
++
++export interface RemoteApiOcrExtractorOptions {
++	readonly provider: RemoteOcrProviderId;
++	readonly model: string;
++	readonly apiKey: string;
++	readonly baseUrl?: string;
++	readonly timeoutMs?: number;
++	readonly maxRetries?: number;
++	readonly retryBaseMs?: number;
++	readonly fetch?: typeof globalThis.fetch;
++	readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
++}
++
++const REMOTE_API_OCR_VERSION = "v1-api";
++const DEFAULT_REMOTE_OCR_TIMEOUT_MS = 60_000;
++const DEFAULT_REMOTE_OCR_MAX_RETRIES = 2;
++const DEFAULT_REMOTE_OCR_RETRY_BASE_MS = 750;
++
++function isRetryableStatus(status: number): boolean {
++	return status === 429 || status === 500 || status === 502 || status === 503 || status === 504 || status === 529;
++}
++
++function isRetryableError(error: unknown): boolean {
++	const message = error instanceof Error ? error.message : String(error);
++	return /\b(429|500|502|503|504|529)\b|rate[\s-]?limit|too many requests|overloaded|temporar|econnreset|etimedout|fetch failed/iu.test(
++		message,
++	);
++}
++
++function defaultRetrySleep(ms: number, signal?: AbortSignal): Promise<void> {
++	if (ms <= 0) return Promise.resolve();
++	return new Promise<void>((resolve, reject) => {
++		if (signal?.aborted) {
++			reject(signal.reason ?? new Error("Aborted"));
++			return;
++		}
++		const onAbort = () => {
++			clearTimeout(timer);
++			reject(signal?.reason ?? new Error("Aborted"));
++		};
++		const timer = setTimeout(() => {
++			signal?.removeEventListener("abort", onAbort);
++			resolve();
++		}, ms);
++		signal?.addEventListener("abort", onAbort, { once: true });
++	});
++}
++
++function cleanMarkdown(raw: string): string {
++	return normalizeMarkdown(
++		raw
++			.replace(/\r\n?/gu, "\n")
++			.split("\n")
++			.map((line) => line.trimEnd())
++			.join("\n")
++			.trim(),
++	);
++}
++
++function trimTrailingSlash(url: string): string {
++	return url.replace(/\/+$/u, "");
++}
++
++function resolveMistralEndpoint(baseUrl?: string): string {
++	const root = trimTrailingSlash(baseUrl ?? "https://api.mistral.ai");
++	if (root.endsWith("/v1/ocr")) return root;
++	if (root.endsWith("/v1")) return `${root}/ocr`;
++	return `${root}/v1/ocr`;
++}
++
++function resolveNvidiaEndpoint(baseUrl?: string): string {
++	const root = trimTrailingSlash(baseUrl ?? "https://integrate.api.nvidia.com/v1");
++	if (root.endsWith("/chat/completions")) return root;
++	if (root.endsWith("/v1")) return `${root}/chat/completions`;
++	return `${root}/v1/chat/completions`;
++}
++
++function resolveUpstageEndpoint(baseUrl?: string): string {
++	const root = trimTrailingSlash(baseUrl ?? "https://api.upstage.ai");
++	if (root.endsWith("/v1/document-digitization")) return root;
++	if (root.endsWith("/v1")) return `${root}/document-digitization`;
++	return `${root}/v1/document-digitization`;
++}
++
++function resolveZaiEndpoint(baseUrl?: string): string {
++	const root = trimTrailingSlash(baseUrl ?? "https://api.z.ai");
++	if (root.endsWith("/layout_parsing")) return root;
++	// pi-ai's zai provider baseUrl is https://api.z.ai/api/coding/paas/v4 — layout_parsing lives on /api/paas/v4/layout_parsing.
++	const origin = new URL(root).origin;
++	return `${origin}/api/paas/v4/layout_parsing`;
++}
++
++function extensionForMime(mimeType: VisualExtractInput["image"]["mimeType"]): string {
++	if (mimeType === "image/jpeg") return "jpg";
++	if (mimeType === "image/webp") return "webp";
++	return "png";
++}
++
++function extractMistralMarkdown(payload: unknown): string {
++	if (typeof payload !== "object" || payload === null) return "";
++	const pages = (payload as { pages?: unknown }).pages;
++	if (!Array.isArray(pages)) return "";
++	return pages
++		.map((page) =>
++			typeof page === "object" && page !== null && typeof (page as { markdown?: unknown }).markdown === "string"
++				? (page as { markdown: string }).markdown
++				: "",
++		)
++		.filter((text) => text.trim().length > 0)
++		.join("\n\n");
++}
++
++function extractNemotronMarkdown(payload: unknown): string {
++	if (typeof payload !== "object" || payload === null) return "";
++	const choices = (payload as { choices?: unknown }).choices;
++	if (!Array.isArray(choices) || choices.length === 0) return "";
++	const message = (choices[0] as { message?: unknown })?.message;
++	if (typeof message !== "object" || message === null) return "";
++	const msg = message as { content?: unknown; tool_calls?: unknown };
++	const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
++	if (toolCalls.length > 0) {
++		const parts: string[] = [];
++		for (const call of toolCalls) {
++			const argsRaw = (call as { function?: { arguments?: unknown } })?.function?.arguments;
++			if (typeof argsRaw !== "string") continue;
++			try {
++				const parsed: unknown = JSON.parse(argsRaw);
++				if (Array.isArray(parsed)) {
++					for (const item of parsed) {
++						if (
++							typeof item === "object" &&
++							item !== null &&
++							typeof (item as { text?: unknown }).text === "string"
++						) {
++							const text = (item as { text: string }).text.trim();
++							if (text.length > 0) parts.push(text);
++						} else if (typeof item === "string" && item.trim().length > 0) {
++							parts.push(item.trim());
++						}
++					}
++				} else if (typeof parsed === "object" && parsed !== null) {
++					const text =
++						(parsed as { text?: unknown; markdown?: unknown }).text ??
++						(parsed as { markdown?: unknown }).markdown;
++					if (typeof text === "string" && text.trim().length > 0) parts.push(text.trim());
++				} else if (typeof parsed === "string" && parsed.trim().length > 0) {
++					parts.push(parsed.trim());
++				}
++			} catch {
++				if (argsRaw.trim().length > 0) parts.push(argsRaw.trim());
++			}
++		}
++		if (parts.length > 0) return parts.join("\n\n");
++	}
++	return typeof msg.content === "string" ? msg.content : "";
++}
++
++function extractUpstageMarkdown(payload: unknown): string {
++	if (typeof payload !== "object" || payload === null) return "";
++	const record = payload as {
++		content?: { markdown?: unknown; text?: unknown; html?: unknown };
++		text?: unknown;
++		elements?: unknown;
++	};
++	if (typeof record.content?.markdown === "string" && record.content.markdown.trim().length > 0) {
++		return record.content.markdown;
++	}
++	if (typeof record.content?.text === "string" && record.content.text.trim().length > 0) {
++		return record.content.text;
++	}
++	if (typeof record.text === "string" && record.text.trim().length > 0) {
++		return record.text;
++	}
++	if (Array.isArray(record.elements)) {
++		const parts = record.elements
++			.map((el) => {
++				if (typeof el !== "object" || el === null) return "";
++				const content = (el as { content?: { markdown?: unknown; text?: unknown }; text?: unknown }).content;
++				if (typeof content?.markdown === "string") return content.markdown;
++				if (typeof content?.text === "string") return content.text;
++				if (typeof (el as { text?: unknown }).text === "string") return (el as { text: string }).text;
++				return "";
++			})
++			.filter((text) => text.trim().length > 0);
++		if (parts.length > 0) return parts.join("\n\n");
++	}
++	return typeof record.content?.html === "string" ? record.content.html : "";
++}
++
++function extractZaiMarkdown(payload: unknown): string {
++	if (typeof payload !== "object" || payload === null) return "";
++	const record = payload as { md_results?: unknown; layout_details?: unknown };
++	if (typeof record.md_results === "string" && record.md_results.trim().length > 0) {
++		return record.md_results;
++	}
++	if (Array.isArray(record.layout_details)) {
++		const parts: string[] = [];
++		for (const page of record.layout_details) {
++			if (!Array.isArray(page)) continue;
++			for (const block of page) {
++				if (
++					typeof block === "object" &&
++					block !== null &&
++					typeof (block as { content?: unknown }).content === "string"
++				) {
++					const text = (block as { content: string }).content.trim();
++					if (text.length > 0) parts.push(text);
++				}
++			}
++		}
++		return parts.join("\n\n");
++	}
++	return "";
++}
++
++async function performRemoteOcrRequest(
++	options: RemoteApiOcrExtractorOptions,
++	input: VisualExtractInput,
++	fetchImpl: typeof globalThis.fetch,
++	signal: AbortSignal,
++): Promise<string> {
++	const base64 = Buffer.from(
++		input.image.data.buffer,
++		input.image.data.byteOffset,
++		input.image.data.byteLength,
++	).toString("base64");
++	const dataUrl = `data:${input.image.mimeType};base64,${base64}`;
++
++	let url: string;
++	let init: RequestInit;
++
++	if (options.provider === "mistral") {
++		url = resolveMistralEndpoint(options.baseUrl);
++		init = {
++			method: "POST",
++			headers: {
++				authorization: `Bearer ${options.apiKey}`,
++				"content-type": "application/json",
++				accept: "application/json",
++			},
++			body: JSON.stringify({
++				model: options.model,
++				document: {
++					type: "image_url",
++					image_url: dataUrl,
++				},
++			}),
++			signal,
++		};
++	} else if (options.provider === "nvidia") {
++		url = resolveNvidiaEndpoint(options.baseUrl);
++		init = {
++			method: "POST",
++			headers: {
++				authorization: `Bearer ${options.apiKey}`,
++				"content-type": "application/json",
++				accept: "application/json",
++			},
++			body: JSON.stringify({
++				model: options.model,
++				messages: [
++					{
++						role: "user",
++						content: [
++							{
++								type: "image_url",
++								image_url: { url: dataUrl },
++							},
++						],
++					},
++				],
++				tools: [{ type: "function", function: { name: "markdown_no_bbox" } }],
++				tool_choice: { type: "function", function: { name: "markdown_no_bbox" } },
++				temperature: 0,
++				max_tokens: 4096,
++			}),
++			signal,
++		};
++	} else if (options.provider === "upstage") {
++		url = resolveUpstageEndpoint(options.baseUrl);
++		const form = new FormData();
++		const ext = extensionForMime(input.image.mimeType);
++		const bytes = new Uint8Array(input.image.data.byteLength);
++		bytes.set(input.image.data);
++		form.append("document", new Blob([bytes], { type: input.image.mimeType }), `page-${input.page}.${ext}`);
++		form.append("model", options.model);
++		if (options.model !== "ocr") {
++			form.append("ocr", "force");
++			form.append("output_formats", '["markdown"]');
++		}
++		init = {
++			method: "POST",
++			headers: {
++				authorization: `Bearer ${options.apiKey}`,
++				accept: "application/json",
++			},
++			body: form,
++			signal,
++		};
++	} else {
++		url = resolveZaiEndpoint(options.baseUrl);
++		init = {
++			method: "POST",
++			headers: {
++				authorization: `Bearer ${options.apiKey}`,
++				"content-type": "application/json",
++				accept: "application/json",
++			},
++			body: JSON.stringify({
++				model: options.model,
++				file: dataUrl,
++			}),
++			signal,
++		};
++	}
++
++	const response = await fetchImpl(url, init);
++	if (!response.ok) {
++		const bodyText = await response.text().catch(() => "");
++		const detail = bodyText.trim().slice(0, 300);
++		const err = new Error(
++			`Remote OCR (${options.provider}/${options.model}) HTTP ${response.status}${detail.length > 0 ? `: ${detail}` : ""}`,
++		);
++		(err as { status?: number }).status = response.status;
++		throw err;
++	}
++	const payload: unknown = await response.json();
++	if (options.provider === "mistral") return extractMistralMarkdown(payload);
++	if (options.provider === "nvidia") return extractNemotronMarkdown(payload);
++	if (options.provider === "upstage") return extractUpstageMarkdown(payload);
++	return extractZaiMarkdown(payload);
++}
++
++/**
++ * Create a dedicated remote OCR API extractor for official provider OCR / document-parsing endpoints
++ * (Mistral OCR, NVIDIA Nemotron Parse, Upstage Document Parse, Z.AI GLM-OCR).
++ */
++export function createRemoteApiOcrExtractor(options: RemoteApiOcrExtractorOptions): VisualPageExtractor {
++	const modelId = `${options.provider}/${options.model}`;
++	const timeoutMs = options.timeoutMs ?? DEFAULT_REMOTE_OCR_TIMEOUT_MS;
++	const maxRetries = Math.max(0, Math.floor(options.maxRetries ?? DEFAULT_REMOTE_OCR_MAX_RETRIES));
++	const retryBaseMs = Math.max(0, options.retryBaseMs ?? DEFAULT_REMOTE_OCR_RETRY_BASE_MS);
++	const fetchImpl = options.fetch ?? globalThis.fetch;
++	const sleepFn = options.sleep ?? defaultRetrySleep;
++	const baseSuffix = options.baseUrl
++		? `:${createHash("sha256").update(options.baseUrl).digest("hex").slice(0, 8)}`
++		: "";
++
++	return {
++		kind: "ocr",
++		modelId,
++		remote: true,
++		fingerprint: `ocr:${REMOTE_API_OCR_VERSION}:${modelId}${baseSuffix}`,
++		async extract(input: VisualExtractInput): Promise<VisualExtractResult> {
++			for (let attempt = 0; ; attempt += 1) {
++				if (input.signal?.aborted) throw input.signal.reason ?? new Error("Aborted");
++				const controller = new AbortController();
++				const onAbort = () => controller.abort(input.signal?.reason);
++				input.signal?.addEventListener("abort", onAbort, { once: true });
++				const timer = setTimeout(
++					() => controller.abort(new Error(`Remote OCR (${modelId}) timed out after ${timeoutMs}ms`)),
++					timeoutMs,
++				);
++				try {
++					const raw = await performRemoteOcrRequest(options, input, fetchImpl, controller.signal);
++					return {
++						markdown: cleanMarkdown(raw),
++						extractorKind: "ocr",
++						extractorModel: modelId,
++					};
++				} catch (error) {
++					const status = (error as { status?: number })?.status;
++					const retryable = status !== undefined ? isRetryableStatus(status) : isRetryableError(error);
++					if (input.signal?.aborted || attempt >= maxRetries || !retryable) {
++						throw error;
++					}
++					await sleepFn(retryBaseMs * 2 ** attempt, input.signal);
++				} finally {
++					clearTimeout(timer);
++					input.signal?.removeEventListener("abort", onAbort);
++				}
++			}
++		},
++	};
++}
+diff --git a/src/parser/visual-extractor.ts b/src/parser/visual-extractor.ts
+index d92eb33..ab0db83 100644
+--- a/src/parser/visual-extractor.ts
++++ b/src/parser/visual-extractor.ts
+@@ -1,12 +1,14 @@
+ import { basename } from "node:path";
+ import type { Api, AssistantMessage, Context, Model } from "@earendil-works/pi-ai";
+ import { completeSimple } from "@earendil-works/pi-ai/compat";
++import { parse as kordocParse } from "kordoc";
+ import { DEFAULT_LANGUAGES, type LanguageTag } from "../language.ts";
+-import { createTesseractOcrProvider, type OcrProvider } from "./ocr-engines.ts";
++import { BUILTIN_OCR_LANGUAGES, createTesseractOcrProvider, type OcrProvider } from "./ocr-engines.ts";
+ import type { VisualImageMimeType } from "./page-render.ts";
+ import { normalizeMarkdown } from "./text.ts";
+ 
+ export type VisualExtractorKind = "vlm" | "ocr";
++export type LocalOcrEngine = "auto" | "kordoc" | "tesseract";
+ 
+ export interface VisualExtractInput {
+ 	readonly virtualPath: string;
+@@ -27,12 +29,15 @@ export interface VisualExtractResult {
+ export interface VisualPageExtractor {
+ 	readonly kind: VisualExtractorKind;
+ 	readonly modelId: string;
++	/** True when this extractor calls a remote API (so it runs in the high-concurrency HTTP lane rather than local CPU OCR lane). */
++	readonly remote?: boolean;
+ 	/** Stable identity for incremental caching; changes trigger re-extraction of visually rich pages. */
+ 	readonly fingerprint: string;
+ 	extract(input: VisualExtractInput): Promise<VisualExtractResult>;
+ }
+ 
+ const VLM_PROMPT_VERSION = "v3-focused";
++const REMOTE_OCR_PROMPT_VERSION = "v1-ocr";
+ const OCR_PROMPT_VERSION = "v1";
+ const DEFAULT_VLM_TIMEOUT_MS = 60_000;
+ const DEFAULT_VLM_MAX_TOKENS = 4_096;
+@@ -40,6 +45,15 @@ const DEFAULT_VLM_MAX_RETRIES = 2;
+ const DEFAULT_VLM_RETRY_BASE_MS = 750;
+ const MAX_CONTEXT_TEXT_CHARS = 3_000;
+ 
++const REMOTE_OCR_SYSTEM_PROMPT = [
++	"You are a precision document OCR engine building a searchable Markdown transcript for a scanned, handwritten, or text-missing page.",
++	"Transcribe ALL visible text on this page faithfully in reading order:",
++	"- Preserve headings, paragraphs, bullet lists, form labels/values, stamps, headers/footers, and simple tables as clean Markdown.",
++	"- Preserve the original language (e.g., Korean, English, Japanese) and exact numbers, dates, codes, amounts, names, and punctuation.",
++	"- If handwriting or low-contrast text is partially legible, transcribe what is visible without inventing missing words.",
++	"- Do NOT summarize, interpret, or add commentary; output clean Markdown text only without wrapping code fences.",
++].join("\n");
++
+ const VLM_SYSTEM_PROMPT = [
+ 	"You are a precision document visual parser building a supplementary Markdown mirror for a retrieval system.",
+ 	"A separate base text mirror already holds the page's plain prose. Your job is to extract the structured visual and data content that plain text parsing misses, flattens, or distorts — while keeping the figure's title, caption, and key topic label so the entry is self-contained when retrieved:",
+@@ -67,6 +81,8 @@ export interface VlmVisualPageExtractorOptions {
+ 	readonly apiKey?: string;
+ 	readonly timeoutMs?: number;
+ 	readonly maxTokens?: number;
++	/** `"vlm"` for visually rich charts/diagrams (default), or `"ocr"` for remote vision-model OCR transcription. */
++	readonly mode?: VisualExtractorKind;
+ 	/** Transient 429 / 5xx / timeout retry count per page call (default 2). */
+ 	readonly maxRetries?: number;
+ 	/** Initial backoff in ms before retrying a rate-limited/transient VLM call (default 750ms). */
+@@ -156,6 +172,9 @@ export function createVlmVisualPageExtractor(options: VlmVisualPageExtractorOpti
+ 		);
+ 	}
+ 	const modelId = `${model.provider}/${model.id}`;
++	const mode: VisualExtractorKind = options.mode ?? "vlm";
++	const systemPrompt = mode === "ocr" ? REMOTE_OCR_SYSTEM_PROMPT : VLM_SYSTEM_PROMPT;
++	const promptVersion = mode === "ocr" ? REMOTE_OCR_PROMPT_VERSION : VLM_PROMPT_VERSION;
+ 	const timeoutMs = options.timeoutMs ?? DEFAULT_VLM_TIMEOUT_MS;
+ 	const maxTokens = options.maxTokens ?? DEFAULT_VLM_MAX_TOKENS;
+ 	const maxRetries = Math.max(0, Math.floor(options.maxRetries ?? DEFAULT_VLM_MAX_RETRIES));
+@@ -171,16 +190,20 @@ export function createVlmVisualPageExtractor(options: VlmVisualPageExtractorOpti
+ 			}));
+ 
+ 	return {
+-		kind: "vlm",
++		kind: mode,
+ 		modelId,
+-		fingerprint: `vlm:${VLM_PROMPT_VERSION}:${modelId}`,
++		remote: true,
++		fingerprint: `${mode}:${promptVersion}:${modelId}`,
+ 		async extract(input: VisualExtractInput): Promise<VisualExtractResult> {
+ 			const base64 = Buffer.from(
+ 				input.image.data.buffer,
+ 				input.image.data.byteOffset,
+ 				input.image.data.byteLength,
+ 			).toString("base64");
+-			const userText = buildVlmUserText(input);
++			const userText =
++				mode === "ocr"
++					? `Document: ${basename(input.virtualPath)} (Page ${input.page})\nTranscribe all visible text, handwriting, form fields, and tables on this page into accurate Markdown.`
++					: buildVlmUserText(input);
+ 			for (let attempt = 0; ; attempt += 1) {
+ 				if (input.signal?.aborted) throw input.signal.reason ?? new Error("Aborted");
+ 				const controller = new AbortController();
+@@ -194,7 +217,7 @@ export function createVlmVisualPageExtractor(options: VlmVisualPageExtractorOpti
+ 					const response = await complete(
+ 						model,
+ 						{
+-							systemPrompt: VLM_SYSTEM_PROMPT,
++							systemPrompt,
+ 							messages: [
+ 								{
+ 									role: "user",
+@@ -214,7 +237,7 @@ export function createVlmVisualPageExtractor(options: VlmVisualPageExtractorOpti
+ 					);
+ 					return {
+ 						markdown: cleanExtractedMarkdown(extractAssistantText(response)),
+-						extractorKind: "vlm",
++						extractorKind: mode,
+ 						extractorModel: modelId,
+ 					};
+ 				} catch (error) {
+@@ -233,6 +256,8 @@ export function createVlmVisualPageExtractor(options: VlmVisualPageExtractorOpti
+ }
+ 
+ export interface OcrVisualPageExtractorOptions {
++	/** Local OCR engine: `"auto"` (PP-OCRv5 for ko/en, Tesseract otherwise), `"kordoc"` (PP-OCRv5), or `"tesseract"`. */
++	readonly engine?: LocalOcrEngine;
+ 	readonly languages?: readonly LanguageTag[];
+ 	readonly timeoutMs?: number;
+ 	readonly cachePath?: string;
+@@ -240,22 +265,53 @@ export interface OcrVisualPageExtractorOptions {
+ 	readonly ocrProvider?: OcrProvider;
+ }
+ 
+-/** Create a local OCR-backed visual page extractor (Tesseract by default, or an injected OCR engine). */
++function createKordocBuiltinOcrProvider(): OcrProvider {
++	return async (pageImage) => {
++		const buf = Buffer.from(pageImage.buffer, pageImage.byteOffset, pageImage.byteLength);
++		const result = await kordocParse(buf, { ocr: true });
++		if (!result.success) {
++			throw new Error(result.error || "kordoc built-in PP-OCRv5 failed");
++		}
++		return result.markdown;
++	};
++}
++
++/**
++ * Create a local OCR-backed visual page extractor.
++ * - `engine: "auto"` (default when omitted in runtime) uses kordoc's built-in PP-OCRv5 when all languages are Korean/English,
++ *   and Tesseract otherwise.
++ * - `engine: "kordoc"` forces kordoc's built-in PP-OCRv5.
++ * - `engine: "tesseract"` forces local Tesseract (`tesseract.js`).
++ */
+ export function createOcrVisualPageExtractor(options: OcrVisualPageExtractorOptions = {}): VisualPageExtractor {
+ 	const languages = options.languages && options.languages.length > 0 ? options.languages : DEFAULT_LANGUAGES;
+ 	const langKey = [...new Set(languages)].sort().join("+");
+-	const modelId = `tesseract:${langKey}`;
++	const requestedEngine: LocalOcrEngine = options.engine ?? (options.ocrProvider !== undefined ? "tesseract" : "auto");
++	const resolvedEngine: "kordoc" | "tesseract" =
++		options.ocrProvider !== undefined
++			? "tesseract"
++			: requestedEngine === "kordoc"
++				? "kordoc"
++				: requestedEngine === "tesseract"
++					? "tesseract"
++					: languages.every((language) => BUILTIN_OCR_LANGUAGES.has(language))
++						? "kordoc"
++						: "tesseract";
++	const modelId = resolvedEngine === "kordoc" ? `kordoc:pp-ocrv5:${langKey}` : `tesseract:${langKey}`;
+ 	const provider =
+ 		options.ocrProvider ??
+-		createTesseractOcrProvider({
+-			languages,
+-			timeoutMs: options.timeoutMs,
+-			cachePath: options.cachePath,
+-		});
++		(resolvedEngine === "kordoc"
++			? createKordocBuiltinOcrProvider()
++			: createTesseractOcrProvider({
++					languages,
++					timeoutMs: options.timeoutMs,
++					cachePath: options.cachePath,
++				}));
+ 
+ 	return {
+ 		kind: "ocr",
+ 		modelId,
++		remote: false,
+ 		fingerprint: `ocr:${OCR_PROMPT_VERSION}:${modelId}`,
+ 		async extract(input: VisualExtractInput): Promise<VisualExtractResult> {
+ 			const raw = await provider(input.image.data, input.page, input.image.mimeType);
+diff --git a/test/cli/config.visual-parse.test.ts b/test/cli/config.visual-parse.test.ts
+index a0b6d8e..47f6c6f 100644
+--- a/test/cli/config.visual-parse.test.ts
++++ b/test/cli/config.visual-parse.test.ts
+@@ -75,6 +75,57 @@ describe("visualParse CLI config", () => {
+ 		});
+ 	});
+ 
++	it("normalizes independent visualParse.ocr settings (local engines, official remote OCR API, VLM OCR, and false)", () => {
++		const officialApiOcr = normalizeVisualParseConfig({
++			enabled: true,
++			ocr: {
++				engine: "api",
++				model: { provider: "nvidia", id: "nvidia/nemotron-parse", name: "NVIDIA Nemotron Parse" },
++			},
++		});
++		expect(officialApiOcr).toEqual({
++			enabled: true,
++			ocr: {
++				engine: "api",
++				model: { provider: "nvidia", id: "nvidia/nemotron-parse", name: "NVIDIA Nemotron Parse" },
++			},
++		});
++		expect(() => normalizeVisualParseConfig({ enabled: true, ocr: { engine: "api" } })).toThrow(ConfigError);
++
++		const remoteOcr = normalizeVisualParseConfig({
++			enabled: true,
++			extractor: {
++				kind: "vlm",
++				model: { provider: "openrouter", id: "google/gemini-3.5-flash-lite" },
++			},
++			ocr: {
++				engine: "vlm",
++				model: { provider: "openrouter", id: "qwen/qwen3-vl-8b-instruct", name: "Qwen3 VL 8B" },
++			},
++		});
++		expect(remoteOcr).toEqual({
++			enabled: true,
++			extractor: {
++				kind: "vlm",
++				model: { provider: "openrouter", id: "google/gemini-3.5-flash-lite" },
++			},
++			ocr: {
++				engine: "vlm",
++				model: { provider: "openrouter", id: "qwen/qwen3-vl-8b-instruct", name: "Qwen3 VL 8B" },
++			},
++		});
++		expect(normalizeVisualParseConfig({ enabled: true, ocr: { engine: "kordoc" } })).toEqual({
++			enabled: true,
++			ocr: { engine: "kordoc" },
++		});
++		expect(normalizeVisualParseConfig({ enabled: true, ocr: false })).toEqual({
++			enabled: true,
++			ocr: false,
++		});
++		expect(() => normalizeVisualParseConfig({ enabled: true, ocr: { engine: "vlm" } })).toThrow(ConfigError);
++		expect(() => normalizeVisualParseConfig({ enabled: true, ocr: { engine: "magic" } })).toThrow(ConfigError);
++	});
++
+ 	it("accepts false and disabled objects", () => {
+ 		expect(normalizeVisualParseConfig(false)).toBe(false);
+ 		expect(normalizeVisualParseConfig({ enabled: false })).toEqual({ enabled: false });
+diff --git a/test/parser/remote-ocr.test.ts b/test/parser/remote-ocr.test.ts
+new file mode 100644
+index 0000000..32f920a
+--- /dev/null
++++ b/test/parser/remote-ocr.test.ts
+@@ -0,0 +1,223 @@
++import { describe, expect, it, vi } from "vitest";
++import { resolveVisualParseSyncOptions } from "../../src/agent/visual-parse-runtime.ts";
++import {
++	createRemoteApiOcrExtractor,
++	findOfficialRemoteOcrModel,
++	isOfficialRemoteOcrProvider,
++	officialRemoteOcrModelsFor,
++} from "../../src/parser/remote-ocr.ts";
++
++const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
++const input = { virtualPath: "/docs/scan.pdf", page: 3, image: { data: png, mimeType: "image/png" as const } };
++
++function json(body: unknown, status = 200): Response {
++	return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
++}
++
++describe("official remote OCR API extractors", () => {
++	it("lists only dedicated OCR / document-parsing models per provider", () => {
++		expect(isOfficialRemoteOcrProvider("mistral")).toBe(true);
++		expect(isOfficialRemoteOcrProvider("openrouter")).toBe(false);
++		expect(officialRemoteOcrModelsFor("nvidia").map((m) => m.id)).toEqual(["nvidia/nemotron-parse"]);
++		expect(officialRemoteOcrModelsFor("upstage").map((m) => m.id)).toEqual(["document-parse", "ocr"]);
++		expect(officialRemoteOcrModelsFor("zai").map((m) => m.id)).toEqual(["glm-ocr"]);
++		expect(findOfficialRemoteOcrModel("mistral", "mistral-ocr-latest")?.defaultApiKeyEnv).toBe("MISTRAL_API_KEY");
++		expect(findOfficialRemoteOcrModel("mistral", "mistral-large-latest")).toBeUndefined();
++	});
++
++	it("Mistral OCR: posts the page as an image_url data URI to /v1/ocr and joins page markdown", async () => {
++		const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
++			const body = JSON.parse(String(init?.body));
++			expect(body.model).toBe("mistral-ocr-latest");
++			expect(body.document.type).toBe("image_url");
++			expect(body.document.image_url).toMatch(/^data:image\/png;base64,/u);
++			expect((init?.headers as Record<string, string> | undefined)?.authorization).toBe("Bearer k");
++			return json({ pages: [{ index: 0, markdown: "# 청구서\nTotal 420" }], model: "mistral-ocr-latest" });
++		});
++		const extractor = createRemoteApiOcrExtractor({
++			provider: "mistral",
++			model: "mistral-ocr-latest",
++			apiKey: "k",
++			fetch: fetchMock as unknown as typeof fetch,
++		});
++		expect(extractor.kind).toBe("ocr");
++		expect(extractor.remote).toBe(true);
++		const result = await extractor.extract(input);
++		expect(fetchMock.mock.calls[0]?.[0]).toBe("https://api.mistral.ai/v1/ocr");
++		expect(result.markdown).toBe("# 청구서\nTotal 420");
++		expect(result.extractorModel).toBe("mistral/mistral-ocr-latest");
++	});
++
++	it("NVIDIA Nemotron Parse: image-only markdown_no_bbox tool call, text read from tool_calls arguments", async () => {
++		const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
++			const body = JSON.parse(String(init?.body));
++			expect(body.model).toBe("nvidia/nemotron-parse");
++			expect(body.tools).toEqual([{ type: "function", function: { name: "markdown_no_bbox" } }]);
++			expect(body.messages[0].content).toHaveLength(1);
++			expect(body.messages[0].content[0].type).toBe("image_url");
++			return json({
++				choices: [
++					{
++						message: {
++							tool_calls: [
++								{
++									function: {
++										name: "markdown_no_bbox",
++										arguments: JSON.stringify([{ text: "Quarterly revenue" }, { text: "| Q1 | 12 |" }]),
++									},
++								},
++							],
++						},
++					},
++				],
++			});
++		});
++		const extractor = createRemoteApiOcrExtractor({
++			provider: "nvidia",
++			model: "nvidia/nemotron-parse",
++			apiKey: "nvapi-x",
++			fetch: fetchMock as unknown as typeof fetch,
++		});
++		const result = await extractor.extract(input);
++		expect(fetchMock.mock.calls[0]?.[0]).toBe("https://integrate.api.nvidia.com/v1/chat/completions");
++		expect(result.markdown).toBe("Quarterly revenue\n\n| Q1 | 12 |");
++	});
++
++	it("Upstage Document Parse: multipart upload with forced OCR, reads content.markdown", async () => {
++		const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
++			const form = init?.body as FormData;
++			expect(form).toBeInstanceOf(FormData);
++			expect(form.get("model")).toBe("document-parse");
++			expect(form.get("ocr")).toBe("force");
++			expect(form.get("document")).toBeInstanceOf(Blob);
++			return json({ api: "2.0", content: { markdown: "## 계약서\n제1조", html: "<h2>x</h2>" } });
++		});
++		const extractor = createRemoteApiOcrExtractor({
++			provider: "upstage",
++			model: "document-parse",
++			apiKey: "up-k",
++			fetch: fetchMock as unknown as typeof fetch,
++		});
++		const result = await extractor.extract(input);
++		expect(fetchMock.mock.calls[0]?.[0]).toBe("https://api.upstage.ai/v1/document-digitization");
++		expect(result.markdown).toBe("## 계약서\n제1조");
++	});
++
++	it("Z.AI GLM-OCR: layout_parsing lives on /api/paas/v4 even when the pi provider baseUrl is the coding endpoint", async () => {
++		const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
++			const body = JSON.parse(String(init?.body));
++			expect(body.model).toBe("glm-ocr");
++			expect(body.file).toMatch(/^data:image\/png;base64,/u);
++			return json({ md_results: "손글씨 메모: 3시 김 대리 통화", layout_details: [] });
++		});
++		const extractor = createRemoteApiOcrExtractor({
++			provider: "zai",
++			model: "glm-ocr",
++			apiKey: "z-k",
++			baseUrl: "https://api.z.ai/api/coding/paas/v4",
++			fetch: fetchMock as unknown as typeof fetch,
++		});
++		const result = await extractor.extract(input);
++		expect(fetchMock.mock.calls[0]?.[0]).toBe("https://api.z.ai/api/paas/v4/layout_parsing");
++		expect(result.markdown).toBe("손글씨 메모: 3시 김 대리 통화");
++	});
++
++	it("retries 429/503 with backoff but fails fast on 401", async () => {
++		let calls = 0;
++		const delays: number[] = [];
++		const flaky = vi.fn(async () => {
++			calls += 1;
++			if (calls === 1) return json({ error: "rate limit" }, 429);
++			if (calls === 2) return json({ error: "unavailable" }, 503);
++			return json({ pages: [{ markdown: "ok" }] });
++		});
++		const extractor = createRemoteApiOcrExtractor({
++			provider: "mistral",
++			model: "mistral-ocr-latest",
++			apiKey: "k",
++			retryBaseMs: 50,
++			sleep: async (ms) => {
++				delays.push(ms);
++			},
++			fetch: flaky as unknown as typeof fetch,
++		});
++		expect((await extractor.extract(input)).markdown).toBe("ok");
++		expect(delays).toEqual([50, 100]);
++
++		const unauthorized = vi.fn(async () => json({ error: "bad key" }, 401));
++		const strict = createRemoteApiOcrExtractor({
++			provider: "mistral",
++			model: "mistral-ocr-latest",
++			apiKey: "bad",
++			fetch: unauthorized as unknown as typeof fetch,
++		});
++		await expect(strict.extract(input)).rejects.toThrow(/401/u);
++		expect(unauthorized).toHaveBeenCalledTimes(1);
++	});
++
++	it("fingerprints change with provider, model, and base URL so the visual mirror re-extracts", () => {
++		const make = (provider: "mistral" | "zai", model: string, baseUrl?: string) =>
++			createRemoteApiOcrExtractor({ provider, model, apiKey: "k", ...(baseUrl === undefined ? {} : { baseUrl }) })
++				.fingerprint;
++		expect(make("mistral", "mistral-ocr-latest")).not.toBe(make("mistral", "mistral-ocr-2512"));
++		expect(make("mistral", "mistral-ocr-latest")).not.toBe(make("zai", "glm-ocr"));
++		expect(make("mistral", "mistral-ocr-latest")).not.toBe(
++			make("mistral", "mistral-ocr-latest", "https://proxy.example/v1"),
++		);
++	});
++
++	it("resolveVisualParseSyncOptions resolves official OCR API models using provider env keys", async () => {
++		const resolved = await resolveVisualParseSyncOptions({
++			visualParse: {
++				enabled: true,
++				gate: {
++					fingerprint: "test-gate",
++					judge: async () => ({
++						route: "ocr",
++						visuallyRich: true,
++						probability: 0.9,
++						probabilities: { vlm: 0.05, ocr: 0.9, plain: 0.05 },
++						model: "jev-1.13",
++						backend: "openrouter",
++					}),
++				},
++				ocr: {
++					engine: "api",
++					model: { provider: "upstage", id: "document-parse", name: "Upstage Document Parse" },
++				},
++			},
++			workspaceRoot: "/tmp/autorag-test-ws",
++			languages: ["ko", "en"],
++			env: { AUTORAG_AUTH_MODE: "environment", UPSTAGE_API_KEY: "up-secret" },
++		});
++		expect(resolved?.ocrExtractor?.kind).toBe("ocr");
++		expect(resolved?.ocrExtractor?.remote).toBe(true);
++		expect(resolved?.ocrExtractor?.modelId).toBe("upstage/document-parse");
++
++		await expect(
++			resolveVisualParseSyncOptions({
++				visualParse: {
++					enabled: true,
++					gate: {
++						fingerprint: "test-gate",
++						judge: async () => ({
++							route: "ocr",
++							visuallyRich: true,
++							probability: 0.9,
++							probabilities: { vlm: 0.05, ocr: 0.9, plain: 0.05 },
++							model: "jev-1.13",
++							backend: "openrouter",
++						}),
++					},
++					ocr: {
++						engine: "api",
++						model: { provider: "nvidia", id: "nvidia/nemotron-parse" },
++					},
++				},
++				workspaceRoot: "/tmp/autorag-test-ws",
++				languages: ["ko", "en"],
++				env: { AUTORAG_AUTH_MODE: "environment" },
++			}),
++		).rejects.toThrow(/NVIDIA_API_KEY/u);
++	});
++});
+diff --git a/test/parser/visual-extractor.test.ts b/test/parser/visual-extractor.test.ts
+index 78a9702..5534d1b 100644
+--- a/test/parser/visual-extractor.test.ts
++++ b/test/parser/visual-extractor.test.ts
+@@ -173,4 +173,55 @@ describe("visual page extractors (VLM & OCR)", () => {
+ 		expect(extractor.fingerprint).toContain("ocr");
+ 		expect(ocrProvider).toHaveBeenCalledTimes(1);
+ 	});
++
++	it("supports remote vision-model OCR mode (`mode: 'ocr'`) and local engine selection (`kordoc` vs `tesseract` vs `auto`)", async () => {
++		const complete = vi.fn(
++			async (model: Model<Api>, context: { systemPrompt?: string }): Promise<AssistantMessage> => {
++				expect(context.systemPrompt).toContain("document OCR engine");
++				return {
++					role: "assistant",
++					content: [{ type: "text", text: "Handwritten memo: Call Kim at 3pm" }],
++					api: model.api,
++					provider: model.provider,
++					model: model.id,
++					usage: {
++						input: 300,
++						output: 15,
++						cacheRead: 0,
++						cacheWrite: 0,
++						totalTokens: 315,
++						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
++					},
++					stopReason: "stop",
++					timestamp: Date.now(),
++				};
++			},
++		);
++
++		const remoteOcr = createVlmVisualPageExtractor({
++			model: fakeVisionChatModel(),
++			mode: "ocr",
++			apiKey: "test-key",
++			complete,
++		});
++		expect(remoteOcr.kind).toBe("ocr");
++		expect(remoteOcr.remote).toBe(true);
++		expect(remoteOcr.fingerprint).toContain("ocr:v1-ocr:");
++		const out = await remoteOcr.extract({
++			virtualPath: "/docs/handwriting.pdf",
++			page: 1,
++			image: { data: samplePng, mimeType: "image/png" },
++		});
++		expect(out.extractorKind).toBe("ocr");
++		expect(out.markdown).toBe("Handwritten memo: Call Kim at 3pm");
++
++		const autoKoEn = createOcrVisualPageExtractor({ engine: "auto", languages: ["ko", "en"] });
++		expect(autoKoEn.modelId).toBe("kordoc:pp-ocrv5:en+ko");
++		const autoJa = createOcrVisualPageExtractor({ engine: "auto", languages: ["ja", "en"] });
++		expect(autoJa.modelId).toBe("tesseract:en+ja");
++		const forcedTesseract = createOcrVisualPageExtractor({ engine: "tesseract", languages: ["ko", "en"] });
++		expect(forcedTesseract.modelId).toBe("tesseract:en+ko");
++		const forcedKordoc = createOcrVisualPageExtractor({ engine: "kordoc", languages: ["ko", "en"] });
++		expect(forcedKordoc.modelId).toBe("kordoc:pp-ocrv5:en+ko");
++	});
+ });
