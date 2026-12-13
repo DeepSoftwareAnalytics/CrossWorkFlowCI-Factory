@@ -104,8 +104,8 @@ for _cwci_pv in http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROX
 done
 unset _cwci_pv
 if [ -d /_cwci_offline_bin ]; then
-  case ":$PATH:" in
-    *:/_cwci_offline_bin:*) ;;
+  case "$PATH" in
+    /_cwci_offline_bin:*) ;;
     *) export PATH="/_cwci_offline_bin:$PATH" ;;
   esac
 fi
@@ -268,12 +268,14 @@ elif [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "prune" ]; then
 elif [ "${{1:-}}" = "create" ]; then
   is_mysql_db=0
   is_pg_db=0
+  pg_tmpfs_dir=/var/lib/postgresql/data
   is_job_img=0
   has_health_cmd=0
   for a in "${{@:2}}"; do
     case "$a" in
       --health-cmd|--health-cmd=*) has_health_cmd=1 ;;
       mariadb:*|mysql:*|*/mariadb:*|*/mysql:*) is_mysql_db=1 ;;
+      postgres:1[89]*|*/postgres:1[89]*|postgres:2[0-9]*|*/postgres:2[0-9]*|postgres:latest|*/postgres:latest|*pg1[89]*) is_pg_db=1; pg_tmpfs_dir=/var/lib/postgresql ;;
       postgres:*|*/postgres:*|pgvector/*|*/pgvector/*|postgis/*|*/postgis/*|timescale/*|*/timescale/*) is_pg_db=1 ;;
       hardci-gha:*|*/hardci-gha:*|sha256:[0-9a-f]*) is_job_img=1 ;;
     esac
@@ -296,7 +298,7 @@ elif [ "${{1:-}}" = "create" ]; then
     fi
   fi
   if [ "$is_pg_db" = "1" ]; then
-    extra_args+=(--tmpfs /var/lib/postgresql/data:rw,size=1g,mode=1777 -e POSTGRES_INITDB_ARGS=--nosync)
+    extra_args+=(--tmpfs "${{pg_tmpfs_dir}}:rw,size=1g,mode=1777" -e POSTGRES_INITDB_ARGS=--nosync)
     if [ "$has_health_cmd" = "1" ]; then
       extra_args+=(--health-start-period=45s)
     fi

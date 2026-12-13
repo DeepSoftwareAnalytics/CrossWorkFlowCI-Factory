@@ -3452,6 +3452,16 @@ def _run_direct_gha_verifier_trial(
     except Exception:
         if expected_image:
             raise
+    try:
+        _tsh_p = tests_dir / "test.sh"
+        if (tests_dir / "verify_spec.json").is_file() and _tsh_p.is_file():
+            _cur_tsh = _tsh_p.read_text(encoding="utf-8", errors="ignore")
+            if "cwci.gha_engine.verifier" in _cur_tsh and ("pg_tmpfs_dir=" not in _cur_tsh or "CWCI_VERIFY_PY" not in _cur_tsh):
+                from .gha_packager import UNIVERSAL_GHA_TEST_SH
+                _tsh_p.write_text(UNIVERSAL_GHA_TEST_SH, encoding="utf-8")
+                _tsh_p.chmod(0o755)
+    except Exception:
+        pass
 
     pass_ot_flag = "0" if (
         harbor_agent == "oracle"
@@ -3475,7 +3485,7 @@ def _run_direct_gha_verifier_trial(
         "_cbj = os.environ.get(\"CWCI_CARGO_BUILD_JOBS\", \"16\")\n"
         "if \"PNPM_CONFIG_FETCH_RETRIES=\" not in re_m._OFFLINE_ENV_SH:\n"
         "    re_m._OFFLINE_ENV_SH += (\n"
-        "        \"\\nif [ -d /_cwci_offline_bin ]; then export PATH=\\\"/_cwci_offline_bin:${PATH//\\/_cwci_offline_bin:/}\\\"; fi\\n\"\n"
+        "        \"\\nif [ -d /_cwci_offline_bin ]; then case \\\"$PATH\\\" in /_cwci_offline_bin:*) ;; *) export PATH=\\\"/_cwci_offline_bin:$PATH\\\" ;; esac; fi\\n\"\n"
         "        f\"export CARGO_BUILD_JOBS={_cbj}\\n\"\n"
         "        \"export npm_config_fetch_retries=0 NPM_CONFIG_FETCH_RETRIES=0 npm_config_fetch_timeout=1500 npm_config_fetch_retry_mintimeout=10 npm_config_fetch_retry_maxtimeout=50 npm_config_minimum_release_age=0 npm_config_verify_signatures=false\\n\"\n"
         "        \"export PNPM_FETCH_RETRIES=0 PNPM_CONFIG_OFFLINE=true pnpm_config_offline=true PNPM_CONFIG_FETCH_RETRIES=0 pnpm_config_fetch_retries=0 PNPM_CONFIG_FETCH_TIMEOUT=1500 pnpm_config_fetch_retry_mintimeout=10 pnpm_config_fetch_retry_maxtimeout=50 pnpm_config_minimum_release_age=0 PNPM_CONFIG_MINIMUM_RELEASE_AGE=0 pnpm_config_trust_policy=off PNPM_CONFIG_TRUST_POLICY=off pnpm_config_verify_signatures=false PNPM_CONFIG_VERIFY_SIGNATURES=false pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false pnpm_config_verify_deps_before_run=false\\n\"\n"
@@ -3566,18 +3576,27 @@ def _run_direct_gha_verifier_trial(
         "        _old_m = f\"extra_args+=(-v {_q}${{FAST_INNODB_CNF}}:/etc/mysql/conf.d/zz-ci-fast.cnf:ro{_q})\"\n"
         "        _new_m = f\"extra_args+=(--tmpfs /var/lib/mysql:rw,size=1g,mode=1777 -v {_q}${{FAST_INNODB_CNF}}:/etc/mysql/conf.d/zz-ci-fast.cnf:ro{_q} -v {_q}${{FAST_INNODB_CNF}}:/etc/my.cnf.d/zz-ci-fast.cnf:ro{_q}); [ {_q}$has_health_cmd{_q} = {_q}1{_q} ] && extra_args+=(--health-start-period=45s)\"\n"
         "        st = st.replace(_old_m, _new_m)\n"
-        "    if \"/var/lib/postgresql/data:rw\" not in st:\n"
-        "        st = st.replace(\"is_mysql_db=0\\n\", \"is_mysql_db=0\\n  is_pg_db=0\\n\", 1)\n"
-        "        st = st.replace(\n"
-        "            \"mariadb:*|mysql:*|*/mariadb:*|*/mysql:*) is_mysql_db=1 ;;\",\n"
-        "            \"mariadb:*|mysql:*|*/mariadb:*|*/mysql:*) is_mysql_db=1 ;;\\n      postgres:*|*/postgres:*|pgvector/*|*/pgvector/*|postgis/*|*/postgis/*|timescale/*|*/timescale/*) is_pg_db=1 ;;\",\n"
-        "            1,\n"
-        "        )\n"
-        "        st = st.replace(\n"
-        "            \"cid=$(\\\"$REAL_DOCKER\\\" create\",\n"
-        "            \"if [ \\\"$is_pg_db\\\" = \\\"1\\\" ]; then extra_args+=(--tmpfs /var/lib/postgresql/data:rw,size=1g,mode=1777 -e POSTGRES_INITDB_ARGS=--nosync); [ \\\"$has_health_cmd\\\" = \\\"1\\\" ] && extra_args+=(--health-start-period=45s); fi\\n  cid=$(\\\"$REAL_DOCKER\\\" create\",\n"
-        "            1,\n"
-        "        )\n"
+        "    if \"pg_tmpfs_dir=\" not in st:\n"
+        "        if \"is_pg_db=0\" not in st:\n"
+        "            st = st.replace(\"is_mysql_db=0\\n\", \"is_mysql_db=0\\n  is_pg_db=0\\n  pg_tmpfs_dir=/var/lib/postgresql/data\\n\", 1)\n"
+        "            st = st.replace(\n"
+        "                \"mariadb:*|mysql:*|*/mariadb:*|*/mysql:*) is_mysql_db=1 ;;\",\n"
+        "                \"mariadb:*|mysql:*|*/mariadb:*|*/mysql:*) is_mysql_db=1 ;;\\n      postgres:1[89]*|*/postgres:1[89]*|postgres:2[0-9]*|*/postgres:2[0-9]*|postgres:latest|*/postgres:latest|*pg1[89]*) is_pg_db=1; pg_tmpfs_dir=/var/lib/postgresql ;;\\n      postgres:*|*/postgres:*|pgvector/*|*/pgvector/*|postgis/*|*/postgis/*|timescale/*|*/timescale/*) is_pg_db=1 ;;\",\n"
+        "                1,\n"
+        "            )\n"
+        "            st = st.replace(\n"
+        "                \"cid=$(\\\"$REAL_DOCKER\\\" create\",\n"
+        "                \"if [ \\\"$is_pg_db\\\" = \\\"1\\\" ]; then extra_args+=(--tmpfs \\\"${pg_tmpfs_dir}:rw,size=1g,mode=1777\\\" -e POSTGRES_INITDB_ARGS=--nosync); [ \\\"$has_health_cmd\\\" = \\\"1\\\" ] && extra_args+=(--health-start-period=45s); fi\\n  cid=$(\\\"$REAL_DOCKER\\\" create\",\n"
+        "                1,\n"
+        "            )\n"
+        "        else:\n"
+        "            st = st.replace(\"is_pg_db=0\\n\", \"is_pg_db=0\\n  pg_tmpfs_dir=/var/lib/postgresql/data\\n\", 1)\n"
+        "            st = st.replace(\n"
+        "                \"postgres:*|*/postgres:*|pgvector/*|*/pgvector/*|postgis/*|*/postgis/*|timescale/*|*/timescale/*) is_pg_db=1 ;;\",\n"
+        "                \"postgres:1[89]*|*/postgres:1[89]*|postgres:2[0-9]*|*/postgres:2[0-9]*|postgres:latest|*/postgres:latest|*pg1[89]*) is_pg_db=1; pg_tmpfs_dir=/var/lib/postgresql ;;\\n      postgres:*|*/postgres:*|pgvector/*|*/pgvector/*|postgis/*|*/postgis/*|timescale/*|*/timescale/*) is_pg_db=1 ;;\",\n"
+        "                1,\n"
+        "            )\n"
+        "            st = st.replace(\"--tmpfs /var/lib/postgresql/data:rw,size=1g,mode=1777\", \"--tmpfs \\\"${pg_tmpfs_dir}:rw,size=1g,mode=1777\\\"\")\n"
         "    st = st.replace(\" --health-start-period=45s\", \"\")\n"
         "    if \".State.Health.Status\" not in st:\n"
         "        _insp_blk = (\n"
@@ -3590,7 +3609,7 @@ def _run_direct_gha_verifier_trial(
         "            \"  exec \\\"$REAL_DOCKER\\\" \\\"${_iargs[@]}\\\"\\n\\n\"\n"
         "            \"else\\n\"\n"
         "        )\n"
-        "        st = st.replace(\"else\\n\", _insp_blk, 1)\n"
+        "        st = st.replace(\"\\nelse\\n  exec \\\"$REAL_DOCKER\\\"\", \"\\n\" + _insp_blk + \"  exec \\\"$REAL_DOCKER\\\"\", 1)\n"
         "    sp.write_text(st, encoding=\"utf-8\"); sp.chmod(0o755)\n"
         "    return sp\n"
         "re_m.ensure_airgap_docker_shim = _patched_shim\n"

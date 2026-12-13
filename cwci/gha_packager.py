@@ -111,7 +111,7 @@ for _ek, _ev in (("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", "gc.auto"), ("G
     os.environ[_ek] = _ev
 if "PNPM_CONFIG_FETCH_RETRIES=" not in runner_engine._OFFLINE_ENV_SH:
     runner_engine._OFFLINE_ENV_SH += (
-        "\nif [ -d /_cwci_offline_bin ]; then _sd=\"/_cwci_offline_bin\"; export PATH=\"/_cwci_offline_bin:${PATH//${_sd}:/}\"; fi\n"
+        "\nif [ -d /_cwci_offline_bin ]; then case \"$PATH\" in /_cwci_offline_bin:*) ;; *) export PATH=\"/_cwci_offline_bin:$PATH\" ;; esac; fi\n"
         "export CARGO_BUILD_JOBS=" + os.environ.get("CWCI_CARGO_BUILD_JOBS", "16") + "\n"
         "export npm_config_fetch_retries=0 NPM_CONFIG_FETCH_RETRIES=0 npm_config_fetch_timeout=1500 npm_config_minimum_release_age=0 npm_config_verify_signatures=false\n"
         "export PNPM_FETCH_RETRIES=0 PNPM_CONFIG_OFFLINE=true pnpm_config_offline=true PNPM_CONFIG_FETCH_RETRIES=0 pnpm_config_fetch_retries=0 PNPM_CONFIG_FETCH_TIMEOUT=1500 pnpm_config_minimum_release_age=0 PNPM_CONFIG_MINIMUM_RELEASE_AGE=0 pnpm_config_trust_policy=off PNPM_CONFIG_TRUST_POLICY=off pnpm_config_verify_signatures=false PNPM_CONFIG_VERIFY_SIGNATURES=false pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false pnpm_config_verify_deps_before_run=false\n"
@@ -197,10 +197,27 @@ def _patched_shim(paths):
         _old_my = '  if [ "$is_mysql_db" = "1" ] && [ -f "$FAST_INNODB_CNF" ]; then\n    extra_args+=(-v "${FAST_INNODB_CNF}:/etc/mysql/conf.d/zz-ci-fast.cnf:ro")\n  fi'
         _new_my = '  if [ "$is_mysql_db" = "1" ]; then\n    extra_args+=(--tmpfs /var/lib/mysql:rw,size=1g,mode=1777)\n    [ "$has_health_cmd" = "1" ] && extra_args+=(--health-start-period=45s)\n    if [ -f "$FAST_INNODB_CNF" ]; then\n      extra_args+=(-v "${FAST_INNODB_CNF}:/etc/mysql/conf.d/zz-ci-fast.cnf:ro" -v "${FAST_INNODB_CNF}:/etc/my.cnf.d/zz-ci-fast.cnf:ro")\n    fi\n  fi'
         st = st.replace(_old_my, _new_my)
-    if "/var/lib/postgresql/data:rw" not in st:
-        st = st.replace("is_mysql_db=0\n", "is_mysql_db=0\n  is_pg_db=0\n", 1)
-        st = st.replace("mariadb:*|mysql:*|*/mariadb:*|*/mysql:*) is_mysql_db=1 ;;", "mariadb:*|mysql:*|*/mariadb:*|*/mysql:*) is_mysql_db=1 ;;\n      postgres:*|*/postgres:*|pgvector/*|*/pgvector/*|postgis/*|*/postgis/*|timescale/*|*/timescale/*) is_pg_db=1 ;;", 1)
-        st = st.replace('cid=$("$REAL_DOCKER" create', 'if [ "$is_pg_db" = "1" ]; then extra_args+=(--tmpfs /var/lib/postgresql/data:rw,size=1g,mode=1777 -e POSTGRES_INITDB_ARGS=--nosync); [ "$has_health_cmd" = "1" ] && extra_args+=(--health-start-period=45s); fi\n  cid=$("$REAL_DOCKER" create', 1)
+    if "pg_tmpfs_dir=" not in st:
+        if "is_pg_db=0" not in st:
+            st = st.replace("is_mysql_db=0\n", "is_mysql_db=0\n  is_pg_db=0\n  pg_tmpfs_dir=/var/lib/postgresql/data\n", 1)
+            st = st.replace(
+                "mariadb:*|mysql:*|*/mariadb:*|*/mysql:*) is_mysql_db=1 ;;",
+                "mariadb:*|mysql:*|*/mariadb:*|*/mysql:*) is_mysql_db=1 ;;\n      postgres:1[89]*|*/postgres:1[89]*|postgres:2[0-9]*|*/postgres:2[0-9]*|postgres:latest|*/postgres:latest|*pg1[89]*) is_pg_db=1; pg_tmpfs_dir=/var/lib/postgresql ;;\n      postgres:*|*/postgres:*|pgvector/*|*/pgvector/*|postgis/*|*/postgis/*|timescale/*|*/timescale/*) is_pg_db=1 ;;",
+                1,
+            )
+            st = st.replace(
+                'cid=$("$REAL_DOCKER" create',
+                'if [ "$is_pg_db" = "1" ]; then extra_args+=(--tmpfs "${pg_tmpfs_dir}:rw,size=1g,mode=1777" -e POSTGRES_INITDB_ARGS=--nosync); [ "$has_health_cmd" = "1" ] && extra_args+=(--health-start-period=45s); fi\n  cid=$("$REAL_DOCKER" create',
+                1,
+            )
+        else:
+            st = st.replace("is_pg_db=0\n", "is_pg_db=0\n  pg_tmpfs_dir=/var/lib/postgresql/data\n", 1)
+            st = st.replace(
+                "postgres:*|*/postgres:*|pgvector/*|*/pgvector/*|postgis/*|*/postgis/*|timescale/*|*/timescale/*) is_pg_db=1 ;;",
+                "postgres:1[89]*|*/postgres:1[89]*|postgres:2[0-9]*|*/postgres:2[0-9]*|postgres:latest|*/postgres:latest|*pg1[89]*) is_pg_db=1; pg_tmpfs_dir=/var/lib/postgresql ;;\n      postgres:*|*/postgres:*|pgvector/*|*/pgvector/*|postgis/*|*/postgis/*|timescale/*|*/timescale/*) is_pg_db=1 ;;",
+                1,
+            )
+            st = st.replace("--tmpfs /var/lib/postgresql/data:rw,size=1g,mode=1777", '--tmpfs "${pg_tmpfs_dir}:rw,size=1g,mode=1777"')
     st = st.replace(" --health-start-period=45s", "")
     if ".State.Health.Status" not in st:
         _insp_blk = (
@@ -213,7 +230,7 @@ def _patched_shim(paths):
             '  exec "$REAL_DOCKER" "${_iargs[@]}"\n\n'
             'else\n'
         )
-        st = st.replace("else\n", _insp_blk, 1)
+        st = st.replace('\nelse\n  exec "$REAL_DOCKER"', '\n' + _insp_blk + '  exec "$REAL_DOCKER"', 1)
     sp.write_text(st, encoding="utf-8"); sp.chmod(0o755)
     return sp
 runner_engine.ensure_airgap_docker_shim = _patched_shim
@@ -5516,7 +5533,7 @@ else
       -C /_rec/repo \\
       -W "$_wf_f" \\
       -P ci-runner=-self-hosted \\
-      --parallel 2 \\
+      --parallel 1 \\
       --repository {shlex.quote(row['repository'])} \\
       -s GITHUB_TOKEN=ghs_offline_dummy_cwci \\
       "${{LAS_ARGS[@]}}" \\
