@@ -1930,10 +1930,10 @@ def _classify_repo_build_fs(bdir: Path, wrong_sha: str = "HEAD") -> tuple[bool, 
     if has_root_go_or_py and not has_root_cargo:
         is_heavy_lang = False
     else:
-        _ws_pkg_lim = 18 if (_fast_rec and not is_heavy_lang) else 5
+        _ws_pkg_lim = 120 if (_fast_rec and not is_heavy_lang and root_lock_kind) else (18 if (_fast_rec and not is_heavy_lang) else 5)
         if root_pnpm_ws and (pkg_json_count >= _ws_pkg_lim or not (bdir / "source.git").is_dir()):
             is_pnpm_mono = True
-        elif root_lock_kind:
+        if not is_pnpm_mono and root_lock_kind:
             if _fast_rec and not is_heavy_lang:
                 lim = 2500000 if root_lock_kind == "pnpm-lock.yaml" else (2500000 if root_lock_kind == "yarn.lock" else 4500000)
             else:
