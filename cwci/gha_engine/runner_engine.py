@@ -166,9 +166,16 @@ _cp="${_cp#:}"
 _cp="${_cp%:}"
 _rn="$(PATH="$_cp" command -v npm 2>/dev/null || true)"
 if [ -z "$_rn" ]; then
+  for _nf in /__t/node/*/x64/bin/npm /usr/local/bin/npm /usr/bin/npm; do
+    if [ -x "$_nf" ]; then _rn="$_nf"; break; fi
+  done
+fi
+if [ -z "$_rn" ]; then
   echo "bash: npm: command not found" >&2
   exit 127
 fi
+_nd="$(dirname "$_rn")"
+export PATH="${_sd}:${_nd}:/usr/local/bin${_cp:+:$_cp}"
 _is_inst=0
 _is_glob=0
 _pkgs=()
@@ -203,7 +210,7 @@ if [ "$_is_inst" = "1" ] && [ "$_is_glob" = "1" ] && [ "${#_pkgs[@]}" -gt 0 ]; t
       tsx) _bin="tsx" ;;
       turbo) _bin="turbo" ;;
     esac
-    if [ -z "$_bin" ] || ! PATH="$_cp" command -v "$_bin" >/dev/null 2>&1; then
+    if [ -z "$_bin" ] || ! PATH="$_cp:$_nd:/usr/local/bin" command -v "$_bin" >/dev/null 2>&1; then
       _all_have=0
       break
     fi

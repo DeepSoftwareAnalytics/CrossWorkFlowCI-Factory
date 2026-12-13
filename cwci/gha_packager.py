@@ -127,6 +127,7 @@ def _patched_helpers(sw):
         "#!/usr/bin/env bash\n"
         "_sd=\"$(cd \"$(dirname \"$0\")\" && pwd)\"; _cp=\":${PATH}:\"; _cp=\"${_cp//:${_sd}:/:}\"; _cp=\"${_cp#:}\"; _cp=\"${_cp%:}\"\n"
         "_rb=\"$(PATH=\"$_cp\" command -v bun 2>/dev/null || true)\"\n"
+        "if [ -z \"$_rb\" ]; then for _bf in /root/.bun/bin/bun /usr/local/bin/bun; do [ -x \"$_bf\" ] && _rb=\"$_bf\" && break; done; fi\n"
         "if [ -z \"$_rb\" ]; then echo \"bash: bun: command not found\" >&2; exit 127; fi\n"
         "case \"${1:-}\" in install|i|ci)\n"
         "  for _a in \"$@\"; do case \"$_a\" in --offline|--backend=*) exec \"$_rb\" \"$@\" ;; esac; done\n"
@@ -161,6 +162,7 @@ def _patched_helpers(sw):
         "  done\n"
         "  _args+=(--config.fetch-retries=0 --config.fetch-timeout=1500 --config.fetch-retry-mintimeout=10 --config.fetch-retry-maxtimeout=50 --config.minimum-release-age=0 --config.trust-policy=off --config.verify-signatures=false --config.manage-package-manager-versions=false --config.verify-deps-before-run=false) ;;\n"
         "esac\n"
+        "export PATH=\"${_sd}:/usr/local/bin${_cp:+:$_cp}\"\n"
         "if ! \"$_rp\" --version >/dev/null 2>&1 && head -c 2 \"$_rp\" 2>/dev/null | grep -q '#!'; then exec node \"$_rp\" \"${_args[@]}\"; fi\n"
         "exec \"$_rp\" \"${_args[@]}\"\n"
     )
@@ -171,7 +173,9 @@ def _patched_helpers(sw):
         "#!/usr/bin/env bash\n"
         "_sd=\"$(cd \"$(dirname \"$0\")\" && pwd)\"; _cp=\":${PATH}:\"; _cp=\"${_cp//:${_sd}:/:}\"; _cp=\"${_cp#:}\"; _cp=\"${_cp%:}\"\n"
         "_rn=\"$(PATH=\"$_cp\" command -v npm 2>/dev/null || true)\"\n"
+        "if [ -z \"$_rn\" ]; then for _nf in /__t/node/*/x64/bin/npm /usr/local/bin/npm /usr/bin/npm; do [ -x \"$_nf\" ] && _rn=\"$_nf\" && break; done; fi\n"
         "if [ -z \"$_rn\" ]; then echo \"bash: npm: command not found\" >&2; exit 127; fi\n"
+        "_nd=\"$(dirname \"$_rn\")\"; export PATH=\"${_sd}:${_nd}:/usr/local/bin${_cp:+:$_cp}\"\n"
         "_is_inst=0; _is_glob=0; _pkgs=()\n"
         "for _a in \"$@\"; do\n"
         "  case \"$_a\" in install|i|add) _is_inst=1 ;; -g|--global|--location=global) _is_glob=1 ;; -*) ;; *) [ \"$_is_inst\" = \"1\" ] && _pkgs+=(\"$_a\") ;; esac\n"
@@ -181,7 +185,7 @@ def _patched_helpers(sw):
         "  for _p in \"${_pkgs[@]}\"; do\n"
         "    _b=\"$_p\"; case \"$_b\" in @*/*@*) _b=\"${_b%@*}\" ;; @*/*) ;; *@*) _b=\"${_b%%@*}\" ;; esac\n"
         "    _bin=\"\"; case \"$_b\" in corepack) _bin=corepack ;; pnpm|@pnpm/exe) _bin=pnpm ;; yarn) _bin=yarn ;; npm) _bin=npm ;; typescript) _bin=tsc ;; tsx) _bin=tsx ;; turbo) _bin=turbo ;; esac\n"
-        "    if [ -z \"$_bin\" ] || ! PATH=\"$_cp\" command -v \"$_bin\" >/dev/null 2>&1; then _all_have=0; break; fi\n"
+        "    if [ -z \"$_bin\" ] || ! PATH=\"$_cp:$_nd:/usr/local/bin\" command -v \"$_bin\" >/dev/null 2>&1; then _all_have=0; break; fi\n"
         "  done\n"
         "  if [ \"$_all_have\" = \"1\" ]; then\n"
         "    echo \"[cwci offline] using pre-baked global tool(s) for: npm $*\" >&2; exit 0\n"
@@ -9951,11 +9955,14 @@ def build_gha_image(
             prev_tag = str(repair_doc.get("prev_tag") or "")
             can_thin_overlay = False
             if repair_doc.get("offline_feasible") and prev_tag and prev_tag != tag:
-                insp = subprocess.run(
-                    ["docker", "image", "inspect", "--format", "{{.Id}}", prev_tag],
-                    capture_output=True, text=True, timeout=15,
-                )
-                can_thin_overlay = (insp.returncode == 0 and bool(insp.stdout.strip()))
+                try:
+                    insp = subprocess.run(
+                        ["docker", "image", "inspect", "--format", "{{.Id}}", prev_tag],
+                        capture_output=True, text=True, timeout=60,
+                    )
+                    can_thin_overlay = (insp.returncode == 0 and bool(insp.stdout.strip()))
+                except subprocess.TimeoutExpired:
+                    can_thin_overlay = False
 
             if can_thin_overlay:
                 save(receipt, dict(common, state="building", tag=tag, warm_mode="incremental_overlay"))
@@ -10041,10 +10048,13 @@ def build_gha_image(
                         if stag in seen_stags:
                             continue
                         seen_stags.add(stag)
-                        insp = subprocess.run(
-                            ["docker", "image", "inspect", "--format", "{{.Id}}", stag],
-                            capture_output=True, text=True, timeout=15,
-                        )
+                        try:
+                            insp = subprocess.run(
+                                ["docker", "image", "inspect", "--format", "{{.Id}}", stag],
+                                capture_output=True, text=True, timeout=60,
+                            )
+                        except subprocess.TimeoutExpired:
+                            continue
                         if insp.returncode == 0 and insp.stdout.strip():
                             sibling_tag = stag
                             sibling_bases = sbases
