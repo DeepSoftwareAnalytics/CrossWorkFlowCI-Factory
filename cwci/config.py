@@ -396,13 +396,19 @@ def mirror_settings() -> dict[str, Any]:
             "s|https://deb.debian.org/debian|http://mirrors.aliyun.com/debian|g' "
             "/etc/apt/sources.list /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list 2>/dev/null || true"
         )
+        has_outbound_proxy = bool(
+            (os.environ.get("CWCI_GHA_RECORD_PROXY") or os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY") or "").strip()
+        )
+        default_npm = "https://registry.npmjs.org" if has_outbound_proxy else "https://registry.npmmirror.com"
+        default_pip = "https://pypi.org/simple" if has_outbound_proxy else "https://pypi.tuna.tsinghua.edu.cn/simple"
+        default_pip_extra = "" if has_outbound_proxy else "https://mirrors.aliyun.com/pypi/simple/"
         return {
             "profile": "cn",
             "docker_mirrors": docker_mirrors,
-            "npm_registry": os.environ.get("HARDCI_NPM_REGISTRY", "https://registry.npmmirror.com"),
+            "npm_registry": os.environ.get("HARDCI_NPM_REGISTRY", default_npm),
             "goproxy": os.environ.get("HARDCI_GOPROXY", "https://goproxy.cn,https://proxy.golang.org,direct"),
-            "pip_index_url": os.environ.get("HARDCI_PIP_INDEX_URL", "https://pypi.tuna.tsinghua.edu.cn/simple"),
-            "pip_extra_index_url": os.environ.get("HARDCI_PIP_EXTRA_INDEX_URL", "https://mirrors.aliyun.com/pypi/simple/"),
+            "pip_index_url": os.environ.get("HARDCI_PIP_INDEX_URL", default_pip),
+            "pip_extra_index_url": os.environ.get("HARDCI_PIP_EXTRA_INDEX_URL", default_pip_extra),
             "maven_mirror_url": os.environ.get("HARDCI_MAVEN_MIRROR_URL", "https://maven.aliyun.com/repository/public"),
             "apt_mirror_cmd": os.environ.get("HARDCI_APT_MIRROR_CMD", apt_cmd),
         }
