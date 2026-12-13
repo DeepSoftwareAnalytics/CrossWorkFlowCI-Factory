@@ -8517,17 +8517,22 @@ def build_gha_image(
             save(receipt, out)
             return out
 
+    _only_failing_jobs = os.environ.get("CWCI_GHA_FAILING_JOBS_ONLY", "1").strip().lower() not in ("0", "false", "no")
     _inc_sib: bool | None = (
-        bool(_rt_policy["include_siblings"])
-        if "include_siblings" in _rt_policy
-        else None
+        False
+        if _only_failing_jobs
+        else (
+            bool(_rt_policy["include_siblings"])
+            if "include_siblings" in _rt_policy
+            else None
+        )
     )
     optional_siblings: dict[str, list[str]] = {}
     primary_wfs, jobs_map, historical_fragments = select_target_workflows_and_jobs(
         dest, row, candidates, scope,
         include_siblings=_inc_sib,
         optional_siblings_out=optional_siblings,
-        single_job_light_gate=(not bool(_inc_sib)),
+        single_job_light_gate=(False if _only_failing_jobs else (not bool(_inc_sib))),
     )
     # Apply Rule 6.3 pruned optional sibling jobs (strictly constrained to optional_siblings; never removes required jobs)
     pruned_siblings = repair_doc.get("prune_sibling_jobs") or {}
@@ -9732,31 +9737,8 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
                     if _ord:
                         _causal_jobs[_wfk] = _ord
                 if _causal_jobs:
-                    # Preserve multi-job regression WITHOUT adding heavy test/compile build-time or eval-time drag:
-                    # Keep all historically failing jobs + `needs:` DAG (`_causal_jobs`), plus at most 1-2 lightweight
-                    # `lint / typecheck / check / fmt / clippy / vet` siblings from the SAME workflow (never extra heavy
-                    # `test / build` suites or extra DB-sidecar workflows).
-                    _max_light_add = int(os.environ.get("CWCI_GHA_MAX_LIGHT_SIBLINGS", "2") or 2)
-                    _dropped_map = {
-                        wk: set(bl or ())
-                        for wk, bl in ((receipt.get("dropped_sibling_jobs") or {}).items())
-                    }
-                    _added_light = 0
-                    for _wfk in list(_causal_jobs.keys()):
-                        _bad_set = _dropped_map.get(_wfk, set())
-                        _cand_pool = list(stripped_jobs.get(_wfk) or ()) + [
-                            j for j in (raw_gha_jobs.get(_wfk) or ()) if j not in (stripped_jobs.get(_wfk) or ())
-                        ]
-                        for _sj in _cand_pool:
-                            if _added_light >= _max_light_add:
-                                break
-                            if _sj in _bad_set or _pub_drag_re.search(_sj):
-                                continue
-                            if _sj in (_causal_jobs.get(_wfk) or ()):
-                                continue
-                            if _pub_light_re.search(_sj):
-                                _causal_jobs[_wfk].append(_sj)
-                                _added_light += 1
+                    # Strictly keep ONLY historically failing target job(s) + their transitive `needs:` dependency chain
+                    # (zero extra sibling jobs in build, nop, oracle, or Harbor verification for maximum build & eval speed).
                     stripped_jobs = _causal_jobs
             if stripped_jobs:
                 raw_gha_jobs = stripped_jobs
