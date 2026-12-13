@@ -4,7 +4,7 @@
 
 This repository includes:
 1. **End-to-End Hard-Only Real-CI Collection & Compilation Pipeline** (`cwci/`, `configs/`, `scripts/`, `tests/`): Declarative multi-path GitHub Actions mining (`Path A` PR/feature-branch single & cascading first-fail streaks, `Path B` `fix(ci)/build/docker/workflow` PRs, `Path C` cross-workflow seesaws) targeting **high-star industrial repositories (`>= 1000★`; curated systems/compiler kernels `>= 500★`)**, extensible 13+ category registry & two-axis quota-aware priority scoring, citation-verified Codex causal review with Hard-Only `RUBRIC` & `no_piggyback_feature` filtering, multi-workflow offline Docker compilation (Warm-Snapshot offline caches for Node/Corepack/Yarn Berry/pnpm, Go, Rust, Python/`uv`, PHP, Java, Make, plus 10 digest-pinned service backends incl. MinIO & Kafka), two-phase `official_tests.tar` + 3-layer anti-cheat + runtime `.db`/`.sqlite*` sandbox cleanup + static `cwci lint-tasks` hygiene gate, 3-control Harbor admission (`nop=0, oracle=1, developer=1`), and TTL-bounded `/dind-ram` resource GC.
-2. **62 QA-Verified Real GitHub Actions CI Tasks** ([`harbor_tasks/`](harbor_tasks)): Pure real upstream CI failures (`new_upstream_actions`, zero synthetic/constructed backports) across **43** public repositories, each verified under `network_mode = "no-network"` and passing `cwci lint-tasks` with 0 errors.
+2. **63 QA-Verified Real GitHub Actions CI Tasks** ([`harbor_tasks/`](harbor_tasks)): Pure real upstream CI failures (`new_upstream_actions`, zero synthetic/constructed backports) across **44** public repositories, each verified under `network_mode = "no-network"` and passing `cwci lint-tasks` with 0 errors.
 3. **Archived Legacy Collector** ([`old/`](old)): Previous repository snapshot preserved untouched for reference.
 
 ---
@@ -67,7 +67,7 @@ CrossWorkFlowCI-Factory/
 │   └── eval_agent_allowlist.sh      # Live agent evaluation wrapper (allowlist + verifier no-network)
 ├── templates/harbor/                # Jinja2 zero-spoiler Harbor instruction templates
 ├── tests/                           # 7 domain test suites (151 unit tests)
-├── harbor_tasks/                    # 62 QA-verified pure real-CI offline Harbor 1.4 tasks
+├── harbor_tasks/                    # 63 QA-verified pure real-CI offline Harbor 1.4 tasks
 ├── docs/
 │   ├── MINING_CRITERIA.md           # Acquisition rules, hard categories & anti-flake gates
 │   ├── HARBOR_PACKAGING_AND_EVAL.md # Multi-workflow compiler, anti-cheat, egress & 3-control spec
@@ -122,9 +122,9 @@ bash scripts/verify_harbor_tasks.sh <task-slug>
 
 ---
 
-## Benchmark Tasks Overview (62 Real CI Tasks Across 43 Repositories)
+## Benchmark Tasks Overview (63 Real CI Tasks Across 44 Repositories)
 
-- **Real Upstream GitHub Actions CI Failures (`new_upstream_actions`)**: `62` tasks (all synthetic/constructed Tier-2 backport tasks removed; collection continues strictly on real CI episodes)
+- **Real Upstream GitHub Actions CI Failures (`new_upstream_actions`)**: `63` tasks (all synthetic/constructed Tier-2 backport tasks removed; collection continues strictly on real CI episodes)
 
 See [`docs/BENCHMARK_CATALOG.md`](docs/BENCHMARK_CATALOG.md) for the full catalog:
 
@@ -185,10 +185,11 @@ See [`docs/BENCHMARK_CATALOG.md`](docs/BENCHMARK_CATALOG.md) for the full catalo
 | 53 | `qdrant-qdrant-1cce9ff1-a7ae0d8f-6722299228-gha` | `qdrant/qdrant`<br>Runner.Client (Separate-Verifier) + 2 Jobs | **2 commits / 5 files / 679L**（`streak=2`） | [Fail Run](https://github.com/qdrant/qdrant/actions/runs/35713828598) · [Compare](https://github.com/qdrant/qdrant/compare/1cce9ff19767...a7ae0d8f64c0) | `0.0` / `1.0` / `1.0` |
 | 54 | `qdrant-qdrant-43c68cf8-6e150cf3-f3d2c7267d-gha` | `qdrant/qdrant`<br>Runner.Client (Separate-Verifier) + 3 Jobs | **4 commits / 7 files / 123L** | [Fail Run](https://github.com/qdrant/qdrant/actions/runs/46041625530) · [Compare](https://github.com/qdrant/qdrant/compare/43c68cf80888...6e150cf35a9d) | `0.0` / `1.0` / `1.0` |
 | 55 | `quemsah-awesome-claude-plugins-2efe10bf-f8e2b6ef-4b38cf03c9-gha` | `quemsah/awesome-claude-plugins`<br>Runner.Client (Separate-Verifier) + 2 Jobs | **3 commits / 15 files / 576L**（`streak=3`） | [Fail Run](https://github.com/quemsah/awesome-claude-plugins/actions/runs/41589733464) · [Compare](https://github.com/quemsah/awesome-claude-plugins/compare/2efe10bf36a3...f8e2b6efea9e) | `0.0` / `1.0` / `1.0` |
-| 56 | `riverqueue-river-21f62407-21881d66-3147c51783-gha` | `riverqueue/river`<br>Runner.Client (Separate-Verifier) + **3 Workflows / 4 Jobs** | **7 files / 154L** | [Fail Run](https://github.com/riverqueue/river/actions/runs/37711749911) · [Compare](https://github.com/riverqueue/river/compare/21f62407b0e0...21881d66f1c3) | `0.0` / `1.0` / `1.0` |
-| 57 | `riverqueue-river-59586cc2-7930c2d0-74e6749a8c-gha` | `riverqueue/river`<br>Runner.Client (Separate-Verifier) | **11 files / 427L** | [Fail Run](https://github.com/riverqueue/river/actions/runs/38895624694) · [Compare](https://github.com/riverqueue/river/compare/59586cc28e51...7930c2d08526) | `0.0` / `1.0` / `1.0` |
-| 58 | `seaql-sea-orm-c0b55455-96cfd0b6-9dcd308fe9-gha` | `seaql/sea-orm`<br>Runner.Client (Separate-Verifier) + 3 Jobs | **2 commits / 3 files / 22L**（`streak=2`） | [Fail Run](https://github.com/SeaQL/sea-orm/actions/runs/43740856223) · [Compare](https://github.com/seaql/sea-orm/compare/c0b55455e652...96cfd0b6438a) | `0.0` / `1.0` / `1.0` |
-| 59 | `tencentcloud-cubesandbox-fa21ae21-ff813eef-10ea937fa1-gha` | `TencentCloud/CubeSandbox`<br>Runner.Client (Separate-Verifier) + **4 Workflows / 4 Jobs** | **13 files / 103L** | [Fail Run](https://github.com/TencentCloud/CubeSandbox/actions/runs/43697272425) · [Compare](https://github.com/TencentCloud/CubeSandbox/compare/fa21ae21262f...ff813eef8a4f) | `0.0` / `1.0` / `1.0` |
-| 60 | `uiua-lang-uiua-2cc8f585-fa6a2565-e51c1919f8-gha` | `uiua-lang/uiua`<br>Runner.Client (Separate-Verifier) | **5 files / 119L** | [Fail Run](https://github.com/uiua-lang/uiua/actions/runs/45730757171) · [Compare](https://github.com/uiua-lang/uiua/compare/2cc8f585e1c0...fa6a256509ec) | `0.0` / `1.0` / `1.0` |
-| 61 | `verdaccio-verdaccio-785e58fb-0a7e99ce-549a4f625c-gha` | `verdaccio/verdaccio`<br>Runner.Client (Separate-Verifier) + 3 Jobs | **17 files / 405L**（`streak=3`） | [Fail Run](https://github.com/verdaccio/verdaccio/actions/runs/46825566958) · [Compare](https://github.com/verdaccio/verdaccio/compare/785e58fb12fc...0a7e99ce63f0) | `0.0` / `1.0` / `1.0` |
-| 62 | `volcengine-openviking-2385b6f0-59f4a4ef-6755c8c631-gha` | `volcengine/OpenViking`<br>Runner.Client (Separate-Verifier) | **4 files / 66L** | [Fail Run](https://github.com/volcengine/OpenViking/actions/runs/47338174194) · [Compare](https://github.com/volcengine/OpenViking/compare/2385b6f0a737...59f4a4efd530) | `0.0` / `1.0` / `1.0` |
+| 56 | `quickwit-oss-tantivy-b24af9e5-8567fd30-a5258175fe-gha` | `quickwit-oss/tantivy`<br>Runner.Client (Separate-Verifier) | **3 commits / 9 files / 114L** | [Fail Run](https://github.com/quickwit-oss/tantivy/actions/runs/34349876727) · [Compare](https://github.com/quickwit-oss/tantivy/compare/b24af9e5141a...8567fd30710a) | `0.0` / `1.0` / `1.0` |
+| 57 | `riverqueue-river-21f62407-21881d66-3147c51783-gha` | `riverqueue/river`<br>Runner.Client (Separate-Verifier) + **3 Workflows / 4 Jobs** | **7 files / 154L** | [Fail Run](https://github.com/riverqueue/river/actions/runs/37711749911) · [Compare](https://github.com/riverqueue/river/compare/21f62407b0e0...21881d66f1c3) | `0.0` / `1.0` / `1.0` |
+| 58 | `riverqueue-river-59586cc2-7930c2d0-74e6749a8c-gha` | `riverqueue/river`<br>Runner.Client (Separate-Verifier) | **11 files / 427L** | [Fail Run](https://github.com/riverqueue/river/actions/runs/38895624694) · [Compare](https://github.com/riverqueue/river/compare/59586cc28e51...7930c2d08526) | `0.0` / `1.0` / `1.0` |
+| 59 | `seaql-sea-orm-c0b55455-96cfd0b6-9dcd308fe9-gha` | `seaql/sea-orm`<br>Runner.Client (Separate-Verifier) + 3 Jobs | **2 commits / 3 files / 22L**（`streak=2`） | [Fail Run](https://github.com/SeaQL/sea-orm/actions/runs/43740856223) · [Compare](https://github.com/seaql/sea-orm/compare/c0b55455e652...96cfd0b6438a) | `0.0` / `1.0` / `1.0` |
+| 60 | `tencentcloud-cubesandbox-fa21ae21-ff813eef-10ea937fa1-gha` | `TencentCloud/CubeSandbox`<br>Runner.Client (Separate-Verifier) + **4 Workflows / 4 Jobs** | **13 files / 103L** | [Fail Run](https://github.com/TencentCloud/CubeSandbox/actions/runs/43697272425) · [Compare](https://github.com/TencentCloud/CubeSandbox/compare/fa21ae21262f...ff813eef8a4f) | `0.0` / `1.0` / `1.0` |
+| 61 | `uiua-lang-uiua-2cc8f585-fa6a2565-e51c1919f8-gha` | `uiua-lang/uiua`<br>Runner.Client (Separate-Verifier) | **5 files / 119L** | [Fail Run](https://github.com/uiua-lang/uiua/actions/runs/45730757171) · [Compare](https://github.com/uiua-lang/uiua/compare/2cc8f585e1c0...fa6a256509ec) | `0.0` / `1.0` / `1.0` |
+| 62 | `verdaccio-verdaccio-785e58fb-0a7e99ce-549a4f625c-gha` | `verdaccio/verdaccio`<br>Runner.Client (Separate-Verifier) + 3 Jobs | **17 files / 405L**（`streak=3`） | [Fail Run](https://github.com/verdaccio/verdaccio/actions/runs/46825566958) · [Compare](https://github.com/verdaccio/verdaccio/compare/785e58fb12fc...0a7e99ce63f0) | `0.0` / `1.0` / `1.0` |
+| 63 | `volcengine-openviking-2385b6f0-59f4a4ef-6755c8c631-gha` | `volcengine/OpenViking`<br>Runner.Client (Separate-Verifier) | **4 files / 66L** | [Fail Run](https://github.com/volcengine/OpenViking/actions/runs/47338174194) · [Compare](https://github.com/volcengine/OpenViking/compare/2385b6f0a737...59f4a4efd530) | `0.0` / `1.0` / `1.0` |
