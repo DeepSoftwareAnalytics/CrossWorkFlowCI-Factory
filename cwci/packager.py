@@ -2864,6 +2864,11 @@ def cleanup_orphaned_containers(active_keys, grace_sec=180):
             continue
         cid, name, status = parts
         lname = name.lower()
+        if "_hardcigha" in lname:
+            is_stopped = status.lower().startswith(("exited", "dead", "created"))
+            if is_stopped or _container_age_seconds(cid) >= max(grace_sec, 2100):
+                orphans.append((cid, name))
+            continue
         if "__env-" not in lname:
             continue
         prefix = lname.split("__env-", 1)[0]
@@ -3577,7 +3582,9 @@ def execute_locked(task, agent, jobs, cli):
         else:
             eff_max_ver_sec = MAX_VERIFIER_SEC
         _exc_str = str(payload.get("exception") or "").lower()
-        if (ver_sec is not None and ver_sec > eff_max_ver_sec) or ("timed out" in _exc_str or "timeoutexpired" in _exc_str):
+        if (ver_sec is not None and ver_sec > eff_max_ver_sec) or any(
+            k in _exc_str for k in ("timed out", "timeoutexpired", "verifiertimeouterror", "exceeded")
+        ):
             payload["state"] = "verifier_exceeded_15m_budget"
         elif trial.get("finished_at") and not payload["exception"] and reward in (0, 1):
             payload["state"] = "scored"
