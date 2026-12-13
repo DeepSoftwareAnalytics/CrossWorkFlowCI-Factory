@@ -628,6 +628,78 @@ def _stage_node20_on_shared_work(epaths: EnginePaths) -> Path:
     return xdg_data
 
 
+def backfill_external_paths_filter_outputs(
+    repo_dir: Path,
+    norm_out: Path,
+    *,
+    source_git: Path | None = None,
+    sha: str = "",
+) -> None:
+    """Populate dorny/paths-filter outputs when `with.filters` points to an external JSON/YAML file."""
+    import json, re
+    orig_wf_dir = Path(repo_dir) / ".github" / "workflows"
+    if not orig_wf_dir.is_dir() or not Path(norm_out).is_dir():
+        return
+    for nwf in sorted(Path(norm_out).glob("*.y*ml")):
+        owf = orig_wf_dir / nwf.name
+        if not owf.is_file():
+            continue
+        otxt = owf.read_text(encoding="utf-8", errors="replace")
+        if "paths-filter" not in otxt:
+            continue
+        try:
+            odoc = yaml.safe_load(otxt)
+            ndoc = yaml.safe_load(nwf.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            continue
+        if not isinstance(odoc, dict) or not isinstance(ndoc, dict):
+            continue
+        ojobs = odoc.get("jobs") if isinstance(odoc.get("jobs"), dict) else {}
+        njobs = ndoc.get("jobs") if isinstance(ndoc.get("jobs"), dict) else {}
+        dirty = False
+        for jid, oj in ojobs.items():
+            nj = njobs.get(jid)
+            if not isinstance(oj, dict) or not isinstance(nj, dict):
+                continue
+            for ostep in oj.get("steps") or []:
+                if not isinstance(ostep, dict) or "paths-filter" not in str(ostep.get("uses") or ""):
+                    continue
+                sid = str(ostep.get("id") or "").strip()
+                fval = str(((ostep.get("with") or {}).get("filters")) or "").strip().removeprefix("./")
+                if not sid or not fval or "\n" in fval or ":" in fval or ".." in fval.split("/"):
+                    continue
+                fp = (Path(repo_dir) / fval).resolve()
+                fdoc = None
+                try:
+                    if fp.is_file() and fp.is_relative_to(Path(repo_dir).resolve()):
+                        fdoc = yaml.safe_load(fp.read_text(encoding="utf-8", errors="replace"))
+                    elif source_git is not None and sha and Path(source_git).is_dir():
+                        gs = subprocess.run(
+                            ["git", "-C", str(source_git), "show", f"{sha}:{fval}"],
+                            capture_output=True, text=True, timeout=10, check=False,
+                        )
+                        if gs.returncode == 0 and gs.stdout.strip():
+                            fdoc = yaml.safe_load(gs.stdout)
+                except Exception:
+                    continue
+                if not isinstance(fdoc, dict):
+                    continue
+                keys = [k for k in fdoc.keys() if isinstance(k, str) and re.fullmatch(r"[A-Za-z0-9_-]+", k)]
+                if not keys:
+                    continue
+                for nstep in nj.get("steps") or []:
+                    if isinstance(nstep, dict) and str(nstep.get("id") or "").strip() == sid:
+                        lines = [f'echo "{k}=true" >> "$GITHUB_OUTPUT"' for k in keys]
+                        lines.append('echo "any_changed=true" >> "$GITHUB_OUTPUT"')
+                        lines.append(f'echo \'changes={json.dumps(keys)}\' >> "$GITHUB_OUTPUT"')
+                        nstep["run"] = "\n".join(lines) + "\n"
+                        dirty = True
+        if dirty:
+            if True in ndoc and "on" not in ndoc:
+                ndoc["on"] = ndoc.pop(True)
+            nwf.write_text(yaml.safe_dump(ndoc, sort_keys=False), encoding="utf-8")
+
+
 def run_workflows_airgapped(
     repo_dir: Path,
     *,
@@ -684,6 +756,7 @@ def run_workflows_airgapped(
             normalize_local_actions_in_place=True,
             image_env=image_env,
         )
+        backfill_external_paths_filter_outputs(work, norm_out)
 
         wf_dst = norm_out
         if seed_artifacts:

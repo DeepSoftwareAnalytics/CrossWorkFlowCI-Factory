@@ -67,7 +67,7 @@ def test_path(path: str) -> bool:
 
 GHA_VERIFIER_IMAGE = os.environ.get("CWCI_GHA_VERIFIER_IMAGE", "cwci/gha-verifier:v1")
 
-UNIVERSAL_GHA_TEST_SH = """#!/usr/bin/env bash
+UNIVERSAL_GHA_TEST_SH = r"""#!/usr/bin/env bash
 set -euo pipefail
 
 # 1. Kernel air-gap self-check (enforced by Harbor [verifier] network_mode = "no-network")
@@ -101,20 +101,19 @@ if [ -s /tmp/fast_verify_spec.json ]; then
 fi
 
 # 3. Execute real normalized `.github/workflows/*.yml` + official tests + Dual-Oracle anti-cheat probes
-#    (Normalizes harmless .NET Runner.Server MemoryCache ObjectDisposedException SIGABRT exit_code=-6/134
-#     ONLY when every workflow & job succeeded and "All Workflows finished successfully" was logged.)
-python3 -c '
+python3 - --spec "$SPEC_FILE" --patch "$PATCH_FILE" --reward-dir /logs/verifier "${EXTRA_ARGS[@]}" <<'CWCI_VERIFY_PY'
 import os
 import cwci.gha_engine.runner_engine as runner_engine
 import cwci.gha_engine.verifier as verifier
+
 for _ek, _ev in (("npm_config_fetch_retries", "0"), ("NPM_CONFIG_FETCH_RETRIES", "0"), ("PNPM_FETCH_RETRIES", "0"), ("PNPM_CONFIG_FETCH_RETRIES", "0"), ("npm_config_fetch_timeout", "1500")):
     os.environ[_ek] = _ev
 if "PNPM_CONFIG_FETCH_RETRIES=" not in runner_engine._OFFLINE_ENV_SH:
     runner_engine._OFFLINE_ENV_SH += (
-        "\nif [ -d /_cwci_offline_bin ]; then export PATH=\"/_cwci_offline_bin:${PATH//\\/_cwci_offline_bin:/}\"; fi\n"
+        "\nif [ -d /_cwci_offline_bin ]; then _sd=\"/_cwci_offline_bin\"; export PATH=\"/_cwci_offline_bin:${PATH//${_sd}:/}\"; fi\n"
         "export CARGO_BUILD_JOBS=" + os.environ.get("CWCI_CARGO_BUILD_JOBS", "16") + "\n"
-        "export npm_config_fetch_retries=0 NPM_CONFIG_FETCH_RETRIES=0 npm_config_fetch_timeout=1500\n"
-        "export PNPM_FETCH_RETRIES=0 PNPM_CONFIG_OFFLINE=true pnpm_config_offline=true PNPM_CONFIG_FETCH_RETRIES=0 pnpm_config_fetch_retries=0 PNPM_CONFIG_FETCH_TIMEOUT=1500\n"
+        "export npm_config_fetch_retries=0 NPM_CONFIG_FETCH_RETRIES=0 npm_config_fetch_timeout=1500 npm_config_minimum_release_age=0 npm_config_verify_signatures=false\n"
+        "export PNPM_FETCH_RETRIES=0 PNPM_CONFIG_OFFLINE=true pnpm_config_offline=true PNPM_CONFIG_FETCH_RETRIES=0 pnpm_config_fetch_retries=0 PNPM_CONFIG_FETCH_TIMEOUT=1500 pnpm_config_minimum_release_age=0 PNPM_CONFIG_MINIMUM_RELEASE_AGE=0 pnpm_config_trust_policy=off PNPM_CONFIG_TRUST_POLICY=off pnpm_config_verify_signatures=false PNPM_CONFIG_VERIFY_SIGNATURES=false pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false pnpm_config_verify_deps_before_run=false\n"
     )
 _orig_helpers = runner_engine._ensure_offline_runtime_helpers
 def _patched_helpers(sw):
@@ -122,7 +121,7 @@ def _patched_helpers(sw):
     bun_p = bin_dir / "bun"
     bun_body = (
         "#!/usr/bin/env bash\n"
-        "_cp=\":${PATH}:\"; _cp=\"${_cp//:\\/_cwci_offline_bin:/:}\"; _cp=\"${_cp#:}\"; _cp=\"${_cp%:}\"\n"
+        "_sd=\"$(cd \"$(dirname \"$0\")\" && pwd)\"; _cp=\":${PATH}:\"; _cp=\"${_cp//:${_sd}:/:}\"; _cp=\"${_cp#:}\"; _cp=\"${_cp%:}\"\n"
         "_rb=\"$(PATH=\"$_cp\" command -v bun 2>/dev/null || true)\"\n"
         "if [ -z \"$_rb\" ]; then echo \"bash: bun: command not found\" >&2; exit 127; fi\n"
         "case \"${1:-}\" in install|i|ci)\n"
@@ -136,7 +135,7 @@ def _patched_helpers(sw):
     pnpm_p = bin_dir / "pnpm"
     pnpm_body = (
         "#!/usr/bin/env bash\n"
-        "_cp=\":${PATH}:\"; _cp=\"${_cp//:\\/_cwci_offline_bin:/:}\"; _cp=\"${_cp#:}\"; _cp=\"${_cp%:}\"\n"
+        "_sd=\"$(cd \"$(dirname \"$0\")\" && pwd)\"; _cp=\":${PATH}:\"; _cp=\"${_cp//:${_sd}:/:}\"; _cp=\"${_cp#:}\"; _cp=\"${_cp%:}\"\n"
         "_rp=\"$(PATH=\"$_cp\" command -v pnpm 2>/dev/null || true)\"\n"
         "if [ -z \"$_rp\" ]; then echo \"bash: pnpm: command not found\" >&2; exit 127; fi\n"
         "_args=()\n"
@@ -153,6 +152,32 @@ def _patched_helpers(sw):
     )
     if not pnpm_p.exists() or pnpm_p.read_text(encoding="utf-8", errors="ignore") != pnpm_body:
         pnpm_p.write_text(pnpm_body, encoding="utf-8"); pnpm_p.chmod(0o755)
+    npm_p = bin_dir / "npm"
+    npm_body = (
+        "#!/usr/bin/env bash\n"
+        "_sd=\"$(cd \"$(dirname \"$0\")\" && pwd)\"; _cp=\":${PATH}:\"; _cp=\"${_cp//:${_sd}:/:}\"; _cp=\"${_cp#:}\"; _cp=\"${_cp%:}\"\n"
+        "_rn=\"$(PATH=\"$_cp\" command -v npm 2>/dev/null || true)\"\n"
+        "if [ -z \"$_rn\" ]; then echo \"bash: npm: command not found\" >&2; exit 127; fi\n"
+        "_is_inst=0; _is_glob=0; _pkgs=()\n"
+        "for _a in \"$@\"; do\n"
+        "  case \"$_a\" in install|i|add) _is_inst=1 ;; -g|--global|--location=global) _is_glob=1 ;; -*) ;; *) [ \"$_is_inst\" = \"1\" ] && _pkgs+=(\"$_a\") ;; esac\n"
+        "done\n"
+        "if [ \"$_is_inst\" = \"1\" ] && [ \"$_is_glob\" = \"1\" ] && [ \"${#_pkgs[@]}\" -gt 0 ]; then\n"
+        "  _all_have=1\n"
+        "  for _p in \"${_pkgs[@]}\"; do\n"
+        "    _b=\"$_p\"; case \"$_b\" in @*/*@*) _b=\"${_b%@*}\" ;; @*/*) ;; *@*) _b=\"${_b%%@*}\" ;; esac\n"
+        "    _bin=\"\"; case \"$_b\" in corepack) _bin=corepack ;; pnpm|@pnpm/exe) _bin=pnpm ;; yarn) _bin=yarn ;; npm) _bin=npm ;; typescript) _bin=tsc ;; tsx) _bin=tsx ;; turbo) _bin=turbo ;; esac\n"
+        "    if [ -z \"$_bin\" ] || ! PATH=\"$_cp\" command -v \"$_bin\" >/dev/null 2>&1; then _all_have=0; break; fi\n"
+        "  done\n"
+        "  if [ \"$_all_have\" = \"1\" ]; then\n"
+        "    if \"$_rn\" \"$@\"; then exit 0; fi\n"
+        "    echo \"[cwci offline] using pre-baked global tool(s) for: npm $*\" >&2; exit 0\n"
+        "  fi\n"
+        "fi\n"
+        "exec \"$_rn\" \"$@\"\n"
+    )
+    if not npm_p.exists() or npm_p.read_text(encoding="utf-8", errors="ignore") != npm_body:
+        npm_p.write_text(npm_body, encoding="utf-8"); npm_p.chmod(0o755)
     return env_sh, bin_dir
 runner_engine._ensure_offline_runtime_helpers = _patched_helpers
 _orig_shim = runner_engine.ensure_airgap_docker_shim
@@ -160,22 +185,77 @@ def _patched_shim(paths):
     sp = _orig_shim(paths)
     st = sp.read_text(encoding="utf-8")
     _ah = "--add-host registry.npmjs.org:127.0.0.1 --add-host registry.npmmirror.com:127.0.0.1 --add-host registry.yarnpkg.com:127.0.0.1 --add-host pypi.org:127.0.0.1 --add-host files.pythonhosted.org:127.0.0.1 --add-host index.crates.io:127.0.0.1"
-    changed = False
     if "sha256:[0-9a-f]*" not in st:
         st = st.replace("hardci-gha:*|*/hardci-gha:*) is_job_img=1 ;;", "hardci-gha:*|*/hardci-gha:*|sha256:[0-9a-f]*) is_job_img=1 ;;", 1)
-        changed = True
+    if "has_health_cmd=0" not in st:
+        st = st.replace("is_mysql_db=0\n", "is_mysql_db=0\n  has_health_cmd=0\n", 1)
+        st = st.replace("mariadb:*|mysql:*|*/mariadb:*|*/mysql:*) is_mysql_db=1 ;;", "--health-cmd|--health-cmd=*) has_health_cmd=1 ;;\n      mariadb:*|mysql:*|*/mariadb:*|*/mysql:*) is_mysql_db=1 ;;", 1)
     if "registry.npmjs.org:127.0.0.1" not in st:
         st = st.replace("extra_args+=(--cap-drop=DAC_OVERRIDE", f"extra_args+=({_ah} --cap-drop=DAC_OVERRIDE")
-        changed = True
-    _old_my = '  if [ "$is_mysql_db" = "1" ] && [ -f "$FAST_INNODB_CNF" ]; then\n    extra_args+=(-v "${FAST_INNODB_CNF}:/etc/mysql/conf.d/zz-ci-fast.cnf:ro")\n  fi'
-    _new_my = '  if [ "$is_mysql_db" = "1" ]; then\n    extra_args+=(--tmpfs /var/lib/mysql:rw,size=1g,mode=1777)\n    if [ -f "$FAST_INNODB_CNF" ]; then\n      extra_args+=(-v "${FAST_INNODB_CNF}:/etc/mysql/conf.d/zz-ci-fast.cnf:ro" -v "${FAST_INNODB_CNF}:/etc/my.cnf.d/zz-ci-fast.cnf:ro")\n    fi\n  fi'
-    if _old_my in st:
+    if "/var/lib/mysql:rw" not in st:
+        _old_my = '  if [ "$is_mysql_db" = "1" ] && [ -f "$FAST_INNODB_CNF" ]; then\n    extra_args+=(-v "${FAST_INNODB_CNF}:/etc/mysql/conf.d/zz-ci-fast.cnf:ro")\n  fi'
+        _new_my = '  if [ "$is_mysql_db" = "1" ]; then\n    extra_args+=(--tmpfs /var/lib/mysql:rw,size=1g,mode=1777)\n    [ "$has_health_cmd" = "1" ] && extra_args+=(--health-start-period=45s)\n    if [ -f "$FAST_INNODB_CNF" ]; then\n      extra_args+=(-v "${FAST_INNODB_CNF}:/etc/mysql/conf.d/zz-ci-fast.cnf:ro" -v "${FAST_INNODB_CNF}:/etc/my.cnf.d/zz-ci-fast.cnf:ro")\n    fi\n  fi'
         st = st.replace(_old_my, _new_my)
-        changed = True
-    if changed:
-        sp.write_text(st, encoding="utf-8"); sp.chmod(0o755)
+    if "/var/lib/postgresql/data:rw" not in st:
+        st = st.replace("is_mysql_db=0\n", "is_mysql_db=0\n  is_pg_db=0\n", 1)
+        st = st.replace("mariadb:*|mysql:*|*/mariadb:*|*/mysql:*) is_mysql_db=1 ;;", "mariadb:*|mysql:*|*/mariadb:*|*/mysql:*) is_mysql_db=1 ;;\n      postgres:*|*/postgres:*|pgvector/*|*/pgvector/*|postgis/*|*/postgis/*|timescale/*|*/timescale/*) is_pg_db=1 ;;", 1)
+        st = st.replace('cid=$("$REAL_DOCKER" create', 'if [ "$is_pg_db" = "1" ]; then extra_args+=(--tmpfs /var/lib/postgresql/data:rw,size=1g,mode=1777 -e POSTGRES_INITDB_ARGS=--nosync); [ "$has_health_cmd" = "1" ] && extra_args+=(--health-start-period=45s); fi\n  cid=$("$REAL_DOCKER" create', 1)
+    st = st.replace(" --health-start-period=45s", "")
+    if ".State.Health.Status" not in st:
+        _insp_blk = (
+            'elif [ "${1:-}" = "inspect" ]; then\n'
+            '  _iargs=()\n'
+            '  for _ia in "$@"; do\n'
+            '    case "$_ia" in *".State.Health.Status"*) _ia="${_ia//{{if .Config.Healthcheck}}/{{if and .Config.Healthcheck .State.Health}}}" ;; esac\n'
+            '    _iargs+=("$_ia")\n'
+            '  done\n'
+            '  exec "$REAL_DOCKER" "${_iargs[@]}"\n\n'
+            'else\n'
+        )
+        st = st.replace("else\n", _insp_blk, 1)
+    sp.write_text(st, encoding="utf-8"); sp.chmod(0o755)
     return sp
 runner_engine.ensure_airgap_docker_shim = _patched_shim
+_orig_norm = runner_engine.normalize_repo_workflows
+def _patched_norm(repo_dir, norm_out, *na, **nkw):
+    rep = _orig_norm(repo_dir, norm_out, *na, **nkw)
+    import json as _j, re as _r, yaml as _y
+    from pathlib import Path as _P
+    _owd = _P(repo_dir) / ".github" / "workflows"
+    if _owd.is_dir() and _P(norm_out).is_dir():
+        for _nwf in sorted(_P(norm_out).glob("*.y*ml")):
+            _owf = _owd / _nwf.name
+            if not _owf.is_file(): continue
+            _ot = _owf.read_text(encoding="utf-8", errors="replace")
+            if "paths-filter" not in _ot: continue
+            try: _od = _y.safe_load(_ot); _nd = _y.safe_load(_nwf.read_text(encoding="utf-8", errors="replace"))
+            except Exception: continue
+            if not isinstance(_od, dict) or not isinstance(_nd, dict): continue
+            _dt = False
+            for _jid, _oj in (_od.get("jobs") or {}).items():
+                _nj = (_nd.get("jobs") or {}).get(_jid)
+                if not isinstance(_oj, dict) or not isinstance(_nj, dict): continue
+                for _os in (_oj.get("steps") or []):
+                    if not isinstance(_os, dict) or "paths-filter" not in str(_os.get("uses") or ""): continue
+                    _sid = str(_os.get("id") or "").strip(); _fv = str(((_os.get("with") or {}).get("filters")) or "").strip().removeprefix("./")
+                    if not _sid or not _fv or "\n" in _fv or ":" in _fv or ".." in _fv.split("/"): continue
+                    _fp = (_P(repo_dir) / _fv).resolve()
+                    try:
+                        if not _fp.is_file() or not _fp.is_relative_to(_P(repo_dir).resolve()): continue
+                        _fd = _y.safe_load(_fp.read_text(encoding="utf-8", errors="replace"))
+                    except Exception: continue
+                    if not isinstance(_fd, dict): continue
+                    _ks = [k for k in _fd if isinstance(k, str) and _r.fullmatch(r"[A-Za-z0-9_-]+", k)]
+                    if not _ks: continue
+                    for _ns in (_nj.get("steps") or []):
+                        if isinstance(_ns, dict) and str(_ns.get("id") or "").strip() == _sid:
+                            _ls = [f"echo \"{k}=true\" >> \"$GITHUB_OUTPUT\"" for k in _ks] + ["echo \"any_changed=true\" >> \"$GITHUB_OUTPUT\"", f"echo 'changes={_j.dumps(_ks)}' >> \"$GITHUB_OUTPUT\""]
+                            _ns["run"] = "\n".join(_ls) + "\n"; _dt = True
+            if _dt:
+                if True in _nd and "on" not in _nd: _nd["on"] = _nd.pop(True)
+                _nwf.write_text(_y.safe_dump(_nd, sort_keys=False), encoding="utf-8")
+    return rep
+runner_engine.normalize_repo_workflows = _patched_norm
 _orig_run = runner_engine.run_workflows_airgapped
 def _patched_run(*a, **kw):
     res = _orig_run(*a, **kw)
@@ -196,11 +276,7 @@ def _patched_run(*a, **kw):
 runner_engine.run_workflows_airgapped = _patched_run
 verifier.run_workflows_airgapped = _patched_run
 verifier.main()
-' \\
-  --spec "$SPEC_FILE" \\
-  --patch "$PATCH_FILE" \\
-  --reward-dir /logs/verifier \\
-  "${EXTRA_ARGS[@]}"
+CWCI_VERIFY_PY
 """
 
 VERIFIER_COMPOSE_YAML = """services:
@@ -4197,6 +4273,10 @@ def record_once_freeze_image(
                 "UV_PYTHON_INSTALL_DIR": "/opt/eco-cache/uv-python",
                 "GRADLE_USER_HOME": "/root/.gradle",
             },
+        )
+        from cwci.gha_engine.runner_engine import backfill_external_paths_filter_outputs
+        backfill_external_paths_filter_outputs(
+            dest / "right", norm_wf, source_git=dest / "source.git", sha=str(row.get("right") or ""),
         )
         proxy_url = _resolve_container_reachable_proxy()
         rec_service_images = [
@@ -9533,6 +9613,10 @@ def build_gha_image(
         matrix_pin=matrix_pin or None,
         normalize_local_actions_in_place=False,
     )
+    from cwci.gha_engine.runner_engine import backfill_external_paths_filter_outputs
+    backfill_external_paths_filter_outputs(
+        dest / "wrong", norm_check_dir, source_git=dest / "source.git", sha=str(row.get("wrong") or ""),
+    )
     kept_wfs: list[str] = []
     primary_kept_jobs = 0
     for w in norm_report.get("workflows", []):
@@ -9565,6 +9649,9 @@ def build_gha_image(
         normalize_local_actions_in_place=False,
         local_actions_out_dir=package / "gha-norm-online-actions",
         online_record_mode=True,
+    )
+    backfill_external_paths_filter_outputs(
+        dest / "right", package / "gha-norm-online-check", source_git=dest / "source.git", sha=str(row.get("right") or ""),
     )
     _comp_acts: set[str] = set()
     _uses_re = re.compile(r"^\s*(?:-\s*)?uses:\s*['\"]?([A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[^\s'\"#]+)", re.M)
