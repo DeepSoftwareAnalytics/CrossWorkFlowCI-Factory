@@ -1629,3 +1629,14 @@ origin/main 与双机代码均为 5adc40e。双机各 284 项单测全部通过�
 - 2026-12-11 17:41:58 UTC+08:00 | remote inngest/inngest-js@17c8180b..9b0126e1 | filtered_out | repair=2 feasible=False | inngest-inngest-js-17c8180b-9b0126e1-6b22ce53d0-gha nop_offline_env_error nop=0.0 oracle=0.0
 - 2026-12-11 17:41:58 UTC+08:00 | remote agentscope-ai/AgentTeams@4e829062..6ee1d442 | filtered_out | repair=1 feasible=False | agentscope-ai-agentteams-4e829062-6ee1d442-fdaa7cf86c-gha oracle_unexpected_reward nop=0.0 oracle=0.0
 - 2026-12-11 17:41:58 UTC+08:00 | remote Fei-Craft/DS-Bot@ac3c2fe8..6607882a | filtered_out | repair=None feasible=None | fei-craft-ds-bot-ac3c2fe8-6607882a-9823c5c6cf-gha nop_offline_env_error nop=0.0 oracle=0.0
+
+## 2026-12-13 19:17 CST 起：第 26 题终验、候选供给与验收回执修复
+
+- 双机分别实数统计 harbor_tasks/*/task.toml，均为 56。3x-ui 的远端三个 verifier/gha_verdict.json 均为 PASS、reward=1.0：nolog 于 12 月 9 日结束（47 步），wfonly 与 offline_log 均于 12 月 11 日结束。该题的三项成绩为 1/1/1。
+- 19:17 初始快照：本地构建 1/4，远端 2/2，Gate C 双机均放行。原始 build_ready 为 551/505，尚无构建状态但有 sources_ready 的为 167/85，pending_causal_review 均为 0。本地 32 份未建候选处于 source_error。已成镜像且最新回执为三类可修故障、尚无当前指纹方案的候选有 4/15 份，此数尚未按 model-build 分片筛选。复核前的 v976 快速构建池还受运行分片和重型槽位上限约束；巡检期间主线另有 0716c11 更新快慢分类及已备源码调度。按现场配置执行。
+- 19:17–19:23 取样，滚动 24 小时内按实际 admission.json 文件去重：本地 21 份，accepted 4、nop_offline_env_error 4、oracle_unexpected_reward 9、其余 4；远端 74 份，分别为 4、5、37、28。每端的 accepted 是验收次数，跨机不据此累加发布数。原始远端目录数会将 4 个 accepted 计成 6 个。
+- e7eb3a3 修复构建隔离阈值、评测执行错误熔断及仓库失败优先级中的重复计数。原逻辑将热修复后的包键符号链接重复作为独立验收计数；按实际配置的 4 次隔离阈值回算，本地 2 对、远端 6 对候选仅因别名跨过阈值。不同轮的实际失败继续独立计数。
+- Turnstone 的三条离线路径解析为一份物理回执。时间线显示 nop 在 oracle 的 alembic 补暖前已结束，admission 却标注为补暖后的 sha256:dc2a667f…。该最终镜像在独立 --network=none 容器内，用 --no-index 从 /opt/wheels 成功取得 alembic-1.20.1，满足 >=1.14。该指纹已被后续构建状态替代。
+- 544a95a 为 pip 薄层修复增加按完整版本约束的本地缓存验证；必需包无法解析时保留原标签。87ef360 使新镜像独立运行 nop 和 oracle，对历史包键别名使用新的对照目录，只跨代保留热修复次数，并防止旧镜像的热修复改写已被替换的构建回执。
+- 本次相关三个回归用例双机通过。本地全量 330 项，308 通过、19 个断言失败、3 个执行错误；基线 288787f 为 328 项，306 通过，22 个非通过用例的名称及失败类别一致。未修改这些基线用例的预期。
+- 按发布目录逐题，在两端现存的正式 evidence 目录找到 55/56 道题的 accepted 回执（本地 26、远端 29）；当前目录未覆盖 faker-js/faker。已找到的回执中，cfonts（4afba60c9b）有一份 nop 结束时间早于最终镜像的最后一次热修复。已从远端归档恢复该发布镜像到本地采集环境做独立复验，指定完整 sha256:ba39a04ea014a14243b03b54910a9152ef75af44fb327824cbe450b7c0baa2a4，复验保留 testing.yml 的 test 与 lint。远端全量单测 330 项，311 通过、16 个断言失败、3 个执行错误，0716c11 原始基线为 328 项、同样 19 个非通过项。
