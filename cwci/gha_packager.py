@@ -6507,6 +6507,16 @@ def build_gha_incremental_overlay(
             ["docker", "exec", cname, "bash", "-c", "\n".join(script_lines)],
             stdout=log, stderr=subprocess.STDOUT, check=False, timeout=timeout_sec,
         )
+        # Warm commands are best effort. Require pip to resolve each reported
+        # missing distribution from the same wheel directory before retagging.
+        required = repair_spec.get("verify_pip_requirements")
+        if required:
+            subprocess.run(
+                ["docker", "exec", cname, "python3", "-m", "pip", "--isolated",
+                 "--disable-pip-version-check", "download", "--no-index", "--no-deps",
+                 "--find-links=/opt/wheels", "--dest=/tmp/cwci-wheel-probe", *required],
+                stdout=log, stderr=subprocess.STDOUT, check=True, timeout=60,
+            )
         alive_chk = subprocess.run(
             ["docker", "inspect", "-f", "{{.State.Running}} {{.State.OOMKilled}}", cname],
             capture_output=True, text=True, timeout=15,
@@ -7145,6 +7155,15 @@ DETERMINISTIC_CMD_APT_MAP: dict[str, str] = {
 }
 
 
+def _missing_pip_requirements(ci_log: str) -> list[str]:
+    return sorted({
+        requirement.rstrip(",")
+        for requirement in re.findall(
+            r"No matching distribution found for[ \t]+([A-Za-z0-9][A-Za-z0-9_.\[\]>=<~!+,*-]*)", ci_log
+        )
+    })[:12]
+
+
 def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str], str]:
     """Zero-LLM rule-based extraction of missing Ubuntu 24.04 `-dev` libs / CLI tools from verifier logs."""
     if not ci_log:
@@ -7664,16 +7683,10 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         if go_deep_cmd not in cmds:
             cmds.append(go_deep_cmd)
             reasons.append("go:deep-multimodule-download")
-    missing_py_wheels = sorted({
-        m.group(1).strip()
-        for pat in (
-            r"No matching distribution found for\s+([A-Za-z0-9_.\[\]>=<~!-]+)",
-            r"(?:error|cause):\s+Failed to download\s+`([A-Za-z0-9_.-]+==[A-Za-z0-9_.-]+)`",
-            r"Because\s+([A-Za-z0-9_.-]+)\s+was not found in the cache",
-        )
-        for m in re.finditer(pat, ci_log)
-        if m.group(1).strip() and not m.group(1).strip().startswith("-")
-    })[:12]
+    missing_py_wheels = sorted(set(_missing_pip_requirements(ci_log)).union(
+        re.findall(r"(?:error|cause):\s+Failed to download\s+`([A-Za-z0-9][A-Za-z0-9_.-]*==[A-Za-z0-9_.-]+)`", ci_log),
+        re.findall(r"Because\s+([A-Za-z0-9][A-Za-z0-9_.-]*)\s+was not found in the cache", ci_log),
+    ))[:12]
     if missing_py_wheels:
         q_wheels = " ".join(shlex.quote(w) for w in (missing_py_wheels + ["hatchling", "setuptools", "wheel", "filelock", "editables", "pathspec", "pluggy", "packaging", "trove-classifiers"]))
         py_wheel_cmd = (
@@ -7924,6 +7937,7 @@ def try_inline_eval_hot_repair(
             row_stub = {"repository": repo, "wrong": wrong, "right": right}
             thin_spec = {
                 "tools": tools,
+                "verify_pip_requirements": _missing_pip_requirements(ci_log),
                 "extra_apt_packages": apts,
                 "extra_build_cmds": cmds,
                 "extra_env": {},

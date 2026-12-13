@@ -3809,6 +3809,36 @@ jobs:
             df = (ctx / "Dockerfile").read_text(encoding="utf-8")
             self.assertIn("/opt/eco-cache/bun/bun /usr/local/bin/bun", df)
 
+    def test_missing_wheel_blocks_inline_retag(self):
+        log = "ERROR: No matching distribution found for chromadb<2,>=1.5.4"
+        required = gha_packager._missing_pip_requirements(log)
+        self.assertEqual(required, ["chromadb<2,>=1.5.4"])
+        _, warm, _ = gha_packager._deterministic_missing_dep_repair(log)
+        self.assertTrue(any(required[0] in cmd for cmd in warm))
+        with tempfile.TemporaryDirectory() as td:
+            tar = Path(td) / "fault.tar"
+            tar.touch()
+            commands = []
+
+            def run(argv, **kwargs):
+                commands.append(argv)
+                if "--find-links=/opt/wheels" in argv:
+                    self.assertIn("--no-index", argv)
+                    self.assertEqual(argv[-1], required[0])
+                    self.assertTrue(kwargs["check"])
+                    raise subprocess.CalledProcessError(1, argv)
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            with patch.object(gha_packager, "_resolve_gha_stage_work_root", return_value=Path(td)), \
+                 patch.object(gha_packager, "_resolve_container_reachable_proxy", return_value=""), \
+                 patch.object(subprocess, "run", side_effect=run):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    gha_packager.build_gha_incremental_overlay(
+                        {"repository": "owner/example", "right": "abcdef"}, tar, "old", "new",
+                        {"verify_pip_requirements": required}, None,
+                    )
+            self.assertFalse(any(argv[:2] == ["docker", "commit"] for argv in commands))
+
     def test_v766_zero_llm_deterministic_missing_dep_repair(self) -> None:
         from cwci import gha_packager
 
