@@ -2560,9 +2560,11 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                     has_any_sib_eligible = prefer_warm_sib and any(
                         sibling_ready_cache.get(x[0]["repository"]) for x in eligible_now
                     )
+                    small_build_prio = os.environ.get("CWCI_SMALL_IMAGE_000_PRIORITY", "1").strip().lower() not in ("0", "false", "no")
                     return (
                         active_repos.get(repo_name, 0) >= repo_cap,
                         bool(item[5]),
+                        bool(is_heavy) if (small_build_prio and has_fast_pending) else False,
                         (not has_warm_sib) if has_any_sib_eligible else False,
                         priority_000_ladder,
                         min_cat_active > 0 if (cats and not allow_dual_warm_chain and not is_pure_000) else False,
@@ -3991,8 +3993,9 @@ def run_eval_queue(cli, follow, workers=6):
                 0,
                 min(max(1, effective_workers), int(throttle.get("max_slow_eval_slots", default_slow_eval))),
             )
-            small_first = bool(throttle.get("small_images_first", False))
-            max_fast_gb = float(throttle.get("max_fast_image_gb", 11.0) or 11.0)
+            _def_small_first = os.environ.get("CWCI_SMALL_IMAGE_000_PRIORITY", "1").strip().lower() not in ("0", "false", "no")
+            small_first = bool(throttle.get("small_images_first", _def_small_first))
+            max_fast_gb = float(throttle.get("max_fast_image_gb", 4.5) or 4.5)
 
             def _task_img_gb(tdir: Path) -> float:
                 if not img_size_gb_map:
@@ -4083,8 +4086,9 @@ def run_eval_queue(cli, follow, workers=6):
                 proven_zero_set = proven_zero_reward_repos()
                 candidates.sort(key=lambda item: (
                     not _sibling_started(item),
-                    int(_task_img_gb(Path(item[4])) > 4.5) if small_first else 0,
+                    (0 if _task_img_gb(Path(item[4])) <= 2.5 else (1 if _task_img_gb(Path(item[4])) <= max_fast_gb else 2)) if small_first else 0,
                     round(_task_img_gb(Path(item[4])), 1) if small_first else 0.0,
+                    int(_task_build_elapsed_sec(Path(item[4]), default_sec=300.0) // 120) if small_first else 0,
                     _small_000_eval_rank(Path(item[4])) if small_first else 0,
                     2 if auditor.HEAVY_GUI_ELECTRON_TRAP_RE.search(item[0]) else (0 if (_has_sidecar_svc(Path(item[4])) or auditor.CLEAN_ENV_000_PROVEN_OR_SIBLING_RE.search(item[0])) else 1),
                     not _has_sidecar_svc(Path(item[4])),
