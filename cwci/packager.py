@@ -2692,32 +2692,38 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                     prio_gpr = os.environ.get("CWCI_PRIORITIZE_GO_PY_RUST", "1").strip().lower() not in ("0", "false", "no")
                     _eco_key = f"_eco_{repo_name}_{r.get('wrong','')[:8]}"
                     if _eco_key not in sibling_ready_cache:
-                        _has_pnpm_b, _has_gp_b, _has_rs_b = False, False, False
+                        _has_pnpm_b, _has_js_b, _has_gp_b, _has_rs_b = False, False, False, False
                         _wdir = dest_for_sig / "wrong"
                         if _wdir.is_dir():
                             _has_pnpm_b = (_wdir / "pnpm-lock.yaml").is_file() or (_wdir / "pnpm-workspace.yaml").is_file()
+                            _has_js_b = _has_pnpm_b or (_wdir / "package.json").is_file()
                             _has_gp_b = any((_wdir / _fn).is_file() for _fn in ("go.mod", "pyproject.toml", "uv.lock", "requirements.txt", "setup.py"))
                             _has_rs_b = (_wdir / "Cargo.toml").is_file()
-                        if not (_has_pnpm_b or _has_gp_b or _has_rs_b) and (dest_for_sig / "source.git").is_dir():
+                        if not (_has_pnpm_b or _has_gp_b or _has_rs_b or _has_js_b) and (dest_for_sig / "source.git").is_dir():
                             try:
                                 _ls = set(subprocess.run(
                                     ["git", "-C", str(dest_for_sig / "source.git"), "ls-tree", "--name-only", str(r.get("wrong", "HEAD"))],
                                     capture_output=True, text=True, timeout=5,
                                 ).stdout.splitlines())
                                 _has_pnpm_b = "pnpm-lock.yaml" in _ls or "pnpm-workspace.yaml" in _ls
+                                _has_js_b = _has_pnpm_b or "package.json" in _ls
                                 _has_gp_b = bool(_ls & {"go.mod", "pyproject.toml", "uv.lock", "requirements.txt", "setup.py"})
                                 _has_rs_b = "Cargo.toml" in _ls
                             except Exception:
                                 pass
+                        # Tier 0: Warm-sibling proven repos OR pure Go / pure Python (zero JS frontend mud)
+                        # Tier 1: Go/Python with auxiliary JS OR light standalone TS/Node
+                        # Tier 2: pnpm / heavier JS
                         sibling_ready_cache[_eco_key] = (
-                            2 if (_has_pnpm_b and not _has_gp_b) else (0 if (_has_gp_b or (_has_rs_b and has_warm_sib)) else 1)
+                            0 if (has_warm_sib or (_has_gp_b and not _has_js_b))
+                            else (1 if (_has_gp_b or not _has_pnpm_b) else 2)
                         )
                     build_eco_tier = sibling_ready_cache[_eco_key] if prio_gpr else 0
                     is_rescue_priority = int(r.get("kickoff_priority", 1000) or 1000) < 0
                     in_own_shard = pair_in_runtime_shard(r, hard_policy)
                     return (
                         active_repos.get(repo_name, 0) >= repo_cap,
-                        not in_own_shard and not is_rescue_priority and not has_warm_sib and priority_000_ladder > 1,
+                        not in_own_shard and not is_rescue_priority and not has_warm_sib and build_eco_tier > 0 and priority_000_ladder > 1,
                         bool(item[5]),
                         build_eco_tier,
                         not is_rescue_priority,
@@ -3952,7 +3958,7 @@ def run_eval_queue(cli, follow, workers=6):
                         "solution/solve.sh", "solution/reference.patch")):
                     continue
                 from cwci.publisher import is_single_job_non_sidecar_task
-                if os.environ.get("CWCI_BLOCK_SINGLE_REQUIRED_JOB", "1") == "1" and is_single_job_non_sidecar_task(task):
+                if os.environ.get("CWCI_BLOCK_SINGLE_REQUIRED_JOB", "0") == "1" and is_single_job_non_sidecar_task(task):
                     reclaimable.append((cfg, cfg["image"], False))
                     continue
                 if os.environ.get("CWCI_ENFORCE_FINAL_COMMIT_SOURCE_GATE", "1") != "0" and pair[0] and pair[1] and pair[2]:

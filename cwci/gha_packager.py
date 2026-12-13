@@ -2681,7 +2681,7 @@ def _is_future_unreleased_runtime(dim_key: str, val: Any) -> bool:
         m = re.match(r"^v?(\d+)\b", s)
         if m and int(m.group(1)) >= 25:
             return True
-    if "python" in k:
+    if "python" in k or k in ("py", "py-version", "py_version", "pyver"):
         m = re.match(r"^3\.(\d+)\b", s)
         if m and int(m.group(1)) >= 14:
             return True
@@ -2698,7 +2698,7 @@ def _pick_representative_linux_matrix_val(dim_key: str, vals: list[Any]) -> Any:
     prefs: tuple[str, ...] = ()
     if k in ("os", "runs-on", "runs_on", "runner", "platform"):
         prefs = ("ubuntu-24.04", "ubuntu-latest", "ubuntu-22.04", "linux")
-    elif "python" in k:
+    elif "python" in k or k in ("py", "py-version", "py_version", "pyver"):
         prefs = ("3.12", "3.11", "3.10", "3.13")
     elif "php" in k:
         prefs = ("8.3", "8.2", "8.1")
@@ -2743,9 +2743,11 @@ def _dual_type_matrix_pin(pin_map: dict[str, list[Any]] | None) -> dict[str, lis
 
 
 _PURE_RUNTIME_VERSION_AXIS_RE = re.compile(
-    r"^(?:go(?:-?version)?|python(?:-?version)?|node(?:-?version)?|ruby(?:-?version)?|"
-    r"java(?:-?version)?|jdk(?:-?version)?|php(?:-?version)?|dotnet(?:-?version)?|"
-    r"elixir(?:-?version)?|otp(?:-?version)?|os|runner|ubuntu|fips)$",
+    r"^(?:go(?:lang)?(?:[-_]?ver(?:sion)?)?|py(?:thon)?(?:[-_]?ver(?:sion)?)?|"
+    r"node(?:js)?(?:[-_]?ver(?:sion)?)?|ruby(?:[-_]?ver(?:sion)?)?|"
+    r"java(?:[-_]?ver(?:sion)?)?|jdk(?:[-_]?ver(?:sion)?)?|php(?:[-_]?ver(?:sion)?)?|"
+    r"dotnet(?:[-_]?ver(?:sion)?)?|elixir(?:[-_]?ver(?:sion)?)?|otp(?:[-_]?ver(?:sion)?)?|"
+    r"rust(?:[-_]?ver(?:sion)?)?|toolchain|os|runs[-_]?on|runner|platform|ubuntu|fips)$",
     re.I,
 )
 
@@ -2887,19 +2889,15 @@ def extract_auto_matrix_pin(
                                     rep_val = xv
                                     break
                         # Anti-dilution Guardrail #2: version-specific failure -> keep failed version + primary!
+                        # Otherwise align 100% with ci-bench-test v2 (e.g. uvicorn-config-ci & gorm-multidb-migration):
+                        # pin pure runtime-version axes to 1 primary LTS version even on single-job tasks.
                         is_version_specific_bug = 0 < len(matched) < len(lvals)
-                        if is_version_specific_bug or not has_multi_gate_topology:
-                            chosen = list(matched[:2]) if matched else [rep_val]
-                            if is_version_specific_bug and rep_val not in chosen and len(chosen) < 2:
+                        if is_version_specific_bug:
+                            chosen = list(matched[:2])
+                            if rep_val not in chosen and len(chosen) < 2:
                                 chosen.append(rep_val)
-                            if not has_multi_gate_topology and len(chosen) < 2 and len(lvals) >= 2:
-                                for xv in lvals:
-                                    if xv not in chosen:
-                                        chosen.append(xv)
-                                        break
                             max_keep = 2
                         else:
-                            # All runtime versions failed identically & multi-gate topology already exists -> pin 1 primary version (ci-bench-test v2)
                             chosen = [rep_val]
                             max_keep = 1
                         prev = pins.get(mk, [])
@@ -2907,7 +2905,7 @@ def extract_auto_matrix_pin(
                             if item not in prev and len(prev) < max_keep:
                                 prev.append(item)
                         pins[mk] = prev
-            elif isinstance(matrix.get("include"), list) and len(matrix["include"]) > 2:
+            elif isinstance(matrix.get("include"), list) and len(matrix["include"]) >= 2:
                 linux_inc = []
                 for entry in matrix["include"]:
                     if not isinstance(entry, dict):
@@ -2916,19 +2914,49 @@ def extract_auto_matrix_pin(
                     if NON_LINUX_RE.search(blob_vals) or NON_X64_RE.search(blob_vals):
                         continue
                     linux_inc.append(entry)
-                if len(linux_inc) > 2:
-                    matched_inc = []
-                    for entry in linux_inc:
-                        score = sum(
-                            1 for v in entry.values()
-                            if str(v).strip() and str(v).strip().lower() in hist_blob
-                        )
-                        if score > 0:
-                            matched_inc.append((score, entry))
-                    matched_inc.sort(key=lambda x: -x[0])
-                    chosen_inc = [e for _, e in matched_inc[:2]] if matched_inc else [linux_inc[0]]
-                    if "include" not in pins:
-                        pins["include"] = chosen_inc
+                non_future_inc = [
+                    entry for entry in linux_inc
+                    if not any(_is_future_unreleased_runtime(str(ek), ev) for ek, ev in entry.items())
+                    and not re.search(r"\b3\.1[4-9]\b", " ".join(str(v) for v in entry.values()))
+                ]
+                if non_future_inc:
+                    linux_inc = non_future_inc
+                if len(linux_inc) >= 1:
+                    all_keys = {str(k).strip() for e in linux_inc for k in e.keys()}
+                    _aux_label_re = re.compile(r"^(?:name|label|title|desc|description|experimental|allow[-_]?failure|cov(?:erage)?|toxenv)$", re.I)
+                    has_func_inc_key = any(
+                        not _PURE_RUNTIME_VERSION_AXIS_RE.match(k) and not _aux_label_re.match(k)
+                        for k in all_keys
+                    )
+                    if has_func_inc_key:
+                        if len(linux_inc) < len(matrix["include"]) and "include" not in pins:
+                            pins["include"] = linux_inc
+                    else:
+                        def _inc_lts_rank(entry: dict[str, Any]) -> tuple[int, int]:
+                            b = " ".join(str(v).lower() for v in entry.values())
+                            for idx, tok in enumerate(("3.12", "3.11", "3.13", "3.10", "20", "22", "1.23", "1.22", "stable", "ubuntu-24.04", "ubuntu-latest")):
+                                if re.search(rf"(?<![0-9.]){re.escape(tok)}(?![0-9.])", b):
+                                    return (0, idx)
+                            return (1, 0)
+                        matched_inc = []
+                        for entry in linux_inc:
+                            score = sum(
+                                1 for v in entry.values()
+                                if str(v).strip() and str(v).strip().lower() in hist_blob
+                            )
+                            if score > 0:
+                                matched_inc.append((score, entry))
+                        is_ver_spec_inc = 0 < len(matched_inc) < len(linux_inc)
+                        if is_ver_spec_inc:
+                            matched_inc.sort(key=lambda x: -x[0])
+                            chosen_inc = [matched_inc[0][1]]
+                            best_lts = sorted(linux_inc, key=_inc_lts_rank)[0]
+                            if best_lts not in chosen_inc:
+                                chosen_inc.append(best_lts)
+                        else:
+                            chosen_inc = [sorted(linux_inc, key=_inc_lts_rank)[0]]
+                        if "include" not in pins:
+                            pins["include"] = chosen_inc
 
     return _dual_type_matrix_pin(pins)
 

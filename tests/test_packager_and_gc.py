@@ -1986,6 +1986,33 @@ jobs:
                 self.assertIn("oldstable", pins_ver.get("go-version") or [])
                 self.assertEqual(len(pins_ver.get("go-version") or []), 2)
 
+                # ci-bench-test v2 alignment: single-job `python_version` (underscore + 3.14) and 2-item `include` pin to 1 LTS (3.12 / 3.11)
+                (wfd / "py_single.yml").write_text(
+                    "on: push\njobs:\n  tests:\n    runs-on: ubuntu-latest\n"
+                    "    strategy:\n      matrix:\n        python_version: ['3.11', '3.12', '3.13', '3.14']\n"
+                    "    steps: [{run: pytest}]\n",
+                    encoding="utf-8",
+                )
+                pins_py1 = gha_packager.extract_auto_matrix_pin(
+                    td_p, ["py_single.yml"], {"py_single.yml": ["tests"]},
+                    [{"target_job": {"name": "tests (3.12)"}}],
+                )
+                self.assertIn("3.12", pins_py1.get("python_version") or [])
+                self.assertNotIn("3.14", pins_py1.get("python_version") or [])
+                (wfd / "py_inc.yml").write_text(
+                    "on: push\njobs:\n  tests:\n    runs-on: ubuntu-latest\n"
+                    "    strategy:\n      matrix:\n        include:\n"
+                    "          - {label: 'min 3.11', python_version: '3.11'}\n"
+                    "          - {label: 'latest 3.14', python_version: '3.14'}\n"
+                    "    steps: [{run: pytest}]\n",
+                    encoding="utf-8",
+                )
+                pins_inc = gha_packager.extract_auto_matrix_pin(
+                    td_p, ["py_inc.yml"], {"py_inc.yml": ["tests"]}, [],
+                )
+                self.assertEqual(len(pins_inc.get("include") or []), 1)
+                self.assertEqual(pins_inc["include"][0]["python_version"], "3.11")
+
                 # Target-job-only fast `nop` keeps `unit-test` + `needs: detect-changes` and skips `check` + `aux.yml`
                 task_demo = td_p / "demo-gha"
                 task_demo.mkdir()
