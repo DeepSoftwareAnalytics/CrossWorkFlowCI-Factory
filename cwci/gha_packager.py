@@ -6413,8 +6413,9 @@ def build_gha_incremental_overlay(
             else:
                 script_lines.append("timeout 90 apt-get -o Acquire::http::Proxy=false -o Acquire::https::Proxy=false -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=15 -o Acquire::Retries=2 update -qq >/dev/null 2>&1 || true")
         for cmd_str in extra_cmds:
-            script_lines.append(f"(cd /tmp/inc_work && timeout 300 bash -c {shlex.quote(cmd_str)}) || true")
-            script_lines.append(f"if [ -d /tmp/inc_work_right ]; then (cd /tmp/inc_work_right && timeout 300 bash -c {shlex.quote(cmd_str)}) || true; fi")
+            script_lines.append(f"(cd /tmp/inc_work && timeout 110 bash -c {shlex.quote(cmd_str)}) || true")
+            if "/tmp/inc_work" not in cmd_str and "pip download -d /opt/wheels" not in cmd_str and "apt-get " not in cmd_str:
+                script_lines.append(f"if [ -d /tmp/inc_work_right ]; then (cd /tmp/inc_work_right && timeout 90 bash -c {shlex.quote(cmd_str)}) || true; fi")
         script_lines.extend([
             "mkdir -p /opt/eco-cache/uv /root/.cache && ln -sfn /opt/eco-cache/uv /root/.cache/uv 2>/dev/null || true",
             "for pcache in /opt/pip-cache /root/.cache/pip /opt/eco-cache/uv; do",
@@ -7232,17 +7233,20 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         or "uv sync" in ci_log
         or "files.pythonhosted.org" in ci_log
     ):
-        req_pys = sorted({f"3.{m.group(1)}" for m in re.finditer(r"-cp3(\d{1,2})-", ci_log) if 9 <= int(m.group(1)) <= 14})
+        req_pys = sorted(
+            {f"3.{m.group(1)}" for m in re.finditer(r"-cp3(\d{1,2})-", ci_log) if 9 <= int(m.group(1)) <= 14}
+            | {m.group(1) for m in re.finditer(r"cpython-(3\.\d{1,2}(?:\.\d{1,2})?)-", ci_log)}
+        )
         py_loop_sh = ""
         if req_pys:
             py_str = " ".join(req_pys)
             py_loop_sh = (
                 f" && for _rpv in {py_str}; do "
-                "(UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python timeout 120 uv python install \"$_rpv\" || true); "
-                "for _ul in $(find /tmp/inc_work -maxdepth 4 \\( -name uv.lock -o -name pyproject.toml \\) -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 6); do "
+                "(UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python timeout 90 uv python install \"$_rpv\" || true); "
+                "for _ul in $(find /tmp/inc_work -maxdepth 4 \\( -name uv.lock -o -name pyproject.toml \\) -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 4); do "
                 "(cd \"$(dirname \"$_ul\")\" && ("
-                "UV_PROJECT_ENVIRONMENT=\"/tmp/_uv_inc_${_rpv}\" UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 180 uv sync --python \"$_rpv\" --all-packages --all-extras --all-groups --no-install-project || true; "
-                "UV_PROJECT_ENVIRONMENT=\"/tmp/_uv_inc_${_rpv}\" UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 180 uv sync --python \"$_rpv\" --all-packages --only-dev --no-install-project || true; "
+                "UV_PROJECT_ENVIRONMENT=\"/tmp/_uv_inc_${_rpv}\" UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 90 uv sync --python \"$_rpv\" --all-packages --all-extras --all-groups --no-install-project || "
+                "UV_PROJECT_ENVIRONMENT=\"/tmp/_uv_inc_${_rpv}\" UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 90 uv sync --python \"$_rpv\" --no-install-project || true; "
                 "rm -rf \"/tmp/_uv_inc_${_rpv}\")); done; done"
             )
         uv_warm_cmd = (
@@ -7250,12 +7254,10 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
             "([ -d /root/.cache/uv ] && [ ! -L /root/.cache/uv ] && cp -an /root/.cache/uv/. /opt/eco-cache/uv/ 2>/dev/null || true; "
             "[ ! -L /root/.cache/uv ] && rm -rf /root/.cache/uv || true) && "
             "ln -sfn /opt/eco-cache/uv /root/.cache/uv && "
-            "for _ul in $(find /tmp/inc_work -maxdepth 4 \\( -name uv.lock -o -name pyproject.toml \\) -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 8); do "
+            "for _ul in $(find /tmp/inc_work -maxdepth 4 \\( -name uv.lock -o -name pyproject.toml \\) -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 4); do "
             "(cd \"$(dirname \"$_ul\")\" && ("
-            "UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 180 uv sync --all-packages --all-extras --all-groups --no-install-project || "
-            "UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 180 uv sync --all-packages --only-dev --no-install-project || "
-            "UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 180 uv sync --dev --frozen --no-install-project || "
-            "UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 180 uv sync || true)) && rm -rf \"$(dirname \"$_ul\")/.venv\" 2>/dev/null || true; done"
+            "UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 90 uv sync --all-packages --all-extras --all-groups --no-install-project || "
+            "UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 60 uv sync --dev --frozen --no-install-project || true)) && rm -rf \"$(dirname \"$_ul\")/.venv\" 2>/dev/null || true; done"
             + py_loop_sh
         )
         if uv_warm_cmd not in cmds:
