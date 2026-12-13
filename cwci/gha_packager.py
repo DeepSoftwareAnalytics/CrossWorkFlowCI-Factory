@@ -5149,10 +5149,14 @@ echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitiz
                     pwf_doc = load_workflow((dest / "right" / ".github" / "workflows" / pwf).read_bytes()) if (dest / "right" / ".github" / "workflows" / pwf).is_file() else {}
                     p_disp = str(pwf_doc.get("name") or pwf)
                     wf_failed = False
+                    seen_wf_done = False
                     for ln in rc_txt.splitlines():
                         if "Workflow " in ln and "Completed with Status:" in ln and (pwf in ln or p_disp in ln):
+                            seen_wf_done = True
                             if "Status: Succeeded" not in ln:
                                 wf_failed = True
+                    if not seen_wf_done:
+                        wf_failed = True
                     if wf_failed:
                         opt_jids = set((optional_siblings or {}).get(pwf) or ())
                         all_wf_jobs = (pwf_doc.get("jobs") or {}) if isinstance(pwf_doc, dict) else {}
