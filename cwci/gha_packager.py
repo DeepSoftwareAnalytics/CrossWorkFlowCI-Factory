@@ -9749,6 +9749,22 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
                             _matched.add(_jid)
                     if not _matched:
                         continue
+                    if len(_matched) >= 2 and isinstance(_yjobs, dict):
+                        _pure_aggs: set[str] = set()
+                        for _mjid in list(_matched):
+                            _mjdef = _yjobs.get(_mjid)
+                            if not isinstance(_mjdef, dict) or not _mjdef.get("needs"):
+                                continue
+                            _msteps = _mjdef.get("steps") if isinstance(_mjdef.get("steps"), list) else []
+                            _has_checkout = any(
+                                isinstance(_st, dict) and "checkout" in str(_st.get("uses") or "").lower()
+                                for _st in _msteps
+                            )
+                            _mif = str(_mjdef.get("if") or "").lower()
+                            if not _has_checkout and ("always()" in _mif or re.search(r"\b(?:gate|required|summary|all[-_ ]?green|enforce|decide)\b", f"{_mjid} {_mjdef.get('name','')}", re.I)):
+                                _pure_aggs.add(_mjid)
+                        if _pure_aggs and len(_matched - _pure_aggs) >= 1:
+                            _matched -= _pure_aggs
                     _clos = set(_matched)
                     _q = list(_matched)
                     while _q:
