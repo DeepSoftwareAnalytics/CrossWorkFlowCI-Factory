@@ -322,6 +322,17 @@ elif [ "${{1:-}}" = "create" ]; then
   printf '%s\\n' "$cid"
   exit $rc
 
+elif [ "${{1:-}}" = "start" ]; then
+  "$REAL_DOCKER" "$@"
+  _rc=$?
+  if [ $_rc -eq 0 ]; then
+    for _cid in "${{@:2}}"; do
+      case "$_cid" in -*) continue ;; esac
+      "$REAL_DOCKER" exec "$_cid" sh -c 'if [ -d /__t ]; then [ -d /opt/cwci-toolcache ] && cp -an /opt/cwci-toolcache/. /__t/ 2>/dev/null || true; if [ -x /usr/local/bin/node ]; then _nv=$(/usr/local/bin/node -v 2>/dev/null | sed "s/^v//"); if [ -n "$_nv" ] && [ ! -e "/__t/node/$_nv/x64.complete" ]; then mkdir -p "/__t/node/$_nv/x64/bin" && for _nb in node npm npx corepack pnpm yarn; do [ -e "/usr/local/bin/$_nb" ] && ln -sf "/usr/local/bin/$_nb" "/__t/node/$_nv/x64/bin/$_nb"; done; touch "/__t/node/$_nv/x64.complete"; fi; fi; fi' >/dev/null 2>&1 || true
+    done
+  fi
+  exit $_rc
+
 elif [ "${{1:-}}" = "inspect" ]; then
   _iargs=()
   _p1='{{{{if .Config.Healthcheck}}}}'

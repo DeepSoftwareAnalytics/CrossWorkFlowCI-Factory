@@ -227,6 +227,19 @@ def _patched_shim(paths):
             )
             st = st.replace("--tmpfs /var/lib/postgresql/data:rw,size=1g,mode=1777", '--tmpfs "${pg_tmpfs_dir}:rw,size=1g,mode=1777"')
     st = st.replace(" --health-start-period=45s", "")
+    if 'elif [ "${1:-}" = "start" ]; then' not in st:
+        _start_blk = (
+            'elif [ "${1:-}" = "start" ]; then\n'
+            '  "$REAL_DOCKER" "$@"; _rc=$?\n'
+            '  if [ $_rc -eq 0 ]; then\n'
+            '    for _cid in "${@:2}"; do\n'
+            '      case "$_cid" in -*) continue ;; esac\n'
+            '      "$REAL_DOCKER" exec "$_cid" sh -c \'if [ -d /__t ]; then [ -d /opt/cwci-toolcache ] && cp -an /opt/cwci-toolcache/. /__t/ 2>/dev/null || true; if [ -x /usr/local/bin/node ]; then _nv=$(/usr/local/bin/node -v 2>/dev/null | sed "s/^v//"); if [ -n "$_nv" ] && [ ! -e "/__t/node/$_nv/x64.complete" ]; then mkdir -p "/__t/node/$_nv/x64/bin" && for _nb in node npm npx corepack pnpm yarn; do [ -e "/usr/local/bin/$_nb" ] && ln -sf "/usr/local/bin/$_nb" "/__t/node/$_nv/x64/bin/$_nb"; done; touch "/__t/node/$_nv/x64.complete"; fi; fi; fi\' >/dev/null 2>&1 || true\n'
+            '    done\n'
+            '  fi\n'
+            '  exit $_rc\n\n'
+        )
+        st = st.replace('\nelse\n  exec "$REAL_DOCKER"', '\n' + _start_blk + 'else\n  exec "$REAL_DOCKER"', 1)
     if ".State.Health.Status" not in st:
         _insp_blk = (
             'elif [ "${1:-}" = "inspect" ]; then\n'
@@ -5588,7 +5601,7 @@ else
   [ -n "${{LAS_PID:-}}" ] && kill "$LAS_PID" 2>/dev/null || true
 fi
 
-for _rtool in /_rec/run*/_tool; do
+for _rtool in /_rec/xdg/runner.server/tool_cache /_rec/run*/_tool /_rec/run*/*/_tool; do
   if [ -d "$_rtool" ]; then
     cp -a "$_rtool/." /opt/cwci-toolcache/ 2>/dev/null || true
   fi
