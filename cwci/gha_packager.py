@@ -155,8 +155,16 @@ def _patched_shim(paths):
     sp = _orig_shim(paths)
     st = sp.read_text(encoding="utf-8")
     _ah = "--add-host registry.npmjs.org:127.0.0.1 --add-host registry.npmmirror.com:127.0.0.1 --add-host registry.yarnpkg.com:127.0.0.1 --add-host pypi.org:127.0.0.1 --add-host files.pythonhosted.org:127.0.0.1 --add-host index.crates.io:127.0.0.1"
+    changed = False
     if "registry.npmjs.org:127.0.0.1" not in st:
         st = st.replace("extra_args+=(--cap-drop=DAC_OVERRIDE", f"extra_args+=({_ah} --cap-drop=DAC_OVERRIDE")
+        changed = True
+    _old_my = '  if [ "$is_mysql_db" = "1" ] && [ -f "$FAST_INNODB_CNF" ]; then\n    extra_args+=(-v "${FAST_INNODB_CNF}:/etc/mysql/conf.d/zz-ci-fast.cnf:ro")\n  fi'
+    _new_my = '  if [ "$is_mysql_db" = "1" ]; then\n    extra_args+=(--tmpfs /var/lib/mysql:rw,size=1g,mode=1777)\n    if [ -f "$FAST_INNODB_CNF" ]; then\n      extra_args+=(-v "${FAST_INNODB_CNF}:/etc/mysql/conf.d/zz-ci-fast.cnf:ro" -v "${FAST_INNODB_CNF}:/etc/my.cnf.d/zz-ci-fast.cnf:ro")\n    fi\n  fi'
+    if _old_my in st:
+        st = st.replace(_old_my, _new_my)
+        changed = True
+    if changed:
         sp.write_text(st, encoding="utf-8"); sp.chmod(0o755)
     return sp
 runner_engine.ensure_airgap_docker_shim = _patched_shim
