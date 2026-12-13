@@ -1871,49 +1871,62 @@ def _classify_repo_build_fs(bdir: Path, wrong_sha: str = "HEAD") -> tuple[bool, 
                     pass
         if any((wdir / fn).is_file() for fn in _heavy_manifests):
             is_heavy_lang = True
-    # Always inspect `source.git` as well because `wrong/` is sparse-checked-out (often only `.github/` before build)!
+    # Fast non-recursive `git ls-tree -l` on root tree (<0.003s even on HDD instead of full `-r -l` pack walk)!
     if (bdir / "source.git").is_dir():
         try:
             res = subprocess.run(
-                ["git", "-C", str(bdir / "source.git"), "ls-tree", "-r", "-l", wrong_sha or "HEAD"],
-                capture_output=True, text=True, timeout=8,
+                ["git", "-C", str(bdir / "source.git"), "ls-tree", "-l", wrong_sha or "HEAD"],
+                capture_output=True, text=True, timeout=5,
             )
+            top_dirs: list[str] = []
+            has_root_cargo = (wdir / "Cargo.toml").is_file() if wdir.is_dir() else False
             for ln in res.stdout.splitlines():
                 parts = ln.split(None, 4)
                 if len(parts) < 5:
                     continue
-                sz_s, fpath = parts[3], parts[4].strip()
-                depth = fpath.count("/")
-                if depth > 2:
+                obj_type, sz_s, fname = parts[1], parts[3], parts[4].strip()
+                if obj_type == "tree":
+                    if not fname.startswith(".") and fname not in ("docs", "doc", "examples", "testdata", "vendor", "third_party"):
+                        top_dirs.append(fname)
                     continue
-                fname = fpath.rsplit("/", 1)[-1]
-                if depth == 0 and fname in _go_py_roots:
+                if fname in _go_py_roots:
                     has_root_go_or_py = True
-                elif depth == 0 and fname == "pnpm-workspace.yaml":
+                elif fname == "pnpm-workspace.yaml":
                     root_pnpm_ws = True
                 elif fname == "package.json":
                     pkg_json_count += 1
-                elif depth == 0 and fname in ("pnpm-lock.yaml", "yarn.lock", "package-lock.json"):
+                elif fname in ("pnpm-lock.yaml", "yarn.lock", "package-lock.json"):
                     try:
                         sz = int(sz_s)
                         if sz > root_max_lock:
                             root_max_lock, root_lock_kind = sz, fname
                     except ValueError:
                         pass
-                elif depth <= 1 and fname in _heavy_manifests:
+                elif fname in _heavy_manifests:
                     is_heavy_lang = True
+                    if fname == "Cargo.toml":
+                        has_root_cargo = True
+            if root_pnpm_ws and top_dirs:
+                sub_res = subprocess.run(
+                    ["git", "-C", str(bdir / "source.git"), "ls-tree", "-r", "--name-only", wrong_sha or "HEAD", "--", *top_dirs[:8]],
+                    capture_output=True, text=True, timeout=5,
+                )
+                for fp in sub_res.stdout.splitlines():
+                    if fp.count("/") <= 2 and fp.endswith("/package.json"):
+                        pkg_json_count += 1
+            elif not (has_root_go_or_py or is_heavy_lang or root_lock_kind or pkg_json_count) and top_dirs:
+                sub_res = subprocess.run(
+                    ["git", "-C", str(bdir / "source.git"), "ls-tree", "--name-only", wrong_sha or "HEAD", "--", *[f"{d}/" for d in top_dirs[:12]]],
+                    capture_output=True, text=True, timeout=4,
+                )
+                for fp in sub_res.stdout.splitlines():
+                    if fp.rsplit("/", 1)[-1] in _heavy_manifests:
+                        is_heavy_lang = True
+                        break
         except Exception:
-            pass
-    has_root_cargo = (wdir / "Cargo.toml").is_file() if wdir.is_dir() else False
-    if (bdir / "source.git").is_dir() and not has_root_cargo and is_heavy_lang:
-        try:
-            _rls = subprocess.run(
-                ["git", "-C", str(bdir / "source.git"), "ls-tree", "--name-only", wrong_sha or "HEAD"],
-                capture_output=True, text=True, timeout=4,
-            ).stdout.splitlines()
-            has_root_cargo = "Cargo.toml" in _rls
-        except Exception:
-            pass
+            has_root_cargo = (wdir / "Cargo.toml").is_file() if wdir.is_dir() else False
+    else:
+        has_root_cargo = (wdir / "Cargo.toml").is_file() if wdir.is_dir() else False
     if has_root_go_or_py and not has_root_cargo:
         is_heavy_lang = False
     else:
