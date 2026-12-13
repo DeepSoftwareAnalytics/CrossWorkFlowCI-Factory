@@ -1955,7 +1955,7 @@ def _is_slow_eval_pool_candidate(repo: str, task_dir: Path, jobs_dir: Path, est_
     if nop_p.is_file():
         try:
             dur = float(read(nop_p).get("verifier_duration_sec") or 0.0)
-            if dur >= 1500.0:
+            if dur >= 2100.0:
                 return True
         except Exception:
             pass
@@ -2939,7 +2939,7 @@ def cleanup_orphaned_containers(active_keys, grace_sec=180):
         lname = name.lower()
         if "_hardcigha" in lname:
             is_stopped = status.lower().startswith(("exited", "dead", "created"))
-            if is_stopped or _container_age_seconds(cid) >= max(grace_sec, 2100):
+            if is_stopped or _container_age_seconds(cid) >= max(grace_sec, 2760):
                 orphans.append((cid, name))
             continue
         if "__env-" not in lname:
@@ -2952,7 +2952,7 @@ def cleanup_orphaned_containers(active_keys, grace_sec=180):
             orphans.append((cid, name))
     if orphans:
         subprocess.run(["docker", "rm", "-f", *[cid for cid, _ in orphans]], capture_output=True)
-        subprocess.run(["docker", "network", "prune", "-f", "--filter", "until=30m"], capture_output=True)
+        subprocess.run(["docker", "network", "prune", "-f", "--filter", "until=50m"], capture_output=True)
         logging.info("Reaped %d orphaned Harbor container(s): %s",
                      len(orphans), ", ".join(name for _, name in orphans[:6]))
     return [cid for cid, _ in orphans]
@@ -3251,18 +3251,29 @@ def _run_direct_gha_verifier_trial(
         toml_ver_sec = float((tdoc.get("verifier") or {}).get("timeout_sec") or 4800.0)
     except Exception:
         pass
-    e2e_budget_sec = int(os.environ.get("CWCI_TASK_E2E_BUDGET_SEC", "3600") or 3600)
+    _th_vsec = 0
+    try:
+        if (STORE / "throttle.json").is_file():
+            _th_vsec = int((read(STORE / "throttle.json") or {}).get("verifier_timeout_sec") or 0)
+    except Exception:
+        _th_vsec = 0
+    e2e_budget_sec = int(os.environ.get("CWCI_TASK_E2E_BUDGET_SEC", "4800") or 4800)
+    if _th_vsec > 0:
+        e2e_budget_sec = max(e2e_budget_sec, _th_vsec * 2)
     b_elapsed = _task_build_elapsed_sec(task_p, default_sec=480.0)
-    rem_e2e_sec = max(1800, int(e2e_budget_sec - min(b_elapsed, 660.0) - 45))
+    rem_e2e_sec = max(2400, _th_vsec, int(e2e_budget_sec - min(b_elapsed, 660.0) - 45))
     if max_wall_sec is not None:
         rem_e2e_sec = max(180, min(rem_e2e_sec, int(max_wall_sec)))
+    _cfg_vmax = float(os.environ.get("CWCI_FAST_VERIFIER_MAX_SEC", "2460") or 2460)
+    if _th_vsec > 0:
+        _cfg_vmax = float(_th_vsec + 60)
     ver_timeout = int(
         max(
             240.0,
             min(
                 toml_ver_sec,
                 float(rem_e2e_sec + 60),
-                float(os.environ.get("CWCI_FAST_VERIFIER_MAX_SEC", "1860") or 1860),
+                _cfg_vmax,
             ),
         )
     )
@@ -3303,7 +3314,9 @@ def _run_direct_gha_verifier_trial(
     if fail_repo_host is not None:
         extra_fast_mounts.extend(["-v", f"{fail_repo_host}:/fail_repo:ro"])
 
-    cfg_inner_sec = int(os.environ.get("CWCI_FAST_INNER_TIMEOUT_SEC", "1800") or 1800)
+    cfg_inner_sec = int(os.environ.get("CWCI_FAST_INNER_TIMEOUT_SEC", "2400") or 2400)
+    if _th_vsec > 0:
+        cfg_inner_sec = _th_vsec
     max_inner_sec = max(180, min(cfg_inner_sec, rem_e2e_sec, max(180, ver_timeout - 45)))
     try:
         spec_doc = json.loads((tests_dir / "verify_spec.json").read_text(encoding="utf-8"))
@@ -3568,9 +3581,17 @@ def execute_locked(task, agent, jobs, cli, *, expected_image=None):
         )
         if use_direct_fast:
             eval_t0 = time.monotonic()
-            e2e_cap = int(os.environ.get("CWCI_TASK_E2E_BUDGET_SEC", "1600") or 1600)
+            _th_vsec_outer = 0
+            try:
+                if (STORE / "throttle.json").is_file():
+                    _th_vsec_outer = int((read(STORE / "throttle.json") or {}).get("verifier_timeout_sec") or 0)
+            except Exception:
+                _th_vsec_outer = 0
+            e2e_cap = int(os.environ.get("CWCI_TASK_E2E_BUDGET_SEC", "4800") or 4800)
+            if _th_vsec_outer > 0:
+                e2e_cap = max(e2e_cap, _th_vsec_outer * 2)
             b_sec = _task_build_elapsed_sec(Path(task), default_sec=480.0)
-            eval_wall_cap = max(1200, int(e2e_cap - min(b_sec, 660.0)))
+            eval_wall_cap = max(2460, _th_vsec_outer + 60, int(e2e_cap - min(b_sec, 660.0)))
             max_inline_tries = 1 + int(os.environ.get("CWCI_INLINE_EVAL_MAX_HOT_REPAIRS", "1") or 1)
             for _inline_idx in range(max_inline_tries):
                 _rem_wall = int(eval_wall_cap - (time.monotonic() - eval_t0))

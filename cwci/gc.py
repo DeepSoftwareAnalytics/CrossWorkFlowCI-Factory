@@ -142,8 +142,8 @@ def reap_containers(
     *,
     max_probe_age: int = 240,
     harbor_grace_sec: int = 240,
-    max_eval_age: int = 1500,
-    max_record_age: int = 1500,
+    max_eval_age: int = 2760,
+    max_record_age: int = 2760,
     dry_run: bool = False,
 ) -> tuple[list[str], set[str]]:
     """Reap stopped, leaked probe, and orphaned Harbor containers; return (reaped_names, mounted_host_paths)."""
@@ -339,7 +339,7 @@ def clean_temp_dirs(
     live_mounts: set[str],
     *,
     probe_tmp_max_age: int = 600,
-    tmpdir_max_age: int = 1800,
+    tmpdir_max_age: int = 3000,
     dry_run: bool = False,
 ) -> tuple[int, int]:
     """Remove unmounted stale probe-tmp and TMPDIR directories; return (dirs_removed, bytes_freed_approx)."""

@@ -347,8 +347,8 @@ GHA_REPAIRABLE_STATUSES = {
     "developer_unexpected_reward",
     "historical_diagnostic_mismatch",
 }
-MAX_SINGLE_BUILD_SEC = int(os.environ.get("CWCI_MAX_SINGLE_BUILD_SEC", "1800") or 1800)
-MAX_HEAVY_BUILD_SEC = int(os.environ.get("CWCI_MAX_HEAVY_BUILD_SEC", "1800") or 1800)
+MAX_SINGLE_BUILD_SEC = int(os.environ.get("CWCI_MAX_SINGLE_BUILD_SEC", "2400") or 2400)
+MAX_HEAVY_BUILD_SEC = int(os.environ.get("CWCI_MAX_HEAVY_BUILD_SEC", "2400") or 2400)
 try:
     _th_boot_p = auditor.STORE / "throttle.json"
     if _th_boot_p.is_file():
@@ -9077,11 +9077,11 @@ def build_gha_image(
         if _th_bsec > 0:
             max_single_sec = _th_bsec
         elif _is_priority_repo:
-            prio_cap = int(os.environ.get("CWCI_MAX_PRIORITY_BUILD_SEC", "1800") or 1800)
+            prio_cap = int(os.environ.get("CWCI_MAX_PRIORITY_BUILD_SEC", "2400") or 2400)
             if prio_cap > max_single_sec:
                 max_single_sec = prio_cap
         else:
-            default_np_cap = "1800"
+            default_np_cap = "2400"
             non_prio_cap = int(os.environ.get("CWCI_MAX_NON_PRIORITY_BUILD_SEC", default_np_cap) or default_np_cap)
             if non_prio_cap > 0:
                 max_single_sec = min(max_single_sec, non_prio_cap)
@@ -9314,8 +9314,10 @@ def build_gha_image(
                             stdout=log, stderr=subprocess.STDOUT, check=True, timeout=min(600, _rem_build_sec(150)), env=build_env,
                         )
                     rec_wall_budget = _rem_build_sec(90)
-                    default_rc_to = "1500"
+                    default_rc_to = "2100"
                     cfg_rec_timeout = int(os.environ.get("HARDCI_GHA_RECORD_TIMEOUT", default_rc_to) or default_rc_to)
+                    if _th_bsec > 0:
+                        cfg_rec_timeout = max(cfg_rec_timeout, _th_bsec - 240)
                     eff_rc_timeout = min(cfg_rec_timeout, max(90, rec_wall_budget - 60))
                     rec_meta: dict[str, Any] = {}
                     image_id = record_once_freeze_image(
@@ -9793,7 +9795,7 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
             "cov" in str(j).lower() or "sanitize" in str(j).lower()
             for jl in raw_gha_jobs.values() if isinstance(jl, list) for j in jl
         )
-        _def_vsec = int(os.environ.get("CWCI_DEFAULT_VERIFIER_TIMEOUT_SEC", "1800") or 1800)
+        _def_vsec = int(os.environ.get("CWCI_DEFAULT_VERIFIER_TIMEOUT_SEC", "2400") or 2400)
         _inner_vsec = max(
             _def_vsec,
             int(_rep_ovr.get("verifier_timeout_sec") or 0),
@@ -9920,7 +9922,7 @@ engine = "gha-runner"
 cpus = 4
 memory_mb = 16384
 storage_mb = 65536
-build_timeout_sec = 1800.0
+build_timeout_sec = 2400.0
 network_mode = "no-network"
 
 [agent]
