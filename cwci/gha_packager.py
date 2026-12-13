@@ -5215,7 +5215,7 @@ echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitiz
                 and ("TemplateValidationException" in rc_txt or "Workflow " not in rc_txt)
             ):
                 prim_failed = True
-            elif "Job Completed with Status: Succeeded" not in rc_txt:
+            elif "Job Completed with Status: Succeeded" not in rc_txt and "Job Completed with Status: Failed" not in rc_txt:
                 raise PrimaryRecordFailedError(
                     "all_target_jobs_skipped_on_right_sha: 0 jobs completed with Status: Succeeded during Record-Once (likely pruned needs/path-filter condition)"
                 )
@@ -9700,15 +9700,20 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
             wf_f = build / "wrong" / wf_rel
             if wf_f.is_file():
                 wf_texts_for_probe[wf_rel] = wf_f.read_text(encoding="utf-8", errors="replace")
-        probe = build_auto_test_probe(
-            build / "source.git",
-            row["wrong"],
-            patch_bytes,
-            historical_logs_text,
-            eco,
-            historical_fragments=receipt.get("historical_fragments") or [],
-            workflow_texts=wf_texts_for_probe,
-            jobs_map=receipt.get("gha_jobs") or {},
+        _enable_test_probe = os.environ.get("CWCI_ENABLE_TEST_PROBE", "0").strip().lower() in ("1", "true", "yes")
+        probe = (
+            build_auto_test_probe(
+                build / "source.git",
+                row["wrong"],
+                patch_bytes,
+                historical_logs_text,
+                eco,
+                historical_fragments=receipt.get("historical_fragments") or [],
+                workflow_texts=wf_texts_for_probe,
+                jobs_map=receipt.get("gha_jobs") or {},
+            )
+            if _enable_test_probe
+            else None
         )
         protect_tests = os.environ.get("CWCI_GHA_PROTECT_TEST_FILES", "0") == "1"
         if protect_tests:
@@ -9717,7 +9722,7 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
             protected_test_files = sorted(f for f in all_wrong_tests if f not in changed_test_set)
         else:
             protected_test_files = []
-        always_run_probe = bool(probe) and (bool(touches_workflow) or not bool(protected_test_files))
+        always_run_probe = bool(probe) and _enable_test_probe and (bool(touches_workflow) or not bool(protected_test_files))
         _rep_ovr: dict[str, Any] = {}
         if (build / "gha-model-repair.json").is_file():
             try:

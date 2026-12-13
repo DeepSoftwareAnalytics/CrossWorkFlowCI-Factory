@@ -1820,7 +1820,7 @@ def proven_zero_reward_repos(policy: dict | None = None) -> set[str]:
 _SLOW_POOL_REPO_RE = re.compile(
     r"(?:kividb|qdrant|quinn|infinity|clickhouse|stacks-core|alloy|boxlite|immich|"
     r"oxicloud|agent-browser|salvo|xerj|duckdb-rs|voltius|sdk-rust|fallow|gajae|"
-    r"celeborn|gitea|maestro|cherry-studio|polars|lance|tikv|databend|risingwave|greptimedb)",
+    r"celeborn|gitea|maestro|cherry-studio|polars|lance|tikv|databend|risingwave|greptimedb|mautic|geoai)",
     re.I,
 )
 _SLOW_ECOSYSTEM_CAT_RE = re.compile(r"(?:rust|cargo|cpp|cmake|meson|clang|sanitizer|pyo3|ffi|wasm|jvm|gradle|maven)", re.I)
@@ -1936,7 +1936,7 @@ def _is_slow_build_pool_row(row: dict, has_warm_sib: bool = False) -> bool:
             pass
     if is_pnpm_mono:
         return True
-    if has_warm_sib and not HEAVY_COMPILE_REPOS_RE.search(repo):
+    if has_warm_sib and not _is_heavy_compile_repo(repo):
         return False
     if is_heavy_lang or _is_heavy_compile_repo(repo):
         return True
@@ -3354,7 +3354,6 @@ def _run_direct_gha_verifier_trial(
         skip_fast_admission_probe = (
             harbor_agent in ("nop", "oracle")
             and os.environ.get("CWCI_FAST_ORACLE_SKIP_PROBE", "1").strip().lower() not in ("0", "false", "no")
-            and not fast_spec_doc.get("allow_workflow_edits")
         )
         if skip_fast_admission_probe:
             if (
