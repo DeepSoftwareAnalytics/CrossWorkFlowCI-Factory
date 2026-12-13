@@ -972,8 +972,8 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
                 "export PATH=\"/opt/eco-cache/pnpm:$PATH\"; "
                 "for _pl in $(find . -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' 2>/dev/null | sort | head -n 16); do "
                 "_pdir=$(dirname \"$_pl\"); "
-                "(cd \"$_pdir\" && { timeout 180 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.manage-package-manager-versions=false; _pfc=$?; "
-                "[ \"$_pfc\" -eq 0 ] || [ \"$_pfc\" -eq 124 ] || timeout 150 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store || true; } && "
+                "(cd \"$_pdir\" && { timeout 360 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false; _pfc=$?; "
+                "[ \"$_pfc\" -eq 0 ] || timeout 240 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || true; } && "
                 "{ timeout 180 pnpm install --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.manage-package-manager-versions=false; _pic=$?; "
                 "[ \"$_pic\" -eq 0 ] || [ \"$_pic\" -eq 124 ] || timeout 150 pnpm install --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store || true; }); "
                 "done; fi"
@@ -4512,8 +4512,8 @@ if find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*
     ln -sfn /usr/local/bin/pnpm /opt/eco-cache/pnpm/pnpm 2>/dev/null || true
   fi
   for pdir in $(find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null | sort -u | head -n 16); do
-    (cd "$pdir" && timeout 240 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || timeout 240 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store || true)
-    (cd "$pdir" && timeout 240 pnpm install --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || timeout 240 pnpm install --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store || true)
+    (cd "$pdir" && (timeout 360 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || timeout 240 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || true))
+    (cd "$pdir" && (timeout 240 pnpm install --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || timeout 240 pnpm install --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || true))
   done
   export CWCI_PNPM_ALREADY_WARMED=1
 fi
@@ -5008,8 +5008,8 @@ if [ "$_lock_changed" = "1" ]; then
   fi
   if find /_rec/wrong_warm -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' 2>/dev/null | grep -q . && command -v pnpm >/dev/null 2>&1; then
     for pdir in $(find /_rec/wrong_warm -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null | sort -u | head -n 16); do
-      (cd "$pdir" && pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false timeout 120 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || true)
-      (cd "$pdir" && pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false timeout 120 pnpm install --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || true)
+      (cd "$pdir" && export pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false && (timeout 300 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || timeout 180 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || true))
+      (cd "$pdir" && pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false timeout 180 pnpm install --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || true)
     done
   fi
   if find /_rec/wrong_warm -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
@@ -9083,9 +9083,46 @@ def build_gha_image(
         local_actions_out_dir=package / "gha-norm-online-actions",
         online_record_mode=True,
     )
+    _comp_acts: set[str] = set()
+    _uses_re = re.compile(r"^\s*(?:-\s*)?uses:\s*['\"]?([A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[^\s'\"#]+)", re.M)
+    for _troot in (dest / "right", dest / "wrong"):
+        if _troot.is_dir():
+            for _af in [*_troot.glob("action.y*ml"), *_troot.glob(".github/actions/**/action.y*ml"), *_troot.glob("actions/**/action.y*ml")]:
+                try:
+                    for _um in _uses_re.finditer(_af.read_text(encoding="utf-8", errors="ignore")):
+                        _raw_u = _um.group(1).strip()
+                        _rp, _rf = _raw_u.rsplit("@", 1)
+                        _sgs = [s for s in _rp.split("/") if s]
+                        if len(_sgs) >= 2 and not _rp.startswith("."):
+                            _comp_acts.add(f"{_sgs[0]}/{_sgs[1]}@{_rf}")
+                except OSError:
+                    pass
+    if (dest / "source.git").is_dir():
+        for _sha in {str(row.get("right") or ""), str(row.get("wrong") or "")}:
+            if not _sha:
+                continue
+            try:
+                _ls_act = subprocess.run(
+                    ["git", "-C", str(dest / "source.git"), "ls-tree", "-r", "--name-only", _sha],
+                    capture_output=True, text=True, timeout=6,
+                ).stdout.splitlines()
+                for _ap in [p for p in _ls_act if p in ("action.yml", "action.yaml") or ((p.startswith(".github/actions/") or p.startswith("actions/")) and p.endswith(("action.yml", "action.yaml")))][:24]:
+                    _atxt = subprocess.run(
+                        ["git", "-C", str(dest / "source.git"), "show", f"{_sha}:{_ap}"],
+                        capture_output=True, text=True, timeout=5,
+                    ).stdout
+                    for _um in _uses_re.finditer(_atxt):
+                        _raw_u = _um.group(1).strip()
+                        _rp, _rf = _raw_u.rsplit("@", 1)
+                        _sgs = [s for s in _rp.split("/") if s]
+                        if len(_sgs) >= 2 and not _rp.startswith("."):
+                            _comp_acts.add(f"{_sgs[0]}/{_sgs[1]}@{_rf}")
+            except Exception:
+                pass
     all_discovered_actions = sorted(
         set(norm_report.get("discovered_external_actions") or [])
         | set(online_norm_rep.get("discovered_external_actions") or [])
+        | _comp_acts
     )
 
     kept_aux_wfs = [w for w in aux_wfs if w in kept_wfs]
@@ -9121,7 +9158,7 @@ def build_gha_image(
             if k in kept_wfs and [j for j in v if j in (jobs_map.get(k) or [])]
         },
         matrix_pin=matrix_pin,
-        external_actions=norm_report.get("discovered_external_actions") or [],
+        external_actions=all_discovered_actions,
         historical_fragments=historical_fragments,
         repair_round=int(repair_doc.get("round") or 0),
         attempt=attempt,

@@ -205,10 +205,12 @@ elif [ "${{1:-}}" = "network" ] && [ "${{2:-}}" = "prune" ]; then
 
 elif [ "${{1:-}}" = "create" ]; then
   is_mysql_db=0
+  is_pg_db=0
   is_job_img=0
   for a in "${{@:2}}"; do
     case "$a" in
       mariadb:*|mysql:*|*/mariadb:*|*/mysql:*) is_mysql_db=1 ;;
+      postgres:*|*/postgres:*|pgvector/*|*/pgvector/*|postgis/*|*/postgis/*|timescale/*|*/timescale/*) is_pg_db=1 ;;
       hardci-gha:*|*/hardci-gha:*) is_job_img=1 ;;
     esac
   done
@@ -224,7 +226,10 @@ elif [ "${{1:-}}" = "create" ]; then
     extra_args+=(-v "${{CWCI_GHA_JOB_CACHE_DIR}}:/_cwci_job_cache")
   fi
   if [ "$is_mysql_db" = "1" ] && [ -f "$FAST_INNODB_CNF" ]; then
-    extra_args+=(-v "${{FAST_INNODB_CNF}}:/etc/mysql/conf.d/zz-ci-fast.cnf:ro")
+    extra_args+=(--tmpfs /var/lib/mysql:rw,size=1g,mode=1777 --health-start-period=45s -v "${{FAST_INNODB_CNF}}:/etc/mysql/conf.d/zz-ci-fast.cnf:ro")
+  fi
+  if [ "$is_pg_db" = "1" ]; then
+    extra_args+=(--tmpfs /var/lib/postgresql/data:rw,size=1g,mode=1777 -e POSTGRES_INITDB_ARGS=--nosync --health-start-period=45s)
   fi
   cid=$("$REAL_DOCKER" create "${{extra_args[@]}}" "$@")
   rc=$?

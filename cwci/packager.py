@@ -1824,10 +1824,6 @@ _SLOW_POOL_REPO_RE = re.compile(
     re.I,
 )
 _SLOW_ECOSYSTEM_CAT_RE = re.compile(r"(?:rust|cargo|cpp|cmake|meson|clang|sanitizer|pyo3|ffi|wasm|jvm|gradle|maven)", re.I)
-_LIGHT_RUST_CLI_RE = re.compile(
-    r"(?:^|/)(?:zizmor|just|ripgrep|fd|hyperfine|xh|jaq|jless|pastel|sd|procs|tokei|ouch|git-cliff|lychee|cargo-binstall)$",
-    re.I,
-)
 
 
 def _is_heavy_compile_repo(repo: str) -> bool:
@@ -1915,12 +1911,12 @@ def _classify_repo_build_fs(bdir: Path, wrong_sha: str = "HEAD") -> tuple[bool, 
     if has_root_go_or_py and not has_root_cargo:
         is_heavy_lang = False
     else:
-        _ws_pkg_lim = 16 if (_fast_warm and not is_heavy_lang) else 5
+        _ws_pkg_lim = 8 if (_fast_warm and not is_heavy_lang) else 5
         if root_pnpm_ws and (pkg_json_count >= _ws_pkg_lim or not (bdir / "source.git").is_dir()):
             is_pnpm_mono = True
         elif root_lock_kind:
             if _fast_warm and not is_heavy_lang:
-                lim = 2500000 if root_lock_kind in ("pnpm-lock.yaml", "yarn.lock") else 4500000
+                lim = 900000 if root_lock_kind == "pnpm-lock.yaml" else (1000000 if root_lock_kind == "yarn.lock" else 2000000)
             else:
                 lim = 400000 if root_lock_kind == "pnpm-lock.yaml" else (600000 if root_lock_kind == "yarn.lock" else 1800000)
             if root_max_lock > lim:
@@ -1943,8 +1939,6 @@ def _is_slow_build_pool_row(row: dict, has_warm_sib: bool = False) -> bool:
             is_pnpm_mono, is_heavy_lang = _classify_repo_build_fs(bdir, str(row.get("wrong") or "HEAD"))
         except Exception:
             pass
-    if _LIGHT_RUST_CLI_RE.search(repo):
-        return False
     if is_pnpm_mono:
         return True
     if has_warm_sib and not _is_heavy_compile_repo(repo):
@@ -2751,7 +2745,7 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                     )
                     return (
                         active_repos.get(repo_name, 0) >= repo_cap,
-                        not in_own_shard and not is_rescue_priority and not has_warm_sib and not is_light_000_front and build_eco_tier > 0 and priority_000_ladder > 1,
+                        not in_own_shard and not is_rescue_priority,
                         bool(item[5]),
                         not is_rescue_priority and not is_light_000_front,
                         priority_000_ladder if is_light_000_front else 99,
@@ -3475,8 +3469,20 @@ def _run_direct_gha_verifier_trial(
         "    if \"/var/lib/mysql:rw\" not in st:\n"
         "        _q = chr(34)\n"
         "        _old_m = f\"extra_args+=(-v {_q}${{FAST_INNODB_CNF}}:/etc/mysql/conf.d/zz-ci-fast.cnf:ro{_q})\"\n"
-        "        _new_m = f\"extra_args+=(--tmpfs /var/lib/mysql:rw,size=1g,mode=1777 -v {_q}${{FAST_INNODB_CNF}}:/etc/mysql/conf.d/zz-ci-fast.cnf:ro{_q} -v {_q}${{FAST_INNODB_CNF}}:/etc/my.cnf.d/zz-ci-fast.cnf:ro{_q})\"\n"
+        "        _new_m = f\"extra_args+=(--tmpfs /var/lib/mysql:rw,size=1g,mode=1777 --health-start-period=45s -v {_q}${{FAST_INNODB_CNF}}:/etc/mysql/conf.d/zz-ci-fast.cnf:ro{_q} -v {_q}${{FAST_INNODB_CNF}}:/etc/my.cnf.d/zz-ci-fast.cnf:ro{_q})\"\n"
         "        st = st.replace(_old_m, _new_m)\n"
+        "    if \"/var/lib/postgresql/data:rw\" not in st:\n"
+        "        st = st.replace(\"is_mysql_db=0\\n\", \"is_mysql_db=0\\n  is_pg_db=0\\n\", 1)\n"
+        "        st = st.replace(\n"
+        "            \"mariadb:*|mysql:*|*/mariadb:*|*/mysql:*) is_mysql_db=1 ;;\",\n"
+        "            \"mariadb:*|mysql:*|*/mariadb:*|*/mysql:*) is_mysql_db=1 ;;\\n      postgres:*|*/postgres:*|pgvector/*|*/pgvector/*|postgis/*|*/postgis/*|timescale/*|*/timescale/*) is_pg_db=1 ;;\",\n"
+        "            1,\n"
+        "        )\n"
+        "        st = st.replace(\n"
+        "            \"cid=$(\\\"$REAL_DOCKER\\\" create\",\n"
+        "            \"if [ \\\"$is_pg_db\\\" = \\\"1\\\" ]; then extra_args+=(--tmpfs /var/lib/postgresql/data:rw,size=1g,mode=1777 -e POSTGRES_INITDB_ARGS=--nosync --health-start-period=45s); fi\\n  cid=$(\\\"$REAL_DOCKER\\\" create\",\n"
+        "            1,\n"
+        "        )\n"
         "    sp.write_text(st, encoding=\"utf-8\"); sp.chmod(0o755)\n"
         "    return sp\n"
         "re_m.ensure_airgap_docker_shim = _patched_shim\n"
