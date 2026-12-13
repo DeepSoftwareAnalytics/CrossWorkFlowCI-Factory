@@ -2561,10 +2561,35 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                         sibling_ready_cache.get(x[0]["repository"]) for x in eligible_now
                     )
                     small_build_prio = os.environ.get("CWCI_SMALL_IMAGE_000_PRIORITY", "1").strip().lower() not in ("0", "false", "no")
+                    prio_gpr = os.environ.get("CWCI_PRIORITIZE_GO_PY_RUST", "1").strip().lower() not in ("0", "false", "no")
+                    _eco_key = f"_eco_{repo_name}_{r.get('wrong','')[:8]}"
+                    if _eco_key not in sibling_ready_cache:
+                        _has_pnpm_b, _has_gp_b, _has_rs_b = False, False, False
+                        _wdir = dest_for_sig / "wrong"
+                        if _wdir.is_dir():
+                            _has_pnpm_b = (_wdir / "pnpm-lock.yaml").is_file() or (_wdir / "pnpm-workspace.yaml").is_file()
+                            _has_gp_b = any((_wdir / _fn).is_file() for _fn in ("go.mod", "pyproject.toml", "uv.lock", "requirements.txt", "setup.py"))
+                            _has_rs_b = (_wdir / "Cargo.toml").is_file()
+                        elif (dest_for_sig / "source.git").is_dir():
+                            try:
+                                _ls = set(subprocess.run(
+                                    ["git", "-C", str(dest_for_sig / "source.git"), "ls-tree", "--name-only", str(r.get("wrong", "HEAD"))],
+                                    capture_output=True, text=True, timeout=5,
+                                ).stdout.splitlines())
+                                _has_pnpm_b = "pnpm-lock.yaml" in _ls or "pnpm-workspace.yaml" in _ls
+                                _has_gp_b = bool(_ls & {"go.mod", "pyproject.toml", "uv.lock", "requirements.txt", "setup.py"})
+                                _has_rs_b = "Cargo.toml" in _ls
+                            except Exception:
+                                pass
+                        sibling_ready_cache[_eco_key] = (
+                            2 if _has_pnpm_b else (0 if (_has_gp_b or (_has_rs_b and has_warm_sib)) else 1)
+                        )
+                    build_eco_tier = sibling_ready_cache[_eco_key] if prio_gpr else 0
                     is_rescue_priority = int(r.get("kickoff_priority", 1000) or 1000) < 0
                     return (
                         active_repos.get(repo_name, 0) >= repo_cap,
                         bool(item[5]),
+                        build_eco_tier,
                         not is_rescue_priority,
                         bool(is_heavy) if (small_build_prio and (has_fast_pending or is_rescue_priority)) else False,
                         (not has_warm_sib) if has_any_sib_eligible else False,
@@ -4012,8 +4037,41 @@ def run_eval_queue(cli, follow, workers=6):
                 except Exception:
                     return 5.0
 
+            _prio_gpr_eval = os.environ.get("CWCI_PRIORITIZE_GO_PY_RUST", "1").strip().lower() not in ("0", "false", "no")
+            _eval_eco_cache: dict[str, int] = {}
+
+            def _eval_eco_tier(tdir: Path) -> int:
+                """0 = Go / Python (3-15s symlink/mod cache), 1 = Rust / non-pnpm light Node, 2 = heavy pnpm monorepo."""
+                if not _prio_gpr_eval:
+                    return 0
+                ck = str(tdir)
+                if ck in _eval_eco_cache:
+                    return _eval_eco_cache[ck]
+                tier = 1
+                try:
+                    lp = tdir / "environment.lock.json"
+                    if lp.is_file():
+                        ld = read(lp)
+                        bdir = STORE / "builds" / str(ld.get("repository", "")).replace("/", "__") / f"{ld.get('fault', '')}..{ld.get('repair', '')}"
+                        wdir = bdir / "wrong"
+                        has_pnpm = (wdir / "pnpm-lock.yaml").is_file() or (wdir / "pnpm-workspace.yaml").is_file()
+                        stp = bdir / "workflow-build" / "status.json"
+                        tools = set((((read(stp) if stp.is_file() else {}).get("ecosystems") or {}).get("tools") or {}).keys())
+                        if has_pnpm:
+                            tier = 2
+                        elif ("go" in tools or "python" in tools) and "node" not in tools:
+                            tier = 0
+                        elif "rust" in tools and "node" not in tools:
+                            tier = 1
+                except Exception:
+                    tier = 1
+                _eval_eco_cache[ck] = tier
+                return tier
+
             def _is_eff_slow_cand(repo_s: str, tdir: Path, jobs_p: Path, est_jobs: int = 0) -> bool:
                 if _is_slow_eval_pool_candidate(repo_s, tdir, jobs_p, est_jobs):
+                    return True
+                if _prio_gpr_eval and _eval_eco_tier(tdir) >= 2:
                     return True
                 if small_first and _task_img_gb(tdir) > max_fast_gb:
                     return True
@@ -4089,8 +4147,10 @@ def run_eval_queue(cli, follow, workers=6):
                 proven_zero_set = proven_zero_reward_repos()
                 candidates.sort(key=lambda item: (
                     not _sibling_started(item),
+                    _eval_eco_tier(Path(item[4])),
                     task_priorities.get(item[2], 1000) >= 0,
-                    (0 if _task_img_gb(Path(item[4])) <= 2.5 else (1 if _task_img_gb(Path(item[4])) <= max_fast_gb else 2)) if small_first else 0,
+                    task_priorities.get(item[2], 1000) if task_priorities.get(item[2], 1000) < 0 else 0,
+                    (0 if _task_img_gb(Path(item[4])) <= 3.8 else (1 if _task_img_gb(Path(item[4])) <= max_fast_gb else 2)) if small_first else 0,
                     round(_task_img_gb(Path(item[4])), 1) if small_first else 0.0,
                     int(_task_build_elapsed_sec(Path(item[4]), default_sec=300.0) // 120) if small_first else 0,
                     _small_000_eval_rank(Path(item[4])) if small_first else 0,
