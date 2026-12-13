@@ -4124,8 +4124,9 @@ def record_once_freeze_image(
         subprocess.run(docker_cmd, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=900)
 
         eff_exec_timeout = int(exec_wall_timeout) if exec_wall_timeout is not None else min(MAX_SINGLE_BUILD_SEC - 90, int(timeout_sec) + 240)
-        warm_repair_budget = 900 if fast_warm_flag == "1" else min(240, max(120, eff_exec_timeout // 3))
-        warm_delta_budget = 300 if fast_warm_flag == "1" else 240
+        _fw_budget = int(os.environ.get("CWCI_FAST_WARM_REPAIR_BUDGET_SEC", "420") or 420)
+        warm_repair_budget = _fw_budget if fast_warm_flag == "1" else min(240, max(120, eff_exec_timeout // 3))
+        warm_delta_budget = 210 if fast_warm_flag == "1" else 240
         runner_wf_timeout = max(150, min(int(timeout_sec), eff_exec_timeout - warm_repair_budget - 40))
 
         record_script = f"""set -uo pipefail
@@ -5095,6 +5096,7 @@ for pcache in /opt/pip-cache /root/.cache/pip /_rec/xdg/pip; do
     find "$pcache" -type f \\( -name '*.whl' -o -name '*.tar.gz' \\) -exec cp -n {{}} /opt/wheels/ \\; 2>/dev/null || true
   fi
 done
+rm -rf /opt/pip-cache /root/.cache/pip 2>/dev/null || true
 for uvcache in /_rec/xdg/uv/cache /_rec/xdg/.cache/uv; do
   if [ -d "$uvcache" ]; then
     cp -an "$uvcache/." /opt/eco-cache/uv/ 2>/dev/null || true
@@ -5111,6 +5113,11 @@ for pstore in /_rec/xdg/pnpm/store /root/.local/share/pnpm/store /_rec/xdg/.loca
     cp -an "$pstore/." /opt/npm-cache/pnpm-store/ 2>/dev/null || true
   fi
 done
+if [ -d /root/.local/share/pnpm/store ] && [ ! -L /root/.local/share/pnpm/store ]; then
+  rm -rf /root/.local/share/pnpm/store
+  mkdir -p /root/.local/share/pnpm
+  ln -sfn /opt/npm-cache/pnpm-store /root/.local/share/pnpm/store
+fi
 mkdir -p /root/.cache/pnpm
 for pmeta in /_rec/xdg/pnpm /_rec/xdg/.cache/pnpm; do
   if [ -d "$pmeta" ] && [ ! -L "$pmeta" ]; then
@@ -5124,6 +5131,10 @@ for ncache in /_rec/xdg/.npm /_rec/xdg/npm /root/.cache/npm; do
     cp -an "$ncache/." /opt/npm-cache/ 2>/dev/null || true
   fi
 done
+if [ -d /root/.cache/npm ] && [ ! -L /root/.cache/npm ]; then
+  rm -rf /root/.cache/npm
+  ln -sfn /opt/npm-cache /root/.cache/npm
+fi
 if [ -d /root/.npm ] && [ ! -L /root/.npm ]; then
   cp -an /root/.npm/. /opt/npm-cache/ 2>/dev/null || true
   rm -rf /root/.npm
@@ -5937,7 +5948,7 @@ if [ -e /_rec ] || [ -e /_work ] || [ -e /github ]; then
   sleep 1
   rm -rf /_rec /_work /github 2>/dev/null || true
 fi
-rm -rf /tmp/* /var/tmp/* /var/cache/apt/archives/*.deb /root/.cache/pip/http* /opt/pip-cache/http* 2>/dev/null || true
+rm -rf /tmp/* /var/tmp/* /var/cache/apt/archives/*.deb /var/lib/apt/lists/* /opt/npm-cache/_logs /root/.cache/pip /opt/pip-cache 2>/dev/null || true
 git config --system --add safe.directory '*' || true
 if [ -x /usr/bin/apt-get ] && [ ! -e /usr/local/bin/apt-get ]; then
   cat > /usr/local/bin/apt-get <<'CWCI_APT_OFFLINE_SHIM'

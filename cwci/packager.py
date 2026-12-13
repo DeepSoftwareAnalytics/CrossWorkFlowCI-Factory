@@ -1824,6 +1824,10 @@ _SLOW_POOL_REPO_RE = re.compile(
     re.I,
 )
 _SLOW_ECOSYSTEM_CAT_RE = re.compile(r"(?:rust|cargo|cpp|cmake|meson|clang|sanitizer|pyo3|ffi|wasm|jvm|gradle|maven)", re.I)
+_LIGHT_RUST_CLI_RE = re.compile(
+    r"(?:^|/)(?:zizmor|just|ripgrep|fd|hyperfine|xh|jaq|jless|pastel|sd|procs|tokei|ouch|git-cliff|lychee|cargo-binstall)$",
+    re.I,
+)
 
 
 def _is_heavy_compile_repo(repo: str) -> bool:
@@ -1836,7 +1840,8 @@ _BUILD_FS_CLASS_CACHE: dict[str, tuple[bool, bool]] = {}
 
 def _classify_repo_build_fs(bdir: Path, wrong_sha: str = "HEAD") -> tuple[bool, bool]:
     """Return `(is_pnpm_monorepo, is_cold_heavy_lang)` cached per build directory."""
-    ck = f"{bdir}:{wrong_sha[:12]}"
+    _fast_warm = os.environ.get("CWCI_GHA_FAST_WARM", "1").strip().lower() not in ("0", "false", "no")
+    ck = f"{bdir}:{wrong_sha[:12]}:{int(_fast_warm)}"
     if ck in _BUILD_FS_CLASS_CACHE:
         return _BUILD_FS_CLASS_CACHE[ck]
     is_pnpm_mono = False
@@ -1910,10 +1915,14 @@ def _classify_repo_build_fs(bdir: Path, wrong_sha: str = "HEAD") -> tuple[bool, 
     if has_root_go_or_py and not has_root_cargo:
         is_heavy_lang = False
     else:
-        if root_pnpm_ws and (pkg_json_count >= 5 or not (bdir / "source.git").is_dir()):
+        _ws_pkg_lim = 16 if (_fast_warm and not is_heavy_lang) else 5
+        if root_pnpm_ws and (pkg_json_count >= _ws_pkg_lim or not (bdir / "source.git").is_dir()):
             is_pnpm_mono = True
         elif root_lock_kind:
-            lim = 400000 if root_lock_kind == "pnpm-lock.yaml" else (600000 if root_lock_kind == "yarn.lock" else 1800000)
+            if _fast_warm and not is_heavy_lang:
+                lim = 2500000 if root_lock_kind in ("pnpm-lock.yaml", "yarn.lock") else 4500000
+            else:
+                lim = 400000 if root_lock_kind == "pnpm-lock.yaml" else (600000 if root_lock_kind == "yarn.lock" else 1800000)
             if root_max_lock > lim:
                 is_pnpm_mono = True
     _BUILD_FS_CLASS_CACHE[ck] = (is_pnpm_mono, is_heavy_lang)
@@ -1934,6 +1943,8 @@ def _is_slow_build_pool_row(row: dict, has_warm_sib: bool = False) -> bool:
             is_pnpm_mono, is_heavy_lang = _classify_repo_build_fs(bdir, str(row.get("wrong") or "HEAD"))
         except Exception:
             pass
+    if _LIGHT_RUST_CLI_RE.search(repo):
+        return False
     if is_pnpm_mono:
         return True
     if has_warm_sib and not _is_heavy_compile_repo(repo):
@@ -2387,7 +2398,16 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
             for row in _load_build_ready_rows(STORE):
                 is_salvage = bool(row.get("salvage_override"))
                 is_shared_prio = bool(row.get("kickoff_priority")) or row["repository"].casefold() in prio_set_all
-                if not is_salvage and not is_shared_prio and not core.repo_in_shard(row["repository"]):
+                _dest_probe = directory(row, "builds")
+                _has_local_src_probe = (
+                    os.environ.get("CWCI_ALLOW_LOCAL_READY_SOURCE_STEAL", "1").strip().lower() not in ("0", "false", "no")
+                    and (_dest_probe / "source-status.json").is_file()
+                    and (_dest_probe / "source.git").is_dir()
+                ) or (
+                    (_dest_probe / "workflow-build" / "status.json").is_file()
+                    and (_dest_probe / "workflow-build" / "gha-model-repair.json").is_file()
+                )
+                if not is_salvage and not is_shared_prio and not _has_local_src_probe and not core.repo_in_shard(row["repository"]):
                     continue
                 _hf_v2_b = os.environ.get("CWCI_HARD_FUNNEL_V2", "").strip().lower() in ("1", "true", "yes")
                 _default_min_l = "35" if _hf_v2_b else "80"
