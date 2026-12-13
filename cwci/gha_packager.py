@@ -349,6 +349,15 @@ GHA_REPAIRABLE_STATUSES = {
 }
 MAX_SINGLE_BUILD_SEC = int(os.environ.get("CWCI_MAX_SINGLE_BUILD_SEC", "1800") or 1800)
 MAX_HEAVY_BUILD_SEC = int(os.environ.get("CWCI_MAX_HEAVY_BUILD_SEC", "1800") or 1800)
+try:
+    _th_boot_p = auditor.STORE / "throttle.json"
+    if _th_boot_p.is_file():
+        _th_boot_bsec = int((read(_th_boot_p) or {}).get("build_timeout_sec") or 0)
+        if _th_boot_bsec > 0:
+            MAX_SINGLE_BUILD_SEC = _th_boot_bsec
+            MAX_HEAVY_BUILD_SEC = max(MAX_HEAVY_BUILD_SEC, _th_boot_bsec)
+except Exception:
+    pass
 MAX_GHA_REPAIR_ROUNDS = 3
 MAX_GHA_SAME_SIG_RETRIES = 2
 
@@ -9043,7 +9052,15 @@ def build_gha_image(
                 if _hard_policy:
                     break
         _is_priority_repo = (row.get("repository") or "").casefold() in auditor.hard_priority_repos(_hard_policy)
-        if _is_priority_repo:
+        _th_bsec = 0
+        try:
+            if (auditor.STORE / "throttle.json").is_file():
+                _th_bsec = int((read(auditor.STORE / "throttle.json") or {}).get("build_timeout_sec") or 0)
+        except Exception:
+            _th_bsec = 0
+        if _th_bsec > 0:
+            max_single_sec = _th_bsec
+        elif _is_priority_repo:
             prio_cap = int(os.environ.get("CWCI_MAX_PRIORITY_BUILD_SEC", "1800") or 1800)
             if prio_cap > max_single_sec:
                 max_single_sec = prio_cap
