@@ -3158,6 +3158,28 @@ def _prepare_host_fail_repo_for_fast_verifier(task_p: Path, jobs: Path) -> Path 
                 return None
             shutil.rmtree(tmp_dir / ".git", ignore_errors=True)
             subprocess.run(["find", str(tmp_dir), "-xtype", "l", "-delete"], check=False, capture_output=True, timeout=30)
+            patched_rels: set[str] = set()
+            ref_p = task_p / "solution" / "reference.patch"
+            if ref_p.is_file():
+                for pln in ref_p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if pln.startswith("diff --git a/"):
+                        parts = pln.split(" b/", 1)
+                        if len(parts) == 2:
+                            patched_rels.add(parts[1].strip())
+                            patched_rels.add(parts[0][len("diff --git a/"):].strip())
+            root_real = os.path.realpath(tmp_dir)
+            for dp, dns, fns in os.walk(root_real, topdown=False):
+                for nm in list(dns) + list(fns):
+                    lp = os.path.join(dp, nm)
+                    if not os.path.islink(lp):
+                        continue
+                    rel_lp = os.path.relpath(lp, root_real).replace("\\", "/")
+                    if rel_lp in patched_rels:
+                        continue
+                    tgt = os.path.realpath(lp)
+                    if os.path.isdir(tgt) and (tgt == root_real or tgt.startswith(root_real + "/")) and not (lp == tgt or lp.startswith(tgt + "/")):
+                        os.unlink(lp)
+                        shutil.copytree(tgt, lp, symlinks=True, dirs_exist_ok=True)
             subprocess.run(["git", "init", "-q", "--template=", "."], cwd=tmp_dir, check=True, capture_output=True, timeout=30)
             subprocess.run(["git", "symbolic-ref", "HEAD", "refs/heads/main"], cwd=tmp_dir, check=True, capture_output=True, timeout=30)
             subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "add", "-f", "-A"], cwd=tmp_dir, check=True, capture_output=True, timeout=60)
@@ -3485,7 +3507,12 @@ def _run_direct_gha_verifier_trial(
         "        \"for _a in \\\"$@\\\"; do\\n\"\n"
         "        \"  case \\\"$_a\\\" in --fetch-retries=*|--fetch-timeout=*|--fetch-retry-mintimeout=*|--fetch-retry-maxtimeout=*|--config.minimum-release-age=*|--config.trust-policy=*|--config.verify-signatures=*) ;; *) _args+=(\\\"$_a\\\") ;; esac\\n\"\n"
         "        \"done\\n\"\n"
-        "        \"case \\\"${1:-}\\\" in install|i|fetch|ci) _args+=(--config.fetch-retries=0 --config.fetch-timeout=1500 --config.fetch-retry-mintimeout=10 --config.fetch-retry-maxtimeout=50 --config.minimum-release-age=0 --config.trust-policy=off --config.verify-signatures=false --config.manage-package-manager-versions=false --config.verify-deps-before-run=false) ;; esac\\n\"\n"
+        "        \"case \\\"${1:-}\\\" in install|i|fetch|ci)\\n\"\n"
+        "        \"  for _pvd in /root/.cache/pnpm/v* \\\"${XDG_CACHE_HOME:-/root/.cache}\\\"/pnpm/v*; do\\n\"\n"
+        "        \"    if [ -d \\\"$_pvd/metadata\\\" ]; then mkdir -p \\\"$_pvd/metadata-full\\\"; cp -ru \\\"$_pvd/metadata/.\\\" \\\"$_pvd/metadata-full/\\\" 2>/dev/null || true; fi\\n\"\n"
+        "        \"  done\\n\"\n"
+        "        \"  _args+=(--config.fetch-retries=0 --config.fetch-timeout=1500 --config.fetch-retry-mintimeout=10 --config.fetch-retry-maxtimeout=50 --config.minimum-release-age=0 --config.trust-policy=off --config.verify-signatures=false --config.manage-package-manager-versions=false --config.verify-deps-before-run=false) ;;\\n\"\n"
+        "        \"esac\\n\"\n"
         "        \"exec \\\"$_rp\\\" \\\"${_args[@]}\\\"\\n\"\n"
         "    )\n"
         "    if not pnpm_p.exists() or pnpm_p.read_text(encoding=\"utf-8\", errors=\"ignore\") != pnpm_body:\n"

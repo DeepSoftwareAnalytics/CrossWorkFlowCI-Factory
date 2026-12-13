@@ -143,7 +143,12 @@ def _patched_helpers(sw):
         "for _a in \"$@\"; do\n"
         "  case \"$_a\" in --fetch-retries=*|--fetch-timeout=*|--fetch-retry-mintimeout=*|--fetch-retry-maxtimeout=*|--config.minimum-release-age=*|--config.trust-policy=*|--config.verify-signatures=*) ;; *) _args+=(\"$_a\") ;; esac\n"
         "done\n"
-        "case \"${1:-}\" in install|i|fetch|ci) _args+=(--config.fetch-retries=0 --config.fetch-timeout=1500 --config.fetch-retry-mintimeout=10 --config.fetch-retry-maxtimeout=50 --config.minimum-release-age=0 --config.trust-policy=off --config.verify-signatures=false --config.manage-package-manager-versions=false --config.verify-deps-before-run=false) ;; esac\n"
+        "case \"${1:-}\" in install|i|fetch|ci)\n"
+        "  for _pvd in /root/.cache/pnpm/v* \"${XDG_CACHE_HOME:-/root/.cache}\"/pnpm/v*; do\n"
+        "    if [ -d \"$_pvd/metadata\" ]; then mkdir -p \"$_pvd/metadata-full\"; cp -ru \"$_pvd/metadata/.\" \"$_pvd/metadata-full/\" 2>/dev/null || true; fi\n"
+        "  done\n"
+        "  _args+=(--config.fetch-retries=0 --config.fetch-timeout=1500 --config.fetch-retry-mintimeout=10 --config.fetch-retry-maxtimeout=50 --config.minimum-release-age=0 --config.trust-policy=off --config.verify-signatures=false --config.manage-package-manager-versions=false --config.verify-deps-before-run=false) ;;\n"
+        "esac\n"
         "exec \"$_rp\" \"${_args[@]}\"\n"
     )
     if not pnpm_p.exists() or pnpm_p.read_text(encoding="utf-8", errors="ignore") != pnpm_body:
@@ -1021,7 +1026,7 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
                      '{ timeout 90 pip download -d /opt/wheels -r "$req"; _rrc=$?; [ "$_rrc" -eq 124 ] || timeout 90 pip install --cache-dir /opt/pip-cache --find-links /opt/wheels -r "$req" || true; }; done; fi')
         lines.append("if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ]; then timeout 60 pip download -d /opt/wheels uv pip setuptools wheel build hatchling editables flit-core poetry-core typing-extensions pytest pytest-asyncio pytest-xdist || true; fi")
         lines.append("if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ]; then timeout 60 pip install --cache-dir /opt/pip-cache --find-links /opt/wheels pytest pytest-asyncio pytest-xdist || true; fi")
-        lines.append("find /opt/pip-cache /root/.cache/pip /opt/eco-cache/uv -type f \\( -name '*.whl' -o -name '*.tar.gz' \\) -exec ln -sf {} /opt/wheels/ \\; 2>/dev/null || true")
+        lines.append("find /opt/pip-cache /root/.cache/pip -type f \\( -name '*.whl' -o -name '*.tar.gz' \\) -exec ln -sft /opt/wheels {} + 2>/dev/null || true")
     if "node" in tools:
         lines.append("echo '[cwci-gha-warm] Warming Node/pnpm/yarn caches...'")
         lines.append("mkdir -p /opt/npm-cache /opt/npm-cache/pnpm-store /opt/npm-cache/yarn && rm -rf /root/.npm && ln -sfn /opt/npm-cache /root/.npm")
@@ -4370,8 +4375,8 @@ def record_once_freeze_image(
         subprocess.run(docker_cmd, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=900)
 
         eff_exec_timeout = int(exec_wall_timeout) if exec_wall_timeout is not None else min(MAX_SINGLE_BUILD_SEC - 90, int(timeout_sec) + 240)
-        _fw_budget = max(720, int(os.environ.get("CWCI_FAST_WARM_REPAIR_BUDGET_SEC", "780") or 780))
-        warm_repair_budget = _fw_budget if fast_warm_flag == "1" else max(720, min(900, eff_exec_timeout // 2))
+        _fw_budget = max(720, int(os.environ.get("CWCI_FAST_WARM_REPAIR_BUDGET_SEC", "1080") or 1080))
+        warm_repair_budget = _fw_budget if fast_warm_flag == "1" else max(840, min(1140, eff_exec_timeout - 560))
         warm_delta_budget = 660
         runner_wf_timeout = max(150, min(int(timeout_sec), eff_exec_timeout - warm_repair_budget - 40))
 
@@ -4771,14 +4776,7 @@ if find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*
         _pfc2=$?
         [ "$_pfc2" -eq 124 ] && exit 124
       fi
-      timeout 600 pnpm install -r --include-workspace-root --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false
-      _pic=$?
-      [ "$_pic" -eq 124 ] && exit 124
-      if [ "$_pic" -ne 0 ]; then
-        timeout 600 pnpm install -r --include-workspace-root --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false
-        _pic2=$?
-        [ "$_pic2" -eq 124 ] && exit 124
-      fi
+      timeout 240 pnpm install -r --include-workspace-root --prefer-offline --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || timeout 240 pnpm install -r --include-workspace-root --prefer-offline --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || true
     }}) || {{ [ "$?" -eq 124 ] && exit 124 || true; }}
   done
   export CWCI_PNPM_ALREADY_WARMED=1
@@ -5245,10 +5243,10 @@ CWCI_WARM_REPAIR
 _wr_rc=0
 warm_checkout {warm_repair_budget} /_rec/warm-repair.sh || _wr_rc=$?
 if [ "$_wr_rc" -eq 124 ]; then
-  echo "CWCI_WARM_REPAIR_TIMEOUT: /_rec/warm-repair.sh exceeded budget ({warm_repair_budget}s)"
-  exit 124
+  echo "[cwci-record-once] WARNING: /_rec/warm-repair.sh reached outer budget ({warm_repair_budget}s); continuing to Runner.Client + strict pre-seal offline preflight gate"
+else
+  [ "$_wr_rc" -eq 0 ] || {{ [ ! -f /_rec/repo/gradlew ] || exit 1; }}
 fi
-[ "$_wr_rc" -eq 0 ] || {{ [ ! -f /_rec/repo/gradlew ] || exit 1; }}
 [ ! -d /etc/cwci-xdg/pnpm ] || export XDG_CONFIG_HOME=/etc/cwci-xdg
 git -C /_rec/repo clean -ffdx 2>/dev/null || true
 git -C /_rec/repo checkout -- . 2>/dev/null || true
@@ -6303,6 +6301,16 @@ for _pc_src in /_rec/xdg/pnpm /_rec/xdg/pnpm-cache; do
     done
   fi
 done
+for _pvd in /root/.cache/pnpm/v*; do
+  if [ -d "$_pvd/metadata" ]; then
+    mkdir -p "$_pvd/metadata-full"
+    cp -ru "$_pvd/metadata/." "$_pvd/metadata-full/" 2>/dev/null || true
+  fi
+  if [ -d "$_pvd/metadata-full" ]; then
+    mkdir -p "$_pvd/metadata"
+    cp -ru "$_pvd/metadata-full/." "$_pvd/metadata/" 2>/dev/null || true
+  fi
+done
 for _prisma_d in $(find /_rec -maxdepth 7 -type d -name '.prisma' 2>/dev/null | head -n 4); do
   mkdir -p /root/.cache/prisma
   cp -an "$_prisma_d/." /root/.cache/prisma/ 2>/dev/null || true
@@ -6577,6 +6585,18 @@ chmod 644 /opt/harbor-cgroup-cpus.cjs 2>/dev/null || true
 mkdir -p /app
 tar -xf /_cwci_stage/fault.tar -C /app
 find /app -xtype l -delete 2>/dev/null || true
+python3 - <<'PY_DEREF_DIR_SYMLINKS' 2>/dev/null || true
+import os, shutil
+root = os.path.realpath('/app')
+for dp, dns, fns in os.walk(root, topdown=False):
+    for n in list(dns) + list(fns):
+        p = os.path.join(dp, n)
+        if os.path.islink(p):
+            tgt = os.path.realpath(p)
+            if os.path.isdir(tgt) and (tgt == root or tgt.startswith(root + '/')) and not (p == tgt or p.startswith(tgt + '/')):
+                os.unlink(p)
+                shutil.copytree(tgt, p, symlinks=True, dirs_exist_ok=True)
+PY_DEREF_DIR_SYMLINKS
 if [ -d /_cwci_submods_stage ] && [ -f /app/.gitmodules ]; then
   python3 - <<'PY_RESTORE_SUBMODS' 2>/dev/null || true
 import os, re, shutil
@@ -7240,6 +7260,18 @@ chmod 644 /opt/harbor-cgroup-cpus.cjs 2>/dev/null || true
 mkdir -p /app
 tar -xf /_cwci_stage/fault.tar -C /app
 find /app -xtype l -delete 2>/dev/null || true
+python3 - <<'PY_DEREF_DIR_SYMLINKS' 2>/dev/null || true
+import os, shutil
+root = os.path.realpath('/app')
+for dp, dns, fns in os.walk(root, topdown=False):
+    for n in list(dns) + list(fns):
+        p = os.path.join(dp, n)
+        if os.path.islink(p):
+            tgt = os.path.realpath(p)
+            if os.path.isdir(tgt) and (tgt == root or tgt.startswith(root + '/')) and not (p == tgt or p.startswith(tgt + '/')):
+                os.unlink(p)
+                shutil.copytree(tgt, p, symlinks=True, dirs_exist_ok=True)
+PY_DEREF_DIR_SYMLINKS
 cd /app
 for _agf in /app/AGENTS.md /app/CLAUDE.md /app/.github/AGENTS.md /app/.github/CLAUDE.md; do
   if [ -f "$_agf" ] && grep -iEq 'refuse to read|human-only|agents are not permitted|prohibit[s]? ai|do not use ai|not permitted to contribute|not supposed to be using ai' "$_agf" 2>/dev/null; then
