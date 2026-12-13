@@ -113,6 +113,7 @@ if [ -d /root/.cache/mongodb-binaries ]; then
   export MONGOMS_DOWNLOAD_DIR=/root/.cache/mongodb-binaries npm_config_mongoms_download_dir=/root/.cache/mongodb-binaries
 fi
 export TURBO_CONCURRENCY="${TURBO_CONCURRENCY:-4}"
+unset UV_PYTHON
 """
 
 _OFFLINE_APT_SHIM = """#!/usr/bin/env bash
@@ -323,10 +324,12 @@ elif [ "${{1:-}}" = "create" ]; then
 
 elif [ "${{1:-}}" = "inspect" ]; then
   _iargs=()
+  _p1='{{{{if .Config.Healthcheck}}}}'
+  _p2='{{{{if and .Config.Healthcheck .State.Health}}}}'
   for _ia in "$@"; do
     case "$_ia" in
       *".State.Health.Status"*)
-        _ia="${{_ia//{{{{if .Config.Healthcheck}}}}/{{{{if and .Config.Healthcheck .State.Health}}}}}}"
+        _ia="${{_ia//$_p1/$_p2}}"
         ;;
     esac
     _iargs+=("$_ia")

@@ -114,6 +114,7 @@ if "PNPM_CONFIG_FETCH_RETRIES=" not in runner_engine._OFFLINE_ENV_SH:
         "\nif [ -d /_cwci_offline_bin ]; then case \"$PATH\" in /_cwci_offline_bin:*) ;; *) export PATH=\"/_cwci_offline_bin:$PATH\" ;; esac; fi\n"
         "if [ -d /root/.cache/mongodb-binaries ]; then export MONGOMS_DOWNLOAD_DIR=/root/.cache/mongodb-binaries npm_config_mongoms_download_dir=/root/.cache/mongodb-binaries; fi\n"
         "export TURBO_CONCURRENCY=\"${TURBO_CONCURRENCY:-4}\"\n"
+        "unset UV_PYTHON\n"
         "export CARGO_BUILD_JOBS=" + os.environ.get("CWCI_CARGO_BUILD_JOBS", "16") + "\n"
         "export npm_config_fetch_retries=0 NPM_CONFIG_FETCH_RETRIES=0 npm_config_fetch_timeout=1500 npm_config_minimum_release_age=0 npm_config_verify_signatures=false\n"
         "export PNPM_FETCH_RETRIES=0 PNPM_CONFIG_OFFLINE=true pnpm_config_offline=true PNPM_CONFIG_FETCH_RETRIES=0 pnpm_config_fetch_retries=0 PNPM_CONFIG_FETCH_TIMEOUT=1500 pnpm_config_minimum_release_age=0 PNPM_CONFIG_MINIMUM_RELEASE_AGE=0 pnpm_config_trust_policy=off PNPM_CONFIG_TRUST_POLICY=off pnpm_config_verify_signatures=false PNPM_CONFIG_VERIFY_SIGNATURES=false pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false pnpm_config_verify_deps_before_run=false\n"
@@ -139,7 +140,11 @@ def _patched_helpers(sw):
     pnpm_body = (
         "#!/usr/bin/env bash\n"
         "_sd=\"$(cd \"$(dirname \"$0\")\" && pwd)\"; _cp=\":${PATH}:\"; _cp=\"${_cp//:${_sd}:/:}\"; _cp=\"${_cp#:}\"; _cp=\"${_cp%:}\"\n"
-        "_rp=\"$(PATH=\"$_cp\" command -v pnpm 2>/dev/null || true)\"\n"
+        "_rp=\"\"; IFS=: read -ra _pdirs <<< \"$_cp\"\n"
+        "for _pd in \"${_pdirs[@]}\" /opt/eco-cache/pnpm; do\n"
+        "  if [ -n \"$_pd\" ] && [ -f \"$_pd/pnpm\" ] && \"$_pd/pnpm\" --version >/dev/null 2>&1; then _rp=\"$_pd/pnpm\"; break; fi\n"
+        "done\n"
+        "[ -n \"$_rp\" ] || _rp=\"$(PATH=\"$_cp\" command -v pnpm 2>/dev/null || true)\"\n"
         "if [ -z \"$_rp\" ]; then echo \"bash: pnpm: command not found\" >&2; exit 127; fi\n"
         "_args=()\n"
         "for _a in \"$@\"; do\n"
@@ -151,6 +156,7 @@ def _patched_helpers(sw):
         "  done\n"
         "  _args+=(--config.fetch-retries=0 --config.fetch-timeout=1500 --config.fetch-retry-mintimeout=10 --config.fetch-retry-maxtimeout=50 --config.minimum-release-age=0 --config.trust-policy=off --config.verify-signatures=false --config.manage-package-manager-versions=false --config.verify-deps-before-run=false) ;;\n"
         "esac\n"
+        "if ! \"$_rp\" --version >/dev/null 2>&1 && head -c 2 \"$_rp\" 2>/dev/null | grep -q '#!'; then exec node \"$_rp\" \"${_args[@]}\"; fi\n"
         "exec \"$_rp\" \"${_args[@]}\"\n"
     )
     if not pnpm_p.exists() or pnpm_p.read_text(encoding="utf-8", errors="ignore") != pnpm_body:
@@ -224,9 +230,9 @@ def _patched_shim(paths):
     if ".State.Health.Status" not in st:
         _insp_blk = (
             'elif [ "${1:-}" = "inspect" ]; then\n'
-            '  _iargs=()\n'
+            '  _iargs=(); _p1=\'{{if .Config.Healthcheck}}\'; _p2=\'{{if and .Config.Healthcheck .State.Health}}\'\n'
             '  for _ia in "$@"; do\n'
-            '    case "$_ia" in *".State.Health.Status"*) _ia="${_ia//{{if .Config.Healthcheck}}/{{if and .Config.Healthcheck .State.Health}}}" ;; esac\n'
+            '    case "$_ia" in *".State.Health.Status"*) _ia="${_ia//$_p1/$_p2}" ;; esac\n'
             '    _iargs+=("$_ia")\n'
             '  done\n'
             '  exec "$REAL_DOCKER" "${_iargs[@]}"\n\n'
@@ -1374,6 +1380,10 @@ CHECK_NPM_LOCK
                         npm:repair) npm ci --ignore-scripts --no-audit --cache /opt/npm-cache --registry=https://registry.npmjs.org ;;
                         pnpm:check)
                             command -v pnpm >/dev/null || exit 1
+                            for _pvd in /root/.cache/pnpm/v* "${XDG_CACHE_HOME:-/root/.cache}"/pnpm/v*; do
+                                if [[ -d "$_pvd/metadata" ]]; then mkdir -p "$_pvd/metadata-full"; cp -ru "$_pvd/metadata/." "$_pvd/metadata-full/" 2>/dev/null || true; fi
+                                if [[ -d "$_pvd/metadata-full" ]]; then mkdir -p "$_pvd/metadata"; cp -ru "$_pvd/metadata-full/." "$_pvd/metadata/" 2>/dev/null || true; fi
+                            done
                             _pf_tmp=$(mktemp -d /tmp/cwci-pnpm-pf-XXXXXX)
                             tar -cf - --exclude='node_modules' --exclude='.git' --exclude='.venv' --exclude='venv' --exclude='__pycache__' --exclude='target' --exclude='dist' --exclude='build' --exclude='.next' . 2>/dev/null | tar -xf - -C "$_pf_tmp"
                             _pf_rc=0
@@ -1394,24 +1404,24 @@ CHECK_NPM_LOCK
                                 mapfile -t pins < <(sed 's/#.*//;s/^[[:space:]]*//;s/[[:space:]]*$//;/^$/d' .python-version)
                             fi
                             if [[ $mode == repair ]]; then
-                                if (( ${#pins[@]} )); then uv python install "${pins[@]}" || true; fi
+                                if (( ${#pins[@]} )); then env -u UV_PYTHON -u VIRTUAL_ENV uv python install "${pins[@]}" || true; else env -u UV_PYTHON -u VIRTUAL_ENV uv python install || true; fi
                                 if [[ -f uv.lock ]]; then
                                     _uv_tmp=$(mktemp -d /tmp/cwci-uv-rep-XXXXXX)
-                                    (UV_OFFLINE=0 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --locked --all-extras --all-groups --no-install-project ||
-                                     UV_OFFLINE=0 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --no-install-project) || true
+                                    (env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=0 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --locked --all-extras --all-groups --no-install-project ||
+                                     env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=0 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --no-install-project) || true
                                     rm -rf "$_uv_tmp"
                                 fi
                             else
                                 if (( ${#pins[@]} )); then
-                                    for pin in "${pins[@]}"; do uv python find -- "$pin"; done
+                                    for pin in "${pins[@]}"; do env -u UV_PYTHON -u VIRTUAL_ENV uv python find -- "$pin"; done
                                 else
-                                    uv python find
+                                    env -u UV_PYTHON -u VIRTUAL_ENV uv python find
                                 fi
                                 if [[ -f uv.lock ]]; then
                                     _uv_tmp=$(mktemp -d /tmp/cwci-uv-pf-XXXXXX)
                                     _uv_rc=0
-                                    (UV_OFFLINE=1 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --offline --locked --all-extras --all-groups --no-install-project ||
-                                     UV_OFFLINE=1 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --offline --no-install-project) || _uv_rc=$?
+                                    (env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=1 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --offline --locked --all-extras --all-groups --no-install-project ||
+                                     env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=1 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --offline --no-install-project) || _uv_rc=$?
                                     rm -rf "$_uv_tmp"
                                     [[ $_uv_rc -eq 0 ]] || exit 1
                                 fi
@@ -1419,8 +1429,12 @@ CHECK_NPM_LOCK
                     esac
                 ) >/dev/null
                 count=$((count + 1))
-                if [[ $eco == npm && $count -ge 3 ]]; then break; fi
-            done < <(find . -maxdepth 4 \( -name node_modules -o -name .git \) -prune -o -type f -name "$manifest" -print0)
+                if [[ $count -ge 4 ]]; then break; fi
+            done < <(
+                _pex=()
+                [[ -f "./$manifest" ]] && _pex=(-o -name examples -o -name example -o -name fixtures -o -name testdata -o -name __fixtures__)
+                find . -maxdepth 4 \( -name node_modules -o -name .git "${_pex[@]}" \) -prune -o -type f -name "$manifest" -print0
+            )
             ;;
         cargo)
             if [[ -f Cargo.toml ]]; then
