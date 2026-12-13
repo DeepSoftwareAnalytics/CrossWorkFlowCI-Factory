@@ -944,7 +944,7 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
                      "timeout 120 pip install --prefer-binary --cache-dir /opt/pip-cache -e '.[dev,test]' || "
                      "timeout 120 pip install --prefer-binary --cache-dir /opt/pip-cache -e . || true; fi; }; fi")
         lines.append("if [ \"${CWCI_IN_RECORD_ONCE:-0}\" != \"1\" ] || [ \"${CWCI_WARM_DELTA:-0}\" = \"1\" ]; then "
-                     "for req in $(find . -maxdepth 3 \\( -name 'requirements*.txt' -o -name '*-requirements.txt' \\) -not -path '*/.git/*' -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 4); do "
+                     "for req in $(find . -maxdepth 4 \\( -name 'requirements*.txt' -o -name '*-requirements.txt' \\) -not -path '*/.git/*' -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 12); do "
                      '{ timeout 90 pip download -d /opt/wheels -r "$req"; _rrc=$?; [ "$_rrc" -eq 124 ] || timeout 90 pip install --cache-dir /opt/pip-cache --find-links /opt/wheels -r "$req" || true; }; done; fi')
         lines.append("if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ]; then timeout 60 pip download -d /opt/wheels uv pip setuptools wheel build hatchling editables flit-core poetry-core typing-extensions pytest pytest-asyncio pytest-xdist || true; fi")
         lines.append("if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ]; then timeout 60 pip install --cache-dir /opt/pip-cache --find-links /opt/wheels pytest pytest-asyncio pytest-xdist || true; fi")
@@ -970,7 +970,7 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
                 "ln -sfn /usr/local/bin/pnpm /opt/eco-cache/pnpm/pnpm || "
                 "corepack enable || true; fi; "
                 "export PATH=\"/opt/eco-cache/pnpm:$PATH\"; "
-                "for _pl in $(find . -maxdepth 3 -name pnpm-lock.yaml -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' 2>/dev/null | sort | head -n 6); do "
+                "for _pl in $(find . -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' 2>/dev/null | sort | head -n 16); do "
                 "_pdir=$(dirname \"$_pl\"); "
                 "(cd \"$_pdir\" && { timeout 180 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.manage-package-manager-versions=false; _pfc=$?; "
                 "[ \"$_pfc\" -eq 0 ] || [ \"$_pfc\" -eq 124 ] || timeout 150 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store || true; } && "
@@ -980,7 +980,7 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
             )
         if eco.get("has_yarn"):
             lines.append(
-                "for _yl in $(find . -maxdepth 3 -name yarn.lock -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' 2>/dev/null | sort | head -n 6); do "
+                "for _yl in $(find . -maxdepth 5 -name yarn.lock -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' 2>/dev/null | sort | head -n 16); do "
                 "_ydir=$(dirname \"$_yl\"); "
                 "(corepack enable || true); "
                 "(cd \"$_ydir\" && { timeout 120 yarn install --immutable --mode=skip-build; _yrc=$?; "
@@ -991,7 +991,7 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
             "if [ \"${CWCI_NPM_ALREADY_WARMED:-0}\" != \"1\" ] || [ \"${CWCI_WARM_DELTA:-0}\" = \"1\" ]; then "
             "export npm_config_registry=__CWCI_NPM_REGISTRY__ NPM_CONFIG_REGISTRY=__CWCI_NPM_REGISTRY__; "
             "_npm_warmed_dirs=''; "
-            "for _nl in $(find . -maxdepth 4 -name package-lock.json -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' 2>/dev/null | sort | head -n 6); do "
+            "for _nl in $(find . -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' 2>/dev/null | sort | head -n 16); do "
             "_ndir=$(dirname \"$_nl\"); "
             "_npm_warmed_dirs=\"$_npm_warmed_dirs $_ndir \"; "
             "(cd \"$_ndir\" && { timeout 240 npm ci --ignore-scripts --cache /opt/npm-cache --registry=__CWCI_NPM_REGISTRY__; _nrc=$?; "
@@ -4511,14 +4511,14 @@ if find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*
   if [ -x /usr/local/bin/pnpm ] && [ -e /opt/eco-cache/pnpm/pnpm ]; then
     ln -sfn /usr/local/bin/pnpm /opt/eco-cache/pnpm/pnpm 2>/dev/null || true
   fi
-  for pdir in $(find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null | sort -u | head -n 6); do
-    (cd "$pdir" && timeout 240 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.manage-package-manager-versions=false || timeout 240 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store || true)
-    (cd "$pdir" && timeout 240 pnpm install --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.manage-package-manager-versions=false || timeout 240 pnpm install --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store || true)
+  for pdir in $(find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null | sort -u | head -n 16); do
+    (cd "$pdir" && timeout 240 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || timeout 240 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store || true)
+    (cd "$pdir" && timeout 240 pnpm install --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || timeout 240 pnpm install --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store || true)
   done
   export CWCI_PNPM_ALREADY_WARMED=1
 fi
 if find /_rec/repo -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
-  for ndir in $(find /_rec/repo -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null | sort -u | head -n 6); do
+  for ndir in $(find /_rec/repo -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null | sort -u | head -n 16); do
     (cd "$ndir" && timeout 120 npm ci --ignore-scripts --cache /opt/npm-cache --registry=https://registry.npmjs.org --prefer-online || true)
   done
   export CWCI_NPM_ALREADY_WARMED=1
@@ -5002,18 +5002,18 @@ if [ "$_lock_changed" = "1" ]; then
     for _rf in $(find /_rec/wrong_warm -maxdepth 4 -name 'requirements*.txt' -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 10); do
       timeout 120 python3 -m pip download --find-links /opt/wheels -d /opt/wheels -r "$_rf" 2>/dev/null || true
     done
-    for _pf in $(find /_rec/wrong_warm -maxdepth 3 -name pyproject.toml -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 4); do
+    for _pf in $(find /_rec/wrong_warm -maxdepth 4 -name pyproject.toml -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 10); do
       (cd "$(dirname "$_pf")" && timeout 120 python3 -m pip download --find-links /opt/wheels -d /opt/wheels --no-build-isolation . 2>/dev/null || true)
     done
   fi
   if find /_rec/wrong_warm -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' 2>/dev/null | grep -q . && command -v pnpm >/dev/null 2>&1; then
-    for pdir in $(find /_rec/wrong_warm -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null | sort -u | head -n 4); do
-      (cd "$pdir" && pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false timeout 120 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.manage-package-manager-versions=false || true)
-      (cd "$pdir" && pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false timeout 120 pnpm install --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.manage-package-manager-versions=false || true)
+    for pdir in $(find /_rec/wrong_warm -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null | sort -u | head -n 16); do
+      (cd "$pdir" && pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false timeout 120 pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || true)
+      (cd "$pdir" && pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false timeout 120 pnpm install --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || true)
     done
   fi
   if find /_rec/wrong_warm -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' 2>/dev/null | grep -q .; then
-    for ndir in $(find /_rec/wrong_warm -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null | sort -u | head -n 4); do
+    for ndir in $(find /_rec/wrong_warm -maxdepth 5 -name package-lock.json -not -path '*/node_modules/*' -exec dirname {{}} \\; 2>/dev/null | sort -u | head -n 16); do
       (cd "$ndir" && NPM_CONFIG_FETCH_RETRIES=2 NPM_CONFIG_FETCH_TIMEOUT=20000 timeout 90 npm ci --ignore-scripts --cache /opt/npm-cache --registry="${{NPM_CONFIG_REGISTRY:-https://registry.npmjs.org}}" --prefer-online || true)
     done
   fi
