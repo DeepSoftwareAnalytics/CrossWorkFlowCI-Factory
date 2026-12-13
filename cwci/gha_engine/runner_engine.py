@@ -109,6 +109,9 @@ if [ -d /_cwci_offline_bin ]; then
     *) export PATH="/_cwci_offline_bin:$PATH" ;;
   esac
 fi
+if [ -d /root/.cache/mongodb-binaries ]; then
+  export MONGOMS_DOWNLOAD_DIR=/root/.cache/mongodb-binaries npm_config_mongoms_download_dir=/root/.cache/mongodb-binaries
+fi
 """
 
 _OFFLINE_APT_SHIM = """#!/usr/bin/env bash

@@ -112,6 +112,7 @@ for _ek, _ev in (("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", "gc.auto"), ("G
 if "PNPM_CONFIG_FETCH_RETRIES=" not in runner_engine._OFFLINE_ENV_SH:
     runner_engine._OFFLINE_ENV_SH += (
         "\nif [ -d /_cwci_offline_bin ]; then case \"$PATH\" in /_cwci_offline_bin:*) ;; *) export PATH=\"/_cwci_offline_bin:$PATH\" ;; esac; fi\n"
+        "if [ -d /root/.cache/mongodb-binaries ]; then export MONGOMS_DOWNLOAD_DIR=/root/.cache/mongodb-binaries npm_config_mongoms_download_dir=/root/.cache/mongodb-binaries; fi\n"
         "export CARGO_BUILD_JOBS=" + os.environ.get("CWCI_CARGO_BUILD_JOBS", "16") + "\n"
         "export npm_config_fetch_retries=0 NPM_CONFIG_FETCH_RETRIES=0 npm_config_fetch_timeout=1500 npm_config_minimum_release_age=0 npm_config_verify_signatures=false\n"
         "export PNPM_FETCH_RETRIES=0 PNPM_CONFIG_OFFLINE=true pnpm_config_offline=true PNPM_CONFIG_FETCH_RETRIES=0 pnpm_config_fetch_retries=0 PNPM_CONFIG_FETCH_TIMEOUT=1500 pnpm_config_minimum_release_age=0 PNPM_CONFIG_MINIMUM_RELEASE_AGE=0 pnpm_config_trust_policy=off PNPM_CONFIG_TRUST_POLICY=off pnpm_config_verify_signatures=false PNPM_CONFIG_VERIFY_SIGNATURES=false pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false pnpm_config_verify_deps_before_run=false\n"
@@ -5528,8 +5529,9 @@ else
   for _wf_f in /_rec/norm_wf/*.yml /_rec/norm_wf/*.yaml; do
     [ -f "$_wf_f" ] || continue
     _wf_idx=$((_wf_idx + 1))
+    mkdir -p /root/.cache/mongodb-binaries
     env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY PATH="$REC_PATH" \\
-      XDG_DATA_HOME=/_rec/xdg timeout {int(runner_wf_timeout)} /_rec/rs/Runner.Client \\
+      MONGOMS_DOWNLOAD_DIR=/root/.cache/mongodb-binaries XDG_DATA_HOME=/_rec/xdg timeout {int(runner_wf_timeout)} /_rec/rs/Runner.Client \\
       -C /_rec/repo \\
       -W "$_wf_f" \\
       -P ci-runner=-self-hosted \\
@@ -5557,6 +5559,12 @@ fi
 for _rtool in /_rec/run*/_tool; do
   if [ -d "$_rtool" ]; then
     cp -a "$_rtool/." /opt/cwci-toolcache/ 2>/dev/null || true
+  fi
+done
+for _mbd in /_rec/run*/w/*/*/node_modules/.cache/mongodb-memory-server/mongodb-binaries /_rec/repo/node_modules/.cache/mongodb-memory-server/mongodb-binaries /_rec/xdg/mongodb-binaries; do
+  if [ -d "$_mbd" ]; then
+    mkdir -p /root/.cache/mongodb-binaries
+    cp -an "$_mbd/." /root/.cache/mongodb-binaries/ 2>/dev/null || true
   fi
 done
 if [ -d /_rec/xdg/mise ]; then

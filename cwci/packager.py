@@ -3486,6 +3486,7 @@ def _run_direct_gha_verifier_trial(
         "if \"PNPM_CONFIG_FETCH_RETRIES=\" not in re_m._OFFLINE_ENV_SH:\n"
         "    re_m._OFFLINE_ENV_SH += (\n"
         "        \"\\nif [ -d /_cwci_offline_bin ]; then case \\\"$PATH\\\" in /_cwci_offline_bin:*) ;; *) export PATH=\\\"/_cwci_offline_bin:$PATH\\\" ;; esac; fi\\n\"\n"
+        "        \"if [ -d /root/.cache/mongodb-binaries ]; then export MONGOMS_DOWNLOAD_DIR=/root/.cache/mongodb-binaries npm_config_mongoms_download_dir=/root/.cache/mongodb-binaries; fi\\n\"\n"
         "        f\"export CARGO_BUILD_JOBS={_cbj}\\n\"\n"
         "        \"export npm_config_fetch_retries=0 NPM_CONFIG_FETCH_RETRIES=0 npm_config_fetch_timeout=1500 npm_config_fetch_retry_mintimeout=10 npm_config_fetch_retry_maxtimeout=50 npm_config_minimum_release_age=0 npm_config_verify_signatures=false\\n\"\n"
         "        \"export PNPM_FETCH_RETRIES=0 PNPM_CONFIG_OFFLINE=true pnpm_config_offline=true PNPM_CONFIG_FETCH_RETRIES=0 pnpm_config_fetch_retries=0 PNPM_CONFIG_FETCH_TIMEOUT=1500 pnpm_config_fetch_retry_mintimeout=10 pnpm_config_fetch_retry_maxtimeout=50 pnpm_config_minimum_release_age=0 PNPM_CONFIG_MINIMUM_RELEASE_AGE=0 pnpm_config_trust_policy=off PNPM_CONFIG_TRUST_POLICY=off pnpm_config_verify_signatures=false PNPM_CONFIG_VERIFY_SIGNATURES=false pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false pnpm_config_verify_deps_before_run=false\\n\"\n"
