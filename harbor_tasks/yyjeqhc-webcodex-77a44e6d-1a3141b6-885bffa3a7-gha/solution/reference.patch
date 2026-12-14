@@ -1,0 +1,964 @@
+diff --git a/apps/desktop/src-tauri/Cargo.lock b/apps/desktop/src-tauri/Cargo.lock
+index ae5122f..74442f0 100644
+--- a/apps/desktop/src-tauri/Cargo.lock
++++ b/apps/desktop/src-tauri/Cargo.lock
+@@ -3070,7 +3070,7 @@ checksum = "3fbf2ae1b8bc8e02df939598064d22402220cd5bbcca1c76f7d6a310974d5615"
+ dependencies = [
+  "dyn-clone",
+  "indexmap 1.9.3",
+- "schemars_derive",
++ "schemars_derive 0.8.22",
+  "serde",
+  "serde_json",
+  "url",
+@@ -3097,6 +3097,7 @@ checksum = "687274d293b6cdc6e73e0fee520bf2049650090d7164f87672d212a3c530cf4a"
+ dependencies = [
+  "dyn-clone",
+  "ref-cast",
++ "schemars_derive 1.2.2",
+  "serde",
+  "serde_json",
+ ]
+@@ -3109,10 +3110,22 @@ checksum = "32e265784ad618884abaea0600a9adf15393368d840e0222d101a072f3f7534d"
+ dependencies = [
+  "proc-macro2",
+  "quote",
+- "serde_derive_internals",
++ "serde_derive_internals 0.29.1",
+  "syn 2.0.119",
+ ]
+ 
++[[package]]
++name = "schemars_derive"
++version = "1.2.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d98c67716b46af2f0b8cf752abc930f6f9aecfbf671ecfb531db8a31dbe4e2ba"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "serde_derive_internals 0.30.0",
++ "syn 3.0.4",
++]
++
+ [[package]]
+ name = "scopeguard"
+ version = "1.2.0"
+@@ -3201,6 +3214,17 @@ dependencies = [
+  "syn 2.0.119",
+ ]
+ 
++[[package]]
++name = "serde_derive_internals"
++version = "0.30.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f852137cce035d6a4df67ccce505ff6b3e9fd3a10e3e52b24dc71e650bb1a9bd"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 3.0.4",
++]
++
+ [[package]]
+ name = "serde_json"
+ version = "1.0.151"
+@@ -4658,6 +4682,7 @@ version = "0.4.1"
+ dependencies = [
+  "base64 0.22.1",
+  "getrandom 0.3.4",
++ "schemars 1.2.2",
+  "serde",
+  "serde_json",
+  "sha2",
+diff --git a/crates/webcodex-tool-contracts/src/tests/input_schemas.rs b/crates/webcodex-tool-contracts/src/tests/input_schemas.rs
+index 56d7dea..4744418 100644
+--- a/crates/webcodex-tool-contracts/src/tests/input_schemas.rs
++++ b/crates/webcodex-tool-contracts/src/tests/input_schemas.rs
+@@ -1036,3 +1036,64 @@ fn agent_continuation_bind_requires_canonical_view_fence_without_model_exposure(
+         .iter()
+         .any(|spec| spec.name == bind.name));
+ }
++
++#[test]
++fn skill_runtime_and_management_schemas_preserve_typed_bounds() {
++    let list = input_schema_for_tool("skill_list");
++    assert_eq!(list["properties"]["project"]["minLength"], 1);
++    assert_eq!(list["properties"]["query"]["maxLength"], 200);
++    assert_eq!(list["properties"]["limit"]["maximum"], 64);
++    assert_eq!(
++        list["properties"]["expected_catalog_revision"]["pattern"],
++        "^wc_skillcat_[A-Za-z0-9_-]{43}$"
++    );
++
++    let read = input_schema_for_tool("skill_read_file");
++    assert_eq!(read["properties"]["project"]["minLength"], 1);
++    assert_eq!(
++        read["properties"]["skill_id"]["pattern"],
++        "^wc_skill_[A-Za-z0-9_-]{21}[AQgw]$"
++    );
++    assert_eq!(read["properties"]["path"]["maxLength"], 512);
++    assert_eq!(read["properties"]["start_line"]["minimum"], 1);
++    assert_eq!(read["properties"]["limit"]["maximum"], 400);
++    assert_eq!(
++        read["properties"]["expected_definition_revision"]["pattern"],
++        "^[0-9a-f]{64}$"
++    );
++
++    let versions = input_schema_for_tool("skill_versions");
++    assert_eq!(versions["properties"]["skill_key"]["maxLength"], 96);
++    assert_eq!(
++        versions["properties"]["skill_key"]["pattern"],
++        "^[A-Za-z0-9._-]+$"
++    );
++    assert_eq!(versions["properties"]["limit"]["maximum"], 64);
++
++    let install = input_schema_for_tool("skill_install");
++    assert_eq!(install["properties"]["artifact_path"]["maxLength"], 1024);
++    assert_eq!(
++        install["properties"]["expected_artifact_sha256"]["pattern"],
++        "^[0-9a-f]{64}$"
++    );
++    assert_eq!(install["properties"]["idempotency_key"]["maxLength"], 128);
++    assert_eq!(install["properties"]["activate"]["default"], false);
++
++    for name in ["skill_activate", "skill_remove_revision"] {
++        let schema = input_schema_for_tool(name);
++        assert_eq!(schema["properties"]["skill_key"]["maxLength"], 96, "{name}");
++        assert_eq!(
++            schema["properties"]["package_revision"]["pattern"], "^wc_skillpkg_[A-Za-z0-9_-]{43}$",
++            "{name}"
++        );
++        assert_eq!(
++            schema["properties"]["expected_state_revision"]["pattern"],
++            "^wc_skillstate_[A-Za-z0-9_-]{43}$",
++            "{name}"
++        );
++        assert_eq!(
++            schema["properties"]["idempotency_key"]["maxLength"], 128,
++            "{name}"
++        );
++    }
++}
+diff --git a/crates/webcodex-tool-contracts/src/tool_call.rs b/crates/webcodex-tool-contracts/src/tool_call.rs
+index 3f4db47..86957ce 100644
+--- a/crates/webcodex-tool-contracts/src/tool_call.rs
++++ b/crates/webcodex-tool-contracts/src/tool_call.rs
+@@ -7,7 +7,8 @@
+ #[cfg(feature = "workspace-checkpoints")]
+ use super::tool_inputs::CheckpointValidationInput;
+ use super::tool_inputs::{
+-    default_true, ApplyFileChangeInput, ExecutionPurpose, ExecutionShell, SessionMode,
++    default_true, ApplyFileChangeInput, ExecutionPurpose, ExecutionShell, GoalLifecycleInput,
++    SessionMode, WorkOnProjectMode,
+ };
+ use crate::{lookup_tool_definition, model_visible_tool_names_csv};
+ use schemars::JsonSchema;
+@@ -39,12 +40,34 @@ pub const TOOL_CALL_TOOL_FIELD: &str = "tool";
+ pub const TOOL_CALL_PARAMS_FIELD: &str = "params";
+ pub const TOOL_CALL_WRAPPER_FIELDS: &[&str] = &[TOOL_CALL_TOOL_FIELD, TOOL_CALL_PARAMS_FIELD];
+ 
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
++#[serde(rename_all = "snake_case")]
++pub enum PluginToolAction {
++    List,
++    Check,
++    Reload,
++    Describe,
++    Call,
++}
++
++impl PluginToolAction {
++    pub const fn as_str(self) -> &'static str {
++        match self {
++            Self::List => "list",
++            Self::Check => "check",
++            Self::Reload => "reload",
++            Self::Describe => "describe",
++            Self::Call => "call",
++        }
++    }
++}
++
+ #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+ #[serde(deny_unknown_fields)]
+ pub struct PluginToolCall {
+     /// Gateway operation. Discovery starts from an exact caller-visible Runner; call uses only an
+     /// opaque binding from describe.
+-    pub action: String,
++    pub action: PluginToolAction,
+     /// Exact caller-visible Runner client_id. Required for check/reload/describe and for Runner-scoped
+     /// list operations.
+     #[schemars(length(min = 1, max = 128))]
+@@ -109,8 +132,8 @@ impl PluginToolCall {
+                 .map_err(|_| "arguments exceed Plugin bounds".to_string())?;
+         }
+ 
+-        match self.action.as_str() {
+-            "list" => {
++        match self.action {
++            PluginToolAction::List => {
+                 if self.tool.is_some() || self.binding.is_some() || self.arguments.is_some() {
+                     return Err("action=list accepts only optional runner and plugin".to_string());
+                 }
+@@ -118,7 +141,7 @@ impl PluginToolCall {
+                     return Err("action=list requires runner when plugin is provided".to_string());
+                 }
+             }
+-            "check" => {
++            PluginToolAction::Check => {
+                 if self.runner.is_none()
+                     || self.plugin.is_none()
+                     || self.tool.is_some()
+@@ -128,7 +151,7 @@ impl PluginToolCall {
+                     return Err("action=check requires only runner and plugin".to_string());
+                 }
+             }
+-            "reload" => {
++            PluginToolAction::Reload => {
+                 if self.runner.is_none()
+                     || self.plugin.is_some()
+                     || self.tool.is_some()
+@@ -138,7 +161,7 @@ impl PluginToolCall {
+                     return Err("action=reload requires only runner".to_string());
+                 }
+             }
+-            "describe" => {
++            PluginToolAction::Describe => {
+                 if self.runner.is_none()
+                     || self.plugin.is_none()
+                     || self.tool.is_none()
+@@ -150,7 +173,7 @@ impl PluginToolCall {
+                     );
+                 }
+             }
+-            "call" => {
++            PluginToolAction::Call => {
+                 if self.binding.is_none()
+                     || self.arguments.is_none()
+                     || self.runner.is_some()
+@@ -160,11 +183,6 @@ impl PluginToolCall {
+                     return Err("action=call requires only binding and arguments".to_string());
+                 }
+             }
+-            _ => {
+-                return Err(
+-                    "action must be one of list, check, reload, describe, or call".to_string(),
+-                )
+-            }
+         }
+         Ok(())
+     }
+@@ -882,6 +900,7 @@ pub enum ToolCall {
+         #[serde(default)]
+         path: Option<String>,
+         #[schemars(extend("default" = "checkout"))]
++        #[schemars(with = "Option<WorkOnProjectMode>")]
+         /// Optional bootstrap mode. Omitted or checkout preserves existing behavior exactly. worktree is
+         /// supported only with client_id + path and asks the Runner to create/recover an isolated managed
+         /// detached worktree, register it as an ordinary Project, then start the Workflow Session.
+@@ -2222,13 +2241,21 @@ pub enum ToolCall {
+     /// model-hidden globally and exposed only by capable Stateless MCP Full
+     /// Operator surfaces.
+     SkillList {
++        /// Required authorized runtime Project id.
++        #[schemars(length(min = 1))]
+         project: String,
++        /// Optional bounded case-insensitive substring filter over Skill name and description only.
++        #[schemars(length(max = 200))]
+         #[serde(default)]
+         query: Option<String>,
++        #[schemars(range(min = 0))]
+         #[serde(default)]
+         offset: Option<usize>,
++        #[schemars(range(min = 1, max = 64))]
+         #[serde(default)]
+         limit: Option<usize>,
++        /// Optional catalog revision guard. If current discovery differs, fail instead of continuing an old offset.
++        #[schemars(regex(pattern = "^wc_skillcat_[A-Za-z0-9_-]{43}$"))]
+         #[serde(default)]
+         expected_catalog_revision: Option<String>,
+         #[serde(default)]
+@@ -2237,16 +2264,23 @@ pub enum ToolCall {
+ 
+     /// Read one bounded UTF-8 text resource from a selected Skill package.
+     SkillReadFile {
++        #[schemars(length(min = 1))]
+         project: String,
++        #[schemars(regex(pattern = "^wc_skill_[A-Za-z0-9_-]{21}[AQgw]$"))]
+         skill_id: String,
++        #[schemars(length(min = 1, max = 512))]
+         #[serde(default)]
+         path: Option<String>,
++        #[schemars(range(min = 1))]
+         #[serde(default)]
+         start_line: Option<usize>,
++        #[schemars(range(min = 1, max = 400))]
+         #[serde(default)]
+         limit: Option<usize>,
++        #[schemars(regex(pattern = "^[0-9a-f]{64}$"))]
+         #[serde(default)]
+         expected_definition_revision: Option<String>,
++        #[schemars(regex(pattern = "^wc_skillpkg_[A-Za-z0-9_-]{43}$"))]
+         #[serde(default)]
+         expected_package_revision: Option<String>,
+         #[serde(default)]
+@@ -2254,10 +2288,15 @@ pub enum ToolCall {
+     },
+ 
+     SkillVersions {
++        #[schemars(length(min = 1))]
+         project: String,
++        #[schemars(length(min = 1, max = 96))]
++        #[schemars(regex(pattern = "^[A-Za-z0-9._-]+$"))]
+         skill_key: String,
++        #[schemars(range(min = 0))]
+         #[serde(default)]
+         offset: Option<usize>,
++        #[schemars(range(min = 1, max = 64))]
+         #[serde(default)]
+         limit: Option<usize>,
+         #[serde(default)]
+@@ -2265,13 +2304,21 @@ pub enum ToolCall {
+     },
+ 
+     SkillInstall {
++        #[schemars(length(min = 1))]
+         project: String,
++        #[schemars(length(min = 1, max = 96))]
++        #[schemars(regex(pattern = "^[A-Za-z0-9._-]+$"))]
+         skill_key: String,
++        #[schemars(length(min = 1, max = 1024))]
+         artifact_path: String,
++        #[schemars(regex(pattern = "^[0-9a-f]{64}$"))]
+         expected_artifact_sha256: String,
++        #[schemars(length(min = 1, max = 128))]
+         idempotency_key: String,
++        #[schemars(extend("default" = false))]
+         #[serde(default)]
+         activate: Option<bool>,
++        #[schemars(regex(pattern = "^wc_skillstate_[A-Za-z0-9_-]{43}$"))]
+         #[serde(default)]
+         expected_state_revision: Option<String>,
+         #[serde(default)]
+@@ -2279,20 +2326,32 @@ pub enum ToolCall {
+     },
+ 
+     SkillActivate {
++        #[schemars(length(min = 1))]
+         project: String,
++        #[schemars(length(min = 1, max = 96))]
++        #[schemars(regex(pattern = "^[A-Za-z0-9._-]+$"))]
+         skill_key: String,
++        #[schemars(regex(pattern = "^wc_skillpkg_[A-Za-z0-9_-]{43}$"))]
+         package_revision: String,
++        #[schemars(regex(pattern = "^wc_skillstate_[A-Za-z0-9_-]{43}$"))]
+         expected_state_revision: String,
++        #[schemars(length(min = 1, max = 128))]
+         idempotency_key: String,
+         #[serde(default)]
+         session_id: Option<String>,
+     },
+ 
+     SkillRemoveRevision {
++        #[schemars(length(min = 1))]
+         project: String,
++        #[schemars(length(min = 1, max = 96))]
++        #[schemars(regex(pattern = "^[A-Za-z0-9._-]+$"))]
+         skill_key: String,
++        #[schemars(regex(pattern = "^wc_skillpkg_[A-Za-z0-9_-]{43}$"))]
+         package_revision: String,
++        #[schemars(regex(pattern = "^wc_skillstate_[A-Za-z0-9_-]{43}$"))]
+         expected_state_revision: String,
++        #[schemars(length(min = 1, max = 128))]
+         idempotency_key: String,
+         #[serde(default)]
+         session_id: Option<String>,
+@@ -2337,7 +2396,7 @@ pub enum ToolCall {
+         /// Closed authoritative Goal lifecycle. Execution/presentation states such as implementing,
+         /// blocked, or waiting_validation are not Goal lifecycle values.
+         #[serde(default)]
+-        lifecycle: Option<String>,
++        lifecycle: Option<GoalLifecycleInput>,
+         #[schemars(extend("default" = 0))]
+         /// Bounded SQLite-compatible page offset.
+         #[schemars(range(min = 0, max = 9223372036854775807i64))]
+@@ -2370,7 +2429,7 @@ pub enum ToolCall {
+         /// Closed authoritative Goal lifecycle. Execution/presentation states such as implementing,
+         /// blocked, or waiting_validation are not Goal lifecycle values.
+         #[serde(default)]
+-        lifecycle: Option<String>,
++        lifecycle: Option<GoalLifecycleInput>,
+         /// Optional bounded terminal reason; valid only with an explicit completed or cancelled transition.
+         #[schemars(length(min = 1, max = 4096))]
+         #[serde(default)]
+@@ -3634,6 +3693,7 @@ pub enum ToolCall {
+         #[schemars(regex(pattern = "^[0-9a-f]{64}$"))]
+         #[serde(default)]
+         expected_sha256: Option<String>,
++        #[schemars(skip)]
+         #[serde(default)]
+         as_image: Option<bool>,
+     },
+@@ -4097,6 +4157,7 @@ pub enum ToolCall {
+         /// Bounded exact Runner client_ids. Mutually exclusive with client_id; duplicates are rejected.
+         #[schemars(length(min = 1, max = 8))]
+         #[schemars(inner(length(min = 1, max = 128)))]
++        #[schemars(extend("uniqueItems" = true))]
+         #[serde(default)]
+         client_ids: Option<Vec<String>>,
+         /// When false, omit Project bodies while retaining each Runner project count. Defaults to true for
+diff --git a/crates/webcodex-tool-contracts/src/tool_inputs.rs b/crates/webcodex-tool-contracts/src/tool_inputs.rs
+index 0dee19d..d0991be 100644
+--- a/crates/webcodex-tool-contracts/src/tool_inputs.rs
++++ b/crates/webcodex-tool-contracts/src/tool_inputs.rs
+@@ -30,6 +30,41 @@ impl StartupDetail {
+     }
+ }
+ 
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
++#[serde(rename_all = "snake_case")]
++pub enum WorkOnProjectMode {
++    #[default]
++    Checkout,
++    Worktree,
++}
++
++impl WorkOnProjectMode {
++    pub const fn as_str(self) -> &'static str {
++        match self {
++            Self::Checkout => "checkout",
++            Self::Worktree => "worktree",
++        }
++    }
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
++#[serde(rename_all = "snake_case")]
++pub enum GoalLifecycleInput {
++    Active,
++    Completed,
++    Cancelled,
++}
++
++impl GoalLifecycleInput {
++    pub const fn as_str(self) -> &'static str {
++        match self {
++            Self::Active => "active",
++            Self::Completed => "completed",
++            Self::Cancelled => "cancelled",
++        }
++    }
++}
++
+ #[cfg(feature = "workspace-checkpoints")]
+ pub use webcodex_core::runtime_contract::{
+     CHECKPOINT_KIND_VALUES, CHECKPOINT_VALIDATION_STATUS_VALUES,
+diff --git a/crates/webcodex-validation/src/profile_tests.rs b/crates/webcodex-validation/src/profile_tests.rs
+index c0e3ebf..50b5a85 100644
+--- a/crates/webcodex-validation/src/profile_tests.rs
++++ b/crates/webcodex-validation/src/profile_tests.rs
+@@ -13,7 +13,7 @@ use webcodex_tool_runtime_contracts::{
+     tool_audit::{
+         is_structured_validation_target_identity, session_log_arguments_for_tool_request,
+     },
+-    ToolCall,
++    ToolCall, ToolCallAuditProjection,
+ };
+ 
+ #[test]
+@@ -247,14 +247,30 @@ fn go_test_schema_and_audit_projection_are_bounded_and_explicit() {
+         "unrecognized_private_field": "NEVER_PERSIST_GO_TEST_UNKNOWN"
+     });
+     let raw_audit = session_log_arguments_for_tool_request("go_test", &raw);
+-    let target_id = raw_audit["validation_target_id"]
++    assert_eq!(raw_audit, serde_json::json!({}));
++    assert!(!raw_audit
++        .to_string()
++        .contains("NEVER_PERSIST_GO_TEST_UNKNOWN"));
++
++    let call = ToolCall::from_tool_name(
++        "go_test",
++        serde_json::json!({
++            "project": "agent:test:demo",
++            "cwd": "internal/control",
++            "packages": ["./internal/control", "./internal/node"],
++            "timeout_secs": 90
++        }),
++    )
++    .unwrap();
++    let typed_audit = call.session_log_arguments();
++    let target_id = typed_audit["validation_target_id"]
+         .as_str()
+         .expect("go_test audit projection should include validation_target_id");
+     assert!(
+         is_structured_validation_target_identity(target_id),
+         "unexpected go_test validation target identity: {target_id}"
+     );
+-    let mut audit_without_target = raw_audit.clone();
++    let mut audit_without_target = typed_audit;
+     audit_without_target
+         .as_object_mut()
+         .unwrap()
+@@ -269,21 +285,6 @@ fn go_test_schema_and_audit_projection_are_bounded_and_explicit() {
+             "timeout_secs": 90
+         })
+     );
+-    assert!(!raw_audit
+-        .to_string()
+-        .contains("NEVER_PERSIST_GO_TEST_UNKNOWN"));
+-
+-    let call = ToolCall::from_tool_name(
+-        "go_test",
+-        serde_json::json!({
+-            "project": "agent:test:demo",
+-            "cwd": "internal/control",
+-            "packages": ["./internal/control", "./internal/node"],
+-            "timeout_secs": 90
+-        }),
+-    )
+-    .unwrap();
+-    assert_eq!(call.session_log_arguments(), raw_audit);
+ }
+ 
+ #[test]
+diff --git a/src/mcp_tests/file_import.rs b/src/mcp_tests/file_import.rs
+index 5c979f2..45ec403 100644
+--- a/src/mcp_tests/file_import.rs
++++ b/src/mcp_tests/file_import.rs
+@@ -883,6 +883,24 @@ async fn oauth_mcp_file_import_startup_env_stateless_2026_crosses_provenance_gat
+     let service = Service::new(build_test_router(config, db, runtime));
+     let agent = tokio::spawn(complete_mcp_import_save(registry, pptx.clone()));
+     let temporary_url = "https://download.example/temporary-secret-token/stateless-import.pptx";
++    let forged_provenance_error = crate::tool_runtime::ToolCall::from_tool_name(
++        "import_conversation_files_to_project",
++        json!({
++            "project": "agent:importer:demo",
++            "openaiFileIdRefs": [{
++                "download_url": temporary_url,
++                "file_id": "file_stateless_host_rewritten",
++                "mime_type": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
++                "file_name": "source.pptx"
++            }],
++            "host_file_import_provenance": "GptActionOpenAiHost"
++        }),
++    )
++    .expect_err("caller-controlled host provenance must fail closed at the canonical parser");
++    assert!(
++        forged_provenance_error.contains("unknown field `host_file_import_provenance`"),
++        "{forged_provenance_error}"
++    );
+     let (status, body, _) = oauth_mcp_request(
+         &service,
+         &token,
+@@ -899,8 +917,7 @@ async fn oauth_mcp_file_import_startup_env_stateless_2026_crosses_provenance_gat
+                 }],
+                 "output_dir": "paper/export",
+                 "targets": ["stateless-import.pptx"],
+-                "overwrite": false,
+-                "host_file_import_provenance": "GptActionOpenAiHost"
++                "overwrite": false
+             }
+         })),
+     )
+diff --git a/src/mcp_tests/http_transport.rs b/src/mcp_tests/http_transport.rs
+index 8ac5e35..48b1d59 100644
+--- a/src/mcp_tests/http_transport.rs
++++ b/src/mcp_tests/http_transport.rs
+@@ -1900,7 +1900,7 @@ async fn http_mcp_2026_collaboration_completion_preserves_explicit_recorder_prov
+         .unwrap()
+         .assignment_fence;
+ 
+-    let completion_arguments = with_mcp_recording_session(
++    let forged_completion_arguments = with_mcp_recording_session(
+         json!({
+             "session_id": coordinator_id,
+             "message_id": todo_id,
+@@ -1911,6 +1911,31 @@ async fn http_mcp_2026_collaboration_completion_preserves_explicit_recorder_prov
+         }),
+         &worker_id,
+     );
++    let (status, forged_body) = stateless_2026_tool_call(
++        &service,
++        "secret",
++        2340,
++        "complete_session_message",
++        forged_completion_arguments,
++        None,
++    )
++    .await;
++    assert_eq!(status, StatusCode::BAD_REQUEST, "{forged_body}");
++    assert_eq!(forged_body["error"]["code"], -32602);
++    assert!(forged_body["error"]["message"]
++        .as_str()
++        .is_some_and(|message| message.contains("unknown field `author_session_id`")));
++
++    let completion_arguments = with_mcp_recording_session(
++        json!({
++            "session_id": coordinator_id,
++            "message_id": todo_id,
++            "answer": "Reviewed and completed under the explicit worker recorder.",
++            "completion_key": "stateless-recorder-v1",
++            "expected_assignment_fence": assignment_fence.clone(),
++        }),
++        &worker_id,
++    );
+     let (status, completed_body) = stateless_2026_tool_call(
+         &service,
+         "secret",
+diff --git a/src/plugin_gateway.rs b/src/plugin_gateway.rs
+index 76981cd..616951b 100644
+--- a/src/plugin_gateway.rs
++++ b/src/plugin_gateway.rs
+@@ -21,6 +21,7 @@ use serde_json::{json, Value};
+ use std::collections::{HashMap, VecDeque};
+ use std::sync::Mutex;
+ use std::time::Duration;
++use webcodex_tool_contracts::PluginToolAction;
+ 
+ pub(crate) const PLUGIN_TOOL_NAME: &str = "plugin_tool";
+ const MAX_PLUGIN_BINDINGS: usize = 512;
+@@ -145,18 +146,19 @@ pub(crate) enum PluginOperation {
+     Call,
+ }
+ 
+-impl PluginOperation {
+-    fn parse(action: &str) -> Option<Self> {
++impl From<PluginToolAction> for PluginOperation {
++    fn from(action: PluginToolAction) -> Self {
+         match action {
+-            "list" => Some(Self::List),
+-            "check" => Some(Self::Check),
+-            "reload" => Some(Self::Reload),
+-            "describe" => Some(Self::Describe),
+-            "call" => Some(Self::Call),
+-            _ => None,
++            PluginToolAction::List => Self::List,
++            PluginToolAction::Check => Self::Check,
++            PluginToolAction::Reload => Self::Reload,
++            PluginToolAction::Describe => Self::Describe,
++            PluginToolAction::Call => Self::Call,
+         }
+     }
++}
+ 
++impl PluginOperation {
+     pub(crate) fn policy(self) -> SpecializedOperationPolicy {
+         match self {
+             Self::List => SpecializedOperationPolicy::read(
+@@ -359,8 +361,7 @@ pub(crate) async fn invoke(
+     auth: Option<&AuthContext>,
+     transport: SessionTransport,
+ ) -> Result<PluginInvocationResult, SpecializedGovernanceDenial> {
+-    let operation = PluginOperation::parse(&request.action)
+-        .expect("PluginToolCall parser admits only the closed action vocabulary");
++    let operation = PluginOperation::from(request.action);
+     let policy = operation.policy();
+     let audit = audit_request_with_identity(runtime, &request, auth).await;
+     let permit = runtime
+diff --git a/src/tool_runtime/dispatch.rs b/src/tool_runtime/dispatch.rs
+index fc07af8..32e124d 100644
+--- a/src/tool_runtime/dispatch.rs
++++ b/src/tool_runtime/dispatch.rs
+@@ -2247,7 +2247,12 @@ impl ToolRuntime {
+                 lifecycle,
+                 offset,
+                 limit,
+-            } => self.list_goals(auth, lifecycle, offset, limit),
++            } => self.list_goals(
++                auth,
++                lifecycle.map(|value| value.as_str().to_string()),
++                offset,
++                limit,
++            ),
+ 
+             ToolCall::UpdateGoal {
+                 goal_id,
+@@ -2263,7 +2268,7 @@ impl ToolRuntime {
+                 expected_revision,
+                 title,
+                 objective,
+-                lifecycle,
++                lifecycle.map(|value| value.as_str().to_string()),
+                 terminal_reason,
+                 idempotency_key,
+             ),
+diff --git a/src/tool_runtime/tests/apply_text_edits.rs b/src/tool_runtime/tests/apply_text_edits.rs
+index c0294d4..89a7cfc 100644
+--- a/src/tool_runtime/tests/apply_text_edits.rs
++++ b/src/tool_runtime/tests/apply_text_edits.rs
+@@ -21,35 +21,38 @@ fn scoped_text_edit(
+ fn apply_text_edits_occurrence_and_recovery_schemas_are_model_visible() {
+     let specs = registered_tool_specs();
+     let spec = spec_named(&specs, "apply_text_edits");
+-    let edit_variants = spec.input_schema["properties"]["changes"]["items"]["oneOf"][0]
+-        ["properties"]["edits"]["items"]["oneOf"]
++    let change_variants = spec.input_schema["properties"]["changes"]["items"]["anyOf"]
+         .as_array()
+-        .unwrap();
+-    assert_eq!(edit_variants.len(), 4);
+-    for variant in edit_variants {
+-        assert_eq!(variant["properties"]["occurrence"]["type"], "integer");
+-        assert_eq!(variant["properties"]["occurrence"]["minimum"], 1);
+-        let line_scope = &variant["properties"]["line_scope"];
+-        assert_eq!(line_scope["type"], "object");
+-        assert_eq!(line_scope["additionalProperties"], false);
+-        assert_eq!(
+-            line_scope["required"],
+-            serde_json::json!(["start_line", "end_line"])
+-        );
+-        assert_eq!(line_scope["properties"]["start_line"]["minimum"], 1);
+-        assert_eq!(line_scope["properties"]["end_line"]["minimum"], 1);
+-        assert!(!variant["required"]
+-            .as_array()
+-            .unwrap()
+-            .contains(&serde_json::json!("occurrence")));
+-    }
+-    for variant in &edit_variants[2..] {
+-        assert!(variant["properties"]["new_text"].get("minLength").is_none());
+-        assert!(variant["properties"]["new_text"]["description"]
+-            .as_str()
+-            .unwrap()
+-            .contains("no-op"));
+-    }
++        .expect("apply_text_edits change wire union");
++    let canonical = change_variants
++        .iter()
++        .find(|variant| variant["properties"].get("kind").is_some())
++        .expect("canonical apply-file-change wire variant");
++    let edit = &canonical["properties"]["edits"]["items"];
++    assert_eq!(
++        edit["properties"]["kind"]["enum"],
++        serde_json::json!([
++            "replace_exact",
++            "insert_after",
++            "insert_before",
++            "delete_exact"
++        ])
++    );
++    assert_eq!(edit["properties"]["occurrence"]["type"], "integer");
++    assert_eq!(edit["properties"]["occurrence"]["minimum"], 1);
++    let line_scope = &edit["properties"]["line_scope"];
++    assert_eq!(line_scope["type"], "object");
++    assert_eq!(line_scope["additionalProperties"], false);
++    assert_eq!(
++        line_scope["required"],
++        serde_json::json!(["start_line", "end_line"])
++    );
++    assert_eq!(line_scope["properties"]["start_line"]["minimum"], 1);
++    assert_eq!(line_scope["properties"]["end_line"]["minimum"], 1);
++    assert!(!edit["required"]
++        .as_array()
++        .unwrap()
++        .contains(&serde_json::json!("occurrence")));
+     let output_properties = &spec.output_schema["properties"]["output"]["properties"];
+     for removed in [
+         "conflict_recovery",
+@@ -125,15 +128,17 @@ fn apply_text_edits_occurrence_and_recovery_schemas_are_model_visible() {
+     let openapi = crate::openapi::build_openapi_spec();
+     let action = &openapi["paths"]["/api/actions/apply_text_edits"]["post"];
+     assert_eq!(action["operationId"], "apply_text_edits");
+-    let action_edit_variants = action["requestBody"]["content"]["application/json"]["schema"]
+-        ["properties"]["changes"]["items"]["oneOf"][0]["properties"]["edits"]["items"]["oneOf"]
++    let action_change_variants = action["requestBody"]["content"]["application/json"]["schema"]
++        ["properties"]["changes"]["items"]["anyOf"]
+         .as_array()
+-        .expect("Action apply_text_edits edit variants");
+-    assert_eq!(action_edit_variants.len(), 4);
+-    for variant in action_edit_variants {
+-        assert_eq!(variant["properties"]["occurrence"]["type"], "integer");
+-        assert_eq!(variant["properties"]["occurrence"]["minimum"], 1);
+-    }
++        .expect("Action apply_text_edits change wire union");
++    let action_canonical = action_change_variants
++        .iter()
++        .find(|variant| variant["properties"].get("kind").is_some())
++        .expect("Action canonical apply-file-change wire variant");
++    let action_edit = &action_canonical["properties"]["edits"]["items"];
++    assert_eq!(action_edit["properties"]["occurrence"]["type"], "integer");
++    assert_eq!(action_edit["properties"]["occurrence"]["minimum"], 1);
+     assert!(spec.description.contains("occurrence"));
+     assert!(spec.description.contains("line_scope"));
+     assert!(spec.description.contains("global source order"));
+diff --git a/src/tool_runtime/tests/collaboration.rs b/src/tool_runtime/tests/collaboration.rs
+index b5258c4..0bc3401 100644
+--- a/src/tool_runtime/tests/collaboration.rs
++++ b/src/tool_runtime/tests/collaboration.rs
+@@ -887,6 +887,25 @@ async fn collaboration_two_sessions_keep_execution_history_and_explicit_provenan
+         .get_assignment(&coordinator.session_id, &todo_id)
+         .unwrap()
+         .assignment_fence;
++    let forged_author_error = super::super::ToolCall::from_tool_name(
++        "complete_session_message",
++        json!({
++            "session_id": coordinator.session_id,
++            "message_id": todo_id,
++            "answer": "No findings. Revalidated the authoritative synthetic source after review.",
++            "completion_key": "worker-review-v1",
++            "expected_assignment_fence": assignment_fence.clone(),
++            "tags": ["review", "done"],
++            "priority": "normal",
++            "author_session_id": "wc_sess_forged_should_be_ignored"
++        }),
++    )
++    .expect_err("caller-controlled completion author must fail closed");
++    assert!(
++        forged_author_error.contains("unknown field `author_session_id`"),
++        "{forged_author_error}"
++    );
++
+     let completed = call_with_recorder(
+         &runtime,
+         "complete_session_message",
+@@ -898,7 +917,6 @@ async fn collaboration_two_sessions_keep_execution_history_and_explicit_provenan
+             "expected_assignment_fence": assignment_fence.clone(),
+             "tags": ["review", "done"],
+             "priority": "normal",
+-            "author_session_id": "wc_sess_forged_should_be_ignored"
+         }),
+         Some(&worker.session_id),
+         &auth,
+diff --git a/src/tool_runtime/tests/git.rs b/src/tool_runtime/tests/git.rs
+index 8807cce..82e886f 100644
+--- a/src/tool_runtime/tests/git.rs
++++ b/src/tool_runtime/tests/git.rs
+@@ -553,7 +553,7 @@ fn git_diff_hunks_tool_is_known_and_schema_is_bounded() {
+         assert_eq!(props[field]["maxLength"], 40);
+         assert_eq!(props[field]["pattern"], "^[0-9A-Fa-f]{40}$");
+     }
+-    assert!(spec.input_schema["allOf"].is_array());
++    assert!(spec.input_schema.get("allOf").is_none());
+     let committed_call = ToolCall::from_tool_name(
+         "git_diff_hunks",
+         json!({
+@@ -7199,19 +7199,27 @@ fn git_review_summary_tool_schema_metadata_and_oauth_are_read_only() {
+         }
+         other => panic!("expected git_review_summary, got {other:?}"),
+     }
+-    let request_audit = crate::tool_runtime::tool_audit::session_log_arguments_for_tool_request(
+-        "git_review_summary",
+-        &json!({
+-            "project": SAMPLE_PROJECT,
+-            "base_commit": "a".repeat(40),
+-            "head_commit": "b".repeat(40),
+-            "source_body": "must-not-persist"
+-        }),
+-    );
++    let malformed_request_audit =
++        crate::tool_runtime::tool_audit::session_log_arguments_for_tool_request(
++            "git_review_summary",
++            &json!({
++                "project": SAMPLE_PROJECT,
++                "base_commit": "a".repeat(40),
++                "head_commit": "b".repeat(40),
++                "source_body": "must-not-persist"
++            }),
++        );
++    assert_eq!(malformed_request_audit, json!({}));
++    let request_audit = ToolCall::GitReviewSummary {
++        project: SAMPLE_PROJECT.to_string(),
++        base_commit: "a".repeat(40),
++        head_commit: "b".repeat(40),
++        session_id: None,
++    }
++    .session_log_arguments();
+     assert_eq!(request_audit["project"], SAMPLE_PROJECT);
+     assert_eq!(request_audit["base_commit"], "a".repeat(40));
+     assert_eq!(request_audit["head_commit"], "b".repeat(40));
+-    assert!(request_audit.get("source_body").is_none());
+     assert_eq!(request_audit["base_commit_valid"], true);
+     assert_eq!(request_audit["head_commit_valid"], true);
+     let malformed = "source-like-invalid-value".repeat(1024);
+diff --git a/src/tool_runtime/tests/lsp.rs b/src/tool_runtime/tests/lsp.rs
+index c1c373c..932bd05 100644
+--- a/src/tool_runtime/tests/lsp.rs
++++ b/src/tool_runtime/tests/lsp.rs
+@@ -263,19 +263,12 @@ fn document_diagnostics_tool_call_parser_produces_only_typed_fields() {
+             && path == "src/main.rs"
+             && session_id == "wc_sess_demo"
+     ));
+-    let call_with_ignored_internal_extra = ToolCall::from_tool_name(
++    let error = ToolCall::from_tool_name(
+         "document_diagnostics",
+         json!({"project": "agent:oe:demo", "path": "src/main.rs", "timeout": 30}),
+     )
+-    .unwrap();
+-    assert!(matches!(
+-        call_with_ignored_internal_extra,
+-        ToolCall::DocumentDiagnostics {
+-            limit: None,
+-            session_id: None,
+-            ..
+-        }
+-    ));
++    .unwrap_err();
++    assert!(error.contains("unknown field `timeout`"), "{error}");
+ }
+ 
+ async fn register_lsp_agent(
+diff --git a/src/tool_runtime/tests/schema/definitions.rs b/src/tool_runtime/tests/schema/definitions.rs
+index ced14cf..ed55099 100644
+--- a/src/tool_runtime/tests/schema/definitions.rs
++++ b/src/tool_runtime/tests/schema/definitions.rs
+@@ -28,9 +28,12 @@ fn git_diff_hunks_rejects_unknown_legacy_fields_compactly() {
+         }),
+     )
+     .unwrap_err();
+-    assert!(error.contains("unknown field(s)"), "{error}");
+-    assert!(error.contains("mode"), "{error}");
+-    assert!(error.contains("max_lines_per_hunk"), "{error}");
++    assert!(error.contains("unknown field"), "{error}");
++    assert!(
++        error.contains("mode") || error.contains("max_lines_per_hunk"),
++        "{error}"
++    );
++    assert!(error.contains("max_hunk_lines"), "{error}");
+     assert!(
+         !error.contains("properties"),
+         "must not dump JSON Schema: {error}"
+diff --git a/src/tool_runtime/tests/schema/spot_checks.rs b/src/tool_runtime/tests/schema/spot_checks.rs
+index a1c0486..0638835 100644
+--- a/src/tool_runtime/tests/schema/spot_checks.rs
++++ b/src/tool_runtime/tests/schema/spot_checks.rs
+@@ -113,25 +113,31 @@ fn tool_specs_structured_validation_schema_and_output() {
+         cargo_test_input["min_tests"]["maximum"],
+         crate::runner_protocol::CARGO_TEST_MIN_TESTS_MAX
+     );
++    // Cross-field execution-proof policy is canonical Runtime validation rather
++    // than Host-sensitive JSON-Schema conditionals. The structural schema admits
++    // these parseable shapes; pre-execution validation still rejects no_run with
++    // a positive test-count requirement before any Job is created.
+     for valid in [
+         serde_json::json!({"project": "agent:demo:repo"}),
+         serde_json::json!({"project": "agent:demo:repo", "no_run": true}),
+         serde_json::json!({"project": "agent:demo:repo", "require_tests": true}),
+         serde_json::json!({"project": "agent:demo:repo", "require_tests": false, "min_tests": 6}),
++        serde_json::json!({"project": "agent:demo:repo", "no_run": true, "require_tests": true}),
++        serde_json::json!({"project": "agent:demo:repo", "no_run": true, "min_tests": 1}),
+     ] {
+         crate::tool_runtime::startup_brief::validate_schema_instance_for_test(
+             &valid,
+             &cargo_test.input_schema,
+         )
+-        .unwrap_or_else(|error| panic!("valid cargo_test input rejected: {valid}: {error}"));
++        .unwrap_or_else(|error| {
++            panic!("valid structural cargo_test input rejected: {valid}: {error}")
++        });
+     }
+     for invalid in [
+         serde_json::json!({"project": "agent:demo:repo", "min_tests": 0}),
+         serde_json::json!({"project": "agent:demo:repo", "min_tests": -1}),
+         serde_json::json!({"project": "agent:demo:repo", "min_tests": 1.5}),
+         serde_json::json!({"project": "agent:demo:repo", "min_tests": crate::runner_protocol::CARGO_TEST_MIN_TESTS_MAX + 1}),
+-        serde_json::json!({"project": "agent:demo:repo", "no_run": true, "require_tests": true}),
+-        serde_json::json!({"project": "agent:demo:repo", "no_run": true, "min_tests": 1}),
+     ] {
+         assert!(
+             crate::tool_runtime::startup_brief::validate_schema_instance_for_test(
+@@ -139,7 +145,7 @@ fn tool_specs_structured_validation_schema_and_output() {
+                 &cargo_test.input_schema
+             )
+             .is_err(),
+-            "invalid cargo_test input passed schema: {invalid}"
++            "structurally invalid cargo_test input passed schema: {invalid}"
+         );
+     }
+     let cargo_test_output = cargo_test.output_schema["properties"]["output"]["properties"]
