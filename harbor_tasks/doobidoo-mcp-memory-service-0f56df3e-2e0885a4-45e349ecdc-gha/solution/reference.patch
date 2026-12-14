@@ -1,0 +1,699 @@
+diff --git a/.env.example b/.env.example
+index bdaad14..adc9e7a 100644
+--- a/.env.example
++++ b/.env.example
+@@ -340,6 +340,12 @@ MCP_OAUTH_SQLITE_PATH=./data/oauth.db
+ #                                               # spoke's own /mcp endpoint too
+ # MCP_SYNC_BASIC_USER=nginx-user                # only if the hub sits behind nginx auth_basic
+ # MCP_SYNC_BASIC_PASS=nginx-password
++# MCP_SYNC_PEER_SSL_CA_FILE=/etc/ssl/private/mcp-hub-ca.pem  # spoke only: CA bundle (PEM) that
++#                                               # verifies the hub's certificate (private or mkcert
++#                                               # CA); used instead of the default trust store for
++#                                               # this peer, and wins over MCP_SYNC_PEER_VERIFY_SSL
++# MCP_SYNC_PEER_VERIFY_SSL=true                 # spoke only: false turns certificate verification
++#                                               # off for the peer. Trusted private network only
+ # MCP_AGENT_ID=laptop                           # authorship stamped on this node's events
+ # MCP_SYNC_PUSH_ALLOWED_AGENTS=laptop,desktop   # hub only: reject pushed batches whose agent_id
+ #                                               # is not listed; unset = accept any agent_id
+diff --git a/changelog.d/2153.added.md b/changelog.d/2153.added.md
+new file mode 100644
+index 0000000..a15af4b
+--- /dev/null
++++ b/changelog.d/2153.added.md
+@@ -0,0 +1,10 @@
++- **Delta-sync peers can be verified against a private CA, or, on a trusted network, not verified (#2153, massimiliano1991).**
++  `RemoteHTTPStorage` built its `httpx.AsyncClient` without `verify`, so a hub serving a
++  certificate from a private or mkcert CA failed the capability probe with
++  `CERTIFICATE_VERIFY_FAILED`, and the only way round it was the process-wide
++  `SSL_CERT_FILE`. Two client-side variables now reach the delta-sync client:
++  `MCP_SYNC_PEER_SSL_CA_FILE` (a PEM bundle, which wins when both are set) and
++  `MCP_SYNC_PEER_VERIFY_SSL` (default `true`; `false` logs a warning once per peer). A CA
++  file that can't be loaded skips the peer and shows the variable name in the Delta sync
++  panel. They are separate from `MCP_PEER_*`, which stays discovery-only, and the hybrid
++  HTTP secondary is unchanged.
+diff --git a/changelog.d/2161.fixed.md b/changelog.d/2161.fixed.md
+index 206a794..ebc43d3 100644
+--- a/changelog.d/2161.fixed.md
++++ b/changelog.d/2161.fixed.md
+@@ -5,3 +5,7 @@
+   hid it are stricter: the two recall tests fail on `ModuleNotFoundError` instead of
+   skipping, and the `get_raw_embedding` test checks the success message and the dimension
+   instead of the word "embedding", which every error text also contains.
++  With the import fixed, `get_raw_embedding` and `check_embedding_model` then failed on the
++  hash-embedding fallback (`'list' object has no attribute 'tolist'`), and would have
++  embedded a bare string character by character; both now encode a one-item list and
++  accept a list or an array back.
+diff --git a/docs/guides/self-hosted-sync-hub.md b/docs/guides/self-hosted-sync-hub.md
+index 78a2ae0..328be0d 100644
+--- a/docs/guides/self-hosted-sync-hub.md
++++ b/docs/guides/self-hosted-sync-hub.md
+@@ -72,9 +72,12 @@ uvicorn at all (`cli/main.py`, `server`), so it serves plain HTTP whatever `MCP_
+ says, and clients configured with `https://hub.example.com:8443` cannot connect. With
+ `MCP_HTTPS_ENABLED=true` and no `MCP_SSL_CERT_FILE` / `MCP_SSL_KEY_FILE`, both entry points
+ above generate a self-signed development certificate; the hybrid client verifies the hub's
+-certificate against the system trust store and has no switch to accept a self-signed one, so
++certificate against httpx's default trust (the `certifi` bundle, or `SSL_CERT_FILE` /
++`SSL_CERT_DIR` when set for the process) and has no switch to accept a self-signed one, so
+ for a hub that other machines connect to, either point the two variables at a certificate the
+ clients trust, or leave `MCP_HTTPS_ENABLED` unset and terminate TLS in nginx/caddy in front.
++The delta-sync client can be pointed at a private CA on its own, see
++[Hub certificate for delta-sync](#hub-certificate-for-delta-sync).
+ 
+ ### One key, full access
+ 
+@@ -169,6 +172,35 @@ authentication for that client's own `/mcp` endpoint and break its local Claude
+ Claude Code connection. The peer key names the hub's key without touching the client's own
+ auth (`consolidation/scheduler.py`, `_resolve_sync_peers`).
+ 
++### Hub certificate for delta-sync
++
++By default the sync client verifies the hub's certificate the same way the hybrid client does.
++A hub on a private network (Tailscale, a VPS reached by IP) often serves a certificate from a
++private or `mkcert` CA, and then the capability probe fails with
++`CERTIFICATE_VERIFY_FAILED` and the peer shows as `unavailable`. Two client-side variables
++cover that case for the delta-sync peer only:
++
++```bash
++# trust the CA that issued the hub's certificate (PEM bundle)
++export MCP_SYNC_PEER_SSL_CA_FILE=/etc/ssl/private/mcp-hub-ca.pem
++# or, on a trusted private network only:
++# export MCP_SYNC_PEER_VERIFY_SSL=false
++```
++
++- `MCP_SYNC_PEER_SSL_CA_FILE` replaces the default trust for this peer (it is not added to
++  it), and it wins over `MCP_SYNC_PEER_VERIFY_SSL` when both are set. A file that can't be
++  loaded skips the peer. The server log has the path and the error; the Delta sync panel
++  shows the peer as `error` with a fixed message that names the variable, not the path.
++- `MCP_SYNC_PEER_VERIFY_SSL=false` turns certificate verification off, so anyone on the path
++  to the hub can read and alter the sync traffic, the peer API key included. Use it only on a
++  network you trust; a warning is logged once per peer. Unset, or a value it doesn't
++  recognise, keeps verification on.
++- These are separate from `MCP_PEER_VERIFY_SSL` / `MCP_PEER_SSL_CA_FILE`, which apply only
++  to mDNS peer discovery, and they do not change the hybrid HTTP secondary.
++- The process-wide alternative is `SSL_CERT_FILE` pointing at a bundle that includes the
++  hub's CA: httpx honours it for every client in the process that keeps the default
++  verification, not just this peer.
++
+ `MCP_SYNC_SCHEDULE` unset or `disabled` means no job; it is opt-in on purpose
+ (`web/app.py`, `_OPTIN_SCHEDULE_ENV_VARS`). The hub sets no `MCP_SYNC_*` peer variables: it
+ is pulled from, never pulls.
+@@ -327,7 +359,8 @@ start the clients.
+ - [ ] Clients: `hybrid` + `MCP_HYBRID_SECONDARY_BACKEND=http` + URL + key; no `CLOUDFLARE_*`.
+ - [ ] Dual-process clients: `MCP_HYBRID_SYNC_OWNER` set to one of `http` / `mcp`.
+ - [ ] Delta-sync, if wanted: `MCP_SYNC_EVENTLOG=on` on hub and clients, `MCP_SYNC_*` peer
+-      variables on clients only, `MCP_SYNC_PEER_API_KEY` ≠ the client's own `MCP_API_KEY`.
++      variables on clients only, `MCP_SYNC_PEER_API_KEY` ≠ the client's own `MCP_API_KEY`;
++      a hub with a private-CA certificate needs `MCP_SYNC_PEER_SSL_CA_FILE` on the clients.
+ - [ ] Model change: re-embed the hub (`regenerate_embeddings.py` for same dimension), then
+       re-embed or rebuild **every client's local database** before restarting it.
+ - [ ] Hub started with `memory launch` or `run_http_server.py`, never `memory server --http`
+diff --git a/src/mcp_memory_service/consolidation/scheduler.py b/src/mcp_memory_service/consolidation/scheduler.py
+index 574f854..fc69a03 100644
+--- a/src/mcp_memory_service/consolidation/scheduler.py
++++ b/src/mcp_memory_service/consolidation/scheduler.py
+@@ -17,6 +17,7 @@
+ import asyncio
+ import logging
+ import os
++import ssl
+ from copy import deepcopy
+ from datetime import datetime, timezone
+ from typing import Any, Dict, Optional
+@@ -112,6 +113,9 @@ def _classify_sync_failure(
+ # An ontology backlog exchange that failed (#1897): memories synced, the overlay may still differ.
+ _ONTOLOGY_INCOMPLETE = "Ontology sync with this peer is incomplete; it is retried next cycle."
+ 
++# A delta-sync CA file that failed to load (#2153). Fixed text: the status is read-scoped API output.
++_SYNC_CA_FILE_STATUS = "MCP_SYNC_PEER_SSL_CA_FILE could not be loaded; see the server log."
++
+ 
+ def _cycle_outcome(ontology: Optional[dict]) -> dict:
+     """``synced``, or ``incomplete`` when the ontology backlog exchange failed."""
+@@ -162,6 +166,9 @@ class ConsolidationScheduler:
+         self._sync_peer_status: Dict[str, Dict[str, Any]] = {}
+         self._sync_peer_operation_versions: dict[str, int] = {}
+         self._sync_peer_probe_versions: dict[str, int] = {}
++        # Peers already warned that MCP_SYNC_PEER_VERIFY_SSL=false; the peers are
++        # resolved again on every cycle, so the warning is logged once per peer.
++        self._sync_tls_off_warned: set[str] = set()
+         
+         # Initialize scheduler if APScheduler is available
+         if APSCHEDULER_AVAILABLE and enabled:
+@@ -539,6 +546,22 @@ class ConsolidationScheduler:
+         if not raw:
+             return []
+         from ..storage.remote_http import RemoteHTTPStorage
++        auth = self._sync_peer_auth()
++        base_url = os.getenv("MCP_SYNC_PEER_URL", "").strip()
++        verify, tls_error = self._sync_peer_tls_verify()
++        peers = []
++        for peer_id in (p.strip() for p in raw.split(",") if p.strip()):
++            if not base_url:
++                self.logger.error("MCP_SYNC_PEERS set but MCP_SYNC_PEER_URL missing; skipping %s", peer_id)
++                continue
++            if not self._sync_peer_tls_usable(peer_id, verify, tls_error):
++                continue
++            peers.append((peer_id, RemoteHTTPStorage(base_url=base_url, verify=verify, **auth)))
++        return peers
++
++    @staticmethod
++    def _sync_peer_auth() -> dict[str, Any]:
++        """Credentials and auth style for delta-sync peers, from the MCP_SYNC_* variables."""
+         # Dedicated var for the PEER's API key — NOT MCP_API_KEY. MCP_API_KEY on this
+         # process ALSO turns on auth enforcement for THIS server's own /mcp endpoint
+         # (middleware: `if not API_KEY: allow`), which would break every local MCP client.
+@@ -546,19 +569,56 @@ class ConsolidationScheduler:
+         api_key = os.getenv("MCP_SYNC_PEER_API_KEY") or None
+         basic_user = os.getenv("MCP_SYNC_BASIC_USER") or None
+         basic_pass = os.getenv("MCP_SYNC_BASIC_PASS") or None
+-        base_url = os.getenv("MCP_SYNC_PEER_URL", "").strip()
+-        peers = []
+-        for peer_id in (p.strip() for p in raw.split(",") if p.strip()):
+-            if not base_url:
+-                self.logger.error("MCP_SYNC_PEERS set but MCP_SYNC_PEER_URL missing; skipping %s", peer_id)
+-                continue
+-            auth_style = "x-api-key" if (api_key and basic_user) else ("bearer" if api_key else "x-api-key")
+-            peer = RemoteHTTPStorage(
+-                base_url=base_url, api_key=api_key, auth_style=auth_style,
+-                basic_user=basic_user, basic_pass=basic_pass,
++        auth_style = "x-api-key" if (api_key and basic_user) else ("bearer" if api_key else "x-api-key")
++        return {"api_key": api_key, "auth_style": auth_style,
++                "basic_user": basic_user, "basic_pass": basic_pass}
++
++    def _sync_peer_tls_usable(self, peer_id: str, verify: bool | ssl.SSLContext,
++                              tls_error: str | None) -> bool:
++        """False when the CA file failed to load: the detail is logged, the status is fixed.
++
++        Also logs, once per peer, that MCP_SYNC_PEER_VERIFY_SSL=false turned verification off.
++        """
++        if tls_error:
++            self.logger.error("%s; skipping peer %s", tls_error, _sanitize_log_value(peer_id))
++            # The status is served by GET /api/sync/status to read-key holders, so it gets
++            # a fixed message: the path and the OS/OpenSSL error text stay in the log.
++            self._set_sync_peer_status(peer_id, "error", _SYNC_CA_FILE_STATUS)
++            return False
++        if verify is False and peer_id not in self._sync_tls_off_warned:
++            self._sync_tls_off_warned.add(peer_id)
++            self.logger.warning(
++                "MCP_SYNC_PEER_VERIFY_SSL=false: TLS certificate verification is OFF for "
++                "delta-sync peer %s. Use this only on a trusted private network; "
++                "prefer MCP_SYNC_PEER_SSL_CA_FILE.",
++                _sanitize_log_value(peer_id),
+             )
+-            peers.append((peer_id, peer))
+-        return peers
++        return True
++
++    @staticmethod
++    def _sync_peer_tls_verify() -> tuple[bool | ssl.SSLContext, str | None]:
++        """Resolve TLS verification for delta-sync peers (#2153).
++
++        Returns ``(verify, error)``. MCP_SYNC_PEER_SSL_CA_FILE wins over
++        MCP_SYNC_PEER_VERIFY_SSL when both are set, the same precedence as peer
++        discovery (``discovery/client.py``, ``_create_ssl_connector``). The
++        default stays verify=True, and a value MCP_SYNC_PEER_VERIFY_SSL does not
++        recognise keeps the default. A CA file that can't be loaded comes back
++        as an error naming the variable, so the peer is skipped at resolution
++        instead of failing later as a connect error.
++        """
++        from ..config.base import safe_get_bool_env
++
++        ca_file = os.getenv("MCP_SYNC_PEER_SSL_CA_FILE", "").strip()
++        if ca_file:
++            try:
++                return ssl.create_default_context(cafile=ca_file), None
++            except (OSError, ssl.SSLError) as exc:
++                return True, (
++                    f"MCP_SYNC_PEER_SSL_CA_FILE={_sanitize_log_value(ca_file)} could not be "
++                    f"loaded ({_sanitize_log_value(type(exc).__name__)}: {_sanitize_log_value(exc)})"
++                )
++        return safe_get_bool_env("MCP_SYNC_PEER_VERIFY_SSL", True), None
+ 
+     async def _run_sync_cycle(self):
+         """Run one delta-sync cycle: for each peer, pull then push. Phase 4d, ADR-0028.
+diff --git a/src/mcp_memory_service/storage/remote_http.py b/src/mcp_memory_service/storage/remote_http.py
+index bf53eb3..7abb021 100644
+--- a/src/mcp_memory_service/storage/remote_http.py
++++ b/src/mcp_memory_service/storage/remote_http.py
+@@ -18,6 +18,7 @@ Provides HTTP-based storage using REST API calls to remote MCP Memory Service in
+ """
+ 
+ import logging
++import ssl
+ from typing import Any, Dict, List, Optional, Set, Tuple
+ 
+ import httpx
+@@ -137,6 +138,33 @@ def _store_params(store: Optional[str]) -> Dict[str, Any]:
+     return {"params": {"store": store}}
+ 
+ 
++def _httpx_verify(verify: bool | str | ssl.SSLContext) -> bool | ssl.SSLContext:
++    """Turn a CA bundle path into an SSLContext; httpx 0.28 deprecates ``verify=<str>``."""
++    if isinstance(verify, str):
++        return ssl.create_default_context(cafile=verify)
++    return verify
++
++
++def _validate_auth(auth_style: str, basic_user: str | None, basic_pass: str | None) -> None:
++    """Refuse an unknown auth_style, half a basic-auth pair, or basic auth with bearer."""
++    if auth_style not in ('bearer', 'x-api-key'):
++        raise ValueError(f"auth_style must be 'bearer' or 'x-api-key', got {auth_style!r}")
++    if (basic_user is not None) != (basic_pass is not None):
++        raise ValueError("Both basic_user and basic_pass are required")
++    # Basic auth with bearer ALWAYS fails, regardless of api_key (P1.2)
++    if basic_user is not None and auth_style == 'bearer':
++        raise ValueError("Bearer auth and Basic auth cannot be used together (Authorization header conflict)")
++
++
++def _auth_headers(api_key: str | None, auth_style: str) -> dict[str, str]:
++    """The API-key header for ``auth_style``; none without a key."""
++    if not api_key:
++        return {}
++    if auth_style == 'x-api-key':
++        return {'X-API-Key': api_key}
++    return {'Authorization': f'Bearer {api_key}'}
++
++
+ class RemoteHTTPStorage(MemoryStorage):
+     """Remote HTTP storage backend using REST API calls.
+ 
+@@ -163,7 +191,8 @@ class RemoteHTTPStorage(MemoryStorage):
+ 
+     def __init__(self, base_url: str, api_key: Optional[str] = None, timeout: float = 30.0,
+                  auth_style: str = 'bearer', basic_user: Optional[str] = None, basic_pass: Optional[str] = None,
+-                 expected_embedding_model: Optional[str] = None):
++                 expected_embedding_model: Optional[str] = None,
++                 verify: bool | str | ssl.SSLContext = True):
+         """
+         Initialize Remote HTTP storage backend.
+ 
+@@ -175,20 +204,15 @@ class RemoteHTTPStorage(MemoryStorage):
+             basic_user: Optional basic auth username
+             basic_pass: Optional basic auth password
+             expected_embedding_model: Optional expected embedding model name for validation
++            verify: TLS verification for the peer. True (default) uses httpx's
++                default trust (certifi, or SSL_CERT_FILE / SSL_CERT_DIR when set),
++                False disables verification, a str is a CA bundle path, and an
++                ssl.SSLContext is used as given. A path is turned into an
++                SSLContext here because httpx 0.28 deprecates ``verify=<str>``;
++                a path that can't be loaded raises OSError / ssl.SSLError.
+         """
+-        # Validate auth_style
+-        if auth_style not in ('bearer', 'x-api-key'):
+-            raise ValueError(f"auth_style must be 'bearer' or 'x-api-key', got {auth_style!r}")
+-        
+-        # Validate basic auth completeness
+-        has_basic = basic_user is not None and basic_pass is not None
+-        if (basic_user is not None) != (basic_pass is not None):
+-            raise ValueError("Both basic_user and basic_pass are required")
+-        
+-        # Validate basic auth combination with bearer - ALWAYS fail regardless of api_key (P1.2)
+-        if has_basic and auth_style == 'bearer':
+-            raise ValueError("Bearer auth and Basic auth cannot be used together (Authorization header conflict)")
+-        
++        _validate_auth(auth_style, basic_user, basic_pass)
++
+         # Normalize base URL (remove trailing slash)
+         self.base_url = base_url.rstrip('/')
+         self.api_key = api_key
+@@ -207,23 +231,14 @@ class RemoteHTTPStorage(MemoryStorage):
+         self._capabilities_error: Optional[Exception] = None
+         self._unscoped_peer_logged = False
+ 
+-        # Set up HTTP client with headers
+-        headers = {}
+-        if api_key:
+-            if auth_style == 'x-api-key':
+-                headers['X-API-Key'] = api_key
+-            else:  # bearer
+-                headers['Authorization'] = f'Bearer {api_key}'
+-        
+-        # Set up basic auth if provided
+-        auth = None
+-        if basic_user is not None and basic_pass is not None:
+-            auth = httpx.BasicAuth(basic_user, basic_pass)
++        # Basic auth when both parts are set (_validate_auth refused one without the other).
++        auth = httpx.BasicAuth(basic_user, basic_pass) if basic_user is not None else None
+ 
+         self.client = httpx.AsyncClient(
+-            headers=headers,
++            headers=_auth_headers(api_key, auth_style),
+             auth=auth,
+-            timeout=httpx.Timeout(timeout)
++            timeout=httpx.Timeout(timeout),
++            verify=_httpx_verify(verify),
+         )
+ 
+     async def _request(self, method: str, path: str, **kwargs) -> httpx.Response:
+diff --git a/src/mcp_memory_service/utils/debug.py b/src/mcp_memory_service/utils/debug.py
+index f67558c..917e9a5 100644
+--- a/src/mcp_memory_service/utils/debug.py
++++ b/src/mcp_memory_service/utils/debug.py
+@@ -34,11 +34,23 @@ def _get_embedding_model(storage):
+     else:
+         raise AttributeError(f"Storage backend {type(storage).__name__} has no embedding model attribute")
+ 
++def _encode_one(model, content: str) -> List[float]:
++    """
++    Encode one text and return its vector as a plain list of floats.
++
++    Pass a one-item list rather than the bare string: SentenceTransformer and
++    ONNX accept both, but the hash-embedding fallback iterates its input, so a
++    bare string would be embedded character by character. The fallback also
++    returns plain lists, which have no ``.tolist()``.
++    """
++    vector = model.encode([content])[0]
++    return vector.tolist() if hasattr(vector, "tolist") else list(vector)
++
+ def get_raw_embedding(storage, content: str) -> Dict[str, Any]:
+     """Get raw embedding vector for content."""
+     try:
+         model = _get_embedding_model(storage)
+-        embedding = model.encode(content).tolist()
++        embedding = _encode_one(model, content)
+         return {
+             "status": "success",
+             "embedding": embedding,
+@@ -54,7 +66,7 @@ def check_embedding_model(storage) -> Dict[str, Any]:
+     """Check if embedding model is loaded and working."""
+     try:
+         model = _get_embedding_model(storage)
+-        test_embedding = model.encode("test").tolist()
++        test_embedding = _encode_one(model, "test")
+         
+         # Try to get model name, handling different model types
+         model_name = "unknown"
+diff --git a/src/mcp_memory_service/web/api/configuration.py b/src/mcp_memory_service/web/api/configuration.py
+index 4f74fb2..e3e0553 100644
+--- a/src/mcp_memory_service/web/api/configuration.py
++++ b/src/mcp_memory_service/web/api/configuration.py
+@@ -117,6 +117,8 @@ PARAM_DESCRIPTIONS = {
+     "MCP_SYNC_PEER_API_KEY": "API key required by the remote sync peer; separate from this server's MCP_API_KEY",
+     "MCP_SYNC_BASIC_USER": "Basic-auth username for the remote sync peer",
+     "MCP_SYNC_BASIC_PASS": "Basic-auth password for the remote sync peer",
++    "MCP_SYNC_PEER_VERIFY_SSL": "Verify the sync peer's TLS certificate (default: true); false only on a trusted private network",
++    "MCP_SYNC_PEER_SSL_CA_FILE": "CA bundle (PEM) used to verify the sync peer, such as a private or mkcert CA; takes precedence over MCP_SYNC_PEER_VERIFY_SSL",
+     "MCP_SYNC_PUSH_ALLOWED_AGENTS": "Optional comma-separated allow-list of MCP_AGENT_ID values permitted to push events; unset accepts any agent",
+ 
+     # Milvus Backend
+@@ -317,6 +319,8 @@ ENV_CATEGORIES = {
+             ("MCP_SYNC_PEER_API_KEY", "string", None, True),
+             ("MCP_SYNC_BASIC_USER", "string", None, True),
+             ("MCP_SYNC_BASIC_PASS", "string", None, True),
++            ("MCP_SYNC_PEER_VERIFY_SSL", "string", None, False),
++            ("MCP_SYNC_PEER_SSL_CA_FILE", "string", None, False),
+             ("MCP_SYNC_PUSH_ALLOWED_AGENTS", "string", None, False),
+         ]
+     },
+diff --git a/tests/integration/test_all_memory_handlers.py b/tests/integration/test_all_memory_handlers.py
+index 55165f9..b51a0aa 100644
+--- a/tests/integration/test_all_memory_handlers.py
++++ b/tests/integration/test_all_memory_handlers.py
+@@ -863,8 +863,12 @@ class TestHandleGetRawEmbedding:
+         # embedding: ...", "Error getting raw embedding: ...") also contains the
+         # word "embedding", so a keyword check would pass on a failure.
+         text = result[0].text
+-        assert text.startswith("Embedding generated successfully"), f"get_raw_embedding returned an error: {text}"
+-        dimension_line = next(line for line in text.splitlines() if line.startswith("Dimension: "))
++        assert text.startswith("Embedding generated successfully"), (
++            f"get_raw_embedding returned an error: {text}"
++        )
++        dimension_line = next(
++            line for line in text.splitlines() if line.startswith("Dimension: ")
++        )
+         assert int(dimension_line.split(": ", 1)[1]) > 0
+         assert "Vector: [" in text
+ 
+diff --git a/tests/test_2153_sync_peer_tls.py b/tests/test_2153_sync_peer_tls.py
+new file mode 100644
+index 0000000..9531500
+--- /dev/null
++++ b/tests/test_2153_sync_peer_tls.py
+@@ -0,0 +1,245 @@
++"""TLS verification for delta-sync peers (#2153).
++
++`_resolve_sync_peers` reads MCP_SYNC_PEER_VERIFY_SSL and MCP_SYNC_PEER_SSL_CA_FILE
++and hands the result to `RemoteHTTPStorage`, which passes it to `httpx.AsyncClient`.
++The first group of tests checks the value that reaches the client for each
++combination; the last two run a real request against a local HTTPS server whose
++certificate comes from a throwaway CA.
++"""
++
++import datetime
++import http.server
++import ipaddress
++import logging
++import ssl
++import threading
++from unittest.mock import MagicMock
++
++import httpx
++import pytest
++from cryptography import x509
++from cryptography.hazmat.primitives import hashes, serialization
++from cryptography.hazmat.primitives.asymmetric import ec
++from cryptography.x509.oid import NameOID
++
++from mcp_memory_service.consolidation.scheduler import ConsolidationScheduler
++from mcp_memory_service.storage import remote_http
++from mcp_memory_service.storage.remote_http import RemoteHTTPStorage
++
++_TLS_VARS = ("MCP_SYNC_PEER_VERIFY_SSL", "MCP_SYNC_PEER_SSL_CA_FILE")
++
++
++class _FakeConsolidator:
++    def __init__(self):
++        self.storage = MagicMock()
++        self.health_monitor = None
++
++
++def _scheduler():
++    return ConsolidationScheduler(_FakeConsolidator(), schedule_config={}, enabled=False)
++
++
++@pytest.fixture
++def sync_env(monkeypatch):
++    monkeypatch.setenv("MCP_SYNC_PEERS", "hub")
++    monkeypatch.setenv("MCP_SYNC_PEER_URL", "https://127.0.0.1:1")
++    for var in _TLS_VARS:
++        monkeypatch.delenv(var, raising=False)
++    return monkeypatch
++
++
++@pytest.fixture
++def client_kwargs(monkeypatch):
++    """Record the keyword arguments every RemoteHTTPStorage passes to httpx.AsyncClient."""
++    seen = []
++    real = httpx.AsyncClient
++
++    def recording(*args, **kwargs):
++        seen.append(kwargs)
++        return real(*args, **kwargs)
++
++    monkeypatch.setattr(remote_http.httpx, "AsyncClient", recording)
++    return seen
++
++
++def _make_ca_and_server_cert(tmp_path):
++    """A throwaway CA and a server certificate for 127.0.0.1 signed by it."""
++    now = datetime.datetime.now(datetime.UTC)
++    ca_key = ec.generate_private_key(ec.SECP256R1())
++    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "test-2153-ca")])
++    ca_cert = (
++        x509.CertificateBuilder()
++        .subject_name(ca_name).issuer_name(ca_name)
++        .public_key(ca_key.public_key())
++        .serial_number(x509.random_serial_number())
++        .not_valid_before(now - datetime.timedelta(minutes=5))
++        .not_valid_after(now + datetime.timedelta(days=1))
++        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
++        .add_extension(
++            x509.KeyUsage(
++                digital_signature=True, content_commitment=False, key_encipherment=False,
++                data_encipherment=False, key_agreement=False, key_cert_sign=True,
++                crl_sign=True, encipher_only=False, decipher_only=False,
++            ),
++            critical=True,
++        )
++        .add_extension(x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()), critical=False)
++        .sign(ca_key, hashes.SHA256())
++    )
++    srv_key = ec.generate_private_key(ec.SECP256R1())
++    srv_cert = (
++        x509.CertificateBuilder()
++        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")]))
++        .issuer_name(ca_name)
++        .public_key(srv_key.public_key())
++        .serial_number(x509.random_serial_number())
++        .not_valid_before(now - datetime.timedelta(minutes=5))
++        .not_valid_after(now + datetime.timedelta(days=1))
++        .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), critical=False)
++        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
++        .add_extension(x509.ExtendedKeyUsage([x509.oid.ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
++        .add_extension(
++            x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()), critical=False
++        )
++        .sign(ca_key, hashes.SHA256())
++    )
++    ca_file = tmp_path / "ca.pem"
++    ca_file.write_bytes(ca_cert.public_bytes(serialization.Encoding.PEM))
++    cert_file = tmp_path / "server.pem"
++    cert_file.write_bytes(srv_cert.public_bytes(serialization.Encoding.PEM))
++    key_file = tmp_path / "server.key"
++    key_file.write_bytes(
++        srv_key.private_bytes(
++            serialization.Encoding.PEM,
++            serialization.PrivateFormat.PKCS8,
++            serialization.NoEncryption(),
++        )
++    )
++    return ca_file, cert_file, key_file
++
++
++# ---- what reaches httpx.AsyncClient -------------------------------------------------
++
++def test_default_keeps_verification_on(sync_env, client_kwargs):
++    peers = _scheduler()._resolve_sync_peers()
++    assert [peer_id for peer_id, _ in peers] == ["hub"]
++    assert client_kwargs[-1]["verify"] is True
++
++
++def test_verify_false_disables_and_warns_once_per_peer(sync_env, client_kwargs, caplog):
++    sync_env.setenv("MCP_SYNC_PEER_VERIFY_SSL", "false")
++    sch = _scheduler()
++    with caplog.at_level(logging.WARNING, logger="mcp_memory_service.consolidation.scheduler"):
++        sch._resolve_sync_peers()
++        sch._resolve_sync_peers()  # every cycle resolves the peers again
++    assert client_kwargs[-1]["verify"] is False
++    warnings = [r for r in caplog.records if "MCP_SYNC_PEER_VERIFY_SSL=false" in r.getMessage()]
++    assert len(warnings) == 1, [r.getMessage() for r in warnings]
++
++
++def test_unrecognised_value_keeps_verification_on(sync_env, client_kwargs):
++    sync_env.setenv("MCP_SYNC_PEER_VERIFY_SSL", "flase")
++    _scheduler()._resolve_sync_peers()
++    assert client_kwargs[-1]["verify"] is True
++
++
++def test_ca_file_becomes_an_ssl_context(sync_env, client_kwargs, tmp_path):
++    ca_file, _, _ = _make_ca_and_server_cert(tmp_path)
++    sync_env.setenv("MCP_SYNC_PEER_SSL_CA_FILE", str(ca_file))
++    _scheduler()._resolve_sync_peers()
++    verify = client_kwargs[-1]["verify"]
++    assert isinstance(verify, ssl.SSLContext)
++    assert verify.verify_mode == ssl.CERT_REQUIRED and verify.check_hostname
++
++
++def test_ca_file_wins_over_verify_false(sync_env, client_kwargs, tmp_path):
++    ca_file, _, _ = _make_ca_and_server_cert(tmp_path)
++    sync_env.setenv("MCP_SYNC_PEER_SSL_CA_FILE", str(ca_file))
++    sync_env.setenv("MCP_SYNC_PEER_VERIFY_SSL", "false")
++    _scheduler()._resolve_sync_peers()
++    verify = client_kwargs[-1]["verify"]
++    assert isinstance(verify, ssl.SSLContext)
++    assert verify.verify_mode == ssl.CERT_REQUIRED
++
++
++def test_unloadable_ca_file_skips_peer_and_names_the_variable(sync_env, client_kwargs, tmp_path, caplog):
++    sync_env.setenv("MCP_SYNC_PEER_SSL_CA_FILE", str(tmp_path / "missing.pem"))
++    sch = _scheduler()
++    with caplog.at_level(logging.ERROR, logger="mcp_memory_service.consolidation.scheduler"):
++        assert sch._resolve_sync_peers() == []
++    assert client_kwargs == [], "no client may be built for a peer whose CA file failed"
++    assert any("MCP_SYNC_PEER_SSL_CA_FILE" in r.getMessage() and "missing.pem" in r.getMessage()
++               for r in caplog.records), "the log keeps the path and the error for the operator"
++    status = {p["peer_id"]: p for p in sch.get_sync_peer_status()}
++    assert status["hub"]["status"] == "error"
++    assert "MCP_SYNC_PEER_SSL_CA_FILE" in status["hub"]["message"]
++    # GET /api/sync/status serves this to read-key holders: no path, no OS error text.
++    assert str(tmp_path) not in status["hub"]["message"]
++    assert "Errno" not in status["hub"]["message"]
++
++
++def test_remote_http_storage_accepts_a_ca_path(client_kwargs, tmp_path):
++    ca_file, _, _ = _make_ca_and_server_cert(tmp_path)
++    RemoteHTTPStorage(base_url="https://127.0.0.1:1", verify=str(ca_file))
++    assert isinstance(client_kwargs[-1]["verify"], ssl.SSLContext), \
++        "httpx 0.28 deprecates verify=<str>; the path must reach httpx as an SSLContext"
++
++
++# ---- a real request against a private-CA server --------------------------------------
++
++class _Handler(http.server.BaseHTTPRequestHandler):
++    def do_GET(self):
++        body = b'{"ok": true}'
++        self.send_response(200)
++        self.send_header("Content-Type", "application/json")
++        self.send_header("Content-Length", str(len(body)))
++        self.end_headers()
++        self.wfile.write(body)
++
++    def log_message(self, *args):
++        pass
++
++
++@pytest.fixture
++def private_ca_server(tmp_path, monkeypatch):
++    # Keep httpx's default trust deterministic and keep proxies out of a loopback call.
++    for var in ("SSL_CERT_FILE", "SSL_CERT_DIR", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
++        monkeypatch.delenv(var, raising=False)
++    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
++    ca_file, cert_file, key_file = _make_ca_and_server_cert(tmp_path)
++    server = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
++    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
++    ctx.load_cert_chain(cert_file, key_file)
++    server.socket = ctx.wrap_socket(server.socket, server_side=True)
++    thread = threading.Thread(target=server.serve_forever, daemon=True)
++    thread.start()
++    try:
++        yield f"https://127.0.0.1:{server.server_address[1]}", ca_file
++    finally:
++        server.shutdown()
++        server.server_close()
++
++
++@pytest.mark.asyncio
++async def test_private_ca_peer_fails_by_default(private_ca_server, sync_env):
++    url, _ = private_ca_server
++    sync_env.setenv("MCP_SYNC_PEER_URL", url)
++    [(_, peer)] = _scheduler()._resolve_sync_peers()
++    try:
++        with pytest.raises(httpx.ConnectError, match="CERTIFICATE_VERIFY_FAILED"):
++            await peer._request("GET", "/api/sync/capabilities")
++    finally:
++        await peer.close()
++
++
++@pytest.mark.asyncio
++async def test_private_ca_peer_succeeds_with_ca_file(private_ca_server, sync_env):
++    url, ca_file = private_ca_server
++    sync_env.setenv("MCP_SYNC_PEER_URL", url)
++    sync_env.setenv("MCP_SYNC_PEER_SSL_CA_FILE", str(ca_file))
++    [(_, peer)] = _scheduler()._resolve_sync_peers()
++    try:
++        response = await peer._request("GET", "/api/sync/capabilities")
++        assert response.status_code == 200
++    finally:
++        await peer.close()
+diff --git a/tests/web/api/test_config_env_issue1556.py b/tests/web/api/test_config_env_issue1556.py
+index 06e43b3..3512002 100644
+--- a/tests/web/api/test_config_env_issue1556.py
++++ b/tests/web/api/test_config_env_issue1556.py
+@@ -21,6 +21,8 @@ async def test_delta_sync_settings_are_listed_and_peer_credentials_are_masked(
+         "MCP_SYNC_PEER_API_KEY": "peer-api-key-test-secret",
+         "MCP_SYNC_BASIC_USER": "sync-user-test-secret",
+         "MCP_SYNC_BASIC_PASS": "basic-password-test-secret",
++        "MCP_SYNC_PEER_VERIFY_SSL": "false",
++        "MCP_SYNC_PEER_SSL_CA_FILE": "/etc/ssl/private/mcp-hub-ca.pem",
+         "MCP_SYNC_PUSH_ALLOWED_AGENTS": "laptop,desktop",
+     }
+     for key, value in configured.items():
+@@ -49,6 +51,8 @@ async def test_delta_sync_settings_are_listed_and_peer_credentials_are_masked(
+         "MCP_SYNC_SCHEDULE",
+         "MCP_SYNC_PEERS",
+         "MCP_SYNC_PEER_URL",
++        "MCP_SYNC_PEER_VERIFY_SSL",
++        "MCP_SYNC_PEER_SSL_CA_FILE",
+         "MCP_SYNC_PUSH_ALLOWED_AGENTS",
+     ):
+         assert parameters[key].value == configured[key]
