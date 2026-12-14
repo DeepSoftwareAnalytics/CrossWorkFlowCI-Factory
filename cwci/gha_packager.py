@@ -117,6 +117,7 @@ if "PNPM_CONFIG_FETCH_RETRIES=" not in runner_engine._OFFLINE_ENV_SH:
         "export TURBO_CONCURRENCY=\"${TURBO_CONCURRENCY:-4}\"\n"
         "unset UV_PYTHON GIT_DISCOVERY_ACROSS_FILESYSTEM\n"
         "if [ \"${CARGO_TARGET_DIR:-}\" = \"target\" ]; then unset CARGO_TARGET_DIR; fi\n"
+        "if [ \"${XDG_CONFIG_HOME:-}\" = \"/etc/cwci-xdg\" ]; then if [ -d /etc/cwci-xdg ]; then mkdir -p /root/.config && cp -rn /etc/cwci-xdg/. /root/.config/ 2>/dev/null || true; fi; export XDG_CONFIG_HOME=/root/.config; fi\n"
         "export CARGO_BUILD_JOBS=" + os.environ.get("CWCI_CARGO_BUILD_JOBS", "16") + "\n"
         "export npm_config_fetch_retries=0 NPM_CONFIG_FETCH_RETRIES=0 npm_config_fetch_timeout=1500 npm_config_minimum_release_age=0 npm_config_verify_signatures=false\n"
         "export PNPM_FETCH_RETRIES=0 PNPM_CONFIG_OFFLINE=true pnpm_config_offline=true PNPM_CONFIG_FETCH_RETRIES=0 pnpm_config_fetch_retries=0 PNPM_CONFIG_FETCH_TIMEOUT=1500 pnpm_config_minimum_release_age=0 PNPM_CONFIG_MINIMUM_RELEASE_AGE=0 pnpm_config_trust_policy=off PNPM_CONFIG_TRUST_POLICY=off pnpm_config_verify_signatures=false PNPM_CONFIG_VERIFY_SIGNATURES=false pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false pnpm_config_verify_deps_before_run=false\n"
@@ -4983,7 +4984,7 @@ if find /_rec/repo -maxdepth 5 -name pnpm-lock.yaml -not -path '*/node_modules/*
   printf 'manage-package-manager-versions=false\nstore-dir=/opt/npm-cache/pnpm-store\nminimum-release-age=0\nverify-deps-before-run=false\n' > /etc/cwci-xdg/pnpm/rc
   cp /etc/cwci-xdg/pnpm/rc /root/.config/pnpm/rc
   printf 'manage-package-manager-versions=false\nstore-dir=/opt/npm-cache/pnpm-store\nminimum-release-age=0\n' >> /etc/npmrc
-  export XDG_CONFIG_HOME=/etc/cwci-xdg
+  export XDG_CONFIG_HOME=/root/.config
   rm -rf /root/.local/share/pnpm/store /_rec/xdg/pnpm/store
   ln -sfn /opt/npm-cache/pnpm-store /root/.local/share/pnpm/store
   ln -sfn /opt/npm-cache/pnpm-store /_rec/xdg/pnpm/store
@@ -5534,7 +5535,7 @@ if [ "$_wr_rc" -eq 124 ]; then
 else
   [ "$_wr_rc" -eq 0 ] || {{ [ ! -f /_rec/repo/gradlew ] || exit 1; }}
 fi
-[ ! -d /etc/cwci-xdg/pnpm ] || export XDG_CONFIG_HOME=/etc/cwci-xdg
+if [ -d /etc/cwci-xdg/pnpm ]; then mkdir -p /root/.config/pnpm && cp -rn /etc/cwci-xdg/. /root/.config/ 2>/dev/null || true; export XDG_CONFIG_HOME=/root/.config; fi
 git -C /_rec/repo clean -ffdx 2>/dev/null || true
 git -C /_rec/repo checkout -- . 2>/dev/null || true
 if [ -d /_cwci_stage/norm_local_actions ]; then
@@ -7021,7 +7022,7 @@ echo "[cwci-record-once] Zero-leak assertions PASSED (orphan baseline commit=1, 
             "--change", "ENV PNPM_CONFIG_STORE_DIR=/opt/npm-cache/pnpm-store",
             "--change", "ENV XDG_CACHE_HOME=/root/.cache",
             "--change", "ENV XDG_DATA_HOME=/root/.local/share",
-            "--change", "ENV XDG_CONFIG_HOME=/etc/cwci-xdg",
+            "--change", "ENV XDG_CONFIG_HOME=/root/.config",
             "--change", "ENV npm_config_minimum_release_age=0",
             "--change", "ENV pnpm_config_minimum_release_age=0",
             "--change", "ENV PNPM_CONFIG_MINIMUM_RELEASE_AGE=0",
@@ -7650,7 +7651,7 @@ echo "[cwci-inc-repair] Thin overlay + zero-leak assertions PASSED."
             "--change", "ENV UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python",
             "--change", "ENV XDG_CACHE_HOME=/root/.cache",
             "--change", "ENV XDG_DATA_HOME=/root/.local/share",
-            "--change", "ENV XDG_CONFIG_HOME=/etc/cwci-xdg",
+            "--change", "ENV XDG_CONFIG_HOME=/root/.config",
             "--change", "ENV PIP_NO_INDEX=1",
             "--change", "ENV PIP_FIND_LINKS=/opt/wheels",
             "--change", "ENV UV_FIND_LINKS=/opt/wheels",

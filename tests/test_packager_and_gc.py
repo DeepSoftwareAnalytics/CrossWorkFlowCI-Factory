@@ -2184,6 +2184,7 @@ jobs:
                 env_txt = (sw / "_cwci_offline_env.sh").read_text(encoding="utf-8")
                 self.assertIn("GIT_DISCOVERY_ACROSS_FILESYSTEM", env_txt)
                 self.assertIn("unset CARGO_TARGET_DIR", env_txt)
+                self.assertIn("export XDG_CONFIG_HOME=/root/.config", env_txt)
                 # Functional check: git shim must NOT turn non-git /tmp dirs into exit-0 repos or inject origin/main into /tmp fixture repos
                 git_shim = sw / "_cwci_offline_bin" / "git"
                 non_git = Path(tmp) / "non_git_dir"

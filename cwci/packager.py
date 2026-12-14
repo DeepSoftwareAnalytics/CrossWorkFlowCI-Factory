@@ -3491,6 +3491,7 @@ def _run_direct_gha_verifier_trial(
         "        \"export TURBO_CONCURRENCY=\\\"${TURBO_CONCURRENCY:-4}\\\"\\n\"\n"
         "        \"unset UV_PYTHON GIT_DISCOVERY_ACROSS_FILESYSTEM\\n\"\n"
         "        \"if [ \\\"${CARGO_TARGET_DIR:-}\\\" = \\\"target\\\" ]; then unset CARGO_TARGET_DIR; fi\\n\"\n"
+        "        \"if [ \\\"${XDG_CONFIG_HOME:-}\\\" = \\\"/etc/cwci-xdg\\\" ]; then if [ -d /etc/cwci-xdg ]; then mkdir -p /root/.config && cp -rn /etc/cwci-xdg/. /root/.config/ 2>/dev/null || true; fi; export XDG_CONFIG_HOME=/root/.config; fi\\n\"\n"
         "        f\"export CARGO_BUILD_JOBS={_cbj}\\n\"\n"
         "        \"export npm_config_fetch_retries=0 NPM_CONFIG_FETCH_RETRIES=0 npm_config_fetch_timeout=1500 npm_config_fetch_retry_mintimeout=10 npm_config_fetch_retry_maxtimeout=50 npm_config_minimum_release_age=0 npm_config_verify_signatures=false\\n\"\n"
         "        \"export PNPM_FETCH_RETRIES=0 PNPM_CONFIG_OFFLINE=true pnpm_config_offline=true PNPM_CONFIG_FETCH_RETRIES=0 pnpm_config_fetch_retries=0 PNPM_CONFIG_FETCH_TIMEOUT=1500 pnpm_config_fetch_retry_mintimeout=10 pnpm_config_fetch_retry_maxtimeout=50 pnpm_config_minimum_release_age=0 PNPM_CONFIG_MINIMUM_RELEASE_AGE=0 pnpm_config_trust_policy=off PNPM_CONFIG_TRUST_POLICY=off pnpm_config_verify_signatures=false PNPM_CONFIG_VERIFY_SIGNATURES=false pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false pnpm_config_verify_deps_before_run=false\\n\"\n"

@@ -118,6 +118,10 @@ fi
 export TURBO_CONCURRENCY="${TURBO_CONCURRENCY:-4}"
 unset UV_PYTHON GIT_DISCOVERY_ACROSS_FILESYSTEM
 if [ "${CARGO_TARGET_DIR:-}" = "target" ]; then unset CARGO_TARGET_DIR; fi
+if [ "${XDG_CONFIG_HOME:-}" = "/etc/cwci-xdg" ]; then
+  if [ -d /etc/cwci-xdg ]; then mkdir -p /root/.config && cp -rn /etc/cwci-xdg/. /root/.config/ 2>/dev/null || true; fi
+  export XDG_CONFIG_HOME=/root/.config
+fi
 """
 
 _OFFLINE_APT_SHIM = """#!/usr/bin/env bash
