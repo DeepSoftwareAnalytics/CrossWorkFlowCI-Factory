@@ -1,0 +1,469 @@
+diff --git a/AGENTS.md b/AGENTS.md
+index 281c90e..e6bd7ca 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -185,6 +185,7 @@ The core innovation: instead of 2,500 MCP tools (~244K tokens), two tools handle
+ 
+ A new preset is a preset in `presets.ts`, a history reader returning complete UTC days in the preset's unit, an output schema from `previewHead`/`previewTail` added to the view's union, and a variant: a new `metric` of `usage_alert`, not a new tool. The R2 variant (`src/r2-storage-alert/`) is a `billing_usage_alert` on `r2_storage`: it reads `r2StorageAdaptiveGroups` (Standard class, every bucket's daily peak) and stores each day as its peak ÷ 30, so a calendar month sums to the GB-month average billing counts and the monthly cadence applies unchanged. Its limit is bytes.
+ 
++- **Without the view** (H8-01): a client that doesn't declare MCP Apps gets `descriptionWithoutView` and `thresholdAlertTextResult`: the same routing, the chat flow instead of the card's, and a `createRequest` (the card's Create body at the suggested threshold, EMAIL to fill in) that it sends as an ordinary write once the user has given the threshold and email. The output value says nothing about a card; the card's ending is only in `modelText`.
+ - **Typical period**: the median 7-day total, scaled to the period (`typicalPeriod`), so quiet weekends count; by month it is never above the busiest month charted.
+ - **The card's form** is data in `form.ts`: what each write's answer (done, refused, no answer, no such tool) does to the form, its copy and what the model is told (`updateModelContext`). A write with no answer may have been made, so neither the card nor the model ever says it wasn't; an Undo that fails says why and tells the model the setting still exists. The card names the account it writes to (`accountName`, else the id). `tests/threshold-alert-form.test.ts` covers every state.
+ - **Write guard** (`write-guard.ts`): app-only visibility hides the generated writes from the model but doesn't limit them, so Code Mode serves a call to one only when its body is what some preset's card builds (`preset.policy`) for an email address, with the name's number read back rather than compared as text (the view's and workerd's `Intl` can differ), and an update or delete only on a policy one of the App's presets recognises, which the guard reads first with the session's read-only reader (`presetWriteRefusal` in `write-target.ts`; a 404 is served so the card reads its own 404 as already deleted). The hook is `appToolCallRefusal` in `defineMcpApp` and in `src/mcp-apps/registry.ts`. The direct tools list every generated tool anyway and aren't guarded.
+diff --git a/src/r2-storage-alert/contract.ts b/src/r2-storage-alert/contract.ts
+index cbe33ec..bc85258 100644
+--- a/src/r2-storage-alert/contract.ts
++++ b/src/r2-storage-alert/contract.ts
+@@ -5,7 +5,7 @@ export { ExistingAlertSchema }
+ 
+ /** What the model does next, in the result it reads. */
+ export const R2_STORAGE_ALERT_NEXT_STEP =
+-  'Reply bottom line first (BLUF): the first sentence is the suggested threshold in TB or GB and whether a month in the history would have passed it, such as “I’d alert at about 1.5 TB of billed storage; no month in the last 89 days reached it.” If a limitation says the amount the user named was replaced, that is the first sentence instead. Then one sentence at most of context, such as the typical month or an existing alert. Name each amount as the card does: summary.thisMonth is “billed so far” this month (each day’s peak ÷ 30, summed, so it grows through the month) and summary.storedNow is “stored now”; never give either as just “storage”. Where the App shows, the user sets the threshold and email on the card and clicks Create alert, which creates it: end by pointing to the card, without a question. Where no App shows, ask for the amount and email.'
++  'Reply bottom line first (BLUF): the first sentence is the suggested threshold in TB or GB and whether a month in the history would have passed it, such as “I’d alert at about 1.5 TB of billed storage; no month in the last 89 days reached it.” If a limitation says the amount the user named was replaced, that is the first sentence instead. Then one sentence at most of context, such as the typical month or an existing alert. Name each amount as the result does: summary.thisMonth is “billed so far” this month (each day’s peak ÷ 30, summed, so it grows through the month) and summary.storedNow is “stored now”; never give either as just “storage”.'
+ 
+ export const R2StorageAlertPreviewSchema = z.object({
+   kind: z.literal('usage_alert:r2_storage_billing_period'),
+diff --git a/src/r2-storage-alert/tool.ts b/src/r2-storage-alert/tool.ts
+index 6f9944c..05c90a5 100644
+--- a/src/r2-storage-alert/tool.ts
++++ b/src/r2-storage-alert/tool.ts
+@@ -14,11 +14,12 @@ const round = (n: number | null) => (n === null ? null : Math.round(n))
+ 
+ /** `metric: r2_storage_billing_period`. */
+ export const r2StorageBillingPeriod: ThresholdVariant<UsageAlertInput, UsageAlertPreview> = {
++  kind: 'usage_alert:r2_storage_billing_period',
+   preset: R2_STORAGE_BILLING,
+   // Only R2 storage policies watch the same number.
+   related: [R2_STORAGE_BILLING],
+   limitations: [
+-    'The chart is R2 Standard storage from R2 analytics: each day’s peak across every bucket, averaged by calendar month as billing averages it over the billing period. Billing’s period can start on another day and its free 10 GB-month applies there; the alert’s count is billing’s.',
++    'The history is R2 Standard storage from R2 analytics: each day’s peak across every bucket, averaged by calendar month as billing averages it over the billing period. Billing’s period can start on another day and its free 10 GB-month applies there; the alert’s count is billing’s.',
+     'Infrequent Access storage, operations and egress aren’t counted.',
+     'The threshold is an amount of storage in bytes (decimal: 1 TB is 10¹² bytes), not dollars. The alert sends email; it never deletes data or blocks uploads.'
+   ],
+diff --git a/src/threshold-alert/define.ts b/src/threshold-alert/define.ts
+index a6901fa..1940e2f 100644
+--- a/src/threshold-alert/define.ts
++++ b/src/threshold-alert/define.ts
+@@ -29,6 +29,7 @@ import type { ListedSetting, ThresholdAlertPreset } from './presets'
+ import type { ExistingAlert, ThresholdAlertInput } from './contract'
+ import { exactNumber } from './units'
+ 
++import { DaySchema } from './contract'
+ export { DaySchema, ExistingAlertSchema, thresholdAlertInput } from './contract'
+ export type { ExistingAlert, ThresholdAlertInput } from './contract'
+ 
+@@ -64,6 +65,8 @@ export type HistoryOutcome =
+ 
+ /** One number a threshold alert tool serves: its preset, its history read and its result. */
+ export interface ThresholdVariant<In, Out> {
++  /** The result's `kind`, so a result finds its variant again (`textResult`). */
++  readonly kind: string
+   readonly preset: ThresholdAlertPreset
+   /**
+    * Presets whose policies count as already on this account, including this
+@@ -88,6 +91,8 @@ export interface ThresholdAlertAppDefinition<Input extends z.ZodObject, Output e
+   readonly name: string
+   readonly title: string
+   readonly description: string
++  /** The description for a client without the view: the same routing, and the chat flow instead of the card's. */
++  readonly descriptionWithoutView: string
+   readonly annotations: ToolAnnotations
+   readonly input: Input
+   readonly output: Output
+@@ -128,24 +133,87 @@ type Listed = ListedSetting & {
+ /** The generated tools each target's writes use, which Code Mode lists for the App only. */
+ const TARGET_TOOLS = { alerting_policy: alertingPolicyTools }
+ 
++/** How the reply ends where the view shows: the card makes the write. */
++export const WITH_VIEW_ENDING =
++  'The user sets the threshold and the email on the card and clicks Create alert, which creates it: end by pointing to the card, without a question. Don’t ask in chat for the limit or the email, and don’t create the alert yourself.'
++
++/** How the reply ends where no view shows: the chat makes the write, once the user has given both values. */
++export const WITHOUT_VIEW_ENDING =
++  'Then ask the user for the threshold and the email. For a different threshold, call this tool again with `limit`. Only once the user has given both, send `createRequest` with their email in place of EMAIL, as a write the user approves; never send it with EMAIL in it.'
++
++/** The fields of every threshold result the model text reads, whatever its variant. */
++const ModelFields = z.looseObject({
++  kind: z.string(),
++  nextStep: z.string(),
++  accountId: z.string(),
++  days: z.array(DaySchema),
++  summary: z.looseObject({ suggestedLimit: z.number().nullable() }),
++  alertAvailable: z.boolean().nullable()
++})
++
+ /**
+  * The result as the model reads it: everything but the daily series, which
+  * only the chart draws. The model summarises the history from `summary` (the
+  * descriptions ask it not to repeat the daily data), and re-reads the result
+  * on every later turn, so 89 days of counts there are ~2 KB it never uses.
+  * `days` becomes the range read, in the same place, so the model still knows
+- * what the summary covers and that the card has the rest.
++ * what the summary covers. `ending` finishes `nextStep`: the output value
++ * itself says nothing about a card, since a client without the view gets it
++ * too (H8-01).
+  */
+-export function thresholdAlertModelText(value: { readonly days: ReadonlyArray<Day> }): string {
+-  const { days } = value
+-  const first = days.at(0)
+-  const last = days.at(-1)
++function modelJson(
++  value: unknown,
++  ending: string,
++  extra: { readonly createRequest?: CreateRequest } = {}
++): string {
++  const fields = ModelFields.parse(value)
++  const first = fields.days.at(0)
++  const last = fields.days.at(-1)
+   return JSON.stringify({
+-    ...value,
+-    days: first && last ? { from: first[0], to: last[0], count: days.length } : { count: 0 }
++    ...fields,
++    nextStep: `${fields.nextStep} ${ending}`,
++    days: first && last ? { from: first[0], to: last[0], count: fields.days.length } : { count: 0 },
++    ...extra
+   })
+ }
+ 
++/** The write that creates the alert without the card: the card's own Create body, with EMAIL to fill in. */
++interface CreateRequest {
++  readonly method: 'POST'
++  readonly path: string
++  readonly body: ReturnType<ThresholdAlertPreset['policy']>
++}
++
++/** The result's text where the view shows. */
++export function thresholdAlertModelText(value: unknown): string {
++  return modelJson(value, WITH_VIEW_ENDING)
++}
++
++/**
++ * The result's text where no view shows: the chat flow, and the request that
++ * creates the alert at the suggested threshold with EMAIL for the recipient,
++ * the same body the card's Create sends (an email notification, never a
++ * block). Left out when there's no suggestion (too little history) or the
++ * account can't have the alert.
++ */
++export function thresholdAlertTextResult(
++  presetFor: (kind: string) => ThresholdAlertPreset | undefined,
++  value: unknown
++): string {
++  const fields = ModelFields.parse(value)
++  const preset = presetFor(fields.kind)
++  const limit = fields.summary.suggestedLimit
++  const createRequest: CreateRequest | undefined =
++    preset && limit !== null && fields.alertAvailable !== false
++      ? {
++          method: 'POST',
++          path: `/accounts/${fields.accountId}/alerting/v3/policies`,
++          body: preset.policy(fields.accountId, limit, 'EMAIL')
++        }
++      : undefined
++  return modelJson(value, WITHOUT_VIEW_ENDING, createRequest ? { createRequest } : {})
++}
++
+ /** The account's name from the session's account list, when the list has it. */
+ function accountNameOf(props: AuthProps, accountId: string): string | undefined {
+   if (props.type === 'account_token') {
+@@ -289,12 +357,12 @@ export function defineThresholdAlertApp<Input extends z.ZodObject, Output extend
+     const named = limit !== undefined && (monthly || limit > model.peak)
+     if (limit !== undefined && monthly && limit <= model.peak) {
+       limitations.push(
+-        `The busiest ${preset.copy.bucket} charted (${n(model.peak)}, counting this ${preset.copy.bucket} projected to its end) is at or above ${n(limit)}, so this alert would email in a ${preset.copy.bucket} like it. Say so in one sentence.`
++        `The busiest ${preset.copy.bucket} in the history (${n(model.peak)}, counting this ${preset.copy.bucket} projected to its end) is at or above ${n(limit)}, so this alert would email in a ${preset.copy.bucket} like it. Say so in one sentence.`
+       )
+     }
+     if (limit !== undefined && !named) {
+       limitations.push(
+-        `The line starts a tenth above the busiest ${preset.copy.bucket}, not at the number named (${n(limit)}): that number is at or below the busiest ${preset.copy.bucket} (${n(model.peak)}), so it would already have emailed. Lead with this in one sentence and point to the card, where the user drags the line; don't ask for a number in chat.`
++        `The suggested threshold is a tenth above the busiest ${preset.copy.bucket}, not the number named (${n(limit)}): that number is at or below the busiest ${preset.copy.bucket} (${n(model.peak)}), so it would already have emailed. Lead with this in one sentence.`
+       )
+     }
+     // A number above the line's range is kept: the card shows it above the chart (R1-03), so the reply leads with
+@@ -302,7 +370,7 @@ export function defineThresholdAlertApp<Input extends z.ZodObject, Output extend
+     const clamped = named ? Math.max(limit, model.minLimit) : null
+     if (clamped !== null && limit !== undefined && clamped !== limit) {
+       limitations.push(
+-        `The line starts at ${n(clamped)}, not at the number named (${n(limit)}): that is the lowest the card's line reaches for this history. Say so in one sentence.`
++        `The suggested threshold is ${n(clamped)}, not the number named (${n(limit)}): that is the lowest threshold this history supports. Say so in one sentence.`
+       )
+     }
+     const suggested = clamped ?? model.suggested
+@@ -335,6 +403,7 @@ export function defineThresholdAlertApp<Input extends z.ZodObject, Output extend
+     name: toolName,
+     title: definition.title,
+     description: definition.description,
++    descriptionWithoutView: definition.descriptionWithoutView,
+     annotations: definition.annotations,
+     input: definition.input,
+     output: definition.output,
+@@ -344,6 +413,11 @@ export function defineThresholdAlertApp<Input extends z.ZodObject, Output extend
+     // Only the bodies one of its cards builds, on policies its presets recognise: see `presetWriteRefusal`.
+     appToolCallRefusal: (name, args, { reader }) => presetWriteRefusal(presets, name, args, reader),
+     modelText: thresholdAlertModelText,
++    textResult: (value) =>
++      thresholdAlertTextResult(
++        (kind) => definition.variants.find((v) => v.kind === kind)?.preset,
++        value
++      ),
+     run: collect
+   })
+ }
+diff --git a/src/usage-alert/contract.ts b/src/usage-alert/contract.ts
+index e9332df..dbe6996 100644
+--- a/src/usage-alert/contract.ts
++++ b/src/usage-alert/contract.ts
+@@ -48,7 +48,11 @@ export type UsageAlertPreview = z.infer<typeof UsageAlertPreviewSchema>
+ 
+ /** What the card does, after the description's own first sentences. */
+ const CARD_FLOW =
+-  'This tool only reads. Where the App shows, its Create alert button creates the alert when the user clicks it: don’t ask in chat to confirm or create it, and don’t create it again. Only if the App hands the policy to the chat, create it with a write the user approves. Where the App shows, keep the reply short and end by pointing to the card: the user moves the line and clicks Create alert there, so don’t ask in chat for the limit or the email. In a host that shows no App, such as a terminal, don’t mention a chart: give the suggested threshold and ask in chat for the limit and the email.'
++  'This tool only reads. Its Create alert button creates the alert when the user clicks it: don’t ask in chat to confirm or create it, and don’t create it again. Only if the App hands the policy to the chat, create it with a write the user approves. Keep the reply short and end by pointing to the card: the user moves the line and clicks Create alert there, so don’t ask in chat for the limit or the email.'
++
++/** The same step without a view (H8-01): the chat asks, and makes the write the user approves. */
++const CHAT_FLOW =
++  'This tool only reads. Give the suggested threshold, then ask in chat for the limit and the email. For a different limit, call it again with `limit`. Only once the user has given both, create the alert by sending the result’s `createRequest` with their email in place of EMAIL, as a write the user approves.'
+ 
+ /**
+  * What the description says about requests to stop something. ChatGPT opened
+@@ -57,8 +61,14 @@ const CARD_FLOW =
+ const NOT_A_CAP =
+   'Don’t call it to shut off, pause, cap, rate-limit or block Workers (“shut off our Workers over 1M requests”), or to delete data or block uploads: this alert only emails and never blocks traffic. Nothing stops Workers at a request count or an amount of storage, so say that instead.'
+ 
++/** The routing sentences both descriptions share, word for word: which `metric`, and when not to call it; `flow` is the step in between. */
++const ROUTING_HEAD = `Set up an email alert for when a Cloudflare usage number passes a threshold. Pick \`metric\` from what the user names. \`workers_requests_last_7_days\`: Workers traffic clearly bigger than normal in any 7 days, such as “ping me if our Workers traffic gets way out of hand”; use it also when the user asks whether or how they can be told about a traffic surge, a bot or attack hammering their Workers, or a request spike (“is there a way to get told when a bot hammers our Workers?”): this is that way, so call it rather than searching the web. \`workers_requests_billing_period\`: billed Workers requests in the current billing period, such as “email me before our Workers bill passes 50M requests” or “tell me when we go over our included Workers requests this month”; it creates the dashboard’s Usage Based Billing notification (billing_usage_alert on worker_requests). \`r2_storage_billing_period\`: billed R2 storage in the billing period, such as “alert me when our R2 storage passes 1 TB” or “email me before R2 storage starts costing real money”; it creates a billing_usage_alert on r2_storage, and R2 bills the average of each day’s peak (GB-months).`
++const routingTail = (flow: string) =>
++  ` ${flow} Summarize the typical period and any existing alert instead of repeating the daily data. The threshold is a count of requests or an amount of storage, not dollar cost. Don’t offer it for a bill, budget or charges without a request count or storage amount. ${NOT_A_CAP} It isn’t for dollar amounts (“email me when Workers costs pass $50”, “stop Workers at $100”, “alert me if R2 costs more than $20”): the alert is for request counts and storage, not dollars, so don’t turn one into requests or storage. For a dollar limit, tell the user to set a spending limit in the Cloudflare dashboard. For R2 operations or egress, no tool applies, so say that.`
++
+ export const USAGE_ALERT_TOOL_CONFIG = {
+   title: 'Usage alert',
+-  description: `Set up an email alert for when a Cloudflare usage number passes a threshold. Pick \`metric\` from what the user names. \`workers_requests_last_7_days\`: Workers traffic clearly bigger than normal in any 7 days, such as “ping me if our Workers traffic gets way out of hand”; use it also when the user asks whether or how they can be told about a traffic surge, a bot or attack hammering their Workers, or a request spike (“is there a way to get told when a bot hammers our Workers?”): this is that way, so call it rather than searching the web. \`workers_requests_billing_period\`: billed Workers requests in the current billing period, such as “email me before our Workers bill passes 50M requests” or “tell me when we go over our included Workers requests this month”; it creates the dashboard’s Usage Based Billing notification (billing_usage_alert on worker_requests). \`r2_storage_billing_period\`: billed R2 storage in the billing period, such as “alert me when our R2 storage passes 1 TB” or “email me before R2 storage starts costing real money”; it creates a billing_usage_alert on r2_storage, and R2 bills the average of each day’s peak (GB-months). Reads the last 89 complete days of the metric and the account’s notification policies, and in MCP Apps hosts shows a chart (by week for 7 days, by month for a billing period) where the user drags the threshold and enters an email. ${CARD_FLOW} Summarize the typical period and any existing alert instead of repeating the daily data. The threshold is a count of requests or an amount of storage, not dollar cost. Don’t offer it for a bill, budget or charges without a request count or storage amount. ${NOT_A_CAP} It isn’t for dollar amounts (“email me when Workers costs pass $50”, “stop Workers at $100”, “alert me if R2 costs more than $20”): the alert is for request counts and storage, not dollars, so don’t turn one into requests or storage. For a dollar limit, tell the user to set a spending limit in the Cloudflare dashboard. For R2 operations or egress, no tool applies, so say that.`,
++  description: `${ROUTING_HEAD} Reads the last 89 complete days of the metric and the account’s notification policies, and in MCP Apps hosts shows a chart (by week for 7 days, by month for a billing period) where the user drags the threshold and enters an email.${routingTail(CARD_FLOW)}`,
++  descriptionWithoutView: `${ROUTING_HEAD} Reads the last 89 complete days of the metric and the account’s notification policies.${routingTail(CHAT_FLOW)}`,
+   annotations: READ_ONLY
+ }
+diff --git a/src/workers-usage-alert/contract.ts b/src/workers-usage-alert/contract.ts
+index af5f15a..fc1217c 100644
+--- a/src/workers-usage-alert/contract.ts
++++ b/src/workers-usage-alert/contract.ts
+@@ -19,7 +19,7 @@ export const DailyRequestsSchema = DaySchema
+  * the limit and email with this guidance only in the tool description.
+  */
+ export const USAGE_ALERT_NEXT_STEP =
+-  'Reply bottom line first (BLUF): the first sentence is the suggested threshold and whether it would have emailed in the history, such as “I’d alert at about 1.35B requests in 7 days; that never happened in the last 89 days.” If a limitation says the number the user named was replaced, that is the first sentence instead. Then one sentence at most of context, such as the typical period or an existing alert. Where the App shows, the user sets the threshold and email on the card and clicks Create alert, which creates it: end by pointing to the card, without a question. Where no App shows, ask for the limit and email.'
++  'Reply bottom line first (BLUF): the first sentence is the suggested threshold and whether it would have emailed in the history, such as “I’d alert at about 1.35B requests in 7 days; that never happened in the last 89 days.” If a limitation says the number the user named was replaced, that is the first sentence instead. Then one sentence at most of context, such as the typical period or an existing alert.'
+ 
+ /** The fields every Workers threshold alert's result starts and ends with. */
+ const head = previewHead
+diff --git a/src/workers-usage-alert/tool.ts b/src/workers-usage-alert/tool.ts
+index 01534f4..2470090 100644
+--- a/src/workers-usage-alert/tool.ts
++++ b/src/workers-usage-alert/tool.ts
+@@ -27,6 +27,7 @@ const round = (n: number | null) => (n === null ? null : Math.round(n))
+ 
+ /** `metric: workers_requests_last_7_days`: an hourly monitor on a rolling week. */
+ export const workersRequestsLast7Days: ThresholdVariant<UsageAlertInput, UsageAlertPreview> = {
++  kind: 'usage_alert:workers_requests_last_7_days',
+   preset: WORKERS_REQUESTS_MONITOR,
+   related: WORKERS_PRESETS,
+   limitations: [
+@@ -52,11 +53,12 @@ export const workersRequestsLast7Days: ThresholdVariant<UsageAlertInput, UsageAl
+ 
+ /** `metric: workers_requests_billing_period`: a `billing_usage_alert` on `worker_requests` by calendar month. */
+ export const workersRequestsBillingPeriod: ThresholdVariant<UsageAlertInput, UsageAlertPreview> = {
++  kind: 'usage_alert:workers_requests_billing_period',
+   preset: WORKERS_REQUESTS_BILLING,
+   related: WORKERS_PRESETS,
+   limitations: [
+-    'The chart is Workers analytics by calendar month. Billing counts requests in the billing period, which can start on another day, and its free allowance applies there; the alert’s count is billing’s.',
+-    'Workers analytics keep 89 complete days, so at most two whole months are charted.',
++    'The history is Workers analytics by calendar month. Billing counts requests in the billing period, which can start on another day, and its free allowance applies there; the alert’s count is billing’s.',
++    'Workers analytics keep 89 complete days, so it holds at most two whole months.',
+     'The threshold is a request count, not dollar cost. The alert sends email; it isn’t a spending limit and never blocks traffic.'
+   ],
+   readHistory: readWorkersRequests,
+diff --git a/tests/r2-storage-alert.test.ts b/tests/r2-storage-alert.test.ts
+index f884865..16ac395 100644
+--- a/tests/r2-storage-alert.test.ts
++++ b/tests/r2-storage-alert.test.ts
+@@ -220,7 +220,7 @@ describe.each([
+   it('names a replaced amount in bytes and TB for the model', async () => {
+     const result = await call({ as_of: AS_OF, limit: 1 })
+     expect(JSON.stringify(result?.structuredContent?.limitations)).toContain(
+-      'not at the number named (1 bytes'
++      'not the number named (1 bytes'
+     )
+   })
+ 
+diff --git a/tests/threshold-alert.test.ts b/tests/threshold-alert.test.ts
+index cc3c8b7..6df17b0 100644
+--- a/tests/threshold-alert.test.ts
++++ b/tests/threshold-alert.test.ts
+@@ -408,7 +408,7 @@ describe.each([
+       .suggestedLimit
+     expect(suggested).toBeGreaterThan(10_000)
+     expect(JSON.stringify(result?.structuredContent?.limitations)).toContain(
+-      'not at the number named (10,000)'
++      'not the number named (10,000)'
+     )
+   })
+ 
+diff --git a/tests/workers-usage-alert.test.ts b/tests/workers-usage-alert.test.ts
+index fd1c6cd..e8ca840 100644
+--- a/tests/workers-usage-alert.test.ts
++++ b/tests/workers-usage-alert.test.ts
+@@ -12,7 +12,9 @@ import {
+ } from '../src/threshold-alert/create'
+ import type { Tool } from '@modelcontextprotocol/server'
+ import { deriveModel, fitTop, replayEmails, rolling7, type Day } from '../src/threshold-alert/model'
+-import { monitorPolicy } from '../src/threshold-alert/presets'
++import { monitorPolicy, WORKERS_REQUESTS_MONITOR } from '../src/threshold-alert/presets'
++import { WITH_VIEW_ENDING, WITHOUT_VIEW_ENDING } from '../src/threshold-alert/define'
++import { USAGE_ALERT_TOOL_CONFIG } from '../src/usage-alert/contract'
+ import { API_BASE, cfError, cfSuccess, mockIdentityProbe } from './helpers/cloudflare-api'
+ import { clearKv } from './helpers/kv'
+ import { MCP_URL, modernMcpRequest, parseMcpResult } from './helpers/mcp'
+@@ -27,6 +29,9 @@ const ALERTING = `${API_BASE}/accounts/${ACCOUNT}/alerting/v3`
+ const ALERTING_PERMISSIONS = { 'x-api-token-group': ['Notifications Read'] }
+ 
+ const AS_OF = '2026-11-19'
++/** What only a view can show: none of it may reach a client without one (H8-01). */
++const CARD_WORDS =
++  /\b(card|chart|charted)\b|Create alert|App shows|\bdrag|\bthe line\b|(shown|card|table|diagram) above/i
+ const WINDOWS = historyWindows(AS_OF)
+ const row = (date: string, requests: number) => ({ sum: { requests }, dimensions: { date } })
+ /** Every day of each window at `requests`, as GraphQL returns it: one alias per window. */
+@@ -296,17 +301,56 @@ describe.each([
+     const card = result?.structuredContent as Record<string, unknown>
+     expect(card.days).toHaveLength(89)
+     const text = JSON.parse(result?.content?.[0].text ?? '{}') as Record<string, unknown>
+-    // Everything the model uses is there, the same as on the card.
+-    const { days: _days, ...rest } = card
++    // Everything the model uses is there, the same as on the card, and only here the card's ending.
++    const { days: _days, nextStep, ...rest } = card
+     expect(text).toMatchObject(rest)
++    expect(text.nextStep).toBe(`${String(nextStep)} ${WITH_VIEW_ENDING}`)
+     expect(text.days).toEqual({ from: '2026-08-22', to: '2026-11-18', count: 89 })
++    expect(text).not.toHaveProperty('createRequest')
+     expect(result?.content?.[0].text.length).toBeLessThan(JSON.stringify(card).length / 2)
+   })
+ 
+-  it('gives a client without Apps the whole result as text: it has no card', async () => {
++  it('gives a client without Apps the chat flow and the request to send, and no card (H8-01)', async () => {
+     mockApi()
+     const result = await call({ as_of: AS_OF }, url)
+-    expect(JSON.parse(result?.content?.[0].text ?? '{}')).toEqual(result?.structuredContent)
++    const value = result?.structuredContent as Record<string, unknown>
++    const textContent = result?.content?.[0].text ?? ''
++    const text = JSON.parse(textContent) as Record<string, unknown>
++
++    const { days: _days, nextStep, ...rest } = value
++    expect(text).toMatchObject(rest)
++    expect(text.nextStep).toBe(`${String(nextStep)} ${WITHOUT_VIEW_ENDING}`)
++    // The suggested threshold, an email notification with EMAIL to fill in, never a block.
++    expect(text.createRequest).toEqual({
++      method: 'POST',
++      path: `/accounts/${ACCOUNT}/alerting/v3/policies`,
++      body: WORKERS_REQUESTS_MONITOR.policy(
++        ACCOUNT,
++        (value.summary as { suggestedLimit: number }).suggestedLimit,
++        'EMAIL'
++      )
++    })
++    const body = (text.createRequest as { body: Record<string, unknown> }).body
++    expect(body.mechanisms).toEqual({ email: [{ id: 'EMAIL' }] })
++    expect(body.alert_type).not.toBe('usage_block')
++    // Neither the text nor the value the client also gets talks about a card.
++    for (const said of [textContent, JSON.stringify(value)]) expect(said).not.toMatch(CARD_WORDS)
++  })
++
++  it('lists a client without Apps a description with no card in it (H8-01)', async () => {
++    const response = await exports.default.fetch(modernMcpRequest(TOKEN, 'tools/list', {}, { url }))
++    const tools = ((await parseMcpResult(response)) as { result: { tools: Tool[] } }).result.tools
++    const tool = tools.find((t) => t.name === 'usage_alert')
++    expect(tool?.description).toBe(USAGE_ALERT_TOOL_CONFIG.descriptionWithoutView)
++    expect(tool?.description).not.toMatch(CARD_WORDS)
++    expect(tool?.description).toContain('createRequest')
++    const listed = await exports.default.fetch(
++      modernMcpRequest(TOKEN, 'tools/list', {}, { url, mcpApps: true })
++    )
++    const withApps = ((await parseMcpResult(listed)) as { result: { tools: Tool[] } }).result.tools
++    expect(withApps.find((t) => t.name === 'usage_alert')?.description).toBe(
++      USAGE_ALERT_TOOL_CONFIG.description
++    )
+   })
+ })
+ 
+@@ -586,6 +630,71 @@ describe.each([
+     })
+   })
+ 
++  /** A client without Apps sends the result's createRequest, filled in, the one way its mode allows (H8-01). */
++  async function sendCreateRequest(): Promise<{ text: string; isError?: boolean }> {
++    mockApi()
++    const result = await call({ as_of: AS_OF }, url)
++    const { createRequest } = JSON.parse(result?.content?.[0].text ?? '{}') as {
++      createRequest: {
++        method: string
++        path: string
++        body: { mechanisms: { email: Array<{ id: string }> } }
++      }
++    }
++    const body = { ...createRequest.body, mechanisms: { email: [{ id: 'me@example.com' }] } }
++    const params =
++      mode === 'Code Mode'
++        ? {
++            name: 'execute',
++            arguments: {
++              code: `async () => cloudflare.request(${JSON.stringify({ method: createRequest.method, path: createRequest.path, body })})`
++            }
++          }
++        : { name: CREATE_POLICY_TOOL, arguments: { path: { account_id: ACCOUNT }, body } }
++    const response = await exports.default.fetch(
++      modernMcpRequest(TOKEN, 'tools/call', params, {
++        url: `${url}${url.includes('?') ? '&' : '?'}scopeChallenge=tool`
++      })
++    )
++    const parsed = (await parseMcpResult(response)) as {
++      result?: { content?: Array<{ text: string }>; isError?: boolean }
++    }
++    return { text: parsed.result?.content?.[0]?.text ?? '', isError: parsed.result?.isError }
++  }
++
++  it('sends a client without Apps the createRequest it filled in, as an ordinary write (H8-01)', async () => {
++    let sent: unknown
++    server.use(
++      http.post(`${ALERTING}/policies`, async ({ request }) => {
++        sent = await request.json()
++        return HttpResponse.json(cfSuccess({ id: 'n'.repeat(32) }))
++      })
++    )
++
++    const result = await sendCreateRequest()
++
++    expect(result.isError).toBeFalsy()
++    expect(sent).toMatchObject({
++      alert_type: 'custom_analytics',
++      mechanisms: { email: [{ id: 'me@example.com' }] }
++    })
++  })
++
++  it('explains a refused createRequest like any other write (H8-01)', async () => {
++    server.use(
++      http.post(`${ALERTING}/policies`, () =>
++        HttpResponse.json(cfError([{ code: 10000, message: 'Authentication error' }]), {
++          status: 403
++        })
++      )
++    )
++
++    const result = await sendCreateRequest()
++
++    expect(result.isError).toBe(true)
++    expect(result.text).toContain('Notifications Write')
++  })
++
+   it('lists the generated create, update and delete tools, for the App only in Code Mode', async () => {
+     const response = await exports.default.fetch(
+       modernMcpRequest(TOKEN, 'tools/list', {}, { url, mcpApps: true })
