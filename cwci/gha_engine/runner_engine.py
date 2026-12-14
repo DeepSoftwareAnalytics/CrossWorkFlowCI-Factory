@@ -129,6 +129,13 @@ for _cwci_g in /__w/_cwci_offline_bin/git /_cwci_offline_bin/git; do
     break
   fi
 done
+for _cwci_ls in /__w/_cwci_offline_bin/lsof /_cwci_offline_bin/lsof; do
+  if [ -x "$_cwci_ls" ] && [ ! -x /usr/bin/lsof ] && [ -w /usr/local/bin ]; then
+    cp -f "$_cwci_ls" /usr/local/bin/lsof 2>/dev/null || true
+    break
+  fi
+done
+mkdir -p -m 0755 /tmp/pytest-of-root 2>/dev/null && chmod 0755 /tmp/pytest-of-root 2>/dev/null || true
 """
 
 _OFFLINE_APT_SHIM = """#!/usr/bin/env bash
@@ -297,6 +304,57 @@ exec /usr/bin/git "$@"
 """
 
 
+_OFFLINE_LSOF_SHIM = """#!/usr/bin/env bash
+if [ -x /usr/bin/lsof ]; then exec /usr/bin/lsof "$@"; fi
+exec python3 - "$@" <<'PY'
+import glob, os, sys
+args = sys.argv[1:]
+terse = "-t" in args
+listen_only = any("LISTEN" in a.upper() for a in args)
+port = None
+for i, a in enumerate(args):
+    if a == "-i" and i + 1 < len(args) and ":" in args[i + 1]:
+        try: port = int(args[i + 1].rsplit(":", 1)[1])
+        except Exception: pass
+    elif a.startswith("-i") and ":" in a:
+        try: port = int(a.rsplit(":", 1)[1])
+        except Exception: pass
+if port is None:
+    sys.exit(1)
+inodes = set()
+for tf in ("/proc/net/tcp", "/proc/net/tcp6"):
+    if not os.path.isfile(tf): continue
+    for ln in open(tf, errors="ignore").read().splitlines()[1:]:
+        ps = ln.split()
+        if len(ps) < 10: continue
+        try: lp = int(ps[1].rsplit(":", 1)[1], 16)
+        except Exception: continue
+        if lp != port: continue
+        if listen_only and ps[3].upper() != "0A": continue
+        inodes.add(ps[9])
+if not inodes:
+    sys.exit(1)
+pids = []
+for fd in glob.glob("/proc/[0-9]*/fd/*"):
+    try:
+        tgt = os.readlink(fd)
+        if tgt.startswith("socket:[") and tgt[8:-1] in inodes:
+            pid = fd.split("/")[2]
+            if pid not in pids:
+                pids.append(pid)
+    except Exception:
+        pass
+if not pids:
+    sys.exit(1)
+for pid in pids:
+    if terse:
+        print(pid)
+    else:
+        print(f"proc {pid} root 0u IPv4 0 0t0 TCP *:{port} (LISTEN)")
+PY
+"""
+
+
 def _ensure_offline_runtime_helpers(shared_work_root: Path) -> tuple[Path, Path]:
     env_sh = shared_work_root / "_cwci_offline_env.sh"
     bin_dir = shared_work_root / "_cwci_offline_bin"
@@ -304,7 +362,7 @@ def _ensure_offline_runtime_helpers(shared_work_root: Path) -> tuple[Path, Path]
     if not env_sh.exists() or env_sh.read_text(encoding="utf-8", errors="ignore") != _OFFLINE_ENV_SH:
         env_sh.write_text(_OFFLINE_ENV_SH, encoding="utf-8")
         env_sh.chmod(0o644)
-    for name, body in (("apt-get", _OFFLINE_APT_SHIM), ("apt", _OFFLINE_APT_SHIM), ("sudo", _OFFLINE_SUDO_SHIM), ("npm", _OFFLINE_NPM_SHIM), ("git", _OFFLINE_GIT_SHIM)):
+    for name, body in (("apt-get", _OFFLINE_APT_SHIM), ("apt", _OFFLINE_APT_SHIM), ("sudo", _OFFLINE_SUDO_SHIM), ("npm", _OFFLINE_NPM_SHIM), ("git", _OFFLINE_GIT_SHIM), ("lsof", _OFFLINE_LSOF_SHIM)):
         p = bin_dir / name
         if not p.exists() or p.read_text(encoding="utf-8", errors="ignore") != body:
             p.write_text(body, encoding="utf-8")

@@ -119,6 +119,8 @@ if "PNPM_CONFIG_FETCH_RETRIES=" not in runner_engine._OFFLINE_ENV_SH:
         "if [ \"${CARGO_TARGET_DIR:-}\" = \"target\" ]; then unset CARGO_TARGET_DIR; fi\n"
         "if [ \"${XDG_CONFIG_HOME:-}\" = \"/etc/cwci-xdg\" ]; then if [ -d /etc/cwci-xdg ]; then mkdir -p /root/.config && cp -rn /etc/cwci-xdg/. /root/.config/ 2>/dev/null || true; fi; export XDG_CONFIG_HOME=/root/.config; fi\n"
         "for _cwci_g in /__w/_cwci_offline_bin/git /_cwci_offline_bin/git; do if [ -x \"$_cwci_g\" ] && [ -w /usr/local/bin ]; then cp -f \"$_cwci_g\" /usr/local/bin/git 2>/dev/null || true; break; fi; done\n"
+        "for _cwci_ls in /__w/_cwci_offline_bin/lsof /_cwci_offline_bin/lsof; do if [ -x \"$_cwci_ls\" ] && [ ! -x /usr/bin/lsof ] && [ -w /usr/local/bin ]; then cp -f \"$_cwci_ls\" /usr/local/bin/lsof 2>/dev/null || true; break; fi; done\n"
+        "mkdir -p -m 0755 /tmp/pytest-of-root 2>/dev/null && chmod 0755 /tmp/pytest-of-root 2>/dev/null || true\n"
         "export CARGO_BUILD_JOBS=" + os.environ.get("CWCI_CARGO_BUILD_JOBS", "16") + "\n"
         "export npm_config_fetch_retries=0 NPM_CONFIG_FETCH_RETRIES=0 npm_config_fetch_timeout=1500 npm_config_minimum_release_age=0 npm_config_verify_signatures=false\n"
         "export PNPM_FETCH_RETRIES=0 PNPM_CONFIG_OFFLINE=true pnpm_config_offline=true PNPM_CONFIG_FETCH_RETRIES=0 pnpm_config_fetch_retries=0 PNPM_CONFIG_FETCH_TIMEOUT=1500 pnpm_config_minimum_release_age=0 PNPM_CONFIG_MINIMUM_RELEASE_AGE=0 pnpm_config_trust_policy=off PNPM_CONFIG_TRUST_POLICY=off pnpm_config_verify_signatures=false PNPM_CONFIG_VERIFY_SIGNATURES=false pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false pnpm_config_verify_deps_before_run=false\n"
@@ -249,6 +251,50 @@ def _patched_helpers(sw):
     )
     if not git_p.exists() or git_p.read_text(encoding="utf-8", errors="ignore") != git_body:
         git_p.write_text(git_body, encoding="utf-8"); git_p.chmod(0o755)
+    lsof_p = bin_dir / "lsof"
+    lsof_body = (
+        "#!/usr/bin/env bash\n"
+        "if [ -x /usr/bin/lsof ]; then exec /usr/bin/lsof \"$@\"; fi\n"
+        "exec python3 - \"$@\" <<'PY'\n"
+        "import glob, os, sys\n"
+        "args = sys.argv[1:]\n"
+        "terse = '-t' in args\n"
+        "listen_only = any('LISTEN' in a.upper() for a in args)\n"
+        "port = None\n"
+        "for i, a in enumerate(args):\n"
+        "    if a == '-i' and i + 1 < len(args) and ':' in args[i + 1]:\n"
+        "        try: port = int(args[i + 1].rsplit(':', 1)[1])\n"
+        "        except Exception: pass\n"
+        "    elif a.startswith('-i') and ':' in a:\n"
+        "        try: port = int(a.rsplit(':', 1)[1])\n"
+        "        except Exception: pass\n"
+        "if port is None: sys.exit(1)\n"
+        "inodes = set()\n"
+        "for tf in ('/proc/net/tcp', '/proc/net/tcp6'):\n"
+        "    if not os.path.isfile(tf): continue\n"
+        "    for ln in open(tf, errors='ignore').read().splitlines()[1:]:\n"
+        "        ps = ln.split()\n"
+        "        if len(ps) < 10: continue\n"
+        "        try: lp = int(ps[1].rsplit(':', 1)[1], 16)\n"
+        "        except Exception: continue\n"
+        "        if lp != port or (listen_only and ps[3].upper() != '0A'): continue\n"
+        "        inodes.add(ps[9])\n"
+        "if not inodes: sys.exit(1)\n"
+        "pids = []\n"
+        "for fd in glob.glob('/proc/[0-9]*/fd/*'):\n"
+        "    try:\n"
+        "        tgt = os.readlink(fd)\n"
+        "        if tgt.startswith('socket:[') and tgt[8:-1] in inodes:\n"
+        "            pid = fd.split('/')[2]\n"
+        "            if pid not in pids: pids.append(pid)\n"
+        "    except Exception: pass\n"
+        "if not pids: sys.exit(1)\n"
+        "for pid in pids:\n"
+        "    print(pid if terse else f'proc {pid} root 0u IPv4 0 0t0 TCP *:{port} (LISTEN)')\n"
+        "PY\n"
+    )
+    if not lsof_p.exists() or lsof_p.read_text(encoding="utf-8", errors="ignore") != lsof_body:
+        lsof_p.write_text(lsof_body, encoding="utf-8"); lsof_p.chmod(0o755)
     return env_sh, bin_dir
 runner_engine._ensure_offline_runtime_helpers = _patched_helpers
 _orig_shim = runner_engine.ensure_airgap_docker_shim
@@ -955,7 +1001,7 @@ def detect_repo_ecosystems(
             order.append(lang)
 
     apt_pkgs = set(_extract_apt_packages_from_workflows(wf_texts))
-    apt_pkgs.add("locales")
+    apt_pkgs.update(("locales", "lsof", "psmisc"))
     if has_cpp or has_rust or has_python:
         apt_pkgs.update(("build-essential", "pkg-config", "file"))
     if has_rust:
@@ -4449,13 +4495,27 @@ def record_once_freeze_image(
         no_proxy = _warm_no_proxy(base_no_proxy + "," + cn_bypass)
 
         overrides: dict[str, str] = {
-            "CARGO_NET_OFFLINE": "false",
-            "NPM_CONFIG_OFFLINE": "false",
-            "YARN_ENABLE_NETWORK": "true",
-            "UV_OFFLINE": "0",
-            "PIP_NO_INDEX": "0",
-            "GOPROXY": ms.get("goproxy") or "https://goproxy.cn,direct",
-            "GOTOOLCHAIN": "auto",
+            "CARGO_NET_OFFLINE": "true",
+            "NPM_CONFIG_OFFLINE": "true",
+            "npm_config_offline": "true",
+            "npm_config_prefer_offline": "true",
+            "npm_config_fetch_retries": "0",
+            "NPM_CONFIG_FETCH_RETRIES": "0",
+            "PNPM_CONFIG_OFFLINE": "true",
+            "pnpm_config_offline": "true",
+            "PNPM_FETCH_RETRIES": "0",
+            "PNPM_CONFIG_FETCH_RETRIES": "0",
+            "YARN_ENABLE_NETWORK": "false",
+            "UV_OFFLINE": "1",
+            "PIP_NO_INDEX": "1",
+            "PIP_FIND_LINKS": "/opt/wheels",
+            "UV_FIND_LINKS": "/opt/wheels",
+            "UV_CACHE_DIR": "/opt/eco-cache/uv",
+            "UV_PYTHON_INSTALL_DIR": "/opt/eco-cache/uv-python",
+            "PIP_DISABLE_PIP_VERSION_CHECK": "1",
+            "GOPROXY": "file:///go/pkg/mod/cache/download",
+            "GOSUMDB": "off",
+            "GOTOOLCHAIN": "local",
             "DEBIAN_FRONTEND": "noninteractive",
             "CI": "true",
             "GRADLE_USER_HOME": "/root/.gradle",
@@ -4464,7 +4524,8 @@ def record_once_freeze_image(
             "npm_config_manage_package_manager_versions": "false",
             "COREPACK_ENABLE_STRICT": "0",
             "GIT_DISCOVERY_ACROSS_FILESYSTEM": "1",
-            "no_proxy": no_proxy,
+            "no_proxy": "localhost,127.0.0.1,::1",
+            "NO_PROXY": "localhost,127.0.0.1,::1",
         }
         if extra_env:
             overrides.update(extra_env)
@@ -5784,18 +5845,48 @@ else
     LAS_ARGS=(--git-api-server-url http://127.0.0.1:18991/api/v1 --git-tarball-url "http://127.0.0.1:18991/{{0}}/archive/{{1}}.tar.gz" --git-zipball-url "http://127.0.0.1:18991/{{0}}/archive/{{1}}.zip")
   fi
 
-  REC_PATH="$PATH"
+  mkdir -p /_rec/phase2_bin /tmp/pytest-of-root 2>/dev/null || true
+  chmod 0755 /tmp/pytest-of-root 2>/dev/null || true
+  cat > /_rec/phase2_bin/apt-get <<'CWCI_P2_APT'
+#!/usr/bin/env bash
+cmd="$(basename "$0")"
+has_deb=0; is_net=0
+for arg in "$@"; do
+  case "$arg" in *.deb) has_deb=1 ;; update|install|upgrade|dist-upgrade|full-upgrade) is_net=1 ;; esac
+done
+if [ "$is_net" = "1" ] && [ "$has_deb" = "0" ]; then exit 0; fi
+exec "/usr/bin/$cmd" "$@"
+CWCI_P2_APT
+  chmod 755 /_rec/phase2_bin/apt-get && ln -sfn /_rec/phase2_bin/apt-get /_rec/phase2_bin/apt
+  cat > /_rec/phase2_bin/curl <<'CWCI_P2_CURL'
+#!/bin/sh
+case " $* " in
+  *astral.sh/uv/*install.sh*)
+    cat <<'CWCI_UV_B'
+mkdir -p "${{HOME:-/root}}/.local/bin" "${{HOME:-/root}}/.cargo/bin"
+[ -x /usr/local/bin/uv ] && ln -sf /usr/local/bin/uv "${{HOME:-/root}}/.local/bin/uv"
+[ -x /usr/local/bin/uvx ] && ln -sf /usr/local/bin/uvx "${{HOME:-/root}}/.local/bin/uvx"
+CWCI_UV_B
+    exit 0 ;;
+esac
+exec /usr/bin/curl "$@"
+CWCI_P2_CURL
+  chmod 755 /_rec/phase2_bin/curl
+  REC_PATH="/_rec/phase2_bin:$PATH"
   if [ -x /_cwci_stage/shim_bin/docker ]; then
-    REC_PATH="/_cwci_stage/shim_bin:$PATH"
+    REC_PATH="/_cwci_stage/shim_bin:/_rec/phase2_bin:$PATH"
   fi
-  echo "[cwci-record-once] Starting online Runner.Client pass for {row['repository']}..."
+  echo "[cwci-record-once] Starting airgap-equivalent Runner.Client pass for {row['repository']}..."
   : > /_rec/rc_out.log
   _wf_idx=0
   for _wf_f in /_rec/norm_wf/*.yml /_rec/norm_wf/*.yaml; do
     [ -f "$_wf_f" ] || continue
     _wf_idx=$((_wf_idx + 1))
     mkdir -p /root/.cache/mongodb-binaries
-    env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy -u npm_config_proxy -u npm_config_https_proxy -u NPM_CONFIG_PROXY -u NPM_CONFIG_HTTPS_PROXY -u JAVA_TOOL_OPTIONS PATH="$REC_PATH" \\
+    env -u ALL_PROXY -u all_proxy -u npm_config_proxy -u npm_config_https_proxy -u NPM_CONFIG_PROXY -u NPM_CONFIG_HTTPS_PROXY -u JAVA_TOOL_OPTIONS \\
+      http_proxy=http://127.0.0.1:9 https_proxy=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9 all_proxy=http://127.0.0.1:9 \\
+      NO_PROXY=localhost,127.0.0.1,::1 no_proxy=localhost,127.0.0.1,::1 PATH="$REC_PATH" \\
+      UV_CACHE_DIR=/opt/eco-cache/uv UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python UV_FIND_LINKS=/opt/wheels PIP_FIND_LINKS=/opt/wheels \\
       MONGOMS_DOWNLOAD_DIR=/root/.cache/mongodb-binaries XDG_DATA_HOME=/_rec/xdg timeout {int(runner_wf_timeout)} /_rec/rs/Runner.Client \\
       -C /_rec/repo \\
       -W "$_wf_f" \\
@@ -9396,13 +9487,10 @@ def build_gha_image(
         and (package / "gha-model-repair.json").is_file()
     )
     _has_local_fast_src = (
-        int(row.get("kickoff_priority", 1000) or 1000) <= -200
-        or (
-            os.environ.get("CWCI_ALLOW_LOCAL_READY_SOURCE_STEAL", "1").strip().lower() not in ("0", "false", "no")
-            and (dest / "source-status.json").is_file()
-            and (dest / "source.git").is_dir()
-            and read(dest / "source-status.json").get("state") == "sources_ready"
-        )
+        os.environ.get("CWCI_ALLOW_LOCAL_READY_SOURCE_STEAL", "0").strip().lower() not in ("0", "false", "no")
+        and (dest / "source-status.json").is_file()
+        and (dest / "source.git").is_dir()
+        and read(dest / "source-status.json").get("state") == "sources_ready"
     )
     _early_policy = read(auditor.STORE / "policy.json") if (auditor.STORE / "policy.json").is_file() else {}
     if not _has_local_image_repair and not _has_local_fast_src and not auditor.pair_in_runtime_shard(row, _early_policy):

@@ -2425,7 +2425,7 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                 is_shared_prio = bool(row.get("kickoff_priority")) or row["repository"].casefold() in prio_set_all
                 _dest_probe = directory(row, "builds")
                 _has_local_src_probe = (
-                    os.environ.get("CWCI_ALLOW_LOCAL_READY_SOURCE_STEAL", "1").strip().lower() not in ("0", "false", "no")
+                    os.environ.get("CWCI_ALLOW_LOCAL_READY_SOURCE_STEAL", "0").strip().lower() not in ("0", "false", "no")
                     and (_dest_probe / "source-status.json").is_file()
                     and (_dest_probe / "source.git").is_dir()
                 ) or (
@@ -2544,18 +2544,11 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                 )
                 if not has_local_image_repair and not pair_in_runtime_shard(row, hard_policy):
                     has_local_fast_sources = (
-                        (dest / "source-status.json").is_file()
+                        os.environ.get("CWCI_ALLOW_LOCAL_READY_SOURCE_STEAL", "0").strip().lower() not in ("0", "false", "no")
+                        and (dest / "source-status.json").is_file()
                         and (dest / "source.git").is_dir()
-                        and (
-                            int(row.get("kickoff_priority", 1000) or 1000) <= -200
-                            or (
-                                os.environ.get("CWCI_ALLOW_LOCAL_READY_SOURCE_STEAL", "1").strip().lower() not in ("0", "false", "no")
-                                and not auditor.HEAVY_GUI_ELECTRON_TRAP_RE.search(row["repository"])
-                                and (
-                                    not _is_slow_build_pool_row(row, _has_sibling_image_ready(row["repository"]))
-                                )
-                            )
-                        )
+                        and not auditor.HEAVY_GUI_ELECTRON_TRAP_RE.search(row["repository"])
+                        and not _is_slow_build_pool_row(row, _has_sibling_image_ready(row["repository"]))
                     )
                     if not has_local_fast_sources:
                         continue
@@ -3569,6 +3562,8 @@ def _run_direct_gha_verifier_trial(
         "        \"if [ \\\"${CARGO_TARGET_DIR:-}\\\" = \\\"target\\\" ]; then unset CARGO_TARGET_DIR; fi\\n\"\n"
         "        \"if [ \\\"${XDG_CONFIG_HOME:-}\\\" = \\\"/etc/cwci-xdg\\\" ]; then if [ -d /etc/cwci-xdg ]; then mkdir -p /root/.config && cp -rn /etc/cwci-xdg/. /root/.config/ 2>/dev/null || true; fi; export XDG_CONFIG_HOME=/root/.config; fi\\n\"\n"
         "        \"for _cwci_g in /__w/_cwci_offline_bin/git /_cwci_offline_bin/git; do if [ -x \\\"$_cwci_g\\\" ] && [ -w /usr/local/bin ]; then cp -f \\\"$_cwci_g\\\" /usr/local/bin/git 2>/dev/null || true; break; fi; done\\n\"\n"
+        "        \"for _cwci_ls in /__w/_cwci_offline_bin/lsof /_cwci_offline_bin/lsof; do if [ -x \\\"$_cwci_ls\\\" ] && [ ! -x /usr/bin/lsof ] && [ -w /usr/local/bin ]; then cp -f \\\"$_cwci_ls\\\" /usr/local/bin/lsof 2>/dev/null || true; break; fi; done\\n\"\n"
+        "        \"mkdir -p -m 0755 /tmp/pytest-of-root 2>/dev/null && chmod 0755 /tmp/pytest-of-root 2>/dev/null || true\\n\"\n"
         "        f\"export CARGO_BUILD_JOBS={_cbj}\\n\"\n"
         "        \"export npm_config_fetch_retries=0 NPM_CONFIG_FETCH_RETRIES=0 npm_config_fetch_timeout=1500 npm_config_fetch_retry_mintimeout=10 npm_config_fetch_retry_maxtimeout=50 npm_config_minimum_release_age=0 npm_config_verify_signatures=false\\n\"\n"
         "        \"export PNPM_FETCH_RETRIES=0 PNPM_CONFIG_OFFLINE=true pnpm_config_offline=true PNPM_CONFIG_FETCH_RETRIES=0 pnpm_config_fetch_retries=0 PNPM_CONFIG_FETCH_TIMEOUT=1500 pnpm_config_fetch_retry_mintimeout=10 pnpm_config_fetch_retry_maxtimeout=50 pnpm_config_minimum_release_age=0 PNPM_CONFIG_MINIMUM_RELEASE_AGE=0 pnpm_config_trust_policy=off PNPM_CONFIG_TRUST_POLICY=off pnpm_config_verify_signatures=false PNPM_CONFIG_VERIFY_SIGNATURES=false pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false pnpm_config_verify_deps_before_run=false\\n\"\n"
@@ -3695,6 +3690,50 @@ def _run_direct_gha_verifier_trial(
         "    )\n"
         "    if not git_p.exists() or git_p.read_text(encoding=\"utf-8\", errors=\"ignore\") != git_body:\n"
         "        git_p.write_text(git_body, encoding=\"utf-8\"); git_p.chmod(0o755)\n"
+        "    lsof_p = bin_dir / \"lsof\"\n"
+        "    lsof_body = (\n"
+        "        \"#!/usr/bin/env bash\\n\"\n"
+        "        \"if [ -x /usr/bin/lsof ]; then exec /usr/bin/lsof \\\"$@\\\"; fi\\n\"\n"
+        "        \"exec python3 - \\\"$@\\\" <<\\\"PY\\\"\\n\"\n"
+        "        \"import glob, os, sys\\n\"\n"
+        "        \"args = sys.argv[1:]\\n\"\n"
+        "        \"terse = \\\"-t\\\" in args\\n\"\n"
+        "        \"listen_only = any(\\\"LISTEN\\\" in a.upper() for a in args)\\n\"\n"
+        "        \"port = None\\n\"\n"
+        "        \"for i, a in enumerate(args):\\n\"\n"
+        "        \"    if a == \\\"-i\\\" and i + 1 < len(args) and \\\":\\\" in args[i + 1]:\\n\"\n"
+        "        \"        try: port = int(args[i + 1].rsplit(\\\":\\\", 1)[1])\\n\"\n"
+        "        \"        except Exception: pass\\n\"\n"
+        "        \"    elif a.startswith(\\\"-i\\\") and \\\":\\\" in a:\\n\"\n"
+        "        \"        try: port = int(a.rsplit(\\\":\\\", 1)[1])\\n\"\n"
+        "        \"        except Exception: pass\\n\"\n"
+        "        \"if port is None: sys.exit(1)\\n\"\n"
+        "        \"inodes = set()\\n\"\n"
+        "        \"for tf in (\\\"/proc/net/tcp\\\", \\\"/proc/net/tcp6\\\"):\\n\"\n"
+        "        \"    if not os.path.isfile(tf): continue\\n\"\n"
+        "        \"    for ln in open(tf, errors=\\\"ignore\\\").read().splitlines()[1:]:\\n\"\n"
+        "        \"        ps = ln.split()\\n\"\n"
+        "        \"        if len(ps) < 10: continue\\n\"\n"
+        "        \"        try: lp = int(ps[1].rsplit(\\\":\\\", 1)[1], 16)\\n\"\n"
+        "        \"        except Exception: continue\\n\"\n"
+        "        \"        if lp != port or (listen_only and ps[3].upper() != \\\"0A\\\"): continue\\n\"\n"
+        "        \"        inodes.add(ps[9])\\n\"\n"
+        "        \"if not inodes: sys.exit(1)\\n\"\n"
+        "        \"pids = []\\n\"\n"
+        "        \"for fd in glob.glob(\\\"/proc/[0-9]*/fd/*\\\"):\\n\"\n"
+        "        \"    try:\\n\"\n"
+        "        \"        tgt = os.readlink(fd)\\n\"\n"
+        "        \"        if tgt.startswith(\\\"socket:[\\\") and tgt[8:-1] in inodes:\\n\"\n"
+        "        \"            pid = fd.split(\\\"/\\\")[2]\\n\"\n"
+        "        \"            if pid not in pids: pids.append(pid)\\n\"\n"
+        "        \"    except Exception: pass\\n\"\n"
+        "        \"if not pids: sys.exit(1)\\n\"\n"
+        "        \"for pid in pids:\\n\"\n"
+        "        \"    print(pid if terse else f\\\"proc {pid} root 0u IPv4 0 0t0 TCP *:{port} (LISTEN)\\\")\\n\"\n"
+        "        \"PY\\n\"\n"
+        "    )\n"
+        "    if not lsof_p.exists() or lsof_p.read_text(encoding=\"utf-8\", errors=\"ignore\") != lsof_body:\n"
+        "        lsof_p.write_text(lsof_body, encoding=\"utf-8\"); lsof_p.chmod(0o755)\n"
         "    return env_sh, bin_dir\n"
         "re_m._ensure_offline_runtime_helpers = _patched_helpers\n"
         "_orig_shim = re_m.ensure_airgap_docker_shim\n"
