@@ -9775,6 +9775,15 @@ def try_inline_eval_hot_repair(
                 )
             cfg["image"] = new_id
             save(lock_p, cfg)
+            # Archive any stale pre-hotrepair `admission.json` written by a faster sibling (`parallel_nop_oracle`)
+            # on the previous digest so `run_eval_queue` immediately evaluates `new_id`.
+            try:
+                for _old_adm in jobs.parent.glob("*/admission.json"):
+                    _adoc = read(_old_adm) or {}
+                    if _adoc.get("image") != new_id:
+                        _old_adm.replace(_old_adm.with_name("admission.pre_hotrepair.json"))
+            except Exception:
+                pass
             if status_p.is_file():
                 with (build_dir / "image-build.lock").open("a") as build_lock:
                     fcntl.flock(build_lock, fcntl.LOCK_EX)
