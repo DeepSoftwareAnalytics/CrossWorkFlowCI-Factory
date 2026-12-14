@@ -5213,7 +5213,8 @@ for wf in glob.glob('/_cwci_stage/norm_wf/*.yml') + glob.glob('/_cwci_stage/norm
                     wf_constrained.append((full, cfull))
 if wf_reqs or wf_constrained:
     os.makedirs('/opt/wheels', exist_ok=True)
-    pip_cmd = ['python3', '-m', 'pip']
+    base_py = '/opt/venv/bin/python' if os.path.isfile('/opt/venv/bin/python') else 'python3'
+    pip_cmd = [base_py, '-m', 'pip']
     tmp_venv = None
     if subprocess.run([*pip_cmd, '--version'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
         tmp_venv = tempfile.mkdtemp(prefix='_cwci_wpip_')
@@ -5221,13 +5222,25 @@ if wf_reqs or wf_constrained:
             pip_cmd = [os.path.join(tmp_venv, 'bin', 'python'), '-m', 'pip']
     try:
         for rf, cf in wf_constrained[:4]:
-            rc = subprocess.run([*pip_cmd, 'download', '--only-binary', ':all:', '--find-links', '/opt/wheels', '-d', '/opt/wheels', '-r', rf, '-c', cf], timeout=180).returncode
+            try:
+                rc = subprocess.run([*pip_cmd, 'download', '--only-binary', ':all:', '--find-links', '/opt/wheels', '-d', '/opt/wheels', '-r', rf, '-c', cf], timeout=480).returncode
+            except subprocess.TimeoutExpired:
+                rc = 1
             if rc != 0:
-                subprocess.run([*pip_cmd, 'download', '--find-links', '/opt/wheels', '-d', '/opt/wheels', '-r', rf, '-c', cf], timeout=180)
+                try:
+                    subprocess.run([*pip_cmd, 'download', '--find-links', '/opt/wheels', '-d', '/opt/wheels', '-r', rf, '-c', cf], timeout=480)
+                except subprocess.TimeoutExpired:
+                    pass
         for rf in wf_reqs[:4]:
-            rc = subprocess.run([*pip_cmd, 'download', '--only-binary', ':all:', '--find-links', '/opt/wheels', '-d', '/opt/wheels', '-r', rf], timeout=180).returncode
+            try:
+                rc = subprocess.run([*pip_cmd, 'download', '--only-binary', ':all:', '--find-links', '/opt/wheels', '-d', '/opt/wheels', '-r', rf], timeout=480).returncode
+            except subprocess.TimeoutExpired:
+                rc = 1
             if rc != 0:
-                subprocess.run([*pip_cmd, 'download', '--find-links', '/opt/wheels', '-d', '/opt/wheels', '-r', rf], timeout=180)
+                try:
+                    subprocess.run([*pip_cmd, 'download', '--find-links', '/opt/wheels', '-d', '/opt/wheels', '-r', rf], timeout=480)
+                except subprocess.TimeoutExpired:
+                    pass
     finally:
         if tmp_venv:
             shutil.rmtree(tmp_venv, ignore_errors=True)
