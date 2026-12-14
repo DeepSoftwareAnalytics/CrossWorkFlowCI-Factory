@@ -3877,6 +3877,36 @@ jobs:
                     )
             self.assertFalse(any(argv[:2] == ["docker", "commit"] for argv in commands))
 
+    def test_v1050_partial_or_multi_abi_wheel_delta_allows_commit(self) -> None:
+        import io
+        from cwci import gha_packager
+
+        required = ["torch==2.6.0", "sqlglot==30.6.0"]
+        with tempfile.TemporaryDirectory() as td:
+            tar = Path(td) / "fault.tar"
+            tar.touch()
+            commands = []
+
+            def run(argv, **kwargs):
+                commands.append(argv)
+                if "--find-links=/opt/wheels" in argv:
+                    raise subprocess.CalledProcessError(1, argv)
+                if argv[:2] == ["docker", "exec"] and any("CWCI_WHEEL_DELTA_OK" in str(a) for a in argv):
+                    return subprocess.CompletedProcess(argv, 0, "CWCI_WHEEL_DELTA_OK\n", "")
+                if argv[:2] == ["docker", "inspect"]:
+                    return subprocess.CompletedProcess(argv, 0, "true false\n", "")
+                return subprocess.CompletedProcess(argv, 0, "sha256:newimg\n", "")
+
+            with patch.object(gha_packager, "_resolve_gha_stage_work_root", return_value=Path(td)), \
+                 patch.object(gha_packager, "_resolve_container_reachable_proxy", return_value=""), \
+                 patch.object(gha_packager, "_run_serialized_docker_commit", return_value=subprocess.CompletedProcess(["docker", "commit"], 0, "sha256:newimg\n", "")), \
+                 patch.object(subprocess, "run", side_effect=run):
+                gha_packager.build_gha_incremental_overlay(
+                    {"repository": "owner/example", "right": "abcdef"}, tar, "old", "new",
+                    {"verify_pip_requirements": required}, io.StringIO(),
+                )
+            self.assertTrue(any(argv[:2] == ["docker", "exec"] and any("CWCI_WHEEL_DELTA_OK" in str(a) for a in argv) for argv in commands))
+
     def test_v766_zero_llm_deterministic_missing_dep_repair(self) -> None:
         from cwci import gha_packager
 

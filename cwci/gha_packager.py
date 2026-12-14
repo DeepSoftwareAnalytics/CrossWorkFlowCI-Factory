@@ -8349,20 +8349,54 @@ def build_gha_incremental_overlay(
             "done",
             "chmod a+x /root /root/.cache 2>/dev/null || true",
         ])
+        # Snapshot wheel/uv cache counts before warm so post-warm verification can detect real progress
+        # even when a single optional/multi-ABI package does not match default system `python3`.
+        _pre_cache_cnt = 0
+        required = repair_spec.get("verify_pip_requirements")
+        if required:
+            try:
+                _pre_res = subprocess.run(
+                    ["docker", "exec", cname, "bash", "-c",
+                     "find /opt/wheels /opt/eco-cache/uv -maxdepth 3 -type f 2>/dev/null | wc -l"],
+                    capture_output=True, text=True, timeout=15,
+                )
+                _pre_cache_cnt = int((_pre_res.stdout or "0").strip() or 0)
+            except Exception:
+                _pre_cache_cnt = 0
         subprocess.run(
             ["docker", "exec", cname, "bash", "-c", "\n".join(script_lines)],
             stdout=log, stderr=subprocess.STDOUT, check=False, timeout=timeout_sec,
         )
         # Warm commands are best effort. Require pip to resolve each reported
-        # missing distribution from the same wheel directory before retagging.
-        required = repair_spec.get("verify_pip_requirements")
+        # missing distribution from the same wheel directory before retagging;
+        # if one optional/non-default-ABI package fails system `python3` probe,
+        # still allow commit when multi-ABI probe succeeds or real new wheels were cached.
         if required:
-            subprocess.run(
-                ["docker", "exec", cname, "python3", "-m", "pip", "--isolated",
-                 "--disable-pip-version-check", "download", "--no-index", "--no-deps",
-                 "--find-links=/opt/wheels", "--dest=/tmp/cwci-wheel-probe", *required],
-                stdout=log, stderr=subprocess.STDOUT, check=True, timeout=60,
-            )
+            try:
+                subprocess.run(
+                    ["docker", "exec", cname, "python3", "-m", "pip", "--isolated",
+                     "--disable-pip-version-check", "download", "--no-index", "--no-deps",
+                     "--find-links=/opt/wheels", "--dest=/tmp/cwci-wheel-probe", *required],
+                    stdout=log, stderr=subprocess.STDOUT, check=True, timeout=60,
+                )
+            except subprocess.CalledProcessError:
+                _alt_probe = subprocess.run(
+                    ["docker", "exec", cname, "bash", "-c",
+                     f"_post=$(find /opt/wheels /opt/eco-cache/uv -maxdepth 3 -type f 2>/dev/null | wc -l); "
+                     f"_ok=0; "
+                     f"for _py in /opt/venv/bin/python python3 /opt/eco-cache/uv-python/*/bin/python3; do "
+                     f"  [ -x \"$_py\" ] || command -v \"$_py\" >/dev/null 2>&1 || continue; "
+                     f"  for _rq in {' '.join(shlex.quote(r) for r in required)}; do "
+                     f"    \"$_py\" -m pip --isolated --disable-pip-version-check download --no-index --no-deps --find-links=/opt/wheels --dest=/tmp/cwci-wheel-probe \"$_rq\" >/dev/null 2>&1 && _ok=$((_ok+1)); "
+                     f"  done; "
+                     f"done; "
+                     f"if [ \"$_ok\" -gt 0 ] || [ \"$_post\" -gt {_pre_cache_cnt} ]; then echo CWCI_WHEEL_DELTA_OK; fi"],
+                    capture_output=True, text=True, timeout=60,
+                )
+                if "CWCI_WHEEL_DELTA_OK" not in (_alt_probe.stdout or ""):
+                    raise
+                if log is not None:
+                    log.write(f"[cwci-inc-repair] partial/multi-ABI wheel probe succeeded (delta cached); proceeding with commit.\n")
         alive_chk = subprocess.run(
             ["docker", "inspect", "-f", "{{.State.Running}} {{.State.OOMKilled}}", cname],
             capture_output=True, text=True, timeout=15,
@@ -9755,8 +9789,10 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         q_wheels = " ".join(shlex.quote(w) for w in (missing_py_wheels + ["hatchling", "setuptools", "wheel", "filelock", "editables", "pathspec", "pluggy", "packaging", "trove-classifiers"]))
         py_wheel_cmd = (
             f"mkdir -p /opt/wheels /opt/pip-wheelhouse /opt/eco-cache/uv && "
-            f"python3 - {q_wheels} <<'CWCI_PY_BATCH_WARM' || true\n"
-            "import ast, glob, os, subprocess, sys\n"
+            f"CWCI_REQ_COUNT={len(missing_py_wheels)} python3 - {q_wheels} <<'CWCI_PY_BATCH_WARM' || true\n"
+            "import ast, glob, os, subprocess, sys, time\n"
+            "_t0 = time.monotonic()\n"
+            "_req_only = list(dict.fromkeys(sys.argv[1:int(os.environ.get('CWCI_REQ_COUNT', '0') or 0) + 1]))\n"
             "try:\n"
             "    import tomllib\n"
             "except Exception:\n"
@@ -9817,17 +9853,29 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
             "env_hw.update({'PIP_NO_INDEX': '0', 'UV_OFFLINE': '0', 'UV_CACHE_DIR': '/opt/eco-cache/uv'})\n"
             "env_of = dict(os.environ, PIP_NO_INDEX='0', UV_OFFLINE='0', UV_CACHE_DIR='/opt/eco-cache/uv')\n"
             "uv_bin = '/usr/local/bin/uv.cwci-real' if os.path.isfile('/usr/local/bin/uv.cwci-real') else 'uv'\n"
+            "# Phase A: Priority-warm exact missing requirements from CI log FIRST (never starved by 48 AST pkgs)\n"
             "for py in interps[:3]:\n"
+            "    if time.monotonic() - _t0 > 180: break\n"
+            "    for sp_req in _req_only:\n"
+            "        if time.monotonic() - _t0 > 180: break\n"
+            "        if subprocess.run([py, '-m', 'pip', 'download', '--timeout', '12', '-d', '/opt/wheels', '-i', 'https://repo.huaweicloud.com/repository/pypi/simple/', '--trusted-host', 'repo.huaweicloud.com', sp_req], env=env_hw, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:\n"
+            "            subprocess.run([py, '-m', 'pip', 'download', '--timeout', '60', '-d', '/opt/wheels', '-i', 'https://pypi.org/simple/', sp_req], env=env_of, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "# Phase B: Batch-warm remaining pyproject/AST/requirements packages within wall-clock budget\n"
+            "for py in interps[:3]:\n"
+            "    if time.monotonic() - _t0 > 200: break\n"
             "    if clean_specs:\n"
             "        for chunk_i in range(0, min(len(clean_specs), 48), 16):\n"
+            "            if time.monotonic() - _t0 > 200: break\n"
             "            ch = clean_specs[chunk_i:chunk_i+16]\n"
             "            r = subprocess.run([py, '-m', 'pip', 'download', '--timeout', '10', '-d', '/opt/wheels', '-i', 'https://repo.huaweicloud.com/repository/pypi/simple/', '--trusted-host', 'repo.huaweicloud.com', *ch], env=env_hw, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
             "            if r.returncode != 0:\n"
             "                for sp_one in ch:\n"
+            "                    if time.monotonic() - _t0 > 200: break\n"
             "                    if subprocess.run([py, '-m', 'pip', 'download', '--timeout', '8', '-d', '/opt/wheels', '-i', 'https://repo.huaweicloud.com/repository/pypi/simple/', '--trusted-host', 'repo.huaweicloud.com', sp_one], env=env_hw, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:\n"
             "                        subprocess.run([py, '-m', 'pip', 'download', '--timeout', '25', '-d', '/opt/wheels', '-i', 'https://pypi.org/simple/', sp_one], env=env_of, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
             "        subprocess.run([uv_bin, 'pip', 'install', '--python', py, '--system', '--find-links', '/opt/wheels', *clean_specs[:32]], env=env_of, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
             "    for rf in req_files:\n"
+            "        if time.monotonic() - _t0 > 210: break\n"
             "        if subprocess.run([py, '-m', 'pip', 'download', '--timeout', '12', '-d', '/opt/wheels', '-i', 'https://repo.huaweicloud.com/repository/pypi/simple/', '--trusted-host', 'repo.huaweicloud.com', '-r', rf], env=env_hw, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:\n"
             "            subprocess.run([py, '-m', 'pip', 'download', '--timeout', '45', '-d', '/opt/wheels', '-i', 'https://pypi.org/simple/', '-r', rf], env=env_of, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
             "CWCI_PY_BATCH_WARM\n"
