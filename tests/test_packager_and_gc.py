@@ -2360,7 +2360,7 @@ jobs:
 
         _, cmds_npm, rsn_npm = gha_packager._deterministic_missing_dep_repair("npm error code EACCES\nnpm error path /opt/npm-cache/_cacache")
         self.assertIn("npm:cache-permissions-eacces", rsn_npm)
-        self.assertTrue(any("chmod -R a+rwX /opt/npm-cache" in c for c in cmds_npm))
+        self.assertTrue(any("/opt/npm-cache" in c and "chmod 0777" in c and "chmod -R" not in c for c in cmds_npm))
 
         _, cmds_abi, rsn_abi = gha_packager._deterministic_missing_dep_repair(
             "hint: You're using CPython 3.14 (`cp314`), but `aiohttp` only has wheels with the following Python ABI tag: `cp311`"
@@ -2371,7 +2371,8 @@ jobs:
         # 2. Seal-time preservation &runner_engine UV_PYTHON + pull_request.base.sha payload
         gp_src = (Path(__file__).resolve().parents[1] / "cwci" / "gha_packager.py").read_text(encoding="utf-8")
         self.assertIn("/opt/eco-cache/pixi/bin", gp_src)
-        self.assertIn("chmod -R a+rwX /opt/npm-cache", gp_src)
+        self.assertIn("for _cd in /opt/npm-cache /opt/wheels /opt/eco-cache /root/.cache/pnpm; do", gp_src)
+        self.assertNotIn("chmod -R a+rwX /opt/npm-cache", gp_src)
         self.assertIn("_cwci_event_payload.json", (Path(__file__).resolve().parents[1] / "cwci" / "packager.py").read_text(encoding="utf-8"))
         self.assertIn("export UV_PYTHON=", runner_engine._OFFLINE_ENV_SH)
 

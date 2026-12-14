@@ -6722,8 +6722,11 @@ mkdir -p -m 0777 /opt/npm-cache/_logs 2>/dev/null || true
 for _nrcf in /root/.npmrc /etc/npmrc; do
   [ -f "$_nrcf" ] && sed -i '/npmmirror\\.com/d' "$_nrcf" 2>/dev/null || true
 done
-chown -R 0:0 /opt/npm-cache 2>/dev/null || true
-chmod -R a+rwX /opt/npm-cache /opt/wheels /opt/eco-cache /root/.cache/pnpm 2>/dev/null || true
+for _cd in /opt/npm-cache /opt/wheels /opt/eco-cache /root/.cache/pnpm; do
+  [ -d "$_cd" ] || continue
+  find "$_cd" \\( ! -uid 0 -o ! -gid 0 \\) -exec chown 0:0 {{}} + 2>/dev/null || true
+  find "$_cd" \\( -type d ! -perm -0777 -exec chmod 0777 {{}} + \\) -o \\( -type f ! -perm -0444 -exec chmod a+rX {{}} + \\) 2>/dev/null || true
+done
 chmod a+x /root /root/.cache 2>/dev/null || true
 echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitization..."
 """
@@ -8303,8 +8306,11 @@ def build_gha_incremental_overlay(
             "  fi",
             "done",
             "mkdir -p -m 0777 /opt/npm-cache/_logs 2>/dev/null || true",
-            "chown -R 0:0 /opt/npm-cache 2>/dev/null || true",
-            "chmod -R a+rwX /opt/npm-cache /opt/wheels /opt/eco-cache /root/.cache/pnpm 2>/dev/null || true",
+            "for _cd in /opt/npm-cache /opt/wheels /opt/eco-cache /root/.cache/pnpm; do",
+            "  [ -d \"$_cd\" ] || continue",
+            "  find \"$_cd\" \\( ! -uid 0 -o ! -gid 0 \\) -exec chown 0:0 {} + 2>/dev/null || true",
+            "  find \"$_cd\" \\( -type d ! -perm -0777 -exec chmod 0777 {} + \\) -o \\( -type f ! -perm -0444 -exec chmod a+rX {} + \\) 2>/dev/null || true",
+            "done",
             "chmod a+x /root /root/.cache 2>/dev/null || true",
         ])
         subprocess.run(
@@ -9645,8 +9651,11 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
     if "npm error code EACCES" in ci_log or ("/opt/npm-cache" in ci_log and "EACCES" in ci_log):
         npm_perm_cmd = (
             "mkdir -p -m 0777 /opt/npm-cache/_logs /root/.npm 2>/dev/null || true; "
-            "chown -R 0:0 /opt/npm-cache /root/.npm 2>/dev/null || true; "
-            "chmod -R a+rwX /opt/npm-cache /root/.npm /opt/wheels /opt/eco-cache 2>/dev/null || true; "
+            "for _cd in /opt/npm-cache /root/.npm /opt/wheels /opt/eco-cache; do "
+            "[ -d \"$_cd\" ] || continue; "
+            "find \"$_cd\" \\( ! -uid 0 -o ! -gid 0 \\) -exec chown 0:0 {} + 2>/dev/null || true; "
+            "find \"$_cd\" \\( -type d ! -perm -0777 -exec chmod 0777 {} + \\) -o \\( -type f ! -perm -0444 -exec chmod a+rX {} + \\) 2>/dev/null || true; "
+            "done; "
             "chmod a+x /root /root/.cache 2>/dev/null || true"
         )
         if npm_perm_cmd not in cmds:
