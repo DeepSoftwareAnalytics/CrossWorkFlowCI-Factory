@@ -1033,6 +1033,18 @@ def _normalize_steps(
 
         discovered_actions.add(uses)
         new_step = copy.deepcopy(step)
+        if base in ("dtolnay/rust-toolchain", "actions-rs/toolchain", "actions-rust-lang/setup-rust-toolchain") and "@" in uses:
+            _tc_ref = uses.split("@", 1)[1].strip()
+            if _tc_ref and (
+                _tc_ref in ("stable", "nightly", "beta")
+                or re.match(r"^(?:stable|nightly|beta)-\d{4}-\d{2}-\d{2}$", _tc_ref)
+                or re.match(r"^\d+\.\d+(?:\.\d+)?$", _tc_ref)
+            ):
+                _cur_w = dict(new_step.get("with")) if isinstance(new_step.get("with"), dict) else {}
+                if not str(_cur_w.get("toolchain") or "").strip():
+                    _cur_w["toolchain"] = _tc_ref
+                    new_step["with"] = _cur_w
+                    rule_notes.append(f"R4: populated default with.toolchain={_tc_ref} from `{uses}`")
         if not online_record_mode and base == "actions/checkout" and isinstance(new_step.get("with"), dict):
             checkout_with = dict(new_step["with"])
             subm = checkout_with.get("submodules")

@@ -2466,6 +2466,34 @@ jobs:
         self.assertIn("git:hydrate-submodules", sub_rsn)
         self.assertTrue(any("/opt/cwci-submodules" in c for c in sub_cmds))
 
+    def test_v1040_rust_toolchain_ref_default_and_workflow_script_deps_warm(self):
+        import tempfile, yaml
+        from pathlib import Path
+        from cwci import gha_packager
+        from cwci.gha_engine import normalizer
+
+        raw_wf = (
+            "name: CI\non: [push]\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n"
+            "      - uses: dtolnay/rust-toolchain@stable\n"
+            "        with:\n          targets: x86_64-unknown-linux-gnu\n"
+            "      - uses: dtolnay/rust-toolchain@1.88.0\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            rdir = Path(td) / "repo"
+            odir = Path(td) / "out"
+            (rdir / ".github" / "workflows").mkdir(parents=True)
+            (rdir / ".github" / "workflows" / "ci.yml").write_text(raw_wf, encoding="utf-8")
+            normalizer.normalize_repo_workflows(rdir, odir, use_prebaked_toolchains=False)
+            doc = yaml.safe_load((odir / "ci.yml").read_text(encoding="utf-8"))
+        steps = doc["jobs"]["build"]["steps"]
+        self.assertEqual(steps[0]["with"]["toolchain"], "stable")
+        self.assertEqual(steps[0]["with"]["targets"], "x86_64-unknown-linux-gnu")
+        self.assertEqual(steps[1]["with"]["toolchain"], "1.88.0")
+
+        warm_sh = gha_packager._build_warm_script({"tools": {"python": "3.11"}})
+        self.assertIn("scripts\\.install_", warm_sh)
+        self.assertIn("uv tool install", warm_sh)
+
 
 if __name__ == "__main__":
     import unittest
