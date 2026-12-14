@@ -2553,7 +2553,6 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                                 and not auditor.HEAVY_GUI_ELECTRON_TRAP_RE.search(row["repository"])
                                 and (
                                     not _is_slow_build_pool_row(row, _has_sibling_image_ready(row["repository"]))
-                                    or max_heavy_compile > 0
                                 )
                             )
                         )
@@ -3498,7 +3497,7 @@ def _run_direct_gha_verifier_trial(
         "        \"\\nif [ -d /_cwci_offline_bin ]; then case \\\"$PATH\\\" in /_cwci_offline_bin:*) ;; *) export PATH=\\\"/_cwci_offline_bin:$PATH\\\" ;; esac; fi\\n\"\n"
         "        \"if [ -d /root/.cache/mongodb-binaries ]; then export MONGOMS_DOWNLOAD_DIR=/root/.cache/mongodb-binaries npm_config_mongoms_download_dir=/root/.cache/mongodb-binaries MONGOMS_LAUNCH_TIMEOUT=60000 npm_config_mongoms_launch_timeout=60000; fi\\n\"\n"
         "        \"if [ -d /opt/wheels ]; then export UV_FIND_LINKS=/opt/wheels PIP_FIND_LINKS=/opt/wheels; fi\\n\"\n"
-        "        \"export TURBO_CONCURRENCY=\\\"${TURBO_CONCURRENCY:-4}\\\"\\n\"\n"
+        "        \"export PIP_DISABLE_PIP_VERSION_CHECK=1 TURBO_CONCURRENCY=\\\"${TURBO_CONCURRENCY:-4}\\\"\\n\"\n"
         "        \"unset UV_PYTHON GIT_DISCOVERY_ACROSS_FILESYSTEM\\n\"\n"
         "        \"if [ \\\"${CARGO_TARGET_DIR:-}\\\" = \\\"target\\\" ]; then unset CARGO_TARGET_DIR; fi\\n\"\n"
         "        \"if [ \\\"${XDG_CONFIG_HOME:-}\\\" = \\\"/etc/cwci-xdg\\\" ]; then if [ -d /etc/cwci-xdg ]; then mkdir -p /root/.config && cp -rn /etc/cwci-xdg/. /root/.config/ 2>/dev/null || true; fi; export XDG_CONFIG_HOME=/root/.config; fi\\n\"\n"
@@ -3647,6 +3646,8 @@ def _run_direct_gha_verifier_trial(
         "        )\n"
         "    if \"registry.npmjs.org:127.0.0.1\" not in st:\n"
         "        st = st.replace(\"extra_args+=(--cap-drop=DAC_OVERRIDE\", f\"extra_args+=({_ah} --cap-drop=DAC_OVERRIDE\")\n"
+        "    if \"/tmp:rw,exec,size=6g\" not in st:\n"
+        "        st = st.replace(\"--cap-drop=DAC_OVERRIDE\", \"--shm-size=2g --tmpfs /tmp:rw,exec,size=6g --cap-drop=DAC_OVERRIDE\", 1)\n"
         "    if \"/var/lib/mysql:rw\" not in st:\n"
         "        _q = chr(34)\n"
         "        _old_m = f\"extra_args+=(-v {_q}${{FAST_INNODB_CNF}}:/etc/mysql/conf.d/zz-ci-fast.cnf:ro{_q})\"\n"

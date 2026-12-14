@@ -115,6 +115,7 @@ fi
 if [ -d /opt/wheels ]; then
   export UV_FIND_LINKS=/opt/wheels PIP_FIND_LINKS=/opt/wheels
 fi
+export PIP_DISABLE_PIP_VERSION_CHECK=1
 export TURBO_CONCURRENCY="${TURBO_CONCURRENCY:-4}"
 unset UV_PYTHON GIT_DISCOVERY_ACROSS_FILESYSTEM
 if [ "${CARGO_TARGET_DIR:-}" = "target" ]; then unset CARGO_TARGET_DIR; fi
@@ -348,9 +349,11 @@ elif [ "${{1:-}}" = "create" ]; then
   pg_tmpfs_dir=/var/lib/postgresql/data
   is_job_img=0
   has_health_cmd=0
+  has_tmp_tmpfs=0
   for a in "${{@:2}}"; do
     case "$a" in
       --health-cmd|--health-cmd=*) has_health_cmd=1 ;;
+      --tmpfs=/tmp|--tmpfs=/tmp:*|/tmp|/tmp:*) has_tmp_tmpfs=1 ;;
       mariadb:*|mysql:*|*/mariadb:*|*/mysql:*) is_mysql_db=1 ;;
       postgres:1[89]*|*/postgres:1[89]*|postgres:2[0-9]*|*/postgres:2[0-9]*|postgres:latest|*/postgres:latest|*pg1[89]*) is_pg_db=1; pg_tmpfs_dir=/var/lib/postgresql ;;
       postgres:*|*/postgres:*|pgvector/*|*/pgvector/*|postgis/*|*/postgis/*|timescale/*|*/timescale/*) is_pg_db=1 ;;
@@ -360,7 +363,10 @@ elif [ "${{1:-}}" = "create" ]; then
   shift 1
   extra_args=(--label cwci.gha=1 --label "cwci.gha.run=$RUN_LABEL" --cpus "$JOB_CPUS" --memory "$JOB_MEM" --sysctl net.ipv6.conf.lo.disable_ipv6=0 --security-opt seccomp=unconfined)
   if [ "$is_job_img" = "1" ]; then
-    extra_args+=(--cap-drop=DAC_OVERRIDE --cap-drop=DAC_READ_SEARCH)
+    extra_args+=(--shm-size=2g --cap-drop=DAC_OVERRIDE --cap-drop=DAC_READ_SEARCH)
+    if [ "$has_tmp_tmpfs" = "0" ]; then
+      extra_args+=(--tmpfs /tmp:rw,exec,size=6g)
+    fi
     if [ -f "$OFFLINE_ENV_SH" ] && [ -d "$OFFLINE_BIN_DIR" ]; then
       extra_args+=(-v "${{OFFLINE_ENV_SH}}:/_cwci_offline_env.sh:ro" -v "${{OFFLINE_BIN_DIR}}:/_cwci_offline_bin:ro" -e "BASH_ENV=/_cwci_offline_env.sh")
     fi

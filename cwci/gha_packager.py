@@ -114,7 +114,7 @@ if "PNPM_CONFIG_FETCH_RETRIES=" not in runner_engine._OFFLINE_ENV_SH:
         "\nif [ -d /_cwci_offline_bin ]; then case \"$PATH\" in /_cwci_offline_bin:*) ;; *) export PATH=\"/_cwci_offline_bin:$PATH\" ;; esac; fi\n"
         "if [ -d /root/.cache/mongodb-binaries ]; then export MONGOMS_DOWNLOAD_DIR=/root/.cache/mongodb-binaries npm_config_mongoms_download_dir=/root/.cache/mongodb-binaries MONGOMS_LAUNCH_TIMEOUT=60000 npm_config_mongoms_launch_timeout=60000; fi\n"
         "if [ -d /opt/wheels ]; then export UV_FIND_LINKS=/opt/wheels PIP_FIND_LINKS=/opt/wheels; fi\n"
-        "export TURBO_CONCURRENCY=\"${TURBO_CONCURRENCY:-4}\"\n"
+        "export PIP_DISABLE_PIP_VERSION_CHECK=1 TURBO_CONCURRENCY=\"${TURBO_CONCURRENCY:-4}\"\n"
         "unset UV_PYTHON GIT_DISCOVERY_ACROSS_FILESYSTEM\n"
         "if [ \"${CARGO_TARGET_DIR:-}\" = \"target\" ]; then unset CARGO_TARGET_DIR; fi\n"
         "if [ \"${XDG_CONFIG_HOME:-}\" = \"/etc/cwci-xdg\" ]; then if [ -d /etc/cwci-xdg ]; then mkdir -p /root/.config && cp -rn /etc/cwci-xdg/. /root/.config/ 2>/dev/null || true; fi; export XDG_CONFIG_HOME=/root/.config; fi\n"
@@ -259,6 +259,8 @@ def _patched_shim(paths):
         st = st.replace("mariadb:*|mysql:*|*/mariadb:*|*/mysql:*) is_mysql_db=1 ;;", "--health-cmd|--health-cmd=*) has_health_cmd=1 ;;\n      mariadb:*|mysql:*|*/mariadb:*|*/mysql:*) is_mysql_db=1 ;;", 1)
     if "registry.npmjs.org:127.0.0.1" not in st:
         st = st.replace("extra_args+=(--cap-drop=DAC_OVERRIDE", f"extra_args+=({_ah} --cap-drop=DAC_OVERRIDE")
+    if "/tmp:rw,exec,size=6g" not in st:
+        st = st.replace("--cap-drop=DAC_OVERRIDE", "--shm-size=2g --tmpfs /tmp:rw,exec,size=6g --cap-drop=DAC_OVERRIDE", 1)
     if "/var/lib/mysql:rw" not in st:
         _old_my = '  if [ "$is_mysql_db" = "1" ] && [ -f "$FAST_INNODB_CNF" ]; then\n    extra_args+=(-v "${FAST_INNODB_CNF}:/etc/mysql/conf.d/zz-ci-fast.cnf:ro")\n  fi'
         _new_my = '  if [ "$is_mysql_db" = "1" ]; then\n    extra_args+=(--tmpfs /var/lib/mysql:rw,size=1g,mode=1777)\n    [ "$has_health_cmd" = "1" ] && extra_args+=(--health-start-period=45s)\n    if [ -f "$FAST_INNODB_CNF" ]; then\n      extra_args+=(-v "${FAST_INNODB_CNF}:/etc/mysql/conf.d/zz-ci-fast.cnf:ro" -v "${FAST_INNODB_CNF}:/etc/my.cnf.d/zz-ci-fast.cnf:ro")\n    fi\n  fi'
@@ -988,9 +990,15 @@ def detect_repo_ecosystems(
         apt_pkgs.update(("libwebkit2gtk-4.1-dev", "libgtk-3-dev", "libayatana-appindicator3-dev", "librsvg2-dev"))
     if re.search(r"\bxvfb(?:-run)?\b", wf_blob, re.I):
         apt_pkgs.add("xvfb")
+        if "python" in tools:
+            apt_pkgs.add("python3-tk")
         if re.search(r"\b(?:vulkan|lavapipe)\b", wf_blob, re.I):
             apt_pkgs.update(("mesa-vulkan-drivers", "libvulkan1"))
+    if re.search(r"\blsb_release\b", wf_blob, re.I):
+        apt_pkgs.add("lsb-release")
     pyproj_txt = _git_show_text(repo_git, sha, "pyproject.toml", 65536) if "pyproject.toml" in fset else ""
+    if "python" in tools and re.search(r"\b(?:tkinter|python3-tk|customtkinter|ttkbootstrap)\b", wf_blob + "\n" + pyproj_txt, re.I):
+        apt_pkgs.add("python3-tk")
     if re.search(r"\b(?:libgl1|libGL\.so|cadquery-ocp|ocp-vscode|build123d|opencv-python|pyvista|\bvtk\b)\b", wf_blob + "\n" + pyproj_txt, re.I):
         apt_pkgs.update(("libgl1", "libglu1-mesa", "libglib2.0-0", "libxrender1"))
     php_version = "8.3"
@@ -4317,8 +4325,8 @@ def _run_serialized_docker_commit(
         log.flush()
     try:
         eff_timeout = (
-            max(timeout, int(os.environ.get("CWCI_DOCKER_COMMIT_MIN_TIMEOUT", "3600") or timeout))
-            if timeout >= 1500
+            max(timeout, int(os.environ.get("CWCI_DOCKER_COMMIT_MIN_TIMEOUT", "900") or timeout))
+            if timeout >= 900
             else timeout
         )
         return subprocess.run(commit_cmd, capture_output=True, text=True, timeout=eff_timeout)
@@ -5210,7 +5218,23 @@ if command -v python3 >/dev/null 2>&1; then
 import glob, os, re, shutil, subprocess, tempfile
 wf_reqs = []
 wf_constrained = []
-for wf in glob.glob('/_cwci_stage/norm_wf/*.yml') + glob.glob('/_cwci_stage/norm_wf/*.yaml') + glob.glob('/_rec/repo/.github/workflows/*.yml') + glob.glob('/_rec/repo/.github/workflows/*.yaml'):
+wf_bare_pkgs = set()
+wf_files = (
+    glob.glob('/_cwci_stage/norm_wf/*.yml')
+    + glob.glob('/_cwci_stage/norm_wf/*.yaml')
+    + glob.glob('/_rec/repo/.github/workflows/*.yml')
+    + glob.glob('/_rec/repo/.github/workflows/*.yaml')
+    + glob.glob('/_rec/repo/.github/actions/*/*.yml')
+    + glob.glob('/_rec/repo/.github/actions/*/*.yaml')
+)
+has_py_repo = bool(
+    os.path.isfile('/opt/venv/bin/python')
+    or os.path.isfile('/_rec/repo/pyproject.toml')
+    or os.path.isfile('/_rec/repo/setup.py')
+    or os.path.isfile('/_rec/repo/setup.cfg')
+    or glob.glob('/_rec/repo/requirements*.txt')
+)
+for wf in wf_files:
     try:
         txt = open(wf, encoding='utf-8', errors='replace').read()
     except Exception:
@@ -5226,7 +5250,22 @@ for wf in glob.glob('/_cwci_stage/norm_wf/*.yml') + glob.glob('/_cwci_stage/norm
                 cfull = os.path.join('/_rec/repo', crel)
                 if os.path.isfile(full) and os.path.isfile(cfull) and (full, cfull) not in wf_constrained:
                     wf_constrained.append((full, cfull))
-if wf_reqs or wf_constrained:
+        for pm in re.finditer(r'\\bpip3?\\s+install\\b([^#;|\\n&]+)', ln):
+            seg = pm.group(1)
+            skip_next = False
+            for tok in seg.split():
+                t = tok.strip('\'"')
+                if skip_next:
+                    skip_next = False
+                    continue
+                if t in ('-r', '--requirement', '-c', '--constraint', '-e', '--editable', '-i', '--index-url', '--extra-index-url', '-f', '--find-links', '--target', '-t', '--prefix'):
+                    skip_next = True
+                    continue
+                if not t or t.startswith('-') or '$' in t or '/' in t or t.startswith('.') or t.endswith(('.whl', '.tar.gz', '.zip', '.txt')):
+                    continue
+                if re.match(r'^[A-Za-z0-9][A-Za-z0-9_.-]*(?:\\[[A-Za-z0-9_,.-]+\\])?(?:[><=~!]=?[A-Za-z0-9_.*,+-]+)?$', t):
+                    wf_bare_pkgs.add(t)
+if has_py_repo or wf_reqs or wf_constrained or wf_bare_pkgs:
     os.makedirs('/opt/wheels', exist_ok=True)
     base_py = '/opt/venv/bin/python' if os.path.isfile('/opt/venv/bin/python') else 'python3'
     pip_cmd = [base_py, '-m', 'pip']
@@ -5236,6 +5275,17 @@ if wf_reqs or wf_constrained:
         if subprocess.run(['python3', '-m', 'venv', tmp_venv], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
             pip_cmd = [os.path.join(tmp_venv, 'bin', 'python'), '-m', 'pip']
     try:
+        core_pep517 = ['pip', 'setuptools', 'wheel', 'build', 'editables', 'hatchling', 'flit_core', 'poetry-core', 'pdm-backend']
+        try:
+            subprocess.run([*pip_cmd, 'download', '--only-binary', ':all:', '--find-links', '/opt/wheels', '-d', '/opt/wheels', *core_pep517], timeout=180)
+        except subprocess.TimeoutExpired:
+            pass
+        if wf_bare_pkgs:
+            for pkg_spec in sorted(wf_bare_pkgs)[:24]:
+                try:
+                    subprocess.run([*pip_cmd, 'download', '--find-links', '/opt/wheels', '-d', '/opt/wheels', pkg_spec], timeout=120)
+                except subprocess.TimeoutExpired:
+                    pass
         for rf, cf in wf_constrained[:4]:
             try:
                 rc = subprocess.run([*pip_cmd, 'download', '--only-binary', ':all:', '--find-links', '/opt/wheels', '-d', '/opt/wheels', '-r', rf, '-c', cf], timeout=480).returncode
@@ -8040,6 +8090,8 @@ DETERMINISTIC_CMD_APT_MAP: dict[str, str] = {
     "redis-cli": "redis-tools",
     "mysql": "default-mysql-client",
     "z3": "z3",
+    "lsb_release": "lsb-release",
+    "lsb-release": "lsb-release",
 }
 
 
@@ -8086,6 +8138,10 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         cmd_name = m.group(1)
         if cmd_name in DETERMINISTIC_CMD_APT_MAP:
             _add_apt(DETERMINISTIC_CMD_APT_MAP[cmd_name], f"cmd:{cmd_name}")
+    if "No module named 'tkinter'" in ci_log or 'No module named "tkinter"' in ci_log or "No module named '_tkinter'" in ci_log:
+        _add_apt("python3-tk", "py:tkinter->python3-tk")
+    if "lsb_release: command not found" in ci_log or "lsb_release: not found" in ci_log:
+        _add_apt("lsb-release", "cmd:lsb_release->lsb-release")
     pnpm_meta_step = (
         " && (cd \"$pdir\" && XDG_CACHE_HOME=/root/.cache NPM_CONFIG_OFFLINE=false npm_config_offline=false "
         "timeout 300 pnpm install --ignore-scripts --lockfile-only --store-dir=/opt/npm-cache/pnpm-store "
@@ -9691,6 +9747,29 @@ def build_gha_image(
     # Fail-Fast Pre-Check (<0.1s): reject required jobs that unmistakably depend on live 3rd-party
     # cloud/LLM API secrets, live browser E2E, private submodules, or non-Linux/self-hosted-only runners.
     if os.environ.get("CWCI_FAILFAST_SECRET_E2E_JOBS", "1") == "1":
+        _ff_tjs: list[str] = []
+        _ff_tj = str((row.get("target_job") or {}).get("name") or "").strip() if isinstance(row.get("target_job"), dict) else ""
+        if _ff_tj:
+            _ff_tjs.append(_ff_tj)
+        for _wfe in (row.get("workflows") if isinstance(row.get("workflows"), list) else []):
+            if isinstance(_wfe, dict):
+                for _fj in (_wfe.get("fault_jobs") or []):
+                    if isinstance(_fj, dict) and _fj.get("conclusion") == "failure" and _fj.get("name"):
+                        _fn = str(_fj["name"]).strip()
+                        if _fn and _fn not in _ff_tjs:
+                            _ff_tjs.append(_fn)
+        if _ff_tjs:
+            _non_linux_tj_re = re.compile(r"\b(?:windows|win32|win64|macos|darwin|osx|apple[-_]?silicon|ios|xcode)\b", re.I)
+            _linux_tj_re = re.compile(r"\b(?:ubuntu|linux|debian)\b", re.I)
+            if all(_non_linux_tj_re.search(t) and not _linux_tj_re.search(t) for t in _ff_tjs):
+                out = dict(
+                    pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
+                    recipe="gha-runner", state="filtered_out", gha_prefiltered_v6=True,
+                    reason=f"prebuild_target_job_non_linux_only ({', '.join(_ff_tjs[:3])})",
+                    updated=time.time(),
+                )
+                save(receipt, out)
+                return out
         priv_sub = _private_git_submodule_reason(dest, row)
         if priv_sub:
             out = dict(
@@ -10709,12 +10788,26 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
                 r"(?:^|[-_\s/()])(?:lint|check|fmt|format|style|typecheck|tsc|mypy|ruff|eslint|biome|clippy|vet|validate)(?:$|[-_\s/()])",
                 re.I,
             )
+            _t_lows = [t.lower() for t in target_job_names]
+            _t_toks: set[str] = set()
+            for _tn in _t_lows:
+                _btn = _tn.split("(", 1)[0].strip()
+                if "/" in _btn:
+                    _btn = _btn.rsplit("/", 1)[-1].strip()
+                if _btn:
+                    _t_toks.add(_btn)
+                _t_toks.add(_tn)
             stripped_jobs: dict[str, list[str]] = {}
             for wf_k, jlist in raw_gha_jobs.items():
                 opt_set = set(opt_map.get(wf_k) or ())
                 req_only = [j for j in jlist if j not in opt_set]
                 if len(req_only) >= 2:
-                    non_drag = [j for j in req_only if not _pub_drag_re.search(j)]
+                    non_drag = [
+                        j for j in req_only
+                        if not _pub_drag_re.search(j)
+                        or j.strip().lower() in _t_toks
+                        or any(j.strip().lower() in _tk for _tk in _t_lows)
+                    ]
                     if non_drag and any(_pub_core_test_re.search(j) for j in non_drag):
                         req_only = non_drag
                 if req_only:
@@ -10728,15 +10821,6 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
                 and os.environ.get("CWCI_GHA_CAUSAL_TARGET_DAG_ONLY", "1").strip().lower() not in ("0", "false", "no")
                 and sum(len(v) for v in stripped_jobs.values()) > 1
             ):
-                _t_lows = [t.lower() for t in target_job_names]
-                _t_toks: set[str] = set()
-                for _tn in _t_lows:
-                    _btn = _tn.split("(", 1)[0].strip()
-                    if "/" in _btn:
-                        _btn = _btn.rsplit("/", 1)[-1].strip()
-                    if _btn:
-                        _t_toks.add(_btn)
-                    _t_toks.add(_tn)
                 _wf_dir_w = build / "wrong" / ".github" / "workflows"
                 _causal_jobs: dict[str, list[str]] = {}
                 for _wfk, _jl in stripped_jobs.items():

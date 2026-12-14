@@ -2300,6 +2300,32 @@ jobs:
         self.assertNotIn("timeout 120 pnpm fetch", pnpm_rep_cmds[0])
         subprocess.run(["bash", "-n"], input=pnpm_rep_cmds[0], text=True, check=True)
 
+    def test_v1020_ram_tmpfs_and_near_miss_repairs(self):
+        import subprocess, tempfile
+        from pathlib import Path
+        from cwci import gha_packager, packager
+        from cwci.gha_engine import runner_engine
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ep = runner_engine.EnginePaths.from_env(
+                root=Path(tmp),
+                shared_work_root=Path(tmp) / "work",
+            )
+            shim_p = runner_engine.ensure_airgap_docker_shim(ep)
+            shim_txt = shim_p.read_text(encoding="utf-8")
+            self.assertIn("--shm-size=2g", shim_txt)
+            self.assertIn("--tmpfs /tmp:rw,exec,size=6g", shim_txt)
+            subprocess.run(["bash", "-n", str(shim_p)], check=True)
+
+        apts, _, _ = gha_packager._deterministic_missing_dep_repair(
+            "ModuleNotFoundError: No module named 'tkinter'\nbash: lsb_release: command not found\n"
+        )
+        self.assertIn("python3-tk", apts)
+        self.assertIn("lsb-release", apts)
+        pk_src = (Path(__file__).resolve().parents[1] / "cwci" / "packager.py").read_text(encoding="utf-8")
+        self.assertIn("/tmp:rw,exec,size=6g", pk_src)
+        self.assertIn("PIP_DISABLE_PIP_VERSION_CHECK=1", pk_src)
+
 
 if __name__ == "__main__":
     import unittest
