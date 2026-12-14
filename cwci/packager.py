@@ -2771,8 +2771,29 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                             else (1 if (_has_gp_b or not _has_pnpm_b) else 2)
                         )
                     build_eco_tier = sibling_ready_cache[_eco_key] if prio_gpr else 0
-                    is_rescue_priority = int(r.get("kickoff_priority", 1000) or 1000) < 0
                     in_own_shard = pair_in_runtime_shard(r, hard_policy)
+                    if "_salvage_set" not in sibling_ready_cache:
+                        _sp = STORE / "fast-salvage-priority.json"
+                        try:
+                            sibling_ready_cache["_salvage_set"] = {
+                                str(x).strip().lower() for x in (read(_sp) or [])
+                            } if _sp.is_file() else set()
+                        except Exception:
+                            sibling_ready_cache["_salvage_set"] = set()
+                    _pair_short = f"{repo_name.lower()}@{str(r.get('wrong') or '')[:8].lower()}"
+                    is_salvage_fast = (
+                        in_own_shard
+                        and not is_heavy
+                        and (
+                            _pair_short in sibling_ready_cache["_salvage_set"]
+                            or (
+                                (dest_for_sig / "workflow-build" / "status.json.prev_reuse").is_file()
+                                and not (dest_for_sig / "workflow-build" / "status.json").is_file()
+                            )
+                        )
+                    )
+                    eff_kickoff = -500 if is_salvage_fast else int(r.get("kickoff_priority", 1000) or 1000)
+                    is_rescue_priority = eff_kickoff < 0
                     is_light_000_front = (
                         not is_heavy
                         and build_eco_tier <= 1
@@ -2781,7 +2802,7 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                     return (
                         active_repos.get(repo_name, 0) >= repo_cap,
                         not is_rescue_priority,
-                        int(r.get("kickoff_priority", 1000) or 1000) if is_rescue_priority else 0,
+                        eff_kickoff if is_rescue_priority else 0,
                         not in_own_shard and not is_rescue_priority,
                         bool(item[5]),
                         not is_rescue_priority and not is_light_000_front,
@@ -4250,7 +4271,9 @@ def run_eval_queue(cli, follow, workers=6):
                         published = publish_task(row, build, image, campaign)
                         if published:
                             ready_tasks[published] = image["image"]
-                            task_priorities[published.name] = row.get("kickoff_priority", 1000)
+                            _fin_ts = float(image.get("finished") or image.get("updated") or 0.0)
+                            _fresh_v1020 = (_fin_ts >= time.time() - 10800)
+                            task_priorities[published.name] = -900 if _fresh_v1020 else row.get("kickoff_priority", 1000)
                     except (KeyError, OSError, ValueError, subprocess.SubprocessError) as exc:
                         skipped_publish.add(pub_key)
                         logging.warning("Skipping Harbor package for %s: %s", image["pair"], exc)
@@ -4723,6 +4746,8 @@ def run_eval_queue(cli, follow, workers=6):
                 proven_zero_set = proven_zero_reward_repos()
                 candidates.sort(key=lambda item: (
                     not _sibling_started(item),
+                    task_priorities.get(item[2], 1000) > -500,
+                    task_priorities.get(item[2], 1000) if task_priorities.get(item[2], 1000) <= -500 else 0,
                     _small_000_eval_rank(Path(item[4])) if small_first else 0,
                     _eval_eco_tier(Path(item[4])),
                     task_priorities.get(item[2], 1000) >= 0,

@@ -9449,6 +9449,39 @@ def build_gha_image(
             save(receipt, out)
             return out
 
+    if not (dest / "wrong").is_dir() or not (dest / "right").is_dir():
+        if (dest / "source.git").is_dir() and row.get("wrong") and row.get("right"):
+            for _side in ("wrong", "right"):
+                _sdir = dest / _side
+                if not _sdir.is_dir():
+                    _tmp_sdir = dest / f".{_side}.mat-{os.getpid()}"
+                    if _tmp_sdir.exists():
+                        shutil.rmtree(_tmp_sdir, ignore_errors=True)
+                    _tmp_sdir.mkdir(parents=True, exist_ok=True)
+                    _ok = False
+                    try:
+                        _p1 = subprocess.Popen(
+                            ["git", "-C", str(dest / "source.git"), "archive", str(row[_side])],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                        )
+                        _p2 = subprocess.Popen(
+                            ["tar", "-xf", "-", "-C", str(_tmp_sdir)],
+                            stdin=_p1.stdout, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        )
+                        if _p1.stdout is not None:
+                            _p1.stdout.close()
+                        _rc2 = _p2.wait(timeout=120)
+                        _rc1 = _p1.wait(timeout=30)
+                        _ok = (_rc1 == 0 and _rc2 == 0 and any(_tmp_sdir.iterdir()))
+                    except Exception:
+                        _ok = False
+                    if _ok:
+                        try:
+                            os.replace(_tmp_sdir, _sdir)
+                        except OSError:
+                            shutil.rmtree(_tmp_sdir, ignore_errors=True)
+                    else:
+                        shutil.rmtree(_tmp_sdir, ignore_errors=True)
     if not (dest / "wrong").is_dir():
         stale_src = dest / "source-status.json"
         if stale_src.is_file():
