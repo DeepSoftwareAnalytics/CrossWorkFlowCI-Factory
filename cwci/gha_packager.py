@@ -115,7 +115,8 @@ if "PNPM_CONFIG_FETCH_RETRIES=" not in runner_engine._OFFLINE_ENV_SH:
         "if [ -d /root/.cache/mongodb-binaries ]; then export MONGOMS_DOWNLOAD_DIR=/root/.cache/mongodb-binaries npm_config_mongoms_download_dir=/root/.cache/mongodb-binaries; fi\n"
         "if [ -d /opt/wheels ]; then export UV_FIND_LINKS=/opt/wheels PIP_FIND_LINKS=/opt/wheels; fi\n"
         "export TURBO_CONCURRENCY=\"${TURBO_CONCURRENCY:-4}\"\n"
-        "unset UV_PYTHON\n"
+        "unset UV_PYTHON GIT_DISCOVERY_ACROSS_FILESYSTEM\n"
+        "if [ \"${CARGO_TARGET_DIR:-}\" = \"target\" ]; then unset CARGO_TARGET_DIR; fi\n"
         "export CARGO_BUILD_JOBS=" + os.environ.get("CWCI_CARGO_BUILD_JOBS", "16") + "\n"
         "export npm_config_fetch_retries=0 NPM_CONFIG_FETCH_RETRIES=0 npm_config_fetch_timeout=1500 npm_config_minimum_release_age=0 npm_config_verify_signatures=false\n"
         "export PNPM_FETCH_RETRIES=0 PNPM_CONFIG_OFFLINE=true pnpm_config_offline=true PNPM_CONFIG_FETCH_RETRIES=0 pnpm_config_fetch_retries=0 PNPM_CONFIG_FETCH_TIMEOUT=1500 pnpm_config_minimum_release_age=0 PNPM_CONFIG_MINIMUM_RELEASE_AGE=0 pnpm_config_trust_policy=off PNPM_CONFIG_TRUST_POLICY=off pnpm_config_verify_signatures=false PNPM_CONFIG_VERIFY_SIGNATURES=false pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false pnpm_config_verify_deps_before_run=false\n"
@@ -196,6 +197,52 @@ def _patched_helpers(sw):
     )
     if not npm_p.exists() or npm_p.read_text(encoding="utf-8", errors="ignore") != npm_body:
         npm_p.write_text(npm_body, encoding="utf-8"); npm_p.chmod(0o755)
+    git_p = bin_dir / "git"
+    git_body = (
+        "#!/usr/bin/env bash\n"
+        "_tdir=\"${GIT_DIR:-}\"\n"
+        "if [ -z \"$_tdir\" ]; then\n"
+        "  _tdir=\"$(pwd -P 2>/dev/null || pwd)\"; _prev=\"\"\n"
+        "  for _ga in \"$@\"; do\n"
+        "    if [ \"$_prev\" = \"-C\" ]; then _tdir=\"$_ga\"; _prev=\"\"; continue; fi\n"
+        "    case \"$_ga\" in -C) _prev=\"-C\" ;; -C*) _tdir=\"${_ga#-C}\" ;; --git-dir=*) _tdir=\"${_ga#--git-dir=}\" ;; esac\n"
+        "  done\n"
+        "fi\n"
+        "_tdir=\"$(cd \"$_tdir\" 2>/dev/null && pwd -P || printf \"%s\" \"$_tdir\")\"\n"
+        "_ws=\"$(cd \"${GITHUB_WORKSPACE:-/app}\" 2>/dev/null && pwd -P || printf \"%s\" \"${GITHUB_WORKSPACE:-/app}\")\"\n"
+        "case \"$_tdir\" in /app|/app/*|\"$_ws\"|\"$_ws\"/*) ;; *) exec /usr/bin/git \"$@\" ;; esac\n"
+        "_top=\"$(/usr/bin/git -C \"$_tdir\" rev-parse --show-toplevel 2>/dev/null || true)\"\n"
+        "if [ -n \"$_top\" ]; then\n"
+        "  _top=\"$(cd \"$_top\" 2>/dev/null && pwd -P || printf \"%s\" \"$_top\")\"\n"
+        "  if [ \"$_top\" != \"/app\" ] && [ \"$_top\" != \"$_ws\" ]; then exec /usr/bin/git \"$@\"; fi\n"
+        "  if [ \"${GITHUB_ACTIONS:-}\" = \"true\" ] || [ \"${CI:-}\" = \"true\" ]; then\n"
+        "    if ! /usr/bin/git -C \"$_top\" rev-parse --verify -q refs/remotes/origin/main >/dev/null 2>&1; then\n"
+        "      /usr/bin/git -C \"$_top\" update-ref refs/remotes/origin/main HEAD 2>/dev/null || true\n"
+        "    fi\n"
+        "    case \" $* \" in\n"
+        "      *\" status \"*\" --porcelain\"*|*\" --porcelain\"*\" status \"*)\n"
+        "        _out=\"$(/usr/bin/git \"$@\")\" || exit $?\n"
+        "        printf \"%s\\n\" \"$_out\" | grep -vE \"^.. \\\\.github/(actions|workflows)/\" || true\n"
+        "        exit 0 ;;\n"
+        "    esac\n"
+        "    if [ \"${1:-}\" = \"fetch\" ]; then\n"
+        "      case \" $* \" in\n"
+        "        *\" file://\"*|*\" /tmp/\"*|*\" ./\"*|*\" ../\"*) ;;\n"
+        "        *) if [ \"${CARGO_NET_OFFLINE:-}\" = \"true\" ] || [ \"${UV_OFFLINE:-}\" = \"1\" ]; then exit 0; fi\n"
+        "           case \" $* \" in *origin*main*) exit 0 ;; esac ;;\n"
+        "      esac\n"
+        "    fi\n"
+        "  fi\n"
+        "elif [ \"$_tdir\" = \"/app\" ] || [ \"$_tdir\" = \"$_ws\" ]; then\n"
+        "  case \"${1:-}\" in\n"
+        "    status|diff) exit 0 ;;\n"
+        "    config) case \" $* \" in *\" --global \"*|*\" --system \"*|*\" --file \"*|*\" -f \"*|*\" --get\"*|*\" --list\"*|*\" -l \"*) ;; *) exit 0 ;; esac ;;\n"
+        "  esac\n"
+        "fi\n"
+        "exec /usr/bin/git \"$@\"\n"
+    )
+    if not git_p.exists() or git_p.read_text(encoding="utf-8", errors="ignore") != git_body:
+        git_p.write_text(git_body, encoding="utf-8"); git_p.chmod(0o755)
     return env_sh, bin_dir
 runner_engine._ensure_offline_runtime_helpers = _patched_helpers
 _orig_shim = runner_engine.ensure_airgap_docker_shim

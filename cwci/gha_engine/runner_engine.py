@@ -116,7 +116,8 @@ if [ -d /opt/wheels ]; then
   export UV_FIND_LINKS=/opt/wheels PIP_FIND_LINKS=/opt/wheels
 fi
 export TURBO_CONCURRENCY="${TURBO_CONCURRENCY:-4}"
-unset UV_PYTHON
+unset UV_PYTHON GIT_DISCOVERY_ACROSS_FILESYSTEM
+if [ "${CARGO_TARGET_DIR:-}" = "target" ]; then unset CARGO_TARGET_DIR; fi
 """
 
 _OFFLINE_APT_SHIM = """#!/usr/bin/env bash
@@ -227,6 +228,60 @@ exec "$_rn" "$@"
 """
 
 
+_OFFLINE_GIT_SHIM = """#!/usr/bin/env bash
+_tdir="${GIT_DIR:-}"
+if [ -z "$_tdir" ]; then
+  _tdir="$(pwd -P 2>/dev/null || pwd)"
+  _prev=""
+  for _ga in "$@"; do
+    if [ "$_prev" = "-C" ]; then _tdir="$_ga"; _prev=""; continue; fi
+    case "$_ga" in -C) _prev="-C" ;; -C*) _tdir="${_ga#-C}" ;; --git-dir=*) _tdir="${_ga#--git-dir=}" ;; esac
+  done
+fi
+_tdir="$(cd "$_tdir" 2>/dev/null && pwd -P || printf "%s" "$_tdir")"
+_ws="$(cd "${GITHUB_WORKSPACE:-/app}" 2>/dev/null && pwd -P || printf "%s" "${GITHUB_WORKSPACE:-/app}")"
+case "$_tdir" in
+  /app|/app/*|"$_ws"|"$_ws"/*) ;;
+  *) exec /usr/bin/git "$@" ;;
+esac
+_top="$(/usr/bin/git -C "$_tdir" rev-parse --show-toplevel 2>/dev/null || true)"
+if [ -n "$_top" ]; then
+  _top="$(cd "$_top" 2>/dev/null && pwd -P || printf "%s" "$_top")"
+  if [ "$_top" != "/app" ] && [ "$_top" != "$_ws" ]; then
+    exec /usr/bin/git "$@"
+  fi
+  if [ "${GITHUB_ACTIONS:-}" = "true" ] || [ "${CI:-}" = "true" ]; then
+    if ! /usr/bin/git -C "$_top" rev-parse --verify -q refs/remotes/origin/main >/dev/null 2>&1; then
+      /usr/bin/git -C "$_top" update-ref refs/remotes/origin/main HEAD 2>/dev/null || true
+    fi
+    case " $* " in
+      *" status "*" --porcelain"*|*" --porcelain"*" status "*)
+        _out="$(/usr/bin/git "$@")" || exit $?
+        printf "%s\\n" "$_out" | grep -vE "^.. \\.github/(actions|workflows)/" || true
+        exit 0 ;;
+    esac
+    if [ "${1:-}" = "fetch" ]; then
+      case " $* " in
+        *" file://"*|*" /tmp/"*|*" ./"*|*" ../"*) ;;
+        *) if [ "${CARGO_NET_OFFLINE:-}" = "true" ] || [ "${UV_OFFLINE:-}" = "1" ]; then exit 0; fi
+           case " $* " in *origin*main*) exit 0 ;; esac ;;
+      esac
+    fi
+  fi
+elif [ "$_tdir" = "/app" ] || [ "$_tdir" = "$_ws" ]; then
+  case "${1:-}" in
+    status|diff) exit 0 ;;
+    config)
+      case " $* " in
+        *" --global "*|*" --system "*|*" --file "*|*" -f "*|*" --get"*|*" --list"*|*" -l "*) ;;
+        *) exit 0 ;;
+      esac ;;
+  esac
+fi
+exec /usr/bin/git "$@"
+"""
+
+
 def _ensure_offline_runtime_helpers(shared_work_root: Path) -> tuple[Path, Path]:
     env_sh = shared_work_root / "_cwci_offline_env.sh"
     bin_dir = shared_work_root / "_cwci_offline_bin"
@@ -234,7 +289,7 @@ def _ensure_offline_runtime_helpers(shared_work_root: Path) -> tuple[Path, Path]
     if not env_sh.exists() or env_sh.read_text(encoding="utf-8", errors="ignore") != _OFFLINE_ENV_SH:
         env_sh.write_text(_OFFLINE_ENV_SH, encoding="utf-8")
         env_sh.chmod(0o644)
-    for name, body in (("apt-get", _OFFLINE_APT_SHIM), ("apt", _OFFLINE_APT_SHIM), ("sudo", _OFFLINE_SUDO_SHIM), ("npm", _OFFLINE_NPM_SHIM)):
+    for name, body in (("apt-get", _OFFLINE_APT_SHIM), ("apt", _OFFLINE_APT_SHIM), ("sudo", _OFFLINE_SUDO_SHIM), ("npm", _OFFLINE_NPM_SHIM), ("git", _OFFLINE_GIT_SHIM)):
         p = bin_dir / name
         if not p.exists() or p.read_text(encoding="utf-8", errors="ignore") != body:
             p.write_text(body, encoding="utf-8")

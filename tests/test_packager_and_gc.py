@@ -2177,9 +2177,48 @@ jobs:
                     sw / "_cwci_offline_bin" / "bun",
                     sw / "_cwci_offline_bin" / "pnpm",
                     sw / "_cwci_offline_bin" / "npm",
+                    sw / "_cwci_offline_bin" / "git",
                 ]:
                     self.assertTrue(sh_file.is_file(), f"missing {sh_file}")
                     subprocess.run(["bash", "-n", str(sh_file)], check=True)
+                env_txt = (sw / "_cwci_offline_env.sh").read_text(encoding="utf-8")
+                self.assertIn("GIT_DISCOVERY_ACROSS_FILESYSTEM", env_txt)
+                self.assertIn("unset CARGO_TARGET_DIR", env_txt)
+                # Functional check: git shim must NOT turn non-git /tmp dirs into exit-0 repos or inject origin/main into /tmp fixture repos
+                git_shim = sw / "_cwci_offline_bin" / "git"
+                non_git = Path(tmp) / "non_git_dir"
+                non_git.mkdir()
+                sim_env = {
+                    **dict(__import__("os").environ),
+                    "CI": "true",
+                    "GITHUB_ACTIONS": "true",
+                    "CARGO_NET_OFFLINE": "true",
+                    "UV_OFFLINE": "1",
+                    "GITHUB_WORKSPACE": str(Path(tmp) / "fake_app_ws"),
+                }
+                sim_env.pop("GIT_DIR", None)
+                sim_env.pop("GIT_WORK_TREE", None)
+                sim_env.pop("GIT_DISCOVERY_ACROSS_FILESYSTEM", None)
+                rc_nongit = subprocess.run(
+                    [str(git_shim), "status"],
+                    cwd=str(non_git),
+                    env=sim_env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                ).returncode
+                self.assertNotEqual(rc_nongit, 0, "git status in non-git /tmp dir must fail (exit 128), not exit 0!")
+                fix_repo = Path(tmp) / "fixture_repo"
+                fix_repo.mkdir()
+                subprocess.run(["/usr/bin/git", "init", "-q"], cwd=str(fix_repo), env=sim_env, check=True)
+                subprocess.run([str(git_shim), "status"], cwd=str(fix_repo), env=sim_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                rc_ref = subprocess.run(
+                    ["/usr/bin/git", "rev-parse", "--verify", "-q", "refs/remotes/origin/main"],
+                    cwd=str(fix_repo),
+                    env=sim_env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                ).returncode
+                self.assertNotEqual(rc_ref, 0, "git shim must NOT inject origin/main into /tmp unit-test fixture repos!")
             finally:
                 runner_engine._OFFLINE_ENV_SH = orig_env
                 runner_engine._ensure_offline_runtime_helpers = orig_h
