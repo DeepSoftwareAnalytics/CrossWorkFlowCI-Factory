@@ -145,6 +145,22 @@ fi
 if [ -f /etc/profile.d/cwci-agent-env.sh ]; then
   . /etc/profile.d/cwci-agent-env.sh 2>/dev/null || true
 fi
+if [ -z "${UV_PYTHON:-}" ] && [ -d /opt/wheels ]; then
+  _cur_py_tag="$(python3 -V 2>/dev/null | sed -n 's/^Python 3\\.\\([0-9]*\\).*/cp3\\1/p')"
+  if [ -n "$_cur_py_tag" ] && ! ls /opt/wheels/*-"${_cur_py_tag}"-*.whl >/dev/null 2>&1; then
+    for _try_min in 12 11 13 10 14; do
+      if ls /opt/wheels/*-"cp3${_try_min}"-*.whl >/dev/null 2>&1; then
+        for _cand_py in /opt/eco-cache/uv-python/*3."${_try_min}"*/bin/python3."${_try_min}" /usr/local/bin/python3."${_try_min}" /usr/bin/python3."${_try_min}" /__t/Python/3."${_try_min}".*/x64/bin/python3; do
+          if [ -x "$_cand_py" ]; then
+            export UV_PYTHON="$_cand_py"
+            break 2
+          fi
+        done
+      fi
+    done
+  fi
+  unset _cur_py_tag _try_min _cand_py
+fi
 for _cwci_n in /__w/_cwci_offline_bin/npm /_cwci_offline_bin/npm; do
   if [ -x "$_cwci_n" ]; then
     for _tn in /__t/node/*/*/bin/npm /usr/local/bin/npm; do
@@ -1019,6 +1035,34 @@ def run_workflows_airgapped(
                 local_dir = epaths.mirrors_dir / folder_name
                 if local_dir.is_dir():
                     cmd.extend(["--local-repository", f"{ref_name}={local_dir}"])
+            try:
+                import json as _ev_json
+                _head_r = subprocess.run(
+                    ["git", "-C", str(work), "rev-parse", "HEAD"],
+                    capture_output=True, text=True, timeout=5, check=False,
+                )
+                _head_sha = _head_r.stdout.strip() if _head_r.returncode == 0 and len(_head_r.stdout.strip()) == 40 else ("0" * 40)
+                _base_r = subprocess.run(
+                    ["git", "-C", str(work), "rev-parse", "HEAD~1"],
+                    capture_output=True, text=True, timeout=5, check=False,
+                )
+                _base_sha = _base_r.stdout.strip() if _base_r.returncode == 0 and len(_base_r.stdout.strip()) == 40 else _head_sha
+                _ev_path = td_path / "_cwci_event_payload.json"
+                _ev_path.write_text(
+                    _ev_json.dumps({
+                        "before": _base_sha,
+                        "after": _head_sha,
+                        "pull_request": {
+                            "number": 1,
+                            "base": {"sha": _base_sha, "ref": "main"},
+                            "head": {"sha": _head_sha, "ref": "cwci-eval"},
+                        },
+                    }),
+                    encoding="utf-8",
+                )
+                cmd.extend(["-e", str(_ev_path)])
+            except Exception:
+                pass
             cmd.append("push")
 
             env = os.environ.copy()

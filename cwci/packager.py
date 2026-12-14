@@ -3568,6 +3568,7 @@ def _run_direct_gha_verifier_trial(
         "        \"if [ ! -s /etc/machine-id ] || [ \\\"$(tr -cd 0-9a-fA-F </etc/machine-id 2>/dev/null | wc -c)\\\" -ne 32 ]; then echo 0123456789abcdef0123456789abcdef >/etc/machine-id 2>/dev/null || true; fi\\n\"\n"
         "        \"if [ -d /var/lib/dbus ] && [ ! -s /var/lib/dbus/machine-id ]; then cp -f /etc/machine-id /var/lib/dbus/machine-id 2>/dev/null || true; fi\\n\"\n"
         "        \"if [ -f /etc/profile.d/cwci-agent-env.sh ]; then . /etc/profile.d/cwci-agent-env.sh 2>/dev/null || true; fi\\n\"\n"
+        "        \"if [ -z \\\"${UV_PYTHON:-}\\\" ] && [ -d /opt/wheels ]; then _cpt=\\\"$(python3 -V 2>/dev/null | sed -n \\\"s/^Python 3\\\\.\\\\([0-9]*\\\\).*/cp3\\\\1/p\\\")\\\"; if [ -n \\\"$_cpt\\\" ] && ! ls /opt/wheels/*-\\\"${_cpt}\\\"-*.whl >/dev/null 2>&1; then for _tm in 12 11 13 10 14; do if ls /opt/wheels/*-\\\"cp3${_tm}\\\"-*.whl >/dev/null 2>&1; then for _cpy in /opt/eco-cache/uv-python/*3.\\\"${_tm}\\\"*/bin/python3.\\\"${_tm}\\\" /usr/local/bin/python3.\\\"${_tm}\\\" /usr/bin/python3.\\\"${_tm}\\\" /__t/Python/3.\\\"${_tm}\\\".*/x64/bin/python3; do if [ -x \\\"$_cpy\\\" ]; then export UV_PYTHON=\\\"$_cpy\\\"; break 2; fi; done; fi; done; fi; unset _cpt _tm _cpy; fi\\n\"\n"
         "        \"for _cwci_n in /__w/_cwci_offline_bin/npm /_cwci_offline_bin/npm; do if [ -x \\\"$_cwci_n\\\" ]; then for _tn in /__t/node/*/*/bin/npm /usr/local/bin/npm; do if [ -e \\\"$_tn\\\" ] && ! grep -q CWCI_OFFLINE_NPM_SHIM \\\"$_tn\\\" 2>/dev/null; then if [ -L \\\"$_tn\\\" ]; then _rt=\\\"$(readlink -f \\\"$_tn\\\" 2>/dev/null || true)\\\"; [ -n \\\"$_rt\\\" ] && ln -sf \\\"$_rt\\\" \\\"${_tn}.cwci-real\\\" 2>/dev/null || true; rm -f \\\"$_tn\\\" 2>/dev/null || true; else mv -f \\\"$_tn\\\" \\\"${_tn}.cwci-real\\\" 2>/dev/null || true; fi; cp -f \\\"$_cwci_n\\\" \\\"$_tn\\\" 2>/dev/null || true; chmod 755 \\\"$_tn\\\" 2>/dev/null || true; fi; done; break; fi; done\\n\"\n"
         "        f\"export CARGO_BUILD_JOBS={_cbj}\\n\"\n"
         "        \"export npm_config_fetch_retries=0 NPM_CONFIG_FETCH_RETRIES=0 npm_config_fetch_timeout=1500 npm_config_fetch_retry_mintimeout=10 npm_config_fetch_retry_maxtimeout=50 npm_config_minimum_release_age=0 npm_config_verify_signatures=false\\n\"\n"
@@ -3877,10 +3878,27 @@ def _run_direct_gha_verifier_trial(
         "def _sp_run(cmd, *sa, **skw):\n"
         "    if isinstance(cmd, list) and cmd and str(cmd[0]).endswith(\"Runner.Client\"):\n"
         "        _ri = next((str(cmd[i+1]).split(\"=\", 1)[1] for i, x in enumerate(cmd[:-1]) if x == \"-P\" and \"=\" in str(cmd[i+1])), \"\")\n"
+        "        _add = []\n"
         "        if _ri:\n"
         "            _ex = [f\"{_lb}={_ri}\" for _lb in (\"ubuntu-latest\", \"ubuntu-24.04\", \"ubuntu-22.04\", \"ubuntu-20.04\") if not any(x == \"-P\" and str(cmd[i+1]).startswith(_lb + \"=\") for i, x in enumerate(cmd[:-1]))]\n"
+        "            _add.extend([y for z in _ex for y in (\"-P\", z)])\n"
+        "        if not any(x in (\"-e\", \"--eventpath\", \"--payload\") for x in cmd):\n"
+        "            _wc = next((str(cmd[i+1]) for i, x in enumerate(cmd[:-1]) if x == \"-C\"), \"\")\n"
+        "            if _wc:\n"
+        "                try:\n"
+        "                    import json as _ej, pathlib as _ep\n"
+        "                    _hr = _orig_sp([\"git\", \"-C\", _wc, \"rev-parse\", \"HEAD\"], capture_output=True, text=True, timeout=5)\n"
+        "                    _hs = _hr.stdout.strip() if _hr.returncode == 0 and len(_hr.stdout.strip()) == 40 else (\"0\" * 40)\n"
+        "                    _br = _orig_sp([\"git\", \"-C\", _wc, \"rev-parse\", \"HEAD~1\"], capture_output=True, text=True, timeout=5)\n"
+        "                    _bs = _br.stdout.strip() if _br.returncode == 0 and len(_br.stdout.strip()) == 40 else _hs\n"
+        "                    _ef = _ep.Path(_wc).parent / \"_cwci_event_payload.json\"\n"
+        "                    _ef.write_text(_ej.dumps({\"before\": _bs, \"after\": _hs, \"pull_request\": {\"number\": 1, \"base\": {\"sha\": _bs, \"ref\": \"main\"}, \"head\": {\"sha\": _hs, \"ref\": \"cwci-eval\"}}}), encoding=\"utf-8\")\n"
+        "                    _add.extend([\"-e\", str(_ef)])\n"
+        "                except Exception:\n"
+        "                    pass\n"
+        "        if _add:\n"
         "            _pi = cmd.index(\"push\") if \"push\" in cmd else len(cmd)\n"
-        "            cmd = list(cmd[:_pi]) + [y for z in _ex for y in (\"-P\", z)] + list(cmd[_pi:])\n"
+        "            cmd = list(cmd[:_pi]) + _add + list(cmd[_pi:])\n"
         "    return _orig_sp(cmd, *sa, **skw)\n"
         "re_m.subprocess.run = _sp_run\n"
         "_orig = re_m.run_workflows_airgapped\n"
@@ -4029,9 +4047,13 @@ def execute_locked(task, agent, jobs, cli, *, expected_image=None):
         if use_direct_fast:
             eval_t0 = time.monotonic()
             _th_vsec_outer = 0
+            _th_hot_repairs: int | None = None
             try:
                 if (STORE / "throttle.json").is_file():
-                    _th_vsec_outer = int((read(STORE / "throttle.json") or {}).get("verifier_timeout_sec") or 0)
+                    _th_doc_outer = read(STORE / "throttle.json") or {}
+                    _th_vsec_outer = int(_th_doc_outer.get("verifier_timeout_sec") or 0)
+                    if "inline_eval_max_hot_repairs" in _th_doc_outer and _th_doc_outer.get("inline_eval_max_hot_repairs") is not None:
+                        _th_hot_repairs = int(_th_doc_outer.get("inline_eval_max_hot_repairs"))
             except Exception:
                 _th_vsec_outer = 0
             e2e_cap = int(os.environ.get("CWCI_TASK_E2E_BUDGET_SEC", "4800") or 4800)
@@ -4039,7 +4061,12 @@ def execute_locked(task, agent, jobs, cli, *, expected_image=None):
                 e2e_cap = max(e2e_cap, _th_vsec_outer * 2)
             b_sec = _task_build_elapsed_sec(Path(task), default_sec=480.0)
             eval_wall_cap = max(2460, _th_vsec_outer + 60, int(e2e_cap - min(b_sec, 660.0)))
-            max_inline_tries = 1 + int(os.environ.get("CWCI_INLINE_EVAL_MAX_HOT_REPAIRS", "0") or 0)
+            _hot_rep_budget = (
+                _th_hot_repairs
+                if _th_hot_repairs is not None
+                else int(os.environ.get("CWCI_INLINE_EVAL_MAX_HOT_REPAIRS", "0") or 0)
+            )
+            max_inline_tries = 1 + max(0, _hot_rep_budget)
             for _inline_idx in range(max_inline_tries):
                 _rem_wall = int(eval_wall_cap - (time.monotonic() - eval_t0))
                 if _inline_idx > 0 and _rem_wall < 180:

@@ -2346,6 +2346,64 @@ jobs:
         self.assertIn('cleanup_trial_containers(jobs / "oracle", force=True)', ev_src)
         self.assertNotIn("oracle_in_flight =", ev_src)
 
+    def test_v1031_eval_agent_hot_rescue_and_four_systemic_fixes(self):
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from cwci import gha_packager
+        from cwci.gha_engine import runner_engine
+
+        # 1. Deterministic repair catches pixi, npm EACCES, and Python ABI tag mismatch
+        _, cmds_px, rsn_px = gha_packager._deterministic_missing_dep_repair("/__w/_temp/a.sh: line 1: pixi: command not found")
+        self.assertEqual(rsn_px, "cmd:pixi+cache")
+        self.assertTrue(any("/usr/local/bin/pixi" in c for c in cmds_px))
+
+        _, cmds_npm, rsn_npm = gha_packager._deterministic_missing_dep_repair("npm error code EACCES\nnpm error path /opt/npm-cache/_cacache")
+        self.assertIn("npm:cache-permissions-eacces", rsn_npm)
+        self.assertTrue(any("chmod -R a+rwX /opt/npm-cache" in c for c in cmds_npm))
+
+        _, cmds_abi, rsn_abi = gha_packager._deterministic_missing_dep_repair(
+            "hint: You're using CPython 3.14 (`cp314`), but `aiohttp` only has wheels with the following Python ABI tag: `cp311`"
+        )
+        self.assertIn("uv:python-interpreters:3.11", rsn_abi)
+        self.assertTrue(any("uv python install" in c and "3.11" in c for c in cmds_abi))
+
+        # 2. Seal-time preservation &runner_engine UV_PYTHON + pull_request.base.sha payload
+        gp_src = (Path(__file__).resolve().parents[1] / "cwci" / "gha_packager.py").read_text(encoding="utf-8")
+        self.assertIn("/opt/eco-cache/pixi/bin", gp_src)
+        self.assertIn("chmod -R a+rwX /opt/npm-cache", gp_src)
+        self.assertIn("_cwci_event_payload.json", (Path(__file__).resolve().parents[1] / "cwci" / "packager.py").read_text(encoding="utf-8"))
+        self.assertIn("export UV_PYTHON=", runner_engine._OFFLINE_ENV_SH)
+
+        # 3. Stage-3 Agent Eval Hot-Rescue planning
+        with tempfile.TemporaryDirectory() as td:
+            bdir = Path(td)
+            with mock.patch.object(
+                gha_packager,
+                "_ask_agent_fast",
+                return_value={
+                    "verdict": "repairable",
+                    "reason": "missing ripgrep binary for global search",
+                    "apt_packages": ["ripgrep"],
+                    "pip_packages": [],
+                    "npm_global_packages": [],
+                    "extra_prewarm_cmds": [],
+                    "offline_safe_env": [{"key": "UV_PYTHON", "value": "3.11"}],
+                },
+            ):
+                verdict, apts, cmds, env_map, rsn = gha_packager._agent_eval_hot_repair_plan(
+                    repo="eugenioenko/ttt",
+                    wrong="c446048e49d061ffa2f3b19628ee3a5f3e630310",
+                    right="a90b3aaae562c0ffcfd0e9f0f1508c0087a2ef61",
+                    side="oracle",
+                    ci_log="FAIL global-search.test.js",
+                    build_dir=bdir,
+                )
+            self.assertEqual(verdict, "repairable")
+            self.assertEqual(apts, ["ripgrep"])
+            self.assertEqual(env_map, {"UV_PYTHON": "3.11"})
+            self.assertIn("agent_eval_rescue:", rsn)
+
 
 if __name__ == "__main__":
     import unittest

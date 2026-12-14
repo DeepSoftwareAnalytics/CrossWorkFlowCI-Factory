@@ -6567,6 +6567,21 @@ if [ -x /opt/eco-cache/bun/bun ]; then
   ln -sfn /opt/eco-cache/bun/bun /usr/local/bin/bun
   [ -e /usr/local/bin/bunx ] || ln -sfn /opt/eco-cache/bun/bun /usr/local/bin/bunx
 fi
+for pixidir in /root/.pixi /_rec/xdg/.pixi /_rec/xdg/pixi; do
+  if [ -d "$pixidir" ] && [ ! -L "$pixidir" ]; then
+    mkdir -p /opt/eco-cache/pixi
+    cp -an "$pixidir/." /opt/eco-cache/pixi/ 2>/dev/null || true
+  fi
+done
+for _pbin in /opt/eco-cache/pixi/bin/pixi /root/.pixi/bin/pixi /_rec/xdg/.pixi/bin/pixi /_rec/run_*/_tool/pixi/*/*/pixi /_rec/run_*/_tool/pixi/*/*/bin/pixi; do
+  if [ -f "$_pbin" ] && [ -x "$_pbin" ]; then
+    mkdir -p /opt/eco-cache/pixi/bin
+    [ "$_pbin" = "/opt/eco-cache/pixi/bin/pixi" ] || cp -fL "$_pbin" /opt/eco-cache/pixi/bin/pixi
+    chmod 755 /opt/eco-cache/pixi/bin/pixi
+    ln -sfn /opt/eco-cache/pixi/bin/pixi /usr/local/bin/pixi
+    break
+  fi
+done
 for uvpy in /_rec/xdg/uv/python /root/.local/share/uv/python; do
   if [ -d "$uvpy" ]; then
     mkdir -p /opt/eco-cache/uv-python
@@ -6585,7 +6600,7 @@ if [ -d /opt/eco-cache/uv-python ]; then
     [ ! -e "/usr/local/bin/$_pybn" ] && ln -sf "$_pyb" "/usr/local/bin/$_pybn" 2>/dev/null || true
   done
 fi
-for bindir in /opt/cwci-toolcache/*/*/*/bin /opt/cwci-toolcache/*/*/bin /opt/cwci-toolcache/*/*/* /root/.install-action/bin /root/.cargo-binstall/bin /root/.foundry/bin /root/.mise/shims /root/.local/share/mise/installs/*/*/bin /root/.local/share/mise/shims /root/setup-pnpm/node_modules/.bin /root/.local/share/pnpm /opt/eco-cache/bun /opt/eco-cache/bun-global/bin /root/.bun/bin /root/.local/bin /root/.cargo/bin /go/bin /opt/eco-cache/pnpm; do
+for bindir in /opt/cwci-toolcache/*/*/*/bin /opt/cwci-toolcache/*/*/bin /opt/cwci-toolcache/*/*/* /root/.install-action/bin /root/.cargo-binstall/bin /root/.foundry/bin /root/.mise/shims /root/.local/share/mise/installs/*/*/bin /root/.local/share/mise/shims /root/setup-pnpm/node_modules/.bin /root/.local/share/pnpm /opt/eco-cache/pixi/bin /root/.pixi/bin /opt/eco-cache/bun /opt/eco-cache/bun-global/bin /root/.bun/bin /root/.local/bin /root/.cargo/bin /go/bin /opt/eco-cache/pnpm; do
   if [ -d "$bindir" ]; then
     for exe in "$bindir"/*; do
       [ -f "$exe" ] && [ -x "$exe" ] || continue
@@ -6596,6 +6611,10 @@ for bindir in /opt/cwci-toolcache/*/*/*/bin /opt/cwci-toolcache/*/*/bin /opt/cwc
     done
   fi
 done
+mkdir -p -m 0777 /opt/npm-cache/_logs 2>/dev/null || true
+chown -R 0:0 /opt/npm-cache 2>/dev/null || true
+chmod -R a+rwX /opt/npm-cache /opt/wheels /opt/eco-cache /root/.cache/pnpm 2>/dev/null || true
+chmod a+x /root /root/.cache 2>/dev/null || true
 echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitization..."
 """
         try:
@@ -8071,6 +8090,13 @@ def build_gha_incremental_overlay(
             script_lines.append(f"(cd /tmp/inc_work && timeout 110 bash -c {shlex.quote(cmd_str)}) || true")
             if "/tmp/inc_work" not in cmd_str and "pip download -d /opt/wheels" not in cmd_str and "apt-get " not in cmd_str:
                 script_lines.append(f"if [ -d /tmp/inc_work_right ]; then (cd /tmp/inc_work_right && timeout 90 bash -c {shlex.quote(cmd_str)}) || true; fi")
+        extra_env_map = repair_spec.get("extra_env") or {}
+        if isinstance(extra_env_map, dict) and extra_env_map:
+            script_lines.append("mkdir -p /etc/profile.d && touch /etc/profile.d/cwci-agent-env.sh")
+            for _ek, _ev in sorted(extra_env_map.items()):
+                if _SAFE_ENV_KEY_RE.match(str(_ek)) and str(_ek) not in _FORBIDDEN_AGENT_ENV_KEYS:
+                    script_lines.append(f"printf 'export %s=%s\\n' {shlex.quote(str(_ek))} {shlex.quote(shlex.quote(str(_ev)))} >> /etc/profile.d/cwci-agent-env.sh")
+            script_lines.append("chmod 644 /etc/profile.d/cwci-agent-env.sh || true")
         script_lines.extend([
             "mkdir -p /opt/eco-cache/uv /root/.cache && ln -sfn /opt/eco-cache/uv /root/.cache/uv 2>/dev/null || true",
             "for pcache in /opt/pip-cache /root/.cache/pip /opt/eco-cache/uv; do",
@@ -8078,7 +8104,13 @@ def build_gha_incremental_overlay(
             "    find \"$pcache\" -type f \\( -name '*.whl' -o -name '*.tar.gz' \\) -exec cp -n {} /opt/wheels/ \\; 2>/dev/null || true",
             "  fi",
             "done",
-            "for bindir in /root/.local/bin /root/.cargo/bin /go/bin /opt/venv/bin; do",
+            "if [ -d /opt/eco-cache/uv-python ]; then",
+            "  ls -d /opt/eco-cache/uv-python/*/lib 2>/dev/null > /etc/ld.so.conf.d/cwci-uv-python.conf || true",
+            "  for _lpy in /opt/eco-cache/uv-python/*/lib/libpython3.*.so*; do [ -e \"$_lpy\" ] && ln -sf \"$_lpy\" /usr/local/lib/ 2>/dev/null || true; done",
+            "  ldconfig 2>/dev/null || true",
+            "  for _pyb in /opt/eco-cache/uv-python/*/bin/python3.[0-9]*; do [ -x \"$_pyb\" ] && [ ! -e \"/usr/local/bin/$(basename \"$_pyb\")\" ] && ln -sf \"$_pyb\" \"/usr/local/bin/$(basename \"$_pyb\")\" 2>/dev/null || true; done",
+            "fi",
+            "for bindir in /opt/eco-cache/pixi/bin /root/.pixi/bin /opt/eco-cache/bun /opt/eco-cache/bun-global/bin /root/.local/bin /root/.cargo/bin /go/bin /opt/venv/bin; do",
             "  if [ -d \"$bindir\" ]; then",
             "    for exe in \"$bindir\"/*; do",
             "      [ -f \"$exe\" ] && [ -x \"$exe\" ] || continue",
@@ -8087,6 +8119,10 @@ def build_gha_incremental_overlay(
             "    done",
             "  fi",
             "done",
+            "mkdir -p -m 0777 /opt/npm-cache/_logs 2>/dev/null || true",
+            "chown -R 0:0 /opt/npm-cache 2>/dev/null || true",
+            "chmod -R a+rwX /opt/npm-cache /opt/wheels /opt/eco-cache /root/.cache/pnpm 2>/dev/null || true",
+            "chmod a+x /root /root/.cache 2>/dev/null || true",
         ])
         subprocess.run(
             ["docker", "exec", cname, "bash", "-c", "\n".join(script_lines)],
@@ -8856,6 +8892,20 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
             if bun_cmd not in cmds:
                 cmds.append(bun_cmd)
                 reasons.append("cmd:bun")
+        elif cmd_name == "pixi":
+            pixi_cmd = (
+                "mkdir -p /opt/eco-cache/pixi/bin && "
+                "if [ ! -x /opt/eco-cache/pixi/bin/pixi ]; then "
+                "(curl -fsSL -m 90 https://github.com/prefix-dev/pixi/releases/latest/download/pixi-x86_64-unknown-linux-musl.tar.gz | tar -xz -C /opt/eco-cache/pixi/bin || "
+                "curl -fsSL -m 90 https://pixi.sh/install.sh | PIXI_HOME=/opt/eco-cache/pixi PIXI_NO_PATH_UPDATE=1 bash); fi && "
+                "chmod 755 /opt/eco-cache/pixi/bin/pixi && ln -sfn /opt/eco-cache/pixi/bin/pixi /usr/local/bin/pixi && "
+                "export RATTLER_CACHE_DIR=/opt/eco-cache/pixi/cache PIXI_CACHE_DIR=/opt/eco-cache/pixi/cache && "
+                "if [ -f pixi.lock ] || [ -f pixi.toml ] || grep -q '\\[tool\\.pixi' pyproject.toml 2>/dev/null; then "
+                "(timeout 240 /usr/local/bin/pixi install --locked || timeout 240 /usr/local/bin/pixi install || true); fi"
+            )
+            if pixi_cmd not in cmds:
+                cmds.append(pixi_cmd)
+                reasons.append("cmd:pixi+cache")
         elif cmd_name == "pnpm":
             if pnpm_full_cmd not in cmds:
                 cmds.append(pnpm_full_cmd)
@@ -9330,7 +9380,21 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         m.group(1).strip()
         for m in re.finditer(r"No interpreter found for Python\s+(3\.\d{1,2})\s+in managed installations", ci_log)
         if 9 <= int(m.group(1).split(".")[1]) <= 14
+    } | {
+        f"3.{m.group(1).strip()}"
+        for m in re.finditer(r"only has wheels with the following Python ABI tags?:\s*`?cp3(\d{1,2})`?", ci_log)
+        if 9 <= int(m.group(1).strip()) <= 14
     })
+    if "npm error code EACCES" in ci_log or ("/opt/npm-cache" in ci_log and "EACCES" in ci_log):
+        npm_perm_cmd = (
+            "mkdir -p -m 0777 /opt/npm-cache/_logs /root/.npm 2>/dev/null || true; "
+            "chown -R 0:0 /opt/npm-cache /root/.npm 2>/dev/null || true; "
+            "chmod -R a+rwX /opt/npm-cache /root/.npm /opt/wheels /opt/eco-cache 2>/dev/null || true; "
+            "chmod a+x /root /root/.cache 2>/dev/null || true"
+        )
+        if npm_perm_cmd not in cmds:
+            cmds.append(npm_perm_cmd)
+            reasons.append("npm:cache-permissions-eacces")
     if missing_uv_interps:
         uv_py_vers = " ".join(shlex.quote(v) for v in missing_uv_interps)
         uv_interp_cmd = (
@@ -9488,15 +9552,109 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
     return apts[:10], cmds[:6], ", ".join(reasons[:8])
 
 
+def _agent_eval_hot_repair_plan(
+    *,
+    repo: str,
+    wrong: str,
+    right: str,
+    side: str,
+    ci_log: str,
+    build_dir: Path,
+) -> tuple[str, list[str], list[str], dict[str, str], str]:
+    """Stage-3 Automated Agent Eval Hot-Rescue: inspect offline `ci_evaluation.log` when deterministic regex misses."""
+    if os.environ.get("CWCI_AGENT_EVAL_RESCUE", "1").strip().lower() in ("0", "false", "no"):
+        return "skip", [], [], {}, ""
+
+    lines = [l.strip() for l in ci_log.splitlines() if l.strip()]
+    err_focus = [
+        l for l in lines
+        if re.search(
+            r"(?:##\[error\]|Failed:|error|Error|ERR_|EACCES|ModuleNotFoundError|ImportError|"
+            r"command not found|ENOTCACHED|No matching distribution|ABI tag|cannot find -l|"
+            r"No such file|ENOENT|bad revision|exit code|Job Completed with Status:)",
+            l,
+        )
+    ][-55:]
+    tail_90 = lines[-90:]
+    wf_blobs: list[str] = []
+    norm_dir = build_dir / "workflow-build" / "gha-norm-check"
+    if norm_dir.is_dir():
+        for wf_f in sorted(norm_dir.glob("*.y*ml"))[:2]:
+            try:
+                wf_blobs.append(f"--- {wf_f.name} ---\n{wf_f.read_text(encoding='utf-8', errors='replace')[:2800]}")
+            except OSError:
+                pass
+    patch_files: list[str] = []
+    dev_patch = build_dir / "developer.patch"
+    if dev_patch.is_file():
+        for pln in dev_patch.read_text(encoding="utf-8", errors="replace").splitlines():
+            if pln.startswith("diff --git a/"):
+                patch_files.append(pln.partition(" b/")[2].strip())
+
+    side_expect = (
+        "oracle (`right_sha` MUST PASS all required CI jobs with reward=1.0, but FAILED)"
+        if side == "oracle"
+        else "nop (`wrong_sha` MUST FAIL on the historical bug assertion with reward=0.0, NOT pass with 1.0 and NOT crash on missing offline container env/tools)"
+    )
+    prompt = (
+        "You are the Automated Stage-3 Eval Hot-Rescue Engineer for an airgapped Linux GitHub Actions benchmark image.\n"
+        f"Repository: {repo} (wrong_sha={wrong[:8]}, right_sha={right[:8]})\n"
+        f"Failed Eval Side: {side_expect}\n"
+        f"Changed files in developer.patch: {patch_files[:20]}\n\n"
+        "=== Focused Error Lines from verifier/gha_logs/ci_evaluation.log ===\n" + "\n".join(err_focus) + "\n\n"
+        "=== Last 90 Lines of verifier/gha_logs/ci_evaluation.log ===\n" + "\n".join(tail_90) + "\n\n"
+        + "\n".join(wf_blobs) + "\n\n"
+        "Decide:\n"
+        "- verdict='infeasible': if (a) side='nop' and real unit/integration tests genuinely executed and PASSED on wrong_sha (historical failure not reproducible on Linux), OR (b) tests genuinely require live external internet/public APIs, cloud credentials, nested Docker/GUI, OR right_sha's own business assertions genuinely fail.\n"
+        "- verdict='transient_network': ONLY if Runner.Client failed to auto-configure before running any job.\n"
+        "- verdict='repairable': if the failure is caused by missing Ubuntu 24.04 apt packages (e.g. ripgrep, sqlite3, lib*-dev), missing Python wheels/interpreters, missing global npm/CLI tools, cache permission issues, or a missing offline-safe env var (e.g. UV_PYTHON) that we can patch onto the existing Docker image in 45s!"
+    )
+    plan = _ask_agent_fast(prompt, _AGENT_LIVE_RESCUE_SCHEMA, timeout_sec=65)
+    if not isinstance(plan, dict):
+        return "skip", [], [], {}, ""
+
+    verdict = str(plan.get("verdict") or "").strip()
+    reason = str(plan.get("reason") or "").strip()
+    if verdict == "infeasible":
+        return "infeasible", [], [], {}, reason
+    if verdict != "repairable":
+        return "skip", [], [], {}, reason
+
+    apt_pkgs = [str(p).strip() for p in (plan.get("apt_packages") or [])[:8] if _SAFE_APT_PKG_RE.match(str(p).strip())]
+    pip_pkgs = [str(p).strip() for p in (plan.get("pip_packages") or [])[:10] if _SAFE_PIP_PKG_RE.match(str(p).strip())]
+    npm_pkgs = [str(p).strip() for p in (plan.get("npm_global_packages") or [])[:6] if _SAFE_NPM_PKG_RE.match(str(p).strip())]
+    warm_cmds = _sanitize_agent_warm_cmds(plan.get("extra_prewarm_cmds"), max_cmds=4)
+    safe_env = _sanitize_agent_env(plan.get("offline_safe_env"), max_items=6)
+
+    ms = mirror_settings()
+    pypi_idx = ms.get("pypi_index") or "https://pypi.org/simple"
+    npm_reg = ms.get("npm_registry") or "https://registry.npmjs.org"
+    cmds: list[str] = []
+    if pip_pkgs:
+        pip_q = " ".join(shlex.quote(p) for p in pip_pkgs)
+        cmds.append(
+            f"mkdir -p /opt/wheels && PIP_NO_INDEX=0 timeout 120 python3 -m pip download -d /opt/wheels -i {shlex.quote(pypi_idx)} {pip_q} && "
+            f"(UV_OFFLINE=0 PIP_NO_INDEX=0 uv pip install --system --find-links /opt/wheels {pip_q} || "
+            f"PIP_NO_INDEX=0 python3 -m pip install --no-index --find-links=/opt/wheels {pip_q} || true)"
+        )
+    if npm_pkgs:
+        npm_q = " ".join(shlex.quote(p) for p in npm_pkgs)
+        cmds.append(f"NPM_CONFIG_OFFLINE=false npm_config_offline=false timeout 120 npm install -g --registry={shlex.quote(npm_reg)} {npm_q}")
+    cmds.extend(warm_cmds)
+    if not (apt_pkgs or cmds or safe_env):
+        return "skip", [], [], {}, reason
+    return "repairable", apt_pkgs, cmds[:6], safe_env, f"agent_eval_rescue: {reason[:160]}"
+
+
 def try_inline_eval_hot_repair(
     task_dir: Path, side: str, trial_dir: Path, jobs: Path, *, trial_started_at: float = 0.0,
 ) -> bool:
     """ci-bench-test v2 inline single-task hot-repair inside `eval` (30-90s, 0 round-trip to model-build/image-build).
 
     When `nop` or `oracle` hits a deterministic missing offline dependency (Go submodule, Cargo crate,
-    Python wheel/uv cache, pnpm store tarball, or Ubuntu `-dev` package), patches the existing `hardci-gha:<tag>`
-    in-place under a per-tag file lock, updates `environment.lock.json` + `workflow-build/status.json` digest,
-    and returns True so `execute_locked` immediately re-runs ONLY the failed side in the same eval slot.
+    Python wheel/uv cache, pnpm store tarball, or Ubuntu `-dev` package) OR Stage-3 Agent Eval Hot-Rescue
+    identifies a container-fixable issue, patches the existing `hardci-gha:<tag>` in-place under a per-tag
+    file lock, updates `environment.lock.json` + `workflow-build/status.json` digest, and returns True.
     """
     if os.environ.get("CWCI_INLINE_EVAL_HOT_REPAIR", "1").strip().lower() in ("0", "false", "no"):
         return False
@@ -9510,9 +9668,6 @@ def try_inline_eval_hot_repair(
         ci_log = ci_log_p.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return False
-    apts, cmds, reason = _deterministic_missing_dep_repair(ci_log)
-    if not apts and not cmds:
-        return False
 
     cfg = read(lock_p)
     tag = str(cfg.get("image_tag") or "")
@@ -9522,13 +9677,29 @@ def try_inline_eval_hot_repair(
     if not (tag.startswith("hardci-gha:") and repo and wrong and right):
         return False
 
-    hist_p = jobs.parent.parent / "_inline_hot_repairs.json"
-    max_rounds = int(os.environ.get("CWCI_INLINE_EVAL_MAX_HOT_REPAIRS", "2") or 2)
-    sig = hashlib.sha256(json.dumps({"apts": apts, "cmds": cmds}, sort_keys=True).encode()).hexdigest()[:16]
-
     build_dir = auditor.STORE / "builds" / repo.replace("/", "__") / f"{wrong}..{right}"
     status_p = build_dir / "workflow-build" / "status.json"
     source_git = build_dir / "source.git"
+
+    apts, cmds, reason = _deterministic_missing_dep_repair(ci_log)
+    extra_env: dict[str, str] = {}
+    used_agent_plan = False
+
+    hist_p = jobs.parent.parent / "_inline_hot_repairs.json"
+    _th_rounds: int | None = None
+    try:
+        _th_p = auditor.STORE / "throttle.json"
+        if _th_p.is_file():
+            _th_d = read(_th_p) or {}
+            if "inline_eval_max_hot_repairs" in _th_d and _th_d.get("inline_eval_max_hot_repairs") is not None:
+                _th_rounds = int(_th_d.get("inline_eval_max_hot_repairs"))
+    except Exception:
+        _th_rounds = None
+    max_rounds = (
+        max(1, _th_rounds)
+        if _th_rounds is not None and _th_rounds > 0
+        else int(os.environ.get("CWCI_INLINE_EVAL_MAX_HOT_REPAIRS", "2") or 2)
+    )
 
     safe_tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", tag)
     tag_lock_p = Path(tempfile.gettempdir()) / f"cwci-inline-hotrepair-{safe_tag}.lock"
@@ -9544,7 +9715,32 @@ def try_inline_eval_hot_repair(
         rounds: list[dict[str, Any]] = list(hist.get("rounds") or [])
         if trial_started_at > 0 and any(float(r.get("ts") or 0) >= trial_started_at for r in rounds):
             return True
-        if len(rounds) >= max_rounds or any(r.get("sig") == sig for r in rounds):
+        if len(rounds) >= max_rounds:
+            return False
+        if not apts and not cmds:
+            ag_verdict, apts, cmds, extra_env, reason = _agent_eval_hot_repair_plan(
+                repo=repo, wrong=wrong, right=right, side=side, ci_log=ci_log, build_dir=build_dir,
+            )
+            used_agent_plan = True
+            if ag_verdict == "infeasible":
+                if status_p.is_file():
+                    try:
+                        with (build_dir / "image-build.lock").open("a") as build_lock:
+                            fcntl.flock(build_lock, fcntl.LOCK_EX)
+                            cur_st = read(status_p) if status_p.is_file() else {}
+                            if cur_st.get("state") == "image_ready":
+                                cur_st["state"] = "filtered_out"
+                                cur_st["gha_prefiltered_v6"] = True
+                                cur_st["reason"] = f"agent_eval_infeasible ({side}): {reason[:220]}"
+                                cur_st["updated"] = time.time()
+                                save(status_p, cur_st)
+                    except Exception:
+                        pass
+                return False
+            if not apts and not cmds and not extra_env:
+                return False
+        sig = hashlib.sha256(json.dumps({"apts": apts, "cmds": cmds, "env": extra_env}, sort_keys=True).encode()).hexdigest()[:16]
+        if any(r.get("sig") == sig for r in rounds):
             return False
         tmp_tar_dir = Path(tempfile.mkdtemp(prefix="cwci_hotrep_tars_"))
         try:
@@ -9569,10 +9765,10 @@ def try_inline_eval_hot_repair(
                 "verify_pip_requirements": _missing_pip_requirements(ci_log),
                 "extra_apt_packages": apts,
                 "extra_build_cmds": cmds,
-                "extra_env": {},
+                "extra_env": extra_env,
             }
             with (jobs / (side + ".log")).open("a", encoding="utf-8") as log_f:
-                log_f.write(f"[cwci-inline-hot-repair] side={side} tag={tag} reason={reason}\n")
+                log_f.write(f"[cwci-inline-hot-repair] side={side} tag={tag} agent={used_agent_plan} reason={reason}\n")
                 log_f.flush()
                 new_id = build_gha_incremental_overlay(
                     row_stub, fault_tar, tag, tag, thin_spec, log_f, timeout_sec=360,
