@@ -1193,7 +1193,7 @@ def _try_agent_live_container_rescue(
         "    UV_OFFLINE=1 PIP_NO_INDEX=1 GOPROXY=file:///go/pkg/mod/cache/download GOSUMDB=off GOTOOLCHAIN=local \\",
         "    UV_CACHE_DIR=/opt/eco-cache/uv UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python UV_FIND_LINKS=/opt/wheels PIP_FIND_LINKS=/opt/wheels \\",
         f"    MONGOMS_DOWNLOAD_DIR=/root/.cache/mongodb-binaries XDG_DATA_HOME=/_rec/xdg timeout {int(runner_wf_timeout)} /_rec/rs/Runner.Client \\",
-        "    -C /_rec/repo -W \"$_wf_f\" -P ci-runner=-self-hosted --parallel 1 \\",
+        "    -C /_rec/repo -W \"$_wf_f\" -P ci-runner=-self-hosted -P ubuntu-latest=-self-hosted -P ubuntu-24.04=-self-hosted -P ubuntu-22.04=-self-hosted -P ubuntu-20.04=-self-hosted --parallel 1 \\",
         f"    --repository {shlex.quote(row['repository'])} -s GITHUB_TOKEN=ghs_offline_dummy_cwci \"${{LAS_ARGS[@]}}\" \\",
         "    --local-repository actions/checkout@v4=/_cwci_rt/mirrors/actions/actions__checkout__v4 \\",
         "    --local-repository actions/upload-artifact@v4=/_cwci_rt/mirrors/actions/actions__upload-artifact__v4 \\",
@@ -1528,7 +1528,7 @@ def detect_repo_ecosystems(
             order.append(lang)
 
     apt_pkgs = set(_extract_apt_packages_from_workflows(wf_texts))
-    apt_pkgs.update(("locales", "lsof", "psmisc", "rsync"))
+    apt_pkgs.update(("locales", "lsof", "psmisc", "rsync", "ripgrep"))
     if has_cpp or has_rust or has_python:
         apt_pkgs.update(("build-essential", "pkg-config", "file"))
     if has_rust:
@@ -6447,7 +6447,7 @@ CWCI_P2_CURL
       MONGOMS_DOWNLOAD_DIR=/root/.cache/mongodb-binaries XDG_DATA_HOME=/_rec/xdg timeout {int(runner_wf_timeout)} /_rec/rs/Runner.Client \\
       -C /_rec/repo \\
       -W "$_wf_f" \\
-      -P ci-runner=-self-hosted \\
+      -P ci-runner=-self-hosted -P ubuntu-latest=-self-hosted -P ubuntu-24.04=-self-hosted -P ubuntu-22.04=-self-hosted -P ubuntu-20.04=-self-hosted \\
       --parallel 1 \\
       --repository {shlex.quote(row['repository'])} \\
       -s GITHUB_TOKEN=ghs_offline_dummy_cwci \\
@@ -6623,8 +6623,12 @@ echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitiz
         )
         rc_txt = rc_log_host.read_text(encoding="utf-8", errors="replace") if rc_log_host.is_file() else ""
 
-        # Fail-fast BEFORE expensive sanitize + 15GB `docker commit` + Harbor `nop`/`oracle` if the primary
-        # workflow on `right_sha` (`repair.tar`) already failed online without a repairable missing-lib/tool error.
+        # Fail-fast BEFORE expensive sanitize + 15GB `docker commit` + Harbor `nop`/`oracle` if Phase 2
+        # never executed (`rc_txt` empty when `fast_warm_flag != "1"`) or `right_sha` failed unrepairably.
+        if fast_warm_flag != "1" and not rc_txt.strip():
+            raise RuntimeError(
+                f"transient_record_once_aborted_before_phase2: returncode={rec_res.returncode} (empty rc_out.log; refusing to seal unverified container)"
+            )
         if rc_txt.strip():
             aux_set = set(aux_wfs or ())
             prim_wfs = [w for w in (kept_wfs or ()) if w not in aux_set]
@@ -6873,7 +6877,7 @@ for _wf_f in /_rec/wrong_norm_wf/*.yml /_rec/wrong_norm_wf/*.yaml; do
     timeout {gate_wf_timeout} /_rec/rs/Runner.Client \\
     -C /_rec/wrong_gate \\
     -W "$_wf_f" \\
-    -P ci-runner=-self-hosted \\
+    -P ci-runner=-self-hosted -P ubuntu-latest=-self-hosted -P ubuntu-24.04=-self-hosted -P ubuntu-22.04=-self-hosted -P ubuntu-20.04=-self-hosted \\
     --parallel 1 \\
     --repository {shlex.quote(row['repository'])} \\
     -s GITHUB_TOKEN=ghs_offline_dummy_cwci \\
@@ -6994,7 +6998,7 @@ for _wf_f in /_rec/wrong_norm_wf/*.yml /_rec/wrong_norm_wf/*.yaml; do
     GOPROXY=file:///go/pkg/mod/cache/download GOSUMDB=off GOTOOLCHAIN=local \\
     HUSKY=0 LEFTHOOK=0 RUST_TEST_THREADS=8 CWCI_MAX_NODE_CPUS=8 PYTEST_XDIST_AUTO_NUM_WORKERS=4 \\
     timeout {gate_wf_timeout} /_rec/rs/Runner.Client \\
-    -C /_rec/wrong_gate -W "$_wf_f" -P ci-runner=-self-hosted --parallel 1 \\
+    -C /_rec/wrong_gate -W "$_wf_f" -P ci-runner=-self-hosted -P ubuntu-latest=-self-hosted -P ubuntu-24.04=-self-hosted -P ubuntu-22.04=-self-hosted -P ubuntu-20.04=-self-hosted --parallel 1 \\
     --repository {shlex.quote(row['repository'])} -s GITHUB_TOKEN=ghs_offline_dummy_cwci \\
     --local-repository actions/checkout@v4=/_cwci_rt/mirrors/actions/actions__checkout__v4 \\
     --local-repository actions/upload-artifact@v4=/_cwci_rt/mirrors/actions/actions__upload-artifact__v4 \\
@@ -7183,7 +7187,7 @@ for _wf_f in /_rec/wrong_norm_wf/*.yml /_rec/wrong_norm_wf/*.yaml; do
     GOPROXY=file:///go/pkg/mod/cache/download GOSUMDB=off GOTOOLCHAIN=local \\
     HUSKY=0 LEFTHOOK=0 RUST_TEST_THREADS=4 CWCI_MAX_NODE_CPUS=8 PYTEST_XDIST_AUTO_NUM_WORKERS=4 \\
     timeout {right_wf_timeout} /_rec/rs/Runner.Client \\
-    -C /_rec/right_gate -W "$_wf_f" -P ci-runner=-self-hosted --parallel 1 \\
+    -C /_rec/right_gate -W "$_wf_f" -P ci-runner=-self-hosted -P ubuntu-latest=-self-hosted -P ubuntu-24.04=-self-hosted -P ubuntu-22.04=-self-hosted -P ubuntu-20.04=-self-hosted --parallel 1 \\
     --repository {shlex.quote(row['repository'])} -s GITHUB_TOKEN=ghs_offline_dummy_cwci \\
     "${{RG_LAS_ARGS[@]}}" \\
     --local-repository actions/checkout@v4=/_cwci_rt/mirrors/actions/actions__checkout__v4 \\
