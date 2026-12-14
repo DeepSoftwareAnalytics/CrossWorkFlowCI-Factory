@@ -1,0 +1,1594 @@
+diff --git a/lib/spack/spack/binary_distribution.py b/lib/spack/spack/binary_distribution.py
+index fa13d3b..2961708 100644
+--- a/lib/spack/spack/binary_distribution.py
++++ b/lib/spack/spack/binary_distribution.py
+@@ -72,7 +72,7 @@ import spack.util.spack_json as sjson
+ import spack.util.spack_yaml as syaml
+ import spack.util.url as url_util
+ import spack.util.web as web_util
+-from spack import relocate, traverse
++from spack import relocate, relocate_windows, traverse
+ from spack.oci.image import (
+     Digest,
+     ImageReference,
+@@ -2112,7 +2112,9 @@ def relocate_package(spec: spack.spec.Spec) -> None:
+     elif "elf" in platform.binary_formats:
+         relocate.relocate_elf_binaries(binaries, prefix_to_prefix, rpath_transform)
+     elif "pe" in platform.binary_formats and spec.name != "compiler-wrapper":
+-        relocate.relocate_windows_binaries(binaries, spec, prefix_to_prefix, sfn_prefix_to_prefix)
++        relocate_windows.relocate_windows_binaries(
++            binaries, spec, prefix_to_prefix, sfn_prefix_to_prefix
++        )
+ 
+     relocate.relocate_links(links, prefix_to_prefix)
+     relocate.relocate_text(textfiles, prefix_to_prefix)
+diff --git a/lib/spack/spack/bootstrap/__init__.py b/lib/spack/spack/bootstrap/__init__.py
+index d2e042c..bd5532f 100644
+--- a/lib/spack/spack/bootstrap/__init__.py
++++ b/lib/spack/spack/bootstrap/__init__.py
+@@ -10,6 +10,7 @@ from .core import (
+     ensure_core_dependencies,
+     ensure_gpg_in_path_or_raise,
+     ensure_msvc_compiler_wrappers_or_raise,
++    ensure_msvc_relocate_executable,
+     ensure_msvc_relocate_or_raise,
+     ensure_patchelf_in_path_or_raise,
+     ensure_winsdk_external_or_raise,
+@@ -28,6 +29,7 @@ __all__ = [
+     "ensure_patchelf_in_path_or_raise",
+     "ensure_winsdk_external_or_raise",
+     "ensure_msvc_compiler_wrappers_or_raise",
++    "ensure_msvc_relocate_executable",
+     "ensure_msvc_relocate_or_raise",
+     "is_bootstrapping",
+     "status_message",
+diff --git a/lib/spack/spack/bootstrap/_common.py b/lib/spack/spack/bootstrap/_common.py
+index 9748f7a..096010c 100644
+--- a/lib/spack/spack/bootstrap/_common.py
++++ b/lib/spack/spack/bootstrap/_common.py
+@@ -207,7 +207,7 @@ def _executables_in_store(
+             searchable_paths = (
+                 [str(x) for x in prefix.glob("**") if x.is_dir()]
+                 if sys.platform == "win32"
+-                else [concrete_spec.prefix.bin]
++                else [str(concrete_spec.prefix.bin)]
+             )
+             command = spack.util.executable.which(*executables, path=searchable_paths)
+             if command:
+diff --git a/lib/spack/spack/bootstrap/core.py b/lib/spack/spack/bootstrap/core.py
+index 7e5f10e..c07732c 100644
+--- a/lib/spack/spack/bootstrap/core.py
++++ b/lib/spack/spack/bootstrap/core.py
+@@ -37,6 +37,7 @@ import spack.detection
+ import spack.error
+ import spack.installer_dispatch
+ import spack.mirrors.mirror
++import spack.relocate_windows
+ import spack.repo
+ import spack.spec
+ import spack.store
+@@ -56,7 +57,7 @@ from ._common import (
+     _try_import_from_store,
+ )
+ from .clingo import ClingoBootstrapConcretizer
+-from .config import spec_for_current_python
++from .config import ensure_bootstrap_configuration, spec_for_current_python
+ 
+ #: Name of the file containing metadata about the bootstrapping source
+ METADATA_YAML_FILENAME = "metadata.yaml"
+@@ -507,18 +508,41 @@ def msvc_compiler_wrapper_root_spec() -> str:
+     return _root_spec("compiler-wrapper@1.0")
+ 
+ 
+-def ensure_msvc_compiler_wrappers_or_raise() -> None:
++def ensure_msvc_compiler_wrappers_or_raise() -> spack.util.executable.Executable:
+     return ensure_executables_in_path_or_raise(
+         executables=["cl"], abstract_spec=msvc_compiler_wrapper_root_spec()
+     )
+ 
+ 
+-def ensure_msvc_relocate_or_raise() -> None:
++def ensure_msvc_relocate_or_raise() -> spack.util.executable.Executable:
+     return ensure_executables_in_path_or_raise(
+         executables=["relocate.exe"], abstract_spec=msvc_compiler_wrapper_root_spec()
+     )
+ 
+ 
++def ensure_msvc_relocate_executable() -> spack.util.executable.Executable:
++    """Bootstrap the MSVC compiler wrapper if needed and return its relocate utility,
++    with the wrapper's run environment attached."""
++    with ensure_bootstrap_configuration():
++        # ensure_msvc_relocate_or_raise() may hand back a bare relocate.exe found
++        # via a PATH search, with no MSVC environment attached (see the early
++        # return in ensure_executables_in_path_or_raise). relocate.exe needs the
++        # vcvars-derived INCLUDE/LIB/PATH to find msvc utils (link.exe, lib.exe,
++        # dumpbin.exe, ...), so don't trust its return value: look up the
++        # concrete compiler-wrapper spec ourselves and always attach its
++        # environment, the same way setup_relocate_run does.
++        ensure_msvc_relocate_or_raise()
++        wrapper_spec = next(
++            iter(spack.store.STORE.db.query_local("compiler-wrapper", installed=True)), None
++        )
++        if not wrapper_spec:
++            raise RuntimeError(
++                "Failed to bootstrap the MSVC compiler wrapper: no compiler-wrapper spec "
++                "found in the bootstrap store after bootstrapping relocate.exe"
++            )
++        return spack.relocate_windows.setup_relocate_run(wrapper_spec)
++
++
+ def patchelf_root_spec() -> str:
+     """Return the root spec used to bootstrap patchelf"""
+     # 0.13.1 is the last version not to require C++17.
+diff --git a/lib/spack/spack/hooks/windows_runtime_linkage.py b/lib/spack/spack/hooks/windows_runtime_linkage.py
+index 12da378..cbf11e4 100644
+--- a/lib/spack/spack/hooks/windows_runtime_linkage.py
++++ b/lib/spack/spack/hooks/windows_runtime_linkage.py
+@@ -3,7 +3,7 @@
+ # SPDX-License-Identifier: (Apache-2.0 OR MIT)
+ import sys
+ 
+-import spack.relocate
++import spack.relocate_windows
+ 
+ 
+ def post_install(spec, explicit=None):
+@@ -17,6 +17,6 @@ def post_install(spec, explicit=None):
+     # available; otherwise it installs a placeholder and we fall back to the symlink-based
+     # simulated rpath.
+     if spec["compiler-wrapper"].package.has_code:
+-        spack.relocate.relocate_win_rpath(spec)
++        spack.relocate_windows.relocate_win_rpath(spec)
+     else:
+         spec.package.windows_establish_runtime_linkage()
+diff --git a/lib/spack/spack/relocate.py b/lib/spack/spack/relocate.py
+index 3c5ee55..0764c14 100644
+--- a/lib/spack/spack/relocate.py
++++ b/lib/spack/spack/relocate.py
+@@ -2,7 +2,6 @@
+ #
+ # SPDX-License-Identifier: (Apache-2.0 OR MIT)
+ import collections
+-import ctypes
+ import itertools
+ import os
+ import re
+@@ -13,27 +12,17 @@ from typing import IO, Dict, Iterable, List, Optional
+ import spack.vendor.macholib.mach_o
+ import spack.vendor.macholib.MachO
+ 
+-import spack.error
+-import spack.spec
+ import spack.store
+-import spack.user_environment
+ import spack.util.elf as elf
+ import spack.util.executable as executable
+ import spack.util.filesystem as fs
+ import spack.util.lang
+ from spack.util import elf, executable, tty
+-from spack.util.environment import EnvironmentModifications
+ from spack.util.filesystem import readlink, symlink
+ from spack.util.lang import memoized
+ 
+ from .relocate_text import BinaryFilePrefixReplacer, PrefixToPrefix, TextFilePrefixReplacer
+ 
+-if sys.platform == "win32":
+-    import ctypes.wintypes
+-
+-
+-WRAPPER_NAME_LEN = 143
+-
+ 
+ @memoized
+ def _patchelf() -> Optional[executable.Executable]:
+@@ -47,428 +36,19 @@ def _patchelf() -> Optional[executable.Executable]:
+         return spack.bootstrap.ensure_patchelf_in_path_or_raise()
+ 
+ 
+-def _decode_macho_data(bytestring):
+-    return bytestring.rstrip(b"\x00").decode("ascii")
+-
+-
+-def setup_relocate_run(wrapper_spec) -> executable.Executable:
+-    """Establishes environment neccesary to run the relocate utility, returns the
+-    executable with the properly established environment."""
+-    relocate_exe = executable.Executable(str(wrapper_spec.package.bin_dir() / "relocate.exe"))  # type: ignore
+-    # get msvc context from wrapper - needed for finding msvc utils during relocate run
+-    relocate_exe.add_default_envmod(
+-        spack.user_environment.environment_modifications_for_specs(
+-            wrapper_spec, set_package_py_globals=False
+-        )
+-    )
+-    return relocate_exe
+-
+-
+ def bootstrap_relocate() -> executable.Executable:
+     """Bootstraps and returns an executable reference to the Windows compiler
+-    wrappers relocate utility"""
+-    import spack.bootstrap as bootstrapper
+-
+-    with bootstrapper.ensure_bootstrap_configuration():
+-        # ensure_msvc_relocate_or_raise() may hand back a bare relocate.exe found
+-        # via a PATH search, with no MSVC environment attached (see the early
+-        # return in ensure_executables_in_path_or_raise). relocate.exe needs the
+-        # vcvars-derived INCLUDE/LIB/PATH to find msvc utils (link.exe, lib.exe,
+-        # dumpbin.exe, ...), so don't trust its return value: look up the
+-        # concrete compiler-wrapper spec ourselves and always attach its
+-        # environment, the same way setup_relocate_run does.
+-        bootstrapper.ensure_msvc_relocate_or_raise()
+-        wrapper_spec = next(
+-            iter(spack.store.STORE.db.query_local("compiler-wrapper", installed=True)), None
+-        )
+-        if not wrapper_spec:
+-            raise RuntimeError(
+-                "Failed to bootstrap the MSVC compiler wrapper: no compiler-wrapper spec "
+-                "found in the bootstrap store after bootstrapping relocate.exe"
+-            )
+-        return setup_relocate_run(wrapper_spec)
+-
+-
+-def relocate(spec=None) -> executable.Executable:
+-    """Relocate binaries for 'spec' on Windows."""
+-    wrapper_spec = None
+-    if spec:
+-        try:
+-            wrapper_spec = spec["compiler-wrapper"]
+-        except KeyError:
+-            pass
+-    if not wrapper_spec:
+-        # We need to bootstrap
+-        return bootstrap_relocate()
+-    return setup_relocate_run(wrapper_spec)
+-
+-
+-def apply_pe_relocations(
+-    pe_targets: Iterable[str],
+-    coff_for_target: Dict[str, str],
+-    reloc_exe: executable.Executable,
+-    ev: EnvironmentModifications,
+-    **reloc_kwargs,
+-) -> None:
+-    """Invoke the compiler wrapper's relocate executable on each PE target (dll or
+-    exe). PE files may or may not export symbols (most exes and plugin dlls do not),
+-    but references to other PE files inside them still need relocating either way.
+-    If ``coff_for_target`` has an import library recorded for a given target, it's
+-    passed along via ``--coff`` so the wrapper regenerates its exports to point at
+-    the relocated import library.
+-    """
+-    for pe in pe_targets:
+-        args = ["--pe", pe]
+-        args.append("--full")
+-        if pe in coff_for_target:
+-            args.extend(["--coff", coff_for_target[pe]])
+-        reloc_exe(*args, extra_env=ev, **reloc_kwargs)
+-
+-
+-def _prefix_matcher(prefixes: Dict[str, str]):
+-    """Build a (regex, lookup) pair for matching Windows path prefixes.
+-
+-    Windows paths are case insensitive, and the compiler wrapper hands back paths in
+-    whatever casing the linker recorded - 8.3 short names in particular always come
+-    back from ``GetShortPathNameW`` in upper case. So the match has to be case
+-    insensitive, and because ``match.group()`` returns text in the *subject's* casing
+-    rather than the dict key's, the resulting prefix has to be looked up through a
+-    case folded map.
+-
+-    Prefixes are sorted longest first so that ``C:\\opt\\pkg`` wins over ``C:\\opt``,
+-    matching the behavior of :func:`_macho_find_paths`.
+-    """
+-    ordered = sorted(prefixes, key=len, reverse=True)
+-    regex = re.compile("|".join(re.escape(p) for p in ordered), re.IGNORECASE)
+-    lookup = {p.lower(): prefixes[p] for p in ordered}
+-    return regex, lookup
+-
+-
+-def _import_lib_targets(
+-    targets: List[str],
+-    all_prefixes: Dict[str, str],
+-    reloc_exe: Optional[executable.Executable] = None,
+-    stage: Optional[bool] = False,
+-) -> Dict[str, str]:
+-    """Match each import library's referenced DLL against ``all_prefixes`` (old
+-    prefix -> new prefix, including any SFN forms) for the buildcache
+-    or a straightforward stage -> install prefix mapping for the stage.
+-    Returns a mapping from the DLL's new absolute path to the import library's
+-    new absolute path, for use as the ``--coff`` argument when relocating that DLL/exe.
+-    """
+-    if not all_prefixes:
+-        # An empty alternation compiles to a regex that matches everything with an
+-        # empty match, which would map every DLL onto the "" prefix.
+-        tty.debug("No prefixes to relocate, skipping import library association...")
+-        return {}
+-    libs = [t for t in targets if t.lower().endswith(".lib")]
+-    regex, prefix_lookup = _prefix_matcher(all_prefixes)
+-    coff_for_target: Dict[str, str] = {}
+-    for lib in libs:
+-        # we relocate exes and dlls, import libraries are regenerated
+-        # with a new dll pointer from the existing import library
+-        # static .libs are ignored (.lib is any coff library on Windows,
+-        # which covers both import and static libraries)
+-        # Dlls have no references to their import libraries
+-        # but import libraries reference dlls, so although
+-        # the DLLs are our "relocation targets" we drive that
+-        # via import libs to determine the proper association
+-        if verify_import_lib(lib, reloc_exe=reloc_exe):
+-            dll_path = get_importlib_target(lib, reloc_exe=reloc_exe)
+-            # The wrapper pads the DLL path it stores in the import library out to a
+-            # fixed width with path separators; normpath collapses that padding back
+-            # into the real path.
+-            norm_dll_path = os.path.normpath(dll_path) if dll_path else ""
+-            # The wrapper always records an absolute path, so a bare DLL name (or none)
+-            # means the library was linked without it.
+-            if not os.path.dirname(norm_dll_path):
+-                tty.warn(
+-                    f"Import lib {lib} was not linked by Spack's compiler wrapper, "
+-                    "skipping relocation..."
+-                )
+-                continue
+-            # matches prefix component in dll_path inside import library
+-            # which is the absolute path to the dll the import library corresponds to
+-            # on the machine/stage where this import library was built
+-            match = regex.match(norm_dll_path)
+-            if match:
+-                old_root = match.group()
+-                new_root = prefix_lookup[old_root.lower()]
+-                if stage:
+-                    new_dll_path = new_root
+-                else:
+-                    dll_name = os.path.relpath(norm_dll_path, old_root)
+-                    new_dll_path = os.path.join(new_root, dll_name)
+-                coff_for_target[new_dll_path] = lib
+-            else:
+-                tty.warn(
+-                    f"Import lib: {lib} does not reference a DLL "
+-                    "in this prefix, skipping relocation...\n"
+-                    f"Prefixes failed to map: {all_prefixes}"
+-                )
+-    return coff_for_target
+-
+-
+-def _check_wrapper_can_record(pe_targets: List[str], spec: spack.spec.Spec) -> None:
+-    """Fail loudly when the wrapper has no way to store a PE's path.
+-
+-    Relocation works by rewriting the absolute paths the wrapper baked into each PE, so
+-    a path it could not record in the first place leaves that binary pointing somewhere
+-    wrong. That surfaces as a load failure long after the install, so catch it here
+-    instead of shipping binaries with unresolvable DLL references.
+-    """
+-    too_long = [pe for pe in pe_targets if len(pe) > WRAPPER_NAME_LEN]
+-    if not too_long:
+-        return
+-    # Only probe the filesystem once we know something actually needs the fallback.
+-    if fs.short_filenames_enabled(str(spec.prefix)):
+-        return
+-    listed = "\n  ".join(too_long[:5])
+-    remaining = len(too_long) - 5
+-    if remaining > 0:
+-        listed += f"\n  ... and {remaining} more"
+-    raise WindowsPathTooLongError(
+-        f"Cannot relocate {spec.name}: {len(too_long)} binaries have paths longer than "
+-        f"the {WRAPPER_NAME_LEN} characters the compiler wrapper can record, and 8.3 "
+-        f"short filenames are not enabled on this volume.",
+-        f"Affected binaries:\n  {listed}\n\n"
+-        f"The install prefix is {len(str(spec.prefix))} characters:\n"
+-        f"  {spec.prefix}\n\n"
+-        "Either shorten the install tree by setting a shorter 'config:install_tree:root',"
+-        " or enable 8.3 short filename creation on this volume by running"
+-        " 'fsutil 8dot3name set 0' from an elevated prompt (this only affects files"
+-        " created afterward, so the package must be reinstalled either way).",
+-    )
+-
+-
+-def relocate_win_rpath(spec):
+-    """Relocates Windows binaries from the stage to the install prefix
+-
+-    When built with the Windows compiler wrappers, all dll references in
+-    binaries are absolute paths to the dll location in the stage.
+-    We need to re-map these to point at the dll's location in the install
+-    tree so the references make sense at runtime.
++    wrappers relocate utility, with the wrapper's run environment attached.
+ 
+-    import libraries and the dlls they define are only associated by
+-    a "dll name" which is impossible to directly resolve after the
+-    dll has been moved to the install tree. Instead we read a resource entry
+-    the compiler wrapper injects into all dlls so we can obtain the association
+-    between a dll's stage location and its install tree location, and remap the
+-    correct dll for the correct import library.
+-    """
+-    dlls = fs.find(spec.prefix, "*.dll")
+-    exes = fs.find(spec.prefix, "*.exe")
+-    libs = fs.find(spec.prefix, "*.lib")
+-    pes = dlls + exes
+-    targets = pes + libs
+-    pe_stage_to_prefix = {}
+-    # map all PE (dll,exe) prefix locations to the stage
+-    for pe in pes:
+-        # we don't want to update the rpath to symlinked files
+-        if fs.islink(pe):
+-            continue
+-        # location of PE file at link time (in stage)
+-        # is baked into PE file as a resource
+-        # extract it
+-        stage_pe_loc = extract_spack_id_from_win_pe(pe)
+-        if stage_pe_loc:
+-            norm_stage_pe_loc = os.path.normpath(stage_pe_loc)
+-            pe_stage_to_prefix[norm_stage_pe_loc] = pe
+-        elif pe_has_exports(pe):
+-            # The wrapper tags every PE it links, so an untagged PE that others can
+-            # link against was built without it.
+-            tty.warn(f"{pe} exports symbols but was not linked by Spack's compiler wrapper")
+-    relocate_windows_binaries(targets, spec, pe_stage_to_prefix, stage=True)
+-
+-
+-def relocate_windows_binaries(
+-    targets,
+-    spec: spack.spec.Spec,
+-    prefixes: Dict[str, str],
+-    sfn_prefixes: Optional[Dict[str, str]] = None,
+-    stage: Optional[bool] = False,
+-):
+-    """Relocate Windows PE binaries based on the mappings of "prefixes" and "sfn_prefixes"
+-    "prefixes" and "sfn_prefixes" provide mappings from one tree to another. This method
+-    parses the Windows binaries via the relocate feature of the compiler wrapper and
+-    remaps any dll references.
+-    """
+-    pe_targets = [t for t in targets if t.lower().endswith((".dll", ".exe"))]
+-    # Import libraries may reference their DLL by an 8.3 short filename (SFN) if the
+-    # build host truncated the path. We can't expand such a path back to its long
+-    # form here, since the old prefix no longer exists on this host, so instead we
+-    # also match directly against the SFN form of each old prefix.
+-    all_prefixes = {**prefixes, **(sfn_prefixes or {})}
+-    if not pe_targets or not all_prefixes:
+-        tty.debug(f"Nothing to relocate for {spec.name}, skipping PE relocation...")
+-        return
+-    _check_wrapper_can_record(pe_targets, spec)
+-    # Resolving relocate.exe means either querying the spec or bootstrapping the
+-    # wrapper, so do it once here rather than once per import library.
+-    reloc_exe = relocate(spec)
+-    coff_for_target = _import_lib_targets(targets, all_prefixes, reloc_exe=reloc_exe, stage=stage)
+-    relocate_pe(all_prefixes, pe_targets, coff_for_target, spec, reloc_exe=reloc_exe)
+-
+-
+-def relocate_pe(
+-    prefix_mapping,
+-    pe_targets,
+-    coff_mapping,
+-    spec,
+-    reloc_exe: Optional[executable.Executable] = None,
+-):
+-    if reloc_exe is None:
+-        reloc_exe = relocate(spec)
+-    ev = EnvironmentModifications()
+-    # The wrapper splits this on os.pathsep and then on "|", and strips any padding
+-    # from both halves of each pair, so the paths we hand it must be unpadded.
+-    ev.set_path("SPACK_RELOCATE_PATH", ["|".join((k, v)) for k, v in prefix_mapping.items()])
+-    ev.set("SPACK_INSTALL_PREFIX", spack.store.STORE.layout.root)
+-    ev.set("SPACK_DEBUG_WRAPPER", "ON")
+-    apply_pe_relocations(pe_targets, coff_mapping, reloc_exe, ev, fail_on_error=True)
+-
+-
+-def extract_spack_id_from_win_pe(lib: str) -> Optional[str]:
+-    """Extracts the string ID spack of type spackresource from the
+-    string table in a given dll
+-
+-    The value the compiler wrapper stores here is the absolute path of the PE file at
+-    link time, padded out to the wrapper's fixed name width with path separators.
+-    It is returned as-is; ``os.path.normpath`` collapses the padding.
+-
+-    Arguments:
+-        lib: the dll to extract the string resource from
+-    Returns the resource of type SPACKRESOURCE with id spack, or None if the file
+-    cannot be loaded or carries no such resource.
+-    """
+-    if not sys.platform == "win32":
+-        return None
+-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+-
+-    LOAD_LIBRARY_AS_DATAFILE = 0x00000002
+-    kernel32.LoadLibraryExW.restype = ctypes.wintypes.HMODULE
+-    kernel32.LoadLibraryExW.argtypes = [
+-        ctypes.wintypes.LPCWSTR,
+-        ctypes.wintypes.HANDLE,
+-        ctypes.wintypes.DWORD,
+-    ]
+-
+-    kernel32.FreeLibrary.restype = ctypes.wintypes.BOOL
+-    kernel32.FreeLibrary.argtypes = [ctypes.wintypes.HMODULE]
+-
+-    kernel32.FindResourceW.restype = ctypes.wintypes.HRSRC
+-    kernel32.FindResourceW.argtypes = [
+-        ctypes.wintypes.HMODULE,
+-        ctypes.wintypes.LPCWSTR,
+-        ctypes.wintypes.LPCWSTR,
+-    ]
+-
+-    kernel32.LoadResource.restype = ctypes.wintypes.HGLOBAL
+-    kernel32.LoadResource.argtypes = [ctypes.wintypes.HMODULE, ctypes.wintypes.HRSRC]
+-
+-    kernel32.LockResource.restype = ctypes.wintypes.LPVOID
+-    kernel32.LockResource.argtypes = [ctypes.wintypes.HGLOBAL]
+-
+-    kernel32.SizeofResource.restype = ctypes.wintypes.DWORD
+-    kernel32.SizeofResource.argtypes = [ctypes.wintypes.HMODULE, ctypes.wintypes.HRSRC]
+-
+-    RESOURCE_ID = "spack"
+-    RESOURCE_TYPE = "SPACKRESOURCE"
+-    module_handle = kernel32.LoadLibraryExW(lib, None, LOAD_LIBRARY_AS_DATAFILE)
+-    if not module_handle:
+-        # nothing to free, LoadLibraryExW handed back a null handle
+-        tty.debug(f"Unable to acquire handle for {lib}: {ctypes.get_last_error()}")
+-        return None
+-
+-    try:
+-        res_info_handle = kernel32.FindResourceW(module_handle, RESOURCE_ID, RESOURCE_TYPE)
+-        if not res_info_handle:
+-            tty.debug(
+-                f"Unable to acquire resource info handle for \
+-{lib}:{RESOURCE_ID}:{RESOURCE_TYPE}: {ctypes.get_last_error()}"
+-            )
+-            return None
+-
+-        resource_data_handle = kernel32.LoadResource(module_handle, res_info_handle)
+-        if not resource_data_handle:
+-            tty.debug(
+-                f"Unable to acquire resource {res_info_handle} \
+-handle for {lib}: {ctypes.get_last_error()}"
+-            )
+-            return None
+-
+-        data_pointer = kernel32.LockResource(resource_data_handle)
+-        if not data_pointer:
+-            tty.debug(f"Unable to lock resource data for {lib}: {ctypes.get_last_error()}")
+-            return None
+-
+-        res_size = kernel32.SizeofResource(module_handle, res_info_handle)
+-        if not res_size:
+-            tty.debug(
+-                "Unexpected lack of resource file in Spack based dll, something may be corrupted"
+-            )
+-            return None
+-
+-        raw_id_data = ctypes.string_at(data_pointer, res_size)
+-    finally:
+-        kernel32.FreeLibrary(module_handle)
+-
+-    try:
+-        # strip null terminator
+-        return raw_id_data.decode(encoding="utf-8").strip("\x00")
+-    except UnicodeDecodeError:
+-        tty.debug(f"Spack resource in {lib} is not valid utf-8, ignoring it")
+-        return None
++    Bootstrapping relies on the buildcache machinery, which in turn relocates binaries,
++    so this has to import :mod:`spack.bootstrap` lazily, like :func:`_patchelf` does."""
++    import spack.bootstrap as bootstrapper
+ 
++    return bootstrapper.ensure_msvc_relocate_executable()
+ 
+-def get_importlib_target(
+-    lib, spec=None, reloc_exe: Optional[executable.Executable] = None
+-) -> Optional[str]:
+-    """Extract and return the dll corresponding to the given import library.
+-    Drives the windows compiler wrapper to obtain the DLL for which the given import
+-    library provides the linker interface for.
+ 
+-    The returned path is exactly as the wrapper reports it: an absolute Windows path
+-    padded out to the wrapper's fixed name width. Callers that need to compare it
+-    against real paths should ``os.path.normpath`` it first.
+-    """
+-    if reloc_exe is None:
+-        reloc_exe = relocate(spec)
+-    info = reloc_exe("--coff", lib, "--report", output=str)
+-    if not info:
+-        # An archive with no longnames member reports nothing and still exits 0
+-        return None
+-    regex = re.compile("DLL: (.*)")
+-    match = regex.search(info)
+-    if match:
+-        pe_name = match.group(1).strip("\r")
+-        return pe_name
+-    return None
+-
+-
+-def verify_import_lib(
+-    lib: str, spec=None, reloc_exe: Optional[executable.Executable] = None
+-) -> bool:
+-    """Verifies that a given binary is a windows import library
+-    using the Windows compiler-wrappers 'relocate' feature
+-    Behind the scenes, the binary does some basic inspection of the
+-    structure of the library file provided and discriminates between
+-    import library coff files and true archive coff files. Supports
+-    long and short import library formats.
+-
+-    The wrapper exits 0 for an import library, 1 for a valid archive that is a static
+-    library rather than an import library, and 2 for something it cannot parse.
+-    Only 0 is a valid return in this case.
+-    """
+-    if reloc_exe is None:
+-        reloc_exe = relocate(spec)
+-    out = ""
+-    try:
+-        out = reloc_exe("--coff", lib, "--verify", output=str, error=str, ignore_errors=[1])
+-    except executable.ProcessError:
+-        tty.debug(f"Cannot verify library {lib} as COFF. Failed with output {out}")
+-        return False
+-    return reloc_exe.returncode == 0
++def _decode_macho_data(bytestring):
++    return bytestring.rstrip(b"\x00").decode("ascii")
+ 
+ 
+ def _macho_find_paths(orig_rpaths, deps, idpath, prefix_to_prefix):
+@@ -778,25 +358,6 @@ def is_msvc_magic(f: IO[bytes]) -> bool:
+     return is_pe
+ 
+ 
+-def pe_has_exports(path: str) -> bool:
+-    """Return whether the PE file at ``path`` has an export table."""
+-    try:
+-        with open(path, "rb") as f:
+-            f.seek(0x3C)
+-            (pe_offset,) = struct.unpack("<I", f.read(4))
+-            # The optional header follows the 4 byte signature and 20 byte COFF header.
+-            optional_header = pe_offset + 24
+-            f.seek(optional_header)
+-            (magic,) = struct.unpack("<H", f.read(2))
+-            # NumberOfRvaAndSizes, then the data directories, the first of which is the
+-            # export table's (RVA, size). Its offset differs between PE32 and PE32+.
+-            f.seek(optional_header + (108 if magic == 0x20B else 92))
+-            num_dirs, _, export_size = struct.unpack("<3I", f.read(12))
+-    except (OSError, struct.error):
+-        return False
+-    return num_dirs > 0 and export_size > 0
+-
+-
+ def is_binary(filename: str) -> bool:
+     """Returns true iff a file is likely binary"""
+     with open(filename, "rb") as f:
+@@ -943,8 +504,3 @@ def fixup_macos_rpaths(spec):
+         )
+     else:
+         tty.debug("No rpath fixup needed for " + specname)
+-
+-
+-class WindowsPathTooLongError(spack.error.SpackError):
+-    """A PE's absolute path exceeds what the compiler wrapper can record, and the volume
+-    offers no 8.3 short form to fall back on."""
+diff --git a/lib/spack/spack/relocate_windows.py b/lib/spack/spack/relocate_windows.py
+new file mode 100644
+index 0000000..d866def
+--- /dev/null
++++ b/lib/spack/spack/relocate_windows.py
+@@ -0,0 +1,451 @@
++# Copyright Spack Project Developers. See COPYRIGHT file for details.
++#
++# SPDX-License-Identifier: (Apache-2.0 OR MIT)
++"""Relocation of Windows PE binaries (dlls, exes and import libraries) through the
++relocate utility of the Windows compiler wrapper.
++
++This lives apart from :mod:`spack.relocate` because driving the wrapper requires the
++run environment of the wrapper spec (:mod:`spack.user_environment`), which depends on
++:mod:`spack.build_environment`, which in turn depends on :mod:`spack.relocate`."""
++
++import ctypes
++import os
++import re
++import struct
++import sys
++from typing import Dict, Iterable, List, Optional
++
++import spack.error
++import spack.relocate
++import spack.spec
++import spack.store
++import spack.user_environment
++import spack.util.executable as executable
++import spack.util.filesystem as fs
++from spack.util import tty
++from spack.util.environment import EnvironmentModifications
++
++if sys.platform == "win32":
++    import ctypes.wintypes
++
++
++WRAPPER_NAME_LEN = 143
++
++
++def setup_relocate_run(wrapper_spec) -> executable.Executable:
++    """Establishes environment neccesary to run the relocate utility, returns the
++    executable with the properly established environment."""
++    relocate_exe = executable.Executable(str(wrapper_spec.package.bin_dir() / "relocate.exe"))  # type: ignore
++    # get msvc context from wrapper - needed for finding msvc utils during relocate run
++    relocate_exe.add_default_envmod(
++        spack.user_environment.environment_modifications_for_specs(
++            wrapper_spec, set_package_py_globals=False
++        )
++    )
++    return relocate_exe
++
++
++def relocate(spec=None) -> executable.Executable:
++    """Relocate binaries for 'spec' on Windows."""
++    wrapper_spec = None
++    if spec:
++        try:
++            wrapper_spec = spec["compiler-wrapper"]
++        except KeyError:
++            pass
++    if not wrapper_spec:
++        # We need to bootstrap
++        return spack.relocate.bootstrap_relocate()
++    return setup_relocate_run(wrapper_spec)
++
++
++def apply_pe_relocations(
++    pe_targets: Iterable[str],
++    coff_for_target: Dict[str, str],
++    reloc_exe: executable.Executable,
++    ev: EnvironmentModifications,
++    **reloc_kwargs,
++) -> None:
++    """Invoke the compiler wrapper's relocate executable on each PE target (dll or
++    exe). PE files may or may not export symbols (most exes and plugin dlls do not),
++    but references to other PE files inside them still need relocating either way.
++    If ``coff_for_target`` has an import library recorded for a given target, it's
++    passed along via ``--coff`` so the wrapper regenerates its exports to point at
++    the relocated import library.
++    """
++    for pe in pe_targets:
++        args = ["--pe", pe]
++        args.append("--full")
++        if pe in coff_for_target:
++            args.extend(["--coff", coff_for_target[pe]])
++        reloc_exe(*args, extra_env=ev, **reloc_kwargs)
++
++
++def _prefix_matcher(prefixes: Dict[str, str]):
++    """Build a (regex, lookup) pair for matching Windows path prefixes.
++
++    Windows paths are case insensitive, and the compiler wrapper hands back paths in
++    whatever casing the linker recorded - 8.3 short names in particular always come
++    back from ``GetShortPathNameW`` in upper case. So the match has to be case
++    insensitive, and because ``match.group()`` returns text in the *subject's* casing
++    rather than the dict key's, the resulting prefix has to be looked up through a
++    case folded map.
++
++    Prefixes are sorted longest first so that ``C:\\opt\\pkg`` wins over ``C:\\opt``,
++    matching the behavior of :func:`_macho_find_paths`.
++    """
++    ordered = sorted(prefixes, key=len, reverse=True)
++    regex = re.compile("|".join(re.escape(p) for p in ordered), re.IGNORECASE)
++    lookup = {p.lower(): prefixes[p] for p in ordered}
++    return regex, lookup
++
++
++def _import_lib_targets(
++    targets: List[str],
++    all_prefixes: Dict[str, str],
++    reloc_exe: Optional[executable.Executable] = None,
++    stage: Optional[bool] = False,
++) -> Dict[str, str]:
++    """Match each import library's referenced DLL against ``all_prefixes`` (old
++    prefix -> new prefix, including any SFN forms) for the buildcache
++    or a straightforward stage -> install prefix mapping for the stage.
++    Returns a mapping from the DLL's new absolute path to the import library's
++    new absolute path, for use as the ``--coff`` argument when relocating that DLL/exe.
++    """
++    if not all_prefixes:
++        # An empty alternation compiles to a regex that matches everything with an
++        # empty match, which would map every DLL onto the "" prefix.
++        tty.debug("No prefixes to relocate, skipping import library association...")
++        return {}
++    libs = [t for t in targets if t.lower().endswith(".lib")]
++    regex, prefix_lookup = _prefix_matcher(all_prefixes)
++    coff_for_target: Dict[str, str] = {}
++    for lib in libs:
++        # we relocate exes and dlls, import libraries are regenerated
++        # with a new dll pointer from the existing import library
++        # static .libs are ignored (.lib is any coff library on Windows,
++        # which covers both import and static libraries)
++        # Dlls have no references to their import libraries
++        # but import libraries reference dlls, so although
++        # the DLLs are our "relocation targets" we drive that
++        # via import libs to determine the proper association
++        if verify_import_lib(lib, reloc_exe=reloc_exe):
++            dll_path = get_importlib_target(lib, reloc_exe=reloc_exe)
++            # The wrapper pads the DLL path it stores in the import library out to a
++            # fixed width with path separators; normpath collapses that padding back
++            # into the real path.
++            norm_dll_path = os.path.normpath(dll_path) if dll_path else ""
++            # The wrapper always records an absolute path, so a bare DLL name (or none)
++            # means the library was linked without it.
++            if not os.path.dirname(norm_dll_path):
++                tty.warn(
++                    f"Import lib {lib} was not linked by Spack's compiler wrapper, "
++                    "skipping relocation..."
++                )
++                continue
++            # matches prefix component in dll_path inside import library
++            # which is the absolute path to the dll the import library corresponds to
++            # on the machine/stage where this import library was built
++            match = regex.match(norm_dll_path)
++            if match:
++                old_root = match.group()
++                new_root = prefix_lookup[old_root.lower()]
++                if stage:
++                    new_dll_path = new_root
++                else:
++                    dll_name = os.path.relpath(norm_dll_path, old_root)
++                    new_dll_path = os.path.join(new_root, dll_name)
++                coff_for_target[new_dll_path] = lib
++            else:
++                tty.warn(
++                    f"Import lib: {lib} does not reference a DLL "
++                    "in this prefix, skipping relocation...\n"
++                    f"Prefixes failed to map: {all_prefixes}"
++                )
++    return coff_for_target
++
++
++def _check_wrapper_can_record(pe_targets: List[str], spec: spack.spec.Spec) -> None:
++    """Fail loudly when the wrapper has no way to store a PE's path.
++
++    Relocation works by rewriting the absolute paths the wrapper baked into each PE, so
++    a path it could not record in the first place leaves that binary pointing somewhere
++    wrong. That surfaces as a load failure long after the install, so catch it here
++    instead of shipping binaries with unresolvable DLL references.
++    """
++    too_long = [pe for pe in pe_targets if len(pe) > WRAPPER_NAME_LEN]
++    if not too_long:
++        return
++    # Only probe the filesystem once we know something actually needs the fallback.
++    if fs.short_filenames_enabled(str(spec.prefix)):
++        return
++    listed = "\n  ".join(too_long[:5])
++    remaining = len(too_long) - 5
++    if remaining > 0:
++        listed += f"\n  ... and {remaining} more"
++    raise WindowsPathTooLongError(
++        f"Cannot relocate {spec.name}: {len(too_long)} binaries have paths longer than "
++        f"the {WRAPPER_NAME_LEN} characters the compiler wrapper can record, and 8.3 "
++        f"short filenames are not enabled on this volume.",
++        f"Affected binaries:\n  {listed}\n\n"
++        f"The install prefix is {len(str(spec.prefix))} characters:\n"
++        f"  {spec.prefix}\n\n"
++        "Either shorten the install tree by setting a shorter 'config:install_tree:root',"
++        " or enable 8.3 short filename creation on this volume by running"
++        " 'fsutil 8dot3name set 0' from an elevated prompt (this only affects files"
++        " created afterward, so the package must be reinstalled either way).",
++    )
++
++
++def relocate_win_rpath(spec):
++    """Relocates Windows binaries from the stage to the install prefix
++
++    When built with the Windows compiler wrappers, all dll references in
++    binaries are absolute paths to the dll location in the stage.
++    We need to re-map these to point at the dll's location in the install
++    tree so the references make sense at runtime.
++
++    import libraries and the dlls they define are only associated by
++    a "dll name" which is impossible to directly resolve after the
++    dll has been moved to the install tree. Instead we read a resource entry
++    the compiler wrapper injects into all dlls so we can obtain the association
++    between a dll's stage location and its install tree location, and remap the
++    correct dll for the correct import library.
++    """
++    dlls = fs.find(spec.prefix, "*.dll")
++    exes = fs.find(spec.prefix, "*.exe")
++    libs = fs.find(spec.prefix, "*.lib")
++    pes = dlls + exes
++    targets = pes + libs
++    pe_stage_to_prefix = {}
++    # map all PE (dll,exe) prefix locations to the stage
++    for pe in pes:
++        # we don't want to update the rpath to symlinked files
++        if fs.islink(pe):
++            continue
++        # location of PE file at link time (in stage)
++        # is baked into PE file as a resource
++        # extract it
++        stage_pe_loc = extract_spack_id_from_win_pe(pe)
++        if stage_pe_loc:
++            norm_stage_pe_loc = os.path.normpath(stage_pe_loc)
++            pe_stage_to_prefix[norm_stage_pe_loc] = pe
++        elif pe_has_exports(pe):
++            # The wrapper tags every PE it links, so an untagged PE that others can
++            # link against was built without it.
++            tty.warn(f"{pe} exports symbols but was not linked by Spack's compiler wrapper")
++    relocate_windows_binaries(targets, spec, pe_stage_to_prefix, stage=True)
++
++
++def relocate_windows_binaries(
++    targets,
++    spec: spack.spec.Spec,
++    prefixes: Dict[str, str],
++    sfn_prefixes: Optional[Dict[str, str]] = None,
++    stage: Optional[bool] = False,
++):
++    """Relocate Windows PE binaries based on the mappings of "prefixes" and "sfn_prefixes"
++    "prefixes" and "sfn_prefixes" provide mappings from one tree to another. This method
++    parses the Windows binaries via the relocate feature of the compiler wrapper and
++    remaps any dll references.
++    """
++    pe_targets = [t for t in targets if t.lower().endswith((".dll", ".exe"))]
++    # Import libraries may reference their DLL by an 8.3 short filename (SFN) if the
++    # build host truncated the path. We can't expand such a path back to its long
++    # form here, since the old prefix no longer exists on this host, so instead we
++    # also match directly against the SFN form of each old prefix.
++    all_prefixes = {**prefixes, **(sfn_prefixes or {})}
++    if not pe_targets or not all_prefixes:
++        tty.debug(f"Nothing to relocate for {spec.name}, skipping PE relocation...")
++        return
++    _check_wrapper_can_record(pe_targets, spec)
++    # Resolving relocate.exe means either querying the spec or bootstrapping the
++    # wrapper, so do it once here rather than once per import library.
++    reloc_exe = relocate(spec)
++    coff_for_target = _import_lib_targets(targets, all_prefixes, reloc_exe=reloc_exe, stage=stage)
++    relocate_pe(all_prefixes, pe_targets, coff_for_target, spec, reloc_exe=reloc_exe)
++
++
++def relocate_pe(
++    prefix_mapping,
++    pe_targets,
++    coff_mapping,
++    spec,
++    reloc_exe: Optional[executable.Executable] = None,
++):
++    if reloc_exe is None:
++        reloc_exe = relocate(spec)
++    ev = EnvironmentModifications()
++    # The wrapper splits this on os.pathsep and then on "|", and strips any padding
++    # from both halves of each pair, so the paths we hand it must be unpadded.
++    ev.set_path("SPACK_RELOCATE_PATH", ["|".join((k, v)) for k, v in prefix_mapping.items()])
++    ev.set("SPACK_INSTALL_PREFIX", spack.store.STORE.layout.root)
++    ev.set("SPACK_DEBUG_WRAPPER", "ON")
++    apply_pe_relocations(pe_targets, coff_mapping, reloc_exe, ev, fail_on_error=True)
++
++
++def extract_spack_id_from_win_pe(lib: str) -> Optional[str]:
++    """Extracts the string ID spack of type spackresource from the
++    string table in a given dll
++
++    The value the compiler wrapper stores here is the absolute path of the PE file at
++    link time, padded out to the wrapper's fixed name width with path separators.
++    It is returned as-is; ``os.path.normpath`` collapses the padding.
++
++    Arguments:
++        lib: the dll to extract the string resource from
++    Returns the resource of type SPACKRESOURCE with id spack, or None if the file
++    cannot be loaded or carries no such resource.
++    """
++    if not sys.platform == "win32":
++        return None
++    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
++
++    LOAD_LIBRARY_AS_DATAFILE = 0x00000002
++    kernel32.LoadLibraryExW.restype = ctypes.wintypes.HMODULE
++    kernel32.LoadLibraryExW.argtypes = [
++        ctypes.wintypes.LPCWSTR,
++        ctypes.wintypes.HANDLE,
++        ctypes.wintypes.DWORD,
++    ]
++
++    kernel32.FreeLibrary.restype = ctypes.wintypes.BOOL
++    kernel32.FreeLibrary.argtypes = [ctypes.wintypes.HMODULE]
++
++    kernel32.FindResourceW.restype = ctypes.wintypes.HRSRC
++    kernel32.FindResourceW.argtypes = [
++        ctypes.wintypes.HMODULE,
++        ctypes.wintypes.LPCWSTR,
++        ctypes.wintypes.LPCWSTR,
++    ]
++
++    kernel32.LoadResource.restype = ctypes.wintypes.HGLOBAL
++    kernel32.LoadResource.argtypes = [ctypes.wintypes.HMODULE, ctypes.wintypes.HRSRC]
++
++    kernel32.LockResource.restype = ctypes.wintypes.LPVOID
++    kernel32.LockResource.argtypes = [ctypes.wintypes.HGLOBAL]
++
++    kernel32.SizeofResource.restype = ctypes.wintypes.DWORD
++    kernel32.SizeofResource.argtypes = [ctypes.wintypes.HMODULE, ctypes.wintypes.HRSRC]
++
++    RESOURCE_ID = "spack"
++    RESOURCE_TYPE = "SPACKRESOURCE"
++    module_handle = kernel32.LoadLibraryExW(lib, None, LOAD_LIBRARY_AS_DATAFILE)
++    if not module_handle:
++        # nothing to free, LoadLibraryExW handed back a null handle
++        tty.debug(f"Unable to acquire handle for {lib}: {ctypes.get_last_error()}")
++        return None
++
++    try:
++        res_info_handle = kernel32.FindResourceW(module_handle, RESOURCE_ID, RESOURCE_TYPE)
++        if not res_info_handle:
++            tty.debug(
++                f"Unable to acquire resource info handle for \
++{lib}:{RESOURCE_ID}:{RESOURCE_TYPE}: {ctypes.get_last_error()}"
++            )
++            return None
++
++        resource_data_handle = kernel32.LoadResource(module_handle, res_info_handle)
++        if not resource_data_handle:
++            tty.debug(
++                f"Unable to acquire resource {res_info_handle} \
++handle for {lib}: {ctypes.get_last_error()}"
++            )
++            return None
++
++        data_pointer = kernel32.LockResource(resource_data_handle)
++        if not data_pointer:
++            tty.debug(f"Unable to lock resource data for {lib}: {ctypes.get_last_error()}")
++            return None
++
++        res_size = kernel32.SizeofResource(module_handle, res_info_handle)
++        if not res_size:
++            tty.debug(
++                "Unexpected lack of resource file in Spack based dll, something may be corrupted"
++            )
++            return None
++
++        raw_id_data = ctypes.string_at(data_pointer, res_size)
++    finally:
++        kernel32.FreeLibrary(module_handle)
++
++    try:
++        # strip null terminator
++        return raw_id_data.decode(encoding="utf-8").strip("\x00")
++    except UnicodeDecodeError:
++        tty.debug(f"Spack resource in {lib} is not valid utf-8, ignoring it")
++        return None
++
++
++def get_importlib_target(
++    lib, spec=None, reloc_exe: Optional[executable.Executable] = None
++) -> Optional[str]:
++    """Extract and return the dll corresponding to the given import library.
++    Drives the windows compiler wrapper to obtain the DLL for which the given import
++    library provides the linker interface for.
++
++    The returned path is exactly as the wrapper reports it: an absolute Windows path
++    padded out to the wrapper's fixed name width. Callers that need to compare it
++    against real paths should ``os.path.normpath`` it first.
++    """
++    if reloc_exe is None:
++        reloc_exe = relocate(spec)
++    info = reloc_exe("--coff", lib, "--report", output=str)
++    if not info:
++        # An archive with no longnames member reports nothing and still exits 0
++        return None
++    regex = re.compile("DLL: (.*)")
++    match = regex.search(info)
++    if match:
++        pe_name = match.group(1).strip("\r")
++        return pe_name
++    return None
++
++
++def verify_import_lib(
++    lib: str, spec=None, reloc_exe: Optional[executable.Executable] = None
++) -> bool:
++    """Verifies that a given binary is a windows import library
++    using the Windows compiler-wrappers 'relocate' feature
++    Behind the scenes, the binary does some basic inspection of the
++    structure of the library file provided and discriminates between
++    import library coff files and true archive coff files. Supports
++    long and short import library formats.
++
++    The wrapper exits 0 for an import library, 1 for a valid archive that is a static
++    library rather than an import library, and 2 for something it cannot parse.
++    Only 0 is a valid return in this case.
++    """
++    if reloc_exe is None:
++        reloc_exe = relocate(spec)
++    out = ""
++    try:
++        out = reloc_exe("--coff", lib, "--verify", output=str, error=str, ignore_errors=[1])
++    except executable.ProcessError:
++        tty.debug(f"Cannot verify library {lib} as COFF. Failed with output {out}")
++        return False
++    return reloc_exe.returncode == 0
++
++
++def pe_has_exports(path: str) -> bool:
++    """Return whether the PE file at ``path`` has an export table."""
++    try:
++        with open(path, "rb") as f:
++            f.seek(0x3C)
++            (pe_offset,) = struct.unpack("<I", f.read(4))
++            # The optional header follows the 4 byte signature and 20 byte COFF header.
++            optional_header = pe_offset + 24
++            f.seek(optional_header)
++            (magic,) = struct.unpack("<H", f.read(2))
++            # NumberOfRvaAndSizes, then the data directories, the first of which is the
++            # export table's (RVA, size). Its offset differs between PE32 and PE32+.
++            f.seek(optional_header + (108 if magic == 0x20B else 92))
++            num_dirs, _, export_size = struct.unpack("<3I", f.read(12))
++    except (OSError, struct.error):
++        return False
++    return num_dirs > 0 and export_size > 0
++
++
++class WindowsPathTooLongError(spack.error.SpackError):
++    """A PE's absolute path exceeds what the compiler wrapper can record, and the volume
++    offers no 8.3 short form to fall back on."""
+diff --git a/lib/spack/spack/test/bootstrap.py b/lib/spack/spack/test/bootstrap.py
+index 685f04e..dd47b00 100644
+--- a/lib/spack/spack/test/bootstrap.py
++++ b/lib/spack/spack/test/bootstrap.py
+@@ -781,13 +781,12 @@ def test_executables_in_store_finds_executable_in_bin(tmp_path, store_containing
+     prefix = tmp_path / "pkg"
+     _make_executable(prefix / "bin", "cl")
+     store_containing(prefix)
+-    query_info = {}
+ 
+-    found = spack.bootstrap._common._executables_in_store(["cl"], "compiler-wrapper", query_info)
++    found = spack.bootstrap._common._executables_in_store(["cl"], "compiler-wrapper")
+ 
+-    assert found is True
+-    assert query_info["command"] is not None
+-    assert query_info["spec"].prefix == str(prefix)
++    assert found is not None
++    assert found.command is not None
++    assert found.spec.prefix == str(prefix)
+     assert str(prefix / "bin") in os.environ["PATH"]
+ 
+ 
+@@ -802,12 +801,8 @@ def test_executables_in_store_rejects_spec_without_the_executable(
+     prefix = tmp_path / "pkg"
+     (prefix / "bin" if make_bin else prefix).mkdir(parents=True)
+     store_containing(prefix)
+-    query_info = {}
+ 
+-    found = spack.bootstrap._common._executables_in_store(["cl"], "compiler-wrapper", query_info)
+-
+-    assert found is False
+-    assert query_info == {}
++    assert spack.bootstrap._common._executables_in_store(["cl"], "compiler-wrapper") is None
+ 
+ 
+ def test_executables_in_store_falls_through_to_a_spec_that_has_it(tmp_path, store_containing):
+@@ -818,12 +813,11 @@ def test_executables_in_store_falls_through_to_a_spec_that_has_it(tmp_path, stor
+     provider = tmp_path / "provider"
+     _make_executable(provider / "bin", "cl")
+     store_containing(empty, provider)
+-    query_info = {}
+ 
+-    found = spack.bootstrap._common._executables_in_store(["cl"], "compiler-wrapper", query_info)
++    found = spack.bootstrap._common._executables_in_store(["cl"], "compiler-wrapper")
+ 
+-    assert found is True
+-    assert query_info["spec"].prefix == str(provider)
++    assert found is not None
++    assert found.spec.prefix == str(provider)
+ 
+ 
+ def test_executables_in_store_accepts_any_of_the_alternatives(tmp_path, store_containing):
+@@ -838,7 +832,7 @@ def test_executables_in_store_accepts_any_of_the_alternatives(tmp_path, store_co
+ def test_executables_in_store_without_installed_specs(store_containing):
+     store_containing()
+ 
+-    assert spack.bootstrap._common._executables_in_store(["cl"], "compiler-wrapper") is False
++    assert spack.bootstrap._common._executables_in_store(["cl"], "compiler-wrapper") is None
+ 
+ 
+ @pytest.mark.only_windows("prefix/bin is a less common idiom on Windows")
+@@ -851,12 +845,9 @@ def test_executables_in_store_searches_below_prefix_on_windows(
+     tools = prefix / "Library" / "tools"
+     _make_executable(tools, "relocate")
+     store_containing(prefix)
+-    query_info = {}
+ 
+-    found = spack.bootstrap._common._executables_in_store(
+-        ["relocate"], "compiler-wrapper", query_info
+-    )
++    found = spack.bootstrap._common._executables_in_store(["relocate"], "compiler-wrapper")
+ 
+-    assert found is True
++    assert found is not None
+     assert str(tools) in os.environ["PATH"]
+-    assert query_info["spec"].prefix == str(prefix)
++    assert found.spec.prefix == str(prefix)
+diff --git a/lib/spack/spack/test/relocate_windows.py b/lib/spack/spack/test/relocate_windows.py
+index 1abecd1..14975e8 100644
+--- a/lib/spack/spack/test/relocate_windows.py
++++ b/lib/spack/spack/test/relocate_windows.py
+@@ -19,6 +19,7 @@ import spack.package_base
+ import spack.paths
+ import spack.platforms
+ import spack.relocate
++import spack.relocate_windows
+ import spack.spec
+ import spack.store
+ import spack.user_environment
+@@ -34,7 +35,7 @@ data_path = os.path.join(spack.paths.test_path, "data", "windows_pe")
+ #: The compiler wrapper pads every path it records in a PE or an import library out to
+ #: exactly this many characters. Taken from the source rather than restated here, so the
+ #: fixtures and the limit check can never disagree about it.
+-WRAPPER_NAME_LEN = spack.relocate.WRAPPER_NAME_LEN
++WRAPPER_NAME_LEN = spack.relocate_windows.WRAPPER_NAME_LEN
+ 
+ 
+ def wrapper_pad(path: str, pad_char: str = "\\") -> str:
+@@ -203,7 +204,7 @@ def reloc_exe(monkeypatch):
+     """A :class:`FakeRelocateExe` substituted for every path that would otherwise
+     resolve or bootstrap the real ``relocate.exe``."""
+     exe = FakeRelocateExe()
+-    monkeypatch.setattr(spack.relocate, "relocate", lambda spec=None: exe)
++    monkeypatch.setattr(spack.relocate_windows, "relocate", lambda spec=None: exe)
+     return exe
+ 
+ 
+@@ -222,7 +223,7 @@ def env_of(envmod: EnvironmentModifications) -> dict:
+ def test_extract_spack_id_returns_padded_absolute_path(name):
+     """A wrapper-linked PE carries its link-time absolute path, padded to the
+     wrapper's fixed width."""
+-    raw = spack.relocate.extract_spack_id_from_win_pe(fixture(name))
++    raw = spack.relocate_windows.extract_spack_id_from_win_pe(fixture(name))
+ 
+     assert raw is not None
+     assert len(raw) == WRAPPER_NAME_LEN, "resource is not padded to the wrapper's width"
+@@ -240,7 +241,7 @@ def test_extract_spack_id_sfn_fixture():
+     """When the link-time path exceeds the wrapper's width, the wrapper falls back to
+     an 8.3 short path, which Windows renders upper case."""
+     name = "sfn_calc.dll"
+-    raw = spack.relocate.extract_spack_id_from_win_pe(fixture(name))
++    raw = spack.relocate_windows.extract_spack_id_from_win_pe(fixture(name))
+ 
+     assert raw is not None
+     assert len(raw) == WRAPPER_NAME_LEN
+@@ -254,13 +255,13 @@ def test_extract_spack_id_sfn_fixture():
+ 
+ def test_extract_spack_id_pe_without_resource():
+     """A DLL linked by stock link.exe carries no spack resource."""
+-    assert spack.relocate.extract_spack_id_from_win_pe(fixture("plain.dll")) is None
++    assert spack.relocate_windows.extract_spack_id_from_win_pe(fixture("plain.dll")) is None
+ 
+ 
+ @pytest.mark.parametrize("name", ["calc.lib", "static.lib"])
+ def test_extract_spack_id_on_coff_archive(name):
+     """COFF archives are not loadable modules, so there is nothing to extract."""
+-    assert spack.relocate.extract_spack_id_from_win_pe(fixture(name)) is None
++    assert spack.relocate_windows.extract_spack_id_from_win_pe(fixture(name)) is None
+ 
+ 
+ def _not_a_pe(tmp_path: pathlib.Path) -> str:
+@@ -281,7 +282,7 @@ def test_extract_spack_id_when_the_module_will_not_load(make_target, tmp_path: p
+     """``relocate_win_rpath`` inspects every file it finds in a prefix, so anything
+     LoadLibraryExW refuses has to come back as "no resource" rather than raising. All
+     three of these land on the same null-handle branch."""
+-    assert spack.relocate.extract_spack_id_from_win_pe(make_target(tmp_path)) is None
++    assert spack.relocate_windows.extract_spack_id_from_win_pe(make_target(tmp_path)) is None
+ 
+ 
+ def synth_pe(pe_offset: int = 0x40, signature: bytes = b"PE\x00\x00", size: int = 0x200) -> bytes:
+@@ -332,7 +333,7 @@ def test_is_msvc_magic_synthetic(data, expected):
+     "name,expected", [("calc.dll", True), ("plain.dll", True), ("tester.exe", False)]
+ )
+ def test_pe_has_exports_on_fixtures(name, expected):
+-    assert spack.relocate.pe_has_exports(fixture(name)) is expected
++    assert spack.relocate_windows.pe_has_exports(fixture(name)) is expected
+ 
+ 
+ def test_pe_has_exports_on_pe32(tmp_path: pathlib.Path):
+@@ -346,11 +347,11 @@ def test_pe_has_exports_on_pe32(tmp_path: pathlib.Path):
+     target = tmp_path / "x86.dll"
+     target.write_bytes(bytes(pe))
+ 
+-    assert spack.relocate.pe_has_exports(str(target)) is True
++    assert spack.relocate_windows.pe_has_exports(str(target)) is True
+ 
+ 
+ def test_pe_has_exports_on_non_pe(tmp_path: pathlib.Path):
+-    assert spack.relocate.pe_has_exports(_not_a_pe(tmp_path)) is False
++    assert spack.relocate_windows.pe_has_exports(_not_a_pe(tmp_path)) is False
+ 
+ 
+ @pytest.mark.parametrize("name", ["calc.dll", "calc.lib"])
+@@ -370,10 +371,10 @@ def test_verify_import_lib_only_excuses_the_static_library_exit(reloc_exe):
+     reloc_exe.add_static_lib(static)
+     reloc_exe.add_unparsable(broken)
+ 
+-    assert spack.relocate.verify_import_lib(static, reloc_exe=reloc_exe) is False
++    assert spack.relocate_windows.verify_import_lib(static, reloc_exe=reloc_exe) is False
+     assert reloc_exe.raised == [], "exit 1 is excused, so it must not raise at all"
+ 
+-    assert spack.relocate.verify_import_lib(broken, reloc_exe=reloc_exe) is False
++    assert spack.relocate_windows.verify_import_lib(broken, reloc_exe=reloc_exe) is False
+     assert len(reloc_exe.raised) == 1, "exit 2 is not excused, so it must raise"
+ 
+ 
+@@ -383,7 +384,7 @@ def test_get_importlib_target_unpads_nothing_and_strips_cr(reloc_exe):
+     dll = r"C:\opt\pkg\bin\calc.dll"
+     reloc_exe.add_import_lib(lib, dll)
+ 
+-    reported = spack.relocate.get_importlib_target(lib, reloc_exe=reloc_exe)
++    reported = spack.relocate_windows.get_importlib_target(lib, reloc_exe=reloc_exe)
+ 
+     assert reported == wrapper_pad(dll)
+     assert not reported.endswith("\r")
+@@ -395,7 +396,7 @@ def test_get_importlib_target_no_output(reloc_exe):
+     lib = r"C:\opt\pkg\lib\static.lib"
+     reloc_exe.add_static_lib(lib)
+ 
+-    assert spack.relocate.get_importlib_target(lib, reloc_exe=reloc_exe) is None
++    assert spack.relocate_windows.get_importlib_target(lib, reloc_exe=reloc_exe) is None
+ 
+ 
+ def test_import_lib_targets_maps_padded_report(reloc_exe):
+@@ -403,7 +404,7 @@ def test_import_lib_targets_maps_padded_report(reloc_exe):
+     lib = r"C:\stage\pkg\lib\calc.lib"
+     reloc_exe.add_import_lib(lib, r"C:\stage\pkg\bin\calc.dll")
+ 
+-    result = spack.relocate._import_lib_targets(
++    result = spack.relocate_windows._import_lib_targets(
+         [lib, r"C:\install\pkg\bin\calc.dll"],
+         {r"C:\stage\pkg": r"C:\install\pkg"},
+         reloc_exe=reloc_exe,
+@@ -418,7 +419,7 @@ def test_import_lib_targets_is_case_insensitive(reloc_exe):
+     lib = r"C:\stage\pkg\lib\calc.lib"
+     reloc_exe.add_import_lib(lib, r"c:\StAgE\PkG\bin\calc.dll")
+ 
+-    result = spack.relocate._import_lib_targets(
++    result = spack.relocate_windows._import_lib_targets(
+         [lib], {r"C:\STAGE\PKG": r"C:\install\pkg"}, reloc_exe=reloc_exe
+     )
+ 
+@@ -431,7 +432,7 @@ def test_import_lib_targets_matches_uppercase_sfn_prefix(reloc_exe):
+     lib = r"C:\install\pkg\lib\calc.lib"
+     reloc_exe.add_import_lib(lib, r"C:\progra~1\spack\bin\calc.dll")
+ 
+-    result = spack.relocate._import_lib_targets(
++    result = spack.relocate_windows._import_lib_targets(
+         [lib], {r"C:\PROGRA~1\SPACK": r"C:\install\pkg"}, reloc_exe=reloc_exe
+     )
+ 
+@@ -443,7 +444,7 @@ def test_import_lib_targets_longest_prefix_wins(reloc_exe):
+     lib = r"C:\install\pkg\lib\calc.lib"
+     reloc_exe.add_import_lib(lib, r"C:\opt\spack\pkg\bin\calc.dll")
+ 
+-    result = spack.relocate._import_lib_targets(
++    result = spack.relocate_windows._import_lib_targets(
+         [lib],
+         {r"C:\opt": r"C:\wrong", r"C:\opt\spack\pkg": r"C:\install\pkg"},
+         reloc_exe=reloc_exe,
+@@ -458,7 +459,7 @@ def test_import_lib_targets_empty_prefix_map(reloc_exe):
+     lib = r"C:\install\pkg\lib\calc.lib"
+     reloc_exe.add_import_lib(lib, r"C:\stage\pkg\bin\calc.dll")
+ 
+-    assert spack.relocate._import_lib_targets([lib], {}, reloc_exe=reloc_exe) == {}
++    assert spack.relocate_windows._import_lib_targets([lib], {}, reloc_exe=reloc_exe) == {}
+     # the wrapper is never consulted when there is nothing to map
+     assert reloc_exe.calls == []
+ 
+@@ -468,7 +469,7 @@ def test_import_lib_targets_mixed_case_extension(reloc_exe):
+     lib = r"C:\stage\pkg\lib\CALC.LIB"
+     reloc_exe.add_import_lib(lib, r"C:\stage\pkg\bin\calc.dll")
+ 
+-    result = spack.relocate._import_lib_targets(
++    result = spack.relocate_windows._import_lib_targets(
+         [lib], {r"C:\stage\pkg": r"C:\install\pkg"}, reloc_exe=reloc_exe
+     )
+ 
+@@ -483,7 +484,7 @@ def test_import_lib_targets_stage_mode_maps_whole_file(reloc_exe):
+     install_dll = r"C:\install\pkg\bin\calc.dll"
+     reloc_exe.add_import_lib(lib, stage_dll)
+ 
+-    result = spack.relocate._import_lib_targets(
++    result = spack.relocate_windows._import_lib_targets(
+         [lib], {stage_dll: install_dll}, reloc_exe=reloc_exe, stage=True
+     )
+ 
+@@ -495,7 +496,7 @@ def test_import_lib_targets_unmatched_lib_is_skipped(reloc_exe):
+     lib = r"C:\install\pkg\lib\system.lib"
+     reloc_exe.add_import_lib(lib, r"C:\Windows\System32\kernel32.dll")
+ 
+-    result = spack.relocate._import_lib_targets(
++    result = spack.relocate_windows._import_lib_targets(
+         [lib], {r"C:\stage\pkg": r"C:\install\pkg"}, reloc_exe=reloc_exe
+     )
+ 
+@@ -507,7 +508,7 @@ def test_import_lib_targets_static_lib_is_skipped(reloc_exe):
+     static = r"C:\install\pkg\lib\static.lib"
+     reloc_exe.add_static_lib(static)
+ 
+-    result = spack.relocate._import_lib_targets(
++    result = spack.relocate_windows._import_lib_targets(
+         [static], {r"C:\stage\pkg": r"C:\install\pkg"}, reloc_exe=reloc_exe
+     )
+ 
+@@ -519,7 +520,7 @@ def test_import_lib_targets_ignores_non_lib_targets(reloc_exe):
+     import libraries."""
+     targets = [r"C:\install\pkg\bin\calc.dll", r"C:\install\pkg\bin\tester.exe"]
+ 
+-    result = spack.relocate._import_lib_targets(
++    result = spack.relocate_windows._import_lib_targets(
+         targets, {r"C:\stage\pkg": r"C:\install\pkg"}, reloc_exe=reloc_exe
+     )
+ 
+@@ -535,7 +536,7 @@ def test_import_lib_targets_warns_on_lib_linked_without_wrapper(reported, reloc_
+     lib = r"C:\install\pkg\lib\calc.lib"
+     reloc_exe.add_import_lib_raw(lib, reported)
+ 
+-    result = spack.relocate._import_lib_targets(
++    result = spack.relocate_windows._import_lib_targets(
+         [lib], {r"C:\stage\pkg": r"C:\install\pkg"}, reloc_exe=reloc_exe
+     )
+ 
+@@ -591,7 +592,7 @@ def test_setup_relocate_run_attaches_the_wrapper_environment(tmp_path, wrapper_e
+     without the wrapper's INCLUDE/LIB/PATH attached to it."""
+     wrapper = _WrapperSpec(tmp_path / "bin")
+ 
+-    exe = spack.relocate.setup_relocate_run(wrapper)
++    exe = spack.relocate_windows.setup_relocate_run(wrapper)
+ 
+     assert exe.exe[0] == str(tmp_path / "bin" / "relocate.exe")
+     assert wrapper_env == [wrapper], "the environment came from the wrapper spec"
+@@ -608,7 +609,7 @@ def test_relocate_uses_the_wrapper_already_in_the_spec(tmp_path, wrapper_env, mo
+     )
+     wrapper = _WrapperSpec(tmp_path / "bin")
+ 
+-    exe = spack.relocate.relocate(_SpecWithWrapper(wrapper, name="pkg"))
++    exe = spack.relocate_windows.relocate(_SpecWithWrapper(wrapper, name="pkg"))
+ 
+     assert exe.exe[0] == str(tmp_path / "bin" / "relocate.exe")
+ 
+@@ -621,7 +622,7 @@ def test_relocate_bootstraps_when_the_spec_cannot_provide_the_wrapper(spec, monk
+     sentinel = object()
+     monkeypatch.setattr(spack.relocate, "bootstrap_relocate", lambda: sentinel)
+ 
+-    assert spack.relocate.relocate(spec) is sentinel
++    assert spack.relocate_windows.relocate(spec) is sentinel
+ 
+ 
+ def test_wrapper_failure_during_relocation_propagates(temporary_store, reloc_exe):
+@@ -631,7 +632,7 @@ def test_wrapper_failure_during_relocation_propagates(temporary_store, reloc_exe
+     reloc_exe.pe_returncode = 1
+ 
+     with pytest.raises(spack.util.executable.ProcessError):
+-        spack.relocate.relocate_windows_binaries(
++        spack.relocate_windows.relocate_windows_binaries(
+             [r"C:\install\pkg\bin\a.dll", r"C:\install\pkg\bin\b.dll"],
+             _FakeSpec(name="pkg", prefix=r"C:\install\pkg"),
+             {r"C:\stage\pkg": r"C:\install\pkg"},
+@@ -665,14 +666,14 @@ class _SfnProbe:
+ @pytest.fixture()
+ def sfn_enabled(monkeypatch):
+     probe = _SfnProbe(True)
+-    monkeypatch.setattr(spack.relocate.fs, "short_filenames_enabled", probe)
++    monkeypatch.setattr(spack.relocate_windows.fs, "short_filenames_enabled", probe)
+     return probe
+ 
+ 
+ @pytest.fixture()
+ def sfn_disabled(monkeypatch):
+     probe = _SfnProbe(False)
+-    monkeypatch.setattr(spack.relocate.fs, "short_filenames_enabled", probe)
++    monkeypatch.setattr(spack.relocate_windows.fs, "short_filenames_enabled", probe)
+     return probe
+ 
+ 
+@@ -684,7 +685,7 @@ def test_paths_within_the_budget_are_recorded_directly(
+     is irrelevant and must not even be probed."""
+     pe = pe_of_length(length)
+ 
+-    spack.relocate.relocate_windows_binaries(
++    spack.relocate_windows.relocate_windows_binaries(
+         [pe], _FakeSpec(name="pkg", prefix=r"C:\install"), {r"C:\stage": r"C:\install"}
+     )
+ 
+@@ -698,7 +699,7 @@ def test_overlong_path_falls_back_to_sfn_when_available(sfn_enabled, temporary_s
+     pe = pe_of_length(WRAPPER_NAME_LEN + 1)
+     prefix = r"C:\install"
+ 
+-    spack.relocate.relocate_windows_binaries(
++    spack.relocate_windows.relocate_windows_binaries(
+         [pe], _FakeSpec(name="pkg", prefix=prefix), {r"C:\stage": prefix}
+     )
+ 
+@@ -713,8 +714,8 @@ def test_overlong_path_without_sfn_is_an_error(sfn_disabled, temporary_store, re
+     pe = pe_of_length(WRAPPER_NAME_LEN + 1)
+     prefix = r"C:\a-very-long-install-tree-root\that-the-user-should-shorten"
+ 
+-    with pytest.raises(spack.relocate.WindowsPathTooLongError) as excinfo:
+-        spack.relocate.relocate_windows_binaries(
++    with pytest.raises(spack.relocate_windows.WindowsPathTooLongError) as excinfo:
++        spack.relocate_windows.relocate_windows_binaries(
+             [pe], _FakeSpec(name="pkg", prefix=prefix), {r"C:\stage": prefix}
+         )
+ 
+@@ -760,7 +761,7 @@ def stage_tree(tmp_path: pathlib.Path, monkeypatch, sfn_enabled):
+     (prefix / "lib" / "calc.lib").write_bytes(b"!<arch>\n")
+ 
+     monkeypatch.setattr(
+-        spack.relocate, "extract_spack_id_from_win_pe", lambda pe: resources.get(pe)
++        spack.relocate_windows, "extract_spack_id_from_win_pe", lambda pe: resources.get(pe)
+     )
+     return _FakeSpec(name="pkg", prefix=str(prefix)), stage, resources
+ 
+@@ -770,7 +771,7 @@ def test_relocate_win_rpath_maps_stage_to_install(temporary_store, reloc_exe, st
+     lib = os.path.join(spec.prefix, "lib", "calc.lib")
+     reloc_exe.add_import_lib(lib, str(stage / "build" / "calc.dll"))
+ 
+-    spack.relocate.relocate_win_rpath(spec)
++    spack.relocate_windows.relocate_win_rpath(spec)
+ 
+     env = env_of(reloc_exe.envs[-1])
+     mapping = dict(p.split("|") for p in env["SPACK_RELOCATE_PATH"].split(os.pathsep))
+@@ -789,7 +790,7 @@ def test_relocate_win_rpath_pairs_import_lib_with_its_dll(temporary_store, reloc
+     lib = os.path.join(spec.prefix, "lib", "calc.lib")
+     reloc_exe.add_import_lib(lib, str(stage / "build" / "calc.dll"))
+ 
+-    spack.relocate.relocate_win_rpath(spec)
++    spack.relocate_windows.relocate_win_rpath(spec)
+ 
+     coff_calls = {
+         c[c.index("--pe") + 1]: c[c.index("--coff") + 1]
+@@ -805,7 +806,7 @@ def test_relocate_win_rpath_skips_pe_without_resource(temporary_store, reloc_exe
+     DLLs that moved."""
+     spec, _, _ = stage_tree
+ 
+-    spack.relocate.relocate_win_rpath(spec)
++    spack.relocate_windows.relocate_win_rpath(spec)
+ 
+     env = env_of(reloc_exe.envs[-1])
+     assert "vendor.dll" not in env["SPACK_RELOCATE_PATH"]
+@@ -827,7 +828,7 @@ def test_relocate_win_rpath_skips_symlinks(temporary_store, reloc_exe, stage_tre
+     # even if it somehow carried a resource, it must not contribute a mapping
+     resources[link] = wrapper_pad(str(stage / "build" / "alias.dll"))
+ 
+-    spack.relocate.relocate_win_rpath(spec)
++    spack.relocate_windows.relocate_win_rpath(spec)
+ 
+     env = env_of(reloc_exe.envs[-1])
+     assert "alias.dll" not in env["SPACK_RELOCATE_PATH"]
+@@ -845,7 +846,7 @@ def test_relocate_win_rpath_warns_on_untagged_pe_with_exports(
+     vendor = os.path.join(spec.prefix, "bin", "vendor.dll")
+     shutil.copyfile(fixture(vendored), vendor)
+ 
+-    spack.relocate.relocate_win_rpath(spec)
++    spack.relocate_windows.relocate_win_rpath(spec)
+ 
+     assert (vendor in capsys.readouterr().err) is warns
+ 
+@@ -862,13 +863,13 @@ def test_relocate_win_rpath_enforces_the_path_budget(
+     dll.write_bytes(b"MZ")
+     assert len(str(dll)) > WRAPPER_NAME_LEN, "test needs a path past the wrapper's budget"
+     monkeypatch.setattr(
+-        spack.relocate,
++        spack.relocate_windows,
+         "extract_spack_id_from_win_pe",
+         lambda pe: wrapper_pad(r"C:\stage\pkg\build\calc.dll"),
+     )
+ 
+-    with pytest.raises(spack.relocate.WindowsPathTooLongError):
+-        spack.relocate.relocate_win_rpath(_FakeSpec(name="pkg", prefix=str(prefix)))
++    with pytest.raises(spack.relocate_windows.WindowsPathTooLongError):
++        spack.relocate_windows.relocate_win_rpath(_FakeSpec(name="pkg", prefix=str(prefix)))
+ 
+     assert reloc_exe.calls == [], "nothing is rewritten once the check fails"
+ 
+@@ -895,7 +896,7 @@ def test_relocate_win_rpath_whole_prefix(
+     reloc_exe.add_import_lib(installed("lib", "sfn_calc.lib"), link_path("sfn_calc.dll"))
+     reloc_exe.add_static_lib(installed("lib", "static.lib"))
+ 
+-    spack.relocate.relocate_win_rpath(_FakeSpec(name="pkg", prefix=str(prefix)))
++    spack.relocate_windows.relocate_win_rpath(_FakeSpec(name="pkg", prefix=str(prefix)))
+ 
+     pe_calls = {c[c.index("--pe") + 1]: c for c in reloc_exe.calls if "--pe" in c}
+     assert set(pe_calls) == {installed("bin", name) for name in layout["bin"]}
+@@ -969,7 +970,7 @@ def dispatch_recorder(monkeypatch):
+             pass
+ 
+     monkeypatch.setattr(
+-        spack.relocate, "relocate_win_rpath", lambda spec: calls["relocate"].append(spec)
++        spack.relocate_windows, "relocate_win_rpath", lambda spec: calls["relocate"].append(spec)
+     )
+     monkeypatch.setattr(spack.package_base, "WindowsSimulatedRPath", _RecordingSimulatedRPath)
+     return calls
+@@ -1042,7 +1043,7 @@ def relocation_recorder(monkeypatch):
+     recorded = []
+     monkeypatch.setattr(spack.platforms, "by_name", lambda name: _PePlatform())
+     monkeypatch.setattr(
+-        bd.relocate,
++        bd.relocate_windows,
+         "relocate_windows_binaries",
+         lambda binaries, spec, prefixes, sfn_prefixes=None, stage=False: recorded.append(
+             (binaries, spec, prefixes, sfn_prefixes)
