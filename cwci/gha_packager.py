@@ -1143,7 +1143,11 @@ def _try_agent_live_container_rescue(
         rescue_lines.append("chmod 644 /etc/profile.d/cwci-agent-env.sh && . /etc/profile.d/cwci-agent-env.sh || true")
     if apt_pkgs:
         apt_q = " ".join(shlex.quote(p) for p in apt_pkgs)
-        rescue_lines.append(f"(timeout 90 /usr/bin/apt-get update && timeout 120 /usr/bin/apt-get install -y --no-install-recommends {apt_q}) || true")
+        rescue_lines.append(
+            "(_APT_D=''; grep -qE 'mirrors\\.(aliyun|tuna|ustc|cloud\\.tencent|nju)' /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null && "
+            "_APT_D='-o Acquire::http::Proxy=false -o Acquire::https::Proxy=false -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=15'; "
+            f"timeout 90 /usr/bin/apt-get $_APT_D update && timeout 120 /usr/bin/apt-get $_APT_D install -y --no-install-recommends {apt_q}) || true"
+        )
     if pip_pkgs:
         pip_q = " ".join(shlex.quote(p) for p in pip_pkgs)
         rescue_lines.append(
@@ -1185,6 +1189,8 @@ def _try_agent_live_container_rescue(
         "  env -u ALL_PROXY -u all_proxy -u npm_config_proxy -u npm_config_https_proxy -u NPM_CONFIG_PROXY -u NPM_CONFIG_HTTPS_PROXY -u JAVA_TOOL_OPTIONS \\",
         "    http_proxy=http://127.0.0.1:9 https_proxy=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9 all_proxy=http://127.0.0.1:9 \\",
         "    NO_PROXY=\"$_LOCAL_NP\" no_proxy=\"$_LOCAL_NP\" PATH=\"$REC_PATH\" \\",
+        "    CARGO_NET_OFFLINE=true NPM_CONFIG_OFFLINE=true npm_config_offline=true npm_config_prefer_offline=true PNPM_CONFIG_OFFLINE=true pnpm_config_offline=true YARN_ENABLE_NETWORK=false \\",
+        "    UV_OFFLINE=1 PIP_NO_INDEX=1 GOPROXY=file:///go/pkg/mod/cache/download GOSUMDB=off GOTOOLCHAIN=local \\",
         "    UV_CACHE_DIR=/opt/eco-cache/uv UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python UV_FIND_LINKS=/opt/wheels PIP_FIND_LINKS=/opt/wheels \\",
         f"    MONGOMS_DOWNLOAD_DIR=/root/.cache/mongodb-binaries XDG_DATA_HOME=/_rec/xdg timeout {int(runner_wf_timeout)} /_rec/rs/Runner.Client \\",
         "    -C /_rec/repo -W \"$_wf_f\" -P ci-runner=-self-hosted --parallel 1 \\",
@@ -1522,7 +1528,7 @@ def detect_repo_ecosystems(
             order.append(lang)
 
     apt_pkgs = set(_extract_apt_packages_from_workflows(wf_texts))
-    apt_pkgs.update(("locales", "lsof", "psmisc"))
+    apt_pkgs.update(("locales", "lsof", "psmisc", "rsync"))
     if has_cpp or has_rust or has_python:
         apt_pkgs.update(("build-essential", "pkg-config", "file"))
     if has_rust:
@@ -4769,16 +4775,35 @@ def _dependency_seed_mount(row):
     return []
 
 
-IMPORT_DEPENDENCY_SEED = """
-if [ -d /_cwci_seed ]; then
-  for mapping in wheels:/opt/wheels uv-python:/opt/eco-cache/uv-python npm:/opt/npm-cache cargo:/root/.cargo gradle:/root/.gradle; do
-    src=/_cwci_seed/${mapping%%:*}
-    dst=${mapping#*:}
-    [ -d "$src" ] || continue
-    mkdir -p "$dst" && cp -an "$src/." "$dst/" || exit 1
-  done
-fi
-"""
+def _build_selective_seed_import_script(smoke_tools, base_tag: str) -> str:
+    if str(base_tag or "").startswith("hardci-gha:"):
+        return "# Reused warm hardci-gha:* image already contains dependency caches; skipping /_cwci_seed copy.\n"
+    tset = {str(t).lower() for t in (smoke_tools or ())}
+    mappings: list[str] = []
+    if not tset or "python" in tset:
+        mappings.extend(["wheels:/opt/wheels", "uv-python:/opt/eco-cache/uv-python"])
+    if not tset or "node" in tset:
+        mappings.append("npm:/opt/npm-cache")
+    if "rust" in tset:
+        mappings.append("cargo:/root/.cargo")
+    if "java" in tset:
+        mappings.append("gradle:/root/.gradle")
+    if not mappings:
+        return ""
+    m_str = " ".join(mappings)
+    return (
+        "\nif [ -d /_cwci_seed ]; then\n"
+        f"  for mapping in {m_str}; do\n"
+        "    src=/_cwci_seed/${mapping%%:*}\n"
+        "    dst=${mapping#*:}\n"
+        "    [ -d \"$src\" ] || continue\n"
+        "    mkdir -p \"$dst\" && cp -an \"$src/.\" \"$dst/\" || exit 1\n"
+        "  done\n"
+        "fi\n"
+    )
+
+
+IMPORT_DEPENDENCY_SEED = _build_selective_seed_import_script(("python", "node", "rust", "java"), "")
 
 
 def _java_proxy_tool_options(proxy_url: str) -> str:
@@ -5188,7 +5213,7 @@ def record_once_freeze_image(
             "-e", f"no_proxy={no_proxy}",
             "-v", f"{rt_root}:/_cwci_rt:ro",
             "-v", f"{stage_dir}:/_cwci_stage:ro",
-            *_dependency_seed_mount(row),
+            *([] if str(base_tag or "").startswith("hardci-gha:") else _dependency_seed_mount(row)),
         ]
         if enable_rec_dood:
             docker_cmd.extend([
@@ -5223,8 +5248,9 @@ def record_once_freeze_image(
         warm_delta_budget = 660
         runner_wf_timeout = max(150, min(int(timeout_sec), eff_exec_timeout - warm_repair_budget - 40))
 
+        _selective_seed_sh = _build_selective_seed_import_script(smoke_tools, base_tag)
         record_script = f"""set -uo pipefail
-{IMPORT_DEPENDENCY_SEED}
+{_selective_seed_sh}
 mkdir -p /_rec/repo /_rec/art /_rec/logs /_rec/run /_rec/xdg/runner.server /opt/cwci-toolcache /root/.gradle /root/.m2 /root/.cache/pnpm /opt/eco-cache/uv /opt/eco-cache/uv-python /opt/pip-cache /opt/npm-cache/pnpm-store
 if [ -d /root/.cache/uv ] && [ ! -L /root/.cache/uv ]; then
   cp -an /root/.cache/uv/. /opt/eco-cache/uv/ 2>/dev/null || true
@@ -5304,6 +5330,9 @@ if [ "${{CARGO_NET_OFFLINE:-}}" = "true" ] || [ "${{UV_OFFLINE:-}}" = "1" ] || [
     done
     [ "$_all_ok" -eq 1 ] && exit 0
   fi
+fi
+if grep -qE 'mirrors\\.(aliyun|tuna|ustc|cloud\\.tencent|nju)' /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null; then
+  exec /usr/bin/apt-get -o Acquire::http::Proxy=false -o Acquire::https::Proxy=false -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=15 "$@"
 fi
 exec /usr/bin/apt-get "$@"
 CWCI_APT_OFFLINE_SHIM
@@ -5974,8 +6003,8 @@ for prop in glob.glob('/_rec/repo/**/gradle/wrapper/gradle-wrapper.properties', 
 PY_GRADLE_DIST
   # Gradle wrapper distribution downloaded above; dependency resolution runs once via cwciResolveAllDeps below.
 fi
-if ! ls /var/lib/apt/lists/*_Packages >/dev/null 2>&1; then
-  apt-get -o Acquire::Retries=3 update -qq >/dev/null 2>&1 || true
+if (ls /_rec/repo/.github/workflows/*deps-apt*.sh >/dev/null 2>&1 || grep -q 'apt-get' /_cwci_stage/warm-gha.sh 2>/dev/null) && ! ls /var/lib/apt/lists/*_Packages >/dev/null 2>&1; then
+  timeout 45 apt-get -o Acquire::http::Proxy=false -o Acquire::https::Proxy=false -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=15 -o Acquire::Retries=2 update -qq >/dev/null 2>&1 || true
 fi
 for _apt_sh in /_rec/repo/.github/workflows/*deps-apt*.sh; do
   [ -f "$_apt_sh" ] && (cd /_rec/repo && DEBIAN_FRONTEND=noninteractive timeout 240 bash "$_apt_sh" || true)
@@ -6757,7 +6786,8 @@ echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitiz
             prim_wfs_gate = [w for w in (kept_wfs or ()) if w not in aux_set_gate]
             dropped_sib_gate = (out_meta or {}).get("dropped_sibling_jobs") or {}
             if prim_wfs_gate:
-                gate_wf_timeout = min(420, max(150, int(timeout_sec) // 3))
+                _wg_cap = 240 if (out_meta or {}).get("has_agent_causal_jobs") else 360
+                gate_wf_timeout = min(_wg_cap, max(150, int(timeout_sec) // 3))
                 gate_exec_timeout = min(720, gate_wf_timeout * max(1, len(prim_wfs_gate)) + 90)
                 prim_wfs_sh = " ".join(shlex.quote(w) for w in prim_wfs_gate)
                 dropped_sib_json = json.dumps(dropped_sib_gate)
@@ -7415,6 +7445,9 @@ if [ "${{CARGO_NET_OFFLINE:-}}" = "true" ] || [ "${{UV_OFFLINE:-}}" = "1" ] || [
     done
     [ "$_all_ok" -eq 1 ] && exit 0
   fi
+fi
+if grep -qE 'mirrors\\.(aliyun|tuna|ustc|cloud\\.tencent|nju)' /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null; then
+  exec /usr/bin/apt-get -o Acquire::http::Proxy=false -o Acquire::https::Proxy=false -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=15 "$@"
 fi
 exec /usr/bin/apt-get "$@"
 CWCI_APT_OFFLINE_SHIM
@@ -8100,6 +8133,9 @@ if [ "${{CARGO_NET_OFFLINE:-}}" = "true" ] || [ "${{UV_OFFLINE:-}}" = "1" ] || [
     done
     [ "$_all_ok" -eq 1 ] && exit 0
   fi
+fi
+if grep -qE 'mirrors\\.(aliyun|tuna|ustc|cloud\\.tencent|nju)' /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null; then
+  exec /usr/bin/apt-get -o Acquire::http::Proxy=false -o Acquire::https::Proxy=false -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=15 "$@"
 fi
 exec /usr/bin/apt-get "$@"
 CWCI_APT_OFFLINE_SHIM
@@ -11139,10 +11175,14 @@ def build_gha_image(
                             stdout=log, stderr=subprocess.STDOUT, check=True, timeout=min(600, _rem_build_sec(150)), env=build_env,
                         )
                     rec_wall_budget = _rem_build_sec(90)
-                    default_rc_to = "600"
+                    _is_compiled_eco = any(t in eco["tools"] for t in ("rust", "java", "cpp"))
+                    _fast_lang_cap = int(os.environ.get("CWCI_FAST_LANG_RECORD_TIMEOUT", "420") or 420)
+                    default_rc_to = "600" if _is_compiled_eco else str(_fast_lang_cap)
                     cfg_rec_timeout = int(os.environ.get("HARDCI_GHA_RECORD_TIMEOUT", default_rc_to) or default_rc_to)
+                    if not _is_compiled_eco:
+                        cfg_rec_timeout = min(cfg_rec_timeout, _fast_lang_cap)
                     eff_rc_timeout = min(cfg_rec_timeout, max(90, rec_wall_budget - 60))
-                    rec_meta: dict[str, Any] = {}
+                    rec_meta: dict[str, Any] = {"has_agent_causal_jobs": bool(_agent_causal_jobs)}
                     _smoke_tools = set(eco["tools"])
                     if eco.get("has_pnpm") or eco.get("has_yarn"):
                         _smoke_tools.add("node")
