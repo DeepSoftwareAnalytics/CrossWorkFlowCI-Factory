@@ -1820,7 +1820,14 @@ def proven_zero_reward_repos(policy: dict | None = None) -> set[str]:
 _SLOW_POOL_REPO_RE = re.compile(
     r"(?:kividb|qdrant|quinn|infinity|clickhouse|stacks-core|alloy|boxlite|immich|"
     r"oxicloud|agent-browser|salvo|xerj|duckdb-rs|voltius|sdk-rust|fallow|gajae|"
-    r"celeborn|gitea|maestro|cherry-studio|polars|lance|tikv|databend|risingwave|greptimedb|mautic|geoai)",
+    r"celeborn|gitea|maestro|cherry-studio|polars|lance|tikv|databend|risingwave|greptimedb|mautic|geoai|"
+    r"mavros|fastflowlm|nvflare|nemo|prisma/prisma|x-minecraft-launcher)",
+    re.I,
+)
+_HEAVY_PYTHON_GPU_DEPS_RE = re.compile(
+    r"\b(?:nvidia-cudnn|nvidia-nccl|nvidia-cublas|nvidia-cusparse|nvidia-cufft|"
+    r"torch|torchvision|torchaudio|tensorflow|tensorflow-gpu|vllm|sglang|deepspeed|"
+    r"triton|jaxlib|paddlepaddle|onnxruntime-gpu|cupy|cupy-cuda|megatron|flash-attn)\b",
     re.I,
 )
 _SLOW_ECOSYSTEM_CAT_RE = re.compile(r"(?:rust|cargo|cpp|cmake|meson|clang|sanitizer|pyo3|ffi|wasm|jvm|gradle|maven)", re.I)
@@ -1843,22 +1850,40 @@ def _classify_repo_build_fs(bdir: Path, wrong_sha: str = "HEAD") -> tuple[bool, 
         os.environ.get("CWCI_GHA_FAST_WARM", "0").strip().lower() not in ("0", "false", "no")
         or int(os.environ.get("HARDCI_GHA_RECORD_TIMEOUT", "480") or 480) <= 600
     )
-    ck = f"{bdir}:{wrong_sha[:12]}:{int(_fast_rec)}"
+    _strict_zero_heavy = os.environ.get("CWCI_MAX_HEAVY_COMPILE_SLOTS", "").strip() == "0"
+    ck = f"{bdir}:{wrong_sha[:12]}:{int(_fast_rec)}:{int(_strict_zero_heavy)}"
     if ck in _BUILD_FS_CLASS_CACHE:
         return _BUILD_FS_CLASS_CACHE[ck]
     is_pnpm_mono = False
     is_heavy_lang = False
+    is_heavy_py_ml = False
     has_root_go_or_py = False
     root_pnpm_ws = False
     root_max_lock = 0
     root_lock_kind = ""
+    uv_lock_sz = 0
     pkg_json_count = 0
     _go_py_roots = {"go.mod", "pyproject.toml", "uv.lock", "setup.py", "requirements.txt"}
+    _py_dep_files = ("pyproject.toml", "uv.lock", "setup.py", "setup.cfg", "requirements.txt", "requirements-dev.txt")
     _heavy_manifests = {"Cargo.toml", "CMakeLists.txt", "pom.xml", "build.gradle", "build.gradle.kts", "pubspec.yaml", "WORKSPACE", "MODULE.bazel"}
     wdir = bdir / "wrong"
     if wdir.is_dir():
         if any((wdir / fn).is_file() for fn in _go_py_roots):
             has_root_go_or_py = True
+        if (wdir / "uv.lock").is_file():
+            try:
+                uv_lock_sz = max(uv_lock_sz, (wdir / "uv.lock").stat().st_size)
+            except OSError:
+                pass
+        for pfn in _py_dep_files:
+            pfp = wdir / pfn
+            if pfp.is_file():
+                try:
+                    if _HEAVY_PYTHON_GPU_DEPS_RE.search(pfp.read_text(encoding="utf-8", errors="ignore")[:160000]):
+                        is_heavy_py_ml = True
+                        break
+                except OSError:
+                    pass
         if (wdir / "pnpm-workspace.yaml").is_file():
             root_pnpm_ws = True
         for lfn in ("pnpm-lock.yaml", "yarn.lock", "package-lock.json"):
@@ -1891,7 +1916,22 @@ def _classify_repo_build_fs(bdir: Path, wrong_sha: str = "HEAD") -> tuple[bool, 
                     continue
                 if fname in _go_py_roots:
                     has_root_go_or_py = True
-                elif fname == "pnpm-workspace.yaml":
+                    if fname == "uv.lock":
+                        try:
+                            uv_lock_sz = max(uv_lock_sz, int(sz_s))
+                        except ValueError:
+                            pass
+                if not is_heavy_py_ml and fname in _py_dep_files:
+                    try:
+                        _pblob = subprocess.run(
+                            ["git", "-C", str(bdir / "source.git"), "show", f"{wrong_sha or 'HEAD'}:{fname}"],
+                            capture_output=True, text=True, timeout=3,
+                        ).stdout[:160000]
+                        if _HEAVY_PYTHON_GPU_DEPS_RE.search(_pblob):
+                            is_heavy_py_ml = True
+                    except Exception:
+                        pass
+                if fname == "pnpm-workspace.yaml":
                     root_pnpm_ws = True
                 elif fname == "package.json":
                     pkg_json_count += 1
@@ -1927,19 +1967,22 @@ def _classify_repo_build_fs(bdir: Path, wrong_sha: str = "HEAD") -> tuple[bool, 
             has_root_cargo = (wdir / "Cargo.toml").is_file() if wdir.is_dir() else False
     else:
         has_root_cargo = (wdir / "Cargo.toml").is_file() if wdir.is_dir() else False
-    if has_root_go_or_py and not has_root_cargo:
+    if has_root_go_or_py and not has_root_cargo and not is_heavy_py_ml:
         is_heavy_lang = False
-    else:
-        _ws_pkg_lim = 120 if (_fast_rec and not is_heavy_lang and root_lock_kind) else (18 if (_fast_rec and not is_heavy_lang) else 5)
-        if root_pnpm_ws and (pkg_json_count >= _ws_pkg_lim or not (bdir / "source.git").is_dir()):
+    if is_heavy_py_ml or (_strict_zero_heavy and uv_lock_sz > 520000):
+        is_heavy_lang = True
+    _ws_pkg_lim = 12 if _strict_zero_heavy else (120 if (_fast_rec and not is_heavy_lang and root_lock_kind) else (18 if (_fast_rec and not is_heavy_lang) else 5))
+    if root_pnpm_ws and (pkg_json_count >= _ws_pkg_lim or not (bdir / "source.git").is_dir()):
+        is_pnpm_mono = True
+    if not is_pnpm_mono and root_lock_kind:
+        if _strict_zero_heavy:
+            lim = 600000 if root_lock_kind == "pnpm-lock.yaml" else (700000 if root_lock_kind == "yarn.lock" else 1500000)
+        elif _fast_rec and not is_heavy_lang:
+            lim = 2500000 if root_lock_kind == "pnpm-lock.yaml" else (2500000 if root_lock_kind == "yarn.lock" else 4500000)
+        else:
+            lim = 400000 if root_lock_kind == "pnpm-lock.yaml" else (600000 if root_lock_kind == "yarn.lock" else 1800000)
+        if root_max_lock > lim:
             is_pnpm_mono = True
-        if not is_pnpm_mono and root_lock_kind:
-            if _fast_rec and not is_heavy_lang:
-                lim = 2500000 if root_lock_kind == "pnpm-lock.yaml" else (2500000 if root_lock_kind == "yarn.lock" else 4500000)
-            else:
-                lim = 400000 if root_lock_kind == "pnpm-lock.yaml" else (600000 if root_lock_kind == "yarn.lock" else 1800000)
-            if root_max_lock > lim:
-                is_pnpm_mono = True
     _BUILD_FS_CLASS_CACHE[ck] = (is_pnpm_mono, is_heavy_lang)
     return is_pnpm_mono, is_heavy_lang
 

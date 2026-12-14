@@ -1773,33 +1773,35 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
         lines.append('export PATH="/opt/venv/bin:$PATH" VIRTUAL_ENV=/opt/venv')
         lines.append(
             "if command -v uv >/dev/null 2>&1; then "
+            "export UV_CONCURRENT_DOWNLOADS=4; "
+            "_UV_AE=''; if grep -rq -- '--all-extras' .github/workflows 2>/dev/null && ! grep -qiE 'nvidia-cu|torch|tensorflow|vllm|sglang|deepspeed|triton|jaxlib' uv.lock pyproject.toml 2>/dev/null; then _UV_AE='--all-extras'; fi; "
             "for _ulock in $(find . -maxdepth 3 -name uv.lock -not -path '*/.git/*' -not -path '*/node_modules/*' -not -path '*/target/*' 2>/dev/null | sort | head -n 3); do "
             "_udir=$(dirname \"$_ulock\"); "
             "(cd \"$_udir\" && { "
-            "UV_PYTHON_DOWNLOADS=automatic timeout 600 uv sync --python /opt/venv/bin/python --all-packages --all-extras --all-groups --frozen || "
-            "UV_PYTHON_DOWNLOADS=automatic timeout 600 uv sync --python /opt/venv/bin/python --all-extras --all-groups --frozen; _urc=$?; "
+            "UV_PYTHON_DOWNLOADS=automatic timeout 420 uv sync --python /opt/venv/bin/python --all-packages $_UV_AE --all-groups --frozen || "
+            "UV_PYTHON_DOWNLOADS=automatic timeout 420 uv sync --python /opt/venv/bin/python $_UV_AE --all-groups --frozen; _urc=$?; "
             "[ \"$_urc\" -eq 124 ] && exit 124; "
             "if [ \"$_urc\" -ne 0 ]; then "
-            "UV_PYTHON_DOWNLOADS=automatic timeout 600 uv sync --python /opt/venv/bin/python --all-packages --all-extras --all-groups --prerelease=allow || "
-            "UV_PYTHON_DOWNLOADS=automatic timeout 600 uv sync --python /opt/venv/bin/python --all-extras --all-groups --prerelease=allow || "
-            "UV_PYTHON_DOWNLOADS=automatic timeout 600 uv sync --python /opt/venv/bin/python --all-groups --frozen || "
-            "UV_PYTHON_DOWNLOADS=automatic timeout 600 uv sync --python /opt/venv/bin/python --frozen; _urc_fb=$?; [ \"$_urc_fb\" -eq 124 ] && exit 124; fi; }); "
+            "UV_PYTHON_DOWNLOADS=automatic timeout 420 uv sync --python /opt/venv/bin/python --all-packages $_UV_AE --all-groups --prerelease=allow || "
+            "UV_PYTHON_DOWNLOADS=automatic timeout 420 uv sync --python /opt/venv/bin/python $_UV_AE --all-groups --prerelease=allow || "
+            "UV_PYTHON_DOWNLOADS=automatic timeout 420 uv sync --python /opt/venv/bin/python --all-groups --frozen || "
+            "UV_PYTHON_DOWNLOADS=automatic timeout 420 uv sync --python /opt/venv/bin/python --frozen; _urc_fb=$?; [ \"$_urc_fb\" -eq 124 ] && exit 124; fi; }); "
             "(cd \"$_udir\" && { "
-            "UV_PROJECT_ENVIRONMENT=/opt/venv UV_PYTHON_DOWNLOADS=automatic timeout 600 uv sync --python /opt/venv/bin/python --all-packages --all-extras --all-groups --frozen --no-install-project || "
-            "UV_PROJECT_ENVIRONMENT=/opt/venv UV_PYTHON_DOWNLOADS=automatic timeout 600 uv sync --python /opt/venv/bin/python --all-extras --all-groups --frozen --no-install-project; _urc2=$?; "
+            "UV_PROJECT_ENVIRONMENT=/opt/venv UV_PYTHON_DOWNLOADS=automatic timeout 420 uv sync --python /opt/venv/bin/python --all-packages $_UV_AE --all-groups --frozen --no-install-project || "
+            "UV_PROJECT_ENVIRONMENT=/opt/venv UV_PYTHON_DOWNLOADS=automatic timeout 420 uv sync --python /opt/venv/bin/python $_UV_AE --all-groups --frozen --no-install-project; _urc2=$?; "
             "[ \"$_urc2\" -eq 124 ] && exit 124; "
             "if [ \"$_urc2\" -ne 0 ]; then "
-            "UV_PROJECT_ENVIRONMENT=/opt/venv UV_PYTHON_DOWNLOADS=automatic timeout 600 uv sync --python /opt/venv/bin/python --all-extras --all-groups --prerelease=allow --no-install-project || "
-            "UV_PROJECT_ENVIRONMENT=/opt/venv UV_PYTHON_DOWNLOADS=automatic timeout 600 uv sync --python /opt/venv/bin/python --all-groups --frozen --no-install-project; _urc2_fb=$?; [ \"$_urc2_fb\" -eq 124 ] && exit 124; fi; }); "
+            "UV_PROJECT_ENVIRONMENT=/opt/venv UV_PYTHON_DOWNLOADS=automatic timeout 420 uv sync --python /opt/venv/bin/python $_UV_AE --all-groups --prerelease=allow --no-install-project || "
+            "UV_PROJECT_ENVIRONMENT=/opt/venv UV_PYTHON_DOWNLOADS=automatic timeout 420 uv sync --python /opt/venv/bin/python --all-groups --frozen --no-install-project; _urc2_fb=$?; [ \"$_urc2_fb\" -eq 124 ] && exit 124; fi; }); "
             "if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ]; then "
-            "grep -hoE 'uv sync [^\\n;&|]*--(no-extra|extra)[^\\n;&|]*' .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null | sort -u | head -n 2 | while IFS= read -r _ucmd; do "
+            "grep -hoE 'uv sync [^\\n;&|]*--(no-extra|extra)[^\\n;&|]*' .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null | sort -u | head -n 4 | while IFS= read -r _ucmd; do "
             "(cd \"$_udir\" && UV_PYTHON_DOWNLOADS=automatic timeout 120 sh -c \"$_ucmd\" || true); done; "
             "grep -hoE 'uv sync [^\\n;&|]*--(all-packages|only-dev)[^\\n;&|]*' .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null | sort -u | head -n 2 | while IFS= read -r _ucmd2; do "
             "(cd \"$_udir\" && UV_PYTHON_DOWNLOADS=automatic timeout 120 sh -c \"$_ucmd2\" || true); done; fi; "
             "for _mpv in ${_CWCI_MPVS:-} /opt/eco-cache/uv-python/*/bin/python3 /root/.local/share/uv/python/*/bin/python3; do "
             "[ -n \"$_mpv\" ] || continue; case \"$_mpv\" in /*) [ -x \"$_mpv\" ] || continue ;; esac; "
-            "(cd \"$_udir\" && { UV_PROJECT_ENVIRONMENT=\"/tmp/_cwci_uv_$(basename \"$_mpv\")\" UV_PYTHON_DOWNLOADS=automatic timeout 240 uv sync --python \"$_mpv\" --all-packages --all-extras --all-groups --frozen --no-install-project || "
-            "UV_PROJECT_ENVIRONMENT=\"/tmp/_cwci_uv_$(basename \"$_mpv\")\" UV_PYTHON_DOWNLOADS=automatic timeout 240 uv sync --python \"$_mpv\" --all-extras --all-groups --frozen --no-install-project || "
+            "(cd \"$_udir\" && { UV_PROJECT_ENVIRONMENT=\"/tmp/_cwci_uv_$(basename \"$_mpv\")\" UV_PYTHON_DOWNLOADS=automatic timeout 240 uv sync --python \"$_mpv\" --all-packages $_UV_AE --all-groups --frozen --no-install-project || "
+            "UV_PROJECT_ENVIRONMENT=\"/tmp/_cwci_uv_$(basename \"$_mpv\")\" UV_PYTHON_DOWNLOADS=automatic timeout 240 uv sync --python \"$_mpv\" $_UV_AE --all-groups --frozen --no-install-project || "
             "UV_PROJECT_ENVIRONMENT=\"/tmp/_cwci_uv_$(basename \"$_mpv\")\" UV_PYTHON_DOWNLOADS=automatic timeout 240 uv sync --python \"$_mpv\" --all-groups --frozen --no-install-project || true; }); "
             "rm -rf \"/tmp/_cwci_uv_$(basename \"$_mpv\")\"; done; "
             "done; "
@@ -1815,8 +1817,8 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
                      "timeout 120 pip install --prefer-binary --cache-dir /opt/pip-cache -e . || true; fi; }; fi")
         lines.append("if [ \"${CWCI_IN_RECORD_ONCE:-0}\" != \"1\" ] || [ \"${CWCI_WARM_DELTA:-0}\" = \"1\" ]; then "
                      "for req in $(find . -maxdepth 4 \\( -name 'requirements*.txt' -o -name '*-requirements.txt' \\) -not -path '*/.git/*' -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 12); do "
-                     '{ timeout 90 pip download -d /opt/wheels -r "$req"; _rrc=$?; [ "$_rrc" -eq 124 ] || timeout 90 pip install --cache-dir /opt/pip-cache --find-links /opt/wheels -r "$req" || true; }; done; fi')
-        lines.append("if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ]; then timeout 60 pip download -d /opt/wheels uv pip setuptools setuptools-scm wheel build packaging hatchling hatch-vcs pathspec pluggy trove-classifiers editables flit-core poetry-core typing-extensions pytest pytest-asyncio pytest-xdist || true; fi")
+                     '{ (env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY timeout 45 pip download -d /opt/wheels -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com -r "$req" || timeout 90 pip download -d /opt/wheels -r "$req"); _rrc=$?; [ "$_rrc" -eq 124 ] || timeout 90 pip install --cache-dir /opt/pip-cache --find-links /opt/wheels -r "$req" || true; }; done; fi')
+        lines.append("if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ]; then (env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY timeout 35 pip download -d /opt/wheels -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com uv pip setuptools setuptools-scm wheel build packaging hatchling hatch-vcs pathspec pluggy trove-classifiers editables flit-core poetry-core typing-extensions pytest pytest-asyncio pytest-xdist || timeout 60 pip download -d /opt/wheels uv pip setuptools setuptools-scm wheel build packaging hatchling hatch-vcs pathspec pluggy trove-classifiers editables flit-core poetry-core typing-extensions pytest pytest-asyncio pytest-xdist || true); fi")
         lines.append("if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ] && command -v uv >/dev/null 2>&1; then timeout 60 uv pip install --python /opt/venv/bin/python --find-links /opt/wheels setuptools setuptools-scm wheel build packaging hatchling hatch-vcs pathspec pluggy trove-classifiers editables flit-core poetry-core || true; fi")
         lines.append("if [ \"${CWCI_WARM_DELTA:-0}\" != \"1\" ]; then timeout 60 pip install --cache-dir /opt/pip-cache --find-links /opt/wheels pytest pytest-asyncio pytest-xdist || true; fi")
         lines.append("find /opt/pip-cache /root/.cache/pip -type f \\( -name '*.whl' -o -name '*.tar.gz' \\) -exec ln -sft /opt/wheels {} + 2>/dev/null || true")
@@ -6222,22 +6224,27 @@ if [ "${{CWCI_PNPM_ALREADY_WARMED:-0}}" != "1" ] && find /_rec/repo -maxdepth 5 
 fi
 if [ -f /_rec/repo/uv.lock ] && command -v uv >/dev/null; then
   cd /_rec/repo || exit 1
+  export UV_CONCURRENT_DOWNLOADS=4
+  _UV_AE=""
+  if grep -rq -- '--all-extras' .github/workflows 2>/dev/null && ! grep -qiE 'nvidia-cu|torch|tensorflow|vllm|sglang|deepspeed|triton|jaxlib' uv.lock pyproject.toml 2>/dev/null; then
+    _UV_AE="--all-extras"
+  fi
   if [ -x /opt/venv/bin/python ]; then
-    UV_OFFLINE=0 timeout 600 uv sync --python /opt/venv/bin/python --locked --all-packages --all-extras --all-groups --no-install-project || {{
+    UV_OFFLINE=0 timeout 420 uv sync --python /opt/venv/bin/python --locked --all-packages $_UV_AE --all-groups --no-install-project || {{
       _urc=$?
       [ "$_urc" -eq 124 ] && exit 124
-      UV_OFFLINE=0 timeout 600 uv sync --python /opt/venv/bin/python --all-extras --all-groups --no-install-project || {{ [ "$?" -eq 124 ] && exit 124 || true; }}
+      UV_OFFLINE=0 timeout 420 uv sync --python /opt/venv/bin/python $_UV_AE --all-groups --no-install-project || {{ [ "$?" -eq 124 ] && exit 124 || true; }}
     }}
   fi
-  UV_OFFLINE=0 timeout 600 uv sync --locked --all-packages --all-extras --all-groups --no-install-project || {{
+  UV_OFFLINE=0 timeout 420 uv sync --locked --all-packages $_UV_AE --all-groups --no-install-project || {{
     _urc2=$?
     [ "$_urc2" -eq 124 ] && exit 124
-    UV_OFFLINE=0 timeout 600 uv sync --all-extras --all-groups --no-install-project || {{ [ "$?" -eq 124 ] && exit 124 || true; }}
+    UV_OFFLINE=0 timeout 420 uv sync $_UV_AE --all-groups --no-install-project || {{ [ "$?" -eq 124 ] && exit 124 || true; }}
   }}
   for _uvpy in $(grep -rhoE '3\\.(10|11|12|13|14)' .github/workflows 2>/dev/null | sort -u | head -n 5); do
-    UV_OFFLINE=0 timeout 300 uv sync --python "$_uvpy" --all-packages --all-extras --all-groups --no-install-project || UV_OFFLINE=0 timeout 300 uv sync --python "$_uvpy" --all-extras --all-groups --no-install-project || {{ [ "$?" -eq 124 ] && exit 124 || true; }}
+    UV_OFFLINE=0 timeout 240 uv sync --python "$_uvpy" --all-packages $_UV_AE --all-groups --no-install-project || UV_OFFLINE=0 timeout 240 uv sync --python "$_uvpy" $_UV_AE --all-groups --no-install-project || {{ [ "$?" -eq 124 ] && exit 124 || true; }}
   done
-  (UV_PROJECT_ENVIRONMENT=/tmp/_cwci_uv_proj UV_OFFLINE=0 timeout 300 uv sync --all-packages --all-extras --all-groups || UV_PROJECT_ENVIRONMENT=/tmp/_cwci_uv_proj UV_OFFLINE=0 timeout 300 uv sync --all-extras --all-groups || true); rm -rf /tmp/_cwci_uv_proj
+  (UV_PROJECT_ENVIRONMENT=/tmp/_cwci_uv_proj UV_OFFLINE=0 timeout 240 uv sync --all-packages $_UV_AE --all-groups || UV_PROJECT_ENVIRONMENT=/tmp/_cwci_uv_proj UV_OFFLINE=0 timeout 240 uv sync $_UV_AE --all-groups || true); rm -rf /tmp/_cwci_uv_proj
   if grep -rq 'lowest-direct' .github 2>/dev/null && [ -x /opt/venv/bin/python ]; then
     UV_OFFLINE=0 timeout 300 uv sync --python /opt/venv/bin/python --resolution lowest-direct || true
   fi
@@ -10527,6 +10534,24 @@ def build_gha_image(
             )
             save(receipt, out)
             return out
+
+    # Hard Fast-Only Guard (`v1036`): when `max_heavy_compile_slots == 0`, NEVER waste proxy bandwidth or slots
+    # on disguised heavy CUDA/PyTorch/large-lockfile (>600KB pnpm-lock / >520KB uv.lock) candidates even if
+    # an older `image-build` parent dispatched this subprocess before reloading.
+    from cwci import packager as _pkg_fast_guard
+    _th_guard = read(auditor.STORE / "throttle.json") if (auditor.STORE / "throttle.json").is_file() else {}
+    _max_hc_guard = _th_guard.get("max_heavy_compile_slots")
+    if _max_hc_guard is None:
+        _max_hc_guard = int(os.environ.get("CWCI_MAX_HEAVY_COMPILE_SLOTS", "1") or 0)
+    if int(_max_hc_guard) <= 0 and not row.get("salvage_override") and _pkg_fast_guard._is_slow_build_pool_row(row):
+        out = dict(
+            pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
+            recipe="gha-runner", state="filtered_out", gha_prefiltered_v6=False,
+            reason="deferred_heavy_slow_pool_while_max_heavy_compile_slots_0",
+            updated=time.time(),
+        )
+        save(receipt, out)
+        return out
 
     # Pre-Build Hard Pre-Filter on primary workflows & target jobs (<0.1s, saves 10-15m wasted builds)
     wf_texts: dict[str, str] = {}
