@@ -2553,6 +2553,33 @@ jobs:
         self.assertIn("UV_CACHE_DIR=/opt/eco-cache/uv", "\n".join(cmds))
         self.assertIn("/usr/local/bin/uv.cwci-real", "\n".join(cmds))
 
+    def test_v1046_strict_zero_heavy_blocks_subdir_rust_cmake_and_fat_python(self) -> None:
+        import os
+        from unittest import mock
+        from cwci import packager
+
+        with tempfile.TemporaryDirectory() as td:
+            b1 = Path(td) / "hybrid_rust"
+            (b1 / "wrong" / "crates").mkdir(parents=True)
+            (b1 / "wrong" / "package.json").write_text("{}", encoding="utf-8")
+            (b1 / "wrong" / "crates" / "Cargo.toml").write_text("[package]\nname='x'\n", encoding="utf-8")
+
+            b2 = Path(td) / "fat_py"
+            (b2 / "wrong").mkdir(parents=True)
+            (b2 / "wrong" / "requirements.txt").write_text(
+                "\n".join(f"pkg{i}==1.0.0" for i in range(70)), encoding="utf-8",
+            )
+
+            b3 = Path(td) / "light_py"
+            (b3 / "wrong").mkdir(parents=True)
+            (b3 / "wrong" / "requirements.txt").write_text("pytest==8.2.0\nhttpx==0.27.0\n", encoding="utf-8")
+
+            packager._BUILD_FS_CLASS_CACHE.clear()
+            with mock.patch.dict(os.environ, {"CWCI_MAX_HEAVY_COMPILE_SLOTS": "0", "CWCI_GHA_FAST_WARM": "1"}):
+                self.assertEqual(packager._classify_repo_build_fs(b1, "deadbeef"), (False, True))
+                self.assertEqual(packager._classify_repo_build_fs(b2, "deadbeef"), (False, True))
+                self.assertEqual(packager._classify_repo_build_fs(b3, "deadbeef"), (False, False))
+
 
 if __name__ == "__main__":
     import unittest
