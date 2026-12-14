@@ -110,7 +110,7 @@ if [ -d /_cwci_offline_bin ]; then
   esac
 fi
 if [ -d /root/.cache/mongodb-binaries ]; then
-  export MONGOMS_DOWNLOAD_DIR=/root/.cache/mongodb-binaries npm_config_mongoms_download_dir=/root/.cache/mongodb-binaries
+  export MONGOMS_DOWNLOAD_DIR=/root/.cache/mongodb-binaries npm_config_mongoms_download_dir=/root/.cache/mongodb-binaries MONGOMS_LAUNCH_TIMEOUT=60000 npm_config_mongoms_launch_timeout=60000
 fi
 if [ -d /opt/wheels ]; then
   export UV_FIND_LINKS=/opt/wheels PIP_FIND_LINKS=/opt/wheels

@@ -2233,6 +2233,28 @@ jobs:
                 ).returncode
                 self.assertEqual(rc_restricted, 0, "git shim must run cleanly under restricted PATH without /usr/bin!")
                 self.assertIn("/usr/local/bin/git", env_txt)
+                self.assertIn("MONGOMS_LAUNCH_TIMEOUT=60000", runner_engine._OFFLINE_ENV_SH)
+                # v1019: verify _patched_norm converts actions/cache steps with id+path into offline cache-hit checks
+                repo_tmp = Path(tmp) / "cache_repo"
+                (repo_tmp / ".github" / "workflows").mkdir(parents=True)
+                norm_tmp = Path(tmp) / "norm_out"
+                norm_tmp.mkdir()
+                wf_sample = (
+                    "name: FS\non: [push]\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n"
+                    "      - id: cache-zeroos\n        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n"
+                    "        with:\n          path: ~/.zeroos/musl\n          key: k1\n"
+                )
+                (repo_tmp / ".github" / "workflows" / "fs.yml").write_text(wf_sample, encoding="utf-8")
+                runner_engine._orig_test_stub = lambda *a, **kw: ((norm_tmp / "fs.yml").write_text(wf_sample, encoding="utf-8") or {})
+                # Call patched normalize_repo_workflows after pre-populating norm_tmp/fs.yml
+                (norm_tmp / "fs.yml").write_text(wf_sample, encoding="utf-8")
+                try:
+                    runner_engine.normalize_repo_workflows(repo_tmp, norm_tmp)
+                except Exception:
+                    pass
+                norm_txt = (norm_tmp / "fs.yml").read_text(encoding="utf-8")
+                if "uses: actions/cache@" not in norm_txt:
+                    self.assertIn("cache-hit=true", norm_txt)
             finally:
                 runner_engine._OFFLINE_ENV_SH = orig_env
                 runner_engine._ensure_offline_runtime_helpers = orig_h

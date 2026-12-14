@@ -112,7 +112,7 @@ for _ek, _ev in (("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", "gc.auto"), ("G
 if "PNPM_CONFIG_FETCH_RETRIES=" not in runner_engine._OFFLINE_ENV_SH:
     runner_engine._OFFLINE_ENV_SH += (
         "\nif [ -d /_cwci_offline_bin ]; then case \"$PATH\" in /_cwci_offline_bin:*) ;; *) export PATH=\"/_cwci_offline_bin:$PATH\" ;; esac; fi\n"
-        "if [ -d /root/.cache/mongodb-binaries ]; then export MONGOMS_DOWNLOAD_DIR=/root/.cache/mongodb-binaries npm_config_mongoms_download_dir=/root/.cache/mongodb-binaries; fi\n"
+        "if [ -d /root/.cache/mongodb-binaries ]; then export MONGOMS_DOWNLOAD_DIR=/root/.cache/mongodb-binaries npm_config_mongoms_download_dir=/root/.cache/mongodb-binaries MONGOMS_LAUNCH_TIMEOUT=60000 npm_config_mongoms_launch_timeout=60000; fi\n"
         "if [ -d /opt/wheels ]; then export UV_FIND_LINKS=/opt/wheels PIP_FIND_LINKS=/opt/wheels; fi\n"
         "export TURBO_CONCURRENCY=\"${TURBO_CONCURRENCY:-4}\"\n"
         "unset UV_PYTHON GIT_DISCOVERY_ACROSS_FILESYSTEM\n"
@@ -324,7 +324,7 @@ def _patched_norm(repo_dir, norm_out, *na, **nkw):
             _owf = _owd / _nwf.name
             if not _owf.is_file(): continue
             _ot = _owf.read_text(encoding="utf-8", errors="replace")
-            if "paths-filter" not in _ot: continue
+            if "paths-filter" not in _ot and "actions/cache" not in _ot: continue
             try: _od = _y.safe_load(_ot); _nd = _y.safe_load(_nwf.read_text(encoding="utf-8", errors="replace"))
             except Exception: continue
             if not isinstance(_od, dict) or not isinstance(_nd, dict): continue
@@ -332,6 +332,21 @@ def _patched_norm(repo_dir, norm_out, *na, **nkw):
             for _jid, _oj in (_od.get("jobs") or {}).items():
                 _nj = (_nd.get("jobs") or {}).get(_jid)
                 if not isinstance(_oj, dict) or not isinstance(_nj, dict): continue
+                for _ns in (_nj.get("steps") or []):
+                    if not isinstance(_ns, dict): continue
+                    _nu = str(_ns.get("uses") or "").strip().lower()
+                    if _nu.startswith("actions/cache@") or _nu.startswith("actions/cache/restore@"):
+                        _cid = str(_ns.get("id") or "").strip()
+                        _cp_raw = str(((_ns.get("with") or {}).get("path")) or "").strip()
+                        _cps = [x.strip().lstrip("!").strip() for x in _cp_raw.splitlines() if x.strip() and not x.strip().startswith(("!", "#")) and "${{" not in x and "\"" not in x and "'" not in x and "`" not in x and "$" not in x]
+                        if _cid and _cps:
+                            _conds = []
+                            for _cp in _cps[:6]:
+                                _ep = ("$HOME/" + _cp[2:]) if _cp.startswith("~/") else _cp
+                                _conds.append(f"( [ -f \"{_ep}\" ] || ( [ -d \"{_ep}\" ] && [ -n \"$(ls -A \"{_ep}\" 2>/dev/null)\" ] ) )")
+                            _ns.pop("uses", None); _ns.pop("with", None)
+                            _ns["run"] = "if " + " || ".join(_conds) + "; then echo \"cache-hit=true\" >> \"$GITHUB_OUTPUT\"; else echo \"cache-hit=false\" >> \"$GITHUB_OUTPUT\"; fi\n"
+                            _dt = True
                 for _os in (_oj.get("steps") or []):
                     if not isinstance(_os, dict) or "paths-filter" not in str(_os.get("uses") or ""): continue
                     _sid = str(_os.get("id") or "").strip(); _fv = str(((_os.get("with") or {}).get("filters")) or "").strip().removeprefix("./")
@@ -5245,6 +5260,36 @@ if wf_reqs or wf_constrained:
         if tmp_venv:
             shutil.rmtree(tmp_venv, ignore_errors=True)
 PY_WF_REQS
+fi
+if command -v python3 >/dev/null 2>&1; then
+  python3 - <<'PY_CACHE_MISS_BOOTSTRAP' 2>/dev/null || true
+import glob, os, subprocess, yaml
+ran_cmds = set()
+for wf in glob.glob('/_rec/repo/.github/workflows/*.yml') + glob.glob('/_rec/repo/.github/workflows/*.yaml'):
+    try:
+        doc = yaml.safe_load(open(wf, encoding='utf-8', errors='replace')) or dict()
+    except Exception:
+        continue
+    if not isinstance(doc, dict) or not isinstance(doc.get('jobs'), dict):
+        continue
+    for jdef in doc['jobs'].values():
+        if not isinstance(jdef, dict) or not isinstance(jdef.get('steps'), list):
+            continue
+        for st in jdef['steps']:
+            if not isinstance(st, dict):
+                continue
+            if_expr = str(st.get('if') or '')
+            run_cmd = str(st.get('run') or '').strip()
+            if 'cache-hit' not in if_expr or not run_cmd or ('$' + chr(123) + chr(123)) in run_cmd:
+                continue
+            if ('curl ' in run_cmd or 'wget ' in run_cmd) and run_cmd not in ran_cmds and len(ran_cmds) < 3:
+                ran_cmds.add(run_cmd)
+                env_b = dict(os.environ, HOME='/root')
+                try:
+                    subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', run_cmd], cwd='/_rec/repo', env=env_b, timeout=180)
+                except Exception:
+                    pass
+PY_CACHE_MISS_BOOTSTRAP
 fi
 if find /_rec/repo -maxdepth 3 -name gradlew 2>/dev/null | grep -q .; then
   python3 - <<'PY_GRADLE_DIST' 2>/dev/null || true
