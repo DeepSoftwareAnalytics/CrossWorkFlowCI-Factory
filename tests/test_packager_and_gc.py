@@ -2227,6 +2227,34 @@ jobs:
                 runner_engine.normalize_repo_workflows = orig_n
                 runner_engine.run_workflows_airgapped = orig_r
 
+        # 3) v1015: transient RunnerStartupCrashError must be retryable even when CWCI_MAX_EVAL_ATTEMPTS=1
+        with tempfile.TemporaryDirectory() as tmp2:
+            rcp = Path(tmp2) / "nop.json"
+            packager.save(
+                rcp,
+                {
+                    "agent": "nop",
+                    "state": "evaluation_error",
+                    "attempt": 1,
+                    "finished": 0.0,
+                    "exception": {"exception_type": "RunnerStartupCrashError"},
+                },
+            )
+            self.assertTrue(packager.retryable(rcp))
+            self.assertTrue(packager.due(rcp))
+            rcp_generic = Path(tmp2) / "oracle.json"
+            packager.save(
+                rcp_generic,
+                {
+                    "agent": "oracle",
+                    "state": "evaluation_error",
+                    "attempt": 1,
+                    "finished": 0.0,
+                    "exception": {"exception_type": "VerifierRuntimeError"},
+                },
+            )
+            self.assertFalse(packager.retryable(rcp_generic))
+
 
 if __name__ == "__main__":
     import unittest

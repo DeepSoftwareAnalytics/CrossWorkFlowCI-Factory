@@ -2888,6 +2888,8 @@ def retryable(receipt):
         return True
     r = read(receipt)
     max_att = int(os.environ.get("CWCI_MAX_EVAL_ATTEMPTS", "1") or 1)
+    if (r.get("exception") or {}).get("exception_type") == "RunnerStartupCrashError":
+        max_att = max(max_att, 3)
     return r.get("state") == "evaluation_error" and r.get("attempt", 1) < max_att
 
 
@@ -2895,9 +2897,13 @@ def due(receipt):
     if not receipt.exists():
         return True
     r=read(receipt)
+    is_startup_crash = (r.get("exception") or {}).get("exception_type") == "RunnerStartupCrashError"
     max_att = int(os.environ.get("CWCI_MAX_EVAL_ATTEMPTS", "1") or 1)
+    if is_startup_crash:
+        max_att = max(max_att, 3)
+    backoff = 5 if is_startup_crash else 60 * 2 ** (r.get("attempt", 1) - 1)
     return (r.get("state")=="evaluation_error" and r.get("attempt",1)<max_att
-            and time.time()>=r.get("finished",0)+60*2**(r.get("attempt",1)-1))
+            and time.time()>=r.get("finished",0)+backoff)
 
 
 def execute(task, agent, jobs, cli, *, expected_image=None):
@@ -3892,12 +3898,23 @@ def execute_locked(task, agent, jobs, cli, *, expected_image=None):
                 if _inline_idx > 0 and _rem_wall < 180:
                     break
                 _trial_started_at = time.time()
-                if _run_direct_gha_verifier_trial(
-                    Path(task), harbor_agent, agent, jobs, job, max_wall_sec=max(180, _rem_wall - 30),
-                    expected_image=expected_image,
-                ):
-                    cleanup_trial_containers(job)
-                    results = list(job.glob("*/result.json"))
+                for _sc_try in range(3):
+                    _rem_sc = int(eval_wall_cap - (time.monotonic() - eval_t0))
+                    if _sc_try > 0 and _rem_sc < 120:
+                        break
+                    if _run_direct_gha_verifier_trial(
+                        Path(task), harbor_agent, agent, jobs, job, max_wall_sec=max(180, _rem_sc - 30),
+                        expected_image=expected_image,
+                    ):
+                        cleanup_trial_containers(job)
+                        results = list(job.glob("*/result.json"))
+                    if len(results) == 1 and ((read(results[0]).get("exception_info") or {}).get("exception_type") == "RunnerStartupCrashError") and _sc_try < 2:
+                        if job.exists():
+                            job.rename(jobs / f"{agent}-startupcrash-{_sc_try + 1}-{time.time_ns()}")
+                        results = []
+                        time.sleep(2 + _sc_try * 2)
+                        continue
+                    break
                 if len(results) != 1 or _inline_idx + 1 >= max_inline_tries:
                     break
                 trial_doc = read(results[0])
