@@ -930,7 +930,8 @@ def _run_agent_prebuild_gate(
             + "\n".join(build_hints) + "\n\n"
             "Tasks:\n"
             "1. offline_feasible: set false ONLY if the causal failing test unmistakably CANNOT run inside an airgapped Linux container "
-            "(e.g. calls live public internet/registry APIs without mocking, requires cloud/LLM API secrets, nested Docker/DinD/Kubernetes, Android/macOS/Windows-only runner, or wrong_sha will not fail on any Linux test job). Otherwise true.\n"
+            "(e.g. calls live public internet/registry APIs without mocking, requires cloud/LLM API secrets, nested Docker/DinD/Kubernetes, Android/macOS/Windows-only runner, or wrong_sha will not fail on any Linux test job; "
+            "workflow steps that run 'pixi update'/'poetry update'/'conda update'/'uv lock --upgrade' to re-solve floating upstream dependencies online MUST be rejected (offline_feasible=false), because the repo resets to original lockfile before offline eval). Otherwise true.\n"
             "2. causal_workflow & causal_job_ids: identify the exact workflow filename (e.g. 'ci.yml') and YAML `jobs:` key(s) that run the real tests exercising `developer.patch` (so wrong_sha FAILS and right_sha PASSES, avoiding lint-only/govulncheck/paths-only jobs that cause nop=1.0). Include any required upstream `needs:` setup/build jobs.\n"
             "3. matrix_pins: if the causal job uses a matrix (e.g. suite/os/python-version), pin dynamic keys to the single Linux branch that reproduces the failure (leave [] if current matrix_pin is already good).\n"
             "4. extra_apt_packages / extra_prewarm_cmds / offline_safe_env: list any non-standard Ubuntu 24.04 apt -dev/CLI packages (<=6) or safe online dependency/codegen commands (<=3, e.g. subdirectory pip/pnpm/cargo fetch or prisma/proto codegen) needed during Phase-1 online pre-warm so Phase-2 offline tests succeed."
@@ -3078,6 +3079,7 @@ _OFFLINE_HAZARD = re.compile(
     r"|dominikh/staticcheck-action|\bgit\b[^\n;&|]*\b(?:clone|fetch)\b[^\n;&|]*https?://"
     r"|\bensure_signed\.sh\b|\bgit\s+verify-(?:commit|tag)\b|\bgpg\s+--verify\b|\broot\s+permission\s+migration\s+regressions\b"
     r"|\bgh\s+(?:pr|issue|api|release|run|workflow|repo|auth|gist)\b|\bORCAMENTO_(?:MIN|SEGUNDOS)\b"
+    r"|\b(?:pixi|conda|mamba|micromamba|poetry)\s+update\b|\buv\s+lock\s+--upgrade\b"
     r"|\bcargo\s+(?:\+\S+\s+)?miri\b|\bpwsh(?:\.exe)?\b", re.I,
 )
 _PRIVATE_IMAGE_SECRET_RE = re.compile(r"\$\{\{\s*secrets\.", re.I)
