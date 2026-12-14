@@ -2495,6 +2495,28 @@ jobs:
         self.assertIn("scripts\\.install_", warm_sh)
         self.assertIn("uv tool install", warm_sh)
 
+    def test_v1044_uv_exact_url_cache_and_r5_workdir_fix(self) -> None:
+        from cwci import gha_packager
+
+        dograh_log = (
+            "error: Failed to download `noveum-trace @ https://files.pythonhosted.org/packages/e7/53/"
+            "noveum_trace-1.5.21-py3-none-any.whl#sha256=03e9`\n"
+            "  cause: Network connectivity is disabled, but the requested data wasn't found in the cache"
+        )
+        _, cmds_uv, rsn_uv = gha_packager._deterministic_missing_dep_repair(dograh_log)
+        self.assertIn("uv:offline-wheel-cache", rsn_uv)
+        joined = "\n".join(cmds_uv)
+        self.assertIn("noveum_trace-1.5.21-py3-none-any.whl", joined)
+        self.assertIn("requirements*.txt", joined)
+        self.assertIn("/usr/local/bin/uv.cwci-real", joined)
+
+        pkg_src = (Path(__file__).resolve().parents[1] / "cwci" / "packager.py").read_text(encoding="utf-8")
+        gp_src = (Path(__file__).resolve().parents[1] / "cwci" / "gha_packager.py").read_text(encoding="utf-8")
+        self.assertIn('_ns_r5[\\"working-directory\\"] = \\".\\"', pkg_src)
+        self.assertIn("_cwci_svc_bridge_$$.js", pkg_src)
+        self.assertIn('_ns_r5["working-directory"] = "."', gp_src)
+        self.assertIn("_cwci_svc_bridge_$$.js", gp_src)
+
 
 if __name__ == "__main__":
     import unittest

@@ -387,11 +387,22 @@ def _patched_norm(repo_dir, norm_out, *na, **nkw):
             _owf = _owd / _nwf.name
             if not _owf.is_file(): continue
             _ot = _owf.read_text(encoding="utf-8", errors="replace")
-            if "paths-filter" not in _ot and "actions/cache" not in _ot: continue
-            try: _od = _y.safe_load(_ot); _nd = _y.safe_load(_nwf.read_text(encoding="utf-8", errors="replace"))
+            _nt = _nwf.read_text(encoding="utf-8", errors="replace")
+            if "paths-filter" not in _ot and "actions/cache" not in _ot and "[cwci R5]" not in _nt: continue
+            try: _od = _y.safe_load(_ot); _nd = _y.safe_load(_nt)
             except Exception: continue
             if not isinstance(_od, dict) or not isinstance(_nd, dict): continue
             _dt = False
+            for _jid_n, _nj_any in (_nd.get("jobs") or {}).items():
+                if not isinstance(_nj_any, dict): continue
+                for _ns_r5 in (_nj_any.get("steps") or []):
+                    if isinstance(_ns_r5, dict) and "[cwci R5]" in str(_ns_r5.get("name") or ""):
+                        if _ns_r5.get("working-directory") != ".":
+                            _ns_r5["working-directory"] = "."; _dt = True
+                        _r5_run = str(_ns_r5.get("run") or "")
+                        if "/tmp/_cwci_svc_bridge.js" in _r5_run:
+                            _ns_r5["run"] = _r5_run.replace("/tmp/_cwci_svc_bridge.js", "/tmp/_cwci_svc_bridge_$$.js").replace("/tmp/_cwci_svc_bridge.log", "/tmp/_cwci_svc_bridge_$$.log")
+                            _dt = True
             for _jid, _oj in (_od.get("jobs") or {}).items():
                 _nj = (_nd.get("jobs") or {}).get(_jid)
                 if not isinstance(_oj, dict) or not isinstance(_nj, dict): continue
@@ -9277,8 +9288,45 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
                 "UV_PROJECT_ENVIRONMENT=\"/tmp/_uv_inc_${_rpv}\" UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 90 uv sync --python \"$_rpv\" --no-install-project || true; "
                 "rm -rf \"/tmp/_uv_inc_${_rpv}\")); done; done"
             )
+        uv_exact_specs = sorted(
+            {m.group(0) for m in re.finditer(r"https://files\.pythonhosted\.org/[^\s`'\"#]+", ci_log)}
+            | {
+                m.group(1)
+                for m in re.finditer(r"Failed to download `([A-Za-z0-9_.-]+(?:\[[A-Za-z0-9_,.-]+\])?(?:==[A-Za-z0-9_.+-]+)?)`", ci_log)
+            }
+            | {
+                m.group(1)
+                for m in re.finditer(r"Failed to download `([A-Za-z0-9_.-]+)\s*@\s*https://", ci_log)
+            }
+        )[:16]
+        uv_exact_sh = ""
+        if uv_exact_specs:
+            q_specs = " ".join(shlex.quote(s) for s in uv_exact_specs)
+            uv_exact_sh = (
+                f" && mkdir -p /opt/wheels /tmp/_uv_exact_t && "
+                f"(python3 -m pip download --disable-pip-version-check -d /opt/wheels {q_specs} || true) && "
+                f"for _epy in /opt/venv/bin/python python3 /opt/eco-cache/uv-python/*/bin/python3; do "
+                f"_epb=$(command -v \"$_epy\" 2>/dev/null || echo \"$_epy\"); [ -x \"$_epb\" ] || continue; "
+                f"UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 90 uv pip install --python \"$_epb\" --target /tmp/_uv_exact_t {q_specs} || true; "
+                f"rm -rf /tmp/_uv_exact_t && mkdir -p /tmp/_uv_exact_t; done; rm -rf /tmp/_uv_exact_t"
+            )
+        uv_shim_install_sh = (
+            " && if [ -x /usr/local/bin/uv ] && [ ! -e /usr/local/bin/uv.cwci-real ] && [ \"$(head -c 2 /usr/local/bin/uv 2>/dev/null || true)\" != \"#!\" ]; then "
+            "mv /usr/local/bin/uv /usr/local/bin/uv.cwci-real; fi && "
+            "if [ -x /usr/local/bin/uv.cwci-real ]; then "
+            "printf '#!/bin/sh\\nif [ \"${UV_OFFLINE:-}\" = \"1\" ]; then export UV_FIND_LINKS=\"${UV_FIND_LINKS:-/opt/wheels}\" UV_CACHE_DIR=\"${UV_CACHE_DIR:-/opt/eco-cache/uv}\"; "
+            "case \" $* \" in *\" sync \"*|*\" run \"*) if [ -f uv.lock ] || [ -f ../uv.lock ] || [ -f ../../uv.lock ]; then export UV_FROZEN=\"${UV_FROZEN:-1}\"; else unset UV_FROZEN; fi ;; esac; fi\\n"
+            "exec /usr/local/bin/uv.cwci-real \"$@\"\\n' > /usr/local/bin/uv && chmod 755 /usr/local/bin/uv; fi"
+        )
+        uv_req_sh = (
+            " && for _rf in $(find /tmp/inc_work -maxdepth 4 -name 'requirements*.txt' -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 6); do "
+            "for _rpy in /opt/venv/bin/python python3 /opt/eco-cache/uv-python/*/bin/python3; do "
+            "_rpb=$(command -v \"$_rpy\" 2>/dev/null || echo \"$_rpy\"); [ -x \"$_rpb\" ] || continue; "
+            "UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 90 uv pip install --python \"$_rpb\" --target /tmp/_uv_req_t -r \"$_rf\" || true; "
+            "rm -rf /tmp/_uv_req_t; done; done"
+        )
         uv_warm_cmd = (
-            "mkdir -p /opt/eco-cache/uv /opt/eco-cache/uv-python /root/.cache && "
+            "mkdir -p /opt/eco-cache/uv /opt/eco-cache/uv-python /opt/wheels /root/.cache && "
             "([ -d /root/.cache/uv ] && [ ! -L /root/.cache/uv ] && cp -an /root/.cache/uv/. /opt/eco-cache/uv/ 2>/dev/null || true; "
             "[ ! -L /root/.cache/uv ] && rm -rf /root/.cache/uv || true) && "
             "ln -sfn /opt/eco-cache/uv /root/.cache/uv && "
@@ -9286,10 +9334,13 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
             "(cd \"$(dirname \"$_ul\")\" && ("
             "UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 90 uv sync --all-packages --all-extras --all-groups --no-install-project || "
             "UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 60 uv sync --dev --frozen --no-install-project || true); "
-            "for _upy in /opt/eco-cache/uv-python/*/bin/python3; do [ -x \"$_upy\" ] || continue; "
+            "for _upy in /opt/venv/bin/python /opt/eco-cache/uv-python/*/bin/python3; do [ -x \"$_upy\" ] || continue; "
             "UV_PROJECT_ENVIRONMENT=\"/tmp/_uv_auto_$(basename $(dirname $(dirname $_upy)))\" UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 75 uv sync --python \"$_upy\" --all-packages --all-extras --all-groups --no-install-project || true; "
             "rm -rf \"/tmp/_uv_auto_$(basename $(dirname $(dirname $_upy)))\"; done) && rm -rf \"$(dirname \"$_ul\")/.venv\" 2>/dev/null || true; done"
+            + uv_exact_sh
+            + uv_req_sh
             + py_loop_sh
+            + uv_shim_install_sh
         )
         if uv_warm_cmd not in cmds:
             cmds.append(uv_warm_cmd)
@@ -9306,12 +9357,38 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         "No solution found when resolving dependencies" in ci_log
         or "Unable to find lockfile at `uv.lock`, but `UV_FROZEN=1` was provided" in ci_log
     ):
+        uv_missing_sol = sorted(
+            {
+                m.group(1)
+                for m in re.finditer(r"Because ([A-Za-z0-9_.-]+(?:\[[A-Za-z0-9_,.-]+\])?) was not found in the cache", ci_log)
+                if m.group(1).lower() not in ("only", "the", "no", "there")
+            }
+        )[:16]
+        uv_sol_extra_sh = ""
+        if uv_missing_sol:
+            q_sol = " ".join(shlex.quote(s) for s in uv_missing_sol)
+            uv_sol_extra_sh = (
+                f" && mkdir -p /opt/wheels /tmp/_uv_sol_t && "
+                f"(python3 -m pip download --disable-pip-version-check -d /opt/wheels {q_sol} || true) && "
+                f"for _spy in /opt/venv/bin/python python3 /opt/eco-cache/uv-python/*/bin/python3; do "
+                f"_spb=$(command -v \"$_spy\" 2>/dev/null || echo \"$_spy\"); [ -x \"$_spb\" ] || continue; "
+                f"UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 90 uv pip install --python \"$_spb\" --target /tmp/_uv_sol_t {q_sol} || true; "
+                f"rm -rf /tmp/_uv_sol_t && mkdir -p /tmp/_uv_sol_t; done; rm -rf /tmp/_uv_sol_t"
+            )
         uv_frozen_cmd = (
-            "mkdir -p /opt/eco-cache/uv /root/.cache && ln -sfn /opt/eco-cache/uv /root/.cache/uv && "
+            "mkdir -p /opt/eco-cache/uv /opt/wheels /root/.cache && ln -sfn /opt/eco-cache/uv /root/.cache/uv && "
             "for _ul in $(find /tmp/inc_work -maxdepth 4 \\( -name uv.lock -o -name pyproject.toml \\) -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 6); do "
             "(cd \"$(dirname \"$_ul\")\" && (UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 180 uv sync --all-packages --all-extras --all-groups --no-install-project || "
-            "UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 180 uv sync || true)) && rm -rf \"$(dirname \"$_ul\")/.venv\" 2>/dev/null || true; done && "
-            "if [ -x /usr/local/bin/uv ] && [ ! -e /usr/local/bin/uv.cwci-real ] && [ \"$(head -c 2 /usr/local/bin/uv 2>/dev/null || true)\" != \"#!\" ]; then "
+            "UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 180 uv sync || true); "
+            "if [ -f pyproject.toml ]; then "
+            "_extras=$(python3 -c 'import tomllib; d=tomllib.load(open(\"pyproject.toml\",\"rb\")); ex=list((d.get(\"project\") or {}).get(\"optional-dependencies\") or {}); print(\",\".join(ex))' 2>/dev/null || true); "
+            "for _upy in /opt/venv/bin/python python3 /opt/eco-cache/uv-python/*/bin/python3; do "
+            "_upb=$(command -v \"$_upy\" 2>/dev/null || echo \"$_upy\"); [ -x \"$_upb\" ] || continue; "
+            "if [ -n \"$_extras\" ]; then UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 120 uv pip install --python \"$_upb\" --target /tmp/_uv_opt_t \".[$_extras]\" --no-deps || "
+            "UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 120 uv pip install --python \"$_upb\" --target /tmp/_uv_opt_t \".[$_extras]\" || true; rm -rf /tmp/_uv_opt_t; fi; "
+            "done; fi) && rm -rf \"$(dirname \"$_ul\")/.venv\" 2>/dev/null || true; done"
+            + uv_sol_extra_sh +
+            " && if [ -x /usr/local/bin/uv ] && [ ! -e /usr/local/bin/uv.cwci-real ] && [ \"$(head -c 2 /usr/local/bin/uv 2>/dev/null || true)\" != \"#!\" ]; then "
             "mv /usr/local/bin/uv /usr/local/bin/uv.cwci-real; fi && "
             "if [ -x /usr/local/bin/uv.cwci-real ]; then "
             "printf '#!/bin/sh\\nif [ \"${UV_OFFLINE:-}\" = \"1\" ]; then export UV_FIND_LINKS=\"${UV_FIND_LINKS:-/opt/wheels}\" UV_CACHE_DIR=\"${UV_CACHE_DIR:-/opt/eco-cache/uv}\"; "
