@@ -4211,19 +4211,8 @@ def run_eval_queue(cli, follow, workers=6):
                             act_id = live_img_map.get(img_tag, "")
                             img_missing = not act_id
                         else:
-                            act_id = ""
+                            act_id = str(image.get("image") or "")
                             img_missing = False
-                            try:
-                                insp_r = subprocess.run(
-                                    ["docker", "image", "inspect", "--format", "{{.Id}}", img_tag],
-                                    capture_output=True, text=True, timeout=25,
-                                )
-                                if insp_r.returncode == 0:
-                                    act_id = insp_r.stdout.strip()
-                                elif "no such image" in (insp_r.stderr or "").lower():
-                                    img_missing = True
-                            except subprocess.TimeoutExpired:
-                                pass
                         if act_id.startswith("sha256:") and act_id != image.get("image"):
                             logging.info("Syncing in-place repaired digest for %s (%s -> %s)", img_tag, str(image.get("image"))[:19], act_id[:19])
                             image["image"] = act_id
@@ -4279,10 +4268,17 @@ def run_eval_queue(cli, follow, workers=6):
                                 pass
             # v931: Also pick up any already-packaged GHA task whose Docker image is live in DinD
             # even if `workflow-build/status.json` was rotated during salvage/reset.
-            if live_img_map and (campaign / "tasks").is_dir():
+            if (campaign / "tasks").is_dir():
                 for existing_td in sorted((campaign / "tasks").glob("*-gha")):
                     if existing_td in ready_tasks:
                         continue
+                    ex_ev_evals = campaign / "evidence" / existing_td.name / "evaluations"
+                    if ex_ev_evals.is_dir():
+                        if any(
+                            str((read(_ap) or {}).get("status") or "") not in ("", "evaluating")
+                            for _ap in ex_ev_evals.glob("*/admission.json")
+                        ):
+                            continue
                     ex_lp = existing_td / "environment.lock.json"
                     if not ex_lp.is_file():
                         continue
@@ -4292,11 +4288,18 @@ def run_eval_queue(cli, follow, workers=6):
                         ex_repo = str(ex_cfg.get("repository") or "")
                         ex_wrong = str(ex_cfg.get("fault") or "")
                         ex_right = str(ex_cfg.get("repair") or "")
-                        if not (ex_tag and ex_repo and ex_wrong and ex_right) or ex_tag not in live_img_map:
+                        if not (ex_tag and ex_repo and ex_wrong and ex_right):
                             continue
+                        if live_img_map is not None:
+                            if ex_tag not in live_img_map:
+                                continue
+                            live_id = live_img_map[ex_tag]
+                        else:
+                            live_id = str(ex_cfg.get("image") or "")
+                            if not live_id:
+                                continue
                         if is_pair_published_in_harbor_tasks({"repository": ex_repo, "wrong": ex_wrong, "right": ex_right}):
                             continue
-                        live_id = live_img_map[ex_tag]
                         if ex_cfg.get("image") != live_id:
                             ex_cfg["image"] = live_id
                             save(ex_lp, ex_cfg)
@@ -4336,22 +4339,6 @@ def run_eval_queue(cli, follow, workers=6):
                     if cand_git.is_dir() and not auditor.final_commit_touches_non_test_source(cand_git, str(pair[1]), str(pair[2])):
                         reclaimable.append((cfg, cfg["image"], False))
                         continue
-                if live_img_map is not None:
-                    if live_img_map.get(cfg["image_tag"]) != cfg["image"]:
-                        continue
-                else:
-                    base = subprocess.run(["docker", "image", "inspect", "--format", "{{.Id}}",
-                                           cfg["image_tag"]], capture_output=True, text=True)
-                    if base.returncode or base.stdout.strip() != cfg["image"]:
-                        continue
-                # Packages are frozen when published. Detect changes before reusing a receipt.
-                try:
-                    stamp = tuple((p, p.stat().st_mtime_ns, p.stat().st_size)
-                                  for p in sorted(task.rglob("*")) if p.is_file())
-                    if task not in signatures or stamp != signatures[task][0]:
-                        signatures[task] = stamp, package_key(task)
-                except OSError:
-                    continue
                 ev_slug_evals = campaign / "evidence" / task.name / "evaluations"
                 if ev_slug_evals.is_dir():
                     _prior_slug_adms = [
@@ -4361,6 +4348,25 @@ def run_eval_queue(cli, follow, workers=6):
                     if _prior_slug_adms:
                         reclaimable.append((cfg, cfg["image"], accepted.exists()))
                         continue
+                if live_img_map is not None:
+                    if live_img_map.get(cfg["image_tag"]) != cfg["image"]:
+                        continue
+                else:
+                    try:
+                        base = subprocess.run(["docker", "image", "inspect", "--format", "{{.Id}}",
+                                               cfg["image_tag"]], capture_output=True, text=True, timeout=12)
+                        if base.returncode or base.stdout.strip() != cfg["image"]:
+                            continue
+                    except subprocess.TimeoutExpired:
+                        continue
+                # Packages are frozen when published. Detect changes before reusing a receipt.
+                try:
+                    stamp = tuple((p, p.stat().st_mtime_ns, p.stat().st_size)
+                                  for p in sorted(task.rglob("*")) if p.is_file())
+                    if task not in signatures or stamp != signatures[task][0]:
+                        signatures[task] = stamp, package_key(task)
+                except OSError:
+                    continue
                 jobs = control_jobs_for_key(ev_slug_evals, signatures[task][1])
                 task_repo[jobs] = pair[0]
                 if cfg.get("engine_v6"):
