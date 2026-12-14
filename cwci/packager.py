@@ -2550,7 +2550,11 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                             int(row.get("kickoff_priority", 1000) or 1000) <= -200
                             or (
                                 os.environ.get("CWCI_ALLOW_LOCAL_READY_SOURCE_STEAL", "1").strip().lower() not in ("0", "false", "no")
-                                and not _is_slow_build_pool_row(row, _has_sibling_image_ready(row["repository"]))
+                                and not auditor.HEAVY_GUI_ELECTRON_TRAP_RE.search(row["repository"])
+                                and (
+                                    not _is_slow_build_pool_row(row, _has_sibling_image_ready(row["repository"]))
+                                    or max_heavy_compile > 0
+                                )
                             )
                         )
                     )

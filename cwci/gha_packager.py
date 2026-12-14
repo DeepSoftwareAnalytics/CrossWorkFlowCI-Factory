@@ -8003,16 +8003,14 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         cmd_name = m.group(1)
         if cmd_name in DETERMINISTIC_CMD_APT_MAP:
             _add_apt(DETERMINISTIC_CMD_APT_MAP[cmd_name], f"cmd:{cmd_name}")
-    need_pnpm_meta = "ERR_PNPM_NO_OFFLINE_META" in ci_log
     pnpm_meta_step = (
         " && (cd \"$pdir\" && XDG_CACHE_HOME=/root/.cache NPM_CONFIG_OFFLINE=false npm_config_offline=false "
-        "timeout 120 pnpm install --ignore-scripts --lockfile-only --store-dir=/opt/npm-cache/pnpm-store "
+        "timeout 300 pnpm install --ignore-scripts --lockfile-only --store-dir=/opt/npm-cache/pnpm-store "
         "--config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || true)"
-        if need_pnpm_meta
-        else ""
     )
     pnpm_full_cmd = (
-        "mkdir -p /usr/local/lib/node_modules/pnpm /opt/npm-cache/pnpm-store && "
+        "mkdir -p /usr/local/lib/node_modules/pnpm /opt/npm-cache/pnpm-store /root/.config/pnpm && "
+        "export XDG_CONFIG_HOME=/root/.config && "
         "_pm_ver=$(sed -n 's/.*\"packageManager\"[[:space:]]*:[[:space:]]*\"pnpm@\\([0-9][0-9.]*\\).*/\\1/p' ./package.json 2>/dev/null | head -n1 || true) && "
         "case \"$_pm_ver\" in 8) _pm_ver=8.15.9 ;; 9) _pm_ver=9.15.9 ;; 10|\"\") _pm_ver=10.27.0 ;; 11) _pm_ver=11.7.0 ;; 12) _pm_ver=12.28.0 ;; esac && "
         "_cur_pnpm=$(pnpm --version 2>/dev/null || true) && "
@@ -8026,9 +8024,17 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         "([ -e /opt/eco-cache/pnpm/pnpm ] && ln -sfn /usr/local/bin/pnpm /opt/eco-cache/pnpm/pnpm || true))) && "
         "for pdir in $(find . -maxdepth 4 -name pnpm-lock.yaml -not -path '*/node_modules/*' -exec dirname {} \\; 2>/dev/null | sort -u | head -n 4); do "
         "(cd \"$pdir\" && export XDG_CACHE_HOME=/root/.cache NPM_CONFIG_OFFLINE=false npm_config_offline=false && "
-        "(timeout 120 pnpm fetch --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || "
-        "timeout 120 pnpm fetch --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmmirror.com --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || true))"
+        "(timeout 600 pnpm fetch --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false || "
+        "timeout 600 pnpm fetch --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.registry=https://registry.npmmirror.com --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false))"
         + pnpm_meta_step +
+        " && (_ps_tmp=$(mktemp -d /tmp/_cwci_inc_pnpm_XXXXXX) && cp -a \"$pdir/package.json\" \"$pdir/pnpm-lock.yaml\" \"$_ps_tmp/\" && "
+        "([ ! -f \"$pdir/pnpm-workspace.yaml\" ] || cp -a \"$pdir/pnpm-workspace.yaml\" \"$_ps_tmp/\") && "
+        "for _sp in $(cd \"$pdir\" && find . -maxdepth 4 -name package.json -not -path './package.json' -not -path '*/node_modules/*' 2>/dev/null); do "
+        "mkdir -p \"$_ps_tmp/$(dirname \"$_sp\")\" && cp -a \"$pdir/$_sp\" \"$_ps_tmp/$_sp\"; done && "
+        "(cd \"$_ps_tmp\" && env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy "
+        "NPM_CONFIG_OFFLINE=true npm_config_offline=true PNPM_CONFIG_OFFLINE=true pnpm_config_offline=true "
+        "timeout 180 pnpm install --offline --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store "
+        "--config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false) && rm -rf \"$_ps_tmp\" || { rm -rf \"$_ps_tmp\"; exit 1; })"
         "; done"
     )
     for m in re.finditer(r"(?:^|\s|:\s*)([A-Za-z0-9_.-]+):\s+command not found\b", ci_log, re.M):

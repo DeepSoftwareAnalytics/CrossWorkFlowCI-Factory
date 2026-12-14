@@ -2255,6 +2255,16 @@ jobs:
             )
             self.assertFalse(packager.retryable(rcp_generic))
 
+        # 4) v1016: pnpm deterministic repair must use 600s full fetch + fail-closed --offline preflight (never swallow 120s timeout) and pass bash -n
+        _, pnpm_rep_cmds, pnpm_rep_rsn = gha_packager._deterministic_missing_dep_repair(
+            "ERR_PNPM_NO_OFFLINE_TARBALL A package is missing from the store"
+        )
+        self.assertTrue(pnpm_rep_cmds)
+        self.assertIn("timeout 600 pnpm fetch", pnpm_rep_cmds[0])
+        self.assertIn("pnpm install --offline --frozen-lockfile", pnpm_rep_cmds[0])
+        self.assertNotIn("timeout 120 pnpm fetch", pnpm_rep_cmds[0])
+        subprocess.run(["bash", "-n"], input=pnpm_rep_cmds[0], text=True, check=True)
+
 
 if __name__ == "__main__":
     import unittest
