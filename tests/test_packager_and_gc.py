@@ -2517,6 +2517,42 @@ jobs:
         self.assertIn('_ns_r5["working-directory"] = "."', gp_src)
         self.assertIn("_cwci_svc_bridge_$$.js", gp_src)
 
+    def test_v1045_unshackle_agent_env_prefixed_cmds_and_uv_cache(self) -> None:
+        from unittest import mock
+        from cwci import gha_packager
+
+        kept = gha_packager._sanitize_agent_warm_cmds([
+            "UV_OFFLINE=0 UV_CACHE_DIR=/opt/eco-cache/uv uv pip install --target /tmp/t noveum-trace==1.5.21 && rm -rf /tmp/t",
+            "CARGO_NET_OFFLINE=false timeout 120 cargo fetch --manifest-path v2/Cargo.toml",
+            "docker run --privileged alpine",
+            "rm -rf /",
+        ])
+        self.assertEqual(len(kept), 2)
+        self.assertIn("UV_CACHE_DIR=/opt/eco-cache/uv uv pip install", kept[0])
+        self.assertIn("CARGO_NET_OFFLINE=false timeout 120 cargo fetch", kept[1])
+
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(
+                gha_packager,
+                "_ask_agent_fast",
+                return_value={
+                    "verdict": "repairable",
+                    "reason": "missing wheel in uv cache",
+                    "apt_packages": [],
+                    "pip_packages": ["noveum-trace==1.5.21"],
+                    "npm_global_packages": [],
+                    "extra_prewarm_cmds": [],
+                    "offline_safe_env": [],
+                },
+            ):
+                v, _, cmds, _, _ = gha_packager._agent_eval_hot_repair_plan(
+                    repo="dograh-hq/dograh", wrong="3bff44ff", right="2d402c8c",
+                    side="oracle", ci_log="Failed to download noveum-trace", build_dir=Path(td),
+                )
+        self.assertEqual(v, "repairable")
+        self.assertIn("UV_CACHE_DIR=/opt/eco-cache/uv", "\n".join(cmds))
+        self.assertIn("/usr/local/bin/uv.cwci-real", "\n".join(cmds))
+
 
 if __name__ == "__main__":
     import unittest

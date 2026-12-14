@@ -809,12 +809,15 @@ _FORBIDDEN_AGENT_ENV_KEYS = {
 }
 _SAFE_AGENT_CMD_PREFIX_RE = re.compile(
     r"^(?:cd\s+[A-Za-z0-9_./-]{1,120}\s*&&\s*)?"
+    r"(?:(?:env\s+(?:-u\s+[A-Za-z_][A-Za-z0-9_]*\s+)*)?(?:[A-Za-z_][A-Za-z0-9_]*=(?:\"[^\"\n`]*\"|'[^'\n`]*'|[^\s;&|`$]*)\s+)*)"
+    r"(?:timeout\s+(?:--foreground\s+)?[0-9]+s?\s+)?"
     r"(?:pip3?|uv|npm|pnpm|yarn|bun|cargo|go|composer|bundle|gem|npx|python3?|make|prisma|buf|protoc|"
-    r"apt-get|curl|chmod|ln|cp|mkdir|pixi|yq|node-gyp|git\s+(?:submodule|clone))\b"
+    r"apt-get|curl|chmod|ln|cp|mkdir|find|sed|tar|unzip|export|env|bash|sh|rustup|poetry|cmake|ninja|ldconfig|"
+    r"pixi|yq|node-gyp|git\s+(?:submodule|clone|config))\b"
 )
 _FORBIDDEN_AGENT_CMD_RE = re.compile(
-    r"(?:`|\$\(|;\s*rm\b|\brm\s+-rf\s+/|\bgit\s+(?:remote|push|fetch|reset|checkout)\b|"
-    r"\bdocker\b|\bsudo\b|\bssh\b|\bscp\b|\bnc\b|\bSocat\b|/etc/passwd|/etc/shadow|>\s*/etc/)",
+    r"(?:`|\brm\s+-rf\s+/(?:\s|$)|\bgit\s+(?:remote|push)\b|"
+    r"\bdocker\b|\bsudo\b|\bssh\b|\bscp\b|\bnc\b|\bSocat\b|/etc/passwd|/etc/shadow|>\s*/etc/(?:passwd|shadow|sudoers))",
     re.I,
 )
 
@@ -848,9 +851,10 @@ def _sanitize_agent_warm_cmds(cmds: Any, *, max_cmds: int = 8) -> list[str]:
         return out
     for raw in cmds:
         c = str(raw or "").strip()
-        if not c or "\n" in c or "\r" in c or len(c) > 380:
+        if not c or "\n" in c or "\r" in c or len(c) > 760:
             continue
         if not _SAFE_AGENT_CMD_PREFIX_RE.search(c) or _FORBIDDEN_AGENT_CMD_RE.search(c):
+            logging.info("[cwci-agent] filtered warm cmd: %s", c[:160])
             continue
         if c not in out:
             out.append(c)
@@ -10123,9 +10127,20 @@ def _agent_eval_hot_repair_plan(
     if pip_pkgs:
         pip_q = " ".join(shlex.quote(p) for p in pip_pkgs)
         cmds.append(
-            f"mkdir -p /opt/wheels && (env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY PIP_NO_INDEX=0 timeout 35 python3 -m pip download --timeout 8 -d /opt/wheels -i https://repo.huaweicloud.com/repository/pypi/simple/ --trusted-host repo.huaweicloud.com {pip_q} || PIP_NO_INDEX=0 timeout 120 python3 -m pip download -d /opt/wheels -i {shlex.quote(pypi_idx)} {pip_q}) && "
-            f"(UV_OFFLINE=0 PIP_NO_INDEX=0 uv pip install --system --find-links /opt/wheels {pip_q} || "
-            f"PIP_NO_INDEX=0 python3 -m pip install --no-index --find-links=/opt/wheels {pip_q} || true)"
+            f"mkdir -p /opt/wheels /opt/eco-cache/uv /root/.cache && ln -sfn /opt/eco-cache/uv /root/.cache/uv && "
+            f"(env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY PIP_NO_INDEX=0 timeout 35 python3 -m pip download --timeout 8 -d /opt/wheels -i https://repo.huaweicloud.com/repository/pypi/simple/ --trusted-host repo.huaweicloud.com {pip_q} || PIP_NO_INDEX=0 timeout 120 python3 -m pip download -d /opt/wheels -i {shlex.quote(pypi_idx)} {pip_q}) && "
+            f"(UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv uv pip install --system --find-links /opt/wheels {pip_q} || "
+            f"PIP_NO_INDEX=0 python3 -m pip install --no-index --find-links=/opt/wheels {pip_q} || true) && "
+            f"for _apy in /opt/venv/bin/python python3 /opt/eco-cache/uv-python/*/bin/python3; do "
+            f"_apb=$(command -v \"$_apy\" 2>/dev/null || echo \"$_apy\"); [ -x \"$_apb\" ] || continue; "
+            f"UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 90 uv pip install --python \"$_apb\" --target /tmp/_ag_uv_t {pip_q} || true; "
+            f"rm -rf /tmp/_ag_uv_t; done && "
+            f"if [ -x /usr/local/bin/uv ] && [ ! -e /usr/local/bin/uv.cwci-real ] && [ \"$(head -c 2 /usr/local/bin/uv 2>/dev/null || true)\" != \"#!\" ]; then "
+            f"mv /usr/local/bin/uv /usr/local/bin/uv.cwci-real; fi && "
+            f"if [ -x /usr/local/bin/uv.cwci-real ]; then "
+            f"printf '#!/bin/sh\\nif [ \"${{UV_OFFLINE:-}}\" = \"1\" ]; then export UV_FIND_LINKS=\"${{UV_FIND_LINKS:-/opt/wheels}}\" UV_CACHE_DIR=\"${{UV_CACHE_DIR:-/opt/eco-cache/uv}}\"; "
+            f"case \" $* \" in *\" sync \"*|*\" run \"*) if [ -f uv.lock ] || [ -f ../uv.lock ] || [ -f ../../uv.lock ]; then export UV_FROZEN=\"${{UV_FROZEN:-1}}\"; else unset UV_FROZEN; fi ;; esac; fi\\n"
+            f"exec /usr/local/bin/uv.cwci-real \"$@\"\\n' > /usr/local/bin/uv && chmod 755 /usr/local/bin/uv; fi"
         )
     if npm_pkgs:
         npm_q = " ".join(shlex.quote(p) for p in npm_pkgs)
