@@ -2580,6 +2580,16 @@ jobs:
                 self.assertEqual(packager._classify_repo_build_fs(b2, "deadbeef"), (False, True))
                 self.assertEqual(packager._classify_repo_build_fs(b3, "deadbeef"), (False, False))
 
+    def test_v1047_record_container_uses_ram_tmpfs_for_rec_workdir(self) -> None:
+        import inspect
+        from cwci import gha_packager
+
+        rec_src = inspect.getsource(gha_packager.record_once_freeze_image)
+        inc_src = inspect.getsource(gha_packager.build_gha_incremental_overlay)
+        self.assertIn("/_rec:rw,exec,size=", rec_src)
+        self.assertIn("tmpfs recording dir not empty", rec_src)
+        self.assertIn("/tmp:rw,exec,mode=1777,size=", inc_src)
+
 
 if __name__ == "__main__":
     import unittest

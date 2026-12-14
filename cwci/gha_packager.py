@@ -5168,10 +5168,19 @@ def record_once_freeze_image(
                         pnpm_ver = "11"
                         break
 
+        _rec_tmpfs_sz = os.environ.get("CWCI_REC_TMPFS_SIZE", "12g").strip()
+        _tmp_tmpfs_sz = os.environ.get("CWCI_REC_TMP_TMPFS_SIZE", "8g").strip()
+        _rec_tmpfs_flags: list[str] = []
+        if _rec_tmpfs_sz and _rec_tmpfs_sz.lower() not in ("0", "off", "false", "no"):
+            _rec_tmpfs_flags.extend(["--tmpfs", f"/_rec:rw,exec,size={_rec_tmpfs_sz}"])
+        if _tmp_tmpfs_sz and _tmp_tmpfs_sz.lower() not in ("0", "off", "false", "no"):
+            _rec_tmpfs_flags.extend(["--tmpfs", f"/tmp:rw,exec,mode=1777,size={_tmp_tmpfs_sz}"])
+
         docker_cmd = [
             "docker", "run", "-d",
             "--name", cname,
             *_net_flags("record"),
+            *_rec_tmpfs_flags,
             "--entrypoint", "",
             "--label", "cwci.gha=1",
             "--label", f"cwci.gha.run={run_id}",
@@ -7560,13 +7569,13 @@ for _prisma_d in $(find /_rec -maxdepth 7 -type d -name '.prisma' 2>/dev/null | 
   mkdir -p /root/.cache/prisma
   cp -an "$_prisma_d/." /root/.cache/prisma/ 2>/dev/null || true
 done
-rm -rf /app /_rec /_work /github /tmp/* /tmp/.[!.]* /var/tmp/* /root/.bash_history /root/.gitconfig /root/.aspnet /var/cache/apt/archives/* 2>/dev/null || true
+rm -rf /app /_rec/* /_rec/.[!.]* /_rec/..?* /_rec /_work /github /tmp/* /tmp/.[!.]* /var/tmp/* /root/.bash_history /root/.gitconfig /root/.aspnet /var/cache/apt/archives/* 2>/dev/null || true
 rm -rf /opt/cargo-target/llvm-cov-target /opt/cargo-target/*/incremental /opt/cargo-target/*/*/incremental /opt/cargo-target/debug/examples /opt/cargo-target/release/examples 2>/dev/null || true
 find /opt/cargo-target/debug/deps /opt/cargo-target/release/deps -maxdepth 1 -type f -executable ! -name '*.so' ! -name '*.so.*' ! -name '*.dylib' ! -name '*.rlib' ! -name '*.rmeta' ! -name '*.a' -size +8M -delete 2>/dev/null || true
 find /opt/cargo-target -maxdepth 4 \\( -name '*.profraw' -o -name '*.profdata' \\) -delete 2>/dev/null || true
-if [ -e /_rec ] || [ -e /_work ] || [ -e /github ]; then
+if [ -n "$(ls -A /_rec 2>/dev/null || true)" ] || [ -e /_work ] || [ -e /github ]; then
   sleep 1
-  rm -rf /_rec /_work /github 2>/dev/null || true
+  rm -rf /_rec/* /_rec/.[!.]* /_rec/..?* /_rec /_work /github 2>/dev/null || true
 fi
 rm -rf /tmp/* /var/tmp/* /var/cache/apt/archives/*.deb /var/lib/apt/lists/* /opt/npm-cache/_logs /root/.cache/pip /opt/pip-cache 2>/dev/null || true
 git config --system --add safe.directory '*' || true
@@ -7975,7 +7984,12 @@ if git -C /app log --all --format='%H %s' | grep -qi {shlex.quote(pass_prefix)};
   exit 1
 fi
 for forbidden in /_rec /_work /github; do
-  if [ -e "$forbidden" ]; then
+  if [ -d "$forbidden" ] && grep -qs " $forbidden tmpfs " /proc/mounts 2>/dev/null; then
+    if [ -n "$(ls -A "$forbidden" 2>/dev/null || true)" ]; then
+      echo "FATAL ZERO-LEAK ASSERTION: tmpfs recording dir not empty: $forbidden" >&2
+      exit 1
+    fi
+  elif [ -e "$forbidden" ]; then
     echo "FATAL ZERO-LEAK ASSERTION: forbidden recording dir still exists: $forbidden" >&2
     exit 1
   fi
@@ -8216,10 +8230,13 @@ def build_gha_incremental_overlay(
     pass_prefix = str(row["right"])[:12]
 
     try:
+        _inc_tmp_sz = os.environ.get("CWCI_REC_TMP_TMPFS_SIZE", "8g").strip()
+        _inc_tmpfs_flags = ["--tmpfs", f"/tmp:rw,exec,mode=1777,size={_inc_tmp_sz}"] if (_inc_tmp_sz and _inc_tmp_sz.lower() not in ("0", "off", "false", "no")) else []
         docker_cmd = [
             "docker", "run", "-d",
             "--name", cname,
             *_net_flags("record"),
+            *_inc_tmpfs_flags,
             "--entrypoint", "",
             "--label", "cwci.gha=1",
             "--label", f"cwci.gha.run={run_id}",
