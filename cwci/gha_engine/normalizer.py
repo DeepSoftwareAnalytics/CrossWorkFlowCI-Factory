@@ -309,7 +309,7 @@ def check_workflow_offline_infeasible(
         if m_sec:
             reasons.append(f"live_paid_cloud_secret:{jid}:{m_sec.group(1)}")
             continue
-        m_upd = re.search(r"\b(?:pixi|conda|mamba|micromamba|poetry)\s+update\b|\buv\s+lock\s+--upgrade\b", blob, re.I)
+        m_upd = re.search(r"\b(?:conda|mamba|micromamba|poetry)\s+update\b|\buv\s+lock\s+--upgrade\b", blob, re.I)
         if m_upd:
             reasons.append(f"online_floating_dep_update:{jid}:{m_upd.group(0)}")
             continue

@@ -117,7 +117,8 @@ if [ -d /opt/wheels ]; then
 fi
 export PIP_DISABLE_PIP_VERSION_CHECK=1
 export TURBO_CONCURRENCY="${TURBO_CONCURRENCY:-4}"
-unset UV_PYTHON GIT_DISCOVERY_ACROSS_FILESYSTEM
+unset GIT_DISCOVERY_ACROSS_FILESYSTEM
+if [ -n "${UV_PYTHON:-}" ]; then case "$UV_PYTHON" in /*) [ -x "$UV_PYTHON" ] || unset UV_PYTHON ;; esac; fi
 if [ "${CARGO_TARGET_DIR:-}" = "target" ]; then unset CARGO_TARGET_DIR; fi
 if [ "${XDG_CONFIG_HOME:-}" = "/etc/cwci-xdg" ]; then
   if [ -d /etc/cwci-xdg ]; then mkdir -p /root/.config && cp -rn /etc/cwci-xdg/. /root/.config/ 2>/dev/null || true; fi
@@ -145,10 +146,14 @@ fi
 if [ -f /etc/profile.d/cwci-agent-env.sh ]; then
   . /etc/profile.d/cwci-agent-env.sh 2>/dev/null || true
 fi
+if [ -d /opt/cwci-submodules ] && [ -n "${GITHUB_WORKSPACE:-}" ] && [ -d "${GITHUB_WORKSPACE}" ]; then
+  cp -rn /opt/cwci-submodules/. "${GITHUB_WORKSPACE}/" 2>/dev/null || true
+fi
 if [ -z "${UV_PYTHON:-}" ] && [ -d /opt/wheels ]; then
-  _cur_py_tag="$(python3 -V 2>/dev/null | sed -n 's/^Python 3\\.\\([0-9]*\\).*/cp3\\1/p')"
-  if [ -n "$_cur_py_tag" ] && ! ls /opt/wheels/*-"${_cur_py_tag}"-*.whl >/dev/null 2>&1; then
-    for _try_min in 12 11 13 10 14; do
+  _hi_uvp="$(ls -d /opt/eco-cache/uv-python/cpython-3.[0-9]* 2>/dev/null | sed -n 's|.*cpython-3\\.\\([0-9]*\\).*|cp3\\1|p' | sort -V | tail -n 1)"
+  _cur_py_tag="${_hi_uvp:-$(python3 -V 2>/dev/null | sed -n 's/^Python 3\\.\\([0-9]*\\).*/cp3\\1/p')}"
+  if [ -n "$_cur_py_tag" ] && ls /opt/wheels/*-cp3*-*.whl >/dev/null 2>&1 && ! ls /opt/wheels/*-"${_cur_py_tag}"-*.whl >/dev/null 2>&1; then
+    for _try_min in 11 12 13 10 14; do
       if ls /opt/wheels/*-"cp3${_try_min}"-*.whl >/dev/null 2>&1; then
         for _cand_py in /opt/eco-cache/uv-python/*3."${_try_min}"*/bin/python3."${_try_min}" /usr/local/bin/python3."${_try_min}" /usr/bin/python3."${_try_min}" /__t/Python/3."${_try_min}".*/x64/bin/python3; do
           if [ -x "$_cand_py" ]; then
@@ -159,7 +164,7 @@ if [ -z "${UV_PYTHON:-}" ] && [ -d /opt/wheels ]; then
       fi
     done
   fi
-  unset _cur_py_tag _try_min _cand_py
+  unset _hi_uvp _cur_py_tag _try_min _cand_py
 fi
 for _cwci_n in /__w/_cwci_offline_bin/npm /_cwci_offline_bin/npm; do
   if [ -x "$_cwci_n" ]; then

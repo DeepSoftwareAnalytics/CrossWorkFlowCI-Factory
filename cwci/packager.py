@@ -3602,7 +3602,8 @@ def _run_direct_gha_verifier_trial(
         "        \"if [ -d /root/.cache/mongodb-binaries ]; then export MONGOMS_DOWNLOAD_DIR=/root/.cache/mongodb-binaries npm_config_mongoms_download_dir=/root/.cache/mongodb-binaries MONGOMS_LAUNCH_TIMEOUT=60000 npm_config_mongoms_launch_timeout=60000; fi\\n\"\n"
         "        \"if [ -d /opt/wheels ]; then export UV_FIND_LINKS=/opt/wheels PIP_FIND_LINKS=/opt/wheels; fi\\n\"\n"
         "        \"export PIP_DISABLE_PIP_VERSION_CHECK=1 TURBO_CONCURRENCY=\\\"${TURBO_CONCURRENCY:-4}\\\"\\n\"\n"
-        "        \"unset UV_PYTHON GIT_DISCOVERY_ACROSS_FILESYSTEM\\n\"\n"
+        "        \"unset GIT_DISCOVERY_ACROSS_FILESYSTEM\\n\"\n"
+        "        \"if [ -n \\\"${UV_PYTHON:-}\\\" ]; then case \\\"$UV_PYTHON\\\" in /*) [ -x \\\"$UV_PYTHON\\\" ] || unset UV_PYTHON ;; esac; fi\\n\"\n"
         "        \"if [ \\\"${CARGO_TARGET_DIR:-}\\\" = \\\"target\\\" ]; then unset CARGO_TARGET_DIR; fi\\n\"\n"
         "        \"if [ \\\"${XDG_CONFIG_HOME:-}\\\" = \\\"/etc/cwci-xdg\\\" ]; then if [ -d /etc/cwci-xdg ]; then mkdir -p /root/.config && cp -rn /etc/cwci-xdg/. /root/.config/ 2>/dev/null || true; fi; export XDG_CONFIG_HOME=/root/.config; fi\\n\"\n"
         "        \"for _cwci_g in /__w/_cwci_offline_bin/git /_cwci_offline_bin/git; do if [ -x \\\"$_cwci_g\\\" ] && [ -w /usr/local/bin ]; then cp -f \\\"$_cwci_g\\\" /usr/local/bin/git 2>/dev/null || true; break; fi; done\\n\"\n"
@@ -3611,7 +3612,8 @@ def _run_direct_gha_verifier_trial(
         "        \"if [ ! -s /etc/machine-id ] || [ \\\"$(tr -cd 0-9a-fA-F </etc/machine-id 2>/dev/null | wc -c)\\\" -ne 32 ]; then echo 0123456789abcdef0123456789abcdef >/etc/machine-id 2>/dev/null || true; fi\\n\"\n"
         "        \"if [ -d /var/lib/dbus ] && [ ! -s /var/lib/dbus/machine-id ]; then cp -f /etc/machine-id /var/lib/dbus/machine-id 2>/dev/null || true; fi\\n\"\n"
         "        \"if [ -f /etc/profile.d/cwci-agent-env.sh ]; then . /etc/profile.d/cwci-agent-env.sh 2>/dev/null || true; fi\\n\"\n"
-        "        \"if [ -z \\\"${UV_PYTHON:-}\\\" ] && [ -d /opt/wheels ]; then _cpt=\\\"$(python3 -V 2>/dev/null | sed -n \\\"s/^Python 3\\\\.\\\\([0-9]*\\\\).*/cp3\\\\1/p\\\")\\\"; if [ -n \\\"$_cpt\\\" ] && ! ls /opt/wheels/*-\\\"${_cpt}\\\"-*.whl >/dev/null 2>&1; then for _tm in 12 11 13 10 14; do if ls /opt/wheels/*-\\\"cp3${_tm}\\\"-*.whl >/dev/null 2>&1; then for _cpy in /opt/eco-cache/uv-python/*3.\\\"${_tm}\\\"*/bin/python3.\\\"${_tm}\\\" /usr/local/bin/python3.\\\"${_tm}\\\" /usr/bin/python3.\\\"${_tm}\\\" /__t/Python/3.\\\"${_tm}\\\".*/x64/bin/python3; do if [ -x \\\"$_cpy\\\" ]; then export UV_PYTHON=\\\"$_cpy\\\"; break 2; fi; done; fi; done; fi; unset _cpt _tm _cpy; fi\\n\"\n"
+        "        \"if [ -d /opt/cwci-submodules ] && [ -n \\\"${GITHUB_WORKSPACE:-}\\\" ] && [ -d \\\"${GITHUB_WORKSPACE}\\\" ]; then cp -rn /opt/cwci-submodules/. \\\"${GITHUB_WORKSPACE}/\\\" 2>/dev/null || true; fi\\n\"\n"
+        "        \"if [ -z \\\"${UV_PYTHON:-}\\\" ] && [ -d /opt/wheels ]; then _hi_uvp=\\\"$(ls -d /opt/eco-cache/uv-python/cpython-3.[0-9]* 2>/dev/null | sed -n \\\"s|.*cpython-3\\\\.\\\\([0-9]*\\\\).*|cp3\\\\1|p\\\" | sort -V | tail -n 1)\\\"; _cpt=\\\"${_hi_uvp:-$(python3 -V 2>/dev/null | sed -n \\\"s/^Python 3\\\\.\\\\([0-9]*\\\\).*/cp3\\\\1/p\\\")}\\\"; if [ -n \\\"$_cpt\\\" ] && ls /opt/wheels/*-cp3*-*.whl >/dev/null 2>&1 && ! ls /opt/wheels/*-\\\"${_cpt}\\\"-*.whl >/dev/null 2>&1; then for _tm in 11 12 13 10 14; do if ls /opt/wheels/*-\\\"cp3${_tm}\\\"-*.whl >/dev/null 2>&1; then for _cpy in /opt/eco-cache/uv-python/*3.\\\"${_tm}\\\"*/bin/python3.\\\"${_tm}\\\" /usr/local/bin/python3.\\\"${_tm}\\\" /usr/bin/python3.\\\"${_tm}\\\" /__t/Python/3.\\\"${_tm}\\\".*/x64/bin/python3; do if [ -x \\\"$_cpy\\\" ]; then export UV_PYTHON=\\\"$_cpy\\\"; break 2; fi; done; fi; done; fi; unset _hi_uvp _cpt _tm _cpy; fi\\n\"\n"
         "        \"for _cwci_n in /__w/_cwci_offline_bin/npm /_cwci_offline_bin/npm; do if [ -x \\\"$_cwci_n\\\" ]; then for _tn in /__t/node/*/*/bin/npm /usr/local/bin/npm; do if [ -e \\\"$_tn\\\" ] && ! grep -q CWCI_OFFLINE_NPM_SHIM \\\"$_tn\\\" 2>/dev/null; then if [ -L \\\"$_tn\\\" ]; then _rt=\\\"$(readlink -f \\\"$_tn\\\" 2>/dev/null || true)\\\"; [ -n \\\"$_rt\\\" ] && ln -sf \\\"$_rt\\\" \\\"${_tn}.cwci-real\\\" 2>/dev/null || true; rm -f \\\"$_tn\\\" 2>/dev/null || true; else mv -f \\\"$_tn\\\" \\\"${_tn}.cwci-real\\\" 2>/dev/null || true; fi; cp -f \\\"$_cwci_n\\\" \\\"$_tn\\\" 2>/dev/null || true; chmod 755 \\\"$_tn\\\" 2>/dev/null || true; fi; done; break; fi; done\\n\"\n"
         "        f\"export CARGO_BUILD_JOBS={_cbj}\\n\"\n"
         "        \"export npm_config_fetch_retries=0 NPM_CONFIG_FETCH_RETRIES=0 npm_config_fetch_timeout=1500 npm_config_fetch_retry_mintimeout=10 npm_config_fetch_retry_maxtimeout=50 npm_config_minimum_release_age=0 npm_config_verify_signatures=false\\n\"\n"
@@ -4107,7 +4109,7 @@ def execute_locked(task, agent, jobs, cli, *, expected_image=None):
             _hot_rep_budget = (
                 _th_hot_repairs
                 if _th_hot_repairs is not None
-                else int(os.environ.get("CWCI_INLINE_EVAL_MAX_HOT_REPAIRS", "0") or 0)
+                else int(os.environ.get("CWCI_INLINE_EVAL_MAX_HOT_REPAIRS", "15") or 15)
             )
             max_inline_tries = 1 + max(0, _hot_rep_budget)
             for _inline_idx in range(max_inline_tries):

@@ -2404,6 +2404,68 @@ jobs:
             self.assertEqual(env_map, {"UV_PYTHON": "3.11"})
             self.assertIn("agent_eval_rescue:", rsn)
 
+    def test_v1039_agy_neon_low_15_rounds_and_six_layer2_repairs(self):
+        import json, tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest import mock
+        from cwci import auditor, gha_packager
+
+        # 1. Default auditor.ask invokes agy --model gemini-4-neon-low and extracts structured_output
+        captured = {}
+
+        def fake_agy_run(cmd, cwd, input=None, text=None, capture_output=None, timeout=None, env=None):
+            captured["cmd"] = cmd
+            payload = {
+                "status": "SUCCESS",
+                "response": '{"verdict":"repairable"}\n',
+                "structured_output": {"verdict": "repairable", "reason": "agy-neon-ok"},
+            }
+            return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
+
+        with mock.patch.dict(
+            "os.environ",
+            {"CWCI_AGENT_BACKEND": "agy", "CWCI_AGY_BIN": "/home/jiangty9/.local/bin/agy"},
+            clear=False,
+        ), mock.patch.object(auditor.subprocess, "run", side_effect=fake_agy_run):
+            out = auditor.ask("check", {"type": "object"})
+        self.assertEqual(out["reason"], "agy-neon-ok")
+        self.assertEqual(captured["cmd"][0], "/home/jiangty9/.local/bin/agy")
+        self.assertIn("gemini-4-neon-low", captured["cmd"])
+        self.assertIn("--json-schema", captured["cmd"])
+
+        # 2. All 6 Layer-2 deterministic repairs + extra_env (docker commit ENV)
+        _, yq_cmds, yq_rsn = gha_packager._deterministic_missing_dep_repair("error: Error: spawnSync yq ENOENT")
+        self.assertIn("cmd:yq", yq_rsn)
+        self.assertTrue(any("/usr/local/bin/yq" in c for c in yq_cmds))
+
+        _, pf_cmds, pf_rsn = gha_packager._deterministic_missing_dep_repair("/bin/sh: 1: set: Illegal option -o pipefail")
+        self.assertIn("shell:sh-to-bash-pipefail", pf_rsn)
+        self.assertTrue(any("ln -sfn /bin/bash /bin/sh" in c for c in pf_cmds))
+
+        _, px_cmds, px_rsn = gha_packager._deterministic_missing_dep_repair("[Upstream] Failed: pixi update\npixi_compute_engine")
+        self.assertIn("pixi:offline-update-shim+warm", px_rsn)
+
+        na_apts, na_cmds, na_rsn = gha_packager._deterministic_missing_dep_repair(
+            "→ /__w/nao/nao/node_modules/better-sqlite3/Release/better_sqlite3.node"
+        )
+        self.assertIn("build-essential", na_apts)
+        self.assertIn("node:native-addon-prebuilds+node-gyp", na_rsn)
+        self.assertTrue(any("node-gyp install" in c for c in na_cmds))
+
+        sub_cmds, det_env, sub_rsn = gha_packager._deterministic_missing_dep_env_and_submodules(
+            "hint: You're using CPython 3.14 (`cp314`), but `aiohttp` only has wheels with the following Python ABI tag: `cp311`\n"
+            "./make.sh: 8: .: cannot open ./ci/sub/lib.sh: No such file\n"
+            "set: Illegal option -o pipefail\n"
+            "better_sqlite3.node",
+            repo="d2lang/d2",
+        )
+        self.assertEqual(det_env.get("UV_PYTHON"), "3.11")
+        self.assertEqual(det_env.get("SHELL"), "/bin/bash")
+        self.assertEqual(det_env.get("npm_config_devdir"), "/opt/npm-cache/node-gyp")
+        self.assertIn("git:hydrate-submodules", sub_rsn)
+        self.assertTrue(any("/opt/cwci-submodules" in c for c in sub_cmds))
+
 
 if __name__ == "__main__":
     import unittest

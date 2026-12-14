@@ -31,10 +31,15 @@ class ReviewHandler(socketserver.StreamRequestHandler):
             prompt, schema = json.loads(self.rfile.readline(MAX_MESSAGE))
             if not isinstance(prompt, str) or not isinstance(schema, dict):
                 raise ValueError("expected a review prompt and an object schema")
+            self.request.settimeout(None)
             reply = {"result": ask(prompt, schema)}
         except Exception as exc:
             reply = {"error": str(exc)[:500]}
-        self.wfile.write(json.dumps(reply).encode() + b"\n")
+        try:
+            self.wfile.write(json.dumps(reply).encode() + b"\n")
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
 
 
 if __name__ == "__main__":

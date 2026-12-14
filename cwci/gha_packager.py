@@ -115,7 +115,8 @@ if "PNPM_CONFIG_FETCH_RETRIES=" not in runner_engine._OFFLINE_ENV_SH:
         "if [ -d /root/.cache/mongodb-binaries ]; then export MONGOMS_DOWNLOAD_DIR=/root/.cache/mongodb-binaries npm_config_mongoms_download_dir=/root/.cache/mongodb-binaries MONGOMS_LAUNCH_TIMEOUT=60000 npm_config_mongoms_launch_timeout=60000; fi\n"
         "if [ -d /opt/wheels ]; then export UV_FIND_LINKS=/opt/wheels PIP_FIND_LINKS=/opt/wheels; fi\n"
         "export PIP_DISABLE_PIP_VERSION_CHECK=1 TURBO_CONCURRENCY=\"${TURBO_CONCURRENCY:-4}\"\n"
-        "unset UV_PYTHON GIT_DISCOVERY_ACROSS_FILESYSTEM\n"
+        "unset GIT_DISCOVERY_ACROSS_FILESYSTEM\n"
+        "if [ -n \"${UV_PYTHON:-}\" ]; then case \"$UV_PYTHON\" in /*) [ -x \"$UV_PYTHON\" ] || unset UV_PYTHON ;; esac; fi\n"
         "if [ \"${CARGO_TARGET_DIR:-}\" = \"target\" ]; then unset CARGO_TARGET_DIR; fi\n"
         "if [ \"${XDG_CONFIG_HOME:-}\" = \"/etc/cwci-xdg\" ]; then if [ -d /etc/cwci-xdg ]; then mkdir -p /root/.config && cp -rn /etc/cwci-xdg/. /root/.config/ 2>/dev/null || true; fi; export XDG_CONFIG_HOME=/root/.config; fi\n"
         "for _cwci_g in /__w/_cwci_offline_bin/git /_cwci_offline_bin/git; do if [ -x \"$_cwci_g\" ] && [ -w /usr/local/bin ]; then cp -f \"$_cwci_g\" /usr/local/bin/git 2>/dev/null || true; break; fi; done\n"
@@ -124,6 +125,8 @@ if "PNPM_CONFIG_FETCH_RETRIES=" not in runner_engine._OFFLINE_ENV_SH:
         "if [ ! -s /etc/machine-id ] || [ \"$(tr -cd '0-9a-fA-F' </etc/machine-id 2>/dev/null | wc -c)\" -ne 32 ]; then echo 0123456789abcdef0123456789abcdef >/etc/machine-id 2>/dev/null || true; fi\n"
         "if [ -d /var/lib/dbus ] && [ ! -s /var/lib/dbus/machine-id ]; then cp -f /etc/machine-id /var/lib/dbus/machine-id 2>/dev/null || true; fi\n"
         "if [ -f /etc/profile.d/cwci-agent-env.sh ]; then . /etc/profile.d/cwci-agent-env.sh 2>/dev/null || true; fi\n"
+        "if [ -d /opt/cwci-submodules ] && [ -n \"${GITHUB_WORKSPACE:-}\" ] && [ -d \"${GITHUB_WORKSPACE}\" ]; then cp -rn /opt/cwci-submodules/. \"${GITHUB_WORKSPACE}/\" 2>/dev/null || true; fi\n"
+        "if [ -z \"${UV_PYTHON:-}\" ] && [ -d /opt/wheels ]; then _hi_uvp=\"$(ls -d /opt/eco-cache/uv-python/cpython-3.[0-9]* 2>/dev/null | sed -n 's|.*cpython-3\\.\\([0-9]*\\).*|cp3\\1|p' | sort -V | tail -n 1)\"; _cpt=\"${_hi_uvp:-$(python3 -V 2>/dev/null | sed -n 's/^Python 3\\.\\([0-9]*\\).*/cp3\\1/p')}\"; if [ -n \"$_cpt\" ] && ls /opt/wheels/*-cp3*-*.whl >/dev/null 2>&1 && ! ls /opt/wheels/*-\"${_cpt}\"-*.whl >/dev/null 2>&1; then for _tm in 11 12 13 10 14; do if ls /opt/wheels/*-\"cp3${_tm}\"-*.whl >/dev/null 2>&1; then for _cpy in /opt/eco-cache/uv-python/*3.\"${_tm}\"*/bin/python3.\"${_tm}\" /usr/local/bin/python3.\"${_tm}\" /usr/bin/python3.\"${_tm}\" /__t/Python/3.\"${_tm}\".*/x64/bin/python3; do if [ -x \"$_cpy\" ]; then export UV_PYTHON=\"$_cpy\"; break 2; fi; done; fi; done; fi; unset _hi_uvp _cpt _tm _cpy; fi\n"
         "for _cwci_n in /__w/_cwci_offline_bin/npm /_cwci_offline_bin/npm; do if [ -x \"$_cwci_n\" ]; then for _tn in /__t/node/*/*/bin/npm /usr/local/bin/npm; do if [ -e \"$_tn\" ] && ! grep -q 'CWCI_OFFLINE_NPM_SHIM' \"$_tn\" 2>/dev/null; then if [ -L \"$_tn\" ]; then _rt=\"$(readlink -f \"$_tn\" 2>/dev/null || true)\"; [ -n \"$_rt\" ] && ln -sf \"$_rt\" \"${_tn}.cwci-real\" 2>/dev/null || true; rm -f \"$_tn\" 2>/dev/null || true; else mv -f \"$_tn\" \"${_tn}.cwci-real\" 2>/dev/null || true; fi; cp -f \"$_cwci_n\" \"$_tn\" 2>/dev/null || true; chmod 755 \"$_tn\" 2>/dev/null || true; fi; done; break; fi; done\n"
         "export CARGO_BUILD_JOBS=" + os.environ.get("CWCI_CARGO_BUILD_JOBS", "16") + "\n"
         "export npm_config_fetch_retries=0 NPM_CONFIG_FETCH_RETRIES=0 npm_config_fetch_timeout=1500 npm_config_minimum_release_age=0 npm_config_verify_signatures=false\n"
@@ -787,7 +790,7 @@ _SAFE_PIP_PKG_RE = re.compile(r"^[A-Za-z0-9_.\[\]-]{1,80}(?:[=<>!~]+[A-Za-z0-9_.
 _SAFE_NPM_PKG_RE = re.compile(r"^(?:@[a-z0-9._-]{1,50}/)?[a-z0-9._-]{1,60}(?:@[0-9A-Za-z._-]{1,40})?$")
 _SAFE_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{1,62}$")
 _FORBIDDEN_AGENT_ENV_KEYS = {
-    "PATH", "HOME", "USER", "SHELL", "PWD", "LD_PRELOAD", "LD_LIBRARY_PATH",
+    "PATH", "HOME", "USER", "PWD", "LD_PRELOAD", "LD_LIBRARY_PATH",
     "PYTHONPATH", "PYTHONHOME", "NODE_OPTIONS", "CARGO_HOME", "RUSTUP_HOME",
     "GOPATH", "GOROOT", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
     "http_proxy", "https_proxy", "all_proxy", "no_proxy", "GITHUB_WORKSPACE",
@@ -795,10 +798,11 @@ _FORBIDDEN_AGENT_ENV_KEYS = {
 }
 _SAFE_AGENT_CMD_PREFIX_RE = re.compile(
     r"^(?:cd\s+[A-Za-z0-9_./-]{1,120}\s*&&\s*)?"
-    r"(?:pip3?|uv|npm|pnpm|yarn|bun|cargo|go|composer|bundle|gem|npx|python3?|make|prisma|buf|protoc)\b"
+    r"(?:pip3?|uv|npm|pnpm|yarn|bun|cargo|go|composer|bundle|gem|npx|python3?|make|prisma|buf|protoc|"
+    r"apt-get|curl|chmod|ln|cp|mkdir|pixi|yq|node-gyp|git\s+(?:submodule|clone))\b"
 )
 _FORBIDDEN_AGENT_CMD_RE = re.compile(
-    r"(?:`|\$\(|;\s*rm\b|\brm\s+-rf\s+/|\bgit\s+(?:remote|push|fetch|clone|reset|checkout)\b|"
+    r"(?:`|\$\(|;\s*rm\b|\brm\s+-rf\s+/|\bgit\s+(?:remote|push|fetch|reset|checkout)\b|"
     r"\bdocker\b|\bsudo\b|\bssh\b|\bscp\b|\bnc\b|\bSocat\b|/etc/passwd|/etc/shadow|>\s*/etc/)",
     re.I,
 )
@@ -827,13 +831,13 @@ def _ask_agent_fast(prompt: str, schema: dict[str, Any], *, timeout_sec: int = 7
     return res if isinstance(res, dict) else None
 
 
-def _sanitize_agent_warm_cmds(cmds: Any, *, max_cmds: int = 4) -> list[str]:
+def _sanitize_agent_warm_cmds(cmds: Any, *, max_cmds: int = 8) -> list[str]:
     out: list[str] = []
     if not isinstance(cmds, list):
         return out
     for raw in cmds:
         c = str(raw or "").strip()
-        if not c or "\n" in c or "\r" in c or len(c) > 240:
+        if not c or "\n" in c or "\r" in c or len(c) > 380:
             continue
         if not _SAFE_AGENT_CMD_PREFIX_RE.search(c) or _FORBIDDEN_AGENT_CMD_RE.search(c):
             continue
@@ -844,7 +848,7 @@ def _sanitize_agent_warm_cmds(cmds: Any, *, max_cmds: int = 4) -> list[str]:
     return out
 
 
-def _sanitize_agent_env(items: Any, *, max_items: int = 6) -> dict[str, str]:
+def _sanitize_agent_env(items: Any, *, max_items: int = 12) -> dict[str, str]:
     out: dict[str, str] = {}
     if not isinstance(items, list):
         return out
@@ -854,6 +858,8 @@ def _sanitize_agent_env(items: Any, *, max_items: int = 6) -> dict[str, str]:
         k = str(item.get("key") or "").strip()
         v = str(item.get("value") or "").strip()
         if not k or len(v) > 200 or "\n" in v or "\r" in v or "\x00" in v:
+            continue
+        if k == "SHELL" and v not in ("/bin/bash", "/usr/bin/bash"):
             continue
         if not _SAFE_ENV_KEY_RE.match(k) or k in _FORBIDDEN_AGENT_ENV_KEYS or k.upper().endswith("_PROXY") or k.upper().startswith("GITHUB_"):
             continue
@@ -3079,7 +3085,7 @@ _OFFLINE_HAZARD = re.compile(
     r"|dominikh/staticcheck-action|\bgit\b[^\n;&|]*\b(?:clone|fetch)\b[^\n;&|]*https?://"
     r"|\bensure_signed\.sh\b|\bgit\s+verify-(?:commit|tag)\b|\bgpg\s+--verify\b|\broot\s+permission\s+migration\s+regressions\b"
     r"|\bgh\s+(?:pr|issue|api|release|run|workflow|repo|auth|gist)\b|\bORCAMENTO_(?:MIN|SEGUNDOS)\b"
-    r"|\b(?:pixi|conda|mamba|micromamba|poetry)\s+update\b|\buv\s+lock\s+--upgrade\b"
+    r"|\b(?:conda|mamba|micromamba|poetry)\s+update\b|\buv\s+lock\s+--upgrade\b"
     r"|\bcargo\s+(?:\+\S+\s+)?miri\b|\bpwsh(?:\.exe)?\b", re.I,
 )
 _PRIVATE_IMAGE_SECRET_RE = re.compile(r"\$\{\{\s*secrets\.", re.I)
@@ -5381,6 +5387,14 @@ if [ -n "$_top" ]; then
   _top="$(cd "$_top" 2>/dev/null && pwd -P || printf "%s" "$_top")"
   if [ "$_top" != "/app" ] && [ "$_top" != "$_ws" ]; then exec /usr/bin/git "$@"; fi
   if [ "${{GITHUB_ACTIONS:-}}" = "true" ] || [ "${{CI:-}}" = "true" ]; then
+    if [ -d /opt/cwci-submodules ]; then
+      cp -rn /opt/cwci-submodules/. "$_top"/ 2>/dev/null || true
+    fi
+    if [ "${{1:-}}" = "submodule" ]; then
+      if [ "${{CARGO_NET_OFFLINE:-}}" = "true" ] || [ "${{UV_OFFLINE:-}}" = "1" ] || [ -d /opt/cwci-submodules ]; then
+        exit 0
+      fi
+    fi
     if ! /usr/bin/git -C "$_top" rev-parse --verify -q refs/remotes/origin/main >/dev/null 2>&1; then
       /usr/bin/git -C "$_top" update-ref refs/remotes/origin/main HEAD 2>/dev/null || true
     fi
@@ -5442,6 +5456,7 @@ exec /usr/bin/curl "$@"
 CWCI_CURL_UV_OFFLINE_SHIM
   chmod 755 /usr/local/bin/curl 2>/dev/null || true
 fi
+ln -sfn /bin/bash /bin/sh 2>/dev/null || true
 if [ -x /usr/local/bin/uv ] && [ ! -e /usr/local/bin/uv.cwci-real ] && [ "$(head -c 2 /usr/local/bin/uv 2>/dev/null || true)" != "#!" ]; then
   mv /usr/local/bin/uv /usr/local/bin/uv.cwci-real
 fi
@@ -5451,6 +5466,18 @@ if [ -x /usr/local/bin/uv.cwci-real ]; then
 if [ "${{UV_OFFLINE:-}}" = "1" ]; then
   export UV_FIND_LINKS="${{UV_FIND_LINKS:-/opt/wheels}}"
   export UV_LINK_MODE="${{UV_LINK_MODE:-symlink}}"
+  if [ -z "${{UV_PYTHON:-}}" ] && [ -d /opt/wheels ]; then
+    _hi_uvp="$(ls -d /opt/eco-cache/uv-python/cpython-3.[0-9]* 2>/dev/null | sed -n 's|.*cpython-3\\.\\([0-9]*\\).*|cp3\\1|p' | sort -V | tail -n 1)"
+    if [ -n "$_hi_uvp" ] && ls /opt/wheels/*-cp3*-*.whl >/dev/null 2>&1 && ! ls /opt/wheels/*-"${{_hi_uvp}}"-*.whl >/dev/null 2>&1; then
+      for _tm in 11 12 13 10 14; do
+        if ls /opt/wheels/*-"cp3${{_tm}}"-*.whl >/dev/null 2>&1; then
+          for _cpy in /opt/eco-cache/uv-python/*3."${{_tm}}"*/bin/python3."${{_tm}}" /usr/local/bin/python3."${{_tm}}" /usr/bin/python3."${{_tm}}"; do
+            if [ -x "$_cpy" ]; then export UV_PYTHON="$_cpy"; break 2; fi
+          done
+        fi
+      done
+    fi
+  fi
   case "${{1:-}}" in
     sync|run)
       if [ -f uv.lock ] || [ -f ../uv.lock ] || [ -f ../../uv.lock ]; then
@@ -5464,6 +5491,32 @@ fi
 exec /usr/local/bin/uv.cwci-real "$@"
 CWCI_UV_OFFLINE_SHIM
   chmod 755 /usr/local/bin/uv 2>/dev/null || true
+fi
+if [ -x /usr/local/bin/pixi ] && [ ! -e /usr/local/bin/pixi.cwci-real ] && [ "$(head -c 2 /usr/local/bin/pixi 2>/dev/null || true)" != "#!" ]; then
+  mv /usr/local/bin/pixi /usr/local/bin/pixi.cwci-real
+fi
+if [ -x /usr/local/bin/pixi.cwci-real ]; then
+  cat > /usr/local/bin/pixi <<'CWCI_PIXI_OFFLINE_SHIM'
+#!/bin/sh
+if [ "${{UV_OFFLINE:-}}" = "1" ] || [ "${{CARGO_NET_OFFLINE:-}}" = "true" ]; then
+  case "${{1:-}}" in
+    update|self-update)
+      echo "[cwci offline] skipping online pixi ${{1}} (using pre-warmed pixi lock/env)" >&2
+      exit 0
+      ;;
+    install|run)
+      if [ -f pixi.lock ] || [ -f ../pixi.lock ]; then
+        case " $* " in
+          *" --frozen "*|*" --locked "*) ;;
+          *) _cmd="$1"; shift; exec /usr/local/bin/pixi.cwci-real "$_cmd" --frozen "$@" ;;
+        esac
+      fi
+      ;;
+  esac
+fi
+exec /usr/local/bin/pixi.cwci-real "$@"
+CWCI_PIXI_OFFLINE_SHIM
+  chmod 755 /usr/local/bin/pixi 2>/dev/null || true
 fi
 _REAL_RUSTUP=$(command -v rustup 2>/dev/null || true)
 if [ -n "$_REAL_RUSTUP" ] && [ -x "$_REAL_RUSTUP" ]; then
@@ -7527,6 +7580,14 @@ if [ -n "$_top" ]; then
   _top="$(cd "$_top" 2>/dev/null && pwd -P || printf "%s" "$_top")"
   if [ "$_top" != "/app" ] && [ "$_top" != "$_ws" ]; then exec /usr/bin/git "$@"; fi
   if [ "${{GITHUB_ACTIONS:-}}" = "true" ] || [ "${{CI:-}}" = "true" ]; then
+    if [ -d /opt/cwci-submodules ]; then
+      cp -rn /opt/cwci-submodules/. "$_top"/ 2>/dev/null || true
+    fi
+    if [ "${{1:-}}" = "submodule" ]; then
+      if [ "${{CARGO_NET_OFFLINE:-}}" = "true" ] || [ "${{UV_OFFLINE:-}}" = "1" ] || [ -d /opt/cwci-submodules ]; then
+        exit 0
+      fi
+    fi
     if ! /usr/bin/git -C "$_top" rev-parse --verify -q refs/remotes/origin/main >/dev/null 2>&1; then
       /usr/bin/git -C "$_top" update-ref refs/remotes/origin/main HEAD 2>/dev/null || true
     fi
@@ -7588,6 +7649,7 @@ exec /usr/bin/curl "$@"
 CWCI_CURL_UV_OFFLINE_SHIM
   chmod 755 /usr/local/bin/curl 2>/dev/null || true
 fi
+ln -sfn /bin/bash /bin/sh 2>/dev/null || true
 if [ -x /usr/local/bin/uv ] && [ ! -e /usr/local/bin/uv.cwci-real ] && [ "$(head -c 2 /usr/local/bin/uv 2>/dev/null || true)" != "#!" ]; then
   mv /usr/local/bin/uv /usr/local/bin/uv.cwci-real
 fi
@@ -7597,6 +7659,18 @@ if [ -x /usr/local/bin/uv.cwci-real ]; then
 if [ "${{UV_OFFLINE:-}}" = "1" ]; then
   export UV_FIND_LINKS="${{UV_FIND_LINKS:-/opt/wheels}}"
   export UV_LINK_MODE="${{UV_LINK_MODE:-symlink}}"
+  if [ -z "${{UV_PYTHON:-}}" ] && [ -d /opt/wheels ]; then
+    _hi_uvp="$(ls -d /opt/eco-cache/uv-python/cpython-3.[0-9]* 2>/dev/null | sed -n 's|.*cpython-3\\.\\([0-9]*\\).*|cp3\\1|p' | sort -V | tail -n 1)"
+    if [ -n "$_hi_uvp" ] && ls /opt/wheels/*-cp3*-*.whl >/dev/null 2>&1 && ! ls /opt/wheels/*-"${{_hi_uvp}}"-*.whl >/dev/null 2>&1; then
+      for _tm in 11 12 13 10 14; do
+        if ls /opt/wheels/*-"cp3${{_tm}}"-*.whl >/dev/null 2>&1; then
+          for _cpy in /opt/eco-cache/uv-python/*3."${{_tm}}"*/bin/python3."${{_tm}}" /usr/local/bin/python3."${{_tm}}" /usr/bin/python3."${{_tm}}"; do
+            if [ -x "$_cpy" ]; then export UV_PYTHON="$_cpy"; break 2; fi
+          done
+        fi
+      done
+    fi
+  fi
   case "${{1:-}}" in
     sync|run)
       if [ -f uv.lock ] || [ -f ../uv.lock ] || [ -f ../../uv.lock ]; then
@@ -7610,6 +7684,32 @@ fi
 exec /usr/local/bin/uv.cwci-real "$@"
 CWCI_UV_OFFLINE_SHIM
   chmod 755 /usr/local/bin/uv 2>/dev/null || true
+fi
+if [ -x /usr/local/bin/pixi ] && [ ! -e /usr/local/bin/pixi.cwci-real ] && [ "$(head -c 2 /usr/local/bin/pixi 2>/dev/null || true)" != "#!" ]; then
+  mv /usr/local/bin/pixi /usr/local/bin/pixi.cwci-real
+fi
+if [ -x /usr/local/bin/pixi.cwci-real ]; then
+  cat > /usr/local/bin/pixi <<'CWCI_PIXI_OFFLINE_SHIM'
+#!/bin/sh
+if [ "${{UV_OFFLINE:-}}" = "1" ] || [ "${{CARGO_NET_OFFLINE:-}}" = "true" ]; then
+  case "${{1:-}}" in
+    update|self-update)
+      echo "[cwci offline] skipping online pixi ${{1}} (using pre-warmed pixi lock/env)" >&2
+      exit 0
+      ;;
+    install|run)
+      if [ -f pixi.lock ] || [ -f ../pixi.lock ]; then
+        case " $* " in
+          *" --frozen "*|*" --locked "*) ;;
+          *) _cmd="$1"; shift; exec /usr/local/bin/pixi.cwci-real "$_cmd" --frozen "$@" ;;
+        esac
+      fi
+      ;;
+  esac
+fi
+exec /usr/local/bin/pixi.cwci-real "$@"
+CWCI_PIXI_OFFLINE_SHIM
+  chmod 755 /usr/local/bin/pixi 2>/dev/null || true
 fi
 _REAL_RUSTUP=$(command -v rustup 2>/dev/null || true)
 if [ -n "$_REAL_RUSTUP" ] && [ -x "$_REAL_RUSTUP" ]; then
@@ -7730,6 +7830,9 @@ CWCI_NODE_CPUS_CJS
 chmod 644 /opt/harbor-cgroup-cpus.cjs 2>/dev/null || true
 mkdir -p /app
 tar -xf /_cwci_stage/fault.tar -C /app
+if [ -d /opt/cwci-submodules ]; then
+  cp -rn /opt/cwci-submodules/. /app/ 2>/dev/null || true
+fi
 find /app -xtype l -delete 2>/dev/null || true
 python3 - <<'PY_DEREF_DIR_SYMLINKS' 2>/dev/null || true
 import os, shutil
@@ -8232,6 +8335,14 @@ if [ -n "$_top" ]; then
   _top="$(cd "$_top" 2>/dev/null && pwd -P || printf "%s" "$_top")"
   if [ "$_top" != "/app" ] && [ "$_top" != "$_ws" ]; then exec /usr/bin/git "$@"; fi
   if [ "${{GITHUB_ACTIONS:-}}" = "true" ] || [ "${{CI:-}}" = "true" ]; then
+    if [ -d /opt/cwci-submodules ]; then
+      cp -rn /opt/cwci-submodules/. "$_top"/ 2>/dev/null || true
+    fi
+    if [ "${{1:-}}" = "submodule" ]; then
+      if [ "${{CARGO_NET_OFFLINE:-}}" = "true" ] || [ "${{UV_OFFLINE:-}}" = "1" ] || [ -d /opt/cwci-submodules ]; then
+        exit 0
+      fi
+    fi
     if ! /usr/bin/git -C "$_top" rev-parse --verify -q refs/remotes/origin/main >/dev/null 2>&1; then
       /usr/bin/git -C "$_top" update-ref refs/remotes/origin/main HEAD 2>/dev/null || true
     fi
@@ -8293,6 +8404,7 @@ exec /usr/bin/curl "$@"
 CWCI_CURL_UV_OFFLINE_SHIM
   chmod 755 /usr/local/bin/curl 2>/dev/null || true
 fi
+ln -sfn /bin/bash /bin/sh 2>/dev/null || true
 if [ -x /usr/local/bin/uv ] && [ ! -e /usr/local/bin/uv.cwci-real ] && [ "$(head -c 2 /usr/local/bin/uv 2>/dev/null || true)" != "#!" ]; then
   mv /usr/local/bin/uv /usr/local/bin/uv.cwci-real
 fi
@@ -8302,6 +8414,18 @@ if [ -x /usr/local/bin/uv.cwci-real ]; then
 if [ "${{UV_OFFLINE:-}}" = "1" ]; then
   export UV_FIND_LINKS="${{UV_FIND_LINKS:-/opt/wheels}}"
   export UV_LINK_MODE="${{UV_LINK_MODE:-symlink}}"
+  if [ -z "${{UV_PYTHON:-}}" ] && [ -d /opt/wheels ]; then
+    _hi_uvp="$(ls -d /opt/eco-cache/uv-python/cpython-3.[0-9]* 2>/dev/null | sed -n 's|.*cpython-3\\.\\([0-9]*\\).*|cp3\\1|p' | sort -V | tail -n 1)"
+    if [ -n "$_hi_uvp" ] && ls /opt/wheels/*-cp3*-*.whl >/dev/null 2>&1 && ! ls /opt/wheels/*-"${{_hi_uvp}}"-*.whl >/dev/null 2>&1; then
+      for _tm in 11 12 13 10 14; do
+        if ls /opt/wheels/*-"cp3${{_tm}}"-*.whl >/dev/null 2>&1; then
+          for _cpy in /opt/eco-cache/uv-python/*3."${{_tm}}"*/bin/python3."${{_tm}}" /usr/local/bin/python3."${{_tm}}" /usr/bin/python3."${{_tm}}"; do
+            if [ -x "$_cpy" ]; then export UV_PYTHON="$_cpy"; break 2; fi
+          done
+        fi
+      done
+    fi
+  fi
   case "${{1:-}}" in
     sync|run)
       if [ -f uv.lock ] || [ -f ../uv.lock ] || [ -f ../../uv.lock ]; then
@@ -8315,6 +8439,32 @@ fi
 exec /usr/local/bin/uv.cwci-real "$@"
 CWCI_UV_OFFLINE_SHIM
   chmod 755 /usr/local/bin/uv 2>/dev/null || true
+fi
+if [ -x /usr/local/bin/pixi ] && [ ! -e /usr/local/bin/pixi.cwci-real ] && [ "$(head -c 2 /usr/local/bin/pixi 2>/dev/null || true)" != "#!" ]; then
+  mv /usr/local/bin/pixi /usr/local/bin/pixi.cwci-real
+fi
+if [ -x /usr/local/bin/pixi.cwci-real ]; then
+  cat > /usr/local/bin/pixi <<'CWCI_PIXI_OFFLINE_SHIM'
+#!/bin/sh
+if [ "${{UV_OFFLINE:-}}" = "1" ] || [ "${{CARGO_NET_OFFLINE:-}}" = "true" ]; then
+  case "${{1:-}}" in
+    update|self-update)
+      echo "[cwci offline] skipping online pixi ${{1}} (using pre-warmed pixi lock/env)" >&2
+      exit 0
+      ;;
+    install|run)
+      if [ -f pixi.lock ] || [ -f ../pixi.lock ]; then
+        case " $* " in
+          *" --frozen "*|*" --locked "*) ;;
+          *) _cmd="$1"; shift; exec /usr/local/bin/pixi.cwci-real "$_cmd" --frozen "$@" ;;
+        esac
+      fi
+      ;;
+  esac
+fi
+exec /usr/local/bin/pixi.cwci-real "$@"
+CWCI_PIXI_OFFLINE_SHIM
+  chmod 755 /usr/local/bin/pixi 2>/dev/null || true
 fi
 _REAL_RUSTUP=$(command -v rustup 2>/dev/null || true)
 if [ -n "$_REAL_RUSTUP" ] && [ -x "$_REAL_RUSTUP" ]; then
@@ -8435,6 +8585,9 @@ CWCI_NODE_CPUS_CJS
 chmod 644 /opt/harbor-cgroup-cpus.cjs 2>/dev/null || true
 mkdir -p /app
 tar -xf /_cwci_stage/fault.tar -C /app
+if [ -d /opt/cwci-submodules ]; then
+  cp -rn /opt/cwci-submodules/. /app/ 2>/dev/null || true
+fi
 find /app -xtype l -delete 2>/dev/null || true
 python3 - <<'PY_DEREF_DIR_SYMLINKS' 2>/dev/null || true
 import os, shutil
@@ -9563,7 +9716,134 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         if bun_fix_cmd not in cmds:
             cmds.append(bun_fix_cmd)
             reasons.append("bun:install-and-cache")
-    return apts[:10], cmds[:6], ", ".join(reasons[:8])
+    if re.search(r"(?:spawnSync\s+yq\s+ENOENT|spawn\s+yq\s+ENOENT|\byq:\s+(?:command\s+)?not found)", ci_log, re.I):
+        yq_cmd = (
+            "mkdir -p /usr/local/bin && "
+            "(curl -fsSL -m 90 https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64 -o /usr/local/bin/yq && chmod 755 /usr/local/bin/yq) || "
+            "(apt-get -o Acquire::http::Proxy=false -o Acquire::https::Proxy=false update -qq && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::http::Proxy=false -o Acquire::https::Proxy=false install -y -qq yq) || true"
+        )
+        if yq_cmd not in cmds:
+            cmds.append(yq_cmd)
+            reasons.append("cmd:yq")
+    if re.search(r"(?:Illegal option -o pipefail|set:\s+[^\n]*pipefail)", ci_log, re.I):
+        sh_bash_cmd = "ln -sfn /bin/bash /bin/sh"
+        if sh_bash_cmd not in cmds:
+            cmds.append(sh_bash_cmd)
+            reasons.append("shell:sh-to-bash-pipefail")
+    if (
+        "Failed: pixi update" in ci_log
+        or "pixi_compute_engine" in ci_log
+        or ("pixi update" in ci_log and "failed to solve requirements" in ci_log)
+    ):
+        pixi_upd_cmd = (
+            "export PIXI_HOME=/opt/eco-cache/pixi PATH=\"/opt/eco-cache/pixi/bin:/usr/local/bin:$PATH\" && "
+            "mkdir -p /opt/eco-cache/pixi/bin && "
+            "if ! command -v pixi >/dev/null 2>&1; then "
+            "(curl -fsSL -m 90 https://github.com/prefix-dev/pixi/releases/latest/download/pixi-x86_64-unknown-linux-musl.tar.gz | tar -xz -C /opt/eco-cache/pixi/bin && chmod 755 /opt/eco-cache/pixi/bin/pixi && ln -sfn /opt/eco-cache/pixi/bin/pixi /usr/local/bin/pixi) || true; fi && "
+            "_px_bin=/usr/local/bin/pixi; [ -x /usr/local/bin/pixi.cwci-real ] && _px_bin=/usr/local/bin/pixi.cwci-real; "
+            "for _pm in $(find . -maxdepth 3 \\( -name pixi.toml -o -name pixi.lock \\) -not -path '*/.*' 2>/dev/null | head -n 4); do "
+            "(cd \"$(dirname \"$_pm\")\" && UV_OFFLINE=0 CARGO_NET_OFFLINE=false timeout 180 \"$_px_bin\" install --frozen 2>/dev/null || UV_OFFLINE=0 CARGO_NET_OFFLINE=false timeout 180 \"$_px_bin\" install 2>/dev/null || true); done"
+        )
+        if pixi_upd_cmd not in cmds:
+            cmds.append(pixi_upd_cmd)
+            reasons.append("pixi:offline-update-shim+warm")
+    if re.search(
+        r"(?:better_sqlite3\.node|[A-Za-z0-9_.-]+\.node\b[^\n]*(?:not found|ENOENT|Could not locate)|"
+        r"Could not locate the bindings file|ERR_DLOPEN_FAILED|node-gyp\s+rebuild)",
+        ci_log,
+        re.I,
+    ):
+        _add_apt("build-essential", "node:native-addon-build-essential")
+        _add_apt("python3", "node:native-addon-python3")
+        node_addon_cmd = (
+            "mkdir -p /opt/npm-cache/node-gyp /opt/npm-cache/_prebuilds /root/.npm/_prebuilds /root/.cache/node-gyp && "
+            "export npm_config_devdir=/opt/npm-cache/node-gyp NPM_CONFIG_OFFLINE=false npm_config_offline=false && "
+            "for _nb in $(which -a node 2>/dev/null; ls /__t/node/*/*/bin/node /opt/hostedtoolcache/node/*/*/bin/node /usr/local/bin/node 2>/dev/null); do "
+            "  [ -x \"$_nb\" ] || continue; _nver=$(\"$_nb\" -v 2>/dev/null | sed 's/^v//'); "
+            "  [ -n \"$_nver\" ] && timeout 90 npx --yes node-gyp install --target=\"$_nver\" --devdir=/opt/npm-cache/node-gyp 2>/dev/null || true; "
+            "done && cp -rn /opt/npm-cache/node-gyp/. /root/.cache/node-gyp/ 2>/dev/null || true && "
+            "for _pj in $(find . -maxdepth 3 -name package.json -not -path '*/node_modules/*' 2>/dev/null | head -n 6); do "
+            "  (cd \"$(dirname \"$_pj\")\" && (timeout 180 npm install --prefer-offline --cache=/opt/npm-cache 2>/dev/null || timeout 180 pnpm install --prefer-offline 2>/dev/null || true) && "
+            "   (timeout 120 npm rebuild 2>/dev/null || timeout 120 pnpm rebuild 2>/dev/null || true)); "
+            "done && "
+            "cp -rn /root/.npm/_prebuilds/. /opt/npm-cache/_prebuilds/ 2>/dev/null || true && "
+            "cp -rn /opt/npm-cache/_prebuilds/. /root/.npm/_prebuilds/ 2>/dev/null || true"
+        )
+        if node_addon_cmd not in cmds:
+            cmds.append(node_addon_cmd)
+            reasons.append("node:native-addon-prebuilds+node-gyp")
+    return apts[:10], cmds[:8], ", ".join(reasons[:10])
+
+
+def _deterministic_missing_dep_env_and_submodules(
+    ci_log: str, *, repo: str = "", source_git: Path | None = None, wrong: str = "",
+) -> tuple[list[str], dict[str, str], list[str]]:
+    extra_cmds: list[str] = []
+    extra_env: dict[str, str] = {}
+    extra_reasons: list[str] = []
+    uv_vers = sorted({
+        m.group(1).strip()
+        for m in re.finditer(r"No interpreter found for Python\s+(3\.\d{1,2})\s+in managed installations", ci_log)
+        if 9 <= int(m.group(1).split(".")[1]) <= 14
+    } | {
+        f"3.{m.group(1).strip()}"
+        for m in re.finditer(r"only has wheels with the following Python ABI tags?:\s*`?cp3(\d{1,2})`?", ci_log)
+        if m.group(1).strip().isdigit() and 9 <= int(m.group(1).strip()) <= 14
+    })
+    if uv_vers:
+        extra_env["UV_PYTHON"] = sorted(set(uv_vers))[0]
+    if re.search(r"(?:Illegal option -o pipefail|set:\s+[^\n]*pipefail)", ci_log, re.I):
+        extra_env["SHELL"] = "/bin/bash"
+    if re.search(r"(?:better_sqlite3\.node|Could not locate the bindings file|ERR_DLOPEN_FAILED|node-gyp\s+rebuild)", ci_log, re.I):
+        extra_env["npm_config_devdir"] = "/opt/npm-cache/node-gyp"
+
+    # Check if repo has `.gitmodules` and `ci_log` hits a missing file under a submodule path (e.g. `./ci/sub/lib.sh: No such file`)
+    has_gitmodules = False
+    if source_git is not None and source_git.is_dir() and wrong:
+        try:
+            gm = subprocess.run(
+                ["git", "-C", str(source_git), "cat-file", "-p", f"{wrong}:.gitmodules"],
+                capture_output=True, text=True, timeout=10,
+            )
+            if gm.returncode == 0 and "path" in (gm.stdout or ""):
+                sub_paths = [
+                    m.group(1).strip().strip("/")
+                    for m in re.finditer(r"^\s*path\s*=\s*(\S+)", gm.stdout, re.M)
+                    if m.group(1).strip()
+                ]
+                if any(sp in ci_log for sp in sub_paths) or "submodule" in ci_log.lower():
+                    has_gitmodules = True
+        except Exception:
+            has_gitmodules = False
+    elif "cannot open ./" in ci_log and "No such file" in ci_log:
+        has_gitmodules = True
+
+    if has_gitmodules:
+        sub_py = (
+            "import configparser, os, re, shutil, subprocess, urllib.parse\n"
+            f"repo = {repo!r}\n"
+            "if os.path.isfile('.gitmodules'):\n"
+            "  cp = configparser.ConfigParser()\n"
+            "  cp.read('.gitmodules')\n"
+            "  base = f'https://github.com/{repo}/' if repo else ''\n"
+            "  for sec in cp.sections():\n"
+            "    sp = cp.get(sec, 'path', fallback='').strip().strip('/')\n"
+            "    su = cp.get(sec, 'url', fallback='').strip()\n"
+            "    if not sp or not su or '..' in sp.split('/'): continue\n"
+            "    if su.startswith(('./', '../')) and base:\n"
+            "      su = urllib.parse.urljoin(base, su)\n"
+            "    elif su.startswith('git@github.com:'):\n"
+            "      su = 'https://github.com/' + su.split(':', 1)[1]\n"
+            "    dst = os.path.join('/opt/cwci-submodules', sp)\n"
+            "    if os.path.isdir(dst) and os.listdir(dst): continue\n"
+            "    os.makedirs(os.path.dirname(dst), exist_ok=True)\n"
+            "    shutil.rmtree(dst, ignore_errors=True)\n"
+            "    subprocess.run(['git', 'clone', '--depth', '1', su, dst], timeout=90, check=False)\n"
+            "    shutil.rmtree(os.path.join(dst, '.git'), ignore_errors=True)\n"
+        )
+        extra_cmds.append(f"mkdir -p /opt/cwci-submodules && python3 -c {shlex.quote(sub_py)}")
+        extra_reasons.append("git:hydrate-submodules")
+    return extra_cmds, extra_env, extra_reasons
 
 
 def _agent_eval_hot_repair_plan(
@@ -9574,8 +9854,9 @@ def _agent_eval_hot_repair_plan(
     side: str,
     ci_log: str,
     build_dir: Path,
+    prev_rounds: list[dict[str, Any]] | None = None,
 ) -> tuple[str, list[str], list[str], dict[str, str], str]:
-    """Stage-3 Automated Agent Eval Hot-Rescue: inspect offline `ci_evaluation.log` when deterministic regex misses."""
+    """Stage-3 Automated Agent Eval Hot-Rescue (`agy + gemini-4-neon-low`): multi-round progressive container repair."""
     if os.environ.get("CWCI_AGENT_EVAL_RESCUE", "1").strip().lower() in ("0", "false", "no"):
         return "skip", [], [], {}, ""
 
@@ -9584,12 +9865,12 @@ def _agent_eval_hot_repair_plan(
         l for l in lines
         if re.search(
             r"(?:##\[error\]|Failed:|error|Error|ERR_|EACCES|ModuleNotFoundError|ImportError|"
-            r"command not found|ENOTCACHED|No matching distribution|ABI tag|cannot find -l|"
-            r"No such file|ENOENT|bad revision|exit code|Job Completed with Status:)",
+            r"command not found|not found|ENOTCACHED|No matching distribution|ABI tag|cannot find -l|"
+            r"No such file|ENOENT|pipefail|\.node\b|submodule|pixi|yq|bad revision|exit code|Job Completed with Status:)",
             l,
         )
-    ][-55:]
-    tail_90 = lines[-90:]
+    ][-65:]
+    tail_90 = lines[-95:]
     wf_blobs: list[str] = []
     norm_dir = build_dir / "workflow-build" / "gha-norm-check"
     if norm_dir.is_dir():
@@ -9605,6 +9886,14 @@ def _agent_eval_hot_repair_plan(
             if pln.startswith("diff --git a/"):
                 patch_files.append(pln.partition(" b/")[2].strip())
 
+    prev_txt = ""
+    if prev_rounds:
+        prev_lines = [
+            f"  Round {idx + 1}: side={r.get('side')} reason={r.get('reason')}"
+            for idx, r in enumerate(prev_rounds[-14:])
+        ]
+        prev_txt = "=== Previous Hot-Repair Rounds Already Applied (DO NOT repeat identical commands; fix the NEW Layer-2/Layer-3 error!) ===\n" + "\n".join(prev_lines) + "\n\n"
+
     side_expect = (
         "oracle (`right_sha` MUST PASS all required CI jobs with reward=1.0, but FAILED)"
         if side == "oracle"
@@ -9615,13 +9904,19 @@ def _agent_eval_hot_repair_plan(
         f"Repository: {repo} (wrong_sha={wrong[:8]}, right_sha={right[:8]})\n"
         f"Failed Eval Side: {side_expect}\n"
         f"Changed files in developer.patch: {patch_files[:20]}\n\n"
-        "=== Focused Error Lines from verifier/gha_logs/ci_evaluation.log ===\n" + "\n".join(err_focus) + "\n\n"
-        "=== Last 90 Lines of verifier/gha_logs/ci_evaluation.log ===\n" + "\n".join(tail_90) + "\n\n"
+        + prev_txt
+        + "=== Focused Error Lines from verifier/gha_logs/ci_evaluation.log ===\n" + "\n".join(err_focus) + "\n\n"
+        + "=== Last 95 Lines of verifier/gha_logs/ci_evaluation.log ===\n" + "\n".join(tail_90) + "\n\n"
         + "\n".join(wf_blobs) + "\n\n"
         "Decide:\n"
-        "- verdict='infeasible': if (a) side='nop' and real unit/integration tests genuinely executed and PASSED on wrong_sha (historical failure not reproducible on Linux), OR (b) tests genuinely require live external internet/public APIs, cloud credentials, nested Docker/GUI, OR right_sha's own business assertions genuinely fail.\n"
+        "- verdict='infeasible': ONLY if (a) side='nop' and real unit/integration tests genuinely executed and PASSED on wrong_sha (historical failure not reproducible on Linux), OR (b) tests genuinely require live paid cloud/external APIs, nested Docker/GUI, OR right_sha's own business assertions genuinely fail.\n"
         "- verdict='transient_network': ONLY if Runner.Client failed to auto-configure before running any job.\n"
-        "- verdict='repairable': if the failure is caused by missing Ubuntu 24.04 apt packages (e.g. ripgrep, sqlite3, lib*-dev), missing Python wheels/interpreters, missing global npm/CLI tools, cache permission issues, or a missing offline-safe env var (e.g. UV_PYTHON) that we can patch onto the existing Docker image in 45s!"
+        "- verdict='repairable': if the failure is caused by ANY container/offline environment issue that we can patch onto the existing Docker image in 45s (up to 15 progressive rounds)! Specifically you CAN fix:\n"
+        "  1) Missing Ubuntu 24.04 apt packages or CLI binaries (e.g. `yq` via `curl -fsSL https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64 -o /usr/local/bin/yq && chmod 755 /usr/local/bin/yq`, `ripgrep`, `locales`, `sqlite3`, `build-essential`, `lib*-dev`);\n"
+        "  2) Missing `offline_safe_env` baked directly into `docker commit --change ENV` (e.g. `UV_PYTHON=3.11` when wheels are `cp311` while uv picked `cp314`, `SHELL=/bin/bash`, `npm_config_devdir=/opt/npm-cache/node-gyp`);\n"
+        "  3) Native Node `.node` addons (e.g. `better-sqlite3`): `npx --yes node-gyp install --devdir=/opt/npm-cache/node-gyp && npm rebuild` + `apt_packages: ['build-essential', 'python3']`;\n"
+        "  4) Missing git submodules (e.g. `./ci/sub/lib.sh`): `git clone --depth 1 https://github.com/<org>/<sub>.git /opt/cwci-submodules/<sub_path>` (auto-hydrated into workspace offline!);\n"
+        "  5) `/bin/sh` dash hitting `set -o pipefail`: `ln -sfn /bin/bash /bin/sh` + `offline_safe_env: [{'key': 'SHELL', 'value': '/bin/bash'}]`."
     )
     plan = _ask_agent_fast(prompt, _AGENT_LIVE_RESCUE_SCHEMA, timeout_sec=65)
     if not isinstance(plan, dict):
@@ -9634,11 +9929,11 @@ def _agent_eval_hot_repair_plan(
     if verdict != "repairable":
         return "skip", [], [], {}, reason
 
-    apt_pkgs = [str(p).strip() for p in (plan.get("apt_packages") or [])[:8] if _SAFE_APT_PKG_RE.match(str(p).strip())]
-    pip_pkgs = [str(p).strip() for p in (plan.get("pip_packages") or [])[:10] if _SAFE_PIP_PKG_RE.match(str(p).strip())]
-    npm_pkgs = [str(p).strip() for p in (plan.get("npm_global_packages") or [])[:6] if _SAFE_NPM_PKG_RE.match(str(p).strip())]
-    warm_cmds = _sanitize_agent_warm_cmds(plan.get("extra_prewarm_cmds"), max_cmds=4)
-    safe_env = _sanitize_agent_env(plan.get("offline_safe_env"), max_items=6)
+    apt_pkgs = [str(p).strip() for p in (plan.get("apt_packages") or [])[:10] if _SAFE_APT_PKG_RE.match(str(p).strip())]
+    pip_pkgs = [str(p).strip() for p in (plan.get("pip_packages") or [])[:12] if _SAFE_PIP_PKG_RE.match(str(p).strip())]
+    npm_pkgs = [str(p).strip() for p in (plan.get("npm_global_packages") or [])[:8] if _SAFE_NPM_PKG_RE.match(str(p).strip())]
+    warm_cmds = _sanitize_agent_warm_cmds(plan.get("extra_prewarm_cmds"), max_cmds=8)
+    safe_env = _sanitize_agent_env(plan.get("offline_safe_env"), max_items=12)
 
     ms = mirror_settings()
     pypi_idx = ms.get("pypi_index") or "https://pypi.org/simple"
@@ -9647,7 +9942,7 @@ def _agent_eval_hot_repair_plan(
     if pip_pkgs:
         pip_q = " ".join(shlex.quote(p) for p in pip_pkgs)
         cmds.append(
-            f"mkdir -p /opt/wheels && PIP_NO_INDEX=0 timeout 120 python3 -m pip download -d /opt/wheels -i {shlex.quote(pypi_idx)} {pip_q} && "
+            f"mkdir -p /opt/wheels && (env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY PIP_NO_INDEX=0 timeout 35 python3 -m pip download --timeout 8 -d /opt/wheels -i https://repo.huaweicloud.com/repository/pypi/simple/ --trusted-host repo.huaweicloud.com {pip_q} || PIP_NO_INDEX=0 timeout 120 python3 -m pip download -d /opt/wheels -i {shlex.quote(pypi_idx)} {pip_q}) && "
             f"(UV_OFFLINE=0 PIP_NO_INDEX=0 uv pip install --system --find-links /opt/wheels {pip_q} || "
             f"PIP_NO_INDEX=0 python3 -m pip install --no-index --find-links=/opt/wheels {pip_q} || true)"
         )
@@ -9657,7 +9952,7 @@ def _agent_eval_hot_repair_plan(
     cmds.extend(warm_cmds)
     if not (apt_pkgs or cmds or safe_env):
         return "skip", [], [], {}, reason
-    return "repairable", apt_pkgs, cmds[:6], safe_env, f"agent_eval_rescue: {reason[:160]}"
+    return "repairable", apt_pkgs, cmds[:8], safe_env, f"agent_eval_rescue: {reason[:160]}"
 
 
 def try_inline_eval_hot_repair(
@@ -9696,7 +9991,14 @@ def try_inline_eval_hot_repair(
     source_git = build_dir / "source.git"
 
     apts, cmds, reason = _deterministic_missing_dep_repair(ci_log)
-    extra_env: dict[str, str] = {}
+    sub_cmds, extra_env, sub_reasons = _deterministic_missing_dep_env_and_submodules(
+        ci_log, repo=repo, source_git=source_git, wrong=wrong,
+    )
+    for sc in sub_cmds:
+        if sc not in cmds:
+            cmds.append(sc)
+    if sub_reasons:
+        reason = ", ".join([r for r in ([reason] if reason else []) + sub_reasons if r])
     used_agent_plan = False
 
     hist_p = jobs.parent.parent / "_inline_hot_repairs.json"
@@ -9712,7 +10014,7 @@ def try_inline_eval_hot_repair(
     max_rounds = (
         max(1, _th_rounds)
         if _th_rounds is not None and _th_rounds > 0
-        else int(os.environ.get("CWCI_INLINE_EVAL_MAX_HOT_REPAIRS", "2") or 2)
+        else int(os.environ.get("CWCI_INLINE_EVAL_MAX_HOT_REPAIRS", "15") or 15)
     )
 
     safe_tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", tag)
@@ -9731,9 +10033,11 @@ def try_inline_eval_hot_repair(
             return True
         if len(rounds) >= max_rounds:
             return False
-        if not apts and not cmds:
+        det_sig = hashlib.sha256(json.dumps({"apts": apts, "cmds": cmds, "env": extra_env}, sort_keys=True).encode()).hexdigest()[:16]
+        det_already_tried = bool(apts or cmds or extra_env) and any(r.get("sig") == det_sig for r in rounds)
+        if (not apts and not cmds and not extra_env) or det_already_tried:
             ag_verdict, apts, cmds, extra_env, reason = _agent_eval_hot_repair_plan(
-                repo=repo, wrong=wrong, right=right, side=side, ci_log=ci_log, build_dir=build_dir,
+                repo=repo, wrong=wrong, right=right, side=side, ci_log=ci_log, build_dir=build_dir, prev_rounds=rounds,
             )
             used_agent_plan = True
             if ag_verdict == "infeasible":
@@ -9852,10 +10156,17 @@ def plan_gha_incremental_repair(
     if prev_repair.get("built_from_fingerprint") == cur_fp:
         return None
     default_max_rounds = 3
+    _th_inc_rounds = None
+    try:
+        _th_inc_p = auditor.STORE / "throttle.json"
+        if _th_inc_p.is_file():
+            _th_inc_rounds = (read(_th_inc_p) or {}).get("inline_eval_max_hot_repairs")
+    except Exception:
+        _th_inc_rounds = None
     max_rounds = int(
         os.getenv("CWCI_GHA_MAX_REPAIR_ROUNDS")
         or os.getenv("CWCI_MAX_GHA_REPAIR_ROUNDS")
-        or default_max_rounds
+        or (_th_inc_rounds if _th_inc_rounds is not None else default_max_rounds)
     )
     cur_round = int(prev_repair.get("round") or 0)
     seen_sigs = list(prev_repair.get("seen_error_signatures") or [])
