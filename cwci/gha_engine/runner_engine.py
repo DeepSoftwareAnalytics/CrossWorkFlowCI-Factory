@@ -112,6 +112,9 @@ fi
 if [ -d /root/.cache/mongodb-binaries ]; then
   export MONGOMS_DOWNLOAD_DIR=/root/.cache/mongodb-binaries npm_config_mongoms_download_dir=/root/.cache/mongodb-binaries
 fi
+if [ -d /opt/wheels ]; then
+  export UV_FIND_LINKS=/opt/wheels PIP_FIND_LINKS=/opt/wheels
+fi
 export TURBO_CONCURRENCY="${TURBO_CONCURRENCY:-4}"
 unset UV_PYTHON
 """
@@ -738,7 +741,7 @@ def run_workflows_airgapped(
     seed_artifacts: dict[str, Any] | None = None,
     extra_workflows: dict[str, str] | None = None,
     post_normalize_hook: Callable[[Path], None] | None = None,
-    parallel: int = 4,
+    parallel: int = 2,
     timeout_sec: int = 900,
     cleanup_image: str = DEFAULT_CLEANUP_IMAGE,
 ) -> GhaRunResult:
