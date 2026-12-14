@@ -2590,6 +2590,20 @@ jobs:
         self.assertIn("tmpfs recording dir not empty", rec_src)
         self.assertIn("/tmp:rw,exec,mode=1777,size=", inc_src)
 
+    def test_v1048_multi_slot_heavy_commit_and_batch_py_import_repair(self) -> None:
+        import inspect
+        from cwci import gha_packager
+
+        c_src = inspect.getsource(gha_packager._run_serialized_docker_commit)
+        self.assertNotIn("if slots == 1 or is_heavy:", c_src)
+        self.assertIn("ordered_slots = base_slots if is_heavy else list(reversed(base_slots))", c_src)
+
+        apts, cmds, rsn = gha_packager._deterministic_missing_dep_repair(
+            "E   ModuleNotFoundError: No module named 'yaml'\nE   ModuleNotFoundError: No module named 'pydub'\n"
+        )
+        self.assertIn("pip:wheels:PyYAML,pydub", rsn)
+        self.assertTrue(any("CWCI_PY_BATCH_WARM" in c and "ast.parse" in c for c in cmds))
+
 
 if __name__ == "__main__":
     import unittest

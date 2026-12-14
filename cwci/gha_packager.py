@@ -4935,13 +4935,15 @@ def _run_serialized_docker_commit(
     t_wait = time.monotonic()
     lf = None
     slot_idx = 0
-    if slots == 1 or is_heavy:
+    if slots == 1:
         slot_idx = 0
         lf = open(slot_paths[0], "a+")
         fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
     else:
-        # Fast (<2 GB) lane prefers slot N-1..1 first so slot 0 remains available or isolated for heavy commits
-        ordered_slots = list(reversed(list(enumerate(slot_paths))))
+        # Heavy (>2 GB) prefers slot 0..N-1 while fast (<2 GB) prefers slot N-1..0 to minimize
+        # contention while allowing NVMe SSD hosts (slots >= 2 in throttle.json) to use all slots.
+        base_slots = list(enumerate(slot_paths))
+        ordered_slots = base_slots if is_heavy else list(reversed(base_slots))
         while lf is None:
             for idx, sp in ordered_slots:
                 cand = open(sp, "a+")
@@ -9719,22 +9721,117 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         if go_deep_cmd not in cmds:
             cmds.append(go_deep_cmd)
             reasons.append("go:deep-multimodule-download")
+    _PY_IMPORT_TO_PKG = {
+        "cv2": "opencv-python-headless",
+        "PIL": "Pillow",
+        "yaml": "PyYAML",
+        "sklearn": "scikit-learn",
+        "bs4": "beautifulsoup4",
+        "dotenv": "python-dotenv",
+        "jwt": "PyJWT",
+        "Crypto": "pycryptodome",
+        "Cryptodome": "pycryptodomex",
+        "dateutil": "python-dateutil",
+        "git": "GitPython",
+        "serial": "pyserial",
+        "websocket": "websocket-client",
+        "fitz": "PyMuPDF",
+        "attr": "attrs",
+        "OpenSSL": "pyOpenSSL",
+        "socks": "PySocks",
+        "magic": "python-magic",
+    }
+    _missing_mod_pkgs: set[str] = set()
+    for _mm in re.finditer(r"(?:ModuleNotFoundError|ImportError):\s+No module named\s+['\"]([A-Za-z_][A-Za-z0-9_]*)", ci_log):
+        _mtop = _mm.group(1)
+        if _mtop not in ("tkinter", "_tkinter", "test", "tests", "src", "app"):
+            _missing_mod_pkgs.add(_PY_IMPORT_TO_PKG.get(_mtop, _mtop))
     missing_py_wheels = sorted(set(_missing_pip_requirements(ci_log)).union(
         re.findall(r"(?:error|cause):\s+Failed to download\s+`([A-Za-z0-9][A-Za-z0-9_.-]*==[A-Za-z0-9_.-]+)`", ci_log),
         re.findall(r"Because\s+([A-Za-z0-9][A-Za-z0-9_.-]*)\s+was not found in the cache", ci_log),
-    ))[:12]
+        _missing_mod_pkgs,
+    ))[:20]
     if missing_py_wheels:
         q_wheels = " ".join(shlex.quote(w) for w in (missing_py_wheels + ["hatchling", "setuptools", "wheel", "filelock", "editables", "pathspec", "pluggy", "packaging", "trove-classifiers"]))
         py_wheel_cmd = (
             f"mkdir -p /opt/wheels /opt/pip-wheelhouse /opt/eco-cache/uv && "
-            f"for _wh in {q_wheels}; do "
-            f"(env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY PIP_NO_INDEX=0 python3 -m pip download --timeout 8 -d /opt/wheels -i https://repo.huaweicloud.com/repository/pypi/simple/ --trusted-host repo.huaweicloud.com \"$_wh\" >/dev/null 2>&1 || "
-            f"PIP_NO_INDEX=0 python3 -m pip download -d /opt/wheels -i https://pypi.org/simple/ \"$_wh\" >/dev/null 2>&1 || true); done && "
-            f"for _rq in $(find . -maxdepth 3 -name 'requirements*.txt' -not -path '*/.*' 2>/dev/null | head -n 6); do "
-            f"(env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY PIP_NO_INDEX=0 timeout 30 python3 -m pip download --timeout 8 -d /opt/wheels -i https://repo.huaweicloud.com/repository/pypi/simple/ --trusted-host repo.huaweicloud.com -r \"$_rq\" >/dev/null 2>&1 || "
-            f"PIP_NO_INDEX=0 timeout 90 python3 -m pip download -d /opt/wheels -i https://pypi.org/simple/ -r \"$_rq\" >/dev/null 2>&1 || true); done && "
-            f"(cp -rn /opt/wheels/* /opt/pip-wheelhouse/ 2>/dev/null || true) && "
-            f"(UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv uv pip install --system --find-links /opt/wheels {q_wheels} || true)"
+            f"python3 - {q_wheels} <<'CWCI_PY_BATCH_WARM' || true\n"
+            "import ast, glob, os, subprocess, sys\n"
+            "try:\n"
+            "    import tomllib\n"
+            "except Exception:\n"
+            "    tomllib = None\n"
+            "ALIAS = {'cv2':'opencv-python-headless','PIL':'Pillow','yaml':'PyYAML','sklearn':'scikit-learn','bs4':'beautifulsoup4','dotenv':'python-dotenv','jwt':'PyJWT','Crypto':'pycryptodome','dateutil':'python-dateutil','git':'GitPython','serial':'pyserial','websocket':'websocket-client','fitz':'PyMuPDF','attr':'attrs','OpenSSL':'pyOpenSSL','socks':'PySocks'}\n"
+            "specs = list(dict.fromkeys(sys.argv[1:]))\n"
+            "local_tops = {os.path.splitext(n)[0] for n in os.listdir('.') if not n.startswith('.')}\n"
+            "for sub in ('src', 'lib', 'app', 'packages'):\n"
+            "    if os.path.isdir(sub):\n"
+            "        local_tops.update(os.path.splitext(n)[0] for n in os.listdir(sub) if not n.startswith('.'))\n"
+            "if tomllib:\n"
+            "    for pp in glob.glob('./pyproject.toml') + glob.glob('./*/pyproject.toml'):\n"
+            "        try:\n"
+            "            doc = tomllib.load(open(pp, 'rb'))\n"
+            "            proj = doc.get('project') or {}\n"
+            "            specs.extend(proj.get('dependencies') or [])\n"
+            "            for vs in (proj.get('optional-dependencies') or {}).values():\n"
+            "                if isinstance(vs, list): specs.extend(vs)\n"
+            "            for vs in (doc.get('dependency-groups') or {}).values():\n"
+            "                if isinstance(vs, list): specs.extend(x for x in vs if isinstance(x, str))\n"
+            "        except Exception:\n"
+            "            pass\n"
+            "stdlib = set(getattr(sys, 'stdlib_module_names', ())) | {'__future__', 'typing_extensions', 'pytest'}\n"
+            "imp_mods = set()\n"
+            "py_files = (glob.glob('tests/**/*.py', recursive=True) + glob.glob('test/**/*.py', recursive=True) + glob.glob('*/*.py') + glob.glob('*.py'))[:250]\n"
+            "for pf in py_files:\n"
+            "    try:\n"
+            "        tree = ast.parse(open(pf, 'r', encoding='utf-8', errors='ignore').read())\n"
+            "    except Exception:\n"
+            "        continue\n"
+            "    for node in ast.walk(tree):\n"
+            "        if isinstance(node, ast.Import):\n"
+            "            for n in node.names:\n"
+            "                imp_mods.add(n.name.split('.')[0])\n"
+            "        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:\n"
+            "            imp_mods.add(node.module.split('.')[0])\n"
+            "interps = []\n"
+            "for cand in ['/opt/venv/bin/python', 'python3'] + sorted(glob.glob('/opt/eco-cache/uv-python/*/bin/python3')):\n"
+            "    if cand == 'python3' or os.path.isfile(cand):\n"
+            "        if cand not in interps: interps.append(cand)\n"
+            "primary_py = interps[0] if interps else 'python3'\n"
+            "probe = subprocess.run([primary_py, '-c', 'import importlib.util, json, sys; print(json.dumps([m for m in sys.argv[1:] if importlib.util.find_spec(m) is None]))', *sorted(imp_mods - stdlib - local_tops)], capture_output=True, text=True)\n"
+            "if probe.returncode == 0 and probe.stdout.strip():\n"
+            "    try:\n"
+            "        import json as _j\n"
+            "        for m in _j.loads(probe.stdout.strip())[:24]:\n"
+            "            specs.append(ALIAS.get(m, m))\n"
+            "    except Exception:\n"
+            "        pass\n"
+            "clean_specs = []\n"
+            "seen_s = set()\n"
+            "for s in specs:\n"
+            "    s = str(s).split(';')[0].strip()\n"
+            "    if s and not s.startswith(('-', '.', '/')) and ' @ ' not in s and s not in seen_s:\n"
+            "        seen_s.add(s); clean_specs.append(s)\n"
+            "req_files = (glob.glob('./requirements*.txt') + glob.glob('./*/requirements*.txt'))[:6]\n"
+            "env_hw = {k: v for k, v in os.environ.items() if k.lower() not in ('http_proxy','https_proxy','all_proxy')}\n"
+            "env_hw.update({'PIP_NO_INDEX': '0', 'UV_OFFLINE': '0', 'UV_CACHE_DIR': '/opt/eco-cache/uv'})\n"
+            "env_of = dict(os.environ, PIP_NO_INDEX='0', UV_OFFLINE='0', UV_CACHE_DIR='/opt/eco-cache/uv')\n"
+            "uv_bin = '/usr/local/bin/uv.cwci-real' if os.path.isfile('/usr/local/bin/uv.cwci-real') else 'uv'\n"
+            "for py in interps[:3]:\n"
+            "    if clean_specs:\n"
+            "        for chunk_i in range(0, min(len(clean_specs), 48), 16):\n"
+            "            ch = clean_specs[chunk_i:chunk_i+16]\n"
+            "            r = subprocess.run([py, '-m', 'pip', 'download', '--timeout', '10', '-d', '/opt/wheels', '-i', 'https://repo.huaweicloud.com/repository/pypi/simple/', '--trusted-host', 'repo.huaweicloud.com', *ch], env=env_hw, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "            if r.returncode != 0:\n"
+            "                for sp_one in ch:\n"
+            "                    if subprocess.run([py, '-m', 'pip', 'download', '--timeout', '8', '-d', '/opt/wheels', '-i', 'https://repo.huaweicloud.com/repository/pypi/simple/', '--trusted-host', 'repo.huaweicloud.com', sp_one], env=env_hw, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:\n"
+            "                        subprocess.run([py, '-m', 'pip', 'download', '--timeout', '25', '-d', '/opt/wheels', '-i', 'https://pypi.org/simple/', sp_one], env=env_of, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "        subprocess.run([uv_bin, 'pip', 'install', '--python', py, '--system', '--find-links', '/opt/wheels', *clean_specs[:32]], env=env_of, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "    for rf in req_files:\n"
+            "        if subprocess.run([py, '-m', 'pip', 'download', '--timeout', '12', '-d', '/opt/wheels', '-i', 'https://repo.huaweicloud.com/repository/pypi/simple/', '--trusted-host', 'repo.huaweicloud.com', '-r', rf], env=env_hw, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:\n"
+            "            subprocess.run([py, '-m', 'pip', 'download', '--timeout', '45', '-d', '/opt/wheels', '-i', 'https://pypi.org/simple/', '-r', rf], env=env_of, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "CWCI_PY_BATCH_WARM\n"
+            f"(cp -rn /opt/wheels/* /opt/pip-wheelhouse/ 2>/dev/null || true)"
         )
         if py_wheel_cmd not in cmds:
             cmds.append(py_wheel_cmd)
