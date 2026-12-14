@@ -1,0 +1,708 @@
+diff --git a/.changeset/mcp-auth-approval-precedence.md b/.changeset/mcp-auth-approval-precedence.md
+index fc67fcee..6d1911da 100644
+--- a/.changeset/mcp-auth-approval-precedence.md
++++ b/.changeset/mcp-auth-approval-precedence.md
+@@ -3,4 +3,4 @@
+ '@truefoundry/trueforge-ui': patch
+ ---
+ 
+-Prefer tool-approval chrome over MCP auth when both are pending, keep Connect available while siblings run, and dismiss Continue without a blank Working gap.
++Prefer tool-approval chrome over MCP auth when both are pending, keep Connect/ask-user/custom prompts usable while siblings run without inventing paused turnState on later content, dismiss Continue without a blank Working gap, and show Cancelling feedback on the composer stop button.
+diff --git a/packages/assistant-ui-runtime/src/convertTurnMessages.ts b/packages/assistant-ui-runtime/src/convertTurnMessages.ts
+index 71dd96a0..48b9c4bd 100644
+--- a/packages/assistant-ui-runtime/src/convertTurnMessages.ts
++++ b/packages/assistant-ui-runtime/src/convertTurnMessages.ts
+@@ -2005,6 +2005,14 @@ export async function* streamTurnEvents(
+     findFirstPendingApprovalThreadId(foldState) != null ||
+     findFirstPendingResponseThreadId(foldState) != null;
+ 
++  // Authoritative turn.update status. Content events must not invent paused just
++  // because a sibling prompt is still open after the orchestrator resumed.
++  let lastTurnLifecycleStatus: typeof TURN_STATUS.RUNNING | typeof TURN_STATUS.PAUSED | undefined;
++
++  const requiredActionTurnState = (): { status: typeof TURN_STATUS.RUNNING | typeof TURN_STATUS.PAUSED } => ({
++    status: lastTurnLifecycleStatus ?? TURN_STATUS.PAUSED,
++  });
++
+   const withSequence = (update: TurnStreamUpdate, sequenceNumber: number | undefined): TurnStreamUpdate =>
+     sequenceNumber === undefined ? update : { ...update, sequenceNumber };
+ 
+@@ -2013,7 +2021,7 @@ export async function* streamTurnEvents(
+       return withSequence(
+         {
+           ...buildRequiredActionUpdate(),
+-          turnState: { status: TURN_STATUS.PAUSED },
++          turnState: requiredActionTurnState(),
+         },
+         sequenceNumber,
+       );
+@@ -2067,6 +2075,7 @@ export async function* streamTurnEvents(
+ 
+     if (event.type === EVENT_TYPE.TURN_UPDATE) {
+       if (event.state.status === TURN_STATUS.RUNNING) {
++        lastTurnLifecycleStatus = TURN_STATUS.RUNNING;
+         // Approving one sub-agent resumes the turn while a sibling may still need
+         // MCP auth (or another approval). Keep required-action chrome until continue.
+         if (foldStillNeedsUserInput()) {
+@@ -2093,6 +2102,7 @@ export async function* streamTurnEvents(
+         continue;
+       }
+ 
++      lastTurnLifecycleStatus = TURN_STATUS.PAUSED;
+       // Pause is in-stream: the same SSE continues through apply-only echoes,
+       // turn.update running, and turn.done. Do not detach the consumer.
+       yield withSandbox(
+@@ -2163,7 +2173,7 @@ export async function* streamTurnEvents(
+       yield withSandbox({
+         ...buildRequiredActionUpdate(),
+         ...(lastSequenceNumber != null ? { sequenceNumber: lastSequenceNumber } : {}),
+-        turnState: { status: TURN_STATUS.PAUSED },
++        turnState: requiredActionTurnState(),
+       });
+     }
+     return;
+diff --git a/packages/assistant-ui-runtime/src/useTrueForgeAgentMessages.ts b/packages/assistant-ui-runtime/src/useTrueForgeAgentMessages.ts
+index 4e687272..bb4b857d 100644
+--- a/packages/assistant-ui-runtime/src/useTrueForgeAgentMessages.ts
++++ b/packages/assistant-ui-runtime/src/useTrueForgeAgentMessages.ts
+@@ -538,6 +538,7 @@ export function useTrueForgeAgentMessages({
+   const sendEpochRef = useRef(0);
+   const streamReconnectPendingRef = useRef(false);
+   const cancelRequestedRef = useRef(false);
++  const cancelInFlightRef = useRef<Promise<void> | null>(null);
+   const lazilyCreatedSessionIdRef = useRef<string | undefined>(undefined);
+   const initialLoadStartedForRef = useRef<string | undefined>(undefined);
+   const skipInitialPromotionLoadForRef = useRef<string | undefined>(undefined);
+@@ -1251,43 +1252,59 @@ export function useTrueForgeAgentMessages({
+   );
+ 
+   const cancel = useCallback(async () => {
+-    // A turn can start before the thread list publishes `remoteId`, and that
+-    // run still has a backend session to stop.
+-    const activeSessionId = sessionId ?? lazilyCreatedSessionIdRef.current;
+-    if (activeSessionId == null) {
+-      abortControllerRef.current?.abort();
++    if (cancelInFlightRef.current != null) {
++      await cancelInFlightRef.current;
+       return;
+     }
+-    const conversationSessionId = await resolveActiveSessionId(
+-      activeSessionId,
+-      resolveConversationSessionIdRef.current,
+-    );
+-    const runningTurn = snapshotRef.current.runningTurn;
+-    if (runningTurn?.state.status === TURN_STATUS.PAUSED) {
+-      await ensureTurnSubscription({ conversationSessionId, turnId: runningTurn.id });
+-    }
+-    cancelRequestedRef.current = true;
+-    // Drain a healthy live SSE for the cancelled turn.done. Abort a pending
+-    // reconnect so cancel cannot start or keep a new subscribe after the live
+-    // stream dropped.
+-    if (streamReconnectPendingRef.current) {
+-      abortControllerRef.current?.abort();
+-    }
++
++    const run = (async () => {
++      // A turn can start before the thread list publishes `remoteId`, and that
++      // run still has a backend session to stop.
++      const activeSessionId = sessionId ?? lazilyCreatedSessionIdRef.current;
++      if (activeSessionId == null) {
++        abortControllerRef.current?.abort();
++        return;
++      }
++      const conversationSessionId = await resolveActiveSessionId(
++        activeSessionId,
++        resolveConversationSessionIdRef.current,
++      );
++      const runningTurn = snapshotRef.current.runningTurn;
++      if (runningTurn?.state.status === TURN_STATUS.PAUSED) {
++        await ensureTurnSubscription({ conversationSessionId, turnId: runningTurn.id });
++      }
++      cancelRequestedRef.current = true;
++      // Drain a healthy live SSE for the cancelled turn.done. Abort a pending
++      // reconnect so cancel cannot start or keep a new subscribe after the live
++      // stream dropped.
++      if (streamReconnectPendingRef.current) {
++        abortControllerRef.current?.abort();
++      }
++      try {
++        // Cancellation remains server-authoritative. The attached subscription
++        // delivers the cancelled turn.done for both running and paused turns.
++        await server.cancelSession({ sessionId: conversationSessionId });
++      } catch (error) {
++        onErrorRef.current?.(error);
++        throw error;
++      }
++      await activeRunRef.current?.promise.catch(() => undefined);
++      // No attached stream delivered turn.done (resumeUnavailable / detached
++      // reconnect). Finalize locally so the tip is not left status:running —
++      // clearing resumeUnavailable would otherwise bring the activity loader back.
++      updateSnapshot(finalizeLocallyCancelledTurn);
++      markResumeUnavailable(false);
++      setIsRunning(false);
++    })();
++
++    cancelInFlightRef.current = run;
+     try {
+-      // Cancellation remains server-authoritative. The attached subscription
+-      // delivers the cancelled turn.done for both running and paused turns.
+-      await server.cancelSession({ sessionId: conversationSessionId });
+-    } catch (error) {
+-      onErrorRef.current?.(error);
+-      throw error;
++      await run;
++    } finally {
++      if (cancelInFlightRef.current === run) {
++        cancelInFlightRef.current = null;
++      }
+     }
+-    await activeRunRef.current?.promise.catch(() => undefined);
+-    // No attached stream delivered turn.done (resumeUnavailable / detached
+-    // reconnect). Finalize locally so the tip is not left status:running —
+-    // clearing resumeUnavailable would otherwise bring the activity loader back.
+-    updateSnapshot(finalizeLocallyCancelledTurn);
+-    markResumeUnavailable(false);
+-    setIsRunning(false);
+   }, [ensureTurnSubscription, markResumeUnavailable, server, sessionId, updateSnapshot]);
+ 
+   const submitTurnEvents = useCallback(
+diff --git a/packages/assistant-ui-runtime/test/convertTurnMessages.test.ts b/packages/assistant-ui-runtime/test/convertTurnMessages.test.ts
+index bff87ea0..2c336019 100644
+--- a/packages/assistant-ui-runtime/test/convertTurnMessages.test.ts
++++ b/packages/assistant-ui-runtime/test/convertTurnMessages.test.ts
+@@ -2285,6 +2285,107 @@ describe('convertTurnMessages', () => {
+       ).toHaveLength(1);
+     });
+ 
++    it('keeps turnState running across later content while a sibling prompt is still open', async () => {
++      const foldState = new PeerThreadFoldState();
++      const updates = await collectStream(
++        streamTurnEvents(
++          streamFrom([
++            modelMessage({
++              id: 'm-root',
++              threadId: ROOT_THREAD_ID,
++              content: 'spawn',
++              toolCalls: [
++                {
++                  id: 'spawn-a',
++                  type: 'function',
++                  function: { name: 'create_sub_agent', arguments: '{}' },
++                  toolInfo: { type: 'trueforge-system', name: 'create_sub_agent' },
++                },
++                {
++                  id: 'spawn-b',
++                  type: 'function',
++                  function: { name: 'create_sub_agent', arguments: '{}' },
++                  toolInfo: { type: 'trueforge-system', name: 'create_sub_agent' },
++                },
++              ],
++            }),
++            threadCreated({
++              id: 't-a',
++              threadId: 'child-a',
++              title: 'a',
++              agentInfo: { type: 'dynamic', name: 'a', input: 'a' },
++              parent: { threadId: ROOT_THREAD_ID, toolCallId: 'spawn-a' },
++            }),
++            threadCreated({
++              id: 't-b',
++              threadId: 'child-b',
++              title: 'b',
++              agentInfo: { type: 'dynamic', name: 'b', input: 'b' },
++              parent: { threadId: ROOT_THREAD_ID, toolCallId: 'spawn-b' },
++            }),
++            modelMessage({
++              id: 'm-a',
++              threadId: 'child-a',
++              content: 'need approval',
++              toolCalls: [
++                {
++                  id: 'approval-a',
++                  type: 'function',
++                  function: { name: 'bash', arguments: '{}' },
++                },
++              ],
++            }),
++            approvalRequired({
++              id: 'approval-event',
++              threadId: 'child-a',
++              toolCalls: [{ id: 'approval-a', sourceEventId: 'm-a' }],
++            }),
++            {
++              type: 'mcp.auth_required',
++              id: 'mcp-auth',
++              createdAt,
++              threadId: 'child-b',
++              mcpServers: [{ id: 'pylon', name: 'pylon', authUrl: 'https://example.com/pylon' }],
++            },
++            {
++              type: 'turn.update',
++              id: 'pause-1',
++              createdAt,
++              threadId: null,
++              state: { status: 'paused' },
++            },
++            {
++              type: 'user.tool_approval',
++              id: 'user-approve',
++              createdAt,
++              threadId: 'child-a',
++              toolCallId: 'approval-a',
++              approval: { status: 'allow' },
++            },
++            {
++              type: 'turn.update',
++              id: 'run-1',
++              createdAt,
++              threadId: null,
++              state: { status: 'running' },
++            },
++            // Sibling resume content must not invent paused over the running turn.
++            modelMessage({
++              id: 'm-a-2',
++              threadId: 'child-a',
++              content: 'approved agent continues',
++            }),
++          ]),
++          foldState,
++        ),
++      );
++
++      const afterContent = updates.at(-1);
++      expect(afterContent?.turnState).toEqual({ status: 'running' });
++      expect(afterContent?.status).toEqual({ type: 'requires-action', reason: 'interrupt' });
++      expect(afterContent?.metadata?.custom?.['pendingMcpAuth']).toBe(true);
++    });
++
+     it('folds a later approval_required after pause without another turn.update paused', async () => {
+       const foldState = new PeerThreadFoldState();
+       const updates = await collectStream(
+@@ -2410,7 +2511,7 @@ describe('convertTurnMessages', () => {
+             { type: 'turn.update', id: 'pause-mcp', createdAt, threadId: null, state: { status: 'paused' } },
+             // Sibling-thread resume must not advance past auth — only continue does.
+             { type: 'turn.update', id: 'run-sibling', createdAt, threadId: null, state: { status: 'running' } },
+-            { type: 'user.mcp_auth_continue', id: 'continue-mcp', createdAt, threadId: null },
++            { type: 'user.mcp_auth_continue', id: 'continue-mcp', createdAt },
+             { type: 'turn.update', id: 'run-mcp', createdAt, threadId: null, state: { status: 'running' } },
+             { type: 'turn.done', id: 'done-mcp', createdAt, state: { status: 'done', completedAt: createdAt } },
+           ]),
+diff --git a/packages/assistant-ui-runtime/test/streamTurn.test.ts b/packages/assistant-ui-runtime/test/streamTurn.test.ts
+index 13806d2f..825ae255 100644
+--- a/packages/assistant-ui-runtime/test/streamTurn.test.ts
++++ b/packages/assistant-ui-runtime/test/streamTurn.test.ts
+@@ -402,8 +402,9 @@ describe('streamTurn', () => {
+           },
+         },
+         {
++          // Sibling/orchestrator running does not clear pending approval chrome.
+           sequenceNumber: 5,
+-          status: { type: 'running' },
++          status: { type: 'requires-action', reason: 'tool-calls' },
+           turnState: { status: 'running' },
+         },
+         {
+diff --git a/packages/assistant-ui-runtime/test/useTrueForgeAgentMessages.test.tsx b/packages/assistant-ui-runtime/test/useTrueForgeAgentMessages.test.tsx
+index e6130f24..8c83e10a 100644
+--- a/packages/assistant-ui-runtime/test/useTrueForgeAgentMessages.test.tsx
++++ b/packages/assistant-ui-runtime/test/useTrueForgeAgentMessages.test.tsx
+@@ -1924,43 +1924,7 @@ describe('useTrueForgeAgentMessages', () => {
+     });
+   });
+ 
+-  it('submits MCP auth continuation on the paused turn', async () => {
+-    vi.mocked(loadSessionSnapshot).mockResolvedValue(
+-      snapshotWithAssistantMessage({
+-        id: 'turn-1-assistant',
+-        role: 'assistant',
+-        content: [{ type: 'text', text: 'Connect the required service.' }],
+-        status: { type: 'requires-action', reason: 'interrupt' },
+-        createdAt: new Date(),
+-        metadata: {
+-          unstable_state: null,
+-          unstable_annotations: [],
+-          unstable_data: [],
+-          steps: [],
+-          custom: {
+-            turnId: 'turn-1',
+-            pendingMcpAuth: true,
+-            mcpServers: [{ id: 'github', name: 'GitHub', authUrl: 'https://example.com/auth' }],
+-          },
+-        },
+-      }),
+-    );
+-
+-    const { result } = renderHook(() => useTrueForgeAgentMessages({ server: mockServer, sessionId: 'session-1' }));
+-    await waitFor(() => expect(result.current.messages).toHaveLength(1));
+-
+-    await act(async () => {
+-      await result.current.continueMcpAuth();
+-    });
+-
+-    expect(mockServer.sendTurnEvents).toHaveBeenCalledWith({
+-      sessionId: 'session-1',
+-      turnId: 'turn-1',
+-      events: [{ type: 'user.mcp_auth_continue' }],
+-    });
+-  });
+-
+-  it('keeps Connect visible until the continue request succeeds', async () => {
++  it('submits MCP auth continuation and clears Connect only after the request succeeds', async () => {
+     let resolveSend: (() => void) | undefined;
+     vi.mocked(mockServer.sendTurnEvents).mockImplementation(
+       () =>
+@@ -1997,7 +1961,11 @@ describe('useTrueForgeAgentMessages', () => {
+       continued = result.current.continueMcpAuth();
+     });
+     await waitFor(() => expect(mockServer.sendTurnEvents).toHaveBeenCalledTimes(1));
+-
++    expect(mockServer.sendTurnEvents).toHaveBeenCalledWith({
++      sessionId: 'session-1',
++      turnId: 'turn-1',
++      events: [{ type: 'user.mcp_auth_continue' }],
++    });
+     expect(result.current.messages[0]?.metadata.custom?.['pendingMcpAuth']).toBe(true);
+ 
+     await act(async () => {
+diff --git a/packages/trueforge-ui/src/atoms/ComposerSections.tsx b/packages/trueforge-ui/src/atoms/ComposerSections.tsx
+index d3e937cc..162a2a18 100644
+--- a/packages/trueforge-ui/src/atoms/ComposerSections.tsx
++++ b/packages/trueforge-ui/src/atoms/ComposerSections.tsx
+@@ -22,6 +22,8 @@ export type ComposerSendButtonProps = {
+   disabled: boolean;
+   canSubmit: boolean;
+   isRunning: boolean;
++  /** True while a cancel request is in flight. */
++  isCancelling?: boolean;
+   /** True when the composer has trimmed text or attachments. */
+   hasContent: boolean;
+   onSubmit: () => void;
+@@ -52,14 +54,28 @@ export function ComposerRightSection(_: ComposerRightSectionProps): ReactNode {
+   return null;
+ }
+ 
+-export function ComposerSendButton({ canSubmit, isRunning, hasContent, onSubmit, onCancel }: ComposerSendButtonProps) {
++export function ComposerSendButton({
++  canSubmit,
++  isRunning,
++  isCancelling = false,
++  hasContent,
++  onSubmit,
++  onCancel,
++}: ComposerSendButtonProps) {
+   // Cancel only while busy with an empty composer. Content (even when Send is
+-  // blocked by a missing model) keeps the Send affordance.
+-  if (isRunning && !hasContent) {
++  // blocked by a missing model) keeps the Send affordance. Keep the control
++  // visible while cancel is in flight even if the thread already looks idle.
++  if ((isRunning || isCancelling) && !hasContent) {
+     return (
+-      <Button.Primary type="button" size="small" disabled={!onCancel} onClick={onCancel} aria-label="Cancel">
++      <Button.Primary
++        type="button"
++        size="small"
++        disabled={!onCancel || isCancelling}
++        onClick={onCancel}
++        aria-label={isCancelling ? 'Cancelling' : 'Cancel'}
++      >
+         <Spinner size={14} />
+-        Cancel
++        {isCancelling ? 'Cancelling...' : 'Cancel'}
+       </Button.Primary>
+     );
+   }
+diff --git a/packages/trueforge-ui/src/atoms/ComposerShell.tsx b/packages/trueforge-ui/src/atoms/ComposerShell.tsx
+index cc7e6bf5..c0dbec84 100644
+--- a/packages/trueforge-ui/src/atoms/ComposerShell.tsx
++++ b/packages/trueforge-ui/src/atoms/ComposerShell.tsx
+@@ -11,6 +11,8 @@ export type ComposerShellProps = {
+   disabled: boolean;
+   canSubmit: boolean;
+   isRunning?: boolean;
++  /** True while a cancel request is in flight. */
++  isCancelling?: boolean;
+   /** True when the composer has trimmed text or attachments. */
+   hasContent?: boolean;
+   attachments?: ReactNode;
+@@ -28,6 +30,7 @@ export function ComposerShell({
+   disabled,
+   canSubmit,
+   isRunning = false,
++  isCancelling = false,
+   hasContent = false,
+   attachments,
+   modelLabel,
+@@ -76,6 +79,7 @@ export function ComposerShell({
+             disabled={disabled}
+             canSubmit={canSubmit}
+             isRunning={isRunning}
++            isCancelling={isCancelling}
+             hasContent={hasContent}
+             onSubmit={onSubmit}
+             onCancel={onCancel}
+diff --git a/packages/trueforge-ui/src/containers/AskUserContainer.tsx b/packages/trueforge-ui/src/containers/AskUserContainer.tsx
+index b0d20b2d..740b6450 100644
+--- a/packages/trueforge-ui/src/containers/AskUserContainer.tsx
++++ b/packages/trueforge-ui/src/containers/AskUserContainer.tsx
+@@ -1,6 +1,5 @@
+ 'use client';
+ 
+-import { useThreadIsRunning } from '@assistant-ui/core/react';
+ import { useTrueForgeToolResponses } from '@truefoundry/trueforge-assistant-ui-runtime';
+ import { useCallback, useEffect, useMemo, useState } from 'react';
+ import {
+@@ -19,7 +18,6 @@ export function AskUserContainer({ disabled = false }: { disabled?: boolean }) {
+   const AskUserPrompt = useSlot('AskUserPrompt');
+   const { pending, respond } = useTrueForgeToolResponses();
+   const track = useTrackAnalytics();
+-  const isRunning = useThreadIsRunning();
+   const item = pending[0];
+ 
+   const questions = useMemo<Question[]>(
+@@ -59,7 +57,9 @@ export function AskUserContainer({ disabled = false }: { disabled?: boolean }) {
+   );
+   const selectedResponse =
+     currentAnswer.radioValue === ASK_USER_CUSTOM_OPTION ? currentAnswer.custom.trim() : currentAnswer.radioValue.trim();
+-  const isSubmitDisabled = isRunning || disabled || currentQuestion == null || selectedResponse.length === 0;
++  // Do not gate on thread isRunning: a sibling sub-agent can keep the turn
++  // running while this ask-user prompt is still waiting for an answer.
++  const isSubmitDisabled = disabled || currentQuestion == null || selectedResponse.length === 0;
+   const isSubmitAllDisabled = isSubmitDisabled || !allQuestionsAnswered;
+ 
+   const onCurrentAnswerChange = useCallback((questionId: string, update: Partial<AskUserAnswerDraft>) => {
+@@ -90,7 +90,7 @@ export function AskUserContainer({ disabled = false }: { disabled?: boolean }) {
+   return (
+     <AskUserPrompt
+       questions={questions}
+-      readOnly={isRunning || disabled}
++      readOnly={disabled}
+       currentQuestion={currentQuestion}
+       currentQuestionIndex={safeIndex}
+       currentAnswer={currentAnswer}
+diff --git a/packages/trueforge-ui/src/containers/ComposerContainer.tsx b/packages/trueforge-ui/src/containers/ComposerContainer.tsx
+index bf8edd0c..0ddc33d0 100644
+--- a/packages/trueforge-ui/src/containers/ComposerContainer.tsx
++++ b/packages/trueforge-ui/src/containers/ComposerContainer.tsx
+@@ -2,7 +2,7 @@
+ 
+ import { ComposerPrimitive, useAui, useAuiState } from '@assistant-ui/react';
+ import { useTrueForgeAgentSpec, useTrueForgeCancel } from '@truefoundry/trueforge-assistant-ui-runtime';
+-import { useRef, type KeyboardEvent } from 'react';
++import { useRef, useState, type KeyboardEvent } from 'react';
+ 
+ import { useTrackAnalytics } from '../analytics/AnalyticsProvider.js';
+ import { AnalyticsEvents } from '../analytics/events.js';
+@@ -67,6 +67,8 @@ function ComposerBody({
+   const cancel = useTrueForgeCancel();
+   const toaster = useToasterOptional();
+   const fileInputRef = useRef<HTMLInputElement>(null);
++  const [isCancelling, setIsCancelling] = useState(false);
++  const cancellingRef = useRef(false);
+   // Running/pause no longer lock the input — only session permissions do.
+   const disabled = !canManageSession;
+   const canSubmit = canSubmitComposer({ disabled, hasText, hasAttachments, requiresModel, hasModel });
+@@ -179,13 +181,22 @@ function ComposerBody({
+             canSubmit={canSubmit}
+             hasContent={hasContent}
+             isRunning={isBusy}
++            isCancelling={isCancelling}
+             onSubmit={submit}
+             onCancel={
+               canManageSession
+                 ? () => {
++                    if (cancellingRef.current) return;
++                    cancellingRef.current = true;
++                    setIsCancelling(true);
+                     track(AnalyticsEvents.Message.CANCELLED, withSessionProps(undefined, { sessionId, ...shellAgent }));
+                     resetBusy();
+-                    void cancel();
++                    void cancel()
++                      .catch(() => undefined)
++                      .finally(() => {
++                        cancellingRef.current = false;
++                        setIsCancelling(false);
++                      });
+                   }
+                 : undefined
+             }
+diff --git a/packages/trueforge-ui/src/containers/CustomActionContainer.tsx b/packages/trueforge-ui/src/containers/CustomActionContainer.tsx
+index d06f1468..e2cefb73 100644
+--- a/packages/trueforge-ui/src/containers/CustomActionContainer.tsx
++++ b/packages/trueforge-ui/src/containers/CustomActionContainer.tsx
+@@ -1,6 +1,5 @@
+ 'use client';
+ 
+-import { useThreadIsRunning } from '@assistant-ui/core/react';
+ import { useTrueForgeToolResponses } from '@truefoundry/trueforge-assistant-ui-runtime';
+ import { useCallback } from 'react';
+ 
+@@ -10,7 +9,6 @@ import { useOptionalCustomActionRenderers } from '../server/CustomActionRenderer
+ export function CustomActionContainer({ disabled = false }: { disabled?: boolean }) {
+   const renderers = useOptionalCustomActionRenderers();
+   const { pending, respond } = useTrueForgeToolResponses();
+-  const isRunning = useThreadIsRunning();
+   const item = pending[0];
+ 
+   const onSubmit = useCallback(
+@@ -27,5 +25,7 @@ export function CustomActionContainer({ disabled = false }: { disabled?: boolean
+   const Renderer = renderers?.[item.toolName];
+   if (Renderer == null) return null;
+ 
+-  return <Renderer args={item.args ?? {}} disabled={isRunning || disabled} onSubmit={onSubmit} />;
++  // Do not gate on thread isRunning: a sibling sub-agent can keep the turn
++  // running while this custom action is still waiting for input.
++  return <Renderer args={item.args ?? {}} disabled={disabled} onSubmit={onSubmit} />;
+ }
+diff --git a/packages/trueforge-ui/test/containers/AskUserContainer.test.tsx b/packages/trueforge-ui/test/containers/AskUserContainer.test.tsx
+index 186860f6..462f1ff0 100644
+--- a/packages/trueforge-ui/test/containers/AskUserContainer.test.tsx
++++ b/packages/trueforge-ui/test/containers/AskUserContainer.test.tsx
+@@ -7,16 +7,11 @@ import { AskUserContainer } from '@/containers/AskUserContainer.js';
+ import { SlotsProvider } from '@/theme/SlotsProvider.js';
+ 
+ const useToolResponses = vi.hoisted(() => vi.fn());
+-const useThreadRunning = vi.hoisted(() => vi.fn());
+ 
+ vi.mock('@truefoundry/trueforge-assistant-ui-runtime', () => ({
+   useTrueForgeToolResponses: () => useToolResponses(),
+ }));
+ 
+-vi.mock('@assistant-ui/core/react', () => ({
+-  useThreadIsRunning: () => useThreadRunning(),
+-}));
+-
+ function AskUserPromptProbe({
+   currentQuestion,
+   currentAnswer,
+@@ -81,7 +76,6 @@ describe('AskUserContainer', () => {
+ 
+   beforeEach(() => {
+     vi.clearAllMocks();
+-    useThreadRunning.mockReturnValue(false);
+     useToolResponses.mockReturnValue({ pending: [], respond });
+   });
+ 
+@@ -143,17 +137,20 @@ describe('AskUserContainer', () => {
+     expect(screen.getByRole('button', { name: 'Submit response' })).toBeDisabled();
+   });
+ 
+-  it('maps a running thread to read-only pending state', () => {
+-    useThreadRunning.mockReturnValue(true);
++  it('honors the disabled prop for session permissions', () => {
+     useToolResponses.mockReturnValue({
+       pending: [{ toolCallId: 'question-1', question: 'Continue?', options: ['Proceed'] }],
+       respond,
+     });
+-    renderSubject();
++    render(
++      <SlotsProvider overrides={{ AskUserPrompt: AskUserPromptProbe }}>
++        <AskUserContainer disabled />
++      </SlotsProvider>,
++    );
+ 
+     expect(screen.getByTestId('ask-user-probe')).toHaveAttribute('data-read-only', 'true');
+     expect(screen.getByRole('button', { name: 'Choose Proceed' })).toBeDisabled();
+-    expect(screen.getByRole('textbox', { name: 'Custom response' })).toBeDisabled();
+-    expect(screen.getByRole('button', { name: 'Submit response' })).toBeDisabled();
++    fireEvent.click(screen.getByRole('button', { name: 'Choose Proceed' }));
++    expect(respond).not.toHaveBeenCalled();
+   });
+ });
+diff --git a/packages/trueforge-ui/test/containers/ComposerContainer.test.tsx b/packages/trueforge-ui/test/containers/ComposerContainer.test.tsx
+index 759b2a5c..e3e18a3d 100644
+--- a/packages/trueforge-ui/test/containers/ComposerContainer.test.tsx
++++ b/packages/trueforge-ui/test/containers/ComposerContainer.test.tsx
+@@ -107,6 +107,7 @@ describe('ComposerContainer', () => {
+     toolResponsesState.respond = vi.fn();
+     approvalsState.pending = [];
+     cancelMock.mockReset();
++    cancelMock.mockResolvedValue(undefined);
+   });
+   it('wraps the composer in an attachment dropzone by default', () => {
+     renderComposer();
+@@ -381,6 +382,32 @@ describe('ComposerContainer', () => {
+     expect(screen.queryByRole('button', { name: 'Send message' })).not.toBeInTheDocument();
+   });
+ 
++  it('disables Cancel and shows Cancelling while cancel is in flight', async () => {
++    let resolveCancel: (() => void) | undefined;
++    cancelMock.mockImplementationOnce(
++      () =>
++        new Promise<void>(resolve => {
++          resolveCancel = resolve;
++        }),
++    );
++
++    render(
++      <RuntimeHarness messages={[]} isRunning>
++        <ComposerBusyProvider>
++          <ComposerContainer />
++        </ComposerBusyProvider>
++      </RuntimeHarness>,
++    );
++
++    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
++    await waitFor(() => expect(screen.getByRole('button', { name: 'Cancelling' })).toBeDisabled());
++    fireEvent.click(screen.getByRole('button', { name: 'Cancelling' }));
++    expect(cancelMock).toHaveBeenCalledTimes(1);
++
++    resolveCancel?.();
++    await waitFor(() => expect(screen.queryByRole('button', { name: 'Cancelling' })).not.toBeInTheDocument());
++  });
++
+   it('sends while running without calling cancel', async () => {
+     const onNew = vi.fn(async () => {});
+     render(
+diff --git a/packages/trueforge-ui/test/containers/CustomActionContainer.test.tsx b/packages/trueforge-ui/test/containers/CustomActionContainer.test.tsx
+index 604c30f9..eab9e57e 100644
+--- a/packages/trueforge-ui/test/containers/CustomActionContainer.test.tsx
++++ b/packages/trueforge-ui/test/containers/CustomActionContainer.test.tsx
+@@ -9,16 +9,11 @@ import {
+ } from '@/server/CustomActionRenderersContext.js';
+ 
+ const useToolResponses = vi.hoisted(() => vi.fn());
+-const useThreadRunning = vi.hoisted(() => vi.fn());
+ 
+ vi.mock('@truefoundry/trueforge-assistant-ui-runtime', () => ({
+   useTrueForgeToolResponses: () => useToolResponses(),
+ }));
+ 
+-vi.mock('@assistant-ui/core/react', () => ({
+-  useThreadIsRunning: () => useThreadRunning(),
+-}));
+-
+ function SecretSelectProbe({ args, disabled, onSubmit }: CustomActionRendererProps) {
+   const secrets = Array.isArray(args.secrets)
+     ? args.secrets.filter((value): value is string => typeof value === 'string')
+@@ -49,7 +44,6 @@ describe('CustomActionContainer', () => {
+ 
+   beforeEach(() => {
+     vi.clearAllMocks();
+-    useThreadRunning.mockReturnValue(false);
+     useToolResponses.mockReturnValue({ pending: [], respond });
+   });
+ 
+@@ -90,15 +84,19 @@ describe('CustomActionContainer', () => {
+     expect(respond).toHaveBeenCalledWith({ toolCallId: 'tc-secret', content: 'prod-db' });
+   });
+ 
+-  it('disables the host component while the thread is running', () => {
+-    useThreadRunning.mockReturnValue(true);
++  it('honors the disabled prop for session permissions', () => {
+     useToolResponses.mockReturnValue({
+       pending: [{ toolCallId: 'tc-secret', toolName: 'secret_select', args: {} }],
+       respond,
+     });
+-    renderSubject();
++    render(
++      <CustomActionRenderersProvider renderers={{ secret_select: SecretSelectProbe }}>
++        <CustomActionContainer disabled />
++      </CustomActionRenderersProvider>,
++    );
+ 
+     expect(screen.getByTestId('secret-select-probe')).toHaveAttribute('data-disabled', 'true');
+-    expect(screen.getByRole('button', { name: 'Choose prod-db' })).toBeDisabled();
++    fireEvent.click(screen.getByRole('button', { name: 'Choose prod-db' }));
++    expect(respond).not.toHaveBeenCalled();
+   });
+ });
