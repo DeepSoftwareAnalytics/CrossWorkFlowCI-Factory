@@ -122,6 +122,12 @@ if [ "${XDG_CONFIG_HOME:-}" = "/etc/cwci-xdg" ]; then
   if [ -d /etc/cwci-xdg ]; then mkdir -p /root/.config && cp -rn /etc/cwci-xdg/. /root/.config/ 2>/dev/null || true; fi
   export XDG_CONFIG_HOME=/root/.config
 fi
+for _cwci_g in /__w/_cwci_offline_bin/git /_cwci_offline_bin/git; do
+  if [ -x "$_cwci_g" ] && [ -w /usr/local/bin ]; then
+    cp -f "$_cwci_g" /usr/local/bin/git 2>/dev/null || true
+    break
+  fi
+done
 """
 
 _OFFLINE_APT_SHIM = """#!/usr/bin/env bash
@@ -232,7 +238,7 @@ exec "$_rn" "$@"
 """
 
 
-_OFFLINE_GIT_SHIM = """#!/usr/bin/env bash
+_OFFLINE_GIT_SHIM = """#!/bin/bash
 _tdir="${GIT_DIR:-}"
 if [ -z "$_tdir" ]; then
   _tdir="$(pwd -P 2>/dev/null || pwd)"
@@ -261,7 +267,7 @@ if [ -n "$_top" ]; then
     case " $* " in
       *" status "*" --porcelain"*|*" --porcelain"*" status "*)
         _out="$(/usr/bin/git "$@")" || exit $?
-        printf "%s\\n" "$_out" | grep -vE "^.. \\.github/(actions|workflows)/" || true
+        printf "%s\\n" "$_out" | /bin/grep -vE "^.. \\.github/(actions|workflows)/" || true
         exit 0 ;;
     esac
     if [ "${1:-}" = "fetch" ]; then

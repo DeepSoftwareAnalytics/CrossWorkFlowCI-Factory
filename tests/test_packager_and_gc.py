@@ -2220,6 +2220,19 @@ jobs:
                     stderr=subprocess.DEVNULL,
                 ).returncode
                 self.assertNotEqual(rc_ref, 0, "git shim must NOT inject origin/main into /tmp unit-test fixture repos!")
+                # v1017: git shim must work under env_clear + restricted PATH containing ONLY symlinked git (#!/bin/bash, no /usr/bin/env lookup!)
+                restricted_bin = Path(tmp) / "restricted_bin"
+                restricted_bin.mkdir()
+                (restricted_bin / "git").symlink_to(git_shim)
+                rc_restricted = subprocess.run(
+                    [str(restricted_bin / "git"), "status", "--porcelain"],
+                    cwd=str(fix_repo),
+                    env={"PATH": str(restricted_bin)},
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                ).returncode
+                self.assertEqual(rc_restricted, 0, "git shim must run cleanly under restricted PATH without /usr/bin!")
+                self.assertIn("/usr/local/bin/git", env_txt)
             finally:
                 runner_engine._OFFLINE_ENV_SH = orig_env
                 runner_engine._ensure_offline_runtime_helpers = orig_h

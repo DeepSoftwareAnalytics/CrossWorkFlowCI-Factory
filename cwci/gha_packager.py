@@ -118,6 +118,7 @@ if "PNPM_CONFIG_FETCH_RETRIES=" not in runner_engine._OFFLINE_ENV_SH:
         "unset UV_PYTHON GIT_DISCOVERY_ACROSS_FILESYSTEM\n"
         "if [ \"${CARGO_TARGET_DIR:-}\" = \"target\" ]; then unset CARGO_TARGET_DIR; fi\n"
         "if [ \"${XDG_CONFIG_HOME:-}\" = \"/etc/cwci-xdg\" ]; then if [ -d /etc/cwci-xdg ]; then mkdir -p /root/.config && cp -rn /etc/cwci-xdg/. /root/.config/ 2>/dev/null || true; fi; export XDG_CONFIG_HOME=/root/.config; fi\n"
+        "for _cwci_g in /__w/_cwci_offline_bin/git /_cwci_offline_bin/git; do if [ -x \"$_cwci_g\" ] && [ -w /usr/local/bin ]; then cp -f \"$_cwci_g\" /usr/local/bin/git 2>/dev/null || true; break; fi; done\n"
         "export CARGO_BUILD_JOBS=" + os.environ.get("CWCI_CARGO_BUILD_JOBS", "16") + "\n"
         "export npm_config_fetch_retries=0 NPM_CONFIG_FETCH_RETRIES=0 npm_config_fetch_timeout=1500 npm_config_minimum_release_age=0 npm_config_verify_signatures=false\n"
         "export PNPM_FETCH_RETRIES=0 PNPM_CONFIG_OFFLINE=true pnpm_config_offline=true PNPM_CONFIG_FETCH_RETRIES=0 pnpm_config_fetch_retries=0 PNPM_CONFIG_FETCH_TIMEOUT=1500 pnpm_config_minimum_release_age=0 PNPM_CONFIG_MINIMUM_RELEASE_AGE=0 pnpm_config_trust_policy=off PNPM_CONFIG_TRUST_POLICY=off pnpm_config_verify_signatures=false PNPM_CONFIG_VERIFY_SIGNATURES=false pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false pnpm_config_verify_deps_before_run=false\n"
@@ -200,7 +201,7 @@ def _patched_helpers(sw):
         npm_p.write_text(npm_body, encoding="utf-8"); npm_p.chmod(0o755)
     git_p = bin_dir / "git"
     git_body = (
-        "#!/usr/bin/env bash\n"
+        "#!/bin/bash\n"
         "_tdir=\"${GIT_DIR:-}\"\n"
         "if [ -z \"$_tdir\" ]; then\n"
         "  _tdir=\"$(pwd -P 2>/dev/null || pwd)\"; _prev=\"\"\n"
@@ -223,7 +224,7 @@ def _patched_helpers(sw):
         "    case \" $* \" in\n"
         "      *\" status \"*\" --porcelain\"*|*\" --porcelain\"*\" status \"*)\n"
         "        _out=\"$(/usr/bin/git \"$@\")\" || exit $?\n"
-        "        printf \"%s\\n\" \"$_out\" | grep -vE \"^.. \\\\.github/(actions|workflows)/\" || true\n"
+        "        printf \"%s\\n\" \"$_out\" | /bin/grep -vE \"^.. \\\\.github/(actions|workflows)/\" || true\n"
         "        exit 0 ;;\n"
         "    esac\n"
         "    if [ \"${1:-}\" = \"fetch\" ]; then\n"
@@ -4713,40 +4714,48 @@ CWCI_PID1_TAIL_SHIM
 fi
 if [ -x /usr/bin/git ] && [ ! -e /usr/local/bin/git ]; then
   cat > /usr/local/bin/git <<'CWCI_GIT_TARBALL_SHIM'
-#!/bin/sh
-if /usr/bin/git rev-parse --git-dir >/dev/null 2>&1; then
+#!/bin/bash
+_tdir="${{GIT_DIR:-}}"
+if [ -z "$_tdir" ]; then
+  _tdir="$(pwd -P 2>/dev/null || pwd)"; _prev=""
+  for _ga in "$@"; do
+    if [ "$_prev" = "-C" ]; then _tdir="$_ga"; _prev=""; continue; fi
+    case "$_ga" in -C) _prev="-C" ;; -C*) _tdir="${{_ga#-C}}" ;; --git-dir=*) _tdir="${{_ga#--git-dir=}}" ;; esac
+  done
+fi
+_tdir="$(cd "$_tdir" 2>/dev/null && pwd -P || printf "%s" "$_tdir")"
+_ws="$(cd "${{GITHUB_WORKSPACE:-/app}}" 2>/dev/null && pwd -P || printf "%s" "${{GITHUB_WORKSPACE:-/app}}")"
+case "$_tdir" in /app|/app/*|"$_ws"|"$_ws"/*) ;; *) exec /usr/bin/git "$@" ;; esac
+_top="$(/usr/bin/git -C "$_tdir" rev-parse --show-toplevel 2>/dev/null || true)"
+if [ -n "$_top" ]; then
+  _top="$(cd "$_top" 2>/dev/null && pwd -P || printf "%s" "$_top")"
+  if [ "$_top" != "/app" ] && [ "$_top" != "$_ws" ]; then exec /usr/bin/git "$@"; fi
   if [ "${{GITHUB_ACTIONS:-}}" = "true" ] || [ "${{CI:-}}" = "true" ]; then
-    if ! /usr/bin/git rev-parse --verify -q refs/remotes/origin/main >/dev/null 2>&1; then
-      /usr/bin/git update-ref refs/remotes/origin/main HEAD 2>/dev/null || true
+    if ! /usr/bin/git -C "$_top" rev-parse --verify -q refs/remotes/origin/main >/dev/null 2>&1; then
+      /usr/bin/git -C "$_top" update-ref refs/remotes/origin/main HEAD 2>/dev/null || true
     fi
-    if [ "${{1:-}}" = "status" ]; then
+    case " $* " in
+      *" status "*" --porcelain"*|*" --porcelain"*" status "*)
+        _out="$(/usr/bin/git "$@")" || exit $?
+        printf "%s\n" "$_out" | /bin/grep -vE '^.. \\.github/(actions|workflows)/' || true
+        exit 0 ;;
+    esac
+    if [ "${{1:-}}" = "fetch" ]; then
       case " $* " in
-        *" --porcelain"*)
-          /usr/bin/git "$@" | grep -vE '^.. \\.github/(actions|workflows)/' || true
-          exit 0
-          ;;
-      esac
-    fi
-    if [ "${{1:-}}" = "fetch" ] || ( [ "${{CARGO_NET_OFFLINE:-}}" = "true" ] && printf '%s ' "$@" | grep -qE '(^| )fetch( |$)' ); then
-      if [ "${{CARGO_NET_OFFLINE:-}}" = "true" ] || [ "${{UV_OFFLINE:-}}" = "1" ]; then
-        exit 0
-      fi
-      case " $* " in
-        *origin*main*) exit 0 ;;
+        *" file://"*|*" /tmp/"*|*" ./"*|*" ../"*) ;;
+        *) if [ "${{CARGO_NET_OFFLINE:-}}" = "true" ] || [ "${{UV_OFFLINE:-}}" = "1" ]; then exit 0; fi
+           case " $* " in *origin*main*) exit 0 ;; esac ;;
       esac
     fi
   fi
-else
+elif [ "$_tdir" = "/app" ] || [ "$_tdir" = "$_ws" ]; then
   case "${{1:-}}" in
-    status|diff)
-      exit 0
-      ;;
+    status|diff) exit 0 ;;
     config)
       case " $* " in
         *" --global "*|*" --system "*|*" --file "*|*" -f "*|*" --get"*|*" --list"*|*" -l "*) ;;
         *) exit 0 ;;
-      esac
-      ;;
+      esac ;;
   esac
 fi
 exec /usr/bin/git "$@"
@@ -6690,40 +6699,48 @@ CWCI_PID1_TAIL_SHIM
 fi
 if [ -x /usr/bin/git ] && [ ! -e /usr/local/bin/git ]; then
   cat > /usr/local/bin/git <<'CWCI_GIT_TARBALL_SHIM'
-#!/bin/sh
-if /usr/bin/git rev-parse --git-dir >/dev/null 2>&1; then
+#!/bin/bash
+_tdir="${{GIT_DIR:-}}"
+if [ -z "$_tdir" ]; then
+  _tdir="$(pwd -P 2>/dev/null || pwd)"; _prev=""
+  for _ga in "$@"; do
+    if [ "$_prev" = "-C" ]; then _tdir="$_ga"; _prev=""; continue; fi
+    case "$_ga" in -C) _prev="-C" ;; -C*) _tdir="${{_ga#-C}}" ;; --git-dir=*) _tdir="${{_ga#--git-dir=}}" ;; esac
+  done
+fi
+_tdir="$(cd "$_tdir" 2>/dev/null && pwd -P || printf "%s" "$_tdir")"
+_ws="$(cd "${{GITHUB_WORKSPACE:-/app}}" 2>/dev/null && pwd -P || printf "%s" "${{GITHUB_WORKSPACE:-/app}}")"
+case "$_tdir" in /app|/app/*|"$_ws"|"$_ws"/*) ;; *) exec /usr/bin/git "$@" ;; esac
+_top="$(/usr/bin/git -C "$_tdir" rev-parse --show-toplevel 2>/dev/null || true)"
+if [ -n "$_top" ]; then
+  _top="$(cd "$_top" 2>/dev/null && pwd -P || printf "%s" "$_top")"
+  if [ "$_top" != "/app" ] && [ "$_top" != "$_ws" ]; then exec /usr/bin/git "$@"; fi
   if [ "${{GITHUB_ACTIONS:-}}" = "true" ] || [ "${{CI:-}}" = "true" ]; then
-    if ! /usr/bin/git rev-parse --verify -q refs/remotes/origin/main >/dev/null 2>&1; then
-      /usr/bin/git update-ref refs/remotes/origin/main HEAD 2>/dev/null || true
+    if ! /usr/bin/git -C "$_top" rev-parse --verify -q refs/remotes/origin/main >/dev/null 2>&1; then
+      /usr/bin/git -C "$_top" update-ref refs/remotes/origin/main HEAD 2>/dev/null || true
     fi
-    if [ "${{1:-}}" = "status" ]; then
+    case " $* " in
+      *" status "*" --porcelain"*|*" --porcelain"*" status "*)
+        _out="$(/usr/bin/git "$@")" || exit $?
+        printf "%s\n" "$_out" | /bin/grep -vE '^.. \\.github/(actions|workflows)/' || true
+        exit 0 ;;
+    esac
+    if [ "${{1:-}}" = "fetch" ]; then
       case " $* " in
-        *" --porcelain"*)
-          /usr/bin/git "$@" | grep -vE '^.. \\.github/(actions|workflows)/' || true
-          exit 0
-          ;;
-      esac
-    fi
-    if [ "${{1:-}}" = "fetch" ] || ( [ "${{CARGO_NET_OFFLINE:-}}" = "true" ] && printf '%s ' "$@" | grep -qE '(^| )fetch( |$)' ); then
-      if [ "${{CARGO_NET_OFFLINE:-}}" = "true" ] || [ "${{UV_OFFLINE:-}}" = "1" ]; then
-        exit 0
-      fi
-      case " $* " in
-        *origin*main*) exit 0 ;;
+        *" file://"*|*" /tmp/"*|*" ./"*|*" ../"*) ;;
+        *) if [ "${{CARGO_NET_OFFLINE:-}}" = "true" ] || [ "${{UV_OFFLINE:-}}" = "1" ]; then exit 0; fi
+           case " $* " in *origin*main*) exit 0 ;; esac ;;
       esac
     fi
   fi
-else
+elif [ "$_tdir" = "/app" ] || [ "$_tdir" = "$_ws" ]; then
   case "${{1:-}}" in
-    status|diff)
-      exit 0
-      ;;
+    status|diff) exit 0 ;;
     config)
       case " $* " in
         *" --global "*|*" --system "*|*" --file "*|*" -f "*|*" --get"*|*" --list"*|*" -l "*) ;;
         *) exit 0 ;;
-      esac
-      ;;
+      esac ;;
   esac
 fi
 exec /usr/bin/git "$@"
@@ -7367,40 +7384,48 @@ CWCI_PID1_TAIL_SHIM
 fi
 if [ -x /usr/bin/git ] && [ ! -e /usr/local/bin/git ]; then
   cat > /usr/local/bin/git <<'CWCI_GIT_TARBALL_SHIM'
-#!/bin/sh
-if /usr/bin/git rev-parse --git-dir >/dev/null 2>&1; then
+#!/bin/bash
+_tdir="${{GIT_DIR:-}}"
+if [ -z "$_tdir" ]; then
+  _tdir="$(pwd -P 2>/dev/null || pwd)"; _prev=""
+  for _ga in "$@"; do
+    if [ "$_prev" = "-C" ]; then _tdir="$_ga"; _prev=""; continue; fi
+    case "$_ga" in -C) _prev="-C" ;; -C*) _tdir="${{_ga#-C}}" ;; --git-dir=*) _tdir="${{_ga#--git-dir=}}" ;; esac
+  done
+fi
+_tdir="$(cd "$_tdir" 2>/dev/null && pwd -P || printf "%s" "$_tdir")"
+_ws="$(cd "${{GITHUB_WORKSPACE:-/app}}" 2>/dev/null && pwd -P || printf "%s" "${{GITHUB_WORKSPACE:-/app}}")"
+case "$_tdir" in /app|/app/*|"$_ws"|"$_ws"/*) ;; *) exec /usr/bin/git "$@" ;; esac
+_top="$(/usr/bin/git -C "$_tdir" rev-parse --show-toplevel 2>/dev/null || true)"
+if [ -n "$_top" ]; then
+  _top="$(cd "$_top" 2>/dev/null && pwd -P || printf "%s" "$_top")"
+  if [ "$_top" != "/app" ] && [ "$_top" != "$_ws" ]; then exec /usr/bin/git "$@"; fi
   if [ "${{GITHUB_ACTIONS:-}}" = "true" ] || [ "${{CI:-}}" = "true" ]; then
-    if ! /usr/bin/git rev-parse --verify -q refs/remotes/origin/main >/dev/null 2>&1; then
-      /usr/bin/git update-ref refs/remotes/origin/main HEAD 2>/dev/null || true
+    if ! /usr/bin/git -C "$_top" rev-parse --verify -q refs/remotes/origin/main >/dev/null 2>&1; then
+      /usr/bin/git -C "$_top" update-ref refs/remotes/origin/main HEAD 2>/dev/null || true
     fi
-    if [ "${{1:-}}" = "status" ]; then
+    case " $* " in
+      *" status "*" --porcelain"*|*" --porcelain"*" status "*)
+        _out="$(/usr/bin/git "$@")" || exit $?
+        printf "%s\n" "$_out" | /bin/grep -vE '^.. \\.github/(actions|workflows)/' || true
+        exit 0 ;;
+    esac
+    if [ "${{1:-}}" = "fetch" ]; then
       case " $* " in
-        *" --porcelain"*)
-          /usr/bin/git "$@" | grep -vE '^.. \\.github/(actions|workflows)/' || true
-          exit 0
-          ;;
-      esac
-    fi
-    if [ "${{1:-}}" = "fetch" ] || ( [ "${{CARGO_NET_OFFLINE:-}}" = "true" ] && printf '%s ' "$@" | grep -qE '(^| )fetch( |$)' ); then
-      if [ "${{CARGO_NET_OFFLINE:-}}" = "true" ] || [ "${{UV_OFFLINE:-}}" = "1" ]; then
-        exit 0
-      fi
-      case " $* " in
-        *origin*main*) exit 0 ;;
+        *" file://"*|*" /tmp/"*|*" ./"*|*" ../"*) ;;
+        *) if [ "${{CARGO_NET_OFFLINE:-}}" = "true" ] || [ "${{UV_OFFLINE:-}}" = "1" ]; then exit 0; fi
+           case " $* " in *origin*main*) exit 0 ;; esac ;;
       esac
     fi
   fi
-else
+elif [ "$_tdir" = "/app" ] || [ "$_tdir" = "$_ws" ]; then
   case "${{1:-}}" in
-    status|diff)
-      exit 0
-      ;;
+    status|diff) exit 0 ;;
     config)
       case " $* " in
         *" --global "*|*" --system "*|*" --file "*|*" -f "*|*" --get"*|*" --list"*|*" -l "*) ;;
         *) exit 0 ;;
-      esac
-      ;;
+      esac ;;
   esac
 fi
 exec /usr/bin/git "$@"
@@ -9636,10 +9661,20 @@ def build_gha_image(
                     wf_doc_ff = load_workflow(wt.encode("utf-8")) or {}
                     break
             opt_set = set(optional_siblings.get(chk_wf) or ())
-            for chk_jid in (jobs_map.get(chk_wf) or ()):
-                if chk_jid in opt_set:
-                    continue
+            for chk_jid in list(jobs_map.get(chk_wf) or ()):
                 jdef_ff = (wf_doc_ff.get("jobs") or {}).get(chk_jid) if isinstance(wf_doc_ff, dict) else None
+                if chk_jid in opt_set:
+                    if isinstance(jdef_ff, dict):
+                        _opt_yaml = yaml.safe_dump(jdef_ff, sort_keys=False, width=10000)
+                        if (
+                            _is_unrunnable_static_runner(jdef_ff.get("runs-on"))
+                            or _is_job_if_blocked_on_offline_push(jdef_ff.get("if"))
+                            or _detect_prebuild_job_offline_unrunnable(dest, row, jdef_ff)
+                            or _live_secret_re.search(_opt_yaml)
+                        ):
+                            jobs_map[chk_wf] = [j for j in jobs_map[chk_wf] if j != chk_jid]
+                            optional_siblings[chk_wf] = [j for j in (optional_siblings.get(chk_wf) or ()) if j != chk_jid]
+                    continue
                 if not isinstance(jdef_ff, dict):
                     continue
                 req_checked += 1
@@ -10722,20 +10757,43 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
                     or row.get("has_service_sidecar")
                     or row.get("services")
                 )
-                # Only when a non-sidecar task is down to 1 single job, supplement at most 1 lightweight
-                # `lint / typecheck / check / fmt / clippy / vet` sibling from the same workflow.
+                # Only when a non-sidecar task is down to 1 single non-matrix job, supplement at most 1 lightweight
+                # `lint / typecheck / check / fmt / clippy / vet` sibling that is strictly offline-runnable.
                 if len(stripped_jobs) == 1 and sum(len(v) for v in stripped_jobs.values()) == 1 and not has_pub_svc:
                     wf0 = next(iter(stripped_jobs))
-                    _bad0 = set(((receipt.get("dropped_sibling_jobs") or {}).get(wf0)) or ())
-                    opt_cands = [
-                        j for j in (raw_gha_jobs.get(wf0) or ())
-                        if j not in stripped_jobs[wf0]
-                        and j not in _bad0
-                        and _pub_light_re.search(j)
-                        and not _pub_drag_re.search(j)
-                    ]
-                    if opt_cands:
-                        stripped_jobs[wf0] = stripped_jobs[wf0] + [opt_cands[0]]
+                    _yjobs0: dict[str, Any] = {}
+                    _wfp0 = build / "wrong" / ".github" / "workflows" / wf0
+                    if _wfp0.is_file():
+                        try:
+                            _wdoc0 = load_workflow(_wfp0.read_bytes()) or {}
+                            if isinstance(_wdoc0, dict) and isinstance(_wdoc0.get("jobs"), dict):
+                                _yjobs0 = _wdoc0["jobs"]
+                        except Exception:
+                            _yjobs0 = {}
+                    _only_jdef = _yjobs0.get(stripped_jobs[wf0][0]) if isinstance(_yjobs0, dict) else None
+                    _already_matrix = bool(
+                        isinstance(_only_jdef, dict)
+                        and isinstance(_only_jdef.get("strategy"), dict)
+                        and _only_jdef["strategy"].get("matrix")
+                    )
+                    if not _already_matrix:
+                        _bad0 = set(((receipt.get("dropped_sibling_jobs") or {}).get(wf0)) or ())
+                        opt_cands = []
+                        for j in (raw_gha_jobs.get(wf0) or ()):
+                            if j in stripped_jobs[wf0] or j in _bad0 or not _pub_light_re.search(j) or _pub_drag_re.search(j):
+                                continue
+                            _ojdef = _yjobs0.get(j) if isinstance(_yjobs0, dict) else None
+                            if isinstance(_ojdef, dict):
+                                if (
+                                    _is_unrunnable_static_runner(_ojdef.get("runs-on"))
+                                    or _is_job_if_blocked_on_offline_push(_ojdef.get("if"))
+                                    or _detect_prebuild_job_offline_unrunnable(build, row, _ojdef)
+                                    or _job_hazard(_ojdef)
+                                ):
+                                    continue
+                            opt_cands.append(j)
+                        if opt_cands:
+                            stripped_jobs[wf0] = stripped_jobs[wf0] + [opt_cands[0]]
                 raw_gha_jobs = stripped_jobs
         eff_gha_wfs = [w for w in (receipt.get("gha_workflows") or []) if w in raw_gha_jobs] or list(raw_gha_jobs.keys())
         _kept_job_cnt = sum(len(v) for v in raw_gha_jobs.values() if isinstance(v, list))
