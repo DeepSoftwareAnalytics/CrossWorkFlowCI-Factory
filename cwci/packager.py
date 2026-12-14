@@ -3445,11 +3445,12 @@ def _run_direct_gha_verifier_trial(
     docker_host_env = (os.environ.get("DOCKER_HOST") or "").strip()
     is_host_dockerd = docker_host_env in ("", "unix:///var/run/docker.sock", "unix:///run/docker.sock")
     if not is_host_dockerd and work_host.startswith("/dev/shm"):
-        # Containerized DinD (e.g. 156-15) has an isolated 64MB /dev/shm inside DinD, whereas DinD /var/tmp
-        # sits on host SSD (/dev/sdb2 ROTA=0) and is shared across verifier + DooD inner job containers!
-        dind_ssd_dir = f"/var/tmp/{Path(work_host).name or 'cwci-gha-work'}"
+        # Containerized DinD (e.g. 156-15) has an isolated 64MB /dev/shm inside DinD, whereas /tmp
+        # sits on host SSD (/dev/sdb2 ROTA=0) and is 1:1 bind-mounted between host, DinD, and verifier!
+        dind_ssd_dir = f"/tmp/{Path(work_host).name or 'cwci-gha-work'}"
         work_host = dind_ssd_dir
         work_root = dind_ssd_dir
+        Path(work_root).mkdir(parents=True, exist_ok=True)
     else:
         try:
             Path(work_root).mkdir(parents=True, exist_ok=True)

@@ -4916,11 +4916,13 @@ def _run_serialized_docker_commit(
 def _resolve_gha_stage_work_root(ep) -> Path:
     """Use /dev/shm RAM staging only when talking to the host's native dockerd.
     When DOCKER_HOST targets a DinD socket (e.g. remote jiangty9-156-15), /dev/shm inside
-    DinD is isolated from host /dev/shm, so we must stage under ep.shared_work_root."""
+    DinD is isolated from host /dev/shm, whereas /tmp is 1:1 bind-mounted between host SSD and DinD."""
     work_root = ep.shared_work_root
     docker_host = (os.environ.get("DOCKER_HOST") or "").strip()
     is_host_dockerd = docker_host in ("", "unix:///var/run/docker.sock", "unix:///run/docker.sock")
-    if is_host_dockerd and not os.environ.get("CWCI_GHA_WORK_ROOT") and Path("/dev/shm").is_dir():
+    if not is_host_dockerd and str(work_root).startswith("/dev/shm"):
+        work_root = Path(f"/tmp/{work_root.name or 'cwci-gha-work'}")
+    elif is_host_dockerd and not os.environ.get("CWCI_GHA_WORK_ROOT") and Path("/dev/shm").is_dir():
         try:
             if shutil.disk_usage("/dev/shm").free >= 32 * (1024 ** 3):
                 work_root = Path(f"/dev/shm/cwci-gha-stage-{os.getuid()}")
