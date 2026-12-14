@@ -9357,9 +9357,8 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
     ):
         _add_apt("protobuf-compiler", "rust:prost-protoc")
         _add_apt("libprotobuf-dev", "rust:prost-protoc-dev")
-    if re.search(r"\blocale:\s+(?:command\s+)?not found", ci_log, re.I):
-        _add_apt("locales", "cmd:locale")
-        _add_apt("libc-bin", "cmd:locale-bin")
+    # Note: `sh: line 0: locale: not found` is emitted inside `postgres:*-alpine` sidecars during `initdb`
+    # even when Ubuntu runner container already has `locales` + `libc-bin` installed; never burn a hot-repair commit on it.
     if re.search(r"(?:sh:\s+\d+:\s+|line \d+:\s+|\b)turbo:\s+(?:command\s+)?not found", ci_log, re.I):
         turbo_cmd = (
             "mkdir -p /opt/eco-cache/turbo-global /usr/local/bin && "
