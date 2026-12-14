@@ -608,7 +608,6 @@ OFFLINE_ENV_ERROR_RE = re.compile(
     r"Because\s+[A-Za-z0-9_.-]+\s+was not found in the cache|"
     r"Unable to find lockfile at `uv\.lock`,\s*but `UV_FROZEN=1` was provided|"
     r"Could not find `protoc`|\bprotoc:\s+(?:command\s+)?not found|failed to invoke protoc|"
-    r"\blocale:\s+(?:command\s+)?not found|"
     r"Failed:\s+\[cwci R5\] Service localhost port-bridge|"
     r"could not download file from 'https://static\.rust-lang\.org/dist/|"
     r"apt-install:\s+no apt source under /etc/apt fetches from the Ubuntu archive|"

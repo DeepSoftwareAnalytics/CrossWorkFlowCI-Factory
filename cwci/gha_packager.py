@@ -5461,6 +5461,31 @@ CWCI_CURL_UV_OFFLINE_SHIM
   chmod 755 /usr/local/bin/curl 2>/dev/null || true
 fi
 ln -sfn /bin/bash /bin/sh 2>/dev/null || true
+for _pylib in /usr/lib/python3.* /opt/eco-cache/uv-python/*/lib/python3.* /opt/venv/lib/python3.*; do
+  [ -d "$_pylib" ] || continue
+  if [ ! -f "$_pylib/sitecustomize.py" ] || ! grep -q "cwci_pytest_root_traverse" "$_pylib/sitecustomize.py" 2>/dev/null; then
+    cat >> "$_pylib/sitecustomize.py" <<'CWCI_PYTEST_TRAVERSE_PY'
+# cwci_pytest_root_traverse: allow unprivileged sandbox child UIDs to chdir inside /tmp/pytest-of-root
+try:
+    import os as _cwci_os
+    if _cwci_os.geteuid() == 0:
+        _orig_chmod = _cwci_os.chmod
+        _orig_mkdir = _cwci_os.mkdir
+        def _cwci_chmod(p, mode, *a, **kw):
+            if str(p).startswith("/tmp/pytest-of-root"):
+                mode = mode | 0o055
+            return _orig_chmod(p, mode, *a, **kw)
+        def _cwci_mkdir(p, mode=0o777, *a, **kw):
+            if str(p).startswith("/tmp/pytest-of-root"):
+                mode = mode | 0o055
+            return _orig_mkdir(p, mode, *a, **kw)
+        _cwci_os.chmod = _cwci_chmod
+        _cwci_os.mkdir = _cwci_mkdir
+except Exception:
+    pass
+CWCI_PYTEST_TRAVERSE_PY
+  fi
+done
 if [ -x /usr/local/bin/uv ] && [ ! -e /usr/local/bin/uv.cwci-real ] && [ "$(head -c 2 /usr/local/bin/uv 2>/dev/null || true)" != "#!" ]; then
   mv /usr/local/bin/uv /usr/local/bin/uv.cwci-real
 fi
@@ -6304,6 +6329,18 @@ if [ -f /_rec/repo/uv.lock ] && command -v uv >/dev/null; then
     UV_OFFLINE=0 timeout 240 uv sync --python "$_uvpy" --all-packages $_UV_AE --all-groups --no-install-project || UV_OFFLINE=0 timeout 240 uv sync --python "$_uvpy" $_UV_AE --all-groups --no-install-project || {{ [ "$?" -eq 124 ] && exit 124 || true; }}
   done
   (UV_PROJECT_ENVIRONMENT=/tmp/_cwci_uv_proj UV_OFFLINE=0 timeout 240 uv sync --all-packages $_UV_AE --all-groups || UV_PROJECT_ENVIRONMENT=/tmp/_cwci_uv_proj UV_OFFLINE=0 timeout 240 uv sync $_UV_AE --all-groups || true); rm -rf /tmp/_cwci_uv_proj
+  for _uvpy2 in $(grep -rhoE '3\\.(10|11|12|13|14)' .github/workflows 2>/dev/null | sort -u | head -n 4) ""; do
+    _py_arg=""; [ -n "$_uvpy2" ] && _py_arg="--python $_uvpy2"
+    grep -hoE 'python3? -m scripts\\.install_[A-Za-z0-9_.-]+( --[A-Za-z0-9_-]+)*' .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null | sort -u | head -n 3 | while IFS= read -r _scmd; do
+      (UV_PROJECT_ENVIRONMENT="/tmp/_cwci_sc_${{_uvpy2:-def}}" UV_OFFLINE=0 PIP_NO_INDEX=0 PIP_CACHE_DIR=/opt/pip-cache UV_CACHE_DIR=/opt/eco-cache/uv timeout 180 uv sync $_py_arg $_UV_AE --all-groups --no-install-project >/dev/null 2>&1 || true
+       UV_PROJECT_ENVIRONMENT="/tmp/_cwci_sc_${{_uvpy2:-def}}" UV_OFFLINE=0 PIP_NO_INDEX=0 PIP_CACHE_DIR=/opt/pip-cache UV_CACHE_DIR=/opt/eco-cache/uv timeout 180 uv run --no-sync $_py_arg $_scmd || true
+       rm -rf "/tmp/_cwci_sc_${{_uvpy2:-def}}")
+    done
+  done
+  grep -hoE 'uv tool install [^\\n;&|]+' .github/workflows/*.yml .github/workflows/*.yaml 2>/dev/null | sort -u | head -n 3 | while IFS= read -r _utcmd; do
+    (UV_OFFLINE=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 90 sh -c "$_utcmd" || true)
+  done
+  find /opt/pip-cache /root/.cache/pip -type f \\( -name '*.whl' -o -name '*.tar.gz' \\) -exec cp -n {{}} /opt/wheels/ \\; 2>/dev/null || true
   if grep -rq 'lowest-direct' .github 2>/dev/null && [ -x /opt/venv/bin/python ]; then
     UV_OFFLINE=0 timeout 300 uv sync --python /opt/venv/bin/python --resolution lowest-direct || true
   fi
@@ -7654,6 +7691,31 @@ CWCI_CURL_UV_OFFLINE_SHIM
   chmod 755 /usr/local/bin/curl 2>/dev/null || true
 fi
 ln -sfn /bin/bash /bin/sh 2>/dev/null || true
+for _pylib in /usr/lib/python3.* /opt/eco-cache/uv-python/*/lib/python3.* /opt/venv/lib/python3.*; do
+  [ -d "$_pylib" ] || continue
+  if [ ! -f "$_pylib/sitecustomize.py" ] || ! grep -q "cwci_pytest_root_traverse" "$_pylib/sitecustomize.py" 2>/dev/null; then
+    cat >> "$_pylib/sitecustomize.py" <<'CWCI_PYTEST_TRAVERSE_PY'
+# cwci_pytest_root_traverse: allow unprivileged sandbox child UIDs to chdir inside /tmp/pytest-of-root
+try:
+    import os as _cwci_os
+    if _cwci_os.geteuid() == 0:
+        _orig_chmod = _cwci_os.chmod
+        _orig_mkdir = _cwci_os.mkdir
+        def _cwci_chmod(p, mode, *a, **kw):
+            if str(p).startswith("/tmp/pytest-of-root"):
+                mode = mode | 0o055
+            return _orig_chmod(p, mode, *a, **kw)
+        def _cwci_mkdir(p, mode=0o777, *a, **kw):
+            if str(p).startswith("/tmp/pytest-of-root"):
+                mode = mode | 0o055
+            return _orig_mkdir(p, mode, *a, **kw)
+        _cwci_os.chmod = _cwci_chmod
+        _cwci_os.mkdir = _cwci_mkdir
+except Exception:
+    pass
+CWCI_PYTEST_TRAVERSE_PY
+  fi
+done
 if [ -x /usr/local/bin/uv ] && [ ! -e /usr/local/bin/uv.cwci-real ] && [ "$(head -c 2 /usr/local/bin/uv 2>/dev/null || true)" != "#!" ]; then
   mv /usr/local/bin/uv /usr/local/bin/uv.cwci-real
 fi
@@ -8409,6 +8471,31 @@ CWCI_CURL_UV_OFFLINE_SHIM
   chmod 755 /usr/local/bin/curl 2>/dev/null || true
 fi
 ln -sfn /bin/bash /bin/sh 2>/dev/null || true
+for _pylib in /usr/lib/python3.* /opt/eco-cache/uv-python/*/lib/python3.* /opt/venv/lib/python3.*; do
+  [ -d "$_pylib" ] || continue
+  if [ ! -f "$_pylib/sitecustomize.py" ] || ! grep -q "cwci_pytest_root_traverse" "$_pylib/sitecustomize.py" 2>/dev/null; then
+    cat >> "$_pylib/sitecustomize.py" <<'CWCI_PYTEST_TRAVERSE_PY'
+# cwci_pytest_root_traverse: allow unprivileged sandbox child UIDs to chdir inside /tmp/pytest-of-root
+try:
+    import os as _cwci_os
+    if _cwci_os.geteuid() == 0:
+        _orig_chmod = _cwci_os.chmod
+        _orig_mkdir = _cwci_os.mkdir
+        def _cwci_chmod(p, mode, *a, **kw):
+            if str(p).startswith("/tmp/pytest-of-root"):
+                mode = mode | 0o055
+            return _orig_chmod(p, mode, *a, **kw)
+        def _cwci_mkdir(p, mode=0o777, *a, **kw):
+            if str(p).startswith("/tmp/pytest-of-root"):
+                mode = mode | 0o055
+            return _orig_mkdir(p, mode, *a, **kw)
+        _cwci_os.chmod = _cwci_chmod
+        _cwci_os.mkdir = _cwci_mkdir
+except Exception:
+    pass
+CWCI_PYTEST_TRAVERSE_PY
+  fi
+done
 if [ -x /usr/local/bin/uv ] && [ ! -e /usr/local/bin/uv.cwci-real ] && [ "$(head -c 2 /usr/local/bin/uv 2>/dev/null || true)" != "#!" ]; then
   mv /usr/local/bin/uv /usr/local/bin/uv.cwci-real
 fi
@@ -9776,6 +9863,11 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         if node_addon_cmd not in cmds:
             cmds.append(node_addon_cmd)
             reasons.append("node:native-addon-prebuilds+node-gyp")
+    if "/tmp/pytest-of-root" in ci_log and ("PermissionError" in ci_log or "Permission denied" in ci_log):
+        pytest_perm_cmd = "mkdir -p -m 0755 /tmp/pytest-of-root && chmod -R a+rx /tmp/pytest-of-root 2>/dev/null || true"
+        if pytest_perm_cmd not in cmds:
+            cmds.append(pytest_perm_cmd)
+            reasons.append("pytest:root-tmpdir-traverse-0755")
     return apts[:10], cmds[:8], ", ".join(reasons[:10])
 
 
@@ -10045,7 +10137,12 @@ def try_inline_eval_hot_repair(
             )
             used_agent_plan = True
             if ag_verdict == "infeasible":
-                if status_p.is_file():
+                nop_actually_failed = (
+                    side == "nop"
+                    and "Completed with Status: Failed" in ci_log
+                    and not any(k in reason.lower() for k in ("live paid cloud", "nested docker", "gui"))
+                )
+                if not nop_actually_failed and status_p.is_file():
                     try:
                         with (build_dir / "image-build.lock").open("a") as build_lock:
                             fcntl.flock(build_lock, fcntl.LOCK_EX)
