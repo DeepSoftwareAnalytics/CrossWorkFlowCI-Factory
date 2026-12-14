@@ -5276,6 +5276,7 @@ py_versions = set()
 install_tools = set()
 uv_sync_cmds = set()
 pip_specs = set()
+pip_req_constraints = set()
 workdir_node_installs = set()
 go_install_cmds = set()
 
@@ -5339,7 +5340,26 @@ for wf_p in sorted(glob.glob("/_cwci_stage/norm_wf/*.yml") + glob.glob("/_cwci_s
                         install_tools.add(m_ci.group(1))
                 for m_pip in re.finditer(r"\\b(?:pip|pip3|uv\\s+pip)\\s+install\\s+([^;&|\\n]+)", s):
                     args_s = m_pip.group(1)
-                    for tok in shlex.split(args_s) if "'" not in args_s and '"' not in args_s else args_s.split():
+                    toks = shlex.split(args_s) if "'" not in args_s and '"' not in args_s else args_s.split()
+                    reqs, cons = [], []
+                    ti = 0
+                    while ti < len(toks):
+                        tk = toks[ti]
+                        if tk in ("-r", "--requirement") and ti + 1 < len(toks) and "${{" not in toks[ti + 1]:
+                            reqs.append(toks[ti + 1]); ti += 2; continue
+                        if tk.startswith("--requirement=") and "${{" not in tk:
+                            reqs.append(tk.split("=", 1)[1]); ti += 1; continue
+                        if tk in ("-c", "--constraint") and ti + 1 < len(toks) and "${{" not in toks[ti + 1]:
+                            cons.append(toks[ti + 1]); ti += 2; continue
+                        if tk.startswith("--constraint=") and "${{" not in tk:
+                            cons.append(tk.split("=", 1)[1]); ti += 1; continue
+                        ti += 1
+                    step_wd = os.path.normpath(os.path.join("/_rec/repo", wd)) if "${{" not in wd else "/_rec/repo"
+                    if not step_wd.startswith("/_rec/repo") or not os.path.isdir(step_wd):
+                        step_wd = "/_rec/repo"
+                    for rf in reqs:
+                        pip_req_constraints.add((step_wd, rf, tuple(cons)))
+                    for tok in toks:
                         if tok.startswith("-") or tok in (".", "./") or "/" in tok or "[" in tok:
                             continue
                         if re.match(r"^[A-Za-z0-9_.-]+(?:[=<>!~]+[A-Za-z0-9_.*+-]+)?$", tok):
@@ -5363,14 +5383,29 @@ for tool in sorted(install_tools)[:8]:
 for gspec in sorted(go_install_cmds)[:6]:
     subprocess.run(["bash", "-c", f"command -v go >/dev/null 2>&1 && GOBIN=/usr/local/bin timeout 120 go install {{shlex.quote(gspec)}} || true"], env=base_env, timeout=130)
 
-# 3. Generic workflow-declared pip specs -> /opt/wheels
+# 3. Generic workflow-declared pip specs & constrained requirements -> /opt/wheels
+if os.path.isfile("/_rec/repo/pyproject.toml"):
+    try:
+        import tomllib
+        _pdoc = tomllib.load(open("/_rec/repo/pyproject.toml", "rb"))
+        for _breq in ((_pdoc.get("build-system") or {{}}).get("requires") or ()):
+            if isinstance(_breq, str) and _breq.strip():
+                pip_specs.add(_breq.strip())
+    except Exception:
+        pass
+    for _def_bs in ("setuptools", "setuptools-scm", "wheel", "build", "packaging", "hatchling", "hatch-vcs", "pathspec", "pluggy", "trove-classifiers", "editables", "flit-core", "poetry-core"):
+        pip_specs.add(_def_bs)
 if pip_specs:
-    subprocess.run(["bash", "-c", "python3 -m pip download -d /opt/wheels " + " ".join(shlex.quote(x) for x in sorted(pip_specs)[:20]) + " || true"], env=base_env, timeout=180)
+    subprocess.run(["bash", "-c", "mkdir -p /opt/wheels && python3 -m pip download -d /opt/wheels " + " ".join(shlex.quote(x) for x in sorted(pip_specs)[:35]) + " || true"], env=base_env, timeout=180)
+for step_wd, rf, cons_t in sorted(pip_req_constraints)[:8]:
+    c_args = " ".join("-c " + shlex.quote(cf) for cf in cons_t)
+    subprocess.run(["bash", "-c", f"mkdir -p /opt/wheels && python3 -m pip download -d /opt/wheels -r {{shlex.quote(rf)}} {{c_args}} || true"], cwd=step_wd, env=base_env, timeout=180)
 
 # 4. Generic workflow-declared Python versions x uv sync variants -> /opt/eco-cache/uv
 if os.path.isfile("/_rec/repo/uv.lock") or os.path.isfile("/_rec/repo/pyproject.toml"):
     if subprocess.run(["sh", "-c", "command -v uv"], stdout=subprocess.DEVNULL).returncode == 0:
-        for pv in sorted(py_versions)[:4]:
+        subprocess.run(["bash", "-c", "uv venv /tmp/_cwci_bs_venv && uv pip install --python /tmp/_cwci_bs_venv/bin/python setuptools setuptools-scm wheel build packaging hatchling hatch-vcs pathspec pluggy trove-classifiers editables flit-core poetry-core; rm -rf /tmp/_cwci_bs_venv || true"], env=base_env, timeout=120)
+        for pv in sorted(py_versions)[:5]:
             subprocess.run(["uv", "python", "install", pv], env=base_env, timeout=150)
             for extra_flags in (["--all-packages", "--all-extras", "--all-groups"], ["--all-packages", "--only-dev"], *[shlex.split(c) for c in sorted(uv_sync_cmds)[:3]]):
                 clean_f = [f for f in extra_flags if f != "--python"]
@@ -5409,9 +5444,10 @@ if [ -f /_rec/repo/uv.lock ] && command -v uv >/dev/null; then
     [ "$_urc2" -eq 124 ] && exit 124
     UV_OFFLINE=0 timeout 600 uv sync --all-extras --all-groups --no-install-project || {{ [ "$?" -eq 124 ] && exit 124 || true; }}
   }}
-  for _uvpy in $(grep -rhoE '3\\.(11|12|13)' .github/workflows 2>/dev/null | sort -u | head -n 2); do
-    UV_OFFLINE=0 timeout 300 uv sync --python "$_uvpy" --all-extras --all-groups --no-install-project || {{ [ "$?" -eq 124 ] && exit 124 || true; }}
+  for _uvpy in $(grep -rhoE '3\\.(10|11|12|13|14)' .github/workflows 2>/dev/null | sort -u | head -n 5); do
+    UV_OFFLINE=0 timeout 300 uv sync --python "$_uvpy" --all-packages --all-extras --all-groups --no-install-project || UV_OFFLINE=0 timeout 300 uv sync --python "$_uvpy" --all-extras --all-groups --no-install-project || {{ [ "$?" -eq 124 ] && exit 124 || true; }}
   done
+  (UV_PROJECT_ENVIRONMENT=/tmp/_cwci_uv_proj UV_OFFLINE=0 timeout 300 uv sync --all-packages --all-extras --all-groups || UV_PROJECT_ENVIRONMENT=/tmp/_cwci_uv_proj UV_OFFLINE=0 timeout 300 uv sync --all-extras --all-groups || true); rm -rf /tmp/_cwci_uv_proj
   if grep -rq 'lowest-direct' .github 2>/dev/null && [ -x /opt/venv/bin/python ]; then
     UV_OFFLINE=0 timeout 300 uv sync --python /opt/venv/bin/python --resolution lowest-direct || true
   fi
