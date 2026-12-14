@@ -142,6 +142,9 @@ fi
 if [ -d /var/lib/dbus ] && [ ! -s /var/lib/dbus/machine-id ]; then
   cp -f /etc/machine-id /var/lib/dbus/machine-id 2>/dev/null || true
 fi
+if [ -f /etc/profile.d/cwci-agent-env.sh ]; then
+  . /etc/profile.d/cwci-agent-env.sh 2>/dev/null || true
+fi
 for _cwci_n in /__w/_cwci_offline_bin/npm /_cwci_offline_bin/npm; do
   if [ -x "$_cwci_n" ]; then
     for _tn in /__t/node/*/*/bin/npm /usr/local/bin/npm; do

@@ -123,6 +123,7 @@ if "PNPM_CONFIG_FETCH_RETRIES=" not in runner_engine._OFFLINE_ENV_SH:
         "mkdir -p -m 0755 /tmp/pytest-of-root 2>/dev/null && chmod 0755 /tmp/pytest-of-root 2>/dev/null || true\n"
         "if [ ! -s /etc/machine-id ] || [ \"$(tr -cd '0-9a-fA-F' </etc/machine-id 2>/dev/null | wc -c)\" -lt 32 ]; then printf '0123456789abcdef0123456789abcdef\\n' >/etc/machine-id 2>/dev/null || true; fi\n"
         "if [ -d /var/lib/dbus ] && [ ! -s /var/lib/dbus/machine-id ]; then cp -f /etc/machine-id /var/lib/dbus/machine-id 2>/dev/null || true; fi\n"
+        "if [ -f /etc/profile.d/cwci-agent-env.sh ]; then . /etc/profile.d/cwci-agent-env.sh 2>/dev/null || true; fi\n"
         "for _cwci_n in /__w/_cwci_offline_bin/npm /_cwci_offline_bin/npm; do if [ -x \"$_cwci_n\" ]; then for _tn in /__t/node/*/*/bin/npm /usr/local/bin/npm; do if [ -e \"$_tn\" ] && ! grep -q 'CWCI_OFFLINE_NPM_SHIM' \"$_tn\" 2>/dev/null; then if [ -L \"$_tn\" ]; then _rt=\"$(readlink -f \"$_tn\" 2>/dev/null || true)\"; [ -n \"$_rt\" ] && ln -sf \"$_rt\" \"${_tn}.cwci-real\" 2>/dev/null || true; rm -f \"$_tn\" 2>/dev/null || true; else mv -f \"$_tn\" \"${_tn}.cwci-real\" 2>/dev/null || true; fi; cp -f \"$_cwci_n\" \"$_tn\" 2>/dev/null || true; chmod 755 \"$_tn\" 2>/dev/null || true; fi; done; break; fi; done\n"
         "export CARGO_BUILD_JOBS=" + os.environ.get("CWCI_CARGO_BUILD_JOBS", "16") + "\n"
         "export npm_config_fetch_retries=0 NPM_CONFIG_FETCH_RETRIES=0 npm_config_fetch_timeout=1500 npm_config_minimum_release_age=0 npm_config_verify_signatures=false\n"
@@ -722,6 +723,518 @@ GHA_REPAIR_SCHEMA: dict[str, Any] = {
         "prune_aux_workflows": {"type": "array", "items": {"type": "string"}},
     },
 }
+
+_AGENT_KV_ITEM_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["key", "value"],
+    "properties": {
+        "key": {"type": "string"},
+        "value": {"type": "string"},
+    },
+}
+
+_AGENT_PREBUILD_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": [
+        "offline_feasible",
+        "reject_reason",
+        "causal_workflow",
+        "causal_job_ids",
+        "matrix_pins",
+        "extra_apt_packages",
+        "extra_prewarm_cmds",
+        "offline_safe_env",
+    ],
+    "properties": {
+        "offline_feasible": {"type": "boolean"},
+        "reject_reason": {"type": "string"},
+        "causal_workflow": {"type": "string"},
+        "causal_job_ids": {"type": "array", "items": {"type": "string"}},
+        "matrix_pins": {"type": "array", "items": _AGENT_KV_ITEM_SCHEMA},
+        "extra_apt_packages": {"type": "array", "items": {"type": "string"}},
+        "extra_prewarm_cmds": {"type": "array", "items": {"type": "string"}},
+        "offline_safe_env": {"type": "array", "items": _AGENT_KV_ITEM_SCHEMA},
+    },
+}
+
+_AGENT_LIVE_RESCUE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": [
+        "verdict",
+        "reason",
+        "apt_packages",
+        "pip_packages",
+        "npm_global_packages",
+        "extra_prewarm_cmds",
+        "offline_safe_env",
+    ],
+    "properties": {
+        "verdict": {"type": "string", "enum": ["repairable", "infeasible", "transient_network"]},
+        "reason": {"type": "string"},
+        "apt_packages": {"type": "array", "items": {"type": "string"}},
+        "pip_packages": {"type": "array", "items": {"type": "string"}},
+        "npm_global_packages": {"type": "array", "items": {"type": "string"}},
+        "extra_prewarm_cmds": {"type": "array", "items": {"type": "string"}},
+        "offline_safe_env": {"type": "array", "items": _AGENT_KV_ITEM_SCHEMA},
+    },
+}
+
+_SAFE_APT_PKG_RE = re.compile(r"^[a-z0-9][a-z0-9.+_-]{0,62}$")
+_SAFE_PIP_PKG_RE = re.compile(r"^[A-Za-z0-9_.\[\]-]{1,80}(?:[=<>!~]+[A-Za-z0-9_.*+-]{1,40})?$")
+_SAFE_NPM_PKG_RE = re.compile(r"^(?:@[a-z0-9._-]{1,50}/)?[a-z0-9._-]{1,60}(?:@[0-9A-Za-z._-]{1,40})?$")
+_SAFE_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{1,62}$")
+_FORBIDDEN_AGENT_ENV_KEYS = {
+    "PATH", "HOME", "USER", "SHELL", "PWD", "LD_PRELOAD", "LD_LIBRARY_PATH",
+    "PYTHONPATH", "PYTHONHOME", "NODE_OPTIONS", "CARGO_HOME", "RUSTUP_HOME",
+    "GOPATH", "GOROOT", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    "http_proxy", "https_proxy", "all_proxy", "no_proxy", "GITHUB_WORKSPACE",
+    "GITHUB_TOKEN", "GH_TOKEN", "DOCKER_HOST",
+}
+_SAFE_AGENT_CMD_PREFIX_RE = re.compile(
+    r"^(?:cd\s+[A-Za-z0-9_./-]{1,120}\s*&&\s*)?"
+    r"(?:pip3?|uv|npm|pnpm|yarn|bun|cargo|go|composer|bundle|gem|npx|python3?|make|prisma|buf|protoc)\b"
+)
+_FORBIDDEN_AGENT_CMD_RE = re.compile(
+    r"(?:`|\$\(|;\s*rm\b|\brm\s+-rf\s+/|\bgit\s+(?:remote|push|fetch|clone|reset|checkout)\b|"
+    r"\bdocker\b|\bsudo\b|\bssh\b|\bscp\b|\bnc\b|\bSocat\b|/etc/passwd|/etc/shadow|>\s*/etc/)",
+    re.I,
+)
+
+
+def _ask_agent_fast(prompt: str, schema: dict[str, Any], *, timeout_sec: int = 75) -> dict[str, Any] | None:
+    import threading
+    box: dict[str, Any] = {}
+
+    def _worker() -> None:
+        try:
+            box["res"] = auditor.ask(prompt, schema)
+        except Exception as exc:
+            box["err"] = exc
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    t.join(timeout=max(15, timeout_sec))
+    if t.is_alive():
+        logging.warning("[cwci-agent] auditor.ask timed out after %ss; continuing fallback", timeout_sec)
+        return None
+    if "err" in box:
+        logging.warning("[cwci-agent] auditor.ask failed (%s); continuing fallback", str(box["err"])[:220])
+        return None
+    res = box.get("res")
+    return res if isinstance(res, dict) else None
+
+
+def _sanitize_agent_warm_cmds(cmds: Any, *, max_cmds: int = 4) -> list[str]:
+    out: list[str] = []
+    if not isinstance(cmds, list):
+        return out
+    for raw in cmds:
+        c = str(raw or "").strip()
+        if not c or "\n" in c or "\r" in c or len(c) > 240:
+            continue
+        if not _SAFE_AGENT_CMD_PREFIX_RE.search(c) or _FORBIDDEN_AGENT_CMD_RE.search(c):
+            continue
+        if c not in out:
+            out.append(c)
+        if len(out) >= max_cmds:
+            break
+    return out
+
+
+def _sanitize_agent_env(items: Any, *, max_items: int = 6) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not isinstance(items, list):
+        return out
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        k = str(item.get("key") or "").strip()
+        v = str(item.get("value") or "").strip()
+        if not k or len(v) > 200 or "\n" in v or "\r" in v or "\x00" in v:
+            continue
+        if not _SAFE_ENV_KEY_RE.match(k) or k in _FORBIDDEN_AGENT_ENV_KEYS or k.upper().endswith("_PROXY") or k.upper().startswith("GITHUB_"):
+            continue
+        out[k] = v
+        if len(out) >= max_items:
+            break
+    return out
+
+
+def _run_agent_prebuild_gate(
+    *,
+    row: dict[str, Any],
+    dest: Path,
+    package: Path,
+    fingerprint: str,
+    wf_texts: dict[str, str],
+    primary_wfs: list[str],
+    all_wfs: list[str],
+    jobs_map: dict[str, list[str]],
+    optional_siblings: dict[str, list[str]],
+    matrix_pin: dict[str, list[Any]],
+    historical_fragments: list[str],
+    eco: dict[str, Any],
+) -> tuple[str | None, list[str], list[str], dict[str, list[str]], dict[str, list[Any]], dict[str, str], dict[str, list[str]]]:
+    """Pre-Build Agent Gate (Top 2 + Top 3 in 1 structured call via 156-15 Codex quota)."""
+    agent_extra_env: dict[str, str] = {}
+    agent_causal_jobs: dict[str, list[str]] = {}
+    if os.environ.get("CWCI_AGENT_PREBUILD_GATE", "1").strip().lower() in ("0", "false", "no"):
+        return None, primary_wfs, all_wfs, jobs_map, matrix_pin, agent_extra_env, agent_causal_jobs
+
+    cache_p = package / "agent-prebuild-gate.json"
+    ans: dict[str, Any] | None = None
+    if cache_p.is_file():
+        try:
+            cdoc = read(cache_p)
+            if isinstance(cdoc, dict) and cdoc.get("fingerprint") == fingerprint and isinstance(cdoc.get("result"), dict):
+                ans = cdoc["result"]
+        except Exception:
+            ans = None
+
+    if ans is None:
+        patch_p = dest / "developer.patch"
+        patch_txt = patch_p.read_text(encoding="utf-8", errors="replace")[:3600] if patch_p.is_file() else ""
+        wf_snippets: list[str] = []
+        rem_wf_budget = 7500
+        for wf_rel, wtxt in sorted(wf_texts.items()):
+            wf_b = Path(wf_rel).name
+            take = min(rem_wf_budget, 3800 if wf_b in primary_wfs else 2000)
+            if take <= 200:
+                break
+            wf_snippets.append(f"--- WORKFLOW {wf_b} ---\n{wtxt[:take]}")
+            rem_wf_budget -= take
+        build_hints: list[str] = []
+        for rel_h in ("Makefile", "package.json", "pyproject.toml"):
+            hp = dest / "right" / rel_h
+            if hp.is_file():
+                try:
+                    build_hints.append(f"--- {rel_h} ---\n{hp.read_text(encoding='utf-8', errors='replace')[:1000]}")
+                except OSError:
+                    pass
+        hist_jobs = []
+        for wfe in (row.get("workflows") if isinstance(row.get("workflows"), list) else []):
+            if isinstance(wfe, dict):
+                fjs = [str(fj.get("name") or "") for fj in (wfe.get("fault_jobs") or []) if isinstance(fj, dict) and fj.get("conclusion") == "failure"]
+                hist_jobs.append({"workflow": wfe.get("path") or wfe.get("name"), "failed_jobs": fjs[:6]})
+        prompt = (
+            "You are the Pre-Build CI Gate & Pre-Warm Architect for an airgapped Linux Docker GitHub Actions benchmark.\n"
+            f"Repository: {row.get('repository')} ({str(row.get('wrong') or '')[:8]} -> {str(row.get('right') or '')[:8]})\n"
+            f"Historical failing workflows/jobs: {json.dumps(hist_jobs, ensure_ascii=False)}\n"
+            f"Historical failure log excerpts: {json.dumps((historical_fragments or [])[:6], ensure_ascii=False)[:2200]}\n"
+            f"Current regex selection: primary_wfs={primary_wfs}, jobs_map={jobs_map}, matrix_pin={matrix_pin}\n\n"
+            f"=== developer.patch (fix from wrong_sha to right_sha) ===\n{patch_txt}\n\n"
+            + "\n".join(wf_snippets) + "\n"
+            + "\n".join(build_hints) + "\n\n"
+            "Tasks:\n"
+            "1. offline_feasible: set false ONLY if the causal failing test unmistakably CANNOT run inside an airgapped Linux container "
+            "(e.g. calls live public internet/registry APIs without mocking, requires cloud/LLM API secrets, nested Docker/DinD/Kubernetes, Android/macOS/Windows-only runner, or wrong_sha will not fail on any Linux test job). Otherwise true.\n"
+            "2. causal_workflow & causal_job_ids: identify the exact workflow filename (e.g. 'ci.yml') and YAML `jobs:` key(s) that run the real tests exercising `developer.patch` (so wrong_sha FAILS and right_sha PASSES, avoiding lint-only/govulncheck/paths-only jobs that cause nop=1.0). Include any required upstream `needs:` setup/build jobs.\n"
+            "3. matrix_pins: if the causal job uses a matrix (e.g. suite/os/python-version), pin dynamic keys to the single Linux branch that reproduces the failure (leave [] if current matrix_pin is already good).\n"
+            "4. extra_apt_packages / extra_prewarm_cmds / offline_safe_env: list any non-standard Ubuntu 24.04 apt -dev/CLI packages (<=6) or safe online dependency/codegen commands (<=3, e.g. subdirectory pip/pnpm/cargo fetch or prisma/proto codegen) needed during Phase-1 online pre-warm so Phase-2 offline tests succeed."
+        )
+        ans = _ask_agent_fast(prompt, _AGENT_PREBUILD_SCHEMA, timeout_sec=75)
+        if ans is not None:
+            try:
+                save(cache_p, {"fingerprint": fingerprint, "updated": time.time(), "result": ans})
+            except Exception:
+                pass
+
+    if not isinstance(ans, dict):
+        return None, primary_wfs, all_wfs, jobs_map, matrix_pin, agent_extra_env, agent_causal_jobs
+
+    if ans.get("offline_feasible") is False:
+        rej = str(ans.get("reject_reason") or "").strip()
+        if rej:
+            return f"agent_prebuild_infeasible: {rej[:220]}", primary_wfs, all_wfs, jobs_map, matrix_pin, agent_extra_env, agent_causal_jobs
+
+    c_wf = Path(str(ans.get("causal_workflow") or "").strip()).name
+    c_jids_raw = [str(x).strip() for x in (ans.get("causal_job_ids") or []) if str(x).strip()]
+    if c_wf and c_jids_raw:
+        wf_fp = dest / "wrong" / ".github" / "workflows" / c_wf
+        if wf_fp.is_file():
+            try:
+                wdoc = load_workflow(wf_fp.read_bytes()) or {}
+                yjobs = (wdoc.get("jobs") or {}) if isinstance(wdoc, dict) else {}
+            except Exception:
+                yjobs = {}
+            valid_jids = [
+                j for j in c_jids_raw
+                if j in yjobs
+                and isinstance(yjobs[j], dict)
+                and not _is_unrunnable_static_runner(yjobs[j].get("runs-on"))
+                and not _is_job_if_blocked_on_offline_push(yjobs[j].get("if"))
+            ]
+            if valid_jids:
+                # Close transitive upstream `needs:` dependencies inside `yjobs`
+                clos = list(valid_jids)
+                q = list(valid_jids)
+                while q:
+                    cur = q.pop(0)
+                    rn = (yjobs.get(cur) or {}).get("needs")
+                    nlist = [rn] if isinstance(rn, str) else (list(rn) if isinstance(rn, list) else [])
+                    for nd in nlist:
+                        nds = str(nd).strip()
+                        if nds and nds in yjobs and nds not in clos:
+                            clos.append(nds)
+                            q.append(nds)
+                ordered = [j for j in yjobs if j in set(clos)]
+                if ordered:
+                    wf_txt_c = wf_fp.read_text(encoding="utf-8", errors="replace")
+                    if not check_workflow_offline_infeasible(wf_txt_c, repo_slug=row["repository"], target_job_names=ordered):
+                        wf_texts.setdefault(f".github/workflows/{c_wf}", wf_txt_c)
+                        if c_wf not in primary_wfs:
+                            if len(primary_wfs) == 1:
+                                primary_wfs = [c_wf]
+                                all_wfs = [c_wf] + [w for w in all_wfs if w != primary_wfs[0] and w != c_wf]
+                            else:
+                                primary_wfs = [c_wf] + primary_wfs
+                                if c_wf not in all_wfs:
+                                    all_wfs = [c_wf] + all_wfs
+                        jobs_map[c_wf] = ordered
+                        optional_siblings.pop(c_wf, None)
+                        agent_causal_jobs[c_wf] = list(valid_jids)
+
+    for mp in (ans.get("matrix_pins") or [])[:4]:
+        if not isinstance(mp, dict):
+            continue
+        mk = str(mp.get("key") or "").strip()
+        mv = str(mp.get("value") or "").strip()
+        if mk and mv and len(mk) <= 40 and len(mv) <= 64 and re.match(r"^[A-Za-z0-9_-]+$", mk):
+            if not re.search(r"\b(?:windows|macos|darwin|osx)\b", mv, re.I):
+                cur_vals = matrix_pin.get(mk)
+                if not cur_vals or len(cur_vals) > 1:
+                    matrix_pin[mk] = [mv]
+
+    apt_extra = [
+        str(p).strip() for p in (ans.get("extra_apt_packages") or [])[:8]
+        if _SAFE_APT_PKG_RE.match(str(p).strip())
+    ]
+    if apt_extra:
+        eco["apt_packages"] = sorted(_resolve_apt_conflicts(set(eco.get("apt_packages") or []) | set(apt_extra)))
+
+    warm_extra = _sanitize_agent_warm_cmds(ans.get("extra_prewarm_cmds"), max_cmds=4)
+    if warm_extra:
+        cur_wcmds = list(eco.get("workflow_setup_cmds") or [])
+        for wc in warm_extra:
+            if wc not in cur_wcmds:
+                cur_wcmds.append(wc)
+        eco["workflow_setup_cmds"] = cur_wcmds
+
+    agent_extra_env = _sanitize_agent_env(ans.get("offline_safe_env"), max_items=6)
+    if agent_extra_env:
+        env_exports = "; ".join(f"printf 'export %s=%s\\n' {shlex.quote(k)} {shlex.quote(shlex.quote(v))} >> /etc/profile.d/cwci-agent-env.sh" for k, v in sorted(agent_extra_env.items()))
+        cur_wcmds = list(eco.get("workflow_setup_cmds") or [])
+        cur_wcmds.append(f": > /etc/profile.d/cwci-agent-env.sh && {env_exports} && chmod 644 /etc/profile.d/cwci-agent-env.sh")
+        eco["workflow_setup_cmds"] = cur_wcmds
+
+    return None, primary_wfs, all_wfs, jobs_map, matrix_pin, agent_extra_env, agent_causal_jobs
+
+
+def _try_agent_live_container_rescue(
+    *,
+    cname: str,
+    row: dict[str, Any],
+    dest: Path,
+    stage_dir: Path,
+    norm_wf: Path,
+    rc_txt: str,
+    prim_wfs: list[str],
+    jobs_map: dict[str, list[str]] | None,
+    optional_siblings: dict[str, list[str]] | None,
+    proxy_url: str,
+    no_proxy: str,
+    runner_wf_timeout: int,
+    enable_rec_dood: bool,
+    log,
+    out_meta: dict[str, Any] | None,
+) -> tuple[bool, str, str]:
+    """Live 45-90s in-container rescue inside `cname` right when Phase-2 Record-Once fails."""
+    if os.environ.get("CWCI_AGENT_LIVE_RESCUE", "1").strip().lower() in ("0", "false", "no"):
+        return False, rc_txt, ""
+
+    rc_lines = [l.strip() for l in rc_txt.splitlines() if l.strip()]
+    err_focus = [
+        l for l in rc_lines
+        if re.search(r"(?:Failed:|error|Error|ERR_|ModuleNotFoundError|ImportError|command not found|ENOTCACHED|No matching distribution|cannot find -l|No such file|ENOENT|exit code)", l)
+    ][-55:]
+    tail_90 = rc_lines[-90:]
+    wf_blobs: list[str] = []
+    for wf_f in sorted(norm_wf.glob("*.y*ml"))[:2]:
+        try:
+            wf_blobs.append(f"--- {wf_f.name} ---\n{wf_f.read_text(encoding='utf-8', errors='replace')[:3200]}")
+        except OSError:
+            pass
+    patch_files = []
+    if (dest / "developer.patch").is_file():
+        for pln in (dest / "developer.patch").read_text(encoding="utf-8", errors="replace").splitlines():
+            if pln.startswith("diff --git a/"):
+                patch_files.append(pln.partition(" b/")[2].strip())
+
+    prompt = (
+        "You are the Live Container Rescue Engineer for an airgapped Linux GitHub Actions build container (`cwci-rec`).\n"
+        f"Repository: {row.get('repository')} (right_sha={str(row.get('right') or '')[:8]} — MUST PASS all required CI jobs offline!)\n"
+        f"Changed files in developer.patch: {patch_files[:20]}\n"
+        f"Target workflows/jobs: prim_wfs={prim_wfs}, jobs_map={jobs_map}\n\n"
+        "Phase 1 online dependency pre-warm already ran, then Phase 2 airgapped `Runner.Client` (proxies set to 127.0.0.1:9) failed on `right_sha`.\n"
+        "=== Focused Error Lines from /_rec/rc_out.log ===\n" + "\n".join(err_focus) + "\n\n"
+        "=== Last 90 Lines of /_rec/rc_out.log ===\n" + "\n".join(tail_90) + "\n\n"
+        + "\n".join(wf_blobs) + "\n\n"
+        "Decide:\n"
+        "- verdict='infeasible': if the test suite itself genuinely requires live external internet/public APIs (e.g. api.github.com, registry.terraform.io), cloud secrets, nested Docker/GUI, OR right_sha's own business assertions fail upstream.\n"
+        "- verdict='transient_network': ONLY if a local action server / runner infra glitch occurred.\n"
+        "- verdict='repairable': if the failure is caused by 1-4 missing Ubuntu 24.04 apt packages, missing Python wheels/packages, missing global npm CLI tools, a missed subdirectory dependency install / codegen step, or a missing safe env var that we can install online inside the STILL-RUNNING container in 45s and re-run Phase 2!"
+    )
+    plan = _ask_agent_fast(prompt, _AGENT_LIVE_RESCUE_SCHEMA, timeout_sec=75)
+    if not isinstance(plan, dict):
+        return False, rc_txt, ""
+
+    verdict = str(plan.get("verdict") or "").strip()
+    reason = str(plan.get("reason") or "").strip()
+    log.write(f"[cwci-agent-rescue] Verdict={verdict} reason={reason[:220]}\n")
+    log.flush()
+    if verdict == "transient_network":
+        raise RuntimeError(f"transient_record_once_network_error: {reason[:240]}")
+    if verdict == "infeasible":
+        return False, rc_txt, f"agent_live_rescue_infeasible: {reason[:240]}"
+
+    apt_pkgs = [str(p).strip() for p in (plan.get("apt_packages") or [])[:8] if _SAFE_APT_PKG_RE.match(str(p).strip())]
+    pip_pkgs = [str(p).strip() for p in (plan.get("pip_packages") or [])[:10] if _SAFE_PIP_PKG_RE.match(str(p).strip())]
+    npm_pkgs = [str(p).strip() for p in (plan.get("npm_global_packages") or [])[:6] if _SAFE_NPM_PKG_RE.match(str(p).strip())]
+    warm_cmds = _sanitize_agent_warm_cmds(plan.get("extra_prewarm_cmds"), max_cmds=4)
+    safe_env = _sanitize_agent_env(plan.get("offline_safe_env"), max_items=6)
+
+    if not (apt_pkgs or pip_pkgs or npm_pkgs or warm_cmds or safe_env):
+        return False, rc_txt, f"agent_live_rescue_no_actionable_fix: {reason[:200]}"
+
+    if safe_env:
+        for wf_f in sorted(norm_wf.glob("*.y*ml")):
+            try:
+                wf_doc = yaml.safe_load(wf_f.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(wf_doc, dict):
+                    wf_doc["env"] = merge_workflow_env_case_insensitive(wf_doc.get("env"), safe_env)
+                    wf_f.write_text(yaml.safe_dump(wf_doc, sort_keys=False), encoding="utf-8")
+                    subprocess.run(["docker", "cp", str(wf_f), f"{cname}:/_rec/norm_wf/{wf_f.name}"], check=False, timeout=15)
+            except Exception:
+                pass
+        if out_meta is not None:
+            out_meta["agent_extra_env"] = safe_env
+
+    ms = mirror_settings()
+    pypi_idx = ms.get("pypi_index") or "https://pypi.org/simple"
+    npm_reg = ms.get("npm_registry") or "https://registry.npmjs.org"
+    rescue_lines = [
+        "set -uo pipefail",
+        "export DEBIAN_FRONTEND=noninteractive PIP_NO_INDEX=0 UV_OFFLINE=0 NPM_CONFIG_OFFLINE=false npm_config_offline=false PNPM_CONFIG_OFFLINE=false pnpm_config_offline=false CARGO_NET_OFFLINE=false",
+        "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/venv/bin:/root/.cargo/bin:/go/bin:/opt/eco-cache/pnpm:/opt/eco-cache/bun",
+    ]
+    if proxy_url:
+        rescue_lines.append(
+            f"export http_proxy={shlex.quote(proxy_url)} https_proxy={shlex.quote(proxy_url)} "
+            f"HTTP_PROXY={shlex.quote(proxy_url)} HTTPS_PROXY={shlex.quote(proxy_url)} "
+            f"no_proxy={shlex.quote(no_proxy)} NO_PROXY={shlex.quote(no_proxy)}"
+        )
+    if safe_env:
+        rescue_lines.append("mkdir -p /etc/profile.d && touch /etc/profile.d/cwci-agent-env.sh")
+        for ek, ev in sorted(safe_env.items()):
+            rescue_lines.append(f"printf 'export %s=%s\\n' {shlex.quote(ek)} {shlex.quote(shlex.quote(ev))} >> /etc/profile.d/cwci-agent-env.sh")
+        rescue_lines.append("chmod 644 /etc/profile.d/cwci-agent-env.sh && . /etc/profile.d/cwci-agent-env.sh || true")
+    if apt_pkgs:
+        apt_q = " ".join(shlex.quote(p) for p in apt_pkgs)
+        rescue_lines.append(f"(timeout 90 /usr/bin/apt-get update && timeout 120 /usr/bin/apt-get install -y --no-install-recommends {apt_q}) || true")
+    if pip_pkgs:
+        pip_q = " ".join(shlex.quote(p) for p in pip_pkgs)
+        rescue_lines.append(
+            f"mkdir -p /opt/wheels && (timeout 90 pip download -d /opt/wheels -i {shlex.quote(pypi_idx)} {pip_q} || timeout 90 pip download -d /opt/wheels {pip_q} || true) && "
+            f"([ -x /opt/venv/bin/pip ] && timeout 60 /opt/venv/bin/pip install --no-index --find-links /opt/wheels {pip_q} || true) && "
+            f"(command -v uv >/dev/null 2>&1 && timeout 60 uv pip install --system --find-links /opt/wheels {pip_q} || timeout 60 pip install --break-system-packages --no-index --find-links /opt/wheels {pip_q} || timeout 60 pip install --no-index --find-links /opt/wheels {pip_q} || true)"
+        )
+    if npm_pkgs:
+        npm_q = " ".join(shlex.quote(p) for p in npm_pkgs)
+        rescue_lines.append(
+            f"(timeout 90 npm install -g --cache /opt/npm-cache --registry={shlex.quote(npm_reg)} {npm_q} || "
+            f"timeout 90 npm install -g --cache /opt/npm-cache --registry=https://registry.npmjs.org {npm_q} || true)"
+        )
+    for wcmd in warm_cmds:
+        rescue_lines.append(f"(cd /_rec/repo && timeout 90 bash -c {shlex.quote(wcmd)}) || true")
+
+    # Sync any newly downloaded wheels/npm/pnpm caches and re-reset /_rec/repo to clean right_sha before Phase-2 re-run!
+    rescue_lines.extend([
+        "for pcache in /opt/pip-cache /root/.cache/pip /_rec/xdg/pip; do [ -d \"$pcache\" ] && find \"$pcache\" -type f \\( -name '*.whl' -o -name '*.tar.gz' \\) -exec cp -n {} /opt/wheels/ \\; 2>/dev/null || true; done",
+        "if [ -d /root/.cache/uv ] && [ ! -L /root/.cache/uv ]; then cp -an /root/.cache/uv/. /opt/eco-cache/uv/ 2>/dev/null || true; fi",
+        "for pstore in /_rec/xdg/pnpm/store /root/.local/share/pnpm/store; do [ -d \"$pstore\" ] && [ ! -L \"$pstore\" ] && cp -an \"$pstore/.\" /opt/npm-cache/pnpm-store/ 2>/dev/null || true; done",
+        "git -C /_rec/repo reset --hard HEAD >/dev/null 2>&1 || true",
+        "git -C /_rec/repo clean -xfd >/dev/null 2>&1 || true",
+        "LAS_ARGS=()",
+        "if [ -f /_cwci_stage/local_action_server.py ] && [ -d /_cwci_rt/mirrors/tarballs ] && command -v python3 >/dev/null 2>&1; then",
+        "  python3 -c \"import time, sys; from pathlib import Path; sys.path.insert(0, '/_cwci_stage'); from local_action_server import LocalActionServer; s = LocalActionServer(Path('/_cwci_rt/mirrors/tarballs'), '127.0.0.1', 18991); s.start(); time.sleep(1800)\" >/dev/null 2>&1 &",
+        "  LAS_PID=$!; sleep 1",
+        "  LAS_ARGS=(--git-api-server-url http://127.0.0.1:18991/api/v1 --git-tarball-url 'http://127.0.0.1:18991/{0}/archive/{1}.tar.gz' --git-zipball-url 'http://127.0.0.1:18991/{0}/archive/{1}.zip')",
+        "fi",
+        "REC_PATH=\"/_rec/phase2_bin:$PATH\"; [ -x /_cwci_stage/shim_bin/docker ] && REC_PATH=\"/_cwci_stage/shim_bin:/_rec/phase2_bin:$PATH\"",
+        "echo '[cwci-agent-rescue] Re-running airgap-equivalent Phase 2 Runner.Client after live container rescue...'",
+        ": > /_rec/rc_out.log",
+        "_wf_idx=0",
+        "for _wf_f in /_rec/norm_wf/*.yml /_rec/norm_wf/*.yaml; do",
+        "  [ -f \"$_wf_f\" ] || continue",
+        "  _wf_idx=$((_wf_idx + 1))",
+        "  rm -rf \"/_rec/run_rescue_${_wf_idx}\"",
+        "  env -u ALL_PROXY -u all_proxy -u npm_config_proxy -u npm_config_https_proxy -u NPM_CONFIG_PROXY -u NPM_CONFIG_HTTPS_PROXY -u JAVA_TOOL_OPTIONS \\",
+        "    http_proxy=http://127.0.0.1:9 https_proxy=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9 all_proxy=http://127.0.0.1:9 \\",
+        "    NO_PROXY=localhost,127.0.0.1,::1 no_proxy=localhost,127.0.0.1,::1 PATH=\"$REC_PATH\" \\",
+        "    UV_CACHE_DIR=/opt/eco-cache/uv UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python UV_FIND_LINKS=/opt/wheels PIP_FIND_LINKS=/opt/wheels \\",
+        f"    MONGOMS_DOWNLOAD_DIR=/root/.cache/mongodb-binaries XDG_DATA_HOME=/_rec/xdg timeout {int(runner_wf_timeout)} /_rec/rs/Runner.Client \\",
+        "    -C /_rec/repo -W \"$_wf_f\" -P ci-runner=-self-hosted --parallel 1 \\",
+        f"    --repository {shlex.quote(row['repository'])} -s GITHUB_TOKEN=ghs_offline_dummy_cwci \"${{LAS_ARGS[@]}}\" \\",
+        "    --local-repository actions/checkout@v4=/_cwci_rt/mirrors/actions/actions__checkout__v4 \\",
+        "    --local-repository actions/upload-artifact@v4=/_cwci_rt/mirrors/actions/actions__upload-artifact__v4 \\",
+        "    --local-repository actions/download-artifact@v4=/_cwci_rt/mirrors/actions/actions__download-artifact__v4 \\",
+        "    --local-repository actions/cache@v4=/_cwci_rt/mirrors/actions/actions__cache__v4 \\",
+        "    --artifact-output-dir /_rec/art --log-output-dir /_rec/logs --runner-directory \"/_rec/run_rescue_${_wf_idx}\" \\",
+        f"    --var system.runner.server.allow_dind={'true' if enable_rec_dood else 'false'} push 2>&1 | tee -a /_rec/rc_out.log",
+        "done",
+        "[ -n \"${LAS_PID:-}\" ] && kill \"$LAS_PID\" 2>/dev/null || true",
+    ])
+    rescue_script = "\n".join(rescue_lines) + "\n"
+    try:
+        subprocess.run(
+            ["docker", "exec", cname, "bash", "-c", rescue_script],
+            stdout=log, stderr=subprocess.STDOUT, check=False,
+            timeout=max(180, int(runner_wf_timeout) * max(1, len(prim_wfs)) + 150),
+        )
+    except subprocess.TimeoutExpired:
+        return False, rc_txt, f"agent_live_rescue_timeout: {reason[:180]}"
+    finally:
+        if enable_rec_dood:
+            _reap_record_service_resources(cname.replace("cwci-rec-", ""), cname)
+
+    rc_log_host = stage_dir / "rc_out.log"
+    subprocess.run(
+        ["docker", "cp", f"{cname}:/_rec/rc_out.log", str(rc_log_host)],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=30,
+    )
+    new_rc_txt = rc_log_host.read_text(encoding="utf-8", errors="replace") if rc_log_host.is_file() else ""
+    if not new_rc_txt.strip() or "Job Completed with Status: Succeeded" not in new_rc_txt:
+        return False, new_rc_txt or rc_txt, f"agent_live_rescue_exhausted ({reason[:160]})"
+
+    all_ok = True
+    for pwf in prim_wfs:
+        pwf_doc = load_workflow((dest / "right" / ".github" / "workflows" / pwf).read_bytes()) if (dest / "right" / ".github" / "workflows" / pwf).is_file() else {}
+        p_disp = str(pwf_doc.get("name") or pwf)
+        seen_ok = any(
+            "Workflow " in ln and "Completed with Status: Succeeded" in ln and (pwf in ln or p_disp in ln)
+            for ln in new_rc_txt.splitlines()
+        )
+        if not seen_ok:
+            all_ok = False
+            break
+    if all_ok:
+        log.write(f"[cwci-agent-rescue] LIVE CONTAINER RESCUE SUCCEEDED for {row.get('repository')}! Proceeding directly to docker commit!\n")
+        log.flush()
+        return True, new_rc_txt, ""
+    return False, new_rc_txt, f"agent_live_rescue_exhausted ({reason[:160]})"
 
 
 def _git_ls_tree(repo_git: Path, sha: str) -> list[str]:
@@ -6171,11 +6684,32 @@ echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitiz
                 out_meta["dropped_sibling_jobs"] = dropped_siblings
                 log.write(f"[cwci-record-once] Auto-dropped failing optional sibling jobs: {dropped_siblings}\n")
             if prim_failed:
+                _rescued_ok, rc_txt, _rescue_fail_reason = _try_agent_live_container_rescue(
+                    cname=cname,
+                    row=row,
+                    dest=dest,
+                    stage_dir=stage_dir,
+                    norm_wf=norm_wf,
+                    rc_txt=rc_txt,
+                    prim_wfs=prim_wfs,
+                    jobs_map=jobs_map,
+                    optional_siblings=optional_siblings,
+                    proxy_url=proxy_url,
+                    no_proxy=no_proxy,
+                    runner_wf_timeout=int(runner_wf_timeout),
+                    enable_rec_dood=enable_rec_dood,
+                    log=log,
+                    out_meta=out_meta,
+                )
+                if _rescued_ok:
+                    prim_failed = False
+                elif _rescue_fail_reason:
+                    err_tail = " | ".join(l.strip() for l in rc_txt.splitlines()[-8:] if l.strip())[:320]
+                    raise PrimaryRecordFailedError(f"{_rescue_fail_reason} | {err_tail}")
+            if prim_failed:
                 if re.search(
-                    r"(?:curl:\s*\((?:6|7|28|35|52|56)\)|SSL_ERROR_SYSCALL|Could not resolve host|"
-                    r"Connection reset by peer|TLS handshake timeout|ECONNRESET|ETIMEDOUT|"
+                    r"(?:SSL_ERROR_SYSCALL|"
                     r"502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout|"
-                    r"Failed to fetch:.*https?://|error sending request for url|"
                     r"An action could not be found at the URI 'http://127\.0\.0\.1:18991/)",
                     rc_txt,
                     re.IGNORECASE,
@@ -10090,6 +10624,30 @@ def build_gha_image(
     if repair_doc.get("extra_apt_packages"):
         eco["apt_packages"] = sorted(_resolve_apt_conflicts(set(eco.get("apt_packages") or []) | set(repair_doc["extra_apt_packages"])))
 
+    _agent_rej, primary_wfs, all_wfs, jobs_map, matrix_pin, _agent_extra_env, _agent_causal_jobs = _run_agent_prebuild_gate(
+        row=row,
+        dest=dest,
+        package=package,
+        fingerprint=fingerprint,
+        wf_texts=wf_texts,
+        primary_wfs=primary_wfs,
+        all_wfs=all_wfs,
+        jobs_map=jobs_map,
+        optional_siblings=optional_siblings,
+        matrix_pin=matrix_pin,
+        historical_fragments=historical_fragments,
+        eco=eco,
+    )
+    if _agent_rej:
+        out = dict(
+            pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
+            recipe="gha-runner", state="filtered_out", gha_prefiltered_v6=True,
+            reason=_agent_rej,
+            updated=time.time(),
+        )
+        save(receipt, out)
+        return out
+
     # Ensure `.github/actions` is extracted into sparse-checked-out `wrong/` and `right/` before normalization
     _ensure_local_actions_extracted(dest / "source.git", row["wrong"], dest / "wrong")
     _ensure_local_actions_extracted(dest / "source.git", row["right"], dest / "right")
@@ -10238,6 +10796,7 @@ def build_gha_image(
             if k in kept_wfs and [j for j in v if j in (jobs_map.get(k) or [])]
         },
         matrix_pin=matrix_pin,
+        agent_causal_jobs=_agent_causal_jobs,
         external_actions=all_discovered_actions,
         historical_fragments=historical_fragments,
         repair_round=int(repair_doc.get("round") or 0),
@@ -10584,6 +11143,9 @@ def build_gha_image(
                         _smoke_tools.add("node")
                     if eco.get("has_uv_sync"):
                         _smoke_tools.add("python")
+                    _merged_extra_env = dict(_agent_extra_env or {})
+                    if isinstance(repair_doc.get("extra_env"), dict):
+                        _merged_extra_env.update(repair_doc["extra_env"])
                     image_id = record_once_freeze_image(
                         row, dest, context, base_tag, tag, kept_wfs, common["gha_jobs"], log,
                         timeout_sec=eff_rc_timeout,
@@ -10591,7 +11153,7 @@ def build_gha_image(
                         matrix_pin=matrix_pin or None,
                         aux_wfs=kept_aux_wfs,
                         optional_siblings=optional_siblings or None,
-                        extra_env=repair_doc.get("extra_env") or None,
+                        extra_env=_merged_extra_env or None,
                         service_image_overrides=svc_overrides or None,
                         out_meta=rec_meta,
                         smoke_tools=_smoke_tools,
@@ -10676,7 +11238,10 @@ def build_gha_image(
             _net_txt = logpath.read_text(encoding="utf-8", errors="replace")[-400000:] if logpath.is_file() else ""
         except OSError:
             pass
-        _rc_pos = _net_txt.rfind("[cwci-record-once] Starting online Runner.Client pass")
+        _rc_pos = max(
+            _net_txt.rfind("[cwci-record-once] Starting online Runner.Client pass"),
+            _net_txt.rfind("[cwci-record-once] Starting airgap-equivalent Runner.Client pass"),
+        )
         _rc_net_txt = _net_txt[_rc_pos:] if _rc_pos >= 0 else _net_txt
         _m_net = ONLINE_NET_FLAKE_RE.search(_rc_net_txt + "\n" + str(exc))
         _m_infra = re.search(
@@ -10684,7 +11249,7 @@ def build_gha_image(
             _net_txt + "\n" + str(exc),
             re.I,
         )
-        if (_m_net or _m_infra) and attempt < 3 and not str(exc).startswith("precommit_"):
+        if (_m_net or _m_infra) and attempt < 3 and not str(exc).startswith(("precommit_", "agent_")):
             _hit_tok = (_m_infra.group(0) if _m_infra else _m_net.group(0))[:80]
             # Proxy jitter or transient host disk/IP exhaustion is not an upstream red right_sha: retry later, staggered.
             retry_doc = dict(
@@ -11011,7 +11576,7 @@ def publish_gha_task(row: dict[str, Any], build: Path, receipt: dict[str, Any], 
                                 _yjobs = _wdoc["jobs"]
                         except Exception:
                             _yjobs = {}
-                    _matched: set[str] = set()
+                    _matched: set[str] = set((receipt.get("agent_causal_jobs") or {}).get(_wfk) or ()) & set(_jl)
                     for _jid in _jl:
                         _jl_s = str(_jid).strip().lower()
                         _jdef = _yjobs.get(_jid) if isinstance(_yjobs, dict) else None

@@ -97,6 +97,17 @@ def ask(prompt, schema):
                 out_file = work / "last_message.json"
                 sub_env = dict(os.environ)
                 sub_env.pop("GODEBUG", None)
+                if not sub_env.get("CODEX_HOME") and not (Path.home() / ".codex" / "auth.json").is_file():
+                    _alt_codex = Path("/mnt/sda/home/jiangty9/.config/codex-jty2")
+                    if (_alt_codex / "auth.json").is_file():
+                        sub_env["CODEX_HOME"] = str(_alt_codex)
+                        if not sub_env.get("HARDCI_MODEL_PROXY") and not sub_env.get("http_proxy"):
+                            sub_env["http_proxy"] = "http://127.0.0.1:18761"
+                            sub_env["https_proxy"] = "http://127.0.0.1:18761"
+                            sub_env["HTTP_PROXY"] = "http://127.0.0.1:18761"
+                            sub_env["HTTPS_PROXY"] = "http://127.0.0.1:18761"
+                        sub_env.pop("ALL_PROXY", None)
+                        sub_env.pop("all_proxy", None)
                 model_proxy = os.environ.get("HARDCI_MODEL_PROXY", "").strip()
                 direct_model = os.environ.get("CWCI_CODEX_DIRECT", "").strip() == "1"
                 proxy_vars = (
