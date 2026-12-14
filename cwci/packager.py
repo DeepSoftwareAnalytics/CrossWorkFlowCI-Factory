@@ -2079,6 +2079,69 @@ def _is_slow_eval_pool_candidate(repo: str, task_dir: Path, jobs_dir: Path, est_
     return est_jobs >= 7 and est_jobs < 900
 
 
+_HEAVY_ML_DEP_RE = re.compile(
+    r"""(?i)(?:^|["'\s,=<>\[])(torch|torchvision|torchaudio|transformers|nemo[-_]toolkit|tensorflow|jaxlib|vllm|deepspeed|flash[-_]attn|triton|bitsandbytes|nvidia[-_]cublas|nvidia[-_]cudnn|cupy|onnxruntime[-_]gpu)(?:["'\s,=<>\]~!;]|$)"""
+)
+
+
+def _has_heavy_ml_deps(bdir: Path, wrong_sha: str = "HEAD") -> bool:
+    """Detect heavy ML/CUDA Python dependencies (torch/transformers/nemo/etc.) that suffer slow builds and low offline wheel conversion."""
+    manifest_names = ("pyproject.toml", "requirements.txt", "requirements-dev.txt", "setup.py", "uv.lock")
+    wdir = bdir / "wrong"
+    if wdir.is_dir():
+        for fn in manifest_names:
+            fp = wdir / fn
+            if fp.is_file():
+                try:
+                    if _HEAVY_ML_DEP_RE.search(fp.read_text(encoding="utf-8", errors="ignore")[:24576]):
+                        return True
+                except OSError:
+                    pass
+        return False
+    sgit = bdir / "source.git"
+    if sgit.is_dir():
+        for fn in manifest_names:
+            try:
+                p = subprocess.run(
+                    ["git", "-C", str(sgit), "show", f"{wrong_sha}:{fn}"],
+                    capture_output=True, text=True, timeout=4,
+                )
+                if p.returncode == 0 and _HEAVY_ML_DEP_RE.search(p.stdout[:24576]):
+                    return True
+            except Exception:
+                pass
+    return False
+
+
+def _collect_eval_repo_health(campaign: Path) -> tuple[dict[str, int], set[str]]:
+    """Return (non_accepted_counts_by_repo_cf, accepted_repos_cf) from campaign evidence & accepted dirs."""
+    accepted_repos: set[str] = set()
+    acc_dir = campaign / "accepted"
+    if acc_dir.is_dir():
+        try:
+            accepted_repos = {p.parent.name.replace("__", "/", 1).casefold() for p in acc_dir.glob("*/*.json")}
+        except OSError:
+            accepted_repos = set()
+    failed_counts: dict[str, int] = {}
+    ev_dir = campaign / "evidence"
+    if ev_dir.is_dir():
+        try:
+            all_adms = list(ev_dir.glob("[!.]*/evaluations/*/admission.json"))
+        except OSError:
+            all_adms = []
+        for adm_p in _distinct_admissions(all_adms):
+            try:
+                adm_d = read(adm_p)
+                st = str(adm_d.get("status") or "")
+                if st and st not in ("accepted", "evaluating"):
+                    rk = str(adm_d.get("repository") or "").casefold()
+                    if rk:
+                        failed_counts[rk] = failed_counts.get(rk, 0) + 1
+            except Exception:
+                pass
+    return failed_counts, accepted_repos
+
+
 def _has_sibling_image_ready(repo: str) -> bool:
     """Fast check whether this repository already has a warm `image_ready` or published `harbor_tasks` build."""
     repo_cf = str(repo or "").strip().casefold()
@@ -2650,6 +2713,11 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                 pending_rows.append((row, key, stamp, _estimate_jobs(dest, package, row), status.get("state") == "unsupported", is_rework))
             if proxy_guard.error or (pending_rows and len(running) < effective_workers):
                 proxy_guard.check()
+            eval_fail_repo_counts, eval_accepted_repos = (
+                _collect_eval_repo_health(STORE / "campaign-100")
+                if pending_rows
+                else ({}, set())
+            )
             while not proxy_guard.paused and len(running) < effective_workers and pending_rows:
                 # Dual-Pool Build Scheduler (`v917`):
                 #   - Main force (`effective_workers - max_heavy_compile` slots): Fast-Env High-Difficulty builds
@@ -2833,12 +2901,17 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                                 _has_rs_b = "Cargo.toml" in _ls
                             except Exception:
                                 pass
-                        # Tier 0: Warm-sibling proven repos OR pure Go / pure Python (zero JS frontend mud)
+                        # Tier 0: Warm-sibling proven repos OR pure Go / pure Python (zero JS frontend mud, no heavy ML)
                         # Tier 1: Go/Python with auxiliary JS OR light standalone TS/Node
                         # Tier 2: pnpm / heavier JS
+                        # Tier 3: heavy ML/CUDA Python repos (torch/transformers/nemo/etc.) deprioritized behind clean fast repos
+                        _has_ml_b = _has_heavy_ml_deps(dest_for_sig, str(r.get("wrong", "HEAD"))) if _has_gp_b else False
                         sibling_ready_cache[_eco_key] = (
-                            0 if (has_warm_sib or (_has_gp_b and not _has_js_b))
-                            else (1 if (_has_gp_b or not _has_pnpm_b) else 2)
+                            3 if _has_ml_b
+                            else (
+                                0 if (has_warm_sib or (_has_gp_b and not _has_js_b))
+                                else (1 if (_has_gp_b or not _has_pnpm_b) else 2)
+                            )
                         )
                     build_eco_tier = sibling_ready_cache[_eco_key] if prio_gpr else 0
                     in_own_shard = pair_in_runtime_shard(r, hard_policy)
@@ -2864,8 +2937,17 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                     )
                     eff_kickoff = -500 if is_salvage_fast else int(r.get("kickoff_priority", 1000) or 1000)
                     is_rescue_priority = eff_kickoff < 0
+                    is_repo_eval_cooldown = (
+                        not is_rescue_priority
+                        and not is_proven_zero
+                        and repo_name.casefold() not in eval_accepted_repos
+                        and eval_fail_repo_counts.get(repo_name.casefold(), 0) >= 2
+                    )
+                    is_heavy_ml_dep = (not is_rescue_priority) and (build_eco_tier >= 3)
                     is_light_000_front = (
                         not is_heavy
+                        and not is_repo_eval_cooldown
+                        and not is_heavy_ml_dep
                         and build_eco_tier <= 1
                         and (priority_000_ladder <= 3 or is_pure_000 or is_proven_zero or is_fast_000_gene)
                     )
@@ -2873,6 +2955,8 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                         active_repos.get(repo_name, 0) >= repo_cap,
                         not is_rescue_priority,
                         eff_kickoff if is_rescue_priority else 0,
+                        is_repo_eval_cooldown,
+                        is_heavy_ml_dep,
                         not in_own_shard and not is_rescue_priority,
                         bool(item[5]),
                         not is_rescue_priority and not is_light_000_front,
@@ -3995,6 +4079,9 @@ def _run_direct_gha_verifier_trial(
         "def _patched(*a, **kw):\n"
         "    kw[\"parallel\"] = min(int(kw.get(\"parallel\", 2) or 2), int(os.environ.get(\"CWCI_GHA_AIRGAP_PARALLEL\", \"2\") or 2))\n"
         "    res = _orig(*a, **kw)\n"
+        "    if (not res.all_passed and not res.timed_out and int(kw.get(\"parallel\", 1) or 1) > 1 "
+        "and (\"EADDRINUSE\" in (res.raw_log or \"\") or \"address already in use\" in (res.raw_log or \"\").lower())):\n"
+        "        _kw1 = dict(kw); _kw1[\"parallel\"] = 1; res = _orig(*a, **_kw1)\n"
         "    if (not res.all_passed and not res.timed_out and res.exit_code in (-6, 134) and res.job_outcomes and res.workflow_outcomes "
         "and any(\"Completed with Status: Succeeded\" in j for j in res.job_outcomes) "
         "and all(\"Completed with Status: Succeeded\" in w for w in res.workflow_outcomes) "
@@ -4833,7 +4920,9 @@ def run_eval_queue(cli, follow, workers=6):
                         has_pnpm, _ = _classify_repo_build_fs(bdir, wrong_s or "HEAD")
                         stp = bdir / "workflow-build" / "status.json"
                         tools = set((((read(stp) if stp.is_file() else {}).get("ecosystems") or {}).get("tools") or {}).keys())
-                        if has_pnpm:
+                        if _has_heavy_ml_deps(bdir, wrong_s or "HEAD"):
+                            tier = 3
+                        elif has_pnpm:
                             tier = 2
                         elif ("go" in tools or "python" in tools) and "node" not in tools:
                             tier = 0
@@ -4923,6 +5012,8 @@ def run_eval_queue(cli, follow, workers=6):
                     not _sibling_started(item),
                     task_priorities.get(item[2], 1000) > -500,
                     task_priorities.get(item[2], 1000) if task_priorities.get(item[2], 1000) <= -500 else 0,
+                    failed_repo_counts.get(item[0].casefold(), 0) >= 2 and item[0].casefold() not in accepted_repos and item[0].casefold() not in proven_zero_set,
+                    _eval_eco_tier(Path(item[4])) >= 3,
                     _small_000_eval_rank(Path(item[4])) if small_first else 0,
                     _eval_eco_tier(Path(item[4])),
                     task_priorities.get(item[2], 1000) >= 0,

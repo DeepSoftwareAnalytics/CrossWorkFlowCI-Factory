@@ -4391,6 +4391,85 @@ jobs:
             )
         )
 
+    def test_v1051_conversion_levers_1_2_3(self) -> None:
+        from cwci import gha_packager, packager
+
+        # 1A: Go toolchain upgrade deterministic repair on `go.work requires go >= 1.27.1`
+        apts, cmds, reason = gha_packager._deterministic_missing_dep_repair(
+            "go: ../go.work requires go >= 1.27.1 (running go 1.26.11; GOTOOLCHAIN=local)\n"
+        )
+        self.assertIn("go:toolchain-upgrade:1.27.1", reason)
+        self.assertTrue(any("go${_gv}.linux-amd64.tar.gz" in c and "1.27.1" in c for c in cmds))
+
+        # 1B: External composite action `actions/setup-node` offline download failure
+        apts, cmds, reason = gha_packager._deterministic_missing_dep_repair(
+            "Run tanstack/config/.github/setup@abc\nAttempting to download 24.8.0...\n"
+            "Falling back to download directly from Node\ngetaddrinfo EAI_AGAIN nodejs.org\n"
+        )
+        self.assertIn("node:hostedtoolcache:24.8.0", reason)
+        self.assertTrue(any("/opt/hostedtoolcache/node/${_nv}/x64" in c and "24.8.0" in c for c in cmds))
+
+        # 1C: uv split-marker `needs to be downloaded from a registry` + uv-locks seeding
+        apts, cmds, reason = gha_packager._deterministic_missing_dep_repair(
+            "error: No solution found when resolving dependencies for split (markers: python_full_version >= '3.15'):\n"
+            "  Because nemo-toolkit==0.8 needs to be downloaded from a registry, we can conclude that all versions fail.\n"
+        )
+        self.assertIn("uv:offline-frozen+wheel-sync", reason)
+        self.assertTrue(any("nemo-toolkit==0.8" in c and "/opt/eco-cache/uv-locks" in c for c in cmds))
+
+        # 1D: Go test `read_key=EACCES` + env dump `NPM_CONFIG_CACHE=/opt/npm-cache` MUST NOT trigger npm EACCES repair
+        apts, cmds, reason = gha_packager._deterministic_missing_dep_repair(
+            "  NPM_CONFIG_CACHE: /opt/npm-cache\n"
+            "--- FAIL: TestRunDirRoot\n  rundir_root_linux_test.go:457: read_key=EACCES\n"
+        )
+        self.assertNotIn("npm:cache-permissions-eacces", reason)
+        # Real npm EACCES on same line STILL triggers
+        apts, cmds, reason = gha_packager._deterministic_missing_dep_repair(
+            "npm error code EACCES\nnpm error syscall open /opt/npm-cache/_cacache\n"
+        )
+        self.assertIn("npm:cache-permissions-eacces", reason)
+
+        # 1E: EADDRINUSE auto-serial parallel=1 retry present in both verifier wrappers
+        gp_src = (Path(__file__).resolve().parents[1] / "cwci" / "gha_packager.py").read_text(encoding="utf-8")
+        pkg_src = (Path(__file__).resolve().parents[1] / "cwci" / "packager.py").read_text(encoding="utf-8")
+        self.assertIn("EADDRINUSE", gp_src)
+        self.assertIn('kw_serial["parallel"] = 1', gp_src)
+        self.assertIn("EADDRINUSE", pkg_src)
+        self.assertIn(r'_kw1[\"parallel\"] = 1', pkg_src)
+
+        # 2A: Pure business test assertion early-stop vs real env errors
+        self.assertTrue(
+            gha_packager._is_pure_business_test_failure(
+                "FAILED tests/test_calc.py::test_edge - AssertionError: assert 1 == 2\n"
+                "1 failed, 99 passed in 3.21s\n"
+            )
+        )
+        self.assertTrue(
+            gha_packager._is_pure_business_test_failure(
+                "test result: FAILED. 5194 passed; 1 failed; 0 ignored\n"
+                "assertion `left == right` failed\n"
+            )
+        )
+        self.assertFalse(
+            gha_packager._is_pure_business_test_failure(
+                "ModuleNotFoundError: No module named 'twine'\n1 failed, 10 passed\nAssertionError\n"
+            )
+        )
+        self.assertFalse(
+            gha_packager._is_pure_business_test_failure(
+                "Error: listen EADDRINUSE: address already in use ::1:9464\n1 failed, 20 passed\n"
+            )
+        )
+
+        # 3: Heavy ML dependency detector
+        with tempfile.TemporaryDirectory() as td:
+            bdir = Path(td)
+            (bdir / "wrong").mkdir()
+            (bdir / "wrong" / "pyproject.toml").write_text('[project]\ndependencies = ["fastapi>=0.110", "pydantic"]\n')
+            self.assertFalse(packager._has_heavy_ml_deps(bdir))
+            (bdir / "wrong" / "pyproject.toml").write_text('[project]\ndependencies = ["torch==2.6.0", "numpy"]\n')
+            self.assertTrue(packager._has_heavy_ml_deps(bdir))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -449,6 +449,15 @@ def _patched_run(*a, **kw):
     if (
         not res.all_passed
         and not res.timed_out
+        and int(kw.get("parallel", 1) or 1) > 1
+        and ("EADDRINUSE" in (res.raw_log or "") or "address already in use" in (res.raw_log or "").lower())
+    ):
+        kw_serial = dict(kw)
+        kw_serial["parallel"] = 1
+        res = _orig_run(*a, **kw_serial)
+    if (
+        not res.all_passed
+        and not res.timed_out
         and res.exit_code in (-6, 134)
         and res.job_outcomes
         and res.workflow_outcomes
@@ -1487,11 +1496,35 @@ def detect_repo_ecosystems(
 
     if has_go:
         go_ver = None
-        if "go.mod" in fset:
-            gm = _git_show_text(repo_git, sha, "go.mod", 4096)
-            m = re.search(r"^go\s+(\d+\.\d+)", gm, re.M)
+        go_vers_found: list[tuple[tuple[int, int, int], str]] = []
+        go_manifest_candidates: list[str] = []
+        for _gmf in ("go.work", "go.mod"):
+            if _gmf in fset:
+                go_manifest_candidates.append(_gmf)
+        for _gf in sorted(fset):
+            if _gf in go_manifest_candidates:
+                continue
+            if (
+                (_gf.endswith("/go.mod") or _gf.endswith("/go.work"))
+                and "/vendor/" not in f"/{_gf}"
+                and "/testdata/" not in f"/{_gf}"
+                and "/node_modules/" not in f"/{_gf}"
+            ):
+                go_manifest_candidates.append(_gf)
+                if len(go_manifest_candidates) >= 10:
+                    break
+        for _gmf in go_manifest_candidates:
+            gm = _git_show_text(repo_git, sha, _gmf, 4096)
+            m = re.search(r"^go\s+(\d+\.\d+(?:\.\d+)?)", gm, re.M)
             if m:
-                go_ver = m.group(1)
+                _vstr = m.group(1)
+                _vparts = [int(x) for x in _vstr.split(".")]
+                while len(_vparts) < 3:
+                    _vparts.append(0)
+                go_vers_found.append(((_vparts[0], _vparts[1], _vparts[2]), f"{_vparts[0]}.{_vparts[1]}"))
+        if go_vers_found:
+            go_vers_found.sort(key=lambda x: x[0])
+            go_ver = go_vers_found[-1][1]
         m_wf = re.search(r"go-version:\s*['\"]?(\d+\.\d+)", wf_blob)
         if not go_ver and m_wf:
             go_ver = m_wf.group(1)
@@ -9419,7 +9452,10 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         uv_missing_sol = sorted(
             {
                 m.group(1)
-                for m in re.finditer(r"Because ([A-Za-z0-9_.-]+(?:\[[A-Za-z0-9_,.-]+\])?) was not found in the cache", ci_log)
+                for m in re.finditer(
+                    r"Because ([A-Za-z0-9_.-]+(?:==[^\s,]+)?(?:\[[A-Za-z0-9_,.-]+\])?) (?:was not found in the cache|needs to be downloaded from a registry)",
+                    ci_log,
+                )
                 if m.group(1).lower() not in ("only", "the", "no", "there")
             }
         )[:16]
@@ -9435,9 +9471,18 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
                 f"rm -rf /tmp/_uv_sol_t && mkdir -p /tmp/_uv_sol_t; done; rm -rf /tmp/_uv_sol_t"
             )
         uv_frozen_cmd = (
-            "mkdir -p /opt/eco-cache/uv /opt/wheels /root/.cache && ln -sfn /opt/eco-cache/uv /root/.cache/uv && "
+            "mkdir -p /opt/eco-cache/uv /opt/eco-cache/uv-locks /opt/wheels /root/.cache && ln -sfn /opt/eco-cache/uv /root/.cache/uv && "
             "for _ul in $(find /tmp/inc_work -maxdepth 4 \\( -name uv.lock -o -name pyproject.toml \\) -not -path '*/node_modules/*' 2>/dev/null | sort | head -n 6); do "
-            "(cd \"$(dirname \"$_ul\")\" && (UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 180 uv sync --all-packages --all-extras --all-groups --no-install-project || "
+            "_udir=\"$(dirname \"$_ul\")\"; "
+            "(cd \"$_udir\" && ("
+            "if [ ! -f uv.lock ] && [ -f pyproject.toml ]; then "
+            "UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 120 uv lock || true; "
+            "if [ -f uv.lock ]; then "
+            "_psh=$(sha256sum pyproject.toml 2>/dev/null | awk '{print substr($1,1,12)}'); "
+            "[ -n \"$_psh\" ] && cp -f uv.lock \"/opt/eco-cache/uv-locks/${_psh}.lock\" || true; "
+            "cp -f uv.lock /opt/eco-cache/uv-locks/default.lock || true; fi; fi; "
+            "UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 180 uv sync --all-packages --all-extras --all-groups --no-install-project || "
+            "UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 180 uv sync --group dev --no-install-project || "
             "UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 180 uv sync || true); "
             "if [ -f pyproject.toml ]; then "
             "_extras=$(python3 -c 'import tomllib; d=tomllib.load(open(\"pyproject.toml\",\"rb\")); ex=list((d.get(\"project\") or {}).get(\"optional-dependencies\") or {}); print(\",\".join(ex))' 2>/dev/null || true); "
@@ -9445,13 +9490,18 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
             "_upb=$(command -v \"$_upy\" 2>/dev/null || echo \"$_upy\"); [ -x \"$_upb\" ] || continue; "
             "if [ -n \"$_extras\" ]; then UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 120 uv pip install --python \"$_upb\" --target /tmp/_uv_opt_t \".[$_extras]\" --no-deps || "
             "UV_OFFLINE=0 PIP_NO_INDEX=0 UV_CACHE_DIR=/opt/eco-cache/uv timeout 120 uv pip install --python \"$_upb\" --target /tmp/_uv_opt_t \".[$_extras]\" || true; rm -rf /tmp/_uv_opt_t; fi; "
-            "done; fi) && rm -rf \"$(dirname \"$_ul\")/.venv\" 2>/dev/null || true; done"
+            "done; fi) && rm -rf \"$_udir/.venv\" 2>/dev/null || true; done"
             + uv_sol_extra_sh +
             " && if [ -x /usr/local/bin/uv ] && [ ! -e /usr/local/bin/uv.cwci-real ] && [ \"$(head -c 2 /usr/local/bin/uv 2>/dev/null || true)\" != \"#!\" ]; then "
             "mv /usr/local/bin/uv /usr/local/bin/uv.cwci-real; fi && "
             "if [ -x /usr/local/bin/uv.cwci-real ]; then "
             "printf '#!/bin/sh\\nif [ \"${UV_OFFLINE:-}\" = \"1\" ]; then export UV_FIND_LINKS=\"${UV_FIND_LINKS:-/opt/wheels}\" UV_CACHE_DIR=\"${UV_CACHE_DIR:-/opt/eco-cache/uv}\"; "
-            "case \" $* \" in *\" sync \"*|*\" run \"*) if [ -f uv.lock ] || [ -f ../uv.lock ] || [ -f ../../uv.lock ]; then export UV_FROZEN=\"${UV_FROZEN:-1}\"; else unset UV_FROZEN; fi ;; esac; fi\\n"
+            "case \" $* \" in *\" sync \"*|*\" run \"*) "
+            "if [ ! -f uv.lock ] && [ -f pyproject.toml ] && [ -d /opt/eco-cache/uv-locks ]; then "
+            "_psh=$(sha256sum pyproject.toml 2>/dev/null | awk \"{print substr(\\$1,1,12)}\"); "
+            "if [ -n \"$_psh\" ] && [ -f \"/opt/eco-cache/uv-locks/${_psh}.lock\" ]; then cp -f \"/opt/eco-cache/uv-locks/${_psh}.lock\" uv.lock; "
+            "elif [ -f /opt/eco-cache/uv-locks/default.lock ]; then cp -f /opt/eco-cache/uv-locks/default.lock uv.lock; fi; fi; "
+            "if [ -f uv.lock ] || [ -f ../uv.lock ] || [ -f ../../uv.lock ]; then export UV_FROZEN=\"${UV_FROZEN:-1}\"; else unset UV_FROZEN; fi ;; esac; fi\\n"
             "exec /usr/local/bin/uv.cwci-real \"$@\"\\n' > /usr/local/bin/uv && chmod 755 /usr/local/bin/uv; fi"
         )
         if uv_frozen_cmd not in cmds:
@@ -9893,7 +9943,10 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         for m in re.finditer(r"only has wheels with the following Python ABI tags?:\s*`?cp3(\d{1,2})`?", ci_log)
         if 9 <= int(m.group(1).strip()) <= 14
     })
-    if "npm error code EACCES" in ci_log or ("/opt/npm-cache" in ci_log and "EACCES" in ci_log):
+    if "npm error code EACCES" in ci_log or any(
+        ("/opt/npm-cache" in _ln or "npm" in _ln.lower()) and "EACCES" in _ln
+        for _ln in ci_log.splitlines()
+    ):
         npm_perm_cmd = (
             "mkdir -p -m 0777 /opt/npm-cache/_logs /root/.npm 2>/dev/null || true; "
             "for _cd in /opt/npm-cache /root/.npm /opt/wheels /opt/eco-cache; do "
@@ -9906,6 +9959,63 @@ def _deterministic_missing_dep_repair(ci_log: str) -> tuple[list[str], list[str]
         if npm_perm_cmd not in cmds:
             cmds.append(npm_perm_cmd)
             reasons.append("npm:cache-permissions-eacces")
+    # v1051 Bug A1: `go.work` / `go.mod` requires a newer Go toolchain than installed (GOTOOLCHAIN=local)
+    go_req_vers = sorted(
+        {
+            m.group(1)
+            for m in re.finditer(r"requires go >=\s*(\d+\.\d+(?:\.\d+)?)", ci_log)
+        },
+        key=lambda v: tuple(int(p) for p in (v.split(".") + ["0", "0"])[:3]),
+    )
+    if go_req_vers:
+        req_gv = go_req_vers[-1]
+        gv_q = shlex.quote(req_gv)
+        go_upgrade_cmd = (
+            f"_gv={gv_q}; _gurl1=\"https://go.dev/dl/go${{_gv}}.linux-amd64.tar.gz\"; "
+            f"_gurl2=\"https://golang.google.cn/dl/go${{_gv}}.linux-amd64.tar.gz\"; "
+            f"rm -f /tmp/cwci_go.tgz && "
+            f"(curl -fsSL --retry 2 --max-time 120 \"$_gurl1\" -o /tmp/cwci_go.tgz || "
+            f"curl -fsSL --retry 2 --max-time 120 \"$_gurl2\" -o /tmp/cwci_go.tgz) && "
+            f"rm -rf /usr/local/go && tar -C /usr/local -xzf /tmp/cwci_go.tgz && rm -f /tmp/cwci_go.tgz && "
+            f"mkdir -p \"/opt/hostedtoolcache/go/${{_gv}}\" && "
+            f"ln -sfn /usr/local/go \"/opt/hostedtoolcache/go/${{_gv}}/x64\" && "
+            f"touch \"/opt/hostedtoolcache/go/${{_gv}}/x64.complete\" && "
+            f"/usr/local/go/bin/go version"
+        )
+        if go_upgrade_cmd not in cmds:
+            cmds.append(go_upgrade_cmd)
+            reasons.append(f"go:toolchain-upgrade:{req_gv}")
+    # v1051 Bug A2: external composite action runs `actions/setup-node` offline and tries to download Node X.Y.Z
+    if (
+        "Falling back to download directly from Node" in ci_log
+        or ("Attempting to download " in ci_log and ("nodejs.org" in ci_log or "EAI_AGAIN" in ci_log))
+    ):
+        req_node_vers = sorted(
+            {
+                m.group(1)
+                for m in re.finditer(r"Attempting to download (\d+\.\d+\.\d+)\b", ci_log)
+            }
+        )[:4]
+        if req_node_vers:
+            q_nvs = " ".join(shlex.quote(v) for v in req_node_vers)
+            node_tc_cmd = (
+                f"for _nv in {q_nvs}; do "
+                f"_dst=\"/opt/hostedtoolcache/node/${{_nv}}/x64\"; "
+                f"if [ ! -x \"$_dst/bin/node\" ]; then "
+                f"mkdir -p \"$_dst\"; rm -f /tmp/cwci_node.tar.xz; "
+                f"if (curl -fsSL --retry 2 --max-time 120 \"https://nodejs.org/dist/v${{_nv}}/node-v${{_nv}}-linux-x64.tar.xz\" -o /tmp/cwci_node.tar.xz || "
+                f"curl -fsSL --retry 2 --max-time 120 \"https://npmmirror.com/mirrors/node/v${{_nv}}/node-v${{_nv}}-linux-x64.tar.xz\" -o /tmp/cwci_node.tar.xz); then "
+                f"tar -C \"$_dst\" --strip-components=1 -xJf /tmp/cwci_node.tar.xz && rm -f /tmp/cwci_node.tar.xz; "
+                f"else _ex=$(command -v node 2>/dev/null || ls /opt/hostedtoolcache/node/*/*/bin/node /usr/local/bin/node /usr/bin/node 2>/dev/null | head -n 1 || true); "
+                f"if [ -n \"$_ex\" ]; then _ep=$(dirname \"$(dirname \"$_ex\")\"); rm -rf \"$_dst\" && ln -sfn \"$_ep\" \"$_dst\"; fi; fi; "
+                f"fi; "
+                f"touch \"/opt/hostedtoolcache/node/${{_nv}}/x64.complete\"; "
+                f"mkdir -p \"/__t/node/${{_nv}}\" && ln -sfn \"$_dst\" \"/__t/node/${{_nv}}/x64\" && touch \"/__t/node/${{_nv}}/x64.complete\"; "
+                f"done"
+            )
+            if node_tc_cmd not in cmds:
+                cmds.append(node_tc_cmd)
+                reasons.append("node:hostedtoolcache:" + ",".join(req_node_vers))
     if missing_uv_interps:
         uv_py_vers = " ".join(shlex.quote(v) for v in missing_uv_interps)
         uv_interp_cmd = (
@@ -10315,6 +10425,50 @@ def _agent_eval_hot_repair_plan(
     return "repairable", apt_pkgs, cmds[:8], safe_env, f"agent_eval_rescue: {reason[:160]}"
 
 
+_ENV_FAILURE_MARKER_RE = re.compile(
+    r"(?:ModuleNotFoundError|ImportError|No matching distribution|not found in the cache|"
+    r"needs to be downloaded from a registry|EAI_AGAIN|ENOTCACHED|ETIMEDOUT|ECONNREFUSED|"
+    r"Temporary failure in name resolution|Could not resolve host|command not found|"
+    r"No such file or directory|cannot find -l|requires go >=|EADDRINUSE|address already in use|"
+    r"permission denied|EACCES|Failed to download|unable to access 'https://|"
+    r"ConnectionRefusedError|could not connect to server|OperationalError|"
+    r"FileNotFoundError|No module named|Cannot find module|Cannot find package|"
+    r"could not find crate|failed to select a version|failed to get `|"
+    r"Falling back to download directly from Node|No solution found when resolving dependencies|"
+    r"Killed|Out of memory|timed out)",
+    re.IGNORECASE,
+)
+
+_PURE_TEST_PASSED_AND_FAILED_RE = re.compile(
+    r"(?:"
+    r"\b[1-9]\d*\s+failed,\s*[1-9]\d*\s+passed\b"
+    r"|\b[1-9]\d*\s+passed,\s*[1-9]\d*\s+failed\b"
+    r"|test result:\s*FAILED\.\s*[1-9]\d*\s+passed;\s*[1-9]\d*\s+failed"
+    r"|Tests\s+[1-9]\d*\s+failed\s*\|\s*[1-9]\d*\s+passed"
+    r"|Tests:\s*[1-9]\d*\s+failed,\s*[1-9]\d*\s+passed"
+    r")",
+    re.IGNORECASE,
+)
+
+_PURE_ASSERTION_RE = re.compile(
+    r"(?:AssertionError|Assertion failed|assert\s+.+\s*(?:==|!=|in|is)|expected .+ to (?:be|equal|deeply equal)|"
+    r"assertion `left == right` failed|assertion failed:|--- FAIL:\s+Test)",
+)
+
+
+def _is_pure_business_test_failure(ci_log: str) -> bool:
+    """Return True when tests ran cleanly (both passes and assertion failures) with zero env/infra error markers."""
+    if not ci_log:
+        return False
+    if _ENV_FAILURE_MARKER_RE.search(ci_log):
+        return False
+    if _PURE_TEST_PASSED_AND_FAILED_RE.search(ci_log) and _PURE_ASSERTION_RE.search(ci_log):
+        return True
+    if "--- FAIL: Test" in ci_log and "--- PASS: Test" in ci_log:
+        return True
+    return False
+
+
 def try_inline_eval_hot_repair(
     task_dir: Path, side: str, trial_dir: Path, jobs: Path, *, trial_started_at: float = 0.0,
 ) -> bool:
@@ -10396,6 +10550,22 @@ def try_inline_eval_hot_repair(
         det_sig = hashlib.sha256(json.dumps({"apts": apts, "cmds": cmds, "env": extra_env}, sort_keys=True).encode()).hexdigest()[:16]
         det_already_tried = bool(apts or cmds or extra_env) and any(r.get("sig") == det_sig for r in rounds)
         if (not apts and not cmds and not extra_env) or det_already_tried:
+            if (
+                not rounds
+                and not apts
+                and not cmds
+                and not extra_env
+                and os.environ.get("CWCI_HOT_REPAIR_EARLY_STOP_BUSINESS", "1").strip().lower() not in ("0", "false", "no")
+                and _is_pure_business_test_failure(ci_log)
+            ):
+                try:
+                    with (jobs / (side + ".log")).open("a", encoding="utf-8") as log_f:
+                        log_f.write(
+                            f"[cwci-inline-hot-repair] early-stop: side={side} pure business test assertion failure (0 env markers)\n"
+                        )
+                except OSError:
+                    pass
+                return False
             ag_verdict, apts, cmds, extra_env, reason = _agent_eval_hot_repair_plan(
                 repo=repo, wrong=wrong, right=right, side=side, ci_log=ci_log, build_dir=build_dir, prev_rounds=rounds,
             )
