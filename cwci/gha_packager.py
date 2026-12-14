@@ -1186,8 +1186,7 @@ def _try_agent_live_container_rescue(
         "  [ -f \"$_wf_f\" ] || continue",
         "  _wf_idx=$((_wf_idx + 1))",
         "  rm -rf \"/_rec/run_rescue_${_wf_idx}\"",
-        "  env -u ALL_PROXY -u all_proxy -u npm_config_proxy -u npm_config_https_proxy -u NPM_CONFIG_PROXY -u NPM_CONFIG_HTTPS_PROXY -u JAVA_TOOL_OPTIONS \\",
-        "    http_proxy=http://127.0.0.1:9 https_proxy=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9 all_proxy=http://127.0.0.1:9 \\",
+        "  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy -u npm_config_proxy -u npm_config_https_proxy -u NPM_CONFIG_PROXY -u NPM_CONFIG_HTTPS_PROXY -u JAVA_TOOL_OPTIONS \\",
         "    NO_PROXY=\"$_LOCAL_NP\" no_proxy=\"$_LOCAL_NP\" PATH=\"$REC_PATH\" \\",
         "    CARGO_NET_OFFLINE=true NPM_CONFIG_OFFLINE=true npm_config_offline=true npm_config_prefer_offline=true PNPM_CONFIG_OFFLINE=true pnpm_config_offline=true YARN_ENABLE_NETWORK=false \\",
         "    UV_OFFLINE=1 PIP_NO_INDEX=1 GOPROXY=file:///go/pkg/mod/cache/download GOSUMDB=off GOTOOLCHAIN=local \\",
@@ -6446,8 +6445,7 @@ CWCI_P2_CURL
     [ -f "$_wf_f" ] || continue
     _wf_idx=$((_wf_idx + 1))
     mkdir -p /root/.cache/mongodb-binaries
-    env -u ALL_PROXY -u all_proxy -u npm_config_proxy -u npm_config_https_proxy -u NPM_CONFIG_PROXY -u NPM_CONFIG_HTTPS_PROXY -u JAVA_TOOL_OPTIONS \\
-      http_proxy=http://127.0.0.1:9 https_proxy=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9 all_proxy=http://127.0.0.1:9 \\
+    env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy -u npm_config_proxy -u npm_config_https_proxy -u NPM_CONFIG_PROXY -u NPM_CONFIG_HTTPS_PROXY -u JAVA_TOOL_OPTIONS \\
       NO_PROXY="$_LOCAL_NP" no_proxy="$_LOCAL_NP" PATH="$REC_PATH" \\
       UV_CACHE_DIR=/opt/eco-cache/uv UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python UV_FIND_LINKS=/opt/wheels PIP_FIND_LINKS=/opt/wheels \\
       MONGOMS_DOWNLOAD_DIR=/root/.cache/mongodb-binaries XDG_DATA_HOME=/_rec/xdg timeout {int(runner_wf_timeout)} /_rec/rs/Runner.Client \\
@@ -6619,7 +6617,7 @@ for bindir in /opt/cwci-toolcache/*/*/*/bin /opt/cwci-toolcache/*/*/bin /opt/cwc
 done
 mkdir -p -m 0777 /opt/npm-cache/_logs 2>/dev/null || true
 for _nrcf in /root/.npmrc /etc/npmrc; do
-  [ -f "$_nrcf" ] && sed -i '/npmmirror\.com/d' "$_nrcf" 2>/dev/null || true
+  [ -f "$_nrcf" ] && sed -i '/npmmirror\\.com/d' "$_nrcf" 2>/dev/null || true
 done
 chown -R 0:0 /opt/npm-cache 2>/dev/null || true
 chmod -R a+rwX /opt/npm-cache /opt/wheels /opt/eco-cache /root/.cache/pnpm 2>/dev/null || true
@@ -6773,6 +6771,7 @@ echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitiz
                 if re.search(
                     r"(?:SSL_ERROR_SYSCALL|"
                     r"502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout|"
+                    r"Failed to auto-configure actions runner|"
                     r"An action could not be found at the URI 'http://127\.0\.0\.1:18991/)",
                     rc_txt,
                     re.IGNORECASE,
@@ -6894,8 +6893,7 @@ for _wf_f in /_rec/wrong_norm_wf/*.yml /_rec/wrong_norm_wf/*.yaml; do
   [ -f "$_wf_f" ] || continue
   _wg_idx=$((_wg_idx + 1))
   mkdir -p /tmp/_cwci_gh_home
-  env -u JAVA_TOOL_OPTIONS HOME=/tmp/_cwci_gh_home \\
-    http_proxy=http://127.0.0.1:9 https_proxy=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9 \\
+  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy -u npm_config_proxy -u npm_config_https_proxy -u NPM_CONFIG_PROXY -u NPM_CONFIG_HTTPS_PROXY -u JAVA_TOOL_OPTIONS HOME=/tmp/_cwci_gh_home \\
     NO_PROXY="$_LOCAL_NP" no_proxy="$_LOCAL_NP" \\
     PATH="$REC_PATH" XDG_CACHE_HOME=/root/.cache XDG_DATA_HOME=/root/.local/share UV_CACHE_DIR=/opt/eco-cache/uv UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python \\
     CARGO_NET_OFFLINE=true NPM_CONFIG_OFFLINE=true npm_config_prefer_offline=true \\
@@ -7017,8 +7015,7 @@ for _wf_f in /_rec/wrong_norm_wf/*.yml /_rec/wrong_norm_wf/*.yaml; do
   [ -f "$_wf_f" ] || continue
   _cf_idx=$((_cf_idx + 1))
   mkdir -p /tmp/_cwci_gh_home
-  env -u JAVA_TOOL_OPTIONS HOME=/tmp/_cwci_gh_home \\
-    http_proxy=http://127.0.0.1:9 https_proxy=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9 \\
+  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy -u npm_config_proxy -u npm_config_https_proxy -u NPM_CONFIG_PROXY -u NPM_CONFIG_HTTPS_PROXY -u JAVA_TOOL_OPTIONS HOME=/tmp/_cwci_gh_home \\
     NO_PROXY="$_LOCAL_NP" no_proxy="$_LOCAL_NP" \\
     PATH="$REC_PATH" XDG_CACHE_HOME=/root/.cache XDG_DATA_HOME=/root/.local/share UV_CACHE_DIR=/opt/eco-cache/uv UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python \\
     CARGO_NET_OFFLINE=true NPM_CONFIG_OFFLINE=true npm_config_prefer_offline=true \\
@@ -7206,8 +7203,7 @@ for _wf_f in /_rec/wrong_norm_wf/*.yml /_rec/wrong_norm_wf/*.yaml; do
   [ -f "$_wf_f" ] || continue
   _rg_idx=$((_rg_idx + 1))
   mkdir -p /tmp/_cwci_gh_home
-  env -u JAVA_TOOL_OPTIONS HOME=/tmp/_cwci_gh_home \\
-    http_proxy=http://127.0.0.1:9 https_proxy=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9 \\
+  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy -u npm_config_proxy -u npm_config_https_proxy -u NPM_CONFIG_PROXY -u NPM_CONFIG_HTTPS_PROXY -u JAVA_TOOL_OPTIONS HOME=/tmp/_cwci_gh_home \\
     NO_PROXY="$_LOCAL_NP" no_proxy="$_LOCAL_NP" \\
     PATH="$REC_PATH" XDG_CACHE_HOME=/root/.cache XDG_DATA_HOME=/root/.local/share UV_CACHE_DIR=/opt/eco-cache/uv UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python \\
     CARGO_NET_OFFLINE=true NPM_CONFIG_OFFLINE=true npm_config_prefer_offline=true \\
