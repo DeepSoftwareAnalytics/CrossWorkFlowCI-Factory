@@ -219,7 +219,11 @@ def _patched_helpers(sw):
         "  if [ \"$_top\" != \"/app\" ] && [ \"$_top\" != \"$_ws\" ]; then exec /usr/bin/git \"$@\"; fi\n"
         "  if [ \"${GITHUB_ACTIONS:-}\" = \"true\" ] || [ \"${CI:-}\" = \"true\" ]; then\n"
         "    if ! /usr/bin/git -C \"$_top\" rev-parse --verify -q refs/remotes/origin/main >/dev/null 2>&1; then\n"
-        "      /usr/bin/git -C \"$_top\" update-ref refs/remotes/origin/main HEAD 2>/dev/null || true\n"
+        "      if /usr/bin/git -C \"$_top\" rev-parse --verify -q HEAD~1 >/dev/null 2>&1; then\n"
+        "        /usr/bin/git -C \"$_top\" update-ref refs/remotes/origin/main HEAD~1 2>/dev/null || true\n"
+        "      else\n"
+        "        /usr/bin/git -C \"$_top\" update-ref refs/remotes/origin/main HEAD 2>/dev/null || true\n"
+        "      fi\n"
         "    fi\n"
         "    case \" $* \" in\n"
         "      *\" status \"*\" --porcelain\"*|*\" --porcelain\"*\" status \"*)\n"
@@ -4464,12 +4468,9 @@ def record_once_freeze_image(
         }
         if extra_env:
             overrides.update(extra_env)
-        if proxy_url:
-            overrides["http_proxy"] = proxy_url
-            overrides["https_proxy"] = proxy_url
-            java_opts = _java_proxy_tool_options(proxy_url)
-            if java_opts:
-                overrides["JAVA_TOOL_OPTIONS"] = java_opts
+        # NOTE (v1021): Do NOT inject http_proxy/https_proxy/JAVA_TOOL_OPTIONS into `wf_doc["env"]`!
+        # Phase 1 warm scripts receive proxy via `docker run -e http_proxy=...`, whereas Phase 2 `Runner.Client`
+        # executes `norm_wf/*.yml` with proxies unset so hidden test-time network calls fail fast before sealing.
         for wf_f in sorted(norm_wf.glob("*.y*ml")):
             wf_doc = yaml.safe_load(wf_f.read_text(encoding="utf-8", errors="replace"))
             if isinstance(wf_doc, dict):
@@ -4586,6 +4587,9 @@ def record_once_freeze_image(
             "-e", "CARGO_PROFILE_TEST_DEBUG=0",
             "-e", "CARGO_NET_OFFLINE=false",
             "-e", "NPM_CONFIG_OFFLINE=false",
+            "-e", "npm_config_offline=false",
+            "-e", "PNPM_CONFIG_OFFLINE=false",
+            "-e", "pnpm_config_offline=false",
             "-e", "YARN_ENABLE_NETWORK=true",
             "-e", "UV_OFFLINE=0",
             "-e", "PIP_NO_INDEX=0",
@@ -5791,7 +5795,7 @@ else
     [ -f "$_wf_f" ] || continue
     _wf_idx=$((_wf_idx + 1))
     mkdir -p /root/.cache/mongodb-binaries
-    env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY PATH="$REC_PATH" \\
+    env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy -u npm_config_proxy -u npm_config_https_proxy -u NPM_CONFIG_PROXY -u NPM_CONFIG_HTTPS_PROXY -u JAVA_TOOL_OPTIONS PATH="$REC_PATH" \\
       MONGOMS_DOWNLOAD_DIR=/root/.cache/mongodb-binaries XDG_DATA_HOME=/_rec/xdg timeout {int(runner_wf_timeout)} /_rec/rs/Runner.Client \\
       -C /_rec/repo \\
       -W "$_wf_f" \\
@@ -5991,25 +5995,11 @@ echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitiz
             elif (
                 "Job Completed with Status: Succeeded" not in rc_txt
                 and "Job Completed with Status: Failed" not in rc_txt
-                and not (
-                    "RUNNER_WF_TIMEOUT_CAP_REACHED" in rc_txt
-                    and "] Succeeded: " in rc_txt
-                    and "] Failed: " not in rc_txt
-                    and "##[error]" not in rc_txt
-                )
             ):
                 raise PrimaryRecordFailedError(
-                    "all_target_jobs_skipped_on_right_sha: 0 jobs completed with Status: Succeeded during Record-Once (likely pruned needs/path-filter condition)"
+                    "all_target_jobs_skipped_or_timed_out_on_right_sha: 0 jobs completed with Status: Succeeded during Record-Once"
                 )
             else:
-                _hit_clean_timeout_cap = (
-                    "RUNNER_WF_TIMEOUT_CAP_REACHED" in rc_txt
-                    and "] Succeeded: " in rc_txt
-                    and "Job Completed with Status: Failed" not in rc_txt
-                    and "] Failed: " not in rc_txt
-                    and "##[error]" not in rc_txt
-                    and "TemplateValidationException" not in rc_txt
-                )
                 for pwf in prim_wfs:
                     pwf_doc = load_workflow((dest / "right" / ".github" / "workflows" / pwf).read_bytes()) if (dest / "right" / ".github" / "workflows" / pwf).is_file() else {}
                     p_disp = str(pwf_doc.get("name") or pwf)
@@ -6020,7 +6010,7 @@ echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitiz
                             seen_wf_done = True
                             if "Status: Succeeded" not in ln:
                                 wf_failed = True
-                    if not seen_wf_done and not _hit_clean_timeout_cap:
+                    if not seen_wf_done:
                         wf_failed = True
                     if wf_failed:
                         opt_jids = set((optional_siblings or {}).get(pwf) or ())
@@ -6068,7 +6058,7 @@ echo "[cwci-record-once] Record pass finished; starting strict zero-leak sanitiz
                                     bad_opt_jids.append(jid)
                             # Align strictly with ci-bench-test v2: NEVER drop required historical failing Linux jobs (`req_jids`).
                             # Only optional non-failing sibling jobs (`bad_opt_jids`) may be pruned when ALL `req_jids` succeeded.
-                            if not req_failed_jids and req_succeeded_jids and bad_opt_jids:
+                            if not req_failed_jids and req_jids and len(req_succeeded_jids) == len(req_jids) and bad_opt_jids:
                                 dropped_siblings[pwf] = sorted(bad_opt_jids)
                                 wf_failed = False
                         if wf_failed:
@@ -10266,6 +10256,45 @@ def build_gha_image(
                     cand_sibs: list[tuple[int, float, str, dict[str, str], list[str]]] = []
                     repo_cf = str(row.get("repository") or "").casefold()
                     ht_root = Path(__file__).resolve().parents[1] / "harbor_tasks"
+                    # 1) Highest priority (rank=4): reuse own `dest` existing/half-built `hardci-gha:*` or `hardci-gha-base:*`
+                    #    from `status.json.prev_reuse`, `prior_receipt`, `gha-model-repair.json`, `generations/*`, or deterministic tag/base_tag!
+                    _own_wb = dest / "workflow-build"
+                    _own_docs: list[tuple[float, dict[str, Any]]] = []
+                    if isinstance(prior_receipt, dict) and prior_receipt:
+                        _own_docs.append((float(prior_receipt.get("finished") or prior_receipt.get("updated") or time.time()), prior_receipt))
+                    for _own_p in [
+                        _own_wb / "status.json.prev_reuse",
+                        _own_wb / "gha-model-repair.json",
+                        *(sorted(_own_wb.glob("generations/*/*.json")) if (_own_wb / "generations").is_dir() else []),
+                    ]:
+                        if _own_p.is_file():
+                            try:
+                                _od = read(_own_p)
+                                if isinstance(_od, dict):
+                                    _own_docs.append((_own_p.stat().st_mtime, _od))
+                            except Exception:
+                                pass
+                    for _omtime, _odoc in _own_docs:
+                        _o_apt = set(((_odoc.get("ecosystems") or {}).get("apt_packages")) or ())
+                        _o_miss = sorted(need_apt - _o_apt) if _o_apt else sorted(need_apt)
+                        _o_bases = _odoc.get("bases") if isinstance(_odoc.get("bases"), dict) else {}
+                        for _tk in ("tag", "prev_tag", "reused_sibling_base", "base_tag"):
+                            _otag = str(_odoc.get(_tk) or "").strip()
+                            if _otag.startswith(("hardci-gha:", "hardci-gha-base:")):
+                                _orank = 5 if _otag.startswith("hardci-gha:") else 4
+                                cand_sibs.append((_orank, _omtime, _otag, _o_bases, _o_miss))
+                    if (_own_wb / "generations").is_dir():
+                        for _glog in sorted((_own_wb / "generations").glob("*/build-gha-*.log"), key=lambda p: p.stat().st_mtime, reverse=True)[:4]:
+                            try:
+                                _gtxt = _glog.read_text(encoding="utf-8", errors="replace")
+                                for _mtag in re.findall(r"\b(hardci-gha(?:-base)?:[0-9a-f]{16,20})\b", _gtxt):
+                                    _grank = 5 if _mtag.startswith("hardci-gha:") else 4
+                                    cand_sibs.append((_grank, _glog.stat().st_mtime, _mtag, {}, sorted(need_apt)))
+                            except Exception:
+                                pass
+                    cand_sibs.append((5, time.time(), tag, {}, sorted(need_apt)))
+                    cand_sibs.append((4, time.time(), base_tag, {}, sorted(need_apt)))
+
                     if ht_root.is_dir():
                         for vsp in ht_root.glob("*-gha/tests/verify_spec.json"):
                             try:
@@ -10278,15 +10307,16 @@ def build_gha_image(
                             if vtag.startswith("hardci-gha:"):
                                 cand_sibs.append((3, vsp.stat().st_mtime, vtag, {}, sorted(need_apt)))
                     if dest.parent.is_dir():
-                        for sib_st in dest.parent.glob("*/workflow-build/status.json"):
-                            if sib_st.parent.parent == dest:
-                                continue
+                        for sib_st in list(dest.parent.glob("*/workflow-build/status.json")) + list(dest.parent.glob("*/workflow-build/status.json.prev_reuse")):
+                            is_self = (sib_st.parent.parent == dest)
                             try:
                                 sdoc = read(sib_st)
                             except Exception:
                                 continue
+                            if not isinstance(sdoc, dict):
+                                continue
                             stag = str(sdoc.get("tag") or "")
-                            if sdoc.get("state") != "image_ready" or not stag:
+                            if not stag:
                                 rep_sib = sib_st.parent / "gha-model-repair.json"
                                 if rep_sib.is_file():
                                     try:
@@ -10296,11 +10326,14 @@ def build_gha_image(
                                 if not stag:
                                     continue
                             s_tools = (sdoc.get("ecosystems") or {}).get("tools") or {}
-                            if not set(want_tools.keys()).issubset(set(s_tools.keys())) and s_tools:
+                            if not is_self and not set(want_tools.keys()).issubset(set(s_tools.keys())) and s_tools:
                                 continue
                             s_apt = set((sdoc.get("ecosystems") or {}).get("apt_packages") or ())
-                            miss_apt = sorted(need_apt - s_apt)
-                            rank = 2 if (s_tools == want_tools and not miss_apt) else 1
+                            miss_apt = sorted(need_apt - s_apt) if s_apt else sorted(need_apt)
+                            if is_self:
+                                rank = 5 if stag.startswith("hardci-gha:") else 4
+                            else:
+                                rank = 2 if (sdoc.get("state") == "image_ready" and s_tools == want_tools and not miss_apt) else 1
                             cand_sibs.append((
                                 rank,
                                 float(sdoc.get("finished") or sdoc.get("updated") or 0.0),
@@ -10330,20 +10363,31 @@ def build_gha_image(
                         common["bases"] = sibling_bases or common.get("bases") or {}
                         common["reused_sibling_base"] = sibling_tag
                         log.write(f"[cwci-gha] Reusing warm same-repo sibling base image {sibling_tag} (0s toolchains, warm dep caches!)\n")
-                        if sibling_missing_apt:
+                        if sibling_missing_apt or sibling_tag.startswith("hardci-gha-base:"):
                             rec_ctx = package / "gha-rec-base"
                             if rec_ctx.exists():
                                 shutil.rmtree(rec_ctx)
                             rec_ctx.mkdir(parents=True)
-                            q_pkgs = " ".join(shlex.quote(p) for p in sibling_missing_apt)
+                            shutil.copy2(context / "cgroup-nproc", rec_ctx / "cgroup-nproc")
+                            shutil.copy2(context / "harbor-sudo", rec_ctx / "harbor-sudo")
+                            apt_run_line = ""
+                            if sibling_missing_apt:
+                                q_pkgs = " ".join(shlex.quote(p) for p in sibling_missing_apt)
+                                apt_run_line = (
+                                    f"RUN {_ubuntu_apt_mirror_cmd()} && _m=''; "
+                                    f"for _p in {q_pkgs}; do dpkg -s \"$_p\" >/dev/null 2>&1 || _m=\"$_m $_p\"; done; "
+                                    "if [ -n \"$_m\" ]; then "
+                                    "timeout 120 /usr/bin/apt-get -o Acquire::http::Proxy=false -o Acquire::https::Proxy=false -o Acquire::ForceIPv4=true update && "
+                                    "timeout 180 /usr/bin/apt-get -o Acquire::http::Proxy=false -o Acquire::https::Proxy=false -o Acquire::ForceIPv4=true install -y --no-install-recommends $_m && "
+                                    "rm -rf /var/lib/apt/lists/* || true; fi\n"
+                                )
                             (rec_ctx / "Dockerfile").write_text(
                                 f"FROM {sibling_tag}\n"
-                                f"RUN {_ubuntu_apt_mirror_cmd()} && _m=''; "
-                                f"for _p in {q_pkgs}; do dpkg -s \"$_p\" >/dev/null 2>&1 || _m=\"$_m $_p\"; done; "
-                                "if [ -n \"$_m\" ]; then "
-                                "timeout 120 /usr/bin/apt-get -o Acquire::http::Proxy=false -o Acquire::https::Proxy=false -o Acquire::ForceIPv4=true update && "
-                                "timeout 180 /usr/bin/apt-get -o Acquire::http::Proxy=false -o Acquire::https::Proxy=false -o Acquire::ForceIPv4=true install -y --no-install-recommends $_m && "
-                                "rm -rf /var/lib/apt/lists/* || true; fi\n",
+                                + apt_run_line
+                                + "COPY cgroup-nproc /usr/local/bin/nproc\n"
+                                + "COPY harbor-sudo /opt/harbor-sudo\n"
+                                + "RUN chmod 755 /usr/local/bin/nproc /opt/harbor-sudo && "
+                                + "([ -x /usr/bin/sudo ] || ln -sf /opt/harbor-sudo /usr/local/bin/sudo)\n",
                                 encoding="utf-8",
                             )
                             subprocess.run(
@@ -10397,7 +10441,7 @@ def build_gha_image(
                             stdout=log, stderr=subprocess.STDOUT, check=True, timeout=min(600, _rem_build_sec(150)), env=build_env,
                         )
                     rec_wall_budget = _rem_build_sec(90)
-                    default_rc_to = "480"
+                    default_rc_to = "600"
                     cfg_rec_timeout = int(os.environ.get("HARDCI_GHA_RECORD_TIMEOUT", default_rc_to) or default_rc_to)
                     eff_rc_timeout = min(cfg_rec_timeout, max(90, rec_wall_budget - 60))
                     rec_meta: dict[str, Any] = {}

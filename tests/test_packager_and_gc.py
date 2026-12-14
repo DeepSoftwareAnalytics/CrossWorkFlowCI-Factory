@@ -1375,7 +1375,7 @@ jobs:
         # 4) Two-stage `nop`-first default in `run_eval_queue` + fast `0/0/0`-gene dispatch priority
         ev_src = inspect.getsource(packager.run_eval_queue)
         self.assertIn('os.environ.get("CWCI_PARALLEL_NOP_ORACLE", "0")', ev_src)
-        self.assertIn('cleanup_trial_containers(jobs / "oracle")', ev_src)
+        self.assertIn('cleanup_trial_containers(jobs / "oracle"', ev_src)
         im_src = inspect.getsource(packager.run_image_queue)
         self.assertIn("max_heavy_compile_slots", im_src)
         self.assertIn("is_fast_000_gene", im_src)
@@ -2325,6 +2325,26 @@ jobs:
         pk_src = (Path(__file__).resolve().parents[1] / "cwci" / "packager.py").read_text(encoding="utf-8")
         self.assertIn("/tmp:rw,exec,size=6g", pk_src)
         self.assertIn("PIP_DISABLE_PIP_VERSION_CHECK=1", pk_src)
+
+    def test_v1021_self_image_reuse_no_timeout_backdoor_and_force_abort(self):
+        import inspect
+        from pathlib import Path
+        from cwci import gha_packager, packager
+
+        gp_src = (Path(__file__).resolve().parents[1] / "cwci" / "gha_packager.py").read_text(encoding="utf-8")
+        # (A) Own-dest image reuse via status.json.prev_reuse / generations
+        self.assertIn("status.json.prev_reuse", gp_src)
+        self.assertNotIn("if sib_st.parent.parent == dest:\n                                continue", gp_src)
+        # (B) _hit_clean_timeout_cap backdoor abolished + HARDCI_GHA_RECORD_TIMEOUT default 600 + ALL_PROXY/npm_config_proxy unset
+        self.assertNotIn("_hit_clean_timeout_cap", gp_src)
+        self.assertIn('default_rc_to = "600"', gp_src)
+        self.assertIn("-u ALL_PROXY -u all_proxy -u npm_config_proxy", gp_src)
+        # (C) Force-abort oracle on nop != ok + DinD /dev/shm -> SSD /var/tmp safeguard
+        clean_sig = inspect.signature(packager.cleanup_trial_containers)
+        self.assertIn("force", clean_sig.parameters)
+        ev_src = inspect.getsource(packager.run_eval_queue)
+        self.assertIn('cleanup_trial_containers(jobs / "oracle", force=True)', ev_src)
+        self.assertNotIn("oracle_in_flight =", ev_src)
 
 
 if __name__ == "__main__":

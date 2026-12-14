@@ -2919,8 +2919,8 @@ def execute(task, agent, jobs, cli, *, expected_image=None):
         execute_locked(task,agent,jobs,cli,expected_image=expected_image)
 
 
-def cleanup_trial_containers(jobs):
-    """Remove any leftover stopped or leaked containers belonging to trial directories."""
+def cleanup_trial_containers(jobs, *, force: bool = False):
+    """Remove any leftover stopped or leaked (or force-aborted sibling) containers belonging to trial directories."""
     if not jobs.is_dir():
         return
     trial_names = {
@@ -2931,23 +2931,60 @@ def cleanup_trial_containers(jobs):
     for child in jobs.iterdir():
         if child.is_dir() and "__" in child.name:
             trial_names.add(child.name.lower())
-    if not trial_names:
-        return
-    ps = subprocess.run(["docker", "ps", "-a", "--format", "{{.ID}}\t{{.Image}}\t{{.Names}}"],
-                        capture_output=True, text=True)
-    if ps.returncode:
-        return
-    stale = []
-    for line in ps.stdout.splitlines():
-        parts = line.split("\t")
-        if len(parts) != 3:
-            continue
-        cid, img, name = parts
-        lname = name.lower()
-        if any(lname == t or lname.startswith(t + "-") or lname.startswith(t + "_") for t in trial_names):
-            stale.append(cid)
+    stale: list[str] = []
+    if force and jobs.name in ("nop", "oracle"):
+        lbl_ps = subprocess.run(
+            [
+                "docker", "ps", "-aq",
+                "--filter", f"label=cwci.fast_eval_jobs={jobs.parent.resolve()}",
+                "--filter", f"label=cwci.fast_eval_role={jobs.name}",
+            ],
+            capture_output=True, text=True,
+        )
+        if lbl_ps.returncode == 0:
+            for vcid in lbl_ps.stdout.splitlines():
+                vcid = vcid.strip()
+                if vcid and vcid not in stale:
+                    stale.append(vcid)
+    if trial_names:
+        ps = subprocess.run(["docker", "ps", "-a", "--format", "{{.ID}}\t{{.Image}}\t{{.Names}}"],
+                            capture_output=True, text=True)
+        if ps.returncode == 0:
+            for line in ps.stdout.splitlines():
+                parts = line.split("\t")
+                if len(parts) != 3:
+                    continue
+                cid, img, name = parts
+                lname = name.lower()
+                if any(lname == t or lname.startswith(t + "-") or lname.startswith(t + "_") for t in trial_names):
+                    if cid not in stale:
+                        stale.append(cid)
+    if force and stale:
+        # Also reap any inner DooD job & service containers attached to `cwci_airgap_<run_id>` of aborted verifiers!
+        inner_cids: list[str] = []
+        for vcid in list(stale):
+            insp = subprocess.run(
+                ["docker", "inspect", "--format", "{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}", vcid],
+                capture_output=True, text=True,
+            )
+            if insp.returncode == 0:
+                for net_k in insp.stdout.split():
+                    if net_k.startswith("cwci_airgap_"):
+                        rid = net_k[len("cwci_airgap_"):]
+                        if rid:
+                            ips = subprocess.run(
+                                ["docker", "ps", "-aq", "--filter", f"label=cwci.gha.run={rid}"],
+                                capture_output=True, text=True,
+                            )
+                            if ips.returncode == 0:
+                                for icid in ips.stdout.splitlines():
+                                    icid = icid.strip()
+                                    if icid and icid not in inner_cids:
+                                        inner_cids.append(icid)
+        if inner_cids:
+            subprocess.run(["docker", "rm", "-f", *inner_cids], capture_output=True)
     if stale:
-        flags = [] if os.environ.get("CWCI_GC_STOPPED_ONLY") == "1" else ["-f"]
+        flags = ["-f"] if (force or os.environ.get("CWCI_GC_STOPPED_ONLY") != "1") else []
         subprocess.run(["docker", "rm", *flags, *stale], capture_output=True)
 
 
@@ -3391,10 +3428,19 @@ def _run_direct_gha_verifier_trial(
 
     work_root = os.environ.get("CWCI_GHA_WORK_ROOT") or "/tmp/cwci_gha_work"
     work_host = os.environ.get("CWCI_GHA_WORK_HOST_DIR") or work_root
-    try:
-        Path(work_root).mkdir(parents=True, exist_ok=True)
-    except OSError:
-        pass
+    docker_host_env = (os.environ.get("DOCKER_HOST") or "").strip()
+    is_host_dockerd = docker_host_env in ("", "unix:///var/run/docker.sock", "unix:///run/docker.sock")
+    if not is_host_dockerd and work_host.startswith("/dev/shm"):
+        # Containerized DinD (e.g. 156-15) has an isolated 64MB /dev/shm inside DinD, whereas DinD /var/tmp
+        # sits on host SSD (/dev/sdb2 ROTA=0) and is shared across verifier + DooD inner job containers!
+        dind_ssd_dir = f"/var/tmp/{Path(work_host).name or 'cwci-gha-work'}"
+        work_host = dind_ssd_dir
+        work_root = dind_ssd_dir
+    else:
+        try:
+            Path(work_root).mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
 
     cname = re.sub(r"[^a-z0-9_.-]+", "-", f"{trial_name.lower()}-verifier-1").strip("-")
     net_name = f"{cname[:48]}-airgap"
@@ -3602,7 +3648,7 @@ def _run_direct_gha_verifier_trial(
         "        \"  if [ \\\"$_top\\\" != \\\"/app\\\" ] && [ \\\"$_top\\\" != \\\"$_ws\\\" ]; then exec /usr/bin/git \\\"$@\\\"; fi\\n\"\n"
         "        \"  if [ \\\"${GITHUB_ACTIONS:-}\\\" = \\\"true\\\" ] || [ \\\"${CI:-}\\\" = \\\"true\\\" ]; then\\n\"\n"
         "        \"    if ! /usr/bin/git -C \\\"$_top\\\" rev-parse --verify -q refs/remotes/origin/main >/dev/null 2>&1; then\\n\"\n"
-        "        \"      /usr/bin/git -C \\\"$_top\\\" update-ref refs/remotes/origin/main HEAD 2>/dev/null || true\\n\"\n"
+        "        \"      if /usr/bin/git -C \\\"$_top\\\" rev-parse --verify -q HEAD~1 >/dev/null 2>&1; then /usr/bin/git -C \\\"$_top\\\" update-ref refs/remotes/origin/main HEAD~1 2>/dev/null || true; else /usr/bin/git -C \\\"$_top\\\" update-ref refs/remotes/origin/main HEAD 2>/dev/null || true; fi\\n\"\n"
         "        \"    fi\\n\"\n"
         "        \"    case \\\" $* \\\" in\\n\"\n"
         "        \"      *\\\" status \\\"*\\\" --porcelain\\\"*|*\\\" --porcelain\\\"*\\\" status \\\"*)\\n\"\n"
@@ -3780,6 +3826,7 @@ def _run_direct_gha_verifier_trial(
         "--label", f"cwci.fast_eval_jobs={jobs.resolve()}",
         "--label", f"cwci.fast_eval_role={agent}",
         "--ulimit", "nofile=1048576:1048576",
+        *(["--tmpfs", "/tmp:rw,exec,size=4g"] if not work_root.startswith("/tmp/") else []),
         "-e", f"CWCI_GHA_WORK_ROOT={work_root}",
         "-v", "/var/run/docker.sock:/var/run/docker.sock",
         "-v", f"{work_host}:{work_root}",
@@ -4381,7 +4428,7 @@ def run_eval_queue(cli, follow, workers=6):
                             orc_ok = False
                         if not orc_ok:
                             if (jobs, "nop") in active or (jobs, "nop") in inherited or (jobs / "nop").is_dir():
-                                cleanup_trial_containers(jobs / "nop")
+                                cleanup_trial_containers(jobs / "nop", force=True)
                             save(jobs / "admission.json", dict(
                                 repository=pair[0], wrong=pair[1], right=pair[2],
                                 status="oracle_unexpected_reward", task=str(task), controls=str(jobs),
@@ -4398,16 +4445,9 @@ def run_eval_queue(cli, follow, workers=6):
                             nop_outcome = "error"
                             nop_ok = False
                         if not nop_ok:
-                            oracle_in_flight = (
-                                nop_outcome == "nop_offline_env_error"
-                                and not (jobs / "oracle.json").exists()
-                                and ((jobs, "oracle") in active or (jobs, "oracle") in inherited)
-                            )
-                            if oracle_in_flight:
-                                in_use_ids.add(cfg["image"])
-                                continue
+                            # Immediately abort in-flight oracle container + inner DooD job containers whenever nop != ok (especially nop == 1.0)!
                             if (jobs, "oracle") in active or (jobs, "oracle") in inherited or (jobs / "oracle").is_dir():
-                                cleanup_trial_containers(jobs / "oracle")
+                                cleanup_trial_containers(jobs / "oracle", force=True)
                             finalize(task, jobs, cfg, campaign)
                             reclaimable.append((cfg, cfg["image"], accepted.exists()))
                             continue

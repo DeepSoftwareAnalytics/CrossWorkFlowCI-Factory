@@ -263,7 +263,11 @@ if [ -n "$_top" ]; then
   fi
   if [ "${GITHUB_ACTIONS:-}" = "true" ] || [ "${CI:-}" = "true" ]; then
     if ! /usr/bin/git -C "$_top" rev-parse --verify -q refs/remotes/origin/main >/dev/null 2>&1; then
-      /usr/bin/git -C "$_top" update-ref refs/remotes/origin/main HEAD 2>/dev/null || true
+      if /usr/bin/git -C "$_top" rev-parse --verify -q HEAD~1 >/dev/null 2>&1; then
+        /usr/bin/git -C "$_top" update-ref refs/remotes/origin/main HEAD~1 2>/dev/null || true
+      else
+        /usr/bin/git -C "$_top" update-ref refs/remotes/origin/main HEAD 2>/dev/null || true
+      fi
     fi
     case " $* " in
       *" status "*" --porcelain"*|*" --porcelain"*" status "*)
