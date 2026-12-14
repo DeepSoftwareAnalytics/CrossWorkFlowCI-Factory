@@ -1,0 +1,535 @@
+diff --git a/README.md b/README.md
+index c42fe6f..37be4a2 100644
+--- a/README.md
++++ b/README.md
+@@ -366,6 +366,8 @@ a worktree up before its services exist.
+ sonar up                       # the sonar.yaml at or above this directory
+ sonar up my-app                # a group by name
+ sonar up --only api,frontend
++sonar up --wait-timeout 2m      # slow starters: wait longer for each port
++sonar up --wait-timeout 0       # report each service as soon as it is spawned
+ sonar up --json
+ ```
+ 
+@@ -374,8 +376,8 @@ start it on another host. It starts every service the group's `sonar.yaml`
+ declares, in `depends_on` order:
+ a service waits for the ports its dependencies declare before it is started, and
+ one that is already listening is skipped. A service is reported started once its
+-own port answers (within 30 seconds), so the URL next to it works the moment it
+-is printed. A declared port that something else already listens on — another
++own port answers (within 30 seconds, or `--wait-timeout`), so the URL next to
++it works the moment it is printed. A declared port that something else already listens on — another
+ project's server, a container — is reported with the process, its pid and its
+ group, and that service is not started. Each runs detached in its own process
+ group, with its output in `~/.config/sonar/logs/<group>/<service>.log`, and with
+diff --git a/docs/schema/protocol.schema.json b/docs/schema/protocol.schema.json
+index ad79475..5a4b820 100644
+--- a/docs/schema/protocol.schema.json
++++ b/docs/schema/protocol.schema.json
+@@ -1518,6 +1518,9 @@
+             "type": "string"
+           },
+           "type": "object"
++        },
++        "wait_timeout_ms": {
++          "type": "integer"
+         }
+       },
+       "type": "object"
+diff --git a/internal/cmd/start.go b/internal/cmd/start.go
+index 84af0fe..57ec4c3 100644
+--- a/internal/cmd/start.go
++++ b/internal/cmd/start.go
+@@ -75,6 +75,7 @@ func init() {
+ 	startCmd.Flags().BoolVarP(&startDetach, "detach", "d", false, "Run in the background, logging to ~/.config/sonar/logs/<group>/")
+ 	startCmd.Flags().BoolVar(&startList, "list", false, "List the runs sonar started and exit")
+ 	startCmd.Flags().BoolVar(&startJSON, "json", false, "Output as JSON (with --list, or with -d for a project)")
++	addWaitTimeoutFlag(startCmd.Flags())
+ 	rootCmd.AddCommand(startCmd)
+ }
+ 
+diff --git a/internal/cmd/start_project.go b/internal/cmd/start_project.go
+index 18c9014..fea7a5e 100644
+--- a/internal/cmd/start_project.go
++++ b/internal/cmd/start_project.go
+@@ -68,6 +68,9 @@ func startProject(cmd *cobra.Command, req *projectRequest) error {
+ 
+ 	path := req.cfg.Path
+ 	params := rpc.GroupsStartParams{ConfigPath: &path, Only: req.services, Env: callerEnv()}
++	if params.WaitTimeoutMS, err = waitTimeoutParam(cmd.Flags()); err != nil {
++		return err
++	}
+ 	var res rpc.GroupsStartResult
+ 	stream, err := c.Stream(ctx, "groups.start", params, &res)
+ 	if err != nil {
+diff --git a/internal/cmd/up.go b/internal/cmd/up.go
+index f11a470..5b097e9 100644
+--- a/internal/cmd/up.go
++++ b/internal/cmd/up.go
+@@ -8,14 +8,12 @@ import (
+ 	"strings"
+ 
+ 	"github.com/raskrebs/sonar/internal/daemon/client"
++	"github.com/raskrebs/sonar/internal/daemon/groupstart"
+ 	"github.com/raskrebs/sonar/internal/daemon/rpc"
+ 	"github.com/raskrebs/sonar/internal/display"
+ 	"github.com/raskrebs/sonar/internal/groups"
+ 	"github.com/spf13/cobra"
+-
+-	// The daemon serves groups.start from this package's init(); `sonar serve`
+-	// runs in this binary, so it has to be linked in.
+-	_ "github.com/raskrebs/sonar/internal/daemon/groupstart"
++	"github.com/spf13/pflag"
+ )
+ 
+ var (
+@@ -32,7 +30,9 @@ var upCmd = &cobra.Command{
+ 		"service is reported started once its own port answers, so the URL\n" +
+ 		"printed next to it works straight away. A declared port that something\n" +
+ 		"else already holds is reported, with what holds it, and that service\n" +
+-		"is not started.\n\n" +
++		"is not started. --wait-timeout sets how long a service may take to\n" +
++		"listen (and how long a dependent waits for it); 0 reports a service\n" +
++		"started as soon as it is spawned.\n\n" +
+ 		"Each service runs detached in its own process group, with stdout and\n" +
+ 		"stderr in ~/.config/sonar/logs/<group>/<service>.log. Stop them all\n" +
+ 		"again with `sonar kill -g <group>`.\n\n" +
+@@ -45,6 +45,7 @@ var upCmd = &cobra.Command{
+ func init() {
+ 	upCmd.Flags().StringSliceVar(&upOnly, "only", nil, "Start only these services (comma separated)")
+ 	upCmd.Flags().BoolVar(&upJSON, "json", false, "Output as JSON")
++	addWaitTimeoutFlag(upCmd.Flags())
+ 	addHostFlag(upCmd, "Start the group on a registered remote `host` instead of this machine")
+ 	rootCmd.AddCommand(upCmd)
+ }
+@@ -54,6 +55,9 @@ func upRun(cmd *cobra.Command, args []string) error {
+ 	if err != nil {
+ 		return err
+ 	}
++	if params.WaitTimeoutMS, err = waitTimeoutParam(cmd.Flags()); err != nil {
++		return err
++	}
+ 
+ 	c, err := connectForHostWrite(cmd.Context())
+ 	if err != nil {
+@@ -120,6 +124,34 @@ func upParams(args []string) (rpc.GroupsStartParams, *groups.Config, error) {
+ 	return params, cfg, nil
+ }
+ 
++// addWaitTimeoutFlag gives a command that starts a project --wait-timeout.
++func addWaitTimeoutFlag(fs *pflag.FlagSet) {
++	fs.Duration("wait-timeout", groupstart.DependencyTimeout,
++		"How long each service may take to listen on its port, and a dependent to wait for it; 0 does not wait for a service's own port")
++}
++
++// waitTimeoutParam is the wait_timeout_ms --wait-timeout sends: nothing when
++// the flag was not given, so the daemon's own default applies.
++func waitTimeoutParam(fs *pflag.FlagSet) (*int64, error) {
++	f := fs.Lookup("wait-timeout")
++	if f == nil || !f.Changed {
++		return nil, nil
++	}
++	d, err := fs.GetDuration("wait-timeout")
++	if err != nil {
++		return nil, err
++	}
++	if d < 0 {
++		return nil, fmt.Errorf("--wait-timeout cannot be negative; 0 does not wait")
++	}
++	ms := d.Milliseconds()
++	if d > 0 && ms == 0 {
++		// Under a millisecond is still a wait, not "do not wait".
++		ms = 1
++	}
++	return &ms, nil
++}
++
+ // consumeStart prints one line per service as the daemon reports it, then the
+ // summary. It exits non-zero when any service failed to start (spec, "Error
+ // handling": a partial failure is still a failure).
+diff --git a/internal/cmd/up_test.go b/internal/cmd/up_test.go
+index 7c3bb1d..70f985a 100644
+--- a/internal/cmd/up_test.go
++++ b/internal/cmd/up_test.go
+@@ -7,6 +7,8 @@ import (
+ 	"testing"
+ 
+ 	"github.com/raskrebs/sonar/internal/groups"
++	"github.com/spf13/cobra"
++	"github.com/spf13/pflag"
+ )
+ 
+ // chdir moves into dir for the duration of a test.
+@@ -99,3 +101,54 @@ func TestUpParamsReportsABrokenConfig(t *testing.T) {
+ 		t.Errorf("error = %v, want it to name the validation problem", err)
+ 	}
+ }
++
++// TestWaitTimeoutFlag: --wait-timeout is sent only when given, so the
++// daemon's default applies otherwise; 0 means do not wait for a service's own
++// port, and a negative value is refused here rather than by the daemon.
++func TestWaitTimeoutFlag(t *testing.T) {
++	cases := []struct {
++		args    []string
++		want    *int64
++		wantErr bool
++	}{
++		{args: nil, want: nil},
++		{args: []string{"--wait-timeout", "0"}, want: ptr(int64(0))},
++		{args: []string{"--wait-timeout", "2m"}, want: ptr(int64(120000))},
++		{args: []string{"--wait-timeout", "500us"}, want: ptr(int64(1))},
++		{args: []string{"--wait-timeout", "-1s"}, wantErr: true},
++	}
++	for _, tc := range cases {
++		fs := pflag.NewFlagSet("up", pflag.ContinueOnError)
++		addWaitTimeoutFlag(fs)
++		if err := fs.Parse(tc.args); err != nil {
++			t.Fatalf("%v: parse: %v", tc.args, err)
++		}
++		got, err := waitTimeoutParam(fs)
++		if tc.wantErr {
++			if err == nil {
++				t.Errorf("%v: want an error", tc.args)
++			}
++			continue
++		}
++		if err != nil {
++			t.Fatalf("%v: %v", tc.args, err)
++		}
++		if (got == nil) != (tc.want == nil) || (got != nil && *got != *tc.want) {
++			t.Errorf("%v: wait_timeout_ms = %v, want %v", tc.args, deref64(got), deref64(tc.want))
++		}
++	}
++	for _, c := range []*cobra.Command{upCmd, startCmd} {
++		if c.Flags().Lookup("wait-timeout") == nil {
++			t.Errorf("`sonar %s` has no --wait-timeout", c.Name())
++		}
++	}
++}
++
++func ptr[T any](v T) *T { return &v }
++
++func deref64(p *int64) any {
++	if p == nil {
++		return nil
++	}
++	return *p
++}
+diff --git a/internal/daemon/groupstart/ready.go b/internal/daemon/groupstart/ready.go
+index 78d02d9..e958978 100644
+--- a/internal/daemon/groupstart/ready.go
++++ b/internal/daemon/groupstart/ready.go
+@@ -111,14 +111,14 @@ func describeHolder(p state.Port) string {
+ // has nothing to wait for. A run that exits with an error before it listens
+ // fails at once, with what it last logged; one that exits cleanly may have
+ // handed off to something that listens later (`docker compose up -d`), so
+-// the wait goes on until the timeout. On a timeout the run is left running:
++// the wait goes on until the timeout. A zero timeout does not wait. On a timeout the run is left running:
+ // it may be a slow starter, and its log is the place to find out.
+-func awaitOwnPort(ctx context.Context, rt *daemon.Runtime, group string, svc groups.Service, h *spawn.Handle) error {
++func awaitOwnPort(ctx context.Context, rt *daemon.Runtime, group string, svc groups.Service, h *spawn.Handle, timeout time.Duration) error {
+ 	port := h.PortHint
+-	if !svc.HasPort() || port == 0 {
++	if !svc.HasPort() || port == 0 || timeout <= 0 {
+ 		return nil
+ 	}
+-	deadline := time.Now().Add(dependencyTimeout)
++	deadline := time.Now().Add(timeout)
+ 	for {
+ 		if listening(snapshot(rt), group, svc, port) {
+ 			return nil
+@@ -133,10 +133,10 @@ func awaitOwnPort(ctx context.Context, rt *daemon.Runtime, group string, svc gro
+ 		}
+ 		if time.Now().After(deadline) {
+ 			if exited {
+-				return fmt.Errorf("exited without listening on port %d within %s", port, dependencyTimeout)
++				return fmt.Errorf("exited without listening on port %d within %s", port, timeout)
+ 			}
+ 			return fmt.Errorf("not listening on port %d after %s; pid %d is still running, its log says why",
+-				port, dependencyTimeout, h.PID)
++				port, timeout, h.PID)
+ 		}
+ 		select {
+ 		case <-ctx.Done():
+diff --git a/internal/daemon/groupstart/ready_test.go b/internal/daemon/groupstart/ready_test.go
+index eb8ed13..9abfa2a 100644
+--- a/internal/daemon/groupstart/ready_test.go
++++ b/internal/daemon/groupstart/ready_test.go
+@@ -149,7 +149,7 @@ services:
+     cmd: %s
+     port: %d
+     env:
+-      SONAR_TEST_LISTEN_DELAY: 1500ms
++      SONAR_TEST_LISTEN_DELAY: 400ms
+ `, serviceCmd(t), port))
+ 	c := startDaemon(t, ctx, dir, []int{port})
+ 
+@@ -260,6 +260,10 @@ func TestRefusesAPortTakenSinceTheLastScan(t *testing.T) {
+ 	skipOnWindows(t)
+ 	dir := isolate(t)
+ 
++	// This test is about the cache, so it reads state the way the daemon does.
++	snapshot = cachedSnapshot
++	t.Cleanup(func() { snapshot = freshSnapshot })
++
+ 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+ 	defer cancel()
+ 
+@@ -295,3 +299,81 @@ func TestRefusesAPortTakenSinceTheLastScan(t *testing.T) {
+ 		t.Fatalf("chunks = %+v, want web refused for the squatter's port", chunks)
+ 	}
+ }
++
++// startWithWait runs groups.start for one service with the given
++// wait_timeout_ms and returns its chunk once the stream ends.
++func startWithWait(t *testing.T, cmdLine string, waitMS int64) (rpc.GroupsStartChunk, rpc.GroupsStartEnd, int) {
++	t.Helper()
++	dir := isolate(t)
++	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
++	t.Cleanup(cancel)
++
++	port := freePort(t)
++	path := writeConfig(t, dir, fmt.Sprintf(`name: itest
++services:
++  - name: web
++    cmd: %s
++    port: %d
++    env:
++      SONAR_TEST_LISTEN_DELAY: 1s
++`, cmdLine, port))
++	c := startDaemon(t, ctx, dir, []int{port})
++
++	var start rpc.GroupsStartResult
++	s, err := c.Stream(ctx, "groups.start", rpc.GroupsStartParams{ConfigPath: &path, WaitTimeoutMS: &waitMS}, &start)
++	if err != nil {
++		t.Fatalf("groups.start: %v", err)
++	}
++	t.Cleanup(func() { s.Close() })
++	chunks, end := collect(t, s)
++	t.Cleanup(func() { killPIDs(chunks) })
++	if len(chunks) != 1 {
++		t.Fatalf("chunks = %+v, want one", chunks)
++	}
++	return chunks[0], end, port
++}
++
++// TestAZeroWaitTimeoutReportsAtOnce: wait_timeout_ms 0 is the way back to
++// reporting a service as soon as it is spawned, for a caller who would rather
++// not wait for a slow starter.
++func TestAZeroWaitTimeoutReportsAtOnce(t *testing.T) {
++	skipOnWindows(t)
++	web, end, port := startWithWait(t, serviceCmd(t), 0)
++	if web.Error != "" || web.PID == 0 || len(end.Started) != 1 {
++		t.Fatalf("web = %+v, end = %+v, want it reported started", web, end)
++	}
++	if dialable(port) {
++		t.Fatal("the start waited for the port; with a zero wait it should not have")
++	}
++}
++
++// TestAWaitTimeoutBoundsTheWait: a caller's wait_timeout_ms replaces the
++// default, so a service that is not listening yet fails after that long and
++// not after thirty seconds.
++func TestAWaitTimeoutBoundsTheWait(t *testing.T) {
++	skipOnWindows(t)
++	began := time.Now()
++	web, end, _ := startWithWait(t, "sleep 30", 300)
++	if web.Error == "" || len(end.Errors) != 1 || !strings.Contains(web.Error, "300ms") {
++		t.Fatalf("web = %+v, want it failed after 300ms", web)
++	}
++	if took := time.Since(began); took > 5*time.Second {
++		t.Fatalf("took %s, want the 300ms wait honoured", took)
++	}
++}
++
++// TestANegativeWaitTimeoutIsRefused.
++func TestANegativeWaitTimeoutIsRefused(t *testing.T) {
++	skipOnWindows(t)
++	dir := isolate(t)
++	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
++	defer cancel()
++	path := writeConfig(t, dir, "name: itest\nservices:\n  - name: web\n    cmd: sleep 1\n")
++	c := startDaemon(t, ctx, dir, nil)
++	neg := int64(-1)
++	_, err := c.Stream(ctx, "groups.start", rpc.GroupsStartParams{ConfigPath: &path, WaitTimeoutMS: &neg}, nil)
++	var re *rpc.Error
++	if err == nil || !asRPCError(err, &re) || re.Data.Code != "invalid_params" {
++		t.Fatalf("error = %v, want invalid_params", err)
++	}
++}
+diff --git a/internal/daemon/groupstart/start.go b/internal/daemon/groupstart/start.go
+index 09c9067..342e1b7 100644
+--- a/internal/daemon/groupstart/start.go
++++ b/internal/daemon/groupstart/start.go
+@@ -69,6 +69,10 @@ func handleGroupsStart(ctx context.Context, req *daemon.Request) (any, error) {
+ 		}
+ 		return nil, rpc.NewError(rpc.CodeInternal, err.Error(), "")
+ 	}
++	waits, err := waitsFor(p.WaitTimeoutMS)
++	if err != nil {
++		return nil, err
++	}
+ 	if len(plan) == 0 {
+ 		return nil, rpc.NewError(rpc.CodeInvalidParams,
+ 			cfg.Path+" declares no services to start",
+@@ -84,7 +88,7 @@ func handleGroupsStart(ctx context.Context, req *daemon.Request) (any, error) {
+ 		StartID:        meta.StartID,
+ 	}
+ 	return daemon.StartStream(ctx, req, initial, func(ctx context.Context, s *daemon.Stream) (any, error) {
+-		return run(ctx, rt, s, cfg, group, plan, p, meta), nil
++		return run(ctx, rt, s, cfg, group, plan, p, meta, waits), nil
+ 	})
+ }
+ 
+@@ -93,7 +97,7 @@ func handleGroupsStart(ctx context.Context, req *daemon.Request) (any, error) {
+ // group, and a partial group is more useful than none.
+ func run(ctx context.Context, rt *daemon.Runtime, s *daemon.Stream,
+ 	cfg *groups.Config, group string, plan []groups.Step, p rpc.GroupsStartParams,
+-	meta runsreg.Meta) rpc.GroupsStartEnd {
++	meta runsreg.Meta, waits waitTimes) rpc.GroupsStartEnd {
+ 
+ 	end := rpc.GroupsStartEnd{Started: []string{}, Skipped: []string{}, Errors: []string{}}
+ 	book := newAddressBook(rt, cfg, group)
+@@ -124,7 +128,7 @@ func run(ctx context.Context, rt *daemon.Runtime, s *daemon.Stream,
+ 			continue
+ 		}
+ 
+-		if err := waitFor(ctx, rt, group, step.Waits, book); err != nil {
++		if err := waitFor(ctx, rt, group, step.Waits, book, waits.deps); err != nil {
+ 			if ctx.Err() != nil {
+ 				return end
+ 			}
+@@ -149,7 +153,7 @@ func run(ctx context.Context, rt *daemon.Runtime, s *daemon.Stream,
+ 		}
+ 		// Reported started only once its own port answers, so the address a
+ 		// client prints next to the tick works the moment it is printed.
+-		if err := awaitOwnPort(ctx, rt, group, svc, h); err != nil {
++		if err := awaitOwnPort(ctx, rt, group, svc, h, waits.own); err != nil {
+ 			if ctx.Err() != nil {
+ 				return end
+ 			}
+@@ -165,6 +169,29 @@ func run(ctx context.Context, rt *daemon.Runtime, s *daemon.Stream,
+ 	return end
+ }
+ 
++// waitTimes is how long one groups.start waits: for a service's dependencies,
++// and for the service's own port once it is spawned (zero: not at all).
++type waitTimes struct {
++	deps, own time.Duration
++}
++
++// waitsFor turns the caller's wait_timeout_ms into the waits of one start.
++func waitsFor(ms *int64) (waitTimes, error) {
++	w := waitTimes{deps: dependencyTimeout, own: dependencyTimeout}
++	switch {
++	case ms == nil:
++	case *ms < 0:
++		return w, rpc.NewError(rpc.CodeInvalidParams, "wait_timeout_ms cannot be negative",
++			"send 0 to report services started without waiting for their ports")
++	case *ms == 0:
++		w.own = 0
++	default:
++		d := time.Duration(*ms) * time.Millisecond
++		w.deps, w.own = d, d
++	}
++	return w, nil
++}
++
+ // firstFailed names the first dependency that this call failed to start, or ""
+ // when every one of them is still worth waiting for.
+ func firstFailed(deps []groups.Service, failed map[string]bool) string {
+@@ -409,7 +436,7 @@ func alreadyRunning(rt *daemon.Runtime, group string, svc groups.Service) (strin
+ // DependencyTimeout. Waiting on the daemon's own state rather than on a socket
+ // dial is deliberate: the thing that decides a service is up has to be the
+ // thing every client reads.
+-func waitFor(ctx context.Context, rt *daemon.Runtime, group string, deps []groups.Service, book *addressBook) error {
++func waitFor(ctx context.Context, rt *daemon.Runtime, group string, deps []groups.Service, book *addressBook, timeout time.Duration) error {
+ 	if len(deps) == 0 {
+ 		return nil
+ 	}
+@@ -421,7 +448,7 @@ func waitFor(ctx context.Context, rt *daemon.Runtime, group string, deps []group
+ 		}
+ 		want[dep.Name] = port
+ 	}
+-	deadline := time.Now().Add(dependencyTimeout)
++	deadline := time.Now().Add(timeout)
+ 	for {
+ 		missing := pending(rt, group, deps, want)
+ 		if len(missing) == 0 {
+@@ -429,7 +456,7 @@ func waitFor(ctx context.Context, rt *daemon.Runtime, group string, deps []group
+ 		}
+ 		if time.Now().After(deadline) {
+ 			return fmt.Errorf("timed out after %s waiting for %s",
+-				dependencyTimeout, strings.Join(missing, ", "))
++				timeout, strings.Join(missing, ", "))
+ 		}
+ 		select {
+ 		case <-ctx.Done():
+@@ -483,7 +510,11 @@ func listening(snap state.Snapshot, group string, dep groups.Service, port int)
+ }
+ 
+ // snapshot reads the daemon's state, scanning only when the cache is stale.
+-func snapshot(rt *daemon.Runtime) state.Snapshot {
++// It is a variable so tests can read fresh state on every poll instead of
++// waiting out the scanner's cache.
++var snapshot = cachedSnapshot
++
++func cachedSnapshot(rt *daemon.Runtime) state.Snapshot {
+ 	snap, err := rt.Scanner.Snapshot(scanner.Include{})
+ 	if err != nil {
+ 		return rt.Scanner.Cached()
+diff --git a/internal/daemon/groupstart/start_test.go b/internal/daemon/groupstart/start_test.go
+index 91d3e38..ef67ba0 100644
+--- a/internal/daemon/groupstart/start_test.go
++++ b/internal/daemon/groupstart/start_test.go
+@@ -21,6 +21,7 @@ import (
+ 	"github.com/raskrebs/sonar/internal/groups"
+ 	"github.com/raskrebs/sonar/internal/ports"
+ 	"github.com/raskrebs/sonar/internal/scanner"
++	"github.com/raskrebs/sonar/internal/state"
+ 	"github.com/raskrebs/sonar/internal/testenv"
+ )
+ 
+@@ -41,6 +42,9 @@ const (
+ // parent was already isolated into.
+ func TestMain(m *testing.M) {
+ 	if os.Getenv(envListen) == "" {
++		// Every poll reads what is listening now rather than a scan up to
++		// two seconds old: the waits are the same, minus the cache's lag.
++		snapshot = freshSnapshot
+ 		os.Exit(testenv.Run(m))
+ 	}
+ 	if d, err := time.ParseDuration(os.Getenv(envDelay)); err == nil && d > 0 {
+@@ -69,6 +73,15 @@ func TestMain(m *testing.M) {
+ 	}
+ }
+ 
++// freshSnapshot is snapshot without the scanner's cache.
++func freshSnapshot(rt *daemon.Runtime) state.Snapshot {
++	snap, err := rt.Scanner.Rescan(scanner.Include{})
++	if err != nil {
++		return rt.Scanner.Cached()
++	}
++	return snap
++}
++
+ // serviceCmd is the `cmd:` a test writes into a `.sonar.yaml`: this very test
+ // binary, in listen mode.
+ func serviceCmd(t *testing.T) string {
+diff --git a/internal/daemon/rpc/methods.go b/internal/daemon/rpc/methods.go
+index 780ac11..29035cb 100644
+--- a/internal/daemon/rpc/methods.go
++++ b/internal/daemon/rpc/methods.go
+@@ -414,6 +414,12 @@ type GroupsStartParams struct {
+ 	// toolchain and virtualenv it was started from rather than the daemon's.
+ 	// Omitted, the services get the daemon's environment.
+ 	Env map[string]string `json:"env,omitempty"`
++	// WaitTimeoutMS bounds how long a service waits for its dependencies'
++	// ports and for its own before it is reported failed. Omitted, the
++	// daemon's default (30 s). Zero reports a service started as soon as it
++	// is spawned, without waiting for its own port; dependencies are still
++	// waited for, with the default.
++	WaitTimeoutMS *int64 `json:"wait_timeout_ms,omitempty"`
+ }
+ 
+ type GroupsStartResult struct {
