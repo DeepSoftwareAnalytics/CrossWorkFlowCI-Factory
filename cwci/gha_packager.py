@@ -1176,6 +1176,7 @@ def _try_agent_live_container_rescue(
         "REC_PATH=\"/_rec/phase2_bin:$PATH\"; [ -x /_cwci_stage/shim_bin/docker ] && REC_PATH=\"/_cwci_stage/shim_bin:/_rec/phase2_bin:$PATH\"",
         "echo '[cwci-agent-rescue] Re-running airgap-equivalent Phase 2 Runner.Client after live container rescue...'",
         ": > /_rec/rc_out.log",
+        "_LOCAL_NP=\"localhost,127.0.0.1,::1,$(hostname 2>/dev/null || true),$(hostname -I 2>/dev/null | tr ' ' ',' | sed 's/,,*/,/g; s/^,//; s/,$//'),10.0.0.0/8,172.16.0.0/12,192.168.0.0/16\"",
         "_wf_idx=0",
         "for _wf_f in /_rec/norm_wf/*.yml /_rec/norm_wf/*.yaml; do",
         "  [ -f \"$_wf_f\" ] || continue",
@@ -1183,7 +1184,7 @@ def _try_agent_live_container_rescue(
         "  rm -rf \"/_rec/run_rescue_${_wf_idx}\"",
         "  env -u ALL_PROXY -u all_proxy -u npm_config_proxy -u npm_config_https_proxy -u NPM_CONFIG_PROXY -u NPM_CONFIG_HTTPS_PROXY -u JAVA_TOOL_OPTIONS \\",
         "    http_proxy=http://127.0.0.1:9 https_proxy=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9 all_proxy=http://127.0.0.1:9 \\",
-        "    NO_PROXY=localhost,127.0.0.1,::1 no_proxy=localhost,127.0.0.1,::1 PATH=\"$REC_PATH\" \\",
+        "    NO_PROXY=\"$_LOCAL_NP\" no_proxy=\"$_LOCAL_NP\" PATH=\"$REC_PATH\" \\",
         "    UV_CACHE_DIR=/opt/eco-cache/uv UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python UV_FIND_LINKS=/opt/wheels PIP_FIND_LINKS=/opt/wheels \\",
         f"    MONGOMS_DOWNLOAD_DIR=/root/.cache/mongodb-binaries XDG_DATA_HOME=/_rec/xdg timeout {int(runner_wf_timeout)} /_rec/rs/Runner.Client \\",
         "    -C /_rec/repo -W \"$_wf_f\" -P ci-runner=-self-hosted --parallel 1 \\",
@@ -5052,8 +5053,6 @@ def record_once_freeze_image(
             "npm_config_manage_package_manager_versions": "false",
             "COREPACK_ENABLE_STRICT": "0",
             "GIT_DISCOVERY_ACROSS_FILESYSTEM": "1",
-            "no_proxy": "localhost,127.0.0.1,::1",
-            "NO_PROXY": "localhost,127.0.0.1,::1",
         }
         if extra_env:
             overrides.update(extra_env)
@@ -6406,6 +6405,7 @@ CWCI_P2_CURL
   fi
   echo "[cwci-record-once] Starting airgap-equivalent Runner.Client pass for {row['repository']}..."
   : > /_rec/rc_out.log
+  _LOCAL_NP="localhost,127.0.0.1,::1,$(hostname 2>/dev/null || true),$(hostname -I 2>/dev/null | tr ' ' ',' | sed 's/,,*/,/g; s/^,//; s/,$//'),10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
   _wf_idx=0
   for _wf_f in /_rec/norm_wf/*.yml /_rec/norm_wf/*.yaml; do
     [ -f "$_wf_f" ] || continue
@@ -6413,7 +6413,7 @@ CWCI_P2_CURL
     mkdir -p /root/.cache/mongodb-binaries
     env -u ALL_PROXY -u all_proxy -u npm_config_proxy -u npm_config_https_proxy -u NPM_CONFIG_PROXY -u NPM_CONFIG_HTTPS_PROXY -u JAVA_TOOL_OPTIONS \\
       http_proxy=http://127.0.0.1:9 https_proxy=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9 all_proxy=http://127.0.0.1:9 \\
-      NO_PROXY=localhost,127.0.0.1,::1 no_proxy=localhost,127.0.0.1,::1 PATH="$REC_PATH" \\
+      NO_PROXY="$_LOCAL_NP" no_proxy="$_LOCAL_NP" PATH="$REC_PATH" \\
       UV_CACHE_DIR=/opt/eco-cache/uv UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python UV_FIND_LINKS=/opt/wheels PIP_FIND_LINKS=/opt/wheels \\
       MONGOMS_DOWNLOAD_DIR=/root/.cache/mongodb-binaries XDG_DATA_HOME=/_rec/xdg timeout {int(runner_wf_timeout)} /_rec/rs/Runner.Client \\
       -C /_rec/repo \\
@@ -6826,6 +6826,7 @@ fi
 REC_PATH="$PATH"
 [ -x /_cwci_stage/shim_bin/docker ] && REC_PATH="/_cwci_stage/shim_bin:$PATH"
 : > /_rec/wrong_rc_out.log
+_LOCAL_NP="localhost,127.0.0.1,::1,$(hostname 2>/dev/null || true),$(hostname -I 2>/dev/null | tr ' ' ',' | sed 's/,,*/,/g; s/^,//; s/,$//'),10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
 _wg_idx=0
 for _wf_f in /_rec/wrong_norm_wf/*.yml /_rec/wrong_norm_wf/*.yaml; do
   [ -f "$_wf_f" ] || continue
@@ -6833,7 +6834,7 @@ for _wf_f in /_rec/wrong_norm_wf/*.yml /_rec/wrong_norm_wf/*.yaml; do
   mkdir -p /tmp/_cwci_gh_home
   env -u JAVA_TOOL_OPTIONS HOME=/tmp/_cwci_gh_home \\
     http_proxy=http://127.0.0.1:9 https_proxy=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9 \\
-    NO_PROXY=localhost,127.0.0.1,::1 no_proxy=localhost,127.0.0.1,::1 \\
+    NO_PROXY="$_LOCAL_NP" no_proxy="$_LOCAL_NP" \\
     PATH="$REC_PATH" XDG_CACHE_HOME=/root/.cache XDG_DATA_HOME=/root/.local/share UV_CACHE_DIR=/opt/eco-cache/uv UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python \\
     CARGO_NET_OFFLINE=true NPM_CONFIG_OFFLINE=true npm_config_prefer_offline=true \\
     YARN_ENABLE_NETWORK=false UV_OFFLINE=1 PIP_NO_INDEX=1 PIP_FIND_LINKS=/opt/wheels UV_FIND_LINKS=/opt/wheels \\
@@ -6948,6 +6949,7 @@ mkdir -p /_rec/cf_art /_rec/cf_logs
 : > /_rec/cf_rc_out.log
 REC_PATH="$PATH"
 [ -x /_cwci_stage/shim_bin/docker ] && REC_PATH="/_cwci_stage/shim_bin:$PATH"
+_LOCAL_NP="localhost,127.0.0.1,::1,$(hostname 2>/dev/null || true),$(hostname -I 2>/dev/null | tr ' ' ',' | sed 's/,,*/,/g; s/^,//; s/,$//'),10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
 _cf_idx=0
 for _wf_f in /_rec/wrong_norm_wf/*.yml /_rec/wrong_norm_wf/*.yaml; do
   [ -f "$_wf_f" ] || continue
@@ -6955,7 +6957,7 @@ for _wf_f in /_rec/wrong_norm_wf/*.yml /_rec/wrong_norm_wf/*.yaml; do
   mkdir -p /tmp/_cwci_gh_home
   env -u JAVA_TOOL_OPTIONS HOME=/tmp/_cwci_gh_home \\
     http_proxy=http://127.0.0.1:9 https_proxy=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9 \\
-    NO_PROXY=localhost,127.0.0.1,::1 no_proxy=localhost,127.0.0.1,::1 \\
+    NO_PROXY="$_LOCAL_NP" no_proxy="$_LOCAL_NP" \\
     PATH="$REC_PATH" XDG_CACHE_HOME=/root/.cache XDG_DATA_HOME=/root/.local/share UV_CACHE_DIR=/opt/eco-cache/uv UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python \\
     CARGO_NET_OFFLINE=true NPM_CONFIG_OFFLINE=true npm_config_prefer_offline=true \\
     YARN_ENABLE_NETWORK=false UV_OFFLINE=1 PIP_NO_INDEX=1 PIP_FIND_LINKS=/opt/wheels UV_FIND_LINKS=/opt/wheels \\
@@ -7136,6 +7138,7 @@ fi
 REC_PATH="$PATH"
 [ -x /_cwci_stage/shim_bin/docker ] && REC_PATH="/_cwci_stage/shim_bin:$PATH"
 : > /_rec/right_rc_out.log
+_LOCAL_NP="localhost,127.0.0.1,::1,$(hostname 2>/dev/null || true),$(hostname -I 2>/dev/null | tr ' ' ',' | sed 's/,,*/,/g; s/^,//; s/,$//'),10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
 _rg_idx=0
 for _wf_f in /_rec/wrong_norm_wf/*.yml /_rec/wrong_norm_wf/*.yaml; do
   [ -f "$_wf_f" ] || continue
@@ -7143,7 +7146,7 @@ for _wf_f in /_rec/wrong_norm_wf/*.yml /_rec/wrong_norm_wf/*.yaml; do
   mkdir -p /tmp/_cwci_gh_home
   env -u JAVA_TOOL_OPTIONS HOME=/tmp/_cwci_gh_home \\
     http_proxy=http://127.0.0.1:9 https_proxy=http://127.0.0.1:9 HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9 \\
-    NO_PROXY=localhost,127.0.0.1,::1 no_proxy=localhost,127.0.0.1,::1 \\
+    NO_PROXY="$_LOCAL_NP" no_proxy="$_LOCAL_NP" \\
     PATH="$REC_PATH" XDG_CACHE_HOME=/root/.cache XDG_DATA_HOME=/root/.local/share UV_CACHE_DIR=/opt/eco-cache/uv UV_PYTHON_INSTALL_DIR=/opt/eco-cache/uv-python \\
     CARGO_NET_OFFLINE=true NPM_CONFIG_OFFLINE=true npm_config_prefer_offline=true \\
     YARN_ENABLE_NETWORK=false UV_OFFLINE=1 PIP_NO_INDEX=1 PIP_FIND_LINKS=/opt/wheels UV_FIND_LINKS=/opt/wheels \\
