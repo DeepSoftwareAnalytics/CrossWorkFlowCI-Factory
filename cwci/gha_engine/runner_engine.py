@@ -136,8 +136,8 @@ for _cwci_ls in /__w/_cwci_offline_bin/lsof /_cwci_offline_bin/lsof; do
   fi
 done
 mkdir -p -m 0755 /tmp/pytest-of-root 2>/dev/null && chmod 0755 /tmp/pytest-of-root 2>/dev/null || true
-if [ ! -s /etc/machine-id ] || [ "$(tr -cd '0-9a-fA-F' </etc/machine-id 2>/dev/null | wc -c)" -lt 32 ]; then
-  printf '0123456789abcdef0123456789abcdef\n' >/etc/machine-id 2>/dev/null || true
+if [ ! -s /etc/machine-id ] || [ "$(tr -cd '0-9a-fA-F' </etc/machine-id 2>/dev/null | wc -c)" -ne 32 ]; then
+  echo 0123456789abcdef0123456789abcdef >/etc/machine-id 2>/dev/null || true
 fi
 if [ -d /var/lib/dbus ] && [ ! -s /var/lib/dbus/machine-id ]; then
   cp -f /etc/machine-id /var/lib/dbus/machine-id 2>/dev/null || true
