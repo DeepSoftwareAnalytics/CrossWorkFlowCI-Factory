@@ -822,8 +822,10 @@ _FORBIDDEN_AGENT_CMD_RE = re.compile(
 )
 
 
-def _ask_agent_fast(prompt: str, schema: dict[str, Any], *, timeout_sec: int = 75) -> dict[str, Any] | None:
+def _ask_agent_fast(prompt: str, schema: dict[str, Any], *, timeout_sec: int | None = None) -> dict[str, Any] | None:
     import threading
+    if timeout_sec is None:
+        timeout_sec = max(30, int(os.environ.get("CWCI_AGENT_ASK_TIMEOUT_SEC", "240") or 240))
     box: dict[str, Any] = {}
 
     def _worker() -> None:
@@ -957,7 +959,7 @@ def _run_agent_prebuild_gate(
             "3. matrix_pins: if the causal job uses a matrix (e.g. suite/os/python-version), pin dynamic keys to the single Linux branch that reproduces the failure (leave [] if current matrix_pin is already good).\n"
             "4. extra_apt_packages / extra_prewarm_cmds / offline_safe_env: list any non-standard Ubuntu 24.04 apt -dev/CLI packages (<=6) or safe online dependency/codegen commands (<=3, e.g. subdirectory pip/pnpm/cargo fetch or prisma/proto codegen) needed during Phase-1 online pre-warm so Phase-2 offline tests succeed."
         )
-        ans = _ask_agent_fast(prompt, _AGENT_PREBUILD_SCHEMA, timeout_sec=75)
+        ans = _ask_agent_fast(prompt, _AGENT_PREBUILD_SCHEMA, timeout_sec=240)
         if ans is not None:
             try:
                 save(cache_p, {"fingerprint": fingerprint, "updated": time.time(), "result": ans})
@@ -1109,7 +1111,7 @@ def _try_agent_live_container_rescue(
         "- verdict='transient_network': ONLY if a local action server / runner infra glitch occurred.\n"
         "- verdict='repairable': if the failure is caused by 1-4 missing Ubuntu 24.04 apt packages, missing Python wheels/packages, missing global npm CLI tools, a missed subdirectory dependency install / codegen step, or a missing safe env var that we can install online inside the STILL-RUNNING container in 45s and re-run Phase 2!"
     )
-    plan = _ask_agent_fast(prompt, _AGENT_LIVE_RESCUE_SCHEMA, timeout_sec=75)
+    plan = _ask_agent_fast(prompt, _AGENT_LIVE_RESCUE_SCHEMA, timeout_sec=240)
     if not isinstance(plan, dict):
         return False, rc_txt, ""
 
@@ -10120,7 +10122,7 @@ def _agent_eval_hot_repair_plan(
         "  4) Missing git submodules (e.g. `./ci/sub/lib.sh`): `git clone --depth 1 https://github.com/<org>/<sub>.git /opt/cwci-submodules/<sub_path>` (auto-hydrated into workspace offline!);\n"
         "  5) `/bin/sh` dash hitting `set -o pipefail`: `ln -sfn /bin/bash /bin/sh` + `offline_safe_env: [{'key': 'SHELL', 'value': '/bin/bash'}]`."
     )
-    plan = _ask_agent_fast(prompt, _AGENT_LIVE_RESCUE_SCHEMA, timeout_sec=65)
+    plan = _ask_agent_fast(prompt, _AGENT_LIVE_RESCUE_SCHEMA, timeout_sec=240)
     if not isinstance(plan, dict):
         return "skip", [], [], {}, ""
 
