@@ -1,0 +1,1254 @@
+diff --git a/.github/workflows/publish-harnesses.yml b/.github/workflows/publish-harnesses.yml
+index fa710b7..2860fa6 100644
+--- a/.github/workflows/publish-harnesses.yml
++++ b/.github/workflows/publish-harnesses.yml
+@@ -35,8 +35,8 @@ concurrency:
+ 
+ env:
+   REGISTRY: higress-registry.cn-hangzhou.cr.aliyuncs.com
+-  CODEX_REF: 1cab4e29c0900a4e020a82b8e8a6b968419aaca6
+-  CLAUDECODE_REF: 76872ebbe5ea0ba7a8c1deb4f76db8e4517ec9b8
++  CODEX_REF: bbf455afd9045832a297a1fcd74838c99f12d581
++  CLAUDECODE_REF: 7094016a64b1fef41cb777032f0d413c8f259a30
+ 
+ jobs:
+   prepare:
+diff --git a/agentteams-controller/internal/app/app.go b/agentteams-controller/internal/app/app.go
+index 7b6ab26..d219807 100644
+--- a/agentteams-controller/internal/app/app.go
++++ b/agentteams-controller/internal/app/app.go
+@@ -38,6 +38,7 @@ import (
+ 	"k8s.io/client-go/kubernetes"
+ 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+ 	"k8s.io/client-go/rest"
++	"k8s.io/client-go/tools/record"
+ 	ctrl "sigs.k8s.io/controller-runtime"
+ 	"sigs.k8s.io/controller-runtime/pkg/cache"
+ 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
+@@ -466,7 +467,7 @@ func (a *App) initBackends(_ context.Context) error {
+ 			ControllerName: a.cfg.ControllerName,
+ 		})
+ 	}
+-	workerBackends := buildWorkerBackends(a.cfg, a.scheme, a.remoteClientCache)
++	workerBackends := buildWorkerBackends(a.cfg, a.scheme, a.remoteClientCache, a.mgr.GetEventRecorderFor("agentteams-controller"))
+ 	a.registry = backend.NewRegistry(workerBackends)
+ 	return nil
+ }
+@@ -959,11 +960,13 @@ func bootstrapAdminCLIToken(ctx context.Context, prov *service.Provisioner) erro
+ // backend doesn't need it.
+ // Gateway selection is handled in initInfraClients via gateway.Client,
+ // so this function only cares about worker runtimes (docker vs k8s).
+-func buildWorkerBackends(cfg *config.Config, scheme *runtime.Scheme, remoteCache backend.RemoteClusterClientProvider) []backend.WorkerBackend {
++func buildWorkerBackends(cfg *config.Config, scheme *runtime.Scheme, remoteCache backend.RemoteClusterClientProvider, recorder record.EventRecorder) []backend.WorkerBackend {
+ 	var workers []backend.WorkerBackend
+ 
+ 	if cfg.KubeMode == "embedded" {
+-		workers = append(workers, backend.NewDockerBackend(cfg.DockerConfig(), cfg.ContainerPrefix))
++		dockerConfig := cfg.DockerConfig()
++		dockerConfig.EventRecorder = recorder
++		workers = append(workers, backend.NewDockerBackend(dockerConfig, cfg.ContainerPrefix))
+ 	}
+ 
+ 	effectiveBackend := cfg.WorkerBackend
+diff --git a/agentteams-controller/internal/backend/docker.go b/agentteams-controller/internal/backend/docker.go
+index edc02e0..ab70436 100644
+--- a/agentteams-controller/internal/backend/docker.go
++++ b/agentteams-controller/internal/backend/docker.go
+@@ -23,6 +23,9 @@ import (
+ 	"time"
+ 
+ 	v1beta1 "github.com/agentscope-ai/AgentTeams/agentteams-controller/api/v1beta1"
++	corev1 "k8s.io/api/core/v1"
++	"k8s.io/apimachinery/pkg/runtime"
++	"k8s.io/client-go/tools/record"
+ )
+ 
+ // DockerConfig holds Docker backend configuration.
+@@ -39,6 +42,7 @@ type DockerConfig struct {
+ 	OpenCodeWorkerImage        string
+ 	ClaudeCodeWorkerImage      string
+ 	DefaultNetwork             string // default Docker network (default "agentteams-net")
++	EventRecorder              record.EventRecorder
+ }
+ 
+ // DockerBackend manages worker containers via the Docker Engine API over a Unix socket.
+@@ -217,6 +221,20 @@ func (d *DockerBackend) Create(ctx context.Context, req CreateRequest) (*WorkerR
+ 		// Use the exact inspected image even if the local tag is updated concurrently.
+ 		req.Image = inspected.ID
+ 	}
++	if SupportsDockerWorkerVolume(req.Runtime) && req.Labels[v1beta1.LabelWorker] != "" {
++		volumeName := containerName + "-volume"
++		// Docker reuses an existing local volume with this name on replacement.
++		// Create explicitly so a volume-only failure does not block container startup.
++		if err := d.ensureWorkerVolume(ctx, volumeName); err != nil {
++			message := fmt.Sprintf("Starting Worker %s without persistent Docker volume %s: %v", req.Name, volumeName, err)
++			log.Printf("[WARN] [Docker] %s", message)
++			if owner, ok := req.Owner.(runtime.Object); ok && cfg.EventRecorder != nil {
++				cfg.EventRecorder.Event(owner, corev1.EventTypeWarning, "WorkerVolumeCreateFailed", message)
++			}
++		} else {
++			req.Volumes = append(req.Volumes, VolumeMount{HostPath: volumeName, ContainerPath: "/opt/agent-data"})
++		}
++	}
+ 
+ 	// Detect console port from env (for CoPaw workers)
+ 	consolePort := ""
+@@ -293,6 +311,32 @@ func (d *DockerBackend) Create(ctx context.Context, req CreateRequest) (*WorkerR
+ 	}
+ }
+ 
++func (d *DockerBackend) ensureWorkerVolume(ctx context.Context, name string) error {
++	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
++	defer cancel()
++
++	var body bytes.Buffer
++	if err := json.NewEncoder(&body).Encode(map[string]string{"Name": name}); err != nil {
++		return err
++	}
++	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://localhost/volumes/create", &body)
++	if err != nil {
++		return err
++	}
++	req.Header.Set("Content-Type", "application/json")
++	resp, err := d.client.Do(req)
++	if err != nil {
++		return err
++	}
++	defer resp.Body.Close()
++	if resp.StatusCode != http.StatusCreated {
++		message, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
++		return fmt.Errorf("Docker API status %d: %s", resp.StatusCode, strings.TrimSpace(string(message)))
++	}
++	_, _ = io.Copy(io.Discard, resp.Body)
++	return nil
++}
++
+ func dockerAuthVolumeName(containerName string) string {
+ 	return containerName + "-auth"
+ }
+diff --git a/agentteams-controller/internal/backend/docker_test.go b/agentteams-controller/internal/backend/docker_test.go
+index c0aaaec..6fd4bfd 100644
+--- a/agentteams-controller/internal/backend/docker_test.go
++++ b/agentteams-controller/internal/backend/docker_test.go
+@@ -10,6 +10,9 @@ import (
+ 	"net/http/httptest"
+ 	"strings"
+ 	"testing"
++
++	v1beta1 "github.com/agentscope-ai/AgentTeams/agentteams-controller/api/v1beta1"
++	"k8s.io/client-go/tools/record"
+ )
+ 
+ // mockDockerAPI creates a test HTTP server that simulates Docker Engine API responses.
+@@ -445,8 +448,10 @@ func TestDockerCreatePullsImage(t *testing.T) {
+ // field of every POST /containers/create request. Other endpoints return the
+ // minimum responses required to make DockerBackend.Create succeed.
+ type capturedCreateBodies struct {
+-	srv    *httptest.Server
+-	images []string
++	srv         *httptest.Server
++	images      []string
++	binds       [][]string
++	volumeNames []string
+ }
+ 
+ func (c *capturedCreateBodies) lastImage() string {
+@@ -456,7 +461,7 @@ func (c *capturedCreateBodies) lastImage() string {
+ 	return c.images[len(c.images)-1]
+ }
+ 
+-func captureCreateImagesServer(t *testing.T) *capturedCreateBodies {
++func captureCreateImagesServer(t *testing.T, volumeStatus int) *capturedCreateBodies {
+ 	t.Helper()
+ 	captured := &capturedCreateBodies{}
+ 
+@@ -464,12 +469,26 @@ func captureCreateImagesServer(t *testing.T) *capturedCreateBodies {
+ 	mux.HandleFunc("GET /images/", func(w http.ResponseWriter, _ *http.Request) {
+ 		json.NewEncoder(w).Encode(map[string]string{"Id": "sha256-x"})
+ 	})
++	mux.HandleFunc("POST /volumes/create", func(w http.ResponseWriter, r *http.Request) {
++		var body struct{ Name string }
++		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
++			t.Error(err)
++		}
++		captured.volumeNames = append(captured.volumeNames, body.Name)
++		w.WriteHeader(volumeStatus)
++		if volumeStatus != http.StatusCreated {
++			_, _ = io.WriteString(w, `{"message":"volume driver unavailable"}`)
++		}
++	})
+ 	mux.HandleFunc("POST /containers/create", func(w http.ResponseWriter, r *http.Request) {
+-		var body map[string]interface{}
++		var body dockerCreatePayload
+ 		json.NewDecoder(r.Body).Decode(&body)
+-		if img, ok := body["Image"].(string); ok {
+-			captured.images = append(captured.images, img)
++		captured.images = append(captured.images, body.Image)
++		var binds []string
++		if body.HostConfig != nil {
++			binds = body.HostConfig.Binds
+ 		}
++		captured.binds = append(captured.binds, binds)
+ 		w.WriteHeader(http.StatusCreated)
+ 		json.NewEncoder(w).Encode(map[string]string{"Id": "sha256-test"})
+ 	})
+@@ -490,6 +509,98 @@ func captureCreateImagesServer(t *testing.T) *capturedCreateBodies {
+ 	return captured
+ }
+ 
++func TestDockerCreateKeepsWorkerVolumeOnReplacement(t *testing.T) {
++	captured := captureCreateImagesServer(t, http.StatusCreated)
++	defer captured.srv.Close()
++	d := &DockerBackend{
++		client:          &http.Client{Transport: &testTransport{serverURL: captured.srv.URL}},
++		containerPrefix: "test-worker-",
++	}
++	ctx := context.Background()
++	req := CreateRequest{
++		Name: "reviewer", Runtime: RuntimeCodex, Image: "codex:test",
++		Labels: map[string]string{"agentteams.io/worker": "reviewer"},
++	}
++	if _, err := d.Create(ctx, req); err != nil {
++		t.Fatal(err)
++	}
++	req.Image = "codex:updated"
++	if _, err := d.Create(ctx, req); err != nil {
++		t.Fatal(err)
++	}
++	if len(captured.volumeNames) != 2 || captured.volumeNames[0] != "test-worker-reviewer-volume" || captured.volumeNames[1] != captured.volumeNames[0] {
++		t.Fatalf("expected the same volume on both creates, got %v", captured.volumeNames)
++	}
++	for i, binds := range captured.binds {
++		if len(binds) != 1 || binds[0] != "test-worker-reviewer-volume:/opt/agent-data" {
++			t.Errorf("container creation %d used mounts %v", i+1, binds)
++		}
++	}
++}
++
++func TestDockerCreateWorkerVolumeScope(t *testing.T) {
++	for _, tc := range []struct {
++		runtime string
++		enabled bool
++	}{
++		{RuntimeCodex, true}, {RuntimeQwenPaw, true}, {RuntimeHermes, true},
++		{RuntimeDeepSeekHarness, true}, {RuntimeOpenHuman, true}, {RuntimeClaudeCode, true},
++		{RuntimeOpenClaw, false}, {RuntimeOpenCode, false}, {RuntimeQoder, false}, {RuntimeCopaw, false},
++	} {
++		t.Run(tc.runtime, func(t *testing.T) {
++			captured := captureCreateImagesServer(t, http.StatusCreated)
++			defer captured.srv.Close()
++			d := newTestDockerBackend(t, captured.srv.URL)
++			for _, worker := range []bool{true, false} {
++				labels := map[string]string{}
++				if worker {
++					labels[v1beta1.LabelWorker] = "alice"
++				}
++				capturedBefore := len(captured.volumeNames)
++				if _, err := d.Create(context.Background(), CreateRequest{
++					Name: "alice", Runtime: tc.runtime, Image: "test:local", Labels: labels,
++				}); err != nil {
++					t.Fatal(err)
++				}
++				if got, want := len(captured.volumeNames) > capturedBefore, worker && tc.enabled; got != want {
++					t.Fatalf("volume created for worker=%t runtime=%s: got %t, want %t", worker, tc.runtime, got, want)
++				}
++			}
++		})
++	}
++}
++
++func TestDockerCreateStartsCodexWorkerWithoutVolumeAndRecordsWarning(t *testing.T) {
++	captured := captureCreateImagesServer(t, http.StatusInternalServerError)
++	defer captured.srv.Close()
++	recorder := record.NewFakeRecorder(1)
++	d := &DockerBackend{
++		config:          DockerConfig{EventRecorder: recorder},
++		client:          &http.Client{Transport: &testTransport{serverURL: captured.srv.URL}},
++		containerPrefix: "test-worker-",
++	}
++	result, err := d.Create(context.Background(), CreateRequest{
++		Name: "reviewer", Runtime: RuntimeCodex, Image: "codex:test",
++		Labels: map[string]string{v1beta1.LabelWorker: "reviewer"},
++		Owner:  &v1beta1.Worker{},
++	})
++	if err != nil || result.Status != StatusRunning {
++		t.Fatalf("expected the worker to start without a volume, got %+v, %v", result, err)
++	}
++	if len(captured.binds) != 1 || len(captured.binds[0]) != 0 {
++		t.Fatalf("expected the failed volume to be omitted, got %v", captured.binds)
++	}
++	select {
++	case warning := <-recorder.Events:
++		if !strings.HasPrefix(warning, "Warning WorkerVolumeCreateFailed ") ||
++			!strings.Contains(warning, "test-worker-reviewer-volume") || !strings.Contains(warning, "volume driver unavailable") {
++			t.Fatalf("unexpected warning: %s", warning)
++		}
++	default:
++		t.Fatal("no Warning event recorded")
++	}
++}
++
+ func TestDockerStatus(t *testing.T) {
+ 	srv := mockDockerAPI(t)
+ 	defer srv.Close()
+@@ -709,7 +820,7 @@ func TestDockerCreateResolvesImageFromRuntime(t *testing.T) {
+ 	}
+ 	for _, tc := range cases {
+ 		t.Run(tc.name, func(t *testing.T) {
+-			capturedImages := captureCreateImagesServer(t)
++			capturedImages := captureCreateImagesServer(t, http.StatusCreated)
+ 			defer capturedImages.srv.Close()
+ 
+ 			b := &DockerBackend{
+@@ -753,7 +864,7 @@ func TestDockerCreateResolvesImageFromRuntime(t *testing.T) {
+ // the built-in agentteams-copaw-worker:latest fallback. test-29 does not
+ // cover this case because it explicitly pins spec.image.
+ func TestDockerCreateRecreationKeepsLegacyCopawImage(t *testing.T) {
+-	capturedImages := captureCreateImagesServer(t)
++	capturedImages := captureCreateImagesServer(t, http.StatusCreated)
+ 	defer capturedImages.srv.Close()
+ 
+ 	// Same image test-29 pins as the legacy fingerprint (old chart default
+diff --git a/agentteams-controller/internal/backend/interface.go b/agentteams-controller/internal/backend/interface.go
+index 3a2fa5e..cf6b7f5 100644
+--- a/agentteams-controller/internal/backend/interface.go
++++ b/agentteams-controller/internal/backend/interface.go
+@@ -79,6 +79,16 @@ func SupportsAutonomousChecks(runtime string) bool {
+ 	}
+ }
+ 
++// SupportsDockerWorkerVolume reports whether the Harness supports persistent tools.
++func SupportsDockerWorkerVolume(runtime string) bool {
++	switch runtime {
++	case RuntimeCodex, RuntimeQwenPaw, RuntimeHermes, RuntimeDeepSeekHarness, RuntimeOpenHuman, RuntimeClaudeCode:
++		return true
++	default:
++		return false
++	}
++}
++
+ // UsesMemberRuntimeConfig reports whether a runtime consumes the
+ // controller-projected agents/<runtimeName>/runtime/runtime.yaml contract.
+ func UsesMemberRuntimeConfig(runtime string) bool {
+diff --git a/agentteams-controller/internal/server/gateway_assets.go b/agentteams-controller/internal/server/gateway_assets.go
+index 27c52b5..b06555f 100644
+--- a/agentteams-controller/internal/server/gateway_assets.go
++++ b/agentteams-controller/internal/server/gateway_assets.go
+@@ -154,14 +154,29 @@ func (h *gatewayAssets) models(ctx context.Context, req gatewayAssetRequest) (an
+ 		if err == nil && req.Name != "" && v == nil {
+ 			return nil, assetError(404, "model provider not found")
+ 		}
++		if err != nil {
++			return nil, err
++		}
++		descriptions, _, err := h.resources.modelDescriptions(ctx)
++		if err != nil {
++			return nil, assetError(503, "connection descriptions could not be read")
++		}
++		addModelDescriptions(v, descriptions)
+ 		maskProviderTokens(v)
+-		return v, err
+-	case "save":
++		return v, nil
++	case "save", "save-with-description":
+ 		provider := decodeObject(req.Input)
+ 		name := textField(provider["name"])
+ 		if !validModelName(name) {
+ 			return nil, assetError(400, "invalid provider name")
+ 		}
++		description, err := popModelDescription(provider)
++		if err != nil {
++			return nil, assetError(400, err.Error())
++		}
++		if req.Action == "save-with-description" && description == nil {
++			return nil, assetError(400, "description is required for this action")
++		}
+ 		if req.Update {
+ 			value, err := h.ai(ctx, "GET", "providers", name, nil)
+ 			if err != nil {
+@@ -171,6 +186,14 @@ func (h *gatewayAssets) models(ctx context.Context, req gatewayAssetRequest) (an
+ 			if previous == nil {
+ 				return nil, assetError(404, "model provider not found")
+ 			}
++			if description != nil && len(provider) == 1 {
++				if err := h.resources.saveModelDescription(ctx, name, *description); err != nil {
++					return nil, assetError(503, "description could not be saved")
++				}
++				addModelDescriptions(previous, map[string]string{name: *description})
++				maskProviderTokens(previous)
++				return previous, nil
++			}
+ 			tokens, _ := provider["tokens"].([]any)
+ 			if len(tokens) == 0 {
+ 				tokens, _ = previous["tokens"].([]any)
+@@ -201,7 +224,7 @@ func (h *gatewayAssets) models(ctx context.Context, req gatewayAssetRequest) (an
+ 		if req.Update {
+ 			method, target = "PUT", name
+ 		}
+-		_, err := h.ai(ctx, method, "providers", target, provider)
++		_, err = h.ai(ctx, method, "providers", target, provider)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+@@ -209,7 +232,16 @@ func (h *gatewayAssets) models(ctx context.Context, req gatewayAssetRequest) (an
+ 		if err != nil {
+ 			return nil, assetError(502, "model connection saved, but route synchronization failed; retry save with update=true")
+ 		}
+-		return map[string]any{"name": name, "ready": route != "", "route": route, "message": "model connection saved; bind a Worker and verify its gateway identity before reporting it usable"}, nil
++		if description != nil {
++			if err := h.resources.saveModelDescription(ctx, name, *description); err != nil {
++				return nil, assetError(503, "connection saved, but its description could not be saved; retry save with update=true")
++			}
++		}
++		result := map[string]any{"name": name, "ready": route != "", "route": route, "message": "model connection saved; bind a Worker and verify its gateway identity before reporting it usable"}
++		if description != nil && *description != "" {
++			result["description"] = *description
++		}
++		return result, nil
+ 	case "verify", "probe":
+ 		return h.probeModel(ctx, req)
+ 	case "bind":
+diff --git a/agentteams-controller/internal/server/gateway_handler.go b/agentteams-controller/internal/server/gateway_handler.go
+index d43bd0b..3e90889 100644
+--- a/agentteams-controller/internal/server/gateway_handler.go
++++ b/agentteams-controller/internal/server/gateway_handler.go
+@@ -18,6 +18,7 @@ import (
+ // GatewayHandler handles /api/v1/gateway/* requests using the unified gateway.Client.
+ type GatewayHandler struct {
+ 	gw                     gateway.Client
++	resources              *ResourceHandler
+ 	fallbackConfigWritable bool
+ }
+ 
+diff --git a/agentteams-controller/internal/server/gateway_management.go b/agentteams-controller/internal/server/gateway_management.go
+index f85f15c..22ff356 100644
+--- a/agentteams-controller/internal/server/gateway_management.go
++++ b/agentteams-controller/internal/server/gateway_management.go
+@@ -40,6 +40,10 @@ func (h *GatewayHandler) ManageAI(w http.ResponseWriter, r *http.Request) {
+ 		if name != "" {
+ 			value["name"] = name
+ 		}
++		if _, hasDescription := value["description"]; resource == "providers" && hasDescription {
++			httputil.WriteError(w, 400, "use the model asset API to save a description")
++			return
++		}
+ 		if err := validateAIManagement(resource, value, r.Method == http.MethodPut); err != "" {
+ 			httputil.WriteError(w, 400, err)
+ 			return
+@@ -62,18 +66,36 @@ func (h *GatewayHandler) ManageAI(w http.ResponseWriter, r *http.Request) {
+ 		httputil.WriteError(w, status, "gateway rejected the operation")
+ 		return
+ 	}
+-	if len(response) == 0 {
+-		w.WriteHeader(status)
+-		return
+-	}
+ 	var value interface{}
+-	if json.Unmarshal(response, &value) != nil {
++	if len(response) != 0 && json.Unmarshal(response, &value) != nil {
+ 		httputil.WriteError(w, 502, "invalid gateway response")
+ 		return
+ 	}
+ 	if resource == "providers" {
++		if r.Method == http.MethodDelete && h.resources != nil {
++			if result, ok := value.(map[string]any); ok && result["success"] == false {
++				httputil.WriteError(w, 502, "gateway rejected the operation")
++				return
++			}
++			if err := h.resources.saveModelDescription(r.Context(), name, ""); err != nil {
++				httputil.WriteError(w, 503, "connection deleted, but its description could not be cleared")
++				return
++			}
++		}
++		if r.Method == http.MethodGet && value != nil {
++			descriptions, _, err := h.resources.modelDescriptions(r.Context())
++			if err != nil {
++				httputil.WriteError(w, 503, "connection descriptions could not be read")
++				return
++			}
++			addModelDescriptions(value, descriptions)
++		}
+ 		maskProviderTokens(value)
+ 	}
++	if value == nil {
++		w.WriteHeader(status)
++		return
++	}
+ 	if resource == "routes" {
+ 		if envelope, ok := value.(map[string]interface{}); ok {
+ 			envelope["fallbackConfigWritable"] = h.fallbackConfigWritable
+@@ -107,6 +129,9 @@ func validateAIManagement(resource string, value map[string]interface{}, update
+ 		return "name is required"
+ 	}
+ 	if resource == "providers" {
++		if !update && !newModelConnectionID.MatchString(textField(value["name"])) {
++			return "connection ID must be 1–40 lowercase ASCII letters, digits or hyphens, and start and end with a letter or digit"
++		}
+ 		if v, exists := value["type"]; (!update || exists) && !nonempty(v) {
+ 			return "provider type is required"
+ 		}
+diff --git a/agentteams-controller/internal/server/http.go b/agentteams-controller/internal/server/http.go
+index b85da7c..74f4568 100644
+--- a/agentteams-controller/internal/server/http.go
++++ b/agentteams-controller/internal/server/http.go
+@@ -592,6 +592,7 @@ func NewHTTPServer(addr string, deps ServerDeps) *HTTPServer {
+ 	mux.Handle("GET /api/v1/gateway/model-probe-policy", mw.RequireAuthz(authpkg.ActionGet, "gateway", nil)(http.HandlerFunc(rh.GetModelProbePolicy)))
+ 	mux.Handle("PUT /api/v1/gateway/model-probe-policy", mw.RequireAuthz(authpkg.ActionUpdate, "gateway", nil)(http.HandlerFunc(rh.PutModelProbePolicy)))
+ 	gh := NewGatewayHandler(deps.Gateway)
++	gh.resources = rh
+ 	managerMCPHandler := mw.Authenticate(managerMCP(deps))
+ 	mux.Handle("POST /api/v1/gateway/manager-mcp/service-sources", managerMCPHandler)
+ 	mux.Handle("GET /api/v1/gateway/manager-mcp/mcpServer", managerMCPHandler)
+diff --git a/agentteams-controller/internal/server/human_auth_integration_test.go b/agentteams-controller/internal/server/human_auth_integration_test.go
+index 813e1a1..3748c20 100644
+--- a/agentteams-controller/internal/server/human_auth_integration_test.go
++++ b/agentteams-controller/internal/server/human_auth_integration_test.go
+@@ -11,6 +11,7 @@ import (
+ 	v1beta1 "github.com/agentscope-ai/AgentTeams/agentteams-controller/api/v1beta1"
+ 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/auth"
+ 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/gateway"
++	corev1 "k8s.io/api/core/v1"
+ 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+ 	"k8s.io/apimachinery/pkg/runtime"
+ 	"sigs.k8s.io/controller-runtime/pkg/client"
+@@ -49,6 +50,9 @@ func TestHumanControllerGatewayFlow(t *testing.T) {
+ 	}))
+ 	defer console.Close()
+ 	scheme := runtime.NewScheme()
++	if err := corev1.AddToScheme(scheme); err != nil {
++		t.Fatal(err)
++	}
+ 	if err := v1beta1.AddToScheme(scheme); err != nil {
+ 		t.Fatal(err)
+ 	}
+diff --git a/agentteams-controller/internal/server/model_connection_metadata.go b/agentteams-controller/internal/server/model_connection_metadata.go
+new file mode 100644
+index 0000000..7e2224b
+--- /dev/null
++++ b/agentteams-controller/internal/server/model_connection_metadata.go
+@@ -0,0 +1,117 @@
++package server
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"regexp"
++	"strings"
++	"unicode/utf8"
++
++	corev1 "k8s.io/api/core/v1"
++	apierrors "k8s.io/apimachinery/pkg/api/errors"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/client-go/util/retry"
++	"sigs.k8s.io/controller-runtime/pkg/client"
++)
++
++const modelConnectionMetadataName = "agentteams-model-connection-metadata"
++const modelConnectionDescriptionsKey = "descriptions.json"
++
++// Reserve space for derived route and service-source names.
++var newModelConnectionID = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$`)
++
++func popModelDescription(provider map[string]any) (*string, error) {
++	value, exists := provider["description"]
++	delete(provider, "description")
++	if !exists {
++		return nil, nil
++	}
++	s, ok := value.(string)
++	if !ok || utf8.RuneCountInString(s) > 256 {
++		return nil, errors.New("description must be a string of at most 256 characters")
++	}
++	s = strings.TrimSpace(s)
++	return &s, nil
++}
++
++func (h *ResourceHandler) modelDescriptions(ctx context.Context) (map[string]string, *corev1.ConfigMap, error) {
++	descriptions := map[string]string{}
++	if h == nil {
++		return descriptions, nil, nil
++	}
++	if h.referenceReader() == nil {
++		return nil, nil, errors.New("configuration storage unavailable")
++	}
++	cm := &corev1.ConfigMap{}
++	err := h.referenceReader().Get(ctx, client.ObjectKey{Namespace: h.namespace, Name: modelConnectionMetadataName}, cm)
++	if apierrors.IsNotFound(err) {
++		return descriptions, nil, nil
++	}
++	if err != nil {
++		return nil, nil, err
++	}
++	if raw := cm.Data[modelConnectionDescriptionsKey]; raw != "" {
++		if err := json.Unmarshal([]byte(raw), &descriptions); err != nil {
++			return nil, nil, err
++		}
++		if descriptions == nil {
++			descriptions = map[string]string{}
++		}
++	}
++	return descriptions, cm, nil
++}
++
++func (h *ResourceHandler) saveModelDescription(ctx context.Context, name, description string) error {
++	if h == nil || h.client == nil {
++		return errors.New("configuration storage unavailable")
++	}
++	return retry.OnError(retry.DefaultRetry, func(err error) bool {
++		return apierrors.IsConflict(err) || apierrors.IsAlreadyExists(err)
++	}, func() error {
++		values, cm, err := h.modelDescriptions(ctx)
++		if err != nil {
++			return err
++		}
++		if values[name] == description {
++			return nil
++		}
++		if description == "" {
++			delete(values, name)
++		} else {
++			values[name] = description
++		}
++		data, err := json.Marshal(values)
++		if err != nil {
++			return err
++		}
++		if cm == nil {
++			cm = &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: modelConnectionMetadataName, Namespace: h.namespace}, Data: map[string]string{modelConnectionDescriptionsKey: string(data)}}
++			return h.client.Create(ctx, cm)
++		}
++		if cm.Data == nil {
++			cm.Data = map[string]string{}
++		}
++		cm.Data[modelConnectionDescriptionsKey] = string(data)
++		return h.client.Update(ctx, cm)
++	})
++}
++
++func addModelDescriptions(value any, descriptions map[string]string) {
++	switch v := value.(type) {
++	case []any:
++		for _, item := range v {
++			addModelDescriptions(item, descriptions)
++		}
++	case map[string]any:
++		if name, ok := v["name"].(string); ok {
++			delete(v, "description")
++			if description := descriptions[name]; description != "" {
++				v["description"] = description
++			}
++			return
++		}
++		addModelDescriptions(v["data"], descriptions)
++		addModelDescriptions(v["providers"], descriptions)
++	}
++}
+diff --git a/agentteams-controller/internal/server/model_connection_metadata_test.go b/agentteams-controller/internal/server/model_connection_metadata_test.go
+new file mode 100644
+index 0000000..c3ad8c6
+--- /dev/null
++++ b/agentteams-controller/internal/server/model_connection_metadata_test.go
+@@ -0,0 +1,93 @@
++package server
++
++import (
++	"context"
++	"net/http"
++	"net/http/httptest"
++	"reflect"
++	"strings"
++	"testing"
++
++	corev1 "k8s.io/api/core/v1"
++	"k8s.io/apimachinery/pkg/runtime"
++	"sigs.k8s.io/controller-runtime/pkg/client"
++	"sigs.k8s.io/controller-runtime/pkg/client/fake"
++)
++
++func TestSharedModelConnectionDescriptions(t *testing.T) {
++	ctx := context.Background()
++	scheme := runtime.NewScheme()
++	if err := corev1.AddToScheme(scheme); err != nil {
++		t.Fatal(err)
++	}
++	kube := fake.NewClientBuilder().WithScheme(scheme).Build()
++	resources := NewResourceHandler(kube, "test", nil, "", nil)
++	instance := map[string]any{"name": "qwen-prod", "tokens": []string{"secret"}}
++	gateway := &assetGateway{responses: map[string]any{
++		"GET providers/":          []any{instance, map[string]any{"name": "another"}},
++		"GET providers/qwen-prod": instance,
++		"GET providers/another":   map[string]any{"name": "another"},
++	}}
++	bot := &gatewayAssets{gateway: gateway, resources: resources}
++	dashboard := NewGatewayHandler(gateway)
++	dashboard.resources = resources
++	request := func(method, name string) *httptest.ResponseRecorder {
++		t.Helper()
++		req := httptest.NewRequest(method, "/", nil)
++		req.SetPathValue("resource", "providers")
++		req.SetPathValue("name", name)
++		w := httptest.NewRecorder()
++		dashboard.ManageAI(w, req)
++		return w
++	}
++	expectDescription := func(w *httptest.ResponseRecorder, want string) {
++		t.Helper()
++		if w.Code != http.StatusOK || (want == "" && strings.Contains(w.Body.String(), `"description"`)) ||
++			(want != "" && !strings.Contains(w.Body.String(), `"description":"`+want+`"`)) || strings.Contains(w.Body.String(), "secret") {
++			t.Fatalf("%d %s", w.Code, w.Body.String())
++		}
++	}
++
++	expectDescription(request("GET", ""), "")
++	w := assetRequest(t, bot, "models", `{"action":"save","input":{"name":"中文","type":"openai","tokens":["secret"],"description":"说明"}}`)
++	if w.Code != 400 || len(gateway.calls) != 1 {
++		t.Fatalf("invalid ID reached gateway: %d %v", w.Code, gateway.calls)
++	}
++	expectDescription(assetRequest(t, bot, "models", `{"action":"save","input":{"name":"qwen-prod","type":"openai","tokens":["secret"],"description":"生产模型"}}`), "生产模型")
++	if _, ok := gateway.payloads["POST providers/"]["description"]; ok {
++		t.Fatal("description leaked to gateway")
++	}
++	expectDescription(request("GET", ""), "生产模型")
++	expectDescription(assetRequest(t, bot, "models", `{"action":"get","name":"qwen-prod"}`), "生产模型")
++
++	gateway.calls = nil
++	expectDescription(assetRequest(t, bot, "models", `{"action":"save-with-description","update":true,"input":{"name":"qwen-prod","description":"新备注"}}`), "新备注")
++	if !reflect.DeepEqual(gateway.calls, []string{"GET providers/qwen-prod"}) {
++		t.Fatal(gateway.calls)
++	}
++	if err := resources.saveModelDescription(ctx, "another", "另一个"); err != nil {
++		t.Fatal(err)
++	}
++	var cm corev1.ConfigMapList
++	if err := kube.List(ctx, &cm, client.InNamespace("test")); err != nil || len(cm.Items) != 1 || cm.Items[0].Name != modelConnectionMetadataName {
++		t.Fatalf("expected one ConfigMap: %#v, %v", cm.Items, err)
++	}
++	expectDescription(assetRequest(t, bot, "models", `{"action":"save","update":true,"input":{"name":"qwen-prod","description":""}}`), "")
++	expectDescription(request("GET", "qwen-prod"), "")
++	expectDescription(request("GET", "another"), "另一个")
++
++	if err := resources.saveModelDescription(ctx, "qwen-prod", "旧备注"); err != nil {
++		t.Fatal(err)
++	}
++	gateway.fail = "DELETE providers/qwen-prod"
++	if w := request("DELETE", "qwen-prod"); w.Code != 502 {
++		t.Fatalf("%d %s", w.Code, w.Body.String())
++	}
++	expectDescription(request("GET", "qwen-prod"), "旧备注")
++	gateway.fail = ""
++	if w := request("DELETE", "qwen-prod"); w.Code != 200 {
++		t.Fatalf("%d %s", w.Code, w.Body.String())
++	}
++	expectDescription(request("GET", "qwen-prod"), "")
++	expectDescription(request("GET", "another"), "另一个")
++}
+diff --git a/agentteams-controller/internal/server/task_create.go b/agentteams-controller/internal/server/task_create.go
+index 75a93ff..0d668d8 100644
+--- a/agentteams-controller/internal/server/task_create.go
++++ b/agentteams-controller/internal/server/task_create.go
+@@ -17,6 +17,7 @@ import (
+ 
+ 	authpkg "github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/auth"
+ 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/httputil"
++	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/service"
+ )
+ 
+ const repeatedTaskRequestMessage = "A distinct input repeats the original request without amending it. Use its own inputId for independent work; do not pass it as relatedInputIds. No new Task was registered by this call."
+@@ -274,10 +275,46 @@ func (h *CoordinationHandler) taskSourceRequestFor(ctx context.Context, kind, ac
+ 	if json.NewDecoder(io.LimitReader(response.Body, 128<<10)).Decode(&event) != nil {
+ 		return "", http.StatusServiceUnavailable
+ 	}
+-	if event.ID != id || event.Room != room || event.Sender != requester || event.Type != "m.room.message" || event.Content.Msgtype == "" || strings.TrimSpace(event.Content.Body) == "" || len(event.Content.Body) > 64<<10 {
++	if event.ID != id || event.Room != room || event.Sender != requester || strings.TrimSpace(event.Content.Body) == "" || len(event.Content.Body) > 64<<10 {
+ 		return "", http.StatusForbidden
+ 	}
+-	return event.Content.Body, 0
++	switch event.Type {
++	case "m.room.message":
++		if event.Content.Msgtype != "" {
++			return event.Content.Body, 0
++		}
++	case service.GroupControlEvent:
++		if status := h.promotedTaskSourceStatus(ctx, kind, actor, room, id, requester, event.Content.Body); status != 0 {
++			return "", status
++		}
++		return event.Content.Body, 0
++	}
++	return "", http.StatusForbidden
++}
++
++// Keep the accepted event's Matrix ID and use the Controller's promotion as
++// authority for treating a closed-run supplement as an ordinary user message.
++func (h *CoordinationHandler) promotedTaskSourceStatus(ctx context.Context, kind, actor, room, event, requester, body string) int {
++	if kind != "worker" {
++		return http.StatusForbidden
++	}
++	worker, err := h.worker(ctx, actor)
++	if err != nil || worker.Status.MatrixUserID == "" {
++		return http.StatusForbidden
++	}
++	store := service.WorkerMatrixStore{Storage: h.deps.OSS}
++	input, err := store.Input(ctx, worker.Spec.EffectiveWorkerName(worker.Name), service.WorkerMatrixEventKey(room, event))
++	if errors.Is(err, os.ErrNotExist) {
++		return http.StatusForbidden
++	}
++	if err != nil {
++		return http.StatusServiceUnavailable
++	}
++	if input.Intent != "message" || input.PromotedFor != worker.Status.MatrixUserID || input.Input.Type != service.GroupControlEvent ||
++		input.Input.Sender != requester || input.Input.Content["body"] != body {
++		return http.StatusForbidden
++	}
++	return 0
+ }
+ 
+ func validateTaskOriginCommit(w http.ResponseWriter, current, next []byte) bool {
+@@ -310,7 +347,11 @@ func (h *CoordinationHandler) taskNewerInputsFor(ctx context.Context, kind, acto
+ 	if err != nil {
+ 		return nil, http.StatusServiceUnavailable
+ 	}
+-	filter, _ := json.Marshal(map[string]any{"senders": []string{requester}, "types": []string{"m.room.message"}})
++	types := []string{"m.room.message"}
++	if kind == "worker" {
++		types = append(types, service.GroupControlEvent)
++	}
++	filter, _ := json.Marshal(map[string]any{"senders": []string{requester}, "types": types})
+ 	query := url.Values{"dir": {"b"}, "limit": {"51"}, "filter": {string(filter)}}
+ 	target := strings.TrimRight(h.deps.MatrixConfig.ServerURL, "/") + "/_matrix/client/v3/rooms/" + url.PathEscape(room) + "/messages?" + query.Encode()
+ 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+@@ -342,7 +383,18 @@ func (h *CoordinationHandler) taskNewerInputsFor(ctx context.Context, kind, acto
+ 	}
+ 	var updates []map[string]string
+ 	for _, event := range page.Chunk {
+-		if !strings.HasPrefix(event.ID, "$") || event.Sender != requester || event.Type != "m.room.message" {
++		if !strings.HasPrefix(event.ID, "$") || event.Sender != requester {
++			return nil, http.StatusServiceUnavailable
++		}
++		if event.Type == service.GroupControlEvent {
++			status := h.promotedTaskSourceStatus(ctx, kind, actor, room, event.ID, requester, event.Content.Body)
++			if status == http.StatusForbidden {
++				continue
++			}
++			if status != 0 {
++				return nil, status
++			}
++		} else if event.Type != "m.room.message" {
+ 			return nil, http.StatusServiceUnavailable
+ 		}
+ 		if event.ID == frontier {
+@@ -351,7 +403,7 @@ func (h *CoordinationHandler) taskNewerInputsFor(ctx context.Context, kind, acto
+ 			}
+ 			return updates, 0
+ 		}
+-		if event.Content.Msgtype == "" || strings.TrimSpace(event.Content.Body) == "" || len(event.Content.Body) > 64<<10 || len(updates) >= 50 {
++		if (event.Type == "m.room.message" && event.Content.Msgtype == "") || strings.TrimSpace(event.Content.Body) == "" || len(event.Content.Body) > 64<<10 || len(updates) >= 50 {
+ 			return nil, http.StatusServiceUnavailable
+ 		}
+ 		updates = append(updates, map[string]string{"eventId": event.ID, "userId": requester, "roomId": room, "body": event.Content.Body})
+diff --git a/agentteams-controller/internal/server/task_create_test.go b/agentteams-controller/internal/server/task_create_test.go
+index aa8312e..7d8f69b 100644
+--- a/agentteams-controller/internal/server/task_create_test.go
++++ b/agentteams-controller/internal/server/task_create_test.go
+@@ -109,6 +109,74 @@ func TestTaskCreateNeedsNoModelCopyOfCapturedRequest(t *testing.T) {
+ 	}
+ }
+ 
++func TestTaskSourceAcceptsOnlyPromotedGroupSupplement(t *testing.T) {
++	h, store := taskCreateFixture(t)
++	const room, event, sender, body = "!source:test", "$late", "@human:test", "Independent follow-up"
++	taskCreateSourceServer(t, h, func(w http.ResponseWriter, r *http.Request) {
++		_ = json.NewEncoder(w).Encode(map[string]any{"event_id": event, "room_id": room, "sender": sender,
++			"type": service.GroupControlEvent, "content": map[string]any{"body": body}})
++	})
++	creds := &service.FileCredentialStore{Dir: t.TempDir()}
++	if err := creds.Save(t.Context(), "lead-cr", &service.WorkerCredentials{MatrixToken: "leader-token"}); err != nil {
++		t.Fatal(err)
++	}
++	h.coordination.deps.Provisioner = service.NewProvisioner(service.ProvisionerConfig{Creds: creds})
++	read := func() (string, int) {
++		return h.coordination.taskSourceRequestFor(t.Context(), "worker", "lead-cr", room, event, sender)
++	}
++	if _, status := read(); status != http.StatusForbidden {
++		t.Fatalf("unpromoted control result: %d", status)
++	}
++	const prefix = "agents/lead-runtime"
++	input := service.WorkerMatrixInput{SchemaVersion: 1, Kind: "WorkerMatrixEvent", MemberPrefix: prefix,
++		RoomID: room, EventID: event, Intent: "message", Work: &service.WorkerMatrixWork{Kind: "message"},
++		PromotedFor: "@other:test", Input: service.WorkerMatrixContent{Sender: sender, Type: service.GroupControlEvent,
++			Content: map[string]any{"body": body}}}
++	save := func() {
++		t.Helper()
++		data, err := json.Marshal(input)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if err := store.PutObject(t.Context(), prefix+"/runtime/matrix/events/"+service.WorkerMatrixEventKey(room, event)+".json", data); err != nil {
++			t.Fatal(err)
++		}
++	}
++	save()
++	if _, status := read(); status != http.StatusForbidden {
++		t.Fatalf("foreign promotion result: %d", status)
++	}
++	input.PromotedFor = "@lead:test"
++	save()
++	if got, status := read(); status != 0 || got != body {
++		t.Fatalf("promoted control result: %d %q", status, got)
++	}
++	input.Input.Content["body"] = "Changed input"
++	save()
++	if _, status := read(); status != http.StatusForbidden {
++		t.Fatalf("changed promotion result: %d", status)
++	}
++	input.Input.Content["body"] = body
++	save()
++	history := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.URL.Path != "/_matrix/client/v3/rooms/!source:test/messages" || !strings.Contains(r.URL.Query().Get("filter"), service.GroupControlEvent) {
++			t.Errorf("frontier request did not include promoted event candidates: %s", r.URL)
++		}
++		rows := []map[string]any{
++			{"event_id": "$unpromoted", "sender": sender, "type": service.GroupControlEvent, "content": map[string]any{"body": "Undelivered steer"}},
++			{"event_id": "$newer", "sender": sender, "type": "m.room.message", "content": map[string]any{"body": "Newer input", "msgtype": "m.text"}},
++			{"event_id": event, "sender": sender, "type": service.GroupControlEvent, "content": map[string]any{"body": body}},
++		}
++		_ = json.NewEncoder(w).Encode(map[string]any{"chunk": rows})
++	}))
++	t.Cleanup(history.Close)
++	h.coordination.deps.MatrixConfig.ServerURL = history.URL
++	updates, status := h.coordination.taskNewerInputsFor(t.Context(), "worker", "lead-cr", room, sender, event)
++	if status != 0 || len(updates) != 1 || updates[0]["eventId"] != "$newer" {
++		t.Fatalf("promoted frontier result: %d %+v", status, updates)
++	}
++}
++
+ func TestTaskCreateRejectsUnverifiedSourceBeforeRegistration(t *testing.T) {
+ 	for _, kind := range []string{"unavailable", "wrong_sender", "wrong_event", "wrong_room", "redacted", "not_message"} {
+ 		t.Run(kind, func(t *testing.T) {
+diff --git a/agentteams-controller/internal/server/worker_matrix_control_test.go b/agentteams-controller/internal/server/worker_matrix_control_test.go
+index f89049a..37b6485 100644
+--- a/agentteams-controller/internal/server/worker_matrix_control_test.go
++++ b/agentteams-controller/internal/server/worker_matrix_control_test.go
+@@ -14,8 +14,40 @@ import (
+ )
+ 
+ func TestEndedGroupControlQueuesOriginalSupplement(t *testing.T) {
++	t.Run("group", func(t *testing.T) {
++		const run = "7be7dc31a236472b91705e045bf3471e"
++		checkQueuedSupplement(t, run, service.GroupControlEvent, map[string]any{
++			"version": 1, "action": "steer", "body": "additional input",
++			"targets": []any{map[string]any{"agent_id": "@alice:test", "run_id": run}},
++		}, "")
++	})
++	t.Run("claimed without native application", func(t *testing.T) {
++		const run = "7be7dc31a236472b91705e045bf3471e"
++		checkQueuedSupplement(t, run, service.GroupControlEvent, map[string]any{
++			"version": 1, "action": "steer", "body": "additional input",
++			"targets": []any{map[string]any{"agent_id": "@alice:test", "run_id": run}},
++		}, "run_ending")
++	})
++	t.Run("unconfirmed native application", func(t *testing.T) {
++		const run = "7be7dc31a236472b91705e045bf3471e"
++		checkQueuedSupplement(t, run, service.GroupControlEvent, map[string]any{
++			"version": 1, "action": "steer", "body": "additional input",
++			"targets": []any{map[string]any{"agent_id": "@alice:test", "run_id": run}},
++		}, "run_ended")
++	})
++	t.Run("direct", func(t *testing.T) {
++		const run = "$original"
++		checkQueuedSupplement(t, run, "m.room.message", map[string]any{
++			"msgtype": "m.text", "body": "additional input",
++			"com.agentteams.control": map[string]any{"action": "steer", "agent_id": "@alice:test", "run_id": run},
++		}, "")
++	})
++}
++
++func checkQueuedSupplement(t *testing.T, run, eventType string, content map[string]any, rejectedReason string) {
++	t.Helper()
+ 	f := newMatrixExecutionFixture(t, nil)
+-	const room, event, sender, run = "!room:test", "$late", "@human:test", "7be7dc31a236472b91705e045bf3471e"
++	const room, event, sender = "!room:test", "$late", "@human:test"
+ 	const worker = "runtime-alice"
+ 	var alice v1beta1.Worker
+ 	if err := f.h.deps.Client.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "alice"}, &alice); err != nil {
+@@ -27,11 +59,11 @@ func TestEndedGroupControlQueuesOriginalSupplement(t *testing.T) {
+ 	}
+ 	_, etag, _ := f.h.store.Load(t.Context(), worker)
+ 	input := service.WorkerMatrixInput{RoomID: room, EventID: event, Intent: "control",
+-		Input: service.WorkerMatrixContent{Sender: sender, Type: service.GroupControlEvent,
+-			Content: map[string]any{"version": 1, "action": "steer", "body": "additional input",
+-				"targets": []any{map[string]any{"agent_id": "@alice:test", "run_id": run}}}}}
+-	if _, _, err := f.h.store.Ingest(t.Context(), worker, f.start, etag, service.WorkerMatrixConsumer{}, []service.WorkerMatrixInput{input}, nil); err != nil {
+-		t.Fatal(err)
++		Input: service.WorkerMatrixContent{Sender: sender, Type: eventType, Content: content}}
++	key := service.WorkerMatrixEventKey(room, event)
++	inbox, _, err := f.h.store.Ingest(t.Context(), worker, f.start, etag, service.WorkerMatrixConsumer{}, []service.WorkerMatrixInput{input}, nil)
++	if err != nil || len(inbox.GroupControls) != 1 || inbox.GroupControls[0] != key {
++		t.Fatalf("supplement was not retained for recovery: %+v %v", inbox, err)
+ 	}
+ 	request := func(action string, handler http.HandlerFunc, fields map[string]any) *httptest.ResponseRecorder {
+ 		t.Helper()
+@@ -49,21 +81,37 @@ func TestEndedGroupControlQueuesOriginalSupplement(t *testing.T) {
+ 	if got := request("start", f.h.UpdateGroupRun, map[string]any{"room_id": room, "controllers": []string{sender}}); got.Code != 200 {
+ 		t.Fatalf("start: %d %s", got.Code, got.Body)
+ 	}
++	if rejectedReason != "" {
++		got := sessionBody(t, request("claim", f.h.UpdateGroupControl, map[string]any{}))
++		if got["apply"] != true {
++			t.Fatalf("claim: %+v", got)
++		}
++		got = sessionBody(t, request("finish", f.h.UpdateGroupControl, map[string]any{"status": "rejected", "reason": rejectedReason}))
++		if got["status"] != "rejected" {
++			t.Fatalf("finish: %+v", got)
++		}
++	}
+ 	if got := request("queue_ended", f.h.UpdateGroupControl, map[string]any{"run_id": run}); got.Code != 409 {
+ 		t.Fatalf("an active run must not queue its supplement: %d %s", got.Code, got.Body)
+ 	}
+ 	if got := request("end", f.h.UpdateGroupRun, map[string]any{}); got.Code != 200 {
+ 		t.Fatalf("end: %d %s", got.Code, got.Body)
+ 	}
++	if rejectedReason == "run_ended" {
++		got := sessionBody(t, request("queue_ended", f.h.UpdateGroupControl, map[string]any{"run_id": run}))
++		if got["status"] != "rejected" || got["reason"] != rejectedReason {
++			t.Fatalf("unconfirmed native application must not queue: %+v", got)
++		}
++		return
++	}
+ 	for range 2 {
+ 		got := sessionBody(t, request("queue_ended", f.h.UpdateGroupControl, map[string]any{"run_id": run}))
+ 		if got["apply"] != false || got["status"] != "queued" {
+ 			t.Fatalf("queue: %+v", got)
+ 		}
+ 	}
+-	key := service.WorkerMatrixEventKey(room, event)
+ 	stored, err := f.h.store.Input(t.Context(), worker, key)
+-	if err != nil || stored.EventID != event || stored.Input.Type != service.GroupControlEvent ||
++	if err != nil || stored.EventID != event || stored.Input.Type != eventType ||
+ 		stored.Input.Sender != sender || stored.Input.Content["body"] != "additional input" ||
+ 		stored.Intent != "message" || stored.Work == nil || stored.Work.Kind != "message" ||
+ 		stored.NativeCommit != nil || len(stored.Execution) != 0 {
+diff --git a/agentteams-controller/internal/service/deployer.go b/agentteams-controller/internal/service/deployer.go
+index c6bbd8c..c850934 100644
+--- a/agentteams-controller/internal/service/deployer.go
++++ b/agentteams-controller/internal/service/deployer.go
+@@ -1732,6 +1732,9 @@ func (d *Deployer) prepareAndPushAgentsMD(ctx context.Context, workerName, agent
+ 	} else {
+ 		logger.Info("AGENTS.md builtin template not found", "worker", workerName, "role", role, "runtime", runtime, "path", builtinPath)
+ 	}
++	if len(builtinContent) > 0 && role != "manager" && runtime != backend.RuntimeCodex && backend.SupportsDockerWorkerVolume(runtime) {
++		builtinContent = append(builtinContent, []byte("\n\nWhen /opt/agent-data is available, keep your personal persistent files there. Install persistent tools and dependencies under /opt/agent-data/tools, with executables in /opt/agent-data/tools/bin. Keep Task deliverables in the Task output directory.\n")...)
++	}
+ 
+ 	// Priority: inline spec (user intent) > OSS (from package).
+ 	// Read inline directly from memory to avoid local file race with background mc mirror.
+diff --git a/deepseek-harness b/deepseek-harness
+index 3177143..ec21017 160000
+--- a/deepseek-harness
++++ b/deepseek-harness
+@@ -1 +1 @@
+-Subproject commit 317714332e9fc44b718463be53941bdd908a132f
++Subproject commit ec2101777f84e57e183c3b105a596c395fc576b8
+diff --git a/docs/quickstart.md b/docs/quickstart.md
+index 2d0d5d5..ce0b026 100644
+--- a/docs/quickstart.md
++++ b/docs/quickstart.md
+@@ -104,6 +104,20 @@ docker ps --filter name=agentteams-worker
+ 
+ Wait until `alice` reaches `Running`, and confirm that its conversation appears in Dashboard.
+ 
++### Persistent tools on Docker Workers
++
++Docker Workers using Codex, QwenPaw, Hermes, DeepSeek,
++OpenHuman, or Claude Code automatically get a named volume at `/opt/agent-data`.
++Install tools under `/opt/agent-data/tools` and put executables in
++`/opt/agent-data/tools/bin`, which the Harness adds to `PATH`.
++The same volume is mounted when the Worker container is replaced. The Worker
++can start without the volume if Docker cannot create it. Look for the
++`WorkerVolumeCreateFailed` warning on the Worker in that case.
++
++Each Harness continues to enforce its file permissions. For example, writing
++outside the DeepSeek session workspace may require its normal escalation
++approval. Keep Task deliverables in the Task output directory.
++
+ ## Step 4: Complete your first task
+ 
+ Open Alice's conversation in Dashboard and send:
+diff --git a/docs/usage/deployment/kubernetes.md b/docs/usage/deployment/kubernetes.md
+index a6f3ab9..9dd82a5 100644
+--- a/docs/usage/deployment/kubernetes.md
++++ b/docs/usage/deployment/kubernetes.md
+@@ -141,6 +141,12 @@ credentials:
+   llmBaseUrl: https://your-provider.example.com/v1
+ ```
+ 
++Model connection descriptions are optional display metadata. Controller keeps
++them in a single ConfigMap, `agentteams-model-connection-metadata`, using
++`descriptions.json` to map connection IDs to descriptions. Dashboard and the
++Manager share it. Preserve this ConfigMap when migrating installations if you
++want to retain the descriptions. It must not contain credentials.
++
+ Internal model connectivity tests can be approved dynamically in Dashboard under
+ **Models → Internal allowlist**. Only administrators can change
+ the policy. Controller saves it in the namespace's `agentteams-model-probe-policy`
+diff --git a/docs/zh-cn/usage/deployment/kubernetes.md b/docs/zh-cn/usage/deployment/kubernetes.md
+index 9aa36c1..4b819fc 100644
+--- a/docs/zh-cn/usage/deployment/kubernetes.md
++++ b/docs/zh-cn/usage/deployment/kubernetes.md
+@@ -141,6 +141,10 @@ credentials:
+   llmBaseUrl: https://your-provider.example.com/v1
+ ```
+ 
++模型连接描述是可选的展示信息。Controller 使用单个 `agentteams-model-connection-metadata`
++ConfigMap，在 `descriptions.json` 中保存连接 ID 到描述的映射，供 Dashboard 和 Manager 共用。
++迁移安装时如需保留描述，请一并保留此 ConfigMap。不要在描述中填写凭据。
++
+ 内网模型的连接测试可在 Dashboard **模型 → 内网白名单** 中动态放行，仅管理员可修改。
+ Controller 将策略保存到当前 namespace 的 `agentteams-model-probe-policy` ConfigMap，新增或移除后，后续测试立即生效，无需重启。
+ 读取使用 API Server 的最新配置，避免 informer 缓存延迟；迁移安装时请保留这个 ConfigMap。
+diff --git a/hermes b/hermes
+index a9352cc..89f5ec2 160000
+--- a/hermes
++++ b/hermes
+@@ -1 +1 @@
+-Subproject commit a9352cc178fcc3fe2916e6ccca0de7b04f58eda4
++Subproject commit 89f5ec2f49155eb269a7fec9473138a9dd3ef15f
+diff --git a/openhuman b/openhuman
+index 0d09924..2efaee7 160000
+--- a/openhuman
++++ b/openhuman
+@@ -1 +1 @@
+-Subproject commit 0d0992407ccf84789b942b47109e8a49cd4941ad
++Subproject commit 2efaee755666f0ae16d4452c8092d93669be9646
+diff --git a/plugins/teamharness/skills/manager/gateway-management/SKILL.md b/plugins/teamharness/skills/manager/gateway-management/SKILL.md
+index 0982c71..8943df2 100644
+--- a/plugins/teamharness/skills/manager/gateway-management/SKILL.md
++++ b/plugins/teamharness/skills/manager/gateway-management/SKILL.md
+@@ -51,6 +51,7 @@ agt gateway models verify --worker worker-name
+ 
+ ```yaml
+ name: connection-name
++description: 生产环境通用模型 # optional; omit when the user did not provide one
+ type: openai
+ protocol: openai/v1
+ tokens: [USER_SUPPLIED_API_KEY]
+@@ -60,6 +61,15 @@ rawConfigs:
+     team-chat: actual-upstream-model-id
+ ```
+ 
++For a new connection, use a stable ID of 1–40 lowercase ASCII letters, digits,
++or hyphens, starting and ending with a letter or digit. Do not put Chinese or
++spaces in the ID. Put a user-provided label or note in the optional
++`description` (up to 256 characters, including Chinese). In a confirmation,
++list, or detail reply, show the connection ID and its description when set.
++Never use the description in route or model bindings. To edit only the
++description, supply only `name` and `description` with `save --update`;
++an explicit empty string clears it, while omission preserves it.
++
+ Use an existing secret file or user-supplied credential; do not echo the key in
+ commands, messages or reports. For changes to an existing connection use
+ `agt gateway models save --update -f model.yaml`. Empty/omitted tokens preserve
+diff --git a/qwenpaw b/qwenpaw
+index eff075d..5bee06c 160000
+--- a/qwenpaw
++++ b/qwenpaw
+@@ -1 +1 @@
+-Subproject commit eff075d0722ab5e80b74b85ea0cc0ba8f1f50cab
++Subproject commit 5bee06c4a08c7e370d10cd59cbd5d9bc3186c2fd
+diff --git a/shared/lib/worker_matrix_state.py b/shared/lib/worker_matrix_state.py
+index f16b22b..87ea747 100644
+--- a/shared/lib/worker_matrix_state.py
++++ b/shared/lib/worker_matrix_state.py
+@@ -6,7 +6,9 @@ This ledger records pending work, not proof of inference or Task completion.
+ import hashlib
+ import json
+ import os
++from pathlib import Path
+ import subprocess
++import tempfile
+ import urllib.error
+ from urllib.parse import quote
+ 
+@@ -197,16 +199,28 @@ class WorkerMatrix:
+ 
+     def group_run(self, run_id, action=None, **fields):
+         path = "runtime/matrix/group-runs/" + quote(run_id, safe="")
++        # Native runners and their Matrix consumers may call through separate
++        # processes. Keep a failed close retryable for this Worker start.
++        key = hashlib.sha256(json.dumps([self.recovery.process, run_id]).encode()).hexdigest()
++        closing = Path(tempfile.gettempdir()) / ("agentteams-matrix-close-" + key)
+         if action is not None:
++            if action == "end":
++                closing.touch(mode=0o600)
+             snapshot = self.start()
+-            return self.recovery.request("POST", path, {"action": action, "instance_id": snapshot["instance_id"],
++            saved = self.recovery.request("POST", path, {"action": action, "instance_id": snapshot["instance_id"],
+                                                         "process_id": self.recovery.process, **fields})
++            if action == "end":
++                closing.unlink(missing_ok=True)
++            return saved
+         try:
+-            return self.recovery.request("GET", path)
++            run = self.recovery.request("GET", path)
+         except RecoveryConflict as error:
+             if isinstance(error.__cause__, urllib.error.HTTPError) and error.__cause__.code == 404:
+                 return None
+             raise
++        if (not run["ended"] and run["owner"]["process_id"] == self.recovery.process and closing.is_file()):
++            return self.group_run(run_id, "end")
++        return run
+ 
+     def prepare_group_input(self, room, account, raw):
+         from runtime_control import group_control_target
+diff --git a/tests/test_group_control.py b/tests/test_group_control.py
+index a4965e7..394c76c 100644
+--- a/tests/test_group_control.py
++++ b/tests/test_group_control.py
+@@ -2,6 +2,8 @@ from pathlib import Path
+ import sys
+ from unittest.mock import Mock, patch
+ 
++import pytest
++
+ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "shared/lib"))
+ 
+ from runtime_control import group_control_target
+@@ -9,6 +11,24 @@ from group_matrix import GroupRun
+ from worker_matrix_state import WorkerMatrix, dispatch_input, matrix_event_key
+ 
+ 
++def test_pending_supplement_can_retry_failed_run_closure(tmp_path):
++    start = {"instance_id": "worker", "process_id": "process", "runtime": "codex"}
++    recovery = Mock(process=start["process_id"])
++    matrix = WorkerMatrix("codex", recovery=recovery)
++    matrix.start = Mock(return_value={"instance_id": start["instance_id"]})
++    original = {"room_id": "!room:test", "controllers": ["@human:test"], "owner": start, "ended": False}
++    completed = {**original, "ended": True}
++    recovery.request.side_effect = [OSError("storage unavailable"), original, completed, completed]
++    run_id = "b" * 32
++    with patch("tempfile.gettempdir", return_value=str(tmp_path)):
++        with pytest.raises(OSError, match="storage unavailable"):
++            matrix.group_run(run_id, "end")
++        assert matrix.group_run(run_id) == completed
++        assert matrix.group_run(run_id) == completed
++    assert [call.args[0] for call in recovery.request.call_args_list] == ["POST", "GET", "POST", "GET"]
++    assert not list(tmp_path.iterdir())
++
++
+ def test_idle_matrix_sync_queues_the_original_supplement_after_worker_restart():
+     from io import BytesIO
+     from urllib.error import HTTPError
+diff --git a/tests/test_task_recovery_rpc.py b/tests/test_task_recovery_rpc.py
+index 72eceeb..d15ee4d 100644
+--- a/tests/test_task_recovery_rpc.py
++++ b/tests/test_task_recovery_rpc.py
+@@ -79,7 +79,8 @@ class RecoveryRPCTest(unittest.TestCase):
+             {'meta': {'teamharness_coordination': {'kind':'task_assigned', 'task_id':'T'}}},
+             IgnoredNotification(), NotificationUnavailable(),
+         ]).start()
+-        event = {'event_id':'$one', 'input':{'sender':'@manager:d', 'content':{'org.agentteams.coordination':{}}}}
++        event = {'event_id': '$one', 'input': {'sender': '@manager:d', 'type': 'org.agentteams.coordination',
++                                             'content': {'org.agentteams.coordination': {}}}}
+         request = dict(action='matrix.prepare', runtime='openhuman', room_id='!r:d', account='@worker:d',
+                        events=[event, dict(event, event_id='$two'), dict(event, event_id='$three')])
+         self.assertEqual(rpc.execute(request), [('$one','task_notification','T'), ('$two','context',None)])
