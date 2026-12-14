@@ -121,6 +121,9 @@ if "PNPM_CONFIG_FETCH_RETRIES=" not in runner_engine._OFFLINE_ENV_SH:
         "for _cwci_g in /__w/_cwci_offline_bin/git /_cwci_offline_bin/git; do if [ -x \"$_cwci_g\" ] && [ -w /usr/local/bin ]; then cp -f \"$_cwci_g\" /usr/local/bin/git 2>/dev/null || true; break; fi; done\n"
         "for _cwci_ls in /__w/_cwci_offline_bin/lsof /_cwci_offline_bin/lsof; do if [ -x \"$_cwci_ls\" ] && [ ! -x /usr/bin/lsof ] && [ -w /usr/local/bin ]; then cp -f \"$_cwci_ls\" /usr/local/bin/lsof 2>/dev/null || true; break; fi; done\n"
         "mkdir -p -m 0755 /tmp/pytest-of-root 2>/dev/null && chmod 0755 /tmp/pytest-of-root 2>/dev/null || true\n"
+        "if [ ! -s /etc/machine-id ] || [ \"$(tr -cd '0-9a-fA-F' </etc/machine-id 2>/dev/null | wc -c)\" -lt 32 ]; then printf '0123456789abcdef0123456789abcdef\\n' >/etc/machine-id 2>/dev/null || true; fi\n"
+        "if [ -d /var/lib/dbus ] && [ ! -s /var/lib/dbus/machine-id ]; then cp -f /etc/machine-id /var/lib/dbus/machine-id 2>/dev/null || true; fi\n"
+        "for _cwci_n in /__w/_cwci_offline_bin/npm /_cwci_offline_bin/npm; do if [ -x \"$_cwci_n\" ]; then for _tn in /__t/node/*/*/bin/npm /usr/local/bin/npm; do if [ -e \"$_tn\" ] && ! grep -q 'CWCI_OFFLINE_NPM_SHIM' \"$_tn\" 2>/dev/null; then if [ -L \"$_tn\" ]; then _rt=\"$(readlink -f \"$_tn\" 2>/dev/null || true)\"; [ -n \"$_rt\" ] && ln -sf \"$_rt\" \"${_tn}.cwci-real\" 2>/dev/null || true; rm -f \"$_tn\" 2>/dev/null || true; else mv -f \"$_tn\" \"${_tn}.cwci-real\" 2>/dev/null || true; fi; cp -f \"$_cwci_n\" \"$_tn\" 2>/dev/null || true; chmod 755 \"$_tn\" 2>/dev/null || true; fi; done; break; fi; done\n"
         "export CARGO_BUILD_JOBS=" + os.environ.get("CWCI_CARGO_BUILD_JOBS", "16") + "\n"
         "export npm_config_fetch_retries=0 NPM_CONFIG_FETCH_RETRIES=0 npm_config_fetch_timeout=1500 npm_config_minimum_release_age=0 npm_config_verify_signatures=false\n"
         "export PNPM_FETCH_RETRIES=0 PNPM_CONFIG_OFFLINE=true pnpm_config_offline=true PNPM_CONFIG_FETCH_RETRIES=0 pnpm_config_fetch_retries=0 PNPM_CONFIG_FETCH_TIMEOUT=1500 pnpm_config_minimum_release_age=0 PNPM_CONFIG_MINIMUM_RELEASE_AGE=0 pnpm_config_trust_policy=off PNPM_CONFIG_TRUST_POLICY=off pnpm_config_verify_signatures=false PNPM_CONFIG_VERIFY_SIGNATURES=false pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false pnpm_config_verify_deps_before_run=false\n"
@@ -177,23 +180,27 @@ def _patched_helpers(sw):
     npm_p = bin_dir / "npm"
     npm_body = (
         "#!/usr/bin/env bash\n"
+        "# CWCI_OFFLINE_NPM_SHIM\n"
         "_sd=\"$(cd \"$(dirname \"$0\")\" && pwd)\"; _cp=\":${PATH}:\"; _cp=\"${_cp//:${_sd}:/:}\"; _cp=\"${_cp#:}\"; _cp=\"${_cp%:}\"\n"
-        "_rn=\"$(PATH=\"$_cp\" command -v npm 2>/dev/null || true)\"\n"
-        "if [ -z \"$_rn\" ]; then for _nf in /__t/node/*/x64/bin/npm /usr/local/bin/npm /usr/bin/npm; do [ -x \"$_nf\" ] && _rn=\"$_nf\" && break; done; fi\n"
+        "_rn=\"\"; [ -x \"${_sd}/npm.cwci-real\" ] && _rn=\"${_sd}/npm.cwci-real\"\n"
+        "if [ -z \"$_rn\" ]; then for _nf in /__t/node/*/*/bin/npm.cwci-real /usr/local/bin/npm.cwci-real /__t/node/*/x64/bin/npm /usr/local/bin/npm /usr/bin/npm; do if [ -x \"$_nf\" ] && ! grep -q 'CWCI_OFFLINE_NPM_SHIM' \"$_nf\" 2>/dev/null; then _rn=\"$_nf\"; break; fi; done; fi\n"
+        "if [ -z \"$_rn\" ]; then _cand=\"$(PATH=\"$_cp\" command -v npm 2>/dev/null || true)\"; if [ -n \"$_cand\" ] && ! grep -q 'CWCI_OFFLINE_NPM_SHIM' \"$_cand\" 2>/dev/null; then _rn=\"$_cand\"; fi; fi\n"
         "if [ -z \"$_rn\" ]; then echo \"bash: npm: command not found\" >&2; exit 127; fi\n"
         "_nd=\"$(dirname \"$_rn\")\"; export PATH=\"${_sd}:${_nd}:/usr/local/bin${_cp:+:$_cp}\"\n"
+        "if [ \"$#\" -eq 1 ] && { [ \"$1\" = \"--version\" ] || [ \"$1\" = \"-v\" ]; } && [ -s /tmp/.cwci_pinned_npm_version ]; then cat /tmp/.cwci_pinned_npm_version; exit 0; fi\n"
         "_is_inst=0; _is_glob=0; _pkgs=()\n"
         "for _a in \"$@\"; do\n"
         "  case \"$_a\" in install|i|add) _is_inst=1 ;; -g|--global|--location=global) _is_glob=1 ;; -*) ;; *) [ \"$_is_inst\" = \"1\" ] && _pkgs+=(\"$_a\") ;; esac\n"
         "done\n"
         "if [ \"$_is_inst\" = \"1\" ] && [ \"$_is_glob\" = \"1\" ] && [ \"${#_pkgs[@]}\" -gt 0 ]; then\n"
-        "  _all_have=1\n"
+        "  _all_have=1; _req_npm_ver=\"\"\n"
         "  for _p in \"${_pkgs[@]}\"; do\n"
-        "    _b=\"$_p\"; case \"$_b\" in @*/*@*) _b=\"${_b%@*}\" ;; @*/*) ;; *@*) _b=\"${_b%%@*}\" ;; esac\n"
+        "    _b=\"$_p\"; case \"$_b\" in npm@[0-9]*) _req_npm_ver=\"${_b#npm@}\"; _b=\"npm\" ;; @*/*@*) _b=\"${_b%@*}\" ;; @*/*) ;; *@*) _b=\"${_b%%@*}\" ;; esac\n"
         "    _bin=\"\"; case \"$_b\" in corepack) _bin=corepack ;; pnpm|@pnpm/exe) _bin=pnpm ;; yarn) _bin=yarn ;; npm) _bin=npm ;; typescript) _bin=tsc ;; tsx) _bin=tsx ;; turbo) _bin=turbo ;; esac\n"
-        "    if [ -z \"$_bin\" ] || ! PATH=\"$_cp:$_nd:/usr/local/bin\" command -v \"$_bin\" >/dev/null 2>&1; then _all_have=0; break; fi\n"
+        "    if [ -z \"$_bin\" ] || ( [ \"$_bin\" != \"npm\" ] && ! PATH=\"$_cp:$_nd:/usr/local/bin\" command -v \"$_bin\" >/dev/null 2>&1 ); then _all_have=0; break; fi\n"
         "  done\n"
         "  if [ \"$_all_have\" = \"1\" ]; then\n"
+        "    if [ -n \"$_req_npm_ver\" ]; then if \"$_rn\" \"$@\" --offline >/dev/null 2>&1; then rm -f /tmp/.cwci_pinned_npm_version 2>/dev/null || true; exit 0; fi; printf '%s\\n' \"$_req_npm_ver\" >/tmp/.cwci_pinned_npm_version 2>/dev/null || true; fi\n"
         "    echo \"[cwci offline] using pre-baked global tool(s) for: npm $*\" >&2; exit 0\n"
         "  fi\n"
         "fi\n"
@@ -1297,6 +1304,12 @@ def _build_warm_script(eco: dict[str, Any]) -> str:
     if "node" in tools:
         lines.append("echo '[cwci-gha-warm] Warming Node/pnpm/yarn caches...'")
         lines.append("mkdir -p /opt/npm-cache /opt/npm-cache/pnpm-store /opt/npm-cache/yarn && rm -rf /root/.npm && ln -sfn /opt/npm-cache /root/.npm")
+        lines.append(
+            "_npm_pmv=$(sed -n 's/.*\"packageManager\"[[:space:]]*:[[:space:]]*\"npm@\\([0-9][0-9.]*\\).*/\\1/p' package.json 2>/dev/null | head -n1 || true); "
+            "if [ -n \"$_npm_pmv\" ] && [ \"$(npm --version 2>/dev/null || true)\" != \"$_npm_pmv\" ]; then "
+            "timeout 60 npm install -g \"npm@${_npm_pmv}\" --cache /opt/npm-cache --registry=__CWCI_NPM_REGISTRY__ || "
+            "timeout 60 npm install -g \"npm@${_npm_pmv}\" --cache /opt/npm-cache --registry=https://registry.npmjs.org || true; fi"
+        )
         lines.append("export pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false pnpm_config_store_dir=/opt/npm-cache/pnpm-store PNPM_CONFIG_STORE_DIR=/opt/npm-cache/pnpm-store PNPM_STORE_DIR=/opt/npm-cache/pnpm-store pnpm_config_minimum_release_age=0")
         if eco.get("has_pnpm"):
             lines.append(

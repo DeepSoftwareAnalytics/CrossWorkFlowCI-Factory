@@ -136,6 +136,30 @@ for _cwci_ls in /__w/_cwci_offline_bin/lsof /_cwci_offline_bin/lsof; do
   fi
 done
 mkdir -p -m 0755 /tmp/pytest-of-root 2>/dev/null && chmod 0755 /tmp/pytest-of-root 2>/dev/null || true
+if [ ! -s /etc/machine-id ] || [ "$(tr -cd '0-9a-fA-F' </etc/machine-id 2>/dev/null | wc -c)" -lt 32 ]; then
+  printf '0123456789abcdef0123456789abcdef\n' >/etc/machine-id 2>/dev/null || true
+fi
+if [ -d /var/lib/dbus ] && [ ! -s /var/lib/dbus/machine-id ]; then
+  cp -f /etc/machine-id /var/lib/dbus/machine-id 2>/dev/null || true
+fi
+for _cwci_n in /__w/_cwci_offline_bin/npm /_cwci_offline_bin/npm; do
+  if [ -x "$_cwci_n" ]; then
+    for _tn in /__t/node/*/*/bin/npm /usr/local/bin/npm; do
+      if [ -e "$_tn" ] && ! grep -q 'CWCI_OFFLINE_NPM_SHIM' "$_tn" 2>/dev/null; then
+        if [ -L "$_tn" ]; then
+          _rt="$(readlink -f "$_tn" 2>/dev/null || true)"
+          [ -n "$_rt" ] && ln -sf "$_rt" "${_tn}.cwci-real" 2>/dev/null || true
+          rm -f "$_tn" 2>/dev/null || true
+        else
+          mv -f "$_tn" "${_tn}.cwci-real" 2>/dev/null || true
+        fi
+        cp -f "$_cwci_n" "$_tn" 2>/dev/null || true
+        chmod 755 "$_tn" 2>/dev/null || true
+      fi
+    done
+    break
+  fi
+done
 """
 
 _OFFLINE_APT_SHIM = """#!/usr/bin/env bash
@@ -181,16 +205,24 @@ exec /usr/bin/sudo "$@"
 
 
 _OFFLINE_NPM_SHIM = """#!/usr/bin/env bash
+# CWCI_OFFLINE_NPM_SHIM
 _sd="$(cd "$(dirname "$0")" && pwd)"
 _cp=":${PATH}:"
 _cp="${_cp//:${_sd}:/:}"
 _cp="${_cp#:}"
 _cp="${_cp%:}"
-_rn="$(PATH="$_cp" command -v npm 2>/dev/null || true)"
+_rn=""
+if [ -x "${_sd}/npm.cwci-real" ]; then
+  _rn="${_sd}/npm.cwci-real"
+fi
 if [ -z "$_rn" ]; then
-  for _nf in /__t/node/*/x64/bin/npm /usr/local/bin/npm /usr/bin/npm; do
-    if [ -x "$_nf" ]; then _rn="$_nf"; break; fi
+  for _nf in /__t/node/*/*/bin/npm.cwci-real /usr/local/bin/npm.cwci-real /__t/node/*/x64/bin/npm /usr/local/bin/npm /usr/bin/npm; do
+    if [ -x "$_nf" ] && ! grep -q 'CWCI_OFFLINE_NPM_SHIM' "$_nf" 2>/dev/null; then _rn="$_nf"; break; fi
   done
+fi
+if [ -z "$_rn" ]; then
+  _cand="$(PATH="$_cp" command -v npm 2>/dev/null || true)"
+  if [ -n "$_cand" ] && ! grep -q 'CWCI_OFFLINE_NPM_SHIM' "$_cand" 2>/dev/null; then _rn="$_cand"; fi
 fi
 if [ -z "$_rn" ]; then
   echo "bash: npm: command not found" >&2
@@ -198,6 +230,10 @@ if [ -z "$_rn" ]; then
 fi
 _nd="$(dirname "$_rn")"
 export PATH="${_sd}:${_nd}:/usr/local/bin${_cp:+:$_cp}"
+if [ "$#" -eq 1 ] && { [ "$1" = "--version" ] || [ "$1" = "-v" ]; } && [ -s /tmp/.cwci_pinned_npm_version ]; then
+  cat /tmp/.cwci_pinned_npm_version
+  exit 0
+fi
 _is_inst=0
 _is_glob=0
 _pkgs=()
@@ -215,9 +251,11 @@ for _a in "$@"; do
 done
 if [ "$_is_inst" = "1" ] && [ "$_is_glob" = "1" ] && [ "${#_pkgs[@]}" -gt 0 ]; then
   _all_have=1
+  _req_npm_ver=""
   for _p in "${_pkgs[@]}"; do
     _base="$_p"
     case "$_base" in
+      npm@[0-9]*) _req_npm_ver="${_base#npm@}"; _base="npm" ;;
       @*/*@*) _base="${_base%@*}" ;;
       @*/*) ;;
       *@*) _base="${_base%%@*}" ;;
@@ -232,12 +270,19 @@ if [ "$_is_inst" = "1" ] && [ "$_is_glob" = "1" ] && [ "${#_pkgs[@]}" -gt 0 ]; t
       tsx) _bin="tsx" ;;
       turbo) _bin="turbo" ;;
     esac
-    if [ -z "$_bin" ] || ! PATH="$_cp:$_nd:/usr/local/bin" command -v "$_bin" >/dev/null 2>&1; then
+    if [ -z "$_bin" ] || ( [ "$_bin" != "npm" ] && ! PATH="$_cp:$_nd:/usr/local/bin" command -v "$_bin" >/dev/null 2>&1 ); then
       _all_have=0
       break
     fi
   done
   if [ "$_all_have" = "1" ]; then
+    if [ -n "$_req_npm_ver" ]; then
+      if "$_rn" "$@" --offline >/dev/null 2>&1; then
+        rm -f /tmp/.cwci_pinned_npm_version 2>/dev/null || true
+        exit 0
+      fi
+      printf '%s\n' "$_req_npm_ver" >/tmp/.cwci_pinned_npm_version 2>/dev/null || true
+    fi
     echo "[cwci offline] using pre-baked global tool(s) for: npm $*" >&2
     exit 0
   fi
