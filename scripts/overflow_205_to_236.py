@@ -26,11 +26,11 @@ os.environ.setdefault("HARDCI_STATE_DIR", "/var/tmp/huangy956-cwci-state")
 sys.path.insert(0, "/mnt/sdc/home/huangy956/CrossWorkFlowCI-Factory-publish")
 from cwci import packager  # noqa: E402
 
-SLOTS_236 = 13             # 8 imgbuild + 5 imgboost
-TARGET_PENDING_236 = 40    # absorb ~80% fast prefilter rate so all 13 Docker slots on 108.236 stay full
-KEEP_UNSTAGED_205 = 45     # keep 45 unstaged rows for server-205's own 12 revpkt source workers
-MAX_READY_PER_CYCLE = 8
-MAX_UNSTAGED_PER_CYCLE = 20
+SLOTS_236 = 18             # 8 imgbuild + 5 imgboost + 5 imgboost2
+TARGET_PENDING_236 = 55    # absorb ~80% fast prefilter rate so all 18 Docker slots on 108.236 stay full
+KEEP_UNSTAGED_205 = 45     # keep 45 unstaged rows for server-205's own 24 revpkt source workers
+MAX_READY_PER_CYCLE = 10
+MAX_UNSTAGED_PER_CYCLE = 25
 POLL_SEC = 15
 SSH = ["ssh", "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "jiang-server"]
 L = "/var/tmp/huangy956-cwci-state"
@@ -41,9 +41,9 @@ FAILED: set[str] = set()
 
 def local_active_set() -> set[str]:
     act: set[str] = set()
-    for f in ("image-build-status.json", "image-build-boost-status.json"):
+    for fp in LB.glob("image-build*-status.json"):
         try:
-            act |= set(json.load(open(LB / f)).get("active", []))
+            act |= set(json.load(open(fp)).get("active", []))
         except Exception:
             pass
     return act
@@ -52,11 +52,11 @@ def local_active_set() -> set[str]:
 def remote_load() -> tuple[int, int, int]:
     """Return (active_builds_236, pending_sources_ready_236, pending_unstaged_236)."""
     py = r'''
-import json, os
+import glob, json, os
 b = "/var/tmp/jiangty9-cwci-state/harbor-intake"
 act = set()
-for f in ("image-build-status.json", "image-build-boost-status.json"):
-    try: act |= set(json.load(open(f"{b}/{f}")).get("active", []))
+for fp in glob.glob(f"{b}/image-build*-status.json"):
+    try: act |= set(json.load(open(fp)).get("active", []))
     except Exception: pass
 p_ready = p_unstaged = 0
 try:
