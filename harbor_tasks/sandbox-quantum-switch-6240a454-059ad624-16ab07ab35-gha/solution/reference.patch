@@ -1,0 +1,652 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index ace44058..4d16b68b 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -455,9 +455,8 @@ version of their own to them without also giving them a release of their own.
+   page always opens, as in Switch Console. Yours ends with a card that opens
+   Discover, and a search there that matches nothing connected offers to search
+   Discover instead, keeping the search.
+-  Cards on Yours no longer carry the green connected tick. A category filter
+-  sits beside the search, and Discover ends with a link to request a connector
+-  on GitHub. A connector's category must now be one of a fixed list.
++  Cards on Yours no longer carry the green connected tick. Discover ends with
++  a link to request a connector on GitHub. A connector's category must now be one of a fixed list.
+ - **Switch Trust guardrails are set per organization instead of once for
+   the whole server.** Each organization's admins connect its own policy, with
+   a policy ID and an API key, under Organization settings › Guardrails. Switch
+@@ -4230,9 +4229,8 @@ version of their own to them without also giving them a release of their own.
+   "Browse all connectors" card that opens Discover, and a search there that
+   matches nothing connected offers to search Discover instead, keeping the
+   search, rather than saying "No connector matches". Cards on Yours no longer
+-  carry the green connected tick; Discover keeps it. A category filter sits
+-  beside the search, and Discover ends with a link to request a connector on
+-  GitHub.
++  carry the green connected tick; Discover keeps it. Discover ends with a
++  link to request a connector on GitHub.
+ - **Admin › Switch Trust points to the organization's guardrails on a server
+   that sets them per organization.** Such a server no longer has a
+   server-wide policy to edit, so the form gives way to its note and a button
+diff --git a/console/apps/switch-console-desktop/src/renderer/features/connectors/connectors-catalog.ts b/console/apps/switch-console-desktop/src/renderer/features/connectors/connectors-catalog.ts
+index 9c0a7eb2..19a99150 100644
+--- a/console/apps/switch-console-desktop/src/renderer/features/connectors/connectors-catalog.ts
++++ b/console/apps/switch-console-desktop/src/renderer/features/connectors/connectors-catalog.ts
+@@ -15,24 +15,20 @@ export function isYours(entry: ConnectionCatalogEntry): boolean {
+   return entry.status !== 'not_connected' && entry.status !== 'coming_soon';
+ }
+ 
+-/** What the person narrowed the list to: the search text, and one category or none. */
+-export type ConnectorFilter = { query: string; category: string | null };
+-
+ /**
+- * The catalog cards a tab lists, narrowed by the search and the category.
+- * Yours holds what the person has connected; Discover holds the whole
+- * catalog, connected services included, so a search there finds anything.
++ * The catalog cards a tab lists, narrowed by the search. Yours holds what the
++ * person has connected; Discover holds the whole catalog, connected services
++ * included, so a search there finds anything.
+  */
+ export function connectorsInTab(
+   entries: ConnectionCatalogEntry[],
+   tab: ConnectorsTab,
+-  filter: ConnectorFilter
++  query: string
+ ): ConnectionCatalogEntry[] {
+-  const needle = filter.query.trim().toLocaleLowerCase();
++  const needle = query.trim().toLocaleLowerCase();
+   const inTab = entries.filter(
+     (entry) =>
+       (tab === 'discover' || isYours(entry)) &&
+-      (filter.category === null || entry.category === filter.category) &&
+       (!needle ||
+         [entry.name, entry.category, entry.description].some((text) =>
+           text.toLocaleLowerCase().includes(needle)
+@@ -42,46 +38,18 @@ export function connectorsInTab(
+ }
+ 
+ /**
+- * The categories the category filter offers: every one in the catalog, coming
+- * soon services included, so the choice stays the same on both tabs.
+- */
+-export function connectorCategories(entries: ConnectionCatalogEntry[]): string[] {
+-  return [...new Set(entries.map((entry) => entry.category))].sort((a, b) => a.localeCompare(b));
+-}
+-
+-/**
+- * Whether Discover lists anything for the filter that Yours does not: the
++ * Whether Discover lists anything for `query` that Yours does not: the
+  * trailing card and the empty search on Yours point there when it does. No
+  * number is given, since one would have to say whether it counts services
+  * that are off here, not set up or coming soon.
+  */
+-export function moreOnDiscover(
+-  entries: ConnectionCatalogEntry[],
+-  filter: ConnectorFilter
+-): boolean {
+-  return connectorsInTab(entries, 'discover', filter).some((entry) => !isYours(entry));
+-}
+-
+-/** The way from Yours to Discover, keeping the search and the category. */
+-export function toDiscoverText(filter: ConnectorFilter): string {
+-  const query = filter.query.trim();
+-  if (query) return `Search Discover for “${query}”`;
+-  return filter.category ? `Browse ${filter.category} on Discover` : 'Browse all connectors';
++export function moreOnDiscover(entries: ConnectionCatalogEntry[], query: string): boolean {
++  return connectorsInTab(entries, 'discover', query).some((entry) => !isYours(entry));
+ }
+ 
+-/** Why a tab shows nothing, in the words of what the person narrowed it by. */
+-export function nothingMatchesText(tab: ConnectorsTab, filter: ConnectorFilter): string {
+-  const query = filter.query.trim();
+-  const where = filter.category ? ` in ${filter.category}` : '';
+-  if (tab === 'yours') {
+-    if (query) return `None of your connectors${where} match “${query}”.`;
+-    if (filter.category) return `None of your connectors are in ${filter.category}.`;
+-    return 'You have not connected anything yet.';
+-  }
+-  if (query) return `No connector${where} matches “${query}”.`;
+-  return filter.category
+-    ? `No connector is in ${filter.category}.`
+-    : 'This server offers no connectors.';
++/** The way from Yours to Discover, keeping the search. */
++export function toDiscoverText(query: string): string {
++  return query.trim() ? `Search Discover for “${query.trim()}”` : 'Browse all connectors';
+ }
+ 
+ /** Where to ask for a service the catalog does not list. */
+diff --git a/console/apps/switch-console-desktop/src/renderer/features/connectors/connectors-view.tsx b/console/apps/switch-console-desktop/src/renderer/features/connectors/connectors-view.tsx
+index 270f11df..7b0e1a76 100644
+--- a/console/apps/switch-console-desktop/src/renderer/features/connectors/connectors-view.tsx
++++ b/console/apps/switch-console-desktop/src/renderer/features/connectors/connectors-view.tsx
+@@ -10,7 +10,6 @@ import {
+   operatesServer,
+ } from '@renderer/features/switch-servers/workspace-admin';
+ import { workspacesStore } from '@renderer/features/workspaces/workspaces-store';
+-import { FilterSelect } from '@renderer/lib/components/filter-select';
+ import { LIST_PAGE_WIDTH, ListToolbar } from '@renderer/lib/components/list-toolbar';
+ import { failureText } from '@renderer/lib/errors/describe-failure';
+ import { toast } from '@renderer/lib/hooks/use-toast';
+@@ -37,14 +36,11 @@ import { ConnectorProfile } from './connector-profile';
+ import { ConnectorTile } from './connector-tile';
+ import {
+   CONNECTOR_REQUEST_URL,
+-  type ConnectorFilter,
+   type ConnectorsTab,
+   cardQuickAction,
+-  connectorCategories,
+   connectorsInTab,
+   connectorsPageAccess,
+   moreOnDiscover,
+-  nothingMatchesText,
+   toDiscoverText,
+ } from './connectors-catalog';
+ import {
+@@ -134,8 +130,6 @@ function Connectors({
+   const catalog = useConnectorCatalog(workspaceId);
+   const [tab, setTab] = useState<ConnectorsTab>('discover');
+   const [query, setQuery] = useState('');
+-  const [category, setCategory] = useState<string | null>(null);
+-  const filter: ConnectorFilter = { query, category };
+   const { navigate } = useNavigate();
+   const open = useParams('connectors').params.connector ?? null;
+   const [justConnected, setJustConnected] = useState<{
+@@ -243,18 +237,6 @@ function Connectors({
+               onChange={(event) => setQuery(event.target.value)}
+             />
+           }
+-          filters={
+-            <FilterSelect
+-              label="Category"
+-              anyLabel="Any category"
+-              value={category}
+-              options={connectorCategories(catalog.data).map((name) => ({
+-                value: name,
+-                label: name,
+-              }))}
+-              onChange={setCategory}
+-            />
+-          }
+         />
+       )}
+       {catalog.isError ? (
+@@ -265,10 +247,10 @@ function Connectors({
+         </p>
+       ) : (
+         <ConnectorGrid
+-          entries={connectorsInTab(catalog.data, tab, filter)}
+-          more={tab === 'yours' && moreOnDiscover(catalog.data, filter)}
++          entries={connectorsInTab(catalog.data, tab, query)}
++          more={tab === 'yours' && moreOnDiscover(catalog.data, query)}
+           tab={tab}
+-          filter={filter}
++          query={query}
+           onBrowse={() => setTab('discover')}
+           viewer={viewer}
+           turningOn={turningOn}
+@@ -326,7 +308,7 @@ function ConnectorGrid({
+   entries,
+   more,
+   tab,
+-  filter,
++  query,
+   onBrowse,
+   viewer,
+   turningOn,
+@@ -339,8 +321,8 @@ function ConnectorGrid({
+   /** On Yours, whether Discover lists anything for the search that Yours does not. */
+   more: boolean;
+   tab: ConnectorsTab;
+-  filter: ConnectorFilter;
+-  /** Switches to Discover, keeping the search and the category. */
++  query: string;
++  /** Switches to Discover, keeping the search. */
+   onBrowse: () => void;
+   viewer: ConnectorViewer;
+   /** The services being turned on for the workspace from their card. */
+@@ -353,19 +335,22 @@ function ConnectorGrid({
+   if (entries.length === 0 && more)
+     return (
+       <p className="flex flex-wrap items-center gap-2 text-sm text-foreground-muted">
+-        {nothingMatchesText(tab, filter)}
++        {query.trim()
++          ? `None of your connectors match “${query.trim()}”.`
++          : 'You have not connected anything yet.'}
+         <Button size="sm" variant="outline" onClick={onBrowse}>
+-          {toDiscoverText(filter)}
++          {toDiscoverText(query)}
+         </Button>
+       </p>
+     );
+-  // Nothing more on Discover either, so a filtered Yours is empty because
+-  // nothing anywhere matches, and says that rather than "none of yours".
+-  const narrowed = filter.query.trim() !== '' || filter.category !== null;
+   if (entries.length === 0)
+     return (
+       <p className="text-sm text-foreground-muted">
+-        {nothingMatchesText(narrowed ? 'discover' : tab, filter)}
++        {query.trim()
++          ? `No connector matches “${query.trim()}”.`
++          : tab === 'yours'
++            ? 'You have not connected anything yet. Find a service under Discover.'
++            : 'This server offers no connectors.'}
+       </p>
+     );
+   const card = (entry: ConnectionCatalogEntry) => (
+@@ -402,7 +387,7 @@ function ConnectorGrid({
+             className="focus-visible:ring-ring flex cursor-pointer items-center gap-3 rounded-lg border border-dashed border-border p-4 text-left text-sm font-medium text-foreground transition-colors hover:bg-background-tertiary-2 focus-visible:ring-2 focus-visible:outline-none"
+           >
+             <Compass className="size-5 shrink-0 text-foreground-muted" />
+-            {toDiscoverText(filter)}
++            {toDiscoverText(query)}
+           </button>
+         )}
+       </div>
+diff --git a/console/apps/switch-console-desktop/src/renderer/tests/browser/connectors-page.test.tsx b/console/apps/switch-console-desktop/src/renderer/tests/browser/connectors-page.test.tsx
+index 939bde8f..c0a3ce1d 100644
+--- a/console/apps/switch-console-desktop/src/renderer/tests/browser/connectors-page.test.tsx
++++ b/console/apps/switch-console-desktop/src/renderer/tests/browser/connectors-page.test.tsx
+@@ -1077,60 +1077,6 @@ it('says what a pasted token reaches only while it works', async () => {
+   );
+ });
+ 
+-async function pickCategory(choice: string): Promise<void> {
+-  await act(async () => document.querySelector<HTMLElement>('[aria-label="Category"]')!.click());
+-  await vi.waitFor(() =>
+-    expect(document.querySelectorAll('[role="option"]').length).toBeGreaterThan(0)
+-  );
+-  const option = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find(
+-    (candidate) => candidate.textContent?.trim() === choice
+-  )!;
+-  await act(async () => option.click());
+-}
+-
+-const CATEGORISED = [
+-  entry({
+-    slug: 'atlassian',
+-    name: 'Atlassian',
+-    category: 'Project management',
+-    status: 'connected',
+-  }),
+-  entry({ slug: 'example', name: 'Example', category: 'Development' }),
+-  entry({
+-    slug: 'clickup',
+-    name: 'ClickUp',
+-    category: 'Project management',
+-    enabled: false,
+-    status: 'coming_soon',
+-  }),
+-];
+-
+-it('narrows Discover to one category, coming soon included, and back', async () => {
+-  const page = await discover(CATEGORISED);
+-
+-  await pickCategory('Project management');
+-  await vi.waitFor(() => expect(button(/^Example/, grid(page)!)).toBeUndefined());
+-  expect(button(/^Atlassian/, grid(page)!)).toBeDefined();
+-  expect(button(/^ClickUp/, comingSoonGrid(page)!)).toBeDefined();
+-
+-  await pickCategory('Any category');
+-  await vi.waitFor(() => expect(button(/^Example/, grid(page)!)).toBeDefined());
+-});
+-
+-it('keeps the category on the way from Yours to Discover', async () => {
+-  workspaces.getServiceConnections.mockResolvedValue(CATEGORISED);
+-  const page = await openYours();
+-
+-  await pickCategory('Development');
+-  await vi.waitFor(() =>
+-    expect(page.textContent).toContain('None of your connectors are in Development.')
+-  );
+-  await act(async () => button(/^Browse Development on Discover$/, page)!.click());
+-  await vi.waitFor(() => expect(pressed(page, 'Discover')).toBe('true'));
+-  expect(button(/^Example/, grid(page)!)).toBeDefined();
+-  expect(button(/^Atlassian/, grid(page)!)).toBeUndefined();
+-});
+-
+ it('offers a connector request on Discover only, opening the issue form', async () => {
+   const page = await discover(CATALOG);
+ 
+diff --git a/console/apps/switch-console-desktop/src/renderer/tests/connectors.test.ts b/console/apps/switch-console-desktop/src/renderer/tests/connectors.test.ts
+index ec845718..06289a43 100644
+--- a/console/apps/switch-console-desktop/src/renderer/tests/connectors.test.ts
++++ b/console/apps/switch-console-desktop/src/renderer/tests/connectors.test.ts
+@@ -28,12 +28,10 @@ import {
+ import {
+   cardQuickAction,
+   connectedAsLine,
+-  connectorCategories,
+   connectorsInTab,
+   connectorsPageAccess,
+   keyAccessText,
+   moreOnDiscover,
+-  nothingMatchesText,
+   profileConnectAction,
+   reconnectNote,
+   signInLabel,
+@@ -388,18 +386,13 @@ describe('the Yours and Discover tabs', () => {
+     entry({ slug: 'notion', name: 'Notion', category: 'Docs', status: 'coming_soon' }),
+   ];
+   const names = (list: ConnectionCatalogEntry[]) => list.map((item) => item.name);
+-  const q = (query: string) => ({ query, category: null });
+ 
+   it('puts every connection the person has on Yours, working or not', () => {
+-    expect(names(connectorsInTab(catalog, 'yours', q('')))).toEqual([
+-      'Datadog',
+-      'GitHub',
+-      'Linear',
+-    ]);
++    expect(names(connectorsInTab(catalog, 'yours', ''))).toEqual(['Datadog', 'GitHub', 'Linear']);
+   });
+ 
+   it('puts the whole catalog on Discover, connected services and coming soon included', () => {
+-    expect(names(connectorsInTab(catalog, 'discover', q('')))).toEqual([
++    expect(names(connectorsInTab(catalog, 'discover', ''))).toEqual([
+       'Atlassian',
+       'Datadog',
+       'GitHub',
+@@ -409,61 +402,24 @@ describe('the Yours and Discover tabs', () => {
+   });
+ 
+   it('searches within the tab by name, category or description', () => {
+-    expect(names(connectorsInTab(catalog, 'discover', q('project')))).toEqual([
+-      'Atlassian',
+-      'Linear',
+-    ]);
+-    expect(names(connectorsInTab(catalog, 'yours', q('project')))).toEqual(['Linear']);
+-    expect(names(connectorsInTab(catalog, 'yours', q('atlas')))).toEqual([]);
+-    expect(names(connectorsInTab(catalog, 'discover', q(' NOTION ')))).toEqual(['Notion']);
+-    expect(names(connectorsInTab(catalog, 'discover', q('incidents')))).toEqual(['Datadog']);
++    expect(names(connectorsInTab(catalog, 'discover', 'project'))).toEqual(['Atlassian', 'Linear']);
++    expect(names(connectorsInTab(catalog, 'yours', 'project'))).toEqual(['Linear']);
++    expect(names(connectorsInTab(catalog, 'yours', 'atlas'))).toEqual([]);
++    expect(names(connectorsInTab(catalog, 'discover', ' NOTION '))).toEqual(['Notion']);
++    expect(names(connectorsInTab(catalog, 'discover', 'incidents'))).toEqual(['Datadog']);
+   });
+ 
+   it('knows whether Discover has more than Yours for a search, coming soon included', () => {
+-    expect(moreOnDiscover(catalog, q(''))).toBe(true);
+-    expect(moreOnDiscover(catalog, q('notion'))).toBe(true);
+-    expect(moreOnDiscover(catalog, q('datadog'))).toBe(false);
+-    expect(moreOnDiscover(catalog, q('zzz'))).toBe(false);
+-    expect(moreOnDiscover([entry({ status: 'connected' })], q(''))).toBe(false);
++    expect(moreOnDiscover(catalog, '')).toBe(true);
++    expect(moreOnDiscover(catalog, 'notion')).toBe(true);
++    expect(moreOnDiscover(catalog, 'datadog')).toBe(false);
++    expect(moreOnDiscover(catalog, 'zzz')).toBe(false);
++    expect(moreOnDiscover([entry({ status: 'connected' })], '')).toBe(false);
+   });
+ 
+   it('words the way to Discover with and without a search', () => {
+-    expect(toDiscoverText(q(''))).toBe('Browse all connectors');
+-    expect(toDiscoverText(q(' google '))).toBe('Search Discover for “google”');
+-    expect(toDiscoverText({ query: '', category: 'Observability' })).toBe(
+-      'Browse Observability on Discover'
+-    );
+-  });
+-
+-  it('narrows either tab to one category, with or without a search', () => {
+-    const projects = { query: '', category: 'Project management' };
+-    expect(names(connectorsInTab(catalog, 'discover', projects))).toEqual(['Atlassian', 'Linear']);
+-    expect(names(connectorsInTab(catalog, 'yours', projects))).toEqual(['Linear']);
+-    expect(names(connectorsInTab(catalog, 'discover', { ...projects, query: 'atlas' }))).toEqual([
+-      'Atlassian',
+-    ]);
+-    expect(moreOnDiscover(catalog, projects)).toBe(true);
+-    expect(moreOnDiscover(catalog, { query: '', category: 'Source control' })).toBe(false);
+-  });
+-
+-  it('offers every category in the catalog once, in order, coming soon included', () => {
+-    expect(connectorCategories(catalog)).toEqual([
+-      'Docs',
+-      'Observability',
+-      'Project management',
+-      'Source control',
+-    ]);
+-  });
+-
+-  it('says why a tab is empty in the words of the filter', () => {
+-    expect(nothingMatchesText('yours', q(''))).toBe('You have not connected anything yet.');
+-    expect(nothingMatchesText('yours', q('zzz'))).toBe('None of your connectors match “zzz”.');
+-    expect(nothingMatchesText('yours', { query: '', category: 'Docs' })).toBe(
+-      'None of your connectors are in Docs.'
+-    );
+-    expect(nothingMatchesText('discover', { query: 'zzz', category: 'Docs' })).toBe(
+-      'No connector in Docs matches “zzz”.'
+-    );
++    expect(toDiscoverText('')).toBe('Browse all connectors');
++    expect(toDiscoverText(' google ')).toBe('Search Discover for “google”');
+   });
+ });
+ 
+diff --git a/gateway/src/components/connectors/CatalogueGrid.tsx b/gateway/src/components/connectors/CatalogueGrid.tsx
+index d1770902..efe2767e 100644
+--- a/gateway/src/components/connectors/CatalogueGrid.tsx
++++ b/gateway/src/components/connectors/CatalogueGrid.tsx
+@@ -5,8 +5,8 @@ import { SCREEN_READER_ONLY } from "../screenReaderOnly";
+ import type { CatalogueConnector } from "./ConnectorCard";
+ 
+ /**
+- * A search box, the page's own controls before it and filters after it,
+- * and the connectors two to a row. The page narrows the list first (its own tabs or toggles) and
++ * A search box, the page's own controls beside it, and the connectors two
++ * to a row. The page narrows the list first (its own tabs or toggles) and
+  * passes what is left; this only applies the search, so searching reads the
+  * same way on every page that shows the catalogue.
+  *
+@@ -22,7 +22,6 @@ export default function CatalogueGrid<T extends CatalogueConnector>({
+   query,
+   onQueryChange,
+   controls,
+-  filters,
+   emptyMessage,
+   trailing,
+   renderCard,
+@@ -32,8 +31,6 @@ export default function CatalogueGrid<T extends CatalogueConnector>({
+   query: string;
+   onQueryChange: (query: string) => void;
+   controls?: ReactNode;
+-  /** Further filters the page applies itself, after the search. */
+-  filters?: ReactNode;
+   /** Shown when nothing is left to show, worded by the page. */
+   emptyMessage: ReactNode;
+   trailing?: ReactNode;
+@@ -67,7 +64,6 @@ export default function CatalogueGrid<T extends CatalogueConnector>({
+             },
+           }}
+         />
+-        {filters}
+       </Stack>
+       {/* Announced as the search narrows the list, since the results change
+           away from the field being typed in. */}
+diff --git a/gateway/src/pages/connectors/ConnectorsPage.test.tsx b/gateway/src/pages/connectors/ConnectorsPage.test.tsx
+index 8f29f193..1d64222f 100644
+--- a/gateway/src/pages/connectors/ConnectorsPage.test.tsx
++++ b/gateway/src/pages/connectors/ConnectorsPage.test.tsx
+@@ -371,35 +371,6 @@ describe("the Connectors catalogue", () => {
+     expect(screen.queryByText("Atlassian")).toBeNull();
+   });
+ 
+-  it("narrows both tabs to one category, coming soon included, keeping it on the way to Discover", async () => {
+-    signedIn();
+-    const connected: ServiceConnection = { ...atlassian, status: "active", can_revoke: true };
+-    answer({ "GET /service-connections": { connections: [asana, connected, datadog, google] } });
+-    renderPage();
+-    expect(await screen.findByText("Google Workspace")).toBeTruthy();
+-
+-    const pick = (name: string) => {
+-      fireEvent.mouseDown(screen.getByRole("combobox", { name: "Category" }));
+-      fireEvent.click(within(screen.getByRole("listbox")).getByRole("option", { name }));
+-    };
+-    pick("Project management");
+-    expect(screen.getByText("Atlassian")).toBeTruthy();
+-    expect(within(screen.getByRole("region", { name: "Coming soon" })).getByText("Asana")).toBeTruthy();
+-    expect(screen.queryByText("Datadog")).toBeNull();
+-    expect(screen.queryByText("Google Workspace")).toBeNull();
+-
+-    pick("Productivity");
+-    fireEvent.click(screen.getByRole("button", { name: "Yours" }));
+-    expect(screen.getByText(/None of your connectors are in Productivity\./)).toBeTruthy();
+-    fireEvent.click(screen.getByRole("button", { name: "Browse Productivity on Discover" }));
+-    expect(screen.getByRole("button", { name: "Discover" }).getAttribute("aria-pressed")).toBe("true");
+-    expect(screen.getByText("Google Workspace")).toBeTruthy();
+-    expect(screen.queryByText("Atlassian")).toBeNull();
+-
+-    pick("Any category");
+-    expect(screen.getByText("Atlassian")).toBeTruthy();
+-  });
+-
+   it("offers a connector request on Discover only", async () => {
+     signedIn();
+     answer({ "GET /service-connections": { connections: [atlassian] } });
+diff --git a/gateway/src/pages/connectors/ConnectorsPage.tsx b/gateway/src/pages/connectors/ConnectorsPage.tsx
+index 7e7f22e6..b62e83b4 100644
+--- a/gateway/src/pages/connectors/ConnectorsPage.tsx
++++ b/gateway/src/pages/connectors/ConnectorsPage.tsx
+@@ -13,10 +13,8 @@ import {
+   CircularProgress,
+   IconButton,
+   Link,
+-  MenuItem,
+   Snackbar,
+   Stack,
+-  TextField,
+   ToggleButton,
+   ToggleButtonGroup,
+   Tooltip,
+@@ -45,29 +43,12 @@ function usableFirst(connections: ServiceConnection[]): ServiceConnection[] {
+   return [...connections.filter((c) => !blocked(c)), ...connections.filter(blocked)];
+ }
+ 
+-/** What the person narrowed the list to: the search text, and one category or none. */
+-type Filter = { query: string; category: string | null };
+-
+ /** Where to ask for a service the catalogue does not list. */
+ const CONNECTOR_REQUEST_URL = "https://github.com/sandbox-quantum/switch/issues/new?template=connector_request.yml";
+ 
+-/** The way from Yours to Discover, keeping the search and the category. */
+-function toDiscoverText({ query, category }: Filter): string {
+-  if (query.trim()) return `Search Discover for “${query.trim()}”`;
+-  return category ? `Browse ${category} on Discover` : "Browse all connectors";
+-}
+-
+-/** Why a tab shows nothing, in the words of what the person narrowed it by. */
+-function nothingMatchesText(tab: Tab, { query, category }: Filter): string {
+-  const needle = query.trim();
+-  const where = category ? ` in ${category}` : "";
+-  if (tab === "yours") {
+-    if (needle) return `None of your connectors${where} match “${needle}”.`;
+-    if (category) return `None of your connectors are in ${category}.`;
+-    return "You haven't connected anything yet.";
+-  }
+-  if (needle) return `No connector${where} matches “${needle}”.`;
+-  return category ? `No connector is in ${category}.` : "This server offers no connectors.";
++/** The way from Yours to Discover, keeping the search. */
++function toDiscoverText(query: string): string {
++  return query.trim() ? `Search Discover for “${query.trim()}”` : "Browse all connectors";
+ }
+ 
+ /** A badge whose reason shows on hover, and is read out with the card by a
+@@ -163,8 +144,6 @@ export default function ConnectorsPage() {
+   const [connectError, setConnectError] = useState<string | null>(null);
+   const [tab, setTab] = useState<Tab>("discover");
+   const [query, setQuery] = useState("");
+-  const [category, setCategory] = useState<string | null>(null);
+-  const filter: Filter = { query, category };
+   const [keyFor, setKeyFor] = useState<ServiceConnection | null>(null);
+   const [pasteFor, setPasteFor] = useState<ServiceConnection | null>(null);
+   const { leaving, leave } = useLeaveToSignIn();
+@@ -195,28 +174,15 @@ export default function ConnectorsPage() {
+     );
+   }, [admin]);
+ 
+-  const inCategory = useMemo(
+-    () => (connections ?? []).filter((c) => category === null || c.category === category),
+-    [connections, category],
+-  );
+-  // Every category in the catalogue, coming soon included, so the choice
+-  // stays the same on both tabs.
+-  const categories = useMemo(
+-    () => [...new Set((connections ?? []).map((c) => c.category))].sort((a, b) => a.localeCompare(b)),
+-    [connections],
+-  );
+-  const connected = useMemo(() => inCategory.filter(isConnected), [inCategory]);
++  const connected = useMemo(() => (connections ?? []).filter(isConnected), [connections]);
+   const shown = tab;
+-  // From Yours, whether Discover lists anything for the filter that Yours
++  // From Yours, whether Discover lists anything for the search that Yours
+   // does not. No number: one would have to say whether it counts services
+   // that are off here, not set up or coming soon.
+   const more = useMemo(
+-    () => shown === "yours" && inCategory.some((c) => !isConnected(c) && matchesQuery(c, query)),
+-    [inCategory, shown, query],
++    () => shown === "yours" && (connections ?? []).some((c) => !isConnected(c) && matchesQuery(c, query)),
++    [connections, shown, query],
+   );
+-  // Nothing more on Discover either, so a filtered Yours is empty because
+-  // nothing anywhere matches, and says that rather than "none of yours".
+-  const narrowed = query.trim() !== "" || category !== null;
+ 
+   const connect = (connection: ServiceConnection) => {
+     setConnectError(null);
+@@ -266,8 +232,8 @@ export default function ConnectorsPage() {
+         ) : (
+           <Box>
+             <CatalogueGrid
+-              connectors={shown === "yours" ? connected : usableFirst(inCategory.filter((c) => c.enabled))}
+-              comingSoon={shown === "yours" ? [] : inCategory.filter((c) => !c.enabled)}
++              connectors={shown === "yours" ? connected : usableFirst(connections.filter((c) => c.enabled))}
++              comingSoon={shown === "yours" ? [] : connections.filter((c) => !c.enabled)}
+               query={query}
+               onQueryChange={setQuery}
+               controls={
+@@ -284,34 +250,20 @@ export default function ConnectorsPage() {
+                   <ToggleButton value="discover">Discover</ToggleButton>
+                 </ToggleButtonGroup>
+               }
+-              filters={
+-                <TextField
+-                  select
+-                  value={category ?? ""}
+-                  onChange={(event) => setCategory(event.target.value || null)}
+-                  sx={{ flex: "none", width: 210 }}
+-                  slotProps={{
+-                    select: { displayEmpty: true, SelectDisplayProps: { "aria-label": "Category" } },
+-                  }}
+-                >
+-                  <MenuItem value="">Any category</MenuItem>
+-                  {categories.map((name) => (
+-                    <MenuItem key={name} value={name}>
+-                      {name}
+-                    </MenuItem>
+-                  ))}
+-                </TextField>
+-              }
+               emptyMessage={
+-                more ? (
++                shown !== "yours" ? (
++                  `No connector matches “${query.trim()}”.`
++                ) : more ? (
+                   <>
+-                    {nothingMatchesText(shown, filter)}{" "}
++                    {query.trim() ? `None of your connectors match “${query.trim()}”.` : "You haven't connected anything yet."}{" "}
+                     <Button size="small" variant="outlined" onClick={() => setTab("discover")} sx={{ ml: 1 }}>
+-                      {toDiscoverText(filter)}
++                      {toDiscoverText(query)}
+                     </Button>
+                   </>
++                ) : query.trim() ? (
++                  `No connector matches “${query.trim()}”.`
+                 ) : (
+-                  nothingMatchesText(narrowed ? "discover" : shown, filter)
++                  "You haven't connected anything yet."
+                 )
+               }
+               trailing={
+@@ -332,7 +284,7 @@ export default function ConnectorsPage() {
+                     }}
+                   >
+                     <ExploreOutlined fontSize="small" sx={{ color: "text.secondary" }} />
+-                    {toDiscoverText(filter)}
++                    {toDiscoverText(query)}
+                   </ButtonBase>
+                 )
+               }
