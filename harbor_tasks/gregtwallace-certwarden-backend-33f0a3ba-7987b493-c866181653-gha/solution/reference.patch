@@ -1,0 +1,338 @@
+diff --git a/.golangci.yaml b/.golangci.yaml
+index 7c0c902..a626668 100644
+--- a/.golangci.yaml
++++ b/.golangci.yaml
+@@ -107,7 +107,7 @@ linters:
+     
+     staticcheck:
+       http-status-code-whitelist: []
+-      checks: ["all", "-ST1000", "-ST1003", "-ST1016", "-ST1020"]
++      checks: ["all", "-ST1000", "-ST1003", "-ST1020"]
+ 
+   exclusions:
+     rules:
+diff --git a/pkg/acme/internal/directory/fetch.go b/pkg/acme/internal/directory/fetch.go
+index 23a9843..7765de7 100644
+--- a/pkg/acme/internal/directory/fetch.go
++++ b/pkg/acme/internal/directory/fetch.go
+@@ -13,42 +13,42 @@ import (
+ 
+ const dirUpdateInterval = 15 * time.Minute
+ 
+-func (d *DirectoryMgr) updateDirectory(ctx context.Context) {
++func (dm *DirectoryMgr) updateDirectory(ctx context.Context) {
+ 	// acquire semaphore lock w/ context
+ 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+ 	defer cancel()
+-	if err := d.semHttp.Acquire(ctx, 1); err != nil {
++	if err := dm.semHttp.Acquire(ctx, 1); err != nil {
+ 		// parent ctx aborted or child timer ran out
+ 		return
+ 	}
+-	defer d.semHttp.Release(1)
++	defer dm.semHttp.Release(1)
+ 
+ 	// no-op if update is not due
+-	if !time.Now().After(d.nextFetchAt) {
++	if !time.Now().After(dm.nextFetchAt) {
+ 		return
+ 	}
+ 
+ 	// prevent immediate back-to-back fetches (which would happen on quick failures)
+-	d.nextFetchAt = time.Now().Add(2 * time.Second).Add(time.Duration(rand.IntN(300)) * time.Millisecond)
++	dm.nextFetchAt = time.Now().Add(2 * time.Second).Add(time.Duration(rand.IntN(300)) * time.Millisecond)
+ 
+-	d.logger.Debug("attempting to run update")
++	dm.logger.Debug("attempting to run update")
+ 
+ 	// require directory be validly formatted and start with https://
+-	if !validation.IsValidHTTPSURL(d.dirURI) {
+-		d.logger.Error("dirURI is invalid")
++	if !validation.IsValidHTTPSURL(dm.dirURI) {
++		dm.logger.Error("dirURI is invalid")
+ 		return
+ 	}
+ 
+ 	// fetch directory
+-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, d.dirURI, http.NoBody)
++	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dm.dirURI, http.NoBody)
+ 	if err != nil {
+-		d.logger.Errorf("failed to create http request (%s)", err)
++		dm.logger.Errorf("failed to create http request (%s)", err)
+ 		return
+ 	}
+ 
+-	resp, err := d.httpClient.Do(req)
++	resp, err := dm.httpClient.Do(req)
+ 	if err != nil {
+-		d.logger.Errorf("failed to do http request (%s)", err)
++		dm.logger.Errorf("failed to do http request (%s)", err)
+ 		return
+ 	}
+ 	defer resp.Body.Close()
+@@ -56,7 +56,7 @@ func (d *DirectoryMgr) updateDirectory(ctx context.Context) {
+ 	// read and parse body
+ 	bodyBytes, err := io.ReadAll(resp.Body)
+ 	if err != nil {
+-		d.logger.Errorf("failed to read http response (%s)", err)
++		dm.logger.Errorf("failed to read http response (%s)", err)
+ 		return
+ 	}
+ 
+@@ -64,7 +64,7 @@ func (d *DirectoryMgr) updateDirectory(ctx context.Context) {
+ 	err = json.Unmarshal(bodyBytes, &fetchedDir)
+ 	// check for Unmarshal error
+ 	if err != nil {
+-		d.logger.Errorf("failed to unmarshal json from http response (%s)", err)
++		dm.logger.Errorf("failed to unmarshal json from http response (%s)", err)
+ 		return
+ 	}
+ 
+@@ -73,22 +73,22 @@ func (d *DirectoryMgr) updateDirectory(ctx context.Context) {
+ 
+ 	// check for missing URLs in response
+ 	if fetchedDir.NewNonce == "" {
+-		d.logger.Error("failed to get 'newNonce' url from response")
++		dm.logger.Error("failed to get 'newNonce' url from response")
+ 		return
+ 	}
+ 
+ 	if fetchedDir.NewAccount == "" {
+-		d.logger.Error("failed to get 'newAccount' url from response")
++		dm.logger.Error("failed to get 'newAccount' url from response")
+ 		return
+ 	}
+ 
+ 	if fetchedDir.NewOrder == "" {
+-		d.logger.Error("failed to get 'newOrder' url from response")
++		dm.logger.Error("failed to get 'newOrder' url from response")
+ 		return
+ 	}
+ 
+ 	if fetchedDir.RevokeCert == "" {
+-		d.logger.Error("failed to get 'revokeCert' url from response")
++		dm.logger.Error("failed to get 'revokeCert' url from response")
+ 		return
+ 	}
+ 
+@@ -96,16 +96,16 @@ func (d *DirectoryMgr) updateDirectory(ctx context.Context) {
+ 	// omit KeyChange (it isn't strictly required for ACME to work and some providers may not offer it (e.g., DigiCert))
+ 
+ 	// Only update if the fetched directory content is different than current
+-	if !reflect.DeepEqual(fetchedDir, d.directoryObj) {
+-		d.muData.Lock()
+-		d.directoryObj = fetchedDir
+-		d.muData.Unlock()
++	if !reflect.DeepEqual(fetchedDir, dm.directoryObj) {
++		dm.muData.Lock()
++		dm.directoryObj = fetchedDir
++		dm.muData.Unlock()
+ 
+-		d.logger.Info("directory fetched and updated")
++		dm.logger.Info("directory fetched and updated")
+ 	}
+ 
+ 	// update next update time (+ some jitter)
+-	d.nextFetchAt = time.Now().Add(dirUpdateInterval).Add(time.Duration(rand.IntN(60)) * time.Second)
++	dm.nextFetchAt = time.Now().Add(dirUpdateInterval).Add(time.Duration(rand.IntN(60)) * time.Second)
+ 
+-	d.logger.Debugf("update job complete, next run not until after %s", d.nextFetchAt.Format(time.RFC3339))
++	dm.logger.Debugf("update job complete, next run not until after %s", dm.nextFetchAt.Format(time.RFC3339))
+ }
+diff --git a/pkg/acme/internal/noncemanager/noncemanager.go b/pkg/acme/internal/noncemanager/noncemanager.go
+index 6e35cb8..818eb5a 100644
+--- a/pkg/acme/internal/noncemanager/noncemanager.go
++++ b/pkg/acme/internal/noncemanager/noncemanager.go
+@@ -37,26 +37,26 @@ func New(client *http.Client, provider newNonceUrlProvider) *Manager {
+ 
+ // PushNonce saves the nonce string to the nonces buffer. If the buffer is full, the
+ // oldest nonce is evicted and the new nonce is saved.
+-func (manager *Manager) PushNonce(nonce string) error {
++func (mgr *Manager) PushNonce(nonce string) error {
+ 	// if nonce is empty, don't save
+ 	if nonce == "" {
+ 		return errPushEmptyNonce
+ 	}
+ 
+ 	// save new nonce (evicts oldest if buffer is full)
+-	manager.nonceValues.Push(nonce)
++	mgr.nonceValues.Push(nonce)
+ 
+ 	return nil
+ }
+ 
+ // PopNonce returns the next nonce from the nonce buffer. If the buffer is empty, a new
+ // nonce will be acquired by fetching from the newNonceUrl
+-func (manager *Manager) PopNonce(ctx context.Context) (string, error) {
++func (mgr *Manager) PopNonce(ctx context.Context) (string, error) {
+ 	// try to read from buffer
+-	nonce, err := manager.nonceValues.Pop()
++	nonce, err := mgr.nonceValues.Pop()
+ 	if err != nil {
+ 		// if read failed, fetch from url
+-		return manager.fetchNonce(ctx)
++		return mgr.fetchNonce(ctx)
+ 	}
+ 
+ 	return nonce, nil
+diff --git a/pkg/acme/properties.go b/pkg/acme/properties.go
+index 046607c..c6185e1 100644
+--- a/pkg/acme/properties.go
++++ b/pkg/acme/properties.go
+@@ -9,38 +9,38 @@ import (
+ // Meta
+ 
+ // TermsOfServiceURLCached returns the URL for where the ToS are located
+-func (s *Service) TermsOfServiceURLCached() string {
+-	return s.dir.TermsOfServiceURLCached()
++func (service *Service) TermsOfServiceURLCached() string {
++	return service.dir.TermsOfServiceURLCached()
+ }
+ 
+ // RequiresEAB returns if the acme server requires External Account Binding
+-func (s *Service) RequiresEABCached() bool {
+-	return s.dir.RequiresEABCached()
++func (service *Service) RequiresEABCached() bool {
++	return service.dir.RequiresEABCached()
+ }
+ 
+ // Raw
+ 
+ // RawDirectoryCached returns the ACME Service's raw directory
+-func (s *Service) RawDirectoryCached() json.RawMessage {
+-	return s.dir.RawResponseCached()
++func (service *Service) RawDirectoryCached() json.RawMessage {
++	return service.dir.RawResponseCached()
+ }
+ 
+ // Extensions
+ 
+ // PublishedProfiles returns the map of available profiles for the ACME service, or nil if
+ // the profiles extension is not implemented (per the directory's meta response)
+-func (s *Service) PublishedProfilesCached() map[string]string {
+-	return s.dir.ProfilesCached()
++func (service *Service) PublishedProfilesCached() map[string]string {
++	return service.dir.ProfilesCached()
+ }
+ 
+ // ProfileIsPublished retursn true if the specified profileName exists in the ACME
+ // service's directory's meta profile map. If the profile does not exist (including if there
+ // is no profile map at all), false is returned.
+-func (s *Service) ProfileIsPublishedCached(profileName string) bool {
+-	return s.dir.ProfileIsPublishedCached(profileName)
++func (service *Service) ProfileIsPublishedCached(profileName string) bool {
++	return service.dir.ProfileIsPublishedCached(profileName)
+ }
+ 
+ // SupportsARIExtensionCached returns true if the ACME Service supports ARI (ACME Renewal Info) extension
+-func (s *Service) SupportsARIExtensionCached() bool {
+-	return s.dir.SupportsRenewalInfoCached()
++func (service *Service) SupportsARIExtensionCached() bool {
++	return service.dir.SupportsRenewalInfoCached()
+ }
+diff --git a/pkg/challenges/providers/dns01acmesh/service_otheros.go b/pkg/challenges/providers/dns01acmesh/service_otheros.go
+index 08f95f8..b101344 100644
+--- a/pkg/challenges/providers/dns01acmesh/service_otheros.go
++++ b/pkg/challenges/providers/dns01acmesh/service_otheros.go
+@@ -23,7 +23,7 @@ type App interface {
+ 	GetLogger() *zap.SugaredLogger
+ }
+ 
+-// provider Service struct
++// Service provides the dns-01 acme.sh provider functionality
+ type Service struct {
+ 	logger            *zap.SugaredLogger
+ 	shellPath         string
+@@ -41,7 +41,7 @@ func (service *Service) AcmeChallengeType() acme.ChallengeType {
+ // are needed, it is just a no-op.
+ func (service *Service) Stop() error { return nil }
+ 
+-// Configuration options
++// Config is used to configure the acme.sh provider
+ type Config struct {
+ 	AcmeShPath  string   `yaml:"acme_sh_path" json:"acme_sh_path"`
+ 	Environment []string `yaml:"environment" json:"environment"`
+diff --git a/pkg/domain/acme_accounts/account.go b/pkg/domain/acme_accounts/account.go
+index 1a4b103..e10f8b2 100644
+--- a/pkg/domain/acme_accounts/account.go
++++ b/pkg/domain/acme_accounts/account.go
+@@ -129,29 +129,29 @@ func (acct *Account) detailedResponse(service *Service) (accountDetailedResponse
+ 
+ // AcmeAccountKey() provides a method to create an ACME AccountKey
+ // for the Account
+-func (account *Account) AcmeAccountKey() (acmeAcctKey acme.AccountKey, err error) {
++func (acct *Account) AcmeAccountKey() (acmeAcctKey acme.AccountKey, err error) {
+ 	// get crypto key from the account's key
+-	acmeAcctKey.Key, err = account.AccountKey.CryptoPrivateKey()
++	acmeAcctKey.Key, err = acct.AccountKey.CryptoPrivateKey()
+ 	if err != nil {
+ 		return acme.AccountKey{}, err
+ 	}
+ 
+ 	// set Kid from account
+-	acmeAcctKey.Kid = account.Kid
++	acmeAcctKey.Kid = acct.Kid
+ 
+ 	return acmeAcctKey, nil
+ }
+ 
+ // newAccountPayload() generates the payload for ACME to post to the
+ // new-account endpoint
+-func (account *Account) newAccountPayload(eabKid, eabHmacKey string, overrideEmail *string) acme.NewAccountPayload {
+-	email := account.Email
++func (acct *Account) newAccountPayload(eabKid, eabHmacKey string, overrideEmail *string) acme.NewAccountPayload {
++	email := acct.Email
+ 	if overrideEmail != nil {
+ 		email = *overrideEmail
+ 	}
+ 
+ 	return acme.NewAccountPayload{
+-		TosAgreed:                     account.AcceptedTos,
++		TosAgreed:                     acct.AcceptedTos,
+ 		Contact:                       emailToContact(email),
+ 		ExternalAccountBindingKid:     eabKid,
+ 		ExternalAccountBindingHmacKey: eabHmacKey,
+diff --git a/pkg/domain/acme_servers/acme_service.go b/pkg/domain/acme_servers/acme_service.go
+index 09a67da..47c1ad4 100644
+--- a/pkg/domain/acme_servers/acme_service.go
++++ b/pkg/domain/acme_servers/acme_service.go
+@@ -11,18 +11,18 @@ import (
+ // functions so that acme_servers.Service satisfies the App interface
+ // contained within acme pkg. This allows acme_servers to start up
+ // new acme.Service
+-func (serv *Service) GetLogger() *zap.SugaredLogger {
+-	return serv.logger
++func (service *Service) GetLogger() *zap.SugaredLogger {
++	return service.logger
+ }
+ 
+-func (serv *Service) GetHttpClient() *http.Client {
+-	return serv.httpClient
++func (service *Service) GetHttpClient() *http.Client {
++	return service.httpClient
+ }
+ 
+-func (serv *Service) GetShutdownContext() context.Context {
+-	return serv.shutdownContext
++func (service *Service) GetShutdownContext() context.Context {
++	return service.shutdownContext
+ }
+ 
+-func (serv *Service) GetShutdownWaitGroup() *sync.WaitGroup {
+-	return serv.shutdownWaitgroup
++func (service *Service) GetShutdownWaitGroup() *sync.WaitGroup {
++	return service.shutdownWaitgroup
+ }
+diff --git a/pkg/storage/types_json_test.go b/pkg/storage/types_json_test.go
+index 3721870..f0a3e93 100644
+--- a/pkg/storage/types_json_test.go
++++ b/pkg/storage/types_json_test.go
+@@ -175,7 +175,7 @@ func TestStructToNullableJsonString_acmeError(t *testing.T) {
+ 				Type:   "urn:ietf:params:acme:error:someThing1",
+ 				Detail: "whoops",
+ 			}),
+-			new(`{"status":341,"type":"urn:ietf:params:acme:error:someThing1","detail":"whoops"}`),
++			new(`{"type":"urn:ietf:params:acme:error:someThing1","status":341,"detail":"whoops"}`),
+ 		},
+ 		{
+ 			nil,
