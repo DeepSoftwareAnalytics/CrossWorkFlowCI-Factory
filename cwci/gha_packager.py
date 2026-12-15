@@ -11759,16 +11759,28 @@ def build_gha_image(
     # nop_offline_env_error / nop_unexpected_reward) because a handful of environment-coupled tests in a huge suite
     # can never all go green offline. Reject them BEFORE docker build (v2-consistent: select, never cherry-pick tests).
     _ts_cap = int(_early_policy.get("max_historical_test_count", os.environ.get("CWCI_MAX_HISTORICAL_TEST_COUNT", "6000")) or 0)
+    _ts_fast_floor = int(_early_policy.get("fast_only_above_test_count", os.environ.get("CWCI_FAST_ONLY_ABOVE_TEST_COUNT", "3000")) or 3000)
+    _ts_fast_max_sec = int(_early_policy.get("large_test_suite_max_ci_sec", os.environ.get("CWCI_LARGE_TEST_SUITE_MAX_CI_SEC", "480")) or 480)
     if _ts_cap > 0 and not _has_local_image_repair:
         try:
             _hist_tc = historical_failing_job_test_count(row)
         except Exception:
             _hist_tc = 0
+        _row_ci_sec = int(row.get("max_ci_job_duration_sec") or row.get("ci_job_duration_sec") or 0)
         if _hist_tc > _ts_cap:
             out = dict(
                 pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
                 recipe="gha-runner", state="filtered_out", gha_prefiltered_v6=True,
                 reason=f"prebuild_historical_test_suite_too_large ({_hist_tc} tests > {_ts_cap})",
+                updated=time.time(),
+            )
+            save(receipt, out)
+            return out
+        if _ts_fast_floor > 0 and _hist_tc > _ts_fast_floor and (_row_ci_sec <= 0 or _row_ci_sec > _ts_fast_max_sec):
+            out = dict(
+                pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
+                recipe="gha-runner", state="filtered_out", gha_prefiltered_v6=True,
+                reason=f"prebuild_large_test_suite_too_slow ({_hist_tc} tests > {_ts_fast_floor} with CI duration {_row_ci_sec}s > {_ts_fast_max_sec}s)",
                 updated=time.time(),
             )
             save(receipt, out)
