@@ -62,7 +62,7 @@ def is_miner_scannable_fast_repo(full_name: str, md: dict) -> bool:
         return False
     stars = int(md.get("stargazers_count") or 0)
     sz = int(md.get("size") or 0)
-    if stars < 25 or sz < 100 or sz > 200000:
+    if stars < 10 or sz < 100 or sz > 200000:
         return False
     lang_raw = str(md.get("language") or "").strip()
     if lang_raw not in ALLOWED_FAST_CI_LANGS:
@@ -80,6 +80,10 @@ def is_miner_scannable_fast_repo(full_name: str, md: dict) -> bool:
     if miner._GUI_OR_HEAVY_TRAP_META_RE.search(meta_blob):
         return False
     return True
+
+
+def _fine_10_24_star_buckets() -> list[str]:
+    return [f"{s}..{s}" for s in range(24, 9, -1)]
 
 
 def _fine_25_79_star_buckets() -> list[str]:
@@ -127,8 +131,22 @@ def _fine_ge500_star_buckets() -> list[str]:
 def build_all_queries() -> list[tuple[str, str, str, int]]:
     pushed_cutoff = (datetime.now(timezone.utc).date() - timedelta(days=90)).isoformat()
     out: list[tuple[str, str, str, int]] = []
-    # Phase 00: Untapped 25..79* active fast-CI sweep (1-star slices x pages 1..3 + per-language deep sweep -> ~60,000+ fresh repos!)
+    # Phase 00A: Untapped pages 4..10 of 25..79* + per-language pages 1..8 across 10..79* (~100,000+ fresh repos!)
     b_25_79 = _fine_25_79_star_buckets()
+    for pg in (4, 5, 6, 7, 8, 9, 10):
+        for st in b_25_79:
+            q = f"stars:{st} size:100..180000 fork:false archived:false is:public pushed:>={pushed_cutoff}"
+            out.append((q, "updated", "desc", pg))
+    b_10_24 = _fine_10_24_star_buckets()
+    for pg in range(1, 11):
+        for st in b_10_24:
+            q = f"stars:{st} size:100..180000 fork:false archived:false is:public pushed:>={pushed_cutoff}"
+            out.append((q, "updated", "desc", pg))
+    for pg, od in ((1, "desc"), (2, "desc"), (3, "desc"), (4, "desc"), (5, "desc"), (1, "asc"), (2, "asc")):
+        for s in range(24, 9, -1):
+            for lg in FAST_LANGS:
+                q = f'language:"{lg}" stars:{s}..{s} size:100..180000 fork:false archived:false is:public pushed:>={pushed_cutoff}'
+                out.append((q, "updated", od, pg))
     for pg in (1, 2, 3):
         for st in b_25_79:
             q = f"stars:{st} size:100..180000 fork:false archived:false is:public pushed:>={pushed_cutoff}"
