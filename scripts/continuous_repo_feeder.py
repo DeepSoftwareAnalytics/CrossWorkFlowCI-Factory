@@ -148,6 +148,26 @@ def _gold_80_499_lang_queries(pushed_cutoff: str) -> list[tuple[str, str, str, i
         for lg, st in slices_80_199:
             q = f'language:"{lg}" stars:{st} size:100..180000 fork:false archived:false is:public pushed:>={pushed_cutoff}'
             queries.append((q, "updated", "desc", pg))
+    # 1b) Untapped 80..199* asc order + 79 down to 30 per fast language (sweet-spot high-CI fast repos unseen on BOTH shards!)
+    for pg in (1, 2, 3, 4):
+        for lg, st in slices_80_199:
+            q = f'language:"{lg}" stars:{st} size:100..180000 fork:false archived:false is:public pushed:>={pushed_cutoff}'
+            queries.append((q, "updated", "asc", pg))
+    slices_30_79: list[tuple[str, str]] = []
+    cur = 79
+    while cur >= 30:
+        lo5 = max(30, cur - 4)
+        for lg in ("Python", "TypeScript"):
+            slices_30_79.append((lg, f"{lo5}..{cur}"))
+        if (79 - cur) % 10 == 0:
+            lo10 = max(30, cur - 9)
+            for lg in ("Go", "JavaScript", "PHP", "Ruby"):
+                slices_30_79.append((lg, f"{lo10}..{cur}"))
+        cur = lo5 - 1
+    for pg, od in ((1, "desc"), (2, "desc"), (3, "desc"), (4, "desc"), (5, "desc"), (1, "asc"), (2, "asc")):
+        for lg, st in slices_30_79:
+            q = f'language:"{lg}" stars:{st} size:100..180000 fork:false archived:false is:public pushed:>={pushed_cutoff}'
+            queries.append((q, "updated", od, pg))
     # 2) Deep 499 down to 200 per fast language (10-star slices, pages 1..5 + asc order to catch repos beyond earlier 25-star pg1..3)
     slices_200_499: list[tuple[str, str]] = []
     cur = 499
@@ -301,7 +321,7 @@ def count_cached_ge1000_zero_cov() -> tuple[int, int, int, int, set[str]]:
                 md = json.loads(mp.read_text(encoding="utf-8"))
                 if is_miner_scannable_fast_repo(rn, md):
                     rem205 += 1
-                    if int(md.get("stargazers_count") or 0) >= 80:
+                    if int(md.get("stargazers_count") or 0) >= 30:
                         rem205_ge80 += 1
             except Exception:
                 pass
@@ -323,7 +343,7 @@ def count_cached_ge1000_zero_cov() -> tuple[int, int, int, int, set[str]]:
             "  mp=up+\"/\"+hashlib.sha256(r.encode()).hexdigest()+\".json\"\n"
             "  if os.path.isfile(mp):\n"
             "    try:\n"
-            "      if int(json.load(open(mp)).get(\"stargazers_count\") or 0)>=80: ge80+=1\n"
+            "      if int(json.load(open(mp)).get(\"stargazers_count\") or 0)>=30: ge80+=1\n"
             "    except Exception: pass\n"
             "print(json.dumps({\"rem\":rem, \"ge80\":ge80, \"cov\":list(c)}))'"
         ],
