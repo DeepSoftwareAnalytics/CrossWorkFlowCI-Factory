@@ -184,6 +184,7 @@ def wait_docker_image_io_idle(max_wait_sec: int = 90) -> bool:
 
 def run_cycle() -> None:
     before_disk = free_gb(DISK_PATH)
+    before_root = free_gb("/")
     before_shm = free_gb("/dev/shm")
     done_tasks = load_archived_tasks()
     protected, rejected, archived_pub = collect_tag_sets(done_tasks)
@@ -387,12 +388,52 @@ def run_cycle() -> None:
             except Exception:
                 pass
 
+    # 8. Reclaim /var/tmp STATE heavy scratch (>60m finished _cached_fail_repo, >2h terminal build source.git/dest/gha-context keeping status.json, >90m own /tmp/cwci_hotrep_tars_*)
+    rm_state_scratch = 0
+    now = time.time()
+    my_uid = os.getuid()
+    for tp in glob.glob("/tmp/cwci_hotrep_tars_*"):
+        try:
+            st = os.lstat(tp)
+            if st.st_uid == my_uid and (now - st.st_mtime) > 5400:
+                shutil.rmtree(tp, ignore_errors=True)
+                rm_state_scratch += 1
+        except Exception:
+            pass
+    if intake_dir.is_dir():
+        for adm in (intake_dir / "campaign-100" / "evidence").glob("*-gha/evaluations/*/admission.json"):
+            try:
+                if (now - adm.stat().st_mtime) < 3600:
+                    continue
+                cfr = adm.parent / "_cached_fail_repo"
+                if cfr.is_dir():
+                    shutil.rmtree(cfr, ignore_errors=True)
+                    rm_state_scratch += 1
+            except Exception:
+                pass
+        for sp in (intake_dir / "builds").glob("*/*/workflow-build/status.json"):
+            try:
+                if (now - sp.stat().st_mtime) < 7200:
+                    continue
+                st_state = json.loads(sp.read_text()).get("state", "")
+                if st_state in ("build_failed", "filtered_out", "sharded_to_108_236_overflow", "unsupported"):
+                    pdir = sp.parent.parent
+                    for sub in ("source.git", "dest", "workflow-build/gha-context"):
+                        sd = pdir / sub
+                        if sd.is_dir():
+                            shutil.rmtree(sd, ignore_errors=True)
+                            rm_state_scratch += 1
+            except Exception:
+                pass
+
     after_disk = free_gb(DISK_PATH)
+    after_root = free_gb("/")
     after_shm = free_gb("/dev/shm")
+    root_part = f" | root(/) {before_root}G->{after_root}G" if DISK_PATH != "/" else ""
     print(
         f"[autoclean-{HOST_TAG} {time.strftime('%H:%M:%S')}] "
-        f"rm_ctrs={rm_ctrs} rm_imgs={removed_imgs} rm_dangling={dangling_rm} rm_tars={removed_tars} rm_shm={removed_shm} rm_vols={removed_vols} rm_gitlocks={rm_git_locks} builder_pruned={builder_pruned} | "
-        f"disk({DISK_PATH}) {before_disk}G->{after_disk}G | shm {before_shm}G->{after_shm}G",
+        f"rm_ctrs={rm_ctrs} rm_imgs={removed_imgs} rm_dangling={dangling_rm} rm_tars={removed_tars} rm_shm={removed_shm} rm_scratch={rm_state_scratch} rm_vols={removed_vols} rm_gitlocks={rm_git_locks} builder_pruned={builder_pruned} | "
+        f"disk({DISK_PATH}) {before_disk}G->{after_disk}G{root_part} | shm {before_shm}G->{after_shm}G",
         flush=True,
     )
 
