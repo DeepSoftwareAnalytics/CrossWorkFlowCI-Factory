@@ -1,0 +1,548 @@
+diff --git a/Dockerfile b/Dockerfile
+index 83ab04c..ebc2614 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -31,7 +31,7 @@ RUN GOOS=linux \
+ FROM --platform=${TARGETPLATFORM:-linux/amd64} alpine:3.23@sha256:ff7f0c727dd796aa36787bfcd9a64bf35a6ce72a73451b3359fde849b6703d63
+ 
+ ARG TARGETPLATFORM
+-ARG kubectlVersion=v1.35.8
++ARG kubectlVersion=v1.35.9
+ 
+ # Install runtime dependencies
+ RUN apk --no-cache add \
+diff --git a/go.mod b/go.mod
+index f799b98..c8bb1da 100644
+--- a/go.mod
++++ b/go.mod
+@@ -37,7 +37,7 @@ replace github.com/go-openapi/validate => github.com/flant/go-openapi-validate v
+ 
+ require (
+ 	github.com/caarlos0/env/v11 v11.4.1
+-	github.com/deckhouse/deckhouse/pkg/kube-rbac-auth v0.2.0
++	github.com/deckhouse/deckhouse/pkg/kube-rbac-auth v0.3.0
+ 	github.com/deckhouse/module-sdk v0.13.0
+ 	github.com/go-openapi/swag/yamlutils v0.26.0
+ 	github.com/goccy/go-json v0.10.6
+diff --git a/go.sum b/go.sum
+index 114328f..af16bad 100644
+--- a/go.sum
++++ b/go.sum
+@@ -30,8 +30,8 @@ github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSs
+ github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
+ github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc h1:U9qPSI2PIWSS1VwoXQT9A3Wy9MM3WgvqSxFWenqJduM=
+ github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
+-github.com/deckhouse/deckhouse/pkg/kube-rbac-auth v0.2.0 h1:4tnBI2DOCh5zJF0xV7quEGNIgPQqbKgmpGmO5g2S3uI=
+-github.com/deckhouse/deckhouse/pkg/kube-rbac-auth v0.2.0/go.mod h1:SMOQyXj3pMcAMUlqVL6pCiuRuIavRtFkq3+q7HBhH88=
++github.com/deckhouse/deckhouse/pkg/kube-rbac-auth v0.3.0 h1:x9DS3Cpxx6MRzPTfmQ+6DsRMwpJwQKhczhcqJ2a++oU=
++github.com/deckhouse/deckhouse/pkg/kube-rbac-auth v0.3.0/go.mod h1:SMOQyXj3pMcAMUlqVL6pCiuRuIavRtFkq3+q7HBhH88=
+ github.com/deckhouse/deckhouse/pkg/log v0.2.1 h1:7SSD+QJPnziAO3l8ycgRwN5wlQeC312Tf7f2Wa/hWDg=
+ github.com/deckhouse/deckhouse/pkg/log v0.2.1/go.mod h1:pbAxTSDcPmwyl3wwKDcEB3qdxHnRxqTV+J0K+sha8bw=
+ github.com/deckhouse/deckhouse/pkg/metrics-storage v0.4.0 h1:Ot0Gr6ztPug72iDa5xGxfnvJATCvj0aPUBqgA2bUrMc=
+diff --git a/pkg/api/auth.go b/pkg/api/auth.go
+index b906efd..20e0956 100644
+--- a/pkg/api/auth.go
++++ b/pkg/api/auth.go
+@@ -1,5 +1,4 @@
+-// Package api holds the contract of the HTTP listeners:
+-// the accesses that routes require and the serving of TCP listeners.
++// Package api configures TLS and per-route access checks for operator HTTP servers.
+ package api
+ 
+ // Access is what a route requires from its caller.
+diff --git a/pkg/api/tcp.go b/pkg/api/tcp.go
+index d997730..a121038 100644
+--- a/pkg/api/tcp.go
++++ b/pkg/api/tcp.go
+@@ -12,8 +12,8 @@ import (
+ 	metricsstorage "github.com/deckhouse/deckhouse/pkg/metrics-storage"
+ )
+ 
+-// TCPConfig configures protected TCP listeners.
+-type TCPConfig struct {
++// ProtectionConfig configures protected TCP listeners.
++type ProtectionConfig struct {
+ 	// CertFile and KeyFile hold the serving certificate. They are reread when they change.
+ 	CertFile string
+ 	KeyFile  string
+@@ -24,17 +24,16 @@ type TCPConfig struct {
+ 	Metrics auth.ResourceAttributes
+ }
+ 
+-// TCPListeners serves the TCP listeners of an operator over HTTPS and checks the callers
+-// of protected routes against Kubernetes RBAC. A nil TCPListeners serves plain HTTP and protects no route.
+-type TCPListeners struct {
++// Protection holds the TLS configuration and RBAC middleware shared by protected servers.
++type Protection struct {
+ 	tlsConfig  *tls.Config
+ 	middleware *auth.Middleware
+ 	debug      auth.ResourceAttributes
+ 	metrics    auth.ResourceAttributes
+ }
+ 
+-// NewTCPListeners needs a client that may create tokenreviews and subjectaccessreviews.
+-func NewTCPListeners(cfg TCPConfig, client auth.Client, metrics metricsstorage.Storage, logger *log.Logger) (*TCPListeners, error) {
++// NewProtection needs a client that may create tokenreviews and subjectaccessreviews.
++func NewProtection(cfg ProtectionConfig, client auth.Client, metrics metricsstorage.Storage, logger *log.Logger) (*Protection, error) {
+ 	if cfg.CertFile == "" || cfg.KeyFile == "" {
+ 		return nil, errors.New("serving certificate and key are required")
+ 	}
+@@ -61,7 +60,7 @@ func NewTCPListeners(cfg TCPConfig, client auth.Client, metrics metricsstorage.S
+ 		return nil, fmt.Errorf("load serving certificate: %w", err)
+ 	}
+ 
+-	return &TCPListeners{
++	return &Protection{
+ 		tlsConfig:  tlsConfig,
+ 		middleware: middleware,
+ 		debug:      cfg.Debug,
+@@ -69,34 +68,26 @@ func NewTCPListeners(cfg TCPConfig, client auth.Client, metrics metricsstorage.S
+ 	}, nil
+ }
+ 
+-// TLS reports whether the listeners serve HTTPS.
+-func (l *TCPListeners) TLS() bool {
+-	return l != nil
+-}
+-
+ // Require protects a route with the access. An access other than metrics requires debug.
+-func (l *TCPListeners) Require(access Access) func(http.Handler) http.Handler {
+-	if l == nil {
+-		return func(next http.Handler) http.Handler { return next }
+-	}
++func (p *Protection) Require(access Access) func(http.Handler) http.Handler {
+ 	if access == AccessMetrics {
+-		return l.middleware.Require(l.metrics)
++		return p.middleware.Require(p.metrics)
+ 	}
+ 
+-	return l.middleware.Require(l.debug)
++	return p.middleware.Require(p.debug)
+ }
+ 
+-// ListenAndServe starts a listener.
+-func (l *TCPListeners) ListenAndServe(srv *http.Server) error {
+-	if l == nil {
+-		return srv.ListenAndServe()
++// ConfigureTLS prepares srv for ListenAndServeTLS. Protection must come from NewProtection.
++func (p *Protection) ConfigureTLS(srv *http.Server) error {
++	if p == nil || p.tlsConfig == nil {
++		return errors.New("protected server requires TLS and RBAC configuration")
+ 	}
+ 
+ 	srv.ReadHeaderTimeout = tlsTimeout(srv.ReadHeaderTimeout, srv.ReadTimeout, 10*time.Second)
+ 	srv.IdleTimeout = tlsTimeout(srv.IdleTimeout, srv.ReadTimeout, 2*time.Minute)
+-	srv.TLSConfig = l.tlsConfig.Clone()
++	srv.TLSConfig = p.tlsConfig.Clone()
+ 
+-	return srv.ListenAndServeTLS("", "")
++	return nil
+ }
+ 
+ // An unset HTTP timeout inherits ReadTimeout. Keep the tighter positive limit.
+diff --git a/pkg/api/tcp_test.go b/pkg/api/tcp_test.go
+index 064f770..509e0d5 100644
+--- a/pkg/api/tcp_test.go
++++ b/pkg/api/tcp_test.go
+@@ -10,26 +10,17 @@ import (
+ func TestListenerTimeouts(t *testing.T) {
+ 	for _, tc := range []struct {
+ 		name                                     string
+-		tls                                      bool
+ 		read, header, idle, wantHeader, wantIdle time.Duration
+ 	}{
+-		{name: "debug TLS", tls: true, wantHeader: 10 * time.Second, wantIdle: 2 * time.Minute},
+-		{name: "API TLS", tls: true, read: 90 * time.Second, wantHeader: 10 * time.Second, wantIdle: 90 * time.Second},
+-		{name: "short read timeout", tls: true, read: time.Second, wantHeader: time.Second, wantIdle: time.Second},
+-		{name: "explicit timeouts", tls: true, header: -1, idle: 5 * time.Minute, wantHeader: -1, wantIdle: 5 * time.Minute},
+-		{name: "plain HTTP", read: 90 * time.Second},
++		{name: "debug TLS", wantHeader: 10 * time.Second, wantIdle: 2 * time.Minute},
++		{name: "API TLS", read: 90 * time.Second, wantHeader: 10 * time.Second, wantIdle: 90 * time.Second},
++		{name: "short read timeout", read: time.Second, wantHeader: time.Second, wantIdle: time.Second},
++		{name: "explicit timeouts", header: -1, idle: 5 * time.Minute, wantHeader: -1, wantIdle: 5 * time.Minute},
+ 	} {
+ 		t.Run(tc.name, func(t *testing.T) {
+ 			srv := &http.Server{ReadTimeout: tc.read, ReadHeaderTimeout: tc.header, IdleTimeout: tc.idle}
+-			var listeners *TCPListeners
+-			if tc.tls {
+-				listeners = &TCPListeners{tlsConfig: &tls.Config{}}
+-			}
+-			// A stopped server returns immediately without binding a port.
+-			if err := srv.Close(); err != nil {
+-				t.Fatal(err)
+-			}
+-			if err := listeners.ListenAndServe(srv); err != http.ErrServerClosed {
++			protection := &Protection{tlsConfig: &tls.Config{}}
++			if err := protection.ConfigureTLS(srv); err != nil {
+ 				t.Fatal(err)
+ 			}
+ 			if srv.ReadHeaderTimeout != tc.wantHeader || srv.IdleTimeout != tc.wantIdle {
+diff --git a/pkg/debug/server.go b/pkg/debug/server.go
+index 8c33141..f805027 100644
+--- a/pkg/debug/server.go
++++ b/pkg/debug/server.go
+@@ -30,7 +30,6 @@ type Server struct {
+ 	Prefix     string
+ 	SocketPath string
+ 	HttpAddr   string
+-	TCP        *api.TCPListeners
+ 
+ 	Router chi.Router
+ 
+@@ -59,7 +58,24 @@ func NewServer(prefix, socketPath, httpAddr string, logger *log.Logger) *Server
+ 	}
+ }
+ 
++// Init starts the Unix socket and, when configured, the plain HTTP debug server.
+ func (s *Server) Init() error {
++	httpSrv := &http.Server{Addr: s.HttpAddr, Handler: s.Router}
++	return s.init(httpSrv, httpSrv.ListenAndServe)
++}
++
++// InitProtected starts the Unix socket and protects the TCP debug server with HTTPS and debug access.
++func (s *Server) InitProtected(protection *api.Protection) error {
++	httpSrv := &http.Server{Addr: s.HttpAddr}
++	if err := protection.ConfigureTLS(httpSrv); err != nil {
++		return err
++	}
++	requireDebugMiddleware := protection.Require(api.AccessDebug)
++	httpSrv.Handler = requireDebugMiddleware(s.Router)
++	return s.init(httpSrv, func() error { return httpSrv.ListenAndServeTLS("", "") })
++}
++
++func (s *Server) init(httpSrv *http.Server, serveTCP func() error) error {
+ 	address := s.SocketPath
+ 
+ 	if err := os.MkdirAll(path.Dir(address), 0o700); err != nil {
+@@ -101,14 +117,6 @@ func (s *Server) Init() error {
+ 	}()
+ 
+ 	if s.HttpAddr != "" {
+-		// Every route of the TCP listener requires debug access. The Unix socket serves them as is.
+-		requireDebug := s.TCP.Require(api.AccessDebug)
+-		protectedRouter := requireDebug(s.Router)
+-
+-		httpSrv := &http.Server{
+-			Addr:    s.HttpAddr,
+-			Handler: protectedRouter,
+-		}
+ 		httpDone := make(chan struct{})
+ 
+ 		s.mu.Lock()
+@@ -118,7 +126,7 @@ func (s *Server) Init() error {
+ 
+ 		go func() {
+ 			defer close(httpDone)
+-			if err := s.TCP.ListenAndServe(httpSrv); err != nil && !errors.Is(err, http.ErrServerClosed) {
++			if err := serveTCP(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+ 				s.logger.Error("Debug HTTP server stopped with error", log.Err(err))
+ 			}
+ 		}()
+diff --git a/pkg/shell-operator/debug_server.go b/pkg/shell-operator/debug_server.go
+index 574fc0a..fed964f 100644
+--- a/pkg/shell-operator/debug_server.go
++++ b/pkg/shell-operator/debug_server.go
+@@ -18,25 +18,24 @@ import (
+ // hook path may be nested like: /hook/myfolder/myhook.sh/snapshots
+ var snapshotRe = regexp.MustCompile(`/hook/(.*)/snapshots.*`)
+ 
+-// RunDefaultDebugServer initialized and run default debug server on unix and http sockets
+-// This method is also used in addon-operator
++// RunDefaultDebugServer starts the local debug socket and optional HTTP endpoint.
+ func RunDefaultDebugServer(unixSocket, httpServerAddress string, logger *log.Logger) (*debug.Server, error) {
+-	return RunDefaultDebugServerWithTCPListeners(unixSocket, httpServerAddress, logger, nil)
++	server := newDefaultDebugServer(unixSocket, httpServerAddress, logger)
++	return server, server.Init()
+ }
+ 
+-// RunDefaultDebugServerWithTCPListeners protects only the TCP listener. The Unix socket stays open.
+-func RunDefaultDebugServerWithTCPListeners(unixSocket, httpServerAddress string, logger *log.Logger, listeners *api.TCPListeners) (*debug.Server, error) {
+-	dbgSrv := debug.NewServer("/debug", unixSocket, httpServerAddress, logger)
+-
+-	dbgSrv.TCP = listeners
++// RunProtectedDebugServer starts the local debug socket and protects the TCP endpoint with HTTPS and debug access.
++func RunProtectedDebugServer(unixSocket, httpServerAddress string, logger *log.Logger, protection *api.Protection) (*debug.Server, error) {
++	server := newDefaultDebugServer(unixSocket, httpServerAddress, logger)
++	return server, server.InitProtected(protection)
++}
+ 
+-	dbgSrv.RegisterHandler(http.MethodGet, "/", func(_ *http.Request) (interface{}, error) {
++func newDefaultDebugServer(unixSocket, httpServerAddress string, logger *log.Logger) *debug.Server {
++	server := debug.NewServer("/debug", unixSocket, httpServerAddress, logger)
++	server.RegisterHandler(http.MethodGet, "/", func(_ *http.Request) (interface{}, error) {
+ 		return "debug endpoint is alive", nil
+ 	})
+-
+-	err := dbgSrv.Init()
+-
+-	return dbgSrv, err
++	return server
+ }
+ 
+ // RegisterDebugQueueRoutes register routes for dumping main queue
+diff --git a/pkg/shell-operator/http_server.go b/pkg/shell-operator/http_server.go
+index 60f4ac5..5e21b09 100644
+--- a/pkg/shell-operator/http_server.go
++++ b/pkg/shell-operator/http_server.go
+@@ -21,10 +21,15 @@ import (
+ 	"github.com/flant/shell-operator/pkg/api"
+ )
+ 
++type apiRoute struct {
++	method, pattern string
++	handler         http.Handler
++	access          *api.Access
++}
++
+ type baseHTTPServer struct {
+-	router chi.Router
++	routes []apiRoute
+ 
+-	tcp     *api.TCPListeners
+ 	address string
+ 	port    string
+ 
+@@ -34,23 +39,33 @@ type baseHTTPServer struct {
+ 	logger *log.Logger
+ }
+ 
+-// SetTCPListeners configures the API listener before Start.
+-func (bhs *baseHTTPServer) SetTCPListeners(listeners *api.TCPListeners) {
+-	bhs.tcp = listeners
++// Start serves the API over plain HTTP. Shutdown stops the background server.
++func (bhs *baseHTTPServer) Start(_ context.Context) {
++	srv := bhs.newHTTPServer()
++	srv.Handler = bhs.router(nil)
++	bhs.start(srv, srv.ListenAndServe)
+ }
+ 
+-// Start runs the http server in a background goroutine. It returns
+-// immediately. Lifecycle errors (failure to listen, etc.) are reported
+-// asynchronously via the server logger; for graceful stop callers must use
+-// Shutdown(ctx). The ctx argument is retained for backwards compatibility but
+-// is not used for shutdown anymore — see Shutdown.
+-func (bhs *baseHTTPServer) Start(_ context.Context) {
+-	srv := &http.Server{
++// StartProtected serves the API over HTTPS and checks the access declared by each protected route.
++func (bhs *baseHTTPServer) StartProtected(_ context.Context, protection *api.Protection) error {
++	srv := bhs.newHTTPServer()
++	if err := protection.ConfigureTLS(srv); err != nil {
++		return err
++	}
++	srv.Handler = bhs.router(protection)
++	bhs.start(srv, func() error { return srv.ListenAndServeTLS("", "") })
++	return nil
++}
++
++func (bhs *baseHTTPServer) newHTTPServer() *http.Server {
++	return &http.Server{
+ 		Addr:         net.JoinHostPort(strings.TrimSuffix(strings.TrimPrefix(bhs.address, "["), "]"), bhs.port),
+-		Handler:      bhs.router,
+ 		ReadTimeout:  90 * time.Second,
+ 		WriteTimeout: 90 * time.Second,
+ 	}
++}
++
++func (bhs *baseHTTPServer) start(srv *http.Server, serve func() error) {
+ 	doneCh := make(chan struct{})
+ 
+ 	bhs.mu.Lock()
+@@ -62,7 +77,7 @@ func (bhs *baseHTTPServer) Start(_ context.Context) {
+ 
+ 	go func() {
+ 		defer close(doneCh)
+-		if err := bhs.tcp.ListenAndServe(srv); err != nil && !errors.Is(err, http.ErrServerClosed) {
++		if err := serve(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+ 			logger.Error("base http server stopped with error", log.Err(err))
+ 		}
+ 	}()
+@@ -72,8 +87,7 @@ func (bhs *baseHTTPServer) Start(_ context.Context) {
+ 		slog.String(pkg.LogKeyPort, bhs.port))
+ }
+ 
+-// Shutdown gracefully stops the http server. It is safe to call multiple times
+-// and when Start was never invoked — both return nil.
++// Shutdown gracefully stops the HTTP server. It is safe to call before Start or more than once.
+ func (bhs *baseHTTPServer) Shutdown(ctx context.Context) error {
+ 	bhs.mu.Lock()
+ 	srv := bhs.srv
+@@ -111,61 +125,43 @@ func (bhs *baseHTTPServer) serverLogger() *log.Logger {
+ 	return log.NewLogger()
+ }
+ 
+-// require protects a route with the access.
+-// Routes are registered before SetTCPListeners, so the listeners are read when a request arrives.
+-func (bhs *baseHTTPServer) require(access api.Access) func(http.Handler) http.Handler {
+-	return func(next http.Handler) http.Handler {
+-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+-			requireAccess := bhs.tcp.Require(access)
+-			protected := requireAccess(next)
+-			protected.ServeHTTP(w, r)
+-		})
+-	}
+-}
+-
+-// RegisterRoute registers a route that is open to any caller.
++// RegisterRoute adds a public route before starting the API server.
+ func (bhs *baseHTTPServer) RegisterRoute(method, pattern string, h http.HandlerFunc) {
+-	registerRoute(bhs.router, method, pattern, h)
++	bhs.routes = append(bhs.routes, apiRoute{method: method, pattern: pattern, handler: h})
+ }
+ 
+-// RegisterProtectedRoute registers a route that requires the access from its caller.
++// RegisterProtectedRoute adds a route before startup. HTTPS callers need the specified access.
+ func (bhs *baseHTTPServer) RegisterProtectedRoute(access api.Access, method, pattern string, h http.HandlerFunc) {
+-	registerRoute(bhs.router.With(bhs.require(access)), method, pattern, h)
+-}
+-
+-func registerRoute(router chi.Router, method, pattern string, h http.HandlerFunc) {
+-	switch method {
+-	case http.MethodGet:
+-		router.Get(pattern, h)
+-	case http.MethodPost:
+-		router.Post(pattern, h)
+-	case http.MethodPut:
+-		router.Put(pattern, h)
+-	case http.MethodDelete:
+-		router.Delete(pattern, h)
+-	}
++	bhs.routes = append(bhs.routes, apiRoute{method: method, pattern: pattern, handler: h, access: &access})
+ }
+ 
+ func newBaseHTTPServer(address, port string, logger *log.Logger) *baseHTTPServer {
+-	srv := &baseHTTPServer{
+-		router:  chi.NewRouter(),
+-		address: address,
+-		port:    port,
+-		logger:  logger,
+-	}
+-
+-	srv.router.Group(func(r chi.Router) {
+-		r.Use(srv.require(api.AccessDebug))
++	return &baseHTTPServer{address: address, port: port, logger: logger}
++}
+ 
++func (bhs *baseHTTPServer) router(protection *api.Protection) chi.Router {
++	router := chi.NewRouter()
++	router.Group(func(r chi.Router) {
++		if protection != nil {
++			r.Use(protection.Require(api.AccessDebug))
++		}
+ 		r.Mount("/debug", middleware.Profiler())
+ 		r.Get("/debug", redirectToProfilerIndex("debug/pprof/"))
+ 		r.Get("/debug/", redirectToProfilerIndex("pprof/"))
+ 		r.Get("/debug/pprof", redirectToProfilerIndex("pprof/"))
+-
+-		r.Get("/discovery", srv.listRoutes)
++		r.Get("/discovery", func(w http.ResponseWriter, _ *http.Request) { listRoutes(w, router) })
+ 	})
+-
+-	return srv
++	for _, route := range bhs.routes {
++		switch route.method {
++		case http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete:
++			handler := route.handler
++			if protection != nil && route.access != nil {
++				handler = protection.Require(*route.access)(handler)
++			}
++			router.Method(route.method, route.pattern, handler)
++		}
++	}
++	return router
+ }
+ 
+ // Relative Location preserves the query and the URL prefix of a reverse proxy.
+@@ -179,7 +175,7 @@ func redirectToProfilerIndex(relativePath string) http.HandlerFunc {
+ 
+ // listRoutes lists every route of the API listener as plain text.
+ // Profiler entry points and profiles are collapsed into a single line.
+-func (bhs *baseHTTPServer) listRoutes(writer http.ResponseWriter, _ *http.Request) {
++func listRoutes(writer http.ResponseWriter, router chi.Router) {
+ 	buf := bytes.NewBuffer(nil)
+ 	walkFn := func(method string, route string, _ http.Handler, _ ...func(http.Handler) http.Handler) error {
+ 		if route == "/debug" || strings.HasPrefix(route, "/debug/") {
+@@ -189,7 +185,7 @@ func (bhs *baseHTTPServer) listRoutes(writer http.ResponseWriter, _ *http.Reques
+ 		return nil
+ 	}
+ 
+-	err := chi.Walk(bhs.router, walkFn)
++	err := chi.Walk(router, walkFn)
+ 	if err != nil {
+ 		writer.WriteHeader(http.StatusInternalServerError)
+ 		return
+diff --git a/pkg/shell-operator/lifecycle_test.go b/pkg/shell-operator/lifecycle_test.go
+index 01486c3..c90bda1 100644
+--- a/pkg/shell-operator/lifecycle_test.go
++++ b/pkg/shell-operator/lifecycle_test.go
+@@ -255,8 +255,8 @@ func TestProtectedTCPListeners(t *testing.T) {
+ 		api.AccessDebug:   {Namespace: "operator", Resource: "deployments", Subresource: "debug"},
+ 		api.AccessMetrics: {Namespace: "operator", Resource: "deployments", Subresource: "metrics"},
+ 	}
+-	listeners, err := api.NewTCPListeners(
+-		api.TCPConfig{
++	protection, err := api.NewProtection(
++		api.ProtectionConfig{
+ 			CertFile: certFile,
+ 			KeyFile:  keyFile,
+ 			Debug:    resources[api.AccessDebug],
+@@ -270,7 +270,7 @@ func TestProtectedTCPListeners(t *testing.T) {
+ 
+ 	socket := filepath.Join(dir, "debug.sock")
+ 	debugAddr := net.JoinHostPort("127.0.0.1", pickFreePort(t))
+-	dbg, err := RunDefaultDebugServerWithTCPListeners(socket, debugAddr, log.NewNop(), listeners)
++	dbg, err := RunProtectedDebugServer(socket, debugAddr, log.NewNop(), protection)
+ 	require.NoError(t, err)
+ 	t.Cleanup(func() { assert.NoError(t, dbg.Shutdown(context.Background())) })
+ 
+@@ -281,9 +281,8 @@ func TestProtectedTCPListeners(t *testing.T) {
+ 	apiServer := newBaseHTTPServer("127.0.0.1", apiPort, log.NewNop())
+ 	apiServer.RegisterRoute(http.MethodGet, "/healthz", ok)
+ 	apiServer.RegisterProtectedRoute(api.AccessMetrics, http.MethodGet, "/metrics", ok)
+-	// Routes are registered before the listener is configured, as the operator does.
+-	apiServer.SetTCPListeners(listeners)
+-	apiServer.Start(t.Context())
++	apiServer.RegisterProtectedRoute(api.AccessDebug, http.MethodGet, "/status/converge", ok)
++	require.NoError(t, apiServer.StartProtected(t.Context(), protection))
+ 	t.Cleanup(func() { assert.NoError(t, apiServer.Shutdown(context.Background())) })
+ 
+ 	client := fixture.Client()
+@@ -323,6 +322,7 @@ func TestProtectedTCPListeners(t *testing.T) {
+ 		{address: apiAddr + "/healthz", status: http.StatusOK},
+ 		{address: apiAddr + "/metrics", access: api.AccessMetrics, status: http.StatusOK},
+ 		{address: apiAddr + "/discovery", access: api.AccessDebug, status: http.StatusOK},
++		{address: apiAddr + "/status/converge", access: api.AccessDebug, status: http.StatusOK},
+ 		{address: apiAddr + "/debug/pprof/", access: api.AccessDebug, status: http.StatusOK},
+ 		{address: apiAddr + "/debug/pprof?debug=1", access: api.AccessDebug, status: http.StatusMovedPermanently},
+ 		{address: debugAddr + "/", access: api.AccessDebug, status: http.StatusOK},
+@@ -359,3 +359,31 @@ func TestProtectedTCPListeners(t *testing.T) {
+ 		require.NoError(t, listener.Close())
+ 	}
+ }
++
++func TestProtectedStartRequiresProtection(t *testing.T) {
++	for _, protection := range []*api.Protection{nil, {}} {
++		apiServer := newBaseHTTPServer("127.0.0.1", "0", log.NewNop())
++		require.Error(t, apiServer.StartProtected(t.Context(), protection))
++		require.Nil(t, apiServer.srv)
++
++		socket := filepath.Join(t.TempDir(), "debug.sock")
++		_, err := RunProtectedDebugServer(socket, "127.0.0.1:0", log.NewNop(), protection)
++		require.ErrorContains(t, err, "TLS and RBAC")
++		require.NoFileExists(t, socket)
++	}
++}
++
++func TestPlainAPIAllowsProtectedRoutes(t *testing.T) {
++	port := pickFreePort(t)
++	op := buildMinimalOperator(t, "127.0.0.1", port)
++	op.APIServer.RegisterProtectedRoute(api.AccessMetrics, http.MethodGet, "/metrics", func(w http.ResponseWriter, _ *http.Request) {
++		w.WriteHeader(http.StatusNoContent)
++	})
++	op.APIServer.Start(t.Context())
++	t.Cleanup(func() { assert.NoError(t, op.APIServer.Shutdown(context.Background())) })
++	waitForServer(t, port, 2*time.Second)
++	resp, err := http.Get("http://127.0.0.1:" + port + "/metrics")
++	require.NoError(t, err)
++	defer resp.Body.Close()
++	require.Equal(t, http.StatusNoContent, resp.StatusCode)
++}
