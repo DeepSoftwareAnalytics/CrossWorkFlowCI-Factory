@@ -1,0 +1,915 @@
+diff --git a/README.md b/README.md
+index f6e81c3..bff11ba 100644
+--- a/README.md
++++ b/README.md
+@@ -16,10 +16,6 @@ npm install --save filehound
+ 
+ Requires Node.js 24 or later.
+ 
+-## Demo
+-
+-<img src="https://cloud.githubusercontent.com/assets/917111/13683231/7e915c2c-e6fd-11e5-9d58-e7228cf76ccf.gif" width="600"/>
+-
+ ## Usage
+ 
+ The example below prints all of the files in a directory that have the `.json` file extension:
+@@ -35,6 +31,31 @@ const files = await FileHound.create()
+ console.log(files);
+ ```
+ 
++### Iterating over matches
++
++`find()` waits for the whole search to finish. To handle each match as it's found, loop over `iterate()` instead. Matches come in the same order as `find()`, and the search only runs a little ahead of the loop, so a large search doesn't hold every match in memory:
++
++```js
++import { FileHound, ext } from 'filehound';
++
++const query = FileHound.create()
++  .paths('/some/dir')
++  .match(ext('json'));
++
++for await (const file of query.iterate()) {
++  console.log(file);
++}
++```
++
++Leaving the loop early stops the search, for example to find the first match only:
++
++```js
++for await (const file of query.iterate()) {
++  console.log(`First match: ${file}`);
++  break;
++}
++```
++
+ ## Documentation
+ For more examples and API details, see [API documentation](https://nspragg.github.io/filehound/)
+ 
+@@ -56,5 +77,3 @@ See [contributing guide](./CONTRIBUTING.md)
+ ## Related modules
+ 
+ - Finding files by content - [FileSniffer](https://github.com/nspragg/filesniffer)
+-- Editing text files  - [FileSurgeon](https://github.com/nspragg/filesurgeon)
+-- File object  - [File-js](https://github.com/nspragg/file-js)
+diff --git a/src/filehound.ts b/src/filehound.ts
+index 18c36e1..bbf7512 100644
+--- a/src/filehound.ts
++++ b/src/filehound.ts
+@@ -13,6 +13,17 @@ import type {WalkOptions} from './walker/walk.js';
+ 
+ const fileTypes: readonly string[] = Object.values(FileType);
+ 
++/**
++ * Options for {@link FileHound.find} and {@link FileHound.iterate}.
++ */
++export type SearchOptions = {
++  /**
++   * Stops the search when aborted. The search then rejects with the
++   * signal's reason, which is an `AbortError` unless another is given.
++   */
++  signal?: AbortSignal;
++};
++
+ /**
+  * A match returned when {@link FileHound.includeFileStats} is set.
+  */
+@@ -316,12 +327,13 @@ export class FileHound<T = string> extends EventEmitter {
+    * Asynchronously executes a file search. Once called, the query is
+    * locked and can no longer be modified.
+    *
++   * @param options - a signal to stop the search
+    * @returns a Promise of all matches. If the Promise fulfils,
+    * the fulfilment value is an array of all matching files
+    *
+    * @remarks
+    * Emits a `match` event for each matching file, an `error` event if the
+-   * search fails and an `end` event when the search completes.
++   * search fails or is aborted and an `end` event when the search completes.
+    *
+    * @example
+    * ```ts
+@@ -332,27 +344,28 @@ export class FileHound<T = string> extends EventEmitter {
+    *
+    * console.log(files);
+    * ```
++   * @example
++   * Giving up on a search after five seconds:
++   * ```ts
++   * const files = await FileHound.create()
++   *   .paths('/')
++   *   .find({ signal: AbortSignal.timeout(5000) });
++   * ```
+    */
+-  public async find(): Promise<T[]> {
++  public async find(options: SearchOptions = {}): Promise<T[]> {
+     this.#queryLocked = true;
+ 
+-    const searches = [];
+-    const paths = this.getPaths();
+-
+-    for (const currentPath of paths) {
+-      searches.push(this.#searchAsync(currentPath));
+-    }
+-
++    // push, not concat per batch, which would copy the results each time
++    const found: T[] = [];
+     try {
+-      const files = (await Promise.all(searches)).flat();
+-      // Stats are only fetched when asked for, saving a promise per match
+-      const results = this.#includeFileStats
+-        ? await Promise.all(files.map(file => this.#toResult(file)))
+-        : files.map(file => file.getName() as T);
+-      for (const result of results) {
+-        this.emit('match', result);
++      for await (const results of this.#results(options.signal)) {
++        for (const result of results) {
++          found.push(result);
++          this.emit('match', result);
++          options.signal?.throwIfAborted();
++        }
+       }
+-      return results;
++      return found;
+     } catch (error) {
+       this.emit('error', error);
+       throw error;
+@@ -361,6 +374,41 @@ export class FileHound<T = string> extends EventEmitter {
+     }
+   }
+ 
++  /**
++   * Asynchronously executes a file search, returning matches one at a time
++   * as they are found, in the same order as {@link FileHound.find}. Once
++   * called, the query is locked and can no longer be modified.
++   *
++   * @remarks
++   * The search runs ahead of the loop by a bounded amount, so a large search
++   * can be read without holding every match in memory. Breaking out of the
++   * loop stops the search.
++   *
++   * Emits a `match` event as each match is returned, an `error` event if the
++   * search fails or is aborted and an `end` event when the search finishes:
++   * when every match has been returned, the search fails or is aborted, or
++   * the loop is left early.
++   *
++   * @param options - a signal to stop the search
++   * @returns an async iterator of matches
++   * @example
++   * ```ts
++   * import { FileHound, ext } from 'filehound';
++   *
++   * const query = FileHound.create()
++   *   .paths('/tmp')
++   *   .match(ext('json'));
++   *
++   * for await (const file of query.iterate()) {
++   *   console.log(file);
++   * }
++   * ```
++   */
++  public iterate(options: SearchOptions = {}): AsyncGenerator<T> {
++    this.#queryLocked = true;
++    return this.#iterate(options.signal);
++  }
++
+   /**
+    * Synchronously executes a file search. Once called, the query is
+    * locked and can no longer be modified. No events are emitted.
+@@ -438,8 +486,36 @@ export class FileHound<T = string> extends EventEmitter {
+     return walkSync(dir, this.#getMatchExpression(), this.#getOptions());
+   }
+ 
+-  async #searchAsync(dir: string): Promise<File[]> {
+-    return walkAsync(dir, this.#getMatchExpression(), this.#getOptions());
++  // A match is only emitted when it is returned, so a loop left early never
++  // sees a match event for a match it didn't get
++  async *#iterate(signal?: AbortSignal): AsyncGenerator<T> {
++    try {
++      for await (const results of this.#results(signal)) {
++        for (const result of results) {
++          this.emit('match', result);
++          yield result;
++          signal?.throwIfAborted();
++        }
++      }
++    } catch (error) {
++      this.emit('error', error);
++      throw error;
++    } finally {
++      this.emit('end');
++    }
++  }
++
++  // Results come in batches, as a promise per batch costs far less than one
++  // per match. Search paths are walked in turn, so results stay in path order.
++  async *#results(signal?: AbortSignal): AsyncGenerator<T[]> {
++    for (const dir of this.getPaths()) {
++      for await (const files of walkAsync(dir, this.#getMatchExpression(), this.#getOptions(), signal)) {
++        // Stats are only fetched when asked for, saving a promise per match
++        yield this.#includeFileStats
++          ? await Promise.all(files.map(file => this.#toResult(file)))
++          : files.map(file => file.getName() as T);
++      }
++    }
+   }
+ 
+   #getOptions(): WalkOptions {
+diff --git a/src/filetype.ts b/src/filetype.ts
+new file mode 100644
+index 0000000..d0770ca
+--- /dev/null
++++ b/src/filetype.ts
+@@ -0,0 +1,11 @@
++/**
++ * The types of file system entry that a search can return. The values are
++ * plain strings, so `'directory'` can be passed in place of `FileType.DIRECTORY`.
++ */
++export const FileType = {
++  /** Regular files only: not sockets, FIFOs or devices */
++  REGULAR: 'regular',
++  DIRECTORY: 'directory'
++} as const;
++
++export type FileType = typeof FileType[keyof typeof FileType];
+diff --git a/src/index.ts b/src/index.ts
+index 65c6bff..ff65861 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -1,4 +1,4 @@
+-export {FileHound, type FileWithStats} from './filehound.js';
++export {FileHound, type FileWithStats, type SearchOptions} from './filehound.js';
+ export {FileType} from './filetype.js';
+ export {
+   type FilePredicate,
+diff --git a/src/walker/async.ts b/src/walker/async.ts
+index 4556634..472e49a 100644
+--- a/src/walker/async.ts
++++ b/src/walker/async.ts
+@@ -1,8 +1,136 @@
+ import * as fsp from 'node:fs/promises';
+ import {File} from '../file.js';
+ import type {FilePredicate} from '../matchers.js';
++import {Heap} from './heap.js';
+ import {ancestorsOf, byName, createPathError, EntryType, typeOf, Walk, type WalkOptions} from './walk.js';
+ 
++// How many siblings are visited ahead of the one being walked. Visiting starts
++// the I/O an entry needs: a directory's read, a link's stat or a predicate's.
++// Each level of the walk has its own window, so the work in flight is bounded
++// by this times the depth.
++const WINDOW = 64;
++
++// How many more directories can be read ahead of the walk, beyond those in
++// its windows, and not yet walked
++const READ_AHEAD = 64;
++
++// Work started ahead of the walk may fail before the walk reaches it, and
++// later awaits still see the failure. Until then, Node would otherwise report
++// it as unhandled.
++function prefetch<T>(pending: Promise<T>): Promise<T> {
++  pending.catch(() => {});
++  return pending;
++}
++
++// Where an entry comes in the walk: the index of each directory on the way to
++// it, then its own, among siblings in name order
++type Position = number[];
++
++// Compared index by index, positions give walk order: depth first, in name order
++function precedes(a: Position, b: Position): boolean {
++  for (let i = 0; i < a.length && i < b.length; i++) {
++    if (a[i] !== b[i]) {
++      return a[i] < b[i];
++    }
++  }
++  return a.length < b.length;
++}
++
++type Found = {dir: File; depth: number; position: Position};
++
++// Reading directories is most of the work of a walk, so they are read ahead
++// of it, in the order the walk will reach them. Reads are queued, so one read
++// out of order would hold up the walk behind the rest.
++class AsyncWalk extends Walk {
++  readonly #signal?: AbortSignal;
++  // Read or being read, and not yet taken by the walk
++  readonly #reads = new Map<File, Promise<File[]>>();
++  // Found but not yet read
++  readonly #found = new Heap<Found>((a, b) => precedes(a.position, b.position));
++  // Of directories, and links that may be, for when the walk reads them
++  readonly #positions = new WeakMap<File, Position>();
++  readonly #taken = new WeakSet<File>();
++
++  constructor(root: File, matcher: FilePredicate, opts: WalkOptions, signal?: AbortSignal) {
++    super(root, matcher, opts);
++    this.#signal = signal;
++  }
++
++  // Rejects as soon as the walk is aborted, rather than when the work is done,
++  // which for a slow predicate could be a long wait
++  abortable<T>(pending: Promise<T>): Promise<T> {
++    const signal = this.#signal;
++    if (!signal) {
++      return pending;
++    }
++    signal.throwIfAborted();
++    return new Promise((resolve, reject) => {
++      const abort = (): void => reject(signal.reason);
++      signal.addEventListener('abort', abort, {once: true});
++      pending.then((value) => {
++        signal.removeEventListener('abort', abort);
++        resolve(value);
++      }, (error: unknown) => {
++        signal.removeEventListener('abort', abort);
++        reject(error);
++      });
++    });
++  }
++
++  // For after a yield, as whoever reads the walk may have aborted it meanwhile
++  throwIfAborted(): void {
++    this.#signal?.throwIfAborted();
++  }
++
++  // The directory's children in name order, read ahead if it was reached
++  read(dir: File, depth: number): Promise<File[]> {
++    this.#taken.add(dir);
++    const read = this.#reads.get(dir) ?? this.#start({dir, depth, position: this.#positions.get(dir) ?? []});
++    this.#reads.delete(dir);
++    this.#readAhead();
++    return read;
++  }
++
++  #start({dir, depth, position}: Found): Promise<File[]> {
++    return prefetch(dir.getFiles().then((children) => {
++      children.sort(byName);
++      this.#find(children, depth + 1, position);
++      return children;
++    }));
++  }
++
++  // Links are left to the walk, which needs a stat to know if they're directories
++  #find(children: File[], depth: number, parent: Position): void {
++    if (!this.canDescend(depth)) {
++      return;
++    }
++    children.forEach((child, i) => {
++      const kind = child.getKnownKind();
++      if (kind && !kind.isDirectory()) {
++        return;
++      }
++      const position = [...parent, i];
++      this.#positions.set(child, position);
++      if (kind && !this.shouldSkipDirectory(child)) {
++        this.#found.push({dir: child, depth, position});
++      }
++    });
++    this.#readAhead();
++  }
++
++  #readAhead(): void {
++    if (this.#signal?.aborted) {
++      return;
++    }
++    while (this.#reads.size < READ_AHEAD && this.#found.size > 0) {
++      const found = this.#found.pop()!;
++      if (!this.#taken.has(found.dir)) {
++        this.#reads.set(found.dir, this.#start(found));
++      }
++    }
++  }
++}
++
+ // A linked directory that resolves to one of its own ancestors would be walked forever
+ async function isCyclicLink(link: File): Promise<boolean> {
+   const target = await fsp.realpath(link.getName());
+@@ -15,7 +143,7 @@ async function isCyclicLink(link: File): Promise<boolean> {
+ }
+ 
+ // Broken links are skipped, as are all links when ignoreSymlinks is set
+-async function isVisitableLink(link: File, walk: Walk): Promise<boolean> {
++async function isVisitableLink(link: File, walk: AsyncWalk): Promise<boolean> {
+   if (walk.ignoreSymlinks) {
+     return false;
+   }
+@@ -26,58 +154,99 @@ async function isVisitableLink(link: File, walk: Walk): Promise<boolean> {
+   }
+ }
+ 
++// An entry's match, if any, and for a directory to walk, its children,
++// already being read.
++type Visit = {match?: File; children?: Promise<File[]>};
++
++const NOTHING: Visit = Object.freeze({});
++
+ // A promise per entry is the main cost of an async walk, so one is only made
+-// when needed: for a directory to read, a link or root to stat, or a matcher that
+-// needs I/O. Anything else, such as a file typed by readdir and matched by
+-// extension, is visited synchronously.
+-type Visited = File[] | Promise<File[]>;
++// when needed: for a link or root to stat, or a matcher that needs I/O.
++// Anything else, such as a file typed by readdir and matched by extension, is
++// visited synchronously.
++type Visited = Visit | Promise<Visit>;
+ 
+ // The root and links have no known kind, so need a stat
+-async function visitUntyped(file: File, walk: Walk, depth: number): Promise<File[]> {
++async function visitUntyped(file: File, walk: AsyncWalk, depth: number): Promise<Visit> {
+   return visitTyped(file, typeOf(await file.getStats()), walk, depth);
+ }
+ 
+-async function visitLink(link: File, walk: Walk, depth: number): Promise<File[]> {
+-  return await isVisitableLink(link, walk) ? visitUntyped(link, walk, depth) : [];
++async function visitLink(link: File, walk: AsyncWalk, depth: number): Promise<Visit> {
++  return await isVisitableLink(link, walk) ? visitUntyped(link, walk, depth) : NOTHING;
+ }
+ 
+-function visitTyped(file: File, type: EntryType, walk: Walk, depth: number): Visited {
++function visitTyped(file: File, type: EntryType, walk: AsyncWalk, depth: number): Visited {
+   if (type === EntryType.DIRECTORY && walk.shouldSkipDirectory(file)) {
+-    return [];
++    return NOTHING;
+   }
++  const children = type === EntryType.DIRECTORY && walk.canDescend(depth) ? walk.read(file, depth) : undefined;
+   if (!walk.isCandidate(file, type)) {
+-    return descend(file, type, walk, depth, []);
++    return children ? {children} : NOTHING;
+   }
+   if (walk.isSyncMatcher) {
+-    return descend(file, type, walk, depth, walk.matcher.testSync(file) ? [file] : []);
++    return walk.matcher.testSync(file) ? {match: file, children} : children ? {children} : NOTHING;
+   }
+-  return walk.matcher.test(file).then(isMatch => descend(file, type, walk, depth, isMatch ? [file] : []));
++  return walk.matcher.test(file).then(isMatch => ({match: isMatch ? file : undefined, children}));
+ }
+ 
+-function descend(file: File, type: EntryType, walk: Walk, depth: number, matches: File[]): Visited {
+-  return type === EntryType.DIRECTORY && walk.canDescend(depth) ? visitChildren(file, walk, depth, matches) : matches;
++// Children always have a dirent, so only links lack a known kind
++function visitChild(child: File, walk: AsyncWalk, depth: number): Visited {
++  const kind = child.getKnownKind();
++  const visited = kind ? visitTyped(child, typeOf(kind), walk, depth) : visitLink(child, walk, depth);
++  return visited instanceof Promise ? prefetch(visited) : visited;
+ }
+ 
+-// Children are visited concurrently, then their matches are joined in name order.
+-// concat, not push(...matches): spreading over ~120k elements overflows the stack.
+-async function visitChildren(dir: File, walk: Walk, depth: number, matches: File[]): Promise<File[]> {
+-  const children = (await dir.getFiles()).sort(byName);
+-  // Children always have a dirent, so only links lack a known kind
+-  const visited = children.map((child) => {
+-    const kind = child.getKnownKind();
+-    return kind ? visitTyped(child, typeOf(kind), walk, depth + 1) : visitLink(child, walk, depth + 1);
+-  });
+-
+-  const pending = visited.filter(result => result instanceof Promise);
+-  if (pending.length === 0) {
+-    return matches.concat((visited as File[][]).flat());
+-  }
+-  const settled = await Promise.all(pending);
+-  let next = 0;
+-  return matches.concat(visited.flatMap(result => result instanceof Promise ? settled[next++] : result));
++// Matches are yielded in batches, in walk order: an entry, then everything
++// below it, then its next sibling, with siblings in name order. A batch is
++// yielded before walking down, so matches arrive as they are found.
++async function* walkVisit(visit: Visit, walk: AsyncWalk, depth: number): AsyncGenerator<File[]> {
++  if (visit.match) {
++    yield [visit.match];
++    walk.throwIfAborted();
++  }
++  if (visit.children) {
++    yield* walkChildren(await walk.abortable(visit.children), walk, depth + 1);
++  }
++}
++
++async function* walkChildren(children: File[], walk: AsyncWalk, depth: number): AsyncGenerator<File[]> {
++  const visits: (Visited | undefined)[] = [];
++  let started = 0;
++  let matches: File[] = [];
++
++  for (let next = 0; next < children.length; next++) {
++    for (const end = Math.min(next + WINDOW, children.length); started < end; started++) {
++      visits[started] = visitChild(children[started], walk, depth);
++    }
++    const visited = visits[next]!;
++    visits[next] = undefined;
++    const visit = visited instanceof Promise ? await walk.abortable(visited) : visited;
++
++    if (visit.match) {
++      matches.push(visit.match);
++    }
++    if (visit.children) {
++      if (matches.length > 0) {
++        yield matches;
++        walk.throwIfAborted();
++        matches = [];
++      }
++      yield* walkChildren(await walk.abortable(visit.children), walk, depth + 1);
++    }
++  }
++  if (matches.length > 0) {
++    yield matches;
++    walk.throwIfAborted();
++  }
+ }
+ 
+-export async function walkAsync(dir: string, matcher: FilePredicate, opts: WalkOptions): Promise<File[]> {
++export async function* walkAsync(
++  dir: string,
++  matcher: FilePredicate,
++  opts: WalkOptions,
++  signal?: AbortSignal
++): AsyncGenerator<File[]> {
++  signal?.throwIfAborted();
+   const root = new File(dir);
+   try {
+     await root.getStats();
+@@ -85,5 +254,6 @@ export async function walkAsync(dir: string, matcher: FilePredicate, opts: WalkO
+     throw createPathError(dir, error);
+   }
+ 
+-  return visitUntyped(root, new Walk(root, matcher, opts), 0);
++  const walk = new AsyncWalk(root, matcher, opts, signal);
++  yield* walkVisit(await walk.abortable(visitUntyped(root, walk, 0)), walk, 0);
+ }
+diff --git a/src/walker/heap.ts b/src/walker/heap.ts
+new file mode 100644
+index 0000000..290e125
+--- /dev/null
++++ b/src/walker/heap.ts
+@@ -0,0 +1,53 @@
++// A binary min-heap: pop returns the item that comes first by precedes
++export class Heap<T> {
++  readonly #items: T[] = [];
++  readonly #precedes: (a: T, b: T) => boolean;
++
++  constructor(precedes: (a: T, b: T) => boolean) {
++    this.#precedes = precedes;
++  }
++
++  get size(): number {
++    return this.#items.length;
++  }
++
++  push(item: T): void {
++    const items = this.#items;
++    let i = items.push(item) - 1;
++    while (i > 0) {
++      const parent = (i - 1) >> 1;
++      if (!this.#precedes(items[i], items[parent])) {
++        break;
++      }
++      [items[i], items[parent]] = [items[parent], items[i]];
++      i = parent;
++    }
++  }
++
++  pop(): T | undefined {
++    const items = this.#items;
++    const first = items[0];
++    const last = items.pop();
++    if (items.length > 0 && last !== undefined) {
++      items[0] = last;
++      let i = 0;
++      for (;;) {
++        const left = 2 * i + 1;
++        const right = left + 1;
++        let next = i;
++        if (left < items.length && this.#precedes(items[left], items[next])) {
++          next = left;
++        }
++        if (right < items.length && this.#precedes(items[right], items[next])) {
++          next = right;
++        }
++        if (next === i) {
++          break;
++        }
++        [items[i], items[next]] = [items[next], items[i]];
++        i = next;
++      }
++    }
++    return first;
++  }
++}
+diff --git a/test/filehound.ts b/test/filehound.ts
+index 09c9003..dcbe881 100644
+--- a/test/filehound.ts
++++ b/test/filehound.ts
+@@ -1,5 +1,6 @@
+ import {assert} from 'chai';
+ import fs from 'node:fs';
++import {getEventListeners} from 'node:events';
+ import * as net from 'node:net';
+ import * as os from 'node:os';
+ import * as path from 'node:path';
+@@ -71,6 +72,14 @@ function createFile(fname: string, opts: any): void {
+     fs.closeSync(fd);
+ }
+ 
++async function collect<T>(matches: AsyncIterable<T>): Promise<T[]> {
++    const found = [];
++    for await (const match of matches) {
++        found.push(match);
++    }
++    return found;
++}
++
+ function deleteFile(fname: fs.PathLike): void {
+     fs.unlinkSync(fname);
+ }
+@@ -1759,4 +1768,296 @@ describe('FileHound', async () => {
+             }, Error, 'Cannot modify query after search has started');
+         });
+     });
++
++    describe('.iterate', () => {
++        it('returns the same matches as find, in the same order', async () => {
++            const query = (): FileHound => FileHound.create().paths(`${fixtureDir}/nested`);
++
++            assert.deepEqual(await collect(query().iterate()), await query().find());
++        });
++
++        it('returns matches with their stats', async () => {
++            const files = await collect(FileHound.create()
++                .paths(`${fixtureDir}/justFiles`)
++                .includeFileStats()
++                .iterate());
++
++            assert.deepEqual(files.map(file => file.path), justFiles);
++            assert.isTrue(files[0].stats.isFile());
++        });
++
++        it('stops the search when the loop is left early', async () => {
++            const found = [];
++            for await (const file of FileHound.create().paths(`${fixtureDir}/justFiles`).iterate()) {
++                found.push(file);
++                break;
++            }
++
++            assert.deepEqual(found, [justFiles[0]]);
++        });
++
++        it('rejects an invalid path when iterated', async () => {
++            const iterator = FileHound.create().paths(`${fixtureDir}/justBad`).iterate();
++
++            try {
++                await iterator.next();
++            } catch (err) {
++                assert.match((err as Error).message, /is not a valid path/);
++                return;
++            }
++            assert.fail('Expected to reject!');
++        });
++
++        it('emits a match event for each match, then an end event', async () => {
++            const events: string[] = [];
++            const fh = FileHound.create().paths(`${fixtureDir}/justFiles`);
++            fh.on('match', file => events.push(file)).on('end', () => events.push('end'));
++
++            await collect(fh.iterate());
++
++            assert.deepEqual(events, [...justFiles, 'end']);
++        });
++
++        it('emits an end event, with no further matches, when the loop is left early', async () => {
++            const events: string[] = [];
++            const fh = FileHound.create().paths(`${fixtureDir}/justFiles`);
++            fh.on('match', file => events.push(file)).on('end', () => events.push('end'));
++
++            for await (const file of fh.iterate()) {
++                assert.ok(file);
++                break;
++            }
++
++            assert.deepEqual(events, [justFiles[0], 'end']);
++        });
++
++        it('emits an error event, then an end event, when the search fails', async () => {
++            const events: string[] = [];
++            const fh = FileHound.create().paths(`${fixtureDir}/justBad`);
++            fh.on('error', () => events.push('error')).on('end', () => events.push('end'));
++
++            try {
++                await collect(fh.iterate());
++            } catch {
++                assert.deepEqual(events, ['error', 'end']);
++                return;
++            }
++            assert.fail('Expected to reject!');
++        });
++
++        it('throws when modifying the query after iterate is called', () => {
++            assert.throws(() => {
++                const fh = FileHound.create().paths(`${fixtureDir}/justFiles`);
++                fh.iterate();
++                fh.depth(1);
++            }, Error, 'Cannot modify query after search has started');
++        });
++    });
++
++    // The async walk reads directories, and visits siblings, ahead of where it
++    // has got to, up to fixed limits. These trees are bigger than both.
++    describe('walk order', () => {
++        let tmpDir: string;
++
++        function inTmp(...names: string[]): string {
++            return path.join(tmpDir, ...names);
++        }
++
++        before(() => {
++            tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'filehound-'));
++            for (const top of ['a', 'b', 'c']) {
++                for (let i = 0; i < 30; i++) {
++                    const dir = inTmp(top, `d${i}`);
++                    fs.mkdirSync(dir, {recursive: true});
++                    for (let j = 0; j < 70; j++) {
++                        fs.writeFileSync(path.join(dir, `f${j}.${j % 2 ? 'txt' : 'json'}`), '');
++                    }
++                }
++            }
++            fs.symlinkSync(inTmp('c'), inTmp('b', 'link'), 'dir');
++            fs.mkdirSync(inTmp('a', '.hidden'));
++            fs.writeFileSync(inTmp('a', '.hidden', 'x.json'), '');
++        });
++
++        after(() => {
++            fs.rmSync(tmpDir, {recursive: true, force: true});
++        });
++
++        const queries: Record<string, () => FileHound> = {
++            'all files': () => FileHound.create().paths(tmpDir),
++            'a sync matcher': () => FileHound.create().paths(tmpDir).match(ext('json')),
++            // Custom filters aren't known to be sync, so are tested as needing I/O
++            'a matcher needing I/O': () => FileHound.create().paths(tmpDir).match(applyFilterSync(file => file.getName().endsWith('1.txt'))),
++            'directories': () => FileHound.create().paths(tmpDir).type(FileType.DIRECTORY),
++            'hidden directories ignored': () => FileHound.create().paths(tmpDir).ignoreHiddenDirectories(),
++            'a depth limit': () => FileHound.create().paths(tmpDir).depth(1).type(FileType.DIRECTORY, FileType.REGULAR)
++        };
++
++        for (const [name, query] of Object.entries(queries)) {
++            it(`matches findSync with ${name}`, async () => {
++                const expected = query().findSync();
++
++                assert.isNotEmpty(expected);
++                assert.deepEqual(await query().find(), expected);
++                assert.deepEqual(await collect(query().iterate()), expected);
++            });
++        }
++
++        it('rejects, without an unhandled rejection, when a directory read ahead cannot be read', async function () {
++            if (process.getuid?.() === 0) {
++                this.skip();
++            }
++            const unhandled = sinon.spy();
++            process.on('unhandledRejection', unhandled);
++            const locked = inTmp('c', 'd29');
++            fs.chmodSync(locked, 0o000);
++            try {
++                // Leaving early, before reaching the unreadable directory
++                for await (const file of FileHound.create().paths(tmpDir).iterate()) {
++                    assert.ok(file);
++                    break;
++                }
++                try {
++                    await FileHound.create().paths(tmpDir).find();
++                    assert.fail('Expected to reject!');
++                } catch (err) {
++                    assert.equal((err as NodeJS.ErrnoException).code, 'EACCES');
++                }
++                await new Promise(resolve => setTimeout(resolve, 50));
++                sinon.assert.notCalled(unhandled);
++            } finally {
++                fs.chmodSync(locked, 0o755);
++                process.off('unhandledRejection', unhandled);
++            }
++        });
++    });
++
++    describe('cancellation', () => {
++        let tmpDir: string;
++
++        // More directories than the walk visits and reads ahead
++        before(() => {
++            tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'filehound-'));
++            for (let i = 0; i < 200; i++) {
++                const dir = path.join(tmpDir, `d${String(i).padStart(3, '0')}`);
++                fs.mkdirSync(dir);
++                for (let j = 0; j < 5; j++) {
++                    fs.writeFileSync(path.join(dir, `f${j}.txt`), '');
++                }
++            }
++        });
++
++        after(() => {
++            fs.rmSync(tmpDir, {recursive: true, force: true});
++        });
++
++        afterEach(() => {
++            sandbox.restore();
++        });
++
++        async function rejection(pending: Promise<unknown>): Promise<unknown> {
++            try {
++                await pending;
++            } catch (err) {
++                return err;
++            }
++            return assert.fail('Expected to reject!');
++        }
++
++        it('rejects with the reason of an already aborted signal', async () => {
++            const reason = new Error('stop');
++            const signal = AbortSignal.abort(reason);
++            const query = (): FileHound => FileHound.create().paths(tmpDir);
++
++            assert.strictEqual(await rejection(query().find({signal})), reason);
++            assert.strictEqual(await rejection(collect(query().iterate({signal}))), reason);
++        });
++
++        it('stops find when aborted, emitting no more matches, then error and end', async () => {
++            const controller = new AbortController();
++            const events: string[] = [];
++            const fh = FileHound.create().paths(tmpDir);
++            fh.on('match', () => {
++                events.push('match');
++                controller.abort();
++            })
++                .on('error', () => events.push('error'))
++                .on('end', () => events.push('end'));
++
++            const err = await rejection(fh.find({signal: controller.signal}));
++
++            assert.equal((err as Error).name, 'AbortError');
++            assert.deepEqual(events, ['match', 'error', 'end']);
++        });
++
++        it('stops iterate when aborted inside the loop', async () => {
++            const controller = new AbortController();
++            const found: string[] = [];
++
++            const err = await rejection((async () => {
++                for await (const file of FileHound.create().paths(tmpDir).iterate({signal: controller.signal})) {
++                    found.push(file);
++                    controller.abort();
++                }
++            })());
++
++            assert.equal((err as Error).name, 'AbortError');
++            assert.lengthOf(found, 1);
++        });
++
++        it('stops waiting on a predicate that never settles', async () => {
++            const query = FileHound.create()
++                .paths(tmpDir)
++                .match(applyFilter(() => new Promise<boolean>(() => {})));
++
++            const err = await rejection(query.find({signal: AbortSignal.timeout(20)}));
++
++            assert.equal((err as Error).name, 'TimeoutError');
++        });
++
++        // Reads in flight when the search is aborted would otherwise find
++        // more directories down the chain, and read those ahead too
++        it('starts no more directory reads once aborted', async () => {
++            const chainDir = fs.mkdtempSync(path.join(os.tmpdir(), 'filehound-'));
++            try {
++                let dir = chainDir;
++                fs.writeFileSync(path.join(dir, '0.txt'), '');
++                for (let i = 0; i < 100; i++) {
++                    dir = path.join(dir, 'a');
++                    fs.mkdirSync(dir);
++                }
++                const readdir = sandbox.spy(fs.promises, 'readdir');
++                const controller = new AbortController();
++                const fh = FileHound.create().paths(chainDir).on('match', () => controller.abort());
++
++                await rejection(fh.find({signal: controller.signal}));
++                const reads = readdir.callCount;
++                await new Promise(resolve => setTimeout(resolve, 50));
++
++                assert.equal(readdir.callCount, reads);
++            } finally {
++                fs.rmSync(chainDir, {recursive: true, force: true});
++            }
++        });
++
++        it('leaves no listeners on the signal, nor unhandled rejections', async () => {
++            const unhandled = sinon.spy();
++            process.on('unhandledRejection', unhandled);
++            try {
++                const completed = new AbortController();
++                await FileHound.create().paths(tmpDir).find({signal: completed.signal});
++                assert.lengthOf(getEventListeners(completed.signal, 'abort'), 0);
++
++                const aborted = new AbortController();
++                const fh = FileHound.create().paths(tmpDir).on('match', () => aborted.abort());
++                await rejection(fh.find({signal: aborted.signal}));
++                await new Promise(resolve => setTimeout(resolve, 50));
++
++                assert.lengthOf(getEventListeners(aborted.signal, 'abort'), 0);
++                sinon.assert.notCalled(unhandled);
++            } finally {
++                process.off('unhandledRejection', unhandled);
++            }
++        });
++    });
+ });
