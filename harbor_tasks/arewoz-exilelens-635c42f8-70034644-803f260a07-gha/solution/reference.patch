@@ -1,0 +1,350 @@
+diff --git a/PRIVACY.md b/PRIVACY.md
+index 35f0fd9..51dbdf4 100644
+--- a/PRIVACY.md
++++ b/PRIVACY.md
+@@ -210,7 +210,7 @@ for statistics.
+ 
+ **Error alerts to the maintainer.** The service may post a short summary of
+ new or growing error groups to the maintainer's private Discord channel:
+-error code, component, exception type, the first normalised stack frame,
++error code, component, exception type, the first three normalised stack frames,
+ app versions, days, occurrence counts and how many installations saw the
+ group. It never includes an ID, hashed or not, or anything from the "never
+ collected" list above.
+diff --git a/cloud/README.md b/cloud/README.md
+index 7421081..04a5210 100644
+--- a/cloud/README.md
++++ b/cloud/README.md
+@@ -368,7 +368,7 @@ npx wrangler secret put ERROR_ALERT_WEBHOOK_URL --env production    # paste the
+ 
+ Only `https://discord.com/api/webhooks/...` (or `discordapp.com`) URLs are accepted; anything else leaves alerts off. Remove the
+ secret (`wrangler secret delete ERROR_ALERT_WEBHOOK_URL --env production`) to turn them off. A message carries only aggregates:
+-error code, component, exception type, the first normalised frame, first/last app version, first/last day, occurrence counts
++error code, component, exception type, the first three normalised frames, first/last app version, first/last day, occurrence counts
+ and the number of distinct diagnostic installs seen in the last 60 days. Never a hashed id or batch id. Mentions are disabled.
+ 
+ Migration `0002_error_alerts.sql` adds `error_groups.alerted_occurrences` and marks every existing group as already alerted,
+diff --git a/cloud/src/telemetry/alerts.ts b/cloud/src/telemetry/alerts.ts
+index 753ea8a..7cf092f 100644
+--- a/cloud/src/telemetry/alerts.ts
++++ b/cloud/src/telemetry/alerts.ts
+@@ -2,7 +2,7 @@
+  * Error-group alerts for the project owner: once per scheduled run, post the error groups that are new or have grown since the
+  * last alert to a Discord channel through an incoming webhook.
+  *
+- * Only aggregates leave the Worker: error code, component, exception type, the first normalised frame (module:function), app
++ * Only aggregates leave the Worker: error code, component, exception type, the first normalised frames (module:function), app
+  * versions, occurrence counts and the number of distinct diagnostic installs. No hashed id, batch id or client value other
+  * than those catalogued fields is ever sent.
+  *
+@@ -63,12 +63,17 @@ export function clean(value: unknown, max: number): string {
+   return cut ? cut.replace(/[\\`*_~|>#<@[\]()]/g, "\\$&") : "-";
+ }
+ 
+-function topFrame(frames: string): string {
++/** Number of innermost frames shown per group: enough to tell call sites of a generic failure apart. */
++export const ALERT_FRAMES = 3;
++
++export function whereFrames(frames: string): string {
+   try {
+-    const parsed = JSON.parse(frames) as { module?: unknown; function?: unknown }[];
+-    const first = parsed[0];
+-    if (!first) return "-";
+-    return clean(first.function ? `${first.module}:${first.function}` : first.module, 120);
++    const parsed = JSON.parse(frames) as { module?: unknown; function?: unknown; line?: unknown }[];
++    const shown = parsed.slice(0, ALERT_FRAMES).map((f) => {
++      const name = f.function ? `${String(f.module)}:${String(f.function)}` : String(f.module);
++      return clean(typeof f.line === "number" ? `${name} line ${f.line}` : name, 160);
++    });
++    return shown.length ? shown.join("\n") : "-";
+   } catch {
+     return "-";
+   }
+@@ -92,7 +97,7 @@ export function buildAlertMessage(groups: PendingGroup[]): Record<string, unknow
+         { name: "Version", value: clean(versions, 60), inline: true },
+         { name: "Installs (60 days)", value: String(g.installs), inline: true },
+         { name: "Seen", value: clean(`${g.first_seen_day} → ${g.last_seen_day}`, 60), inline: true },
+-        { name: "Top frame", value: topFrame(g.frames), inline: false },
++        { name: "Where (innermost first)", value: whereFrames(g.frames), inline: false },
+       ],
+     };
+   });
+diff --git a/cloud/test/alerts.test.ts b/cloud/test/alerts.test.ts
+index e090b97..54df1ff 100644
+--- a/cloud/test/alerts.test.ts
++++ b/cloud/test/alerts.test.ts
+@@ -1,12 +1,12 @@
+ import { beforeEach, describe, expect, it } from "vitest";
+ import { telemetryEnv } from "../src/env";
+-import { ALERT_MAX_GROUPS, buildAlertMessage, clean, isDiscordWebhook, runErrorAlerts } from "../src/telemetry/alerts";
++import { ALERT_MAX_GROUPS, buildAlertMessage, clean, isDiscordWebhook, runErrorAlerts, whereFrames } from "../src/telemetry/alerts";
+ import { all, db, makeEnv, resetDb } from "./helpers";
+ 
+ beforeEach(resetDb);
+ 
+ const HOOK = "https://discord.com/api/webhooks/123/test-token";
+-const env = (url: string | undefined = HOOK) => telemetryEnv(makeEnv(url === undefined ? {} : { ERROR_ALERT_WEBHOOK_URL: url }));
++const env = (url: string | null = HOOK) => telemetryEnv(makeEnv(url === null ? {} : { ERROR_ALERT_WEBHOOK_URL: url }));
+ 
+ async function group(fp: string, occurrences: number, alerted: number, code = "EL-CHK-013", installs: string[] = []) {
+   await db
+@@ -35,7 +35,7 @@ describe("error-group alerts", () => {
+   it("are off without a Discord webhook URL and never touch the database", async () => {
+     await group("a", 3, 0);
+     const { calls, fetcher } = recorder();
+-    expect(await runErrorAlerts(env(undefined), fetcher)).toEqual({ status: "disabled", groups: 0, queries: 0 });
++    expect(await runErrorAlerts(env(null), fetcher)).toEqual({ status: "disabled", groups: 0, queries: 0 });
+     expect(await runErrorAlerts(env("https://example.com/api/webhooks/1/x"), fetcher)).toMatchObject({ status: "disabled" });
+     expect(calls).toEqual([]);
+     expect(isDiscordWebhook("https://discordapp.com/api/webhooks/1/x")).toBe(true);
+@@ -56,7 +56,7 @@ describe("error-group alerts", () => {
+     expect(body.embeds[0]!.description).toContain("New error group");
+     expect(body.embeds[1]!.description).toContain("+7 since the last alert");
+     expect(body.embeds[0]!.fields.find((f) => f.name.startsWith("Installs"))!.value).toBe("2");
+-    expect(body.embeds[0]!.fields.find((f) => f.name === "Top frame")!.value).toBe("exilelens.app.controller\\_items:\\_fail");
++    expect(body.embeds[0]!.fields.find((f) => f.name.startsWith("Where"))!.value).toBe("exilelens.app.controller\\_items:\\_fail line 595");
+ 
+     const marked = await all<{ fingerprint: string; alerted_occurrences: number }>(
+       "SELECT fingerprint, alerted_occurrences FROM error_groups ORDER BY fingerprint",
+@@ -95,6 +95,9 @@ describe("error-group alerts", () => {
+     expect(clean("**bold** @everyone `x`", 200)).toBe("\\*\\*bold\\*\\* \\@everyone \\`x\\`");
+     expect(clean("a".repeat(50), 10)).toBe(`${"a".repeat(9)}…`);
+     expect(clean("", 10)).toBe("-");
++    const frames = JSON.stringify([{ module: "a", function: "f", line: 1 }, { module: "b" }, { module: "c" }, { module: "d" }]);
++    expect(whereFrames(frames)).toBe("a:f line 1\nb\nc");
++    expect(whereFrames("not json")).toBe("-");
+     const message = buildAlertMessage([]);
+     expect(message.embeds).toEqual([]);
+   });
+diff --git a/cloud/test/maintenance.test.ts b/cloud/test/maintenance.test.ts
+index b5691f3..36802fa 100644
+--- a/cloud/test/maintenance.test.ts
++++ b/cloud/test/maintenance.test.ts
+@@ -133,8 +133,8 @@ describe("retention", () => {
+       ins("INSERT INTO metrics_daily VALUES (?1, 'm', '', 1)", monthsAgo(NOW, 14)),
+       ins("INSERT INTO metrics_daily VALUES (?1, 'm', '', 1)", monthsAgo(NOW, 12)),
+       // error_groups: 12 months after last_seen
+-      ins("INSERT INTO error_groups VALUES ('old', 'EL-X-001', 'WRK', 'E', '[]', ?1, ?1, '1', '1', 1)", monthsAgo(NOW, 13)),
+-      ins("INSERT INTO error_groups VALUES ('new', 'EL-X-001', 'WRK', 'E', '[]', ?1, ?1, '1', '1', 1)", monthsAgo(NOW, 11)),
++      ins("INSERT INTO error_groups (fingerprint, error_code, component, exception_type, frames, first_seen_day, last_seen_day, first_version, last_version, occurrences) VALUES ('old', 'EL-X-001', 'WRK', 'E', '[]', ?1, ?1, '1', '1', 1)", monthsAgo(NOW, 13)),
++      ins("INSERT INTO error_groups (fingerprint, error_code, component, exception_type, frames, first_seen_day, last_seen_day, first_version, last_version, occurrences) VALUES ('new', 'EL-X-001', 'WRK', 'E', '[]', ?1, ?1, '1', '1', 1)", monthsAgo(NOW, 11)),
+       // error_group_days: 13 months
+       ins("INSERT INTO error_group_days VALUES ('g', ?1, '1', 1)", monthsAgo(NOW, 14)),
+       ins("INSERT INTO error_group_days VALUES ('g', ?1, '1', 1)", monthsAgo(NOW, 12)),
+diff --git a/cloud/test/reports.test.ts b/cloud/test/reports.test.ts
+index d7b8eb6..1066310 100644
+--- a/cloud/test/reports.test.ts
++++ b/cloud/test/reports.test.ts
+@@ -152,8 +152,8 @@ describe("report results", () => {
+ 
+   it("top_error_groups lists affected diagnostic installs", async () => {
+     await db.batch([
+-      db.prepare("INSERT INTO error_groups VALUES ('fp1', 'EL-WRK-002', 'WRK', 'TimeoutError', '[]', ?1, ?1, '0.7.0', '0.7.0', 9)").bind(day(2)),
+-      db.prepare("INSERT INTO error_groups VALUES ('fp2', 'EL-UI-001', 'UI', 'KeyError', '[]', ?1, ?1, '0.7.0', '0.7.0', 50)").bind(day(1)),
++      db.prepare("INSERT INTO error_groups (fingerprint, error_code, component, exception_type, frames, first_seen_day, last_seen_day, first_version, last_version, occurrences) VALUES ('fp1', 'EL-WRK-002', 'WRK', 'TimeoutError', '[]', ?1, ?1, '0.7.0', '0.7.0', 9)").bind(day(2)),
++      db.prepare("INSERT INTO error_groups (fingerprint, error_code, component, exception_type, frames, first_seen_day, last_seen_day, first_version, last_version, occurrences) VALUES ('fp2', 'EL-UI-001', 'UI', 'KeyError', '[]', ?1, ?1, '0.7.0', '0.7.0', 50)").bind(day(1)),
+       db.prepare("INSERT INTO error_group_installs VALUES ('fp1', 'd1', ?1)").bind(day(2)),
+       db.prepare("INSERT INTO error_group_installs VALUES ('fp1', 'd2', ?1)").bind(day(1)),
+       db.prepare("INSERT INTO error_group_installs VALUES ('fp1', 'd2', ?1)").bind(day(2)),
+diff --git a/src/exilelens/app/controller_build.py b/src/exilelens/app/controller_build.py
+index c2ba0a1..f11a836 100644
+--- a/src/exilelens/app/controller_build.py
++++ b/src/exilelens/app/controller_build.py
+@@ -207,16 +207,18 @@ class BuildMixin:
+             app.processEvents()
+             time.sleep(0.01)
+ 
+-    def _fail_baseline(self, message: str) -> None:
+-        from exilelens.error_catalog.integration import record_generic_failure
+-
+-        record_generic_failure(
+-            self.error_context,
+-            message,
+-            el_code="EL-BLD-002",
+-            subsystem="build",
+-            stage="load_build",
+-        )
++    def _fail_baseline(self, message: str, *, recorded: bool = False) -> None:
++        """Mark the build load as failed. ``recorded``: the caller already recorded this failure as a structured error."""
++        if not recorded:
++            from exilelens.error_catalog.integration import record_generic_failure
++
++            record_generic_failure(
++                self.error_context,
++                message,
++                el_code="EL-BLD-002",
++                subsystem="build",
++                stage="load_build",
++            )
+         self._last_build_error = message
+         logger.warning("build_load_failed path=%s reason=%s", self.build_info.path, message)
+         self._accept_tree = False
+@@ -648,7 +650,7 @@ class BuildMixin:
+                 self._keep_last_good_build(exc.message)
+                 return None, exc.message
+             self._begin_reload_transaction(resolved, context, reloading=reloading)
+-            self._fail_baseline(exc.message)
++            self._fail_baseline(exc.message, recorded=True)  # recorded above; once, not twice
+             return None, exc.message
+         if (skip_unchanged and same_build and self.build_info.is_ready and context == self.build_info.context
+                 and self._last_good_source.sha256 == source.sha256):
+diff --git a/src/exilelens/cloud/errors.py b/src/exilelens/cloud/errors.py
+index dc2886f..dfa71bd 100644
+--- a/src/exilelens/cloud/errors.py
++++ b/src/exilelens/cloud/errors.py
+@@ -6,6 +6,8 @@ times. It is constructed field by field from the exception object:
+ 
+ * the exception message is never read, so it cannot leak a path, an item or a name;
+ * frames use ``module.__name__`` and ``co_qualname`` — ``co_filename`` is never touched;
++* an error recorded without a raised exception (a handled failure, or an engine error built from a worker reply)
++  takes its frames from the code that recorded it, with the same normalisation, so groups say *where* it failed;
+ * modules outside ExileLens collapse to ``lib.<package>`` / ``stdlib.<module>`` (no function, no line);
+ * locals, environment variables and arguments are never examined.
+ 
+@@ -18,7 +20,7 @@ import re
+ import sys
+ import threading
+ import time
+-from types import TracebackType
++from types import FrameType, TracebackType
+ from typing import Any, Callable
+ 
+ from exilelens.cloud import contract
+@@ -36,6 +38,8 @@ _SAFE_EXCEPTION_MODULES = {
+ }
+ _STDLIB = set(getattr(sys, "stdlib_module_names", ()))
+ UNEXPECTED_SESSION_END_CODE = "EL-APP-100"
++# Reporting plumbing between the failing code and the reporter; its frames say nothing about the failure.
++_PLUMBING_MODULES = ("exilelens.cloud", "exilelens.error_catalog")
+ 
+ 
+ def component_for(code: str) -> str:
+@@ -110,6 +114,30 @@ def frames_from_traceback(tb: TracebackType | None) -> list[dict[str, Any]]:
+     return frames
+ 
+ 
++def _is_plumbing(module: str) -> bool:
++    return any(module == prefix or module.startswith(prefix + ".") for prefix in _PLUMBING_MODULES)
++
++
++def frames_from_stack(frame: FrameType | None) -> list[dict[str, Any]]:
++    """Innermost-first normalised frames of the calling code, for an error recorded without a traceback.
++
++    Same rules as ``frames_from_traceback``: module ``__name__`` and ``co_qualname`` only, never a file name or a
++    local; reporting plumbing (``exilelens.cloud``, ``exilelens.error_catalog``) is skipped.
++    """
++    frames: list[dict[str, Any]] = []
++    node = frame
++    while node is not None and len(frames) < MAX_FRAMES:
++        module = node.f_globals.get("__name__")
++        module = module if isinstance(module, str) else None
++        if not (module and _is_plumbing(module)):
++            code = node.f_code
++            entry = _frame_for(module, getattr(code, "co_qualname", None) or code.co_name, node.f_lineno)
++            if entry is not None and not (frames and frames[-1] == entry and "function" not in entry):
++                frames.append(entry)
++        node = node.f_back
++    return frames
++
++
+ def build_report(
+     code: str,
+     exc_type: type | None,
+@@ -118,13 +146,14 @@ def build_report(
+     now: float,
+     pob_version: str | None = None,
+     count: int = 1,
++    frames: list[dict[str, Any]] | None = None,
+ ) -> dict[str, Any]:
+     hour = hour_string(now)
+     report: dict[str, Any] = {
+         "error_code": code if _EL_CODE.fullmatch(code or "") else "EL-APP-099",
+         "component": component_for(code),
+         "exception_type": exception_type_name(exc_type),
+-        "frames": frames_from_traceback(tb),
++        "frames": frames if frames is not None else frames_from_traceback(tb),
+         "count": count,
+         "first_t": hour,
+         "last_t": hour,
+@@ -155,13 +184,20 @@ class ErrorReporter:
+     def active(self) -> bool:
+         return bool(self.sink.active)
+ 
+-    def capture(self, code: str, exc_type: type | None = None, tb: TracebackType | None = None) -> bool:
++    def capture(
++        self,
++        code: str,
++        exc_type: type | None = None,
++        tb: TracebackType | None = None,
++        *,
++        frames: list[dict[str, Any]] | None = None,
++    ) -> bool:
+         """Record one error occurrence. Safe to call from any thread; never raises."""
+         if not self.sink.active:
+             return False
+         try:
+             now = self._clock()
+-            report = build_report(code, exc_type, tb, now=now, pob_version=self.pob_version)
++            report = build_report(code, exc_type, tb, now=now, pob_version=self.pob_version, frames=frames)
+             key = _key(report)
+             day = time.strftime("%Y-%m-%d", time.gmtime(now))
+             with self._lock:
+@@ -181,9 +217,17 @@ class ErrorReporter:
+             return False
+ 
+     def capture_exception(self, code: str, exc: BaseException | None) -> bool:
+-        if exc is None:
+-            return self.capture(code, None, None)
+-        return self.capture(code, type(exc), exc.__traceback__)
++        """Record a registered error. Without a traceback the frames come from the code that recorded it."""
++        if not self.sink.active:
++            return False
++        tb = exc.__traceback__ if exc is not None else None
++        stack: list[dict[str, Any]] | None = None
++        if tb is None:
++            try:
++                stack = frames_from_stack(sys._getframe(1))
++            except Exception:  # noqa: BLE001 - error reporting must never raise into the app
++                stack = []
++        return self.capture(code, type(exc) if exc is not None else None, tb, frames=stack)
+ 
+     def unexpected_session_end(self) -> bool:
+         """The previous session ended without a clean shutdown (power loss, kill, native crash, ...)."""
+diff --git a/tests/test_r2_a_cloud_client.py b/tests/test_r2_a_cloud_client.py
+index fb242ce..0499b98 100644
+--- a/tests/test_r2_a_cloud_client.py
++++ b/tests/test_r2_a_cloud_client.py
+@@ -590,6 +590,33 @@ def test_recording_a_structured_error_forwards_only_when_registered_and_opted_in
+     assert http.calls and http.calls[0][1]["reports"][0]["exception_type"] == "ValueError"
+ 
+ 
++def _handled_failure_site(store) -> None:
++    from exilelens.error_catalog.integration import record_generic_failure
++
++    record_generic_failure(store, "Could not analyze C:\\Users\\someone\\item", el_code="EL-CHK-013", subsystem="item_check")
++
++
++def test_a_failure_without_traceback_reports_where_it_was_recorded(tmp_path: Path) -> None:
++    from exilelens.error_catalog.session import ErrorContextStore
++
++    cloud, _s, http, clock = make_services(tmp_path, errors_on=True)
++    cloud.start()
++    hooks.register(cloud)
++    try:
++        _handled_failure_site(ErrorContextStore())
++        cloud.tick(clock.now + 5)
++    finally:
++        hooks.register(None)
++    report = http.calls[0][1]["reports"][0]
++    assert report["error_code"] == "EL-CHK-013" and report["exception_type"] == "Failure"
++    # The caller's frame comes first; the reporting plumbing in between is skipped.
++    assert report["frames"][0]["function"] == "_handled_failure_site"
++    assert not [f for f in report["frames"] if f["module"].startswith(("exilelens.cloud", "exilelens.error_catalog"))]
++    text = json.dumps(report)
++    assert "someone" not in text and ".py" not in text and "C:" not in text
++    contract.validate_report(report, clock.now + 60)
++
++
+ def test_uncertain_and_unsupported_outcomes_are_not_errors(tmp_path: Path) -> None:
+     from exilelens.error_catalog.integration import record_evaluation_outcome
+     from exilelens.error_catalog.session import ErrorContextStore
