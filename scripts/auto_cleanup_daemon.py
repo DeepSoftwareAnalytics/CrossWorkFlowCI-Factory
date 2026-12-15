@@ -183,6 +183,15 @@ def wait_docker_image_io_idle(max_wait_sec: int = 90) -> bool:
 
 
 def run_cycle() -> None:
+    pol_p = STATE / "harbor-intake" / "policy.json"
+    hold_p = STATE / "harbor-intake" / "user-hold.json"
+    if pol_p.is_file() and hold_p.is_file():
+        try:
+            if int(json.loads(pol_p.read_text()).get("target_accepted", -1)) == 0:
+                if json.loads(hold_p.read_text()).get("reason") == "campaign_target_reached":
+                    hold_p.unlink(missing_ok=True)
+        except Exception:
+            pass
     before_disk = free_gb(DISK_PATH)
     before_root = free_gb("/")
     before_shm = free_gb("/dev/shm")

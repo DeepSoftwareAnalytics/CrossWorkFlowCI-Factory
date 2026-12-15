@@ -875,8 +875,18 @@ def campaign_target_reached(store: Path | None = None, target: int | None = None
     base = (ROOT / "harbor-intake") if store is None else store
     hold_path = base / "user-hold.json"
     if target is None:
-        raw = os.environ.get("HARDCI_TARGET_ACCEPTED", "100").strip()
-        target = int(raw) if raw else 100
+        pol_p = base / "policy.json"
+        pol_tgt = None
+        if pol_p.is_file():
+            try:
+                pol_tgt = json.loads(pol_p.read_bytes()).get("target_accepted")
+            except Exception:
+                pol_tgt = None
+        if pol_tgt is not None:
+            target = int(pol_tgt)
+        else:
+            raw = os.environ.get("HARDCI_TARGET_ACCEPTED", "0").strip()
+            target = int(raw) if raw else 0
     if target > 0:
         count = accepted_task_count(base)
         if count >= target:
