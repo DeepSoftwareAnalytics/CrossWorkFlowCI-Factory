@@ -1,0 +1,467 @@
+diff --git a/apps/canvas-workspace/harness/tools/verify-h5-real.mjs b/apps/canvas-workspace/harness/tools/verify-h5-real.mjs
+index 04000b9c..22bb3e23 100644
+--- a/apps/canvas-workspace/harness/tools/verify-h5-real.mjs
++++ b/apps/canvas-workspace/harness/tools/verify-h5-real.mjs
+@@ -110,10 +110,45 @@ function runCommand(cmd, args, label) {
+   }
+ }
+ 
++function latestMtimeMs(targetPath) {
++  if (!fs.existsSync(targetPath)) return 0;
++  const stat = fs.statSync(targetPath);
++  if (!stat.isDirectory()) return stat.mtimeMs;
++  let newest = stat.mtimeMs;
++  for (const entry of fs.readdirSync(targetPath, { withFileTypes: true })) {
++    if (['node_modules', 'dist', '.git', '.harness', 'coverage'].includes(entry.name)) continue;
++    const child = latestMtimeMs(path.join(targetPath, entry.name));
++    if (child > newest) newest = child;
++  }
++  return newest;
++}
++
++function isArtifactStale(artifactPath, sourcePaths) {
++  if (!fs.existsSync(artifactPath)) return true;
++  const artifactMtime = fs.statSync(artifactPath).mtimeMs;
++  return sourcePaths.some((src) => latestMtimeMs(src) > artifactMtime);
++}
++
+ function ensureArtifacts({ devMode, ensureBuild }) {
++  const daemonSources = [
++    path.join(REPO_ROOT, 'apps', 'vps-daemon', 'src'),
++    path.join(REPO_ROOT, 'apps', 'vps-daemon', 'package.json'),
++    path.join(REPO_ROOT, 'apps', 'vps-daemon', 'tsup.config.ts'),
++  ];
++  const webSources = [
++    path.join(REPO_ROOT, 'apps', 'canvas-workspace', 'src', 'renderer'),
++    path.join(REPO_ROOT, 'apps', 'canvas-workspace', 'src', 'shared'),
++    path.join(REPO_ROOT, 'apps', 'canvas-workspace', 'vite.web.config.ts'),
++    path.join(REPO_ROOT, 'apps', 'canvas-workspace', 'package.json'),
++  ];
++
+   const missingDaemon = !fs.existsSync(DAEMON_ENTRY);
+-  const missingWeb = !devMode && !fs.existsSync(path.join(WEB_DIST_DIR, 'index.html'));
+-  if (!missingDaemon && !missingWeb) return;
++  const webIndex = path.join(WEB_DIST_DIR, 'index.html');
++  const missingWeb = !devMode && !fs.existsSync(webIndex);
++  const staleDaemon = ensureBuild && isArtifactStale(DAEMON_ENTRY, daemonSources);
++  const staleWeb = ensureBuild && !devMode && isArtifactStale(webIndex, webSources);
++
++  if (!missingDaemon && !missingWeb && !staleDaemon && !staleWeb) return;
+ 
+   if (!ensureBuild) {
+     const hints = [];
+@@ -124,10 +159,10 @@ function ensureArtifacts({ devMode, ensureBuild }) {
+     );
+   }
+ 
+-  if (missingDaemon) {
++  if (missingDaemon || staleDaemon) {
+     runCommand('pnpm', ['--filter', '@pulse-coder/vps-daemon', 'build'], 'Build vps-daemon');
+   }
+-  if (missingWeb) {
++  if (missingWeb || staleWeb) {
+     runCommand('pnpm', ['--filter', 'canvas-workspace', 'build:web'], 'Build canvas-workspace web bundle');
+   }
+ }
+@@ -646,8 +681,10 @@ async function main() {
+ 
+   const playwright = loadPlaywright();
+   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pulse-h5-verify-'));
++  const homeDir = path.join(tmpRoot, 'home');
+   const dataDir = path.join(tmpRoot, 'data');
+   const workDir = path.join(tmpRoot, 'workspace');
++  fs.mkdirSync(homeDir, { recursive: true });
+   fs.mkdirSync(dataDir, { recursive: true });
+   fs.mkdirSync(workDir, { recursive: true });
+   fs.writeFileSync(path.join(workDir, 'README.md'), '# Pulse Mobile Verify\nReal workspace directory fixture.\n');
+@@ -656,6 +693,8 @@ async function main() {
+   const daemonEndpoint = `http://127.0.0.1:${daemonPort}`;
+   const daemonEnv = {
+     ...process.env,
++    HOME: homeDir,
++    USERPROFILE: homeDir,
+     PULSE_VPS_HOST: '127.0.0.1',
+     PULSE_VPS_PORT: String(daemonPort),
+     PULSE_VPS_TOKEN: VERIFY_TOKEN,
+diff --git a/apps/canvas-workspace/src/main/__tests__/test-locality-governance.test.ts b/apps/canvas-workspace/src/main/__tests__/test-locality-governance.test.ts
+index 87c7e13a..6df9168d 100644
+--- a/apps/canvas-workspace/src/main/__tests__/test-locality-governance.test.ts
++++ b/apps/canvas-workspace/src/main/__tests__/test-locality-governance.test.ts
+@@ -19,6 +19,7 @@ const ROOT_MAIN_TESTS = [
+   'shell-path.test.ts',
+   'test-locality-governance.test.ts',
+   'ui-reuse-governance.test.ts',
++  'web-host-governance.test.ts',
+ ];
+ 
+ describe('main test locality governance', () => {
+diff --git a/scripts/harness/check-pr-ready.mjs b/scripts/harness/check-pr-ready.mjs
+index 9cf1ca07..e6eddedb 100644
+--- a/scripts/harness/check-pr-ready.mjs
++++ b/scripts/harness/check-pr-ready.mjs
+@@ -1,7 +1,7 @@
+ #!/usr/bin/env node
+ /**
+- * PR readiness gate: checks that the current HEAD's CI checks are green AND
+- * that no unresolved high-severity review comments (P0/P1 by default; P2 with
++ * PR readiness gate: checks that the current HEAD's CI checks are passing AND
++ * that no unresolved high-severity review threads (P0/P1 by default; P2 with
+  * --strict-p2) remain on the PR.
+  *
+  * Usage:
+@@ -11,6 +11,8 @@ import { spawnSync } from 'node:child_process';
+ import { pathToFileURL } from 'node:url';
+ 
+ const SEVERITY_BADGE_RE = /\b(P[012])\s+Badge\b|\*\*\[(P[012])\]\*\*|\b(P[012])\s*[:：]/i;
++const PASSING_CONCLUSIONS = new Set(['SUCCESS', 'SKIPPED', 'NEUTRAL']);
++const PENDING_STATUSES = new Set(['QUEUED', 'IN_PROGRESS', 'PENDING', 'EXPECTED', 'WAITING', 'REQUESTED']);
+ 
+ export function extractReviewSeverity(body) {
+   if (typeof body !== 'string' || !body.trim()) return null;
+@@ -27,17 +29,50 @@ function summarizeCommentTitle(body) {
+   return firstLine || '(no summary)';
+ }
+ 
++function normalizeThreads({ reviewThreads, reviewComments }) {
++  if (Array.isArray(reviewThreads)) {
++    return reviewThreads.map((thread) => {
++      const comments = Array.isArray(thread.comments?.nodes)
++        ? thread.comments.nodes
++        : Array.isArray(thread.comments)
++          ? thread.comments
++          : [];
++      const root = comments[0] ?? {};
++      return {
++        id: thread.id ?? root.databaseId ?? root.id ?? null,
++        isResolved: Boolean(thread.isResolved),
++        path: thread.path ?? root.path ?? '',
++        line: thread.line ?? thread.originalLine ?? root.line ?? root.original_line ?? null,
++        author: root.author?.login ?? root.user?.login ?? 'unknown',
++        body: root.body ?? '',
++        createdAt: root.createdAt ?? root.created_at ?? '',
++      };
++    });
++  }
++
++  return (reviewComments ?? [])
++    .filter((comment) => !comment.in_reply_to_id)
++    .map((comment) => ({
++      id: comment.id ?? null,
++      isResolved: Boolean(comment.resolved),
++      path: comment.path ?? '',
++      line: comment.line ?? comment.original_line ?? null,
++      author: comment.user?.login ?? comment.author?.login ?? 'unknown',
++      body: comment.body ?? '',
++      createdAt: comment.created_at ?? comment.createdAt ?? '',
++    }));
++}
++
+ /**
+- * Evaluates PR readiness from structured GitHub PR metadata.
++ * Evaluates PR readiness from structured GitHub PR metadata and review threads.
+  *
+- * A review comment is treated as addressed if:
+- *   - a commit was pushed AFTER the comment was created, OR
+- *   - there is a later reply in the same thread (`in_reply_to_id === comment.id`).
++ * A check passes ONLY for explicit passing conclusions (`SUCCESS`, `SKIPPED`,
++ * `NEUTRAL`). Cancelled, stale, failed, or unrecognized conclusions block merge.
++ * A P0/P1 (or P2 under `strictP2`) review finding stays blocking until its
++ * GitHub review thread is explicitly resolved (`isResolved: true`).
+  */
+-export function evaluatePrReadiness({ pr, reviewComments = [], strictP2 = false }) {
++export function evaluatePrReadiness({ pr, reviewThreads, reviewComments = [], strictP2 = false }) {
+   const headOid = pr.headRefOid || pr.commits?.at(-1)?.oid || '';
+-  const lastCommitDate =
+-    pr.commits?.at(-1)?.committedDate || pr.commits?.at(-1)?.commit?.committer?.date || '';
+   const checks = Array.isArray(pr.statusCheckRollup) ? pr.statusCheckRollup : [];
+ 
+   const failedChecks = [];
+@@ -48,48 +83,32 @@ export function evaluatePrReadiness({ pr, reviewComments = [], strictP2 = false
+     const name = check.name || check.context || 'unnamed-check';
+     const status = String(check.status || '').toUpperCase();
+     const conclusion = String(check.conclusion || check.state || '').toUpperCase();
+-    if (['FAILURE', 'TIMED_OUT', 'ACTION_REQUIRED', 'ERROR', 'STARTUP_FAILURE'].includes(conclusion)) {
+-      failedChecks.push({ name, conclusion });
+-    } else if (
+-      ['QUEUED', 'IN_PROGRESS', 'PENDING', 'EXPECTED', 'WAITING'].includes(status) ||
+-      ['PENDING', ''].includes(conclusion)
+-    ) {
+-      pendingChecks.push({ name, status: status || conclusion || 'PENDING' });
+-    } else {
++    if (PENDING_STATUSES.has(status) || (status !== 'COMPLETED' && conclusion === '')) {
++      pendingChecks.push({ name, status: status || 'PENDING' });
++    } else if (PASSING_CONCLUSIONS.has(conclusion)) {
+       passedChecks.push({ name, conclusion });
++    } else {
++      failedChecks.push({ name, conclusion: conclusion || status || 'UNKNOWN' });
+     }
+   }
+ 
+-  const repliesByRoot = new Map();
+-  for (const c of reviewComments) {
+-    if (c.in_reply_to_id) {
+-      const list = repliesByRoot.get(c.in_reply_to_id) ?? [];
+-      list.push(c);
+-      repliesByRoot.set(c.in_reply_to_id, list);
+-    }
+-  }
+-
++  const threads = normalizeThreads({ reviewThreads, reviewComments });
+   const unresolvedFindings = [];
+-  for (const comment of reviewComments) {
+-    if (comment.in_reply_to_id) continue;
+-    const severity = extractReviewSeverity(comment.body);
++  for (const thread of threads) {
++    const severity = extractReviewSeverity(thread.body);
+     if (!severity) continue;
++    if (thread.isResolved) continue;
+     const blocking = severity === 'P0' || severity === 'P1' || (strictP2 && severity === 'P2');
+-    const createdAt = comment.created_at || '';
+-    const hasNewerCommit = Boolean(lastCommitDate && createdAt && lastCommitDate > createdAt);
+-    const hasReply = (repliesByRoot.get(comment.id) ?? []).length > 0;
+-    if (!hasNewerCommit && !hasReply) {
+-      unresolvedFindings.push({
+-        id: comment.id,
+-        severity,
+-        blocking,
+-        author: comment.user?.login || 'unknown',
+-        path: comment.path || '',
+-        line: comment.line ?? comment.original_line ?? null,
+-        summary: summarizeCommentTitle(comment.body),
+-        createdAt,
+-      });
+-    }
++    unresolvedFindings.push({
++      id: thread.id,
++      severity,
++      blocking,
++      author: thread.author,
++      path: thread.path,
++      line: thread.line,
++      summary: summarizeCommentTitle(thread.body),
++      createdAt: thread.createdAt,
++    });
+   }
+ 
+   const blockingFindings = unresolvedFindings.filter((f) => f.blocking);
+@@ -120,6 +139,58 @@ function runGhJson(args) {
+   return JSON.parse(res.stdout);
+ }
+ 
++function fetchReviewThreads(repoSlug, prNumber) {
++  const [owner, name] = repoSlug.split('/');
++  const threads = [];
++  let cursor = null;
++  for (;;) {
++    const args = [
++      'api',
++      'graphql',
++      '-F',
++      `owner=${owner}`,
++      '-F',
++      `name=${name}`,
++      '-F',
++      `number=${Number(prNumber)}`,
++      ...(cursor ? ['-F', `cursor=${cursor}`] : []),
++      '-f',
++      `query=
++        query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
++          repository(owner: $owner, name: $name) {
++            pullRequest(number: $number) {
++              reviewThreads(first: 100, after: $cursor) {
++                pageInfo { hasNextPage endCursor }
++                nodes {
++                  id
++                  isResolved
++                  path
++                  line
++                  originalLine
++                  comments(first: 1) {
++                    nodes {
++                      databaseId
++                      body
++                      createdAt
++                      author { login }
++                    }
++                  }
++                }
++              }
++            }
++          }
++        }`,
++    ];
++    const data = runGhJson(args);
++    const conn = data?.data?.repository?.pullRequest?.reviewThreads;
++    if (!conn) break;
++    threads.push(...(conn.nodes ?? []));
++    if (!conn.pageInfo?.hasNextPage || !conn.pageInfo?.endCursor) break;
++    cursor = conn.pageInfo.endCursor;
++  }
++  return threads;
++}
++
+ function parseCliArgs(argv) {
+   let prNumber = null;
+   let repo = null;
+@@ -156,8 +227,8 @@ function main() {
+       if (!m) throw new Error('Could not infer owner/repo from PR URL; pass --repo owner/repo.');
+       return m[1];
+     })();
+-  const reviewComments = runGhJson(['api', `repos/${repoSlug}/pulls/${prNumber}/comments`, '--paginate']);
+-  const report = evaluatePrReadiness({ pr, reviewComments, strictP2 });
++  const reviewThreads = fetchReviewThreads(repoSlug, prNumber);
++  const report = evaluatePrReadiness({ pr, reviewThreads, strictP2 });
+ 
+   if (json) {
+     console.log(JSON.stringify(report, null, 2));
+diff --git a/scripts/harness/check-pr-ready.test.mjs b/scripts/harness/check-pr-ready.test.mjs
+index 230d6e1c..3a730625 100644
+--- a/scripts/harness/check-pr-ready.test.mjs
++++ b/scripts/harness/check-pr-ready.test.mjs
+@@ -13,23 +13,34 @@ describe('check-pr-ready', () => {
+     expect(extractReviewSeverity('Looks good to me!')).toBeNull();
+   });
+ 
+-  it('blocks merge when an unresolved P1 review finding exists on the current commit', () => {
++  it('keeps unresolved P1 threads blocking even after a newer commit or reply exists', () => {
+     const result = evaluatePrReadiness({
+       pr: {
+         number: 1368,
+         title: 'fix(remote): auto-reopen',
+-        headRefOid: 'abc123',
+-        commits: [{ oid: 'abc123', committedDate: '2026-12-05T03:26:31Z' }],
++        headRefOid: 'def456',
++        commits: [
++          { oid: 'abc123', committedDate: '2026-12-05T03:26:31Z' },
++          { oid: 'def456', committedDate: '2026-12-05T03:35:00Z' },
++        ],
+         statusCheckRollup: [{ name: 'Quality', status: 'COMPLETED', conclusion: 'SUCCESS' }],
+       },
+-      reviewComments: [
++      reviewThreads: [
+         {
+-          id: 101,
++          id: 'PRRT_1',
++          isResolved: false,
+           path: 'apps/canvas-workspace/src/main/remote/workspace-files.ts',
+           line: 222,
+-          user: { login: 'chatgpt-codex-connector[bot]' },
+-          body: '![P1 Badge](https://img.shields.io/badge/P1-orange) Include workspaces repo',
+-          created_at: '2026-12-05T03:28:43Z',
++          comments: {
++            nodes: [
++              {
++                databaseId: 101,
++                author: { login: 'chatgpt-codex-connector' },
++                body: '![P1 Badge](https://img.shields.io/badge/P1-orange) Include workspaces repo',
++                createdAt: '2026-12-05T03:28:43Z',
++              },
++            ],
++          },
+         },
+       ],
+     });
+@@ -39,35 +50,64 @@ describe('check-pr-ready', () => {
+     expect(result.unresolvedBlockingFindings[0].severity).toBe('P1');
+   });
+ 
+-  it('clears a finding when a newer commit or thread reply follows it', () => {
++  it('clears a finding only when its review thread is explicitly resolved', () => {
+     const result = evaluatePrReadiness({
+       pr: {
+         number: 1369,
+         title: 'fix(remote): follow-up addressed',
+         headRefOid: 'def456',
+-        commits: [
+-          { oid: 'abc123', committedDate: '2026-12-05T03:26:31Z' },
+-          { oid: 'def456', committedDate: '2026-12-05T03:35:00Z' },
++        commits: [{ oid: 'def456', committedDate: '2026-12-05T03:35:00Z' }],
++        statusCheckRollup: [
++          { name: 'Quality', status: 'COMPLETED', conclusion: 'SUCCESS' },
++          { name: 'perf', status: 'COMPLETED', conclusion: 'SKIPPED' },
+         ],
+-        statusCheckRollup: [{ name: 'Quality', status: 'COMPLETED', conclusion: 'SUCCESS' }],
+       },
+-      reviewComments: [
++      reviewThreads: [
+         {
+-          id: 101,
++          id: 'PRRT_2',
++          isResolved: true,
+           path: 'a.ts',
+           line: 10,
+-          user: { login: 'chatgpt-codex-connector[bot]' },
+-          body: '![P1 Badge](https://img.shields.io/badge/P1-orange) Fixed in next commit',
+-          created_at: '2026-12-05T03:28:43Z',
++          comments: {
++            nodes: [
++              {
++                databaseId: 101,
++                author: { login: 'chatgpt-codex-connector' },
++                body: '![P1 Badge](https://img.shields.io/badge/P1-orange) Fixed and resolved',
++                createdAt: '2026-12-05T03:28:43Z',
++              },
++            ],
++          },
+         },
+       ],
+     });
+ 
+     expect(result.ok).toBe(true);
++    expect(result.checks.passed).toBe(2);
+     expect(result.unresolvedBlockingFindings).toHaveLength(0);
+   });
+ 
+-  it('treats P2 as advisory by default and blocking under strictP2, and blocks pending/failed checks', () => {
++  it('rejects cancelled or stale checks instead of counting them as passed', () => {
++    const result = evaluatePrReadiness({
++      pr: {
++        number: 1369,
++        title: 'chore(harness): test cancelled checks',
++        headRefOid: 'abc123',
++        commits: [{ oid: 'abc123', committedDate: '2026-12-05T03:14:33Z' }],
++        statusCheckRollup: [
++          { name: 'Quality', status: 'COMPLETED', conclusion: 'SUCCESS' },
++          { name: 'web-h5', status: 'COMPLETED', conclusion: 'CANCELLED' },
++        ],
++      },
++      reviewThreads: [],
++    });
++
++    expect(result.ok).toBe(false);
++    expect(result.checks.passed).toBe(1);
++    expect(result.checks.failed).toEqual([{ name: 'web-h5', conclusion: 'CANCELLED' }]);
++  });
++
++  it('treats P2 as advisory by default and blocking under strictP2, and blocks pending checks', () => {
+     const base = {
+       pr: {
+         number: 1367,
+@@ -79,14 +119,22 @@ describe('check-pr-ready', () => {
+           { name: 'web-h5', status: 'IN_PROGRESS', conclusion: '' },
+         ],
+       },
+-      reviewComments: [
++      reviewThreads: [
+         {
+-          id: 202,
++          id: 'PRRT_3',
++          isResolved: false,
+           path: 'mobile.css',
+           line: 339,
+-          user: { login: 'chatgpt-codex-connector[bot]' },
+-          body: '![P2 Badge](https://img.shields.io/badge/P2-yellow) Target actual toolbar',
+-          created_at: '2026-12-05T03:17:04Z',
++          comments: {
++            nodes: [
++              {
++                databaseId: 202,
++                author: { login: 'chatgpt-codex-connector' },
++                body: '![P2 Badge](https://img.shields.io/badge/P2-yellow) Target actual toolbar',
++                createdAt: '2026-12-05T03:17:04Z',
++              },
++            ],
++          },
+         },
+       ],
+     };
