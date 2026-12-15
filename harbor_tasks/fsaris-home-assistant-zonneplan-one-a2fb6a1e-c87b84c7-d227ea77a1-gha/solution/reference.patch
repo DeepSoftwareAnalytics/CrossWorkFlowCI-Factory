@@ -1,0 +1,1244 @@
+diff --git a/README.md b/README.md
+index 0dbed36..e903809 100644
+--- a/README.md
++++ b/README.md
+@@ -60,16 +60,23 @@ _Some generic/summary sensors_
+ - Daily energy supply costs _(available when there is a Zonneplan Energy contract)_
+ 
+    These match the daily costs shown in the app, so they exclude battery trading.
+-   Note that production costs are **negative** here (revenue), while the month/year sensors below
+-   report the same revenue as a positive number; each mirrors the sign of the API it comes from.
++   Production costs are the compensation for what you returned, as a positive number, like the month/year sensors below.
+ 
+    These sensors only show the running value of today, they miss the last update of the day and do not build history.
+    For the history use the [daily energy supply costs statistics](#daily-energy-supply-costs).
++   They are fetched once per address, and only while at least one of these sensors is enabled.
+ 
+    - Net delivery costs today `€` _(default disabled)_
+    - Net delivery costs today (excl. tax) `€` _(default disabled)_
+    - Net production costs today `€` _(default disabled)_
+    - Net production costs today (excl. tax) `€` _(default disabled)_
++   - Net electricity costs today `€` _(delivery minus production, default disabled)_
++   - Net electricity costs today (excl. tax) `€` _(default disabled)_
++   - Solar panels flex costs today `€` _(when there are Zonneplan solar panels, default disabled)_
++   - Home battery flex costs today `€` _(when there is a Zonneplan battery, default disabled)_
++   - Charge point flex costs today `€` _(when there is a Zonneplan charge point, default disabled)_
++
++   The flex costs are the result of the dynamic control of that asset, in the sign of the API.
+ 
+ 
+ - Net values _(available when there is a Zonneplan Battery)_
+@@ -296,14 +303,15 @@ Ensure you have [HACS](https://hacs.xyz/) installed.
+ _See [Fetching historical data for Electricity and Gas usage](#fetching-historical-data-for-electricity-and-gas-usage) how to fetch more historical data for these sensors._
+ 
+ #### Daily energy supply costs
+-When there is a Zonneplan Energy contract the costs shown in the app are available as statistics, with the final values of each day:
++When there is a Zonneplan Energy contract the costs shown in the app are available as statistics, with the final values of each day.
++They are only collected while at least one of the [daily energy supply costs sensors](#available-devicessensors) is enabled:
+ 
+-- `Netto afname kosten` (`statistic_id` => `zonneplan_one:energy_supply_delivery_costs_{connections_uuid}`)
+-- `Netto afname kosten (excl. btw)` (`statistic_id` => `zonneplan_one:energy_supply_delivery_costs_excl_tax_{connections_uuid}`)
+-- `Netto teruglevering vergoeding` (`statistic_id` => `zonneplan_one:energy_supply_production_compensation_{connections_uuid}`)
+-- `Netto teruglevering vergoeding (excl. btw)` (`statistic_id` => `zonneplan_one:energy_supply_production_compensation_excl_tax_{connections_uuid}`)
++- `Netto afname kosten` (`statistic_id` => `zonneplan_one:energy_supply_delivery_costs_{address_uuid}`)
++- `Netto afname kosten (excl. btw)` (`statistic_id` => `zonneplan_one:energy_supply_delivery_costs_excl_tax_{address_uuid}`)
++- `Netto teruglevering vergoeding` (`statistic_id` => `zonneplan_one:energy_supply_production_compensation_{address_uuid}`)
++- `Netto teruglevering vergoeding (excl. btw)` (`statistic_id` => `zonneplan_one:energy_supply_production_compensation_excl_tax_{address_uuid}`)
+ 
+-The compensation is positive here, unlike the `Net production costs today` sensors. Zonneplan only provides these costs per day, so the total of a day is stored at 00:00 of that day and they are only meaningful per day or longer, not per hour.
++Zonneplan only provides these costs per day, so the total of a day is stored at 00:00 of that day and they are only meaningful per day or longer, not per hour.
+ 
+ ## Using full forecast in graphs, tables and/or automations
+ 
+diff --git a/custom_components/zonneplan_one/__init__.py b/custom_components/zonneplan_one/__init__.py
+index 54ea86f..0a4a3aa 100644
+--- a/custom_components/zonneplan_one/__init__.py
++++ b/custom_components/zonneplan_one/__init__.py
+@@ -107,6 +107,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ZonneplanConfigEntry) ->
+     entry.runtime_data = account_coordinator
+ 
+     for address_group in account_coordinator.address_groups:
++        # The costs endpoint is address scoped, so only the first electricity connection gets it.
++        energy_supply_costs_added = False
+         for connection in address_group.get("connections") or []:
+             if len(connection["contracts"]) == 0:
+                 continue
+@@ -150,20 +152,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: ZonneplanConfigEntry) ->
+                     ),
+                 )
+ 
+-                if organization_uuid := address_group.get("organization_uuid"):
++                organization_uuid = address_group.get("organization_uuid")
++                if organization_uuid and not energy_supply_costs_added:
+                     account_coordinator.add_coordinator(
+                         connection["uuid"],
+                         ENERGY_SUPPLY_COSTS,
+                         EnergySupplyCostsDataUpdateCoordinator(
+                             hass,
+                             zonneplan_api,
++                            organization_uuid,
+                             address_group["address"]["id"],
+                             address_group["uuid"],
+-                            connection["uuid"],
+-                            organization_uuid,
+                         ),
+                     )
+-                else:
++                    energy_supply_costs_added = True
++                elif not organization_uuid:
+                     _LOGGER.info("Skipped ENERGY_SUPPLY_COSTS because the address group has no organization_uuid")
+ 
+             if GAS in contracts:
+diff --git a/custom_components/zonneplan_one/const.py b/custom_components/zonneplan_one/const.py
+index e6d0dea..c261e08 100644
+--- a/custom_components/zonneplan_one/const.py
++++ b/custom_components/zonneplan_one/const.py
+@@ -1275,16 +1275,15 @@ SENSOR_TYPES: dict[
+     },
+     ENERGY_SUPPLY_COSTS: {
+         # `usage_costs.electricity_costs` holds the contracted (battery filtered) costs,
+-        # matching the daily figure the Zonneplan app shows. Note production costs come
+-        # back negative here (revenue), unlike the measurement_groups meta used by the
+-        # month/year sensors, which reports the same revenue positive.
++        # matching the daily figure the Zonneplan app shows. Production costs come back
++        # negative (revenue); they are flipped to match the month/year sensors and statistics.
+         # No state_class: these miss the last update of the day, so they should not build
+         # long-term statistics. EnergySupplyCostsStatisticsService keeps the correct history.
+         "delivery_costs_today": ZonneplanSensorEntityDescription(
+             key="usage_costs.electricity_costs.delivery_costs.amount",
+             name="Net delivery costs today",
+             translation_key="delivery_costs_today",
+-            native_unit_of_measurement=CURRENCY_EURO,
++            native_unit_of_measurement="EUR",
+             device_class=SensorDeviceClass.MONETARY,
+             value_factor=0.0000001,
+             none_value_behaviour=NONE_IS_ZERO,
+@@ -1293,7 +1292,7 @@ SENSOR_TYPES: dict[
+             key="usage_costs.electricity_costs.delivery_costs_tax_excluded.amount",
+             name="Net delivery costs today (excl. tax)",
+             translation_key="delivery_costs_today_excl_tax",
+-            native_unit_of_measurement=CURRENCY_EURO,
++            native_unit_of_measurement="EUR",
+             device_class=SensorDeviceClass.MONETARY,
+             value_factor=0.0000001,
+             none_value_behaviour=NONE_IS_ZERO,
+@@ -1302,16 +1301,62 @@ SENSOR_TYPES: dict[
+             key="usage_costs.electricity_costs.production_costs.amount",
+             name="Net production costs today",
+             translation_key="production_costs_today",
+-            native_unit_of_measurement=CURRENCY_EURO,
++            native_unit_of_measurement="EUR",
+             device_class=SensorDeviceClass.MONETARY,
+-            value_factor=0.0000001,
++            value_factor=-0.0000001,
+             none_value_behaviour=NONE_IS_ZERO,
+         ),
+         "production_costs_excl_tax_today": ZonneplanSensorEntityDescription(
+             key="usage_costs.electricity_costs.production_costs_tax_excluded.amount",
+             name="Net production costs today (excl. tax)",
+             translation_key="production_costs_today_excl_tax",
+-            native_unit_of_measurement=CURRENCY_EURO,
++            native_unit_of_measurement="EUR",
++            device_class=SensorDeviceClass.MONETARY,
++            value_factor=-0.0000001,
++            none_value_behaviour=NONE_IS_ZERO,
++        ),
++        "net_electricity_costs_today": ZonneplanSensorEntityDescription(
++            key="usage_costs.electricity_costs.aggregate.electricity_usage_costs.amount",
++            name="Net electricity costs today",
++            translation_key="net_electricity_costs_today",
++            native_unit_of_measurement="EUR",
++            device_class=SensorDeviceClass.MONETARY,
++            value_factor=0.0000001,
++            none_value_behaviour=NONE_IS_ZERO,
++        ),
++        "net_electricity_costs_excl_tax_today": ZonneplanSensorEntityDescription(
++            key="usage_costs.electricity_costs.aggregate.electricity_usage_costs_tax_excluded.amount",
++            name="Net electricity costs today (excl. tax)",
++            translation_key="net_electricity_costs_today_excl_tax",
++            native_unit_of_measurement="EUR",
++            device_class=SensorDeviceClass.MONETARY,
++            value_factor=0.0000001,
++            none_value_behaviour=NONE_IS_ZERO,
++        ),
++        # Only added when the connection has that asset, see sensor.py. Kept in the sign of the API, not yet verified with a non-zero value.
++        "pv_flex_costs_today": ZonneplanSensorEntityDescription(
++            key="asset_costs.pv_system.aggregate.flex_costs.amount",
++            name="Solar panels flex costs today",
++            translation_key="pv_flex_costs_today",
++            native_unit_of_measurement="EUR",
++            device_class=SensorDeviceClass.MONETARY,
++            value_factor=0.0000001,
++            none_value_behaviour=NONE_IS_ZERO,
++        ),
++        "battery_flex_costs_today": ZonneplanSensorEntityDescription(
++            key="asset_costs.home_battery.aggregate.flex_costs.amount",
++            name="Home battery flex costs today",
++            translation_key="battery_flex_costs_today",
++            native_unit_of_measurement="EUR",
++            device_class=SensorDeviceClass.MONETARY,
++            value_factor=0.0000001,
++            none_value_behaviour=NONE_IS_ZERO,
++        ),
++        "charge_point_flex_costs_today": ZonneplanSensorEntityDescription(
++            key="asset_costs.charge_point.aggregate.flex_costs.amount",
++            name="Charge point flex costs today",
++            translation_key="charge_point_flex_costs_today",
++            native_unit_of_measurement="EUR",
+             device_class=SensorDeviceClass.MONETARY,
+             value_factor=0.0000001,
+             none_value_behaviour=NONE_IS_ZERO,
+diff --git a/custom_components/zonneplan_one/coordinators/energy_supply_costs_data_coordinator.py b/custom_components/zonneplan_one/coordinators/energy_supply_costs_data_coordinator.py
+index 86ef118..9a4b6e2 100644
+--- a/custom_components/zonneplan_one/coordinators/energy_supply_costs_data_coordinator.py
++++ b/custom_components/zonneplan_one/coordinators/energy_supply_costs_data_coordinator.py
+@@ -9,7 +9,6 @@ from homeassistant.helpers.debounce import Debouncer
+ 
+ from ..api import AsyncConfigEntryAuth
+ from ..const import DOMAIN
+-from ..zonneplan_api.types import ZonneplanContract
+ from .statistics import EnergySupplyCostsStatisticsService
+ from .zonneplan_data_update_coordinator import ZonneplanDataUpdateCoordinator
+ 
+@@ -21,7 +20,7 @@ class EnergySupplyCostsDataUpdateCoordinator(ZonneplanDataUpdateCoordinator):
+     Zonneplan energy supply costs data update coordinator.
+ 
+     Unlike the other coordinators this one is address scoped instead of connection
+-    scoped, and it asks for a single explicit day (today in the Zonneplan API time
++    scoped, so there is one per address, and it asks for a single explicit day (today in the Zonneplan API time
+     zone). These are the battery-filtered costs the app shows on its daily overview;
+     the `/electricity-home-consumption` payload only carries them per month/year.
+ 
+@@ -31,7 +30,6 @@ class EnergySupplyCostsDataUpdateCoordinator(ZonneplanDataUpdateCoordinator):
+ 
+     hass: HomeAssistant
+     api: AsyncConfigEntryAuth
+-    contract: ZonneplanContract
+     address_id: str
+     address_uuid: str
+     organization_uuid: str
+@@ -41,10 +39,9 @@ class EnergySupplyCostsDataUpdateCoordinator(ZonneplanDataUpdateCoordinator):
+         self,
+         hass: HomeAssistant,
+         api: AsyncConfigEntryAuth,
+-        address_id: str,
+-        address_uud: str,
+-        connection_uuid: str,
+         organization_uuid: str,
++        address_id: str,
++        address_uuid: str,
+     ) -> None:
+         """Initialize."""
+         super().__init__(
+@@ -57,15 +54,14 @@ class EnergySupplyCostsDataUpdateCoordinator(ZonneplanDataUpdateCoordinator):
+ 
+         self.api: AsyncConfigEntryAuth = api
+         self.address_id = address_id
+-        self.address_uuid = address_uud
+-        self.connection_uuid = connection_uuid
++        self.address_uuid = address_uuid
+         self.organization_uuid = organization_uuid
+         self._statistics_service = EnergySupplyCostsStatisticsService(
+             hass=self.hass,
+             api=self.api,
+             organization_uuid=self.organization_uuid,
+             address_id=self.address_id,
+-            connection_uuid=self.connection_uuid,
++            address_uuid=self.address_uuid,
+         )
+ 
+     async def _async_update_data(self) -> dict:
+diff --git a/custom_components/zonneplan_one/coordinators/statistics.py b/custom_components/zonneplan_one/coordinators/statistics.py
+index 3575bb9..e36bc74 100644
+--- a/custom_components/zonneplan_one/coordinators/statistics.py
++++ b/custom_components/zonneplan_one/coordinators/statistics.py
+@@ -47,7 +47,7 @@ class StatisticChannelConfig:
+     date_key: str
+     value_key: str | None
+     value_factor: float
+-    unit_class: str
++    unit_class: str | None
+     unit_of_measurement: str
+ 
+ 
+@@ -692,7 +692,7 @@ class EnergySupplyCostsStatisticsService(BaseZonneplanStatisticsService):
+         api: AsyncConfigEntryAuth,
+         organization_uuid: str,
+         address_id: str,
+-        connection_uuid: str,
++        address_uuid: str,
+     ) -> None:
+         super().__init__(
+             hass=hass,
+@@ -701,7 +701,7 @@ class EnergySupplyCostsStatisticsService(BaseZonneplanStatisticsService):
+         self.api = api
+         self.organization_uuid = organization_uuid
+         self.address_id = address_id
+-        statistic_suffix = connection_uuid.replace("-", "_")
++        statistic_suffix = address_uuid.replace("-", "_")
+ 
+         def channel(key: str, name: str, value_key: str, value_factor: float) -> StatisticChannelConfig:
+             return StatisticChannelConfig(
+@@ -715,8 +715,8 @@ class EnergySupplyCostsStatisticsService(BaseZonneplanStatisticsService):
+                 unit_of_measurement="EUR",
+             )
+ 
+-        # The API reports production as negative costs. Like the produced kWh statistic
+-        # these are stored positive, as that is what a compensation statistic should be.
++        # The API reports production as negative costs. Like the produced kWh statistic and the
++        # production costs sensors these are stored positive, as compensation.
+         self.channel_configs: tuple[StatisticChannelConfig, ...] = (
+             channel("delivery_costs", "Netto afname kosten", "delivery_costs", 0.0000001),
+             channel("delivery_costs_excl_tax", "Netto afname kosten (excl. btw)", "delivery_costs_tax_excluded", 0.0000001),
+@@ -740,7 +740,7 @@ class EnergySupplyCostsStatisticsService(BaseZonneplanStatisticsService):
+         _LOGGER.debug("Fetched energy supply costs for %s: has_data=%s", self._zonneplan_api_date_param(day), bool(costs))
+ 
+         # The response carries no date of its own, so stamp the day it covers.
+-        return {"date": start_of_day.isoformat(), **costs} if costs else None
++        return {**costs, "date": start_of_day.isoformat()} if costs else None
+ 
+     def _extract_measurements(self, payload: dict[str, Any], context: str) -> list[dict[str, Any]]:
+         costs = (payload or {}).get("usage_costs", {}).get("electricity_costs")
+diff --git a/custom_components/zonneplan_one/diagnostics.py b/custom_components/zonneplan_one/diagnostics.py
+index 05832f0..3f7cd16 100644
+--- a/custom_components/zonneplan_one/diagnostics.py
++++ b/custom_components/zonneplan_one/diagnostics.py
+@@ -1,5 +1,6 @@
+ from __future__ import annotations
+ 
++import re
+ from dataclasses import fields
+ from typing import TYPE_CHECKING, Any
+ 
+@@ -32,6 +33,14 @@ TO_REDACT = [
+ ]
+ 
+ 
++# The address scoped endpoints have the organization and address in their path.
++_ADDRESS_PATH = re.compile(r"organizations/[^/]+/addresses/[^/]+/")
++
++
++def _redact_paths(responses: dict[str, Any]) -> dict[str, Any]:
++    return {_ADDRESS_PATH.sub("organizations/**REDACTED**/addresses/**REDACTED**/", path): response for path, response in responses.items()}
++
++
+ async def async_get_config_entry_diagnostics(
+     hass: HomeAssistant,  # noqa: ARG001 Unused function argument: `hass`
+     entry: ZonneplanConfigEntry,
+@@ -50,6 +59,6 @@ async def async_get_config_entry_diagnostics(
+ 
+     return {
+         "account_data": async_redact_data(entry.runtime_data.data, TO_REDACT),
+-        "last_api_responses": async_redact_data(entry.runtime_data.api.diagnostics, TO_REDACT),
++        "last_api_responses": async_redact_data(_redact_paths(entry.runtime_data.api.diagnostics), TO_REDACT),
+         "coordinator_data": async_redact_data(coordinator_data, TO_REDACT),
+     }
+diff --git a/custom_components/zonneplan_one/sensor.py b/custom_components/zonneplan_one/sensor.py
+index e7e3d86..02f5d38 100644
+--- a/custom_components/zonneplan_one/sensor.py
++++ b/custom_components/zonneplan_one/sensor.py
+@@ -80,6 +80,14 @@ _LOGGER = logging.getLogger(__name__)
+ PARALLEL_UPDATES = 0
+ 
+ 
++# The connection coordinator that has to exist for the asset costs sensor of that asset.
++_ENERGY_SUPPLY_ASSET_SENSORS = {
++    "pv_flex_costs_today": PV_INSTALL,
++    "battery_flex_costs_today": BATTERY,
++    "charge_point_flex_costs_today": CHARGE_POINT,
++}
++
++
+ async def async_setup_entry(
+     hass: HomeAssistant,
+     entry: ZonneplanConfigEntry,
+@@ -164,6 +172,7 @@ async def async_setup_entry(
+                     SENSOR_TYPES[ENERGY_SUPPLY_COSTS][sensor_key],
+                 )
+                 for sensor_key in SENSOR_TYPES[ENERGY_SUPPLY_COSTS]
++                if sensor_key not in _ENERGY_SUPPLY_ASSET_SENSORS or getattr(connection, _ENERGY_SUPPLY_ASSET_SENSORS[sensor_key])
+             )
+ 
+         if connection.electricity_home_consumption:
+@@ -575,7 +584,7 @@ class ZonneplanEnergySupplyCostsSensor(ZonneplanSensor):
+     @property
+     def install_uuid(self) -> str:
+         """Return install ID."""
+-        return self._connection_uuid
++        return self.coordinator.address_uuid
+ 
+     @property
+     def device_info(self) -> DeviceInfo:
+diff --git a/custom_components/zonneplan_one/strings.json b/custom_components/zonneplan_one/strings.json
+index 7b20976..99b2c43 100644
+--- a/custom_components/zonneplan_one/strings.json
++++ b/custom_components/zonneplan_one/strings.json
+@@ -327,6 +327,18 @@
+       "delivery_costs_today": {
+         "name": "Net delivery costs today"
+       },
++      "net_electricity_costs_today": {
++        "name": "Net electricity costs today"
++      },
++      "pv_flex_costs_today": {
++        "name": "Solar panels flex costs today"
++      },
++      "battery_flex_costs_today": {
++        "name": "Home battery flex costs today"
++      },
++      "charge_point_flex_costs_today": {
++        "name": "Charge point flex costs today"
++      },
+       "delivery_costs_this_month": {
+         "name": "Net delivery costs this month"
+       },
+diff --git a/custom_components/zonneplan_one/translations/nl.json b/custom_components/zonneplan_one/translations/nl.json
+index bf394af..be6de0b 100644
+--- a/custom_components/zonneplan_one/translations/nl.json
++++ b/custom_components/zonneplan_one/translations/nl.json
+@@ -466,6 +466,21 @@
+       "delivery_costs_today_excl_tax": {
+         "name": "Netto afname vandaag (excl. btw)"
+       },
++      "net_electricity_costs_today": {
++        "name": "Netto stroomkosten vandaag"
++      },
++      "net_electricity_costs_today_excl_tax": {
++        "name": "Netto stroomkosten vandaag (excl. btw)"
++      },
++      "pv_flex_costs_today": {
++        "name": "Zonnepanelen flex kosten vandaag"
++      },
++      "battery_flex_costs_today": {
++        "name": "Thuisbatterij flex kosten vandaag"
++      },
++      "charge_point_flex_costs_today": {
++        "name": "Laadpaal flex kosten vandaag"
++      },
+       "delivery_costs_this_month": {
+         "name": "Netto afname deze maand"
+       },
+@@ -487,7 +502,7 @@
+       "production_costs_this_month": {
+         "name": "Netto teruggeleverd deze maand"
+       },
+-      "production_costs_this_monthexcl_tax": {
++      "production_costs_this_month_excl_tax": {
+         "name": "Netto teruggeleverd deze maand (excl. btw)"
+       },
+       "production_costs_this_year": {
+diff --git a/tests/README.md b/tests/README.md
+index aaa5b0a..82a7620 100644
+--- a/tests/README.md
++++ b/tests/README.md
+@@ -25,4 +25,6 @@ The price charts were captured on 2026-11-08. `price_chart` in `common.py` moves
+ 
+ The `statistics_*_midnight.json` and `statistics_gas_hours_at_four.json` fixtures are the hourly charts of 2026-11-12, captured during the night after it: electricity at 23:57 and 00:22, gas at 00:22 and 03:57. They show how the last hours of a day arrive: electricity is final around 00:10, gas hours arrive about two hours late.
+ 
++The `energy_supply_costs_*.json` fixtures are `energy-supply/costs` responses of a PV and gas connection without a battery: `day` is the final response of 2026-12-04, `today` the running response of 2026-12-05 at 16:48.
++
+ A diagnostics download holds the latest response of each endpoint under `last_api_responses`. To use one, keep the download itself out of the raw directory (for example in a `diagnostics/` subdirectory) and save the responses you need from it as separate raw files.
+diff --git a/tests/common.py b/tests/common.py
+index efaab98..2afa6af 100644
+--- a/tests/common.py
++++ b/tests/common.py
+@@ -29,6 +29,10 @@ CONNECTION_UUID = "00000000-0000-4000-8000-000000000019"
+ BATTERY_UUID = "00000000-0000-4000-8000-000000000029"
+ CHARGE_POINT_UUID = "00000000-0000-4000-8000-000000000027"
+ CONNECTION_FIXTURES = sorted(path.name for path in FIXTURE_DIR.glob("connection*.json"))
++ORGANIZATION_UUID = "organization"
++ADDRESS_ID = "address"
++ADDRESS_UUID = "address-group"
++ENERGY_SUPPLY_COSTS_URL = re.compile(rf"{API}/api/organizations/{ORGANIZATION_UUID}/addresses/{ADDRESS_ID}/energy-supply/costs\?")
+ 
+ 
+ def load_fixture(name: str) -> Any:
+@@ -48,7 +52,9 @@ def accounts_from_connections(connections: dict[str, dict[str, Any]]) -> dict[st
+         "user_account": {"uuid": "account", "email": "user@example.com"},
+         "address_groups": [
+             {
+-                "uuid": "address-group",
++                "uuid": ADDRESS_UUID,
++                "organization_uuid": ORGANIZATION_UUID,
++                "address": {"id": ADDRESS_ID},
+                 "connections": [
+                     {
+                         "uuid": connection_uuid,
+@@ -97,6 +103,22 @@ def battery_chart(measured_at: datetime) -> list[dict[str, Any]]:
+     ]
+ 
+ 
++def energy_supply_costs(name: str = "energy_supply_costs_day.json", *, delivery: int | None = None, production: int | None = None) -> dict[str, Any]:
++    """
++    Return a captured `energy-supply/costs` response, optionally with other incl. tax electricity amounts.
++
++    `energy_supply_costs_day.json` is the final response of 2026-12-04, `energy_supply_costs_today.json`
++    the running response of 2026-12-05 at 16:48. The response holds no date of its own.
++    """
++    data = load_fixture(name)["data"]
++    costs = data["usage_costs"]["electricity_costs"]
++    if delivery is not None:
++        costs["delivery_costs"]["amount"] = delivery
++    if production is not None:
++        costs["production_costs"]["amount"] = production
++    return data
++
++
+ def mock_connection(aioclient_mock: AiohttpClientMocker, connection_uuid: str, connection: dict[str, Any], now: datetime) -> None:
+     """Register every endpoint the coordinators of one connection call."""
+     base = f"{API}/connections/{connection_uuid}"
+@@ -134,6 +156,7 @@ def mock_api(aioclient_mock: AiohttpClientMocker, connections: dict[str, dict[st
+     aioclient_mock.get(f"{charts}/electricity-hourly", json={"data": price_chart("prices_electricity_hourly.json", now)})
+     aioclient_mock.get(f"{charts}/electricity-quarter-hourly", json={"data": price_chart("prices_electricity_quarter_hourly.json", now)})
+     aioclient_mock.get(f"{charts}/gas-daily", json={"data": price_chart("prices_gas_daily.json", now)})
++    aioclient_mock.get(ENERGY_SUPPLY_COSTS_URL, json={"data": energy_supply_costs()})
+ 
+     for connection_uuid, connection in connections.items():
+         mock_connection(aioclient_mock, connection_uuid, connection, now)
+diff --git a/tests/fixtures/energy_supply_costs_day.json b/tests/fixtures/energy_supply_costs_day.json
+new file mode 100644
+index 0000000..8f09954
+--- /dev/null
++++ b/tests/fixtures/energy_supply_costs_day.json
+@@ -0,0 +1,184 @@
++{
++  "data": {
++    "usage_costs": {
++      "electricity_costs": {
++        "delivery_volume": {
++          "wh": 16405
++        },
++        "delivery_measured_volume": {
++          "wh": 16405
++        },
++        "contracted_delivery_volume": {
++          "wh": 16405
++        },
++        "delivery_costs": {
++          "amount": 127395811
++        },
++        "delivery_costs_tax_excluded": {
++          "amount": 109211180
++        },
++        "delivery_measured_costs_tax_excluded": {
++          "amount": 109211180
++        },
++        "production_volume": {
++          "wh": 184
++        },
++        "production_measured_volume": {
++          "wh": 184
++        },
++        "contracted_production_volume": {
++          "wh": 184
++        },
++        "production_costs": {
++          "amount": -1602046
++        },
++        "production_costs_tax_excluded": {
++          "amount": -1398086
++        },
++        "production_measured_costs_tax_excluded": {
++          "amount": -1398086
++        },
++        "aggregate": {
++          "electricity_usage_costs": {
++            "amount": 125793765
++          },
++          "electricity_usage_costs_tax_excluded": {
++            "amount": 107813094
++          },
++          "average_delivery_costs_per_kwh": {
++            "amount": 7765670
++          },
++          "average_delivery_costs_tax_excluded_per_kwh": {
++            "amount": 6657189
++          },
++          "average_production_costs_per_kwh": {
++            "amount": -8706772
++          },
++          "average_production_costs_tax_excluded_per_kwh": {
++            "amount": -7598293
++          },
++          "net_volume": {
++            "wh": 16221
++          }
++        }
++      },
++      "gas_costs": {
++        "gas_delivery_costs": {
++          "amount": 74628791
++        },
++        "gas_delivery_costs_tax_excluded": {
++          "amount": 44626545
++        },
++        "gas_delivery_volume": {
++          "dm3": 4128
++        },
++        "contracted_gas_delivery_volume": {
++          "dm3": 4128
++        },
++        "aggregate": {
++          "gas_usage_costs": {
++            "amount": 74628791
++          },
++          "average_gas_usage_costs_per_m3": {
++            "amount": 18078680
++          }
++        }
++      },
++      "aggregate": {
++        "energy_supply_usage_costs": {
++          "amount": 200422556
++        },
++        "energy_supply_usage_costs_electricity_tax_excluded": {
++          "amount": 182441885
++        }
++      }
++    },
++    "asset_costs": {
++      "home_battery": {
++        "costs": [],
++        "aggregate": {
++          "flex_costs": {
++            "amount": 0
++          }
++        }
++      },
++      "pv_system": {
++        "costs": [
++          {
++            "flex_costs": {
++              "amount": 0
++            }
++          }
++        ],
++        "aggregate": {
++          "flex_costs": {
++            "amount": 0
++          }
++        }
++      },
++      "charge_point": {
++        "costs": [],
++        "aggregate": {
++          "flex_costs": {
++            "amount": 0
++          }
++        }
++      },
++      "aggregate": {
++        "flex_costs": {
++          "amount": 0
++        }
++      }
++    },
++    "handling_costs": {
++      "electricity": {
++        "energy_tax_refund_costs": {
++          "amount": 0
++        },
++        "grid_operator_costs": {
++          "amount": 0
++        },
++        "standing_charge_costs": {
++          "amount": 0
++        },
++        "aggregate": {
++          "handling_costs": {
++            "amount": 0
++          }
++        }
++      },
++      "gas": {
++        "grid_operator_costs": {
++          "amount": 0
++        },
++        "standing_charge_costs": {
++          "amount": 0
++        },
++        "aggregate": {
++          "handling_costs": {
++            "amount": 0
++          }
++        }
++      },
++      "aggregate": {
++        "handling_costs": {
++          "amount": 0
++        }
++      }
++    },
++    "total_costs": {
++      "energy_usage_costs": {
++        "amount": 200422556
++      },
++      "flextricity_costs": {
++        "amount": 125793765
++      },
++      "average_flextricity_costs_per_kwh": {
++        "amount": 7754994
++      },
++      "total_energy_costs": {
++        "amount": 200422556
++      }
++    }
++  }
++}
+diff --git a/tests/fixtures/energy_supply_costs_today.json b/tests/fixtures/energy_supply_costs_today.json
+new file mode 100644
+index 0000000..a98c39c
+--- /dev/null
++++ b/tests/fixtures/energy_supply_costs_today.json
+@@ -0,0 +1,184 @@
++{
++  "data": {
++    "usage_costs": {
++      "electricity_costs": {
++        "delivery_volume": {
++          "wh": 9830
++        },
++        "delivery_measured_volume": {
++          "wh": 9830
++        },
++        "contracted_delivery_volume": {
++          "wh": 9830
++        },
++        "delivery_costs": {
++          "amount": 43255789
++        },
++        "delivery_costs_tax_excluded": {
++          "amount": 32359421
++        },
++        "delivery_measured_costs_tax_excluded": {
++          "amount": 32359421
++        },
++        "production_volume": {
++          "wh": 0
++        },
++        "production_measured_volume": {
++          "wh": 0
++        },
++        "contracted_production_volume": {
++          "wh": 0
++        },
++        "production_costs": {
++          "amount": 0
++        },
++        "production_costs_tax_excluded": {
++          "amount": 0
++        },
++        "production_measured_costs_tax_excluded": {
++          "amount": 0
++        },
++        "aggregate": {
++          "electricity_usage_costs": {
++            "amount": 43255789
++          },
++          "electricity_usage_costs_tax_excluded": {
++            "amount": 32359421
++          },
++          "average_delivery_costs_per_kwh": {
++            "amount": 4400385
++          },
++          "average_delivery_costs_tax_excluded_per_kwh": {
++            "amount": 3291904
++          },
++          "average_production_costs_per_kwh": {
++            "amount": 0
++          },
++          "average_production_costs_tax_excluded_per_kwh": {
++            "amount": 0
++          },
++          "net_volume": {
++            "wh": 9830
++          }
++        }
++      },
++      "gas_costs": {
++        "gas_delivery_costs": {
++          "amount": 53522844
++        },
++        "gas_delivery_costs_tax_excluded": {
++          "amount": 31500846
++        },
++        "gas_delivery_volume": {
++          "dm3": 3030
++        },
++        "contracted_gas_delivery_volume": {
++          "dm3": 3030
++        },
++        "aggregate": {
++          "gas_usage_costs": {
++            "amount": 53522844
++          },
++          "average_gas_usage_costs_per_m3": {
++            "amount": 17664305
++          }
++        }
++      },
++      "aggregate": {
++        "energy_supply_usage_costs": {
++          "amount": 96778633
++        },
++        "energy_supply_usage_costs_electricity_tax_excluded": {
++          "amount": 85882265
++        }
++      }
++    },
++    "asset_costs": {
++      "home_battery": {
++        "costs": [],
++        "aggregate": {
++          "flex_costs": {
++            "amount": 0
++          }
++        }
++      },
++      "pv_system": {
++        "costs": [
++          {
++            "flex_costs": {
++              "amount": 0
++            }
++          }
++        ],
++        "aggregate": {
++          "flex_costs": {
++            "amount": 0
++          }
++        }
++      },
++      "charge_point": {
++        "costs": [],
++        "aggregate": {
++          "flex_costs": {
++            "amount": 0
++          }
++        }
++      },
++      "aggregate": {
++        "flex_costs": {
++          "amount": 0
++        }
++      }
++    },
++    "handling_costs": {
++      "electricity": {
++        "energy_tax_refund_costs": {
++          "amount": 0
++        },
++        "grid_operator_costs": {
++          "amount": 0
++        },
++        "standing_charge_costs": {
++          "amount": 0
++        },
++        "aggregate": {
++          "handling_costs": {
++            "amount": 0
++          }
++        }
++      },
++      "gas": {
++        "grid_operator_costs": {
++          "amount": 0
++        },
++        "standing_charge_costs": {
++          "amount": 0
++        },
++        "aggregate": {
++          "handling_costs": {
++            "amount": 0
++          }
++        }
++      },
++      "aggregate": {
++        "handling_costs": {
++          "amount": 0
++        }
++      }
++    },
++    "total_costs": {
++      "energy_usage_costs": {
++        "amount": 96778633
++      },
++      "flextricity_costs": {
++        "amount": 43255789
++      },
++      "average_flextricity_costs_per_kwh": {
++        "amount": 4400385
++      },
++      "total_energy_costs": {
++        "amount": 96778633
++      }
++    }
++  }
++}
+diff --git a/tests/test_coordinators.py b/tests/test_coordinators.py
+index 01a1782..7005675 100644
+--- a/tests/test_coordinators.py
++++ b/tests/test_coordinators.py
+@@ -15,7 +15,7 @@ from custom_components.zonneplan_one.const import GAS_NEXT_PRICE_HOUR, _get_gas_
+ from custom_components.zonneplan_one.coordinators.account_data_coordinator import ConnectionCoordinators
+ from custom_components.zonneplan_one.coordinators.battery_charts_data_coordinator import _parse_day_chart, _parse_month_chart
+ 
+-from .common import API, BATTERY_UUID, CHARGE_POINT_UUID, CONNECTION_UUID, entity_id_for, load_fixture, mock_api, refresh_coordinators
++from .common import API, BATTERY_UUID, CHARGE_POINT_UUID, CONNECTION_UUID, ENERGY_SUPPLY_COSTS_URL, entity_id_for, load_fixture, mock_api, refresh_coordinators
+ from .conftest import NOW
+ 
+ GAS_UUID = "gas-contract"
+@@ -33,6 +33,7 @@ ENDPOINTS = {
+     "home_battery_installation": f"{CONNECTION_API}/home-battery-installation/{BATTERY_UUID}$",
+     "battery_control": f"{API}/api/contracts/{BATTERY_UUID}/home-battery/control-mode",
+     "battery_charts": f"{API}/contracts/{BATTERY_UUID}/home_battery_installation/charts/",
++    "energy_supply_costs": ENERGY_SUPPLY_COSTS_URL.pattern,
+ }
+ 
+ 
+diff --git a/tests/test_diagnostics.py b/tests/test_diagnostics.py
+index 3b6e170..78ab8aa 100644
+--- a/tests/test_diagnostics.py
++++ b/tests/test_diagnostics.py
+@@ -10,7 +10,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
+ from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
+ 
+ from custom_components.zonneplan_one.const import DOMAIN
+-from custom_components.zonneplan_one.diagnostics import async_get_config_entry_diagnostics
++from custom_components.zonneplan_one.diagnostics import _redact_paths, async_get_config_entry_diagnostics
+ 
+ from .common import accounts_from_connections, mock_api
+ from .conftest import NOW
+@@ -31,7 +31,7 @@ async def diagnostics(
+ ) -> str:
+     accounts = accounts_from_connections(connections)
+     group = accounts["address_groups"][0]
+-    group["address"] = {"street": STREET}
++    group["address"] |= {"street": STREET}
+     for connection in group["connections"]:
+         connection["ean"] = EAN
+         for contract in connection["contracts"]:
+@@ -68,3 +68,15 @@ async def test_personal_data_is_redacted(diagnostics: str, value: str) -> None:
+     # Not `assert value not in diagnostics`: pytest would diff the whole dump on failure, which takes minutes.
+     leaked = value in diagnostics
+     assert not leaked
++
++
++def test_organization_and_address_are_redacted_from_request_paths() -> None:
++    responses = {
++        "api/organizations/organization-99/addresses/12345/energy-supply/costs?start_date=2025-12-22&end_date=2025-12-22": {"data": {}},
++        "user-accounts/me": {"data": {}},
++    }
++
++    assert list(_redact_paths(responses)) == [
++        "api/organizations/**REDACTED**/addresses/**REDACTED**/energy-supply/costs?start_date=2025-12-22&end_date=2025-12-22",
++        "user-accounts/me",
++    ]
+diff --git a/tests/test_energy_supply_costs.py b/tests/test_energy_supply_costs.py
+new file mode 100644
+index 0000000..a13c5d4
+--- /dev/null
++++ b/tests/test_energy_supply_costs.py
+@@ -0,0 +1,302 @@
++"""Tests for the daily energy supply costs: the request, the statistics and the sensors of today."""
++
++import copy
++from collections.abc import Generator
++from datetime import UTC, date, datetime, timedelta
++from typing import Any
++from unittest.mock import AsyncMock, MagicMock, patch
++
++import pytest
++from homeassistant.components.recorder import get_instance
++from homeassistant.components.recorder.statistics import statistics_during_period
++from homeassistant.core import HomeAssistant
++from homeassistant.helpers import entity_registry as er
++from homeassistant.setup import async_setup_component
++from pytest_homeassistant_custom_component.common import MockConfigEntry
++from pytest_homeassistant_custom_component.components.recorder.common import async_wait_recording_done
++from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
++
++from custom_components.zonneplan_one.const import DOMAIN, ZONNEPLAN_API_TIME_ZONE
++from custom_components.zonneplan_one.coordinators.statistics import EnergySupplyCostsStatisticsService, StatisticChannelState
++
++from .common import (
++    ADDRESS_ID,
++    ADDRESS_UUID,
++    CONNECTION_UUID,
++    ENERGY_SUPPLY_COSTS_URL,
++    ORGANIZATION_UUID,
++    accounts_from_connections,
++    energy_supply_costs,
++    entity_id_for,
++    mock_api,
++    refresh_coordinators,
++)
++from .conftest import NOW
++
++MODULE = "custom_components.zonneplan_one.coordinators.statistics"
++SUFFIX = ADDRESS_UUID.replace("-", "_")
++DELIVERY = f"{DOMAIN}:energy_supply_delivery_costs_{SUFFIX}"
++DELIVERY_EXCL_TAX = f"{DOMAIN}:energy_supply_delivery_costs_excl_tax_{SUFFIX}"
++COMPENSATION = f"{DOMAIN}:energy_supply_production_compensation_{SUFFIX}"
++COMPENSATION_EXCL_TAX = f"{DOMAIN}:energy_supply_production_compensation_excl_tax_{SUFFIX}"
++TODAY = NOW.astimezone(ZONNEPLAN_API_TIME_ZONE).replace(hour=0, minute=0, second=0, microsecond=0)
++YESTERDAY = TODAY - timedelta(days=1)
++
++
++def _stamped(day: datetime, name: str = "energy_supply_costs_day.json", **amounts: int) -> dict[str, Any]:
++    """Return the payload as the statistics service sees it: with the day it covers."""
++    return {**energy_supply_costs(name, **amounts), "date": day.isoformat()}
++
++
++def _api_days(api: MagicMock, days: dict[datetime, dict[str, Any]]) -> None:
++    """Answer the costs of each given day, and zero costs for any other day."""
++    payloads = {day.date(): payload for day, payload in days.items()}
++
++    async def get(_organization: str, _address: str, start_date: date, _end_date: date, **_: Any) -> dict[str, Any]:
++        return payloads.get(start_date, energy_supply_costs(delivery=0, production=0))
++
++    api.async_get_energy_supply_costs.side_effect = get
++
++
++def _requested_days(api: MagicMock) -> list[str]:
++    return [call.args[2].isoformat() for call in api.async_get_energy_supply_costs.call_args_list]
++
++
++def _states(
++    service: EnergySupplyCostsStatisticsService, last_time: datetime, *, total_sum: float = 0.0, last_value: float | None = None
++) -> dict[str, StatisticChannelState]:
++    return {
++        config.key: StatisticChannelState(config=config, last_time=last_time, total_sum=total_sum, last_state_value=last_value)
++        for config in service.channel_configs
++    }
++
++
++def _rows(states: dict[str, StatisticChannelState], key: str) -> list[tuple[datetime, float, float]]:
++    return [(row["start"], pytest.approx(row["state"]), pytest.approx(row["sum"])) for row in states[key].pending]
++
++
++async def _stored_rows(hass: HomeAssistant, statistic_id: str, start: datetime) -> list[tuple[float, float, float]]:
++    await async_wait_recording_done(hass)
++    stats = await get_instance(hass).async_add_executor_job(statistics_during_period, hass, start, None, {statistic_id}, "hour", None, {"sum", "state"})
++    return [(row["start"], pytest.approx(row["state"]), pytest.approx(row["sum"])) for row in stats.get(statistic_id, [])]
++
++
++@pytest.fixture
++def api() -> MagicMock:
++    api = MagicMock()
++    api.async_get_energy_supply_costs = AsyncMock(return_value=energy_supply_costs(delivery=0, production=0))
++    return api
++
++
++@pytest.fixture
++def service(hass: HomeAssistant, api: MagicMock) -> EnergySupplyCostsStatisticsService:
++    return EnergySupplyCostsStatisticsService(hass, api, ORGANIZATION_UUID, ADDRESS_ID, ADDRESS_UUID)
++
++
++@pytest.fixture
++def added_statistics() -> Generator[MagicMock]:
++    with patch(f"{MODULE}.async_add_external_statistics") as mock:
++        yield mock
++
++
++async def test_today_is_requested_as_a_single_day_in_the_api_time_zone(service: EnergySupplyCostsStatisticsService, api: MagicMock, freezer: Any) -> None:
++    # 23:30 UTC is already the next day in the Netherlands.
++    freezer.move_to(datetime(2025, 12, 21, 23, 30, tzinfo=UTC))
++
++    payload = await service.async_fetch_today()
++
++    api.async_get_energy_supply_costs.assert_awaited_once_with(ORGANIZATION_UUID, ADDRESS_ID, date(2025, 12, 22), date(2025, 12, 22), ignore_etag=False)
++    assert datetime.fromisoformat(payload["date"]) == datetime(2025, 12, 22, tzinfo=ZONNEPLAN_API_TIME_ZONE)
++
++
++async def test_unchanged_costs_return_nothing(service: EnergySupplyCostsStatisticsService, api: MagicMock) -> None:
++    api.async_get_energy_supply_costs.return_value = None
++
++    assert await service.async_fetch_today() is None
++
++
++def test_a_day_is_one_statistic_at_the_start_of_the_day_with_positive_compensation(service: EnergySupplyCostsStatisticsService) -> None:
++    states = _states(service, YESTERDAY)
++
++    service._ingest_measurements(service._extract_measurements(_stamped(TODAY), "test"), states)
++
++    assert _rows(states, "delivery_costs") == [(TODAY, 12.7395811, 12.7395811)]
++    assert _rows(states, "delivery_costs_excl_tax") == [(TODAY, 10.921118, 10.921118)]
++    assert _rows(states, "production_compensation") == [(TODAY, 0.1602046, 0.1602046)]
++    assert _rows(states, "production_compensation_excl_tax") == [(TODAY, 0.1398086, 0.1398086)]
++
++
++def test_a_later_update_of_the_same_day_only_adds_the_difference(service: EnergySupplyCostsStatisticsService) -> None:
++    states = _states(service, TODAY, total_sum=10.0, last_value=0.5)
++
++    service._ingest_measurements(service._extract_measurements(_stamped(TODAY, delivery=6000000), "test"), states)
++
++    assert _rows(states, "delivery_costs") == [(TODAY, 0.6, 10.1)]
++
++
++def test_a_missing_amount_only_skips_that_statistic(service: EnergySupplyCostsStatisticsService) -> None:
++    payload = _stamped(TODAY)
++    del payload["usage_costs"]["electricity_costs"]["production_costs"]
++    states = _states(service, YESTERDAY)
++
++    service._ingest_measurements(service._extract_measurements(payload, "test"), states)
++
++    assert states["production_compensation"].pending == []
++    assert _rows(states, "delivery_costs") == [(TODAY, 12.7395811, 12.7395811)]
++
++
++@pytest.mark.parametrize(
++    "payload",
++    [
++        pytest.param({}, id="empty"),
++        pytest.param({"date": TODAY.isoformat()}, id="no_usage_costs"),
++        pytest.param({"date": TODAY.isoformat(), "usage_costs": {"electricity_costs": None}}, id="no_electricity_costs"),
++    ],
++)
++def test_payload_without_electricity_costs_has_no_measurements(service: EnergySupplyCostsStatisticsService, payload: dict[str, Any]) -> None:
++    assert service._extract_measurements(payload, "test") == []
++
++
++def test_statistics_are_in_euro_without_a_unit_class(service: EnergySupplyCostsStatisticsService, added_statistics: MagicMock) -> None:
++    states = _states(service, YESTERDAY)
++    service._ingest_measurements(service._extract_measurements(_stamped(TODAY), "test"), states)
++
++    service._flush_pending(states)
++
++    metadata = {call.args[1]["statistic_id"]: call.args[1] for call in added_statistics.call_args_list}
++    assert set(metadata) == {DELIVERY, DELIVERY_EXCL_TAX, COMPENSATION, COMPENSATION_EXCL_TAX}
++    assert {(meta["unit_of_measurement"], meta["unit_class"], meta["has_sum"]) for meta in metadata.values()} == {("EUR", None, True)}
++
++
++async def test_first_run_stores_every_day_since_the_first_of_the_month(
++    hass: HomeAssistant, service: EnergySupplyCostsStatisticsService, api: MagicMock
++) -> None:
++    _api_days(api, {YESTERDAY: energy_supply_costs(delivery=2000000, production=-1000000)})
++
++    await service.process_payload(_stamped(TODAY, delivery=1000000, production=0))
++
++    assert _requested_days(api) == [f"2025-12-{day:02d}" for day in range(1, 22)]
++    rows = await _stored_rows(hass, DELIVERY, TODAY - timedelta(days=30))
++    assert len(rows) == 22  # noqa: PLR2004
++    assert rows[0][0] == datetime(2025, 12, 1, tzinfo=ZONNEPLAN_API_TIME_ZONE).timestamp()
++    assert rows[-2:] == [(YESTERDAY.timestamp(), 0.2, 0.2), (TODAY.timestamp(), 0.1, 0.3)]
++    assert (await _stored_rows(hass, COMPENSATION, YESTERDAY))[0] == (YESTERDAY.timestamp(), 0.1, 0.1)
++
++
++async def test_the_final_costs_of_yesterday_are_stored_after_midnight(
++    hass: HomeAssistant, service: EnergySupplyCostsStatisticsService, api: MagicMock, freezer: Any
++) -> None:
++    """
++    The reason these costs are statistics: the last update of a day only arrives after midnight.
++
++    A sensor of today has moved on to the new day by then, the refetch of yesterday corrects its statistic.
++    """
++    freezer.move_to(TODAY - timedelta(minutes=5))
++    await service.process_payload(_stamped(YESTERDAY, "energy_supply_costs_today.json"))
++    assert (await _stored_rows(hass, DELIVERY, YESTERDAY)) == [(YESTERDAY.timestamp(), 4.3255789, 4.3255789)]
++
++    _api_days(api, {YESTERDAY: energy_supply_costs()})
++    freezer.move_to(TODAY + timedelta(minutes=25))
++    await service.process_payload(_stamped(TODAY, delivery=100000))
++
++    assert (await _stored_rows(hass, DELIVERY, YESTERDAY)) == [(YESTERDAY.timestamp(), 12.7395811, 12.7395811), (TODAY.timestamp(), 0.01, 12.7495811)]
++
++
++@pytest.mark.usefixtures("entity_registry_enabled_by_default")
++async def test_sensors_show_the_running_costs_of_today(hass: HomeAssistant, setup_integration: MockConfigEntry) -> None:
++    await refresh_coordinators(hass, setup_integration)
++
++    def state(key: str) -> float:
++        return float(hass.states.get(entity_id_for(hass, "sensor", f"{ADDRESS_UUID}_{key}")).state)
++
++    # The API reports production as negative costs, the sensors show it positive like the month/year sensors.
++    assert state("delivery_costs_today") == pytest.approx(12.7395811)
++    assert state("delivery_costs_excl_tax_today") == pytest.approx(10.921118)
++    assert state("production_costs_today") == pytest.approx(0.1602046)
++    assert state("production_costs_excl_tax_today") == pytest.approx(0.1398086)
++    assert state("net_electricity_costs_today") == pytest.approx(12.5793765)
++    assert state("net_electricity_costs_excl_tax_today") == pytest.approx(10.7813094)
++
++
++@pytest.mark.usefixtures("entity_registry_enabled_by_default")
++async def test_flex_costs_sensors_only_exist_for_the_assets_of_the_connection(
++    hass: HomeAssistant,
++    aioclient_mock: AiohttpClientMocker,
++    config_entry: MockConfigEntry,
++    connections: dict[str, dict[str, Any]],
++) -> None:
++    payload = energy_supply_costs()
++    for asset, amount in (("pv_system", 1000000), ("home_battery", -2000000), ("charge_point", 3000000)):
++        payload["asset_costs"][asset]["aggregate"]["flex_costs"]["amount"] = amount
++    # Registered first, so it wins over the default response of mock_api.
++    aioclient_mock.get(ENERGY_SUPPLY_COSTS_URL, json={"data": payload})
++    mock_api(aioclient_mock, connections, NOW)
++    config_entry.add_to_hass(hass)
++    assert await async_setup_component(hass, DOMAIN, {})
++    await hass.async_block_till_done()
++    await refresh_coordinators(hass, config_entry)
++
++    def state(key: str) -> float:
++        return float(hass.states.get(entity_id_for(hass, "sensor", f"{ADDRESS_UUID}_{key}")).state)
++
++    # The default connection has a battery and a charge point, but no solar panels.
++    assert state("battery_flex_costs_today") == pytest.approx(-0.2)
++    assert state("charge_point_flex_costs_today") == pytest.approx(0.3)
++    assert er.async_get(hass).async_get_entity_id("sensor", DOMAIN, f"{ADDRESS_UUID}_pv_flex_costs_today") is None
++
++
++async def test_costs_are_not_fetched_while_the_sensors_are_disabled(
++    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, setup_integration: MockConfigEntry
++) -> None:
++    """By design: only endpoints with an enabled sensor are called, which also keeps the statistics empty."""
++    await hass.async_block_till_done()
++
++    assert setup_integration.runtime_data.coordinators[CONNECTION_UUID].energy_supply_costs.data is None
++    assert not any(ENERGY_SUPPLY_COSTS_URL.match(str(url)) for _, url, _, _ in aioclient_mock.mock_calls)
++    assert await _stored_rows(hass, DELIVERY, YESTERDAY) == []
++
++
++@pytest.mark.usefixtures("entity_registry_enabled_by_default")
++async def test_an_address_with_two_electricity_connections_fetches_its_costs_once(
++    hass: HomeAssistant,
++    aioclient_mock: AiohttpClientMocker,
++    config_entry: MockConfigEntry,
++    connections: dict[str, dict[str, Any]],
++) -> None:
++    connections["second-connection"] = {"electricity": copy.deepcopy(connections[CONNECTION_UUID]["electricity"])}
++    mock_api(aioclient_mock, connections, NOW)
++    config_entry.add_to_hass(hass)
++
++    assert await async_setup_component(hass, DOMAIN, {})
++    await hass.async_block_till_done()
++
++    coordinators = config_entry.runtime_data.coordinators
++    assert [uuid for uuid, connection in coordinators.items() if connection.energy_supply_costs] == [CONNECTION_UUID]
++    assert entity_id_for(hass, "sensor", f"{ADDRESS_UUID}_delivery_costs_today") == "sensor.zonneplan_delivery_costs_today"
++
++
++async def test_no_costs_without_an_organization(
++    hass: HomeAssistant,
++    aioclient_mock: AiohttpClientMocker,
++    config_entry: MockConfigEntry,
++    connections: dict[str, dict[str, Any]],
++) -> None:
++    accounts = accounts_from_connections(connections)
++    del accounts["address_groups"][0]["organization_uuid"]
++    mock_api(aioclient_mock, connections, NOW, accounts)
++    config_entry.add_to_hass(hass)
++
++    assert await async_setup_component(hass, DOMAIN, {})
++    await hass.async_block_till_done()
++
++    assert config_entry.runtime_data.coordinators[CONNECTION_UUID].energy_supply_costs is None
++    assert not any(ENERGY_SUPPLY_COSTS_URL.match(str(url)) for _, url, _, _ in aioclient_mock.mock_calls)
++
++
++@pytest.mark.usefixtures("setup_integration")
++async def test_fetch_statistics_action_stores_the_costs(hass: HomeAssistant) -> None:
++    await hass.services.async_call(DOMAIN, "fetch_statistics", {"endpoint": "energy_supply_costs", "start_date": "2025-12-21"}, blocking=True)
++    await hass.async_block_till_done()
++
++    assert await _stored_rows(hass, DELIVERY, YESTERDAY) == [(YESTERDAY.timestamp(), 12.7395811, 12.7395811), (TODAY.timestamp(), 12.7395811, 25.4791622)]
++    assert (await _stored_rows(hass, COMPENSATION, YESTERDAY))[-1] == (TODAY.timestamp(), 0.1602046, 0.3204092)
