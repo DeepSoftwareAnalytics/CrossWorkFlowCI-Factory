@@ -1,0 +1,379 @@
+diff --git a/docs/mcp-2-threat-coverage.md b/docs/mcp-2-threat-coverage.md
+index f7645db..723fdec 100644
+--- a/docs/mcp-2-threat-coverage.md
++++ b/docs/mcp-2-threat-coverage.md
+@@ -11,7 +11,7 @@ dereferences schema URLs or invokes tools during these checks.
+ | Extensions and Tasks | Discovery and tools work with MCP 2.0; no extension allowlist or Tasks verdict is emitted. | Whether task results are scoped, expire, time out, and resist replay across clients. |
+ | Elicitation | Existing static source and text analyzers may identify suspicious wording; the scanner does not initiate elicitation. | Whether `InputRequiredResult` asks for credentials or uses urgency during an actual tool workflow. |
+ | MCP Apps | Resource scans can inspect declared resources as text. There is no app-rendering or browser sandbox verdict. | Script execution, cross-origin access, postMessage handling, and exfiltration from an embedded app. |
+-| Sampling injection | Tool descriptions, prompts, and resource text can be scanned for injection patterns. Remote and stdio tool scans also analyze the `instructions` field from `server/discover` or legacy `initialize` with those same analyzers. That result is `scanner.instructions_result`, not an extra tool, and prompt and resource scans do not repeat it. A failed analyzer or a meta-analysis audit remains on that result. A tools/list failure after the result is recorded still returns it and marks the tool list incomplete, which is separate from a server that exposes no tools. A tool-analysis failure keeps the tools that finished and marks the failed tool incomplete. Config scans keep every reportable server on `scanner.instructions_results`; `instructions_result` is the last of those. | Whether server-driven sampling requests alter a model's behavior or leak data. |
++| Sampling injection | Tool descriptions, prompts, and resource text can be scanned for injection patterns. Remote and stdio tool scans also analyze the `instructions` field from `server/discover` or legacy `initialize` with the API, YARA, LLM, and Prompt Defense analyzers, plus custom analyzers. The schema analyzer does not scan instructions. That result is `scanner.instructions_result`, not an extra tool, and prompt and resource scans do not repeat it. A failed analyzer or a meta-analysis audit remains on that result. A tools/list failure after the result is recorded still returns it and marks the tool list incomplete, which is separate from a server that exposes no tools. A tool-analysis failure keeps the tools that finished and marks the failed tool incomplete. Config scans keep every reportable server on `scanner.instructions_results`; `instructions_result` is the last of those. | Whether server-driven sampling requests alter a model's behavior or leak data. |
+ | MRTR replay and state hijack | No passive verdict. The `protocol` command avoids treating repeated `tools/list` as a replay attack on MCP 2.0. | Correlation of request IDs, auth context, state, and results across an instrumented client/server session. |
+ | Shared-cache poisoning and server shadowing | No single-server verdict. Cache hints (`ttlMs`, `cacheScope`) describe freshness and caller sharing; they do not authenticate the server that produced a response. | A host or gateway using a shared cache must key entries by verified server origin (and private entries by authorization context). Detecting a name/version collision requires two controlled origins and observation of the client's cache behavior. |
+ | Split payloads and exfiltration | Existing text/YARA/LLM analyzers inspect material present at scan time; schema reference locations are reported. | Payload reassembly across tool calls, actual outbound transfers, and client behavior after rendering or dereferencing. |
+diff --git a/examples/scan_all_tools.py b/examples/scan_all_tools.py
+index 7132ac5..d30bba7 100644
+--- a/examples/scan_all_tools.py
++++ b/examples/scan_all_tools.py
+@@ -50,32 +50,40 @@ async def main():
+         print(f"Scanning all tools on server {server_url}...")
+         results = await scanner.scan_remote_server_tools(server_url)
+ 
+-        # Print scan summary
+-        print(f"\nScan completed. Found {len(results)} tools.")
++        # Print scan summary. An empty list with tool_scan_error is an
++        # incomplete tool list, not a server that exposes no tools.
+         instructions = scanner.instructions_result
+         if instructions is not None:
+             print(
+                 f"Instructions: safe={instructions.is_safe}, "
+                 f"findings={len(instructions.findings)}"
+             )
+-
+-        # Count safe and unsafe tools
+-        safe_tools = [r for r in results if r.is_safe]
+-        unsafe_tools = [r for r in results if not r.is_safe]
+-
+-        print(f"Safe tools: {len(safe_tools)}")
+-        print(f"Unsafe tools: {len(unsafe_tools)}")
+-
+-        # Print details for unsafe tools
+-        if unsafe_tools:
+-            print("\nDetails for unsafe tools:")
+-            for result in unsafe_tools:
+-                print(f"\nTool: {result.tool_name}")
+-                print(f"Status: {result.status}")
+-                print(f"Security Findings: {len(result.findings)}")
+-
+-                for i, finding in enumerate(result.findings, 1):
+-                    print(f"  Security Finding #{i}:{finding}")
++        tool_error = scanner.tool_scan_error
++        if tool_error:
++            message = tool_error.get("message") or "Error during tools/list"
++            print(f"\nTool list incomplete: {message}")
++        else:
++            print(f"\nScan completed. Found {len(results)} tools.")
++
++            # Incomplete analysis is neither safe nor unsafe.
++            safe_tools = [r for r in results if r.is_safe is True]
++            unsafe_tools = [r for r in results if r.is_safe is False]
++            incomplete_tools = [r for r in results if r.is_safe is None]
++
++            print(f"Safe tools: {len(safe_tools)}")
++            print(f"Unsafe tools: {len(unsafe_tools)}")
++            if incomplete_tools:
++                print(f"Incomplete tools: {len(incomplete_tools)}")
++
++            if unsafe_tools:
++                print("\nDetails for unsafe tools:")
++                for result in unsafe_tools:
++                    print(f"\nTool: {result.tool_name}")
++                    print(f"Status: {result.status}")
++                    print(f"Security Findings: {len(result.findings)}")
++
++                    for i, finding in enumerate(result.findings, 1):
++                        print(f"  Security Finding #{i}:{finding}")
+ 
+     except ValueError as e:
+         print(f"Error: {e}")
+diff --git a/mcpscanner/cli.py b/mcpscanner/cli.py
+index 877afff..43591a5 100755
+--- a/mcpscanner/cli.py
++++ b/mcpscanner/cli.py
+@@ -691,13 +691,24 @@ def display_results(results: Dict[str, Any], detailed: bool = False) -> None:
+ 
+     console.print(f"Server URL: {escape(str(results.get('server_url', 'N/A')))}")
+ 
+-    # Display scan results
+-    scan_results = results.get("scan_results", [])
+-    console.print(f"Tools scanned: {len(scan_results)}")
++    # Instructions and a failed tool list are not advertised tools. The
++    # type-aware formatter prints those rows after the tool counts.
++    tool_rows = []
++    extra_rows = []
++    for row in results.get("scan_results", []):
++        if isinstance(row, dict) and row.get("item_type") in (
++            "instructions",
++            "tool_scan",
++        ):
++            extra_rows.append(row)
++        else:
++            tool_rows.append(row)
+ 
+-    safe_tools = [tool for tool in scan_results if tool.get("is_safe") is True]
+-    unsafe_tools = [tool for tool in scan_results if tool.get("is_safe") is False]
+-    incomplete_tools = [tool for tool in scan_results if tool.get("is_safe") is None]
++    console.print(f"Tools scanned: {len(tool_rows)}")
++
++    safe_tools = [tool for tool in tool_rows if tool.get("is_safe") is True]
++    unsafe_tools = [tool for tool in tool_rows if tool.get("is_safe") is False]
++    incomplete_tools = [tool for tool in tool_rows if tool.get("is_safe") is None]
+ 
+     console.print(f"[green]Safe tools: {len(safe_tools)}[/green]")
+     console.print(
+@@ -819,6 +830,15 @@ def display_results(results: Dict[str, Any], detailed: bool = False) -> None:
+                         finding_num += 1
+             console.print()
+ 
++    if extra_rows:
++        extra = ReportGenerator(
++            {
++                "server_url": results.get("server_url", "N/A"),
++                "scan_results": extra_rows,
++            }
++        )
++        print(extra.format_output(format_type=OutputFormat.DETAILED))
++
+ 
+ def _partition_instruction_rows(
+     results: List[Dict[str, Any]],
+diff --git a/mcpscanner/core/report_generator.py b/mcpscanner/core/report_generator.py
+index 75aea6e..577a01a 100644
+--- a/mcpscanner/core/report_generator.py
++++ b/mcpscanner/core/report_generator.py
+@@ -768,22 +768,38 @@ class ReportGenerator:
+             output.append("No results match the specified filters.\n")
+             return "\n".join(output)
+ 
+-        # Group by analyzer
++        # Group by analyzer. A meta-only row has no active findings, so
++        # copy its audit onto the analyzer entry or it disappears below.
+         analyzer_results = {}
+         for result in results:
+             findings = result.get("findings", {})
++            audit = _meta_audit_text(result)
++            if audit and not findings:
++                findings = {
++                    "meta_analyzer": {
++                        "severity": "SAFE",
++                        "total_findings": 0,
++                        "threat_summary": audit,
++                        "meta_audit": audit,
++                    }
++                }
+             for analyzer, data in findings.items():
+                 if analyzer_filter and analyzer_filter != analyzer:
+                     continue
++                if not isinstance(data, dict):
++                    continue
+ 
+                 if analyzer not in analyzer_results:
+                     analyzer_results[analyzer] = []
+ 
++                entry = dict(data)
++                if audit:
++                    entry["meta_audit"] = audit
+                 analyzer_results[analyzer].append(
+                     {
+                         "tool_name": _report_item_name(result),
+                         "item_type": result.get("item_type", "tool"),
+-                        "data": data,
++                        "data": entry,
+                     }
+                 )
+ 
+@@ -802,22 +818,37 @@ class ReportGenerator:
+ 
+             output.append(f"Severity breakdown: {dict(severity_counts)}")
+ 
+-            # Show failed analyzer invocations even without findings.
++            # Show failures, active findings, and meta-only audits.
++            # A genuinely clean entry has none of these and stays hidden.
+             tools_to_show = [
+                 t
+                 for t in tools
+                 if t["data"].get("total_findings", 0) > 0
+                 or t["data"].get("status") in {"error", "partial"}
+                 or t["data"].get("severity") == "UNKNOWN"
++                or t["data"].get("meta_audit")
+             ]
+             if tools_to_show:
+-                output.append("Tools with findings or incomplete analysis:")
++                output.append(
++                    "Items with findings, incomplete analysis, "
++                    "or a meta-analysis audit:"
++                )
+                 for tool in tools_to_show:
+                     tool_name = tool["tool_name"]
+                     data = tool["data"]
+                     severity = data.get("severity", "SAFE")
+                     threat_summary = data.get("threat_summary", "N/A")
+-                    output.append(f"  • {tool_name} ({severity}): {threat_summary}")
++                    audit_line = data.get("meta_audit")
++                    if audit_line and data.get("total_findings", 0) == 0:
++                        output.append(
++                            f"  • {tool_name} ({severity}): {audit_line}"
++                        )
++                    else:
++                        output.append(
++                            f"  • {tool_name} ({severity}): {threat_summary}"
++                        )
++                        if audit_line:
++                            output.append(f"    {audit_line}")
+ 
+             output.append("")
+ 
+diff --git a/tests/test_cli.py b/tests/test_cli.py
+index b24eb7a..29169a0 100644
+--- a/tests/test_cli.py
++++ b/tests/test_cli.py
+@@ -764,6 +764,66 @@ class TestDisplayResults:
+             ]
+             assert tables == []
+ 
++    def test_display_results_separates_instructions_and_tool_list(self, capsys):
++        """--detailed must not count instructions or a failed tool list as tools."""
++        results = {
++            "server_url": "https://test.com",
++            "scan_results": [
++                {
++                    "item_type": "tool",
++                    "tool_name": "read_file",
++                    "is_safe": True,
++                    "findings": {},
++                },
++                {
++                    "item_type": "instructions",
++                    "status": "completed",
++                    "is_safe": False,
++                    "findings": {
++                        "yara_analyzer": {
++                            "total_findings": 1,
++                            "severity": "HIGH",
++                            "threat_summary": "Poisoned discover instructions",
++                            "threat_names": ["prompt_injection"],
++                        }
++                    },
++                    "meta_analysis": {
++                        "filtered_count": 1,
++                        "filtered_findings": [],
++                    },
++                },
++                {
++                    "item_type": "tool_scan",
++                    "status": "failed",
++                    "is_safe": None,
++                    "findings": {},
++                    "analyzer_errors": [
++                        {
++                            "analyzer": "tools",
++                            "content_type": "tools/list",
++                            "message": "RuntimeError during tools/list",
++                        }
++                    ],
++                },
++            ],
++        }
++
++        display_results(results, detailed=True)
++        output = capsys.readouterr().out
++        tool_section, detailed = output.split(
++            "=== MCP Scanner Detailed Results ===", maxsplit=1
++        )
++
++        assert "Tools scanned: 1" in tool_section
++        assert "Safe tools: 1" in tool_section
++        assert "Unsafe tools: 0" in tool_section
++        assert "Unknown" not in tool_section
++        assert "Instructions 1: server instructions" in detailed
++        assert "Poisoned discover instructions" in detailed
++        assert "Meta-analysis filtered 1 finding(s)" in detailed
++        assert "Tool scan 2: tool list" in detailed
++        assert "Analyzer error: tools on tools/list" in detailed
++
+ 
+ class TestStaticSubcommandCLI:
+     """Test cases for the static subcommand CLI integration."""
+@@ -903,8 +963,9 @@ class TestStaticSubcommandCLI:
+ 
+             captured = capsys.readouterr()
+             assert "MCP Scanner Results" in captured.out
+-            # Static subcommand uses unified output format - prompts appear as scanned items
+-            assert "Total tools scanned: 1" in captured.out
++            # Prompts are scanned items, not advertised tools.
++            assert "Total tools scanned: 0" in captured.out
++            assert "test_prompt (prompt)" in captured.out
+             assert "Safe items: 1" in captured.out
+ 
+     @pytest.mark.asyncio
+@@ -964,8 +1025,9 @@ class TestStaticSubcommandCLI:
+ 
+             captured = capsys.readouterr()
+             assert "MCP Scanner Results" in captured.out
+-            # Static subcommand uses unified output format - resources appear as scanned items
+-            assert "Total tools scanned: 1" in captured.out
++            # Resources are scanned items, not advertised tools.
++            assert "Total tools scanned: 0" in captured.out
++            assert "test_resource (resource)" in captured.out
+             assert "Safe items: 1" in captured.out
+ 
+ 
+diff --git a/tests/test_report_generator.py b/tests/test_report_generator.py
+index 7826c71..54e965f 100644
+--- a/tests/test_report_generator.py
++++ b/tests/test_report_generator.py
+@@ -19,7 +19,12 @@ from unittest.mock import Mock, patch, mock_open
+ from typing import List, Dict, Any
+ 
+ from mcpscanner.core.report_generator import ReportGenerator, results_to_json
+-from mcpscanner.core.result import ToolScanResult, PromptScanResult, ResourceScanResult
++from mcpscanner.core.result import (
++    InstructionsScanResult,
++    PromptScanResult,
++    ResourceScanResult,
++    ToolScanResult,
++)
+ from mcpscanner.core.analyzers.base import SecurityFinding
+ from mcpscanner.core.models import OutputFormat, SeverityFilter
+ from mcpscanner.config.constants import SeverityLevel
+@@ -266,6 +271,50 @@ class TestReportGenerator:
+         assert "YARA ANALYZER" in output
+         assert "API ANALYZER" in output
+ 
++    @pytest.mark.asyncio
++    async def test_by_analyzer_keeps_meta_only_instruction_audit(self):
++        """A fully filtered instruction stays visible, without its body."""
++        body = "instruction-body-must-stay-out-of-the-report"
++        dropped = SecurityFinding(
++            SeverityLevel.HIGH,
++            "filtered injection",
++            "YARA",
++            "prompt_injection",
++            details={"meta_reason": "false positive"},
++        )
++        audited = InstructionsScanResult(
++            instructions=body,
++            server_name="poisoned",
++            protocol_version="2026-07-28",
++            status="completed",
++            analyzers=["YARA"],
++            findings=[],
++        )
++        audited.meta_filtered_findings = [dropped]
++        clean = InstructionsScanResult(
++            instructions=body,
++            server_name="clean",
++            protocol_version="2026-07-28",
++            status="completed",
++            analyzers=["YARA"],
++            findings=[],
++        )
++
++        rows = await results_to_json([audited])
++        output = ReportGenerator(
++            {"server_url": "http://test-server.com", "scan_results": rows}
++        ).format_output(OutputFormat.BY_ANALYZER)
++        assert "instructions (SAFE): Meta-analysis filtered 1 finding(s)" in output
++        assert body not in output
++        assert "Tools analyzed: 0" in output
++
++        clean_rows = await results_to_json([clean])
++        clean_output = ReportGenerator(
++            {"server_url": "http://test-server.com", "scan_results": clean_rows}
++        ).format_output(OutputFormat.BY_ANALYZER)
++        assert "Meta-analysis filtered" not in clean_output
++        assert "meta-analysis audit" not in clean_output
++
+     def test_report_generator_format_output_raw(self):
+         """Test formatting output as raw."""
+         findings = [
