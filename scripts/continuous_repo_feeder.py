@@ -31,6 +31,7 @@ from cwci import auditor, core, miner, packager
 STATE_205 = Path("/var/tmp/huangy956-cwci-state")
 FEEDER_STATE_P = STATE_205 / "repo_feeder_cursor.json"
 MIN_ZERO_COV = 6000
+MIN_GE80_ZERO_COV = 4000
 POLL_SEC = 18
 
 STAR_BUCKETS = [
@@ -128,9 +129,40 @@ def _fine_ge500_star_buckets() -> list[str]:
     return buckets
 
 
+def _gold_80_499_lang_queries(pushed_cutoff: str) -> list[tuple[str, str, str, int]]:
+    """Phase 0-GOLD: Ultra-high-yield 80..499* & >=500* per-language sweep (~35,000+ unseen high-CI fast repos)."""
+    queries: list[tuple[str, str, str, int]] = []
+    # Page 1..4 across 499 down to 80 per fast language (4-star slices for Python/TS, 8-star for Go/JS/PHP/Ruby)
+    dense_slices: list[tuple[str, str]] = []
+    cur = 499
+    while cur >= 80:
+        lo4 = max(80, cur - 3)
+        for lg in ("Python", "TypeScript"):
+            dense_slices.append((lg, f"{lo4}..{cur}"))
+        if (499 - cur) % 8 == 0:
+            lo8 = max(80, cur - 7)
+            for lg in ("Go", "JavaScript", "PHP", "Ruby"):
+                dense_slices.append((lg, f"{lo8}..{cur}"))
+        cur = lo4 - 1
+    for pg in (1, 2, 3, 4):
+        for lg, st in dense_slices:
+            q = f'language:"{lg}" stars:{st} size:100..180000 fork:false archived:false is:public pushed:>={pushed_cutoff}'
+            queries.append((q, "updated", "desc", pg))
+    # Also sweep >=500* fine buckets per fast language (pages 1..4)
+    ge500 = _fine_ge500_star_buckets()
+    for pg in (1, 2, 3, 4):
+        for st in ge500:
+            for lg in FAST_LANGS:
+                q = f'language:"{lg}" stars:{st} size:100..180000 fork:false archived:false is:public pushed:>={pushed_cutoff}'
+                queries.append((q, "updated", "desc", pg))
+    return queries
+
+
 def build_all_queries() -> list[tuple[str, str, str, int]]:
     pushed_cutoff = (datetime.now(timezone.utc).date() - timedelta(days=90)).isoformat()
     out: list[tuple[str, str, str, int]] = []
+    # Phase 0-GOLD: 80..499* & >=500* per-language fine star slices first (highest CI conversion & build speed!)
+    out.extend(_gold_80_499_lang_queries(pushed_cutoff))
     # Phase 00A: Untapped pages 4..10 of 25..79* + per-language pages 1..8 across 10..79* (~100,000+ fresh repos!)
     b_25_79 = _fine_25_79_star_buckets()
     for pg in (4, 5, 6, 7, 8, 9, 10):
@@ -231,7 +263,7 @@ def usable_tokens(tokens: list[str]) -> list[str]:
         return [t for t in ex.map(_chk, tokens) if t]
 
 
-def count_cached_ge1000_zero_cov() -> tuple[int, int, set[str]]:
+def count_cached_ge1000_zero_cov() -> tuple[int, int, int, int, set[str]]:
     cov_seen: set[str] = set()
     c205_dir = STATE_205 / "harvest" / "coverage"
     w205_dir = STATE_205 / "harvest" / "windows"
@@ -246,6 +278,7 @@ def count_cached_ge1000_zero_cov() -> tuple[int, int, set[str]]:
                 cov_seen.add(fn[:-len("-fast15-5.json")].replace("__", "/").casefold())
     d205 = json.loads((STATE_205 / "harvest" / "repositories.json").read_text(encoding="utf-8"))
     rem205 = 0
+    rem205_ge80 = 0
     for r in (d205.get("repos") or []):
         rn = (r if isinstance(r, str) else r.get("full_name", "")).strip()
         if not rn or rn.casefold() in cov_seen:
@@ -253,8 +286,11 @@ def count_cached_ge1000_zero_cov() -> tuple[int, int, set[str]]:
         mp = up205_dir / (hashlib.sha256(rn.encode()).hexdigest() + ".json")
         if mp.is_file():
             try:
-                if is_miner_scannable_fast_repo(rn, json.loads(mp.read_text(encoding="utf-8"))):
+                md = json.loads(mp.read_text(encoding="utf-8"))
+                if is_miner_scannable_fast_repo(rn, md):
                     rem205 += 1
+                    if int(md.get("stargazers_count") or 0) >= 80:
+                        rem205_ge80 += 1
             except Exception:
                 pass
 
@@ -266,21 +302,29 @@ def count_cached_ge1000_zero_cov() -> tuple[int, int, set[str]]:
             "os.environ[\"CWCI_MAX_HEAVY_COMPILE_SLOTS\"]=\"0\"; "
             "sys.path.insert(0,\"/home/jiangty9/CrossWorkFlowCI-Factory-publish\"); "
             "from cwci import miner; "
-            "st=\"/var/tmp/jiangty9-cwci-state\"; b=st+\"/harvest\"; "
+            "st=\"/var/tmp/jiangty9-cwci-state\"; b=st+\"/harvest\"; up=st+\"/upstream\"; "
             "c={f[:-5].replace(\"__\",\"/\").casefold() for f in os.listdir(b+\"/coverage\") if f.endswith(\".json\")}; "
             "c|={f[:-14].replace(\"__\",\"/\").casefold() for f in os.listdir(b+\"/windows\") if f.endswith(\"-fast15-5.json\")}; "
             "rs=[r.strip() for r in json.load(open(b+\"/repositories.json\")).get(\"repos\",[]) if isinstance(r,str) and r.strip().casefold() not in c]; "
-            "rem=len(miner._rank_discovered_repos(rs)); "
-            "print(json.dumps({\"rem\":rem, \"cov\":list(c)}))'"
+            "rk=miner._rank_discovered_repos(rs); rem=len(rk); ge80=0;\n"
+            "for r in rk:\n"
+            "  mp=up+\"/\"+hashlib.sha256(r.encode()).hexdigest()+\".json\"\n"
+            "  if os.path.isfile(mp):\n"
+            "    try:\n"
+            "      if int(json.load(open(mp)).get(\"stargazers_count\") or 0)>=80: ge80+=1\n"
+            "    except Exception: pass\n"
+            "print(json.dumps({\"rem\":rem, \"ge80\":ge80, \"cov\":list(c)}))'"
         ],
-        capture_output=True, text=True, timeout=30,
+        capture_output=True, text=True, timeout=35,
     )
     rem236 = 9999
+    rem236_ge80 = 9999
     if r236.returncode == 0 and r236.stdout.strip():
         info = json.loads(r236.stdout.strip().splitlines()[-1])
         rem236 = int(info["rem"])
+        rem236_ge80 = int(info.get("ge80", rem236))
         cov_seen.update(info["cov"])
-    return rem205, rem236, cov_seen
+    return rem205, rem236, rem205_ge80, rem236_ge80, cov_seen
 
 
 def write_upstream_md(up_dir: Path, full_name: str, item: dict) -> None:
@@ -293,10 +337,21 @@ def write_upstream_md(up_dir: Path, full_name: str, item: dict) -> None:
 
 
 def run_cycle(*, force: bool = False) -> None:
-    rem205, rem236, cov_seen = count_cached_ge1000_zero_cov()
+    rem205, rem236, rem205_ge80, rem236_ge80, cov_seen = count_cached_ge1000_zero_cov()
     ts = time.strftime("%H:%M:%S")
-    print(f"[repofeeder {ts}] scannable >=200* zero-cov remaining: 205={rem205}, 236={rem236} (target>={MIN_ZERO_COV})", flush=True)
-    if not force and rem205 >= MIN_ZERO_COV and rem236 >= MIN_ZERO_COV:
+    print(
+        f"[repofeeder {ts}] scannable zero-cov remaining: "
+        f"205={rem205} (ge80={rem205_ge80}), 236={rem236} (ge80={rem236_ge80}) "
+        f"(targets: total>={MIN_ZERO_COV}, ge80>={MIN_GE80_ZERO_COV})",
+        flush=True,
+    )
+    if (
+        not force
+        and rem205 >= MIN_ZERO_COV
+        and rem236 >= MIN_ZERO_COV
+        and rem205_ge80 >= MIN_GE80_ZERO_COV
+        and rem236_ge80 >= MIN_GE80_ZERO_COV
+    ):
         return
 
     toks = usable_tokens(load_tokens())
