@@ -9,10 +9,11 @@ to 108.236 salvage_build_ready.json.
 import json, os, shlex, subprocess, sys, time
 from pathlib import Path
 
+os.environ.setdefault("HARDCI_STATE_DIR", "/var/tmp/huangy956-cwci-state")
 sys.path.insert(0, "/mnt/sdc/home/huangy956/CrossWorkFlowCI-Factory-publish")
 from cwci import packager  # noqa: E402
 
-KEEP_MIN_205 = 6           # leave a small buffer for server-205 itself
+KEEP_MIN_205 = 2           # leave 2 ready tasks buffer for server-205; overflow rest to 108.236 idle slots
 SLOTS_236 = 13             # 8 imgbuild + 5 imgboost
 MAX_PER_CYCLE = 6
 POLL_SEC = 30

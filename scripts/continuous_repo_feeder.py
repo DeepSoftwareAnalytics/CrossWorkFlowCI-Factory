@@ -19,6 +19,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, "/mnt/sdc/home/huangy956/CrossWorkFlowCI-Factory-publish")
@@ -28,28 +29,29 @@ from cwci import core, packager
 
 STATE_205 = Path("/var/tmp/huangy956-cwci-state")
 FEEDER_STATE_P = STATE_205 / "repo_feeder_cursor.json"
-MIN_ZERO_COV = 1400
-POLL_SEC = 180
+MIN_ZERO_COV = 3000
+POLL_SEC = 120
 
 STAR_BUCKETS = [
-    "500..650", "651..820", "821..999",
+    "500..620", "621..760", "761..999",
     "1000..1250", "1251..1550", "1551..1950", "1951..2500", "2501..3300",
     "3301..4500", "4501..6500", "6501..9500", "9501..15000", "15001..25000",
     "25001..60000",
 ]
 # Fast-buildable high-0/0/0-conversion languages first
-LANGS = ["Python", "Go", "TypeScript", "JavaScript", "Rust", "PHP", "Ruby"]
+LANGS = ["Python", "Go", "TypeScript", "JavaScript", "Rust", "PHP", "Ruby", "C", "C++"]
 SORTS = [("updated", "desc"), ("stars", "desc")]
 
 
 def build_all_queries() -> list[tuple[str, str, str, int]]:
+    pushed_cutoff = (datetime.now(timezone.utc).date() - timedelta(days=90)).isoformat()
     out: list[tuple[str, str, str, int]] = []
-    for page in (1, 2, 3, 4, 5):
+    for page in (1, 2, 3, 4, 5, 6, 7):
         for sort_by, order in SORTS:
             for st in STAR_BUCKETS:
                 for lg in LANGS:
-                    size_cap = " size:<=35000" if lg == "Rust" else " size:<=180000"
-                    q = f"language:{lg} stars:{st}{size_cap} fork:false archived:false is:public pushed:>=2026-11-10"
+                    size_cap = " size:<=35000" if lg in ("Rust", "C++") else " size:<=180000"
+                    q = f"language:{lg} stars:{st}{size_cap} fork:false archived:false is:public pushed:>={pushed_cutoff}"
                     out.append((q, sort_by, order, page))
     return out
 
@@ -225,7 +227,19 @@ def run_cycle(*, force: bool = False) -> None:
         old = d205.get("repos") or []
         add_names = [fn for fn, _ in s0_items]
         add_set = {fn.casefold() for fn in add_names}
-        kept_old = [r for r in old if isinstance(r, str) and r.strip().casefold() not in add_set]
+        def _done90_local(rname: str) -> bool:
+            sl = rname.strip().replace("/", "__")
+            if (STATE_205 / "harvest" / "windows" / f"{sl}-fast15-5.json").is_file() or (STATE_205 / "harvest" / "windows" / f"{sl}-fast90.json").is_file():
+                return True
+            cp = STATE_205 / "harvest" / "coverage" / f"{sl}.json"
+            if cp.is_file():
+                try:
+                    return json.loads(cp.read_text()).get("workflows", 1) == 0
+                except Exception:
+                    return False
+            return False
+
+        kept_old = [r for r in old if isinstance(r, str) and r.strip().casefold() not in add_set and not _done90_local(r)]
         d205["repos"] = add_names + kept_old
         tmp = p205.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(d205), encoding="utf-8")
@@ -247,8 +261,17 @@ def run_cycle(*, force: bool = False) -> None:
             "  if not mp.is_file():\n"
             "    t=mp.with_suffix(\".json.tmp\"); t.write_text(json.dumps(md)); os.replace(t,mp)\n"
             "p=st/\"harvest\"/\"repositories.json\"; d=json.loads(p.read_text()); "
+            "wdir=st/\"harvest\"/\"windows\"; cdir=st/\"harvest\"/\"coverage\"\n"
+            "def d90(rn):\n"
+            "  sl=rn.strip().replace(\"/\",\"__\")\n"
+            "  if (wdir/f\"{sl}-fast15-5.json\").is_file() or (wdir/f\"{sl}-fast90.json\").is_file(): return True\n"
+            "  cp=cdir/f\"{sl}.json\"\n"
+            "  if cp.is_file():\n"
+            "    try: return json.loads(cp.read_text()).get(\"workflows\",1)==0\n"
+            "    except Exception: return False\n"
+            "  return False\n"
             "old=d.get(\"repos\",[]); aset={fn.casefold() for fn in add_names}; "
-            "kept=[r for r in old if isinstance(r,str) and r.strip().casefold() not in aset]; "
+            "kept=[r for r in old if isinstance(r,str) and r.strip().casefold() not in aset and not d90(r)]; "
             "d[\"repos\"]=add_names+kept; t=p.with_suffix(\".json.tmp\"); t.write_text(json.dumps(d)); os.replace(t,p)'"
         )
         subprocess.run(["ssh", "-o", "ConnectTimeout=8", "jiangty9@172.16.108.236", remote_apply], timeout=35, check=False)

@@ -1,0 +1,596 @@
+diff --git a/cli/src/api/apiMachine.test.ts b/cli/src/api/apiMachine.test.ts
+index 307e0d82..da9ddb18 100644
+--- a/cli/src/api/apiMachine.test.ts
++++ b/cli/src/api/apiMachine.test.ts
+@@ -836,7 +836,7 @@ describe('ApiMachineClient SpawnHappySession handler', () => {
+         }
+     })
+ 
+-    it('only forwards an explicit reserved Cursor model to the verified branch handler', async () => {
++    it('requires a reserved or existing Cursor session for verified branch readiness', async () => {
+         const machine = makeMachine('machine-cursor-branch')
+         const client = new ApiMachineClient('cli-token', machine, [workspaceRoot])
+         const spawnSession = vi.fn(async () => ({ type: 'success' as const, sessionId: 'child-id' }))
+@@ -848,7 +848,7 @@ describe('ApiMachineClient SpawnHappySession handler', () => {
+         const executableCheck = vi.spyOn(spawnHappyCli, 'canSpawnCurrentHappyCli')
+         try {
+             const params = { directory: workspaceRoot, agent: 'cursor', reservedSessionId: 'child-id' }
+-            expect(await callSpawnHappySession(client, machine.id, params, 'spawn-cursor-model-branch'))
++            expect(await callSpawnHappySession(client, machine.id, { directory: workspaceRoot, agent: 'cursor' }, 'spawn-cursor-model-branch'))
+                 .toMatchObject({ type: 'error', childStarted: false })
+             expect(spawnSession).not.toHaveBeenCalled()
+             const selected = { ...params, model: 'composer-2.5-fast', approvedNewDirectoryCreation: true }
+@@ -862,6 +862,12 @@ describe('ApiMachineClient SpawnHappySession handler', () => {
+             expect(spawnSession).toHaveBeenCalledWith(expect.objectContaining({
+                 ...params, model: 'composer-2.5-fast', approvedNewDirectoryCreation: false
+             }))
++            expect(await callSpawnHappySession(client, machine.id, params, 'spawn-cursor-model-branch'))
++                .toEqual({ type: 'success', sessionId: 'child-id' })
++            expect(await callSpawnHappySession(client, machine.id, {
++                directory: workspaceRoot, agent: 'cursor', existingSessionId: 'child-id'
++            }, 'spawn-cursor-model-branch')).toEqual({ type: 'success', sessionId: 'child-id' })
++            expect(spawnSession).toHaveBeenCalledTimes(3)
+         } finally {
+             executableCheck.mockRestore()
+             client.shutdown()
+diff --git a/cli/src/api/apiMachine.ts b/cli/src/api/apiMachine.ts
+index 93c4693a..e57712ff 100644
+--- a/cli/src/api/apiMachine.ts
++++ b/cli/src/api/apiMachine.ts
+@@ -712,15 +712,15 @@ export class ApiMachineClient {
+         }
+         // An older runner cannot ignore the binding and spawn on an unverified path.
+         this.rpcHandlerManager.registerHandler(RPC_METHODS.SpawnCursorWorktreeBranch, params => spawnWithCursorBranchChecks(params, true))
+-        // An ordinary spawn does not promise to verify the explicit model before readiness.
++        // Branch children must be able to confirm their reservation again on reconnect.
+         this.rpcHandlerManager.registerHandler(RPC_METHODS.SpawnCursorModelBranch, async (params: unknown) => {
+-            const request = params as { agent?: unknown; model?: unknown; reservedSessionId?: unknown } | null
+-            if (request?.agent !== 'cursor' || typeof request.model !== 'string' || !request.model.trim()
+-                || typeof request.reservedSessionId !== 'string' || !request.reservedSessionId) {
+-                return { type: 'error', errorMessage: 'Cursor branch model verification requires a reserved Cursor session and model', childStarted: false }
++            const request = params as { agent?: unknown; model?: unknown; reservedSessionId?: unknown; existingSessionId?: unknown } | null
++            if (request?.agent !== 'cursor' || (request.model !== undefined && (typeof request.model !== 'string' || !request.model.trim()))
++                || ![request.reservedSessionId, request.existingSessionId].some(id => typeof id === 'string' && id)) {
++                return { type: 'error', errorMessage: 'Cursor branch readiness requires a reserved or existing Cursor session', childStarted: false }
+             }
+             if (!canSpawnCurrentHappyCli()) {
+-                return { type: 'error', errorMessage: 'The source runner must launch its own CLI to verify the selected Cursor branch model', childStarted: false }
++                return { type: 'error', errorMessage: 'The source runner must launch its own CLI to confirm Cursor branch readiness', childStarted: false }
+             }
+             return await spawnWithCursorBranchChecks({ ...request, approvedNewDirectoryCreation: false }, false)
+         })
+diff --git a/cli/src/cursor/cursorAcpRemoteLauncher.test.ts b/cli/src/cursor/cursorAcpRemoteLauncher.test.ts
+index 599d6b08..049912b6 100644
+--- a/cli/src/cursor/cursorAcpRemoteLauncher.test.ts
++++ b/cli/src/cursor/cursorAcpRemoteLauncher.test.ts
+@@ -548,6 +548,28 @@ describe('cursorAcpRemoteLauncher', () => {
+             expect(invalid.client.emitSessionReady).not.toHaveBeenCalled();
+             expect(harness.initializeAttempts).toBe(0);
+ 
++            vi.stubEnv(CURSOR_BRANCH_WORKTREE_ENV, undefined);
++            const reopened = makeSession('prior-native-session', { path: directory });
++            vi.mocked(reopened.client.getMetadata).mockReturnValue({
++                path: directory,
++                host: 'test',
++                flavor: 'cursor',
++                conversationBranch: {
++                    sourceSessionId: 'source',
++                    mode: 'visible-text',
++                    requestFingerprint: 'request',
++                    cursorPromptWorktree: { basePath: repo, identity: '0'.repeat(64) },
++                    boundary: 'after',
++                    workspace: 'current',
++                    state: 'uncertain',
++                    createdAt: 0,
++                    messageCount: 1
++                }
++            });
++            await expect(cursorAcpRemoteLauncher(reopened)).rejects.toThrow('Cursor source worktree changed');
++            expect(reopened.client.emitSessionReady).not.toHaveBeenCalled();
++            expect(harness.initializeAttempts).toBe(0);
++
+             vi.stubEnv(CURSOR_BRANCH_WORKTREE_ENV, JSON.stringify({ basePath: repo, identity }));
+             const session = makeSession(null, { path: directory });
+             let metadata = { path: directory, host: 'test' };
+@@ -626,7 +648,7 @@ describe('cursorAcpRemoteLauncher', () => {
+         }
+     });
+ 
+-    it('repeats ordinary readiness for a pending default-model branch on reconnect', async () => {
++    it('repeats reservation readiness without a model for a pending default-model branch on reconnect', async () => {
+         const session = makeSession(null, { keepQueueOpen: true });
+         vi.mocked(session.client.getMetadata).mockReturnValue({
+             path: '/tmp/project',
+@@ -635,6 +657,7 @@ describe('cursorAcpRemoteLauncher', () => {
+                 sourceSessionId: 'source',
+                 mode: 'visible-text',
+                 requestFingerprint: 'request',
++                cursorPromptLocalId: 'branch-request',
+                 boundary: 'after',
+                 workspace: 'current',
+                 state: 'launching',
+@@ -646,7 +669,7 @@ describe('cursorAcpRemoteLauncher', () => {
+         try {
+             await vi.waitFor(() => expect(session.client.emitSessionReady).toHaveBeenCalledOnce());
+             vi.mocked(session.client.onReconnect).mock.calls[0][0]?.(true);
+-            expect(vi.mocked(session.client.emitSessionReady).mock.calls).toEqual([[], []]);
++            expect(vi.mocked(session.client.emitSessionReady).mock.calls).toEqual([[{ requestFingerprint: 'request' }], [{ requestFingerprint: 'request' }]]);
+         } finally {
+             session.queue.close();
+             await running;
+diff --git a/cli/src/cursor/cursorAcpRemoteLauncher.ts b/cli/src/cursor/cursorAcpRemoteLauncher.ts
+index 5e696de3..0ba57ade 100644
+--- a/cli/src/cursor/cursorAcpRemoteLauncher.ts
++++ b/cli/src/cursor/cursorAcpRemoteLauncher.ts
+@@ -36,7 +36,7 @@ import {
+     wireIdForCursorSessionState
+ } from './utils/cursorModeConfig';
+ import { CURSOR_AUTO_MODEL_ID, cursorSpawnModelId, isCursorAutoModelId } from '@hapi/protocol';
+-import { CursorBranchWorktreeBindingSchema, type CursorBranchWorktreeBinding } from '@hapi/protocol/apiTypes';
++import { CursorBranchWorktreeBindingSchema, resolvePendingCursorBranchWorktree, type CursorBranchWorktreeBinding } from '@hapi/protocol/apiTypes';
+ import { CURSOR_PLAN_CONTINUE } from './utils/cursorPlanContinue';
+ import { cursorPassThroughStatusMessage, parseCursorSpecialCommand } from './cursorSpecialCommands';
+ import { buildCursorModelsSeedPayload, seedCursorModelsCache } from '@/modules/common/cursorModels';
+@@ -254,10 +254,12 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
+     protected async runMainLoop(): Promise<void> {
+         const session = this.session;
+         const messageBuffer = this.messageBuffer;
++        const metadata = session.client.getMetadata?.();
++        const branch = metadata?.conversationBranch;
+         const suppliedWorktree = session.startedBy === 'runner' ? process.env[CURSOR_BRANCH_WORKTREE_ENV] : undefined;
+-        const branchWorktree = suppliedWorktree
++        const branchWorktree = resolvePendingCursorBranchWorktree(metadata ?? null) ?? (suppliedWorktree
+             ? CursorBranchWorktreeBindingSchema.parse(JSON.parse(suppliedWorktree))
+-            : undefined;
++            : undefined);
+         if (branchWorktree) this.verifyBranchWorktree(branchWorktree);
+         session.client.updateAgentState?.((state) => ({ ...state, steeringActive: false }));
+ 
+@@ -305,7 +307,6 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
+         // Desired hub/UI model (may be a bracket wire). Spawn may use a remap for
+         // `agent --model`, but applyLiveModel must reapply this original so variants
+         // like composer-2.5[fast=true] are not silently coerced to fast=false (#1430).
+-        const branch = session.client.getMetadata?.()?.conversationBranch;
+         const selectedBranchModel = branch?.state !== 'started' ? branch?.selectedCursorModel : undefined;
+         const desiredModel = selectedBranchModel ?? session.model;
+         const branchRequestsModel = Boolean(desiredModel && branch && branch.state !== 'started');
+@@ -820,8 +821,8 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
+         // the previous process. Hydrate before the queue loop so the first newer
+         // normal turn can durably set supersededByUserTurn.
+         this.hydrateLastRecordedModelErrorFromMetadata();
+-        const proof = selectedBranchModel && branch
+-            ? { requestFingerprint: branch.requestFingerprint, model: selectedBranchModel }
++        const proof = branch && branch.state !== 'started' && (branch.cursorPromptLocalId || selectedBranchModel)
++            ? { requestFingerprint: branch.requestFingerprint, ...(selectedBranchModel && { model: selectedBranchModel }) }
+             : undefined;
+         if (proof) session.client.emitSessionReady(proof);
+         else session.client.emitSessionReady();
+@@ -834,9 +835,9 @@ class CursorAcpRemoteLauncher extends RemoteLauncherBase {
+                     || current?.state === 'started' || current?.requestFingerprint !== branch.requestFingerprint) return;
+                 if (!proof) {
+                     session.client.emitSessionReady();
+-                } else if (isCursorAutoModelId(proof.model)
++                } else if (!proof.model || (isCursorAutoModelId(proof.model)
+                     ? this.currentBackendModel === CURSOR_AUTO_MODEL_ID
+-                    : cursorAcpModelMatchesRequest(liveBackend, liveSessionId, proof.model)) {
++                    : cursorAcpModelMatchesRequest(liveBackend, liveSessionId, proof.model))) {
+                     session.client.emitSessionReady(proof);
+                 }
+             });
+diff --git a/docs/api/client-contract/rest.md b/docs/api/client-contract/rest.md
+index 04fa4c73..116f504d 100644
+--- a/docs/api/client-contract/rest.md
++++ b/docs/api/client-contract/rest.md
+@@ -103,7 +103,7 @@ Source: `hub/src/web/routes/sessions.ts`; schema `BranchConversationRequestSchem
+ `POST /api/sessions/:id/branch` accepts `{requestId, messageLocalId? | messageId?, boundary?: 'before'|'after', agent: 'claude'|'codex'|'cursor', model?, workspace?: 'current'|'worktree', worktreeName?, sourceDirectory?, instruction}`. Invalid options return `400`; a rejected launch returns `409 {error}`.
+ 
+ - `requestId` is a UUID. Reusing it with identical options returns the same child, including after a hub restart; different options are rejected. Keep it when retrying a lost response.
+-- The source may be active or inactive, but must be idle, have no queued input, and belong to the authenticated namespace. Its machine must be online for a new launch. Sources and destinations include Claude Code, Codex and Cursor. For a Cursor source, send the exact directory the operator confirmed in `sourceDirectory`. Use `metadata.path` for `cursorWorkspaceKind: 'checkout'`, or the verified `metadata.worktree.worktreePath` for `cursorWorkspaceKind: 'nativeWorktree'`. A source with no recorded kind or a native worktree with no verified Git binding is ineligible. The source runner revalidates the binding before launch. A Cursor child that reuses that worktree retains its verified binding for subsequent branches. A Cursor destination requires `workspace: 'current'`. A Cursor destination can select a model ID from the machine catalog’s `availableModels` or `cliModelSkus`. Selecting an explicit Cursor model requires a source runner that supports branch model verification and launches its own CLI build. Cursor branches deliver or retry only the stored first prompt. Harness default uses normal readiness. An explicit model requires confirmation of its parameters for that reservation. Follow-ups and changes to the selected model wait until the first prompt is acknowledged or cancelled.
++- The source may be active or inactive, but must be idle, have no queued input, and belong to the authenticated namespace. Its machine must be online for a new launch. Sources and destinations include Claude Code, Codex and Cursor. For a Cursor source, send the exact directory the operator confirmed in `sourceDirectory`. Use `metadata.path` for `cursorWorkspaceKind: 'checkout'`, or the verified `metadata.worktree.worktreePath` for `cursorWorkspaceKind: 'nativeWorktree'`. A source with no recorded kind or a native worktree with no verified Git binding is ineligible. The source runner revalidates the binding before launch. A Cursor child that reuses that worktree retains its verified binding for subsequent branches. A Cursor destination requires `workspace: 'current'`. A Cursor destination can select a model ID from the machine catalog’s `availableModels` or `cliModelSkus`. A Cursor destination requires a runner and CLI that can confirm the branch reservation on startup and reconnect. Cursor branches deliver or retry only the stored first prompt. Harness default confirms readiness without model readback. An explicit model also confirms its parameters. A pending branch rechecks its worktree binding on reopen. Follow-ups and changes to the selected model wait until the first prompt is acknowledged or cancelled. A released prompt remains pending if cancellation cannot reach the child.
+ - `messageLocalId` (client local id) or `messageId` (hub message id; specify at most one) identifies an invoked user message. `before` excludes it; `after` includes it and subsequent output up to the next invoked user message. Omitting the id selects the idle tail.
+ - A fresh target receives one queued user prompt containing allowlisted visible prose/tool observations and the required new `instruction`. While a Cursor child starts, sending another message returns 409 until the first branch prompt is released. Native session ids, reasoning, private system events and pending input are not copied. Attachments and references larger than 256 KiB are rejected rather than silently omitted/truncated.
+ - Files are not rewound. `current` shares the source directory; `worktree` uses the existing runner worktree behavior at current Git HEAD and does not copy uncommitted changes.
+diff --git a/hub/src/store/sessions.ts b/hub/src/store/sessions.ts
+index be077416..15e4e12b 100644
+--- a/hub/src/store/sessions.ts
++++ b/hub/src/store/sessions.ts
+@@ -261,6 +261,7 @@ export function mergeSessionMetadata(prior: unknown, next: unknown): unknown {
+                     ...next.conversationBranch,
+                     selectedCursorModel: prior.conversationBranch.selectedCursorModel,
+                     cursorPromptLocalId: prior.conversationBranch.cursorPromptLocalId ?? next.conversationBranch.cursorPromptLocalId,
++                    cursorPromptWorktree: prior.conversationBranch.cursorPromptWorktree ?? next.conversationBranch.cursorPromptWorktree,
+                     cursorPromptReleased: prior.conversationBranch.cursorPromptReleased === true
+                         || next.conversationBranch.cursorPromptReleased === true
+                 }
+diff --git a/hub/src/sync/branchConversation.test.ts b/hub/src/sync/branchConversation.test.ts
+index c3c4d4e8..2fd12359 100644
+--- a/hub/src/sync/branchConversation.test.ts
++++ b/hub/src/sync/branchConversation.test.ts
+@@ -16,9 +16,10 @@ const request: BranchConversationRequest = {
+ function fixture(flavor: 'claude' | 'cursor' = 'claude') {
+     const store = new Store(':memory:')
+     const scheduledUpdates: string[] = []
+-    const io = { of: () => ({ to: (room: string) => ({ emit(event: string) {
+-        if (event === 'update') scheduledUpdates.push(room)
+-    } }) }) }
++    const io = { of: () => ({
++        adapter: { rooms: new Map<string, Set<string>>() },
++        to: (room: string) => ({ emit(event: string) { if (event === 'update') scheduledUpdates.push(room) } })
++    }) }
+     const engine = new SyncEngine(store, io as never, new RpcRegistry(), { broadcast() {} } as never)
+     engine.waitForSessionActive = async () => true
+     engine.waitForSessionReady = async () => 'ready'
+@@ -44,7 +45,7 @@ function fixture(flavor: 'claude' | 'cursor' = 'claude') {
+     rpc.listCursorModelsForMachine = async () => ({ success: true, availableModels: [{ modelId: 'cursor-model[fast=true]' }] })
+     return { store, engine, source, rpc, scheduledUpdates }
+ }
+-function confirmCursorBranchModel(engine: SyncEngine, childId: string, model: string) {
++function confirmCursorBranchModel(engine: SyncEngine, childId: string, model?: string) {
+     const branch = engine.getSession(childId)?.metadata?.conversationBranch
+     if (!branch) throw new Error('Expected a reserved Cursor branch')
+     if (!engine.getSession(childId)?.active) {
+@@ -155,7 +156,9 @@ describe('portable branch lifecycle', () => {
+             expect(scheduledUpdates).toContain(`session:${childId}`)
+             expect(restarted.getSession(childId)?.metadata?.conversationBranch?.cursorPromptReleased).toBe(true)
+             const reservation = store.messages.getAllMessages(childId)[0]
+-            store.messages.setMessagesDeliveryState(childId, [reservation.localId!], 'indeterminate')
++            const localId = reservation.localId
++            if (!localId) throw new Error('Expected the stored branch prompt to have a local ID')
++            store.messages.setMessagesDeliveryState(childId, [localId], 'indeterminate')
+             const { rpcGateway, messageService } = restarted as unknown as { rpcGateway: RpcGateway; messageService: MessageService }
+             let modelChanges = 0
+             rpcGateway.requestSessionConfig = async () => {
+@@ -168,9 +171,9 @@ describe('portable branch lifecycle', () => {
+                 expect(sessionId).toBe(childId)
+                 expect(messageId).toBe(reservation.id)
+                 expect(modelChanges).toBe(0)
+-                return { status: 'retried', localId: reservation.localId! }
++                return { status: 'retried', localId }
+             }
+-            expect(await restarted.retryIndeterminateMessage(childId, reservation.id)).toEqual({ status: 'retried', localId: reservation.localId })
++            expect(await restarted.retryIndeterminateMessage(childId, reservation.id)).toEqual({ status: 'retried', localId })
+             await expect(restarted.sendMessage(childId, { text: 'Follow-up' })).rejects.toThrow('Cursor branch is still starting')
+             store.messages.markMessagesInvoked(childId, [`branch-${request.requestId}`], Date.now())
+             sweep(restarted)
+@@ -199,18 +202,19 @@ describe('portable branch lifecycle', () => {
+             expect(await engine.retryIndeterminateMessage(childId, reservation.id)).toEqual({ status: 'retry-unavailable', localId })
+             expect(await engine.cancelQueuedMessage(childId, reservation.id)).toEqual({ status: 'cancelled', localId })
+             expect(engine.getSession(childId)?.metadata?.conversationBranch?.state).toBe('started')
+-            if (model) confirmCursorBranchModel(engine, childId, model)
+-            else engine.handleSessionReady({ sid: childId, time: Date.now() })
++            confirmCursorBranchModel(engine, childId, model)
+             expect(scheduledUpdates).not.toContain(`session:${childId}`)
+             expect(store.messages.getAllMessages(childId)).toEqual([])
+         } finally { engine.stop() }
+     })
+ 
+-    it('uses ordinary readiness for a default-model branch without letting a follow-up overtake the stored reservation', async () => {
++    it('requires reservation readiness with no model readback for a default-model branch', async () => {
+         const { engine, source, rpc, store, scheduledUpdates } = fixture()
+         let childId = ''
+         rpc.spawnSession = async (...args) => {
+             childId = args[17]!
++            expect(args[21]).toBe(true)
++            expect(args[3]).toBeUndefined()
+             engine.handleSessionAlive({ sid: childId, time: Date.now(), thinking: false, mode: 'remote' })
+             return { type: 'success', sessionId: childId }
+         }
+@@ -222,12 +226,49 @@ describe('portable branch lifecycle', () => {
+             await expect(engine.sendMessage(childId, { text: 'Follow-up' })).rejects.toThrow('Cursor branch is still starting')
+             expect(scheduledUpdates).not.toContain(`session:${childId}`)
+             engine.handleSessionReady({ sid: childId, time: Date.now() })
++            expect(scheduledUpdates).not.toContain(`session:${childId}`)
++            confirmCursorBranchModel(engine, childId)
+             expect(scheduledUpdates).toContain(`session:${childId}`)
+             expect(store.messages.getAllMessages(childId)[0].id).toBe(prompt.id)
++            await expect(engine.cancelQueuedMessage(childId, prompt.id)).resolves.toEqual({
++                status: 'busy', localId: `branch-${request.requestId}`
++            })
++            expect(store.messages.getAllMessages(childId)[0].id).toBe(prompt.id)
+             await expect(engine.sendMessage(childId, { text: 'Follow-up' })).rejects.toThrow('Cursor branch is still starting')
+         } finally { engine.stop() }
+     })
+ 
++    it('carries the reserved worktree identity into a pending Cursor reopen', async () => {
++        const { engine, source, rpc, store } = fixture('cursor')
++        engine.waitForSessionReady = async () => 'timeout'
++        rpc.spawnSession = async (...args) => ({ type: 'success', sessionId: args[17]! })
++        try {
++            const result = await engine.branchConversation(source.id, 'default', {
++                ...request, agent: 'cursor', model: undefined, workspace: 'current',
++                sourceDirectory: '/tmp/cursor-worktree'
++            })
++            if (result.type !== 'success') throw new Error(result.message)
++            const child = engine.getSession(result.sessionId)!
++            expect(child.metadata?.conversationBranch?.cursorPromptWorktree).toEqual({ basePath: '/tmp/work', identity: cursorBinding })
++            store.sessions.updateSessionMetadata(child.id, {
++                ...child.metadata, cursorSessionId: 'available-native-child', cursorSessionProtocol: 'acp'
++            }, child.metadataVersion, 'default')
++            ;(engine as unknown as { sessionCache: SessionCache }).sessionCache.refreshSession(child.id)
++            rpc.spawnSession = async (...args) => {
++                expect(args[1]).toBe('/tmp/cursor-worktree')
++                expect(args[12]).toBe(child.id)
++                expect(args[19]).toBe(false)
++                expect(args[20]).toEqual({ basePath: '/tmp/work', identity: cursorBinding })
++                expect(args[21]).toBe(true)
++                return { type: 'error', message: 'Cursor source worktree changed', childStarted: false }
++            }
++            expect(await engine.resumeSession(child.id, 'default')).toMatchObject({
++                type: 'error', message: 'Cursor source worktree changed'
++            })
++            expect(store.messages.getAllMessages(child.id)).toHaveLength(1)
++        } finally { engine.stop() }
++    })
++
+     it('branches from a stored terminal message and retains its boundary provenance', async () => {
+         const { store, engine, source, rpc } = fixture()
+         const terminal = store.messages.addMessage(source.id, { role: 'user', content: { type: 'text', text: 'Terminal prompt' } })
+@@ -455,7 +496,7 @@ describe('portable branch lifecycle', () => {
+         engine.waitForSessionReady = async () => {
+             await expect(engine.sendMessage(childId, { text: 'follow-up', localId: 'follow-up' })).rejects.toThrow('still starting')
+             expect(scheduledUpdates).not.toContain(`session:${childId}`)
+-            engine.handleSessionReady({ sid: childId, time: Date.now() })
++            confirmCursorBranchModel(engine, childId)
+             return 'ready'
+         }
+         try {
+diff --git a/hub/src/sync/messageService.ts b/hub/src/sync/messageService.ts
+index a5a997c2..7f51e447 100644
+--- a/hub/src/sync/messageService.ts
++++ b/hub/src/sync/messageService.ts
+@@ -602,7 +602,7 @@ export class MessageService {
+     async cancelQueuedMessage(
+         sessionId: string,
+         messageId: string,
+-        heldReservationLocalId?: string
++        options: { heldReservationLocalId?: string; releasedReservationLocalId?: string } = {}
+     ): Promise<CancelQueuedMessageResult> {
+         // Phase 1: look up the row WITHOUT deleting it.
+         // This lets us ask the CLI first and only DELETE if the CLI confirms removal.
+@@ -623,7 +623,7 @@ export class MessageService {
+         // Phase 2: row is still queued. Ask the CLI whether it already shifted the item
+         // (race window between collectBatch() shift and messages-consumed ack).
+         const { localId, resolvedId, scheduledAt } = lookup
+-        if (heldReservationLocalId && localId === heldReservationLocalId) {
++        if (options.heldReservationLocalId && localId === options.heldReservationLocalId) {
+             this.store.messages.deleteQueuedMessageById(sessionId, resolvedId)
+             this.forgetScheduledMatureNotified([localId])
+             this.publisher.emit({ type: 'message-cancelled', sessionId, messageId: resolvedId, localId })
+@@ -631,6 +631,9 @@ export class MessageService {
+         }
+         const shared = (this.store.sessions.getSession(sessionId)?.metadata as Metadata | null)?.capabilities?.concurrentClients === true
+         const connected = (this.io.of('/cli').adapter.rooms.get(`session:${sessionId}`)?.size ?? 0) > 0
++        if (!connected && localId && localId === options.releasedReservationLocalId) {
++            return { status: 'busy', localId }
++        }
+         if (shared && localId && !connected && (scheduledAt === null || scheduledAt <= Date.now())) {
+             // A shared worker keeps running through hub outages. Offline does
+             // not mean its native queue is empty; never claim cancellation.
+diff --git a/hub/src/sync/rpcGateway.ts b/hub/src/sync/rpcGateway.ts
+index a86a3ebc..2c1908ef 100644
+--- a/hub/src/sync/rpcGateway.ts
++++ b/hub/src/sync/rpcGateway.ts
+@@ -333,7 +333,7 @@ export class RpcGateway {
+         /** Pass false to reject a missing directory instead of letting the runner create it. */
+         approvedNewDirectoryCreation?: boolean,
+         cursorBranchWorktree?: CursorBranchWorktreeBinding,
+-        verifyCursorBranchModel = false
++        verifyCursorBranchReadiness = false
+     ): Promise<
+         | { type: 'success'; sessionId: string }
+         | {
+@@ -345,11 +345,12 @@ export class RpcGateway {
+             childStarted?: boolean
+         }
+     > {
+-        const method = verifyCursorBranchModel ? RPC_METHODS.SpawnCursorModelBranch
++        const method = verifyCursorBranchReadiness ? RPC_METHODS.SpawnCursorModelBranch
+             : cursorBranchWorktree ? RPC_METHODS.SpawnCursorWorktreeBranch : RPC_METHODS.SpawnHappySession
+         if (method !== RPC_METHODS.SpawnHappySession && !this.rpcRegistry.getSocketIdForMethod(`${machineId}:${method}`)) {
+-            const message = verifyCursorBranchModel
+-                ? 'Update the source runner to verify the selected Cursor branch model'
++            const message = verifyCursorBranchReadiness
++                ? (model ? 'Update the source runner to verify the selected Cursor branch model'
++                    : 'Update the source runner to confirm Cursor branch readiness')
+                 : 'The source runner cannot verify the Cursor worktree'
+             return { type: 'error', message, childStarted: false }
+         }
+diff --git a/hub/src/sync/syncEngine.ts b/hub/src/sync/syncEngine.ts
+index 442456a0..18e8342d 100644
+--- a/hub/src/sync/syncEngine.ts
++++ b/hub/src/sync/syncEngine.ts
+@@ -23,7 +23,7 @@ import type { AgentFlavor, BackgroundTask, CodexCollaborationMode, CopilotAgentM
+ import { hasConversationMessageContent, unwrapRoleWrappedRecordEnvelope } from '@hapi/protocol/messages'
+ import type { Server } from 'socket.io'
+ import { createHash, randomUUID } from 'node:crypto'
+-import { BranchConversationAgentSchema, resolveBranchSourceDirectory, type BranchConversationRequest, type BranchConversationResponse } from '@hapi/protocol/apiTypes'
++import { BranchConversationAgentSchema, resolveBranchSourceDirectory, resolvePendingCursorBranchWorktree, type BranchConversationRequest, type BranchConversationResponse } from '@hapi/protocol/apiTypes'
+ import { branchSessionId, buildBranchPrompt } from './branchTranscript'
+ import type { Store, CancelQueuedMessageResult } from '../store'
+ import type { StoredMessage } from '../store/types'
+@@ -903,7 +903,7 @@ export class SyncEngine {
+         }
+     }
+ 
+-    private cursorBranchPromptPending(session: Session | undefined): boolean {
++    private cursorBranchPromptPending(session: Session | null | undefined): boolean {
+         const branch = session?.metadata?.conversationBranch
+         return session?.metadata?.flavor === 'cursor' && branch !== undefined && branch.state !== 'started'
+     }
+@@ -948,7 +948,8 @@ export class SyncEngine {
+     }
+ 
+     private cursorBranchModelReady(session: Session): boolean {
+-        return session.metadata?.conversationBranch?.selectedCursorModel
++        const branch = session.metadata?.conversationBranch
++        return branch?.cursorPromptLocalId || branch?.selectedCursorModel
+             ? this.cursorBranchModelConfirmedIds.has(session.id)
+             : this.sessionReadyIds.has(session.id)
+     }
+@@ -956,7 +957,8 @@ export class SyncEngine {
+     handleSessionReady(payload: SessionReadyPayload): void {
+         const session = this.sessionCache.getSession(payload.sid)
+         const branch = session?.metadata?.conversationBranch
+-        if (branch?.selectedCursorModel && payload.cursorBranchModel?.requestFingerprint === branch.requestFingerprint
++        if (branch && (branch.cursorPromptLocalId || branch.selectedCursorModel)
++            && payload.cursorBranchModel?.requestFingerprint === branch.requestFingerprint
+             && payload.cursorBranchModel.model === branch.selectedCursorModel) {
+             this.cursorBranchModelConfirmedIds.add(payload.sid)
+         }
+@@ -2176,8 +2178,11 @@ export class SyncEngine {
+         const row = localId ? this.store.messages.lookupQueuedMessage(sessionId, localId) : undefined
+         const matchesReservation = localId && row && row.status !== 'absent' && row.status !== 'invoked'
+             && (messageId === localId || messageId === row.resolvedId)
+-        const held = matchesReservation && !session?.metadata?.conversationBranch?.cursorPromptReleased ? localId : undefined
+-        const result = await this.messageService.cancelQueuedMessage(sessionId, messageId, held)
++        const released = session?.metadata?.conversationBranch?.cursorPromptReleased
++        const result = await this.messageService.cancelQueuedMessage(sessionId, messageId, {
++            heldReservationLocalId: matchesReservation && !released ? localId : undefined,
++            releasedReservationLocalId: matchesReservation && released ? localId : undefined
++        })
+         if (matchesReservation && result.status === 'cancelled') this.recordCursorBranchPromptState(sessionId, 'settled')
+         return result
+     }
+@@ -2780,7 +2785,9 @@ export class SyncEngine {
+                 sourceSessionId: sessionId, messageLocalId: request.messageLocalId, messageId: request.messageId,
+                 boundary: request.boundary, mode: 'visible-text' as const,
+                 requestFingerprint: fingerprint, state: 'launching' as const,
+-                ...(request.agent === 'cursor' && { selectedCursorModel: request.model, cursorPromptLocalId: localId }),
++                ...(request.agent === 'cursor' && {
++                    selectedCursorModel: request.model, cursorPromptLocalId: localId, cursorPromptWorktree: cursorBranchWorktree
++                }),
+                 createdAt: Date.now(), messageCount: reference.messageCount, workspace: request.workspace
+             }
+             this.sessionCache.getOrCreateSession(`machine-spawn:${childId}`, {
+@@ -2823,7 +2830,7 @@ export class SyncEngine {
+                     // Cursor branches reuse the selected checkout, which may have been removed.
+                     sourceAgent === 'cursor' || request.agent === 'cursor' ? false : undefined,
+                     cursorBranchWorktree,
+-                    request.agent === 'cursor' && Boolean(request.model)
++                    request.agent === 'cursor'
+                 )
+                 if (spawn.type !== 'success') {
+                     if (spawn.childStarted === false && hasUntouchedBranchInput()) {
+@@ -2835,7 +2842,7 @@ export class SyncEngine {
+                 if (spawn.sessionId !== childId) throw new Error('Runner returned a different branch session id')
+                 if (request.agent === 'cursor') {
+                     const active = await this.waitForSessionActive(childId, 5_000)
+-                    const ready = active ? await this.waitForSessionReady(childId, 20_000, Boolean(branch.selectedCursorModel)) : 'timeout'
++                    const ready = active ? await this.waitForSessionReady(childId, 20_000, true) : 'timeout'
+                     const reportedStartupFailure = !active
+                         && this.store.messages.getAllMessages(childId).some(row => readCursorBranchDiagnostic(row)?.kind === 'startup')
+                     if ((ready === 'ended' || reportedStartupFailure) && hasUntouchedBranchInput(true)) {
+@@ -5822,9 +5829,13 @@ export class SyncEngine {
+                 }
+             }
+ 
+-            if (flavor === 'codex' && resumeToken) {
++            const pendingCursorBranch = this.cursorBranchPromptPending(liveBeforeSpawn)
++            const pendingCursorWorktree = resolvePendingCursorBranchWorktree(liveBeforeSpawn?.metadata ?? null)
++            if (pendingCursorBranch || (flavor === 'codex' && resumeToken)) {
+                 this.sessionReadyIds.delete(access.sessionId)
+                 this.cursorBranchModelConfirmedIds.delete(access.sessionId)
++            }
++            if (flavor === 'codex' && resumeToken) {
+                 this.writeCodexResumePending(access.sessionId, namespace, { machineId: targetMachine.id, nativeSessionId: resumeToken })
+             }
+             const spawnResult = await this.rpcGateway.spawnSession(
+@@ -5843,7 +5854,11 @@ export class SyncEngine {
+                 access.sessionId,
+                 session.collaborationMode ?? undefined,
+                 session.copilotAgentMode ?? undefined,
+-                resumedStartingMode
++                resumedStartingMode,
++                undefined, undefined, undefined,
++                pendingCursorBranch ? false : undefined,
++                pendingCursorWorktree,
++                pendingCursorBranch
+             )
+ 
+             if (spawnResult.type !== 'success') {
+@@ -6769,11 +6784,11 @@ export class SyncEngine {
+         return false
+     }
+ 
+-    async waitForSessionReady(sessionId: string, timeoutMs: number = 60_000, requireCursorBranchModel = false): Promise<'ready' | 'ended' | 'timeout'> {
++    async waitForSessionReady(sessionId: string, timeoutMs: number = 60_000, requireCursorBranchReadiness = false): Promise<'ready' | 'ended' | 'timeout'> {
+         const start = Date.now()
+         while (Date.now() - start < timeoutMs) {
+             if (this.sessionReadyIds.has(sessionId)
+-                && (!requireCursorBranchModel || this.cursorBranchModelConfirmedIds.has(sessionId))) {
++                && (!requireCursorBranchReadiness || this.cursorBranchModelConfirmedIds.has(sessionId))) {
+                 return 'ready'
+             }
+             const session = this.getSession(sessionId)
+diff --git a/shared/src/apiTypes.ts b/shared/src/apiTypes.ts
+index 3f2d6009..3abad359 100644
+--- a/shared/src/apiTypes.ts
++++ b/shared/src/apiTypes.ts
+@@ -19,6 +19,7 @@ import {
+     ResolvedPeerSpawnDefaultsSchema
+ } from './peerSpawnDefaults'
+ import type {
++    CursorBranchWorktreeBinding,
+     DecryptedMessage,
+     Machine,
+     Session
+@@ -826,12 +827,15 @@ export function resolveBranchSourceDirectory(metadata: Session['metadata']): str
+     return metadata.cursorWorkspaceKind === 'checkout' ? metadata.path : undefined
+ }
+ 
+-export const CursorBranchWorktreeBindingSchema = z.object({
+-    basePath: z.string().min(1),
+-    identity: z.string().regex(/^[0-9a-f]{64}$/)
+-}).strict()
++export { CursorBranchWorktreeBindingSchema, type CursorBranchWorktreeBinding } from './schemas'
+ 
+-export type CursorBranchWorktreeBinding = z.infer<typeof CursorBranchWorktreeBindingSchema>
++export function resolvePendingCursorBranchWorktree(metadata: Session['metadata']): CursorBranchWorktreeBinding | undefined {
++    const branch = metadata?.conversationBranch
++    if (metadata?.flavor !== 'cursor' || !branch || branch.state === 'started') return undefined
++    if (branch.cursorPromptWorktree) return branch.cursorPromptWorktree
++    const worktree = metadata.cursorWorkspaceKind === 'nativeWorktree' ? metadata.worktree : undefined
++    return worktree?.cursorBinding ? { basePath: worktree.basePath, identity: worktree.cursorBinding } : undefined
++}
+ 
+ export const BranchConversationRequestSchema = z.object({
+     requestId: z.uuid(),
+diff --git a/shared/src/schemas.ts b/shared/src/schemas.ts
+index 62fd3e23..bb5352df 100644
+--- a/shared/src/schemas.ts
++++ b/shared/src/schemas.ts
+@@ -59,6 +59,13 @@ const SessionCapabilitiesSchema = z.object({
+ 
+ export type ConversationHistoryCapabilities = z.infer<typeof ConversationHistoryCapabilitiesSchema>
+ 
++export const CursorBranchWorktreeBindingSchema = z.object({
++    basePath: z.string().min(1),
++    identity: z.string().regex(/^[0-9a-f]{64}$/)
++}).strict()
++
++export type CursorBranchWorktreeBinding = z.infer<typeof CursorBranchWorktreeBindingSchema>
++
+ export const WorktreeMetadataSchema = z.object({
+     basePath: z.string(),
+     branch: z.string(),
+@@ -225,6 +232,7 @@ export const MetadataSchema = z.object({
+         requestFingerprint: z.string(),
+         selectedCursorModel: z.string().optional(),
+         cursorPromptLocalId: z.string().optional(),
++        cursorPromptWorktree: CursorBranchWorktreeBindingSchema.optional(),
+         cursorPromptReleased: z.boolean().optional(),
+         state: z.enum(['launching', 'started', 'uncertain']),
+         createdAt: z.number(),
+diff --git a/shared/src/socket.ts b/shared/src/socket.ts
+index 90e645b4..81eb5357 100644
+--- a/shared/src/socket.ts
++++ b/shared/src/socket.ts
+@@ -254,7 +254,7 @@ export interface ServerToClientEvents {
+ export type SessionReadyPayload = {
+     sid: string
+     time: number
+-    cursorBranchModel?: { requestFingerprint: string; model: string }
++    cursorBranchModel?: { requestFingerprint: string; model?: string }
+ }
+ 
+ export interface ClientToServerEvents {

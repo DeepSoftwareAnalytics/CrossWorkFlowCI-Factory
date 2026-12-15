@@ -1234,10 +1234,11 @@ def only_external_actions(wf):
     if not isinstance(jobs, dict) or not jobs:
         return False
     for job in jobs.values():
-        if not isinstance(job, dict) or job.get("uses") or not job.get("steps"):
+        steps = job.get("steps") if isinstance(job, dict) else None
+        if not isinstance(job, dict) or job.get("uses") or not isinstance(steps, list) or not steps:
             return False
-        if any("run" in step or step.get("uses", "").partition("@")[0] not in actions
-               for step in job["steps"]):
+        if any(not isinstance(step, dict) or "run" in step or str(step.get("uses") or "").partition("@")[0] not in actions
+               for step in steps):
             return False
     return True
 
