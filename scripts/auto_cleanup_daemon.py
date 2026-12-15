@@ -215,7 +215,6 @@ def run_cycle() -> None:
             if (
                 cname.startswith(("cwci-rec-", "cwci-probe-"))
                 or (cname.endswith("verifier-1") and cimg == "cwci/gha-verifier:v1")
-                or cimg.startswith(("hardci-gha:", "hardci-gha-base:"))
             ):
                 if subprocess.run(["docker", "rm", "-f", cid], capture_output=True, timeout=60).returncode == 0:
                     rm_ctrs += 1
@@ -272,7 +271,8 @@ def run_cycle() -> None:
             age_h = parse_age_hours(created_at)
             should_rm = False
             if tag.startswith("hardci-gha:"):
-                if (tag in rejected and age_h >= rej_min_h) or (tag in archived_pub) or (tag not in archived_pub and age_h >= 5.0):
+                orphan_min_h = 0.35 if (not IS_205 and before_disk < 80.0) else 1.5
+                if (tag in rejected and age_h >= rej_min_h) or (tag in archived_pub) or (tag not in archived_pub and age_h >= orphan_min_h):
                     should_rm = True
             elif tag.startswith(("hardci-gha-base:", "hardci-probe-cache:")):
                 if age_h >= base_min_h:
@@ -425,7 +425,7 @@ def run_cycle() -> None:
             except Exception:
                 pass
         ps_own = subprocess.run(["ps", "-u", str(my_uid), "-o", "args="], capture_output=True, text=True).stdout
-        mirror_ttl = 10800 if (not IS_205 or before_root < 95.0) else 21600
+        mirror_ttl = 1500 if (not IS_205 and before_disk < 75.0) else (10800 if (not IS_205 or before_root < 95.0) else 21600)
         for mroot in (intake_dir / "git-mirrors", STATE / "harvest" / "git-mirrors"):
             if not mroot.is_dir():
                 continue
@@ -441,10 +441,10 @@ def run_cycle() -> None:
                     pass
         for sp in (intake_dir / "builds").glob("*/*/workflow-build/status.json"):
             try:
-                if (now - sp.stat().st_mtime) < 1500:
+                if (now - sp.stat().st_mtime) < 900:
                     continue
                 st_state = json.loads(sp.read_text()).get("state", "")
-                if st_state in ("build_failed", "filtered_out", "sharded_to_108_236_overflow", "unsupported"):
+                if st_state in ("image_ready", "build_failed", "filtered_out", "sharded_to_108_236_overflow", "unsupported"):
                     pdir = sp.parent.parent
                     for sub in ("source.git", "wrong", "right", "dest", "workflow-build/gha-context"):
                         sd = pdir / sub

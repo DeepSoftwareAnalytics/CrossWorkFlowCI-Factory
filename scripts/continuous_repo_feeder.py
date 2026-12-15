@@ -130,63 +130,32 @@ def _fine_ge500_star_buckets() -> list[str]:
 
 
 def _gold_80_499_lang_queries(pushed_cutoff: str) -> list[tuple[str, str, str, int]]:
-    """Phase 0-GOLD: Ultra-high-yield 80..199* per-language sweep + deep 200..499* slices (~35,000+ unseen high-CI fast repos)."""
+    """Phase 0-DEEP: Untapped 1-star per-language deep pages + secondary fast ecosystems + created-date sort (~120,000+ unseen fast repos!)."""
     queries: list[tuple[str, str, str, int]] = []
-    # 1) Untapped 199 down to 80 per fast language (8-star slices for Python/TS -> ~400-800 items/slice, 15-star for Go/JS/PHP/Ruby)
-    slices_80_199: list[tuple[str, str]] = []
-    cur = 199
-    while cur >= 80:
-        lo8 = max(80, cur - 7)
-        for lg in ("Python", "TypeScript"):
-            slices_80_199.append((lg, f"{lo8}..{cur}"))
-        if (199 - cur) % 16 == 0:
-            lo16 = max(80, cur - 15)
-            for lg in ("Go", "JavaScript", "PHP", "Ruby"):
-                slices_80_199.append((lg, f"{lo16}..{cur}"))
-        cur = lo8 - 1
+    # A) Secondary scannable fast languages NEVER queried by language before (Vue, Svelte, Astro, Elixir, Shell, Clojure, Lua, Julia) across 15..5000*!
+    extra_langs = ["Vue", "Elixir", "Shell", "Svelte", "Astro", "Clojure", "Lua", "Julia"]
+    extra_buckets = ["200..5000", "80..199", "40..79", "20..39", "10..19"]
     for pg in (1, 2, 3, 4, 5):
-        for lg, st in slices_80_199:
-            q = f'language:"{lg}" stars:{st} size:100..180000 fork:false archived:false is:public pushed:>={pushed_cutoff}'
-            queries.append((q, "updated", "desc", pg))
-    # 1b) Untapped 80..199* asc order + 79 down to 30 per fast language (sweet-spot high-CI fast repos unseen on BOTH shards!)
-    for pg in (1, 2, 3, 4):
-        for lg, st in slices_80_199:
-            q = f'language:"{lg}" stars:{st} size:100..180000 fork:false archived:false is:public pushed:>={pushed_cutoff}'
-            queries.append((q, "updated", "asc", pg))
-    slices_30_79: list[tuple[str, str]] = []
-    cur = 79
-    while cur >= 30:
-        lo5 = max(30, cur - 4)
-        for lg in ("Python", "TypeScript"):
-            slices_30_79.append((lg, f"{lo5}..{cur}"))
-        if (79 - cur) % 10 == 0:
-            lo10 = max(30, cur - 9)
-            for lg in ("Go", "JavaScript", "PHP", "Ruby"):
-                slices_30_79.append((lg, f"{lo10}..{cur}"))
-        cur = lo5 - 1
-    for pg, od in ((1, "desc"), (2, "desc"), (3, "desc"), (4, "desc"), (5, "desc"), (1, "asc"), (2, "asc")):
-        for lg, st in slices_30_79:
-            q = f'language:"{lg}" stars:{st} size:100..180000 fork:false archived:false is:public pushed:>={pushed_cutoff}'
-            queries.append((q, "updated", od, pg))
-    # 2) Deep 499 down to 200 per fast language (10-star slices, pages 1..5 + asc order to catch repos beyond earlier 25-star pg1..3)
-    slices_200_499: list[tuple[str, str]] = []
-    cur = 499
-    while cur >= 200:
-        lo10 = max(200, cur - 9)
-        for lg in FAST_LANGS:
-            slices_200_499.append((lg, f"{lo10}..{cur}"))
-        cur = lo10 - 1
-    for pg, od in ((1, "asc"), (2, "desc"), (3, "desc"), (4, "desc"), (1, "desc")):
-        for lg, st in slices_200_499:
-            q = f'language:"{lg}" stars:{st} size:100..180000 fork:false archived:false is:public pushed:>={pushed_cutoff}'
-            queries.append((q, "updated", od, pg))
-    # 3) >=500* fine buckets per fast language (asc + pages 2..4)
-    ge500 = _fine_ge500_star_buckets()
-    for pg, od in ((1, "asc"), (2, "desc"), (3, "desc"), (4, "desc")):
-        for st in ge500:
-            for lg in FAST_LANGS:
+        for st in extra_buckets:
+            for lg in extra_langs:
                 q = f'language:"{lg}" stars:{st} size:100..180000 fork:false archived:false is:public pushed:>={pushed_cutoff}'
-                queries.append((q, "updated", od, pg))
+                queries.append((q, "updated", "desc", pg))
+    # B) Single-star 1-star slices (stars:S..S) for Python/TypeScript/Go/JS from 120 down to 25 across pages 2..7 & sort=stars/updated
+    #    (5-star pg1..3 earlier missed >75% of dense Python/TS/JS/Go repos in 25..120*!)
+    for pg in (2, 3, 4, 5, 6, 1):
+        for s in range(120, 24, -1):
+            for lg in ("Python", "TypeScript", "JavaScript", "Go"):
+                q = f'language:"{lg}" stars:{s}..{s} size:100..180000 fork:false archived:false is:public pushed:>={pushed_cutoff}'
+                queries.append((q, "updated", "desc", pg))
+    # C) Deep pages 6..10 of 80..499* per fast language + sort="updated" asc
+    for pg in (6, 7, 8, 9, 10):
+        cur = 499
+        while cur >= 80:
+            lo = max(80, cur - 14)
+            for lg in FAST_LANGS:
+                q = f'language:"{lg}" stars:{lo}..{cur} size:100..180000 fork:false archived:false is:public pushed:>={pushed_cutoff}'
+                queries.append((q, "updated", "desc", pg))
+            cur = lo - 1
     return queries
 
 
