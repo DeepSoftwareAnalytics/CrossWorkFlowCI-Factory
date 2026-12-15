@@ -1,0 +1,446 @@
+diff --git a/docs/specs/runtime-native-steer.md b/docs/specs/runtime-native-steer.md
+index 21795a4..ceff93c 100644
+--- a/docs/specs/runtime-native-steer.md
++++ b/docs/specs/runtime-native-steer.md
+@@ -76,21 +76,11 @@ reasoning summaries plus started and completed tool work.
+ 16. Scope, Project Interface authority, Runner choice, credentials, Workdir,
+     and Runtime Non-Interactive Defaults do not change during steering.
+ 17. An applied Steering request does not mean that the model request succeeded.
+-    A later provider Turn failure appears as an error in the Conversation, with
+-    its redacted reason and Turn identity. Retained provider failure Events
+-    without a phase or reason still show a generic error.
+-
+-## Failure Diagnosis
+-
+-If the Conversation shows `Native steer applied` and the Runtime becomes idle
+-without a reply, check the next provider Turn result. DSH can acknowledge the
+-prompt write before the model endpoint rejects the request.
+-
+-For a token-limit HTTP 400, compare the projected DSH model `maxTokens` and
+-`contextWindow` with the limits of the deployed endpoint. Public model limits
+-can exceed a private deployment's limits. Set endpoint-specific limits in the
+-Model Provider catalog, then stop and resume only the affected Runtime Owner
+-to load the new projection. Do not automatically replay Accepted Steering.
++    A later terminal provider Turn failure appears as an error in the
++    Conversation, with its redacted reason and Turn identity. Non-terminal
++    provider retry notifications do not clear the active Turn or project an
++    error. Retained provider failure Events without a phase or reason still
++    show a generic error.
+ 
+ ## Implementation Decisions
+ 
+diff --git a/internal/daemon/provider_session_assembler_codex.go b/internal/daemon/provider_session_assembler_codex.go
+index d80da9a..ae827d1 100644
+--- a/internal/daemon/provider_session_assembler_codex.go
++++ b/internal/daemon/provider_session_assembler_codex.go
+@@ -85,6 +85,7 @@ func (a codexAssembler) Setup(ctx context.Context, bridge productionBridgeTransp
+ 	return providerSessionSetup{
+ 		Session: runtime.NewCodexProviderSession(runtime.CodexProviderSessionConfig{
+ 			Transport: bridge, SessionID: threadID, Capabilities: capabilities,
++			SecretValues: runtime.SecretValuesFromEnv(assembly.facts().Env, providerCredentialEnvValues(assembly.facts())),
+ 		}),
+ 		NativePath: strings.TrimSpace(assembly.request.Continuation.NativeSessionPath),
+ 	}, nil
+diff --git a/internal/daemon/provider_session_assembler_codex_test.go b/internal/daemon/provider_session_assembler_codex_test.go
+new file mode 100644
+index 0000000..2da4805
+--- /dev/null
++++ b/internal/daemon/provider_session_assembler_codex_test.go
+@@ -0,0 +1,54 @@
++package daemon
++
++import (
++	"context"
++	"encoding/json"
++	"strings"
++	"testing"
++
++	"pentest/internal/runtime"
++	"pentest/internal/runtimeplugin"
++	"pentest/internal/runtimeprofile"
++	"pentest/internal/task"
++)
++
++func TestCodexAssemblerRedactsExactCredentialEnvValuesInTerminalError(t *testing.T) {
++	secret := "opaque-custom-codex-credential"
++	bridge := &recordingDSHSetupBridge{
++		result: `{"thread":{"id":"thread-1"}}`,
++		closed: make(chan struct{}), terminated: make(chan struct{}),
++	}
++	setup, err := (codexAssembler{plugins: runtimeplugin.MustBuiltinRegistry()}).Setup(context.Background(), bridge, providerSessionAssembly{request: ProviderSessionLaunchRequest{
++		Provider: runtimeprofile.ProviderCodex, Runner: "sandbox",
++		Facts: ProviderSessionLaunchFacts{
++			Workdir: "/task/workdir", HostTaskRoot: "/host/task",
++			Env: map[string]string{"MIMO": secret}, CredentialEnvNames: []string{"MIMO"},
++		},
++	}})
++	if err != nil {
++		t.Fatalf("setup: %v", err)
++	}
++	codexSession, ok := setup.Session.(*runtime.CodexProviderSession)
++	if !ok {
++		t.Fatalf("session type = %T", setup.Session)
++	}
++	var got []map[string]any
++	codexSession.SetEventSink(func(_ task.EventKind, payload task.EventPayload) { got = append(got, map[string]any(payload)) })
++	codexSession.HandleEvent(runtime.SandboxBridgeEvent{
++		Method: "turn/completed",
++		Params: json.RawMessage(`{"threadId":"thread-1","turn":{"id":"turn-1","status":"failed","error":{"message":"upstream error for ` + secret + `"}}}`),
++	}, nil)
++	if len(got) != 1 {
++		t.Fatalf("events = %#v", got)
++	}
++	encoded, err := json.Marshal(got[0])
++	if err != nil {
++		t.Fatal(err)
++	}
++	if strings.Contains(string(encoded), secret) {
++		t.Fatalf("event leaked exact custom credential env value: %s", encoded)
++	}
++	if got[0]["error"] != "upstream error for [REDACTED]" {
++		t.Fatalf("error = %#v", got[0]["error"])
++	}
++}
+diff --git a/internal/runtime/codex_assisted.go b/internal/runtime/codex_assisted.go
+index 6c1f80e..d843619 100644
+--- a/internal/runtime/codex_assisted.go
++++ b/internal/runtime/codex_assisted.go
+@@ -94,6 +94,10 @@ func (s *CodexProviderSession) HandleEvent(event SandboxBridgeEvent, emit Provid
+ 	} else {
+ 		s.reasoning.Barrier()
+ 	}
++	if method == "error" && codexWillRetry(event.Params) {
++		s.emitCodexRetryingLifecycle(event, emit)
++		return
++	}
+ 	if strings.HasPrefix(method, "item/") {
+ 		s.emitCodexRuntimeOutput(event, emit)
+ 	} else {
+@@ -109,13 +113,21 @@ func (s *CodexProviderSession) HandleEvent(event SandboxBridgeEvent, emit Provid
+ 					payload["outcome"] = status
+ 				}
+ 			}
++			if payload["outcome"] == "failed" {
++				payload["phase"] = "provider_turn_failed"
++				if existing, _ := payload["error"].(string); strings.TrimSpace(existing) == "" {
++					if message := codexErrorMessage(event.Params); message != "" {
++						payload["error"] = s.redactErrorMessage(message)
++					}
++				}
++			}
+ 			if turnID := codexEventTurnID(event.Params); turnID != "" {
+ 				if lineage, ok := s.ResolveProviderSessionTurnLineage("", turnID); ok && lineage.ProviderTurnID == turnID {
+ 					payload["request_id"] = lineage.RequestID
+ 				}
+ 			}
+ 			if actualEmit != nil {
+-				actualEmit(kind, payload)
++				actualEmit(kind, s.redactEventPayload(payload))
+ 			}
+ 		})
+ 	}
+@@ -502,6 +514,75 @@ func codexToolStatus(status string) string {
+ 	}
+ }
+ 
++func (s *CodexProviderSession) emitCodexRetryingLifecycle(event SandboxBridgeEvent, emit ProviderSessionEmit) {
++	actualEmit := emit
++	if actualEmit == nil {
++		s.providerSessionAdapter.mu.Lock()
++		actualEmit = s.providerSessionAdapter.eventSink
++		s.providerSessionAdapter.mu.Unlock()
++	}
++	if actualEmit == nil {
++		return
++	}
++	params := map[string]any{}
++	if len(event.Params) > 0 && json.Unmarshal(event.Params, &params) != nil {
++		return
++	}
++	sessionID := s.methods.sessionID(params)
++	if sessionID == "" {
++		sessionID = s.SessionID()
++	}
++	turnID := s.methods.turnID(params)
++	if turnID == "" {
++		turnID = s.currentTurn()
++	}
++	requestID := providerJSONValue(params, "request_id", "requestId", "control_id", "controlId")
++	if turnID != "" {
++		if lineage, ok := s.ResolveProviderSessionTurnLineage("", turnID); ok && lineage.ProviderTurnID == turnID {
++			requestID = lineage.RequestID
++		}
++	}
++	payload := task.EventPayload{
++		"provider":         s.provider,
++		"provider_event":   event.Method,
++		"request_id":       requestID,
++		"session_id":       sessionID,
++		"provider_turn_id": turnID,
++		"mode":             string(ProviderSessionModeSendTurn),
++		"outcome":          "retrying",
++	}
++	if message := codexErrorMessage(event.Params); message != "" {
++		payload["error"] = s.redactErrorMessage(message)
++	}
++	actualEmit(task.EventKindLifecycle, s.redactEventPayload(payload))
++}
++
++func codexWillRetry(raw json.RawMessage) bool {
++	params := map[string]any{}
++	if len(raw) == 0 || json.Unmarshal(raw, &params) != nil {
++		return false
++	}
++	for _, key := range []string{"willRetry", "will_retry"} {
++		if retry, ok := params[key].(bool); ok {
++			return retry
++		}
++	}
++	return false
++}
++
++func codexErrorMessage(raw json.RawMessage) string {
++	params := map[string]any{}
++	if len(raw) == 0 || json.Unmarshal(raw, &params) != nil {
++		return ""
++	}
++	if turn, ok := params["turn"].(map[string]any); ok {
++		if message := providerErrorMessage(turn); message != "" {
++			return message
++		}
++	}
++	return providerErrorMessage(params)
++}
++
+ func codexTurnStatus(raw json.RawMessage) string {
+ 	params := map[string]any{}
+ 	if len(raw) == 0 || json.Unmarshal(raw, &params) != nil {
+diff --git a/internal/runtime/codex_provider_turns_test.go b/internal/runtime/codex_provider_turns_test.go
+index de53d7e..a393889 100644
+--- a/internal/runtime/codex_provider_turns_test.go
++++ b/internal/runtime/codex_provider_turns_test.go
+@@ -9,6 +9,7 @@ import (
+ 	"time"
+ 
+ 	"pentest/internal/task"
++	"pentest/internal/transcript"
+ )
+ 
+ func TestCodexProviderSessionMapsTurnStartAndInterrupt(t *testing.T) {
+@@ -321,3 +322,105 @@ func TestProviderSessionInterruptThenReplaceWaitsForMatchingTerminalNotification
+ 		t.Fatalf("replacement requests = %#v", requests)
+ 	}
+ }
++
++func TestCodexProviderSessionRetryableErrorFollowedByCompletionEmitsNoFailure(t *testing.T) {
++	session := NewCodexProviderSession(CodexProviderSessionConfig{
++		Transport: &fakeProviderTransport{}, SessionID: "thread-1", ThreadID: "thread-1", ActiveTurnID: "turn-1",
++	})
++	var events []transcript.Event
++	var payloads []task.EventPayload
++	session.SetEventSink(func(kind task.EventKind, payload task.EventPayload) {
++		payloads = append(payloads, payload)
++		events = append(events, transcript.Event{ID: "ev-" + string(rune('1'+len(events))), Seq: len(events) + 1, Kind: string(kind), Payload: payload})
++	})
++
++	session.HandleEvent(SandboxBridgeEvent{
++		Method: "error",
++		Params: json.RawMessage(`{"threadId":"thread-1","turnId":"turn-1","willRetry":true,"error":{"message":"Reconnecting... 1/5"}}`),
++	}, nil)
++
++	if !session.TurnBusy() || session.TurnState().ActiveTurnID != "turn-1" {
++		t.Fatalf("retryable error cleared active Turn: %#v", session.TurnState())
++	}
++	for _, payload := range payloads {
++		if payload["outcome"] == "failed" || payload["phase"] == "provider_turn_failed" {
++			t.Fatalf("retryable error emitted failure lifecycle: %#v", payload)
++		}
++	}
++
++	session.HandleEvent(SandboxBridgeEvent{
++		Method: "turn/completed",
++		Params: json.RawMessage(`{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}`),
++	}, nil)
++
++	if session.TurnBusy() {
++		t.Fatalf("completed Turn remained busy: %#v", session.TurnState())
++	}
++	entries := transcript.Build(transcript.Subject{}, events)
++	for _, entry := range entries {
++		if entry.Kind == transcript.KindError {
++			t.Fatalf("successful turn after retryable error must not show failure row: %#v", entries)
++		}
++	}
++}
++
++func TestCodexProviderSessionSurfacesStructuredTerminalErrorReasonsInTranscript(t *testing.T) {
++	secret := "opaque-codex-credential-value"
++	tests := []struct {
++		name     string
++		turnID   string
++		event    SandboxBridgeEvent
++		wantText string
++	}{
++		{
++			name:   "terminal error notification",
++			turnID: "turn-err",
++			event: SandboxBridgeEvent{
++				Method: "error",
++				Params: json.RawMessage(`{"threadId":"thread-1","turnId":"turn-err","willRetry":false,"error":{"message":"context window exceeded for ` + secret + ` and sk-live1234567890abcdef"}}`),
++			},
++			wantText: "context window exceeded for [REDACTED] and sk-[REDACTED]",
++		},
++		{
++			name:   "failed turn completed notification",
++			turnID: "turn-fail",
++			event: SandboxBridgeEvent{
++				Method: "turn/completed",
++				Params: json.RawMessage(`{"threadId":"thread-1","turn":{"id":"turn-fail","status":"failed","error":{"message":"model context limit exceeded (` + secret + `)"}}}`),
++			},
++			wantText: "model context limit exceeded ([REDACTED])",
++		},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			session := NewCodexProviderSession(CodexProviderSessionConfig{
++				Transport:    &fakeProviderTransport{},
++				SessionID:    "thread-1",
++				ThreadID:     "thread-1",
++				ActiveTurnID: tt.turnID,
++				SecretValues: []string{secret},
++			})
++			var events []transcript.Event
++			session.SetEventSink(func(kind task.EventKind, payload task.EventPayload) {
++				events = append(events, transcript.Event{ID: "ev-1", Seq: 1, Kind: string(kind), Payload: payload})
++			})
++
++			session.HandleEvent(tt.event, nil)
++
++			if session.TurnBusy() {
++				t.Fatalf("terminal error left Turn busy: %#v", session.TurnState())
++			}
++			entries := transcript.Build(transcript.Subject{}, events)
++			if len(entries) != 1 || entries[0].Kind != transcript.KindError {
++				t.Fatalf("terminal Codex failure must appear as one error entry, got %#v", entries)
++			}
++			if entries[0].Text != tt.wantText {
++				t.Fatalf("error text = %q, want %q", entries[0].Text, tt.wantText)
++			}
++			if strings.Contains(entries[0].Text, secret) || strings.Contains(entries[0].Text, "sk-live1234567890abcdef") {
++				t.Fatalf("error text leaked secret: %q", entries[0].Text)
++			}
++		})
++	}
++}
+diff --git a/internal/runtime/provider_adapter_codex.go b/internal/runtime/provider_adapter_codex.go
+index 3d673b2..827777f 100644
+--- a/internal/runtime/provider_adapter_codex.go
++++ b/internal/runtime/provider_adapter_codex.go
+@@ -14,6 +14,7 @@ type CodexProviderSessionConfig struct {
+ 	ThreadID     string
+ 	ActiveTurnID string
+ 	Capabilities runtimeplugin.Capabilities
++	SecretValues []string
+ }
+ 
+ type CodexProviderSession struct {
+@@ -79,8 +80,10 @@ func NewCodexProviderSession(config CodexProviderSessionConfig) *CodexProviderSe
+ 		},
+ 	}
+ 	capabilities := providerCapabilities(config.Capabilities)
++	adapter := newProviderSessionAdapter("codex", config.Transport, threadID, config.ActiveTurnID, capabilities, methods)
++	adapter.setRedactorSecrets(config.SecretValues)
+ 	return &CodexProviderSession{
+-		providerSessionAdapter: newProviderSessionAdapter("codex", config.Transport, threadID, config.ActiveTurnID, capabilities, methods),
++		providerSessionAdapter: adapter,
+ 		assisted:               newCodexAssistedSession(),
+ 		reasoning:              newReasoningDeltaBatcher(reasoningBatchWindow),
+ 	}
+diff --git a/internal/runtime/provider_adapter_events.go b/internal/runtime/provider_adapter_events.go
+index 3729ded..cedf10e 100644
+--- a/internal/runtime/provider_adapter_events.go
++++ b/internal/runtime/provider_adapter_events.go
+@@ -85,8 +85,8 @@ func (s *providerSessionAdapter) HandleEvent(event SandboxBridgeEvent, emit Prov
+ 	}
+ 	if outcome == "failed" {
+ 		payload["phase"] = "provider_turn_failed"
+-		if message := providerJSONValue(params, "error", "error_message", "message"); message != "" {
+-			payload["error"] = message
++		if message := providerErrorMessage(params); message != "" {
++			payload["error"] = s.redactErrorMessage(message)
+ 		}
+ 	}
+ 	if mode == ProviderSessionModePermissionResponse {
+diff --git a/internal/runtime/provider_adapter_mapping.go b/internal/runtime/provider_adapter_mapping.go
+index 67264f3..24f6815 100644
+--- a/internal/runtime/provider_adapter_mapping.go
++++ b/internal/runtime/provider_adapter_mapping.go
+@@ -26,6 +26,30 @@ func providerJSONValue(record map[string]any, keys ...string) string {
+ 	return ""
+ }
+ 
++func extractErrorMessage(value any) string {
++	switch typed := value.(type) {
++	case string:
++		return strings.TrimSpace(typed)
++	case map[string]any:
++		if message := providerJSONValue(typed, "message", "error_message", "errorMessage", "detail"); message != "" {
++			return message
++		}
++		if nested, ok := typed["error"]; ok {
++			return extractErrorMessage(nested)
++		}
++	}
++	return ""
++}
++
++func providerErrorMessage(record map[string]any) string {
++	for _, key := range []string{"error", "error_message", "errorMessage", "message", "detail"} {
++		if message := extractErrorMessage(record[key]); message != "" {
++			return message
++		}
++	}
++	return ""
++}
++
+ func nestedTurnID(record map[string]any) string {
+ 	if turn, ok := record["turn"].(map[string]any); ok {
+ 		return providerJSONValue(turn, "id", "turnId", "turn_id")
+diff --git a/internal/runtime/provider_adapters.go b/internal/runtime/provider_adapters.go
+index de124b7..bf7ce6a 100644
+--- a/internal/runtime/provider_adapters.go
++++ b/internal/runtime/provider_adapters.go
+@@ -232,6 +232,19 @@ func (s *providerSessionAdapter) redactEventPayload(payload task.EventPayload) t
+ 	return out
+ }
+ 
++func (s *providerSessionAdapter) redactErrorMessage(message string) string {
++	if strings.TrimSpace(message) == "" {
++		return ""
++	}
++	s.mu.Lock()
++	redactor := s.redactor
++	s.mu.Unlock()
++	if redactor != nil {
++		return redactor.RedactString(message)
++	}
++	return adapters.NewRedactor(nil).RedactString(message)
++}
++
+ func (s *providerSessionAdapter) forwardEvent(emit ProviderSessionEmit, kind task.EventKind, payload task.EventPayload) {
+ 	if emit == nil {
+ 		s.mu.Lock()
+diff --git a/scripts/agent-text-baseline.tsv b/scripts/agent-text-baseline.tsv
+index b7cfb2a..4401a43 100644
+--- a/scripts/agent-text-baseline.tsv
++++ b/scripts/agent-text-baseline.tsv
+@@ -103,7 +103,7 @@ docs/specs/challenge-project-workflow/design.md	5817
+ docs/specs/challenge-project-workflow/requirements.md	6816
+ docs/specs/challenge-project-workflow/tasks.md	2280
+ docs/specs/fgs-runtime-outbox-protocol.md	33348
+-docs/specs/runtime-native-steer.md	7613
++docs/specs/runtime-native-steer.md	8016
+ docs/superpowers/plans/2026-06-19-runtime-plugin-implementation.md	14561
+ docs/superpowers/plans/2026-06-19-runtime-transcript-implementation.md	12855
+ docs/superpowers/plans/2026-08-31-direction-a-ui-refinement.md	45993
