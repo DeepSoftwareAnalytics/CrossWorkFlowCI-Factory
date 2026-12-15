@@ -1090,12 +1090,14 @@ def is_core_business_source_paths(paths: list[str] | set[str] | tuple[str, ...])
 
 
 def final_commit_touches_non_test_source(source_git: Path, wrong: str, right: str) -> bool:
-    """Strict Anti-Fake-Hard Gate (blocks #47/#48/#49/#50 patterns):
-    1. `right` MUST NOT be a merge commit (`len(parents) >= 2`, e.g. `Merge main/commit into PR` like #47 and #50).
-    2. `right` commit subject MUST NOT be a `test(...)` / `docs(...)` / `style(...)` / `chore(...)` / `ci(...)` commit
-       or snapshot-refresh commit (like #48 and #49).
-    3. `right` ITSELF (`git diff right^..right`, NOT the multi-commit `wrong..right` span!) MUST modify >= 2 core
-       non-test business source files (or >= 1 core business source file with >= 40 changed lines when `right^ == wrong`).
+    """Anti-Fake-Hard Gate (strictly blocks Illusion A merge commits & pure test/snapshot fixes, while preserving multi-commit real bug fixes):
+    1. Illusion A block: `right` MUST NOT be a merge/revert commit (`len(parents) >= 2`), and `wrong..right` MUST NOT contain merge commits.
+    2. Snapshot-refresh block: `right` MUST NOT be a snapshot-refresh commit.
+    3. Multi-commit real bug-fix preservation:
+       - Single-commit (`right^ == wrong`): `right` must touch >= 1 core business source file.
+       - Multi-commit (`right^ != wrong`): passes if `right` touches >= 1 core business source file, OR if the full
+         `wrong..right` span modifies >= 2 core business source files (>= 40 core lines) and `right` is a lightweight
+         polish commit (<= 80 lines, zero `.snap` snapshot files).
     """
     if not source_git.is_dir() or not right:
         return True
@@ -1106,14 +1108,13 @@ def final_commit_touches_non_test_source(source_git: Path, wrong: str, right: st
         )
         full_msg = msg_r.stdout.strip() if msg_r.returncode == 0 else ""
         subj = full_msg.splitlines()[0].strip() if full_msg else ""
-        if subj:
-            if re.search(
-                r"^(?:merge\b|revert\b|(?:test|tests|docs|doc|style|chore|ci|build)(?:\([^)]*\))?!?:)",
-                subj, re.I,
-            ):
-                return False
+        if subj and re.search(r"^(?:merge\b|revert\b)", subj, re.I):
+            return False
         if full_msg and re.search(r"\b(?:refresh|update)\b[^.\n]{0,60}\bsnapshots?\b", full_msg, re.I):
             return False
+        is_aux_subject = bool(
+            subj and re.search(r"^(?:test|tests|docs|doc|style|chore|ci|build)(?:\([^)]*\))?!?:", subj, re.I)
+        )
 
         cat_r = subprocess.run(
             ["git", "-C", str(source_git), "cat-file", "-p", right],
@@ -1124,9 +1125,17 @@ def final_commit_touches_non_test_source(source_git: Path, wrong: str, right: st
             for ln in (cat_r.stdout.splitlines() if cat_r.returncode == 0 else [])
             if ln.startswith("parent ") and len(ln.split()) >= 2
         ]
-        # Ban ALL multi-parent merge commits (`Merge main/commit into feature-branch` — root cause of #47 & #50!)
+        # Ban ALL multi-parent merge commits (Illusion A)
         if len(raw_parents) >= 2:
             return False
+
+        if wrong:
+            mrg_r = subprocess.run(
+                ["git", "-C", str(source_git), "rev-list", "--merges", f"{wrong}..{right}"],
+                capture_output=True, text=True, timeout=10,
+            )
+            if mrg_r.returncode == 0 and mrg_r.stdout.strip():
+                return False
 
         par_r = subprocess.run(
             ["git", "-C", str(source_git), "rev-list", "--parents", "-n", "1", right],
@@ -1158,17 +1167,37 @@ def final_commit_touches_non_test_source(source_git: Path, wrong: str, right: st
                             parent_sha = raw_parents[0]
                 except Exception:
                     pass
+
+        span_core_files: list[str] = []
+        span_core_lines = 0
+        if wrong:
+            sr = subprocess.run(
+                ["git", "-C", str(source_git), "diff", "--numstat", wrong, right],
+                capture_output=True, text=True, timeout=10,
+            )
+            if sr.returncode == 0:
+                sp_paths: list[str] = []
+                for ln in sr.stdout.splitlines():
+                    parts = ln.split("\t", 2)
+                    if len(parts) != 3 or not parts[2].strip():
+                        continue
+                    fp = parts[2].strip()
+                    sp_paths.append(fp)
+                    if is_core_business_source_paths([fp]):
+                        try:
+                            span_core_lines += int(parts[0]) + int(parts[1])
+                        except ValueError:
+                            pass
+                span_core_files = is_core_business_source_paths(sp_paths)
+
         if not parent_sha:
-            if wrong:
-                dr = subprocess.run(
-                    ["git", "-C", str(source_git), "diff", "--name-only", wrong, right],
-                    capture_output=True, text=True, timeout=10,
-                )
-                if dr.returncode == 0:
-                    dpaths = [ln.strip() for ln in dr.stdout.splitlines() if ln.strip()]
-                    if dpaths and len(is_core_business_source_paths(dpaths)) < 2:
-                        return False
+            if wrong and span_core_files is not None:
+                if len(span_core_files) < 1:
+                    return False
+                if is_aux_subject and len(span_core_files) < 2:
+                    return False
             return True
+
         r = subprocess.run(
             ["git", "-C", str(source_git), "diff", "--numstat", parent_sha, right],
             capture_output=True, text=True, timeout=10,
@@ -1177,6 +1206,7 @@ def final_commit_touches_non_test_source(source_git: Path, wrong: str, right: st
             return True
         final_paths: list[str] = []
         core_lines = 0
+        final_total_lines = 0
         for ln in r.stdout.splitlines():
             parts = ln.split("\t", 2)
             if len(parts) != 3:
@@ -1185,18 +1215,27 @@ def final_commit_touches_non_test_source(source_git: Path, wrong: str, right: st
             if not fp:
                 continue
             final_paths.append(fp)
+            try:
+                chg = int(parts[0]) + int(parts[1])
+            except ValueError:
+                chg = 0
+            final_total_lines += chg
             if is_core_business_source_paths([fp]):
-                try:
-                    core_lines += int(parts[0]) + int(parts[1])
-                except ValueError:
-                    pass
+                core_lines += chg
         if not final_paths:
             return True
         core_files = is_core_business_source_paths(final_paths)
         is_direct_single_commit = bool(wrong and parent_sha.startswith(wrong[:12]))
-        if is_direct_single_commit and len(core_files) >= 1:
+        if is_direct_single_commit or not wrong:
+            if is_aux_subject and core_lines < 20 and len(core_files) < 2:
+                return False
+            return len(core_files) >= 1
+
+        # Multi-commit span (`wrong..right` >= 2 commits, zero merges):
+        if len(core_files) >= 1:
             return True
-        if len(core_files) >= 2 or (len(core_files) >= 1 and core_lines >= 20):
+        has_snap = any(fp.lower().endswith((".snap", ".snapshot")) for fp in final_paths)
+        if not has_snap and len(span_core_files) >= 2 and span_core_lines >= 40 and final_total_lines <= 80:
             return True
         return False
     except (OSError, subprocess.TimeoutExpired):
@@ -2508,7 +2547,7 @@ def collect(*, publish=True):
                 )
             )
             if _hf_v2_f:
-                meets_ultra_floor = meets_ultra_floor or ((nt_lines >= 35 and nt_files >= 2) if row.get("golden_domain") else (nt_lines >= 60 and nt_files >= 3))
+                meets_ultra_floor = meets_ultra_floor or ((nt_lines >= 35 and nt_files >= 2) if row.get("golden_domain") else (nt_lines >= 40 and nt_files >= 2))
             elif policy.get("hard_source_gate"):
                 meets_ultra_floor = meets_ultra_floor or ((nt_lines >= 80 and nt_files >= 3) if row.get("golden_domain") else (nt_lines >= 150 and nt_files >= 4))
             if not meets_ultra_floor:

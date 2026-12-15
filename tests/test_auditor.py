@@ -1525,6 +1525,55 @@ jobs:
             self.assertEqual([r["repository"] for r in res["excluded_simple"]], ["acme/leaf-app"])
             self.assertEqual(res["excluded_repo_cap"], 1)
 
+    def test_final_commit_gate_blocks_merge_and_pure_test_while_rescuing_multicommit_fix(self):
+        import subprocess
+        from cwci import auditor
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            def git(*a):
+                return subprocess.check_output(["git", "-C", str(repo), *a], text=True).strip()
+            git("init", "-b", "main")
+            git("config", "user.email", "t@example.com")
+            git("config", "user.name", "Tester")
+            (repo / "src").mkdir()
+            (repo / "tests").mkdir()
+            (repo / "src" / "a.py").write_text("x = 1\n" * 25)
+            (repo / "src" / "b.py").write_text("y = 2\n" * 25)
+            (repo / "tests" / "test_ab.py").write_text("def test_ok(): assert True\n")
+            git("add", ".")
+            git("commit", "-m", "base wrong")
+            wrong = git("rev-parse", "HEAD")
+
+            # Case B (Illusion B): Single-commit pure test edit -> REJECTED
+            (repo / "tests" / "test_ab.py").write_text("def test_ok(): assert 1 == 1\n")
+            git("add", ".")
+            git("commit", "-m", "fix test assertion")
+            pure_test_right = git("rev-parse", "HEAD")
+            self.assertFalse(auditor.final_commit_touches_non_test_source(repo / ".git", wrong, pure_test_right))
+
+            # Case C (Real multi-commit bug fix): Commit 1 fixes 2 core files (50L), Commit 2 polishes 6 lines -> ACCEPTED
+            git("reset", "--hard", wrong)
+            (repo / "src" / "a.py").write_text("x = 10\n" * 30)
+            (repo / "src" / "b.py").write_text("y = 20\n" * 30)
+            git("add", ".")
+            git("commit", "-m", "fix core logic across a and b")
+            (repo / "README.md").write_text("updated notes\n")
+            git("add", ".")
+            git("commit", "-m", "polish notes after core fix")
+            multi_right = git("rev-parse", "HEAD")
+            self.assertTrue(auditor.final_commit_touches_non_test_source(repo / ".git", wrong, multi_right))
+
+            # Case A (Illusion A): Merge commit -> REJECTED
+            git("checkout", "-b", "other", wrong)
+            (repo / "src" / "c.py").write_text("z = 3\n" * 30)
+            git("add", ".")
+            git("commit", "-m", "upstream main change")
+            git("checkout", "main")
+            git("merge", "--no-ff", "other", "-m", "Merge branch 'other' into main")
+            merge_right = git("rev-parse", "HEAD")
+            self.assertFalse(auditor.final_commit_touches_non_test_source(repo / ".git", wrong, merge_right))
+
 
 if __name__ == "__main__":
     import unittest

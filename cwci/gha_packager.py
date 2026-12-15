@@ -3101,20 +3101,18 @@ def _evaluate_strict_killer_000_gate(
     is_deep_two_file_rewrite = c_tot >= 150 and c_del >= 15
 
     if total_jobs >= 2 or has_svc or num_wfs >= 2:
-        min_cf = 2 if is_deep_two_file_rewrite else 3
-        min_ctot = 80
+        min_cf = 2
+        min_ctot = 45
     else:
-        # Under failing-jobs-only (+ 1 light lint sibling when present), genuine single-job
-        # hardcore multi-file fixes (e.g. >=3F/95L or 2F/180L deep rewrite) are valid hard tasks.
-        min_cf = 2 if (c_tot >= 180 and c_del >= 20) else 3
-        min_ctot = 95
+        min_cf = 2
+        min_ctot = 55
     if cf < min_cf or c_tot < min_ctot:
         return f"prebuild_too_easy_for_000_sprint (real code diff {cf}F/{c_tot}L [+{c_add}/-{c_del}] below {min_cf}F/{min_ctot}L)"
-    if c_add < 25:
-        return f"prebuild_trivial_deletion_only_too_easy (real code additions +{c_add}/-{c_del} < 25L)"
-    if tf > 0 and not has_svc and c_del < 25 and c_add >= 120:
+    if c_add < 15:
+        return f"prebuild_trivial_deletion_only_too_easy (real code additions +{c_add}/-{c_del} < 15L)"
+    if tf > 0 and not has_svc and (c_del < 5 or (c_del <= 8 and c_add >= 250 and c_del * 30 < c_add)) and c_add >= 180:
         return f"prebuild_greenfield_feature_shallow_src_del (+{c_add}/-{c_del} in {cf}F with {tf} test files; likely stale test fixture)"
-    if tf > 0 and not has_svc and c_del < 15 and t_tot > c_tot:
+    if tf > 0 and not has_svc and c_del < 5 and t_tot > c_tot * 3:
         return f"prebuild_test_dominated_shallow_src_del (code +{c_add}/-{c_del} vs test +{t_add}/-{t_del})"
     all_kept_jids = [str(j) for jl in jobs_map.values() for j in jl if j]
     if all_kept_jids and all(_AUX_JOB.search(j) and not _CORE_JOB.search(j) for j in all_kept_jids):
@@ -11760,7 +11758,7 @@ def build_gha_image(
     # historical log reports >3000 tests convert ~3x worse (92% of such evaluations end in oracle_unexpected_reward /
     # nop_offline_env_error / nop_unexpected_reward) because a handful of environment-coupled tests in a huge suite
     # can never all go green offline. Reject them BEFORE docker build (v2-consistent: select, never cherry-pick tests).
-    _ts_cap = int(_early_policy.get("max_historical_test_count", os.environ.get("CWCI_MAX_HISTORICAL_TEST_COUNT", "3000")) or 0)
+    _ts_cap = int(_early_policy.get("max_historical_test_count", os.environ.get("CWCI_MAX_HISTORICAL_TEST_COUNT", "6000")) or 0)
     if _ts_cap > 0 and not _has_local_image_repair:
         try:
             _hist_tc = historical_failing_job_test_count(row)
@@ -12372,9 +12370,11 @@ def build_gha_image(
                         )
                     rec_wall_budget = _rem_build_sec(90)
                     _is_compiled_eco = any(t in eco["tools"] for t in ("rust", "java", "cpp"))
-                    _fast_lang_cap = int(os.environ.get("CWCI_FAST_LANG_RECORD_TIMEOUT", "420") or 420)
-                    default_rc_to = "600" if _is_compiled_eco else str(_fast_lang_cap)
+                    _fast_lang_cap = int(os.environ.get("CWCI_FAST_LANG_RECORD_TIMEOUT", "720") or 720)
+                    default_rc_to = "900" if _is_compiled_eco else str(_fast_lang_cap)
                     cfg_rec_timeout = int(os.environ.get("HARDCI_GHA_RECORD_TIMEOUT", default_rc_to) or default_rc_to)
+                    if cfg_rec_timeout == 600 and int(default_rc_to) > 600:
+                        cfg_rec_timeout = int(default_rc_to)
                     if not _is_compiled_eco:
                         cfg_rec_timeout = min(cfg_rec_timeout, _fast_lang_cap)
                     eff_rc_timeout = min(cfg_rec_timeout, max(90, rec_wall_budget - 60))

@@ -1511,8 +1511,8 @@ jobs:
             ok = gha_packager._evaluate_strict_killer_000_gate(dest, {}, {"ci.yml": ["lint", "test"]})
             self.assertIsNone(ok)
 
-            # Case 3: Under failing-job-only policy (v978), 5F/175L bi-directional single-job passes,
-            # while shallow 2F/70L is rejected by prebuild_too_easy_for_000_sprint
+            # Case 3: Relaxed 0/0/0 bar admits 5F/175L AND 2F/70L bi-directional multi-file fixes,
+            # while rejecting 1F/35L single-file shallow fixes via prebuild_too_easy_for_000_sprint
             for i in range(5):
                 (w / "src" / f"m{i}.py").write_text("broken = 1\n" * 10)
                 (r / "src" / f"m{i}.py").write_text("fixed = 2\n" * 25)
@@ -1521,9 +1521,13 @@ jobs:
             for i in (2, 3, 4):
                 (w / "src" / f"m{i}.py").unlink()
                 (r / "src" / f"m{i}.py").unlink()
-            rej_2f = gha_packager._evaluate_strict_killer_000_gate(dest, {}, {"ci.yml": ["lint", "test"]})
-            self.assertIsNotNone(rej_2f)
-            self.assertIn("prebuild_too_easy_for_000_sprint", rej_2f)
+            ok_2f = gha_packager._evaluate_strict_killer_000_gate(dest, {}, {"ci.yml": ["lint", "test"]})
+            self.assertIsNone(ok_2f)
+            (w / "src" / "m1.py").unlink()
+            (r / "src" / "m1.py").unlink()
+            rej_1f = gha_packager._evaluate_strict_killer_000_gate(dest, {}, {"ci.yml": ["lint", "test"]})
+            self.assertIsNotNone(rej_1f)
+            self.assertIn("prebuild_too_easy_for_000_sprint", rej_1f)
 
             # Case 4: Sparse workflow-only `wrong`/`right` directory with `developer.patch` present parses `developer.patch`
             sparse = Path(tmp) / "sparse"
