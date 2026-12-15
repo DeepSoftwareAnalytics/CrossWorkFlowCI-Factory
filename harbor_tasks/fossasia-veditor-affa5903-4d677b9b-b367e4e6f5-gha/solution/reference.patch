@@ -1,0 +1,2639 @@
+diff --git a/app/models.py b/app/models.py
+index f05566d..4060fd0 100644
+--- a/app/models.py
++++ b/app/models.py
+@@ -82,6 +82,20 @@ class User(Base):
+         nullable=True,
+         default=None,
+     )
++    organizer_requested: Mapped[bool] = mapped_column(
++        Boolean,
++        default=False,
++        server_default=text("false"),
++        nullable=False,
++    )
++    organizer_request_note: Mapped[str | None] = mapped_column(
++        String(1000),
++        nullable=True,
++    )
++    organizer_requested_at: Mapped[datetime | None] = mapped_column(
++        DateTime(timezone=True),
++        nullable=True,
++    )
+     created_at: Mapped[datetime] = mapped_column(
+         DateTime(timezone=True),
+         server_default=func.now(),
+@@ -142,6 +156,13 @@ class Event(Base):
+     def _validate_retention_overrides(self, key: str, value: Any) -> Any:
+         return validate_retention_overrides(value)
+ 
++    @property
++    def is_eventyay_synced(self) -> bool:
++        if not isinstance(self.source, str):
++            return False
++        src = self.source.strip().lower()
++        return src in ("eventyay", "platform") or "eventyay" in src or "sso" in src
++
+ 
+ class Client(Base):
+     __tablename__ = "clients"
+@@ -233,6 +254,11 @@ class Talk(Base):
+     def _validate_speaker_email(self, key: str, value: str | None) -> str | None:
+         return value.strip().lower() or None if value else None
+ 
++    @property
++    def is_eventyay_synced(self) -> bool:
++        ev = getattr(self, "event", None)
++        return ev.is_eventyay_synced if ev else False
++
+ 
+ class Job(Base):
+     __tablename__ = "jobs"
+diff --git a/app/routes/admin.py b/app/routes/admin.py
+index a7053e3..ed7aa26 100644
+--- a/app/routes/admin.py
++++ b/app/routes/admin.py
+@@ -177,9 +177,16 @@ def list_users(
+     search: str | None = Query(None),
+     q: str | None = Query(None),
+     email: str | None = Query(None),
++    pending: bool | None = Query(None),
+ ):
+     search_term = (search or q or email or "").strip()
+     query = db.query(models.User)
++    pending_filter = pending is True or request.query_params.get("pending") in (
++        "true",
++        "1",
++    )
++    if pending_filter:
++        query = query.filter(models.User.organizer_requested.is_(True))
+     if search_term:
+         escaped_search = (
+             search_term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+@@ -231,6 +238,9 @@ def list_users(
+             func.count(case((models.User.role == "organizer", 1))).label(
+                 "organizer_users"
+             ),
++            func.count(case((models.User.organizer_requested.is_(True), 1))).label(
++                "pending_requests"
++            ),
+         ).first()
+ 
+         macro_stats = {
+@@ -239,6 +249,7 @@ def list_users(
+             "inactive_users": 0,
+             "admin_users": 0,
+             "organizer_users": 0,
++            "pending_requests": 0,
+             **(
+                 {k: v or 0 for k, v in macro_row._asdict().items()} if macro_row else {}
+             ),
+@@ -266,6 +277,7 @@ def list_users(
+                 "macro_stats": macro_stats,
+                 "pagination": pagination,
+                 "search": search_term,
++                "pending_filter": pending_filter,
+             },
+         )
+ 
+@@ -279,13 +291,16 @@ def promote_user(
+     payload: schemas.UserPromoteRequest,
+     db: Annotated[Session, Depends(get_db)],
+ ):
+-    target = db.query(models.User).filter(models.User.id == id).first()
++    target = (
++        db.query(models.User).filter(models.User.id == id).with_for_update().first()
++    )
+     if not target:
+         raise HTTPException(
+             status_code=status.HTTP_404_NOT_FOUND,
+             detail="User not found",
+         )
+ 
++    db.refresh(target)
+     if target.role == "admin" and target.is_active and payload.role != "admin":
+         admin_ids = lock_active_admins(db)
+         db.refresh(target)
+@@ -296,6 +311,9 @@ def promote_user(
+             )
+ 
+     target.role = payload.role
++    if payload.role == "organizer" and target.organizer_requested:
++        target.organizer_requested = False
++        target.organizer_request_note = None
+     db.commit()
+     db.refresh(target)
+     return target
+diff --git a/app/routes/auth.py b/app/routes/auth.py
+index 14a4d80..5e7ad24 100644
+--- a/app/routes/auth.py
++++ b/app/routes/auth.py
+@@ -21,6 +21,7 @@ from app.security import (
+     decode_email_verification_token,
+     decode_password_reset_token,
+     decode_session_token,
++    decode_sso_token,
+     hash_password,
+     is_valid_email,
+     verify_password,
+@@ -736,6 +737,78 @@ def verify_email_resend_submit(
+     )
+ 
+ 
++@router.post("/users/request-organizer", response_model=schemas.UserRead)
++def request_organizer_role(
++    payload: schemas.OrganizerRequestCreate,
++    request: Request,
++    db: Annotated[Session, Depends(get_db)],
++):
++    """Allow a standard user to request organizer role elevation."""
++    cookie_token = request.cookies.get("veditor_session")
++    if (
++        cookie_token and decode_sso_token(cookie_token) is not None
++    ) or request.headers.get("X-SSO-Token"):
++        raise HTTPException(
++            status_code=status.HTTP_403_FORBIDDEN,
++            detail="SSO sessions cannot request organizer access",
++        )
++
++    user = _get_authenticated_user_from_cookie(request, db)
++    if not user:
++        raise HTTPException(
++            status_code=status.HTTP_401_UNAUTHORIZED,
++            detail="Authentication required",
++        )
++    if user.role != "user":
++        raise HTTPException(
++            status_code=status.HTTP_400_BAD_REQUEST,
++            detail="Only standard users can request organizer access",
++        )
++    if user.organizer_requested:
++        raise HTTPException(
++            status_code=status.HTTP_409_CONFLICT,
++            detail="An organizer access request is already pending",
++        )
++    from datetime import UTC, datetime
++
++    requested_at = datetime.now(UTC)
++    note_val = (payload.note or "").strip() or None
++
++    rows_updated = (
++        db.query(models.User)
++        .filter(
++            models.User.id == user.id,
++            models.User.role == "user",
++            models.User.organizer_requested.is_(False),
++        )
++        .update(
++            {
++                models.User.organizer_requested: True,
++                models.User.organizer_request_note: note_val,
++                models.User.organizer_requested_at: requested_at,
++            },
++            synchronize_session="fetch",
++        )
++    )
++    if not rows_updated:
++        current_db_user = (
++            db.query(models.User).filter(models.User.id == user.id).first()
++        )
++        if current_db_user and current_db_user.role != "user":
++            raise HTTPException(
++                status_code=status.HTTP_400_BAD_REQUEST,
++                detail="Only standard users can request organizer access",
++            )
++        raise HTTPException(
++            status_code=status.HTTP_409_CONFLICT,
++            detail="An organizer access request is already pending",
++        )
++    db.commit()
++    db.refresh(user)
++    logger.info("User %s submitted organizer role request", user.email)
++    return user
++
++
+ @router.get("/forgot-password", response_class=HTMLResponse)
+ def forgot_password_page(
+     request: Request,
+diff --git a/app/routes/talks.py b/app/routes/talks.py
+index 45ec1f1..0a0bdad 100644
+--- a/app/routes/talks.py
++++ b/app/routes/talks.py
+@@ -657,29 +657,78 @@ def handoff_talk(
+         _apply_intro_outro_config(talk, payload, storage)
+     if payload.speaker_email is not None:
+         talk.speaker_email = payload.speaker_email.strip() or None
+-    if not talk.speaker_email:
+-        raise HTTPException(
+-            status_code=status.HTTP_400_BAD_REQUEST,
+-            detail="speaker_email is required for handoff",
+-        )
++
++    event = (
++        talk.event
++        if getattr(talk, "event", None)
++        else db.query(models.Event).filter(models.Event.id == talk.event_id).first()
++    )
++    event_synced = False
++    if event is not None and isinstance(event, models.Event):
++        event_synced = event.is_eventyay_synced
++    elif event is not None:
++        src = getattr(event, "source", None)
++        if isinstance(src, str) and src.strip():
++            src_lower = src.strip().lower()
++            event_synced = (
++                src_lower in ("eventyay", "platform")
++                or "eventyay" in src_lower
++                or "sso" in src_lower
++            )
++
++    is_eventyay = (
++        getattr(user, "is_sso", False) is True
++        or getattr(user, "is_platform", False) is True
++        or event_synced
++    )
++
++    if talk.status == "pending_bounds":
++        if is_eventyay:
++            raise HTTPException(
++                status_code=status.HTTP_400_BAD_REQUEST,
++                detail="Handoff email cannot be sent for talks synced from Eventyay (managed via SSO)",
++            )
++        if not talk.speaker_email:
++            raise HTTPException(
++                status_code=status.HTTP_400_BAD_REQUEST,
++                detail="speaker_email is required to resend handoff email",
++            )
+ 
+     now = datetime.now(UTC)
+-    if talk.handed_off_at and now - talk.handed_off_at < timedelta(seconds=60):
++    handed_off_at = (
++        talk.handed_off_at.replace(tzinfo=UTC)
++        if talk.handed_off_at and talk.handed_off_at.tzinfo is None
++        else talk.handed_off_at
++    )
++    if (
++        not is_eventyay
++        and talk.speaker_email
++        and handed_off_at
++        and now - handed_off_at < timedelta(seconds=60)
++    ):
+         raise HTTPException(
+             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+             detail="A handoff email was sent recently; please wait before resending",
+         )
+ 
+-    if talk.status == "pending_intro_outro":
++    is_initial_handoff = talk.status == "pending_intro_outro"
++    if is_initial_handoff:
+         advance(talk, "pending_bounds")
+-    talk.handed_off_at = now
+-    talk.handed_off_by_user_id = user.user_id if not user.is_machine else None
++
++    send_email = bool(talk.speaker_email) and not is_eventyay
++    if send_email:
++        talk.handed_off_at = now
++        talk.handed_off_by_user_id = user.user_id if not user.is_machine else None
++
+     db.commit()
+     db.refresh(talk)
+-    light_queue.enqueue(job_send_speaker_handoff_email, talk.id)
+ 
+-    client_id = user.client_id if (user and user.is_machine) else None
+-    dispatch_talk_webhook("talk.bounds_pending", talk, db, client_id=client_id)
++    if send_email:
++        light_queue.enqueue(job_send_speaker_handoff_email, talk.id)
++
++    if is_initial_handoff:
++        client_id = user.client_id if (user and user.is_machine) else None
++        dispatch_talk_webhook("talk.bounds_pending", talk, db, client_id=client_id)
+ 
+     return schemas.TalkRead.model_validate(talk)
+ 
+diff --git a/app/schemas.py b/app/schemas.py
+index f1933a8..956361a 100644
+--- a/app/schemas.py
++++ b/app/schemas.py
+@@ -385,10 +385,17 @@ class UserRead(BaseModel):
+     email: str
+     role: str
+     is_active: bool
++    organizer_requested: bool = False
++    organizer_request_note: str | None = None
++    organizer_requested_at: datetime | None = None
+     created_at: datetime
+     model_config = ConfigDict(from_attributes=True)
+ 
+ 
++class OrganizerRequestCreate(BaseModel):
++    note: str | None = Field(default=None, max_length=500)
++
++
+ class UserPromoteRequest(BaseModel):
+     role: Literal["user", "organizer"]
+ 
+diff --git a/app/tasks.py b/app/tasks.py
+index 17ba434..41a0771 100644
+--- a/app/tasks.py
++++ b/app/tasks.py
+@@ -1355,6 +1355,24 @@ def job_send_speaker_handoff_email(talk_id: int) -> bool:
+             )
+             return True
+         event = db.query(Event).filter(Event.id == talk.event_id).first()
++        event_synced = False
++        if event is not None and isinstance(event, Event):
++            event_synced = event.is_eventyay_synced
++        elif event is not None:
++            src = getattr(event, "source", None)
++            if isinstance(src, str) and src.strip():
++                src_lower = src.strip().lower()
++                event_synced = (
++                    src_lower in ("eventyay", "platform")
++                    or "eventyay" in src_lower
++                    or "sso" in src_lower
++                )
++
++        if event_synced:
++            logger.info(
++                "Skipping handoff email: talk %s is synced from Eventyay/SSO", talk_id
++            )
++            return True
+         event_name = event.name if event else "VEditor"
+         recipient = talk.speaker_email
+         title = talk.title
+diff --git a/app/ui/static/css/admin.css b/app/ui/static/css/admin.css
+index dc1adc9..d930d03 100644
+--- a/app/ui/static/css/admin.css
++++ b/app/ui/static/css/admin.css
+@@ -427,6 +427,17 @@ html[data-sidebar="hidden"] .settings-bottom-dock {
+   justify-content: center;
+ }
+ 
++.modal-icon-box.primary {
++  width: 44px;
++  height: 44px;
++  border-radius: 50%;
++  background: rgba(37, 99, 235, 0.12);
++  color: var(--v-primary, #2563eb);
++  display: flex;
++  align-items: center;
++  justify-content: center;
++}
++
+ .modal-content-area {
+   display: flex;
+   flex-direction: column;
+@@ -453,7 +464,8 @@ html[data-sidebar="hidden"] .settings-bottom-dock {
+ }
+ 
+ .btn-modal-cancel,
+-.btn-modal-danger {
++.btn-modal-danger,
++.btn-modal-primary {
+   flex: 1;
+   padding: 0.6rem 1rem;
+   border-radius: 8px;
+@@ -474,6 +486,17 @@ html[data-sidebar="hidden"] .settings-bottom-dock {
+   font-weight: 600;
+ }
+ 
++.btn-modal-primary {
++  border: none;
++  background: var(--v-primary, #2563eb);
++  color: #ffffff;
++  font-weight: 600;
++}
++
++.btn-modal-primary:hover {
++  background: var(--v-primary-hover, #1d4ed8);
++}
++
+ /* ── Overview Summary Panel ── */
+ .admin-summary-panel {
+   background-color: var(--v-bg-surface, #151922);
+@@ -914,3 +937,156 @@ progress.event-progress-bar::-moz-progress-bar {
+ .stat-value.purple {
+   color: #a855f7;
+ }
++
++/* ---------------------------------------------------------------------------
++   Pending Organizer Request Badge
++   --------------------------------------------------------------------------- */
++/* Option A: Inline role + pending request layout */
++.user-role-cell {
++  display: flex;
++  flex-direction: column;
++  gap: 0.35rem;
++}
++
++.user-role-badges {
++  display: inline-flex;
++  align-items: center;
++  gap: 0.45rem;
++  flex-wrap: wrap;
++}
++
++.badge-pending-request {
++  display: inline-flex;
++  align-items: center;
++  gap: 0.3rem;
++  padding: 0.15rem 0.55rem;
++  border-radius: 9999px;
++  font-size: 0.72rem;
++  font-weight: 600;
++  background: color-mix(in srgb, var(--color-amber, #f59e0b) 18%, transparent);
++  color: var(--color-amber, #f59e0b);
++  border: 1px solid color-mix(in srgb, var(--color-amber, #f59e0b) 40%, transparent);
++  cursor: help;
++  margin-left: 0;
++  white-space: nowrap;
++}
++
++.badge-pending-request::before {
++  content: '⏳';
++  font-size: 0.65rem;
++}
++
++.btn-approve-organizer {
++  background: color-mix(in srgb, var(--color-green, #22c55e) 15%, transparent);
++  color: var(--color-green, #22c55e);
++  border: 1px solid color-mix(in srgb, var(--color-green, #22c55e) 40%, transparent);
++}
++
++.btn-approve-organizer:hover:not(:disabled) {
++  background: color-mix(in srgb, var(--color-green, #22c55e) 25%, transparent);
++}
++
++/* ── Interactive Stat Cards ── */
++.stat-card-link {
++  text-decoration: none;
++  cursor: pointer;
++  transition: transform 0.15s ease, border-color 0.15s ease;
++}
++
++.stat-card-link:hover {
++  border-color: var(--v-border-focus, #3b82f6);
++  transform: translateY(-1px);
++}
++
++.stat-card-link.active {
++  border-color: var(--color-amber, #f59e0b);
++  box-shadow: 0 0 0 1px var(--color-amber, #f59e0b);
++}
++
++.stat-value.amber {
++  color: var(--color-amber, #f59e0b);
++}
++
++/* ── Table Filter Pills ── */
++.admin-table-filters {
++  display: flex;
++  align-items: center;
++  gap: 0.5rem;
++}
++
++.filter-pill-group {
++  display: inline-flex;
++  align-items: center;
++  background: var(--v-bg-subtle, rgba(255, 255, 255, 0.05));
++  border: 1px solid var(--v-border);
++  border-radius: var(--v-radius-md, 8px);
++  padding: 0.2rem;
++  gap: 0.2rem;
++}
++
++.filter-pill {
++  display: inline-flex;
++  align-items: center;
++  gap: 0.4rem;
++  padding: 0.3rem 0.75rem;
++  border-radius: var(--v-radius-sm, 6px);
++  font-size: 0.8125rem;
++  font-weight: 500;
++  color: var(--v-text-secondary);
++  text-decoration: none;
++  transition: all 0.15s ease;
++}
++
++.filter-pill:hover {
++  color: var(--v-text-primary);
++  background: rgba(255, 255, 255, 0.05);
++}
++
++.filter-pill.active {
++  color: #fff;
++  background: var(--v-primary, #3b82f6);
++  font-weight: 600;
++}
++
++.filter-pill-count {
++  display: inline-flex;
++  align-items: center;
++  justify-content: center;
++  min-width: 1.25rem;
++  height: 1.25rem;
++  padding: 0 0.35rem;
++  border-radius: 9999px;
++  font-size: 0.7rem;
++  font-weight: 700;
++  background: var(--color-amber, #f59e0b);
++  color: #000;
++}
++
++
++/* ── Accessible Pending Request Note ── */
++.pending-request-container {
++  display: flex;
++  flex-direction: column;
++  gap: 0.35rem;
++  margin-top: 0.25rem;
++}
++
++.pending-request-note {
++  display: flex;
++  align-items: flex-start;
++  gap: 0.35rem;
++  font-size: 0.78rem;
++  color: var(--v-text-muted, #94a3b8);
++  max-width: 240px;
++  line-height: 1.35;
++}
++
++.pending-note-icon {
++  font-size: 0.75rem;
++  flex-shrink: 0;
++  margin-top: 0.1rem;
++}
++
++.pending-note-text {
++  word-break: break-word;
++}
+diff --git a/app/ui/static/css/app.css b/app/ui/static/css/app.css
+index a87f8db..c71c315 100644
+--- a/app/ui/static/css/app.css
++++ b/app/ui/static/css/app.css
+@@ -1382,3 +1382,231 @@ details[open] > summary.user-bubble-btn {
+   justify-content: flex-end;
+   gap: 8px;
+ }
++
++/* ---------------------------------------------------------------------------
++   Organizer Role Request Banner
++   --------------------------------------------------------------------------- */
++.role-request-banner {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  gap: 1.25rem;
++  padding: 1.25rem 1.5rem;
++  margin-bottom: 1.5rem;
++  background: linear-gradient(135deg, rgba(37, 99, 235, 0.08) 0%, rgba(59, 130, 246, 0.03) 100%);
++  border: 1px solid rgba(37, 99, 235, 0.25);
++  border-left: 4px solid var(--v-primary, #2563eb);
++  border-radius: var(--v-radius-lg, 12px);
++  box-shadow: 0 4px 12px -2px rgba(37, 99, 235, 0.08), 0 2px 6px -1px rgba(0, 0, 0, 0.04);
++  position: relative;
++  overflow: hidden;
++}
++
++html[data-theme="dark"] .role-request-banner {
++  background: linear-gradient(135deg, rgba(37, 99, 235, 0.15) 0%, rgba(30, 41, 59, 0.6) 100%);
++  border-color: rgba(59, 130, 246, 0.35);
++  box-shadow: 0 4px 16px -2px rgba(0, 0, 0, 0.4);
++}
++
++.role-request-banner.role-request-pending {
++  background: linear-gradient(135deg, rgba(245, 158, 11, 0.08) 0%, rgba(217, 119, 6, 0.03) 100%);
++  border-color: rgba(245, 158, 11, 0.25);
++  border-left-color: var(--color-amber, #f59e0b);
++  box-shadow: 0 4px 12px -2px rgba(245, 158, 11, 0.08), 0 2px 6px -1px rgba(0, 0, 0, 0.04);
++}
++
++html[data-theme="dark"] .role-request-banner.role-request-pending {
++  background: linear-gradient(135deg, rgba(245, 158, 11, 0.15) 0%, rgba(30, 41, 59, 0.6) 100%);
++  border-color: rgba(245, 158, 11, 0.35);
++}
++
++.role-request-icon-wrap {
++  width: 44px;
++  height: 44px;
++  border-radius: 10px;
++  background: color-mix(in srgb, var(--v-primary, #2563eb) 12%, transparent);
++  color: var(--v-primary, #2563eb);
++  display: flex;
++  align-items: center;
++  justify-content: center;
++  flex-shrink: 0;
++}
++
++.role-request-pending .role-request-icon-wrap {
++  background: color-mix(in srgb, var(--color-amber, #f59e0b) 15%, transparent);
++  color: var(--color-amber, #f59e0b);
++}
++
++.role-request-hero-icon {
++  flex-shrink: 0;
++}
++
++.role-request-body {
++  display: flex;
++  flex-direction: column;
++  gap: 0.25rem;
++  flex: 1 1 auto;
++  min-width: 0;
++}
++
++.role-request-title-row {
++  display: flex;
++  align-items: center;
++  gap: 0.6rem;
++  flex-wrap: wrap;
++}
++
++.role-request-title {
++  margin: 0;
++  font-size: 1.05rem;
++  font-weight: 600;
++  color: var(--v-text-primary);
++  line-height: 1.3;
++}
++
++.role-request-description {
++  margin: 0;
++  font-size: 0.88rem;
++  color: var(--v-text-secondary);
++  line-height: 1.45;
++}
++
++.role-request-badge {
++  display: inline-flex;
++  align-items: center;
++  padding: 0.15rem 0.55rem;
++  border-radius: 9999px;
++  font-size: 0.72rem;
++  font-weight: 600;
++  background: color-mix(in srgb, var(--color-amber, #f59e0b) 18%, transparent);
++  color: var(--color-amber, #f59e0b);
++  border: 1px solid color-mix(in srgb, var(--color-amber, #f59e0b) 40%, transparent);
++}
++
++.role-request-actions {
++  flex-shrink: 0;
++  display: flex;
++  align-items: center;
++}
++
++.role-request-banner .btn-request-hero {
++  display: inline-flex;
++  align-items: center;
++  gap: 0.5rem;
++  padding: 0.65rem 1.25rem;
++  font-size: 0.88rem;
++  font-weight: 600;
++  border-radius: var(--v-radius-md, 8px);
++  white-space: nowrap;
++  box-shadow: 0 2px 4px rgba(37, 99, 235, 0.2);
++  transition: transform 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease;
++}
++
++.role-request-banner .btn-request-hero:hover {
++  transform: translateY(-1px);
++  box-shadow: 0 4px 10px rgba(37, 99, 235, 0.3);
++}
++
++.role-request-banner .btn-request-hero:active {
++  transform: translateY(0);
++}
++
++.role-request-banner .btn-arrow-icon {
++  flex-shrink: 0;
++  transition: transform 0.15s ease;
++}
++
++.role-request-banner .btn-request-hero:hover .btn-arrow-icon {
++  transform: translateX(2px);
++}
++
++@media (max-width: 768px) {
++  .role-request-banner {
++    flex-direction: column;
++    align-items: flex-start;
++    gap: 1rem;
++    padding: 1.15rem;
++  }
++  .role-request-actions {
++    width: 100%;
++  }
++  .role-request-banner .btn-request-hero {
++    width: 100%;
++    justify-content: center;
++  }
++}
++
++/* ---------------------------------------------------------------------------
++   Request Organizer Modal
++   --------------------------------------------------------------------------- */
++.modal-overlay {
++  position: fixed;
++  inset: 0;
++  background: rgba(0, 0, 0, 0.65);
++  backdrop-filter: blur(4px);
++  z-index: 1000;
++  display: flex;
++  align-items: center;
++  justify-content: center;
++  padding: 1rem;
++}
++
++.modal-overlay.hidden { display: none; }
++
++.modal-box {
++  background: var(--v-bg-surface, var(--color-surface, #1e293b));
++  border: 1px solid var(--v-border-default, var(--color-border, #334155));
++  border-radius: var(--v-radius-lg, 12px);
++  box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.5), 0 10px 10px -5px rgba(0, 0, 0, 0.2);
++  width: 100%;
++  max-width: 480px;
++  max-height: calc(100vh - 2rem);
++  display: flex;
++  flex-direction: column;
++  overflow: hidden;
++}
++
++.modal-box .modal-body {
++  overflow-y: auto;
++}
++
++.modal-close {
++  background: transparent;
++  border: none;
++  font-size: 1.25rem;
++  color: var(--v-text-muted, #94a3b8);
++  cursor: pointer;
++  line-height: 1;
++  padding: 0.25rem;
++}
++
++.modal-close:hover {
++  color: var(--v-text-primary, #f8fafc);
++}
++
++#modal-request-organizer .modal-description {
++  font-size: 0.875rem;
++  color: var(--v-text-muted);
++  margin-bottom: 1rem;
++}
++
++#organizer-request-note {
++  width: 100%;
++  resize: vertical;
++  min-height: 80px;
++}
++
++.form-hint {
++  font-size: 0.78rem;
++  color: var(--v-text-muted);
++  text-align: right;
++  margin-top: 0.25rem;
++}
++
++.form-error {
++  color: var(--v-status-danger-text, #ef4444);
++  font-size: 0.85rem;
++  margin-top: 0.5rem;
++}
++
++.form-error.hidden { display: none; }
+diff --git a/app/ui/static/css/dashboard.css b/app/ui/static/css/dashboard.css
+index f5b61fc..6a08195 100644
+--- a/app/ui/static/css/dashboard.css
++++ b/app/ui/static/css/dashboard.css
+@@ -153,3 +153,40 @@
+   font-size: 0.82rem;
+ }
+ 
++
++/* ---------------------------------------------------------------------------
++   Organizer Role Request Banner
++   --------------------------------------------------------------------------- */
++/* Organizer Role Request Banner styled in app.css */
++
++/* ---------------------------------------------------------------------------
++   Request Organizer Modal
++   --------------------------------------------------------------------------- */
++.modal-overlay.hidden { display: none; }
++
++#modal-request-organizer .modal-description {
++  font-size: 0.875rem;
++  color: var(--v-text-muted);
++  margin-bottom: 1rem;
++}
++
++#organizer-request-note {
++  width: 100%;
++  resize: vertical;
++  min-height: 80px;
++}
++
++.form-hint {
++  font-size: 0.78rem;
++  color: var(--v-text-muted);
++  text-align: right;
++  margin-top: 0.25rem;
++}
++
++.form-error {
++  color: var(--v-status-danger-text);
++  font-size: 0.85rem;
++  margin-top: 0.5rem;
++}
++
++.form-error.hidden { display: none; }
+diff --git a/app/ui/static/css/studio.css b/app/ui/static/css/studio.css
+index 23e9906..6aca6c0 100644
+--- a/app/ui/static/css/studio.css
++++ b/app/ui/static/css/studio.css
+@@ -718,6 +718,13 @@ a.breadcrumb-event:hover {
+   margin-bottom: 16px;
+ }
+ 
++.review-box-header {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  margin-bottom: 8px;
++}
++
+ .review-box-title {
+   font-size: 0.78rem;
+   font-weight: 600;
+@@ -725,6 +732,10 @@ a.breadcrumb-event:hover {
+   margin-bottom: 8px;
+ }
+ 
++.review-box-header .review-box-title {
++  margin-bottom: 0;
++}
++
+ .review-notes-wrap {
+   margin-bottom: 10px;
+ }
+@@ -814,6 +825,84 @@ a.breadcrumb-event:hover {
+   font-weight: 600;
+ }
+ 
++/* ── Preview Stage Review Actions Help (Info Icon Popover) ─────────────── */
++.review-help-wrap {
++  position: relative;
++  display: inline-flex;
++  align-items: center;
++}
++
++.btn-info-icon {
++  display: inline-flex;
++  align-items: center;
++  justify-content: center;
++  width: 22px;
++  height: 22px;
++  padding: 0;
++  border-radius: 50%;
++  border: 1px solid var(--v-border-subtle);
++  background: var(--v-bg-surface);
++  color: var(--v-text-muted);
++  cursor: pointer;
++  transition: all 0.15s ease;
++}
++
++.btn-info-icon:hover,
++.btn-info-icon.is-active {
++  border-color: var(--v-primary);
++  color: var(--v-primary);
++  background: var(--v-bg-surface-hover);
++}
++
++.preview-help-popover {
++  display: none;
++  position: absolute;
++  top: calc(100% + 6px);
++  right: 0;
++  width: 260px;
++  padding: 10px 12px;
++  background: var(--v-bg-surface);
++  border: 1px solid var(--v-border-subtle);
++  border-radius: var(--v-radius-sm);
++  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
++  z-index: 60;
++  font-size: 0.72rem;
++  text-align: left;
++}
++
++.review-help-wrap:hover .preview-help-popover,
++.preview-help-popover.is-open {
++  display: flex;
++  flex-direction: column;
++  gap: 8px;
++}
++
++.preview-help-popover-title {
++  font-size: 0.7rem;
++  font-weight: 600;
++  color: var(--v-text-primary);
++  text-transform: uppercase;
++  letter-spacing: 0.5px;
++  border-bottom: 1px solid var(--v-border-subtle);
++  padding-bottom: 4px;
++}
++
++.preview-help-item {
++  display: flex;
++  flex-direction: column;
++  gap: 2px;
++}
++
++.preview-help-name {
++  font-weight: 600;
++  color: var(--v-text-primary);
++}
++
++.preview-help-desc {
++  color: var(--v-text-muted);
++  line-height: 1.35;
++}
++
+ .btn-reject-spacing {
+   margin-top: 6px;
+ }
+diff --git a/app/ui/static/js/admin_users.js b/app/ui/static/js/admin_users.js
+index 30eadff..db9857f 100644
+--- a/app/ui/static/js/admin_users.js
++++ b/app/ui/static/js/admin_users.js
+@@ -61,6 +61,18 @@ document.addEventListener('DOMContentLoaded', () => {
+           badge.textContent = updated.role.charAt(0).toUpperCase() + updated.role.slice(1);
+         }
+ 
++        // Remove pending badge, note, container, and approve button if promoted away from user
++        if (updated.role !== 'user') {
++          const pendingBadge = document.getElementById(`pending-badge-${userId}`);
++          if (pendingBadge) pendingBadge.remove();
++          const pendingNote = document.getElementById(`pending-note-${userId}`);
++          if (pendingNote) pendingNote.remove();
++          const pendingContainer = document.getElementById(`pending-container-${userId}`);
++          if (pendingContainer) pendingContainer.remove();
++          const approveBtn = document.getElementById(`approve-organizer-btn-${userId}`);
++          if (approveBtn) approveBtn.remove();
++        }
++
+         showBanner(`User #${userId} role updated to ${updated.role}`, 'success');
+       } catch (err) {
+         showBanner(`Network error: ${err.message}`, 'error');
+@@ -147,4 +159,142 @@ document.addEventListener('DOMContentLoaded', () => {
+       }
+     });
+   });
++
++  // ── Approve Organizer Request Confirmation Modal ───────────────
++  const approveModal = document.getElementById('approve-organizer-modal');
++  const approveModalUserEmail = document.getElementById('approve-modal-user-email');
++  const btnConfirmApprove = document.getElementById('btn-confirm-approve-modal');
++  const btnCancelApprove = document.getElementById('btn-cancel-approve-modal');
++  let pendingApproveUserId = null;
++  let pendingApproveBtn = null;
++
++  function closeApproveModal() {
++    if (approveModal && typeof approveModal.close === 'function' && approveModal.open) {
++      approveModal.close();
++    }
++    pendingApproveUserId = null;
++    pendingApproveBtn = null;
++    if (btnConfirmApprove) {
++      btnConfirmApprove.disabled = false;
++      btnConfirmApprove.textContent = 'Approve';
++    }
++  }
++
++  if (btnCancelApprove) {
++    btnCancelApprove.addEventListener('click', closeApproveModal);
++  }
++
++  if (approveModal) {
++    approveModal.addEventListener('click', (e) => {
++      if (e.target === approveModal) {
++        closeApproveModal();
++      }
++    });
++    approveModal.addEventListener('cancel', () => {
++      pendingApproveUserId = null;
++      pendingApproveBtn = null;
++    });
++  }
++
++  async function executeApprove(userId, btn) {
++    btn.disabled = true;
++    btn.textContent = 'Approving…';
++
++    try {
++      const resp = await fetch(`/admin/users/${userId}/promote`, {
++        method: 'POST',
++        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
++        body: JSON.stringify({ role: 'organizer' }),
++      });
++
++      if (!resp.ok) {
++        const errData = await resp.json().catch(() => ({}));
++        showBanner(errData.detail || `Failed to approve (${resp.status})`, 'error');
++        btn.disabled = false;
++        btn.textContent = 'Approve';
++        return;
++      }
++
++      const updated = await resp.json();
++
++      // Update role badge
++      const roleBadge = document.getElementById(`badge-role-${userId}`);
++      if (roleBadge) {
++        roleBadge.className = `badge badge-role badge-role-${updated.role}`;
++        roleBadge.textContent = updated.role.charAt(0).toUpperCase() + updated.role.slice(1);
++      }
++
++      // Update role select
++      const roleSelect = document.getElementById(`role-select-${userId}`);
++      if (roleSelect) {
++        roleSelect.value = 'organizer';
++        roleSelect.setAttribute('data-current-role', 'organizer');
++      }
++
++      // Remove pending badge, note, container, and approve button
++      const pendingBadge = document.getElementById(`pending-badge-${userId}`);
++      if (pendingBadge) pendingBadge.remove();
++      const pendingNote = document.getElementById(`pending-note-${userId}`);
++      if (pendingNote) pendingNote.remove();
++      const pendingContainer = document.getElementById(`pending-container-${userId}`);
++      if (pendingContainer) pendingContainer.remove();
++      btn.remove();
++
++      showBanner(`User #${userId} promoted to organizer`, 'success');
++
++      const urlParams = new URLSearchParams(window.location.search);
++      if (urlParams.get('pending') === 'true' || urlParams.get('pending') === '1') {
++        setTimeout(() => {
++          const remainingPending = document.querySelectorAll(
++            '.badge-pending-request, .btn-approve-organizer'
++          );
++          const currentPage = parseInt(urlParams.get('page') || '1', 10);
++          if (remainingPending.length === 0 && currentPage > 1) {
++            urlParams.set('page', String(currentPage - 1));
++            window.location.href = `${window.location.pathname}?${urlParams.toString()}`;
++          } else {
++            window.location.reload();
++          }
++        }, 600);
++      }
++    } catch (err) {
++      showBanner(`Network error: ${err.message}`, 'error');
++      btn.disabled = false;
++      btn.textContent = 'Approve';
++    }
++  }
++
++  document.querySelectorAll('.btn-approve-organizer').forEach(btn => {
++    btn.addEventListener('click', () => {
++      const userId = btn.getAttribute('data-user-id');
++      const userEmail = btn.getAttribute('data-user-email') || `User #${userId}`;
++      pendingApproveUserId = userId;
++      pendingApproveBtn = btn;
++
++      if (approveModalUserEmail) {
++        approveModalUserEmail.textContent = userEmail;
++      }
++
++      if (approveModal && typeof approveModal.showModal === 'function') {
++        approveModal.showModal();
++      } else {
++        const confirmed = confirm(`Are you sure you want to approve organizer access for ${userEmail}?`);
++        if (confirmed) {
++          executeApprove(userId, btn);
++        }
++      }
++    });
++  });
++
++  if (btnConfirmApprove) {
++    btnConfirmApprove.addEventListener('click', async () => {
++      if (!pendingApproveUserId || !pendingApproveBtn) return;
++      const userId = pendingApproveUserId;
++      const btn = pendingApproveBtn;
++      btnConfirmApprove.disabled = true;
++      btnConfirmApprove.textContent = 'Approving…';
++      await executeApprove(userId, btn);
++      closeApproveModal();
++    });
++  }
+ });
+diff --git a/app/ui/static/js/dashboard.js b/app/ui/static/js/dashboard.js
+index bcb9db3..5dcc8ff 100644
+--- a/app/ui/static/js/dashboard.js
++++ b/app/ui/static/js/dashboard.js
+@@ -640,3 +640,132 @@ document.addEventListener('DOMContentLoaded', () => {
+   });
+ });
+ 
++
++// ---------------------------------------------------------------------------
++// Organizer Role Request Flow
++// ---------------------------------------------------------------------------
++(function initOrganizerRequest() {
++  const btnRequest = document.getElementById('btn-request-organizer');
++  const modal      = document.getElementById('modal-request-organizer');
++  const btnClose   = document.getElementById('btn-close-request-organizer');
++  const btnCancel  = document.getElementById('btn-cancel-request-organizer');
++  const btnSubmit  = document.getElementById('btn-submit-request-organizer');
++  const noteInput  = document.getElementById('organizer-request-note');
++  const noteChars  = document.getElementById('organizer-request-note-chars');
++  const errorEl    = document.getElementById('organizer-request-error');
++  const banner     = document.getElementById('role-request-banner');
++
++  if (!btnRequest || !modal) return;
++
++  function openModal() {
++    if (noteInput) noteInput.value = '';
++    if (noteChars) noteChars.textContent = '0 / 500';
++    if (errorEl) { errorEl.textContent = ''; errorEl.classList.add('hidden'); }
++    modal.classList.remove('hidden');
++    if (noteInput) noteInput.focus();
++  }
++
++  function closeModal() {
++    modal.classList.add('hidden');
++    if (btnRequest) btnRequest.focus();
++  }
++
++  btnRequest.addEventListener('click', openModal);
++  if (btnClose) btnClose.addEventListener('click', closeModal);
++  if (btnCancel) btnCancel.addEventListener('click', closeModal);
++  modal.addEventListener('click', (e) => { if (e.target === modal) closeModal(); });
++
++  modal.addEventListener('keydown', (e) => {
++    if (modal.classList.contains('hidden')) return;
++
++    if (e.key === 'Escape') {
++      e.preventDefault();
++      closeModal();
++      return;
++    }
++
++    if (e.key === 'Tab') {
++      const focusable = modal.querySelectorAll(
++        'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
++      );
++      const focusableEls = Array.from(focusable).filter(
++        (el) => !el.disabled && el.offsetParent !== null
++      );
++      if (!focusableEls.length) return;
++
++      const firstEl = focusableEls[0];
++      const lastEl = focusableEls[focusableEls.length - 1];
++
++      if (e.shiftKey) {
++        if (document.activeElement === firstEl) {
++          e.preventDefault();
++          lastEl.focus();
++        }
++      } else {
++        if (document.activeElement === lastEl) {
++          e.preventDefault();
++          firstEl.focus();
++        }
++      }
++    }
++  });
++
++  if (noteInput && noteChars) {
++    noteInput.addEventListener('input', () => {
++      noteChars.textContent = `${noteInput.value.length} / 500`;
++    });
++  }
++
++  if (btnSubmit) {
++    btnSubmit.addEventListener('click', async () => {
++      if (errorEl) { errorEl.textContent = ''; errorEl.classList.add('hidden'); }
++      btnSubmit.disabled = true;
++      btnSubmit.textContent = 'Submitting\u2026';
++      try {
++        const resp = await fetch('/users/request-organizer', {
++          method: 'POST',
++          headers: { 'Content-Type': 'application/json' },
++          body: JSON.stringify({ note: noteInput ? noteInput.value.trim() : '' }),
++        });
++        let data = {};
++        try {
++          data = await resp.json();
++        } catch (_) {
++          data = {};
++        }
++        if (resp.ok) {
++          closeModal();
++          if (banner) {
++            banner.classList.add('role-request-pending');
++            banner.innerHTML = `
++              <div class="role-request-icon-wrap" aria-hidden="true">
++                <svg class="role-request-hero-icon" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
++                  <circle cx="12" cy="12" r="10"></circle>
++                  <polyline points="12 6 12 12 16 14"></polyline>
++                </svg>
++              </div>
++              <div class="role-request-body">
++                <div class="role-request-title-row">
++                  <h3 class="role-request-title">Organizer Request Pending Review</h3>
++                  <span class="role-request-badge">Pending</span>
++                </div>
++                <p class="role-request-description">Your request for organizer access has been submitted and is pending administrator review.</p>
++              </div>
++            `;
++          }
++        } else {
++          const msg = (typeof data.detail === 'string' && data.detail.trim())
++            ? data.detail
++            : 'Failed to submit request. Please try again.';
++          if (errorEl) { errorEl.textContent = msg; errorEl.classList.remove('hidden'); }
++          btnSubmit.disabled = false;
++          btnSubmit.textContent = 'Submit Request';
++        }
++      } catch (_err) {
++        if (errorEl) { errorEl.textContent = 'Network error. Please try again.'; errorEl.classList.remove('hidden'); }
++        btnSubmit.disabled = false;
++        btnSubmit.textContent = 'Submit Request';
++      }
++    });
++  }
++})();
+diff --git a/app/ui/static/js/studio.js b/app/ui/static/js/studio.js
+index b2a54d8..36a0b5d 100644
+--- a/app/ui/static/js/studio.js
++++ b/app/ui/static/js/studio.js
+@@ -948,7 +948,7 @@ window.confirmResetRawTalk = async function() {
+   try {
+     await postAPI(`/talks/${id}/review`, {
+       decision: 'reject',
+-      note: notes || 'Reset talk to raw video',
++      note: notes || 'Reset video',
+     });
+     location.reload();
+   } catch (err) {
+@@ -989,12 +989,12 @@ window.requestChangesTalk = async function(id) {
+   if (!id || typeof id !== 'number') id = getTalkId();
+   const notes = (document.getElementById('review-notes-input') || {}).value || '';
+   const btn = document.getElementById('btn-needs-work');
+-  setBtnBusy(btn, true, 'Requesting changes...');
++  setBtnBusy(btn, true, 'Opening editor...');
+   try {
+-    await postAPI(`/talks/${id}/review`, { decision: 'needs_work', note: notes || 'Needs work' });
++    await postAPI(`/talks/${id}/review`, { decision: 'needs_work', note: notes || 'Edit video' });
+     location.reload();
+   } catch (err) {
+-    alert(`Request changes failed: ${err.message}`);
++    alert(`Edit video failed: ${err.message}`);
+     setBtnBusy(btn, false);
+   }
+ };
+@@ -1564,6 +1564,31 @@ document.addEventListener('DOMContentLoaded', () => {
+     });
+   }
+ 
++  const btnHelp = document.getElementById('btn-preview-help');
++  const popover = document.getElementById('preview-help-popover');
++  if (btnHelp && popover) {
++    btnHelp.addEventListener('click', (e) => {
++      e.stopPropagation();
++      const isOpen = popover.classList.toggle('is-open');
++      btnHelp.classList.toggle('is-active', isOpen);
++      btnHelp.setAttribute('aria-expanded', String(isOpen));
++    });
++    document.addEventListener('click', (e) => {
++      if (!popover.contains(e.target) && !btnHelp.contains(e.target)) {
++        popover.classList.remove('is-open');
++        btnHelp.classList.remove('is-active');
++        btnHelp.setAttribute('aria-expanded', 'false');
++      }
++    });
++    document.addEventListener('keydown', (e) => {
++      if (e.key === 'Escape' && popover.classList.contains('is-open')) {
++        popover.classList.remove('is-open');
++        btnHelp.classList.remove('is-active');
++        btnHelp.setAttribute('aria-expanded', 'false');
++      }
++    });
++  }
++
+   document.addEventListener('click', (e) => {
+     const closeBtn = e.target.closest('.btn-close-modal, [id^="btn-close-"], [id^="btn-cancel-"]');
+     if (closeBtn || e.target.classList.contains('modal-backdrop')) {
+@@ -1691,3 +1716,140 @@ document.addEventListener('DOMContentLoaded', () => {
+     }, 3000);
+   }
+ });
++
++
++// ---------------------------------------------------------------------------
++// Organizer Role Request Flow
++// ---------------------------------------------------------------------------
++function initOrganizerRequest() {
++  const btnRequest = document.getElementById('btn-request-organizer');
++  const modal      = document.getElementById('modal-request-organizer');
++  const btnClose   = document.getElementById('btn-close-request-organizer');
++  const btnCancel  = document.getElementById('btn-cancel-request-organizer');
++  const btnSubmit  = document.getElementById('btn-submit-request-organizer');
++  const noteInput  = document.getElementById('organizer-request-note');
++  const noteChars  = document.getElementById('organizer-request-note-chars');
++  const errorEl    = document.getElementById('organizer-request-error');
++  const banner     = document.getElementById('role-request-banner');
++
++  if (!btnRequest || !modal) return;
++
++  function openModal() {
++    if (noteInput) noteInput.value = '';
++    if (noteChars) noteChars.textContent = '0 / 500';
++    if (errorEl) { errorEl.textContent = ''; errorEl.classList.add('hidden'); }
++    modal.classList.remove('hidden');
++    if (noteInput) noteInput.focus();
++  }
++
++  function closeModal() {
++    modal.classList.add('hidden');
++    if (btnRequest) btnRequest.focus();
++  }
++
++  btnRequest.addEventListener('click', openModal);
++  if (btnClose) btnClose.addEventListener('click', closeModal);
++  if (btnCancel) btnCancel.addEventListener('click', closeModal);
++  modal.addEventListener('click', (e) => { if (e.target === modal) closeModal(); });
++
++  modal.addEventListener('keydown', (e) => {
++    if (modal.classList.contains('hidden')) return;
++
++    if (e.key === 'Escape') {
++      e.preventDefault();
++      closeModal();
++      return;
++    }
++
++    if (e.key === 'Tab') {
++      const focusable = modal.querySelectorAll(
++        'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
++      );
++      const focusableEls = Array.from(focusable).filter(
++        (el) => !el.disabled && el.offsetParent !== null
++      );
++      if (!focusableEls.length) return;
++
++      const firstEl = focusableEls[0];
++      const lastEl = focusableEls[focusableEls.length - 1];
++
++      if (e.shiftKey) {
++        if (document.activeElement === firstEl) {
++          e.preventDefault();
++          lastEl.focus();
++        }
++      } else {
++        if (document.activeElement === lastEl) {
++          e.preventDefault();
++          firstEl.focus();
++        }
++      }
++    }
++  });
++
++  if (noteInput && noteChars) {
++    noteInput.addEventListener('input', () => {
++      noteChars.textContent = `${noteInput.value.length} / 500`;
++    });
++  }
++
++  if (btnSubmit) {
++    btnSubmit.addEventListener('click', async () => {
++      if (errorEl) { errorEl.textContent = ''; errorEl.classList.add('hidden'); }
++      btnSubmit.disabled = true;
++      btnSubmit.textContent = 'Submitting…';
++      try {
++        const fetchFn = window.authFetch || fetch;
++        const resp = await fetchFn('/users/request-organizer', {
++          method: 'POST',
++          headers: { 'Content-Type': 'application/json' },
++          body: JSON.stringify({ note: noteInput ? noteInput.value.trim() : '' }),
++        });
++        let data = {};
++        try {
++          data = await resp.json();
++        } catch (_) {
++          data = {};
++        }
++        if (resp.ok) {
++          closeModal();
++          if (banner) {
++            banner.classList.add('role-request-pending');
++            banner.innerHTML = `
++              <div class="role-request-icon-wrap" aria-hidden="true">
++                <svg class="role-request-hero-icon" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
++                  <circle cx="12" cy="12" r="10"></circle>
++                  <polyline points="12 6 12 12 16 14"></polyline>
++                </svg>
++              </div>
++              <div class="role-request-body">
++                <div class="role-request-title-row">
++                  <h3 class="role-request-title">Organizer Request Pending Review</h3>
++                  <span class="role-request-badge">Pending</span>
++                </div>
++                <p class="role-request-description">Your request for organizer access has been submitted and is pending administrator review.</p>
++              </div>
++            `;
++          }
++        } else {
++          const msg = (typeof data.detail === 'string' && data.detail.trim())
++            ? data.detail
++            : 'Failed to submit request. Please try again.';
++          if (errorEl) { errorEl.textContent = msg; errorEl.classList.remove('hidden'); }
++          btnSubmit.disabled = false;
++          btnSubmit.textContent = 'Submit Request';
++        }
++      } catch (_err) {
++        if (errorEl) { errorEl.textContent = 'Network error. Please try again.'; errorEl.classList.remove('hidden'); }
++        btnSubmit.disabled = false;
++        btnSubmit.textContent = 'Submit Request';
++      }
++    });
++  }
++}
++
++if (document.readyState === 'loading') {
++  document.addEventListener('DOMContentLoaded', initOrganizerRequest);
++} else {
++  initOrganizerRequest();
++}
+diff --git a/app/ui/templates/admin_users.html.jinja b/app/ui/templates/admin_users.html.jinja
+index 8c8babd..aaccfef 100644
+--- a/app/ui/templates/admin_users.html.jinja
++++ b/app/ui/templates/admin_users.html.jinja
+@@ -32,6 +32,10 @@
+       <span class="stat-label">Organizers</span>
+       <span class="stat-value blue">{{ macro_stats.organizer_users }}</span>
+     </div>
++    <a href="/admin/users{% if not pending_filter %}?pending=true{% endif %}" class="stat-card stat-card-link {% if pending_filter %}active{% endif %}" id="stat-card-pending" title="Filter pending organizer requests">
++      <span class="stat-label">Pending Requests</span>
++      <span class="stat-value {% if macro_stats.pending_requests > 0 %}amber{% endif %}">{{ macro_stats.pending_requests }}</span>
++    </a>
+   </div>
+ 
+   <!-- Notification Banner -->
+@@ -46,14 +50,32 @@
+       <div class="admin-header-title-group">
+         <span class="table-title">Platform Users</span>
+         {% if pagination and pagination.total_items > 0 %}
+-          <span class="table-count table-count-spaced">Showing {{ pagination.start_item }}&ndash;{{ pagination.end_item }} of {{ pagination.total_items }} user{% if pagination.total_items != 1 %}s{% endif %}{% if search %} matching "{{ search }}"{% endif %}</span>
++          <span class="table-count table-count-spaced">Showing {{ pagination.start_item }}&ndash;{{ pagination.end_item }} of {{ pagination.total_items }} user{% if pagination.total_items != 1 %}s{% endif %}{% if search %} matching "{{ search }}"{% endif %}{% if pending_filter %} with pending requests{% endif %}</span>
+         {% else %}
+-          <span class="table-count table-count-spaced">0 users{% if search %} matching "{{ search }}"{% endif %}</span>
++          <span class="table-count table-count-spaced">0 users{% if search %} matching "{{ search }}"{% endif %}{% if pending_filter %} with pending requests{% endif %}</span>
+         {% endif %}
+       </div>
+ 
++      <!-- Filter Tabs / Pills -->
++      <div class="admin-table-filters">
++        <div class="filter-pill-group">
++          <a href="/admin/users{% if search %}?search={{ search | urlencode }}{% endif %}" class="filter-pill {% if not pending_filter %}active{% endif %}" id="filter-all-users">
++            All Users
++          </a>
++          <a href="/admin/users?pending=true{% if search %}&search={{ search | urlencode }}{% endif %}" class="filter-pill {% if pending_filter %}active{% endif %}" id="filter-pending-users">
++            Pending Requests
++            {% if macro_stats.pending_requests > 0 %}
++              <span class="filter-pill-count">{{ macro_stats.pending_requests }}</span>
++            {% endif %}
++          </a>
++        </div>
++      </div>
++
+       <!-- Search by Email Filter -->
+       <form method="get" action="/admin/users" class="admin-search-form" id="user-search-form">
++        {% if pending_filter %}
++          <input type="hidden" name="pending" value="true">
++        {% endif %}
+         <div class="admin-search-input-wrap">
+           <input
+             type="search"
+@@ -68,7 +90,7 @@
+             Search
+           </button>
+           {% if search %}
+-            <a href="/admin/users" class="btn btn-ghost btn-sm admin-search-clear" id="btn-user-search-clear">
++            <a href="/admin/users{% if pending_filter %}?pending=true{% endif %}" class="btn btn-ghost btn-sm admin-search-clear" id="btn-user-search-clear">
+               Clear
+             </a>
+           {% endif %}
+@@ -99,9 +121,26 @@
+             {% endif %}
+           </td>
+           <td class="col-user-role">
+-            <span class="badge badge-role badge-role-{{ item.role }}" id="badge-role-{{ item.id }}">
+-              {{ item.role | capitalize }}
+-            </span>
++            <div class="user-role-cell" id="role-cell-{{ item.id }}">
++              <div class="user-role-badges">
++                <span class="badge badge-role badge-role-{{ item.role }}" id="badge-role-{{ item.id }}">
++                  {{ item.role | capitalize }}
++                </span>
++                {% if item.organizer_requested and item.role == 'user' %}
++                  <span class="badge badge-pending-request" id="pending-badge-{{ item.id }}"
++                    title="{{ ('Note: ' ~ item.organizer_request_note) if item.organizer_request_note else 'No note provided' }}"
++                    tabindex="0"
++                    aria-label="Pending organizer request{% if item.organizer_request_note %}: {{ item.organizer_request_note }}{% endif %}"
++                  >Requested Organizer</span>
++                {% endif %}
++              </div>
++              {% if item.organizer_requested and item.role == 'user' and item.organizer_request_note %}
++                <div class="pending-request-note" id="pending-note-{{ item.id }}">
++                  <span class="pending-note-icon" aria-hidden="true">💬</span>
++                  <span class="pending-note-text">{{ item.organizer_request_note }}</span>
++                </div>
++              {% endif %}
++            </div>
+           </td>
+           <td class="col-user-status">
+             {% if item.is_active %}
+@@ -136,6 +175,19 @@
+                 {% endif %}
+               </select>
+ 
++              {% if item.organizer_requested and item.role == 'user' %}
++                <button
++                  type="button"
++                  class="btn btn-primary btn-xs btn-approve-organizer"
++                  id="approve-organizer-btn-{{ item.id }}"
++                  data-user-id="{{ item.id }}"
++                  data-user-email="{{ item.email | e }}"
++                  title="Approve organizer request"
++                >
++                  Approve
++                </button>
++              {% endif %}
++
+               {% if item.is_active %}
+                 <button
+                   type="button"
+@@ -172,7 +224,7 @@
+       </div>
+       <div class="pagination-controls">
+         <a
+-          href="/admin/users?page={{ pagination.prev_page }}&limit={{ pagination.limit }}{% if search %}&search={{ search | urlencode }}{% endif %}"
++          href="/admin/users?page={{ pagination.prev_page }}&limit={{ pagination.limit }}{% if search %}&search={{ search | urlencode }}{% endif %}{% if pending_filter %}&pending=true{% endif %}"
+           class="btn btn-ghost btn-sm pagination-btn {% if not pagination.has_prev %}disabled{% endif %}"
+           {% if not pagination.has_prev %}aria-disabled="true" tabindex="-1"{% endif %}
+         >
+@@ -180,7 +232,7 @@
+         </a>
+         <span class="pagination-page-label">Page {{ pagination.page }} of {{ pagination.total_pages }}</span>
+         <a
+-          href="/admin/users?page={{ pagination.next_page }}&limit={{ pagination.limit }}{% if search %}&search={{ search | urlencode }}{% endif %}"
++          href="/admin/users?page={{ pagination.next_page }}&limit={{ pagination.limit }}{% if search %}&search={{ search | urlencode }}{% endif %}{% if pending_filter %}&pending=true{% endif %}"
+           class="btn btn-ghost btn-sm pagination-btn {% if not pagination.has_next %}disabled{% endif %}"
+           {% if not pagination.has_next %}aria-disabled="true" tabindex="-1"{% endif %}
+         >
+@@ -195,7 +247,11 @@
+       {% if search %}
+         <p class="events-empty-title">No users found matching "{{ search }}"</p>
+         <p class="events-empty-desc">Check the spelling or try searching for another email.</p>
+-        <a href="/admin/users" class="btn btn-ghost btn-sm events-empty-action">Clear search filter</a>
++        <a href="/admin/users{% if pending_filter %}?pending=true{% endif %}" class="btn btn-ghost btn-sm events-empty-action">Clear search filter</a>
++      {% elif pending_filter %}
++        <p class="events-empty-title">No pending organizer requests</p>
++        <p class="events-empty-desc">All user access requests have been reviewed.</p>
++        <a href="/admin/users" class="btn btn-ghost btn-sm events-empty-action">View all users</a>
+       {% else %}
+         <p class="events-empty-title">No users found</p>
+         <p class="events-empty-desc">No platform users have registered yet.</p>
+@@ -204,6 +260,29 @@
+     {% endif %}
+   </div>
+ 
++  <!-- ── Approve Organizer Request Confirmation Modal ── -->
++  <dialog id="approve-organizer-modal" class="admin-modal" aria-labelledby="approve-modal-title">
++    <div class="modal-card">
++      <div class="modal-icon-box primary">
++        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
++          <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/>
++          <circle cx="9" cy="7" r="4"/>
++          <polyline points="16 11 18 13 22 9"/>
++        </svg>
++      </div>
++      <div class="modal-content-area">
++        <h3 class="modal-title" id="approve-modal-title">Approve Organizer Request?</h3>
++        <p class="modal-desc" id="approve-modal-desc">
++          Are you sure you want to promote <strong id="approve-modal-user-email">this user</strong> to Organizer? They will be granted permissions to create and manage events.
++        </p>
++      </div>
++      <div class="modal-actions">
++        <button type="button" class="btn btn-modal-cancel" id="btn-cancel-approve-modal">Cancel</button>
++        <button type="button" class="btn btn-modal-primary" id="btn-confirm-approve-modal">Approve</button>
++      </div>
++    </div>
++  </dialog>
++
+ </div>
+ {% endblock %}
+ 
+diff --git a/app/ui/templates/dashboard.html.jinja b/app/ui/templates/dashboard.html.jinja
+index 6a9d350..b8ce57f 100644
+--- a/app/ui/templates/dashboard.html.jinja
++++ b/app/ui/templates/dashboard.html.jinja
+@@ -60,6 +60,67 @@
+     </div>
+   {% endif %}
+ 
++  {% if user and user.role == 'user' and not user.is_sso %}
++    {% if user.organizer_requested %}
++      <div class="role-request-banner role-request-pending" id="role-request-banner">
++        <div class="role-request-icon-wrap" aria-hidden="true">
++          <svg class="role-request-hero-icon" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
++            <circle cx="12" cy="12" r="10"></circle>
++            <polyline points="12 6 12 12 16 14"></polyline>
++          </svg>
++        </div>
++        <div class="role-request-body">
++          <div class="role-request-title-row">
++            <h3 class="role-request-title">Organizer Request Pending Review</h3>
++            <span class="role-request-badge">Pending</span>
++          </div>
++          <p class="role-request-description">Your request for organizer access has been submitted and is pending administrator review.</p>
++        </div>
++      </div>
++    {% else %}
++      <div class="role-request-banner" id="role-request-banner">
++        <div class="role-request-icon-wrap" aria-hidden="true">
++          <svg class="role-request-hero-icon" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
++            <path d="M12 2L2 7l10 5 10-5-10-5z"></path>
++            <path d="M2 17l10 5 10-5"></path>
++            <path d="M2 12l10 5 10-5"></path>
++          </svg>
++        </div>
++        <div class="role-request-body">
++          <h3 class="role-request-title">Organizer Privileges Required</h3>
++          <p class="role-request-description">You are signed in as a standard user. You need organizer privileges to register talks and ingest recordings.</p>
++        </div>
++        <div class="role-request-actions">
++          <button class="btn btn-primary btn-request-hero" id="btn-request-organizer" type="button">
++            <span>Request Organizer Role</span>
++            <svg class="btn-arrow-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12"></line><polyline points="12 5 19 12 12 19"></polyline></svg>
++          </button>
++        </div>
++      </div>
++    {% endif %}
++  {% endif %}
++
++  <!-- Request Organizer Modal -->
++  <div class="modal-overlay hidden" id="modal-request-organizer" role="dialog" aria-modal="true" aria-labelledby="modal-request-organizer-title">
++    <div class="modal-box">
++      <div class="modal-header">
++        <h2 class="modal-title" id="modal-request-organizer-title">Request Organizer Access</h2>
++        <button class="modal-close" id="btn-close-request-organizer" aria-label="Close">&times;</button>
++      </div>
++      <div class="modal-body">
++        <p class="modal-description">Organizer access lets you create events, register talks, and ingest recordings. Optionally describe your role or the event you are organizing.</p>
++        <label for="organizer-request-note" class="form-label">Note <span class="text-muted">(optional)</span></label>
++        <textarea id="organizer-request-note" class="form-input" rows="3" maxlength="500" placeholder="e.g. I am organizing FOSSASIA Summit 2027 and need to upload recordings..."></textarea>
++        <p class="form-hint" id="organizer-request-note-chars">0 / 500</p>
++        <p class="form-error hidden" id="organizer-request-error"></p>
++      </div>
++      <div class="modal-footer">
++        <button class="btn btn-secondary" id="btn-cancel-request-organizer" type="button">Cancel</button>
++        <button class="btn btn-primary" id="btn-submit-request-organizer" type="button">Submit Request</button>
++      </div>
++    </div>
++  </div>
++
+   <!-- Stats Summary Row -->
+   <div class="stats-grid">
+     <div class="stat-card">
+diff --git a/app/ui/templates/studio.html.jinja b/app/ui/templates/studio.html.jinja
+index e5cf513..a925410 100644
+--- a/app/ui/templates/studio.html.jinja
++++ b/app/ui/templates/studio.html.jinja
+@@ -154,6 +154,47 @@
+     </div>
+     {% endif %}
+ 
++    {% if user and user.role == 'user' and not user.is_sso %}
++    <!-- Organizer Access Request Banner -->
++    {% if user.organizer_requested %}
++    <div class="role-request-banner role-request-pending" id="role-request-banner">
++      <div class="role-request-icon-wrap" aria-hidden="true">
++        <svg class="role-request-hero-icon" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
++          <circle cx="12" cy="12" r="10"></circle>
++          <polyline points="12 6 12 12 16 14"></polyline>
++        </svg>
++      </div>
++      <div class="role-request-body">
++        <div class="role-request-title-row">
++          <h3 class="role-request-title">Organizer Request Pending Review</h3>
++          <span class="role-request-badge">Pending</span>
++        </div>
++        <p class="role-request-description">Your request for organizer access has been submitted and is pending administrator review.</p>
++      </div>
++    </div>
++    {% else %}
++    <div class="role-request-banner" id="role-request-banner">
++      <div class="role-request-icon-wrap" aria-hidden="true">
++        <svg class="role-request-hero-icon" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
++          <path d="M12 2L2 7l10 5 10-5-10-5z"></path>
++          <path d="M2 17l10 5 10-5"></path>
++          <path d="M2 12l10 5 10-5"></path>
++        </svg>
++      </div>
++      <div class="role-request-body">
++        <h3 class="role-request-title">Organizer Privileges Required</h3>
++        <p class="role-request-description">You are signed in as a standard user. You need organizer privileges to edit talks and manage pipeline workflows.</p>
++      </div>
++      <div class="role-request-actions">
++        <button class="btn btn-primary btn-request-hero" id="btn-request-organizer" type="button">
++          <span>Request Organizer Role</span>
++          <svg class="btn-arrow-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12"></line><polyline points="12 5 19 12 12 19"></polyline></svg>
++        </button>
++      </div>
++    </div>
++    {% endif %}
++    {% endif %}
++
+     {% if talk.status == 'waiting_for_files' %}
+     <!-- Upload Dropzone Box (Pending Upload State) -->
+     <div class="upload-pending-container">
+@@ -383,8 +424,36 @@
+ 
+       <!-- Action Panel for Review Actions -->
+       <div class="review-box">
+-        <div class="review-box-title">
+-          Review Actions
++        <div class="review-box-header">
++          <div class="review-box-title">
++            Review Actions
++          </div>
++          {% if talk.status == 'preview' and not awaiting_speaker %}
++          <div class="review-help-wrap">
++            <button type="button" class="btn-info-icon" id="btn-preview-help" aria-label="Review actions guide" aria-expanded="false" title="Review actions guide">
++              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
++                <circle cx="12" cy="12" r="10"></circle>
++                <line x1="12" y1="16" x2="12" y2="12"></line>
++                <line x1="12" y1="8" x2="12.01" y2="8"></line>
++              </svg>
++            </button>
++            <div class="preview-help-popover" id="preview-help-popover" role="tooltip">
++              <div class="preview-help-popover-title">Button Actions</div>
++              <div class="preview-help-item">
++                <span class="preview-help-name">Approve Video</span>
++                <span class="preview-help-desc">Approve preview and start final production transcode.</span>
++              </div>
++              <div class="preview-help-item">
++                <span class="preview-help-name">Edit Video</span>
++                <span class="preview-help-desc">Reopen timestamp editor to adjust cut boundaries.</span>
++              </div>
++              <div class="preview-help-item">
++                <span class="preview-help-name">Reset Video</span>
++                <span class="preview-help-desc">Clear cuts and bumpers to start over from raw recording.</span>
++              </div>
++            </div>
++          </div>
++          {% endif %}
+         </div>
+ 
+         {% if talk.status in ['pending_bounds', 'preview', 'needs_work'] and not awaiting_speaker %}
+@@ -487,13 +556,13 @@
+               </div>
+             {% else %}
+               <button class="btn btn-success w-full" id="btn-approve" data-edit-control="true">
+-                Approve Preview
++                Approve Video
+               </button>
+               <button class="btn btn-warning w-full" id="btn-needs-work" data-edit-control="true">
+-                Request Changes (Needs Work)
++                Edit Video
+               </button>
+               <button class="btn btn-danger w-full btn-reject-spacing" id="btn-reject" data-edit-control="true">
+-                Reset Talk to Raw
++                Reset Video
+               </button>
+             {% endif %}
+             {% if is_admin_or_org %}
+@@ -641,7 +710,7 @@
+             {% endif %}
+           {% elif talk.status == 'done' %}
+             <div class="badge badge-done badge-status-full">
+-              <span class="badge-dot"></span> Published & Complete
++              <span class="badge-dot"></span> Completed
+             </div>
+ 
+             <div class="published-download-card">
+@@ -817,7 +886,7 @@
+ <div id="modal-reset-raw" class="modal-backdrop" hidden>
+   <div class="modal-dialog">
+     <div class="modal-header">
+-      <h3 class="modal-title">Reset to Raw Video</h3>
++      <h3 class="modal-title">Reset Video</h3>
+       <button class="btn btn-ghost btn-sm btn-close-modal" id="btn-close-reset-raw-modal">✕</button>
+     </div>
+     <div class="modal-body">
+@@ -827,7 +896,7 @@
+     </div>
+     <div class="modal-footer">
+       <button class="btn btn-ghost" id="btn-cancel-reset-raw-modal">Cancel</button>
+-      <button class="btn btn-danger" id="btn-confirm-reset-raw">Reset to Raw</button>
++      <button class="btn btn-danger" id="btn-confirm-reset-raw">Reset Video</button>
+     </div>
+   </div>
+ </div>
+@@ -865,6 +934,29 @@
+   </div>
+ </div>
+ {% endif %}
++
++{% if user and user.role == 'user' and not user.is_sso %}
++<!-- Request Organizer Modal -->
++<div class="modal-overlay hidden" id="modal-request-organizer" role="dialog" aria-modal="true" aria-labelledby="modal-request-organizer-title">
++  <div class="modal-box">
++    <div class="modal-header">
++      <h2 class="modal-title" id="modal-request-organizer-title">Request Organizer Access</h2>
++      <button class="modal-close" id="btn-close-request-organizer" aria-label="Close">&times;</button>
++    </div>
++    <div class="modal-body">
++      <p class="modal-description">Organizer access lets you create events, register talks, and ingest recordings. Optionally describe your role or the event you are organizing.</p>
++      <label for="organizer-request-note" class="form-label">Note <span class="text-muted">(optional)</span></label>
++      <textarea id="organizer-request-note" class="form-input" rows="3" maxlength="500" placeholder="e.g. I am organizing FOSSASIA Summit 2027 and need to upload recordings..."></textarea>
++      <p class="form-hint" id="organizer-request-note-chars">0 / 500</p>
++      <p class="form-error hidden" id="organizer-request-error"></p>
++    </div>
++    <div class="modal-footer">
++      <button class="btn btn-secondary" id="btn-cancel-request-organizer" type="button">Cancel</button>
++      <button class="btn btn-primary" id="btn-submit-request-organizer" type="button">Submit Request</button>
++    </div>
++  </div>
++</div>
++{% endif %}
+ {% endblock %}
+ 
+ {% block extra_scripts %}
+diff --git a/migrations/versions/0019_add_organizer_role_request.py b/migrations/versions/0019_add_organizer_role_request.py
+new file mode 100644
+index 0000000..3ff28c7
+--- /dev/null
++++ b/migrations/versions/0019_add_organizer_role_request.py
+@@ -0,0 +1,44 @@
++"""Add organizer role request fields to users table.
++
++Revision ID: 0019_add_organizer_role_request
++Revises: 0018
++Create Date: 2026-10-05
++"""
++
++import sqlalchemy as sa
++from alembic import op
++
++revision = "0019"
++down_revision = "0018"
++branch_labels = None
++depends_on = None
++
++
++def upgrade() -> None:
++    op.add_column(
++        "users",
++        sa.Column(
++            "organizer_requested",
++            sa.Boolean(),
++            nullable=False,
++            server_default=sa.text("false"),
++        ),
++    )
++    op.add_column(
++        "users",
++        sa.Column("organizer_request_note", sa.String(length=1000), nullable=True),
++    )
++    op.add_column(
++        "users",
++        sa.Column(
++            "organizer_requested_at",
++            sa.DateTime(timezone=True),
++            nullable=True,
++        ),
++    )
++
++
++def downgrade() -> None:
++    op.drop_column("users", "organizer_requested_at")
++    op.drop_column("users", "organizer_request_note")
++    op.drop_column("users", "organizer_requested")
+diff --git a/migrations/versions/0019_add_talk_handoff_tracking.py b/migrations/versions/0019_add_talk_handoff_tracking.py
+deleted file mode 100644
+index f3284f8..0000000
+--- a/migrations/versions/0019_add_talk_handoff_tracking.py
++++ /dev/null
+@@ -1,32 +0,0 @@
+-"""add_talk_handoff_tracking
+-
+-Revision ID: 0019
+-Revises: 0018
+-"""
+-from collections.abc import Sequence
+-
+-import sqlalchemy as sa
+-from alembic import op
+-
+-revision: str = "0019"
+-down_revision: str | Sequence[str] | None = "0018"
+-branch_labels: str | Sequence[str] | None = None
+-depends_on: str | Sequence[str] | None = None
+-
+-
+-def upgrade() -> None:
+-    op.add_column("talks", sa.Column("handed_off_at", sa.DateTime(timezone=True), nullable=True))
+-    op.add_column(
+-        "talks",
+-        sa.Column(
+-            "handed_off_by_user_id",
+-            sa.Integer(),
+-            sa.ForeignKey("users.id", ondelete="SET NULL"),
+-            nullable=True,
+-        ),
+-    )
+-
+-
+-def downgrade() -> None:
+-    op.drop_column("talks", "handed_off_by_user_id")
+-    op.drop_column("talks", "handed_off_at")
+diff --git a/migrations/versions/0020_add_talk_handoff_tracking.py b/migrations/versions/0020_add_talk_handoff_tracking.py
+new file mode 100644
+index 0000000..f7c4637
+--- /dev/null
++++ b/migrations/versions/0020_add_talk_handoff_tracking.py
+@@ -0,0 +1,37 @@
++"""add_talk_handoff_tracking
++
++Revision ID: 0020
++Revises: 0019
++"""
++from collections.abc import Sequence
++
++import sqlalchemy as sa
++from alembic import op
++
++revision: str = "0020"
++down_revision: str | Sequence[str] | None = "0019"
++branch_labels: str | Sequence[str] | None = None
++depends_on: str | Sequence[str] | None = None
++
++
++def upgrade() -> None:
++    conn = op.get_bind()
++    insp = sa.inspect(conn)
++    cols = [c["name"] for c in insp.get_columns("talks")]
++    if "handed_off_at" not in cols:
++        op.add_column("talks", sa.Column("handed_off_at", sa.DateTime(timezone=True), nullable=True))
++    if "handed_off_by_user_id" not in cols:
++        op.add_column(
++            "talks",
++            sa.Column(
++                "handed_off_by_user_id",
++                sa.Integer(),
++                sa.ForeignKey("users.id", ondelete="SET NULL"),
++                nullable=True,
++            ),
++        )
++
++
++def downgrade() -> None:
++    op.drop_column("talks", "handed_off_by_user_id")
++    op.drop_column("talks", "handed_off_at")
+diff --git a/tests/test_admin_routes.py b/tests/test_admin_routes.py
+index 8c3a2dd..1e3acf7 100644
+--- a/tests/test_admin_routes.py
++++ b/tests/test_admin_routes.py
+@@ -1579,3 +1579,181 @@ def test_admin_users_html_skip_out_of_range_raises_404(client: TestClient, db_se
+     assert "text/html" in res_search.headers.get("content-type", "")
+     assert '<h1 class="error-fullscreen-title">Page not found</h1>' in res_search.text
+     assert '<body class="error-fullscreen-body">' in res_search.text
++
++
++# ---------------------------------------------------------------------------
++# Organizer Role Request Flow Tests
++# ---------------------------------------------------------------------------
++
++
++def test_request_organizer_role_success(client: TestClient, db_session):
++    """Standard user can submit an organizer request."""
++    user = _create_test_user(db_session, "req_org_1@admin-test.com", role="user")
++    token = create_session_token(user.id, user.role)
++    client.cookies.set("veditor_session", token)
++
++    res = client.post(
++        "/users/request-organizer",
++        json={"note": "Organizing FOSSASIA Summit"},
++    )
++    assert res.status_code == 200
++    data = res.json()
++    assert data["organizer_requested"] is True
++    assert data["organizer_request_note"] == "Organizing FOSSASIA Summit"
++    assert data["organizer_requested_at"] is not None
++
++    db_session.refresh(user)
++    assert user.organizer_requested is True
++
++
++def test_request_organizer_role_idempotency_rejected(client: TestClient, db_session):
++    """Cannot submit a second organizer request when one is already pending."""
++    user = _create_test_user(db_session, "req_org_2@admin-test.com", role="user")
++    user.organizer_requested = True
++    db_session.commit()
++
++    token = create_session_token(user.id, user.role)
++    client.cookies.set("veditor_session", token)
++
++    res = client.post("/users/request-organizer", json={})
++    assert res.status_code == 409
++    assert "already pending" in res.json()["detail"]
++
++
++def test_request_organizer_role_rejected_for_organizer(client: TestClient, db_session):
++    """Organizers cannot submit a request (they already have access)."""
++    user = _create_test_user(db_session, "req_org_3@admin-test.com", role="organizer")
++    token = create_session_token(user.id, user.role)
++    client.cookies.set("veditor_session", token)
++
++    res = client.post("/users/request-organizer", json={})
++    assert res.status_code == 400
++    assert "Only standard users" in res.json()["detail"]
++
++
++def test_request_organizer_role_unauthenticated(client: TestClient):
++    """Unauthenticated requests are rejected."""
++    client.cookies.clear()
++    res = client.post("/users/request-organizer", json={})
++    assert res.status_code == 401
++
++
++def test_request_organizer_role_sso_rejected(client: TestClient):
++    """SSO sessions are forbidden from requesting organizer access."""
++    from app.security import create_sso_token
++
++    sso_token = create_sso_token(
++        scope_type="event", scope_id=1, role="speaker", email="sso@example.com"
++    )
++    client.cookies.set("veditor_session", sso_token)
++
++    res = client.post("/users/request-organizer", json={"note": "SSO note"})
++    assert res.status_code == 403
++    assert "SSO sessions cannot request organizer access" in res.json()["detail"]
++
++    client.cookies.clear()
++    res_hdr = client.post(
++        "/users/request-organizer",
++        json={"note": "SSO note"},
++        headers={"X-SSO-Token": sso_token},
++    )
++    assert res_hdr.status_code == 403
++    assert "SSO sessions cannot request organizer access" in res_hdr.json()["detail"]
++
++
++def test_request_organizer_optional_note_empty_string(client: TestClient, db_session):
++    """Empty note is treated as None."""
++    user = _create_test_user(db_session, "req_org_4@admin-test.com", role="user")
++    token = create_session_token(user.id, user.role)
++    client.cookies.set("veditor_session", token)
++
++    res = client.post("/users/request-organizer", json={"note": "   "})
++    assert res.status_code == 200
++    data = res.json()
++    assert data["organizer_request_note"] is None
++
++
++def test_request_organizer_note_exceeding_max_length_rejected(
++    client: TestClient, db_session
++):
++    """Note exceeding 500 characters is rejected with 422 Unprocessable Entity."""
++    user = _create_test_user(db_session, "req_org_len@admin-test.com", role="user")
++    token = create_session_token(user.id, user.role)
++    client.cookies.set("veditor_session", token)
++
++    res = client.post("/users/request-organizer", json={"note": "a" * 501})
++    assert res.status_code == 422
++
++
++def test_admin_approve_clears_pending_request(client: TestClient, db_session):
++    """Admin promoting a user to organizer clears the pending request flag."""
++    admin = _create_test_user(db_session, "admin_appv@admin-test.com", role="admin")
++    user = _create_test_user(db_session, "req_org_5@admin-test.com", role="user")
++    user.organizer_requested = True
++    user.organizer_request_note = "Please approve"
++    db_session.commit()
++
++    token = create_session_token(admin.id, admin.role)
++    client.cookies.set("veditor_session", token)
++
++    res = client.post(f"/admin/users/{user.id}/promote", json={"role": "organizer"})
++    assert res.status_code == 200
++    data = res.json()
++    assert data["role"] == "organizer"
++    assert data["organizer_requested"] is False
++    assert data["organizer_request_note"] is None
++
++    db_session.refresh(user)
++    assert user.organizer_requested is False
++
++
++def test_admin_demotion_does_not_clear_already_false_request(
++    client: TestClient, db_session
++):
++    """Demoting a user (no pending request) doesn't error."""
++    admin = _create_test_user(db_session, "admin_dem@admin-test.com", role="admin")
++    user = _create_test_user(db_session, "req_org_6@admin-test.com", role="organizer")
++
++    token = create_session_token(admin.id, admin.role)
++    client.cookies.set("veditor_session", token)
++
++    res = client.post(f"/admin/users/{user.id}/promote", json={"role": "user"})
++    assert res.status_code == 200
++    assert res.json()["role"] == "user"
++
++
++def test_admin_users_pending_requests_filter(client: TestClient, db_session):
++    """Admin can filter user list by pending organizer requests."""
++    admin = _create_test_user(db_session, "admin_filter@admin-test.com", role="admin")
++    user_pending = _create_test_user(
++        db_session, "pending_user@admin-test.com", role="user"
++    )
++    user_pending.organizer_requested = True
++    user_pending.organizer_request_note = "I am a summit organizer"
++    _create_test_user(db_session, "normal_user@admin-test.com", role="user")
++    db_session.commit()
++
++    token = create_session_token(admin.id, admin.role)
++    client.cookies.set("veditor_session", token)
++
++    # 1. Unfiltered list contains both users
++    res = client.get("/admin/users", headers={"Accept": "text/html"})
++    assert res.status_code == 200
++    assert "pending_user@admin-test.com" in res.text
++    assert "normal_user@admin-test.com" in res.text
++    assert "Pending Requests" in res.text
++
++    # 2. Filtered list with ?pending=true contains only pending_user
++    res_filtered = client.get(
++        "/admin/users?pending=true", headers={"Accept": "text/html"}
++    )
++    assert res_filtered.status_code == 200
++    assert "pending_user@admin-test.com" in res_filtered.text
++    assert "normal_user@admin-test.com" not in res_filtered.text
++    assert "I am a summit organizer" in res_filtered.text
++    assert "Requested Organizer" in res_filtered.text
++    assert "badge-pending-request" in res_filtered.text
++    assert "stat-card-link active" in res_filtered.text
++
++    # 3. Filtered list preserves pending parameter in search form and links
++    assert 'name="pending" value="true"' in res_filtered.text
+diff --git a/tests/test_studio.py b/tests/test_studio.py
+index 94ddede..64a14c1 100644
+--- a/tests/test_studio.py
++++ b/tests/test_studio.py
+@@ -1578,7 +1578,11 @@ def test_studio_review_notes_present_for_preview(client: TestClient, db_session)
+     res = client.get(f"/studio/talks/{talk.id}", headers={"X-API-Key": api_key})
+     assert res.status_code == 200
+     assert "review-notes-input" in res.text
+-    assert "Approve Preview" in res.text
++    assert "Approve Video" in res.text
++    assert "Edit Video" in res.text
++    assert "Reset Video" in res.text
++    assert "btn-preview-help" in res.text
++    assert "preview-help-popover" in res.text
+ 
+     # Verify pending_bounds also renders review-notes-input, timestamps card, and 'Submit Timestamps'
+     talk.status = "pending_bounds"
+@@ -1831,7 +1835,7 @@ def test_studio_done_talk_download_actions(
+         # 1. Studio page renders download actions
+         res = client.get(f"/studio/talks/{talk.id}", headers={"X-API-Key": api_key})
+         assert res.status_code == 200
+-        assert "Published & Complete" in res.text
++        assert "Completed" in res.text
+         assert 'id="btn-download-master"' in res.text
+         assert "Download Master Video" in res.text
+         assert "download" in res.text
+@@ -2472,7 +2476,7 @@ def test_talk_studio_reset_to_raw_modal_and_no_retry_button(
+     assert 'id="btn-confirm-reset-raw"' in res.text
+     assert 'id="btn-cancel-reset-raw-modal"' in res.text
+     assert 'id="btn-close-reset-raw-modal"' in res.text
+-    assert "Reset Talk to Raw" in res.text
++    assert "Reset Video" in res.text
+     assert 'id="btn-reject"' in res.text
+     # Ensure extra step retry lifecycle button is removed
+     assert 'id="btn-retry"' not in res.text
+@@ -3554,3 +3558,102 @@ def test_sso_organizer_management_controls_visible(client, db_session):
+     assert res_spk_studio.status_code == 200
+     assert 'id="btn-edit-talk-studio"' not in res_spk_studio.text
+     assert 'id="modal-edit-talk-studio"' not in res_spk_studio.text
++
++
++def test_talk_studio_organizer_request_prompt(client: TestClient, db_session):
++    """Standard user sees organizer request banner and modal in Studio; SSO and organizer do not."""
++    user = models.User(
++        email=f"std_user_{uuid.uuid4().hex[:8]}@example.com",
++        hashed_password="hash",
++        role="user",
++        organizer_requested=False,
++    )
++    db_session.add(user)
++    db_session.commit()
++    db_session.refresh(user)
++
++    event = models.Event(name=f"Event {uuid.uuid4().hex}", created_by_user_id=user.id)
++    db_session.add(event)
++    db_session.commit()
++    db_session.refresh(event)
++
++    now = datetime.now(tz=UTC)
++    talk = models.Talk(
++        event_id=event.id,
++        title="Studio Role Request Talk",
++        room="Room B",
++        start=now,
++        end=now + timedelta(minutes=30),
++        status="preview",
++    )
++    db_session.add(talk)
++    db_session.commit()
++    db_session.refresh(talk)
++
++    # 1. Standard user without pending request sees request banner & modal
++    token = create_session_token(user.id, user.role)
++    client.cookies.set("veditor_session", token)
++    res = client.get(f"/studio/talks/{talk.id}")
++    assert res.status_code == 200
++    assert "btn-request-organizer" in res.text
++    assert "modal-request-organizer" in res.text
++    assert "Request Organizer Role" in res.text
++    assert "Organizer Privileges Required" in res.text
++
++    # 2. Standard user with pending request sees pending banner
++    user.organizer_requested = True
++    db_session.commit()
++    res_pending = client.get(f"/studio/talks/{talk.id}")
++    assert res_pending.status_code == 200
++    assert "role-request-pending" in res_pending.text
++    assert "pending administrator review" in res_pending.text
++    assert "Organizer Request Pending Review" in res_pending.text
++    assert "btn-request-organizer" not in res_pending.text
++
++    # 3. Organizer user does not see organizer request prompt
++    org = models.User(
++        email=f"org_user_{uuid.uuid4().hex[:8]}@example.com",
++        hashed_password="hash",
++        role="organizer",
++    )
++    db_session.add(org)
++    db_session.commit()
++    db_session.refresh(org)
++
++    event_org = models.Event(
++        name=f"Org Event {uuid.uuid4().hex}", created_by_user_id=org.id
++    )
++    db_session.add(event_org)
++    db_session.commit()
++    db_session.refresh(event_org)
++
++    talk_org = models.Talk(
++        event_id=event_org.id,
++        title="Org Talk",
++        room="Main",
++        start=now,
++        end=now + timedelta(minutes=30),
++        status="preview",
++    )
++    db_session.add(talk_org)
++    db_session.commit()
++    db_session.refresh(talk_org)
++
++    org_token = create_session_token(org.id, org.role)
++    client.cookies.set("veditor_session", org_token)
++    res_org = client.get(f"/studio/talks/{talk_org.id}")
++    assert res_org.status_code == 200
++    assert "btn-request-organizer" not in res_org.text
++    assert "modal-request-organizer" not in res_org.text
++
++    # 4. SSO user does not see organizer request prompt
++    from app.security import create_sso_token
++
++    sso_token = create_sso_token(
++        scope_type="event", scope_id=event_org.id, role="organizer"
++    )
++    client.cookies.set("veditor_session", sso_token)
++    res_sso = client.get(f"/studio/talks/{talk_org.id}")
++    assert res_sso.status_code == 200
++    assert "btn-request-organizer" not in res_sso.text
++    assert "modal-request-organizer" not in res_sso.text
+diff --git a/tests/test_talks.py b/tests/test_talks.py
+index d0707ef..7d2a9f1 100644
+--- a/tests/test_talks.py
++++ b/tests/test_talks.py
+@@ -1506,3 +1506,302 @@ def test_post_recording_with_recording_start_enqueues_detect():
+             )  # 10:45 - 10:00 = 45m (2700s)
+ 
+     app.dependency_overrides.clear()
++
++
++def test_handoff_with_speaker_email_enqueues_email():
++    mock_db = MagicMock()
++    mock_client = models.Client(id=1, event_ids=[1])
++
++    app.dependency_overrides[get_client] = lambda: mock_client
++    app.dependency_overrides[get_db] = lambda: mock_db
++    app.dependency_overrides[get_storage_backend] = lambda: FakeStorageBackend()
++
++    mock_talk = models.Talk(
++        id=1,
++        event_id=1,
++        title="Keynote",
++        room="Room 1",
++        start=datetime.now(UTC),
++        end=datetime.now(UTC),
++        status="pending_intro_outro",
++        speaker_email=None,
++    )
++    mock_db.query.return_value.filter.return_value.with_for_update.return_value.first.return_value = mock_talk
++
++    with patch("app.routes.talks.light_queue.enqueue") as mock_enqueue:
++        response = client.post(
++            "/talks/1/handoff",
++            json={
++                "include_intro": False,
++                "include_outro": False,
++                "speaker_email": "speaker@example.com",
++            },
++            headers={"X-API-Key": "valid_key"},
++        )
++        assert response.status_code == 200
++        assert mock_talk.status == "pending_bounds"
++        assert mock_talk.speaker_email == "speaker@example.com"
++        from app.tasks import job_send_speaker_handoff_email
++
++        enqueued_jobs = [c[0][0] for c in mock_enqueue.call_args_list]
++        assert job_send_speaker_handoff_email in enqueued_jobs
++
++    app.dependency_overrides.clear()
++
++
++def test_handoff_resend_cooldown_and_missing_speaker():
++    from datetime import timedelta
++
++    mock_db = MagicMock()
++    mock_client = models.Client(id=1, event_ids=[1])
++
++    app.dependency_overrides[get_client] = lambda: mock_client
++    app.dependency_overrides[get_db] = lambda: mock_db
++    app.dependency_overrides[get_storage_backend] = lambda: FakeStorageBackend()
++
++    # Talk in pending_bounds without speaker_email fails to resend
++    mock_talk = models.Talk(
++        id=2,
++        event_id=1,
++        title="Session",
++        room="Room 2",
++        start=datetime.now(UTC),
++        end=datetime.now(UTC),
++        status="pending_bounds",
++        speaker_email=None,
++    )
++    mock_db.query.return_value.filter.return_value.with_for_update.return_value.first.return_value = mock_talk
++
++    resp = client.post(
++        "/talks/2/handoff",
++        json={"include_intro": False, "include_outro": False},
++        headers={"X-API-Key": "valid_key"},
++    )
++    assert resp.status_code == 400
++    assert "speaker_email is required" in resp.json()["detail"]
++
++    # Talk with speaker_email but within 60s cooldown fails with 429
++    mock_talk.speaker_email = "speaker@example.com"
++    mock_talk.handed_off_at = datetime.now(UTC) - timedelta(seconds=10)
++
++    resp = client.post(
++        "/talks/2/handoff",
++        json={"include_intro": False, "include_outro": False},
++        headers={"X-API-Key": "valid_key"},
++    )
++    assert resp.status_code == 429
++    assert "please wait before resending" in resp.json()["detail"]
++
++    # Talk with speaker_email past cooldown succeeds (200)
++    mock_talk.handed_off_at = datetime.now(UTC) - timedelta(seconds=70)
++    with patch("app.routes.talks.light_queue.enqueue") as mock_enqueue:
++        resp = client.post(
++            "/talks/2/handoff",
++            json={"include_intro": False, "include_outro": False},
++            headers={"X-API-Key": "valid_key"},
++        )
++        assert resp.status_code == 200
++        mock_enqueue.assert_called_once()
++
++    app.dependency_overrides.clear()
++
++
++def test_handoff_eventyay_synced_talk_does_not_send_mail():
++    """Handoff for an Eventyay-synced talk advances to pending_bounds without sending email."""
++    mock_db = MagicMock()
++    mock_client = models.Client(id=1, event_ids=[1])
++
++    app.dependency_overrides[get_client] = lambda: mock_client
++    app.dependency_overrides[get_db] = lambda: mock_db
++    app.dependency_overrides[get_storage_backend] = lambda: FakeStorageBackend()
++
++    mock_event = models.Event(id=1, name="Eventyay Conf", source="eventyay")
++    mock_talk = models.Talk(
++        id=1,
++        event_id=1,
++        title="Eventyay Synced Keynote",
++        room="Hall 1",
++        start=datetime.now(UTC),
++        end=datetime.now(UTC),
++        status="pending_intro_outro",
++        speaker_email="speaker@example.com",
++    )
++    mock_talk.event = mock_event
++
++    def mock_query(model):
++        q = MagicMock()
++        if model is models.Talk:
++            q.filter.return_value.first.return_value = mock_talk
++            q.filter.return_value.with_for_update.return_value.first.return_value = (
++                mock_talk
++            )
++        elif model is models.Event:
++            q.filter.return_value.first.return_value = mock_event
++        elif model is models.Client:
++            q.filter.return_value.first.return_value = mock_client
++        return q
++
++    mock_db.query = mock_query
++
++    with patch("app.routes.talks.light_queue.enqueue") as mock_enqueue:
++        resp = client.post(
++            "/talks/1/handoff",
++            json={
++                "include_intro": False,
++                "include_outro": False,
++                "speaker_email": "speaker@example.com",
++            },
++            headers={"X-API-Key": "valid_key"},
++        )
++        assert resp.status_code == 200
++        assert mock_talk.status == "pending_bounds"
++        assert mock_talk.handed_off_at is None
++        from app.tasks import job_send_speaker_handoff_email
++
++        enqueued_jobs = [c[0][0] for c in mock_enqueue.call_args_list]
++        assert job_send_speaker_handoff_email not in enqueued_jobs
++
++    app.dependency_overrides.clear()
++
++
++def test_handoff_sso_session_does_not_send_mail():
++    """When an organizer acts via an SSO session, handoff email is not sent."""
++    from app.security import create_sso_token
++
++    mock_db = MagicMock()
++    token = create_sso_token(
++        scope_type="event",
++        scope_id=1,
++        role="organizer",
++        email="organizer@eventyay.com",
++    )
++
++    mock_event = models.Event(id=1, name="SSO Event")
++    mock_talk = models.Talk(
++        id=1,
++        event_id=1,
++        title="SSO Keynote",
++        room="Hall 1",
++        start=datetime.now(UTC),
++        end=datetime.now(UTC),
++        status="pending_intro_outro",
++        speaker_email="speaker@example.com",
++    )
++    mock_talk.event = mock_event
++
++    def mock_query(model):
++        q = MagicMock()
++        if model is models.Talk:
++            q.filter.return_value.first.return_value = mock_talk
++            q.filter.return_value.with_for_update.return_value.first.return_value = (
++                mock_talk
++            )
++        elif model is models.Event:
++            q.filter.return_value.first.return_value = mock_event
++        return q
++
++    mock_db.query = mock_query
++    app.dependency_overrides[get_db] = lambda: mock_db
++    app.dependency_overrides[get_storage_backend] = lambda: FakeStorageBackend()
++
++    with patch("app.routes.talks.light_queue.enqueue") as mock_enqueue:
++        resp = client.post(
++            "/talks/1/handoff",
++            json={"include_intro": False, "include_outro": False},
++            headers={"Authorization": f"Bearer {token}"},
++        )
++        assert resp.status_code == 200
++        assert mock_talk.status == "pending_bounds"
++        assert mock_talk.handed_off_at is None
++        from app.tasks import job_send_speaker_handoff_email
++
++        enqueued_jobs = [c[0][0] for c in mock_enqueue.call_args_list]
++        assert job_send_speaker_handoff_email not in enqueued_jobs
++
++    app.dependency_overrides.clear()
++
++
++def test_handoff_eventyay_talk_resend_email_rejected():
++    """Resending handoff email on an Eventyay-synced talk is rejected with 400."""
++    mock_db = MagicMock()
++    mock_client = models.Client(id=1, event_ids=[1])
++
++    mock_event = models.Event(id=1, name="Eventyay Conf", source="eventyay")
++    mock_talk = models.Talk(
++        id=2,
++        event_id=1,
++        title="Eventyay Session",
++        room="Hall 2",
++        start=datetime.now(UTC),
++        end=datetime.now(UTC),
++        status="pending_bounds",
++        speaker_email="speaker@example.com",
++    )
++    mock_talk.event = mock_event
++
++    def mock_query(model):
++        q = MagicMock()
++        if model is models.Talk:
++            q.filter.return_value.first.return_value = mock_talk
++            q.filter.return_value.with_for_update.return_value.first.return_value = (
++                mock_talk
++            )
++        elif model is models.Event:
++            q.filter.return_value.first.return_value = mock_event
++        elif model is models.Client:
++            q.filter.return_value.first.return_value = mock_client
++        return q
++
++    mock_db.query = mock_query
++    app.dependency_overrides[get_client] = lambda: mock_client
++    app.dependency_overrides[get_db] = lambda: mock_db
++    app.dependency_overrides[get_storage_backend] = lambda: FakeStorageBackend()
++
++    resp = client.post(
++        "/talks/2/handoff",
++        json={"include_intro": False, "include_outro": False},
++        headers={"X-API-Key": "valid_key"},
++    )
++    assert resp.status_code == 400
++    assert "Eventyay" in resp.json()["detail"]
++
++    app.dependency_overrides.clear()
++
++
++def test_job_send_speaker_handoff_email_skips_eventyay_talk():
++    """job_send_speaker_handoff_email cleanly skips if talk event is synced from Eventyay."""
++    from app.tasks import job_send_speaker_handoff_email
++
++    mock_event = models.Event(id=1, name="Eventyay Conf", source="eventyay")
++    mock_talk = models.Talk(
++        id=1,
++        event_id=1,
++        title="Talk Title",
++        speaker_email="speaker@example.com",
++    )
++
++    class MockWorkerDB:
++        def __enter__(self):
++            db = MagicMock()
++
++            def mock_query(model):
++                q = MagicMock()
++                if model is models.Talk:
++                    q.filter.return_value.first.return_value = mock_talk
++                elif model is models.Event:
++                    q.filter.return_value.first.return_value = mock_event
++                return q
++
++            db.query = mock_query
++            return db
++
++        def __exit__(self, *args):
++            pass
++
++    with (
++        patch("app.tasks.SessionLocal", side_effect=MockWorkerDB),
++        patch("app.email.send_speaker_handoff_email") as mock_send,
++    ):
++        result = job_send_speaker_handoff_email(1)
++        assert result is True
++        mock_send.assert_not_called()
