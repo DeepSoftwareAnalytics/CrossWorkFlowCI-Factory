@@ -1,0 +1,270 @@
+diff --git a/CAT_pack/cli.py b/CAT_pack/cli.py
+index 4c7008f..9a71f3e 100644
+--- a/CAT_pack/cli.py
++++ b/CAT_pack/cli.py
+@@ -272,21 +272,26 @@ def prepare(
+             Path, Option("--db_fasta", help="Fasta file containing "
+                                             "all sequences.", metavar="<FastaFile>")
+         ],
+-        names_dmp: Annotated[Path, Option("--names",
+-                                          help="Names.dmp", metavar="<FILE>")],
+-        nodes_dmp: Annotated[Path, Option("--nodes",
+-                                          help="Nodes.dmp", metavar="<FILE>")],
+-        acc2tax: Annotated[Path, Option("--acc2tax", help="Accession2taxid.txt file. Can be gzipped.",
+-                                        metavar="<FILE[.gz|.bz2]>")],
+         # Added --database here but kept db_dir for now too
+         db_dir: Annotated[Path,
+-            Option("--database", "--db_dir", "-d", help="Directory where CAT/BAT/RAT "
+-                        "database and taxonomy files will be created", metavar="<DIR>")],
++        Option("--database", "--db_dir", "-d", help="Directory where CAT/BAT/RAT "
++                                                    "database and taxonomy files will be created", metavar="<DIR>")],
++        names_dmp: Annotated[Path | None, Option("--names",
++                                          help="Names.dmp", metavar="<FILE>")] = None,
++        nodes_dmp: Annotated[Path | None, Option("--nodes",
++                                          help="Nodes.dmp", metavar="<FILE>")] = None,
++        acc2tax: Annotated[Path | None, Option("--acc2tax", help="Accession2taxid.txt file. Can be gzipped.",
++                                        metavar="<FILE[.gz|.bz2]>")] = None,
++
++        ictv_vmr: Annotated[Path | None, Option("--ictv_vmr",
++                    help="ICTV Virus Metadata Resource exel sheet")] = None,
++        protein2isolate: Annotated[Path | None, Option("--protein2isolate",
++                    help="protein2isolate.txt")] = None,
+         path_to_diamond: DiamondPathOption = PrepareOptions.path_to_diamond,
+         common_prefix: Annotated[str | None, Option(
+                 "--common_prefix",
+                 help="Prefix for all files that will be created",
+-                show_default="<date>_CAT_pack",
++                show_default="<date>_CAT_pack_(ICTV)",
+             ),] = PrepareOptions.common_prefix,
+         build_mmseqs2: Annotated[bool, Option("--build_mmseqs2",
+                     help="Also create an MMseqs2 sequence database.")] = PrepareOptions.build_mmseqs2,
+@@ -303,6 +308,8 @@ def prepare(
+         names=names_dmp,
+         nodes=nodes_dmp,
+         acc2tax=acc2tax,
++        ictv_vmr=ictv_vmr,
++        protein2isolate=protein2isolate,
+         db_dir=db_dir,
+         path_to_diamond=path_to_diamond,
+         common_prefix=common_prefix,
+diff --git a/CAT_pack/config/options.py b/CAT_pack/config/options.py
+index 44bb24f..69307c1 100644
+--- a/CAT_pack/config/options.py
++++ b/CAT_pack/config/options.py
+@@ -129,10 +129,12 @@ class RatOptions(AnnotationOptions):
+ @dataclass(frozen=True, kw_only=True)
+ class PrepareOptions(ExecutionOptions):
+     db_fasta: Path
+-    names: Path
+-    nodes: Path
+-    acc2tax: Path
+     db_dir: Path
++    names: Path | None = None
++    nodes: Path | None = None
++    acc2tax: Path | None = None
++    ictv_vmr: Path | None = None
++    protein2isolate: Path | None = None
+     path_to_diamond: Path | None = DiamondOptions.path_to_diamond
+     common_prefix: str | None = None
+     build_mmseqs2: bool = False
+diff --git a/CAT_pack/config/settings.py b/CAT_pack/config/settings.py
+index a05a83a..52409df 100644
+--- a/CAT_pack/config/settings.py
++++ b/CAT_pack/config/settings.py
+@@ -304,11 +304,13 @@ class PrepareOutputs:
+ class PrepareSettings(ExecutionSettings):
+     files: PrepareOutputs
+     db_fasta: Path
+-    names: Path
+-    nodes: Path
+-    acc2tax: Path
++    names: Path | None
++    nodes: Path | None
++    acc2tax: Path | None
+     diamond: DiamondPrepareSettings | None
+     mmseqs: MMseqsPrepareSettings | None = None
++    ictv_vmr: Path | None = None
++    protein2isolate: Path | None = None
+ 
+ 
+ 
+diff --git a/CAT_pack/pipeline.py b/CAT_pack/pipeline.py
+index 54e5644..79f065e 100644
+--- a/CAT_pack/pipeline.py
++++ b/CAT_pack/pipeline.py
+@@ -4,11 +4,11 @@ from dataclasses import dataclass, replace
+ from decimal import Decimal
+ from pathlib import Path
+ from tarfile import TarError
+-from tempfile import NamedTemporaryFile
++from tempfile import NamedTemporaryFile, TemporaryDirectory
+ from typing import Any, Callable, Literal
+ 
+ from CAT_pack.io.download import (
+-    DownloadQueueReport, DownloadReport, multi_download,
++    DownloadQueueReport, DownloadReport, ICTVDownloader, multi_download,
+     check_files, process_files, cleanup_downloads,
+ )
+ from CAT_pack.utils.typing import EntityType
+@@ -17,14 +17,15 @@ from .classification import ClassificationEngine
+ from .config.options import BatOptions, CatOptions, PrepareOptions, DownloadOptions, RatOptions, AddNamesOptions, \
+     SummariseOptions
+ from .config.settings import BatFiles, BatSettings, CatFiles, CatSettings, DownloadOutputs, AddNamesSettings, \
+-    SummariseSettings
++    SummariseSettings, ICTVDownloadOutputs
+ from .config.validation import check_orfs_match_contigs, get_file_names, get_validated_settings, make_prefix, \
+     validate_download, get_download_file_names, make_cat_options, make_bat_options
+ from .io.parsers import ClassificationParser, optionally_compressed_handle, import_contig_lengths
+ from .io.writers import ClassificationWriter, write_names, write_summary
+ from .prepare import (
+     copy_taxonomy, make_diamond_database,
+-    make_fastaid2LCAtaxid_file, make_mmseqs2_database, make_mmseqs2_gpu_database,
++    make_fastaid2LCAtaxid_file, make_ictv_reference_mapping,
++    make_mmseqs2_database, make_mmseqs2_gpu_database, copy_ictv_database,
+     write_taxids_with_multiple_offspring_file,
+ )
+ from .reads import process_bam_file, load_classifications, extract_unclassified_sequences, run_rat_alignment, \
+@@ -60,8 +61,15 @@ class Step:
+ 
+ def build_plan(args: CatOptions | BatOptions | RatOptions | PrepareOptions | DownloadOptions | AddNamesOptions | SummariseOptions, files=None) -> list[Step]:
+     if type(args) == PrepareOptions:
++        is_ictv = args.ictv_vmr is not None
++        mapping = Step(
++            "Make fastaid2LCAtaxid",
++            supplied=files is not None and files.fastaid2LCAtaxid.is_file(),
++            runner=make_ictv_reference_mapping if is_ictv else make_fastaid2LCAtaxid_file,
++        )
+         return [
+             Step("Input validation"),
++            *([mapping] if is_ictv else []),
+             Step("Make DIAMOND database",
+                  supplied=files is not None and files.diamond_database.is_file(),
+                  runner=make_diamond_database),
+@@ -71,12 +79,13 @@ def build_plan(args: CatOptions | BatOptions | RatOptions | PrepareOptions | Dow
+             *([Step("Make MMseqs2 GPU database",
+                     supplied=files is not None and files.mmseqs2_gpu_database.is_file(),
+                     runner=make_mmseqs2_gpu_database)] if args.build_mmseqs2 and args.gpu else []),
+-            Step("Make fastaid2LCAtaxid",
+-                 supplied=files is not None and files.fastaid2LCAtaxid.is_file(),
+-                 runner=make_fastaid2LCAtaxid_file),
++            *([] if is_ictv else [mapping]),
+             Step("Make taxids with multiple offspring",
+                  supplied=files is not None and files.taxids_with_multiple_offspring.is_file(),
+                  runner=write_taxids_with_multiple_offspring_file),
++            *([Step("Create ICTV database",
++                    runner=lambda settings, report: copy_ictv_database(settings.files, args.db_dir))]
++              if is_ictv else []),
+         ]
+     if isinstance(args, (CatOptions, BatOptions)):
+         return [
+@@ -331,6 +340,7 @@ def run(args: CatOptions | BatOptions | RatOptions | PrepareOptions | AddNamesOp
+     log = logging.getLogger("CAT_pack")
+ 
+     is_prepare = isinstance(args, PrepareOptions)
++    is_ictv = is_prepare and args.ictv_vmr is not None
+     is_add_names = isinstance(args, AddNamesOptions)
+     is_summarise = isinstance(args, SummariseOptions)
+     if is_prepare: args = make_prefix(args)
+@@ -370,7 +380,16 @@ def run(args: CatOptions | BatOptions | RatOptions | PrepareOptions | AddNamesOp
+         if is_prepare:
+             locks.enter_context(lock_outputs([log_path.with_name(f".{log_path.name}.lock")]))
+         locks.enter_context(file_logging(log, log_path, args.debug))
+-        if is_prepare: copy_taxonomy(settings)
++        if is_ictv:
++            work_dir = Path(locks.enter_context(TemporaryDirectory(prefix=".ictv-", dir=args.db_dir)))
++            files = get_file_names(replace(args, db_dir=work_dir))
++            settings = replace(
++                settings, files=files,
++                diamond=replace(settings.diamond, database=files.diamond_database),
++                mmseqs=(replace(settings.mmseqs, database=files.mmseqs2_database) if settings.mmseqs else None),
++            )
++        elif is_prepare:
++            copy_taxonomy(settings)
+ 
+         plan = build_plan(args, settings.files)
+         report(current_step.name, Status.COMPLETE, 1, 1)
+@@ -390,7 +409,7 @@ def run(args: CatOptions | BatOptions | RatOptions | PrepareOptions | AddNamesOp
+             log.info(f"Completed: {current_step.name}")
+             completed_steps.append(current_step)
+         if is_prepare:
+-            log.info("Preparation complete. Use -d %s with CAT_pack7 CAT or BAT.", settings.files.data_folder)
++            log.info("Preparation complete. Use -d %s with CAT_pack7 CAT or BAT.", args.db_dir)
+             return 0
+         if isinstance(args, (SummariseOptions, AddNamesOptions)):
+             return {
+diff --git a/CAT_pack/prepare.py b/CAT_pack/prepare.py
+index 6fd72e3..276a908 100644
+--- a/CAT_pack/prepare.py
++++ b/CAT_pack/prepare.py
+@@ -3,9 +3,10 @@ import shutil
+ from pathlib import Path
+ from tempfile import TemporaryDirectory
+ 
+-from CAT_pack.io.parsers import optionally_compressed_handle
+ from . import tax
+-from .config.settings import PrepareSettings
++from .config.settings import PrepareOutputs, PrepareSettings
++from .io.parsers import optionally_compressed_handle, read_protein_species, read_vmr
++from .io.writers import write_taxonomy
+ from .tools.tool_runner import run_tool
+ from .utils.check import check_outputs
+ from .utils.errors import InputError
+@@ -91,6 +92,40 @@ def make_fastaid2LCAtaxid_file(
+     prot_accession2taxid = import_prot_accession2taxid(
+         settings.acc2tax, prot_accessions_whitelist, report,
+     )
++    write_fastaid2LCAtaxid(settings, fastaid2prot_accessions,
++                           prot_accession2taxid, taxid2parent, report)
++
++
++def make_ictv_reference_mapping(settings: PrepareSettings, report: Report) -> None:
++    taxa, isolates = read_vmr(settings.ictv_vmr)
++    taxid2parent = {taxid: taxon.parent for taxid, taxon in taxa.items()}
++    headers, accessions = import_fasta_headers(settings.db_fasta, report)
++    protein_species = read_protein_species(settings.protein2isolate, isolates, accessions)
++    missing = accessions.difference(protein_species)
++    if missing:
++        examples = ", ".join(sorted(missing)[:5])
++        raise InputError(f"Missing isolate links for {len(missing):,} FASTA accessions, including {examples}.",
++                         path=settings.protein2isolate)
++    prot_accession2taxid = {}
++    for accession, species in protein_species.items():
++        if len(species) == 1:
++            prot_accession2taxid[accession] = next(iter(species))
++        else:
++            lineages = [find_lineage(taxid, taxid2parent) for taxid in species]
++            prot_accession2taxid[accession] = tax.find_LCA(lineages)
++
++    write_taxonomy(taxa, settings.files.nodes, settings.files.names)
++    write_fastaid2LCAtaxid(settings, headers,
++                           prot_accession2taxid, taxid2parent, report)
++
++
++def write_fastaid2LCAtaxid(
++    settings: PrepareSettings,
++    fastaid2prot_accessions: dict[str, list[str]],
++    prot_accession2taxid: dict[str, str],
++    taxid2parent: dict[str, str],
++    report: Report,
++) -> None:
+     log.info("Finding LCA of all protein accession numbers in fasta headers.")
+     no_taxid = 0
+     corrected = 0
+@@ -206,3 +241,17 @@ def copy_taxonomy(settings: PrepareSettings) -> None:
+         shutil.copyfile(source, target)
+ 
+ 
++def copy_ictv_database(files: PrepareOutputs, destination: Path) -> None:
++    outputs = sorted(files.data_folder.iterdir(), key=lambda path: path == files.diamond_database)
++    targets = [destination / source.name for source in outputs]
++    published = []
++    try:
++        for source, target in zip(outputs, targets):
++            source.rename(target)
++            published.append(target)
++    except BaseException:
++        for target in reversed(published):
++            target.unlink()
++        raise
++
++
