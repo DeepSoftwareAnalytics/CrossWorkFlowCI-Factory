@@ -1,0 +1,593 @@
+diff --git a/bench/bench.mjs b/bench/bench.mjs
+new file mode 100644
+index 0000000..5c745a0
+--- /dev/null
++++ b/bench/bench.mjs
+@@ -0,0 +1,90 @@
++// Times common searches over a generated tree of empty files.
++//
++//   npm run bench                       benchmarks ./dist
++//   npm run bench -- <module path> ...  also benchmarks other builds, e.g. an
++//                                       installed V1 (node_modules/filehound)
++//
++// Each case runs once to warm up, then the median of RUNS timed runs is shown.
++
++import fs from 'node:fs';
++import os from 'node:os';
++import path from 'node:path';
++import {createRequire} from 'node:module';
++
++const RUNS = 7;
++const require = createRequire(import.meta.url);
++
++// 8 x 8 x 8 directories, ~93k files
++function buildTree(dir, depth = 0) {
++  const exts = ['js', 'json', 'txt', 'md', 'ts'];
++  fs.mkdirSync(dir, {recursive: true});
++  const files = depth === 3 ? 180 : 10;
++  for (let i = 0; i < files; i++) {
++    fs.writeFileSync(path.join(dir, `f${i}.${exts[i % exts.length]}`), '');
++  }
++  if (depth < 3) {
++    for (let i = 0; i < 8; i++) {
++      buildTree(path.join(dir, `d${i}`), depth + 1);
++    }
++  }
++}
++
++// V1 exports FileHound itself, with ext() as a method
++function casesFor(lib, dir) {
++  const FileHound = lib.FileHound ?? lib;
++  const json = () => lib.ext
++    ? FileHound.create().paths(dir).match(lib.ext('json'))
++    : FileHound.create().paths(dir).ext('json');
++
++  return {
++    'find()': () => FileHound.create().paths(dir).find(),
++    'findSync()': () => FileHound.create().paths(dir).findSync(),
++    'find() ext json': () => json().find(),
++    'find() depth 2': () => FileHound.create().paths(dir).depth(2).find()
++  };
++}
++
++// The version from the nearest package.json, e.g. filehound@1.17.6
++function labelFor(mod) {
++  for (let dir = path.dirname(require.resolve(mod)); dir !== path.dirname(dir); dir = path.dirname(dir)) {
++    const pkg = path.join(dir, 'package.json');
++    if (fs.existsSync(pkg)) {
++      const {name, version} = JSON.parse(fs.readFileSync(pkg, 'utf8'));
++      return `${name}@${version}`;
++    }
++  }
++  return mod;
++}
++
++async function time(fn) {
++  await fn();
++  const times = [];
++  let count = 0;
++  for (let i = 0; i < RUNS; i++) {
++    const start = process.hrtime.bigint();
++    count = (await fn()).length;
++    times.push(Number(process.hrtime.bigint() - start) / 1e6);
++  }
++  times.sort((a, b) => a - b);
++  return {median: times[Math.floor(times.length / 2)], count};
++}
++
++const modules = [path.resolve('dist/index.js'), ...process.argv.slice(2).map(m => path.resolve(m))];
++const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'filehound-bench-'));
++
++try {
++  buildTree(dir);
++  const rows = {};
++  for (const mod of modules) {
++    const lib = require(mod);
++    for (const [name, fn] of Object.entries(casesFor(lib, dir))) {
++      const {median, count} = await time(fn);
++      rows[name] ??= {};
++      rows[name][mod === modules[0] ? `${labelFor(mod)} (local)` : labelFor(mod)] = `${median.toFixed(1)} ms (${count})`;
++    }
++  }
++  console.log(`Node ${process.version}, median of ${RUNS} runs (result count)`);
++  console.table(rows);
++} finally {
++  fs.rmSync(dir, {recursive: true, force: true});
++}
+diff --git a/docs.md b/docs.md
+index c27b184..bdeb40e 100644
+--- a/docs.md
++++ b/docs.md
+@@ -199,6 +199,15 @@ const files = await FileHound.create()
+   .find();
+ ```
+ 
++Directories at the limit are not searched, but they are still returned when searching for directories. This lists the subdirectories of the current directory:
++
++```js
++const subdirectories = await FileHound.create()
++  .type(FileType.DIRECTORY)
++  .depth(0)
++  .find();
++```
++
+ #### Combining multiple searches
+ 
+ Find all the files that are _either_ over 1K _or_ have the `.json` file extension:
+diff --git a/eslint.config.mjs b/eslint.config.mjs
+index 099f106..0f5de5b 100644
+--- a/eslint.config.mjs
++++ b/eslint.config.mjs
+@@ -28,5 +28,15 @@ export default tseslint.config(
+       'eqeqeq': 'error',
+       'no-console': 'error'
+     }
++  },
++  {
++    files: ['bench/**'],
++    languageOptions: {
++      globals: { console: 'readonly', process: 'readonly' }
++    },
++    rules: {
++      '@typescript-eslint/explicit-function-return-type': 'off',
++      'no-console': 'off'
++    }
+   }
+ );
+diff --git a/package.json b/package.json
+index 89d293d..6b4396b 100644
+--- a/package.json
++++ b/package.json
+@@ -25,8 +25,9 @@
+     "prepublishOnly": "npm run clean && npm run build",
+     "test": "mocha",
+     "posttest": "npm run lint",
+-    "lint": "eslint src test",
+-    "coverage": "c8 mocha"
++    "lint": "eslint src test bench",
++    "coverage": "c8 mocha",
++    "bench": "npm run build && node bench/bench.mjs"
+   },
+   "repository": {
+     "type": "git",
+diff --git a/src/file.ts b/src/file.ts
+index 471c5c4..7222206 100644
+--- a/src/file.ts
++++ b/src/file.ts
+@@ -9,7 +9,7 @@ import {
+ import * as path from 'path';
+ import * as fsp from 'fs/promises';
+ 
+-type FileKind = Pick<Stats, 'isDirectory' | 'isFile' | 'isSocket'>;
++type FileKind = Pick<Stats, 'isDirectory' | 'isFile'>;
+ 
+ function matchesName(file: File, globPattern: string): boolean {
+   return path.matchesGlob(path.basename(file.getName()), globPattern);
+@@ -36,10 +36,6 @@ export class File {
+     return this.#getKindSync().isDirectory();
+   }
+ 
+-  public isSocketSync(): boolean {
+-    return this.#getKindSync().isSocket();
+-  }
+-
+   public isFileSync(): boolean {
+     return this.#getKindSync().isFile();
+   }
+@@ -48,10 +44,6 @@ export class File {
+     return (await this.#getKind()).isDirectory();
+   }
+ 
+-  public async isSocket(): Promise<boolean> {
+-    return (await this.#getKind()).isSocket();
+-  }
+-
+   public async isFile(): Promise<boolean> {
+     return (await this.#getKind()).isFile();
+   }
+@@ -100,7 +92,8 @@ export class File {
+     if (!await this.isDirectory()) { return []; }
+ 
+     const entries = await fsp.readdir(this.#pathname, {withFileTypes: true});
+-    const results = entries.map(entry => this.#child(entry));
++    const prefix = this.#childPrefix();
++    const results = entries.map(entry => this.#child(prefix, entry));
+ 
+     if (results.length === 0) { return []; }
+     if (glob) { return results.filter(file => matchesName(file, glob)); }
+@@ -110,8 +103,9 @@ export class File {
+ 
+   public getFilesSync(glob?: string): File[] {
+     if (this.isDirectorySync()) {
++      const prefix = this.#childPrefix();
+       const files = readdirSync(this.#pathname, {withFileTypes: true})
+-        .map(entry => this.#child(entry));
++        .map(entry => this.#child(prefix, entry));
+ 
+       if (glob) { return files.filter(file => matchesName(file, glob)); }
+ 
+@@ -120,13 +114,6 @@ export class File {
+     return [];
+   }
+ 
+-  public getDepthSync(): number {
+-    if (!this.isDirectorySync()) {
+-      return this.#depth(path.dirname(this.#pathname));
+-    }
+-    return this.#depth(this.#pathname);
+-  }
+-
+   public getName(): string {
+     return this.#pathname;
+   }
+@@ -214,8 +201,15 @@ export class File {
+     return path.matchesGlob(this.getRelativePath(), globPattern);
+   }
+ 
+-  #child(entry: Dirent): File {
+-    return new File(path.join(this.#pathname, entry.name), entry, this.#root ?? this.#pathname);
++  // path.join is the costliest step of a walk, so it runs once per directory
++  // rather than once per entry. Entry names never contain a separator, so
++  // prefix + name is exactly what path.join would give.
++  #childPrefix(): string {
++    return path.join(this.#pathname, '_').slice(0, -1);
++  }
++
++  #child(prefix: string, entry: Dirent): File {
++    return new File(prefix + entry.name, entry, this.#root ?? this.#pathname);
+   }
+ 
+   // Symlinks are left to stat so their targets are reported
+@@ -242,10 +236,6 @@ export class File {
+       .some(segment => segment.startsWith('.') && segment !== '.' && segment !== '..');
+   }
+ 
+-  #depth(pathname: string): number {
+-    return pathname.split(path.sep).length - 1;
+-  }
+-
+   async #access(permission: number): Promise<boolean> {
+     try {
+       await fsp.access(this.#pathname, permission);
+diff --git a/src/filehound.ts b/src/filehound.ts
+index 8109df4..f7aa465 100644
+--- a/src/filehound.ts
++++ b/src/filehound.ts
+@@ -15,6 +15,7 @@ import {WalkOptions} from './walker/walk';
+  * plain strings, so `'directory'` can be passed in place of `FileType.DIRECTORY`.
+  */
+ export const FileType = {
++  /** Regular files only: not sockets, FIFOs or devices */
+   REGULAR: 'regular',
+   DIRECTORY: 'directory'
+ } as const;
+@@ -169,7 +170,8 @@ export class FileHound<T = string> extends EventEmitter {
+ 
+   /**
+    * Specify the directory search depth. If set to zero, recursive searching
+-   * will be disabled
++   * will be disabled. Directories at the limit are not searched, but are
++   * still returned when {@link FileHound.type} includes directories.
+    *
+    * @param depth - the maximum search depth (a non-negative integer)
+    * @returns the FileHound instance
+@@ -354,7 +356,10 @@ export class FileHound<T = string> extends EventEmitter {
+ 
+     try {
+       const files = (await Promise.all(searches)).flat();
+-      const results = await Promise.all(files.map(file => this.#toResult(file)));
++      // Stats are only fetched when asked for, saving a promise per match
++      const results = this.#includeFileStats
++        ? await Promise.all(files.map(file => this.#toResult(file)))
++        : files.map(file => file.getName() as T);
+       for (const result of results) {
+         this.emit('match', result);
+       }
+diff --git a/src/index.ts b/src/index.ts
+index 0f5f6e9..0cd47dd 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -13,6 +13,5 @@ export {
+   matchAll,
+   modified,
+   not,
+-  size,
+-  socket
++  size
+ } from './matchers';
+diff --git a/src/matchers.ts b/src/matchers.ts
+index beaf363..164cd5a 100644
+--- a/src/matchers.ts
++++ b/src/matchers.ts
+@@ -269,16 +269,6 @@ export class MatchAll extends AbstractFilePredicate {
+   }
+ }
+ 
+-export class Socket extends AbstractFilePredicate {
+-  async test(file: File): Promise<boolean> {
+-    return file.isSocket();
+-  }
+-
+-  testSync(file: File): boolean {
+-    return file.isSocketSync();
+-  }
+-}
+-
+ /**
+  * Matches files with any of the given extensions. A leading dot is optional.
+  *
+@@ -335,15 +325,6 @@ export function isEmpty(): FilePredicate {
+   return new Size(0);
+ }
+ 
+-/**
+- * Matches socket files
+- *
+- * @returns the predicate
+- */
+-export function socket(): FilePredicate {
+-  return new Socket();
+-}
+-
+ /**
+  * Matches files whose path, relative to the search path, satisfies a glob
+  * pattern. Patterns follow Node's `path.matchesGlob` and `fs.glob` rules:
+diff --git a/src/types/unit-compare.d.ts b/src/types/unit-compare.d.ts
+new file mode 100644
+index 0000000..c2abb6d
+--- /dev/null
++++ b/src/types/unit-compare.d.ts
+@@ -0,0 +1,7 @@
++// unit-compare ships without types; this covers only what the matchers use
++declare module 'unit-compare' {
++  type Assertion = {assert(expression: string | number): boolean};
++
++  export function isDate(date: Date): Assertion;
++  export function isNumber(number: number): Assertion;
++}
+diff --git a/src/walker/async.ts b/src/walker/async.ts
+index 353934b..c5e3595 100644
+--- a/src/walker/async.ts
++++ b/src/walker/async.ts
+@@ -1,5 +1,6 @@
+ import * as fsp from 'fs/promises';
+ import {File} from '../file';
++import {FileType} from '../filehound';
+ import {FilePredicate} from '../matchers';
+ import {ancestorsOf, byName, createPathError, Walk, WalkOptions} from './walk';
+ 
+@@ -29,21 +30,23 @@ async function isVisitable(file: File, walk: Walk): Promise<boolean> {
+   }
+ }
+ 
+-// Entries are visited concurrently, then their matches are joined in name order
+-async function visit(file: File, walk: Walk): Promise<File[]> {
++// Entries are visited concurrently, then their matches are joined in name order.
++// concat, not push(...matches): spreading over ~120k elements overflows the stack.
++async function visit(file: File, walk: Walk, depth: number): Promise<File[]> {
+   const isDirectory = await file.isDirectory();
+   if (isDirectory && walk.shouldSkipDirectory(file)) {
+     return [];
+   }
+ 
+-  const matches = walk.isCandidate(file, isDirectory) && await walk.matcher.test(file) ? [file] : [];
++  const type = isDirectory ? FileType.DIRECTORY : await file.isFile() ? FileType.REGULAR : undefined;
++  const matches = walk.isCandidate(file, type) && await walk.matcher.test(file) ? [file] : [];
+ 
+-  if (isDirectory) {
++  if (isDirectory && walk.canDescend(depth)) {
+     const children = (await file.getFiles()).sort(byName);
+     const childMatches = await Promise.all(children.map(async (child) => {
+-      return await isVisitable(child, walk) ? visit(child, walk) : [];
++      return await isVisitable(child, walk) ? visit(child, walk, depth + 1) : [];
+     }));
+-    matches.push(...childMatches.flat());
++    return matches.concat(childMatches.flat());
+   }
+   return matches;
+ }
+@@ -56,5 +59,5 @@ export async function walkAsync(dir: string, matcher: FilePredicate, opts: WalkO
+     throw createPathError(dir);
+   }
+ 
+-  return visit(root, new Walk(root, matcher, opts));
++  return visit(root, new Walk(root, matcher, opts), 0);
+ }
+diff --git a/src/walker/sync.ts b/src/walker/sync.ts
+index 1487507..cc5d7ab 100644
+--- a/src/walker/sync.ts
++++ b/src/walker/sync.ts
+@@ -1,5 +1,6 @@
+ import * as fs from 'fs';
+ import {File} from '../file';
++import {FileType} from '../filehound';
+ import {FilePredicate} from '../matchers';
+ import {ancestorsOf, byName, createPathError, Walk, WalkOptions} from './walk';
+ 
+@@ -24,19 +25,23 @@ function isVisitable(file: File, walk: Walk): boolean {
+   }
+ }
+ 
+-function visit(file: File, walk: Walk): File[] {
++// Entries are visited depth first in name order, adding to a single list of matches
++function visit(file: File, walk: Walk, depth: number, matches: File[]): File[] {
+   const isDirectory = file.isDirectorySync();
+   if (isDirectory && walk.shouldSkipDirectory(file)) {
+-    return [];
++    return matches;
+   }
+ 
+-  const matches = walk.isCandidate(file, isDirectory) && walk.matcher.testSync(file) ? [file] : [];
++  const type = isDirectory ? FileType.DIRECTORY : file.isFileSync() ? FileType.REGULAR : undefined;
++  if (walk.isCandidate(file, type) && walk.matcher.testSync(file)) {
++    matches.push(file);
++  }
+ 
+-  if (isDirectory) {
++  if (isDirectory && walk.canDescend(depth)) {
+     const children = file.getFilesSync().sort(byName);
+     for (const child of children) {
+       if (isVisitable(child, walk)) {
+-        matches.push(...visit(child, walk));
++        visit(child, walk, depth + 1, matches);
+       }
+     }
+   }
+@@ -51,5 +56,5 @@ export function walkSync(dir: string, matcher: FilePredicate, opts: WalkOptions)
+     throw createPathError(dir);
+   }
+ 
+-  return visit(root, new Walk(root, matcher, opts));
++  return visit(root, new Walk(root, matcher, opts), 0, []);
+ }
+diff --git a/src/walker/walk.ts b/src/walker/walk.ts
+index 721a723..40e396a 100644
+--- a/src/walker/walk.ts
++++ b/src/walker/walk.ts
+@@ -21,12 +21,10 @@ export function createPathError(name: string): Error {
+ export class Walk {
+   readonly matcher: FilePredicate;
+   readonly #root: File;
+-  readonly #rootDepth: number;
+   readonly #opts: WalkOptions;
+ 
+   constructor(root: File, matcher: FilePredicate, opts: WalkOptions) {
+     this.#root = root;
+-    this.#rootDepth = root.getDepthSync();
+     this.matcher = matcher;
+     this.#opts = opts;
+   }
+@@ -35,19 +33,26 @@ export class Walk {
+     return this.#opts.ignoreSymlinks;
+   }
+ 
+-  isCandidate(file: File, isDirectory: boolean): boolean {
+-    if (isDirectory) {
++  // type is undefined for entries that are neither, such as sockets and FIFOs
++  isCandidate(file: File, type?: FileType): boolean {
++    if (type === FileType.DIRECTORY) {
+       return file !== this.#root && this.#typeEnabled(FileType.DIRECTORY);
+     }
+-    return this.#typeEnabled(FileType.REGULAR) && !(this.#opts.ignoreHiddenFiles && file.isHiddenSync());
++    if (type === FileType.REGULAR) {
++      return this.#typeEnabled(FileType.REGULAR) && !(this.#opts.ignoreHiddenFiles && file.isHiddenSync());
++    }
++    return false;
+   }
+ 
++  // Hidden directories are neither returned nor walked
+   shouldSkipDirectory(dir: File): boolean {
+-    if (dir === this.#root) {
+-      return false;
+-    }
+-    const atMaxDepth = this.#opts.maxDepth !== undefined && dir.getDepthSync() - this.#rootDepth > this.#opts.maxDepth;
+-    return atMaxDepth || (this.#opts.ignoreHiddenDirectories && dir.isHiddenSync());
++    return dir !== this.#root && this.#opts.ignoreHiddenDirectories && dir.isHiddenSync();
++  }
++
++  // depth counts levels below the root, which is 0. A directory beyond
++  // maxDepth is still returned, like any other entry at its level, but not walked.
++  canDescend(depth: number): boolean {
++    return this.#opts.maxDepth === undefined || depth <= this.#opts.maxDepth;
+   }
+ 
+   #typeEnabled(type: FileType): boolean {
+diff --git a/test/filehound.ts b/test/filehound.ts
+index fe51b98..237be87 100644
+--- a/test/filehound.ts
++++ b/test/filehound.ts
+@@ -19,8 +19,7 @@ import {
+     matchAll,
+     modified,
+     not,
+-    size,
+-    socket
++    size
+ } from '../src/matchers';
+ 
+ const justFiles = qualifyNames([
+@@ -707,6 +706,18 @@ describe('FileHound', async () => {
+         }
+     });
+ 
++    describe('relative search paths', () => {
++        it('returns paths as path.join would, without a leading ./', async () => {
++            const dir = path.relative(process.cwd(), `${fixtureDir}/justFiles`);
++            const expected = fs.readdirSync(dir).sort().map(name => path.join(dir, name));
++
++            for (const searchPath of [dir, `./${dir}`, `./${dir}/`]) {
++                assert.deepEqual(await FileHound.create().paths(searchPath).find(), expected);
++                assert.deepEqual(FileHound.create().paths(searchPath).findSync(), expected);
++            }
++        });
++    });
++
+     describe('.depth', () => {
+         it('only returns files in the current directory', async () => {
+             const query = FileHound.create()
+@@ -758,6 +769,40 @@ describe('FileHound', async () => {
+             );
+         });
+ 
++        it('returns directories at the depth limit without walking them', async () => {
++            const query = (depth: number): FileHound => FileHound.create()
++                .paths(`${fixtureDir}/deeplyNested`)
++                .type(FileType.DIRECTORY)
++                .depth(depth);
++
++            for (const [depth, expected] of [
++                [0, ['deeplyNested/mydir']],
++                [1, ['deeplyNested/mydir', 'deeplyNested/mydir/mydir2']]
++            ] as const) {
++                assert.deepEqual(await query(depth).find(), qualifyNames([...expected]));
++                assert.deepEqual(query(depth).findSync(), qualifyNames([...expected]));
++            }
++        });
++
++        it('returns files and directories in the current directory', async () => {
++            const files = await FileHound.create()
++                .paths(`${fixtureDir}/deeplyNested`)
++                .type(FileType.REGULAR, FileType.DIRECTORY)
++                .depth(0)
++                .find();
++
++            assert.deepEqual(files, qualifyNames(['deeplyNested/c.json', 'deeplyNested/d.json', 'deeplyNested/mydir']));
++        });
++
++        it('ignores a trailing separator on the search path', async () => {
++            const query = (dir: string): FileHound => FileHound.create().paths(dir).depth(0);
++
++            for (const dir of [`${fixtureDir}/deeplyNested/`, `${fixtureDir}/deeplyNested`]) {
++                assert.deepEqual(await query(dir).find(), qualifyNames(['/deeplyNested/c.json', 'deeplyNested/d.json']));
++                assert.deepEqual(query(dir).findSync(), qualifyNames(['/deeplyNested/c.json', 'deeplyNested/d.json']));
++            }
++        });
++
+         it('returns files n level deep relative to path', async () => {
+             const files = await FileHound.create()
+                 .paths(`${fixtureDir}/deeplyNested`, `${fixtureDir}//deeplyNested/mydir`)
+@@ -1111,7 +1156,7 @@ describe('FileHound', async () => {
+         });
+     });
+ 
+-    describe('.socket', () => {
++    describe('special files', () => {
+         let tmpDir: string;
+         let server: net.Server;
+ 
+@@ -1128,11 +1173,11 @@ describe('FileHound', async () => {
+             });
+         });
+ 
+-        it('returns sockets', async () => {
+-            const query = (): FileHound => FileHound.create().paths(tmpDir).match(socket());
++        it('are not returned as regular files', async () => {
++            const query = (): FileHound => FileHound.create().paths(tmpDir);
+ 
+-            assert.deepEqual(await query().find(), [path.join(tmpDir, 's.sock')]);
+-            assert.deepEqual(query().findSync(), [path.join(tmpDir, 's.sock')]);
++            assert.deepEqual(await query().find(), [path.join(tmpDir, 'a.txt')]);
++            assert.deepEqual(query().findSync(), [path.join(tmpDir, 'a.txt')]);
+         });
+     });
+ 
