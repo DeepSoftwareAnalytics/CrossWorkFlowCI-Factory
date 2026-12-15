@@ -1,0 +1,1953 @@
+diff --git a/.changes/release-changelog-integrity.yaml b/.changes/release-changelog-integrity.yaml
+new file mode 100644
+index 0000000..0d72652
+--- /dev/null
++++ b/.changes/release-changelog-integrity.yaml
+@@ -0,0 +1,3 @@
++type: fixed
++audiences: [standalone, home-assistant, hacs, docs]
++summary: Verified release notes across distribution channels and kept public changelogs readable when release information cannot be refreshed.
+diff --git a/.github/workflows/release.yml b/.github/workflows/release.yml
+index 450be13..98ad1f9 100644
+--- a/.github/workflows/release.yml
++++ b/.github/workflows/release.yml
+@@ -95,7 +95,8 @@ jobs:
+           fi
+           NOTES_BASE_TAG="$(git tag --merged "${RELEASE_SHA}" --sort=-version:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | grep -Fvx "${TAG_NAME}" | head -n 1 || true)"
+           [[ -n "${NOTES_BASE_TAG}" ]] || { echo "No previous stable tag exists for changelog generation."; exit 1; }
+-          node scripts/generate-release-notes.mjs --from "${NOTES_BASE_TAG}" --to "${RELEASE_SHA}" >/dev/null
++          mkdir -p "${RUNNER_TEMP}/release-notes"
++          node scripts/release-notes-bundle.mjs --from "${NOTES_BASE_TAG}" --to "${RELEASE_SHA}" --tag "${TAG_NAME}" --output "${RUNNER_TEMP}/release-notes/navet-release-notes.json"
+           {
+             echo "package_version=${VERSION}"
+             echo "tag_name=${TAG_NAME}"
+@@ -104,6 +105,12 @@ jobs:
+             echo "release_sha=${RELEASE_SHA}"
+             echo "notes_base_tag=${NOTES_BASE_TAG}"
+           } >> "$GITHUB_OUTPUT"
++      - name: Share pinned release notes
++        uses: actions/upload-artifact@v4
++        with:
++          name: release-notes
++          path: ${{ runner.temp }}/release-notes
++          if-no-files-found: error
+ 
+   source-evidence:
+     name: Verify successful source publication
+@@ -213,6 +220,12 @@ jobs:
+         with:
+           ref: ${{ needs.release-context.outputs.release_sha }}
+           fetch-depth: 0
++      - name: Checkout trusted note tooling
++        uses: actions/checkout@v4
++        with:
++          ref: ${{ github.sha }}
++          path: .release-tools
++          persist-credentials: false
+       - name: Create GitHub App token for HACS sync
+         id: hacs_app_token
+         uses: actions/create-github-app-token@v1
+@@ -238,8 +251,11 @@ jobs:
+           cache-dependency-path: pnpm-lock.yaml
+       - name: Install dependencies
+         run: pnpm install --frozen-lockfile
+-      - name: Generate HACS release notes
+-        run: node scripts/generate-release-notes.mjs --from "${{ needs.release-context.outputs.notes_base_tag }}" --to "${{ needs.release-context.outputs.release_sha }}" --audience hacs > "${RUNNER_TEMP}/navet-hacs-release-notes.md"
++      - name: Download pinned release notes
++        uses: actions/download-artifact@v4
++        with:
++          name: release-notes
++          path: ${{ runner.temp }}/release-notes
+       - name: Download the already built panel
+         uses: actions/download-artifact@v4
+         with:
+@@ -266,9 +282,11 @@ jobs:
+         env:
+           NAVET_SKIP_HA_PANEL_BUILD: '1'
+           NAVET_HACS_EXPORT_ROOT: ${{ github.workspace }}/navet-hacs
+-          NAVET_RELEASE_NOTES_FILE: ${{ runner.temp }}/navet-hacs-release-notes.md
++          NAVET_RELEASE_NOTES_FILE: ${{ runner.temp }}/release-notes/hacs.md
+           NAVET_RELEASE_VERSION: ${{ needs.release-context.outputs.package_version }}
+-        run: node scripts/export-hacs-integration.mjs
++        run: |
++          node scripts/export-hacs-integration.mjs
++          node .release-tools/scripts/release-hacs-changelog.mjs
+       - name: Commit and push HACS sync
+         working-directory: navet-hacs
+         run: |
+@@ -276,7 +294,7 @@ jobs:
+           git config user.name "github-actions[bot]"
+           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+           if [[ "${{ steps.existing.outputs.exists }}" == true ]]; then
+-            git diff --exit-code -- custom_components hacs.json README.md LICENSE .github
++            git diff --exit-code -- custom_components hacs.json README.md LICENSE .github CHANGELOG.md
+             [[ -z "$(git ls-files --others --exclude-standard custom_components)" ]]
+             exit 0
+           fi
+@@ -296,21 +314,17 @@ jobs:
+         env:
+           GH_TOKEN: ${{ steps.hacs_app_token.outputs.token }}
+           PRERELEASE: ${{ needs.release-context.outputs.prerelease }}
+-        run: |
+-          if gh release view "${RELEASE_TAG}" --repo "${HACS_REPOSITORY}" >/dev/null 2>&1; then
+-            echo "HACS release ${RELEASE_TAG} already exists."
+-            exit 0
+-          fi
+-          args=(release create "${RELEASE_TAG}" --repo "${HACS_REPOSITORY}" --verify-tag --title "${RELEASE_TAG}" --notes-file "${RUNNER_TEMP}/navet-hacs-release-notes.md")
+-          [[ "${PRERELEASE}" != true ]] || args+=(--prerelease)
+-          gh "${args[@]}"
++          RELEASE_SHA: ${{ needs.release-context.outputs.release_sha }}
++          NOTES_BUNDLE: ${{ runner.temp }}/release-notes/navet-release-notes.json
++          NOTES_FILE: ${{ runner.temp }}/release-notes/hacs.md
++        run: node .release-tools/scripts/release-hacs-notes.mjs
+ 
+   github-release:
+     permissions:
+       contents: write
+     name: Create GitHub release
+     runs-on: ubuntu-latest
+-    needs: [release-context, runtime, custom-panel-artifact, sync-hacs]
++    needs: [release-context, runtime, custom-panel-artifact, sync-hacs, publish-addon-metadata]
+     environment: ${{ needs.release-context.outputs.release_environment }}
+     steps:
+       - name: Checkout
+@@ -331,19 +345,25 @@ jobs:
+           pattern: release-image-*
+           path: release-images
+           merge-multiple: true
++      - name: Download pinned release notes
++        uses: actions/download-artifact@v4
++        with:
++          name: release-notes
++          path: ${{ runner.temp }}/release-notes
+       - name: Record the verified package identities
+         env:
+           VERSION: ${{ needs.release-context.outputs.package_version }}
+           RELEASE_SHA: ${{ needs.release-context.outputs.release_sha }}
+           RELEASE_CHANNEL: ${{ needs.release-context.outputs.prerelease == 'true' && 'beta' || 'stable' }}
++          NOTES_BUNDLE: ${{ runner.temp }}/release-notes/navet-release-notes.json
+         run: node scripts/release-evidence.mjs write
+-      - name: Build release notes
+-        run: node scripts/generate-release-notes.mjs --from "${{ needs.release-context.outputs.notes_base_tag }}" --to "${{ needs.release-context.outputs.release_sha }}" > "${RUNNER_TEMP}/navet-release-notes.md"
+       - name: Create GitHub release without replacing published assets
+         env:
+           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+           PRERELEASE: ${{ needs.release-context.outputs.prerelease }}
+-          NOTES_FILE: ${{ runner.temp }}/navet-release-notes.md
++          NOTES_FILE: ${{ runner.temp }}/release-notes/general.md
++          NOTES_BUNDLE: ${{ runner.temp }}/release-notes/navet-release-notes.json
++          RELEASE_SHA: ${{ needs.release-context.outputs.release_sha }}
+         run: node scripts/release-assets.mjs publish
+ 
+       - name: Preserve artifact identities and bind verification to this run
+@@ -353,9 +373,9 @@ jobs:
+         run: node scripts/release-evidence.mjs publish
+ 
+   verify-release:
+-    name: Verify Complete Release
++    name: Verify Installable Artifacts
+     runs-on: ubuntu-latest
+-    needs: [release-context, runtime, custom-panel-artifact, sync-hacs, github-release]
++    needs: [release-context, runtime, custom-panel-artifact, sync-hacs]
+     environment: ${{ needs.release-context.outputs.release_environment }}
+     steps:
+       - name: Set up Docker Buildx
+@@ -368,30 +388,12 @@ jobs:
+           docker buildx imagetools inspect "ghcr.io/${GITHUB_REPOSITORY_OWNER}/navet:${TAG_NAME}"
+           docker buildx imagetools inspect "ghcr.io/${GITHUB_REPOSITORY_OWNER}/amd64-navet-addon:${VERSION}"
+           docker buildx imagetools inspect "ghcr.io/${GITHUB_REPOSITORY_OWNER}/aarch64-navet-addon:${VERSION}"
+-      - name: Verify GitHub and HACS releases
++      - name: Verify HACS release
+         env:
+           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+           TAG_NAME: ${{ needs.release-context.outputs.tag_name }}
+         run: |
+-          gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" --json tagName,assets --jq '.assets[].name' | grep -Fx "navet-panel-${TAG_NAME}.tar.gz"
+           gh release view "$TAG_NAME" --repo "$HACS_REPOSITORY" --json tagName --jq '.tagName' | grep -Fx "$TAG_NAME"
+-      - name: Verify canonical latest stable release feed
+-        if: needs.release-context.outputs.prerelease != 'true'
+-        env:
+-          TAG_NAME: ${{ needs.release-context.outputs.tag_name }}
+-        run: |
+-          for attempt in 1 2 3 4; do
+-            if curl --fail --location --retry 3 --retry-all-errors --connect-timeout 10 --max-time 60 --silent --show-error \
+-              --header "Accept: application/vnd.github+json" \
+-              "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/latest" \
+-              | jq -e --arg tag "${TAG_NAME}" '.draft == false and .prerelease == false and .tag_name == $tag'; then
+-              exit 0
+-            fi
+-            if [ "$attempt" -lt 4 ]; then sleep 10; fi
+-          done
+-          exit 1
+-      - name: Record complete release verification
+-        run: echo "All versioned artifacts, distribution repositories, and releases were verified." >> "$GITHUB_STEP_SUMMARY"
+ 
+   publish-addon-metadata:
+     name: Publish Home Assistant App Metadata
+@@ -424,6 +426,18 @@ jobs:
+         with:
+           node-version: 22
+ 
++      - name: Download pinned release notes
++        uses: actions/download-artifact@v4
++        with:
++          name: release-notes
++          path: ${{ runner.temp }}/release-notes
++      - name: Checkout trusted metadata tooling
++        uses: actions/checkout@v4
++        with:
++          ref: ${{ github.sha }}
++          path: .release-tools
++          persist-credentials: false
++
+       - name: Prepare and open metadata PR
+         id: metadata_pr
+         env:
+@@ -442,20 +456,20 @@ jobs:
+             exit 0
+           fi
+ 
+-          NOTES_FILE="${RUNNER_TEMP}/navet-addon-release-notes.md"
+-          node scripts/generate-release-notes.mjs --from "${NOTES_BASE_TAG}" --to "${RELEASE_SHA}" --audience home-assistant > "${NOTES_FILE}"
++          NOTES_FILE="${RUNNER_TEMP}/release-notes/homeAssistant.md"
+           if [[ "${PRERELEASE}" == "true" ]]; then
+             CHANNEL=dev
+           else
+             CHANNEL=stable
+           fi
+-          node scripts/prepare-addon-release-metadata.mjs \
++          node .release-tools/scripts/prepare-addon-release-metadata.mjs \
++            --root "${GITHUB_WORKSPACE}" \
+             --channel "${CHANNEL}" \
+             --version "${VERSION}" \
+             --tag "${RELEASE_TAG}" \
+             --notes-file "${NOTES_FILE}"
+ 
+-          if git diff --quiet && [[ -z "$(git ls-files --others --exclude-standard)" ]]; then
++          if git diff --quiet -- platform/home-assistant/addons .changes && [[ -z "$(git ls-files --others --exclude-standard platform/home-assistant/addons .changes)" ]]; then
+             echo "Home Assistant App metadata is already current."
+             exit 0
+           fi
+@@ -463,7 +477,7 @@ jobs:
+           git config user.name "navet-release[bot]"
+           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+           git switch -c "${BRANCH}"
+-          git add -A
++          git add platform/home-assistant/addons .changes
+           git commit -m "chore(release): publish Home Assistant App ${VERSION}"
+           git push --set-upstream origin "${BRANCH}"
+ 
+@@ -487,12 +501,27 @@ jobs:
+             --body-file "${BODY_FILE}")"
+           echo "pr_url=${PR_URL}" >> "$GITHUB_OUTPUT"
+ 
++      - name: Verify exact metadata PR contents
++        id: metadata_content
++        if: steps.metadata_pr.outputs.pr_url != ''
++        env:
++          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
++          PR_URL: ${{ steps.metadata_pr.outputs.pr_url }}
++          NOTES_BUNDLE: ${{ runner.temp }}/release-notes/navet-release-notes.json
++          RELEASE_SHA: ${{ needs.release-context.outputs.release_sha }}
++        run: |
++          METADATA_SHA="$(gh pr view "$PR_URL" --json headRefOid --jq .headRefOid)"
++          export METADATA_SHA
++          node .release-tools/scripts/verify-addon-release-metadata.mjs
++          echo "sha=$METADATA_SHA" >> "$GITHUB_OUTPUT"
++
+       - name: Wait for required checks and merge metadata PR
+         if: steps.metadata_pr.outputs.pr_url != ''
+         env:
+           APP_TOKEN: ${{ steps.navet_app_token.outputs.token }}
+           CHECKS_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+           PR_URL: ${{ steps.metadata_pr.outputs.pr_url }}
++          EXPECTED_HEAD: ${{ steps.metadata_content.outputs.sha }}
+         run: |
+           set -euo pipefail
+           DEADLINE=$((SECONDS + 5100))
+@@ -506,7 +535,7 @@ jobs:
+               fi
+             fi
+ 
+-            if GH_TOKEN="${APP_TOKEN}" gh pr merge "${PR_URL}" --squash --delete-branch; then
++            if GH_TOKEN="${APP_TOKEN}" gh pr merge "${PR_URL}" --match-head-commit "${EXPECTED_HEAD}" --squash --delete-branch; then
+               echo "Merged ${PR_URL} through the protected main branch after all required checks passed."
+               exit 0
+             fi
+@@ -516,13 +545,33 @@ jobs:
+           echo "Timed out waiting for required metadata PR checks. The PR remains open."
+           exit 1
+ 
++  verify-distribution:
++    name: Verify Published Changelogs
++    runs-on: ubuntu-latest
++    needs: [release-context, github-release, publish-addon-metadata]
++    steps:
++      - uses: actions/checkout@v4
++      - uses: actions/setup-node@v4
++        with:
++          node-version: 22
++      - uses: actions/download-artifact@v4
++        with:
++          name: release-notes
++          path: ${{ runner.temp }}/release-notes
++      - name: Compare all published notes with pinned evidence
++        env:
++          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
++          RELEASE_SHA: ${{ needs.release-context.outputs.release_sha }}
++          NOTES_BUNDLE: ${{ runner.temp }}/release-notes/navet-release-notes.json
++        run: node scripts/verify-release-distribution.mjs
++
+   publish-channels:
+     permissions:
+       contents: read
+       packages: write
+-    name: Advance verified channels and record evidence
++    name: Verify Complete Release
+     runs-on: ubuntu-latest
+-    needs: [release-context, verify-release, publish-addon-metadata]
++    needs: [release-context, verify-release, publish-addon-metadata, verify-distribution]
+     environment: ${{ needs.release-context.outputs.release_environment }}
+     steps:
+       - uses: actions/checkout@v4
+diff --git a/apps/docs/src/components/ChangelogFeed.astro b/apps/docs/src/components/ChangelogFeed.astro
+index ca86258..25917be 100644
+--- a/apps/docs/src/components/ChangelogFeed.astro
++++ b/apps/docs/src/components/ChangelogFeed.astro
+@@ -1,9 +1,10 @@
+ ---
+ import changelogSource from "../../../../CHANGELOG.md?raw";
++import { releaseKind as getKind } from "../utils/release-feed";
+ 
+ type ChangeGroup = {
+   title: string;
+-  kind: "new" | "improved" | "fixed" | "security" | "other";
++  kind: string;
+   items: string[];
+ };
+ 
+@@ -13,15 +14,6 @@ type Release = {
+   groups: ChangeGroup[];
+ };
+ 
+-const getKind = (heading: string): ChangeGroup["kind"] => {
+-  const normalized = heading.toLowerCase();
+-  if (normalized.includes("security")) return "security";
+-  if (normalized.includes("new") || normalized.includes("feature")) return "new";
+-  if (normalized.includes("improv")) return "improved";
+-  if (normalized.includes("fix") || normalized.includes("bug")) return "fixed";
+-  return "other";
+-};
+-
+ const renderInline = (value: string) => value
+   .replaceAll("&", "&amp;")
+   .replaceAll("<", "&lt;")
+@@ -75,6 +67,8 @@ const releaseId = (version: string) => `release-${version.toLowerCase().replace(
+     </p>
+   </div>
+ 
++  <p data-release-status role="status">Checking the latest stable releases…</p>
++
+   <div class="navet-changelog-toolbar" aria-label="Filter release notes">
+     <div class="navet-changelog-filters" role="group" aria-label="Change type">
+       <button type="button" class="is-active" data-change-filter="all" aria-pressed="true">All updates</button>
+@@ -108,7 +102,7 @@ const releaseId = (version: string) => `release-${version.toLowerCase().replace(
+             <h2>
+               <a href={`https://github.com/awesomestvi/navet/releases/tag/v${item.version}`}>Navet {item.version}</a>
+             </h2>
+-            {index === 0 && <span class="navet-release-latest">Latest</span>}
++            {index === 0 && <span class="navet-release-latest">Archive</span>}
+           </header>
+ 
+           <div class="navet-release-groups">
+@@ -131,38 +125,12 @@ const releaseId = (version: string) => `release-${version.toLowerCase().replace(
+ </div>
+ 
+ <script>
++  import { parseReleaseGroups, parseCachedReleases, type FeedRelease } from "../utils/release-feed";
++  import { loadReleaseCache, saveReleaseCache } from "../../../../packages/app/src/utils/public-release-cache";
+   const RELEASES_API_URL = "https://api.github.com/repos/awesomestvi/navet/releases";
+   const STABLE_TAG_PATTERN = /^v(\d+\.\d+\.\d+)$/;
+ 
+   const releaseId = (version: string) => `release-${version.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
+-  const releaseKind = (heading: string) => {
+-    const normalized = heading.toLowerCase();
+-    if (normalized.includes("security")) return "security";
+-    if (normalized.includes("new") || normalized.includes("feature")) return "new";
+-    if (normalized.includes("improv")) return "improved";
+-    if (normalized.includes("fix") || normalized.includes("bug")) return "fixed";
+-    return "other";
+-  };
+-
+-  const parseReleaseGroups = (body: string) => {
+-    const groups: Array<{ title: string; kind: string; items: string[] }> = [];
+-    let group: { title: string; kind: string; items: string[] } | undefined;
+-
+-    for (const rawLine of body.replace(/\r\n/g, "\n").split("\n")) {
+-      const line = rawLine.trim();
+-      const heading = line.match(/^##\s+(.+)$/)?.[1];
+-      if (heading) {
+-        group = { title: heading, kind: releaseKind(heading), items: [] };
+-        groups.push(group);
+-        continue;
+-      }
+-      const item = line.match(/^-\s+(.+)$/)?.[1];
+-      if (item && group) group.items.push(item);
+-    }
+-
+-    return groups.filter((entry) => entry.items.length > 0);
+-  };
+-
+   const appendInlineMarkdown = (parent: HTMLElement, value: string) => {
+     const pattern = /`([^`]+)`|\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g;
+     let offset = 0;
+@@ -279,7 +247,7 @@ const releaseId = (version: string) => `release-${version.toLowerCase().replace(
+ 
+         for (const group of groups) {
+           if (!(group instanceof HTMLElement)) continue;
+-          const visible = activeFilter === "all" || group.dataset.changeKind === activeFilter;
++          const visible = activeFilter === "all" || group.dataset.changeKind?.split(" ").includes(activeFilter);
+           group.hidden = !visible;
+           if (visible) visibleGroups += 1;
+         }
+@@ -314,17 +282,16 @@ const releaseId = (version: string) => `release-${version.toLowerCase().replace(
+ 
+     if (releaseList instanceof HTMLElement && archiveBoundary) {
+       const loadStableReleases = async () => {
+-        const stableReleases: Array<{
+-          version: string;
+-          date: string;
+-          url: string;
+-          groups: ReturnType<typeof parseReleaseGroups>;
+-        }> = [];
++        let stableReleases: FeedRelease[] = [];
++        const status = root.querySelector("[data-release-status]");
++        let fresh = false;
++        try {
+         let reachedArchive = false;
+ 
+         for (let page = 1; page <= 20 && !reachedArchive; page += 1) {
+           const response = await fetch(`${RELEASES_API_URL}?per_page=100&page=${page}`, {
+             headers: { Accept: "application/vnd.github+json" },
++            signal: AbortSignal.timeout(10_000),
+           });
+           if (!response.ok) throw new Error(`GitHub releases request failed: ${response.status}`);
+           const entries = await response.json();
+@@ -345,19 +312,30 @@ const releaseId = (version: string) => `release-${version.toLowerCase().replace(
+               typeof entry.html_url !== "string" ||
+               typeof entry.published_at !== "string"
+             ) continue;
+-            const groups = parseReleaseGroups(entry.body);
+-            if (groups.length === 0) continue;
+             stableReleases.push({
+               version: tagMatch[1],
+               date: entry.published_at.slice(0, 10),
+               url: entry.html_url,
+-              groups,
++              body: entry.body,
+             });
+           }
+ 
+           if (entries.length < 100) break;
+         }
+ 
++        if (!reachedArchive && stableReleases.length === 0) throw new Error("Stable release history was not found.");
++        stableReleases = parseCachedReleases(stableReleases);
++        saveReleaseCache("docs", stableReleases, new Date().toISOString());
++        fresh = true;
++        if (status) status.textContent = "Stable release notes checked with GitHub.";
++        } catch {
++          const cached = loadReleaseCache("docs", parseCachedReleases);
++          stableReleases = cached?.value ?? [];
++          if (status) status.textContent = cached
++            ? `Could not check for newer releases. Showing saved notes from ${new Date(cached.checkedAt).toLocaleDateString()} and the archive. Check GitHub for the latest release.`
++            : "Could not check for newer releases. Showing the bundled archive. Check GitHub for the latest release.";
++        }
++
+         const existingVersions = new Set(
+           releases.flatMap((release) =>
+             release instanceof HTMLElement && release.dataset.releaseVersion
+@@ -368,13 +346,17 @@ const releaseId = (version: string) => `release-${version.toLowerCase().replace(
+         const missingReleases = stableReleases.filter(
+           (release) => !existingVersions.has(release.version)
+         );
+-        if (missingReleases.length === 0) return;
++        if (missingReleases.length === 0) {
++          const badge = root.querySelector(".navet-release-latest");
++          if (badge) badge.textContent = fresh ? "Latest" : "Archive";
++          return;
++        }
+ 
+         root.querySelector(".navet-release-latest")?.remove();
+         timelineList?.querySelector(".is-active")?.classList.remove("is-active");
+         timelineList?.querySelector("[aria-current]")?.removeAttribute("aria-current");
+         for (const release of [...missingReleases].reverse()) {
+-          releaseList.prepend(createReleaseArticle(release));
++          releaseList.prepend(createReleaseArticle({ ...release, groups: parseReleaseGroups(release.body) }));
+           timelineList?.prepend(createTimelineItem(release.version, release.date));
+         }
+ 
+@@ -383,7 +365,7 @@ const releaseId = (version: string) => `release-${version.toLowerCase().replace(
+         if (latestHeader) {
+           const badge = document.createElement("span");
+           badge.className = "navet-release-latest";
+-          badge.textContent = "Latest";
++          badge.textContent = fresh ? "Latest" : "Saved";
+           latestHeader.append(badge);
+         }
+         const latestTimelineItem = timelineList?.querySelector("li");
+diff --git a/apps/docs/src/utils/release-feed.ts b/apps/docs/src/utils/release-feed.ts
+new file mode 100644
+index 0000000..6a3bc8e
+--- /dev/null
++++ b/apps/docs/src/utils/release-feed.ts
+@@ -0,0 +1,55 @@
++export function releaseKind(heading: string) {
++  const normalized = heading.toLowerCase();
++  if (normalized.includes('security')) return 'security';
++  if (normalized.includes('new') || normalized.includes('feature')) return 'new';
++  const improved = normalized.includes('improv');
++  const fixed = normalized.includes('fix') || normalized.includes('bug');
++  return improved && fixed ? 'improved fixed' : improved ? 'improved' : fixed ? 'fixed' : 'other';
++}
++
++export function parseReleaseGroups(body: string) {
++  const groups: Array<{ title: string; kind: string; items: string[] }> = [];
++  let group: (typeof groups)[number] | undefined;
++  for (const line of body
++    .replace(/\r\n/g, '\n')
++    .split('\n')
++    .map((value) => value.trim())) {
++    const heading = line.match(/^##\s+(.+)$/)?.[1];
++    if (heading) {
++      group = { title: heading, kind: releaseKind(heading), items: [] };
++      groups.push(group);
++    } else {
++      const item = line.match(/^-\s+(.+)$/)?.[1];
++      if (item && group) group.items.push(item);
++    }
++  }
++  const visible = groups.filter((entry) => entry.items.length > 0);
++  return visible.length
++    ? visible
++    : [
++        {
++          title: 'Release notes',
++          kind: 'other',
++          items: [body.trim() || 'No release notes were provided.'],
++        },
++      ];
++}
++
++export type FeedRelease = { version: string; date: string; url: string; body: string };
++export function parseCachedReleases(value: unknown): FeedRelease[] {
++  if (!Array.isArray(value) || value.length > 2000) throw new Error('Invalid cached releases.');
++  return value.map((entry) => {
++    if (
++      !entry ||
++      typeof entry.version !== 'string' ||
++      !/^\d+\.\d+\.\d+$/.test(entry.version) ||
++      typeof entry.body !== 'string' ||
++      typeof entry.date !== 'string' ||
++      !/^\d{4}-\d{2}-\d{2}$/.test(entry.date) ||
++      !Number.isFinite(Date.parse(entry.date)) ||
++      entry.url !== `https://github.com/awesomestvi/navet/releases/tag/v${entry.version}`
++    )
++      throw new Error('Invalid cached release.');
++    return { version: entry.version, date: entry.date, url: entry.url, body: entry.body };
++  });
++}
+diff --git a/docs/release-workflow.md b/docs/release-workflow.md
+index fbb0307..c30a412 100644
+--- a/docs/release-workflow.md
++++ b/docs/release-workflow.md
+@@ -102,7 +102,7 @@ and HACS export. Existing published panel archives are reused. Existing HACS tag
+ against the expected payload, never force-moved.
+ 
+ The workflow creates a `navet-release-evidence.json` asset recording the source commit, version,
+-image digests and publication run. It is verification metadata, not an application package;
++image digests, panel and release-note bundle digests, and publication run. It is verification metadata, not an application package;
+ a recovery run can refresh this record after rechecking the same immutable artifacts. A source
+ release is promotable only after the recorded run finishes successfully.
+ 
+@@ -144,11 +144,22 @@ without verified source evidence must be rebuilt as a new candidate before stabl
+ The release tag is the published version; GitHub Releases are the published changelog.
+ `package.json` describes the source line, not the latest published release.
+ 
+-Website and documentation clients read stable GitHub Releases directly. The root `CHANGELOG.md`
+-is their historical fallback. Neither requires a release-specific source update or redeploy.
++Website and documentation clients read stable GitHub Releases directly and save validated notes
++in versioned browser storage. If GitHub cannot be reached, they show saved notes or the bundled
++historical archive, with a visible freshness warning instead of claiming that it is the latest
++release. Browser storage is optional; unavailable storage does not prevent loading fresh notes.
++Neither site requires a release-specific source update or redeploy. A release with no user-facing
++changes still appears with its version and explanatory note. Combined improvement/bug-fix groups
++appear under both documentation filters.
+ Dev notes describe the merged change; beta/RC/stable notes include all user-facing fragments
+ since the previous stable tag, filtered by audience where appropriate.
+ 
++The release workflow reads fragment contents from the selected release commit, not the current
++checkout. It generates one `navet-release-notes.json` bundle containing general, HACS, and Home
++Assistant notes with source/base commits and content hashes. All distribution jobs consume that
++same bundle. Existing release bodies, versioned changelog entries, and published note evidence
++must match on recovery; conflicts stop the run rather than silently replacing published notes.
++
+ The monorepo owns Home Assistant integration and add-on sources under `platform/home-assistant`.
+ HACS receives the integration export in `awesomestvi/navet-home-assistant`. The Home Assistant App
+ repository stays `awesomestvi/navet`, with root `repository.yaml`; subscribers do not need to
+@@ -159,6 +170,14 @@ normal branch protection without bypass privileges. This PR gets quality/script
+ metadata-aware classification, not another full product release. Changes to config fields other
+ than the version take the product-validation path.
+ 
++The main GitHub announcement is published only after the App metadata PR merges. Before moving
++channels, publication verifies both GitHub release bodies, the tagged HACS changelog, the merged
++App version and changelog, and the published notes bundle. Stable also checks the canonical
++latest-release API. `Verify Complete Release` completes only after these checks and channel
++updates succeed. Public-site availability does not gate installation releases; the sites consume
++the verified canonical release record. HACS and App metadata can become visible before the last
++step: distribution remains non-atomic, and the final successful workflow is the completion signal.
++
+ ## Activating Scoped Deployments
+ 
+ The repository change and hosted settings must be rolled out in this order:
+diff --git a/packages/app/src/marketing/hooks/use-latest-github-release.test.tsx b/packages/app/src/marketing/hooks/use-latest-github-release.test.tsx
+index 1dcb971..14b8c17 100644
+--- a/packages/app/src/marketing/hooks/use-latest-github-release.test.tsx
++++ b/packages/app/src/marketing/hooks/use-latest-github-release.test.tsx
+@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
+ 
+ describe('useLatestGithubRelease', () => {
+   afterEach(() => {
++    localStorage.clear();
+     vi.restoreAllMocks();
+     vi.resetModules();
+   });
+@@ -25,10 +26,52 @@ describe('useLatestGithubRelease', () => {
+     await waitFor(() => expect(result.current.version).toBe('0.17.2'));
+     expect(fetchSpy).toHaveBeenCalledWith(
+       'https://api.github.com/repos/awesomestvi/navet/releases/latest',
+-      { headers: { Accept: 'application/vnd.github+json' } }
++      expect.objectContaining({
++        headers: { Accept: 'application/vnd.github+json' },
++        signal: expect.any(AbortSignal),
++      })
+     );
+   });
+ 
++  it('keeps saved notes across reloads and labels them stale during an outage', async () => {
++    localStorage.setItem(
++      'navet-release-feed:v1:latest',
++      JSON.stringify({
++        checkedAt: '2026-01-01T00:00:00Z',
++        value: {
++          tag_name: 'v0.18.0',
++          html_url: 'https://github.com/awesomestvi/navet/releases/tag/v0.18.0',
++          body: 'No user-facing changes in this release.',
++        },
++      })
++    );
++    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'));
++    const { useLatestGithubRelease } = await import('./use-latest-github-release');
++    const { result } = renderHook(() => useLatestGithubRelease());
++    await waitFor(() => expect(result.current.status).toBe('stale'));
++    expect(result.current.version).toBe('0.18.0');
++    expect(result.current.lastChecked).toBe('2026-01-01T00:00:00Z');
++  });
++
++  it('deduplicates concurrent consumers and persists a validated response', async () => {
++    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
++      new Response(
++        JSON.stringify({
++          tag_name: 'v0.18.1',
++          html_url: 'https://github.com/awesomestvi/navet/releases/tag/v0.18.1',
++          body: 'No user-facing changes in this release.',
++        })
++      )
++    );
++    const { useLatestGithubRelease } = await import('./use-latest-github-release');
++    const first = renderHook(() => useLatestGithubRelease());
++    const second = renderHook(() => useLatestGithubRelease());
++    await waitFor(() => expect(first.result.current.status).toBe('fresh'));
++    await waitFor(() => expect(second.result.current.status).toBe('fresh'));
++    expect(fetchSpy).toHaveBeenCalledTimes(1);
++    expect(localStorage.getItem('navet-release-feed:v1:latest')).toContain('v0.18.1');
++  });
++
+   it('retries on a later mount after GitHub is temporarily unavailable', async () => {
+     const fetchSpy = vi
+       .spyOn(globalThis, 'fetch')
+diff --git a/packages/app/src/marketing/hooks/use-latest-github-release.ts b/packages/app/src/marketing/hooks/use-latest-github-release.ts
+index 8b1a6ac..a30f0dc 100644
+--- a/packages/app/src/marketing/hooks/use-latest-github-release.ts
++++ b/packages/app/src/marketing/hooks/use-latest-github-release.ts
+@@ -1,20 +1,33 @@
+ import { MARKETING_LATEST_RELEASE } from '@navet/app/marketing/constants/marketingReleaseHighlights';
+ import { parseLatestGithubRelease } from '@navet/app/marketing/utils/github-release';
+ import { useEffect, useState } from 'react';
++import { loadReleaseCache, saveReleaseCache } from '../../utils/public-release-cache';
+ 
+ const LATEST_RELEASE_API_URL = 'https://api.github.com/repos/awesomestvi/navet/releases/latest';
+ 
+ let latestReleasePromise: Promise<typeof MARKETING_LATEST_RELEASE> | undefined;
++let checkedAt = '';
+ 
+ function loadLatestRelease() {
++  if (checkedAt && Date.now() - Date.parse(checkedAt) > 300_000) latestReleasePromise = undefined;
+   latestReleasePromise ??= fetch(LATEST_RELEASE_API_URL, {
+     headers: { Accept: 'application/vnd.github+json' },
++    signal: AbortSignal.timeout(10_000),
+   })
+     .then((response) => {
+       if (!response.ok) throw new Error(`GitHub releases request failed: ${response.status}`);
+       return response.json();
+     })
+-    .then(parseLatestGithubRelease)
++    .then((value) => {
++      const release = parseLatestGithubRelease(value);
++      checkedAt = new Date().toISOString();
++      saveReleaseCache(
++        'latest',
++        { tag_name: `v${release.version}`, html_url: release.url, body: value.body },
++        checkedAt
++      );
++      return release;
++    })
+     .catch((error) => {
+       latestReleasePromise = undefined;
+       throw error;
+@@ -25,15 +38,26 @@ function loadLatestRelease() {
+ 
+ export function useLatestGithubRelease() {
+   const [release, setRelease] = useState(MARKETING_LATEST_RELEASE);
++  const [status, setStatus] = useState<'checking' | 'fresh' | 'stale'>('checking');
++  const [lastChecked, setLastChecked] = useState<string | null>(null);
+ 
+   useEffect(() => {
+     let active = true;
++    const cached = loadReleaseCache('latest', parseLatestGithubRelease);
++    if (cached) {
++      setRelease(cached.value);
++      setLastChecked(cached.checkedAt);
++    }
+     loadLatestRelease()
+       .then((latestRelease) => {
+-        if (active) setRelease(latestRelease);
++        if (active) {
++          setRelease(latestRelease);
++          setStatus('fresh');
++          setLastChecked(checkedAt);
++        }
+       })
+       .catch(() => {
+-        // Keep the build-time release fallback when GitHub is unavailable.
++        if (active) setStatus('stale');
+       });
+ 
+     return () => {
+@@ -41,5 +65,5 @@ export function useLatestGithubRelease() {
+     };
+   }, []);
+ 
+-  return release;
++  return { ...release, status, lastChecked };
+ }
+diff --git a/packages/app/src/marketing/sections/MarketingReleaseResourcesSection.tsx b/packages/app/src/marketing/sections/MarketingReleaseResourcesSection.tsx
+index 17924a5..7caa494 100644
+--- a/packages/app/src/marketing/sections/MarketingReleaseResourcesSection.tsx
++++ b/packages/app/src/marketing/sections/MarketingReleaseResourcesSection.tsx
+@@ -106,7 +106,7 @@ export function MarketingReleaseResourcesSection({ className }: { className?: st
+           <div className="space-y-6">
+             <div className="inline-flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.16em] text-orange-400">
+               <History className="h-4 w-4" aria-hidden="true" />
+-              Latest release
++              {latestRelease.status === 'fresh' ? 'Latest release' : 'Release notes'}
+             </div>
+             <div className="space-y-2">
+               <Text className="text-2xl font-semibold tracking-[-0.03em] sm:text-3xl">
+@@ -115,6 +115,17 @@ export function MarketingReleaseResourcesSection({ className }: { className?: st
+               <Text tone="muted" className="max-w-md leading-7">
+                 See what is new, improved, and fixed before updating your dashboard.
+               </Text>
++              {latestRelease.status !== 'fresh' && (
++                <div role="status">
++                  <Text tone="muted" className="text-sm">
++                    {latestRelease.status === 'checking'
++                      ? 'Checking the latest release…'
++                      : latestRelease.lastChecked
++                        ? `Could not check for newer releases. Showing saved notes from ${new Date(latestRelease.lastChecked).toLocaleDateString()}.`
++                        : 'Could not check for newer releases. Showing the bundled archive; check GitHub for the latest release.'}
++                  </Text>
++                </div>
++              )}
+             </div>
+ 
+             <div className={cn('border-t pt-5', surface.border)}>
+diff --git a/packages/app/src/marketing/shell/MarketingWebsiteShell.tsx b/packages/app/src/marketing/shell/MarketingWebsiteShell.tsx
+index 9ce67d7..c51bea7 100644
+--- a/packages/app/src/marketing/shell/MarketingWebsiteShell.tsx
++++ b/packages/app/src/marketing/shell/MarketingWebsiteShell.tsx
+@@ -466,7 +466,7 @@ export function MarketingWebsiteShell({
+                 Changelog
+               </WebsiteNavLink>
+               <WebsiteNavLink href={latestRelease.url} className="min-h-0 px-0">
+-                Latest: v{latestRelease.version}
++                {latestRelease.status === 'fresh' ? 'Latest' : 'Release'}: v{latestRelease.version}
+               </WebsiteNavLink>
+               <WebsiteNavLink href={MARKETING_URLS.resources} className="min-h-0 px-0">
+                 Resources
+diff --git a/packages/app/src/marketing/utils/github-release.ts b/packages/app/src/marketing/utils/github-release.ts
+index 9b3b50c..228b615 100644
+--- a/packages/app/src/marketing/utils/github-release.ts
++++ b/packages/app/src/marketing/utils/github-release.ts
+@@ -41,7 +41,9 @@ export function parseGithubReleaseHighlights(body: string, limit = 3) {
+   return highlights;
+ }
+ 
+-export function parseLatestGithubRelease(value: GithubReleaseResponse): MarketingLatestRelease {
++export function parseLatestGithubRelease(input: unknown): MarketingLatestRelease {
++  if (!input || typeof input !== 'object') throw new Error('Invalid GitHub release.');
++  const value = input as GithubReleaseResponse;
+   if (typeof value.tag_name !== 'string' || !/^v\d+\.\d+\.\d+$/.test(value.tag_name)) {
+     throw new Error('GitHub latest release does not have a stable Navet tag.');
+   }
+@@ -57,7 +59,10 @@ export function parseLatestGithubRelease(value: GithubReleaseResponse): Marketin
+ 
+   const highlights = parseGithubReleaseHighlights(value.body);
+   if (highlights.length === 0) {
+-    throw new Error('GitHub latest release does not contain release highlights.');
++    highlights.push({
++      type: 'Improved',
++      description: value.body.trim() || 'No release notes were provided.',
++    });
+   }
+ 
+   return {
+diff --git a/packages/app/src/marketing/utils/release-feed-cache.test.ts b/packages/app/src/marketing/utils/release-feed-cache.test.ts
+new file mode 100644
+index 0000000..cfbbcdc
+--- /dev/null
++++ b/packages/app/src/marketing/utils/release-feed-cache.test.ts
+@@ -0,0 +1,53 @@
++import { afterEach, describe, expect, it, vi } from 'vitest';
++import {
++  parseCachedReleases,
++  parseReleaseGroups,
++  releaseKind,
++} from '../../../../../apps/docs/src/utils/release-feed';
++import { loadReleaseCache, saveReleaseCache } from '../../utils/public-release-cache';
++import { parseLatestGithubRelease } from './github-release';
++
++describe('public release feed resilience', () => {
++  afterEach(() => {
++    localStorage.clear();
++    vi.restoreAllMocks();
++  });
++  it('renders an internal-only release instead of reverting its version', () => {
++    const body = 'No user-facing changes in this release.';
++    expect(
++      parseLatestGithubRelease({
++        tag_name: 'v0.18.0',
++        html_url: 'https://github.com/awesomestvi/navet/releases/tag/v0.18.0',
++        body,
++      }).version
++    ).toBe('0.18.0');
++    expect(parseReleaseGroups(body)[0].items).toEqual([body]);
++    expect(parseReleaseGroups('')[0].items).toEqual(['No release notes were provided.']);
++  });
++  it('makes combined generated headings match both Improved and Fixed', () => {
++    expect(releaseKind('Improvements and bug fixes').split(' ')).toEqual(['improved', 'fixed']);
++    expect(parseReleaseGroups('## Improvements and bug fixes\n\n- Fixed badge.')[0].kind).toBe(
++      'improved fixed'
++    );
++  });
++  it('ignores malformed caches and unsafe release links', () => {
++    localStorage.setItem('navet-release-feed:v1:docs', '{');
++    expect(loadReleaseCache('docs', parseCachedReleases)).toBeNull();
++    saveReleaseCache(
++      'docs',
++      [{ version: '0.18.0', date: '2026-01-01', url: 'javascript:alert(1)', body: 'notes' }],
++      '2026-01-01T00:00:00Z'
++    );
++    expect(loadReleaseCache('docs', parseCachedReleases)).toBeNull();
++  });
++  it('tolerates denied browser storage', () => {
++    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
++      throw new Error('denied');
++    });
++    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
++      throw new Error('denied');
++    });
++    expect(loadReleaseCache('docs', parseCachedReleases)).toBeNull();
++    expect(() => saveReleaseCache('docs', [], '2026-01-01T00:00:00Z')).not.toThrow();
++  });
++});
+diff --git a/packages/app/src/utils/__tests__/vite-dashboard-profile-store.test.ts b/packages/app/src/utils/__tests__/vite-dashboard-profile-store.test.ts
+index a55f38d..d4fff16 100644
+--- a/packages/app/src/utils/__tests__/vite-dashboard-profile-store.test.ts
++++ b/packages/app/src/utils/__tests__/vite-dashboard-profile-store.test.ts
+@@ -1230,7 +1230,20 @@ describe('Vite dashboard profile request handler', () => {
+       resolvePrincipal: () => PRINCIPAL,
+     });
+ 
+-    for (let index = 0; index < 260; index += 1) {
++    // Seed the persisted boundary instead of registering hundreds of clients.
++    // The separate registry-capacity test covers its 200-client limit.
++    const seededRecords = Array.from({ length: 255 }, (_, index) => ({
++      key: index.toString(16).padStart(64, '0'),
++      bindingId: (index + 1).toString(16).padStart(64, '0'),
++      expiresAt: Date.now() + 4_000,
++    }));
++    writeFileSync(
++      store.getPaths().clientBindingBootstrap,
++      JSON.stringify({ contractVersion: 1, records: seededRecords }),
++      'utf8'
++    );
++
++    for (let index = 0; index < 5; index += 1) {
+       const output = createResponse();
+       await handler(
+         createRequest('GET', '/preferences/client', {
+@@ -1242,11 +1255,7 @@ describe('Vite dashboard profile request handler', () => {
+         }),
+         output.response
+       );
+-      expect(output.status).toBe(index < 200 ? 204 : 503);
+-      if (index >= 200) {
+-        expect(output.header('x-navet-profile-error-code')).toBe('client-capacity-reached');
+-        expect(output.header('retry-after')).toBe('60');
+-      }
++      expect(output.status).toBe(204);
+     }
+ 
+     const persisted = readFileSync(store.getPaths().clientBindingBootstrap, 'utf8');
+@@ -1254,6 +1263,13 @@ describe('Vite dashboard profile request handler', () => {
+       records: Array<{ key: string; bindingId: string; expiresAt: number }>;
+     };
+     expect(collection.records).toHaveLength(256);
++    const persistedKeys = new Set(collection.records.map((record) => record.key));
++    for (const record of seededRecords.slice(0, 4)) {
++      expect(persistedKeys.has(record.key)).toBe(false);
++    }
++    for (const record of seededRecords.slice(4)) {
++      expect(persistedKeys.has(record.key)).toBe(true);
++    }
+     expect(persisted).not.toContain(PRINCIPAL.sessionId);
+     expect(persisted).not.toContain('Navet bootstrap bounds test');
+     expect(persisted).not.toContain('192.0.2.10');
+diff --git a/packages/app/src/utils/public-release-cache.ts b/packages/app/src/utils/public-release-cache.ts
+new file mode 100644
+index 0000000..9d91b5a
+--- /dev/null
++++ b/packages/app/src/utils/public-release-cache.ts
+@@ -0,0 +1,30 @@
++type CachedRelease<T> = { value: T; checkedAt: string };
++
++export function loadReleaseCache<T>(
++  key: string,
++  parse: (value: unknown) => T
++): CachedRelease<T> | null {
++  try {
++    const raw = localStorage.getItem(`navet-release-feed:v1:${key}`);
++    if (!raw || raw.length > 2_000_000) return null;
++    const cached = JSON.parse(raw);
++    if (
++      typeof cached.checkedAt !== 'string' ||
++      !Number.isFinite(Date.parse(cached.checkedAt)) ||
++      Date.parse(cached.checkedAt) > Date.now()
++    )
++      return null;
++    return { value: parse(cached.value), checkedAt: cached.checkedAt };
++  } catch {
++    return null;
++  }
++}
++
++export function saveReleaseCache(key: string, value: unknown, checkedAt: string): void {
++  try {
++    const raw = JSON.stringify({ value, checkedAt });
++    if (raw.length <= 2_000_000) localStorage.setItem(`navet-release-feed:v1:${key}`, raw);
++  } catch {
++    // Browser storage is optional; a successful network response remains usable.
++  }
++}
+diff --git a/scripts/check-release-fragments.mjs b/scripts/check-release-fragments.mjs
+index a5ee95e..e67048a 100644
+--- a/scripts/check-release-fragments.mjs
++++ b/scripts/check-release-fragments.mjs
+@@ -21,7 +21,7 @@ try {
+     );
+   }
+ 
+-  readReleaseFragments(files);
++  readReleaseFragments(files, head);
+   console.log(`Validated ${files.length} release fragment(s): ${files.join(', ')}`);
+ } catch (error) {
+   console.error(error instanceof Error ? error.message : String(error));
+diff --git a/scripts/generate-release-notes.mjs b/scripts/generate-release-notes.mjs
+index 84f4c42..55d73e7 100644
+--- a/scripts/generate-release-notes.mjs
++++ b/scripts/generate-release-notes.mjs
+@@ -20,7 +20,7 @@ try {
+   if (!to) throw new Error('Missing --to Git ref.');
+ 
+   const files = listAddedReleaseFragmentFiles(from, to);
+-  const fragments = readReleaseFragments(files);
++  const fragments = readReleaseFragments(files, to);
+   process.stdout.write(renderReleaseNotes(fragments, { audience }));
+ } catch (error) {
+   console.error(error instanceof Error ? error.message : String(error));
+diff --git a/scripts/hacs-changelog.mjs b/scripts/hacs-changelog.mjs
+index c7d5a3a..5c18459 100644
+--- a/scripts/hacs-changelog.mjs
++++ b/scripts/hacs-changelog.mjs
+@@ -4,6 +4,11 @@ export function renderHacsChangelog({
+   releaseNotes,
+   existingChangelog = '',
+ }) {
++  const existing = changelogNotes(existingChangelog, releaseVersion);
++  if (existing !== null) {
++    assertNotes(existing, releaseNotes, `HACS ${releaseVersion}`);
++    return existingChangelog;
++  }
+   const history = existingChangelog
+     .replace(/\r\n/g, '\n')
+     .replace(/^# Changelog\s*/, '')
+@@ -12,3 +17,4 @@ export function renderHacsChangelog({
+ 
+   return `# Changelog\n\n## ${releaseVersion} (${releaseDate})\n\n${releaseNotes.trim()}\n${historySection}`;
+ }
++import { assertNotes, changelogNotes } from './release-note-contract.mjs';
+diff --git a/scripts/pipeline-impact.test.mjs b/scripts/pipeline-impact.test.mjs
+index 38d9be9..ef3f862 100644
+--- a/scripts/pipeline-impact.test.mjs
++++ b/scripts/pipeline-impact.test.mjs
+@@ -162,6 +162,8 @@ describe('required merge gate', () => {
+     ).toEqual(['failure']);
+   });
+   it('reuses ancestor previews only when the surface inputs are unchanged', () => {
++    expect(equivalentPagesInputs('docs', ['packages/app/src/utils/public-release-cache.ts'])).toBe(false);
++    expect(equivalentPagesInputs('website', ['packages/app/src/utils/public-release-cache.ts'])).toBe(false);
+     expect(equivalentPagesInputs('docs', ['.changes/note.yaml'])).toBe(true);
+     expect(equivalentPagesInputs('docs', [])).toBe(true);
+     expect(equivalentPagesInputs('docs', ['apps/docs/src/content/docs/start.mdx'])).toBe(false);
+diff --git a/scripts/prepare-addon-release-metadata.mjs b/scripts/prepare-addon-release-metadata.mjs
+index 9f1b4be..de8a09e 100644
+--- a/scripts/prepare-addon-release-metadata.mjs
++++ b/scripts/prepare-addon-release-metadata.mjs
+@@ -2,6 +2,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
+ import { resolve } from 'node:path';
+ import process from 'node:process';
+ import { repoRoot } from './repo-paths.mjs';
++import { assertNotes, changelogNotes, normalizeNotes } from './release-note-contract.mjs';
+ 
+ const args = process.argv.slice(2);
+ const valueFor = (flag, fallback = null) => {
+@@ -17,7 +18,7 @@ const releaseTag = valueFor('--tag');
+ 
+ if (!['stable', 'dev'].includes(channel) || !version || !notesFile || !releaseTag) {
+   throw new Error(
+-    'Usage: prepare-addon-release-metadata.mjs --channel <stable|dev> --version <version> --tag <tag> --notes-file <path> [--root <path>]'
++    'Usage: prepare-addon-release-metadata.mjs --channel <stable|dev> --version <version> --tag <tag> --notes-file <path> [--root <path>]',
+   );
+ }
+ 
+@@ -29,7 +30,7 @@ const addonDirectory = resolve(
+   root,
+   channel === 'stable'
+     ? 'platform/home-assistant/addons/navet'
+-    : 'platform/home-assistant/addons/navet-dev'
++    : 'platform/home-assistant/addons/navet-dev',
+ );
+ const configPath = resolve(addonDirectory, 'config.yaml');
+ const changelogPath = resolve(addonDirectory, 'CHANGELOG.md');
+@@ -39,14 +40,17 @@ if (!/^version:\s*.*$/m.test(sourceConfig)) {
+ }
+ 
+ const nextConfig = sourceConfig.replace(/^version:\s*.*$/m, `version: "${version}"`);
+-await writeFile(configPath, nextConfig, 'utf8');
+ 
+-const releaseNotes = (await readFile(resolve(notesFile), 'utf8')).trim();
++const releaseNotes = normalizeNotes(await readFile(resolve(notesFile), 'utf8'));
+ const currentChangelog = await readFile(changelogPath, 'utf8');
+ const versionHeading = `## ${version}`;
+-const escapedVersion = version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+-if (!new RegExp(`^## ${escapedVersion}$`, 'm').test(currentChangelog)) {
+-  const history = currentChangelog.replace(/\r\n/g, '\n').replace(/^# Changelog\s*/, '').trim();
++const existing = changelogNotes(currentChangelog, version);
++if (existing !== null) assertNotes(existing, releaseNotes, `Home Assistant ${version}`);
++if (existing === null) {
++  const history = currentChangelog
++    .replace(/\r\n/g, '\n')
++    .replace(/^# Changelog\s*/, '')
++    .trim();
+   const nextChangelog = [
+     '# Changelog',
+     '',
+@@ -58,6 +62,7 @@ if (!new RegExp(`^## ${escapedVersion}$`, 'm').test(currentChangelog)) {
+   ].join('\n');
+   await writeFile(changelogPath, nextChangelog, 'utf8');
+ }
++await writeFile(configPath, nextConfig, 'utf8');
+ 
+ const fragmentName = `release-metadata-${releaseTag.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.yaml`;
+ const fragmentDirectory = resolve(root, '.changes');
+@@ -70,7 +75,7 @@ await writeFile(
+     `summary: Published Home Assistant App metadata for ${version}.`,
+     '',
+   ].join('\n'),
+-  'utf8'
++  'utf8',
+ );
+ 
+ console.log(`Prepared ${channel} Home Assistant App metadata for ${version}.`);
+diff --git a/scripts/prepare-addon-release-metadata.test.mjs b/scripts/prepare-addon-release-metadata.test.mjs
+index 7aa3ebf..0bb8e21 100644
+--- a/scripts/prepare-addon-release-metadata.test.mjs
++++ b/scripts/prepare-addon-release-metadata.test.mjs
+@@ -9,7 +9,7 @@ const temporaryDirectories = [];
+ 
+ afterEach(async () => {
+   await Promise.all(
+-    temporaryDirectories.splice(0).map((path) => rm(path, { recursive: true, force: true }))
++    temporaryDirectories.splice(0).map((path) => rm(path, { recursive: true, force: true })),
+   );
+ });
+ 
+@@ -21,9 +21,12 @@ async function createFixture() {
+     await mkdir(addonRoot, { recursive: true });
+     await writeFile(
+       resolve(addonRoot, 'config.yaml'),
+-      `name: Navet\nversion: "0.17.1"\nslug: ${directory}\nurl: https://github.com/awesomestvi/navet\n`
++      `name: Navet\nversion: "0.17.1"\nslug: ${directory}\nurl: https://github.com/awesomestvi/navet\n`,
++    );
++    await writeFile(
++      resolve(addonRoot, 'CHANGELOG.md'),
++      '# Changelog\n\n## 0.17.1\n\n- Previous release.\n',
+     );
+-    await writeFile(resolve(addonRoot, 'CHANGELOG.md'), '# Changelog\n\n## 0.17.1\n\n- Previous release.\n');
+   }
+   const notes = resolve(root, 'notes.md');
+   await writeFile(notes, '## Improvements and bug fixes\n\n- Fixed setup.\n');
+@@ -31,30 +34,67 @@ async function createFixture() {
+ }
+ 
+ describe('Home Assistant App release metadata', () => {
++  it('reuses identical notes but rejects a conflicting retry before changing metadata', async () => {
++    const fixture = await createFixture();
++    const args = [
++      'scripts/prepare-addon-release-metadata.mjs',
++      '--root',
++      fixture.root,
++      '--channel',
++      'stable',
++      '--version',
++      '0.18.0',
++      '--tag',
++      'v0.18.0',
++      '--notes-file',
++      fixture.notes,
++    ];
++    const run = () =>
++      execFileSync(process.execPath, args, {
++        cwd: resolve(import.meta.dirname, '..'),
++        stdio: 'pipe',
++      });
++    run();
++    const path = resolve(fixture.root, 'platform/home-assistant/addons/navet/CHANGELOG.md');
++    const first = await readFile(path, 'utf8');
++    run();
++    expect(await readFile(path, 'utf8')).toBe(first);
++    await writeFile(fixture.notes, '- Wrong notes.\n');
++    expect(run).toThrow();
++    expect(await readFile(path, 'utf8')).toBe(first);
++  });
+   it('prepares stable metadata and an internal PR fragment in the monorepo', async () => {
+     const fixture = await createFixture();
+     execFileSync(
+       process.execPath,
+       [
+         'scripts/prepare-addon-release-metadata.mjs',
+-        '--root', fixture.root,
+-        '--channel', 'stable',
+-        '--version', '0.18.0',
+-        '--tag', 'v0.18.0',
+-        '--notes-file', fixture.notes,
++        '--root',
++        fixture.root,
++        '--channel',
++        'stable',
++        '--version',
++        '0.18.0',
++        '--tag',
++        'v0.18.0',
++        '--notes-file',
++        fixture.notes,
+       ],
+-      { cwd: resolve(import.meta.dirname, '..') }
++      { cwd: resolve(import.meta.dirname, '..') },
+     );
+ 
+     const config = parse(
+-      await readFile(resolve(fixture.root, 'platform/home-assistant/addons/navet/config.yaml'), 'utf8')
++      await readFile(
++        resolve(fixture.root, 'platform/home-assistant/addons/navet/config.yaml'),
++        'utf8',
++      ),
+     );
+     expect(config.version).toBe('0.18.0');
+     await expect(
+-      readFile(resolve(fixture.root, 'platform/home-assistant/addons/navet/CHANGELOG.md'), 'utf8')
++      readFile(resolve(fixture.root, 'platform/home-assistant/addons/navet/CHANGELOG.md'), 'utf8'),
+     ).resolves.toContain('## 0.18.0\n\n## Improvements and bug fixes\n\n- Fixed setup.');
+     await expect(
+-      readFile(resolve(fixture.root, '.changes/release-metadata-v0-18-0.yaml'), 'utf8')
++      readFile(resolve(fixture.root, '.changes/release-metadata-v0-18-0.yaml'), 'utf8'),
+     ).resolves.toContain('type: internal');
+   });
+ 
+@@ -64,20 +104,25 @@ describe('Home Assistant App release metadata', () => {
+       process.execPath,
+       [
+         'scripts/prepare-addon-release-metadata.mjs',
+-        '--root', fixture.root,
+-        '--channel', 'dev',
+-        '--version', '0.18.0-beta.1',
+-        '--tag', 'v0.18.0-beta.1',
+-        '--notes-file', fixture.notes,
++        '--root',
++        fixture.root,
++        '--channel',
++        'dev',
++        '--version',
++        '0.18.0-beta.1',
++        '--tag',
++        'v0.18.0-beta.1',
++        '--notes-file',
++        fixture.notes,
+       ],
+-      { cwd: resolve(import.meta.dirname, '..') }
++      { cwd: resolve(import.meta.dirname, '..') },
+     );
+ 
+     const config = parse(
+       await readFile(
+         resolve(fixture.root, 'platform/home-assistant/addons/navet-dev/config.yaml'),
+-        'utf8'
+-      )
++        'utf8',
++      ),
+     );
+     expect(config.version).toBe('0.18.0-beta.1');
+   });
+diff --git a/scripts/release-assets.mjs b/scripts/release-assets.mjs
+index 94d1367..f334f76 100644
+--- a/scripts/release-assets.mjs
++++ b/scripts/release-assets.mjs
+@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync, mkdtempSync } from 'node:fs';
+ import { createHash } from 'node:crypto';
+ import { join } from 'node:path';
+ import { tmpdir } from 'node:os';
++import { assertNotes, assertReleaseNotes, validateNotesBundle } from './release-note-contract.mjs';
+ 
+ const { GITHUB_REPOSITORY: repo, RELEASE_TAG: tag } = process.env;
+ if (!/^v\d+\.\d+\.\d+(?:-(?:beta|rc)\.\d+)?$/.test(tag ?? ''))
+@@ -36,6 +37,15 @@ if (process.argv[2] === 'restore-panel') {
+   const { appendFileSync } = await import('node:fs');
+   appendFileSync(process.env.GITHUB_OUTPUT, `exists=${Boolean(asset)}\n`);
+ } else if (process.argv[2] === 'publish') {
++  const bundle = validateNotesBundle(JSON.parse(readFileSync(process.env.NOTES_BUNDLE, 'utf8')), {
++    tag,
++    sha: process.env.RELEASE_SHA,
++  });
++  assertNotes(
++    readFileSync(process.env.NOTES_FILE, 'utf8'),
++    bundle.notes.general,
++    'Release notes file',
++  );
+   if (!release) {
+     const args = [
+       'release',
+@@ -55,6 +65,24 @@ if (process.argv[2] === 'restore-panel') {
+   }
+   if (release.draft || release.prerelease !== (process.env.PRERELEASE === 'true'))
+     throw new Error('Existing release has incompatible publication state.');
++  assertReleaseNotes(release, {
++    tag,
++    prerelease: process.env.PRERELEASE === 'true',
++    notes: bundle.notes.general,
++  });
++  const notesAsset = 'navet-release-notes.json';
++  if (release.assets.some((entry) => entry.name === notesAsset)) {
++    const directory = mkdtempSync(join(tmpdir(), 'navet-notes-verify-'));
++    gh('release', 'download', tag, '--repo', repo, '--pattern', notesAsset, '--dir', directory);
++    const previous = validateNotesBundle(
++      JSON.parse(readFileSync(join(directory, notesAsset), 'utf8')),
++      { tag, sha: bundle.sha },
++    );
++    if (JSON.stringify(previous) !== JSON.stringify(bundle))
++      throw new Error('Published release notes bundle differs. Do not overwrite published notes.');
++  } else {
++    gh('release', 'upload', tag, process.env.NOTES_BUNDLE, '--repo', repo);
++  }
+   if (asset) {
+     const directory = mkdtempSync(join(tmpdir(), 'navet-panel-verify-'));
+     gh('release', 'download', tag, '--repo', repo, '--pattern', assetName, '--dir', directory);
+diff --git a/scripts/release-evidence.mjs b/scripts/release-evidence.mjs
+index 5790a37..f68def3 100644
+--- a/scripts/release-evidence.mjs
++++ b/scripts/release-evidence.mjs
+@@ -5,6 +5,7 @@ import { join } from 'node:path';
+ import { pathToFileURL } from 'node:url';
+ import { createHash } from 'node:crypto';
+ import { digestPattern, inspectImage } from './release-image.mjs';
++import { assertReleaseNotes, validateNotesBundle } from './release-note-contract.mjs';
+ 
+ const gh = (...args) => execFileSync('gh', args, { encoding: 'utf8' }).trim();
+ const fileDigest = (file) =>
+@@ -20,6 +21,7 @@ export function validateEvidence(evidence, { tag, sha, owner }) {
+     !Number.isSafeInteger(evidence.runId) ||
+     evidence.runId <= 0 ||
+     !digestPattern.test(evidence.panelDigest) ||
++    !digestPattern.test(evidence.notesDigest) ||
+     evidence.channel !== (tag.includes('-') ? 'beta' : 'stable')
+   ) {
+     throw new Error('Source release evidence does not match the selected tag and commit.');
+@@ -50,6 +52,7 @@ export function assertSameArtifactIdentity(previous, next) {
+       version: evidence.version,
+       channel: evidence.channel,
+       panelDigest: evidence.panelDigest,
++      notesDigest: evidence.notesDigest,
+       images: evidence.images
+         .map(({ image, tag, digest, version, sha, channel }) => ({
+           image,
+@@ -115,6 +118,32 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
+       gh('release', 'download', tag, '--repo', repo, '--pattern', panel, '--dir', directory);
+       if (fileDigest(join(directory, panel)) !== evidence.panelDigest)
+         throw new Error('Source panel changed after verification.');
++      gh(
++        'release',
++        'download',
++        tag,
++        '--repo',
++        repo,
++        '--pattern',
++        'navet-release-notes.json',
++        '--dir',
++        directory,
++      );
++      if (fileDigest(join(directory, 'navet-release-notes.json')) !== evidence.notesDigest)
++        throw new Error('Source notes changed after verification.');
++      const notes = validateNotesBundle(
++        JSON.parse(readFileSync(join(directory, 'navet-release-notes.json'), 'utf8')),
++        { tag, sha },
++      );
++      assertReleaseNotes(JSON.parse(gh('api', `repos/${repo}/releases/tags/${tag}`)), {
++        tag,
++        prerelease: tag.includes('-'),
++        notes: notes.notes.general,
++      });
++      assertReleaseNotes(
++        JSON.parse(gh('api', 'repos/awesomestvi/navet-home-assistant/releases/tags/' + tag)),
++        { tag, prerelease: tag.includes('-'), notes: notes.notes.hacs },
++      );
+     }
+   } else if (process.argv[2] === 'write') {
+     const evidence = {
+@@ -125,6 +154,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
+       channel: process.env.RELEASE_CHANNEL,
+       runId: Number(process.env.GITHUB_RUN_ID),
+       panelDigest: fileDigest(`release-assets/navet-panel-${process.env.RELEASE_TAG}.tar.gz`),
++      notesDigest: fileDigest(process.env.NOTES_BUNDLE),
+       images: readdirSync('release-images')
+         .filter((file) => file.endsWith('.json'))
+         .sort()
+diff --git a/scripts/release-evidence.test.mjs b/scripts/release-evidence.test.mjs
+index 7e3591b..b4e6e82 100644
+--- a/scripts/release-evidence.test.mjs
++++ b/scripts/release-evidence.test.mjs
+@@ -69,6 +69,7 @@ describe('immutable release artifacts', () => {
+       channel: 'beta',
+       runId: 123,
+       panelDigest: digest,
++      notesDigest: digest,
+       images: ['navet', 'amd64-navet-addon', 'aarch64-navet-addon'].map((name) => ({
+         image: `ghcr.io/${owner}/${name}`,
+         tag: name === 'navet' ? tag : version,
+@@ -80,6 +81,15 @@ describe('immutable release artifacts', () => {
+     };
+     expect(() => validateEvidence(evidence, { tag, sha, owner })).not.toThrow();
+     expect(() => assertSameArtifactIdentity(evidence, { ...evidence, runId: 124 })).not.toThrow();
++    expect(() =>
++      assertSameArtifactIdentity(evidence, {
++        ...evidence,
++        notesDigest: `sha256:${'c'.repeat(64)}`,
++      }),
++    ).toThrow();
++    expect(() =>
++      validateEvidence({ ...evidence, notesDigest: undefined }, { tag, sha, owner }),
++    ).toThrow();
+     expect(() =>
+       assertSameArtifactIdentity(evidence, {
+         ...evidence,
+diff --git a/scripts/release-fragments.mjs b/scripts/release-fragments.mjs
+index b2e6ffc..07b853c 100644
+--- a/scripts/release-fragments.mjs
++++ b/scripts/release-fragments.mjs
+@@ -6,9 +6,9 @@ import { repoRoot } from './repo-paths.mjs';
+ export const RELEASE_FRAGMENT_TYPES = ['new', 'improved', 'fixed', 'security', 'internal'];
+ export const RELEASE_FRAGMENT_AUDIENCES = ['standalone', 'home-assistant', 'hacs', 'docs'];
+ 
+-function runGit(args) {
++function runGit(args, cwd = repoRoot) {
+   return execFileSync('git', args, {
+-    cwd: repoRoot,
++    cwd,
+     encoding: 'utf8',
+     stdio: ['ignore', 'pipe', 'pipe'],
+   }).trim();
+@@ -26,7 +26,12 @@ export function listAddedReleaseFragmentFiles(fromRef, toRef = 'HEAD') {
+     '.changes/*.yaml',
+   ]);
+ 
+-  return output ? output.split('\n').map((file) => file.trim()).filter(Boolean) : [];
++  return output
++    ? output
++        .split('\n')
++        .map((file) => file.trim())
++        .filter(Boolean)
++    : [];
+ }
+ 
+ export function parseReleaseFragment(content, file = 'release fragment') {
+@@ -52,7 +57,11 @@ export function parseReleaseFragment(content, file = 'release fragment') {
+       } else if (rawValue === '[]') {
+         fragment.audiences = [];
+       } else if (rawValue.startsWith('[') && rawValue.endsWith(']')) {
+-        fragment.audiences = rawValue.slice(1, -1).split(',').map((value) => value.trim()).filter(Boolean);
++        fragment.audiences = rawValue
++          .slice(1, -1)
++          .split(',')
++          .map((value) => value.trim())
++          .filter(Boolean);
+       } else {
+         throw new Error(`${file} audiences must be a YAML list.`);
+       }
+@@ -81,13 +90,10 @@ export function parseReleaseFragment(content, file = 'release fragment') {
+ 
+   const audiences = [...new Set(fragment.audiences)];
+   const invalidAudiences = audiences.filter(
+-    (audience) =>
+-      typeof audience !== 'string' || !RELEASE_FRAGMENT_AUDIENCES.includes(audience)
++    (audience) => typeof audience !== 'string' || !RELEASE_FRAGMENT_AUDIENCES.includes(audience),
+   );
+   if (invalidAudiences.length > 0) {
+-    throw new Error(
+-      `${file} audiences must use: ${RELEASE_FRAGMENT_AUDIENCES.join(', ')}.`
+-    );
++    throw new Error(`${file} audiences must use: ${RELEASE_FRAGMENT_AUDIENCES.join(', ')}.`);
+   }
+ 
+   if (fragment.type === 'internal') {
+@@ -115,16 +121,19 @@ export function parseReleaseFragment(content, file = 'release fragment') {
+   return { type: fragment.type, audiences, summary, file };
+ }
+ 
+-export function readReleaseFragments(files) {
++export function readReleaseFragments(files, ref, root = repoRoot) {
+   return files.map((file) =>
+-    parseReleaseFragment(readFileSync(resolve(repoRoot, file), 'utf8'), file)
++    parseReleaseFragment(
++      ref ? runGit(['show', `${ref}:${file}`], root) : readFileSync(resolve(root, file), 'utf8'),
++      file,
++    ),
+   );
+ }
+ 
+ export function renderReleaseNotes(fragments, { audience } = {}) {
+   const visible = fragments.filter(
+     (fragment) =>
+-      fragment.type !== 'internal' && (!audience || fragment.audiences.includes(audience))
++      fragment.type !== 'internal' && (!audience || fragment.audiences.includes(audience)),
+   );
+ 
+   if (visible.length === 0) return 'No user-facing changes in this release.\n';
+@@ -149,7 +158,7 @@ export function renderReleaseNotes(fragments, { audience } = {}) {
+       (section) =>
+         `## ${section.heading}\n\n${section.items
+           .map((fragment) => `- ${fragment.summary}`)
+-          .join('\n')}`
++          .join('\n')}`,
+     )
+     .join('\n\n')}\n`;
+ }
+diff --git a/scripts/release-hacs-changelog.mjs b/scripts/release-hacs-changelog.mjs
+new file mode 100644
+index 0000000..f8591a7
+--- /dev/null
++++ b/scripts/release-hacs-changelog.mjs
+@@ -0,0 +1,17 @@
++import { execFileSync } from 'node:child_process';
++import { readFileSync, writeFileSync } from 'node:fs';
++import { join } from 'node:path';
++import { renderHacsChangelog } from './hacs-changelog.mjs';
++
++// Use the immutable Git history, not the export's potentially already-prepended changelog.
++const root = process.env.NAVET_HACS_EXPORT_ROOT;
++const existingChangelog = execFileSync('git', ['-C', root, 'show', 'HEAD:CHANGELOG.md'], {
++  encoding: 'utf8',
++});
++const changelog = renderHacsChangelog({
++  existingChangelog,
++  releaseVersion: process.env.NAVET_RELEASE_VERSION,
++  releaseDate: new Date().toISOString().slice(0, 10),
++  releaseNotes: readFileSync(process.env.NAVET_RELEASE_NOTES_FILE, 'utf8'),
++});
++writeFileSync(join(root, 'CHANGELOG.md'), changelog);
+diff --git a/scripts/release-hacs-notes.mjs b/scripts/release-hacs-notes.mjs
+new file mode 100644
+index 0000000..c06897f
+--- /dev/null
++++ b/scripts/release-hacs-notes.mjs
+@@ -0,0 +1,35 @@
++import { execFileSync, spawnSync } from 'node:child_process';
++import { readFileSync } from 'node:fs';
++import { assertNotes, assertReleaseNotes, validateNotesBundle } from './release-note-contract.mjs';
++
++const {
++  HACS_REPOSITORY: repo,
++  RELEASE_TAG: tag,
++  RELEASE_SHA: sha,
++  NOTES_BUNDLE: file,
++} = process.env;
++const bundle = validateNotesBundle(JSON.parse(readFileSync(file, 'utf8')), { tag, sha });
++assertNotes(readFileSync(process.env.NOTES_FILE, 'utf8'), bundle.notes.hacs, 'HACS notes file');
++const prerelease = process.env.PRERELEASE === 'true';
++const gh = (...args) => execFileSync('gh', args, { encoding: 'utf8' });
++const result = spawnSync('gh', ['api', `repos/${repo}/releases/tags/${tag}`], { encoding: 'utf8' });
++if (result.status !== 0) {
++  if (!/HTTP 404/.test(result.stderr))
++    throw new Error(result.stderr || 'HACS release lookup failed.');
++  gh(
++    'release',
++    'create',
++    tag,
++    '--repo',
++    repo,
++    '--verify-tag',
++    '--title',
++    tag,
++    '--notes-file',
++    process.env.NOTES_FILE,
++    ...(prerelease ? ['--prerelease'] : []),
++  );
++}
++const release = JSON.parse(gh('api', `repos/${repo}/releases/tags/${tag}`));
++assertReleaseNotes(release, { tag, prerelease, notes: bundle.notes.hacs });
++console.log('HACS release notes match the pinned bundle.');
+diff --git a/scripts/release-note-contract.mjs b/scripts/release-note-contract.mjs
+new file mode 100644
+index 0000000..d615dd1
+--- /dev/null
++++ b/scripts/release-note-contract.mjs
+@@ -0,0 +1,65 @@
++import { createHash } from 'node:crypto';
++
++export const normalizeNotes = (value) => {
++  if (typeof value !== 'string' || !value.trim())
++    throw new Error('Release notes must not be empty.');
++  return value.replace(/\r\n/g, '\n').trim();
++};
++export const notesDigest = (value) =>
++  `sha256:${createHash('sha256').update(normalizeNotes(value)).digest('hex')}`;
++export function assertNotes(actual, expected, label) {
++  if (notesDigest(actual) !== notesDigest(expected))
++    throw new Error(`${label}: published release notes differ from the pinned release notes.`);
++}
++
++// Category headings are also level two; only version headings delimit releases.
++export function changelogNotes(changelog, version) {
++  const headings = [
++    ...changelog
++      .replace(/\r\n/g, '\n')
++      .matchAll(/^## (\d+\.\d+\.\d+(?:-[\w.]+)?)(?: \([^\n]+\))?\s*$/gm),
++  ];
++  const matches = headings.filter((heading) => heading[1] === version);
++  if (matches.length > 1) throw new Error(`Duplicate changelog entries for ${version}.`);
++  if (matches.length === 0) return null;
++  const heading = matches[0];
++  const next = headings[headings.indexOf(heading) + 1];
++  return changelog
++    .replace(/\r\n/g, '\n')
++    .slice(heading.index + heading[0].length, next?.index)
++    .trim();
++}
++
++export function validateNotesBundle(bundle, { tag, sha } = {}) {
++  if (
++    bundle?.schema !== 1 ||
++    !/^v\d+\.\d+\.\d+(?:-(?:beta|rc)\.\d+)?$/.test(bundle.tag) ||
++    !/^[a-f0-9]{40}$/.test(bundle.sha) ||
++    !/^[a-f0-9]{40}$/.test(bundle.baseSha) ||
++    (tag && bundle.tag !== tag) ||
++    (sha && bundle.sha !== sha)
++  )
++    throw new Error('Release notes provenance mismatch.');
++  for (const audience of ['general', 'hacs', 'homeAssistant']) {
++    if (notesDigest(bundle.notes?.[audience]) !== bundle.digests?.[audience])
++      throw new Error(`Invalid ${audience} release notes digest.`);
++  }
++  return bundle;
++}
++
++export function assertReleaseNotes(release, { tag, prerelease, notes }) {
++  if (release.tag_name !== tag || release.draft || release.prerelease !== prerelease)
++    throw new Error(`Invalid publication state for ${tag}.`);
++  assertNotes(release.body, notes, tag);
++}
++
++export function assertAddonNotes(config, changelog, bundle) {
++  const version = bundle.tag.slice(1);
++  if (config.match(/^version:\s*["']?([^"'\s]+)["']?\s*$/m)?.[1] !== version)
++    throw new Error('Published Home Assistant App version differs.');
++  assertNotes(
++    changelogNotes(changelog, version),
++    bundle.notes.homeAssistant,
++    'Home Assistant App changelog',
++  );
++}
+diff --git a/scripts/release-note-contract.test.mjs b/scripts/release-note-contract.test.mjs
+new file mode 100644
+index 0000000..142a6a7
+--- /dev/null
++++ b/scripts/release-note-contract.test.mjs
+@@ -0,0 +1,124 @@
++import { describe, expect, it } from 'vitest';
++import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import { execFileSync } from 'node:child_process';
++import { readReleaseFragments, renderReleaseNotes } from './release-fragments.mjs';
++import {
++  assertAddonNotes,
++  assertNotes,
++  assertReleaseNotes,
++  changelogNotes,
++  notesDigest,
++  validateNotesBundle,
++} from './release-note-contract.mjs';
++import { renderHacsChangelog } from './hacs-changelog.mjs';
++
++describe('immutable release note contract', () => {
++  it('reads the selected commit even after a fragment changes or disappears locally', () => {
++    const root = mkdtempSync(join(tmpdir(), 'navet-pinned-notes-'));
++    const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
++    try {
++      git('init', '-q');
++      mkdirSync(join(root, '.changes'));
++      const path = join(root, '.changes/fix.yaml');
++      writeFileSync(path, 'type: fixed\naudiences: [hacs]\nsummary: Fixed original badge.\n');
++      git('add', '.changes');
++      git(
++        '-c',
++        'user.name=Test',
++        '-c',
++        'user.email=test@example.invalid',
++        '-c',
++        'core.hooksPath=/dev/null',
++        'commit',
++        '-qm',
++        'test: fixture',
++      );
++      const sha = git('rev-parse', 'HEAD');
++      writeFileSync(path, 'type: fixed\naudiences: [hacs]\nsummary: Changed after tagging.\n');
++      expect(renderReleaseNotes(readReleaseFragments(['.changes/fix.yaml'], sha, root))).toContain(
++        'Fixed original badge.',
++      );
++      rmSync(path);
++      expect(readReleaseFragments(['.changes/fix.yaml'], sha, root)[0].summary).toBe(
++        'Fixed original badge.',
++      );
++    } finally {
++      rmSync(root, { recursive: true, force: true });
++    }
++  });
++
++  it('rejects empty, changed and mismatched published notes', () => {
++    expect(() => assertNotes('', 'expected', 'HACS')).toThrow();
++    expect(() => assertNotes('wrong', 'expected', 'HACS')).toThrow('differ');
++    expect(() => assertNotes('expected\r\n', 'expected\n', 'HACS')).not.toThrow();
++    expect(() =>
++      assertReleaseNotes(
++        { tag_name: 'v1.0.0', draft: false, prerelease: false, body: 'wrong' },
++        { tag: 'v1.0.0', prerelease: false, notes: 'expected' },
++      ),
++    ).toThrow();
++  });
++
++  it('verifies the add-on store version and exact version section together', () => {
++    const bundle = { tag: 'v0.18.0', notes: { homeAssistant: '## Fixed\n\n- Correct note.' } };
++    const changelog =
++      '# Changelog\n\n## 0.18.0\n\n## Fixed\n\n- Correct note.\n\n## 0.17.1\n\n- Earlier.';
++    expect(() => assertAddonNotes('version: "0.18.0"\n', changelog, bundle)).not.toThrow();
++    expect(() => assertAddonNotes('version: "0.17.1"\n', changelog, bundle)).toThrow(
++      'version differs',
++    );
++    expect(() =>
++      assertAddonNotes('version: "0.18.0"\n', changelog.replace('Correct', 'Wrong'), bundle),
++    ).toThrow('differ');
++    expect(() => assertAddonNotes('version: "0.18.0"\n', '# Changelog', bundle)).toThrow();
++  });
++
++  it('checks provenance and all three audience digests', () => {
++    const notes = { general: 'general', hacs: 'hacs', homeAssistant: 'addon' };
++    const bundle = {
++      schema: 1,
++      tag: 'v1.0.0',
++      sha: 'a'.repeat(40),
++      baseSha: 'b'.repeat(40),
++      notes,
++      digests: Object.fromEntries(
++        Object.entries(notes).map(([key, body]) => [key, notesDigest(body)]),
++      ),
++    };
++    expect(validateNotesBundle(bundle)).toBe(bundle);
++    expect(() => validateNotesBundle(bundle, { sha: 'c'.repeat(40) })).toThrow();
++    expect(() =>
++      validateNotesBundle({ ...bundle, notes: { ...notes, hacs: 'changed' } }),
++    ).toThrow();
++  });
++
++  it('preserves version boundaries and makes HACS retries idempotent across dates', () => {
++    const body = '## Improvements and bug fixes\n\n- Fixed badge.';
++    const first = renderHacsChangelog({
++      releaseVersion: '0.17.2',
++      releaseDate: '2026-09-20',
++      releaseNotes: body,
++      existingChangelog: '# Changelog\n\n## 0.17.1\n\n- Earlier.',
++    });
++    expect(changelogNotes(first, '0.17.2')).toBe(body);
++    expect(
++      renderHacsChangelog({
++        releaseVersion: '0.17.2',
++        releaseDate: '2026-09-21',
++        releaseNotes: body,
++        existingChangelog: first,
++      }),
++    ).toBe(first);
++    expect(() =>
++      renderHacsChangelog({
++        releaseVersion: '0.17.2',
++        releaseDate: '2026-09-21',
++        releaseNotes: 'wrong',
++        existingChangelog: first,
++      }),
++    ).toThrow();
++    expect(() => changelogNotes(first + '\n## 0.17.2\nwrong', '0.17.2')).toThrow('Duplicate');
++  });
++});
+diff --git a/scripts/release-notes-bundle.mjs b/scripts/release-notes-bundle.mjs
+new file mode 100644
+index 0000000..a789a2d
+--- /dev/null
++++ b/scripts/release-notes-bundle.mjs
+@@ -0,0 +1,35 @@
++import { execFileSync } from 'node:child_process';
++import { writeFileSync } from 'node:fs';
++import { dirname, join } from 'node:path';
++import {
++  listAddedReleaseFragmentFiles,
++  readReleaseFragments,
++  renderReleaseNotes,
++} from './release-fragments.mjs';
++import { notesDigest, validateNotesBundle } from './release-note-contract.mjs';
++
++const value = (flag) => process.argv[process.argv.indexOf(flag) + 1];
++for (const flag of ['--from', '--to', '--tag', '--output']) {
++  if (!process.argv.includes(flag) || !value(flag)) throw new Error(`Missing ${flag}.`);
++}
++const resolve = (ref) =>
++  execFileSync('git', ['rev-parse', '--verify', `${ref}^{commit}`], { encoding: 'utf8' }).trim();
++const sha = resolve(value('--to'));
++const baseSha = resolve(value('--from'));
++const fragments = readReleaseFragments(listAddedReleaseFragmentFiles(baseSha, sha), sha);
++const notes = {
++  general: renderReleaseNotes(fragments),
++  hacs: renderReleaseNotes(fragments, { audience: 'hacs' }),
++  homeAssistant: renderReleaseNotes(fragments, { audience: 'home-assistant' }),
++};
++const bundle = validateNotesBundle({
++  schema: 1,
++  tag: value('--tag'),
++  sha,
++  baseSha,
++  notes,
++  digests: Object.fromEntries(Object.entries(notes).map(([key, body]) => [key, notesDigest(body)])),
++});
++writeFileSync(value('--output'), `${JSON.stringify(bundle, null, 2)}\n`);
++for (const [audience, body] of Object.entries(notes))
++  writeFileSync(join(dirname(value('--output')), `${audience}.md`), body);
+diff --git a/scripts/release-tag-publish-workflow.test.mjs b/scripts/release-tag-publish-workflow.test.mjs
+index 7a3cbf6..7acfbe2 100644
+--- a/scripts/release-tag-publish-workflow.test.mjs
++++ b/scripts/release-tag-publish-workflow.test.mjs
+@@ -51,7 +51,7 @@ describe('production release tag publisher', () => {
+       (step) => step.name === 'Resolve and validate promotion',
+     ).run;
+     expect(contextRun).toContain('Promoted-From:');
+-    expect(contextRun).toContain('scripts/generate-release-notes.mjs');
++    expect(contextRun).toContain('scripts/release-notes-bundle.mjs');
+     expect(contextRun).toContain('head -n 1 || true');
+     expect(contextRun).not.toContain('scripts/check-release-surfaces.mjs');
+ 
+@@ -87,7 +87,7 @@ describe('production release tag publisher', () => {
+       .join('\n');
+     expect(hacsCommands).not.toMatch(/git tag -fa|git push.*--force/);
+     expect(exportStep.env.NAVET_RELEASE_VERSION).toContain('package_version');
+-    expect(exportStep.env.NAVET_RELEASE_NOTES_FILE).toContain('navet-hacs-release-notes.md');
++    expect(exportStep.env.NAVET_RELEASE_NOTES_FILE).toContain('release-notes/hacs.md');
+ 
+     expect(releaseWorkflow.jobs['sync-addon-repository']).toBeUndefined();
+     const metadataJob = releaseWorkflow.jobs['publish-addon-metadata'];
+@@ -108,12 +108,16 @@ describe('production release tag publisher', () => {
+     expect(mergeStep.run).toContain('gh pr checks');
+     expect(mergeStep.run).toContain('gh pr merge');
+     expect(mergeStep.run).not.toContain('--admin');
++    expect(mergeStep.run).toContain('--match-head-commit');
++    expect(metadataJob.steps.find((step) => step.id === 'metadata_content').run).toContain('verify-addon-release-metadata.mjs');
+ 
+     const verificationSteps = releaseWorkflow.jobs['verify-release'].steps;
+-    const feed = verificationSteps.find(
+-      (step) => step.name === 'Verify canonical latest stable release feed',
+-    );
+-    expect(feed.if).toBe("needs.release-context.outputs.prerelease != 'true'");
++    expect(releaseWorkflow.jobs['github-release'].needs).toContain('publish-addon-metadata');
++    expect(releaseWorkflow.jobs['verify-release'].needs).not.toContain('github-release');
++    expect(releaseWorkflow.jobs['verify-distribution'].needs).toContain('github-release');
++    expect(releaseWorkflow.jobs['publish-channels'].needs).toContain('verify-distribution');
++    expect(releaseWorkflow.jobs['publish-channels'].name).toBe('Verify Complete Release');
++    expect(JSON.stringify(releaseWorkflow)).not.toContain('scripts/generate-release-notes.mjs');
+     expect(verificationSteps.map((step) => step.run ?? '').join('\n')).not.toMatch(
+       /https:\/\/(?:demo\.|docs\.|storybook\.)?navet\.app/,
+     );
+diff --git a/scripts/verify-addon-release-metadata.mjs b/scripts/verify-addon-release-metadata.mjs
+new file mode 100644
+index 0000000..0473f17
+--- /dev/null
++++ b/scripts/verify-addon-release-metadata.mjs
+@@ -0,0 +1,25 @@
++import { execFileSync } from 'node:child_process';
++import { readFileSync } from 'node:fs';
++import { validateNotesBundle, assertAddonNotes } from './release-note-contract.mjs';
++
++const bundle = validateNotesBundle(JSON.parse(readFileSync(process.env.NOTES_BUNDLE, 'utf8')), {
++  tag: process.env.RELEASE_TAG,
++  sha: process.env.RELEASE_SHA,
++});
++const ref = process.env.METADATA_SHA;
++if (!/^[a-f0-9]{40}$/.test(ref ?? ''))
++  throw new Error('Metadata verification requires an exact commit.');
++const addon = `platform/home-assistant/addons/${bundle.tag.includes('-') ? 'navet-dev' : 'navet'}`;
++const read = (file) =>
++  Buffer.from(
++    JSON.parse(
++      execFileSync(
++        'gh',
++        ['api', `repos/${process.env.GITHUB_REPOSITORY}/contents/${addon}/${file}?ref=${ref}`],
++        { encoding: 'utf8' },
++      ),
++    ).content,
++    'base64',
++  ).toString('utf8');
++assertAddonNotes(read('config.yaml'), read('CHANGELOG.md'), bundle);
++console.log('Metadata PR version and notes match the pinned release bundle.');
+diff --git a/scripts/verify-release-distribution.mjs b/scripts/verify-release-distribution.mjs
+new file mode 100644
+index 0000000..3db2d4f
+--- /dev/null
++++ b/scripts/verify-release-distribution.mjs
+@@ -0,0 +1,85 @@
++import { execFileSync } from 'node:child_process';
++import { readFileSync, mkdtempSync } from 'node:fs';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import {
++  assertAddonNotes,
++  assertNotes,
++  assertReleaseNotes,
++  changelogNotes,
++  validateNotesBundle,
++} from './release-note-contract.mjs';
++
++const {
++  GITHUB_REPOSITORY: repo,
++  HACS_REPOSITORY: hacs,
++  RELEASE_TAG: tag,
++  RELEASE_SHA: sha,
++  NOTES_BUNDLE: file,
++} = process.env;
++const bundle = validateNotesBundle(JSON.parse(readFileSync(file, 'utf8')), { tag, sha });
++const prerelease = tag.includes('-');
++const gh = (...args) => execFileSync('gh', args, { encoding: 'utf8' });
++const api = (path) => JSON.parse(gh('api', path));
++const content = (repository, path, ref) =>
++  Buffer.from(api(`repos/${repository}/contents/${path}?ref=${ref}`).content, 'base64').toString(
++    'utf8',
++  );
++assertReleaseNotes(api(`repos/${repo}/releases/tags/${tag}`), {
++  tag,
++  prerelease,
++  notes: bundle.notes.general,
++});
++assertReleaseNotes(api(`repos/${hacs}/releases/tags/${tag}`), {
++  tag,
++  prerelease,
++  notes: bundle.notes.hacs,
++});
++assertNotes(
++  changelogNotes(content(hacs, 'CHANGELOG.md', tag), tag.slice(1)),
++  bundle.notes.hacs,
++  'HACS tagged changelog',
++);
++const addon = `platform/home-assistant/addons/${prerelease ? 'navet-dev' : 'navet'}`;
++const mainSha = api(`repos/${repo}/git/ref/heads/main`).object.sha;
++assertAddonNotes(
++  content(repo, `${addon}/config.yaml`, mainSha),
++  content(repo, `${addon}/CHANGELOG.md`, mainSha),
++  bundle,
++);
++const directory = mkdtempSync(join(tmpdir(), 'navet-distribution-'));
++gh(
++  'release',
++  'download',
++  tag,
++  '--repo',
++  repo,
++  '--pattern',
++  'navet-release-notes.json',
++  '--dir',
++  directory,
++);
++const published = validateNotesBundle(
++  JSON.parse(readFileSync(join(directory, 'navet-release-notes.json'), 'utf8')),
++  { tag, sha },
++);
++if (JSON.stringify(published) !== JSON.stringify(bundle))
++  throw new Error('Published notes evidence differs.');
++if (!prerelease) {
++  for (let attempt = 0; attempt < 4; attempt += 1) {
++    try {
++      assertReleaseNotes(api(`repos/${repo}/releases/latest`), {
++        tag,
++        prerelease,
++        notes: bundle.notes.general,
++      });
++      break;
++    } catch (error) {
++      if (attempt === 3) throw error;
++      await new Promise((resolve) => setTimeout(resolve, 3000));
++    }
++  }
++}
++console.log(
++  'Verified release bodies, tagged HACS changelog, merged add-on metadata, and release-note evidence.',
++);
