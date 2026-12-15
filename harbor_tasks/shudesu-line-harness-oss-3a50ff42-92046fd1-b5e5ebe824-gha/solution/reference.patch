@@ -1,0 +1,647 @@
+diff --git a/apps/web/src/app/accounts/page.tsx b/apps/web/src/app/accounts/page.tsx
+index a306890..53398be 100644
+--- a/apps/web/src/app/accounts/page.tsx
++++ b/apps/web/src/app/accounts/page.tsx
+@@ -306,7 +306,7 @@ export default function AccountsPage() {
+           </div>
+           <p className="mb-1 text-sm font-semibold text-kumo-strong">次にやること：{nextActionAfterConnect({ webhookConfirmed: false, friendCount: 0 }).label}</p>
+           <p className="mb-3 text-xs text-kumo-subtle">{nextActionAfterConnect({ webhookConfirmed: false, friendCount: 0 }).hint}</p>
+-          <div className="mb-3"><WebhookAutoSet accountId={justCreated.id} /></div>
++          <div className="mb-3"><WebhookAutoSet key={justCreated.id} accountId={justCreated.id} /></div>
+           <AccountSetupUrls liffId={justCreated.liffId} heading="登録するURL" />
+           <Button type="button" size="xs" variant="ghost" className="mt-3" onClick={() => setJustCreated(null)}>閉じる</Button>
+         </LayerCard>
+diff --git a/apps/web/src/app/page.tsx b/apps/web/src/app/page.tsx
+index 22adb5d..69ed07f 100644
+--- a/apps/web/src/app/page.tsx
++++ b/apps/web/src/app/page.tsx
+@@ -309,12 +309,14 @@ export default function DashboardPage() {
+             friends = await api.friends.count().then((res) => (res.success ? res.data.count : null), () => null)
+           }
+           const scenarios = scenariosRes.status === 'fulfilled' && scenariosRes.value.success ? scenariosRes.value.data.filter((s) => s.isActive).length : null
+-          setSetup({
++          setSetup((previous) => ({
+             friends,
+-            autoReplyRules: null, // 必要なときだけ、下の effect で読む
++            // 必要なときだけ、下の effect で読む。ルール数は全アカウント共通なので、
++            // 「ある」と分かった結果はアカウントを切り替えても持ち越す（0 は読み直す）。
++            autoReplyRules: previous?.autoReplyRules || null,
+             scenarios,
+             broadcastsSent: broadcastsRes.status === 'fulfilled' && broadcastsRes.value.success ? countSentBroadcasts(broadcastsRes.value.data) : null,
+-          })
++          }))
+         }
+ 
+         setStats({
+diff --git a/apps/web/src/components/accounts/webhook-auto-set.tsx b/apps/web/src/components/accounts/webhook-auto-set.tsx
+index 31cc837..1754d22 100644
+--- a/apps/web/src/components/accounts/webhook-auto-set.tsx
++++ b/apps/web/src/components/accounts/webhook-auto-set.tsx
+@@ -6,8 +6,8 @@ import { Button } from '@cloudflare/kumo/components/button'
+ import { api, ApiError } from '@/lib/api'
+ 
+ // 登録直後に「LINE Developers の Webhook URL を自動で設定する」ボタン。
+-// PUT /api/line-accounts/:id/webhook-endpoint を呼ぶ。すでに別の URL があるときは 409 で止まるので、
+-// 上書きしてよいか確認してから confirm=true で再実行する（黙って上書きしない）。
++// PUT /api/line-accounts/:id/webhook-endpoint を呼ぶ。confirm 無しの呼び出しは常に 409 で止まる
++// （未設定でも）ので、書き換えてよいか確認してから confirm=true で再実行する（黙って上書きしない）。
+ 
+ export type WebhookAutoState =
+   | { status: 'idle' }
+@@ -49,6 +49,11 @@ export default function WebhookAutoSet({
+         setState({ status: 'confirm' })
+         return
+       }
++      if (error instanceof ApiError && error.status === 502) {
++        // サーバーの説明（書き換え自体の失敗か、書き換え後の受信テスト失敗か）をそのまま見せる
++        setState({ status: 'fail', message: error.message })
++        return
++      }
+       if (error instanceof ApiError && error.status === 403) {
+         setState({ status: 'fail', message: 'Webhook の自動設定はオーナーだけができます。オーナーに依頼するか、下の URL を LINE Developers に貼ってください。' })
+         return
+@@ -66,15 +71,15 @@ export default function WebhookAutoSet({
+       {state.status === 'confirm' ? (
+         <Banner
+           variant="alert"
+-          title="すでに別の Webhook URL が設定されています"
+-          description="上書きすると、これまでの受け口には LINE からの通知が届かなくなります。他のツールで使っていないか確認してから上書きしてください。"
++          title="Webhook URL を書き換えます。よろしいですか？"
++          description="すでに別の URL が設定されている場合は上書きされ、これまでの受け口には LINE からの通知が届かなくなります。他のツールで使っていないか確認してから設定してください。"
+         />
+       ) : null}
+       {state.status === 'ok' ? <Banner variant="default" title="Webhook を設定しました" description={detail} /> : null}
+       {state.status === 'fail' ? <Banner variant="error" title="自動設定を完了できませんでした" description={state.message} /> : null}
+       <div className="flex gap-2">
+         {state.status === 'confirm' ? (
+-          <Button type="button" variant="primary" onClick={() => void run(true)}>上書きして設定する</Button>
++          <Button type="button" variant="primary" onClick={() => void run(true)}>確認して設定する</Button>
+         ) : (
+           <Button type="button" variant="secondary" loading={state.status === 'working'} disabled={state.status === 'ok'} onClick={() => void run(false)}>
+             {state.status === 'fail' ? 'もう一度設定する' : 'Webhook を自動で設定する'}
+diff --git a/apps/web/src/contexts/account-context.tsx b/apps/web/src/contexts/account-context.tsx
+index a00e822..a22afe6 100644
+--- a/apps/web/src/contexts/account-context.tsx
++++ b/apps/web/src/contexts/account-context.tsx
+@@ -86,8 +86,9 @@ export function AccountProvider({ children }: { children: ReactNode }) {
+         setConfirmedEmpty(res.success)
+       }
+     } catch {
+-      // Failed to load accounts
++      // Failed to load accounts: a stale "confirmed empty" must not survive a failed refresh
+       setLoaded(false)
++      setConfirmedEmpty(false)
+     } finally {
+       setLoading(false)
+     }
+diff --git a/apps/web/src/lib/api.ts b/apps/web/src/lib/api.ts
+index d5f16e8..95419fc 100644
+--- a/apps/web/src/lib/api.ts
++++ b/apps/web/src/lib/api.ts
+@@ -1,3 +1,4 @@
++import { apiErrorMessage } from './api-error-message'
+ import type {
+   Friend,
+   Tag,
+@@ -152,17 +153,20 @@ export function setCsrfToken(token: string | undefined | null): void {
+ const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+ 
+ /**
+- * Non-2xx API responses. message keeps the legacy `API error: <status>` shape
+- * (existing catch blocks render e.message), while `status` lets callers
+- * branch on the code without parsing the string.
++ * Non-2xx API responses. Existing catch blocks render e.message, so the message
++ * is the user-facing explanation with what to do next (see api-error-message.ts);
++ * `status` and `code` (the server's `error` field) let callers branch without
++ * parsing the string.
+  */
+ export class ApiError extends Error {
+   readonly status: number
++  readonly code?: string
+ 
+-  constructor(status: number) {
+-    super(`API error: ${status}`)
++  constructor(status: number, code?: string) {
++    super(apiErrorMessage(status, code))
+     this.name = 'ApiError'
+     this.status = status
++    if (typeof code === 'string') this.code = code
+   }
+ }
+ 
+@@ -183,7 +187,11 @@ export async function fetchApi<T>(path: string, options?: RequestInit): Promise<
+       ...options?.headers,
+     },
+   })
+-  if (!res.ok) throw new ApiError(res.status)
++  if (!res.ok) {
++    // サーバーの `error` 文字列だけを拾う（本文が JSON でなくても status で投げる）
++    const body = await res.json().catch(() => null) as { error?: unknown } | null
++    throw new ApiError(res.status, typeof body?.error === 'string' ? body.error : undefined)
++  }
+   if (res.status === 204) return undefined as T
+   return res.json() as Promise<T>
+ }
+@@ -653,6 +661,13 @@ export const api = {
+       ),
+     get: (id: string) =>
+       fetchApi<ApiResponse<LineAccount>>(`/api/line-accounts/${id}`),
++    // LINE Developers の Webhook URL をこの Worker の URL に自動設定する（owner のみ）。
++    // 別の URL が設定済みのときは 409 になるので、confirm=true で再実行して上書きする。
++    setWebhookEndpoint: (id: string, confirm = false) =>
++      fetchApi<ApiResponse<{ status: 'ok' | 'fail' | 'unknown'; warning?: string; endpoint?: string; expectedUrl?: string }>>(
++        `/api/line-accounts/${id}/webhook-endpoint`,
++        { method: 'PUT', body: JSON.stringify({ confirm }) },
++      ),
+     create: (data: {
+       channelId: string;
+       name: string;
+@@ -705,6 +720,14 @@ export const api = {
+         body: JSON.stringify(data),
+       })
+     },
++    // 接続前の実接続テスト。何も保存しない。失敗時は reason（日本語化は line-credentials.ts）
++    verifyCredentials: (data: { channelId: string; channelSecret: string; channelAccessToken: string }) =>
++      fetchApi<{
++        success: boolean
++        reason?: 'token_invalid' | 'secret_mismatch' | 'channel_id_mismatch' | 'credentials_mismatch' | 'network' | 'bad_format'
++        data?: { displayName: string | null; basicId: string | null; pictureUrl: string | null }
++        error?: string
++      }>('/api/line-accounts/verify-credentials', { method: 'POST', body: JSON.stringify(data) }),
+     delete: (id: string) =>
+       fetchApi<ApiResponse<null>>(`/api/line-accounts/${id}`, { method: 'DELETE' }),
+     updateOrder: (ordered: Array<{ id: string; displayOrder: number }>) =>
+diff --git a/apps/worker/src/routes/broadcasts.ts b/apps/worker/src/routes/broadcasts.ts
+index d515597..ec8b0b6 100644
+--- a/apps/worker/src/routes/broadcasts.ts
++++ b/apps/worker/src/routes/broadcasts.ts
+@@ -13,7 +13,7 @@ import {
+ } from '@line-crm/db';
+ import type { Broadcast as DbBroadcast, BroadcastMessageType, BroadcastTargetType } from '@line-crm/db';
+ import { LineClient } from '@line-crm/line-sdk';
+-import { processBroadcastSend, buildMessage, processQueuedBroadcasts } from '../services/broadcast.js';
++import { processBroadcastSend, buildMessage, processQueuedBroadcasts, prepareSegmentQueue, SegmentQueueError } from '../services/broadcast.js';
+ import { BroadcastSenderError, resolveBroadcastSender } from '../services/broadcast-sender.js';
+ import { LinePlanQuotaError } from '../services/quota-alert.js';
+ import {
+@@ -614,6 +614,46 @@ broadcasts.post('/api/broadcasts/:id/send', async (c) => {
+     // queue, delivering only to the matching audience. Checked before every
+     // other branch so no path can fall back to the unfiltered target.
+     const segmentAudience = savedSegmentAudience(existing);
++    // Queue-and-respond shared by the two segment branches below.
++    const kickSegmentQueue = (totalCount: number) => {
++      try {
++        const ctx = c.executionCtx as ExecutionContext;
++        const defaultClient = new LineClient(c.env.LINE_CHANNEL_ACCESS_TOKEN);
++        ctx.waitUntil(
++          processQueuedBroadcasts(c.env.DB, defaultClient, c.env.WORKER_URL, c.env).catch((err) => {
++            console.error('[segment-broadcast] background queue processing failed:', err);
++          }),
++        );
++      } catch (kickErr) {
++        console.warn('[segment-broadcast] waitUntil unavailable, falling back to cron:', kickErr);
++      }
++      return c.json({
++        success: true,
++        data: { id, status: 'sending', totalCount },
++        queued: true,
++        message: 'Segment broadcast queued for background processing',
++      }, 202);
++    };
++    // An explicit segment target (e.g. a scheduled segment sent early) must
++    // never reach the personalized branch below, which would replace its
++    // conditions with "every follower".
++    if (existing.target_type === 'segment') {
++      let total: number;
++      try {
++        ({ total } = await prepareSegmentQueue(c.env.DB, existing));
++      } catch (err) {
++        if (!(err instanceof SegmentQueueError)) throw err;
++        return c.json({ success: false, error: err.message }, 400);
++      }
++      if (quota.monthlyMessages.max > 0 && wouldExceedMonthlyQuota(quota, total)) {
++        return c.json({ success: false, error: 'quota_exceeded', quota }, 403);
++      }
++      const claimed = await claimBroadcastStart(c.env.DB, existing, { totalCount: total });
++      if (!claimed) {
++        return c.json({ success: false, error: 'Broadcast changed or is already sending' }, 409);
++      }
++      return kickSegmentQueue(total);
++    }
+     if (segmentAudience) {
+       const { total, missingName } = await countSegmentAudience(c.env.DB, existing, segmentAudience);
+       if (hasRecipientVariables(existing.message_content) && missingName > 0) {
+@@ -631,23 +671,7 @@ broadcasts.post('/api/broadcasts/:id/send', async (c) => {
+       if (!claimed) {
+         return c.json({ success: false, error: 'Broadcast changed or is already sending' }, 409);
+       }
+-      try {
+-        const ctx = c.executionCtx as ExecutionContext;
+-        const defaultClient = new LineClient(c.env.LINE_CHANNEL_ACCESS_TOKEN);
+-        ctx.waitUntil(
+-          processQueuedBroadcasts(c.env.DB, defaultClient, c.env.WORKER_URL, c.env).catch((err) => {
+-            console.error('[segment-broadcast] background queue processing failed:', err);
+-          }),
+-        );
+-      } catch (kickErr) {
+-        console.warn('[segment-broadcast] waitUntil unavailable, falling back to cron:', kickErr);
+-      }
+-      return c.json({
+-        success: true,
+-        data: { id, status: 'sending', totalCount: total },
+-        queued: true,
+-        message: 'Segment broadcast queued for background processing',
+-      }, 202);
++      return kickSegmentQueue(total);
+     }
+ 
+     // Also refuse when the projected total would cross the monthly limit, so
+diff --git a/apps/worker/src/routes/line-accounts.ts b/apps/worker/src/routes/line-accounts.ts
+index a7a7d1e..9cbb639 100644
+--- a/apps/worker/src/routes/line-accounts.ts
++++ b/apps/worker/src/routes/line-accounts.ts
+@@ -455,7 +455,12 @@ lineAccounts.put('/api/line-accounts/:id/webhook-endpoint', requireRole('owner')
+       return c.json({ success: false, requiresConfirm: true, error: outcome.error, data: { expectedUrl } }, 409);
+     }
+     if (!outcome.ok) {
+-      return c.json({ success: false, error: outcome.error ?? 'Webhook endpoint update failed' }, 502);
++      // A probe exists only after LINE accepted the new URL: say so, instead of
++      // reporting a failed write.
++      const error = outcome.probe
++        ? `Webhook URL は書き換えましたが、受信テストは成功していません。${outcome.probe.warning ?? 'LINE Developers で「Webhookの利用」がオンか確認し、「検証」を押してください。'}`
++        : outcome.error ?? 'Webhook endpoint update failed';
++      return c.json({ success: false, error }, 502);
+     }
+     return c.json({ success: true, data: outcome.probe });
+   } catch (err) {
+diff --git a/apps/worker/src/routes/webhook-endpoint.test.ts b/apps/worker/src/routes/webhook-endpoint.test.ts
+index ba47583..ccfa9f9 100644
+--- a/apps/worker/src/routes/webhook-endpoint.test.ts
++++ b/apps/worker/src/routes/webhook-endpoint.test.ts
+@@ -217,6 +217,8 @@ describe('PUT /api/line-accounts/:id/webhook-endpoint (B-10)', () => {
+     // The set happened, but the probe against the Worker's expected URL is a
+     // mismatch → outcome.ok is false.
+     expect(res.status).toBe(502);
++    // …and the body says the URL was written, not that the write failed.
++    expect(((await res.json()) as { error: string }).error).toContain('書き換えましたが');
+     expect(lineClientMocks.setWebhookEndpoint).toHaveBeenCalledWith(customTarget);
+     expect(dbMocks.recordWebhookEndpointCheck).toHaveBeenCalledWith(
+       expect.anything(),
+diff --git a/apps/worker/src/services/broadcast-start-snapshot.test.ts b/apps/worker/src/services/broadcast-start-snapshot.test.ts
+index 1f5c94e..9f5a9c3 100644
+--- a/apps/worker/src/services/broadcast-start-snapshot.test.ts
++++ b/apps/worker/src/services/broadcast-start-snapshot.test.ts
+@@ -87,7 +87,10 @@ function setup(lane: Lane, edit?: string) {
+   const editRequest = (body: Record<string, unknown>) => app.request('/api/broadcasts/campaign', {
+     method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+   }, { DB: db, LINE_CHANNEL_ACCESS_TOKEN: 'synthetic-default' });
+-  return { row, run, send, multicast, fail, editRequest, sqlite, edited: () => edited };
++  const sendWith = (env: Record<string, string>) => app.request('/api/broadcasts/campaign/send', {
++    method: 'POST',
++  }, { DB: db, LINE_CHANNEL_ACCESS_TOKEN: 'synthetic-default', ...env });
++  return { db, row, run, send, multicast, fail, editRequest, sendWith, sqlite, edited: () => edited };
+ }
+ 
+ describe('broadcast start uses the validated editable snapshot', () => {
+@@ -113,6 +116,62 @@ describe('broadcast start uses the validated editable snapshot', () => {
+     expect(s.multicast).not.toHaveBeenCalled();
+   });
+ 
++  const segmentRow = (s: ReturnType<typeof setup>, content = 'Original', conditions: string | null =
++    JSON.stringify({ operator: 'AND', rules: [{ type: 'tag_exists', value: 'tag' }] })) => {
++    s.sqlite.prepare("UPDATE broadcasts SET target_type='segment',message_content=?,segment_conditions=? WHERE id='campaign'")
++      .run(content, conditions);
++    return conditions;
++  };
++
++  it('never exposes a scheduled segment with unnamed recipients to the queue', async () => {
++    const s = setup('scheduled');
++    segmentRow(s, 'Hello {{name}}');
++    s.sqlite.exec("UPDATE friends SET display_name=NULL");
++    const writes: string[] = [];
++    const prepare = vi.mocked(s.db.prepare).getMockImplementation()!;
++    vi.mocked(s.db.prepare).mockImplementation(sql => { writes.push(sql); return prepare(sql); });
++    await s.run();
++    expect(s.row().status).toBe('scheduled');
++    expect(writes.some(sql => /SET status = 'sending'/.test(sql))).toBe(false);
++  });
++
++  it.each([
++    ['scheduled', 202],
++    ['immediate', 403],
++  ] as const)('applies the projected monthly quota to a %s segment', async (lane, status) => {
++    const s = setup(lane);
++    segmentRow(s);
++    s.sqlite.exec("INSERT INTO friends(id,line_user_id,display_name,line_account_id) VALUES('x','line-x','X','a')");
++    s.sqlite.exec("INSERT INTO friend_tags(friend_id,tag_id) VALUES('x','tag')");
++    // Two recipients against a limit of one.
++    if (lane === 'scheduled') {
++      await processScheduledBroadcasts(s.db, new LineClient('synthetic-default'), undefined, { QUOTA_MONTHLY_MESSAGES_MAX: '1' });
++      expect(s.row().status).toBe('scheduled');
++    } else {
++      const response = await s.sendWith({ QUOTA_MONTHLY_MESSAGES_MAX: '1' });
++      expect(response.status).toBe(status);
++      expect(s.row().status).toBe('draft');
++    }
++    expect(s.multicast).not.toHaveBeenCalled();
++  });
++
++  it.each(['Original', 'Hello {{name}}'])('/send keeps an explicit segment audience: %s', async content => {
++    const s = setup('immediate');
++    const conditions = segmentRow(s, content);
++    const response = await s.run();
++    expect(response?.status).toBe(202);
++    expect(s.row()).toMatchObject({ status: 'sending', batch_offset: 0, total_count: 1, segment_conditions: conditions });
++    expect(s.send).not.toHaveBeenCalled();
++  });
++
++  it('/send refuses a segment without conditions and leaves the draft', async () => {
++    const s = setup('immediate');
++    segmentRow(s, 'Original', null);
++    const response = await s.run();
++    expect(response?.status).toBe(400);
++    expect(s.row().status).toBe('draft');
++  });
++
+   it('edits a draft and clears only its old delivery state and insights', async () => {
+     const s = setup('immediate');
+     s.sqlite.exec(`UPDATE broadcasts SET success_count=3,dedup_progress='old-progress',
+diff --git a/apps/worker/src/services/broadcast.ts b/apps/worker/src/services/broadcast.ts
+index 8cad446..1029182 100644
+--- a/apps/worker/src/services/broadcast.ts
++++ b/apps/worker/src/services/broadcast.ts
+@@ -1,6 +1,7 @@
+ import { claimBroadcastStart } from './broadcast-start-claim.js';
+ import { buildMessages } from './message-group.js';
+-import { countSegmentAudience, savedSegmentAudience } from './saved-segment.js';
++import { countSegmentAudience, parseSavedSegmentConditions, savedSegmentAudience } from './saved-segment.js';
++import type { SegmentCondition } from './segment-query.js';
+ import { BroadcastDeliveryError, BROADCAST_RECORDING_ERROR, broadcastDeliveryFailure, isDefiniteLineRejection } from './broadcast-delivery-error.js';
+ import { BroadcastSenderError, resolveBroadcastSender } from './broadcast-sender.js';
+ import { extractFlexAltText } from '../utils/flex-alt-text.js';
+@@ -49,6 +50,35 @@ import {
+ const MULTICAST_BATCH_SIZE = 500;
+ const PERSONALIZED_PUSH_BATCH_SIZE = 10;
+ 
++/** An explicit segment broadcast that must not be queued as it is. */
++export class SegmentQueueError extends Error {}
++
++/**
++ * Validate an explicit segment target (target_type='segment') and count its
++ * audience. Callers run this BEFORE claiming the row: a claimed row with
++ * conditions is visible to the queue executor, which may start sending at once.
++ */
++export async function prepareSegmentQueue(db: D1Database, broadcast: Broadcast): Promise<{ total: number }> {
++  const unsupported = getUnsupportedBroadcastVariables(broadcast.message_content);
++  if (unsupported.length > 0) {
++    throw new SegmentQueueError(`Unsupported broadcast variables: ${unsupported.map((v) => `{{${v}}}`).join(', ')}`);
++  }
++  let conditions: SegmentCondition | null;
++  try {
++    conditions = parseSavedSegmentConditions(broadcast.segment_conditions);
++  } catch {
++    throw new SegmentQueueError('Saved segment conditions are invalid; edit the broadcast conditions before sending');
++  }
++  if (!conditions) {
++    throw new SegmentQueueError('Segment broadcast has no conditions; edit the broadcast before sending');
++  }
++  const { total, missingName } = await countSegmentAudience(db, broadcast, conditions);
++  if (hasRecipientVariables(broadcast.message_content) && missingName > 0) {
++    throw new SegmentQueueError(`Cannot personalize broadcast: ${missingName} recipient(s) have no display name`);
++  }
++  return { total };
++}
++
+ /**
+  * LINE プラン月間クォータの送信前ガード (2026-09-01 事故対応)。
+  * 不足が確定したら broadcasts.last_error に理由を記録し、オペレーターへ通知した
+@@ -216,6 +246,21 @@ export async function processBroadcastSend(
+     return (await getBroadcastById(db, broadcastId))!;
+   }
+ 
++  // An explicit segment target carries its own conditions: queue it as-is for
++  // the resumable executor (the caller's claim already set status='sending';
++  // only the total is recorded here, never resetting a running queue's
++  // progress). Without this it would fall through every branch below and be
++  // marked 'sent' with zero recipients and nothing delivered.
++  // The scheduler and the /send route queue segments themselves (they validate
++  // before the claim); this covers any other caller.
++  if (broadcast.target_type === 'segment') {
++    const { total } = await prepareSegmentQueue(db, broadcast);
++    await db.prepare(
++      `UPDATE broadcasts SET total_count = ? WHERE id = ? AND status = 'sending' AND batch_offset = 0`,
++    ).bind(total, broadcast.id).run();
++    return (await getBroadcastById(db, broadcastId))!;
++  }
++
+   // A recipient variable cannot be delivered through LINE broadcast or
+   // multicast because those endpoints accept one shared Message object.
+   // Convert scheduled/direct sends into the resumable queue path.
+@@ -500,41 +545,56 @@ export async function processScheduledBroadcasts(
+     // per tick) because an earlier due send in this same loop can cross the
+     // limit. The check runs before the claim, so remaining rows stay
+     // 'scheduled' and are picked up again once back under the limit.
+-    if (quotaEnv && quotaEnabled(quotaEnv)) {
+-      const usage = await getQuotaUsage(db, quotaEnv);
+-      if (usage.exceeded) return;
+-      // Same projected-audience refusal as the /send route: a due send whose
+-      // estimate would cross the monthly limit is skipped before the claim
+-      // (it stays 'scheduled' and is re-evaluated next tick). Dedup targets
+-      // have no cheap COUNT (estimateSendAudience → null), so they get the
+-      // same preview-based projected total as the /send route — computed only
+-      // when a dedup broadcast is actually due, so normal ticks pay nothing
+-      // extra. All estimate queries run only while a monthly limit is
+-      // configured.
+-      if (usage.monthlyMessages.max > 0) {
+-        // Each target is estimated against its real send population: dedup
+-        // uses the preview projection, personalized sends use their exact
+-        // account-filtered audience (same figure as the /send guard — the
+-        // generic tag estimate is deliberately unfiltered and would
+-        // over-estimate them), and everything else uses the cheap generic
+-        // estimate.
+-        let estimate: number | null;
+-        if (broadcast.target_type === 'multi-account-dedup') {
+-          estimate = await (await import('./dedup-broadcast.js')).projectedDedupAudience(db, broadcast);
+-        } else if (hasRecipientVariables(broadcast.message_content)) {
+-          estimate = await personalizedAudienceCount(db, broadcast);
+-        } else {
+-          estimate = await estimateSendAudience(db, broadcast);
+-        }
+-        if (wouldExceedMonthlyQuota(usage, estimate)) continue;
++    const usage = quotaEnv && quotaEnabled(quotaEnv) ? await getQuotaUsage(db, quotaEnv) : null;
++    if (usage?.exceeded) return;
++    // Explicit segments are validated and counted before anything is claimed.
++    // An invalid one stays 'scheduled' and must not stop the other due sends.
++    let segmentTotal: number | undefined;
++    if (broadcast.target_type === 'segment') {
++      try {
++        segmentTotal = (await prepareSegmentQueue(db, broadcast)).total;
++      } catch (err) {
++        console.error(`Failed to send scheduled broadcast ${broadcast.id}:`, err);
++        continue;
++      }
++    }
++    // Same projected-audience refusal as the /send route: a due send whose
++    // estimate would cross the monthly limit is skipped before the claim
++    // (it stays 'scheduled' and is re-evaluated next tick). Dedup targets
++    // have no cheap COUNT (estimateSendAudience → null), so they get the
++    // same preview-based projected total as the /send route — computed only
++    // when a dedup broadcast is actually due, so normal ticks pay nothing
++    // extra. All estimate queries run only while a monthly limit is
++    // configured.
++    if (usage && usage.monthlyMessages.max > 0) {
++      // Each target is estimated against its real send population: dedup
++      // uses the preview projection, personalized sends use their exact
++      // account-filtered audience (same figure as the /send guard — the
++      // generic tag estimate is deliberately unfiltered and would
++      // over-estimate them), and everything else uses the cheap generic
++      // estimate.
++      let estimate: number | null;
++      if (segmentTotal !== undefined) {
++        estimate = segmentTotal;
++      } else if (broadcast.target_type === 'multi-account-dedup') {
++        estimate = await (await import('./dedup-broadcast.js')).projectedDedupAudience(db, broadcast);
++      } else if (hasRecipientVariables(broadcast.message_content)) {
++        estimate = await personalizedAudienceCount(db, broadcast);
++      } else {
++        estimate = await estimateSendAudience(db, broadcast);
+       }
++      if (wouldExceedMonthlyQuota(usage, estimate)) continue;
+     }
+     let claimed = false;
+     try {
+       await resolveBroadcastSender(db, broadcast, lineClient);
+-      // Optimistic lock: claim this broadcast (scheduled → sending)
+-      claimed = await claimBroadcastStart(db, broadcast);
+-      if (!claimed) continue;
++      // Optimistic lock: claim this broadcast (scheduled → sending).
++      // A segment claim publishes the validated row to the queue in one write;
++      // nothing may run (or restore the status) after it.
++      claimed = await claimBroadcastStart(
++        db, broadcast, segmentTotal === undefined ? undefined : { totalCount: segmentTotal },
++      );
++      if (!claimed || segmentTotal !== undefined) continue;
+ 
+       await processBroadcastSend(db, lineClient, broadcast.id, workerUrl);
+     } catch (err) {
+diff --git a/apps/worker/src/services/scenario-reach-tag-source.test.ts b/apps/worker/src/services/scenario-reach-tag-source.test.ts
+index 05d3826..819db44 100644
+--- a/apps/worker/src/services/scenario-reach-tag-source.test.ts
++++ b/apps/worker/src/services/scenario-reach-tag-source.test.ts
+@@ -2,15 +2,15 @@ import { describe, it, expect } from 'vitest';
+ import { readFileSync } from 'node:fs';
+ import { join } from 'node:path';
+ 
+-// 回帰 (テルさんFX様 b91c48b0c3e3): シナリオ到達タグ (on_reach_tag_id) は plain INSERT ではなく
+-// attachTagAndFireSideEffects 経由で付与し、tag_change を発火させる。
+-// 直接の addTagToFriend に戻すと、タグ起点のオートメーション (リッチメニュー切替等) が動かなくなる。
++// 回帰 (テルさんFX様 b91c48b0c3e3): シナリオ到達タグ (on_reach_tag_id) は付与だけで終わらせず、
++// 新規に付いたときに tag_change を発火させる。発火が無いと、タグ起点のオートメーション
++// (リッチメニュー切替等) が動かなくなる。(付与は addTagToFriend + fireEvent の直接呼び出し)
+ describe('scenario reach tag fires tag_change', () => {
+   for (const file of ['step-delivery.ts', 'immediate-first-step.ts']) {
+-    it(`${file} uses attachTagAndFireSideEffects, not addTagToFriend`, () => {
++    it(`${file} fires tag_change after attaching the reach tag`, () => {
+       const src = readFileSync(join(__dirname, file), 'utf8');
+-      expect(src).toContain('attachTagAndFireSideEffects');
+-      expect(src).not.toMatch(/\baddTagToFriend\b/);
++      expect(src).toMatch(/\baddTagToFriend\(/);
++      expect(src).toMatch(/fireEvent\(\s*db,\s*'tag_change'/);
+     });
+   }
+ });
+diff --git a/apps/worker/src/services/step-delivery.ts b/apps/worker/src/services/step-delivery.ts
+index 7e09699..8ade234 100644
+--- a/apps/worker/src/services/step-delivery.ts
++++ b/apps/worker/src/services/step-delivery.ts
+@@ -1,3 +1,4 @@
++import { recordStepDeliveryError, describeStepDeliveryError } from './step-delivery-errors.js';
+ import { parseMessageGroup, packMessageItems } from '@line-crm/shared';
+ import { buildMessages, messagesToLogPayload } from './message-group.js';
+ import { extractFlexAltText } from '../utils/flex-alt-text.js';
+@@ -135,7 +136,8 @@ export function getLineApiErrorStatus(err: unknown): number | null {
+ 
+ export function isPermanentLineDeliveryError(err: unknown): boolean {
+   const status = getLineApiErrorStatus(err);
+-  return status !== null && status >= 400 && status < 500 && ![408, 409, 429].includes(status);
++  const monthlyLimit = status === 429 && describeStepDeliveryError(err).reason === 'monthly_message_limit';
++  return monthlyLimit || (status !== null && status >= 400 && status < 500 && ![408, 409, 429].includes(status));
+ }
+ 
+ export async function processStepDeliveries(
+@@ -179,24 +181,29 @@ export async function processStepDeliveries(
+     if (sendCount >= sendBudget || attemptCount >= MAX_ATTEMPTS_PER_CRON) break;
+     const fs = dueFriendScenarios[i];
+     attemptCount++;
++    // Filled in by processSingleDelivery once the delivery account is known,
++    // so a failure diagnostic is filed under that account.
++    const deliveryContext: StepDeliveryContext = { lineAccountId: null };
+     try {
+       // Stealth: add small random delay between deliveries to avoid burst patterns
+       if (i > 0) {
+         await sleep(addJitter(50, 200));
+       }
+-      const sent = await processSingleDelivery(db, lineClient, fs, workerUrl);
++      const sent = await processSingleDelivery(db, lineClient, fs, workerUrl, deliveryContext);
+       if (sent) sendCount++;
+     } catch (err) {
+       console.error(`Error processing friend_scenario ${fs.id}:`, err);
+       // A permanent LINE 4xx (invalid/unreachable recipient, invalid payload,
+       // unauthorized channel, etc.) must not be recovered and retried forever.
+-      // 408/409/429 are transient and retain the existing 5-minute recovery.
++      // 408/409 and rate-limit 429 retain the existing recovery. A confirmed
++      // monthly-quota 429 needs operator review before resuming stale steps.
+       if (isPermanentLineDeliveryError(err)) {
+         await pauseFriendScenarioDelivery(db, fs.id);
+         console.warn(
+-          `[step-delivery] paused enrollment=${fs.id} after permanent LINE ${getLineApiErrorStatus(err)}`,
++          `[step-delivery] paused enrollment=${fs.id} after LINE ${getLineApiErrorStatus(err)} requiring operator review`,
+         );
+       }
++      await recordStepDeliveryError(db, fs.id, err, deliveryContext.lineAccountId);
+       // Continue with next one.
+     }
+   }
+@@ -240,6 +247,11 @@ export async function resolveScenarioDeliveryFriend(
+   return enrolledFriend.line_account_id === null ? enrolledFriend : null;
+ }
+ 
++/** Out-parameter: what a delivery attempt resolved before it returned or threw. */
++interface StepDeliveryContext {
++  lineAccountId: string | null;
++}
++
+ async function processSingleDelivery(
+   db: D1Database,
+   lineClient: LineClient,
+@@ -253,6 +265,7 @@ async function processSingleDelivery(
+     started_at: string;
+   },
+   workerUrl?: string,
++  context?: StepDeliveryContext,
+ ): Promise<boolean> {
+   // Optimistic lock: claim this delivery (prevents duplicate sends from parallel workers)
+   const claimed = await claimFriendScenarioForDelivery(db, fs.id, fs.current_step_order);
+@@ -291,6 +304,9 @@ async function processSingleDelivery(
+     await completeFriendScenario(db, fs.id);
+     return false;
+   }
++  // 実際に配信するアカウント。シナリオに紐づけがあればそれ、無ければ友だちの所属。
++  const deliveryAccountId = scenarioRow.line_account_id ?? friend.line_account_id ?? null;
++  if (context) context.lineAccountId = deliveryAccountId;
+ 
+   // Get all steps for this scenario
+   const steps = await getScenarioSteps(db, fs.scenario_id);
+@@ -381,11 +397,9 @@ async function processSingleDelivery(
+   // Auto-wrap URLs with tracking links + bake f=<friendId> into /t links —
+   // shared pipeline with the instant first-step push (immediate-first-step.ts).
+   // リンクの所有アカウントは実際に配信するアカウント (= friend の account) に合わせる
+-  const friendAccountId = friend.line_account_id;
+-  const deliveryAccountId = scenarioRow.line_account_id ?? friendAccountId;
+   const { decorateForFriendPush } = await import('./auto-track.js');
+   const tracked = await decorateForFriendPush(db, resolved.messageType, expandedContent, workerUrl, {
+-    lineAccountId: deliveryAccountId ?? null,
++    lineAccountId: deliveryAccountId,
+     friendId: friend.id,
+   });
+   const messages = buildMessages(tracked.messageType, tracked.content, buildMessage);

@@ -1,0 +1,2 @@
+FROM hardci-gha:839312241242387c79cf
+WORKDIR /app
