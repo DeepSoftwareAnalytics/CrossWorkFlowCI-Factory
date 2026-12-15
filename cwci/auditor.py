@@ -2865,7 +2865,7 @@ class ScopeQueue:
         key = pair_key(row)
         dest = directory(row, "builds")
         src = dest/"source-status.json"
-        if not src.is_file():
+        if not src.is_file() or not (dest / "source.git").is_dir():
             return
         current = self.running.get(key)
         scope_path = dest/"workflow-scope.json"
@@ -2904,9 +2904,9 @@ def run_review_queue(follow):
     staged = set()
     packet_job = None
     packet_version = None
-    source_workers = max(1, min(12, int(os.environ.get("HARDCI_SOURCE_WORKERS", "6"))))
-    packet_workers = max(2, min(8, int(os.environ.get("HARDCI_PACKET_WORKERS", "4"))))
-    scope_worker_count = max(3, min(8, int(os.environ.get("HARDCI_SCOPE_WORKERS", "6"))))
+    source_workers = max(1, min(24, int(os.environ.get("HARDCI_SOURCE_WORKERS", "6"))))
+    packet_workers = max(2, min(12, int(os.environ.get("HARDCI_PACKET_WORKERS", "4"))))
+    scope_worker_count = max(3, min(12, int(os.environ.get("HARDCI_SCOPE_WORKERS", "6"))))
     with (ThreadPoolExecutor(max_workers=source_workers) as sources, ThreadPoolExecutor(max_workers=packet_workers) as packets,
           ThreadPoolExecutor(max_workers=scope_worker_count) as scope_workers):
         scopes = ScopeQueue(scope_workers)
@@ -2971,7 +2971,11 @@ def run_review_queue(follow):
                 pkg_st_path = bdest / "workflow-build" / "status.json"
                 pkg_state = (read(pkg_st_path).get("state") if pkg_st_path.is_file() else None)
                 acc_path = STORE / CAMPAIGN_NAME / "accepted" / row["repository"].replace("/", "__") / (row["right"] + ".json")
-                is_terminal_build = pkg_state in ("image_ready", "filtered_out") or acc_path.is_file()
+                is_terminal_build = (
+                    pkg_state in ("image_ready", "filtered_out", "build_failed", "unsupported")
+                    or acc_path.is_file()
+                    or row["repository"].casefold() in blocked_repos(STORE.parent)
+                )
                 has_source_git = (bdest / "source.git").is_dir()
                 if key in staged:
                     if receipt.exists() and (has_source_git or is_terminal_build):
