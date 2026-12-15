@@ -48,7 +48,7 @@ else:
     IMG_LOCAL = Path("/var/tmp/jiangty9-cwci-images")
     SHM_WORK = Path("/dev/shm/jiangty9-gha-work")
     DISK_PATH = "/"
-    PRUNE_BELOW_GB = 160.0
+    PRUNE_BELOW_GB = 75.0
     PRUNE_UNTIL = "6h"
     HOST_TAG = "236"
 
