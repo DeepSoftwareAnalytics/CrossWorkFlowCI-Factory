@@ -367,7 +367,7 @@ def run_cycle() -> None:
     cur_free = free_gb(DISK_PATH)
     commit_busy = subprocess.run(["pgrep", "-f", "[d]ocker commit"], capture_output=True).returncode == 0
     if cur_free < PRUNE_BELOW_GB and (not commit_busy or cur_free < 90.0):
-        eff_until = "2h" if low_disk else PRUNE_UNTIL
+        eff_until = "20m" if (not IS_205 and cur_free < 80.0) else ("2h" if low_disk else PRUNE_UNTIL)
         try:
             subprocess.run(["docker", "builder", "prune", "-f", "--filter", f"until={eff_until}"], capture_output=True, timeout=300)
             builder_pruned = True
@@ -403,7 +403,7 @@ def run_cycle() -> None:
     if intake_dir.is_dir():
         for adm in (intake_dir / "campaign-100" / "evidence").glob("*-gha/evaluations/*/admission.json"):
             try:
-                if (now - adm.stat().st_mtime) < 3600:
+                if (now - adm.stat().st_mtime) < 1200:
                     continue
                 cfr = adm.parent / "_cached_fail_repo"
                 if cfr.is_dir():
@@ -413,12 +413,12 @@ def run_cycle() -> None:
                 pass
         for sp in (intake_dir / "builds").glob("*/*/workflow-build/status.json"):
             try:
-                if (now - sp.stat().st_mtime) < 7200:
+                if (now - sp.stat().st_mtime) < 1500:
                     continue
                 st_state = json.loads(sp.read_text()).get("state", "")
                 if st_state in ("build_failed", "filtered_out", "sharded_to_108_236_overflow", "unsupported"):
                     pdir = sp.parent.parent
-                    for sub in ("source.git", "dest", "workflow-build/gha-context"):
+                    for sub in ("source.git", "wrong", "right", "dest", "workflow-build/gha-context"):
                         sd = pdir / sub
                         if sd.is_dir():
                             shutil.rmtree(sd, ignore_errors=True)
