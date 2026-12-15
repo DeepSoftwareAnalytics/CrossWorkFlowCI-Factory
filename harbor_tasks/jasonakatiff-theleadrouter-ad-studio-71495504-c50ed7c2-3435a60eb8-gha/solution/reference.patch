@@ -1,0 +1,190 @@
+diff --git a/backend/app/delivery/api.py b/backend/app/delivery/api.py
+index 45cdd74..ce7594d 100644
+--- a/backend/app/delivery/api.py
++++ b/backend/app/delivery/api.py
+@@ -2,7 +2,7 @@ from datetime import timedelta
+ from typing import Optional
+ from uuid import uuid4
+ 
+-from fastapi import APIRouter, Depends, HTTPException, Query, Response
++from fastapi import APIRouter, Depends, HTTPException, Query
+ from fastapi.routing import APIRoute
+ from fastapi.exceptions import RequestValidationError
+ from fastapi.responses import JSONResponse
+@@ -773,7 +773,11 @@ def _save_report_views(db: Session, user_id: str, views: list[dict]) -> None:
+     db.commit()
+ 
+ 
+-@router.get("/report-views")
++@router.get(
++    "/report-views",
++    responses={200: {"model": docs.DeliveryReportViewsResult}},
++    description="Any active user. List the current user's saved reporting column views and optional default view ID.",
++)
+ def list_report_views(
+     db: Session = Depends(get_db),
+     user: User = Depends(get_current_active_user),
+@@ -783,7 +787,11 @@ def list_report_views(
+     return {"views": views, "default_view_id": default_id}
+ 
+ 
+-@router.post("/report-views", status_code=201)
++@router.post(
++    "/report-views",
++    responses={200: {"model": docs.DeliveryReportViewResult}, **docs.CONFLICT},
++    description="Any active user with platform:write. Save a named reporting view (columns, date range, grouping, sort, filters). Setting is_default clears previous defaults for this user. Max 50 views per user.",
++)
+ def create_report_view(
+     payload: ReportViewPayload,
+     db: Session = Depends(get_db),
+@@ -811,7 +819,11 @@ def create_report_view(
+     return created
+ 
+ 
+-@router.put("/report-views/{view_id}")
++@router.put(
++    "/report-views/{view_id}",
++    responses={200: {"model": docs.DeliveryReportViewResult}, **docs.NOT_FOUND},
++    description="Any active user with platform:write. Update an existing saved reporting view owned by the current user.",
++)
+ def update_report_view(
+     view_id: str,
+     payload: ReportViewPayload,
+@@ -831,7 +843,11 @@ def update_report_view(
+     return target
+ 
+ 
+-@router.delete("/report-views/{view_id}", status_code=204)
++@router.delete(
++    "/report-views/{view_id}",
++    responses={200: {"model": docs.DeliveryReportViewDeleteResult}, **docs.NOT_FOUND},
++    description="Any active user with platform:write. Delete a saved reporting view owned by the current user.",
++)
+ def delete_report_view(
+     view_id: str,
+     db: Session = Depends(get_db),
+@@ -842,4 +858,4 @@ def delete_report_view(
+     if len(remaining) == len(views):
+         problem(404, "NOT_FOUND", "Reporting view not found")
+     _save_report_views(db, user.id, remaining)
+-    return Response(status_code=204)
++    return {"id": view_id, "deleted": True}
+diff --git a/backend/app/delivery/docs.py b/backend/app/delivery/docs.py
+index 2e74029..a652a62 100644
+--- a/backend/app/delivery/docs.py
++++ b/backend/app/delivery/docs.py
+@@ -134,6 +134,7 @@ class DeliveryReportRow(BaseModel):
+     name: str
+     account_id: str
+     fb_ad_id: str
++    fb_adset_id: str | None = None
+     launched_by_id: str | None
+     launched_by_name: str | None
+     creative_created_by_name: str | None
+@@ -147,6 +148,8 @@ class DeliveryReportRow(BaseModel):
+     clicks: str
+     spend: str = Field(description="Exact decimal string in account currency.")
+     actions: list[Any]
++    action_values: list[Any] | None = None
++    extra_metrics: dict[str, Any] | None = None
+     imported_at: datetime
+ 
+ 
+@@ -154,6 +157,36 @@ class DeliveryReportResult(DeliveryList[DeliveryReportRow]):
+     dataset: str
+ 
+ 
++class DeliveryReportViewResult(BaseModel):
++    id: str
++    name: str
++    columns: list[str]
++    days: Literal[7, 14, 28, 30, 90]
++    group_by: Literal["ad", "daily"]
++    sort_by: str
++    sort_dir: Literal["asc", "desc"]
++    status_filter: Literal["all", "active", "paused", "pending", "issues"]
++    conversion_event: Literal[
++        "offsite_conversion.fb_pixel_lead",
++        "offsite_conversion.fb_pixel_purchase",
++        "lead",
++        "purchase",
++    ]
++    is_default: bool
++    created_at: datetime
++    updated_at: datetime
++
++
++class DeliveryReportViewsResult(BaseModel):
++    views: list[DeliveryReportViewResult]
++    default_view_id: str | None
++
++
++class DeliveryReportViewDeleteResult(BaseModel):
++    id: str
++    deleted: bool
++
++
+ ERROR_RESPONSES = {
+     429: {
+         "model": DeliveryError,
+diff --git a/backend/app/docs/delivery-api.md b/backend/app/docs/delivery-api.md
+index 68c2f95..81a3d0a 100644
+--- a/backend/app/docs/delivery-api.md
++++ b/backend/app/docs/delivery-api.md
+@@ -29,7 +29,11 @@ List responses are `{ "data": [...], "pagination": { "total": 1, "limit": 50, "o
+ | `POST /notifications/{notification_id}/read` | Current recipient | No body → `{id,read_at}` |
+ | `GET /syncs` | Owner or admin | Pagination → buyer/account import schedules |
+ | `POST /syncs/{sync_id}/restart` | Admin | No body → `{id,status,coalesced}`; repeated/in-progress refreshes reuse existing work |
+-| `GET /report` | Owner or admin | `days=7` (1–90), pagination → daily rows plus `dataset` |
++| `GET /report` | Owner or admin | `days=7` (1–90), pagination (limit 1–500) → daily rows plus `dataset` |
++| `GET /report-views` | Active user | Current user's saved reporting column views and `default_view_id` |
++| `POST /report-views` | Active user | Saved view payload → created saved reporting view |
++| `PUT /report-views/{view_id}` | Active user | Saved view payload → updated saved reporting view |
++| `DELETE /report-views/{view_id}` | Active user | No body → `{id,deleted}` |
+ 
+ All success responses are HTTP 200 except launch submission (202). Request schemas reject extra fields except the legacy final-ad body described below.
+ 
+diff --git a/backend/tests/unit/test_delivery_docs.py b/backend/tests/unit/test_delivery_docs.py
+index ea43dbe..da24e0a 100644
+--- a/backend/tests/unit/test_delivery_docs.py
++++ b/backend/tests/unit/test_delivery_docs.py
+@@ -23,7 +23,7 @@ def test_delivery_operations_have_typed_success_and_error_responses():
+         if path.startswith("/api/v1/delivery/")
+         for operation in methods.values()
+     ]
+-    assert len(operations) == 14
++    assert len(operations) == 18
+     for operation in operations:
+         assert operation["description"]
+         assert operation["security"] == [{"BreadWinnerBearer": []}]
+diff --git a/backend/tests/unit/test_report_views.py b/backend/tests/unit/test_report_views.py
+index e364a9c..a1cf9c9 100644
+--- a/backend/tests/unit/test_report_views.py
++++ b/backend/tests/unit/test_report_views.py
+@@ -75,7 +75,7 @@ def test_report_views_crud_default_switching_and_user_isolation(monkeypatch):
+                 "is_default": True,
+             },
+         )
+-        assert r1.status_code == 201
++        assert r1.status_code == 200
+         v1 = r1.json()
+         assert v1["is_default"] is True
+ 
+@@ -89,7 +89,7 @@ def test_report_views_crud_default_switching_and_user_isolation(monkeypatch):
+                 "is_default": True,
+             },
+         )
+-        assert r2.status_code == 201
++        assert r2.status_code == 200
+         v2 = r2.json()
+ 
+         listing = client.get("/api/v1/delivery/report-views").json()
+@@ -119,5 +119,7 @@ def test_report_views_crud_default_switching_and_user_isolation(monkeypatch):
+ 
+         # User A deletes v1 cleanly
+         current_user.id = "user-a"
+-        assert client.delete(f"/api/v1/delivery/report-views/{v1['id']}").status_code == 204
++        rd = client.delete(f"/api/v1/delivery/report-views/{v1['id']}")
++        assert rd.status_code == 200
++        assert rd.json() == {"id": v1["id"], "deleted": True}
+         assert len(client.get("/api/v1/delivery/report-views").json()["views"]) == 1

@@ -1,0 +1,371 @@
+diff --git a/custom_components/alarmdotcom/_pyalarmdotcomajax/controllers/base.py b/custom_components/alarmdotcom/_pyalarmdotcomajax/controllers/base.py
+index 1e39628..6008eb1 100644
+--- a/custom_components/alarmdotcom/_pyalarmdotcomajax/controllers/base.py
++++ b/custom_components/alarmdotcom/_pyalarmdotcomajax/controllers/base.py
+@@ -362,8 +362,8 @@ class BaseController(ABC, Generic[AdcResourceT]):
+                 # Still present on the account, so it must not be unregistered below.
+                 discovered_resource_ids.add(resource.id)
+                 continue
+-            resource = self._prepare_refresh_resource(resource, fetch_started)
+-            if await self._register_or_update_resource(resource) is not None:
++            prepared_resource = self._prepare_refresh_resource(resource, fetch_started)
++            if await self._register_or_update_resource(prepared_resource) is not None:
+                 discovered_resource_ids.update({resource.id})
+ 
+         # Unregister devices that failed to be instantiated or (in the case of multi-device endpoints) appeared in
+diff --git a/custom_components/alarmdotcom/_pyalarmdotcomajax/controllers/partitions.py b/custom_components/alarmdotcom/_pyalarmdotcomajax/controllers/partitions.py
+index 60ee7f8..4748663 100644
+--- a/custom_components/alarmdotcom/_pyalarmdotcomajax/controllers/partitions.py
++++ b/custom_components/alarmdotcom/_pyalarmdotcomajax/controllers/partitions.py
+@@ -71,7 +71,7 @@ ARMING_OPTIONS_BODY = {
+ 
+ # A catalog response may lag a genuine panel event by several minutes (#576, #585).
+ # An unresolved disagreement is unknown, not a claim that the panel stayed armed/disarmed.
+-PARTITION_EVENT_CONFLICT_WINDOW_S = 180.0
++PARTITION_EVENT_CONFLICT_WINDOW_S = 240.0
+ PARTITION_CONFLICT_RECHECK_S = 15.0
+ TERMINAL_PARTITION_STATES = frozenset({
+     PartitionState.DISARMED, PartitionState.ARMED_STAY, PartitionState.ARMED_AWAY, PartitionState.ARMED_NIGHT,
+@@ -101,11 +101,14 @@ class PartitionController(BaseController[Partition]):
+         self._state_rechecks: dict[str, asyncio.Task] = {}
+ 
+     async def _handle_event(self, adc_resource: Partition, message: BaseWSMessage) -> Partition:
+-        """A new recognized WebSocket state is applied immediately."""
++        """Apply a recognized WebSocket state immediately."""
+         if isinstance(message, EventWSMessage) and message.subtype in self._event_state_map:
+             state = self._event_state_map[message.subtype]
+-            self._recent_partition_events[adc_resource.id] = (state, time.monotonic())
+-            adc_resource.api_resource.attributes["stateConflict"] = False
++            # Duplicate same-state events do not indefinitely extend the window.
++            if adc_resource.attributes.state != state or adc_resource.attributes.state_conflict:
++                self._recent_partition_events[adc_resource.id] = (state, time.monotonic())
++            adc_resource.api_resource.attributes["desired_state"] = state.value
++            adc_resource.api_resource.attributes["state_conflict"] = False
+             if task := self._state_rechecks.pop(adc_resource.id, None):
+                 task.cancel()
+         return adc_resource
+@@ -121,13 +124,13 @@ class PartitionController(BaseController[Partition]):
+             return resource
+         # Do not suppress alarm indicators, transitions, or an unknown report.
+         reported = PartitionState(resource.attributes.get(ATTR_STATE))
+-        desired = PartitionState(resource.attributes.get(ATTR_DESIRED_STATE))
++        desired = PartitionState(resource.attributes.get("desired_state", resource.attributes.get(ATTR_DESIRED_STATE)))
+         if (
+             reported not in TERMINAL_PARTITION_STATES
+             or reported == state
+             or desired not in (reported, PartitionState.UNKNOWN)
+-            or resource.attributes.get("hasActiveAlarm")
+-            or resource.attributes.get("isMalfunctioning")
++            or resource.attributes.get("has_active_alarm", resource.attributes.get("hasActiveAlarm"))
++            or resource.attributes.get("is_malfunctioning", resource.attributes.get("isMalfunctioning"))
+         ):
+             if task := self._state_rechecks.pop(resource.id, None):
+                 task.cancel()
+@@ -137,8 +140,9 @@ class PartitionController(BaseController[Partition]):
+         qualified.attributes = {
+             **resource.attributes,
+             ATTR_STATE: PartitionState.UNKNOWN.value,
++            "desired_state": PartitionState.UNKNOWN.value,
+             ATTR_DESIRED_STATE: PartitionState.UNKNOWN.value,
+-            "stateConflict": True,
++            "state_conflict": True,
+         }
+         if resource.id not in self._state_rechecks:
+             log.warning("Alarm.com panel event and refresh disagree; reporting unknown until rechecked.")
+diff --git a/custom_components/alarmdotcom/_pyalarmdotcomajax/websocket/client.py b/custom_components/alarmdotcom/_pyalarmdotcomajax/websocket/client.py
+index 4c029ce..e8efb1c 100644
+--- a/custom_components/alarmdotcom/_pyalarmdotcomajax/websocket/client.py
++++ b/custom_components/alarmdotcom/_pyalarmdotcomajax/websocket/client.py
+@@ -378,7 +378,8 @@ class WebSocketClient:
+             event_type = int(fields.get("eventtype", -1))
+         except (TypeError, ValueError):
+             return False
+-        if event_type not in (163, 71, 210):
++        # Doorbell press 136 is confirmed on ADC-VDB750. Do not publish unrelated events.
++        if event_type not in (163, 71, 210, 136):
+             return False
+         unit = fields.get("unitid")
+         device = fields.get("deviceid")
+diff --git a/custom_components/alarmdotcom/alarm_control_panel.py b/custom_components/alarmdotcom/alarm_control_panel.py
+index 1d4368a..d4b4232 100644
+--- a/custom_components/alarmdotcom/alarm_control_panel.py
++++ b/custom_components/alarmdotcom/alarm_control_panel.py
+@@ -312,6 +312,13 @@ class AdcAlarmControlPanelEntity(AdcEntity[AdcManagedDeviceT, AdcControllerT], A
+         if isinstance(message, pyadc.ResourceEventMessage):
+             self._attr_alarm_state = self.entity_description.state_fn(self.hub, self.resource_id)
+ 
++    @property
++    def extra_state_attributes(self) -> Mapping[str, Any]:
++        """Expose the current panel conflict flag to automations and diagnostics."""
++        if self.controller.get(self.resource_id) is None:
++            return {}
++        return extra_state_attributes(self.hub, self.resource_id)
++
+     async def async_alarm_disarm(self, code: str | None = None) -> None:
+         """Send disarm command."""
+ 
+diff --git a/custom_components/alarmdotcom/camera_api.py b/custom_components/alarmdotcom/camera_api.py
+index a2fe68d..fb615d5 100644
+--- a/custom_components/alarmdotcom/camera_api.py
++++ b/custom_components/alarmdotcom/camera_api.py
+@@ -548,7 +548,7 @@ class AlarmCameraSession:
+         if isinstance(data, dict):
+             data = [data]
+         if not isinstance(data, list):
+-            raise ValueError("Invalid camera inventory data")
++            raise TypeError("Invalid camera inventory data")
+         cameras: list[dict] = []
+         for cam in data:
+             if not isinstance(cam, dict) or not cam.get("id") or not isinstance(cam.get("attributes"), dict):
+diff --git a/custom_components/alarmdotcom/event.py b/custom_components/alarmdotcom/event.py
+index 1578175..18491bf 100644
+--- a/custom_components/alarmdotcom/event.py
++++ b/custom_components/alarmdotcom/event.py
+@@ -1,14 +1,16 @@
+-"""Z-Wave Central Scene entities for Alarm.com lights and switches."""
++"""Z-Wave Central Scene and video doorbell event entities."""
+ 
+ from __future__ import annotations
+ 
++import logging
+ from typing import TYPE_CHECKING, Any
+ 
+ from _pyalarmdotcomajax.events import DeviceActivityMessage, EventBrokerTopic
+-from homeassistant.components.event import EventEntity
++from homeassistant.components.event import EventDeviceClass, EventEntity
+ from homeassistant.config_entries import ConfigEntry
+ from homeassistant.core import HomeAssistant, callback
+ from homeassistant.helpers import device_registry as dr
++from homeassistant.helpers.device_registry import DeviceInfo
+ from homeassistant.helpers.entity_platform import AddEntitiesCallback
+ 
+ from .const import DOMAIN, EVENT_SCENE, SCENE_ACTIONS
+@@ -18,6 +20,10 @@ if TYPE_CHECKING:
+     from .hub import AlarmHub
+ 
+ 
++_LOGGER = logging.getLogger(__name__)
++DOORBELL_PRESS_EVENT = 136
++
++
+ def decode_scene(value: float | None) -> tuple[int, str] | None:
+     """Unpack ADC's 10000 * key attribute + scene number encoding."""
+     if value is None or not value.is_integer() or value <= 0:
+@@ -52,6 +58,21 @@ async def async_setup_entry(
+ 
+     entry.async_on_unload(hub.api.events.subscribe(EventBrokerTopic.DEVICE_ACTIVITY, publish_scene))
+ 
++    # Share the camera inventory and authentication retry with the camera and
++    # detection platforms. Video permissions must not break scene entities.
++    if (session := getattr(entry.runtime_data, "camera_session", None)) is None:
++        return
++    try:
++        cameras = await session.get_camera_list()
++    except Exception as err:
++        _LOGGER.warning("Doorbell discovery unavailable (%s); scene entities are unaffected.", type(err).__name__)
++        return
++    async_add_entities(
++        AdcDoorbellEvent(hub, str(camera["id"]), str(camera.get("description") or "Doorbell"))
++        for camera in cameras
++        if camera.get("id") and camera.get("isDoorbellCamera") is True
++    )
++
+ 
+ class AdcSceneEvent(EventEntity):
+     """Timestamped paddle action with the standard Z-Wave event names."""
+@@ -91,3 +112,42 @@ class AdcSceneEvent(EventEntity):
+         if decoded is not None and decoded[0] == self._scene:
+             self._trigger_event(decoded[1])
+             self.async_write_ha_state()
++
++
++class AdcDoorbellEvent(EventEntity):
++    """Timestamped button press from a discovered Alarm.com video doorbell."""
++
++    _attr_has_entity_name = True
++    _attr_should_poll = False
++    _attr_device_class = EventDeviceClass.DOORBELL
++    _attr_name = "Doorbell"
++
++    def __init__(self, hub: AlarmHub, resource_id: str, camera_name: str) -> None:
++        """Attach the event to the existing named camera device."""
++        self._hub = hub
++        self._resource_id = resource_id
++        self._attr_event_types = ["ring"]
++        self._attr_unique_id = f"{resource_id}_doorbell"
++        self._attr_device_info = DeviceInfo(
++            identifiers={(DOMAIN, f"camera_{resource_id}")},
++            name=camera_name,
++        )
++
++    @property
++    def available(self) -> bool:
++        """Reflect the hub's ability to receive live events."""
++        return self._hub.available
++
++    async def async_added_to_hass(self) -> None:
++        """Subscribe only to this doorbell's device events."""
++        await super().async_added_to_hass()
++        self.async_on_remove(self._hub.api.events.subscribe(
++            EventBrokerTopic.DEVICE_ACTIVITY, self._handle_activity, ids=self._resource_id,
++        ))
++
++    @callback
++    def _handle_activity(self, message: Any) -> None:
++        """Publish a ring only for the confirmed press event."""
++        if isinstance(message, DeviceActivityMessage) and message.event_type == DOORBELL_PRESS_EVENT:
++            self._trigger_event("ring")
++            self.async_write_ha_state()
+diff --git a/tests/test_beta_inventory_and_states.py b/tests/test_beta_inventory_and_states.py
+index 8f34664..73bed8b 100644
+--- a/tests/test_beta_inventory_and_states.py
++++ b/tests/test_beta_inventory_and_states.py
+@@ -27,7 +27,7 @@ async def test_camera_discovery_retries_failed_inventory():
+     """An unsuccessful discovery must not be cached as an empty inventory."""
+     session = AlarmCameraSession("synthetic", session=MagicMock())
+     session._fetch_camera_list = AsyncMock(side_effect=[ValueError("bad inventory"), []])
+-    with pytest.raises(ValueError):
++    with pytest.raises(ValueError, match="bad inventory"):
+         await session.get_camera_list()
+     assert await session.get_camera_list() == []
+     assert await session.get_camera_list() == []
+@@ -44,6 +44,7 @@ async def test_camera_discovery_retries_failed_inventory():
+      (SensorState.LOW, True), (SensorState.FULL, False)],
+ )
+ def test_sensor_states_are_explicit(state, expected):
++    """Ambiguous states must not report a closed contact."""
+     hub = SimpleNamespace(api=SimpleNamespace(sensors={"zone": SimpleNamespace(
+         attributes=SimpleNamespace(state=state, device_type=SensorSubtype.CONTACT_SENSOR),
+     )}, water_sensors={}))
+@@ -52,6 +53,7 @@ def test_sensor_states_are_explicit(state, expected):
+ 
+ @pytest.mark.parametrize("subtype", [SensorSubtype.GLASS_BREAK_DETECTOR, SensorSubtype.PANEL_GLASS_BREAK_DETECTOR])
+ def test_glass_break_device_class_is_compatible(subtype):
++    """Both glass-break types use the available device class."""
+     hub = SimpleNamespace(api=SimpleNamespace(sensors={"zone": SimpleNamespace(
+         attributes=SimpleNamespace(device_type=subtype),
+     )}, water_sensors={}))
+diff --git a/tests/test_doorbell_event.py b/tests/test_doorbell_event.py
+new file mode 100644
+index 0000000..bd1356c
+--- /dev/null
++++ b/tests/test_doorbell_event.py
+@@ -0,0 +1,57 @@
++"""Button-press event regression coverage, based on upstream PR #575."""
++
++from types import SimpleNamespace
++from unittest.mock import AsyncMock, MagicMock
++
++from _pyalarmdotcomajax.events import DeviceActivityMessage, EventBroker, EventBrokerTopic
++from _pyalarmdotcomajax.websocket.client import WebSocketClient
++from pytest_homeassistant_custom_component.common import MockConfigEntry
++
++from custom_components.alarmdotcom import event as platform
++from custom_components.alarmdotcom.const import DOMAIN
++
++DOORBELL = "test-unit-21"
++OTHER_CAMERA = "test-unit-22"
++# Use numeric synthetic IDs in the frame (as the API does).
++PRESS_FRAME = {"UnitId": 12345, "DeviceId": 21, "EventType": 136, "DeviceType": 11}
++
++
++def test_doorbell_press_uses_narrow_activity_path():
++    """Known press events are published; unrelated events keep their existing path."""
++    broker = EventBroker()
++    client = WebSocketClient(SimpleNamespace(events=broker))
++    received = []
++    broker.subscribe(EventBrokerTopic.DEVICE_ACTIVITY, received.append)
++    assert client._emit_device_activity(PRESS_FRAME)
++    assert received == [DeviceActivityMessage(id="12345-21", event_type=136)]
++    assert not client._emit_device_activity({"UnitId": 12345, "DeviceId": 21, "EventType": 78})
++    assert len(received) == 1
++
++
++async def test_only_doorbell_entities_ring(hass):
++    """The shared inventory yields named doorbells only, and presses are ID scoped."""
++    entry = MockConfigEntry(domain=DOMAIN)
++    entry.add_to_hass(hass)
++    hub = SimpleNamespace(api=SimpleNamespace(lights=[], events=EventBroker()), available=True)
++    session = SimpleNamespace(get_camera_list=AsyncMock(return_value=[
++        {"id": DOORBELL, "description": "Porch", "isDoorbellCamera": True},
++        {"id": OTHER_CAMERA, "isDoorbellCamera": False},
++    ]))
++    entry.runtime_data = SimpleNamespace(hub=hub, camera_session=session)
++    entities = []
++    await platform.async_setup_entry(hass, entry, entities.extend)
++    assert [entity.unique_id for entity in entities] == [f"{DOORBELL}_doorbell"]
++    doorbell = entities[0]
++    assert doorbell.device_info["name"] == "Porch"
++    assert doorbell.device_info["identifiers"] == {(DOMAIN, f"camera_{DOORBELL}")}
++    doorbell.hass = hass
++    doorbell.entity_id = "event.porch_doorbell"
++    doorbell.async_write_ha_state = MagicMock()
++    await doorbell.async_added_to_hass()
++    hub.api.events.publish(DeviceActivityMessage(id=OTHER_CAMERA, event_type=136))
++    hub.api.events.publish(DeviceActivityMessage(id=DOORBELL, event_type=71))
++    doorbell.async_write_ha_state.assert_not_called()
++    hub.api.events.publish(DeviceActivityMessage(id=DOORBELL, event_type=136))
++    assert doorbell.state_attributes["event_type"] == "ring"
++    doorbell.async_write_ha_state.assert_called_once()
++    await doorbell.async_will_remove_from_hass()
+diff --git a/tests/test_partition_state_conflict.py b/tests/test_partition_state_conflict.py
+index df9078c..b317f4c 100644
+--- a/tests/test_partition_state_conflict.py
++++ b/tests/test_partition_state_conflict.py
+@@ -11,17 +11,25 @@ from _pyalarmdotcomajax.models.partition import PartitionState
+ 
+ 
+ def snapshot(state, **attrs):
++    """Build a normalized partition snapshot."""
+     return Resource.from_dict({
+         "type": "devices/partition", "id": "panel",
+-        "attributes": {"state": state.value, "desiredState": state.value, **attrs},
++        "attributes": {
++            "state": state.value, "desiredState": state.value,
++            "batteryLevelNull": None, "batteryLevelClassification": None,
++            "canBeSaved": True, "canConfirmStateChange": True,
++            "canReceiveCommands": True, "hasPermissionToChangeState": True,
++            "remoteCommandsEnabled": True, **attrs,
++        },
+     })
+ 
+ 
+-@pytest.mark.parametrize("event,stale", [
++@pytest.mark.parametrize(("event", "stale"), [
+     (PartitionState.DISARMED, PartitionState.ARMED_AWAY),
+     (PartitionState.ARMED_STAY, PartitionState.DISARMED),
+ ])
+ async def test_conflicting_snapshot_is_unknown_and_rechecked(monkeypatch, event, stale):
++    """Qualify a conflicting state without mutating the shared response."""
+     controller = partitions.PartitionController(MagicMock())
+     controller._resources["panel"] = MagicMock()
+     controller._recent_partition_events["panel"] = (event, time.monotonic())
+@@ -29,9 +37,10 @@ async def test_conflicting_snapshot_is_unknown_and_rechecked(monkeypatch, event,
+     raw = snapshot(stale)
+     qualified = controller._prepare_refresh_resource(raw, time.monotonic())
+     assert qualified.attributes["state"] == PartitionState.UNKNOWN.value
+-    assert qualified.attributes["stateConflict"] is True
++    assert qualified.attributes["state_conflict"] is True
+     assert raw.attributes["state"] == stale.value
+     assert raw is not qualified
++    assert partitions.Partition(qualified).attributes.state_conflict is True
+     await asyncio.sleep(0)
+     await asyncio.sleep(0)
+     controller._bridge.request_reconcile.assert_called_once_with("partition state disagreement")
+@@ -41,6 +50,7 @@ async def test_conflicting_snapshot_is_unknown_and_rechecked(monkeypatch, event,
+ 
+ 
+ async def test_expired_event_and_alarm_reports_are_not_suppressed():
++    """Do not mask alarm reports, transitions or later polling results."""
+     controller = partitions.PartitionController(MagicMock())
+     controller._resources["panel"] = MagicMock()
+     controller._recent_partition_events["panel"] = (PartitionState.DISARMED, time.monotonic())
+@@ -48,7 +58,7 @@ async def test_expired_event_and_alarm_reports_are_not_suppressed():
+     assert controller._prepare_refresh_resource(alarm, time.monotonic()) is alarm
+     transition = snapshot(PartitionState.DISARMED, desiredState=PartitionState.ARMED_AWAY.value)
+     assert controller._prepare_refresh_resource(transition, time.monotonic()) is transition
+-    controller._recent_partition_events["panel"] = (PartitionState.DISARMED, time.monotonic() - 181)
++    controller._recent_partition_events["panel"] = (PartitionState.DISARMED, time.monotonic() - 241)
+     raw = snapshot(PartitionState.ARMED_AWAY)
+     assert controller._prepare_refresh_resource(raw, time.monotonic()) is raw
+     assert "panel" not in controller._recent_partition_events
