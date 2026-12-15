@@ -41,9 +41,12 @@ FAILED: set[str] = set()
 
 def local_active_set() -> set[str]:
     act: set[str] = set()
+    now_ts = time.time()
     for fp in LB.glob("image-build*-status.json"):
         try:
-            act |= set(json.load(open(fp)).get("active", []))
+            doc = json.load(open(fp))
+            if now_ts - float(doc.get("updated") or 0) < 120.0:
+                act |= set(doc.get("active", []))
         except Exception:
             pass
     return act
@@ -52,11 +55,15 @@ def local_active_set() -> set[str]:
 def remote_load() -> tuple[int, int, int]:
     """Return (active_builds_236, pending_sources_ready_236, pending_unstaged_236)."""
     py = r'''
-import glob, json, os
+import glob, json, os, time
 b = "/var/tmp/jiangty9-cwci-state/harbor-intake"
 act = set()
+now_ts = time.time()
 for fp in glob.glob(f"{b}/image-build*-status.json"):
-    try: act |= set(json.load(open(fp)).get("active", []))
+    try:
+        doc = json.load(open(fp))
+        if now_ts - float(doc.get("updated") or 0) < 120.0:
+            act |= set(doc.get("active", []))
     except Exception: pass
 p_ready = p_unstaged = 0
 try:

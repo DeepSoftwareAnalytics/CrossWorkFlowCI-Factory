@@ -81,24 +81,24 @@ def verify_live_docker_image(runner_img: str) -> tuple[bool, str]:
     return True, f"layers={len(layers)},head={chk_app.stdout.strip()[:10]}"
 
 
-def get_live_image_identity(runner_img: str) -> tuple[str, int]:
-    """Return (image_id_64hex, rootfs_layer_count) if live image exists locally, else ('', 0)."""
+def get_live_image_identity(runner_img: str) -> tuple[str, list[str]]:
+    """Return (image_id_64hex, rootfs_diff_ids) if live image exists locally, else ('', [])."""
     insp = subprocess.run(["docker", "image", "inspect", runner_img], capture_output=True, text=True, timeout=30)
     if insp.returncode != 0:
-        return "", 0
+        return "", []
     try:
         meta = json.loads(insp.stdout)[0]
         iid = str(meta.get("Id") or "").strip()
         if iid.startswith("sha256:"):
             iid = iid.split(":", 1)[1]
-        layers = (meta.get("RootFS") or {}).get("Layers") or []
-        return iid, len(layers)
+        layers = [str(x).strip().lower() for x in ((meta.get("RootFS") or {}).get("Layers") or []) if x]
+        return iid, layers
     except Exception:
-        return "", 0
+        return "", []
 
 
-def verify_local_tar_deep(p: Path, runner_img: str = "", expected_id_hex: str = "", expected_layers: int = 0) -> tuple[bool, str]:
-    """Gate 3: Full local `.tar.gz` validation + exact Docker Image ID / RepoTag / Layer count match BEFORE uploading."""
+def verify_local_tar_deep(p: Path, runner_img: str = "", expected_id_hex: str = "", expected_diff_ids: list[str] | None = None) -> tuple[bool, str]:
+    """Gate 3: Full local `.tar.gz` validation + exact RootFS diff_ids / Image ID / RepoTag / Layer blobs match BEFORE uploading."""
     if not p.is_file() or p.stat().st_size < MIN_BYTES:
         return False, "missing_or_under_20MB"
     if subprocess.run(["gzip", "-t", str(p)], capture_output=True, timeout=1800).returncode != 0:
@@ -123,10 +123,23 @@ def verify_local_tar_deep(p: Path, runner_img: str = "", expected_id_hex: str = 
             return False, f"missing_config_or_empty_layers(cfg={cfg})"
         if runner_img and rtags and runner_img not in rtags:
             return False, f"repotag_mismatch(expected={runner_img},got={rtags})"
-        if expected_id_hex and expected_id_hex not in cfg:
-            return False, f"image_id_mismatch(expected={expected_id_hex[:12]},cfg={cfg})"
-        if expected_layers > 0 and len(layers) != expected_layers:
-            return False, f"layer_count_mismatch(expected={expected_layers},got={len(layers)})"
+        if expected_diff_ids:
+            if len(layers) != len(expected_diff_ids):
+                return False, f"layer_count_mismatch(expected={len(expected_diff_ids)},got={len(layers)})"
+            cfg_res = subprocess.run(["tar", "-zxOf", str(p), cfg], capture_output=True, text=True, timeout=600)
+            if cfg_res.returncode != 0 or not cfg_res.stdout.strip():
+                return False, "config_blob_extract_failed"
+            cfg_doc = json.loads(cfg_res.stdout)
+            tar_diff_ids = [str(x).strip().lower() for x in ((cfg_doc.get("rootfs") or {}).get("diff_ids") or []) if x]
+            if tar_diff_ids != expected_diff_ids:
+                return False, f"rootfs_diff_ids_mismatch(expected={len(expected_diff_ids)},got={len(tar_diff_ids)})"
+        elif expected_id_hex and expected_id_hex not in cfg:
+            idx_ok = False
+            if "index.json" in members:
+                idx_res = subprocess.run(["tar", "-zxOf", str(p), "index.json"], capture_output=True, text=True, timeout=300)
+                idx_ok = idx_res.returncode == 0 and expected_id_hex in idx_res.stdout
+            if not idx_ok:
+                return False, f"image_id_mismatch(expected={expected_id_hex[:12]},cfg={cfg})"
         missing_layers = [ly for ly in layers if ly not in members]
         if missing_layers:
             return False, f"missing_{len(missing_layers)}_layer_blobs"
@@ -135,14 +148,14 @@ def verify_local_tar_deep(p: Path, runner_img: str = "", expected_id_hex: str = 
     return True, f"layers={len(layers)},cfg={cfg[:24]}"
 
 
-def remote_valid_cmd(path_str: str, expected_sha: str = "", runner_img: str = "", expected_id_hex: str = "") -> str:
+def remote_valid_cmd(path_str: str, expected_sha: str = "", runner_img: str = "", expected_layer_cnt: int = 0) -> str:
     q = shlex.quote(path_str)
     sha_part = f' && [ "$(sha256sum {q} | cut -d" " -f1)" = {shlex.quote(expected_sha)} ]' if expected_sha else ""
     py_chk = (
         "import json,sys; m=json.load(sys.stdin); "
         "assert m and m[0].get('Config') and m[0].get('Layers'); "
         f"rt=m[0].get('RepoTags') or []; assert (not {runner_img!r}) or (not rt) or ({runner_img!r} in rt); "
-        f"assert (not {expected_id_hex!r}) or ({expected_id_hex!r} in str(m[0].get('Config')))"
+        f"assert ({expected_layer_cnt} <= 0) or (len(m[0].get('Layers') or []) == {expected_layer_cnt})"
     )
     return (
         f'[ -f {q} ] && [ "$(stat -c %s {q})" -ge {MIN_BYTES} ]{sha_part} '
@@ -196,11 +209,11 @@ def sync_once() -> None:
         has_local_tar, loc_detail = verify_local_tar_deep(local_tar, runner_img, live_id_hex, live_layers)
         expected_sha = sha256_file(local_tar) if has_local_tar else ""
 
-        chk = subprocess.run(["ssh", *SSH_OPTS, REMOTE_HOST, remote_valid_cmd(remote_tar, expected_sha, runner_img, live_id_hex)], capture_output=True, timeout=1800)
+        chk = subprocess.run(["ssh", *SSH_OPTS, REMOTE_HOST, remote_valid_cmd(remote_tar, expected_sha, runner_img, len(live_layers))], capture_output=True, timeout=1800)
         if chk.returncode != 0:
             if not has_docker and not has_local_tar:
                 # Built on the peer server; only mark done if remote already has a valid copy matching RepoTags
-                chk_peer = subprocess.run(["ssh", *SSH_OPTS, REMOTE_HOST, remote_valid_cmd(remote_tar, "", runner_img, "")], capture_output=True, timeout=1800)
+                chk_peer = subprocess.run(["ssh", *SSH_OPTS, REMOTE_HOST, remote_valid_cmd(remote_tar, "", runner_img, 0)], capture_output=True, timeout=1800)
                 if chk_peer.returncode == 0:
                     done.add(tname)
                     save_done(done)
@@ -239,7 +252,7 @@ def sync_once() -> None:
                 print(f"[archive156-{HOST_TAG}] transfer failed rc={rc} for {tname}", flush=True)
                 continue
             v = subprocess.run(
-                ["ssh", *SSH_OPTS, REMOTE_HOST, f"{remote_valid_cmd(remote_tmp, expected_sha, runner_img, live_id_hex)} && mv -f {shlex.quote(remote_tmp)} {shlex.quote(remote_tar)}"],
+                ["ssh", *SSH_OPTS, REMOTE_HOST, f"{remote_valid_cmd(remote_tmp, expected_sha, runner_img, len(live_layers))} && mv -f {shlex.quote(remote_tmp)} {shlex.quote(remote_tar)}"],
                 capture_output=True,
                 timeout=1800,
             )
