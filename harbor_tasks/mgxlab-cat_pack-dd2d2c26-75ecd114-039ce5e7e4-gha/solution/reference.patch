@@ -1,0 +1,602 @@
+diff --git a/CAT_pack/about.py b/CAT_pack7/about.py
+similarity index 85%
+rename from CAT_pack/about.py
+rename to CAT_pack7/about.py
+index 1a526e7..d575b9b 100644
+--- a/CAT_pack/about.py
++++ b/CAT_pack7/about.py
+@@ -3,5 +3,5 @@
+ __authors__ = [
+         "F. A. Bastiaan von Meijenfeldt", "Nikos Pappas", "Ernestina Hauptfeld"
+         ]
+-__version__ = "6.1beta"
++__version__ = "7.0.0alpha"
+ __date__ = "20 October, 2025"
+diff --git a/CAT_pack7/classification.py b/CAT_pack7/classification.py
+index d25ec44..80bdefa 100644
+--- a/CAT_pack7/classification.py
++++ b/CAT_pack7/classification.py
+@@ -54,7 +54,7 @@ class ClassificationEngine:
+             return np.bincount(ORF2contig_or_bin[ORF_mask], minlength=n_entities)
+ 
+         n_ORFs_with_hits = count_per_entity(ORF_has_hits)
+-        n_ORFs_with_taxid = count_per_entity(LCA_per_ORF != tax.NO_TAXID)
++        n_ORFs_with_taxid = count_per_entity(LCA_per_ORF != tax.ORF.NO_TAXID)
+         n_assignments = np.diff(assignment_starts)
+ 
+         # DEVNOTE: For in the devdocs. np.select picks the first matching condition
+@@ -87,8 +87,8 @@ class ClassificationEngine:
+         n_ORFs = len(ORF_names)
+ 
+         ORF2alignment_index = np.fromiter(
+-            (alignment.orf_index.get(ORF, ClassificationStatus.ORF.NO_HIT) for ORF in ORF_names), dtype=np.int64, count=n_ORFs)
+-        ORF_has_hits = ORF2alignment_index != ClassificationStatus.ORF.NO_HIT
++            (alignment.orf_index.get(ORF, tax.ORF.NO_HIT) for ORF in ORF_names), dtype=np.int64, count=n_ORFs)
++        ORF_has_hits = ORF2alignment_index != tax.ORF.NO_HIT
+ 
+         alignment_indices = ORF2alignment_index[ORF_has_hits]
+         hits_start = alignment.orf_offsets[alignment_indices]
+@@ -125,7 +125,7 @@ class ClassificationEngine:
+                 alignment.orf_offsets, hit_taxids
+             )
+ 
+-        LCA_per_ORF = np.full(n_ORFs, tax.NO_TAXID, dtype=np.int32)
++        LCA_per_ORF = np.full(n_ORFs, tax.ORF.NO_TAXID, dtype=np.int32)
+         LCA_per_ORF[ORF_has_hits] = alignment_ORF_LCAs[alignment_indices]
+ 
+         n_hits_per_ORF = np.zeros(n_ORFs, dtype=np.int64)
+diff --git a/CAT_pack7/cli.py b/CAT_pack7/cli.py
+index 59f12aa..11e24e2 100644
+--- a/CAT_pack7/cli.py
++++ b/CAT_pack7/cli.py
+@@ -1,4 +1,5 @@
+ #!/usr/bin/env python3
++import pprint
+ import shlex
+ import sys
+ from contextlib import nullcontext
+@@ -6,12 +7,12 @@ from decimal import Decimal
+ from functools import partial
+ from pathlib import Path
+ from typing import Annotated
+-import pprint
+ 
+ import typer
+ from rich.console import Console, Group
+ from rich.live import Live
+ from rich.panel import Panel
++from rich.pretty import Pretty
+ from rich.progress import (
+     Progress, ProgressColumn, BarColumn, DownloadColumn, TaskProgressColumn,
+     TextColumn, TimeElapsedColumn, TimeRemainingColumn, TransferSpeedColumn,
+@@ -20,13 +21,14 @@ from rich.table import Table
+ from rich.text import Text
+ from typer import Option
+ 
++from . import about
+ from .cli_options import (
+     DiamondPathOption, diamond_options, execution_options, mmseqs_options, memory_options, with_option_groups,
+ )
+ from .config.options import BatOptions, CatOptions, ExecutionOptions, DiamondOptions, MMseqsOptions, PrepareOptions, \
+     MemoryOptions, DownloadOptions, RatModes, RatOptions
+ from .config.validation import get_file_names, make_prefix
+-from .pipeline import run_annotation, build_plan, Status, run_prepare, run_download
++from .pipeline import run_annotation, build_plan, Status, run_prepare, run_download, run_rat
+ from .utils.errors import CatError, show_error
+ from .utils.logging import init_logging
+ 
+@@ -119,13 +121,13 @@ def update_progress(progress, tasks, step, status, completed=0, total=None):
+             progress.update(task_id,status=status,refresh=True)
+ 
+ 
+-def argument_print(arguments, tool):
++def argument_print(arguments, tool, log):
+     all_arguments = Text(pprint.pp(arguments))
+     
+     content = Group(
+         Text("Supplied command", style="bold"),
+         Text(f"$ {shlex.join(sys.argv)}", style="cyan"),
+-        Text(), info
++        Text()
+     )
+     log.info(f"Command supplied: $ {shlex.join(sys.argv)}")
+     log.info(f"{arguments!r}")
+@@ -678,34 +680,110 @@ def rat(contigs_fasta: Annotated[
+             Path, Option("--contigs_fasta", "-c" ,
+                    help="Contigs fasta file", metavar="<FILE[.gz|.bz2]>")
+         ],
+-        taxonomy_folder: Annotated[RatOptions.mode, Option("--taxonomy_folder", "-t" ,
+-                         help="Directory that contains taxonomy files.", metavar="<DIR>")],
++        database: Annotated[Path, Option("--taxonomy_folder", "-t" ,
++                         help="Directory that contains database and taxonomy files", metavar="<DIR>")],
+         mode: Annotated[RatModes,
+                         Option("--mode", "-m", help="Classification mode")],
+-        read_file: Annotated[list[Path], Option("--read_file", "-r",
+-                                    help="""Path to (paired-end) read file. Use --read_file path/to/read_file_1 --read_file path/to/read_file_2 to supply two files for paired-end reads""")] = None,
+-        bam_file: Annotated[list[Path],
+-        Option("--bam_file", "-b", help="Path to sorted mapping file.")] = None,
++        output_prefix: Annotated[
++            Path,
++            Option("--output-prefix", "--out_prefix", "-o", metavar="<prefix>", help="Prefix for output files.")
++        ] = RatOptions.output_prefix,
++        read_file: Annotated[tuple[Path], Option("--read_file", "-r",
++                                    help="""Path to (paired-end) read file. Use --read_file path/to/read_file_1 --read_file path/to/read_file_2 to supply two files for paired-end reads""", metavar="<FILE[.gz|.bz2]>")] = RatOptions.read_file,
++        bam_file: Annotated[tuple[Path],
++        Option("--bam_file", "-b", help="Path to sorted mapping file.", metavar="<FILE[.gz|.bz2]>")] = RatOptions.bam_file,
+         alignment_unmapped: Annotated[Path,
+             Option("--alignment_unmapped",
+                    help="Path to alignment file of reads and contigs "
+-                        "that could not be classified by CAT/BAT.")] = None,
+-        bin_fasta_or_folder: Annotated[Path, Option("--bin_fasta", "-b", "--bin-folder", help="Bin fasta file or directory containing bins.", metavar="<FILE[.gz|.bz2]|DIR>")] = None,
+-        bin_suffix: Annotated[str, Option("--bin_suffix", "-s", help="Suffix of bins in bin directory")] = ".fna",
+-        contigs2classification: Annotated[Path, Option("--c2c", help="Path to contign2classification file.")] = None,
+-        bin2classification: Annotated[Path, Option("--b2c", help="Path to bin2classification file.")] = None,
+-        read2classification: Annotated[bool, Option("--read2classification", help="Includes read classification step.")] = None,
+-        unmapped2classification: Annotated[Path, Option("--u2c", help="Path to unmapped2classification file.")] = None,
+-        # mapping_quality: Annotated[Path, Option("", help="")] = None,
+-        # path_to_bwa: Annotated[Path, Option("", help="")] = None,
+-        # path_to_samtools: Annotated[Path, Option("", help="")] = None,
+-
+-
++                        "that could not be classified by CAT/BAT.", metavar="<FILE[.gz|.bz2]>")] = RatOptions.alignment_unmapped,
++        bin_fasta_or_folder: Annotated[
++            Path, Option("--bin_fasta", "-b", "--bin-folder", help="Bin fasta file or directory containing bins.", metavar="<FILE[.gz|.bz2]|DIR>")] = RatOptions.bin_fasta_or_folder,
++        bin_suffix: Annotated[
++            str, Option("--bin_suffix", "-s", help="Suffix of bins in bin directory")] = RatOptions.bin_suffix,
++        contigs2classification: Annotated[
++            Path, Option("--c2c", help="Path to contign2classification file.", metavar="<FILE[.gz|.bz2]>")] = RatOptions.contigs2classification,
++        bin2classification: Annotated[
++            Path, Option("--b2c", help="Path to bin2classification file.", metavar="<FILE[.gz|.bz2]>")] = RatOptions.bin2classification,
++        read2classification: Annotated[
++            bool, Option("--read2classification", help="Includes read classification step.")] = RatOptions.read2classification,
++        unmapped2classification: Annotated[
++            Path, Option("--u2c", help="Path to unmapped2classification file.", metavar="<FILE[.gz|.bz2]>")] = RatOptions.unmapped2classification,
++        mapping_quality: Annotated[
++            int, Option("--mapping_quality", help="Minimum mapping quality phred score")] = RatOptions.mapping_quality,
++        # TODO: Look into the use of bwa mem 2 as well
++        path_to_bwa: Annotated[
++            Path, Option("--path_to_bwa", help="Path to bwa binaries. Supply if RAT cannot find bwa.", metavar="<EXC>")] = RatOptions.path_to_bwa,
++        path_to_samtools: Annotated[
++            Path, Option("--path_to_samtools", help="Path to Samtools binaries. Supply if RAT cannot find Samtools.", metavar="<EXC>")] = RatOptions.path_to_samtools,
+         *, execution: ExecutionOptions,
+         diamond: DiamondOptions,
+         mmseqs: MMseqsOptions,
+         memory: MemoryOptions):
+     """Read Annotation Tool"""
+-    var = contigs_fasta, taxonomy_folder, mode, read_file
+-    pass
++
++    arguments = RatOptions(
++        contigs_fasta=contigs_fasta,
++        database=database,
++        mode=mode,
++        output_prefix=output_prefix,
++        read_file=read_file,
++        bam_file=bam_file,
++        alignment_unmapped=alignment_unmapped,
++        bin_fasta_or_folder=bin_fasta_or_folder,
++        bin_suffix=bin_suffix,
++        contigs2classification=contigs2classification,
++        bin2classification=bin2classification,
++        read2classification=read2classification,
++        unmapped2classification=unmapped2classification,
++        mapping_quality=mapping_quality,
++        path_to_bwa=path_to_bwa,
++        path_to_samtools=path_to_samtools,
++        diamond=diamond,
++        mmseqs=mmseqs,
++        memory=memory,
++        threads=execution.threads,
++        quiet=execution.quiet,
++        verbose=execution.verbose,
++        debug=execution.debug,
++        # TODO add CAT/BAT specific arguments
++    )
++
++    log = init_logging(arguments.debug, quiet=arguments.quiet,
++                       console=console)
++    log.info("Loaded all arguments")
++
++    content = [Text(f"CAT_pack v{about.__version__}\n", style='underline'),
++        Text("Running command", style="bold"),
++        Text(f"$ {shlex.join(sys.argv)}", style="cyan")]
++
++    if arguments.debug:
++        content.extend([Pretty(arguments)])
++    log.info(f"Running command: $ {shlex.join(sys.argv)}")
++    log.info(f"{arguments!r}")
++
++    if not arguments.quiet: console.print(Panel(Group(*content), title=f"RAT"))
++
++    progress, tasks = make_progress(
++        [step.name for step in build_plan(arguments)],
++    )
++    progress.disable = arguments.quiet
++    report = partial(update_progress, progress, tasks)
++    try:
++        with progress:
++            outputs = run_rat(arguments, report)
++    except KeyboardInterrupt:
++        console.print("\nRun cancelled :(")
++        raise typer.Exit(code=130)
++
++    except CatError as error:
++        show_error(error, console)
++        raise typer.Exit(code=1)
++
++    except Exception:
++        log.exception("Unexpected error", exc_info=False)
++        log.error("Check the run log or use --debug for a full traceback")
++        if arguments.debug:
++            console.print_exception(show_locals=True)  # TODO: before release back to False
++        raise typer.Exit(code=1)
++
+ 
+diff --git a/CAT_pack7/config/options.py b/CAT_pack7/config/options.py
+index 17a315f..fd69763 100644
+--- a/CAT_pack7/config/options.py
++++ b/CAT_pack7/config/options.py
+@@ -66,6 +66,8 @@ class AnnotationOptions(ExecutionOptions):
+         return self.log_file if self.log_file is not None else Path(f"{self.output_prefix}.log")
+ 
+ 
++
++
+ @dataclass(frozen=True, kw_only=True)
+ class CatOptions(AnnotationOptions):
+     contigs: Path
+@@ -80,6 +82,29 @@ class BatOptions(AnnotationOptions):
+     output_prefix: Path = Path("out.BAT")
+     no_stars: bool = False
+ 
++class RatModes(str, Enum):
++    MCR = "mcr"
++    CR = "cr"
++    MR = "mr"
++
++@dataclass(frozen=True, kw_only=True)
++class RatOptions(AnnotationOptions):
++    contigs_fasta: Path
++    mode: RatModes
++    output_prefix: Path = Path("out.RAT")
++    read_file: tuple[Path, ...] | None = None
++    bam_file: tuple[Path, ...] | None = None
++    alignment_unmapped: Path | None = None
++    bin_fasta_or_folder: Path | None = None
++    bin_suffix: str = ".fna"
++    contigs2classification: Path | None = None
++    bin2classification: Path | None = None
++    read2classification: bool = False
++    unmapped2classification: Path | None = None
++    mapping_quality: int = 2
++    path_to_bwa: Path = 'bwa'
++    path_to_samtools: Path = 'samtools'
++
+ 
+ @dataclass(frozen=True, kw_only=True)
+ class PrepareOptions(ExecutionOptions):
+@@ -101,11 +126,3 @@ class DownloadOptions(ExecutionOptions):
+     no_log: bool = False
+ 
+ 
+-class RatModes(str, Enum):
+-    MCR = "mcr"
+-    CR = "cr"
+-    MR = "mr"
+-
+-@dataclass(frozen=True, kw_only=True)
+-class RatOptions():
+-    mode = RatModes
+\ No newline at end of file
+diff --git a/CAT_pack7/config/settings.py b/CAT_pack7/config/settings.py
+index 2d7b899..f2eba83 100644
+--- a/CAT_pack7/config/settings.py
++++ b/CAT_pack7/config/settings.py
+@@ -143,6 +143,24 @@ class BatSettings(ExecutionSettings, ClassificationSettings):
+     no_stars: bool
+ 
+ 
++@dataclass(frozen=True)
++class RatFiles:
++    contigs_fasta: Path
++    read_files: tuple[Path, ...]
++    bam_files: tuple[Path, ...]
++    bin_paths: tuple[Path, ...]
++    bin2contigs: dict[str, list[str]]
++    contigs2classification: Path | None
++    bin2classification: Path | None
++    unmapped2classification: Path | None
++    unclassified_fasta: Path | None
++    alignment_unmapped: Path | None
++    contig_abundance: Path
++    complete_abundance: Path
++    bin_abundance: Path | None
++    read_classification: Path | None
++
++
+ # Database preparation settings and outputs.
+ @dataclass(frozen=True)
+ class DiamondPrepareSettings:
+@@ -161,7 +179,7 @@ class DiamondPrepareSettings:
+         ]
+         if not self.verbose:
+             command.append("--quiet")
+-        return command
++        return [str(arg) for arg in command if arg != ""]
+ 
+ 
+ @dataclass(frozen=True)
+diff --git a/CAT_pack7/config/validation.py b/CAT_pack7/config/validation.py
+index af32846..995a9e6 100644
+--- a/CAT_pack7/config/validation.py
++++ b/CAT_pack7/config/validation.py
+@@ -7,12 +7,12 @@ from decimal import Decimal
+ from pathlib import Path
+ 
+ from .options import AlignerName, BatOptions, CatOptions, ExecutionOptions, DiamondOptions, PrepareOptions, \
+-    MemoryOptions, DownloadOptions
++    MemoryOptions, DownloadOptions, RatOptions
+ from .settings import (
+     BatFiles, BatSettings, CatFiles, CatSettings, ClassificationSettings, DatabaseFiles, DiamondParameters,
+     DiamondPrepareSettings, DiamondSettings, ExecutionSettings, MMseqsPrepareSettings,
+     PrepareOutputs, PrepareSettings, TaxonomyFiles, MemorySettings,
+-    DownloadFile, DownloadOutputs, DownloadSettings, NRUrls, GTDBUrls, GTDBDownloadOutputs,
++    DownloadFile, DownloadOutputs, DownloadSettings, NRUrls, GTDBUrls, GTDBDownloadOutputs, RatFiles,
+ )
+ from ..io.parsers import BinParser
+ from ..utils.check import (
+@@ -382,6 +382,10 @@ def validate_cat(args: CatOptions | BatOptions) -> CatSettings | BatSettings:
+         raise TypeError(f"Hmmm, that type of options I don't know yet")
+ 
+ 
++def validate_rat_files(args: RatOptions) -> RatFiles:
++    checks = ValErrorCollector()
++
++
+ def get_validated_settings(args: CatOptions | BatOptions | PrepareOptions) -> CatSettings | BatSettings | PrepareSettings:
+     if isinstance(args, (CatOptions, BatOptions)):
+         log.debug(f"Starting validation on CatOptions or BatOptions")
+diff --git a/CAT_pack7/io/reference_mapping.py b/CAT_pack7/io/reference_mapping.py
+index f89c6f9..daa98ef 100644
+--- a/CAT_pack7/io/reference_mapping.py
++++ b/CAT_pack7/io/reference_mapping.py
+@@ -16,7 +16,7 @@ MAX_FILTER_BYTES = 256 * 1024**2
+ _hit_filter = None
+ _hit_mask = 0
+ 
+-
++# DEVNOTE: Multiple fastaid2LCAtaxid files? Could speed up parallel loading
+ def read_fastaid2LCAtaxid(fastaid2LCAtaxid_file: Path, all_hits: set[str], workers: int = 1) -> dict[str, str]:
+     log.info(f"Loading file {fastaid2LCAtaxid_file}.")
+     workers = min(workers, MAX_WORKERS)
+diff --git a/CAT_pack7/io/writers.py b/CAT_pack7/io/writers.py
+index 82198b5..be21090 100644
+--- a/CAT_pack7/io/writers.py
++++ b/CAT_pack7/io/writers.py
+@@ -4,7 +4,7 @@ from typing import TextIO
+ 
+ from .parsers import format_bitscore
+ from ..results import Classification, ClassificationStatus, Lineage
+-from ..tax import Taxonomy
++from ..tax import Taxonomy, ORF
+ 
+ 
+ class ClassificationWriter:
+@@ -85,12 +85,12 @@ class ClassificationWriter:
+             prefix += f"\t{result.entities[entity]}"
+ 
+         row = int(result.orf_row[orf])
+-        if row == ClassificationStatus.ORF.NO_HIT:
++        if row == ORF.NO_HIT:
+             self.orf_out.write(f"{prefix}\tORF has no hit to database\n")
+             return
+ 
+         taxid = int(result.orf_lca[orf])
+-        if taxid == ClassificationStatus.ORF.NO_TAXID:
++        if taxid == ORF.NO_TAXID:
+             hits = ";".join(result.alignment.hit_names_of(row))
+             lineage = f"no taxid found ({hits})"
+         else:
+diff --git a/CAT_pack7/pipeline.py b/CAT_pack7/pipeline.py
+index 1b7a2b8..3f7413e 100644
+--- a/CAT_pack7/pipeline.py
++++ b/CAT_pack7/pipeline.py
+@@ -11,7 +11,7 @@ from CAT_pack7.io.download import (
+ )
+ from . import tax
+ from .classification import ClassificationEngine
+-from .config.options import BatOptions, CatOptions, PrepareOptions, DownloadOptions
++from .config.options import BatOptions, CatOptions, PrepareOptions, DownloadOptions, RatOptions
+ from .config.settings import BatFiles, BatSettings, CatFiles, CatSettings, DiamondSettings, DownloadOutputs
+ from .config.validation import check_orfs_match_contigs, get_file_names, get_validated_settings, make_prefix, \
+     validate_prepare, validate_download, get_download_file_names
+@@ -45,7 +45,7 @@ class Step:
+         return self.name
+ 
+ 
+-def build_plan(args: CatOptions | BatOptions | PrepareOptions | DownloadOptions, files=None) -> list[Step]:
++def build_plan(args: CatOptions | BatOptions | RatOptions | PrepareOptions | DownloadOptions, files=None) -> list[Step]:
+     if type(args) == PrepareOptions:
+         return [
+             Step("Input validation"),
+@@ -68,6 +68,64 @@ def build_plan(args: CatOptions | BatOptions | PrepareOptions | DownloadOptions,
+             Step("Alignment", supplied=args.alignment is not None),
+             Step("Classify"),
+         ]
++    if isinstance(args, RatOptions):
++        mode = args.mode.value
++        direct_classification = "r" in mode
++        needs_alignment = (
++                direct_classification
++                and args.unmapped2classification is None
++        )
++        needs_sequences = (
++                needs_alignment
++                and args.alignment_unmapped is None
++        )
++
++        return [
++            Step("Input validation"),
++            Step("Read mapping", supplied=bool(args.bam_file)),
++
++            *([
++                  Step(
++                      "Classify contigs",
++                      supplied=args.contigs2classification is not None,
++                  ),
++              ] if "c" in mode else []),
++
++            *([
++                  Step(
++                      "Classify bins",
++                      supplied=args.bin2classification is not None,
++                  ),
++              ] if "m" in mode else []),
++
++            Step("Process mappings"),
++
++            *([
++                  Step("Extract unclassified sequences"),
++              ] if needs_sequences else []),
++
++            *([
++                  Step(
++                      "Align unclassified sequences",
++                      supplied=args.alignment_unmapped is not None,
++                  ),
++              ] if needs_alignment else []),
++
++            *([
++                  Step(
++                      "Classify unclassified sequences",
++                      supplied=args.unmapped2classification is not None,
++                  ),
++              ] if direct_classification else []),
++
++            Step("Calculate abundances"),
++
++            *([
++                  Step("Assign read classifications"),
++              ] if args.read2classification else []),
++
++            Step("Write reports"),
++        ]
+     if isinstance(args, DownloadOptions):
+         return [
+             Step("Input validation"),
+@@ -78,6 +136,11 @@ def build_plan(args: CatOptions | BatOptions | PrepareOptions | DownloadOptions,
+         ]
+     raise CatError("I haven't figured out how to build that specific plan")
+ 
++
++def run_rat(args: RatOptions, report: Report):
++    return "YES"
++
++
+ def run_annotation(
+     args: CatOptions | BatOptions, report: Report,
+ ) -> dict[str, Path | tuple[int, int, str, Decimal] | list[Step]]:
+@@ -397,3 +460,5 @@ def run_download(
+         raise
+     finally:
+         locks.close()
++
++
+diff --git a/CAT_pack7/results.py b/CAT_pack7/results.py
+index e8b4b2b..3e91377 100644
+--- a/CAT_pack7/results.py
++++ b/CAT_pack7/results.py
+@@ -7,7 +7,6 @@ from .io.parsers import AlignmentInput
+ from .tax import Taxonomy, WeightedLCA
+ 
+ 
+-
+ @dataclass(frozen=True, slots=True)
+ class Lineage:
+     taxids: tuple[str, ...]
+@@ -33,10 +32,6 @@ class ClassificationStatus(IntEnum):
+     NO_TAXIDS = auto()
+     NO_LINEAGE_SUPPORT = auto()
+ 
+-    class ORF(IntEnum):
+-        NO_HIT = auto()
+-        NO_TAXID = auto()
+-
+     @property
+     def reason(self) -> str:
+         return {
+diff --git a/CAT_pack7/tax.py b/CAT_pack7/tax.py
+index f3a367e..6fdc1ee 100644
+--- a/CAT_pack7/tax.py
++++ b/CAT_pack7/tax.py
+@@ -4,6 +4,7 @@ import logging
+ import sys
+ from dataclasses import dataclass
+ from decimal import Decimal
++from enum import IntEnum, auto
+ from pathlib import Path
+ from time import perf_counter
+ from typing import Any, Iterable, Mapping, Sequence
+@@ -15,10 +16,12 @@ from numpy.typing import ArrayLike, NDArray
+ from CAT_pack7.utils.typing import Taxid
+ from .io.reference_mapping import read_fastaid2LCAtaxid
+ from .utils.errors import InputError
+-from .results import ClassificationStatus
+ 
+ log = logging.getLogger("CAT_pack")
+ 
++class ORF(IntEnum):
++    NO_HIT = auto()
++    NO_TAXID = auto()
+ 
+ class Taxonomy:
+     def __init__(
+@@ -30,7 +33,7 @@ class Taxonomy:
+         self.taxid_index: dict[str, int] = taxid_index
+         self.taxids: list[str] = taxids
+         self.no_rank: int = 1
+-        self.no_taxid: int = ClassificationStatus.ORF.NO_TAXID
++        self.no_taxid: int = ORF.NO_TAXID
+         self.prepare_LCA()
+ 
+     @classmethod
+@@ -236,7 +239,7 @@ def sum_bitscores(
+     orf_type: NDArray[np.int64], lca_per_orf: NDArray[np.int32],
+     top_bitscores: NDArray[np.int64], n: int,
+ ) -> NDArray[np.int64]:
+-    taxid_mask = lca_per_orf != ClassificationStatus.ORF.NO_TAXID
++    taxid_mask = lca_per_orf != ORF.NO_TAXID
+     total_bitscore = np.zeros(n, dtype=np.int64)
+     np.add.at(total_bitscore, orf_type[taxid_mask], top_bitscores[taxid_mask])
+     return total_bitscore
+@@ -247,7 +250,7 @@ def sum_taxid_bitscores(
+ ) -> tuple[NDArray[np.int64], NDArray[np.int64], NDArray[np.int64]]:
+     log.info("Starting support expansion.")
+     stage_started: float = perf_counter()
+-    orf_pos = np.flatnonzero(lca_per_orf != ClassificationStatus.ORF.NO_TAXID)
++    orf_pos = np.flatnonzero(lca_per_orf != ORF.NO_TAXID)
+     known_orfs = len(orf_pos)
+ 
+     orf_ids = orf_type[orf_pos]
+diff --git a/tests/test_basic_classification.py b/tests/test_basic_classification.py
+index 5d99a7a..f995e0e 100644
+--- a/tests/test_basic_classification.py
++++ b/tests/test_basic_classification.py
+@@ -6,7 +6,7 @@ import numpy as np
+ from CAT_pack7.classification import ClassificationEngine
+ from CAT_pack7.io.parsers import AlignmentInput
+ from CAT_pack7.results import ClassificationStatus
+-from CAT_pack7.tax import NO_TAXID, Taxonomy
++from CAT_pack7.tax import ORF, Taxonomy
+ 
+ 
+ class BasicClassificationTests(unittest.TestCase):
+@@ -35,7 +35,7 @@ class BasicClassificationTests(unittest.TestCase):
+         result = engine.classify("contig", {"contig": ["contig_1"]}, alignment)
+ 
+         self.assertEqual(result.get_status(0), ClassificationStatus.NO_HITS)
+-        self.assertEqual(result.orf_lca.tolist(), [NO_TAXID])
++        self.assertEqual(result.orf_lca.tolist(), [ORF.NO_TAXID])
+         self.assertEqual(result.orf_n_hits.tolist(), [0])
+         self.assertEqual(list(result.get_assignments(0)), [])
+ 
