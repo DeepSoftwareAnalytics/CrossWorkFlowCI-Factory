@@ -61,7 +61,7 @@ def is_miner_scannable_fast_repo(full_name: str, md: dict) -> bool:
     if not full_name or md.get("fork") or md.get("archived") or md.get("disabled"):
         return False
     stars = int(md.get("stargazers_count") or 0)
-    if stars < 200 or int(md.get("size") or 0) > 200000:
+    if stars < 80 or int(md.get("size") or 0) > 200000:
         return False
     lang_raw = str(md.get("language") or "").strip()
     if lang_raw not in ALLOWED_FAST_CI_LANGS:
@@ -79,6 +79,17 @@ def is_miner_scannable_fast_repo(full_name: str, md: dict) -> bool:
     if miner._GUI_OR_HEAVY_TRAP_META_RE.search(meta_blob):
         return False
     return True
+
+
+def _fine_80_199_star_buckets() -> list[str]:
+    buckets: list[str] = []
+    cur = 199
+    while cur >= 80:
+        step = 2 if cur >= 140 else 1
+        lo = max(80, cur - step + 1)
+        buckets.append(f"{lo}..{cur}")
+        cur = lo - 1
+    return buckets
 
 
 def _fine_200_499_star_buckets() -> list[str]:
@@ -111,7 +122,13 @@ def _fine_ge500_star_buckets() -> list[str]:
 def build_all_queries() -> list[tuple[str, str, str, int]]:
     pushed_cutoff = (datetime.now(timezone.utc).date() - timedelta(days=90)).isoformat()
     out: list[tuple[str, str, str, int]] = []
-    # Phase 0: Untapped 200..499* active fast-CI sweep (499 down to 200 in 2-3 star slices -> ~18,800 fresh repos!)
+    # Phase 0A: Untapped 80..199* active fast-CI sweep (199 down to 80 in 1-2 star slices -> ~30,000+ fresh repos!)
+    b_80_199 = _fine_80_199_star_buckets()
+    for pg in (1, 2):
+        for st in b_80_199:
+            q = f"stars:{st} size:<=180000 fork:false archived:false is:public pushed:>={pushed_cutoff}"
+            out.append((q, "updated", "desc", pg))
+    # Phase 0B: 200..499* active fast-CI sweep
     b_200_499 = _fine_200_499_star_buckets()
     for pg in (1, 2):
         for st in b_200_499:
