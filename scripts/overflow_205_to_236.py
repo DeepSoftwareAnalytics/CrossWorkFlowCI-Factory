@@ -55,7 +55,10 @@ def local_active_set() -> set[str]:
 def remote_load() -> tuple[int, int, int]:
     """Return (active_builds_236, pending_sources_ready_236, pending_unstaged_236)."""
     py = r'''
-import glob, json, os, time
+import glob, json, os, sys, time
+os.environ["HARDCI_STATE_DIR"] = "/var/tmp/jiangty9-cwci-state"
+sys.path.insert(0, "/home/jiangty9/CrossWorkFlowCI-Factory-publish")
+from cwci import packager
 b = "/var/tmp/jiangty9-cwci-state/harbor-intake"
 act = set()
 now_ts = time.time()
@@ -66,19 +69,16 @@ for fp in glob.glob(f"{b}/image-build*-status.json"):
             act |= set(doc.get("active", []))
     except Exception: pass
 p_ready = p_unstaged = 0
-brk = set()
-try:
-    bdoc = json.load(open(f"{b}/blocked-repos.json"))
-    brk = {str(x).casefold() for x in (bdoc.get("block") or [])} | {str(x).casefold() for x in (bdoc.get("blocked") or {})}
-except Exception: pass
+flaky = packager.blocked_repos(packager.STORE.parent)
 seen_p = set()
 for qf in (f"{b}/salvage_build_ready.json", f"{b}/queue.json"):
     try:
         raw = json.load(open(qf))
         rows = raw if isinstance(raw, list) else (raw.get("build_ready") or [])
         for r in rows:
-            pk = (r.get("repository", "").casefold(), r.get("wrong"), r.get("right"))
-            if pk in seen_p or pk[0] in brk:
+            rcf = r.get("repository", "").casefold()
+            pk = (rcf, r.get("wrong"), r.get("right"))
+            if pk in seen_p or flaky.get(rcf) or packager.is_pair_published_in_harbor_tasks(r) or packager._is_slow_build_pool_row(r, False):
                 continue
             seen_p.add(pk)
             d = f"{b}/builds/{r['repository'].replace('/', '__')}/{r['wrong']}..{r['right']}"
@@ -116,7 +116,7 @@ def local_candidates_split(act: set[str]) -> tuple[list[dict], list[dict]]:
             continue
         if packager.is_pair_published_in_harbor_tasks(r) or flaky.get(r["repository"].casefold()):
             continue
-        if packager._is_heavy_compile_repo(r["repository"]):
+        if packager._is_heavy_compile_repo(r["repository"]) or packager._is_slow_build_pool_row(r, False):
             continue
         wfs = (r.get("workflows") or {}).values()
         if not wfs or any(not str(v).startswith(L + "/") or not os.path.isfile(str(v)) for v in wfs):
