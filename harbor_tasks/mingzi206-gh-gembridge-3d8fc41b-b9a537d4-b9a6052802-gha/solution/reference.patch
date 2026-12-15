@@ -1,0 +1,1906 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index f382e0e..61560cc 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -429,5 +429,5 @@ jobs:
+       - name: Run office unit tests & verify.py E2E
+         shell: bash
+         run: |
+-          python -m unittest tests/test_office_ops.py -v
++          python -m unittest discover -s tests -v
+           python verify.py --spawn-temp
+diff --git a/gateway/config.py b/gateway/config.py
+index 4739d64..cbd1a10 100644
+--- a/gateway/config.py
++++ b/gateway/config.py
+@@ -19,7 +19,6 @@ import secrets
+ import shutil
+ import subprocess
+ import threading
+-import time
+ from typing import Any
+ 
+ PACKAGE_DIR = Path(__file__).resolve().parent
+@@ -991,8 +990,7 @@ def find_executable_safe(
+ 
+ 
+ _RG_DISCOVERY_LOCK = threading.Lock()
+-_RG_DISCOVERY_CACHE: dict[tuple[str, str, str, str], tuple[float, str | None]] = {}
+-_RG_NEGATIVE_CACHE_TTL_S = 30.0
++_RG_DISCOVERY_CACHE: dict[tuple[str, ...], str] = {}
+ 
+ 
+ def clear_rg_discovery_cache() -> None:
+@@ -1002,7 +1000,7 @@ def clear_rg_discovery_cache() -> None:
+ 
+ 
+ def _iter_common_rg_fallbacks():
+-    """Lazily yield common local ripgrep (`rg` / `rg.exe`) paths (O(1) fixed paths first, shallow globs only on miss)."""
++    """Yield explicit non-wildcard local ripgrep (`rg` / `rg.exe`) install locations."""
+     home = Path.home()
+     if os.name != "nt":
+         for cand in (
+@@ -1016,7 +1014,6 @@ def _iter_common_rg_fallbacks():
+         return
+ 
+     la = Path(os.environ.get("LOCALAPPDATA") or (home / "AppData/Local"))
+-    ra = Path(os.environ.get("APPDATA") or (home / "AppData/Roaming"))
+     pf = Path(os.environ.get("ProgramFiles") or r"C:\Program Files")
+     pd = Path(os.environ.get("ProgramData") or r"C:\ProgramData")
+     vsc_sub = Path("resources/app/node_modules/@vscode/ripgrep/bin/rg.exe")
+@@ -1024,44 +1021,20 @@ def _iter_common_rg_fallbacks():
+     for fixed in (
+         home / ".local/bin/rg.exe",
+         home / ".cargo/bin/rg.exe",
+-        home / "scoop/shims/rg.exe",
+-        home / "scoop/apps/ripgrep/current/rg.exe",
+-        la / "Microsoft/WinGet/Links/rg.exe",
+         pd / "chocolatey/bin/rg.exe",
+         pf / "ripgrep/rg.exe",
+         pf / "Git/usr/bin/rg.exe",
+         pf / "Git/mingw64/bin/rg.exe",
++        pf / "Microsoft VS Code" / vsc_sub,
++        pf / "Cursor" / vsc_sub,
+         la / "Programs/Git/usr/bin/rg.exe",
+         la / "Programs/Git/mingw64/bin/rg.exe",
+-        ra / "npm/node_modules/@anthropic-ai/claude-code/vendor/ripgrep/x64-win32/rg.exe",
+-        ra / "npm/node_modules/@anthropic-ai/claude-code/vendor/ripgrep/arm64-win32/rg.exe",
+         la / "Programs/Microsoft VS Code" / vsc_sub,
+         la / "Programs/Microsoft VS Code Insiders" / vsc_sub,
+-        pf / "Microsoft VS Code" / vsc_sub,
+         la / "Programs/Cursor" / vsc_sub,
+-        pf / "Cursor" / vsc_sub,
+-        la / "Programs/Windsurf" / vsc_sub,
+-        la / "Programs/orca/resources/ripgrep/win32-x64/rg.exe",
+-        la / "Programs/orca/resources/ripgrep/win32-arm64/rg.exe",
+     ):
+         yield fixed
+ 
+-    for base_dir, pat in (
+-        (la / "Microsoft/WinGet/Packages", "BurntSushi.ripgrep*/*/rg.exe"),
+-        (la / "Microsoft/WinGet/Packages", "BurntSushi.ripgrep*/rg.exe"),
+-        (la / "Programs", "*/resources/ripgrep/*/rg.exe"),
+-        (la / "Programs", "*/resources/app/node_modules/@vscode/ripgrep/bin/rg.exe"),
+-        (la / "AnthropicClaude", "app-*/resources/ripgrep/*/rg.exe"),
+-        (la / "AnthropicClaude", "app-*/resources/rg.exe"),
+-        (pf / "WindowsApps", "OpenAI.Codex_*/app/resources/rg.exe"),
+-    ):
+-        try:
+-            if base_dir.is_dir():
+-                for match in sorted(base_dir.glob(pat), reverse=True)[:4]:
+-                    yield match
+-        except OSError:
+-            continue
+-
+ 
+ def find_real_rg(shim_dir: Path | None = None) -> str | None:
+     """Locate the real ripgrep binary while strictly skipping our own shim_dir/binary."""
+@@ -1070,25 +1043,27 @@ def find_real_rg(shim_dir: Path | None = None) -> str | None:
+         os.environ.get("LAGK_REAL_RG_PATH", ""),
+         os.environ.get("PATH", ""),
+         str(Path.home()),
++        os.environ.get("LOCALAPPDATA", ""),
++        os.environ.get("ProgramFiles", ""),
++        os.environ.get("ProgramData", ""),
+     )
+-    now = time.monotonic()
+     with _RG_DISCOVERY_LOCK:
+-        hit = _RG_DISCOVERY_CACHE.get(cache_key)
+-        if hit is not None:
+-            ts, cached_p = hit
+-            if cached_p is not None:
+-                try:
+-                    if Path(cached_p).is_file():
+-                        return cached_p
+-                except OSError:
+-                    pass
+-            elif (now - ts) < _RG_NEGATIVE_CACHE_TTL_S:
+-                return None
++        cached_p = _RG_DISCOVERY_CACHE.get(cache_key)
++    if cached_p is not None:
++        try:
++            cp = Path(cached_p)
++            if cp.is_file() and not is_link_or_junction(cp) and (os.name == "nt" or os.access(cp, os.X_OK)):
++                return cached_p
++        except OSError:
++            pass
++        with _RG_DISCOVERY_LOCK:
++            _RG_DISCOVERY_CACHE.pop(cache_key, None)
+     resolved = _find_real_rg_uncached(shim_dir)
+-    with _RG_DISCOVERY_LOCK:
+-        if len(_RG_DISCOVERY_CACHE) >= 32:
+-            _RG_DISCOVERY_CACHE.clear()
+-        _RG_DISCOVERY_CACHE[cache_key] = (now, resolved)
++    if resolved is not None:
++        with _RG_DISCOVERY_LOCK:
++            if len(_RG_DISCOVERY_CACHE) >= 32:
++                _RG_DISCOVERY_CACHE.clear()
++            _RG_DISCOVERY_CACHE[cache_key] = resolved
+     return resolved
+ 
+ 
+@@ -1153,8 +1128,15 @@ def _find_real_rg_uncached(shim_dir: Path | None = None) -> str | None:
+ 
+     for fallback in _iter_common_rg_fallbacks():
+         try:
+-            if fallback.is_file() and not _is_shim(fallback):
+-                return str(fallback.resolve())
++            if is_link_or_junction(fallback):
++                continue
++            if not fallback.is_file():
++                continue
++            if os.name != "nt" and not os.access(fallback, os.X_OK):
++                continue
++            if _is_shim(fallback):
++                continue
++            return str(fallback.resolve())
+         except OSError:
+             continue
+     return None
+diff --git a/gateway/context.py b/gateway/context.py
+index afcc8f1..7ef8134 100644
+--- a/gateway/context.py
++++ b/gateway/context.py
+@@ -598,15 +598,31 @@ def _resolve_context_security_profile(
+ 
+ 
+ DEFAULT_LOG_MAX_BYTES = 25 * 1024 * 1024
++_LOG_ROLLOVER_COOLDOWN_SEC = 30.0
+ 
+ 
+ class _WindowsSafeRotatingFileHandler(RotatingFileHandler):
+     """Size-bounded RotatingFileHandler resilient against transient Windows WinError 32 file locks."""
+ 
++    def __init__(self, *args: Any, cooldown_sec: float = _LOG_ROLLOVER_COOLDOWN_SEC, **kwargs: Any) -> None:
++        super().__init__(*args, **kwargs)
++        self._rollover_cooldown_sec = max(0.0, float(cooldown_sec))
++        self._rollover_blocked_until: float = 0.0
++
++    def shouldRollover(self, record: logging.LogRecord) -> int:
++        if self._rollover_blocked_until > 0.0 and time.monotonic() < self._rollover_blocked_until:
++            return 0
++        return super().shouldRollover(record)
++
+     def doRollover(self) -> None:
++        now = time.monotonic()
++        if self._rollover_blocked_until > 0.0 and now < self._rollover_blocked_until:
++            return
+         try:
+             super().doRollover()
++            self._rollover_blocked_until = 0.0
+         except PermissionError:
++            self._rollover_blocked_until = time.monotonic() + self._rollover_cooldown_sec
+             if self.stream is None and not self.delay:
+                 try:
+                     self.stream = self._open()
+@@ -614,8 +630,18 @@ class _WindowsSafeRotatingFileHandler(RotatingFileHandler):
+                     pass
+ 
+ 
+-def _resolve_log_max_bytes() -> int:
+-    raw = os.environ.get("TASK_GATEWAY_LOG_MAX_MB", "").strip()
++def _resolve_log_max_bytes(
++    *,
++    env_file_map: dict[str, str] | None = None,
++    env_overrides: dict[str, str] | None = None,
++) -> int:
++    raw = ""
++    if env_overrides is not None and "TASK_GATEWAY_LOG_MAX_MB" in env_overrides:
++        raw = str(env_overrides.get("TASK_GATEWAY_LOG_MAX_MB") or "").strip()
++    elif env_file_map is not None and "TASK_GATEWAY_LOG_MAX_MB" in env_file_map:
++        raw = str(env_file_map.get("TASK_GATEWAY_LOG_MAX_MB") or "").strip()
++    else:
++        raw = os.environ.get("TASK_GATEWAY_LOG_MAX_MB", "").strip()
+     if raw:
+         try:
+             return max(5, min(100, int(raw))) * 1024 * 1024
+@@ -814,7 +840,21 @@ def init_context(
+         on_update=on_runtime_update,
+     )
+ 
+-    main_log, audit_log_inst, logger_names = _create_isolated_loggers(log_dir, audit_log)
++    log_max_bytes = (
++        _get_int(
++            "TASK_GATEWAY_LOG_MAX_MB",
++            DEFAULT_LOG_MAX_BYTES // (1024 * 1024),
++            5,
++            100,
++        )
++        * 1024
++        * 1024
++    )
++    main_log, audit_log_inst, logger_names = _create_isolated_loggers(
++        log_dir,
++        audit_log,
++        max_bytes=log_max_bytes,
++    )
+     oauth_store = mcp_server.OAuthStore(oauth_db, runtime.get_api_token())
+     notify_hub = mcp_server.MCPNotificationHub(max_global=sse_max_global, max_per_session=sse_max_per_session)
+ 
+diff --git a/gateway/desktop_bridge.py b/gateway/desktop_bridge.py
+index d449523..478dddd 100644
+--- a/gateway/desktop_bridge.py
++++ b/gateway/desktop_bridge.py
+@@ -85,6 +85,15 @@ BLOCKED_OPEN_FILE_EXTENSIONS: frozenset[str] = frozenset(
+         ".cpl",
+         ".inf",
+         ".scf",
++        ".xlsm",
++        ".docm",
++        ".pptm",
++        ".xlam",
++        ".xlsb",
++        ".xltm",
++        ".dotm",
++        ".iqy",
++        ".slk",
+     }
+ )
+ 
+diff --git a/gateway/file_ops.py b/gateway/file_ops.py
+index 3a04dad..29f9048 100644
+--- a/gateway/file_ops.py
++++ b/gateway/file_ops.py
+@@ -9,6 +9,7 @@ from __future__ import annotations
+ 
+ import asyncio
+ import collections
++from collections.abc import Sequence
+ import csv
+ import fnmatch
+ import functools
+@@ -166,7 +167,7 @@ def _normalize_rg_output_line(
+             cand_p = line[: cm.start()]
+             if not cand_p:
+                 continue
+-            disp = _resolve_and_format_rg_path(ctx, cand_p, base_root, root_prefix)
++            disp = _resolve_and_format_rg_path(ctx, cand_p, base_root, root_prefix, path_cache)
+             if disp:
+                 cand_full = Path(cand_p) if Path(cand_p).is_absolute() else (base_root / cand_p)
+                 if cand_full.is_file():
+@@ -174,7 +175,7 @@ def _normalize_rg_output_line(
+         # Fallback if file vanished mid-scan
+         cm_first = re.match(r"^(.+?)-(\d+)-(.*)$", line)
+         if cm_first:
+-            disp = _resolve_and_format_rg_path(ctx, cm_first.group(1), base_root, root_prefix)
++            disp = _resolve_and_format_rg_path(ctx, cm_first.group(1), base_root, root_prefix, path_cache)
+             if disp:
+                 return f"{disp}-{cm_first.group(2)}-{ctx.redact(cm_first.group(3))}"
+     return None
+diff --git a/gateway/jobs_store.py b/gateway/jobs_store.py
+index acd1044..ddbf119 100644
+--- a/gateway/jobs_store.py
++++ b/gateway/jobs_store.py
+@@ -24,15 +24,17 @@ from .security import audit_event
+ 
+ 
+ _SQLITE_LOCK_RETRIES = 3
++_SQLITE_BUSY_TIMEOUT_MS = 2000
+ 
+ 
+-def _connect_jobs_db(ctx: GatewayContext) -> sqlite3.Connection:
+-    """Open a WAL-tuned SQLite connection to `task_jobs.db` with 5000ms busy_timeout."""
++def _connect_jobs_db(ctx: GatewayContext, *, busy_timeout_ms: int = _SQLITE_BUSY_TIMEOUT_MS) -> sqlite3.Connection:
++    """Open a WAL-tuned SQLite connection to `task_jobs.db` with bounded busy_timeout."""
+     ctx.jobs_db.parent.mkdir(parents=True, exist_ok=True)
+-    conn = sqlite3.connect(str(ctx.jobs_db), timeout=10.0)
++    timeout_s = max(1.0, (busy_timeout_ms / 1000.0) + 1.0)
++    conn = sqlite3.connect(str(ctx.jobs_db), timeout=timeout_s)
+     try:
+         conn.row_factory = sqlite3.Row
+-        conn.execute("PRAGMA busy_timeout=5000;")
++        conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)};")
+         conn.execute("PRAGMA synchronous=NORMAL;")
+         conn.execute("PRAGMA temp_store=MEMORY;")
+     except Exception:
+@@ -148,6 +150,10 @@ def _db_exec(
+             conn.commit()
+             return None
+         except sqlite3.OperationalError as exc:
++            try:
++                conn.rollback()
++            except Exception:
++                pass
+             msg = str(exc).lower()
+             if attempt + 1 < _SQLITE_LOCK_RETRIES and ("locked" in msg or "busy" in msg):
+                 time.sleep(0.05 * (attempt + 1))
+diff --git a/gateway/mcp_hub.py b/gateway/mcp_hub.py
+index f029712..d42006d 100644
+--- a/gateway/mcp_hub.py
++++ b/gateway/mcp_hub.py
+@@ -394,6 +394,9 @@ class McpHub:
+         self._reverse_exposed_index: dict[tuple[str, str], str] = {}
+         self._tools_generation: int = 0
+         self._prewarm_inflight: bool = False
++        self._prewarm_task: asyncio.Task[Any] | None = None
++        self._prewarm_attempted_at: dict[str, float] = {}
++        self._prewarm_cooldown_sec: float = 300.0
+         self._runtimes: dict[str, _ServerRuntime] = {}
+         self._hub_jobs: dict[str, _HubJob] = {}
+         self._loop: asyncio.AbstractEventLoop | None = None
+@@ -438,21 +441,55 @@ class McpHub:
+         """Return monotonic counter incremented whenever exposed bridged tools or config change."""
+         return self._tools_generation
+ 
+-    def schedule_background_prewarm(self) -> bool:
+-        """Trigger non-blocking background prewarm on the bound event loop if cold enabled servers exist."""
++    def _eligible_prewarm_servers_locked(self, now: float, cooldown_sec: float) -> list[str]:
++        out: list[str] = []
++        for name, entry in self._servers.items():
++            if not entry.get("enabled", False) or entry.get("cached_tools"):
++                continue
++            last_try = self._prewarm_attempted_at.get(name)
++            if last_try is not None and (now - last_try) < cooldown_sec:
++                continue
++            out.append(name)
++        return out
++
++    def start_background_prewarm(
++        self,
++        *,
++        timeout_sec: float = 12.0,
++        cooldown_sec: float | None = None,
++    ) -> asyncio.Task[dict[str, Any]] | None:
++        """Start a tracked background prewarm task on the running loop for cold enabled servers (lifespan startup)."""
++        eff_cd = self._prewarm_cooldown_sec if cooldown_sec is None else max(0.0, float(cooldown_sec))
++        now = time.monotonic()
+         with self._config_lock:
+             if self._closed or self._prewarm_inflight:
+-                return False
+-            if not any(e.get("enabled", False) and not e.get("cached_tools") for e in self._servers.values()):
+-                return False
+-        loop = self._capture_loop()
+-        if loop is None or loop.is_closed() or not loop.is_running():
+-            return False
++                return None
++            if self._prewarm_task is not None and not self._prewarm_task.done():
++                return self._prewarm_task
++            if not self._eligible_prewarm_servers_locked(now, eff_cd):
++                return None
+         try:
+-            loop.call_soon_threadsafe(lambda: asyncio.ensure_future(self.prewarm_unprobed_servers()))
+-            return True
++            loop = asyncio.get_running_loop()
++            self._loop = loop
+         except RuntimeError:
+-            return False
++            return None
++        task: asyncio.Task[dict[str, Any]] = loop.create_task(
++            self.prewarm_unprobed_servers(timeout_sec=timeout_sec, cooldown_sec=eff_cd),
++            name="mcp-hub-prewarm",
++        )
++        self._prewarm_task = task
++
++        def _cleanup(fut: asyncio.Task[dict[str, Any]]) -> None:
++            if self._prewarm_task is fut:
++                self._prewarm_task = None
++            try:
++                if not fut.cancelled():
++                    fut.exception()
++            except Exception:
++                pass
++
++        task.add_done_callback(_cleanup)
++        return task
+ 
+     def set_on_tools_changed(self, callback: Callable[[], Any] | None) -> None:
+         """Register or clear the callback fired whenever bridged tool metadata changes."""
+@@ -529,6 +566,9 @@ class McpHub:
+         self._exposed_index = index
+         self._reverse_exposed_index = reverse
+         self._tools_generation += 1
++        stale_attempted = [n for n in self._prewarm_attempted_at if n not in self._servers]
++        for n in stale_attempted:
++            self._prewarm_attempted_at.pop(n, None)
+ 
+     def _get_runtime(self, name: str) -> _ServerRuntime:
+         rt = self._runtimes.get(name)
+@@ -1401,12 +1441,9 @@ class McpHub:
+             snapshot = [(n, dict(cfg)) for n, cfg in self._servers.items()]
+             rev_index = dict(self._reverse_exposed_index)
+ 
+-        has_cold_enabled = False
+         for server_name, cfg in snapshot:
+             if not cfg.get("enabled", False):
+                 continue
+-            if not cfg.get("cached_tools"):
+-                has_cold_enabled = True
+             if cfg.get("mode") == "catalog":
+                 has_catalog = True
+                 continue
+@@ -1454,8 +1491,6 @@ class McpHub:
+                     item["annotations"] = ann
+                 tools.append(item)
+ 
+-        if has_cold_enabled:
+-            self.schedule_background_prewarm()
+         if has_catalog:
+             tools.append(
+                 {
+@@ -2006,9 +2041,14 @@ class McpHub:
+             return True
+ 
+     async def close_all(self) -> None:
+-        """Shut down idle reaper and all running bridged child processes cleanly."""
++        """Shut down idle reaper, any prewarm task, and all running bridged child processes cleanly."""
+         self._capture_loop()
+         self._closed = True
++        prewarm = self._prewarm_task
++        self._prewarm_task = None
++        if prewarm is not None and not prewarm.done():
++            prewarm.cancel()
++            await asyncio.gather(prewarm, return_exceptions=True)
+         reaper = self._reaper_task
+         self._reaper_task = None
+         if reaper is not None and not reaper.done():
+@@ -2570,15 +2610,24 @@ class McpHub:
+                 "stderr_tail": rt.get_stderr_tail() if rt else "",
+             }
+ 
+-    async def prewarm_unprobed_servers(self, *, timeout_sec: float = 12.0) -> dict[str, Any]:
+-        """Asynchronously pre-discover tool schemas for any enabled server missing `cached_tools`."""
++    async def prewarm_unprobed_servers(
++        self,
++        *,
++        timeout_sec: float = 12.0,
++        cooldown_sec: float | None = None,
++    ) -> dict[str, Any]:
++        """Asynchronously pre-discover tool schemas for cold enabled servers with per-server cooldown."""
+         self._capture_loop()
++        eff_cd = self._prewarm_cooldown_sec if cooldown_sec is None else max(0.0, float(cooldown_sec))
++        now = time.monotonic()
+         with self._config_lock:
+             if self._closed or self._prewarm_inflight:
+                 return {"ok": True, "prewarmed": 0, "inflight": self._prewarm_inflight}
+-            cold_names = [n for n, e in self._servers.items() if e.get("enabled", False) and not e.get("cached_tools")]
++            cold_names = self._eligible_prewarm_servers_locked(now, eff_cd)
+             if not cold_names:
+                 return {"ok": True, "prewarmed": 0, "skipped_cached": True}
++            for srv_name in cold_names:
++                self._prewarm_attempted_at[srv_name] = now
+             self._prewarm_inflight = True
+         try:
+             return await self.probe_servers(cold_names, concurrency=2, timeout_sec=timeout_sec)
+diff --git a/gateway/mcp_server.py b/gateway/mcp_server.py
+index 9b714ef..6fd20bf 100644
+--- a/gateway/mcp_server.py
++++ b/gateway/mcp_server.py
+@@ -650,13 +650,13 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
+     },
+     {
+         "name": "job_status",
+-        "description": "Poll live streaming status and redacted stdout/stderr of an asynchronous background job. Set wait_sec (up to 25) to long-poll and wake immediately when the job finishes instead of sleeping in shell_exec; pass stdout_offset/stderr_offset for incremental delta logs or compact=true on completed test runs.",
++        "description": "Poll live streaming status and redacted stdout/stderr of an asynchronous background job. Set wait_sec (up to 25 with SSE progress, clamped to 15 on non-streaming JSON-RPC) to long-poll and wake immediately when the job finishes instead of sleeping in shell_exec; pass stdout_offset/stderr_offset for incremental delta logs or compact=true on completed test runs.",
+         "inputSchema": {
+             "type": "object",
+             "properties": {
+                 "job_id": {"type": "string", "description": "Job ID returned by job_submit."},
+                 "tail_chars": {"type": "integer", "minimum": 100, "maximum": 32000, "description": "Optional trailing character window for live logs."},
+-                "wait_sec": {"type": "number", "minimum": 0, "maximum": 25, "default": 0, "description": "Optional long-poll wait in seconds (0..25). Wakes immediately as soon as the job reaches a terminal state."},
++                "wait_sec": {"type": "number", "minimum": 0, "maximum": 25, "default": 0, "description": "Optional long-poll wait in seconds (0..25; clamped to 15 on non-streaming POST /mcp). Wakes immediately as soon as the job reaches a terminal state."},
+                 "stdout_offset": {"type": "integer", "minimum": 0, "description": "Optional character offset to fetch only new stdout delta since the previous poll."},
+                 "stderr_offset": {"type": "integer", "minimum": 0, "description": "Optional character offset to fetch only new stderr delta since the previous poll."},
+                 "compact": {"type": "boolean", "default": False, "description": "When true on a finished job (without offsets), return a compacted high-signal summary of test/build logs."},
+@@ -1062,6 +1062,7 @@ def build_mcp_and_oauth_routes(
+     allow_shell: bool = False,
+     read_only: bool = False,
+     get_runtime_state: Callable[[], dict[str, Any]] | None = None,
++    get_capability_state: Callable[[], dict[str, Any]] | None = None,
+     mcp_hub: Any | None = None,
+     shutdown_event: asyncio.Event | None = None,
+     notification_hub: MCPNotificationHub | None = None,
+@@ -1181,15 +1182,7 @@ def build_mcp_and_oauth_routes(
+             return await check_auth_async(request)
+         return await asyncio.to_thread(check_auth, request)
+ 
+-    def _runtime_state() -> dict[str, Any]:
+-        raw: dict[str, Any] = {}
+-        if get_runtime_state is not None:
+-            try:
+-                res = get_runtime_state()
+-                if isinstance(res, dict):
+-                    raw = res
+-            except Exception:
+-                raw = {}
++    def _normalize_state_dict(raw: dict[str, Any]) -> dict[str, Any]:
+         eff_ws_raw = raw.get("workspace_root", workspace_root)
+         eff_ws = eff_ws_raw if isinstance(eff_ws_raw, Path) else Path(str(eff_ws_raw))
+         eff_pub = str(
+@@ -1225,6 +1218,29 @@ def build_mcp_and_oauth_routes(
+             "is_broad_workspace": bool(raw.get("is_broad_workspace", False)),
+         }
+ 
++    def _runtime_state() -> dict[str, Any]:
++        raw: dict[str, Any] = {}
++        if get_runtime_state is not None:
++            try:
++                res = get_runtime_state()
++                if isinstance(res, dict):
++                    raw = res
++            except Exception:
++                raw = {}
++        return _normalize_state_dict(raw)
++
++    def _capability_state() -> dict[str, Any]:
++        if get_capability_state is None:
++            return _runtime_state()
++        raw: dict[str, Any] = {}
++        try:
++            res = get_capability_state()
++            if isinstance(res, dict):
++                raw = res
++        except Exception:
++            raw = {}
++        return _normalize_state_dict(raw)
++
+     def _hub_cache_token() -> Any:
+         if mcp_hub is None:
+             return None
+@@ -1248,7 +1264,7 @@ def build_mcp_and_oauth_routes(
+             with _tools_cache_lock:
+                 hit = _tools_list_cache.get(cache_key)
+                 if hit is not None:
+-                    return hit
++                    return copy.deepcopy(hit)
+ 
+         defs = [
+             copy.deepcopy(t)
+@@ -1297,15 +1313,15 @@ def build_mcp_and_oauth_routes(
+                         enum_list = td["inputSchema"]["properties"]["tool"]["enum"]
+                         if "shell" not in enum_list:
+                             enum_list.append("shell")
+-                defs.append(json.loads(json.dumps(MCP_SHELL_TOOL_DEFINITION)))
+-                defs.append(json.loads(json.dumps(MCP_PROC_TOOL_DEFINITION)))
++                defs.append(copy.deepcopy(MCP_SHELL_TOOL_DEFINITION))
++                defs.append(copy.deepcopy(MCP_PROC_TOOL_DEFINITION))
+             if eff_desktop:
+-                defs.append(json.loads(json.dumps(MCP_DESKTOP_HANDOFF_TOOL_DEFINITION)))
++                defs.append(copy.deepcopy(MCP_DESKTOP_HANDOFF_TOOL_DEFINITION))
+ 
+         if office_ops.has_office_read_support():
+-            defs.append(json.loads(json.dumps(MCP_OFFICE_READ_TOOL_DEFINITION)))
++            defs.append(copy.deepcopy(MCP_OFFICE_READ_TOOL_DEFINITION))
+         if not eff_ro and office_ops.has_office_write_support():
+-            defs.append(json.loads(json.dumps(MCP_OFFICE_WRITE_TOOL_DEFINITION)))
++            defs.append(copy.deepcopy(MCP_OFFICE_WRITE_TOOL_DEFINITION))
+ 
+         if mcp_hub is not None:
+             list_fn = getattr(mcp_hub, "list_exposed_tools", None)
+@@ -1317,7 +1333,7 @@ def build_mcp_and_oauth_routes(
+                             if not isinstance(btool, dict):
+                                 continue
+                             if btool.get("name") == "mcp_hub_search":
+-                                bcopy = json.loads(json.dumps(btool))
++                                bcopy = copy.deepcopy(btool)
+                                 schema = bcopy.setdefault("inputSchema", {"type": "object", "properties": {}})
+                                 props = schema.setdefault("properties", {})
+                                 if isinstance(props, dict) and "include_schema" not in props:
+@@ -1328,20 +1344,20 @@ def build_mcp_and_oauth_routes(
+                                     }
+                                 defs.append(bcopy)
+                             else:
+-                                defs.append(btool)
++                                defs.append(copy.deepcopy(btool))
+                 except Exception:
+                     pass
+         if cache_key is not None:
+             with _tools_cache_lock:
+                 if len(_tools_list_cache) >= 8:
+                     _tools_list_cache.clear()
+-                _tools_list_cache[cache_key] = defs
++                _tools_list_cache[cache_key] = copy.deepcopy(defs)
+         return defs
+ 
+     def _public_base_url(request: Request) -> str:
+         return _resolve_public_base_url(
+             request,
+-            public_url=str(_runtime_state().get("public_url") or ""),
++            public_url=str(_capability_state().get("public_url") or ""),
+             bind_port=bind_port,
+             trusted_proxy_hops=trusted_proxy_hops,
+         )
+@@ -1421,7 +1437,7 @@ def build_mcp_and_oauth_routes(
+         return {"content": [{"type": "text", "text": _compact_json(payload)}], "isError": True}
+ 
+     async def _call_mcp_tool(orig_request: Request, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+-        state = _runtime_state()
++        state = _capability_state()
+         eff_ro = bool(state["read_only"])
+         eff_shell = bool(state["allow_shell"]) and not eff_ro
+         eff_desktop = bool(state.get("allow_desktop_handoff", False)) and not eff_ro
+@@ -1987,7 +2003,7 @@ def build_mcp_and_oauth_routes(
+         if hub_text:
+             parts.append(hub_text)
+             parts.append(
+-                "Bridged MCP Hub calls >40s auto-promote to background hub_* jobs without cancelling; poll via job_status(wait_sec=25) or pass wait_sec=0 to mcp_hub_call."
++                "Bridged MCP Hub calls >40s auto-promote to background hub_* jobs without cancelling; poll via job_status(wait_sec=15) or pass wait_sec=0 to mcp_hub_call."
+             )
+ 
+         spec_includes = "['tree','git','runtime','ports','hub','memory']" if eff_builtin_memory else "['tree','git','runtime','ports','hub']"
+@@ -2043,7 +2059,7 @@ def build_mcp_and_oauth_routes(
+         else:
+             parts.append(
+                 "Edit with files_patch(verify='...', rollback_on_fail=true) / files_write / files_move / files_delete; "
+-                "roll back via checkpoints_manage; run tools via exec_tool(compact=true) or job_submit/job_status(wait_sec=25)."
++                "roll back via checkpoints_manage; run tools via exec_tool(compact=true) or job_submit(wait_sec=25)/job_status(wait_sec=15)."
+             )
+             if st.get("is_broad_workspace"):
+                 target_lbl = "memory_manage/collab_board" if eff_builtin_memory else "collab_board"
+@@ -2128,7 +2144,7 @@ def build_mcp_and_oauth_routes(
+             return ({"jsonrpc": "2.0", "id": req_id, "result": result} if has_id else None), session_id, neg_ver
+ 
+         if method == "tools/list":
+-            st = _runtime_state()
++            st = _capability_state()
+             eff_defs = _build_effective_tool_defs(st)
+             return ({"jsonrpc": "2.0", "id": req_id, "result": {"tools": eff_defs}} if has_id else None), None, None
+ 
+@@ -2216,7 +2232,7 @@ def build_mcp_and_oauth_routes(
+         if not ok:
+             assert err is not None
+             return _mcp_auth_challenge(request, err)
+-        if _runtime_state().get("setup_required"):
++        if _capability_state().get("setup_required"):
+             audit_event(client_ip(request), "POST", "/mcp", 503, {"reason": "setup_required"})
+             return _no_store_json(
+                 {
+@@ -2565,8 +2581,8 @@ def build_mcp_and_oauth_routes(
+     def _audit_unauth_delete_noop(ip: str) -> None:
+         now = time.monotonic()
+         with _unauth_delete_audit_lock:
+-            last = _unauth_delete_audit_last.get(ip, 0.0)
+-            if now - last < 60.0:
++            last = _unauth_delete_audit_last.get(ip)
++            if last is not None and now - last < 60.0:
+                 return
+             if len(_unauth_delete_audit_last) >= 256:
+                 cutoff = now - 60.0
+@@ -2610,7 +2626,7 @@ def build_mcp_and_oauth_routes(
+         raw_sid = request.headers.get("mcp-session-id", "").strip()
+         existing_sid = raw_sid if _SAFE_SESSION_ID_RE.match(raw_sid) else ""
+         if existing_sid:
+-            _forget_session_client_name(request, existing_sid)
++            _forget_session_by_id(existing_sid)
+             _consume_issued_session(existing_sid)
+         closed = notify_hub.close_session(existing_sid) if existing_sid else 0
+         audit_event(client_ip(request), "DELETE", "/mcp", 200, {"session_id": existing_sid, "closed_streams": closed})
+@@ -2629,13 +2645,13 @@ def build_mcp_and_oauth_routes(
+         audit_event=audit_event,
+         allow_shell=allow_shell,
+         read_only=read_only,
+-        get_runtime_state=_runtime_state,
++        get_runtime_state=_capability_state,
+         tool_count_fn=lambda sh, ro, desk: len(
+             list_effective_tool_names(
+                 allow_shell=sh,
+                 read_only=ro,
+                 allow_desktop_handoff=desk,
+-                builtin_memory=bool(_runtime_state().get("builtin_memory_enabled", True)),
++                builtin_memory=bool(_capability_state().get("builtin_memory_enabled", True)),
+             )
+         ),
+     )
+diff --git a/gateway/office_ops.py b/gateway/office_ops.py
+index c929e77..57d14a9 100644
+--- a/gateway/office_ops.py
++++ b/gateway/office_ops.py
+@@ -25,6 +25,8 @@ import re
+ import secrets
+ import stat
+ from typing import Any, Callable
++import urllib.parse
++import xml.etree.ElementTree as ET
+ import zipfile
+ 
+ DEFAULT_MAX_OUTPUT_CHARS = 32000
+@@ -70,7 +72,12 @@ _DOCX_MAX_TABLE_CELLS = 10_000
+ _DOCX_MAX_OPS = 500
+ _DOCX_MAX_REPLACE_TEXT_GROWTH_CHARS = 2 * 1024 * 1024
+ _EXCEL_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+-_OOXML_EXTERNAL_TARGET_RE = re.compile(rb'targetmode\s*=\s*["\']\s*external\s*["\']', re.IGNORECASE)
++_ALLOWED_OOXML_HYPERLINK_REL_TYPES: frozenset[str] = frozenset(
++    {
++        "http://schemas.openxmlformats.org/officedocument/2006/relationships/hyperlink",
++        "http://purl.oclc.org/ooxml/officedocument/relationships/hyperlink",
++    }
++)
+ _A1_COORD_RE = re.compile(r"^\$?[A-Za-z]{1,3}\$?[1-9][0-9]{0,6}$")
+ 
+ PDF_MAGIC = b"%PDF-"
+@@ -373,6 +380,73 @@ def _classify_xml_stream_chunk(chunk: bytes, *, is_first_chunk: bool) -> bool |
+     return stripped.startswith(b"<")
+ 
+ 
++def _is_safe_external_hyperlink_target(raw_target: str) -> bool:
++    if not raw_target:
++        return False
++    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in raw_target):
++        return False
++    if "\\" in raw_target or raw_target.startswith("//"):
++        return False
++    low = raw_target.lower()
++    if low.startswith("file:"):
++        return False
++    if low.startswith("http://") or low.startswith("https://"):
++        parsed = urllib.parse.urlsplit(raw_target)
++        return parsed.scheme.lower() in ("http", "https") and bool(parsed.hostname)
++    if low.startswith("mailto:"):
++        rest = raw_target[len("mailto:") :]
++        return bool(rest) and not rest.startswith(("/", "\\"))
++    return False
++
++
++def _validate_ooxml_rels(rels_bytes: bytes, ext: str) -> None:
++    try:
++        root = ET.fromstring(rels_bytes)
++    except (ET.ParseError, UnicodeError, ValueError) as exc:
++        raise OfficeValidationError(
++            f"Malformed OOXML relationship XML (.rels) inside {ext} archive: {exc}",
++            hint=f"Verify the {ext} archive has valid OOXML relationship metadata.",
++        ) from exc
++
++    if root.tag.rsplit("}", 1)[-1] != "Relationships":
++        raise OfficeValidationError(
++            f"Invalid OOXML relationship root element inside {ext} archive",
++            hint=f"Verify the {ext} archive has valid OOXML relationship metadata.",
++        )
++
++    for el in root.iter():
++        attrs = {k.rsplit("}", 1)[-1].lower(): v for k, v in el.attrib.items()}
++        rel_type_low = (attrs.get("type") or "").strip().lower()
++        if "vbaproject" in rel_type_low:
++            raise OfficeValidationError(
++                f"Embedded VBA macro relationship/content-type detected inside {ext} archive and blocked for security",
++                hint="Strip macros and save as a clean macro-free .xlsx or .docx file.",
++            )
++        target_mode = (attrs.get("targetmode") or "").strip().lower()
++        raw_target = attrs.get("target") or ""
++        if target_mode in ("", "internal"):
++            if raw_target.strip().lower().startswith("file:") or raw_target.lstrip().startswith("\\\\"):
++                raise OfficeValidationError(
++                    f"Unsafe OOXML relationship target detected inside {ext} archive and blocked for security",
++                    hint="Remove file:// or UNC targets from the document.",
++                )
++            continue
++
++        el_local = el.tag.rsplit("}", 1)[-1]
++        if (
++            target_mode == "external"
++            and el_local == "Relationship"
++            and rel_type_low in _ALLOWED_OOXML_HYPERLINK_REL_TYPES
++            and _is_safe_external_hyperlink_target(raw_target)
++        ):
++            continue
++
++        raise OfficeValidationError(
++            f"External OOXML relationship target (TargetMode='External') detected inside {ext} archive and blocked for security",
++            hint="Remove external templates, links, media, or non-HTTP(S)/mailto targets from the document.",
++        )
++
++
+ def _validate_magic_and_archive(
+     raw: bytes,
+     ext: str,
+@@ -443,6 +517,7 @@ def _validate_magic_and_archive(
+             is_xml: bool | None = True if (is_rels or fname_low.endswith(".xml")) else None
+             first_chunk = True
+             tail = b""
++            rels_chunks: list[bytes] | None = [] if is_rels else None
+             try:
+                 with zf.open(zinfo, "r") as entry_fp:
+                     while True:
+@@ -456,6 +531,8 @@ def _validate_magic_and_archive(
+                                 f"{max_mib} MiB limit (zip bomb blocked)",
+                                 hint="Archive decompression ratio exceeded safety guardrails.",
+                             )
++                        if rels_chunks is not None:
++                            rels_chunks.append(chunk)
+                         if is_xml is None:
+                             is_xml = _classify_xml_stream_chunk(chunk, is_first_chunk=first_chunk)
+                         first_chunk = False
+@@ -471,12 +548,9 @@ def _validate_magic_and_archive(
+                                     f"Embedded VBA macro relationship/content-type detected inside {ext} archive and blocked for security",
+                                     hint="Strip macros and save as a clean macro-free .xlsx or .docx file.",
+                                 )
+-                            if is_rels and _OOXML_EXTERNAL_TARGET_RE.search(probe):
+-                                raise OfficeValidationError(
+-                                    f"External OOXML relationship target (TargetMode='External') detected inside {ext} archive and blocked for security",
+-                                    hint="Remove external links or remote templates from the document.",
+-                                )
+                             tail = probe[-96:]
++                if rels_chunks is not None:
++                    _validate_ooxml_rels(b"".join(rels_chunks), ext)
+             except OfficeError:
+                 raise
+             except Exception as exc:
+@@ -1178,6 +1252,7 @@ def _apply_docx_edits(raw: bytes | None, params: dict[str, Any], *, create_if_mi
+     applied = 0
+     replacements_total = 0
+     replace_growth_chars = 0
++    total_table_cells = 0
+ 
+     for op in ops:
+         act = str(op.get("action") or "").strip().lower()
+@@ -1318,10 +1393,12 @@ def _apply_docx_edits(raw: bytes | None, params: dict[str, Any], *, create_if_mi
+                 raise OfficePayloadTooLargeError(
+                     f"append_table column count ({n_cols}) exceeds limit ({_DOCX_MAX_TABLE_COLS})"
+                 )
+-            if n_rows * n_cols > _DOCX_MAX_TABLE_CELLS:
++            op_cells = n_rows * n_cols
++            if op_cells > _DOCX_MAX_TABLE_CELLS or (total_table_cells + op_cells) > _DOCX_MAX_TABLE_CELLS:
+                 raise OfficePayloadTooLargeError(
+-                    f"append_table total cells ({n_rows * n_cols}) exceeds limit ({_DOCX_MAX_TABLE_CELLS})"
++                    f"append_table total cells ({total_table_cells + op_cells}) exceeds limit ({_DOCX_MAX_TABLE_CELLS})"
+                 )
++            total_table_cells += op_cells
+             tbl = doc.add_table(rows=n_rows, cols=n_cols)
+             for r_i, r_vals in enumerate(rows):
+                 for c_i, val in enumerate(r_vals):
+diff --git a/gateway/security.py b/gateway/security.py
+index 70a490a..b946599 100644
+--- a/gateway/security.py
++++ b/gateway/security.py
+@@ -345,18 +345,24 @@ def _read_tail_utf8_lines(path: Path, limit: int, *, chunk_bytes: int = 65536, m
+         return []
+     chunks: list[bytes] = []
+     scanned = 0
+-    nl_count = 0
+     with path.open("rb") as fh:
+         fh.seek(0, os.SEEK_END)
+         pos = fh.tell()
+-        while pos > 0 and scanned < max_scan_bytes and nl_count <= limit + 1:
++        while pos > 0 and scanned < max_scan_bytes:
+             step = min(chunk_bytes, pos, max_scan_bytes - scanned)
+             pos -= step
+             fh.seek(pos, os.SEEK_SET)
+             data = fh.read(step)
++            if not data:
++                break
+             chunks.append(data)
+             scanned += len(data)
+-            nl_count += data.count(b"\n")
++            raw_lines = b"".join(reversed(chunks)).splitlines()
++            if pos > 0 and raw_lines:
++                raw_lines = raw_lines[1:]
++            non_empty = sum(1 for raw_ln in raw_lines if raw_ln.strip())
++            if non_empty >= limit:
++                break
+     if not chunks:
+         return []
+     all_lines = b"".join(reversed(chunks)).decode("utf-8", errors="replace").splitlines()
+diff --git a/gateway/session_sync.py b/gateway/session_sync.py
+index b761768..d7a972f 100644
+--- a/gateway/session_sync.py
++++ b/gateway/session_sync.py
+@@ -312,7 +312,6 @@ def get_conn() -> sqlite3.Connection:
+     conn = sqlite3.connect(str(DB_PATH), timeout=10.0)
+     try:
+         conn.row_factory = sqlite3.Row
+-        conn.execute("PRAGMA journal_mode=WAL;")
+         conn.execute("PRAGMA busy_timeout=5000;")
+         conn.execute("PRAGMA synchronous=NORMAL;")
+         conn.execute("PRAGMA temp_store=MEMORY;")
+@@ -324,41 +323,46 @@ def get_conn() -> sqlite3.Connection:
+ 
+ def init_db() -> sqlite3.Connection:
+     conn = get_conn()
+-    with conn:
+-        conn.executescript(
+-            """
+-            CREATE TABLE IF NOT EXISTS sessions (
+-                session_id    TEXT PRIMARY KEY,
+-                status        TEXT NOT NULL DEFAULT 'active',
+-                project_dir   TEXT NOT NULL DEFAULT '',
+-                branch        TEXT NOT NULL DEFAULT '',
+-                worktree_path TEXT NOT NULL DEFAULT '',
+-                objective     TEXT NOT NULL DEFAULT '',
+-                summary       TEXT NOT NULL DEFAULT '',
+-                next_step     TEXT NOT NULL DEFAULT '',
+-                blockers      TEXT NOT NULL DEFAULT '',
+-                findings      TEXT NOT NULL DEFAULT '',
+-                last_actor    TEXT NOT NULL DEFAULT '',
+-                created_at    TEXT NOT NULL,
+-                updated_at    TEXT NOT NULL
+-            );
+-
+-            CREATE TABLE IF NOT EXISTS session_events (
+-                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+-                session_id    TEXT NOT NULL,
+-                event_type    TEXT NOT NULL,
+-                actor         TEXT NOT NULL DEFAULT '',
+-                payload_json  TEXT NOT NULL DEFAULT '{}',
+-                created_at    TEXT NOT NULL
+-            );
+-
+-            CREATE INDEX IF NOT EXISTS idx_sessions_status_updated
+-                ON sessions(status, updated_at DESC);
+-
+-            CREATE INDEX IF NOT EXISTS idx_session_events_sid
+-                ON session_events(session_id, id DESC);
+-            """
+-        )
++    try:
++        conn.execute("PRAGMA journal_mode=WAL;")
++        with conn:
++            conn.executescript(
++                """
++                CREATE TABLE IF NOT EXISTS sessions (
++                    session_id    TEXT PRIMARY KEY,
++                    status        TEXT NOT NULL DEFAULT 'active',
++                    project_dir   TEXT NOT NULL DEFAULT '',
++                    branch        TEXT NOT NULL DEFAULT '',
++                    worktree_path TEXT NOT NULL DEFAULT '',
++                    objective     TEXT NOT NULL DEFAULT '',
++                    summary       TEXT NOT NULL DEFAULT '',
++                    next_step     TEXT NOT NULL DEFAULT '',
++                    blockers      TEXT NOT NULL DEFAULT '',
++                    findings      TEXT NOT NULL DEFAULT '',
++                    last_actor    TEXT NOT NULL DEFAULT '',
++                    created_at    TEXT NOT NULL,
++                    updated_at    TEXT NOT NULL
++                );
++
++                CREATE TABLE IF NOT EXISTS session_events (
++                    id            INTEGER PRIMARY KEY AUTOINCREMENT,
++                    session_id    TEXT NOT NULL,
++                    event_type    TEXT NOT NULL,
++                    actor         TEXT NOT NULL DEFAULT '',
++                    payload_json  TEXT NOT NULL DEFAULT '{}',
++                    created_at    TEXT NOT NULL
++                );
++
++                CREATE INDEX IF NOT EXISTS idx_sessions_status_updated
++                    ON sessions(status, updated_at DESC);
++
++                CREATE INDEX IF NOT EXISTS idx_session_events_sid
++                    ON session_events(session_id, id DESC);
++                """
++            )
++    except Exception:
++        conn.close()
++        raise
+     return conn
+ 
+ 
+diff --git a/gateway/task_gateway.py b/gateway/task_gateway.py
+index 96283bf..eb72fd7 100644
+--- a/gateway/task_gateway.py
++++ b/gateway/task_gateway.py
+@@ -192,6 +192,7 @@ def create_app(
+         allow_shell=ctx.runtime.is_allow_shell(),
+         read_only=ctx.runtime.is_read_only(),
+         get_runtime_state=functools.partial(ui_bridge._get_mcp_runtime_state, ctx),
++        get_capability_state=functools.partial(ui_bridge._get_mcp_capability_state, ctx),
+         mcp_hub=ctx.mcp_hub,
+         shutdown_event=ctx.shutdown_event,
+         notification_hub=ctx.notify_hub,
+@@ -204,8 +205,8 @@ def create_app(
+         bind_loop = getattr(ctx.mcp_hub, "bind_loop", None)
+         if callable(bind_loop):
+             bind_loop(asyncio.get_running_loop())
+-        prewarm_fn = getattr(ctx.mcp_hub, "prewarm_unprobed_servers", None)
+-        prewarm_task = asyncio.create_task(prewarm_fn()) if callable(prewarm_fn) else None
++        start_prewarm_fn = getattr(ctx.mcp_hub, "start_background_prewarm", None)
++        prewarm_task = start_prewarm_fn() if callable(start_prewarm_fn) else None
+         try:
+             yield
+         finally:
+diff --git a/gateway/ui_bridge.py b/gateway/ui_bridge.py
+index 3543cc6..05bede8 100644
+--- a/gateway/ui_bridge.py
++++ b/gateway/ui_bridge.py
+@@ -614,28 +614,37 @@ def _detect_external_memory_servers(ctx: GatewayContext) -> list[str]:
+     return []
+ 
+ 
+-_MCP_RUNTIME_STATE_LOCK = threading.Lock()
+-_MCP_RUNTIME_STATE_CACHE: dict[int, tuple[tuple[Any, ...], float, dict[str, Any]]] = {}
+-_MCP_RUNTIME_STATE_TTL_S = 2.0
++def _get_mcp_capability_state(ctx: GatewayContext) -> dict[str, Any]:
++    """Lightweight O(1) runtime capability snapshot (no collab.db/subprocess I/O) for hot MCP paths."""
++    snap = ctx.runtime.snapshot()
++    eff_ro = bool(snap["read_only"])
++    eff_shell = bool(snap["allow_shell"]) and not eff_ro
++    eff_desktop = bool(snap.get("allow_desktop_handoff", False)) and not eff_ro
++    eff_clip_read = bool(snap.get("allow_clipboard_read", False)) and eff_desktop
++    allowed = (
++        ["git", "rg", "session_sync", "wt"]
++        if eff_ro
++        else [
++            "git", "rg", "pytest", "python_check", "npm_test", "bun_test",
++            "go_test", "cargo_check", "session_sync", "wt",
++        ] + (["shell"] if eff_shell else [])
++    )
++    return {
++        "workspace_root": snap["workspace_root"],
++        "public_url": snap["public_url"],
++        "allow_shell": eff_shell,
++        "read_only": eff_ro,
++        "writes_paused": ctx.is_writes_paused(),
++        "allow_desktop_handoff": eff_desktop,
++        "allow_clipboard_read": eff_clip_read,
++        "builtin_memory_enabled": bool(snap.get("builtin_memory_enabled", True)),
++        "allowed_tools": allowed,
++        "setup_required": bool(snap["setup_required"]),
++    }
+ 
+ 
+ def _get_mcp_runtime_state(ctx: GatewayContext) -> dict[str, Any]:
+     snap = ctx.runtime.snapshot()
+-    writes_paused = ctx.is_writes_paused()
+-    hub_gen_fn = getattr(ctx.mcp_hub, "get_tools_generation", None)
+-    hub_gen = int(hub_gen_fn()) if callable(hub_gen_fn) else 0
+-    state_key = (
+-        str(snap["workspace_root"]), str(snap["public_url"]), bool(snap["read_only"]), bool(snap["allow_shell"]),
+-        bool(snap.get("allow_desktop_handoff", False)), bool(snap.get("allow_clipboard_read", False)),
+-        bool(snap.get("builtin_memory_enabled", True)), bool(snap["setup_required"]),
+-        tuple((m["alias"], m["mode"]) for m in snap["extra_mounts"]), writes_paused, hub_gen,
+-    )
+-    now = time.monotonic()
+-    ctx_id = id(ctx)
+-    with _MCP_RUNTIME_STATE_LOCK:
+-        hit = _MCP_RUNTIME_STATE_CACHE.get(ctx_id)
+-        if hit is not None and hit[0] == state_key and (now - hit[1]) < _MCP_RUNTIME_STATE_TTL_S:
+-            return hit[2]
+     eff_ro = bool(snap["read_only"])
+     eff_shell = bool(snap["allow_shell"]) and not eff_ro
+     eff_desktop = bool(snap.get("allow_desktop_handoff", False)) and not eff_ro
+@@ -651,7 +660,7 @@ def _get_mcp_runtime_state(ctx: GatewayContext) -> dict[str, Any]:
+     mount_aliases = [{"alias": m["alias"], "mode": m["mode"]} for m in snap["extra_mounts"]]
+     hub_summary = _spec_collect_hub(ctx)
+     desktop_clis = _detect_desktop_clis_cached() if eff_shell else []
+-    res_state = {
++    return {
+         "workspace_root": snap["workspace_root"],
+         "public_url": snap["public_url"],
+         "allow_shell": eff_shell,
+@@ -671,11 +680,6 @@ def _get_mcp_runtime_state(ctx: GatewayContext) -> dict[str, Any]:
+         "allowed_tools": allowed,
+         "setup_required": bool(snap["setup_required"]),
+     }
+-    with _MCP_RUNTIME_STATE_LOCK:
+-        if len(_MCP_RUNTIME_STATE_CACHE) >= 16:
+-            _MCP_RUNTIME_STATE_CACHE.clear()
+-        _MCP_RUNTIME_STATE_CACHE[ctx_id] = (state_key, now, res_state)
+-    return res_state
+ 
+ 
+ def _compute_live_mcp_url(ctx: GatewayContext) -> str:
+diff --git a/tests/test_office_ops.py b/tests/test_office_ops.py
+index 0d2bf91..dc68375 100644
+--- a/tests/test_office_ops.py
++++ b/tests/test_office_ops.py
+@@ -823,6 +823,73 @@ class TestOfficeOptionalSupport(unittest.TestCase):
+         with self.assertRaises(office_ops.OfficeValidationError):
+             office_ops._validate_magic_and_archive(_zip_bytes({"word/_rels/settings.xml.rels": ext_rels}), ".docx")
+ 
++        # Benign clickable hyperlinks (http/https/mailto) in .docx and .xlsx must PASS
++        ok_rels = (
++            b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
++            b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
++            b'<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com/docs?a=1&amp;b=2#top" TargetMode="External"/>'
++            b'<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="http://example.org/page" TargetMode="External"/>'
++            b'<Relationship Id="rId3" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/hyperlink" Target="mailto:team@example.com?subject=Hi" TargetMode="External"/>'
++            b'<Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
++            b"</Relationships>"
++        )
++        office_ops._validate_magic_and_archive(_zip_bytes({"word/_rels/document.xml.rels": ok_rels}), ".docx")
++        office_ops._validate_magic_and_archive(_zip_bytes({"xl/worksheets/_rels/sheet1.xml.rels": ok_rels}), ".xlsx")
++
++        # Dangerous TargetMode="External" relationships, bad hyperlink schemes, obfuscation, and malformed .rels MUST fail
++        bad_rels_cases = [
++            (
++                "attachedTemplate",
++                b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
++                b'<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/attachedTemplate" Target="https://evil.example/t.dotm" TargetMode="External"/>'
++                b"</Relationships>",
++            ),
++            (
++                "externalLink",
++                b'<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLink" Target="https://evil.example/book.xlsx" TargetMode="External"/></Relationships>',
++            ),
++            (
++                "oleObject",
++                b'<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject" Target="https://evil.example/obj.bin" TargetMode="External"/></Relationships>',
++            ),
++            (
++                "image",
++                b'<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="https://evil.example/pixel.png" TargetMode="External"/></Relationships>',
++            ),
++            (
++                "subDocument",
++                b'<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/subDocument" Target="https://evil.example/sub.docx" TargetMode="External"/></Relationships>',
++            ),
++            (
++                "file_hyperlink",
++                b'<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="file:///C:/Windows/win.ini" TargetMode="External"/></Relationships>',
++            ),
++            (
++                "unc_hyperlink",
++                b'<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="\\\\evil-host\\share\\doc.docx" TargetMode="External"/></Relationships>',
++            ),
++            (
++                "whitespace_hyperlink",
++                b'<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com/a b" TargetMode="External"/></Relationships>',
++            ),
++            (
++                "ctrl_hyperlink",
++                b'<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com/&#10;x" TargetMode="External"/></Relationships>',
++            ),
++            (
++                "charref_obfuscated_external",
++                b'<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/attachedTemplate" Target="https://evil.example/t.dotm" TargetMode="&#69;xternal"/></Relationships>',
++            ),
++            (
++                "malformed_rels_xml",
++                b'<Relationships><Relationship Id="rId1" TargetMode="External"',
++            ),
++        ]
++        for label, bad_rels in bad_rels_cases:
++            with self.subTest(bad_rels=label):
++                with self.assertRaises(office_ops.OfficeValidationError):
++                    office_ops._validate_magic_and_archive(_zip_bytes({"word/_rels/document.xml.rels": bad_rels}), ".docx")
++
+         for active_path in ("xl/macrosheets/sheet1.xml", "word/activeX/activeX1.bin", "word/embeddings/oleObject1.bin"):
+             with self.subTest(active_path=active_path):
+                 with self.assertRaises(office_ops.OfficeValidationError):
+@@ -847,7 +914,7 @@ class TestOfficeOptionalSupport(unittest.TestCase):
+                     with self.assertRaises(office_ops.OfficeValidationError):
+                         office_ops._apply_docx_edits(base_docx, {"operations": [bad_op]}, create_if_missing=False)
+ 
+-            # append_table total cell cap (> 10_000)
++            # append_table total cell cap (> 10_000) - single op and cumulative across ops
+             huge_rows = [["x"] * 100 for _ in range(101)]
+             with self.assertRaises(office_ops.OfficePayloadTooLargeError):
+                 office_ops._apply_docx_edits(
+@@ -856,6 +923,21 @@ class TestOfficeOptionalSupport(unittest.TestCase):
+                     create_if_missing=False,
+                 )
+ 
++            # Cumulative append_table cell cap across multiple smaller tables (3 * 4_000 = 12_000 > 10_000)
++            mid_rows = [["x"] * 100 for _ in range(40)]
++            with self.assertRaises(office_ops.OfficePayloadTooLargeError):
++                office_ops._apply_docx_edits(
++                    base_docx,
++                    {
++                        "operations": [
++                            {"action": "append_table", "rows": mid_rows},
++                            {"action": "append_table", "rows": mid_rows},
++                            {"action": "append_table", "rows": mid_rows},
++                        ]
++                    },
++                    create_if_missing=False,
++                )
++
+             # replace_text growth cap
+             big_seed, _ = office_ops._apply_docx_edits(
+                 None, {"paragraphs": ["a" * 5000]}, create_if_missing=True
+diff --git a/tests/test_perf_prewarm_rg_sqlite_logs.py b/tests/test_perf_prewarm_rg_sqlite_logs.py
+index 345e218..cc37d20 100644
+--- a/tests/test_perf_prewarm_rg_sqlite_logs.py
++++ b/tests/test_perf_prewarm_rg_sqlite_logs.py
+@@ -1,23 +1,43 @@
+-"""Unit tests for tools/list cache & prewarm, non-stream job_status wait clamp, rg fallback, SQLite WAL retries, and O(1) log tail reader."""
++"""Unit and ASGI tests for tools/list cache & prewarm, handoff freshness, rg discovery/early-cap, SQLite WAL retries, and O(1) log tail reader."""
+ 
+ from __future__ import annotations
+ 
+ import asyncio
+ import json
++import logging
++import os
+ from pathlib import Path
+ import secrets
++import sqlite3
+ import tempfile
+-import time
++import typing
+ import unittest
+ from unittest.mock import patch
+ 
+ from starlette.applications import Starlette
+ from starlette.responses import JSONResponse
+ 
+-from gateway import config, context, jobs_store, mcp_server, security, task_gateway
++from gateway import (
++    config,
++    context,
++    file_ops,
++    jobs_store,
++    mcp_hub,
++    mcp_server,
++    office_ops,
++    security,
++    session_sync,
++    task_gateway,
++)
+ 
+ 
+-async def _asgi_post(app: Starlette, path: str, payload: dict, token: str, headers: dict[str, str] | None = None) -> tuple[int, bytes]:
++async def _asgi_post(
++    app: Starlette,
++    path: str,
++    payload: dict,
++    token: str,
++    headers: dict[str, str] | None = None,
++) -> tuple[int, bytes]:
+     body = json.dumps(payload).encode("utf-8")
+     raw_headers = [
+         (b"host", b"127.0.0.1:8787"),
+@@ -28,32 +48,43 @@ async def _asgi_post(app: Starlette, path: str, payload: dict, token: str, heade
+     for k, v in (headers or {}).items():
+         raw_headers.append((k.lower().encode("latin-1"), v.encode("latin-1")))
+     scope = {
+-        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+-        "method": "POST", "scheme": "http", "path": path, "raw_path": path.encode("ascii"),
+-        "query_string": b"", "headers": raw_headers,
+-        "client": ("127.0.0.1", 51234), "server": ("127.0.0.1", 8787),
++        "type": "http",
++        "asgi": {"version": "3.0"},
++        "http_version": "1.1",
++        "method": "POST",
++        "scheme": "http",
++        "path": path,
++        "raw_path": path.encode("ascii"),
++        "query_string": b"",
++        "headers": raw_headers,
++        "client": ("127.0.0.1", 51234),
++        "server": ("127.0.0.1", 8787),
+     }
+     sent = False
++
+     async def receive():
+         nonlocal sent
+         if not sent:
+             sent = True
+             return {"type": "http.request", "body": body, "more_body": False}
+         return {"type": "http.disconnect"}
++
+     status = 0
+     chunks: list[bytes] = []
++
+     async def send(msg):
+         nonlocal status
+         if msg["type"] == "http.response.start":
+             status = int(msg["status"])
+         elif msg["type"] == "http.response.body":
+             chunks.append(msg.get("body", b""))
++
+     await app(scope, receive, send)
+     return status, b"".join(chunks)
+ 
+ 
+ class TestPerfPrewarmRgSqliteLogs(unittest.TestCase):
+-    def test_cached_tools_list_and_hub_generation_invalidation(self) -> None:
++    def test_cached_tools_list_invalidation_and_handoff_beacon_freshness(self) -> None:
+         with tempfile.TemporaryDirectory() as td:
+             ws = Path(td) / "ws"
+             ws.mkdir()
+@@ -65,20 +96,94 @@ class TestPerfPrewarmRgSqliteLogs(unittest.TestCase):
+             ctx = app.state.ctx
+             try:
+                 async def _run():
+-                    req = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
+-                    st1, b1 = await _asgi_post(app, "/mcp", req, tok)
+-                    self.assertEqual(st1, 200)
+-                    tools1 = json.loads(b1.decode("utf-8"))["result"]["tools"]
+-                    self.assertGreaterEqual(len(tools1), 15)
+-                    t0 = time.perf_counter()
+-                    for _ in range(5):
+-                        st2, _ = await _asgi_post(app, "/mcp", req, tok)
++                    list_req = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
++                    init_req = {
++                        "jsonrpc": "2.0",
++                        "id": 2,
++                        "method": "initialize",
++                        "params": {"protocolVersion": "2025-11-25"},
++                    }
++
++                    # 1. Deterministic cache-hit verification via list_exposed_tools call count
++                    list_calls = 0
++                    orig_list = ctx.mcp_hub.list_exposed_tools
++
++                    def _counting_list(*a, **kw):
++                        nonlocal list_calls
++                        list_calls += 1
++                        return orig_list(*a, **kw)
++
++                    with patch.object(ctx.mcp_hub, "list_exposed_tools", side_effect=_counting_list):
++                        st1, b1 = await _asgi_post(app, "/mcp", list_req, tok)
++                        self.assertEqual(st1, 200)
++                        tools1 = json.loads(b1.decode("utf-8"))["result"]["tools"]
++                        names1 = {t["name"] for t in tools1}
++                        self.assertIn("shell_exec", names1)
++                        self.assertIn("memory_manage", names1)
++                        self.assertNotIn("desktop_handoff", names1)
++                        self.assertEqual(list_calls, 1)
++
++                        # Second identical tools/list MUST hit cache (no extra list_exposed_tools call)
++                        st2, b2 = await _asgi_post(app, "/mcp", list_req, tok)
+                         self.assertEqual(st2, 200)
+-                    avg_ms = ((time.perf_counter() - t0) * 1000.0) / 5.0
+-                    self.assertLess(avg_ms, 25.0)
+-                    g0 = ctx.mcp_hub.get_tools_generation()
+-                    ctx.mcp_hub._emit_tools_changed()
+-                    self.assertGreater(ctx.mcp_hub.get_tools_generation(), g0)
++                        self.assertEqual(len(json.loads(b2.decode("utf-8"))["result"]["tools"]), len(tools1))
++                        self.assertEqual(list_calls, 1)
++
++                        # Hot-reload: enable desktop_handoff & disable builtin_memory -> cache invalidates immediately
++                        ctx.runtime.apply_update(allow_desktop_handoff=True, builtin_memory_enabled=False)
++                        st3, b3 = await _asgi_post(app, "/mcp", list_req, tok)
++                        self.assertEqual(st3, 200)
++                        names3 = {t["name"] for t in json.loads(b3.decode("utf-8"))["result"]["tools"]}
++                        self.assertIn("desktop_handoff", names3)
++                        self.assertNotIn("memory_manage", names3)
++                        self.assertEqual(list_calls, 2)
++
++                        # Hot-reload: switch to readonly -> removes mutating tools immediately
++                        ctx.runtime.apply_update(security_profile="readonly")
++                        st4, b4 = await _asgi_post(app, "/mcp", list_req, tok)
++                        self.assertEqual(st4, 200)
++                        names4 = {t["name"] for t in json.loads(b4.decode("utf-8"))["result"]["tools"]}
++                        self.assertNotIn("shell_exec", names4)
++                        self.assertNotIn("desktop_handoff", names4)
++                        self.assertEqual(list_calls, 3)
++
++                        # Hub tools generation bump invalidates cache
++                        g0 = ctx.mcp_hub.get_tools_generation()
++                        ctx.mcp_hub._emit_tools_changed()
++                        self.assertGreater(ctx.mcp_hub.get_tools_generation(), g0)
++                        st5, _ = await _asgi_post(app, "/mcp", list_req, tok)
++                        self.assertEqual(st5, 200)
++                        self.assertEqual(list_calls, 4)
++
++                        # Office capability change invalidates cache
++                        with patch.object(office_ops, "has_office_read_support", return_value=not office_ops.has_office_read_support()):
++                            st6, _ = await _asgi_post(app, "/mcp", list_req, tok)
++                            self.assertEqual(st6, 200)
++                            self.assertEqual(list_calls, 5)
++
++                    # 2. initialize MUST read fresh handoff_beacon immediately (<10ms after write, zero 2s TTL lag)
++                    ctx.runtime.apply_update(security_profile="power", builtin_memory_enabled=True)
++                    st_i1, b_i1 = await _asgi_post(app, "/mcp", init_req, tok)
++                    self.assertEqual(st_i1, 200)
++                    instr1 = json.loads(b_i1.decode("utf-8"))["result"]["instructions"]
++                    self.assertLessEqual(len(instr1), 1400)
++                    self.assertNotIn("Recent local activity detected", instr1)
++
++                    ctx.collab.record_activity(
++                        action="files_patch",
++                        author="agent-a",
++                        principal_id="p-a",
++                        scope="project:demo",
++                        paths=["app.py"],
++                        summary="Updated app.py",
++                    )
++                    st_i2, b_i2 = await _asgi_post(app, "/mcp", init_req, tok)
++                    self.assertEqual(st_i2, 200)
++                    instr2 = json.loads(b_i2.decode("utf-8"))["result"]["instructions"]
++                    self.assertLessEqual(len(instr2), 1400)
++                    self.assertIn("Recent local activity detected", instr2)
++                    self.assertIn("agent-a", instr2)
++
+                 asyncio.run(_run())
+             finally:
+                 if ctx.memory:
+@@ -87,7 +192,79 @@ class TestPerfPrewarmRgSqliteLogs(unittest.TestCase):
+                     ctx.collab.close()
+                 ctx.flush_and_close_log_handles()
+ 
+-    def test_job_status_non_stream_wait_sec_clamped_to_15s(self) -> None:
++    def test_hub_prewarm_readonly_list_no_spawn_cooldown_and_close_cancellation(self) -> None:
++        with tempfile.TemporaryDirectory() as td:
++            home = Path(td) / "home"
++            home.mkdir()
++            (home / "mcp_hub.json").write_text(
++                json.dumps(
++                    {
++                        "servers": {
++                            "broken": {"command": "nonexistent_cmd_xyz", "args": [], "enabled": True, "mode": "direct", "cached_tools": []},
++                            "empty": {"command": "empty_cmd_xyz", "args": [], "enabled": True, "mode": "direct", "cached_tools": []},
++                            "disabled": {"command": "off_cmd_xyz", "args": [], "enabled": False, "mode": "direct", "cached_tools": []},
++                        }
++                    }
++                ),
++                encoding="utf-8",
++            )
++            hub = mcp_hub.McpHub(home)
++
++            async def _run():
++                probed: list[str] = []
++
++                async def _fake_probe(name: str, **_kw):
++                    probed.append(name)
++                    if name == "broken":
++                        return {"ok": False, "name": name, "error": "spawn failed"}
++                    return {"ok": True, "name": name, "tool_count": 0}
++
++                with patch.object(hub, "probe_server", side_effect=_fake_probe):
++                    # Pure read-only list_exposed_tools MUST NOT trigger prewarm or spawn subprocesses
++                    hub.list_exposed_tools(read_only=False)
++                    await asyncio.sleep(0)
++                    self.assertEqual(probed, [])
++                    self.assertIsNone(hub._prewarm_task)
++
++                    # First prewarm probes only cold enabled servers (skips disabled)
++                    res1 = await hub.prewarm_unprobed_servers(cooldown_sec=300.0)
++                    self.assertTrue(res1["ok"])
++                    self.assertEqual(sorted(probed), ["broken", "empty"])
++
++                    # Immediate second prewarm MUST NOT re-spawn failing or 0-tool servers within cooldown
++                    res2 = await hub.prewarm_unprobed_servers(cooldown_sec=300.0)
++                    self.assertTrue(res2.get("skipped_cached"))
++                    self.assertEqual(sorted(probed), ["broken", "empty"])
++
++                # Tracked task from start_background_prewarm is cancelled cleanly by close_all()
++                hub._prewarm_attempted_at.clear()
++                started_ev = asyncio.Event()
++                cancelled_flag = False
++
++                async def _hanging_probe(name: str, **_kw):
++                    nonlocal cancelled_flag
++                    started_ev.set()
++                    try:
++                        await asyncio.sleep(30.0)
++                    except asyncio.CancelledError:
++                        cancelled_flag = True
++                        raise
++                    return {"ok": True, "name": name}
++
++                with patch.object(hub, "probe_server", side_effect=_hanging_probe):
++                    task = hub.start_background_prewarm(cooldown_sec=300.0)
++                    self.assertIsNotNone(task)
++                    assert task is not None
++                    self.assertIs(hub._prewarm_task, task)
++                    await asyncio.wait_for(started_ev.wait(), timeout=2.0)
++                    await hub.close_all()
++                    self.assertTrue(task.done())
++                    self.assertTrue(cancelled_flag)
++                    self.assertIsNone(hub._prewarm_task)
++
++            asyncio.run(_run())
++
++    def test_job_status_non_stream_wait_sec_clamped_to_15s_and_sse_preserved(self) -> None:
+         with tempfile.TemporaryDirectory() as td:
+             tok = "tok_" + secrets.token_hex(24)
+             store = mcp_server.OAuthStore(Path(td) / "oauth.db", tok)
+@@ -98,40 +275,184 @@ class TestPerfPrewarmRgSqliteLogs(unittest.TestCase):
+                 return JSONResponse({"ok": True, "job": {"id": "j1", "status": "running"}})
+ 
+             routes = mcp_server.build_mcp_and_oauth_routes(
+-                oauth_store=store, workspace_root=Path(td), public_url_configured="",
+-                bind_port=8787, trusted_proxy_hops=1, api_token=tok,
+-                check_auth=lambda r: (True, None), record_auth_failure=lambda ip: None,
+-                is_ip_rate_limited=lambda ip: False, client_ip=lambda r: "127.0.0.1",
+-                audit_event=lambda *a, **k: None, max_body_bytes=1048576,
++                oauth_store=store,
++                workspace_root=Path(td),
++                public_url_configured="",
++                bind_port=8787,
++                trusted_proxy_hops=1,
++                api_token=tok,
++                check_auth=lambda r: (True, None),
++                record_auth_failure=lambda ip: None,
++                is_ip_rate_limited=lambda ip: False,
++                client_ip=lambda r: "127.0.0.1",
++                audit_event=lambda *a, **k: None,
++                max_body_bytes=1048576,
+                 handlers={"jobs_get": _fake_jobs_get},
+             )
+             app = Starlette(routes=routes)
+-            req = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "job_status", "arguments": {"job_id": "j1", "wait_sec": 25}}}
++            req = {
++                "jsonrpc": "2.0",
++                "id": 2,
++                "method": "tools/call",
++                "params": {"name": "job_status", "arguments": {"job_id": "j1", "wait_sec": 25}},
++            }
+             st, _ = asyncio.run(_asgi_post(app, "/mcp", req, tok))
+             self.assertEqual(st, 200)
+             self.assertEqual(seen_waits, [15.0])
+ 
+-    def test_windows_safe_log_rollover_and_reverse_tail_reader(self) -> None:
++            # Streaming SSE progressToken request preserves wait_sec=25
++            req_sse = {
++                "jsonrpc": "2.0",
++                "id": 3,
++                "method": "tools/call",
++                "params": {
++                    "name": "job_status",
++                    "arguments": {"job_id": "j1", "wait_sec": 25},
++                    "_meta": {"progressToken": "p1"},
++                },
++            }
++            st_sse, _ = asyncio.run(
++                _asgi_post(app, "/mcp", req_sse, tok, headers={"Accept": "text/event-stream, application/json"})
++            )
++            self.assertEqual(st_sse, 200)
++            self.assertEqual(seen_waits, [15.0, 25.0])
++
++    def test_windows_safe_log_rollover_cooldown_env_override_and_tail_boundaries(self) -> None:
+         with tempfile.TemporaryDirectory() as td:
+-            log_p = Path(td) / "audit.jsonl"
+-            h = context._WindowsSafeRotatingFileHandler(log_p, maxBytes=128, backupCount=2, encoding="utf-8")
++            root = Path(td)
++            ws = root / "ws"
++            ws.mkdir()
++
++            # 1. env_overrides TASK_GATEWAY_LOG_MAX_MB is honored by init_context
++            ctx = context.init_context(
++                home_dir=root / "home",
++                env_overrides={
++                    "TASK_GATEWAY_TOKEN": "tok_" + secrets.token_hex(24),
++                    "TASK_GATEWAY_WORKSPACE_ROOT": str(ws),
++                    "TASK_GATEWAY_LOG_MAX_MB": "10",
++                },
++            )
+             try:
+-                with patch.object(context.RotatingFileHandler, "doRollover", side_effect=PermissionError("WinError 32")):
++                self.assertEqual(ctx.log.handlers[0].maxBytes, 10 * 1024 * 1024)
++                self.assertEqual(ctx.audit_logger.handlers[0].maxBytes, 10 * 1024 * 1024)
++            finally:
++                ctx.flush_and_close_log_handles()
++
++            # 2. PermissionError cooldown prevents thrashing on delay=True handler
++            log_p = root / "audit.jsonl"
++            h = context._WindowsSafeRotatingFileHandler(
++                log_p, maxBytes=64, backupCount=2, encoding="utf-8", delay=True, cooldown_sec=30.0
++            )
++            try:
++                log_p.write_text("x" * 100 + "\n", encoding="utf-8")
++                with patch.object(context.RotatingFileHandler, "doRollover", side_effect=PermissionError("WinError 32")) as m_roll:
++                    rec = logging.LogRecord("t", logging.INFO, "", 0, "hello world", (), None)
++                    self.assertTrue(bool(h.shouldRollover(rec)))
++                    h.doRollover()
++                    self.assertEqual(m_roll.call_count, 1)
++                    # During 30s cooldown: shouldRollover returns 0 and direct doRollover does not retry
++                    self.assertEqual(h.shouldRollover(rec), 0)
+                     h.doRollover()
++                    self.assertEqual(m_roll.call_count, 1)
+             finally:
+                 h.close()
+-            sample = json.dumps({"status": 200, "msg": "x" * 80}) + "\n"
+-            log_p.write_text(sample * 2500, encoding="utf-8")
+-            tail = security._read_tail_utf8_lines(log_p, 25)
++
++            # 3. O(1) tail reader handles empty file, tiny file, CRLF, trailing blank lines, and multi-byte UTF-8 across >64 KiB chunks
++            empty_p = root / "empty.jsonl"
++            empty_p.write_bytes(b"")
++            self.assertEqual(security._read_tail_utf8_lines(empty_p, 10), [])
++
++            tiny_p = root / "tiny.jsonl"
++            tiny_p.write_bytes(b"line1\r\nline2\r\n\r\n\r\n")
++            self.assertEqual(security._read_tail_utf8_lines(tiny_p, 5), ["line1", "line2"])
++
++            cjk_p = root / "cjk_big.jsonl"
++            cjk_lines = [json.dumps({"i": i, "msg": "中文日志测试" * 16}, ensure_ascii=False) for i in range(1200)]
++            raw_bytes = ("\r\n".join(cjk_lines) + "\r\n" + ("\r\n" * 60)).encode("utf-8")
++            self.assertGreater(len(raw_bytes), 131072)  # > 2x 64 KiB chunks
++            cjk_p.write_bytes(raw_bytes)
++            tail = security._read_tail_utf8_lines(cjk_p, 25, chunk_bytes=4096)
+             self.assertEqual(len(tail), 25)
++            self.assertEqual(tail, cjk_lines[-25:])
++            self.assertEqual(json.loads(tail[-1])["i"], 1199)
++            self.assertNotIn("\ufffd", "".join(tail))
++
++    def test_rg_early_cap_context_cache_sensitive_filter_and_no_negative_cache(self) -> None:
++        # Verify file_ops type hints resolve cleanly (Sequence imported)
++        hints = typing.get_type_hints(file_ops._safe_create_checkpoint)
++        self.assertIn("targets", hints)
+ 
+-    def test_rg_discovery_cache_clear_and_jobs_wal_connection(self) -> None:
+         config.clear_rg_discovery_cache()
+         with tempfile.TemporaryDirectory() as td:
+-            ws = Path(td) / "ws"
++            root = Path(td)
++            ws = root / "ws"
+             ws.mkdir()
++            (ws / "app.py").write_text("alpha\nbeta\ngamma\n", encoding="utf-8")
++            (ws / ".env").write_text("SECRET=1\n", encoding="utf-8")
+             ctx = context.init_context(
+-                home_dir=Path(td) / "home",
++                home_dir=root / "home",
++                env_overrides={"TASK_GATEWAY_TOKEN": "tok_" + secrets.token_hex(24), "TASK_GATEWAY_WORKSPACE_ROOT": str(ws)},
++            )
++            try:
++                fake_stdout = "\n".join(
++                    [
++                        ".env:1:SECRET=1",
++                        ".env-2-OTHER=2",
++                        "app.py:1:alpha",
++                        "app.py-2-beta",
++                        "app.py:3:gamma",
++                        "app.py:4:delta",
++                        "app.py:5:epsilon",
++                    ]
++                ).encode("utf-8")
++
++                with patch.object(file_ops, "_find_rg_exec", return_value="rg"), patch.object(
++                    file_ops, "_run_sync_proc", return_value=(0, fake_stdout, b"")
++                ):
++                    res = asyncio.run(
++                        file_ops._execute_single_search(
++                            ctx, pattern="a", max_results=3, output_mode="content", context_lines=1
++                        )
++                    )
++                self.assertEqual(res["engine"], "rg")
++                self.assertTrue(res["truncated"])
++                self.assertEqual(res["count"], 3)
++                self.assertTrue(all(".env" not in m for m in res["matches"]))
++                self.assertEqual(res["matches"], ["app.py:1:alpha", "app.py-2-beta", "app.py:3:gamma"])
++
++                # No negative caching of None in find_real_rg
++                fake_bin_dir = root / "empty_path"
++                fake_bin_dir.mkdir()
++                with patch.dict(
++                    os.environ,
++                    {
++                        "PATH": str(fake_bin_dir),
++                        "LAGK_REAL_RG_PATH": "",
++                        "LOCALAPPDATA": str(root / "no_la"),
++                        "ProgramFiles": str(root / "no_pf"),
++                        "ProgramData": str(root / "no_pd"),
++                    },
++                    clear=False,
++                ), patch.object(config, "_iter_common_rg_fallbacks", return_value=iter(())):
++                    config.clear_rg_discovery_cache()
++                    self.assertIsNone(config.find_real_rg())
++                    rg_name = "rg.exe" if os.name == "nt" else "rg"
++                    fake_rg = fake_bin_dir / rg_name
++                    fake_rg.write_bytes(b"#!/bin/sh\n")
++                    if os.name != "nt":
++                        os.chmod(fake_rg, 0o755)
++                    found = config.find_real_rg()
++                    self.assertEqual(found, str(fake_rg.resolve()))
++            finally:
++                ctx.flush_and_close_log_handles()
++
++    def test_sqlite_wal_retry_rollback_and_session_sync_conn(self) -> None:
++        with tempfile.TemporaryDirectory() as td:
++            root = Path(td)
++            ws = root / "ws"
++            ws.mkdir()
++            ctx = context.init_context(
++                home_dir=root / "home",
+                 env_overrides={"TASK_GATEWAY_TOKEN": "tok_" + secrets.token_hex(24), "TASK_GATEWAY_WORKSPACE_ROOT": str(ws)},
+             )
+             try:
+@@ -140,8 +461,65 @@ class TestPerfPrewarmRgSqliteLogs(unittest.TestCase):
+                 try:
+                     mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
+                     self.assertEqual(str(mode).lower(), "wal")
++                    bt = conn.execute("PRAGMA busy_timeout;").fetchone()[0]
++                    self.assertEqual(int(bt), jobs_store._SQLITE_BUSY_TIMEOUT_MS)
+                 finally:
+                     conn.close()
++
++                # Verify transient OperationalError("database is locked") triggers rollback + retry and succeeds
++                attempts = {"n": 0}
++                rollbacks = {"n": 0}
++                real_connect = jobs_store._connect_jobs_db
++
++                class _FlakyConn:
++                    def __init__(self, inner: sqlite3.Connection) -> None:
++                        self._inner = inner
++
++                    def execute(self, sql: str, params: tuple = ()):
++                        attempts["n"] += 1
++                        if attempts["n"] == 1:
++                            raise sqlite3.OperationalError("database is locked")
++                        return self._inner.execute(sql, params)
++
++                    def commit(self) -> None:
++                        self._inner.commit()
++
++                    def rollback(self) -> None:
++                        rollbacks["n"] += 1
++                        self._inner.rollback()
++
++                    def close(self) -> None:
++                        self._inner.close()
++
++                with patch.object(jobs_store, "_connect_jobs_db", side_effect=lambda c: _FlakyConn(real_connect(c))):
++                    rows = jobs_store._db_exec(ctx, "SELECT COUNT(*) AS c FROM jobs", fetchone=True)
++                self.assertEqual(attempts["n"], 2)
++                self.assertEqual(rollbacks["n"], 1)
++                self.assertEqual(rows["c"], 0)
++
++                # Non-lock OperationalError (e.g. bad SQL) MUST NOT retry
++                bad_attempts = {"n": 0}
++
++                class _BadSqlConn(_FlakyConn):
++                    def execute(self, sql: str, params: tuple = ()):
++                        bad_attempts["n"] += 1
++                        return self._inner.execute(sql, params)
++
++                with patch.object(jobs_store, "_connect_jobs_db", side_effect=lambda c: _BadSqlConn(real_connect(c))):
++                    with self.assertRaises(sqlite3.OperationalError):
++                        jobs_store._db_exec(ctx, "SELECT * FROM nonexistent_table_xyz", fetchall=True)
++                self.assertEqual(bad_attempts["n"], 1)
++
++                # Verify session_sync.init_db sets WAL and get_conn works cleanly
++                with patch.object(session_sync, "STATE_DIR", root / "ss_state"), patch.object(
++                    session_sync, "DB_PATH", root / "ss_state" / "sessions.db"
++                ):
++                    sconn = session_sync.init_db()
++                    try:
++                        smode = sconn.execute("PRAGMA journal_mode;").fetchone()[0]
++                        self.assertEqual(str(smode).lower(), "wal")
++                    finally:
++                        sconn.close()
+             finally:
+                 ctx.flush_and_close_log_handles()
+ 
+diff --git a/tests/test_runtime_and_desktop.py b/tests/test_runtime_and_desktop.py
+index 9251730..1a00db6 100644
+--- a/tests/test_runtime_and_desktop.py
++++ b/tests/test_runtime_and_desktop.py
+@@ -256,7 +256,27 @@ class TestDesktopBridge(unittest.TestCase):
+     def test_open_file_blocks_executable_extensions_and_outside_paths(self) -> None:
+         with tempfile.TemporaryDirectory(prefix="gb_desk_open_") as td:
+             ws = Path(td)
+-            for ext in (".exe", ".bat", ".cmd", ".ps1", ".py", ".sh", ".vbs", ".lnk", ".js", ".msi"):
++            for ext in (
++                ".exe",
++                ".bat",
++                ".cmd",
++                ".ps1",
++                ".py",
++                ".sh",
++                ".vbs",
++                ".lnk",
++                ".js",
++                ".msi",
++                ".xlsm",
++                ".docm",
++                ".pptm",
++                ".xlam",
++                ".xlsb",
++                ".xltm",
++                ".dotm",
++                ".iqy",
++                ".slk",
++            ):
+                 f = ws / f"payload{ext}"
+                 f.write_text("x", encoding="utf-8")
+                 with self.subTest(ext=ext):
+diff --git a/tests/test_sse_eviction_and_delete.py b/tests/test_sse_eviction_and_delete.py
+index 2aebf05..4a08554 100644
+--- a/tests/test_sse_eviction_and_delete.py
++++ b/tests/test_sse_eviction_and_delete.py
+@@ -8,6 +8,7 @@ from pathlib import Path
+ import secrets
+ import tempfile
+ import unittest
++from unittest import mock
+ 
+ from starlette.applications import Starlette
+ from starlette.responses import JSONResponse
+@@ -308,6 +309,106 @@ class TestSSEEvictionAndDeleteTeardown(unittest.TestCase):
+ 
+         asyncio.run(_run())
+ 
++    def test_unauth_delete_noop_audit_works_under_60s_vm_uptime(self) -> None:
++        fake_sid = f"lagk_mcp_{secrets.token_hex(16)}"
++        with mock.patch.object(mcp_server.time, "monotonic", return_value=12.5):
++            st1, _, _ = asyncio.run(
++                _asgi_request(self.app, "DELETE", "/mcp", headers={"Mcp-Session-Id": fake_sid}, client_ip="10.0.0.42")
++            )
++            st2, _, _ = asyncio.run(
++                _asgi_request(self.app, "DELETE", "/mcp", headers={"Mcp-Session-Id": fake_sid}, client_ip="10.0.0.42")
++            )
++        self.assertEqual((st1, st2), (204, 204))
++        noop_audits = [
++            e for e in self.audit_events
++            if e[0] == "10.0.0.42" and e[1] == "DELETE" and e[3] == 204 and e[4].get("closed_streams") == 0
++        ]
++        self.assertEqual(len(noop_audits), 1)
++
++    def test_authenticated_delete_clears_cached_client_name_across_rotated_tokens(self) -> None:
++        tok_old = "tok_old_" + secrets.token_hex(16)
++        tok_new = "tok_new_" + secrets.token_hex(16)
++        seen_client_names: list[str | None] = []
++
++        def _check_auth_multi(req):
++            seen_client_names.append(getattr(req.state, "mcp_session_client_name", None))
++            auth = (req.headers.get("authorization") or "").strip()
++            if auth in (f"Bearer {tok_old}", f"Bearer {tok_new}"):
++                return True, None
++            return False, JSONResponse({"ok": False, "error": "Unauthorized"}, status_code=401)
++
++        routes = mcp_server.build_mcp_and_oauth_routes(
++            oauth_store=self.store,
++            workspace_root=self.tmp_dir,
++            public_url_configured="https://gw.example",
++            bind_port=8787,
++            trusted_proxy_hops=1,
++            api_token=tok_new,
++            check_auth=_check_auth_multi,
++            record_auth_failure=lambda _ip: None,
++            is_ip_rate_limited=lambda _ip: False,
++            client_ip=lambda req: req.client.host if req.client else "127.0.0.1",
++            audit_event=lambda *_a, **_kw: None,
++            max_body_bytes=1024 * 1024,
++            handlers={},
++            notification_hub=self.hub,
++        )
++        app = Starlette(routes=routes)
++
++        st_init, hdrs_init, _ = asyncio.run(
++            _asgi_request(
++                app,
++                "POST",
++                "/mcp",
++                payload={
++                    "jsonrpc": "2.0",
++                    "id": 1,
++                    "method": "initialize",
++                    "params": {"protocolVersion": "2025-11-25", "clientInfo": {"name": "cursor-ide"}},
++                },
++                headers={"Authorization": f"Bearer {tok_old}"},
++            )
++        )
++        self.assertEqual(st_init, 200)
++        sid = hdrs_init["mcp-session-id"]
++
++        # Before DELETE: tok_old sees cached client name
++        seen_client_names.clear()
++        st_ping, _, _ = asyncio.run(
++            _asgi_request(
++                app,
++                "POST",
++                "/mcp",
++                payload={"jsonrpc": "2.0", "id": 2, "method": "ping"},
++                headers={"Authorization": f"Bearer {tok_old}", "Mcp-Session-Id": sid},
++            )
++        )
++        self.assertEqual(st_ping, 200)
++        self.assertEqual(seen_client_names[-1], "cursor-ide")
++
++        # Authenticated DELETE using rotated tok_new must purge (tok_old, sid) entry too
++        st_del, _, _ = asyncio.run(
++            _asgi_request(
++                app,
++                "DELETE",
++                "/mcp",
++                headers={"Authorization": f"Bearer {tok_new}", "Mcp-Session-Id": sid},
++            )
++        )
++        self.assertEqual(st_del, 200)
++
++        seen_client_names.clear()
++        asyncio.run(
++            _asgi_request(
++                app,
++                "POST",
++                "/mcp",
++                payload={"jsonrpc": "2.0", "id": 3, "method": "ping"},
++                headers={"Authorization": f"Bearer {tok_old}", "Mcp-Session-Id": sid},
++            )
++        )
++        self.assertIsNone(seen_client_names[-1])
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
