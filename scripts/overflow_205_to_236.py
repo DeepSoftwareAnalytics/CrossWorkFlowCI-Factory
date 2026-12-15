@@ -67,26 +67,34 @@ for fp in glob.glob(f"{b}/image-build*-status.json"):
     except Exception: pass
 p_ready = p_unstaged = 0
 brk = set()
-try: brk = {str(x).casefold() for x in json.load(open(f"{b}/blocked-repos.json")).get("block", [])}
-except Exception: pass
 try:
-    for r in json.load(open(f"{b}/salvage_build_ready.json")):
-        if r.get("repository", "").casefold() in brk:
-            continue
-        d = f"{b}/builds/{r['repository'].replace('/', '__')}/{r['wrong']}..{r['right']}"
-        if os.path.exists(d + "/workflow-build/status.json"):
-            continue
-        ss = d + "/source-status.json"
-        if os.path.exists(ss):
-            st = (json.load(open(ss)).get("state") or "")
-            if st == "sources_ready":
-                p_ready += 1
-            elif st != "source_error":
+    bdoc = json.load(open(f"{b}/blocked-repos.json"))
+    brk = {str(x).casefold() for x in (bdoc.get("block") or [])} | {str(x).casefold() for x in (bdoc.get("blocked") or {})}
+except Exception: pass
+seen_p = set()
+for qf in (f"{b}/salvage_build_ready.json", f"{b}/queue.json"):
+    try:
+        raw = json.load(open(qf))
+        rows = raw if isinstance(raw, list) else (raw.get("build_ready") or [])
+        for r in rows:
+            pk = (r.get("repository", "").casefold(), r.get("wrong"), r.get("right"))
+            if pk in seen_p or pk[0] in brk:
+                continue
+            seen_p.add(pk)
+            d = f"{b}/builds/{r['repository'].replace('/', '__')}/{r['wrong']}..{r['right']}"
+            if os.path.exists(d + "/workflow-build/status.json"):
+                continue
+            ss = d + "/source-status.json"
+            if os.path.exists(ss):
+                st = (json.load(open(ss)).get("state") or "")
+                if st == "sources_ready":
+                    p_ready += 1
+                elif st != "source_error":
+                    p_unstaged += 1
+            else:
                 p_unstaged += 1
-        else:
-            p_unstaged += 1
-except Exception:
-    pass
+    except Exception:
+        pass
 print(json.dumps([len(act), p_ready, p_unstaged]))
 '''
     r = subprocess.run(SSH + ["python3 -"], input=py, capture_output=True, text=True, timeout=30)
@@ -336,7 +344,7 @@ def run_once():
     act236, pready236, punst236 = remote_load()
     ready_cands, unstaged_cands = local_candidates_split(local_act)
 
-    keep_ready = 1 if len(local_act) >= 10 else max(2, 12 - len(local_act))
+    keep_ready = max(16, 24 - len(local_act))
     idle_ready = max(0, (SLOTS_236 + 6) - act236 - pready236)
     room_ready = max(0, len(ready_cands) - keep_ready)
     n_ready = min(idle_ready, room_ready, MAX_READY_PER_CYCLE)
