@@ -1,0 +1,527 @@
+diff --git a/format/rtsp/client.go b/format/rtsp/client.go
+index 0cb9e88..dd841ab 100644
+--- a/format/rtsp/client.go
++++ b/format/rtsp/client.go
+@@ -88,10 +88,6 @@ type Client struct {
+ 	streamsintf []av.CodecData
+ 	probed      []av.Packet
+ 	body        io.Reader
+-
+-	session        string
+-	sessionTimeout time.Duration
+-	sessionFrozen  bool
+ }
+ 
+ type Request struct {
+@@ -289,8 +285,8 @@ func (self *Client) SendRtpKeepalive() (err error) {
+ 				Method: "OPTIONS",
+ 				Uri:    self.requestUri,
+ 			}
+-			if self.session != "" {
+-				req.Header = append(req.Header, "Session: "+self.session)
++			if id := self.sessionID(); id != "" {
++				req.Header = append(req.Header, "Session: "+id)
+ 			}
+ 			if err = self.WriteRequest(req); err != nil {
+ 				return
+@@ -438,7 +434,7 @@ func (self *Client) parseHeaders(b []byte) (statusCode int, headers textproto.MI
+ }
+ 
+ func (self *Client) handleResp(res *Response) (err error) {
+-	if !self.sessionFrozen && res.StatusCode >= 200 && res.StatusCode < 300 {
++	if res.StatusCode >= 200 && res.StatusCode < 300 {
+ 		self.updateSession(res.Headers.Get("Session"))
+ 	}
+ 	if res.StatusCode == 401 {
+@@ -833,8 +829,8 @@ func (self *Client) setupStream(si int, uri string) (err error) {
+ 		}
+ 		req.Header = append(req.Header, fmt.Sprintf("Transport: RTP/AVP/TCP;unicast;interleaved=%d-%d", pair.rtp, pair.rtcp))
+ 	}
+-	if self.session != "" {
+-		req.Header = append(req.Header, "Session: "+self.session)
++	if id := self.sessionID(); id != "" {
++		req.Header = append(req.Header, "Session: "+id)
+ 	}
+ 	seq, err := self.writeRequest(req)
+ 	if err != nil {
+@@ -1567,7 +1563,7 @@ func (self *Client) Play() (err error) {
+ 		Uri:    self.requestUri,
+ 	}
+ 	req.Header = append(req.Header, "Range: npt=0.000-")
+-	req.Header = append(req.Header, "Session: "+self.session)
++	req.Header = append(req.Header, "Session: "+self.sessionID())
+ 	if self.udp != nil && self.stage >= stageWaitCodecData {
+ 		return fmt.Errorf("rtsp: PLAY already active over UDP")
+ 	}
+@@ -1586,12 +1582,19 @@ func (self *Client) Play() (err error) {
+ 		}
+ 		return err
+ 	}
+-	// Freeze negotiated values before the UDP reader can process replies concurrently.
+-	self.sessionFrozen = true
++	// Register the reader before Close can begin waiting for it.
++	c := self.conn
++	c.sessionMu.Lock()
++	if c.stopping.Load() {
++		c.sessionMu.Unlock()
++		return net.ErrClosed
++	}
++	c.sessionFrozen = true
+ 	if self.udp != nil {
+ 		// The control connection now belongs to the keep-alive reader.
+-		self.conn.readers.Go(self.drainRTSP)
++		c.readers.Go(self.drainRTSP)
+ 	}
++	c.sessionMu.Unlock()
+ 	if self.allCodecDataReady() {
+ 		self.stage = stageCodecDataDone
+ 	} else {
+diff --git a/format/rtsp/conn.go b/format/rtsp/conn.go
+index 080ccdf..a0cc690 100644
+--- a/format/rtsp/conn.go
++++ b/format/rtsp/conn.go
+@@ -12,6 +12,13 @@ type connWithTimeout struct {
+ 	readLimit time.Time
+ 	net.Conn
+ 
++	// Session negotiation and reader registration share the shutdown boundary.
++	// Client copies point at the same connection. Never hold sessionMu for I/O.
++	sessionMu      sync.Mutex
++	session        string
++	sessionTimeout time.Duration
++	sessionFrozen  bool
++
+ 	authMu                  sync.Mutex
+ 	wmu                     sync.Mutex // serializes RTSP requests and interleaved RTCP
+ 	cseq                    uint
+diff --git a/format/rtsp/handshake.go b/format/rtsp/handshake.go
+index 459f328..f68e2ce 100644
+--- a/format/rtsp/handshake.go
++++ b/format/rtsp/handshake.go
+@@ -66,8 +66,8 @@ func (self *Client) handshake(req Request) (Response, error) {
+ 		req.Uri = self.requestUri
+ 		if req.Method == "OPTIONS" {
+ 			req.Header = nil
+-			if self.session != "" {
+-				req.Header = []string{"Session: " + self.session}
++			if id := self.sessionID(); id != "" {
++				req.Header = []string{"Session: " + id}
+ 			}
+ 		}
+ 		res, err := self.roundTrip(req)
+diff --git a/format/rtsp/handshake_test.go b/format/rtsp/handshake_test.go
+index f8be30c..9ad8f5a 100644
+--- a/format/rtsp/handshake_test.go
++++ b/format/rtsp/handshake_test.go
+@@ -60,8 +60,8 @@ func TestHandshakeStatus(t *testing.T) {
+ 				_, err = c.Describe()
+ 				want, attempts = 403, 2
+ 			}
+-			if err == nil || c.stage != 0 || c.session != "" || len(c.streams) != 0 || int(c.conn.cseq) != attempts {
+-				t.Fatalf("err=%v stage=%d session=%q seq=%d", err, c.stage, c.session, c.conn.cseq)
++			if err == nil || c.stage != 0 || c.conn.session != "" || len(c.streams) != 0 || int(c.conn.cseq) != attempts {
++				t.Fatalf("err=%v stage=%d session=%q seq=%d", err, c.stage, c.conn.session, c.conn.cseq)
+ 			}
+ 			var status *StatusError
+ 			if !errors.As(err, &status) || status.Method != method || status.StatusCode != want {
+@@ -74,7 +74,7 @@ func TestHandshakeStatus(t *testing.T) {
+ func TestHandshakeCSeq(t *testing.T) {
+ 	for _, header := range []string{"", "CSeq: invalid\r\n", "CSeq: 1\r\nCSeq: 2\r\n"} {
+ 		c := handshakeClient(t, "RTSP/1.0 200 OK\r\n"+header+"Session: wrong\r\n\r\n")
+-		if err := c.Options(); err == nil || !strings.Contains(err.Error(), "CSeq") || c.stage != 0 || c.session != "" {
++		if err := c.Options(); err == nil || !strings.Contains(err.Error(), "CSeq") || c.stage != 0 || c.conn.session != "" {
+ 			t.Errorf("%q: %v", header, err)
+ 		}
+ 	}
+@@ -88,8 +88,8 @@ func TestHandshakeMatching(t *testing.T) {
+ 		t.Fatal(err)
+ 	}
+ 	streams, err := c.Describe()
+-	if err != nil || len(streams) != 1 || c.session != "right" || c.authHeaders != nil || c.stage != stageDescribeDone {
+-		t.Fatalf("streams=%v err=%v session=%q", streams, err, c.session)
++	if err != nil || len(streams) != 1 || c.conn.session != "right" || c.authHeaders != nil || c.stage != stageDescribeDone {
++		t.Fatalf("streams=%v err=%v session=%q", streams, err, c.conn.session)
+ 	}
+ }
+ 
+@@ -101,8 +101,8 @@ func TestHandshakeAuth(t *testing.T) {
+ 				t.Fatal(err)
+ 			}
+ 		}
+-		if _, err := c.Describe(); err != nil || c.session != "" || c.conn.cseq != 2 {
+-			t.Fatalf("err=%v session=%q", err, c.session)
++		if _, err := c.Describe(); err != nil || c.conn.session != "" || c.conn.cseq != 2 {
++			t.Fatalf("err=%v session=%q", err, c.conn.session)
+ 		}
+ 	}
+ }
+@@ -132,8 +132,8 @@ func TestHandshakeDeadline(t *testing.T) {
+ 
+ func TestHandshakeEmptyDescription(t *testing.T) {
+ 	c := handshakeClient(t, handshakeReply(200, "1", "Session: wrong\r\n", ""))
+-	if _, err := c.Describe(); err == nil || c.stage != 0 || c.session != "" {
+-		t.Fatalf("err=%v stage=%d session=%q", err, c.stage, c.session)
++	if _, err := c.Describe(); err == nil || c.stage != 0 || c.conn.session != "" {
++		t.Fatalf("err=%v stage=%d session=%q", err, c.stage, c.conn.session)
+ 	}
+ }
+ 
+@@ -158,18 +158,18 @@ func TestHandshakeRedirect(t *testing.T) {
+ 			stale := handshakeReply(302, "9", "Location: %zz\r\nSession: wrong\r\n", "")
+ 			c := handshakeClient(t, stale+handshakeReply(302, "1", "Location: "+uri+"\r\nSession: wrong\r\n", ""))
+ 			defer c.Close()
+-			c.session = "old"
+-			c.sessionTimeout = time.Minute
+-			c.sessionFrozen = true
++			c.conn.session = "old"
++			c.conn.sessionTimeout = time.Minute
++			c.conn.sessionFrozen = true
+ 			if options {
+ 				if err := c.Options(); err != nil {
+ 					t.Fatal(err)
+ 				}
+ 			}
+-			if streams, err := c.Describe(); err != nil || len(streams) != 1 || c.session != "" {
+-				t.Fatalf("streams=%v err=%v session=%q", streams, err, c.session)
++			if streams, err := c.Describe(); err != nil || len(streams) != 1 || c.conn.session != "" {
++				t.Fatalf("streams=%v err=%v session=%q", streams, err, c.conn.session)
+ 			}
+-			if c.sessionTimeout != 0 || c.sessionFrozen {
++			if c.conn.sessionTimeout != 0 || c.conn.sessionFrozen {
+ 				t.Fatal("stale session state")
+ 			}
+ 			for _, method := range []string{"OPTIONS", "DESCRIBE"} {
+@@ -213,7 +213,7 @@ func TestHandshakeRedirectFailureStatus(t *testing.T) {
+ 			if !errors.As(err, &status) || status.Method != method || status.StatusCode != 403 || len(requests) != want {
+ 				t.Fatalf("err=%v requests=%d", err, len(requests))
+ 			}
+-			if c.stage != 0 || len(c.streams) != 0 || c.session != "" || c.sessionTimeout != 0 {
++			if c.stage != 0 || len(c.streams) != 0 || c.conn.session != "" || c.conn.sessionTimeout != 0 {
+ 				t.Fatal("failed response applied")
+ 			}
+ 		})
+diff --git a/format/rtsp/redirect.go b/format/rtsp/redirect.go
+index 771b8de..28af797 100644
+--- a/format/rtsp/redirect.go
++++ b/format/rtsp/redirect.go
+@@ -71,9 +71,6 @@ func (c *Client) followRedirect(res Response, hops int) error {
+ 	old.authMu.Lock()
+ 	c.authHeaders = nil
+ 	old.authMu.Unlock()
+-	c.session = ""
+-	c.sessionTimeout = 0
+-	c.sessionFrozen = false
+ 	c.rtpKeepaliveTimer = time.Time{}
+ 	c.conn, c.brconn = next.conn, next.brconn
+ 	c.url, c.requestUri = next.url, next.requestUri
+diff --git a/format/rtsp/redirect_test.go b/format/rtsp/redirect_test.go
+index f4dd8eb..c243dc9 100644
+--- a/format/rtsp/redirect_test.go
++++ b/format/rtsp/redirect_test.go
+@@ -75,12 +75,12 @@ func TestRedirectDescribe(t *testing.T) {
+ 	c := redirectDial(t, source)
+ 	c.Headers = []string{"Cookie: secret", "X-Camera-Key: secret"}
+ 	c.authHeaders = func(string) []string { return []string{"Authorization: Basic secret"} }
+-	c.session = "old"
++	c.conn.session = "old"
+ 	old := c.conn
+ 	if _, err := c.Describe(); err != nil {
+ 		t.Fatal(err)
+ 	}
+-	if c.url.String() != target+"/new" || c.requestUri != target+"/new" || c.session != "" {
++	if c.url.String() != target+"/new" || c.requestUri != target+"/new" || c.conn.session != "" {
+ 		t.Fatal("stale URL or session")
+ 	}
+ 	if _, err := old.Write([]byte("x")); err == nil {
+@@ -140,7 +140,7 @@ func TestRedirectInvalid(t *testing.T) {
+ 		base, _ := redirectServer(t, []string{moved(location)})
+ 		c := redirectDial(t, base)
+ 		old := c.conn
+-		if err := c.Options(); err == nil || strings.Contains(err.Error(), "secret") || c.conn != old || c.session != "" {
++		if err := c.Options(); err == nil || strings.Contains(err.Error(), "secret") || c.conn != old || c.conn.session != "" {
+ 			t.Fatalf("unexpected redirect result: %v", err)
+ 		}
+ 	}
+@@ -182,7 +182,7 @@ func TestRedirectOutsideHandshake(t *testing.T) {
+ 				t.Fatal("followed redirect after SETUP")
+ 			}
+ 		}
+-		if c.conn != old || c.session != "" {
++		if c.conn != old || c.conn.session != "" {
+ 			t.Fatal("unexpected response side effects")
+ 		}
+ 	}
+diff --git a/format/rtsp/session.go b/format/rtsp/session.go
+index 471116b..f8728f9 100644
+--- a/format/rtsp/session.go
++++ b/format/rtsp/session.go
+@@ -7,15 +7,30 @@ import (
+ 	"time"
+ )
+ 
++func (c *Client) sessionID() string {
++	if c.conn == nil {
++		return ""
++	}
++	c.conn.sessionMu.Lock()
++	defer c.conn.sessionMu.Unlock()
++	return c.conn.session
++}
++
+ // A later SETUP or PLAY can refine the timeout for the same session.
+ // A missing or malformed parameter leaves the last valid value intact.
+ func (c *Client) updateSession(header string) {
+ 	id, params, _ := strings.Cut(header, ";")
+ 	id = strings.TrimSpace(id)
+-	if id == "" || (c.session != "" && c.session != id) {
++	if id == "" {
+ 		return
+ 	}
+-	c.session = id
++	conn := c.conn
++	conn.sessionMu.Lock()
++	defer conn.sessionMu.Unlock()
++	if conn.sessionFrozen || conn.stopping.Load() || (conn.session != "" && conn.session != id) {
++		return
++	}
++	conn.session = id
+ 	for param := range strings.SplitSeq(params, ";") {
+ 		key, value, ok := strings.Cut(param, "=")
+ 		if !ok || !strings.EqualFold(strings.TrimSpace(key), "timeout") {
+@@ -23,7 +38,7 @@ func (c *Client) updateSession(header string) {
+ 		}
+ 		seconds, err := strconv.ParseUint(strings.TrimSpace(value), 10, 64)
+ 		if err == nil && seconds > 0 && seconds <= math.MaxInt64/uint64(time.Second) {
+-			c.sessionTimeout = time.Duration(seconds) * time.Second
++			conn.sessionTimeout = time.Duration(seconds) * time.Second
+ 			return
+ 		}
+ 	}
+@@ -33,7 +48,12 @@ func (c *Client) keepAliveInterval() time.Duration {
+ 	if c.RtpKeepAliveTimeout > 0 {
+ 		return c.RtpKeepAliveTimeout
+ 	}
+-	interval := c.sessionTimeout / 2
++	var interval time.Duration
++	if c.conn != nil {
++		c.conn.sessionMu.Lock()
++		interval = c.conn.sessionTimeout / 2
++		c.conn.sessionMu.Unlock()
++	}
+ 	if c.udp != nil && (interval == 0 || interval > udpKeepAlive) {
+ 		return udpKeepAlive
+ 	}
+diff --git a/format/rtsp/session_test.go b/format/rtsp/session_test.go
+index 9fda228..727f310 100644
+--- a/format/rtsp/session_test.go
++++ b/format/rtsp/session_test.go
+@@ -45,12 +45,12 @@ func TestSessionSetup(t *testing.T) {
+ 
+ func TestSessionRejected(t *testing.T) {
+ 	for _, status := range []int{100, 461, 500} {
+-		c := new(Client)
++		c := &Client{conn: &connWithTimeout{}}
+ 		if err := c.handleResp(&Response{StatusCode: status, Headers: textproto.MIMEHeader{"Session": {"wrong;timeout=1"}}}); err != nil {
+ 			t.Fatal(err)
+ 		}
+-		if c.session != "" {
+-			t.Errorf("status %d set session %q", status, c.session)
++		if c.conn.session != "" {
++			t.Errorf("status %d set session %q", status, c.conn.session)
+ 		}
+ 	}
+ }
+@@ -67,10 +67,10 @@ func TestSessionInterval(t *testing.T) {
+ 		{"abc;timeout=90", "abc", 45 * time.Second, 25 * time.Second},
+ 	} {
+ 		t.Run(tc.header, func(t *testing.T) {
+-			c := new(Client)
++			c := &Client{conn: &connWithTimeout{}}
+ 			c.updateSession(tc.header)
+-			if c.session != tc.id || c.keepAliveInterval() != tc.tcp {
+-				t.Fatalf("TCP got %q, %v", c.session, c.keepAliveInterval())
++			if c.conn.session != tc.id || c.keepAliveInterval() != tc.tcp {
++				t.Fatalf("TCP got %q, %v", c.conn.session, c.keepAliveInterval())
+ 			}
+ 			c.udp = new(udpTransport)
+ 			if got := c.keepAliveInterval(); got != tc.udp {
+@@ -90,16 +90,16 @@ func TestSessionInterval(t *testing.T) {
+ 
+ func TestSessionInvalidTimeout(t *testing.T) {
+ 	for _, header := range []string{"abc", "abc;timeout", "abc;timeout=", "abc;timeout=0", "abc;timeout=-1", "abc;timeout=1.5", "abc;timeout=5s", "abc;timeout=9223372037", "abc;timeout=18446744073709551616"} {
+-		c := new(Client)
++		c := &Client{conn: &connWithTimeout{}}
+ 		c.updateSession(header)
+-		if c.session != "abc" || c.sessionTimeout != 0 {
+-			t.Errorf("%q: got %q, %v", header, c.session, c.sessionTimeout)
++		if c.conn.session != "abc" || c.conn.sessionTimeout != 0 {
++			t.Errorf("%q: got %q, %v", header, c.conn.session, c.conn.sessionTimeout)
+ 		}
+ 		c.updateSession("abc;timeout=12")
+ 		c.updateSession(header)
+ 		c.updateSession("other;timeout=2")
+-		if c.session != "abc" || c.sessionTimeout != 12*time.Second {
+-			t.Errorf("%q changed negotiated session to %q, %v", header, c.session, c.sessionTimeout)
++		if c.conn.session != "abc" || c.conn.sessionTimeout != 12*time.Second {
++			t.Errorf("%q changed negotiated session to %q, %v", header, c.conn.session, c.conn.sessionTimeout)
+ 		}
+ 	}
+ }
+@@ -122,8 +122,8 @@ func TestSessionSetupAcceptance(t *testing.T) {
+ 			c, in, _ := channelClient()
+ 			in.WriteString(tc.responses)
+ 			err := c.Setup([]int{0})
+-			if (err != nil) != tc.wantErr || c.session != tc.id || c.sessionTimeout != tc.timeout {
+-				t.Fatalf("SETUP returned %v, session %q, timeout %v", err, c.session, c.sessionTimeout)
++			if (err != nil) != tc.wantErr || c.conn.session != tc.id || c.conn.sessionTimeout != tc.timeout {
++				t.Fatalf("SETUP returned %v, session %q, timeout %v", err, c.conn.session, c.conn.sessionTimeout)
+ 			}
+ 		})
+ 	}
+@@ -133,7 +133,7 @@ func TestSessionRejectedSecondTransport(t *testing.T) {
+ 	c, in, _ := channelClient()
+ 	in.WriteString("RTSP/1.0 200 OK\r\nCSeq: 1\r\nSession: live;timeout=12\r\nTransport: RTP/AVP/TCP;interleaved=0-1\r\n\r\n" +
+ 		"RTSP/1.0 200 OK\r\nCSeq: 2\r\nSession: live;timeout=2\r\nTransport: RTP/AVP/TCP;interleaved=0-1\r\n\r\n")
+-	if err := c.Setup([]int{0, 1}); err == nil || c.session != "live" || c.sessionTimeout != 12*time.Second {
+-		t.Fatalf("SETUP returned %v, session %q, timeout %v", err, c.session, c.sessionTimeout)
++	if err := c.Setup([]int{0, 1}); err == nil || c.conn.session != "live" || c.conn.sessionTimeout != 12*time.Second {
++		t.Fatalf("SETUP returned %v, session %q, timeout %v", err, c.conn.session, c.conn.sessionTimeout)
+ 	}
+ }
+diff --git a/format/rtsp/shutdown.go b/format/rtsp/shutdown.go
+index 80c748e..2b93f01 100644
+--- a/format/rtsp/shutdown.go
++++ b/format/rtsp/shutdown.go
+@@ -10,8 +10,23 @@ const shutdownTimeout = time.Second
+ // Teardown sends at most one TEARDOWN for the current session. It leaves
+ // the transport open for Close. The active reader owns any server response.
+ func (self *Client) Teardown() error {
++	return self.teardown(false)
++}
++
++func (self *Client) teardown(closing bool) error {
+ 	c := self.conn
+-	if c == nil || self.session == "" {
++	if c == nil {
++		return nil
++	}
++	// Snapshot the session and exclude later PLAY reader registrations in
++	// one critical section. An explicit sessionless Teardown stays a no-op.
++	c.sessionMu.Lock()
++	id := c.session
++	if closing || id != "" {
++		c.stopping.Store(true)
++	}
++	c.sessionMu.Unlock()
++	if id == "" {
+ 		return nil
+ 	}
+ 	c.teardownOnce.Do(func() {
+@@ -20,7 +35,6 @@ func (self *Client) Teardown() error {
+ 			limit = self.RtspTimeout
+ 		}
+ 		c.shutdownDeadline = time.Now().Add(limit)
+-		c.stopping.Store(true)
+ 		// Bound an in-flight write before waiting for the writer lock.
+ 		if err := c.SetWriteDeadline(c.shutdownDeadline); err != nil {
+ 			c.teardownErr = err
+@@ -36,7 +50,7 @@ func (self *Client) Teardown() error {
+ 		_, c.teardownErr = self.writeRequestLocked(Request{
+ 			Method: "TEARDOWN",
+ 			Uri:    self.requestUri,
+-			Header: []string{"Session: " + self.session},
++			Header: []string{"Session: " + id},
+ 		}, true)
+ 	})
+ 	return c.teardownErr
+@@ -48,7 +62,7 @@ func (self *Client) Close() error {
+ 	if self.conn == nil {
+ 		return nil
+ 	}
+-	self.Teardown()
++	self.teardown(true)
+ 	err := self.closeTransport()
+ 	self.conn.readers.Wait()
+ 	return err
+diff --git a/format/rtsp/shutdown_test.go b/format/rtsp/shutdown_test.go
+index 4b8dc0d..a9c4820 100644
+--- a/format/rtsp/shutdown_test.go
++++ b/format/rtsp/shutdown_test.go
+@@ -16,7 +16,7 @@ import (
+ func shutdownClient(t *testing.T) (*Client, net.Conn) {
+ 	a, b := net.Pipe()
+ 	t.Cleanup(func() { a.Close(); b.Close() })
+-	c := &Client{conn: &connWithTimeout{Conn: a}, requestUri: "rtsp://cam/live", session: "42"}
++	c := &Client{conn: &connWithTimeout{Conn: a, session: "42"}, requestUri: "rtsp://cam/live"}
+ 	c.brconn = bufio.NewReader(c.conn)
+ 	return c, b
+ }
+@@ -26,7 +26,7 @@ func TestShutdownRequests(t *testing.T) {
+ 		t.Run(mode, func(t *testing.T) {
+ 			c, b := shutdownClient(t)
+ 			if mode == "no session" {
+-				c.session = ""
++				c.conn.session = ""
+ 			}
+ 			clone, err := c.HandleCodecDataChange()
+ 			if err != nil {
+@@ -207,7 +207,7 @@ func TestShutdownAfterRedirect(t *testing.T) {
+ 	})
+ 	source, old := redirectServer(t, []string{moved(target + "/new"), "200 OK\r\n\r\n"})
+ 	c := redirectDial(t, source)
+-	c.session = "previous"
++	c.conn.session = "previous"
+ 	if _, err := c.Describe(); err != nil {
+ 		t.Fatal(err)
+ 	}
+@@ -228,3 +228,50 @@ func TestShutdownAfterRedirect(t *testing.T) {
+ 		t.Fatalf("unexpected final request: %+v", req)
+ 	}
+ }
++
++// Reading PLAY gives the peer a point to cancel without synchronizing with
++// the client's processing of the final response. A copy can own Close too.
++func TestShutdownDuringPlay(t *testing.T) {
++	for _, udp := range []bool{false, true} {
++		t.Run(fmt.Sprintf("udp=%t", udp), func(t *testing.T) {
++			c, peer := shutdownClient(t)
++			closer := c
++			if udp {
++				c.udp = newUDPTransport(net.IPv4(127, 0, 0, 1))
++				// A copy must see a Session negotiated after it was created.
++				c.conn.session = ""
++				var err error
++				closer, err = c.HandleCodecDataChange()
++				if err != nil {
++					t.Fatal(err)
++				}
++				c.updateSession("42;timeout=12")
++			}
++			c.stage = stageSetupDone
++			c.brconn = bufio.NewReader(strings.NewReader("RTSP/1.0 200 OK\r\nCSeq: 1\r\nSession: 42;timeout=8\r\n\r\n"))
++			played := make(chan error, 1)
++			go func() { played <- c.Play() }()
++			r := bufio.NewReader(peer)
++			for {
++				line, err := r.ReadString('\n')
++				if err != nil {
++					t.Fatal(err)
++				}
++				if line == "\r\n" {
++					break
++				}
++			}
++			wire := make(chan string, 1)
++			go func() { b, _ := io.ReadAll(r); wire <- string(b) }()
++			if err := closer.Close(); err != nil {
++				t.Fatal(err)
++			}
++			if err := <-played; err != nil && !errors.Is(err, net.ErrClosed) {
++				t.Fatal(err)
++			}
++			if got := <-wire; got != "TEARDOWN rtsp://cam/live RTSP/1.0\r\nCSeq: 2\r\nSession: 42\r\n\r\n" {
++				t.Fatalf("request = %q", got)
++			}
++		})
++	}
++}

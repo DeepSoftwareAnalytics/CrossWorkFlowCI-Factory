@@ -1,0 +1,523 @@
+diff --git a/lore/mcp/tools.py b/lore/mcp/tools.py
+index 38ce155..98d26c4 100644
+--- a/lore/mcp/tools.py
++++ b/lore/mcp/tools.py
+@@ -40,7 +40,7 @@ from lore.query import visible
+ from lore.query.agent import QueryModels, answer_question, make_query_models
+ from lore.query.retrieval import search_chunks
+ from lore.query.scope import Scope, UnknownWorld, resolve_scopes, world_books
+-from lore.resolve.predicates import cypher_predicate, shown_clause
++from lore.resolve.predicates import shown_predicate
+ from lore.query.seed import (
+     canonical_ids, embed_question, live_entity_ids, load_name_index,
+     named_entity_ids,
+@@ -177,27 +177,54 @@ CARD_EDGE_CAP = 50
+ # each run, and a UI would redraw a different graph with nothing to blame.
+ # Do not "simplify" an ORDER BY away, and never build output order from a set.
+ 
+-def _edge_columns(subject: str, obj: str) -> str:
+-    """The edge's columns, read from `r` between the nodes `subject` and `obj`.
+-    The predicate is the one shown (lore/resolve/predicates.py), aliased
+-    `shown` so `_EDGE_ORDER` can sort on it."""
+-    return (f"{cypher_predicate('r', subject, obj)} AS shown, r.predicate_raw,"
+-            " r.evidence, r.confidence, r.book_id, r.chapter_seq, r.chunk_id")
+-
+-
+-def _shown(subject: str, obj: str) -> str:
+-    """A WHERE conjunct dropping the edges the kind rules hide (a library loaded
+-    before them reads as if loaded after them)."""
+-    return f" AND {shown_clause('r', subject, obj)}"
+-
+-
++_EDGE_COLUMNS = (
++    "r.predicate, r.predicate_raw, r.evidence, r.confidence, r.book_id,"
++    " r.chapter_seq, r.chunk_id"
++)
+ # Every EdgeOut field, so two rows tie only when they would print identically.
+ _EDGE_ORDER = (
+-    "r.book_id, r.chapter_seq, size(r.chunk_id), r.chunk_id, shown, r.predicate_raw,"
++    "r.book_id, r.chapter_seq, size(r.chunk_id), r.chunk_id, r.predicate, r.predicate_raw,"
+     " r.evidence, r.confidence"
+ )
+ 
+ 
++def _shown_rows(rows) -> list[list]:
++    """Rows of `_EDGE_COLUMNS` (and more) whose LAST two columns are the
++    edge's subject and object kinds: each with the predicate it is shown with
++    in column 0 (lore/resolve/predicates.py: a person BECOMES an event is
++    EXPERIENCES), the kinds dropped, and the edges the kind rules hide left
++    out, so a library loaded before the rules reads as if loaded after them.
++    Applied in Python, not in the Cypher: the same rules as a CASE made a
++    hub's card ten times slower, enough to time out concurrent calls."""
++    out = []
++    for row in rows:
++        shown = shown_predicate(row[0], row[1], row[-2], row[-1])
++        if shown is not None:
++            out.append([shown, *row[1:-2]])
++    return out
++
++
++def _shown_count(kuzu, match: str, params: dict) -> int:
++    """How many edges `match` (binding s, r and o) holds that are shown."""
++    return sum(int(n) for p, raw, sk, ok, n in kuzu.execute(
++        f"{match} RETURN r.predicate, r.predicate_raw, s.kind, o.kind, count(r)", params)
++        if shown_predicate(p, raw, sk, ok) is not None)
++
++
++def shown_degrees(kuzu, where: str, params) -> dict[str, int]:
++    """Entity id -> how many shown edges (`_shown_rows`) it has, counted at
++    each end, so a self-loop counts on both, as on the entity card. `where`
++    is a WHERE clause over r, or ""."""
++    degree: dict[str, int] = {}
++    for end in ("s", "o"):
++        for entity_id, p, raw, sk, ok, n in kuzu.execute(
++                f"MATCH (s:Entity)-[r:REL]->(o:Entity){where} RETURN {end}.id,"
++                " r.predicate, r.predicate_raw, s.kind, o.kind, count(r)", params):
++            if shown_predicate(p, raw, sk, ok) is not None:
++                degree[entity_id] = degree.get(entity_id, 0) + int(n)
++    return degree
++
++
+ class _NotFound(Exception):
+     pass
+ 
+@@ -315,25 +342,25 @@ def _entity_card(kuzu, entity_id: str, edge_cap: int, books=None) -> EntityCard:
+     totals = {"id": entity_id, **visible.book_params(books)}
+     flt = _book_filter(books)
+     edges_out = [
+-        _edge(row[1], row[0], r[7], r[8], r) for r in kuzu.execute(
+-            f"MATCH (e:Entity)-[r:REL]->(b:Entity) WHERE e.id = $id{flt}{_shown('e', 'b')}"
+-            f" RETURN {_edge_columns('e', 'b')}, b.name, b.id"
++        _edge(row[1], row[0], r[7], r[8], r) for r in _shown_rows(kuzu.execute(
++            f"MATCH (e:Entity)-[r:REL]->(b:Entity) WHERE e.id = $id{flt}"
++            f" RETURN {_EDGE_COLUMNS}, b.name, b.id, e.kind, b.kind"
+             f" ORDER BY {_EDGE_ORDER}, b.id LIMIT $cap",
+             params,
+-        )
++        ))
+     ]
+     edges_in = [
+-        _edge(r[7], r[8], row[1], row[0], r) for r in kuzu.execute(
+-            f"MATCH (b:Entity)-[r:REL]->(e:Entity) WHERE e.id = $id{flt}{_shown('b', 'e')}"
+-            f" RETURN {_edge_columns('b', 'e')}, b.name, b.id"
++        _edge(r[7], r[8], row[1], row[0], r) for r in _shown_rows(kuzu.execute(
++            f"MATCH (b:Entity)-[r:REL]->(e:Entity) WHERE e.id = $id{flt}"
++            f" RETURN {_EDGE_COLUMNS}, b.name, b.id, b.kind, e.kind"
+             f" ORDER BY {_EDGE_ORDER}, b.id LIMIT $cap",
+             params,
+-        )
++        ))
+     ]
+-    out_total = _count(kuzu, "MATCH (e:Entity)-[r:REL]->(b:Entity)"
+-                             f" WHERE e.id = $id{flt}{_shown('e', 'b')} RETURN count(r)", totals)
+-    in_total = _count(kuzu, "MATCH (b:Entity)-[r:REL]->(e:Entity)"
+-                            f" WHERE e.id = $id{flt}{_shown('b', 'e')} RETURN count(r)", totals)
++    out_total = _shown_count(kuzu, "MATCH (s:Entity)-[r:REL]->(o:Entity)"
++                                   f" WHERE s.id = $id{flt}", totals)
++    in_total = _shown_count(kuzu, "MATCH (s:Entity)-[r:REL]->(o:Entity)"
++                                  f" WHERE o.id = $id{flt}", totals)
+     return EntityCard(id=row[0], name=row[1], kind=row[2] or "",
+                       aliases=list(row[3] or []),
+                       books=[b for b in row[4] or [] if books is None or b in books],
+@@ -501,17 +528,13 @@ def _expand(kuzu, root: str, depth: int, node_cap: int,
+         found: list[str] = []
+         # No DISTINCT: it does not mix reliably with ORDER BY in this Kuzu.
+         # Parallel edges give repeat rows, dropped by `seen` below.
+-        # Each direction on its own, so the kind rules see the edge's true
+-        # subject and object; merged back into one (a.id, b.id) order.
+-        hops = sorted(
+-            (tuple(row[:2]), row[2]) for pattern, s_, o_ in (
+-                ("(a:Entity)-[r:REL]->(b:Entity)", "a", "b"),
+-                ("(a:Entity)<-[r:REL]-(b:Entity)", "b", "a"))
+-            for row in kuzu.execute(
+-                f"MATCH {pattern} WHERE a.id IN $frontier"
+-                f"{_book_filter(books)}{_shown(s_, o_)} RETURN a.id, b.id, b.books",
+-                {"frontier": frontier} | visible.book_params(books)))
+-        for (_a, b), b_books in hops:
++        # A neighbour reached only by an edge the kind rules hide gets no
++        # link (`_links_among`), and so is dropped with the untouched nodes.
++        for _a, b, b_books in kuzu.execute(
++            "MATCH (a:Entity)-[r:REL]-(b:Entity) WHERE a.id IN $frontier"
++            f"{_book_filter(books)} RETURN a.id, b.id, b.books ORDER BY a.id, b.id",
++            {"frontier": frontier} | visible.book_params(books),
++        ):
+             if b in seen:
+                 continue
+             if books is not None and not any(x in books for x in b_books or ()):
+@@ -560,10 +583,10 @@ def _links_among(kuzu, ids: list[str], names: dict[str, str],
+     # Raw rows over a TOTAL order, so grouping is deterministic: within a
+     # pair, edges arrive in book/chapter/chunk order and the first are the
+     # citations. Both ends are collected nodes, so no link dangles.
+-    rows = list(kuzu.execute(
++    rows = _shown_rows(kuzu.execute(
+         f"MATCH (s:Entity)-[r:REL]->(o:Entity)"
+-        f" WHERE s.id IN $ids AND o.id IN $ids{_book_filter(books)}{_shown('s', 'o')}"
+-        f" RETURN {_edge_columns('s', 'o')}, s.id, o.id"
++        f" WHERE s.id IN $ids AND o.id IN $ids{_book_filter(books)}"
++        f" RETURN {_EDGE_COLUMNS}, s.id, o.id, s.kind, o.kind"
+         f" ORDER BY s.id, o.id, {_EDGE_ORDER}"
+         f" LIMIT {SUBGRAPH_RAW_EDGE_LIMIT + 1}",
+         {"ids": ids} | visible.book_params(books),
+@@ -750,15 +773,8 @@ def _overview_of(kuzu, clamped: int, books, link_cap: int) -> tuple[list, list,
+         return [], [], False
+     where = " WHERE true" + _book_filter(books)
+     params = visible.book_params(books) or None
+-    degree: dict[str, int] = {}
+-    # Counted per direction, so a self-loop counts on both ends, as on
+-    # the entity card. Ranking happens in Python over a total order.
+-    for cypher in (f"MATCH (e:Entity)-[r:REL]->(x:Entity){where}{_shown('e', 'x')}"
+-                   " RETURN e.id, count(r) ORDER BY e.id",
+-                   f"MATCH (x:Entity)-[r:REL]->(e:Entity){where}{_shown('x', 'e')}"
+-                   " RETURN e.id, count(r) ORDER BY e.id"):
+-        for entity_id, n in kuzu.execute(cypher, params):
+-            degree[entity_id] = degree.get(entity_id, 0) + int(n)
++    # Ranking happens in Python over a total order.
++    degree = shown_degrees(kuzu, where, params)
+     stubs = {row[0] for row in kuzu.execute(
+         "MATCH (a:Entity)-[:ALIAS_OF]->(:Entity) RETURN a.id ORDER BY a.id")}
+     here = set(degree) if books is None else set(_in_books(kuzu, list(degree), books))
+diff --git a/lore/query/explore.py b/lore/query/explore.py
+index 14b85f0..f711807 100644
+--- a/lore/query/explore.py
++++ b/lore/query/explore.py
+@@ -29,15 +29,15 @@ from lore.ingest.registry import book_rows
+ from lore.mcp.shapes import error
+ from lore.mcp.stores import open_stores
+ from lore.mcp.tools import (
+-    _EDGE_ORDER, _edge_columns, _entity_scope, _guarded, _in_world, _scoped, _shown as
+-    _shown_edge, _world_error,
++    _EDGE_COLUMNS, _EDGE_ORDER, _entity_scope, _guarded, _in_world, _scoped, _shown_rows,
++    _world_error, shown_degrees,
+ )
+ from lore.query import visible
+ from lore.query.models import Passage
+ from lore.query.position import order_passages
+ from lore.query.scope import UnknownWorld, world_books
+ from lore.query.seed import canonical_ids
+-from lore.resolve.predicates import display_predicate
++from lore.resolve.predicates import display_predicate, shown_predicate
+ 
+ EVIDENCE_PER_RELATION = 3
+ EVIDENCE_PER_HOP = 3
+@@ -105,15 +105,16 @@ def _edge_rows(kuzu, entity_id: str, books, other_id: str | None = None) -> list
+     A self-loop is left out: it relates the entity to nothing else."""
+     flt, extra = _flt(books)
+     out: list[dict] = []
+-    for direction, pattern, ends in (("out", "(e:Entity)-[r:REL]->(b:Entity)", ("e", "b")),
+-                                     ("in", "(b:Entity)-[r:REL]->(e:Entity)", ("b", "e"))):
++    for direction, pattern, kinds in (("out", "(e:Entity)-[r:REL]->(b:Entity)",
++                                       "e.kind AS subject_kind, b.kind AS object_kind"),
++                                      ("in", "(b:Entity)-[r:REL]->(e:Entity)",
++                                       "b.kind AS subject_kind, e.kind AS object_kind")):
+         pair = " AND b.id = $other" if other_id else ""
+         params = {"id": entity_id, **extra, **({"other": other_id} if other_id else {})}
+-        for r in kuzu.execute(
++        for r in _shown_rows(kuzu.execute(
+                 f"MATCH {pattern} WHERE e.id = $id AND b.id <> $id{flt}{pair}"
+-                f"{_shown_edge(*ends)}"
+-                f" RETURN {_edge_columns(*ends)}, b.id, b.name, b.kind, b.books"
+-                f" ORDER BY {_EDGE_ORDER}, b.id", params):
++                f" RETURN {_EDGE_COLUMNS}, b.id, b.name, b.kind, b.books, {kinds}"
++                f" ORDER BY {_EDGE_ORDER}, b.id", params)):
+             if books is not None and not any(x in books for x in r[10] or ()):
+                 continue  # an edge into another world is never shown
+             out.append({
+@@ -532,15 +533,7 @@ def edge(config: LoreConfig, a: str, b: str, world: int | str | None = None,
+ def _degrees(kuzu, books) -> dict[str, int]:
+     flt, extra = _flt(books)
+     where = f" WHERE true{flt}" if flt else ""
+-    degree: dict[str, int] = {}
+-    where = f" WHERE true{flt}"
+-    for cypher in (f"MATCH (e:Entity)-[r:REL]->(x:Entity){where}{_shown_edge('e', 'x')}"
+-                   " RETURN e.id, count(r)",
+-                   f"MATCH (x:Entity)-[r:REL]->(e:Entity){where}{_shown_edge('x', 'e')}"
+-                   " RETURN e.id, count(r)"):
+-        for entity_id, n in kuzu.execute(cypher, extra or None):
+-            degree[entity_id] = degree.get(entity_id, 0) + int(n)
+-    return degree
++    return shown_degrees(kuzu, where, extra or None)
+ 
+ 
+ def _match_tier(q: str, name: str, aliases: list[str]) -> tuple[float, str | None] | None:
+@@ -634,12 +627,15 @@ def search(config: LoreConfig, q: str, world: int | str | None = None,
+ def _neighbours(kuzu, frontier: list[str], books) -> dict[str, set[str]]:
+     flt, extra = _flt(books)
+     found: dict[str, set[str]] = {}
+-    rows = [r for pattern, ends in (("(e:Entity)-[r:REL]->(b:Entity)", ("e", "b")),
+-                                    ("(e:Entity)<-[r:REL]-(b:Entity)", ("b", "e")))
++    # Each direction with the edge's predicate and kinds, so an edge the kind
++    # rules hide is no step on a path.
++    rows = [r for pattern, ends in (("(e:Entity)-[r:REL]->(b:Entity)", "e.kind, b.kind"),
++                                    ("(e:Entity)<-[r:REL]-(b:Entity)", "b.kind, e.kind"))
+             for r in kuzu.execute(
+-                f"MATCH {pattern} WHERE e.id IN $ids AND b.id <> e.id"
+-                f"{flt}{_shown_edge(*ends)} RETURN e.id, b.id, b.books, count(r)",
+-                {"ids": frontier, **extra})]
++                f"MATCH {pattern} WHERE e.id IN $ids AND b.id <> e.id{flt}"
++                f" RETURN e.id, b.id, b.books, r.predicate, r.predicate_raw, {ends}",
++                {"ids": frontier, **extra})
++            if shown_predicate(r[3], r[4], r[5], r[6]) is not None]
+     for r in rows:
+         if books is not None and not any(x in books for x in r[2] or ()):
+             continue
+diff --git a/lore/query/templates.py b/lore/query/templates.py
+index e8e8696..2b66491 100644
+--- a/lore/query/templates.py
++++ b/lore/query/templates.py
+@@ -9,7 +9,7 @@ its RETURN to ROW_FIELDS so assembly never branches on which one ran.
+ from __future__ import annotations
+ 
+ from lore.query.models import Template
+-from lore.resolve.predicates import cypher_predicate, shown_clause
++from lore.resolve.predicates import cypher_shown
+ 
+ MAX_EVIDENCE_CHARS = 12000
+ 
+@@ -28,10 +28,12 @@ ROW_FIELDS: tuple[str, ...] = (
+ # `predicate` is the predicate as shown (lore/resolve/predicates.py: a person
+ # BECOMES an event is EXPERIENCES), and `_SHOWN` drops the edges the kind rules
+ # hide, so a library loaded before those rules reads as if loaded after them.
+-_PREDICATE = cypher_predicate("r", "a", "b")
+-_SHOWN = "AND " + shown_clause("r", "a", "b") + " "
++# It follows each template's own WHERE, so the rules run on the matched edges
++# only.
++_WITH_SHOWN = cypher_shown("r", "a", "b")
++_SHOWN = _WITH_SHOWN + "WHERE shown IS NOT NULL "
+ _RETURN = (
+-    "RETURN DISTINCT a.name AS subject, " + _PREDICATE + " AS predicate, "
++    "RETURN DISTINCT a.name AS subject, shown AS predicate, "
+     "r.predicate_raw AS predicate_raw, b.name AS object, "
+     "r.evidence AS evidence, r.confidence AS confidence, "
+     "r.book_id AS book_id, r.chapter_seq AS chapter_seq, "
+@@ -104,7 +106,7 @@ _FACT_KEY = " + ".join([
+ _ACROSS_BOOKS = (
+     "MATCH (a:Entity)-[r:REL]->(b:Entity) "
+     "WHERE (a.id = $entity_id OR b.id = $entity_id) " + _SHOWN +
+-    "WITH DISTINCT a.name AS subject, " + _PREDICATE + " AS predicate, "
++    "WITH DISTINCT a.name AS subject, shown AS predicate, "
+     "r.predicate_raw AS predicate_raw, b.name AS object, "
+     "r.evidence AS evidence, r.confidence AS confidence, "
+     "r.book_id AS book_id, r.chapter_seq AS chapter_seq, "
+@@ -190,7 +192,7 @@ TEMPLATES: dict[str, Template] = {
+         cypher=(
+             "MATCH (a:Entity)-[r:REL]->(b:Entity) "
+             "WHERE (a.id = $entity_id OR b.id = $entity_id) "
+-            "AND " + _PREDICATE + " = $predicate "
++            + _WITH_SHOWN + "WHERE shown = $predicate "
+             + _RETURN + _ORDER + "LIMIT $limit"
+         ),
+         slots=("entity_id", "predicate", "limit"),
+diff --git a/lore/resolve/predicates.py b/lore/resolve/predicates.py
+index 2aa8640..5c5ad94 100644
+--- a/lore/resolve/predicates.py
++++ b/lore/resolve/predicates.py
+@@ -204,7 +204,8 @@ def _list(values) -> str:
+     return "[" + ", ".join(f"'{v}'" for v in sorted(values)) + "]"
+ 
+ 
+-def cypher_predicate(r: str = "r", subject: str = "a", obj: str = "b") -> str:
++def cypher_predicate(r: str = "r", subject: str = "a", obj: str = "b",
++                     raw: str | None = None) -> str:
+     """`shown_predicate` as a Cypher expression over the edge `r` from node
+     `subject` to node `obj`: the predicate to show, NULL when hidden.
+ 
+@@ -212,11 +213,16 @@ def cypher_predicate(r: str = "r", subject: str = "a", obj: str = "b") -> str:
+     text that embeds it stays read-only and parameter-free. One flat CASE: a
+     nested CASE came back with other rows' values on Kuzu 0.11 (a kinship
+     edge read as OPPOSES), so do not "tidy" this into nested form.
++
++    `raw`, when given, is an expression already holding the upper-cased raw
++    verb (`cypher_shown` binds it once): `upper` repeated in every WHEN was
++    two thirds of the expression's cost.
+     """
+     kinds = _list(KINDS)
+     # coalesce: a NULL kind, predicate or raw must pass through, never hide an edge
+     sk, ok = f"coalesce({subject}.kind, '')", f"coalesce({obj}.kind, '')"
+-    pred, raw = f"coalesce({r}.predicate, '')", f"upper(coalesce({r}.predicate_raw, ''))"
++    pred = f"coalesce({r}.predicate, '')"
++    raw = raw or f"upper(coalesce({r}.predicate_raw, ''))"
+     known = f"({sk} IN {kinds} AND {ok} IN {kinds})"
+     people = f"{sk} = 'Character' AND {ok} = 'Character'"
+     joins = f"{sk} = 'Character' AND {ok} = 'Faction'"
+@@ -245,6 +251,9 @@ def cypher_predicate(r: str = "r", subject: str = "a", obj: str = "b") -> str:
+     return f"(CASE {' '.join(whens)} ELSE {pred} END)"
+ 
+ 
+-def shown_clause(r: str = "r", subject: str = "a", obj: str = "b") -> str:
+-    """The Cypher condition keeping only the edges `cypher_predicate` shows."""
+-    return f"{cypher_predicate(r, subject, obj)} IS NOT NULL"
++def cypher_shown(r: str = "r", subject: str = "a", obj: str = "b",
++                 keep: str = "a, r, b", alias: str = "shown") -> str:
++    """Two WITH clauses carrying `keep` on, binding the edge's shown predicate
++    as `alias` (NULL when hidden): follow with `WHERE alias IS NOT NULL`."""
++    return (f"WITH {keep}, upper(coalesce({r}.predicate_raw, '')) AS raw_upper "
++            f"WITH {keep}, {cypher_predicate(r, subject, obj, raw='raw_upper')} AS {alias} ")
+diff --git a/tests/precision_pins.py b/tests/precision_pins.py
+index 4543fca..30f38a3 100644
+--- a/tests/precision_pins.py
++++ b/tests/precision_pins.py
+@@ -11,3 +11,12 @@ def before_prose_precision(monkeypatch) -> None:
+     monkeypatch.setattr(synthesize, "VERDICT_GUARD", False)
+     monkeypatch.setattr(synthesize, "DEDUP_SENTENCES", False)
+     monkeypatch.setattr(synthesize, "ATTRIBUTION_FIDELITY", False)
++
++
++def before_kinship(monkeypatch) -> None:
++    """Goldens dumped before the kinship predicates (graph-predicates,
++    2026-12-04) list the ten curated predicates the template choice offered."""
++    from lore.query import select
++    from lore.resolve.predicates import CURATED_PREDICATES, KINSHIP
++    monkeypatch.setattr(select, "CURATED_PREDICATES",
++                        tuple(p for p in CURATED_PREDICATES if p not in KINSHIP))
+diff --git a/tests/test_followups.py b/tests/test_followups.py
+index f5dc939..af34d8d 100644
+--- a/tests/test_followups.py
++++ b/tests/test_followups.py
+@@ -15,7 +15,7 @@ from lore.query.decompose import (
+ )
+ from tests.position_fixtures import HOLLOW, build_position_library
+ from tests.test_followups_golden import recording_models
+-from tests.precision_pins import before_prose_precision
++from tests.precision_pins import before_kinship, before_prose_precision
+ 
+ HISTORY = [Turn("Who is Ren Ashby?", "Ren Ashby is a ranger who serves Dorn.")]
+ 
+@@ -210,6 +210,7 @@ def test_the_trace_keeps_the_rewrite_with_the_decomposition() -> None:
+ @pytest.mark.usefixtures("ordinary_pipeline")  # its question pins the ordinary path
+ async def test_followups_off_answers_as_without_history(tmp_path, monkeypatch) -> None:
+     before_prose_precision(monkeypatch)  # pinned before prose-precision
++    before_kinship(monkeypatch)  # pinned before kinship predicates
+     from tests.test_followups_golden import GOLDEN, capture
+     import json
+     monkeypatch.setattr(decompose_module, "FOLLOWUPS", False)
+diff --git a/tests/test_followups_golden.py b/tests/test_followups_golden.py
+index 731598f..1a05c83 100644
+--- a/tests/test_followups_golden.py
++++ b/tests/test_followups_golden.py
+@@ -21,7 +21,7 @@ from lore.query.select import TemplateChoice
+ from lore.query.synthesize import Synthesis
+ from tests.position_fixtures import HOLLOW, build_position_library
+ from tests.worlds_fixtures import QUESTION_VECTOR
+-from tests.precision_pins import before_prose_precision
++from tests.precision_pins import before_kinship, before_prose_precision
+ 
+ GOLDEN = Path(__file__).parent / "golden" / "followups_none.json"
+ CASES = {
+@@ -77,6 +77,7 @@ async def capture(config, **extra) -> dict:
+ 
+ async def test_without_history_every_call_event_and_result_is_golden(tmp_path, monkeypatch) -> None:
+     before_prose_precision(monkeypatch)  # pinned before prose-precision
++    before_kinship(monkeypatch)  # pinned before kinship predicates
+     # pinned before quote_pointer (the golden predates it)
+     monkeypatch.setattr(__import__("lore.query.synthesize", fromlist=["x"]), "QUOTE_POINTER", False)
+     config = build_position_library(tmp_path)
+@@ -86,6 +87,7 @@ async def test_without_history_every_call_event_and_result_is_golden(tmp_path, m
+ 
+ async def test_an_empty_history_is_no_history(tmp_path, monkeypatch) -> None:
+     before_prose_precision(monkeypatch)  # pinned before prose-precision
++    before_kinship(monkeypatch)  # pinned before kinship predicates
+     monkeypatch.setattr(__import__("lore.query.synthesize", fromlist=["x"]), "QUOTE_POINTER", False)
+     config = build_position_library(tmp_path)
+     assert await capture(config, history=[]) == json.loads(GOLDEN.read_text())
+diff --git a/tests/test_position_golden.py b/tests/test_position_golden.py
+index 2699cb4..e73dea4 100644
+--- a/tests/test_position_golden.py
++++ b/tests/test_position_golden.py
+@@ -18,7 +18,7 @@ from lore.mcp import tools
+ from lore.reading_position import ReadingPosition, set_position
+ from tests.position_fixtures import HOLLOW, build_position_library
+ from tests.worlds_fixtures import scripted_models
+-from tests.precision_pins import before_prose_precision
++from tests.precision_pins import before_kinship, before_prose_precision
+ 
+ GOLDEN = Path(__file__).parent / "golden" / "position_off.json"
+ CASES = {
+@@ -42,6 +42,7 @@ async def capture(config) -> dict:
+ @pytest.mark.usefixtures("ordinary_pipeline")  # pins the ordinary pipeline, which this tests
+ async def test_with_the_position_off_outputs_are_golden(tmp_path, monkeypatch) -> None:
+     before_prose_precision(monkeypatch)  # pinned before prose-precision
++    before_kinship(monkeypatch)  # pinned before kinship predicates
+     # The golden predates recap answers, whose rule the decomposer prompt carries.
+     monkeypatch.setattr("lore.query.decompose.RECAP", False)
+     config = build_position_library(tmp_path)
+diff --git a/tests/test_predicates.py b/tests/test_predicates.py
+index a4a87f6..79df3ea 100644
+--- a/tests/test_predicates.py
++++ b/tests/test_predicates.py
+@@ -241,3 +241,40 @@ def test_kinship_needs_two_people() -> None:
+     assert shown_predicate("MEMBER_OF", "CHILD_OF", "Character", "Faction") == "MEMBER_OF"
+     assert shown_predicate("MEMBER_OF", "CHILD_OF", "Character", "Event") == UNCATEGORIZED
+     assert shown_predicate("SPOUSE_OF", "SPOUSE_OF", "Place", "Character") == UNCATEGORIZED
++
++
++def test_the_entity_card_and_templates_show_edges_by_the_kind_rules(tmp_path) -> None:
++    """A library loaded before the rules: the card, the relationship rows and
++    the query templates all read it as if loaded after them."""
++    from lore.db.kuzu_store import KuzuStore
++    from lore.mcp.tools import _entity_card
++    from lore.query.explore import _edge_rows
++    from lore.query.models import TemplateCall
++    from lore.query.subgraph import run_template
++
++    store = KuzuStore(tmp_path / "g")
++    for i, k in (("ann", "Character"), ("fair", "Event"), ("key", "Object"), ("tam", "Character")):
++        store.execute("CREATE (:Entity {id: $id, name: $id, kind: $k})", {"id": i, "k": k})
++    for n, (s, p, raw, o) in enumerate([("ann", "BECOMES", "BECOMES", "fair"),
++                                        ("key", "BECOMES", "BECOMES", "fair"),
++                                        ("ann", "MEMBER_OF", "CHILD_OF", "tam"),
++                                        ("ann", "BECOMES", "RESEMBLES", "tam")]):
++        store.execute(
++            "MATCH (s:Entity), (o:Entity) WHERE s.id = $s AND o.id = $o CREATE (s)-[:REL "
++            "{predicate: $p, predicate_raw: $raw, evidence: 'ev', confidence: 0.9, "
++            "book_id: 'b', chapter_seq: 1, chunk_id: $c}]->(o)",
++            {"s": s, "o": o, "p": p, "raw": raw, "c": f"b:1:{n}"})
++    want = {("ann", "EXPERIENCES", "fair"), ("ann", "CHILD_OF", "tam"),
++            ("ann", "UNCATEGORIZED", "tam")}
++    card = _entity_card(store, "ann", 50)
++    assert {(e.subject, e.predicate, e.object) for e in card.edges_out} == want
++    assert card.edges_out_total == 3
++    assert _entity_card(store, "fair", 50).edges_in_total == 1  # the key's edge is hidden
++    assert {("ann", r["predicate"], r["other"]["id"]) for r in _edge_rows(store, "ann", None)} == want
++    rows = run_template(store, TemplateCall(template="neighbours",
++                                            slots={"entity_id": "fair", "limit": 10}))
++    assert {(r.subject, r.predicate, r.object) for r in rows} == {("ann", "EXPERIENCES", "fair")}
++    rows = run_template(store, TemplateCall(template="by_predicate", slots={
++        "entity_id": "ann", "predicate": "CHILD_OF", "limit": 10}))
++    assert [(r.subject, r.predicate, r.object) for r in rows] == [("ann", "CHILD_OF", "tam")]
++    store.close()
+diff --git a/web/src/components/GraphPaneFocus.test.tsx b/web/src/components/GraphPaneFocus.test.tsx
+index eff2913..4379bb7 100644
+--- a/web/src/components/GraphPaneFocus.test.tsx
++++ b/web/src/components/GraphPaneFocus.test.tsx
+@@ -48,7 +48,8 @@ test("a small answer has no focus control and is drawn whole", () => {
+ test("the Uncategorized chip in Filters shows the hidden relationships, and hides them again", () => {
+   sessionStorage.setItem(FOCUS_KEY, "full");
+   render(<GraphPane state={stateOf(ogier as AskEvent[])} {...props} />);
+-  const has = () => views.at(-1)!.links.some((l) => /uncategorized/.test(l.label));
++  // Whether the uncategorized relationships are drawn (their links carry their own verbs, so count them).
++  const has = () => !views.at(-1)!.hiddenUncategorized;
+   expect(has()).toBe(false);
+   fireEvent.click(screen.getByRole("button", { name: EXPLORE.filters }));
+   const chip = screen.getByRole("button", { name: new RegExp(`^${EXPLORE.uncategorized}`) });
+diff --git a/web/src/graphFocus.test.ts b/web/src/graphFocus.test.ts
+index 5de7129..a61f868 100644
+--- a/web/src/graphFocus.test.ts
++++ b/web/src/graphFocus.test.ts
+@@ -120,10 +120,14 @@ test("uncategorized predicates leave an expansion's labels too, and a link with
+   expect(on.links.some((l) => l.id === "a<->f")).toBe(false);
+ });
+ 
+-test("the big answers' views carry no uncategorized label while hidden", () => {
++test("the big answers' views leave the uncategorized relationships out while hidden", () => {
++  // Counted, not read from labels: an uncategorized link is labelled with its own verb ("resembles").
++  const total = (v: ReturnType<typeof whole>) => v.links.reduce((s, l) => s + l.count, 0);
+   for (const events of Object.values(BIG)) {
+-    expect(whole(events, false).links.some((l) => /uncategorized/.test(l.label))).toBe(true);
+-    expect(whole(events, true).links.some((l) => /uncategorized/.test(l.label))).toBe(false);
++    const shown = whole(events, false), hidden = whole(events, true);
++    expect(hidden.hiddenUncategorized).toBeGreaterThan(0);
++    expect(shown.hiddenUncategorized ?? 0).toBe(0);
++    expect(total(shown)).toBeGreaterThan(total(hidden));
+   }
+ });
+ 
