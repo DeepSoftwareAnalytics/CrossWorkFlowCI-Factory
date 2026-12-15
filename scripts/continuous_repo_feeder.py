@@ -30,28 +30,28 @@ from cwci import core, packager
 STATE_205 = Path("/var/tmp/huangy956-cwci-state")
 FEEDER_STATE_P = STATE_205 / "repo_feeder_cursor.json"
 MIN_ZERO_COV = 6000
-POLL_SEC = 40
+POLL_SEC = 20
 
 STAR_BUCKETS = [
-    "500..620", "621..760", "761..999",
-    "1000..1250", "1251..1550", "1551..1950", "1951..2500", "2501..3300",
-    "3301..4500", "4501..6500", "6501..9500", "9501..15000", "15001..25000",
-    "25001..60000",
+    "500..545", "546..595", "596..655", "656..725", "726..810", "811..900", "901..999",
+    "1000..1150", "1151..1330", "1331..1550", "1551..1850", "1851..2250", "2251..2800",
+    "2801..3600", "3601..4800", "4801..6800", "6801..10000", "10001..16000", "16001..28000",
+    "28001..75000",
 ]
-# Fast-buildable high-0/0/0-conversion languages first
-LANGS = ["Python", "Go", "TypeScript", "JavaScript", "Rust", "PHP", "Ruby", "C", "C++"]
-SORTS = [("updated", "desc"), ("stars", "desc")]
+# 100% pure fast-buildable high-conversion languages first (no Rust/C++ heavy compile clogging fast slots!)
+FAST_LANGS = ["Python", "Go", "TypeScript", "JavaScript", "PHP", "Ruby"]
+SORTS = [("updated", "desc"), ("stars", "desc"), ("stars", "asc"), ("updated", "asc")]
 
 
 def build_all_queries() -> list[tuple[str, str, str, int]]:
     pushed_cutoff = (datetime.now(timezone.utc).date() - timedelta(days=90)).isoformat()
     out: list[tuple[str, str, str, int]] = []
-    for page in (1, 2, 3, 4, 5, 6, 7):
+    # Pages 1..3 first across fine star buckets so every query returns ~100 fresh active fast repos
+    for page in (1, 2, 3, 4, 5):
         for sort_by, order in SORTS:
             for st in STAR_BUCKETS:
-                for lg in LANGS:
-                    size_cap = " size:<=35000" if lg in ("Rust", "C++") else " size:<=180000"
-                    q = f"language:{lg} stars:{st}{size_cap} fork:false archived:false is:public pushed:>={pushed_cutoff}"
+                for lg in FAST_LANGS:
+                    q = f"language:{lg} stars:{st} size:<=180000 fork:false archived:false is:public pushed:>={pushed_cutoff}"
                     out.append((q, sort_by, order, page))
     return out
 
