@@ -52,25 +52,42 @@ FAST_TOPICS = [
 ]
 
 
+HEAVY_OR_NONLINUX_LANGS = {
+    "C++", "Rust", "Java", "Swift", "Objective-C", "Objective-C++", "C#", "Kotlin", "Cuda",
+}
+
+
+def _fine_all_lang_star_buckets() -> list[str]:
+    buckets: list[str] = []
+    cur = 500
+    while cur <= 3000:
+        step = 3 if cur < 800 else (6 if cur < 1400 else (14 if cur < 2200 else 28))
+        buckets.append(f"{cur}..{cur + step}")
+        cur += step + 1
+    for lo, hi in (
+        (3001, 3200), (3201, 3450), (3451, 3750), (3751, 4100), (4101, 4500),
+        (4501, 5000), (5001, 5600), (5601, 6400), (6401, 7400), (7401, 8600),
+        (8601, 10200), (10201, 12500), (12501, 15500), (15501, 20000),
+        (20001, 28000), (28001, 45000), (45001, 85000), (85001, 350000),
+    ):
+        buckets.append(f"{lo}..{hi}")
+    return buckets
+
+
 def build_all_queries() -> list[tuple[str, str, str, int]]:
     pushed_cutoff = (datetime.now(timezone.utc).date() - timedelta(days=90)).isoformat()
     out: list[tuple[str, str, str, int]] = []
-    # Phase 1: Page 1 across 58 ultra-fine star buckets x 12 fast languages (zero redundant sort overlap!)
-    for st in STAR_BUCKETS:
-        for lg in FAST_LANGS:
-            q = f'language:"{lg}" stars:{st} size:<=180000 fork:false archived:false is:public pushed:>={pushed_cutoff}'
-            out.append((q, "updated", "desc", 1))
-    # Phase 2: Language-agnostic topic queries across >=500* catching multi-language repos (HTML/MDX/CSS primary lang)
-    topic_star_bands = ["500..750", "751..1200", "1201..2200", "2201..5000", "5001..20000", "20001..250000"]
-    for tp in FAST_TOPICS:
-        for sb in topic_star_bands:
-            for pg in (1, 2):
-                q = f"topic:{tp} stars:{sb} size:<=180000 fork:false archived:false is:public pushed:>={pushed_cutoff}"
-                out.append((q, "updated", "desc", pg))
-    # Phase 3: Page 2 of ultra-fine buckets (desc + asc) for dense Python/TS/JS buckets (>100 repos)
-    for pg, od in ((2, "desc"), (1, "asc")):
+    # Phase 0: Language-UNRESTRICTED ultra-fine >=500* sweep (3-star buckets, ~40-90 repos each -> 100% coverage
+    # of multi-language HTML/MDX/CSS/Dockerfile/Makefile/Lua/Dart/Clojure/Nix/null-lang repos with zero 1000-cap loss!)
+    all_buckets = _fine_all_lang_star_buckets()
+    for pg in (1, 2):
+        for st in all_buckets:
+            q = f"stars:{st} size:<=180000 fork:false archived:false is:public pushed:>={pushed_cutoff}"
+            out.append((q, "updated", "desc", pg))
+    # Phase 1: Page 1..2 across 58 ultra-fine star buckets x 12 fast languages
+    for pg, od in ((1, "desc"), (2, "desc"), (1, "asc")):
         for st in STAR_BUCKETS:
-            for lg in ("Python", "TypeScript", "JavaScript", "Go"):
+            for lg in FAST_LANGS:
                 q = f'language:"{lg}" stars:{st} size:<=180000 fork:false archived:false is:public pushed:>={pushed_cutoff}'
                 out.append((q, "updated", od, pg))
     return out
@@ -227,6 +244,7 @@ def run_cycle(*, force: bool = False) -> None:
                     or it.get("archived")
                     or it.get("disabled")
                     or k in seen
+                    or str(it.get("language") or "") in HEAVY_OR_NONLINUX_LANGS
                     or packager._is_heavy_compile_repo(fn)
                     or auditor.HEAVY_GUI_ELECTRON_TRAP_RE.search(fn)
                     or int(it.get("size") or 0) > 200000
