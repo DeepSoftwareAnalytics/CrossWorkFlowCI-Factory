@@ -1,0 +1,447 @@
+diff --git a/docs/agents/pano.md b/docs/agents/pano.md
+index d993c31..0397349 100644
+--- a/docs/agents/pano.md
++++ b/docs/agents/pano.md
+@@ -40,4 +40,6 @@
+   breakpoint, only the nearest `@container`.
+ - **A task opened from a doc goes beside it on a large screen**, on
+   `/pano/:id/chat/:workspaceId/:taskId`, whose `remountKey` is the doc's: keying
+-  by path would rebuild the doc, and its scroll, on every task opened.
++  by path would rebuild the doc, and its scroll, on every task opened. The
++  doc's param is `docId`, never `id`: the task view reads `id` as a workspace
++  and would GET the doc's id as one.
+diff --git a/frontend/src/app.js b/frontend/src/app.js
+index 366f993..dbf1114 100644
+--- a/frontend/src/app.js
++++ b/frontend/src/app.js
+@@ -85,9 +85,10 @@ export const routes = [
+   { path: '/pano/new', component: () => import('./views/PanoDocView.vue'), meta: { remount: true } },
+   { path: '/pano/:id', component: () => import('./views/PanoDocView.vue'), meta: { remount: true } },
+   // A task assigned on a doc, opened beside it on a large screen. Keyed by the
+-  // doc, not the path, so opening a task does not rebuild the doc.
+-  { path: '/pano/:id/chat/:workspaceId/:taskId', components: { default: () => import('./views/PanoDocView.vue'), chat: () => import('./views/TaskDetailView.vue') },
+-    meta: { remount: true, remountKey: (r) => `/pano/${r.params.id}` } },
++  // doc, not the path, so opening a task does not rebuild the doc. `docId`,
++  // not `id`: the task view reads `id` as a workspace.
++  { path: '/pano/:docId/chat/:workspaceId/:taskId', components: { default: () => import('./views/PanoDocView.vue'), chat: () => import('./views/TaskDetailView.vue') },
++    meta: { remount: true, remountKey: (r) => `/pano/${r.params.docId}` } },
+ 
+   // Skills belong to the account too; a workspace only turns each on or off.
+   { path: '/skills', component: () => import('./views/SkillsView.vue') },
+diff --git a/frontend/src/composables/usePano.js b/frontend/src/composables/usePano.js
+index 994e63f..b716451 100644
+--- a/frontend/src/composables/usePano.js
++++ b/frontend/src/composables/usePano.js
+@@ -291,6 +291,25 @@ export function panoAssignees(html, { link = true } = {}) {
+   })
+ }
+ 
++/**
++ * The tasks a doc's rendered markdown points at, once each, in the order they
++ * appear: an assigned item's and any other link to a task alike.
++ */
++export function panoRelatedTasks(html) {
++  const page = document.createElement('div')
++  page.innerHTML = html
++  const seen = new Map()
++  // A chip's path is always a task's, and its name sits between the dot and the
++  // label. The old 'done' reads as the task status it stands for.
++  for (const chip of page.querySelectorAll('a.pano-assignee[data-pano-task]')) {
++    const path = chip.dataset.panoTask
++    if (seen.has(path)) continue
++    const [, , workspaceId, , id] = path.split('/')
++    seen.set(path, { path, workspaceId, id, name: chip.childNodes[1].textContent, status: chip.dataset.status === 'done' ? 'completed' : chip.dataset.status })
++  }
++  return [...seen.values()]
++}
++
+ /** Rendered markdown with a menu button on each checklist item, to assign it. */
+ export function panoItemMenus(html) {
+   return String(html || '').replace(/<input\b[^>]*type="checkbox"[^>]*>/g, (tag) => `${tag}<button type="button" class="pano-assign" data-pano-assign="" title="Assign to a workspace" aria-label="Assign to a workspace" aria-haspopup="menu">${DOTS}</button>`)
+diff --git a/frontend/src/composables/useTaskStatusStyle.js b/frontend/src/composables/useTaskStatusStyle.js
+index 977439b..9e33568 100644
+--- a/frontend/src/composables/useTaskStatusStyle.js
++++ b/frontend/src/composables/useTaskStatusStyle.js
+@@ -101,6 +101,20 @@ const ACCENT_CLASSES = {
+   unknown: 'bg-gray-200 dark:bg-zinc-700',
+ };
+ 
++// A ring the size of a checklist box, for a task listed beside a checklist:
++// filled with a check once completed, as a ticked box is, and otherwise
++// outlined in the dot's colour.
++const RING_CLASSES = {
++  pending: 'border-yellow-400',
++  ongoing: 'border-green-500 animate-pulse',
++  notstarted: 'border-gray-400 dark:border-zinc-500',
++  completed: 'bg-green-500 border-green-500',
++  rejected: 'border-red-500',
++  blocked: 'border-red-500',
++  cron: 'border-cyan-400',
++  unknown: 'border-gray-300 dark:border-zinc-600',
++};
++
+ /**
+  * Tailwind classes for a task's status dot.
+  *
+@@ -121,6 +135,16 @@ export function taskAccentClass(task) {
+   return ACCENT_CLASSES[taskStatusTone(task)];
+ }
+ 
++/**
++ * Tailwind classes for a task's status ring, which holds a check once completed.
++ *
++ * @param {object|string} task  a task, or a bare status string
++ * @returns {string}
++ */
++export function taskRingClass(task) {
++  return RING_CLASSES[taskStatusTone(task)];
++}
++
+ export function useTaskStatusStyle() {
+-  return { taskStatusTone, taskDotClass, taskAccentClass };
++  return { taskStatusTone, taskDotClass, taskAccentClass, taskRingClass };
+ }
+diff --git a/frontend/src/views/PanoDocView.vue b/frontend/src/views/PanoDocView.vue
+index 12950ba..cea9a90 100644
+--- a/frontend/src/views/PanoDocView.vue
++++ b/frontend/src/views/PanoDocView.vue
+@@ -10,15 +10,16 @@
+  * editor for it — or, at /pano/new, for a doc not written yet. Thin on purpose:
+  * the rules are in `usePano`, where they are tested.
+  */
+-import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
++import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+ import { useRoute, useRouter } from 'vue-router'
+ import { storeToRefs } from 'pinia'
+ import * as api from '../api'
+ import {
+   usePanoDoc, panoAuthor, panoColor, panoTilt, panoDate, expiresLabel, linkPanoFiles, formatFileSize, isOwnPanoDoc,
+-  panoCheckable, panoCheckboxIndex, formatMarkdown, panoAssignees, panoItemMenus, panoMentions,
++  panoCheckable, panoCheckboxIndex, formatMarkdown, panoAssignees, panoRelatedTasks, panoItemMenus, panoMentions,
+   mentionQuery, mentionMatches, insertMention, mentionedWorkspaces, PANO_COLORS, PANO_TASK_STATUSES,
+ } from '../composables/usePano'
++import { taskRingClass } from '../composables/useTaskStatusStyle'
+ import PanoTaskButton from '../components/PanoTaskButton.vue'
+ import PanoProgress from '../components/PanoProgress.vue'
+ import { renderMarkdown } from '../utils/markdown'
+@@ -30,7 +31,7 @@ import DeleteModal from '../components/DeleteModal.vue'
+ 
+ const route = useRoute()
+ const router = useRouter()
+-const id = route.path === '/pano/new' ? null : String(route.params.id)
++const id = route.path === '/pano/new' ? null : String(route.params.docId ?? route.params.id)
+ const {
+   doc, loading, error, busy, editing, draft, conflict,
+   load, startEditing, cancelEditing, reloadEditing, addDraftFile, removeDraftFile, save, checkItem, assignItem, remove, comment, attach,
+@@ -57,7 +58,23 @@ const preview = ref(false)
+ let deleting = false
+ 
+ // Read only inside v-else-if="doc", so a doc is always there.
+-const body = computed(() => panoItemMenus(panoAssignees(panoCheckable(linkPanoFiles(renderMarkdown(doc.value.markdown), doc.value.files)))))
++const TASK_PATH = /^\/workspaces\/([^/]+)\/tasks\/([^/]+)$/
++const assigned = computed(() => panoAssignees(panoCheckable(linkPanoFiles(renderMarkdown(doc.value.markdown), doc.value.files))))
++const body = computed(() => panoItemMenus(assigned.value))
++const relatedTasks = computed(() => (doc.value ? panoRelatedTasks(assigned.value) : []))
++// The related tasks' own titles, by path, read once each; a task that cannot be
++// read keeps the name its link carries.
++const taskTitles = ref({})
++const fetchedTasks = new Set()
++watch(relatedTasks, (tasks) => {
++  for (const t of tasks) {
++    if (fetchedTasks.has(t.path)) continue
++    fetchedTasks.add(t.path)
++    api.getTask(t.workspaceId, t.id).then((res) => {
++      if (res?.task?.title) taskTitles.value = { ...taskTitles.value, [t.path]: res.task.title }
++    }).catch(() => {})
++  }
++})
+ const draftBody = computed(() => renderMarkdown(draft.value.markdown || '*Nothing written yet.*'))
+ const color = computed(() => panoColor(editing.value ? draft.value.color : doc.value?.color))
+ const canSave = computed(() => !busy.value && !!draft.value.title.trim() && !!draft.value.markdown.trim())
+@@ -155,7 +172,6 @@ async function onBodyClick(event) {
+ 
+ // A task opens beside the doc on a large screen, where the Pano chat column
+ // has room for it, and as its own page on a small one.
+-const TASK_PATH = /^\/workspaces\/([^/]+)\/tasks\/([^/]+)$/
+ function openTask(path) {
+   const m = TASK_PATH.exec(path)
+   const wide = globalThis.matchMedia?.('(min-width: 1024px)').matches
+@@ -473,6 +489,18 @@ const trash = 'm14.74 9-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022
+             </ul>
+           </section>
+ 
++          <section v-if="relatedTasks.length" data-test="pano-related" class="hidden lg:block space-y-2">
++            <h3 :class="section">Related tasks</h3>
++            <ul class="space-y-1">
++              <li v-for="t in relatedTasks" :key="t.path" class="flex items-center gap-2 text-[12px] min-w-0">
++                <span class="w-3.5 h-3.5 rounded-full shrink-0 flex items-center justify-center border-[1.5px]" :class="taskRingClass(t.status)" data-test="pano-related-status" role="img" :aria-label="PANO_TASK_STATUSES[t.status]" :title="PANO_TASK_STATUSES[t.status]"><svg v-if="t.status === 'completed'" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round" class="w-[70%] h-[70%]"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg></span>
++                <a :href="t.path" data-test="pano-related-task" @click.prevent="openTask(t.path)"
++                  class="min-w-0 truncate font-bold text-gray-700 dark:text-zinc-300 underline decoration-dotted underline-offset-2" :title="taskTitles[t.path] || t.name">{{ taskTitles[t.path] || t.name }}</a>
++                <span data-test="pano-related-workspace" class="shrink-0 text-[10px] text-gray-400 dark:text-zinc-500">{{ panoAuthor(t.workspaceId, workspaces) }}</span>
++              </li>
++            </ul>
++          </section>
++
+           <section class="space-y-3">
+             <h3 :class="section">Comments</h3>
+             <p v-if="!doc.comments?.length" class="text-[11px] text-gray-400 dark:text-zinc-500">No comments yet.</p>
+diff --git a/frontend/src/webmcp/tools.js b/frontend/src/webmcp/tools.js
+index 33c0d25..3fe7f81 100644
+--- a/frontend/src/webmcp/tools.js
++++ b/frontend/src/webmcp/tools.js
+@@ -145,9 +145,9 @@ export function createToolCatalogue({ api, navigate, currentPage }) {
+         '"/edit". "/settings" takes "?tab=" general, setup, automations, notifications, memories, ' +
+         'skills, slack, input, storage or danger.\n' +
+         '- "/events", "/workflows", "/pano", each plus "/<id>"; "/skills", "/skills/<name>", "/pano/new", ' +
+-        '"/pano/chat/<workspaceId>/<taskId>".\n' +
++        '"/pano/[<id>/]chat/<workspaceId>/<taskId>".\n' +
+         '- "/machines", "/machines/<id>", "/sessions/<id>" (a terminal).\n' +
+-        '- "/extensions", "/extensions/<name>/<pageId>" (desktop only).\n' +
++        '- "/extensions", "/extensions/<name>/<pageId>" (desktop).\n' +
+         'Others are refused. Returns the page reached.',
+       properties: { path: str('An in-app path beginning with "/", e.g. "/workspaces/<workspaceId>/board".') },
+       required: ['path'],
+diff --git a/frontend/test/PanoViews.test.js b/frontend/test/PanoViews.test.js
+index 8609573..548e68e 100644
+--- a/frontend/test/PanoViews.test.js
++++ b/frontend/test/PanoViews.test.js
+@@ -18,6 +18,7 @@ const api = vi.hoisted(() => ({
+   fetchWorkspaces: vi.fn(),
+   listPanoDocs: vi.fn(),
+   getPanoDoc: vi.fn(),
++  getTask: vi.fn(),
+   createPanoDoc: vi.fn(),
+   updatePanoDoc: vi.fn(),
+   deletePanoDoc: vi.fn(),
+@@ -66,6 +67,7 @@ const { useWorkspaceStore } = await import('../src/stores/workspaceStore');
+ const { notifyWebMCPChange } = await import('../src/composables/useWebMCPChanges');
+ const { PANO_COLORS, PANO_MAX_FILE_BYTES, panoTilt, isPanoChatRoute } = await import('../src/composables/usePano');
+ const { default: PanoChatColumn } = await import('../src/components/PanoChatColumn.vue');
++const { taskRingClass } = await import('../src/composables/useTaskStatusStyle');
+ const { toasts } = (await import('../src/composables/useToasts')).useToasts();
+ 
+ // The app's `v-click-outside`, as `src/app.js` registers it.
+@@ -97,7 +99,7 @@ async function mount(at, workspaces = WORKSPACES) {
+       { path: '/workspaces/:id', component: { render: () => null } },
+       { path: '/pano/new', component: PanoDocView },
+       { path: '/pano/:id', component: PanoDocView },
+-      { path: '/pano/:id/chat/:workspaceId/:taskId', components: { default: PanoDocView, chat: { render: () => null } } },
++      { path: '/pano/:docId/chat/:workspaceId/:taskId', components: { default: PanoDocView, chat: { render: () => null } } },
+       { path: '/workspaces/:id/tasks/:taskId', component: { render: () => null } },
+     ],
+   });
+@@ -174,6 +176,7 @@ beforeEach(() => {
+   toasts.value = [];
+   bus.handlers.length = 0;
+   vi.clearAllMocks();
++  api.getTask.mockRejectedValue(new Error('not read'));
+   api.ensureSupervisorWorkspace.mockResolvedValue({ workspace: { id: 'sup', name: 'supervisor' } });
+   api.fetchWorkspaces.mockResolvedValue({ workspaces: WORKSPACES });
+ });
+@@ -943,6 +946,52 @@ describe('a doc', () => {
+       }
+     });
+ 
++    it('lists the tasks a doc points at above its comments, once each, and opens one beside the doc', async () => {
++      vi.stubGlobal('matchMedia', () => ({ matches: true }));
++      try {
++        api.getPanoDoc.mockResolvedValue({ doc: { ...DOC, markdown: '- [ ] ship → [@ops](/workspaces/ws2/tasks/t7 "ongoing")\n\nSee [the fix](/workspaces/ws1/tasks/t9) and [again](/workspaces/ws1/tasks/t9), [untitled](/workspaces/ws1/tasks/t8 "completed").' } });
++        api.getTask.mockImplementation(async (ws, id) => {
++          if (id === 't7') throw new Error('task not found');
++          if (id === 't8') return { task: { id } };
++          return { task: { id, title: 'Fix the long thing' } };
++        });
++        const { el, router } = await mount('/pano/d1');
++        await settle();
++        const links = $$(el, 'pano-related-task');
++        // The title of a task that can be read; the link's own text for one that cannot.
++        expect(links.map((a) => a.textContent)).toEqual(['@ops', 'Fix the long thing', 'untitled']);
++        expect(api.getTask).toHaveBeenCalledTimes(3);
++        // A status shows as its dot, named for screen readers, not as a word.
++        expect(text($(el, 'pano-related'))).not.toContain('Ongoing');
++        // like the doc's own checklist boxes, in the colours of every task list:
++        // a completed one holds a check.
++        const dots = $$(el, 'pano-related-status');
++        expect(dots.map((d) => d.getAttribute('aria-label'))).toEqual(['Ongoing', 'Not started', 'Completed']);
++        ['ongoing', 'notstarted', 'completed'].forEach((s, i) => expect(dots[i].className).toContain(taskRingClass(s)));
++        expect(dots.map((d) => !!d.querySelector('svg'))).toEqual([false, false, true]);
++        // Each names the workspace it belongs to.
++        expect($$(el, 'pano-related-workspace').map((s) => s.textContent)).toEqual(['ops', 'Home', 'Home']);
++        // Reading the doc again does not read its tasks again.
++        const { doc } = await api.getPanoDoc();
++        api.getPanoDoc.mockClear();
++        api.getPanoDoc.mockResolvedValue({ doc: { ...doc } });
++        await click($(el, 'pano-body').querySelector('input'));
++        await settle();
++        expect(api.getPanoDoc).toHaveBeenCalledTimes(1);
++        expect(api.getTask).toHaveBeenCalledTimes(3);
++        await click(links[1]);
++        await settle();
++        expect(router.currentRoute.value.path).toBe('/pano/d1/chat/ws1/t9');
++      } finally {
++        vi.unstubAllGlobals();
++      }
++    });
++
++    it('lists no related tasks when the doc points at none', async () => {
++      const { el } = await mount('/pano/d1');
++      expect($(el, 'pano-related')).toBeNull();
++    });
++
+     it('offers no workspace to assign to when there is none', async () => {
+       const { el } = await mount('/pano/d1');
+       useWorkspaceStore().workspaces = [];
+diff --git a/frontend/test/app.test.js b/frontend/test/app.test.js
+index 952ebef..e506e6b 100644
+--- a/frontend/test/app.test.js
++++ b/frontend/test/app.test.js
+@@ -51,7 +51,7 @@ describe('routes', () => {
+       '/pano/chat/:workspaceId/:taskId',
+       '/pano/new',
+       '/pano/:id',
+-      '/pano/:id/chat/:workspaceId/:taskId',
++      '/pano/:docId/chat/:workspaceId/:taskId',
+       '/skills',
+       '/skills/:name',
+       '/sessions/:id',
+diff --git a/frontend/test/pageKey.test.js b/frontend/test/pageKey.test.js
+index 39b2767..724dac1 100644
+--- a/frontend/test/pageKey.test.js
++++ b/frontend/test/pageKey.test.js
+@@ -14,8 +14,8 @@ describe('pageKey', () => {
+   })
+ 
+   it('keys a route by the key it names', () => {
+-    const meta = { remount: true, remountKey: (r) => `/pano/${r.params.id}` }
+-    expect(pageKey({ path: '/pano/d1/chat/w/t', params: { id: 'd1' }, meta })).toBe('/pano/d1')
++    const { meta } = routes.find(r => r.path === '/pano/:docId/chat/:workspaceId/:taskId')
++    expect(pageKey({ path: '/pano/d1/chat/w/t', params: { docId: 'd1' }, meta })).toBe('/pano/d1')
+   })
+ 
+   it('leaves every other route unkeyed', () => {
+@@ -32,7 +32,7 @@ describe('pageKey', () => {
+       '/machines/:id',
+       '/pano/new',
+       '/pano/:id',
+-      '/pano/:id/chat/:workspaceId/:taskId',
++      '/pano/:docId/chat/:workspaceId/:taskId',
+       '/skills/:name',
+       '/sessions/:id',
+       '/workflows/:id',
+diff --git a/frontend/test/taskStatusStyle.test.js b/frontend/test/taskStatusStyle.test.js
+index 348af4e..a51fbce 100644
+--- a/frontend/test/taskStatusStyle.test.js
++++ b/frontend/test/taskStatusStyle.test.js
+@@ -7,6 +7,7 @@ import { describe, it, expect } from 'vitest'
+ import {
+   taskAccentClass,
+   taskDotClass,
++  taskRingClass,
+   taskStatusTone,
+   useTaskStatusStyle,
+ } from '../src/composables/useTaskStatusStyle'
+@@ -132,6 +133,18 @@ describe('taskAccentClass', () => {
+   })
+ })
+ 
++describe('taskRingClass', () => {
++  it('outlines a ring in the dot\'s hue, and fills it only once completed', () => {
++    const hue = (cls, part) => cls.match(new RegExp(`${part}-([a-z]+)-`))?.[1]
++    for (const status of ['ongoing', 'notstarted', 'completed', 'rejected', 'blocked', 'cron']) {
++      expect(hue(taskRingClass(status), 'border')).toBe(hue(taskDotClass(status), 'bg'))
++      expect(taskRingClass(status).includes('bg-')).toBe(status === 'completed')
++    }
++    expect(taskRingClass(task({ status: 'notstarted', assignee: 'human' }))).toBe('border-yellow-400')
++    expect(taskRingClass('something-else')).toBeTruthy()
++  })
++})
++
+ describe('useTaskStatusStyle', () => {
+   it('hands back the same functions, for components that prefer the composable form', () => {
+     const style = useTaskStatusStyle()
+@@ -139,5 +152,6 @@ describe('useTaskStatusStyle', () => {
+     expect(style.taskStatusTone).toBe(taskStatusTone)
+     expect(style.taskDotClass).toBe(taskDotClass)
+     expect(style.taskAccentClass).toBe(taskAccentClass)
++    expect(style.taskRingClass).toBe(taskRingClass)
+   })
+ })
+diff --git a/frontend/test/usePano.test.js b/frontend/test/usePano.test.js
+index aba90ad..ec230db 100644
+--- a/frontend/test/usePano.test.js
++++ b/frontend/test/usePano.test.js
+@@ -50,6 +50,7 @@ import {
+   mentionQuery,
+   mentionedWorkspaces,
+   panoAssignees,
++  panoRelatedTasks,
+   panoItemMenus,
+   panoItemTaskBody,
+   panoItemText,
+@@ -818,6 +819,16 @@ describe('assigning a checklist item', () => {
+     expect(panoAssignees(html, { link: false })).toBe('<li>x <span class="pano-assignee" data-status="blocked" title="Blocked · task t1"><span class="pano-status" aria-hidden="true"></span>@api<span class="pano-status-label">Blocked</span></span></li>');
+   });
+ 
++  it('lists the tasks a doc points at once each, in order, with their workspace', () => {
++    const chip = (path, name, status) => `<span class="md-dead-link" title="${path}" data-link-title="${status}">${name}</span>`;
++    const html = `<li>${chip(PATH, '@api', 'ongoing')}</li><li>${chip('/workspaces/w2/tasks/t2', '@web', 'done')}</li><p>${chip(PATH, 'again', 'ongoing')}</p>`;
++    expect(panoRelatedTasks(panoAssignees(html))).toEqual([
++      { path: PATH, workspaceId: PATH.split('/')[2], id: 't1', name: '@api', status: 'ongoing' },
++      { path: '/workspaces/w2/tasks/t2', workspaceId: 'w2', id: 't2', name: '@web', status: 'completed' },
++    ]);
++    expect(panoRelatedTasks(panoAssignees(html, { link: false }))).toEqual([]);
++  });
++
+   it('reads a missing or unknown status as not started, and leaves other dead links', () => {
+     expect(panoAssignees(`<span class="md-dead-link" title="${PATH}">@a</span>`)).toContain('data-status="notstarted"');
+     expect(panoAssignees(`<span class="md-dead-link" title="${PATH}" data-link-title="nope">@a</span>`)).toContain('title="Not started · task t1"');
+diff --git a/frontend/test/useWebMCP.test.js b/frontend/test/useWebMCP.test.js
+index a8a1cbc..885b39c 100644
+--- a/frontend/test/useWebMCP.test.js
++++ b/frontend/test/useWebMCP.test.js
+@@ -277,6 +277,7 @@ describe('the navigate tool\'s map of the interface', () => {
+     '/pano/new',
+     '/pano/p1',
+     '/pano/chat/ws1/t1',
++    '/pano/p1/chat/ws1/t1',
+     '/sessions/s1',
+     '/extensions',
+     '/extensions/acme/home',
+diff --git a/qa/tests/pano.spec.js b/qa/tests/pano.spec.js
+index e116bc5..7f5204f 100644
+--- a/qa/tests/pano.spec.js
++++ b/qa/tests/pano.spec.js
+@@ -4,7 +4,7 @@
+ 
+ import { crc32, deflateSync } from 'node:zlib'
+ import { test, expect } from '../lib/fixtures.js'
+-import { agentSession, nextResponse, setTaskStatus, unique, watchTraffic } from '../lib/app.js'
++import { agentSession, createTask, nextResponse, setTaskStatus, unique, watchTraffic } from '../lib/app.js'
+ 
+ // A solid PNG, so a linked image has something to show.
+ function png(width, height, [r, g, b]) {
+@@ -316,3 +316,24 @@ test('a write on a stale version is refused, for an agent and for the person', a
+ 
+   traffic.expectClean({ allow: ['409 /api/v1/pano/' + created.id] })
+ })
++
++// A task a doc points at opens in the chat column beside the doc on a large
++// screen, from an item's chip and from the related tasks above the comments.
++test('a task linked from a doc opens beside it', async ({ page, workspace }) => {
++  const traffic = watchTraffic(page)
++  const call = await agentSession(page, workspace.id)
++  const task = await createTask(page, workspace.id, unique('a task for the side column'), 'ongoing')
++  const doc = await pano(call, {
++    action: 'save',
++    payload: { title: unique('related'), markdown: `- [ ] ship it → [@qa](/workspaces/${workspace.id}/tasks/${task.id} "ongoing")\n\nSee also [this task](/workspaces/${workspace.id}/tasks/${task.id}).` },
++  })
++  await page.goto(`/pano/${doc.id}`)
++
++  await expect(page.getByTestId('pano-related-task')).toHaveText(task.title)
++  await page.getByTestId('pano-related-task').click()
++  await expect(page).toHaveURL(`/pano/${doc.id}/chat/${workspace.id}/${task.id}`, { timeout: 60_000 })
++  await expect(page.locator('[data-pano-chat]')).toBeVisible()
++  await expect(page.getByTestId('pano-body')).toBeVisible()
++  if (process.env.QA_SCREENSHOT) await page.screenshot({ path: process.env.QA_SCREENSHOT })
++  traffic.expectClean()
++})
