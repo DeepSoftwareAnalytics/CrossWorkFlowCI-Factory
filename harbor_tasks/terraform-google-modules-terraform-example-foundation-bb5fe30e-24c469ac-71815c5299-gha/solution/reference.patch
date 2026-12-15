@@ -1,0 +1,549 @@
+diff --git a/helpers/foundation-deployer/gcp/gcp.go b/helpers/foundation-deployer/gcp/gcp.go
+index a1c3911..0226fde 100644
+--- a/helpers/foundation-deployer/gcp/gcp.go
++++ b/helpers/foundation-deployer/gcp/gcp.go
+@@ -265,5 +265,5 @@ func (g GCP) GetDockerImageDigest(t testing.TB, project, imageName string) (stri
+ 
+ func (g GCP) GetServiceAccountAccessToken(t testing.TB, sa_email string) string {
+ 	cmd := fmt.Sprintf("auth print-access-token --impersonate-service-account=%s", sa_email)
+-	return g.Runf(t,cmd).Get("token").String()
++	return g.Runf(t, cmd).Get("token").String()
+ }
+diff --git a/helpers/foundation-deployer/github/github.go b/helpers/foundation-deployer/github/github.go
+index 79fe1cc..1700501 100644
+--- a/helpers/foundation-deployer/github/github.go
++++ b/helpers/foundation-deployer/github/github.go
+@@ -62,7 +62,10 @@ func NewGH() GH {
+ func triggerNewBuild(t testing.TB, ctx context.Context, owner, repo, token, commitSha string, runID int64) (int64, string, string, error) {
+ 	ts := oauth2.StaticTokenSource(&oauth2.Token{AccessToken: token})
+ 	tc := oauth2.NewClient(ctx, ts)
+-	client := github.NewClient(tc)
++	client, err := github.NewClient(github.WithHTTPClient(tc))
++	if err != nil {
++		return 0, "", "", fmt.Errorf("failed to create github client: %w", err)
++	}
+ 
+ 	resp, err := client.Actions.RerunWorkflowByID(ctx, owner, repo, runID)
+ 	if err != nil {
+@@ -122,7 +125,10 @@ func triggerNewBuild(t testing.TB, ctx context.Context, owner, repo, token, comm
+ func (g GH) GetLastActionState(t testing.TB, ctx context.Context, owner, repo, token, commitSha string) (int64, string, string, error) {
+ 	ts := oauth2.StaticTokenSource(&oauth2.Token{AccessToken: token})
+ 	tc := oauth2.NewClient(ctx, ts)
+-	client := github.NewClient(tc)
++	client, err := github.NewClient(github.WithHTTPClient(tc))
++	if err != nil {
++		return 0, "", "", fmt.Errorf("failed to create github client: %w", err)
++	}
+ 
+ 	opts := &github.ListWorkflowRunsOptions{
+ 		HeadSHA: commitSha,
+@@ -162,7 +168,10 @@ func (g GH) GetLastActionState(t testing.TB, ctx context.Context, owner, repo, t
+ func (g GH) GetActionState(t testing.TB, ctx context.Context, owner, repo, token string, runID int64) (string, string, error) {
+ 	ts := oauth2.StaticTokenSource(&oauth2.Token{AccessToken: token})
+ 	tc := oauth2.NewClient(ctx, ts)
+-	client := github.NewClient(tc)
++	client, err := github.NewClient(github.WithHTTPClient(tc))
++	if err != nil {
++		return "", "", fmt.Errorf("failed to create github client: %w", err)
++	}
+ 
+ 	run, _, err := client.Actions.GetWorkflowRunByID(ctx, owner, repo, runID)
+ 	if err != nil {
+@@ -185,7 +194,10 @@ func (g GH) GetActionState(t testing.TB, ctx context.Context, owner, repo, token
+ func (g GH) GetBuildLogs(t testing.TB, ctx context.Context, owner, repo, token string, runID int64) (string, error) {
+ 	ts := oauth2.StaticTokenSource(&oauth2.Token{AccessToken: token})
+ 	tc := oauth2.NewClient(ctx, ts)
+-	client := github.NewClient(tc)
++	client, err := github.NewClient(github.WithHTTPClient(tc))
++	if err != nil {
++		return "", fmt.Errorf("failed to create github client: %w", err)
++	}
+ 
+ 	listJobsOpts := &github.ListWorkflowJobsOptions{
+ 		ListOptions: github.ListOptions{PerPage: 10},
+diff --git a/helpers/foundation-deployer/gitlab/gitlab.go b/helpers/foundation-deployer/gitlab/gitlab.go
+index 833ae7d..d53a61a 100644
+--- a/helpers/foundation-deployer/gitlab/gitlab.go
++++ b/helpers/foundation-deployer/gitlab/gitlab.go
+@@ -43,7 +43,7 @@ const (
+ )
+ 
+ type GL struct {
+-	TriggerNewBuild func(t testing.TB, ctx context.Context, owner, project, token string, jobID int) (int, string, error)
++	TriggerNewBuild func(t testing.TB, ctx context.Context, owner, project, token string, jobID int64) (int64, string, error)
+ 	sleepTime       time.Duration
+ }
+ 
+@@ -56,7 +56,7 @@ func NewGL() GL {
+ }
+ 
+ // triggerNewBuild triggers a new job execution
+-func triggerNewBuild(t testing.TB, ctx context.Context, owner, project, token string, jobID int) (int, string, error) {
++func triggerNewBuild(t testing.TB, ctx context.Context, owner, project, token string, jobID int64) (int64, string, error) {
+ 
+ 	git, err := gitlab.NewClient(token)
+ 	if err != nil {
+@@ -78,7 +78,7 @@ func triggerNewBuild(t testing.TB, ctx context.Context, owner, project, token st
+ }
+ 
+ // GetLastJobStatusForSHA finds the latest job associated with a specific commit SHA
+-func (g GL) GetLastJobStatusForSHA(t testing.TB, ctx context.Context, owner, project, token, sha string) (string, int, error) {
++func (g GL) GetLastJobStatusForSHA(t testing.TB, ctx context.Context, owner, project, token, sha string) (string, int64, error) {
+ 	git, err := gitlab.NewClient(token)
+ 	if err != nil {
+ 		return "", 0, fmt.Errorf("failed to create client: %v", err)
+@@ -130,7 +130,7 @@ func (g GL) GetLastJobStatusForSHA(t testing.TB, ctx context.Context, owner, pro
+ }
+ 
+ // GetJobLogs returns the execution logs of a given job
+-func (g GL) GetJobLogs(t testing.TB, ctx context.Context, owner, project, token string, jobID int) (string, error) {
++func (g GL) GetJobLogs(t testing.TB, ctx context.Context, owner, project, token string, jobID int64) (string, error) {
+ 	git, err := gitlab.NewClient(token)
+ 	if err != nil {
+ 		return "", fmt.Errorf("failed to create client: %v", err)
+@@ -154,7 +154,7 @@ func (g GL) GetJobLogs(t testing.TB, ctx context.Context, owner, project, token
+ }
+ 
+ // GetJobStatus returns the status of a given gob
+-func (g GL) GetJobStatus(t testing.TB, ctx context.Context, owner, project, token string, jobID int) (string, error) {
++func (g GL) GetJobStatus(t testing.TB, ctx context.Context, owner, project, token string, jobID int64) (string, error) {
+ 	git, err := gitlab.NewClient(token)
+ 	if err != nil {
+ 		return "", fmt.Errorf("failed to create client: %v", err)
+@@ -169,7 +169,7 @@ func (g GL) GetJobStatus(t testing.TB, ctx context.Context, owner, project, toke
+ }
+ 
+ // GetFinalJobStatus return the final state of a running job
+-func (g GL) GetFinalJobStatus(t testing.TB, ctx context.Context, owner, project, token string, jobID int, maxBuildRetry int) (string, error) {
++func (g GL) GetFinalJobStatus(t testing.TB, ctx context.Context, owner, project, token string, jobID int64, maxBuildRetry int) (string, error) {
+ 	var status string
+ 	var err error
+ 	count := 0
+@@ -199,7 +199,7 @@ func (g GL) GetFinalJobStatus(t testing.TB, ctx context.Context, owner, project,
+ // WaitBuildSuccess waits for the current job in a project to finish.
+ func (g GL) WaitBuildSuccess(t testing.TB, owner, project, token, commitSha, failureMsg string, maxBuildRetry, maxErrorRetries int, timeBetweenErrorRetries time.Duration) error {
+ 	var status string
+-	var jobID int
++	var jobID int64
+ 	var err error
+ 
+ 	// wait for the new job to be created and appear in the API results
+@@ -292,7 +292,7 @@ func (g GL) AddProjectsToJobTokenScope(t testing.TB, owner, cicdProject, token s
+ }
+ 
+ // getProjectIDByPath returns the ID or a project given its path
+-func getProjectIDByPath(git *gitlab.Client, ctx context.Context, projectPath string) (int, error) {
++func getProjectIDByPath(git *gitlab.Client, ctx context.Context, projectPath string) (int64, error) {
+ 	project, _, err := git.Projects.GetProject(projectPath, nil, gitlab.WithContext(ctx))
+ 	if err != nil {
+ 		return 0, fmt.Errorf("failed to get project '%s': %w", projectPath, err)
+diff --git a/helpers/foundation-deployer/go.mod b/helpers/foundation-deployer/go.mod
+index d2367ba..5432470 100644
+--- a/helpers/foundation-deployer/go.mod
++++ b/helpers/foundation-deployer/go.mod
+@@ -7,13 +7,13 @@ require (
+ 	cloud.google.com/go/iam v1.12.0
+ 	cloud.google.com/go/resourcemanager v1.16.0
+ 	github.com/GoogleCloudPlatform/cloud-foundation-toolkit/infra/blueprint-test v0.18.0
+-	github.com/gruntwork-io/terratest v0.55.0
++	github.com/gruntwork-io/terratest v1.0.1
+ 	github.com/hashicorp/hcl/v2 v2.24.0
+ 	github.com/mitchellh/go-testing-interface v1.14.2-0.20210821155943-2d9075ca8770
+ 	github.com/stretchr/testify v1.12.1
+ 	github.com/terraform-google-modules/terraform-example-foundation/test/integration v0.0.0-20261022180513-48cbcc881441
+ 	github.com/tidwall/gjson v1.20.0
+-	gitlab.com/gitlab-org/api/client-go v0.158.0
++	gitlab.com/gitlab-org/api/client-go/v3 v3.56.1
+ 	google.golang.org/api v0.290.0
+ )
+ 
+@@ -23,13 +23,10 @@ require (
+ 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
+ 	github.com/google/go-querystring v1.2.0 // indirect
+ 	github.com/hashicorp/go-retryablehttp v0.7.8 // indirect
+-	github.com/kr/text v0.2.0 // indirect
+ 	go.opentelemetry.io/auto/sdk v1.2.1 // indirect
+ 	go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc v0.67.0 // indirect
+-	go.opentelemetry.io/otel/log v1.47.0 // indirect
+-	go.yaml.in/yaml/v3 v3.0.5 // indirect
+-	golang.org/x/exp v0.0.0-20260611194520-c48552f49976 // indirect
+-	golang.org/x/time v0.15.0 // indirect
++	go.yaml.in/yaml/v3 v3.0.6 // indirect
++	golang.org/x/time v0.16.0 // indirect
+ 	google.golang.org/genproto v0.0.0-20260319201613-d00831a3d3e7 // indirect
+ 	google.golang.org/genproto/googleapis/api v0.0.0-20260630182238-925bb5da69e7 // indirect
+ )
+@@ -42,10 +39,10 @@ require (
+ 	github.com/apparentlymart/go-textseg/v15 v15.0.0 // indirect
+ 	github.com/bgentry/go-netrc v0.0.0-20140422174119-9fd32a8b3d3d // indirect
+ 	github.com/felixge/httpsnoop v1.0.4 // indirect
+-	github.com/go-logr/logr v1.4.4 // indirect
++	github.com/go-logr/logr v1.4.3 // indirect
+ 	github.com/go-logr/stdr v1.2.2 // indirect
+ 	github.com/google/go-cmp v0.7.0 // indirect
+-	github.com/google/go-github/v58 v58.0.0
++	github.com/google/go-github/v93 v93.0.0
+ 	github.com/google/s2a-go v0.1.9 // indirect
+ 	github.com/google/uuid v1.6.0 // indirect
+ 	github.com/googleapis/enterprise-certificate-proxy v0.3.18 // indirect
+@@ -76,13 +73,13 @@ require (
+ 	golang.org/x/crypto v0.54.0 // indirect
+ 	golang.org/x/mod v0.37.0 // indirect
+ 	golang.org/x/net v0.57.0 // indirect
+-	golang.org/x/oauth2 v0.36.0
++	golang.org/x/oauth2 v0.37.0
+ 	golang.org/x/sync v0.22.0 // indirect
+-	golang.org/x/sys v0.47.0 // indirect
++	golang.org/x/sys v0.48.0 // indirect
+ 	golang.org/x/text v0.40.0 // indirect
+ 	golang.org/x/tools v0.47.0 // indirect
+ 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260706201446-f0a921348800 // indirect
+-	google.golang.org/grpc v1.83.1 // indirect
+-	google.golang.org/protobuf v1.36.11 // indirect
++	google.golang.org/grpc v1.83.2 // indirect
++	google.golang.org/protobuf v1.36.12-0.20260120151049-f2248ac996af // indirect
+ 	gopkg.in/yaml.v3 v3.0.1
+ )
+diff --git a/helpers/foundation-deployer/go.sum b/helpers/foundation-deployer/go.sum
+index cfb8e6f..9f6f871 100644
+--- a/helpers/foundation-deployer/go.sum
++++ b/helpers/foundation-deployer/go.sum
+@@ -26,7 +26,6 @@ github.com/cespare/xxhash/v2 v2.3.0 h1:UL815xU9SqsFlibzuggzjXhog7bL6oX9BbNZnL2UF
+ github.com/cespare/xxhash/v2 v2.3.0/go.mod h1:VGX0DQ3Q6kWi7AoAeZDth3/j3BFtOZR5XLFGgcrjCOs=
+ github.com/cncf/xds/go v0.0.0-20260202195803-dba9d589def2 h1:aBangftG7EVZoUb69Os8IaYg++6uMOdKK83QtkkvJik=
+ github.com/cncf/xds/go v0.0.0-20260202195803-dba9d589def2/go.mod h1:qwXFYgsP6T7XnJtbKlf1HP8AjxZZyzxMmc+Lq5GjlU4=
+-github.com/creack/pty v1.1.9/go.mod h1:oKZEueFk5CKHvIhNR5MUki03XCEU+Q6VDXinZuGJ33E=
+ github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc h1:U9qPSI2PIWSS1VwoXQT9A3Wy9MM3WgvqSxFWenqJduM=
+ github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
+ github.com/envoyproxy/go-control-plane v0.14.0 h1:hbG2kr4RuFj222B6+7T83thSPqLjwBIfQawTkC++2HA=
+@@ -39,8 +38,8 @@ github.com/fatih/color v1.16.0/go.mod h1:fL2Sau1YI5c0pdGEVCbKQbLXB6edEj1ZgiY4Nij
+ github.com/felixge/httpsnoop v1.0.4 h1:NFTV2Zj1bL4mc9sqWACXbQFVBBg2W3GPvqp8/ESS2Wg=
+ github.com/felixge/httpsnoop v1.0.4/go.mod h1:m8KPJKqk1gH5J9DgRY2ASl2lWCfGKXixSwevea8zH2U=
+ github.com/go-logr/logr v1.2.2/go.mod h1:jdQByPbusPIv2/zmleS9BjJVeZ6kBagPoEUsqbVz/1A=
+-github.com/go-logr/logr v1.4.4 h1:tG4xh9yMsRCAiodLVTxyrkzSZ9+o0L1Kg/+cPVcbP/8=
+-github.com/go-logr/logr v1.4.4/go.mod h1:9T104GzyrTigFIr8wt5mBrctHMim0Nb2HLGrmQ40KvY=
++github.com/go-logr/logr v1.4.3 h1:CjnDlHq8ikf6E492q6eKboGOC0T8CDaOvkHCIg8idEI=
++github.com/go-logr/logr v1.4.3/go.mod h1:9T104GzyrTigFIr8wt5mBrctHMim0Nb2HLGrmQ40KvY=
+ github.com/go-logr/stdr v1.2.2 h1:hSWxHoqTgW2S2qGc0LTAI563KZ5YKYRhT3MFKZMbjag=
+ github.com/go-logr/stdr v1.2.2/go.mod h1:mMo/vtBO5dYbehREoey6XUKy/eSumjCCveDpRre4VKE=
+ github.com/go-test/deep v1.0.7 h1:/VSMRlnY/JSyqxQUzQLKVMAskpY/NZKFA5j2P+0pP2M=
+@@ -50,8 +49,8 @@ github.com/golang/protobuf v1.5.4/go.mod h1:lnTiLA8Wa4RWRcIUkrtSVa5nRhsEGBg48fD6
+ github.com/google/go-cmp v0.6.0/go.mod h1:17dUlkBOakJ0+DkrSSNjCkIjxS6bF9zb3elmeNGIjoY=
+ github.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=
+ github.com/google/go-cmp v0.7.0/go.mod h1:pXiqmnSA92OHEEa9HXL2W4E7lf9JzCmGVUdgjX3N/iU=
+-github.com/google/go-github/v58 v58.0.0 h1:Una7GGERlF/37XfkPwpzYJe0Vp4dt2k1kCjlxwjIvzw=
+-github.com/google/go-github/v58 v58.0.0/go.mod h1:k4hxDKEfoWpSqFlc8LTpGd9fu2KrV1YAa6Hi6FmDNY4=
++github.com/google/go-github/v93 v93.0.0 h1:qElXPLv+XbSz1qrLdWyb0t3gSYGsWBTzr9T4/PZTCfk=
++github.com/google/go-github/v93 v93.0.0/go.mod h1:l8I3rt4/mdjANKpg4Y84LEy9HJQCetUkZ8WTl2bPU8M=
+ github.com/google/go-querystring v1.2.0 h1:yhqkPbu2/OH+V9BfpCVPZkNmUXhb2gBxJArfhIxNtP0=
+ github.com/google/go-querystring v1.2.0/go.mod h1:8IFJqpSRITyJ8QhQ13bmbeMBDfmeEJZD5A0egEOmkqU=
+ github.com/google/s2a-go v0.1.9 h1:LGD7gtMgezd8a/Xak7mEWL0PjoTQFvpRudN895yqKW0=
+@@ -62,8 +61,8 @@ github.com/googleapis/enterprise-certificate-proxy v0.3.18 h1:hvVi34VucdrV1IIsiW
+ github.com/googleapis/enterprise-certificate-proxy v0.3.18/go.mod h1:rSEsBUemEBZEexP2y6jPp16LUmUbjmSbcPMQizR0o4k=
+ github.com/googleapis/gax-go/v2 v2.23.0 h1:Tchl7qkvE7Ip3y+ztvNufYFvkfqTe7NfLTYGIdJRLuE=
+ github.com/googleapis/gax-go/v2 v2.23.0/go.mod h1:rBQKOVJCdb8IFEzg+FCwlt1LP/xMDGuqUXhUG+XMXEg=
+-github.com/gruntwork-io/terratest v0.55.0 h1:NgG6lm2dArdQ3KcOofw6PTfVRK1Flt7L3NNhFSBo72A=
+-github.com/gruntwork-io/terratest v0.55.0/go.mod h1:OE0Jsc8Wn5kw/QySLbBd53g9Gt+xfDyDKChwRHwkKvI=
++github.com/gruntwork-io/terratest v1.0.1 h1:5CCp4Matgw5S42t5VW79mLN3YcaN5cEqNpTprVjuzIQ=
++github.com/gruntwork-io/terratest v1.0.1/go.mod h1:2lK9XvvGJ+GhsvA6tO7LpALWG34nu+1QecgexHKAGZ8=
+ github.com/hashicorp/errwrap v1.0.0/go.mod h1:YH+1FKiLXxHSkmPseP+kNlulaMuP3n2brvKWEqk/Jc4=
+ github.com/hashicorp/errwrap v1.1.0 h1:OxrOeh75EUXMY8TBjag2fzXGZ40LB6IKw45YeGUDY2I=
+ github.com/hashicorp/errwrap v1.1.0/go.mod h1:YH+1FKiLXxHSkmPseP+kNlulaMuP3n2brvKWEqk/Jc4=
+@@ -134,48 +133,44 @@ github.com/zclconf/go-cty v1.18.1 h1:yEGE8M4iIZlyKQURZNb2SnEyZlZHUcBCnx6KF81KuwM
+ github.com/zclconf/go-cty v1.18.1/go.mod h1:qpnV6EDNgC1sns/AleL1fvatHw72j+S+nS+MJ+T2CSg=
+ github.com/zclconf/go-cty-debug v0.0.0-20240509010212-0d6042c53940 h1:4r45xpDWB6ZMSMNJFMOjqrGHynW3DIBuR2H9j0ug+Mo=
+ github.com/zclconf/go-cty-debug v0.0.0-20240509010212-0d6042c53940/go.mod h1:CmBdvvj3nqzfzJ6nTCIwDTPZ56aVGvDrmztiO5g3qrM=
+-gitlab.com/gitlab-org/api/client-go v0.158.0 h1:CfWA94ZaU4STlIfsYBGcpks3eUVojXvNFaytmNptbX8=
+-gitlab.com/gitlab-org/api/client-go v0.158.0/go.mod h1:D0DHF7ILUfFo/JcoGMAEndiKMm8SiP/WjyJ4OfXxCKw=
++gitlab.com/gitlab-org/api/client-go/v3 v3.56.1 h1:mHkhLjJW1+toSIu3BknDqk1+TO3l5aLbUJoAhbQDtUM=
++gitlab.com/gitlab-org/api/client-go/v3 v3.56.1/go.mod h1:8cuzgeUJzkVvaRvw57iZ8foGmL5q8GZXi4lHTiF5edY=
+ go.opentelemetry.io/auto/sdk v1.2.1 h1:jXsnJ4Lmnqd11kwkBV2LgLoFMZKizbCi5fNZ/ipaZ64=
+ go.opentelemetry.io/auto/sdk v1.2.1/go.mod h1:KRTj+aOaElaLi+wW1kO/DZRXwkF4C5xPbEe3ZiIhN7Y=
+ go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc v0.67.0 h1:yI1/OhfEPy7J9eoa6Sj051C7n5dvpj0QX8g4sRchg04=
+ go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc v0.67.0/go.mod h1:NoUCKYWK+3ecatC4HjkRktREheMeEtrXoQxrqYFeHSc=
+ go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp v0.67.0 h1:OyrsyzuttWTSur2qN/Lm0m2a8yqyIjUVBZcxFPuXq2o=
+ go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp v0.67.0/go.mod h1:C2NGBr+kAB4bk3xtMXfZ94gqFDtg/GkI7e9zqGh5Beg=
+-go.opentelemetry.io/otel v1.47.0 h1:j7ALJ/zgkS7Z6aeJW09p8VC9804bC+PpeTfCD4XPnOM=
+-go.opentelemetry.io/otel v1.47.0/go.mod h1:8wS9O2qfXrYrzp6hIF/HOYJJf/wIhFPhR2xLuP+iXQU=
+-go.opentelemetry.io/otel/log v1.47.0 h1:cOTS1CcLbSQeZKanGJ+0JpF/+t4PELi3O3bbl2lqCcI=
+-go.opentelemetry.io/otel/log v1.47.0/go.mod h1:9byitSQ5pLC6PpqwGXjqdMKya6ZTswHRZh2vvXT33nw=
+-go.opentelemetry.io/otel/metric v1.47.0 h1:4PptaldXx3Eat1XjMZ68pPJEs5wrhlemctZE9a3UdWY=
+-go.opentelemetry.io/otel/metric v1.47.0/go.mod h1:ADGSXxRrXM6bjbvLo535EstVFlPpPYZm4LBKixjDHwU=
++go.opentelemetry.io/otel v1.44.0 h1:JjwHmHpA4iZ3wBxluu2fbbE7j4kqlE8jXyAyPXH7HqU=
++go.opentelemetry.io/otel v1.44.0/go.mod h1:BMgjTHL9WPRlRjL2oZCBTL4whCGtXch2H4BhOPIAyYc=
++go.opentelemetry.io/otel/metric v1.44.0 h1:1w0gILTcHdr3YI+ixLyjemwrVnsMURbTZFrSYCdDdmc=
++go.opentelemetry.io/otel/metric v1.44.0/go.mod h1:8O7hanEPBNgEMmybD3s2VBKcgWOCsA6tzHBPODAiquo=
+ go.opentelemetry.io/otel/sdk v1.44.0 h1:nHYwb9lK+fJPU/dnT6s7W7Z8itMWyqrnVfbheVYrZ58=
+ go.opentelemetry.io/otel/sdk v1.44.0/go.mod h1:Osuydd3Se74nqjAKxid74N5eC+jfEqfTegHRnq58oK0=
+ go.opentelemetry.io/otel/sdk/metric v1.44.0 h1:3LlKgI+VjbVsjNRFZJZAJ30WjXC5VkNRks6si09iEfI=
+ go.opentelemetry.io/otel/sdk/metric v1.44.0/go.mod h1:5B5pMARnXxKhltooO4xUuCBorl65a4EpnTalObqOigA=
+-go.opentelemetry.io/otel/trace v1.47.0 h1:JOjX/Oci8K94QHddo+bbfya/Ai/nf6/dt9ZfrFNWSrM=
+-go.opentelemetry.io/otel/trace v1.47.0/go.mod h1:jNaSLa2PZEYFG6fRjJABAu+bw4FS08uDmPg28lTghu0=
+-go.yaml.in/yaml/v3 v3.0.5 h1:N6y/pJk8buWs9NY5ERU2HSMfm+IuD/OtfdAnq6kESPw=
+-go.yaml.in/yaml/v3 v3.0.5/go.mod h1:HVTZu1O7/Vkt2N+BFy8Zza+lnLsABggaTM2ZpNIGuKg=
++go.opentelemetry.io/otel/trace v1.44.0 h1:jxF5CsGYCe74MCRx2X4g7WsY/VBKRqqpNvXlX/6gtIk=
++go.opentelemetry.io/otel/trace v1.44.0/go.mod h1:oLl1jrMQAVo6v3GAggN+1VH9VIz9iUSvW53sW1Q8PIE=
++go.yaml.in/yaml/v3 v3.0.6 h1:zcDfvjXEqTQmpjniUBLc91xYJMB2c4QOFxEF/LCEckM=
++go.yaml.in/yaml/v3 v3.0.6/go.mod h1:HVTZu1O7/Vkt2N+BFy8Zza+lnLsABggaTM2ZpNIGuKg=
+ golang.org/x/crypto v0.54.0 h1:YLIA59K4fiNzHzjnZt2tUJQjQtUWfWbeHBqKtk3eScw=
+ golang.org/x/crypto v0.54.0/go.mod h1:KWL8ny2AZdGR2cWmzeHrp2azQPGogOv+HeQaVEXC2dk=
+-golang.org/x/exp v0.0.0-20260611194520-c48552f49976 h1:X8Hz2ImujgbmetVuW+w2YkyZChE3cBpZi2P158rTG9M=
+-golang.org/x/exp v0.0.0-20260611194520-c48552f49976/go.mod h1:vnf4pv9iKZXY58sQE1L86zmNWJ4159e1RkcWiLCkeEY=
+ golang.org/x/mod v0.37.0 h1:vF1DjpVEshcIqoEaauuHebaLk1O1forxjxBaVn884JQ=
+ golang.org/x/mod v0.37.0/go.mod h1:m8S8VeM9r4dzDwjrKO0a1sZP3YjeMamRRlD+fmR2Q/0=
+ golang.org/x/net v0.57.0 h1:K5+3DljvIuDG9/Jv9rvyMywYNFCQ9RSUY6OOTTkT+tE=
+ golang.org/x/net v0.57.0/go.mod h1:KpXc8iv+r3XplLAG/f7Jsf9RPszJzdR0f58q9vGOuEU=
+-golang.org/x/oauth2 v0.36.0 h1:peZ/1z27fi9hUOFCAZaHyrpWG5lwe0RJEEEeH0ThlIs=
+-golang.org/x/oauth2 v0.36.0/go.mod h1:YDBUJMTkDnJS+A4BP4eZBjCqtokkg1hODuPjwiGPO7Q=
++golang.org/x/oauth2 v0.37.0 h1:JUlcxA8oAtauLfiH8FX2/FkAWHAdi0QtGCGc+hofE98=
++golang.org/x/oauth2 v0.37.0/go.mod h1:IxwZNxUULJmpBFf9K/9NTMSIfZZuvuTy1gGxhigP/58=
+ golang.org/x/sync v0.22.0 h1:SZjpbeLmrCk4xhRSZFNZW5gFUeCeFgjekvI/+gfScek=
+ golang.org/x/sync v0.22.0/go.mod h1:9xrNwdLfx4jkKbNva9FpL6vEN7evnE43NNNJQ2LF3+0=
+-golang.org/x/sys v0.47.0 h1:o7XGOvZQCADBQQ4Y7VNq2dRWQR7JmOUW8Kxx4ZsNgWs=
+-golang.org/x/sys v0.47.0/go.mod h1:4GL1E5IUh+htKOUEOaiffhrAeqysfVGipDYzABqnCmw=
++golang.org/x/sys v0.48.0 h1:bbX/i/6MgT9BVLM9RT1thmxL04yeTAhbEz4SyadbXoo=
++golang.org/x/sys v0.48.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=
+ golang.org/x/term v0.45.0 h1:NwWyBmoJCbfTHpxrWoZ9C6/VxOf7ic219I8xZZFdrf0=
+ golang.org/x/term v0.45.0/go.mod h1:9aqxs0blBcrm/n0L9QW0aRVD+ktan8ssZromtqJC43w=
+ golang.org/x/text v0.40.0 h1:Ub2Z6/xjgF1WrYQz2nuITOEegKFtiIy+rieRJ5lHZKs=
+ golang.org/x/text v0.40.0/go.mod h1:hpnzDAfGV753zIKo+wk3u1bVKCGPbrnF7+7LBF/UHVY=
+-golang.org/x/time v0.15.0 h1:bbrp8t3bGUeFOx08pvsMYRTCVSMk89u4tKbNOZbp88U=
+-golang.org/x/time v0.15.0/go.mod h1:Y4YMaQmXwGQZoFaVFk4YpCt4FLQMYKZe9oeV/f4MSno=
++golang.org/x/time v0.16.0 h1:vMb6ptszcQMkcwiRTAuNNU50gom6++Q/6gY2hDM6VDE=
++golang.org/x/time v0.16.0/go.mod h1:rVKOqvZeKvrDKTQiAHJ7wmwP0RzleSphoEA9RcdLA0s=
+ golang.org/x/tools v0.47.0 h1:7Kn5x/d1svx/PzryTsqeoZN4TZwqeH5pGWjefhLi/1Q=
+ golang.org/x/tools v0.47.0/go.mod h1:dFHnyTvFWY212G+h7ZY4Vsp/K3U4/7W9TyVaAul8uCA=
+ gonum.org/v1/gonum v0.17.0 h1:VbpOemQlsSMrYmn7T2OUvQ4dqxQXU+ouZFQsZOx50z4=
+@@ -190,10 +185,20 @@ google.golang.org/genproto/googleapis/rpc v0.0.0-20260706201446-f0a921348800 h1:
+ google.golang.org/genproto/googleapis/rpc v0.0.0-20260706201446-f0a921348800/go.mod h1:4Hqkh8ycfw05ld/3BWL7rJOSfebL2Q+DVDeRgYgxUU8=
+ google.golang.org/grpc v1.83.1 h1:HIO0+BEtBP6soyqvqC8sNUjZ7bTs+0hFQuFF+RAy++Y=
+ google.golang.org/grpc v1.83.1/go.mod h1:kDyl6SKsiHKt0uylY5gtn5cEjkrIOhQOGDgIc4JGwzQ=
+-google.golang.org/protobuf v1.36.11 h1:fV6ZwhNocDyBLK0dj+fg8ektcVegBBuEolpbTQyBNVE=
+-google.golang.org/protobuf v1.36.11/go.mod h1:HTf+CrKn2C3g5S8VImy6tdcUvCska2kB7j23XfzDpco=
++google.golang.org/protobuf v1.36.12-0.20260120151049-f2248ac996af h1:+5/Sw3GsDNlEmu7TfklWKPdQ0Ykja5VEmq2i817+jbI=
++google.golang.org/protobuf v1.36.12-0.20260120151049-f2248ac996af/go.mod h1:HTf+CrKn2C3g5S8VImy6tdcUvCska2kB7j23XfzDpco=
+ gopkg.in/check.v1 v0.0.0-20161208181325-20d25e280405/go.mod h1:Co6ibVJAznAaIkqp8huTwlJQCZ016jof/cbN4VW5Yz0=
+ gopkg.in/check.v1 v1.0.0-20201130134442-10cb98267c6c h1:Hei/4ADfdWqJk1ZMxUNpqntNwaWcugrBjAiHlqqRiVk=
+ gopkg.in/check.v1 v1.0.0-20201130134442-10cb98267c6c/go.mod h1:JHkPIbrfpd72SG/EVd6muEfDQjcINNoR0C8j2r3qZ4Q=
+ gopkg.in/yaml.v3 v3.0.1 h1:fxVm/GzAzEWqLHuvctI91KS9hhNmmWOoWu0XTYJS7CA=
+ gopkg.in/yaml.v3 v3.0.1/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=
++google.golang.org/grpc v1.83.2 h1:EManeRomTObA0BU7I8vXgg/78uE5MJ9M8B39EX2WscU=
++google.golang.org/grpc v1.83.2/go.mod h1:YPI1hK3kDked6iHvgX3tR0y+nX/qpMFKhPgFsokw1S8=
++go.opentelemetry.io/otel v1.47.0 h1:j7ALJ/zgkS7Z6aeJW09p8VC9804bC+PpeTfCD4XPnOM=
++go.opentelemetry.io/otel v1.47.0/go.mod h1:8wS9O2qfXrYrzp6hIF/HOYJJf/wIhFPhR2xLuP+iXQU=
++go.opentelemetry.io/otel/log v1.47.0 h1:cOTS1CcLbSQeZKanGJ+0JpF/+t4PELi3O3bbl2lqCcI=
++go.opentelemetry.io/otel/log v1.47.0/go.mod h1:9byitSQ5pLC6PpqwGXjqdMKya6ZTswHRZh2vvXT33nw=
++go.opentelemetry.io/otel/metric v1.47.0 h1:4PptaldXx3Eat1XjMZ68pPJEs5wrhlemctZE9a3UdWY=
++go.opentelemetry.io/otel/metric v1.47.0/go.mod h1:ADGSXxRrXM6bjbvLo535EstVFlPpPYZm4LBKixjDHwU=
++go.opentelemetry.io/otel/trace v1.47.0 h1:JOjX/Oci8K94QHddo+bbfya/Ai/nf6/dt9ZfrFNWSrM=
++go.opentelemetry.io/otel/trace v1.47.0/go.mod h1:jNaSLa2PZEYFG6fRjJABAu+bw4FS08uDmPg28lTghu0=
+diff --git a/helpers/foundation-deployer/stages/apply.go b/helpers/foundation-deployer/stages/apply.go
+index cc03733..20002e4 100644
+--- a/helpers/foundation-deployer/stages/apply.go
++++ b/helpers/foundation-deployer/stages/apply.go
+@@ -15,6 +15,7 @@
+ package stages
+ 
+ import (
++	"context"
+ 	"fmt"
+ 	"os"
+ 	"path/filepath"
+@@ -171,12 +172,13 @@ func DeployBootstrapStage(t testing.TB, s steps.Steps, tfvars GlobalTFVars, c Co
+ 	}
+ 
+ 	// read bootstrap outputs
+-	defaultRegion := terraform.OutputMap(t, options, "common_config")["default_region"]
+-	backendBucket := terraform.Output(t, options, "gcs_bucket_tfstate")
+-	backendBucketProjects := terraform.Output(t, options, "projects_gcs_bucket_tfstate")
+-	UniverseDomain := terraform.OutputMap(t, options, "common_config")["universe_domain"]
+-	PkgDevDomain := terraform.OutputMap(t, options, "common_config")["pkg_dev_domain"]
+-	EnableGcrDnsStr := terraform.OutputMap(t, options, "common_config")["enable_gcr_dns"]
++	ctx := context.Background()
++	defaultRegion := terraform.OutputMapContext(t, ctx, options, "common_config")["default_region"]
++	backendBucket := terraform.OutputContext(t, ctx, options, "gcs_bucket_tfstate")
++	backendBucketProjects := terraform.OutputContext(t, ctx, options, "projects_gcs_bucket_tfstate")
++	UniverseDomain := terraform.OutputMapContext(t, ctx, options, "common_config")["universe_domain"]
++	PkgDevDomain := terraform.OutputMapContext(t, ctx, options, "common_config")["pkg_dev_domain"]
++	EnableGcrDnsStr := terraform.OutputMapContext(t, ctx, options, "common_config")["enable_gcr_dns"]
+ 	EnableGcrDns, err := strconv.ParseBool(EnableGcrDnsStr)
+ 	if err != nil {
+ 		return err
+@@ -200,7 +202,7 @@ func DeployBootstrapStage(t testing.TB, s steps.Steps, tfvars GlobalTFVars, c Co
+ 		if err != nil {
+ 			return err
+ 		}
+-		_, err := terraform.InitE(t, options)
++		_, err := terraform.InitContextE(t, ctx, options)
+ 		return err
+ 	})
+ 	if err != nil {
+@@ -264,7 +266,7 @@ func DeployBootstrapStage(t testing.TB, s steps.Steps, tfvars GlobalTFVars, c Co
+ 	gcpBootstrapPath := filepath.Join(c.CheckoutPath, BootstrapRepo)
+ 
+ 	if tfvars.BuildType == BuildTypeCBCSR {
+-		cbProjectID = terraform.Output(t, options, "cloudbuild_project_id")
++		cbProjectID = terraform.OutputContext(t, context.Background(), options, "cloudbuild_project_id")
+ 
+ 		msg.PrintBuildMsg(cbProjectID, defaultRegion, c.DisablePrompt)
+ 
+@@ -363,7 +365,7 @@ func DeployBootstrapStage(t testing.TB, s steps.Steps, tfvars GlobalTFVars, c Co
+ 			TimeBetweenRetries:       TimeBetweenErrorRetries,
+ 			EnvVars:                  envVars,
+ 		}
+-		_, err := terraform.InitE(t, options)
++		_, err := terraform.InitContextE(t, context.Background(), options)
+ 		return err
+ 	})
+ 	if err != nil {
+@@ -1178,15 +1180,16 @@ func runTerraformLocal(t testing.TB, options *terraform.Options, serviceAccount
+ 		}
+ 	}
+ 
+-	if _, err := terraform.InitE(t, options); err != nil {
++	ctx := context.Background()
++	if _, err := terraform.InitContextE(t, ctx, options); err != nil {
+ 		return err
+ 	}
+-	if _, err := terraform.PlanE(t, options); err != nil {
++	if _, err := terraform.PlanContextE(t, ctx, options); err != nil {
+ 		return err
+ 	}
+ 
+ 	if doApply {
+-		if _, err := terraform.ApplyE(t, options); err != nil {
++		if _, err := terraform.ApplyContextE(t, ctx, options); err != nil {
+ 			return err
+ 		}
+ 	}
+diff --git a/helpers/foundation-deployer/stages/data.go b/helpers/foundation-deployer/stages/data.go
+index 3411562..a130e93 100644
+--- a/helpers/foundation-deployer/stages/data.go
++++ b/helpers/foundation-deployer/stages/data.go
+@@ -15,6 +15,7 @@
+ package stages
+ 
+ import (
++	"context"
+ 	"fmt"
+ 	"os"
+ 	"path/filepath"
+@@ -388,6 +389,7 @@ type UniverseTfvars struct {
+ }
+ 
+ func GetBootstrapStepOutputs(t testing.TB, foundationPath string, buildType string) BootstrapOutputs {
++	ctx := context.Background()
+ 	options := &terraform.Options{
+ 		TerraformDir: filepath.Join(foundationPath, "0-bootstrap"),
+ 		Logger:       logger.Discard,
+@@ -399,32 +401,33 @@ func GetBootstrapStepOutputs(t testing.TB, foundationPath string, buildType stri
+ 	}
+ 
+ 	return BootstrapOutputs{
+-		CICDProject:               terraform.Output(t, options, cicdProjectIDOutput),
+-		RemoteStateBucket:         terraform.Output(t, options, "gcs_bucket_tfstate"),
+-		RemoteStateBucketProjects: terraform.Output(t, options, "projects_gcs_bucket_tfstate"),
+-		DefaultRegion:             terraform.OutputMap(t, options, "common_config")["default_region"],
+-		NetworkSA:                 terraform.Output(t, options, "networks_step_terraform_service_account_email"),
+-		ProjectsSA:                terraform.Output(t, options, "projects_step_terraform_service_account_email"),
+-		EnvsSA:                    terraform.Output(t, options, "environment_step_terraform_service_account_email"),
+-		OrgSA:                     terraform.Output(t, options, "organization_step_terraform_service_account_email"),
+-		BootstrapSA:               terraform.Output(t, options, "bootstrap_step_terraform_service_account_email"),
+-		RequiredGroups:            terraform.OutputMap(t, options, "required_groups"),
++		CICDProject:               terraform.OutputContext(t, ctx, options, cicdProjectIDOutput),
++		RemoteStateBucket:         terraform.OutputContext(t, ctx, options, "gcs_bucket_tfstate"),
++		RemoteStateBucketProjects: terraform.OutputContext(t, ctx, options, "projects_gcs_bucket_tfstate"),
++		DefaultRegion:             terraform.OutputMapContext(t, ctx, options, "common_config")["default_region"],
++		NetworkSA:                 terraform.OutputContext(t, ctx, options, "networks_step_terraform_service_account_email"),
++		ProjectsSA:                terraform.OutputContext(t, ctx, options, "projects_step_terraform_service_account_email"),
++		EnvsSA:                    terraform.OutputContext(t, ctx, options, "environment_step_terraform_service_account_email"),
++		OrgSA:                     terraform.OutputContext(t, ctx, options, "organization_step_terraform_service_account_email"),
++		BootstrapSA:               terraform.OutputContext(t, ctx, options, "bootstrap_step_terraform_service_account_email"),
++		RequiredGroups:            terraform.OutputMapContext(t, ctx, options, "required_groups"),
+ 	}
+ }
+ 
+ func GetInfraPipelineOutputs(t testing.TB, checkoutPath, workspace string) InfraPipelineOutputs {
++	ctx := context.Background()
+ 	options := &terraform.Options{
+ 		TerraformDir: filepath.Join(checkoutPath, "gcp-projects", "business_unit_1", "shared"),
+ 		Logger:       logger.Discard,
+ 		NoColor:      true,
+ 	}
+ 	return InfraPipelineOutputs{
+-		InfraPipeProj:                terraform.Output(t, options, "cloudbuild_project_id"),
+-		DefaultRegion:                terraform.Output(t, options, "default_region"),
+-		TerraformSA:                  terraform.OutputMap(t, options, "terraform_service_accounts")["bu1-example-app"],
+-		StateBucket:                  terraform.OutputMap(t, options, "state_buckets")["bu1-example-app"],
+-		ImageName:                    terraform.Output(t, options, "image_name"),
+-		BootstrapCloudbuildProjectID: terraform.Output(t, options, "bootstrap_cloudbuild_project_id"),
++		InfraPipeProj:                terraform.OutputContext(t, ctx, options, "cloudbuild_project_id"),
++		DefaultRegion:                terraform.OutputContext(t, ctx, options, "default_region"),
++		TerraformSA:                  terraform.OutputMapContext(t, ctx, options, "terraform_service_accounts")["bu1-example-app"],
++		StateBucket:                  terraform.OutputMapContext(t, ctx, options, "state_buckets")["bu1-example-app"],
++		ImageName:                    terraform.OutputContext(t, ctx, options, "image_name"),
++		BootstrapCloudbuildProjectID: terraform.OutputContext(t, ctx, options, "bootstrap_cloudbuild_project_id"),
+ 	}
+ }
+ 
+diff --git a/helpers/foundation-deployer/stages/destroy.go b/helpers/foundation-deployer/stages/destroy.go
+index 873a1d9..9c3f34f 100644
+--- a/helpers/foundation-deployer/stages/destroy.go
++++ b/helpers/foundation-deployer/stages/destroy.go
+@@ -15,6 +15,7 @@
+ package stages
+ 
+ import (
++	"context"
+ 	"fmt"
+ 	"os"
+ 	"path/filepath"
+@@ -69,7 +70,7 @@ func forceBackendMigration(t testing.TB, repo, groupUnit, env string, c CommonCo
+ 			TimeBetweenRetries:       TimeBetweenErrorRetries,
+ 			EnvVars:                  envVars,
+ 		}
+-		_, err := terraform.InitE(t, options)
++		_, err := terraform.InitContextE(t, context.Background(), options)
+ 		if err != nil {
+ 			return err
+ 		}
+@@ -82,7 +83,7 @@ func forceBackendMigration(t testing.TB, repo, groupUnit, env string, c CommonCo
+ 			return err
+ 		}
+ 		options.MigrateState = true
+-		_, err = terraform.InitE(t, options)
++		_, err = terraform.InitContextE(t, context.Background(), options)
+ 		if err != nil {
+ 			return err
+ 		}
+@@ -236,10 +237,11 @@ func destroyEnv(t testing.TB, options *terraform.Options, serviceAccount string)
+ 		}
+ 	}
+ 
+-	if _, err := terraform.InitE(t, options); err != nil {
++	ctx := context.Background()
++	if _, err := terraform.InitContextE(t, ctx, options); err != nil {
+ 		return err
+ 	}
+-	if _, err := terraform.DestroyE(t, options); err != nil {
++	if _, err := terraform.DestroyContextE(t, ctx, options); err != nil {
+ 		return err
+ 	}
+ 
+diff --git a/test/integration/networks/networks_test.go b/test/integration/networks/networks_test.go
+index 96bd5f3..799c69f 100644
+--- a/test/integration/networks/networks_test.go
++++ b/test/integration/networks/networks_test.go
+@@ -82,9 +82,9 @@ func TestNetworks(t *testing.T) {
+ 	}
+ 
+ 	cidrRanges := map[string][]string{
+-		"development":   []string{"10.8.64.0/18", "10.9.64.0/18"},
+-		"nonproduction": []string{"10.8.128.0/18", "10.9.128.0/18"},
+-		"production":    []string{"10.8.192.0/18", "10.9.192.0/18"},
++		"development":   {"10.8.64.0/18", "10.9.64.0/18"},
++		"nonproduction": {"10.8.128.0/18", "10.9.128.0/18"},
++		"production":    {"10.8.192.0/18", "10.9.192.0/18"},
+ 	}
+ 
+ 	googleapisCIDR := map[string]string{
