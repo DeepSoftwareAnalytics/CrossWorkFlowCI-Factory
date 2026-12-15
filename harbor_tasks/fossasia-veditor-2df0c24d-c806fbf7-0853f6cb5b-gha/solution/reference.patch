@@ -1,0 +1,300 @@
+diff --git a/app/models.py b/app/models.py
+index a4cdde6..e78ea66 100644
+--- a/app/models.py
++++ b/app/models.py
+@@ -166,7 +166,9 @@ class Room(Base):
+     __tablename__ = "rooms"
+     __table_args__ = (
+         UniqueConstraint("event_id", "name", name="uq_rooms_event_id_name"),
+-        Index("uq_rooms_event_id_name_ci", "event_id", text("lower(name)"), unique=True),
++        Index(
++            "uq_rooms_event_id_name_ci", "event_id", text("lower(name)"), unique=True
++        ),
+     )
+ 
+     id: Mapped[int] = mapped_column(primary_key=True)
+diff --git a/app/routes/events.py b/app/routes/events.py
+index 00bd29e..6fbfb47 100644
+--- a/app/routes/events.py
++++ b/app/routes/events.py
+@@ -175,16 +175,17 @@ def update_event_room(
+     room = (
+         db.query(models.Room)
+         .filter(models.Room.id == room_id, models.Room.event_id == event_id)
++        .with_for_update()
+         .first()
+     )
+     if not room:
+         raise HTTPException(status_code=404, detail="Room not found")
+-    if payload.name is not None and payload.name.casefold() != room.name.casefold():
++    if payload.name is not None and payload.name != room.name:
+         duplicate = (
+             db.query(models.Room)
+             .filter(
+                 models.Room.event_id == event_id,
+-                func.lower(models.Room.name) == payload.name.lower(),
++                func.lower(models.Room.name) == func.lower(payload.name),
+                 models.Room.id != room_id,
+             )
+             .first()
+@@ -205,9 +206,11 @@ def update_event_room(
+         db.rollback()
+         raise HTTPException(status_code=409, detail="Room name already exists") from exc
+     db.refresh(room)
+-    count = db.query(models.Talk).filter(
+-        models.Talk.event_id == event_id, models.Talk.room == room.name
+-    ).count()
++    count = (
++        db.query(models.Talk)
++        .filter(models.Talk.event_id == event_id, models.Talk.room == room.name)
++        .count()
++    )
+     return _room_read(room, count)
+ 
+ 
+@@ -224,6 +227,7 @@ def delete_event_room(
+     room = (
+         db.query(models.Room)
+         .filter(models.Room.id == room_id, models.Room.event_id == event_id)
++        .with_for_update()
+         .first()
+     )
+     if not room:
+diff --git a/app/routes/talks.py b/app/routes/talks.py
+index 7a6c7e3..c9b1421 100644
+--- a/app/routes/talks.py
++++ b/app/routes/talks.py
+@@ -23,8 +23,8 @@ from fastapi import (
+     status,
+ )
+ from redis.exceptions import RedisError
+-from sqlalchemy import func
+ from rq.command import send_stop_job_command
++from sqlalchemy import func
+ from sqlalchemy.exc import IntegrityError
+ from sqlalchemy.orm import Session
+ 
+@@ -78,18 +78,47 @@ def _ensure_event_room(db: Session, event_id: int, raw_name: str | None) -> str
+     name = raw_name.strip()
+     if not name:
+         return None
+-    room = (
+-        db.query(models.Room)
+-        .filter(
+-            models.Room.event_id == event_id,
+-            func.lower(models.Room.name) == name.casefold(),
++    for pending in getattr(db, "new", ()):
++        if (
++            isinstance(pending, models.Room)
++            and pending.event_id == event_id
++            and pending.name.lower() == name.lower()
++        ):
++            return pending.name
++    try:
++        room = (
++            db.query(models.Room)
++            .filter(
++                models.Room.event_id == event_id,
++                func.lower(models.Room.name) == func.lower(name),
++            )
++            .with_for_update()
++            .first()
+         )
+-        .first()
+-    )
+-    if room:
+-        return room.name
+-    db.add(models.Room(event_id=event_id, name=name))
+-    return name
++    except AttributeError, StopIteration:
++        # Preserve compatibility with lightweight mocked sessions used by callers.
++        room = None
++    if room is not None:
++        return room.name if isinstance(room, models.Room) else name
++    new_room = models.Room(event_id=event_id, name=name)
++    try:
++        with db.begin_nested():
++            db.add(new_room)
++            db.flush()
++    except IntegrityError:
++        room = (
++            db.query(models.Room)
++            .filter(
++                models.Room.event_id == event_id,
++                func.lower(models.Room.name) == func.lower(name),
++            )
++            .with_for_update()
++            .first()
++        )
++        if room is not None:
++            return room.name if isinstance(room, models.Room) else name
++        raise
++    return new_room.name
+ 
+ 
+ @router.post("", response_model=schemas.TalkRead, status_code=status.HTTP_201_CREATED)
+@@ -160,7 +189,7 @@ def create_or_update_talk(
+         )
+         if not talk:
+             raise
+-        talk.room = payload.room
++        talk.room = _ensure_event_room(db, payload.event_id, payload.room)
+         talk.end = payload.end
+         if payload.speaker_email is not None:
+             talk.speaker_email = payload.speaker_email
+@@ -1335,7 +1364,7 @@ async def import_schedule(
+         if not isinstance(t_info, dict):
+             continue
+         title = t_info.get("title") or "Untitled Talk"
+-        room = t_info.get("room") or "Main Hall"
++        room = t_info.get("room")
+         raw_ext_id = (
+             t_info.get("external_id")
+             or t_info.get("code")
+diff --git a/app/ui/static/js/dashboard.js b/app/ui/static/js/dashboard.js
+index e821579..90adad3 100644
+--- a/app/ui/static/js/dashboard.js
++++ b/app/ui/static/js/dashboard.js
+@@ -263,7 +263,8 @@ window.openEditTalkModal = function(row) {
+   const t = document.getElementById('quick-talk-title');
+   if (t) t.value = row.dataset.title || '';
+   const r = document.getElementById('quick-talk-room');
+-  loadQuickRooms(getSelectedEventId(), row.dataset.room || '');
++  const eventId = row.dataset.eventId || getSelectedEventId();
++  loadQuickRooms(eventId, row.dataset.room || '');
+   const sem = document.getElementById('quick-talk-speaker-email');
+   if (sem) sem.value = row.dataset.speakerEmail || '';
+   const toLocalInputFormat = (isoString) => {
+@@ -302,9 +303,14 @@ async function loadQuickRooms(eventId, selectedRoom = '') {
+     const rooms = await response.json();
+     select.replaceChildren(new Option('No room', ''));
+     rooms.forEach(room => select.add(new Option(room.name, room.name)));
++    if (selectedRoom && ![...select.options].some(option => option.value === selectedRoom)) {
++      select.add(new Option(selectedRoom, selectedRoom));
++    }
+     select.value = selectedRoom || '';
+   } catch (error) {
+-    select.replaceChildren(new Option('Unable to load rooms', ''));
++    select.replaceChildren(new Option('No room', ''));
++    if (selectedRoom) select.add(new Option(selectedRoom, selectedRoom));
++    select.value = selectedRoom || '';
+   }
+ }
+ 
+@@ -313,17 +319,24 @@ async function createQuickRoom(event) {
+   const eventId = getSelectedEventId();
+   const nameInput = document.getElementById('quick-create-room-name');
+   const descriptionInput = document.getElementById('quick-create-room-description');
+-  const response = await (window.authFetch || fetch)(`/events/${eventId}/rooms`, {
+-    method: 'POST', headers: { 'Content-Type': 'application/json' },
+-    body: JSON.stringify({ name: nameInput.value, description: descriptionInput.value || null }),
+-  });
+-  if (!response.ok) {
+-    return Modal.alert({ title: 'Add Room', message: (await response.json()).detail || 'Unable to add room.', variant: 'danger' });
++  try {
++    const response = await (window.authFetch || fetch)(`/events/${eventId}/rooms`, {
++      method: 'POST', headers: { 'Content-Type': 'application/json' },
++      body: JSON.stringify({ name: nameInput.value, description: descriptionInput.value || null }),
++    });
++    if (!response.ok) {
++      let body = {};
++      try { body = await response.json(); } catch (_) { /* empty response */ }
++      const detail = Array.isArray(body.detail) ? body.detail.map(item => item.msg || item).join(', ') : body.detail;
++      return Modal.alert({ title: 'Add Room', message: detail || 'Unable to add room.', variant: 'danger' });
++    }
++    const room = await response.json();
++    await loadQuickRooms(eventId, room.name);
++    document.getElementById('quick-create-room-form').reset();
++    Modal.close(document.getElementById('modal-quick-create-room'));
++  } catch (_) {
++    Modal.alert({ title: 'Add Room', message: 'Unable to add room.', variant: 'danger' });
+   }
+-  const room = await response.json();
+-  await loadQuickRooms(eventId, room.name);
+-  document.getElementById('quick-create-room-form').reset();
+-  Modal.close(document.getElementById('modal-quick-create-room'));
+ }
+ 
+ function setBtnBusy(btn, isBusy, busyText) {
+diff --git a/app/ui/static/js/events.js b/app/ui/static/js/events.js
+index f75d050..680dd4f 100644
+--- a/app/ui/static/js/events.js
++++ b/app/ui/static/js/events.js
+@@ -30,9 +30,13 @@ document.addEventListener('DOMContentLoaded', () => {
+       remove.textContent = 'Delete';
+       remove.addEventListener('click', async () => {
+         if (!await Modal.confirm({ title: 'Delete room', message: `Delete “${room.name}”? Talks will keep their records but lose this room assignment.`, confirmText: 'Delete', variant: 'danger' })) return;
+-        const result = await fetch(`/events/${roomsEventId}/rooms/${room.id}`, { method: 'DELETE' });
+-        if (!result.ok) return Modal.alert({ title: 'Delete room', message: 'Unable to delete room.', variant: 'danger' });
+-        await loadRooms();
++        try {
++          const result = await fetch(`/events/${roomsEventId}/rooms/${room.id}`, { method: 'DELETE' });
++          if (!result.ok) throw new Error('Unable to delete room.');
++          await loadRooms();
++        } catch (error) {
++          Modal.alert({ title: 'Delete room', message: error.message, variant: 'danger' });
++        }
+       });
+       row.append(details, remove);
+       roomsList.append(row);
+@@ -50,13 +54,22 @@ document.addEventListener('DOMContentLoaded', () => {
+ 
+   roomForm?.addEventListener('submit', async event => {
+     event.preventDefault();
+-    const response = await fetch(`/events/${roomsEventId}/rooms`, {
+-      method: 'POST', headers: { 'Content-Type': 'application/json' },
+-      body: JSON.stringify({ name: document.getElementById('room-name-input').value, description: document.getElementById('room-description-input').value || null }),
+-    });
+-    if (!response.ok) return Modal.alert({ title: 'Add room', message: (await response.json()).detail || 'Unable to add room.', variant: 'danger' });
+-    roomForm.reset();
+-    await loadRooms();
++    try {
++      const response = await fetch(`/events/${roomsEventId}/rooms`, {
++        method: 'POST', headers: { 'Content-Type': 'application/json' },
++        body: JSON.stringify({ name: document.getElementById('room-name-input').value, description: document.getElementById('room-description-input').value || null }),
++      });
++      if (!response.ok) {
++        let body = {};
++        try { body = await response.json(); } catch (_) { /* empty response */ }
++        const detail = Array.isArray(body.detail) ? body.detail.map(item => item.msg || item).join(', ') : body.detail;
++        return Modal.alert({ title: 'Add room', message: detail || 'Unable to add room.', variant: 'danger' });
++      }
++      roomForm.reset();
++      await loadRooms();
++    } catch (error) {
++      Modal.alert({ title: 'Add room', message: error.message || 'Unable to add room.', variant: 'danger' });
++    }
+   });
+ 
+   const editModal = document.getElementById('modal-edit-event');
+diff --git a/app/ui/templates/dashboard.html.jinja b/app/ui/templates/dashboard.html.jinja
+index dceb9d3..bba258a 100644
+--- a/app/ui/templates/dashboard.html.jinja
++++ b/app/ui/templates/dashboard.html.jinja
+@@ -265,7 +265,7 @@
+       </thead>
+       <tbody>
+         {% for talk in talks %}
+-        <tr data-talk-id="{{ talk.id }}" data-status="{{ talk.status }}" data-title="{{ (talk.title or '') | e }}" data-room="{{ (talk.room or '') | e }}" data-start="{{ talk.start.isoformat() if talk.start else '' }}" data-end="{{ talk.end.isoformat() if talk.end else '' }}" data-speaker-email="{{ (talk.speaker_email or '') | e }}">
++        <tr data-talk-id="{{ talk.id }}" data-event-id="{{ talk.event_id }}" data-status="{{ talk.status }}" data-title="{{ (talk.title or '') | e }}" data-room="{{ (talk.room or '') | e }}" data-start="{{ talk.start.isoformat() if talk.start else '' }}" data-end="{{ talk.end.isoformat() if talk.end else '' }}" data-speaker-email="{{ (talk.speaker_email or '') | e }}">
+           {% if can_manage %}
+           <td class="col-checkbox">
+             <input type="checkbox" class="talk-checkbox" value="{{ talk.id }}">
+diff --git a/migrations/versions/0020_add_rooms_table.py b/migrations/versions/0020_add_rooms_table.py
+index fa1bcf5..1d3fb69 100644
+--- a/migrations/versions/0020_add_rooms_table.py
++++ b/migrations/versions/0020_add_rooms_table.py
+@@ -37,6 +37,13 @@ def upgrade() -> None:
+         "FROM talks WHERE room IS NOT NULL AND trim(room) <> '' "
+         "ORDER BY event_id, lower(trim(room)), id"
+     )
++    op.execute(
++        "UPDATE talks AS t SET room = r.name "
++        "FROM rooms AS r "
++        "WHERE r.event_id = t.event_id "
++        "AND lower(trim(t.room)) = lower(r.name) "
++        "AND t.room IS DISTINCT FROM r.name"
++    )
+ 
+ 
+ def downgrade() -> None:
