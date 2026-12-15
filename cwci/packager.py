@@ -2037,7 +2037,7 @@ def _is_slow_build_pool_row(row: dict, has_warm_sib: bool = False) -> bool:
             is_pnpm_mono, is_heavy_lang = _classify_repo_build_fs(bdir, str(row.get("wrong") or "HEAD"))
         except Exception:
             pass
-    if is_pnpm_mono:
+    if is_pnpm_mono and float(row.get("ci_job_duration_sec") or 0.0) > 720.0:
         return True
     if has_warm_sib and not is_heavy_lang and not _is_heavy_compile_repo(repo):
         return False

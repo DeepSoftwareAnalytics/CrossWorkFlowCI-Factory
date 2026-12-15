@@ -1409,8 +1409,8 @@ def hard_source_gate(repo, changed, patch=None, *, hard_funnel_v2: bool = False)
     golden = golden_domain(repo, files)
     counts = [changed[p] for p in files]
     if hard_funnel_v2:
-        min_f = 2 if golden else 3
-        min_l = 35 if golden else 60
+        min_f = 2
+        min_l = 35 if golden else 45
     else:
         min_f = 3 if golden else 4
         min_l = 80 if golden else 150
@@ -1432,7 +1432,7 @@ def hard_source_gate(repo, changed, patch=None, *, hard_funnel_v2: bool = False)
         duplicated = sum(sum(values) - max(values) for values in groups.values())
         if duplicated and sum(counts) - duplicated < (35 if hard_funnel_v2 else 60):
             return False
-    return passes_minimal_fix_breadth_gate(files, changed, allow_two_file=(hard_funnel_v2 and golden))
+    return passes_minimal_fix_breadth_gate(files, changed, allow_two_file=hard_funnel_v2)
 
 
 def passes_minimal_fix_breadth_gate(
@@ -1761,9 +1761,11 @@ def passes_full_log_hard_gate(item: dict) -> bool:
         return True
     if dr is not None and dr >= 0.5:
         return True
-    if cross_layer and nt_cnt >= 3 and tot_chg >= 45:
+    if cross_layer and nt_cnt >= 2 and tot_chg >= 45:
         return True
-    if nt_cnt >= 5 and tot_chg >= 100 and (dr is None or dr >= 0.25):
+    if nt_cnt >= 3 and tot_chg >= 55 and (dr is None or dr >= 0.2):
+        return True
+    if nt_cnt >= 2 and tot_chg >= 70 and (dr is None or dr >= 0.25):
         return True
     return False
 
@@ -2522,7 +2524,8 @@ def collect(*, publish=True):
                     row.get("multi_failed_jobs")
                     or streak >= 2
                     or row.get("has_service_sidecar")
-                    or (_hf_v2_q and _dr_q is not None and float(_dr_q) >= 0.5)
+                    or (_hf_v2_q and _dr_q is not None and float(_dr_q) >= 0.45)
+                    or (_hf_v2_q and ((nt_files >= 3 and nt_lines >= 55) or (nt_files >= 2 and nt_lines >= 75)))
                 )
                 if row.get("golden_domain") or has_hard_ci_signal:
                     queue = "build_ready"
@@ -2865,7 +2868,7 @@ class ScopeQueue:
         key = pair_key(row)
         dest = directory(row, "builds")
         src = dest/"source-status.json"
-        if not src.is_file() or not (dest / "source.git").is_dir():
+        if not src.is_file() or ((dest / "workflow-build" / "status.json").is_file() and not (dest / "source.git").is_dir()):
             return
         current = self.running.get(key)
         scope_path = dest/"workflow-scope.json"
@@ -3000,8 +3003,9 @@ def run_review_queue(follow):
             # `pending_causal_review` so `semantic` gets full local git source context (breaking the
             # `no_src -> insufficient / awaiting_source` deadlock on 500-2000L PRs!).
             stier_pending = sorted(
-                [r for r in queue.get("pending_causal_review", ()) if _is_stier_row(r)],
+                list(queue.get("pending_causal_review", ())),
                 key=lambda r: (
+                    0 if _is_stier_row(r) else 1,
                     false_green_trap_priority_rank(r),
                     hard_multi_job_priority_tier(r, policy=hard_policy),
                     not bool(r.get("multi_failed_jobs")),
