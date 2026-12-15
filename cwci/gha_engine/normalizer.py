@@ -29,8 +29,10 @@ NON_LINUX_RE = re.compile(r"(macos|darwin|osx|xcode|windows|win32|win64|msvc|ope
 NON_X64_RE = re.compile(r"(aarch64|arm64|ubuntu-[0-9.]+-arm|armv7|i686|riscv64|s390x|ppc64)", re.I)
 CLOUD_WORKFLOW_FILE_RE = re.compile(
     r"(^(?:security|codeql|scorecard|trivy|snyk|osv|dependabot|release|deploy|publish|stale|labeler|cla|"
-    r"auto[-_]?assign|greet|welcome|triage|lock[-_]?threads|sponsor|issue[-_]?triage|pr[-_]?label)(?:[-_.]|\.ya?ml$)"
-    r"|[-_.](?:security|codeql|scorecard|trivy|snyk|osv|release|deploy|publish|auto[-_]?assign|labeler|stale)\.ya?ml$)",
+    r"auto[-_]?assign|greet|welcome|triage|lock[-_]?threads|sponsor|issue[-_]?triage|pr[-_]?label|"
+    r"preview[-_]?regression|visual[-_]?regression|lighthouse|chromatic|percy)(?:[-_.]|\.ya?ml$)"
+    r"|[-_.](?:security|codeql|scorecard|trivy|snyk|osv|release|deploy|publish|auto[-_]?assign|labeler|stale|"
+    r"preview[-_]?regression|visual[-_]?regression|lighthouse|chromatic|percy)\.ya?ml$)",
     re.I,
 )
 CLOUD_JOB_NAME_RE = re.compile(
@@ -59,14 +61,25 @@ HARD_INFEASIBLE_KERNEL_RE = re.compile(
     re.I,
 )
 HARD_INFEASIBLE_GUI_RE = re.compile(
-    r"(\bBundle\s+CEF\b|\btauri-apps/tauri-action\b)",
+    r"(\bBundle\s+CEF\b|\btauri-apps/tauri-action\b"
+    r"|\b(?:npx|pnpm|yarn|bunx)\s+(?:playwright|cypress)\s+(?:test|run|install)\b"
+    r"|\bplaywright\s+(?:test|install)\b|\bcypress\s+run\b|\bcypress-io/github-action\b"
+    r"|\bvitest\b[^\n]*--browser\b|@vitest/browser\b|\btest-storybook\b"
+    r"|\bremotion\s+(?:render|still|benchmark)\b|\blighthouse(?:-ci|\s+https?://)\b"
+    r"|\b(?:sky\s+(?:launch|exec|spot|jobs)|wrangler\s+(?:deploy|publish|d1|r2|kv|queues|vectorize|hyperdrive|pages\s+deploy))\b"
+    r"|\b(?:terraform|pulumi)\s+(?:apply|up|destroy|refresh)\b|\bkubectl\s+(?:apply|rollout|port-forward|cp|exec)\b)",
     re.I,
 )
 PAID_CLOUD_SECRET_RE = re.compile(
     r"secrets\.(OPENAI_API_KEY|ANTHROPIC_API_KEY|GEMINI_API_KEY|COHERE_API_KEY|"
+    r"DEEPSEEK_API_KEY|GROQ_API_KEY|MISTRAL_API_KEY|DASHSCOPE_API_KEY|MODELSCOPE_API_TOKEN|"
+    r"HF_TOKEN|HUGGINGFACE_TOKEN|WANDB_API_KEY|"
     r"AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|AWS_ROLE_TO_ASSUME|"
     r"GOOGLE_APPLICATION_CREDENTIALS|GCP_SA_KEY|AZURE_CREDENTIALS|AZURE_CLIENT_SECRET|"
-    r"E2B_API_KEY|MODAL_TOKEN|BROWSERBASE_API_KEY)\b"
+    r"CLOUDFLARE_API_TOKEN|CLOUDFLARE_ACCOUNT_ID|VERCEL_TOKEN|NETLIFY_AUTH_TOKEN|"
+    r"SUPABASE_KEY|SUPABASE_SERVICE_ROLE_KEY|FIREBASE_TOKEN|TITILER_ENDPOINT|MAPBOX_ACCESS_TOKEN|"
+    r"FMP_API_KEY|ALPHAVANTAGE_API_KEY|POLYGON_API_KEY|TIINGO_API_KEY|FINNHUB_API_KEY|"
+    r"E2B_API_KEY|MODAL_TOKEN|BROWSERBASE_API_KEY|STRIPE_SECRET_KEY)\b"
 )
 
 CLOUD_ONLY_ACTIONS = {

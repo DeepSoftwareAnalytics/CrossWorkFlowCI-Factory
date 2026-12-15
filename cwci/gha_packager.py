@@ -3132,7 +3132,10 @@ _OFFLINE_HAZARD = re.compile(
     r"|\bpodman\s+(?:run|build|compose)\b|helm/kind-action|engineerd/setup-kind|k3d-io/k3d-action"
     r"|\b(?:nvidia-smi|nvcc|cuda[-_ ]?toolkit|rocm-smi|hipcc|insmod|bpftool|libbpf|/dev/kvm|qemu-system-)\b|nvidia/cuda"
     r"|\bbazel(?:isk)?\b[^\n]*--remote_executor|\brbe-west\b|remote_cache=grpcs://"
-    r"|\belectron-(?:builder|winstaller)\b|\bplaywright\s+install\b|\bsherpa-onnx\b"
+    r"|\belectron-(?:builder|winstaller)\b|\bplaywright\s+(?:install|test)\b|\bcypress\s+run\b|\bsherpa-onnx\b"
+    r"|\bvitest\b[^\n]*--browser\b|@vitest/browser\b|\btest-storybook\b|\bremotion\s+(?:render|still|benchmark)\b"
+    r"|\bsky\s+(?:launch|exec|spot|jobs)\b|\bwrangler\s+(?:deploy|publish|d1|r2|kv|queues|vectorize|hyperdrive|pages\s+deploy)\b"
+    r"|\b(?:terraform|pulumi)\s+(?:apply|up|destroy|refresh)\b|\bkubectl\s+(?:apply|rollout|port-forward|cp|exec)\b"
     r"|\b(?:xvfb-run|aqt\s+install-qt|qt5-default|qt6-base-dev|libqt[56]|pyqt[56]|pyside[26])\b"
     r"|jurplel/install-qt-action|tauri-apps/tauri-action|cypress-io/github-action"
     r"|mcr\.microsoft\.com/mssql|\belasticsearch\b"
@@ -3296,16 +3299,49 @@ def _is_job_if_blocked_on_offline_push(job_if: Any) -> bool:
     return False
 
 
+_PKG_SCRIPT_OFFLINE_BROWSER_CLOUD_RE = re.compile(
+    r"\b(?:playwright\s+(?:test|install)|cypress\s+run|vitest\b[^\n]*--browser|@vitest/browser|"
+    r"test-storybook|chromatic\b|lhci\s+autorun|remotion\s+(?:render|still)|"
+    r"wrangler\s+(?:deploy|publish|d1|r2|kv|queues)|puppeteer[-_ ]?test)\b",
+    re.I,
+)
+_NPM_SCRIPT_INVOKE_RE = re.compile(
+    r"\b(?:pnpm|npm|yarn|bun)\s+(?:(?:--filter|--prefix|-C)\s+\S+\s+)?(?:run\s+)?([A-Za-z0-9:_-]+)\b"
+)
+
+
 def _detect_prebuild_job_offline_unrunnable(
     dest: Path,
     row: dict[str, Any],
     jdef: dict[str, Any],
 ) -> str | None:
-    """Inspect a required job + any referenced `./.github/...` composite actions (<0.02s) for constructs
-    that cannot execute in air-gapped `nop -> oracle` (cross-repo checkout, composite git fetch/docker/secrets)."""
+    """Inspect a required job + any referenced `./.github/...` composite actions + invoked `package.json` scripts (<0.02s)
+    for constructs that cannot execute in air-gapped `nop -> oracle` (cross-repo checkout, browser/cloud scripts, composite hazards)."""
     if not isinstance(jdef, dict):
         return None
     target_repo = str(row.get("repository") or "").strip().casefold()
+    pkg_scripts_cache: dict[str, str] | None = None
+
+    def _load_pkg_scripts() -> dict[str, str]:
+        nonlocal pkg_scripts_cache
+        if pkg_scripts_cache is not None:
+            return pkg_scripts_cache
+        merged: dict[str, str] = {}
+        wroot = dest / "wrong"
+        if wroot.is_dir():
+            cands = [wroot / "package.json"] + sorted(wroot.glob("*/*/package.json"))[:12] + sorted(wroot.glob("*/package.json"))[:12]
+            for pf in cands:
+                if pf.is_file() and "node_modules" not in pf.parts:
+                    try:
+                        sc = (json.loads(pf.read_text(encoding="utf-8", errors="ignore")) or {}).get("scripts") or {}
+                        if isinstance(sc, dict):
+                            for sk, sv in sc.items():
+                                if isinstance(sv, str) and sk not in merged:
+                                    merged[str(sk)] = sv
+                    except Exception:
+                        pass
+        pkg_scripts_cache = merged
+        return merged
 
     def _check_steps(steps: Any, depth: int = 0) -> str | None:
         if not isinstance(steps, list) or depth > 3:
@@ -3313,7 +3349,19 @@ def _detect_prebuild_job_offline_unrunnable(
         for step in steps:
             if not isinstance(step, dict):
                 continue
+            coe = step.get("continue-on-error")
+            is_coe = (coe is True) or (str(coe or "").strip().lower() == "true")
             raw_run = str(step.get("run") or "")
+            if not is_coe and raw_run:
+                for m_sc in _NPM_SCRIPT_INVOKE_RE.finditer(raw_run):
+                    sname = m_sc.group(1)
+                    if sname in ("install", "ci", "add", "exec", "dlx", "build", "typecheck", "lint"):
+                        continue
+                    sbody = _load_pkg_scripts().get(sname, "")
+                    if sbody:
+                        m_bh = _PKG_SCRIPT_OFFLINE_BROWSER_CLOUD_RE.search(sbody)
+                        if m_bh:
+                            return f"package_script_offline_hazard:{sname}:{m_bh.group(0)}"
             if "paraglide-js" in raw_run or "inlang" in raw_run or "build:i18n" in raw_run or "web-test-code-quality" in raw_run:
                 for side_dir in ("wrong", "right"):
                     base_d = dest / side_dir
@@ -11263,6 +11311,17 @@ def build_gha_image(
             pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
             recipe="gha-runner", state="filtered_out", gha_prefiltered_v6=True,
             reason=f"gha_repair_infeasible: {str(repair_doc.get('reason') or '')[:240]}",
+            updated=time.time(),
+        )
+        save(receipt, out)
+        return out
+
+    _repo_blk = core.blocked_repos(auditor.STORE.parent).get(str(row.get("repository") or "").casefold(), "")
+    if _repo_blk and not _repo_blk.startswith("flaky_semantic"):
+        out = dict(
+            pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
+            recipe="gha-runner", state="filtered_out", gha_prefiltered_v6=True,
+            reason=f"prebuild_repo_eval_circuit_breaker ({_repo_blk})",
             updated=time.time(),
         )
         save(receipt, out)

@@ -98,6 +98,10 @@ class HarborRepoHealthTest(unittest.TestCase):
             put_sem("org/healthy", 1, "outside_scope")
             put_sem("org/healthy", 2, "hard")
 
+            # 5b. 1-strike offline circuit breaker: 1 oracle_unexpected_reward with 0 accepted -> blocked immediately
+            put_adm("org/one-strike-offline", 0, "oracle_unexpected_reward")
+            put_adm("org/proven-good", 9, "oracle_unexpected_reward")  # accepted>=1 stays immune
+
             # 6. Manual override allow/block
             (hi / "blocked-repos.json").write_text(json.dumps({
                 "block": ["org/manual-ban"],
@@ -108,6 +112,8 @@ class HarborRepoHealthTest(unittest.TestCase):
             self.assertIn("org/flaky-only", tripped)
             self.assertIn("org/mteb-like", tripped)
             self.assertIn("org/manual-ban", tripped)
+            self.assertIn("org/one-strike-offline", tripped)
+            self.assertIn("offline_eval_circuit_breaker", tripped["org/one-strike-offline"])
             self.assertNotIn("org/eval-broken", tripped)   # allowed by override
             self.assertNotIn("org/proven-good", tripped)   # protected by accepted >= 1
             self.assertNotIn("org/healthy", tripped)

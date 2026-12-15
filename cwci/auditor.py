@@ -2581,6 +2581,35 @@ def collect(*, publish=True):
                   category_summary=category_summary,
                   excluded_below_minimum=excluded, **queues)
     if publish:
+        tripped_now = blocked_repos(store.parent, ttl=0.0)
+        eval_tripped = {
+            rk for rk, rsn in tripped_now.items()
+            if rsn and not rsn.startswith("flaky_semantic")
+        }
+        if eval_tripped:
+            queues["build_ready"] = [
+                r for r in queues["build_ready"]
+                if r["repository"].casefold() not in eval_tripped
+            ]
+            result["build_ready"] = queues["build_ready"]
+        brk_p = store / "blocked-repos.json"
+        try:
+            cur_brk = json.loads(brk_p.read_text(errors="replace")) if brk_p.is_file() else {}
+        except Exception:
+            cur_brk = {}
+        if isinstance(cur_brk, list):
+            cur_brk = {"block": cur_brk, "allow": []}
+        elif not isinstance(cur_brk, dict):
+            cur_brk = {"block": [], "allow": []}
+        prev_auto = {str(x).strip().casefold() for x in (cur_brk.get("auto_synced") or []) if str(x).strip()}
+        true_manual = {str(x).strip().casefold() for x in (cur_brk.get("block") or []) if str(x).strip()} - prev_auto
+        allow_set = {str(x).strip().casefold() for x in (cur_brk.get("allow") or []) if str(x).strip()}
+        auto_sync_now = sorted(eval_tripped - true_manual - allow_set)
+        new_block_list = sorted(true_manual | set(auto_sync_now))
+        if new_block_list != sorted({str(x).strip().casefold() for x in (cur_brk.get("block") or []) if str(x).strip()}) or auto_sync_now != sorted(prev_auto):
+            cur_brk["block"] = new_block_list
+            cur_brk["auto_synced"] = auto_sync_now
+            save(brk_p, cur_brk)
         save(store / "queue.json", result)
         index = collected_tasks(queues["build_ready"], reviews)
         save(store / CAMPAIGN_NAME / "collected.json", dict(updated=result["updated"], **index))

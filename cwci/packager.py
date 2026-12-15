@@ -2557,7 +2557,7 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
             pass
             flaky_blocked = blocked_repos(STORE.parent)
             failed_adm_counts = _scan_failed_admission_counts(STORE)
-            quarantine_after = int(os.environ.get("CWCI_QUARANTINE_AFTER_EVAL_FAILURES", "4") or 0)
+            quarantine_after = int(os.environ.get("CWCI_QUARANTINE_AFTER_EVAL_FAILURES", "1") or 0)
             pending_rows = []
             prio_set_all = hard_priority_repos(hard_policy)
             for row in _load_build_ready_rows(STORE):
@@ -2598,7 +2598,7 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
                 ):
                     continue
                 block_reason = flaky_blocked.get(row["repository"].casefold(), "")
-                if block_reason and not block_reason.startswith(("flaky_semantic", "repeated_eval_failures")):
+                if block_reason and not block_reason.startswith("flaky_semantic"):
                     continue
                 if (
                     hard_policy.get("strict_non_priority_hard_gate")
@@ -4547,7 +4547,17 @@ def run_eval_queue(cli, follow, workers=6):
                     if read(receipt).get("state") != "image_ready":
                         continue
                 ev_block = flaky_blocked.get(row["repository"].casefold(), "")
-                if ev_block and not ev_block.startswith(("flaky_semantic", "repeated_eval_failures")):
+                if ev_block and not ev_block.startswith("flaky_semantic"):
+                    try:
+                        _bdoc = read(receipt)
+                        if _bdoc.get("state") == "image_ready":
+                            _bdoc["state"] = "filtered_out"
+                            _bdoc["gha_prefiltered_v6"] = True
+                            _bdoc["reason"] = f"same_repo_offline_circuit_breaker ({ev_block})"
+                            _bdoc["updated"] = time.time()
+                            save(receipt, _bdoc)
+                    except Exception:
+                        pass
                     continue
                 image = read(receipt)
                 if (image.get("state") == "image_ready" and image.get("pair") == pair_key(row)
@@ -4674,6 +4684,10 @@ def run_eval_queue(cli, follow, workers=6):
                 accepted = campaign / "accepted" / pair[0].replace("/", "__") / (pair[2] + ".json")
                 if accepted.exists():
                     reclaimable.append((cfg, cfg["image"], True))
+                    continue
+                _ev_blk_t = flaky_blocked.get(str(pair[0] or "").casefold(), "")
+                if _ev_blk_t and not _ev_blk_t.startswith("flaky_semantic"):
+                    reclaimable.append((cfg, cfg["image"], False))
                     continue
                 if not all((task / p).is_file() for p in (
                         "instruction.md", "task.toml", "environment/Dockerfile", "tests/test.sh",

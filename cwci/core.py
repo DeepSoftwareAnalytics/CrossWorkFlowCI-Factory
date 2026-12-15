@@ -1689,7 +1689,13 @@ import time
 
 
 _CACHE: dict[str, tuple[float, dict[str, str]]] = {}
-CACHE_TTL_SEC = 30.0
+CACHE_TTL_SEC = 10.0
+OFFLINE_BROKEN_EVAL_STATUSES = frozenset({
+    "oracle_unexpected_reward",
+    "nop_offline_env_error",
+    "nop_zero_jobs_executed",
+    "nop_execution_error",
+})
 
 
 def _read_json(path: Path, default):
@@ -1716,7 +1722,8 @@ def evaluate_flaky_repos(root: Path | None = None) -> dict[str, str]:
         manual_block = {str(r).strip().casefold() for r in override if str(r).strip()}
         manual_allow = set()
     elif isinstance(override, dict):
-        manual_block = {str(r).strip().casefold() for r in override.get("block", []) if str(r).strip()}
+        auto_prev = {str(r).strip().casefold() for r in override.get("auto_synced", []) if str(r).strip()}
+        manual_block = {str(r).strip().casefold() for r in override.get("block", []) if str(r).strip()} - auto_prev
         manual_allow = {str(r).strip().casefold() for r in override.get("allow", []) if str(r).strip()}
     else:
         manual_block, manual_allow = set(), set()
@@ -1726,6 +1733,15 @@ def evaluate_flaky_repos(root: Path | None = None) -> dict[str, str]:
     if acc_dir.is_dir():
         for p in acc_dir.glob("*/*.json"):
             accepted.add(p.parent.name.replace("__", "/", 1).casefold())
+    ht_dirs = [base / "harbor_tasks"]
+    if root is None or base.resolve() == ROOT.resolve():
+        ht_dirs.append(Path(__file__).resolve().parent.parent / "harbor_tasks")
+    for htd in ht_dirs:
+        if htd.is_dir():
+            for lp in htd.glob("*-gha/environment.lock.json"):
+                rname = str(_read_json(lp, {}).get("repository") or "").strip().casefold()
+                if rname:
+                    accepted.add(rname)
 
     sem_counts: dict[str, Counter] = defaultdict(Counter)
     rp_dir = hi / "review-packets"
@@ -1752,17 +1768,23 @@ def evaluate_flaky_repos(root: Path | None = None) -> dict[str, str]:
             wrong = str(d.get("wrong") or "")
             right = str(d.get("right") or "")
             status = str(d.get("status") or "")
-            if not repo or not wrong or not right or not status:
+            if not repo or not wrong or not right or not status or status == "evaluating":
                 continue
+            if status == "accepted":
+                accepted.add(repo)
             pkey = (repo, wrong, right)
             if pkey not in latest_pair_outcome or mtime > latest_pair_outcome[pkey][0]:
                 latest_pair_outcome[pkey] = (mtime, status)
 
     eval_fails: dict[str, int] = defaultdict(int)
+    offline_fails: dict[str, int] = defaultdict(int)
     for (repo, _, _), (_, status) in latest_pair_outcome.items():
         if status != "accepted":
             eval_fails[repo] += 1
+            if status in OFFLINE_BROKEN_EVAL_STATUSES:
+                offline_fails[repo] += 1
 
+    offline_strikes = max(1, int(os.environ.get("CWCI_OFFLINE_REPO_BREAKER_STRIKES", "1") or 1))
     tripped: dict[str, str] = {}
     for rkey in sorted(manual_block):
         if rkey not in manual_allow:
@@ -1774,11 +1796,14 @@ def evaluate_flaky_repos(root: Path | None = None) -> dict[str, str]:
         outside = sem_counts[rkey]["outside_scope"]
         hard = sem_counts[rkey]["hard"]
         efails = eval_fails[rkey]
+        ofails = offline_fails[rkey]
         if outside >= 10 and hard == 0:
             tripped[rkey] = f"flaky_semantic(outside_scope={outside},hard=0)"
         elif outside >= 25 and outside >= 5 * hard:
             tripped[rkey] = f"flaky_semantic_ratio(outside_scope={outside},hard={hard})"
-        elif efails >= 3:
+        elif ofails >= offline_strikes:
+            tripped[rkey] = f"offline_eval_circuit_breaker(offline_fails={ofails},accepted=0)"
+        elif efails >= 2:
             tripped[rkey] = f"repeated_eval_failures(failed_pairs={efails},accepted=0)"
 
     if hi.is_dir():
