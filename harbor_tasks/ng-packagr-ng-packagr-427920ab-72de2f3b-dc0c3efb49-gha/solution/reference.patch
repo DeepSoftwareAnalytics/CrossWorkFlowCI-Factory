@@ -1,0 +1,556 @@
+diff --git a/package.json b/package.json
+index 4ee11c2..2fba397 100644
+--- a/package.json
++++ b/package.json
+@@ -102,7 +102,6 @@
+   "scripts": {
+     "prepare": "husky",
+     "build": "rimraf dist && pnpm --silent schema && tsc --project src/tsconfig.packagr.json && node ./scripts/postbuild.js",
+-    "build:it": "pnpm --silent build && pnpm --silent integration:samples",
+     "schema": "json2ts --input src/ng-package.schema.json --output src/ng-package.schema.ts && json2ts --input src/ng-entrypoint.schema.json --output src/ng-entrypoint.schema.ts",
+     "release": "standard-version --releaseCommitMessageFormat 'release: cut {{currentTag}}' --no-verify --tag-prefix=\"\"",
+     "publish:ci": "pnpm --silent build",
+diff --git a/src/lib/commands/build.command.ts b/src/lib/commands/build.command.ts
+index f3a8763..3f6121b 100644
+--- a/src/lib/commands/build.command.ts
++++ b/src/lib/commands/build.command.ts
+@@ -27,6 +27,5 @@ export const build: Command<CliArguments, void> = opts => {
+     throw new Error('No options provided to the build command.');
+   }
+ 
+-  return ngPackagr().forProject(opts.project).withTsConfig(opts.config)
+-    .build({ watch: opts.watch, poll: opts.poll });
++  return ngPackagr().forProject(opts.project).withTsConfig(opts.config).build({ watch: opts.watch, poll: opts.poll });
+ };
+diff --git a/src/lib/graph/transform.ts b/src/lib/graph/transform.ts
+index 3fffb7b..dc8a8db 100644
+--- a/src/lib/graph/transform.ts
++++ b/src/lib/graph/transform.ts
+@@ -10,16 +10,14 @@ import { BuildGraph } from './build-graph';
+  *  - It returns a `BuildGraph` that will be passed to subsequent transformations.
+  *
+  * @link https://github.com/ReactiveX/rxjs/blob/master/doc/pipeable-operators.md#pipeable-operators
+- * @deprecated
+  */
+ export interface Transform extends MonoTypeOperatorFunction<BuildGraph> {
+   (source$: Observable<BuildGraph>): Observable<BuildGraph>;
+ }
+ 
+-export interface PromiseBasedTransform {
++interface PromiseBasedTransform {
+   (graph: BuildGraph): Promise<BuildGraph | void>;
+ }
+ 
+-/** @deprecated */
+ export const transformFromPromise = (transformFn: PromiseBasedTransform): Transform =>
+   switchMap(graph => transformFn(graph).then(r => r || graph));
+diff --git a/src/lib/ng-package/entry-point/analyse-sources.transform.ts b/src/lib/ng-package/entry-point/analyse-sources.transform.ts
+index dbf0ce3..43d13cd 100644
+--- a/src/lib/ng-package/entry-point/analyse-sources.transform.ts
++++ b/src/lib/ng-package/entry-point/analyse-sources.transform.ts
+@@ -1,28 +1,30 @@
+ import { readFileSync, statSync } from 'node:fs';
+ import { basename, dirname, extname, join, resolve } from 'node:path';
++import { map, pipe } from 'rxjs';
+ import ts from 'typescript';
+ import { FileCache } from '../../file-system/file-cache';
+-import { BuildGraph } from '../../graph/build-graph';
+ import { STATE_DONE } from '../../graph/node';
+-import { PromiseBasedTransform, Transform, transformFromPromise } from '../../graph/transform';
++import { Transform } from '../../graph/transform';
+ import { debug } from '../../utils/log';
+ import { ensureUnixPath } from '../../utils/path';
+ import { EntryPointNode, findPackageNode, isEntryPoint } from '../nodes';
+ 
+-export const analyseSourcesTransform2: PromiseBasedTransform = async (graph: BuildGraph): Promise<void> => {
+-  const entryPoints: EntryPointNode[] = graph.filter(isEntryPoint);
+-  const entryPointsMapped = new Map<string, EntryPointNode>(entryPoints.map(ep => [ep.data.entryPoint.moduleId, ep]));
+-  const packageNode = findPackageNode(graph);
+-  const primaryModuleId = packageNode.data.primary.moduleId;
++export const analyseSourcesTransform: Transform = pipe(
++  map(graph => {
++    const entryPoints: EntryPointNode[] = graph.filter(isEntryPoint);
++    const entryPointsMapped = new Map<string, EntryPointNode>(entryPoints.map(ep => [ep.data.entryPoint.moduleId, ep]));
++    const packageNode = findPackageNode(graph);
++    const primaryModuleId = packageNode.data.primary.moduleId;
+ 
+-  for (const entryPoint of entryPoints) {
+-    if (entryPoint.state !== STATE_DONE) {
+-      analyseEntryPoint(entryPoint, entryPointsMapped, primaryModuleId);
++    for (const entryPoint of entryPoints) {
++      if (entryPoint.state !== STATE_DONE) {
++        analyseEntryPoint(entryPoint, entryPointsMapped, primaryModuleId);
++      }
+     }
+-  }
+-};
+ 
+-export const analyseSourcesTransform: Transform = transformFromPromise(analyseSourcesTransform2);
++    return graph;
++  }),
++);
+ 
+ const JS_TO_TS_EXTENSIONS: Readonly<Record<string, readonly string[]>> = {
+   '.js': ['.ts', '.tsx', '.d.ts'],
+diff --git a/src/lib/ng-package/entry-point/compile-ngc.transform.ts b/src/lib/ng-package/entry-point/compile-ngc.transform.ts
+index 57308f7..2cbc679 100644
+--- a/src/lib/ng-package/entry-point/compile-ngc.transform.ts
++++ b/src/lib/ng-package/entry-point/compile-ngc.transform.ts
+@@ -2,18 +2,18 @@ import { dirname } from 'node:path';
+ import ora from 'ora';
+ import ts from 'typescript';
+ import { isInProgress } from '../../graph/select';
+-import { PromiseBasedTransform, Transform, transformFromPromise } from '../../graph/transform';
++import { Transform, transformFromPromise } from '../../graph/transform';
+ import { compileSourceFiles } from '../../ngc/compile-source-files';
+ import { StylesheetProcessor as StylesheetProcessorClass } from '../../styles/stylesheet-processor';
+ import { setDependenciesTsConfigPaths } from '../../ts/tsconfig';
+ import { EntryPointNode, PackageNode, isEntryPoint, isPackage } from '../nodes';
+ import { NgPackagrOptions } from '../options';
+ 
+-export const compileNgcTransformFactory2 = (
++export const compileNgcTransformFactory = (
+   StylesheetProcessor: typeof StylesheetProcessorClass,
+   options: NgPackagrOptions,
+-): PromiseBasedTransform =>
+-  async graph => {
++): Transform => {
++  return transformFromPromise(async graph => {
+     const spinner = ora({
+       hideCursor: false,
+       discardStdin: false,
+@@ -85,9 +85,5 @@ export const compileNgcTransformFactory2 = (
+     spinner.succeed();
+ 
+     return graph;
+-  };
+-
+-export const compileNgcTransformFactory = (
+-  StylesheetProcessor: typeof StylesheetProcessorClass,
+-  options: NgPackagrOptions,
+-): Transform => transformFromPromise(compileNgcTransformFactory2(StylesheetProcessor, options));
++  });
++};
+diff --git a/src/lib/ng-package/entry-point/entry-point.transform.ts b/src/lib/ng-package/entry-point/entry-point.transform.ts
+index 79c7792..dfb666d 100644
+--- a/src/lib/ng-package/entry-point/entry-point.transform.ts
++++ b/src/lib/ng-package/entry-point/entry-point.transform.ts
+@@ -1,7 +1,6 @@
+ import { pipe, tap } from 'rxjs';
+-import { BuildGraph } from '../../graph/build-graph';
+ import { STATE_DONE } from '../../graph/node';
+-import { PromiseBasedTransform, Transform } from '../../graph/transform';
++import { Transform } from '../../graph/transform';
+ import log from '../../utils/log';
+ import { findEntryPointInProgress } from '../nodes';
+ 
+@@ -20,7 +19,6 @@ import { findEntryPointInProgress } from '../nodes';
+  * @param compileNgc Transformation compiling typescript sources to ES2022 modules.
+  * @param writeBundles Transformation flattening ES2022 modules to ESM2022, UMD, and minified UMD.
+  * @param writePackage Transformation writing a distribution-ready `package.json` (for publishing to npm registry).
+- * @deprecated
+  */
+ export const entryPointTransformFactory = (
+   compileNgc: Transform,
+@@ -46,24 +44,3 @@ export const entryPointTransformFactory = (
+       entryPoint.state = STATE_DONE;
+     }),
+   );
+-
+-
+-export const entryPointTransformFactory2 = (
+-  compileNgc2: PromiseBasedTransform,
+-  writeBundles2: PromiseBasedTransform,
+-  writePackage2: PromiseBasedTransform,
+-): PromiseBasedTransform => {
+-  return async (graph: BuildGraph): Promise<void> => {
+-    const entryPoint = findEntryPointInProgress(graph);
+-    log.msg('\n------------------------------------------------------------------------------');
+-    log.msg(`Building entry point '${entryPoint.data.entryPoint.moduleId}'`);
+-    log.msg('------------------------------------------------------------------------------');
+-
+-    await compileNgc2(graph);
+-    await writeBundles2(graph);
+-    await writePackage2(graph);
+-
+-    const activeEntryPoint = findEntryPointInProgress(graph);
+-    activeEntryPoint.state = STATE_DONE;
+-  };
+-};
+diff --git a/src/lib/ng-package/entry-point/init-tsconfig.transform.ts b/src/lib/ng-package/entry-point/init-tsconfig.transform.ts
+index 7e04ddc..6f75fa9 100644
+--- a/src/lib/ng-package/entry-point/init-tsconfig.transform.ts
++++ b/src/lib/ng-package/entry-point/init-tsconfig.transform.ts
+@@ -1,18 +1,12 @@
+ import type { ParsedConfiguration } from '@angular/compiler-cli';
+-import { BuildGraph } from '../../graph/build-graph';
+-import { PromiseBasedTransform, Transform, transformFromPromise } from '../../graph/transform';
++import { Transform, transformFromPromise } from '../../graph/transform';
+ import { initializeTsConfig } from '../../ts/tsconfig';
+ import { EntryPointNode, isEntryPoint } from '../nodes';
+ 
+ export const initTsConfigTransformFactory = (defaultTsConfig: ParsedConfiguration | string | undefined): Transform =>
+-  transformFromPromise(initTsConfigTransformFactory2(defaultTsConfig));
+-
+-export const initTsConfigTransformFactory2 = (defaultTsConfig: ParsedConfiguration | string | undefined): PromiseBasedTransform => {
+-  return async (graph: BuildGraph): Promise<void> => {
++  transformFromPromise(graph => {
+     // Initialize tsconfig for each entry point
+     const entryPoints: EntryPointNode[] = graph.filter(isEntryPoint);
+ 
+-    // Aufruf der asynchronen Funktion (falls initializeTsConfig ein Promise zurückgibt)
+-    await initializeTsConfig(defaultTsConfig, entryPoints);
+-  };
+-};
++    return initializeTsConfig(defaultTsConfig, entryPoints);
++  });
+diff --git a/src/lib/ng-package/entry-point/write-bundles.transform.ts b/src/lib/ng-package/entry-point/write-bundles.transform.ts
+index c1f94ae..bbdde92 100644
+--- a/src/lib/ng-package/entry-point/write-bundles.transform.ts
++++ b/src/lib/ng-package/entry-point/write-bundles.transform.ts
+@@ -3,7 +3,7 @@ import ora from 'ora';
+ import type { OutputAsset, OutputChunk } from 'rolldown';
+ import { invalidateEntryPointsAndCacheOnFileChange } from '../../file-system/file-watcher';
+ import { rolldownBundleFile } from '../../flatten/rolldown';
+-import { PromiseBasedTransform, transformFromPromise } from '../../graph/transform';
++import { transformFromPromise } from '../../graph/transform';
+ import { generateKey, readCacheEntry, saveCacheEntry } from '../../utils/cache';
+ import { exists, mkdir, writeFile } from '../../utils/fs';
+ import { ensureUnixPath } from '../../utils/path';
+@@ -28,8 +28,8 @@ interface BundlesCache {
+   types: CachedBundleFile[];
+ }
+ 
+-export const writeBundlesTransform2 = (options: NgPackagrOptions): PromiseBasedTransform =>
+-  async graph => {
++export const writeBundlesTransform = (options: NgPackagrOptions) =>
++  transformFromPromise(async graph => {
+     const entryPoint = findEntryPointInProgress(graph);
+     const { destinationFiles, entryPoint: ngEntryPoint, tsConfig } = entryPoint.data;
+     const cache = entryPoint.cache;
+@@ -161,7 +161,4 @@ export const writeBundlesTransform2 = (options: NgPackagrOptions): PromiseBasedT
+     if (cacheDirectory) {
+       await saveCacheEntry(cacheDirectory, cacheKey, bundlesCache);
+     }
+-  };
+-
+-export const writeBundlesTransform = (options: NgPackagrOptions) =>
+-  transformFromPromise(writeBundlesTransform2(options));
++  });
+diff --git a/src/lib/ng-package/entry-point/write-package.transform.ts b/src/lib/ng-package/entry-point/write-package.transform.ts
+index 4442c60..fa1a8e9 100644
+--- a/src/lib/ng-package/entry-point/write-package.transform.ts
++++ b/src/lib/ng-package/entry-point/write-package.transform.ts
+@@ -5,7 +5,7 @@ import { AssetPattern } from '../../../ng-package.schema';
+ import { BuildGraph } from '../../graph/build-graph';
+ import { Node } from '../../graph/node';
+ import { isInProgress } from '../../graph/select';
+-import { PromiseBasedTransform, transformFromPromise } from '../../graph/transform';
++import { transformFromPromise } from '../../graph/transform';
+ import { colors } from '../../utils/color';
+ import { copyFile, mkdir, rmdir, stat, writeFile } from '../../utils/fs';
+ import log from '../../utils/log';
+@@ -18,8 +18,8 @@ import { NgEntryPoint } from './entry-point';
+ 
+ type CompilationMode = 'partial' | 'full' | undefined;
+ 
+-export const writePackageTansform2 = (options: NgPackagrOptions): PromiseBasedTransform =>
+-  async graph => {
++export const writePackageTransform = (options: NgPackagrOptions) =>
++  transformFromPromise(async graph => {
+     const spinner = ora({ hideCursor: false, discardStdin: false });
+     const entryPoints = graph.filter(isEntryPoint);
+     const entryPoint = entryPoints.find(isInProgress);
+@@ -109,10 +109,7 @@ export const writePackageTansform2 = (options: NgPackagrOptions): PromiseBasedTr
+     }
+ 
+     spinner.succeed(`Built ${ngEntryPoint.moduleId}`);
+-  };
+-
+-export const writePackageTransform = (options: NgPackagrOptions) =>
+-  transformFromPromise(writePackageTansform2(options));
++  });
+ 
+ type AssetEntry = Exclude<AssetPattern, string>;
+ 
+diff --git a/src/lib/ng-package/package.transform.ts b/src/lib/ng-package/package.transform.ts
+index 48b7304..4845d41 100644
+--- a/src/lib/ng-package/package.transform.ts
++++ b/src/lib/ng-package/package.transform.ts
+@@ -24,7 +24,7 @@ import {
+ import { createFileWatch, invalidateEntryPointsAndCacheOnFileChange } from '../file-system/file-watcher';
+ import { BuildGraph } from '../graph/build-graph';
+ import { Node, STATE_DONE, STATE_ERROR, STATE_IN_PROGRESS, STATE_PENDING } from '../graph/node';
+-import { PromiseBasedTransform, Transform } from '../graph/transform';
++import { Transform } from '../graph/transform';
+ import { shutdownSassWorkerPool } from '../styles/stylesheets/sass-language';
+ import { colors } from '../utils/color';
+ import { rmdir } from '../utils/fs';
+@@ -169,114 +169,6 @@ const watchTransformFactory =
+     );
+   };
+ 
+-
+-export const buildTransformFactory2 = (
+-  project: string,
+-  options: NgPackagrOptions,
+-  analyseSourcesTransform2: PromiseBasedTransform,
+-  entryPointTransform2: PromiseBasedTransform
+-): PromiseBasedTransform => {
+-  return async (graph: BuildGraph): Promise<void> => {
+-    const startTime = Date.now();
+-    const pkgUri = ngUrl(project);
+-    const ngPkg = graph.get(pkgUri);
+-
+-    await analyseSourcesTransform2(graph);
+-
+-    // Calculate node/dependency depth and determine build order
+-    const depGraph = new DepGraph({ circular: false });
+-    const entryPoints = new Map<string, EntryPointNode>();
+-
+-    for (const node of graph.values()) {
+-      if (!isEntryPoint(node)) {
+-        continue;
+-      }
+-
+-      // Remove `ng://` prefix for better error messages
+-      const from = node.url.startsWith('ng://') ? node.url.slice(5) : node.url;
+-      entryPoints.set(from, node);
+-      depGraph.addNode(from);
+-
+-      for (const dep of node.dependents) {
+-        if (!isEntryPoint(dep)) {
+-          continue;
+-        }
+-
+-        const to = dep.url.startsWith('ng://') ? dep.url.slice(5) : dep.url;
+-        depGraph.addNode(to);
+-        depGraph.addDependency(from, to);
+-      }
+-    }
+-
+-    // Topological sort will throw a DependencyCycleError if cycles exist
+-    const overallOrder = depGraph.overallOrder();
+-    const pending = new Set<string>();
+-
+-    for (const id of overallOrder) {
+-      const ep = entryPoints.get(id);
+-      if (ep && ep.state !== STATE_DONE) {
+-        pending.add(id);
+-      }
+-    }
+-
+-    if (pending.size === 0) {
+-      return;
+-    }
+-
+-    const inDegree = new Map<string, number>();
+-    const readyQueue: string[] = [];
+-
+-    for (const id of pending) {
+-      const directDeps = depGraph.directDependenciesOf(id);
+-      let pendingDepsCount = 0;
+-      for (const dep of directDeps) {
+-        if (pending.has(dep)) {
+-          pendingDepsCount++;
+-        }
+-      }
+-      inDegree.set(id, pendingDepsCount);
+-      if (pendingDepsCount === 0) {
+-        readyQueue.push(id);
+-      }
+-    }
+-
+-    while (readyQueue.length > 0) {
+-      const id = readyQueue.shift();
+-      if (!id) {
+-        break;
+-      }
+-
+-      const ep = entryPoints.get(id);
+-      const scopedGraph = new ScopedBuildGraph(graph, ep);
+-      ep.state = STATE_IN_PROGRESS;
+-
+-      try {
+-        await entryPointTransform2(scopedGraph);
+-
+-        // TODO... readyQieie..pending?!?
+-        /*
+-                            if (pending.has(depId)) {
+-                      const remaining = (inDegree.get(depId) ?? 1) - 1;
+-                      inDegree.set(depId, remaining);
+-                      if (remaining === 0) {
+-                        readyQueue.push(depId);
+-                      }
+-                    }
+-*/
+-      } catch (err) {
+-        ep.state = STATE_ERROR;
+-        throw err;
+-      } finally {
+-        if (!options.watch) {
+-          ep.dispose();
+-        }
+-      }
+-    }
+-
+-    printBuiltAngularPackage(ngPkg, startTime);
+-  };
+-}
+-
+ const buildTransformFactory =
+   (project: string, options: NgPackagrOptions, analyseSourcesTransform: Transform, entryPointTransform: Transform) =>
+   (source$: Observable<BuildGraph>): Observable<BuildGraph> => {
+diff --git a/src/lib/packagr.ts b/src/lib/packagr.ts
+index 889d40a..73d48a9 100644
+--- a/src/lib/packagr.ts
++++ b/src/lib/packagr.ts
+@@ -13,7 +13,6 @@ import {
+   provideProject,
+   provideTsConfig,
+ } from './packagr.di';
+-import { buildNgPackage } from './v23/build';
+ 
+ /**
+  * The original ng-packagr implemented on top of a rxjs-ified and di-jectable transformation pipeline.
+@@ -23,10 +22,6 @@ import { buildNgPackage } from './v23/build';
+  * @link https://github.com/ng-packagr/ng-packagr/pull/572
+  */
+ export class NgPackagr {
+-  private options: NgPackagrOptions;
+-  private project: string;
+-  private tsConfig: ParsedConfiguration | string;
+-
+   private buildTransform: InjectionToken<Transform> = PACKAGE_TRANSFORM.provide;
+ 
+   constructor(private providers: Provider[]) {}
+@@ -39,7 +34,6 @@ export class NgPackagr {
+    * @deprecated use the options parameter in 'build' and 'watch' methods
+    */
+   public withOptions(options: NgPackagrOptions): NgPackagr {
+-    this.options = options;
+     this.providers.push(provideOptions(options));
+ 
+     return this;
+@@ -52,7 +46,6 @@ export class NgPackagr {
+    * @return Self instance for fluent API
+    */
+   public forProject(project: string): NgPackagr {
+-    this.project = project;
+     this.providers.push(provideProject(project));
+ 
+     return this;
+@@ -79,7 +72,6 @@ export class NgPackagr {
+    * @return Self instance for fluent API
+    */
+   public withTsConfig(defaultValues: ParsedConfiguration | string): NgPackagr {
+-    this.tsConfig = defaultValues;
+     this.providers.push(provideTsConfig(defaultValues));
+ 
+     return this;
+@@ -104,13 +96,6 @@ export class NgPackagr {
+    * @return A promisified result of the transformation pipeline.
+    */
+   public build(options: NgPackagrOptions = {}): Promise<void> {
+-    const labsBuild = true; // XX... switch for promise vs. rxjs pipeline
+-    if (labsBuild) {
+-      const opts = options || this.options;
+-
+-      return buildNgPackage(opts, this.project, this.tsConfig);
+-    }
+-
+     this.providers.push(provideOptions(options));
+ 
+     return this.buildAsObservable().toPromise();
+diff --git a/src/lib/v23/build.ts b/src/lib/v23/build.ts
+deleted file mode 100644
+index 975bd4c..0000000
+--- a/src/lib/v23/build.ts
++++ /dev/null
+@@ -1,86 +0,0 @@
+-import { ParsedConfiguration } from "@angular/compiler-cli";
+-import { BuildGraph } from "../graph/build-graph";
+-import { STATE_PENDING } from "../graph/node";
+-import { discoverPackages } from '../ng-package/discover-packages';
+-import { analyseSourcesTransform2 } from "../ng-package/entry-point/analyse-sources.transform";
+-import { compileNgcTransformFactory2 } from "../ng-package/entry-point/compile-ngc.transform";
+-import { entryPointTransformFactory2 } from "../ng-package/entry-point/entry-point.transform";
+-import { initTsConfigTransformFactory2 } from "../ng-package/entry-point/init-tsconfig.transform";
+-import { writeBundlesTransform2 } from "../ng-package/entry-point/write-bundles.transform";
+-import { writePackageTansform2 } from "../ng-package/entry-point/write-package.transform";
+-import { EntryPointNode, PackageNode, ngUrl } from '../ng-package/nodes';
+-import { NgPackagrOptions, normalizeOptions } from "../ng-package/options";
+-import { buildTransformFactory2 } from "../ng-package/package.transform";
+-import { StylesheetProcessor } from '../styles/stylesheet-processor';
+-import { shutdownSassWorkerPool } from "../styles/stylesheets/sass-language";
+-import { rmdir } from '../utils/fs';
+-import log from '../utils/log';
+-
+-export async function buildNgPackage(
+-  options: NgPackagrOptions,
+-  project: string,
+-  tsConfig: ParsedConfiguration | string | undefined
+-): Promise<void> {
+-  log.info(`Building Angular Package`);
+-
+-  // Normalize options
+-  const normalizedOptions = normalizeOptions(options);
+-
+-  // XX: migrated from package.transform.ts
+-  const pkgUri = ngUrl(project);
+-  const ngPkg = new PackageNode(pkgUri);
+-  const graph = new BuildGraph();
+-
+-  ngPkg.data = await discoverPackages({ project });
+-  graph.put(ngPkg);
+-  const { dest, deleteDestPath } = ngPkg.data;
+-
+-  if (deleteDestPath) {
+-    try {
+-      await rmdir(dest, { recursive: true });
+-    } catch {}
+-  }
+-
+-  const entryPoints = [ngPkg.data.primary, ...ngPkg.data.secondaries].map(entryPoint => {
+-    const { destinationFiles, moduleId } = entryPoint;
+-    const node = new EntryPointNode(
+-      ngUrl(moduleId),
+-      ngPkg.cache.sourcesFileCache,
+-      ngPkg.cache.moduleResolutionCache,
+-    );
+-    node.data = { entryPoint, destinationFiles };
+-    node.state = STATE_PENDING;
+-    ngPkg.dependsOn(node);
+-
+-    return node;
+-  });
+-
+-  // Add entry points to graph
+-  graph.put(entryPoints);
+-
+-  const initTs = initTsConfigTransformFactory2(tsConfig);
+-  await initTs(graph);
+-
+-  // XX: migrated from package.transform.ts
+-  const buildTransform = buildTransformFactory2(
+-    project,
+-    normalizedOptions,
+-    analyseSourcesTransform2,
+-    entryPointTransformFactory2(
+-      compileNgcTransformFactory2(StylesheetProcessor, normalizedOptions),
+-      writeBundlesTransform2(normalizedOptions),
+-      writePackageTansform2(normalizedOptions)
+-    )
+-  );
+-
+-  try {
+-    await buildTransform(graph);
+-  } finally {
+-    for (const node of ngPkg.dependents) {
+-      if (node instanceof EntryPointNode) {
+-        node.cache?.stylesheetProcessor?.destroy();
+-      }
+-    }
+-    shutdownSassWorkerPool();
+-  }
+-}
