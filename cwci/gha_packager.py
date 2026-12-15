@@ -110,8 +110,11 @@ import cwci.gha_engine.verifier as verifier
 for _ek, _ev in (("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", "gc.auto"), ("GIT_CONFIG_VALUE_0", "0"), ("npm_config_fetch_retries", "0"), ("NPM_CONFIG_FETCH_RETRIES", "0"), ("PNPM_FETCH_RETRIES", "0"), ("PNPM_CONFIG_FETCH_RETRIES", "0"), ("npm_config_fetch_timeout", "1500")):
     os.environ[_ek] = _ev
 if "PNPM_CONFIG_FETCH_RETRIES=" not in runner_engine._OFFLINE_ENV_SH:
-    runner_engine._OFFLINE_ENV_SH += (
-        "\nif [ -d /_cwci_offline_bin ]; then case \"$PATH\" in /_cwci_offline_bin:*) ;; *) export PATH=\"/_cwci_offline_bin:$PATH\" ;; esac; fi\n"
+    runner_engine._OFFLINE_ENV_SH = (
+        "_cwci_w_e=0; case \"$-\" in *e*) _cwci_w_e=1; set +e ;; esac\n"
+        "_cwci_w_pf=0; if [ -o pipefail ] 2>/dev/null; then _cwci_w_pf=1; set +o pipefail; fi\n"
+        + runner_engine._OFFLINE_ENV_SH
+        + "\nif [ -d /_cwci_offline_bin ]; then case \"$PATH\" in /_cwci_offline_bin:*) ;; *) export PATH=\"/_cwci_offline_bin:$PATH\" ;; esac; fi\n"
         "if [ -d /root/.cache/mongodb-binaries ]; then export MONGOMS_DOWNLOAD_DIR=/root/.cache/mongodb-binaries npm_config_mongoms_download_dir=/root/.cache/mongodb-binaries MONGOMS_LAUNCH_TIMEOUT=60000 npm_config_mongoms_launch_timeout=60000; fi\n"
         "if [ -d /opt/wheels ]; then export UV_FIND_LINKS=/opt/wheels PIP_FIND_LINKS=/opt/wheels; fi\n"
         "export PIP_DISABLE_PIP_VERSION_CHECK=1 TURBO_CONCURRENCY=\"${TURBO_CONCURRENCY:-4}\"\n"
@@ -126,11 +129,14 @@ if "PNPM_CONFIG_FETCH_RETRIES=" not in runner_engine._OFFLINE_ENV_SH:
         "if [ -d /var/lib/dbus ] && [ ! -s /var/lib/dbus/machine-id ]; then cp -f /etc/machine-id /var/lib/dbus/machine-id 2>/dev/null || true; fi\n"
         "if [ -f /etc/profile.d/cwci-agent-env.sh ]; then . /etc/profile.d/cwci-agent-env.sh 2>/dev/null || true; fi\n"
         "if [ -d /opt/cwci-submodules ] && [ -n \"${GITHUB_WORKSPACE:-}\" ] && [ -d \"${GITHUB_WORKSPACE}\" ]; then cp -rn /opt/cwci-submodules/. \"${GITHUB_WORKSPACE}/\" 2>/dev/null || true; fi\n"
-        "if [ -z \"${UV_PYTHON:-}\" ] && [ -d /opt/wheels ]; then _hi_uvp=\"$(ls -d /opt/eco-cache/uv-python/cpython-3.[0-9]* 2>/dev/null | sed -n 's|.*cpython-3\\.\\([0-9]*\\).*|cp3\\1|p' | sort -V | tail -n 1)\"; _cpt=\"${_hi_uvp:-$(python3 -V 2>/dev/null | sed -n 's/^Python 3\\.\\([0-9]*\\).*/cp3\\1/p')}\"; if [ -n \"$_cpt\" ] && ls /opt/wheels/*-cp3*-*.whl >/dev/null 2>&1 && ! ls /opt/wheels/*-\"${_cpt}\"-*.whl >/dev/null 2>&1; then for _tm in 11 12 13 10 14; do if ls /opt/wheels/*-\"cp3${_tm}\"-*.whl >/dev/null 2>&1; then for _cpy in /opt/eco-cache/uv-python/*3.\"${_tm}\"*/bin/python3.\"${_tm}\" /usr/local/bin/python3.\"${_tm}\" /usr/bin/python3.\"${_tm}\" /__t/Python/3.\"${_tm}\".*/x64/bin/python3; do if [ -x \"$_cpy\" ]; then export UV_PYTHON=\"$_cpy\"; break 2; fi; done; fi; done; fi; unset _hi_uvp _cpt _tm _cpy; fi\n"
+        "if [ -z \"${UV_PYTHON:-}\" ] && [ -d /opt/wheels ]; then _hi_uvp=\"$(ls -d /opt/eco-cache/uv-python/cpython-3.[0-9]* 2>/dev/null | sed -n 's|.*cpython-3\\.\\([0-9]*\\).*|cp3\\1|p' | sort -V | tail -n 1 || true)\"; _cpt=\"${_hi_uvp:-$(python3 -V 2>/dev/null | sed -n 's/^Python 3\\.\\([0-9]*\\).*/cp3\\1/p' || true)}\"; if [ -n \"$_cpt\" ] && ls /opt/wheels/*-cp3*-*.whl >/dev/null 2>&1 && ! ls /opt/wheels/*-\"${_cpt}\"-*.whl >/dev/null 2>&1; then for _tm in 11 12 13 10 14; do if ls /opt/wheels/*-\"cp3${_tm}\"-*.whl >/dev/null 2>&1; then for _cpy in /opt/eco-cache/uv-python/*3.\"${_tm}\"*/bin/python3.\"${_tm}\" /usr/local/bin/python3.\"${_tm}\" /usr/bin/python3.\"${_tm}\" /__t/Python/3.\"${_tm}\".*/x64/bin/python3; do if [ -x \"$_cpy\" ]; then export UV_PYTHON=\"$_cpy\"; break 2; fi; done; fi; done; fi; unset _hi_uvp _cpt _tm _cpy; fi\n"
         "for _cwci_n in /__w/_cwci_offline_bin/npm /_cwci_offline_bin/npm; do if [ -x \"$_cwci_n\" ]; then for _tn in /__t/node/*/*/bin/npm /usr/local/bin/npm; do if [ -e \"$_tn\" ] && ! grep -q 'CWCI_OFFLINE_NPM_SHIM' \"$_tn\" 2>/dev/null; then if [ -L \"$_tn\" ]; then _rt=\"$(readlink -f \"$_tn\" 2>/dev/null || true)\"; [ -n \"$_rt\" ] && ln -sf \"$_rt\" \"${_tn}.cwci-real\" 2>/dev/null || true; rm -f \"$_tn\" 2>/dev/null || true; else mv -f \"$_tn\" \"${_tn}.cwci-real\" 2>/dev/null || true; fi; cp -f \"$_cwci_n\" \"$_tn\" 2>/dev/null || true; chmod 755 \"$_tn\" 2>/dev/null || true; fi; done; break; fi; done\n"
         "export CARGO_BUILD_JOBS=" + os.environ.get("CWCI_CARGO_BUILD_JOBS", "16") + "\n"
         "export npm_config_fetch_retries=0 NPM_CONFIG_FETCH_RETRIES=0 npm_config_fetch_timeout=1500 npm_config_minimum_release_age=0 npm_config_verify_signatures=false\n"
         "export PNPM_FETCH_RETRIES=0 PNPM_CONFIG_OFFLINE=true pnpm_config_offline=true PNPM_CONFIG_FETCH_RETRIES=0 pnpm_config_fetch_retries=0 PNPM_CONFIG_FETCH_TIMEOUT=1500 pnpm_config_minimum_release_age=0 PNPM_CONFIG_MINIMUM_RELEASE_AGE=0 pnpm_config_trust_policy=off PNPM_CONFIG_TRUST_POLICY=off pnpm_config_verify_signatures=false PNPM_CONFIG_VERIFY_SIGNATURES=false pnpm_config_manage_package_manager_versions=false PNPM_CONFIG_MANAGE_PACKAGE_MANAGER_VERSIONS=false pnpm_config_verify_deps_before_run=false\n"
+        "if [ \"$_cwci_w_pf\" = \"1\" ]; then set -o pipefail; fi\n"
+        "if [ \"$_cwci_w_e\" = \"1\" ]; then set -e; fi\n"
+        "unset _cwci_w_e _cwci_w_pf\n"
     )
 _orig_helpers = runner_engine._ensure_offline_runtime_helpers
 def _patched_helpers(sw):
@@ -5557,7 +5563,7 @@ if [ "${{UV_OFFLINE:-}}" = "1" ]; then
   export UV_FIND_LINKS="${{UV_FIND_LINKS:-/opt/wheels}}"
   export UV_LINK_MODE="${{UV_LINK_MODE:-symlink}}"
   if [ -z "${{UV_PYTHON:-}}" ] && [ -d /opt/wheels ]; then
-    _hi_uvp="$(ls -d /opt/eco-cache/uv-python/cpython-3.[0-9]* 2>/dev/null | sed -n 's|.*cpython-3\\.\\([0-9]*\\).*|cp3\\1|p' | sort -V | tail -n 1)"
+    _hi_uvp="$(ls -d /opt/eco-cache/uv-python/cpython-3.[0-9]* 2>/dev/null | sed -n 's|.*cpython-3\\.\\([0-9]*\\).*|cp3\\1|p' | sort -V | tail -n 1 || true)"
     if [ -n "$_hi_uvp" ] && ls /opt/wheels/*-cp3*-*.whl >/dev/null 2>&1 && ! ls /opt/wheels/*-"${{_hi_uvp}}"-*.whl >/dev/null 2>&1; then
       for _tm in 11 12 13 10 14; do
         if ls /opt/wheels/*-"cp3${{_tm}}"-*.whl >/dev/null 2>&1; then
@@ -7790,7 +7796,7 @@ if [ "${{UV_OFFLINE:-}}" = "1" ]; then
   export UV_FIND_LINKS="${{UV_FIND_LINKS:-/opt/wheels}}"
   export UV_LINK_MODE="${{UV_LINK_MODE:-symlink}}"
   if [ -z "${{UV_PYTHON:-}}" ] && [ -d /opt/wheels ]; then
-    _hi_uvp="$(ls -d /opt/eco-cache/uv-python/cpython-3.[0-9]* 2>/dev/null | sed -n 's|.*cpython-3\\.\\([0-9]*\\).*|cp3\\1|p' | sort -V | tail -n 1)"
+    _hi_uvp="$(ls -d /opt/eco-cache/uv-python/cpython-3.[0-9]* 2>/dev/null | sed -n 's|.*cpython-3\\.\\([0-9]*\\).*|cp3\\1|p' | sort -V | tail -n 1 || true)"
     if [ -n "$_hi_uvp" ] && ls /opt/wheels/*-cp3*-*.whl >/dev/null 2>&1 && ! ls /opt/wheels/*-"${{_hi_uvp}}"-*.whl >/dev/null 2>&1; then
       for _tm in 11 12 13 10 14; do
         if ls /opt/wheels/*-"cp3${{_tm}}"-*.whl >/dev/null 2>&1; then
@@ -8615,7 +8621,7 @@ if [ "${{UV_OFFLINE:-}}" = "1" ]; then
   export UV_FIND_LINKS="${{UV_FIND_LINKS:-/opt/wheels}}"
   export UV_LINK_MODE="${{UV_LINK_MODE:-symlink}}"
   if [ -z "${{UV_PYTHON:-}}" ] && [ -d /opt/wheels ]; then
-    _hi_uvp="$(ls -d /opt/eco-cache/uv-python/cpython-3.[0-9]* 2>/dev/null | sed -n 's|.*cpython-3\\.\\([0-9]*\\).*|cp3\\1|p' | sort -V | tail -n 1)"
+    _hi_uvp="$(ls -d /opt/eco-cache/uv-python/cpython-3.[0-9]* 2>/dev/null | sed -n 's|.*cpython-3\\.\\([0-9]*\\).*|cp3\\1|p' | sort -V | tail -n 1 || true)"
     if [ -n "$_hi_uvp" ] && ls /opt/wheels/*-cp3*-*.whl >/dev/null 2>&1 && ! ls /opt/wheels/*-"${{_hi_uvp}}"-*.whl >/dev/null 2>&1; then
       for _tm in 11 12 13 10 14; do
         if ls /opt/wheels/*-"cp3${{_tm}}"-*.whl >/dev/null 2>&1; then
@@ -10456,15 +10462,62 @@ _PURE_ASSERTION_RE = re.compile(
 )
 
 
+_TEST_NAME_LINE_RE = re.compile(
+    r"^\s*\|?\s*(?:(?:PASSED|FAILED|SKIPPED|XFAIL|XPASS|ok|FAIL|✓|✗|×|PASS)\s+\S+::\S+|"
+    r"test\s+\S+\s+\.\.\.\s+(?:ok|FAILED|ignored)|"
+    r"---\s+(?:PASS|FAIL|SKIP):\s+Test\S+|"
+    r"(?:test_\w+|Test\w+)\s+)",
+)
+
+
+def _extract_failing_step_body(ci_log: str) -> str:
+    """Extract the failing step's body (excluding early container/setup noise and env dumps)."""
+    lines = ci_log.splitlines()
+    # Find the last `] Failed:` step marker and walk back to its `] Running:` header
+    fail_idx = -1
+    for i in range(len(lines) - 1, -1, -1):
+        if "] Failed:" in lines[i]:
+            fail_idx = i
+            break
+    if fail_idx >= 0:
+        step_prefix = lines[fail_idx].split("] Failed:", 1)[0] + "] Running:"
+        start_idx = max(0, fail_idx - 220)
+        for j in range(fail_idx - 1, max(-1, fail_idx - 4000), -1):
+            if lines[j].startswith(step_prefix):
+                start_idx = j
+                break
+        slice_lines = lines[start_idx : fail_idx + 1]
+    else:
+        slice_lines = lines[-200:]
+    # Strip GHA `##[group]Run ...` / `env:` headers and post-step lines
+    cleaned: list[str] = []
+    in_env_hdr = False
+    for ln in slice_lines:
+        if "| ##[group]" in ln:
+            in_env_hdr = True
+            continue
+        if in_env_hdr:
+            if "| ##[endgroup]" in ln:
+                in_env_hdr = False
+            continue
+        cleaned.append(ln)
+    return "\n".join(cleaned[-220:])
+
+
 def _is_pure_business_test_failure(ci_log: str) -> bool:
-    """Return True when tests ran cleanly (both passes and assertion failures) with zero env/infra error markers."""
+    """Return True when the failing step ran real tests (both passes and assertion failures) with zero env/infra error markers."""
     if not ci_log:
         return False
-    if _ENV_FAILURE_MARKER_RE.search(ci_log):
+    focus = _extract_failing_step_body(ci_log)
+    if not focus:
         return False
-    if _PURE_TEST_PASSED_AND_FAILED_RE.search(ci_log) and _PURE_ASSERTION_RE.search(ci_log):
+    # Ignore env-like words that only appear inside test names (e.g. `test_killed_run_timed_out`)
+    env_check_lines = [ln for ln in focus.splitlines() if not _TEST_NAME_LINE_RE.match(ln)]
+    if _ENV_FAILURE_MARKER_RE.search("\n".join(env_check_lines)):
+        return False
+    if _PURE_TEST_PASSED_AND_FAILED_RE.search(focus) and _PURE_ASSERTION_RE.search(focus):
         return True
-    if "--- FAIL: Test" in ci_log and "--- PASS: Test" in ci_log:
+    if "--- FAIL: Test" in focus and "--- PASS: Test" in focus:
         return True
     return False
 
@@ -10551,8 +10604,7 @@ def try_inline_eval_hot_repair(
         det_already_tried = bool(apts or cmds or extra_env) and any(r.get("sig") == det_sig for r in rounds)
         if (not apts and not cmds and not extra_env) or det_already_tried:
             if (
-                not rounds
-                and not apts
+                not apts
                 and not cmds
                 and not extra_env
                 and os.environ.get("CWCI_HOT_REPAIR_EARLY_STOP_BUSINESS", "1").strip().lower() not in ("0", "false", "no")

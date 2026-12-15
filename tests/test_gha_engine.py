@@ -4470,6 +4470,82 @@ jobs:
             (bdir / "wrong" / "pyproject.toml").write_text('[project]\ndependencies = ["torch==2.6.0", "numpy"]\n')
             self.assertTrue(packager._has_heavy_ml_deps(bdir))
 
+    def test_v1052_offline_env_pipefail_and_early_stop_and_empty_yaml(self) -> None:
+        import subprocess
+        from cwci import compiler, gha_packager
+        from cwci.gha_engine import runner_engine
+
+        # 1: _OFFLINE_ENV_SH MUST survive `bash --noprofile --norc -e -o pipefail` when /opt/wheels exists
+        # and /opt/eco-cache/uv-python has no cpython-3.* dirs, while preserving caller -e and -o pipefail!
+        with tempfile.TemporaryDirectory() as td:
+            wheels_dir = Path(td) / "wheels"
+            wheels_dir.mkdir()
+            env_sh = Path(td) / "_cwci_offline_env.sh"
+            patched = (
+                runner_engine._OFFLINE_ENV_SH
+                .replace("/opt/wheels", str(wheels_dir))
+                .replace("/opt/eco-cache/uv-python", str(Path(td) / "missing-uv-python"))
+            )
+            env_sh.write_text(patched, encoding="utf-8")
+            step_sh = Path(td) / "step.sh"
+            step_sh.write_text(
+                'echo "SURVIVED"\n'
+                'case "$-" in *e*) echo "HAS_E" ;; esac\n'
+                'if [ -o pipefail ]; then echo "HAS_PF"; fi\n',
+                encoding="utf-8",
+            )
+            res = subprocess.run(
+                ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", str(step_sh)],
+                env={"PATH": "/usr/bin:/bin", "BASH_ENV": str(env_sh)},
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            self.assertIn("SURVIVED", res.stdout)
+            self.assertIn("HAS_E", res.stdout)
+            self.assertIn("HAS_PF", res.stdout)
+
+        # Verify packager.py & gha_packager.py wrappers also guard errexit/pipefail & `|| true`
+        pkg_src = (Path(__file__).resolve().parents[1] / "cwci" / "packager.py").read_text(encoding="utf-8")
+        gp_src = (Path(__file__).resolve().parents[1] / "cwci" / "gha_packager.py").read_text(encoding="utf-8")
+        self.assertIn("_cwci_w_pf=0", pkg_src)
+        self.assertIn("_cwci_w_pf=0", gp_src)
+        self.assertNotIn("tail -n 1)\"", gp_src)
+
+        # 2: Empty YAML workflow (None) MUST NOT crash only_external_actions
+        self.assertFalse(compiler.only_external_actions(None))
+        self.assertFalse(compiler.only_external_actions({}))
+
+        # 3: _is_pure_business_test_failure ignores early setup noise and test names containing env words
+        noisy_log = (
+            "[CI / test] Running: Setup\n"
+            "| ls: cannot access '/optional': No such file or directory\n"
+            "| which: command not found\n"
+            "[CI / test] Succeeded: Setup\n"
+            "[CI / test] Running: Run pytest\n"
+            "| ##[group]Run pytest\n"
+            "| env:\n"
+            "|   NO_PROXY: localhost\n"
+            "| ##[endgroup]\n"
+            "| PASSED tests/test_runner.py::test_a_killed_run_timed_out\n"
+            "| FAILED tests/test_core.py::test_price - AssertionError: assert 42 == 43\n"
+            "| 1 failed, 87 passed in 4.12s\n"
+            "[CI / test] Failed: Run pytest\n"
+        )
+        self.assertTrue(gha_packager._is_pure_business_test_failure(noisy_log))
+        # Genuine env error INSIDE the failing step STILL returns False (allows hot-repair)
+        real_env_in_step = (
+            "[CI / test] Running: Run pytest\n"
+            "| ##[group]Run pytest\n"
+            "| ##[endgroup]\n"
+            "| ModuleNotFoundError: No module named 'pydantic_settings'\n"
+            "| FAILED tests/test_core.py::test_price - AssertionError: assert 1 == 2\n"
+            "| 1 failed, 10 passed\n"
+            "[CI / test] Failed: Run pytest\n"
+        )
+        self.assertFalse(gha_packager._is_pure_business_test_failure(real_env_in_step))
+
 
 if __name__ == "__main__":
     unittest.main()

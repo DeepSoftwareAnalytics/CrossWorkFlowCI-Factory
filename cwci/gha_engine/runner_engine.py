@@ -97,6 +97,8 @@ class EnginePaths:
 
 
 _OFFLINE_ENV_SH = """# Auto-sourced via BASH_ENV inside offline verifier job containers (CrossWorkFlowCI Engine B)
+_cwci_had_e=0; case "$-" in *e*) _cwci_had_e=1; set +e ;; esac
+_cwci_had_pf=0; if [ -o pipefail ] 2>/dev/null; then _cwci_had_pf=1; set +o pipefail; fi
 for _cwci_pv in http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY; do
   if [ -z "${!_cwci_pv:-}" ]; then
     unset "$_cwci_pv"
@@ -150,8 +152,8 @@ if [ -d /opt/cwci-submodules ] && [ -n "${GITHUB_WORKSPACE:-}" ] && [ -d "${GITH
   cp -rn /opt/cwci-submodules/. "${GITHUB_WORKSPACE}/" 2>/dev/null || true
 fi
 if [ -z "${UV_PYTHON:-}" ] && [ -d /opt/wheels ]; then
-  _hi_uvp="$(ls -d /opt/eco-cache/uv-python/cpython-3.[0-9]* 2>/dev/null | sed -n 's|.*cpython-3\\.\\([0-9]*\\).*|cp3\\1|p' | sort -V | tail -n 1)"
-  _cur_py_tag="${_hi_uvp:-$(python3 -V 2>/dev/null | sed -n 's/^Python 3\\.\\([0-9]*\\).*/cp3\\1/p')}"
+  _hi_uvp="$(ls -d /opt/eco-cache/uv-python/cpython-3.[0-9]* 2>/dev/null | sed -n 's|.*cpython-3\\.\\([0-9]*\\).*|cp3\\1|p' | sort -V | tail -n 1 || true)"
+  _cur_py_tag="${_hi_uvp:-$(python3 -V 2>/dev/null | sed -n 's/^Python 3\\.\\([0-9]*\\).*/cp3\\1/p' || true)}"
   if [ -n "$_cur_py_tag" ] && ls /opt/wheels/*-cp3*-*.whl >/dev/null 2>&1 && ! ls /opt/wheels/*-"${_cur_py_tag}"-*.whl >/dev/null 2>&1; then
     for _try_min in 11 12 13 10 14; do
       if ls /opt/wheels/*-"cp3${_try_min}"-*.whl >/dev/null 2>&1; then
@@ -184,6 +186,9 @@ for _cwci_n in /__w/_cwci_offline_bin/npm /_cwci_offline_bin/npm; do
     break
   fi
 done
+if [ "$_cwci_had_pf" = "1" ]; then set -o pipefail; fi
+if [ "$_cwci_had_e" = "1" ]; then set -e; fi
+unset _cwci_had_e _cwci_had_pf
 """
 
 _OFFLINE_APT_SHIM = """#!/usr/bin/env bash

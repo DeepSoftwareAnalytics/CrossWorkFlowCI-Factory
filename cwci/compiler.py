@@ -1225,6 +1225,8 @@ def plan_plain_job(wf, path, job_id, job, read_file, *, tool_pins=None, adapters
 
 def only_external_actions(wf):
     """Recognize side-effect-only workflows without discarding local checks in mixed jobs."""
+    if not isinstance(wf, dict):
+        return False
     actions = {"actions/deploy-pages", "actions/labeler", "actions/stale",
                "toshimaru/auto-author-assign", "actions/add-to-project",
                "appleboy/ssh-action", "git-town/action"}
