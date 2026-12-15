@@ -81,8 +81,24 @@ def verify_live_docker_image(runner_img: str) -> tuple[bool, str]:
     return True, f"layers={len(layers)},head={chk_app.stdout.strip()[:10]}"
 
 
-def verify_local_tar_deep(p: Path) -> tuple[bool, str]:
-    """Gate 3: Full local `.tar.gz` validation BEFORE uploading a single byte to 156-15."""
+def get_live_image_identity(runner_img: str) -> tuple[str, int]:
+    """Return (image_id_64hex, rootfs_layer_count) if live image exists locally, else ('', 0)."""
+    insp = subprocess.run(["docker", "image", "inspect", runner_img], capture_output=True, text=True, timeout=30)
+    if insp.returncode != 0:
+        return "", 0
+    try:
+        meta = json.loads(insp.stdout)[0]
+        iid = str(meta.get("Id") or "").strip()
+        if iid.startswith("sha256:"):
+            iid = iid.split(":", 1)[1]
+        layers = (meta.get("RootFS") or {}).get("Layers") or []
+        return iid, len(layers)
+    except Exception:
+        return "", 0
+
+
+def verify_local_tar_deep(p: Path, runner_img: str = "", expected_id_hex: str = "", expected_layers: int = 0) -> tuple[bool, str]:
+    """Gate 3: Full local `.tar.gz` validation + exact Docker Image ID / RepoTag / Layer count match BEFORE uploading."""
     if not p.is_file() or p.stat().st_size < MIN_BYTES:
         return False, "missing_or_under_20MB"
     if subprocess.run(["gzip", "-t", str(p)], capture_output=True, timeout=1800).returncode != 0:
@@ -101,23 +117,36 @@ def verify_local_tar_deep(p: Path) -> tuple[bool, str]:
         if not isinstance(mf, list) or not mf:
             return False, "empty_manifest"
         cfg = str(mf[0].get("Config") or "").lstrip("./")
+        rtags = mf[0].get("RepoTags") or []
         layers = [str(x).lstrip("./") for x in (mf[0].get("Layers") or []) if x]
         if not cfg or cfg not in members or not layers:
             return False, f"missing_config_or_empty_layers(cfg={cfg})"
+        if runner_img and rtags and runner_img not in rtags:
+            return False, f"repotag_mismatch(expected={runner_img},got={rtags})"
+        if expected_id_hex and expected_id_hex not in cfg:
+            return False, f"image_id_mismatch(expected={expected_id_hex[:12]},cfg={cfg})"
+        if expected_layers > 0 and len(layers) != expected_layers:
+            return False, f"layer_count_mismatch(expected={expected_layers},got={len(layers)})"
         missing_layers = [ly for ly in layers if ly not in members]
         if missing_layers:
             return False, f"missing_{len(missing_layers)}_layer_blobs"
     except Exception as exc:
         return False, f"manifest_json_invalid:{exc}"
-    return True, f"layers={len(layers)},cfg={cfg[:18]}"
+    return True, f"layers={len(layers)},cfg={cfg[:24]}"
 
 
-def remote_valid_cmd(path_str: str, expected_sha: str = "") -> str:
+def remote_valid_cmd(path_str: str, expected_sha: str = "", runner_img: str = "", expected_id_hex: str = "") -> str:
     q = shlex.quote(path_str)
     sha_part = f' && [ "$(sha256sum {q} | cut -d" " -f1)" = {shlex.quote(expected_sha)} ]' if expected_sha else ""
+    py_chk = (
+        "import json,sys; m=json.load(sys.stdin); "
+        "assert m and m[0].get('Config') and m[0].get('Layers'); "
+        f"rt=m[0].get('RepoTags') or []; assert (not {runner_img!r}) or (not rt) or ({runner_img!r} in rt); "
+        f"assert (not {expected_id_hex!r}) or ({expected_id_hex!r} in str(m[0].get('Config')))"
+    )
     return (
         f'[ -f {q} ] && [ "$(stat -c %s {q})" -ge {MIN_BYTES} ]{sha_part} '
-        f'&& gzip -t {q} && tar -zxOf {q} manifest.json | python3 -c "import json,sys; m=json.load(sys.stdin); assert m and m[0].get(\'Config\') and m[0].get(\'Layers\')"'
+        f'&& gzip -t {q} && tar -zxOf {q} manifest.json | python3 -c {shlex.quote(py_chk)}'
     )
 
 
@@ -162,15 +191,16 @@ def sync_once() -> None:
         if in_flight:
             continue
 
-        has_local_tar, loc_detail = verify_local_tar_deep(local_tar)
+        live_id_hex, live_layers = get_live_image_identity(runner_img)
+        has_docker = bool(live_id_hex)
+        has_local_tar, loc_detail = verify_local_tar_deep(local_tar, runner_img, live_id_hex, live_layers)
         expected_sha = sha256_file(local_tar) if has_local_tar else ""
 
-        chk = subprocess.run(["ssh", *SSH_OPTS, REMOTE_HOST, remote_valid_cmd(remote_tar, expected_sha)], capture_output=True, timeout=1800)
+        chk = subprocess.run(["ssh", *SSH_OPTS, REMOTE_HOST, remote_valid_cmd(remote_tar, expected_sha, runner_img, live_id_hex)], capture_output=True, timeout=1800)
         if chk.returncode != 0:
-            has_docker = subprocess.run(["docker", "image", "inspect", runner_img], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
             if not has_docker and not has_local_tar:
-                # Built on the peer server; only mark done if remote already has a valid copy without expected_sha
-                chk_peer = subprocess.run(["ssh", *SSH_OPTS, REMOTE_HOST, remote_valid_cmd(remote_tar, "")], capture_output=True, timeout=1800)
+                # Built on the peer server; only mark done if remote already has a valid copy matching RepoTags
+                chk_peer = subprocess.run(["ssh", *SSH_OPTS, REMOTE_HOST, remote_valid_cmd(remote_tar, "", runner_img, "")], capture_output=True, timeout=1800)
                 if chk_peer.returncode == 0:
                     done.add(tname)
                     save_done(done)
@@ -183,7 +213,7 @@ def sync_once() -> None:
                 if not ok_img:
                     print(f"[archive156-{HOST_TAG}] REFUSED packing broken live image {runner_img} ({tname}): {img_msg}", flush=True)
                     continue
-                print(f"[archive156-{HOST_TAG}] live image {runner_img} passed pre-pack health ({img_msg}); exporting...", flush=True)
+                print(f"[archive156-{HOST_TAG}] live image {runner_img} passed pre-pack health ({img_msg}, id={live_id_hex[:12]}); exporting...", flush=True)
                 IMG_LOCAL.mkdir(parents=True, exist_ok=True)
                 local_tar = IMG_LOCAL / tar_name
                 local_tar.unlink(missing_ok=True)
@@ -193,7 +223,7 @@ def sync_once() -> None:
                     ["bash", "-o", "pipefail", "-c", f"docker save {shlex.quote(runner_img)} | {comp} > {shlex.quote(str(ltmp))}"],
                     timeout=1800,
                 ).returncode
-                ok_tar, tar_msg = verify_local_tar_deep(ltmp) if rc_exp == 0 else (False, f"docker_save_rc={rc_exp}")
+                ok_tar, tar_msg = verify_local_tar_deep(ltmp, runner_img, live_id_hex, live_layers) if rc_exp == 0 else (False, f"docker_save_rc={rc_exp}")
                 if not ok_tar:
                     ltmp.unlink(missing_ok=True)
                     print(f"[archive156-{HOST_TAG}] REFUSED local archive for {tname}: {tar_msg}", flush=True)
@@ -202,14 +232,14 @@ def sync_once() -> None:
                 has_local_tar, loc_detail = True, tar_msg
                 expected_sha = sha256_file(local_tar)
 
-            print(f"[archive156-{HOST_TAG}] local archive VERIFIED ({loc_detail}, sha256={expected_sha[:12]}) -> uploading {tname} to 156-15...", flush=True)
+            print(f"[archive156-{HOST_TAG}] local archive VERIFIED ({loc_detail}, id={live_id_hex[:12]}, sha256={expected_sha[:12]}) -> uploading {tname} to 156-15...", flush=True)
             rc = subprocess.run(["scp", "-q", *SSH_OPTS, str(local_tar), f"{REMOTE_HOST}:{remote_tmp}"], timeout=1800).returncode
             if rc != 0:
                 subprocess.run(["ssh", *SSH_OPTS, REMOTE_HOST, f"rm -f {shlex.quote(remote_tmp)}"], timeout=30)
                 print(f"[archive156-{HOST_TAG}] transfer failed rc={rc} for {tname}", flush=True)
                 continue
             v = subprocess.run(
-                ["ssh", *SSH_OPTS, REMOTE_HOST, f"{remote_valid_cmd(remote_tmp, expected_sha)} && mv -f {shlex.quote(remote_tmp)} {shlex.quote(remote_tar)}"],
+                ["ssh", *SSH_OPTS, REMOTE_HOST, f"{remote_valid_cmd(remote_tmp, expected_sha, runner_img, live_id_hex)} && mv -f {shlex.quote(remote_tmp)} {shlex.quote(remote_tar)}"],
                 capture_output=True,
                 timeout=1800,
             )
