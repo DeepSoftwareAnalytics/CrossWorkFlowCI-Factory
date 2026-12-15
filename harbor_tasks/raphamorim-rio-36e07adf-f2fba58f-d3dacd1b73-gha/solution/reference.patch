@@ -1,0 +1,1818 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index fa1904b..de52ae7 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -3993,7 +3993,6 @@ dependencies = [
+  "libc",
+  "memchr",
+  "parking_lot",
+- "parking_lot_core",
+  "raw-window-handle",
+  "regex",
+  "regex-automata",
+diff --git a/Cargo.toml b/Cargo.toml
+index c7a1c3f..14a40dc 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -50,7 +50,6 @@ parking_lot = { version = "0.12.5", features = [
+     "nightly",
+     "hardware-lock-elision",
+ ] }
+-parking_lot_core = "0.9.12"
+ rustc-hash = "2.1.3"
+ smallvec = { version = "1.15.2", default-features = false }
+ simdutf = "0.7.0"
+diff --git a/rio-vt/Cargo.toml b/rio-vt/Cargo.toml
+index 4c22cc7..8805289 100644
+--- a/rio-vt/Cargo.toml
++++ b/rio-vt/Cargo.toml
+@@ -21,7 +21,6 @@ rustc-hash = { workspace = true }
+ regex = { workspace = true }
+ image_rs = { workspace = true, optional = true }
+ parking_lot = { workspace = true }
+-parking_lot_core = { workspace = true }
+ serde = { workspace = true }
+ rio-graphics = { workspace = true }
+ rio-grapheme-width = { workspace = true }
+diff --git a/rio-vt/src/event/mod.rs b/rio-vt/src/event/mod.rs
+index 1344b71..acfe120 100644
+--- a/rio-vt/src/event/mod.rs
++++ b/rio-vt/src/event/mod.rs
+@@ -95,11 +95,6 @@ pub enum Msg {
+     /// owner declined to answer.
+     Reply(Cow<'static, [u8]>),
+ 
+-    /// A thread that waited for the terminal has had it and let go,
+-    /// while the reader thread was waiting for exactly that in its
+-    /// poll. Sent by the terminal lock's release hook; carries nothing.
+-    TerminalReleased,
+-
+     #[allow(dead_code)]
+     Shutdown,
+ 
+diff --git a/rio-vt/src/event/sync.rs b/rio-vt/src/event/sync.rs
+index 99e6fe3..bdb9941 100644
+--- a/rio-vt/src/event/sync.rs
++++ b/rio-vt/src/event/sync.rs
+@@ -5,53 +5,42 @@
+ //! chunk. The renderer, the UI thread and an embedder take it briefly
+ //! and rarely: a frame snapshot, a keystroke, a resize. A plain mutex
+ //! serves the first kind and starves the second: a running thread that
+-//! unlocks and locks again beats a sleeping waiter every time, because
+-//! the waiter has to be woken and scheduled first, so under sustained
+-//! output a frame could wait for the whole burst.
++//! unlocks and locks again beats a waiter every time, because the
++//! waiter has to be woken and scheduled first, and a waiter that is
++//! still spinning rather than parked when the lock is let go is not
++//! even there to be handed it. Under sustained output the reader is
++//! exactly such a loop, so a frame could wait for a whole burst.
+ //!
+ //! The second kind locks through [`TerminalLock::lock`], which counts
+ //! itself as demand while it waits. The reader checks
+-//! [`TerminalLock::has_demand`] between chunks and, holding nothing,
+-//! calls [`TerminalLock::yield_to_demand`], which sleeps until one
+-//! demander has had the lock and let go of it, or a short timeout
+-//! passes. Once the reader has held the lock it never competes for
+-//! it while a demander takes it, so the handoff holds whether the
+-//! waiter was parked or still spinning, and a demander that
+-//! disappears costs the reader at most the timeout.
++//! [`TerminalLock::has_demand`] when it lets go of a chunk and, if a
++//! thread is waiting, hands the lock on fairly and then
++//! [`TerminalLock::yield_to_demand`]s: it waits until the demanders
++//! have taken the lock, or a short bound passes, before it asks for
++//! the lock again. That is the handoff an unfair mutex never does on
++//! its own, and it holds whether the waiter was parked or still
++//! spinning. The counter is a scheduling hint, not a synchronization
++//! boundary: the mutex orders the data, the bound limits staleness.
+ 
+ use parking_lot::{Mutex, MutexGuard};
+-use parking_lot_core::{park, unpark_all, DEFAULT_PARK_TOKEN, DEFAULT_UNPARK_TOKEN};
+-use std::mem::ManuallyDrop;
+-use std::ops::{Deref, DerefMut};
+-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
++use std::sync::atomic::{AtomicUsize, Ordering};
+ use std::time::{Duration, Instant};
+ 
+-/// What a release of the lock runs while a reader yields through its
+-/// own event loop rather than [`TerminalLock::yield_to_demand`]; see
+-/// [`TerminalLock::set_release_hook`].
+-type ReleaseHook = Box<dyn Fn() + Send + Sync>;
+-
+-/// How long a yield waits for a demander to take its turn before
+-/// carrying on. A demanding critical section, the renderer's snapshot
+-/// or an input event, is microseconds; this bounds the reader's stall
+-/// if the demander was descheduled or gave up.
+-pub const HANDOFF_TIMEOUT: Duration = Duration::from_millis(1);
++/// How long [`TerminalLock::yield_to_demand`] waits for a demander to
++/// take the lock before the reader carries on. A demanding critical
++/// section, the renderer's snapshot or an input event, is
++/// microseconds; this bounds the reader's stall if the demander was
++/// descheduled or gave up.
++pub(crate) const HANDOFF_TIMEOUT: Duration = Duration::from_millis(1);
+ 
+ pub struct TerminalLock<T> {
+     data: Mutex<T>,
+     /// Threads inside [`Self::lock`] that do not hold the data yet.
+     demand: AtomicUsize,
+-    /// Bumped each time a demanding holder lets go; what the reader
+-    /// sleeps on in [`Self::yield_to_demand`].
+-    handoff: AtomicU32,
+-    /// Yields that gave up after [`HANDOFF_TIMEOUT`] with the demander
+-    /// still waiting: it was descheduled that long, or whoever held
+-    /// the lock kept it that long. A diagnostic.
+-    handoff_timeouts: AtomicUsize,
+-    /// Whether a reader is yielding through its event loop and wants
+-    /// the release hook run; see [`Self::set_release_hook`].
+-    yielding: AtomicBool,
+-    release_hook: Mutex<Option<ReleaseHook>>,
++    /// Yields that gave up at the bound with a demander still waiting:
++    /// it was descheduled that long. A diagnostic, zero on a quiet
++    /// machine.
++    bound_hits: AtomicUsize,
+ }
+ 
+ impl<T> TerminalLock<T> {
+@@ -59,58 +48,17 @@ impl<T> TerminalLock<T> {
+         TerminalLock {
+             data: Mutex::new(data),
+             demand: AtomicUsize::new(0),
+-            handoff: AtomicU32::new(0),
+-            handoff_timeouts: AtomicUsize::new(0),
+-            yielding: AtomicBool::new(false),
+-            release_hook: Mutex::new(None),
++            bound_hits: AtomicUsize::new(0),
+         }
+     }
+ 
+-    /// The handoff generation: bumped each time a demanding holder lets
+-    /// go. A reader that yields through its own event loop reads it
+-    /// while it still holds the lock, lets go, and knows the demander
+-    /// had its turn when it has changed.
+-    #[inline]
+-    pub fn handoff_generation(&self) -> u32 {
+-        self.handoff.load(Ordering::Acquire)
+-    }
+-
+-    /// Run `hook` when a demanding holder lets go while a reader is
+-    /// between [`Self::begin_yield`] and [`Self::end_yield`]. For a
+-    /// reader that waits for the handoff in its own event loop, so
+-    /// that it keeps serving that loop meanwhile: the hook wakes the
+-    /// loop, which then sees the generation moved on.
+-    pub fn set_release_hook(&self, hook: ReleaseHook) {
+-        *self.release_hook.lock() = Some(hook);
+-    }
+-
+-    /// A reader starts waiting for a handoff in its event loop.
+-    pub fn begin_yield(&self) {
+-        self.yielding.store(true, Ordering::Release);
+-    }
+-
+-    /// The reader's wait is over, by handoff or by the bound.
+-    pub fn end_yield(&self) {
+-        self.yielding.store(false, Ordering::Release);
+-    }
+-
+-    /// A yield in the reader's event loop reached [`HANDOFF_TIMEOUT`]
+-    /// with the demander still waiting.
+-    pub fn note_handoff_timeout(&self) {
+-        self.handoff_timeouts.fetch_add(1, Ordering::Relaxed);
+-    }
+-
+     /// Lock the terminal, counting as demand while waiting. For every
+-    /// thread but the reader; the guard's release wakes a reader that
+-    /// yielded to it.
+-    pub fn lock(&self) -> DemandGuard<'_, T> {
+-        self.demand.fetch_add(1, Ordering::AcqRel);
++    /// thread but the reader.
++    pub fn lock(&self) -> MutexGuard<'_, T> {
++        self.demand.fetch_add(1, Ordering::Relaxed);
+         let guard = self.data.lock();
+-        self.demand.fetch_sub(1, Ordering::AcqRel);
+-        DemandGuard {
+-            guard: ManuallyDrop::new(guard),
+-            lock: self,
+-        }
++        self.demand.fetch_sub(1, Ordering::Relaxed);
++        guard
+     }
+ 
+     /// Lock the terminal without signalling demand. For the reader
+@@ -125,103 +73,41 @@ impl<T> TerminalLock<T> {
+         self.data.try_lock()
+     }
+ 
+-    /// Whether a thread is waiting in [`Self::lock`]. The reader polls
+-    /// this between chunks to cut its work short.
++    /// Whether a thread is waiting in [`Self::lock`].
+     #[inline]
+     pub fn has_demand(&self) -> bool {
+-        self.demand.load(Ordering::Acquire) > 0
++        self.demand.load(Ordering::Relaxed) > 0
+     }
+ 
+-    /// For the reader, holding nothing: if a thread waits in
+-    /// [`Self::lock`], sleep until one such thread has had the lock
+-    /// and let go of it, or [`HANDOFF_TIMEOUT`] passes. Returns at
+-    /// once when nobody waits. The handoff counter is read before the
+-    /// demand is checked again and validated under the parking lot's
+-    /// own lock, so a release between the check and the sleep is seen
+-    /// and the sleep skipped, never missed. Letting go is the mark,
+-    /// not taking: what the other thread did with the terminal may
+-    /// have left work for this one.
++    /// For the reader, holding nothing: if threads wait in
++    /// [`Self::lock`], wait until they have taken the lock, or
++    /// [`HANDOFF_TIMEOUT`] passes, before asking for it again. Spins
++    /// briefly, then yields the processor, which is what a waiter that
++    /// has not run yet needs most.
+     pub fn yield_to_demand(&self) {
+-        if !self.has_demand() {
+-            return;
+-        }
+-        let generation = self.handoff.load(Ordering::Acquire);
+         if !self.has_demand() {
+             return;
+         }
+         let deadline = Instant::now() + HANDOFF_TIMEOUT;
+-        // SAFETY: the key is this lock's address, unique while it lives,
+-        // and the callbacks neither park nor panic.
+-        unsafe {
+-            park(
+-                self.park_key(),
+-                || self.handoff.load(Ordering::Acquire) == generation,
+-                || {},
+-                |_, _| {
+-                    self.handoff_timeouts.fetch_add(1, Ordering::Relaxed);
+-                },
+-                DEFAULT_PARK_TOKEN,
+-                Some(deadline),
+-            );
+-        }
+-    }
+-
+-    /// How many yields gave up on a demander that had not taken the
+-    /// lock within the timeout: the demander was descheduled that long
+-    /// or another holder kept the lock that long. Zero on a quiet
+-    /// machine with short critical sections.
+-    pub fn handoff_timeouts(&self) -> usize {
+-        self.handoff_timeouts.load(Ordering::Relaxed)
+-    }
+-
+-    fn park_key(&self) -> usize {
+-        &self.handoff as *const AtomicU32 as usize
+-    }
+-
+-    /// A demanding holder let go: wake a reader sleeping for its turn,
+-    /// or waiting for it in its event loop.
+-    fn released(&self) {
+-        self.handoff.fetch_add(1, Ordering::AcqRel);
+-        // SAFETY: same key as `yield_to_demand`; no callback.
+-        unsafe {
+-            unpark_all(self.park_key(), DEFAULT_UNPARK_TOKEN);
+-        }
+-        if self.yielding.load(Ordering::Acquire) {
+-            if let Some(hook) = self.release_hook.lock().as_ref() {
+-                hook();
++        let mut spins = 0u32;
++        while self.has_demand() {
++            if Instant::now() >= deadline {
++                self.bound_hits.fetch_add(1, Ordering::Relaxed);
++                return;
++            }
++            if spins < 64 {
++                std::hint::spin_loop();
++            } else {
++                std::thread::yield_now();
+             }
++            spins += 1;
+         }
+     }
+-}
+-
+-/// The guard of [`TerminalLock::lock`]. Letting go wakes a reader that
+-/// yielded to the demand.
+-pub struct DemandGuard<'a, T> {
+-    guard: ManuallyDrop<MutexGuard<'a, T>>,
+-    lock: &'a TerminalLock<T>,
+-}
+-
+-impl<T> Deref for DemandGuard<'_, T> {
+-    type Target = T;
+-    #[inline]
+-    fn deref(&self) -> &T {
+-        &self.guard
+-    }
+-}
+-
+-impl<T> DerefMut for DemandGuard<'_, T> {
+-    #[inline]
+-    fn deref_mut(&mut self) -> &mut T {
+-        &mut self.guard
+-    }
+-}
+ 
+-impl<T> Drop for DemandGuard<'_, T> {
+-    fn drop(&mut self) {
+-        // The data lock goes first, so the woken reader finds it free.
+-        // SAFETY: the guard is dropped exactly once, here.
+-        unsafe { ManuallyDrop::drop(&mut self.guard) };
+-        self.lock.released();
++    /// How many yields gave up at the bound with a demander still
++    /// waiting. Zero unless the machine is overloaded.
++    pub fn bound_hits(&self) -> usize {
++        self.bound_hits.load(Ordering::Relaxed)
+     }
+ }
+ 
+@@ -274,12 +160,10 @@ mod tests {
+         assert!(started.elapsed() < HANDOFF_TIMEOUT);
+     }
+ 
+-    // A reader that lets go and yields does not get the lock back
+-    // before the demander had it: when the yield returns the demander
+-    // holds the lock or has let go of it, so the reader's next lock
+-    // sees its work. Whether the yield slept (the demander was still
+-    // waking) or returned at once (it had already taken the lock) is
+-    // the scheduler's business.
++    // A reader that lets go fairly and yields does not get the lock
++    // back before the demander has it: when the yield returns the
++    // demander holds the lock or has let go of it, so the reader's
++    // next lock sees its work.
+     #[test]
+     fn yielding_lets_the_demander_go_first() {
+         for _ in 0..50 {
+@@ -295,10 +179,10 @@ mod tests {
+             });
+             spin_until(|| lock.has_demand());
+ 
+-            drop(held);
+-            let timeouts = lock.handoff_timeouts();
++            MutexGuard::unlock_fair(held);
++            let hits = lock.bound_hits();
+             lock.yield_to_demand();
+-            if lock.handoff_timeouts() == timeouts {
++            if lock.bound_hits() == hits {
+                 assert!(!lock.has_demand(), "the demander has the lock or had it");
+                 assert!(*lock.lock_reader(), "the demander went first");
+             }
+@@ -310,9 +194,9 @@ mod tests {
+     }
+ 
+     // A demander that cannot take the lock, because something else
+-    // holds it, only costs the yielding reader the timeout.
++    // holds it, only costs the yielding reader the bound.
+     #[test]
+-    fn yielding_gives_up_after_the_timeout() {
++    fn yielding_gives_up_after_the_bound() {
+         let lock = Arc::new(TerminalLock::new(()));
+         let (release_tx, release) = std::sync::mpsc::channel::<()>();
+         let (held_tx, held) = std::sync::mpsc::channel::<()>();
+@@ -334,10 +218,10 @@ mod tests {
+         lock.yield_to_demand();
+         let waited = yielded.elapsed();
+         assert!(waited >= HANDOFF_TIMEOUT, "gave up early: {waited:?}");
+-        assert_eq!(lock.handoff_timeouts(), 1);
++        assert_eq!(lock.bound_hits(), 1);
+         assert!(
+             waited < HANDOFF_TIMEOUT * 50,
+-            "waited far past the timeout: {waited:?}"
++            "waited far past the bound: {waited:?}"
+         );
+         assert!(lock.has_demand(), "the demander is still waiting");
+ 
+diff --git a/rio-vt/src/performer/mod.rs b/rio-vt/src/performer/mod.rs
+index 0c5b658..4809a37 100644
+--- a/rio-vt/src/performer/mod.rs
++++ b/rio-vt/src/performer/mod.rs
+@@ -89,11 +89,10 @@ const READ_BUFFER_SIZE: usize = 0x10_0000;
+ /// see `create_termp`.)
+ #[cfg(feature = "pty")]
+ pub const READ_CHUNK: usize = 65536;
+-/// Max bytes to parse per `pty_read` call while nobody waits for the
+-/// terminal: ~1ms of parsing at full SGR density, well inside a 120Hz
+-/// frame budget; measured ~3% more drain throughput than yielding per
+-/// chunk. A thread that does wait gets the terminal after the current
+-/// chunk, between reads or between the slices of a pile.
++/// Max bytes to parse per `pty_read` call before the loop serves its
++/// channel again: ~1ms of parsing at full SGR density, well inside a
++/// 120Hz frame budget. The terminal itself is let go of after every
++/// chunk, so a thread waiting for it never waits this long.
+ #[cfg(feature = "pty")]
+ const MAX_LOCKED_READ: usize = READ_CHUNK * 4;
+ 
+@@ -170,24 +169,6 @@ pub struct State {
+     /// Deadline of the terminal's active synchronized update, refreshed
+     /// whenever the terminal lock is held.
+     sync_deadline: Option<Instant>,
+-    /// Bytes read into the buffer and not yet parsed, left there when
+-    /// the reader let go of the terminal for a thread that waited;
+-    /// parsed before anything else is read.
+-    carry: Option<std::ops::Range<usize>>,
+-    /// A handoff in progress: the reader let go of the terminal for a
+-    /// thread that waited and does not read the PTY again until that
+-    /// thread has had it, or the bound passes. Meanwhile it serves its
+-    /// channel, so input is written while the other thread holds the
+-    /// terminal.
+-    handoff: Option<Handoff>,
+-}
+-
+-#[cfg(feature = "pty")]
+-struct Handoff {
+-    /// The lock's handoff generation as the reader let go; a change
+-    /// means the demander had its turn.
+-    generation: u32,
+-    deadline: Instant,
+ }
+ 
+ #[cfg(feature = "pty")]
+@@ -272,13 +253,6 @@ where
+         // end of the burst that produced them.
+         terminal.lock().set_enable_pty_reply(true);
+ 
+-        // A thread this loop yielded the terminal to wakes the poll when
+-        // it lets go, so the loop resumes reading at once.
+-        let wake = parking_lot::Mutex::new(sender.clone());
+-        terminal.set_release_hook(Box::new(move || {
+-            let _ = wake.lock().send(Msg::TerminalReleased);
+-        }));
+-
+         Ok(Machine {
+             sender,
+             receiver: PeekableReceiver::new(receiver),
+@@ -303,38 +277,27 @@ where
+ 
+     /// Read from the PTY and parse into the terminal.
+     ///
+-    /// Reads until the PTY returns `WouldBlock`, `MAX_LOCKED_READ`
+-    /// bytes were parsed, or another thread asks for the terminal. A
+-    /// PTY hands back a few KiB per `read`, so stopping on a short read
+-    /// would pay a full poll round trip per chunk instead of per burst
+-    /// and cap drain throughput; the confirming read that ends a burst
+-    /// costs a single `EAGAIN`.
++    /// Reads until the PTY returns `WouldBlock` or `MAX_LOCKED_READ`
++    /// bytes were parsed. A PTY hands back a few KiB per `read`, so
++    /// stopping on a short read would pay a full poll round trip per
++    /// chunk instead of per burst and cap drain throughput; the
++    /// confirming read that ends a burst costs a single `EAGAIN`.
++    ///
++    /// The terminal is held for one chunk at a time, and a thread
++    /// waiting for it, the renderer for its frame or the UI thread for
++    /// a keystroke, gets it after the chunk being parsed rather than
++    /// after the burst; see `let_go`.
+     #[inline]
+     fn pty_read(&mut self, state: &mut State, buf: &mut [u8]) -> io::Result<ReadOutcome> {
+         let mut unprocessed = 0;
+         let mut processed = 0;
+         let mut result = Ok(ReadOutcome::Budget);
+-
+-        let mut terminal: Option<parking_lot::MutexGuard<'_, Crosswords<U>>> = None;
+         let mut held_before = None;
++        let mut ended = false;
+         // Replies are written below unless bytes were already waiting
+         // on the writable event; then they wait with them.
+         let had_pending = state.needs_write();
+ 
+-        // First what was read before a handoff and not yet parsed.
+-        if let Some(carry) = state.carry.take() {
+-            let mut guard = self.terminal.lock_reader();
+-            held_before = Some(guard.synchronized_output());
+-            processed += carry.len();
+-            if let Some(rest) = self.parse_slices(state, &mut guard, buf, carry) {
+-                state.carry = Some(rest);
+-                self.leave_for_demand(state, guard);
+-                Self::write_replies(&mut self.pty, state, had_pending);
+-                return Ok(ReadOutcome::Budget);
+-            }
+-            terminal = Some(guard);
+-        }
+-
+         loop {
+             // Read from the PTY.
+             let cap = (unprocessed + READ_CHUNK).min(buf.len());
+@@ -361,175 +324,102 @@ where
+                 break;
+             }
+ 
+-            // Attempt to lock the terminal.
+-            if terminal.is_none() {
+-                terminal = Some(match self.terminal.try_lock_reader() {
+-                    // Force block if we are at the buffer size limit.
+-                    None if stopped || unprocessed == buf.len() => {
+-                        self.terminal.lock_reader()
+-                    }
+-                    None => continue,
+-                    Some(terminal) => terminal,
+-                });
++            // Take the terminal. While another thread has it the reading
++            // goes on into the buffer; the end of the burst or a full
++            // buffer waits for it.
++            let mut terminal = match self.terminal.try_lock_reader() {
++                None if stopped || unprocessed == buf.len() => {
++                    self.terminal.lock_reader()
++                }
++                None => continue,
++                Some(terminal) => terminal,
++            };
++            held_before.get_or_insert(terminal.synchronized_output());
++
++            // Parse what was read, a chunk at a time. Bytes that piled
++            // up while the terminal was busy are let go of between
++            // chunks like reads are, so a thread waiting for the
++            // terminal gets it within one chunk either way.
++            let mut parsed = 0;
++            while parsed < unprocessed {
++                let end = (parsed + READ_CHUNK).min(unprocessed);
++                if parsed > 0 {
++                    self.let_go(state, terminal);
++                    terminal = self.terminal.lock_reader();
++                }
++                state.parser.advance(&mut *terminal, &buf[parsed..end]);
++                parsed = end;
+             }
+-
+-            // Parse the incoming bytes. Bytes that piled up while the
+-            // terminal was busy are parsed a chunk at a time, and a
+-            // thread that waits meanwhile gets the terminal between two
+-            // chunks, as it would between two reads: the rest of the
+-            // pile stays in the buffer for the next call.
+-            let mut guard = terminal.take().expect("locked above");
+-            held_before.get_or_insert(guard.synchronized_output());
+             processed += unprocessed;
+-            if let Some(rest) = self.parse_slices(state, &mut guard, buf, 0..unprocessed)
+-            {
+-                state.carry = Some(rest);
+-                self.leave_for_demand(state, guard);
+-                Self::write_replies(&mut self.pty, state, had_pending);
+-                return Ok(ReadOutcome::Budget);
+-            }
+-            terminal = Some(guard);
+             unprocessed = 0;
+ 
+-            // A thread waiting for the terminal, the renderer for its
+-            // frame or the UI thread for input, gets it after this chunk
+-            // rather than after the whole burst; the PTY is level
+-            // triggered, so the rest of the burst wakes this loop again
+-            // at once.
+-            if stopped || processed >= MAX_LOCKED_READ || self.terminal.has_demand() {
++            if stopped || processed >= MAX_LOCKED_READ {
++                self.end_burst(state, &mut terminal, held_before);
++                self.let_go(state, terminal);
++                ended = true;
+                 break;
+             }
++            self.let_go(state, terminal);
+         }
+ 
+-        // The replies the burst produced, in order, behind any bytes
+-        // already waiting.
+-        if let Some(ref mut term) = terminal {
+-            term.drain_pty_replies(|reply| {
+-                state.write_list.push_back(Cow::Owned(reply.into_bytes()))
+-            });
++        // A burst that ended with an empty read after its last chunk was
++        // let go of: the renderer still has to hear of it.
++        if processed > 0 && !ended {
++            let mut terminal = self.terminal.lock_reader();
++            self.end_burst(state, &mut terminal, held_before);
++            self.let_go(state, terminal);
+         }
+ 
+-        // Notify renderer that new damage is available.
+-        // Only send if no event is already in flight: the renderer will
+-        // extract all accumulated damage when it locks the terminal.
+-        if processed > 0 {
+-            if let Some(ref mut term) = terminal {
+-                state.sync_deadline = term.sync_update_deadline();
+-                let held = term.synchronized_output();
+-                let hold_ended = held_before == Some(true) && !held;
+-                if hold_ended || (!held && term.peek_damage_event().is_some()) {
+-                    self.notify_damage(term);
+-                }
++        // The replies go out as soon as the lock is released. A PTY that
++        // cannot take them now leaves them for the writable event.
++        if !had_pending && state.needs_write() {
++            if let Err(err) = self.pty_write(state) {
++                tracing::debug!("PTY reply deferred to the writable event: {err}");
+             }
+         }
+ 
+-        // Whoever waited for the terminal while this thread held it
+-        // takes it before this thread reads the rest of the burst; the
+-        // generation is read while the lock is still held, so a release
+-        // right after letting go is seen. A wakeup that parsed nothing
+-        // held nothing and owes nobody a turn.
+-        let generation = self.terminal.handoff_generation();
+-        drop(terminal);
+-        if processed > 0 && self.terminal.has_demand() {
+-            self.begin_handoff(state, generation);
+-        }
+-
+-        Self::write_replies(&mut self.pty, state, had_pending);
+-
+         result
+     }
+ 
+-    /// Parse `range` of `buf` a chunk at a time. Between chunks, if a
+-    /// thread waits for the terminal, stop and return what is left.
+-    fn parse_slices(
++    /// The end of a burst, under the lock: the synchronized update
++    /// deadline is refreshed and the renderer told of new damage,
++    /// unless an event is already in flight, since it will extract all
++    /// accumulated damage when it locks the terminal.
++    fn end_burst(
+         &self,
+         state: &mut State,
+-        guard: &mut Crosswords<U>,
+-        buf: &[u8],
+-        range: std::ops::Range<usize>,
+-    ) -> Option<std::ops::Range<usize>> {
+-        let mut parsed = range.start;
+-        while parsed < range.end {
+-            // Only between chunks: a single read is parsed whole.
+-            if parsed > range.start && self.terminal.has_demand() {
+-                return Some(parsed..range.end);
+-            }
+-            let end = (parsed + READ_CHUNK).min(range.end);
+-            state.parser.advance(guard, &buf[parsed..end]);
+-            parsed = end;
++        terminal: &mut Crosswords<U>,
++        held_before: Option<bool>,
++    ) {
++        state.sync_deadline = terminal.sync_update_deadline();
++        let held = terminal.synchronized_output();
++        let hold_ended = held_before == Some(true) && !held;
++        if hold_ended || (!held && terminal.peek_damage_event().is_some()) {
++            self.notify_damage(terminal);
+         }
+-        None
+     }
+ 
+-    /// Let go of the terminal in the middle of a burst for a thread
+-    /// that waits for it. As at the end of a burst, the replies so far
+-    /// leave with this thread, so another drainer of the terminal
+-    /// cannot take them out of order, and the renderer hears of the
+-    /// damage so far in case the waiter is someone else. The rest of
+-    /// the burst waits in the buffer until the handoff is over.
+-    fn leave_for_demand(
++    /// Let go of the terminal after a chunk. The replies the chunk
++    /// produced leave with this thread first, in order, so another
++    /// drainer of the terminal cannot take them out of order. If a
++    /// thread waits for the terminal, the unlock is fair, so one
++    /// parked on it gets it now, and this thread does not ask for the
++    /// lock again until the waiters have it, so one still spinning
++    /// gets it too; see `TerminalLock::yield_to_demand`.
++    fn let_go(
+         &self,
+         state: &mut State,
+-        mut guard: parking_lot::MutexGuard<'_, Crosswords<U>>,
++        mut terminal: parking_lot::MutexGuard<'_, Crosswords<U>>,
+     ) {
+-        guard.drain_pty_replies(|reply| {
++        terminal.drain_pty_replies(|reply| {
+             state.write_list.push_back(Cow::Owned(reply.into_bytes()))
+         });
+-        if !guard.synchronized_output() && guard.peek_damage_event().is_some() {
+-            self.notify_damage(&mut guard);
+-        }
+-        let generation = self.terminal.handoff_generation();
+-        drop(guard);
+-        self.begin_handoff(state, generation);
+-    }
+-
+-    /// The replies a parse produced go out as soon as the lock is
+-    /// released, unless bytes were already waiting on the writable
+-    /// event; then they wait with them. A PTY that cannot take them
+-    /// now leaves them for that event too.
+-    fn write_replies(pty: &mut T, state: &mut State, had_pending: bool) {
+-        if !had_pending && state.needs_write() {
+-            if let Err(err) = Self::pty_write(pty, state) {
+-                tracing::debug!("PTY reply deferred to the writable event: {err}");
+-            }
+-        }
+-    }
+-
+-    /// Stop reading the PTY until the thread that waited for the
+-    /// terminal has had it, or the bound passes. The channel is served
+-    /// meanwhile; see `run`.
+-    fn begin_handoff(&self, state: &mut State, generation: u32) {
+-        self.terminal.begin_yield();
+-        state.handoff = Some(Handoff {
+-            generation,
+-            deadline: Instant::now() + crate::event::sync::HANDOFF_TIMEOUT,
+-        });
+-    }
+-
+-    /// Whether the handoff in progress is over: the demander had the
+-    /// terminal and let go of it, or the bound passed. Ends it if so.
+-    /// Letting go is the mark, not taking: a thread that parses into
+-    /// the terminal sends the replies through this thread's channel as
+-    /// it holds the lock, and they must be written before the rest of
+-    /// the burst is parsed.
+-    fn handoff_over(&self, state: &mut State) -> bool {
+-        let Some(handoff) = &state.handoff else {
+-            return false;
+-        };
+-        let had_turn = self.terminal.handoff_generation() != handoff.generation;
+-        if !had_turn {
+-            if Instant::now() < handoff.deadline {
+-                return false;
+-            }
+-            self.terminal.note_handoff_timeout();
++        if self.terminal.has_demand() {
++            parking_lot::MutexGuard::unlock_fair(terminal);
++            self.terminal.yield_to_demand();
++        } else {
++            drop(terminal);
+         }
+-        self.end_handoff(state);
+-        true
+-    }
+-
+-    fn end_handoff(&self, state: &mut State) {
+-        state.handoff = None;
+-        self.terminal.end_yield();
+     }
+ 
+     /// Drain the channel.
+@@ -546,10 +436,8 @@ where
+                     // Queued ahead of whatever this wakeup's read
+                     // produces, so the terminal may hand the replies
+                     // behind the query back to this thread.
+-                    self.terminal.lock_reader().ui_query_answered();
++                    self.terminal.lock().ui_query_answered();
+                 }
+-                // Only a wakeup; the poll's loop sees the generation.
+-                Msg::TerminalReleased => (),
+                 Msg::Resize(window_size) => {
+                     let _ = self.pty.set_winsize(window_size.into());
+                 }
+@@ -561,14 +449,12 @@ where
+     }
+ 
+     #[inline]
+-    /// Takes the PTY alone, not the whole machine, so a write can happen
+-    /// while a terminal guard is held or right after it is let go.
+-    fn pty_write(pty: &mut T, state: &mut State) -> io::Result<()> {
++    fn pty_write(&mut self, state: &mut State) -> io::Result<()> {
+         state.ensure_next();
+ 
+         'write_many: while let Some(mut current) = state.take_current() {
+             'write_one: loop {
+-                match pty.writer().write(current.remaining_bytes()) {
++                match self.pty.writer().write(current.remaining_bytes()) {
+                     Ok(0) => {
+                         state.set_current(Some(current));
+                         break 'write_many;
+@@ -642,45 +528,10 @@ where
+         let mut last_interest = Ready::readable();
+ 
+         loop {
+-            // A handoff that is over, by the demander's turn or by the
+-            // bound, lets the reader take up the rest of the burst.
+-            let resumed = self.handoff_over(state);
+-
+-            // Update the PTY registration when the interest changed,
+-            // before the poll so a handoff that just ended has its
+-            // reading back: readable unless a handoff is in progress,
+-            // since the PTY is level triggered and would wake the poll
+-            // at once with data this thread must not take yet; writable
+-            // while bytes wait.
+-            let mut interest = Ready::empty();
+-            if state.handoff.is_none() {
+-                interest.insert(Ready::readable());
+-            }
+-            if state.needs_write() {
+-                interest.insert(Ready::writable());
+-            }
+-            if interest != last_interest {
+-                self.pty.reregister(&self.poll, interest, poll_opts)?;
+-                last_interest = interest;
+-            }
+-
+-            // Wakeup the event loop when a synchronized update timeout
+-            // was reached, or when a handoff reaches its bound.
+-            let now = Instant::now();
+-            let timeout = [
+-                state.sync_deadline,
+-                state.handoff.as_ref().map(|handoff| handoff.deadline),
+-            ]
+-            .into_iter()
+-            .flatten()
+-            .min()
+-            .map(|deadline| deadline.saturating_duration_since(now));
+-            // Not when there is a pile to get back to.
+-            let timeout = if resumed && state.carry.is_some() {
+-                Some(std::time::Duration::ZERO)
+-            } else {
+-                timeout
+-            };
++            // Wakeup the event loop when a synchronized update timeout was reached.
++            let timeout = state
++                .sync_deadline
++                .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+ 
+             events.clear();
+             if let Err(err) = self.poll.poll(&mut events, timeout) {
+@@ -695,7 +546,7 @@ where
+                 .sync_deadline
+                 .is_some_and(|deadline| deadline <= Instant::now())
+             {
+-                let mut terminal = self.terminal.lock_reader();
++                let mut terminal = self.terminal.lock();
+                 if terminal.sync_update_expired(Instant::now()) {
+                     terminal.end_sync_update();
+                     self.notify_damage(&mut terminal);
+@@ -703,10 +554,7 @@ where
+                 state.sync_deadline = terminal.sync_update_deadline();
+             }
+ 
+-            if events.is_empty()
+-                && self.receiver.peek().is_none()
+-                && !(resumed && state.carry.is_some())
+-            {
++            if events.is_empty() && self.receiver.peek().is_none() {
+                 continue;
+             }
+ 
+@@ -725,17 +573,11 @@ where
+             // waiting on that interest are not retried here: a full PTY
+             // would otherwise cost a failing write on every read wakeup.
+             if state.needs_write() && !queued_before {
+-                if let Err(err) = Self::pty_write(&mut self.pty, state) {
++                if let Err(err) = self.pty_write(state) {
+                     tracing::debug!("PTY write deferred to the writable event: {err}");
+                 }
+             }
+ 
+-            // The rest of a pile left behind by a handoff, before any new
+-            // reads: it is older than whatever the PTY holds now.
+-            if resumed && state.carry.is_some() {
+-                self.pty_read(state, buf)?;
+-            }
+-
+             for event in events.iter() {
+                 match event.token() {
+                     // Channel messages were already drained above.
+@@ -756,22 +598,28 @@ where
+                         let hung_up = UnixReady::from(event.readiness()).is_hup();
+                         #[cfg(not(unix))]
+                         let hung_up = false;
+-                        // HUP can accompany unread final output. During
+-                        // a handoff the PTY waits; its data is still
+-                        // there when reading resumes.
+-                        if (event.readiness().is_readable() || hung_up)
+-                            && state.handoff.is_none()
+-                        {
++                        // HUP can accompany unread final output.
++                        if event.readiness().is_readable() || hung_up {
+                             self.pty_read(state, buf)?;
+                         }
+ 
+                         if !hung_up && event.readiness().is_writable() {
+-                            Self::pty_write(&mut self.pty, state)?;
++                            self.pty_write(state)?;
+                         }
+                     }
+                     _ => (),
+                 }
+             }
++
++            // Update the PTY registration when write interest changed.
++            let mut interest = Ready::readable();
++            if state.needs_write() {
++                interest.insert(Ready::writable());
++            }
++            if interest != last_interest {
++                self.pty.reregister(&self.poll, interest, poll_opts)?;
++                last_interest = interest;
++            }
+         }
+     }
+ 
+@@ -797,14 +645,7 @@ where
+             let quiet = std::time::Duration::from_millis(25);
+             let mut quiet_deadline = Instant::now() + quiet;
+             loop {
+-                let outcome = self.pty_read(state, buf);
+-                // Nothing is typed to a dead child that matters: the
+-                // handoff is waited for in place.
+-                if state.handoff.is_some() {
+-                    self.terminal.yield_to_demand();
+-                    self.end_handoff(state);
+-                }
+-                match outcome {
++                match self.pty_read(state, buf) {
+                     Ok(ReadOutcome::Budget) if Instant::now() < deadline => {
+                         quiet_deadline = Instant::now() + quiet;
+                         continue;
+@@ -826,7 +667,7 @@ where
+ 
+         // Flush exactly once before publishing any exit notification.
+         let pending_sync = {
+-            let mut terminal = self.terminal.lock_reader();
++            let mut terminal = self.terminal.lock();
+             let pending = terminal.synchronized_output();
+             terminal.end_sync_update();
+             if pending {
+@@ -840,7 +681,7 @@ where
+                     RioEvent::ChildExited(self.route_id, *status),
+                     self.window_id,
+                 );
+-                self.terminal.lock_reader().exit();
++                self.terminal.lock().exit();
+             }
+             // A reader failure also closes the terminal, since shutdown()
+             // below kills the child. The close is driven by exit() (it
+@@ -853,7 +694,7 @@ where
+                     RioEvent::ChildExited(self.route_id, None),
+                     self.window_id,
+                 );
+-                self.terminal.lock_reader().exit();
++                self.terminal.lock().exit();
+             }
+             Ok(ExitReason::Shutdown) => (),
+         }
+diff --git a/rio-vt/src/performer/tests.rs b/rio-vt/src/performer/tests.rs
+index 1988dc6..18b93ad 100644
+--- a/rio-vt/src/performer/tests.rs
++++ b/rio-vt/src/performer/tests.rs
+@@ -23,9 +23,6 @@ struct TestPty {
+     reads: usize,
+     writer: RecordingWriter,
+     child: Option<corcovado::Registration>,
+-    /// The other half of `child`, for `reregister` to re-fire readiness
+-    /// like a level triggered PTY would.
+-    readiness: Option<corcovado::SetReadiness>,
+     registration_error: bool,
+     read_event: bool,
+     shutdown_calls: usize,
+@@ -143,20 +140,9 @@ impl ProcessReadWrite for TestPty {
+     fn reregister(
+         &mut self,
+         _: &corcovado::Poll,
+-        interest: Ready,
++        _: Ready,
+         _: PollOpt,
+     ) -> io::Result<()> {
+-        // A real PTY is level triggered: data still there when reading
+-        // is re-armed fires at once. The registration here is an edge,
+-        // so re-arm it by hand when bytes remain.
+-        if interest.is_readable()
+-            && self.bytes.position() < self.bytes.get_ref().len() as u64
+-        {
+-            if let Some(readiness) = &self.readiness {
+-                readiness.set_readiness(Ready::empty()).unwrap();
+-                readiness.set_readiness(Ready::readable()).unwrap();
+-            }
+-        }
+         Ok(())
+     }
+     fn deregister(&mut self, _: &corcovado::Poll) -> io::Result<()> {
+@@ -199,7 +185,6 @@ fn machine(bytes: Vec<u8>, ending: Option<ErrorKind>) -> Machine<TestPty, VoidLi
+             reads: 0,
+             writer: RecordingWriter::default(),
+             child: None,
+-            readiness: None,
+             registration_error: false,
+             read_event: false,
+             shutdown_calls: 0,
+@@ -426,79 +411,6 @@ fn input_is_written_on_the_wakeup_that_delivers_it() {
+     assert_eq!(machine.pty.writer.bytes, b"ls\r".to_vec());
+ }
+ 
+-// A read wakeup that finds nothing to parse never held the terminal,
+-// so it does not yield to a thread waiting for it: that thread waits
+-// on whoever does hold it, and sleeping here would only delay the
+-// input this thread is about to handle.
+-#[test]
+-fn an_idle_wakeup_does_not_yield_to_demand() {
+-    let terminal = Arc::new(TerminalLock::new(Crosswords::new(
+-        CrosswordsSize::new(80, 24),
+-        CursorShape::Block,
+-        VoidListener,
+-        WindowId::from(0),
+-        0,
+-        0,
+-    )));
+-    let mut machine = Machine::new(
+-        Arc::clone(&terminal),
+-        TestPty {
+-            bytes: io::Cursor::new(Vec::new()),
+-            feed: None,
+-            idle: None,
+-            ending: Some(ErrorKind::WouldBlock),
+-            exhausted: None,
+-            before_read: None,
+-            reads: 0,
+-            writer: RecordingWriter::default(),
+-            child: None,
+-            readiness: None,
+-            registration_error: false,
+-            read_event: false,
+-            shutdown_calls: 0,
+-            deregister_calls: 0,
+-            raw_error: None,
+-        },
+-        VoidListener,
+-        WindowId::from(0),
+-        0,
+-    )
+-    .unwrap();
+-
+-    // Someone else holds the terminal and a third thread waits for it.
+-    let (release_tx, release) = mpsc::channel::<()>();
+-    let (held_tx, held) = mpsc::channel::<()>();
+-    let holder_terminal = Arc::clone(&terminal);
+-    let holder = std::thread::spawn(move || {
+-        let guard = holder_terminal.lock_reader();
+-        held_tx.send(()).unwrap();
+-        release.recv().unwrap();
+-        drop(guard);
+-    });
+-    held.recv_timeout(Duration::from_secs(5)).unwrap();
+-    let demander_terminal = Arc::clone(&terminal);
+-    let demander = std::thread::spawn(move || drop(demander_terminal.lock()));
+-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+-    while !terminal.has_demand() {
+-        assert!(std::time::Instant::now() < deadline, "no demand appeared");
+-        std::thread::yield_now();
+-    }
+-
+-    let mut state = State::default();
+-    let mut buf = vec![0; READ_BUFFER_SIZE];
+-    let outcome = machine.pty_read(&mut state, &mut buf).unwrap();
+-    assert_eq!(outcome, ReadOutcome::Idle);
+-    assert_eq!(
+-        terminal.handoff_timeouts(),
+-        0,
+-        "the idle wakeup did not sleep for the demander"
+-    );
+-
+-    release_tx.send(()).unwrap();
+-    holder.join().unwrap();
+-    demander.join().unwrap();
+-}
+-
+ // Bytes refused by a full PTY wait for the writable event. Read
+ // wakeups in between do not retry them, and a reply the parse produces
+ // meanwhile queues behind them.
+@@ -532,7 +444,6 @@ fn a_stuck_write_is_not_retried_on_read_wakeups() {
+                 ..RecordingWriter::default()
+             },
+             child: Some(registration),
+-            readiness: None,
+             registration_error: false,
+             read_event: true,
+             shutdown_calls: 0,
+@@ -613,7 +524,6 @@ fn a_parser_reply_is_written_by_the_reader_thread() {
+                 ..RecordingWriter::default()
+             },
+             child: Some(registration),
+-            readiness: None,
+             registration_error: false,
+             read_event: true,
+             shutdown_calls: 0,
+@@ -646,15 +556,14 @@ fn a_parser_reply_is_written_by_the_reader_thread() {
+ struct PileWaiter {
+     /// The first cell when it held the terminal: the last parsed chunk.
+     saw: char,
++    /// The chunk being parsed when it asked for the terminal, or None
++    /// when it asked only after the pile, or when a handoff gave up at
++    /// its bound, which only an overloaded machine makes it do.
++    asked_during: Option<char>,
+     /// From asking for the terminal to holding it.
+     waited: Duration,
+     /// Replies still queued in the terminal when it held it.
+     queued_replies: usize,
+-    /// Whether the renderer had been told of the damage so far by then.
+-    damage_announced: bool,
+-    /// Whether a handoff gave up on the waiter within the bound, which
+-    /// only happens on an overloaded machine.
+-    timed_out: bool,
+     /// The first line once the whole pile is parsed.
+     first_line: String,
+     /// Everything the reader wrote to the PTY.
+@@ -662,24 +571,30 @@ struct PileWaiter {
+ }
+ 
+ type SharedTerminal = Arc<TerminalLock<Crosswords<OnTitle>>>;
++type ChunkStarts = Arc<std::sync::Mutex<Vec<(char, std::time::Instant)>>>;
+ 
+-/// Runs an action on its own thread the moment the parser reports a
+-/// title, that is while the reader holds the terminal, and returns once
+-/// that thread counts as demand. A waiter started this way cannot win
+-/// the lock outright; it gets it when the reader hands it over.
++/// Every chunk of a pile sets the title to its ordinal; this records
++/// when the parser reached each, and on the chunk `summon_at` starts
++/// an action on its own thread, that is while the reader holds the
++/// terminal for that chunk.
+ #[derive(Clone)]
+ struct OnTitle {
+     terminal: Arc<std::sync::OnceLock<SharedTerminal>>,
++    starts: ChunkStarts,
++    summon_at: char,
+     action: Arc<dyn Fn(SharedTerminal) + Send + Sync>,
+-    spawned: Arc<std::sync::atomic::AtomicBool>,
+ }
+ 
+ impl OnTitle {
+-    fn new(action: impl Fn(SharedTerminal) + Send + Sync + 'static) -> OnTitle {
++    fn new(
++        summon_at: char,
++        action: impl Fn(SharedTerminal) + Send + Sync + 'static,
++    ) -> OnTitle {
+         OnTitle {
+             terminal: Arc::new(std::sync::OnceLock::new()),
++            starts: Arc::new(std::sync::Mutex::new(Vec::new())),
++            summon_at,
+             action: Arc::new(action),
+-            spawned: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+         }
+     }
+ 
+@@ -690,45 +605,68 @@ impl OnTitle {
+             .ok()
+             .expect("set once");
+     }
++
++    /// The chunk being parsed at `when`, if the pile had started.
++    fn chunk_at(&self, when: std::time::Instant) -> Option<char> {
++        self.starts
++            .lock()
++            .unwrap()
++            .iter()
++            .rev()
++            .find(|(_, start)| *start <= when)
++            .map(|(chunk, _)| *chunk)
++    }
+ }
+ 
+ impl EventListener for OnTitle {
+     fn send_event(&self, event: RioEvent, _: WindowId) {
+-        if !matches!(event, RioEvent::Title(..))
+-            || self.spawned.swap(true, std::sync::atomic::Ordering::SeqCst)
+-        {
++        let RioEvent::Title(_, title) = event else {
+             return;
+-        }
+-        let terminal = Arc::clone(self.terminal.get().expect("set after construction"));
+-        let action = Arc::clone(&self.action);
+-        let probe = Arc::clone(&terminal);
+-        std::thread::spawn(move || action(terminal));
+-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+-        while !probe.has_demand() {
+-            assert!(std::time::Instant::now() < deadline, "no waiter appeared");
+-            std::thread::yield_now();
++        };
++        let Some(chunk) = title.chars().last() else {
++            return;
++        };
++        self.starts
++            .lock()
++            .unwrap()
++            .push((chunk, std::time::Instant::now()));
++        if chunk == self.summon_at {
++            let terminal =
++                Arc::clone(self.terminal.get().expect("set after construction"));
++            let action = Arc::clone(&self.action);
++            std::thread::spawn(move || action(terminal));
+         }
+     }
+ }
+ 
+-/// A pile of `chunks` reads: every chunk homes the cursor and writes
+-/// its ordinal, padded with attribute resets and then NULs (which the
+-/// parser ignores) to exactly one read; the first chunk also carries a
+-/// DA query and sets the title that summons the waiter, and `extra`
+-/// goes into the chunk of that number.
+-fn pile(chunks: u8, extra: Option<(u8, &[u8])>) -> Vec<u8> {
++/// The ordinal character of chunk `n`: '1'..'9', then the ASCII
++/// characters after '9' for more.
++fn chunk_char(n: u8) -> char {
++    (b'0' + n) as char
++}
++
++/// Whether `saw` is the chunk `asked_during` or the one after: the
++/// waiter got the terminal when the reader let go of the chunk it was
++/// parsing, or of the next if the waiter was still spinning rather
++/// than parked at that release.
++fn within_a_chunk(saw: char, asked_during: char) -> bool {
++    saw == asked_during || saw == chunk_char(asked_during as u8 - b'0' + 1)
++}
++
++/// A pile of `chunks` reads: every chunk homes the cursor, writes its
++/// ordinal and sets the title to it, padded with attribute resets and
++/// then NULs (which the parser ignores) to exactly one read; the first
++/// chunk also carries a DA query.
++fn pile(chunks: u8) -> Vec<u8> {
+     let mut payload = Vec::new();
+     for n in 1..=chunks {
+         payload.extend_from_slice(b"\x1b[H");
+-        // '1'..'9', then the ASCII characters after '9' for more.
+         payload.push(b'0' + n);
++        payload.extend_from_slice(b"\x1b]0;");
++        payload.push(b'0' + n);
++        payload.extend_from_slice(b"\x1b\\");
+         if n == 1 {
+-            payload.extend_from_slice(b"\x1b[c\x1b]0;pile\x1b\\");
+-        }
+-        if let Some((at, bytes)) = extra {
+-            if at == n {
+-                payload.extend_from_slice(bytes);
+-            }
++            payload.extend_from_slice(b"\x1b[c");
+         }
+         while payload.len() + 4 <= READ_CHUNK * n as usize {
+             payload.extend_from_slice(b"\x1b[0m");
+@@ -740,31 +678,22 @@ fn pile(chunks: u8, extra: Option<(u8, &[u8])>) -> Vec<u8> {
+ 
+ /// A burst of `chunks` reads piles up while another thread holds the
+ /// terminal; the holder lets go once the pile is complete, the reader
+-/// takes the terminal and starts on the pile, and a waiter appears
+-/// while it parses the first chunk. Every chunk homes the cursor and
+-/// writes its ordinal, padded with attribute resets, so the first cell
+-/// names the last parsed chunk; the first chunk also carries a DA
+-/// query, whose reply must leave with the reader, and sets the title
+-/// that summons the waiter.
++/// takes the terminal and starts on the pile, and a waiter is started
++/// while it parses the first chunk.
+ fn waiter_against_a_pile(chunks: u8) -> PileWaiter {
+-    // A pile that fills the reader's buffer would force the lock before
+-    // the read hook below releases the holder.
++    // A pile that fills the reader's buffer would make the reader wait
++    // for the lock before the read hook below releases the holder.
+     assert!(chunks as usize <= READ_BUFFER_SIZE / READ_CHUNK);
+-    let payload = pile(chunks, None);
++    let payload = pile(chunks);
+     let (saw_tx, saw) = mpsc::channel();
+-    let listener = OnTitle::new(move |terminal| {
++    let listener = OnTitle::new('1', move |terminal| {
+         let asked = std::time::Instant::now();
+         let mut guard = terminal.lock();
+         let waited = asked.elapsed();
+         let mut queued = 0;
+         guard.drain_pty_replies(|_| queued += 1);
+         saw_tx
+-            .send((
+-                guard.grid[Line(0)][Column(0)].c(),
+-                waited,
+-                queued,
+-                guard.damage_event_in_flight,
+-            ))
++            .send((guard.grid[Line(0)][Column(0)].c(), asked, waited, queued))
+             .unwrap();
+     });
+     let terminal = Arc::new(TerminalLock::new(Crosswords::new(
+@@ -777,10 +706,9 @@ fn waiter_against_a_pile(chunks: u8) -> PileWaiter {
+     )));
+     listener.watches(&terminal);
+ 
+-    // The holder keeps the terminal busy, unfairly like a renderer that
+-    // already has it, until the read after the pile. It must not start
+-    // before the machine, whose constructor takes the terminal lock,
+-    // is built.
++    // The holder keeps the terminal busy, like a renderer that already
++    // has it, until the read after the pile. It must not start before
++    // the machine, whose constructor takes the terminal lock, is built.
+     let (release_tx, release) = mpsc::channel::<()>();
+     let before_read = move |read: usize| {
+         if read == chunks as usize + 1 {
+@@ -799,21 +727,19 @@ fn waiter_against_a_pile(chunks: u8) -> PileWaiter {
+             reads: 0,
+             writer: RecordingWriter::default(),
+             child: None,
+-            readiness: None,
+             registration_error: false,
+             read_event: false,
+             shutdown_calls: 0,
+             deregister_calls: 0,
+             raw_error: None,
+         },
+-        listener,
++        listener.clone(),
+         WindowId::from(0),
+         0,
+     )
+     .unwrap();
+     let mut state = State::default();
+-    // Room for the pile and one more read: a full buffer would force
+-    // the lock before the hook that releases the holder runs.
++    // Room for the pile and one more read.
+     let mut buf = vec![0; READ_BUFFER_SIZE + READ_CHUNK];
+ 
+     let (held_tx, held) = mpsc::channel::<()>();
+@@ -826,281 +752,58 @@ fn waiter_against_a_pile(chunks: u8) -> PileWaiter {
+     });
+     held.recv_timeout(Duration::from_secs(5)).unwrap();
+ 
+-    // The event loop's part, in place: wait out each handoff, then take
+-    // up the rest of the pile.
+-    let outcome = loop {
+-        let outcome = machine.pty_read(&mut state, &mut buf).unwrap();
+-        if state.handoff.is_some() {
+-            terminal.yield_to_demand();
+-            machine.end_handoff(&mut state);
+-        }
+-        if state.carry.is_none() {
+-            break outcome;
+-        }
+-    };
++    let outcome = machine.pty_read(&mut state, &mut buf).unwrap();
+     assert_eq!(outcome, ReadOutcome::Closed, "the whole pile was read");
+     holder.join().unwrap();
+-    let (saw, waited, queued_replies, damage_announced) =
++    let (saw, asked, waited, queued_replies) =
+         saw.recv_timeout(Duration::from_secs(5)).unwrap();
++    let asked_during = listener
++        .chunk_at(asked)
++        .filter(|c| *c != chunk_char(chunks) && terminal.bound_hits() == 0);
+     PileWaiter {
+         saw,
++        asked_during,
+         waited,
+         queued_replies,
+-        damage_announced,
+-        timed_out: terminal.handoff_timeouts() > 0,
+         first_line: first_line(&machine, 1),
+         written: machine.pty.writer.bytes.clone(),
+     }
+ }
+ 
+ // Bytes that piled up while another thread held the terminal are
+-// parsed a chunk at a time once it is free: a thread that asks for the
+-// terminal while the first chunk is parsed gets it right after that
+-// chunk, not after the whole pile, and the rest of the pile is parsed
+-// afterwards. The reply of the first chunk left with the reader and
+-// the renderer was told of its damage before the reader let go.
+-//
+-// A handoff that hit its bound is repeated: a machine too loaded to
+-// schedule the waiter within a millisecond does that now and then, a
+-// bug does it every time.
++// parsed a chunk at a time once it is free, and the terminal is let go
++// of between chunks: a thread that asks for it while a chunk is parsed
++// gets it after that chunk, or the next if it was still spinning
++// rather than parked when the reader let go, never after the whole
++// pile. The replies of the chunks already parsed left with the reader
++// before it let go. A waiter so slow to be scheduled that it asked
++// only during the last chunk, or after the pile, proves nothing; such
++// a run is repeated.
+ #[test]
+-fn a_waiting_thread_gets_the_terminal_after_the_first_chunk_of_a_pile() {
++fn a_waiting_thread_gets_the_terminal_within_a_chunk_of_asking() {
+     for _ in 0..10 {
+         let waiter = waiter_against_a_pile(4);
+-        assert_eq!(waiter.first_line, "4", "the rest of the pile followed");
++        assert_eq!(
++            waiter.queued_replies, 0,
++            "no reply was left for the waiter to drain"
++        );
+         assert_eq!(
+             waiter.written,
+             b"\x1b[?62;4;6;22;52c".to_vec(),
+             "the reader wrote the reply itself"
+         );
+-        if waiter.timed_out {
++        assert_eq!(waiter.first_line, "4", "the rest of the pile followed");
++        let Some(asked_during) = waiter.asked_during else {
+             continue;
+-        }
+-        assert_eq!(
+-            waiter.saw, '1',
+-            "the waiter got the terminal right after the first chunk"
+-        );
+-        assert_eq!(
+-            waiter.queued_replies, 0,
+-            "no reply was left for the waiter to drain"
+-        );
++        };
+         assert!(
+-            waiter.damage_announced,
+-            "the renderer was told of the first chunk"
++            within_a_chunk(waiter.saw, asked_during),
++            "asked during chunk {asked_during}, got the terminal only after chunk {}",
++            waiter.saw
+         );
+         return;
+     }
+-    panic!("ten piles and every handoff hit its bound");
+-}
+-
+-/// A spawned reader over `payload`, with `listener` as the terminal's
+-/// owner, every PTY write announced on the returned channel, and, when
+-/// `piled` is given, a holder that keeps the terminal until the read
+-/// after that many chunks so those reads pile up.
+-struct SpawnedReader {
+-    terminal: SharedTerminal,
+-    channel: channel::Sender<Msg>,
+-    readiness: corcovado::SetReadiness,
+-    written: mpsc::Receiver<Vec<u8>>,
+-    handle: JoinHandle<(Machine<TestPty, OnTitle>, State)>,
+-}
+-
+-fn spawn_reader(payload: Vec<u8>, piled: Option<u8>, listener: OnTitle) -> SpawnedReader {
+-    let (registration, readiness) = corcovado::Registration::new2();
+-    let (written_tx, written) = mpsc::channel();
+-    let terminal = Arc::new(TerminalLock::new(Crosswords::new(
+-        CrosswordsSize::new(80, 24),
+-        CursorShape::Block,
+-        listener.clone(),
+-        WindowId::from(0),
+-        0,
+-        0,
+-    )));
+-    listener.watches(&terminal);
+-    let (release_tx, release) = mpsc::channel::<()>();
+-    let before_read: Option<Box<dyn FnMut(usize) + Send>> = piled.map(|piled| {
+-        Box::new(move |read: usize| {
+-            if read == piled as usize + 1 {
+-                release_tx.send(()).unwrap();
+-            }
+-        }) as Box<dyn FnMut(usize) + Send>
+-    });
+-    let machine = Machine::new(
+-        Arc::clone(&terminal),
+-        TestPty {
+-            bytes: io::Cursor::new(payload),
+-            feed: None,
+-            idle: None,
+-            ending: Some(ErrorKind::WouldBlock),
+-            exhausted: None,
+-            before_read,
+-            reads: 0,
+-            writer: RecordingWriter {
+-                written: Some(written_tx),
+-                ..RecordingWriter::default()
+-            },
+-            child: Some(registration),
+-            readiness: Some(readiness.clone()),
+-            registration_error: false,
+-            read_event: true,
+-            shutdown_calls: 0,
+-            deregister_calls: 0,
+-            raw_error: None,
+-        },
+-        listener,
+-        WindowId::from(0),
+-        0,
+-    )
+-    .unwrap();
+-    let channel = machine.channel();
+-    if piled.is_some() {
+-        // The holder keeps the terminal busy, unfairly like a renderer
+-        // that already has it, until the read after the pile; it starts
+-        // after the machine, whose constructor takes the lock.
+-        let (held_tx, held) = mpsc::channel::<()>();
+-        let holder_terminal = Arc::clone(&terminal);
+-        std::thread::spawn(move || {
+-            let guard = holder_terminal.lock_reader();
+-            held_tx.send(()).unwrap();
+-            release.recv().unwrap();
+-            drop(guard);
+-        });
+-        held.recv_timeout(Duration::from_secs(5)).unwrap();
+-    }
+-    let handle = machine.spawn();
+-    SpawnedReader {
+-        terminal,
+-        channel,
+-        readiness,
+-        written,
+-        handle,
+-    }
+-}
+-
+-// While the reader waits for a thread it handed the terminal to, it
+-// keeps serving its channel: a keystroke that arrives meanwhile is
+-// written to the PTY before that thread lets go, and the wait does not
+-// reach its bound on the keystroke's account.
+-#[test]
+-fn input_is_written_while_a_demander_holds_the_terminal() {
+-    // One chunk that sets the title; the demander it summons holds the
+-    // terminal until told to let go.
+-    let payload = b"\x1b[H1\x1b]0;hold\x1b\\".to_vec();
+-    let (held_tx, held) = mpsc::channel::<()>();
+-    let (go_tx, go) = mpsc::channel::<()>();
+-    let go = std::sync::Mutex::new(Some(go));
+-    let listener = OnTitle::new(move |terminal| {
+-        let guard = terminal.lock();
+-        held_tx.send(()).unwrap();
+-        if let Some(go) = go.lock().unwrap().take() {
+-            go.recv().unwrap();
+-        }
+-        drop(guard);
+-    });
+-    let reader = spawn_reader(payload, None, listener);
+-    let timeout = Duration::from_secs(5);
+-
+-    reader.readiness.set_readiness(Ready::readable()).unwrap();
+-    held.recv_timeout(timeout).unwrap();
+-    // The demander holds the terminal and the reader waits for it.
+-    reader
+-        .channel
+-        .send(Msg::Input(std::borrow::Cow::Borrowed(b"k")))
+-        .unwrap();
+-    assert_eq!(reader.written.recv_timeout(timeout).unwrap(), b"k".to_vec());
+-    assert_eq!(
+-        reader.terminal.handoff_timeouts(),
+-        0,
+-        "the keystroke went out during the handoff, not after its bound"
+-    );
+-    go_tx.send(()).unwrap();
+-
+-    reader.channel.send(Msg::Shutdown).unwrap();
+-    let (machine, _) = reader.handle.join().unwrap();
+-    assert_eq!(machine.pty.writer.bytes, b"k".to_vec());
+-}
+-
+-// A thread that takes the terminal during a mid-pile handoff and
+-// parses bytes of its own, as an embedder injecting output does, sends
+-// their replies through the reader's channel; they are written before
+-// the reader goes on with the pile, so the PTY sees every reply in the
+-// order the bytes were parsed.
+-#[test]
+-fn an_injected_reply_during_a_handoff_keeps_its_place() {
+-    // DA in chunk 1 (always), DSR injected during the handoff after
+-    // chunk 1, DA again in chunk 3.
+-    let payload = pile(4, Some((3, b"\x1b[c")));
+-    let channel_slot: Arc<std::sync::OnceLock<channel::Sender<Msg>>> =
+-        Arc::new(std::sync::OnceLock::new());
+-    let listener = {
+-        let channel_slot = Arc::clone(&channel_slot);
+-        OnTitle::new(move |terminal| {
+-            let mut guard = terminal.lock();
+-            let mut processor = handler::Processor::default();
+-            processor.advance(&mut *guard, b"\x1b[6n");
+-            let channel = channel_slot.get().expect("set after spawn");
+-            guard.drain_pty_replies(|reply| {
+-                channel
+-                    .send(Msg::Input(std::borrow::Cow::Owned(reply.into_bytes())))
+-                    .unwrap()
+-            });
+-        })
+-    };
+-    let reader = spawn_reader(payload, Some(4), listener);
+-    assert!(channel_slot.set(reader.channel.clone()).is_ok(), "set once");
+-    let timeout = Duration::from_secs(5);
+-
+-    reader.readiness.set_readiness(Ready::readable()).unwrap();
+-    let mut writes = Vec::new();
+-    while writes.len() < 3 {
+-        writes.push(reader.written.recv_timeout(timeout).unwrap());
+-    }
+-    assert_eq!(
+-        writes,
+-        vec![
+-            b"\x1b[?62;4;6;22;52c".to_vec(),
+-            b"\x1b[1;2R".to_vec(),
+-            b"\x1b[?62;4;6;22;52c".to_vec(),
+-        ],
+-        "chunk 1's DA, the injected DSR, chunk 3's DA"
+-    );
+-
+-    reader.channel.send(Msg::Shutdown).unwrap();
+-    let (machine, _) = reader.handle.join().unwrap();
+-    assert_eq!(first_line(&machine, 1), "4", "the whole pile was parsed");
+-}
+-
+-// A handoff that ends with nothing carried over, the common case of a
+-// burst cut between two reads, hands the PTY's data back to the reader:
+-// reading is re-armed before the poll, so the bytes still waiting in
+-// the PTY wake it. Without that the reader would poll for nothing,
+-// forever, with the child blocked on a full PTY.
+-#[test]
+-fn reading_resumes_after_a_handoff_that_carried_nothing() {
+-    // Two reads: the first sets the title and summons a demander that
+-    // holds the terminal briefly; the second carries a DA whose reply
+-    // shows it was read.
+-    let mut payload = b"\x1b[H1\x1b]0;cut\x1b\\".to_vec();
+-    payload.resize(READ_CHUNK, 0);
+-    payload.extend_from_slice(b"\x1b[H2\x1b[c");
+-    let listener = OnTitle::new(|terminal| {
+-        let guard = terminal.lock();
+-        std::thread::sleep(Duration::from_micros(200));
+-        drop(guard);
+-    });
+-    let reader = spawn_reader(payload, None, listener);
+-    let timeout = Duration::from_secs(5);
+-
+-    reader.readiness.set_readiness(Ready::readable()).unwrap();
+-    assert_eq!(
+-        reader.written.recv_timeout(timeout).unwrap(),
+-        b"\x1b[?62;4;6;22;52c".to_vec(),
+-        "the second read was taken after the handoff"
+-    );
+-
+-    reader.channel.send(Msg::Shutdown).unwrap();
+-    let (machine, _) = reader.handle.join().unwrap();
+-    assert_eq!(first_line(&machine, 1), "2");
++    panic!("ten piles and the waiter never asked in time");
+ }
+ 
+ // How long a renderer waits when it asks for the terminal while a
+@@ -1110,114 +813,101 @@ fn reading_resumes_after_a_handoff_that_carried_nothing() {
+ #[ignore]
+ fn pile_wait_latency() {
+     let mut waits = Vec::new();
+-    let mut timed_out = 0;
+     while waits.len() < 20 {
+         let waiter = waiter_against_a_pile(16);
+-        if waiter.timed_out {
+-            timed_out += 1;
+-        } else {
+-            assert_eq!(waiter.saw, '1');
++        if let Some(asked_during) = waiter.asked_during {
++            assert!(within_a_chunk(waiter.saw, asked_during));
+             waits.push(waiter.waited);
+         }
+     }
+     waits.sort();
+     println!(
+-        "1 MiB pile, waiter wait: median {:?}, min {:?}, max {:?} ({timed_out} handoffs hit the bound)",
++        "1 MiB pile, waiter wait: median {:?}, min {:?}, max {:?}",
+         waits[waits.len() / 2],
+         waits[0],
+         waits[waits.len() - 1]
+     );
+ }
+ 
+-// A thread that asks for the terminal mid burst gets it after the
+-// chunk being parsed, not after the whole burst, and the remaining
+-// chunks are parsed on the next wakeup.
++// A thread that asks for the terminal mid burst, with nobody else
++// holding it, gets it after the chunk being parsed, or the next if it
++// was still spinning when the reader let go, not after the burst; the
++// remaining chunks follow.
+ #[test]
+ fn a_waiting_thread_gets_the_terminal_after_the_current_chunk() {
+-    // Four chunks of one read each; every chunk homes the cursor,
+-    // writes its number and pads with attribute resets that change
+-    // nothing, so the first cell names the last parsed chunk.
+-    let mut payload = Vec::new();
+-    for n in 1..=4u8 {
+-        payload.extend_from_slice(b"\x1b[H");
+-        payload.push(b'0' + n);
+-        while payload.len() < READ_CHUNK * n as usize {
+-            payload.extend_from_slice(b"\x1b[0m");
+-        }
+-        assert_eq!(payload.len(), READ_CHUNK * n as usize);
+-    }
+-    let terminal = Arc::new(TerminalLock::new(Crosswords::new(
+-        CrosswordsSize::new(80, 24),
+-        CursorShape::Block,
+-        VoidListener,
+-        WindowId::from(0),
+-        0,
+-        0,
+-    )));
+-    let waiter_terminal = Arc::clone(&terminal);
+-    let (saw_tx, saw) = mpsc::channel();
+-    let before_read = move |read: usize| {
+-        if read != 3 {
+-            return;
+-        }
+-        // The reader thread holds the lock since chunk 1; this thread
+-        // now waits for it, as a renderer would for its frame.
+-        let terminal = Arc::clone(&waiter_terminal);
+-        let saw_tx = saw_tx.clone();
+-        std::thread::spawn(move || {
++    for _ in 0..10 {
++        // Six chunks of one read each; the waiter is started while
++        // chunk 2 is parsed.
++        let payload = pile(6);
++        let (saw_tx, saw) = mpsc::channel();
++        let listener = OnTitle::new('2', move |terminal| {
++            let asked = std::time::Instant::now();
+             let guard = terminal.lock();
+-            saw_tx.send(guard.grid[Line(0)][Column(0)].c()).unwrap();
++            saw_tx
++                .send((guard.grid[Line(0)][Column(0)].c(), asked))
++                .unwrap();
+         });
+-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+-        while !waiter_terminal.has_demand() {
+-            assert!(std::time::Instant::now() < deadline, "no waiter appeared");
+-            std::thread::yield_now();
++        let terminal = Arc::new(TerminalLock::new(Crosswords::new(
++            CrosswordsSize::new(80, 24),
++            CursorShape::Block,
++            listener.clone(),
++            WindowId::from(0),
++            0,
++            0,
++        )));
++        listener.watches(&terminal);
++        let mut machine = Machine::new(
++            Arc::clone(&terminal),
++            TestPty {
++                bytes: io::Cursor::new(payload),
++                ending: None,
++                exhausted: None,
++                feed: None,
++                idle: None,
++                before_read: None,
++                reads: 0,
++                writer: RecordingWriter::default(),
++                child: None,
++                registration_error: false,
++                read_event: false,
++                shutdown_calls: 0,
++                deregister_calls: 0,
++                raw_error: None,
++            },
++            listener.clone(),
++            WindowId::from(0),
++            0,
++        )
++        .unwrap();
++        let mut state = State::default();
++        let mut buf = vec![0; READ_BUFFER_SIZE];
++
++        // One call parses up to the budget, four chunks; if the waiter
++        // still holds the terminal when the reader comes back for the
++        // next read, the reader reads ahead and parses the rest as a
++        // pile in the same call. Either way the whole burst is parsed.
++        let mut outcome = machine.pty_read(&mut state, &mut buf).unwrap();
++        let (seen, asked) = saw.recv_timeout(Duration::from_secs(5)).unwrap();
++        while outcome != ReadOutcome::Closed {
++            outcome = machine.pty_read(&mut state, &mut buf).unwrap();
+         }
+-    };
+-    let mut machine = Machine::new(
+-        Arc::clone(&terminal),
+-        TestPty {
+-            bytes: io::Cursor::new(payload),
+-            ending: None,
+-            exhausted: None,
+-            feed: None,
+-            idle: None,
+-            before_read: Some(Box::new(before_read)),
+-            reads: 0,
+-            writer: RecordingWriter::default(),
+-            child: None,
+-            readiness: None,
+-            registration_error: false,
+-            read_event: false,
+-            shutdown_calls: 0,
+-            deregister_calls: 0,
+-            raw_error: None,
+-        },
+-        VoidListener,
+-        WindowId::from(0),
+-        0,
+-    )
+-    .unwrap();
+-    let mut state = State::default();
+-    let mut buf = vec![0; READ_BUFFER_SIZE];
+-
+-    let outcome = machine.pty_read(&mut state, &mut buf).unwrap();
+-    assert_eq!(outcome, ReadOutcome::Budget, "the burst stopped early");
+-    assert!(
+-        state.handoff.is_some(),
+-        "and the reader waits for the handoff"
+-    );
+-    assert_eq!(
+-        saw.recv_timeout(Duration::from_secs(5)).unwrap(),
+-        '3',
+-        "the waiter got the terminal right after the chunk being parsed"
+-    );
+-    terminal.yield_to_demand();
+-    machine.end_handoff(&mut state);
+-
+-    let outcome = machine.pty_read(&mut state, &mut buf).unwrap();
+-    assert_eq!(outcome, ReadOutcome::Closed);
+-    assert_eq!(first_line(&machine, 1), "4", "the rest followed");
++        assert_eq!(first_line(&machine, 1), "6", "the whole burst was parsed");
++
++        // The waiter counts only if it asked before the last chunk and
++        // no handoff gave up at its bound.
++        let Some(asked_during) = listener
++            .chunk_at(asked)
++            .filter(|c| *c != '6' && terminal.bound_hits() == 0)
++        else {
++            continue;
++        };
++        assert!(
++            within_a_chunk(seen, asked_during),
++            "asked during chunk {asked_during}, got the terminal only after chunk {seen}"
++        );
++        return;
++    }
++    panic!("ten bursts and the waiter never asked in time");
+ }
+ 
+ #[cfg(target_os = "macos")]
+@@ -1290,7 +980,6 @@ fn a_fence_in_a_later_write_waits_for_the_owners_answer() {
+                 ..RecordingWriter::default()
+             },
+             child: Some(registration),
+-            readiness: None,
+             registration_error: false,
+             read_event: true,
+             shutdown_calls: 0,
+@@ -1394,7 +1083,6 @@ fn a_declined_query_lifts_the_fence_without_writing() {
+                 ..RecordingWriter::default()
+             },
+             child: Some(registration),
+-            readiness: None,
+             registration_error: false,
+             read_event: true,
+             shutdown_calls: 0,
