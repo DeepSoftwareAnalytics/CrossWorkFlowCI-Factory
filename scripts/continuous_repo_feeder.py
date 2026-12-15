@@ -29,8 +29,8 @@ from cwci import core, packager
 
 STATE_205 = Path("/var/tmp/huangy956-cwci-state")
 FEEDER_STATE_P = STATE_205 / "repo_feeder_cursor.json"
-MIN_ZERO_COV = 3000
-POLL_SEC = 120
+MIN_ZERO_COV = 6000
+POLL_SEC = 40
 
 STAR_BUCKETS = [
     "500..620", "621..760", "761..999",
@@ -62,6 +62,7 @@ ALL_QUERIES = build_all_queries()
 def load_tokens() -> list[str]:
     tokens: list[str] = []
     for tf in (
+        "/var/tmp/huangy956-cwci-state/all_27_gh_tokens.txt",
         os.environ.get("HARDCI_GH_TOKENS_FILE", ""),
         "/var/tmp/huangy956-cwci-state/github_tokens.txt",
         "/home/huangy956/github_tokens.txt",
@@ -88,17 +89,19 @@ def gh_get(url: str, token: str) -> dict:
 
 
 def usable_tokens(tokens: list[str]) -> list[str]:
-    ok: list[str] = []
-    for t in tokens:
+    def _chk(t: str) -> str | None:
         try:
             d = gh_get("https://api.github.com/rate_limit", t)
             c_rem = int(d["resources"]["core"]["remaining"])
             s_rem = int(d["resources"]["search"]["remaining"])
             if c_rem > 300 and s_rem > 3:
-                ok.append(t)
+                return t
         except Exception:
             pass
-    return ok
+        return None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        return [t for t in ex.map(_chk, tokens) if t]
 
 
 def count_cached_ge1000_zero_cov() -> tuple[int, int, set[str]]:
@@ -161,7 +164,7 @@ def run_cycle(*, force: bool = False) -> None:
 
     fstate = json.loads(FEEDER_STATE_P.read_text()) if FEEDER_STATE_P.is_file() else {"q_cursor": 0}
     q_cur = int(fstate.get("q_cursor") or 0) % len(ALL_QUERIES)
-    batch_size = min(len(toks) * 4, 48)
+    batch_size = min(len(toks) * 4, 108)
     batch = [ALL_QUERIES[(q_cur + i) % len(ALL_QUERIES)] for i in range(batch_size)]
     fstate["q_cursor"] = (q_cur + batch_size) % len(ALL_QUERIES)
     FEEDER_STATE_P.write_text(json.dumps(fstate))
@@ -182,7 +185,7 @@ def run_cycle(*, force: bool = False) -> None:
     s0_items: list[tuple[str, dict]] = []
     s1_items: list[tuple[str, dict]] = []
     seen = set(cov_seen)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(10, len(toks) * 2)) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(18, len(toks) * 2)) as ex:
         for items in ex.map(fetch_one, enumerate(batch)):
             for it in items:
                 fn = str(it.get("full_name") or "").strip()
