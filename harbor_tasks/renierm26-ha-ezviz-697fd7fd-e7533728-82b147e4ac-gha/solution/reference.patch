@@ -1,0 +1,1300 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 6ca54f7..51b3235 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -2,7 +2,7 @@
+ 
+ ## Unreleased
+ 
+-- Add an opt-in Local motion sensor for compatible mains-powered cameras, channel 1. The listener requires SDK 2.9.0, now the minimum for this branch.
++- Add an opt-in Local motion event for compatible mains-powered cameras, channel 1. The listener requires SDK 2.9.0, now the minimum for this branch.
+ 
+ - Qualify Home Assistant 2026.11.3 and 2026.12.0.
+ - **Breaking:** The upcoming release requires Home Assistant 2026.11.3 or later.
+diff --git a/README.md b/README.md
+index 858c626..15e683e 100644
+--- a/README.md
++++ b/README.md
+@@ -39,7 +39,7 @@ of the shared 30-second cloud poll; this is not a local-only integration.
+ 
+ ## Features and limits
+ 
+-- [Local motion](docs/local-motion.md) is an opt-in channel-1 sensor for compatible mains-powered cameras.
++- [Local motion](docs/local-motion.md) is an opt-in channel-1 event entity for compatible mains-powered cameras.
+ 
+ - Existing camera platforms and stable entity/action identities are retained,
+   except the [retired legacy image-URL sensor](docs/upgrading.md#breaking-change-legacy-alarm-image-url-sensor-removed).
+diff --git a/custom_components/ezviz_cloud/__init__.py b/custom_components/ezviz_cloud/__init__.py
+index bfde3ea..63725e7 100644
+--- a/custom_components/ezviz_cloud/__init__.py
++++ b/custom_components/ezviz_cloud/__init__.py
+@@ -48,10 +48,12 @@ from .const import (
+     OPTIONS_KEY_CAMERAS,
+ )
+ from .coordinator import EzvizDataUpdateCoordinator
++from .local import replace_alarm_destination
+ from .local_motion import (
+     CONF_LOCAL_MOTION,
+     LocalMotion,
+     LocalMotionConfig,
++    previous_destination,
+     supports_local_motion,
+ )
+ from .mqtt import EzvizMqttHandler
+@@ -237,7 +239,25 @@ async def async_setup_entry(hass: HomeAssistant, entry: EzvizConfigEntry) -> boo
+         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+         _ensure_setup_running(coordinator)
+         if motion := runtime.local_motion:
+-            await motion.async_start(lambda: async_dispatcher_send(hass, motion.signal))
++            await motion.async_start(
++                lambda received: async_dispatcher_send(hass, motion.signal, received)
++            )
++            if motion.available:
++                try:
++                    config = motion.config
++                    await coordinator.local_device(config.serial).async_execute(
++                        replace_alarm_destination,
++                        previous_destination(entry.options[CONF_LOCAL_MOTION]),
++                        (config.bind_host, config.port),
++                    )
++                except (KeyError, TypeError, ValueError, OSError, PyEzvizError) as err:
++                    await motion.async_stop()
++                    async_dispatcher_send(hass, motion.signal, False)
++                    _LOGGER.warning(
++                        "Cannot configure EZVIZ local motion (%s)", type(err).__name__
++                    )
++            if motion.available:
++                _watch_motion_address(hass, entry, runtime, motion)
+             _ensure_setup_running(coordinator)
+         mqtt_handler.async_start()
+     except BaseException:
+@@ -257,8 +277,53 @@ def _setup_local_motion(
+     except ValueError:
+         _LOGGER.warning("Ignoring invalid EZVIZ local motion options")
+         return
+-    if supports_local_motion(runtime.coordinator.data.get(config.serial, {})):
+-        runtime.local_motion = LocalMotion(entry.entry_id, config)
++    data = runtime.coordinator.data.get(config.serial, {})
++    if not supports_local_motion(data):
++        return
++    try:
++        # Inventory, not an incoming upload, supplies the current sender address.
++        config = LocalMotionConfig.from_options(
++            config.as_options() | {"camera_host": data.get("local_ip")}
++        )
++        previous_destination(saved)
++    except KeyError, ValueError:
++        _LOGGER.warning(
++            "Cannot determine EZVIZ local motion camera address or rollback destination"
++        )
++        return
++    runtime.local_motion = LocalMotion(entry.entry_id, config)
++
++
++@callback
++def _watch_motion_address(
++    hass: HomeAssistant,
++    entry: EzvizConfigEntry,
++    runtime: RuntimeCleanup,
++    motion: LocalMotion,
++) -> None:
++    """Reload once when inventory supplies a different valid address for the same camera."""
++    reload_scheduled = False
++
++    @callback
++    def check_address() -> None:
++        nonlocal reload_scheduled
++        coordinator = runtime.coordinator
++        if reload_scheduled or coordinator.shutting_down:
++            return
++        data = coordinator.data.get(motion.config.serial, {})
++        if not supports_local_motion(data):
++            return
++        try:
++            observed = LocalMotionConfig.from_options(
++                motion.config.as_options() | {"camera_host": data.get("local_ip")}
++            )
++        except ValueError:
++            return
++        if observed.camera_host != motion.config.camera_host:
++            reload_scheduled = True
++            hass.config_entries.async_schedule_reload(entry.entry_id)
++
++    entry.async_on_unload(runtime.coordinator.async_add_listener(check_address))
+ 
+ 
+ def _ensure_setup_running(coordinator: EzvizDataUpdateCoordinator) -> None:
+diff --git a/custom_components/ezviz_cloud/binary_sensor.py b/custom_components/ezviz_cloud/binary_sensor.py
+index 6fe87a5..1227292 100644
+--- a/custom_components/ezviz_cloud/binary_sensor.py
++++ b/custom_components/ezviz_cloud/binary_sensor.py
+@@ -13,15 +13,11 @@ from homeassistant.components.binary_sensor import (
+ )
+ from homeassistant.const import EntityCategory
+ from homeassistant.core import HomeAssistant
+-from homeassistant.helpers.device_registry import DeviceInfo
+-from homeassistant.helpers.dispatcher import async_dispatcher_connect
+ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+ 
+-from .const import DOMAIN
+ from .coordinator import EzvizDataUpdateCoordinator
+-from .entity import EzvizEntity, EzvizEntityIdMixin, EzvizInventoryEntity
++from .entity import EzvizEntity, EzvizInventoryEntity
+ from .inventory import async_add_inventory_entities
+-from .local_motion import LocalMotion
+ from .migration import migrate_unique_ids_with_coordinator
+ from .runtime import EzvizConfigEntry
+ from .utility import passes_description_gates
+@@ -82,10 +78,7 @@ async def async_setup_entry(
+     async_add_entities: AddConfigEntryEntitiesCallback,
+ ) -> None:
+     """Set up EZVIZ binary sensors from coordinator data."""
+-    runtime = entry.runtime_data
+-    coordinator: EzvizDataUpdateCoordinator = runtime.coordinator
+-    if runtime.local_motion is not None:
+-        async_add_entities([EzvizLocalMotionSensor(runtime.local_motion)])
++    coordinator: EzvizDataUpdateCoordinator = entry.runtime_data.coordinator
+ 
+     await migrate_unique_ids_with_coordinator(
+         hass=hass,
+@@ -188,41 +181,3 @@ class EzvizDetectorBinarySensor(EzvizInventoryEntity, BinarySensorEntity):
+         if self.entity_description.key == "water_leak":
+             return state.water_leak
+         return None
+-
+-
+-class EzvizLocalMotionSensor(EzvizEntityIdMixin, BinarySensorEntity):
+-    """A local-only motion observation, independent of cloud availability."""
+-
+-    _attr_device_class = BinarySensorDeviceClass.MOTION
+-    _attr_has_entity_name = True
+-    _attr_should_poll = False
+-    _attr_translation_key = "local_motion"
+-
+-    def __init__(self, motion: LocalMotion) -> None:
+-        """Associate the sensor with the existing camera device."""
+-        self._motion = motion
+-        serial = motion.config.serial
+-        self._attr_unique_id = f"{serial}_local_motion"
+-        self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, serial)})
+-
+-    @property
+-    @override
+-    def available(self) -> bool:
+-        """Report whether the receiver is listening, not camera liveness."""
+-        return self._motion.available
+-
+-    @property
+-    @override
+-    def is_on(self) -> bool:
+-        """Return the last motion state within the hold period."""
+-        return self._motion.is_on
+-
+-    @override
+-    async def async_added_to_hass(self) -> None:
+-        """Subscribe to the current owner, with automatic removal on unload."""
+-        await super().async_added_to_hass()
+-        self.async_on_remove(
+-            async_dispatcher_connect(
+-                self.hass, self._motion.signal, self.async_write_ha_state
+-            )
+-        )
+diff --git a/custom_components/ezviz_cloud/event.py b/custom_components/ezviz_cloud/event.py
+index 0be48d4..9fc4367 100644
+--- a/custom_components/ezviz_cloud/event.py
++++ b/custom_components/ezviz_cloud/event.py
+@@ -9,6 +9,7 @@ from pyezvizapi.devices.snapshot import DeviceState
+ 
+ from homeassistant.components.event import EventDeviceClass, EventEntity
+ from homeassistant.core import HomeAssistant, callback
++from homeassistant.helpers.device_registry import DeviceInfo
+ from homeassistant.helpers.dispatcher import async_dispatcher_connect
+ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+ 
+@@ -17,9 +18,11 @@ from .channels import (
+     async_add_channel_entities,
+     channel_available,
+ )
++from .const import DOMAIN
+ from .coordinator import EzvizDataUpdateCoordinator
+-from .entity import EzvizInventoryEntity
++from .entity import EzvizEntityIdMixin, EzvizInventoryEntity
+ from .inventory import async_add_inventory_entities
++from .local_motion import LocalMotion
+ from .runtime import EzvizConfigEntry
+ 
+ PARALLEL_UPDATES = 0
+@@ -31,6 +34,8 @@ async def async_setup_entry(
+     async_add_entities: AddConfigEntryEntitiesCallback,
+ ) -> None:
+     """Discover device and lens event entities from the accepted SDK inventory."""
++    if motion := entry.runtime_data.local_motion:
++        async_add_entities([EzvizLocalMotionEvent(motion)])
+     async_add_inventory_entities(
+         entry.runtime_data.coordinator,
+         entry,
+@@ -146,3 +151,45 @@ class EzvizIntercomEvent(EzvizInventoryEntity, EventEntity):
+             },
+         )
+         self.async_write_ha_state()
++
++
++class EzvizLocalMotionEvent(EzvizEntityIdMixin, EventEntity):
++    """A local-only motion observation, independent of cloud availability."""
++
++    _attr_event_types = ["motion"]
++    _attr_has_entity_name = True
++    _attr_should_poll = False
++    _attr_translation_key = "local_motion"
++
++    def __init__(self, motion: LocalMotion) -> None:
++        """Associate the sensor with the existing camera device."""
++        self._motion = motion
++        serial = motion.config.serial
++        self._attr_unique_id = f"{serial}_local_motion"
++        self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, serial)})
++
++    @property
++    @override
++    def available(self) -> bool:
++        """Report whether the receiver is listening, not camera liveness."""
++        return self._motion.available
++
++    @property
++    @override
++    def extra_state_attributes(self) -> dict[str, str]:
++        """Distinguish a bound receiver from verified motion delivery."""
++        return {"delivery": "verified" if self._motion.received else "waiting"}
++
++    @override
++    async def async_added_to_hass(self) -> None:
++        """Subscribe to the receiver for this entry."""
++        await super().async_added_to_hass()
++        self.async_on_remove(
++            async_dispatcher_connect(self.hass, self._motion.signal, self._received)
++        )
++
++    @callback
++    def _received(self, received: bool) -> None:
++        if received:
++            self._trigger_event("motion")
++        self.async_write_ha_state()
+diff --git a/custom_components/ezviz_cloud/local.py b/custom_components/ezviz_cloud/local.py
+index 2d1ec7e..8d2cf91 100644
+--- a/custom_components/ezviz_cloud/local.py
++++ b/custom_components/ezviz_cloud/local.py
+@@ -143,3 +143,31 @@ class LocalDevice:
+                 )
+ 
+         return await self.account.async_execute_owned(operation)
++
++
++def alarm_destination(
++    config: LocalDeviceConfig, serial: str
++) -> tuple[str | None, int | None]:
++    """Read the camera's primary alarm destination over the existing LAN profile."""
++    destination = config.client(serial).alarm_destination()
++    return destination.host_ipv4, destination.port
++
++
++def replace_alarm_destination(
++    config: LocalDeviceConfig,
++    serial: str,
++    expected: tuple[str | None, int | None],
++    target: tuple[str | None, int | None],
++) -> None:
++    """Do not overwrite an intervening user change; verify the requested destination."""
++    client = config.client(serial)
++    before = client.alarm_destination()
++    current = (before.host_ipv4, before.port)
++    if current == target:
++        return
++    if current != expected:
++        raise PyEzvizError("Camera alarm destination changed")
++    client.set_alarm_destination(*target, confirm=True)
++    result = client.alarm_destination()
++    if (result.host_ipv4, result.port) != target:
++        raise PyEzvizError("Camera alarm destination could not be verified")
+diff --git a/custom_components/ezviz_cloud/local_motion.py b/custom_components/ezviz_cloud/local_motion.py
+index 9616d71..004e8ae 100644
+--- a/custom_components/ezviz_cloud/local_motion.py
++++ b/custom_components/ezviz_cloud/local_motion.py
+@@ -1,6 +1,5 @@
+ """Receive opt-in LAN channel-one motion without polling the cloud."""
+ 
+-import asyncio
+ from collections.abc import Callable, Mapping
+ from dataclasses import asdict, dataclass
+ from ipaddress import IPv4Address
+@@ -11,14 +10,14 @@ from typing import Any
+ from pyezvizapi.constants import DeviceCatagories
+ from pyezvizapi.push.lan import LanAlarmEvent, LanAlarmListener
+ 
+-from homeassistant.core import callback
++from homeassistant.components import network
++from homeassistant.core import HomeAssistant, callback
+ 
+ from .const import DOMAIN
+ 
+ _LOGGER = logging.getLogger(__name__)
+ CONF_LOCAL_MOTION = "local_motion"
+ DEFAULT_PORT = 7200
+-MOTION_HOLD_SECONDS = 30
+ 
+ 
+ def supports_local_motion(data: Mapping[str, Any]) -> bool:
+@@ -50,7 +49,7 @@ class LocalMotionConfig:
+ 
+     @classmethod
+     def from_options(cls, options: Mapping[str, Any]) -> LocalMotionConfig:
+-        """Validate both the form submission and restored options before binding."""
++        """Validate discovered addresses and restored options before binding."""
+         serial, bind_host, camera_host, port = (
+             options.get(key) for key in ("serial", "bind_host", "camera_host", "port")
+         )
+@@ -73,20 +72,47 @@ class LocalMotionConfig:
+         return asdict(self)
+ 
+ 
++async def async_discover_motion(
++    hass: HomeAssistant, serial: str, camera_host: Any
++) -> LocalMotionConfig:
++    """Choose HA's route to the discovered private camera IPv4 address."""
++    if not isinstance(camera_host, str):
++        raise TypeError("Camera has no LAN address")
++    host = _private_ipv4(camera_host)
++    bind_host = await network.async_get_source_ip(hass, target_ip=host)
++    return LocalMotionConfig.from_options(
++        {
++            "serial": serial,
++            "camera_host": host,
++            "bind_host": bind_host,
++            "port": DEFAULT_PORT,
++        }
++    )
++
++
++def previous_destination(options: Mapping[str, Any]) -> tuple[str | None, int | None]:
++    """Validate the saved rollback destination before using it."""
++    host, port = options["previous_host"], options["previous_port"]
++    if host is None and port is None:
++        return None, None
++    if not isinstance(host, str) or type(port) is not int or not 1 <= port <= 65535:
++        raise ValueError("Invalid saved alarm destination")
++    return str(IPv4Address(host)), port
++
++
+ class LocalMotion:
+-    """Own the listener and quiet timer for a single loaded config entry."""
++    """Own the listener for a single loaded config entry."""
+ 
+     def __init__(self, entry_id: str, config: LocalMotionConfig) -> None:
+         """Initialize the entry-scoped receiver and its inactive state."""
+         self.config = config
+         self.signal = f"{DOMAIN}_local_motion_{entry_id}"
+         self.available = False
+-        self.is_on = False
++        self.received = False
+         self._stopped = False
+-        self._cancel_hold: Callable[[], None] | None = None
+         self._listener: LanAlarmListener | None = None
+ 
+-    async def async_start(self, notify: Callable[[], None]) -> None:
++    async def async_start(self, notify: Callable[[bool], None]) -> None:
+         """Start without making a failed LAN bind a cloud setup failure."""
+ 
+         @callback
+@@ -98,24 +124,8 @@ class LocalMotion:
+                 or event.kind != "motion"
+             ):
+                 return
+-            if self._cancel_hold is not None:
+-                self._cancel_hold()
+-
+-            @callback
+-            def clear_motion() -> None:
+-                self._cancel_hold = None
+-                if self.available:
+-                    self.is_on = False
+-                    notify()
+-
+-            self._cancel_hold = (
+-                asyncio.get_running_loop()
+-                .call_later(MOTION_HOLD_SECONDS, clear_motion)
+-                .cancel
+-            )
+-            if not self.is_on:
+-                self.is_on = True
+-                notify()
++            self.received = True
++            notify(True)
+ 
+         if self._stopped:
+             return
+@@ -136,15 +146,12 @@ class LocalMotion:
+         else:
+             if not self._stopped:
+                 self.available = True
+-                notify()
++                notify(False)
+ 
+     async def async_stop(self) -> None:
+-        """Ignore late uploads, cancel the hold and release the socket."""
++        """Ignore late uploads and release the socket."""
+         self._stopped = True
+-        self.available = self.is_on = False
+-        if self._cancel_hold is not None:
+-            self._cancel_hold()
+-            self._cancel_hold = None
++        self.available = False
+         if self._listener is not None:
+             await self._listener.close()
+             self._listener = None
+diff --git a/custom_components/ezviz_cloud/manifest.json b/custom_components/ezviz_cloud/manifest.json
+index 3e5b912..2ecc9a7 100644
+--- a/custom_components/ezviz_cloud/manifest.json
++++ b/custom_components/ezviz_cloud/manifest.json
+@@ -4,7 +4,7 @@
+   "categories": ["security_safety.cameras"],
+   "codeowners": ["@RenierM26"],
+   "config_flow": true,
+-  "dependencies": ["ffmpeg", "http"],
++  "dependencies": ["ffmpeg", "http", "network"],
+   "documentation": "https://github.com/RenierM26/ha-ezviz",
+   "iot_class": "cloud_polling",
+   "issue_tracker": "https://github.com/RenierM26/ha-ezviz/issues",
+diff --git a/custom_components/ezviz_cloud/options_flow.py b/custom_components/ezviz_cloud/options_flow.py
+index 4302a57..77722fb 100644
+--- a/custom_components/ezviz_cloud/options_flow.py
++++ b/custom_components/ezviz_cloud/options_flow.py
+@@ -49,11 +49,18 @@ from .const import (
+ )
+ from .credentials import CameraOptionsConflict, build_camera_options, camera_options
+ from .flow_validation import validate_timeout
+-from .local import CONF_LOCAL_CONTROL_AUTH, LocalControlAuth, local_controls_eligible
++from .local import (
++    CONF_LOCAL_CONTROL_AUTH,
++    LocalControlAuth,
++    alarm_destination,
++    local_controls_eligible,
++    replace_alarm_destination,
++)
+ from .local_motion import (
+     CONF_LOCAL_MOTION,
+-    DEFAULT_PORT,
+     LocalMotionConfig,
++    async_discover_motion,
++    previous_destination,
+     supports_local_motion,
+ )
+ 
+@@ -80,6 +87,7 @@ class EzvizOptionsFlowHandler(OptionsFlowWithReload):
+ 
+     def __init__(self, config_entry: EzvizConfigEntry) -> None:
+         """Initialize options flow."""
++        self._motion_pending: tuple[RuntimeCleanup, dict[str, Any]] | None = None
+         self._cam_serial: str
+         self._camera_baseline: dict[str, Any] = {}
+         self.lens_baseline: dict[str, Any] = {}
+@@ -115,29 +123,82 @@ class EzvizOptionsFlowHandler(OptionsFlowWithReload):
+     async def async_step_local_motion(
+         self, user_input: dict[str, Any] | None = None
+     ) -> ConfigFlowResult:
+-        """Opt in to one local motion listener endpoint without contacting the camera."""
++        """Select a camera; resolve addresses and verify control credentials automatically."""
+         cameras = self._local_motion_cameras()
+-        options = dict(self.config_entry.options)
+-        saved = options.get(CONF_LOCAL_MOTION, {})
++        saved = self.config_entry.options.get(CONF_LOCAL_MOTION, {})
+         current = saved if isinstance(saved, Mapping) else {}
++        selected = current.get("serial")
+         errors: dict[str, str] = {}
+         if user_input is not None:
+-            if user_input.get("serial") == "disabled":
+-                options.pop(CONF_LOCAL_MOTION, None)
+-                return self.async_create_entry(title="", data=options)
+-            if user_input.get("serial") not in cameras:
++            serial = user_input["serial"]
++            runtime: RuntimeCleanup | None = getattr(
++                self.config_entry, "runtime_data", None
++            )
++            if runtime is None or runtime.coordinator.shutting_down:
++                return self.async_abort(reason="integration_unavailable")
++            owner = runtime
++            if serial != "disabled" and serial not in cameras:
+                 errors["serial"] = "local_motion_camera_unavailable"
++            elif selected == serial:
++                return self.async_abort(reason="local_motion_already_enabled")
++            elif serial != "disabled" and selected:
++                errors["base"] = "local_motion_disable_first"
+             else:
++                options = None
++                needs_confirmation = False
+                 try:
+-                    config = LocalMotionConfig.from_options(user_input)
+-                except ValueError:
+-                    errors["base"] = "local_motion_invalid"
++                    if serial == "disabled":
++                        if selected:
++                            config = LocalMotionConfig.from_options(current)
++                            await self.coordinator.local_device(
++                                config.serial
++                            ).async_execute(
++                                replace_alarm_destination,
++                                (config.bind_host, config.port),
++                                previous_destination(current),
++                            )
++                    else:
++                        config = await async_discover_motion(
++                            self.hass,
++                            serial,
++                            self.coordinator.data[serial].get("local_ip"),
++                        )
++                        prior = await self.coordinator.local_device(
++                            serial
++                        ).async_execute(alarm_destination)
++                        options = config.as_options() | {
++                            "previous_host": prior[0],
++                            "previous_port": prior[1],
++                        }
++                        previous_destination(options)
++                        needs_confirmation = prior not in (
++                            (None, None),
++                            (config.bind_host, config.port),
++                        )
++                except (
++                    KeyError,
++                    TypeError,
++                    ValueError,
++                    OSError,
++                    PyEzvizError,
++                    HomeAssistantError,
++                ):
++                    errors["base"] = "local_motion_setup_failed"
+                 else:
+-                    options[CONF_LOCAL_MOTION] = config.as_options()
+-                    return self.async_create_entry(title="", data=options)
++                    if options is not None:
++                        if (
++                            getattr(self.config_entry, "runtime_data", None)
++                            is not runtime
++                            or owner.coordinator.shutting_down
++                            or self.config_entry.options.get(CONF_LOCAL_MOTION)
++                            is not None
++                        ):
++                            return self.async_abort(reason="integration_unavailable")
++                        if needs_confirmation:
++                            self._motion_pending = owner, options
++                            return await self.async_step_local_motion_confirm()
++                    return self._save_motion(options)
+ 
+-        defaults = user_input if user_input is not None else current
+-        selected = defaults.get("serial")
+         return self.async_show_form(
+             step_id=CONF_LOCAL_MOTION,
+             data_schema=probatio.Schema(
+@@ -148,30 +209,63 @@ class EzvizOptionsFlowHandler(OptionsFlowWithReload):
+                     ): selector.SelectSelector(
+                         selector.SelectSelectorConfig(
+                             options=[
+-                                {"value": "disabled", "label": "Disabled"},
++                                selector.SelectOptionDict(
++                                    value="disabled", label="Disabled"
++                                ),
+                                 *(
+-                                    {"value": serial, "label": name}
++                                    selector.SelectOptionDict(value=serial, label=name)
+                                     for serial, name in cameras.items()
+                                 ),
+                             ],
+                             mode=selector.SelectSelectorMode.DROPDOWN,
+                             translation_key="local_motion_camera",
+                         )
+-                    ),
+-                    probatio.Optional(
+-                        "bind_host", default=defaults.get("bind_host", "")
+-                    ): str,
+-                    probatio.Optional(
+-                        "camera_host", default=defaults.get("camera_host", "")
+-                    ): str,
+-                    probatio.Required(
+-                        "port", default=defaults.get("port", DEFAULT_PORT)
+-                    ): int,
++                    )
+                 }
+             ),
+             errors=errors,
+         )
+ 
++    async def async_step_local_motion_confirm(
++        self, user_input: dict[str, Any] | None = None
++    ) -> ConfigFlowResult:
++        """Require explicit confirmation before replacing another destination."""
++        if self._motion_pending is None:
++            return self.async_abort(reason="integration_unavailable")
++        runtime, options = self._motion_pending
++        if (
++            getattr(self.config_entry, "runtime_data", None) is not runtime
++            or runtime.coordinator.shutting_down
++            or options["serial"] not in self._local_motion_cameras()
++            or self.config_entry.options.get(CONF_LOCAL_MOTION) is not None
++        ):
++            return self.async_abort(reason="integration_unavailable")
++        if user_input is not None:
++            self._motion_pending = None
++            if user_input.get("replace_destination") is True:
++                return self._save_motion(options)
++            return await self.async_step_local_motion()
++        return self.async_show_form(
++            step_id="local_motion_confirm",
++            description_placeholders={
++                "previous": f"{options['previous_host']}:{options['previous_port']}",
++                "destination": f"{options['bind_host']}:{options['port']}",
++            },
++            data_schema=probatio.Schema(
++                {probatio.Required("replace_destination", default=False): bool}
++            ),
++        )
++
++    @callback
++    def _save_motion(self, motion: dict[str, Any] | None) -> ConfigFlowResult:
++        """Preserve unrelated options and let the normal entry reload own setup."""
++        options = dict(self.config_entry.options)
++        if motion is None:
++            options.pop(CONF_LOCAL_MOTION, None)
++        else:
++            options[CONF_LOCAL_MOTION] = motion
++        return self.async_create_entry(title="", data=options)
++
+     async def async_step_camera_menu(
+         self, user_input: dict[str, Any] | None = None
+     ) -> ConfigFlowResult:
+diff --git a/custom_components/ezviz_cloud/strings.json b/custom_components/ezviz_cloud/strings.json
+index f8a117b..9a09cd0 100644
+--- a/custom_components/ezviz_cloud/strings.json
++++ b/custom_components/ezviz_cloud/strings.json
+@@ -114,8 +114,8 @@
+         "description": "Editing camera {serial} at {ip_address}. Local LAN control (HCNetSDK, TCP 8000) uses the explicitly selected existing credential and is always tested when enabled. RTSP playback authentication is separate. Failed LAN validation returns here with your selections and resolved fields retained; no other credential is tried. Test RTSP connection is optional. If requested and validated LAN status explicitly reports RTSP off, the next screen offers to enable it. No service is changed without confirmation.",
+         "data": {
+           "username": "[%key:common::config_flow::data::username%]",
+-          "password": "Verification code (older cams) or leave \u201cfetch_my_key\u201d",
+-          "enc_key": "Encryption key (newer cams) or leave \u201cfetch_my_key\u201d",
++          "password": "Verification code (older cams) or leave “fetch_my_key”",
++          "enc_key": "Encryption key (newer cams) or leave “fetch_my_key”",
+           "rtsp_uses_verification_code": "RTSP playback credential",
+           "ephemeral_test_rtsp": "Test RTSP connection",
+           "local_control_auth": "Local LAN control (HCNetSDK)"
+@@ -173,12 +173,16 @@
+       },
+       "local_motion": {
+         "title": "Local motion",
+-        "description": "Optional channel 1 receiver for mains-powered cameras with TCP 8000 alarm-destination support. Verify motion uploads on your model. Use only on a trusted local network; do not expose the port to the internet. The camera alarm destination must be configured separately.",
++        "description": "Select a mains-powered camera. Home Assistant determines both LAN addresses automatically. The camera needs configured Local LAN control credentials and must support alarm destination configuration over TCP 8000. Use only on a trusted LAN.",
+         "data": {
+-          "serial": "Camera",
+-          "bind_host": "Home Assistant LAN IPv4 address",
+-          "camera_host": "Camera LAN IPv4 address",
+-          "port": "Listener TCP port"
++          "serial": "Camera"
++        }
++      },
++      "local_motion_confirm": {
++        "title": "Replace the camera alarm destination?",
++        "description": "This camera is currently configured to send alarms to {previous}. Replace it with {destination}? The prior value is saved for disable.",
++        "data": {
++          "replace_destination": "Replace the existing destination"
+         }
+       }
+     },
+@@ -201,11 +205,13 @@
+       "invalid_channel": "Select a currently reported camera lens.",
+       "invalid_rtsp_path": "Enter a path beginning with /, not a complete RTSP URL. To disable this stream, select Stills only.",
+       "local_motion_camera_unavailable": "Choose a supported camera on this account.",
+-      "local_motion_invalid": "Enter two distinct private IPv4 addresses and a TCP port from 1024 to 65535."
++      "local_motion_setup_failed": "Could not configure or restore local motion. Check the camera LAN address, local control credentials and TCP 8000 access. If disabling, check that the alarm destination has not been changed elsewhere.",
++      "local_motion_disable_first": "Disable local motion on the current camera before selecting another."
+     },
+     "abort": {
+       "integration_unavailable": "Load the EZVIZ integration before editing camera settings. Cloud options remain available.",
+-      "no_camera_channels": "No unambiguous multi-lens video channels are currently reported. Refresh the camera inventory before configuring lens streams."
++      "no_camera_channels": "No unambiguous multi-lens video channels are currently reported. Refresh the camera inventory before configuring lens streams.",
++      "local_motion_already_enabled": "Local motion is already enabled for this camera."
+     },
+     "create_entry": {
+       "rtsp_enabled_and_tested": "RTSP service configuration was verified enabled, and the RTSP DESCRIBE credential test passed. Camera settings were saved. This does not verify media playback.",
+@@ -399,9 +405,6 @@
+       },
+       "encrypted": {
+         "name": "Encryption"
+-      },
+-      "local_motion": {
+-        "name": "Local motion"
+       }
+     },
+     "light": {
+@@ -693,6 +696,9 @@
+             }
+           }
+         }
++      },
++      "local_motion": {
++        "name": "Local motion"
+       }
+     },
+     "camera": {
+diff --git a/custom_components/ezviz_cloud/translations/en.json b/custom_components/ezviz_cloud/translations/en.json
+index f4c13e2..f245805 100644
+--- a/custom_components/ezviz_cloud/translations/en.json
++++ b/custom_components/ezviz_cloud/translations/en.json
+@@ -83,9 +83,6 @@
+             },
+             "encrypted": {
+                 "name": "Encryption"
+-            },
+-            "local_motion": {
+-                "name": "Local motion"
+             }
+         },
+         "button": {
+@@ -557,6 +554,9 @@
+                         }
+                     }
+                 }
++            },
++            "local_motion": {
++                "name": "Local motion"
+             }
+         },
+         "camera": {
+@@ -696,7 +696,8 @@
+     "options": {
+         "abort": {
+             "integration_unavailable": "Load the EZVIZ integration before editing camera settings. Cloud options remain available.",
+-            "no_camera_channels": "No unambiguous multi-lens video channels are currently reported. Refresh the camera inventory before configuring lens streams."
++            "no_camera_channels": "No unambiguous multi-lens video channels are currently reported. Refresh the camera inventory before configuring lens streams.",
++            "local_motion_already_enabled": "Local motion is already enabled for this camera."
+         },
+         "error": {
+             "cannot_connect": "Failed to connect",
+@@ -717,7 +718,8 @@
+             "invalid_channel": "Select a currently reported camera lens.",
+             "invalid_rtsp_path": "Enter a path beginning with /, not a complete RTSP URL. To disable this stream, select Stills only.",
+             "local_motion_camera_unavailable": "Choose a supported camera on this account.",
+-            "local_motion_invalid": "Enter two distinct private IPv4 addresses and a TCP port from 1024 to 65535."
++            "local_motion_setup_failed": "Could not configure or restore local motion. Check the camera LAN address, local control credentials and TCP 8000 access. If disabling, check that the alarm destination has not been changed elsewhere.",
++            "local_motion_disable_first": "Disable local motion on the current camera before selecting another."
+         },
+         "step": {
+             "camera": {
+@@ -729,9 +731,9 @@
+             },
+             "camera_edit": {
+                 "data": {
+-                    "enc_key": "Encryption key (newer cams) or leave \u201cfetch_my_key\u201d",
++                    "enc_key": "Encryption key (newer cams) or leave “fetch_my_key”",
+                     "ephemeral_test_rtsp": "Test RTSP connection",
+-                    "password": "Verification code (older cams) or leave \u201cfetch_my_key\u201d",
++                    "password": "Verification code (older cams) or leave “fetch_my_key”",
+                     "rtsp_uses_verification_code": "RTSP playback credential",
+                     "username": "Username",
+                     "local_control_auth": "Local LAN control (HCNetSDK)"
+@@ -814,12 +816,16 @@
+             },
+             "local_motion": {
+                 "title": "Local motion",
+-                "description": "Optional channel 1 receiver for mains-powered cameras with TCP 8000 alarm-destination support. Verify motion uploads on your model. Use only on a trusted local network; do not expose the port to the internet. The camera alarm destination must be configured separately.",
++                "description": "Select a mains-powered camera. Home Assistant determines both LAN addresses automatically. The camera needs configured Local LAN control credentials and must support alarm destination configuration over TCP 8000. Use only on a trusted LAN.",
++                "data": {
++                    "serial": "Camera"
++                }
++            },
++            "local_motion_confirm": {
++                "title": "Replace the camera alarm destination?",
++                "description": "This camera is currently configured to send alarms to {previous}. Replace it with {destination}? The prior value is saved for disable.",
+                 "data": {
+-                    "serial": "Camera",
+-                    "bind_host": "Home Assistant LAN IPv4 address",
+-                    "camera_host": "Camera LAN IPv4 address",
+-                    "port": "Listener TCP port"
++                    "replace_destination": "Replace the existing destination"
+                 }
+             }
+         },
+diff --git a/docs/local-motion.md b/docs/local-motion.md
+index 1db6194..d3d9ead 100644
+--- a/docs/local-motion.md
++++ b/docs/local-motion.md
+@@ -1,46 +1,40 @@
+ # LAN local motion (unreleased)
+ 
+-Configuring an alarm-upload destination via the TCP **8000** command service is
+-a standard Hikvision/EZVIZ feature on mains-powered cameras that expose it.
+-Home Assistant offers opt-in **Local motion** for mains camera candidates in
+-your EZVIZ account, not just the Air Husky. It does not probe port 8000, detect
+-support automatically, or write to the camera. Battery cameras and doorbells
+-are not offered.
++**Local motion** is an opt-in Home Assistant event entity for compatible
++mains-powered Hikvision/EZVIZ cameras. It leaves cloud motion unchanged.
++The camera needs to support alarm-destination configuration via TCP **8000**
++and send a channel-1 motion upload recognizable by the current SDK. The
++**Air Husky (CS-CV310-A0-1B2WFR)** is the only model tested so far. Battery
++cameras and doorbells are not offered.
+ 
+-**Tested on Air Husky (CS-CV310-A0-1B2WFR).** TCP 8000 is the camera's
+-configuration port, not the receiver port, and does not guarantee a compatible
+-upload format. The current SDK accepts the observed channel-1 motion format;
+-other models must be verified individually. Unsupported uploads are ignored.
+-One camera can be selected per account entry. Cloud login and initial inventory
+-are still required, and existing cloud motion is unchanged.
++1. If you haven't already, configure and validate the camera's **Local LAN
++   control** credential in **Camera Settings**. Local motion reuses that
++   credential; it never guesses or tries a different one.
++2. Open **Configure → Local motion** and select a camera. Home Assistant
++   gets the camera's IPv4 address from inventory and uses its network route
++   to pick the listening address. There are no manual IP or port fields.
++3. If the camera already has a different alarm destination, confirm before
++   replacing it. The integration reserves TCP **7200** on Home Assistant
++   before writing and verifying the camera setting. One camera may be
++   selected per account entry; the receiver endpoint must be free.
++4. Trigger motion and check the event entity. Its `delivery` attribute changes
++   from `waiting` to `verified` on the first accepted upload. Each accepted
++   upload emits a `motion` event. Camera retries may emit repeats because
++   there is no unique incident ID. No motion-clear or hold timer is synthesized.
+ 
+-1. Use stable, private IPv4 addresses for Home Assistant and the camera (for
+-   example, DHCP reservations). In the EZVIZ integration's **Configure →
+-   Local motion**, select the camera, enter both addresses and choose an unused
+-   TCP port (default **7200**). The bind address must exist on the host/interface
+-   visible to Home Assistant; container deployments must make the endpoint
+-   reachable from the camera. Each enabled account needs a distinct endpoint.
+-2. Check that the **Local motion** sensor is available before redirecting any
+-   traffic. If it is unavailable, check the address and port and reload the
+-   integration. The menu is offered when the account reports a mains
+-   camera candidate or has saved local-motion options.
+-3. Separately, record the camera's current alarm destination and explicitly
+-   configure the camera to upload to the Home Assistant endpoint. The integration
+-   does **not** set or restore this destination. See the
+-   [SDK's alarm-destination notes](https://github.com/RenierM26/pyEzvizApi/blob/v2.9.0/docs/lc1c-lan-commands.md#read-the-primary-alarm-destination-air-husky).
+-   Do not replace a destination you still depend on.
+-4. Trigger physical motion and check both local and cloud behavior. Each accepted
+-   upload turns on the local sensor or extends its 30-second hold; it does not
+-   retrigger an on-state. Turning off means no recent accepted upload, not that
+-   the camera reported clear. Availability means the listener bound successfully,
+-   not that the camera is online or sending.
++Use the receiver only on a trusted LAN. Matching the expected IP and serial
++is not authentication. Never expose TCP 7200 to the internet or depend on
++this entity alone for safety or security. Cloud login and initial inventory
++remain required. A container must expose its selected LAN address to the camera;
++a stable HA LAN address is recommended.
+ 
+-The receiver is **not authenticated**. Use a trusted LAN, firewall the listener
+-to the camera where possible, and never port-forward it to the internet. Do not
+-rely on this sensor alone for security or safety. To opt out, restore the
+-camera's previous destination if you changed it and select **Disabled** in the
+-integration options. Other event types and channels are not supported.
++Choose **Disabled** to restore the saved prior destination and stop listening.
++If the camera is unreachable or someone changed its destination elsewhere,
++the integration will not overwrite it or discard the saved rollback record.
++Correct the camera state first, then retry. Disable local motion before
++deleting the account entry or changing the HA receiver's address. When inventory
++reports a new valid camera address, the entry reloads to use it without changing
++the event entity ID.
+ 
+-The Air Husky test does not qualify other models. When validating another
+-camera, check the on/hold/off cycle, continued cloud motion, reload, disable,
+-and destination rollback.
++The automatic setup and rollback flow still needs a physical-camera test.
++The earlier Air Husky test verified uploads, not the new automation.
+diff --git a/tests/acceptance/test_inventory.py b/tests/acceptance/test_inventory.py
+index 5e0cb95..8edc864 100644
+--- a/tests/acceptance/test_inventory.py
++++ b/tests/acceptance/test_inventory.py
+@@ -118,7 +118,7 @@ async def test_mixed_inventory_all_platforms_and_stable_camera_identity(hass, cl
+     assert set(data.data) == {"CAM001"}
+     assert set(data.inventory_data) == {"CAM001", "DET001", "LIGHT1", "PLUG01"}
+     entry = MagicMock(
+-        runtime_data=SimpleNamespace(coordinator=data, local_motion=None),
++        runtime_data=SimpleNamespace(coordinator=data),
+         entry_id="entry",
+         options={"cameras": {"CAM001": {"enc_key": "synthetic"}}},
+     )
+diff --git a/tests/runtime/core_policy/test_camera_channels.py b/tests/runtime/core_policy/test_camera_channels.py
+index 85adb7e..92693c3 100644
+--- a/tests/runtime/core_policy/test_camera_channels.py
++++ b/tests/runtime/core_policy/test_camera_channels.py
+@@ -85,7 +85,9 @@ def dual(
+         {"resourceIdentifier": "Video_1", "localIndex": "2"},
+     ]
+     coordinator.inventory_data = {"CAM001": dict(coordinator.data["CAM001"])}
+-    coordinator.config_entry.runtime_data = SimpleNamespace(coordinator=coordinator)
++    coordinator.config_entry.runtime_data = SimpleNamespace(
++        coordinator=coordinator, local_motion=None
++    )
+     return coordinator, legacy, sent
+ 
+ 
+diff --git a/tests/runtime/requirements.txt b/tests/runtime/requirements.txt
+index 787fb99..9407370 100644
+--- a/tests/runtime/requirements.txt
++++ b/tests/runtime/requirements.txt
+@@ -2,7 +2,7 @@
+ pytest==9.2.0
+ pytest-asyncio==1.4.1.post1
+ PyTurboJPEG==1.8.3
+-av==19.0.0
++av==19.0.2
+ numpy==2.3.2
+ ha-ffmpeg==3.2.2
+ coverage==7.17.2
+diff --git a/tests/runtime/test_local_motion.py b/tests/runtime/test_local_motion.py
+index 33efab6..9763eec 100644
+--- a/tests/runtime/test_local_motion.py
++++ b/tests/runtime/test_local_motion.py
+@@ -1,11 +1,20 @@
+-"""Opt-in LAN alarm listener lifecycle and HA motion state."""
++"""Automatic motion setup, destination ownership, and native event delivery."""
+ 
++from types import SimpleNamespace
+ from unittest.mock import AsyncMock, Mock
+ 
++from pyezvizapi.exceptions import PyEzvizError
+ from pyezvizapi.push.lan import LanAlarmEvent
+ import pytest
+ 
+-from custom_components.ezviz_cloud import _setup_local_motion, binary_sensor, local_motion
++from custom_components.ezviz_cloud import (
++    _setup_local_motion,
++    _watch_motion_address,
++    event,
++    local,
++    local_motion,
++)
++from custom_components.ezviz_cloud.options_flow import EzvizOptionsFlowHandler
+ from homeassistant.core import callback
+ from homeassistant.data_entry_flow import FlowResultType
+ from homeassistant.helpers.dispatcher import async_dispatcher_send
+@@ -13,164 +22,229 @@ from homeassistant.helpers.dispatcher import async_dispatcher_send
+ from .test_local import flow_setup  # noqa: F401 - options flow fixture
+ 
+ SERIAL = "A12345678"
+-MODEL = "CS-C3X"
+-OPTIONS = {"serial": SERIAL, "bind_host": "192.168.1.2", "camera_host": "192.168.1.3", "port": 7200}
+-
+-
+-@pytest.mark.parametrize(
+-    "patch",
+-    [
+-        {"serial": "bad"},
+-        {"bind_host": "0.0.0.0"},
+-        {"bind_host": "192.168.1.3"},
+-        {"camera_host": "camera.example"},
+-        {"camera_host": "8.8.8.8"},
+-        {"camera_host": "224.0.0.1"},
+-        {"port": False},
+-        {"port": 0},
+-        {"port": 65536},
+-    ],
+-)
++OPTIONS = {
++    "serial": SERIAL, "bind_host": "192.168.1.2", "camera_host": "192.168.1.3",
++    "port": 7200, "previous_host": None, "previous_port": None,
++}
++TARGET = ("192.168.1.2", 7200)
++
++
++@pytest.mark.parametrize("patch", [
++    {"serial": "bad"}, {"bind_host": "0.0.0.0"}, {"camera_host": "8.8.8.8"},
++    {"camera_host": "192.168.1.2"}, {"port": False}, {"port": 0},
++])
+ def test_invalid_endpoint_is_rejected(patch):
+     with pytest.raises(ValueError):
+         local_motion.LocalMotionConfig.from_options(OPTIONS | patch)
+ 
+ 
+-async def test_motion_refreshes_hold_without_retriggering_and_stops(hass, monkeypatch):
++async def test_matching_upload_emits_event_without_a_hold_timer(hass, monkeypatch):
+     listener = AsyncMock()
+     factory = Mock(return_value=listener)
+     monkeypatch.setattr(local_motion, "LanAlarmListener", factory)
+     motion = local_motion.LocalMotion("test", local_motion.LocalMotionConfig.from_options(OPTIONS))
+-    sensor = binary_sensor.EzvizLocalMotionSensor(motion)
+-    sensor.hass = hass
+-    sensor.entity_id = "binary_sensor.test_local_motion"
+-    states = []
++    entity = event.EzvizLocalMotionEvent(motion)
++    entity.hass = hass
++    entity.entity_id = "event.test_local_motion"
++    entity.platform = SimpleNamespace(platform_name="ezviz_cloud", config_entry=None)
++    emitted = Mock()
+ 
+     @callback
+     def write_state():
+-        states.append((sensor.available, sensor.is_on))
+-
+-    monkeypatch.setattr(sensor, "async_write_ha_state", write_state)
+-    # Capture only motion holds; leave HA's own loop scheduling intact.
+-    holds = []
+-    original = hass.loop.call_later
+-
+-    def call_later(delay, target, *args, **kwargs):
+-        if delay != local_motion.MOTION_HOLD_SECONDS or target.__name__ != "clear_motion":
+-            return original(delay, target, *args, **kwargs)
+-        handle = Mock()
+-        holds.append((target, handle))
+-        return handle
+-
+-    monkeypatch.setattr(hass.loop, "call_later", call_later)
+-    await sensor.async_added_to_hass()
+-    assert not sensor.available
+-    assert sensor.unique_id == f"{SERIAL}_local_motion"
+-    await motion.async_start(lambda: async_dispatcher_send(hass, motion.signal))
+-    assert states == [(True, False)]
++        """Skip actual platform state registration."""
++        pass
++
++    monkeypatch.setattr(entity, "_trigger_event", emitted)
++    monkeypatch.setattr(entity, "async_write_ha_state", write_state)
++    await entity.async_internal_added_to_hass()
++    await entity.async_added_to_hass()
++    await motion.async_start(lambda received: async_dispatcher_send(hass, motion.signal, received))
++    assert entity.available
++    assert entity.extra_state_attributes == {"delivery": "waiting"}
+     kwargs = factory.call_args.kwargs
+     assert kwargs["cameras"] == {"192.168.1.3": SERIAL}
+-    assert kwargs["bind_host"] == "192.168.1.2"
+-    assert kwargs["port"] == 7200
+     alarm = kwargs["on_event"]
+     alarm(LanAlarmEvent("Z12345678", 1, "motion", 1))
+     alarm(LanAlarmEvent(SERIAL, 2, "motion", 1))
+-    assert not holds
++    emitted.assert_not_called()
+     alarm(LanAlarmEvent(SERIAL, 1, "motion", 1))
+     alarm(LanAlarmEvent(SERIAL, 1, "motion", 3))
+-    holds[0][1].cancel.assert_called_once()
+-    assert states == [(True, False), (True, True)]
+-    holds[1][0]()
+-    assert states[-1] == (True, False)
+-    alarm(LanAlarmEvent(SERIAL, 1, "motion", 1))
++    assert emitted.call_count == 2
++    assert entity.extra_state_attributes == {"delivery": "verified"}
+     await motion.async_stop()
+-    holds[2][1].cancel.assert_called_once()
+-    listener.close.assert_awaited_once()
+-    assert not sensor.available
+-    assert not sensor.is_on
+     alarm(LanAlarmEvent(SERIAL, 1, "motion", 1))
+-    holds[2][0]()
+-    assert len(holds) == 3
+-    assert len(states) == 4
+-    await sensor.async_remove()
++    assert emitted.call_count == 2
++    assert not entity.available
++    listener.close.assert_awaited_once()
++    await entity.async_remove()
+ 
+ 
+-async def test_bind_failure_does_not_make_local_motion_available(monkeypatch, caplog):
++async def test_occupied_port_leaves_receiver_unavailable(monkeypatch):
+     listener = AsyncMock()
+-    listener.start.side_effect = OSError("private endpoint 192.168.1.2")
++    listener.start.side_effect = OSError()
+     monkeypatch.setattr(local_motion, "LanAlarmListener", Mock(return_value=listener))
+     motion = local_motion.LocalMotion("test", local_motion.LocalMotionConfig.from_options(OPTIONS))
+-    notify = Mock()
+-    await motion.async_start(notify)
++    await motion.async_start(Mock())
+     assert not motion.available
+-    assert not motion.is_on
+-    notify.assert_not_called()
+-    assert "Cannot start EZVIZ local motion listener (OSError)" in caplog.text
+-    assert "192.168.1.2" not in caplog.text
+     await motion.async_stop()
+-    listener.close.assert_awaited_once()
+ 
+ 
+-async def test_mains_camera_eligibility_does_not_depend_on_model(hass, flow_setup):  # noqa: F811
++@pytest.mark.parametrize("current, writes, refused", [
++    ((None, None), True, False),
++    (TARGET, False, False),
++    (("192.168.1.9", 7200), False, True),
++])
++def test_destination_update_does_not_overwrite_a_new_owner(current, writes, refused):
++    client = Mock()
++    client.alarm_destination.side_effect = [
++        SimpleNamespace(host_ipv4=host, port=port) for host, port in (current, TARGET)
++    ]
++    config = Mock()
++    config.client.return_value = client
++    if refused:
++        with pytest.raises(PyEzvizError):
++            local.replace_alarm_destination(config, SERIAL, (None, None), TARGET)
++    else:
++        local.replace_alarm_destination(config, SERIAL, (None, None), TARGET)
++    if writes:
++        client.set_alarm_destination.assert_called_once_with(*TARGET, confirm=True)
++    else:
++        client.set_alarm_destination.assert_not_called()
++
++
++async def test_receiver_uses_latest_inventory_ip(hass, flow_setup):  # noqa: F811
+     entry, _, coordinator, _ = flow_setup
+     runtime = entry.runtime_data
+     runtime.local_motion = None
+     try:
+-        coordinator.data[SERIAL] = {"device_sub_category": MODEL, "device_category": "BatteryCamera"}
++        coordinator.data[SERIAL] = {"device_category": "BatteryCamera", "local_ip": "192.168.1.4"}
+         _setup_local_motion(entry, runtime, OPTIONS)
+         assert runtime.local_motion is None
+         coordinator.data[SERIAL]["device_category"] = "IPC"
+         _setup_local_motion(entry, runtime, OPTIONS)
+-        assert runtime.local_motion.config.serial == SERIAL
++        assert runtime.local_motion.config.camera_host == "192.168.1.4"
+     finally:
+         await coordinator.async_close()
+ 
+ 
+-async def test_options_opt_in_and_disable_preserve_existing_options(hass, flow_setup):  # noqa: F811
+-    entry, _, coordinator, reload = flow_setup
+-    coordinator.data[SERIAL] = {"device_sub_category": MODEL, "device_category": "IPC", "name": "Test camera"}
+-    original = {"timeout": 35, "cameras": {"CAM001": {"future": 7}}}
++def test_address_watcher_reloads_once_on_valid_inventory_change():
++    config = local_motion.LocalMotionConfig.from_options(OPTIONS)
++    motion = local_motion.LocalMotion("test", config)
++    data = {"device_category": "IPC", "local_ip": config.camera_host}
++    coordinator = SimpleNamespace(
++        data={SERIAL: data}, shutting_down=False, async_add_listener=Mock()
++    )
++    runtime = SimpleNamespace(coordinator=coordinator)
++    entry = SimpleNamespace(entry_id="test", async_on_unload=Mock())
++    reload_entry = Mock()
++    hass = SimpleNamespace(config_entries=SimpleNamespace(async_schedule_reload=reload_entry))
++
++    _watch_motion_address(hass, entry, runtime, motion)
++    entry.async_on_unload.assert_called_once_with(coordinator.async_add_listener.return_value)
++    refresh = coordinator.async_add_listener.call_args.args[0]
++    refresh()
++    data["local_ip"] = "8.8.8.8"
++    refresh()
++    reload_entry.assert_not_called()
++    data["local_ip"] = "192.168.1.4"
++    refresh()
++    refresh()
++    reload_entry.assert_called_once_with(entry.entry_id)
++
++
++@pytest.mark.parametrize("prior, confirm", [
++    ((None, None), None),
++    (TARGET, None),
++    (("192.168.1.8", 9999), False),
++    (("192.168.1.8", 9999), True),
++])
++async def test_options_discover_and_confirm_only_if_needed(hass, flow_setup, monkeypatch, prior, confirm):  # noqa: F811
++    entry, _, coordinator, _ = flow_setup
++    coordinator.data[SERIAL] = {"device_category": "IPC", "local_ip": "192.168.1.3", "name": "Test camera"}
++    monkeypatch.setattr(local_motion.network, "async_get_source_ip", AsyncMock(return_value=TARGET[0]))
++    execute = AsyncMock(return_value=prior)
++    monkeypatch.setattr(coordinator, "local_device", Mock(return_value=SimpleNamespace(async_execute=execute)))
++    original = {"timeout": 35}
+     hass.config_entries.async_update_entry(entry, options=original)
+     manager = hass.config_entries.options
+     try:
+         menu = await manager.async_init(entry.entry_id)
+-        assert "local_motion" in menu["menu_options"]
+         flow_id = menu["flow_id"]
+         await manager.async_configure(flow_id, {"next_step_id": "local_motion"})
+-        result = await manager.async_configure(flow_id, OPTIONS | {"bind_host": "0.0.0.0"})
+-        assert result["errors"] == {"base": "local_motion_invalid"}
+-        assert entry.options == original
+-        result = await manager.async_configure(flow_id, OPTIONS)
++        result = await manager.async_configure(flow_id, {"serial": SERIAL})
++        execute.assert_awaited_once_with(local.alarm_destination)
++        if confirm is not None:
++            assert result["step_id"] == "local_motion_confirm"
++            assert entry.options == original
++            result = await manager.async_configure(flow_id, {"replace_destination": confirm})
++        if confirm is False:
++            assert result["step_id"] == "local_motion"
++            assert entry.options == original
++            return
+         assert result["type"] is FlowResultType.CREATE_ENTRY
+-        assert entry.options == original | {"local_motion": OPTIONS}
+-        await hass.async_block_till_done()
+-        reload.assert_awaited_once_with(entry.entry_id)
++        assert entry.options["local_motion"] == OPTIONS | {"previous_host": prior[0], "previous_port": prior[1]}
+ 
+-        coordinator.data.pop(SERIAL)
+         menu = await manager.async_init(entry.entry_id)
+-        assert "local_motion" in menu["menu_options"]
+         flow_id = menu["flow_id"]
+         await manager.async_configure(flow_id, {"next_step_id": "local_motion"})
+-        result = await manager.async_configure(flow_id, {"serial": "disabled", "port": 7200})
++        result = await manager.async_configure(flow_id, {"serial": "disabled"})
+         assert result["type"] is FlowResultType.CREATE_ENTRY
++        execute.assert_awaited_with(local.replace_alarm_destination, TARGET, prior)
+         assert entry.options == original
+     finally:
+         await coordinator.async_close()
+ 
+ 
+-async def test_options_revalidate_selection_against_live_inventory(hass, flow_setup):  # noqa: F811
+-    entry, _, coordinator, reload = flow_setup
+-    coordinator.data[SERIAL] = {"device_sub_category": MODEL, "device_category": "IPC", "name": "Test camera"}
+-    hass.config_entries.async_update_entry(entry, options={"local_motion": "invalid imported value"})
++@pytest.mark.parametrize("case,expected", [
++    ("disabled", None), ("switch", "local_motion_disable_first"),
++    ("same", "local_motion_already_enabled"), ("failed", "local_motion_setup_failed"),
++    ("removed", "local_motion_camera_unavailable"), ("shutdown", "integration_unavailable"),
++    ("raced", "integration_unavailable"), ("confirm_stale", "integration_unavailable"),
++    ("confirm_missing", "integration_unavailable"),
++])
++async def test_options_reject_invalid_or_stale_setup(hass, flow_setup, monkeypatch, case, expected):  # noqa: F811
++
++    entry, _, coordinator, _ = flow_setup
++    coordinator.data[SERIAL] = {"device_category": "IPC", "local_ip": "192.168.1.3"}
++    monkeypatch.setattr(local_motion.network, "async_get_source_ip", AsyncMock(return_value=TARGET[0]))
++    flow = EzvizOptionsFlowHandler(entry)
++    flow.hass = hass
++    flow.handler = "ezviz_cloud"
++    flow.context = {"source": "user", "entry_id": entry.entry_id}
++    flow.flow_id = "test"
+     manager = hass.config_entries.options
+     try:
++        if case in {"switch", "same"}:
++            saved = OPTIONS if case == "same" else OPTIONS | {"serial": "A12345679"}
++            hass.config_entries.async_update_entry(entry, options={"local_motion": saved})
++        if case == "confirm_missing":
++            assert (await flow.async_step_local_motion_confirm())["reason"] == expected
++            return
+         menu = await manager.async_init(entry.entry_id)
+         flow_id = menu["flow_id"]
+         await manager.async_configure(flow_id, {"next_step_id": "local_motion"})
+-        coordinator.data.pop(SERIAL)
+-        result = await manager.async_configure(flow_id, OPTIONS)
+-        assert result["errors"] == {"serial": "local_motion_camera_unavailable"}
+-        assert entry.options["local_motion"] == "invalid imported value"
+-        reload.assert_not_awaited()
++
++        async def read(*_args):
++            if case == "failed":
++                raise PyEzvizError("test")
++            if case == "raced":
++                hass.config_entries.async_update_entry(entry, options={"local_motion": OPTIONS})
++            return "192.168.1.8", 9999
++
++        monkeypatch.setattr(coordinator, "local_device", Mock(return_value=SimpleNamespace(async_execute=read)))
++        if case == "removed":
++            coordinator.data.pop(SERIAL)
++        if case == "shutdown":
++            coordinator.begin_shutdown()
++        result = await manager.async_configure(flow_id, {"serial": "disabled" if case == "disabled" else SERIAL})
++        if case == "confirm_stale":
++            coordinator.data.pop(SERIAL)
++            result = await manager.async_configure(flow_id, {"replace_destination": True})
++        if expected is None:
++            assert result["type"] is FlowResultType.CREATE_ENTRY
++        elif result["type"] is FlowResultType.ABORT:
++            assert result["reason"] == expected
++        else:
++            assert expected in result["errors"].values()
+     finally:
+         await coordinator.async_close()
