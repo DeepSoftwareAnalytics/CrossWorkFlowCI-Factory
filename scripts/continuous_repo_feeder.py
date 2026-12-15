@@ -61,7 +61,8 @@ def is_miner_scannable_fast_repo(full_name: str, md: dict) -> bool:
     if not full_name or md.get("fork") or md.get("archived") or md.get("disabled"):
         return False
     stars = int(md.get("stargazers_count") or 0)
-    if stars < 80 or int(md.get("size") or 0) > 200000:
+    sz = int(md.get("size") or 0)
+    if stars < 80 or sz < 100 or sz > 200000:
         return False
     lang_raw = str(md.get("language") or "").strip()
     if lang_raw not in ALLOWED_FAST_CI_LANGS:
