@@ -1,0 +1,1899 @@
+diff --git a/libcaf_core/caf/defaults.hpp b/libcaf_core/caf/defaults.hpp
+index 558f850..51d607d 100644
+--- a/libcaf_core/caf/defaults.hpp
++++ b/libcaf_core/caf/defaults.hpp
+@@ -163,9 +163,6 @@ constexpr auto buffer_size = size_t{128};
+ /// Limits the number of concurrent subscriptions for operators such as `merge`.
+ constexpr auto max_concurrent = size_t{8};
+ 
+-/// Limits the number of live groups created by `group_by`.
+-constexpr auto max_groups = size_t{128};
+-
+ } // namespace caf::defaults::flow
+ 
+ namespace caf::defaults::net {
+diff --git a/libcaf_core/caf/flow/observable.hpp b/libcaf_core/caf/flow/observable.hpp
+index df697bf..22f5e27 100644
+--- a/libcaf_core/caf/flow/observable.hpp
++++ b/libcaf_core/caf/flow/observable.hpp
+@@ -13,6 +13,7 @@
+ #include "caf/detail/assert.hpp"
+ #include "caf/detail/combine_latest.hpp"
+ #include "caf/disposable.hpp"
++#include "caf/error.hpp"
+ #include "caf/flow/coordinator.hpp"
+ #include "caf/flow/fwd.hpp"
+ #include "caf/flow/observable_decl.hpp"
+@@ -50,11 +51,14 @@
+ #include "caf/timespan.hpp"
+ #include "caf/typed_stream.hpp"
+ 
++#include <concepts>
+ #include <cstddef>
+ #include <functional>
+ #include <numeric>
+ #include <type_traits>
++#include <unordered_set>
+ #include <utility>
++#include <vector>
+ 
+ namespace caf::flow {
+ 
+@@ -462,18 +466,14 @@ public:
+ 
+   /// @copydoc observable::group_by
+   template <class KeySelector>
+-  auto group_by(KeySelector key_selector, size_t max_groups,
+-                size_t max_buffered_per_group) && {
+-    return materialize().group_by(std::move(key_selector), max_groups,
++  auto
++  group_by(KeySelector key_selector,
++           std::vector<group_by_key_t<KeySelector, output_type>> keys,
++           size_t max_buffered_per_group = defaults::flow::buffer_size) && {
++    return materialize().group_by(std::move(key_selector), std::move(keys),
+                                   max_buffered_per_group);
+   }
+ 
+-  /// @copydoc observable::group_by
+-  template <class KeySelector>
+-  auto group_by(KeySelector key_selector) && {
+-    return materialize().group_by(std::move(key_selector));
+-  }
+-
+   /// @copydoc observable::prefix_and_tail
+   observable<cow_tuple<cow_vector<output_type>, observable<output_type>>>
+   prefix_and_tail(size_t prefix_size) && {
+@@ -1090,39 +1090,35 @@ auto observable<T>::zip_with(F fn, T0 input0, Ts... inputs) {
+ 
+ template <class T>
+ template <class KeySelector>
+-auto observable<T>::group_by(KeySelector key_selector, size_t max_groups,
++auto observable<T>::group_by(KeySelector key_selector,
++                             std::vector<group_by_key_t<KeySelector, T>> keys,
+                              size_t max_buffered_per_group) {
+   static_assert(std::is_invocable_v<KeySelector&, const T&>,
+                 "group_by key selector must accept const T&");
+   static_assert(std::is_copy_constructible_v<KeySelector>,
+                 "group_by key selector must be copy constructible");
+-  using key_t = std::decay_t<std::invoke_result_t<KeySelector&, const T&>>;
++  using key_t = group_by_key_t<KeySelector, T>;
+   static_assert(std::is_copy_constructible_v<key_t>,
+                 "group_by key must be copy constructible");
+   static_assert(
+     requires(const key_t& x) {
+-      std::hash<key_t>{}(x);
+-      x == x;
++      { std::hash<key_t>{}(x) } -> std::convertible_to<size_t>;
++      { x == x } -> std::convertible_to<bool>;
+     }, "group_by key must be hashable and equality comparable");
+   using impl_t = op::group_by<T, key_t, KeySelector>;
+-  if (max_groups == 0 || max_buffered_per_group == 0) {
++  if (keys.empty() || max_buffered_per_group == 0
++      || std::unordered_set<key_t>(keys.begin(), keys.end()).size()
++           != keys.size()) {
+     using fail_t = op::fail<typename impl_t::output_type>;
+     auto err = make_error(sec::invalid_argument,
+-                          "group_by limits must be positive");
++                          "group_by requires unique keys and a positive limit");
+     return parent()->add_child_hdl(std::in_place_type<fail_t>, std::move(err));
+   }
+   return parent()->add_child_hdl(std::in_place_type<impl_t>, as_observable(),
+-                                 std::move(key_selector), max_groups,
++                                 std::move(key_selector), std::move(keys),
+                                  max_buffered_per_group);
+ }
+ 
+-template <class T>
+-template <class KeySelector>
+-auto observable<T>::group_by(KeySelector key_selector) {
+-  return group_by(std::move(key_selector), defaults::flow::max_groups,
+-                  defaults::flow::buffer_size);
+-}
+-
+ template <class T>
+ observable<cow_tuple<cow_vector<T>, observable<T>>>
+ observable<T>::prefix_and_tail(size_t n) {
+diff --git a/libcaf_core/caf/flow/observable_decl.hpp b/libcaf_core/caf/flow/observable_decl.hpp
+index eb24f0c..32a44ab 100644
+--- a/libcaf_core/caf/flow/observable_decl.hpp
++++ b/libcaf_core/caf/flow/observable_decl.hpp
+@@ -25,6 +25,11 @@
+ 
+ namespace caf::flow {
+ 
++/// The value type of keys returned by a group_by selector.
++template <class KeySelector, class T>
++using group_by_key_t
++  = std::decay_t<std::invoke_result_t<KeySelector&, const T&>>;
++
+ /// Represents a potentially unbound sequence of values.
+ template <class T>
+ class observable {
+@@ -296,30 +301,20 @@ public:
+ 
+   // -- splitting --------------------------------------------------------------
+ 
+-  /// Emits a key and a single-subscriber observable for each new group in
+-  /// first-seen order. Calls @p key_selector once per item and routes the
+-  /// item to the child with the matching key. Canceling a child frees its
+-  /// key for a new group. Canceling the outer subscription stops the source.
+-  /// Use `map()` on a child observable to project its values.
+-  /// @param key_selector Maps each item to its group key.
+-  /// @param max_groups Maximum number of live groups, including those
+-  ///                   awaiting outer demand.
+-  /// @param max_buffered_per_group Maximum number of queued items per child.
+-  /// @note Both limits must be positive. A zero limit fails
+-  /// with `sec::invalid_argument`. Exceeding either limit fails the entire
+-  /// flow with `sec::backpressure_overflow`.
+-  /// @note Keys are stored by value. For borrowed keys such as
+-  /// `std::string_view`, the underlying storage must remain valid and
+-  /// unchanged for as long as the group or its emitted key is in use.
+-  template <class KeySelector>
+-  auto group_by(KeySelector key_selector, size_t max_groups,
+-                size_t max_buffered_per_group);
+-
+-  /// Groups items by @p key_selector using `defaults::flow::max_groups` live
+-  /// groups and `defaults::flow::buffer_size` buffered items per group as
+-  /// limits.
++  /// Emits a single-subscriber observable for each key in declaration order.
++  /// Only subscribed groups receive items. Canceling the group stream stops
++  /// the source. An undeclared key fails the flow with `sec::no_such_key`.
++  /// @param key_selector Selects the destination key for each item.
++  /// @param keys Nonempty list of distinct keys.
++  /// @param max_buffered_per_group Maximum queued items per subscribed group.
++  /// @note Invalid arguments fail with `sec::invalid_argument`. Exceeding the
++  /// buffer limit fails the flow with `sec::backpressure_overflow`.
++  /// @note Keys are copied. Keep the backing storage of views alive and
++  /// unchanged while the group or key is in use.
+   template <class KeySelector>
+-  auto group_by(KeySelector key_selector);
++  auto group_by(KeySelector key_selector,
++                std::vector<group_by_key_t<KeySelector, T>> keys,
++                size_t max_buffered_per_group = defaults::flow::buffer_size);
+ 
+   /// Takes @p prefix_size elements from this observable and emits it in a tuple
+   /// containing an observable for the remaining elements as the second value.
+diff --git a/libcaf_core/caf/flow/op/group_by.hpp b/libcaf_core/caf/flow/op/group_by.hpp
+index a696e28..3ea36f4 100644
+--- a/libcaf_core/caf/flow/op/group_by.hpp
++++ b/libcaf_core/caf/flow/op/group_by.hpp
+@@ -4,278 +4,145 @@
+ 
+ #pragma once
+ 
++#include "caf/add_ref.hpp"
+ #include "caf/cow_tuple.hpp"
+-#include "caf/detail/assert.hpp"
+ #include "caf/detail/atomic_ref_count.hpp"
++#include "caf/disposable.hpp"
++#include "caf/error.hpp"
+ #include "caf/flow/coordinator.hpp"
+ #include "caf/flow/observable_decl.hpp"
+ #include "caf/flow/observer.hpp"
+ #include "caf/flow/op/cold.hpp"
+-#include "caf/flow/op/hot.hpp"
++#include "caf/flow/op/ucast.hpp"
+ #include "caf/flow/subscription.hpp"
+ #include "caf/intrusive_ptr.hpp"
+ #include "caf/sec.hpp"
+ 
++#include <algorithm>
++#include <cstddef>
+ #include <deque>
+ #include <functional>
++#include <limits>
+ #include <optional>
+ #include <unordered_map>
++#include <unordered_set>
+ #include <utility>
++#include <vector>
+ 
+ namespace caf::flow::op {
+ 
+-template <class T, class Key, class KeySelector>
+-class group_by_sub;
+-
+-/// Controls the subscription to a single group.
+-template <class Child>
+-class group_by_child_sub : public subscription::impl_base {
++/// Keeps outstanding demand bounded even while ucast is draining its buffer.
++template <class T>
++class group_by_sink_sub : public ucast_sub<T> {
+ public:
+-  // -- constructors, destructors, and assignment operators --------------------
++  using super = ucast_sub<T>;
+ 
+-  group_by_child_sub(coordinator* parent, intrusive_ptr<Child> child)
+-    : parent_(parent), child_(std::move(child)) {
++  group_by_sink_sub(coordinator* parent, ucast_sub_state_ptr<T> state)
++    : super(parent, state), state_(state.get()) {
+     // nop
+   }
+ 
+-  // -- implementation of subscription -----------------------------------------
+-
+-  coordinator* parent() const noexcept override {
+-    return parent_;
+-  }
+-
+   bool disposed() const noexcept override {
+-    return !child_ || child_->disposed();
++    return super::disposed() || !state_->out;
+   }
+ 
+   void request(size_t n) override {
+-    if (!disposed())
+-      child_->request(n);
+-  }
+-
+-  // -- reference counting -----------------------------------------------------
+-
+-  void ref() const noexcept final {
+-    ref_count_.inc();
+-  }
+-
+-  void deref() const noexcept final {
+-    ref_count_.dec(this);
+-  }
+-
+-  void delete_this() const noexcept final {
+-    delete this;
++    if (disposed() || n == 0)
++      return;
++    constexpr auto max = std::numeric_limits<size_t>::max();
++    if (state_->is_pulling()) {
++      // Wait for ucast to account for the current pull before adding demand.
++      if (pending_ == 0)
++        this->parent()->delay_fn([self = intrusive_ptr{this, add_ref}] {
++          self->request(std::exchange(self->pending_, 0));
++        });
++      pending_ += std::min(n, max - pending_);
++    } else if (state_->demand < max) {
++      super::request(std::min(n, max - state_->demand));
++    }
+   }
+ 
+ private:
+-  void do_dispose(bool from_external) override {
+-    auto child = std::move(child_);
+-    if (child && !child->disposed())
+-      child->dispose(from_external);
+-  }
+-
+-  // -- member variables -------------------------------------------------------
+-
+-  mutable detail::atomic_ref_count ref_count_;
+-
+-  /// Our scheduling context.
+-  coordinator* parent_;
+-
+-  /// Keeps the group alive while its subscriber drains buffered items.
+-  intrusive_ptr<Child> child_;
++  // The base class owns the state until disposal.
++  ucast_sub_state<T>* state_;
++  size_t pending_ = 0;
+ };
+ 
+-/// Buffers items for a single key, even if the first subscriber arrives
+-/// after the source has closed.
+-template <class T, class Key, class KeySelector>
+-class group_by_child : public hot<T> {
++/// Identifies the group when ucast reports demand or cancellation.
++template <class T, class Key, class Owner>
++class group_by_sink : public ucast<T>, public ucast_sub_state_listener<T> {
+ public:
+-  // -- member types -----------------------------------------------------------
+-
+-  using super = hot<T>;
+-
+-  using owner_type = group_by_sub<T, Key, KeySelector>;
++  using state_type = ucast_sub_state<T>;
+ 
+-  // -- constructors, destructors, and assignment operators --------------------
+-
+-  group_by_child(coordinator* parent, owner_type* owner, const Key& key)
+-    : super(parent), owner_(owner), key_(key) {
+-    // nop
++  group_by_sink(coordinator* parent, Owner* owner, const Key& key)
++    : ucast<T>(parent), owner_(owner), key_(key) {
++    this->state().listener = this;
+   }
+ 
+-  // -- implementation of observable_impl<T> -----------------------------------
++  // -- implementation of observable -------------------------------------------
+ 
+   disposable subscribe(observer<T> out) override {
+-    if (subscribed_)
+-      return super::fail_subscription(
+-        out, make_error(sec::too_many_observers,
+-                        "group_by child allows one subscriber"));
+-    subscribed_ = true;
+-    out_ = out;
+-    using sub_t = group_by_child_sub<group_by_child>;
+-    auto sub = super::parent_->add_child(std::in_place_type<sub_t>,
+-                                         intrusive_ptr{this, add_ref});
++    auto& state = this->state();
++    if (state.closed || state.out)
++      return ucast<T>::subscribe(std::move(out));
++    state.set_observer(out);
++    auto sub = this->parent()->add_child(
++      std::in_place_type<group_by_sink_sub<T>>, this->state_ptr());
+     out.on_subscribe(subscription{sub});
+-    run_later();
+     return sub->as_disposable();
+   }
+ 
+-  // -- interface for the outer subscription -----------------------------------
++  // -- implementation of ucast_sub_state_listener -----------------------------
+ 
+-  const Key& key() const noexcept {
+-    return key_;
++  void on_demand_changed(state_type*) override {
++    if (needs_input())
++      owner_->activate(key_);
+   }
+ 
+-  /// Delivers or queues @p item. Returns `false` if the queue is full.
+-  [[nodiscard]] bool push(const T& item, size_t capacity) {
+-    if (demand_ > 0 && queue_.empty() && out_) {
+-      --demand_;
+-      auto out = out_;
+-      out.on_next(item);
+-    } else {
+-      if (queue_.size() == capacity)
+-        return false;
+-      queue_.push_back(item);
+-    }
+-    on_demand_changed();
+-    return true;
+-  }
+-
+-  /// Delivers the terminal signal after the subscriber drains the queue.
+-  void close(error err = {}) {
+-    err_ = std::move(err);
+-    detach();
+-    run_later();
++  void on_disposed(state_type* state, bool) override {
++    state->closed = true;
++    owner_->on_disposed(key_);
+   }
+ 
+-  /// Discards queued items on overflow or external disposal.
+-  void abort(const error& err) {
+-    queue_.clear();
+-    close(err);
+-  }
+-
+-  // -- interface for the child subscription -----------------------------------
+-
+-  bool disposed() const noexcept {
+-    return !out_;
+-  }
+-
+-  void request(size_t n) {
+-    demand_ += n;
+-    on_demand_changed();
+-    run_later();
+-  }
+-
+-  void dispose(bool from_external) {
+-    // Release the key before a callback can cause another item to arrive.
+-    if (owner_)
+-      owner_->on_disposed(key_);
+-    queue_.clear();
+-    demand_ = 0;
+-    detach();
+-    if (from_external)
+-      out_.on_error(make_error(sec::disposed));
+-    else
+-      out_.release_later();
++  /// Draining reduces demand and buffer size equally.
++  [[nodiscard]] bool needs_input() const noexcept {
++    return this->demand() > this->buffered();
+   }
+ 
+ private:
+-  void detach() {
+-    if (owner_ && has_demand_)
+-      owner_->on_demand_changed(false);
+-    owner_ = nullptr;
+-  }
+-
+-  void run_later() {
+-    if (scheduled_ || !out_)
+-      return;
+-    scheduled_ = true;
+-    super::parent_->delay_fn([self = intrusive_ptr{this, add_ref}] {
+-      self->scheduled_ = false;
+-      self->do_run();
+-    });
+-  }
+-
+-  void on_demand_changed() {
+-    auto new_value = demand_ > queue_.size();
+-    if (owner_ && has_demand_ != new_value) {
+-      has_demand_ = new_value;
+-      owner_->on_demand_changed(new_value);
+-    }
+-  }
+-
+-  void do_run() {
+-    // Each delivery removes one item and consumes one request, leaving the
+-    // demand beyond the queue unchanged.
+-    while (out_ && demand_ > 0 && !queue_.empty()) {
+-      --demand_;
+-      auto item = std::move(queue_.front());
+-      queue_.pop_front();
+-      auto out = out_;
+-      out.on_next(item);
+-    }
+-    if (out_ && err_ && queue_.empty()) {
+-      if (err_->valid())
+-        out_.on_error(*err_);
+-      else
+-        out_.on_complete();
+-    }
+-  }
+-
+-  // -- member variables -------------------------------------------------------
+-
+-  /// Non-owning link to the subscription that routes items to this group.
+-  /// Cleared when the child closes or its subscriber cancels.
+-  owner_type* owner_;
+-
+-  /// Identifies this group in the outer subscription.
++  // The owner detaches the listener before releasing its sinks.
++  Owner* owner_;
+   Key key_;
+-
+-  /// The sole observer, if subscribed and still active.
+-  observer<T> out_;
+-
+-  /// Items waiting for a subscriber or more demand, in source order.
+-  std::deque<T> queue_;
+-
+-  /// Number of items requested but not yet delivered.
+-  size_t demand_ = 0;
+-
+-  /// Set on close. An empty error signals normal completion.
+-  std::optional<error> err_;
+-
+-  /// Remains true after termination to reject a second subscription.
+-  bool subscribed_ = false;
+-
+-  /// Whether a call to do_run is pending on the coordinator.
+-  bool scheduled_ = false;
+-
+-  /// Whether the owner counts this child as needing more source items.
+-  bool has_demand_ = false;
+ };
+ 
+-/// Routes source items to live groups and publishes new groups on demand.
++/// Publishes the declared groups and routes items to subscribed sinks.
+ template <class T, class Key, class KeySelector>
+ class group_by_sub : public subscription::impl_base, public observer_impl<T> {
+ public:
+   // -- member types -----------------------------------------------------------
+ 
+-  using child_type = group_by_child<T, Key, KeySelector>;
+-
+-  using child_ptr = intrusive_ptr<child_type>;
+-
+   using output_type = cow_tuple<Key, observable<T>>;
+ 
++  using sink_type = group_by_sink<T, Key, group_by_sub>;
++
+   // -- constructors, destructors, and assignment operators --------------------
+ 
+   group_by_sub(coordinator* parent, observer<output_type> out,
+-               const KeySelector& selector, size_t max_groups,
++               const KeySelector& key_selector, const std::vector<Key>& keys,
+                size_t max_buffered_per_group)
+     : parent_(parent),
+       out_(std::move(out)),
+-      selector_(selector),
+-      max_groups_(max_groups),
++      key_selector_(key_selector),
+       max_buffered_per_group_(max_buffered_per_group) {
+-    // nop
++    for (const auto& key : keys) {
++      auto sink = parent_->add_child(std::in_place_type<sink_type>, this, key);
++      groups_.emplace(key, sink);
++      pending_.push_back(make_cow_tuple(key, observable<T>{sink}));
++    }
++  }
++
++  ~group_by_sub() override {
++    close_groups({});
+   }
+ 
+   // -- implementation of subscription -----------------------------------------
+@@ -289,10 +156,10 @@ public:
+   }
+ 
+   void request(size_t n) override {
+-    if (!out_ || n == 0)
+-      return;
+-    demand_ += n;
+-    run_later();
++    if (out_ && group_demand_ < pending_.size()) {
++      group_demand_ += std::min(n, pending_.size() - group_demand_);
++      run_later();
++    }
+   }
+ 
+   // -- implementation of observer_impl<T> -------------------------------------
+@@ -307,32 +174,25 @@ public:
+   }
+ 
+   void on_next(const T& item) override {
+-    if (src_error_ || !out_)
++    if (!out_ || src_error_)
+       return;
+     in_flight_ = false;
+-    auto key = std::invoke(selector_, item);
+-    // The selector may have canceled the outer subscription.
++    auto key = std::invoke(key_selector_, item);
++    // The selector may have canceled the subscription.
+     if (!out_)
+       return;
+-    // Hold a strong reference across push. A callback may cancel the child
+-    // and erase it from groups_ while delivering the item.
+-    child_ptr child;
+-    bool close_after_push = false;
+-    if (auto i = groups_.find(key); i != groups_.end()) {
+-      child = i->second;
+-    } else {
+-      if (groups_.size() == max_groups_)
++    auto i = groups_.find(key);
++    if (i == groups_.end())
++      return stop(make_error(sec::no_such_key));
++    // A subscribed sink buffers matching items even while it has no demand.
++    if (auto sink = i->second; sink->state().out) {
++      if (sink->buffered() == max_buffered_per_group_)
+         return stop(make_error(sec::backpressure_overflow));
+-      child = parent_->add_child(std::in_place_type<child_type>, this, key);
+-      groups_.emplace(key, child);
+-      pending_.push_back(child);
+-      // If the selector closed the source, close() missed this new group.
+-      close_after_push = src_error_.has_value();
++      sink->push(item);
++      // Delivery may have triggered another request or canceled the sink.
++      if (!sink->needs_input())
++        active_.erase(key);
+     }
+-    if (!child->push(item, max_buffered_per_group_))
+-      return stop(make_error(sec::backpressure_overflow));
+-    if (close_after_push)
+-      child->close(*src_error_);
+     run_later();
+   }
+ 
+@@ -344,22 +204,17 @@ public:
+     close({});
+   }
+ 
+-  // -- callbacks from children ------------------------------------------------
++  // -- callbacks from group_by_sink -------------------------------------------
+ 
+-  void on_demand_changed(bool active) {
+-    if (active) {
+-      ++children_with_demand_;
+-    } else {
+-      CAF_ASSERT(children_with_demand_ > 0);
+-      --children_with_demand_;
+-    }
+-    run_later();
++  void activate(const Key& key) {
++    if (active_.insert(key).second && !in_flight_)
++      run_later();
+   }
+ 
+   void on_disposed(const Key& key) {
+-    // Only published children can have a subscription to cancel.
+-    groups_.erase(key);
+-    run_later();
++    active_.erase(key);
++    if (++canceled_ == groups_.size())
++      run_later();
+   }
+ 
+   // -- reference counting -----------------------------------------------------
+@@ -381,27 +236,33 @@ private:
+     stop(from_external ? make_error(sec::disposed) : error{});
+   }
+ 
+-  /// Cancels the source. Internal cancellation lets published groups drain,
+-  /// whereas external disposal and overflow discard all buffered items.
+   void stop(const error& reason) {
+     if (!out_)
+       return;
+     auto out = std::move(out_);
+     upstream_.cancel();
+     pending_.clear();
+-    auto groups = std::move(groups_);
+-    for (auto& [key, child] : groups) {
+-      if (reason.valid())
+-        child->abort(reason);
+-      else if (!src_error_)
+-        child->close();
+-    }
++    close_groups(reason, reason.valid());
+     if (reason.valid())
+       out.on_error(reason);
+     else
+       out.release_later();
+   }
+ 
++  void close_groups(const error& reason, bool discard = false) {
++    auto groups = std::move(groups_);
++    active_.clear();
++    for (auto& [key, sink] : groups) {
++      sink->state().listener = nullptr;
++      if (discard)
++        sink->state().buf.clear();
++      if (reason.valid())
++        sink->abort(reason);
++      else
++        sink->close();
++    }
++  }
++
+   void run_later() {
+     if (scheduled_ || !out_)
+       return;
+@@ -415,28 +276,29 @@ private:
+   void do_run() {
+     if (!out_)
+       return;
+-    // Publish handles in first-seen order before pulling more items.
+-    while (demand_ > 0 && !pending_.empty()) {
+-      --demand_;
+-      auto child = std::move(pending_.front());
++    while (group_demand_ > 0) {
++      --group_demand_;
++      auto value = std::move(pending_.front());
+       pending_.pop_front();
+-      auto value = make_cow_tuple(child->key(), observable<T>{child});
+       auto out = out_;
+       out.on_next(value);
+       if (!out_)
+         return;
+     }
+-    if (src_error_ && pending_.empty()) {
+-      groups_.clear();
+-      if (src_error_->valid())
+-        out_.on_error(*src_error_);
+-      else
+-        out_.on_complete();
+-      return;
+-    }
+-    // The next key is unknown. Either kind of demand permits one more item.
+-    if (upstream_ && !in_flight_
+-        && (demand_ > 0 || children_with_demand_ > 0)) {
++    if (src_error_) {
++      close_groups(*src_error_);
++      if (out_ && pending_.empty()) {
++        if (src_error_->valid())
++          out_.on_error(*src_error_);
++        else
++          out_.on_complete();
++      }
++    } else if (canceled_ == groups_.size()) {
++      auto out = std::move(out_);
++      upstream_.cancel();
++      out.on_complete();
++    } else if (upstream_ && !in_flight_ && !active_.empty()) {
++      // The next item may belong to any group.
+       in_flight_ = true;
+       upstream_.request(1);
+     }
+@@ -445,56 +307,28 @@ private:
+   void close(error err) {
+     if (!out_ || src_error_)
+       return;
+-    in_flight_ = false;
+     src_error_ = std::move(err);
+     upstream_.release_later();
+-    for (auto& [key, child] : groups_)
+-      child->close(*src_error_);
+     run_later();
+   }
+ 
+   // -- member variables -------------------------------------------------------
+ 
+   mutable detail::atomic_ref_count ref_count_;
+-
+-  /// Our scheduling context.
+   coordinator* parent_;
+-
+-  /// Receives group handles. Empty once the subscription has stopped.
+   observer<output_type> out_;
+-
+-  /// Each subscription gets its own copy of the key selector.
+-  KeySelector selector_;
+-
+-  /// Maximum number of live groups, including unpublished groups.
+-  size_t max_groups_;
+-
+-  /// Maximum number of items each child can queue.
++  KeySelector key_selector_;
+   size_t max_buffered_per_group_;
++  std::unordered_map<Key, intrusive_ptr<sink_type>> groups_;
++  std::deque<output_type> pending_;
++  size_t group_demand_ = 0;
++  size_t canceled_ = 0;
+ 
+-  /// All live children, including those awaiting publication.
+-  std::unordered_map<Key, child_ptr> groups_;
+-
+-  /// Groups awaiting outer demand, in order of first appearance.
+-  std::deque<child_ptr> pending_;
+-
+-  /// Pulls one item at a time from the source.
++  /// Keys whose sinks need more items than they have buffered.
++  std::unordered_set<Key> active_;
+   subscription upstream_;
+-
+-  /// Number of group handles requested but not yet emitted.
+-  size_t demand_ = 0;
+-
+-  /// Number of children with more demand than buffered items.
+-  size_t children_with_demand_ = 0;
+-
+-  /// Set when the source terminates. An empty error signals completion.
+-  /// The outer observer receives this signal after all pending groups.
+   std::optional<error> src_error_;
+-
+-  /// Whether the source still owes us an item.
+   bool in_flight_ = false;
+-
+-  /// Whether a call to do_run is pending on the coordinator.
+   bool scheduled_ = false;
+ };
+ 
+@@ -512,21 +346,21 @@ public:
+ 
+   // -- constructors, destructors, and assignment operators --------------------
+ 
+-  group_by(coordinator* parent, observable<T> source, KeySelector selector,
+-           size_t max_groups, size_t max_buffered_per_group)
++  group_by(coordinator* parent, observable<T> source, KeySelector key_selector,
++           std::vector<Key> keys, size_t max_buffered_per_group)
+     : super(parent),
+       source_(std::move(source)),
+-      selector_(std::move(selector)),
+-      max_groups_(max_groups),
++      key_selector_(std::move(key_selector)),
++      keys_(std::move(keys)),
+       max_buffered_per_group_(max_buffered_per_group) {
+     // nop
+   }
+ 
+-  // -- implementation of observable_impl<T> -----------------------------------
++  // -- implementation of observable -------------------------------------------
+ 
+   disposable subscribe(observer<output_type> out) override {
+     auto ptr = super::parent_->add_child(std::in_place_type<sub_type>, out,
+-                                         selector_, max_groups_,
++                                         key_selector_, keys_,
+                                          max_buffered_per_group_);
+     out.on_subscribe(subscription{ptr});
+     if (!ptr->disposed())
+@@ -537,16 +371,9 @@ public:
+ private:
+   // -- member variables -------------------------------------------------------
+ 
+-  /// The observable to subscribe to for each outer observer.
+   observable<T> source_;
+-
+-  /// Maps source items to group keys.
+-  KeySelector selector_;
+-
+-  /// Maximum number of live groups per subscription.
+-  size_t max_groups_;
+-
+-  /// Maximum number of buffered items per group.
++  KeySelector key_selector_;
++  std::vector<Key> keys_;
+   size_t max_buffered_per_group_;
+ };
+ 
+diff --git a/libcaf_core/caf/flow/op/group_by.test.cpp b/libcaf_core/caf/flow/op/group_by.test.cpp
+index 5772841..26a1700 100644
+--- a/libcaf_core/caf/flow/op/group_by.test.cpp
++++ b/libcaf_core/caf/flow/op/group_by.test.cpp
+@@ -5,20 +5,29 @@
+ #include "caf/flow/op/group_by.hpp"
+ 
+ #include "caf/test/fixture/flow.hpp"
+-#include "caf/test/test.hpp"
++#include "caf/test/scenario.hpp"
+ 
++#include "caf/cow_tuple.hpp"
++#include "caf/error.hpp"
++#include "caf/error_code.hpp"
+ #include "caf/flow/multicaster.hpp"
++#include "caf/flow/observable.hpp"
++#include "caf/flow/observable_builder.hpp"
+ #include "caf/flow/op/ucast.hpp"
++#include "caf/flow/subscription.hpp"
++#include "caf/sec.hpp"
+ 
+-#include <memory>
+-#include <tuple>
++#include <cstddef>
++#include <limits>
++#include <utility>
+ #include <vector>
+ 
+ using namespace caf;
+ 
+ namespace {
+ 
+-using tuple_t = cow_tuple<int, flow::observable<int>>;
++using int_source = flow::multicaster<int>;
++using group_type = cow_tuple<int, flow::observable<int>>;
+ 
+ constexpr auto parity = [](int x) { return x % 2; };
+ 
+@@ -27,614 +36,412 @@ class terminal_observer : public test::fixture::flow::passive_observer<T> {
+ public:
+   using super = test::fixture::flow::passive_observer<T>;
+   using super::super;
+-  using state_type = test::fixture::flow::observer_state;
+ 
+   void on_complete() override {
+-    finish(state_type::completed);
++    record_disposal();
++    super::on_complete();
+   }
+ 
+   void on_error(const error& what) override {
+-    this->err = what;
+-    finish(state_type::aborted);
++    record_disposal();
++    super::on_error(what);
+   }
+ 
+-  /// Records whether the subscription was disposed on entry to the callback.
++  /// Subscription state on entry to the terminal callback.
+   bool disposed_on_terminal = false;
+ 
+ private:
+-  void finish(state_type state) {
++  void record_disposal() {
+     auto* ptr
+       = static_cast<caf::flow::subscription::impl_base*>(this->sub.ptr());
+     disposed_on_terminal = ptr->disposed();
+-    this->state = state;
+-    this->sub.release_later();
+-  }
+-};
+-
+-struct fixture : test::fixture::flow {
+-  template <class Source>
+-  auto group(Source source) {
+-    auto out = make_auto_observer<tuple_t>();
+-    std::move(source).group_by(parity).subscribe(out->as_observer());
+-    return out;
+   }
+ };
+ 
+ } // namespace
+ 
+-WITH_FIXTURE(fixture) {
+-
+-TEST("group_by publishes groups in first-seen order and preserves items") {
+-  auto out = group(coordinator()->make_observable().from_container(
+-    std::vector{1, 2, 3, 4, 5}));
+-  run_flows();
+-  require_eq(out->buf.size(), 2u);
+-  check(out->completed());
+-  auto& [odd_key, odd_handle] = out->buf[0].data();
+-  auto& [even_key, even_handle] = out->buf[1].data();
+-  auto odd_obs = odd_handle;
+-  auto even_obs = even_handle;
+-  check_eq(odd_key, 1);
+-  check_eq(even_key, 0);
+-  auto odd = make_auto_observer<int>();
+-  auto even = make_auto_observer<int>();
+-  odd_obs.subscribe(odd->as_observer());
+-  even_obs.subscribe(even->as_observer());
+-  run_flows();
+-  check_eq(odd->buf, std::vector<int>({1, 3, 5}));
+-  check_eq(even->buf, std::vector<int>({2, 4}));
+-  check(odd->completed());
+-  check(even->completed());
+-}
+-
+-TEST("group_by works on materialized observables") {
+-  auto source = coordinator()
+-                  ->make_observable()
+-                  .from_container(std::vector{7, 8, 9})
+-                  .as_observable();
+-  auto out = group(source);
+-  run_flows();
+-  require_eq(out->buf.size(), 2u);
+-  auto& [key, handle] = out->buf.front().data();
+-  auto obs = handle;
+-  check_eq(key, 1);
+-  auto child = make_auto_observer<int>();
+-  obs.subscribe(child->as_observer());
+-  run_flows();
+-  check_eq(child->buf, std::vector<int>({7, 9}));
+-}
+-
+-TEST("a completed group_by subscription releases the source") {
+-  auto token = std::make_shared<int>(42);
+-  auto weak = std::weak_ptr{token};
+-  auto out = make_auto_observer<tuple_t>();
+-  auto sub = coordinator()
+-               ->make_observable()
+-               .just(1)
+-               .map([token](int x) { return x + *token; })
+-               .group_by(parity)
+-               .subscribe(out->as_observer());
+-  token.reset();
+-  run_flows();
+-  check(out->completed());
+-  check(sub.disposed());
+-  check(weak.expired());
+-}
+-
+-TEST("group_by uses the default limits when only given a key selector") {
+-  auto out = make_auto_observer<tuple_t>();
+-  SECTION("each item creates a new group") {
+-    range(0, defaults::flow::max_groups + 1)
+-      .group_by([](int x) { return x; })
+-      .subscribe(out->as_observer());
+-    run_flows();
+-    check_eq(out->buf.size(), defaults::flow::max_groups);
++WITH_FIXTURE(test::fixture::flow) {
++
++SCENARIO("group_by publishes the declared groups before requesting items") {
++  GIVEN("a blueprint with even and odd groups") {
++    auto even = make_auto_observer<int>();
++    auto odd = make_auto_observer<int>();
++    auto keys = std::vector<int>{};
++    WHEN("each child subscribes as it is published") {
++      range(1, 5).group_by(parity, {0, 1}).for_each([&](const group_type& x) {
++        auto [key, child] = x.data();
++        keys.push_back(key);
++        child.subscribe((key == 0 ? even : odd)->as_observer());
++      });
++      run_flows();
++      THEN("declaration order is independent of source order") {
++        check_eq(keys, std::vector{0, 1});
++        check_eq(even->buf, std::vector{2, 4});
++        check_eq(odd->buf, std::vector{1, 3, 5});
++        check(even->completed());
++        check(odd->completed());
++      }
++    }
+   }
+-  SECTION("all items go to one unsubscribed group") {
+-    auto seen = size_t{0};
+-    range(0, defaults::flow::buffer_size + 1)
+-      .group_by([&seen](int) {
+-        ++seen;
+-        return 0;
+-      })
+-      .subscribe(out->as_observer());
++  GIVEN("a source that records demand") {
++    auto source = int_source{coordinator()};
++    auto out = make_passive_observer<group_type>();
++    auto keys = std::vector{1, 0};
++    source.as_observable().group_by(parity, keys).subscribe(out->as_observer());
++    run_flows();
++    check(out->buf.empty());
++    require(out->request(1));
+     run_flows();
+-    check_eq(seen, defaults::flow::buffer_size + 1);
+-    check_eq(out->buf.size(), 1u);
++    require_eq(out->buf.size(), 1u);
++    check_eq(caf::get<0>(out->buf.front()), 1);
++    check_eq(source.demand(), 0u);
++    WHEN("the source completes before the last group is requested") {
++      source.close();
++      run_flows();
++      require(out->subscribed());
++      require(out->request(1));
++      run_flows();
++      THEN("the remaining key is published with an empty child") {
++        require_eq(out->buf.size(), 2u);
++        auto [key, child] = out->buf.back().data();
++        check_eq(key, 0);
++        check_eq(collect(child), std::vector<int>{});
++        check(out->completed());
++      }
++    }
++    WHEN("the group subscription is canceled") {
++      out->unsubscribe();
++      run_flows();
++      THEN("the source stops and the published child closes") {
++        check(!source.has_observers());
++        auto child = caf::get<1>(out->buf.front());
++        check_eq(collect(child), std::vector<int>{});
++      }
++    }
+   }
+-  check(out->aborted());
+-  check_eq(out->err, sec::backpressure_overflow);
+ }
+ 
+-TEST("group_by rejects zero limits before subscribing to the source") {
+-  auto max_groups = size_t{1};
+-  auto max_buffered_per_group = size_t{1};
+-  SECTION("zero groups") {
+-    max_groups = 0;
+-  }
+-  SECTION("zero buffer capacity") {
+-    max_buffered_per_group = 0;
++SCENARIO("group_by only routes items to subscribed children") {
++  GIVEN("two groups and an outstanding request for an odd item") {
++    auto source = int_source{coordinator()};
++    auto out = make_auto_observer<group_type>();
++    auto groups = source.as_observable().group_by(parity, {1, 0}, 2);
++    auto sub = groups.subscribe(out->as_observer());
++    run_flows();
++    require_eq(out->buf.size(), 2u);
++    require_eq(source.demand(), 0u);
++    auto odd = caf::get<1>(out->buf.front());
++    auto even = caf::get<1>(out->buf.back());
++    auto first = make_passive_observer<int>();
++    auto second = make_passive_observer<int>();
++    odd.subscribe(first->as_observer());
++    require(first->request(1));
++    run_flows();
++    require_eq(source.demand(), 1u);
++    require(source.push(2));
++    run_flows();
++    require_eq(source.demand(), 1u);
++    WHEN("the even child subscribes after the first even item") {
++      even.subscribe(second->as_observer());
++      require(source.push(4));
++      run_flows();
++      require_eq(source.demand(), 1u);
++      require(source.push(6));
++      run_flows();
++      require_eq(source.demand(), 1u);
++      require(source.push(3));
++      run_flows();
++      THEN("it drains in order and pulls only for the missing item") {
++        check_eq(first->buf, std::vector{3});
++        check(second->buf.empty());
++        require_eq(source.demand(), 0u);
++        require(second->request(1));
++        run_flows();
++        check_eq(second->buf, std::vector{4});
++        require_eq(source.demand(), 0u);
++        require(second->request(2));
++        run_flows();
++        check_eq(second->buf, std::vector{4, 6});
++        require_eq(source.demand(), 1u);
++        require(source.push(8));
++        run_flows();
++        check_eq(second->buf, std::vector{4, 6, 8});
++        check_eq(source.demand(), 0u);
++        source.close();
++        run_flows();
++        check(out->completed());
++      }
++    }
++    WHEN("both children wait and one makes repeated requests") {
++      even.subscribe(second->as_observer());
++      require(second->request(1));
++      require(second->request(1));
++      run_flows();
++      THEN("they share one upstream request until both are satisfied") {
++        for (auto item : {4, 3, 6}) {
++          require_eq(source.demand(), 1u);
++          require(source.push(item));
++          run_flows();
++        }
++        check_eq(first->buf, std::vector{3});
++        check_eq(second->buf, std::vector{4, 6});
++        check_eq(source.demand(), 0u);
++        source.close();
++        run_flows();
++      }
++    }
++    WHEN("one of two waiting children is disposed") {
++      auto even_sub = even.subscribe(second->as_observer());
++      require(second->request(1));
++      run_flows();
++      require_eq(source.demand(), 1u);
++      even_sub.dispose();
++      run_flows();
++      THEN("only the odd key keeps the source running") {
++        check_eq(second->err, sec::disposed);
++        require(source.push(4));
++        run_flows();
++        require_eq(source.demand(), 1u);
++        require(source.push(3));
++        run_flows();
++        check_eq(first->buf, std::vector{3});
++        check(second->buf.empty());
++        check_eq(source.demand(), 0u);
++        source.close();
++        run_flows();
++        check(out->completed());
++      }
++    }
++    WHEN("the even child adds maximum demand before its buffer drains") {
++      even.subscribe(second->as_observer());
++      require(source.push(4));
++      run_flows();
++      require(source.push(3));
++      run_flows();
++      require_eq(source.demand(), 0u);
++      require(second->request(1));
++      require(second->request(std::numeric_limits<size_t>::max()));
++      run_flows();
++      THEN("it drains the buffer and continues pulling") {
++        check_eq(second->buf, std::vector{4});
++        check_eq(source.demand(), 1u);
++        source.close();
++        run_flows();
++      }
++    }
++    WHEN("the odd child cancels with a request in flight") {
++      require(first->request(std::numeric_limits<size_t>::max()));
++      require(source.push(3));
++      run_flows();
++      require_eq(first->buf, std::vector{3});
++      first->unsubscribe();
++      require(source.push(5));
++      run_flows();
++      THEN("the key stays closed and the other child can still pull") {
++        check_eq(source.demand(), 0u);
++        check_eq(out->buf.size(), 2u);
++        check_eq(collect(odd), std::vector<int>{});
++        even.subscribe(second->as_observer());
++        require(second->request(1));
++        run_flows();
++        require(source.push(7));
++        run_flows();
++        require(source.push(8));
++        run_flows();
++        check_eq(second->buf, std::vector{8});
++        second->unsubscribe();
++        run_flows();
++        check(!source.has_observers());
++        check(out->completed());
++      }
++    }
++    WHEN("the source completes before the even child subscribes") {
++      source.close();
++      run_flows();
++      THEN("the late subscriber receives only completion") {
++        check_eq(collect(even), std::vector<int>{});
++        check(first->completed());
++        check(out->completed());
++      }
++    }
++    WHEN("the source fails before the even child subscribes") {
++      source.abort(make_error(sec::runtime_error));
++      run_flows();
++      THEN("the late subscriber receives only the error") {
++        even.subscribe(second->as_observer());
++        run_flows();
++        check(second->buf.empty());
++        check_eq(second->err, sec::runtime_error);
++        check_eq(first->err, sec::runtime_error);
++        check_eq(out->err, sec::runtime_error);
++      }
++    }
++    WHEN("a subscribed child exhausts its buffer") {
++      even.subscribe(second->as_observer());
++      require(source.push(4));
++      run_flows();
++      require(source.push(6));
++      run_flows();
++      require_eq(source.demand(), 1u);
++      require(source.push(8));
++      run_flows();
++      THEN("the flow fails and discards queued items") {
++        check_eq(out->err, sec::backpressure_overflow);
++        check_eq(first->err, sec::backpressure_overflow);
++        check_eq(second->err, sec::backpressure_overflow);
++        check(second->buf.empty());
++        check(!source.has_observers());
++      }
++    }
++    WHEN("the group subscription is disposed externally") {
++      even.subscribe(second->as_observer());
++      require(source.push(4));
++      run_flows();
++      sub.dispose();
++      run_flows();
++      THEN("all subscribers receive the disposal error") {
++        check_eq(out->err, sec::disposed);
++        check_eq(first->err, sec::disposed);
++        check_eq(second->err, sec::disposed);
++        check(second->buf.empty());
++        check(!source.has_observers());
++      }
++    }
+   }
+-  auto out = make_auto_observer<tuple_t>();
+-  auto source = caf::flow::multicaster<int>{coordinator()};
+-  source.as_observable()
+-    .group_by([](int x) { return x; }, max_groups, max_buffered_per_group)
+-    .subscribe(out->as_observer());
+-  run_flows();
+-  check(!source.has_observers());
+-  check(out->aborted());
+-  check_eq(out->err, sec::invalid_argument);
+-}
+-
+-TEST("group_by fails when the group limit is exceeded") {
+-  auto out = make_auto_observer<tuple_t>();
+-  coordinator()
+-    ->make_observable()
+-    .from_container(std::vector{1, 2})
+-    .group_by([](int x) { return x; }, 1, 8)
+-    .subscribe(out->as_observer());
+-  run_flows();
+-  check(out->aborted());
+-  check_eq(out->err, sec::backpressure_overflow);
+-}
+-
+-TEST("group_by fails when an unsubscribed child buffer is full") {
+-  auto out = make_auto_observer<tuple_t>();
+-  coordinator()
+-    ->make_observable()
+-    .from_container(std::vector{1, 3})
+-    .group_by(parity, 4, 1)
+-    .subscribe(out->as_observer());
+-  run_flows();
+-  check(out->aborted());
+-  check_eq(out->err, sec::backpressure_overflow);
+-}
+-
+-TEST("group_by children reject a second subscription after draining") {
+-  auto out
+-    = group(coordinator()->make_observable().from_container(std::vector{1, 3}));
+-  run_flows();
+-  require_eq(out->buf.size(), 1u);
+-  auto child = std::get<1>(out->buf.front().data());
+-  auto first = make_auto_observer<int>();
+-  auto second = make_auto_observer<int>();
+-  child.subscribe(first->as_observer());
+-  run_flows();
+-  child.subscribe(second->as_observer());
+-  run_flows();
+-  check_eq(first->buf, std::vector<int>({1, 3}));
+-  check(first->completed());
+-  check(second->aborted());
+-  check_eq(second->err, sec::too_many_observers);
+ }
+ 
+-TEST("a late child subscription delivers buffered items on the coordinator") {
+-  auto out = group(coordinator()->make_observable().just(1));
+-  run_flows();
+-  require_eq(out->buf.size(), 1u);
+-  auto child = std::get<1>(out->buf.front().data());
+-  auto inner = make_auto_observer<int>();
+-  child.subscribe(inner->as_observer());
+-  check(inner->subscribed());
+-  check(inner->buf.empty());
+-  run_flows();
+-  check_eq(inner->buf, std::vector{1});
+-  check(inner->completed());
+-}
+-
+-TEST("the outer terminal signal waits for pending groups") {
+-  auto source = caf::flow::multicaster<int>{coordinator()};
+-  auto outer = make_passive_observer<tuple_t>();
+-  source.as_observable().group_by(parity).subscribe(outer->as_observer());
+-  run_flows();
+-  check_eq(source.demand(), 0u);
+-  check(outer->request(1));
+-  run_flows();
+-  check(source.push(1));
+-  run_flows();
+-  require_eq(outer->buf.size(), 1u);
+-  // The odd child drives the next pull without a second outer request.
+-  auto odd = std::get<1>(outer->buf.front().data());
+-  auto first = make_passive_observer<int>();
+-  odd.subscribe(first->as_observer());
+-  check(first->request(2));
+-  run_flows();
+-  check(source.push(2));
+-  run_flows();
+-  auto reason = error{};
+-  SECTION("upstream completes") {
+-    source.close();
+-  }
+-  SECTION("upstream fails") {
+-    reason = make_error(sec::runtime_error);
+-    source.abort(reason);
++SCENARIO("group_by handles reentrant cancellation and completion") {
++  GIVEN("one declared key and a subscribed child") {
++    auto source
++      = coordinator()->add_child(std::in_place_type<caf::flow::op::ucast<int>>);
++    auto out = make_auto_observer<group_type>();
++    auto inner = make_auto_observer<int>();
++    auto close_source = false;
++    auto select = [&](int x) {
++      if (close_source)
++        source->close();
++      return x;
++    };
++    auto groups = caf::flow::observable<int>{source}.group_by(select, {1});
++    groups.subscribe(out->as_observer());
++    run_flows();
++    require_eq(out->buf.size(), 1u);
++    auto child = caf::get<1>(out->buf.front());
++    WHEN("the selector completes the source") {
++      close_source = true;
++      child.subscribe(inner->as_observer());
++      run_flows();
++      require_eq(source->demand(), 1u);
++      source->push(1);
++      run_flows();
++      THEN("the child receives the current item before completion") {
++        check_eq(inner->buf, std::vector{1});
++        check(inner->completed());
++        check(out->completed());
++      }
++    }
++    WHEN("the only child cancels during delivery") {
++      child.take(1).subscribe(inner->as_observer());
++      run_flows();
++      require_eq(source->demand(), 1u);
++      source->push(1);
++      run_flows();
++      THEN("the group stream completes and cancels the source") {
++        check_eq(inner->buf, std::vector{1});
++        check(inner->completed());
++        check(out->completed());
++        check(source->disposed());
++      }
++    }
+   }
+-  run_flows();
+-  check(outer->subscribed());
+-  check_eq(outer->buf.size(), 1u);
+-  check_eq(first->buf, std::vector{1});
+-  check_eq(first->completed(), reason.empty());
+-  check_eq(first->err, reason);
+-  // The second group must remain accessible after the source terminates.
+-  check(outer->request(1));
+-  run_flows();
+-  require_eq(outer->buf.size(), 2u);
+-  check_eq(outer->completed(), reason.empty());
+-  check_eq(outer->err, reason);
+-  auto even = std::get<1>(outer->buf.back().data());
+-  auto second = make_auto_observer<int>();
+-  even.subscribe(second->as_observer());
+-  run_flows();
+-  check_eq(second->buf, std::vector{2});
+-  check_eq(second->completed(), reason.empty());
+-  check_eq(second->err, reason);
+-}
+-
+-TEST("taking one group stops the source but lets the first child drain") {
+-  auto source = caf::flow::multicaster<int>{coordinator()};
+-  auto outer = make_auto_observer<tuple_t>();
+-  source.as_observable().group_by(parity).take(1).subscribe(
+-    outer->as_observer());
+-  run_flows();
+-  check(source.push(1));
+-  run_flows();
+-  check(!source.has_observers());
+-  check(outer->completed());
+-  require_eq(outer->buf.size(), 1u);
+-  auto child = std::get<1>(outer->buf.front().data());
+-  auto inner = make_auto_observer<int>();
+-  child.subscribe(inner->as_observer());
+-  run_flows();
+-  check_eq(inner->buf, std::vector{1});
+-  check(inner->completed());
+ }
+ 
+-TEST("group_by subscriptions are disposed before their terminal callbacks") {
+-  auto source = caf::flow::multicaster<int>{coordinator()};
+-  auto groups = source.as_observable().group_by(parity);
+-  auto outer
+-    = coordinator()->add_child(std::in_place_type<terminal_observer<tuple_t>>);
+-  auto outer_sub = groups.subscribe(outer->as_observer());
+-  check(outer->request(2));
+-  run_flows();
+-  check(source.push(1));
+-  run_flows();
+-  require_eq(outer->buf.size(), 1u);
+-  auto child = std::get<1>(outer->buf.front().data());
+-  auto inner
+-    = coordinator()->add_child(std::in_place_type<terminal_observer<int>>);
+-  auto inner_sub = child.subscribe(inner->as_observer());
+-  auto reason = error{};
+-  SECTION("upstream completes") {
+-    source.close();
+-  }
+-  SECTION("upstream fails") {
+-    reason = make_error(sec::runtime_error, "upstream failed");
+-    source.abort(reason);
++SCENARIO("group_by validates keys and capacity") {
++  GIVEN("a source that records subscriptions") {
++    auto subscribed = false;
++    auto source = make_observable().defer([&] {
++      subscribed = true;
++      return just(1);
++    });
++    WHEN("the keys are empty or repeated, or capacity is zero") {
++      THEN("the operator rejects the configuration before subscribing") {
++        auto err = error_code{sec::invalid_argument};
++        check_eq(collect(source.group_by(parity, {})), err);
++        check_eq(collect(source.group_by(parity, {0, 0})), err);
++        check_eq(collect(source.group_by(parity, {0, 1}, 0)), err);
++        check(!subscribed);
++      }
++    }
+   }
+-  run_flows();
+-  check(outer->disposed_on_terminal);
+-  check(outer_sub.disposed());
+-  check_eq(outer->err, reason);
+-  check(inner->subscribed());
+-  check(!inner_sub.disposed());
+-  check(inner->request(1));
+-  run_flows();
+-  check_eq(inner->buf, std::vector{1});
+-  check(inner->disposed_on_terminal);
+-  check(inner_sub.disposed());
+-  check_eq(inner->err, reason);
+-}
+-
+-TEST("child disposal callbacks can recreate a group for the same key") {
+-  auto source = caf::flow::multicaster<int>{coordinator()};
+-  auto groups = source.as_observable().group_by(parity, 1, 8);
+-  auto outer = make_passive_observer<tuple_t>();
+-  groups.subscribe(outer->as_observer());
+-  check(outer->request(2));
+-  run_flows();
+-  check(source.push(1));
+-  run_flows();
+-  require_eq(outer->buf.size(), 1u);
+-  auto child = std::get<1>(outer->buf.front().data());
+-  auto values = std::vector<int>{};
+-  auto disposal_errors = size_t{0};
+-  auto sub = child.for_each([&](int x) { values.push_back(x); },
+-                            [&](const error& what) {
+-                              ++disposal_errors;
+-                              check_eq(what, sec::disposed);
+-                              check(source.push(3));
+-                            });
+-  run_flows();
+-  check_eq(values, std::vector{1});
+-  require_eq(source.demand(), 1u);
+-  sub.dispose();
+-  run_flows();
+-  check_eq(disposal_errors, 1u);
+-  check_eq(values, std::vector{1});
+-  require_eq(outer->buf.size(), 2u);
+-  auto& [key, replacement] = outer->buf.back().data();
+-  check_eq(key, 1);
+-  source.close();
+-  auto next_child = replacement;
+-  auto next = make_auto_observer<int>();
+-  next_child.subscribe(next->as_observer());
+-  run_flows();
+-  check_eq(next->buf, std::vector{3});
+-  check(next->completed());
+-}
+-
+-TEST("external disposal is deferred to the coordinator") {
+-  auto source = caf::flow::multicaster<int>{coordinator()};
+-  auto groups = source.as_observable().group_by([](int x) { return x; });
+-  auto outer = make_passive_observer<tuple_t>();
+-  auto outer_sub = groups.subscribe(outer->as_observer());
+-  check(outer->request(1));
+-  run_flows();
+-  check(source.push(1));
+-  run_flows();
+-  require_eq(outer->buf.size(), 1u);
+-  auto child = std::get<1>(outer->buf.front().data());
+-  auto inner = make_passive_observer<int>();
+-  auto inner_sub = child.subscribe(inner->as_observer());
+-  run_flows();
+-  SECTION("disposing a child") {
+-    inner_sub.dispose();
+-    check(inner->subscribed());
++  GIVEN("only the odd key is declared") {
++    auto source = int_source{coordinator()};
++    auto out = make_auto_observer<group_type>();
++    source.as_observable().group_by(parity, {1}).subscribe(out->as_observer());
+     run_flows();
+-    check(inner->aborted());
+-    check_eq(inner->err, sec::disposed);
+-    check(outer->subscribed());
+-  }
+-  SECTION("disposing the outer subscription") {
+-    outer_sub.dispose();
+-    check(outer->subscribed());
+-    check(inner->subscribed());
++    require_eq(out->buf.size(), 1u);
++    auto odd = caf::get<1>(out->buf.front());
++    auto inner = make_auto_observer<int>();
++    odd.subscribe(inner->as_observer());
+     run_flows();
+-    check(outer->aborted());
+-    check_eq(outer->err, sec::disposed);
+-    check(inner->aborted());
+-    check_eq(inner->err, sec::disposed);
++    WHEN("an even item arrives") {
++      require(source.push(2));
++      run_flows();
++      THEN("the source stops and both streams report the missing key") {
++        check(!source.has_observers());
++        check_eq(out->buf.size(), 1u);
++        check_eq(out->err, sec::no_such_key);
++        check_eq(inner->err, sec::no_such_key);
++      }
++    }
+   }
+ }
+ 
+-TEST("demand for one group continues while another group is not subscribed") {
+-  auto source = caf::flow::multicaster<int>{coordinator()};
+-  auto groups = source.as_observable().group_by(parity, 2, 2);
+-  auto outer = make_passive_observer<tuple_t>();
+-  groups.subscribe(outer->as_observer());
+-  check(outer->request(2));
+-  run_flows();
+-  check(source.push(1));
+-  run_flows();
+-  check(source.push(2));
+-  run_flows();
+-  require_eq(outer->buf.size(), 2u);
+-  auto odd = std::get<1>(outer->buf[0].data());
+-  auto odd_out = make_passive_observer<int>();
+-  odd.subscribe(odd_out->as_observer());
+-  check(odd_out->request(2));
+-  run_flows();
+-  check_eq(odd_out->buf, std::vector{1});
+-  check(source.push(4));
+-  run_flows();
+-  check(source.push(3));
+-  run_flows();
+-  check_eq(odd_out->buf, std::vector({1, 3}));
+-  auto even = std::get<1>(outer->buf[1].data());
+-  auto even_out = make_auto_observer<int>();
+-  even.subscribe(even_out->as_observer());
+-  run_flows();
+-  check_eq(even_out->buf, std::vector({2, 4}));
+-  source.close();
+-  run_flows();
+-  check(odd_out->completed());
+-  check(even_out->completed());
+-}
+-
+-TEST("a full ignored group fails all groups when another group requests") {
+-  auto source = caf::flow::multicaster<int>{coordinator()};
+-  auto groups = source.as_observable().group_by(parity, 2, 1);
+-  auto outer = make_passive_observer<tuple_t>();
+-  groups.subscribe(outer->as_observer());
+-  check(outer->request(2));
+-  run_flows();
+-  check(source.push(1));
+-  run_flows();
+-  check(source.push(2));
+-  run_flows();
+-  require_eq(outer->buf.size(), 2u);
+-  auto odd = std::get<1>(outer->buf[0].data());
+-  auto inner = make_passive_observer<int>();
+-  odd.subscribe(inner->as_observer());
+-  check(inner->request(2));
+-  run_flows();
+-  check_eq(inner->buf, std::vector{1});
+-  check(source.push(4));
+-  run_flows();
+-  check(outer->aborted());
+-  check_eq(outer->err, sec::backpressure_overflow);
+-  check(inner->aborted());
+-  check_eq(inner->err, sec::backpressure_overflow);
+-  check(!source.has_observers());
+-  // Overflow discards the ignored child's queue even for a late subscriber.
+-  auto even = std::get<1>(outer->buf.back().data());
+-  auto late = make_auto_observer<int>();
+-  even.subscribe(late->as_observer());
+-  run_flows();
+-  check(late->buf.empty());
+-  check(late->aborted());
+-  check_eq(late->err, sec::backpressure_overflow);
+-}
+-
+-TEST("canceling a child during delivery allows a new group for its key") {
+-  auto source = caf::flow::multicaster<int>{coordinator()};
+-  auto groups = source.as_observable().group_by(parity, 2, 8);
+-  auto outer = make_passive_observer<tuple_t>();
+-  groups.subscribe(outer->as_observer());
+-  check(outer->request(3));
+-  run_flows();
+-  check(source.push(1));
+-  run_flows();
+-  require_eq(outer->buf.size(), 1u);
+-  auto odd = std::get<1>(outer->buf.front().data());
+-  auto first = make_auto_observer<int>();
+-  odd.take(1).subscribe(first->as_observer());
+-  run_flows();
+-  check_eq(first->buf, std::vector{1});
+-  check(first->completed());
+-  check(source.push(2));
+-  run_flows();
+-  check(source.push(3));
+-  run_flows();
+-  require_eq(outer->buf.size(), 3u);
+-  check_eq(std::get<0>(outer->buf[2].data()), 1);
+-  auto next = std::get<1>(outer->buf[2].data());
+-  auto next_out = make_auto_observer<int>();
+-  next.subscribe(next_out->as_observer());
+-  source.close();
+-  run_flows();
+-  check_eq(next_out->buf, std::vector{3});
+-  check(next_out->completed());
+-}
+-
+-TEST("a source terminal signal during key selection reaches the new child") {
+-  auto source
+-    = coordinator()->add_child(std::in_place_type<caf::flow::op::ucast<int>>);
+-  auto outer = make_passive_observer<tuple_t>();
+-  auto reason = error{};
+-  auto select = [&](int x) {
+-    if (reason.valid())
+-      source->abort(reason);
+-    else
+-      source->close();
+-    return x;
+-  };
+-  auto groups = caf::flow::observable<int>{source}.group_by(select);
+-  auto held = groups.subscribe(outer->as_observer());
+-  check(outer->request(1));
+-  run_flows();
+-  require_eq(source->demand(), 1u);
+-  SECTION("the source completes") {
+-    source->push(1);
+-  }
+-  SECTION("the source fails") {
+-    reason = make_error(sec::runtime_error);
+-    source->push(1);
++SCENARIO("group_by drains subscribed children before source termination") {
++  GIVEN("an unread even item and an odd child driving the source") {
++    auto source = int_source{coordinator()};
++    auto out = coordinator()->add_child(
++      std::in_place_type<terminal_observer<group_type>>);
++    auto groups = source.as_observable().group_by(parity, {0, 1});
++    auto sub = groups.subscribe(out->as_observer());
++    require(out->request(2));
++    run_flows();
++    require_eq(out->buf.size(), 2u);
++    auto even = caf::get<1>(out->buf.front());
++    auto odd = caf::get<1>(out->buf.back());
++    auto inner
++      = coordinator()->add_child(std::in_place_type<terminal_observer<int>>);
++    auto inner_sub = even.subscribe(inner->as_observer());
++    odd.subscribe(make_auto_observer<int>()->as_observer());
++    run_flows();
++    require(source.push(2));
++    run_flows();
++    auto check_terminal = [&](const error& reason) {
++      run_flows();
++      check(out->disposed_on_terminal);
++      check(sub.disposed());
++      check_eq(out->err, reason);
++      check(!inner_sub.disposed());
++      require(inner->request(1));
++      run_flows();
++      check_eq(inner->buf, std::vector{2});
++      check(inner->disposed_on_terminal);
++      check(inner_sub.disposed());
++      check_eq(inner->err, reason);
++    };
++    WHEN("the source completes") {
++      source.close();
++      THEN("the even child delivers its item before completion") {
++        check_terminal({});
++      }
++    }
++    WHEN("the source fails") {
++      auto reason = make_error(sec::runtime_error);
++      source.abort(reason);
++      THEN("the even child delivers its item before the error") {
++        check_terminal(reason);
++      }
++    }
+   }
+-  run_flows();
+-  require_eq(outer->buf.size(), 1u);
+-  check(held.disposed());
+-  check_eq(outer->completed(), reason.empty());
+-  check_eq(outer->aborted(), reason.valid());
+-  check_eq(outer->err, reason);
+-  auto child = std::get<1>(outer->buf.front().data());
+-  auto inner = make_passive_observer<int>();
+-  child.subscribe(inner->as_observer());
+-  run_flows();
+-  check(inner->subscribed());
+-  check(inner->buf.empty());
+-  check(inner->request(1));
+-  run_flows();
+-  check_eq(inner->buf, std::vector{1});
+-  check_eq(inner->completed(), reason.empty());
+-  check_eq(inner->aborted(), reason.valid());
+-  check_eq(inner->err, reason);
+-  inner->unsubscribe();
+-}
+-
+-TEST("canceling the outer subscription in the selector releases the item") {
+-  using item_type = std::shared_ptr<int>;
+-  using group_type = cow_tuple<int, caf::flow::observable<item_type>>;
+-  auto outer = make_passive_observer<group_type>();
+-  auto source = caf::flow::multicaster<item_type>{coordinator()};
+-  auto select = [&](const item_type& item) {
+-    outer->unsubscribe();
+-    return *item;
+-  };
+-  auto sub
+-    = source.as_observable().group_by(select).subscribe(outer->as_observer());
+-  check(outer->request(1));
+-  run_flows();
+-  auto item = std::make_shared<int>(1);
+-  auto weak = std::weak_ptr{item};
+-  require(source.push(item));
+-  item.reset();
+-  run_flows();
+-  check(sub.disposed());
+-  check(!source.has_observers());
+-  check(outer->idle());
+-  check(outer->buf.empty());
+-  check(weak.expired());
+-}
+-
+-TEST("canceling a child during direct delivery stops further pulls") {
+-  auto source = caf::flow::multicaster<int>{coordinator()};
+-  auto outer = make_passive_observer<tuple_t>();
+-  auto groups = source.as_observable().group_by(parity, 1, 2);
+-  groups.subscribe(outer->as_observer());
+-  check(outer->request(1));
+-  run_flows();
+-  require(source.push(1));
+-  run_flows();
+-  require_eq(outer->buf.size(), 1u);
+-  check_eq(source.demand(), 0u);
+-  auto odd = std::get<1>(outer->buf.front().data());
+-  auto first = make_auto_observer<int>();
+-  odd.take(2).subscribe(first->as_observer());
+-  run_flows();
+-  check_eq(first->buf, std::vector{1});
+-  require_eq(source.demand(), 1u);
+-  require(source.push(3));
+-  run_flows();
+-  check_eq(first->buf, std::vector({1, 3}));
+-  check(first->completed());
+-  check_eq(source.demand(), 0u);
+-  check(outer->request(1));
+-  run_flows();
+-  require(source.push(5));
+-  run_flows();
+-  require_eq(outer->buf.size(), 2u);
+-  check_eq(source.demand(), 0u);
+-  auto replacement = std::get<1>(outer->buf.back().data());
+-  auto second = make_passive_observer<int>();
+-  replacement.subscribe(second->as_observer());
+-  check(second->request(1));
+-  run_flows();
+-  check_eq(second->buf, std::vector{5});
+-  check_eq(source.demand(), 0u);
+-  source.close();
+-  run_flows();
+-  check(second->completed());
+-  check(outer->completed());
+-}
+-
+-TEST("an unpublished group counts toward the group limit") {
+-  auto source = caf::flow::multicaster<int>{coordinator()};
+-  auto outer = make_passive_observer<tuple_t>();
+-  auto groups = source.as_observable().group_by([](int x) { return x; }, 2, 2);
+-  groups.subscribe(outer->as_observer());
+-  check(outer->request(1));
+-  run_flows();
+-  require(source.push(1));
+-  run_flows();
+-  require_eq(outer->buf.size(), 1u);
+-  auto child = std::get<1>(outer->buf.front().data());
+-  auto inner = make_passive_observer<int>();
+-  child.subscribe(inner->as_observer());
+-  check(inner->request(2));
+-  run_flows();
+-  require(source.push(2));
+-  run_flows();
+-  check(outer->subscribed());
+-  check_eq(outer->buf.size(), 1u);
+-  require(source.push(3));
+-  run_flows();
+-  check_eq(inner->buf, std::vector{1});
+-  check_eq(outer->buf.size(), 1u);
+-  check_eq(outer->err, sec::backpressure_overflow);
+-  check_eq(inner->err, sec::backpressure_overflow);
+-  check(!source.has_observers());
+ }
+ 
+-} // WITH_FIXTURE(fixture)
++} // WITH_FIXTURE(test::fixture::flow)
+diff --git a/manual/core/DataFlows.rst b/manual/core/DataFlows.rst
+index af79624..2b57020 100644
+--- a/manual/core/DataFlows.rst
++++ b/manual/core/DataFlows.rst
+@@ -263,6 +263,49 @@ operator optionally takes an unsigned integer argument as second parameter.
+ 
+ .. image:: op/flat_map.svg
+ 
++Group By
++++++++++
++
++The ``group_by`` operator publishes a pair for each declared key, in the
++order given. Each pair contains the key and a single-subscriber observable.
++The keys must be distinct and the list must be nonempty.
++
++.. code-block:: C++
++
++   auto groups = source.group_by([](int x) { return x % 2; }, {0, 1});
++   groups.for_each([](const auto& entry) {
++     auto [key, items] = entry.data();
++     items.for_each([key](int x) {
++       std::cout << "Group " << key << " received " << x << '\n';
++     });
++   });
++
++For nonnegative integers, the example publishes the even group first,
++regardless of the input order. Publishing groups does not request items
++from the source. Each child receives only items that arrive after it
++subscribes.
++
++Suppose both children subscribe and only the odd child requests an item.
++If the source produces ``2, 4, 3``, the even child buffers ``2, 4`` and
++the odd child receives ``3``. The even child can now request one item and
++receive ``2`` without pulling from the source. If it then requests two
++items, it receives ``4`` and waits for the next even number.
++
++The operator requests one source item at a time while any child needs
++more items than it has buffered.
++
++An optional third argument limits the number of buffered items per child.
++It defaults to ``defaults::flow::buffer_size``. A zero limit, an empty key
++list or duplicate keys fail with ``sec::invalid_argument``. An undeclared
++key fails the flow with ``sec::no_such_key``. Exceeding the buffer limit
++fails it with ``sec::backpressure_overflow``. Both routing errors discard
++buffered items.
++
++The group stream stays open until the source terminates and all declared
++groups have been published. Subscribed children drain their buffers before
++reporting source completion or failure. Canceling a child closes its key.
++Canceling all children or the subscription to ``groups`` stops the source.
++
+ Head and Tail
+ +++++++++++++
+ 
