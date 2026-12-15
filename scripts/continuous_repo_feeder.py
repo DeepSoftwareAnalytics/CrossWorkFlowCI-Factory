@@ -130,31 +130,43 @@ def _fine_ge500_star_buckets() -> list[str]:
 
 
 def _gold_80_499_lang_queries(pushed_cutoff: str) -> list[tuple[str, str, str, int]]:
-    """Phase 0-GOLD: Ultra-high-yield 80..499* & >=500* per-language sweep (~35,000+ unseen high-CI fast repos)."""
+    """Phase 0-GOLD: Ultra-high-yield 80..199* per-language sweep + deep 200..499* slices (~35,000+ unseen high-CI fast repos)."""
     queries: list[tuple[str, str, str, int]] = []
-    # Page 1..4 across 499 down to 80 per fast language (4-star slices for Python/TS, 8-star for Go/JS/PHP/Ruby)
-    dense_slices: list[tuple[str, str]] = []
-    cur = 499
+    # 1) Untapped 199 down to 80 per fast language (8-star slices for Python/TS -> ~400-800 items/slice, 15-star for Go/JS/PHP/Ruby)
+    slices_80_199: list[tuple[str, str]] = []
+    cur = 199
     while cur >= 80:
-        lo4 = max(80, cur - 3)
+        lo8 = max(80, cur - 7)
         for lg in ("Python", "TypeScript"):
-            dense_slices.append((lg, f"{lo4}..{cur}"))
-        if (499 - cur) % 8 == 0:
-            lo8 = max(80, cur - 7)
+            slices_80_199.append((lg, f"{lo8}..{cur}"))
+        if (199 - cur) % 16 == 0:
+            lo16 = max(80, cur - 15)
             for lg in ("Go", "JavaScript", "PHP", "Ruby"):
-                dense_slices.append((lg, f"{lo8}..{cur}"))
-        cur = lo4 - 1
-    for pg in (1, 2, 3, 4):
-        for lg, st in dense_slices:
+                slices_80_199.append((lg, f"{lo16}..{cur}"))
+        cur = lo8 - 1
+    for pg in (1, 2, 3, 4, 5):
+        for lg, st in slices_80_199:
             q = f'language:"{lg}" stars:{st} size:100..180000 fork:false archived:false is:public pushed:>={pushed_cutoff}'
             queries.append((q, "updated", "desc", pg))
-    # Also sweep >=500* fine buckets per fast language (pages 1..4)
+    # 2) Deep 499 down to 200 per fast language (10-star slices, pages 1..5 + asc order to catch repos beyond earlier 25-star pg1..3)
+    slices_200_499: list[tuple[str, str]] = []
+    cur = 499
+    while cur >= 200:
+        lo10 = max(200, cur - 9)
+        for lg in FAST_LANGS:
+            slices_200_499.append((lg, f"{lo10}..{cur}"))
+        cur = lo10 - 1
+    for pg, od in ((1, "asc"), (2, "desc"), (3, "desc"), (4, "desc"), (1, "desc")):
+        for lg, st in slices_200_499:
+            q = f'language:"{lg}" stars:{st} size:100..180000 fork:false archived:false is:public pushed:>={pushed_cutoff}'
+            queries.append((q, "updated", od, pg))
+    # 3) >=500* fine buckets per fast language (asc + pages 2..4)
     ge500 = _fine_ge500_star_buckets()
-    for pg in (1, 2, 3, 4):
+    for pg, od in ((1, "asc"), (2, "desc"), (3, "desc"), (4, "desc")):
         for st in ge500:
             for lg in FAST_LANGS:
                 q = f'language:"{lg}" stars:{st} size:100..180000 fork:false archived:false is:public pushed:>={pushed_cutoff}'
-                queries.append((q, "updated", "desc", pg))
+                queries.append((q, "updated", od, pg))
     return queries
 
 
