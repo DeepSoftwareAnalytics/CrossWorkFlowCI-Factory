@@ -25,29 +25,32 @@ from pathlib import Path
 sys.path.insert(0, "/mnt/sdc/home/huangy956/CrossWorkFlowCI-Factory-publish")
 os.environ["HARDCI_SHARD_TOTAL"] = "2"
 os.environ["HARDCI_SHARD_INDEX"] = "0"
-from cwci import core, packager
+from cwci import auditor, core, packager
 
 STATE_205 = Path("/var/tmp/huangy956-cwci-state")
 FEEDER_STATE_P = STATE_205 / "repo_feeder_cursor.json"
 MIN_ZERO_COV = 6000
-POLL_SEC = 20
+POLL_SEC = 18
 
 STAR_BUCKETS = [
-    "500..545", "546..595", "596..655", "656..725", "726..810", "811..900", "901..999",
-    "1000..1150", "1151..1330", "1331..1550", "1551..1850", "1851..2250", "2251..2800",
-    "2801..3600", "3601..4800", "4801..6800", "6801..10000", "10001..16000", "16001..28000",
-    "28001..75000",
+    "500..518", "519..538", "539..560", "561..584", "585..610", "611..638", "639..668",
+    "669..700", "701..735", "736..772", "773..812", "813..855", "856..900", "901..948", "949..999",
+    "1000..1060", "1061..1125", "1126..1195", "1196..1275", "1276..1365", "1366..1465",
+    "1466..1580", "1581..1710", "1711..1860", "1861..2030", "2031..2220", "2221..2440",
+    "2441..2700", "2701..3000", "3001..3350", "3351..3750", "3751..4250", "4251..4850",
+    "4851..5600", "5601..6500", "6501..7600", "7601..9000", "9001..11000", "11001..14000",
+    "14001..19000", "19001..28000", "28001..75000",
 ]
-# 100% pure fast-buildable high-conversion languages first (no Rust/C++ heavy compile clogging fast slots!)
-FAST_LANGS = ["Python", "Go", "TypeScript", "JavaScript", "PHP", "Ruby"]
+# 100% pure fast-buildable high-conversion languages first (no Rust/C++/JVM heavy compile clogging fast slots!)
+FAST_LANGS = ["Python", "Go", "TypeScript", "JavaScript", "PHP", "Ruby", "C", "Shell", "Elixir"]
 SORTS = [("updated", "desc"), ("stars", "desc"), ("stars", "asc"), ("updated", "asc")]
 
 
 def build_all_queries() -> list[tuple[str, str, str, int]]:
     pushed_cutoff = (datetime.now(timezone.utc).date() - timedelta(days=90)).isoformat()
     out: list[tuple[str, str, str, int]] = []
-    # Pages 1..3 first across fine star buckets so every query returns ~100 fresh active fast repos
-    for page in (1, 2, 3, 4, 5):
+    # Pages 1..2 across 42 ultra-fine star buckets: zero empty page-4/5 waste and zero 1000-cap truncation!
+    for page in (1, 2):
         for sort_by, order in SORTS:
             for st in STAR_BUCKETS:
                 for lg in FAST_LANGS:
@@ -164,10 +167,9 @@ def run_cycle(*, force: bool = False) -> None:
 
     fstate = json.loads(FEEDER_STATE_P.read_text()) if FEEDER_STATE_P.is_file() else {"q_cursor": 0}
     q_cur = int(fstate.get("q_cursor") or 0) % len(ALL_QUERIES)
-    batch_size = min(len(toks) * 4, 108)
+    # Pace Search API at 27 queries / 18s across max_workers=3 so single static proxy IP never hits GitHub 403 burst limit!
+    batch_size = min(len(toks), 27)
     batch = [ALL_QUERIES[(q_cur + i) % len(ALL_QUERIES)] for i in range(batch_size)]
-    fstate["q_cursor"] = (q_cur + batch_size) % len(ALL_QUERIES)
-    FEEDER_STATE_P.write_text(json.dumps(fstate))
 
     def fetch_one(ix_item):
         ix, (q, sb, od, pg) = ix_item
@@ -177,16 +179,26 @@ def run_cycle(*, force: bool = False) -> None:
             + urllib.parse.quote(q)
             + f"&sort={sb}&order={od}&per_page=100&page={pg}"
         )
-        try:
-            return gh_get(url, tok).get("items") or []
-        except Exception:
-            return []
+        time.sleep(0.25 * (ix % 3))
+        for attempt in range(2):
+            try:
+                return True, (gh_get(url, tok).get("items") or [])
+            except Exception as exc:
+                if "403" in str(exc) and attempt == 0:
+                    time.sleep(2.5)
+                    tok = toks[(ix + 7) % len(toks)]
+                    continue
+                return False, []
+        return False, []
 
     s0_items: list[tuple[str, dict]] = []
     s1_items: list[tuple[str, dict]] = []
     seen = set(cov_seen)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(18, len(toks) * 2)) as ex:
-        for items in ex.map(fetch_one, enumerate(batch)):
+    ok_cnt = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+        for ok, items in ex.map(fetch_one, enumerate(batch)):
+            if ok:
+                ok_cnt += 1
             for it in items:
                 fn = str(it.get("full_name") or "").strip()
                 k = fn.casefold()
@@ -199,6 +211,7 @@ def run_cycle(*, force: bool = False) -> None:
                     or it.get("disabled")
                     or k in seen
                     or packager._is_heavy_compile_repo(fn)
+                    or auditor.HEAVY_GUI_ELECTRON_TRAP_RE.search(fn)
                     or int(it.get("size") or 0) > 200000
                 ):
                     continue
@@ -279,7 +292,10 @@ def run_cycle(*, force: bool = False) -> None:
         )
         subprocess.run(["ssh", "-o", "ConnectTimeout=8", "jiangty9@172.16.108.236", remote_apply], timeout=35, check=False)
 
-    print(f"[repofeeder {ts}] topped up +{len(s0_items)} (205 Shard 0/2) and +{len(s1_items)} (236 Shard 1/2) >=1000* metadata-cached repos!", flush=True)
+    if ok_cnt > 0:
+        fstate["q_cursor"] = (q_cur + batch_size) % len(ALL_QUERIES)
+        FEEDER_STATE_P.write_text(json.dumps(fstate))
+    print(f"[repofeeder {ts}] ok_queries={ok_cnt}/{batch_size} topped up +{len(s0_items)} (205 Shard 0/2) and +{len(s1_items)} (236 Shard 1/2) >=500* fast repos!", flush=True)
 
 
 def main() -> None:
