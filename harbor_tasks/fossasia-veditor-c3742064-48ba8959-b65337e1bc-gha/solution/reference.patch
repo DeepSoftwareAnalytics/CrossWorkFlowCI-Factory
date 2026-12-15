@@ -1,0 +1,1371 @@
+diff --git a/app/pipeline/detect.py b/app/pipeline/detect.py
+index 0903e87..cac8ed2 100644
+--- a/app/pipeline/detect.py
++++ b/app/pipeline/detect.py
+@@ -5,12 +5,24 @@ from __future__ import annotations
+ from dataclasses import dataclass
+ from datetime import UTC, datetime, timedelta
+ from pathlib import Path
++from typing import Any
+ 
+ import av
+ from av.error import FFmpegError
+ 
+ 
+ DETECT_DURATION_TOLERANCE_SECONDS = 300.0
++MAX_UNSCHEDULED_DURATION_SECONDS = 14400.0  # 4 hours
++
++
++def compute_max_allowed_duration(scheduled_duration: float) -> float:
++    """Compute the maximum allowed recording duration for a single talk.
++
++    Enforces no minimum duration, but applies a dynamic ceiling:
++    at least double the scheduled duration, or scheduled duration + 30 minutes (1800s),
++    with a minimum floor of 45 minutes (2700s).
++    """
++    return max(2.0 * scheduled_duration, scheduled_duration + 1800.0, 2700.0)
+ 
+ 
+ @dataclass(frozen=True)
+@@ -24,8 +36,8 @@ class DetectResult:
+ 
+ def detect(
+     file_path: Path,
+-    scheduled_start: datetime,
+-    scheduled_end: datetime,
++    scheduled_start: datetime | None = None,
++    scheduled_end: datetime | None = None,
+     tolerance_seconds: float = DETECT_DURATION_TOLERANCE_SECONDS,
+     is_room_recording: bool = False,
+ ) -> DetectResult:
+@@ -69,6 +81,15 @@ def detect(
+             reason='missing video stream',
+         )
+ 
++    if scheduled_start is None or scheduled_end is None:
++        return DetectResult(
++            passed=True,
++            actual_duration_seconds=actual_duration,
++            has_video=has_video,
++            has_audio=has_audio,
++            reason=None,
++        )
++
+     scheduled_duration = (scheduled_end - scheduled_start).total_seconds()
+     duration_delta = abs(actual_duration - scheduled_duration)
+     if not is_room_recording and duration_delta > tolerance_seconds:
+@@ -116,7 +137,7 @@ def container_duration_seconds(container: av.container.InputContainer) -> float
+     return max(stream_durations) if stream_durations else None
+ 
+ 
+-def container_creation_time(container) -> datetime | None:
++def container_creation_time(container: av.container.InputContainer) -> datetime | None:
+     """Extract creation_time from container or video stream metadata."""
+     c_time = container.metadata.get('creation_time')
+     if not c_time and container.streams.video:
+@@ -140,7 +161,7 @@ class TalkMatch:
+ 
+ 
+ def match_talks_to_recording(
+-    talks,
++    talks: list[Any],
+     rec_start: datetime,
+     rec_duration_seconds: float,
+     min_overlap_fraction: float = 0.5,
+diff --git a/app/routes/studio.py b/app/routes/studio.py
+index cf0c354..f078d08 100644
+--- a/app/routes/studio.py
++++ b/app/routes/studio.py
+@@ -987,17 +987,44 @@ def studio(
+ 
+     preview_urls = [a['url'] for a in media_assets]
+ 
+-    is_other_organizer_talk = bool(
+-        user
+-        and user.role == AuthRole.ADMIN
+-        and (not talk.event or talk.event.created_by_user_id != user.id)
++    is_speaker = (
++        (
++            sso_user.role == AuthRole.SPEAKER
++            or bool(
++                talk.speaker_email
++                and sso_user.email
++                and talk.speaker_email.lower() == sso_user.email.lower()
++            )
++        )
++        if sso_user
++        else (
++            (user is not None and user.role == AuthRole.SPEAKER)
++            or bool(
++                talk.speaker_email
++                and user is not None
++                and user.email
++                and talk.speaker_email.lower() == user.email.lower()
++            )
++        )
+     )
+ 
+-    is_from_admin = bool(
+-        user
+-        and user.role == AuthRole.ADMIN
+-        and (request.query_params.get('from') == 'admin' or is_other_organizer_talk)
+-    )
++    if hasattr(request, 'state'):
++        request.state.is_speaker = is_speaker
++
++    if is_speaker:
++        is_other_organizer_talk = False
++        is_from_admin = False
++    else:
++        is_other_organizer_talk = bool(
++            user
++            and user.role == AuthRole.ADMIN
++            and (not talk.event or talk.event.created_by_user_id != user.id)
++        )
++        is_from_admin = bool(
++            user
++            and user.role == AuthRole.ADMIN
++            and (request.query_params.get('from') == 'admin' or is_other_organizer_talk)
++        )
+ 
+     back_url = (
+         (f'/admin/events/{talk.event_id}' if talk.event_id else '/admin/events')
+@@ -1016,26 +1043,7 @@ def studio(
+             'final_asset': final_asset,
+             'preview_urls': preview_urls,
+             'all_statuses': ALL_STATUSES,
+-            'is_speaker': (
+-                (
+-                    sso_user.role == AuthRole.SPEAKER
+-                    or bool(
+-                        talk.speaker_email
+-                        and sso_user.email
+-                        and talk.speaker_email.lower() == sso_user.email.lower()
+-                    )
+-                )
+-                if sso_user
+-                else (
+-                    (user is not None and user.role == AuthRole.SPEAKER)
+-                    or bool(
+-                        talk.speaker_email
+-                        and user is not None
+-                        and user.email
+-                        and talk.speaker_email.lower() == user.email.lower()
+-                    )
+-                )
+-            ),
++            'is_speaker': is_speaker,
+             'is_other_organizer_talk': is_other_organizer_talk,
+             'is_from_admin': is_from_admin,
+             'back_url': back_url,
+@@ -1438,7 +1446,7 @@ def get_recording_studio(
+     recording_id: int,
+     request: Request,
+     db: Annotated[Session, Depends(get_db)],
+-):
++) -> Response:
+     """Centralised recording studio page — review video, select talks, approve + handoff."""
+     user = _get_authenticated_user_from_cookie(request, db)
+     if not user:
+@@ -1518,7 +1526,7 @@ def stream_recording_video(
+     request: Request,
+     db: Annotated[Session, Depends(get_db)],
+     storage: Annotated[StorageBackend, Depends(get_storage_backend)],
+-):
++) -> Response:
+     """Stream recording video for HTML5 playback."""
+     recording, _ = _authorize_studio_recording(recording_id, request, db)
+ 
+@@ -1558,7 +1566,7 @@ def upload_recording_bumper_file(
+     db: Annotated[Session, Depends(get_db)],
+     file: Annotated[UploadFile, File()],
+     kind: Annotated[str, Form()] = 'intro',
+-):
++) -> dict[str, str]:
+     """Upload a custom bumper file for this recording session."""
+     _authorize_studio_recording(recording_id, request, db)
+     if kind not in ('intro', 'outro'):
+@@ -1608,7 +1616,7 @@ def bulk_approve_recording(
+     request: Request,
+     db: Annotated[Session, Depends(get_db)],
+     storage: Annotated[StorageBackend, Depends(get_storage_backend)],
+-):
++) -> dict[str, object]:
+     """Approve recording, set cut bounds, configure bumpers, and handoff to speakers in one go."""
+     from app.pipeline.detect import match_talks_to_recording
+     from app.states import TRANSITIONS, advance
+@@ -1726,7 +1734,7 @@ def bulk_approve_recording(
+             'pending_bounds',
+         ]:
+             if talk.status in TRANSITIONS and step in TRANSITIONS[talk.status]:
+-                advance(talk, step)
++                advance(talk, TalkStatus(step))
+ 
+         if payload.handoff:
+             talk.handed_off_at = now
+@@ -1770,7 +1778,7 @@ def reject_recording(
+     recording_id: int,
+     request: Request,
+     db: Annotated[Session, Depends(get_db)],
+-):
++) -> dict[str, object]:
+     """Mark recording as rejected."""
+     recording, _ = _authorize_studio_recording(recording_id, request, db)
+     recording.status = 'rejected'
+diff --git a/app/routes/talks.py b/app/routes/talks.py
+index 32cef2d..b8099b9 100644
+--- a/app/routes/talks.py
++++ b/app/routes/talks.py
+@@ -2256,7 +2256,7 @@ async def attach_room_recording(
+         except (OSError, RedisError, RuntimeError) as exc:
+             logger.error('Failed to enqueue room URL ingest job: %s', exc)
+             for talk in eligible_talks:
+-                talk.status = prev_statuses.get(talk.id, 'waiting_for_files')
++                talk.status = prev_statuses.get(talk.id, TalkStatus.WAITING_FILES)
+             room_rec.status = 'broken'
+             db.commit()
+             raise HTTPException(
+diff --git a/app/tasks.py b/app/tasks.py
+index 8cf5b1b..63a1684 100644
+--- a/app/tasks.py
++++ b/app/tasks.py
+@@ -47,6 +47,8 @@ from .pipeline.concat import concat, concat_segments
+ from .pipeline.cut import CutStrategy, cut
+ from .pipeline.detect import (
+     DETECT_DURATION_TOLERANCE_SECONDS,
++    MAX_UNSCHEDULED_DURATION_SECONDS,
++    compute_max_allowed_duration,
+     container_duration_seconds,
+     detect,
+ )
+@@ -560,9 +562,9 @@ def job_ingest_room_url(
+                 if job:
+                     job.status = JobStatus.FAILED
+                     job.updated_at = datetime.now(UTC)
+-                talk = db.get(Talk, tid)
+-                if talk and talk.status == TalkStatus.DETECTING:
+-                    talk.status = TalkStatus.BROKEN
++                db_talk = db.get(Talk, tid)
++                if db_talk and db_talk.status == TalkStatus.DETECTING:
++                    db_talk.status = TalkStatus.BROKEN
+             if recording_id:
+                 rec = db.get(RoomRecording, recording_id)
+                 if rec and rec.status == 'pending_analysis':
+@@ -631,7 +633,47 @@ def job_detect(
+             **detect_kwargs,
+         )
+         if not result.passed:
+-            raise ValueError(f'Detection failed: {result.reason}')
++            is_duration_mismatch = (
++                result.has_video
++                and result.actual_duration_seconds > 0
++                and 'duration' in (result.reason or '')
++            )
++            if is_duration_mismatch:
++                if (
++                    not is_room_recording
++                    and scheduled_start is not None
++                    and scheduled_end is not None
++                ):
++                    sched_dur = max(
++                        0.0,
++                        (scheduled_end - scheduled_start).total_seconds(),
++                    )
++                    max_allowed = compute_max_allowed_duration(sched_dur)
++                    if result.actual_duration_seconds > max_allowed:
++                        raise ValueError(
++                            f'Recording duration ({result.actual_duration_seconds:.1f}s) significantly exceeds '
++                            f'the scheduled session duration ({sched_dur:.1f}s, maximum allowed: {max_allowed:.1f}s). '
++                            'If this is a multi-talk room recording, attach it as a Room Recording instead.'
++                        )
++                elif not is_room_recording and (
++                    scheduled_start is None or scheduled_end is None
++                ):
++                    if (
++                        result.actual_duration_seconds
++                        > MAX_UNSCHEDULED_DURATION_SECONDS
++                    ):
++                        raise ValueError(
++                            f'Recording duration ({result.actual_duration_seconds:.1f}s) exceeds the maximum allowed '
++                            f'limit of 4 hours ({MAX_UNSCHEDULED_DURATION_SECONDS:.1f}s) for unscheduled talks.'
++                        )
++
++                logger.warning(
++                    'Talk %s recording duration differs from schedule (%s); accepting valid media file',
++                    talk_id,
++                    result.reason,
++                )
++            else:
++                raise ValueError(f'Detection failed: {result.reason}')
+ 
+         with new_session() as db:
+             talk = db.get(Talk, talk_id)
+@@ -670,7 +712,6 @@ def job_detect(
+                 talk.cut_start = None
+                 talk.cut_end = None
+                 talk.cut_segments = None
+-
+             # Seed cut bounds from schedule offsets when not already set by user.
+             # ponytail: only seeds when both are None; user edits are always preserved.
+             if (
+diff --git a/app/ui/static/css/app.css b/app/ui/static/css/app.css
+index a4844d0..451e39b 100644
+--- a/app/ui/static/css/app.css
++++ b/app/ui/static/css/app.css
+@@ -202,6 +202,11 @@ a:hover { color: var(--v-primary-hover); }
+   transition: margin-left 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+ }
+ 
++/* ── No Sidebar (e.g. login/signup) ──────────────────────────── */
++.app-shell:not(:has(.sidebar)) .main-content {
++  margin-left: 0;
++}
++
+ /* ── Sidebar Collapsed State ─────────────────────────────────── */
+ html[data-sidebar="collapsed"] .sidebar {
+   transform: translateX(-100%);
+diff --git a/app/ui/static/js/studio.js b/app/ui/static/js/studio.js
+index 47ef77d..3494562 100644
+--- a/app/ui/static/js/studio.js
++++ b/app/ui/static/js/studio.js
+@@ -1465,6 +1465,49 @@ window.handleVideoFileUpload = async function(e, talkId) {
+   const file = e.target.files ? e.target.files[0] : (e.dataTransfer ? e.dataTransfer.files[0] : null);
+   if (!file) return;
+ 
++  // Pre-flight check: validate video duration against talk schedule ceiling before starting multi-GB upload
++  const shell = document.querySelector('.studio-shell');
++  const talkStartStr = shell?.dataset?.talkStart;
++  const talkEndStr = shell?.dataset?.talkEnd;
++  if (talkStartStr && talkEndStr) {
++    const talkStart = new Date(talkStartStr);
++    const talkEnd = new Date(talkEndStr);
++    const scheduledDuration = (talkEnd - talkStart) / 1000;
++    if (scheduledDuration > 0) {
++      const maxAllowed = Math.max(2.0 * scheduledDuration, scheduledDuration + 1800, 2700);
++      try {
++        const measuredDuration = await new Promise((resolve) => {
++          const video = document.createElement('video');
++          video.preload = 'metadata';
++          const objUrl = URL.createObjectURL(file);
++          video.src = objUrl;
++          video.onloadedmetadata = () => {
++            URL.revokeObjectURL(objUrl);
++            resolve(video.duration);
++          };
++          video.onerror = () => {
++            URL.revokeObjectURL(objUrl);
++            resolve(null);
++          };
++        });
++        if (Number.isFinite(measuredDuration) && measuredDuration > maxAllowed) {
++          const fmt = (s) => {
++            const h = Math.floor(s / 3600);
++            const m = Math.floor((s % 3600) / 60);
++            const sec = Math.floor(s % 60);
++            return h > 0 ? `${h}h ${m}m ${sec}s` : `${m}m ${sec}s`;
++          };
++          await Modal.alert({
++            title: 'Video Exceeds Allowed Duration',
++            message: `The selected video duration (${fmt(measuredDuration)}) significantly exceeds the scheduled session length (${fmt(scheduledDuration)}, maximum allowed: ${fmt(maxAllowed)}).\n\nIf this is a continuous multi-talk room recording, please attach it via "Attach Room Recording" instead of uploading directly to a single talk.`,
++            variant: 'warning',
++          });
++          return;
++        }
++      } catch (_) {}
++    }
++  }
++
+   const progressWrap = document.getElementById('upload-progress-wrap');
+   const progressText = document.getElementById('upload-progress-text');
+   const browseBtn = document.getElementById('btn-browse-file');
+diff --git a/app/ui/templates/base.html.jinja b/app/ui/templates/base.html.jinja
+index bfc26b5..7b6ebfb 100644
+--- a/app/ui/templates/base.html.jinja
++++ b/app/ui/templates/base.html.jinja
+@@ -22,6 +22,7 @@
+   <!-- ── Full-Width Fixed Topbar ──────────────────────────────── -->
+   <header class="topbar" id="app-topbar">
+     <div class="topbar-left">
++      {% if self.sidebar() | trim %}
+       <button type="button" class="btn btn-ghost btn-sm sidebar-toggle-btn" id="sidebar-toggle-btn" title="Toggle sidebar" aria-label="Toggle sidebar" aria-expanded="true" aria-controls="app-sidebar">
+         <svg width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+           <line x1="3" y1="12" x2="21" y2="12"/>
+@@ -29,6 +30,7 @@
+           <line x1="3" y1="18" x2="21" y2="18"/>
+         </svg>
+       </button>
++      {% endif %}
+       <a href="/studio" class="topbar-brand" id="topbar-brand-link">
+         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+           <polygon points="5 3 19 12 5 21 5 3"/>
+diff --git a/app/ui/templates/forgot_password.html.jinja b/app/ui/templates/forgot_password.html.jinja
+index 29aa048..3a43bc8 100644
+--- a/app/ui/templates/forgot_password.html.jinja
++++ b/app/ui/templates/forgot_password.html.jinja
+@@ -8,6 +8,8 @@
+   <span class="current">Forgot Password</span>
+ {% endblock %}
+ 
++{% block sidebar %}{% endblock %}
++
+ {% block extra_head %}
+ <link rel="stylesheet" href="/static/css/auth.css">
+ {% endblock %}
+diff --git a/app/ui/templates/login.html.jinja b/app/ui/templates/login.html.jinja
+index 03c3720..01171ce 100644
+--- a/app/ui/templates/login.html.jinja
++++ b/app/ui/templates/login.html.jinja
+@@ -6,6 +6,8 @@
+   <span class="current">Sign In</span>
+ {% endblock %}
+ 
++{% block sidebar %}{% endblock %}
++
+ {% block extra_head %}
+ <link rel="stylesheet" href="/static/css/auth.css">
+ {% endblock %}
+diff --git a/app/ui/templates/reset_password.html.jinja b/app/ui/templates/reset_password.html.jinja
+index 4338a12..b22e015 100644
+--- a/app/ui/templates/reset_password.html.jinja
++++ b/app/ui/templates/reset_password.html.jinja
+@@ -8,6 +8,8 @@
+   <span class="current">Set New Password</span>
+ {% endblock %}
+ 
++{% block sidebar %}{% endblock %}
++
+ {% block extra_head %}
+ <link rel="stylesheet" href="/static/css/auth.css">
+ {% endblock %}
+diff --git a/app/ui/templates/reset_password_error.html.jinja b/app/ui/templates/reset_password_error.html.jinja
+index 942e19e..af7c7a6 100644
+--- a/app/ui/templates/reset_password_error.html.jinja
++++ b/app/ui/templates/reset_password_error.html.jinja
+@@ -8,6 +8,8 @@
+   <span class="current">Reset Failed</span>
+ {% endblock %}
+ 
++{% block sidebar %}{% endblock %}
++
+ {% block extra_head %}
+ <link rel="stylesheet" href="/static/css/auth.css">
+ {% endblock %}
+diff --git a/app/ui/templates/signup.html.jinja b/app/ui/templates/signup.html.jinja
+index c753246..6fb8b21 100644
+--- a/app/ui/templates/signup.html.jinja
++++ b/app/ui/templates/signup.html.jinja
+@@ -6,6 +6,8 @@
+   <span class="current">Create Account</span>
+ {% endblock %}
+ 
++{% block sidebar %}{% endblock %}
++
+ {% block extra_head %}
+ <link rel="stylesheet" href="/static/css/auth.css">
+ {% endblock %}
+diff --git a/app/ui/templates/verify_email_confirm.html.jinja b/app/ui/templates/verify_email_confirm.html.jinja
+index f0c5005..ea23ae9 100644
+--- a/app/ui/templates/verify_email_confirm.html.jinja
++++ b/app/ui/templates/verify_email_confirm.html.jinja
+@@ -6,6 +6,8 @@
+   <span class="current">Verify Email</span>
+ {% endblock %}
+ 
++{% block sidebar %}{% endblock %}
++
+ {% block extra_head %}
+ <link rel="stylesheet" href="/static/css/auth.css">
+ {% endblock %}
+diff --git a/app/ui/templates/verify_email_error.html.jinja b/app/ui/templates/verify_email_error.html.jinja
+index 9b644db..c1ab421 100644
+--- a/app/ui/templates/verify_email_error.html.jinja
++++ b/app/ui/templates/verify_email_error.html.jinja
+@@ -6,6 +6,8 @@
+   <span class="current">Verification Failed</span>
+ {% endblock %}
+ 
++{% block sidebar %}{% endblock %}
++
+ {% block extra_head %}
+ <link rel="stylesheet" href="/static/css/auth.css">
+ {% endblock %}
+diff --git a/app/ui/templates/verify_email_pending.html.jinja b/app/ui/templates/verify_email_pending.html.jinja
+index ee7fd08..ab13b01 100644
+--- a/app/ui/templates/verify_email_pending.html.jinja
++++ b/app/ui/templates/verify_email_pending.html.jinja
+@@ -6,6 +6,8 @@
+   <span class="current">Verify Email</span>
+ {% endblock %}
+ 
++{% block sidebar %}{% endblock %}
++
+ {% block extra_head %}
+ <link rel="stylesheet" href="/static/css/auth.css">
+ {% endblock %}
+diff --git a/app/ui/templates/verify_email_resend.html.jinja b/app/ui/templates/verify_email_resend.html.jinja
+index 1e6d2c5..bd560d1 100644
+--- a/app/ui/templates/verify_email_resend.html.jinja
++++ b/app/ui/templates/verify_email_resend.html.jinja
+@@ -6,6 +6,8 @@
+   <span class="current">Resend Verification</span>
+ {% endblock %}
+ 
++{% block sidebar %}{% endblock %}
++
+ {% block extra_head %}
+ <link rel="stylesheet" href="/static/css/auth.css">
+ {% endblock %}
+diff --git a/app/ui/templating.py b/app/ui/templating.py
+index 2d15c2f..2e649d2 100644
+--- a/app/ui/templating.py
++++ b/app/ui/templating.py
+@@ -125,11 +125,13 @@ def auth_context_processor(request: Request) -> dict[str, Any]:
+         if hasattr(request, 'state'):
+             request.state.user = user
+ 
+-    is_speaker = (
+-        not user
+-        or getattr(user, 'role', None) not in [AuthRole.ORGANIZER, AuthRole.ADMIN]
+-        or getattr(user, 'role', None) == AuthRole.SPEAKER
+-    )
++    is_speaker = getattr(getattr(request, 'state', None), 'is_speaker', None)
++    if is_speaker is None:
++        is_speaker = (
++            not user
++            or getattr(user, 'role', None) not in [AuthRole.ORGANIZER, AuthRole.ADMIN]
++            or getattr(user, 'role', None) == AuthRole.SPEAKER
++        )
+     return {
+         'user': user,
+         'is_speaker': is_speaker,
+diff --git a/migrations/versions/0025_add_room_recordings.py b/migrations/versions/0026_add_room_recordings.py
+similarity index 96%
+rename from migrations/versions/0025_add_room_recordings.py
+rename to migrations/versions/0026_add_room_recordings.py
+index 241aa79..5252b8b 100644
+--- a/migrations/versions/0025_add_room_recordings.py
++++ b/migrations/versions/0026_add_room_recordings.py
+@@ -1,14 +1,14 @@
+ """Add room_recordings table and talk foreign key.
+ 
+-Revision ID: 0025
+-Revises: 0024
++Revision ID: 0026
++Revises: 0025
+ """
+ 
+ import sqlalchemy as sa
+ from alembic import op
+ 
+-revision = "0025"
+-down_revision = "0024"
++revision = "0026"
++down_revision = "0025"
+ branch_labels = None
+ depends_on = None
+ 
+diff --git a/tests/pipeline/test_detect.py b/tests/pipeline/test_detect.py
+index c61416d..f15738e 100644
+--- a/tests/pipeline/test_detect.py
++++ b/tests/pipeline/test_detect.py
+@@ -1,7 +1,11 @@
+ from datetime import UTC, datetime, timedelta
+ from pathlib import Path
+ 
+-from app.pipeline.detect import DETECT_DURATION_TOLERANCE_SECONDS, detect
++from app.pipeline.detect import (
++    DETECT_DURATION_TOLERANCE_SECONDS,
++    compute_max_allowed_duration,
++    detect,
++)
+ 
+ from ..conftest import (
+     generate_clip,
+@@ -170,3 +174,26 @@ def test_detect_fails_empty_file(tmp_path: Path) -> None:
+     assert not result.has_audio
+     assert result.reason is not None
+     assert 'file is empty' in result.reason
++
++
++def test_detect_passes_when_schedule_bounds_none(tmp_path: Path) -> None:
++    clip = generate_clip(5, output_dir=tmp_path)
++    result = detect(clip, scheduled_start=None, scheduled_end=None)
++    assert result.passed
++    assert result.actual_duration_seconds > 0
++    assert result.has_video
++    assert result.reason is None
++
++
++def test_compute_max_allowed_duration() -> None:
++    # 5-minute lightning talk (300s): hits 45-minute (2700s) floor
++    assert compute_max_allowed_duration(300.0) == 2700.0
++
++    # 20-minute talk (1200s): 1200 + 1800 = 3000s (50m) > 2400s (2x)
++    assert compute_max_allowed_duration(1200.0) == 3000.0
++
++    # 40-minute talk (2400s): 2 * 2400 = 4800s (80m)
++    assert compute_max_allowed_duration(2400.0) == 4800.0
++
++    # 3-hour tutorial (10800s): 2 * 10800 = 21600s (6h)
++    assert compute_max_allowed_duration(10800.0) == 21600.0
+diff --git a/tests/test_auth_routes.py b/tests/test_auth_routes.py
+index 4b50863..e6a08ba 100644
+--- a/tests/test_auth_routes.py
++++ b/tests/test_auth_routes.py
+@@ -194,6 +194,23 @@ def test_get_signup_already_authenticated(
+     assert res_unsafe.headers['location'] == '/studio'
+ 
+ 
++@pytest.mark.parametrize(
++    'path',
++    [
++        '/forgot-password',
++        '/reset-password',
++        '/verify-email',
++        '/verify-email/pending',
++        '/verify-email/resend',
++    ],
++)
++def test_auth_pages_hide_sidebar(client: TestClient, path: str) -> None:
++    response = client.get(path)
++    assert 'class="auth-container"' in response.text
++    assert 'id="app-sidebar"' not in response.text
++    assert 'id="sidebar-toggle-btn"' not in response.text
++
++
+ def test_post_signup_validation_errors(client: TestClient) -> None:
+     # Invalid email regex
+     res = client.post(
+diff --git a/tests/test_recording_studio.py b/tests/test_recording_studio.py
+index a962968..69c7dc4 100644
+--- a/tests/test_recording_studio.py
++++ b/tests/test_recording_studio.py
+@@ -1,4 +1,7 @@
++from collections.abc import Generator
+ from datetime import UTC, datetime
++from pathlib import Path
++from typing import Any
+ from unittest.mock import patch
+ 
+ import pytest
+@@ -11,22 +14,22 @@ from app.pipeline.detect import match_talks_to_recording
+ from app.security import create_session_token
+ 
+ 
+-@pytest.fixture(scope="module", autouse=True)
+-def setup_database():
++@pytest.fixture(scope='module', autouse=True)
++def setup_database() -> Generator[None]:
+     Base.metadata.create_all(bind=engine)
+     yield
+ 
+ 
+ @pytest.fixture
+-def client():
++def client() -> TestClient:
+     return TestClient(app)
+ 
+ 
+ @pytest.fixture
+-def temp_storage(tmp_path):
++def temp_storage(tmp_path: Path) -> Generator[Any]:
+     from app.storage import LocalDiskBackend, get_storage_backend
+ 
+-    storage = LocalDiskBackend(tmp_path / "test_storage")
++    storage = LocalDiskBackend(tmp_path / 'test_storage')
+     app.dependency_overrides[get_storage_backend] = lambda: storage
+     try:
+         yield storage
+@@ -41,7 +44,7 @@ class DummyTalk:
+         self.end = end
+ 
+ 
+-def test_match_talks_to_recording_pre_event_trimming():
++def test_match_talks_to_recording_pre_event_trimming() -> None:
+     """If recording starts at 08:30 and talk starts at 09:00, cut_start_offset is 1800s."""
+     rec_start = datetime(2026, 10, 30, 8, 30, tzinfo=UTC)
+     rec_duration = 5 * 3600  # 5 hours -> until 13:30
+@@ -63,7 +66,7 @@ def test_match_talks_to_recording_pre_event_trimming():
+     assert m.overlap_fraction == 1.0
+ 
+ 
+-def test_match_talks_to_recording_filters_outside_sessions():
++def test_match_talks_to_recording_filters_outside_sessions() -> None:
+     """Sessions outside the video window (e.g. afternoon when morning video is uploaded) are excluded."""
+     rec_start = datetime(2026, 10, 30, 9, 0, tzinfo=UTC)
+     rec_duration = 5 * 3600  # 9:00 AM to 2:00 PM (14:00)
+@@ -88,7 +91,7 @@ def test_match_talks_to_recording_filters_outside_sessions():
+     assert matches[0].talk_id == 1
+ 
+ 
+-def test_match_talks_to_recording_partial_overlap():
++def test_match_talks_to_recording_partial_overlap() -> None:
+     """Sessions that cross the end boundary have partial overlap calculated."""
+     rec_start = datetime(2026, 10, 30, 9, 0, tzinfo=UTC)
+     rec_duration = 2 * 3600  # 9:00 to 11:00
+@@ -110,19 +113,19 @@ def test_match_talks_to_recording_partial_overlap():
+     assert m.cut_end_offset == 7200.0  # 2.0h (end of recording)
+ 
+ 
+-def test_recording_studio_routes_flow(client: TestClient, db_session):
++def test_recording_studio_routes_flow(client: TestClient, db_session: Any) -> None:
+     """Test full flow: view studio page, stream video, bulk approve with handoff, reject."""
+     # 1. Create organizer user and event
+     user = models.User(
+-        email="rec_organizer@example.com",
+-        hashed_password="fake",
+-        role="organizer",
++        email='rec_organizer@example.com',
++        hashed_password='fake',
++        role='organizer',
+     )
+     db_session.add(user)
+     db_session.flush()
+ 
+     event = models.Event(
+-        name="PyCon 2026",
++        name='PyCon 2026',
+         created_by_user_id=user.id,
+     )
+     db_session.add(event)
+@@ -131,21 +134,21 @@ def test_recording_studio_routes_flow(client: TestClient, db_session):
+     # 2. Create talks in room "Main Hall"
+     t1 = models.Talk(
+         event_id=event.id,
+-        room="Main Hall",
+-        title="Opening Keynote",
++        room='Main Hall',
++        title='Opening Keynote',
+         start=datetime(2026, 10, 30, 9, 0, tzinfo=UTC),
+         end=datetime(2026, 10, 30, 10, 0, tzinfo=UTC),
+-        speaker_email="speaker1@example.com",
+-        status="waiting_for_files",
++        speaker_email='speaker1@example.com',
++        status='waiting_for_files',
+     )
+     t2 = models.Talk(
+         event_id=event.id,
+-        room="Main Hall",
+-        title="Deep Dive PyAV",
++        room='Main Hall',
++        title='Deep Dive PyAV',
+         start=datetime(2026, 10, 30, 10, 15, tzinfo=UTC),
+         end=datetime(2026, 10, 30, 11, 15, tzinfo=UTC),
+-        speaker_email="speaker2@example.com",
+-        status="waiting_for_files",
++        speaker_email='speaker2@example.com',
++        status='waiting_for_files',
+     )
+     db_session.add_all([t1, t2])
+     db_session.flush()
+@@ -153,55 +156,55 @@ def test_recording_studio_routes_flow(client: TestClient, db_session):
+     # 3. Create a RoomRecording
+     rec = models.RoomRecording(
+         event_id=event.id,
+-        room="Main Hall",
++        room='Main Hall',
+         recording_start=datetime(2026, 10, 30, 8, 30, tzinfo=UTC),
+         duration_seconds=3.0 * 3600,  # 8:30 to 11:30
+-        status="ready",
++        status='ready',
+         created_by_user_id=user.id,
+     )
+     db_session.add(rec)
+     db_session.commit()
+ 
+     # 4. Unauthenticated access redirects to login
+-    unauth_resp = client.get(f"/studio/recordings/{rec.id}", follow_redirects=False)
++    unauth_resp = client.get(f'/studio/recordings/{rec.id}', follow_redirects=False)
+     assert unauth_resp.status_code == 302
+-    assert f"/login?next=/studio/recordings/{rec.id}" in unauth_resp.headers["location"]
++    assert f'/login?next=/studio/recordings/{rec.id}' in unauth_resp.headers['location']
+ 
+     # 5. Authenticated access renders HTML
+     token = create_session_token(user.id, user.role)
+-    client.cookies.set("veditor_session", token)
++    client.cookies.set('veditor_session', token)
+ 
+-    page_resp = client.get(f"/studio/recordings/{rec.id}")
++    page_resp = client.get(f'/studio/recordings/{rec.id}')
+     assert page_resp.status_code == 200
+-    assert "Recording Studio" in page_resp.text
+-    assert "Main Hall" in page_resp.text
+-    assert "Opening Keynote" in page_resp.text
+-    assert "Deep Dive PyAV" in page_resp.text
++    assert 'Recording Studio' in page_resp.text
++    assert 'Main Hall' in page_resp.text
++    assert 'Opening Keynote' in page_resp.text
++    assert 'Deep Dive PyAV' in page_resp.text
+ 
+     # 6. Bulk approve both talks in one go
+-    with patch("app.queue.light_queue.enqueue") as mock_enqueue:
++    with patch('app.queue.light_queue.enqueue') as mock_enqueue:
+         approve_resp = client.post(
+-            f"/studio/recordings/{rec.id}/bulk-approve",
++            f'/studio/recordings/{rec.id}/bulk-approve',
+             json={
+-                "talk_ids": [t1.id, t2.id],
+-                "include_intro": True,
+-                "include_outro": True,
+-                "intro_source": "generated",
+-                "outro_source": "generated",
+-                "handoff": True,
++                'talk_ids': [t1.id, t2.id],
++                'include_intro': True,
++                'include_outro': True,
++                'intro_source': 'generated',
++                'outro_source': 'generated',
++                'handoff': True,
+             },
+         )
+         assert approve_resp.status_code == 200
+         data = approve_resp.json()
+-        assert data["status"] == "ok"
+-        assert data["approved_count"] == 2
++        assert data['status'] == 'ok'
++        assert data['approved_count'] == 2
+ 
+         # Check DB state
+         db_session.refresh(t1)
+         db_session.refresh(t2)
+         db_session.refresh(rec)
+ 
+-        assert rec.status == "attached"
++        assert rec.status == 'attached'
+         assert t1.room_recording_id == rec.id
+         assert t2.room_recording_id == rec.id
+ 
+@@ -212,7 +215,7 @@ def test_recording_studio_routes_flow(client: TestClient, db_session):
+         assert t1.cut_end == 5400.0
+         assert t1.include_intro is True
+         assert t1.include_outro is True
+-        assert t1.status == "pending_bounds"
++        assert t1.status == 'pending_bounds'
+         assert t1.handed_off_at is not None
+ 
+         # Talk 2 (10:15 - 11:15) with 08:30 start:
+@@ -220,33 +223,36 @@ def test_recording_studio_routes_flow(client: TestClient, db_session):
+         # cut_end: (11:15 - 08:30) = 9900s
+         assert t2.cut_start == 6300.0
+         assert t2.cut_end == 9900.0
+-        assert t2.status == "pending_bounds"
++        assert t2.status == 'pending_bounds'
+         assert t2.handed_off_at is not None
+ 
+         # Both speakers should have had handoff email queued
+         assert mock_enqueue.call_count == 2
+ 
+     # 7. Reject endpoint
+-    reject_resp = client.post(f"/studio/recordings/{rec.id}/reject")
++    reject_resp = client.post(f'/studio/recordings/{rec.id}/reject')
+     assert reject_resp.status_code == 200
+     db_session.refresh(rec)
+-    assert rec.status == "rejected"
++    assert rec.status == 'rejected'
+ 
+ 
+ def test_stage_only_and_bulk_approval_attaches_only_selected_talks(
+-    client: TestClient, db_session, temp_storage, tmp_path
+-):
++    client: TestClient,
++    db_session: Any,
++    temp_storage: Any,
++    tmp_path: Path,
++) -> None:
+     """When stage_only is used, talks are not modified until bulk approval is clicked."""
+     user = models.User(
+-        email="stage_org@example.com",
+-        hashed_password="fake",
+-        role="organizer",
++        email='stage_org@example.com',
++        hashed_password='fake',
++        role='organizer',
+     )
+     db_session.add(user)
+     db_session.flush()
+ 
+     event = models.Event(
+-        name="Stage Only Event",
++        name='Stage Only Event',
+         created_by_user_id=user.id,
+     )
+     db_session.add(event)
+@@ -255,111 +261,111 @@ def test_stage_only_and_bulk_approval_attaches_only_selected_talks(
+     # Create 3 talks in room
+     t1 = models.Talk(
+         event_id=event.id,
+-        room="Room 101",
+-        title="Session 1",
++        room='Room 101',
++        title='Session 1',
+         start=datetime(2026, 10, 30, 9, 0, tzinfo=UTC),
+         end=datetime(2026, 10, 30, 9, 30, tzinfo=UTC),
+-        speaker_email="s1@example.com",
+-        status="waiting_for_files",
++        speaker_email='s1@example.com',
++        status='waiting_for_files',
+     )
+     t2 = models.Talk(
+         event_id=event.id,
+-        room="Room 101",
+-        title="Session 2",
++        room='Room 101',
++        title='Session 2',
+         start=datetime(2026, 10, 30, 10, 0, tzinfo=UTC),
+         end=datetime(2026, 10, 30, 10, 30, tzinfo=UTC),
+-        speaker_email="s2@example.com",
+-        status="waiting_for_files",
++        speaker_email='s2@example.com',
++        status='waiting_for_files',
+     )
+     t3 = models.Talk(
+         event_id=event.id,
+-        room="Room 101",
+-        title="Afternoon Session 3",
++        room='Room 101',
++        title='Afternoon Session 3',
+         start=datetime(2026, 10, 30, 14, 0, tzinfo=UTC),
+         end=datetime(2026, 10, 30, 15, 0, tzinfo=UTC),
+-        speaker_email="s3@example.com",
+-        status="waiting_for_files",
++        speaker_email='s3@example.com',
++        status='waiting_for_files',
+     )
+     db_session.add_all([t1, t2, t3])
+     db_session.commit()
+ 
+     token = create_session_token(user.id, user.role)
+-    client.cookies.set("veditor_session", token)
++    client.cookies.set('veditor_session', token)
+ 
+     # 1. Attach room recording with stage_only=True
+     from tests.conftest import generate_clip
+ 
+     clip = generate_clip(0.5, output_dir=tmp_path)
+     try:
+-        with open(clip, "rb") as f_vid:
++        with open(clip, 'rb') as f_vid:
+             attach_res = client.post(
+-                "/talks/room/attach-recording",
++                '/talks/room/attach-recording',
+                 data={
+-                    "room": "Room 101",
+-                    "event_id": str(event.id),
+-                    "stage_only": "true",
+-                    "recording_start": "2026-10-30T08:30:00Z",
++                    'room': 'Room 101',
++                    'event_id': str(event.id),
++                    'stage_only': 'true',
++                    'recording_start': '2026-10-30T08:30:00Z',
+                 },
+-                files={"file": ("morning_raw.mp4", f_vid, "video/mp4")},
++                files={'file': ('morning_raw.mp4', f_vid, 'video/mp4')},
+             )
+             assert attach_res.status_code == 200
+             data = attach_res.json()
+-            assert data["attached_count"] == 0
+-            rec_id = data["recording_id"]
++            assert data['attached_count'] == 0
++            rec_id = data['recording_id']
+             assert rec_id is not None
+ 
+         # Verify talks were NOT touched
+         db_session.refresh(t1)
+         db_session.refresh(t2)
+         db_session.refresh(t3)
+-        assert t1.status == "waiting_for_files"
+-        assert t2.status == "waiting_for_files"
+-        assert t3.status == "waiting_for_files"
+-        assert not temp_storage.exists(f"{t1.id}/raw/raw.mp4")
++        assert t1.status == 'waiting_for_files'
++        assert t2.status == 'waiting_for_files'
++        assert t3.status == 'waiting_for_files'
++        assert not temp_storage.exists(f'{t1.id}/raw/raw.mp4')
+ 
+         # 2. Upload custom bumper for the recording
+         bumper_clip = generate_clip(0.2, output_dir=tmp_path)
+-        with open(bumper_clip, "rb") as f_b:
++        with open(bumper_clip, 'rb') as f_b:
+             b_res = client.post(
+-                f"/studio/recordings/{rec_id}/bumpers/upload",
+-                data={"kind": "intro"},
+-                files={"file": ("intro.mp4", f_b, "video/mp4")},
++                f'/studio/recordings/{rec_id}/bumpers/upload',
++                data={'kind': 'intro'},
++                files={'file': ('intro.mp4', f_b, 'video/mp4')},
+             )
+             assert b_res.status_code == 200
+-            custom_intro_path = b_res.json()["path"]
++            custom_intro_path = b_res.json()['path']
+             assert custom_intro_path
+ 
+         # 3. Bulk approve ONLY t1 and t2 (morning sessions), leaving t3 unattached
+-        with patch("app.queue.light_queue.enqueue"):
++        with patch('app.queue.light_queue.enqueue'):
+             approve_res = client.post(
+-                f"/studio/recordings/{rec_id}/bulk-approve",
++                f'/studio/recordings/{rec_id}/bulk-approve',
+                 json={
+-                    "talk_ids": [t1.id, t2.id],
+-                    "include_intro": True,
+-                    "include_outro": False,
+-                    "intro_source": "custom",
+-                    "custom_intro_path": custom_intro_path,
+-                    "handoff": True,
++                    'talk_ids': [t1.id, t2.id],
++                    'include_intro': True,
++                    'include_outro': False,
++                    'intro_source': 'custom',
++                    'custom_intro_path': custom_intro_path,
++                    'handoff': True,
+                 },
+             )
+             assert approve_res.status_code == 200
+-            assert approve_res.json()["approved_count"] == 2
++            assert approve_res.json()['approved_count'] == 2
+ 
+         db_session.refresh(t1)
+         db_session.refresh(t2)
+         db_session.refresh(t3)
+ 
+         # t1 and t2 are now attached and advanced
+-        assert t1.status == "pending_bounds"
++        assert t1.status == 'pending_bounds'
+         assert t1.custom_intro_path == custom_intro_path
+         assert t1.include_intro is True
+-        assert t2.status == "pending_bounds"
+-        assert temp_storage.exists(f"{t1.id}/raw/raw.mp4")
+-        assert temp_storage.exists(f"{t2.id}/raw/raw.mp4")
++        assert t2.status == 'pending_bounds'
++        assert temp_storage.exists(f'{t1.id}/raw/raw.mp4')
++        assert temp_storage.exists(f'{t2.id}/raw/raw.mp4')
+ 
+         # t3 was NOT selected and remains waiting_for_files (ready for afternoon recording)
+-        assert t3.status == "waiting_for_files"
+-        assert not temp_storage.exists(f"{t3.id}/raw/raw.mp4")
++        assert t3.status == 'waiting_for_files'
++        assert not temp_storage.exists(f'{t3.id}/raw/raw.mp4')
+         assert t3.room_recording_id is None
+     finally:
+         clip.unlink(missing_ok=True)
+diff --git a/tests/test_studio.py b/tests/test_studio.py
+index 875499b..cbce215 100644
+--- a/tests/test_studio.py
++++ b/tests/test_studio.py
+@@ -1346,9 +1346,13 @@ def test_delete_talk_propagates_storage_error(
+         app.dependency_overrides.pop(get_storage_backend, None)
+ 
+ 
+-def test_sidebar_declutter_and_buttons(client: TestClient) -> None:
++def test_sidebar_declutter_and_buttons(client: TestClient, db_session: Session) -> None:
+     """Test sidebar declutter: only Events and Talks, no status filters, toggle button present."""
+-    response = client.get('/studio')
++    api_key = f'key_{uuid.uuid4().hex}'
++    db_session.add(models.Client(hashed_key=hash_api_key(api_key), event_ids=[]))
++    db_session.commit()
++
++    response = client.get('/studio', headers={'X-API-Key': api_key})
+     assert response.status_code == 200
+ 
+     # Fixed topbar and toggle button are present
+@@ -1409,6 +1413,13 @@ def test_studio_mode_body_class(client: TestClient, db_session: Session) -> None
+     res_login = client.get('/login')
+     assert res_login.status_code == 200
+     assert 'is-studio-mode' not in res_login.text
++    assert 'id="app-sidebar"' not in res_login.text
++    assert 'id="sidebar-toggle-btn"' not in res_login.text
++
++    res_signup = client.get('/signup')
++    assert res_signup.status_code == 200
++    assert 'id="app-sidebar"' not in res_signup.text
++    assert 'id="sidebar-toggle-btn"' not in res_signup.text
+ 
+ 
+ def test_studio_dashboard_with_slug_event_id_and_sso_token(
+@@ -4081,6 +4092,88 @@ def test_sso_speaker_view_derived_from_email_match(
+     assert 'Submit Timestamps' in resp2.text
+ 
+ 
++def test_admin_account_with_speaker_role_accesses_speaker_editor(
++    client: TestClient, db_session: Session
++) -> None:
++    """When an account has role='admin' but opens a talk where they are the assigned speaker
++
++    (via matching speaker_email or speaker SSO token), they must access the speaker editor
++    with video-cutting controls unlocked, and without being locked into view-only or redirected to admin console.
++    """
++    admin_user = models.User(
++        email='admin_speaker@example.com',
++        hashed_password='pw',
++        role=AuthRole.ADMIN,
++        is_active=True,
++    )
++    db_session.add(admin_user)
++
++    other_org = models.User(
++        email='other_org@example.com',
++        hashed_password='pw',
++        role=AuthRole.ORGANIZER,
++        is_active=True,
++    )
++    db_session.add(other_org)
++    db_session.commit()
++
++    event = models.Event(name='Summit 2026', created_by_user_id=other_org.id)
++    db_session.add(event)
++    db_session.commit()
++
++    now = datetime.now(UTC)
++    talk = models.Talk(
++        title='Admin Keynote',
++        event_id=event.id,
++        status=TalkStatus.PENDING_BOUNDS,
++        speaker_email='admin_speaker@example.com',
++        start=now,
++        end=now,
++    )
++    db_session.add(talk)
++    db_session.commit()
++
++    # 1. User visits talk via speaker SSO link without pre-existing session cookies
++    client.cookies.clear()
++    sso_token = create_sso_token(
++        scope_type='talk',
++        scope_id=talk.id,
++        role=AuthRole.SPEAKER,
++        email='admin_speaker@example.com',
++    )
++    resp = client.get(
++        f'/studio/talks/{talk.id}?sso_token={sso_token}', follow_redirects=True
++    )
++    assert resp.status_code == 200
++    assert 'is-view-only' not in resp.text
++    assert 'Awaiting Speaker to Submit Timestamps' not in resp.text
++    assert 'Submit Timestamps' in resp.text
++    assert 'btn-set-in' in resp.text
++    assert 'input-in-point' in resp.text
++    assert 'Admin Console' not in resp.text
++
++    # 2. Admin visits their assigned talk directly using their admin login session (no SSO token)
++    client.cookies.clear()
++    admin_token = create_session_token(admin_user.id, admin_user.role)
++    client.cookies.set('veditor_session', admin_token)
++    resp2 = client.get(f'/studio/talks/{talk.id}')
++    assert resp2.status_code == 200
++    assert 'is-view-only' not in resp2.text
++    assert 'Awaiting Speaker to Submit Timestamps' not in resp2.text
++    assert 'Submit Timestamps' in resp2.text
++    assert 'btn-set-in' in resp2.text
++    assert 'input-in-point' in resp2.text
++
++    # 3. Admin visits talk via speaker SSO link while logged into their admin account
++    resp3 = client.get(
++        f'/studio/talks/{talk.id}?sso_token={sso_token}', follow_redirects=True
++    )
++    assert resp3.status_code == 200
++    assert 'is-view-only' not in resp3.text
++    assert 'Awaiting Speaker to Submit Timestamps' not in resp3.text
++    assert 'Submit Timestamps' in resp3.text
++
++
+ def test_talk_speaker_email_index() -> None:
+     """Ensure speaker_email column has an index defined on models.Talk."""
+     assert models.Talk.__table__.c.speaker_email.index is True
+diff --git a/tests/test_tasks.py b/tests/test_tasks.py
+index 5b458d0..872d763 100644
+--- a/tests/test_tasks.py
++++ b/tests/test_tasks.py
+@@ -2,7 +2,7 @@ from collections.abc import Generator
+ from datetime import UTC, datetime, timedelta
+ from pathlib import Path
+ from typing import Any
+-from unittest.mock import MagicMock, patch
++from unittest.mock import MagicMock, PropertyMock, patch
+ 
+ import pytest
+ from sqlalchemy import select
+@@ -944,3 +944,184 @@ def test_job_cut_multi_invokes_job_cut() -> None:
+         mock_job_cut.assert_called_once_with(
+             42, '42/raw/video.mp4', '42/cut/custom.mp4'
+         )
++
++
++def test_job_detect_duration_mismatch_advances_to_pending_approval(
++    db_session: Session, out_of_band_sessions: None
++) -> None:
++    """When a valid video file duration differs from the scheduled duration,
++
++    job_detect accepts the recording, does not fail, and advances the talk to pending_approval.
++    """
++    talk = _create_talk(
++        db_session,
++        start=datetime(2026, 8, 29, 9, 0, tzinfo=UTC),
++        end=datetime(2026, 8, 29, 9, 30, tzinfo=UTC),
++        status=TalkStatus.DETECTING,
++    )
++    mock_storage = MagicMock()
++    mock_storage.get.return_value = Path('/tmp/fake.mp4')
++
++    with (
++        patch('app.tasks.get_storage_backend', return_value=mock_storage),
++        patch(
++            'app.tasks.detect',
++            return_value=DetectResult(
++                passed=False,
++                actual_duration_seconds=900.0,
++                has_video=True,
++                has_audio=True,
++                reason='duration delta 900.0s exceeds tolerance 300.0s',
++            ),
++        ),
++    ):
++        job_detect(talk.id, f'{talk.id}/raw/raw.mp4')
++
++    db_session.expire_all()
++    reloaded = db_session.get(Talk, talk.id)
++    assert reloaded is not None
++    assert reloaded.status == TalkStatus.PENDING_APPROVAL
++    assert reloaded.raw_duration_seconds == 900.0
++
++
++def test_job_detect_duration_exceeding_ceiling_fails_and_marks_broken(
++    db_session: Session, out_of_band_sessions: None
++) -> None:
++    """When a single-talk video exceeds the dynamic duration ceiling (e.g. 8-hour recording for 30m talk),
++    job_detect fails and transitions the talk to broken state.
++    """
++    talk = _create_talk(
++        db_session,
++        start=datetime(2026, 8, 29, 9, 0, tzinfo=UTC),
++        end=datetime(2026, 8, 29, 9, 30, tzinfo=UTC),
++        status=TalkStatus.DETECTING,
++    )
++    mock_storage = MagicMock()
++    mock_storage.get.return_value = Path('/tmp/fake.mp4')
++
++    with (
++        patch('app.tasks.get_storage_backend', return_value=mock_storage),
++        patch(
++            'app.tasks.detect',
++            return_value=DetectResult(
++                passed=False,
++                actual_duration_seconds=28800.0,
++                has_video=True,
++                has_audio=True,
++                reason='duration delta 27000.0s exceeds tolerance 300.0s (actual: 28800.0s, scheduled: 1800.0s)',
++            ),
++        ),
++        pytest.raises(
++            ValueError, match='significantly exceeds the scheduled session duration'
++        ),
++    ):
++        job_detect(talk.id, f'{talk.id}/raw/raw.mp4')
++
++    db_session.expire_all()
++    reloaded = db_session.get(Talk, talk.id)
++    assert reloaded is not None
++    assert reloaded.status == TalkStatus.BROKEN
++
++
++def test_job_detect_unscheduled_talk_duration_ceiling(
++    db_session: Session, out_of_band_sessions: None
++) -> None:
++    """Unscheduled talks allow up to 4 hours but reject longer recordings."""
++    talk = _create_talk(
++        db_session,
++        start=datetime(2026, 8, 29, 9, 0, tzinfo=UTC),
++        end=datetime(2026, 8, 29, 9, 30, tzinfo=UTC),
++        status=TalkStatus.DETECTING,
++    )
++    mock_storage = MagicMock()
++    mock_storage.get.return_value = Path('/tmp/fake.mp4')
++
++    # 3 hours allowed
++    with (
++        patch.object(Talk, 'start', new_callable=PropertyMock, return_value=None),
++        patch.object(Talk, 'end', new_callable=PropertyMock, return_value=None),
++        patch('app.tasks.get_storage_backend', return_value=mock_storage),
++        patch(
++            'app.tasks.detect',
++            return_value=DetectResult(
++                passed=False,
++                actual_duration_seconds=10800.0,
++                has_video=True,
++                has_audio=True,
++                reason='duration outside scheduled window',
++            ),
++        ),
++    ):
++        job_detect(talk.id, f'{talk.id}/raw/raw.mp4')
++
++    db_session.expire_all()
++    reloaded = db_session.get(Talk, talk.id)
++    assert reloaded is not None
++    assert reloaded.status == TalkStatus.PENDING_APPROVAL
++
++    # 5 hours rejected
++    reloaded.status = TalkStatus.DETECTING
++    db_session.commit()
++
++    with (
++        patch.object(Talk, 'start', new_callable=PropertyMock, return_value=None),
++        patch.object(Talk, 'end', new_callable=PropertyMock, return_value=None),
++        patch('app.tasks.get_storage_backend', return_value=mock_storage),
++        patch(
++            'app.tasks.detect',
++            return_value=DetectResult(
++                passed=False,
++                actual_duration_seconds=18000.0,
++                has_video=True,
++                has_audio=True,
++                reason='duration outside scheduled window',
++            ),
++        ),
++        pytest.raises(ValueError, match='exceeds the maximum allowed limit of 4 hours'),
++    ):
++        job_detect(talk.id, f'{talk.id}/raw/raw.mp4')
++
++    db_session.expire_all()
++    reloaded = db_session.get(Talk, talk.id)
++    assert reloaded is not None
++    assert reloaded.status == TalkStatus.BROKEN
++
++
++def test_job_detect_room_recording_bypasses_duration_ceiling(
++    db_session: Session, out_of_band_sessions: None
++) -> None:
++    """Room recordings bypass the single-talk dynamic ceiling and allow long recordings (e.g. 8 hours)."""
++    talk = _create_talk(
++        db_session,
++        start=datetime(2026, 8, 29, 9, 0, tzinfo=UTC),
++        end=datetime(2026, 8, 29, 9, 30, tzinfo=UTC),
++        status=TalkStatus.DETECTING,
++    )
++    mock_storage = MagicMock()
++    mock_storage.get.return_value = Path('/tmp/fake.mp4')
++
++    with (
++        patch('app.tasks.get_storage_backend', return_value=mock_storage),
++        patch(
++            'app.tasks.detect',
++            return_value=DetectResult(
++                passed=False,
++                actual_duration_seconds=28800.0,
++                has_video=True,
++                has_audio=True,
++                reason='duration delta 27000.0s exceeds tolerance 300.0s',
++            ),
++        ),
++    ):
++        job_detect(
++            talk.id,
++            f'{talk.id}/raw/raw.mp4',
++            recording_start=datetime(2026, 8, 29, 8, 0, tzinfo=UTC),
++            is_room_recording=True,
++        )
++
++    db_session.expire_all()
++    reloaded = db_session.get(Talk, talk.id)
++    assert reloaded is not None
++    assert reloaded.status == TalkStatus.PENDING_APPROVAL
++    assert reloaded.raw_duration_seconds == 28800.0
