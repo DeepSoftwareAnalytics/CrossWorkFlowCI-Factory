@@ -48,11 +48,11 @@ else:
     IMG_LOCAL = Path("/var/tmp/jiangty9-cwci-images")
     SHM_WORK = Path("/dev/shm/jiangty9-gha-work")
     DISK_PATH = "/"
-    PRUNE_BELOW_GB = 75.0
+    PRUNE_BELOW_GB = 70.0
     PRUNE_UNTIL = "6h"
     HOST_TAG = "236"
 
-POLL_SEC = 300  # every 5 minutes so high-throughput hot-repairs never dip disk free space
+POLL_SEC = 300 if IS_205 else 90  # 90s on 108.236, 5m on server-205
 
 
 def free_gb(path: str) -> float:
@@ -240,7 +240,7 @@ def run_cycle() -> None:
 
     low_disk = before_disk < (260.0 if IS_205 else 130.0)
     rej_min_h = 0.03 if low_disk else 0.33
-    base_min_h = 0.75 if low_disk else 2.5
+    base_min_h = 0.08 if (not IS_205 and before_disk < 70.0) else (0.75 if low_disk else 2.5)
     dang_min_h = 0.03 if low_disk else 0.75
 
     img_io_idle = wait_docker_image_io_idle(90)
@@ -381,7 +381,7 @@ def run_cycle() -> None:
     cur_free = free_gb(DISK_PATH)
     commit_busy = subprocess.run(["pgrep", "-f", "[d]ocker commit"], capture_output=True).returncode == 0
     if cur_free < PRUNE_BELOW_GB and (not commit_busy or cur_free < 90.0):
-        eff_until = "20m" if (not IS_205 and cur_free < 80.0) else ("2h" if low_disk else PRUNE_UNTIL)
+        eff_until = "5m" if (not IS_205 and cur_free < 55.0) else ("25m" if (not IS_205 and cur_free < 70.0) else ("2h" if low_disk else PRUNE_UNTIL))
         try:
             subprocess.run(["docker", "builder", "prune", "-f", "--filter", f"until={eff_until}"], capture_output=True, timeout=300)
             builder_pruned = True
@@ -415,16 +415,30 @@ def run_cycle() -> None:
         except Exception:
             pass
     if intake_dir.is_dir():
-        for adm in (intake_dir / "campaign-100" / "evidence").glob("*-gha/evaluations/*/admission.json"):
+        for cfr in (intake_dir / "campaign-100" / "evidence").glob("*-gha/evaluations/*/_cached_fail_repo"):
             try:
-                if (now - adm.stat().st_mtime) < 1200:
+                if (now - cfr.stat().st_mtime) < 3600 or (now - cfr.parent.stat().st_mtime) < 3600:
                     continue
-                cfr = adm.parent / "_cached_fail_repo"
                 if cfr.is_dir():
                     shutil.rmtree(cfr, ignore_errors=True)
                     rm_state_scratch += 1
             except Exception:
                 pass
+        ps_own = subprocess.run(["ps", "-u", str(my_uid), "-o", "args="], capture_output=True, text=True).stdout
+        mirror_ttl = 10800 if (not IS_205 or before_root < 95.0) else 21600
+        for mroot in (intake_dir / "git-mirrors", STATE / "harvest" / "git-mirrors"):
+            if not mroot.is_dir():
+                continue
+            for mp in mroot.iterdir():
+                try:
+                    if (now - mp.stat().st_mtime) > mirror_ttl and mp.name not in ps_own:
+                        if mp.is_dir():
+                            shutil.rmtree(mp, ignore_errors=True)
+                        else:
+                            mp.unlink(missing_ok=True)
+                        rm_state_scratch += 1
+                except Exception:
+                    pass
         for sp in (intake_dir / "builds").glob("*/*/workflow-build/status.json"):
             try:
                 if (now - sp.stat().st_mtime) < 1500:
