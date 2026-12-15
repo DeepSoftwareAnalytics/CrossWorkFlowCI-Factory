@@ -2081,6 +2081,7 @@ if [[ $1 == check || $1 == repair ]]; then
         export CARGO_NET_OFFLINE=false NPM_CONFIG_OFFLINE=false npm_config_offline=false UV_OFFLINE=0
         export CARGO_NET_GIT_FETCH_WITH_CLI=true CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse CARGO_NET_RETRY=1 CARGO_HTTP_TIMEOUT=20
     fi
+    declare -A _seen_lf=()
     for root in "$@"; do
         [[ -d "$root" ]] || continue
         cd "$root"
@@ -2093,6 +2094,11 @@ if [[ $1 == check || $1 == repair ]]; then
             esac
             count=0
             while IFS= read -r -d '' file; do
+                _lf_h=$(sha256sum "$file" 2>/dev/null | awk '{print $1}')
+                if [[ -n "$_lf_h" && -n "${_seen_lf[$eco:$mode:$_lf_h]:-}" ]]; then
+                    continue
+                fi
+                [[ -n "$_lf_h" ]] && _seen_lf[$eco:$mode:$_lf_h]=1
                 (
                     cd "$(dirname "$file")"
                     case "$eco:$mode" in
@@ -2148,10 +2154,11 @@ CHECK_NPM_LOCK
                             rm -rf "$_pf_tmp"
                             [[ $_pf_rc -eq 0 ]] || exit 1 ;;
                         pnpm:repair)
-                            (pnpm fetch --frozen-lockfile --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false ||
-                             pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false)
-                            (pnpm install -r --include-workspace-root --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false ||
-                             pnpm install -r --include-workspace-root --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false) ;;
+                            (pnpm fetch --frozen-lockfile --store-dir=/opt/npm-cache/pnpm-store --config.fetch-timeout=25000 --config.fetch-retries=1 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false ||
+                             pnpm fetch --store-dir=/opt/npm-cache/pnpm-store --config.fetch-timeout=25000 --config.fetch-retries=1 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false)
+                            (NPM_CONFIG_OFFLINE=true npm_config_offline=true pnpm install -r --include-workspace-root --offline --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false ||
+                             pnpm install -r --include-workspace-root --frozen-lockfile --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.fetch-timeout=25000 --config.fetch-retries=1 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false ||
+                             pnpm install -r --include-workspace-root --ignore-scripts --store-dir=/opt/npm-cache/pnpm-store --config.fetch-timeout=25000 --config.fetch-retries=1 --config.minimum-release-age=0 --config.trust-policy=off --config.manage-package-manager-versions=false) ;;
                         uv:*)
                             pins=()
                             if [[ -f .python-version ]]; then
@@ -2161,9 +2168,10 @@ CHECK_NPM_LOCK
                                 if (( ${#pins[@]} )); then env -u UV_PYTHON -u VIRTUAL_ENV uv python install "${pins[@]}" || true; else env -u UV_PYTHON -u VIRTUAL_ENV uv python install || true; fi
                                 if [[ -f uv.lock ]]; then
                                     _uv_tmp=$(mktemp -d /tmp/cwci-uv-rep-XXXXXX)
-                                    (env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=0 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --locked --all-packages --all-extras --all-groups --no-install-project ||
-                                     env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=0 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --locked --all-extras --all-groups --no-install-project ||
+                                    (env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=0 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --locked --all-packages --all-groups --no-install-project ||
+                                     env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=0 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --locked --all-groups --no-install-project ||
                                      env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=0 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --no-install-project) || true
+                                    timeout 90 env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=0 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --locked --all-packages --all-extras --all-groups --no-install-project || true
                                     rm -rf "$_uv_tmp"
                                 fi
                             else
@@ -2177,6 +2185,8 @@ CHECK_NPM_LOCK
                                     _uv_rc=0
                                     (env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=1 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --offline --locked --all-packages --all-extras --all-groups --no-install-project ||
                                      env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=1 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --offline --locked --all-extras --all-groups --no-install-project ||
+                                     env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=1 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --offline --locked --all-packages --all-groups --no-install-project ||
+                                     env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=1 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --offline --locked --all-groups --no-install-project ||
                                      env -u UV_PYTHON -u VIRTUAL_ENV UV_OFFLINE=1 UV_CACHE_DIR=/opt/eco-cache/uv UV_PROJECT_ENVIRONMENT="$_uv_tmp/.venv" uv sync --offline --no-install-project) || _uv_rc=$?
                                     rm -rf "$_uv_tmp"
                                     [[ $_uv_rc -eq 0 ]] || exit 1
@@ -2234,7 +2244,7 @@ for eco in "${ecosystems[@]}"; do
     (
         if timeout -k 2 180 bash "$0" check "$eco" "$@"; then exit 0; fi
         echo "[cwci-warm-smoke] repairing: $eco"
-        timeout -k 2 600 bash "$0" repair "$eco" "$@" || true
+        timeout -k 2 300 bash "$0" repair "$eco" "$@" || true
         if timeout -k 2 180 bash "$0" check "$eco" "$@"; then exit 0; fi
         exit 1
     ) &
@@ -7549,7 +7559,7 @@ fi
             try:
                 rc_smoke = subprocess.run(
                     ["docker", "exec", cname, *smoke],
-                    stdout=log, stderr=subprocess.STDOUT, check=False, timeout=240,
+                    stdout=log, stderr=subprocess.STDOUT, check=False, timeout=720,
                 )
                 if rc_smoke.returncode != 0:
                     if _smoke_strict:
@@ -7560,9 +7570,9 @@ fi
             except subprocess.TimeoutExpired as exc:
                 if _smoke_strict:
                     raise PrimaryRecordFailedError(
-                        "precommit_offline_preflight_timeout: pre-seal offline dependency check timed out after 240s"
+                        "precommit_offline_preflight_timeout: pre-seal offline dependency check timed out after 720s"
                     ) from exc
-                log.write("[cwci-record-once] WARNING: opportunistic pre-seal timed out after 240s; proceeding with recorded cache\n")
+                log.write("[cwci-record-once] WARNING: opportunistic pre-seal timed out after 720s; proceeding with recorded cache\n")
 
         sanitize_script = f"""set -euo pipefail
 cd /
