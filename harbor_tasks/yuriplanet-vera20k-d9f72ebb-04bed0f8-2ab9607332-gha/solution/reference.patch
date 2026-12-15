@@ -1,0 +1,321 @@
+diff --git a/docs/de/phobos-ai-base-building.md b/docs/de/phobos-ai-base-building.md
+index 55dedb2..5eaa9e2 100644
+--- a/docs/de/phobos-ai-base-building.md
++++ b/docs/de/phobos-ai-base-building.md
+@@ -28,6 +28,9 @@ Startargument noch Build-Feature sind nötig.
+   Füllzelle gesetzt hat, bleiben die übrigen Richtungen wie bisher zugelassen.
+ - `AICleanWallNode=` prüft die acht Nachbarzellen auf beliebige Gebäude mit
+   `ProtectWithWall=`; der Besitzer spielt keine Rolle.
++- `AIBiasSpawnCell=` liest den Startwegpunkt beim Szenariostart. Der Wegpunkt
++  bleibt außerhalb des Spielstand-Layouts; ein fortgesetztes Spiel behält daher
++  die gespeicherte Mitte, statt neu zu zentrieren.
+ 
+ ## Online-Spiel
+ 
+diff --git a/docs/en/phobos-ai-base-building.md b/docs/en/phobos-ai-base-building.md
+index 1e200d8..485d71b 100644
+--- a/docs/en/phobos-ai-base-building.md
++++ b/docs/en/phobos-ai-base-building.md
+@@ -28,6 +28,9 @@ argument and no build feature.
+   filler, the remaining directions are admitted as before.
+ - `AICleanWallNode=` looks at the eight neighbouring cells for any building
+   whose type sets `ProtectWithWall=`; owner does not matter.
++- `AIBiasSpawnCell=` reads the launch waypoint when the scenario starts. The
++  waypoint stays out of the player-save layout, so a resumed game keeps the
++  centre the save stored instead of re-centring.
+ 
+ ## Online play
+ 
+diff --git a/docs/zh-CN/phobos-ai-base-building.md b/docs/zh-CN/phobos-ai-base-building.md
+index 8dd4e73..b30634b 100644
+--- a/docs/zh-CN/phobos-ai-base-building.md
++++ b/docs/zh-CN/phobos-ai-base-building.md
+@@ -19,6 +19,7 @@ Phobos 改变电脑方部署机动建造车、重设基地中心、放置建造
+ - `AIForbidConYard=yes` 是建筑行为而非停产：建造仍消耗时间，后续计划步骤照常推进。
+ - `AINodeWallsOnly=` 只约束一轮连接的起点：该方放下第一格填充后，其余方向照旧放行。
+ - `AICleanWallNode=` 只检查八格邻域内任意建筑的 `ProtectWithWall=`，不区分所有者。
++- `AIBiasSpawnCell=` 在场景启动时读取出生点。该出生点不进入玩家存档布局，读档后保留存档里的基地中心，不会重新偏置。
+ 
+ ## 联机
+ 
+diff --git a/src/architecture_guards/mod.rs b/src/architecture_guards/mod.rs
+index 3a8b631..40387f9 100644
+--- a/src/architecture_guards/mod.rs
++++ b/src/architecture_guards/mod.rs
+@@ -3565,6 +3565,13 @@ fn mutable_handouts_and_setters_are_owner_operations() {
+             "set_mode",
+             "AI_Manage_Build_Queue's mode: 2 for a harvester (0x004FE109), 1 for a building (0x004FE3AB)",
+         ),
++        (
++            "sim/house_state.rs",
++            "set_spawn_waypoint",
++            "HouseClass::GetSpawnPosition's multiplayer start waypoint (-1 when unset, read at \
++             0x4FD538): ScenarioBootstrap records it once per house from the launch slot; no \
++             runtime caller writes it piecemeal",
++        ),
+         (
+             "sim/aircraft/carryall.rs",
+             "set",
+diff --git a/src/sim/ai_base_building.rs b/src/sim/ai_base_building.rs
+index cda4d66..147ff17 100644
+--- a/src/sim/ai_base_building.rs
++++ b/src/sim/ai_base_building.rs
+@@ -1685,7 +1685,15 @@ pub(crate) fn exit_building(
+     // Phobos `AICleanWallNode=yes` (`0x4451F8`): a wall with no
+     // `ProtectWithWall=` building among its eight neighbours is refused; the
+     // `0x4454E6` failure path removes the wall node.
+-    if rules.general.ai_clean_wall_node && ty.wall && !wall_protected_by_neighbour(sim, rules, site)
++    if rules.general.ai_clean_wall_node
++        && ty.wall
++        && !wall_protected_by_neighbour(
++            &sim.substrate.entities,
++            &sim.interner,
++            &sim.substrate.occupancy,
++            rules,
++            site,
++        )
+     {
+         forget_failed_site(&mut sim.houses, rules, owner, node, site);
+         return BuildingExit::Failed;
+@@ -2484,7 +2492,13 @@ fn plan_node(houses: &Houses, owner: InternedId, index: usize) -> BasePlanNode {
+ /// Phobos `AICleanWallNode` (`0x4451F8`: `MapClass::GetCellAt` then the eight
+ /// `GetNeighbourCell` directions): any neighbouring building whose type sets
+ /// `ProtectWithWall=` keeps the wall node.
+-fn wall_protected_by_neighbour(sim: &Simulation, rules: &RuleSet, site: (i16, i16)) -> bool {
++fn wall_protected_by_neighbour(
++    entities: &crate::sim::entity_store::EntityStore,
++    interner: &crate::sim::intern::StringInterner,
++    occupancy: &crate::sim::occupancy::OccupancyGrid,
++    rules: &RuleSet,
++    site: (i16, i16),
++) -> bool {
+     let (Ok(sx), Ok(sy)) = (u16::try_from(site.0), u16::try_from(site.1)) else {
+         return false;
+     };
+@@ -2501,17 +2515,13 @@ fn wall_protected_by_neighbour(sim: &Simulation, rules: &RuleSet, site: (i16, i1
+         let Some((cx, cy)) = map_cell_offset(sx, sy, dx, dy) else {
+             continue;
+         };
+-        let Some(id) =
+-            sim.substrate
+-                .occupancy
+-                .first_building_on_layer(cx, cy, MovementLayer::Ground)
+-        else {
++        let Some(id) = occupancy.first_building_on_layer(cx, cy, MovementLayer::Ground) else {
+             continue;
+         };
+-        let Some(building) = sim.substrate.entities.get(id) else {
++        let Some(building) = entities.get(id) else {
+             continue;
+         };
+-        if sim
++        if interner
+             .object_type(building.type_ref(), rules)
+             .is_some_and(|ty| ty.protect_with_wall)
+         {
+diff --git a/src/sim/ai_base_building_tests.rs b/src/sim/ai_base_building_tests.rs
+index 693c58e..90426be 100644
+--- a/src/sim/ai_base_building_tests.rs
++++ b/src/sim/ai_base_building_tests.rs
+@@ -922,11 +922,23 @@ fn clean_wall_fixture() -> (
+ fn a_wall_needs_a_protect_with_wall_neighbour_to_be_admitted() {
+     let (mut sim, rules, _registry, _owner, _yard, _product) = clean_wall_fixture();
+ 
+-    assert!(!wall_protected_by_neighbour(&sim, &rules, (16, 16)));
++    assert!(!wall_protected_by_neighbour(
++        &sim.substrate.entities,
++        &sim.interner,
++        &sim.substrate.occupancy,
++        &rules,
++        (16, 16),
++    ));
+ 
+     sim.spawn_object("GUARDED", "AIHouse", 17, 16, 0, &rules)
+         .unwrap();
+-    assert!(wall_protected_by_neighbour(&sim, &rules, (16, 16)));
++    assert!(wall_protected_by_neighbour(
++        &sim.substrate.entities,
++        &sim.interner,
++        &sim.substrate.occupancy,
++        &rules,
++        (16, 16),
++    ));
+ }
+ 
+ /// Phobos `AINodeWallsOnly=yes` (`0x5887C1`, `0x5885D1`): a wall run starts
+diff --git a/src/sim/house_state.rs b/src/sim/house_state.rs
+index 9696685..8a820ed 100644
+--- a/src/sim/house_state.rs
++++ b/src/sim/house_state.rs
+@@ -763,8 +763,10 @@ pub struct HouseState {
+     /// the `[Waypoints]` slot a launch assigned this house, or `None` for the
+     /// native -1 (a campaign, or a house without a start). Phobos
+     /// `[AI] AIBiasSpawnCell=` reads it at `0x4FD538` to pick the Construction
+-    /// Yard nearest the spawn.
+-    #[serde(default)]
++    /// Yard nearest the spawn. Launch-only: it stays out of the player-save
++    /// layout, so a resumed game keeps the centre the save stored and does not
++    /// re-bias.
++    #[serde(skip)]
+     spawn_waypoint: Option<u32>,
+     #[serde(default)]
+     base_projection: crate::sim::world::HouseBaseState,
+diff --git a/src/sim/house_strategy.rs b/src/sim/house_strategy.rs
+index efd2487..03a7972 100644
+--- a/src/sim/house_strategy.rs
++++ b/src/sim/house_strategy.rs
+@@ -119,7 +119,9 @@ pub(crate) fn update_strategy(
+ /// campaign. Distances compare squared against native's `131072.0` start, so a
+ /// yard farther than that leaves the centre alone.
+ fn bias_base_center_to_spawn(sim: &mut Simulation, rules: &RuleSet, owner: InternedId) {
+-    if !rules.general.ai_bias_spawn_cell || !sim.session.game_mode_nonzero() {
++    // `SessionClass::IsCampaign` never biases: a campaign world keeps the
++    // authored centre. A multiplayer or skirmish admission does not.
++    if !rules.general.ai_bias_spawn_cell || sim.session.uses_campaign_world() {
+         return;
+     }
+     let Some(waypoint) = sim
+diff --git a/src/sim/world/world_spawn.rs b/src/sim/world/world_spawn.rs
+index a66069d..4ccb7e5 100644
+--- a/src/sim/world/world_spawn.rs
++++ b/src/sim/world/world_spawn.rs
+@@ -8,7 +8,10 @@
+ mod authored_health;
+ mod construction;
+ mod create_at;
++mod mcv_deploy;
+ mod wall_unlimbo;
++pub(crate) use mcv_deploy::deploy_origin_from_unit_cell;
++use mcv_deploy::undeploy_unit_cell;
+ pub(in crate::sim) use construction::TypeProjectionWrite;
+ pub(crate) use construction::{CrushableFacts, MoverFacts, TypeFacts};
+ 
+@@ -4947,63 +4950,6 @@ impl crate::sim::world::ObjectSubstrate {
+     }
+ }
+ 
+-/// Where a deploying unit's building lands, given the cell the unit is standing on.
+-///
+-/// gamemd takes a single step north-west, gated on the foundation being larger
+-/// than 2 in either axis — the dimensions are read separately but only feed one
+-/// OR, so a 3x3, a 4x4 and a 6x4 all get the same one-cell step and nothing is
+-/// ever halved. The unit's cell is therefore NOT the footprint's centre for an
+-/// even-sized building: a 4x4 Construction Yard puts it at local index (1,1),
+-/// the north-west one of the four middle cells, leaving one cell of yard to the
+-/// north-west and two to the south-east. That lopsidedness is authentic — it is
+-/// what a 4x4 with a one-cell step has to look like.
+-///
+-/// Verified against gamemd 2026-08-05. See [`undeploy_unit_cell`] for the
+-/// mirror; the two must stay inverses. Deploy adds the `(-1, -1)` step in
+-/// wrapping 16-bit words (`0x00739460..0x007394BA`), so a unit on row or
+-/// column 0 tests an origin off the map.
+-pub(super) fn deploy_origin_from_unit_cell(
+-    unit_rx: u16,
+-    unit_ry: u16,
+-    foundation: &crate::rules::foundation::Foundation,
+-) -> (i16, i16) {
+-    let (width, height) = foundation.dimensions();
+-    let (x, y) = (unit_rx as i16, unit_ry as i16);
+-    if width > 2 || height > 2 {
+-        (x.wrapping_sub(1), y.wrapping_sub(1))
+-    } else {
+-        (x, y)
+-    }
+-}
+-
+-/// Where the unit reappears when a building undeploys, given the building's
+-/// north-west footprint cell.
+-///
+-/// The exact mirror of [`deploy_origin_from_unit_cell`]: gamemd steps one cell
+-/// south-east behind the same `> 2` foundation gate, so deploy-then-undeploy
+-/// returns the vehicle to the cell it started on, for every foundation size.
+-///
+-/// This used to add `width / 2`, which is `+2` on the 4x4 Construction Yard
+-/// against gamemd's `+1`. The two halves were not inverses, so every
+-/// deploy/undeploy cycle walked the MCV one cell east and one cell south, and
+-/// the error compounded across cycles until a redeploy could fail on terrain
+-/// gamemd would never have put the vehicle on. The old name asserted the
+-/// footprint had a centre cell; a 4x4 does not, and believing it did is what
+-/// produced the wrong inverse.
+-///
+-/// Verified against gamemd 2026-08-05.
+-fn undeploy_unit_cell(
+-    origin_rx: u16,
+-    origin_ry: u16,
+-    foundation: &crate::rules::foundation::Foundation,
+-) -> (u16, u16) {
+-    let (width, height) = foundation.dimensions();
+-    if width > 2 || height > 2 {
+-        (origin_rx.saturating_add(1), origin_ry.saturating_add(1))
+-    } else {
+-        (origin_rx, origin_ry)
+-    }
+-}
+ 
+ #[cfg(all(test, tests_sim_world_t_z))]
+ #[path = "world_spawn/tests.rs"]
+diff --git a/src/sim/world/world_spawn/mcv_deploy.rs b/src/sim/world/world_spawn/mcv_deploy.rs
+new file mode 100644
+index 0000000..04879a3
+--- /dev/null
++++ b/src/sim/world/world_spawn/mcv_deploy.rs
+@@ -0,0 +1,59 @@
++use super::*;
++
++/// Where a deploying unit's building lands, given the cell the unit is standing on.
++///
++/// gamemd takes a single step north-west, gated on the foundation being larger
++/// than 2 in either axis — the dimensions are read separately but only feed one
++/// OR, so a 3x3, a 4x4 and a 6x4 all get the same one-cell step and nothing is
++/// ever halved. The unit's cell is therefore NOT the footprint's centre for an
++/// even-sized building: a 4x4 Construction Yard puts it at local index (1,1),
++/// the north-west one of the four middle cells, leaving one cell of yard to the
++/// north-west and two to the south-east. That lopsidedness is authentic — it is
++/// what a 4x4 with a one-cell step has to look like.
++///
++/// Verified against gamemd 2026-08-05. See [`undeploy_unit_cell`] for the
++/// mirror; the two must stay inverses. Deploy adds the `(-1, -1)` step in
++/// wrapping 16-bit words (`0x00739460..0x007394BA`), so a unit on row or
++/// column 0 tests an origin off the map.
++pub(crate) fn deploy_origin_from_unit_cell(
++    unit_rx: u16,
++    unit_ry: u16,
++    foundation: &crate::rules::foundation::Foundation,
++) -> (i16, i16) {
++    let (width, height) = foundation.dimensions();
++    let (x, y) = (unit_rx as i16, unit_ry as i16);
++    if width > 2 || height > 2 {
++        (x.wrapping_sub(1), y.wrapping_sub(1))
++    } else {
++        (x, y)
++    }
++}
++
++/// Where the unit reappears when a building undeploys, given the building's
++/// north-west footprint cell.
++///
++/// The exact mirror of [`deploy_origin_from_unit_cell`]: gamemd steps one cell
++/// south-east behind the same `> 2` foundation gate, so deploy-then-undeploy
++/// returns the vehicle to the cell it started on, for every foundation size.
++///
++/// This used to add `width / 2`, which is `+2` on the 4x4 Construction Yard
++/// against gamemd's `+1`. The two halves were not inverses, so every
++/// deploy/undeploy cycle walked the MCV one cell east and one cell south, and
++/// the error compounded across cycles until a redeploy could fail on terrain
++/// gamemd would never have put the vehicle on. The old name asserted the
++/// footprint had a centre cell; a 4x4 does not, and believing it did is what
++/// produced the wrong inverse.
++///
++/// Verified against gamemd 2026-08-05.
++pub(super) fn undeploy_unit_cell(
++    origin_rx: u16,
++    origin_ry: u16,
++    foundation: &crate::rules::foundation::Foundation,
++) -> (u16, u16) {
++    let (width, height) = foundation.dimensions();
++    if width > 2 || height > 2 {
++        (origin_rx.saturating_add(1), origin_ry.saturating_add(1))
++    } else {
++        (origin_rx, origin_ry)
++    }
++}
