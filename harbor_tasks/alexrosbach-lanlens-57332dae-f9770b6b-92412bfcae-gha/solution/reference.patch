@@ -1,0 +1,636 @@
+diff --git a/.github/workflows/pr-validation.yml b/.github/workflows/pr-validation.yml
+index 96b5dcb..7cf65e4 100644
+--- a/.github/workflows/pr-validation.yml
++++ b/.github/workflows/pr-validation.yml
+@@ -51,7 +51,8 @@ jobs:
+         shell: powershell
+         run: |
+           $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+-          & $compiler /nologo /target:exe /out:"$env:RUNNER_TEMP\LanLensAgent.exe" /r:System.ServiceProcess.dll /r:System.Management.dll /r:System.Web.Extensions.dll /r:System.Net.Http.dll backend/assets/windows_agent/LanLensAgent.cs
++          $sourceFile = (Resolve-Path 'backend/assets/windows_agent/LanLensAgent.cs').Path
++          & $compiler /nologo /target:exe /out:"$env:RUNNER_TEMP\LanLensAgent.exe" /r:System.ServiceProcess.dll /r:System.Management.dll /r:System.Web.Extensions.dll /r:System.Net.Http.dll $sourceFile
+           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+           $errors = $null
+           $tokens = $null
+diff --git a/.github/workflows/security.yml b/.github/workflows/security.yml
+index cca0023..545450b 100644
+--- a/.github/workflows/security.yml
++++ b/.github/workflows/security.yml
+@@ -41,7 +41,7 @@ jobs:
+     steps:
+       - uses: actions/checkout@v4
+       - run: docker build -f "${{ matrix.dockerfile }}" -t "${{ matrix.image }}" .
+-      - uses: aquasecurity/trivy-action@0.30.0
++      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+         with:
+           image-ref: ${{ matrix.image }}
+           format: table
+diff --git a/.gitleaksignore b/.gitleaksignore
+new file mode 100644
+index 0000000..c0cace6
+--- /dev/null
++++ b/.gitleaksignore
+@@ -0,0 +1,2 @@
++# Verified false positive: empty shell variable initialization, not a credential.
++9fe85dd2f1a309038c79d7b54290f726fac1ce84:backend/assets/linux_agent/install.sh:generic-api-key:6
+diff --git a/backend/assets/linux_agent/install.sh b/backend/assets/linux_agent/install.sh
+index bc33e04..2b71e34 100755
+--- a/backend/assets/linux_agent/install.sh
++++ b/backend/assets/linux_agent/install.sh
+@@ -3,7 +3,7 @@
+ set -euo pipefail
+ 
+ SERVER_URL=""
+-ENROLLMENT_TOKEN=""
++unset ENROLLMENT_TOKEN
+ INTERVAL_MINUTES=60
+ while [[ $# -gt 0 ]]; do
+   case "$1" in
+@@ -16,7 +16,7 @@ done
+ 
+ [[ $EUID -eq 0 ]] || { echo "Run this installer as root." >&2; exit 1; }
+ [[ "$SERVER_URL" =~ ^https:// ]] || { echo "--server-url must use HTTPS." >&2; exit 1; }
+-[[ ${#ENROLLMENT_TOKEN} -ge 20 ]] || { echo "A valid --enrollment-token is required." >&2; exit 1; }
++[[ -n "${ENROLLMENT_TOKEN:-}" && ${#ENROLLMENT_TOKEN} -ge 20 ]] || { echo "A valid --enrollment-token is required." >&2; exit 1; }
+ [[ "$INTERVAL_MINUTES" =~ ^[0-9]+$ && "$INTERVAL_MINUTES" -ge 5 && "$INTERVAL_MINUTES" -le 1440 ]] || { echo "--interval-minutes must be 5-1440." >&2; exit 1; }
+ command -v curl >/dev/null || { echo "curl is required." >&2; exit 1; }
+ command -v python3 >/dev/null || { echo "python3 is required." >&2; exit 1; }
+diff --git a/backend/assets/linux_agent/lanlens-agent.py b/backend/assets/linux_agent/lanlens-agent.py
+index f9ac824..2e18d0e 100644
+--- a/backend/assets/linux_agent/lanlens-agent.py
++++ b/backend/assets/linux_agent/lanlens-agent.py
+@@ -7,6 +7,7 @@ import subprocess
+ import time
+ import tempfile
+ import shlex
++import shutil
+ import urllib.request
+ 
+ CONFIG = "/etc/lanlens-agent/agent.json"
+@@ -15,7 +16,7 @@ MAX_OUTPUT = 128000
+ 
+ def run(command):
+     try:
+-        result = subprocess.run(command, shell=True, text=True, stdout=subprocess.PIPE,
++        result = subprocess.run(command, text=True, stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL, timeout=30, check=False)
+         return result.stdout[:MAX_OUTPUT].strip()
+     except (OSError, subprocess.TimeoutExpired):
+@@ -30,7 +31,11 @@ def primary_network():
+             mac = open(f"/sys/class/net/{name}/address").read().strip()
+             state = open(f"/sys/class/net/{name}/operstate").read().strip()
+             if mac != "00:00:00:00:00:00" and state in ("up", "unknown"):
+-                ips = run(f"ip -o -4 addr show dev {shlex.quote(name)} | awk '{{print $4}}' | cut -d/ -f1").splitlines()
++                ips = []
++                for line in run(["ip", "-o", "-4", "addr", "show", "dev", name]).splitlines():
++                    fields = line.split()
++                    if len(fields) >= 4 and fields[2] == "inet":
++                        ips.append(fields[3].split("/", 1)[0])
+                 return mac, ips
+         except OSError:
+             continue
+@@ -38,7 +43,14 @@ def primary_network():
+ 
+ 
+ def software():
+-    command = "if command -v dpkg-query >/dev/null; then dpkg-query -W -f='${binary:Package}\\t${Version}\\t${Architecture}\\n' | head -n 2000; elif command -v rpm >/dev/null; then rpm -qa --qf '%{NAME}\\t%{VERSION}-%{RELEASE}\\t%{ARCH}\\n' | head -n 2000; elif command -v apk >/dev/null; then apk info -v | head -n 2000; fi"
++    if shutil.which("dpkg-query"):
++        command = ["dpkg-query", "-W", "-f=${binary:Package}\t${Version}\t${Architecture}\n"]
++    elif shutil.which("rpm"):
++        command = ["rpm", "-qa", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}\n"]
++    elif shutil.which("apk"):
++        command = ["apk", "info", "-v"]
++    else:
++        return []
+     result = []
+     for line in run(command).splitlines()[:2000]:
+         values = line.split("\t")
+@@ -55,30 +67,47 @@ def software():
+ 
+ def findings():
+     commands = [
+-        ("hardware", "vendor", "cat /sys/class/dmi/id/sys_vendor 2>/dev/null"),
+-        ("hardware", "model", "cat /sys/class/dmi/id/product_name 2>/dev/null"),
+-        ("hardware", "serial", "cat /sys/class/dmi/id/product_serial 2>/dev/null"),
+-        ("hardware", "cpu", "lscpu 2>/dev/null"),
+-        ("hardware", "memory", "free -h 2>/dev/null"),
+-        ("hardware", "disks", "lsblk -d -o NAME,SIZE,TYPE,MODEL 2>/dev/null"),
+-        ("os", "release", "cat /etc/os-release 2>/dev/null"),
+-        ("os", "kernel", "uname -r"),
+-        ("os", "hostname", "hostname -f 2>/dev/null || hostname"),
+-        ("os", "uptime", "uptime"),
+-        ("service", "systemd_units", "systemctl list-units --type=service --state=running --no-pager --no-legend 2>/dev/null"),
+-        ("container", "docker_containers", "docker ps --format '{{.ID}}\t{{.Image}}\t{{.Names}}\t{{.Status}}' 2>/dev/null"),
+-        ("container", "podman_containers", "podman ps --format '{{.ID}}\t{{.Image}}\t{{.Names}}\t{{.Status}}' 2>/dev/null"),
+-        ("hypervisor", "kvm_vms", "virsh list --all 2>/dev/null"),
+-        ("hypervisor", "proxmox_qemu", "qm list 2>/dev/null"),
++        ("hardware", "vendor", ["cat", "/sys/class/dmi/id/sys_vendor"]),
++        ("hardware", "model", ["cat", "/sys/class/dmi/id/product_name"]),
++        ("hardware", "serial", ["cat", "/sys/class/dmi/id/product_serial"]),
++        ("hardware", "cpu", ["lscpu"]),
++        ("hardware", "memory", ["free", "-h"]),
++        ("hardware", "disks", ["lsblk", "-d", "-o", "NAME,SIZE,TYPE,MODEL"]),
++        ("os", "release", ["cat", "/etc/os-release"]),
++        ("os", "kernel", ["uname", "-r"]),
++        ("os", "hostname", ["hostname", "-f"]),
++        ("os", "uptime", ["uptime"]),
++        ("service", "systemd_units", ["systemctl", "list-units", "--type=service", "--state=running", "--no-pager", "--no-legend"]),
++        ("container", "docker_containers", ["docker", "ps", "--format", "{{.ID}}\t{{.Image}}\t{{.Names}}\t{{.Status}}"]),
++        ("container", "podman_containers", ["podman", "ps", "--format", "{{.ID}}\t{{.Image}}\t{{.Names}}\t{{.Status}}"]),
++        ("hypervisor", "kvm_vms", ["virsh", "list", "--all"]),
++        ("hypervisor", "proxmox_qemu", ["qm", "list"]),
+     ]
+     result = []
+     for finding_type, key, command in commands:
+         value = run(command)
++        if key == "hostname" and not value:
++            value = socket.gethostname()
+         if value:
+             result.append({"finding_type": finding_type, "key": key, "value": value, "source": "lanlens_linux_agent"})
+     return result
+ 
+ 
++def os_pretty_name():
++    # Parse the release file as data rather than sourcing shell code.
++    for path in ("/etc/os-release", "/usr/lib/os-release"):
++        try:
++            with open(path, encoding="utf-8") as source:
++                for line in source:
++                    if line.startswith("PRETTY_NAME="):
++                        values = shlex.split(line.split("=", 1)[1], comments=False)
++                        return " ".join(values) or "Linux"
++            return "Linux"
++        except (OSError, ValueError):
++            continue
++    return "Linux"
++
++
+ def report(config):
+     mac, ips = primary_network()
+     if not mac:
+@@ -95,9 +124,9 @@ def report(config):
+     finally:
+         if os.path.exists(path):
+             os.unlink(path)
+-    os_info = run(". /etc/os-release 2>/dev/null; echo \"${PRETTY_NAME:-Linux}\"") or "Linux"
++    os_info = os_pretty_name()
+     payload = {"sequence": config["sequence"], "hostname": socket.gethostname(), "primary_mac": mac,
+-               "os_info": os_info, "kernel_version": run("uname -r"), "ip_addresses": ips,
++               "os_info": os_info, "kernel_version": run(["uname", "-r"]), "ip_addresses": ips,
+                "software": software(), "findings": findings(), "platform": "linux"}
+     request = urllib.request.Request(config["server_url"].rstrip("/") + "/api/agents/report",
+         data=json.dumps(payload).encode(), headers={"Content-Type": "application/json", "Authorization": "Bearer " + config["agent_id"] + "." + config["agent_secret"]}, method="POST")
+@@ -109,8 +138,13 @@ def report(config):
+         return
+ 
+ 
+-with open(CONFIG) as source:
+-    config = json.load(source)
+-while True:
+-    report(config)
+-    time.sleep(max(5, min(int(config.get("interval_minutes", 60)), 1440)) * 60)
++def main():
++    with open(CONFIG) as source:
++        config = json.load(source)
++    while True:
++        report(config)
++        time.sleep(max(5, min(int(config.get("interval_minutes", 60)), 1440)) * 60)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/backend/cli/migrate_db.py b/backend/cli/migrate_db.py
+index 5730cf1..b8c770f 100644
+--- a/backend/cli/migrate_db.py
++++ b/backend/cli/migrate_db.py
+@@ -22,8 +22,8 @@ def _column_exists(conn, table: str, column: str) -> bool:
+     except Exception:
+         # Fallback to SQLite PRAGMA
+         try:
+-            result = conn.execute(text(f"PRAGMA table_info({table})"))
+-            return any(row[1] == column for row in result)
++            result = conn.execute(text("SELECT name FROM pragma_table_info(:table)"), {"table": table})
++            return any(row[0] == column for row in result)
+         except Exception:
+             return False
+ 
+@@ -67,8 +67,8 @@ def _has_unique_device_views_constraint(conn) -> bool:
+         if not row[2]:
+             continue
+         idx_name = row[1]
+-        columns = conn.execute(text(f"PRAGMA index_info({idx_name})")).fetchall()
+-        if [col[2] for col in columns] == ["user_id", "device_id"]:
++        columns = conn.execute(text("SELECT name FROM pragma_index_info(:index_name) ORDER BY seqno"), {"index_name": idx_name}).fetchall()
++        if [col[0] for col in columns] == ["user_id", "device_id"]:
+             return True
+     return False
+ 
+@@ -818,7 +818,8 @@ def migrate():
+             "tls_error": "ALTER TABLE services ADD COLUMN tls_error TEXT",
+         }.items():
+             if _table_exists(conn, "services") and not _column_exists(conn, "services", column):
+-                conn.execute(text(ddl))
++                # DDL comes only from the fixed migration map above; no user input.
++                conn.exec_driver_sql(ddl)
+                 conn.commit()
+                 print(f"Migration: added services.{column}")
+             elif _table_exists(conn, "services"):
+@@ -883,7 +884,8 @@ def migrate():
+             "layer1_errors_per_minute",
+         ):
+             if _table_exists(conn, "snmp_interfaces") and not _column_exists(conn, "snmp_interfaces", column):
+-                conn.execute(text(f"ALTER TABLE snmp_interfaces ADD COLUMN {column} FLOAT"))
++                # Column names come exclusively from the fixed tuple above.
++                conn.exec_driver_sql(f"ALTER TABLE snmp_interfaces ADD COLUMN {column} FLOAT")
+                 conn.commit()
+                 print(f"Migration: added snmp_interfaces.{column}")
+             elif _table_exists(conn, "snmp_interfaces"):
+diff --git a/backend/services/idoit.py b/backend/services/idoit.py
+index af08c2b..f068cc5 100644
+--- a/backend/services/idoit.py
++++ b/backend/services/idoit.py
+@@ -1014,6 +1014,12 @@ def _software_assignments(findings: dict[str, dict[str, Any]]) -> list[dict[str,
+     entry = findings.get("software", {}).get("installed_software")
+     raw = entry.get("value") if isinstance(entry, dict) else None
+     values = _decode_finding_value(raw)
++    if isinstance(values, dict):
++        values = [values]  # PowerShell ConvertTo-Json emits an object for a single result.
++    elif isinstance(values, str):
++        # SSH package collectors emit tab-separated package, version and architecture.
++        rows = [line.split("\t") for line in values.splitlines() if "\t" in line]
++        values = [{"name": row[0], "version": row[1]} for row in rows if len(row) >= 2]
+     if not isinstance(values, list):
+         return []
+     result: list[dict[str, str]] = []
+@@ -1847,6 +1853,13 @@ def _operating_system_match_key(value: Any) -> str:
+     return " ".join(parts)
+ 
+ 
++def _windows_server_product_title(value: str) -> str:
++    """Strip only a trailing Windows NT build from a named server release."""
++    if not re.search(r"\bwindows\s+server\s+20\d{2}\b", value, re.IGNORECASE):
++        return value
++    return re.sub(r"\s+\d+\.\d+\.\d+(?:\.\d+)?$", "", value).strip()
++
++
+ def _windows_server_edition(value: Any) -> str | None:
+     text = _normalized_match_text(value)
+     if not re.search(r"\bwindows\s+server\b", text):
+@@ -2065,123 +2078,101 @@ class IdoitClient:
+                         return object_id
+         return None
+ 
+-    async def resolve_operating_system(self, title: str, create_missing: bool = False) -> dict[str, Any]:
+-        """Resolve an exact i-doit Operating System object without using app objects.
+-
+-        Operating-system assignments are object-browser relationships. Restrict
+-        lookup and creation to C__OBJTYPE__OPERATING_SYSTEM so an Application
+-        object with the same display name can never be linked accidentally.
+-        """
++    async def _resolve_inventory_object(self, title: str, object_type: str, create_missing: bool,
++                                        normalize_os: bool = False) -> dict[str, Any]:
++        """Resolve inventory links using documented, type-scoped i-doit filters."""
+         wanted = re.sub(r"\s+", " ", (title or "").strip())[:255]
+         if not wanted:
+             return {"object_id": None, "action": "skipped_empty"}
+-        object_type = "C__OBJTYPE__OPERATING_SYSTEM"
+-        wanted_key = _operating_system_match_key(wanted)
+-        wanted_edition = _windows_server_edition(wanted)
+-        lookup_title = " ".join(wanted_key.split())
+-        queries = [
+-            {"filter": {"title": wanted, "type": object_type}},
+-            {"filter": {"type": object_type}, "q": wanted},
+-            {"type": object_type, "q": wanted},
+-        ]
+-        if lookup_title and _normalized_match_text(lookup_title) != _normalized_match_text(wanted):
+-            queries.extend((
+-                {"filter": {"type": object_type}, "q": lookup_title},
+-                {"type": object_type, "q": lookup_title},
+-            ))
+-        successful_lookup = False
+-        last_error: IdoitConnectionError | None = None
+-        normalized_candidates: dict[str, dict[str, str]] = {}
+-        for params in queries:
+-            try:
+-                result = await self.read_objects(params)
+-                successful_lookup = True
+-            except IdoitConnectionError as exc:
+-                last_error = exc
+-                continue
+-            for entry in _category_entries(result):
+-                if _normalized_match_text(_object_entry_title(entry)) != _normalized_match_text(wanted):
+-                    continue
++        product_title = _windows_server_product_title(wanted) if normalize_os else wanted
++        wanted_key = _operating_system_match_key(wanted) if normalize_os else ""
++        wanted_edition = _windows_server_edition(wanted) if normalize_os else None
++        exact_candidates: dict[str, str] = {}
++        normalized_candidates: dict[str, str] = {}
++
++        def collect(entries: list[dict[str, Any]]) -> None:
++            for entry in entries:
+                 candidate_type = _object_entry_type_constant(entry)
+                 if candidate_type and candidate_type != object_type:
+                     continue
+-                object_id = _object_entry_id(entry)
+-                if object_id:
+-                    return {"object_id": object_id, "action": "matched", "title": wanted}
+-                continue
+-            if not wanted_key:
+-                continue
+-            for entry in _category_entries(result):
+-                candidate_type = _object_entry_type_constant(entry)
+-                if candidate_type and candidate_type != object_type:
++                # The documented typed filter may return a numeric type ID.
++                # Do not use unscoped queries or accept archived/deleted objects.
++                status = str(_plain_category_value(entry.get("status")) or "")
++                if status and status not in ("2", "C__RECORD_STATUS__NORMAL"):
+                     continue
++                object_id = _object_entry_id(entry)
+                 candidate_title = _object_entry_title(entry)
+-                if _operating_system_match_key(candidate_title) != wanted_key:
++                if not object_id or not candidate_title:
+                     continue
+-                if wanted_edition and _windows_server_edition(candidate_title) != wanted_edition:
+-                    continue
+-                object_id = _object_entry_id(entry)
+-                if object_id:
+-                    normalized_candidates[object_id] = {
+-                        "object_id": object_id,
+-                        "title": candidate_title,
+-                    }
+-        if len(normalized_candidates) == 1:
+-            matched = next(iter(normalized_candidates.values()))
+-            return {
+-                "object_id": matched["object_id"],
+-                "action": "matched_normalized",
+-                "title": wanted,
+-                "matched_title": matched["title"],
+-            }
+-        if len(normalized_candidates) > 1:
+-            return {
+-                "object_id": None,
+-                "action": "ambiguous_match",
+-                "title": wanted,
+-                "candidates": [candidate["title"] for candidate in normalized_candidates.values()],
+-            }
+-        if not successful_lookup and last_error is not None:
+-            raise last_error
++                if _normalized_match_text(candidate_title) == _normalized_match_text(wanted):
++                    exact_candidates[object_id] = candidate_title
++                elif normalize_os and wanted_key and _operating_system_match_key(candidate_title) == wanted_key:
++                    if not wanted_edition or _windows_server_edition(candidate_title) == wanted_edition:
++                        normalized_candidates[object_id] = candidate_title
++
++        def resolution(candidates: dict[str, str], normalized: bool) -> dict[str, Any] | None:
++            if len(candidates) > 1:
++                return {"object_id": None, "action": "ambiguous_match", "title": wanted,
++                        "candidates": list(candidates.values())}
++            if len(candidates) == 1:
++                object_id, matched_title = next(iter(candidates.items()))
++                result = {"object_id": object_id, "action": "matched_normalized" if normalized else "matched",
++                          "title": wanted}
++                if normalized:
++                    result["matched_title"] = matched_title
++                return result
++            return None
++
++        # Use exact title filters first, including the human-readable OS title.
++        # The API documents filter.title, not a top-level q search for this method.
++        for query_title in dict.fromkeys((wanted, product_title)):
++            entries = _category_entries(await self.read_objects({
++                "filter": {"type": object_type, "title": query_title, "status": "C__RECORD_STATUS__NORMAL"},
++            }))
++            collect(entries)
++            if exact := resolution(exact_candidates, False):
++                return exact
++
++        # An exact product-title result is enough if it is unique and has a
++        # specific edition. Otherwise inspect the scoped catalog to establish
++        # uniqueness rather than guessing or creating a duplicate.
++        product_matches = {key: value for key, value in normalized_candidates.items()
++                           if _normalized_match_text(value) == _normalized_match_text(product_title)}
++        if wanted_edition and product_title != wanted and product_matches:
++            return resolution(product_matches, True)
++
++        if normalize_os:
++            page_size, maximum = 500, 5000
++            seen: set[str] = set()
++            complete = False
++            for offset in range(0, maximum, page_size):
++                entries = _category_entries(await self.read_objects({
++                    "filter": {"type": object_type, "status": "C__RECORD_STATUS__NORMAL"},
++                    "limit": f"{offset},{page_size}", "order_by": "id", "sort": "ASC",
++                }))
++                ids = {object_id for entry in entries if (object_id := _object_entry_id(entry))}
++                collect(entries)
++                if len(entries) < page_size:
++                    complete = True
++                    break
++                if not ids - seen:
++                    break
++                seen.update(ids)
++            if not complete:
++                return {"object_id": None, "action": "lookup_incomplete", "title": wanted}
++            if result := resolution(exact_candidates, False) or resolution(normalized_candidates, True):
++                return result
+         if not create_missing:
+             return {"object_id": None, "action": "match_required", "title": wanted}
+-        object_id = await self.create_object(wanted, object_type)
++        object_id = await self.create_object(product_title, object_type)
+         return {"object_id": object_id, "action": "created", "title": wanted}
+ 
++    async def resolve_operating_system(self, title: str, create_missing: bool = False) -> dict[str, Any]:
++        return await self._resolve_inventory_object(title, "C__OBJTYPE__OPERATING_SYSTEM", create_missing,
++                                                    normalize_os=True)
++
+     async def resolve_application(self, title: str, create_missing: bool = False) -> dict[str, Any]:
+-        """Resolve one i-doit Application object for a detected software title."""
+-        wanted = re.sub(r"\s+", " ", (title or "").strip())[:255]
+-        if not wanted:
+-            return {"object_id": None, "action": "skipped_empty"}
+-        object_type = "C__OBJTYPE__APPLICATION"
+-        queries = (
+-            {"filter": {"title": wanted, "type": object_type}},
+-            {"filter": {"type": object_type}, "q": wanted},
+-            {"type": object_type, "q": wanted},
+-        )
+-        successful_lookup = False
+-        last_error: IdoitConnectionError | None = None
+-        for params in queries:
+-            try:
+-                result = await self.read_objects(params)
+-                successful_lookup = True
+-            except IdoitConnectionError as exc:
+-                last_error = exc
+-                continue
+-            for entry in _category_entries(result):
+-                if _normalized_match_text(_object_entry_title(entry)) != _normalized_match_text(wanted):
+-                    continue
+-                candidate_type = _object_entry_type_constant(entry)
+-                if candidate_type and candidate_type != object_type:
+-                    continue
+-                if object_id := _object_entry_id(entry):
+-                    return {"object_id": object_id, "action": "matched", "title": wanted}
+-        if not successful_lookup and last_error is not None:
+-            raise last_error
+-        if not create_missing:
+-            return {"object_id": None, "action": "match_required", "title": wanted}
+-        object_id = await self.create_object(wanted, object_type)
+-        return {"object_id": object_id, "action": "created", "title": wanted}
++        return await self._resolve_inventory_object(title, "C__OBJTYPE__APPLICATION", create_missing)
+ 
+     async def find_object_by_sysid(self, sysid: str, object_type: Optional[str] = None) -> Optional[str]:
+         """Find an existing i-doit object by exact SYSID before fuzzy identity matching."""
+@@ -2603,9 +2594,9 @@ class IdoitClient:
+         try:
+             result = await self.read_category(object_id, category)
+         except IdoitConnectionError:
+-            # A failed read cannot establish that an existing OS assignment is
+-            # absent. Propagate it so a retry never appends a duplicate link.
+-            if category == "C__CATG__OPERATING_SYSTEM":
++            # A failed read cannot establish that an existing software assignment
++            # is absent. Propagate it rather than appending duplicate links.
++            if category in {"C__CATG__OPERATING_SYSTEM", "C__CATG__APPLICATION"}:
+                 raise
+             return None
+         entries = _category_entries(result)
+diff --git a/backend/tests/test_idoit_export.py b/backend/tests/test_idoit_export.py
+index fad83a9..333bbdd 100644
+--- a/backend/tests/test_idoit_export.py
++++ b/backend/tests/test_idoit_export.py
+@@ -386,6 +386,18 @@ class IdoitExportCsvTest(unittest.TestCase):
+         finally:
+             db.close()
+ 
++    def test_payload_accepts_single_software_object_and_linux_package_rows(self):
++        from backend.services.idoit import _software_assignments
++        def extract(value):
++            return _software_assignments({"software": {"installed_software": {"value": value}}})
++        self.assertEqual(extract({"Name": "Example App", "Version": "1.2"}), [
++            {"title": "Example App", "assigned_version": "1.2"},
++        ])
++        self.assertEqual(extract("example-package\t1.2\tamd64\nother-package\t2.0\tamd64"), [
++            {"title": "example-package", "assigned_version": "1.2"},
++            {"title": "other-package", "assigned_version": "2.0"},
++        ])
++
+     def test_default_idoit_payload_maps_new_inventory_to_standard_categories(self):
+         db = self.Session()
+         try:
+@@ -682,24 +694,46 @@ class IdoitSyncMatchingTest(unittest.IsolatedAsyncioTestCase):
+     async def test_operating_system_resolution_ignores_windows_wmi_build_suffix(self):
+         class WindowsServerSearchClient(IdoitClient):
+             async def read_objects(self, params):
++                # Simulate the documented exact title filter and numeric type response.
++                if params.get("filter", {}).get("title") != "Microsoft Windows Server 2022 Standard":
++                    return []
+                 return [{
+-                    "id": "141514",
+-                    "title": "Microsoft Windows Server 2025 Standard",
+-                    "type_const": "C__OBJTYPE__OPERATING_SYSTEM",
++                    "id": "321",
++                    "title": "Microsoft Windows Server 2022 Standard",
++                    "type": "42",
++                    "status": "2",
+                 }]
+ 
+         client = WindowsServerSearchClient(get_config(self.Session()))
+         resolution = await client.resolve_operating_system(
+-            "Microsoft Windows Server 2025 Standard 10.0.26100"
++            "Microsoft Windows Server 2022 Standard 10.0.20348"
+         )
+ 
+         self.assertEqual(resolution, {
+-            "object_id": "141514",
++            "object_id": "321",
+             "action": "matched_normalized",
+-            "title": "Microsoft Windows Server 2025 Standard 10.0.26100",
+-            "matched_title": "Microsoft Windows Server 2025 Standard",
++            "title": "Microsoft Windows Server 2022 Standard 10.0.20348",
++            "matched_title": "Microsoft Windows Server 2022 Standard",
+         })
+ 
++    async def test_application_lookup_uses_typed_title_and_rejects_ambiguity(self):
++        class ApplicationSearchClient(IdoitClient):
++            async def read_objects(self, params):
++                self.assert_query = params
++                return [
++                    {"id": "101", "title": "Example Application", "type": "7", "status": "2"},
++                    {"id": "102", "title": "Example Application", "type": "7", "status": "2"},
++                    {"id": "103", "title": "Example Application", "type_const": "C__OBJTYPE__OPERATING_SYSTEM"},
++                ]
++            async def create_object(self, title, object_type):
++                raise AssertionError("ambiguous titles must not create another object")
++
++        client = ApplicationSearchClient(get_config(self.Session()))
++        result = await client.resolve_application("Example Application", create_missing=True)
++        self.assertEqual(client.assert_query["filter"]["type"], "C__OBJTYPE__APPLICATION")
++        self.assertEqual(client.assert_query["filter"]["title"], "Example Application")
++        self.assertEqual(result["action"], "ambiguous_match")
++
+     async def test_operating_system_resolution_rejects_mismatched_windows_server_edition(self):
+         class EditionSearchClient(IdoitClient):
+             async def read_objects(self, params):
+diff --git a/backend/tests/test_linux_agent_commands.py b/backend/tests/test_linux_agent_commands.py
+new file mode 100644
+index 0000000..e24957e
+--- /dev/null
++++ b/backend/tests/test_linux_agent_commands.py
+@@ -0,0 +1,25 @@
++import importlib.util
++from pathlib import Path
++from unittest.mock import patch
++
++spec = importlib.util.spec_from_file_location(
++    "linux_agent", Path(__file__).resolve().parents[1] / "assets/linux_agent/lanlens-agent.py"
++)
++agent = importlib.util.module_from_spec(spec)
++spec.loader.exec_module(agent)
++
++
++def test_agent_executes_argument_vectors_without_shell():
++    with patch.object(agent.subprocess, "run") as subprocess_run:
++        subprocess_run.return_value.stdout = "result\n"
++        assert agent.run(["ip", "addr", "show", "dev", "eth0;unexpected"]) == "result"
++        assert subprocess_run.call_args.args[0] == ["ip", "addr", "show", "dev", "eth0;unexpected"]
++        assert not subprocess_run.call_args.kwargs.get("shell", False)
++
++
++def test_agent_software_inventory_preserves_package_fields():
++    with patch.object(agent.shutil, "which", return_value="/usr/bin/dpkg-query"), patch.object(
++        agent, "run", return_value="package\t1.2\tamd64\n"
++    ) as run:
++        assert agent.software() == [{"name": "package", "version": "1.2", "architecture": "amd64"}]
++        assert run.call_args.args[0][:2] == ["dpkg-query", "-W"]
+diff --git a/backend/tests/test_service_tls_and_ping.py b/backend/tests/test_service_tls_and_ping.py
+index bbfe83c..bd347ac 100644
+--- a/backend/tests/test_service_tls_and_ping.py
++++ b/backend/tests/test_service_tls_and_ping.py
+@@ -7,6 +7,7 @@ from unittest.mock import patch
+ from fastapi import HTTPException
+ from sqlalchemy import create_engine
+ from sqlalchemy.orm import sessionmaker
++from sqlalchemy.pool import StaticPool
+ 
+ os.environ.setdefault("SECRET_KEY", "test-secret-key-for-service-tls-tests-12345")
+ 
+@@ -21,12 +22,18 @@ from backend.services.settings_helpers import is_advanced_feature_enabled, is_ad
+ 
+ class ServiceTlsAndPingTests(unittest.TestCase):
+     def setUp(self):
+-        self.engine = create_engine("sqlite:///:memory:")
++        # Port scan persistence runs in asyncio.to_thread; share the test database.
++        self.engine = create_engine(
++            "sqlite:///:memory:",
++            connect_args={"check_same_thread": False},
++            poolclass=StaticPool,
++        )
+         Base.metadata.create_all(self.engine)
+         self.Session = sessionmaker(bind=self.engine)
+ 
+     def tearDown(self):
+         Base.metadata.drop_all(self.engine)
++        self.engine.dispose()
+ 
+     def test_tls_resolver_blocks_loopback_targets(self):
+         with patch("backend.routers.services.socket.getaddrinfo", return_value=[
