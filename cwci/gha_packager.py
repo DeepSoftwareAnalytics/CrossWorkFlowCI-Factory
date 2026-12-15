@@ -1203,10 +1203,12 @@ def _try_agent_live_container_rescue(
     for wcmd in warm_cmds:
         rescue_lines.append(f"(cd /_rec/repo && timeout 90 bash -c {shlex.quote(wcmd)}) || true")
 
-    # Sync any newly downloaded wheels/npm/pnpm caches and re-reset /_rec/repo to clean right_sha before Phase-2 re-run!
+    # Sync any newly downloaded wheels/npm/pnpm/uv caches (including pip http-v2 .body wheels and /_rec/xdg/uv) before Phase-2!
     rescue_lines.extend([
+        "mkdir -p /opt/wheels /opt/eco-cache/uv /opt/npm-cache/pnpm-store",
         "for pcache in /opt/pip-cache /root/.cache/pip /_rec/xdg/pip; do [ -d \"$pcache\" ] && find \"$pcache\" -type f \\( -name '*.whl' -o -name '*.tar.gz' \\) -exec cp -n {} /opt/wheels/ \\; 2>/dev/null || true; done",
-        "if [ -d /root/.cache/uv ] && [ ! -L /root/.cache/uv ]; then cp -an /root/.cache/uv/. /opt/eco-cache/uv/ 2>/dev/null || true; fi",
+        "python3 -c \"import email,glob,os,re,shutil,zipfile\nfor r in ('/opt/pip-cache','/root/.cache/pip','/_rec/xdg/pip'):\n for bf in glob.glob(r+'/http-v2/**/*.body',recursive=True):\n  try:\n   if not zipfile.is_zipfile(bf): continue\n   with zipfile.ZipFile(bf) as z:\n    ns=z.namelist(); wf=[x for x in ns if x.endswith('.dist-info/WHEEL')]; mf=[x for x in ns if x.endswith('.dist-info/METADATA')]\n    if not (wf and mf): continue\n    md=email.message_from_bytes(z.read(mf[0])); wd=email.message_from_bytes(z.read(wf[0]))\n    nm=re.sub(r'[-_.]+','_',str(md.get('Name') or '').strip()); vr=re.sub(r'[-_.]+','_',str(md.get('Version') or '').strip()); tgs=wd.get_all('Tag') or []\n    if nm and vr and tgs:\n     dst=f'/opt/wheels/{nm}-{vr}-{\\\".\\\".join(t.split(\\\"-\\\")[0] for t in [tgs[0]]) if False else tgs[0]}.whl'\n     if not os.path.exists(dst): shutil.copy2(bf,dst)\n  except Exception: pass\" 2>/dev/null || true",
+        "for ucache in /_rec/xdg/uv /root/.cache/uv; do [ -d \"$ucache\" ] && [ ! -L \"$ucache\" ] && cp -an \"$ucache/.\" /opt/eco-cache/uv/ 2>/dev/null || true; done",
         "for pstore in /_rec/xdg/pnpm/store /root/.local/share/pnpm/store; do [ -d \"$pstore\" ] && [ ! -L \"$pstore\" ] && cp -an \"$pstore/.\" /opt/npm-cache/pnpm-store/ 2>/dev/null || true; done",
         "git -C /_rec/repo reset --hard HEAD >/dev/null 2>&1 || true",
         "git -C /_rec/repo clean -xfd >/dev/null 2>&1 || true",
@@ -2077,7 +2079,7 @@ if [[ $1 == check || $1 == repair ]]; then
         export COREPACK_ENABLE_NETWORK=0
     else
         export CARGO_NET_OFFLINE=false NPM_CONFIG_OFFLINE=false npm_config_offline=false UV_OFFLINE=0
-        export CARGO_NET_GIT_FETCH_WITH_CLI=true CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse
+        export CARGO_NET_GIT_FETCH_WITH_CLI=true CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse CARGO_NET_RETRY=1 CARGO_HTTP_TIMEOUT=20
     fi
     for root in "$@"; do
         [[ -d "$root" ]] || continue
@@ -7547,7 +7549,7 @@ fi
             try:
                 rc_smoke = subprocess.run(
                     ["docker", "exec", cname, *smoke],
-                    stdout=log, stderr=subprocess.STDOUT, check=False, timeout=720,
+                    stdout=log, stderr=subprocess.STDOUT, check=False, timeout=240,
                 )
                 if rc_smoke.returncode != 0:
                     if _smoke_strict:
@@ -7558,9 +7560,9 @@ fi
             except subprocess.TimeoutExpired as exc:
                 if _smoke_strict:
                     raise PrimaryRecordFailedError(
-                        "precommit_offline_preflight_timeout: pre-seal offline dependency check timed out after 720s"
+                        "precommit_offline_preflight_timeout: pre-seal offline dependency check timed out after 240s"
                     ) from exc
-                log.write("[cwci-record-once] WARNING: opportunistic pre-seal timed out after 720s; proceeding with recorded cache\n")
+                log.write("[cwci-record-once] WARNING: opportunistic pre-seal timed out after 240s; proceeding with recorded cache\n")
 
         sanitize_script = f"""set -euo pipefail
 cd /
@@ -7658,6 +7660,48 @@ for _prisma_d in $(find /_rec -maxdepth 7 -type d -name '.prisma' 2>/dev/null | 
   mkdir -p /root/.cache/prisma
   cp -an "$_prisma_d/." /root/.cache/prisma/ 2>/dev/null || true
 done
+mkdir -p /opt/wheels /opt/eco-cache/uv /opt/npm-cache/pnpm-store 2>/dev/null || true
+for _uv_src in /_rec/xdg/uv /root/.cache/uv; do
+  if [ -d "$_uv_src" ] && [ ! -L "$_uv_src" ]; then
+    cp -an "$_uv_src/." /opt/eco-cache/uv/ 2>/dev/null || true
+  fi
+done
+for _ps_src in /_rec/xdg/pnpm/store /root/.local/share/pnpm/store; do
+  if [ -d "$_ps_src" ] && [ ! -L "$_ps_src" ]; then
+    cp -an "$_ps_src/." /opt/npm-cache/pnpm-store/ 2>/dev/null || true
+  fi
+done
+for _pip_src in /opt/pip-cache /root/.cache/pip /_rec/xdg/pip; do
+  [ -d "$_pip_src" ] && find "$_pip_src" -type f \\( -name '*.whl' -o -name '*.tar.gz' \\) -exec cp -n {{}} /opt/wheels/ \\; 2>/dev/null || true
+done
+python3 - <<'PY_HARVEST_HTTPV2_WHEELS' 2>/dev/null || true
+import email, glob, os, re, shutil, zipfile
+for root_d in ('/opt/pip-cache', '/root/.cache/pip', '/_rec/xdg/pip'):
+    for bf in glob.glob(root_d + '/http-v2/**/*.body', recursive=True):
+        try:
+            if not zipfile.is_zipfile(bf):
+                continue
+            with zipfile.ZipFile(bf) as zf:
+                names = zf.namelist()
+                wfs = [x for x in names if x.endswith('.dist-info/WHEEL')]
+                mfs = [x for x in names if x.endswith('.dist-info/METADATA')]
+                if not (wfs and mfs):
+                    continue
+                md = email.message_from_bytes(zf.read(mfs[0]))
+                wd = email.message_from_bytes(zf.read(wfs[0]))
+                nm = re.sub(r'[-_.]+', '_', str(md.get('Name') or '').strip())
+                vr = str(md.get('Version') or '').strip().replace('-', '_')
+                tags = [t.strip() for t in (wd.get_all('Tag') or []) if t and '-' in t]
+                if nm and vr and tags:
+                    py_t = '.'.join(sorted(set(t.split('-')[0] for t in tags)))
+                    abi_t = '.'.join(sorted(set(t.split('-')[1] for t in tags)))
+                    plat_t = '.'.join(sorted(set(t.split('-', 2)[2] for t in tags)))
+                    dst = '/opt/wheels/' + nm + '-' + vr + '-' + py_t + '-' + abi_t + '-' + plat_t + '.whl'
+                    if not os.path.exists(dst):
+                        shutil.copy2(bf, dst)
+        except Exception:
+            pass
+PY_HARVEST_HTTPV2_WHEELS
 rm -rf /app /_rec/* /_rec/.[!.]* /_rec/..?* /_rec /_work /github /tmp/* /tmp/.[!.]* /var/tmp/* /root/.bash_history /root/.gitconfig /root/.aspnet /var/cache/apt/archives/* 2>/dev/null || true
 rm -rf /opt/cargo-target/llvm-cov-target /opt/cargo-target/*/incremental /opt/cargo-target/*/*/incremental /opt/cargo-target/debug/examples /opt/cargo-target/release/examples 2>/dev/null || true
 find /opt/cargo-target/debug/deps /opt/cargo-target/release/deps -maxdepth 1 -type f -executable ! -name '*.so' ! -name '*.so.*' ! -name '*.dylib' ! -name '*.rlib' ! -name '*.rmeta' ! -name '*.a' -size +8M -delete 2>/dev/null || true
@@ -12451,6 +12495,14 @@ def build_gha_image(
                     eff_rc_timeout = min(cfg_rec_timeout, max(90, rec_wall_budget - 60))
                     rec_meta: dict[str, Any] = {"has_agent_causal_jobs": bool(_agent_causal_jobs)}
                     _smoke_tools = set(eco["tools"])
+                    if "rust" in _smoke_tools and len(_smoke_tools) >= 2:
+                        _kept_wf_blob = "\n".join(
+                            wf_texts.get(f".github/workflows/{_kw}", "") or wf_texts.get(_kw, "")
+                            for _kw in (kept_wfs or ())
+                        )
+                        _dp_txt = (dest / "developer.patch").read_text(encoding="utf-8", errors="ignore") if (dest / "developer.patch").is_file() else ""
+                        if not re.search(r"\b(?:cargo|rustc|rustup|maturin)\b", _kept_wf_blob, re.I) and not re.search(r"\.(?:rs|toml)\b", _dp_txt):
+                            _smoke_tools.discard("rust")
                     if eco.get("has_pnpm") or eco.get("has_yarn"):
                         _smoke_tools.add("node")
                     if eco.get("has_uv_sync"):

@@ -523,6 +523,12 @@ def _is_change_gate_job(jid: str, job: Any) -> bool:
     return False
 
 
+_NEGATIVE_CHANGE_OUTPUT_RE = re.compile(
+    r"^(?:docs[-_]?only|only[-_]?docs|skip(?:[-_a-z0-9]*)?|no[-_][a-z0-9_-]+|queue[-_]?tree[-_]?tested|unchanged|ignore(?:[-_a-z0-9]*)?)$",
+    re.I,
+)
+
+
 def _stub_skipped_change_gates(
     new_jobs: dict, jobs: dict, skipped_jids: set[str], job_reports: list[dict],
 ) -> None:
@@ -533,15 +539,26 @@ def _stub_skipped_change_gates(
     if not gates:
         return
 
+    def _out_repl(m: re.Match) -> str:
+        out_key = m.group("key")
+        return "'false'" if _NEGATIVE_CHANGE_OUTPUT_RE.match(out_key) else "'true'"
+
     def replace_expr(value: Any) -> Any:
         if isinstance(value, str):
             for gate in gates:
+                eg = re.escape(gate)
+                gate_ref = rf"(?:\bneeds\.{eg}|\bneeds\[\s*['\"]{eg}['\"]\s*\])"
+                out_ref = rf"(?:\.outputs\.(?P<key>[A-Za-z0-9_-]+)|(?:\.outputs|\[\s*['\"]outputs['\"]\s*\])\[\s*['\"](?P<bkey>[A-Za-z0-9_-]+)['\"]\s*\])"
                 value = re.sub(
-                    rf"\bneeds\.{re.escape(gate)}\.outputs\.[A-Za-z0-9_-]+\b",
-                    "'true'",
+                    gate_ref + out_ref,
+                    lambda m: "'false'" if _NEGATIVE_CHANGE_OUTPUT_RE.match(m.group("key") or m.group("bkey") or "") else "'true'",
                     value,
                 )
-                value = re.sub(rf"\bneeds\.{re.escape(gate)}\.result\b", "'success'", value)
+                value = re.sub(
+                    gate_ref + r"(?:\.result|\[\s*['\"]result['\"]\s*\])",
+                    "'success'",
+                    value,
+                )
             return value
         if isinstance(value, list):
             return [replace_expr(item) for item in value]

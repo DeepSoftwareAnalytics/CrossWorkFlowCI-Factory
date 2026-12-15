@@ -2592,6 +2592,40 @@ def collect(*, publish=True):
                 if r["repository"].casefold() not in eval_tripped
             ]
             result["build_ready"] = queues["build_ready"]
+        # Enforce max_heavy_compile_slots across already-running image-build lanes without restarting in-flight containers
+        thr_doc = read(store / "throttle.json") if (store / "throttle.json").is_file() else {}
+        hc_cap = int(thr_doc.get("max_heavy_compile_slots", policy.get("max_heavy_compile_slots", 1)) if thr_doc else 1)
+        if hc_cap >= 0:
+            now_h = time.time()
+            act_pairs: set[str] = set()
+            for sfp in store.glob("image-build*-status.json"):
+                try:
+                    sdoc = read(sfp) or {}
+                    if now_h - float(sdoc.get("updated") or 0) < 120.0:
+                        act_pairs.update(sdoc.get("active") or ())
+                except Exception:
+                    pass
+            heavy_markers = ("Cargo.toml", "pom.xml", "build.gradle", "build.gradle.kts", "CMakeLists.txt", "meson.build")
+            cur_heavy = 0
+            for ap in act_pairs:
+                rn, _, spn = ap.partition("@")
+                b_d = store / "builds" / rn.replace("/", "__") / spn / "wrong"
+                if b_d.is_dir() and any((b_d / hm).is_file() for hm in heavy_markers):
+                    cur_heavy += 1
+            if cur_heavy >= max(1, hc_cap):
+                kept_br = []
+                for r in queues["build_ready"]:
+                    pk = f"{r['repository']}@{r['wrong']}..{r['right']}"
+                    b_d = store / "builds" / r["repository"].replace("/", "__") / f"{r['wrong']}..{r['right']}"
+                    if pk in act_pairs or (b_d / "workflow-build" / "status.json").is_file():
+                        kept_br.append(r)
+                        continue
+                    w_d = b_d / "wrong"
+                    if w_d.is_dir() and any((w_d / hm).is_file() for hm in heavy_markers):
+                        continue
+                    kept_br.append(r)
+                queues["build_ready"] = kept_br
+                result["build_ready"] = kept_br
         brk_p = store / "blocked-repos.json"
         try:
             cur_brk = json.loads(brk_p.read_text(errors="replace")) if brk_p.is_file() else {}

@@ -2540,9 +2540,14 @@ def run_image_queue(follow, *, workers_override=None, boost=False, lane: str = "
             active_cats = {}
             active_heavy = 0
             for running_key in set(running.keys()) | primary_active:
-                repo_name = running_key.partition("@")[0]
+                repo_name, _, span_part = running_key.partition("@")
                 active_repos[repo_name] = active_repos.get(repo_name, 0) + 1
-                if _is_heavy_compile_repo(repo_name):
+                is_run_heavy = _is_heavy_compile_repo(repo_name)
+                if not is_run_heavy and span_part and not _LIGHT_RUST_CLI_RE.search(repo_name):
+                    _rbdir = STORE / "builds" / repo_name.replace("/", "__") / span_part
+                    if _rbdir.is_dir():
+                        _, is_run_heavy = _classify_repo_build_fs(_rbdir, span_part.split("..", 1)[0])
+                if is_run_heavy:
                     active_heavy += 1
                 for cat_id in running_cats.get(running_key) or ():
                     active_cats[cat_id] = active_cats.get(cat_id, 0) + 1
