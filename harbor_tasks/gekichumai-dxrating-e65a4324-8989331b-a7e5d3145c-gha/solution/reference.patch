@@ -1,0 +1,1959 @@
+diff --git a/apps/backend/drizzle/20261209100130_oauth_authorization_server/down.sql b/apps/backend/drizzle/20261209132259_oauth_authorization_server/down.sql
+similarity index 85%
+rename from apps/backend/drizzle/20261209100130_oauth_authorization_server/down.sql
+rename to apps/backend/drizzle/20261209132259_oauth_authorization_server/down.sql
+index 345a5f5..fce1ce5 100644
+--- a/apps/backend/drizzle/20261209100130_oauth_authorization_server/down.sql
++++ b/apps/backend/drizzle/20261209132259_oauth_authorization_server/down.sql
+@@ -3,5 +3,5 @@ DROP TABLE IF EXISTS "oauth_tokens";
+ DROP TABLE IF EXISTS "oauth_grants";
+ DROP TABLE IF EXISTS "oauth_authorization_codes";
+ DROP TABLE IF EXISTS "oauth_clients";
+-DELETE FROM "drizzle"."__drizzle_migrations" WHERE "name" = '20261209100130_oauth_authorization_server';
++DELETE FROM "drizzle"."__drizzle_migrations" WHERE "name" = '20261209132259_oauth_authorization_server';
+ COMMIT;
+diff --git a/apps/backend/drizzle/20261209100130_oauth_authorization_server/migration.sql b/apps/backend/drizzle/20261209132259_oauth_authorization_server/migration.sql
+similarity index 99%
+rename from apps/backend/drizzle/20261209100130_oauth_authorization_server/migration.sql
+rename to apps/backend/drizzle/20261209132259_oauth_authorization_server/migration.sql
+index c488ca2..37fa88b 100644
+--- a/apps/backend/drizzle/20261209100130_oauth_authorization_server/migration.sql
++++ b/apps/backend/drizzle/20261209132259_oauth_authorization_server/migration.sql
+@@ -43,6 +43,7 @@ CREATE TABLE "oauth_grants" (
+ 	"client_id" text NOT NULL,
+ 	"scopes" text[] NOT NULL,
+ 	"pinned_save_id" text,
++	"resource" text,
+ 	"revoked_at" timestamp with time zone,
+ 	"last_used_at" timestamp with time zone,
+ 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
+diff --git a/apps/backend/drizzle/20261209100130_oauth_authorization_server/snapshot.json b/apps/backend/drizzle/20261209132259_oauth_authorization_server/snapshot.json
+similarity index 99%
+rename from apps/backend/drizzle/20261209100130_oauth_authorization_server/snapshot.json
+rename to apps/backend/drizzle/20261209132259_oauth_authorization_server/snapshot.json
+index af7a8bb..6e86560 100644
+--- a/apps/backend/drizzle/20261209100130_oauth_authorization_server/snapshot.json
++++ b/apps/backend/drizzle/20261209132259_oauth_authorization_server/snapshot.json
+@@ -1,7 +1,7 @@
+ {
+   "version": "8",
+   "dialect": "postgres",
+-  "id": "75f7d95b-1173-4147-94d2-0ca59f9ee4f0",
++  "id": "489f8123-0c9a-4dc2-a73c-884b625acd7f",
+   "prevIds": [
+     "85164d7b-31cd-43d6-9a29-d82b7ee22aaf"
+   ],
+@@ -4268,6 +4268,19 @@
+       "schema": "public",
+       "table": "oauth_grants"
+     },
++    {
++      "type": "text",
++      "typeSchema": null,
++      "notNull": false,
++      "dimensions": 0,
++      "default": null,
++      "generated": null,
++      "identity": null,
++      "name": "resource",
++      "entityType": "columns",
++      "schema": "public",
++      "table": "oauth_grants"
++    },
+     {
+       "type": "timestamp with time zone",
+       "typeSchema": null,
+diff --git a/apps/backend/drizzle/migrations.lock.json b/apps/backend/drizzle/migrations.lock.json
+index 09d4aaf..fdad135 100644
+--- a/apps/backend/drizzle/migrations.lock.json
++++ b/apps/backend/drizzle/migrations.lock.json
+@@ -24,5 +24,5 @@
+   "20261207073730_maishift_oauth": "77f94bea6e468d9c3ea1dd88dc5ef36a2bb9c7e4cfc3cef58793f72e7b2d14b3",
+   "20261207093310_diving_fish_kamaitachi_oauth": "04627b0c9d4d0321f1955e1f1858f7c0e9d2a7b085bf4bcab4908cc07f82f1c0",
+   "20261209082020_personal_access_tokens": "1df3d4d976236f3461ee685d5e54e0482ea51ba7f636d211e4942655824311ba",
+-  "20261209100130_oauth_authorization_server": "71d8ecefa8015f6575709dc6a5f1836db1a10024fa490aa5dc64168e86039b2e"
++  "20261209132259_oauth_authorization_server": "ea3fa3a6ae769edd5273815bfb1585d5b7781b6fabebc4bc0f7f6bc96871f472"
+ }
+diff --git a/apps/backend/src/app.ts b/apps/backend/src/app.ts
+index 11051eb..5ea99ff 100644
+--- a/apps/backend/src/app.ts
++++ b/apps/backend/src/app.ts
+@@ -84,6 +84,7 @@ import {
+   OAuthProtocolError,
+   registerDcrClient,
+   revokeToken,
++  takeDcrRateLimit,
+   type TokenEndpointParams,
+ } from './services/oauth-as/service'
+ import type { AgentAuthError, AuthenticatedAgent } from './services/agent-io/principal'
+@@ -116,20 +117,17 @@ class HttpAdapterError extends Data.TaggedError('HttpAdapterError')<{
+ const app = new Hono<EvlogVariables>()
+ 
+ /**
+- * Refuses request bodies over `maxSize` bytes with an oRPC-shaped 413: at once when `Content-Length` says so,
+- * otherwise (a chunked upload) by counting the bytes as the handler reads them and answering 413 in place of
+- * whatever the handler made of the cut-off body.
++ * Refuses request bodies over `maxSize` bytes before buffering: at once when `Content-Length` says so,
++ * otherwise (a chunked upload) by counting the bytes as the handler reads them and answering with `makeTooLargeResponse`.
+  */
+-const cloudSaveBodyLimitOf = (maxSize: number) =>
++const bodySizeLimitOf = (maxSize: number, makeTooLargeResponse: () => Response) =>
+   createMiddleware(async (c, next) => {
+     const tooLarge = () => {
+       // The rest of the upload is not read: close the connection after the answer (Node), so a client does not send
+       // its next request on a connection the server is about to drop
+       const outgoing = (c.env as { outgoing?: { shouldKeepAlive?: boolean } } | undefined)?.outgoing
+       if (outgoing) outgoing.shouldKeepAlive = false
+-      return orpcErrorResponse(
+-        new ORPCError('PAYLOAD_TOO_LARGE', { message: `The request body is over ${maxSize} bytes` }),
+-      )
++      return makeTooLargeResponse()
+     }
+     const body = c.req.raw.body
+     if (!body) return next()
+@@ -166,8 +164,20 @@ const cloudSaveBodyLimitOf = (maxSize: number) =>
+       c.res = response
+     }
+   })
++
++const cloudSaveBodyLimitOf = (maxSize: number) =>
++  bodySizeLimitOf(maxSize, () =>
++    orpcErrorResponse(new ORPCError('PAYLOAD_TOO_LARGE', { message: `The request body is over ${maxSize} bytes` })),
++  )
+ const cloudSaveBodyLimit = cloudSaveBodyLimitOf(CLOUD_SAVE_BODY_LIMIT_BYTES)
+ const largeCloudSaveBodyLimit = cloudSaveBodyLimitOf(CLOUD_SAVE_LARGE_BODY_LIMIT_BYTES)
++const OAUTH_MAX_BODY_BYTES = 16 * 1024
++const oauthBodyLimit = bodySizeLimitOf(OAUTH_MAX_BODY_BYTES, () =>
++  oauthJsonResponse(
++    { error: 'invalid_request', error_description: `The request body is over ${OAUTH_MAX_BODY_BYTES} bytes.` },
++    413,
++  ),
++)
+ const isLargeCloudSaveUpload = (path: string) => /^\/api\/v1\/saves\/[^/]+\/(replace|client-imports)$/.test(path)
+ 
+ const API_CATALOG_PROFILE_URL = 'https://www.rfc-editor.org/info/rfc9727'
+@@ -512,7 +522,7 @@ const handleMcpEndpoint = (c: Context, requireAuth: boolean) => {
+             { 'WWW-Authenticate': wwwAuthenticate },
+           )
+         }
+-        const authOutcome = yield* authenticateAgentBearer(bearer).pipe(
++        const authOutcome = yield* authenticateAgentBearer(bearer, 'mcp').pipe(
+           Effect.map((agent) => ({ ok: true as const, agent })),
+           Effect.catchTag('AgentAuthError', (error: AgentAuthError) => Effect.succeed({ ok: false as const, error })),
+         )
+@@ -603,7 +613,7 @@ const OAUTH_NO_STORE_HEADERS = {
+ 
+ const oauthJsonResponse = (
+   payload: unknown,
+-  status: 200 | 201 | 400 | 401 | 429 | 500,
++  status: 200 | 201 | 400 | 401 | 413 | 429 | 500,
+   extra: Record<string, string> = {},
+ ) =>
+   new Response(JSON.stringify(payload), {
+@@ -618,6 +628,29 @@ const oauthJsonResponse = (
+ const oauthErrorResponse = (error: OAuthProtocolError) =>
+   oauthJsonResponse({ error: error.error, error_description: error.errorDescription }, error.status)
+ 
++const readOAuthParams = (request: Request, errorDescription: string) =>
++  Effect.gen(function* () {
++    const parsed = yield* Effect.tryPromise({
++      try: () => parseOAuthRequestParams(request),
++      catch: () =>
++        new OAuthProtocolError({
++          error: 'invalid_request',
++          errorDescription,
++          status: 400,
++        }),
++    })
++    if (!parsed) {
++      return yield* Effect.fail(
++        new OAuthProtocolError({
++          error: 'invalid_request',
++          errorDescription,
++          status: 400,
++        }),
++      )
++    }
++    return parsed
++  })
++
+ const parseOAuthRequestParams = async (request: Request): Promise<Record<string, unknown> | null> => {
+   const contentType = (request.headers.get('content-type') ?? '').toLowerCase()
+   const rawText = await request.text()
+@@ -646,12 +679,31 @@ const pickStringParams = (raw: Record<string, unknown>): TokenEndpointParams & {
+     client_secret: str('client_secret'),
+     code_verifier: str('code_verifier'),
+     refresh_token: str('refresh_token'),
++    resource: str('resource'),
+     token: str('token'),
+   }
+ }
+ 
++const dcrRateLimitMiddleware = createMiddleware(async (c, next) => {
++  const socketAddress = (c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)?.incoming?.socket
++    ?.remoteAddress
++  const address = clientAddress(c.req.raw.headers, socketAddress)
++  const retryAfter = takeDcrRateLimit(address)
++  if (retryAfter > 0) {
++    return oauthJsonResponse(
++      {
++        error: 'too_many_requests',
++        error_description: `Too many client registrations. Retry in ${retryAfter} seconds.`,
++      },
++      429,
++      { 'Retry-After': String(retryAfter) },
++    )
++  }
++  return next()
++})
++
+ // Dynamic Client Registration (RFC 7591)
+-app.post(OAUTH_REGISTER_PATH, (c) => {
++app.post(OAUTH_REGISTER_PATH, dcrRateLimitMiddleware, oauthBodyLimit, (c) => {
+   const socketAddress = (c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)?.incoming?.socket
+     ?.remoteAddress
+   const address = clientAddress(c.req.raw.headers, socketAddress)
+@@ -667,7 +719,7 @@ app.post(OAUTH_REGISTER_PATH, (c) => {
+           }),
+       })
+       const database = yield* Database
+-      const registered = yield* registerDcrClient(database, body, address)
++      const registered = yield* registerDcrClient(database, body, address, { rateLimitChecked: true })
+       return oauthJsonResponse(registered, 201)
+     }).pipe(
+       Effect.catchTag('OAuthProtocolError', (error) => Effect.succeed(oauthErrorResponse(error))),
+@@ -689,48 +741,25 @@ app.post(OAUTH_REGISTER_PATH, (c) => {
+ })
+ 
+ // OAuth 2.1 Token Endpoint (authorization_code with PKCE S256 & rotating refresh_token)
+-app.post(OAUTH_TOKEN_PATH, (c) =>
+-  runApp(
++app.post(OAUTH_TOKEN_PATH, oauthBodyLimit, (c) => {
++  const origin = getRequestOrigin(c)
++  return runApp(
+     Effect.gen(function* () {
+-      const parsed = yield* Effect.tryPromise({
+-        try: () => parseOAuthRequestParams(c.req.raw),
+-        catch: () => null,
+-      })
+-      if (!parsed) {
+-        return oauthErrorResponse(
+-          new OAuthProtocolError({
+-            error: 'invalid_request',
+-            errorDescription: 'Malformed token request body.',
+-            status: 400,
+-          }),
+-        )
+-      }
++      const parsed = yield* readOAuthParams(c.req.raw, 'Malformed token request body.')
+       const database = yield* Database
+       const featureFlags = yield* FeatureFlags
+-      const tokenResponse = yield* exchangeToken(database, featureFlags, pickStringParams(parsed))
++      const tokenResponse = yield* exchangeToken(database, featureFlags, pickStringParams(parsed), [origin])
+       return oauthJsonResponse(tokenResponse, 200)
+     }).pipe(Effect.catchTag('OAuthProtocolError', (error) => Effect.succeed(oauthErrorResponse(error)))),
+     { signal: c.req.raw.signal },
+-  ),
+-)
++  )
++})
+ 
+ // OAuth 2.1 Token Revocation Endpoint (RFC 7009)
+-app.post(OAUTH_REVOKE_PATH, (c) =>
++app.post(OAUTH_REVOKE_PATH, oauthBodyLimit, (c) =>
+   runApp(
+     Effect.gen(function* () {
+-      const parsed = yield* Effect.tryPromise({
+-        try: () => parseOAuthRequestParams(c.req.raw),
+-        catch: () => null,
+-      })
+-      if (!parsed) {
+-        return oauthErrorResponse(
+-          new OAuthProtocolError({
+-            error: 'invalid_request',
+-            errorDescription: 'Malformed revocation request body.',
+-            status: 400,
+-          }),
+-        )
+-      }
++      const parsed = yield* readOAuthParams(c.req.raw, 'Malformed revocation request body.')
+       const database = yield* Database
+       yield* revokeToken(database, pickStringParams(parsed))
+       return new Response(null, { status: 200, headers: OAUTH_NO_STORE_HEADERS })
+diff --git a/apps/backend/src/db/schema.ts b/apps/backend/src/db/schema.ts
+index ebd42ce..e7e63bb 100644
+--- a/apps/backend/src/db/schema.ts
++++ b/apps/backend/src/db/schema.ts
+@@ -674,6 +674,7 @@ export const oauthGrants = pgTable(
+     scopes: text('scopes').array().notNull(),
+     // CRITICAL: ON DELETE CASCADE so deleting a pinned save never widens a single-save grant into an all-saves grant.
+     pinned_save_id: text('pinned_save_id').references(() => scoreSaves.id, { onDelete: 'cascade' }),
++    resource: text('resource'),
+     revoked_at: timestamptz('revoked_at'),
+     last_used_at: timestamptz('last_used_at'),
+     created_at: timestamptz('created_at').defaultNow().notNull(),
+diff --git a/apps/backend/src/router.ts b/apps/backend/src/router.ts
+index 12b8753..2053a85 100644
+--- a/apps/backend/src/router.ts
++++ b/apps/backend/src/router.ts
+@@ -8,6 +8,7 @@ import type { RequestHeadersHandlerPluginContext, ResponseHeadersHandlerPluginCo
+ import type { ApplicationServices } from './runtime'
+ import { handlerGen, type WithEffectContext } from '@orpc/experimental-effect'
+ import { authenticateAgentBearer, parseBearerToken } from './services/agent-io/auth'
++import { requestOriginFromHeaders } from './services/oauth-as/resource'
+ import {
+   authorizeDecision,
+   authorizePreview,
+@@ -32,7 +33,6 @@ import { AgentAuthError, AgentSaveError, AgentToolError, type AuthenticatedAgent
+ import {
+   createPersonalAccessToken,
+   listPersonalAccessTokens,
+-  PatCloudSaveUnavailable,
+   PatPinnedSaveNotFound,
+   revokePersonalAccessToken,
+ } from './services/agent-io/tokens'
+@@ -1599,7 +1599,8 @@ const oauthHandler = {
+       handlerGen(function* ({ context, input }) {
+         const database = yield* Database
+         const featureFlags = yield* FeatureFlags
+-        return yield* authorizePreview(database, featureFlags, context.user.id, input).pipe(
++        const reqOrigin = requestOriginFromHeaders(context.reqHeaders)
++        return yield* authorizePreview(database, featureFlags, context.user.id, input, [reqOrigin]).pipe(
+           Effect.catchTag('OAuthProtocolError', (error: OAuthProtocolError) =>
+             Effect.fail(
+               new ORPCError('BAD_REQUEST', {
+@@ -1618,7 +1619,8 @@ const oauthHandler = {
+       handlerGen(function* ({ context, input }) {
+         const database = yield* Database
+         const featureFlags = yield* FeatureFlags
+-        return yield* authorizeDecision(database, featureFlags, context.user.id, input).pipe(
++        const reqOrigin = requestOriginFromHeaders(context.reqHeaders)
++        return yield* authorizeDecision(database, featureFlags, context.user.id, input, [reqOrigin]).pipe(
+           Effect.catchTag('OAuthProtocolError', (error: OAuthProtocolError) =>
+             Effect.fail(
+               new ORPCError('BAD_REQUEST', {
+@@ -1744,7 +1746,7 @@ const resolveAgent = handlerGen(function* ({
+       new ORPCError('UNAUTHORIZED', { message: 'Invalid Authorization header.', data: { code: 'invalid_token' } }),
+     )
+   }
+-  return yield* authenticateAgentBearer(bearer).pipe(
++  return yield* authenticateAgentBearer(bearer, 'me').pipe(
+     Effect.mapError((err) => toAgentOrpcError(err, context.resHeaders)),
+   )
+ })
+diff --git a/apps/backend/src/services/agent-io/auth.ts b/apps/backend/src/services/agent-io/auth.ts
+index 783c640..3d11e5c 100644
+--- a/apps/backend/src/services/agent-io/auth.ts
++++ b/apps/backend/src/services/agent-io/auth.ts
+@@ -4,6 +4,7 @@ import { Clock, Effect } from 'effect'
+ import { Database } from '../../db/index'
+ import { viewerFromAgent } from '../../proofs/viewer-is'
+ import { FeatureFlags } from '../feature-flags'
++import { type AgentResourceAudience, classifyOAuthResource } from '../oauth-as/resource'
+ import { AgentAuthError, type AgentPrincipal, type AuthenticatedAgent } from './principal'
+ 
+ export const PAT_TOKEN_PREFIX = 'dxr_pat_'
+@@ -160,6 +161,7 @@ interface OAuthAccessTokenLookupRow {
+   user_id: string
+   scopes: string[]
+   pinned_save_id: string | null
++  grant_resource: string | null
+   access_expires_at: Date
+   rotated_at: Date | null
+   token_revoked_at: Date | null
+@@ -169,6 +171,7 @@ interface OAuthAccessTokenLookupRow {
+ 
+ export const authenticateOAuthAccessToken = (
+   rawToken: string,
++  expectedResource?: AgentResourceAudience,
+ ): Effect.Effect<AuthenticatedAgent, AgentAuthError, Database | FeatureFlags> =>
+   Effect.gen(function* () {
+     if (!OAUTH_ACCESS_TOKEN_PATTERN.test(rawToken)) {
+@@ -186,7 +189,7 @@ export const authenticateOAuthAccessToken = (
+       .raw<OAuthAccessTokenLookupRow>(
+         'AgentAuth.findOAuthAccessTokenByHash',
+         `SELECT t.id AS token_id, t.grant_id, t.user_id, t.access_expires_at, t.rotated_at,
+-                t.revoked_at AS token_revoked_at, g.scopes, g.pinned_save_id,
++                t.revoked_at AS token_revoked_at, g.scopes, g.pinned_save_id, g.resource AS grant_resource,
+                 g.revoked_at AS grant_revoked_at, c.revoked_at AS client_revoked_at
+          FROM oauth_tokens t
+          JOIN oauth_grants g ON g.id = t.grant_id
+@@ -233,6 +236,16 @@ export const authenticateOAuthAccessToken = (
+       })
+     }
+ 
++    if (expectedResource !== undefined && row.grant_resource !== null) {
++      const boundAudience = classifyOAuthResource(row.grant_resource)
++      if (boundAudience !== expectedResource) {
++        return yield* new AgentAuthError({
++          code: 'invalid_token',
++          message: 'OAuth access token is not valid for this resource.',
++        })
++      }
++    }
++
+     const cloudSaveEnabled = yield* featureFlags.isEnabled('cloud_save', row.user_id).pipe(
+       Effect.mapError(
+         () =>
+@@ -273,12 +286,13 @@ export const authenticateOAuthAccessToken = (
+ 
+ export const authenticateAgentBearer = (
+   rawToken: string,
++  expectedResource?: AgentResourceAudience,
+ ): Effect.Effect<AuthenticatedAgent, AgentAuthError, Database | FeatureFlags> => {
+   if (rawToken.startsWith(PAT_TOKEN_PREFIX)) {
+     return authenticatePat(rawToken)
+   }
+   if (rawToken.startsWith(OAUTH_ACCESS_TOKEN_PREFIX)) {
+-    return authenticateOAuthAccessToken(rawToken)
++    return authenticateOAuthAccessToken(rawToken, expectedResource)
+   }
+   return Effect.fail(
+     new AgentAuthError({
+diff --git a/apps/backend/src/services/oauth-as/redirect-uri.test.ts b/apps/backend/src/services/oauth-as/redirect-uri.test.ts
+index c375770..fead8a7 100644
+--- a/apps/backend/src/services/oauth-as/redirect-uri.test.ts
++++ b/apps/backend/src/services/oauth-as/redirect-uri.test.ts
+@@ -1,5 +1,6 @@
+ import { describe, expect, it } from 'vitest'
+ import { redirectOriginOf, redirectUriMatchesRegistered, validateClientUri, validateRedirectUri } from './redirect-uri'
++import { resolveOAuthResource } from './resource'
+ 
+ describe('validateRedirectUri', () => {
+   it('accepts loopback HTTP redirect URIs (localhost, 127.0.0.1, [::1])', () => {
+@@ -83,16 +84,29 @@ describe('validateClientUri', () => {
+ })
+ 
+ describe('redirectUriMatchesRegistered', () => {
+-  it('matches exact URIs and allows RFC 8252 §7.3 dynamic loopback ports only when registered without a port', () => {
++  it('matches exact URIs and allows RFC 8252 §7.3 dynamic loopback IP ports (127.0.0.1 and [::1]) on reconnect', () => {
+     const regNoPort = ['http://127.0.0.1/callback']
+     expect(redirectUriMatchesRegistered(regNoPort, 'http://127.0.0.1/callback')).toBe(true)
+     expect(redirectUriMatchesRegistered(regNoPort, 'http://127.0.0.1:54321/callback')).toBe(true)
+     expect(redirectUriMatchesRegistered(regNoPort, 'http://127.0.0.1:54321/other')).toBe(false)
+     expect(redirectUriMatchesRegistered(regNoPort, 'http://localhost:54321/callback')).toBe(false)
+ 
+-    const regWithPort = ['http://127.0.0.1:8787/callback']
+-    expect(redirectUriMatchesRegistered(regWithPort, 'http://127.0.0.1:8787/callback')).toBe(true)
+-    expect(redirectUriMatchesRegistered(regWithPort, 'http://127.0.0.1:9999/callback')).toBe(false)
++    // RFC 8252 §7.3: native loopback IP redirects allow port variation even when an explicit port was registered,
++    // keeping scheme, loopback IP host, path, and query fixed.
++    const regWithIpPort = ['http://127.0.0.1:8787/callback?mode=mcp']
++    expect(redirectUriMatchesRegistered(regWithIpPort, 'http://127.0.0.1:8787/callback?mode=mcp')).toBe(true)
++    expect(redirectUriMatchesRegistered(regWithIpPort, 'http://127.0.0.1:9999/callback?mode=mcp')).toBe(true)
++    expect(redirectUriMatchesRegistered(regWithIpPort, 'http://127.0.0.1:9999/callback')).toBe(false)
++    expect(redirectUriMatchesRegistered(regWithIpPort, 'http://127.0.0.1:9999/other?mode=mcp')).toBe(false)
++
++    const regIpv6WithPort = ['http://[::1]:5173/oauth/cb']
++    expect(redirectUriMatchesRegistered(regIpv6WithPort, 'http://[::1]:61234/oauth/cb')).toBe(true)
++    expect(redirectUriMatchesRegistered(regIpv6WithPort, 'http://[::1]:61234/wrong')).toBe(false)
++
++    // localhost with an explicit port remains pinned to that port
++    const regLocalhostWithPort = ['http://localhost:8787/callback']
++    expect(redirectUriMatchesRegistered(regLocalhostWithPort, 'http://localhost:8787/callback')).toBe(true)
++    expect(redirectUriMatchesRegistered(regLocalhostWithPort, 'http://localhost:9999/callback')).toBe(false)
+ 
+     const regHttps = ['https://client.example.com/callback']
+     expect(redirectUriMatchesRegistered(regHttps, 'https://client.example.com/callback')).toBe(true)
+@@ -103,4 +117,38 @@ describe('redirectUriMatchesRegistered', () => {
+     expect(redirectOriginOf('https://claude.ai/api/mcp/auth_callback')).toBe('https://claude.ai')
+     expect(redirectOriginOf('http://127.0.0.1:54321/cb')).toBe('http://127.0.0.1:54321')
+   })
++})
++
++describe('resolveOAuthResource', () => {
++  it('accepts supported canonical and request-origin /my/mcp and /api/v1/me resources', () => {
++    expect(resolveOAuthResource('https://mcp.dxrating.net/my/mcp')).toEqual({
++      ok: true,
++      normalizedUrl: 'https://mcp.dxrating.net/my/mcp',
++      audience: 'mcp',
++    })
++    expect(resolveOAuthResource('https://miruku.dxrating.net/api/v1/me/')).toEqual({
++      ok: true,
++      normalizedUrl: 'https://miruku.dxrating.net/api/v1/me',
++      audience: 'me',
++    })
++    expect(resolveOAuthResource('http://127.0.0.1:41234/my/mcp', ['http://127.0.0.1:41234'])).toEqual({
++      ok: true,
++      normalizedUrl: 'http://127.0.0.1:41234/my/mcp',
++      audience: 'mcp',
++    })
++  })
++
++  it('rejects external origins, unsupported paths, query params, and fragments', () => {
++    for (const bad of [
++      '',
++      'https://evil.example.com/my/mcp',
++      'https://169.254.169.254/my/mcp',
++      'https://mcp.dxrating.net/other',
++      'https://miruku.dxrating.net/api/v1/saves',
++      'https://mcp.dxrating.net/my/mcp?x=1',
++      'https://mcp.dxrating.net/my/mcp#frag',
++    ]) {
++      expect(resolveOAuthResource(bad, ['http://127.0.0.1:41234']).ok, bad).toBe(false)
++    }
++  })
+ })
+\ No newline at end of file
+diff --git a/apps/backend/src/services/oauth-as/redirect-uri.ts b/apps/backend/src/services/oauth-as/redirect-uri.ts
+index ad5d2e6..8b01e60 100644
+--- a/apps/backend/src/services/oauth-as/redirect-uri.ts
++++ b/apps/backend/src/services/oauth-as/redirect-uri.ts
+@@ -5,11 +5,16 @@ export type RedirectUriValidation =
+   | { readonly ok: false; readonly reason: string }
+ 
+ const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]'])
++const LOOPBACK_IP_HOSTS = new Set(['127.0.0.1', '[::1]'])
+ 
+ function isLoopbackHost(hostname: string): boolean {
+   return LOOPBACK_HOSTS.has(hostname.toLowerCase())
+ }
+ 
++function isLoopbackIpHost(hostname: string): boolean {
++  return LOOPBACK_IP_HOSTS.has(hostname.toLowerCase())
++}
++
+ function parseIpv4Octets(ip: string): [number, number, number, number] | null {
+   const parts = ip.split('.')
+   if (parts.length !== 4) return null
+@@ -198,9 +203,9 @@ function hasExplicitPort(rawUri: string): boolean {
+ 
+ /**
+  * Matches a candidate redirect URI against a client's registered `redirect_uris`.
+- * Exact match is always accepted. Per RFC 8252 §7.3, if a registered loopback HTTP URI
+- * omits an explicit port (e.g. `http://127.0.0.1/callback`), any dynamic port on the same
+- * loopback host, path, and query is also permitted.
++ * Exact match is always accepted. Per RFC 8252 §7.3, native loopback IP redirects (`127.0.0.1` and `[::1]`)
++ * allow the ephemeral port to vary across authorization requests even when a port was registered, while keeping
++ * scheme, loopback IP host, path, and query exact. `localhost` allows dynamic ports only when registered without a port.
+  */
+ export function redirectUriMatchesRegistered(registeredUris: readonly string[], candidateUri: string): boolean {
+   if (registeredUris.includes(candidateUri)) return true
+@@ -208,9 +213,10 @@ export function redirectUriMatchesRegistered(registeredUris: readonly string[],
+   const candidateCheck = validateRedirectUri(candidateUri)
+   if (!candidateCheck.ok || !candidateCheck.isLoopback) return false
+   const candidateUrl = candidateCheck.url
++  const candidateIsIp = isLoopbackIpHost(candidateUrl.hostname)
+ 
+   for (const registered of registeredUris) {
+-    if (hasExplicitPort(registered)) continue
++    if (!candidateIsIp && hasExplicitPort(registered)) continue
+     const registeredCheck = validateRedirectUri(registered)
+     if (!registeredCheck.ok || !registeredCheck.isLoopback) continue
+     const regUrl = registeredCheck.url
+diff --git a/apps/backend/src/services/oauth-as/resource.ts b/apps/backend/src/services/oauth-as/resource.ts
+new file mode 100644
+index 0000000..22f0158
+--- /dev/null
++++ b/apps/backend/src/services/oauth-as/resource.ts
+@@ -0,0 +1,112 @@
++import { MY_MCP_PATH } from '@gekichumai/api-contract'
++
++export type AgentResourceAudience = 'mcp' | 'me'
++
++export const API_ME_RESOURCE_PATH = '/api/v1/me'
++export const CANONICAL_MCP_RESOURCE = `https://mcp.dxrating.net${MY_MCP_PATH}`
++export const CANONICAL_ME_RESOURCE = `https://miruku.dxrating.net${API_ME_RESOURCE_PATH}`
++
++const TRUSTED_RESOURCE_ORIGINS: ReadonlySet<string> = new Set([
++  'https://mcp.dxrating.net',
++  'https://miruku.dxrating.net',
++])
++
++const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]'])
++
++export type OAuthResourceResolution =
++  | { readonly ok: true; readonly normalizedUrl: string; readonly audience: AgentResourceAudience }
++  | { readonly ok: false; readonly reason: string }
++
++function normalizeResourcePath(pathname: string): string {
++  if (pathname.length > 1 && pathname.endsWith('/')) {
++    return pathname.slice(0, -1)
++  }
++  return pathname
++}
++
++export function classifyOAuthResourcePath(pathname: string): AgentResourceAudience | null {
++  const normalized = normalizeResourcePath(pathname)
++  if (normalized === MY_MCP_PATH) return 'mcp'
++  if (normalized === API_ME_RESOURCE_PATH) return 'me'
++  return null
++}
++
++export function classifyOAuthResource(rawResource: string): AgentResourceAudience | null {
++  try {
++    const url = new URL(rawResource)
++    return classifyOAuthResourcePath(url.pathname)
++  } catch {
++    return null
++  }
++}
++
++export function trustedResourceOriginsFrom(extraOrigins: readonly (string | undefined)[]): Set<string> {
++  const allowed = new Set(TRUSTED_RESOURCE_ORIGINS)
++  for (const candidate of extraOrigins) {
++    if (!candidate) continue
++    try {
++      const url = new URL(candidate)
++      if (url.protocol === 'https:' || (url.protocol === 'http:' && LOOPBACK_HOSTS.has(url.hostname.toLowerCase()))) {
++        allowed.add(url.origin)
++      }
++    } catch {
++      // Ignore malformed configured/request origin strings
++    }
++  }
++  return allowed
++}
++
++export function requestOriginFromHeaders(headers: Headers | undefined, fallbackUrl?: string): string | undefined {
++  if (!headers) return fallbackUrl
++  const first = (v: string | null) => v?.split(',')[0]?.trim() || undefined
++  const protoRaw = first(headers.get('x-forwarded-proto'))?.toLowerCase()
++  const proto = protoRaw === 'http' || protoRaw === 'https' ? protoRaw : undefined
++  const hostCandidate = first(headers.get('x-forwarded-host')) ?? first(headers.get('host'))
++  if (hostCandidate && !/[\s/@\\]/.test(hostCandidate)) {
++    try {
++      const check = new URL(`https://${hostCandidate}`)
++      if (check.hostname.length > 0 && check.pathname === '/' && !check.search && !check.hash) {
++        const resolvedProto = proto ?? (LOOPBACK_HOSTS.has(check.hostname.toLowerCase()) ? 'http' : 'https')
++        return `${resolvedProto}://${hostCandidate}`
++      }
++    } catch {
++      // Fall back below
++    }
++  }
++  return fallbackUrl
++}
++
++/**
++ * Validates an RFC 8707 `resource` indicator URL against supported DXRating resource endpoints
++ * (`/my/mcp` and `/api/v1/me`) on trusted origins (canonical production hosts plus the active request origin).
++ */
++export function resolveOAuthResource(
++  rawResource: string,
++  extraOrigins: readonly (string | undefined)[] = [],
++): OAuthResourceResolution {
++  if (!rawResource || rawResource.length > 2048 || /\s/.test(rawResource) || rawResource.includes('#')) {
++    return { ok: false, reason: 'Invalid resource indicator URL.' }
++  }
++  let url: URL
++  try {
++    url = new URL(rawResource)
++  } catch {
++    return { ok: false, reason: 'Invalid resource indicator URL.' }
++  }
++  if (url.username !== '' || url.password !== '' || url.search !== '' || url.hash !== '') {
++    return { ok: false, reason: 'Resource indicator URL must not contain query parameters, fragments, or credentials.' }
++  }
++  const allowedOrigins = trustedResourceOriginsFrom(extraOrigins)
++  if (!allowedOrigins.has(url.origin)) {
++    return { ok: false, reason: `Unsupported resource origin '${url.origin}'.` }
++  }
++  const audience = classifyOAuthResourcePath(url.pathname)
++  if (!audience) {
++    return { ok: false, reason: `Unsupported resource path '${url.pathname}'.` }
++  }
++  return {
++    ok: true,
++    normalizedUrl: `${url.origin}${normalizeResourcePath(url.pathname)}`,
++    audience,
++  }
++}
+\ No newline at end of file
+diff --git a/apps/backend/src/services/oauth-as/service.ts b/apps/backend/src/services/oauth-as/service.ts
+index 5ecbbde..a1eddc9 100644
+--- a/apps/backend/src/services/oauth-as/service.ts
++++ b/apps/backend/src/services/oauth-as/service.ts
+@@ -20,6 +20,7 @@ import { FeatureFlags } from '../feature-flags'
+ import { createRateLimiter } from '../rate-limit'
+ import { pkceChallengeS256 } from '../upstream-oauth/pkce'
+ import { redirectOriginOf, redirectUriMatchesRegistered, validateClientUri, validateRedirectUri } from './redirect-uri'
++import { resolveOAuthResource } from './resource'
+ 
+ type DatabaseService = typeof Database.Service
+ type FeatureFlagsService = typeof FeatureFlags.Service
+@@ -43,8 +44,8 @@ const MAX_DCR_REDIRECT_URIS = 10
+ 
+ const dcrRateLimiter = createRateLimiter({ limit: 30, windowMs: 60 * 60_000 })
+ 
+-export function resetDcrRateLimiterForTest(): void {
+-  // Re-creates nothing globally; tests that need isolated IPs use distinct client IPs.
++export function takeDcrRateLimit(clientIp?: string): number {
++  return dcrRateLimiter.take(clientIp ?? 'unknown')
+ }
+ 
+ export class OAuthProtocolError extends Data.TaggedError('OAuthProtocolError')<{
+@@ -53,6 +54,7 @@ export class OAuthProtocolError extends Data.TaggedError('OAuthProtocolError')<{
+     | 'invalid_client'
+     | 'invalid_client_metadata'
+     | 'invalid_grant'
++    | 'invalid_target'
+     | 'unauthorized_client'
+     | 'unsupported_grant_type'
+     | 'unsupported_response_type'
+@@ -202,11 +204,18 @@ function parseDcrScopes(rawScope: unknown): { ok: true; scopes: AgentScope[] } |
+   return { ok: true, scopes: unique }
+ }
+ 
+-export const registerDcrClient = (database: DatabaseService, rawBody: unknown, clientIp?: string) =>
++export const registerDcrClient = (
++  database: DatabaseService,
++  rawBody: unknown,
++  clientIp?: string,
++  options?: { readonly rateLimitChecked?: boolean },
++) =>
+   Effect.gen(function* () {
+-    const retryAfter = dcrRateLimiter.take(clientIp ?? 'unknown')
+-    if (retryAfter > 0) {
+-      return yield* new OAuthRateLimitedError({ retryAfterSeconds: retryAfter })
++    if (!options?.rateLimitChecked) {
++      const retryAfter = takeDcrRateLimit(clientIp)
++      if (retryAfter > 0) {
++        return yield* new OAuthRateLimitedError({ retryAfterSeconds: retryAfter })
++      }
+     }
+ 
+     if (typeof rawBody !== 'object' || rawBody === null || Array.isArray(rawBody)) {
+@@ -380,6 +389,7 @@ function validateAuthorizeParams(
+     scope?: string
+     resource?: string
+   },
++  extraResourceOrigins: readonly (string | undefined)[] = [],
+ ) {
+   return Effect.gen(function* () {
+     if (input.responseType !== 'code') {
+@@ -403,15 +413,17 @@ function validateAuthorizeParams(
+         status: 400,
+       })
+     }
+-    if (input.resource !== undefined && input.resource.length > 0) {
+-      const resourceCheck = validateRedirectUri(input.resource)
++    let normalizedResource: string | null = null
++    if (input.resource !== undefined && input.resource.trim().length > 0) {
++      const resourceCheck = resolveOAuthResource(input.resource.trim(), extraResourceOrigins)
+       if (!resourceCheck.ok) {
+         return yield* new OAuthProtocolError({
+-          error: 'invalid_request',
+-          errorDescription: 'Invalid resource indicator URL.',
++          error: 'invalid_target',
++          errorDescription: resourceCheck.reason,
+           status: 400,
+         })
+       }
++      normalizedResource = resourceCheck.normalizedUrl
+     }
+ 
+     const client = yield* findActiveClient(database, input.clientId)
+@@ -447,6 +459,7 @@ function validateAuthorizeParams(
+       allowedScopes,
+       requestedScopes: parsedScopes.scopes,
+       redirectOrigin: redirectOriginOf(input.redirectUri),
++      normalizedResource,
+     }
+   })
+ }
+@@ -456,9 +469,10 @@ export const authorizePreview = (
+   featureFlags: FeatureFlagsService,
+   userId: string,
+   input: OAuthAuthorizePreviewInput,
++  extraResourceOrigins: readonly (string | undefined)[] = [],
+ ): Effect.Effect<OAuthAuthorizePreviewDTO, OAuthProtocolError | DatabaseError> =>
+   Effect.gen(function* () {
+-    const validated = yield* validateAuthorizeParams(database, input)
++    const validated = yield* validateAuthorizeParams(database, input, extraResourceOrigins)
+     const cloudSaveEnabled = yield* featureFlags.isEnabled('cloud_save', userId).pipe(Effect.orElseSucceed(() => false))
+ 
+     return {
+@@ -470,6 +484,7 @@ export const authorizePreview = (
+         redirectUri: input.redirectUri,
+         redirectOrigin: validated.redirectOrigin,
+       },
++      allowedScopes: validated.allowedScopes,
+       requestedScopes: validated.requestedScopes,
+       cloudSaveEnabled,
+     }
+@@ -490,19 +505,24 @@ export const authorizeDecision = (
+   featureFlags: FeatureFlagsService,
+   userId: string,
+   input: OAuthAuthorizeDecisionInput,
++  extraResourceOrigins: readonly (string | undefined)[] = [],
+ ): Effect.Effect<
+   OAuthAuthorizeDecisionDTO,
+   OAuthProtocolError | OAuthCloudSaveDisabledError | OAuthPinnedSaveNotFoundError | DatabaseError
+ > =>
+   Effect.gen(function* () {
+-    const validated = yield* validateAuthorizeParams(database, {
+-      clientId: input.clientId,
+-      redirectUri: input.redirectUri,
+-      responseType: input.responseType,
+-      codeChallenge: input.codeChallenge,
+-      codeChallengeMethod: input.codeChallengeMethod,
+-      resource: input.resource,
+-    })
++    const validated = yield* validateAuthorizeParams(
++      database,
++      {
++        clientId: input.clientId,
++        redirectUri: input.redirectUri,
++        responseType: input.responseType,
++        codeChallenge: input.codeChallenge,
++        codeChallengeMethod: input.codeChallengeMethod,
++        resource: input.resource,
++      },
++      extraResourceOrigins,
++    )
+ 
+     if (input.decision === 'deny') {
+       return {
+@@ -571,7 +591,7 @@ export const authorizeDecision = (
+         [...input.scopes],
+         pinnedSaveId,
+         input.codeChallenge,
+-        input.resource ?? null,
++        validated.normalizedResource,
+         expiresAt,
+       ],
+     )
+@@ -634,6 +654,7 @@ export interface TokenEndpointParams {
+   readonly client_secret?: string
+   readonly code_verifier?: string
+   readonly refresh_token?: string
++  readonly resource?: string
+ }
+ 
+ export interface TokenEndpointResponse {
+@@ -664,6 +685,7 @@ interface RefreshTokenLockRow {
+   revoked_at: Date | null
+   client_id: string
+   scopes: string[]
++  grant_resource: string | null
+   grant_revoked_at: Date | null
+ }
+ 
+@@ -683,10 +705,24 @@ export const exchangeToken = (
+   database: DatabaseService,
+   featureFlags: FeatureFlagsService,
+   params: TokenEndpointParams,
++  extraResourceOrigins: readonly (string | undefined)[] = [],
+ ): Effect.Effect<TokenEndpointResponse, OAuthProtocolError | DatabaseError> =>
+   Effect.gen(function* () {
+     const client = yield* authenticateOAuthClient(database, params.client_id, params.client_secret)
+ 
++    let requestedResource: string | null = null
++    if (params.resource !== undefined && params.resource.trim().length > 0) {
++      const resourceCheck = resolveOAuthResource(params.resource.trim(), extraResourceOrigins)
++      if (!resourceCheck.ok) {
++        return yield* new OAuthProtocolError({
++          error: 'invalid_target',
++          errorDescription: resourceCheck.reason,
++          status: 400,
++        })
++      }
++      requestedResource = resourceCheck.normalizedUrl
++    }
++
+     if (params.grant_type === 'authorization_code') {
+       const { code, redirect_uri: redirectUri, code_verifier: codeVerifier } = params
+       if (!code || !redirectUri || !codeVerifier) {
+@@ -709,6 +745,33 @@ export const exchangeToken = (
+       const accessExpiresAt = new Date(nowMs + OAUTH_ACCESS_TOKEN_TTL_MS)
+       const refreshExpiresAt = new Date(nowMs + OAUTH_REFRESH_TOKEN_TTL_MS)
+ 
++      // Check cloud_save eligibility before consuming the single-use code so a disabled/failed flag check leaves it intact.
++      const { rows: preRows } = yield* database.raw<{
++        user_id: string
++        consumed_at: Date | null
++        expires_at: Date
++      }>(
++        'OAuthAs.peekAuthCode',
++        `SELECT user_id, consumed_at, expires_at
++         FROM oauth_authorization_codes
++         WHERE code_hash = $1
++         LIMIT 1`,
++        [codeHash],
++      )
++      const preCode = preRows[0]
++      if (preCode && preCode.consumed_at === null && preCode.expires_at.getTime() > nowMs) {
++        const cloudSaveEnabled = yield* featureFlags
++          .isEnabled('cloud_save', preCode.user_id)
++          .pipe(Effect.orElseSucceed(() => false))
++        if (!cloudSaveEnabled) {
++          return yield* new OAuthProtocolError({
++            error: 'invalid_grant',
++            errorDescription: 'Cloud save is disabled for this account.',
++            status: 400,
++          })
++        }
++      }
++
+       // Persist code consumption + grant/token issuance atomically even if the HTTP client disconnects mid-flight.
+       const txOutcome = yield* Effect.uninterruptible(
+         database.transaction(() =>
+@@ -745,6 +808,17 @@ export const exchangeToken = (
+               }
+             }
+ 
++            if (authCode.resource !== null && requestedResource !== null && authCode.resource !== requestedResource) {
++              return {
++                ok: false as const,
++                error: new OAuthProtocolError({
++                  error: 'invalid_target',
++                  errorDescription: 'Requested resource does not match authorized resource.',
++                  status: 400,
++                }),
++              }
++            }
++
+             const expectedChallenge = pkceChallengeS256(codeVerifier)
+             if (!constantTimeEqual(expectedChallenge, authCode.code_challenge)) {
+               return {
+@@ -757,14 +831,15 @@ export const exchangeToken = (
+               }
+             }
+ 
++            const grantResource = authCode.resource ?? requestedResource
+             const grantId = `dgrt_${nanoid()}`
+             const pair = generateOAuthTokenPair()
+ 
+             yield* database.raw(
+               'OAuthAs.insertGrant',
+-              `INSERT INTO oauth_grants (id, user_id, client_id, scopes, pinned_save_id, last_used_at)
+-               VALUES ($1, $2, $3, $4::text[], $5, NOW())`,
+-              [grantId, authCode.user_id, client.client_id, authCode.scopes, authCode.pinned_save_id],
++              `INSERT INTO oauth_grants (id, user_id, client_id, scopes, pinned_save_id, resource, last_used_at)
++               VALUES ($1, $2, $3, $4::text[], $5, $6, NOW())`,
++              [grantId, authCode.user_id, client.client_id, authCode.scopes, authCode.pinned_save_id, grantResource],
+             )
+ 
+             yield* database.raw(
+@@ -787,7 +862,6 @@ export const exchangeToken = (
+ 
+             return {
+               ok: true as const,
+-              userId: authCode.user_id,
+               response: {
+                 access_token: pair.accessToken,
+                 token_type: 'Bearer' as const,
+@@ -804,17 +878,6 @@ export const exchangeToken = (
+         return yield* txOutcome.error
+       }
+ 
+-      const cloudSaveEnabled = yield* featureFlags
+-        .isEnabled('cloud_save', txOutcome.userId)
+-        .pipe(Effect.orElseSucceed(() => false))
+-      if (!cloudSaveEnabled) {
+-        return yield* new OAuthProtocolError({
+-          error: 'invalid_grant',
+-          errorDescription: 'Cloud save is disabled for this account.',
+-          status: 400,
+-        })
+-      }
+-
+       return txOutcome.response
+     }
+ 
+@@ -833,6 +896,41 @@ export const exchangeToken = (
+       const accessExpiresAt = new Date(nowMs + OAUTH_ACCESS_TOKEN_TTL_MS)
+       const refreshExpiresAt = new Date(nowMs + OAUTH_REFRESH_TOKEN_TTL_MS)
+ 
++      // Check cloud_save eligibility before rotating so a disabled/failed flag check preserves the refresh token.
++      // Replayed (already rotated) tokens bypass this pre-check so the transaction still revokes the compromised grant.
++      const { rows: preRefreshRows } = yield* database.raw<{
++        user_id: string
++        rotated_at: Date | null
++        revoked_at: Date | null
++        grant_revoked_at: Date | null
++      }>(
++        'OAuthAs.peekRefreshToken',
++        `SELECT t.user_id, t.rotated_at, t.revoked_at, g.revoked_at AS grant_revoked_at
++         FROM oauth_tokens t
++         JOIN oauth_grants g ON g.id = t.grant_id
++         WHERE t.refresh_token_hash = $1
++         LIMIT 1`,
++        [refreshHash],
++      )
++      const preRefresh = preRefreshRows[0]
++      if (
++        preRefresh &&
++        preRefresh.rotated_at === null &&
++        preRefresh.revoked_at === null &&
++        preRefresh.grant_revoked_at === null
++      ) {
++        const cloudSaveEnabled = yield* featureFlags
++          .isEnabled('cloud_save', preRefresh.user_id)
++          .pipe(Effect.orElseSucceed(() => false))
++        if (!cloudSaveEnabled) {
++          return yield* new OAuthProtocolError({
++            error: 'invalid_grant',
++            errorDescription: 'Cloud save is disabled for this account.',
++            status: 400,
++          })
++        }
++      }
++
+       // Serialized via FOR UPDATE and kept uninterruptible so replay detection and rotation commit cleanly.
+       const txOutcome = yield* Effect.uninterruptible(
+         database.transaction(() =>
+@@ -840,7 +938,7 @@ export const exchangeToken = (
+             const { rows } = yield* database.raw<RefreshTokenLockRow>(
+               'OAuthAs.lockRefreshToken',
+               `SELECT t.id, t.grant_id, t.user_id, t.refresh_expires_at, t.rotated_at, t.revoked_at,
+-                      g.client_id, g.scopes, g.revoked_at AS grant_revoked_at
++                      g.client_id, g.scopes, g.resource AS grant_resource, g.revoked_at AS grant_revoked_at
+                FROM oauth_tokens t
+                JOIN oauth_grants g ON g.id = t.grant_id
+                WHERE t.refresh_token_hash = $1
+@@ -914,6 +1012,17 @@ export const exchangeToken = (
+               }
+             }
+ 
++            if (requestedResource !== null && requestedResource !== locked.grant_resource) {
++              return {
++                ok: false as const,
++                error: new OAuthProtocolError({
++                  error: 'invalid_target',
++                  errorDescription: 'Requested resource does not match grant resource.',
++                  status: 400,
++                }),
++              }
++            }
++
+             const pair = generateOAuthTokenPair()
+ 
+             yield* database.raw(
+@@ -948,7 +1057,6 @@ export const exchangeToken = (
+ 
+             return {
+               ok: true as const,
+-              userId: locked.user_id,
+               response: {
+                 access_token: pair.accessToken,
+                 token_type: 'Bearer' as const,
+@@ -965,17 +1073,6 @@ export const exchangeToken = (
+         return yield* txOutcome.error
+       }
+ 
+-      const cloudSaveEnabled = yield* featureFlags
+-        .isEnabled('cloud_save', txOutcome.userId)
+-        .pipe(Effect.orElseSucceed(() => false))
+-      if (!cloudSaveEnabled) {
+-        return yield* new OAuthProtocolError({
+-          error: 'invalid_grant',
+-          errorDescription: 'Cloud save is disabled for this account.',
+-          status: 400,
+-        })
+-      }
+-
+       return txOutcome.response
+     }
+ 
+diff --git a/apps/backend/src/test/oauth-as.test.ts b/apps/backend/src/test/oauth-as.test.ts
+index 55cb175..fc94d35 100644
+--- a/apps/backend/src/test/oauth-as.test.ts
++++ b/apps/backend/src/test/oauth-as.test.ts
+@@ -740,4 +740,378 @@ describe('OAuth 2.1 Authorization Server and /my/mcp', () => {
+     )
+     expect(cliRevoke.revoked).toBe(true)
+   })
++
++  it('enforces RFC 8707 resource binding across authorize, token, refresh, /my/mcp, and /api/v1/me', async () => {
++    const base = getBaseUrl()
++    const reg = await registerDcr(
++      ['http://127.0.0.1:41234/callback'],
++      'Resource Bound Client',
++      undefined,
++      '198.51.100.30',
++    )
++    expect(reg.status).toBe(201)
++    const clientId = reg.body.client_id as string
++
++    const { cookie, userId } = await session(pool, `res-${randomUUID()}@example.com`)
++    await api(
++      cookie,
++      'POST',
++      '/saves',
++      { name: 'Res Save', region: 'jp' },
++      { [CLOUD_SAVE_EXPECTED_USER_HEADER]: userId },
++    )
++
++    const pkce = makePkcePair()
++
++    // Rejects unknown/external resource at authorizePreview and authorizeDecision
++    const badPreview = await api<{ data: { oauthError: string } }>(
++      cookie,
++      'POST',
++      '/me/oauth/authorize/preview',
++      {
++        clientId,
++        redirectUri: 'http://127.0.0.1:41234/callback',
++        responseType: 'code',
++        codeChallenge: pkce.challenge,
++        codeChallengeMethod: 'S256',
++        resource: 'https://evil.example.com/my/mcp',
++      },
++      { [CLOUD_SAVE_EXPECTED_USER_HEADER]: userId },
++    )
++    expect(badPreview.status).toBe(400)
++    expect(badPreview.body.data.oauthError).toBe('invalid_target')
++
++    // Reconnect with a different ephemeral loopback IP port even though DCR registered port 41234 (RFC 8252 §7.3)
++    const reconnectUri = 'http://127.0.0.1:59876/callback'
++    const mcpResource = `${base}/my/mcp`
++    const meResource = `${base}/api/v1/me`
++
++    const preview = await api<{ allowedScopes: string[]; requestedScopes: string[] }>(
++      cookie,
++      'POST',
++      '/me/oauth/authorize/preview',
++      {
++        clientId,
++        redirectUri: reconnectUri,
++        responseType: 'code',
++        codeChallenge: pkce.challenge,
++        codeChallengeMethod: 'S256',
++        resource: mcpResource,
++      },
++      { [CLOUD_SAVE_EXPECTED_USER_HEADER]: userId },
++    )
++    expect(preview.status).toBe(200)
++    expect(preview.body.allowedScopes).toEqual(['scores:read', 'imports:trigger', 'scores:write'])
++
++    const approveMcp = await api<{ redirectUrl: string }>(
++      cookie,
++      'POST',
++      '/me/oauth/authorize/decision',
++      {
++        clientId,
++        redirectUri: reconnectUri,
++        responseType: 'code',
++        codeChallenge: pkce.challenge,
++        codeChallengeMethod: 'S256',
++        resource: mcpResource,
++        decision: 'approve',
++        scopes: ['scores:read'],
++      },
++      { [CLOUD_SAVE_EXPECTED_USER_HEADER]: userId },
++    )
++    expect(approveMcp.status).toBe(200)
++    const codeMcp = new URL(approveMcp.body.redirectUrl).searchParams.get('code')!
++
++    // Token exchange MUST match the exact ephemeral loopback port used in authorize (not 41234)
++    const wrongPortExchange = await postToken({
++      grant_type: 'authorization_code',
++      client_id: clientId,
++      code: codeMcp,
++      redirect_uri: 'http://127.0.0.1:41234/callback',
++      code_verifier: pkce.verifier,
++      resource: mcpResource,
++    })
++    expect(wrongPortExchange.status).toBe(400)
++
++    // Re-issue for mismatch resource check on exchange
++    const pkce2 = makePkcePair()
++    const approveMcp2 = await api<{ redirectUrl: string }>(
++      cookie,
++      'POST',
++      '/me/oauth/authorize/decision',
++      {
++        clientId,
++        redirectUri: reconnectUri,
++        responseType: 'code',
++        codeChallenge: pkce2.challenge,
++        codeChallengeMethod: 'S256',
++        resource: mcpResource,
++        decision: 'approve',
++        scopes: ['scores:read'],
++      },
++      { [CLOUD_SAVE_EXPECTED_USER_HEADER]: userId },
++    )
++    const codeMcp2 = new URL(approveMcp2.body.redirectUrl).searchParams.get('code')!
++    const mismatchResourceExchange = await postToken({
++      grant_type: 'authorization_code',
++      client_id: clientId,
++      code: codeMcp2,
++      redirect_uri: reconnectUri,
++      code_verifier: pkce2.verifier,
++      resource: meResource,
++    })
++    expect(mismatchResourceExchange.status).toBe(400)
++    expect(mismatchResourceExchange.body.error).toBe('invalid_target')
++
++    // Valid exchange with matching resource
++    const pkce3 = makePkcePair()
++    const approveMcp3 = await api<{ redirectUrl: string }>(
++      cookie,
++      'POST',
++      '/me/oauth/authorize/decision',
++      {
++        clientId,
++        redirectUri: reconnectUri,
++        responseType: 'code',
++        codeChallenge: pkce3.challenge,
++        codeChallengeMethod: 'S256',
++        resource: mcpResource,
++        decision: 'approve',
++        scopes: ['scores:read'],
++      },
++      { [CLOUD_SAVE_EXPECTED_USER_HEADER]: userId },
++    )
++    const codeMcp3 = new URL(approveMcp3.body.redirectUrl).searchParams.get('code')!
++    const tokMcp = await postToken({
++      grant_type: 'authorization_code',
++      client_id: clientId,
++      code: codeMcp3,
++      redirect_uri: reconnectUri,
++      code_verifier: pkce3.verifier,
++      resource: mcpResource,
++    })
++    expect(tokMcp.status).toBe(200)
++    const mcpAccessToken = tokMcp.body.access_token as string
++    const mcpRefreshToken = tokMcp.body.refresh_token as string
++
++    // Persisted oauth_grants.resource matches normalized resource URL
++    const grantRow = await pool.query<{ resource: string | null }>(
++      'SELECT resource FROM oauth_grants WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1',
++      [userId],
++    )
++    expect(grantRow.rows[0]?.resource).toBe(mcpResource)
++
++    // MCP-bound token works on /my/mcp, MUST be rejected on /api/v1/me/*
++    const mcpCall = await postMcp(
++      '/my/mcp',
++      { jsonrpc: '2.0', id: 10, method: 'tools/list', params: {} },
++      mcpAccessToken,
++    )
++    expect(mcpCall.status).toBe(200)
++    const meCallWithMcpToken = await meApi(mcpAccessToken, 'GET', '/me/saves')
++    expect(meCallWithMcpToken.status).toBe(401)
++
++    // Refresh with mismatched resource is rejected; matching resource rotates cleanly and keeps binding
++    const badRefreshResource = await postToken({
++      grant_type: 'refresh_token',
++      client_id: clientId,
++      refresh_token: mcpRefreshToken,
++      resource: meResource,
++    })
++    expect(badRefreshResource.status).toBe(400)
++    expect(badRefreshResource.body.error).toBe('invalid_target')
++
++    const goodRefreshResource = await postToken({
++      grant_type: 'refresh_token',
++      client_id: clientId,
++      refresh_token: mcpRefreshToken,
++      resource: mcpResource,
++    })
++    expect(goodRefreshResource.status).toBe(200)
++    expect((await meApi(goodRefreshResource.body.access_token as string, 'GET', '/me/saves')).status).toBe(401)
++    expect(
++      (
++        await postMcp(
++          '/my/mcp',
++          { jsonrpc: '2.0', id: 11, method: 'tools/list', params: {} },
++          goodRefreshResource.body.access_token as string,
++        )
++      ).status,
++    ).toBe(200)
++
++    // /api/v1/me-bound token works on /api/v1/me/saves and MUST be rejected on /my/mcp
++    const pkceMe = makePkcePair()
++    const approveMe = await api<{ redirectUrl: string }>(
++      cookie,
++      'POST',
++      '/me/oauth/authorize/decision',
++      {
++        clientId,
++        redirectUri: reconnectUri,
++        responseType: 'code',
++        codeChallenge: pkceMe.challenge,
++        codeChallengeMethod: 'S256',
++        resource: meResource,
++        decision: 'approve',
++        scopes: ['scores:read'],
++      },
++      { [CLOUD_SAVE_EXPECTED_USER_HEADER]: userId },
++    )
++    const codeMe = new URL(approveMe.body.redirectUrl).searchParams.get('code')!
++    const tokMe = await postToken({
++      grant_type: 'authorization_code',
++      client_id: clientId,
++      code: codeMe,
++      redirect_uri: reconnectUri,
++      code_verifier: pkceMe.verifier,
++      resource: meResource,
++    })
++    expect(tokMe.status).toBe(200)
++    expect((await meApi(tokMe.body.access_token as string, 'GET', '/me/saves')).status).toBe(200)
++    expect(
++      (
++        await postMcp(
++          '/my/mcp',
++          { jsonrpc: '2.0', id: 12, method: 'tools/list', params: {} },
++          tokMe.body.access_token as string,
++        )
++      ).status,
++    ).toBe(401)
++  })
++
++  it('bounds OAuth request bodies before parsing, checks DCR rate limit first, and checks cloud_save before consuming/rotating', async () => {
++    const base = getBaseUrl()
++
++    // 1. Oversized Content-Length (>16 KiB) rejected with 413 + no-store on register, token, and revoke
++    const oversizedJson = JSON.stringify({ client_name: 'Huge', padding: 'x'.repeat(20_000) })
++    for (const path of ['/oauth/register', '/oauth/token', '/oauth/revoke']) {
++      const r = await fetch(`${base}${path}`, {
++        method: 'POST',
++        headers: { 'Content-Type': 'application/json', 'x-forwarded-for': `198.51.100.${path.length}` },
++        body: oversizedJson,
++      })
++      expect(r.status, path).toBe(413)
++      expect(r.headers.get('cache-control')).toContain('no-store')
++    }
++
++    // Streamed chunked upload without Content-Length exceeding 16 KiB is rejected cleanly by TransformStream
++    const chunkStream = new ReadableStream<Uint8Array>({
++      start(controller) {
++        const chunk = new TextEncoder().encode('x'.repeat(4096))
++        for (let i = 0; i < 6; i++) controller.enqueue(chunk)
++        controller.close()
++      },
++    })
++    const streamedToken = await fetch(`${base}/oauth/token`, {
++      method: 'POST',
++      headers: { 'Content-Type': 'application/json' },
++      body: chunkStream,
++      duplex: 'half',
++    } as RequestInit)
++    expect(streamedToken.status).toBe(413)
++
++    // 2. DCR rate limit runs BEFORE body parsing (malformed JSON / invalid body from a rate-limited IP returns 429, not 400)
++    const limitIp = `203.0.113.${Math.floor(Math.random() * 100) + 150}`
++    for (let i = 0; i < 30; i++) {
++      await registerDcr(['http://127.0.0.1/cb'], `PreParse ${i}`, undefined, limitIp)
++    }
++    const throttledMalformed = await fetch(`${base}/oauth/register`, {
++      method: 'POST',
++      headers: { 'Content-Type': 'application/json', 'x-forwarded-for': limitIp },
++      body: '{invalid-json',
++    })
++    expect(throttledMalformed.status).toBe(429)
++    expect(throttledMalformed.headers.get('retry-after')).toBeTruthy()
++
++    // 3. Disabled cloud_save leaves authorization code unconsumed and refresh token unrotated
++    const reg = await registerDcr(
++      ['http://127.0.0.1/callback'],
++      'Cloud Save Preserve Client',
++      undefined,
++      '198.51.100.40',
++    )
++    const clientId = reg.body.client_id as string
++    const { cookie, userId } = await session(pool, `preserve-${randomUUID()}@example.com`)
++    const pkce = makePkcePair()
++    const approve = await api<{ redirectUrl: string }>(
++      cookie,
++      'POST',
++      '/me/oauth/authorize/decision',
++      {
++        clientId,
++        redirectUri: 'http://127.0.0.1/callback',
++        responseType: 'code',
++        codeChallenge: pkce.challenge,
++        codeChallengeMethod: 'S256',
++        decision: 'approve',
++        scopes: ['scores:read'],
++      },
++      { [CLOUD_SAVE_EXPECTED_USER_HEADER]: userId },
++    )
++    const code = new URL(approve.body.redirectUrl).searchParams.get('code')!
++
++    // Disable cloud_save -> code exchange refuses WITHOUT consuming the code
++    await pool.query(
++      `INSERT INTO feature_flag_overrides (flag, user_id, enabled, source) VALUES ('cloud_save', $1, false, 'admin')
++       ON CONFLICT (flag, user_id) DO UPDATE SET enabled = false`,
++      [userId],
++    )
++    await invalidateFeatureFlags(userId)
++
++    const disabledExchange = await postToken({
++      grant_type: 'authorization_code',
++      client_id: clientId,
++      code,
++      redirect_uri: 'http://127.0.0.1/callback',
++      code_verifier: pkce.verifier,
++    })
++    expect(disabledExchange.status).toBe(400)
++    const codeState = await pool.query<{ consumed_at: Date | null }>(
++      'SELECT consumed_at FROM oauth_authorization_codes WHERE user_id = $1',
++      [userId],
++    )
++    expect(codeState.rows[0]?.consumed_at).toBeNull()
++
++    // Re-enable cloud_save -> same code redeems cleanly!
++    await pool.query(`UPDATE feature_flag_overrides SET enabled = true WHERE flag = 'cloud_save' AND user_id = $1`, [
++      userId,
++    ])
++    await invalidateFeatureFlags(userId)
++
++    const recoveredExchange = await postToken({
++      grant_type: 'authorization_code',
++      client_id: clientId,
++      code,
++      redirect_uri: 'http://127.0.0.1/callback',
++      code_verifier: pkce.verifier,
++    })
++    expect(recoveredExchange.status).toBe(200)
++    const refreshToken = recoveredExchange.body.refresh_token as string
++
++    // Disable cloud_save -> refresh fails WITHOUT rotating or revoking the grant
++    await pool.query(`UPDATE feature_flag_overrides SET enabled = false WHERE flag = 'cloud_save' AND user_id = $1`, [
++      userId,
++    ])
++    await invalidateFeatureFlags(userId)
++
++    const disabledRefresh = await postToken({
++      grant_type: 'refresh_token',
++      client_id: clientId,
++      refresh_token: refreshToken,
++    })
++    expect(disabledRefresh.status).toBe(400)
++
++    // Re-enable cloud_save -> same refresh token still rotates cleanly!
++    await pool.query(`UPDATE feature_flag_overrides SET enabled = true WHERE flag = 'cloud_save' AND user_id = $1`, [
++      userId,
++    ])
++    await invalidateFeatureFlags(userId)
++
++    const recoveredRefresh = await postToken({
++      grant_type: 'refresh_token',
++      client_id: clientId,
++      refresh_token: refreshToken,
++    })
++    expect(recoveredRefresh.status).toBe(200)
++  })
+ })
+\ No newline at end of file
+diff --git a/apps/web/messages/en.json b/apps/web/messages/en.json
+index 9f09a9a..b9046d5 100644
+--- a/apps/web/messages/en.json
++++ b/apps/web/messages/en.json
+@@ -2125,5 +2125,9 @@
+   "developers_mcp_publicLabel": "Public catalog (no sign-in)",
+   "developers_mcp_personalLabel": "Personal scores (OAuth 2.1 or PAT)",
+   "developers_mcp_copyPersonal": "Copy personal MCP URL",
+-  "developers_mcp_manageTokens": "Manage tokens & apps"
++  "developers_mcp_manageTokens": "Manage tokens & apps",
++  "oauth_authorize_scopeRequested": "Requested",
++  "oauth_authorize_scopeOptional": "Optional",
++  "auth_userProfile_oauthGrants_loadError": "Could not load connected apps: {error}",
++  "auth_userProfile_oauthGrants_retry": "Retry"
+ }
+\ No newline at end of file
+diff --git a/apps/web/messages/fil.json b/apps/web/messages/fil.json
+index 49f41c0..e41decc 100644
+--- a/apps/web/messages/fil.json
++++ b/apps/web/messages/fil.json
+@@ -2117,5 +2117,9 @@
+   "developers_mcp_publicLabel": "Pampublikong catalog (walang sign-in)",
+   "developers_mcp_personalLabel": "Mga personal na score (OAuth 2.1 o PAT)",
+   "developers_mcp_copyPersonal": "Kopyahin ang personal MCP URL",
+-  "developers_mcp_manageTokens": "Pamahalaan ang mga token at app"
++  "developers_mcp_manageTokens": "Pamahalaan ang mga token at app",
++  "oauth_authorize_scopeRequested": "Hinihingi",
++  "oauth_authorize_scopeOptional": "Opsyonal",
++  "auth_userProfile_oauthGrants_loadError": "Hindi ma-load ang mga nakakonektang app: {error}",
++  "auth_userProfile_oauthGrants_retry": "Subukan muli"
+ }
+\ No newline at end of file
+diff --git a/apps/web/messages/id.json b/apps/web/messages/id.json
+index 1eebdea..4c1ea00 100644
+--- a/apps/web/messages/id.json
++++ b/apps/web/messages/id.json
+@@ -2105,5 +2105,9 @@
+   "developers_mcp_publicLabel": "Katalog publik (tanpa masuk)",
+   "developers_mcp_personalLabel": "Skor pribadi (OAuth 2.1 atau PAT)",
+   "developers_mcp_copyPersonal": "Salin URL MCP pribadi",
+-  "developers_mcp_manageTokens": "Kelola token & aplikasi"
++  "developers_mcp_manageTokens": "Kelola token & aplikasi",
++  "oauth_authorize_scopeRequested": "Diminta",
++  "oauth_authorize_scopeOptional": "Opsional",
++  "auth_userProfile_oauthGrants_loadError": "Tidak dapat memuat aplikasi terhubung: {error}",
++  "auth_userProfile_oauthGrants_retry": "Coba lagi"
+ }
+\ No newline at end of file
+diff --git a/apps/web/messages/ja.json b/apps/web/messages/ja.json
+index 8f3261a..be8311a 100644
+--- a/apps/web/messages/ja.json
++++ b/apps/web/messages/ja.json
+@@ -2125,5 +2125,9 @@
+   "developers_mcp_publicLabel": "公開カタログ（サインイン不要）",
+   "developers_mcp_personalLabel": "個人スコア（OAuth 2.1 または PAT）",
+   "developers_mcp_copyPersonal": "パーソナル MCP URL をコピー",
+-  "developers_mcp_manageTokens": "トークン・連携アプリを管理"
++  "developers_mcp_manageTokens": "トークン・連携アプリを管理",
++  "oauth_authorize_scopeRequested": "要求済み",
++  "oauth_authorize_scopeOptional": "任意",
++  "auth_userProfile_oauthGrants_loadError": "連携済みアプリを読み込めませんでした: {error}",
++  "auth_userProfile_oauthGrants_retry": "再試行"
+ }
+\ No newline at end of file
+diff --git a/apps/web/messages/ko.json b/apps/web/messages/ko.json
+index c8a138d..b3c6230 100644
+--- a/apps/web/messages/ko.json
++++ b/apps/web/messages/ko.json
+@@ -2125,5 +2125,9 @@
+   "developers_mcp_publicLabel": "공개 카탈로그(로그인 불필요)",
+   "developers_mcp_personalLabel": "개인 기록(OAuth 2.1 또는 PAT)",
+   "developers_mcp_copyPersonal": "개인 MCP URL 복사",
+-  "developers_mcp_manageTokens": "토큰 및 앱 관리"
++  "developers_mcp_manageTokens": "토큰 및 앱 관리",
++  "oauth_authorize_scopeRequested": "요청됨",
++  "oauth_authorize_scopeOptional": "선택 사항",
++  "auth_userProfile_oauthGrants_loadError": "연결된 앱을 불러오지 못했습니다: {error}",
++  "auth_userProfile_oauthGrants_retry": "다시 시도"
+ }
+\ No newline at end of file
+diff --git a/apps/web/messages/ms.json b/apps/web/messages/ms.json
+index 1456953..0a8adb4 100644
+--- a/apps/web/messages/ms.json
++++ b/apps/web/messages/ms.json
+@@ -2105,5 +2105,9 @@
+   "developers_mcp_publicLabel": "Katalog awam (tanpa log masuk)",
+   "developers_mcp_personalLabel": "Skor peribadi (OAuth 2.1 atau PAT)",
+   "developers_mcp_copyPersonal": "Salin URL MCP peribadi",
+-  "developers_mcp_manageTokens": "Urus token & aplikasi"
++  "developers_mcp_manageTokens": "Urus token & aplikasi",
++  "oauth_authorize_scopeRequested": "Diminta",
++  "oauth_authorize_scopeOptional": "Pilihan",
++  "auth_userProfile_oauthGrants_loadError": "Tidak dapat memuatkan apl yang disambungkan: {error}",
++  "auth_userProfile_oauthGrants_retry": "Cuba lagi"
+ }
+\ No newline at end of file
+diff --git a/apps/web/messages/my.json b/apps/web/messages/my.json
+index 9b59d7b..4480c05 100644
+--- a/apps/web/messages/my.json
++++ b/apps/web/messages/my.json
+@@ -2105,5 +2105,9 @@
+   "developers_mcp_publicLabel": "အများသုံး စာရင်း (ဝင်ရောက်ရန် မလိုပါ)",
+   "developers_mcp_personalLabel": "ကိုယ်ပိုင် ရမှတ်များ (OAuth 2.1 သို့မဟုတ် PAT)",
+   "developers_mcp_copyPersonal": "ကိုယ်ပိုင် MCP URL ကူးယူရန်",
+-  "developers_mcp_manageTokens": "တိုကင်နှင့် အက်ပ်များ စီမံရန်"
++  "developers_mcp_manageTokens": "တိုကင်နှင့် အက်ပ်များ စီမံရန်",
++  "oauth_authorize_scopeRequested": "တောင်းဆိုထားသည်",
++  "oauth_authorize_scopeOptional": "ရွေးချယ်နိုင်သည်",
++  "auth_userProfile_oauthGrants_loadError": "ချိတ်ဆက်ထားသော အက်ပ်များကို ဖွင့်မရပါ: {error}",
++  "auth_userProfile_oauthGrants_retry": "ထပ်စမ်းမည်"
+ }
+\ No newline at end of file
+diff --git a/apps/web/messages/th.json b/apps/web/messages/th.json
+index 60af5e3..4341764 100644
+--- a/apps/web/messages/th.json
++++ b/apps/web/messages/th.json
+@@ -2105,5 +2105,9 @@
+   "developers_mcp_publicLabel": "แคตตาล็อกสาธารณะ (ไม่ต้องลงชื่อเข้าใช้)",
+   "developers_mcp_personalLabel": "คะแนนส่วนตัว (OAuth 2.1 หรือ PAT)",
+   "developers_mcp_copyPersonal": "คัดลอก URL MCP ส่วนตัว",
+-  "developers_mcp_manageTokens": "จัดการโทเค็นและแอป"
++  "developers_mcp_manageTokens": "จัดการโทเค็นและแอป",
++  "oauth_authorize_scopeRequested": "ที่ร้องขอ",
++  "oauth_authorize_scopeOptional": "ไม่บังคับ",
++  "auth_userProfile_oauthGrants_loadError": "ไม่สามารถโหลดแอปที่เชื่อมต่อได้: {error}",
++  "auth_userProfile_oauthGrants_retry": "ลองใหม่"
+ }
+\ No newline at end of file
+diff --git a/apps/web/messages/vi.json b/apps/web/messages/vi.json
+index a8ab4a8..187df48 100644
+--- a/apps/web/messages/vi.json
++++ b/apps/web/messages/vi.json
+@@ -2105,5 +2105,9 @@
+   "developers_mcp_publicLabel": "Danh mục công khai (không cần đăng nhập)",
+   "developers_mcp_personalLabel": "Điểm cá nhân (OAuth 2.1 hoặc PAT)",
+   "developers_mcp_copyPersonal": "Sao chép URL MCP cá nhân",
+-  "developers_mcp_manageTokens": "Quản lý token & ứng dụng"
++  "developers_mcp_manageTokens": "Quản lý token & ứng dụng",
++  "oauth_authorize_scopeRequested": "Được yêu cầu",
++  "oauth_authorize_scopeOptional": "Tùy chọn",
++  "auth_userProfile_oauthGrants_loadError": "Không thể tải các ứng dụng đã kết nối: {error}",
++  "auth_userProfile_oauthGrants_retry": "Thử lại"
+ }
+\ No newline at end of file
+diff --git a/apps/web/messages/zh-Hans.json b/apps/web/messages/zh-Hans.json
+index 462e9f3..edcee0a 100644
+--- a/apps/web/messages/zh-Hans.json
++++ b/apps/web/messages/zh-Hans.json
+@@ -2125,5 +2125,9 @@
+   "developers_mcp_publicLabel": "公开曲库（无需登录）",
+   "developers_mcp_personalLabel": "个人成绩（OAuth 2.1 或 PAT）",
+   "developers_mcp_copyPersonal": "复制个人 MCP URL",
+-  "developers_mcp_manageTokens": "管理令牌与已连接应用"
++  "developers_mcp_manageTokens": "管理令牌与已连接应用",
++  "oauth_authorize_scopeRequested": "已请求",
++  "oauth_authorize_scopeOptional": "可选",
++  "auth_userProfile_oauthGrants_loadError": "无法加载已连接的应用：{error}",
++  "auth_userProfile_oauthGrants_retry": "重试"
+ }
+\ No newline at end of file
+diff --git a/apps/web/messages/zh-Hant.json b/apps/web/messages/zh-Hant.json
+index f072dd5..b152be5 100644
+--- a/apps/web/messages/zh-Hant.json
++++ b/apps/web/messages/zh-Hant.json
+@@ -2125,5 +2125,9 @@
+   "developers_mcp_publicLabel": "公開曲庫（不需登入）",
+   "developers_mcp_personalLabel": "個人成績（OAuth 2.1 或 PAT）",
+   "developers_mcp_copyPersonal": "複製個人 MCP URL",
+-  "developers_mcp_manageTokens": "管理權杖與已連接應用"
++  "developers_mcp_manageTokens": "管理權杖與已連接應用",
++  "oauth_authorize_scopeRequested": "已請求",
++  "auth_userProfile_oauthGrants_loadError": "無法載入已連線的應用程式：{error}",
++  "oauth_authorize_scopeOptional": "選用",
++  "auth_userProfile_oauthGrants_retry": "重試"
+ }
+\ No newline at end of file
+diff --git a/apps/web/src/components/global/preferences/SecuritySection.tsx b/apps/web/src/components/global/preferences/SecuritySection.tsx
+index 12954a4..5932781 100644
+--- a/apps/web/src/components/global/preferences/SecuritySection.tsx
++++ b/apps/web/src/components/global/preferences/SecuritySection.tsx
+@@ -1,4 +1,5 @@
+ import {
++  Alert,
+   Button,
+   Checkbox,
+   Chip,
+@@ -1121,17 +1122,15 @@ const OAuthGrantsSubsection: FC<{
+   const {
+     data: grants = [],
+     isLoading: loading,
++    isError,
++    error,
+     refetch,
+   } = useQuery({
+     ...requestQuery('oauthGrants', { user: userId ?? null }, async () => {
+       if (!userId) return [] as OAuthGrantDTO[]
+-      try {
+-        const { privateApiClientFor } = await loadPrivateApi()
+-        const res = await privateApiClientFor(userId).oauth.listGrants()
+-        return res.grants
+-      } catch {
+-        return [] as OAuthGrantDTO[]
+-      }
++      const { privateApiClientFor } = await loadPrivateApi()
++      const res = await privateApiClientFor(userId).oauth.listGrants()
++      return res.grants
+     }),
+     enabled: Boolean(userId),
+   })
+@@ -1184,6 +1183,17 @@ const OAuthGrantsSubsection: FC<{
+         <div className="flex justify-center py-4">
+           <CircularProgress size="1.5rem" />
+         </div>
++      ) : isError ? (
++        <Alert
++          severity="error"
++          action={
++            <Button color="inherit" size="small" onClick={asyncHandler(() => refetch())}>
++              {m.auth_userProfile_oauthGrants_retry({}, { locale })}
++            </Button>
++          }
++        >
++          {m.auth_userProfile_oauthGrants_loadError({ error: formatErrorMessage(error) }, { locale })}
++        </Alert>
+       ) : grants.length === 0 ? (
+         <p className="text-sm text-fg-2 m-0">{m.auth_userProfile_oauthGrants_empty({}, { locale })}</p>
+       ) : (
+diff --git a/apps/web/src/components/global/preferences/__tests__/SecuritySection.test.tsx b/apps/web/src/components/global/preferences/__tests__/SecuritySection.test.tsx
+index 581c8ec..b40d0b6 100644
+--- a/apps/web/src/components/global/preferences/__tests__/SecuritySection.test.tsx
++++ b/apps/web/src/components/global/preferences/__tests__/SecuritySection.test.tsx
+@@ -470,4 +470,33 @@ describe('SecuritySection', () => {
+     fireEvent.click(await screen.findByRole('button', { name: 'Revoke access' }))
+     await waitFor(() => expect(revokeGrant).toHaveBeenCalledWith({ id: 'dgrt_active1' }))
+   })
++
++  it('shows an error alert with retry when connected OAuth apps fail to load', async () => {
++    listGrants.mockRejectedValueOnce(new Error('Backend unreachable')).mockResolvedValueOnce({
++      grants: [
++        {
++          id: 'dgrt_retry1',
++          clientId: 'dxr_cli_3',
++          clientName: 'Retry Client',
++          clientUri: null,
++          registrationType: 'dcr',
++          scopes: ['scores:read'],
++          pinnedSaveId: null,
++          pinnedSaveName: null,
++          createdAt: '2026-12-08T00:00:00.000Z',
++          lastUsedAt: null,
++          revokedAt: null,
++        },
++      ],
++    })
++
++    render(<SecuritySection userId="u1" />, { wrapper: TestProviders })
++
++    const region = screen.getByRole('region', { name: 'Connected apps (OAuth 2.1)' })
++    await waitFor(() => expect(region.textContent).toContain('Could not load connected apps'))
++    expect(region.textContent).not.toContain('No OAuth apps connected yet.')
++
++    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
++    await waitFor(() => expect(region.textContent).toContain('Retry Client'))
++  })
+ })
+\ No newline at end of file
+diff --git a/apps/web/src/pages/OAuthConsentPage.tsx b/apps/web/src/pages/OAuthConsentPage.tsx
+index c292d21..9794f7c 100644
+--- a/apps/web/src/pages/OAuthConsentPage.tsx
++++ b/apps/web/src/pages/OAuthConsentPage.tsx
+@@ -75,11 +75,11 @@ const ConsentDecisionForm: FC<{
+ }> = ({ userId, userEmail, query, preview, saves, onRedirect }) => {
+   const locale = useLocale()
+   const titleId = useId()
+-  const [readScope, setReadScope] = useState(() =>
+-    preview.requestedScopes.some((scope) => String(scope) === 'scores:read'),
+-  )
+-  const [importScope, setImportScope] = useState(() =>
+-    preview.requestedScopes.some((scope) => String(scope) === 'imports:trigger'),
++  const permittedSet = useMemo(() => new Set(preview.allowedScopes.map(String)), [preview.allowedScopes])
++  const requestedSet = useMemo(() => new Set(preview.requestedScopes.map(String)), [preview.requestedScopes])
++  const [readScope, setReadScope] = useState(() => permittedSet.has('scores:read') && requestedSet.has('scores:read'))
++  const [importScope, setImportScope] = useState(
++    () => permittedSet.has('imports:trigger') && requestedSet.has('imports:trigger'),
+   )
+   // scores:write is ALWAYS unchecked by default so the user must explicitly opt in.
+   const [writeScope, setWriteScope] = useState(false)
+@@ -89,11 +89,41 @@ const ConsentDecisionForm: FC<{
+ 
+   const selectedScopes = useMemo(() => {
+     const scopes: AgentScope[] = []
+-    if (readScope) scopes.push('scores:read')
+-    if (importScope) scopes.push('imports:trigger')
+-    if (writeScope) scopes.push('scores:write')
++    if (permittedSet.has('scores:read') && readScope) scopes.push('scores:read')
++    if (permittedSet.has('imports:trigger') && importScope) scopes.push('imports:trigger')
++    if (permittedSet.has('scores:write') && writeScope) scopes.push('scores:write')
+     return scopes
+-  }, [readScope, importScope, writeScope])
++  }, [permittedSet, readScope, importScope, writeScope])
++
++  const scopeChoices = useMemo(
++    () =>
++      (
++        [
++          {
++            scope: 'scores:read' as const,
++            label: m.oauth_authorize_scopeRead({}, { locale }),
++            help: m.oauth_authorize_scopeReadHelp({}, { locale }),
++            checked: readScope,
++            onChange: setReadScope,
++          },
++          {
++            scope: 'imports:trigger' as const,
++            label: m.oauth_authorize_scopeImport({}, { locale }),
++            help: m.oauth_authorize_scopeImportHelp({}, { locale }),
++            checked: importScope,
++            onChange: setImportScope,
++          },
++          {
++            scope: 'scores:write' as const,
++            label: m.oauth_authorize_scopeWrite({}, { locale }),
++            help: m.oauth_authorize_scopeWriteHelp({}, { locale }),
++            checked: writeScope,
++            onChange: setWriteScope,
++          },
++        ] as const
++      ).filter((item) => permittedSet.has(item.scope)),
++    [locale, permittedSet, readScope, importScope, writeScope],
++  )
+ 
+   const registrationBadge =
+     knownServerValue(
+@@ -196,42 +226,36 @@ const ConsentDecisionForm: FC<{
+       <div className="flex flex-col gap-2">
+         <span className="text-xs font-semibold text-fg-2">{m.oauth_authorize_scopesLabel({}, { locale })}</span>
+         <div className="flex flex-col gap-1.5">
+-          <FormControlLabel
+-            control={<Checkbox size="small" checked={readScope} onChange={(e) => setReadScope(e.target.checked)} />}
+-            label={
+-              <span className="flex flex-col">
+-                <span className="text-sm font-mono font-semibold text-fg-1" translate="no">
+-                  {m.oauth_authorize_scopeRead({}, { locale })}
+-                </span>
+-                <span className="text-xs text-fg-2">{m.oauth_authorize_scopeReadHelp({}, { locale })}</span>
+-              </span>
+-            }
+-            className="!items-start"
+-          />
+-          <FormControlLabel
+-            control={<Checkbox size="small" checked={importScope} onChange={(e) => setImportScope(e.target.checked)} />}
+-            label={
+-              <span className="flex flex-col">
+-                <span className="text-sm font-mono font-semibold text-fg-1" translate="no">
+-                  {m.oauth_authorize_scopeImport({}, { locale })}
+-                </span>
+-                <span className="text-xs text-fg-2">{m.oauth_authorize_scopeImportHelp({}, { locale })}</span>
+-              </span>
+-            }
+-            className="!items-start"
+-          />
+-          <FormControlLabel
+-            control={<Checkbox size="small" checked={writeScope} onChange={(e) => setWriteScope(e.target.checked)} />}
+-            label={
+-              <span className="flex flex-col">
+-                <span className="text-sm font-mono font-semibold text-fg-1" translate="no">
+-                  {m.oauth_authorize_scopeWrite({}, { locale })}
+-                </span>
+-                <span className="text-xs text-fg-2">{m.oauth_authorize_scopeWriteHelp({}, { locale })}</span>
+-              </span>
+-            }
+-            className="!items-start"
+-          />
++          {scopeChoices.map(({ scope, label, help, checked, onChange }) => {
++            const isRequested = requestedSet.has(scope)
++            return (
++              <FormControlLabel
++                key={scope}
++                control={<Checkbox size="small" checked={checked} onChange={(e) => onChange(e.target.checked)} />}
++                label={
++                  <span className="flex flex-col">
++                    <span className="flex flex-wrap items-center gap-1.5">
++                      <span className="text-sm font-mono font-semibold text-fg-1" translate="no">
++                        {label}
++                      </span>
++                      <Chip
++                        label={
++                          isRequested
++                            ? m.oauth_authorize_scopeRequested({}, { locale })
++                            : m.oauth_authorize_scopeOptional({}, { locale })
++                        }
++                        size="small"
++                        variant="outlined"
++                        className="!h-4 !text-[0.65rem]"
++                      />
++                    </span>
++                    <span className="text-xs text-fg-2">{help}</span>
++                  </span>
++                }
++                className="!items-start"
++              />
++            )
++          })}
+         </div>
+         <p className="m-0 text-xs text-fg-3 leading-normal">{m.oauth_authorize_destructiveBanNote({}, { locale })}</p>
+       </div>
+diff --git a/apps/web/src/pages/__tests__/OAuthConsentPage.test.tsx b/apps/web/src/pages/__tests__/OAuthConsentPage.test.tsx
+index 46b695f..2604f00 100644
+--- a/apps/web/src/pages/__tests__/OAuthConsentPage.test.tsx
++++ b/apps/web/src/pages/__tests__/OAuthConsentPage.test.tsx
+@@ -45,6 +45,8 @@ const SIGNED_IN_SESSION = {
+ describe('OAuthConsentPage', () => {
+   let decisionPayloads: unknown[] = []
+   let previewCalls = 0
++  let previewAllowedScopes: string[] = ['scores:read', 'imports:trigger', 'scores:write']
++  let previewRequestedScopes: string[] = ['scores:read', 'imports:trigger', 'scores:write']
+   let decisionRedirectUrl = 'http://127.0.0.1:41234/callback?code=dxr_oc_test&state=xyz123'
+ 
+   const stubSignedIn = (signedIn: boolean) => {
+@@ -58,6 +60,8 @@ describe('OAuthConsentPage', () => {
+   beforeEach(() => {
+     decisionPayloads = []
+     previewCalls = 0
++    previewAllowedScopes = ['scores:read', 'imports:trigger', 'scores:write']
++    previewRequestedScopes = ['scores:read', 'imports:trigger', 'scores:write']
+     decisionRedirectUrl = 'http://127.0.0.1:41234/callback?code=dxr_oc_test&state=xyz123'
+     stubSignedIn(true)
+     vi.stubGlobal('fetch', (async (input: RequestInfo | URL, init?: RequestInit) => {
+@@ -73,7 +77,8 @@ describe('OAuthConsentPage', () => {
+             redirectUri: 'http://127.0.0.1:41234/callback',
+             redirectOrigin: 'http://127.0.0.1:41234',
+           },
+-          requestedScopes: ['scores:read', 'imports:trigger', 'scores:write'],
++          allowedScopes: previewAllowedScopes,
++          requestedScopes: previewRequestedScopes,
+           cloudSaveEnabled: true,
+         })
+       }
+@@ -171,4 +176,24 @@ describe('OAuthConsentPage', () => {
+     })
+     expect(onRedirect).toHaveBeenCalledWith('http://127.0.0.1:41234/callback?error=access_denied&state=xyz123')
+   })
++
++  it('constrains consent checkboxes strictly to client allowedScopes and marks optional permitted scopes', async () => {
++    previewAllowedScopes = ['scores:read']
++    previewRequestedScopes = ['scores:read']
++    const onRedirect = vi.fn()
++    render(<OAuthConsentPage search={VALID_SEARCH} onRedirect={onRedirect} />, { wrapper: TestProviders })
++
++    await waitFor(() => expect(screen.getByText('Authorize Claude Desktop')).toBeTruthy())
++    expect(screen.getByRole('checkbox', { name: /scores:read/ })).toBeTruthy()
++    expect(screen.queryByRole('checkbox', { name: /imports:trigger/ })).toBeNull()
++    expect(screen.queryByRole('checkbox', { name: /scores:write/ })).toBeNull()
++
++    fireEvent.click(screen.getByRole('button', { name: 'Approve' }))
++    await waitFor(() => expect(decisionPayloads).toHaveLength(1))
++    expect(decisionPayloads[0]).toMatchObject({
++      clientId: 'dxr_cli_test',
++      decision: 'approve',
++      scopes: ['scores:read'],
++    })
++  })
+ })
+\ No newline at end of file
+diff --git a/packages/api-contract/src/private/oauth.ts b/packages/api-contract/src/private/oauth.ts
+index 4a96793..63862ee 100644
+--- a/packages/api-contract/src/private/oauth.ts
++++ b/packages/api-contract/src/private/oauth.ts
+@@ -37,6 +37,7 @@ export const OAuthClientPreviewSchema = z.object({
+ 
+ export const OAuthAuthorizePreviewDTOSchema = z.object({
+   client: OAuthClientPreviewSchema,
++  allowedScopes: z.array(AgentScopeSchema),
+   requestedScopes: z.array(AgentScopeSchema),
+   cloudSaveEnabled: z.boolean(),
+ })
+diff --git a/scripts/guard-replays/replays/backend-reset-link-request-log/replay.patch b/scripts/guard-replays/replays/backend-reset-link-request-log/replay.patch
+index 94ed39c..cd4f151 100644
+--- a/scripts/guard-replays/replays/backend-reset-link-request-log/replay.patch
++++ b/scripts/guard-replays/replays/backend-reset-link-request-log/replay.patch
+@@ -1,16 +1,16 @@
+ diff --git a/apps/backend/src/app.ts b/apps/backend/src/app.ts
+-index 2b599910cc6083b72e8e23f834510b61f6754dbb..e04f2b82514ec15d8e8405a217b01cbd0e74a401 100644
++index 5ea99ff6ba7fc1b4df5a3df813392ed57de2ca34..28139b9cc1878745388b26b5a275940031b23e4e 100644
+ --- a/apps/backend/src/app.ts
+ +++ b/apps/backend/src/app.ts
+-@@ -59,7 +59,6 @@ import {
++@@ -60,7 +60,6 @@ import {
+    DXDATA_V2_COMMUNITY_PATH,
+    DXDATA_V2_PATH,
+    isPublicSpecProcedure,
+ -  SECRET_URL_PATH_GLOBS,
+    MCP_PATH,
+    MCP_SERVER_CARD_PATH,
+- } from '@gekichumai/api-contract'
+-@@ -313,7 +312,6 @@ app.use(
++   MY_MCP_PATH,
++@@ -351,7 +350,6 @@ app.use(
+        '/api/v1/monitoring/tunnel',
+        // Paths that carry a secret, such as Better Auth's mailed reset link (/api/auth/reset-password/<token>). Setting
+        // the password (POST /api/auth/reset-password, token in the body) is still logged.
+diff --git a/scripts/guard-replays/replays/secret-url-paths-request-log/replay.patch b/scripts/guard-replays/replays/secret-url-paths-request-log/replay.patch
+index 94ed39c..cd4f151 100644
+--- a/scripts/guard-replays/replays/secret-url-paths-request-log/replay.patch
++++ b/scripts/guard-replays/replays/secret-url-paths-request-log/replay.patch
+@@ -1,16 +1,16 @@
+ diff --git a/apps/backend/src/app.ts b/apps/backend/src/app.ts
+-index 2b599910cc6083b72e8e23f834510b61f6754dbb..e04f2b82514ec15d8e8405a217b01cbd0e74a401 100644
++index 5ea99ff6ba7fc1b4df5a3df813392ed57de2ca34..28139b9cc1878745388b26b5a275940031b23e4e 100644
+ --- a/apps/backend/src/app.ts
+ +++ b/apps/backend/src/app.ts
+-@@ -59,7 +59,6 @@ import {
++@@ -60,7 +60,6 @@ import {
+    DXDATA_V2_COMMUNITY_PATH,
+    DXDATA_V2_PATH,
+    isPublicSpecProcedure,
+ -  SECRET_URL_PATH_GLOBS,
+    MCP_PATH,
+    MCP_SERVER_CARD_PATH,
+- } from '@gekichumai/api-contract'
+-@@ -313,7 +312,6 @@ app.use(
++   MY_MCP_PATH,
++@@ -351,7 +350,6 @@ app.use(
+        '/api/v1/monitoring/tunnel',
+        // Paths that carry a secret, such as Better Auth's mailed reset link (/api/auth/reset-password/<token>). Setting
+        // the password (POST /api/auth/reset-password, token in the body) is still logged.
