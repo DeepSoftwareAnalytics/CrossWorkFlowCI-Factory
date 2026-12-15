@@ -1,0 +1,1546 @@
+diff --git a/README.rst b/README.rst
+index b58cffa..6dc3342 100644
+--- a/README.rst
++++ b/README.rst
+@@ -325,61 +325,27 @@ shows how to supply a fresh backend for each test.
+ FastAPI
+ -------
+ 
+-Install ``pywarp[fastapi]`` to use the FastAPI router and SQLAlchemy storage backend.
+-``WebAuthnRouter`` accepts a configured relying party and mounts four POST endpoints.
++Install ``pywarp[fastapi]`` and mount the four POST routes with ``app.include_router()``.
+ Use application dependencies to identify the browser session and authorize the account
+ for both enrollment requests. On successful sign-in, the router calls
+ ``on_sign_in(identity, request=request, response=response)`` with the verified ``CredentialIdentity``.
+ 
+ .. code-block:: python
+ 
+-    from pywarp.fastapi import WebAuthnRouter
++    from pywarp.fastapi import create_router
+ 
+     app.include_router(
+-        WebAuthnRouter(rp, session_id=get_session_id, enrollment_email=require_account, on_sign_in=start_login),
++        create_router(rp, session_id=get_session_id, enrollment_email=require_account, on_sign_in=start_login),
+         prefix="/webauthn",
+     )
+ 
+ * POST ``/webauthn/register/options`` to get creation options for the authorized account.
+   Send the browser's ``credential.toJSON()`` to ``/webauthn/register``. Both finish routes return a ``CredentialIdentity`` as JSON.
+ * POST ``{"email": "user@example.org"}`` to ``/webauthn/authenticate/options`` to get request options.
+-  Send ``credential.toJSON()`` to ``/webauthn/authenticate``. The sign-in callback receives the account
+-  bound to the completed ceremony.
++  Send ``credential.toJSON()`` to ``/webauthn/authenticate``. The sign-in callback receives the verified credential and account.
+ 
+-The router calls ``on_sign_in`` as a regular synchronous Python function. It can
+-set a cookie or response header. For a login service that needs ``await`` or its
+-own dependencies, the application can provide the finish route itself. In this
+-alternative to mounting the bundled routes, ``get_session_id`` returns the session
+-ID used at the start. The application's account service checks that the account
+-can sign in and issues its session cookie.
+-
+-.. code-block:: python
+-
+-    from typing import Annotated
+-
+-    from fastapi import Depends, HTTPException, Response
+-    from starlette.concurrency import run_in_threadpool
+-
+-    from pywarp import CredentialIdentity, VerificationError
+-    from pywarp.fastapi import AuthenticationCredential, CredentialIdentityResponse
+-    from .accounts import AccountService, get_accounts, get_session_id
+-
+-    @app.post("/webauthn/authenticate", response_model=CredentialIdentityResponse)
+-    async def finish_sign_in(
+-        credential: AuthenticationCredential,
+-        *,
+-        response: Response,
+-        session_id: Annotated[str, Depends(get_session_id)],
+-        accounts: Annotated[AccountService, Depends(get_accounts)],
+-    ) -> CredentialIdentity:
+-        try:
+-            identity = await run_in_threadpool(
+-                rp.finish_authentication, credential.model_dump(), session_id=session_id
+-            )
+-        except VerificationError as exc:
+-            raise HTTPException(status_code=400, detail="WebAuthn ceremony failed") from exc
+-        await accounts.start_session(identity["email"], response=response)
+-        return identity
++The sign-in callback runs synchronously. Applications that need an async login handler can
++call ``rp.finish_authentication()`` in their own route and use the returned ``CredentialIdentity``.
+ 
+ The ``examples/fastapi`` app uses SQLite and a signed session cookie. From a checkout,
+ start it with a trusted localhost TLS certificate and a session signing secret::
+@@ -432,8 +398,7 @@ configured with your storage backend. If your app uses Flask-SQLAlchemy, build
+ During database setup, call ``backend.metadata.create_all(db.engine)`` inside an
+ app context or include the metadata in your migrations. Configure Flask's
+ ``SECRET_KEY`` and serve the app over HTTPS. By default, the blueprint binds
+-each challenge to a random identifier in the Flask session. To use an existing
+-session identifier, supply a ``session_id`` callback.
++each challenge to a random identifier in the Flask session.
+ 
+ All four routes accept JSON POST requests. Send ``{}`` to
+ ``/webauthn/register/options`` and the browser's ``credential.toJSON()`` to
+@@ -446,10 +411,8 @@ which accounts may sign in, check that policy in the callback and call
+ ``abort(403)`` to deny access. Both finish routes return the identity as JSON.
+ 
+ WebAuthn verification failures return HTTP 400 with
+-``{"error": "WebAuthn verification failed"}``. HTTP errors raised inside a
+-matched route also return a JSON ``error`` message with their status and
+-headers. Flask handles unmatched URLs and methods according to the app's
+-routing and error configuration.
++``{"error": "WebAuthn verification failed"}``. Flask handles HTTP errors from the routes
++and the application's callbacks using the application's error handlers.
+ 
+ Example Flask app
+ -----------------
+@@ -485,80 +448,39 @@ From a checkout, install the documentation dependencies and build the HTML site:
+     python -m pip install ".[docs]"
+     make docs
+ 
+-Django and Django REST Framework
+---------------------------------
++Django
++------
+ 
+-Install the Django REST Framework adapter with ``pip install "pywarp[django]"``.
+-It provides ceremony views for projects using Django authentication, CSRF middleware, and
+-server-side sessions. Configure the relying party with your application's credential storage
+-backend and mount the views in your URL configuration.
+-
+-.. code-block:: python
++Install ``pywarp[django]`` to use the four JSON POST routes with Django's default user model,
++authentication middleware and sessions. Given the relying party configured above, mount them in
++your URL configuration::
+ 
+     from django.urls import include, path
+-    from pywarp import RelyingPartyManager
+     from pywarp.django import ceremony_urls
+-    from .accounts import credential_backend
+ 
+-    rp = RelyingPartyManager("My site", rp_id="login.example.org", credential_storage_backend=credential_backend,
+-                             require_user_verification=True)
+     urlpatterns = [path("webauthn/", include(ceremony_urls(rp)))]
+ 
+-Both registration views read the signed-in user's email from the Django user model's
+-``EMAIL_FIELD``, which defaults to ``email``. Your application must verify ownership of each
+-address and enforce uniqueness before enrolling credentials. Django's default user model
+-allows duplicate email addresses. When an address changes, migrate or revoke its WebAuthn
+-credential bindings before assigning the old address to another user.
+-
+-On sign-in, the adapter verifies the credential, looks up the returned email in the same
+-field, and requires it to identify a single active user. The adapter calls
+-``django.contrib.auth.login()``, which selects the backend automatically when
+-``AUTHENTICATION_BACKENDS`` has one entry. If you use multiple backends or need additional
+-account checks, provide your own authentication finish view. Apply your login policy to
+-the verified account and pass the chosen backend's dotted path to ``login()`` when needed.
+-
+-All four endpoints accept JSON POSTs with Django's CSRF token in ``X-CSRFToken``. Send an empty
+-object to ``register/options``, or an object containing ``email`` to ``authenticate/options``. Submit
+-the browser's ``credential.toJSON()`` result directly to ``register`` or ``authenticate``. The manager
+-owns WebAuthn verification and can also be used directly when the application supplies custom
+-attestation settings, PRF inputs, or a credential allowlist.
+-
+-The four URL names are ``pywarp-start-registration``, ``pywarp-finish-registration``,
+-``pywarp-start-authentication`` and ``pywarp-finish-authentication``. Use them with
+-Django's ``reverse()``. DRF's built-in OpenAPI generator describes the JSON request
+-and successful HTTP 200 response for each operation. Install ``inflection`` and
+-``uritemplate`` to run the generator.
+-
+-To apply a DRF policy to an individual route, mount its view directly. For example,
+-an application can apply its existing sign-in throttle to the options endpoint::
+-
+-    from django.urls import path
+-    from pywarp.django import StartAuthenticationView
+-    from .accounts import SignInThrottle
+-
+-    urlpatterns = [
+-        path(
+-            "webauthn/authenticate/options",
+-            StartAuthenticationView.as_view(manager=rp, throttle_classes=[SignInThrottle]),
+-            name="pywarp-start-authentication",
+-        ),
+-    ]
+-
+-For account-specific enrollment rules, mount both ``StartRegistrationView`` and
+-``FinishRegistrationView`` with ``manager=rp`` and
+-``permission_classes=[IsAuthenticated, CanEnrollCredential]``. Implement your application's
+-``CanEnrollCredential.has_permission()`` to check ``request.user`` on both requests.
++To add a key, the signed-in browser posts to ``register/options``, creates the credential, and
++posts it to ``register``. Both views take the account from ``request.user.email``. PyWARP
++uses email to identify accounts, so the application must verify each email and keep it unique.
++Migrate or revoke enrolled credentials before assigning an old address to someone else.
++
++To sign in, POST ``{"email": "user@example.org"}`` to ``authenticate/options`` and the browser's
++signed response to ``authenticate``. After verification, the view looks up the Django user by email
++and calls ``django.contrib.auth.login()``. Send Django's CSRF token in the ``X-CSRFToken`` header
++on all four requests. If your application has its own enrollment or login policy, use the manager
++in your own views.
+ 
+ Deploying the Django example
+ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+ 
+-The standalone WSGI app in ``examples/django`` includes a browser interface. Its
++The standalone signup demo in ``examples/django`` uses Django REST Framework and includes a browser interface. Its
+ ``passkeys`` app contains the example's ORM storage backend, models, and migrations.
+ Run these commands from the repository root on a POSIX host.
+ 
+ .. code-block:: sh
+ 
+-    python -m pip install ".[django]" gunicorn
++    python -m pip install ".[django]" "djangorestframework>=3.16,<4" gunicorn
+     cd examples/django
+     export DJANGO_SECRET_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
+     export PYWARP_RP_ID=login.example.org
+diff --git a/examples/fastapi/app.py b/examples/fastapi/app.py
+index 8b93c59..16614ec 100644
+--- a/examples/fastapi/app.py
++++ b/examples/fastapi/app.py
+@@ -2,6 +2,7 @@
+ 
+ import os
+ import secrets
++from collections.abc import Mapping
+ from pathlib import Path
+ from typing import Annotated
+ from urllib.parse import urlsplit
+@@ -11,9 +12,8 @@ from fastapi.responses import FileResponse, JSONResponse
+ from sqlalchemy import create_engine
+ from starlette.middleware.sessions import SessionMiddleware
+ 
+-from pywarp import AuthenticationOptions, CredentialIdentity, RegistrationOptions, RelyingPartyManager
++from pywarp import CredentialIdentity, RelyingPartyManager
+ from pywarp.exceptions import CredentialError, VerificationError
+-from pywarp.fastapi import AuthenticationCredential, CredentialIdentityResponse, RegistrationCredential
+ from pywarp.sqlalchemy import SQLAlchemyBackend
+ 
+ Email = Annotated[str, Body(embed=True, min_length=1, max_length=320)]
+@@ -51,10 +51,8 @@ def create_app() -> FastAPI:
+     )
+ 
+     def session_id(request: Request) -> str:
+-        value = request.session.get("session_id")
+-        if not isinstance(value, str):
+-            value = request.session["session_id"] = secrets.token_urlsafe(32)
+-        return value
++        binding: str = request.session.setdefault("session_id", secrets.token_urlsafe(32))
++        return binding
+ 
+     def already_registered() -> HTTPException:
+         return HTTPException(status_code=409, detail="This email is already registered. Select Sign in.")
+@@ -63,36 +61,34 @@ def create_app() -> FastAPI:
+     async def ceremony_failed(request: Request, exc: VerificationError) -> JSONResponse:
+         return JSONResponse(status_code=400, content={"detail": "WebAuthn ceremony failed"})
+ 
+-    @app.post("/webauthn/register/options", response_model=None, responses={200: {"model": RegistrationOptions}})
+-    def start_registration(email: Email, *, request: Request) -> RegistrationOptions:
++    @app.post("/webauthn/register/options")
++    def start_registration(email: Email, *, request: Request) -> Mapping[str, object]:
++        # Reject existing accounts before issuing a challenge. The unique index handles concurrent signups.
+         if backend.get_credential_ids_for_user(email):
+             raise already_registered()
+-        options = rp.start_registration(email, session_id=session_id(request))
+-        if options["excludeCredentials"]:
+-            raise already_registered()
+-        return options
++        return rp.start_registration(email, session_id=session_id(request))
+ 
+-    @app.post("/webauthn/register", response_model=CredentialIdentityResponse)
+-    def finish_registration(
+-        credential: RegistrationCredential, *, email: Email, request: Request
+-    ) -> CredentialIdentity:
++    @app.post("/webauthn/register")
++    def finish_registration(credential: dict[str, object], *, email: Email, request: Request) -> CredentialIdentity:
+         try:
+-            return rp.finish_registration(credential.model_dump(), expected_email=email, session_id=session_id(request))
++            return rp.finish_registration(credential, expected_email=email, session_id=session_id(request))
+         except CredentialError:
+             if backend.get_credential_ids_for_user(email):
+                 raise already_registered()
+             raise
+ 
+-    @app.post("/webauthn/authenticate/options", response_model=None, responses={200: {"model": AuthenticationOptions}})
+-    def start_authentication(email: Email, *, request: Request) -> AuthenticationOptions:
++    @app.post("/webauthn/authenticate/options")
++    def start_authentication(email: Email, *, request: Request) -> Mapping[str, object]:
++        # Non-discoverable credentials need their IDs in the browser's options.
++        # The manager checks current enrollment separately when it issues the challenge.
+         credential_ids = backend.get_credential_ids_for_user(email)
+         if not credential_ids:
+             raise HTTPException(status_code=400, detail="No credential is registered for this email.")
+         return rp.start_authentication(email, session_id=session_id(request), credential_ids=credential_ids)
+ 
+-    @app.post("/webauthn/authenticate", response_model=CredentialIdentityResponse)
+-    def finish_authentication(credential: AuthenticationCredential, *, request: Request) -> CredentialIdentity:
+-        identity = rp.finish_authentication(credential.model_dump(), session_id=session_id(request))
++    @app.post("/webauthn/authenticate")
++    def finish_authentication(credential: dict[str, object], *, request: Request) -> CredentialIdentity:
++        identity = rp.finish_authentication(credential, session_id=session_id(request))
+         request.session.clear()
+         request.session["email"] = identity["email"]
+         return identity
+diff --git a/examples/fastapi/requirements.txt b/examples/fastapi/requirements.txt
+index f333c31..3b07e37 100644
+--- a/examples/fastapi/requirements.txt
++++ b/examples/fastapi/requirements.txt
+@@ -1,3 +1,4 @@
+ # Install alongside the repository's .[fastapi] extra.
+ itsdangerous
++sqlalchemy>=2
+ uvicorn
+diff --git a/examples/flask/app.py b/examples/flask/app.py
+index c3ae9a9..b8436b7 100644
+--- a/examples/flask/app.py
++++ b/examples/flask/app.py
+@@ -2,10 +2,17 @@ import os
+ from secrets import token_urlsafe
+ from urllib.parse import urlsplit
+ 
+-from flask import Flask, Response, jsonify, render_template, request, session
++from flask import Flask, render_template, request, session
+ from flask_sqlalchemy import SQLAlchemy
+ 
+-from pywarp import CredentialError, RelyingPartyManager, VerificationError
++from pywarp import (
++    AuthenticationOptions,
++    CredentialError,
++    CredentialIdentity,
++    RegistrationOptions,
++    RelyingPartyManager,
++    VerificationError,
++)
+ from pywarp.sqlalchemy import SQLAlchemyBackend
+ 
+ 
+@@ -46,48 +53,46 @@ def create_app() -> Flask:
+     def browser_session() -> str:
+         return str(session.setdefault("browser", token_urlsafe(32)))
+ 
+-    def already_registered() -> tuple[Response, int]:
+-        return jsonify(error="This email is already registered. Choose Sign in."), 409
++    def already_registered() -> tuple[dict[str, str], int]:
++        return {"error": "This email is already registered. Choose Sign in."}, 409
+ 
+     @app.errorhandler(VerificationError)
+-    def rejected(error: VerificationError) -> tuple[Response, int]:
+-        return jsonify(error=str(error)), 400
++    def rejected(error: VerificationError) -> tuple[dict[str, str], int]:
++        return {"error": str(error)}, 400
+ 
+     @app.post("/webauthn/register/options")
+-    def start_registration() -> Response | tuple[Response, int]:
++    def start_registration() -> RegistrationOptions | tuple[dict[str, str], int]:
+         email = submitted_email(body())
++        # Reject existing accounts before issuing a challenge. The unique index handles concurrent signups.
+         if backend.get_credential_ids_for_user(email):
+             return already_registered()
+-        options = rp.start_registration(email, session_id=browser_session())
+-        if options["excludeCredentials"]:
+-            return already_registered()
+-        return jsonify(options)
++        return rp.start_registration(email, session_id=browser_session())
+ 
+     @app.post("/webauthn/register")
+-    def finish_registration() -> Response | tuple[Response, int]:
++    def finish_registration() -> CredentialIdentity | tuple[dict[str, str], int]:
+         credential = body()
+         email = submitted_email(credential)
+         try:
+-            return jsonify(rp.finish_registration(credential, expected_email=email, session_id=browser_session()))
++            return rp.finish_registration(credential, expected_email=email, session_id=browser_session())
+         except CredentialError:
+             if backend.get_credential_ids_for_user(email):
+                 return already_registered()
+             raise
+ 
+     @app.post("/webauthn/authenticate/options")
+-    def start_authentication() -> Response | tuple[Response, int]:
++    def start_authentication() -> AuthenticationOptions | tuple[dict[str, str], int]:
+         email = submitted_email(body())
+         ids = backend.get_credential_ids_for_user(email)
+         if not ids:
+-            return jsonify(error="This email has no registered credential. Choose Register."), 404
+-        return jsonify(rp.start_authentication(email, session_id=browser_session(), credential_ids=ids))
++            return {"error": "This email has no registered credential. Choose Register."}, 404
++        return rp.start_authentication(email, session_id=browser_session(), credential_ids=ids)
+ 
+     @app.post("/webauthn/authenticate")
+-    def finish_authentication() -> Response:
++    def finish_authentication() -> CredentialIdentity:
+         identity = rp.finish_authentication(body(), session_id=browser_session())
+         session.clear()
+         session["email"] = identity["email"]
+-        return jsonify(identity)
++        return identity
+ 
+     @app.cli.command("init-db")
+     def init_db() -> None:
+diff --git a/pyproject.toml b/pyproject.toml
+index 0c8175e..3115cf5 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -36,15 +36,13 @@ Documentation = "https://pyauth.github.io/pywarp/"
+ "Change Log" = "https://github.com/pyauth/pywarp/blob/main/Changes.rst"
+ 
+ [project.optional-dependencies]
+-django = ["Django >= 5.2, < 7", "djangorestframework >= 3.16, < 4"]
++django = ["Django >= 5.2, < 7"]
+ dynamodb = ["pynamodb >= 6.1.0, < 7"]
+-fastapi = ["fastapi >= 0.100", "pydantic >= 2", "sqlalchemy >= 2"]
++fastapi = ["fastapi >= 0.100", "pydantic >= 2"]
+ tests = [
+     "build",
+     "django-stubs",
+-    "djangorestframework-stubs",
+-    "inflection",
+-    "uritemplate",
++    "djangorestframework >= 3.16, < 4",
+     "pywarp[django]",
+     "coverage",
+     "mypy",
+@@ -55,6 +53,7 @@ tests = [
+     "ruff",
+     "pywarp[flask]",
+     "Flask-SQLAlchemy >= 3.1.0",
++    "sqlalchemy >= 2",
+     "wheel",
+ ]
+ docs = ["furo", "sphinx"]
+@@ -84,7 +83,7 @@ ignore = ["F401"]
+ strict = true
+ files = ["pywarp", "test"]
+ mypy_path = ["test", "examples/django"]
+-plugins = ["mypy_django_plugin.main", "mypy_drf_plugin.main"]
++plugins = ["mypy_django_plugin.main"]
+ 
+ [tool.django-stubs]
+ django_settings_module = "django_settings"
+diff --git a/pywarp/_django_schema.py b/pywarp/_django_schema.py
+deleted file mode 100644
+index 2a78544..0000000
+--- a/pywarp/_django_schema.py
++++ /dev/null
+@@ -1,123 +0,0 @@
+-"""OpenAPI descriptions for the Django REST Framework ceremony views."""
+-
+-from typing import Any
+-
+-from rest_framework import serializers
+-from rest_framework.schemas.openapi import AutoSchema
+-
+-from .rp import AuthenticationOptions, CredentialIdentity, RegistrationOptions
+-
+-
+-class WebAuthnRegistrationRequest(serializers.Serializer[dict[str, object]]):
+-    """Enrollment is authorized by the application. The browser can send an empty object."""
+-
+-
+-class WebAuthnAuthenticationRequest(serializers.Serializer[dict[str, str]]):
+-    email = serializers.EmailField(max_length=254)
+-
+-
+-class _Credential(serializers.Serializer[dict[str, object]]):
+-    type = serializers.ChoiceField(choices=["public-key"])
+-    id = serializers.CharField()
+-    rawId = serializers.CharField()
+-    clientExtensionResults = serializers.DictField(required=False)
+-    authenticatorAttachment = serializers.CharField(required=False, allow_null=True)
+-
+-
+-class _AttestationResponse(serializers.Serializer[dict[str, str]]):
+-    clientDataJSON = serializers.CharField()
+-    attestationObject = serializers.CharField()
+-
+-
+-class _AssertionResponse(serializers.Serializer[dict[str, str | None]]):
+-    clientDataJSON = serializers.CharField()
+-    authenticatorData = serializers.CharField()
+-    signature = serializers.CharField()
+-    userHandle = serializers.CharField(required=False, allow_null=True)
+-
+-
+-class WebAuthnRegistrationCredential(_Credential):
+-    response = _AttestationResponse()
+-
+-
+-class WebAuthnAuthenticationCredential(_Credential):
+-    response = _AssertionResponse()
+-
+-
+-class WebAuthnCredentialIdentity(serializers.Serializer[CredentialIdentity]):
+-    email = serializers.CharField()
+-    user_handle = serializers.CharField()
+-    credential_id = serializers.CharField()
+-    public_key_algorithm = serializers.IntegerField()
+-
+-
+-class _NamedEntity(serializers.Serializer[dict[str, str]]):
+-    name = serializers.CharField()
+-    id = serializers.CharField()
+-
+-
+-class _User(_NamedEntity):
+-    displayName = serializers.CharField()
+-
+-
+-class _CredentialParameter(serializers.Serializer[dict[str, object]]):
+-    type = serializers.ChoiceField(choices=["public-key"])
+-    alg = serializers.IntegerField()
+-
+-
+-class _CredentialDescriptor(serializers.Serializer[dict[str, str]]):
+-    type = serializers.ChoiceField(choices=["public-key"])
+-    id = serializers.CharField()
+-
+-
+-class _AuthenticatorSelection(serializers.Serializer[dict[str, str]]):
+-    residentKey = serializers.ChoiceField(choices=["preferred"])
+-    userVerification = serializers.ChoiceField(choices=["required"], required=False)
+-
+-
+-class WebAuthnRegistrationOptions(serializers.Serializer[RegistrationOptions]):
+-    challenge = serializers.CharField()
+-    rp = _NamedEntity()
+-    user = _User()
+-    pubKeyCredParams = _CredentialParameter(many=True)
+-    timeout = serializers.IntegerField()
+-    excludeCredentials = _CredentialDescriptor(many=True)
+-    authenticatorSelection = _AuthenticatorSelection()
+-    attestation = serializers.ChoiceField(choices=["none", "direct"])
+-    extensions = serializers.DictField(required=False)
+-
+-
+-class WebAuthnAuthenticationOptions(serializers.Serializer[AuthenticationOptions]):
+-    challenge = serializers.CharField()
+-    rpId = serializers.CharField()
+-    timeout = serializers.IntegerField()
+-    allowCredentials = _CredentialDescriptor(many=True, required=False)
+-    userVerification = serializers.ChoiceField(choices=["required"], required=False)
+-    extensions = serializers.DictField(required=False)
+-
+-
+-class _CeremonySchema(AutoSchema):
+-    """Describe each browser payload independently of the relying party's verification."""
+-
+-    def __init__(
+-        self,
+-        operation: str,
+-        *,
+-        request: type[serializers.Serializer[Any]],
+-        response: type[serializers.Serializer[Any]],
+-    ) -> None:
+-        super().__init__(operation_id_base=operation, tags=["WebAuthn"])
+-        self.request_serializer = request
+-        self.response_serializer = response
+-
+-    def get_request_serializer(self, path: str, method: str) -> serializers.Serializer[Any]:
+-        return self.request_serializer()
+-
+-    def get_response_serializer(self, path: str, method: str) -> serializers.Serializer[Any]:
+-        return self.response_serializer()
+-
+-    def get_responses(self, path: str, method: str) -> dict[str, object]:
+-        responses = super().get_responses(path, method=method)
+-        if method == "POST":
+-            responses["200"] = responses.pop("201")
+-        return responses
+diff --git a/pywarp/django.py b/pywarp/django.py
+index 40f83a9..1e37abd 100644
+--- a/pywarp/django.py
++++ b/pywarp/django.py
+@@ -1,184 +1,110 @@
+-"""Django REST Framework views for WebAuthn registration and sign-in."""
++"""Django JSON endpoints for registering WebAuthn credentials and signing in."""
+ 
++import json
++from collections.abc import Callable
++from functools import wraps
+ from secrets import token_urlsafe
+ 
+-from django.contrib.auth import get_user_model, login
+-from django.contrib.auth.base_user import AbstractBaseUser
+-from django.contrib.sessions.backends.signed_cookies import SessionStore as CookieSessionStore
+-from django.core.exceptions import ImproperlyConfigured, MultipleObjectsReturned, ObjectDoesNotExist
++from django.contrib.auth import login
++from django.contrib.auth.models import User
++from django.core.exceptions import BadRequest, PermissionDenied, ValidationError
++from django.forms import EmailField
++from django.http import HttpRequest, HttpResponse, JsonResponse
+ from django.urls import URLPattern, path
+-from django.utils.decorators import method_decorator
+ from django.views.decorators.cache import never_cache
+-from rest_framework.authentication import SessionAuthentication
+-from rest_framework.exceptions import PermissionDenied, ValidationError
+-from rest_framework.parsers import JSONParser
+-from rest_framework.permissions import AllowAny, IsAuthenticated
+-from rest_framework.request import Request
+-from rest_framework.response import Response
+-from rest_framework.views import APIView
++from django.views.decorators.csrf import csrf_protect
++from django.views.decorators.http import require_POST
+ 
+ from pywarp import RelyingPartyManager, VerificationError
+ 
+-from . import _django_schema as schemas
+ 
+-
+-def _active_user(email: str) -> AbstractBaseUser:
+-    user_model = get_user_model()
++def _json_object(request: HttpRequest) -> dict[str, object]:
+     try:
+-        user = user_model._default_manager.get(**{user_model.get_email_field_name(): email})
+-    except (ObjectDoesNotExist, MultipleObjectsReturned) as exc:
+-        raise PermissionDenied("The credential must belong to one active account.") from exc
+-    if not user.is_active:
+-        raise PermissionDenied("The credential must belong to one active account.")
+-    return user
+-
+-
+-def _credential_json(request: Request) -> dict[str, object]:
+-    data = request.data
+-    if not isinstance(data, dict):
+-        raise ValidationError("Expected a WebAuthn credential object.")
+-    return data
+-
+-
+-def _session_id(request: Request) -> str:
+-    session = request.session
+-    if isinstance(session, CookieSessionStore):
+-        raise ImproperlyConfigured("PyWARP needs a server-side Django session backend.")
+-    binding = session.setdefault("pywarp_binding", token_urlsafe(32))
+-    if not isinstance(binding, str) or not binding:
+-        raise ImproperlyConfigured("Invalid PyWARP binding in the Django session.")
+-    return binding
++        body = json.loads(request.body)
++    except (ValueError, RecursionError) as exc:
++        raise BadRequest("Expected a JSON object.") from exc
++    if not isinstance(body, dict):
++        raise BadRequest("Expected a JSON object.")
++    return body
+ 
+ 
+-@method_decorator(never_cache, name="dispatch")
+-class _CeremonyView(APIView):
+-    authentication_classes = [SessionAuthentication]
+-    permission_classes = [AllowAny]
+-    parser_classes = [JSONParser]
+-    manager: RelyingPartyManager | None = None
+-
+-    def get_manager(self) -> RelyingPartyManager:
+-        if self.manager is None:
+-            raise ImproperlyConfigured("Supply a RelyingPartyManager when mounting the WebAuthn view.")
+-        return self.manager
+-
+-    def check_permissions(self, request: Request) -> None:
+-        super().check_permissions(request)
+-        # DRF's built-in session authenticator already checks CSRF when it authenticates a user.
+-        # Anonymous sign-in and other authentication policies must also protect the browser session.
+-        if type(request.successful_authenticator) is not SessionAuthentication:
+-            SessionAuthentication().enforce_csrf(request)
+-
+-    def handle_exception(self, exc: Exception) -> Response:
+-        if isinstance(exc, VerificationError):
+-            exc = ValidationError("WebAuthn verification failed.")
+-        return super().handle_exception(exc)
+-
+-
+-class _RegistrationView(_CeremonyView):
+-    permission_classes = [IsAuthenticated]
+-
+-    def _account_email(self, request: Request) -> str:
+-        user = request.user
+-        if not isinstance(user, AbstractBaseUser):
+-            raise PermissionDenied("Registration requires a signed-in Django user.")
+-        email = user.serializable_value(user.get_email_field_name())
+-        if not isinstance(email, str) or not email or _active_user(email) != user:
+-            raise PermissionDenied("Registration requires an email belonging to the signed-in account.")
+-        return email
+-
+-
+-class StartRegistrationView(_RegistrationView):
+-    """Return credential creation options for the signed-in Django user."""
+-
+-    schema = schemas._CeremonySchema(
+-        "WebAuthnRegistrationOptions",
+-        request=schemas.WebAuthnRegistrationRequest,
+-        response=schemas.WebAuthnRegistrationOptions,
+-    )
+-
+-    def post(self, request: Request) -> Response:
+-        email = self._account_email(request)
+-        return Response(self.get_manager().start_registration(email, session_id=_session_id(request)))
+-
+-
+-class FinishRegistrationView(_RegistrationView):
+-    """Verify the browser credential for the authorized account and return its credential identity."""
+-
+-    schema = schemas._CeremonySchema(
+-        "WebAuthnRegistration",
+-        request=schemas.WebAuthnRegistrationCredential,
+-        response=schemas.WebAuthnCredentialIdentity,
+-    )
+-
+-    def post(self, request: Request) -> Response:
+-        return Response(
+-            self.get_manager().finish_registration(
+-                _credential_json(request),
+-                expected_email=self._account_email(request),
+-                session_id=_session_id(request),
+-            )
+-        )
++def _session_id(request: HttpRequest) -> str:
++    # The default Django session holds the same binding across the start and finish requests.
++    binding: str = request.session.setdefault("pywarp_binding", token_urlsafe(32))
++    return binding
+ 
+ 
+-class StartAuthenticationView(_CeremonyView):
+-    """Accept an email and return credential request options tied to the browser session."""
++def _registration_email(request: HttpRequest) -> str:
++    # The application has verified that this email belongs to one account.
++    if not request.user.is_authenticated or not request.user.email:
++        raise PermissionDenied("Sign in with an account that has an email address.")
++    return request.user.email
+ 
+-    schema = schemas._CeremonySchema(
+-        "WebAuthnAuthenticationOptions",
+-        request=schemas.WebAuthnAuthenticationRequest,
+-        response=schemas.WebAuthnAuthenticationOptions,
+-    )
+ 
+-    def post(self, request: Request) -> Response:
+-        data = schemas.WebAuthnAuthenticationRequest(data=request.data)
+-        data.is_valid(raise_exception=True)
+-        return Response(
+-            self.get_manager().start_authentication(data.validated_data["email"], session_id=_session_id(request))
+-        )
++def _json_post(handler: Callable[[HttpRequest], JsonResponse]) -> Callable[[HttpRequest], HttpResponse]:
++    @never_cache
++    @require_POST
++    @csrf_protect
++    @wraps(handler)
++    def view(request: HttpRequest) -> JsonResponse:
++        if request.content_type != "application/json" and request.body:
++            return JsonResponse({"detail": "Expected application/json."}, status=415)
++        try:
++            return handler(request)
++        except BadRequest as exc:
++            return JsonResponse({"detail": str(exc)}, status=400)
++        except PermissionDenied as exc:
++            return JsonResponse({"detail": str(exc)}, status=403)
++        except VerificationError:
++            return JsonResponse({"detail": "WebAuthn verification failed."}, status=400)
+ 
++    return view
+ 
+-class FinishAuthenticationView(_CeremonyView):
+-    """Verify the credential, find its active Django user by email and start a Django login session."""
+ 
+-    schema = schemas._CeremonySchema(
+-        "WebAuthnAuthentication",
+-        request=schemas.WebAuthnAuthenticationCredential,
+-        response=schemas.WebAuthnCredentialIdentity,
+-    )
++def ceremony_urls(manager: RelyingPartyManager) -> list[URLPattern]:
++    """Build four named JSON POST routes for Django's default User and server-side sessions.
+ 
+-    def post(self, request: Request) -> Response:
+-        identity = self.get_manager().finish_authentication(_credential_json(request), session_id=_session_id(request))
+-        login(request, _active_user(identity["email"]))
+-        return Response(identity)
++    Mount the routes with ``include()`` and send Django's CSRF token with each POST.
++    Registration uses the signed-in user's email. Sign-in verifies the browser response,
++    then logs in the active user who owns that email. Applications must verify email
++    ownership and keep each enrolled address unique.
++    """
+ 
++    @_json_post
++    def start_registration(request: HttpRequest) -> JsonResponse:
++        email = _registration_email(request)
++        return JsonResponse(manager.start_registration(email, session_id=_session_id(request)))
+ 
+-def ceremony_urls(manager: RelyingPartyManager) -> list[URLPattern]:
+-    """Build four named DRF POST routes for Django sessions, ready to mount with ``include()``.
++    @_json_post
++    def finish_registration(request: HttpRequest) -> JsonResponse:
++        email = _registration_email(request)
++        return JsonResponse(
++            manager.finish_registration(_json_object(request), expected_email=email, session_id=_session_id(request))
++        )
+ 
+-    Registration uses the signed-in user's Django email field. After verifying a credential,
+-    the sign-in route finds its active owner by email and calls Django's ``login()``.
+-    The application must verify email ownership and keep each enrolled address unique.
++    @_json_post
++    def start_authentication(request: HttpRequest) -> JsonResponse:
++        try:
++            email = EmailField(max_length=254).clean(_json_object(request).get("email"))
++        except ValidationError as exc:
++            raise BadRequest("Enter a valid email address.") from exc
++        return JsonResponse(manager.start_authentication(email, session_id=_session_id(request)))
++
++    @_json_post
++    def finish_authentication(request: HttpRequest) -> JsonResponse:
++        identity = manager.finish_authentication(_json_object(request), session_id=_session_id(request))
++        try:
++            user = User.objects.get(email=identity["email"])
++        except (User.DoesNotExist, User.MultipleObjectsReturned):
++            user = None
++        if user is None or not user.is_active:
++            raise PermissionDenied("Account unavailable.")
++        login(request, user)
++        return JsonResponse(identity)
+ 
+-    Mount the individual view classes with ``as_view()`` to supply your own per-view DRF policies.
+-    """
+     return [
+-        path(
+-            "register/options",
+-            StartRegistrationView.as_view(manager=manager),
+-            name="pywarp-start-registration",
+-        ),
+-        path(
+-            "register",
+-            FinishRegistrationView.as_view(manager=manager),
+-            name="pywarp-finish-registration",
+-        ),
+-        path(
+-            "authenticate/options", StartAuthenticationView.as_view(manager=manager), name="pywarp-start-authentication"
+-        ),
+-        path(
+-            "authenticate",
+-            FinishAuthenticationView.as_view(manager=manager),
+-            name="pywarp-finish-authentication",
+-        ),
++        path("register/options", start_registration, name="pywarp-start-registration"),
++        path("register", finish_registration, name="pywarp-finish-registration"),
++        path("authenticate/options", start_authentication, name="pywarp-start-authentication"),
++        path("authenticate", finish_authentication, name="pywarp-finish-authentication"),
+     ]
+diff --git a/pywarp/fastapi.py b/pywarp/fastapi.py
+index 88e297b..bd3f257 100644
+--- a/pywarp/fastapi.py
++++ b/pywarp/fastapi.py
+@@ -1,145 +1,77 @@
+-"""FastAPI routes for WebAuthn enrollment and sign-in."""
++"""FastAPI routes for WebAuthn registration and sign-in."""
+ 
+-from collections.abc import Awaitable, Callable, Iterator
++from collections.abc import Awaitable, Callable, Iterator, Mapping
+ from contextlib import contextmanager
+-from typing import Literal, Protocol
++from typing import Annotated, Protocol
+ 
+-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+-from pydantic import BaseModel, ConfigDict, Field
++from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
+ 
+ from .exceptions import VerificationError
+-from .rp import AuthenticationOptions, CredentialIdentity, RegistrationOptions, RelyingPartyManager
+-
+-
+-class _VerificationErrorResponse(BaseModel):
+-    detail: str
+-
+-
+-class _AuthenticationOptionsRequest(BaseModel):
+-    email: str = Field(min_length=1, max_length=320)
+-
+-
+-class _BrowserCredential(BaseModel):
+-    model_config = ConfigDict(extra="allow")
+-    type: Literal["public-key"]
+-    id: str
+-    rawId: str
+-
+-
+-class _AuthenticatorResponse(BaseModel):
+-    model_config = ConfigDict(extra="allow")
+-    clientDataJSON: str
+-
+-
+-class _AttestationResponse(_AuthenticatorResponse):
+-    attestationObject: str
+-
+-
+-class _AssertionResponse(_AuthenticatorResponse):
+-    authenticatorData: str
+-    signature: str
+-    userHandle: str | None = None
+-
+-
+-class RegistrationCredential(_BrowserCredential):
+-    """The browser's registration credential JSON, including any additional browser fields."""
+-
+-    response: _AttestationResponse
+-
+-
+-class AuthenticationCredential(_BrowserCredential):
+-    """The browser's authentication credential JSON with the original encoded signed data."""
+-
+-    response: _AssertionResponse
+-
+-
+-class CredentialIdentityResponse(BaseModel):
+-    """HTTP response for completed registration and authentication ceremonies."""
+-
+-    email: str
+-    user_handle: str
+-    credential_id: str
+-    public_key_algorithm: int
++from .rp import CredentialIdentity, RelyingPartyManager
+ 
+ 
+ class SignInHandler(Protocol):
+-    """Synchronous callback that establishes a login using the request or response."""
++    """Synchronous application callback that establishes a login after verification."""
+ 
+     def __call__(self, identity: CredentialIdentity, /, *, request: Request, response: Response) -> None: ...
+ 
+ 
+ @contextmanager
+-def _ceremony() -> Iterator[None]:
++def _verification_errors() -> Iterator[None]:
+     try:
+         yield
+     except VerificationError as exc:
+         raise HTTPException(status_code=400, detail="WebAuthn ceremony failed") from exc
+ 
+ 
+-class WebAuthnRouter(APIRouter):
+-    """Mount four POST routes with ``app.include_router(router, prefix="/webauthn")``.
++def create_router(
++    relying_party: RelyingPartyManager,
++    *,
++    session_id: Callable[..., str | Awaitable[str]],
++    enrollment_email: Callable[..., str | Awaitable[str]],
++    on_sign_in: SignInHandler,
++) -> APIRouter:
++    """Build four POST routes to mount with ``app.include_router(router, prefix="/webauthn")``.
+ 
+-    Supply FastAPI dependencies for the browser's server-issued session ID and
+-    the account authorized to enroll a credential. Both registration routes call
+-    the account dependency, which should raise an HTTP error for unauthorized
+-    requests. Authentication starts with an email and completes with the browser's
+-    credential JSON. The synchronous ``on_sign_in`` callback receives the verified
+-    ``CredentialIdentity`` and can use the request and response to establish a login session.
+-
+-    FastAPI resolves sync or async dependencies and runs the synchronous
+-    relying party in its worker pool. The router calls ``on_sign_in`` directly
+-    with the verified identity, request and response. Use an application-owned
+-    finish route to await an async login service or return a custom response.
++    Supply a session dependency that returns the same application-issued ID at start
++    and finish. Both registration routes call ``enrollment_email`` to authorize the
++    account. After credential verification, ``on_sign_in`` runs synchronously and can
++    check the account's login policy before setting a cookie or response header.
+     """
+-
+-    def __init__(
+-        self,
+-        relying_party: RelyingPartyManager,
++    # FastAPI supplies neither a user model nor a session store. The host app supplies both.
++    router = APIRouter()
++
++    @router.post("/register/options")
++    def start_registration(
++        *, email: str = Depends(enrollment_email), session: str = Depends(session_id)
++    ) -> Mapping[str, object]:
++        with _verification_errors():
++            return relying_party.start_registration(email, session_id=session)
++
++    @router.post("/register")
++    def finish_registration(
++        credential: dict[str, object],
+         *,
+-        session_id: Callable[..., str | Awaitable[str]],
+-        enrollment_email: Callable[..., str | Awaitable[str]],
+-        on_sign_in: SignInHandler,
+-    ) -> None:
+-        super().__init__(
+-            responses={400: {"description": "WebAuthn ceremony failed", "model": _VerificationErrorResponse}}
+-        )
+-
+-        # Describe the options without filtering additional WebAuthn fields from the response.
+-        @self.post("/register/options", response_model=None, responses={200: {"model": RegistrationOptions}})
+-        def start_registration(
+-            *, email: str = Depends(enrollment_email), session: str = Depends(session_id)
+-        ) -> RegistrationOptions:
+-            with _ceremony():
+-                return relying_party.start_registration(email, session_id=session)
+-
+-        @self.post("/register", response_model=CredentialIdentityResponse)
+-        def finish_registration(
+-            credential: RegistrationCredential,
+-            *,
+-            email: str = Depends(enrollment_email),
+-            session: str = Depends(session_id),
+-        ) -> CredentialIdentity:
+-            with _ceremony():
+-                return relying_party.finish_registration(
+-                    credential.model_dump(), expected_email=email, session_id=session
+-                )
+-
+-        @self.post("/authenticate/options", response_model=None, responses={200: {"model": AuthenticationOptions}})
+-        def start_authentication(
+-            account: _AuthenticationOptionsRequest, *, session: str = Depends(session_id)
+-        ) -> AuthenticationOptions:
+-            with _ceremony():
+-                return relying_party.start_authentication(account.email, session_id=session)
+-
+-        @self.post("/authenticate", response_model=CredentialIdentityResponse)
+-        def finish_authentication(
+-            credential: AuthenticationCredential,
+-            *,
+-            request: Request,
+-            response: Response,
+-            session: str = Depends(session_id),
+-        ) -> CredentialIdentity:
+-            with _ceremony():
+-                identity = relying_party.finish_authentication(credential.model_dump(), session_id=session)
+-            on_sign_in(identity, request=request, response=response)
+-            return identity
++        email: str = Depends(enrollment_email),
++        session: str = Depends(session_id),
++    ) -> CredentialIdentity:
++        with _verification_errors():
++            return relying_party.finish_registration(credential, expected_email=email, session_id=session)
++
++    @router.post("/authenticate/options")
++    def start_authentication(
++        email: Annotated[str, Body(embed=True, min_length=1, max_length=320)], *, session: str = Depends(session_id)
++    ) -> Mapping[str, object]:
++        with _verification_errors():
++            return relying_party.start_authentication(email, session_id=session)
++
++    @router.post("/authenticate")
++    def finish_authentication(
++        credential: dict[str, object], *, request: Request, response: Response, session: str = Depends(session_id)
++    ) -> CredentialIdentity:
++        with _verification_errors():
++            identity = relying_party.finish_authentication(credential, session_id=session)
++        on_sign_in(identity, request=request, response=response)
++        return identity
++
++    return router
+diff --git a/pywarp/flask.py b/pywarp/flask.py
+index 6d909bc..96968f2 100644
+--- a/pywarp/flask.py
++++ b/pywarp/flask.py
+@@ -3,19 +3,15 @@
+ from collections.abc import Callable
+ from secrets import token_urlsafe
+ 
+-from flask import Blueprint, abort, current_app, jsonify, request, session
+-from werkzeug.exceptions import HTTPException
+-from werkzeug.wrappers import Response
++from flask import Blueprint, abort, request, session
+ 
+ from .exceptions import VerificationError
+-from .rp import CredentialIdentity, RelyingPartyManager
++from .rp import AuthenticationOptions, CredentialIdentity, RegistrationOptions, RelyingPartyManager
+ 
+ 
+ def _session_id() -> str:
+-    binding = session.get("_pywarp_session")
+-    if not isinstance(binding, str) or not binding:
+-        binding = token_urlsafe(32)
+-        session["_pywarp_session"] = binding
++    # Flask's signed session carries this server-issued value across the two requests.
++    binding: str = session.setdefault("_pywarp_session", token_urlsafe(32))
+     return binding
+ 
+ 
+@@ -33,7 +29,6 @@ def create_blueprint(
+     *,
+     enrollment_email: Callable[[], str | None],
+     on_sign_in: Callable[[CredentialIdentity], None],
+-    session_id: Callable[[], str] = _session_id,
+ ) -> Blueprint:
+     """Build a blueprint for browser WebAuthn ceremonies under ``/webauthn``.
+ 
+@@ -43,11 +38,9 @@ def create_blueprint(
+     After successful authentication, ``on_sign_in(identity)`` receives the verified ``CredentialIdentity``
+     so the application can establish its login session.
+ 
+-    By default, a random value in the Flask session binds ceremonies to a browser.
+-    Configure Flask's secret key, or provide a callback returning a trusted, stable
+-    session identifier. Register the blueprint with ``url_prefix`` to change its mount.
+-    Verification and HTTP errors raised while handling a route return an ``error``
+-    message in JSON. Flask handles routing errors such as an unmatched URL or method.
++    Configure Flask's secret key. A random value in the Flask session binds each
++    challenge to the browser. WebAuthn verification failures return a JSON error
++    with HTTP 400. Flask handles HTTP exceptions raised by the views or callbacks.
+     """
+     blueprint = Blueprint("pywarp", __name__, url_prefix="/webauthn")
+ 
+@@ -58,38 +51,31 @@ def create_blueprint(
+         return email
+ 
+     @blueprint.errorhandler(VerificationError)
+-    def rejected(error: VerificationError) -> tuple[Response, int]:
+-        return jsonify(error="WebAuthn verification failed"), 400
+-
+-    @blueprint.errorhandler(HTTPException)
+-    def http_error(error: HTTPException) -> Response:
+-        response = error.get_response(request.environ)
+-        response.set_data(current_app.json.dumps({"error": error.description}))
+-        response.mimetype = "application/json"
+-        return response
++    def rejected(error: VerificationError) -> tuple[dict[str, str], int]:
++        return {"error": "WebAuthn verification failed"}, 400
+ 
+     @blueprint.post("/register/options")
+-    def start_registration() -> Response:
++    def start_registration() -> RegistrationOptions:
+         email = authorized_email()
+         _json_object()
+-        return jsonify(rp.start_registration(email, session_id=session_id()))
++        return rp.start_registration(email, session_id=_session_id())
+ 
+     @blueprint.post("/register")
+-    def finish_registration() -> Response:
++    def finish_registration() -> CredentialIdentity:
+         email = authorized_email()
+-        return jsonify(rp.finish_registration(_json_object(), expected_email=email, session_id=session_id()))
++        return rp.finish_registration(_json_object(), expected_email=email, session_id=_session_id())
+ 
+     @blueprint.post("/authenticate/options")
+-    def start_authentication() -> Response:
++    def start_authentication() -> AuthenticationOptions:
+         email = _json_object().get("email")
+         if not isinstance(email, str) or not 1 <= len(email) <= 320:
+             abort(400, description="Expected an email string of 1 to 320 characters")
+-        return jsonify(rp.start_authentication(email, session_id=session_id()))
++        return rp.start_authentication(email, session_id=_session_id())
+ 
+     @blueprint.post("/authenticate")
+-    def finish_authentication() -> Response:
+-        identity = rp.finish_authentication(_json_object(), session_id=session_id())
++    def finish_authentication() -> CredentialIdentity:
++        identity = rp.finish_authentication(_json_object(), session_id=_session_id())
+         on_sign_in(identity)
+-        return jsonify(identity)
++        return identity
+ 
+     return blueprint
+diff --git a/test/test_django.py b/test/test_django.py
+index 1902d72..002a8fb 100644
+--- a/test/test_django.py
++++ b/test/test_django.py
+@@ -2,7 +2,6 @@ import hashlib
+ import json
+ import os
+ import struct
+-from base64 import b64encode
+ from unittest.mock import patch
+ 
+ import cbor2
+@@ -15,34 +14,22 @@ if not settings.configured:
+     os.environ["DJANGO_SETTINGS_MODULE"] = "django_settings"
+ django.setup()
+ 
+-from django.contrib.auth import get_user_model  # noqa: E402
++from django.contrib.auth.models import User  # noqa: E402
++from django.contrib.sessions.backends.db import SessionStore  # noqa: E402
+ from django.core.management import call_command  # noqa: E402
++from django.http import HttpRequest  # noqa: E402
+ from django.middleware.csrf import get_token  # noqa: E402
+ from django.test import Client, RequestFactory, TestCase  # noqa: E402
+-from django.urls import include, path, reverse  # noqa: E402
+-from rest_framework.authentication import BasicAuthentication, SessionAuthentication  # noqa: E402
+-from rest_framework.permissions import IsAdminUser  # noqa: E402
+-from rest_framework.schemas.openapi import SchemaGenerator  # noqa: E402
++from django.urls import include, path, resolve, reverse  # noqa: E402
+ 
+-from pywarp import AuthenticationOptions, Credential, CredentialIdentity, RegistrationOptions, RelyingPartyManager  # noqa: E402
+-from pywarp.django import StartAuthenticationView, ceremony_urls  # noqa: E402
++from pywarp import Credential, CredentialIdentity, RelyingPartyManager  # noqa: E402
++from pywarp.django import ceremony_urls  # noqa: E402
+ from test import MemoryBackend, authentication_json, make_ec_credential, registration_json  # noqa: E402
+ 
+ rp = RelyingPartyManager(
+     "Test", rp_id="example.org", credential_storage_backend=MemoryBackend(), require_user_verification=True
+ )
+-ceremonies = ceremony_urls(rp)
+-
+-
+-class StaffAuthenticationView(StartAuthenticationView):
+-    authentication_classes = [BasicAuthentication, SessionAuthentication]
+-    permission_classes = [IsAdminUser]
+-
+-
+-urlpatterns = [
+-    path("webauthn/", include(ceremonies)),
+-    path("staff/sign-in/options", StaffAuthenticationView.as_view(manager=rp), name="staff-authentication"),
+-]
++urlpatterns = [path("webauthn/", include(ceremony_urls(rp)))]
+ 
+ 
+ def setUpModule() -> None:
+@@ -64,6 +51,14 @@ def registration_response(challenge: str, *, key: Credential) -> dict[str, objec
+     )
+ 
+ 
++def csrf_request(route: str, *, data: dict[str, object]) -> HttpRequest:
++    request = RequestFactory().post(route, data, content_type="application/json")
++    request.META["HTTP_X_CSRFTOKEN"] = get_token(request)
++    request.COOKIES[settings.CSRF_COOKIE_NAME] = request.META["CSRF_COOKIE"]
++    request.session = SessionStore()
++    return request
++
++
+ def verified_identity(email: str) -> CredentialIdentity:
+     return {"email": email, "user_handle": "dXNlcg", "credential_id": "a2V5", "public_key_algorithm": -7}
+ 
+@@ -79,8 +74,8 @@ class DjangoIntegrationTests(TestCase):
+         register = "/webauthn/register"
+         authenticate = "/webauthn/authenticate"
+         public = Client()
+-        self.assertEqual(public.post(register + "/options").status_code, 403)
+-        user = get_user_model().objects.create(username="owner", email=self.email)
++        self.assertEqual(public.post(register + "/options", {}, content_type="application/json").status_code, 403)
++        user = User.objects.create(username="owner", email=self.email)
+         self.client.force_login(user)
+         options = self.client.post(
+             register + "/options", {"email": "other@example.org"}, content_type="application/json"
+@@ -129,139 +124,107 @@ class DjangoIntegrationTests(TestCase):
+         self.assertEqual(self.client.post(authenticate, assertion, content_type="application/json").status_code, 400)
+         self.assertEqual(self.backend.sign_counts[self.email, key_id], 1)
+ 
+-    def test_enrollment_requires_a_unique_email_on_both_requests(self) -> None:
+-        user = get_user_model().objects.create(username="enrolling-owner")
+-        self.client.force_login(user)
++    def test_registration_uses_the_signed_in_account_without_querying_users(self) -> None:
++        owner = User.objects.create(username="owner", email=self.email)
++        other = User.objects.create(username="other", email="other@example.org")
+         start = reverse("pywarp-start-registration")
+         finish = reverse("pywarp-finish-registration")
+-        for route in (start, finish):
+-            with self.subTest(missing_email=route):
+-                rejected = self.client.post(route, {"email": self.email}, content_type="application/json")
+-                self.assertEqual(rejected.status_code, 403)
+-        user.email = self.email
+-        user.save(update_fields=["email"])
+-        started = self.client.post(start, {}, content_type="application/json")
+-        self.assertEqual(started.status_code, 200)
+-        key, _ = make_ec_credential(b"ambiguous-owner")
+-        credential = registration_response(started.json()["challenge"], key=key)
+-        get_user_model().objects.create(username="second-owner", email=self.email)
+-        for route, payload in ((start, {}), (finish, credential)):
+-            with self.subTest(duplicate_email=route):
+-                rejected = self.client.post(route, payload, content_type="application/json")
+-                self.assertEqual(rejected.status_code, 403)
+-        self.assertEqual(self.backend.get_credential_ids_for_user(self.email), [])
++        request = csrf_request(start, data={"email": other.email})
++        request.user = owner
++        with self.assertNumQueries(0):
++            options = json.loads(resolve(start).func(request).content)
++        self.assertEqual(options["user"]["name"], owner.email)
++        key, _ = make_ec_credential(b"signed-in-owner")
++        credential = registration_response(options["challenge"], key=key)
++        complete = csrf_request(finish, data=credential)
++        complete.session = request.session
++        complete.user = other
++        with self.assertNumQueries(0):
++            self.assertEqual(resolve(finish).func(complete).status_code, 400)
++        self.assertEqual(self.backend.get_credential_ids_for_user(other.email), [])
++        complete.user = owner
++        with self.assertNumQueries(0):
++            registered = resolve(finish).func(complete)
++        self.assertEqual(json.loads(registered.content)["email"], owner.email)
++
++    def test_registration_requires_an_authenticated_account_with_email(self) -> None:
++        payload = {"email": self.email}
++        for route in (reverse("pywarp-start-registration"), reverse("pywarp-finish-registration")):
++            self.assertEqual(self.client.post(route, payload, content_type="application/json").status_code, 403)
++        self.client.force_login(User.objects.create(username="no-email"))
++        for route in (reverse("pywarp-start-registration"), reverse("pywarp-finish-registration")):
++            self.assertEqual(self.client.post(route, payload, content_type="application/json").status_code, 403)
++
++    def test_sign_in_queries_the_user_only_after_verification(self) -> None:
++        owner = User.objects.create(username="owner", email=self.email)
++        route = reverse("pywarp-finish-authentication")
++        request = csrf_request(route, data={})
++        view = resolve(route).func
++        with self.assertNumQueries(0):
++            self.assertEqual(view(request).status_code, 400)
++        with (
++            patch.object(rp, "finish_authentication", return_value=verified_identity(self.email)),
++            patch("pywarp.django.login", autospec=True) as login,
++            self.assertNumQueries(1),
++        ):
++            self.assertEqual(view(request).status_code, 200)
++        login.assert_called_once_with(request, owner)
+ 
+     def test_sign_in_requires_a_single_active_owner_of_the_verified_email(self) -> None:
+         route = reverse("pywarp-finish-authentication")
+-        for case, active_flags in (("missing", ()), ("inactive", (False,)), ("ambiguous", (True, True))):
++        for case, active_flags in (
++            ("missing", ()),
++            ("inactive", (False,)),
++            ("ambiguous", (True, True)),
++            ("mixed", (True, False)),
++        ):
+             with self.subTest(case=case):
+                 email = f"{case}@example.org"
+                 for number, active in enumerate(active_flags):
+-                    get_user_model().objects.create(username=f"{case}-{number}", email=email, is_active=active)
++                    User.objects.create(username=f"{case}-{number}", email=email, is_active=active)
+                 with patch.object(rp, "finish_authentication", return_value=verified_identity(email)) as verify:
+                     denied = self.client.post(route, {}, content_type="application/json")
+                 verify.assert_called_once()
+                 self.assertEqual(denied.status_code, 403)
+                 self.assertNotIn("_auth_user_id", self.client.session)
+ 
+-    def test_configured_email_field_is_used_for_enrollment_and_login(self) -> None:
+-        user_model = get_user_model()
+-        user = user_model.objects.create(username="owner", email="other@example.org", first_name=self.email)
+-        with patch.object(user_model, "EMAIL_FIELD", "first_name"):
+-            self.client.force_login(user)
+-            options = self.client.post(reverse("pywarp-start-registration"), {}, content_type="application/json")
+-            self.assertEqual(options.json()["user"]["name"], self.email)
+-            self.client.logout()
+-            with patch.object(rp, "finish_authentication", return_value=verified_identity(self.email)):
+-                verified = self.client.post(
+-                    reverse("pywarp-finish-authentication"), {}, content_type="application/json"
+-                )
+-            self.assertEqual(verified.status_code, 200)
+-            self.assertEqual(self.client.session["_auth_user_id"], str(user.pk))
+-
+-    def test_named_routes_and_openapi_contracts(self) -> None:
+-        api = SchemaGenerator(title="WebAuthn", patterns=ceremonies).get_schema(public=True)
+-        assert api is not None
+-        components = api["components"]["schemas"]
+-        endpoints = [
+-            ("start-registration", "register/options", "WebAuthnRegistrationRequest", "WebAuthnRegistrationOptions"),
+-            ("finish-registration", "register", "WebAuthnRegistrationCredential", "WebAuthnCredentialIdentity"),
+-            (
+-                "start-authentication",
+-                "authenticate/options",
+-                "WebAuthnAuthenticationRequest",
+-                "WebAuthnAuthenticationOptions",
+-            ),
+-            ("finish-authentication", "authenticate", "WebAuthnAuthenticationCredential", "WebAuthnCredentialIdentity"),
+-        ]
+-        ids = set()
+-        for name, route, request_schema, response_schema in endpoints:
++    def test_routes_require_post(self) -> None:
++        for name, route in (
++            ("start-registration", "register/options"),
++            ("finish-registration", "register"),
++            ("start-authentication", "authenticate/options"),
++            ("finish-authentication", "authenticate"),
++        ):
+             with self.subTest(name=name):
+                 self.assertEqual(reverse(f"pywarp-{name}"), f"/webauthn/{route}")
+-                operation = api["paths"][f"/{route}"]["post"]
+-                ids.add(operation["operationId"])
+-                request = operation["requestBody"]["content"]["application/json"]["schema"]
+-                self.assertEqual(request["$ref"], f"#/components/schemas/{request_schema}")
+-                self.assertEqual(set(operation["responses"]), {"200"})
+-                response = operation["responses"]["200"]["content"]["application/json"]["schema"]
+-                self.assertEqual(response["$ref"], f"#/components/schemas/{response_schema}")
+-        self.assertEqual(len(ids), len(endpoints))
+-        self.assertFalse(components["WebAuthnRegistrationRequest"].get("required"))
+-        self.assertEqual(components["WebAuthnAuthenticationRequest"]["required"], ["email"])
+-        for credential, response_fields in [
+-            ("WebAuthnRegistrationCredential", {"clientDataJSON", "attestationObject"}),
+-            ("WebAuthnAuthenticationCredential", {"clientDataJSON", "authenticatorData", "signature"}),
+-        ]:
+-            self.assertEqual(set(components[credential]["required"]), {"type", "id", "rawId", "response"})
+-            self.assertEqual(set(components[credential]["properties"]["response"]["required"]), response_fields)
+-        for result_type in (RegistrationOptions, AuthenticationOptions, CredentialIdentity):
+-            component = components[f"WebAuthn{result_type.__name__}"]
+-            self.assertEqual(set(component["properties"]), set(result_type.__annotations__))
+-            self.assertEqual(set(component["required"]), result_type.__required_keys__)
++                response = self.client.get(f"/webauthn/{route}")
++                self.assertEqual(response.status_code, 405)
++                self.assertEqual(response["Allow"], "POST")
+ 
+-    def test_individually_mounted_view_honors_host_permissions(self) -> None:
+-        route = reverse("staff-authentication")
+-        payload = {"email": self.email}
+-        anonymous = self.client.post(route, payload, content_type="application/json")
+-        self.assertEqual(anonymous.status_code, 401)
+-        self.assertIn("Basic", anonymous["WWW-Authenticate"])
+-        user = get_user_model().objects.create(username=self.email)
+-        self.client.force_login(user)
+-        self.assertEqual(self.client.post(route, payload, content_type="application/json").status_code, 403)
+-        user.is_staff = True
+-        user.save()
+-        response = self.client.post(route, payload, content_type="application/json")
+-        self.assertEqual(response.status_code, 200)
+-        self.assertIn("challenge", response.json())
+-        self.assertIn("no-store", response["Cache-Control"])
+-
+-    def test_non_session_authentication_requires_csrf(self) -> None:
+-        route = reverse("staff-authentication")
+-        password = "staff-password"
+-        get_user_model().objects.create_user(username=self.email, password=password, is_staff=True)
+-        auth = "Basic " + b64encode(f"{self.email}:{password}".encode()).decode()
++    def test_anonymous_sign_in_requires_csrf(self) -> None:
+         client = Client(enforce_csrf_checks=True)
+-        payload = {"email": self.email}
+-        response = client.post(route, payload, content_type="application/json", HTTP_AUTHORIZATION=auth)
+-        self.assertEqual(response.status_code, 403)
+-        self.assertIn("CSRF", response.json()["detail"])
+-        request = RequestFactory().get(route)
+-        token = get_token(request)
+-        client.cookies[settings.CSRF_COOKIE_NAME] = request.META["CSRF_COOKIE"]
++        route = reverse("pywarp-start-authentication")
++        payload: dict[str, object] = {"email": self.email}
++        rejected = client.post(route, payload, content_type="application/json")
++        self.assertEqual(rejected.status_code, 403)
++        finish = reverse("pywarp-finish-authentication")
++        self.assertEqual(client.post(finish, {}, content_type="application/json").status_code, 403)
++        request = csrf_request(route, data=payload)
++        client.cookies[settings.CSRF_COOKIE_NAME] = request.COOKIES[settings.CSRF_COOKIE_NAME]
+         accepted = client.post(
+-            route, payload, content_type="application/json", HTTP_AUTHORIZATION=auth, HTTP_X_CSRFTOKEN=token
++            route, payload, content_type="application/json", HTTP_X_CSRFTOKEN=request.META["HTTP_X_CSRFTOKEN"]
+         )
+         self.assertEqual(accepted.status_code, 200)
+-
+-    def test_anonymous_csrf_and_email_validation(self) -> None:
+-        route = "/webauthn/authenticate/options"
+-        client = Client(enforce_csrf_checks=True)
+-        rejected = client.post(route, {"email": self.email}, content_type="application/json")
+-        self.assertEqual(rejected.status_code, 403)
+-        self.assertIn("CSRF", rejected.json()["detail"])
+-        self.assertEqual(
+-            self.client.post(route, {"email": "invalid"}, content_type="application/json").status_code, 400
+-        )
++        self.assertIn("no-store", accepted["Cache-Control"])
++
++    def test_authentication_options_validate_the_request(self) -> None:
++        route = reverse("pywarp-start-authentication")
++        for data in (b"{", b"[]", b"{}", b'{"email":"invalid"}'):
++            with self.subTest(data=data):
++                response = self.client.post(route, data, content_type="application/json")
++                self.assertEqual(response.status_code, 400)
++                self.assertIn("detail", response.json())
++        self.assertEqual(self.client.post(route, b"email=x", content_type="text/plain").status_code, 415)
+         self.assertEqual(
+             self.client.post(route, {"email": self.email}, content_type="application/json").status_code, 200
+         )
+diff --git a/test/test_fastapi.py b/test/test_fastapi.py
+index ac15534..083d0f9 100644
+--- a/test/test_fastapi.py
++++ b/test/test_fastapi.py
+@@ -18,7 +18,7 @@ from sqlalchemy.engine import URL
+ from starlette.middleware.sessions import SessionMiddleware
+ 
+ from pywarp import CredentialIdentity, RelyingPartyManager
+-from pywarp.fastapi import WebAuthnRouter
++from pywarp.fastapi import create_router
+ from pywarp.sqlalchemy import SQLAlchemyBackend
+ from pywarp.util import b64url_encode
+ from test import authentication_json, make_ec_credential, registration_json
+@@ -154,35 +154,17 @@ class TestFastAPI(unittest.IsolatedAsyncioTestCase):
+         def sign_in(identity: CredentialIdentity, *, request: Request, response: Response) -> None:
+             response.headers["X-Account"] = identity["email"]
+ 
+-        router = WebAuthnRouter(rp, session_id=session_id, enrollment_email=enrollment_email, on_sign_in=sign_in)
++        router = create_router(rp, session_id=session_id, enrollment_email=enrollment_email, on_sign_in=sign_in)
+         app.include_router(router, prefix="/webauthn")
+         api = app.openapi()
+         self.assertEqual(len(api["paths"]), 4)
+-        identity_schema = api["components"]["schemas"]["CredentialIdentityResponse"]
++        identity_schema = api["components"]["schemas"]["CredentialIdentity"]
+         self.assertEqual(
+             set(identity_schema["required"]), {"email", "user_handle", "credential_id", "public_key_algorithm"}
+         )
+-        self.assertEqual(identity_schema["properties"]["public_key_algorithm"]["type"], "integer")
+-        for path, name in (
+-            ("/webauthn/register/options", "RegistrationOptions"),
+-            ("/webauthn/authenticate/options", "AuthenticationOptions"),
+-            ("/webauthn/register", "CredentialIdentityResponse"),
+-            ("/webauthn/authenticate", "CredentialIdentityResponse"),
+-        ):
+-            responses = api["paths"][path]["post"]["responses"]
+-            schema = responses["200"]["content"]["application/json"]["schema"]
+-            self.assertEqual(schema["$ref"], f"#/components/schemas/{name}")
+-            error = responses["400"]["content"]["application/json"]["schema"]
+-            error_schema = api["components"]["schemas"][error["$ref"].split("/")[-1]]
+-            self.assertEqual(error_schema["properties"]["detail"]["type"], "string")
+-        registration_schema = api["components"]["schemas"]["RegistrationOptions"]
+-        self.assertIn("user", registration_schema["required"])
+-        self.assertIn("rp", registration_schema["required"])
+-        self.assertIn("pubKeyCredParams", registration_schema["required"])
+-        authentication_schema = api["components"]["schemas"]["AuthenticationOptions"]
+-        self.assertIn("challenge", authentication_schema["required"])
+-        self.assertIn("allowCredentials", authentication_schema["properties"])
+-        self.assertNotIn("allowCredentials", authentication_schema["required"])
++        for path in ("/webauthn/register", "/webauthn/authenticate"):
++            result_schema = api["paths"][path]["post"]["responses"]["200"]["content"]["application/json"]["schema"]
++            self.assertEqual(result_schema["$ref"], "#/components/schemas/CredentialIdentity")
+         asgi = httpx.ASGITransport(app=app)
+         async with (
+             httpx.AsyncClient(transport=asgi, base_url="https://example.org") as browser,
+@@ -241,5 +223,9 @@ class TestFastAPI(unittest.IsolatedAsyncioTestCase):
+             self.assertEqual(result.headers["X-Account"], account)
+             replay = await browser.post("/webauthn/authenticate", json=assertion)
+             self.assertEqual(replay.status_code, 400)
+-            malformed = await browser.post("/webauthn/authenticate", json={})
+-            self.assertEqual(malformed.status_code, 422)
++            for path in ("/webauthn/register", "/webauthn/authenticate"):
++                malformed = await browser.post(path, headers=authorize, json={})
++                self.assertEqual(malformed.status_code, 400)
++                self.assertEqual(malformed.json(), {"detail": "WebAuthn ceremony failed"})
++                wrong_body = await browser.post(path, headers=authorize, json=["credential"])
++                self.assertEqual(wrong_body.status_code, 422)
+diff --git a/test/test_flask.py b/test/test_flask.py
+index e7a8c90..a11ac14 100644
+--- a/test/test_flask.py
++++ b/test/test_flask.py
+@@ -15,7 +15,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
+ from flask import Flask, session
+ from flask.cli import ScriptInfo
+ from flask.testing import FlaskClient
+-from werkzeug.exceptions import TooManyRequests
++from werkzeug.exceptions import HTTPException
+ 
+ from pywarp import CredentialIdentity, RelyingPartyManager
+ from pywarp.flask import create_blueprint
+@@ -45,33 +45,25 @@ class TestFlaskBlueprint(unittest.TestCase):
+         for route in ("register/options", "register"):
+             response = self.client.post("/webauthn/" + route, json={"email": self.account})
+             self.assertEqual(response.status_code, 403)
+-            self.assertEqual(response.get_json(), {"error": "Credential enrollment requires authorization"})
+         path = "/webauthn/authenticate/options"
+         invalid_payloads: tuple[object, ...] = ({}, {"email": 1}, {"email": "a" * 321}, [])
+         for invalid in invalid_payloads:
+             with self.subTest(invalid=invalid):
+                 response = self.client.post(path, json=invalid)
+                 self.assertEqual(response.status_code, 400)
+-                self.assertIsInstance(response.get_json()["error"], str)
+         malformed = self.client.post(path, data="{", content_type="application/json")
+         self.assertEqual(malformed.status_code, 400)
+-        self.assertIsInstance(malformed.get_json()["error"], str)
+         wrong_media_type = self.client.post(path, data={"email": self.account})
+         self.assertEqual(wrong_media_type.status_code, 415)
+-        self.assertIsInstance(wrong_media_type.get_json()["error"], str)
+-
+-    def test_http_error_preserves_headers_and_only_formats_blueprint_requests(self) -> None:
+-        @self.app.before_request
+-        def rate_limit() -> None:
+-            raise TooManyRequests(retry_after=30)
+-
+-        limited = self.client.post("/webauthn/register/options", json={})
+-        self.assertEqual(limited.status_code, 429)
+-        self.assertEqual(limited.headers["Retry-After"], "30")
+-        self.assertIsInstance(limited.get_json()["error"], str)
+-        outside = self.client.get("/elsewhere")
+-        self.assertEqual(outside.status_code, 429)
+-        self.assertEqual(outside.mimetype, "text/html")
++
++    def test_host_handles_http_errors(self) -> None:
++        @self.app.errorhandler(HTTPException)
++        def app_error(error: HTTPException) -> tuple[dict[str, str], int]:
++            return {"detail": error.name}, error.code or 500
++
++        response = self.client.post("/webauthn/register/options", json={})
++        self.assertEqual(response.status_code, 403)
++        self.assertEqual(response.get_json(), {"detail": "Forbidden"})
+ 
+     def test_browser_ceremonies(self) -> None:
+         vector = json.loads((Path(__file__).parent / "fixtures/webauthn-3.json").read_text())["vectors"][0]
