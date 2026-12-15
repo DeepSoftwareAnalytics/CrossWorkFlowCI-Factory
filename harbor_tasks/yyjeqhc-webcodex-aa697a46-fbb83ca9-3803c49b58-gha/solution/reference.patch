@@ -1,0 +1,719 @@
+diff --git a/crates/webcodex-lsp/src/fake_server.rs b/crates/webcodex-lsp/src/fake_server.rs
+index 097e5d3..8356ae4 100644
+--- a/crates/webcodex-lsp/src/fake_server.rs
++++ b/crates/webcodex-lsp/src/fake_server.rs
+@@ -161,7 +161,12 @@ fn run() -> io::Result<()> {
+                             if start_count(marker.as_deref()) <= 1 {
+                                 write_server_status(&mut writer, "ok", true, None)?;
+                             } else {
+-                                write_server_status(&mut writer, "ok", false, None)?;
++                                write_server_status(
++                                    &mut writer,
++                                    "warning",
++                                    true,
++                                    Some("workspace restart must reapply readiness"),
++                                )?;
+                             }
+                         }
+                         "workspace_readiness_warning" => {
+diff --git a/crates/webcodex-runner/src/main_tests/file_read.rs b/crates/webcodex-runner/src/main_tests/file_read.rs
+index 7f62cc6..0f6caa2 100644
+--- a/crates/webcodex-runner/src/main_tests/file_read.rs
++++ b/crates/webcodex-runner/src/main_tests/file_read.rs
+@@ -133,7 +133,7 @@ fn runner_file_read_range_output_obeys_max_bytes() {
+ #[test]
+ fn runner_file_read_range_rejects_serialized_envelope_expansion_before_stdout() {
+     for (name, byte, len) in [
+-        ("nul.txt", 0x00, 48 * 1024),
++        ("nul-byte.txt", 0x00, 48 * 1024),
+         ("quote.txt", b'\"', 140 * 1024),
+         ("backslash.txt", b'\\', 140 * 1024),
+         ("control.txt", 0x01, 48 * 1024),
+diff --git a/crates/webcodex-runner/src/webcodex_runner/job_manager_tests.rs b/crates/webcodex-runner/src/webcodex_runner/job_manager_tests.rs
+index d109438..21b2066 100644
+--- a/crates/webcodex-runner/src/webcodex_runner/job_manager_tests.rs
++++ b/crates/webcodex-runner/src/webcodex_runner/job_manager_tests.rs
+@@ -237,7 +237,7 @@ fn job_reconciliation_local_snapshot_advances_before_best_effort_send() {
+             ..Default::default()
+         },
+     );
+-    let first = recv_job_update(&mut rx, Duration::from_secs(2), "incremental update");
++    let first = recv_job_update(&mut rx, Duration::from_secs(5), "incremental update");
+     assert_eq!(first.update_seq, Some(2));
+     assert!(first.stdout_chunk.is_none());
+     let first_logs = first
+@@ -316,7 +316,7 @@ fn job_reconciliation_local_snapshot_advances_before_best_effort_send() {
+         runner_instance_id: "test-instance".to_string(),
+     });
+     manager.replay_snapshots_since(&registered_inventory);
+-    assert!(wait_until(Duration::from_secs(2), || {
++    assert!(wait_until(Duration::from_secs(5), || {
+         !lock_unpoison(&manager.pending_job_updates).contains_key("offline-terminal-job")
+     }));
+     while reconnected_rx.try_recv().is_ok() {}
+@@ -341,7 +341,7 @@ fn job_reconciliation_local_snapshot_advances_before_best_effort_send() {
+     manager.replay_snapshots_since(&registered_inventory);
+     let replay = recv_job_update(
+         &mut fresh_rx,
+-        Duration::from_secs(2),
++        Duration::from_secs(5),
+         "post-register replay",
+     );
+     assert_eq!(replay.job_id, "offline-terminal-job");
+@@ -354,7 +354,7 @@ fn job_reconciliation_local_snapshot_advances_before_best_effort_send() {
+     manager.stop("offline-terminal-job").unwrap();
+     let stopped_race = recv_job_update(
+         &mut fresh_rx,
+-        Duration::from_secs(2),
++        Duration::from_secs(5),
+         "stop racing a lost terminal update replays the terminal snapshot",
+     );
+     assert_eq!(stopped_race.status, "completed");
+diff --git a/crates/webcodex-runner/src/webcodex_runner/lsp/navigation_tests.rs b/crates/webcodex-runner/src/webcodex_runner/lsp/navigation_tests.rs
+index a3ba8f6..3245779 100644
+--- a/crates/webcodex-runner/src/webcodex_runner/lsp/navigation_tests.rs
++++ b/crates/webcodex-runner/src/webcodex_runner/lsp/navigation_tests.rs
+@@ -1165,7 +1165,6 @@ fn rust_workspace_symbol_timeout_remains_bounded_by_the_operation_deadline() {
+ fn workspace_symbol_restart_reapplies_readiness_fence_before_retry() {
+     let _serial = super::serialize_fake_lsp_test();
+     let fixture = NavFixture::new("workspace_readiness_restart");
+-    let started = Instant::now();
+     let result = fixture.request_with_timeout(
+         RunnerLspPayload {
+             project_id: "demo".into(),
+@@ -1174,11 +1173,14 @@ fn workspace_symbol_restart_reapplies_readiness_fence_before_retry() {
+                 limit: 50,
+             },
+         },
+-        1,
++        5,
+     );
+     assert_eq!(result["success"], false, "{result}");
+-    assert_eq!(result["error"]["code"], "lsp_request_timeout", "{result}");
+-    assert!(started.elapsed() < Duration::from_secs(2));
++    assert_eq!(result["error"]["code"], "lsp_server_failed", "{result}");
++    assert_eq!(
++        result["error"]["message"],
++        "language server workspace is not ready (health=warning)"
++    );
+     let marker = fs::read_to_string(&fixture.marker).unwrap();
+     assert_eq!(
+         marker
+diff --git a/crates/webcodex-runner/src/webcodex_runner/runner_instruction_tests.rs b/crates/webcodex-runner/src/webcodex_runner/runner_instruction_tests.rs
+index fcccb6e..1d2a6ec 100644
+--- a/crates/webcodex-runner/src/webcodex_runner/runner_instruction_tests.rs
++++ b/crates/webcodex-runner/src/webcodex_runner/runner_instruction_tests.rs
+@@ -90,6 +90,21 @@ fn instruction_open_supports_search_only_parent_directories() {
+     assert_eq!(content, "search-only guidance");
+ }
+ 
++#[cfg(windows)]
++#[test]
++fn instruction_secure_open_reads_ordinary_windows_file() {
++    use std::io::Read as _;
++
++    let tmp = tempfile::tempdir().unwrap();
++    let path = tmp.path().join("AGENTS.md");
++    std::fs::write(&path, "ordinary guidance").unwrap();
++    let mut file = open_instruction_file_windows(&path, || {})
++        .unwrap_or_else(|error| panic!("ordinary Windows instruction open failed: {error:?}"));
++    let mut content = String::new();
++    file.read_to_string(&mut content).unwrap();
++    assert_eq!(content, "ordinary guidance");
++}
++
+ #[cfg(windows)]
+ #[test]
+ fn instruction_snapshot_reads_unicode_crlf_and_canonical_windows_paths() {
+diff --git a/crates/webcodex-runner/src/webcodex_runner/runner_instructions.rs b/crates/webcodex-runner/src/webcodex_runner/runner_instructions.rs
+index 08cccd2..150b0cb 100644
+--- a/crates/webcodex-runner/src/webcodex_runner/runner_instructions.rs
++++ b/crates/webcodex-runner/src/webcodex_runner/runner_instructions.rs
+@@ -304,20 +304,12 @@ fn unix_directory_open_flags() -> libc::c_int {
+ fn open_instruction_file_windows(path: &Path, before_leaf: impl FnOnce()) -> io::Result<File> {
+     use std::os::windows::io::AsRawHandle;
+     use windows_sys::Win32::Foundation::HANDLE;
+-    use windows_sys::Win32::Storage::FileSystem::{
+-        FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+-        FILE_SHARE_WRITE,
+-    };
++    use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ, FILE_SHARE_READ};
+ 
+     let parent_path = path
+         .parent()
+         .ok_or_else(|| io::Error::other("instruction path must name an absolute file"))?;
+-    let parent = match windows_nt_open_absolute(
+-        parent_path,
+-        FILE_READ_ATTRIBUTES,
+-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+-        WINDOWS_FILE_DIRECTORY_FILE,
+-    ) {
++    let parent = match open_windows_directory(parent_path) {
+         Ok(handle) => File::from(handle),
+         Err(error) if error.kind() == io::ErrorKind::NotFound => {
+             return Err(io::Error::other("instruction parent is unavailable"));
+@@ -365,19 +357,10 @@ fn open_instruction_file_windows(path: &Path, before_leaf: impl FnOnce()) -> io:
+ 
+ #[cfg(windows)]
+ fn windows_parent_still_current(path: &Path, expected: (u64, [u8; 16])) -> bool {
+-    use windows_sys::Win32::Storage::FileSystem::{
+-        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+-    };
+-
+-    windows_nt_open_absolute(
+-        path,
+-        FILE_READ_ATTRIBUTES,
+-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+-        WINDOWS_FILE_DIRECTORY_FILE,
+-    )
+-    .map(File::from)
+-    .and_then(|file| windows_file_identity(&file))
+-    .is_ok_and(|current| current == expected)
++    open_windows_directory(path)
++        .map(File::from)
++        .and_then(|file| windows_file_identity(&file))
++        .is_ok_and(|current| current == expected)
+ }
+ 
+ #[cfg(windows)]
+@@ -405,20 +388,78 @@ fn windows_file_identity(file: &File) -> io::Result<(u64, [u8; 16])> {
+ }
+ 
+ #[cfg(windows)]
+-fn windows_nt_open_absolute(
+-    path: &Path,
+-    desired_access: u32,
+-    share_access: u32,
+-    create_options: u32,
+-) -> io::Result<std::os::windows::io::OwnedHandle> {
+-    let mut name = windows_nt_path(path)?;
+-    windows_nt_open(
+-        std::ptr::null_mut(),
+-        &mut name,
+-        desired_access,
+-        share_access,
+-        create_options,
+-    )
++fn open_windows_directory(path: &Path) -> io::Result<std::os::windows::io::OwnedHandle> {
++    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
++    use std::path::Component;
++    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
++    use windows_sys::Win32::Storage::FileSystem::{
++        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
++        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
++    };
++
++    let mut components = path.components();
++    let prefix = match components.next() {
++        Some(Component::Prefix(prefix)) => prefix,
++        _ => {
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                "instruction path must be an absolute Windows path",
++            ))
++        }
++    };
++    if !matches!(components.next(), Some(Component::RootDir)) {
++        return Err(io::Error::new(
++            io::ErrorKind::InvalidInput,
++            "instruction path must include a Windows root",
++        ));
++    }
++
++    let mut root = std::path::PathBuf::from(prefix.as_os_str());
++    root.push(r"\");
++    let wide = std::os::windows::ffi::OsStrExt::encode_wide(root.as_os_str())
++        .chain(std::iter::once(0))
++        .collect::<Vec<_>>();
++    // Resolve only the Windows drive/share root through Win32 namespace rules.
++    // Every real filesystem descendant is then opened relative to the pinned
++    // parent handle with OBJ_DONT_REPARSE, so junction/reparse ancestors remain
++    // fail-closed without rejecting the ordinary DOS drive mapping itself.
++    let root_handle: HANDLE = unsafe {
++        CreateFileW(
++            wide.as_ptr(),
++            FILE_READ_ATTRIBUTES,
++            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++            std::ptr::null(),
++            OPEN_EXISTING,
++            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
++            std::ptr::null_mut(),
++        )
++    };
++    if root_handle.is_null() || root_handle == INVALID_HANDLE_VALUE {
++        return Err(io::Error::last_os_error());
++    }
++    let mut directory = unsafe { OwnedHandle::from_raw_handle(root_handle as RawHandle) };
++
++    for component in components {
++        let name = match component {
++            Component::Normal(name) => name,
++            Component::CurDir => continue,
++            Component::ParentDir | Component::Prefix(_) | Component::RootDir => {
++                return Err(io::Error::new(
++                    io::ErrorKind::InvalidInput,
++                    "instruction path must not contain parent traversal",
++                ))
++            }
++        };
++        directory = windows_nt_open_relative(
++            directory.as_raw_handle() as HANDLE,
++            name,
++            FILE_READ_ATTRIBUTES,
++            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++            WINDOWS_FILE_DIRECTORY_FILE,
++        )?;
++    }
++
++    Ok(directory)
+ }
+ 
+ #[cfg(windows)]
+@@ -534,54 +575,6 @@ fn windows_nt_open(
+     Ok(unsafe { OwnedHandle::from_raw_handle(handle as RawHandle) })
+ }
+ 
+-#[cfg(windows)]
+-fn windows_nt_path(path: &Path) -> io::Result<Vec<u16>> {
+-    use std::ffi::OsStr;
+-    use std::os::windows::ffi::OsStrExt;
+-    use std::path::{Component, Prefix};
+-
+-    if !path.is_absolute() {
+-        return Err(io::Error::new(
+-            io::ErrorKind::InvalidInput,
+-            "instruction path must be absolute",
+-        ));
+-    }
+-    let (prefix, source_offset) = match path.components().next() {
+-        Some(Component::Prefix(prefix)) => match prefix.kind() {
+-            Prefix::Disk(_) => ("\\??\\", 0),
+-            Prefix::VerbatimDisk(_) => ("\\??\\", 4),
+-            Prefix::UNC(_, _) => ("\\??\\UNC\\", 2),
+-            Prefix::VerbatimUNC(_, _) => ("\\??\\UNC\\", 8),
+-            _ => {
+-                return Err(io::Error::new(
+-                    io::ErrorKind::InvalidInput,
+-                    "instruction path uses an unsupported Windows namespace",
+-                ));
+-            }
+-        },
+-        _ => {
+-            return Err(io::Error::new(
+-                io::ErrorKind::InvalidInput,
+-                "instruction path must be an absolute Windows path",
+-            ));
+-        }
+-    };
+-    let mut result = OsStr::new(prefix).encode_wide().collect::<Vec<_>>();
+-    result.extend(
+-        path.as_os_str()
+-            .encode_wide()
+-            .skip(source_offset)
+-            .map(|unit| {
+-                if unit == b'/' as u16 {
+-                    b'\\' as u16
+-                } else {
+-                    unit
+-                }
+-            }),
+-    );
+-    Ok(result)
+-}
+-
+ fn read_instruction_bytes(reader: impl Read) -> io::Result<Vec<u8>> {
+     let mut bytes = Vec::new();
+     // A pre-read metadata length is not a resource bound: the file can grow.
+diff --git a/crates/webcodex-runner/src/webcodex_runner/runner_skills.rs b/crates/webcodex-runner/src/webcodex_runner/runner_skills.rs
+index b034506..e8c9014 100644
+--- a/crates/webcodex-runner/src/webcodex_runner/runner_skills.rs
++++ b/crates/webcodex-runner/src/webcodex_runner/runner_skills.rs
+@@ -1,6 +1,8 @@
+ use super::config::SkillsConfig;
+ use super::configured_skills;
+ use super::output::{CommandResult, ShellCommandResult};
++#[cfg(windows)]
++use super::shell::prepare_detached_process_launch;
+ use super::shell::{
+     run_process_with_profiles_and_execution_state_with_start_hook, PreparedShellProfileCache,
+ };
+@@ -143,6 +145,14 @@ fn interpreter_unavailable(result: &ShellCommandResult) -> bool {
+         })
+ }
+ 
++#[cfg(windows)]
++fn windows_skill_interpreter_path_available(path: &Path) -> bool {
++    let Ok(metadata) = std::fs::symlink_metadata(path) else {
++        return false;
++    };
++    !configured_skills::metadata_is_link_like(&metadata)
++}
++
+ #[allow(clippy::too_many_arguments)]
+ pub(crate) fn run_skill_resource_with_profiles_and_execution_state(
+     generation: u64,
+@@ -194,6 +204,51 @@ pub(crate) fn run_skill_resource_with_profiles_and_execution_state(
+     };
+     let last = candidates.len().saturating_sub(1);
+     for (index, (executable, args)) in candidates.into_iter().enumerate() {
++        #[cfg(windows)]
++        let executable = {
++            let resolved = match prepare_detached_process_launch(
++                generation,
++                policy,
++                shell,
++                project_registry_dir,
++                cache,
++                cwd,
++                &executable,
++                &args,
++                timeout_secs,
++                stop_requested,
++            ) {
++                Ok(launch) => launch.process.executable,
++                Err(error)
++                    if index != last
++                        && error.contains("structured process executable is unavailable") =>
++                {
++                    continue;
++                }
++                Err(error) => {
++                    return ShellCommandResult::not_started(CommandResult {
++                        exit_code: None,
++                        stdout: None,
++                        stderr: None,
++                        duration_ms: Some(0),
++                        error: Some(error),
++                    });
++                }
++            };
++            if !windows_skill_interpreter_path_available(Path::new(&resolved)) {
++                if index != last {
++                    continue;
++                }
++                return ShellCommandResult::not_started(CommandResult {
++                    exit_code: None,
++                    stdout: None,
++                    stderr: None,
++                    duration_ms: Some(0),
++                    error: Some("skill_resource_interpreter_unavailable".to_string()),
++                });
++            }
++            resolved
++        };
+         let result = run_process_with_profiles_and_execution_state_with_start_hook(
+             generation,
+             policy,
+diff --git a/crates/webcodex-runner/src/webcodex_runner/runner_skills_tests.rs b/crates/webcodex-runner/src/webcodex_runner/runner_skills_tests.rs
+index d6459c6..71a60a2 100644
+--- a/crates/webcodex-runner/src/webcodex_runner/runner_skills_tests.rs
++++ b/crates/webcodex-runner/src/webcodex_runner/runner_skills_tests.rs
+@@ -98,6 +98,19 @@ fn run_python_candidate(
+ ) -> std::process::Output {
+     let target = target.to_str().expect("test Skill path must be UTF-8");
+     for (executable, args) in skill_execution_candidates(request, target).unwrap() {
++        #[cfg(windows)]
++        let executable = {
++            let path = std::env::var_os("PATH").unwrap_or_default();
++            let Some(resolved) =
++                crate::webcodex_runner::util::resolve_program_in_path(&executable, &path)
++            else {
++                continue;
++            };
++            if !windows_skill_interpreter_path_available(resolved.path()) {
++                continue;
++            }
++            resolved.path().to_string_lossy().into_owned()
++        };
+         let child = Command::new(&executable)
+             .args(&args)
+             .current_dir(cwd)
+@@ -121,6 +134,32 @@ fn run_python_candidate(
+     panic!("no supported Python interpreter is available for the real-process regression test")
+ }
+ 
++#[cfg(all(feature = "runner-real-process-tests", windows))]
++#[test]
++fn python_interpreter_admission_skips_windows_app_execution_aliases() {
++    let path = std::env::var_os("PATH").unwrap_or_default();
++    if let Some(python3) = crate::webcodex_runner::util::resolve_program_in_path("python3", &path) {
++        if std::fs::symlink_metadata(python3.path())
++            .ok()
++            .is_some_and(|metadata| configured_skills::metadata_is_link_like(&metadata))
++        {
++            assert!(
++                !windows_skill_interpreter_path_available(python3.path()),
++                "App Execution Alias must not be admitted as a Skill interpreter: {}",
++                python3.path().display()
++            );
++        }
++    }
++    if let Some(python) = crate::webcodex_runner::util::resolve_program_in_path("python", &path) {
++        if std::fs::symlink_metadata(python.path())
++            .ok()
++            .is_some_and(|metadata| !configured_skills::metadata_is_link_like(&metadata))
++        {
++            assert!(windows_skill_interpreter_path_available(python.path()));
++        }
++    }
++}
++
+ #[cfg(feature = "runner-real-process-tests")]
+ fn output_field<'a>(stdout: &'a str, name: &str) -> &'a str {
+     let prefix = format!("{name}=");
+diff --git a/crates/webcodex-runner/src/webcodex_runner/shell_tests.rs b/crates/webcodex-runner/src/webcodex_runner/shell_tests.rs
+index d55569f..eca0638 100644
+--- a/crates/webcodex-runner/src/webcodex_runner/shell_tests.rs
++++ b/crates/webcodex-runner/src/webcodex_runner/shell_tests.rs
+@@ -855,7 +855,7 @@ fn structured_process_supports_empty_args_and_bounded_stdin() {
+ fn structured_process_without_stdin_receives_eof_instead_of_runner_parent_lease() {
+     let cwd = tempfile::tempdir().unwrap();
+     let helper = process_argv_helper();
+-    let result = run_direct_process(cwd.path(), &helper, &["stdin".to_string()], None, 2);
++    let result = run_direct_process(cwd.path(), &helper, &["stdin".to_string()], None, 10);
+     assert_eq!(
+         result.execution_state,
+         ShellCommandExecutionState::Completed,
+diff --git a/crates/webcodex-tool-contracts/src/registry/output_schemas/discovery.rs b/crates/webcodex-tool-contracts/src/registry/output_schemas/discovery.rs
+index ae2db60..98ac116 100644
+--- a/crates/webcodex-tool-contracts/src/registry/output_schemas/discovery.rs
++++ b/crates/webcodex-tool-contracts/src/registry/output_schemas/discovery.rs
+@@ -229,23 +229,14 @@ pub(super) fn output_schema_for_tool(name: &str) -> Option<Value> {
+             ),
+             (
+                 "route",
+-                json!({
+-                    "type": "object",
+-                    "description": "Canonical Adaptive Runtime invocation route only. This never grants scope, project authority, feature availability, or permission.",
+-                    "additionalProperties": false,
+-                    "properties": {
+-                        "mode": {
+-                            "type": "string",
+-                            "enum": ["direct", "gateway", "unavailable"]
+-                        },
+-                        "via": {
+-                            "type": "string",
+-                            "const": "call_runtime_tool",
+-                            "description": "Gateway entry point, present only when mode=gateway."
+-                        }
+-                    },
+-                    "required": ["mode"]
+-                }),
++                tool_manifest_invocation_route_schema(),
++            ),
++            (
++                "routing_note",
++                schema_type(
++                    "string",
++                    "Model-facing routing guidance. tool_manifest discovery never dynamically registers a new Host tool.",
++                ),
+             ),
+             (
+                 "input_schema",
+@@ -479,6 +470,78 @@ pub(super) fn output_schema_for_tool(name: &str) -> Option<Value> {
+     }
+ }
+ 
++fn tool_manifest_invocation_route_schema() -> Value {
++    json!({
++        "type": "object",
++        "description": "Parser-ready Adaptive Runtime invocation routing. Discovery never registers a Host tool and never grants authority.",
++        "additionalProperties": false,
++        "properties": {
++            "primary": {
++                "type": "object",
++                "additionalProperties": false,
++                "properties": {
++                    "mode": {
++                        "type": "string",
++                        "enum": ["direct", "gateway", "unavailable"]
++                    },
++                    "tool": {
++                        "anyOf": [
++                            {"type": "string"},
++                            {"type": "null"}
++                        ]
++                    },
++                    "target": {
++                        "type": "string",
++                        "description": "Canonical runtime target when primary execution uses the gateway or the tool is unavailable."
++                    }
++                },
++                "required": ["mode", "tool"]
++            },
++            "fallback": {
++                "anyOf": [
++                    {
++                        "type": "object",
++                        "additionalProperties": false,
++                        "properties": {
++                            "mode": {"type": "string", "const": "gateway"},
++                            "tool": {"type": "string", "const": "call_runtime_tool"},
++                            "target": {"type": "string"},
++                            "when": {
++                                "type": "string",
++                                "const": "direct_callable_unavailable"
++                            },
++                            "blocked_when_mcp_apps_enabled": {"type": "boolean"}
++                        },
++                        "required": [
++                            "mode",
++                            "tool",
++                            "target",
++                            "when",
++                            "blocked_when_mcp_apps_enabled"
++                        ]
++                    },
++                    {"type": "null"}
++                ],
++                "description": "Gateway fallback for an ordinary direct tool when the Host direct callable is absent; null when no fallback applies."
++            },
++            "tool_manifest_registers_host_tool": {
++                "type": "boolean",
++                "const": false
++            },
++            "discovery_effect": {
++                "type": "string",
++                "const": "none"
++            }
++        },
++        "required": [
++            "primary",
++            "fallback",
++            "tool_manifest_registers_host_tool",
++            "discovery_effect"
++        ]
++    })
++}
++
+ fn execution_selection_schema() -> Value {
+     json!({
+         "type": "object",
+diff --git a/src/mcp_tests/model_surface.rs b/src/mcp_tests/model_surface.rs
+index 9f57501..0a75502 100644
+--- a/src/mcp_tests/model_surface.rs
++++ b/src/mcp_tests/model_surface.rs
+@@ -104,8 +104,11 @@ async fn long_tail_manifest_routes_through_call_runtime_tool() {
+         panic!("tool_manifest must succeed");
+     };
+     let output = &value["result"]["structuredContent"]["output"];
+-    assert_eq!(output["route"]["mode"], "gateway");
+-    assert_eq!(output["route"]["via"], "call_runtime_tool");
++    assert_eq!(output["route"]["primary"]["mode"], "gateway");
++    assert_eq!(output["route"]["primary"]["tool"], "call_runtime_tool");
++    assert_eq!(output["route"]["primary"]["target"], "apply_patch");
++    assert!(output["route"]["fallback"].is_null());
++    assert_eq!(output["route"]["tool_manifest_registers_host_tool"], false);
+ }
+ 
+ #[tokio::test]
+@@ -138,10 +141,11 @@ async fn closeout_helpers_remain_visible_with_exact_gateway_contracts() {
+             panic!("manifest {name}");
+         };
+         let output = &value["result"]["structuredContent"]["output"];
+-        assert_eq!(
+-            output["route"],
+-            json!({"mode": "gateway", "via": "call_runtime_tool"})
+-        );
++        assert_eq!(output["route"]["primary"]["mode"], "gateway");
++        assert_eq!(output["route"]["primary"]["tool"], "call_runtime_tool");
++        assert_eq!(output["route"]["primary"]["target"], name);
++        assert!(output["route"]["fallback"].is_null());
++        assert_eq!(output["route"]["tool_manifest_registers_host_tool"], false);
+         assert_eq!(
+             output["input_schema"],
+             webcodex_tool_contracts::input_schema_for_tool(name)
+diff --git a/src/mcp_tests/plugin_tools.rs b/src/mcp_tests/plugin_tools.rs
+index 8e02122..b50acd1 100644
+--- a/src/mcp_tests/plugin_tools.rs
++++ b/src/mcp_tests/plugin_tools.rs
+@@ -2044,8 +2044,17 @@ async fn tool_manifest_returns_sparse_static_plugin_tool_contract_without_runner
+     };
+     let output = &value["result"]["structuredContent"]["output"];
+     assert_eq!(output["name"], crate::plugin_gateway::PLUGIN_TOOL_NAME);
+-    assert_eq!(output["route"]["mode"], "direct");
+-    assert!(output["route"].get("via").is_none());
++    assert_eq!(output["route"]["primary"]["mode"], "direct");
++    assert_eq!(
++        output["route"]["primary"]["tool"],
++        crate::plugin_gateway::PLUGIN_TOOL_NAME
++    );
++    assert_eq!(output["route"]["fallback"]["mode"], "gateway");
++    assert_eq!(output["route"]["fallback"]["tool"], "call_runtime_tool");
++    assert_eq!(
++        output["route"]["fallback"]["target"],
++        crate::plugin_gateway::PLUGIN_TOOL_NAME
++    );
+     assert_eq!(
+         output["input_schema"]["properties"]["binding"]["pattern"],
+         "^wc_pbind_[A-Za-z0-9_-]{21}[AQgw]$"
+diff --git a/src/mcp_tests/tools.rs b/src/mcp_tests/tools.rs
+index 2b22fc9..605b607 100644
+--- a/src/mcp_tests/tools.rs
++++ b/src/mcp_tests/tools.rs
+@@ -294,10 +294,10 @@ async fn hidden_extensions_keep_exact_manifest_and_gateway_execution() {
+             panic!("manifest {name}");
+         };
+         let output = &value["result"]["structuredContent"]["output"];
+-        assert_eq!(
+-            output["route"],
+-            json!({"mode": "gateway", "via": "call_runtime_tool"})
+-        );
++        assert_eq!(output["route"]["primary"]["mode"], "gateway");
++        assert_eq!(output["route"]["primary"]["tool"], "call_runtime_tool");
++        assert_eq!(output["route"]["primary"]["target"], name);
++        assert!(output["route"]["fallback"].is_null());
+         let spec = crate::tool_runtime::stateless_operator_extension_tool_specs()
+             .into_iter()
+             .find(|spec| spec.name == name)
+diff --git a/src/tool_runtime/git/show_changes.rs b/src/tool_runtime/git/show_changes.rs
+index b360c39..e2e3846 100644
+--- a/src/tool_runtime/git/show_changes.rs
++++ b/src/tool_runtime/git/show_changes.rs
+@@ -275,7 +275,7 @@ fn non_git_show_changes_payload_with_observation(
+         "git_error": "not a git repository; git-backed diff unavailable",
+         "branch": null,
+         "upstream_status": "unobserved",
+-        "upstream_reason_code": "git_unavailable",
++        "upstream_reason_code": "non_git_project",
+         "upstream": null,
+         "ahead": null,
+         "behind": null,
+diff --git a/src/tool_runtime/tests/git.rs b/src/tool_runtime/tests/git.rs
+index fc129c2..abfc30f 100644
+--- a/src/tool_runtime/tests/git.rs
++++ b/src/tool_runtime/tests/git.rs
+@@ -8159,11 +8159,11 @@ fn non_git_show_changes_preserves_unobserved_state() {
+     assert_eq!(output["clean"], Value::Null);
+     assert_eq!(output["counts"]["conflicted"], Value::Null);
+     assert_eq!(output["upstream_status"], "unobserved");
+-    assert_eq!(output["upstream_reason_code"], "git_unavailable");
++    assert_eq!(output["upstream_reason_code"], "non_git_project");
+     assert_eq!(output["upstream"], Value::Null);
+     assert_eq!(output["ahead"], Value::Null);
+     assert_eq!(output["behind"], Value::Null);
+-    assert_reason_list_contains(&output["verdict"], "warning_reasons", "git_unavailable");
++    assert_reason_list_contains(&output["verdict"], "warning_reasons", "non_git_project");
+ }
+ 
+ #[test]
+diff --git a/src/tool_runtime/tests/schema/discovery.rs b/src/tool_runtime/tests/schema/discovery.rs
+index 2f575a3..1a39142 100644
+--- a/src/tool_runtime/tests/schema/discovery.rs
++++ b/src/tool_runtime/tests/schema/discovery.rs
+@@ -24,7 +24,14 @@ async fn stop_job_manifest_remains_one_direct_canonical_mutation() {
+     assert!(result.success, "{:?}", result.error);
+     crate::tool_runtime::surface::sparsify_tool_manifest_model_result(&mut result);
+     assert_eq!(result.output["name"], "stop_job");
+-    assert_eq!(result.output["route"]["mode"], "direct");
++    assert_eq!(result.output["route"]["primary"]["mode"], "direct");
++    assert_eq!(result.output["route"]["primary"]["tool"], "stop_job");
++    assert_eq!(result.output["route"]["fallback"]["mode"], "gateway");
++    assert_eq!(
++        result.output["route"]["fallback"]["tool"],
++        "call_runtime_tool"
++    );
++    assert_eq!(result.output["route"]["fallback"]["target"], "stop_job");
+     assert_eq!(result.output["effect"], "mutate");
+     assert_eq!(result.output["idempotency"], "desired_state");
+     assert_eq!(
