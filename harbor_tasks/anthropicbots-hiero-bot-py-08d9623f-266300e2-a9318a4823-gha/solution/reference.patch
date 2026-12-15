@@ -1,0 +1,2115 @@
+diff --git a/alembic/versions/f6a1c9d42b70_add_contributor_activity_days.py b/alembic/versions/f6a1c9d42b70_add_contributor_activity_days.py
+new file mode 100644
+index 0000000..1a6a9d9
+--- /dev/null
++++ b/alembic/versions/f6a1c9d42b70_add_contributor_activity_days.py
+@@ -0,0 +1,41 @@
++"""Track contributor activity by UTC calendar day."""
++
++import sqlalchemy as sa
++
++from alembic import op
++
++revision = "f6a1c9d42b70"
++down_revision = "eeac246bc511"
++branch_labels = None
++depends_on = None
++
++
++def upgrade() -> None:
++    op.add_column(
++        "account_repos",
++        sa.Column(
++            "activity_backfill_page",
++            sa.Integer(),
++            nullable=False,
++            server_default="1",
++        ),
++    )
++
++    op.create_table(
++        "contributor_activity_days",
++        sa.Column("owner", sa.String(128), nullable=False),
++        sa.Column("repo", sa.String(128), nullable=False),
++        sa.Column("user_id", sa.BigInteger(), nullable=False),
++        sa.Column("activity_date", sa.Date(), nullable=False),
++        sa.PrimaryKeyConstraint(
++            "owner",
++            "repo",
++            "user_id",
++            "activity_date",
++        ),
++    )
++
++
++def downgrade() -> None:
++    op.drop_table("contributor_activity_days")
++    op.drop_column("account_repos", "activity_backfill_page")
+diff --git a/app/config/schema.py b/app/config/schema.py
+index 22d31a7..19ad7be 100644
+--- a/app/config/schema.py
++++ b/app/config/schema.py
+@@ -26,7 +26,7 @@ Verdict = Literal["approve", "request_changes", "comment"]
+ class RoleRequirements(BaseModel):
+     min_merged_prs: int = Field(ge=0)
+     min_reviews_given: int = Field(ge=0)
+-    min_months_active: int = Field(ge=0)
++    min_active_days: int = Field(ge=0)
+ 
+ 
+ # Onboarding
+@@ -135,21 +135,29 @@ class ProgressionConfig(BaseModel):
+     enabled: bool = True
+     recommend_issues_after_merge: bool = True
+     recommendation_count: int = Field(default=3, ge=1, le=10)
+-    requirements_for_junior_committer: RoleRequirements = Field(
++
++    requirements_for_triager: RoleRequirements = Field(
+         default_factory=lambda: RoleRequirements(
+-            min_merged_prs=3, min_reviews_given=2, min_months_active=1,
++            min_merged_prs=10,
++            min_reviews_given=20,
++            min_active_days=30,
+         )
+     )
+     requirements_for_committer: RoleRequirements = Field(
+         default_factory=lambda: RoleRequirements(
+-            min_merged_prs=15, min_reviews_given=10, min_months_active=6,
++            min_merged_prs=20,
++            min_reviews_given=30,
++            min_active_days=60,
+         )
+     )
+     requirements_for_maintainer: RoleRequirements = Field(
+         default_factory=lambda: RoleRequirements(
+-            min_merged_prs=50, min_reviews_given=30, min_months_active=12,
++            min_merged_prs=100,
++            min_reviews_given=150,
++            min_active_days=90,
+         )
+     )
++
+     celebrate_milestones: bool = True
+     milestone_thresholds: list[Annotated[int, Field(gt=0)]] = Field(
+         default_factory=lambda: [1, 5, 10, 25, 50],
+@@ -158,7 +166,10 @@ class ProgressionConfig(BaseModel):
+ 
+     @field_validator("milestones")
+     @classmethod
+-    def unique_milestones(cls, milestones: list[MergeMilestone] | None) -> list[MergeMilestone] | None:
++    def unique_milestones(
++        cls,
++        milestones: list[MergeMilestone] | None,
++    ) -> list[MergeMilestone] | None:
+         if milestones is not None and len({entry.at for entry in milestones}) != len(milestones):
+             raise ValueError("Merge milestone thresholds must be unique")
+         return milestones
+diff --git a/app/db/models.py b/app/db/models.py
+index 3984426..ff74207 100644
+--- a/app/db/models.py
++++ b/app/db/models.py
+@@ -2,12 +2,13 @@
+ 
+ from __future__ import annotations
+ 
+-from datetime import UTC, datetime
++from datetime import UTC, date, datetime
+ 
+ from sqlalchemy import (
+     JSON,
+     BigInteger,
+     Boolean,
++    Date,
+     DateTime,
+     Float,
+     ForeignKey,
+@@ -359,6 +360,9 @@ class AccountRepo(Base):
+     account_id: Mapped[int] = mapped_column(Integer, ForeignKey("accounts.id", ondelete="CASCADE"), index=True)
+     repo_name: Mapped[str] = mapped_column(String(128), index=True)
+     contribution_backfill_page: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
++    activity_backfill_page: Mapped[int] = mapped_column(
++        Integer, default=1, server_default="1"
++    )
+     milestone_baseline_at: Mapped[datetime | None] = mapped_column(UTCDateTime, default=lambda: datetime.now(UTC))
+     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=lambda: datetime.now(UTC))
+ 
+@@ -396,6 +400,15 @@ class CountedReview(Base):
+     __table_args__ = (Index("ix_counted_review_reviewer", "owner", "repo", "reviewer_id"),)
+ 
+ 
++class ContributorActivityDay(Base):
++    __tablename__ = "contributor_activity_days"
++
++    owner: Mapped[str] = mapped_column(String(128), primary_key=True)
++    repo: Mapped[str] = mapped_column(String(128), primary_key=True)
++    user_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
++    activity_date: Mapped[date] = mapped_column(Date, primary_key=True)
++
++
+ class PendingMilestoneNotice(Base):
+     __tablename__ = "pending_milestone_notices"
+ 
+diff --git a/app/github/webhooks.py b/app/github/webhooks.py
+index 2a8a1e4..bd558e9 100644
+--- a/app/github/webhooks.py
++++ b/app/github/webhooks.py
+@@ -44,19 +44,6 @@ log = get_logger("github.webhooks")
+ 
+ HELP_INTRO = "## 🤖 Hiero Bot Help"
+ 
+-HELP_TEXT = """## 🤖 Hiero Bot Help
+-
+-| Command | Description |
+-|---------|-------------|
+-| `/assign` | Self-assign this issue (eligibility checked) |
+-| `/unassign` | Remove yourself from this issue |
+-| `/check-eligibility` | View your role progression status |
+-| `/label <name>` | Add a label to this issue (maintainers only) |
+-| `/help` | Show this message |
+-
+-_Powered by [hiero-maintainer-bot](https://github.com/AnthropicBots)_"""
+-
+-
+ def build_help_message(ctx: dict, intro_template: str = HELP_INTRO) -> str:
+     """
+     Dynamically generate the command list for /help:
+@@ -220,8 +207,7 @@ class WebhookRouter:
+                         db, owner, repo, installation_id, pr["number"], kind, login, milestone_count, backfill_page > 0,
+                         author_id=user_id if kind == "merge" else None,
+                     )
+-                if new_contribution:
+-                    await db.commit()
++                await db.commit()
+             except Exception:
+                 await db.rollback()
+                 if delivery_id:
+diff --git a/app/workflows/contribution_backfill.py b/app/workflows/contribution_backfill.py
+index ef4d835..731420d 100644
+--- a/app/workflows/contribution_backfill.py
++++ b/app/workflows/contribution_backfill.py
+@@ -1,14 +1,19 @@
+-"""Seed a repository's counters one committed page at a time."""
++"""Seed contribution counters and UTC activity days one page at a time."""
+ 
+ from datetime import datetime
+ 
+-from sqlalchemy import select, update
++from sqlalchemy import case, select, update
+ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+ 
+ from app.db.models import Account, AccountRepo
+ from app.github.client import GitHubClient
+ from app.utils.logger import get_logger
+-from app.workflows.counters import contributor_id, record_merge, record_review
++from app.workflows.counters import (
++    contributor_id,
++    record_activity_day,
++    record_merge,
++    record_review,
++)
+ 
+ log = get_logger("contributions.backfill")
+ PULLS_PER_PAGE = 25
+@@ -19,72 +24,231 @@ async def backfill_contribution_counts(
+     gh: GitHubClient, sessions: async_sessionmaker[AsyncSession],
+ ) -> None:
+     async with sessions() as db:
+-        targets = (await db.execute(select(
+-            AccountRepo.id, Account.org_login, AccountRepo.repo_name,
+-            Account.github_installation_id, AccountRepo.contribution_backfill_page,
+-        ).join(Account).where(
+-            Account.suspended_at.is_(None), AccountRepo.contribution_backfill_page > 0,
+-        ).order_by(AccountRepo.id))).all()
++        targets = (await db.execute(
++            select(
++                AccountRepo.id,
++                Account.org_login,
++                AccountRepo.repo_name,
++                Account.github_installation_id,
++                AccountRepo.contribution_backfill_page,
++                AccountRepo.activity_backfill_page,
++            )
++            .join(Account)
++            .where(Account.suspended_at.is_(None))
++            .where(
++                (AccountRepo.contribution_backfill_page > 0)
++                | (AccountRepo.activity_backfill_page > 0)
++            )
++            .order_by(AccountRepo.id)
++        )).all()
+ 
+-    for repo_id, owner, repo, installation_id, page in targets:
+-        try:
+-            await _backfill_page(gh, sessions, repo_id, owner, repo, installation_id, page)
+-        except Exception:
+-            log.exception("Could not backfill contributions for %s/%s page %d", owner, repo, page)
++    for (
++        repo_id,
++        owner,
++        repo,
++        installation_id,
++        contribution_page,
++        activity_page,
++    ) in targets:
++        if contribution_page > 0:
++            try:
++                await _backfill_page(
++                    gh,
++                    sessions,
++                    repo_id,
++                    owner,
++                    repo,
++                    installation_id,
++                    contribution_page,
++                )
++            except Exception:
++                log.exception(
++                    "Could not backfill contributions for %s/%s page %d",
++                    owner,
++                    repo,
++                    contribution_page,
++                )
+ 
++        if activity_page > 0 and activity_page != contribution_page:
++            try:
++                await _backfill_activity_page(
++                    gh,
++                    sessions,
++                    repo_id,
++                    owner,
++                    repo,
++                    installation_id,
++                    activity_page,
++                )
++            except Exception:
++                log.exception(
++                    "Could not backfill activity days for %s/%s page %d",
++                    owner,
++                    repo,
++                    activity_page,
++                )
+ 
+-async def _backfill_page(
++
++async def _fetch_page(
+     gh: GitHubClient,
+-    sessions: async_sessionmaker[AsyncSession],
+-    repo_id: int,
+     owner: str,
+     repo: str,
+     installation_id: int,
+     page: int,
+-) -> None:
++) -> list[tuple[int, int | None, datetime | None, list[tuple[int, datetime]]]]:
+     pulls_path = f"/repos/{owner}/{repo}/pulls"
+-    pulls = await gh.get(pulls_path, installation_id, params={
+-        "state": "all", "sort": "created", "direction": "asc",
+-        "per_page": PULLS_PER_PAGE, "page": page,
+-    })
++    pulls = await gh.get(
++        pulls_path,
++        installation_id,
++        params={
++            "state": "all",
++            "sort": "created",
++            "direction": "asc",
++            "per_page": PULLS_PER_PAGE,
++            "page": page,
++        },
++    )
++
++    contributions = []
+ 
+-    contributions: list[tuple[int, int | None, datetime | None, set[int]]] = []
+     for pr in pulls:
+         number = pr["number"]
+         author_id = contributor_id(pr.get("user") or {})
+         merged_at = None
++
+         if author_id is not None and pr.get("state") == "closed":
+             merged = pr
+             if "merged_at" not in pr:
+-                merged = await gh.get(f"{pulls_path}/{number}", installation_id)
++                merged = await gh.get(
++                    f"{pulls_path}/{number}",
++                    installation_id,
++                )
+             if merged.get("merged_at"):
+                 merged_at = datetime.fromisoformat(merged["merged_at"])
+ 
+-        reviewers: set[int] = set()
++        reviewers: list[tuple[int, datetime]] = []
+         review_page = 1
++
+         while True:
+-            reviews = await gh.get(f"{pulls_path}/{number}/reviews", installation_id, params={
+-                "per_page": REVIEWS_PER_PAGE, "page": review_page,
+-            })
++            reviews = await gh.get(
++                f"{pulls_path}/{number}/reviews",
++                installation_id,
++                params={
++                    "per_page": REVIEWS_PER_PAGE,
++                    "page": review_page,
++                },
++            )
++
+             for review in reviews:
+-                reviewer = contributor_id(review.get("user") or {})
+-                if reviewer is not None and review.get("submitted_at"):
+-                    reviewers.add(reviewer)
++                reviewer_id = contributor_id(review.get("user") or {})
++                submitted_at = review.get("submitted_at")
++
++                if reviewer_id is not None and submitted_at:
++                    reviewers.append(
++                        (reviewer_id, datetime.fromisoformat(submitted_at))
++                    )
++
+             if len(reviews) < REVIEWS_PER_PAGE:
+                 break
++
+             review_page += 1
+-        contributions.append((number, author_id, merged_at, reviewers))
+ 
+-    next_page = page + 1 if len(pulls) == PULLS_PER_PAGE else 0
++        contributions.append(
++            (number, author_id, merged_at, reviewers)
++        )
++
++    return contributions
++
++
++async def _backfill_page(
++    gh: GitHubClient,
++    sessions: async_sessionmaker[AsyncSession],
++    repo_id: int,
++    owner: str,
++    repo: str,
++    installation_id: int,
++    page: int,
++) -> None:
++    contributions = await _fetch_page(
++        gh, owner, repo, installation_id, page
++    )
++
++    next_page = page + 1 if len(contributions) == PULLS_PER_PAGE else 0
++
+     async with sessions.begin() as db:
+-        advanced = await db.execute(update(AccountRepo).where(
+-            AccountRepo.id == repo_id, AccountRepo.contribution_backfill_page == page,
+-        ).values(contribution_backfill_page=next_page))
++        advanced = await db.execute(
++            update(AccountRepo)
++            .where(
++                AccountRepo.id == repo_id,
++                AccountRepo.contribution_backfill_page == page,
++            )
++            .values(
++                contribution_backfill_page=next_page,
++                activity_backfill_page=case(
++                    (
++                        AccountRepo.activity_backfill_page == page,
++                        next_page,
++                    ),
++                    else_=AccountRepo.activity_backfill_page,
++                ),
++            )
++        )
++
+         if not advanced.rowcount:
+             return
+ 
+         for number, author_id, merged_at, reviewers in contributions:
+             if author_id is not None and merged_at is not None:
+-                await record_merge(db, owner, repo, number, author_id, merged_at)
+-            for reviewer in reviewers:
+-                await record_review(db, owner, repo, number, reviewer)
++                await record_merge(
++                    db, owner, repo, number, author_id, merged_at
++                )
++
++            for reviewer_id, submitted_at in reviewers:
++                await record_review(
++                    db,
++                    owner,
++                    repo,
++                    number,
++                    reviewer_id,
++                    submitted_at,
++                )
++
++
++async def _backfill_activity_page(
++    gh: GitHubClient,
++    sessions: async_sessionmaker[AsyncSession],
++    repo_id: int,
++    owner: str,
++    repo: str,
++    installation_id: int,
++    page: int,
++) -> None:
++    contributions = await _fetch_page(
++        gh, owner, repo, installation_id, page
++    )
++
++    next_page = page + 1 if len(contributions) == PULLS_PER_PAGE else 0
++
++    async with sessions.begin() as db:
++        advanced = await db.execute(
++            update(AccountRepo)
++            .where(
++                AccountRepo.id == repo_id,
++                AccountRepo.activity_backfill_page == page,
++            )
++            .values(activity_backfill_page=next_page)
++        )
++
++        if not advanced.rowcount:
++            return
++
++        for _, author_id, merged_at, reviewers in contributions:
++            if author_id is not None and merged_at is not None:
++                await record_activity_day(
++                    db, owner, repo, author_id, merged_at
++                )
++
++            for reviewer_id, submitted_at in reviewers:
++                await record_activity_day(
++                    db, owner, repo, reviewer_id, submitted_at
++                )
+diff --git a/app/workflows/counters.py b/app/workflows/counters.py
+index 93dd3b2..2b6ff07 100644
+--- a/app/workflows/counters.py
++++ b/app/workflows/counters.py
+@@ -1,13 +1,19 @@
+ """Persist distinct human contributions inside the caller's transaction."""
+ 
+-from datetime import datetime
++from datetime import UTC, datetime
+ 
+ from sqlalchemy import and_, func, or_, select
+ from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+ from sqlalchemy.ext.asyncio import AsyncSession
+ 
+-from app.db.models import Account, AccountRepo, CountedMerge, CountedReview
++from app.db.models import (
++    Account,
++    AccountRepo,
++    ContributorActivityDay,
++    CountedMerge,
++    CountedReview,
++)
+ from app.workflows.onboarding import looks_like_bot
+ 
+ 
+@@ -20,6 +26,40 @@ def contributor_id(user: dict) -> int | None:
+     return user_id
+ 
+ 
++async def record_activity_day(
++    db: AsyncSession,
++    owner: str,
++    repo: str,
++    user_id: int,
++    occurred_at: datetime,
++) -> None:
++    if occurred_at.tzinfo is None:
++        occurred_at = occurred_at.replace(tzinfo=UTC)
++    else:
++        occurred_at = occurred_at.astimezone(UTC)
++
++    values = {
++        "owner": owner.lower(),
++        "repo": repo.lower(),
++        "user_id": user_id,
++        "activity_date": occurred_at.date(),
++    }
++
++    dialect = db.get_bind().dialect.name
++    if dialect == "postgresql":
++        statement = postgresql_insert(ContributorActivityDay.__table__)
++    elif dialect == "sqlite":
++        statement = sqlite_insert(ContributorActivityDay.__table__)
++    else:
++        raise ValueError(f"Unsupported activity-day database: {dialect}")
++
++    await db.execute(
++        statement.values(**values).on_conflict_do_nothing(
++            index_elements=list(ContributorActivityDay.__table__.primary_key.columns),
++        )
++    )
++
++
+ async def _record(
+     db: AsyncSession,
+     model,
+@@ -62,7 +102,7 @@ async def record_merge(
+     *,
+     from_webhook: bool = False,
+ ) -> bool:
+-    return await _record(
++    recorded = await _record(
+         db,
+         CountedMerge,
+         from_webhook=from_webhook,
+@@ -72,6 +112,8 @@ async def record_merge(
+         author_id=author_id,
+         merged_at=merged_at,
+     )
++    await record_activity_day(db, owner, repo, author_id, merged_at)
++    return recorded
+ 
+ 
+ async def record_review(
+@@ -80,10 +122,11 @@ async def record_review(
+     repo: str,
+     number: int,
+     reviewer_id: int,
++    submitted_at: datetime,
+     *,
+     from_webhook: bool = False,
+ ) -> bool:
+-    return await _record(
++    recorded = await _record(
+         db,
+         CountedReview,
+         from_webhook=from_webhook,
+@@ -92,6 +135,8 @@ async def record_review(
+         pr_number=number,
+         reviewer_id=reviewer_id,
+     )
++    await record_activity_day(db, owner, repo, reviewer_id, submitted_at)
++    return recorded
+ 
+ 
+ async def record_contribution_event(
+@@ -105,22 +150,30 @@ async def record_contribution_event(
+     action = payload.get("action")
+     if (event, action) == ("pull_request", "closed") and pr.get("merged") is True:
+         author_id = contributor_id(pr.get("user") or {})
+-        if author_id is not None and pr.get("merged_at"):
++        merged_at = pr.get("merged_at")
++        if author_id is not None and merged_at:
+             return await record_merge(
+                 db,
+                 owner,
+                 repo,
+                 number,
+                 author_id,
+-                datetime.fromisoformat(pr["merged_at"]),
++                datetime.fromisoformat(merged_at),
+                 from_webhook=True,
+             )
+     elif (event, action) == ("pull_request_review", "submitted"):
+         review = payload.get("review") or {}
+         reviewer_id = contributor_id(review.get("user") or {})
+-        if reviewer_id is not None:
++        submitted_at = review.get("submitted_at")
++        if reviewer_id is not None and submitted_at:
+             return await record_review(
+-                db, owner, repo, number, reviewer_id, from_webhook=True,
++                db,
++                owner,
++                repo,
++                number,
++                reviewer_id,
++                datetime.fromisoformat(submitted_at),
++                from_webhook=True,
+             )
+     return False
+ 
+@@ -160,6 +213,34 @@ async def backfill_complete(db: AsyncSession, account_id: int, repo: str) -> boo
+     return page == 0
+ 
+ 
++async def activity_backfill_complete(
++    db: AsyncSession, account_id: int, repo: str,
++) -> bool:
++    page = await db.scalar(
++        select(AccountRepo.activity_backfill_page).where(
++            AccountRepo.account_id == account_id,
++            func.lower(AccountRepo.repo_name) == repo.lower(),
++        )
++    )
++    return page == 0
++
++
++async def activity_days_count(
++    db: AsyncSession,
++    owner: str,
++    repo: str,
++    user_id: int,
++) -> int:
++    count = await db.scalar(
++        select(func.count()).select_from(ContributorActivityDay).where(
++            ContributorActivityDay.owner == owner.lower(),
++            ContributorActivityDay.repo == repo.lower(),
++            ContributorActivityDay.user_id == user_id,
++        )
++    )
++    return count or 0
++
++
+ async def first_merge_time(db: AsyncSession, owner: str, repo: str, user_id: int) -> datetime | None:
+     return await db.scalar(select(func.min(CountedMerge.merged_at)).where(
+         CountedMerge.owner == owner.lower(), CountedMerge.repo == repo.lower(), CountedMerge.author_id == user_id,
+diff --git a/app/workflows/progression.py b/app/workflows/progression.py
+index f32da32..5c1936e 100644
+--- a/app/workflows/progression.py
++++ b/app/workflows/progression.py
+@@ -16,6 +16,8 @@ from app.github.client import GitHubClient
+ from app.utils import audit
+ from app.utils.logger import get_logger
+ from app.workflows.counters import (
++    activity_backfill_complete,
++    activity_days_count,
+     backfill_complete,
+     contribution_counts,
+     contributor_id,
+@@ -40,7 +42,7 @@ _STATS_CACHE_TTL = 300  # 5 minutes
+ _MAX_STATS_CACHE_ENTRIES = 512
+ _stats_cache: OrderedDict[tuple[str, str, str], tuple[float, dict]] = OrderedDict()
+ 
+-ROLE_ORDER = ("contributor", "triager", "junior-committer", "committer", "maintainer", "admin")
++ROLE_ORDER = ("contributor", "triager", "committer", "maintainer", "admin")
+ 
+ PERMISSION_ROLES = {
+     "none": "contributor",
+@@ -217,19 +219,31 @@ class ProgressionWorkflow:
+ 
+         db: AsyncSession = ctx["db"]
+         owner, repo = ctx["owner"], ctx["repo"]
++
+         if not await backfill_complete(db, account_id, repo):
+             return None
++
+         merges, reviews = await contribution_counts(db, owner, repo, user_id)
+         first_merge = await first_merge_time(db, owner, repo, user_id)
+-        return {
++
++        stats = {
+             "merged_prs": merges,
+             "reviews_given": reviews,
+             "months_active": _months_since(first_merge),
+             "login": user["login"],
+             "source": "stored",
+             "partial": False,
++            "activity_complete": False,
+         }
+ 
++        if await activity_backfill_complete(db, account_id, repo):
++            stats["active_days"] = await activity_days_count(
++                db, owner, repo, user_id
++            )
++            stats["activity_complete"] = True
++
++        return stats
++
+     async def _collect_stats(
+         self,
+         owner: str,
+@@ -335,12 +349,11 @@ class ProgressionWorkflow:
+         self, owner: str, repo: str, login: str, inst: int
+     ) -> tuple[int, bool]:
+         """
+-        Count submitted review objects by using `reviewed-by:` only to find
+-        candidate pull requests, then inspecting the actual review objects.
++        Count distinct PRs matching the contributor's reviewed-by search.
+ 
+-        Only the most recently updated MAX_REVIEWED_PRS_INSPECTED candidates
+-        are inspected. Every candidate past the cap has at least one review by
+-        the contributor, so each counts as one and the total is a lower bound.
++        Inspect the most recently updated candidates to verify review
++        details where possible. Search results still count when inspection
++        fails, but the result is marked incomplete.
+         """
+         slug = f"{owner}/{repo}"
+ 
+@@ -355,15 +368,12 @@ class ProgressionWorkflow:
+         total = max(int(result.get("total_count") or 0), len(items))
+ 
+         pr_numbers = [item["number"] for item in items if item.get("number")]
+-        counts, incomplete = await self._fetch_review_counts(
++        _counts, incomplete = await self._fetch_review_counts(
+             owner, repo, pr_numbers, login, inst
+         )
+ 
+-        # Search says the contributor reviewed each of these PRs, so a PR whose
+-        # reviews could not be read still counts once.
+-        reviews_given = sum(1 if count is None else count for count in counts)
+         uninspected = total - len(pr_numbers)
+-        return reviews_given + uninspected, incomplete or uninspected > 0
++        return total, incomplete or uninspected > 0
+ 
+     async def _merged_pr_indexed(
+         self, slug: str, login: str, merged_pr: dict, inst: int
+@@ -423,6 +433,7 @@ class ProgressionWorkflow:
+                 first_contribution = min(dates)
+         except Exception as exc:
+             log.warning("Could not read PR history for @%s: %s", login, exc)
++            partial = True
+ 
+         reviews_given, reviews_partial = await self._count_reviews_via_rest(
+             owner, repo, login, inst
+@@ -441,13 +452,13 @@ class ProgressionWorkflow:
+         self, owner: str, repo: str, login: str, inst: int
+     ) -> tuple[int, bool]:
+         """
+-        Count submitted reviews by the contributor.
++        Count distinct PRs reviewed by the contributor.
+ 
+         Without search there is no index of who reviewed what, so the fallback
+         inspects the MAX_REVIEWED_PRS_INSPECTED most recently updated pull
+-        requests and counts every submitted review object authored by the
+-        contributor. Older history is not walked; the result is flagged as
+-        partial when more pull requests exist.
++        requests. Each PR counts once if the contributor submitted at least
++        one review. Older history is not walked; the result is flagged as
++        partial when more pull requests exist or any review history is unreadable.
+         """
+         try:
+             prs = await self._gh.paginate(
+@@ -459,7 +470,7 @@ class ProgressionWorkflow:
+             )
+         except Exception as exc:
+             log.warning("Could not read PR history for @%s: %s", login, exc)
+-            return 0, False
++            return 0, True
+ 
+         pr_numbers = [
+             pr["number"] for pr in prs[:MAX_REVIEWED_PRS_INSPECTED] if pr.get("number")
+@@ -469,7 +480,7 @@ class ProgressionWorkflow:
+         )
+ 
+         return (
+-            sum(count or 0 for count in counts),
++            sum(1 for count in counts if count is not None and count > 0),
+             incomplete or len(prs) >= MAX_REVIEWED_PRS_INSPECTED,
+         )
+ 
+@@ -554,29 +565,28 @@ class ProgressionWorkflow:
+     @staticmethod
+     def _check_eligibility(stats: dict, cfg) -> str | None:
+         """Return the highest role the contributor is eligible for, or None."""
+-        roles = []
+-        for role_name in ("maintainer", "admin", "committer", "junior-committer", "triager"):
+-            attr = f"requirements_for_{role_name.replace('-', '_')}"
+-            reqs = getattr(cfg, attr, None)
+-            if reqs is not None:
+-                roles.append((role_name, reqs))
++        roles = [
++            ("maintainer", cfg.requirements_for_maintainer),
++            ("committer", cfg.requirements_for_committer),
++            ("triager", cfg.requirements_for_triager),
++        ]
+ 
+         for role, reqs in roles:
+             reviews = stats.get("reviews_given", stats.get("reviews", 0))
+-            req_reviews = getattr(reqs, "min_reviews_given", getattr(reqs, "min_reviews", 0))
+ 
+-            active_met = True
+-            if hasattr(reqs, "min_active_days") and "active_days" in stats:
+-                active_met = stats["active_days"] >= reqs.min_active_days
+-            elif hasattr(reqs, "min_months_active") and "months_active" in stats:
+-                active_met = stats["months_active"] >= reqs.min_months_active
++            if (
++                "active_days" not in stats
++                or not stats.get("activity_complete", False)
++            ):
++                continue
+ 
+             if (
+                 stats.get("merged_prs", 0) >= reqs.min_merged_prs
+-                and reviews >= req_reviews
+-                and active_met
++                and reviews >= reqs.min_reviews_given
++                and stats["active_days"] >= reqs.min_active_days
+             ):
+                 return role
++
+         return None
+ 
+     def _next_eligible_role(self, stats: dict, cfg, current_role: str) -> str | None:
+@@ -599,44 +609,51 @@ class ProgressionWorkflow:
+         def row(role: str, reqs) -> str:
+             if ROLE_ORDER.index(role) <= ROLE_ORDER.index(current_role):
+                 return f"| **{role}** | Already covered by your current role | — |"
++
+             missing = []
+             merged = stats.get("merged_prs", 0)
+             if merged < reqs.min_merged_prs:
+                 missing.append(f"{reqs.min_merged_prs - merged} more PRs")
+ 
+             reviews = stats.get("reviews_given", stats.get("reviews", 0))
+-            req_reviews = getattr(reqs, "min_reviews_given", getattr(reqs, "min_reviews", 0))
+-            if reviews < req_reviews:
+-                missing.append(f"{req_reviews - reviews} more reviews")
+-
+-            if hasattr(reqs, "min_active_days") and "active_days" in stats:
+-                if stats["active_days"] < reqs.min_active_days:
+-                    missing.append(f"{reqs.min_active_days - stats['active_days']} more active days")
+-            elif hasattr(reqs, "min_months_active") and "months_active" in stats:
+-                if stats["months_active"] < reqs.min_months_active:
+-                    missing.append(f"{reqs.min_months_active - stats['months_active']} more months")
+-
+-            eligible = len(missing) == 0
+-            detail = "Meets all requirements!" if eligible else "; ".join(missing)
+-            return f"| **{role}** | {'✅ Eligible' if eligible else '⏳ Not yet'} | {detail} |"
++            if reviews < reqs.min_reviews_given:
++                missing.append(f"{reqs.min_reviews_given - reviews} more reviews")
++
++            if not stats.get("activity_complete", False) or "active_days" not in stats:
++                missing.append("active-day history unavailable or incomplete")
++            elif stats["active_days"] < reqs.min_active_days:
++                missing.append(
++                    f"{reqs.min_active_days - stats['active_days']} more active days"
++                )
+ 
+-        roles = []
+-        for role_name in ("junior-committer", "committer", "maintainer", "triager", "admin"):
+-            attr = f"requirements_for_{role_name.replace('-', '_')}"
+-            reqs = getattr(cfg, attr, None)
+-            if reqs is not None:
+-                roles.append((role_name, reqs))
++            eligible = not missing
++            detail = "Meets all requirements!" if eligible else "; ".join(missing)
++            status = "✅ Eligible" if eligible else "⏳ Not yet"
++            return f"| **{role}** | {status} | {detail} |"
++
++        rows = "\n".join(
++            [
++                row("triager", cfg.requirements_for_triager),
++                row("committer", cfg.requirements_for_committer),
++                row("maintainer", cfg.requirements_for_maintainer),
++            ]
++        )
+ 
+-        rows = "\n".join([row(role, reqs) for role, reqs in roles])
++        admin_note = (
++            "\n| **admin** | Manual assignment | Requires an authorized maintainer |"
++        )
+ 
+         partial_note = (
+             "\n\n> ℹ️ Your history is large, so only part of it was inspected — "
+-            "these counts are a lower bound."
++            "these counts are lower bounds."
+             if stats.get("partial") else ""
+         )
+ 
+-        active_label = "Active days" if "active_days" in stats else "Months active"
+-        active_val = stats.get("active_days", stats.get("months_active", 0))
++        active_val = (
++            str(stats["active_days"])
++            if stats.get("activity_complete", False) and "active_days" in stats
++            else "Unavailable"
++        )
+         reviews_val = stats.get("reviews_given", stats.get("reviews", 0))
+ 
+         return f"""## 📊 Progression Report for @{login}
+@@ -645,16 +662,17 @@ class ProgressionWorkflow:
+ 
+ **Your stats in this repo:**
+ - 📦 Merged PRs: **{stats.get('merged_prs', 0)}**
+-- 👀 Reviews given: **{reviews_val}**
+-- 📅 {active_label}: **{active_val}**
++- 👀 Distinct PRs reviewed: **{reviews_val}**
++- 📅 Active days (UTC): **{active_val}**
+ 
+ **Role eligibility:**
+ 
+ | Role | Status | Details |
+ |------|--------|---------|
+-{rows}
++{rows}{admin_note}
++
++> 💡 Meeting the requirements makes you eligible for a nomination; it does not automatically grant repository permissions. Ask an authorized maintainer to review your nomination.{partial_note}"""
+ 
+-> 💡 Once you meet the requirements, ask a maintainer to nominate you for the next role!{partial_note}"""
+ 
+     async def _recommend_issues(
+         self, ctx: dict, pr_number: int, login: str, count: int
+diff --git a/templates/hiero-bot.yml b/templates/hiero-bot.yml
+index 400d62e..8b90ba1 100644
+--- a/templates/hiero-bot.yml
++++ b/templates/hiero-bot.yml
+@@ -183,20 +183,20 @@ workflows:
+     #   - at: 5
+     #     message: "Congratulations @{author} on {merged_prs} merged PRs!"
+ 
+-    requirements_for_junior_committer:
+-      min_merged_prs: 3
+-      min_reviews_given: 2
+-      min_months_active: 1
++    requirements_for_triager:
++      min_merged_prs: 10
++      min_reviews_given: 20
++      min_active_days: 30
+ 
+     requirements_for_committer:
+-      min_merged_prs: 15
+-      min_reviews_given: 10
+-      min_months_active: 6
++      min_merged_prs: 20
++      min_reviews_given: 30
++      min_active_days: 60
+ 
+     requirements_for_maintainer:
+-      min_merged_prs: 50
+-      min_reviews_given: 30
+-      min_months_active: 12
++      min_merged_prs: 100
++      min_reviews_given: 150
++      min_active_days: 90
+ 
+   # Issue Management
+   # The day counts below are examples, not policy: set your own. Inactivity is
+diff --git a/tests/conftest.py b/tests/conftest.py
+index 472d9e4..84eca90 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -114,17 +114,20 @@ def base_config():
+                 "enabled": True,
+                 "recommend_issues_after_merge": True,
+                 "recommendation_count": 3,
+-                "requirements_for_junior_committer": {
+-                    "min_merged_prs": 3, "min_reviews_given": 2,
+-                    "min_months_active": 1
++                "requirements_for_triager": {
++                    "min_merged_prs": 3,
++                    "min_reviews_given": 2,
++                    "min_active_days": 1,
+                 },
+                 "requirements_for_committer": {
+-                    "min_merged_prs": 15, "min_reviews_given": 10,
+-                    "min_months_active": 6
++                    "min_merged_prs": 15,
++                    "min_reviews_given": 10,
++                    "min_active_days": 30,
+                 },
+                 "requirements_for_maintainer": {
+-                    "min_merged_prs": 50, "min_reviews_given": 30,
+-                    "min_months_active": 12
++                    "min_merged_prs": 50,
++                    "min_reviews_given": 30,
++                    "min_active_days": 60,
+                 },
+                 "celebrate_milestones": True,
+             },
+diff --git a/tests/integration/test_api.py b/tests/integration/test_api.py
+index f6fc375..4e8343d 100644
+--- a/tests/integration/test_api.py
++++ b/tests/integration/test_api.py
+@@ -148,13 +148,13 @@ async def test_contributors_endpoint(client, test_db):
+     test_db.add(ContributorSnapshot(
+         owner="hiero", repo="sdk", login="charlie",
+         merged_prs=5, reviews_given=3, months_active=2,
+-        current_role="contributor", eligible_for="junior-committer",
++        current_role="contributor", eligible_for="triager",
+     ))
+     await test_db.commit()
+     r = await client.get("/api/v1/contributors?owner=hiero")
+     data = r.json()
+     assert len(data) == 1
+-    assert data[0]["eligible_for"] == "junior-committer"
++    assert data[0]["eligible_for"] == "triager"
+ 
+ 
+ @pytest.mark.asyncio
+diff --git a/tests/unit/test_config_schema.py b/tests/unit/test_config_schema.py
+index 4f5d80c..aec67ca 100644
+--- a/tests/unit/test_config_schema.py
++++ b/tests/unit/test_config_schema.py
+@@ -278,20 +278,20 @@ def test_full_valid_config():
+                 "reviewer_recommendation": True,
+             },
+             "progression": {
+-                "requirements_for_junior_committer": {
+-                    "min_merged_prs": 3,
+-                    "min_reviews_given": 2,
+-                    "min_months_active": 1,
++                "requirements_for_triager": {
++                    "min_merged_prs": 10,
++                    "min_reviews_given": 20,
++                    "min_active_days": 30,
+                 },
+                 "requirements_for_committer": {
+-                    "min_merged_prs": 15,
+-                    "min_reviews_given": 10,
+-                    "min_months_active": 6,
++                    "min_merged_prs": 20,
++                    "min_reviews_given": 30,
++                    "min_active_days": 60,
+                 },
+                 "requirements_for_maintainer": {
+-                    "min_merged_prs": 50,
+-                    "min_reviews_given": 30,
+-                    "min_months_active": 12,
++                    "min_merged_prs": 100,
++                    "min_reviews_given": 150,
++                    "min_active_days": 90,
+                 },
+             },
+             "issue_management": {
+@@ -596,9 +596,9 @@ def test_every_schema_field_has_a_runtime_reader():
+         "workflows.onboarding.welcome_message": [
+             ("app/workflows/onboarding.py", "OnboardingWorkflow", "_build_welcome", "cfg.welcome_message"),
+         ],
+-        "workflows.progression.requirements_for_junior_committer": [
+-            ("app/workflows/progression.py", "ProgressionWorkflow", "_check_eligibility", "cfg.requirements_for_junior_committer"),
+-            ("app/workflows/progression.py", "ProgressionWorkflow", "_build_full_report", "cfg.requirements_for_junior_committer"),
++        "workflows.progression.requirements_for_triager": [
++            ("app/workflows/progression.py", "ProgressionWorkflow", "_check_eligibility", "cfg.requirements_for_triager"),
++            ("app/workflows/progression.py", "ProgressionWorkflow", "_build_full_report", "cfg.requirements_for_triager"),
+         ],
+         "workflows.progression.requirements_for_committer": [
+             ("app/workflows/progression.py", "ProgressionWorkflow", "_check_eligibility", "cfg.requirements_for_committer"),
+@@ -608,17 +608,17 @@ def test_every_schema_field_has_a_runtime_reader():
+             ("app/workflows/progression.py", "ProgressionWorkflow", "_check_eligibility", "cfg.requirements_for_maintainer"),
+             ("app/workflows/progression.py", "ProgressionWorkflow", "_build_full_report", "cfg.requirements_for_maintainer"),
+         ],
+-        "workflows.progression.requirements_for_junior_committer.min_merged_prs": [
++        "workflows.progression.requirements_for_triager.min_merged_prs": [
+             ("app/workflows/progression.py", "ProgressionWorkflow", "_check_eligibility", "reqs.min_merged_prs"),
+             ("app/workflows/progression.py", "ProgressionWorkflow", "_build_full_report", "reqs.min_merged_prs"),
+         ],
+-        "workflows.progression.requirements_for_junior_committer.min_reviews_given": [
++        "workflows.progression.requirements_for_triager.min_reviews_given": [
+             ("app/workflows/progression.py", "ProgressionWorkflow", "_check_eligibility", "reqs.min_reviews_given"),
+             ("app/workflows/progression.py", "ProgressionWorkflow", "_build_full_report", "reqs.min_reviews_given"),
+         ],
+-        "workflows.progression.requirements_for_junior_committer.min_months_active": [
+-            ("app/workflows/progression.py", "ProgressionWorkflow", "_check_eligibility", "reqs.min_months_active"),
+-            ("app/workflows/progression.py", "ProgressionWorkflow", "_build_full_report", "reqs.min_months_active"),
++        "workflows.progression.requirements_for_triager.min_active_days": [
++            ("app/workflows/progression.py", "ProgressionWorkflow", "_check_eligibility", "reqs.min_active_days"),
++            ("app/workflows/progression.py", "ProgressionWorkflow", "_build_full_report", "reqs.min_active_days"),
+         ],
+         "workflows.progression.requirements_for_committer.min_merged_prs": [
+             ("app/workflows/progression.py", "ProgressionWorkflow", "_check_eligibility", "reqs.min_merged_prs"),
+@@ -628,9 +628,9 @@ def test_every_schema_field_has_a_runtime_reader():
+             ("app/workflows/progression.py", "ProgressionWorkflow", "_check_eligibility", "reqs.min_reviews_given"),
+             ("app/workflows/progression.py", "ProgressionWorkflow", "_build_full_report", "reqs.min_reviews_given"),
+         ],
+-        "workflows.progression.requirements_for_committer.min_months_active": [
+-            ("app/workflows/progression.py", "ProgressionWorkflow", "_check_eligibility", "reqs.min_months_active"),
+-            ("app/workflows/progression.py", "ProgressionWorkflow", "_build_full_report", "reqs.min_months_active"),
++        "workflows.progression.requirements_for_committer.min_active_days": [
++            ("app/workflows/progression.py", "ProgressionWorkflow", "_check_eligibility", "reqs.min_active_days"),
++            ("app/workflows/progression.py", "ProgressionWorkflow", "_build_full_report", "reqs.min_active_days"),
+         ],
+         "workflows.progression.requirements_for_maintainer.min_merged_prs": [
+             ("app/workflows/progression.py", "ProgressionWorkflow", "_check_eligibility", "reqs.min_merged_prs"),
+@@ -640,9 +640,9 @@ def test_every_schema_field_has_a_runtime_reader():
+             ("app/workflows/progression.py", "ProgressionWorkflow", "_check_eligibility", "reqs.min_reviews_given"),
+             ("app/workflows/progression.py", "ProgressionWorkflow", "_build_full_report", "reqs.min_reviews_given"),
+         ],
+-        "workflows.progression.requirements_for_maintainer.min_months_active": [
+-            ("app/workflows/progression.py", "ProgressionWorkflow", "_check_eligibility", "reqs.min_months_active"),
+-            ("app/workflows/progression.py", "ProgressionWorkflow", "_build_full_report", "reqs.min_months_active"),
++        "workflows.progression.requirements_for_maintainer.min_active_days": [
++            ("app/workflows/progression.py", "ProgressionWorkflow", "_check_eligibility", "reqs.min_active_days"),
++            ("app/workflows/progression.py", "ProgressionWorkflow", "_build_full_report", "reqs.min_active_days"),
+         ],
+         "workflows.pull_request.ai_review.focus_areas": [
+             ("app/ai/reviewer.py", "AIReviewer", "_build_prompt", "cfg.focus_areas"),
+@@ -801,7 +801,7 @@ def test_every_schema_field_has_a_runtime_reader():
+     progression_tree = source_trees.get("app/workflows/progression.py")
+     assert progression_tree is not None
+ 
+-    for role in ("junior-committer", "committer", "maintainer"):
++    for role in ("triager", "committer", "maintainer"):
+         for method_name in ("_check_eligibility", "_build_full_report"):
+             function = find_method(
+                 progression_tree,
+diff --git a/tests/unit/test_counters.py b/tests/unit/test_counters.py
+index 74d9636..b5f03ec 100644
+--- a/tests/unit/test_counters.py
++++ b/tests/unit/test_counters.py
+@@ -1,5 +1,5 @@
+ import asyncio
+-from datetime import UTC, datetime
++from datetime import UTC, date, datetime
+ 
+ import pytest
+ from sqlalchemy import select
+@@ -7,7 +7,7 @@ from sqlalchemy.engine import URL
+ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+ 
+ from app.db.database import Base
+-from app.db.models import Account, AccountRepo
++from app.db.models import Account, AccountRepo, ContributorActivityDay
+ from app.workflows import contribution_backfill
+ from app.workflows.counters import (
+     contribution_counts,
+@@ -17,6 +17,7 @@ from app.workflows.counters import (
+ )
+ 
+ MERGED_AT = datetime(2026, 1, 1, tzinfo=UTC)
++REVIEWED_AT = datetime(2026, 1, 2, tzinfo=UTC)
+ 
+ 
+ @pytest.mark.asyncio
+@@ -24,10 +25,10 @@ async def test_contribution_counters_deduplicate_retries_and_reviewers(db):
+     await record_merge(db, "Org", "Repo", 7, 101, MERGED_AT)
+     await record_merge(db, "org", "repo", 7, 101, MERGED_AT)
+     await record_merge(db, "org", "another-repo", 7, 101, MERGED_AT)
+-    await record_review(db, "org", "repo", 8, 101)
+-    await record_review(db, "org", "repo", 8, 101)
+-    await record_review(db, "org", "repo", 8, 102)
+-    await record_review(db, "org", "repo", 9, 101)
++    await record_review(db, "org", "repo", 8, 101, REVIEWED_AT)
++    await record_review(db, "org", "repo", 8, 101, REVIEWED_AT)
++    await record_review(db, "org", "repo", 8, 102, REVIEWED_AT)
++    await record_review(db, "org", "repo", 9, 101, REVIEWED_AT)
+     await db.commit()
+ 
+     assert await contribution_counts(db, "Org", "repo", 101) == (1, 2)
+@@ -37,8 +38,16 @@ async def test_contribution_counters_deduplicate_retries_and_reviewers(db):
+ 
+ @pytest.mark.asyncio
+ async def test_contribution_event_counts_only_merged_and_submitted(db):
+-    pull = {"number": 42, "user": {"login": "Alice", "id": 101}, "merged": True, "merged_at": MERGED_AT.isoformat()}
+-    review = {"user": {"login": "Bob", "id": 102}}
++    pull = {
++        "number": 42,
++        "user": {"login": "Alice", "id": 101},
++        "merged": True,
++        "merged_at": MERGED_AT.isoformat(),
++    }
++    review = {
++        "user": {"login": "Bob", "id": 102},
++        "submitted_at": REVIEWED_AT.isoformat(),
++    }
+     for inserted in (True, False):
+         assert inserted is await record_contribution_event(
+             db, "org", "repo", "pull_request", {"action": "closed", "pull_request": pull},
+@@ -67,13 +76,16 @@ async def test_first_webhook_after_backfill_is_recorded_once(db, event):
+         "merged": True,
+         "merged_at": MERGED_AT.isoformat(),
+     }
+-    review = {"user": {"login": "Alice", "id": 101}}
++    review = {
++        "user": {"login": "Alice", "id": 101},
++        "submitted_at": REVIEWED_AT.isoformat(),
++    }
+ 
+     if event == "pull_request":
+         await record_merge(db, "org", "repo", 42, 101, MERGED_AT)
+         payload = {"action": "closed", "pull_request": pull}
+     else:
+-        await record_review(db, "org", "repo", 42, 101)
++        await record_review(db, "org", "repo", 42, 101, REVIEWED_AT)
+         payload = {
+             "action": "submitted",
+             "pull_request": pull,
+@@ -136,6 +148,11 @@ async def test_backfill_retries_failed_page_and_resumes_without_duplicates(db, m
+     async with sessions() as check:
+         assert await check.scalar(select(AccountRepo.contribution_backfill_page)) == 1
+         assert await contribution_counts(check, "org", "repo", 101) == (0, 0)
++        assert await check.scalar(
++            select(ContributorActivityDay.user_id).where(
++                ContributorActivityDay.user_id == 101
++            )
++        ) is None
+ 
+     # A live event can race with the historical read.
+     await record_merge(db, "org", "repo", 1, 101, MERGED_AT)
+@@ -150,6 +167,141 @@ async def test_backfill_retries_failed_page_and_resumes_without_duplicates(db, m
+         assert await contribution_counts(check, "org", "repo", 101) == (1, 1)
+         assert await contribution_counts(check, "org", "repo", 103) == (0, 0)
+ 
++        activity_dates = set(
++            (await check.scalars(
++                select(ContributorActivityDay.activity_date).where(
++                    ContributorActivityDay.owner == "org",
++                    ContributorActivityDay.repo == "repo",
++                    ContributorActivityDay.user_id == 101,
++                )
++            )).all()
++        )
++        assert activity_dates == {
++            date(2026, 1, 1),
++            date(2026, 1, 2),
++        }
++
++
++@pytest.mark.asyncio
++async def test_activity_backfill_runs_when_contribution_backfill_is_complete(db):
++    sessions = async_sessionmaker(db.bind, expire_on_commit=False)
++    account = Account(
++        github_installation_id=17,
++        github_account_id=23,
++        org_login="Org",
++        account_type="Organization",
++    )
++    db.add(account)
++    await db.flush()
++
++    db.add(
++        AccountRepo(
++            account_id=account.id,
++            repo_name="Repo",
++            contribution_backfill_page=0,
++            activity_backfill_page=1,
++        )
++    )
++    await db.commit()
++
++    class GitHubHistory:
++        async def get(self, path, installation_id, *, params=None):
++            assert installation_id == 17
++
++            if path == "/repos/Org/Repo/pulls":
++                assert params["page"] == 1
++                return [
++                    {
++                        "number": 7,
++                        "state": "closed",
++                        "merged_at": "2026-01-01T12:00:00Z",
++                        "user": {"login": "Alice", "id": 101},
++                    }
++                ]
++
++            assert path == "/repos/Org/Repo/pulls/7/reviews"
++            return [
++                {
++                    "user": {"login": "Bob", "id": 102},
++                    "submitted_at": "2026-01-02T12:00:00Z",
++                }
++            ]
++
++    await contribution_backfill.backfill_contribution_counts(
++        GitHubHistory(), sessions
++    )
++
++    async with sessions() as check:
++        repo = await check.scalar(select(AccountRepo))
++        assert repo.contribution_backfill_page == 0
++        assert repo.activity_backfill_page == 0
++
++        assert await contribution_counts(check, "org", "repo", 101) == (0, 0)
++        assert await contribution_counts(check, "org", "repo", 102) == (0, 0)
++
++        activity_rows = (
++            await check.execute(
++                select(
++                    ContributorActivityDay.user_id,
++                    ContributorActivityDay.activity_date,
++                ).order_by(
++                    ContributorActivityDay.user_id,
++                    ContributorActivityDay.activity_date,
++                )
++            )
++        ).all()
++
++        assert activity_rows == [
++            (101, date(2026, 1, 1)),
++            (102, date(2026, 1, 2)),
++        ]
++
++
++@pytest.mark.asyncio
++async def test_contribution_and_activity_backfills_advance_independently(db):
++    sessions = async_sessionmaker(db.bind, expire_on_commit=False)
++    account = Account(
++        github_installation_id=17,
++        github_account_id=23,
++        org_login="Org",
++        account_type="Organization",
++    )
++    db.add(account)
++    await db.flush()
++
++    db.add(
++        AccountRepo(
++            account_id=account.id,
++            repo_name="Repo",
++            contribution_backfill_page=2,
++            activity_backfill_page=1,
++        )
++    )
++    await db.commit()
++
++    class GitHubHistory:
++        def __init__(self):
++            self.requested_pages = []
++
++        async def get(self, path, installation_id, *, params=None):
++            assert installation_id == 17
++            assert path == "/repos/Org/Repo/pulls"
++
++            page = params["page"]
++            self.requested_pages.append(page)
++            return []
++
++    gh = GitHubHistory()
++
++    await contribution_backfill.backfill_contribution_counts(gh, sessions)
++
++    assert gh.requested_pages == [2, 1]
++
++    async with sessions() as check:
++        repo = await check.scalar(select(AccountRepo))
++        assert repo.contribution_backfill_page == 0
++        assert repo.activity_backfill_page == 0
++
+ 
+ @pytest.mark.asyncio
+ @pytest.mark.parametrize("bot", [
+diff --git a/tests/unit/test_progression.py b/tests/unit/test_progression.py
+index 15b7e8f..be2da15 100644
+--- a/tests/unit/test_progression.py
++++ b/tests/unit/test_progression.py
+@@ -1,5 +1,7 @@
++
+ # tests/unit/test_progression.py
+ 
++import types
+ from datetime import UTC, datetime, timedelta
+ from unittest.mock import AsyncMock, patch
+ 
+@@ -74,18 +76,41 @@ async def test_skips_when_disabled(mock_gh, ctx):
+ 
+ @pytest.mark.asyncio
+ async def test_check_and_report_posts_table(mock_gh, ctx):
+-    stats = {"merged_prs": 10, "reviews_given": 5, "months_active": 4, "login": "alice"}
++    stats = {
++        "merged_prs": 10,
++        "reviews_given": 5,
++        "active_days": 4,
++        "activity_complete": True,
++        "months_active": 4,
++        "login": "alice",
++    }
+     wf = ProgressionWorkflow(mock_gh)
+     payload = {"issue": {"number": 3}, "comment": {"user": {"login": "alice"}}}
+     with patch.object(wf, "_collect_stats", AsyncMock(return_value=stats)):
+         await wf.check_and_report(ctx, payload)
++
+     mock_gh.post_comment.assert_awaited_once()
+     body = mock_gh.post_comment.call_args[0][3]
+     assert "Progression Report" in body
+-    assert "junior-committer" in body
++    assert "triager" in body
+     assert "committer" in body
+ 
+ 
++@pytest.mark.asyncio
++async def test_check_and_report_skips_when_progression_disabled(mock_gh, ctx):
++    ctx["config"].workflows.progression.enabled = False
++
++    wf = ProgressionWorkflow(mock_gh)
++    payload = {
++        "issue": {"number": 3},
++        "comment": {"user": {"login": "alice"}},
++    }
++
++    await wf.check_and_report(ctx, payload)
++
++    mock_gh.post_comment.assert_not_awaited()
++
++
+ @pytest.mark.asyncio
+ async def test_check_and_report_records_role_suggested_when_eligible(mock_gh, ctx):
+     """Issue #92 — /check-eligibility must only log contributor.role_suggested
+@@ -94,7 +119,13 @@ async def test_check_and_report_records_role_suggested_when_eligible(mock_gh, ct
+ 
+     from app.db.models import AuditLog
+ 
+-    stats = {"merged_prs": 10, "reviews_given": 5, "months_active": 4, "login": "alice"}
++    stats = {
++        "merged_prs": 10,
++        "reviews_given": 5,
++        "active_days": 1,
++        "activity_complete": True,
++        "login": "alice",
++    }
+     wf = ProgressionWorkflow(mock_gh)
+     payload = {"issue": {"number": 3}, "comment": {"user": {"login": "alice"}}}
+     with patch.object(wf, "_collect_stats", AsyncMock(return_value=stats)):
+@@ -136,7 +167,13 @@ async def test_check_and_report_silently_ignored_on_free_tier(mock_gh, ctx):
+ 
+ @pytest.mark.asyncio
+ async def test_check_and_report_active_days_metric(mock_gh, ctx):
+-    stats = {"merged_prs": 10, "reviews_given": 5, "active_days": 42, "login": "alice"}
++    stats = {
++        "merged_prs": 10,
++        "reviews_given": 5,
++        "active_days": 42,
++        "activity_complete": True,
++        "login": "alice",
++    }
+     wf = ProgressionWorkflow(mock_gh)
+     payload = {"issue": {"number": 6}, "comment": {"user": {"login": "alice"}}}
+     with patch.object(wf, "_collect_stats", AsyncMock(return_value=stats)):
+@@ -144,17 +181,24 @@ async def test_check_and_report_active_days_metric(mock_gh, ctx):
+ 
+     mock_gh.post_comment.assert_awaited_once()
+     body = mock_gh.post_comment.call_args[0][3]
+-    assert "Active days: **42**" in body
++    assert "Active days (UTC): **42**" in body
+ 
+ 
+ @pytest.mark.asyncio
+ async def test_eligible_role_announced_after_merge(mock_gh, ctx):
+-    stats = {"merged_prs": 5, "reviews_given": 3, "months_active": 3, "login": "alice"}
++    stats = {
++        "merged_prs": 5,
++        "reviews_given": 3,
++        "active_days": 1,
++        "activity_complete": True,
++        "months_active": 3,
++        "login": "alice",
++    }
+     mock_gh.list_issues = AsyncMock(return_value=[])
+     wf = ProgressionWorkflow(mock_gh)
+     with patch.object(wf, "_collect_stats", AsyncMock(return_value=stats)):
+         await wf.handle_merged_pr(ctx, merged_pr_payload())
+-    assert any("junior-committer" in c for c in all_comments(mock_gh))
++    assert any("triager" in c for c in all_comments(mock_gh))
+ 
+ 
+ @pytest.mark.asyncio
+@@ -169,70 +213,226 @@ async def test_no_issue_recommendations_when_disabled(mock_gh, ctx):
+ 
+ def test_check_eligibility_not_eligible():
+     from app.config.schema import ProgressionConfig
++
+     cfg = ProgressionConfig()
+     assert ProgressionWorkflow._check_eligibility(
+-        {"merged_prs": 1, "reviews_given": 0, "months_active": 0}, cfg
++        {
++            "merged_prs": 1,
++            "reviews_given": 0,
++            "active_days": 0,
++            "activity_complete": True,
++        },
++        cfg,
+     ) is None
+ 
+ 
+-def test_check_eligibility_junior_committer():
++def test_check_eligibility_requires_complete_activity_history():
+     from app.config.schema import ProgressionConfig
++
++    cfg = ProgressionConfig()
++    stats = {
++        "merged_prs": 100,
++        "reviews_given": 200,
++        "active_days": 100,
++    }
++
++    assert ProgressionWorkflow._check_eligibility(stats, cfg) is None
++
++    stats["activity_complete"] = False
++    assert ProgressionWorkflow._check_eligibility(stats, cfg) is None
++
++
++def test_check_eligibility_triager():
++    from app.config.schema import ProgressionConfig
++
+     cfg = ProgressionConfig()
+     assert ProgressionWorkflow._check_eligibility(
+-        {"merged_prs": 5, "reviews_given": 3, "months_active": 2}, cfg
+-    ) == "junior-committer"
++        {
++            "merged_prs": 10,
++            "reviews_given": 20,
++            "active_days": 30,
++            "activity_complete": True,
++        },
++        cfg,
++    ) == "triager"
+ 
+ 
+ def test_check_eligibility_committer():
+     from app.config.schema import ProgressionConfig
++
+     cfg = ProgressionConfig()
+     assert ProgressionWorkflow._check_eligibility(
+-        {"merged_prs": 20, "reviews_given": 12, "months_active": 8}, cfg
++        {
++            "merged_prs": 20,
++            "reviews_given": 30,
++            "active_days": 60,
++            "activity_complete": True,
++        },
++        cfg,
+     ) == "committer"
+ 
+ 
+ def test_check_eligibility_maintainer():
+     from app.config.schema import ProgressionConfig
++
+     cfg = ProgressionConfig()
+     assert ProgressionWorkflow._check_eligibility(
+-        {"merged_prs": 55, "reviews_given": 35, "months_active": 14}, cfg
++        {
++            "merged_prs": 100,
++            "reviews_given": 150,
++            "active_days": 90,
++            "activity_complete": True,
++        },
++        cfg,
+     ) == "maintainer"
+ 
+ 
++@pytest.mark.parametrize(
++    ("stats", "expected"),
++    [
++        # Triager: one below each default requirement.
++        (
++            {
++                "merged_prs": 9,
++                "reviews_given": 20,
++                "active_days": 30,
++                "activity_complete": True,
++            },
++            None,
++        ),
++        (
++            {
++                "merged_prs": 10,
++                "reviews_given": 19,
++                "active_days": 30,
++                "activity_complete": True,
++            },
++            None,
++        ),
++        (
++            {
++                "merged_prs": 10,
++                "reviews_given": 20,
++                "active_days": 29,
++                "activity_complete": True,
++            },
++            None,
++        ),
++        # Committer: below its threshold, but still eligible as triager.
++        (
++            {
++                "merged_prs": 19,
++                "reviews_given": 30,
++                "active_days": 60,
++                "activity_complete": True,
++            },
++            "triager",
++        ),
++        (
++            {
++                "merged_prs": 20,
++                "reviews_given": 29,
++                "active_days": 60,
++                "activity_complete": True,
++            },
++            "triager",
++        ),
++        (
++            {
++                "merged_prs": 20,
++                "reviews_given": 30,
++                "active_days": 59,
++                "activity_complete": True,
++            },
++            "triager",
++        ),
++        # Maintainer: below its threshold, but still eligible as committer.
++        (
++            {
++                "merged_prs": 99,
++                "reviews_given": 150,
++                "active_days": 90,
++                "activity_complete": True,
++            },
++            "committer",
++        ),
++        (
++            {
++                "merged_prs": 100,
++                "reviews_given": 149,
++                "active_days": 90,
++                "activity_complete": True,
++            },
++            "committer",
++        ),
++        (
++            {
++                "merged_prs": 100,
++                "reviews_given": 150,
++                "active_days": 89,
++                "activity_complete": True,
++            },
++            "committer",
++        ),
++    ],
++)
++def test_check_eligibility_below_each_default_threshold(stats, expected):
++    from app.config.schema import ProgressionConfig
++
++    assert ProgressionWorkflow._check_eligibility(
++        stats,
++        ProgressionConfig(),
++    ) == expected
++
+ 
+ def test_check_eligibility_uses_custom_role_requirements():
+     from app.config.schema import ProgressionConfig, RoleRequirements
+ 
+     cfg = ProgressionConfig(
+-        requirements_for_junior_committer=RoleRequirements(
++        requirements_for_triager=RoleRequirements(
+             min_merged_prs=2,
+             min_reviews_given=1,
+-            min_months_active=1,
++            min_active_days=1,
+         ),
+         requirements_for_committer=RoleRequirements(
+             min_merged_prs=4,
+             min_reviews_given=2,
+-            min_months_active=2,
++            min_active_days=2,
+         ),
+         requirements_for_maintainer=RoleRequirements(
+             min_merged_prs=6,
+             min_reviews_given=3,
+-            min_months_active=3,
++            min_active_days=3,
+         ),
+     )
+ 
+     assert ProgressionWorkflow._check_eligibility(
+-        {"merged_prs": 2, "reviews_given": 1, "months_active": 1},
++        {
++            "merged_prs": 2,
++            "reviews_given": 1,
++            "active_days": 1,
++            "activity_complete": True,
++        },
+         cfg,
+-    ) == "junior-committer"
++    ) == "triager"
+ 
+     assert ProgressionWorkflow._check_eligibility(
+-        {"merged_prs": 4, "reviews_given": 2, "months_active": 2},
++        {
++            "merged_prs": 4,
++            "reviews_given": 2,
++            "active_days": 2,
++            "activity_complete": True,
++        },
+         cfg,
+     ) == "committer"
+ 
+     assert ProgressionWorkflow._check_eligibility(
+-        {"merged_prs": 6, "reviews_given": 3, "months_active": 3},
++        {
++            "merged_prs": 6,
++            "reviews_given": 3,
++            "active_days": 3,
++            "activity_complete": True,
++        },
+         cfg,
+     ) == "maintainer"
+ 
+@@ -241,22 +441,29 @@ def test_build_full_report_uses_custom_role_requirements():
+     from app.config.schema import ProgressionConfig, RoleRequirements
+ 
+     cfg = ProgressionConfig(
+-        requirements_for_junior_committer=RoleRequirements(
++        requirements_for_triager=RoleRequirements(
+             min_merged_prs=2,
+             min_reviews_given=1,
+-            min_months_active=1,
++            min_active_days=1,
+         ),
+     )
+ 
+     report = ProgressionWorkflow._build_full_report(
+         "alice",
+-        {"merged_prs": 2, "reviews_given": 1, "months_active": 1},
++        {
++            "merged_prs": 2,
++            "reviews_given": 1,
++            "active_days": 1,
++            "activity_complete": True,
++        },
+         cfg,
+     )
+ 
+-    assert "| **junior-committer** | ✅ Eligible | Meets all requirements! |" in report
++    assert "| **triager** | ✅ Eligible | Meets all requirements! |" in report
+     assert "| **committer** | ⏳ Not yet |" in report
+     assert "| **maintainer** | ⏳ Not yet |" in report
++    assert "| **admin** | Manual assignment |" in report
++
+ 
+ # ── Stats collection (#41) ────────────────────────────────────
+ 
+@@ -297,7 +504,7 @@ async def test_search_stats_use_search_for_candidates(mock_gh):
+     stats = await wf._collect_stats("hiero", "sdk-js", "alice", 42)
+ 
+     assert stats["merged_prs"] == 137
+-    assert stats["reviews_given"] == 3
++    assert stats["reviews_given"] == 2
+     assert stats["months_active"] == 13
+     assert stats["source"] == "search"
+     assert stats["partial"] is False
+@@ -413,8 +620,8 @@ async def test_rest_fallback_uses_paginated_pr_history(mock_gh):
+ 
+ 
+ @pytest.mark.asyncio
+-async def test_rest_reviews_count_submitted_reviews_including_approval_only(mock_gh):
+-    """Regression for #41 — count submitted reviews, not inline comments or PRs."""
++async def test_rest_reviews_count_distinct_prs_including_approval_only(mock_gh):
++    """Count each PR once when the contributor submitted one or more reviews."""
+     mock_gh.search_issues = AsyncMock(side_effect=RuntimeError("no search"))
+     mock_gh.paginate = AsyncMock(
+         return_value=[
+@@ -442,7 +649,7 @@ async def test_rest_reviews_count_submitted_reviews_including_approval_only(mock
+ 
+     stats = await wf._collect_stats("hiero", "sdk-js", "alice", 42)
+ 
+-    assert stats["reviews_given"] == 3
++    assert stats["reviews_given"] == 2
+     assert mock_gh.list_pr_reviews.await_count == 3
+ 
+ 
+@@ -550,8 +757,9 @@ async def test_search_path_bounds_calls_for_a_large_review_history(mock_gh):
+ 
+     assert mock_gh.search_issues.await_count == 2
+     assert mock_gh.list_pr_reviews.await_count == MAX_REVIEWED_PRS_INSPECTED
+-    # Inspected PRs are counted exactly; the other 250 count once each.
+-    assert stats["reviews_given"] == MAX_REVIEWED_PRS_INSPECTED * 2 + 250
++    # Each of the 300 distinct PRs counts once, even when a PR has
++    # multiple submitted reviews.
++    assert stats["reviews_given"] == 300
+     assert stats["partial"] is True
+ 
+ 
+@@ -574,8 +782,9 @@ async def test_search_path_counts_unreadable_reviewed_pr_once(mock_gh):
+     stats = await wf._collect_stats("hiero", "sdk-js", "alice", 42)
+ 
+     assert stats["source"] == "search"
+-    assert stats["reviews_given"] == 4
+-    # One PR's count is a guess, so the total is flagged as a lower bound.
++    assert stats["reviews_given"] == 2
++    # The unreadable PR is included in the search candidate count, but
++    # the result is flagged as incomplete because its reviews were not inspected.
+     assert stats["partial"] is True
+ 
+ 
+@@ -682,7 +891,14 @@ def eligibility_notices(mock_gh):
+ 
+ @pytest.mark.asyncio
+ async def test_second_qualifying_merge_does_not_repeat_notice(mock_gh, ctx):
+-    stats = {"merged_prs": 5, "reviews_given": 3, "months_active": 3, "login": "alice"}
++    stats = {
++        "merged_prs": 5,
++        "reviews_given": 3,
++        "active_days": 1,
++        "activity_complete": True,
++        "months_active": 3,
++        "login": "alice",
++    }
+     wf = ProgressionWorkflow(mock_gh)
+     with patch.object(wf, "_collect_stats", AsyncMock(return_value=stats)):
+         await wf.handle_merged_pr(ctx, merged_pr_payload(pr_number=5))
+@@ -694,9 +910,25 @@ async def test_second_qualifying_merge_does_not_repeat_notice(mock_gh, ctx):
+ @pytest.mark.asyncio
+ async def test_next_role_is_still_announced_after_an_earlier_one(mock_gh, ctx):
+     wf = ProgressionWorkflow(mock_gh)
+-    junior = {"merged_prs": 5, "reviews_given": 3, "months_active": 3, "login": "alice"}
+-    committer = {"merged_prs": 20, "reviews_given": 12, "months_active": 8, "login": "alice"}
+-    with patch.object(wf, "_collect_stats", AsyncMock(side_effect=[junior, committer])):
++
++    triager = {
++        "merged_prs": 5,
++        "reviews_given": 3,
++        "active_days": 1,
++        "activity_complete": True,
++        "months_active": 3,
++        "login": "alice",
++    }
++    committer = {
++        "merged_prs": 20,
++        "reviews_given": 12,
++        "active_days": 30,
++        "activity_complete": True,
++        "months_active": 8,
++        "login": "alice",
++    }
++
++    with patch.object(wf, "_collect_stats", AsyncMock(side_effect=[triager, committer])):
+         await wf.handle_merged_pr(ctx, merged_pr_payload(pr_number=5))
+         await wf.handle_merged_pr(ctx, merged_pr_payload(pr_number=6))
+ 
+@@ -707,16 +939,27 @@ async def test_next_role_is_still_announced_after_an_earlier_one(mock_gh, ctx):
+ 
+ @pytest.mark.asyncio
+ async def test_notice_deduplicated_against_legacy_audit_entry(mock_gh, ctx):
+-    """Entries written before #122 carry the role only in the reason."""
++    """Existing audit entries for the same suggested role prevent duplicate notices."""
+     from app.utils import audit
+ 
+     await audit.record(
+-        ctx["db"], action="contributor.role_suggested",
+-        owner="hiero", repo="sdk-js", target_login="alice", target_number=1,
+-        reason="Post-merge check: eligible_for=junior-committer",
+-        metadata={"merged_prs": 3},
++        ctx["db"],
++        action="contributor.role_suggested",
++        owner="hiero",
++        repo="sdk-js",
++        target_login="alice",
++        target_number=1,
++        reason="Post-merge check: eligible_for=triager",
++        metadata={"merged_prs": 5, "eligible_for": "triager"},
+     )
+-    stats = {"merged_prs": 5, "reviews_given": 3, "months_active": 3, "login": "alice"}
++    stats = {
++        "merged_prs": 5,
++        "reviews_given": 3,
++        "active_days": 1,
++        "activity_complete": True,
++        "months_active": 3,
++        "login": "alice",
++    }
+     wf = ProgressionWorkflow(mock_gh)
+     with patch.object(wf, "_collect_stats", AsyncMock(return_value=stats)):
+         await wf.handle_merged_pr(ctx, merged_pr_payload())
+@@ -758,7 +1001,14 @@ async def test_permission_lookup_failure_skips_recognition(mock_gh, ctx):
+     mock_gh.get_collaborator_role = AsyncMock(
+         side_effect=RuntimeError("404")
+     )
+-    stats = {"merged_prs": 5, "reviews_given": 3, "months_active": 3, "login": "alice"}
++    stats = {
++        "merged_prs": 5,
++        "reviews_given": 3,
++        "active_days": 1,
++        "activity_complete": True,
++        "months_active": 3,
++        "login": "alice",
++    }
+     wf = ProgressionWorkflow(mock_gh)
+     with patch.object(wf, "_collect_stats", AsyncMock(return_value=stats)):
+         await wf.handle_merged_pr(ctx, merged_pr_payload())
+@@ -876,7 +1126,14 @@ async def test_concurrent_merges_post_a_single_eligibility_notice(
+         await asyncio.sleep(0.05)
+ 
+     mock_gh.post_comment = AsyncMock(side_effect=slow_comment)
+-    stats = {"merged_prs": 5, "reviews_given": 3, "months_active": 3, "login": "alice"}
++    stats = {
++        "merged_prs": 5,
++        "reviews_given": 3,
++        "active_days": 1,
++        "activity_complete": True,
++        "months_active": 3,
++        "login": "alice",
++    }
+ 
+     async def merge(pr_number):
+         async with factory() as session:
+@@ -965,12 +1222,23 @@ async def test_already_suggested_matches_login_case_insensitively(mock_gh, ctx):
+     from app.utils import audit
+ 
+     await audit.record(
+-        ctx["db"], action="contributor.role_suggested",
+-        owner="hiero", repo="sdk-js", target_login="Alice", target_number=1,
+-        reason="Post-merge check: eligible_for=junior-committer",
+-        metadata={"eligible_for": "junior-committer"},
++        ctx["db"],
++        action="contributor.role_suggested",
++        owner="hiero",
++        repo="sdk-js",
++        target_login="Alice",
++        target_number=1,
++        reason="Post-merge check: eligible_for=triager",
++        metadata={"eligible_for": "triager"},
+     )
+-    stats = {"merged_prs": 5, "reviews_given": 3, "months_active": 3, "login": "alice"}
++    stats = {
++        "merged_prs": 5,
++        "reviews_given": 3,
++        "active_days": 1,
++        "activity_complete": True,
++        "months_active": 3,
++        "login": "alice",
++    }
+     wf = ProgressionWorkflow(mock_gh)
+     with patch.object(wf, "_collect_stats", AsyncMock(return_value=stats)):
+         await wf.handle_merged_pr(ctx, merged_pr_payload(login="alice"))
+@@ -987,11 +1255,23 @@ async def test_find_progression_stats_from_stored_contributions(mock_gh, ctx):
+     account = Account(github_installation_id=42, github_account_id=23, org_login="hiero")
+     db.add(account)
+     await db.flush()
+-    db.add(AccountRepo(account_id=account.id, repo_name="sdk-js", contribution_backfill_page=0))
++    db.add(
++        AccountRepo(
++            account_id=account.id,
++            repo_name="sdk-js",
++            contribution_backfill_page=0,
++            activity_backfill_page=0,
++        )
++    )
++
+     merged_at = datetime(2025, 1, 10, 12, tzinfo=UTC)
++    reviewed_at = datetime(2025, 1, 11, 12, tzinfo=UTC)
++
+     for number in (2, 5):
+         await record_merge(db, "hiero", "sdk-js", number, 101, merged_at)
+-    await record_review(db, "hiero", "sdk-js", 9, 101)
++
++    await record_review(db, "hiero", "sdk-js", 9, 101, reviewed_at)
++
+     await db.commit()
+     ctx.update(account=account, new_contribution=True)
+     user = {"id": 101, "login": "alice-renamed"}
+@@ -1000,6 +1280,50 @@ async def test_find_progression_stats_from_stored_contributions(mock_gh, ctx):
+ 
+     assert stats["merged_prs"] == 2
+     assert stats["reviews_given"] == 1
++    assert stats["active_days"] == 2
++    assert stats["activity_complete"] is True
++
++
++@pytest.mark.asyncio
++async def test_stored_stats_marks_incomplete_activity_history(
++    mock_gh, ctx
++):
++    from app.db.models import Account, AccountRepo
++    from app.workflows.counters import record_merge
++
++    db = ctx["db"]
++    account = Account(github_installation_id=42, github_account_id=23, org_login="hiero")
++    db.add(account)
++    await db.flush()
++
++    db.add(
++        AccountRepo(
++            account_id=account.id,
++            repo_name="sdk-js",
++            contribution_backfill_page=0,
++            activity_backfill_page=1,
++        )
++    )
++
++    await record_merge(
++        db,
++        "hiero",
++        "sdk-js",
++        2,
++        101,
++        datetime(2025, 1, 10, 12, tzinfo=UTC),
++    )
++
++    await db.commit()
++    ctx.update(account=account, new_contribution=True)
++
++    stats = await ProgressionWorkflow(mock_gh)._stored_stats(
++        ctx, {"id": 101, "login": "alice"}
++    )
++
++    assert stats["merged_prs"] == 1
++    assert stats["activity_complete"] is False
++    assert "active_days" not in stats
+ 
+ 
+ @pytest.mark.asyncio
+@@ -1009,14 +1333,21 @@ async def test_find_progression_stats_from_stored_contributions(mock_gh, ctx):
+     ("maintain", "maintainer", False),
+     ("admin", "admin", False),
+ ])
+-async def test_check_eligibility_reports_current_role(mock_gh, ctx, permission, role, can_progress):
++async def test_check_eligibility_reports_current_role(
++    mock_gh, ctx, permission, role, can_progress
++):
+     from sqlalchemy import select
+ 
+     from app.db.models import AuditLog
+ 
+     mock_gh.get_collaborator_role.return_value = permission
+     wf = ProgressionWorkflow(mock_gh)
+-    stats = {"merged_prs": 20, "reviews_given": 12, "months_active": 8}
++    stats = {
++        "merged_prs": 20,
++        "reviews_given": 12,
++        "active_days": 30,
++        "activity_complete": True,
++    }
+     payload = {"issue": {"number": 3}, "comment": {"user": {"login": "alice"}}}
+     with patch.object(wf, "_collect_stats", AsyncMock(return_value=stats)):
+         await wf.check_and_report(ctx, payload)
+diff --git a/tests/unit/test_webhooks_dispatch.py b/tests/unit/test_webhooks_dispatch.py
+index 9b0df52..e502000 100644
+--- a/tests/unit/test_webhooks_dispatch.py
++++ b/tests/unit/test_webhooks_dispatch.py
+@@ -4,6 +4,7 @@
+ # timestamp-skew replay defense, the event dispatcher, the slash-command
+ # handlers, and several installation-event edge cases had no tests at all.
+ 
++import types
+ from datetime import UTC, datetime, timedelta
+ from unittest.mock import AsyncMock, MagicMock, patch
+ 
+@@ -141,7 +142,10 @@ async def test_review_webhook_counts_once_without_requiring_repository_config(db
+         "repository": {"owner": {"login": "Hiero"}, "name": "SDK"},
+         "installation": {"id": 7},
+         "pull_request": {"number": 42},
+-        "review": {"user": {"login": "Alice", "id": 101}},
++        "review": {
++            "user": {"login": "Alice", "id": 101},
++            "submitted_at": "2026-12-14T12:00:00Z",
++        },
+     }
+     for delivery_id in ("review-one", "review-two"):
+         request = make_request({
+@@ -185,7 +189,10 @@ async def test_submitted_review_announces_only_new_exact_milestone(db, permissio
+                 "repository": {"owner": {"login": "hiero"}, "name": "SDK"},
+                 "installation": {"id": 7},
+                 "pull_request": {"number": pr_number},
+-                "review": {"user": {"login": "Alice", "id": 101}},
++                "review": {
++                    "user": {"login": "Alice", "id": 101},
++                    "submitted_at": "2026-12-14T12:00:00Z",
++                },
+             },
+         )
+         assert await router.handle(request, db) == {"ok": True}
+@@ -714,7 +721,10 @@ async def test_milestone_comment_retries_without_recounting(db, monkeypatch, eve
+         "pull_request": {
+             "number": 42, "user": reviewer, "merged": True, "merged_at": "2026-10-06T16:00:00Z",
+         },
+-        "review": {"user": reviewer},
++        "review": {
++            "user": reviewer,
++            "submitted_at": "2026-12-14T12:00:00Z",
++        },
+     }
+     for delivery in ("first-delivery", "duplicate-contribution"):
+         request = make_request({"X-GitHub-Event": event, "X-GitHub-Delivery": delivery}, body)
+@@ -1035,6 +1045,23 @@ async def test_slash_check_eligibility_calls_progression(ctx):
+         mock_cls.return_value.check_and_report.assert_awaited_once()
+ 
+ 
++@pytest.mark.asyncio
++async def test_slash_check_eligibility_delegates_when_progression_disabled(ctx):
++    router, _gh, _ = make_router()
++    ctx["config"].workflows.progression.enabled = False
++
++    with patch("app.github.webhooks.ProgressionWorkflow") as mock_cls:
++        mock_cls.return_value.check_and_report = AsyncMock()
++
++        await router._handle_slash_command(
++            "/check-eligibility",
++            slash_payload("/check-eligibility", issue_number=10),
++            ctx,
++        )
++
++        mock_cls.return_value.check_and_report.assert_awaited_once()
++
++
+ @pytest.mark.asyncio
+ async def test_slash_check_eligibility_silently_ignored_on_free_tier(ctx):
+     router, gh, _ = make_router()
