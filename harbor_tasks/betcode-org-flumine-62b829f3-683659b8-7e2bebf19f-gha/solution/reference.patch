@@ -1,0 +1,671 @@
+diff --git a/flumine/baseflumine.py b/flumine/baseflumine.py
+index bd85c40..d132348 100644
+--- a/flumine/baseflumine.py
++++ b/flumine/baseflumine.py
+@@ -2,9 +2,10 @@ import time
+ import queue
+ import logging
+ import threading
+-from typing import Type
++from typing import Type, Optional
+ from betfairlightweight import resources
+ 
++from .execution.toteexecution import ToteExecution
+ from .strategy.strategy import Strategies, BaseStrategy
+ from .streams.basestream import BaseStream
+ from .streams.streams import Streams
+@@ -16,7 +17,7 @@ from .markets.market import Market, ToteMarket
+ from .markets.middleware import Middleware, SimulatedMiddleware
+ from .execution.betfairexecution import BetfairExecution
+ from .execution.simulatedexecution import SimulatedExecution
+-from .order.process import process_current_orders
++from .order.process import process_current_orders, process_tote_current_orders
+ from .controls.clientcontrols import BaseControl, MaxTransactionCount
+ from .controls.tradingcontrols import (
+     OrderValidation,
+@@ -33,7 +34,7 @@ logger = logging.getLogger(__name__)
+ class BaseFlumine:
+     SIMULATED = False
+ 
+-    def __init__(self, client: BaseClient = None):
++    def __init__(self, client: Optional[BaseClient] = None):
+         """
+         Base framework class
+ 
+@@ -60,6 +61,7 @@ class BaseFlumine:
+         # order execution class
+         self.simulated_execution = SimulatedExecution(self)
+         self.betfair_execution = BetfairExecution(self)
++        self.tote_execution = ToteExecution(self)
+ 
+         # add client
+         if client:
+@@ -373,6 +375,14 @@ class BaseFlumine:
+                         self.log_control,
+                         self._add_market,
+                     )
++                elif event.venue == VenueType.TOTE:
++                    process_tote_current_orders(
++                        self.markets,
++                        self.strategies,
++                        event,
++                        self.log_control,
++                        self._add_market,
++                    )
+                 else:
+                     raise NotImplementedError()
+         for market in self.markets:
+@@ -498,6 +508,17 @@ class BaseFlumine:
+                 return
+ 
+             meta_orders = market.blotter.process_cleared_orders(event.event)
++        elif event.venue == VenueType.TOTE:
++            market_id, meta_orders = None, []
++            for cleared_order in event.event:
++                for market in self.markets:
++                    try:
++                        order = market.blotter[str(cleared_order["id"])]
++                    except KeyError:
++                        continue
++                    if order:
++                        meta_orders.append(order)
++                        break
+         else:
+             logger.warning("Unknown venue in '_process_cleared_orders'")
+             return
+@@ -580,6 +601,7 @@ class BaseFlumine:
+         # shutdown thread pools
+         self.simulated_execution.shutdown()
+         self.betfair_execution.shutdown()
++        self.tote_execution.shutdown()
+         # shutdown logging controls
+         self.log_control(events.TerminationEvent(self))
+         for c in self._logging_controls:
+diff --git a/flumine/clients/baseclient.py b/flumine/clients/baseclient.py
+index 64f1f96..1340362 100644
+--- a/flumine/clients/baseclient.py
++++ b/flumine/clients/baseclient.py
+@@ -22,10 +22,10 @@ class BaseClient:
+         capital_base: int = DEFAULT_CAPITAL_BASE,
+         commission_base: float = DEFAULT_COMMISSION_BASE,
+         interactive_login: bool = False,
+-        username: str = None,
++        username: Optional[str] = None,
+         order_stream: bool = True,
+-        order_stream_conflate_ms: int = None,
+-        order_streaming_timeout: float = 0.25,
++        order_stream_conflate_ms: Optional[int] = None,
++        order_streaming_timeout: Optional[float] = None,
+         best_price_execution: bool = True,
+         min_bet_validation: bool = True,
+         paper_trade: bool = False,
+@@ -84,6 +84,8 @@ class BaseClient:
+                 self.execution = flumine.simulated_execution
+             elif self.VENUE == VenueType.BETFAIR:
+                 self.execution = flumine.betfair_execution
++            elif self.VENUE == VenueType.TOTE:
++                self.execution = flumine.tote_execution
+ 
+     def add_transaction(self, count: int, failed: bool = False) -> None:
+         for control in self.trading_controls:
+diff --git a/flumine/flumine.py b/flumine/flumine.py
+index f302747..9bfa91f 100644
+--- a/flumine/flumine.py
++++ b/flumine/flumine.py
+@@ -1,6 +1,7 @@
+ import logging
+ 
+ from .baseflumine import BaseFlumine
++from .clients import ToteClient
+ from .events.events import EventType
+ from . import worker
+ 
+@@ -101,6 +102,15 @@ class Flumine(BaseFlumine):
+                     start_delay=10,  # wait for login
+                 )
+             )
++        if any(isinstance(client, ToteClient) for client in self.clients):
++            self.add_worker(
++                worker.BackgroundWorker(
++                    self,
++                    function=worker.tote_settled_orders,
++                    interval=60,
++                    start_delay=10,  # wait for login
++                )
++            )
+ 
+     def __repr__(self) -> str:
+         return "<Flumine>"
+diff --git a/flumine/order/process.py b/flumine/order/process.py
+index 90423f1..c8695fc 100644
+--- a/flumine/order/process.py
++++ b/flumine/order/process.py
+@@ -145,3 +145,38 @@ def create_order_from_current(
+         },
+     )
+     return order
++
++
++def process_tote_current_orders(
++    markets: Markets, strategies: Strategies, event, log_control, add_market
++) -> None:
++    for current_order in event.event:
++        order_id = current_order["id"]
++        # check every market for the order
++        for market in markets:
++            try:
++                order = market.blotter[str(order_id)]
++            except KeyError:
++                continue
++            if order:
++                break
++        else:
++            logger.debug(
++                f"TOTE Order {order_id} not present in blotter",
++                extra={
++                    "order_id": order_id,
++                    "current_order": current_order,
++                },
++            )
++            continue
++
++        # process order status
++        process_tote_current_order(order, current_order, log_control)
++
++
++def process_tote_current_order(order: BaseOrder, current_order, log_control) -> None:
++    # update
++    order.update_current_order(current_order)
++
++    # update status
++    # todo if async execution is added
+diff --git a/flumine/order/trade.py b/flumine/order/trade.py
+index 77f6cc3..89bdbd1 100644
+--- a/flumine/order/trade.py
++++ b/flumine/order/trade.py
+@@ -7,11 +7,12 @@ from typing import Union, Type, Optional
+ from betfairlightweight.resources.bettingresources import CurrentOrder
+ 
+ from ..strategy.strategy import BaseStrategy
+-from .order import BetfairOrder
++from .order import BetfairOrder, ToteOrder
+ from .ordertype import (
+     LimitOrder,
+     LimitOnCloseOrder,
+     MarketOnCloseOrder,
++    ToteMarketOnCloseOrder,
+ )
+ from ..exceptions import OrderError
+ from .. import config
+@@ -86,12 +87,14 @@ class Trade:
+     def create_order(
+         self,
+         side: str,
+-        order_type: Union[LimitOrder, LimitOnCloseOrder, MarketOnCloseOrder],
+-        order: Type[BetfairOrder] = BetfairOrder,
++        order_type: Union[
++            LimitOrder, LimitOnCloseOrder, MarketOnCloseOrder, ToteMarketOnCloseOrder
++        ],
++        order: Union[Type[BetfairOrder], Type[ToteOrder]] = BetfairOrder,
+         sep: str = config.order_sep,
+-        context: dict = None,
+-        notes: collections.OrderedDict = None,
+-    ) -> BetfairOrder:
++        context: Optional[dict] = None,
++        notes: Optional[collections.OrderedDict] = None,
++    ) -> Union[BetfairOrder, ToteOrder]:
+         if order_type.VENUE != order.VENUE:
+             raise OrderError(
+                 "Incorrect order/order_type venue combination for trade.create_order"
+diff --git a/flumine/streams/streams.py b/flumine/streams/streams.py
+index 1f1dfd5..6b2bb85 100644
+--- a/flumine/streams/streams.py
++++ b/flumine/streams/streams.py
+@@ -1,12 +1,13 @@
+ import time
+ import logging
+-from typing import Union, Iterator
++from typing import Union, Iterator, Optional
+ 
+ from .betfairmarketstream import BetfairMarketStream
+ from .betfairdatastream import BetfairDataStream
+ from .betfairhistoricalstream import BetfairHistoricalStream
+ from .betfairorderstream import BetfairOrderStream
+ from .simulatedorderstream import SimulatedOrderStream
++from .toteorderpolling import ToteOrderPolling
+ from ..clients import VenueType, BaseClient
+ 
+ logger = logging.getLogger(__name__)
+@@ -37,6 +38,12 @@ class Streams:
+                         conflate_ms=client.order_stream_conflate_ms,
+                         streaming_timeout=client.order_streaming_timeout,
+                     )
++                elif client.VENUE == VenueType.TOTE:
++                    self.add_tote_order_polling(
++                        client,
++                        conflate_ms=client.order_stream_conflate_ms,
++                        streaming_timeout=client.order_streaming_timeout,
++                    )
+ 
+     """ market data """
+ 
+@@ -66,9 +73,10 @@ class Streams:
+     def add_betfair_order_stream(
+         self,
+         client: BaseClient,
+-        conflate_ms: int = None,
+-        streaming_timeout: float = 0.25,
++        conflate_ms: Optional[int] = None,
++        streaming_timeout: Optional[float] = 0.25,
+     ) -> BetfairOrderStream:
++        streaming_timeout = streaming_timeout or 0.25
+         stream = BetfairOrderStream(
+             conflate_ms=conflate_ms,
+             streaming_timeout=streaming_timeout,
+@@ -77,13 +85,29 @@ class Streams:
+         stream.flumine = self.flumine
+         return self.add_stream(stream)
+ 
++    def add_tote_order_polling(
++        self,
++        client: BaseClient,
++        conflate_ms: Optional[int] = None,
++        streaming_timeout: Optional[float] = 2.00,
++    ) -> ToteOrderPolling:
++        streaming_timeout = streaming_timeout or 2.00
++        stream = ToteOrderPolling(
++            conflate_ms=conflate_ms,
++            streaming_timeout=streaming_timeout,
++            client=client,
++        )
++        stream.flumine = self.flumine
++        return self.add_stream(stream)
++
+     def add_simulated_order_stream(
+         self,
+         client: BaseClient,
+-        conflate_ms: int = None,
+-        streaming_timeout: float = 0.25,
++        conflate_ms: Optional[int] = None,
++        streaming_timeout: Optional[float] = 0.25,
+     ) -> SimulatedOrderStream:
+         logger.warning("Client %s now paper trading", client.betting_client.username)
++        streaming_timeout = streaming_timeout or 0.25
+         stream = SimulatedOrderStream(
+             conflate_ms=conflate_ms,
+             streaming_timeout=streaming_timeout,
+diff --git a/flumine/streams/toteorderpolling.py b/flumine/streams/toteorderpolling.py
+new file mode 100644
+index 0000000..8c4d878
+--- /dev/null
++++ b/flumine/streams/toteorderpolling.py
+@@ -0,0 +1,60 @@
++import time
++import logging
++from tenacity import retry
++
++from .basestream import BaseStream
++from ..clients import VenueType
++from ..events.events import CurrentOrdersEvent
++
++logger = logging.getLogger(__name__)
++
++RETRY_WAIT = BaseStream.RETRY_WAIT
++START_DELAY = 2
++SNAP_DELTA = 2
++
++
++class ToteOrderPolling(BaseStream):
++    VENUE = VenueType.TOTE
++
++    @retry(wait=RETRY_WAIT)
++    def run(self) -> None:
++        logger.info(
++            f"Starting ToteOrderPolling '{self.stream_id}'",
++            extra={
++                "stream_id": self.stream_id,
++                "client_username": self.client.username,
++            },
++        )
++        time.sleep(5)  # wait for markets
++
++        while self.is_alive():
++            try:
++                current_orders = self.betting_client.get_bets()
++            except Exception:
++                logger.error(
++                    "ToteOrderPolling %s run error", self.stream_id, exc_info=True
++                )
++                time.sleep(SNAP_DELTA)
++                continue
++
++            self._process_current_orders(current_orders["bets"]["nodes"])
++
++            time.sleep(self.streaming_timeout)
++
++        logger.info(
++            f"Stopped ToteOrderPolling '{self.stream_id}'",
++            extra={
++                "stream_id": self.stream_id,
++                "client_username": self.client.username,
++            },
++        )
++
++    def _process_current_orders(self, current_orders: list):
++        if current_orders or self.flumine.markets.live_orders:
++            self.flumine.handler_queue.put(
++                CurrentOrdersEvent(current_orders, venue=self.VENUE)
++            )
++
++    @property
++    def stream_running(self) -> bool:
++        return True
+diff --git a/flumine/worker.py b/flumine/worker.py
+index 4552804..e9e1c28 100644
+--- a/flumine/worker.py
++++ b/flumine/worker.py
+@@ -294,13 +294,15 @@ def tote_settled_orders(context: dict, flumine) -> None:
+             except ToteAPIError:
+                 logger.exception("tote_settled_orders: get_bets() failed")
+                 continue
+-            bets = bet_response["bets"]["nodes"]
++            bets = [
++                b
++                for b in bet_response["bets"]["nodes"]
++                if b["settlement"]["status"] == "SETTLED"
++            ]
+             if bets:
+-                # todo flumine.handler_queue.put(
+-                #     events.ClearedOrdersEvent(
+-                #         bets, venue=VenueType.TOTE
+-                #     )
+-                # )
++                flumine.handler_queue.put(
++                    events.ClearedOrdersEvent(bets, venue=VenueType.TOTE)
++                )
+                 flumine.log_control(
+                     events.ClearedOrdersEvent(bets, venue=VenueType.TOTE)
+                 )
+diff --git a/tests/test_baseflumine.py b/tests/test_baseflumine.py
+index 26ebb8e..ff1e994 100644
+--- a/tests/test_baseflumine.py
++++ b/tests/test_baseflumine.py
+@@ -611,6 +611,39 @@ class BaseFlumineTest(unittest.TestCase):
+         )
+         mock_market.blotter.complete_order.assert_called_with(mock_order)
+ 
++    @mock.patch("flumine.baseflumine.utils.call_process_orders_error_handling")
++    @mock.patch("flumine.baseflumine.process_tote_current_orders")
++    def test__process_tote_current_orders(
++        self,
++        mock_process_tote_current_orders,
++        mock_call_process_orders_error_handling,
++    ):
++        mock_order = mock.Mock(complete=True)
++        mock_market = mock.Mock(closed=False)
++        mock_market.blotter.active = True
++        mock_market.blotter.strategy_orders.return_value = [mock_order]
++        mock_market.blotter.live_orders = [mock_order]
++        self.base_flumine.markets = [mock_market]
++        mock_strategy = mock.Mock()
++        self.base_flumine.strategies = [mock_strategy]
++        mock_current_orders = mock.Mock(orders=[mock_order])
++        mock_event = mock.Mock(
++            event=[mock_current_orders], venue=VenueType.TOTE, callback=None
++        )
++        self.base_flumine._process_current_orders(mock_event)
++        mock_process_tote_current_orders.assert_called_with(
++            self.base_flumine.markets,
++            self.base_flumine.strategies,
++            mock_event,
++            self.base_flumine.log_control,
++            self.base_flumine._add_market,
++        )
++        mock_market.blotter.strategy_orders.assert_called_with(mock_strategy)
++        mock_call_process_orders_error_handling.assert_called_with(
++            mock_strategy, mock_market, [mock_order]
++        )
++        mock_market.blotter.complete_order.assert_called_with(mock_order)
++
+     def test__process_custom_event(self):
+         mock_market = mock.Mock()
+         self.base_flumine.markets = [mock_market]
+@@ -838,6 +871,7 @@ class BaseFlumineTest(unittest.TestCase):
+         self.base_flumine._logging_controls = [control]
+         self.base_flumine.simulated_execution = mock.Mock()
+         self.base_flumine.betfair_execution = mock.Mock()
++        self.base_flumine.tote_execution = mock.Mock()
+         with self.base_flumine:
+             self.assertTrue(self.base_flumine._running)
+             self.mock_client.login.assert_called_with()
+@@ -848,5 +882,6 @@ class BaseFlumineTest(unittest.TestCase):
+         self.mock_client.logout.assert_called_with()
+         self.base_flumine.simulated_execution.shutdown.assert_called_with()
+         self.base_flumine.betfair_execution.shutdown.assert_called_with()
++        self.base_flumine.tote_execution.shutdown.assert_called_with()
+         control.start.assert_called_with()
+         mock_log_control.assert_called_with(mock_events.TerminationEvent(None))
+diff --git a/tests/test_clients.py b/tests/test_clients.py
+index ad33724..c36d0f7 100644
+--- a/tests/test_clients.py
++++ b/tests/test_clients.py
+@@ -154,7 +154,7 @@ class BaseClientTest(unittest.TestCase):
+         self.assertEqual(self.base_client.trading_controls, [])
+         self.assertTrue(self.base_client.order_stream)
+         self.assertIsNone(self.base_client.order_stream_conflate_ms)
+-        self.assertEqual(self.base_client.order_streaming_timeout, 0.25)
++        self.assertIsNone(self.base_client.order_streaming_timeout)
+         self.assertTrue(self.base_client.best_price_execution)
+         self.assertTrue(self.base_client.min_bet_validation)
+         self.assertFalse(self.base_client.paper_trade)
+diff --git a/tests/test_flumine.py b/tests/test_flumine.py
+index f6f5bdd..ef88325 100644
+--- a/tests/test_flumine.py
++++ b/tests/test_flumine.py
+@@ -3,7 +3,7 @@ from unittest import mock
+ 
+ from flumine import Flumine, worker
+ from flumine.events import events
+-from flumine.clients import VenueType
++from flumine.clients import VenueType, ToteClient
+ 
+ 
+ class FlumineTest(unittest.TestCase):
+@@ -126,6 +126,49 @@ class FlumineTest(unittest.TestCase):
+             ],
+         )
+ 
++    @mock.patch("flumine.worker.BackgroundWorker")
++    @mock.patch("flumine.Flumine.add_worker")
++    def test__add_default_workers_tote_client(self, mock_add_worker, mock_worker):
++        mock_client_one = mock.Mock(market_recording_mode=False)
++        mock_client_one.betting_client.session_timeout = 1200
++        mock_client_two = ToteClient()
++        # mock_client_two.betting_client.session_timeout = 600
++        self.flumine.clients = [
++            mock_client_one,
++            mock_client_two,
++        ]
++        self.flumine._add_default_workers()
++        self.assertEqual(
++            mock_worker.call_args_list,
++            [
++                mock.call(self.flumine, function=worker.keep_alive, interval=600),
++                mock.call(
++                    self.flumine,
++                    function=worker.poll_market_catalogue,
++                    interval=60,
++                    start_delay=10,
++                ),
++                mock.call(
++                    self.flumine,
++                    function=worker.poll_account_balance,
++                    interval=120,
++                    start_delay=10,
++                ),
++                mock.call(
++                    self.flumine,
++                    function=worker.poll_market_closure,
++                    interval=60,
++                    start_delay=10,
++                ),
++                mock.call(
++                    self.flumine,
++                    function=worker.tote_settled_orders,
++                    interval=60,
++                    start_delay=10,
++                ),
++            ],
++        )
++
+     def test_str(self):
+         assert str(self.flumine) == "<Flumine>"
+ 
+diff --git a/tests/test_order.py b/tests/test_order.py
+index 17253ed..73e6547 100644
+--- a/tests/test_order.py
++++ b/tests/test_order.py
+@@ -686,7 +686,7 @@ class ToteOrderTest(unittest.TestCase):
+ 
+     def test_size_matched(self):
+         self.assertEqual(self.order.size_matched, 0)
+-        mock_current_order = {"average_price_matched": 12}
++        mock_current_order = {"size_matched": 12}
+         self.order.responses.current_order = mock_current_order
+         self.assertEqual(self.order.size_matched, 12)
+ 
+diff --git a/tests/test_process.py b/tests/test_process.py
+index 59d7f8c..b5adaca 100644
+--- a/tests/test_process.py
++++ b/tests/test_process.py
+@@ -7,8 +7,8 @@ from flumine.order.order import OrderStatus, OrderTypes
+ from flumine.markets.market import Market
+ from flumine.markets.markets import Markets
+ from flumine.order.order import (
+-    BaseOrder,
+     BetfairOrder,
++    ToteOrder,
+ )
+ from flumine.order import process
+ from flumine.strategy.strategy import Strategies
+@@ -155,3 +155,48 @@ class ProcessCurrentOrdersTest(unittest.TestCase):
+         self.assertEqual(new_order.order_type.size, 2.0)
+         self.assertEqual(new_order.order_type.price, 10.0)
+         self.assertEqual(new_order.client, mock_client)
++
++    @mock.patch("flumine.order.process.process_tote_current_order")
++    def test_process_betdaq_current_orders(self, mock_process_tote_current_order):
++        mock_log_control = mock.Mock()
++        mock_add_market = mock.Mock()
++        market_book = mock.Mock()
++        markets = Markets()
++        market = Market(
++            flumine=mock.Mock(), market_id="market_id", market_book=market_book
++        )
++        markets.add_market("market_id", market)
++        strategies = Strategies()
++        cheap_hash = create_cheap_hash("strategy_name", 13)
++        trade = mock.Mock(market_id="market_id")
++        trade.strategy.name_hash = cheap_hash
++        current_order = {"id": 123}
++        tote_order = ToteOrder(trade=trade, side="BACK", order_type=mock.Mock())
++        tote_order.id = "123"
++        tote_order.complete = True
++        market.blotter["123"] = tote_order
++        event = mock.Mock(event=[current_order])
++
++        process.process_tote_current_orders(
++            markets=markets,
++            strategies=strategies,
++            event=event,
++            log_control=mock_log_control,
++            add_market=mock_add_market,
++        )
++        mock_process_tote_current_order.assert_called_with(
++            tote_order, current_order, mock_log_control
++        )
++
++    def test_process_tote_current_order_pending(self):
++        mock_order = mock.Mock(
++            bet_id=None,
++            status=OrderStatus.PENDING,
++            current_order={"status": "Unmatched"},
++            async_=True,
++        )
++        mock_current_order = {"id": 123}
++        mock_log_control = mock.Mock()
++        process.process_tote_current_order(
++            mock_order, mock_current_order, mock_log_control
++        )
+diff --git a/tests/test_streams.py b/tests/test_streams.py
+index a8cb94d..4c6b27a 100644
+--- a/tests/test_streams.py
++++ b/tests/test_streams.py
+@@ -40,6 +40,19 @@ class StreamsTest(unittest.TestCase):
+             streaming_timeout=mock_client.order_streaming_timeout,
+         )
+ 
++    @mock.patch("flumine.streams.streams.Streams.add_tote_order_polling")
++    def test_add_client_tote(self, mock_add_tote_order_polling):
++        mock_client = mock.Mock(
++            order_stream=True, paper_trade=False, order_stream_cls=None
++        )
++        mock_client.VENUE = streams.VenueType.TOTE
++        self.streams.add_client(mock_client)
++        mock_add_tote_order_polling.assert_called_with(
++            mock_client,
++            conflate_ms=mock_client.order_stream_conflate_ms,
++            streaming_timeout=mock_client.order_streaming_timeout,
++        )
++
+     @mock.patch("flumine.streams.streams.Streams.add_simulated_order_stream")
+     def test_add_client_paper_trade(self, mock_add_simulated_order_stream):
+         mock_client = mock.Mock(
+@@ -100,6 +113,20 @@ class StreamsTest(unittest.TestCase):
+             client=mock_client,
+         )
+ 
++    @mock.patch("flumine.streams.streams.ToteOrderPolling")
++    @mock.patch("flumine.streams.streams.Streams.add_stream")
++    def test_add_tote_order_polling(self, mock_add_stream, mock_order_stream_class):
++        conflate_ms = 500
++        streaming_timeout = 0.5
++        mock_client = mock.Mock()
++        self.streams.add_tote_order_polling(mock_client, conflate_ms, streaming_timeout)
++        mock_add_stream.assert_called_with(mock_order_stream_class.return_value)
++        mock_order_stream_class.assert_called_with(
++            conflate_ms=conflate_ms,
++            streaming_timeout=streaming_timeout,
++            client=mock_client,
++        )
++
+     @mock.patch("flumine.streams.streams.SimulatedOrderStream")
+     @mock.patch("flumine.streams.streams.Streams.add_stream")
+     def test_add_simulated_order_stream(self, mock_add_stream, mock_order_stream_class):
+diff --git a/tests/test_worker.py b/tests/test_worker.py
+index 380d95a..3134bb0 100644
+--- a/tests/test_worker.py
++++ b/tests/test_worker.py
+@@ -410,12 +410,20 @@ class WorkersTest(unittest.TestCase):
+     @mock.patch("flumine.worker.events")
+     def test_tote_settled_orders(self, mock_events):
+         mock_client = mock.Mock(VENUE=VenueType.TOTE)
+-        mock_bets = {"bets": {"nodes": [1, 2, 3]}}
++        mock_bets = {
++            "bets": {
++                "nodes": [
++                    {"settlement": {"status": "SETTLED"}},
++                    {"settlement": {"status": "PENDING"}},
++                    {"settlement": {"status": "PENDING"}},
++                ]
++            }
++        }
+         mock_client.betting_client.get_bets.return_value = mock_bets
+         mock_flumine = mock.Mock(clients=[mock_client])
+         worker.tote_settled_orders({}, mock_flumine)
+         mock_events.ClearedOrdersEvent.assert_called_with(
+-            [1, 2, 3],
++            [{"settlement": {"status": "SETTLED"}}],
+             venue=VenueType.TOTE,
+         )
+         mock_flumine.log_control.assert_called_with(
