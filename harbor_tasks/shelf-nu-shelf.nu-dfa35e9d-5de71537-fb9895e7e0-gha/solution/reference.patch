@@ -1,0 +1,1123 @@
+diff --git a/apps/webapp/app/components/assets/assets-index/advanced-asset-index-filters-and-sorting.tsx b/apps/webapp/app/components/assets/assets-index/advanced-asset-index-filters-and-sorting.tsx
+index 75f271093..513c708db 100644
+--- a/apps/webapp/app/components/assets/assets-index/advanced-asset-index-filters-and-sorting.tsx
++++ b/apps/webapp/app/components/assets/assets-index/advanced-asset-index-filters-and-sorting.tsx
+@@ -47,6 +47,7 @@ import {
+ import type { Filter, FilterFieldType } from "./advanced-filters/schema";
+ import { ValueField } from "./advanced-filters/value-field";
+ import { useFilterFormValidation } from "./advanced-filters/value.client.validator";
++import { isLowStockFilterOn, toggleLowStockParam } from "./low-stock-param";
+ import { SaveFilterButton } from "./saved-filter-presets";
+ import When from "../../when/when";
+ 
+@@ -126,24 +127,14 @@ function AdvancedFilter() {
+   // Reads as inactive on the model view, which renders no toggle for it, so the
+   // badge, the empty-state copy and the clear control describe the controls
+   // actually on screen for the render before the strip below lands.
+-  const lowStockActive =
+-    !isModelView && searchParams.get("lowStockOnly") === "true";
++  const lowStockActive = !isModelView && isLowStockFilterOn(searchParams);
+   const activeFilterCount = initialFilters.length + (lowStockActive ? 1 : 0);
+ 
+   function toggleLowStock() {
+     // Preserve any in-progress (unapplied) column-filter edits: skip the
+     // URL-sync effect's reset, exactly as `applyFilters` / `clearAllFilters` do.
+     isApplyingInternally.current = true;
+-    setSearchParams((prev) => {
+-      if (prev.get("lowStockOnly") === "true") {
+-        prev.delete("lowStockOnly");
+-      } else {
+-        prev.set("lowStockOnly", "true");
+-      }
+-      // Re-run pagination from the top when the filter changes.
+-      prev.delete("page");
+-      return prev;
+-    });
++    setSearchParams(toggleLowStockParam);
+   }
+ 
+   // Create a stable string from search params excluding getAll parameter
+diff --git a/apps/webapp/app/components/assets/assets-index/filters.tsx b/apps/webapp/app/components/assets/assets-index/filters.tsx
+index dc66e28a3..e79ed2ed6 100644
+--- a/apps/webapp/app/components/assets/assets-index/filters.tsx
++++ b/apps/webapp/app/components/assets/assets-index/filters.tsx
+@@ -21,6 +21,7 @@ import type { OrganizationPermissionSettings } from "~/utils/permissions/custody
+ import { resolveTeamMemberName } from "~/utils/user";
+ import { AdvancedFilteringAndSorting } from "./advanced-asset-index-filters-and-sorting";
+ import { ConfigureColumnsDropdown } from "./configure-columns-dropdown";
++import { isLowStockFilterOn, toggleLowStockParam } from "./low-stock-param";
+ import { SavedFilterPresetsControls } from "./saved-filter-presets";
+ import { AvailabilityViewToggle } from "./view-toggle";
+ 
+@@ -46,7 +47,7 @@ export function AssetIndexFilters({
+ 
+   const { modeIsSimple, modeIsAdvanced } = useAssetIndexViewState();
+   const [searchParams, setSearchParams] = useSearchParams();
+-  const lowStockActive = searchParams.get("lowStockOnly") === "true";
++  const lowStockActive = isLowStockFilterOn(searchParams);
+ 
+   const organization = useCurrentOrganization();
+   const canSeeAllCustody = userHasCustodyViewPermission({
+@@ -80,14 +81,7 @@ export function AssetIndexFilters({
+                 aria-label="Low stock only"
+                 title="Low stock only"
+                 className="shrink-0 whitespace-nowrap"
+-                onClick={() =>
+-                  setSearchParams((prev) => {
+-                    if (lowStockActive) prev.delete("lowStockOnly");
+-                    else prev.set("lowStockOnly", "true");
+-                    prev.delete("page");
+-                    return prev;
+-                  })
+-                }
++                onClick={() => setSearchParams(toggleLowStockParam)}
+               >
+                 <span className="flex items-center gap-1.5">
+                   <TriangleAlertIcon className="size-4" aria-hidden="true" />
+diff --git a/apps/webapp/app/components/assets/assets-index/low-stock-param.test.ts b/apps/webapp/app/components/assets/assets-index/low-stock-param.test.ts
+new file mode 100644
+index 000000000..defdef690
+--- /dev/null
++++ b/apps/webapp/app/components/assets/assets-index/low-stock-param.test.ts
+@@ -0,0 +1,31 @@
++import { describe, expect, it } from "vitest";
++import { isLowStockFilterOn, toggleLowStockParam } from "./low-stock-param";
++
++describe("toggleLowStockParam", () => {
++  it("turns the filter on and restarts paging, keeping other filters", () => {
++    const params = toggleLowStockParam(
++      new URLSearchParams("category=c1&page=3")
++    );
++
++    expect(params.toString()).toBe("category=c1&lowStockOnly=true");
++    expect(isLowStockFilterOn(params)).toBe(true);
++  });
++
++  it("turns the filter off and restarts paging", () => {
++    const params = toggleLowStockParam(
++      new URLSearchParams("lowStockOnly=true&page=2&tag=t1")
++    );
++
++    expect(params.toString()).toBe("tag=t1");
++    expect(isLowStockFilterOn(params)).toBe(false);
++  });
++
++  it("treats any value other than true as off", () => {
++    expect(isLowStockFilterOn(new URLSearchParams("lowStockOnly=1"))).toBe(
++      false
++    );
++    expect(
++      toggleLowStockParam(new URLSearchParams("lowStockOnly=1")).toString()
++    ).toBe("lowStockOnly=true");
++  });
++});
+diff --git a/apps/webapp/app/components/assets/assets-index/low-stock-param.ts b/apps/webapp/app/components/assets/assets-index/low-stock-param.ts
+new file mode 100644
+index 000000000..2923f4a9c
+--- /dev/null
++++ b/apps/webapp/app/components/assets/assets-index/low-stock-param.ts
+@@ -0,0 +1,39 @@
++/**
++ * The `lowStockOnly` URL param behind the "Low stock only" toggle.
++ *
++ * Both asset index modes render the toggle (the simple list in its toolbar,
++ * the advanced list inside its Filter popover) and flip the param the same
++ * way, so the low-stock link in the alert email works in either mode.
++ *
++ * @see {@link file://./filters.tsx}
++ * @see {@link file://./advanced-asset-index-filters-and-sorting.tsx}
++ */
++
++/** The URL param name. Only the value `"true"` turns the filter on. */
++export const LOW_STOCK_PARAM = "lowStockOnly";
++
++/**
++ * Whether the low-stock filter is on in these params.
++ *
++ * @param params - The current search params
++ */
++export function isLowStockFilterOn(params: URLSearchParams) {
++  return params.get(LOW_STOCK_PARAM) === "true";
++}
++
++/**
++ * Turns the low-stock filter on or off, in place, and drops `page` so the
++ * list restarts from the first page when the rows change.
++ *
++ * @param params - The search params to change (`setSearchParams`' `prev`)
++ * @returns The same params, for `setSearchParams((prev) => ...)`
++ */
++export function toggleLowStockParam(params: URLSearchParams) {
++  if (isLowStockFilterOn(params)) {
++    params.delete(LOW_STOCK_PARAM);
++  } else {
++    params.set(LOW_STOCK_PARAM, "true");
++  }
++  params.delete("page");
++  return params;
++}
+diff --git a/apps/webapp/app/emails/components/stock-level-email.tsx b/apps/webapp/app/emails/components/stock-level-email.tsx
+index 622a50f25..8e900fbd8 100644
+--- a/apps/webapp/app/emails/components/stock-level-email.tsx
++++ b/apps/webapp/app/emails/components/stock-level-email.tsx
+@@ -162,39 +162,42 @@ export function StockLevelEmail({
+             <Segments segments={content.lead} />
+           </Text>
+ 
+-          <Section
+-            style={{
+-              margin: "24px 0",
+-              backgroundColor: "#F9FAFB",
+-              borderRadius: "8px",
+-              border: "1px solid #EAECF0",
+-              padding: "8px 20px",
+-            }}
+-          >
+-            {rows.map((row, index) => (
+-              <div
+-                key={row.label}
+-                style={{
+-                  padding: "10px 0",
+-                  borderBottom:
+-                    index < rows.length - 1 ? "1px solid #EAECF0" : "none",
+-                }}
+-              >
+-                <p style={labelStyle}>{row.label}</p>
+-                <p style={valueStyle}>{row.value}</p>
+-                {row.link ? (
+-                  <p style={valueStyle}>
+-                    <Link
+-                      href={`${facts.serverUrl}${row.link.href}`}
+-                      style={{ color: emailPrimaryColor }}
+-                    >
+-                      {row.link.text}
+-                    </Link>
+-                  </p>
+-                ) : null}
+-              </div>
+-            ))}
+-          </Section>
++          {/* No facts, no panel: an empty bordered box reads as broken. */}
++          {rows.length > 0 ? (
++            <Section
++              style={{
++                margin: "24px 0",
++                backgroundColor: "#F9FAFB",
++                borderRadius: "8px",
++                border: "1px solid #EAECF0",
++                padding: "8px 20px",
++              }}
++            >
++              {rows.map((row, index) => (
++                <div
++                  key={row.label}
++                  style={{
++                    padding: "10px 0",
++                    borderBottom:
++                      index < rows.length - 1 ? "1px solid #EAECF0" : "none",
++                  }}
++                >
++                  <p style={labelStyle}>{row.label}</p>
++                  <p style={valueStyle}>{row.value}</p>
++                  {row.link ? (
++                    <p style={valueStyle}>
++                      <Link
++                        href={`${facts.serverUrl}${row.link.href}`}
++                        style={{ color: emailPrimaryColor }}
++                      >
++                        {row.link.text}
++                      </Link>
++                    </p>
++                  ) : null}
++                </div>
++              ))}
++            </Section>
++          ) : null}
+ 
+           {/* Centred so the button reads as the one action at any width. */}
+           <Section style={{ textAlign: "center", marginBottom: "24px" }}>
+@@ -271,7 +274,7 @@ export function stockLevelEmailText({
+     greeting(facts.recipient.greetingName),
+     content.heading,
+     segmentsToText(content.lead),
+-    factLines.join("\n"),
++    ...(factLines.length > 0 ? [factLines.join("\n")] : []),
+     `Open asset: ${facts.serverUrl}/assets/${facts.assetId}/overview`,
+     content.notice,
+     "The Shelf Team",
+diff --git a/apps/webapp/app/emails/low-stock-alert.test.tsx b/apps/webapp/app/emails/low-stock-alert.test.tsx
+index f7e409ac3..5ca5e353b 100644
+--- a/apps/webapp/app/emails/low-stock-alert.test.tsx
++++ b/apps/webapp/app/emails/low-stock-alert.test.tsx
+@@ -67,6 +67,23 @@ async function renderAlert(props: LowStockAlertProps) {
+ }
+ 
+ describe("low-stock alert email", () => {
++  it("leaves out the facts panel when there are no facts", async () => {
++    const { html, text } = await renderAlert(
++      alertProps({
++        movement: null,
++        placements: null,
++        inCustody: 0,
++        otherLowCount: 0,
++      })
++    );
++    // The panel's background colour appears only on the panel.
++    expect(html).not.toContain("#F9FAFB");
++    // No empty block between the lead and the asset link.
++    expect(text).toContain(
++      "Your minimum is 5 Units.\n\nOpen asset: https://app.shelf.nu/assets/asset-1/overview"
++    );
++  });
++
+   it("carries every fact in both the HTML and the plain text", async () => {
+     const { html, text, visible } = await renderAlert(alertProps());
+ 
+@@ -81,7 +98,7 @@ describe("low-stock alert email", () => {
+       "Out with people",
+       "3 Units",
+       "Also low",
+-      "1 other item is at or below its minimum",
++      "1 other item has total stock at or below its minimum",
+       "See all low-stock items",
+       "Open booking",
+       "Open asset",
+@@ -114,7 +131,7 @@ describe("low-stock alert email", () => {
+   it("footer names the recipient's address and the workspace", async () => {
+     const { text, visible } = await renderAlert(alertProps());
+     const footer =
+-      'This email was sent to sam@clearwater.test because you are an owner or admin of "Clearwater Supply". Every owner and admin of the workspace received it. To change when it fires, edit the minimum quantity on the asset.';
++      'This email was sent to sam@clearwater.test because your role in "Clearwater Supply" receives inventory alerts, and everyone with such a role received it. To change when it fires, edit the minimum quantity on the asset.';
+     expect(visible).toContain(footer);
+     expect(text).toContain(footer);
+     expect(visible).toContain(`© ${new Date().getFullYear()} Shelf.nu`);
+diff --git a/apps/webapp/app/emails/low-stock-alert.tsx b/apps/webapp/app/emails/low-stock-alert.tsx
+index faf3263f7..856608470 100644
+--- a/apps/webapp/app/emails/low-stock-alert.tsx
++++ b/apps/webapp/app/emails/low-stock-alert.tsx
+@@ -1,8 +1,9 @@
+ /**
+  * Low Stock Alert Email Template
+  *
+- * Sent to every owner and admin of a workspace when a quantity-tracked asset's
+- * available quantity crosses down to or below its minimum (`minQuantity`).
++ * Sent to every member whose role receives inventory alerts when a
++ * quantity-tracked asset's available quantity crosses down to or below its
++ * minimum (`minQuantity`).
+  * Reads "Out of stock" instead of "Low stock" when nothing is available.
+  *
+  * Tells the reader, without opening the app: what is low and how low, what took
+diff --git a/apps/webapp/app/emails/low-stock-copy.test.ts b/apps/webapp/app/emails/low-stock-copy.test.ts
+index 90941a2f3..0ac71e9ee 100644
+--- a/apps/webapp/app/emails/low-stock-copy.test.ts
++++ b/apps/webapp/app/emails/low-stock-copy.test.ts
+@@ -467,6 +467,39 @@ describe("describeStockMovement: a minimum change", () => {
+     ).toBe(`Minimum changed from 3 to 10 ${WHEN}`);
+   });
+ 
++  it("names both when one asset edit changed the quantity and the minimum", () => {
++    // updateAsset writes the adjustment row, then the event a moment later.
++    const out = movement(
++      logRow({
++        category: "ADJUSTMENT",
++        quantity: 18,
++        note: ASSET_EDIT_ADJUSTMENT_NOTE,
++      }),
++      {
++        minimumChange: minimumChange({
++          by: DANA,
++          createdAt: new Date(CREATED_AT.getTime() + 40),
++        }),
++      }
++    );
++    expect(out?.text).toBe(
++      `Quantity adjusted and minimum changed from 3 to 10 by Dana Reyes on the asset edit page ${WHEN}`
++    );
++  });
++
++  it("a minimum change well after an edit-page adjustment is its own change", () => {
++    const out = movement(
++      logRow({
++        category: "ADJUSTMENT",
++        quantity: 18,
++        note: ASSET_EDIT_ADJUSTMENT_NOTE,
++        createdAt: new Date(CREATED_AT.getTime() - 30_000),
++      }),
++      { minimumChange: minimumChange() }
++    );
++    expect(out?.text).toBe(`Minimum changed from 3 to 10 by Sam Ortiz ${WHEN}`);
++  });
++
+   it("a stale minimum change falls back to the neutral sentence", () => {
+     expect(
+       movement(null, {
+@@ -493,10 +526,8 @@ describe("describeStockMovement: stale or missing log row", () => {
+     });
+   });
+ 
+-  it("a stale row without an acting user says stock or minimum changed", () => {
+-    expect(movement(logRow(), { now: stale })).toEqual({
+-      text: "Stock or minimum was changed",
+-    });
++  it("a stale row without an acting user leaves the row out", () => {
++    expect(movement(logRow(), { now: stale })).toBeNull();
+   });
+ 
+   it("no row with an acting user names the acting user", () => {
+@@ -511,15 +542,46 @@ describe("describeStockMovement: stale or missing log row", () => {
+ });
+ 
+ describe("describePlacements", () => {
+-  it("sums manual and kit-driven rows per location, largest first", () => {
++  /** A placement row; `assetKitId` set makes it kit-driven. */
++  function placed(
++    name: string,
++    quantity: number,
++    assetKitId: string | null = null
++  ) {
++    return { quantity, assetKitId, location: { name } };
++  }
++
++  it("sums manual rows per location, largest first", () => {
+     const out = describePlacements([
+-      { quantity: 1, location: { name: "Van 3" } },
+-      { quantity: 1, location: { name: "Ogden warehouse" } },
+-      { quantity: 1, location: { name: "Ogden warehouse" } },
++      placed("Van 3", 1),
++      placed("Ogden warehouse", 1),
++      placed("Ogden warehouse", 1),
+     ]);
+     expect(record(out)).toBe("Ogden warehouse: 2, Van 3: 1");
+   });
+ 
++  it("lists kit units apart, so a location never shows more than the asset has", () => {
++    // 100 placed by hand plus a 50-unit kit slice: valid for a 100-unit asset.
++    const out = describePlacements([
++      placed("Warehouse", 100),
++      placed("Warehouse", 50, "ak-1"),
++      placed("Van 3", 5, "ak-2"),
++    ]);
++    expect(record(out)).toBe("Warehouse: 100 + 50 in kits, Van 3: 5 in kits");
++  });
++
++  it("says how many of a location's units are in custody", () => {
++    const out = describePlacements(
++      [placed("Ogden warehouse", 10), placed("Van 3", 2)],
++      [
++        { quantity: 6, location: { name: "Ogden warehouse" } },
++        // Custody from a location the asset is no longer placed at is ignored.
++        { quantity: 1, location: { name: "Old shed" } },
++      ]
++    );
++    expect(record(out)).toBe("Ogden warehouse: 10 (6 in custody), Van 3: 2");
++  });
++
+   it("says the asset is not placed when there are no rows", () => {
+     expect(record(describePlacements([]))).toBe(NOT_PLACED);
+   });
+@@ -595,13 +657,13 @@ describe("preheader", () => {
+ describe("otherLowSentence", () => {
+   it("is singular for one item", () => {
+     expect(record(otherLowSentence(1))).toBe(
+-      "1 other item is at or below its minimum"
++      "1 other item has total stock at or below its minimum"
+     );
+   });
+ 
+   it("is plural for several", () => {
+     expect(record(otherLowSentence(3))).toBe(
+-      "3 other items are at or below their minimum"
++      "3 other items have total stock at or below their minimum"
+     );
+   });
+ });
+@@ -645,7 +707,7 @@ describe("buildFactRows", () => {
+       { label: "Out with people", value: "3 Units" },
+       {
+         label: "Also low",
+-        value: "1 other item is at or below its minimum",
++        value: "1 other item has total stock at or below its minimum",
+         link: {
+           text: "See all low-stock items",
+           href: "/assets?lowStockOnly=true",
+@@ -711,7 +773,7 @@ describe("headings, leads and notices", () => {
+       })
+     );
+     expect(segmentsToText(footer)).toBe(
+-      'This email was sent to sam@clearwater.test because you are an owner or admin of "Clearwater Supply". Every owner and admin of the workspace received it. To change when it fires, edit the minimum quantity on the asset.'
++      'This email was sent to sam@clearwater.test because your role in "Clearwater Supply" receives inventory alerts, and everyone with such a role received it. To change when it fires, edit the minimum quantity on the asset.'
+     );
+   });
+ });
+diff --git a/apps/webapp/app/emails/low-stock-copy.ts b/apps/webapp/app/emails/low-stock-copy.ts
+index 030818850..d49f7b4cf 100644
+--- a/apps/webapp/app/emails/low-stock-copy.ts
++++ b/apps/webapp/app/emails/low-stock-copy.ts
+@@ -101,8 +101,22 @@ export type StockMovement = {
+   href?: string;
+ };
+ 
+-/** A placement row as `assetLocation.findMany` returns it. */
+-export type PlacementRow = { quantity: number; location: { name: string } };
++/**
++ * A placement row as `assetLocation.findMany` returns it. `assetKitId` set
++ * means a kit-driven row: units of a kit slice placed at the kit's location.
++ */
++export type PlacementRow = {
++  quantity: number;
++  assetKitId: string | null;
++  location: { name: string };
++};
++
++/**
++ * Operator custody taken from a location (`Custody.locationId` set,
++ * `kitCustodyId` null), as `custody.findMany` returns it. Custody never
++ * changes a placement's count, so these units are still part of it.
++ */
++export type CustodySourceRow = { quantity: number; location: { name: string } };
+ 
+ /**
+  * The order of the parts of a combined sentence: what took stock away first,
+@@ -363,18 +377,63 @@ export function isFreshMovement(
+   );
+ }
+ 
++/**
++ * The sentence for one save of the asset edit form that changed both the
++ * quantity and the minimum. `updateAsset` writes the adjustment row first and
++ * the minimum-change event after it, so on its own the event would win as the
++ * newest record and the sentence would leave out the stock change.
++ *
++ * Matches only that shape: a single fresh adjustment carrying
++ * {@link ASSET_EDIT_ADJUSTMENT_NOTE}, and a fresh minimum change no more than
++ * {@link MOVEMENT_GROUP_WINDOW_MS} after it.
++ *
++ * @returns The combined sentence, or null when the records are not one edit
++ */
++function describeEditOfBoth(
++  latest: StockMovementLog[],
++  minimumChange: MinimumChange | null,
++  prefs: ResolvedFormatPrefs,
++  now: Date
++): StockMovement | null {
++  const [log] = latest;
++  if (
++    latest.length !== 1 ||
++    log.category !== "ADJUSTMENT" ||
++    log.note !== ASSET_EDIT_ADJUSTMENT_NOTE ||
++    !isFreshMovement(log, now) ||
++    !isFreshMovement(minimumChange, now)
++  ) {
++    return null;
++  }
++  const gap = minimumChange.createdAt.getTime() - log.createdAt.getTime();
++  if (gap < 0 || gap > MOVEMENT_GROUP_WINDOW_MS) {
++    return null;
++  }
++  const minimum =
++    minimumChange.from === null
++      ? `minimum set to ${minimumChange.to}`
++      : `minimum changed from ${minimumChange.from} to ${minimumChange.to}`;
++  return {
++    text: `Quantity adjusted and ${minimum}${byName(
++      resolveUserDisplayName(log.performedBy)
++    )} on the asset edit page${onDateAtTime(log.createdAt, prefs)}`,
++  };
++}
++
+ /**
+  * Builds the "What happened" sentence.
+  *
+  * Two records can explain the change, each only while it is fresh (see
+  * {@link MOVEMENT_FRESHNESS_MS}): the newest operation in the log, whose rows
+  * {@link pickLatestMovement} picks, and the newest minimum change, which writes
+- * no log row. When both are fresh the newer one wins.
++ * no log row. When both are fresh the newer one wins, except when one asset
++ * edit changed both: then the sentence names both (see
++ * {@link describeEditOfBoth}).
+  *
+- * With neither, the mail falls back to naming whoever made the change. That
+- * sentence must stay true whatever the trigger was, so it says "stock or
+- * minimum", never "quantity". With neither a record nor an acting user there
+- * is nothing true to say, so the row is left out.
++ * With no fresh record, the mail falls back to naming whoever made the change.
++ * That sentence must stay true whatever the trigger was, so it says "stock or
++ * minimum", never "quantity". With no fresh record and no acting user there is
++ * nothing true to say, so the row is left out, even when older records exist.
+  *
+  * @param params.logs - The asset's newest `ConsumptionLog` rows, newest first
+  * @param params.minimumChange - The asset's newest minimum change, or null
+@@ -401,6 +460,10 @@ export function describeStockMovement({
+ }): StockMovement | null {
+   const latest = pickLatestMovement(logs);
+   const logIsFresh = isFreshMovement(latest[0], now);
++  const editedTogether = describeEditOfBoth(latest, minimumChange, prefs, now);
++  if (editedTogether) {
++    return editedTogether;
++  }
+   if (
+     isFreshMovement(minimumChange, now) &&
+     (!logIsFresh ||
+@@ -423,7 +486,7 @@ export function describeStockMovement({
+       prefs
+     );
+   }
+-  if (logs.length === 0 && !actingUser) {
++  if (!actingUser) {
+     return null;
+   }
+   return {
+@@ -434,30 +497,80 @@ export function describeStockMovement({
+ }
+ 
+ /**
+- * Builds the "Where it is" value: every placement of the asset, manual and
+- * kit-driven alike, summed per location name, largest first.
++ * Builds the "Where it is" value: every location the asset is placed at,
++ * largest first, with the same split the asset and location pages show.
++ *
++ * - Manual placements are summed per location. Units taken into custody from
++ *   that location stay in its count (custody never moves a placement), so the
++ *   value says how many of them are in custody: `"Ogden warehouse: 10 (6 in
++ *   custody)"`.
++ * - Kit-driven placements are listed apart (`"+ 5 in kits"`), never added to
++ *   the manual count. The two axes are bounded separately, so 100 placed by
++ *   hand plus a 50-unit kit slice is valid for a 100-unit asset, and a sum
++ *   would print more units than the asset has.
+  *
+  * @param rows - The asset's `AssetLocation` rows with their location name
+- * @returns `"Ogden warehouse: 2, Van 3: 1"`, or {@link NOT_PLACED}
++ * @param custody - Operator custody per source location; omit when unknown
++ * @returns `"Ogden warehouse: 10 (6 in custody), Van 3: 1 + 5 in kits"`, or
++ *   {@link NOT_PLACED}
+  */
+-export function describePlacements(rows: PlacementRow[]) {
++export function describePlacements(
++  rows: PlacementRow[],
++  custody: CustodySourceRow[] = []
++) {
+   // Location names are unique per workspace, case-insensitively (the
+-  // `Location_name_organizationId_key` index), so a name sums only the manual
+-  // and kit-driven rows of one location, never two locations.
+-  const totals = new Map<string, number>();
++  // `Location_name_organizationId_key` index), so a name keys one location.
++  const totals = new Map<
++    string,
++    { manual: number; kits: number; inCustody: number }
++  >();
++  const entry = (name: string) => {
++    let found = totals.get(name);
++    if (!found) {
++      found = { manual: 0, kits: 0, inCustody: 0 };
++      totals.set(name, found);
++    }
++    return found;
++  };
+   for (const row of rows) {
+-    const name = row.location.name;
+-    totals.set(name, (totals.get(name) ?? 0) + row.quantity);
++    const found = entry(row.location.name);
++    if (row.assetKitId) {
++      found.kits += row.quantity;
++    } else {
++      found.manual += row.quantity;
++    }
++  }
++  for (const row of custody) {
++    // Custody only annotates a location the asset is placed at.
++    const found = totals.get(row.location.name);
++    if (found) {
++      found.inCustody += row.quantity;
++    }
+   }
+   const placed = [...totals.entries()]
+-    .filter(([, qty]) => qty > 0)
+-    .sort(([aName, aQty], [bName, bQty]) =>
+-      bQty === aQty ? aName.localeCompare(bName) : bQty - aQty
+-    );
++    .filter(([, t]) => t.manual > 0 || t.kits > 0)
++    .sort(([aName, a], [bName, b]) => {
++      const diff = b.manual + b.kits - (a.manual + a.kits);
++      return diff === 0 ? aName.localeCompare(bName) : diff;
++    });
+   if (placed.length === 0) {
+     return NOT_PLACED;
+   }
+-  return placed.map(([name, qty]) => `${name}: ${qty}`).join(", ");
++  return placed
++    .map(([name, t]) => {
++      const parts: string[] = [];
++      if (t.manual > 0) {
++        const held = Math.min(t.inCustody, t.manual);
++        parts.push(
++          held > 0 ? `${t.manual} (${held} in custody)` : `${t.manual}`
++        );
++      }
++      if (t.kits > 0) {
++        parts.push(`${t.kits} in kits`);
++      }
++      return `${name}: ${parts.join(" + ")}`;
++    })
++    .join(", ");
+ }
+ 
+ /**
+@@ -526,12 +639,18 @@ export function preheader({
+ /**
+  * The "Also low" sentence.
+  *
+- * @param n - How many OTHER assets in the workspace are at or below their minimum
++ * Says "total stock" because the count and the list it links to
++ * ({@link LOW_STOCK_LIST_PATH}) compare `Asset.quantity` to the minimum,
++ * ignoring custody, while the alert itself fires on available units. An item
++ * low only because of custody is therefore not in the count.
++ *
++ * @param n - How many OTHER assets in the workspace have total stock at or
++ *   below their minimum
+  */
+ export function otherLowSentence(n: number) {
+   return n === 1
+-    ? "1 other item is at or below its minimum"
+-    : `${n} other items are at or below their minimum`;
++    ? "1 other item has total stock at or below its minimum"
++    : `${n} other items have total stock at or below their minimum`;
+ }
+ 
+ /**
+@@ -689,8 +808,10 @@ export function greeting(greetingName: string) {
+ }
+ 
+ /**
+- * The "why did I get this" footer. Every owner and admin receives the mail, so
+- * it says so, and it names the one setting that controls it.
++ * The "why did I get this" footer. Recipients are every member whose role
++ * receives inventory alerts (`notifications.inventoryAlerts` in
++ * `@shelf/permissions`), so it names that reason rather than the roles, and
++ * it names the one setting that controls when the mail fires.
+  *
+  * @param params.email - The address this copy was sent to
+  * @param params.organizationName - The workspace name (bold in HTML)
+@@ -704,11 +825,11 @@ export function recipientFooter({
+ }): CopySegment[] {
+   return [
+     {
+-      text: `This email was sent to ${email} because you are an owner or admin of `,
++      text: `This email was sent to ${email} because your role in `,
+     },
+     { text: `"${organizationName}"`, bold: true },
+     {
+-      text: ". Every owner and admin of the workspace received it. To change when it fires, edit the minimum quantity on the asset.",
++      text: " receives inventory alerts, and everyone with such a role received it. To change when it fires, edit the minimum quantity on the asset.",
+     },
+   ];
+ }
+diff --git a/apps/webapp/app/emails/low-stock-recovered.test.tsx b/apps/webapp/app/emails/low-stock-recovered.test.tsx
+index b8e8ac69d..fff81b8e3 100644
+--- a/apps/webapp/app/emails/low-stock-recovered.test.tsx
++++ b/apps/webapp/app/emails/low-stock-recovered.test.tsx
+@@ -81,7 +81,7 @@ describe("back-in-stock email", () => {
+       "Where it is",
+       "Ogden warehouse: 14",
+       "Also low",
+-      "2 other items are at or below their minimum",
++      "2 other items have total stock at or below their minimum",
+       "See all low-stock items",
+       "Open asset",
+       "No action needed.",
+@@ -111,7 +111,7 @@ describe("back-in-stock email", () => {
+   it("footer names the recipient's address and the workspace", async () => {
+     const { text, visible } = await renderRecovered(recoveredProps());
+     const footer =
+-      'This email was sent to sam@clearwater.test because you are an owner or admin of "Clearwater Supply". Every owner and admin of the workspace received it. To change when it fires, edit the minimum quantity on the asset.';
++      'This email was sent to sam@clearwater.test because your role in "Clearwater Supply" receives inventory alerts, and everyone with such a role received it. To change when it fires, edit the minimum quantity on the asset.';
+     expect(visible).toContain(footer);
+     expect(text).toContain(footer);
+   });
+diff --git a/apps/webapp/app/emails/low-stock-recovered.tsx b/apps/webapp/app/emails/low-stock-recovered.tsx
+index 7b81393fa..f2e92da27 100644
+--- a/apps/webapp/app/emails/low-stock-recovered.tsx
++++ b/apps/webapp/app/emails/low-stock-recovered.tsx
+@@ -1,9 +1,9 @@
+ /**
+  * Low Stock Recovered Email Template
+  *
+- * Sent to every owner and admin of a workspace when a quantity-tracked asset
+- * that was alerted as low climbs back above its minimum (`minQuantity`). It
+- * closes the episode the low-stock alert opened, so it carries the same facts:
++ * Sent to every member whose role receives inventory alerts when a
++ * quantity-tracked asset that was alerted as low climbs back above its minimum
++ * (`minQuantity`). It closes the episode the low-stock alert opened, so it carries the same facts:
+  * what brought the stock back, where it sits, and what else is still low.
+  *
+  * The body is shared with the low-stock alert; this file supplies only the
+diff --git a/apps/webapp/app/modules/asset/data.server.ts b/apps/webapp/app/modules/asset/data.server.ts
+index 9d4043963..c0d6d1e85 100644
+--- a/apps/webapp/app/modules/asset/data.server.ts
++++ b/apps/webapp/app/modules/asset/data.server.ts
+@@ -312,6 +312,8 @@ export async function simpleModeLoader({
+       // custody rule for every restricted role.
+       canSeeAllCustody,
+       honorArchivedView,
++      // The simple index renders the "Low stock only" toggle.
++      honorLowStockFilter: true,
+       filters,
+       extraInclude:
+         view === "availability"
+diff --git a/apps/webapp/app/modules/asset/paginated-assets-low-stock-filter.server.test.ts b/apps/webapp/app/modules/asset/paginated-assets-low-stock-filter.server.test.ts
+new file mode 100644
+index 000000000..08267f6c8
+--- /dev/null
++++ b/apps/webapp/app/modules/asset/paginated-assets-low-stock-filter.server.test.ts
+@@ -0,0 +1,86 @@
++/**
++ * Low-stock filter in the simple-mode list loader.
++ *
++ * `getPaginatedAndFilterableAssets` serves the asset index and every picker
++ * and secondary list. Only the asset index renders the "Low stock only"
++ * toggle, so only a caller passing `honorLowStockFilter` narrows the list on
++ * `?lowStockOnly=true`. Anywhere else the param would hide assets behind a
++ * filter nobody can see or clear.
++ *
++ * @see {@link file://./service.server.ts}
++ * @see {@link file://./data.server.ts} - the asset index caller
++ */
++import { beforeEach, describe, expect, it, vi } from "vitest";
++import { db } from "~/database/db.server";
++import type * as TeamMemberService from "~/modules/team-member/service.server";
++import type * as CookiesServer from "~/utils/cookies.server";
++import { getPaginatedAndFilterableAssets } from "./service.server";
++import { buildLowStockWhere } from "./utils.server";
++
++// why: the loader fans out to category, tag, location, asset model and asset
++// queries. Every model method answers empty, and the test reads back the
++// arguments the asset query was called with.
++vi.mock("~/database/db.server", () => {
++  const model = () => ({
++    findMany: vi.fn().mockResolvedValue([]),
++    count: vi.fn().mockResolvedValue(0),
++  });
++  return {
++    db: {
++      // The column reference buildLowStockWhere compares quantity to.
++      asset: { ...model(), fields: { minQuantity: "Asset.minQuantity" } },
++      category: model(),
++      tag: model(),
++      location: model(),
++      assetModel: model(),
++    },
++  };
++});
++
++// why: the custodian filter seed and its scoping are covered by their own
++// tests; here they only have to answer without a team-member fixture.
++vi.mock("~/modules/team-member/service.server", async (importOriginal) => ({
++  ...(await importOriginal<typeof TeamMemberService>()),
++  scopeCustodianFilterIds: vi.fn().mockResolvedValue([]),
++  getTeamMemberForCustodianFilter: vi.fn().mockResolvedValue({}),
++}));
++
++// why: the per-page cookie needs a signed session cookie, which this test does
++// not exercise.
++vi.mock("~/utils/cookies.server", async (importOriginal) => ({
++  ...(await importOriginal<typeof CookiesServer>()),
++  updateCookieWithPerPage: vi.fn().mockResolvedValue({ perPage: 20 }),
++}));
++
++/** Loads a list whose URL carries `?lowStockOnly=true`. */
++function load(honorLowStockFilter?: boolean) {
++  return getPaginatedAndFilterableAssets({
++    request: new Request("https://shelf.test/assets?lowStockOnly=true"),
++    organizationId: "org-1",
++    canSeeAllCustody: true,
++    honorLowStockFilter,
++  });
++}
++
++/** The `AND` clauses of the asset list query. */
++function assetAndClauses() {
++  return vi.mocked(db.asset.findMany).mock.calls[0][0]!.where!.AND;
++}
++
++describe("getPaginatedAndFilterableAssets low-stock filter", () => {
++  beforeEach(() => {
++    vi.clearAllMocks();
++  });
++
++  it("narrows to low-stock items when the caller renders the toggle", async () => {
++    await load(true);
++
++    expect(assetAndClauses()).toEqual([buildLowStockWhere()]);
++  });
++
++  it("ignores the param for a caller without the toggle", async () => {
++    await load();
++
++    expect(assetAndClauses()).toBeUndefined();
++  });
++});
+diff --git a/apps/webapp/app/modules/asset/service.server.test.ts b/apps/webapp/app/modules/asset/service.server.test.ts
+index 769293779..61f2c5432 100644
+--- a/apps/webapp/app/modules/asset/service.server.test.ts
++++ b/apps/webapp/app/modules/asset/service.server.test.ts
+@@ -33,6 +33,7 @@ import { getQr } from "~/modules/qr/service.server";
+ import { ShelfError } from "~/utils/error";
+ import { createSignedUrl } from "~/utils/storage.server";
+ import { resolveAssetIdsForBulkOperation } from "./bulk-operations-helper.server";
++import { bookableListScopeWhere } from "./list-scope.server";
+ import {
+   ASSET_SEARCH_CEILING_MESSAGE,
+   MAX_MATCHED_ASSET_SEARCH_IDS,
+@@ -72,6 +73,7 @@ import {
+   updateAsset,
+   uploadDuplicateAssetMainImage,
+ } from "./service.server";
++import { buildLowStockWhere } from "./utils.server";
+ 
+ // why: isolating asset service logic from actual database operations
+ vitest.mock("~/database/db.server", () => ({
+@@ -94,6 +96,8 @@ vitest.mock("~/database/db.server", () => ({
+       // test that needs the create to SUCCEED (rather than reject at a guard)
+       // has something to resolve.
+       create: vitest.fn().mockResolvedValue({ id: "asset-new" }),
++      // why: buildLowStockWhere compares quantity to this column reference.
++      fields: { minQuantity: "Asset.minQuantity" },
+       findFirst: vitest.fn().mockResolvedValue(null),
+       findMany: vitest.fn().mockResolvedValue([]),
+       findUnique: vitest.fn().mockResolvedValue(null),
+@@ -5973,6 +5977,44 @@ describe("placeUnplacedUnits", () => {
+   });
+ });
+ 
++describe("getAssets low-stock filter", () => {
++  const findManyMock = vi.mocked(db.asset.findMany);
++
++  beforeEach(() => {
++    findManyMock.mockReset().mockResolvedValue([]);
++  });
++
++  const base = {
++    organizationId: "org_1",
++    page: 1,
++    perPage: 20,
++    orderBy: "createdAt" as const,
++    orderDirection: "desc" as const,
++  };
++  const scope = { holderUserId: "user_1" };
++
++  it("keeps the bookable scope when the low-stock filter is on", async () => {
++    await getAssets({ ...base, bookableScope: scope, lowStockOnly: true });
++    // why: findMany's args are typed optional; this path always passes them.
++    const where = findManyMock.mock.calls[0][0]!.where!;
++    expect(where.AND).toEqual([
++      bookableListScopeWhere(scope),
++      buildLowStockWhere(),
++    ]);
++  });
++
++  it("adds only the low-stock clause when the list is not scoped", async () => {
++    await getAssets({ ...base, lowStockOnly: true });
++    const where = findManyMock.mock.calls[0][0]!.where!;
++    expect(where.AND).toEqual([buildLowStockWhere()]);
++  });
++
++  it("adds no clause when the filter is off", async () => {
++    await getAssets(base);
++    expect(findManyMock.mock.calls[0][0]!.where!.AND).toBeUndefined();
++  });
++});
++
+ describe("getAssets search via UNION", () => {
+   const findManyMock = vi.mocked(db.asset.findMany);
+   const countMock = vi.mocked(db.asset.count);
+diff --git a/apps/webapp/app/modules/asset/service.server.ts b/apps/webapp/app/modules/asset/service.server.ts
+index 551e4b1a5..b8964199c 100644
+--- a/apps/webapp/app/modules/asset/service.server.ts
++++ b/apps/webapp/app/modules/asset/service.server.ts
+@@ -5754,6 +5754,7 @@ export async function getPaginatedAndFilterableAssets({
+   userId,
+   locationIdsOverride,
+   honorArchivedView = false,
++  honorLowStockFilter = false,
+ }: {
+   request: LoaderFunctionArgs["request"];
+   organizationId: Organization["id"];
+@@ -5793,6 +5794,12 @@ export async function getPaginatedAndFilterableAssets({
+    * member without the grant, gets active assets whatever the URL says.
+    */
+   honorArchivedView?: boolean;
++  /**
++   * Honour the `?lowStockOnly=true` param. Off by default: only the asset
++   * index renders the toggle that clears it, so a picker or another list
++   * never narrows to low-stock items on a param it cannot show.
++   */
++  honorLowStockFilter?: boolean;
+ }) {
+   const currentFilterParams = new URLSearchParams(filters || "");
+   const searchParams = filters
+@@ -5900,7 +5907,8 @@ export async function getPaginatedAndFilterableAssets({
+         archivedFilter: honorArchivedView
+           ? getArchivedFilterFromParams(searchParams)
+           : "active",
+-        lowStockOnly: searchParams.get("lowStockOnly") === "true",
++        lowStockOnly:
++          honorLowStockFilter && searchParams.get("lowStockOnly") === "true",
+       }),
+     ]);
+ 
+diff --git a/apps/webapp/app/modules/consumption-log/low-stock.server.test.ts b/apps/webapp/app/modules/consumption-log/low-stock.server.test.ts
+index 9a12746a8..8ee2027f4 100644
+--- a/apps/webapp/app/modules/consumption-log/low-stock.server.test.ts
++++ b/apps/webapp/app/modules/consumption-log/low-stock.server.test.ts
+@@ -70,7 +70,7 @@ vitest.mock("~/database/db.server", () => ({
+       // The column reference the low-stock predicate compares quantity to.
+       fields: { minQuantity: "Asset.minQuantity" },
+     },
+-    custody: { aggregate: vitest.fn() },
++    custody: { aggregate: vitest.fn(), findMany: vitest.fn() },
+     organization: { findUnique: vitest.fn() },
+     consumptionLog: { findFirst: vitest.fn(), findMany: vitest.fn() },
+     assetLocation: { findMany: vitest.fn() },
+@@ -90,6 +90,7 @@ const assetUpdateMock = db.asset.update as ReturnType<typeof vitest.fn>;
+ const custodyAggregateMock = db.custody.aggregate as ReturnType<
+   typeof vitest.fn
+ >;
++const custodyFindManyMock = db.custody.findMany as ReturnType<typeof vitest.fn>;
+ const assetCountMock = db.asset.count as ReturnType<typeof vitest.fn>;
+ const orgFindUniqueMock = db.organization.findUnique as ReturnType<
+   typeof vitest.fn
+@@ -141,6 +142,7 @@ beforeEach(() => {
+   assetUpdateMock.mockResolvedValue({});
+   assetCountMock.mockResolvedValue(0);
+   custodyAggregateMock.mockResolvedValue({ _sum: { quantity: 0 } });
++  custodyFindManyMock.mockResolvedValue([]);
+   orgFindUniqueMock.mockResolvedValue({
+     name: "Acme",
+     customEmailFooter: null,
+@@ -680,9 +682,15 @@ describe("checkAndNotifyLowStock: the facts each copy is rendered from", () => {
+       customEmailFooter: "Clearwater Supply, 12 Harbor Road",
+     });
+     placementsMock.mockResolvedValue([
+-      { quantity: 1, location: { name: "Ogden warehouse" } },
+-      { quantity: 1, location: { name: "Ogden warehouse" } },
+-      { quantity: 1, location: { name: "Van 3" } },
++      { quantity: 1, assetKitId: null, location: { name: "Ogden warehouse" } },
++      { quantity: 1, assetKitId: null, location: { name: "Ogden warehouse" } },
++      { quantity: 1, assetKitId: null, location: { name: "Van 3" } },
++      { quantity: 4, assetKitId: "ak-1", location: { name: "Van 3" } },
++    ]);
++    // 2 of the 3 custody units were taken from Ogden; 1 has no source.
++    custodyFindManyMock.mockResolvedValue([
++      { quantity: 2, location: { name: "Ogden warehouse" } },
++      { quantity: 1, location: null },
+     ]);
+     assetCountMock.mockResolvedValue(1);
+     logsAre([consumeRow]);
+@@ -701,7 +709,7 @@ describe("checkAndNotifyLowStock: the facts each copy is rendered from", () => {
+       unitOfMeasure: "boards",
+       organizationName: "Clearwater Supply",
+       customEmailFooter: "Clearwater Supply, 12 Harbor Road",
+-      placements: "Ogden warehouse: 2, Van 3: 1",
++      placements: "Van 3: 1 + 4 in kits, Ogden warehouse: 2 (2 in custody)",
+       inCustody: 3,
+       otherLowCount: 1,
+     });
+@@ -712,17 +720,27 @@ describe("checkAndNotifyLowStock: the facts each copy is rendered from", () => {
+       where: {
+         organizationId: ORG_ID,
+         id: { not: ASSET_ID },
++        archivedAt: null,
+         type: "QUANTITY_TRACKED",
+         minQuantity: { not: null },
+         quantity: { lte: "Asset.minQuantity" },
+       },
+     });
+-    // Placements are org-scoped.
++    // Placements and custody sources are org-scoped.
+     expect(placementsMock).toHaveBeenCalledWith(
+       expect.objectContaining({
+         where: { assetId: ASSET_ID, organizationId: ORG_ID },
+       })
+     );
++    expect(custodyFindManyMock).toHaveBeenCalledWith(
++      expect.objectContaining({
++        where: {
++          assetId: ASSET_ID,
++          kitCustodyId: null,
++          location: { is: { organizationId: ORG_ID } },
++        },
++      })
++    );
+     // A fresh log row explains the change, so the acting user is not loaded.
+     expect(userFindUniqueMock).not.toHaveBeenCalled();
+     // A row with neither booking nor custodian stands alone: no second read.
+@@ -984,7 +1002,7 @@ describe("checkAndNotifyLowStock: the facts each copy is rendered from", () => {
+     );
+     logsAre([{ ...consumeRow, category: "RESTOCK", quantity: 12 }]);
+     placementsMock.mockResolvedValue([
+-      { quantity: 14, location: { name: "Ogden warehouse" } },
++      { quantity: 14, assetKitId: null, location: { name: "Ogden warehouse" } },
+     ]);
+     assetCountMock.mockResolvedValue(2);
+ 
+diff --git a/apps/webapp/app/modules/consumption-log/low-stock.server.ts b/apps/webapp/app/modules/consumption-log/low-stock.server.ts
+index adf1c39fa..f8a0df8f3 100644
+--- a/apps/webapp/app/modules/consumption-log/low-stock.server.ts
++++ b/apps/webapp/app/modules/consumption-log/low-stock.server.ts
+@@ -276,6 +276,7 @@ async function sendLowStockEmails({
+       recipients,
+       logRows,
+       placementRows,
++      custodySourceRows,
+       otherLowCount,
+       minimumEvent,
+     ] = await Promise.all([
+@@ -296,11 +297,30 @@ async function sendLowStockEmails({
+         () =>
+           db.assetLocation.findMany({
+             where: { assetId, organizationId },
+-            select: { quantity: true, location: { select: { name: true } } },
++            select: {
++              quantity: true,
++              assetKitId: true,
++              location: { select: { name: true } },
++            },
+           }),
+         "placements",
+         ids
+       ),
++      optionalRead(
++        () =>
++          db.custody.findMany({
++            // Operator custody taken from a location; kit custody holds kit
++            // slice units, which never come off a manual placement.
++            where: {
++              assetId,
++              kitCustodyId: null,
++              location: { is: { organizationId } },
++            },
++            select: { quantity: true, location: { select: { name: true } } },
++          }),
++        "custody per source location",
++        ids
++      ),
+       optionalRead(
+         () =>
+           db.asset.count({
+@@ -362,7 +382,16 @@ async function sendLowStockEmails({
+ 
+     const organizationName = org?.name ?? "your organization";
+     /** A failed read is unknown, not "not placed": the row is left out. */
+-    const placements = placementRows ? describePlacements(placementRows) : null;
++    const placements = placementRows
++      ? describePlacements(
++          placementRows,
++          (custodySourceRows ?? []).flatMap((row) =>
++            row.location
++              ? [{ quantity: row.quantity, location: row.location }]
++              : []
++          )
++        )
++      : null;
+     const numbers = { assetTitle, available, minQuantity, unitOfMeasure };
+     const subject =
+       variant === "alert"
