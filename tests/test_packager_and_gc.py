@@ -112,6 +112,52 @@ class HarborEvaluationTest(unittest.TestCase):
             self.assertEqual(rm_calls, [["docker", "rm", "-f", "cid_old", "cid_exited"]])
             self.assertTrue(any(c[:3] == ["docker", "network", "prune"] for c in calls))
 
+    def test_cleanup_orphaned_containers_never_reaps_other_users_harbor_task_containers(self):
+        from subprocess import CompletedProcess
+        from cwci import gc as cwci_gc
+        with TemporaryDirectory() as tmp:
+            fake_store = Path(tmp) / "cwci-state" / "harbor-intake"
+            (fake_store / "campaign-100" / "tasks" / "our-repo-gha").mkdir(parents=True)
+            jobs = fake_store / "jobs"
+            (jobs / "nop").mkdir(parents=True)
+            ps_out = "\n".join([
+                "cid_colleague_main\tglm-base-2f766fab436559ca__env-main-1\tUp 5 minutes",
+                "cid_colleague_egress\tglm-base-2f766fab436559ca__env-egress-1\tUp 5 minutes",
+                "cid_ours_stale\tour-repo-gha__trial999__env-main-1\tUp 10 minutes",
+            ])
+            calls = []
+            def fake_run(cmd, **kwargs):
+                calls.append(cmd)
+                if cmd[:2] == ["docker", "ps"]:
+                    return CompletedProcess(cmd, 0, ps_out, "")
+                if cmd[:2] == ["docker", "inspect"]:
+                    cid = cmd[-1]
+                    fmt = cmd[3] if len(cmd) > 3 else ""
+                    if "Mounts" in fmt:
+                        if "colleague" in cid:
+                            return CompletedProcess(
+                                cmd, 0,
+                                '[{"Source":"/home/colleague/harbor_jobs/glm-base-2f766fab436559ca"}]\t{"com.docker.compose.project.working_dir":"/home/colleague/tasks/glm-base"}\n',
+                                "",
+                            )
+                        return CompletedProcess(
+                            cmd, 0,
+                            f'[{{"Source":"{fake_store}/jobs"}}]\t{{"com.docker.compose.project.working_dir":"{fake_store}/campaign-100/tasks/our-repo-gha"}}\n',
+                            "",
+                        )
+                    return CompletedProcess(cmd, 0, "2020-01-01T00:00:00Z\n", "")
+                return CompletedProcess(cmd, 0, "", "")
+            with patch.object(queue, "STORE", fake_store), patch.object(queue.subprocess, "run", side_effect=fake_run):
+                reaped = queue.cleanup_orphaned_containers({(jobs, "nop")}, grace_sec=180)
+            self.assertEqual(reaped, ["cid_ours_stale"])
+            self.assertIn("glm-base-2f766fab436559ca", queue._extract_harbor_cli_prefixes(["/usr/bin/harbor", "task", "start", "-p", "/home/u/glm-base-2f766fab436559ca"]))
+            self.assertIn("glm-task-2", queue._extract_harbor_cli_prefixes(["harbor", "tasks", "-t", "glm-task-2"]))
+
+            fake_proc = Path(tmp) / "fake_proc"
+            (fake_proc / "9999").mkdir(parents=True)
+            (fake_proc / "9999" / "cmdline").write_bytes(b"/usr/local/bin/harbor\0task\0-p\0/home/other/glm-base-2f766fab436559ca\0")
+            self.assertIn("glm-base-2f766fab436559ca", cwci_gc.live_proc_harbor_prefixes(fake_proc))
+
 
 # === [test_pr_backport_fixes.py] ===
 import unittest

@@ -59,30 +59,42 @@ def _parse_iso_age(raw: str, now: float | None = None) -> float:
 
 
 def live_proc_harbor_prefixes(proc: Path = Path("/proc")) -> set[str]:
-    """Collect task/trial prefixes for ALL live `harbor run` processes (including external benchmark runs)."""
+    """Collect task/trial prefixes for ALL live `harbor run|task|tasks` processes across all host users."""
     prefixes: set[str] = set()
-    uid = os.getuid()
     for entry in proc.iterdir() if proc.is_dir() else ():
         if not entry.name.isdecimal():
             continue
         try:
-            if entry.stat().st_uid != uid:
-                continue
             argv = os.fsdecode((entry / "cmdline").read_bytes()).split("\0")
         except OSError:
             continue
-        if not any(Path(a).name == "harbor" and argv[i + 1 : i + 2] == ["run"] for i, a in enumerate(argv[:4])):
+        if not any(
+            Path(a).name == "harbor" and argv[i + 1 : i + 2] in (["run"], ["task"], ["tasks"])
+            for i, a in enumerate(argv[:4])
+            if a
+        ):
             continue
-        for idx, arg in enumerate(argv[:-1]):
-            if arg in ("-p", "--path") and argv[idx + 1]:
-                prefixes.add(Path(argv[idx + 1]).name.lower())
-            elif arg in ("-o", "--output-dir", "--jobs-dir") and argv[idx + 1]:
-                out_p = Path(argv[idx + 1])
+        for idx, arg in enumerate(argv):
+            if not arg:
+                continue
+            nxt = argv[idx + 1] if idx + 1 < len(argv) else ""
+            if arg in ("-p", "--path", "-t", "--task-id", "--task", "--trial-name") and nxt:
+                prefixes.add(Path(nxt).name.lower())
+            elif arg.startswith(("--path=", "--task-id=", "--task=", "--trial-name=")):
+                val = arg.split("=", 1)[1]
+                if val:
+                    prefixes.add(Path(val).name.lower())
+            elif arg in ("-o", "--output-dir", "--jobs-dir") and nxt:
+                out_p = Path(nxt)
+                prefixes.add(out_p.name.lower())
                 if out_p.is_dir():
-                    for sub in out_p.rglob("*"):
-                        if sub.is_dir() and "__" in sub.name:
-                            prefixes.add(sub.name.lower())
-    return prefixes
+                    try:
+                        for sub in out_p.rglob("*"):
+                            if sub.is_dir() and "__" in sub.name:
+                                prefixes.add(sub.name.lower())
+                    except OSError:
+                        pass
+    return {p for p in prefixes if p}
 
 
 def live_proc_cwci_rec_names(proc: Path = Path("/proc")) -> set[str]:
@@ -205,8 +217,14 @@ def reap_containers(
             or "__verifier__" in image
         )
 
-        owned_trial = any(lname.startswith(task + "__") for task in task_names)
-        owned_mount = any(Path(src).is_relative_to(state_dir) for src in mount_srcs)
+        compose_paths = [
+            str(labels.get(k) or "")
+            for k in ("com.docker.compose.project.working_dir", "com.docker.compose.project.config_files", "cwci.fast_eval_jobs")
+            if labels.get(k)
+        ]
+        all_host_paths = [*mount_srcs, *compose_paths]
+        owned_trial = any(lname.startswith(task.lower() + "__") for task in task_names)
+        owned_mount = any(Path(src).is_relative_to(state_dir) for src in all_host_paths if src.startswith("/"))
         owned_probe = lname.startswith("hardci-probe-") or any("/probe-tmp/hardci-probe-" in src for src in mount_srcs)
         owned = is_gha_record or is_gha_child or owned_probe or owned_mount or owned_trial
         if os.environ.get("CWCI_GC_STOPPED_ONLY") == "1" and status not in ("exited", "dead"):
@@ -231,7 +249,7 @@ def reap_containers(
             reap = True
         elif is_harbor:
             state_resolved = str(state_dir.resolve())
-            external_eval_mount = bool(mount_srcs) and not any(state_resolved in s for s in mount_srcs)
+            external_eval_mount = bool(all_host_paths) and not any(state_resolved in s for s in all_host_paths)
             trial_match = external_eval_mount or any(
                 lname == t
                 or lname.startswith(t + "-")

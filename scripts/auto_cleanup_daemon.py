@@ -203,15 +203,20 @@ def run_cycle() -> None:
             cid, cimg, cname = parts[0].strip(), parts[1].strip(), parts[2].strip()
             if cname == "cwci-keepalive-gha-verifier":
                 continue
-            if cname.startswith(("cwci-rec-", "cwci-probe-")) or cname.endswith("verifier-1") or cimg.startswith(("hardci-gha:", "hardci-gha-base:")):
+            if (
+                cname.startswith(("cwci-rec-", "cwci-probe-"))
+                or (cname.endswith("verifier-1") and cimg == "cwci/gha-verifier:v1")
+                or cimg.startswith(("hardci-gha:", "hardci-gha-base:"))
+            ):
                 if subprocess.run(["docker", "rm", "-f", cid], capture_output=True, timeout=60).returncode == 0:
                     rm_ctrs += 1
 
     nets_out = subprocess.run(["docker", "network", "ls", "--format", "{{.Name}}"], capture_output=True, text=True, timeout=60)
     if nets_out.returncode == 0:
         for nname in nets_out.stdout.splitlines():
-            if nname.strip().endswith("-airgap"):
-                subprocess.run(["docker", "network", "rm", nname.strip()], capture_output=True, timeout=30)
+            nn = nname.strip()
+            if nn.startswith("cwci_airgap_"):
+                subprocess.run(["docker", "network", "rm", nn], capture_output=True, timeout=30)
 
     ps_out = subprocess.run(["docker", "ps", "-a", "--format", "{{.Image}}\t{{.Names}}"], capture_output=True, text=True, timeout=240)
     used_imgs: set[str] = set()

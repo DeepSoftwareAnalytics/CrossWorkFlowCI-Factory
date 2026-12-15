@@ -3191,8 +3191,81 @@ def _container_age_seconds(cid):
         return 0.0
 
 
+def _extract_harbor_cli_prefixes(argv: list[str]) -> set[str]:
+    """Extract task/trial name prefixes from any `harbor run|task|tasks ...` invocation."""
+    out: set[str] = set()
+    if not any(
+        Path(a).name == "harbor" and argv[i + 1 : i + 2] in (["run"], ["task"], ["tasks"])
+        for i, a in enumerate(argv[:4])
+        if a
+    ):
+        return out
+    for idx, arg in enumerate(argv):
+        if not arg:
+            continue
+        nxt = argv[idx + 1] if idx + 1 < len(argv) else ""
+        if arg in ("-p", "--path", "-t", "--task-id", "--task", "--trial-name") and nxt:
+            out.add(Path(nxt).name.lower())
+        elif arg.startswith(("--path=", "--task-id=", "--task=", "--trial-name=")):
+            val = arg.split("=", 1)[1]
+            if val:
+                out.add(Path(val).name.lower())
+        elif arg in ("-o", "--output-dir", "--jobs-dir") and nxt:
+            out_p = Path(nxt)
+            out.add(out_p.name.lower())
+            if out_p.is_dir():
+                try:
+                    for sub in out_p.iterdir():
+                        if sub.is_dir():
+                            out.add(sub.name.lower())
+                            for sub2 in sub.iterdir():
+                                if sub2.is_dir() and "__" in sub2.name:
+                                    out.add(sub2.name.lower())
+                except OSError:
+                    pass
+    return {p for p in out if p}
+
+
+def _is_foreign_harbor_container(cid: str, lname: str, owned_tasks: set[str], state_root: str) -> bool:
+    """Return True if a `*__env-*` Harbor container belongs to another user/workspace outside `state_root`."""
+    task_slug = lname.split("__", 1)[0]
+    if owned_tasks and task_slug in owned_tasks:
+        return False
+    insp = subprocess.run(
+        ["docker", "inspect", "--format", "{{json .Mounts}}\t{{json .Config.Labels}}", cid],
+        capture_output=True,
+        text=True,
+    )
+    if insp.returncode != 0 or "\t" not in insp.stdout:
+        # Fallback when `docker inspect` is mocked in unit tests without JSON output:
+        # if live `campaign/tasks` exists on disk and doesn't contain `task_slug`, treat as foreign.
+        return bool(owned_tasks and task_slug not in owned_tasks)
+    raw_mounts, _, raw_labels = insp.stdout.strip().partition("\t")
+    try:
+        mounts = json.loads(raw_mounts) or []
+        labels = json.loads(raw_labels) or {}
+    except Exception:
+        return bool(owned_tasks and task_slug not in owned_tasks)
+    host_paths: list[str] = []
+    for m in mounts:
+        if isinstance(m, dict) and m.get("Source"):
+            host_paths.append(str(m["Source"]))
+    for lk in (
+        "com.docker.compose.project.working_dir",
+        "com.docker.compose.project.config_files",
+        "cwci.fast_eval_jobs",
+    ):
+        if labels.get(lk):
+            host_paths.append(str(labels[lk]))
+    if any(state_root in hp for hp in host_paths):
+        return False
+    # Strict positive-ownership whitelist on real Docker: if neither Mounts/Labels point into our
+    # `state_root` nor `owned_tasks` contains `task_slug`, treat the container as foreign and NEVER touch it.
+    return True
+
+
 def cleanup_orphaned_containers(active_keys, grace_sec=180):
-    """Reap Harbor compose containers whose trials are no longer actively tracked."""
+    """Reap Harbor compose containers owned by this CWCI state dir whose trials are no longer actively tracked."""
     if os.environ.get("CWCI_GC_STOPPED_ONLY") == "1":
         return []
     active_trials = set()
@@ -3208,15 +3281,13 @@ def cleanup_orphaned_containers(active_keys, grace_sec=180):
             if not entry.name.isdecimal():
                 continue
             try:
-                if entry.stat().st_uid != os.getuid():
-                    continue
                 argv = os.fsdecode((entry / "cmdline").read_bytes()).split("\0")
             except OSError:
                 continue
-            if any(Path(a).name == "harbor" and argv[i + 1 : i + 2] == ["run"] for i, a in enumerate(argv[:4])):
-                for idx, arg in enumerate(argv[:-1]):
-                    if arg in ("-p", "--path") and argv[idx + 1]:
-                        active_trials.add(Path(argv[idx + 1]).name.lower())
+            active_trials.update(_extract_harbor_cli_prefixes(argv))
+    tasks_dir = STORE / CAMPAIGN_NAME / "tasks"
+    owned_tasks = {p.name.lower() for p in tasks_dir.iterdir() if p.is_dir()} if tasks_dir.is_dir() else set()
+    state_root = str(STORE.parent.resolve())
     ps = subprocess.run(["docker", "ps", "-a", "--format", "{{.ID}}\t{{.Names}}\t{{.Status}}"],
                         capture_output=True, text=True)
     if ps.returncode:
@@ -3236,14 +3307,18 @@ def cleanup_orphaned_containers(active_keys, grace_sec=180):
         if "__env-" not in lname:
             continue
         prefix = lname.split("__env-", 1)[0]
-        if prefix in active_trials or any(prefix.startswith(t) for t in active_trials):
+        if prefix in active_trials or any(
+            prefix.startswith(t) or t.startswith(prefix) for t in active_trials
+        ):
+            continue
+        if _is_foreign_harbor_container(cid, lname, owned_tasks, state_root):
             continue
         is_stopped = status.lower().startswith(("exited", "dead", "created"))
         if is_stopped or _container_age_seconds(cid) >= grace_sec:
             orphans.append((cid, name))
     if orphans:
         subprocess.run(["docker", "rm", "-f", *[cid for cid, _ in orphans]], capture_output=True)
-        subprocess.run(["docker", "network", "prune", "-f", "--filter", "until=50m"], capture_output=True)
+        subprocess.run(["docker", "network", "prune", "-f", "--filter", "label=cwci.gha=1", "--filter", "until=30m"], capture_output=True)
         logging.info("Reaped %d orphaned Harbor container(s): %s",
                      len(orphans), ", ".join(name for _, name in orphans[:6]))
     return [cid for cid, _ in orphans]
@@ -4439,10 +4514,11 @@ def running_controls(campaign, proc=Path("/proc")):
             argv = os.fsdecode((pid/"cmdline").read_bytes()).split("\0")
             jobs = None
             role = None
-            if any(Path(arg).name == "harbor" and argv[i+1:i+2] == ["run"]
+            if any(Path(arg).name == "harbor" and argv[i+1:i+2] in (["run"], ["task"], ["tasks"])
                    for i,arg in enumerate(argv[:3])):
-                jobs = Path(argv[argv.index("--jobs-dir") + 1])
-                role = argv[argv.index("--job-name") + 1]
+                if "--jobs-dir" in argv and "--job-name" in argv:
+                    jobs = Path(argv[argv.index("--jobs-dir") + 1])
+                    role = argv[argv.index("--job-name") + 1]
             elif any(a.startswith("cwci.fast_eval_jobs=") for a in argv):
                 for a in argv:
                     if a.startswith("cwci.fast_eval_jobs="):
@@ -4925,12 +5001,22 @@ def run_eval_queue(cli, follow, workers=6):
                     except subprocess.TimeoutExpired:
                         pass
                 if not active and not inherited:
-                    hb_imgs = subprocess.run(["docker", "images", "--format", "{{.Repository}}:{{.Tag}}"],
-                                             capture_output=True, text=True)
-                    if hb_imgs.returncode == 0:
-                        hb_rm = [t for t in hb_imgs.stdout.splitlines() if t.startswith("hb__") or "__env-main:" in t]
-                        if hb_rm:
-                            subprocess.run(["docker", "image", "rm", "-f", *hb_rm], capture_output=True)
+                    owned_hb_slugs = (
+                        {p.name.lower() for p in (campaign / "tasks").iterdir() if p.is_dir()}
+                        if (campaign / "tasks").is_dir()
+                        else set()
+                    )
+                    if owned_hb_slugs:
+                        hb_imgs = subprocess.run(["docker", "images", "--format", "{{.Repository}}:{{.Tag}}"],
+                                                 capture_output=True, text=True)
+                        if hb_imgs.returncode == 0:
+                            hb_rm = [
+                                t for t in hb_imgs.stdout.splitlines()
+                                if (t.startswith("hb__") or "__env-main:" in t)
+                                and any(s in t.lower() for s in owned_hb_slugs)
+                            ]
+                            if hb_rm:
+                                subprocess.run(["docker", "image", "rm", "-f", *hb_rm], capture_output=True)
                 last_builder_prune = now
             accepted_repos = {
                 p.parent.name.replace("__", "/", 1).casefold()
