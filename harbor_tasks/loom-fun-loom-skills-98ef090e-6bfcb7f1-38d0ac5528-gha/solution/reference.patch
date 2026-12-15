@@ -1,0 +1,465 @@
+diff --git a/.github/devlab/perf.json b/.github/devlab/perf.json
+index cdc5c12..fa83000 100644
+--- a/.github/devlab/perf.json
++++ b/.github/devlab/perf.json
+@@ -1,11 +1,11 @@
+ {
+- "_comment": "Gumbel-coupled MTP proposals (draft.mtp.couple_mode gumbel, alpha 0.55): full gates on the Q4_K_M winner (Strix Halo), and the same port A/B on the UD-Q6_K_XL card (card vs g55: greedy regression check, recommended sampling, 4 streams, kernel tests).",
++ "_comment": "Gumbel-coupled MTP proposals with the 23-bit uniform (#2220 head 816418ad): kernel tests and full gates (sampling included) on the Q4_K_M and UD-Q6_K_XL builds, Strix Halo.",
+  "llama_spec": "matched",
+  "kit": null,
+  "llamacpp": "b1397",
+  "jobs": [
+   {
+-   "name": "q4km-g55-gates",
++   "name": "q4km-g55b-gates",
+    "runner": "strix",
+    "card": "loom-fun-staging/Qwen-Qwen4-35B-A3B-loom@14fc0ff788686427447286229abf4d269cda5b44",
+    "memory_bytes": 84000000000,
+@@ -22,20 +22,17 @@
+    ],
+    "steps": [
+     "smoke:g55",
++    "ktest:g55",
+     "gates:g55:full"
+    ]
+   },
+   {
+-   "name": "q6-gumbel1",
++   "name": "q6-g55b-gates",
+    "runner": "strix",
+    "card": "loom-fun/Qwen4-35B-A3B-UD-Q6_K_XL-loom@2b686794a07c2ff783de431a5c7e124678e462aa",
+    "kit": null,
+    "llamacpp": "b1397",
+-   "repeat_rows": 8,
+    "variants": [
+-    {
+-     "name": "card"
+-    },
+     {
+      "name": "g55",
+      "build": {
+@@ -45,21 +42,9 @@
+     }
+    ],
+    "steps": [
+-    "smoke:card",
+     "smoke:g55",
+     "ktest:g55",
+-    "perf:card:1",
+-    "perf:g55:1",
+-    "perf:g55:1",
+-    "perf:card:1",
+-    "perf+s:card:1",
+-    "perf+s:g55:1",
+-    "perf+s:g55:1",
+-    "perf+s:card:1",
+-    "c4+s:card",
+-    "c4+s:g55",
+-    "c4:g55",
+-    "c4:card"
++    "gates:g55:full"
+    ]
+   }
+  ]
+diff --git a/skills/loom-kb/arch/llm/moe/qwen4exp/README.md b/skills/loom-kb/arch/llm/moe/qwen4exp/README.md
+index 77d1cd1..6171ca7 100644
+--- a/skills/loom-kb/arch/llm/moe/qwen4exp/README.md
++++ b/skills/loom-kb/arch/llm/moe/qwen4exp/README.md
+@@ -120,6 +120,31 @@ Drafted decode of the generated UD-Q4_K_XL package (hidden 2048, Q4_K / Q5_K / Q
+   91.2). 4 streams, aggregate: no stop 185.8, stop 0.5 186.5, drop 0.3 188.7, drop 0.5 180.1 (the card 193.2). Coupled
+   sampled proposals (`draft.mtp.couple`, alpha 0.55 / 0.8) lose acceptance (0.52 vs 0.56).
+ 
++## Sampled decode: Gumbel-coupled MTP proposals
++
++- Condition: a generated package with MTP drafting over a reduced-vocabulary proposal head (`PROPOSE_HEAD_ROWS`), sampled
++  requests (the recommended t1_p0.95_k20), Strix Halo, SDK 0.3.0.
++- With greedy proposals, sampled acceptance falls by a quarter (Q4_K_M card: tokens per verify step 1.99 -> 1.77, short decode
++  95.7 -> 83.6 tok/s), while the UD-Q4_K_XL package (loom-fun @c69b59dc) keeps its greedy acceptance at T = 1. Its accept rule is
++  the same exact match. The difference is the sampler: the target draws by an exponential race keyed by (seed, position, token
++  id), and the drafter races its candidates at 0.55 T with bit-identical noise (order-invariant Gumbel-max coupling; credits
++  there: gufo-org/gufo#1340; Daliri, Musco, Suresh, arXiv:2408.07978; Rowan, Phan, Khisti, arXiv:2506.05632). The
++  inverse-CDF coupling (`draft.mtp.couple` alone) is order-sensitive and loses: sampled acceptance 0.524 at alpha 0.55 vs
++  0.557 with greedy proposals (Q4_K_M card, sampled short decode, thinking on).
++- `draft.mtp.couple` 0.55 with `draft.mtp.couple_mode` gumbel (the UD-Q4_K_XL package's design, sawansri) on the Q4_K_M card: sampled short
++  decode 84.2 -> 94.1 tok/s (+11.7 %, acceptance .385 -> .493), sampled decode_2k 85.5 -> 90.2 (+5.5 %), sampled 4 streams
++  tie, greedy unchanged (identical acceptance). alpha 0.8: 91.3 / 89.8 (paired prompts, ABBA sessions).
++  On the UD-Q6_K_XL card: sampled short decode 68.8 -> 73.7 (+7.2 %, acceptance .413 -> .484), sampled decode_2k 69.0 -> 72.2
++  (+4.6 %), sampled 4 streams 155.5 -> 153.4 (inside its band), greedy unchanged. Full gates on the Q4_K_M build pass on Strix
++  Halo, the sampling gate's first-token total variation included (0.068, penalized 0.017; bound 0.234).
++- The target's sampled tokens for a given seed change and their distribution does not: the race samples the softmax of the
++  same kept set (top-k, top-p, min_p, after the penalties). tests/test_mtp_gumbel.py checks the numpy reference
++  (gen_mtp_couple.race_reference) against that softmax and against make_kernel_tests' sampler; the GPU kernel is tied to the
++  reference by the kernel tests' token match (head_sampled, penalties, mtp_couple), and the full sampling gate checks the
++  served distribution. The uniform takes 23 hash bits so that u < 1 in f32 (24 bits round the top value to u = 1, an
++  infinite score).
++- The drafter's race keeps top-k and top-p but not min_p: with min_p set, acceptance can be lower; the output is unchanged.
++
+ ## Offline link check (SDK 0.3.0)
+ 
+ - `fleet/link_check.py` with hrx-loom 0.3.0's `loom-link` fails on every package of this family built from the generator
+diff --git a/skills/loom-kb/choices.py b/skills/loom-kb/choices.py
+index e9c8886..2dc67a6 100644
+--- a/skills/loom-kb/choices.py
++++ b/skills/loom-kb/choices.py
+@@ -1168,12 +1168,10 @@ CHOICE("draft.mtp.couple", "str", None, "MTP_COUPLE", kernels=["g_mtp_sample_p",
+            "sawansri: Gumbel-max, alpha 0.55). Greedy spans keep the greedy proposal; verification is unchanged, so the output is.")
+ CHOICE("draft.mtp.couple_mode", "str", "cdf", "MTP_COUPLE_MODE", kernels=["g_mtp_sample_p", "g_head_select"], rows=ROWS_DECODE + ROWS_STREAMS,
+        from_pr="mtp-gumbel",
+-       doc="With draft.mtp.couple: the coupling (gen_mtp_couple.py). cdf (default): inverse CDF at one uniform per position (order-sensitive: "
+-           "any mass shift above the sampled rank changes the token). gumbel: order-invariant Gumbel-max coupling, ported from the UD-Q4_K_XL "
+-           "package (sawansri; gufo-org/gufo#1340, arXiv:2408.07978, arXiv:2506.05632): the target's sampled draw becomes an exponential "
+-           "race over the same kept candidates (an exact softmax sample after top-k / top-p / min_p / penalties), and the drafter races its "
+-           "candidates at alpha x T with the same noise u(seed, position, token id). The target's tokens for a given seed change; their "
+-           "distribution does not.")
++       doc="With draft.mtp.couple: the coupling (gen_mtp_couple.py). cdf (default): inverse CDF at one uniform per position "
++           "(order-sensitive). gumbel: the target's sampled draw and the drafter's proposals become exponential races keyed by "
++           "(seed, position, token id); the target's tokens for a given seed change, their distribution does not. Mechanism, "
++           "evidence and credits: arch/llm/moe/qwen4exp/README.md, \"Sampled decode: Gumbel-coupled MTP proposals\".")
+ CHOICE("draft.mtp.conf_last", "str", None, "MTP_CONF_LAST", kernels=["g_mtp_advance_c"], rows=ROWS_DECODE + ROWS_STREAMS,
+        from_pr="qwen4-ud-mv",
+        doc="With draft.mtp.conf_stop: the final round's draft is dropped when the drafter's probability of it is below this "
+diff --git a/skills/loom-port-llm/starter/gen_llm.py b/skills/loom-port-llm/starter/gen_llm.py
+index 7774e60..90c41ca 100644
+--- a/skills/loom-port-llm/starter/gen_llm.py
++++ b/skills/loom-port-llm/starter/gen_llm.py
+@@ -5781,6 +5781,15 @@ kernel.def export("g_head_select") @g_head_select(%spans: index) {{
+ """
+ 
+ 
++_head_select = head
++
++
++def head():
++    """g_head_select, with the sampled draw replaced by the Gumbel race under
++    draft.mtp.couple_mode gumbel (gen_mtp_couple.target_patch; unchanged otherwise)."""
++    return gen_mtp_couple.target_patch(_head_select())
++
++
+ def base_vocab():
+     """The tokenizer's base vocabulary size: the first id of the trailing run of added (special) tokens, read from
+     LLM_TOKENIZER's added_tokens (fleet stubs carry the same list). None without a tokenizer or added tokens."""
+@@ -8513,7 +8522,7 @@ if __name__ == "__main__":
+     for fmt, K, sw, R, TG in sorted(USED_MV_R):
+         parts.append(mv(fmt, K, R=R, TG=TG, swiglu=sw, suffix=f"_r{R}"))
+     parts += [NORMS, ROW_SCALE, qk_rope(), attention().replace("%not_uniform = scalar.xori %uniform, %true : i1", "%not_uniform = scalar.ori %uniform, %true : i1") if NO_FLASH else attention(),
+-              gen_mtp_couple.target_patch(head()), head_mv(1, head_fmt), head_mv(4, head_fmt)] + ([head_topk()] if topk_parallel() else []) + [penalty_kernels()]
++              head(), head_mv(1, head_fmt), head_mv(4, head_fmt)] + ([head_topk()] if topk_parallel() else []) + [penalty_kernels()]
+     if FUSED_Q:
+         parts.append(split_qgate(QH, D))
+     if SWA_ROPE:
+diff --git a/skills/loom-port-llm/starter/gen_mtp_couple.py b/skills/loom-port-llm/starter/gen_mtp_couple.py
+index 03e77ba..bd47eab 100644
+--- a/skills/loom-port-llm/starter/gen_mtp_couple.py
++++ b/skills/loom-port-llm/starter/gen_mtp_couple.py
+@@ -15,16 +15,12 @@ largest logit) and the rows of up to 64 chunks at or above max(that bound, max -
+ the first k go through the target's draw (softmax at the draft temperature, top-p prefix, inverse CDF at u).
+ MTP_COUPLE_POS (default 0) shifts the drawn position (a diagnostic for the position the drafter keys on).
+ 
+-MTP_COUPLE_MODE=gumbel (with MTP_COUPLE=alpha): order-invariant Gumbel-max coupling instead of the inverse-CDF one. The target's
+-sampled draw (g_head_select) becomes an exponential race over the same kept candidates (top-k, top-p prefix, min_p, after the
+-penalties changed the logits): the winner is argmax over kept r of (l_r - max) / T - log(-log u(seed, position, id_r)), which is an
+-exact sample of the softmax over the kept set (the Gumbel-max theorem; tests/test_mtp_gumbel.py checks the empirical distribution),
+-so the output distribution is unchanged (the token stream of a given seed differs from the inverse-CDF draw). The drafter races its
+-own candidates at alpha x T with the same u(seed, position, token id), so the two pick the same token whenever their race winners
+-agree, whatever the order of the mass above them (an inverse-CDF coupling changes its token with any mass shift above the sampled
+-rank). Ported from the UD-Q4_K_XL package's coupled MTP proposals (kernel/mtp_compact_head.loom, draft temperature 0.55 T);
+-credits there: gufo-org/gufo#1340 (francescobozzo), Daliri, Musco and Suresh (arXiv:2408.07978), Rowan, Phan and Khisti
+-(arXiv:2506.05632)."""
++MTP_COUPLE_MODE=gumbel (with MTP_COUPLE=alpha): order-invariant Gumbel-max coupling instead of the inverse-CDF one: g_head_select's
++sampled draw becomes an exponential race over its kept candidates and the drafter races its own candidates at alpha x T with the
++same noise u(seed, position, token id). Mechanism, exactness argument, measurements and credits (the technique is ported from the
++UD-Q4_K_XL package): skills/loom-kb/arch/llm/moe/qwen4exp/README.md, "Sampled decode: Gumbel-coupled MTP proposals". The drafter's
++race applies top-k and top-p but not min_p (its candidates come from the reduced-vocabulary head), so a request with min_p set can
++see lower acceptance; the output stays the target's."""
+ import os
+ import re
+ 
+@@ -45,7 +41,7 @@ def race(n, vals, ids, kd, mx, inv_t, mass, log_min_p, seed, position, id_of=Non
+     """IR (one lane): the exponential race over candidates 0..kd of (vals, ids), sorted by value descending. Candidate r is kept while
+     the weight before it is below MASS (the top-p prefix) and its logit is at least max + LOG_MIN_P (the same set the inverse-CDF draw
+     keeps); the winner %{n}_pick (its candidate id: a token id, the drafter's a row) maximizes (l - mx) * inv_t - log(-log u), u = hash(seed, position, token id) in
+-    (0, 1). ID_OF(ind, id) -> (IR, token id SSA) maps a candidate id to the token id the noise keys on (the drafter's rows)."""
++    (0, 1) (uniform_of_hash). ID_OF(ind, id) -> (IR, token id SSA) maps a candidate id to the token id the noise keys on (the drafter's rows)."""
+     ind = "          "
+     m_ir, tok = id_of(ind, "%" + n + "_id") if id_of else ("", "%" + n + "_id")
+     return f"""        %{n}_false = scalar.constant false : i1
+@@ -58,9 +54,9 @@ def race(n, vals, ids, kd, mx, inv_t, mass, log_min_p, seed, position, id_of=Non
+         %{n}_mix_d = scalar.constant {HASH['mix_d']} : i32
+         %{n}_c15 = scalar.constant 15 : i32
+         %{n}_c16 = scalar.constant 16 : i32
+-        %{n}_c8 = scalar.constant 8 : i32
++        %{n}_c9 = scalar.constant 9 : i32
+         %{n}_half = scalar.constant 0.5 : f32
+-        %{n}_scale24 = scalar.constant 5.9604644775390625e-08 : f32
++        %{n}_scale23 = scalar.constant 1.1920928955078125e-07 : f32
+         %{n}_zf = scalar.constant 0.0 : f32
+         %{n}_hs = scalar.muli {seed}, %{n}_golden : i32
+         %{n}_hp = scalar.muli {position}, %{n}_mix_a : i32
+@@ -84,10 +80,11 @@ def race(n, vals, ids, kd, mx, inv_t, mass, log_min_p, seed, position, id_of=Non
+           %h5 = scalar.muli %h4, %{n}_mix_c : i32
+           %s3 = scalar.shrui %h5, %{n}_c16 : i32
+           %h6 = scalar.xori %h5, %s3 : i32
+-          %u24 = scalar.shrui %h6, %{n}_c8 : i32
+-          %uf = scalar.uitofp %u24 : i32 to f32
++          // 23 bits: u23 + 0.5 and its product with 2^-23 are exact in f32, so u stays in (0, 1) (24 bits round to u = 1 at the top)
++          %u23 = scalar.shrui %h6, %{n}_c9 : i32
++          %uf = scalar.uitofp %u23 : i32 to f32
+           %uh = scalar.addf %uf, %{n}_half : f32
+-          %u = scalar.mulf %uh, %{n}_scale24 : f32
++          %u = scalar.mulf %uh, %{n}_scale23 : f32
+           %lu = scalar.logf<afn> %u : f32
+           %e = scalar.negf %lu : f32
+           %noise = scalar.logf<afn> %e : f32
+@@ -121,7 +118,13 @@ def race_uniform(seed, position, token):
+         h = h ^ (h >> np.uint32(15))
+         h = h * m(HASH["mix_c"])
+         h = h ^ (h >> np.uint32(16))
+-    return ((h >> np.uint32(8)).astype(np.float64) + 0.5) * 2.0 ** -24
++    return uniform_of_hash(h)
++
++
++def uniform_of_hash(h):
++    """u from the hash's top 23 bits: (u23 + 0.5) * 2^-23, exact in f32 (as race() computes it), in [2^-24, 1 - 2^-24]."""
++    import numpy as np
++    return ((np.asarray(h).astype(np.uint32) >> np.uint32(9)).astype(np.float64) + 0.5) * 2.0 ** -23
+ 
+ 
+ def kept(logits, temperature, top_p, min_p=0.0):
+@@ -209,6 +212,7 @@ def kernel(rows, split, base, eos_text):
+     width = chunks * 128
+     pos_shift = int(os.environ.get("MTP_COUPLE_POS", "0") or 0)
+     if mode() == "gumbel":   # the race over the kept candidates, keyed by token id (a row maps to its token id first)
++        # (%kept_total below is then unused: the race recomputes the top-p prefix itself, so that loop is dead code there)
+         def id_of(ind, row):
+             return (f"{ind}%gm_in_tail = scalar.cmpi sge, {row}, %gm_split : i32\n{ind}%gm_moved = scalar.addi {row}, %gm_shift : i32\n"
+                     f"{ind}%gm_tok = scf.select %gm_in_tail, %gm_moved, {row} : i32\n", "%gm_tok")
+@@ -219,7 +223,47 @@ def kernel(rows, split, base, eos_text):
+                   "        %unset_final = scalar.cmpi eq, %dr_pick, %dr_bigi : i32\n"
+                   "        %row = scf.select %unset_final, %fallback, %dr_pick : i32\n")
+     else:
+-        draw = OLD_DRAW.replace("{{", "{").replace("}}", "}")
++        draw = """        %golden = scalar.constant -1640531527 : i32
++        %mix_a = scalar.constant -2048144789 : i32
++        %mix_b = scalar.constant 2146121005 : i32
++        %mix_c = scalar.constant -2073254261 : i32
++        %c15_i32 = scalar.constant 15 : i32
++        %c16_i32 = scalar.constant 16 : i32
++        %c8_i32 = scalar.constant 8 : i32
++        %h0 = scalar.muli %seed, %golden : i32
++        %p0 = scalar.muli %position, %mix_a : i32
++        %h1 = scalar.xori %h0, %p0 : i32
++        %s1 = scalar.shrui %h1, %c16_i32 : i32
++        %h2 = scalar.xori %h1, %s1 : i32
++        %h3 = scalar.muli %h2, %mix_b : i32
++        %s2 = scalar.shrui %h3, %c15_i32 : i32
++        %h4 = scalar.xori %h3, %s2 : i32
++        %h5 = scalar.muli %h4, %mix_c : i32
++        %s3 = scalar.shrui %h5, %c16_i32 : i32
++        %h6 = scalar.xori %h5, %s3 : i32
++        %u24 = scalar.shrui %h6, %c8_i32 : i32
++        %uf = scalar.uitofp %u24 : i32 to f32
++        %scale24 = scalar.constant 5.9604644775390625e-08 : f32
++        %u = scalar.mulf %uf, %scale24 : f32
++        %target = scalar.mulf %u, %kept_total : f32
++        %chosen, %picked = scf.for %r = [%c0 to %kd step %c1](%acc = %zero_f : f32, %pick = %big : i32) -> (f32, i32) {
++          %rr = index.assume %r [range(%r, 0, 63)] : index
++          %l = view.load %sv[%rr] : view<64xf32> -> f32
++          %id = view.load %si[%rr] : view<64xi32> -> i32
++          %d = scalar.subf %l, %mx : f32
++          %ds = scalar.mulf %d, %inv_t : f32
++          %w = scalar.expf<afn> %ds : f32
++          %next = scalar.addf %acc, %w : f32
++          %unset = scalar.cmpi eq, %pick, %big : i32
++          %hit = scalar.cmpf ogt, %next, %target : f32
++          %take = scalar.andi %unset, %hit : i1
++          %np = scf.select %take, %id, %pick : i32
++          scf.yield %next, %np : f32, i32
++        }
++        %fallback = view.load %si[0] : view<64xi32> -> i32
++        %unset_final = scalar.cmpi eq, %picked, %big : i32
++        %row = scf.select %unset_final, %fallback, %picked : i32
++"""
+     return f"""
+ // Choice draft.mtp.couple: coupled sampled proposals over the reduced-vocabulary head ({rows} rows, {chunks} chunks).
+ kernel.def export("g_mtp_sample_p") @g_mtp_sample_p(%spans: index) {{
+@@ -480,5 +524,3 @@ kernel.def export("g_mtp_sample_p") @g_mtp_sample_p(%spans: index) {{
+ }}
+ """
+ 
+-
+-OLD_DRAW = '        %golden = scalar.constant -1640531527 : i32\n        %mix_a = scalar.constant -2048144789 : i32\n        %mix_b = scalar.constant 2146121005 : i32\n        %mix_c = scalar.constant -2073254261 : i32\n        %c15_i32 = scalar.constant 15 : i32\n        %c16_i32 = scalar.constant 16 : i32\n        %c8_i32 = scalar.constant 8 : i32\n        %h0 = scalar.muli %seed, %golden : i32\n        %p0 = scalar.muli %position, %mix_a : i32\n        %h1 = scalar.xori %h0, %p0 : i32\n        %s1 = scalar.shrui %h1, %c16_i32 : i32\n        %h2 = scalar.xori %h1, %s1 : i32\n        %h3 = scalar.muli %h2, %mix_b : i32\n        %s2 = scalar.shrui %h3, %c15_i32 : i32\n        %h4 = scalar.xori %h3, %s2 : i32\n        %h5 = scalar.muli %h4, %mix_c : i32\n        %s3 = scalar.shrui %h5, %c16_i32 : i32\n        %h6 = scalar.xori %h5, %s3 : i32\n        %u24 = scalar.shrui %h6, %c8_i32 : i32\n        %uf = scalar.uitofp %u24 : i32 to f32\n        %scale24 = scalar.constant 5.9604644775390625e-08 : f32\n        %u = scalar.mulf %uf, %scale24 : f32\n        %target = scalar.mulf %u, %kept_total : f32\n        %chosen, %picked = scf.for %r = [%c0 to %kd step %c1](%acc = %zero_f : f32, %pick = %big : i32) -> (f32, i32) {{\n          %rr = index.assume %r [range(%r, 0, 63)] : index\n          %l = view.load %sv[%rr] : view<64xf32> -> f32\n          %id = view.load %si[%rr] : view<64xi32> -> i32\n          %d = scalar.subf %l, %mx : f32\n          %ds = scalar.mulf %d, %inv_t : f32\n          %w = scalar.expf<afn> %ds : f32\n          %next = scalar.addf %acc, %w : f32\n          %unset = scalar.cmpi eq, %pick, %big : i32\n          %hit = scalar.cmpf ogt, %next, %target : f32\n          %take = scalar.andi %unset, %hit : i1\n          %np = scf.select %take, %id, %pick : i32\n          scf.yield %next, %np : f32, i32\n        }}\n        %fallback = view.load %si[0] : view<64xi32> -> i32\n        %unset_final = scalar.cmpi eq, %picked, %big : i32\n        %row = scf.select %unset_final, %fallback, %picked : i32\n'
+diff --git a/tests/test_mtp_gumbel.py b/tests/test_mtp_gumbel.py
+index b407694..a3dce05 100644
+--- a/tests/test_mtp_gumbel.py
++++ b/tests/test_mtp_gumbel.py
+@@ -8,7 +8,10 @@ import sys
+ import unittest
+ from unittest.mock import patch
+ 
+-import numpy as np
++try:
++    import numpy as np
++except ModuleNotFoundError:   # Windows CI has no numpy: the module skips itself
++    raise unittest.SkipTest("numpy")
+ 
+ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+ sys.path.insert(0, os.path.join(ROOT, "skills", "loom-port-llm", "starter"))
+@@ -70,6 +73,62 @@ class RaceDistribution(unittest.TestCase):
+         self.assertEqual(g.kept([3.0, 2.0, 1.0], 1.0, 1.0, min_p=math.exp(-1.5)), 2)
+ 
+ 
++class Uniform(unittest.TestCase):
++    """race()'s u in f32: (u23 + 0.5) * 2^-23 from the hash's top 23 bits."""
++
++    @staticmethod
++    def f32(h):
++        f = np.float32
++        u23 = (np.asarray(h, dtype=np.uint64) >> np.uint64(9)).astype(np.uint32)
++        return (u23.astype(f) + f(0.5)) * f(2.0 ** -23)
++
++    def test_the_top_hash_stays_below_one(self):
++        """u = 1 would make the noise log(-log u) = -inf and that candidate always win; 24 bits rounded the top value to 1."""
++        h = 0xFFFFFFFF
++        self.assertLess(float(self.f32(h)), 1.0)
++        self.assertEqual(float(self.f32(h)), float(g.uniform_of_hash(h)))
++        self.assertTrue(np.isfinite(np.log(-np.log(np.float64(self.f32(h))))))
++        f = np.float32
++        self.assertEqual(float((f(0xFFFFFF) + f(0.5)) * f(2.0 ** -24)), 1.0)   # the old 24-bit form
++        self.assertGreater(float(self.f32(0)), 0.0)
++
++    def test_f32_equals_the_reference(self):
++        h = np.random.default_rng(3).integers(0, 2 ** 32, 100000, dtype=np.uint64)
++        self.assertTrue(np.array_equal(self.f32(h).astype(np.float64), g.uniform_of_hash(h)))
++
++
++class KernelTestReference(unittest.TestCase):
++    """make_kernel_tests.sample_ref (the GPU kernel tests' reference for g_head_select) in gumbel mode draws what race_reference
++    draws: the same kept prefix and the same race, on random rows with ties, top-k, top-p and min_p."""
++
++    @classmethod
++    def setUpClass(cls):
++        import ast
++        path = os.path.join(ROOT, "skills", "loom-port-llm", "starter", "make_kernel_tests.py")
++        tree = ast.parse(open(path).read())
++        fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "sample_ref")
++        cls.V = 300
++        ns = {"np": np, "cfg": {"vocab": cls.V}, "_sc": None, "sc_value": None, "GUMBEL": True, "_gmc": g,
++              "draw_u": None}
++        exec(compile(ast.Module(body=[fn], type_ignores=[]), path, "exec"), ns)
++        cls.sample_ref = staticmethod(ns["sample_ref"])
++
++    def test_same_draws(self):
++        rng = np.random.default_rng(11)
++        cases = [(1.0, 1.0, 0, 0.0), (0.7, 0.9, 20, 0.0), (1.0, 0.95, 40, 0.05), (1.3, 1.0, 5, 0.0), (1.0, 0.5, 64, 0.1)]
++        for row_i in range(6):
++            row = (np.round(rng.standard_normal(self.V) * 4) / 2).astype(np.float32)   # steps of 0.5: ties
++            order = np.lexsort((np.arange(self.V), -row.astype(np.float64)))
++            for t, top_p, top_k, min_p in cases:
++                k = min(top_k, 64) if top_k > 0 else 64
++                cand = order[:k]
++                lv = [float(x) for x in row.astype(np.float64)[cand]]
++                seeds = np.arange(200)
++                want = g.race_reference(lv, list(cand), t, top_p, min_p, seeds, 77 + row_i)
++                got = [self.sample_ref(row, t, top_p, top_k, int(s), 77 + row_i, min_p)[0] for s in seeds]
++                self.assertEqual(list(want), got, (row_i, t, top_p, top_k, min_p))
++
++
+ class Coupling(unittest.TestCase):
+     def test_a_close_drafter_proposes_the_targets_token(self):
+         """The point of the coupling: a drafter whose logits are close to the target's picks the target's token far more often
+@@ -95,7 +154,8 @@ class Ir(unittest.TestCase):
+     def test_off_and_cdf_keep_the_target_bytes(self):
+         for env in ({}, {"MTP_COUPLE": "0.55"}, {"MTP_COUPLE": "0.55", "MTP_COUPLE_MODE": "cdf"}):
+             with patch.dict(os.environ, env, clear=False):
+-                os.environ.pop("MTP_COUPLE_MODE", None) if "MTP_COUPLE_MODE" not in env else None
++                if "MTP_COUPLE_MODE" not in env:
++                    os.environ.pop("MTP_COUPLE_MODE", None)
+                 self.assertEqual(g.target_patch(self.HEAD), self.HEAD, env)
+ 
+     def test_gumbel_uses_the_reference_hash(self):
+@@ -109,6 +169,9 @@ class Ir(unittest.TestCase):
+         self.assertIn("%tg_pick", ir)
+         self.assertNotIn("%picked", ir)
+         self.assertIn("%gm_tok", k)   # the drafter's noise keys on the token id of its row
++        for text in (ir, k):          # the 23-bit uniform (Uniform below)
++            self.assertIn("_c9 = scalar.constant 9 : i32", text)
++            self.assertIn("_scale23 = scalar.constant 1.1920928955078125e-07 : f32", text)
+         with patch.dict(os.environ, {"MTP_COUPLE_MODE": "bad"}), self.assertRaises(AssertionError):
+             g.mode()
+ 
+diff --git a/tests/test_mtp_gumbel_build.py b/tests/test_mtp_gumbel_build.py
+new file mode 100644
+index 0000000..4f921be
+--- /dev/null
++++ b/tests/test_mtp_gumbel_build.py
+@@ -0,0 +1,69 @@
++"""draft.mtp.couple_mode gumbel on a real build (CPU only, a fleet package with MTP drafting that no scope rule couples): the
++mode alone changes nothing, the cdf coupling keeps g_head_select's bytes, and gumbel replaces exactly the two draws
++(g_head_select's and g_mtp_sample_p's) by races; this also proves target_patch's anchors exist in gen_llm.head()."""
++import os
++import re
++import subprocess
++import sys
++import tempfile
++import unittest
++
++ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++SLUG = "Qwen4-35B-A3B-UD-Q8_K_XL-loom"
++MODES = {"off": {}, "off_mode": {"MTP_COUPLE_MODE": "gumbel"}, "cdf": {"MTP_COUPLE": "0.55"},
++         "gumbel": {"MTP_COUPLE": "0.55", "MTP_COUPLE_MODE": "gumbel"}}
++
++
++def kernel(text, name):
++    m = re.search(r'kernel\.def export\("%s"\).*?\n  kernel\.return\n\}\n' % name, text, re.S)
++    return m.group(0) if m else None
++
++
++class Build(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        try:
++            import gguf, jinja2  # noqa: F401
++        except ImportError:
++            raise unittest.SkipTest("fleet builds need gguf and jinja2")
++        cls.tmp = tempfile.TemporaryDirectory()
++        base = {k: v for k, v in os.environ.items() if k not in ("MTP_COUPLE", "MTP_COUPLE_MODE", "MTP_COUPLE_POS")}
++        procs = {}
++        for tag, env in MODES.items():
++            out = os.path.join(cls.tmp.name, tag)
++            procs[tag] = (out, subprocess.Popen([sys.executable, os.path.join(ROOT, "fleet", "build_fleet.py"), "--tree", ROOT,
++                                                 "--out", out, "--slugs", SLUG], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
++                                                text=True, env=dict(base, **env)))
++        cls.llm = {}
++        for tag, (out, p) in procs.items():
++            log = p.communicate()[0]
++            if p.returncode:
++                raise AssertionError(f"{tag}: {log}")
++            cls.llm[tag] = open(os.path.join(out, SLUG, "program", "llm.loom")).read()
++
++    @classmethod
++    def tearDownClass(cls):
++        cls.tmp.cleanup()
++
++    def test_the_mode_alone_changes_nothing(self):
++        self.assertEqual(self.llm["off"], self.llm["off_mode"])
++        self.assertIsNone(kernel(self.llm["off"], "g_mtp_sample_p"))
++
++    def test_cdf_keeps_the_targets_draw(self):
++        self.assertEqual(kernel(self.llm["off"], "g_head_select"), kernel(self.llm["cdf"], "g_head_select"))
++        self.assertNotIn("%dr_pick", self.llm["cdf"])
++        self.assertNotIn("%tg_pick", self.llm["cdf"])
++
++    def test_gumbel_replaces_both_draws_and_nothing_else(self):
++        cdf, gum = self.llm["cdf"], self.llm["gumbel"]
++        hs, sp = kernel(gum, "g_head_select"), kernel(gum, "g_mtp_sample_p")
++        self.assertIn("%tg_pick", hs)
++        self.assertNotIn("%picked", hs)
++        self.assertIn("%dr_pick", sp)
++        self.assertIn("%gm_tok", sp)
++        rest = lambda t: t.replace(kernel(t, "g_head_select"), "").replace(kernel(t, "g_mtp_sample_p"), "")
++        self.assertEqual(rest(cdf), rest(gum))
++
++
++if __name__ == "__main__":
++    unittest.main()
