@@ -1,0 +1,2064 @@
+diff --git a/src/app/api/models/student-learning-module.ts b/src/app/api/models/student-learning-module.ts
+index bd52ba2..c9e5eb6 100644
+--- a/src/app/api/models/student-learning-module.ts
++++ b/src/app/api/models/student-learning-module.ts
+@@ -27,7 +27,7 @@ export class StudentLearningModule extends Entity {
+     const codes = this.tasks.flatMap((task) =>
+       task.placements.map((placement) => placement.unit_code),
+     );
+-    return [...new Set(codes)].sort();
++    return [...new Set(codes)].sort((first, second) => first.localeCompare(second));
+   }
+ 
+   get completedTaskCount(): number {
+diff --git a/src/app/common/archive-viewer/archive-path.helpers.ts b/src/app/common/archive-viewer/archive-path.helpers.ts
+new file mode 100644
+index 0000000..d4573b0
+--- /dev/null
++++ b/src/app/common/archive-viewer/archive-path.helpers.ts
+@@ -0,0 +1,27 @@
++/**
++ * Path helpers for files inside a submission archive.
++ *
++ * Kept apart from `archive-viewer.helpers.ts` (which loads the Monaco editor) so code that only
++ * needs these, such as the submission upload dialog, doesn't pull the editor in with it.
++ */
++
++export function getArchiveBaseName(path: string): string {
++  const lastSlash = path.lastIndexOf('/');
++  return lastSlash >= 0 ? path.substring(lastSlash + 1) : path;
++}
++
++export function getOrderedUploadFileIndex(path: string): number | null {
++  const fileName = getArchiveBaseName(path);
++  const match = /^(\d+)-/.exec(fileName);
++  if (!match) {
++    return null;
++  }
++
++  const parsed = Number.parseInt(match[1], 10);
++  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
++}
++
++export function isArchivePathHidden(path: string): boolean {
++  const segments = path.split('/').filter((segment) => segment.length > 0);
++  return segments.some((segment) => segment.startsWith('.') || segment === '__MACOSX');
++}
+diff --git a/src/app/common/archive-viewer/archive-viewer.helpers.ts b/src/app/common/archive-viewer/archive-viewer.helpers.ts
+index 3e2b945..b28338f 100644
+--- a/src/app/common/archive-viewer/archive-viewer.helpers.ts
++++ b/src/app/common/archive-viewer/archive-viewer.helpers.ts
+@@ -1,5 +1,9 @@
+ import JSZip from 'jszip';
+ import * as monaco from 'monaco-editor';
++import {getArchiveBaseName} from './archive-path.helpers';
++
++// Re-exported so existing imports from this file keep working.
++export {getOrderedUploadFileIndex, isArchivePathHidden} from './archive-path.helpers';
+ 
+ export type ArchiveFileKind = 'code' | 'docx' | 'image' | 'notebook' | 'pdf' | 'text' | 'binary';
+ 
+@@ -56,7 +60,7 @@ export function createArchiveFilePlaceholder(
+   path: string,
+   zipObject: JSZip.JSZipObject,
+ ): ArchiveFileEntry {
+-  const name = getBaseName(path);
++  const name = getArchiveBaseName(path);
+   return {
+     path,
+     name,
+@@ -70,22 +74,6 @@ export function createArchiveFilePlaceholder(
+   };
+ }
+ 
+-export function getOrderedUploadFileIndex(path: string): number | null {
+-  const fileName = getBaseName(path);
+-  const match = fileName.match(/^(\d+)-/);
+-  if (!match) {
+-    return null;
+-  }
+-
+-  const parsed = Number.parseInt(match[1], 10);
+-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+-}
+-
+-export function isArchivePathHidden(path: string): boolean {
+-  const segments = path.split('/').filter((segment) => segment.length > 0);
+-  return segments.some((segment) => segment.startsWith('.') || segment === '__MACOSX');
+-}
+-
+ function toArrayBuffer(data: Uint8Array): ArrayBuffer {
+   return new Uint8Array(data).buffer;
+ }
+@@ -161,7 +149,7 @@ export function classifyArchiveFile(path: string, data: Uint8Array): ArchiveFile
+ }
+ 
+ export function getMonacoLanguageForPath(path: string): string | undefined {
+-  const fileName = getBaseName(path).toLowerCase();
++  const fileName = getArchiveBaseName(path).toLowerCase();
+   const allLanguages = monaco?.languages?.getLanguages?.() ?? [];
+ 
+   for (const language of allLanguages) {
+@@ -176,11 +164,6 @@ export function getMonacoLanguageForPath(path: string): string | undefined {
+   return undefined;
+ }
+ 
+-function getBaseName(path: string): string {
+-  const lastSlash = path.lastIndexOf('/');
+-  return lastSlash >= 0 ? path.substring(lastSlash + 1) : path;
+-}
+-
+ function decodeUtf8(data: Uint8Array): string | null {
+   try {
+     return new TextDecoder('utf-8', {fatal: true}).decode(data);
+diff --git a/src/app/common/file-downloader/submission-archive.helpers.ts b/src/app/common/file-downloader/submission-archive.helpers.ts
+new file mode 100644
+index 0000000..c3d227a
+--- /dev/null
++++ b/src/app/common/file-downloader/submission-archive.helpers.ts
+@@ -0,0 +1,36 @@
++import {FileDownloaderService} from 'src/app/common/file-downloader/file-downloader.service';
++
++/**
++ * Helpers for downloading a task's submission zip, shared by the components that show or
++ * reuse a submission's files.
++ */
++
++/** Download a file as a Blob through the file downloader, which handles large files in parts. */
++export function downloadArchiveBlob(
++  fileDownloader: FileDownloaderService,
++  url: string,
++): Promise<Blob> {
++  return new Promise((resolve, reject) => {
++    fileDownloader.downloadBlob(
++      url,
++      (resourceUrl: string) => {
++        // Read the assembled blob url rather than the response body, as large
++        // files arrive in parts and the body only holds the last part.
++        fetch(resourceUrl)
++          .then((response) => response.blob())
++          .then(resolve, reject)
++          .finally(() => URL.revokeObjectURL(resourceUrl));
++      },
++      (error) => reject(error),
++    );
++  });
++}
++
++/**
++ * True when the file is a zip. The API sends a placeholder PDF when a task has no stored
++ * submission zip, so this tells "no files" apart from a real submission.
++ */
++export async function isZipArchive(blob: Blob): Promise<boolean> {
++  const signature = new Uint8Array(await blob.slice(0, 2).arrayBuffer());
++  return signature.length === 2 && signature[0] === 0x50 && signature[1] === 0x4b;
++}
+diff --git a/src/app/common/file-uploader/file-uploader.component.ts b/src/app/common/file-uploader/file-uploader.component.ts
+index d957469..b3d2df6 100644
+--- a/src/app/common/file-uploader/file-uploader.component.ts
++++ b/src/app/common/file-uploader/file-uploader.component.ts
+@@ -1,4 +1,4 @@
+-import {HttpClient, HttpErrorResponse, HttpEventType, HttpResponse} from '@angular/common/http';
++import {HttpClient} from '@angular/common/http';
+ import {
+   ChangeDetectionStrategy,
+   Component,
+@@ -12,9 +12,14 @@ import {
+ import {MatDialog} from '@angular/material/dialog';
+ import {Observable} from 'rxjs';
+ import {UploadEvent} from 'src/app/common/services/resumable-upload.service';
+-import {extractWafSupportId} from 'src/app/common/services/waf-response';
+ import {DoubtfireConstants} from 'src/app/config/constants/doubtfire-constants';
+-import {SubmissionRequestDeniedModalComponent} from 'src/app/tasks/modals/submission-request-denied-modal/submission-request-denied-modal.component';
++import {
++  UPLOAD_BLOCKED_MESSAGE,
++  buildUploadForm,
++  interpretUploadResponse,
++  sendUploadForm,
++  showRequestDeniedDialog,
++} from './upload-request.helpers';
+ 
+ export interface FileData {
+   name: string;
+@@ -289,60 +294,32 @@ export class FileUploaderComponent implements OnInit, OnChanges {
+       return;
+     }
+ 
+-    const form = new FormData();
+-
+-    // Append files
+-    for (const zone of this.uploadZones) {
+-      if (zone.model?.length) {
+-        form.append(zone.name, zone.model[0]);
+-      }
+-    }
+-
+-    // Append payload
+-    if (this.payload) {
+-      for (const [key, value] of Object.entries(this.payload)) {
+-        let v = value;
+-        if (typeof v === 'object') {
+-          v = JSON.stringify(v);
+-        }
+-        form.append(key, v);
+-      }
+-    }
+-
+-    this.httpClient
+-      .request(this.method ?? 'POST', this.url, {
+-        body: form,
+-        observe: 'events',
+-        reportProgress: true,
+-        responseType: 'text',
+-      })
+-      .subscribe({
+-        next: (event) => {
+-          if (event.type === HttpEventType.UploadProgress && event.total) {
+-            this.uploadingInfo.progress = Math.floor((event.loaded / event.total) * 100);
+-          } else if (event instanceof HttpResponse) {
+-            this.handleUploadResponse(event.status, event.body);
+-          }
+-        },
+-        error: (error: unknown) => {
+-          if (error instanceof HttpErrorResponse) {
+-            this.handleUploadResponse(error.status, error.error);
+-          } else {
+-            // Interceptors may propagate an extracted API error rather than the
+-            // original HttpErrorResponse.
+-            this.handleUploadResponse(-1, error);
+-          }
++    sendUploadForm(
++      this.httpClient,
++      this.method ?? 'POST',
++      this.url,
++      buildUploadForm(this.selectedFiles(), this.payload),
++      {
++        onProgress: (progress) => {
++          this.uploadingInfo.progress = progress;
+         },
+-      });
++        onResponse: (status, body) => this.handleUploadResponse(status, body),
++      },
++    );
+   }
+ 
+-  private startCustomUpload(): void {
++  private selectedFiles(): Record<string, File> {
+     const files: Record<string, File> = {};
+     for (const zone of this.uploadZones) {
+       if (zone.model?.length) {
+         files[zone.name] = zone.model[0];
+       }
+     }
++    return files;
++  }
++
++  private startCustomUpload(): void {
++    const files = this.selectedFiles();
+ 
+     this.uploader(files).subscribe({
+       next: (event) => {
+@@ -359,77 +336,37 @@ export class FileUploaderComponent implements OnInit, OnChanges {
+   private handleUploadResponse(status: number, responseBody: unknown): void {
+     setTimeout(() => {
+       this.uploadingInfo.complete = true;
+-      const response = this.parseUploadResponse(status, responseBody);
+-      const supportId = extractWafSupportId(response);
+-
+-      if (supportId) {
+-        this.uploadingInfo.success = false;
+-        this.uploadingInfo.error =
+-          'A network security service blocked the upload. Copy the support ID from the dialog and contact your tutor or support team.';
+-        if (this.onRequestDenied) {
+-          this.onRequestDenied(supportId);
+-        } else {
+-          this.dialog.open(SubmissionRequestDeniedModalComponent, {
+-            autoFocus: false,
+-            width: '100%',
+-            maxWidth: '640px',
+-            data: {
+-              requestedAt: this.uploadRequestedAt ?? new Date(),
+-              supportId,
+-            },
+-          });
+-        }
+-        return;
+-      }
+-
+-      if (status >= 200 && status < 300 && typeof response !== 'string') {
+-        this.onSuccess?.(response);
+-        this.uploadingInfo.success = true;
+-        setTimeout(() => {
+-          this.onComplete?.();
+-          if (this.resetAfterUpload) {
+-            this.resetUploader();
++      const outcome = interpretUploadResponse(status, responseBody, this.externalName);
++
++      switch (outcome.kind) {
++        case 'denied':
++          this.uploadingInfo.success = false;
++          this.uploadingInfo.error = UPLOAD_BLOCKED_MESSAGE;
++          if (this.onRequestDenied) {
++            this.onRequestDenied(outcome.supportId);
++          } else {
++            showRequestDeniedDialog(this.dialog, outcome.supportId, this.uploadRequestedAt);
+           }
+-        }, 2500);
+-      } else {
+-        this.onFailure?.(response);
+-        this.uploadingInfo.success = false;
+-        this.uploadingInfo.error =
+-          status >= 200 && status < 300
+-            ? 'The server returned an invalid upload response. Please try again.'
+-            : this.extractUploadError(response);
++          break;
++        case 'success':
++          this.onSuccess?.(outcome.response);
++          this.uploadingInfo.success = true;
++          setTimeout(() => {
++            this.onComplete?.();
++            if (this.resetAfterUpload) {
++              this.resetUploader();
++            }
++          }, 2500);
++          break;
++        case 'failure':
++          this.onFailure?.(outcome.response);
++          this.uploadingInfo.success = false;
++          this.uploadingInfo.error = outcome.error;
++          break;
+       }
+     }, 2000);
+   }
+ 
+-  private parseUploadResponse(status: number, responseBody: unknown) {
+-    if (status === 0) {
+-      return {error: `Could not connect to the ${this.externalName} server`};
+-    }
+-
+-    if (typeof responseBody !== 'string') {
+-      return responseBody;
+-    }
+-
+-    try {
+-      return JSON.parse(responseBody);
+-    } catch {
+-      return responseBody;
+-    }
+-  }
+-
+-  private extractUploadError(response: unknown): string {
+-    if (typeof response === 'string') {
+-      return response;
+-    }
+-
+-    if (response && typeof response === 'object' && 'error' in response) {
+-      return String(response.error);
+-    }
+-
+-    return 'Unknown error';
+-  }
+-
+   // onClickFailureCancelInternal() {
+   //   console.log('onClickFailureCancelInternal');
+   // }
+diff --git a/src/app/common/file-uploader/upload-request.helpers.ts b/src/app/common/file-uploader/upload-request.helpers.ts
+new file mode 100644
+index 0000000..75cef0a
+--- /dev/null
++++ b/src/app/common/file-uploader/upload-request.helpers.ts
+@@ -0,0 +1,151 @@
++import {HttpClient, HttpErrorResponse, HttpEventType, HttpResponse} from '@angular/common/http';
++import {MatDialog} from '@angular/material/dialog';
++import {Subscription} from 'rxjs';
++import {extractWafSupportId} from 'src/app/common/services/waf-response';
++import {SubmissionRequestDeniedModalComponent} from 'src/app/tasks/modals/submission-request-denied-modal/submission-request-denied-modal.component';
++
++/**
++ * Upload request handling shared by the file uploaders (`f-file-uploader` and
++ * `f-submission-file-upload`), so both send files and read responses the same way.
++ */
++
++export const UPLOAD_BLOCKED_MESSAGE =
++  'A network security service blocked the upload. Copy the support ID from the dialog and contact your tutor or support team.';
++
++export const INVALID_UPLOAD_RESPONSE_MESSAGE =
++  'The server returned an invalid upload response. Please try again.';
++
++export type UploadOutcome =
++  | {kind: 'denied'; supportId: string}
++  | {kind: 'success'; response: unknown}
++  | {kind: 'failure'; response: unknown; error: string};
++
++export interface UploadRequestHandlers {
++  /** Upload progress as a whole percentage. */
++  onProgress: (progress: number) => void;
++  /** The final HTTP status (or -1 when it is unknown) and the raw response body. */
++  onResponse: (status: number, body: unknown) => void;
++}
++
++/** Builds the multipart body: one entry per file, then the payload (objects sent as JSON). */
++export function buildUploadForm(files: Record<string, File>, payload?: unknown): FormData {
++  const form = new FormData();
++
++  for (const [name, file] of Object.entries(files)) {
++    form.append(name, file);
++  }
++
++  if (payload) {
++    for (const [key, value] of Object.entries(payload)) {
++      form.append(key, typeof value === 'object' ? JSON.stringify(value) : value);
++    }
++  }
++
++  return form;
++}
++
++/** Sends the form, reporting upload progress and then the final status and body. */
++export function sendUploadForm(
++  httpClient: HttpClient,
++  method: string,
++  url: string,
++  form: FormData,
++  handlers: UploadRequestHandlers,
++): Subscription {
++  return httpClient
++    .request(method, url, {
++      body: form,
++      observe: 'events',
++      reportProgress: true,
++      responseType: 'text',
++    })
++    .subscribe({
++      next: (event) => {
++        if (event.type === HttpEventType.UploadProgress && event.total) {
++          handlers.onProgress(Math.floor((event.loaded / event.total) * 100));
++        } else if (event instanceof HttpResponse) {
++          handlers.onResponse(event.status, event.body);
++        }
++      },
++      error: (error: unknown) => {
++        if (error instanceof HttpErrorResponse) {
++          handlers.onResponse(error.status, error.error);
++        } else {
++          // Interceptors may propagate an extracted API error rather than the
++          // original HttpErrorResponse.
++          handlers.onResponse(-1, error);
++        }
++      },
++    });
++}
++
++/** Works out what an upload response means: blocked by a firewall, accepted, or failed. */
++export function interpretUploadResponse(
++  status: number,
++  responseBody: unknown,
++  externalName: string,
++): UploadOutcome {
++  const response = parseUploadResponse(status, responseBody, externalName);
++  const supportId = extractWafSupportId(response);
++
++  if (supportId) {
++    return {kind: 'denied', supportId};
++  }
++
++  const isOk = status >= 200 && status < 300;
++  if (isOk && typeof response !== 'string') {
++    return {kind: 'success', response};
++  }
++
++  return {
++    kind: 'failure',
++    response,
++    error: isOk ? INVALID_UPLOAD_RESPONSE_MESSAGE : extractUploadError(response),
++  };
++}
++
++/** Shows the dialog explaining that a network security service rejected the upload. */
++export function showRequestDeniedDialog(
++  dialog: MatDialog,
++  supportId: string,
++  requestedAt: Date | null,
++): void {
++  dialog.open(SubmissionRequestDeniedModalComponent, {
++    autoFocus: false,
++    width: '100%',
++    maxWidth: '640px',
++    data: {
++      requestedAt: requestedAt ?? new Date(),
++      supportId,
++    },
++  });
++}
++
++function parseUploadResponse(status: number, responseBody: unknown, externalName: string): unknown {
++  if (status === 0) {
++    return {error: `Could not connect to the ${externalName} server`};
++  }
++
++  if (typeof responseBody !== 'string') {
++    return responseBody;
++  }
++
++  try {
++    return JSON.parse(responseBody);
++  } catch {
++    return responseBody;
++  }
++}
++
++function extractUploadError(response: unknown): string {
++  if (typeof response === 'string') {
++    return response;
++  }
++
++  if (response && typeof response === 'object' && 'error' in response) {
++    const error = response.error;
++    return typeof error === 'string' ? error : JSON.stringify(error);
++  }
++
++  return 'Unknown error';
++}
+diff --git a/src/app/common/submission-file-upload/submission-file-upload.component.html b/src/app/common/submission-file-upload/submission-file-upload.component.html
+new file mode 100644
+index 0000000..6bbc53c
+--- /dev/null
++++ b/src/app/common/submission-file-upload/submission-file-upload.component.html
+@@ -0,0 +1,232 @@
++@if (!isUploading) {
++  <div class="flex flex-col gap-2">
++    <div class="flex items-center justify-between gap-2">
++      <span class="flex flex-wrap items-baseline gap-x-2">
++        <span class="text-gray-600">
++          {{ selectedCount }} of {{ rows.length }}
++          {{ rows.length === 1 ? 'file' : 'files' }} selected
++        </span>
++        <span class="text-sm text-gray-500">You can drop a file onto any row</span>
++      </span>
++      <button
++        mat-button
++        type="button"
++        [disabled]="selectedCount === 0 || loadingPreviousFiles"
++        (click)="clearAll()"
++      >
++        Clear all
++      </button>
++    </div>
++
++    @if (loadingPreviousFiles) {
++      <div class="flex flex-col gap-1 text-sm text-gray-600">
++        <span>Loading the files from your last submission…</span>
++        <mat-progress-bar mode="indeterminate"></mat-progress-bar>
++      </div>
++    }
++
++    @if (previousFilesFailed) {
++      <p class="text-sm text-gray-600">
++        We couldn't load the files from your last submission, so please choose them again.
++      </p>
++    }
++
++    @if (requirementsChanged) {
++      <p class="text-sm text-gray-600">
++        The required files for this task have changed since your last submission, so choose all
++        files again.
++      </p>
++    }
++
++    @if (showUnchangedMessage) {
++      <output class="block rounded-md bg-amber-50 px-3 py-2 text-sm text-amber-800">
++        Replace at least one file before resubmitting based on your tutor's feedback.
++      </output>
++    }
++
++    @for (row of rows; track row.key) {
++      <div
++        class="flex items-center gap-2 rounded-lg border-2 px-2 py-1 transition-colors"
++        [class.bg-blue-50]="row.dragOver"
++        [class.border-amber-400]="isSameAsLastSubmission(row) && !row.dragOver && !row.invalid"
++        [class.border-blue-500]="row.dragOver"
++        [class.border-dashed]="!row.file"
++        [class.border-gray-200]="
++          row.file && !row.dragOver && !row.invalid && !isSameAsLastSubmission(row)
++        "
++        [class.border-gray-300]="!row.file && !row.dragOver && !row.invalid"
++        [class.border-red-400]="row.invalid && !row.dragOver"
++        (dragleave)="onDragLeave($event, row)"
++        (dragover)="onDragOver($event, row)"
++        (drop)="onFileDropped($event, row)"
++      >
++        <button
++          class="flex min-w-0 flex-1 cursor-pointer items-center gap-3 rounded-md p-1 text-left"
++          type="button"
++          [attr.aria-label]="(row.file ? 'Replace file for ' : 'Choose file for ') + row.name"
++          (click)="fileInput.click()"
++        >
++          <span class="relative shrink-0">
++            <span
++              class="flex size-12 items-center justify-center overflow-hidden rounded-md bg-gray-100"
++            >
++              @switch (thumbnailFor(row)) {
++                @case ('image') {
++                  <img
++                    alt=""
++                    class="size-full object-cover"
++                    [src]="row.previewUrl"
++                    (error)="onPreviewError(row)"
++                  />
++                }
++                @case ('pdf') {
++                  <mat-icon class="text-gray-700">picture_as_pdf</mat-icon>
++                }
++                @case ('badge') {
++                  <span class="px-1 font-mono text-[11px] font-semibold text-gray-700 uppercase">
++                    {{ extensionLabel(row.file) }}
++                  </span>
++                }
++                @default {
++                  <mat-icon class="text-gray-500">{{ row.icon }}</mat-icon>
++                }
++              }
++            </span>
++            @if (row.file && !row.checking) {
++              <mat-icon
++                aria-hidden="true"
++                class="absolute -right-1.5 -bottom-1.5 size-[18px]! rounded-full bg-white text-[18px]! text-green-600"
++              >
++                check_circle
++              </mat-icon>
++            }
++          </span>
++
++          <span class="flex min-w-0 flex-col">
++            <span class="flex min-w-0 flex-wrap items-center gap-x-2">
++              <span class="truncate font-medium text-gray-900" [matTooltip]="row.name">
++                {{ row.name }}
++              </span>
++              @if (!row.invalid && isSameAsLastSubmission(row)) {
++                <span class="inline-flex shrink-0 items-center gap-1 text-sm text-amber-800">
++                  <mat-icon aria-hidden="true" class="size-4! text-[16px]! leading-none!">
++                    info
++                  </mat-icon>
++                  Same as your last submission
++                </span>
++              }
++            </span>
++            @if (row.invalid && row.tooLarge) {
++              <span class="text-sm text-red-600">
++                File is too large. The limit is {{ maxFileSizeMb }} MB per file.
++              </span>
++            } @else if (row.invalid) {
++              <span class="text-sm text-red-600">
++                Invalid file. Accepts: {{ acceptedList(row) }}
++              </span>
++            } @else if (row.file && row.fromLastSubmission) {
++              <span class="truncate text-sm text-gray-500">
++                From your last submission · {{ formatSize(row.file.size) }}
++              </span>
++            } @else if (row.file) {
++              <span class="truncate text-sm text-gray-500">
++                {{ row.file.name }} · {{ formatSize(row.file.size) }}
++              </span>
++            } @else {
++              <span class="text-sm text-gray-500">{{ dropHint(row) }}</span>
++            }
++          </span>
++        </button>
++
++        <input
++          #fileInput
++          class="hidden"
++          type="file"
++          [accept]="row.accept"
++          [attr.aria-label]="'Choose file for ' + row.name"
++          [id]="'submission-file-' + row.key"
++          (change)="onFileSelected($event, row)"
++        />
++
++        @if (canUndo(row)) {
++          <button
++            mat-icon-button
++            matTooltip="Undo: put back the file from your last submission"
++            type="button"
++            [attr.aria-label]="'Undo, put back the last submitted file for ' + row.name"
++            (click)="undoRow(row)"
++          >
++            <mat-icon>undo</mat-icon>
++          </button>
++        }
++
++        @if (row.file) {
++          <button
++            mat-icon-button
++            matTooltip="Replace file"
++            type="button"
++            [attr.aria-label]="'Replace file for ' + row.name"
++            (click)="fileInput.click()"
++          >
++            <mat-icon>edit</mat-icon>
++          </button>
++          <button
++            mat-icon-button
++            matTooltip="Remove file"
++            type="button"
++            [attr.aria-label]="'Remove file for ' + row.name"
++            (click)="removeFile(row)"
++          >
++            <mat-icon>close</mat-icon>
++          </button>
++        } @else {
++          <button mat-stroked-button type="button" (click)="fileInput.click()">Choose file</button>
++        }
++      </div>
++    }
++  </div>
++} @else {
++  @if (!uploadingInfo?.complete) {
++    <div class="flex min-h-75 w-full flex-col items-center justify-center gap-3">
++      <div class="flex items-center justify-center gap-1">
++        @for (row of rows; track row.key) {
++          <mat-icon class="size-[75px]! text-[75px]!">{{ row.icon }}</mat-icon>
++        }
++        <mat-icon class="size-[75px]! text-[75px]!">arrow_right_alt</mat-icon>
++        <i class="logo size-[75px]"></i>
++      </div>
++
++      <mat-progress-bar mode="determinate" [value]="uploadingInfo?.progress ?? 0">
++      </mat-progress-bar>
++    </div>
++  } @else {
++    <div class="flex min-h-75 flex-col items-center justify-center gap-3">
++      <div class="flex w-full items-center justify-center gap-3">
++        <mat-icon
++          class="size-[50px]! text-[50px]!"
++          [color]="uploadingInfo.success ? 'primary' : 'warn'"
++        >
++          {{ uploadingInfo.success ? 'check_circle' : 'cancel' }}
++        </mat-icon>
++
++        <strong class="text-2xl">
++          File Upload {{ uploadingInfo.success ? 'Successful' : 'Failed' }}
++        </strong>
++      </div>
++
++      @if (!uploadingInfo.success) {
++        <div class="flex max-w-xl flex-col items-center justify-center">
++          <hr class="border-b border-gray-300" />
++          <p><strong>Error Message:</strong> {{ uploadingInfo.error }}</p>
++
++          <div class="flex gap-3">
++            <button color="primary" mat-button type="button" (click)="retryUpload()">
++              Retry Upload
++            </button>
++            <button mat-button type="button" (click)="cancelAfterFailure()">Cancel</button>
++          </div>
++        </div>
++      }
++    </div>
++  }
++}
+diff --git a/src/app/common/submission-file-upload/submission-file-upload.component.spec.ts b/src/app/common/submission-file-upload/submission-file-upload.component.spec.ts
+new file mode 100644
+index 0000000..c432fe5
+--- /dev/null
++++ b/src/app/common/submission-file-upload/submission-file-upload.component.spec.ts
+@@ -0,0 +1,489 @@
++import JSZip from 'jszip';
++import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
++import {HttpClient, provideHttpClient} from '@angular/common/http';
++import {HttpTestingController, provideHttpClientTesting} from '@angular/common/http/testing';
++import {TestBed} from '@angular/core/testing';
++import {MatDialog} from '@angular/material/dialog';
++import {BehaviorSubject} from 'rxjs';
++import {FileDownloaderService} from 'src/app/common/file-downloader/file-downloader.service';
++import {DoubtfireConstants} from 'src/app/config/constants/doubtfire-constants';
++import {SubmissionFileUploadComponent} from './submission-file-upload.component';
++
++const UPLOAD_URL = 'http://localhost/api/projects/1/task_def_id/2/submission';
++const PREVIOUS_FILES_URL = 'http://localhost/api/projects/1/task_def_id/2/submission_files';
++
++function makeFile(name: string, content = 'content'): File {
++  return new File([content], name);
++}
++
++/** Private helpers the tests replace, so they don't depend on the network or Web Crypto. */
++interface ComponentInternals {
++  fingerprint: (file: Blob) => Promise<string | null>;
++  downloadArchive: (url: string) => Promise<Blob>;
++}
++
++describe('SubmissionFileUploadComponent', () => {
++  let httpMock: HttpTestingController;
++  let component: SubmissionFileUploadComponent;
++  let readyStates: boolean[];
++
++  function build(
++    options: {
++      previousFiles?: Blob | Error;
++      requireChangedFile?: boolean;
++      files?: SubmissionFileUploadComponent['files'];
++    } = {},
++  ): SubmissionFileUploadComponent {
++    const built = new SubmissionFileUploadComponent(
++      TestBed.inject(HttpClient),
++      TestBed.inject(DoubtfireConstants),
++      TestBed.inject(MatDialog),
++      TestBed.inject(FileDownloaderService),
++    );
++    built.files = options.files ?? {
++      file0: {name: 'Worksheet', type: 'document'},
++      file1: {name: 'list.cpp', type: 'code'},
++      file2: {name: 'Study Notes', type: 'image'},
++    };
++    // Kept files count as Fix & Resubmit unless a test says otherwise.
++    built.requireChangedFile = options.requireChangedFile ?? !!options.previousFiles;
++    built.url = UPLOAD_URL;
++
++    // A fingerprint based on the contents, so identical files match whatever their name.
++    const internals = built as unknown as ComponentInternals;
++    vi.spyOn(internals, 'fingerprint').mockImplementation(
++      async (file: Blob) => `sha:${await file.text()}`,
++    );
++
++    if (options.previousFiles) {
++      built.previousFilesUrl = PREVIOUS_FILES_URL;
++      const previousFiles = options.previousFiles;
++      vi.spyOn(internals, 'downloadArchive').mockImplementation(() =>
++        previousFiles instanceof Error
++          ? Promise.reject(previousFiles)
++          : Promise.resolve(previousFiles),
++      );
++    }
++
++    readyStates = [];
++    built.isReadyChange.subscribe((ready) => readyStates.push(ready));
++    built.ngOnInit();
++    return built;
++  }
++
++  async function settle(): Promise<void> {
++    await vi.waitFor(() => {
++      expect(component.loadingPreviousFiles).toBe(false);
++      expect(component.isCheckingFiles).toBe(false);
++    });
++  }
++
++  async function fillAllRows(): Promise<void> {
++    component.setFile(component.rows[0], makeFile('worksheet.pdf'));
++    component.setFile(component.rows[1], makeFile('list.cpp'));
++    component.setFile(component.rows[2], makeFile('notes.png'));
++    await settle();
++  }
++
++  async function lastSubmissionZip(): Promise<Blob> {
++    const zip = new JSZip();
++    zip.file('42/000-Worksheet.pdf', 'old worksheet');
++    zip.file('42/001-list.cpp', 'old list');
++    zip.file('42/002-Study Notes.jpg', 'old notes');
++    zip.file('42/__MACOSX/._001-list.cpp', 'hidden');
++    return zip.generateAsync({type: 'blob'});
++  }
++
++  beforeEach(() => {
++    vi.useFakeTimers();
++    URL.createObjectURL = vi.fn(() => 'blob:preview');
++    URL.revokeObjectURL = vi.fn();
++
++    TestBed.configureTestingModule({
++      providers: [
++        provideHttpClient(),
++        provideHttpClientTesting(),
++        {provide: MatDialog, useValue: {open: vi.fn()}},
++        {provide: FileDownloaderService, useValue: {downloadBlob: vi.fn()}},
++        {
++          provide: DoubtfireConstants,
++          useValue: {ExternalName: new BehaviorSubject('OnTrack')},
++        },
++      ],
++    });
++
++    httpMock = TestBed.inject(HttpTestingController);
++    component = build();
++  });
++
++  afterEach(() => {
++    component.ngOnDestroy();
++    httpMock.verify();
++    vi.useRealTimers();
++  });
++
++  it('creates one row per upload requirement, in order', () => {
++    expect(component.rows.map((row) => row.key)).toEqual(['file0', 'file1', 'file2']);
++    expect(component.rows.map((row) => row.name)).toEqual(['Worksheet', 'list.cpp', 'Study Notes']);
++    expect(component.rows[0].accept).toBe('.pdf,.ps,.docx');
++    expect(component.selectedCount).toBe(0);
++    expect(readyStates).toEqual([false]);
++  });
++
++  it('uses the right article in the drop hint', () => {
++    expect(component.dropHint(component.rows[0])).toBe('Drop a PDF file here or click to choose');
++    expect(component.dropHint(component.rows[2])).toBe(
++      'Drop an image file here or click to choose',
++    );
++  });
++
++  it('rejects a file with the wrong extension and keeps the row empty', () => {
++    const row = component.rows[0];
++
++    component.setFile(row, makeFile('notes.txt'));
++
++    expect(row.file).toBeNull();
++    expect(row.invalid).toBe(true);
++
++    vi.advanceTimersByTime(5000);
++    expect(row.invalid).toBe(false);
++  });
++
++  it('keeps the previous file when a replacement is invalid', () => {
++    const row = component.rows[0];
++    const original = makeFile('worksheet.pdf');
++
++    component.setFile(row, original);
++    component.setFile(row, makeFile('worksheet.exe'));
++
++    expect(row.file).toBe(original);
++    expect(row.invalid).toBe(true);
++  });
++
++  it('rejects a file over the size limit and keeps the row empty', () => {
++    component.maxFileSize = 5;
++    const row = component.rows[1];
++
++    component.setFile(row, makeFile('list.cpp', 'more than five bytes'));
++
++    expect(row.file).toBeNull();
++    expect(row.invalid).toBe(true);
++    expect(row.tooLarge).toBe(true);
++
++    vi.advanceTimersByTime(5000);
++    expect(row.invalid).toBe(false);
++    expect(row.tooLarge).toBe(false);
++  });
++
++  it('only matches whole extensions', () => {
++    const codeRow = component.rows[1];
++
++    component.setFile(codeRow, makeFile('compiled.pyc'));
++
++    expect(codeRow.file).toBeNull();
++  });
++
++  it('becomes ready once every row has a file, and not after one is removed', async () => {
++    component.setFile(component.rows[0], makeFile('worksheet.pdf'));
++    component.setFile(component.rows[1], makeFile('list.cpp'));
++    await settle();
++    expect(component.isReady).toBe(false);
++
++    component.setFile(component.rows[2], makeFile('notes.png'));
++    await settle();
++    expect(component.isReady).toBe(true);
++    expect(readyStates.at(-1)).toBe(true);
++
++    component.removeFile(component.rows[1]);
++    expect(component.isReady).toBe(false);
++    expect(readyStates.at(-1)).toBe(false);
++  });
++
++  it('is not ready while a new file is still being checked', () => {
++    component.setFile(component.rows[0], makeFile('worksheet.pdf'));
++    component.setFile(component.rows[1], makeFile('list.cpp'));
++    component.setFile(component.rows[2], makeFile('notes.png'));
++
++    expect(component.isCheckingFiles).toBe(true);
++    expect(component.isReady).toBe(false);
++  });
++
++  it('shows image previews and releases them when cleared', () => {
++    const imageRow = component.rows[2];
++
++    component.setFile(imageRow, makeFile('notes.png'));
++    expect(imageRow.previewUrl).toBe('blob:preview');
++    expect(component.thumbnailFor(imageRow)).toBe('image');
++
++    component.clearAll();
++    expect(imageRow.file).toBeNull();
++    expect(imageRow.previewUrl).toBeNull();
++    expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:preview');
++    expect(component.selectedCount).toBe(0);
++  });
++
++  it('uses a PDF icon for PDFs and an extension badge for other files', () => {
++    component.setFile(component.rows[0], makeFile('worksheet.pdf'));
++    component.setFile(component.rows[1], makeFile('list.cpp'));
++
++    expect(component.thumbnailFor(component.rows[0])).toBe('pdf');
++    expect(component.thumbnailFor(component.rows[1])).toBe('badge');
++    expect(component.extensionLabel(component.rows[1].file)).toBe('cpp');
++  });
++
++  it('sends every file and the payload in one request, then reports success', async () => {
++    const onBeforeUpload = vi.fn();
++    const onSuccess = vi.fn();
++    const onComplete = vi.fn();
++    component.onBeforeUpload = onBeforeUpload;
++    component.onSuccess = onSuccess;
++    component.onComplete = onComplete;
++    component.payload = {comment: 'Please check my tests', contributions: [{pts: 3}]};
++
++    await fillAllRows();
++    component.startUpload();
++
++    expect(onBeforeUpload).toHaveBeenCalled();
++    expect(component.isUploading).toBe(true);
++
++    const request = httpMock.expectOne(UPLOAD_URL);
++    expect(request.request.method).toBe('POST');
++    const body = request.request.body as FormData;
++    expect((body.get('file0') as File).name).toBe('worksheet.pdf');
++    expect((body.get('file1') as File).name).toBe('list.cpp');
++    expect((body.get('file2') as File).name).toBe('notes.png');
++    expect(body.get('comment')).toBe('Please check my tests');
++    expect(body.get('contributions')).toBe('[{"pts":3}]');
++
++    request.flush(JSON.stringify({id: 5, project_id: 1, status: 'ready_for_feedback'}));
++    vi.advanceTimersByTime(2000);
++
++    expect(onSuccess).toHaveBeenCalledWith({id: 5, project_id: 1, status: 'ready_for_feedback'});
++    expect(component.uploadingInfo.success).toBe(true);
++
++    vi.advanceTimersByTime(2500);
++    expect(onComplete).toHaveBeenCalled();
++  });
++
++  it('does not upload until every row has a file', () => {
++    component.setFile(component.rows[0], makeFile('worksheet.pdf'));
++
++    component.startUpload();
++
++    expect(component.isUploading).toBe(false);
++    httpMock.expectNone(UPLOAD_URL);
++  });
++
++  it('shows the server error when the upload fails', async () => {
++    await fillAllRows();
++    component.startUpload();
++
++    httpMock.expectOne(UPLOAD_URL).flush(JSON.stringify({error: 'Submissions are closed'}), {
++      status: 403,
++      statusText: 'Forbidden',
++    });
++    vi.advanceTimersByTime(2000);
++
++    expect(component.uploadingInfo.success).toBe(false);
++    expect(component.uploadingInfo.error).toBe('Submissions are closed');
++  });
++
++  it('passes the support ID on when a network security service blocks the upload', async () => {
++    const onRequestDenied = vi.fn();
++    component.onRequestDenied = onRequestDenied;
++
++    await fillAllRows();
++    component.startUpload();
++
++    httpMock
++      .expectOne(UPLOAD_URL)
++      .flush(
++        '<html>Request Rejected. The requested URL was rejected. Your support ID is 12345</html>',
++        {status: 403, statusText: 'Forbidden'},
++      );
++    vi.advanceTimersByTime(2000);
++
++    expect(onRequestDenied).toHaveBeenCalledWith('12345');
++    expect(component.uploadingInfo.success).toBe(false);
++  });
++
++  describe('keeping the previous version (Fix & Resubmit)', () => {
++    // JSZip schedules its work on timers, so building and reading zips needs real ones.
++    beforeEach(() => {
++      vi.useRealTimers();
++    });
++
++    it('fills each row with the matching file from the last submission', async () => {
++      component.ngOnDestroy();
++      component = build({previousFiles: await lastSubmissionZip()});
++      expect(component.loadingPreviousFiles).toBe(true);
++
++      await settle();
++
++      expect(component.rows.map((row) => row.file?.name)).toEqual([
++        '000-Worksheet.pdf',
++        '001-list.cpp',
++        '002-Study Notes.jpg',
++      ]);
++      expect(component.rows.every((row) => row.fromLastSubmission)).toBe(true);
++      expect(component.selectedCount).toBe(3);
++    });
++
++    it('stays blocked until at least one file differs from the last submission', async () => {
++      component.ngOnDestroy();
++      component = build({previousFiles: await lastSubmissionZip()});
++      await settle();
++
++      expect(component.isReady).toBe(false);
++      expect(component.showUnchangedMessage).toBe(true);
++
++      component.setFile(component.rows[1], makeFile('list.cpp', 'fixed list'));
++      await settle();
++
++      expect(component.rows[1].fromLastSubmission).toBe(false);
++      expect(component.showUnchangedMessage).toBe(false);
++      expect(component.isReady).toBe(true);
++      expect(readyStates.at(-1)).toBe(true);
++    });
++
++    it('treats re-adding an identical file as unchanged', async () => {
++      component.ngOnDestroy();
++      component = build({previousFiles: await lastSubmissionZip()});
++      await settle();
++
++      component.setFile(component.rows[1], makeFile('my-list.cpp', 'old list'));
++      await settle();
++
++      expect(component.isReady).toBe(false);
++      expect(component.showUnchangedMessage).toBe(true);
++      expect(component.isSameAsLastSubmission(component.rows[1])).toBe(true);
++      expect(component.isSameAsLastSubmission(component.rows[0])).toBe(false);
++
++      component.setFile(component.rows[1], makeFile('my-list.cpp', 'fixed list'));
++      await settle();
++      expect(component.isSameAsLastSubmission(component.rows[1])).toBe(false);
++    });
++
++    it('lets the student undo removing or replacing a kept file', async () => {
++      component.ngOnDestroy();
++      component = build({previousFiles: await lastSubmissionZip()});
++      await settle();
++      const imageRow = component.rows[2];
++      const reportRow = component.rows[0];
++      expect(component.canUndo(imageRow)).toBe(false);
++
++      // Removes the image by mistake, then undoes it.
++      component.removeFile(imageRow);
++      expect(component.canUndo(imageRow)).toBe(true);
++      component.undoRow(imageRow);
++      expect(imageRow.file?.name).toBe('002-Study Notes.jpg');
++      expect(imageRow.fromLastSubmission).toBe(true);
++      expect(component.canUndo(imageRow)).toBe(false);
++
++      // Replaces the report as the tutor asked; undo is offered but not needed.
++      component.setFile(reportRow, makeFile('report-v2.pdf', 'fixed report'));
++      await settle();
++      expect(component.canUndo(reportRow)).toBe(true);
++      expect(component.isReady).toBe(true);
++
++      // Undoing the report puts the submission back to unchanged.
++      component.undoRow(reportRow);
++      expect(component.isReady).toBe(false);
++      expect(component.showUnchangedMessage).toBe(true);
++    });
++
++    it('lets unchanged kept files be submitted when a change is not required', async () => {
++      component.ngOnDestroy();
++      component = build({previousFiles: await lastSubmissionZip(), requireChangedFile: false});
++      await settle();
++
++      expect(component.selectedCount).toBe(3);
++      expect(component.showUnchangedMessage).toBe(false);
++      expect(component.isReady).toBe(true);
++    });
++
++    it.each([
++      {
++        reason: 'the number of upload requirements has changed',
++        files: {'000-Worksheet.pdf': 'old worksheet', '001-list.cpp': 'old list'},
++      },
++      {
++        // Same number of files, but the second (a PDF) now lines up with the code requirement.
++        reason: 'a kept file no longer fits its row because requirements shifted',
++        files: {
++          '000-Worksheet.pdf': 'old worksheet',
++          '001-Report.pdf': 'old report',
++          '002-Study Notes.jpg': 'old notes',
++        },
++      },
++    ])('starts empty when $reason', async ({files}) => {
++      const zip = new JSZip();
++      Object.entries(files).forEach(([name, content]) => zip.file(`42/${name}`, content));
++      component.ngOnDestroy();
++      component = build({previousFiles: await zip.generateAsync({type: 'blob'})});
++      await settle();
++
++      expect(component.requirementsChanged).toBe(true);
++      expect(component.selectedCount).toBe(0);
++    });
++
++    it('still knows the submitted file when the student picks one while loading', async () => {
++      component.ngOnDestroy();
++      component = build({previousFiles: await lastSubmissionZip()});
++
++      // Picked before the last submission has finished loading, with identical contents
++      component.setFile(component.rows[1], makeFile('my-list.cpp', 'old list'));
++      await settle();
++
++      expect(component.rows[1].file?.name).toBe('my-list.cpp');
++      expect(component.rows[1].fromLastSubmission).toBe(false);
++      expect(component.isSameAsLastSubmission(component.rows[1])).toBe(true);
++      expect(component.canUndo(component.rows[1])).toBe(true);
++      expect(component.isReady).toBe(false);
++      expect(component.showUnchangedMessage).toBe(true);
++    });
++
++    it('restores the .tar.gz name of an archive stored as .gz', async () => {
++      const zip = new JSZip();
++      zip.file('42/000-Program.gz', 'old archive');
++      zip.file('42/001-Report.pdf', 'old report');
++      component.ngOnDestroy();
++      component = build({
++        previousFiles: await zip.generateAsync({type: 'blob'}),
++        files: {
++          file0: {name: 'Program', type: 'zip'},
++          file1: {name: 'Report', type: 'document'},
++        },
++      });
++      await settle();
++
++      expect(component.rows[0].file?.name).toBe('000-Program.tar.gz');
++      expect(component.rows[0].fromLastSubmission).toBe(true);
++      expect(component.selectedCount).toBe(2);
++    });
++
++    it('starts with empty rows when there is no previous submission', async () => {
++      component.ngOnDestroy();
++      component = build({previousFiles: new Blob(['%PDF-1.4 FileNotFound'])});
++      await settle();
++
++      expect(component.selectedCount).toBe(0);
++      expect(component.previousFilesFailed).toBe(false);
++
++      await fillAllRows();
++      expect(component.isReady).toBe(true);
++    });
++
++    it('lets the student choose files again when the last submission cannot load', async () => {
++      component.ngOnDestroy();
++      component = build({previousFiles: new Error('network down')});
++      await settle();
++
++      expect(component.previousFilesFailed).toBe(true);
++      expect(component.selectedCount).toBe(0);
++
++      await fillAllRows();
++      expect(component.isReady).toBe(true);
++    });
++  });
++});
+diff --git a/src/app/common/submission-file-upload/submission-file-upload.component.ts b/src/app/common/submission-file-upload/submission-file-upload.component.ts
+new file mode 100644
+index 0000000..85fc3f6
+--- /dev/null
++++ b/src/app/common/submission-file-upload/submission-file-upload.component.ts
+@@ -0,0 +1,642 @@
++import JSZip from 'jszip';
++import {HttpClient} from '@angular/common/http';
++import {
++  ChangeDetectionStrategy,
++  Component,
++  EventEmitter,
++  Input,
++  OnChanges,
++  OnDestroy,
++  OnInit,
++  Output,
++  SimpleChanges,
++} from '@angular/core';
++import {MatDialog} from '@angular/material/dialog';
++import {Subscription} from 'rxjs';
++import {
++  getOrderedUploadFileIndex,
++  isArchivePathHidden,
++} from 'src/app/common/archive-viewer/archive-path.helpers';
++import {FileDownloaderService} from 'src/app/common/file-downloader/file-downloader.service';
++import {
++  downloadArchiveBlob,
++  isZipArchive,
++} from 'src/app/common/file-downloader/submission-archive.helpers';
++import {ACCEPTED_TYPES, FileUploadSpec} from 'src/app/common/file-uploader/file-uploader.component';
++import {
++  UPLOAD_BLOCKED_MESSAGE,
++  buildUploadForm,
++  interpretUploadResponse,
++  sendUploadForm,
++  showRequestDeniedDialog,
++} from 'src/app/common/file-uploader/upload-request.helpers';
++import {DoubtfireConstants} from 'src/app/config/constants/doubtfire-constants';
++
++type AcceptedTypeKey = keyof typeof ACCEPTED_TYPES;
++
++export type SubmissionFileThumbnail = 'image' | 'pdf' | 'badge' | 'empty';
++
++export interface SubmissionFileRow {
++  key: string;
++  name: string;
++  typeLabel: string;
++  icon: string;
++  accept: string;
++  extensions: readonly string[];
++  file: File | null;
++  previewUrl: string | null;
++  invalid: boolean;
++  /** True when the rejected file was over the size limit (otherwise it was the wrong type). */
++  tooLarge: boolean;
++  dragOver: boolean;
++  /** True while the row still holds the file kept from the last submission. */
++  fromLastSubmission: boolean;
++  /** SHA-256 of the current file, or null if there is none or it couldn't be worked out. */
++  sha256: string | null;
++  /** True while the current file's fingerprint is being worked out. */
++  checking: boolean;
++  /** SHA-256 of the last submission's file for this requirement, if one was kept. */
++  previousSha256: string | null;
++  /** The last submission's file for this requirement, kept so Undo can put it back. */
++  previousFile: File | null;
++}
++
++interface UploadingInfo {
++  progress: number;
++  success: boolean | null;
++  error: string | null;
++  complete: boolean;
++}
++
++const INVALID_FILE_MESSAGE_MS = 5000;
++
++/**
++ * Lets a student choose one file per upload requirement, each in its own row and drop zone,
++ * then sends all files together in one request (the same request the old file uploader makes).
++ *
++ * When `previousFilesUrl` is set (the task has been submitted before), the rows start with the
++ * files from the last submission. With `requireChangedFile` (Fix & Resubmit), the upload stays
++ * blocked until at least one file differs from it.
++ */
++@Component({
++  selector: 'f-submission-file-upload',
++  templateUrl: './submission-file-upload.component.html',
++  changeDetection: ChangeDetectionStrategy.Eager,
++  standalone: false,
++})
++export class SubmissionFileUploadComponent implements OnInit, OnChanges, OnDestroy {
++  @Input() files: FileUploadSpec;
++  @Input() url: string;
++  @Input() payload?: unknown;
++  /** Address of the last submission's files; set when the task has been submitted before. */
++  @Input() previousFilesUrl?: string;
++  /** Block the upload until at least one file differs from the last submission (Fix & Resubmit). */
++  @Input() requireChangedFile = false;
++  /** Per-file limit in bytes; larger files are rejected before upload. */
++  @Input() maxFileSize?: number | null;
++
++  @Input() onBeforeUpload?: () => void;
++  @Input() onSuccess?: (response) => void;
++  @Input() onFailure?: (response) => void;
++  @Input() onRequestDenied?: (supportId: string) => void;
++  @Input() onComplete?: () => void;
++  @Input() onClickFailureCancel?: () => void;
++
++  @Output() readonly isReadyChange: EventEmitter<boolean> = new EventEmitter();
++  @Output() readonly uploadReady: EventEmitter<() => void> = new EventEmitter();
++
++  public rows: SubmissionFileRow[] = [];
++  public isUploading = false;
++  public uploadingInfo: UploadingInfo | null = null;
++  public loadingPreviousFiles = false;
++  public previousFilesFailed = false;
++  /** The upload requirements changed since the last submission, so its files weren't used. */
++  public requirementsChanged = false;
++
++  /** True once kept files are in place and must have at least one change before upload. */
++  private enforceChangedFile = false;
++  private previousFilesLoadToken = 0;
++  private uploadRequestedAt: Date | null = null;
++  private externalName = 'OnTrack';
++  private externalNameSubscription?: Subscription;
++  private readonly invalidTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
++
++  constructor(
++    private readonly httpClient: HttpClient,
++    private readonly constants: DoubtfireConstants,
++    private readonly dialog: MatDialog,
++    private readonly fileDownloader: FileDownloaderService,
++  ) {}
++
++  ngOnInit(): void {
++    this.createRows(this.files);
++    this.uploadReady.emit(this.startUpload.bind(this));
++    this.emitReadyState();
++
++    if (this.previousFilesUrl) {
++      void this.loadPreviousFiles(this.previousFilesUrl);
++    }
++
++    this.externalNameSubscription = this.constants.ExternalName.subscribe((name) => {
++      this.externalName = name;
++    });
++  }
++
++  ngOnChanges(changes: SimpleChanges): void {
++    if (changes['files'] && !changes['files'].firstChange) {
++      this.createRows(changes['files'].currentValue);
++      this.emitReadyState();
++    }
++  }
++
++  ngOnDestroy(): void {
++    this.previousFilesLoadToken++;
++    this.externalNameSubscription?.unsubscribe();
++    this.invalidTimers.forEach((timer) => clearTimeout(timer));
++    this.invalidTimers.clear();
++    this.rows.forEach((row) => this.revokePreview(row));
++  }
++
++  public get selectedCount(): number {
++    return this.rows.filter((row) => row.file).length;
++  }
++
++  public get isReady(): boolean {
++    return (
++      this.rows.length > 0 &&
++      this.rows.every((row) => row.file) &&
++      !this.loadingPreviousFiles &&
++      !this.isCheckingFiles &&
++      (!this.enforceChangedFile || this.hasChangedFile)
++    );
++  }
++
++  /** True while a newly chosen file's fingerprint is still being worked out. */
++  public get isCheckingFiles(): boolean {
++    return this.rows.some((row) => row.checking);
++  }
++
++  /** True when at least one file differs from the last submission. */
++  public get hasChangedFile(): boolean {
++    return this.rows.some((row) => row.file && row.sha256 !== row.previousSha256);
++  }
++
++  /** Every row is filled, but nothing differs from the last submission yet. */
++  public get showUnchangedMessage(): boolean {
++    return (
++      this.enforceChangedFile &&
++      this.rows.every((row) => row.file) &&
++      !this.isCheckingFiles &&
++      !this.hasChangedFile
++    );
++  }
++
++  public onDragOver(event: DragEvent, row: SubmissionFileRow): void {
++    event.preventDefault();
++    event.stopPropagation();
++    if (!this.isUploading) {
++      row.dragOver = true;
++    }
++  }
++
++  public onDragLeave(event: DragEvent, row: SubmissionFileRow): void {
++    event.preventDefault();
++    event.stopPropagation();
++
++    // Moving over the row's own children also fires dragleave; only clear when leaving the row.
++    const rowElement = event.currentTarget as Node | null;
++    if (rowElement && event.relatedTarget && rowElement.contains(event.relatedTarget as Node)) {
++      return;
++    }
++    row.dragOver = false;
++  }
++
++  public onFileDropped(event: DragEvent, row: SubmissionFileRow): void {
++    event.preventDefault();
++    event.stopPropagation();
++    row.dragOver = false;
++
++    const file = event.dataTransfer?.files?.[0];
++    if (file && !this.isUploading) {
++      this.setFile(row, file);
++    }
++  }
++
++  public onFileSelected(event: Event, row: SubmissionFileRow): void {
++    const input = event.target as HTMLInputElement;
++    const file = input.files?.[0];
++    if (file) {
++      this.setFile(row, file);
++    }
++    input.value = '';
++  }
++
++  public get maxFileSizeMb(): number | null {
++    return this.maxFileSize ? Math.floor(this.maxFileSize / 1_000_000) : null;
++  }
++
++  public setFile(row: SubmissionFileRow, file: File): void {
++    if (!this.isAcceptedFile(row, file)) {
++      this.showInvalidFile(row, false);
++      return;
++    }
++
++    if (this.maxFileSize && file.size > this.maxFileSize) {
++      this.showInvalidFile(row, true);
++      return;
++    }
++
++    this.clearInvalidFile(row);
++    this.applyFile(row, file);
++    row.fromLastSubmission = false;
++    row.sha256 = null;
++    row.checking = true;
++    this.emitReadyState();
++
++    void this.fingerprint(file).then((hash) => {
++      // Ignore the result if the student has already swapped or removed this file.
++      if (row.file === file) {
++        row.sha256 = hash;
++        row.checking = false;
++        this.emitReadyState();
++      }
++    });
++  }
++
++  public removeFile(row: SubmissionFileRow): void {
++    this.clearRow(row);
++    this.emitReadyState();
++  }
++
++  /** The student chose a file that is identical to the one in their last submission. */
++  public isSameAsLastSubmission(row: SubmissionFileRow): boolean {
++    return (
++      row.file !== null &&
++      !row.fromLastSubmission &&
++      !row.checking &&
++      row.previousSha256 !== null &&
++      row.sha256 === row.previousSha256
++    );
++  }
++
++  /** Undo is offered when a row's kept file was removed or replaced. */
++  public canUndo(row: SubmissionFileRow): boolean {
++    return row.previousFile !== null && !row.fromLastSubmission;
++  }
++
++  /** Put the last submission's file back in the row. */
++  public undoRow(row: SubmissionFileRow): void {
++    if (!row.previousFile) {
++      return;
++    }
++
++    this.clearInvalidFile(row);
++    this.applyFile(row, row.previousFile);
++    row.fromLastSubmission = true;
++    row.sha256 = row.previousSha256;
++    row.checking = false;
++    this.emitReadyState();
++  }
++
++  public clearAll(): void {
++    this.rows.forEach((row) => this.clearRow(row));
++    this.emitReadyState();
++  }
++
++  public onPreviewError(row: SubmissionFileRow): void {
++    // Some image types (e.g. TIFF) can't be shown by the browser, so fall back to the badge.
++    this.revokePreview(row);
++  }
++
++  public thumbnailFor(row: SubmissionFileRow): SubmissionFileThumbnail {
++    if (!row.file) {
++      return 'empty';
++    }
++    if (row.previewUrl) {
++      return 'image';
++    }
++    if (this.extensionOf(row.file.name) === 'pdf') {
++      return 'pdf';
++    }
++    return 'badge';
++  }
++
++  public extensionLabel(file: File): string {
++    return this.extensionOf(file.name) || 'file';
++  }
++
++  public dropHint(row: SubmissionFileRow): string {
++    const article = /^[aeiou]/i.test(row.typeLabel) ? 'an' : 'a';
++    return `Drop ${article} ${row.typeLabel} file here or click to choose`;
++  }
++
++  public acceptedList(row: SubmissionFileRow): string {
++    return row.extensions.map((ext) => `.${ext}`).join(', ');
++  }
++
++  public formatSize(bytes: number): string {
++    if (bytes < 1024) {
++      return `${bytes} B`;
++    }
++    if (bytes < 1024 * 1024) {
++      return `${(bytes / 1024).toFixed(1)} KB`;
++    }
++    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
++  }
++
++  public startUpload(): void {
++    if (!this.isReady || this.isUploading) {
++      return;
++    }
++
++    this.onBeforeUpload?.();
++    this.uploadRequestedAt = new Date();
++    this.uploadingInfo = {progress: 5, success: null, error: null, complete: false};
++    this.isUploading = true;
++
++    const files: Record<string, File> = {};
++    for (const row of this.rows) {
++      if (row.file) {
++        files[row.key] = row.file;
++      }
++    }
++
++    sendUploadForm(this.httpClient, 'POST', this.url, buildUploadForm(files, this.payload), {
++      onProgress: (progress) => {
++        this.uploadingInfo.progress = progress;
++      },
++      onResponse: (status, body) => this.handleUploadResponse(status, body),
++    });
++  }
++
++  public retryUpload(): void {
++    this.isUploading = false;
++    this.uploadingInfo = null;
++    this.startUpload();
++  }
++
++  public cancelAfterFailure(): void {
++    if (this.onClickFailureCancel) {
++      this.onClickFailureCancel();
++      return;
++    }
++
++    this.isUploading = false;
++    this.uploadingInfo = null;
++  }
++
++  private createRows(files: FileUploadSpec | undefined): void {
++    this.rows.forEach((row) => this.revokePreview(row));
++
++    this.rows = Object.entries(files ?? {}).map(([key, requirement]) => {
++      const typeKey = (
++        requirement.type === 'archive' ? 'zip' : requirement.type
++      ) as AcceptedTypeKey;
++      const typeData = ACCEPTED_TYPES[typeKey];
++      if (!typeData) {
++        throw new Error(`Invalid type provided to Submission File Upload ${requirement.type}`);
++      }
++
++      return {
++        key,
++        name: requirement.name,
++        typeLabel: typeData.name,
++        icon: typeData.icon,
++        accept: `.${typeData.extensions.join(',.')}`,
++        extensions: typeData.extensions,
++        file: null,
++        previewUrl: null,
++        invalid: false,
++        tooLarge: false,
++        dragOver: false,
++        fromLastSubmission: false,
++        sha256: null,
++        checking: false,
++        previousSha256: null,
++        previousFile: null,
++      };
++    });
++  }
++
++  private applyFile(row: SubmissionFileRow, file: File): void {
++    this.revokePreview(row);
++    row.file = file;
++    row.previewUrl = this.isImageFile(file) ? URL.createObjectURL(file) : null;
++  }
++
++  private clearRow(row: SubmissionFileRow): void {
++    this.revokePreview(row);
++    row.file = null;
++    row.sha256 = null;
++    row.checking = false;
++    row.fromLastSubmission = false;
++  }
++
++  /**
++   * Fill the rows with the files from the last submission. The API sends a placeholder PDF
++   * when there is no stored submission, so anything that isn't a zip means "no previous files".
++   */
++  private async loadPreviousFiles(url: string): Promise<void> {
++    const token = ++this.previousFilesLoadToken;
++    this.loadingPreviousFiles = true;
++    this.previousFilesFailed = false;
++    this.requirementsChanged = false;
++    this.emitReadyState();
++
++    try {
++      const archive = await this.downloadArchive(url);
++      if (token !== this.previousFilesLoadToken || !(await isZipArchive(archive))) {
++        return;
++      }
++
++      const zip = await JSZip.loadAsync(await archive.arrayBuffer());
++      const entries = Object.values(zip.files).filter(
++        (entry) =>
++          !entry.dir &&
++          !isArchivePathHidden(entry.name) &&
++          getOrderedUploadFileIndex(entry.name) !== null,
++      );
++
++      const kept = await this.matchPreviousFiles(entries);
++      if (token !== this.previousFilesLoadToken) {
++        return;
++      }
++
++      // Files are matched to requirements by position. If the requirements have changed since
++      // the last submission (a different number of them, or a file no longer fits its row's
++      // type because the requirements shifted), files could land in the wrong rows: start empty.
++      if (kept === null) {
++        this.requirementsChanged = true;
++        return;
++      }
++
++      for (const {row, file, hash} of kept) {
++        // Remember the submitted file even if the student has already picked a new one while
++        // this was loading, so an identical pick still counts as unchanged and Undo works.
++        row.previousSha256 = hash;
++        row.previousFile = file;
++        if (!row.file) {
++          this.applyFile(row, file);
++          row.fromLastSubmission = true;
++          row.sha256 = hash;
++        }
++      }
++
++      // Only insist on a changed file (Fix & Resubmit) when kept files could be fingerprinted.
++      this.enforceChangedFile =
++        this.requireChangedFile && this.rows.some((row) => row.previousSha256 !== null);
++    } catch {
++      if (token === this.previousFilesLoadToken) {
++        this.previousFilesFailed = true;
++      }
++    } finally {
++      if (token === this.previousFilesLoadToken) {
++        this.loadingPreviousFiles = false;
++        this.emitReadyState();
++      }
++    }
++  }
++
++  /**
++   * Pair each file from the last submission with its row, or return null if the files no
++   * longer fit the current requirements: a different number of them, or any file whose
++   * type doesn't match its row.
++   */
++  private async matchPreviousFiles(
++    entries: JSZip.JSZipObject[],
++  ): Promise<{row: SubmissionFileRow; file: File; hash: string | null}[] | null> {
++    if (entries.length !== this.rows.length) {
++      return null;
++    }
++
++    const kept: {row: SubmissionFileRow; file: File; hash: string | null}[] = [];
++    for (const entry of entries) {
++      const row = this.rows[getOrderedUploadFileIndex(entry.name) ?? -1];
++      if (!row) {
++        return null;
++      }
++
++      const fileName = this.restoreArchiveName(row, entry.name.split('/').pop() ?? entry.name);
++      const file = new File([await entry.async('blob')], fileName);
++      if (!this.isAcceptedFile(row, file)) {
++        return null;
++      }
++
++      kept.push({row, file, hash: await this.fingerprint(file)});
++    }
++    return kept;
++  }
++
++  /**
++   * The API stores `.tar.gz` uploads with only a `.gz` extension, so give them back their
++   * `.tar.gz` name for archive requirements; otherwise they wouldn't pass the type check.
++   */
++  private restoreArchiveName(row: SubmissionFileRow, fileName: string): string {
++    const lowerName = fileName.toLowerCase();
++    if (
++      row.extensions.includes('tar.gz') &&
++      lowerName.endsWith('.gz') &&
++      !lowerName.endsWith('.tar.gz')
++    ) {
++      return fileName.replace(/\.gz$/i, '.tar.gz');
++    }
++    return fileName;
++  }
++
++  private downloadArchive(url: string): Promise<Blob> {
++    return downloadArchiveBlob(this.fileDownloader, url);
++  }
++
++  /** SHA-256 of a file as hex, or null where the browser can't work it out (insecure page). */
++  private async fingerprint(file: Blob): Promise<string | null> {
++    if (!globalThis.crypto?.subtle) {
++      return null;
++    }
++
++    try {
++      const digest = await globalThis.crypto.subtle.digest('SHA-256', await file.arrayBuffer());
++      return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join(
++        '',
++      );
++    } catch {
++      return null;
++    }
++  }
++
++  private isAcceptedFile(row: SubmissionFileRow, file: File): boolean {
++    const name = file.name.toLowerCase();
++    return row.extensions.some((ext) => name.endsWith(`.${ext.toLowerCase()}`));
++  }
++
++  private isImageFile(file: File): boolean {
++    const imageExtensions: readonly string[] = ACCEPTED_TYPES.image.extensions;
++    return imageExtensions.includes(this.extensionOf(file.name));
++  }
++
++  private extensionOf(fileName: string): string {
++    const dot = fileName.lastIndexOf('.');
++    return dot >= 0 ? fileName.slice(dot + 1).toLowerCase() : '';
++  }
++
++  private showInvalidFile(row: SubmissionFileRow, tooLarge: boolean): void {
++    this.clearInvalidFile(row);
++    row.invalid = true;
++    row.tooLarge = tooLarge;
++    this.invalidTimers.set(
++      row.key,
++      setTimeout(() => {
++        row.invalid = false;
++        row.tooLarge = false;
++        this.invalidTimers.delete(row.key);
++      }, INVALID_FILE_MESSAGE_MS),
++    );
++  }
++
++  private clearInvalidFile(row: SubmissionFileRow): void {
++    const timer = this.invalidTimers.get(row.key);
++    if (timer) {
++      clearTimeout(timer);
++      this.invalidTimers.delete(row.key);
++    }
++    row.invalid = false;
++    row.tooLarge = false;
++  }
++
++  private revokePreview(row: SubmissionFileRow): void {
++    if (row.previewUrl) {
++      URL.revokeObjectURL(row.previewUrl);
++      row.previewUrl = null;
++    }
++  }
++
++  private emitReadyState(): void {
++    this.isReadyChange.emit(this.isReady);
++  }
++
++  private handleUploadResponse(status: number, responseBody: unknown): void {
++    setTimeout(() => {
++      const outcome = interpretUploadResponse(status, responseBody, this.externalName);
++      this.uploadingInfo.complete = true;
++      this.uploadingInfo.success = outcome.kind === 'success';
++
++      if (outcome.kind === 'success') {
++        this.onSuccess?.(outcome.response);
++        setTimeout(() => this.onComplete?.(), 2500);
++        return;
++      }
++
++      if (outcome.kind === 'failure') {
++        this.onFailure?.(outcome.response);
++        this.uploadingInfo.error = outcome.error;
++        return;
++      }
++
++      this.uploadingInfo.error = UPLOAD_BLOCKED_MESSAGE;
++      if (this.onRequestDenied) {
++        this.onRequestDenied(outcome.supportId);
++      } else {
++        showRequestDeniedDialog(this.dialog, outcome.supportId, this.uploadRequestedAt);
++      }
++    }, 2000);
++  }
++}
+diff --git a/src/app/common/task-file-viewer/task-file-viewer.component.ts b/src/app/common/task-file-viewer/task-file-viewer.component.ts
+index 22130ad..69f0c95 100644
+--- a/src/app/common/task-file-viewer/task-file-viewer.component.ts
++++ b/src/app/common/task-file-viewer/task-file-viewer.component.ts
+@@ -1,6 +1,10 @@
+ import {ChangeDetectionStrategy, Component, Input, OnChanges, SimpleChanges} from '@angular/core';
+ import {Task} from 'src/app/api/models/task';
+ import {FileDownloaderService} from 'src/app/common/file-downloader/file-downloader.service';
++import {
++  downloadArchiveBlob,
++  isZipArchive,
++} from 'src/app/common/file-downloader/submission-archive.helpers';
+ 
+ /**
+  * Shows the files of a task's latest submission, one tab per file.
+@@ -57,8 +61,8 @@ export class TaskFileViewerComponent implements OnChanges {
+     this.isLoading = true;
+ 
+     try {
+-      const blob = await this.downloadArchive(task.submittedFilesUrl());
+-      const isZip = await this.isZipArchive(blob);
++      const blob = await downloadArchiveBlob(this.fileDownloader, task.submittedFilesUrl());
++      const isZip = await isZipArchive(blob);
+       if (token !== this.loadToken) {
+         return;
+       }
+@@ -79,26 +83,4 @@ export class TaskFileViewerComponent implements OnChanges {
+       }
+     }
+   }
+-
+-  private downloadArchive(url: string): Promise<Blob> {
+-    return new Promise((resolve, reject) => {
+-      this.fileDownloader.downloadBlob(
+-        url,
+-        (resourceUrl: string) => {
+-          // Read the assembled blob url rather than the response body, as large
+-          // files arrive in parts and the body only holds the last part.
+-          fetch(resourceUrl)
+-            .then((response) => response.blob())
+-            .then(resolve, reject)
+-            .finally(() => URL.revokeObjectURL(resourceUrl));
+-        },
+-        (error) => reject(error),
+-      );
+-    });
+-  }
+-
+-  private async isZipArchive(blob: Blob): Promise<boolean> {
+-    const signature = new Uint8Array(await blob.slice(0, 2).arrayBuffer());
+-    return signature.length === 2 && signature[0] === 0x50 && signature[1] === 0x4b;
+-  }
+ }
+diff --git a/src/app/doubtfire-angular.module.ts b/src/app/doubtfire-angular.module.ts
+index a974616..db251f2 100644
+--- a/src/app/doubtfire-angular.module.ts
++++ b/src/app/doubtfire-angular.module.ts
+@@ -250,6 +250,7 @@ import {SettingCheckboxComponent} from './common/setting-checkbox/setting-checkb
+ import {SettingToggleComponent} from './common/setting-toggle/setting-toggle.component';
+ import {StatusIconComponent} from './common/status-icon/status-icon.component';
+ import {SubmissionFileStackComponent} from './common/submission-file-stack/submission-file-stack.component';
++import {SubmissionFileUploadComponent} from './common/submission-file-upload/submission-file-upload.component';
+ import {SubmissionFilesDownloadComponent} from './common/submission-files-download/submission-files-download.component';
+ import {SuccessCloseComponent} from './common/success-close/success-close.component';
+ import {TaskFileViewerComponent} from './common/task-file-viewer/task-file-viewer.component';
+@@ -738,6 +739,7 @@ const DEFAULT_TOOLTIP_OPTIONS: MatTooltipDefaultOptions = {
+     GroupSelectorComponent,
+     GroupSetManagerComponent,
+     FileUploaderComponent,
++    SubmissionFileUploadComponent,
+     PortfolioWelcomeStepComponent,
+     PortfolioLearningSummaryReportStepComponent,
+     PortfolioAddExtraFilesStepComponent,
+diff --git a/src/app/tasks/modals/upload-submission-modal/upload-submission-modal.component.html b/src/app/tasks/modals/upload-submission-modal/upload-submission-modal.component.html
+index cdb0c54..de1f058 100644
+--- a/src/app/tasks/modals/upload-submission-modal/upload-submission-modal.component.html
++++ b/src/app/tasks/modals/upload-submission-modal/upload-submission-modal.component.html
+@@ -60,8 +60,7 @@
+           </div>
+         }
+ 
+-        <f-file-uploader
+-          #fileUploader
++        <f-submission-file-upload
+           [files]="fileRequirements"
+           [maxFileSize]="maxFileSize"
+           [onBeforeUpload]="onBeforeUpload"
+@@ -70,14 +69,13 @@
+           [onRequestDenied]="onRequestDenied"
+           [onSuccess]="onUploadSuccess"
+           [payload]="payload"
+-          [resetAfterUpload]="false"
+-          [showUploadButton]="false"
+-          [singleDropZone]="true"
++          [previousFilesUrl]="previousFilesUrl"
++          [requireChangedFile]="requireChangedFile"
+           [url]="uploadUrl"
+           (isReadyChange)="onReadyChange($event)"
+           (uploadReady)="onUploaderReady($event)"
+         >
+-        </f-file-uploader>
++        </f-submission-file-upload>
+       </mat-card-content>
+     </mat-card>
+ 
+diff --git a/src/app/tasks/modals/upload-submission-modal/upload-submission-modal.component.ts b/src/app/tasks/modals/upload-submission-modal/upload-submission-modal.component.ts
+index 7b3a4c1..609af7a 100644
+--- a/src/app/tasks/modals/upload-submission-modal/upload-submission-modal.component.ts
++++ b/src/app/tasks/modals/upload-submission-modal/upload-submission-modal.component.ts
+@@ -14,9 +14,9 @@ import {TaskStatusEnum} from 'src/app/api/models/task-status';
+ import {ProjectService} from 'src/app/api/services/project.service';
+ import {TaskEventsService} from 'src/app/api/services/task-events.service';
+ import {TaskService} from 'src/app/api/services/task.service';
+-import {FileUploaderComponent} from 'src/app/common/file-uploader/file-uploader.component';
+ import {AlertService} from 'src/app/common/services/alert.service';
+ import {EmojiService} from 'src/app/common/services/emoji.service';
++import {SubmissionFileUploadComponent} from 'src/app/common/submission-file-upload/submission-file-upload.component';
+ import {DoubtfireConstants} from 'src/app/config/constants/doubtfire-constants';
+ import {PrivacyPolicy} from 'src/app/config/privacy-policy/privacy-policy';
+ import {SubmissionRequestDeniedModalComponent} from '../submission-request-denied-modal/submission-request-denied-modal.component';
+@@ -72,7 +72,7 @@ export type UploadSubmissionModalResult =
+   standalone: false,
+ })
+ export class UploadSubmissionModalComponent implements OnInit, OnDestroy {
+-  @ViewChild(FileUploaderComponent) private fileUploader?: FileUploaderComponent;
++  @ViewChild(SubmissionFileUploadComponent) private fileUploader?: SubmissionFileUploadComponent;
+ 
+   public readonly minCommentLength = 25;
+   public readonly task = this.data.task;
+@@ -88,6 +88,16 @@ export class UploadSubmissionModalComponent implements OnInit, OnDestroy {
+   public readonly uploadUrl = this.data.isTestSubmission
+     ? this.task.testSubmissionUrl()
+     : this.task.submissionUrl();
++  // If the task has been submitted before, start from the last submission's files so only what
++  // changed needs replacing.
++  public readonly previousFilesUrl =
++    !this.data.isTestSubmission && this.task.submissionDate
++      ? this.task.submittedFilesUrl()
++      : undefined;
++  // On Fix & Resubmit at least one file must change. The task's status is already switched
++  // before the dialog opens, so check the original status.
++  public readonly requireChangedFile =
++    !this.data.isTestSubmission && this.data.originalTaskStatus === 'fix_and_resubmit';
+ 
+   public submissionTypeOptions: UploadSubmissionTypeOption[] = [];
+   public submissionType: UploadSubmissionType = 'ready_for_feedback';
+diff --git a/src/app/units/task-viewer/directives/unit-task-list/unit-task-list.component.spec.ts b/src/app/units/task-viewer/directives/unit-task-list/unit-task-list.component.spec.ts
+index 337d897..ee1cd14 100644
+--- a/src/app/units/task-viewer/directives/unit-task-list/unit-task-list.component.spec.ts
++++ b/src/app/units/task-viewer/directives/unit-task-list/unit-task-list.component.spec.ts
+@@ -94,8 +94,9 @@ describe('FUnitTaskListComponent', () => {
+ 
+     const taskRow = fixture.nativeElement.querySelector('mat-list-item') as HTMLElement;
+     expect(taskRow).not.toBeNull();
+-    expect(taskRow.textContent).toContain('Research Proposal');
+-    expect(taskRow.textContent).toContain('P1 - Pass Task');
++    const rowText = taskRow.textContent?.replace(/\s+/g, ' ');
++    expect(rowText).toContain('Research Proposal');
++    expect(rowText).toContain('P1 - Pass Task');
+   });
+ 
+   it('switches the selected task when the reused route parameter changes', async () => {
