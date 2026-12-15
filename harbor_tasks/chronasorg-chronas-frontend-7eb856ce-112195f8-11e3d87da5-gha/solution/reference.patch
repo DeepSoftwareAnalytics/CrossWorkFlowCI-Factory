@@ -1,0 +1,1143 @@
+diff --git a/CLAUDE.md b/CLAUDE.md
+index fc8b6b2..317597b 100644
+--- a/CLAUDE.md
++++ b/CLAUDE.md
+@@ -83,7 +83,7 @@ Axios client for the public chronas-api reads; it sends no Authorization header.
+ 
+ Google Analytics is loaded only when `VITE_GA_MEASUREMENT_ID` is set (`googleAnalytics.ts`). Page views come from `useAnalytics`; everything else goes through `trackEvent(name, params)` in `trackEvent.ts`, which does nothing while `window.gtag` is missing (dev server, unit tests).
+ 
+-- Events, sent where the action happens: `select_area`, `select_marker` (map click, label click or search result, see `method`), `year_change`, `search`, `layer_change`, `autoplay_start`, `share_copy`, `language_change`, `support_open`, `patreon_click`, `exception`. A new event name goes into the `AnalyticsEvent` type.
++- Events, sent where the action happens: `select_area`, `select_marker` (map click, label click or search result, see `method`), `year_change`, `search`, `layer_change`, `autoplay_start`, `share_copy`, `language_change`, `support_open`, `patreon_click`, `social_click` (`network`, `placement`: `rail` or `info_dialog`), `exception`. A new event name goes into the `AnalyticsEvent` type.
+ - **Parameter names:** none of `RESERVED_PARAMS` (`trackEvent.ts`). Google Analytics reads `source`, `medium`, `campaign`, `term` and `content` as where the visit came from, and a number named `value` counts as the event's money value, and gtag.js takes `language`, `page_location`, `client_id` and others for the request itself. The type refuses these names and any object whose names it cannot see (a `Record<string, …>`, a computed key), so write the parameters out; `trackEvent` leaves a reserved name out as well and logs a console error in development; that is why it is `method` (`map`, `label`, `search`), `layer_value` and `new_language`. The rule is for events sent through `trackEvent`: `useAnalytics` sends `page_view` through gtag itself, where `page_title` and `page_path` are the right names.
+ - **No personal data and no text a visitor typed** in the parameters: `search` sends the length of the query and the number of results, not the query. IDs and names from the Chronas dataset, years, counts and setting values are fine.
+ - Actions that come in bursts use `trackEventBundled` (one event after a pause of 1 s, or at once when the page is hidden or closed): `year_change`, `search` and the marker limit slider. A burst of year changes that ends on the year it started from sends nothing. Autoplay sets the year without `setYear`, so it sends one `autoplay_start` and no `year_change` per step.
+diff --git a/src/analytics/trackEvent.ts b/src/analytics/trackEvent.ts
+index 7944850..243626e 100644
+--- a/src/analytics/trackEvent.ts
++++ b/src/analytics/trackEvent.ts
+@@ -29,6 +29,7 @@ export type AnalyticsEvent =
+   | 'language_change'
+   | 'support_open'
+   | 'patreon_click'
++  | 'social_click'
+   | 'exception';
+ 
+ /**
+diff --git a/src/components/global/InfoDialog/InfoDialog.module.css b/src/components/global/InfoDialog/InfoDialog.module.css
+index 91a014f..f95ee9f 100644
+--- a/src/components/global/InfoDialog/InfoDialog.module.css
++++ b/src/components/global/InfoDialog/InfoDialog.module.css
+@@ -232,38 +232,48 @@
+   right: 0;
+   display: flex;
+   flex-direction: column;
+-  gap: 4px;
++  gap: 2px;
+   align-items: flex-end;
++  margin: 0;
++  padding: 0;
++  list-style: none;
+   z-index: 4;
+ }
+ 
+ .socialLink {
++  --brand: #6a6a6a;
+   display: inline-flex;
+   align-items: center;
+-  gap: 6px;
++  gap: 7px;
++  padding: 3px 8px;
++  border-radius: 6px;
+   font-family: Cinzel, sans-serif;
+   font-size: small;
++  color: var(--brand);
+   text-decoration: none;
+-  transition: opacity 150ms ease;
++  transition:
++    background-color 160ms ease,
++    color 160ms ease;
+ }
+ 
+-.socialLink:hover {
+-  opacity: 0.5;
+-}
++/* Brand colors darkened where needed for 4.5:1 contrast on the white dialog */
++.socialLink[data-network='instagram'] { --brand: #c13584; }
++.socialLink[data-network='facebook'] { --brand: #1877f2; }
++.socialLink[data-network='twitter'] { --brand: #1a8cd8; }
+ 
+-.socialLinkTwitter {
+-  composes: socialLink;
+-  color: #1ea1f2;
++.socialLink:hover {
++  background-color: color-mix(in srgb, var(--brand) 9%, transparent);
++  text-decoration: underline;
++  text-underline-offset: 3px;
+ }
+ 
+-.socialLinkFacebook {
+-  composes: socialLink;
+-  color: #4267b2;
++.socialLink:focus-visible {
++  outline: 2px solid var(--brand);
++  outline-offset: 1px;
+ }
+ 
+-.socialLinkInstagram {
+-  composes: socialLink;
+-  color: #d62976;
++.socialLink svg {
++  flex-shrink: 0;
+ }
+ 
+ /* ── How To tab ── */
+diff --git a/src/components/global/InfoDialog/InfoDialog.test.tsx b/src/components/global/InfoDialog/InfoDialog.test.tsx
+index 6684f1a..2693fb7 100644
+--- a/src/components/global/InfoDialog/InfoDialog.test.tsx
++++ b/src/components/global/InfoDialog/InfoDialog.test.tsx
+@@ -1,4 +1,4 @@
+-import { describe, it, expect, vi, beforeEach } from 'vitest';
++import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+ import { render, screen, fireEvent } from '@testing-library/react';
+ import { InfoDialog } from './InfoDialog';
+ 
+@@ -120,7 +120,10 @@ describe('InfoDialog', () => {
+     it('shows Facebook social link', () => {
+       render(<InfoDialog isOpen={true} onClose={onClose} />);
+       const facebookLink = screen.getByTestId('social-facebook');
+-      expect(facebookLink).toHaveAttribute('href', 'https://www.facebook.com/profile.php?id=61597263405869');
++      expect(facebookLink).toHaveAttribute(
++        'href',
++        'https://www.facebook.com/profile.php?id=61597263405869'
++      );
+       expect(facebookLink).toHaveTextContent('Follow us on Facebook');
+     });
+ 
+@@ -130,6 +133,44 @@ describe('InfoDialog', () => {
+       expect(instagramLink).toHaveAttribute('href', 'https://www.instagram.com/chronas.map/');
+       expect(instagramLink).toHaveTextContent('Follow us on Instagram');
+     });
++
++    it('opens every social link in a new tab without an opener', () => {
++      render(<InfoDialog isOpen={true} onClose={onClose} />);
++      const list = screen.getByRole('list', { name: 'Chronas on social media' });
++      const links = list.querySelectorAll('a');
++      expect(links).toHaveLength(3);
++      links.forEach((link) => {
++        expect(link).toHaveAttribute('target', '_blank');
++        expect(link).toHaveAttribute('rel', 'noopener noreferrer');
++      });
++    });
++
++    describe('analytics', () => {
++      const gtag = vi.fn<(...args: unknown[]) => void>();
++
++      beforeEach(() => {
++        window.gtag = gtag;
++      });
++
++      afterEach(() => {
++        delete window.gtag;
++      });
++
++      it('sends social_click with the network and the dialog as placement', () => {
++        render(<InfoDialog isOpen={true} onClose={onClose} />);
++        const link = screen.getByTestId('social-instagram');
++        link.addEventListener('click', (event) => {
++          event.preventDefault();
++        });
++
++        fireEvent.click(link);
++
++        expect(gtag).toHaveBeenCalledWith('event', 'social_click', {
++          network: 'instagram',
++          placement: 'info_dialog',
++        });
++      });
++    });
+   });
+ 
+   describe('Contact tab', () => {
+diff --git a/src/components/global/InfoDialog/InfoDialog.tsx b/src/components/global/InfoDialog/InfoDialog.tsx
+index 673224d..3d08e34 100644
+--- a/src/components/global/InfoDialog/InfoDialog.tsx
++++ b/src/components/global/InfoDialog/InfoDialog.tsx
+@@ -1,6 +1,9 @@
+ import { useState, useCallback, useEffect, useRef } from 'react';
+ import { Trans, useTranslation } from 'react-i18next';
+ import type { InfoDialogTab as InfoTab } from '@/stores/uiStore';
++import { SOCIAL_LINKS } from '@/config/socialLinks';
++import { trackEvent } from '@/analytics/trackEvent';
++import { SocialIcon } from '../SocialIcon/SocialIcon';
+ import styles from './InfoDialog.module.css';
+ 
+ /** The tabs, each with the key of its label in the language files */
+@@ -207,59 +210,26 @@ function WelcomeTab({ onClose, onSwitchTab }: { onClose: () => void; onSwitchTab
+         <div className={styles['buildInfo']}>
+           Chronas v2.0
+         </div>
+-        <div className={styles['socialLinks']}>
+-          <a
+-            className={styles['socialLinkTwitter']}
+-            href="https://twitter.com/Chronasorg"
+-            target="_blank"
+-            rel="noopener noreferrer"
+-            aria-label={t('info.followTwitter')}
+-            data-testid="social-twitter"
+-          >
+-            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+-              <path d="M23.953 4.57a10 10 0 01-2.825.775 4.958 4.958 0 002.163-2.723c-.951.555-2.005.959-3.127 1.184a4.92 4.92 0 00-8.384 4.482C7.69 8.095 4.067 6.13 1.64 3.162a4.822 4.822 0 00-.666 2.475c0 1.71.87 3.213 2.188 4.096a4.904 4.904 0 01-2.228-.616v.06a4.923 4.923 0 003.946 4.827 4.996 4.996 0 01-2.212.085 4.936 4.936 0 004.604 3.417 9.867 9.867 0 01-6.102 2.105c-.39 0-.779-.023-1.17-.067a13.995 13.995 0 007.557 2.209c9.053 0 13.998-7.496 13.998-13.985 0-.21 0-.42-.015-.63A9.935 9.935 0 0024 4.59z" />
+-            </svg>
+-            {t('info.followTwitter')}
+-          </a>
+-          <a
+-            className={styles['socialLinkFacebook']}
+-            href="https://www.facebook.com/profile.php?id=61597263405869"
+-            target="_blank"
+-            rel="noopener noreferrer"
+-            aria-label={t('info.followFacebook')}
+-            data-testid="social-facebook"
+-          >
+-            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+-              <path d="M24 12.073c0-6.627-5.373-12-12-12s-12 5.373-12 12c0 5.99 4.388 10.954 10.125 11.854v-8.385H7.078v-3.47h3.047V9.43c0-3.007 1.792-4.669 4.533-4.669 1.312 0 2.686.235 2.686.235v2.953H15.83c-1.491 0-1.956.925-1.956 1.874v2.25h3.328l-.532 3.47h-2.796v8.385C19.612 23.027 24 18.062 24 12.073z" />
+-            </svg>
+-            {t('info.followFacebook')}
+-          </a>
+-          <a
+-            className={styles['socialLinkInstagram']}
+-            href="https://www.instagram.com/chronas.map/"
+-            target="_blank"
+-            rel="noopener noreferrer"
+-            aria-label={t('info.followInstagram')}
+-            data-testid="social-instagram"
+-          >
+-            <svg
+-              width="14"
+-              height="14"
+-              viewBox="0 0 24 24"
+-              fill="none"
+-              stroke="currentColor"
+-              strokeWidth="2"
+-              strokeLinecap="round"
+-              strokeLinejoin="round"
+-              aria-hidden="true"
+-            >
+-              <rect x="2" y="2" width="20" height="20" rx="5" />
+-              <path d="M16 11.37A4 4 0 1 1 12.63 8 4 4 0 0 1 16 11.37z" />
+-              <line x1="17.5" y1="6.5" x2="17.51" y2="6.5" />
+-            </svg>
+-            {t('info.followInstagram')}
+-          </a>
+-        </div>
++        <ul className={styles['socialLinks']} aria-label={t('nav.socialMedia')}>
++          {SOCIAL_LINKS.map((link) => (
++            <li key={link.network}>
++              <a
++                className={styles['socialLink']}
++                data-network={link.network}
++                href={link.href}
++                target="_blank"
++                rel="noopener noreferrer"
++                data-testid={`social-${link.network}`}
++                onClick={() => {
++                  trackEvent('social_click', { network: link.network, placement: 'info_dialog' });
++                }}
++              >
++                <SocialIcon network={link.network} size={14} />
++                {t(link.labelKey)}
++              </a>
++            </li>
++          ))}
++        </ul>
+       </div>
+     </div>
+   );
+diff --git a/src/components/global/SocialIcon/SocialIcon.tsx b/src/components/global/SocialIcon/SocialIcon.tsx
+new file mode 100644
+index 0000000..0bed5f8
+--- /dev/null
++++ b/src/components/global/SocialIcon/SocialIcon.tsx
+@@ -0,0 +1,43 @@
++/**
++ * Filled glyphs of the social networks, drawn in `currentColor` so the place
++ * that shows them decides the color.
++ */
++
++import type { SocialNetwork } from '@/config/socialLinks';
++
++export interface SocialIconProps {
++  network: SocialNetwork;
++  /** Width and height in px */
++  size?: number;
++}
++
++export function SocialIcon({ network, size = 16 }: SocialIconProps) {
++  return (
++    <svg
++      width={size}
++      height={size}
++      viewBox="0 0 24 24"
++      fill="currentColor"
++      aria-hidden="true"
++      focusable="false"
++    >
++      {network === 'instagram' && (
++        <>
++          <path
++            fillRule="evenodd"
++            d="M7 2h10a5 5 0 0 1 5 5v10a5 5 0 0 1-5 5H7a5 5 0 0 1-5-5V7a5 5 0 0 1 5-5zm0 2a3 3 0 0 0-3 3v10a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3V7a3 3 0 0 0-3-3H7zm5 3.5a4.5 4.5 0 1 1 0 9 4.5 4.5 0 0 1 0-9zm0 2a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5z"
++          />
++          <circle cx="17.4" cy="6.6" r="1.3" />
++        </>
++      )}
++      {network === 'facebook' && (
++        <path d="M24 12.073c0-6.627-5.373-12-12-12s-12 5.373-12 12c0 5.99 4.388 10.954 10.125 11.854v-8.385H7.078v-3.47h3.047V9.43c0-3.007 1.792-4.669 4.533-4.669 1.312 0 2.686.235 2.686.235v2.953H15.83c-1.491 0-1.956.925-1.956 1.874v2.25h3.328l-.532 3.47h-2.796v8.385C19.612 23.027 24 18.062 24 12.073z" />
++      )}
++      {network === 'twitter' && (
++        <path d="M23.953 4.57a10 10 0 01-2.825.775 4.958 4.958 0 002.163-2.723c-.951.555-2.005.959-3.127 1.184a4.92 4.92 0 00-8.384 4.482C7.69 8.095 4.067 6.13 1.64 3.162a4.822 4.822 0 00-.666 2.475c0 1.71.87 3.213 2.188 4.096a4.904 4.904 0 01-2.228-.616v.06a4.923 4.923 0 003.946 4.827 4.996 4.996 0 01-2.212.085 4.936 4.936 0 004.604 3.417 9.867 9.867 0 01-6.102 2.105c-.39 0-.779-.023-1.17-.067a13.995 13.995 0 007.557 2.209c9.053 0 13.998-7.496 13.998-13.985 0-.21 0-.42-.015-.63A9.935 9.935 0 0024 4.59z" />
++      )}
++    </svg>
++  );
++}
++
++export default SocialIcon;
+diff --git a/src/components/navigation/Sidebar/Sidebar.tsx b/src/components/navigation/Sidebar/Sidebar.tsx
+index 0a60d81..3b98713 100644
+--- a/src/components/navigation/Sidebar/Sidebar.tsx
++++ b/src/components/navigation/Sidebar/Sidebar.tsx
+@@ -11,6 +11,7 @@ import React, { useCallback } from 'react';
+ import { useTranslation } from 'react-i18next';
+ import { Logo } from '../Logo';
+ import { NavItem } from '../NavItem';
++import { SocialLinks } from '../SocialLinks';
+ import { getNavItemsBySection, type NavItemConfig } from '../navConfig';
+ import { useUIStore } from '../../../stores/uiStore';
+ import { useNavigationStore, type DrawerContent } from '../../../stores/navigationStore';
+@@ -226,6 +227,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
+         >
+           {bottomItems.map(renderNavItem)}
+         </nav>
++
++        {/* Social channels (Instagram, Facebook), below the navigation */}
++        <SocialLinks />
+       </div>
+ 
+       {/* Mobile toggle button */}
+diff --git a/src/components/navigation/SocialLinks/SocialLinks.module.css b/src/components/navigation/SocialLinks/SocialLinks.module.css
+new file mode 100644
+index 0000000..a8257ac
+--- /dev/null
++++ b/src/components/navigation/SocialLinks/SocialLinks.module.css
+@@ -0,0 +1,108 @@
++/**
++ * Social links at the foot of the rail.
++ *
++ * 34×34 targets with 17px glyphs: a step below the 40px nav items, so they read
++ * as a colophon rather than as part of the navigation. Muted ink at rest; the
++ * network's own color on hover and focus. 44×44 on phones.
++ */
++
++.social {
++  position: relative;
++  display: flex;
++  flex-direction: column;
++  align-items: center;
++  gap: 1px;
++  margin: 6px 0 0;
++  padding: 9px 0 2px;
++  list-style: none;
++  flex-shrink: 0;
++}
++
++/* Gold hairline, the same rule that sits under the logo */
++.social::before {
++  content: '';
++  position: absolute;
++  top: 0;
++  left: 50%;
++  width: 18px;
++  height: 1px;
++  background: rgba(173, 135, 27, 0.5);
++  transform: translateX(-50%);
++}
++
++.link {
++  --brand: #78736a;
++  display: flex;
++  align-items: center;
++  justify-content: center;
++  width: 34px;
++  height: 34px;
++  border-radius: 8px;
++  color: #9a948a;
++  text-decoration: none;
++  transition:
++    background-color 180ms ease,
++    color 180ms ease,
++    transform 120ms ease;
++}
++
++.link[data-network='instagram'] {
++  --brand: #c13584;
++}
++.link[data-network='facebook'] {
++  --brand: #1877f2;
++}
++
++.link:hover,
++.link:focus-visible {
++  color: var(--brand);
++  background-color: color-mix(in srgb, var(--brand) 10%, transparent);
++}
++
++.link:active {
++  transform: scale(0.94);
++}
++
++.link:focus-visible {
++  outline: none;
++  box-shadow: 0 0 0 2px rgba(173, 135, 27, 0.45);
++}
++
++@media (max-width: 767px) {
++  .link {
++    width: 44px;
++    height: 44px;
++  }
++}
++
++@media (prefers-reduced-motion: reduce) {
++  .link {
++    transition: none;
++  }
++
++  .link:active {
++    transform: none;
++  }
++}
++
++/* Dark theme — lighter brand tints keep their contrast on charcoal */
++[data-theme='dark'] .link {
++  color: #8f897d;
++}
++[data-theme='dark'] .link[data-network='instagram'] {
++  --brand: #f06ba8;
++}
++[data-theme='dark'] .link[data-network='facebook'] {
++  --brand: #6aa7ff;
++}
++
++/* Luther theme — cream on navy; brand colors would fight the palette */
++[data-theme='luther'] .social::before {
++  background: rgba(255, 243, 211, 0.4);
++}
++[data-theme='luther'] .link {
++  color: rgba(255, 243, 211, 0.7);
++}
++[data-theme='luther'] .link[data-network] {
++  --brand: #fff3d3;
++}
+diff --git a/src/components/navigation/SocialLinks/SocialLinks.test.tsx b/src/components/navigation/SocialLinks/SocialLinks.test.tsx
+new file mode 100644
+index 0000000..e90831c
+--- /dev/null
++++ b/src/components/navigation/SocialLinks/SocialLinks.test.tsx
+@@ -0,0 +1,80 @@
++import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
++import { render, screen, fireEvent, act } from '@testing-library/react';
++import { SocialLinks } from './SocialLinks';
++import { SOCIAL_LINKS } from '@/config/socialLinks';
++
++describe('SocialLinks (navigation rail)', () => {
++  it('is a labelled list of the channels marked for the rail', () => {
++    render(<SocialLinks />);
++    const list = screen.getByRole('list', { name: 'Chronas on social media' });
++    const links = list.querySelectorAll('a');
++    const railLinks = SOCIAL_LINKS.filter((link) => link.inRail);
++    expect(links).toHaveLength(railLinks.length);
++    railLinks.forEach((link, index) => {
++      expect(links[index]).toHaveAttribute('href', link.href);
++    });
++  });
++
++  it('links Instagram and Facebook with accessible names', () => {
++    render(<SocialLinks />);
++    expect(screen.getByRole('link', { name: 'Follow us on Instagram' })).toHaveAttribute(
++      'href',
++      'https://www.instagram.com/chronas.map/'
++    );
++    expect(screen.getByRole('link', { name: 'Follow us on Facebook' })).toHaveAttribute(
++      'href',
++      'https://www.facebook.com/profile.php?id=61597263405869'
++    );
++  });
++
++  it('opens the links in a new tab without an opener', () => {
++    render(<SocialLinks />);
++    screen.getAllByRole('link').forEach((link) => {
++      expect(link).toHaveAttribute('target', '_blank');
++      expect(link).toHaveAttribute('rel', 'noopener noreferrer');
++    });
++  });
++
++  it('shows the label as a tooltip on keyboard focus', () => {
++    vi.useFakeTimers();
++    try {
++      render(<SocialLinks />);
++      fireEvent.focus(screen.getByTestId('nav-social-instagram'));
++      act(() => {
++        vi.advanceTimersByTime(250);
++      });
++      expect(screen.getByRole('tooltip')).toHaveTextContent('Follow us on Instagram');
++    } finally {
++      vi.useRealTimers();
++    }
++  });
++
++  describe('analytics', () => {
++    const gtag = vi.fn<(...args: unknown[]) => void>();
++
++    beforeEach(() => {
++      window.gtag = gtag;
++    });
++
++    afterEach(() => {
++      delete window.gtag;
++      gtag.mockClear();
++    });
++
++    it('sends social_click with the network and the rail as placement', () => {
++      render(<SocialLinks />);
++      const link = screen.getByTestId('nav-social-facebook');
++      link.addEventListener('click', (event) => {
++        event.preventDefault();
++      });
++
++      fireEvent.click(link);
++
++      expect(gtag).toHaveBeenCalledTimes(1);
++      expect(gtag).toHaveBeenCalledWith('event', 'social_click', {
++        network: 'facebook',
++        placement: 'rail',
++      });
++    });
++  });
++});
+diff --git a/src/components/navigation/SocialLinks/SocialLinks.tsx b/src/components/navigation/SocialLinks/SocialLinks.tsx
+new file mode 100644
+index 0000000..0412678
+--- /dev/null
++++ b/src/components/navigation/SocialLinks/SocialLinks.tsx
+@@ -0,0 +1,47 @@
++/**
++ * SocialLinks — the Chronas channels at the foot of the navigation rail.
++ *
++ * Smaller and quieter than the nav items above them (they leave the app), set
++ * off by the rail's gold hairline. Each icon takes its network's color on hover
++ * or focus and names itself in the rail's tooltip.
++ */
++
++import { useTranslation } from 'react-i18next';
++import { SOCIAL_LINKS } from '@/config/socialLinks';
++import { trackEvent } from '@/analytics/trackEvent';
++import { SocialIcon } from '@/components/global/SocialIcon/SocialIcon';
++import { Tooltip } from '../Tooltip';
++import styles from './SocialLinks.module.css';
++
++const RAIL_LINKS = SOCIAL_LINKS.filter((link) => link.inRail);
++
++export function SocialLinks() {
++  const { t } = useTranslation();
++
++  return (
++    <ul className={styles['social']} aria-label={t('nav.socialMedia')} data-testid="nav-social">
++      {RAIL_LINKS.map((link) => (
++        <li key={link.network}>
++          <Tooltip content={t(link.labelKey)} position="right">
++            <a
++              className={styles['link']}
++              data-network={link.network}
++              href={link.href}
++              target="_blank"
++              rel="noopener noreferrer"
++              aria-label={t(link.labelKey)}
++              data-testid={`nav-social-${link.network}`}
++              onClick={() => {
++                trackEvent('social_click', { network: link.network, placement: 'rail' });
++              }}
++            >
++              <SocialIcon network={link.network} size={17} />
++            </a>
++          </Tooltip>
++        </li>
++      ))}
++    </ul>
++  );
++}
++
++export default SocialLinks;
+diff --git a/src/components/navigation/SocialLinks/index.ts b/src/components/navigation/SocialLinks/index.ts
+new file mode 100644
+index 0000000..63e8ac1
+--- /dev/null
++++ b/src/components/navigation/SocialLinks/index.ts
+@@ -0,0 +1 @@
++export { SocialLinks } from './SocialLinks';
+diff --git a/src/components/navigation/Tooltip/Tooltip.module.css b/src/components/navigation/Tooltip/Tooltip.module.css
+index 10e45a1..79d94a1 100644
+--- a/src/components/navigation/Tooltip/Tooltip.module.css
++++ b/src/components/navigation/Tooltip/Tooltip.module.css
+@@ -8,7 +8,9 @@
+ }
+ 
+ .tooltip {
+-  position: absolute;
++  /* Fixed and portalled to <body>: the rail's scroll area (overflow-y: auto)
++   * would clip a tooltip that sits inside it. Tooltip.tsx sets top and left. */
++  position: fixed;
+   z-index: 10100;
+   padding: 6px 11px 5px;
+   font-family: 'Inter', system-ui, sans-serif;
+@@ -42,17 +44,7 @@
+ }
+ 
+ .tooltip--right {
+-  left: 100%;
+-  top: 50%;
+   transform: translateY(-50%);
+-  margin-left: 12px;
+-}
+-
+-.tooltip--bottom-right {
+-  left: 100%;
+-  top: 100%;
+-  margin-left: 6px;
+-  margin-top: 6px;
+ }
+ 
+ @keyframes tooltipFadeIn {
+@@ -70,9 +62,17 @@
+   animation-name: tooltipFadeInBottomRight;
+ }
+ 
+-.tooltip--bottom-right::before { display: none; }
++.tooltip--bottom-right::before {
++  display: none;
++}
+ 
+ @keyframes tooltipFadeInBottomRight {
+-  from { opacity: 0; transform: translateX(-4px); }
+-  to { opacity: 1; transform: translateX(0); }
++  from {
++    opacity: 0;
++    transform: translateX(-4px);
++  }
++  to {
++    opacity: 1;
++    transform: translateX(0);
++  }
+ }
+diff --git a/src/components/navigation/Tooltip/Tooltip.tsx b/src/components/navigation/Tooltip/Tooltip.tsx
+index c7df964..d11f01f 100644
+--- a/src/components/navigation/Tooltip/Tooltip.tsx
++++ b/src/components/navigation/Tooltip/Tooltip.tsx
+@@ -2,12 +2,21 @@
+  * Tooltip Component
+  *
+  * A lightweight tooltip for navigation items that appears on hover.
+- * Uses CSS positioning without portals for simplicity.
++ * Portalled to <body> with fixed coordinates taken from the trigger, so the
++ * rail's scroll area (overflow-y: auto, which clips sideways too) can't cut it off.
+  *
+  * Requirements: 3.5, 3.6, 8.1
+  */
+ 
+-import { useState, useRef, useCallback, type ReactNode } from 'react';
++import {
++  useState,
++  useRef,
++  useCallback,
++  useEffect,
++  type CSSProperties,
++  type ReactNode,
++} from 'react';
++import { createPortal } from 'react-dom';
+ import styles from './Tooltip.module.css';
+ 
+ /**
+@@ -47,31 +56,49 @@ export function Tooltip({
+   disabled = false,
+   testId,
+ }: TooltipProps) {
+-  const [isVisible, setIsVisible] = useState(false);
++  const [anchor, setAnchor] = useState<CSSProperties | null>(null);
++  const wrapperRef = useRef<HTMLDivElement>(null);
+   const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+ 
+   const showTooltip = useCallback(() => {
+     if (disabled) return;
+-    
++    // mouseenter and focus both arrive on a click; keep a single timer
++    if (timeoutRef.current) clearTimeout(timeoutRef.current);
++
+     timeoutRef.current = setTimeout(() => {
+-      setIsVisible(true);
++      const rect = wrapperRef.current?.getBoundingClientRect();
++      if (!rect) return;
++      setAnchor(
++        position === 'bottom-right'
++          ? { left: rect.right + 6, top: rect.bottom + 6 }
++          : { left: rect.right + 12, top: rect.top + rect.height / 2 }
++      );
+     }, delay);
+-  }, [delay, disabled]);
++  }, [delay, disabled, position]);
+ 
+   const hideTooltip = useCallback(() => {
+     if (timeoutRef.current) {
+       clearTimeout(timeoutRef.current);
+       timeoutRef.current = null;
+     }
+-    setIsVisible(false);
++    setAnchor(null);
+   }, []);
+ 
+-  const positionClass = position === 'bottom-right' 
+-    ? styles['tooltip--bottom-right'] ?? ''
+-    : styles['tooltip--right'] ?? '';
++  useEffect(
++    () => () => {
++      if (timeoutRef.current) clearTimeout(timeoutRef.current);
++    },
++    []
++  );
++
++  const positionClass =
++    position === 'bottom-right'
++      ? (styles['tooltip--bottom-right'] ?? '')
++      : (styles['tooltip--right'] ?? '');
+ 
+   return (
+     <div
++      ref={wrapperRef}
+       className={styles['tooltip-wrapper'] ?? ''}
+       onMouseEnter={showTooltip}
+       onMouseLeave={hideTooltip}
+@@ -80,15 +107,19 @@ export function Tooltip({
+       data-testid={testId}
+     >
+       {children}
+-      {isVisible && !disabled && (
+-        <div
+-          className={`${styles['tooltip'] ?? ''} ${positionClass}`}
+-          role="tooltip"
+-          data-testid={testId ? `${testId}-content` : undefined}
+-        >
+-          {content}
+-        </div>
+-      )}
++      {anchor &&
++        !disabled &&
++        createPortal(
++          <div
++            className={`${styles['tooltip'] ?? ''} ${positionClass}`}
++            style={anchor}
++            role="tooltip"
++            data-testid={testId ? `${testId}-content` : undefined}
++          >
++            {content}
++          </div>,
++          document.body
++        )}
+     </div>
+   );
+ }
+diff --git a/src/config/socialLinks.ts b/src/config/socialLinks.ts
+new file mode 100644
+index 0000000..80352c1
+--- /dev/null
++++ b/src/config/socialLinks.ts
+@@ -0,0 +1,39 @@
++/**
++ * The social channels of Chronas, in one place for the Info dialog and the
++ * navigation rail, so a changed address is changed everywhere.
++ *
++ * The Facebook page is new and has no username yet; once `chronas.map` can be
++ * claimed there, the address can become https://www.facebook.com/chronas.map.
++ */
++
++export type SocialNetwork = 'instagram' | 'facebook' | 'twitter';
++
++export interface SocialLink {
++  network: SocialNetwork;
++  href: string;
++  /** Key of the link text ("Follow us on …") in the language files */
++  labelKey: string;
++  /** Shown in the navigation rail too (the channels Chronas posts on) */
++  inRail: boolean;
++}
++
++export const SOCIAL_LINKS: readonly SocialLink[] = [
++  {
++    network: 'instagram',
++    href: 'https://www.instagram.com/chronas.map/',
++    labelKey: 'info.followInstagram',
++    inRail: true,
++  },
++  {
++    network: 'facebook',
++    href: 'https://www.facebook.com/profile.php?id=61597263405869',
++    labelKey: 'info.followFacebook',
++    inRail: true,
++  },
++  {
++    network: 'twitter',
++    href: 'https://twitter.com/Chronasorg',
++    labelKey: 'info.followTwitter',
++    inRail: false,
++  },
++];
+diff --git a/src/i18n/locales/ar.json b/src/i18n/locales/ar.json
+index e8e003f..3e0cbde 100644
+--- a/src/i18n/locales/ar.json
++++ b/src/i18n/locales/ar.json
+@@ -20,6 +20,7 @@
+     "mainNavigation": "التنقل الرئيسي",
+     "primaryNavigation": "التنقل الأساسي",
+     "secondaryNavigation": "التنقل الثانوي",
++    "socialMedia": "Chronas على وسائل التواصل الاجتماعي",
+     "openSidebar": "فتح الشريط الجانبي",
+     "closeSidebar": "إغلاق الشريط الجانبي",
+     "menuDrawer": "لوحة القائمة",
+@@ -328,6 +329,7 @@
+     "welcomeContact": "إذا كانت لديك أي استفسارات أو ملاحظات أو أسئلة، يُرجى استخدام صفحة <contact>اتصل بنا</contact>.",
+     "followTwitter": "تابعنا على Twitter",
+     "followFacebook": "تابعنا على Facebook",
++    "followInstagram": "تابعنا على Instagram",
+     "howToUseTitle": "طريقة الاستخدام في نحو 5 دقائق",
+     "howToUseVideo": "Chronas - طريقة الاستخدام",
+     "howToEditTitle": "طريقة تعديل البيانات في نحو 6 دقائق (بتعليق باللغة الإنجليزية)",
+diff --git a/src/i18n/locales/ca.json b/src/i18n/locales/ca.json
+index e9bb6a0..b922d0a 100644
+--- a/src/i18n/locales/ca.json
++++ b/src/i18n/locales/ca.json
+@@ -20,6 +20,7 @@
+     "mainNavigation": "Navegació principal",
+     "primaryNavigation": "Navegació primària",
+     "secondaryNavigation": "Navegació secundària",
++    "socialMedia": "Chronas a les xarxes socials",
+     "openSidebar": "Obrir la barra lateral",
+     "closeSidebar": "Tancar la barra lateral",
+     "menuDrawer": "Panell del menú",
+@@ -328,6 +329,7 @@
+     "welcomeContact": "Si teniu cap consulta, comentari o pregunta, utilitzeu la pàgina de <contact>Contacte</contact>.",
+     "followTwitter": "Seguiu-nos a Twitter",
+     "followFacebook": "Seguiu-nos a Facebook",
++    "followInstagram": "Seguiu-nos a Instagram",
+     "howToUseTitle": "Com s'utilitza, en uns 5 minuts",
+     "howToUseVideo": "Chronas - Com s'utilitza",
+     "howToEditTitle": "Com editar les dades, en uns 6 minuts (amb comentaris en anglès)",
+diff --git a/src/i18n/locales/de.json b/src/i18n/locales/de.json
+index baa7ff5..aa48c76 100644
+--- a/src/i18n/locales/de.json
++++ b/src/i18n/locales/de.json
+@@ -20,6 +20,7 @@
+     "mainNavigation": "Hauptnavigation",
+     "primaryNavigation": "Primäre Navigation",
+     "secondaryNavigation": "Sekundäre Navigation",
++    "socialMedia": "Chronas in sozialen Medien",
+     "openSidebar": "Seitenleiste öffnen",
+     "closeSidebar": "Seitenleiste schließen",
+     "menuDrawer": "Menü-Panel",
+diff --git a/src/i18n/locales/el.json b/src/i18n/locales/el.json
+index a00c596..c7b55e3 100644
+--- a/src/i18n/locales/el.json
++++ b/src/i18n/locales/el.json
+@@ -20,6 +20,7 @@
+     "mainNavigation": "Κύρια πλοήγηση",
+     "primaryNavigation": "Πρωτεύουσα πλοήγηση",
+     "secondaryNavigation": "Δευτερεύουσα πλοήγηση",
++    "socialMedia": "Το Chronas στα μέσα κοινωνικής δικτύωσης",
+     "openSidebar": "Άνοιγμα πλευρικής γραμμής",
+     "closeSidebar": "Κλείσιμο πλευρικής γραμμής",
+     "menuDrawer": "Πίνακας μενού",
+@@ -328,6 +329,7 @@
+     "welcomeContact": "Για απορίες, σχόλια ή ερωτήσεις, χρησιμοποιήστε τη σελίδα <contact>Επικοινωνία</contact>.",
+     "followTwitter": "Ακολουθήστε μας στο Twitter",
+     "followFacebook": "Ακολουθήστε μας στο Facebook",
++    "followInstagram": "Ακολουθήστε μας στο Instagram",
+     "howToUseTitle": "Οδηγίες χρήσης σε περίπου 5 λεπτά",
+     "howToUseVideo": "Chronas - Οδηγίες χρήσης",
+     "howToEditTitle": "Επεξεργασία δεδομένων σε περίπου 6 λεπτά (με σχολιασμό στα αγγλικά)",
+diff --git a/src/i18n/locales/en.json b/src/i18n/locales/en.json
+index fc33dad..7f33e31 100644
+--- a/src/i18n/locales/en.json
++++ b/src/i18n/locales/en.json
+@@ -20,6 +20,7 @@
+     "mainNavigation": "Main navigation",
+     "primaryNavigation": "Primary navigation",
+     "secondaryNavigation": "Secondary navigation",
++    "socialMedia": "Chronas on social media",
+     "openSidebar": "Open sidebar",
+     "closeSidebar": "Close sidebar",
+     "menuDrawer": "Menu drawer",
+diff --git a/src/i18n/locales/es.json b/src/i18n/locales/es.json
+index 4c33cd0..f414dca 100644
+--- a/src/i18n/locales/es.json
++++ b/src/i18n/locales/es.json
+@@ -20,6 +20,7 @@
+     "mainNavigation": "Navegación principal",
+     "primaryNavigation": "Navegación primaria",
+     "secondaryNavigation": "Navegación secundaria",
++    "socialMedia": "Chronas en redes sociales",
+     "openSidebar": "Abrir barra lateral",
+     "closeSidebar": "Cerrar barra lateral",
+     "menuDrawer": "Panel del menú",
+@@ -328,6 +329,7 @@
+     "welcomeContact": "Si tienes alguna consulta, comentario o pregunta, usa la página de <contact>Contacto</contact>.",
+     "followTwitter": "Síguenos en Twitter",
+     "followFacebook": "Síguenos en Facebook",
++    "followInstagram": "Síguenos en Instagram",
+     "howToUseTitle": "Cómo se usa, en unos 5 minutos",
+     "howToUseVideo": "Chronas - Cómo se usa",
+     "howToEditTitle": "Cómo editar los datos, en unos 6 minutos (con comentarios en inglés)",
+diff --git a/src/i18n/locales/fr.json b/src/i18n/locales/fr.json
+index 4daebd3..b191945 100644
+--- a/src/i18n/locales/fr.json
++++ b/src/i18n/locales/fr.json
+@@ -20,6 +20,7 @@
+     "mainNavigation": "Navigation principale",
+     "primaryNavigation": "Navigation primaire",
+     "secondaryNavigation": "Navigation secondaire",
++    "socialMedia": "Chronas sur les réseaux sociaux",
+     "openSidebar": "Ouvrir la barre latérale",
+     "closeSidebar": "Fermer la barre latérale",
+     "menuDrawer": "Panneau du menu",
+@@ -328,6 +329,7 @@
+     "welcomeContact": "Pour toute demande, remarque ou question, utilisez la page <contact>Contact</contact>.",
+     "followTwitter": "Suivez-nous sur Twitter",
+     "followFacebook": "Suivez-nous sur Facebook",
++    "followInstagram": "Suivez-nous sur Instagram",
+     "howToUseTitle": "Prise en main en 5 minutes environ",
+     "howToUseVideo": "Chronas - Prise en main",
+     "howToEditTitle": "Modifier les données en 6 minutes environ (commentaire en anglais)",
+diff --git a/src/i18n/locales/hi.json b/src/i18n/locales/hi.json
+index 2aeca2b..11d74fc 100644
+--- a/src/i18n/locales/hi.json
++++ b/src/i18n/locales/hi.json
+@@ -20,6 +20,7 @@
+     "mainNavigation": "मुख्य नेविगेशन",
+     "primaryNavigation": "प्राथमिक नेविगेशन",
+     "secondaryNavigation": "द्वितीयक नेविगेशन",
++    "socialMedia": "सोशल मीडिया पर Chronas",
+     "openSidebar": "साइडबार खोलें",
+     "closeSidebar": "साइडबार बंद करें",
+     "menuDrawer": "मेनू पैनल",
+@@ -328,6 +329,7 @@
+     "welcomeContact": "कोई पूछताछ, टिप्पणी या प्रश्न हो तो कृपया <contact>संपर्क</contact> पृष्ठ का उपयोग करें।",
+     "followTwitter": "हमें Twitter पर फ़ॉलो करें",
+     "followFacebook": "हमें Facebook पर फ़ॉलो करें",
++    "followInstagram": "हमें Instagram पर फ़ॉलो करें",
+     "howToUseTitle": "लगभग 5 मिनट में उपयोग करना सीखें",
+     "howToUseVideo": "Chronas - उपयोग कैसे करें",
+     "howToEditTitle": "लगभग 6 मिनट में डेटा संपादित करना सीखें (अंग्रेज़ी टिप्पणी के साथ)",
+diff --git a/src/i18n/locales/it.json b/src/i18n/locales/it.json
+index b92ddbf..dff9527 100644
+--- a/src/i18n/locales/it.json
++++ b/src/i18n/locales/it.json
+@@ -20,6 +20,7 @@
+     "mainNavigation": "Navigazione principale",
+     "primaryNavigation": "Navigazione primaria",
+     "secondaryNavigation": "Navigazione secondaria",
++    "socialMedia": "Chronas sui social",
+     "openSidebar": "Apri barra laterale",
+     "closeSidebar": "Chiudi barra laterale",
+     "menuDrawer": "Pannello del menu",
+@@ -328,6 +329,7 @@
+     "welcomeContact": "Per richieste, commenti o domande usa la pagina <contact>Contatti</contact>.",
+     "followTwitter": "Seguici su Twitter",
+     "followFacebook": "Seguici su Facebook",
++    "followInstagram": "Seguici su Instagram",
+     "howToUseTitle": "Come si usa, in circa 5 minuti",
+     "howToUseVideo": "Chronas - Come si usa",
+     "howToEditTitle": "Come modificare i dati, in circa 6 minuti (con commento in inglese)",
+diff --git a/src/i18n/locales/ja.json b/src/i18n/locales/ja.json
+index bafdf1b..8c35929 100644
+--- a/src/i18n/locales/ja.json
++++ b/src/i18n/locales/ja.json
+@@ -20,6 +20,7 @@
+     "mainNavigation": "メインナビゲーション",
+     "primaryNavigation": "プライマリナビゲーション",
+     "secondaryNavigation": "セカンダリナビゲーション",
++    "socialMedia": "ソーシャルメディアのChronas",
+     "openSidebar": "サイドバーを開く",
+     "closeSidebar": "サイドバーを閉じる",
+     "menuDrawer": "メニューパネル",
+@@ -328,6 +329,7 @@
+     "welcomeContact": "お問い合わせ、ご意見、ご質問は<contact>お問い合わせ</contact>ページをご利用ください。",
+     "followTwitter": "Twitterでフォロー",
+     "followFacebook": "Facebookでフォロー",
++    "followInstagram": "Instagramでフォロー",
+     "howToUseTitle": "約5分でわかる使い方",
+     "howToUseVideo": "Chronas - 使い方",
+     "howToEditTitle": "約6分でわかるデータの編集方法（英語の解説付き）",
+diff --git a/src/i18n/locales/nl.json b/src/i18n/locales/nl.json
+index f6c21ee..b111900 100644
+--- a/src/i18n/locales/nl.json
++++ b/src/i18n/locales/nl.json
+@@ -20,6 +20,7 @@
+     "mainNavigation": "Hoofdnavigatie",
+     "primaryNavigation": "Primaire navigatie",
+     "secondaryNavigation": "Secundaire navigatie",
++    "socialMedia": "Chronas op sociale media",
+     "openSidebar": "Zijbalk openen",
+     "closeSidebar": "Zijbalk sluiten",
+     "menuDrawer": "Menupaneel",
+@@ -328,6 +329,7 @@
+     "welcomeContact": "Heb je vragen of opmerkingen? Gebruik dan de pagina <contact>Contact</contact>.",
+     "followTwitter": "Volg ons op Twitter",
+     "followFacebook": "Volg ons op Facebook",
++    "followInstagram": "Volg ons op Instagram",
+     "howToUseTitle": "Zo werkt het, in ongeveer 5 minuten",
+     "howToUseVideo": "Chronas - Zo werkt het",
+     "howToEditTitle": "Gegevens bewerken, in ongeveer 6 minuten (met Engels commentaar)",
+diff --git a/src/i18n/locales/pl.json b/src/i18n/locales/pl.json
+index 5d3355c..caacd6e 100644
+--- a/src/i18n/locales/pl.json
++++ b/src/i18n/locales/pl.json
+@@ -20,6 +20,7 @@
+     "mainNavigation": "Nawigacja główna",
+     "primaryNavigation": "Nawigacja podstawowa",
+     "secondaryNavigation": "Nawigacja dodatkowa",
++    "socialMedia": "Chronas w mediach społecznościowych",
+     "openSidebar": "Otwórz pasek boczny",
+     "closeSidebar": "Zamknij pasek boczny",
+     "menuDrawer": "Panel menu",
+@@ -328,6 +329,7 @@
+     "welcomeContact": "Jeśli masz pytania lub uwagi, skorzystaj ze strony <contact>Kontakt</contact>.",
+     "followTwitter": "Obserwuj nas na Twitterze",
+     "followFacebook": "Obserwuj nas na Facebooku",
++    "followInstagram": "Obserwuj nas na Instagramie",
+     "howToUseTitle": "Jak używać – w około 5 minut",
+     "howToUseVideo": "Chronas - Jak używać",
+     "howToEditTitle": "Jak edytować dane – w około 6 minut (z komentarzem po angielsku)",
+diff --git a/src/i18n/locales/pt.json b/src/i18n/locales/pt.json
+index f73aed3..f976e3d 100644
+--- a/src/i18n/locales/pt.json
++++ b/src/i18n/locales/pt.json
+@@ -20,6 +20,7 @@
+     "mainNavigation": "Navegação principal",
+     "primaryNavigation": "Navegação primária",
+     "secondaryNavigation": "Navegação secundária",
++    "socialMedia": "Chronas nas redes sociais",
+     "openSidebar": "Abrir barra lateral",
+     "closeSidebar": "Fechar barra lateral",
+     "menuDrawer": "Painel do menu",
+@@ -328,6 +329,7 @@
+     "welcomeContact": "Para pedidos, comentários ou perguntas, use a página de <contact>Contacto</contact>.",
+     "followTwitter": "Siga-nos no Twitter",
+     "followFacebook": "Siga-nos no Facebook",
++    "followInstagram": "Siga-nos no Instagram",
+     "howToUseTitle": "Como usar, em cerca de 5 minutos",
+     "howToUseVideo": "Chronas - Como usar",
+     "howToEditTitle": "Como editar os dados, em cerca de 6 minutos (com comentário em inglês)",
+diff --git a/src/i18n/locales/ru.json b/src/i18n/locales/ru.json
+index f7fd844..941e8e3 100644
+--- a/src/i18n/locales/ru.json
++++ b/src/i18n/locales/ru.json
+@@ -20,6 +20,7 @@
+     "mainNavigation": "Главная навигация",
+     "primaryNavigation": "Основная навигация",
+     "secondaryNavigation": "Дополнительная навигация",
++    "socialMedia": "Chronas в социальных сетях",
+     "openSidebar": "Открыть боковую панель",
+     "closeSidebar": "Закрыть боковую панель",
+     "menuDrawer": "Панель меню",
+@@ -328,6 +329,7 @@
+     "welcomeContact": "Если у вас есть вопросы или замечания, воспользуйтесь страницей <contact>Контакты</contact>.",
+     "followTwitter": "Подписывайтесь на нас в Twitter",
+     "followFacebook": "Подписывайтесь на нас в Facebook",
++    "followInstagram": "Подписывайтесь на нас в Instagram",
+     "howToUseTitle": "Как пользоваться: примерно за 5 минут",
+     "howToUseVideo": "Chronas - Как пользоваться",
+     "howToEditTitle": "Как редактировать данные: примерно за 6 минут (комментарий на английском)",
+diff --git a/src/i18n/locales/sv.json b/src/i18n/locales/sv.json
+index dfaca98..447f621 100644
+--- a/src/i18n/locales/sv.json
++++ b/src/i18n/locales/sv.json
+@@ -20,6 +20,7 @@
+     "mainNavigation": "Huvudnavigering",
+     "primaryNavigation": "Primär navigering",
+     "secondaryNavigation": "Sekundär navigering",
++    "socialMedia": "Chronas i sociala medier",
+     "openSidebar": "Öppna sidofältet",
+     "closeSidebar": "Stäng sidofältet",
+     "menuDrawer": "Menypanel",
+@@ -328,6 +329,7 @@
+     "welcomeContact": "Har du frågor eller synpunkter? Använd sidan <contact>Kontakt</contact>.",
+     "followTwitter": "Följ oss på Twitter",
+     "followFacebook": "Följ oss på Facebook",
++    "followInstagram": "Följ oss på Instagram",
+     "howToUseTitle": "Så använder du Chronas, på cirka 5 minuter",
+     "howToUseVideo": "Chronas - Så använder du Chronas",
+     "howToEditTitle": "Så redigerar du data, på cirka 6 minuter (med engelsk kommentar)",
+diff --git a/src/i18n/locales/tr.json b/src/i18n/locales/tr.json
+index 6cb4960..f08fe77 100644
+--- a/src/i18n/locales/tr.json
++++ b/src/i18n/locales/tr.json
+@@ -20,6 +20,7 @@
+     "mainNavigation": "Ana gezinme",
+     "primaryNavigation": "Birincil gezinme",
+     "secondaryNavigation": "İkincil gezinme",
++    "socialMedia": "Sosyal medyada Chronas",
+     "openSidebar": "Kenar çubuğunu aç",
+     "closeSidebar": "Kenar çubuğunu kapat",
+     "menuDrawer": "Menü paneli",
+@@ -328,6 +329,7 @@
+     "welcomeContact": "Sorularınız, yorumlarınız veya talepleriniz için <contact>İletişim</contact> sayfasını kullanın.",
+     "followTwitter": "Bizi Twitter'da takip edin",
+     "followFacebook": "Bizi Facebook'ta takip edin",
++    "followInstagram": "Bizi Instagram'da takip edin",
+     "howToUseTitle": "Yaklaşık 5 dakikada kullanım",
+     "howToUseVideo": "Chronas - Nasıl kullanılır",
+     "howToEditTitle": "Yaklaşık 6 dakikada veri düzenleme (İngilizce anlatımlı)",
+diff --git a/src/i18n/locales/vi.json b/src/i18n/locales/vi.json
+index 084c1a2..56bcaba 100644
+--- a/src/i18n/locales/vi.json
++++ b/src/i18n/locales/vi.json
+@@ -20,6 +20,7 @@
+     "mainNavigation": "Điều hướng chính",
+     "primaryNavigation": "Điều hướng cấp một",
+     "secondaryNavigation": "Điều hướng cấp hai",
++    "socialMedia": "Chronas trên mạng xã hội",
+     "openSidebar": "Mở thanh bên",
+     "closeSidebar": "Đóng thanh bên",
+     "menuDrawer": "Bảng menu",
+@@ -328,6 +329,7 @@
+     "welcomeContact": "Nếu có thắc mắc, góp ý hoặc câu hỏi, vui lòng dùng trang <contact>Liên hệ</contact>.",
+     "followTwitter": "Theo dõi chúng tôi trên Twitter",
+     "followFacebook": "Theo dõi chúng tôi trên Facebook",
++    "followInstagram": "Theo dõi chúng tôi trên Instagram",
+     "howToUseTitle": "Cách sử dụng trong khoảng 5 phút",
+     "howToUseVideo": "Chronas - Cách sử dụng",
+     "howToEditTitle": "Cách chỉnh sửa dữ liệu trong khoảng 6 phút (thuyết minh bằng tiếng Anh)",
+diff --git a/src/i18n/locales/zh.json b/src/i18n/locales/zh.json
+index 1c00ec4..982c392 100644
+--- a/src/i18n/locales/zh.json
++++ b/src/i18n/locales/zh.json
+@@ -20,6 +20,7 @@
+     "mainNavigation": "主导航",
+     "primaryNavigation": "主要导航",
+     "secondaryNavigation": "次要导航",
++    "socialMedia": "Chronas 社交媒体",
+     "openSidebar": "打开侧边栏",
+     "closeSidebar": "关闭侧边栏",
+     "menuDrawer": "菜单面板",
+@@ -328,6 +329,7 @@
+     "welcomeContact": "如有任何咨询、意见或问题，请使用<contact>联系我们</contact>页面。",
+     "followTwitter": "在 Twitter 上关注我们",
+     "followFacebook": "在 Facebook 上关注我们",
++    "followInstagram": "在 Instagram 上关注我们",
+     "howToUseTitle": "约 5 分钟了解使用方法",
+     "howToUseVideo": "Chronas - 使用方法",
+     "howToEditTitle": "约 6 分钟了解如何编辑数据（英语解说）",
