@@ -1,0 +1,2228 @@
+diff --git a/docs/guide.md b/docs/guide.md
+index 5f7526e..2e9c907 100644
+--- a/docs/guide.md
++++ b/docs/guide.md
+@@ -54,6 +54,8 @@ Alerts stay for about five seconds. Point at one to pause it, rest a moment to s
+ 
+ Open **Layout → Collapsed Bar**. Drag items on the live preview to reorder them or move them to the other side of the camera, and click one to see its options. In the list of items, the round button at the end of each one adds it to the bar or removes it. The badge's ring shows the average progress by default; it can also show the services that are running, or one segment per task.
+ 
++When you choose a reading for a quota ring, the quota number follows that choice even if you hide the rings. For example, choose the Codex 5-hour and 7-day windows to see both values together, rotate between them, or show the lower one. The reset times follow those windows too.
++
+ To move the island, choose **Free Move** in **Position**, then drag the bar by its status area. Release it near a screen edge and it snaps there. **Return to Top Center** puts it back. If you move it often, you can add this button to the expanded island's header. Open **Layout → Expanded Panel**, select **Buttons**, and turn on **Return to Top Center**. With several displays, each one remembers its own place.
+ 
+ ## The expanded island
+diff --git a/docs/guide.zh-CN.md b/docs/guide.zh-CN.md
+index c42cf77..223b7b2 100644
+--- a/docs/guide.zh-CN.md
++++ b/docs/guide.zh-CN.md
+@@ -54,6 +54,8 @@ Codex 额度无需额外设置。
+ 
+ 打开“布局 → 折叠栏”。在实时预览上拖动组件调整顺序，或移到摄像头另一侧；点一个组件查看它的选项。组件列表里每项末尾的圆形按钮用来加入或移除。任务徽标的外圈默认显示平均进度，也可以改成显示正在工作的服务，或每个任务一段。
+ 
++为额度圆环选好读数后，即使隐藏圆环，额度数值也会跟随所选读数。例如，选中 Codex 的 5 小时和 7 天窗口，可以同时显示两个数值、轮流显示，或只显示较低的一个。重置倒计时也会显示这两个窗口各自的剩余时间。
++
+ 想移动灵动岛，先在“位置”里选“自由拖动”，再按住状态区域拖动。靠近屏幕边缘松手会自动吸附。“回到顶部中央”可以放回原处。经常移动的话，可以把这个按钮加到展开面板的标题栏。打开“布局 → 展开面板”，选中“操作按钮”，打开“回到顶部中央”。有多块屏幕时，每块屏幕单独记住位置。
+ 
+ ## 展开的灵动岛
+diff --git a/native/Sources/PacerCore/CompactBarPresentation.swift b/native/Sources/PacerCore/CompactBarPresentation.swift
+index bc5382c..c54a6df 100644
+--- a/native/Sources/PacerCore/CompactBarPresentation.swift
++++ b/native/Sources/PacerCore/CompactBarPresentation.swift
+@@ -119,10 +119,12 @@ public enum CompactBarPresentation {
+         public let value: Double?
+         /// Remaining quota at or below `lowQuota` with the low color chosen.
+         public let low: Bool?
++        /// The matching ring's reading. A nil entry ID highlights no ring.
++        public let reading: CompactRingReading.ID?
+         public init(provider: AgentProvider, text: String, stripText: String, stripUnit: String? = nil, dimmed: Bool,
+-                    value: Double? = nil, low: Bool? = nil) {
++                    value: Double? = nil, low: Bool? = nil, reading: CompactRingReading.ID? = nil) {
+             self.provider = provider; self.text = text; self.stripText = stripText; self.stripUnit = stripUnit; self.dimmed = dimmed
+-            self.value = value; self.low = low
++            self.value = value; self.low = low; self.reading = reading
+         }
+     }
+     public struct Ring: Codable, Equatable, Sendable {
+@@ -191,7 +193,7 @@ public enum CompactBarPresentation {
+         /// The geometry after resolving automatic slots and legacy split fallbacks.
+         public let ringStyle: CompactComponentOptions.RingLayout?
+         public let ringReadings: [CompactRingReading]?
+-        /// Whether separate services can dim in step with the rotating quota value.
++        /// Whether distinct ring readings can dim in step with the rotating quota value.
+         public let canDimQuotaRings: Bool?
+         public let ringChoices: [String]
+         public let gaugeClock: Bool, singleTaskCount: Bool
+@@ -293,6 +295,7 @@ public enum CompactBarPresentation {
+             ringChoices = values + Array(repeating: .none, count: 2 - values.count)
+         } else { ringChoices = request.options.rings.map { $0 == .automatic ? .none : $0 } }
+         let catalog = CompactRingCatalog(modules: modules, context: context, language: language)
++        typealias Slot = (ring: Ring, window: QuotaWindow?)
+         func ring(_ provider: AgentProvider, remaining: Double?, dimmed: Bool, time: Double?,
+                   reading: CompactRingReading.ID?, tag: String? = nil) -> Ring {
+             let exhausted = remaining.map { $0 < 0.5 } == true
+@@ -301,7 +304,7 @@ public enum CompactBarPresentation {
+                 low: !exhausted && choices.lowColor && remaining.map { $0 <= lowQuota } == true ? true : nil,
+                 exhausted: exhausted ? true : nil, window: tag, reading: reading)
+         }
+-        func automaticRing(_ provider: AgentProvider, window: QuotaWindow?, tag: String? = nil) -> Ring {
++        func automaticRing(_ provider: AgentProvider, window: QuotaWindow?, tag: String? = nil) -> Slot {
+             let remaining: Double?, dimmed: Bool
+             if provider == .deepseek {
+                 remaining = wallet?.failed == true ? nil : wallet?.budgetPercent
+@@ -316,11 +319,11 @@ public enum CompactBarPresentation {
+             let reading = window.flatMap { window in
+                 catalog.items.first { $0.choice.id.provider == provider && $0.window == window }?.choice.id
+             } ?? (credits(provider)?.monthlyPercent == nil ? nil : .init(provider: provider, measure: "monthlyCredits"))
+-            return ring(provider, remaining: remaining, dimmed: dimmed, time: window?.remainingTimePercent(at: date).map { $0 / 100 },
+-                        reading: reading, tag: tag)
++            return (ring(provider, remaining: remaining, dimmed: dimmed, time: window?.remainingTimePercent(at: date).map { $0 / 100 },
++                         reading: reading, tag: tag), window)
+         }
+         var seen = Set<AgentProvider>()
+-        var slots: [Ring?] = ringChoices.map { choice in
++        var slots: [Slot?] = ringChoices.map { choice in
+             guard let provider = choice.provider, providers.contains(provider),
+                   provider != .deepseek || wallet?.hasBudget == true, seen.insert(provider).inserted else { return nil }
+             return automaticRing(provider, window: provider == .deepseek ? wallet?.budgetWindow : selected(provider))
+@@ -328,7 +331,7 @@ public enum CompactBarPresentation {
+         let legacyBudget = seen.contains(.deepseek)
+         var style = choices.ringLayout
+         if style == .split {
+-            let provider = slots.compactMap { $0?.provider }.first(where: windowed)
++            let provider = slots.compactMap { $0?.ring.provider }.first(where: windowed)
+             if let provider, let bucket = QuotaDashboardPresentation.bucket(provider: provider, snapshot: source(provider)?.automaticSnapshot),
+                let five = bucket.windows.first(where: { $0.durationMinutes == 300 }),
+                let week = bucket.windows.first(where: { $0.durationMinutes == 10080 }) {
+@@ -338,81 +341,115 @@ public enum CompactBarPresentation {
+             }
+         }
+         if style == .single { slots = [slots.compactMap { $0 }.first] }
+-        for (index, selection) in [choices.firstReading, choices.secondReading].prefix(slots.count).enumerated() {
++        let selections = [choices.firstReading, choices.secondReading].prefix(slots.count)
++        let customReadings = selections.contains { $0 != nil }
++        for (index, selection) in selections.enumerated() {
+             guard let id = selection else { continue }
+             guard providers.contains(id.provider) else { slots[index] = nil; continue }
+             let item = catalog.items.first { $0.choice.id == id }
+-            slots[index] = ring(id.provider, remaining: item?.remaining, dimmed: item?.dimmed ?? true, time: item?.time,
+-                                reading: id, tag: ["5h", "7d"].contains(id.measure) ? id.measure : nil)
++            slots[index] = (ring(id.provider, remaining: item?.remaining, dimmed: item?.dimmed ?? true, time: item?.time,
++                                 reading: id, tag: ["5h", "7d"].contains(id.measure) ? id.measure : nil), item?.window)
+         }
+-        let rings = slots.compactMap { $0 }
++        let resolved = slots.compactMap { $0 }
++        let rings = resolved.map(\.ring)
+         if rings.count < 2 { style = .single }
+         let clock = rings.isEmpty && providers.contains(.deepseek) && !layout.components.contains(.priceClock)
+         let legacySplit = choices.ringLayout == .split && choices.firstReading == nil && choices.secondReading == nil
+         let usesBudget = layout.components.contains(.quotaGauge) && wallet?.hasBudget == true &&
+             (legacySplit ? legacyBudget : rings.contains { $0.provider == .deepseek })
+-        func value(_ provider: AgentProvider) -> Double? {
+-            quotaValue(provider: provider, snapshot: source(provider)?.automaticSnapshot, failed: source(provider)?.failed == true,
+-                metric: request.options.metric, selection: request.options.window(for: provider), now: date)
+-        }
+-        let known = ordered.filter {
+-            if $0 == .deepseek { return wallet?.hasBalance == true || usesBudget }
+-            if let account = credits($0) { return account.text != "—" }
+-            return value($0) != nil
+-        }
+-        let alternating = known.isEmpty ? Array(ordered.prefix(1)) : known
+         func percent(_ value: Double?) -> String { value.map { String(Int($0.rounded())) } ?? "—" }
+         let metric = request.options.metric
+-        func entry(_ provider: AgentProvider) -> Entry {
++        func matchingReading(_ provider: AgentProvider, window: QuotaWindow?) -> CompactRingReading.ID? {
++            resolved.first { $0.ring.provider == provider && $0.window == window }?.ring.reading
++        }
++        func percentage(_ provider: AgentProvider, _ raw: Double?, dimmed: Bool, reading: CompactRingReading.ID?) -> Entry {
++            let number = percent(raw)
++            return .init(provider: provider, text: raw == nil ? number : number + "%", stripText: number, stripUnit: "%",
++                dimmed: dimmed, value: raw, low: metric == .remaining && choices.lowColor && raw.map { $0 <= lowQuota } == true ? true : nil,
++                reading: reading)
++        }
++        func providerEntry(_ provider: AgentProvider) -> Entry {
+             if provider == .deepseek {
+                 return .init(provider: provider, text: usesBudget ? wallet?.budget ?? "¥—" : wallet?.balance ?? "¥—",
+                     stripText: (usesBudget ? wallet?.stripBudget : wallet?.stripBalance) ?? "—",
+                     stripUnit: (usesBudget ? wallet?.stripBudgetUnit : wallet?.stripBalanceUnit) ?? "¥", dimmed: wallet?.dimmed == true,
+                     value: usesBudget ? wallet?.budgetPercent : nil,
+-                    low: usesBudget && choices.lowColor && wallet?.budgetPercent.map { $0 <= lowQuota } == true ? true : nil)
++                    low: usesBudget && choices.lowColor && wallet?.budgetPercent.map { $0 <= lowQuota } == true ? true : nil,
++                    reading: usesBudget ? matchingReading(provider, window: wallet?.budgetWindow) : nil)
+             }
+             if let account = credits(provider) {
+                 return .init(provider: provider, text: account.text, stripText: account.stripText, stripUnit: account.stripUnit,
+                     dimmed: account.dimmed,
+-                    value: account.percent, low: choices.lowColor && account.low == true ? true : nil)
++                    value: account.percent, low: choices.lowColor && account.low == true ? true : nil,
++                    reading: matchingReading(provider, window: nil))
+             }
+-            let raw = value(provider), number = percent(raw)
+-            return .init(provider: provider, text: number == "—" ? number : number + "%",
+-                stripText: number, stripUnit: "%", dimmed: source(provider)?.failed == true ||
+-                    QuotaDashboardPresentation.isStale(snapshot: source(provider)?.automaticSnapshot, window: selected(provider), now: date), value: raw,
+-                low: metric == .remaining && choices.lowColor && raw.map { $0 <= lowQuota } == true ? true : nil)
+-        }
+-        var entries = alternating.map(entry)
+-        if choices.quotaMultiple == .lowest, entries.count > 1 {
+-            let lowest = entries.enumerated().filter { $0.element.value != nil }
+-                .min { ($0.element.value ?? 0, $0.offset) < ($1.element.value ?? 0, $1.offset) }?.element
+-            entries = [lowest ?? entries[0]]
+-        }
+-        let times: [Entry] = ordered.filter(windowed).map { provider in
++            let snapshot = source(provider)?.automaticSnapshot, failed = source(provider)?.failed == true
++            let raw = quotaValue(provider: provider, snapshot: snapshot, failed: failed, metric: metric,
++                                 selection: request.options.window(for: provider), now: date)
+             let window = selected(provider)
++            return percentage(provider, raw, dimmed: failed || QuotaDashboardPresentation.isStale(snapshot: snapshot, window: window, now: date),
++                reading: matchingReading(provider, window: window))
++        }
++        func quotaName(_ provider: AgentProvider) -> String {
++            guard let groups = provider.quotaGroups, let id = source(provider)?.automaticSnapshot?.buckets.first?.id else { return provider.displayName }
++            return provider.displayName + " · " + groups.name(id, language: language)
++        }
++        func readingName(_ ring: Ring) -> String {
++            [ring.provider.displayName, ring.reading.map(catalog.label)].compactMap { $0 }.joined(separator: " ")
++        }
++        typealias NamedEntry = (name: String, entry: Entry)
++        func slotEntry(_ slot: Slot) -> NamedEntry {
++            let ring = slot.ring, dimmed = ring.dimmed || source(ring.provider)?.failed == true
++            let raw: Double?
++            if metric == .pace && (windowed(ring.provider) || slot.window != nil) {
++                raw = dimmed ? nil : slot.window?.pacePercent(at: date)
++            } else {
++                raw = ring.remaining
++            }
++            return (readingName(ring), percentage(ring.provider, raw, dimmed: dimmed, reading: ring.reading))
++        }
++        let allQuota = customReadings ? resolved.map(slotEntry) : ordered.map { (name: quotaName($0), entry: providerEntry($0)) }
++        var quota = allQuota
++        if !customReadings {
++            // Automatic keeps the per-service figures, including balances without a ring.
++            let known = allQuota.filter { _, entry in
++                if entry.provider == .deepseek { return wallet?.hasBalance == true || usesBudget }
++                if windowed(entry.provider) { return entry.value != nil }
++                return entry.text != "—"
++            }
++            quota = known.isEmpty ? Array(allQuota.prefix(1)) : known
++        }
++        if choices.quotaMultiple == .lowest,
++           let lowest = quota.min(by: { ($0.entry.value ?? .infinity) < ($1.entry.value ?? .infinity) }) {
++            quota = [lowest]
++        }
++        let entries = quota.map(\.entry)
++        let quotaHelp = (customReadings ? quota : allQuota).map { L10n.text("provider.compact_quota", $0.name, $0.entry.text, language: language) }.joined(separator: " · ")
++        let timedSlots = customReadings ? resolved.filter { windowed($0.ring.provider) || $0.window?.resetsAt != nil } : []
++        let timeWindows: [(name: String, provider: AgentProvider, window: QuotaWindow?, reading: CompactRingReading.ID?)] = timedSlots.isEmpty
++            ? ordered.filter(windowed).map { provider in
++                let window = selected(provider)
++                return (quotaName(provider), provider, window, matchingReading(provider, window: window))
++            }
++            : timedSlots.map { (readingName($0.ring), $0.ring.provider, $0.window, $0.ring.reading) }
++        let times: [Entry] = timeWindows.map { _, provider, window, reading in
+             if choices.timeStyle == .countdown {
+                 let seconds = window?.remainingSeconds(at: date)
+                 let text = seconds.map { $0 <= 0 ? L10n.text("dashboard.countdown_waiting", language: language) : CompactDuration.compact($0, language: language) } ?? "—"
+                 return .init(provider: provider, text: text, stripText: seconds.map { CompactDuration.short($0) } ?? "—", dimmed: false,
+-                    value: window?.remainingTimePercent(at: date))
++                    value: window?.remainingTimePercent(at: date), reading: reading)
+             }
+             let left = window?.elapsedTimePercent(at: date).map { 100 - $0 }, number = percent(left)
+-            return .init(provider: provider, text: number == "—" ? number : number + "%", stripText: number, dimmed: false, value: left)
+-        }
+-        func quotaName(_ provider: AgentProvider) -> String {
+-            guard let groups = provider.quotaGroups, let id = source(provider)?.automaticSnapshot?.buckets.first?.id else { return provider.displayName }
+-            return provider.displayName + " · " + groups.name(id, language: language)
++            return .init(provider: provider, text: number == "—" ? number : number + "%", stripText: number, dimmed: false, value: left, reading: reading)
+         }
+-        let quotaHelp = ordered.map(entry).map { entry in L10n.text("provider.compact_quota", quotaName(entry.provider), entry.text, language: language) }.joined(separator: " · ")
+         let positions = request.strip && style == .sideBySide ? ["top", "bottom"] : style.slotLabels
+         let gaugeHelp = zip(positions, rings).map { position, ring in
+-            let measure = ring.reading.map(catalog.label)
+-            let name = [ring.provider.displayName, measure].compactMap { $0 }.joined(separator: " ")
++            let name = readingName(ring)
+             let reading = ring.remaining.map { L10n.text("layout.ring_reading.remaining", name, Int(min(100, max(0, $0)).rounded()), language: language) }
+                 ?? L10n.text("layout.ring_reading.unknown", name, language: language)
+             return L10n.text("layout.ring_reading." + position, reading, language: language)
+         }.joined(separator: language == .english ? ". " : "。")
+-        let timeHelp = times.map { entry in L10n.text("provider.compact_time", quotaName(entry.provider), entry.text, language: language) }.joined(separator: " · ")
++        let timeHelp = zip(timeWindows, times).map { window, entry in L10n.text("provider.compact_time", window.name, entry.text, language: language) }.joined(separator: " · ")
+         let clockSummary = L10n.text("deepseek.clock_accessibility", L10n.text(wallet?.peakNow == true ? "deepseek.now.peak" : "deepseek.now.offpeak", language: language),
+             DeepSeekDialPresentation.amount(wallet?.todayTotal ?? 0), language: language)
+         let showsStatus = layout.components.contains(.status)
+@@ -505,7 +542,7 @@ public enum CompactBarPresentation {
+             groups: CompactIslandLayout.Group.allCases.map { .init(id: $0.rawValue, label: L10n.text("layout.group." + $0.rawValue, language: language), components: $0.components.map(\.rawValue)) },
+             windows: windows, rings: rings, ringStyle: style, ringReadings: catalog.items.map(\.choice),
+             canDimQuotaRings: layout.components.isSuperset(of: [.quota, .quotaGauge]) && choices.quotaMultiple == .alternate &&
+-                entries.count > 1 && style != .split && Set(rings.map(\.provider)).count == 2,
++                style != .split && Set(entries.compactMap(\.reading)).count >= 2,
+             ringChoices: ringChoices.map(\.rawValue), gaugeClock: clock, singleTaskCount: request.options.singleTask == .count,
+             componentOptions: choices, metrics: metrics,
+             singleTaskPercent: request.options.singleTask == .percent, stripLanes: stripLanes)
+diff --git a/native/Sources/PacerCore/Resources/en.lproj/Localizable.strings b/native/Sources/PacerCore/Resources/en.lproj/Localizable.strings
+index 861a183..cbfcf01 100644
+--- a/native/Sources/PacerCore/Resources/en.lproj/Localizable.strings
++++ b/native/Sources/PacerCore/Resources/en.lproj/Localizable.strings
+@@ -1343,7 +1343,7 @@
+ "layout.option.metric" = "Shows";
+ "layout.option.metric.remaining" = "Quota left";
+ "layout.option.metric.pace" = "Pace";
+-"layout.option.quota_multiple" = "With several services";
++"layout.option.quota_multiple" = "With several readings";
+ "layout.option.quota_multiple.alternate" = "Rotate";
+ "layout.option.quota_multiple.pair" = "Side by side";
+ "layout.option.quota_multiple.lowest" = "Lowest";
+diff --git a/native/Sources/PacerCore/Resources/zh-Hans.lproj/Localizable.strings b/native/Sources/PacerCore/Resources/zh-Hans.lproj/Localizable.strings
+index 69bb6c6..b6b6fbe 100644
+--- a/native/Sources/PacerCore/Resources/zh-Hans.lproj/Localizable.strings
++++ b/native/Sources/PacerCore/Resources/zh-Hans.lproj/Localizable.strings
+@@ -1343,7 +1343,7 @@
+ "layout.option.metric" = "显示";
+ "layout.option.metric.remaining" = "剩余额度";
+ "layout.option.metric.pace" = "配速";
+-"layout.option.quota_multiple" = "多个服务时";
++"layout.option.quota_multiple" = "有多个读数时";
+ "layout.option.quota_multiple.alternate" = "轮播";
+ "layout.option.quota_multiple.pair" = "并列";
+ "layout.option.quota_multiple.lowest" = "最低值";
+diff --git a/native/Sources/PacerIsland/CompactIslandHeader.swift b/native/Sources/PacerIsland/CompactIslandHeader.swift
+index 86b70b0..f1c80a1 100644
+--- a/native/Sources/PacerIsland/CompactIslandHeader.swift
++++ b/native/Sources/PacerIsland/CompactIslandHeader.swift
+@@ -272,10 +272,9 @@ struct CompactIslandComponent: View {
+                 ForEach(Array(item.entries.enumerated()), id: \.offset) { _, entry in
+                     CompactValueText(number: entry.text, unit: nil, metrics: metrics, color: entry.provider.tint, size: metrics.value - 1,
+                         splitsPercent: item.stripUnit == "%")
+-                        .accessibilityElement(children: .ignore)
+-                        .accessibilityLabel(L10n.text("provider.compact_time", entry.provider.displayName, entry.text))
+                 }
+             }.fixedSize(horizontal: true, vertical: false)
++                .accessibilityElement(children: .ignore).accessibilityLabel(item.accessibility)
+         }
+     }
+     private func valueColor(_ entry: CompactBarPresentation.Entry) -> Color {
+@@ -299,16 +298,14 @@ struct CompactIslandComponent: View {
+             CompactValueText(number: entry.text, unit: nil, metrics: metrics, color: valueColor(entry), splitsPercent: true)
+         }
+     }
+-    /// The rotating value names one service at a time; the other ring steps
+-    /// back with it, unless the rings' card turned that off.
+     private var ringLink: QuotaRingsGlyph.Link? {
+         guard choices.ringDim, output.canDimQuotaRings == true else { return nil }
+-        return .init(order: output.component(.quota).entries.map(\.provider), animates: !layoutProbe)
++        return .init(order: output.component(.quota).entries.map(\.reading), animates: !layoutProbe)
+     }
+     private var rings: some View {
+         QuotaRingsGlyph(rings: output.rings.map { ring in
+             .init(tint: ring.provider.tint, remaining: ring.remaining, stale: ring.dimmed || ring.remaining == nil, time: ring.time, low: ring.low == true,
+-                exhausted: ring.exhausted == true, provider: ring.provider)
++                exhausted: ring.exhausted == true, reading: ring.reading)
+         }, layout: output.ringStyle ?? choices.ringLayout, vertical: vertical, size: metrics.gauge, link: ringLink)
+     }
+     @ViewBuilder private var priceClock: some View {
+@@ -362,11 +359,10 @@ struct CompactIslandComponent: View {
+                 CompactGlyph(kind: .hourglass, scale: scale).padding(.bottom, scale)
+                 ForEach(Array(item.entries.enumerated()), id: \.offset) { _, entry in
+                     stripNumber(entry.stripText, color: entry.provider.tint, size: metrics.stripValue - 0.5)
+-                        .accessibilityElement(children: .ignore)
+-                        .accessibilityLabel(L10n.text("provider.compact_time", entry.provider.displayName, entry.text))
+                 }
+                 if let unit = item.stripUnit { stripUnit(unit) }
+             }
++            .accessibilityElement(children: .ignore).accessibilityLabel(item.accessibility)
+         case .warnings:
+             CompactWarningMarks(items: snapshot.context.warnings, style: choices.warningStyle, limit: choices.warningLimit,
+                 height: metrics.warning, vertical: true)
+diff --git a/native/Sources/PacerIsland/CompactQuotaViews.swift b/native/Sources/PacerIsland/CompactQuotaViews.swift
+index 84d072b..04c7125 100644
+--- a/native/Sources/PacerIsland/CompactQuotaViews.swift
++++ b/native/Sources/PacerIsland/CompactQuotaViews.swift
+@@ -262,12 +262,11 @@ struct QuotaRingsGlyph: NSViewRepresentable {
+         var time: Double? = nil
+         var low = false
+         var exhausted = false
+-        var provider: AgentProvider? = nil
++        var reading: CompactRingReading.ID? = nil
+     }
+-    /// The quota value's turns: the providers in order. The ring whose
+-    /// provider is not showing dims.
++    /// Keep every quota turn, including those without a matching ring.
+     struct Link: Equatable {
+-        let order: [AgentProvider]
++        let order: [CompactRingReading.ID?]
+         let animates: Bool
+     }
+     let rings: [Ring]
+@@ -298,7 +297,7 @@ struct QuotaRingsGlyph: NSViewRepresentable {
+         let palette = previewPalette ?? .current
+         view.update(QuotaRingsView.Drawing(rings: rings.map { ring in
+             .init(tint: NSColor(ring.tint), remaining: ring.remaining, stale: ring.stale, time: ring.time, low: ring.low,
+-                exhausted: ring.exhausted, provider: ring.provider)
++                exhausted: ring.exhausted, reading: ring.reading)
+         }, arrangement: arrangement, vertical: vertical,
+             size: frameSize, unit: size / 20, tick: palette.tickInk, attention: NSColor(palette.attention),
+             danger: NSColor(palette.danger), link: link))
+@@ -308,7 +307,7 @@ struct QuotaRingsGlyph: NSViewRepresentable {
+ 
+ final class QuotaRingsView: NSView {
+     struct Ring: Equatable {
+-        let tint: NSColor, remaining: Double?, stale: Bool, time: Double?, low: Bool, exhausted: Bool, provider: AgentProvider?
++        let tint: NSColor, remaining: Double?, stale: Bool, time: Double?, low: Bool, exhausted: Bool, reading: CompactRingReading.ID?
+     }
+     enum Arrangement: Equatable { case single, concentric, side, split }
+     struct Drawing: Equatable {
+@@ -431,17 +430,19 @@ final class QuotaRingsView: NSView {
+         guard let drawing, let link = drawing.link, drawing.arrangement != .split, groups.count > 1, !link.order.isEmpty else {
+             groups.forEach { $0.opacity = 1 }; return
+         }
+-        func emphasis(_ ring: Ring, _ shown: AgentProvider) -> Double { ring.provider == shown ? 1 : 0.42 }
+-        let rings = Array(drawing.rings.prefix(2))
+-        for (group, ring) in zip(groups, rings) { group.opacity = Float(emphasis(ring, link.order[0])) }
++        func emphasis(_ ring: Int, _ slot: Int) -> Double {
++            guard let reading = link.order[slot] else { return 0.42 }
++            return drawing.rings[ring].reading == reading ? 1 : 0.42
++        }
++        for (index, group) in groups.enumerated() { group.opacity = Float(emphasis(index, 0)) }
+         let live = link.animates && link.order.count > 1 && window.map { $0.occlusionState.contains(.visible) || !$0.isVisible } == true
+         guard live else { return }
+         let slot = AlternatingQuotaText.interval, fade = AlternatingQuotaText.fade, count = link.order.count, total = slot * Double(count)
+-        for (group, ring) in zip(groups, rings) {
+-            var times: [Double] = [0], values: [Double] = [emphasis(ring, link.order[0])]
++        for (ring, group) in groups.enumerated() {
++            var times: [Double] = [0], values: [Double] = [emphasis(ring, 0)]
+             for index in 0..<count {
+-                let end = slot * Double(index + 1), next = link.order[(index + 1) % count]
+-                times += [end - fade, end]; values += [emphasis(ring, link.order[index]), emphasis(ring, next)]
++                let end = slot * Double(index + 1)
++                times += [end - fade, end]; values += [emphasis(ring, index), emphasis(ring, (index + 1) % count)]
+             }
+             group.add(AlternatingQuotaView.loop("opacity", times: times, values: values, total: total), forKey: "link")
+         }
+diff --git a/native/Sources/PacerIsland/WelcomeOverviewPage.swift b/native/Sources/PacerIsland/WelcomeOverviewPage.swift
+index 99a3a36..8ae8c96 100644
+--- a/native/Sources/PacerIsland/WelcomeOverviewPage.swift
++++ b/native/Sources/PacerIsland/WelcomeOverviewPage.swift
+@@ -215,7 +215,7 @@ enum WelcomeBarSample {
+     static var dockInk: Color { AgentProvider.codex.shade(light: false) }
+ 
+     static func ring(_ provider: AgentProvider, remaining: Double, time: Double? = nil, light: Bool = false) -> QuotaRingsGlyph.Ring {
+-        .init(tint: provider.shade(light: light), remaining: remaining, stale: false, time: time, provider: provider)
++        .init(tint: provider.shade(light: light), remaining: remaining, stale: false, time: time)
+     }
+ 
+     static func quota(size: CGFloat, remaining: Double, time: Double) -> some View {
+diff --git a/native/Tests/PacerCoreTests/CompactBarPresentationTests.swift b/native/Tests/PacerCoreTests/CompactBarPresentationTests.swift
+index c5bb798..a3153ba 100644
+--- a/native/Tests/PacerCoreTests/CompactBarPresentationTests.swift
++++ b/native/Tests/PacerCoreTests/CompactBarPresentationTests.swift
+@@ -107,6 +107,62 @@ final class CompactBarPresentationTests: XCTestCase {
+         }
+     }
+ 
++    func testCustomQuotaModesUseTheSlotMetricAndDescribeOnlyShownEntries() throws {
++        let input = context(snapshot: try quota())
++        var choices = CompactComponentOptions()
++        choices.firstReading = .init(provider: .codex, measure: "5h")
++        choices.secondReading = .init(provider: .codex, measure: "7d")
++        choices.paceTick = false
++        choices.timeStyle = .countdown
++        for style in CompactComponentOptions.RingLayout.allCases {
++            choices.ringLayout = style
++            for mode in CompactComponentOptions.QuotaMultiple.allCases {
++                choices.quotaMultiple = mode
++                for metric in CompactBarPresentation.Metric.allCases {
++                    let first = metric == .remaining ? "80" : "160", second = metric == .remaining ? "30" : "120"
++                    let numbers = style == .single ? [first] : mode == .lowest ? [second] : [first, second]
++                    let names = style == .single ? ["5 hours"] : mode == .lowest ? ["7 days"] : ["5 hours", "7 days"]
++                    let help = zip(names, numbers).map { "Codex \($0): \($1)%" }.joined(separator: " · ")
++                    let request = CompactBarPresentation.Request(language: "en", providers: [.codex, .claude],
++                        options: .init(metric: metric), context: input, strip: true, componentOptions: choices.json)
++                    let output = try XCTUnwrap(CompactBarPresentation.project(request))
++                    let quota = output.component(.quota)
++                    XCTAssertEqual(quota.entries.map(\.text), numbers.map { $0 + "%" })
++                    XCTAssertEqual(quota.entries.map(\.reading), mode == .lowest ? [output.rings.last?.reading] : output.rings.map(\.reading))
++                    XCTAssertEqual(quota.entries.map(\.stripText), numbers)
++                    XCTAssertEqual(quota.stripUnit, "%")
++                    XCTAssertEqual(quota.accessibility, help)
++                    XCTAssertTrue(quota.help.hasPrefix(help))
++                    XCTAssertEqual(output.canDimQuotaRings, [.concentric, .sideBySide].contains(style) && mode == .alternate)
++                    let time = output.component(.timeRemaining)
++                    XCTAssertEqual(time.entries.map(\.reading), output.rings.map(\.reading))
++                    XCTAssertEqual(time.entries.map(\.text), style == .single ? ["2h30m"] : ["2h30m", "1d18h"])
++                    XCTAssertTrue(time.accessibility.contains("Codex 5 hours"))
++                }
++            }
++        }
++    }
++
++    func testHiddenGaugeTracksItsReadingsAndIdenticalSlotsNeverDim() throws {
++        let request = CompactBarPresentation.Request(language: "en", providers: [.codex, .workbuddy], context: context(snapshot: try quota()))
++        var choices = CompactComponentOptions()
++        choices.firstReading = .init(provider: .codex, measure: "5h")
++        choices.secondReading = choices.firstReading
++        let visible = try XCTUnwrap(CompactBarPresentation.project(request, components: choices))
++        XCTAssertEqual(visible.component(.quota).entries.map(\.value), [80, 80])
++        XCTAssertEqual(visible.canDimQuotaRings, false)
++        choices.secondReading = .init(provider: .workbuddy, measure: "monthlyCredits")
++        let hidden = try XCTUnwrap(CompactBarPresentation.project(request, layout: .init(trailing: [.quota]), components: choices))
++        XCTAssertEqual(hidden.component(.quota).entries.map(\.value), [80, nil])
++        XCTAssertEqual(hidden.component(.timeRemaining).entries.map(\.text), ["50%"])
++        XCTAssertEqual(hidden.canDimQuotaRings, false)
++        choices.firstReading = choices.secondReading
++        choices.ringLayout = .single
++        let credits = try XCTUnwrap(CompactBarPresentation.project(request, components: choices))
++        XCTAssertEqual(credits.component(.timeRemaining).entries.map(\.text), ["25%"], "Without a timed reading the provider timer remains available")
++        XCTAssertEqual(credits.component(.timeRemaining).entries.map(\.reading), [nil])
++    }
++
+     func testSideStripNamesTopAndBottomAndSinglePreservesTheSecondSelection() throws {
+         var options = CompactComponentOptions()
+         options.firstReading = .init(provider: .codex, measure: "5h")
+@@ -135,13 +191,16 @@ final class CompactBarPresentationTests: XCTestCase {
+         var value = try XCTUnwrap(CompactBarPresentation.project(request))
+         XCTAssertTrue(value.gaugeClock); XCTAssertTrue(value.rings.isEmpty)
+         XCTAssertEqual(try component("quota", in: value).entries.first?.text, input.wallet?.balance)
++        XCTAssertEqual(value.component(.quota).entries.map(\.reading), [nil])
+         request.options.rings = [.init(provider: .deepseek), .init(provider: .deepseek)]
+         value = try XCTUnwrap(CompactBarPresentation.project(request))
+         XCTAssertFalse(value.gaugeClock); XCTAssertEqual(value.rings.count, 1)
+         XCTAssertEqual(try component("quota", in: value).entries.first?.text, input.wallet?.budget)
++        XCTAssertEqual(value.component(.quota).entries.map(\.reading), [.init(provider: .deepseek, measure: "dailyBudget")])
+         request.layout = value.layoutJSON; request.action = .init(kind: "hide", component: "quotaGauge")
+         value = try XCTUnwrap(CompactBarPresentation.project(request))
+         XCTAssertEqual(try component("quota", in: value).entries.first?.text, input.wallet?.balance)
++        XCTAssertEqual(value.component(.quota).entries.map(\.reading), [nil])
+         request.layout = value.layoutJSON; request.action = .init(kind: "show", component: "priceClock"); request.options.rings = [.none, .none]
+         value = try XCTUnwrap(CompactBarPresentation.project(request))
+         XCTAssertFalse(value.gaugeClock); XCTAssertTrue(value.trailing.contains("priceClock"))
+diff --git a/native/Tests/PacerCoreTests/CompactRingReadingTests.swift b/native/Tests/PacerCoreTests/CompactRingReadingTests.swift
+index 6259663..09c2567 100644
+--- a/native/Tests/PacerCoreTests/CompactRingReadingTests.swift
++++ b/native/Tests/PacerCoreTests/CompactRingReadingTests.swift
+@@ -33,27 +33,77 @@ final class CompactRingReadingTests: XCTestCase {
+             context: .init(activities: [], requests: [], completions: [], sources: sources, now: now), componentOptions: options.json)))
+     }
+ 
+-    func testStylesResolveEachSlotIndependentlyAndLeaveValueAndTimeOnTheirOwnPeriods() throws {
++    func testStylesUseResolvedSlotsForQuotaAndTimeAndPreserveAutomaticFigures() throws {
+         for style in CompactComponentOptions.RingLayout.allCases {
+             let single = style == .single
+             let automatic = try project(style, nil, nil, sources: [codex, claude])
+             XCTAssertEqual(automatic.ringStyle, style)
+             XCTAssertEqual(automatic.rings.map(\.remaining), single ? [91] : style == .split ? [62, 91] : [91, 80])
++            XCTAssertEqual(automatic.component(.quota).entries.map(\.text), ["91%", "80%"])
++            XCTAssertEqual(automatic.component(.quota).accessibility, "Codex: 91% · Claude: 80%")
++            XCTAssertEqual(automatic.component(.timeRemaining).entries.map(\.text), ["25%", "75%"])
++            let automaticIDs: [ID?] = [ID(provider: .codex, measure: "7d"),
++                single || style == .split ? nil : ID(provider: .claude, measure: "7d")]
++            XCTAssertEqual(automatic.component(.quota).entries.map(\.reading), automaticIDs)
++            XCTAssertEqual(automatic.component(.timeRemaining).entries.map(\.reading), automaticIDs)
+             for service in [AgentProvider.codex, .claude] {
+                 let first = ID(provider: .codex, measure: "5h"), second = ID(provider: service, measure: "7d")
+                 let output = try project(style, first, second, sources: [codex, claude])
+                 XCTAssertEqual(output.rings.map(\.reading), single ? [first] : [first, second])
++                XCTAssertEqual(output.component(.quota).entries.map(\.reading), output.rings.map(\.reading))
++                XCTAssertEqual(output.component(.timeRemaining).entries.map(\.reading), output.rings.map(\.reading))
+                 XCTAssertEqual(output.rings.map(\.remaining), single ? [62] : [62, service == .codex ? 91 : 80])
+                 XCTAssertEqual(output.rings.map(\.time), single ? [0.5] : [0.5, service == .codex ? 0.25 : 0.75])
+-                XCTAssertEqual(output.component(.quota).entries.map(\.text), ["91%", "80%"])
+-                XCTAssertEqual(output.component(.timeRemaining).entries.map(\.text), ["25%", "75%"])
++                XCTAssertEqual(output.component(.quota).entries.map(\.value), output.rings.map(\.remaining))
++                XCTAssertEqual(output.component(.quota).entries.map(\.provider), single ? [.codex] : [.codex, service])
++                XCTAssertEqual(output.component(.timeRemaining).entries.map(\.text), single ? ["50%"] : ["50%", service == .codex ? "25%" : "75%"])
++                XCTAssertEqual(output.canDimQuotaRings, !single && style != .split)
+             }
+             let half = try project(style, .init(provider: .claude, measure: "5h"), nil, sources: [codex, claude])
+             XCTAssertEqual(half.rings.map(\.remaining), single ? [15] : style == .split ? [15, 91] : [15, 80])
+             XCTAssertEqual(half.rings.first?.low, true)
++            XCTAssertEqual(half.component(.quota).entries.map(\.value), half.rings.map(\.remaining))
++            XCTAssertEqual(half.component(.quota).entries.map(\.reading), half.rings.map(\.reading))
++            XCTAssertEqual(half.component(.quota).entries.first?.low, true)
+         }
+     }
+ 
++    func testAutomaticRotationDimsOnlyWhenTwoEntriesMatchDifferentRings() throws {
++        let other = source(.antigravity, [window(10080, left: 40)])
++        for hasClaudeWindow in [true, false] {
++            let sources = [codex, hasClaudeWindow ? claude : source(.claude, []), other]
++            let output = try XCTUnwrap(P.project(.init(providers: sources.map(\.provider),
++                options: .init(rings: [.init(provider: .claude), .init(provider: .codex)]),
++                context: .init(activities: [], requests: [], completions: [], sources: sources, now: now))))
++            let codexID = ID(provider: .codex, measure: "7d"), claudeID = ID(provider: .claude, measure: "7d")
++            XCTAssertEqual(output.rings.map(\.reading), [hasClaudeWindow ? claudeID : nil, codexID])
++            XCTAssertEqual(output.component(.quota).entries.map(\.reading), hasClaudeWindow ? [codexID, claudeID, nil] : [codexID, nil])
++            XCTAssertEqual(output.component(.timeRemaining).entries.map(\.reading), [codexID, hasClaudeWindow ? claudeID : nil, nil])
++            XCTAssertEqual(output.canDimQuotaRings, hasClaudeWindow)
++        }
++    }
++
++    func testOutputRoundTripsWithReadingIDsAndWithLegacyEntriesThatOmitThem() throws {
++        let output = try project(.single, nil, nil, sources: [codex, claude])
++        let encoder = JSONEncoder(), decoder = JSONDecoder()
++        let data = try encoder.encode(output)
++        XCTAssertEqual(try decoder.decode(P.Output.self, from: data), output)
++        var wire = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
++        var components = try XCTUnwrap(wire["components"] as? [[String: Any]])
++        for index in components.indices {
++            let entries = try XCTUnwrap(components[index]["entries"] as? [[String: Any]])
++            guard !entries.isEmpty else { continue }
++            XCTAssertEqual(entries.first?["reading"] as? [String: String], ["provider": "codex", "measure": "7d"])
++            XCTAssertNil(entries.last?["reading"], "The extra Claude entry omits the key entirely")
++            components[index]["entries"] = entries.map { $0.filter { $0.key != "reading" } }
++        }
++        wire["components"] = components
++        let legacy = try decoder.decode(P.Output.self, from: JSONSerialization.data(withJSONObject: wire))
++        XCTAssertTrue(legacy.components.flatMap(\.entries).compactMap(\.reading).isEmpty)
++        XCTAssertEqual(legacy.rings, output.rings)
++        XCTAssertEqual(try JSONSerialization.jsonObject(with: encoder.encode(legacy)) as? NSDictionary, wire as NSDictionary)
++    }
++
+     func testMissingUnknownStaleAndFailedUseTheirOwnTracksInEveryStyle() throws {
+         let first = ID(provider: .codex, measure: "5h"), second = ID(provider: .claude, measure: "7d")
+         for style in CompactComponentOptions.RingLayout.allCases {
+@@ -62,6 +112,7 @@ final class CompactRingReadingTests: XCTestCase {
+                 let output = try project(style, first, second, sources: [source(.codex, windows), claude])
+                 let ring = try XCTUnwrap(output.rings.first)
+                 XCTAssertEqual(ring.reading, first); XCTAssertNil(ring.remaining); XCTAssertNil(ring.exhausted); XCTAssertNil(ring.time)
++                XCTAssertEqual(output.component(.quota).entries.first?.text, "—")
+                 XCTAssertTrue(output.component(.quotaGauge).accessibility.contains("Codex 5 hours, remaining quota unknown"))
+                 if style != .single { XCTAssertEqual(output.rings.last?.remaining, 80); XCTAssertEqual(output.ringStyle, style) }
+             }
+@@ -71,6 +122,8 @@ final class CompactRingReadingTests: XCTestCase {
+                 let ring = try XCTUnwrap(output.rings.first)
+                 XCTAssertTrue(ring.dimmed); XCTAssertNil(ring.time)
+                 XCTAssertEqual(ring.remaining, failed ? nil : 0); XCTAssertEqual(ring.exhausted, failed ? nil : true)
++                let entry = try XCTUnwrap(output.component(.quota).entries.first)
++                XCTAssertTrue(entry.dimmed); XCTAssertEqual(entry.value, ring.remaining); XCTAssertEqual(entry.low, failed ? nil : true)
+                 if style != .single { XCTAssertEqual(output.rings.last?.dimmed, false); XCTAssertEqual(output.rings.last?.time, 0.75) }
+             }
+             let full = try project(style, first, second, sources: [source(.codex, [window(300, left: 100)]), claude])
+@@ -97,7 +150,11 @@ final class CompactRingReadingTests: XCTestCase {
+         XCTAssertEqual(readings.first { $0.id == modelID }?.label, "Sonnet · 7 days")
+         let missing = try project(.single, .init(provider: .claude, measure: "7d"), nil, sources: sources)
+         XCTAssertNil(missing.rings.first?.remaining, "A model-specific week never fills the global week")
+-        XCTAssertEqual(output.component(.quota).entries.last?.value, 61, "Automatic still follows the selected group")
++        XCTAssertEqual(output.component(.quota).entries.map(\.value), [74, 39])
++        XCTAssertEqual(output.component(.quota).entries.map(\.reading), output.rings.map(\.reading))
++        XCTAssertTrue(output.component(.quota).accessibility.contains("Claude Sonnet · 7 days: 74%"))
++        let automatic = try project(.concentric, nil, nil, sources: sources)
++        XCTAssertEqual(automatic.component(.quota).entries.last?.value, 61, "Automatic still follows the selected group")
+     }
+ 
+     func testNewHarnessDiscoversItsWindowsAndOnlyRemembersTheCurrentAccountsMeasures() throws {
+@@ -187,6 +244,10 @@ final class CompactRingReadingTests: XCTestCase {
+             let result = try XCTUnwrap(P.project(.init(providers: modules, context: context), components: options))
+             XCTAssertEqual(result.ringReadings?.map(\.id.measure), ["dailyBudget", "weeklyBudget", "monthlyCredits", "monthlyCredits"])
+             XCTAssertEqual(result.rings.map(\.remaining), failed ? [nil, nil] : [20, 60])
++            XCTAssertEqual(result.component(.quota).entries.map(\.value), result.rings.map(\.remaining))
++            XCTAssertEqual(result.component(.quota).entries.map(\.reading), result.rings.map(\.reading))
++            XCTAssertEqual(result.component(.timeRemaining).entries.map(\.reading), [options.secondReading])
++            XCTAssertEqual(result.component(.quota).entries.map(\.dimmed), [failed, failed])
+             XCTAssertEqual(result.rings.last?.time, failed ? nil : wallet.daily?.window.remainingTimePercent(at: now).map { $0 / 100 })
+             XCTAssertTrue(result.rings.compactMap(\.exhausted).isEmpty)
+             options.secondReading = .init(provider: .deepseek, measure: "weeklyBudget")
+diff --git a/native/Tests/PacerIslandTests/IslandMaterialTests.swift b/native/Tests/PacerIslandTests/IslandMaterialTests.swift
+index 17fa862..0c34182 100644
+--- a/native/Tests/PacerIslandTests/IslandMaterialTests.swift
++++ b/native/Tests/PacerIslandTests/IslandMaterialTests.swift
+@@ -238,8 +238,8 @@ final class IslandMaterialTests: XCTestCase {
+ 
+     func testRingStyleControlsTheActualLayersAndKeepsUnknownReadingsDashed() throws {
+         let rings = [
+-            QuotaRingsGlyph.Ring(tint: .mint, remaining: 62, stale: false, time: 0.25, provider: .codex),
+-            QuotaRingsGlyph.Ring(tint: .mint, remaining: nil, stale: true, provider: .codex)
++            QuotaRingsGlyph.Ring(tint: .mint, remaining: 62, stale: false, time: 0.25),
++            QuotaRingsGlyph.Ring(tint: .mint, remaining: nil, stale: true)
+         ]
+         let size = CGSize(width: 20, height: 20)
+         let glyph = QuotaRingsGlyph(rings: rings, layout: .concentric)
+@@ -276,24 +276,37 @@ final class IslandMaterialTests: XCTestCase {
+         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 40, height: 24), styleMask: .borderless, backing: .buffered, defer: false)
+         let view = QuotaRingsView(frame: NSRect(x: 0, y: 0, width: 20, height: 20))
+         window.contentView?.addSubview(view)
+-        func ring(_ provider: AgentProvider) -> QuotaRingsView.Ring {
+-            .init(tint: .systemTeal, remaining: 60, stale: false, time: 0.5, low: false, exhausted: false, provider: provider)
++        let five = CompactRingReading.ID(provider: .codex, measure: "5h")
++        let week = CompactRingReading.ID(provider: .codex, measure: "7d")
++        let claude = CompactRingReading.ID(provider: .claude, measure: "7d")
++        func ring(_ reading: CompactRingReading.ID?) -> QuotaRingsView.Ring {
++            .init(tint: .systemTeal, remaining: 60, stale: false, time: 0.5, low: false, exhausted: false, reading: reading)
+         }
+-        func draw(_ link: QuotaRingsGlyph.Link?, _ arrangement: QuotaRingsView.Arrangement = .concentric) {
+-            view.update(.init(rings: [ring(.codex), ring(.claude)], arrangement: arrangement, vertical: false,
++        func draw(_ link: QuotaRingsGlyph.Link?, _ arrangement: QuotaRingsView.Arrangement = .concentric, readings: [CompactRingReading.ID?]) {
++            view.update(.init(rings: readings.map(ring), arrangement: arrangement, vertical: false,
+                 size: CGSize(width: 20, height: 20), unit: 1, tick: .white, attention: .systemOrange, danger: .systemRed, link: link))
+         }
+-        draw(.init(order: [.codex, .claude], animates: false))
++        draw(.init(order: [five, claude], animates: false), readings: [five, claude])
+         XCTAssertEqual(view.linkOpacities, [1, 0.42], "The ring the value is not naming dims")
+-        draw(nil)
++        draw(nil, readings: [five, week])
+         XCTAssertEqual(view.linkOpacities, [1, 1], "Without linked dimming both rings stay at full strength")
+-        draw(.init(order: [.codex, .claude], animates: true), .split)
+-        XCTAssertEqual(view.linkOpacities, [1, 1], "One service's two windows never dim")
+-        draw(.init(order: [.codex, .claude], animates: true))
++        draw(.init(order: [five, week], animates: true), .split, readings: [five, week])
++        XCTAssertEqual(view.linkOpacities, [1, 1], "Split arcs never dim in turn")
++        draw(.init(order: [week, five], animates: false), readings: [five, week])
++        XCTAssertEqual(view.linkOpacities, [0.42, 1], "Matching uses the window ID even when the entry order is reversed")
++        draw(.init(order: [nil, week, five], animates: false), readings: [five, week])
++        XCTAssertEqual(view.linkOpacities, [0.42, 0.42], "An extra provider has a turn without highlighting a ring")
++        draw(.init(order: [nil, five], animates: false), readings: [five, nil])
++        XCTAssertEqual(view.linkOpacities, [0.42, 0.42], "Two absent IDs never match")
++        draw(.init(order: [five, week], animates: true), readings: [five, week])
+         let groups = try XCTUnwrap(view.layer?.sublayers)
+-        for group in groups {
+-            XCTAssertEqual(try XCTUnwrap(group.animation(forKey: "link")).beginTime, AlternatingQuotaText.epoch,
+-                "The rings follow the same clock as the value")
++        let interval = AlternatingQuotaText.interval, fade = AlternatingQuotaText.fade, total = interval * 2
++        for (index, group) in groups.enumerated() {
++            let animation = try XCTUnwrap(group.animation(forKey: "link") as? CAKeyframeAnimation)
++            XCTAssertEqual(animation.beginTime, AlternatingQuotaText.epoch)
++            XCTAssertEqual(animation.duration, total)
++            XCTAssertEqual(animation.keyTimes?.map(\.doubleValue), [0, (interval - fade) / total, 0.5, (total - fade) / total, 1])
++            XCTAssertEqual(animation.values as? [Double], index == 0 ? [1, 1, 0.42, 0.42, 1] : [0.42, 0.42, 1, 1, 0.42])
+         }
+     }
+ }
+diff --git a/native/Tests/PacerIslandTests/SettingsWindowTests.swift b/native/Tests/PacerIslandTests/SettingsWindowTests.swift
+index b40c992..308dcbb 100644
+--- a/native/Tests/PacerIslandTests/SettingsWindowTests.swift
++++ b/native/Tests/PacerIslandTests/SettingsWindowTests.swift
+@@ -20,6 +20,7 @@ final class SettingsWindowTests: XCTestCase {
+             choices.save(to: defaults)
+             let output = model.compactPresentation()
+             XCTAssertEqual(output.rings.map(\.remaining), style == .single ? [62] : [62, 43])
++            XCTAssertEqual(output.component(.quota).entries.map(\.value), output.rings.map(\.remaining))
+             let pane = SettingsCollapsedBarPane(model: model, layout: .constant(.standard), selection: .constant(.quotaGauge),
+                 singleTask: .constant(.stage), metric: .constant("remaining"), windowID: .constant("auto"), claudeWindowID: .constant("auto"),
+                 options: .constant(choices), providers: [.codex, .claude], openNotifications: {})
+@@ -38,7 +39,7 @@ final class SettingsWindowTests: XCTestCase {
+             let labels = values(.staticText, in: host), menus = values(.menuButton, in: host)
+             XCTAssertTrue(labels.contains(L10n.text(style == .single ? "layout.ring_slot.ring" : "layout.ring_slot.outer")))
+             XCTAssertEqual(labels.contains(L10n.text("layout.ring_slot.inner")), style == .concentric)
+-            XCTAssertFalse(labels.contains(L10n.text("layout.option.ring_dim")))
++            XCTAssertEqual(labels.contains(L10n.text("layout.option.ring_dim")), style == .concentric)
+             XCTAssertTrue(menus.contains("Codex · " + L10n.text("settings.window_five_hour")))
+             XCTAssertEqual(menus.contains("Codex · " + L10n.text("settings.window_weekly")), style == .concentric)
+             window.close()
+diff --git a/windows/Desktop/AlternatingQuotaText.cs b/windows/Desktop/AlternatingQuotaText.cs
+index 95e6b83..0ed6ec1 100644
+--- a/windows/Desktop/AlternatingQuotaText.cs
++++ b/windows/Desktop/AlternatingQuotaText.cs
+@@ -24,7 +24,8 @@ public sealed class AlternatingQuotaText : Grid
+     internal const int FadeFrameRate = 15;
+     /// Unit, on the strip, is drawn under its own number and moves with it. Ink names a theme
+     /// brush that replaces the service's colour, e.g. the panel's reset capsule.
+-    internal readonly record struct Item(string Provider, string Text, bool Dimmed, bool Low = false, string? Unit = null, string? Ink = null);
++    internal readonly record struct Item(string Provider, string Text, bool Dimmed, bool Low = false, string? Unit = null, string? Ink = null,
++        CompactReadingId? Reading = null);
+     /// A value never shrinks below this share of its size to fit the strip, as on the Mac.
+     internal const double MinimumScale = 0.6;
+     private readonly List<FrameworkElement> layers = [];
+@@ -32,10 +33,16 @@ public sealed class AlternatingQuotaText : Grid
+     private Item[] items = [];
+     private bool lastPair, lastVertical;
+     private double lastUnit;
+-    private string? currentProvider;
++    private (int Index, Item Item)? current;
+     /// The service whose value shows now, or null for none or a pair.
+-    internal string? CurrentProvider => currentProvider;
+-    internal event Action<string?>? CurrentChanged;
++    internal string? CurrentProvider => current?.Item.Provider;
++    /// The ring reading the shown value names. Null when none or a pair shows,
++    /// or when the value names no ring.
++    internal CompactReadingId? CurrentReading => current?.Item.Reading;
++    /// One value shows on its own, so the rings can follow it.
++    internal bool HasCurrent => current != null;
++    /// Raised on every turn, including between two readings of one service.
++    internal event Action? CurrentChanged;
+     /// Unit size; NaN follows the value at 10/13 of its size.
+     public double UnitSize { get; set; } = double.NaN;
+     /// All values side by side instead of taking turns.
+@@ -138,13 +145,14 @@ public sealed class AlternatingQuotaText : Grid
+         // included; left to the next turn, a new reading would show two values
+         // in one place until then.
+         if (restart || cycle == null) Refresh(); else Step();
+-        Report(Pair || items.Length == 0 ? null : items[Math.Clamp(ShownIndex, 0, items.Length - 1)].Provider);
++        Report(Pair || items.Length == 0 ? null : Math.Clamp(ShownIndex, 0, items.Length - 1));
+     }
+     private int ShownIndex { get { for (int index = 0; index < layers.Count; index++) if (layers[index].Opacity >= 0.5) return index; return 0; } }
+-    private void Report(string? provider)
++    private void Report(int? index)
+     {
+-        if (provider == currentProvider) return;
+-        currentProvider = provider; CurrentChanged?.Invoke(provider);
++        (int, Item)? next = index is int shown && shown >= 0 && shown < items.Length ? (shown, items[shown]) : null;
++        if (EqualityComparer<(int, Item)?>.Default.Equals(next, current)) return;
++        current = next; CurrentChanged?.Invoke();
+     }
+     private FrameworkElement Build(Item item)
+     {
+@@ -187,7 +195,7 @@ public sealed class AlternatingQuotaText : Grid
+             layers[index].Opacity = Pair || index == resting ? 1 : 0;
+             offsets[index].BeginAnimation(TranslateTransform.YProperty, null); offsets[index].Y = 0;
+         }
+-        if (!Pair && items.Length > 0) Report(items[Math.Clamp(resting, 0, items.Length - 1)].Provider);
++        if (!Pair && items.Length > 0) Report(Math.Clamp(resting, 0, items.Length - 1));
+     }
+     private void Refresh()
+     {
+@@ -215,7 +223,7 @@ public sealed class AlternatingQuotaText : Grid
+                 layers[index].Opacity = index == frame.Current ? 1 : 0;
+                 offsets[index].BeginAnimation(TranslateTransform.YProperty, null); offsets[index].Y = 0;
+             }
+-            Report(items.ElementAtOrDefault(frame.Current).Provider);
++            Report(frame.Current);
+             nextFade = frame.NextFade;
+             wake.Interval = TimeSpan.FromSeconds(plan.NextWakeAfter); wake.Start();
+             if (plan.Slot > settledSlot)
+@@ -247,7 +255,7 @@ public sealed class AlternatingQuotaText : Grid
+                 { BeginTime = TimeSpan.FromSeconds(plan.WaitBeforeFade), FillBehavior = FillBehavior.Stop, EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } };
+             Timeline.SetDesiredFrameRate(slide, FadeFrameRate);
+             fades.Add(new(slide, clock => offset.ApplyAnimationClock(TranslateTransform.YProperty, clock)));
+-            if (incoming) Report(items.ElementAtOrDefault(index).Provider);
++            if (incoming) Report(index);
+         }
+         FadeStartedForAutomation?.Invoke(TimeSpan.FromSeconds(plan.WaitBeforeFade + frame.FadeRemaining));
+     }
+diff --git a/windows/Desktop/App.xaml.cs b/windows/Desktop/App.xaml.cs
+index 9282c08..19e5530 100644
+--- a/windows/Desktop/App.xaml.cs
++++ b/windows/Desktop/App.xaml.cs
+@@ -38,7 +38,7 @@ public partial class App : Application
+     private bool demo;
+     private string? demoAlert;
+     private bool demoAlertHold;
+-    private bool demoSubagents, demoAntigravity, demoAntigravityGuide;
++    private bool demoSubagents, demoCodexWindows, demoAntigravity, demoAntigravityGuide;
+     private readonly HashSet<string> shownProgressApprovals = new(StringComparer.Ordinal);
+     private readonly HashSet<string> shownMissedConversations = new(StringComparer.Ordinal);
+     private string? demoPreferencesFile;
+@@ -92,6 +92,7 @@ public partial class App : Application
+         demoAntigravityGuide = e.Args.Contains("--demo-antigravity-guide");
+         demo = demoAntigravity || demoAntigravityGuide || e.Args.Contains("--demo");
+         demoSubagents = demo && e.Args.Contains("--demo-subagents");
++        demoCodexWindows = demo && e.Args.Contains("--demo-codex-windows");
+         int alertIndex = Array.IndexOf(e.Args, "--demo-alert");
+         if (demo && alertIndex >= 0 && alertIndex + 1 < e.Args.Length &&
+             e.Args[alertIndex + 1] is "completed" or "interrupted" or "approval" or "many") demoAlert = e.Args[alertIndex + 1];
+@@ -406,7 +407,7 @@ public partial class App : Application
+             }
+             await engine.StartAsync(executable, demo, language, configuration: preferences.EngineConfiguration(), referenceFixture: referenceFixture,
+                 claudeRuntimeRoot: runtimeRoot, codexProgressRuntimeRoot: codexProgressRuntimeRoot, crashLog: crashLog, demoSubagents: demoSubagents, demoAlert: demoAlert,
+-                demoAntigravity: demoAntigravity, demoAntigravityGuide: demoAntigravityGuide, kernelTimeFixture: kernelTimeFixture);
++                demoAntigravity: demoAntigravity, demoAntigravityGuide: demoAntigravityGuide, kernelTimeFixture: kernelTimeFixture, demoCodexWindows: demoCodexWindows);
+             ShellProjection.Ready();
+             engineReady.TrySetResult();
+             engineReadyTicks = Environment.TickCount64;
+@@ -548,6 +549,7 @@ public partial class App : Application
+             start.ArgumentList.Add("--demo"); start.ArgumentList.Add("--language");
+             start.ArgumentList.Add(preferences.Language == "system" ? (CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "zh" ? "zh-Hans" : "en") : preferences.Language);
+             if (demoSubagents) start.ArgumentList.Add("--demo-subagents");
++            if (demoCodexWindows) start.ArgumentList.Add("--demo-codex-windows");
+             if (demoAlert != null) { start.ArgumentList.Add("--demo-alert"); start.ArgumentList.Add(demoAlert); }
+             if (demoAlertHold) start.ArgumentList.Add("--demo-alert-hold");
+             if (demoAntigravity) start.ArgumentList.Add("--demo-antigravity");
+diff --git a/windows/Desktop/Assets/Localization/en.json b/windows/Desktop/Assets/Localization/en.json
+index 00cefeb..3a2c168 100644
+--- a/windows/Desktop/Assets/Localization/en.json
++++ b/windows/Desktop/Assets/Localization/en.json
+@@ -920,7 +920,7 @@
+     "layout.detail.firstOutput": "Latest time to first output",
+     "layout.detail.priceClock": "DeepSeek today: peak hours outside, spend inside, the hand is now",
+     "layout.detail.quota": "Shows the quota left, or your pace instead: quota left divided by time left. 100% lasts exactly until the reset; below 100% you are using it too fast. With more than one service it rotates every 4 seconds.",
+-    "layout.detail.quotaGauge": "One service’s remaining quota on the outer ring, another on the inner ring",
++    "layout.detail.quotaGauge": "Shows the remaining share of each reading you choose.",
+     "layout.detail.quotaLabel": "Names the value as quota or pace",
+     "layout.detail.status": "Current stage or what needs you, in words",
+     "layout.detail.timeRemaining": "Time left in each quota window",
+@@ -928,7 +928,7 @@
+     "layout.detail.warnings": "Icons that appear when something needs attention",
+     "layout.drop_here": "Drop here",
+     "layout.earlier": "Move earlier",
+-    "layout.gauge_help": "Outer ring: Codex. Inner ring: Claude. Each arc is the remaining quota.",
++    "layout.gauge_help": "Arc length shows how much is left.",
+     "layout.group.balance": "Balance",
+     "layout.group.budget": "Budget",
+     "layout.group.performance": "Performance",
+@@ -978,7 +978,7 @@
+     "layout.option.multi_ring.service": "By service",
+     "layout.option.pace_tick": "Pace tick",
+     "layout.option.points": "%d pt",
+-    "layout.option.quota_multiple": "With several services",
++    "layout.option.quota_multiple": "With several readings",
+     "layout.option.quota_multiple.alternate": "Rotate",
+     "layout.option.quota_multiple.lowest": "Lowest",
+     "layout.option.quota_multiple.pair": "Side by side",
+@@ -992,7 +992,8 @@
+     "layout.option.ring_layout": "Arrangement",
+     "layout.option.ring_layout.concentric": "Nested",
+     "layout.option.ring_layout.sideBySide": "Side by side",
+-    "layout.option.ring_layout.split": "One service, 5h + 7d",
++    "layout.option.ring_layout.single": "Single ring",
++    "layout.option.ring_layout.split": "Split",
+     "layout.option.show": "Show",
+     "layout.option.single_core": "Core with one task",
+     "layout.option.single_core.count": "Task count",
+@@ -1013,12 +1014,31 @@
+     "layout.option.warning_style.capsule": "Capsule",
+     "layout.option.warning_style.dot": "Dot",
+     "layout.quota_label": "Quota",
++    "layout.reading.monthly_credits": "Monthly credits",
+     "layout.ring_automatic": "Restore Automatic",
+     "layout.ring_deepseek": "DeepSeek’s ring shows the budget left; with both budgets set, choose today or this week in DeepSeek settings.",
+     "layout.ring_deepseek_needs_budget": "DeepSeek’s ring shows the budget left. Switch DeepSeek settings to Budget first.",
+     "layout.ring_inner": "Inner ring",
+     "layout.ring_none": "None",
+     "layout.ring_outer": "Outer ring",
++    "layout.ring_reading.bottom": "Bottom ring, %@",
++    "layout.ring_reading.first": "First arc, %@",
++    "layout.ring_reading.inner": "Inner ring, %@",
++    "layout.ring_reading.left": "Left ring, %@",
++    "layout.ring_reading.outer": "Outer ring, %@",
++    "layout.ring_reading.remaining": "%1$@, %2$ld%% left",
++    "layout.ring_reading.right": "Right ring, %@",
++    "layout.ring_reading.ring": "Ring, %@",
++    "layout.ring_reading.second": "Second arc, %@",
++    "layout.ring_reading.top": "Top ring, %@",
++    "layout.ring_reading.unknown": "%@, remaining quota unknown",
++    "layout.ring_slot.first": "First arc",
++    "layout.ring_slot.inner": "Inner",
++    "layout.ring_slot.left": "Left",
++    "layout.ring_slot.outer": "Outer",
++    "layout.ring_slot.right": "Right",
++    "layout.ring_slot.ring": "Ring",
++    "layout.ring_slot.second": "Second arc",
+     "layout.short.activity": "Activity",
+     "layout.short.firstOutput": "TTFT",
+     "layout.short.priceClock": "Clock",
+diff --git a/windows/Desktop/Assets/Localization/zh-Hans.json b/windows/Desktop/Assets/Localization/zh-Hans.json
+index 608ce89..a9d6f39 100644
+--- a/windows/Desktop/Assets/Localization/zh-Hans.json
++++ b/windows/Desktop/Assets/Localization/zh-Hans.json
+@@ -909,7 +909,7 @@
+     "layout.component.firstOutput": "最新 TTFT",
+     "layout.component.priceClock": "价格钟",
+     "layout.component.quota": "额度数值",
+-    "layout.component.quotaGauge": "额度双环",
++    "layout.component.quotaGauge": "额度环",
+     "layout.component.quotaLabel": "额度/配速标签",
+     "layout.component.status": "状态文字",
+     "layout.component.timeRemaining": "剩余时间百分比",
+@@ -920,7 +920,7 @@
+     "layout.detail.firstOutput": "最近一次首输出时间",
+     "layout.detail.priceClock": "DeepSeek 今天：外圈高峰时段，内圈花费，指针是现在",
+     "layout.detail.quota": "显示剩余额度，也可以改为显示配速：剩余额度 ÷ 剩余时间。100% 刚好用到重置，低于 100% 说明用得偏快。开启多个服务时每 4 秒轮流显示。",
+-    "layout.detail.quotaGauge": "外圈和内圈各显示一个服务的剩余额度",
++    "layout.detail.quotaGauge": "显示所选额度的剩余比例。",
+     "layout.detail.quotaLabel": "标注数值是额度还是配速",
+     "layout.detail.status": "以文字显示当前阶段或待你处理的事项",
+     "layout.detail.timeRemaining": "各额度窗口剩余时间占比",
+@@ -928,7 +928,7 @@
+     "layout.detail.warnings": "出现问题时显示的图标",
+     "layout.drop_here": "拖到这里",
+     "layout.earlier": "向前移动",
+-    "layout.gauge_help": "外环为 Codex，内环为 Claude，弧长为剩余额度。",
++    "layout.gauge_help": "弧长表示剩余比例。",
+     "layout.group.balance": "余额",
+     "layout.group.budget": "预算",
+     "layout.group.performance": "性能",
+@@ -978,7 +978,7 @@
+     "layout.option.multi_ring.service": "服务分布",
+     "layout.option.pace_tick": "配速刻度",
+     "layout.option.points": "%dpt",
+-    "layout.option.quota_multiple": "多个服务时",
++    "layout.option.quota_multiple": "有多个读数时",
+     "layout.option.quota_multiple.alternate": "轮播",
+     "layout.option.quota_multiple.lowest": "最低值",
+     "layout.option.quota_multiple.pair": "并列",
+@@ -992,7 +992,8 @@
+     "layout.option.ring_layout": "排列",
+     "layout.option.ring_layout.concentric": "同心",
+     "layout.option.ring_layout.sideBySide": "并排",
+-    "layout.option.ring_layout.split": "单服务 5h + 7d",
++    "layout.option.ring_layout.single": "单环",
++    "layout.option.ring_layout.split": "分段",
+     "layout.option.show": "显示",
+     "layout.option.single_core": "单个任务时核心",
+     "layout.option.single_core.count": "任务数",
+@@ -1013,17 +1014,36 @@
+     "layout.option.warning_style.capsule": "胶囊",
+     "layout.option.warning_style.dot": "圆点",
+     "layout.quota_label": "额度",
++    "layout.reading.monthly_credits": "每月额度",
+     "layout.ring_automatic": "恢复自动",
+     "layout.ring_deepseek": "DeepSeek 的环显示预算剩余；两个预算都设了时，在 DeepSeek 设置里选今日或本周。",
+     "layout.ring_deepseek_needs_budget": "DeepSeek 的环显示预算剩余，先在 DeepSeek 设置里切到预算模式。",
+     "layout.ring_inner": "内圈",
+     "layout.ring_none": "不显示",
+     "layout.ring_outer": "外圈",
++    "layout.ring_reading.bottom": "下环，%@",
++    "layout.ring_reading.first": "第一段弧，%@",
++    "layout.ring_reading.inner": "内环，%@",
++    "layout.ring_reading.left": "左环，%@",
++    "layout.ring_reading.outer": "外环，%@",
++    "layout.ring_reading.remaining": "%1$@，剩余 %2$ld%%",
++    "layout.ring_reading.right": "右环，%@",
++    "layout.ring_reading.ring": "圆环，%@",
++    "layout.ring_reading.second": "第二段弧，%@",
++    "layout.ring_reading.top": "上环，%@",
++    "layout.ring_reading.unknown": "%@，剩余额度未知",
++    "layout.ring_slot.first": "第一段弧",
++    "layout.ring_slot.inner": "内环",
++    "layout.ring_slot.left": "左环",
++    "layout.ring_slot.outer": "外环",
++    "layout.ring_slot.right": "右环",
++    "layout.ring_slot.ring": "圆环",
++    "layout.ring_slot.second": "第二段弧",
+     "layout.short.activity": "活动",
+     "layout.short.firstOutput": "TTFT",
+     "layout.short.priceClock": "价格钟",
+     "layout.short.quota": "额度",
+-    "layout.short.quotaGauge": "双环",
++    "layout.short.quotaGauge": "额度环",
+     "layout.short.quotaLabel": "标签",
+     "layout.short.status": "状态",
+     "layout.short.timeRemaining": "剩余时间",
+diff --git a/windows/Desktop/CompactChoices.cs b/windows/Desktop/CompactChoices.cs
+index 14d4187..7a739c5 100644
+--- a/windows/Desktop/CompactChoices.cs
++++ b/windows/Desktop/CompactChoices.cs
+@@ -6,6 +6,8 @@ using System.Text.Json.Serialization;
+ 
+ namespace CodexPacer.Windows;
+ 
++internal sealed record CompactReadingId(string Provider, string Measure, string? Bucket = null);
++
+ // Core's CompactComponentOptions on the Windows side: the collapsed bar's
+ // per-component choices. The engine normalizes every field again; the shell
+ // reads them the same way and changes one field at a time.
+@@ -16,7 +18,8 @@ internal sealed record CompactChoices
+     private static readonly JsonSerializerOptions Json = new()
+     {
+         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+-        NumberHandling = JsonNumberHandling.Strict
++        NumberHandling = JsonNumberHandling.Strict,
++        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+     };
+ 
+     public int Version { get; init; } = 1;
+@@ -29,6 +32,8 @@ internal sealed record CompactChoices
+     public string FirstOutput { get; init; } = "latest";
+     public string QuotaMultiple { get; init; } = "alternate";
+     public string RingLayout { get; init; } = "concentric";
++    public CompactReadingId? FirstReading { get; init; }
++    public CompactReadingId? SecondReading { get; init; }
+     public bool PaceTick { get; init; } = true;
+     public bool LowColor { get; init; } = true;
+     public bool RingDim { get; init; } = true;
+@@ -46,6 +51,15 @@ internal sealed record CompactChoices
+         string Text(string key, string standard, params string[] allowed)
+             => values[key] is JsonValue value && value.TryGetValue(out string? text) && allowed.Contains(text) ? text! : standard;
+         bool Flag(string key, bool standard) => values[key] is JsonValue value && value.TryGetValue(out bool flag) ? flag : standard;
++        CompactReadingId? Reading(string key)
++        {
++            try
++            {
++                var id = values[key]?.Deserialize<CompactReadingId>(Json);
++                return id is { Provider: not null, Measure: not null } && ModuleIds.Valid(id.Provider) ? id : null;
++            }
++            catch (JsonException) { return null; }
++        }
+         int limit = values["warningLimit"] is JsonValue number && number.TryGetValue(out int read) && read is >= 0 and <= 6 ? read : fallback.WarningLimit;
+         return new CompactChoices
+         {
+@@ -57,7 +71,9 @@ internal sealed record CompactChoices
+             RateMeasure = Text("rateMeasure", fallback.RateMeasure, "total", "average"),
+             FirstOutput = Text("firstOutput", fallback.FirstOutput, "latest", "median"),
+             QuotaMultiple = Text("quotaMultiple", fallback.QuotaMultiple, "alternate", "pair", "lowest"),
+-            RingLayout = Text("ringLayout", fallback.RingLayout, "concentric", "sideBySide", "split"),
++            RingLayout = Text("ringLayout", fallback.RingLayout, "single", "concentric", "sideBySide", "split"),
++            FirstReading = Reading("firstReading"),
++            SecondReading = Reading("secondReading"),
+             PaceTick = Flag("paceTick", fallback.PaceTick),
+             LowColor = Flag("lowColor", fallback.LowColor),
+             RingDim = Flag("ringDim", fallback.RingDim),
+@@ -71,16 +87,18 @@ internal sealed record CompactChoices
+     /// The saved text with one choice changed. Every other field stays exactly
+     /// as saved, even a value this version cannot read, so one damaged field
+     /// never resets the rest; unreadable text starts from the defaults.
+-    internal static string With(string? json, string field, object value)
++    internal static string With(string? json, string field, object? value)
+     {
+         var values = Read(json) ?? new JsonObject();
+         if (!values.ContainsKey("version")) values["version"] = 1;
+-        values[field] = value switch
++        if (value == null) values.Remove(field);
++        else values[field] = value switch
+         {
+             bool flag => JsonValue.Create(flag),
+             int number => JsonValue.Create(number),
+             string text => JsonValue.Create(text),
+-            _ => throw new ArgumentException("A component choice is text, a switch or a number.", nameof(value))
++            CompactReadingId reading => JsonSerializer.SerializeToNode(reading, Json),
++            _ => throw new ArgumentException("Unsupported component choice.", nameof(value))
+         };
+         return values.ToJsonString();
+     }
+diff --git a/windows/Desktop/CompactLayoutEditorView.cs b/windows/Desktop/CompactLayoutEditorView.cs
+index c15604a..a599cbc 100644
+--- a/windows/Desktop/CompactLayoutEditorView.cs
++++ b/windows/Desktop/CompactLayoutEditorView.cs
+@@ -199,7 +199,12 @@ internal sealed class CompactLayoutEditorView : Grid
+                 var first = new CompactValueView(false, CompactInk.Stopwatch, 11, 12); first.Update(value.Text, value.Unit, PacerPalette.Primary, sizes); return first;
+             case "warnings":
+                 var warnings = new CompactWarningsView(); warnings.Update(snapshot?.CompactWarnings, choices.WarningStyle, choices.WarningLimit, sizes.Warning); return warnings;
+-            case "quotaGauge": var gauge = new CompactQuotaGlyph(); gauge.Update(projection with { Metrics = sizes }, snapshot?.Wallet); return gauge;
++            case "quotaGauge":
++                var gauge = new CompactQuotaGlyph();
++                gauge.Update(projection with { Metrics = sizes }, snapshot?.Wallet);
++                if (projection.LinksQuotaRings && projection.Components.Single(item => item.Id == "quota").Entries is [var shown, ..])
++                    gauge.Highlight(true, shown.Reading);
++                return gauge;
+             case "priceClock": var clock = new DeepSeekPriceClock { Compact = true, Width = sizes.Gauge, Height = sizes.Gauge }; clock.Update(snapshot?.Wallet); return clock;
+             case "quota":
+                 var quota = new AlternatingQuotaText { FontSize = sizes.Value, UnitSize = sizes.Unit, Pair = choices.QuotaMultiple == "pair" };
+diff --git a/windows/Desktop/EngineClient.cs b/windows/Desktop/EngineClient.cs
+index 775c49a..dbed22f 100644
+--- a/windows/Desktop/EngineClient.cs
++++ b/windows/Desktop/EngineClient.cs
+@@ -70,7 +70,7 @@ internal sealed class EngineClient : IAsyncDisposable
+             () => { connectionClosed = true; job?.Dispose(); });
+     }
+ 
+-    internal async Task StartAsync(string executable, bool demo, string language, object? configuration = null, bool referenceFixture = false, bool claudeWebFixture = false, bool readOnlyDiagnostics = false, Guid? notificationQa = null, string? claudeRuntimeRoot = null, string? codexProgressRuntimeRoot = null, EngineCrashLog? crashLog = null, bool? addressGuard = null, bool demoSubagents = false, bool demoAntigravity = false, bool demoAntigravityGuide = false, string? demoAlert = null, bool kernelTimeFixture = false)
++    internal async Task StartAsync(string executable, bool demo, string language, object? configuration = null, bool referenceFixture = false, bool claudeWebFixture = false, bool readOnlyDiagnostics = false, Guid? notificationQa = null, string? claudeRuntimeRoot = null, string? codexProgressRuntimeRoot = null, EngineCrashLog? crashLog = null, bool? addressGuard = null, bool demoSubagents = false, bool demoAntigravity = false, bool demoAntigravityGuide = false, string? demoAlert = null, bool kernelTimeFixture = false, bool demoCodexWindows = false)
+     {
+         if (process != null) throw new InvalidOperationException("Engine already started.");
+         this.crashLog = crashLog;
+@@ -90,6 +90,7 @@ internal sealed class EngineClient : IAsyncDisposable
+         };
+         if (demo) start.ArgumentList.Add("--demo");
+         if (demo && demoSubagents) start.ArgumentList.Add("--demo-subagents");
++        if (demo && demoCodexWindows) start.ArgumentList.Add("--demo-codex-windows");
+         if (demo && demoAlert != null) { start.ArgumentList.Add("--demo-alert"); start.ArgumentList.Add(demoAlert); }
+         if (demo && demoAntigravity) start.ArgumentList.Add("--demo-antigravity");
+         if (demo && demoAntigravityGuide) start.ArgumentList.Add("--demo-antigravity-guide");
+diff --git a/windows/Desktop/IslandCompactBar.cs b/windows/Desktop/IslandCompactBar.cs
+index b2cf43b..9789e36 100644
+--- a/windows/Desktop/IslandCompactBar.cs
++++ b/windows/Desktop/IslandCompactBar.cs
+@@ -22,9 +22,15 @@ public partial class IslandWindow
+     private readonly StackPanel compactTime = new() { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+     private readonly StackPanel compactStripTime = new() { HorizontalAlignment = HorizontalAlignment.Center };
+     private readonly TextBlock compactStripQuotaUnit = CompactInk.Text(9, FontWeights.Medium, CompactInk.Unit);
+-    private (EngineSnapshot? Snapshot, CompactProjection Row, CompactProjection? LegacyStrip, string? Placeholder)? compactDisplay;
++    private (EngineSnapshot? Snapshot, CompactProjection Row, CompactProjection? Strip, string? Placeholder)? compactDisplay;
+     private CompactMetrics compactSizes = CompactMetrics.Standard;
+     private bool quotaLinked, stripQuotaLinked;
++    // Paired by reading, not service: two readings of one service still take turns.
++    private void LinkQuotaRings()
++    {
++        QuotaGlyph.Highlight(quotaLinked && QuotaLabel.HasCurrent, QuotaLabel.CurrentReading);
++        StripQuotaGlyph.Highlight(stripQuotaLinked && StripQuota.HasCurrent, StripQuota.CurrentReading);
++    }
+     private double measuredStripHeight = 135;
+     private (double Header, double Strip)? laidOutCompactSize;
+     /// The bar size's index in Core's `CompactBarSize.allCases`, for the native layout.
+@@ -46,8 +52,8 @@ public partial class IslandWindow
+         Add("quotaGauge", QuotaGlyph, StripQuotaGlyph); Add("priceClock", compactClock, compactStripClock);
+         Add("quota", QuotaLabel, quotaColumn); Add("timeRemaining", compactTime, compactStripTime);
+         // While the value takes turns, the rings show whose value it is.
+-        QuotaLabel.CurrentChanged += provider => QuotaGlyph.Highlighted = quotaLinked ? provider : null;
+-        StripQuota.CurrentChanged += provider => StripQuotaGlyph.Highlighted = stripQuotaLinked ? provider : null;
++        QuotaLabel.CurrentChanged += LinkQuotaRings;
++        StripQuota.CurrentChanged += LinkQuotaRings;
+         void Add(string id, FrameworkElement row, FrameworkElement column)
+         {
+             compactRow[id] = Host(id, row, false); compactColumn[id] = Host(id, column, true);
+@@ -77,23 +83,24 @@ public partial class IslandWindow
+         // restarting its rotation and retargeting the collapse motion.
+         var horizontal = NativeCompactBar.Shared.Read(compactPreferences, ui.Language, providers, latest?.CompactContext, attached: displayMode == 1);
+         bool pending = NativeCompactBar.Shared.LastPending;
+-        // Once an older engine is known, start both queries together. Starting the strip after
+-        // the row finishes can evict the row's reply when the projection cache is full.
+-        CompactProjection? legacyStrip = null;
+-        if (horizontal.StripLanes == null && (horizontal.Components.Length > 0 || compactDisplay?.LegacyStrip != null))
++        // Side-by-side readings have different spoken positions on the strip.
++        // Older engines also need a separate query for their strip lanes.
++        CompactProjection? stripProjection = null;
++        if (horizontal.RingStyle == "sideBySide" ||
++            (horizontal.StripLanes == null && (horizontal.Components.Length > 0 || compactDisplay?.Strip != null)))
+         {
+-            legacyStrip = NativeCompactBar.Shared.Read(compactPreferences, ui.Language, providers, latest?.CompactContext, strip: true);
++            stripProjection = NativeCompactBar.Shared.Read(compactPreferences, ui.Language, providers, latest?.CompactContext, strip: true);
+             pending |= NativeCompactBar.Shared.LastPending;
+         }
+         if (pending && compactDisplay is { Row.Components.Length: > 0 }) return false;
+-        var vertical = legacyStrip ?? horizontal;
+-        string[] stripLeading = horizontal.StripLanes?.Leading ?? legacyStrip?.Leading ?? [];
+-        string[] stripTrailing = horizontal.StripLanes?.Trailing ?? legacyStrip?.Trailing ?? [];
++        var vertical = stripProjection ?? horizontal;
++        string[] stripLeading = horizontal.StripLanes?.Leading ?? vertical.Leading;
++        string[] stripTrailing = horizontal.StripLanes?.Trailing ?? vertical.Trailing;
+         string? placeholderText = horizontal.Components.Length > 0 ? null
+             : ShellProjection.HasFailure("projectCompactBar") ? ui.Text("windows.connection.refresh_failed") : "…";
+         if (projectionOnly && compactDisplay is { } shown && ReferenceEquals(shown.Row, horizontal)
+-            && ReferenceEquals(shown.LegacyStrip, legacyStrip) && ReferenceEquals(shown.Snapshot, latest) && shown.Placeholder == placeholderText) return false;
+-        compactDisplay = (latest, horizontal, legacyStrip, placeholderText);
++            && ReferenceEquals(shown.Strip, stripProjection) && ReferenceEquals(shown.Snapshot, latest) && shown.Placeholder == placeholderText) return false;
++        compactDisplay = (latest, horizontal, stripProjection, placeholderText);
+         var sizes = compactSizes = horizontal.Sizes;
+         var choices = horizontal.Choices;
+         Badge.SetSize(sizes.Badge); StripBadge.SetSize(sizes.Badge);
+@@ -105,9 +112,9 @@ public partial class IslandWindow
+         }
+         UpdateValues(horizontal, false); UpdateValues(vertical, true);
+         QuotaGlyph.Update(horizontal, latest?.Wallet); StripQuotaGlyph.Update(vertical, latest?.Wallet, strip: true);
+-        quotaLinked = Linked(horizontal, horizontal.Leading, horizontal.Trailing);
+-        stripQuotaLinked = Linked(vertical, stripLeading, stripTrailing);
+-        QuotaGlyph.Highlighted = quotaLinked ? QuotaLabel.CurrentProvider : null; StripQuotaGlyph.Highlighted = stripQuotaLinked ? StripQuota.CurrentProvider : null;
++        quotaLinked = horizontal.LinksQuotaRings;
++        stripQuotaLinked = vertical.LinksQuotaRings;
++        LinkQuotaRings();
+         foreach (var clock in new[] { compactClock, compactStripClock }) { clock.Width = clock.Height = sizes.Gauge; clock.Update(latest?.Wallet); }
+         WarningGlyphs.Update(latest?.CompactWarnings, choices.WarningStyle, choices.WarningLimit, sizes.Warning, DecorationsAnimate);
+         StripWarnings.Update(latest?.CompactWarnings, choices.WarningStyle, choices.WarningLimit, sizes.Warning, DecorationsAnimate);
+@@ -125,12 +132,8 @@ public partial class IslandWindow
+                 Style = (Style)FindResource("CompactComponentButton") };
+             HeaderLeading.Children.Add(placeholder);
+         }
+-        // The ring the alternating value is not naming dims, unless the rings' card turned that off.
+         return true;
+ 
+-        static bool Linked(CompactProjection data, string[] leading, string[] trailing) => data.Choices.RingDim
+-            && data.Choices.QuotaMultiple == "alternate" && data.Rings.Length > 1 && data.Rings.All(ring => ring.Window == null)
+-            && (leading.Contains("quota") || trailing.Contains("quota")) && (leading.Contains("quotaGauge") || trailing.Contains("quotaGauge"));
+         void UpdateValues(CompactProjection data, bool column)
+         {
+             var slots = column ? compactColumn : compactRow;
+@@ -161,7 +164,7 @@ public partial class IslandWindow
+             values.MaximumDisplayWidth = column ? Math.Max(16, metrics.StripWidth - 6) : double.PositiveInfinity;
+             // One unit shared by every value sits in its own line under them; mixed units travel with their values.
+             values.Update(quota.Entries.Select(entry => new AlternatingQuotaText.Item(entry.Provider, column ? entry.StripText : entry.Text,
+-                entry.Dimmed, entry.Low == true, column && quota.StripUnit == null ? entry.StripUnit : null)).ToArray(), DecorationsAnimate);
++                entry.Dimmed, entry.Low == true, column && quota.StripUnit == null ? entry.StripUnit : null, Reading: entry.Reading)).ToArray(), DecorationsAnimate);
+             if (column)
+             {
+                 compactStripQuotaUnit.FontSize = metrics.StripUnit; compactStripQuotaUnit.Text = quota.StripUnit ?? "";
+diff --git a/windows/Desktop/NativeCompactBar.cs b/windows/Desktop/NativeCompactBar.cs
+index ac59602..b921284 100644
+--- a/windows/Desktop/NativeCompactBar.cs
++++ b/windows/Desktop/NativeCompactBar.cs
+@@ -7,9 +7,11 @@ namespace CodexPacer.Windows;
+ 
+ internal sealed record CompactEdit(string Kind, string? Component = null, string? Lane = null, string? Before = null, int? Offset = null);
+ // StripUnit is what StripText counts (%, ¥, k¥), drawn under it on the strip.
+-internal sealed record CompactEntry(string Provider, string Text, string StripText, bool Dimmed, double? Value = null, bool? Low = null, string? StripUnit = null);
++internal sealed record CompactEntry(string Provider, string Text, string StripText, bool Dimmed, double? Value = null, bool? Low = null, string? StripUnit = null,
++    CompactReadingId? Reading = null);
+ internal sealed record CompactRing(string Provider, double? Remaining, bool Dimmed, double? Time = null, bool? Low = null,
+-    bool? Exhausted = null, string? Window = null);
++    bool? Exhausted = null, string? Window = null, CompactReadingId? Reading = null);
++internal sealed record CompactRingReading(CompactReadingId Id, string Label);
+ internal sealed record CompactComponent(string Id, string Label, string ShortLabel, string Detail, string Symbol, string HideLabel,
+     bool Available, bool Shown, bool Visible, bool StripEligible, string? Text, string? StripText,
+     string? Unit, string? StripUnit, string Help, string Accessibility, CompactEntry[] Entries,
+@@ -28,10 +30,12 @@ internal sealed record CompactProjection(int Version, string LayoutJSON, string[
+     string[] EditorLeading, string[] EditorTrailing, string[] Leading, string[] Trailing,
+     CompactComponent[] Components, CompactGroup[] Groups, CompactWindow[] Windows, CompactRing[] Rings,
+     string[] RingChoices, bool GaugeClock, bool SingleTaskCount,
+-    CompactChoices? ComponentOptions = null, CompactMetrics? Metrics = null, bool? SingleTaskPercent = null, CompactLanes? StripLanes = null)
++    CompactChoices? ComponentOptions = null, CompactMetrics? Metrics = null, bool? SingleTaskPercent = null, CompactLanes? StripLanes = null,
++    string? RingStyle = null, CompactRingReading[]? RingReadings = null, bool? CanDimQuotaRings = null)
+ {
+     internal CompactChoices Choices => ComponentOptions ?? CompactChoices.Default;
+     internal CompactMetrics Sizes => Metrics ?? CompactMetrics.Standard;
++    internal bool LinksQuotaRings => Choices.RingDim && CanDimQuotaRings == true;
+ }
+ 
+ internal sealed class NativeCompactBar
+diff --git a/windows/Desktop/QuotaDial.cs b/windows/Desktop/QuotaDial.cs
+index 979a568..c293c67 100644
+--- a/windows/Desktop/QuotaDial.cs
++++ b/windows/Desktop/QuotaDial.cs
+@@ -357,11 +357,7 @@ internal sealed class QuotaCell : StackPanel
+     }
+ }
+ 
+-/// The collapsed bar's quota rings, the expanded panel's open gauge in small:
+-/// 290° from the lower left with the opening at the bottom, a track in the
+-/// service's colour, a white tick where the window's time stands, amber when
+-/// low and a red track when used up. Two services nest, sit side by side, or
+-/// one service splits its 5-hour and weekly windows.
++/// Collapsed quota rings use an open arc and a white tick for the remaining time.
+ public sealed class CompactQuotaGlyph : FrameworkElement
+ {
+     internal bool? PreviewLight { get; init; }
+@@ -371,42 +367,64 @@ public sealed class CompactQuotaGlyph : FrameworkElement
+     private EngineWallet? clock;
+     private string layout = "concentric";
+     private bool vertical;
+-    private string? focus;
++    private bool linked;
++    private CompactReadingId? focus;
+     private double size = 20;
+     internal int RingCount => rings.Length;
+     internal bool ShowsPriceClock => clock != null;
+     /// How the rings are arranged now: single, concentric, side or split.
+-    internal string Arrangement => clock != null ? "clock" : rings.Length == 0 ? "none" : Split ? "split" : rings.Length == 1 ? "single" : Side ? "side" : "concentric";
+-    private bool Split => rings.Length == 2 && rings.All(ring => ring.Window != null);
+-    private bool Side => rings.Length == 2 && !Split && layout == "sideBySide";
++    internal string Arrangement => clock != null ? "clock" : rings.Length == 0 ? "none" : rings.Length == 1 ? "single"
++        : layout switch { "single" => "single", "sideBySide" => "side", "split" => "split", _ => "concentric" };
+     internal void Update(CompactProjection value, EngineWallet? wallet, bool strip = false)
+     {
+         var nextClock = value.GaugeClock ? wallet : null;
++        string style = value.RingStyle ?? value.Choices.RingLayout;
+         // Equal rings in the same tone draw nothing new.
+-        if (rings.SequenceEqual(value.Rings) && DeepSeekPriceClock.SameDrawing(clock, nextClock) && layout == value.Choices.RingLayout
++        if (rings.SequenceEqual(value.Rings) && DeepSeekPriceClock.SameDrawing(clock, nextClock) && layout == style
+             && vertical == strip && size == value.Sizes.Gauge && tone == (PacerPalette.Accent, PacerPalette.Light)) return;
+         tone = (PacerPalette.Accent, PacerPalette.Light);
+         rings = value.Rings.ToArray(); clock = nextClock;
+-        layout = value.Choices.RingLayout; vertical = strip; size = value.Sizes.Gauge;
++        layout = style; vertical = strip; size = value.Sizes.Gauge;
+         double unit = size / 20;
+-        Width = Side && !vertical ? 36 * unit : size; Height = Side && vertical ? 36 * unit : size;
++        Width = Arrangement == "side" && !vertical ? 36 * unit : size; Height = Arrangement == "side" && vertical ? 36 * unit : size;
+         InvalidateVisual();
+     }
+     private (string, bool)? tone;
+-    /// While the quota value takes turns, the other service's ring steps back.
+-    internal string? Highlighted { get => focus; set { if (focus == value) return; focus = value; InvalidateVisual(); } }
++    /// While the quota value takes turns, only the ring of the reading it names
++    /// stays bright; a value that names no ring steps both back, as on the Mac.
++    internal void Highlight(bool link, CompactReadingId? reading)
++    {
++        if (linked == link && focus == reading) return;
++        linked = link; focus = reading; InvalidateVisual();
++    }
++    internal bool Linked => linked;
++    internal CompactReadingId? Highlighted => linked ? focus : null;
+     protected override void OnRender(DrawingContext drawing)
+     {
+         double unit = size / 20;
+         drawing.PushTransform(new ScaleTransform(unit, unit));
++        var centre = new Point(10, 10);
+         if (clock != null) DeepSeekPriceClock.DrawCompact(drawing, clock, 20);
+-        else if (Split) { DrawSplit(drawing, rings[0], 204, 132); DrawSplit(drawing, rings[1], 348, 204); }
+-        else if (Side) { Gauge(drawing, rings[0], vertical ? new(10, 8) : new(8, 10), 6.3, 2.1); Gauge(drawing, rings[1], vertical ? new(10, 28) : new(28, 10), 6.3, 2.1); }
+-        else if (rings.Length == 1) Gauge(drawing, rings[0], new(10, 10), 8.5, 3);
+-        else for (int index = 0; index < rings.Length; index++) Gauge(drawing, rings[index], new(10, 10), index == 0 ? 8.75 : 5.45, 2.1);
++        else switch (Arrangement)
++        {
++            case "single":
++                Gauge(drawing, rings[0], centre, 8.5, 3);
++                break;
++            case "concentric":
++                Gauge(drawing, rings[0], centre, 8.75, 2.1);
++                Gauge(drawing, rings[1], centre, 5.45, 2.1);
++                break;
++            case "side":
++                Gauge(drawing, rings[0], vertical ? new(10, 8) : new(8, 10), 6.3, 2.1);
++                Gauge(drawing, rings[1], vertical ? new(10, 28) : new(28, 10), 6.3, 2.1);
++                break;
++            case "split":
++                Gauge(drawing, rings[0], centre, 8, 2.1, 204, 132, 2.1);
++                Gauge(drawing, rings[1], centre, 8, 2.1, 348, 204, 2.1);
++                break;
++        }
+         drawing.Pop();
+     }
+-    private double Emphasis(CompactRing ring) => (ring.Dimmed ? 0.5 : 1) * (focus != null && focus != ring.Provider && rings.Length > 1 && !Split ? 0.42 : 1);
+     [ThreadStatic] private static System.Collections.Generic.Dictionary<(Brush, double), Brush>? tracks;
+     private Brush Track(CompactRing ring)
+         => ring.Exhausted == true ? Faded(PacerPalette.Danger, 0.4) : Faded(Shade(ring.Provider), 0.26);
+@@ -420,24 +438,17 @@ public sealed class CompactQuotaGlyph : FrameworkElement
+         return cache[(source, opacity)] = brush;
+     }
+     private Brush Fill(CompactRing ring) => ring.Low == true ? PacerPalette.Attention : Shade(ring.Provider);
+-    private void Gauge(DrawingContext drawing, CompactRing ring, Point centre, double radius, double stroke)
++    private void Gauge(DrawingContext drawing, CompactRing ring, Point centre, double radius, double stroke,
++        double start = Start, double span = Sweep, double tickHalfLength = 2)
+     {
+-        drawing.PushOpacity(Emphasis(ring));
+-        // A ring without a reading, or with an old one, has a dashed track and no tick.
+-        RingDrawing.Arc(drawing, centre, radius, Start, Sweep, Track(ring), stroke, false, ring.Dimmed || ring.Remaining == null);
+-        if (ring.Remaining is double percent && percent > 0.5)
+-            RingDrawing.Arc(drawing, centre, radius, Start, Sweep * Math.Clamp(percent / 100, 0, 1), Fill(ring), stroke);
+-        if (ring.Time is double time && !ring.Dimmed) Tick(drawing, centre, Start + Sweep * Math.Clamp(time, 0, 1), radius - 2, radius + 2);
+-        drawing.Pop();
+-    }
+-    private void DrawSplit(DrawingContext drawing, CompactRing ring, double start, double span)
+-    {
+-        var centre = new Point(10, 10);
+-        drawing.PushOpacity(Emphasis(ring));
+-        RingDrawing.Arc(drawing, centre, 8, start, span, Track(ring), 2.1, false, ring.Dimmed || ring.Remaining == null);
+-        if (ring.Remaining is double percent && percent > 0.5)
+-            RingDrawing.Arc(drawing, centre, 8, start, span * Math.Clamp(percent / 100, 0, 1), Fill(ring), 2.1);
+-        if (ring.Time is double time && !ring.Dimmed) Tick(drawing, centre, start + span * Math.Clamp(time, 0, 1), 5.9, 10.1);
++        bool faded = ring.Dimmed || ring.Remaining == null;
++        bool steppedBack = linked && rings.Length > 1 && Arrangement != "split" && (focus == null || ring.Reading != focus);
++        drawing.PushOpacity((faded ? 0.5 : 1) * (steppedBack ? 0.42 : 1));
++        RingDrawing.Arc(drawing, centre, radius, start, span, Track(ring), stroke, false, faded);
++        if (ring.Exhausted != true && ring.Remaining is double percent && percent > 0)
++            RingDrawing.Arc(drawing, centre, radius, start, span * Math.Clamp(percent / 100, 0, 1), Fill(ring), stroke);
++        if (ring.Time is double time && !faded)
++            Tick(drawing, centre, start + span * Math.Clamp(time, 0, 1), radius - tickHalfLength, radius + tickHalfLength);
+         drawing.Pop();
+     }
+     private void Tick(DrawingContext drawing, Point centre, double angle, double inner, double outer)
+diff --git a/windows/Desktop/SettingsCollapsed.cs b/windows/Desktop/SettingsCollapsed.cs
+index 37ab2b4..32b8d37 100644
+--- a/windows/Desktop/SettingsCollapsed.cs
++++ b/windows/Desktop/SettingsCollapsed.cs
+@@ -5,6 +5,7 @@ using System.Threading.Tasks;
+ using System.Windows;
+ using System.Windows.Automation;
+ using System.Windows.Controls;
++using System.Windows.Controls.Primitives;
+ using System.Windows.Input;
+ using System.Windows.Media;
+ 
+@@ -17,10 +18,9 @@ internal sealed partial class SettingsWindow
+     private readonly Dictionary<string, ComboBox> compactChoices = new();
+     private readonly Dictionary<string, FrameworkElement> compactWindowRows = new();
+     private readonly Dictionary<string, TextBlock> compactWindowValues = new();
+-    private TextBlock? compactNoProviders, compactRingDetail;
+-    private Button? compactAutomatic;
++    private TextBlock? compactNoProviders;
++    private readonly List<(StackPanel Row, TextBlock Title, Button Menu, TextBlock Value)> compactReadings = new();
+     private CompactProjection? compactProjection;
+-    private string compactProviderSignature = "";
+     private bool revealQuotaGauge;
+ 
+     private void OnShellProjectionChanged(string method)
+@@ -45,10 +45,10 @@ internal sealed partial class SettingsWindow
+     {
+         compactEditor?.CancelGesture(); if (compactEditor != null) compactEditor.IsEnabled = false;
+         compactEditor = null; compactGroups.Clear(); compactRows.Clear(); compactOptions.Clear(); compactChoices.Clear();
+-        compactWindowRows.Clear(); compactWindowValues.Clear(); compactNoProviders = compactRingDetail = null;
+-        compactAutomatic = null; compactProjection = null; compactProviderSignature = "";
++        compactWindowRows.Clear(); compactWindowValues.Clear(); compactNoProviders = null;
++        compactReadings.Clear(); compactProjection = null;
+         compactTiles.Clear(); compactInspector = null; compactInspectorTitle = compactInspectorDetail = null; compactInspectorToggle = null; compactInspectorIcon = null; compactNotice = null;
+-        compactInspectorPanels.Clear(); compactWindowsPanel = null; compactRingsCustom = null;
++        compactInspectorPanels.Clear(); compactWindowsPanel = null;
+         compactSegments.Clear(); compactOptionRows.Clear();
+         if (!CollapsedEditorOpen) revealQuotaGauge = false;
+     }
+@@ -68,7 +68,7 @@ internal sealed partial class SettingsWindow
+         {
+             if (sourceClosed || !CollapsedEditorOpen || !ReferenceEquals(compactInspector, inspector)) return;
+             inspector.BringIntoView();
+-            if (compactChoices.TryGetValue("ring.0", out var ring)) ring.Focus();
++            if (compactReadings.Count > 0) compactReadings[0].Menu.Focus();
+         }, System.Windows.Threading.DispatcherPriority.Loaded);
+     }
+     private string[] CompactProviders() => NativeCompactBar.Providers(session.Current, engine?.LatestSnapshot);
+@@ -84,12 +84,9 @@ internal sealed partial class SettingsWindow
+     private TextBlock? compactInspectorTitle, compactInspectorDetail;
+     private Button? compactInspectorToggle;
+     private StackPanel? compactWindowsPanel;
+-    private FrameworkElement? compactRingsCustom;
+     private string? compactSelected;
+ 
+     private Button? compactInfoButton;
+-    private readonly Button?[] compactRingInfo = new Button?[2];
+-    private readonly Border?[] compactRingBoxes = new Border?[2];
+     private readonly Dictionary<string, RadioButton> compactMetric = new();
+     // Each component choice's segments, by option and value.
+     private readonly Dictionary<string, Dictionary<string, RadioButton>> compactSegments = new();
+@@ -153,7 +150,7 @@ internal sealed partial class SettingsWindow
+     }
+ 
+     /// The selected component's card: its name with info, Add or Remove, then the
+-    /// options that change it. The quota windows follow every component that shows a quota.
++    /// options that change it.
+     private StackPanel BuildCompactInspector()
+     {
+         var body = new StackPanel();
+@@ -247,39 +244,18 @@ internal sealed partial class SettingsWindow
+             ("pair", "layout.option.quota_multiple.pair"), ("lowest", "layout.option.quota_multiple.lowest")], value => Choose("quotaMultiple", value), "layout.option.quota_multiple")));
+         compactInspectorPanels["quota"] = quota; body.Children.Add(quota);
+         var rings = new StackPanel();
+-        rings.Children.Add(Choice("ringLayout", "layout.option.ring_layout", CompactChoice("ringLayout", [("concentric", "layout.option.ring_layout.concentric"),
+-            ("sideBySide", "layout.option.ring_layout.sideBySide"), ("split", "layout.option.ring_layout.split")], value => Choose("ringLayout", value), "layout.option.ring_layout")));
+-        for (int index = 0; index < 2; index++)
+-        {
+-            int slot = index;
+-            var combo = CompactChoice("ring." + index, [], value => Change(async p =>
+-            {
+-                var current = await NativeCompactBar.Shared.ReadAsync(p, ui.Language, NativeCompactBar.Providers(p, engine?.LatestSnapshot));
+-                return p with { QuotaRingOuter = slot == 0 ? value : current.RingChoices[0], QuotaRingInner = slot == 1 ? value : current.RingChoices[1] };
+-            }));
+-            // A ring set to DeepSeek explains its budget behind ⓘ, as on the Mac.
+-            var ringRow = Option(index == 0 ? "layout.ring_outer" : "layout.ring_inner", combo, ui.Text("layout.ring_deepseek"), "compact.ring." + index);
+-            compactRingInfo[index] = (Button)((WrapPanel)((StackPanel)ringRow.Children[0]).Children[0]).Children[1];
+-            compactRingBoxes[index] = ringRow.Children.OfType<Border>().Single(child => Grid.GetRow(child) == 1);
+-            rings.Children.Add(Hair()); rings.Children.Add(ringRow);
+-        }
+-        compactRingDetail = Label("", 12); compactRingDetail.TextWrapping = TextWrapping.Wrap; compactRingDetail.SetResourceReference(TextBlock.ForegroundProperty, "SettingsWarning");
+-        compactRingDetail.Margin = new Thickness(14, 0, 14, 10); Identify(compactRingDetail, "compact.ring.detail", ""); rings.Children.Add(compactRingDetail);
+-        compactAutomatic = new Button { Content = ui.Text("layout.ring_automatic"), VerticalAlignment = VerticalAlignment.Center };
+-        Identify(compactAutomatic, "compact.ring.automatic", ui.Text("layout.ring_automatic"));
+-        compactAutomatic.Click += async (_, _) => { if (compactAutomatic.IsVisible && CollapsedEditorOpen) await Change(p => p with { QuotaRingOuter = "", QuotaRingInner = "" }); };
+-        editors.Add(compactAutomatic);
+-        var custom = new StackPanel(); custom.Children.Add(Hair()); custom.Children.Add(InfoRow(ui.Text("main.collapsed.rings_custom"), compactAutomatic));
+-        compactRingsCustom = custom; rings.Children.Add(custom);
++        rings.Children.Add(Choice("ringLayout", "appearance.style", CompactChoice("ringLayout",
++            [("single", "layout.option.ring_layout.single"), ("concentric", "layout.option.ring_layout.concentric"),
++             ("sideBySide", "layout.option.ring_layout.sideBySide"), ("split", "layout.option.ring_layout.split")],
++            value => Choose("ringLayout", value), "appearance.style")));
++        rings.Children.Add(CompactReadingRow("firstReading"));
++        rings.Children.Add(CompactReadingRow("secondReading"));
+         rings.Children.Add(Choice("paceTick", "layout.option.pace_tick", CompactOptionSegments("paceTick", "layout.option.pace_tick",
+             OnOff("layout.option.show", "layout.option.hide"), value => Choose("paceTick", value == "on"))));
+         rings.Children.Add(Choice("lowColor", "layout.option.low_color", CompactOptionSegments("lowColor", "layout.option.low_color",
+             OnOff("layout.option.low_color.on", "layout.option.low_color.off"), value => Choose("lowColor", value == "on")), ui.Text("layout.option.low_color_hint")));
+         rings.Children.Add(Choice("ringDim", "layout.option.ring_dim", CompactOptionSegments("ringDim", "layout.option.ring_dim",
+             OnOff("layout.option.ring_dim.on", "layout.option.ring_dim.off"), value => Choose("ringDim", value == "on")), ui.Text("layout.option.ring_dim_hint")));
+-        // The DeepSeek ring's budget period lives with the rings, as its other settings do.
+-        rings.Children.Add(Choice("deepseekRing", "layout.option.deepseek_ring", CompactOptionSegments("deepseekRing", "layout.option.deepseek_ring",
+-            [("day", "layout.option.deepseek_ring.day"), ("week", "layout.option.deepseek_ring.week")], value => Change(p => p with { DeepSeekRingPeriod = value }))));
+         compactInspectorPanels["quotaGauge"] = rings; body.Children.Add(rings);
+         var clock = new StackPanel();
+         clock.Children.Add(Choice("clockShow", "layout.option.clock_show", CompactOptionSegments("clockShow", "layout.option.clock_show",
+@@ -384,7 +360,7 @@ internal sealed partial class SettingsWindow
+         var combo = new ComboBox { MinWidth = 96, SelectedValuePath = "Tag", VerticalAlignment = VerticalAlignment.Center };
+         foreach (var item in options) combo.Items.Add(new ComboBoxItem { Tag = item.Value, Content = ui.Text(item.Key) });
+         string title = ui.Text(titleKey ?? (id.StartsWith("metric.", StringComparison.Ordinal) ? "settings.compact_metric"
+-            : id == "ring.0" ? "layout.ring_outer" : id == "ring.1" ? "layout.ring_inner" : "settings.window_weekly"));
++            : "settings.window_weekly"));
+         Identify(combo, "compact." + id, title); compactChoices[id] = combo; editors.Add(combo);
+         combo.SelectionChanged += async (_, _) =>
+         {
+@@ -398,6 +374,76 @@ internal sealed partial class SettingsWindow
+         };
+         return combo;
+     }
++
++    private StackPanel CompactReadingRow(string field)
++    {
++        var title = Label("");
++        title.TextWrapping = TextWrapping.Wrap;
++        var value = new TextBlock { TextWrapping = TextWrapping.Wrap, MaxWidth = 144 };
++        var button = new Button { Content = value, ContentTemplate = null, VerticalAlignment = VerticalAlignment.Center };
++        var menu = new ContextMenu { PlacementTarget = button, Placement = PlacementMode.Bottom, Language = Language,
++            MaxHeight = 420, Style = (Style)FindResource("SettingsConnectionMenu") };
++        menu.Resources.MergedDictionaries.Add(Resources);
++        var itemStyle = (Style)FindResource("SettingsConnectionMenuItem");
++        button.ContextMenu = menu;
++        button.Click += (_, _) => menu.IsOpen = true;
++        menu.Opened += (_, _) =>
++        {
++            menu.Items.Clear();
++            AddReading(null, ui.Text("provider.automatic"));
++            foreach (var service in (compactProjection?.RingReadings ?? []).GroupBy(reading => reading.Id.Provider))
++            {
++                menu.Items.Add(new Separator());
++                menu.Items.Add(new MenuItem { Header = ProviderName(service.Key), IsEnabled = false, Style = itemStyle });
++                foreach (var reading in service) AddReading(reading.Id, reading.Label);
++            }
++        };
++        void AddReading(CompactReadingId? id, string label)
++        {
++            var item = new MenuItem { Header = label, Tag = id, IsCheckable = true, IsChecked = Equals(button.Tag, id), Style = itemStyle };
++            item.Click += async (_, _) =>
++            {
++                if (!sourceClosed && CollapsedEditorOpen && button.IsVisible && button.IsEnabled && !busy)
++                    await Change(p => p with { CompactComponentOptions = CompactChoices.With(p.CompactComponentOptions, field, id) });
++            };
++            menu.Items.Add(item);
++        }
++        var row = new StackPanel { Children = { Hairline(14), Row(title, button) } };
++        editors.Add(button);
++        compactReadings.Add((row, title, button, value));
++        return row;
++    }
++
++    private void RefreshCompactReadings(CompactProjection projection)
++    {
++        var choices = projection.Choices;
++        string[] slots = choices.RingLayout switch
++        {
++            "single" => ["ring"], "sideBySide" => ["left", "right"], "split" => ["first", "second"], _ => ["outer", "inner"]
++        };
++        for (int i = 0; i < compactReadings.Count; i++)
++        {
++            var (row, title, button, value) = compactReadings[i];
++            row.Visibility = i < slots.Length ? Visibility.Visible : Visibility.Collapsed;
++            if (i >= slots.Length) continue;
++            title.Text = ui.Text("layout.ring_slot." + slots[i]);
++            var id = i == 0 ? choices.FirstReading : choices.SecondReading;
++            button.Tag = id;
++            value.Text = id == null ? ui.Text("provider.automatic") : ProviderName(id.Provider) + " · " +
++                (projection.RingReadings?.FirstOrDefault(reading => reading.Id == id)?.Label ?? MissingReadingLabel(id));
++            Identify(button, "compact.reading." + slots[i], title.Text + " · " + value.Text);
++        }
++    }
++
++    // A saved service or budget may be disabled when the card opens.
++    private string MissingReadingLabel(CompactReadingId id) => id.Measure switch
++    {
++        "5h" => ui.Text("settings.window_five_hour"), "7d" => ui.Text("settings.window_weekly"),
++        "monthlyCredits" => ui.Text("layout.reading.monthly_credits"),
++        "dailyBudget" => ui.Text("deepseek.budget.daily"), "weeklyBudget" => ui.Text("deepseek.budget.weekly"),
++        _ => id.Measure.StartsWith("window:", StringComparison.Ordinal) ? id.Measure["window:".Length..] : ui.Text("quota.generic_window")
++    };
++
+     private void RefreshCollapsed()
+     {
+         if (compactEditor == null) return;
+@@ -439,7 +485,7 @@ internal sealed partial class SettingsWindow
+         // A component off the bar keeps its settings to change now; they apply once it is added.
+         ShowLibraryNotice(compactNotice!, chosen != null && !placed ? ui.Text("main.library.not_added") : null, locked: false);
+         foreach (var panel in compactInspectorPanels) if (panel.Key != "box") panel.Value.Visibility = panel.Key == selected ? Visibility.Visible : Visibility.Collapsed;
+-        compactWindowsPanel!.Visibility = selected is "quota" or "quotaGauge" or "timeRemaining" ? Visibility.Visible : Visibility.Collapsed;
++        compactWindowsPanel!.Visibility = selected is "quota" or "timeRemaining" ? Visibility.Visible : Visibility.Collapsed;
+         compactChoices["singleTask"].SelectedValue = session.Current.CompactSingleTask;
+         foreach (var segment in compactMetric) segment.Value.IsChecked = segment.Key == session.Current.CompactMetric;
+         // Choices read back from the projection, which has already applied each fallback.
+@@ -450,35 +496,14 @@ internal sealed partial class SettingsWindow
+         Pick("multiCore", choices.MultiCore); Pick("endMark", choices.EndMark ? "on" : "off"); Pick("statusWidth", choices.StatusWidth);
+         Pick("rateMeasure", choices.RateMeasure); Pick("firstOutput", choices.FirstOutput);
+         Pick("paceTick", choices.PaceTick ? "on" : "off"); Pick("lowColor", choices.LowColor ? "on" : "off"); Pick("ringDim", choices.RingDim ? "on" : "off");
+-        Pick("deepseekRing", session.Current.DeepSeekRingPeriod); Pick("clockShow", choices.ClockShow); Pick("timeStyle", choices.TimeStyle);
++        Pick("clockShow", choices.ClockShow); Pick("timeStyle", choices.TimeStyle);
+         Pick("warningStyle", choices.WarningStyle); Pick("warningLimit", choices.WarningLimit == 2 ? "2" : "0");
+         // The core's average needs the average ring.
+         foreach (var segment in compactSegments["multiCore"].Values) segment.IsEnabled = choices.MultiRing == "average";
+-        compactOptionRows["deepseekRing"].Visibility = providers.Contains("deepseek") && session.Current.DeepSeekDailyBudget != null
+-            && session.Current.DeepSeekWeeklyBudget != null ? Visibility.Visible : Visibility.Collapsed;
+-        string nextProviders = string.Join(",", providers);
+-        if (compactProviderSignature != nextProviders || compactChoices["ring.0"].Items.Count == 0)
+-        {
+-            compactProviderSignature = nextProviders;
+-            foreach (int index in new[] { 0, 1 })
+-            {
+-                var combo = compactChoices["ring." + index]; combo.Items.Clear();
+-                foreach (string provider in providers) combo.Items.Add(new ComboBoxItem { Tag = provider, Content = PaneTitle(provider) });
+-                combo.Items.Add(new ComboBoxItem { Tag = "none", Content = ui.Text("layout.ring_none") });
+-            }
+-        }
+-        for (int index = 0; index < 2; index++) compactChoices["ring." + index].SelectedValue = projection.RingChoices[index];
+-        bool hasWallet = providers.Contains("deepseek") && projection.RingChoices.Contains("deepseek");
+-        bool budgets = engine?.LatestSnapshot?.Wallet?.Solo?.Budgets.Count > 0;
+-        // Without a budget the ring has nothing to fill, which shows in amber; with one, ⓘ on its ring explains it.
+-        compactRingDetail!.Visibility = hasWallet && !budgets ? Visibility.Visible : Visibility.Collapsed;
+-        compactRingDetail.Text = ui.Text("layout.ring_deepseek_needs_budget");
+-        for (int index = 0; index < 2; index++)
+-        {
+-            bool info = hasWallet && budgets && projection.RingChoices[index] == "deepseek";
+-            if (compactRingInfo[index] is { } button) { button.Visibility = info ? Visibility.Visible : Visibility.Collapsed; if (!info && compactRingBoxes[index] is { } ringBox) SetInfoShown(button, ringBox, false); }
+-        }
+-        compactRingsCustom!.Visibility = session.Current.QuotaRingOuter.Length > 0 || session.Current.QuotaRingInner.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
++        RefreshCompactReadings(projection);
++        var creditModules = CreditModules();
++        compactOptionRows["paceTick"].Visibility = projection.Rings.Any(ring => !creditModules.Contains(ring.Provider)) ? Visibility.Visible : Visibility.Collapsed;
++        compactOptionRows["ringDim"].Visibility = projection.CanDimQuotaRings == true ? Visibility.Visible : Visibility.Collapsed;
+         foreach (string provider in compactWindowValues.Keys)
+             compactWindowRows[provider].Visibility = providers.Contains(provider) && projection.Windows.Any(value => value.Provider == provider) ? Visibility.Visible : Visibility.Collapsed;
+         foreach (var window in projection.Windows)
+@@ -490,7 +515,7 @@ internal sealed partial class SettingsWindow
+             compactWindowValues[window.Provider].Visibility = window.WeeklyOnly ? Visibility.Visible : Visibility.Collapsed;
+         }
+         // Each credits module's value: everything available, or the month's credits as an amount or a share.
+-        foreach (string provider in CreditModules())
++        foreach (string provider in creditModules)
+         {
+             if (!compactWindowRows.TryGetValue("credits." + provider, out var creditsRow)) continue;
+             creditsRow.Visibility = providers.Contains(provider) && selected == "quota" ? Visibility.Visible : Visibility.Collapsed;
+diff --git a/windows/Desktop/SettingsStyles.xaml b/windows/Desktop/SettingsStyles.xaml
+index ac902d8..1874d52 100644
+--- a/windows/Desktop/SettingsStyles.xaml
++++ b/windows/Desktop/SettingsStyles.xaml
+@@ -517,7 +517,9 @@
+   <Setter Property="Foreground" Value="{DynamicResource SettingsPrimary}"/>
+   <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ContextMenu">
+    <Border Background="{DynamicResource SettingsPopup}" BorderBrush="{DynamicResource SettingsSeparator}" BorderThickness="1" CornerRadius="7" Padding="4">
+-    <StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Cycle"/>
++    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
++     <StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Cycle"/>
++    </ScrollViewer>
+    </Border>
+   </ControlTemplate></Setter.Value></Setter>
+  </Style>
+diff --git a/windows/EngineSupport/EngineQuotaHistory.swift b/windows/EngineSupport/EngineQuotaHistory.swift
+index 50d8ad3..a2a3119 100644
+--- a/windows/EngineSupport/EngineQuotaHistory.swift
++++ b/windows/EngineSupport/EngineQuotaHistory.swift
+@@ -7,7 +7,7 @@ struct EngineQuotaHistory {
+     private var sourceHome: URL?
+     private var sourcePath = ""
+     private var scope: String?
+-    private var history = QuotaCycleHistory()
++    private(set) var history = QuotaCycleHistory()
+     private var warning: String?
+     private(set) var accountContext = UUID().uuidString
+     struct GroupWeek: Codable, Equatable {
+diff --git a/windows/EngineSupport/PacerEngine.swift b/windows/EngineSupport/PacerEngine.swift
+index e7aca69..ac057c1 100644
+--- a/windows/EngineSupport/PacerEngine.swift
++++ b/windows/EngineSupport/PacerEngine.swift
+@@ -109,7 +109,8 @@ public enum PacerEngine {
+             codexProgressPaths: .init(root: progressRoot), allowsStorageRecovery: !readOnly,
+             antigravityAppInstalled: { WindowsAntigravityInstallation.shared.resolve() != nil },
+             antigravityAppSettings: antigravitySettings,
+-            demoSubagents: demo && CommandLine.arguments.contains("--demo-subagents"), demoAlert: demoAlert,
++            demoSubagents: demo && CommandLine.arguments.contains("--demo-subagents"),
++            demoCodexWindows: demo && CommandLine.arguments.contains("--demo-codex-windows"), demoAlert: demoAlert,
+             demoAntigravity: demoAntigravity, demoAntigravityGuide: demoAntigravityGuide)
+         await serve(runtime, input: EngineInput())
+         WindowsOwnedProcesses.terminateForEngineExit()
+@@ -576,6 +577,7 @@ actor EngineRuntime {
+     private let allowsStorageRecovery: Bool
+     /// The demo's Codex task works with three subagents, as the Mac's `--demo-subagents`.
+     private let demoSubagents: Bool
++    private let demoCodexWindows: Bool
+     private let demoAlert: EngineDemoAlert?
+     private var demoAlertTimer: Task<Void, Never>?
+     private var demoAlertSample: HarnessActivity?
+@@ -618,10 +620,12 @@ actor EngineRuntime {
+          output: @escaping @Sendable (Data) -> Void = { try? FileHandle.standardOutput.write(contentsOf: $0) },
+          antigravityAppInstalled: (@Sendable () -> Bool)? = nil,
+          antigravityAppSettings: (@Sendable () -> URL?)? = nil,
+-         demoSubagents: Bool = false, demoAlert: EngineDemoAlert? = nil, demoAntigravity: Bool = false, demoAntigravityGuide: Bool = false) {
++         demoSubagents: Bool = false, demoCodexWindows: Bool = false, demoAlert: EngineDemoAlert? = nil,
++         demoAntigravity: Bool = false, demoAntigravityGuide: Bool = false) {
+         self.antigravityHost = antigravityHost; self.localQuotaDirectory = localQuotaDirectory
+         self.demo = demo; self.now = now; self.output = output; self.quotaServices = quotaServices; self.desktopServices = desktopServices
+         self.allowsStorageRecovery = allowsStorageRecovery; self.demoSubagents = demo && demoSubagents
++        self.demoCodexWindows = demo && demoCodexWindows
+         self.demoAlert = demo ? demoAlert : nil
+         self.demoAntigravity = demo && (demoAntigravity || demoAntigravityGuide)
+         self.demoAntigravityGuide = demo && demoAntigravityGuide
+@@ -3270,12 +3274,11 @@ actor EngineRuntime {
+             if demoAlert != nil {
+                 demoActivity = demoAlertSample ?? HarnessActivity(activities: DemoScenario.alertTasks(at: date))
+             } else { demoActivity = HarnessActivity(activities: rows, requests: requests) }
+-            quota = Dictionary(uniqueKeysWithValues: [AgentProvider.codex, .claude].compactMap { provider in
+-                DemoScenario.quota(provider, at: date).last.map { (provider, $0) }
+-            })
+             for provider in [AgentProvider.codex, .claude] {
++                let samples = DemoScenario.quota(provider, at: date, codexFiveHour: demoCodexWindows)
++                quota[provider] = samples.last
+                 var history = QuotaCycleHistory()
+-                for sample in DemoScenario.quota(provider, at: date) { history.record(sample) }
++                for sample in samples { history.record(sample) }
+                 if provider == .codex { codexHistory.receive(snapshot: quota[provider], history: history, warning: nil) }
+                 else { claudeHistory.receive(snapshot: quota[provider], history: history, warning: nil) }
+             }
+@@ -3544,7 +3547,8 @@ actor EngineRuntime {
+         if enabled.contains(.deepseek), let source = walletSource {
+             let reading = source.wallet(at: date, configuration: deepseekSettings, reminders: reminderSettings)
+             hasBudget = reading.daily != nil || reading.weekly != nil
+-            compactWallet = .init(reading, preferred: .init(rawValue: deepseekSettings.ringPeriod) ?? .day)
++            compactWallet = .init(reading, preferred: .init(rawValue: deepseekSettings.ringPeriod) ?? .day,
++                                  failed: balanceState?.error != nil)
+             wallet = source.presentation(wallet: reading, at: date, hideProjects: hideProjects, configuration: deepseekSettings,
+                 compactUsesBudget: enabled.intersection([.codex, .claude]).count < 2, reminders: reminderSettings, connection: balanceState,
+                 panel: panelOptions)
+@@ -3640,8 +3644,17 @@ actor EngineRuntime {
+             credits: credits, creditSettings: creditSettings,
+             resetLeadDays: ResetExpiryReminder.leadDays(reminderSettings.resetDays), now: date)
+         let compactContext = CompactBarContext(activities: visibleActivities, requests: visibleRequests, completions: inbox.unreadActivities,
+-            sources: HarnessRegistry.descriptors.filter { $0.hasQuotaDisplay && enabled.contains($0.id) }.map(\.id).map { provider in
+-                .init(provider: provider, snapshot: snapshots[provider], failed: failedProviders.contains(provider))
++            sources: HarnessRegistry.descriptors.filter { $0.hasQuotaWindows && enabled.contains($0.id) }.map { module in
++                let provider = module.id
++                let full = fullQuotas[provider] ?? localQuota[provider]?.snapshot ?? snapshots[provider]
++                let selected = module.quotaGroups.map { $0.selection(in: full, saved: harnessQuotaGroups[$0.defaultsKey]) }
++                let history: QuotaCycleHistory? = switch provider {
++                case .codex: codexHistory.history
++                case .claude: claudeHistory.history
++                default: localQuotaHistory[provider]?.history
++                }
++                return .init(provider: provider, snapshot: full, failed: failedProviders.contains(provider),
++                             selectedBucketID: selected, history: history)
+             }, wallet: compactWallet, credits: creditModules.map { provider in
+                 .init(provider: provider, credits: credits[provider], stale: accountCredits[provider]?.stale == true, now: date,
+                       figure: creditSettings[provider]?.bar ?? .available, settings: creditSettings[provider] ?? .default)
+diff --git a/windows/EngineSupport/Resources/Localization/Catalogs/en.json b/windows/EngineSupport/Resources/Localization/Catalogs/en.json
+index 4c82f5a..cf48686 100644
+--- a/windows/EngineSupport/Resources/Localization/Catalogs/en.json
++++ b/windows/EngineSupport/Resources/Localization/Catalogs/en.json
+@@ -2,7 +2,7 @@
+   "language": "en",
+   "schemaVersion": 1,
+   "sources": {
+-    "native/Sources/PacerCore/Resources/en.lproj/Localizable.strings": "66bedb517d5fe0f61b1fcfa573df91930395224d7509085b901f28c97c0c823b",
++    "native/Sources/PacerCore/Resources/en.lproj/Localizable.strings": "f2de29ce42bfa56196197f71cc0447f990b4c590ff3f723cd7c8129c11a23f9e",
+     "windows/EngineSupport/Resources/Localization/en.json": "9c5c3afa9978273c9160fabc0506c301ea0cb77b9090d382d0ec78e963927bff"
+   },
+   "strings": {
+@@ -924,7 +924,7 @@
+     "layout.detail.firstOutput": "Latest time to first output",
+     "layout.detail.priceClock": "DeepSeek today: peak hours outside, spend inside, the hand is now",
+     "layout.detail.quota": "Shows the quota left, or your pace instead: quota left divided by time left. 100% lasts exactly until the reset; below 100% you are using it too fast. With more than one service it rotates every 4 seconds.",
+-    "layout.detail.quotaGauge": "One service\u2019s remaining quota on the outer ring, another on the inner ring",
++    "layout.detail.quotaGauge": "Shows the remaining share of each reading you choose.",
+     "layout.detail.quotaLabel": "Names the value as quota or pace",
+     "layout.detail.status": "Current stage or what needs you, in words",
+     "layout.detail.timeRemaining": "Time left in each quota window",
+@@ -932,7 +932,7 @@
+     "layout.detail.warnings": "Icons that appear when something needs attention",
+     "layout.drop_here": "Drop here",
+     "layout.earlier": "Move earlier",
+-    "layout.gauge_help": "Outer ring: Codex. Inner ring: Claude. Each arc is the remaining quota.",
++    "layout.gauge_help": "Arc length shows how much is left.",
+     "layout.group.balance": "Balance",
+     "layout.group.budget": "Budget",
+     "layout.group.performance": "Performance",
+@@ -982,7 +982,7 @@
+     "layout.option.multi_ring.service": "By service",
+     "layout.option.pace_tick": "Pace tick",
+     "layout.option.points": "%d pt",
+-    "layout.option.quota_multiple": "With several services",
++    "layout.option.quota_multiple": "With several readings",
+     "layout.option.quota_multiple.alternate": "Rotate",
+     "layout.option.quota_multiple.lowest": "Lowest",
+     "layout.option.quota_multiple.pair": "Side by side",
+@@ -996,7 +996,8 @@
+     "layout.option.ring_layout": "Arrangement",
+     "layout.option.ring_layout.concentric": "Nested",
+     "layout.option.ring_layout.sideBySide": "Side by side",
+-    "layout.option.ring_layout.split": "One service, 5h + 7d",
++    "layout.option.ring_layout.single": "Single ring",
++    "layout.option.ring_layout.split": "Split",
+     "layout.option.show": "Show",
+     "layout.option.single_core": "Core with one task",
+     "layout.option.single_core.count": "Task count",
+@@ -1017,12 +1018,31 @@
+     "layout.option.warning_style.capsule": "Capsule",
+     "layout.option.warning_style.dot": "Dot",
+     "layout.quota_label": "Quota",
++    "layout.reading.monthly_credits": "Monthly credits",
+     "layout.ring_automatic": "Restore Automatic",
+     "layout.ring_deepseek": "DeepSeek\u2019s ring shows the budget left; with both budgets set, choose today or this week in DeepSeek settings.",
+     "layout.ring_deepseek_needs_budget": "DeepSeek\u2019s ring shows the budget left. Switch DeepSeek settings to Budget first.",
+     "layout.ring_inner": "Inner ring",
+     "layout.ring_none": "None",
+     "layout.ring_outer": "Outer ring",
++    "layout.ring_reading.bottom": "Bottom ring, %@",
++    "layout.ring_reading.first": "First arc, %@",
++    "layout.ring_reading.inner": "Inner ring, %@",
++    "layout.ring_reading.left": "Left ring, %@",
++    "layout.ring_reading.outer": "Outer ring, %@",
++    "layout.ring_reading.remaining": "%1$@, %2$ld%% left",
++    "layout.ring_reading.right": "Right ring, %@",
++    "layout.ring_reading.ring": "Ring, %@",
++    "layout.ring_reading.second": "Second arc, %@",
++    "layout.ring_reading.top": "Top ring, %@",
++    "layout.ring_reading.unknown": "%@, remaining quota unknown",
++    "layout.ring_slot.first": "First arc",
++    "layout.ring_slot.inner": "Inner",
++    "layout.ring_slot.left": "Left",
++    "layout.ring_slot.outer": "Outer",
++    "layout.ring_slot.right": "Right",
++    "layout.ring_slot.ring": "Ring",
++    "layout.ring_slot.second": "Second arc",
+     "layout.short.activity": "Activity",
+     "layout.short.firstOutput": "TTFT",
+     "layout.short.priceClock": "Clock",
+diff --git a/windows/EngineSupport/Resources/Localization/Catalogs/zh-Hans.json b/windows/EngineSupport/Resources/Localization/Catalogs/zh-Hans.json
+index edec5a8..a153cd9 100644
+--- a/windows/EngineSupport/Resources/Localization/Catalogs/zh-Hans.json
++++ b/windows/EngineSupport/Resources/Localization/Catalogs/zh-Hans.json
+@@ -2,7 +2,7 @@
+   "language": "zh-Hans",
+   "schemaVersion": 1,
+   "sources": {
+-    "native/Sources/PacerCore/Resources/zh-Hans.lproj/Localizable.strings": "3fead45931fe11288bb13766fc4d44a0fa2a530c1472b548407b3dbbc7195251",
++    "native/Sources/PacerCore/Resources/zh-Hans.lproj/Localizable.strings": "cfe1d19fd5bc4bb9f710b8a903a9a80931c6aa766decf88cc98fdc674c833fb8",
+     "windows/EngineSupport/Resources/Localization/zh-Hans.json": "3be42c2706a73f341c7e8c9070eaa88a32b6bccef9c648f36f6fca8c0b2f6111"
+   },
+   "strings": {
+@@ -913,7 +913,7 @@
+     "layout.component.firstOutput": "\u6700\u65b0 TTFT",
+     "layout.component.priceClock": "\u4ef7\u683c\u949f",
+     "layout.component.quota": "\u989d\u5ea6\u6570\u503c",
+-    "layout.component.quotaGauge": "\u989d\u5ea6\u53cc\u73af",
++    "layout.component.quotaGauge": "\u989d\u5ea6\u73af",
+     "layout.component.quotaLabel": "\u989d\u5ea6/\u914d\u901f\u6807\u7b7e",
+     "layout.component.status": "\u72b6\u6001\u6587\u5b57",
+     "layout.component.timeRemaining": "\u5269\u4f59\u65f6\u95f4\u767e\u5206\u6bd4",
+@@ -924,7 +924,7 @@
+     "layout.detail.firstOutput": "\u6700\u8fd1\u4e00\u6b21\u9996\u8f93\u51fa\u65f6\u95f4",
+     "layout.detail.priceClock": "DeepSeek \u4eca\u5929\uff1a\u5916\u5708\u9ad8\u5cf0\u65f6\u6bb5\uff0c\u5185\u5708\u82b1\u8d39\uff0c\u6307\u9488\u662f\u73b0\u5728",
+     "layout.detail.quota": "\u663e\u793a\u5269\u4f59\u989d\u5ea6\uff0c\u4e5f\u53ef\u4ee5\u6539\u4e3a\u663e\u793a\u914d\u901f\uff1a\u5269\u4f59\u989d\u5ea6 \u00f7 \u5269\u4f59\u65f6\u95f4\u3002100% \u521a\u597d\u7528\u5230\u91cd\u7f6e\uff0c\u4f4e\u4e8e 100% \u8bf4\u660e\u7528\u5f97\u504f\u5feb\u3002\u5f00\u542f\u591a\u4e2a\u670d\u52a1\u65f6\u6bcf 4 \u79d2\u8f6e\u6d41\u663e\u793a\u3002",
+-    "layout.detail.quotaGauge": "\u5916\u5708\u548c\u5185\u5708\u5404\u663e\u793a\u4e00\u4e2a\u670d\u52a1\u7684\u5269\u4f59\u989d\u5ea6",
++    "layout.detail.quotaGauge": "\u663e\u793a\u6240\u9009\u989d\u5ea6\u7684\u5269\u4f59\u6bd4\u4f8b\u3002",
+     "layout.detail.quotaLabel": "\u6807\u6ce8\u6570\u503c\u662f\u989d\u5ea6\u8fd8\u662f\u914d\u901f",
+     "layout.detail.status": "\u4ee5\u6587\u5b57\u663e\u793a\u5f53\u524d\u9636\u6bb5\u6216\u5f85\u4f60\u5904\u7406\u7684\u4e8b\u9879",
+     "layout.detail.timeRemaining": "\u5404\u989d\u5ea6\u7a97\u53e3\u5269\u4f59\u65f6\u95f4\u5360\u6bd4",
+@@ -932,7 +932,7 @@
+     "layout.detail.warnings": "\u51fa\u73b0\u95ee\u9898\u65f6\u663e\u793a\u7684\u56fe\u6807",
+     "layout.drop_here": "\u62d6\u5230\u8fd9\u91cc",
+     "layout.earlier": "\u5411\u524d\u79fb\u52a8",
+-    "layout.gauge_help": "\u5916\u73af\u4e3a Codex\uff0c\u5185\u73af\u4e3a Claude\uff0c\u5f27\u957f\u4e3a\u5269\u4f59\u989d\u5ea6\u3002",
++    "layout.gauge_help": "\u5f27\u957f\u8868\u793a\u5269\u4f59\u6bd4\u4f8b\u3002",
+     "layout.group.balance": "\u4f59\u989d",
+     "layout.group.budget": "\u9884\u7b97",
+     "layout.group.performance": "\u6027\u80fd",
+@@ -982,7 +982,7 @@
+     "layout.option.multi_ring.service": "\u670d\u52a1\u5206\u5e03",
+     "layout.option.pace_tick": "\u914d\u901f\u523b\u5ea6",
+     "layout.option.points": "%dpt",
+-    "layout.option.quota_multiple": "\u591a\u4e2a\u670d\u52a1\u65f6",
++    "layout.option.quota_multiple": "\u6709\u591a\u4e2a\u8bfb\u6570\u65f6",
+     "layout.option.quota_multiple.alternate": "\u8f6e\u64ad",
+     "layout.option.quota_multiple.lowest": "\u6700\u4f4e\u503c",
+     "layout.option.quota_multiple.pair": "\u5e76\u5217",
+@@ -996,7 +996,8 @@
+     "layout.option.ring_layout": "\u6392\u5217",
+     "layout.option.ring_layout.concentric": "\u540c\u5fc3",
+     "layout.option.ring_layout.sideBySide": "\u5e76\u6392",
+-    "layout.option.ring_layout.split": "\u5355\u670d\u52a1 5h + 7d",
++    "layout.option.ring_layout.single": "\u5355\u73af",
++    "layout.option.ring_layout.split": "\u5206\u6bb5",
+     "layout.option.show": "\u663e\u793a",
+     "layout.option.single_core": "\u5355\u4e2a\u4efb\u52a1\u65f6\u6838\u5fc3",
+     "layout.option.single_core.count": "\u4efb\u52a1\u6570",
+@@ -1017,17 +1018,36 @@
+     "layout.option.warning_style.capsule": "\u80f6\u56ca",
+     "layout.option.warning_style.dot": "\u5706\u70b9",
+     "layout.quota_label": "\u989d\u5ea6",
++    "layout.reading.monthly_credits": "\u6bcf\u6708\u989d\u5ea6",
+     "layout.ring_automatic": "\u6062\u590d\u81ea\u52a8",
+     "layout.ring_deepseek": "DeepSeek \u7684\u73af\u663e\u793a\u9884\u7b97\u5269\u4f59\uff1b\u4e24\u4e2a\u9884\u7b97\u90fd\u8bbe\u4e86\u65f6\uff0c\u5728 DeepSeek \u8bbe\u7f6e\u91cc\u9009\u4eca\u65e5\u6216\u672c\u5468\u3002",
+     "layout.ring_deepseek_needs_budget": "DeepSeek \u7684\u73af\u663e\u793a\u9884\u7b97\u5269\u4f59\uff0c\u5148\u5728 DeepSeek \u8bbe\u7f6e\u91cc\u5207\u5230\u9884\u7b97\u6a21\u5f0f\u3002",
+     "layout.ring_inner": "\u5185\u5708",
+     "layout.ring_none": "\u4e0d\u663e\u793a",
+     "layout.ring_outer": "\u5916\u5708",
++    "layout.ring_reading.bottom": "\u4e0b\u73af\uff0c%@",
++    "layout.ring_reading.first": "\u7b2c\u4e00\u6bb5\u5f27\uff0c%@",
++    "layout.ring_reading.inner": "\u5185\u73af\uff0c%@",
++    "layout.ring_reading.left": "\u5de6\u73af\uff0c%@",
++    "layout.ring_reading.outer": "\u5916\u73af\uff0c%@",
++    "layout.ring_reading.remaining": "%1$@\uff0c\u5269\u4f59 %2$ld%%",
++    "layout.ring_reading.right": "\u53f3\u73af\uff0c%@",
++    "layout.ring_reading.ring": "\u5706\u73af\uff0c%@",
++    "layout.ring_reading.second": "\u7b2c\u4e8c\u6bb5\u5f27\uff0c%@",
++    "layout.ring_reading.top": "\u4e0a\u73af\uff0c%@",
++    "layout.ring_reading.unknown": "%@\uff0c\u5269\u4f59\u989d\u5ea6\u672a\u77e5",
++    "layout.ring_slot.first": "\u7b2c\u4e00\u6bb5\u5f27",
++    "layout.ring_slot.inner": "\u5185\u73af",
++    "layout.ring_slot.left": "\u5de6\u73af",
++    "layout.ring_slot.outer": "\u5916\u73af",
++    "layout.ring_slot.right": "\u53f3\u73af",
++    "layout.ring_slot.ring": "\u5706\u73af",
++    "layout.ring_slot.second": "\u7b2c\u4e8c\u6bb5\u5f27",
+     "layout.short.activity": "\u6d3b\u52a8",
+     "layout.short.firstOutput": "TTFT",
+     "layout.short.priceClock": "\u4ef7\u683c\u949f",
+     "layout.short.quota": "\u989d\u5ea6",
+-    "layout.short.quotaGauge": "\u53cc\u73af",
++    "layout.short.quotaGauge": "\u989d\u5ea6\u73af",
+     "layout.short.quotaLabel": "\u6807\u7b7e",
+     "layout.short.status": "\u72b6\u6001",
+     "layout.short.timeRemaining": "\u5269\u4f59\u65f6\u95f4",
+diff --git a/windows/Tests/DesktopTests/PreferencesChecks.cs b/windows/Tests/DesktopTests/PreferencesChecks.cs
+index 96af678..ebddee7 100644
+--- a/windows/Tests/DesktopTests/PreferencesChecks.cs
++++ b/windows/Tests/DesktopTests/PreferencesChecks.cs
+@@ -55,13 +55,29 @@ internal static class PreferencesChecks
+                 && restored.Value.ProviderModes["codex"] == "disabled" && restored.Value.ProviderModes["claude"] == "automatic"
+                 && restored.Value.HideProjects && !restored.Value.ShowAppButtons && !restored.Value.ShowEmbeddedCodexSessions && restored.Value.RetentionMinutes == 60, "Unicode source choices, module modes and display preferences must survive relaunch");
+             // The collapsed bar's size, component choices and the new materials, under the Mac's keys.
+-            var choices = new CompactChoices { MultiRing = "average", RingDim = false, WarningLimit = 0 }.ToJson();
++            var first = new CompactReadingId("codex", "5h");
++            var second = new CompactReadingId("claude", "window:model-week", "claude/model/abc");
++            var ringOptions = new CompactChoices { RingLayout = "single", FirstReading = first, SecondReading = second, RingDim = false, WarningLimit = 0 };
++            var choices = ringOptions.ToJson();
+             Check(store.Save(original with { CompactBarSize = "large", CompactComponentOptions = choices, IslandAppearance = "graphite", CompactSingleTask = "percent" }),
+                 "The bar size, component choices, graphite and the percent core must save");
+             var sized = store.Load().Value; string saved = File.ReadAllText(file);
+             Check(sized.CompactBarSize == "large" && sized.CompactComponentOptions == choices && sized.IslandAppearance == "graphite" && sized.CompactSingleTask == "percent"
+                 && saved.Contains("\"compactBarSize\": \"large\"") && saved.Contains("\"compactComponentOptions\": \"" + Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(choices)) + "\""),
+                 "Component choices are stored as the Mac's data and survive relaunch");
++            Check(CompactChoices.Parse(sized.CompactComponentOptions) == ringOptions, "A single ring retains both saved readings across relaunch");
++            using (var automatic = JsonDocument.Parse(CompactChoices.With(choices, "secondReading", null)))
++            {
++                var options = automatic.RootElement;
++                Check(!options.TryGetProperty("secondReading", out _) && !options.GetProperty("firstReading").TryGetProperty("bucket", out _),
++                    "Automatic and the service's own bucket are omitted from the saved choices");
++            }
++            var invalidStyle = CompactChoices.With(choices, "ringLayout", "future");
++            Check(CompactChoices.Parse(invalidStyle) == ringOptions with { RingLayout = "concentric" },
++                "An unknown ring style preserves both readings");
++            var edited = CompactChoices.With(invalidStyle, "firstReading", second);
++            Check(CompactChoices.Parse(edited) == ringOptions with { RingLayout = "concentric", FirstReading = second },
++                "Editing one slot keeps the other slot's full reading ID");
+             // The expanded panel's blocks and choices, also as the Mac's data; damage reads as unset.
+             const string panelLayout = "{\"blocks\":[\"claude\",\"tasks\"],\"version\":1}";
+             string panelOptions = PanelChoices.With(PanelChoices.With(null, "rowFields", new[] { "rate", "model" }), "pageSize", 5);
+diff --git a/windows/Tests/EngineTests/EngineQuotaHistoryTests.swift b/windows/Tests/EngineTests/EngineQuotaHistoryTests.swift
+index 478d34e..c3bf0ac 100644
+--- a/windows/Tests/EngineTests/EngineQuotaHistoryTests.swift
++++ b/windows/Tests/EngineTests/EngineQuotaHistoryTests.swift
+@@ -52,8 +52,17 @@ final class EngineQuotaHistoryTests: XCTestCase {
+     func testDemoRuntimePublishesNativeHistoryWithoutPrivateIdentity() async throws {
+         let capture = HistoryCapture(), now = now
+         let runtime = EngineRuntime(demo: true, now: { now }, output: { capture.append($0) })
+-        _ = await runtime.receive(Data(#"{"protocolVersion":1,"id":"start","method":"initialize","params":{"enabledProviders":["codex"]}}"#.utf8))
+-        let value = try XCTUnwrap(capture.last()), history = try XCTUnwrap(value.quotaDashboard?.providers.first?.history)
++        _ = await runtime.receive(Data(#"{"protocolVersion":1,"id":"start","method":"initialize","params":{"enabledProviders":["codex","claude"]}}"#.utf8))
++        let value = try XCTUnwrap(capture.last())
++        let history = try XCTUnwrap(value.quotaDashboard?.providers.first { $0.provider == .codex }?.history)
++        for provider in [AgentProvider.codex, .claude] {
++            let source = try XCTUnwrap(value.compactContext?.sources.first { $0.provider == provider })
++            let known = try XCTUnwrap(source.knownWindows)
++            XCTAssertEqual(Set(known.map(\.bucket)), [provider.rawValue])
++            XCTAssertEqual(Set(known.map(\.measure)), provider == .codex ? ["7d"] : ["5h", "7d"])
++            XCTAssertNil(source.snapshot?.accountScope)
++            XCTAssertNil(source.selectedBucketID)
++        }
+         XCTAssertGreaterThan(try XCTUnwrap(history.chart?.points.count), 20)
+         XCTAssertEqual(history.account?.balanceText.replacingOccurrences(of: ",", with: ""), "12500")
+         let text = String(decoding: try JSONEncoder().encode(history), as: UTF8.self)
+diff --git a/windows/Tests/EngineTests/WindowsAntigravityTests.swift b/windows/Tests/EngineTests/WindowsAntigravityTests.swift
+index 4a6e8b1..a8511f6 100644
+--- a/windows/Tests/EngineTests/WindowsAntigravityTests.swift
++++ b/windows/Tests/EngineTests/WindowsAntigravityTests.swift
+@@ -313,9 +313,21 @@ final class WindowsAntigravityTests: XCTestCase {
+         XCTAssertEqual(projected(), ["antigravity:gemini-5h"])
+         let full = try XCTUnwrap(capture.snapshot?.groupedQuota?.first)
+         XCTAssertEqual(full.buckets.map(\.id), ["gemini", "3p"]); XCTAssertEqual(full.accountScope?.count, 64)
++        func compactSource() throws -> CompactBarContext.Source {
++            try XCTUnwrap(capture.snapshot?.compactContext?.sources.first { $0.provider == .antigravity })
++        }
++        XCTAssertEqual(try compactSource().selectedBucketID, "gemini")
+         let key = try XCTUnwrap(definition.descriptor.quotaGroups?.defaultsKey)
+         try await command("configure", ["harnessQuotaGroups": [key: "3p"]])
+         XCTAssertEqual(projected(), ["antigravity:3p-5h"])
++        let source = try compactSource()
++        XCTAssertEqual(source.selectedBucketID, "3p")
++        XCTAssertEqual(source.snapshot?.buckets.map(\.id), ["gemini", "3p"])
++        XCTAssertNil(source.snapshot?.accountScope)
++        XCTAssertEqual(source.knownWindows?.filter { $0.measure == "5h" }.map(\.bucket), ["gemini", "3p"])
++        let projection = try XCTUnwrap(CompactBarPresentation.project(.init(providers: [.antigravity], context: capture.snapshot?.compactContext)))
++        XCTAssertEqual(projection.rings.first?.reading?.bucket, "3p")
++        XCTAssertTrue(projection.ringReadings?.contains { $0.id.bucket == "gemini" && $0.id.measure == "5h" } == true)
+         XCTAssertEqual(capture.snapshot?.groupedQuota?.first?.buckets.map(\.id), ["gemini", "3p"])
+         XCTAssertEqual(capture.snapshot?.quotaDashboard?.providers.first { $0.provider == .antigravity }?.history?.buckets.count, 2)
+         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: history.path).contains("Antigravity"))
+diff --git a/windows/Tests/PresentationTests/CollapsedLayoutChecks.cs b/windows/Tests/PresentationTests/CollapsedLayoutChecks.cs
+index f6ac734..4e158c4 100644
+--- a/windows/Tests/PresentationTests/CollapsedLayoutChecks.cs
++++ b/windows/Tests/PresentationTests/CollapsedLayoutChecks.cs
+@@ -96,7 +96,7 @@ internal static class CollapsedLayoutChecks
+         try
+         {
+             island.ApplyPreferences(preferences); island.Show(); window.Show();
+-            await engine.StartAsync(Path.Combine(AppContext.BaseDirectory, "Engine/PacerEngine.exe"), true, language, referenceFixture: true);
++            await engine.StartAsync(Path.Combine(AppContext.BaseDirectory, "Engine/PacerEngine.exe"), true, language, referenceFixture: true, demoCodexWindows: true);
+             await Pump(); await island.WaitForPresentationAsync();
+             var editor = SelfAndDescendants(window).OfType<CompactLayoutEditorView>().Single();
+             Check(Math.Abs(window.ClientContent.ActualWidth - SettingsWindow.DefaultWidth) < 0.5 && Math.Abs(window.ClientContent.ActualHeight - SettingsWindow.DefaultHeight) < 0.5 && editor.ActualWidth <= SettingsWindow.ColumnWidth,
+@@ -170,10 +170,10 @@ internal static class CollapsedLayoutChecks
+             Select(Find<RadioButton>(window, "compact.option.ringDim.off"));
+             await Until(() => !CompactChoices.Parse(session.Current.CompactComponentOptions).RingDim);
+             await island.WaitForPresentationAsync();
+-            Check(SelfAndDescendants(island).OfType<CompactQuotaGlyph>().All(glyph => glyph.Highlighted == null), "With alternate dimming off, no ring dims");
++            Check(SelfAndDescendants(island).OfType<CompactQuotaGlyph>().All(glyph => !glyph.Linked), "With alternate dimming off, no ring dims");
+             Select(Find<RadioButton>(window, "compact.option.ringDim.on"));
+             await Until(() => CompactChoices.Parse(session.Current.CompactComponentOptions).RingDim);
+-            Select(Find<ComboBox>(window, "compact.ring.0"), "deepseek"); await Until(() => session.Current.QuotaRingOuter == "deepseek");
++            await CheckRingSettings(window, island, session, language, everyProvider, context);
+             Check(configurations == 0, "Readout and ring choices cannot restart sources");
+             island.Reveal(); await island.WaitForPresentationAsync();
+             var header = ((StackPanel)island.FindName("HeaderLeading")).Children.Cast<Button>()
+@@ -210,11 +210,13 @@ internal static class CollapsedLayoutChecks
+             PressKey(window, hidden, Key.Right); await Pump();
+             Check(session.Current.CompactLayout == old && saves == oldSaves + 1, "Cached handles from a removed pane cannot reorder");
+             await window.NavigateAsync("layout", "collapsedBar"); await Pump();
+-            string? beforeRestore = session.Current.CompactLayout;
++            string? beforeRestore = session.Current.CompactLayout, optionsBeforeRestore = session.Current.CompactComponentOptions;
+             Invoke(Find<Button>(window, "compact.restore"));
+             await Until(() => session.Current.CompactLayout != beforeRestore && Find<Button>(window, "compact.restore").IsEnabled);
+-            Check(session.Current.CompactSingleTask == "count" && session.Current.CompactMetric == "pace" && session.Current.QuotaRingOuter == "deepseek",
+-                "Restore Arrangement must retain the independent display choices, like the original");
++            Check(session.Current.CompactSingleTask == "count" && session.Current.CompactMetric == "pace"
++                && session.Current.CompactComponentOptions == optionsBeforeRestore
++                && CompactChoices.Parse(session.Current.CompactComponentOptions).SecondReading != null,
++                "Restore Arrangement must retain the independent display choices and ring readings, like the original");
+             var warning = Find<Button>(window, "compact.component.warnings.toggle"); Invoke(warning);
+             await Until(() => Equals(warning.Tag, "add") && warning.IsEnabled);
+             await window.NavigateAsync("reminders"); await Pump();
+@@ -296,6 +298,119 @@ internal static class CollapsedLayoutChecks
+             PacerPalette.ApplyTone(false);
+         }
+     }
++    private static async Task CheckRingSettings(SettingsWindow window, IslandWindow island, PreferencesSession session,
++        string language, string[] providers, JsonElement context)
++    {
++        var ui = UiText.For(language == "zh-Hans");
++        var glyph = (CompactQuotaGlyph)island.FindName("QuotaGlyph");
++        var strip = (CompactQuotaGlyph)island.FindName("StripQuotaGlyph");
++        var quota = (AlternatingQuotaText)island.FindName("QuotaLabel");
++        await Until(() => quota.HasCurrent && glyph.Linked && glyph.Highlighted != null && glyph.Highlighted == quota.CurrentReading);
++        var style = Find<ComboBox>(window, "compact.ringLayout");
++        Check(AutomationProperties.GetName(style) == ui.Text("appearance.style") && style.Items.Count == 4, "The gauge offers four styles");
++        Check(!Find<TextBlock>(window, "compact.window_label.codex").IsVisible, "The gauge has its own reading menus");
++        var first = new CompactReadingId("codex", "5h");
++        var second = new CompactReadingId("codex", "7d");
++        await PickReading("outer", first);
++        await PickReading("inner", second);
++        foreach (var (layout, arrangement, slots) in new[]
++        {
++            ("concentric", "concentric", new[] { "outer", "inner" }), ("single", "single", new[] { "ring" }),
++            ("sideBySide", "side", new[] { "left", "right" }), ("split", "split", new[] { "first", "second" })
++        })
++        {
++            Select(style, layout);
++            // Two readings of one service still take turns; split and a single ring have nothing to dim.
++            bool dims = layout is "concentric" or "sideBySide";
++            await Until(() => style.IsEnabled && VisibleSlots().SequenceEqual(slots) && glyph.Arrangement == arrangement && strip.Arrangement == arrangement
++                && Find<RadioButton>(window, "compact.option.ringDim.on").IsVisible == dims && glyph.Linked == dims
++                && (!dims || quota.HasCurrent && glyph.Highlighted == quota.CurrentReading));
++            var read = await NativeCompactBar.Shared.ReadAsync(session.Current, language, providers, context);
++            var entries = read.Components.Single(item => item.Id == "quota").Entries;
++            Check(read.CanDimQuotaRings == dims && entries.Select(entry => entry.Reading).SequenceEqual(read.Rings.Select(ring => ring.Reading)),
++                "The quota value follows the rings' readings in slot order, two readings of one service included");
++            Check(read.Rings[0].Reading == first && read.Rings[0].Remaining == 62 && read.Choices.SecondReading == second,
++                "The Codex five-hour demo reading is 62% and Single keeps the other selection");
++            Check(read.Rings.Length == slots.Length && (slots.Length == 1 || read.Rings[1].Reading == second && read.Rings[1].Remaining == 43),
++                "The weekly demo reading is 43% in every two-ring style");
++            if (layout == "sideBySide")
++            {
++                var vertical = await NativeCompactBar.Shared.ReadAsync(session.Current, language, providers, context, strip: true);
++                string Name(CompactProjection data) => data.Components.Single(item => item.Id == "quotaGauge").Accessibility;
++                var rowHost = Find<Button>(island, "compact.row.quotaGauge");
++                var stripHost = Find<Button>(island, "compact.strip.quotaGauge");
++                Check(glyph.Width > glyph.Height && strip.Height > strip.Width, "Side-by-side rings stack on the strip");
++                Check(Name(vertical) != Name(read) && AutomationProperties.GetName(rowHost) == Name(read) && AutomationProperties.GetName(stripHost) == Name(vertical),
++                    "The bar speaks left and right, and the strip speaks top and bottom");
++                // Like the Mac's accessibility hint: the collapsed bar shows no hover tooltip.
++                string arc = ui.Text("layout.gauge_help");
++                Check(rowHost.ToolTip == null && stripHost.ToolTip == null && AutomationProperties.GetHelpText(rowHost).Contains(arc, StringComparison.Ordinal)
++                    && AutomationProperties.GetHelpText(stripHost).Contains(arc, StringComparison.Ordinal), "Both gauges explain arc length to assistive technology");
++            }
++            if (layout == "single") CheckRingTrack(read);
++            if (layout == "concentric") CheckRingLink(read, first, second);
++        }
++        await PickReading("first", null);
++        Check(!JsonNode.Parse(session.Current.CompactComponentOptions!)!.AsObject().ContainsKey("firstReading") &&
++            CompactChoices.Parse(session.Current.CompactComponentOptions).SecondReading == second, "Automatic clears just the selected slot");
++        var fallback = await NativeCompactBar.Shared.ReadAsync(session.Current with { CompactComponentOptions = """{"ringLayout":"split"}""" },
++            language, ["codex", "claude"]);
++        var preview = new CompactQuotaGlyph();
++        preview.Update(fallback, null);
++        Check(fallback.Choices.RingLayout == "split" && preview.Arrangement == "concentric", "The glyph follows Core's fallback when Automatic cannot split");
++
++        IEnumerable<string> VisibleSlots() => SelfAndDescendants(window).OfType<Button>().Where(button => button.IsVisible)
++            .Select(AutomationProperties.GetAutomationId).Where(id => id.StartsWith("compact.reading.", StringComparison.Ordinal))
++            .Select(id => id["compact.reading.".Length..]);
++
++        async Task PickReading(string slot, CompactReadingId? id)
++        {
++            var button = Find<Button>(window, "compact.reading." + slot);
++            await Until(() => button.IsVisible && button.IsEnabled);
++            Invoke(button);
++            var menu = button.ContextMenu!;
++            await Until(() => menu.IsOpen && menu.Items.Count > 0);
++            var items = menu.Items.OfType<MenuItem>().ToArray();
++            Check(Equals(items[0].Header, ui.Text("provider.automatic")) && items[0].IsEnabled, "Automatic opens each list");
++            Check(items.Where(item => !item.IsEnabled).Select(item => item.Header).Take(2).SequenceEqual(new[] { "Codex", "Claude" }),
++                "Disabled service headings follow registry order");
++            var choice = items.Single(item => item.IsEnabled && Equals(item.Tag, id));
++            ((IInvokeProvider)new MenuItemAutomationPeer(choice).GetPattern(PatternInterface.Invoke)).Invoke();
++            string label = id == null ? ui.Text("provider.automatic") : "Codex · " + choice.Header;
++            await Until(() => Equals(button.Tag, id) && button.Content is TextBlock text && text.Text == label && button.IsEnabled);
++        }
++    }
++
++    private static void CheckRingLink(CompactProjection projection, CompactReadingId first, CompactReadingId second)
++    {
++        var glyph = new CompactQuotaGlyph();
++        glyph.Update(projection with { Rings = [new("codex", 62, false, Reading: first), new("codex", 43, false, Reading: second)] }, null);
++        bool Lit(bool link, CompactReadingId? reading, params double[] expected)
++        {
++            glyph.Highlight(link, reading);
++            var paints = DrawingInspection.Render(glyph, 20, 20);
++            return paints.Count == expected.Length && paints.Zip(expected).All(pair => Math.Abs(pair.First.Opacity - pair.Second) < 0.001);
++        }
++        Check(Lit(true, first, 1, 1, 0.42, 0.42) && Lit(true, second, 0.42, 0.42, 1, 1) && Lit(true, null, 0.42, 0.42, 0.42, 0.42)
++            && Lit(false, null, 1, 1, 1, 1), "Two readings of one service dim in turn by reading; a value that names no ring steps both back");
++    }
++
++    private static void CheckRingTrack(CompactProjection projection)
++    {
++        var glyph = new CompactQuotaGlyph();
++        IReadOnlyList<DrawingInspection.Paint> Draw(double? remaining, bool exhausted = false, double? time = null)
++        {
++            var ring = new CompactRing("codex", remaining, false, Time: time, Exhausted: exhausted);
++            glyph.Update(projection with { Rings = [ring] }, null);
++            return DrawingInspection.Render(glyph, 20, 20);
++        }
++        var track = Draw(null, time: 0.5).Single();
++        Check(track.Opacity == 0.5 && track.Drawing is GeometryDrawing { Pen.DashStyle.Dashes.Count: > 0 },
++            "An unknown percentage draws one dimmed dashed track even when a time is supplied");
++        Check(Draw(0.5).Count == 2 && Draw(0.4, exhausted: true).Count == 1 && Draw(0).Count == 1,
++            "A positive reading draws a fill only while the quota has not been exhausted");
++    }
++
+     private static void PaleText(DependencyObject root, string where)
+     {
+         var pale = SelfAndDescendants(root).OfType<TextBlock>().Where(text => text.IsVisible && !string.IsNullOrWhiteSpace(text.Text)
+@@ -318,7 +433,7 @@ internal static class CollapsedLayoutChecks
+         target.RaiseEvent(input); return input.Handled;
+     }
+     private static Task Until(Func<bool> condition, [System.Runtime.CompilerServices.CallerArgumentExpression(nameof(condition))] string expected = "")
+-        => PresentationWait.UntilAsync(condition, "The compact editor did not reach " + expected);
++        => PresentationWait.UntilAsync(condition, "The compact editor did not reach " + expected, TimeSpan.FromSeconds(20));
+     private static async Task Pump() { await Task.Delay(30); await Application.Current.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle); }
+     private static void Check(bool condition, string message) { if (!condition) throw new InvalidOperationException(message); }
+     private sealed class Startup : IStartupRegistration { public StartupRegistrationState Read() => new(false, true); public bool Set(bool enabled) => true; }
+diff --git a/windows/Tests/PresentationTests/DeepSeekSettingsChecks.cs b/windows/Tests/PresentationTests/DeepSeekSettingsChecks.cs
+index c4d7f95..08ac9ae 100644
+--- a/windows/Tests/PresentationTests/DeepSeekSettingsChecks.cs
++++ b/windows/Tests/PresentationTests/DeepSeekSettingsChecks.cs
+@@ -97,11 +97,23 @@ internal static class DeepSeekSettingsChecks
+             await Until(() => Find<TextBlock>(window, "settings.deepseek.ring_hint").Text == UiText.For(language == "zh-Hans").Text("deepseek.ring_hint.outer"));
+             Check((string)Find<Button>(window, "settings.deepseek.ring_link").Content == UiText.For(language == "zh-Hans").Text("deepseek.ring_hint.change"), "The ring hint uses the shared chosen slot instead of provider count");
+             Invoke(Find<Button>(window, "settings.deepseek.ring_link")); await Until(() => session.Current.LastSettingsPane == "layout" && session.Current.SettingsLayoutTab == "collapsedBar");
+-            await Until(() => Find<ComboBox>(window, "compact.ring.0").SelectedValue as string == "deepseek");
+-            Check(Find<ComboBox>(window, "compact.ring.0").SelectedValue as string == "deepseek", "The ring link opens the actual collapsed-bar editor");
+-            Check(Find<RadioButton>(window, "compact.option.deepseekRing.week").IsChecked == true, "The rings' card shows the DeepSeek ring's budget period");
++            await PresentationWait.UntilAsync(() => Descendants(window).OfType<Button>().Any(button =>
++                button.IsVisible && AutomationProperties.GetAutomationId(button) == "compact.reading.outer"), "The ring link opens the gauge card", TimeSpan.FromSeconds(20));
++            var outer = Find<Button>(window, "compact.reading.outer");
++            var ui = UiText.For(language == "zh-Hans");
++            Check(outer.Content is TextBlock text && text.Text == ui.Text("provider.automatic"), "A migrated budget ring starts on Automatic");
++            Invoke(outer);
++            var menu = outer.ContextMenu!;
++            await Until(() => menu.IsOpen && menu.Items.OfType<MenuItem>().Any(item => item.Tag is CompactReadingId { Provider: "deepseek" }));
++            var periods = menu.Items.OfType<MenuItem>().Select(item => item.Tag).OfType<CompactReadingId>().Where(id => id.Provider == "deepseek").ToArray();
++            Check(periods.Select(id => id.Measure).SequenceEqual(new[] { "dailyBudget", "weeklyBudget" }), "Both configured budgets appear as DeepSeek readings");
++            var day = menu.Items.OfType<MenuItem>().Single(item => Equals(item.Tag, periods[0]));
++            ((IInvokeProvider)new MenuItemAutomationPeer(day).GetPattern(PatternInterface.Invoke)).Invoke();
++            await Until(() => CompactChoices.Parse(session.Current.CompactComponentOptions).FirstReading == periods[0] && outer.IsEnabled);
++            Check(session.Current.DeepSeekRingPeriod == "week", "Choosing the daily reading preserves the migrated weekly preference");
+             await session.ChangeAsync(value => value with { ProviderModes = originalRings.ProviderModes, QuotaRingOuter = originalRings.QuotaRingOuter,
+-                QuotaRingInner = originalRings.QuotaRingInner, CompactLayout = originalRings.CompactLayout, WarningKinds = originalRings.WarningKinds });
++                QuotaRingInner = originalRings.QuotaRingInner, CompactComponentOptions = originalRings.CompactComponentOptions,
++                CompactLayout = originalRings.CompactLayout, WarningKinds = originalRings.WarningKinds });
+             await window.NavigateAsync("deepseek"); await Pump();
+             daily = Find<TextBox>(window, "settings.deepseek.budget.daily"); weekly = Find<TextBox>(window, "settings.deepseek.budget.weekly");
+             budget = Find<RadioButton>(window, "settings.deepseek.mode.budget"); balance = Find<RadioButton>(window, "settings.deepseek.mode.balance");
+diff --git a/windows/Tests/PresentationTests/PresentationWait.cs b/windows/Tests/PresentationTests/PresentationWait.cs
+index 20210de..8511ad8 100644
+--- a/windows/Tests/PresentationTests/PresentationWait.cs
++++ b/windows/Tests/PresentationTests/PresentationWait.cs
+@@ -90,10 +90,10 @@ internal static class PresentationWait
+         return processes.Length;
+     }
+ 
+-    internal static async Task UntilAsync(Func<bool> condition, string message)
++    internal static async Task UntilAsync(Func<bool> condition, string message, TimeSpan? timeout = null)
+     {
+         var clock = Stopwatch.StartNew();
+-        while (!condition() && clock.Elapsed < Limit)
++        while (!condition() && clock.Elapsed < (timeout ?? Limit))
+         {
+             PresentationTestDisplay.Current?.ThrowIfFailed();
+             await Task.Delay(20);
