@@ -1,0 +1,1285 @@
+diff --git a/.github/workflows/database-upgrade.yml b/.github/workflows/database-upgrade.yml
+index 0a6c918..a7490b3 100644
+--- a/.github/workflows/database-upgrade.yml
++++ b/.github/workflows/database-upgrade.yml
+@@ -12,6 +12,7 @@ on:
+       - "tests/plugin-manager.test.ts"
+       - "tests/plugin-credentials.test.ts"
+       - "tests/schema-reconciliation*.test.ts"
++      - "tests/schema-column-alignment.test.ts"
+       - "tests/database.ts"
+       - "tests/mcp*.test.ts"
+       - "tests/browser-*.test.ts"
+@@ -47,6 +48,7 @@ on:
+       - "tests/plugin-manager.test.ts"
+       - "tests/plugin-credentials.test.ts"
+       - "tests/schema-reconciliation*.test.ts"
++      - "tests/schema-column-alignment.test.ts"
+       - "tests/database.ts"
+       - "tests/mcp*.test.ts"
+       - "tests/browser-*.test.ts"
+@@ -108,4 +110,4 @@ jobs:
+       - name: Verify isolated upgrades and folder sharing
+         env:
+           DOCA_TEST_POSTGRES: postgres://postgres:isolated-test@127.0.0.1:5432/doca_test
+-        run: pnpm exec vitest run tests/schema-reconciliation-postgres.test.ts tests/mcp.test.ts tests/mcp-schema.test.ts tests/folder-sharing.test.ts tests/files.test.ts tests/knowledge-books.test.ts tests/knowledge-book-payload-storage.test.ts tests/knowledge-book-batch-checkpoints.test.ts tests/knowledge-book-checkpoint-runtime.test.ts tests/knowledge-book-startup-upgrade.test.ts tests/plugin-managed-storage.test.ts tests/plugin-databases.test.ts tests/plugin-postgres-permissions.test.ts tests/plugin-manager.test.ts tests/plugin-credentials.test.ts tests/editor-package-upgrade.test.ts tests/sheet-package-upgrade.test.ts tests/browser-clipper.test.ts tests/browser-clipper-schema.test.ts tests/browser-assistant.test.ts tests/browser-assistant-empty-scope.test.ts tests/file-trash-clear.test.ts tests/ai-session-source.test.ts tests/ai-source-lifecycle.test.ts --maxWorkers=2
++        run: pnpm exec vitest run tests/schema-column-alignment.test.ts tests/schema-reconciliation-postgres.test.ts tests/mcp.test.ts tests/mcp-schema.test.ts tests/folder-sharing.test.ts tests/files.test.ts tests/knowledge-books.test.ts tests/knowledge-book-payload-storage.test.ts tests/knowledge-book-batch-checkpoints.test.ts tests/knowledge-book-checkpoint-runtime.test.ts tests/knowledge-book-startup-upgrade.test.ts tests/plugin-managed-storage.test.ts tests/plugin-databases.test.ts tests/plugin-postgres-permissions.test.ts tests/plugin-manager.test.ts tests/plugin-credentials.test.ts tests/editor-package-upgrade.test.ts tests/sheet-package-upgrade.test.ts tests/browser-clipper.test.ts tests/browser-clipper-schema.test.ts tests/browser-assistant.test.ts tests/browser-assistant-empty-scope.test.ts tests/file-trash-clear.test.ts tests/ai-session-source.test.ts tests/ai-source-lifecycle.test.ts --maxWorkers=2
+diff --git a/AGENTS.md b/AGENTS.md
+index e5f6d92..3df0f58 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -46,8 +46,13 @@ the prior agreement described above.
+   introduce ordinary per-release SQL migration chains or application-version
+   branches to reconstruct old schemas.
+ - Declare approved new tables/columns in `schemaEvolution`. Automatically apply
+-  only the additions supported by the reconciler, with explicitly agreed values
+-  for existing rows. Preserve stored data, permissions and configured values.
++  only declared additions and the approved native column alignment supported by
++  the reconciler, with explicitly agreed historical semantics. PostgreSQL may
++  widen varchar and align defaults/nullability; SQLite may align nullability.
++  Validate existing rows before NOT NULL; never backfill old values for an
++  attribute change. SQLite default changes still require review. Do not rebuild
++  tables or edit system schema to align attributes. Preserve stored data,
++  permissions and configured values.
+ - Type/default/nullability/constraint changes, unique-index validation, renames,
+   removals, unknown tables and semantic conversions need an approved preservation,
+   validation and recovery plan. Startup must stop before persistent changes when
+diff --git a/apps/server/src/services/ai/runner.ts b/apps/server/src/services/ai/runner.ts
+index 53141ee..3096d39 100644
+--- a/apps/server/src/services/ai/runner.ts
++++ b/apps/server/src/services/ai/runner.ts
+@@ -425,6 +425,7 @@ export function createAIRunner(
+   let memoryPromise: Promise<AIMemory> | undefined,
+     stopping = false,
+     pumping = false;
++  let pumpingDone: Promise<void> = Promise.resolve();
+   const active = new Map<
+     string,
+     { controller: AbortController; done: Promise<void> }
+@@ -7410,6 +7411,8 @@ export function createAIRunner(
+     }
+     if (stopping || pumping || active.size >= concurrency) return;
+     pumping = true;
++    let finishPump!: () => void;
++    pumpingDone = new Promise<void>((resolve) => { finishPump = resolve; });
+     try {
+       // An expired invocation may have reached a provider; never replay it blindly.
+       const recoverable = await db
+@@ -7624,6 +7627,7 @@ export function createAIRunner(
+       }
+     } finally {
+       pumping = false;
++      finishPump();
+     }
+   }
+   const timer = setInterval(() => void pump().catch(() => {}), 1000);
+@@ -7642,6 +7646,9 @@ export function createAIRunner(
+       stopping = true;
+       clearInterval(timer);
+       await reconcilingContinuations;
++      // An in-flight pump can still claim a job and add it to active.
++      // Drain it before taking the shutdown snapshot or closing the database.
++      await pumpingDone;
+       for (const r of active.values()) r.controller.abort();
+       await Promise.allSettled([...active.values()].map((r) => r.done));
+       if (memoryPromise) await (await memoryPromise).close();
+diff --git a/apps/server/src/services/knowledge-book-storage-maintenance.ts b/apps/server/src/services/knowledge-book-storage-maintenance.ts
+index ce82f07..c57bf7f 100644
+--- a/apps/server/src/services/knowledge-book-storage-maintenance.ts
++++ b/apps/server/src/services/knowledge-book-storage-maintenance.ts
+@@ -140,8 +140,11 @@ async function replace(
+   if (Number(result.numUpdatedRows) !== 1)
+     throw new Error("Payload changed during offline conversion");
+ }
+-async function createInlineStructure(db: Kysely<any>) {
+-  await createCurrentStructure(db);
++async function createInlineStructure(
++  db: Kysely<any>,
++  targetDriver = databaseDriver(db),
++) {
++  await createCurrentStructure(db, targetDriver);
+   for (const name of [...bookPayloadTables].reverse())
+     await sql.raw(`drop table ${name}`).execute(db);
+ }
+diff --git a/docs/database-schema-evolution.md b/docs/database-schema-evolution.md
+index b509b69..9576e86 100644
+--- a/docs/database-schema-evolution.md
++++ b/docs/database-schema-evolution.md
+@@ -18,9 +18,9 @@ The goal is to upgrade directly from a supported older structure to the current
+ 
+ Startup acquires a database/schema lock and compares the installed structure with a reference built from current DDL. Inspection covers columns, types, defaults, primary/foreign/unique/check constraints and indexes. PostgreSQL uses session-local temporary reference tables; SQLite uses a separate in-memory database. Neither reference uses user documents.
+ 
+-Column nullability is checked through `pg_attribute.attnotnull` on PostgreSQL. PostgreSQL 18 additionally records table-column `NOT NULL` constraints in `pg_constraint`; these duplicate entries are excluded from the table-constraint comparison. This allows approved required-column additions without treating their new `NOT NULL` entries as unrelated constraint changes. Existing column nullability changes still require review. See the PostgreSQL [18](https://www.postgresql.org/docs/18/catalog-pg-constraint.html) and [17](https://www.postgresql.org/docs/17/catalog-pg-constraint.html) catalogs.
++Column nullability is checked through `pg_attribute.attnotnull` on PostgreSQL. PostgreSQL 18 additionally records table-column `NOT NULL` constraints in `pg_constraint`; these duplicate entries are excluded from the table-constraint comparison. This allows approved required-column additions without treating their new `NOT NULL` entries as unrelated constraint changes. With the approved column-alignment policy, existing nullability can be aligned using native ALTER COLUMN after validating existing rows; primary/key/check constraint changes still require review. See the PostgreSQL [18](https://www.postgresql.org/docs/18/catalog-pg-constraint.html) and [17](https://www.postgresql.org/docs/17/catalog-pg-constraint.html) catalogs.
+ 
+-`schemaEvolution` declares reviewed new tables and fields. Nullable additions and required fields with literal historical defaults can be added automatically when explicitly declared. New ordinary indexes can also be created. A default expresses a historical business decision; it must never be invented by the reconciler. Required fields without such defaults, type/default/constraint changes, unique-index validation, removals and unknown tables produce a concrete `SchemaReviewRequired` plan before any persistent change is applied. There is no automatic deletion or reset.
++`schemaEvolution` declares reviewed new tables and fields. Nullable additions and required fields with literal historical defaults can be added automatically when explicitly declared. New ordinary indexes can also be created. A default expresses a historical business decision; it must never be invented by the reconciler. Required new fields without such defaults, unsupported type/default/constraint changes, unique-index validation, removals and unknown objects produce a concrete `SchemaReviewRequired` plan before any persistent change is applied. There is no automatic deletion or reset.
+ 
+ | Difference | Startup behavior |
+ | --- | --- |
+@@ -28,7 +28,9 @@ Column nullability is checked through `pg_attribute.attnotnull` on PostgreSQL. P
+ | Reviewed missing table | Create the table and its declared indexes; no historical backfill is inferred. |
+ | Reviewed nullable column, or required column with an approved literal default | Add the column; existing rows receive the agreed historical value. |
+ | Missing ordinary non-unique index on an existing table | Create the index and recheck the structure. |
+-| Existing type, default, nullability, primary/foreign/unique/check constraint or index definition differs | Report a review plan and stop before persistent changes. |
++| PostgreSQL varchar length increases, or an existing default/nullability differs | Align using native ALTER COLUMN; retain all old values and validate no NULL before tightening. |
++| SQLite nullability differs | Align with native ALTER COLUMN on the bundled SQLite 3.53.4; validate old rows first. No table replacement or foreign-key disabling. |
++| SQLite default differs; type conversion/length reduction; primary/foreign/unique/check constraint or index definition differs | Report a review plan and stop before persistent changes. |
+ | Required column has no approved historical value; new unique index on an existing table; rename or removal; unknown table; persisted business semantics change | Require a separately approved preservation/conversion plan; do not silently apply a destructive or semantic upgrade. |
+ 
+ For existing rows, explain what a new field means and how its value preserves prior business behavior. New-record defaults and historical-row defaults can differ. Permission, sharing, credential and resource restrictions must not be silently released by filling an older row with a convenient value. A rename must be reviewed as data preservation, not disguised as dropping and recreating a field.
+@@ -41,6 +43,16 @@ All accepted changes and footprint recording are transactional and rechecked bef
+ 
+ The whole plan is classified before any persistent DDL is applied. If one difference requires review, none of the otherwise automatic changes are applied in that attempt. PostgreSQL takes fresh catalog reads after obtaining the schema lock so concurrent hosts see the preceding committed upgrade. An invalid recorded footprint also stops startup.
+ 
++## Approved native column alignment (0.2.10)
++
++The owner approved PostgreSQL widening of the same varchar type and synchronization of current-DDL defaults and nullability. SQLite only synchronizes nullability through native ALTER COLUMN. Its unsupported default changes stop startup; there is no table rebuild, writable_schema edit, value backfill or automatic downgrade. Future changes to historical business semantics still require agreement before changing the current DDL. The core policy explicitly enables alignment; strict inspection and the existing offline book-storage conversion gates retain their own policies.
++
++Every difference is classified before persistent DDL. PostgreSQL locks affected tables before checking old rows; SQLite uses the existing write/schema transaction. A NULL that prevents NOT NULL, an unsupported difference, unknown SQLite trigger/view, or failed reinspection rejects the entire attempt, including otherwise approved additions/indexes. All accepted attributes and footprint recording commit together. Existing defaults never rewrite old rows, and dropping NOT NULL does not change a primary/foreign/unique/check constraint. Collation, identity and generated-column attributes are not authorized for automatic changes.
++
++The PostgreSQL current target for assets.purpose is varchar(32), enough for the existing 18-character ai_image_candidate value; SQLite keeps its varchar(16) declaration, whose length it does not enforce. Fresh creation and temporary PostgreSQL reference catalogs use the same engine-specific current DDL. Startup can now widen released PostgreSQL varchar(16) without deleting/truncating rows; any larger installed width that would require shrinking is rejected. The compatibility generation remains unchanged.
++
++Verification creates isolated databases using released 0.2.9 source commit 655e7ecf71274417d2cf5f352f9151612c702859, preserving all 131 original table hashes on SQLite and PostgreSQL 17/18. PostgreSQL catalog differences are limited to purpose length 16→32; SQLite is unchanged. Separate regressions cover native nullability/default behavior, parent/child rows, unchanged SQLite root pages/rowids, repeated/concurrent execution, NULL/type/shrink/unknown-object rejection and transaction rollback. See the [release evidence](verification/ui-image-ark-plan-2026-10-23.md). Back up before deployment and keep every host on the same release; no automatic downgrade or mixed-version guarantee is introduced.
++
+ ## Required development and release workflow
+ 
+ 1. Identify affected old versions, schema generation, code paths, stored rows and persisted formats. Explain which differences are retained, added, rejected or explicitly converted, including historical values, validation and recovery; obtain agreement under the repository compatibility rule.
+diff --git a/docs/database-schema-evolution.zh-CN.md b/docs/database-schema-evolution.zh-CN.md
+index c7b13b5..8e22578 100644
+--- a/docs/database-schema-evolution.zh-CN.md
++++ b/docs/database-schema-evolution.zh-CN.md
+@@ -18,7 +18,7 @@
+ 
+ 启动先取得数据库或 schema 的结构锁，再比较已安装结构与最新 DDL 生成的参考结构。检查覆盖字段、类型、默认值、是否允许空值、主键、外键、唯一和检查约束及索引。PostgreSQL 使用会话临时参考表，SQLite 使用独立内存库，参考结构不会使用用户文档。
+ 
+-PostgreSQL 通过 `pg_attribute.attnotnull` 校验字段空值约束。PostgreSQL 18 还会在 `pg_constraint` 中记录字段 `NOT NULL`，表约束比较须排除这份重复记录，避免把已审定的必填字段新增误判成额外约束变化。已有字段空值约束变化仍需确认。参见 PostgreSQL [18](https://www.postgresql.org/docs/18/catalog-pg-constraint.html) 和 [17](https://www.postgresql.org/docs/17/catalog-pg-constraint.html) 的目录说明。
++PostgreSQL 通过 `pg_attribute.attnotnull` 校验字段空值约束。PostgreSQL 18 还会在 `pg_constraint` 中记录字段 `NOT NULL`，表约束比较须排除这份重复记录，避免把已审定的必填字段新增误判成额外约束变化。已确认的字段对齐策略允许在校验旧行后，用原生 ALTER COLUMN 对齐空值约束；主键、外键、唯一和检查约束变化仍需确认。参见 PostgreSQL [18](https://www.postgresql.org/docs/18/catalog-pg-constraint.html) 和 [17](https://www.postgresql.org/docs/17/catalog-pg-constraint.html) 的目录说明。
+ 
+ | 差异 | 启动行为 |
+ | --- | --- |
+@@ -26,7 +26,9 @@ PostgreSQL 通过 `pg_attribute.attnotnull` 校验字段空值约束。PostgreSQ
+ | 已审定且缺少的表 | 创建表及声明的索引，不推断或补造历史记录。 |
+ | 已审定的可空字段，或具有已确认字面量默认值的必填字段 | 扩展字段，为已有行补齐已确认的历史值。 |
+ | 已有表缺少普通非唯一索引 | 创建索引并复核结构。 |
+-| 已有字段类型、默认值、空值约束、主键、外键、唯一或检查约束、索引定义变化 | 报告待确认计划，在持久化修改前停止。 |
++| PostgreSQL 同类型 varchar 长度扩大，或已有字段默认值、空值约束不同 | 原生 ALTER COLUMN 对齐；旧值不改，改为必填前校验不存在 NULL。 |
++| SQLite 空值约束不同 | 使用内置 SQLite 3.53.4 的原生 ALTER COLUMN，先校验旧行；不替换表、不关闭外键。 |
++| SQLite 默认值不同；类型转换、长度缩小；主键、外键、唯一或检查约束、索引定义变化 | 报告待确认计划，在持久化修改前停止。 |
+ | 必填字段没有已确认的历史值；已有表新增唯一索引；重命名或删除；未知表；持久化业务语义变化 | 需要另行确认数据保留或转换方案，不静默执行破坏性或语义升级。 |
+ 
+ 新增字段必须说明它对已有行的业务含义，以及如何保留原有行为。新建记录的默认值和历史记录的补充值可以不同；对比器不能自行猜测。权限、分享、凭证和资源限制不能因为给旧记录补一个方便的值而被静默放开。重命名须按数据保留处理，不能伪装成删掉旧字段再新建字段。
+@@ -39,6 +41,16 @@ SQL 结构相同时，对比器无法检测 JSON 格式或业务含义变化。
+ 
+ PostgreSQL 获得结构锁后须读取最新目录，让并发宿主能看到前一个已提交的升级结果，不能使用等待锁之前的旧快照。
+ 
++## 已确认的原生字段对齐（0.2.10）
++
++用户已确认 PostgreSQL 可自动扩大同类型 varchar 长度，并对齐最新 DDL 的默认值及空值约束；SQLite 仅用原生 ALTER COLUMN 对齐空值约束，默认值变化仍停止启动。不重建或替换表，不直接编辑 writable_schema，不补造旧值，不自动降级。后续当前 DDL 涉及历史业务语义的变化仍须事先确认。核心策略显式启用字段对齐，严格结构校验和现有知识册离线转换门槛保留各自策略。
++
++持久化 DDL 前先分类整个计划；PostgreSQL 在校验旧值前锁定受影响的表，SQLite 沿用已有写事务和结构锁。有 NULL 无法改为必填、任何不支持的差异、未知 SQLite 触发器或视图、复核失败，都会拒绝本次全部修改，包括其他已允许的字段、表和索引新增。字段对齐与最新结构清单在同一事务提交。修改默认值不改已有行；移除 NOT NULL 不代表允许修改主键、外键、唯一或检查约束。排序规则、identity 和生成列属性不属于自动处理范围。
++
++PostgreSQL 的 assets.purpose 最新目标是 varchar(32)，以保存现有 18 字符 ai_image_candidate；SQLite 保持原 varchar(16) 声明，SQLite 本身不按此声明限制长度。新库和 PostgreSQL 临时参考目录共用相同的引擎目标 DDL。启动可将已发布库的 varchar(16) 无损扩到 32；已安装长度更大、需要缩小的结构仍拒绝。不删除或截断旧值，兼容代际不变。
++
++发布验证使用已发布 0.2.9 源码 655e7ecf71274417d2cf5f352f9151612c702859 创建 SQLite、PostgreSQL 17/18 隔离库，131 张原表的数据哈希全部保留。PostgreSQL 目录仅 purpose 长度 16→32；SQLite 结构不变。独立回归覆盖原生默认值/空值约束处理、父子表数据、SQLite 根页与行号不变、重复/并发执行、有 NULL、类型变化、缩小和未知对象拒绝，以及事务回滚。详见[发行核验](verification/ui-image-ark-plan-2026-10-23.md)。部署前备份并统一更新所有宿主；不引入自动降级或混合版本保证。
++
+ ## 后续开发与发布流程
+ 
+ 1. 明确受影响的旧版本、兼容代际、代码路径、已有数据及持久化格式。说明哪些差异保留、新增、拒绝或显式转换，列出历史值、验证和恢复方案，按仓库兼容规则取得确认。
+diff --git a/docs/releases/0.2.10.md b/docs/releases/0.2.10.md
+index ebc3114..fb48fbd 100644
+--- a/docs/releases/0.2.10.md
++++ b/docs/releases/0.2.10.md
+@@ -1,4 +1,4 @@
+-# Doca 0.2.10 — Image task source validation
++# Doca 0.2.10 — Image tasks and native schema alignment
+ 
+ [简体中文](0.2.10.zh-CN.md)
+ 
+@@ -10,4 +10,6 @@ The earlier HTTP504 request is separate: no returned image, unknown usage, retai
+ 
+ Type checks, production builds and the focused MCP/retry/scope checks passed. Two complete suite runs each passed 3334 tests and timed out on different existing download/image fixtures; both fixtures passed independently. No single all-green full-suite run is claimed. Native amd64/arm64 release gates and public release receipts are recorded after acceptance.
+ 
+-There is no database, SDK, browser preference or queue-format change. Keep the [0.2.8 upgrade/recovery requirements](0.2.8.md), retain all data and the deployment credential master key. See [direct-image and recovery evidence](../verification/ui-image-ark-plan-2026-10-23.md) and [Web image-layer measurements](../verification/image-web-layers-2026-10-23.md).
++PostgreSQL image-candidate saving is fixed by widening assets.purpose from varchar(16) to varchar(32). Startup now supports approved native column alignment: PostgreSQL varchar widening/defaults/nullability, and SQLite nullability only. Existing NULL values block tightening; old rows are never filled or rewritten for default changes. SQLite default changes, type conversion/shrinking, field removal and key/check changes still stop the entire transaction. There is no table rebuild, system-schema edit or automatic downgrade. Released 0.2.9 source-created SQLite/PG17/18 fixtures retain all 131 table hashes; PostgreSQL changes only the purpose width. Read the [upgrade contract](../database-schema-evolution.md) and back up before updating all hosts together.
++
++Shutdown also waits for an in-flight queue claim before draining active jobs, preventing late access to an already closed database. Existing task states, receipts and retry rules remain unchanged. No SDK, browser preference or queue-format change is introduced. Keep the [0.2.8 upgrade/recovery requirements](0.2.8.md), retain all data and the deployment credential master key. See [direct-image and recovery evidence](../verification/ui-image-ark-plan-2026-10-23.md) and [Web image-layer measurements](../verification/image-web-layers-2026-10-23.md).
+diff --git a/docs/releases/0.2.10.zh-CN.md b/docs/releases/0.2.10.zh-CN.md
+index b9f7a71..aff9f8d 100644
+--- a/docs/releases/0.2.10.zh-CN.md
++++ b/docs/releases/0.2.10.zh-CN.md
+@@ -1,4 +1,4 @@
+-# Doca 0.2.10 — 修复图片任务来源校验
++# Doca 0.2.10 — 图片任务与原生字段对齐
+ 
+ [English](0.2.10.md)
+ 
+@@ -10,4 +10,6 @@ MCP 生图原先把内部操作命名空间当作正式用户任务查询，在
+ 
+ 类型检查、生产构建和 MCP/重试/范围针对性检查通过。两轮完整测试分别通过 3334 项、各有一个不同的既有下载/图像用例超时；两个用例单独复跑均通过，不宣称存在单轮全量全绿结果。原生 amd64/arm64 镜像验收和公开发布回执在通过后补齐。
+ 
+-不改变数据库、SDK、浏览器偏好或队列格式。继续遵循 [0.2.8 升级/恢复要求](0.2.8.zh-CN.md)，保留全部数据及部署主密钥。详见[直连与恢复核验](../verification/ui-image-ark-plan-2026-10-23.md)、[Web 镜像层实测](../verification/image-web-layers-2026-10-23.md)。
++修复 PostgreSQL 生图原始候选保存：assets.purpose 从 varchar(16) 扩为 varchar(32)。启动支持已确认的原生字段对齐：PostgreSQL 同类型 varchar 扩宽、默认值和空值约束；SQLite 仅空值约束。旧行存在 NULL 时拒绝改为必填，修改默认值不补写或覆盖旧行。SQLite 默认值变化、类型转换/缩小、删除字段及主外键/唯一/CHECK 变化仍使整个事务停止。不重建表、不修改系统表、不自动降级。已发布 0.2.9 源码创建的 SQLite、PG17/18 库均保留 131 张原表哈希，PostgreSQL 结构仅用途长度扩大。部署前请阅读[升级规范](../database-schema-evolution.zh-CN.md)，备份并统一更新全部宿主。
++
++关闭服务时会先等待正在进行的队列领取，再等待执行中的任务结束，避免后续访问已关闭数据库。现有任务状态、回执和重试规则保留，不改变 SDK、浏览器偏好或队列格式。继续遵循 [0.2.8 升级/恢复要求](0.2.8.zh-CN.md)，保留全部数据及部署主密钥。详见[直连与恢复核验](../verification/ui-image-ark-plan-2026-10-23.md)、[Web 镜像层实测](../verification/image-web-layers-2026-10-23.md)。
+diff --git a/docs/verification/ui-image-ark-plan-2026-10-23.md b/docs/verification/ui-image-ark-plan-2026-10-23.md
+index 569ce20..a093d1f 100644
+--- a/docs/verification/ui-image-ark-plan-2026-10-23.md
++++ b/docs/verification/ui-image-ark-plan-2026-10-23.md
+@@ -4,7 +4,7 @@
+ 
+ 现有外部工具执行器按 MCP requestId 派生内部操作命名空间，用于现有操作 ID。范围路由误把该命名空间当作 `ai_jobs.id`，所以真实 `image_generate` 在供应商请求前报“原始请求不存在”。修复使用独立的真实原任务 ID 查询正式输入；操作命名空间、请求占用和持久回执标识都保持原样。新增回归用例先复现 404，再证明生图、原始候选保存及重复 MCP requestId 拒绝，供应商模拟调用仅一次。
+ 
+-未新增 API/SDK 适配器、格式、迁移或默认值。审计发现的既有历史图片规格默认读取、重试链/检查点读取及缺失 token 计数处理保持现有规则，未删除、改写或迁移；原始厂商 usage 继续完整保留。
++未新增 API/SDK 适配器或持久化业务格式。审计发现的既有历史图片规格默认读取、重试链/检查点读取及缺失 token 计数处理保持现有规则，未删除、改写或迁移；原始厂商 usage 继续完整保留。
+ 
+ ## 真实火山请求
+ 
+@@ -33,3 +33,13 @@
+ 类型检查、扩展/画布 renderer/Web 生产构建、正式 npm 来源校验及 26 项 MCP/重试/范围检查通过。两轮全量各有 3334 通过、1 个不同的超时，其余 10 项按原配置跳过；下载用例单跑 6.42 秒、大图用例单跑 19.44 秒通过。未宣称有单轮全量全绿结果。
+ 
+ 可复用脚本：`scripts/qa-ark-plan-image.mts`（显式允许、stdin 凭据、最多一次真实图片请求）与 `scripts/qa-ark-plan-image-saved.mts`（仅核对已有回执及存储，不启动应用或生图）。工作区的浏览器扩展并行改动保留，本修复使用独立工作树。原始日志、JSON、数据库与图片位于该工作树忽略目录 `artifacts/verification/ark-plan-image/`；此前原任务只读证据仍在主工作区 `artifacts/verification/ui-image-recovery-2026-10-23/`。生产模型配置和生产文档未修改。
++
++## 原生字段对齐与关闭时序
++
++PostgreSQL 完整矩阵暴露真实保存缺陷：assets.purpose 仅 varchar(16)，现有 ai_image_candidate 有 18 字符。用户最终确认仅采用原生字段修改：PG 同类型 varchar 扩宽、默认值和空值约束，SQLite 仅空值约束；SQLite 默认值变化明确拒绝。早期重建表实现已撤回，没有提交或发布，也未用于用户数据库。当前代码不删除/替换业务表、不关闭外键、不写系统 schema。
++
++新库与参考目录同用按引擎生成的最新 DDL：PG 用途长度 32，SQLite 保留原声明 16。旧 NULL 拒绝收紧，不自动补值；默认值修改不触及旧行。类型转换、长度缩小、删改字段、主外键/唯一/CHECK、未知对象和其他不支持差异仍先拒绝，整次事务不留下部分修改；成功后复核并记录当前清单。现有知识册显式离线转换和恢复门槛保留，只同步其参考结构的目标引擎。
++
++实际使用 v0.2.9 发布源码 655e7ecf71274417d2cf5f352f9151612c702859 创建隔离旧库（非运行旧容器镜像），SQLite、PG17/18 的 131 张表全部行哈希保留。PG 目录只允许 assets.purpose 长度 16→32，SQLite 目录完全不变，重复/并发启动通过。独立原生回归验证父子记录、后续默认值、NULL 校验、类型/缩小拒绝、晚期失败回滚，以及 SQLite 表/索引根页和行号不变。内置 SQLite 实测 3.53.4，官方原生 NOT NULL 支持参见 [ALTER TABLE](https://www.sqlite.org/lang_altertable.html)。
++
++首次 PG18 扩展矩阵的 294 项通过，但出现后台任务在数据库关闭后继续查询的未处理异常，该轮整体不通过。新增可控阻塞回归先复现 close 提前完成；修复等待正在领取队列的 pump，再快照并等待 active 任务。任务状态、操作回执及重试语义未变。后续最终矩阵、类型检查与发布门槛结果在发布记录中确认。
+diff --git a/packages/db/src/column-definition.ts b/packages/db/src/column-definition.ts
+new file mode 100644
+index 0000000..17c8da6
+--- /dev/null
++++ b/packages/db/src/column-definition.ts
+@@ -0,0 +1,47 @@
++/** Remove only top-level DEFAULT and NULL/NOT NULL clauses; retain every other constraint. */
++export function fixedSqliteColumn(definition: string) {
++  const tokens: string[] = [];
++  let token = "",
++    depth = 0,
++    quoted = "";
++  for (let i = 0; i < definition.length; i++) {
++    const c = definition[i]!;
++    if (quoted) {
++      token += c;
++      if (c === quoted) {
++        if (definition[i + 1] === quoted) token += definition[++i];
++        else quoted = "";
++      }
++    } else if (["'", '"', "`", "["].includes(c)) {
++      quoted = c === "[" ? "]" : c;
++      token += c;
++    } else if (c === "(") {
++      depth++;
++      token += c;
++    } else if (c === ")") {
++      depth--;
++      token += c;
++    } else if (/\s/.test(c) && depth === 0) {
++      if (token) tokens.push(token);
++      token = "";
++    } else token += c;
++  }
++  if (token) tokens.push(token);
++  if (quoted || depth || /--|\/\*/.test(definition)) return undefined;
++  const fixed: string[] = [];
++  for (let i = 0; i < tokens.length; i++) {
++    const word = tokens[i]!.toLowerCase();
++    if (i > 1 && word === "default" && tokens[i - 1]?.toLowerCase() !== "set") {
++      if (++i >= tokens.length) return undefined;
++    } else if (
++      i > 1 &&
++      word === "not" &&
++      tokens[i + 1]?.toLowerCase() === "null"
++    )
++      i++;
++    else if (i > 1 && word === "null" && tokens[i - 1]?.toLowerCase() !== "set")
++      continue;
++    else fixed.push(tokens[i]!);
++  }
++  return fixed.join(" ");
++}
+diff --git a/packages/db/src/create-schema.ts b/packages/db/src/create-schema.ts
+index f8ff252..b70f0b7 100644
+--- a/packages/db/src/create-schema.ts
++++ b/packages/db/src/create-schema.ts
+@@ -1,5 +1,8 @@
+ import { createMcpStructure, mcpTables } from "./mcp-schema.js";
+-import { createBrowserClipperStructure, browserClipperTables } from "./browser-clipper-schema.js";
++import {
++  createBrowserClipperStructure,
++  browserClipperTables,
++} from "./browser-clipper-schema.js";
+ import {
+   BOOK_PAYLOAD_BASELINE,
+   BOOK_PAYLOAD_UPGRADE,
+@@ -27,7 +30,7 @@ import { inheritDatabaseRuntimeScope } from "./runtime-scope.js";
+ import { pluginStorageDeclarationParser } from "./plugin-storage-format.js";
+ import type { DB } from "./schema.js";
+ 
+-const schemaStatements = [
++const schemaStatements = (targetDriver: "sqlite" | "postgres") => [
+   `CREATE TABLE IF NOT EXISTS "plugin_webview_auth" ("id" varchar(64) primary key,"kind" varchar(16) not null,"plugin_id" varchar(100) not null,"parent_session" varchar(64) not null,"expires_at" varchar(32) not null);`,
+   `CREATE TABLE IF NOT EXISTS "navigation_settings" ("id" varchar(16) primary key, "revision" integer not null, "draft" text not null, "published" text not null);`,
+   `CREATE TABLE IF NOT EXISTS "plugin_registry" ("id" varchar(16) primary key, "revision" integer not null, "state" text not null);`,
+@@ -68,7 +71,7 @@ const schemaStatements = [
+   `CREATE TABLE IF NOT EXISTS "user_preferences" ("user_id" varchar(36) primary key references "users" ("id"), "avatar" varchar(24) not null, "theme" varchar(16) not null, "density" varchar(16) not null, "default_sort" varchar(24) not null, "sort_order" varchar(4) not null, "version" integer not null, "avatar_asset_id" varchar(36));`,
+   `CREATE TABLE IF NOT EXISTS "user_presence" ("user_id" varchar(36) primary key references "users" ("id"), "last_seen_at" varchar(32) not null);`,
+   `CREATE TABLE IF NOT EXISTS "storage_profiles" ("id" varchar(64) primary key, "active" integer not null, "created_at" varchar(32) not null);`,
+-  `CREATE TABLE IF NOT EXISTS "assets" ("id" varchar(36) primary key, "owner_id" varchar(36) not null references "users" ("id"), "resource_id" varchar(36) references "resources" ("id"), "purpose" varchar(16) not null, "profile_id" varchar(64) not null references "storage_profiles" ("id"), "object_key" varchar(512) not null, "filename" varchar(255) not null, "mime" varchar(128) not null, "size" integer not null, "created_at" varchar(32) not null, "deleted_at" varchar(32), "uploaded_by" text);`,
++  `CREATE TABLE IF NOT EXISTS "assets" ("id" varchar(36) primary key, "owner_id" varchar(36) not null references "users" ("id"), "resource_id" varchar(36) references "resources" ("id"), "purpose" varchar(${targetDriver === "postgres" ? 32 : 16}) not null, "profile_id" varchar(64) not null references "storage_profiles" ("id"), "object_key" varchar(512) not null, "filename" varchar(255) not null, "mime" varchar(128) not null, "size" integer not null, "created_at" varchar(32) not null, "deleted_at" varchar(32), "uploaded_by" text);`,
+   `CREATE INDEX "assets_resource" on "assets" ("resource_id", "deleted_at");`,
+   `CREATE TABLE IF NOT EXISTS "document_states" ("resource_id" varchar(36) primary key references "resources" ("id"), "codec" varchar(64) not null, "checkpoint" text not null, "checkpoint_seq" integer not null, "seq" integer not null, "text" text not null, "updated_at" varchar(32) not null);`,
+   `CREATE TABLE IF NOT EXISTS "document_updates" ("resource_id" varchar(36) not null references "resources" ("id"), "seq" integer not null, "data" text not null, "author_id" varchar(36) not null references "users" ("id"), "created_at" varchar(32) not null, constraint "document_updates_pk" primary key ("resource_id", "seq"));`,
+@@ -430,8 +433,11 @@ async function validatePluginStorageFormat(db: Kysely<any>) {
+ }
+ 
+ /** Latest structure only. Used for both fresh databases and upgrade planning. */
+-export async function createCurrentStructure(db: Kysely<any>) {
+-  for (const statement of schemaStatements)
++export async function createCurrentStructure(
++  db: Kysely<any>,
++  targetDriver = databaseDriver(db),
++) {
++  for (const statement of schemaStatements(targetDriver))
+     await sql.raw(statement).execute(db);
+   await createFileSchema(db);
+   await createDiscoverySchema(db);
+@@ -449,9 +455,10 @@ export async function createCurrentStructure(db: Kysely<any>) {
+     .execute(db);
+ }
+ 
+-// These declarations authorize additive changes within the current compatibility generation.
++// Approved native attributes and additive changes within the current compatibility generation.
+ // Historical values come from the latest DDL; installed footprints prevent repairing lost data as an upgrade.
+ export const schemaEvolution = {
++  alignColumns: true,
+   newTables: [
+     ...browserClipperTables,
+     ...mcpTables,
+diff --git a/packages/db/src/schema-reconciliation.ts b/packages/db/src/schema-reconciliation.ts
+index 2ac732d..c69798c 100644
+--- a/packages/db/src/schema-reconciliation.ts
++++ b/packages/db/src/schema-reconciliation.ts
+@@ -1,22 +1,33 @@
+ import Sqlite from "better-sqlite3";
+ import { Kysely, SqliteDialect, sql } from "kysely";
+ import { databaseDriver, registerDriver } from "./transactions.js";
++import { fixedSqliteColumn } from "./column-definition.js";
+ 
+-type Column = { signature: string; definition: string };
++type Column = {
++  signature: string;
++  definition: string;
++  dataType?: string;
++  nullable?: boolean;
++  defaultValue?: string | null;
++  fixed?: string;
++};
+ type Index = { signature: string; ddl: string; unique: boolean };
+ type Table = {
+   ddl: string;
++  options?: string;
+   columns: Map<string, Column>;
+   constraints: string[];
+   indexes: Map<string, Index>;
+ };
+ type Catalog = Map<string, Table>;
+ export type SchemaPolicy = {
++  alignColumns?: boolean;
+   newTables: readonly string[];
+   newColumns: readonly string[];
+ };
+ export type SchemaChange = {
+-  kind: "create_table" | "add_column" | "create_index" | "review";
++  kind:
++    "create_table" | "add_column" | "create_index" | "alter_column" | "review";
+   table: string;
+   column?: string;
+   reason?: string;
+@@ -94,7 +105,13 @@ function sqliteTable(ddl: string): Table {
+       });
+     }
+   }
+-  return { ddl, columns, constraints: constraints.sort(), indexes: new Map() };
++  return {
++    ddl,
++    options: normalize(ddl.slice(ddl.lastIndexOf(")") + 1)),
++    columns,
++    constraints: constraints.sort(),
++    indexes: new Map(),
++  };
+ }
+ async function sqliteCatalog(db: Kysely<any>): Promise<Catalog> {
+   const rows = await sql<{
+@@ -102,7 +119,7 @@ async function sqliteCatalog(db: Kysely<any>): Promise<Catalog> {
+     tbl_name: string;
+     type: string;
+     sql: string;
+-  }>`select name,tbl_name,type,sql from sqlite_schema where type in ('table','index','view') and name not like 'sqlite_%' order by rowid`.execute(
++  }>`select name,tbl_name,type,sql from sqlite_schema where type in ('table','index','view','trigger') and name not like 'sqlite_%' order by rowid`.execute(
+     db,
+   );
+   const catalog: Catalog = new Map();
+@@ -119,6 +136,34 @@ async function sqliteCatalog(db: Kysely<any>): Promise<Catalog> {
+               indexes: new Map(),
+             },
+       );
++  for (const [name, table] of catalog) {
++    if (!table.columns.size) continue;
++    const columns = await sql
++      .raw<{
++        name: string;
++        type: string;
++        notnull: number;
++        dflt_value: string | null;
++      }>(`pragma table_xinfo(${quote(name)})`)
++      .execute(db);
++    for (const row of columns.rows) {
++      const column = table.columns.get(row.name);
++      if (!column) continue;
++      const fixed = fixedSqliteColumn(column.definition);
++      Object.assign(column, {
++        signature: JSON.stringify([
++          normalize(row.type),
++          !row.notnull,
++          row.dflt_value === null ? null : normalize(row.dflt_value),
++          fixed === undefined ? normalize(column.definition) : normalize(fixed),
++        ]),
++        dataType: normalize(row.type),
++        nullable: !row.notnull,
++        defaultValue: row.dflt_value,
++        fixed: fixed === undefined ? undefined : normalize(fixed),
++      });
++    }
++  }
+   for (const row of rows.rows)
+     if (row.type === "index" && row.sql)
+       catalog.get(row.tbl_name)?.indexes.set(row.name, {
+@@ -138,9 +183,11 @@ async function postgresCatalog(
+     type: string;
+     nullable: boolean;
+     default_value: string | null;
++    fixed: string;
+   }>`
+     select c.relname as table_name,a.attname as column_name,format_type(a.atttypid,a.atttypmod) as type,
+-      not a.attnotnull as nullable,pg_get_expr(d.adbin,d.adrelid) as default_value
++      not a.attnotnull as nullable,pg_get_expr(d.adbin,d.adrelid) as default_value,
++      concat(a.attcollation, ':', a.attidentity, ':', a.attgenerated) as fixed
+     from pg_class c join pg_namespace n on n.oid=c.relnamespace
+     join pg_attribute a on a.attrelid=c.oid and a.attnum>0 and not a.attisdropped
+     left join pg_attrdef d on d.adrelid=c.oid and d.adnum=a.attnum
+@@ -163,7 +210,16 @@ async function postgresCatalog(
+       definition:
+         source.get(row.table_name)?.columns.get(row.column_name)?.definition ??
+         "",
+-      signature: JSON.stringify([row.type, row.nullable, row.default_value]),
++      signature: JSON.stringify([
++        row.type,
++        row.nullable,
++        row.default_value,
++        row.fixed,
++      ]),
++      dataType: row.type,
++      nullable: row.nullable,
++      defaultValue: row.default_value,
++      fixed: row.fixed,
+     });
+   }
+   // PostgreSQL 18 also lists NOT NULL in pg_constraint. Nullability is already
+@@ -199,12 +255,21 @@ async function postgresCatalog(
+     });
+   return catalog;
+ }
++type TargetDriver = ReturnType<typeof databaseDriver>;
++// The reference runs on SQLite, but emits the same engine-specific current DDL
++// as fresh creation. This is target selection, never an old-schema conversion.
++type CreateStructure = (
++  db: Kysely<any>,
++  targetDriver?: TargetDriver,
++) => Promise<void>;
+ const sourcePromises = new WeakMap<
+-  (db: Kysely<any>) => Promise<void>,
+-  Promise<Catalog>
++  CreateStructure,
++  Map<TargetDriver, Promise<Catalog>>
+ >();
+-function latestSource(create: (db: Kysely<any>) => Promise<void>) {
+-  let pending = sourcePromises.get(create);
++function latestSource(create: CreateStructure, targetDriver: TargetDriver) {
++  let sources = sourcePromises.get(create);
++  if (!sources) sourcePromises.set(create, (sources = new Map()));
++  let pending = sources.get(targetDriver);
+   if (pending) return pending;
+   pending = (async () => {
+     const db = new Kysely<any>({
+@@ -212,13 +277,13 @@ function latestSource(create: (db: Kysely<any>) => Promise<void>) {
+     });
+     registerDriver(db, "sqlite");
+     try {
+-      await create(db);
++      await create(db, targetDriver);
+       return await sqliteCatalog(db);
+     } finally {
+       await db.destroy();
+     }
+   })();
+-  sourcePromises.set(create, pending);
++  sources.set(targetDriver, pending);
+   return pending;
+ }
+ async function latestPostgres(db: Kysely<any>, source: Catalog) {
+@@ -251,6 +316,7 @@ export function planSchemaChanges(
+   actual: Catalog,
+   target: Catalog,
+   policy: SchemaPolicy,
++  driver: "sqlite" | "postgres" = "sqlite",
+ ): SchemaChange[] {
+   const changes: SchemaChange[] = [];
+   for (const [name, expected] of target) {
+@@ -268,6 +334,12 @@ export function planSchemaChanges(
+             },
+       );
+     } else {
++      if (found.options !== expected.options)
++        changes.push({
++          kind: "review",
++          table: name,
++          reason: "table options changed",
++        });
+       const added: string[] = [];
+       for (const [column, definition] of expected.columns) {
+         const current = found.columns.get(column);
+@@ -296,15 +368,40 @@ export function planSchemaChanges(
+                 },
+           );
+           if (safe) added.push(column);
+-        } else if (current.signature !== definition.signature)
++        } else if (current.signature !== definition.signature) {
++          const oldWidth = current.dataType?.match(
++              /^character varying\((\d+)\)$/,
++            ),
++            newWidth = definition.dataType?.match(
++              /^character varying\((\d+)\)$/,
++            );
++          const safeType =
++            current.dataType === definition.dataType ||
++            (oldWidth && newWidth && Number(newWidth[1]) > Number(oldWidth[1]));
++          const unsupportedDefault =
++            driver === "sqlite" &&
++            current.defaultValue !== definition.defaultValue;
++          const safe =
++            !unsupportedDefault &&
++            policy.alignColumns &&
++            current.fixed !== undefined &&
++            current.fixed === definition.fixed &&
++            safeType;
+           changes.push({
+-            kind: "review",
++            kind: safe ? "alter_column" : "review",
+             table: name,
+             column,
+-            reason: "column type, default or constraints changed",
++            reason: safe
++              ? "align approved column attributes"
++              : unsupportedDefault &&
++                  safeType &&
++                  current.fixed === definition.fixed
++                ? "SQLite DEFAULT changes require review; native ALTER COLUMN does not support them"
++                : "column type, default or constraints changed",
+             installed: current.signature,
+             target: definition.signature,
+           });
++        }
+       }
+       for (const column of found.columns.keys())
+         if (!expected.columns.has(column))
+@@ -373,16 +470,21 @@ export function planSchemaChanges(
+ /** Caller owns the transaction and schema lock. Never partly apply a plan needing review. */
+ async function schemaContext(
+   db: Kysely<any>,
+-  create: (db: Kysely<any>) => Promise<void>,
++  create: CreateStructure,
+   policy: SchemaPolicy,
+ ) {
+-  const source = await latestSource(create),
++  const source = await latestSource(create, databaseDriver(db)),
+     pg = databaseDriver(db) === "postgres";
+   const actual = pg
+     ? await postgresCatalog(db, source)
+     : await sqliteCatalog(db);
+   const target = pg ? await latestPostgres(db, source) : source;
+-  const changes = planSchemaChanges(actual, target, policy);
++  const changes = planSchemaChanges(
++    actual,
++    target,
++    policy,
++    pg ? "postgres" : "sqlite",
++  );
+   if (actual.get("schema_baseline")?.columns.has("structure_json")) {
+     const previous = (
+       await sql<{
+@@ -416,12 +518,12 @@ async function schemaContext(
+           });
+     }
+   }
+-  return { source, target, changes, pg };
++  return { source, actual, target, changes, pg };
+ }
+ 
+ export async function inspectSchema(
+   db: Kysely<any>,
+-  create: (db: Kysely<any>) => Promise<void>,
++  create: CreateStructure,
+   policy: SchemaPolicy,
+ ) {
+   return (await schemaContext(db, create, policy)).changes;
+@@ -429,18 +531,54 @@ export async function inspectSchema(
+ 
+ export async function reconcileSchema(
+   db: Kysely<any>,
+-  create: (db: Kysely<any>) => Promise<void>,
++  create: CreateStructure,
+   policy: SchemaPolicy,
+ ) {
+-  const { source, target, changes, pg } = await schemaContext(
++  const { source, actual, target, changes, pg } = await schemaContext(
+     db,
+     create,
+     policy,
+   );
+   if (changes.some((c) => c.kind === "review"))
+     throw new SchemaReviewRequired(changes);
++  const altering = changes.filter((change) => change.kind === "alter_column");
++  if (pg && altering.length)
++    await sql
++      .raw(
++        `lock table ${[...new Set(altering.map((c) => c.table))].sort().map(quote).join(",")} in access exclusive mode`,
++      )
++      .execute(db);
++  // Validate all tightened attributes before any persistent DDL.
++  for (const change of altering) {
++    const current = actual.get(change.table)!.columns.get(change.column!)!;
++    const next = target.get(change.table)!.columns.get(change.column!)!;
++    if (
++      current.nullable &&
++      !next.nullable &&
++      (
++        await sql
++          .raw(
++            `select 1 from ${quote(change.table)} where ${quote(change.column!)} is null limit 1`,
++          )
++          .execute(db)
++      ).rows.length
++    )
++      throw new SchemaReviewRequired([
++        {
++          ...change,
++          kind: "review",
++          reason:
++            "existing NULL values prevent NOT NULL; no values were filled or changed",
++        },
++      ]);
++  }
+   // Create all tables before indexes. Source table order retains FK dependencies.
+-  for (const kind of ["create_table", "add_column", "create_index"] as const)
++  for (const kind of [
++    "create_table",
++    "add_column",
++    "alter_column",
++    "create_index",
++  ] as const)
+     for (const change of changes
+       .filter((c) => c.kind === kind)
+       .sort((a, b) =>
+@@ -448,12 +586,34 @@ export async function reconcileSchema(
+           ? [...source.keys()].indexOf(a.table) -
+             [...source.keys()].indexOf(b.table)
+           : 0,
+-      ))
+-      await sql.raw(change.sql!).execute(db);
++      )) {
++      if (kind === "alter_column") {
++        const current = actual.get(change.table)!.columns.get(change.column!)!;
++        const next = target.get(change.table)!.columns.get(change.column!)!;
++        const prefix = `alter table ${quote(change.table)} alter column ${quote(change.column!)}`;
++        if (current.dataType !== next.dataType)
++          await sql.raw(`${prefix} type ${next.dataType}`).execute(db);
++        if (current.defaultValue !== next.defaultValue)
++          await sql
++            .raw(
++              `${prefix} ${next.defaultValue === null ? "drop default" : "set default " + next.defaultValue}`,
++            )
++            .execute(db);
++        if (current.nullable !== next.nullable)
++          await sql
++            .raw(`${prefix} ${next.nullable ? "drop" : "set"} not null`)
++            .execute(db);
++      } else await sql.raw(change.sql!).execute(db);
++    }
+   const checked = pg
+     ? await postgresCatalog(db, source)
+     : await sqliteCatalog(db);
+-  const remaining = planSchemaChanges(checked, target, policy);
++  const remaining = planSchemaChanges(
++    checked,
++    target,
++    policy,
++    pg ? "postgres" : "sqlite",
++  );
+   if (remaining.length) throw new SchemaReviewRequired(remaining);
+   await recordSchemaStructure(db, create);
+   return changes;
+@@ -462,9 +622,9 @@ export async function reconcileSchema(
+ /** Record only the currently installed footprint, never an accumulating migration history. */
+ export async function recordSchemaStructure(
+   db: Kysely<any>,
+-  create: (db: Kysely<any>) => Promise<void>,
++  create: CreateStructure,
+ ) {
+-  const source = await latestSource(create);
++  const source = await latestSource(create, databaseDriver(db));
+   const footprint = Object.fromEntries(
+     [...source].map(([name, table]) => [name, [...table.columns.keys()]]),
+   );
+diff --git a/tests/ai-source-lifecycle.test.ts b/tests/ai-source-lifecycle.test.ts
+index 5eefced..96ee9ea 100644
+--- a/tests/ai-source-lifecycle.test.ts
++++ b/tests/ai-source-lifecycle.test.ts
+@@ -6,7 +6,9 @@ import { createContent } from "@core/workflows/resources.js";
+ import { aiDefaults, saveAIConfig } from "@core/modules/ai/config.js";
+ import { createApp } from "@server/app/create-app.js";
+ import { mockAI } from "./ai-mock.js";
+-import { sessionSources } from "@server/services/ai/runner.js";
++import { sessionSources, createAIRunner } from "@server/services/ai/runner.js";
++import { databaseDriver, registerDriver } from "@db/transactions.js";
++import { inheritDatabaseRuntimeScope } from "@db/runtime-scope.js";
+ 
+ it("detaches deleted document sources while preserving chat history and allowing another message", async () => {
+   const db = await openTestDatabase({ driver: "sqlite", path: ":memory:" });
+@@ -76,3 +78,45 @@ it("does not detach an existing source whose access was revoked even when author
+     await db.destroy();
+   }
+ });
++
++
++it("waits for an in-flight queue claim before completing runner shutdown", async () => {
++  const db = await openTestDatabase({ driver: "sqlite", path: ":memory:" });
++  let entered!: () => void, release!: () => void;
++  const paused = new Promise<void>((resolve) => { entered = resolve; });
++  const proceed = new Promise<void>((resolve) => { release = resolve; });
++  const gated = new Set<object>();
++  let first = true;
++  const observed = db.withPlugin({
++    transformQuery({ node, queryId }) {
++      const text = JSON.stringify(node);
++      if (first && node.kind === "SelectQueryNode" && text.includes('"name":"ai_jobs"') && text.includes('"name":"lease_until"')) {
++        first = false;
++        gated.add(queryId);
++      }
++      return node;
++    },
++    async transformResult({ result, queryId }) {
++      if (gated.has(queryId)) { entered(); await proceed; }
++      return result;
++    },
++  });
++  registerDriver(observed, databaseDriver(db));
++  inheritDatabaseRuntimeScope(db, observed);
++  const runner = createAIRunner(observed);
++  const pumping = runner.pump();
++  let closing: Promise<void> | undefined;
++  try {
++    await paused;
++    closing = runner.close();
++    expect(await Promise.race([
++      closing.then(() => "closed"),
++      new Promise<string>((resolve) => setTimeout(() => resolve("waiting"), 100)),
++    ])).toBe("waiting");
++  } finally {
++    release();
++    await pumping;
++    await (closing ?? runner.close());
++    await db.destroy();
++  }
++}, 10000);
+diff --git a/tests/schema-column-alignment.test.ts b/tests/schema-column-alignment.test.ts
+new file mode 100644
+index 0000000..3c8ce56
+--- /dev/null
++++ b/tests/schema-column-alignment.test.ts
+@@ -0,0 +1,289 @@
++import { afterEach, expect, it } from "vitest";
++import { sql, type Kysely } from "kysely";
++import { openTestDatabase } from "./database.js";
++import { createCurrentStructure } from "@db/create-schema.js";
++import { reconcileSchema } from "@db/schema-reconciliation.js";
++import { databaseDriver, transact } from "@db/transactions.js";
++
++const opened: Kysely<any>[] = [];
++afterEach(async () => {
++  for (const db of opened.splice(0)) await db.destroy();
++});
++const parent = (
++  value: string,
++  optional: string,
++) => `create table alignment_parents (
++  id varchar(36) primary key, value ${value}, optional ${optional},
++  payload text not null check(length(payload)>=0))`;
++const child = `create table alignment_children (id varchar(36) primary key,
++  parent_id varchar(36) not null references alignment_parents(id) on delete cascade,
++  payload text not null)`;
++const index = `create index alignment_parent_value on alignment_parents(value)`;
++async function target(db: Kysely<any>, driver = databaseDriver(db)) {
++  await createCurrentStructure(db, driver);
++  await sql.raw(parent("text default 'target' not null", "text")).execute(db);
++  await sql.raw(child).execute(db);
++  await sql.raw(index).execute(db);
++}
++const policy = { newTables: [], newColumns: [], alignColumns: true };
++async function fixture(value?: string, optional?: string) {
++  const db = await openTestDatabase({ driver: "sqlite", path: ":memory:" });
++  opened.push(db);
++  await sql
++    .raw(
++      parent(
++        value ??
++          (databaseDriver(db) === "postgres"
++            ? "text default 'legacy'"
++            : "text default 'target'"),
++        optional ??
++          (databaseDriver(db) === "postgres"
++            ? "text not null default ''"
++            : "text not null"),
++      ),
++    )
++    .execute(db);
++  await sql.raw(child).execute(db);
++  await sql.raw(index).execute(db);
++  await sql`insert into alignment_parents(id,value,optional,payload)
++    values ('original','保留原值','原有可选值','{"version":1,"text":"\\u0000 保留正文"}')`.execute(
++    db,
++  );
++  await sql`insert into alignment_children(id,parent_id,payload)
++    values ('child','original','权限与引用必须保留')`.execute(db);
++  return db;
++}
++async function align(db: Kysely<any>, failAfter = false) {
++  const run = async (tx: Kysely<any>) => {
++    const result = await reconcileSchema(tx, target, policy);
++    if (failAfter) throw new Error("simulated failure after reconciliation");
++    return result;
++  };
++  return transact(db as any, run);
++}
++async function retained(db: Kysely<any>) {
++  return {
++    parent: await sql`select * from alignment_parents order by id`.execute(db),
++    child: await sql`select * from alignment_children order by id`.execute(db),
++    baseline: await db.selectFrom("schema_baseline").selectAll().execute(),
++  };
++}
++async function column(db: Kysely<any>, name: string) {
++  if (databaseDriver(db) === "sqlite") {
++    const result = (
++      await sql<{
++        name: string;
++        notnull: number;
++        dflt_value: string | null;
++      }>`pragma table_info(alignment_parents)`.execute(db)
++    ).rows.find((r) => r.name === name)!;
++    return { nullable: !result.notnull, defaultValue: result.dflt_value };
++  }
++  return (
++    await sql<{
++      nullable: boolean;
++      defaultValue: string | null;
++    }>`select is_nullable='YES' as nullable,
++    column_default as "defaultValue" from information_schema.columns
++    where table_schema=current_schema() and table_name='alignment_parents' and column_name=${name}`.execute(
++      db,
++    )
++  ).rows[0]!;
++}
++
++it("aligns supported attributes with native ALTER, preserving parent, child, rowid and future defaults", async () => {
++  const db = await fixture();
++  const before = await retained(db);
++  const pages =
++    databaseDriver(db) === "sqlite"
++      ? (
++          await sql`select name,rootpage from sqlite_schema where name like 'alignment_%' order by name`.execute(
++            db,
++          )
++        ).rows
++      : undefined;
++  const rowid =
++    databaseDriver(db) === "sqlite"
++      ? (await sql`select rowid from alignment_parents`.execute(db)).rows
++      : undefined;
++  await align(db);
++  const after = await retained(db);
++  expect(after.parent.rows).toEqual(before.parent.rows);
++  expect(after.child.rows).toEqual(before.child.rows);
++  expect(await column(db, "value")).toMatchObject({ nullable: false });
++  expect(await column(db, "optional")).toEqual({
++    nullable: true,
++    defaultValue: null,
++  });
++  await sql`insert into alignment_parents(id,payload) values ('new','new body')`.execute(
++    db,
++  );
++  expect(
++    (
++      await sql`select value,optional from alignment_parents where id='new'`.execute(
++        db,
++      )
++    ).rows,
++  ).toEqual([{ value: "target", optional: null }]);
++  if (rowid) {
++    expect(
++      (
++        await sql`select name,rootpage from sqlite_schema where name like 'alignment_%' order by name`.execute(
++          db,
++        )
++      ).rows,
++    ).toEqual(pages);
++    expect(
++      (
++        await sql`select rowid from alignment_parents where id='original'`.execute(
++          db,
++        )
++      ).rows,
++    ).toEqual(rowid);
++    expect((await sql`pragma foreign_keys`.execute(db)).rows).toEqual([
++      { foreign_keys: 1 },
++    ]);
++    expect((await sql`pragma foreign_key_check`.execute(db)).rows).toEqual([]);
++    expect(
++      (
++        await sql`select count(*) as n from sqlite_schema where name='alignment_parent_value'`.execute(
++          db,
++        )
++      ).rows,
++    ).toEqual([{ n: 1 }]);
++  }
++  await Promise.all([align(db), align(db)]);
++  expect((await retained(db)).child.rows).toEqual(before.child.rows);
++  await sql`delete from alignment_parents where id='original'`.execute(db);
++  expect(
++    (await sql`select * from alignment_children`.execute(db)).rows,
++  ).toEqual([]);
++});
++
++it("rejects existing NULL before changing defaults or recreating a missing ordinary index", async () => {
++  const db = await fixture();
++  await sql`update alignment_parents set value=null`.execute(db);
++  await sql`drop index alignment_parent_value`.execute(db);
++  const before = await retained(db);
++  await expect(align(db)).rejects.toThrow(/existing NULL/);
++  expect(await retained(db)).toEqual(before);
++  expect(await column(db, "value")).toMatchObject({ nullable: true });
++  if (databaseDriver(db) === "sqlite") {
++    expect(
++      (
++        await sql`select name from sqlite_schema where name='alignment_parent_value'`.execute(
++          db,
++        )
++      ).rows,
++    ).toEqual([]);
++    expect((await sql`pragma foreign_keys`.execute(db)).rows).toEqual([
++      { foreign_keys: 1 },
++    ]);
++  } else
++    expect(
++      (
++        await sql`select 1 from pg_indexes where schemaname=current_schema() and indexname='alignment_parent_value'`.execute(
++          db,
++        )
++      ).rows,
++    ).toEqual([]);
++});
++
++it("rejects a type conversion without applying otherwise allowed attribute changes", async () => {
++  const db = await fixture("varchar(128) default 'legacy'");
++  const before = await retained(db);
++  await expect(align(db)).rejects.toThrow(
++    /column type, default or constraints changed/,
++  );
++  expect(await retained(db)).toEqual(before);
++  expect(await column(db, "optional")).toMatchObject({ nullable: false });
++});
++
++it("rolls back defaults, nullability, indexes and every retained row after a later failure", async () => {
++  const db = await fixture();
++  const before = await retained(db),
++    definition = await column(db, "value");
++  await expect(align(db, true)).rejects.toThrow(/simulated failure/);
++  expect(await retained(db)).toEqual(before);
++  expect(await column(db, "value")).toEqual(definition);
++  await align(db);
++  expect((await retained(db)).parent.rows).toEqual(before.parent.rows);
++});
++
++it.skipIf(!!process.env.DOCA_TEST_POSTGRES)(
++  "rejects unknown SQLite triggers before changing any field",
++  async () => {
++    const db = await fixture();
++    await sql`create trigger alignment_retained_trigger after update on alignment_parents begin select 1; end`.execute(
++      db,
++    );
++    const before = await retained(db);
++    await expect(align(db)).rejects.toThrow(/alignment_retained_trigger/);
++    expect(await retained(db)).toEqual(before);
++    expect(
++      (
++        await sql`select name from sqlite_schema where type='trigger'`.execute(
++          db,
++        )
++      ).rows,
++    ).toEqual([{ name: "alignment_retained_trigger" }]);
++  },
++);
++
++it.skipIf(!!process.env.DOCA_TEST_POSTGRES)(
++  "rejects unsupported SQLite default changes without replacing tables or touching data",
++  async () => {
++    const db = await fixture("text default 'legacy'");
++    const before = await retained(db);
++    const ddl = (
++      await sql`select name,sql from sqlite_schema order by name`.execute(db)
++    ).rows;
++    await expect(align(db)).rejects.toThrow(/SQLite DEFAULT/);
++    expect(await retained(db)).toEqual(before);
++    expect(
++      (await sql`select name,sql from sqlite_schema order by name`.execute(db))
++        .rows,
++    ).toEqual(ddl);
++  },
++);
++
++it.skipIf(!!process.env.DOCA_TEST_POSTGRES)(
++  "keeps foreign-key SET DEFAULT and SET NULL distinct from column defaults and nullability",
++  async () => {
++    const db = await fixture();
++    await sql`drop table alignment_children`.execute(db);
++    await sql`create table alignment_children (id varchar(36) primary key,
++    parent_id varchar(36) references alignment_parents(id) on delete set default not null,
++    payload text not null)`.execute(db);
++    await sql`insert into alignment_children values ('child','original','保留引用')`.execute(
++      db,
++    );
++    const before = await retained(db);
++    async function differentReference(
++      tx: Kysely<any>,
++      driver = databaseDriver(tx),
++    ) {
++      await createCurrentStructure(tx, driver);
++      await sql
++        .raw(parent("text default 'target' not null", "text"))
++        .execute(tx);
++      await sql`create table alignment_children (id varchar(36) primary key,
++      parent_id varchar(36) references alignment_parents(id) on delete set null not null,
++      payload text not null)`.execute(tx);
++      await sql.raw(index).execute(tx);
++    }
++    await expect(
++      transact(db as any, (tx) =>
++        reconcileSchema(tx, differentReference, policy),
++      ),
++    ).rejects.toThrow(/column type, default or constraints changed/);
++    expect(await retained(db)).toEqual(before);
++    expect(
++      (
++        await sql<{
++          on_delete: string;
++        }>`pragma foreign_key_list(alignment_children)`.execute(db)
++      ).rows[0]!.on_delete,
++    ).toBe("SET DEFAULT");
++  },
++);
+diff --git a/tests/schema-reconciliation-postgres.test.ts b/tests/schema-reconciliation-postgres.test.ts
+index d7c1362..c910bf8 100644
+--- a/tests/schema-reconciliation-postgres.test.ts
++++ b/tests/schema-reconciliation-postgres.test.ts
+@@ -2,6 +2,7 @@ import { currentSchemaTables } from "@db/introspection.js";
+ import { expect, it } from "vitest";
+ import { openTestDatabase } from "./database.js";
+ import { createSchema } from "@db/create-schema.js";
++import { openDatabase } from "@db/connection.js";
+ import { sql } from "kysely";
+ 
+ it.skipIf(!process.env.DOCA_TEST_POSTGRES)(
+@@ -120,27 +121,135 @@ it.skipIf(!process.env.DOCA_TEST_POSTGRES)(
+ );
+ 
+ it.skipIf(!process.env.DOCA_TEST_POSTGRES)(
+-  "still rejects changes to existing PostgreSQL column nullability",
++  "aligns existing PostgreSQL column nullability after validating old rows",
+   async () => {
+     const db = await openTestDatabase({ driver: "sqlite", path: ":memory:" });
+     try {
+       await sql`alter table file_folder_share_links alter column revision drop not null`.execute(
+         db,
+       );
+-      await expect(createSchema(db)).rejects.toMatchObject({
+-        changes: expect.arrayContaining([
+-          expect.objectContaining({
+-            kind: "review",
+-            table: "file_folder_share_links",
+-            column: "revision",
+-            reason: "column type, default or constraints changed",
+-          }),
+-        ]),
+-      });
++      await createSchema(db);
+       const column = (await currentSchemaTables(db))
+         .find((table) => table.name === "file_folder_share_links")!
+         .columns.find((column) => column.name === "revision")!;
+-      expect(column.isNullable).toBe(true);
++      expect(column.isNullable).toBe(false);
++    } finally {
++      await db.destroy();
++    }
++  },
++);
++
++it.skipIf(!process.env.DOCA_TEST_POSTGRES)(
++  "stores candidates, widens old PostgreSQL purpose lengths, and rejects shrinking without partial writes",
++  async () => {
++    const db = await openTestDatabase({ driver: "sqlite", path: ":memory:" });
++    const width = async () =>
++      (
++        await sql<{ width: number }>`select character_maximum_length as width
++        from information_schema.columns where table_schema=current_schema()
++        and table_name='assets' and column_name='purpose'`.execute(db)
++      ).rows[0]!.width;
++    try {
++      expect(await width()).toBe(32);
++      const sqlite = await openDatabase({ driver: "sqlite", path: ":memory:" });
++      try {
++        await createSchema(sqlite);
++        const ddl = await sql<{
++          sql: string;
++        }>`select sql from sqlite_schema where name='assets'`.execute(sqlite);
++        expect(ddl.rows[0]!.sql).toContain('"purpose" varchar(16)');
++      } finally {
++        await sqlite.destroy();
++      }
++      const now = new Date().toISOString();
++      await db
++        .insertInto("users")
++        .values({
++          id: "image-owner",
++          login: "image-owner",
++          display_name: "Retained owner",
++          password_hash: "test-only",
++          admin: 0,
++          status: "active",
++          created_at: now,
++        })
++        .execute();
++      await db
++        .insertInto("storage_profiles")
++        .values({ id: "test-images", active: 0, created_at: now })
++        .execute();
++      await db
++        .insertInto("assets")
++        .values({
++          id: "candidate",
++          owner_id: "image-owner",
++          purpose: "ai_image_candidate",
++          profile_id: "test-images",
++          object_key: "original.png",
++          filename: "original.png",
++          mime: "image/png",
++          size: 42,
++          created_at: now,
++        })
++        .execute();
++      const saved = await db.selectFrom("assets").selectAll().execute();
++      await Promise.all([createSchema(db), createSchema(db)]);
++      await createSchema(db);
++      expect(await db.selectFrom("assets").selectAll().execute()).toEqual(
++        saved,
++      );
++      expect(await width()).toBe(32);
++
++      // A synthetic old-width fixture supplements the actual released-version QA.
++      await db.updateTable("assets").set({ purpose: "document" }).execute();
++      await sql`alter table assets alter column purpose type varchar(16)`.execute(
++        db,
++      );
++      await sql`drop index assets_resource`.execute(db);
++      const oldRows = await db.selectFrom("assets").selectAll().execute();
++      await Promise.all([createSchema(db), createSchema(db)]);
++      expect(await width()).toBe(32);
++      expect(await db.selectFrom("assets").selectAll().execute()).toEqual(
++        oldRows,
++      );
++      await sql`alter table assets alter column purpose type varchar(64)`.execute(
++        db,
++      );
++      await sql`drop index assets_resource`.execute(db);
++      const retained = await db.selectFrom("assets").selectAll().execute();
++      const baseline = await db
++        .selectFrom("schema_baseline")
++        .selectAll()
++        .execute();
++      for (const result of await Promise.allSettled([
++        createSchema(db),
++        createSchema(db),
++      ])) {
++        expect(result.status).toBe("rejected");
++        if (result.status === "rejected")
++          expect(result.reason).toMatchObject({
++            changes: expect.arrayContaining([
++              expect.objectContaining({
++                kind: "review",
++                table: "assets",
++                column: "purpose",
++              }),
++            ]),
++          });
++      }
++      expect(await width()).toBe(64);
++      expect(await db.selectFrom("assets").selectAll().execute()).toEqual(
++        retained,
++      );
++      expect(
++        await db.selectFrom("schema_baseline").selectAll().execute(),
++      ).toEqual(baseline);
++      expect(
++        (
++          await sql`select 1 from pg_indexes where schemaname=current_schema()
++        and indexname='assets_resource'`.execute(db)
++        ).rows,
++      ).toEqual([]);
+     } finally {
+       await db.destroy();
+     }
+diff --git a/tests/schema-reconciliation.test.ts b/tests/schema-reconciliation.test.ts
+index 1a727ce..2b49dd9 100644
+--- a/tests/schema-reconciliation.test.ts
++++ b/tests/schema-reconciliation.test.ts
+@@ -156,7 +156,7 @@ it("reports destructive differences before applying even safe additions", async
+     check.close();
+   }
+ });
+-it("requires review for changed defaults", async () => {
++it("rejects unsupported SQLite default changes while preserving historical field values", async () => {
+   const path = await oldDatabase(),
+     raw = new Sqlite(path);
+   raw.exec(
+@@ -164,7 +164,7 @@ it("requires review for changed defaults", async () => {
+   );
+   raw.close();
+   await expect(openDatabase({ driver: "sqlite", path })).rejects.toThrow(
+-    /column type, default or constraints changed/,
++    /SQLite DEFAULT/,
+   );
+   const check = new Sqlite(path);
+   try {
