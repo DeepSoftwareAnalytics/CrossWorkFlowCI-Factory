@@ -66,8 +66,13 @@ for fp in glob.glob(f"{b}/image-build*-status.json"):
             act |= set(doc.get("active", []))
     except Exception: pass
 p_ready = p_unstaged = 0
+brk = set()
+try: brk = {str(x).casefold() for x in json.load(open(f"{b}/blocked-repos.json")).get("block", [])}
+except Exception: pass
 try:
     for r in json.load(open(f"{b}/salvage_build_ready.json")):
+        if r.get("repository", "").casefold() in brk:
+            continue
         d = f"{b}/builds/{r['repository'].replace('/', '__')}/{r['wrong']}..{r['right']}"
         if os.path.exists(d + "/workflow-build/status.json"):
             continue
