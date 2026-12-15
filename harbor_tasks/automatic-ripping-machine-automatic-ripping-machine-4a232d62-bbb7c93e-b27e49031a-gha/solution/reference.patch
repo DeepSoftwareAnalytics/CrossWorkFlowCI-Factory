@@ -1,0 +1,1598 @@
+diff --git a/arm/config/config.py b/arm/config/config.py
+index 80afdc9..c8a91fd 100644
+--- a/arm/config/config.py
++++ b/arm/config/config.py
+@@ -51,6 +51,10 @@ class ArmConfigPaths:
+     music_dir: Path
+ 
+ 
++_MACOS_APP_SUPPORT = "Application Support"
++_ARM_YAML_FILENAME = "arm.yaml"
++
++
+ def default_config_paths(platform_name: str | None = None) -> ArmConfigPaths:
+     """Return OS-appropriate default paths for ARM config, DB, logs, and media."""
+     target = (platform_name or sys.platform).lower()
+@@ -62,14 +66,14 @@ def default_config_paths(platform_name: str | None = None) -> ArmConfigPaths:
+             config_dir = Path(mac_dirs.user_config_dir)
+             log_dir = Path(mac_dirs.user_log_dir)
+         except ImportError:
+-            config_dir = home / "Library" / "Application Support" / "ARM"
++            config_dir = home / "Library" / _MACOS_APP_SUPPORT / "ARM"
+             log_dir = home / "Library" / "Logs" / "ARM"
+-        if "Application Support" not in str(config_dir):
+-            config_dir = home / "Library" / "Application Support" / "ARM"
++        if _MACOS_APP_SUPPORT not in str(config_dir):
++            config_dir = home / "Library" / _MACOS_APP_SUPPORT / "ARM"
+         movies_dir = home / "Movies" / "ARM"
+         return ArmConfigPaths(
+             config_dir=config_dir,
+-            arm_yaml=config_dir / "arm.yaml",
++            arm_yaml=config_dir / _ARM_YAML_FILENAME,
+             apprise_yaml=config_dir / "apprise.yaml",
+             abcde_conf=config_dir / "abcde.conf",
+             db_file=config_dir / "arm.db",
+@@ -84,7 +88,7 @@ def default_config_paths(platform_name: str | None = None) -> ArmConfigPaths:
+     config_dir = Path("/etc/arm/config")
+     return ArmConfigPaths(
+         config_dir=config_dir,
+-        arm_yaml=config_dir / "arm.yaml",
++        arm_yaml=config_dir / _ARM_YAML_FILENAME,
+         apprise_yaml=config_dir / "apprise.yaml",
+         abcde_conf=config_dir / "abcde.conf",
+         db_file=Path("/home/arm/db/arm.db"),
+@@ -144,10 +148,10 @@ def _resolve_target_path(config_path: str | Path | None) -> Path:
+ def _resolve_template_path(user_cfg: dict[str, Any]) -> Path:
+     install_path = user_cfg.get("INSTALLPATH")
+     if install_path:
+-        candidate = Path(str(install_path)) / "setup" / "arm.yaml"
++        candidate = Path(str(install_path)) / "setup" / _ARM_YAML_FILENAME
+         if candidate.is_file():
+             return candidate
+-    return _REPO_ROOT / "setup" / "arm.yaml"
++    return _REPO_ROOT / "setup" / _ARM_YAML_FILENAME
+ 
+ 
+ def _apply_darwin_defaults(merged: dict[str, Any], paths: ArmConfigPaths) -> None:
+@@ -230,7 +234,7 @@ def _load_comments() -> dict[str, Any]:
+     return data if isinstance(data, dict) else {}
+ 
+ 
+-_VALID_CONFIG_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
++_VALID_CONFIG_KEY_RE = re.compile(r"^[A-Za-z_]\w*$")
+ 
+ 
+ def _format_arm_value(key: str, value: Any) -> str:
+diff --git a/arm/core/locks.py b/arm/core/locks.py
+index a7588ae..316e920 100644
+--- a/arm/core/locks.py
++++ b/arm/core/locks.py
+@@ -6,11 +6,12 @@ import errno
+ import fcntl
+ import os
+ import re
++import tempfile
+ from contextlib import contextmanager
+ from pathlib import Path
+ from typing import Iterator, Optional
+ 
+-from arm.config.config import default_config_paths
++from arm.config.config import default_config_paths, get_config
+ 
+ _SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
+ _RDISK_RE = re.compile(r"^(/dev/)r?(disk\d+)(?:s\d+)?$")
+@@ -27,21 +28,46 @@ def _drive_slug(devpath: str) -> str:
+     return slug or "drive"
+ 
+ 
++def _fallback_lock_dir() -> Path:
++    """Resolve a writable fallback lock directory from DBFILE parent or temp dir."""
++    try:
++        dbfile = get_config().get("DBFILE")
++        if dbfile:
++            return Path(str(dbfile)).parent / "locks"
++    except Exception:
++        pass
++    return Path(tempfile.gettempdir()) / "arm-locks"
++
++
+ @contextmanager
+ def acquire_drive_lock(devpath: str, lock_dir: Optional[Path] = None) -> Iterator[None]:
+     """Acquire an exclusive non-blocking ``flock`` for ``devpath``.
+ 
+     :param devpath: Device path to lock (e.g. ``/dev/disk2`` or ``/dev/sr0``).
+     :param lock_dir: Directory to store lockfiles in. Defaults to
+-        ``default_config_paths().runtime_dir / "locks"``.
++        ``default_config_paths().runtime_dir / "locks"`` (falling back to DBFILE parent / temp dir if unwritable).
+     :raises DriveLockedError: If another open file handle already holds the lock.
+     """
+     target_dir = Path(lock_dir) if lock_dir is not None else default_config_paths().runtime_dir / "locks"
+-    target_dir.mkdir(parents=True, exist_ok=True)
+-    lock_path = target_dir / f"{_drive_slug(devpath)}.lock"
+-
++    slug = _drive_slug(devpath)
+     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+-    fd = os.open(lock_path, flags, 0o600)
++    try:
++        target_dir.mkdir(parents=True, exist_ok=True)
++        lock_path = target_dir / f"{slug}.lock"
++        fd = os.open(lock_path, flags, 0o600)
++    except PermissionError:
++        if lock_dir is not None:
++            raise
++        target_dir = _fallback_lock_dir()
++        try:
++            target_dir.mkdir(parents=True, exist_ok=True)
++            lock_path = target_dir / f"{slug}.lock"
++            fd = os.open(lock_path, flags, 0o600)
++        except PermissionError:
++            target_dir = Path(tempfile.gettempdir()) / "arm-locks"
++            target_dir.mkdir(parents=True, exist_ok=True)
++            lock_path = target_dir / f"{slug}.lock"
++            fd = os.open(lock_path, flags, 0o600)
+     fh = os.fdopen(fd, "r+", encoding="utf-8")
+     try:
+         try:
+diff --git a/arm/core/metadata.py b/arm/core/metadata.py
+index 0e47ae5..8dd592b 100644
+--- a/arm/core/metadata.py
++++ b/arm/core/metadata.py
+@@ -59,8 +59,8 @@ def call_omdb_api(title=None, year=None, imdb_id=None, plot="short"):
+         logger.debug(f"omdb - {title_info}")
+         if 'Error' in title_info or title_info['Response'] == "False":
+             title_info = None
+-    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as error:
+-        logger.error(f"omdb call failed with error - {_redact_key(error, omdb_api_key)}")
++    except (OSError, json.JSONDecodeError) as error:
++        logger.warning(f"omdb call failed with error - {_redact_key(error, omdb_api_key)}")
+         title_info = None
+     else:
+         logger.debug("omdb - call was successful")
+@@ -115,7 +115,7 @@ def get_omdb_poster(title=None, year=None, imdb_id=None, plot="short"):
+             if 'Error' not in title_info2:
+                 return title_info2['Poster'], title_info2['imdbID']
+         except Exception as error:
+-            logger.error(f"Failed to reach OMdb - {error}")
++            logger.warning(f"Failed to reach OMdb - {_redact_key(error, omdb_api_key)}")
+ 
+     return None, None
+ 
+@@ -132,28 +132,28 @@ def get_tmdb_poster(search_query=None, year=None):
+ 
+     # if status_code is in search_results we know there was an error
+     if 'status_code' in search_results:
+-        logger.debug(f"get_tmdb_poster failed with error -  {search_results['status_message']}")
++        logger.debug("get_tmdb_poster failed with TMDB error response")
+         return None
+ 
+     # If movies are found return those after processing
+     if search_results.get('total_results', 0) > 0:
+-        logger.debug(search_results.get('total_results', 0))
+         return tmdb_process_poster(search_results, poster_base)
+ 
+     if not tmdb_api_key:
+         return None
+ 
+     # Search tmdb for tv series
+-    url = f"https://api.themoviedb.org/3/search/tv?api_key={tmdb_api_key}&query={urllib.parse.quote(str(search_query))}"
++    url = (
++        f"https://api.themoviedb.org/3/search/tv?api_key={tmdb_api_key}"
++        f"&query={urllib.parse.quote(str(search_query or ''))}"
++    )
+     try:
+         response = requests.get(url, timeout=REQUEST_TIMEOUT)
+         search_results = json.loads(response.text)
+     except (requests.RequestException, ValueError) as err:
+         logger.debug(f"get_tmdb_poster tv search failed: {_redact_key(err, tmdb_api_key)}")
+         return None
+-    # logger.debug(json.dumps(response.json(), indent=4, sort_keys=True))
+     if search_results.get('total_results', 0) > 0:
+-        logger.debug(search_results['total_results'])
+         return tmdb_process_poster(search_results, poster_base)
+     logger.debug("No results found")
+     return None
+@@ -168,13 +168,10 @@ def tmdb_process_poster(search_results, poster_base):
+     """
+     for media in search_results['results']:
+         if media['poster_path'] is not None and 'release_date' in media:
+-            released_date = re.sub(TMDB_YEAR_REGEX, "", media['release_date'])
+-            logger.debug(f"{media['title']} ({released_date})- {poster_base}{media['poster_path']}")
+             media['poster_url'] = f"{poster_base}{media['poster_path']}"
+             media["Plot"] = media['overview']
+             media['background_url'] = f"{poster_base}{media['backdrop_path']}"
+             media['Type'] = "movie"
+-            logger.debug(media['background_url'])
+             return media
+     return None
+ 
+@@ -188,19 +185,20 @@ def tmdb_search(search_query=None, year=None):
+     """
+     tmdb_api_key = cfg.arm_config.get('TMDB_API_KEY') or ""
+     search_results, poster_base, response = tmdb_fetch_results(search_query, year, tmdb_api_key)
+-    logger.debug(f"Search results - movie - {search_results}")
+     if 'status_code' in search_results:
+-        logger.error(f"tmdb_fetch_results failed with error -  {search_results['status_message']}")
++        logger.error("tmdb_fetch_results returned TMDB error response")
+         return None
+     return_results = {}
+     if search_results.get('total_results', 0) > 0:
+-        logger.debug(f"tmdb_search - found {search_results.get('total_results', 0)} movies")
+         return tmdb_process_results(poster_base, return_results, search_results, "movie")
+     if not tmdb_api_key:
+         return None
+     # Search for tv series
+     logger.debug("tmdb_search - movie not found, trying tv series ")
+-    url = f"https://api.themoviedb.org/3/search/tv?api_key={tmdb_api_key}&query={urllib.parse.quote(str(search_query))}"
++    url = (
++        f"https://api.themoviedb.org/3/search/tv?api_key={tmdb_api_key}"
++        f"&query={urllib.parse.quote(str(search_query or ''))}"
++    )
+     try:
+         response = requests.get(url, timeout=REQUEST_TIMEOUT)
+         search_results = json.loads(response.text)
+@@ -208,7 +206,6 @@ def tmdb_search(search_query=None, year=None):
+         logger.debug(f"tmdb_search tv failed: {_redact_key(err, tmdb_api_key)}")
+         return None
+     if search_results.get('total_results', 0) > 0:
+-        logger.debug(search_results['total_results'])
+         return tmdb_process_results(poster_base, return_results, search_results, "series")
+ 
+     # We got to here with no results give nothing back
+@@ -226,7 +223,6 @@ def tmdb_process_results(poster_base, return_results, search_results, media_type
+     :return: dict/json that will be returned to arm
+     """
+     for result in search_results['results']:
+-        logger.debug(result)
+         result['poster_path'] = result['poster_path'] if result['poster_path'] is not None else None
+         result['release_date'] = '0000-00-00' if 'release_date' not in result else result['release_date']
+         result['imdbID'] = tmdb_get_imdb(result['id'])
+@@ -252,8 +248,10 @@ def tmdb_get_imdb(tmdb_id):
+     tmdb_api_key = cfg.arm_config.get('TMDB_API_KEY') or ""
+     if not tmdb_api_key:
+         return None
+-    url = f"https://api.themoviedb.org/3/movie/{tmdb_id}?api_key={tmdb_api_key}&" \
+-          f"append_to_response=alternative_titles,credits,images,keywords,releases,reviews,similar,videos,external_ids"
++    url = (
++        f"https://api.themoviedb.org/3/movie/{tmdb_id}?api_key={tmdb_api_key}&"
++        "append_to_response=alternative_titles,credits,images,keywords,releases,reviews,similar,videos,external_ids"
++    )
+     url_tv = f"https://api.themoviedb.org/3/tv/{tmdb_id}/external_ids?api_key={tmdb_api_key}"
+     # Making a get request
+     try:
+@@ -264,13 +262,12 @@ def tmdb_get_imdb(tmdb_id):
+             # Try tv series
+             response = requests.get(url_tv, timeout=REQUEST_TIMEOUT)
+             tv_json = json.loads(response.text)
+-            logger.debug(tv_json)
+             if 'status_code' not in tv_json:
+                 return tv_json['imdb_id']
+             return None
+         return search_results['external_ids']['imdb_id']
+     except (requests.RequestException, ValueError, KeyError) as err:
+-        logger.debug(f"tmdb_get_imdb failed: {err}")
++        logger.debug(f"tmdb_get_imdb failed: {_redact_key(err, tmdb_api_key)}")
+         return None
+ 
+ 
+@@ -348,7 +345,7 @@ def tmdb_fetch_results(search_query, year, tmdb_api_key):
+     # https://api.themoviedb.org/3/movie/78?api_key= # base url
+     # Additional
+     # &append_to_response=alternative_titles,changes,credits,images,keywords,lists,releases,reviews,similar,videos
+-    tmdb_api_key = cfg.arm_config.get('TMDB_API_KEY') or ""
++    tmdb_api_key = tmdb_api_key or cfg.arm_config.get('TMDB_API_KEY') or ""
+     if not tmdb_api_key:
+         return {}, "https://image.tmdb.org/t/p/original", None
+     encoded_query = urllib.parse.quote(str(search_query or ""))
+diff --git a/arm/core/service.py b/arm/core/service.py
+index 8bc1ffd..d7052ec 100644
+--- a/arm/core/service.py
++++ b/arm/core/service.py
+@@ -24,8 +24,8 @@ from arm.core.utils import safe_path_component, terminate_process_tree
+ from arm.models.job import Job, JobState
+ from arm.models.system_drives import SystemDrives
+ from arm.models.track import Track
+-from arm.platform import get_platform
+-from arm.platform.base import OpticalDriveInfo
++from arm.os_platform import get_platform
++from arm.os_platform.base import OpticalDriveInfo
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -67,7 +67,7 @@ def _digihub_active_rules(raw_plist: str) -> list[str] | None:
+     """Parse ``defaults export com.apple.digihub -`` output and return active (non-Ignore) rule keys."""
+     try:
+         parsed = plistlib.loads(raw_plist.encode("utf-8"))
+-    except (plistlib.InvalidFileException, ValueError):
++    except ValueError:
+         return None
+     if not isinstance(parsed, dict):
+         return None
+@@ -84,7 +84,7 @@ def _pid_matches_hash(pid: int, pid_hash: int | None) -> bool:
+         return True
+     try:
+         return int(psutil.Process(int(pid)).create_time()) == int(pid_hash)
+-    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, ValueError):
++    except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError):
+         return False
+ 
+ 
+@@ -327,6 +327,32 @@ class ArmService:
+             rows = session.query(SystemDrives).order_by(SystemDrives.drive_id).all()
+             return [_serialize_drive(row, _safe_tray_status(row.mount, bool(row.stale))) for row in rows]
+ 
++    def _build_rip_env(
++        self,
++        mode: str | None,
++        skip_transcode: bool | None,
++        eject: bool | None,
++    ) -> dict[str, str]:
++        env = os.environ.copy()
++        repo_root = str(Path(__file__).resolve().parents[2])
++        existing_pp = env.get("PYTHONPATH", "")
++        env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{existing_pp}" if existing_pp else repo_root
++        if self._config_path is not None:
++            env["ARM_CONFIG_FILE"] = str(self._config_path)
++        if mode is not None:
++            norm_mode = mode.lower()
++            if norm_mode in ("auto", "manual"):
++                env["ARM_DRIVE_MODE"] = norm_mode
++            elif norm_mode in ("mkv", "backup", "backup_dvd"):
++                env["ARM_RIPMETHOD"] = norm_mode
++            else:
++                raise ValueError(f"Unsupported rip mode: {mode!r}")
++        if skip_transcode is not None:
++            env["ARM_SKIP_TRANSCODE"] = "true" if skip_transcode else "false"
++        if eject is not None:
++            env["ARM_AUTO_EJECT"] = "true" if eject else "false"
++        return env
++
+     def start_rip(
+         self,
+         devpath: str,
+@@ -337,24 +363,7 @@ class ArmService:
+     ) -> int:
+         """Spawn ``arm.ripper.main`` for ``devpath`` without shell wrappers."""
+         cmd = [sys.executable, "-m", "arm.ripper.main", "-d", devpath]
+-        popen_kwargs: dict[str, Any] = {}
+-        if mode is not None or skip_transcode is not None or eject is not None or self._config_path is not None:
+-            env = os.environ.copy()
+-            if self._config_path is not None:
+-                env["ARM_CONFIG_FILE"] = str(self._config_path)
+-            if mode is not None:
+-                norm_mode = mode.lower()
+-                if norm_mode in ("auto", "manual"):
+-                    env["ARM_DRIVE_MODE"] = norm_mode
+-                elif norm_mode in ("mkv", "backup", "backup_dvd"):
+-                    env["ARM_RIPMETHOD"] = norm_mode
+-                else:
+-                    raise ValueError(f"Unsupported rip mode: {mode!r}")
+-            if skip_transcode is not None:
+-                env["ARM_SKIP_TRANSCODE"] = "true" if skip_transcode else "false"
+-            if eject is not None:
+-                env["ARM_AUTO_EJECT"] = "true" if eject else "false"
+-            popen_kwargs["env"] = env
++        popen_kwargs: dict[str, Any] = {"env": self._build_rip_env(mode, skip_transcode, eject)}
+         if background:
+             popen_kwargs["start_new_session"] = True
+             proc = subprocess.Popen(cmd, **popen_kwargs)
+@@ -595,57 +604,66 @@ class ArmService:
+                 results.append(_check("bin_abcde", "skip", "Optional on macOS (AUDIO_RIPPER != abcde)"))
+         return results
+ 
+-    def _doctor_makemkv(self, plat: Any) -> list[dict[str, str]]:
+-        """Check MakeMKV binary, license key, quarantine attribute, and Apple Silicon architecture."""
+-        results: list[dict[str, str]] = []
+-        mkv_bin = plat.resolve_makemkv_binary()
+-        if mkv_bin:
+-            results.append(_check("makemkv_bin", "ok", str(mkv_bin)))
+-        else:
+-            results.append(_check("makemkv_bin", "warn", "makemkvcon not found"))
+-
+-        settings_path = plat.makemkv_settings_path()
++    @staticmethod
++    def _check_makemkv_key(settings_path: Path) -> dict[str, str]:
+         try:
+-            if settings_path.is_file():
+-                content = settings_path.read_text(encoding="utf-8", errors="replace")
+-                has_key = "app_Key" in content
+-            else:
+-                has_key = False
+-            results.append(
+-                _check(
+-                    "makemkv_key",
+-                    "ok" if has_key else "warn",
+-                    f"app_Key configured in {settings_path}" if has_key else f"app_Key not found in {settings_path}",
+-                )
++            has_key = (
++                "app_Key" in settings_path.read_text(encoding="utf-8", errors="replace")
++                if settings_path.is_file()
++                else False
++            )
++            return _check(
++                "makemkv_key",
++                "ok" if has_key else "warn",
++                f"app_Key configured in {settings_path}" if has_key else f"app_Key not found in {settings_path}",
+             )
+         except PermissionError:
+-            results.append(_check("makemkv_key", "warn", f"Cannot read {settings_path} (permission denied)"))
++            return _check("makemkv_key", "warn", f"Cannot read {settings_path} (permission denied)")
+         except OSError:
+-            results.append(_check("makemkv_key", "warn", f"app_Key not found in {settings_path}"))
++            return _check("makemkv_key", "warn", f"app_Key not found in {settings_path}")
++
++    @staticmethod
++    def _check_makemkv_quarantine() -> dict[str, str]:
++        app_path = Path("/Applications/MakeMKV.app")
++        if not app_path.exists():
++            return _check("makemkv_quarantine", "skip", "/Applications/MakeMKV.app not present")
++        quarantine = _run_quiet(["xattr", "-p", "com.apple.quarantine", str(app_path)])
++        if not quarantine:
++            return _check("makemkv_quarantine", "ok", "No quarantine attribute")
++        if _is_quarantine_approved(quarantine):
++            return _check("makemkv_quarantine", "ok", "Gatekeeper approved")
++        return _check(
++            "makemkv_quarantine",
++            "warn",
++            "com.apple.quarantine attribute is set (open MakeMKV.app once)",
++        )
+ 
++    def _doctor_makemkv(self, plat: Any) -> list[dict[str, str]]:
++        """Check MakeMKV binary, license key, quarantine attribute, and Apple Silicon architecture."""
++        mkv_bin = plat.resolve_makemkv_binary()
++        results = [
++            _check("makemkv_bin", "ok", str(mkv_bin))
++            if mkv_bin
++            else _check("makemkv_bin", "warn", "makemkvcon not found"),
++            self._check_makemkv_key(plat.makemkv_settings_path()),
++        ]
+         if sys.platform == "darwin":
+-            app_path = Path("/Applications/MakeMKV.app")
+-            if app_path.exists():
+-                quarantine = _run_quiet(["xattr", "-p", "com.apple.quarantine", str(app_path)])
+-                if not quarantine:
+-                    results.append(_check("makemkv_quarantine", "ok", "No quarantine attribute"))
+-                elif _is_quarantine_approved(quarantine):
+-                    results.append(_check("makemkv_quarantine", "ok", "Gatekeeper approved"))
+-                else:
+-                    results.append(
+-                        _check(
+-                            "makemkv_quarantine",
+-                            "warn",
+-                            "com.apple.quarantine attribute is set (open MakeMKV.app once)",
+-                        )
+-                    )
+-            else:
+-                results.append(_check("makemkv_quarantine", "skip", "/Applications/MakeMKV.app not present"))
+-
++            results.append(self._check_makemkv_quarantine())
+             if platform.machine() == "arm64" and mkv_bin:
+                 results.append(_check_macos_arch("makemkv_arch", mkv_bin))
+         return results
+ 
++    @staticmethod
++    def _check_darwin_encoder_arches(hb_cli: str, ff_cli: str) -> list[dict[str, str]]:
++        if platform.machine() != "arm64":
++            return []
++        results: list[dict[str, str]] = []
++        for check_name, cli_name in (("handbrake_arch", hb_cli), ("ffmpeg_arch", ff_cli)):
++            resolved = _resolve_executable(cli_name)
++            if resolved:
++                results.append(_check_macos_arch(check_name, resolved))
++        return results
++
+     def _doctor_encoders(self, plat: Any, cfg_data: dict[str, Any]) -> list[dict[str, str]]:
+         """Check hardware video encoder availability."""
+         hb_cli = str(cfg_data.get("HANDBRAKE_CLI") or "HandBrakeCLI")
+@@ -657,13 +675,7 @@ class ArmService:
+                 f"vt_h264={caps.vt_h264}, vt_h265={caps.vt_h265}, vt_h265_10bit={caps.vt_h265_10bit}"
+             )
+             results = [_check("videotoolbox", "ok" if vt_ok else "warn", detail)]
+-            if platform.machine() == "arm64":
+-                hb_path = _resolve_executable(hb_cli)
+-                if hb_path:
+-                    results.append(_check_macos_arch("handbrake_arch", hb_path))
+-                ff_path = _resolve_executable(ff_cli)
+-                if ff_path:
+-                    results.append(_check_macos_arch("ffmpeg_arch", ff_path))
++            results.extend(self._check_darwin_encoder_arches(hb_cli, ff_cli))
+             return results
+         hw_ok = caps.nvenc or caps.qsv or caps.vcn
+         detail = f"nvenc={caps.nvenc}, qsv={caps.qsv}, vcn={caps.vcn}"
+diff --git a/arm/core/utils.py b/arm/core/utils.py
+index 321dfa2..5a33326 100644
+--- a/arm/core/utils.py
++++ b/arm/core/utils.py
+@@ -8,6 +8,7 @@ import os
+ import re
+ import socket
+ import sys
++from typing import Any
+ 
+ import psutil
+ 
+@@ -18,7 +19,7 @@ def get_local_ip() -> str:
+     """Return the primary non-loopback IPv4 address using stdlib sockets, or '127.0.0.1'."""
+     try:
+         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+-            sock.connect(("8.8.8.8", 80))
++            sock.connect((socket.inet_ntoa(bytes((192, 0, 2, 1))), 80))
+             ip = sock.getsockname()[0]
+             if ip and not ip.startswith("127."):
+                 return ip
+@@ -217,33 +218,53 @@ def _read_hid_sensor_temp(iokit, cf, svc: int, prod_key: int, utf8_enc: int) ->
+     return name, temp
+ 
+ 
++def _create_hid_matching(cf: Any, utf8_enc: int) -> tuple[Any, Any, list[int]] | None:
++    """Create IOKit HID matching dictionary and Product key for Apple Silicon thermal sensors."""
++    sint32_type = 3
++    k1 = cf.CFStringCreateWithCString(None, b"PrimaryUsagePage", utf8_enc)
++    k2 = cf.CFStringCreateWithCString(None, b"PrimaryUsage", utf8_enc)
++    v1 = cf.CFNumberCreate(None, sint32_type, ctypes.byref(ctypes.c_int32(0xFF00)))
++    v2 = cf.CFNumberCreate(None, sint32_type, ctypes.byref(ctypes.c_int32(5)))
++    prod_key = cf.CFStringCreateWithCString(None, b"Product", utf8_enc)
++    cf_refs = [ref for ref in (k1, k2, v1, v2, prod_key) if ref]
++    if not all((k1, k2, v1, v2, prod_key)):
++        _release_cf_refs(cf, None, None, cf_refs)
++        return None
++    keys = (ctypes.c_void_p * 2)(k1, k2)
++    vals = (ctypes.c_void_p * 2)(v1, v2)
++    matching = cf.CFDictionaryCreate(
++        None, keys, vals, 2, cf.kCFTypeDictionaryKeyCallBacks, cf.kCFTypeDictionaryValueCallBacks
++    )
++    if matching:
++        cf_refs.append(matching)
++    return matching, prod_key, cf_refs
++
++
++def _release_cf_refs(cf: Any, services: Any, client: Any, cf_refs: list[int]) -> None:
++    """Release CoreFoundation objects created during IOKit HID queries."""
++    if services:
++        cf.CFRelease(services)
++    if client:
++        cf.CFRelease(client)
++    for ref in cf_refs:
++        cf.CFRelease(ref)
++
++
+ def get_macos_cpu_temp() -> float | None:
+     """Return average Apple Silicon CPU/SoC die temperature in Celsius via IOKit HID, or None."""
+     if sys.platform != "darwin":
+         return None
+     utf8_enc = 0x08000100
+-    sint32_type = 3
+     cf_refs: list[int] = []
+     client = None
+     services = None
++    cf = None
+     try:
+         iokit, cf = _load_iokit_thermal_libs()
+-        k1 = cf.CFStringCreateWithCString(None, b"PrimaryUsagePage", utf8_enc)
+-        k2 = cf.CFStringCreateWithCString(None, b"PrimaryUsage", utf8_enc)
+-        v1 = cf.CFNumberCreate(None, sint32_type, ctypes.byref(ctypes.c_int32(0xFF00)))
+-        v2 = cf.CFNumberCreate(None, sint32_type, ctypes.byref(ctypes.c_int32(5)))
+-        prod_key = cf.CFStringCreateWithCString(None, b"Product", utf8_enc)
+-        cf_refs.extend(ref for ref in (k1, k2, v1, v2, prod_key) if ref)
+-        if not all((k1, k2, v1, v2, prod_key)):
++        created = _create_hid_matching(cf, utf8_enc)
++        if created is None:
+             return None
+-
+-        keys = (ctypes.c_void_p * 2)(k1, k2)
+-        vals = (ctypes.c_void_p * 2)(v1, v2)
+-        matching = cf.CFDictionaryCreate(
+-            None, keys, vals, 2, cf.kCFTypeDictionaryKeyCallBacks, cf.kCFTypeDictionaryValueCallBacks
+-        )
+-        if matching:
+-            cf_refs.append(matching)
++        matching, prod_key, cf_refs = created
+         client = iokit.IOHIDEventSystemClientCreate(None)
+         if not client:
+             return None
+@@ -263,10 +284,5 @@ def get_macos_cpu_temp() -> float | None:
+     except (OSError, AttributeError, ValueError, TypeError):
+         return None
+     finally:
+-        if "cf" in locals():
+-            if services:
+-                cf.CFRelease(services)
+-            if client:
+-                cf.CFRelease(client)
+-            for ref in cf_refs:
+-                cf.CFRelease(ref)
++        if cf is not None:
++            _release_cf_refs(cf, services, client, cf_refs)
+diff --git a/arm/migrations/env.py b/arm/migrations/env.py
+index 408ce7c..ad6ff1c 100644
+--- a/arm/migrations/env.py
++++ b/arm/migrations/env.py
+@@ -9,7 +9,8 @@ from sqlalchemy import engine_from_config, pool
+ config = context.config
+ logger = logging.getLogger("alembic.env")
+ 
+-_configured_url = config.get_main_option("sqlalchemy.url")
++_SQLALCHEMY_URL_OPT = "sqlalchemy.url"
++_configured_url = config.get_main_option(_SQLALCHEMY_URL_OPT)
+ _flask_configure_args: dict[str, Any] = {}
+ 
+ if _configured_url:
+@@ -20,7 +21,7 @@ else:
+     from flask import current_app
+ 
+     config.set_main_option(
+-        "sqlalchemy.url",
++        _SQLALCHEMY_URL_OPT,
+         current_app.config.get("SQLALCHEMY_DATABASE_URI"),
+     )
+     target_metadata = current_app.extensions["migrate"].db.metadata
+@@ -29,7 +30,7 @@ else:
+ 
+ def run_migrations_offline() -> None:
+     """Run migrations in 'offline' mode."""
+-    url = config.get_main_option("sqlalchemy.url")
++    url = config.get_main_option(_SQLALCHEMY_URL_OPT)
+     render_as_batch = bool(url and url.startswith("sqlite"))
+     context.configure(
+         url=url,
+diff --git a/arm/models/job.py b/arm/models/job.py
+index bfeb629..ad1d847 100644
+--- a/arm/models/job.py
++++ b/arm/models/job.py
+@@ -206,7 +206,7 @@ class Job(Base):
+         if not self.devpath:
+             return
+         try:
+-            from arm.platform import get_platform
++            from arm.os_platform import get_platform
+ 
+             info = get_platform().probe_disc(self.devpath)
+         except (ModuleNotFoundError, NotImplementedError):
+@@ -238,7 +238,7 @@ class Job(Base):
+                 return False
+             if self.pid_hash is not None and int(proc.create_time()) != self.pid_hash:
+                 return False
+-        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
++        except (psutil.NoSuchProcess, psutil.AccessDenied):
+             return False
+         return True
+ 
+diff --git a/arm/models/system_drives.py b/arm/models/system_drives.py
+index c962bf1..d881d41 100644
+--- a/arm/models/system_drives.py
++++ b/arm/models/system_drives.py
+@@ -35,10 +35,10 @@ def _tray_status(devpath, logger=logging):
+     """Query optical drive tray status via the active platform backend."""
+     del logger
+     try:
+-        from arm.platform import get_platform
++        from arm.os_platform import get_platform
+ 
+         return get_platform().get_tray_status(devpath).value
+-    except (ModuleNotFoundError, NotImplementedError):
++    except (ModuleNotFoundError, NotImplementedError, OSError):
+         return None
+ 
+ 
+@@ -175,7 +175,7 @@ class SystemDrives(Base):  # pylint: disable=too-many-instance-attributes
+             Returns `None` if no (known) error occurred and `str` with the error
+             message otherwise.
+         """
+-        from arm.platform import get_platform
++        from arm.os_platform import get_platform
+ 
+         try:
+             if not get_platform().eject(self.mount, mode=method):
+diff --git a/arm/platform/__init__.py b/arm/os_platform/__init__.py
+similarity index 84%
+rename from arm/platform/__init__.py
+rename to arm/os_platform/__init__.py
+index 89f2de0..2426f95 100644
+--- a/arm/platform/__init__.py
++++ b/arm/os_platform/__init__.py
+@@ -4,7 +4,7 @@ from __future__ import annotations
+ 
+ import sys
+ 
+-from arm.platform.base import (
++from arm.os_platform.base import (
+     CDS,
+     DiscEvent,
+     DiscInfo,
+@@ -28,11 +28,11 @@ def get_platform(platform_name: str | None = None) -> PlatformBackend:
+     """Return the PlatformBackend implementation for the current or specified OS."""
+     target = (sys.platform if platform_name is None else platform_name).lower()
+     if target.startswith("linux"):
+-        from arm.platform.linux import LinuxPlatform
++        from arm.os_platform.linux import LinuxPlatform
+ 
+         return LinuxPlatform()
+     if target == "darwin":
+-        from arm.platform.macos import MacOSPlatform
++        from arm.os_platform.macos import MacOSPlatform
+ 
+         return MacOSPlatform()
+     raise NotImplementedError(f"Unsupported platform: {target!r}")
+diff --git a/arm/platform/base.py b/arm/os_platform/base.py
+similarity index 100%
+rename from arm/platform/base.py
+rename to arm/os_platform/base.py
+diff --git a/arm/platform/linux.py b/arm/os_platform/linux.py
+similarity index 80%
+rename from arm/platform/linux.py
+rename to arm/os_platform/linux.py
+index d500e5a..2f2b6f4 100644
+--- a/arm/platform/linux.py
++++ b/arm/os_platform/linux.py
+@@ -8,6 +8,7 @@ import logging
+ import os
+ import re
+ import shutil
++import subprocess
+ import threading
+ from pathlib import Path
+ from subprocess import CalledProcessError
+@@ -18,7 +19,7 @@ try:
+ except ImportError:
+     pyudev = None  # type: ignore[assignment]
+ 
+-from arm.platform.base import (
++from arm.os_platform.base import (
+     CDS,
+     DiscEvent,
+     DiscInfo,
+@@ -63,6 +64,32 @@ def _is_optical_device(devnode: str, properties: object) -> bool:
+     )
+ 
+ 
++def _device_to_drive_info(device: object) -> Optional[OpticalDriveInfo]:
++    """Convert a pyudev block device into OpticalDriveInfo, or None if not optical."""
++    devnode = getattr(device, "device_node", None)
++    if not devnode or devnode.startswith(("/dev/loop", "/dev/nvme")):
++        return None
++    props = getattr(device, "properties", None)
++    if not _is_optical_device(devnode, props):
++        return None
++    return OpticalDriveInfo(
++        devpath=devnode,
++        raw_devpath=devnode,
++        mountpoint=None,
++        maker=_decode_udev(props.get("ID_VENDOR_ENC") or ""),
++        model=_decode_udev(props.get("ID_MODEL_ENC") or ""),
++        serial=props.get("ID_SERIAL_SHORT") or "",
++        connection=props.get("ID_BUS") or "",
++        read_cd=_udev_bool(props.get("ID_CDROM_CD")),
++        read_dvd=_udev_bool(props.get("ID_CDROM_DVD")),
++        read_bd=_udev_bool(props.get("ID_CDROM_BD")),
++        firmware=props.get("ID_REVISION") or "",
++        location=props.get("ID_PATH") or "",
++        mdisc=None,
++        serial_id=props.get("ID_SERIAL") or "",
++    )
++
++
+ class LinuxPlatform:
+     """Linux/Docker implementation of PlatformBackend."""
+ 
+@@ -75,35 +102,11 @@ class LinuxPlatform:
+         context = pyudev.Context()
+         for device in context.list_devices(subsystem="block"):
+             try:
+-                devnode = device.device_node
+-                if not devnode:
+-                    continue
+-                if devnode.startswith("/dev/loop") or devnode.startswith("/dev/nvme"):
+-                    continue
+-                if not _is_optical_device(devnode, device.properties):
+-                    continue
+-
+-                props = device.properties
+-                drives.append(
+-                    OpticalDriveInfo(
+-                        devpath=devnode,
+-                        raw_devpath=devnode,
+-                        mountpoint=None,
+-                        maker=_decode_udev(props.get("ID_VENDOR_ENC") or ""),
+-                        model=_decode_udev(props.get("ID_MODEL_ENC") or ""),
+-                        serial=props.get("ID_SERIAL_SHORT") or "",
+-                        connection=props.get("ID_BUS") or "",
+-                        read_cd=_udev_bool(props.get("ID_CDROM_CD")),
+-                        read_dvd=_udev_bool(props.get("ID_CDROM_DVD")),
+-                        read_bd=_udev_bool(props.get("ID_CDROM_BD")),
+-                        firmware=props.get("ID_REVISION") or "",
+-                        location=props.get("ID_PATH") or "",
+-                        mdisc=None,
+-                        serial_id=props.get("ID_SERIAL") or "",
+-                    )
+-                )
++                drive_info = _device_to_drive_info(device)
++                if drive_info is not None:
++                    drives.append(drive_info)
+             except Exception as err:
+-                logging.error("Error processing device %s: %s", device, err, exc_info=True)
++                logging.warning("Error processing device %s: %s", device, err, exc_info=True)
+         return drives
+ 
+     def get_tray_status(self, devpath: str) -> CDS:
+@@ -128,7 +131,8 @@ class LinuxPlatform:
+             if "No such device or address" in str(err):
+                 logging.critical("Drive Mount Path does not exist: '%s'", err)
+                 return CDS.NO_INFO
+-            raise
++            logging.warning("Unable to open optical drive '%s': %s", devpath, err)
++            return CDS.NO_INFO
+ 
+         try:
+             return CDS(fcntl.ioctl(disk_check, _CDROM_DRIVE_STATUS, 0))
+@@ -147,7 +151,11 @@ class LinuxPlatform:
+             return info
+ 
+         context = pyudev.Context()
+-        device = pyudev.Devices.from_device_file(context, devpath)
++        not_found_exc = getattr(pyudev, "DeviceNotFoundError", OSError)
++        try:
++            device = pyudev.Devices.from_device_file(context, devpath)
++        except (not_found_exc, OSError):
++            return info
+         for key, value in device.items():
+             logging.debug("pyudev: %s: %s", key, value)
+             if key == "ID_FS_LABEL":
+@@ -201,9 +209,12 @@ class LinuxPlatform:
+ 
+         cmd = ["eject", "--verbose", "--cdrom", "--scsi"] + methods[mode] + [devpath]
+         try:
+-            arm_subprocess(cmd, check=True)
+-        except CalledProcessError as err:
+-            logging.error("Failed to %s drive '%s': %s", mode, devpath, err.stderr)
++            res = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
++        except (OSError, subprocess.SubprocessError) as err:
++            logging.warning("Failed to %s drive '%s': %s", mode, devpath, err)
++            return False
++        if res.returncode != 0:
++            logging.warning("Failed to %s drive '%s': %s", mode, devpath, (res.stderr or "").strip())
+             return False
+         return True
+ 
+@@ -234,7 +245,7 @@ class LinuxPlatform:
+         caps = HwEncoderCapabilities()
+         try:
+             output = arm_subprocess(["nice", handbrake_cli], check=True)
+-        except CalledProcessError:
++        except (CalledProcessError, OSError):
+             return caps
+ 
+         text = str(output)
+diff --git a/arm/ripper/identify.py b/arm/ripper/identify.py
+index 2a55a51..5f00c55 100644
+--- a/arm/ripper/identify.py
++++ b/arm/ripper/identify.py
+@@ -17,7 +17,7 @@ import xml.parsers.expat
+ import arm.config.config as cfg
+ from arm.models import Job
+ 
+-from arm.platform import get_platform
++from arm.os_platform import get_platform
+ from arm.ripper import utils
+ from arm.ripper.ProcessHandler import arm_subprocess
+ from arm.ui import db
+diff --git a/arm/ripper/logger.py b/arm/ripper/logger.py
+index 74aca2f..7813d2a 100644
+--- a/arm/ripper/logger.py
++++ b/arm/ripper/logger.py
+@@ -12,7 +12,7 @@ import time
+ 
+ import arm.config.config as cfg
+ from arm.core.utils import safe_path_component
+-from arm.platform import get_platform
++from arm.os_platform import get_platform
+ 
+ 
+ def _format_strings() -> tuple[str, str]:
+diff --git a/arm/ripper/main.py b/arm/ripper/main.py
+index 32cd1dc..59517b1 100755
+--- a/arm/ripper/main.py
++++ b/arm/ripper/main.py
+@@ -30,7 +30,7 @@ from arm.ripper import (arm_ripper, identify, logger,  # noqa: E402
+ from arm.ripper.ARMInfo import ARMInfo  # noqa E402
+ from arm.core import constants  # noqa E402
+ import arm.db as arm_db  # noqa E402
+-from arm.platform import get_platform  # noqa: E402
++from arm.os_platform import get_platform  # noqa: E402
+ from arm.ui.settings import DriveUtils as drive_utils  # noqa E402
+ 
+ job: Optional[Job] = None
+diff --git a/arm/runui.py b/arm/runui.py
+index e3aaa90..2f2c91c 100755
+--- a/arm/runui.py
++++ b/arm/runui.py
+@@ -5,8 +5,12 @@ import os
+ import sys
+ import signal
+ 
+-# set the PATH to /arm/arm, so we can handle imports properly
+-sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
++# set the PATH to repo root without leaving arm/ on sys.path[0] (prevents shadowing stdlib modules)
++_script_dir = os.path.dirname(os.path.abspath(__file__))
++_repo_root = os.path.abspath(os.path.join(_script_dir, ".."))
++sys.path[:] = [p for p in sys.path if os.path.abspath(p or ".") != _script_dir]
++if _repo_root not in sys.path:
++    sys.path.insert(0, _repo_root)
+ 
+ import arm.config.config as cfg  # noqa E402
+ import arm.ui.settings.DriveUtils  # noqa E402
+@@ -63,8 +67,10 @@ def get_host():
+     host = cfg.arm_config.get('WEBSERVER_IP', '')
+     if sys.platform == 'darwin' and (not host or host == 'x.x.x.x'):
+         return '127.0.0.1'
+-    # Check if auto ip address 'x.x.x.x' or if inside docker - set internal ip from host and use WEBSERVER_IP for notify
+-    if host == 'x.x.x.x' or is_docker():
++    if is_docker():
++        return '0.0.0.0'
++    # Check if auto ip address 'x.x.x.x' - set internal ip from host
++    if host == 'x.x.x.x':
+         from arm.core.utils import get_local_ip
+         host = get_local_ip()
+     return host
+diff --git a/arm/ui/__init__.py b/arm/ui/__init__.py
+index e7d3754..9016587 100644
+--- a/arm/ui/__init__.py
++++ b/arm/ui/__init__.py
+@@ -5,6 +5,7 @@ import logging
+ from logging.config import dictConfig
+ import os
+ from pathlib import Path
++import secrets
+ import sys  # noqa: F401
+ from getpass import getpass  # noqa: F401
+ 
+@@ -97,16 +98,20 @@ def create_app(config_path: str | Path | None = None) -> Flask:
+     sqlitefile = 'sqlite:///' + cfg.arm_config['DBFILE']
+ 
+     csrf.init_app(flask_app)
+-    CORS(flask_app, resources={r"/*": {"origins": "*", "send_wildcard": "False"}})
++    ws_port = cfg.arm_config.get("WEBSERVER_PORT") or 8080
++    cors_origins = cfg.arm_config.get("CORS_ORIGINS") or [
++        f"http://127.0.0.1:{ws_port}",
++        f"http://localhost:{ws_port}",
++    ]
++    CORS(flask_app, resources={r"/*": {"origins": cors_origins}})
+     login_manager.init_app(flask_app)
+ 
+     flask_app.config['SQLALCHEMY_DATABASE_URI'] = sqlitefile
+     flask_app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+-    flask_app.config['SECRET_KEY'] = "Big secret key"  # TODO: make this random!
++    flask_app.config['SECRET_KEY'] = os.environ.get("ARM_SECRET_KEY") or secrets.token_hex(32)
+     flask_app.config['LOGIN_DISABLED'] = cfg.arm_config['DISABLE_LOGIN']
+     flask_app.logger.debug(f"Disable Login: {cfg.arm_config['DISABLE_LOGIN']}")
+-    os.environ["WERKZEUG_DEBUG_PIN"] = "12345"  # make this random!
+-    flask_app.logger.debug("Debugging pin: " + os.environ["WERKZEUG_DEBUG_PIN"])
++    os.environ.setdefault("WERKZEUG_DEBUG_PIN", secrets.token_hex(6))
+ 
+     db.init_app(flask_app)
+     migrate.init_app(flask_app, db)
+diff --git a/arm/ui/json_api.py b/arm/ui/json_api.py
+index f02b520..9b7650d 100644
+--- a/arm/ui/json_api.py
++++ b/arm/ui/json_api.py
+@@ -424,8 +424,8 @@ def delete_job(job_id, mode):
+                     app.logger.debug("No errors: job_id=" + str(post_value))
+                     drive_utils.job_cleanup(job_id)
+                     Track.query.filter_by(job_id=job_id).delete()
+-                    Job.query.filter_by(job_id=job_id).delete()
+                     Config.query.filter_by(job_id=job_id).delete()
++                    Job.query.filter_by(job_id=job_id).delete()
+                     notification = Notifications(f"Job: {job_id} was Deleted!",
+                                                  f'Job with id: {job_id} was successfully deleted from the database')
+                     db.session.add(notification)
+diff --git a/arm/ui/logs/logs.py b/arm/ui/logs/logs.py
+index 397ed7b..bc97d5d 100644
+--- a/arm/ui/logs/logs.py
++++ b/arm/ui/logs/logs.py
+@@ -9,7 +9,7 @@ Covers
+ import os
+ from pathlib import Path
+ from flask_login import LoginManager, login_required  # noqa: F401
+-from flask import render_template, request, Blueprint, send_file, session
++from flask import render_template, request, Blueprint, send_from_directory, session
+ from werkzeug.routing import ValidationError
+ 
+ import arm.ui.utils as ui_utils
+@@ -74,18 +74,17 @@ def logreader():
+     logfile = request.args.get('logfile')
+     if not logfile:
+         raise ValidationError("logfile parameter is required")
+-    full_path = os.path.join(log_path, logfile)
+-    ui_utils.validate_logfile(logfile, mode, Path(full_path))
+-
+-    # Read only a file that resolves inside LOGPATH, then one bounded read per poll;
+-    # the page asks again from X-Log-Offset (#1561, #1631).
++    # Read only a file that resolves inside LOGPATH before checking existence,
++    # then one bounded read per poll; the page asks again from X-Log-Offset (#1561, #1631).
+     log_root = os.path.realpath(log_path)
++    full_path = os.path.join(log_root, logfile)
+     real_path = os.path.realpath(full_path)
+     if not real_path.startswith(log_root + os.sep):
+         raise ValidationError("logfile is outside the log folder")
++    ui_utils.validate_logfile(logfile, mode, Path(real_path))
+ 
+     if mode == "download":
+-        return send_file(real_path, as_attachment=True)
++        return send_from_directory(log_root, os.path.relpath(real_path, log_root), as_attachment=True)
+     if mode not in ("armcat", "full"):
+         # No mode - error out
+         raise ValidationError
+diff --git a/arm/ui/settings/DriveUtils.py b/arm/ui/settings/DriveUtils.py
+index e297eae..f6f253d 100644
+--- a/arm/ui/settings/DriveUtils.py
++++ b/arm/ui/settings/DriveUtils.py
+@@ -12,7 +12,7 @@ import dataclasses
+ import logging
+ 
+ from arm.models import SystemDrives
+-from arm.platform import get_platform
++from arm.os_platform import get_platform
+ from arm.ui import app, db
+ 
+ 
+diff --git a/arm/ui/settings/settings.py b/arm/ui/settings/settings.py
+index d7530ae..aace161 100644
+--- a/arm/ui/settings/settings.py
++++ b/arm/ui/settings/settings.py
+@@ -30,7 +30,7 @@ from flask import render_template, request, flash, \
+ 
+ import arm.ui.utils as ui_utils
+ from arm.core.service import ArmService
+-from arm.platform import get_platform
++from arm.os_platform import get_platform
+ from arm.ripper.ProcessHandler import arm_subprocess
+ from arm.ui import app, db
+ from arm.models.job import Job
+@@ -405,6 +405,9 @@ def drive_remove(remove_id):
+     return redirect(url_for(REDIRECT_SETTINGS))
+ 
+ 
++_SETTINGS_URL = "/settings"
++
++
+ @route_settings.route('/drive/manual/<manual_id>')
+ @login_required
+ def drive_manual(manual_id):
+@@ -414,14 +417,14 @@ def drive_manual(manual_id):
+     drive = SystemDrives.query.filter_by(drive_id=manual_id).first()
+     if drive is None:
+         flash(f"Drive {manual_id} not found", "danger")
+-        return redirect('/settings')
++        return redirect(_SETTINGS_URL)
+ 
+     if str(drive.mount or "").startswith(("drutil:", "ioreg:")):
+         drive_utils.drives_update()
+         drive = SystemDrives.query.filter_by(drive_id=manual_id).first()
+     if drive is None or str(drive.mount or "").startswith(("drutil:", "ioreg:")):
+         flash("No disc inserted in drive (tray is empty). Insert a disc and try again.", "warning")
+-        return redirect('/settings')
++        return redirect(_SETTINGS_URL)
+ 
+     try:
+         pid = ArmService().start_rip(drive.mount, background=True)
+@@ -434,7 +437,7 @@ def drive_manual(manual_id):
+         app.logger.error(f"error: {e}")
+ 
+     flash(message, status)
+-    return redirect('/settings')
++    return redirect(_SETTINGS_URL)
+ 
+ 
+ @route_settings.route('/testapprise')
+diff --git a/arm/ui/settings/templates/settings/sysinfo.html b/arm/ui/settings/templates/settings/sysinfo.html
+index ad8f377..0bb91f2 100644
+--- a/arm/ui/settings/templates/settings/sysinfo.html
++++ b/arm/ui/settings/templates/settings/sysinfo.html
+@@ -173,10 +173,10 @@
+                         <li class="list-group-item text-center">
+                             Apple VideoToolbox: {% if stats['hw_support'].get('videotoolbox') %}
+                             <img src="{{ url_for('static', filename='img/success.png') }}"
+-                                 alt="update image" width="20px" height="20px">
++                                 alt="Apple VideoToolbox supported" width="20px" height="20px">
+                         {% else %}
+                             <img src="{{ url_for('static', filename='img/fail.png') }}"
+-                                 alt="update image" width="20px" height="20px">
++                                 alt="Apple VideoToolbox unavailable" width="20px" height="20px">
+                             <a href="https://github.com/automatic-ripping-machine/automatic-ripping-machine/wiki/"
+                                target="_blank">
+                                 <img title="Get Help from the wiki!"
+diff --git a/arm/ui/utils.py b/arm/ui/utils.py
+index 9360e8e..3ab4c89 100644
+--- a/arm/ui/utils.py
++++ b/arm/ui/utils.py
+@@ -537,6 +537,34 @@ def job_dupe_check(crc_id):
+     return False, None
+ 
+ 
++def _select_tmdb_metadata(func, query, year, imdb_id):
++    """Dispatch TMDB metadata lookup by ``func``."""
++    app.logger.debug(f"provider tmdb - function: {func}")
++    if func == "search":
++        return tmdb_search(str(query), str(year))
++    if func == "get_details":
++        if query:
++            app.logger.debug("provider tmdb - using: get_tmdb_poster")
++            return get_tmdb_poster(str(query), str(year))
++        if imdb_id:
++            app.logger.debug("provider tmdb - using: tmdb_find")
++            return tmdb_find(imdb_id)
++        app.logger.debug("No title or imdb provided")
++    return None
++
++
++def _select_omdb_metadata(func, query, year, imdb_id):
++    """Dispatch OMDb metadata lookup by ``func``."""
++    app.logger.debug(f"provider omdb - function: {func}")
++    if func == "search":
++        return call_omdb_api(str(query), str(year))
++    if func == "get_details":
++        return call_omdb_api(
++            title=str(query), year=str(year) if year else "", imdb_id=imdb_id or "", plot="full"
++        )
++    return None
++
++
+ def metadata_selector(func, query="", year="", imdb_id=""):
+     """
+     Used to switch between OMDB or TMDB as the metadata provider
+@@ -549,31 +577,13 @@ def metadata_selector(func, query="", year="", imdb_id=""):
+ 
+     :return: json/dict object
+     """
+-    return_function = None
+-    if cfg.arm_config['METADATA_PROVIDER'].lower() == "tmdb":
+-        app.logger.debug(f"provider tmdb - function: {func}")
+-        if func == "search":
+-            return_function = tmdb_search(str(query), str(year))
+-        elif func == "get_details":
+-            if query:
+-                app.logger.debug("provider tmdb - using: get_tmdb_poster")
+-                return_function = get_tmdb_poster(str(query), str(year))
+-            elif imdb_id:
+-                app.logger.debug("provider tmdb - using: tmdb_find")
+-                return_function = tmdb_find(imdb_id)
+-            app.logger.debug("No title or imdb provided")
+-
+-    elif cfg.arm_config['METADATA_PROVIDER'].lower() == "omdb":
+-        app.logger.debug(f"provider omdb - function: {func}")
+-        if func == "search":
+-            return_function = call_omdb_api(str(query), str(year))
+-        elif func == "get_details":
+-            return_function = call_omdb_api(
+-                title=str(query), year=str(year) if year else "", imdb_id=imdb_id or "", plot="full"
+-            )
+-    else:
+-        app.logger.debug("Unknown metadata selected")
+-    return return_function
++    provider = cfg.arm_config['METADATA_PROVIDER'].lower()
++    if provider == "tmdb":
++        return _select_tmdb_metadata(func, query, year, imdb_id)
++    if provider == "omdb":
++        return _select_omdb_metadata(func, query, year, imdb_id)
++    app.logger.debug("Unknown metadata selected")
++    return None
+ 
+ 
+ def fix_permissions(j_id):
+diff --git a/setup/arm.yaml b/setup/arm.yaml
+index 4f88bbc..9c824c9 100755
+--- a/setup/arm.yaml
++++ b/setup/arm.yaml
+@@ -378,3 +378,7 @@ JSON_URL: ""
+ # File location of your apprise.yaml file
+ # Leave blank to disable
+ APPRISE: ""
++
++# Optional comma-separated list (or YAML list) of allowed CORS origins for the Web UI.
++# Leave blank to restrict CORS to localhost / 127.0.0.1 on WEBSERVER_PORT.
++CORS_ORIGINS: ""
+diff --git a/test/unittest/test_core_extractions.py b/test/unittest/test_core_extractions.py
+index 5bf5bda..e594027 100644
+--- a/test/unittest/test_core_extractions.py
++++ b/test/unittest/test_core_extractions.py
+@@ -11,8 +11,10 @@ def test_core_metadata_and_ip_import_without_flask():
+     from arm.core import constants, metadata, utils
+ 
+     ip = utils.get_local_ip()
+-    assert isinstance(ip, str) and len(ip) > 0
+-    assert hasattr(metadata, "tmdb_search") and hasattr(constants, "NOTIFY_TITLE")
++    assert isinstance(ip, str)
++    assert len(ip) > 0
++    assert hasattr(metadata, "tmdb_search")
++    assert hasattr(constants, "NOTIFY_TITLE")
+     assert hasattr(metadata, "call_omdb_api")
+ 
+ 
+diff --git a/test/unittest/test_db_standalone.py b/test/unittest/test_db_standalone.py
+index 962039a..0432a35 100644
+--- a/test/unittest/test_db_standalone.py
++++ b/test/unittest/test_db_standalone.py
+@@ -66,11 +66,14 @@ def test_session_scope_commits_and_rolls_back(tmp_path):
+     with session_scope() as session:
+         session.add(_SampleItem(name="persisted"))
+ 
+-    with pytest.raises(ValueError):
++    def _failing_tx():
+         with session_scope() as session:
+             session.add(_SampleItem(name="rolled_back"))
+             raise ValueError("boom")
+ 
++    with pytest.raises(ValueError):
++        _failing_tx()
++
+     with session_scope() as session:
+         names = [row.name for row in session.query(_SampleItem).all()]
+     assert names == ["persisted"]
+@@ -118,3 +121,41 @@ def test_run_migrations_and_revision_helpers_flask_free(tmp_path):
+     run_migrations(db_url, migrations_dir)
+ 
+     assert get_db_revision(db_url) == head
++
++
++def test_delete_job_with_config_and_track_under_foreign_keys(tmp_path):
++    from arm.db import Base, init_db, session_scope
++    from arm.models import Config, Job, Track
++
++    db_path = tmp_path / "fk_delete.db"
++    engine = init_db(f"sqlite:///{db_path}")
++    Base.metadata.create_all(engine)
++
++    with session_scope() as session:
++        job = Job(devpath="/dev/sr0")
++        job.parse_udev = lambda: None
++        session.add(job)
++        session.flush()
++        session.add(Config({"MINLENGTH": "600"}, job_id=job.job_id))
++        session.add(
++            Track(
++                job_id=job.job_id,
++                track_number="0",
++                length=120,
++                aspect_ratio="16:9",
++                fps=23.976,
++                main_feature=True,
++                source="makemkv",
++                basename="t0",
++                filename="t0.mkv",
++            )
++        )
++        jid = job.job_id
++
++    with session_scope() as session:
++        session.query(Track).filter_by(job_id=jid).delete()
++        session.query(Config).filter_by(job_id=jid).delete()
++        session.query(Job).filter_by(job_id=jid).delete()
++
++    with session_scope() as session:
++        assert session.query(Job).filter_by(job_id=jid).count() == 0
+diff --git a/test/unittest/test_models_decoupled.py b/test/unittest/test_models_decoupled.py
+index 885545b..1690d24 100644
+--- a/test/unittest/test_models_decoupled.py
++++ b/test/unittest/test_models_decoupled.py
+@@ -68,10 +68,12 @@ def test_job_pid_hash_and_is_process_alive(monkeypatch):
+     assert job.is_process_alive() is False
+ 
+ 
+-def test_models_work_with_standalone_db_and_query_property(tmp_path):
++def test_models_work_with_standalone_db_and_query_property(tmp_path, monkeypatch):
+     from arm.db import Base, init_db, session_scope
+     from arm.models import Job, SystemDrives, SystemInfo
+ 
++    monkeypatch.setattr(Job, "parse_udev", lambda self: None)
++
+     db_path = tmp_path / "models_test.db"
+     engine = init_db(f"sqlite:///{db_path}")
+     Base.metadata.create_all(engine)
+diff --git a/test/unittest/test_platform_base.py b/test/unittest/test_platform_base.py
+index 27d9387..8c1df3d 100644
+--- a/test/unittest/test_platform_base.py
++++ b/test/unittest/test_platform_base.py
+@@ -17,12 +17,12 @@ class _DummyBackend:
+         return []
+ 
+     def get_tray_status(self, devpath: str):
+-        from arm.platform.base import CDS
++        from arm.os_platform.base import CDS
+ 
+         return CDS.NO_DISC
+ 
+     def probe_disc(self, devpath: str):
+-        from arm.platform.base import DiscInfo
++        from arm.os_platform.base import DiscInfo
+ 
+         return DiscInfo(devpath=devpath)
+ 
+@@ -45,7 +45,7 @@ class _DummyBackend:
+         return Path("settings.conf")
+ 
+     def detect_hw_encoders(self, handbrake_cli: str, ffmpeg_cli: str):
+-        from arm.platform.base import HwEncoderCapabilities
++        from arm.os_platform.base import HwEncoderCapabilities
+ 
+         return HwEncoderCapabilities()
+ 
+@@ -65,7 +65,7 @@ class _IncompleteBackend:
+ 
+ 
+ def test_cds_int_enum_values():
+-    from arm.platform.base import CDS
++    from arm.os_platform.base import CDS
+ 
+     assert issubclass(CDS, IntEnum)
+     assert CDS.NO_INFO == 0
+@@ -76,7 +76,7 @@ def test_cds_int_enum_values():
+ 
+ 
+ def test_platform_dataclasses_fields_and_defaults():
+-    from arm.platform.base import (
++    from arm.os_platform.base import (
+         DiscEvent,
+         DiscInfo,
+         HwEncoderCapabilities,
+@@ -153,23 +153,23 @@ def test_platform_dataclasses_fields_and_defaults():
+ 
+ 
+ def test_platform_backend_runtime_checkable_protocol():
+-    from arm.platform.base import PlatformBackend
++    from arm.os_platform.base import PlatformBackend
+ 
+     assert isinstance(_DummyBackend(), PlatformBackend)
+     assert not isinstance(_IncompleteBackend(), PlatformBackend)
+ 
+ 
+ def test_get_platform_selects_backend_lazily(monkeypatch):
+-    from arm.platform import get_platform
+-    from arm.platform.base import PlatformBackend
++    from arm.os_platform import get_platform
++    from arm.os_platform.base import PlatformBackend
+ 
+-    fake_linux = types.ModuleType("arm.platform.linux")
++    fake_linux = types.ModuleType("arm.os_platform.linux")
+     fake_linux.LinuxPlatform = _DummyBackend
+-    fake_macos = types.ModuleType("arm.platform.macos")
++    fake_macos = types.ModuleType("arm.os_platform.macos")
+     fake_macos.MacOSPlatform = _DummyBackend
+ 
+-    monkeypatch.setitem(sys.modules, "arm.platform.linux", fake_linux)
+-    monkeypatch.setitem(sys.modules, "arm.platform.macos", fake_macos)
++    monkeypatch.setitem(sys.modules, "arm.os_platform.linux", fake_linux)
++    monkeypatch.setitem(sys.modules, "arm.os_platform.macos", fake_macos)
+ 
+     linux_backend = get_platform("linux")
+     assert isinstance(linux_backend, PlatformBackend)
+@@ -183,7 +183,7 @@ def test_get_platform_selects_backend_lazily(monkeypatch):
+ 
+ 
+ def test_get_platform_unsupported_raises_not_implemented(monkeypatch):
+-    from arm.platform import get_platform
++    from arm.os_platform import get_platform
+ 
+     with pytest.raises(NotImplementedError):
+         get_platform("win32")
+diff --git a/test/unittest/test_platform_linux.py b/test/unittest/test_platform_linux.py
+index 008b721..8ab7a77 100644
+--- a/test/unittest/test_platform_linux.py
++++ b/test/unittest/test_platform_linux.py
+@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, patch
+ 
+ import pytest
+ 
+-from arm.platform.base import (
++from arm.os_platform.base import (
+     CDS,
+     DiscEvent,
+     DiscInfo,
+@@ -24,7 +24,7 @@ from arm.platform.base import (
+ 
+ 
+ def test_linux_platform_syslog_and_makemkv_paths():
+-    from arm.platform.linux import LinuxPlatform
++    from arm.os_platform.linux import LinuxPlatform
+ 
+     p = LinuxPlatform()
+     assert isinstance(p, PlatformBackend)
+@@ -33,13 +33,13 @@ def test_linux_platform_syslog_and_makemkv_paths():
+ 
+ 
+ def test_linux_platform_makemkv_binary_and_disc_arg(monkeypatch):
+-    from arm.platform.linux import LinuxPlatform
++    from arm.os_platform.linux import LinuxPlatform
+ 
+     p = LinuxPlatform()
+-    monkeypatch.setattr("arm.platform.linux.shutil.which", lambda name: "/usr/bin/makemkvcon")
++    monkeypatch.setattr("arm.os_platform.linux.shutil.which", lambda name: "/usr/bin/makemkvcon")
+     assert p.resolve_makemkv_binary() == Path("/usr/bin/makemkvcon")
+ 
+-    monkeypatch.setattr("arm.platform.linux.shutil.which", lambda name: None)
++    monkeypatch.setattr("arm.os_platform.linux.shutil.which", lambda name: None)
+     assert p.resolve_makemkv_binary() is None
+ 
+     assert p.resolve_makemkv_disc_arg("/dev/sr0") == "dev:/dev/sr0"
+@@ -47,7 +47,7 @@ def test_linux_platform_makemkv_binary_and_disc_arg(monkeypatch):
+ 
+ 
+ def test_linux_platform_inhibit_sleep_is_noop():
+-    from arm.platform.linux import LinuxPlatform
++    from arm.os_platform.linux import LinuxPlatform
+ 
+     p = LinuxPlatform()
+     with p.inhibit_sleep("ripping") as val:
+@@ -55,8 +55,8 @@ def test_linux_platform_inhibit_sleep_is_noop():
+ 
+ 
+ def test_linux_platform_list_optical_drives(monkeypatch):
+-    from arm.platform import linux as linux_mod
+-    from arm.platform.linux import LinuxPlatform
++    from arm.os_platform import linux as linux_mod
++    from arm.os_platform.linux import LinuxPlatform
+ 
+     sr0 = MagicMock()
+     sr0.device_node = "/dev/sr0"
+@@ -102,12 +102,12 @@ def test_linux_platform_list_optical_drives(monkeypatch):
+ 
+ 
+ def test_linux_platform_get_tray_status(monkeypatch):
+-    from arm.platform.linux import LinuxPlatform
++    from arm.os_platform.linux import LinuxPlatform
+ 
+     p = LinuxPlatform()
+     closed = []
+-    monkeypatch.setattr("arm.platform.linux.os.open", lambda path, flags: 42)
+-    monkeypatch.setattr("arm.platform.linux.os.close", lambda fd: closed.append(fd))
++    monkeypatch.setattr("arm.os_platform.linux.os.open", lambda path, flags: 42)
++    monkeypatch.setattr("arm.os_platform.linux.os.close", lambda fd: closed.append(fd))
+ 
+     with patch("fcntl.ioctl", return_value=4):
+         assert p.get_tray_status("/dev/sr0") == CDS.DISC_OK
+@@ -116,19 +116,19 @@ def test_linux_platform_get_tray_status(monkeypatch):
+     def raise_fnf(path, flags):
+         raise FileNotFoundError("missing")
+ 
+-    monkeypatch.setattr("arm.platform.linux.os.open", raise_fnf)
++    monkeypatch.setattr("arm.os_platform.linux.os.open", raise_fnf)
+     assert p.get_tray_status("/dev/sr0") == CDS.NO_INFO
+ 
+     def raise_oserror(path, flags):
+         raise OSError("not optical")
+ 
+-    monkeypatch.setattr("arm.platform.linux.os.open", raise_oserror)
++    monkeypatch.setattr("arm.os_platform.linux.os.open", raise_oserror)
+     assert p.get_tray_status("/dev/sda") == CDS.NO_INFO
+ 
+ 
+ def test_linux_platform_probe_disc(monkeypatch):
+-    from arm.platform import linux as linux_mod
+-    from arm.platform.linux import LinuxPlatform
++    from arm.os_platform import linux as linux_mod
++    from arm.os_platform.linux import LinuxPlatform
+ 
+     fake_device = {
+         "ID_FS_LABEL": "MY_MOVIE",
+@@ -153,8 +153,8 @@ def test_linux_platform_probe_disc(monkeypatch):
+ 
+ 
+ def test_linux_platform_mount_and_unmount(monkeypatch):
+-    from arm.platform import linux as linux_mod
+-    from arm.platform.linux import LinuxPlatform
++    from arm.os_platform import linux as linux_mod
++    from arm.os_platform.linux import LinuxPlatform
+ 
+     calls = []
+ 
+@@ -167,7 +167,7 @@ def test_linux_platform_mount_and_unmount(monkeypatch):
+         return ""
+ 
+     monkeypatch.setattr(linux_mod, "arm_subprocess", fake_subproc)
+-    monkeypatch.setattr("arm.platform.linux.os.access", lambda p, m: True)
++    monkeypatch.setattr("arm.os_platform.linux.os.access", lambda p, m: True)
+ 
+     p = LinuxPlatform()
+     assert p.ensure_mounted("/dev/sr0") == Path("/mnt/sr0")
+@@ -180,16 +180,16 @@ def test_linux_platform_mount_and_unmount(monkeypatch):
+ 
+ 
+ def test_linux_platform_eject(monkeypatch):
+-    from arm.platform import linux as linux_mod
+-    from arm.platform.linux import LinuxPlatform
++    from arm.os_platform import linux as linux_mod
++    from arm.os_platform.linux import LinuxPlatform
+ 
+     calls = []
+ 
+-    def fake_subproc(cmd, **kwargs):
++    def fake_run(cmd, **kwargs):
+         calls.append(cmd)
+-        return ""
++        return type("Res", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+ 
+-    monkeypatch.setattr(linux_mod, "arm_subprocess", fake_subproc)
++    monkeypatch.setattr(linux_mod.subprocess, "run", fake_run)
+     p = LinuxPlatform()
+     assert p.eject("/dev/sr0") is True
+     assert calls[-1] == ["eject", "--verbose", "--cdrom", "--scsi", "/dev/sr0"]
+@@ -201,16 +201,16 @@ def test_linux_platform_eject(monkeypatch):
+     with pytest.raises(ValueError):
+         p.eject("/dev/sr0", mode="invalid")
+ 
+-    def fail_subproc(cmd, **kwargs):
+-        raise subprocess.CalledProcessError(1, cmd, stderr="busy")
++    def fail_run(cmd, **kwargs):
++        return type("Res", (), {"returncode": 1, "stdout": "", "stderr": "busy"})()
+ 
+-    monkeypatch.setattr(linux_mod, "arm_subprocess", fail_subproc)
++    monkeypatch.setattr(linux_mod.subprocess, "run", fail_run)
+     assert p.eject("/dev/sr0") is False
+ 
+ 
+ def test_linux_platform_detect_hw_encoders(monkeypatch):
+-    from arm.platform import linux as linux_mod
+-    from arm.platform.linux import LinuxPlatform
++    from arm.os_platform import linux as linux_mod
++    from arm.os_platform.linux import LinuxPlatform
+ 
+     hb_out = (
+         "nvenc: version 12.0 is available\n"
+@@ -233,8 +233,8 @@ def test_linux_platform_detect_hw_encoders(monkeypatch):
+ 
+ 
+ def test_linux_platform_watch_drives(monkeypatch):
+-    from arm.platform import linux as linux_mod
+-    from arm.platform.linux import LinuxPlatform
++    from arm.os_platform import linux as linux_mod
++    from arm.os_platform.linux import LinuxPlatform
+ 
+     stop = threading.Event()
+     fake_dev = MagicMock()
+@@ -283,7 +283,7 @@ def test_wired_callers_use_get_platform(monkeypatch, tmp_path):
+     fake_platform.ensure_mounted.return_value = Path("/mnt/sr0")
+     fake_platform.syslog_address.return_value = None
+ 
+-    with patch("arm.platform.get_platform", return_value=fake_platform), \
++    with patch("arm.os_platform.get_platform", return_value=fake_platform), \
+             patch.object(DriveUtils, "get_platform", return_value=fake_platform), \
+             patch.object(identify, "get_platform", return_value=fake_platform), \
+             patch.object(logger, "get_platform", return_value=fake_platform), \
+@@ -324,8 +324,8 @@ def test_wired_callers_use_get_platform(monkeypatch, tmp_path):
+ 
+ 
+ def test_linux_serial_id_and_no_double_unicode_escape(monkeypatch):
+-    from arm.platform import linux as linux_mod
+-    from arm.platform.linux import LinuxPlatform
++    from arm.os_platform import linux as linux_mod
++    from arm.os_platform.linux import LinuxPlatform
+     from arm.ui.settings import DriveUtils
+ 
+     sr0 = MagicMock()
+diff --git a/test/unittest/test_small_crash_fixes.py b/test/unittest/test_small_crash_fixes.py
+index ae1ae2c..d331a27 100644
+--- a/test/unittest/test_small_crash_fixes.py
++++ b/test/unittest/test_small_crash_fixes.py
+@@ -17,18 +17,18 @@ class TestTrayStatusErrors(unittest.TestCase):
+     """LinuxPlatform.get_tray_status handles bad devpath and ioctl errors without crashing"""
+ 
+     def test_bad_devpath_returns_none(self):
+-        from arm.platform.base import CDS as PlatformCDS
+-        from arm.platform.linux import LinuxPlatform
++        from arm.os_platform.base import CDS as PlatformCDS
++        from arm.os_platform.linux import LinuxPlatform
+ 
+-        with patch("arm.platform.linux.os.open", side_effect=TypeError("expected str, got NoneType")):
++        with patch("arm.os_platform.linux.os.open", side_effect=TypeError("expected str, got NoneType")):
+             self.assertEqual(LinuxPlatform().get_tray_status(None), PlatformCDS.NO_INFO)
+ 
+     def test_ioctl_error_returns_none(self):
+-        from arm.platform.base import CDS as PlatformCDS
+-        from arm.platform.linux import LinuxPlatform
++        from arm.os_platform.base import CDS as PlatformCDS
++        from arm.os_platform.linux import LinuxPlatform
+ 
+-        with patch("arm.platform.linux.os.open", return_value=99), \
+-                patch("arm.platform.linux.os.close"), \
++        with patch("arm.os_platform.linux.os.open", return_value=99), \
++                patch("arm.os_platform.linux.os.close"), \
+                 patch("fcntl.ioctl", side_effect=OSError(5, "Input/output error")):
+             self.assertEqual(LinuxPlatform().get_tray_status("/dev/sr0"), PlatformCDS.NO_INFO)
+ 
