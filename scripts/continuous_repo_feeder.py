@@ -33,29 +33,46 @@ MIN_ZERO_COV = 6000
 POLL_SEC = 18
 
 STAR_BUCKETS = [
-    "500..518", "519..538", "539..560", "561..584", "585..610", "611..638", "639..668",
-    "669..700", "701..735", "736..772", "773..812", "813..855", "856..900", "901..948", "949..999",
-    "1000..1060", "1061..1125", "1126..1195", "1196..1275", "1276..1365", "1366..1465",
-    "1466..1580", "1581..1710", "1711..1860", "1861..2030", "2031..2220", "2221..2440",
-    "2441..2700", "2701..3000", "3001..3350", "3351..3750", "3751..4250", "4251..4850",
-    "4851..5600", "5601..6500", "6501..7600", "7601..9000", "9001..11000", "11001..14000",
-    "14001..19000", "19001..28000", "28001..75000",
+    "500..509", "510..519", "520..529", "530..539", "540..550", "551..562", "563..575",
+    "576..588", "589..602", "603..617", "618..633", "634..650", "651..668", "669..687",
+    "688..707", "708..728", "729..751", "752..775", "776..801", "802..828", "829..857",
+    "858..888", "889..922", "923..959", "960..999",
+    "1000..1045", "1046..1095", "1096..1150", "1151..1210", "1211..1275", "1276..1345",
+    "1346..1420", "1421..1500", "1501..1590", "1591..1690", "1691..1800", "1801..1920",
+    "1921..2050", "2051..2200", "2201..2370", "2371..2560", "2561..2780", "2781..3030",
+    "3031..3320", "3321..3660", "3661..4060", "4061..4550", "4551..5150", "5151..5900",
+    "5901..6800", "6801..8000", "8001..9600", "9601..11800", "11801..15000", "15001..20000",
+    "20001..30000", "30001..55000", "55001..250000",
 ]
-# 100% pure fast-buildable high-conversion languages first (no Rust/C++/JVM heavy compile clogging fast slots!)
-FAST_LANGS = ["Python", "Go", "TypeScript", "JavaScript", "PHP", "Ruby", "C", "Shell", "Elixir"]
-SORTS = [("updated", "desc"), ("stars", "desc"), ("stars", "asc"), ("updated", "asc")]
+# Pure fast-buildable high-conversion ecosystems (including multi-lang web/notebook repos missed by strict primary language)
+FAST_LANGS = ["Python", "Go", "TypeScript", "JavaScript", "PHP", "Ruby", "Vue", "Svelte", "Astro", "Jupyter Notebook", "Elixir", "Shell"]
+FAST_TOPICS = [
+    "nextjs", "fastapi", "pytest", "vitest", "nodejs", "typescript", "golang", "python",
+    "django", "flask", "graphql", "mcp", "cli", "sdk", "orm", "monorepo", "cloudflare-workers",
+]
 
 
 def build_all_queries() -> list[tuple[str, str, str, int]]:
     pushed_cutoff = (datetime.now(timezone.utc).date() - timedelta(days=90)).isoformat()
     out: list[tuple[str, str, str, int]] = []
-    # Pages 1..2 across 42 ultra-fine star buckets: zero empty page-4/5 waste and zero 1000-cap truncation!
-    for page in (1, 2):
-        for sort_by, order in SORTS:
-            for st in STAR_BUCKETS:
-                for lg in FAST_LANGS:
-                    q = f"language:{lg} stars:{st} size:<=180000 fork:false archived:false is:public pushed:>={pushed_cutoff}"
-                    out.append((q, sort_by, order, page))
+    # Phase 1: Page 1 across 58 ultra-fine star buckets x 12 fast languages (zero redundant sort overlap!)
+    for st in STAR_BUCKETS:
+        for lg in FAST_LANGS:
+            q = f'language:"{lg}" stars:{st} size:<=180000 fork:false archived:false is:public pushed:>={pushed_cutoff}'
+            out.append((q, "updated", "desc", 1))
+    # Phase 2: Language-agnostic topic queries across >=500* catching multi-language repos (HTML/MDX/CSS primary lang)
+    topic_star_bands = ["500..750", "751..1200", "1201..2200", "2201..5000", "5001..20000", "20001..250000"]
+    for tp in FAST_TOPICS:
+        for sb in topic_star_bands:
+            for pg in (1, 2):
+                q = f"topic:{tp} stars:{sb} size:<=180000 fork:false archived:false is:public pushed:>={pushed_cutoff}"
+                out.append((q, "updated", "desc", pg))
+    # Phase 3: Page 2 of ultra-fine buckets (desc + asc) for dense Python/TS/JS buckets (>100 repos)
+    for pg, od in ((2, "desc"), (1, "asc")):
+        for st in STAR_BUCKETS:
+            for lg in ("Python", "TypeScript", "JavaScript", "Go"):
+                q = f'language:"{lg}" stars:{st} size:<=180000 fork:false archived:false is:public pushed:>={pushed_cutoff}'
+                out.append((q, "updated", od, pg))
     return out
 
 
