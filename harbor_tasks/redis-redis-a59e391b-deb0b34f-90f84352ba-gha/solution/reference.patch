@@ -1,0 +1,665 @@
+diff --git a/src/server.h b/src/server.h
+index e92e23e..46a629a 100644
+--- a/src/server.h
++++ b/src/server.h
+@@ -3247,10 +3247,12 @@ typedef struct {
+ /* Structure to hold set iteration abstraction. */
+ typedef struct _setTypeOps setTypeOps; /* defined in t_set.c */
+ 
+-typedef struct {
++typedef struct setTypeIterator {
+     robj *subject;
+     int encoding;
+     const setTypeOps *typeOps; /* encoding-specific ops struct, to avoid re-fetching it for every next call */
++    /* typeOps->iterNext, unless iterInit picked a variant of it for this set. */
++    int (*iterNext)(struct setTypeIterator *si, char **str, size_t *len, int64_t *llele);
+     int mode; /* SET_ITER_RAW or SET_ITER_SKIP_EXPIRED */
+     uint64_t expire; /* Expiration of the member returned last, EB_EXPIRE_TIME_INVALID if none */
+     int ii; /* intset iterator */
+@@ -4067,6 +4069,7 @@ int setTypeIsMemberAux(robj *set, char *str, size_t len, int64_t llval, int str_
+ void setTypeInitIterator(setTypeIterator *si, robj *subject, int mode);
+ void setTypeResetIterator(setTypeIterator *si);
+ int setTypeNext(setTypeIterator *si, char **str, size_t *len, int64_t *llele);
++int setTypeNextWithExpire(setTypeIterator *si, char **str, size_t *len, int64_t *llele); /* Internal to t_set.c */
+ sds setTypeNextObject(setTypeIterator *si);
+ int setTypeRandomElement(robj *setobj, char **str, size_t *len, int64_t *llele);
+ unsigned long setTypeSize(const robj *subject);
+diff --git a/src/set_entry.c b/src/set_entry.c
+index 53fb6bc..1512098 100644
+--- a/src/set_entry.c
++++ b/src/set_entry.c
+@@ -13,14 +13,6 @@
+ #include "redisassert.h"
+ #include "set_entry.h"
+ 
+-/* SDS aux bit. If set, the entry has an ExpireMeta located right before the
+- * member sds. */
+-#define SET_ENTRY_AUX_BIT_HAS_EXPIRY 0
+-
+-int sEntryHasExpiry(const SetEntry *sEntry) {
+-    return sdsGetAuxBit(sEntryGetMember(sEntry), SET_ENTRY_AUX_BIT_HAS_EXPIRY);
+-}
+-
+ void *sEntryGetAllocPtr(const SetEntry *sEntry) {
+     char *buf = sdsAllocPtr(sEntryGetMember(sEntry));
+     if (sEntryHasExpiry(sEntry)) buf -= sizeof(ExpireMeta);
+@@ -31,27 +23,10 @@ ExpireMeta *sEntryRefExpiryMeta(SetEntry *sEntry) {
+     return sEntryHasExpiry(sEntry) ? (ExpireMeta *)sEntryGetAllocPtr(sEntry) : NULL;
+ }
+ 
+-uint64_t sEntryGetExpiry(const SetEntry *sEntry) {
+-    if (!sEntryHasExpiry(sEntry))
+-        return EB_EXPIRE_TIME_INVALID;
+-
+-    ExpireMeta *expireMeta = (ExpireMeta *)sEntryGetAllocPtr(sEntry);
+-    if (expireMeta->trash)
+-        return EB_EXPIRE_TIME_INVALID;
+-
+-    return ebGetMetaExpTime(expireMeta);
+-}
+-
+ int sEntryIsExpired(const SetEntry *sEntry) {
+     return setTypeExpireTimeElapsed(sEntryGetExpiry(sEntry));
+ }
+ 
+-size_t sEntryMemUsage(const SetEntry *sEntry) {
+-    size_t size = sdsAllocSize(sEntryGetMember(sEntry));
+-    if (sEntryHasExpiry(sEntry)) size += sizeof(ExpireMeta);
+-    return size;
+-}
+-
+ /* Allocates an entry with an ExpireMeta and a copy of the member. */
+ static SetEntry *sEntryCreateWithExpiry(const char *member, size_t len) {
+     /* SDS_TYPE_5 has no aux bits, so the member needs at least an SDS_TYPE_8
+diff --git a/src/set_entry.h b/src/set_entry.h
+index e034792..7ee5f60 100644
+--- a/src/set_entry.h
++++ b/src/set_entry.h
+@@ -62,6 +62,13 @@
+ 
+ typedef struct _setEntry SetEntry;
+ 
++/* SDS aux bit. If set, the entry has an ExpireMeta located right before the
++ * member sds. */
++#define SET_ENTRY_AUX_BIT_HAS_EXPIRY 0
++
++/* The accessors below are inline since they run per member on the hot paths
++ * of every hashtable-encoded set, including the sets without expirations. */
++
+ /* The SetEntry pointer is the member sds pointer. */
+ static inline sds sEntryGetMember(const SetEntry *sEntry) {
+     return (sds)sEntry;
+@@ -69,7 +76,9 @@ static inline sds sEntryGetMember(const SetEntry *sEntry) {
+ 
+ /* Returns true if the entry carries an ExpireMeta (it has an expiration slot,
+  * which is not necessarily registered in an ebuckets tree yet). */
+-int sEntryHasExpiry(const SetEntry *sEntry);
++static inline int sEntryHasExpiry(const SetEntry *sEntry) {
++    return sdsGetAuxBit(sEntryGetMember(sEntry), SET_ENTRY_AUX_BIT_HAS_EXPIRY);
++}
+ 
+ /* Returns the address of the entry allocation. */
+ void *sEntryGetAllocPtr(const SetEntry *sEntry);
+@@ -81,7 +90,14 @@ ExpireMeta *sEntryRefExpiryMeta(SetEntry *sEntry);
+ /* Returns the expiration time (UNIX time in milliseconds) or
+  * EB_EXPIRE_TIME_INVALID if the entry has none or is not registered in an
+  * ebuckets tree. */
+-uint64_t sEntryGetExpiry(const SetEntry *sEntry);
++static inline uint64_t sEntryGetExpiry(const SetEntry *sEntry) {
++    if (!sEntryHasExpiry(sEntry))
++        return EB_EXPIRE_TIME_INVALID;
++    ExpireMeta *expireMeta = (ExpireMeta *)sEntryGetAllocPtr(sEntry);
++    if (expireMeta->trash)
++        return EB_EXPIRE_TIME_INVALID;
++    return ebGetMetaExpTime(expireMeta);
++}
+ 
+ /* Returns 1 if the entry has an expiration time that has passed, so the member
+  * must be treated as if it did not exist. Counterpart of hEntryIsExpired() of
+@@ -107,7 +123,11 @@ SetEntry *sEntryRemoveExpiry(SetEntry *sEntry, ssize_t *usableDiff);
+ 
+ /* Memory used by the entry, based on the sds alloc fields. This is used for
+  * size accounting and must be consistent with sEntryFree(). */
+-size_t sEntryMemUsage(const SetEntry *sEntry);
++static inline size_t sEntryMemUsage(const SetEntry *sEntry) {
++    size_t size = sdsAllocSize(sEntryGetMember(sEntry));
++    if (sEntryHasExpiry(sEntry)) size += sizeof(ExpireMeta);
++    return size;
++}
+ 
+ /* Frees the entry. If usable is not NULL it is set to the entry memory usage. */
+ void sEntryFree(SetEntry *sEntry, size_t *usable);
+diff --git a/src/t_set.c b/src/t_set.c
+index f6ee100..b39903e 100644
+--- a/src/t_set.c
++++ b/src/t_set.c
+@@ -119,7 +119,7 @@ struct _setTypeOps {
+ };
+ 
+ /* Returns the ops of the given set encoding (OBJ_ENCODING_*). */
+-const setTypeOps *setTypeGetOps(int encoding);
++static inline const setTypeOps *setTypeGetOps(int encoding);
+ 
+ /* One instance per encoding, defined in the section of the encoding below. */
+ extern const setTypeOps setTypeOpsIntset;
+@@ -137,7 +137,7 @@ extern const setTypeOps setTypeOpsHT;
+  * the single place that maps a set's encoding to its backend implementation;
+  * every other function below dispatches through it instead of switching on
+  * robj->encoding itself. */
+-const setTypeOps *setTypeGetOps(int encoding) {
++static inline const setTypeOps *setTypeGetOps(int encoding) {
+     switch (encoding) {
+     case OBJ_ENCODING_INTSET: return &setTypeOpsIntset;
+     case OBJ_ENCODING_LISTPACK: return &setTypeOpsListpack;
+@@ -328,6 +328,18 @@ int setTypeGetExpireAux(robj *set, char *str, size_t len, int64_t llval, int str
+     return ops->getExpire(set, str, len, llval, str_is_sds, expire);
+ }
+ 
++/* The part of setTypeAddMergeExpire() for a source member with an expiration. */
++static int setTypeAddMergeExpireSlow(robj *dst, char *str, size_t len, int64_t llval,
++                                     int str_is_sds, uint64_t expire, int farthest)
++{
++    if (!setTypeHasExpireSupport(dst)) setTypeConvertToExpireEncoding(dst);
++    uint64_t cur;
++    if (setTypeGetExpireAux(dst, str, len, llval, str_is_sds, &cur) &&
++        cur != EB_EXPIRE_TIME_INVALID && (farthest ? cur >= expire : cur <= expire))
++        return 0;
++    return setTypeAddExAux(dst, str, len, llval, str_is_sds, expire);
++}
++
+ /* Adds a member to the destination set of a STORE command, merging the
+  * expiration with member's expiration if it is there already. In the expiration
+  * merge process, a source without an expiration is ignored: the member gets the
+@@ -335,19 +347,15 @@ int setTypeGetExpireAux(robj *set, char *str, size_t len, int64_t llval, int str
+  * one source has expiration, the values is set by the 'farthest' flag:  the
+  * nearest value if it is false (as in SINTERSTORE), or the farthest with if it
+  * is true (as in SUNIONSTORE).
+- * Returns 1 if the member was added, 0 if it was already there. */
+-static int setTypeAddMergeExpire(robj *dst, char *str, size_t len, int64_t llval,
+-                                 int str_is_sds, uint64_t expire, int farthest)
++ * Returns 1 if the member was added, 0 if it was already there.
++ * Inline, since the common case (a source member without an expiration, a plain
++ * add) runs for every member of the sources. */
++static inline int setTypeAddMergeExpire(robj *dst, char *str, size_t len, int64_t llval,
++                                        int str_is_sds, uint64_t expire, int farthest)
+ {
+     if (expire == EB_EXPIRE_TIME_INVALID)
+         return setTypeAddAux(dst, str, len, llval, str_is_sds);
+-
+-    if (!setTypeHasExpireSupport(dst)) setTypeConvertToExpireEncoding(dst);
+-    uint64_t cur;
+-    if (setTypeGetExpireAux(dst, str, len, llval, str_is_sds, &cur) &&
+-        cur != EB_EXPIRE_TIME_INVALID && (farthest ? cur >= expire : cur <= expire))
+-        return 0;
+-    return setTypeAddExAux(dst, str, len, llval, str_is_sds, expire);
++    return setTypeAddMergeExpireSlow(dst, str, len, llval, str_is_sds, expire, farthest);
+ }
+ 
+ /* Deletes a value provided as an sds string from the set. Returns 1 if the
+@@ -410,6 +418,7 @@ void setTypeInitIterator(setTypeIterator *si, robj *subject, int mode) {
+     si->expire = EB_EXPIRE_TIME_INVALID;
+     si->encoding = subject->encoding;
+     si->typeOps = setTypeGetOps(si->encoding);
++    si->iterNext = si->typeOps->iterNext;
+     si->typeOps->iterInit(si);
+ }
+ 
+@@ -418,6 +427,21 @@ void setTypeResetIterator(setTypeIterator *si) {
+     si->typeOps->iterReset(si);
+ }
+ 
++/* The slow path of setTypeNext(), for a member with an expiration. In
++ * skip-expired mode, the members that are logically expired but not yet
++ * removed are not returned (and not removed either). Not inlined, to keep
++ * setTypeNext() small enough to be inlined into its callers. It is not static
++ * since setTypeNext() has external linkage, and an inline function with external
++ * linkage must not use a static one (it is internal to the set implementation). */
++__attribute__((noinline))
++int setTypeNextWithExpire(setTypeIterator *si, char **str, size_t *len, int64_t *llele) {
++    if (si->mode != SET_ITER_SKIP_EXPIRED) return si->encoding;
++    while (setTypeExpireTimeElapsed(si->expire)) {
++        if (si->iterNext(si, str, len, llele) == -1) return -1;
++    }
++    return si->encoding;
++}
++
+ /* Move to the next entry in the set. Returns the object at the current
+  * position, as a string or as an integer.
+  *
+@@ -438,18 +462,17 @@ void setTypeResetIterator(setTypeIterator *si) {
+  * be NULL since the function will try to defensively populate the non
+  * used field with values which are easy to trap if misused.
+  *
+- * When there are no more elements -1 is returned. */
+-int setTypeNext(setTypeIterator *si, char **str, size_t *len, int64_t *llele) {
+-    while (si->typeOps->iterNext(si, str, len, llele) != -1) {
+-        /* In skip-expired mode, the members that are logically expired but not
+-         * yet removed are not returned (and not removed either). */
+-        if (si->expire != EB_EXPIRE_TIME_INVALID &&
+-            si->mode == SET_ITER_SKIP_EXPIRED &&
+-            setTypeExpireTimeElapsed(si->expire))
+-            continue;
+-        return si->encoding;
+-    }
+-    return -1;
++ * When there are no more elements -1 is returned.
++ *
++ * Declared inline (it is still an external definition, see server.h) so that it
++ * gets inlined into the loops of this file, which call it per member. */
++inline int setTypeNext(setTypeIterator *si, char **str, size_t *len, int64_t *llele) {
++    if (si->iterNext(si, str, len, llele) == -1) return -1;
++    /* Only a member with an expiration can be logically expired, so the sets
++     * without expirations never get past this check. */
++    if (unlikely(si->expire != EB_EXPIRE_TIME_INVALID))
++        return setTypeNextWithExpire(si, str, len, llele);
++    return si->encoding;
+ }
+ 
+ /* The not copy on write friendly version but easy to use version
+@@ -650,6 +673,15 @@ int setTypeHasExpireSupport(const robj *set) {
+ int setTypeExpireTimeElapsed(uint64_t expire) {
+     if (expire == EB_EXPIRE_TIME_INVALID) return 0;
+     if (server.allow_access_expired) return 0;
++    /* A member is never expired by this node's clock while replaying the AOF, or
++     * for a command of the master (also the ASM import): they work on the state
++     * the master decided on, which has an explicit SREM for every member that was
++     * removed as expired, so a member that is still there is there. Judging it
++     * by the local clock (a replication lag, a clock skew, a long load) would
++     * make the commands, which depend on it, diverge from the master. */
++    if (server.loading ||
++        (server.current_client && (server.current_client->flags & CLIENT_MASTER)))
++        return 0;
+     return expire < (uint64_t)commandTimeSnapshot();
+ }
+ 
+@@ -762,7 +794,7 @@ static void propagateSetMemberDeletion(redisDb *db, sds key, char *member, size_
+ /* The reply for a member that is logically expired but was not removed yet:
+  * treated as if the member did not exist. */
+ static inline int setMemberIsGone(int exists, uint64_t expire) {
+-    return !exists || (expire != EB_EXPIRE_TIME_INVALID && (long long)expire < commandTimeSnapshot());
++    return !exists || setTypeExpireTimeElapsed(expire);
+ }
+ 
+ /*-----------------------------------------------------------------------------
+@@ -773,31 +805,14 @@ static inline int setMemberIsGone(int exists, uint64_t expire) {
+  * members removes all the expired ones first.
+  *----------------------------------------------------------------------------*/
+ 
+-/* Returns 1 if this node must not remove expired members itself right now: a
+- * replica waits for the SREM of its master, nothing is removed while loading or
+- * while the expiration actions are paused, and a master link is trusted. *deletable
+- * is set to 0 if the expired member must be reported as missing but kept, and
+- * *trusted to 1 if it must be reported as present (the master link applying
+- * commands the master already decided on). */
+-static void setLazyExpiryGuard(int *deletable, int *trusted) {
+-    *deletable = 1;
+-    *trusted = 0;
+-    if (server.masterhost || server.cluster_enabled) {
+-        /* If CLIENT_MASTER, assume valid as long as it was not deleted. In
+-         * cluster mode, also while importing data from the source (a fake master
+-         * client with the CLIENT_MASTER flag), to not delete members still in use. */
+-        if (server.current_client && (server.current_client->flags & CLIENT_MASTER)) {
+-            *trusted = 1;
+-            return;
+-        }
+-        /* For a replica, if a user client, act as if expired but do not delete. */
+-        if (server.masterhost) {
+-            *deletable = 0;
+-            return;
+-        }
+-    }
+-    if (server.loading || isPausedActionsWithUpdate(PAUSE_ACTION_EXPIRE))
+-        *deletable = 0;
++/* Returns 1 if this node may remove a logically expired member itself right
++ * now. A replica waits for the SREM of its master (a user client of a replica
++ * sees the member as missing, but it is kept), and nothing is removed while the
++ * expiration actions are paused. A master link and the loading are never here:
++ * there is no expired member for them, see setTypeExpireTimeElapsed(). */
++static int setLazyDeletable(void) {
++    return !server.masterhost && !server.loading &&
++           !isPausedActionsWithUpdate(PAUSE_ACTION_EXPIRE);
+ }
+ 
+ /* Removes a member that was found logically expired: removes it, propagates the
+@@ -856,14 +871,8 @@ int setTypeIsMemberLazy(redisDb *db, kvobj *set, sds member, int flags, int *set
+     int remove = 0;
+ 
+     if (res && setTypeExpireTimeElapsed(expire)) {
+-        int deletable, trusted;
+-        setLazyExpiryGuard(&deletable, &trusted);
+-        if (trusted) {
+-            res = 1;
+-        } else {
+-            res = 0;
+-            remove = deletable;
+-        }
++        res = 0;
++        remove = setLazyDeletable();
+     }
+ 
+     if (remove) {
+@@ -1878,7 +1887,7 @@ ExpireMeta *setHashtableGetExpireMeta(const robj *set) {
+  * Ops of the hashtable encoding
+  *----------------------------------------------------------------------------*/
+ 
+-static int htRawAddCommon(robj *set, char *str, size_t len, int str_is_sds, uint64_t expire) {
++static inline int htRawAddCommon(robj *set, char *str, size_t len, int str_is_sds, uint64_t expire) {
+     /* Avoid duping the string if it is an sds string. */
+     sds sdsval = str_is_sds ? (sds)str : sdsnewlen(str, len);
+     dict *ht = set->ptr;
+@@ -2042,8 +2051,13 @@ static unsigned long htExpire(robj *set, uint64_t now, unsigned long max, setTyp
+     return info.itemsExpired;
+ }
+ 
++static int htexIterNext(setTypeIterator *si, char **str, size_t *len, int64_t *llele);
++
+ static void htIterInit(setTypeIterator *si) {
+     dictInitIterator(&si->di, si->subject->ptr);
++    /* Only a set that has expiration metadata needs the expiration of every
++     * member, so the sets without it keep the plain htIterNext(). */
++    if (htHasExpire(si->subject->ptr)) si->iterNext = htexIterNext;
+ }
+ 
+ static void htIterReset(setTypeIterator *si) {
+@@ -2056,8 +2070,14 @@ static int htIterNext(setTypeIterator *si, char **str, size_t *len, int64_t *lle
+     *str = dictGetKey(de);
+     *len = sdslen(*str);
+     *llele = -123456789; /* Not needed. Defensive. */
+-    if (htHasExpire((dict *)si->subject->ptr))
+-        si->expire = sEntryGetExpiry((SetEntry *)*str);
++    return 0;
++}
++
++/* htIterNext() for a set that has expiration metadata: also reports the
++ * expiration of the member. */
++static int htexIterNext(setTypeIterator *si, char **str, size_t *len, int64_t *llele) {
++    if (htIterNext(si, str, len, llele) == -1) return -1;
++    si->expire = sEntryGetExpiry((SetEntry *)*str);
+     return 0;
+ }
+ 
+@@ -2180,7 +2200,14 @@ void saddCommand(client *c) {
+ 
+     set = lookupKeyWriteWithLink(c->db,c->argv[1], &link);
+     if (checkType(c,set,OBJ_SET)) return;
+-    
++
++    /* Remove the members that are logically expired first, and propagate the SREM
++     * of each: a member that is added again must not be replaced silently, because
++     * a replica (or the AOF) that does not judge by its own clock would keep the
++     * old one, with its expiration. If they were all expired, the key is gone. */
++    if (set && setTypeHasExpireSupport(set) && setTypeExpireIfNeeded(c->db, set))
++        set = lookupKeyWriteWithLink(c->db, c->argv[1], &link);
++
+     if (set == NULL) {
+         robj *o = setTypeCreate(c->argv[2]->ptr, c->argc - 2);
+         set = dbAddByLink(c->db, c->argv[1], &o, &link);
+@@ -3059,6 +3086,15 @@ void sinterGenericCommand(client *c, robj **setkeys,
+             zfree(sets);
+             return;
+         }
++        /* The result of a STORE command is written as a set, so remove the
++         * logically expired members of its sources first, with the SREM of each
++         * propagated: the replica must not decide on its own which ones count. */
++        if (dstkey && setTypeHasExpireSupport(kv) && setTypeExpireIfNeeded(c->db, kv)) {
++            empty += 1;
++            sets[j].set = NULL;
++            sets[j].oldsize = 0;
++            continue;
++        }
+         sets[j].set = kv;
+         if (server.memory_tracking_enabled)
+             sets[j].oldsize = kvobjAllocSize(kv);
+@@ -3344,6 +3380,14 @@ void sunionDiffGenericCommand(client *c, robj **setkeys, int setnum,
+             zfree(sets);
+             return;
+         }
++        /* The result of a STORE command is written as a set, so remove the
++         * logically expired members of its sources first, with the SREM of each
++         * propagated: the replica must not decide on its own which ones count. */
++        if (dstkey && setTypeHasExpireSupport(setobj) && setTypeExpireIfNeeded(c->db, setobj)) {
++            sets[j].set = NULL;
++            sets[j].oldsize = 0;
++            continue;
++        }
+         /* For a SET's encoding, according to the factory method setTypeCreate(), currently have 3 types:
+          * 1. OBJ_ENCODING_INTSET
+          * 2. OBJ_ENCODING_LISTPACK
+@@ -4064,7 +4108,6 @@ void spersistCommand(client *c) {
+     long numMembers = 0;
+     size_t oldsize = 0;
+     robj *keyArg = c->argv[1];
+-    const int obey = mustObeyClient(c); /* From the master, or loading the AOF. */
+ 
+     kvobj *set = lookupKeyWrite(c->db, keyArg);
+     if (checkType(c, set, OBJ_SET))
+@@ -4104,10 +4147,8 @@ void spersistCommand(client *c) {
+             res = SME_NO_MEMBER;
+         } else if (expire == EB_EXPIRE_TIME_INVALID) {
+             res = SME_NO_TTL;
+-        } else if (!obey && (long long)expire < commandTimeSnapshot()) {
+-            /* Already expired. Pretend there is no such member. A master or the
+-             * AOF is not evaluated against this node's clock: the propagated
+-             * command only lists the members the master persisted. */
++        } else if (setTypeExpireTimeElapsed(expire)) {
++            /* Already expired. Pretend there is no such member. */
+             res = SME_NO_MEMBER;
+         } else {
+             serverAssert(setTypeGetOps(set->encoding)->setExpire(set, member, sdslen(member), 0, 1,
+@@ -4260,7 +4301,6 @@ static int parseSaddexArgs(client *c, int *flags, long long *expireTime, int *ex
+ 
+ void saddexCommand(client *c) {
+     int flags = 0, firstMemberPos = 0, memberCount = 0, expireTimePos = -1;
+-    const int obey = mustObeyClient(c); /* From the master, or loading the AOF. */
+     long long expireTime = EB_EXPIRE_TIME_INVALID;
+     int64_t oldlen, newlen;
+     size_t oldsize = 0;
+@@ -4274,6 +4314,11 @@ void saddexCommand(client *c) {
+     if (checkType(c, set, OBJ_SET))
+         return;
+ 
++    /* Remove the members that are logically expired first, with the SREM of each
++     * propagated, as SADD does. If they were all expired, the key is gone. */
++    if (set && setTypeHasExpireSupport(set) && setTypeExpireIfNeeded(c->db, set))
++        set = lookupKeyWriteWithLink(c->db, keyArg, &link);
++
+     /* With MXX all the members must exist, so a missing key means nothing is added. */
+     if (!set && (flags & SME_MXX)) {
+         addReplyLongLong(c, 0);
+@@ -4285,10 +4330,8 @@ void saddexCommand(client *c) {
+     const int pastTime = setsExpire && checkAlreadyExpired(expireTime);
+ 
+     /* The conditions are all or nothing: check them before changing anything. A
+-     * member that is logically expired but not removed yet does not exist. A
+-     * master or the AOF already evaluated them, and the local clock must not
+-     * overrule it. */
+-    if (set && !obey && (flags & (SME_MXX | SME_MNX))) {
++     * member that is logically expired but not removed yet does not exist. */
++    if (set && (flags & (SME_MXX | SME_MNX))) {
+         int found = 0;
+         for (int i = 0; i < memberCount; i++) {
+             uint64_t cur;
+@@ -4347,7 +4390,7 @@ void saddexCommand(client *c) {
+             uint64_t cur;
+             int exists = setTypeGetExpire(set, member, &cur);
+             /* A member that is logically expired but not removed yet is added again. */
+-            int changed = (!obey && setMemberIsGone(exists, cur)) || !exists ||
++            int changed = setMemberIsGone(exists, cur) ||
+                           (setsExpire ? cur != (uint64_t)expireTime
+                                       : (cur != EB_EXPIRE_TIME_INVALID && !(flags & SME_KEEPTTL)));
+             if (!changed) continue;
+diff --git a/tests/unit/type/set-member-expire.tcl b/tests/unit/type/set-member-expire.tcl
+index 9bf29c7..e4efec1 100644
+--- a/tests/unit/type/set-member-expire.tcl
++++ b/tests/unit/type/set-member-expire.tcl
+@@ -683,7 +683,7 @@ start_server {tags {"external:skip needs:repl needs:debug"}} {
+             {sadd s1 a b c}
+             {spexpireat s1 * MEMBERS 2 a b}
+             {spexpireat s1 * NX MEMBERS 1 c}
+-            {spersist s1 MEMBERS 2 a nosuch}
++            {spersist s1 MEMBERS 1 a}
+             {spexpireat s1 * MEMBERS 2 a b}
+             {srem s1 c}
+             {saddex s1 PXAT * MEMBERS 2 x y}
+@@ -692,6 +692,28 @@ start_server {tags {"external:skip needs:repl needs:debug"}} {
+         }
+         close_replication_stream $repl
+     } {} {needs:repl}
++
++    test "SPERSIST - Only the members that were persisted are propagated" {
++        r flushall
++        r debug set-active-expire 0
++        r sadd s1 live nottl gone
++        r sexpire s1 1000 MEMBERS 1 live
++        sme_make_expired r s1 {gone}
++        set repl [attach_to_replication_stream]
++        # A member without a ttl, a missing one and a logically expired one are not persisted.
++        assert_equal {1 -1 -2 -2} [r spersist s1 MEMBERS 4 live nottl nosuch gone]
++        r sexpire s1 1000 MEMBERS 1 live
++        assert_equal {-1 -1 -2 -2} [r spersist s1 MEMBERS 4 nottl nottl nosuch gone] ;# nothing persisted
++        r sadd other trigger
++        assert_replication_stream $repl {
++            {select *}
++            {spersist s1 MEMBERS 1 live}
++            {spexpireat s1 * MEMBERS 1 live}
++            {sadd other trigger}
++        }
++        close_replication_stream $repl
++        r debug set-active-expire 1
++    } {OK} {needs:repl}
+ }
+ 
+ # ---------------------------------------------------------------------------
+@@ -765,7 +787,8 @@ start_server {tags {"external:skip needs:debug"}} {
+             sme_mixed_set r
+             assert_equal [r sadd myset e1 x1 new] 2
+             assert_equal [r sttl myset MEMBERS 3 e1 x1 new] [list $E_NO_TTL [r sttl myset MEMBERS 1 x1] $E_NO_TTL]
+-            assert_equal [r scard myset] 6
++            # The expired members are removed first (e2 is gone), and e1 is added again.
++            assert_equal [r scard myset] 5
+             r debug set-active-expire 1
+         }
+ 
+@@ -884,12 +907,14 @@ start_server {tags {"external:skip needs:debug"}} {
+             assert_equal [r sintercard 2 myset other] 1
+             assert_equal [r sunioncard 2 myset other] 6
+             assert_equal [r sdiffcard 2 myset other] 2
++            # The sources were not changed by the commands that do not store.
++            assert_equal [r scard myset] 5
++            # The commands that store remove the expired members of the sources first.
+             assert_equal [r sinterstore dst myset other] 1
++            assert_equal [r scard myset] 3
+             assert_equal [r sunionstore dst myset other] 6
+             assert_equal [r sdiffstore dst myset other] 2
+             assert_equal [lsort [r smembers dst]] {x2 x3}
+-            # The sources were not changed.
+-            assert_equal [r scard myset] 5
+             r debug set-active-expire 1
+         }
+ 
+@@ -2209,3 +2234,105 @@ start_server {tags {"external:skip needs:repl"}} {
+         }
+     }
+ }
++
++# ---------------------------------------------------------------------------
++# The master decides which members are expired: the commands that would
++# otherwise depend on the clock of the node that applies them propagate the
++# removal of the expired members first, and the replicas and the AOF replay
++# trust the stream.
++# ---------------------------------------------------------------------------
++
++start_server {tags {"external:skip needs:repl needs:debug"}} {
++    foreach enc $::sme_encodings {
++        sme_force_encoding r $enc
++
++        test "SADD, SADDEX and the STORE commands propagate the removal of the expired members first ($enc)" {
++            r flushall
++            r debug set-active-expire 0
++            sme_create_set r s {a b c}
++            sme_make_expired r s {a}
++            set repl [attach_to_replication_stream]
++            r sadd s a new
++            r sadd s2 x
++            r saddex s EX 100 MEMBERS 1 b
++            sme_make_expired r s {b}
++            r saddex s EX 100 MEMBERS 1 b
++            sme_make_expired r s {b}
++            r sunionstore dst s s2
++            assert_replication_stream $repl {
++                {multi}
++                {select *}
++                {srem s a}
++                {sadd s a new}
++                {exec}
++                {sadd s2 x}
++                {saddex s PXAT * MEMBERS 1 b}
++                {spexpireat s * MEMBERS 1 b}
++                {multi}
++                {srem s b}
++                {saddex s PXAT * MEMBERS 1 b}
++                {exec}
++                {spexpireat s * MEMBERS 1 b}
++                {multi}
++                {srem s b}
++                {sunionstore dst s s2}
++                {exec}
++            }
++            close_replication_stream $repl
++            r debug set-active-expire 1
++        } {OK} {needs:repl}
++    }
++}
++
++start_server {tags {"external:skip needs:debug"} overrides {appendonly yes appendfsync always}} {
++    test "AOF replay does not expire the members by the clock of the replay" {
++        r flushall
++        r debug set-active-expire 0
++        r sadd s k j
++        r sexpire s 1 MEMBERS 1 k
++        r sadd s k other     ;# k is still a member: it keeps its expiration
++        r sadd src x y
++        r sexpire src 1 MEMBERS 1 x
++        r smove src dst x    ;# x moves with its expiration
++        after 1500
++        assert_equal {-2 -1 -1} [r sttl s MEMBERS 3 k j other]
++        r debug loadaof
++        r debug set-active-expire 0
++        # k is as expired as it was, and not a member that does not expire.
++        assert_equal {-2 -1 -1} [r sttl s MEMBERS 3 k j other]
++        assert_equal {-2} [r sttl dst MEMBERS 1 x]
++        r debug set-active-expire 1
++    } {OK} {needs:debug}
++}
++
++start_server {tags {"external:skip needs:repl needs:debug"}} {
++    start_server {} {
++        set master [srv -1 client]
++        set replica [srv 0 client]
++
++        test "A replica applies the commands of the master, whatever its clock says" {
++            $replica replicaof [srv -1 host] [srv -1 port]
++            wait_for_condition 100 100 {[s 0 master_link_status] eq {up}} else {fail "no sync"}
++            $master debug set-active-expire 0
++            $master saddex s PX 1500 MEMBERS 1 k
++            wait_for_ofs_sync $master $replica
++
++            # The replica is busy while k expires, and then applies the SADD, which
++            # the master executed while k was still a member.
++            set rd [redis_deferring_client -1]
++            set rd_replica [redis_deferring_client]
++            $rd_replica debug sleep 2
++            after 100
++            $master sadd s k j
++            after 1700
++            assert_equal {-2 -1} [$master sttl s MEMBERS 2 k j]
++            $rd_replica read
++            wait_for_ofs_sync $master $replica
++            # k is expired on the replica too, and it was not added as a new member.
++            assert_equal {-2 -1} [$replica sttl s MEMBERS 2 k j]
++            $rd close
++            $rd_replica close
++            $master debug set-active-expire 1
++        }
++    }
++}
