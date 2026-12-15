@@ -138,7 +138,7 @@ def collect_tag_sets(done_tasks: set[str]) -> tuple[set[str], set[str], set[str]
             if "evaluating" in statuses:
                 protected.add(tag)
             elif "accepted" in statuses:
-                if (tslug in done_tasks or tag in archived_pub) and (time.time() - newest_mt) >= 2700:
+                if tslug in done_tasks or tag in archived_pub:
                     archived_pub.add(tag)
                 else:
                     protected.add(tag)
@@ -188,6 +188,30 @@ def run_cycle() -> None:
     done_tasks = load_archived_tasks()
     protected, rejected, archived_pub = collect_tag_sets(done_tasks)
 
+    # 0. Reclaim exited/dead cwci containers and 0-container *-airgap bridge networks BEFORE listing used images
+    rm_ctrs = 0
+    exited_out = subprocess.run(
+        ["docker", "ps", "-a", "--filter", "status=exited", "--filter", "status=dead", "--format", "{{.ID}}\t{{.Image}}\t{{.Names}}"],
+        capture_output=True, text=True, timeout=120,
+    )
+    if exited_out.returncode == 0:
+        for ln in exited_out.stdout.splitlines():
+            parts = ln.split("\t")
+            if len(parts) < 3:
+                continue
+            cid, cimg, cname = parts[0].strip(), parts[1].strip(), parts[2].strip()
+            if cname == "cwci-keepalive-gha-verifier":
+                continue
+            if cname.startswith(("cwci-rec-", "cwci-probe-")) or cname.endswith("verifier-1") or cimg.startswith(("hardci-gha:", "hardci-gha-base:")):
+                if subprocess.run(["docker", "rm", "-f", cid], capture_output=True, timeout=60).returncode == 0:
+                    rm_ctrs += 1
+
+    nets_out = subprocess.run(["docker", "network", "ls", "--format", "{{.Name}}"], capture_output=True, text=True, timeout=60)
+    if nets_out.returncode == 0:
+        for nname in nets_out.stdout.splitlines():
+            if nname.strip().endswith("-airgap"):
+                subprocess.run(["docker", "network", "rm", nname.strip()], capture_output=True, timeout=30)
+
     ps_out = subprocess.run(["docker", "ps", "-a", "--format", "{{.Image}}\t{{.Names}}"], capture_output=True, text=True, timeout=240)
     used_imgs: set[str] = set()
     active_names: list[str] = []
@@ -233,7 +257,7 @@ def run_cycle() -> None:
             age_h = parse_age_hours(created_at)
             should_rm = False
             if tag.startswith("hardci-gha:"):
-                if (tag in rejected and age_h >= rej_min_h) or (tag in archived_pub and age_h >= 0.5) or (tag not in archived_pub and age_h >= 5.0):
+                if (tag in rejected and age_h >= rej_min_h) or (tag in archived_pub) or (tag not in archived_pub and age_h >= 5.0):
                     should_rm = True
             elif tag.startswith(("hardci-gha-base:", "hardci-probe-cache:")):
                 if age_h >= base_min_h:
@@ -287,36 +311,41 @@ def run_cycle() -> None:
                         verified_tar_names.add(rimg.replace("/", "_").replace(":", "_") + ".tar.gz")
                 except Exception:
                     pass
-        for fp in IMG_LOCAL.iterdir():
-            if not fp.is_file():
+        for img_dir in {IMG_LOCAL, Path("/mnt/sdc/home/huangy956/cwci-images-staging")} if IS_205 else {IMG_LOCAL}:
+            if not img_dir.is_dir():
                 continue
-            if fp.name in verified_tar_names:
-                busy = subprocess.run(["pgrep", "-f", fp.name], capture_output=True).returncode == 0
-                if not busy:
+            for fp in img_dir.iterdir():
+                if not fp.is_file():
+                    continue
+                if fp.name in verified_tar_names:
+                    busy = subprocess.run(["pgrep", "-f", fp.name], capture_output=True).returncode == 0
+                    if not busy:
+                        fp.unlink(missing_ok=True)
+                        removed_tars += 1
+                elif ".tmp" in fp.name and (time.time() - fp.stat().st_mtime) > 1800 and subprocess.run(["pgrep", "-f", fp.name], capture_output=True).returncode != 0:
                     fp.unlink(missing_ok=True)
                     removed_tars += 1
-            elif ".tmp" in fp.name and (time.time() - fp.stat().st_mtime) > 3 * 3600:
-                fp.unlink(missing_ok=True)
-                removed_tars += 1
 
-    # 4. Reclaim >2h stale subdirectories in our own /dev/shm/<user>-gha-work
+    # 4. Reclaim >2h stale subdirectories in our own /dev/shm/<user>-gha-work and /var/tmp/<user>-cwci-gha-work
     removed_shm = 0
-    if SHM_WORK.is_dir():
-        now = time.time()
-        active_blob = " ".join(active_names)
-        for entry in SHM_WORK.iterdir():
-            try:
-                if (now - entry.stat().st_mtime) < 7200:
-                    continue
-                if entry.name[:20] in active_blob:
-                    continue
-                if entry.is_dir():
-                    shutil.rmtree(entry, ignore_errors=True)
-                else:
-                    entry.unlink(missing_ok=True)
-                removed_shm += 1
-            except Exception:
-                pass
+    work_dirs = [SHM_WORK, Path("/var/tmp/huangy956-cwci-gha-work") if IS_205 else Path("/var/tmp/jiangty9-cwci-gha-work")]
+    for wdir in work_dirs:
+        if wdir.is_dir():
+            now = time.time()
+            active_blob = " ".join(active_names)
+            for entry in wdir.iterdir():
+                try:
+                    if (now - entry.stat().st_mtime) < 7200:
+                        continue
+                    if entry.name[:20] in active_blob:
+                        continue
+                    if entry.is_dir():
+                        shutil.rmtree(entry, ignore_errors=True)
+                    else:
+                        entry.unlink(missing_ok=True)
+                    removed_shm += 1
+                except Exception:
+                    pass
 
     # 5. Gentle anonymous 64-hex dangling volume batch cleanup on server-205 (10 per cycle)
     removed_vols = 0
@@ -362,7 +391,7 @@ def run_cycle() -> None:
     after_shm = free_gb("/dev/shm")
     print(
         f"[autoclean-{HOST_TAG} {time.strftime('%H:%M:%S')}] "
-        f"rm_imgs={removed_imgs} rm_dangling={dangling_rm} rm_tars={removed_tars} rm_shm={removed_shm} rm_vols={removed_vols} rm_gitlocks={rm_git_locks} builder_pruned={builder_pruned} | "
+        f"rm_ctrs={rm_ctrs} rm_imgs={removed_imgs} rm_dangling={dangling_rm} rm_tars={removed_tars} rm_shm={removed_shm} rm_vols={removed_vols} rm_gitlocks={rm_git_locks} builder_pruned={builder_pruned} | "
         f"disk({DISK_PATH}) {before_disk}G->{after_disk}G | shm {before_shm}G->{after_shm}G",
         flush=True,
     )

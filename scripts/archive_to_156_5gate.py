@@ -33,12 +33,14 @@ from pathlib import Path
 IS_205 = socket.gethostname() == "user205-V2" or os.path.isdir("/var/tmp/huangy956-cwci-state")
 if IS_205:
     TASKS_DIR = Path("/mnt/sdc/home/huangy956/CrossWorkFlowCI-Factory-publish/harbor_tasks")
-    IMG_LOCAL = Path("/var/tmp/huangy956-cwci-images")
+    IMG_LOCAL = Path("/mnt/sdc/home/huangy956/cwci-images-staging")
+    LEGACY_IMG_LOCAL = Path("/var/tmp/huangy956-cwci-images")
     STATE_FILE = Path("/var/tmp/huangy956-cwci-state/archived_to_156.json")
     HOST_TAG = "205"
 else:
     TASKS_DIR = Path("/home/jiangty9/CrossWorkFlowCI-Factory-publish/harbor_tasks")
     IMG_LOCAL = Path("/var/tmp/jiangty9-cwci-images")
+    LEGACY_IMG_LOCAL = Path("/var/tmp/jiangty9-cwci-images")
     STATE_FILE = Path("/var/tmp/jiangty9-cwci-state/archived_to_156.json")
     HOST_TAG = "236"
 
@@ -151,9 +153,12 @@ def sync_once() -> None:
         remote_tar = f"{REMOTE_IMG_DIR}/{tar_name}"
         remote_tmp = f"{REMOTE_IMG_DIR}/.{tar_name}.{HOST_TAG}.{os.getpid()}.tmp"
         local_tar = IMG_LOCAL / tar_name
+        legacy_tar = LEGACY_IMG_LOCAL / tar_name
+        if not local_tar.is_file() and legacy_tar.is_file():
+            local_tar = legacy_tar
 
         # Wait if eval is currently exporting or scp'ing this exact image
-        in_flight = subprocess.run(["pgrep", "-f", f"docker save {runner_img}"], capture_output=True).returncode == 0
+        in_flight = subprocess.run(["pgrep", "-f", f"[d]ocker save {runner_img}"], capture_output=True).returncode == 0
         if in_flight:
             continue
 
@@ -180,6 +185,7 @@ def sync_once() -> None:
                     continue
                 print(f"[archive156-{HOST_TAG}] live image {runner_img} passed pre-pack health ({img_msg}); exporting...", flush=True)
                 IMG_LOCAL.mkdir(parents=True, exist_ok=True)
+                local_tar = IMG_LOCAL / tar_name
                 local_tar.unlink(missing_ok=True)
                 ltmp = IMG_LOCAL / f".{tar_name}.{os.getpid()}.tmp"
                 comp = "pigz -1" if subprocess.run(["which", "pigz"], capture_output=True).returncode == 0 else "gzip -1"
@@ -218,7 +224,14 @@ def sync_once() -> None:
         )
         done.add(tname)
         save_done(done)
-        print(f"[archive156-{HOST_TAG}] 5-GATE VERIFIED archived+synced {tname} ({loc_detail}, sha256={expected_sha[:12] or 'peer'}) -> 156-15!", flush=True)
+        # Immediate post-verify cleanup: remove local duplicate .tar.gz and unused local hardci-gha:* image
+        for tp in {IMG_LOCAL / tar_name, LEGACY_IMG_LOCAL / tar_name}:
+            if tp.is_file() and subprocess.run(["pgrep", "-f", tp.name], capture_output=True).returncode != 0:
+                tp.unlink(missing_ok=True)
+        ps_chk = subprocess.run(["docker", "ps", "-a", "--filter", f"ancestor={runner_img}", "-q"], capture_output=True, text=True)
+        if ps_chk.returncode == 0 and not ps_chk.stdout.strip():
+            subprocess.run(["docker", "rmi", runner_img], capture_output=True, timeout=120)
+        print(f"[archive156-{HOST_TAG}] 5-GATE VERIFIED archived+synced+cleaned_local {tname} ({loc_detail}, sha256={expected_sha[:12] or 'peer'}) -> 156-15!", flush=True)
 
 
 if __name__ == "__main__":
