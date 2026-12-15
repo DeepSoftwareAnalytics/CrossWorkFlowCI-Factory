@@ -4470,6 +4470,35 @@ jobs:
             (bdir / "wrong" / "pyproject.toml").write_text('[project]\ndependencies = ["torch==2.6.0", "numpy"]\n')
             self.assertTrue(packager._has_heavy_ml_deps(bdir))
 
+    def test_v1055_verified_docker_archive_rejects_empty_stub_and_missing_manifest(self) -> None:
+        import gzip
+        import io
+        from cwci import packager
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. A 10-byte empty gzip passes `gzip -t` in shell, MUST be rejected!
+            stub = root / "empty.tar.gz"
+            with gzip.open(stub, "wb") as fh:
+                fh.write(b"")
+            self.assertFalse(packager._verify_local_docker_tar_gz(stub))
+            # 2. A tar.gz without manifest.json MUST be rejected even when >= threshold
+            no_mf = root / "no_manifest.tar.gz"
+            with patch.object(packager, "_MIN_VALID_IMAGE_ARCHIVE_BYTES", 64):
+                with tarfile.open(no_mf, "w:gz") as tf:
+                    data = b"x" * 512
+                    ti = tarfile.TarInfo("dummy.txt")
+                    ti.size = len(data)
+                    tf.addfile(ti, io.BytesIO(data))
+                self.assertFalse(packager._verify_local_docker_tar_gz(no_mf))
+                # 3. Valid tar.gz containing manifest.json >= threshold passes
+                ok_tar = root / "valid.tar.gz"
+                with tarfile.open(ok_tar, "w:gz") as tf:
+                    data = b'[{"Config":"cfg.json","Layers":["a/layer.tar"]}]' + b" " * 256
+                    ti = tarfile.TarInfo("manifest.json")
+                    ti.size = len(data)
+                    tf.addfile(ti, io.BytesIO(data))
+                self.assertTrue(packager._verify_local_docker_tar_gz(ok_tar))
+
     def test_v1054_historical_test_suite_size_counter(self) -> None:
         import gzip
         from cwci import auditor, gha_packager

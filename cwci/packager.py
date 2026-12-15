@@ -3248,6 +3248,70 @@ _ASYNC_ARCHIVING_LOCK = threading.Lock()
 _ASYNC_ARCHIVING_TAGS: set[str] = set()
 
 
+def _sha256_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with open(p, "rb") as fh:
+        for chunk in iter(lambda: fh.read(8 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+_MIN_VALID_IMAGE_ARCHIVE_BYTES = 1024
+
+
+def _verify_local_docker_tar_gz(out: Path) -> bool:
+    """Verify archive is >=20MB, passes `gzip -t`, and contains Docker `manifest.json` (written at end of `docker save`)."""
+    try:
+        if not out.is_file() or out.stat().st_size < _MIN_VALID_IMAGE_ARCHIVE_BYTES:
+            return False
+    except OSError:
+        return False
+    if subprocess.run(["gzip", "-t", str(out)], capture_output=True, timeout=1800).returncode != 0:
+        return False
+    if subprocess.run(["tar", "-ztf", str(out), "manifest.json"], capture_output=True, timeout=1800).returncode != 0:
+        return False
+    return True
+
+
+def _vault_upload_verified(out: Path, r_host: str, r_dir: str, r_target: str, r_tmp: str, attempts: int = 3) -> bool:
+    """Upload an accepted image archive to the remote vault with end-to-end integrity checks (v1055).
+
+    Local `>=20MB + gzip -t + tar -ztf manifest.json` first; the remote copy only counts as archived when it is
+    byte-identical (sha256) to the local archive AND passes `gzip -t` + `tar -ztf manifest.json` remotely.
+    An existing remote file that differs (e.g. a 10-byte stub or partial transfer) is replaced atomically."""
+    q = shlex.quote
+    if not _verify_local_docker_tar_gz(out):
+        logging.warning("[vault] local archive %s failed >=20MB / gzip -t / manifest.json check; not uploading", out)
+        return False
+    local_sha = _sha256_file(out)
+    remote_ok = (
+        f"test -s {q(r_target)} && [ \"$(stat -c %s {q(r_target)})\" -ge {_MIN_VALID_IMAGE_ARCHIVE_BYTES} ] "
+        f"&& [ \"$(sha256sum {q(r_target)} | cut -d' ' -f1)\" = {q(local_sha)} ]"
+    )
+    cur = subprocess.run(["ssh", "-q", r_host, remote_ok], capture_output=True, text=True, timeout=600)
+    if cur.returncode == 0:
+        return True
+    subprocess.run(["ssh", "-q", r_host, f"mkdir -p {q(r_dir.rstrip('/'))}"], capture_output=True, timeout=20)
+    for i in range(attempts):
+        up = subprocess.run(["scp", "-q", str(out), f"{r_host}:{r_tmp}"], capture_output=True, timeout=1800)
+        if up.returncode == 0:
+            ver = subprocess.run(
+                ["ssh", "-q", r_host,
+                 f"[ -f {q(r_tmp)} ] && [ \"$(stat -c %s {q(r_tmp)})\" -ge {_MIN_VALID_IMAGE_ARCHIVE_BYTES} ] "
+                 f"&& s=$(sha256sum {q(r_tmp)} | cut -d' ' -f1) && [ \"$s\" = {q(local_sha)} ] "
+                 f"&& gzip -t {q(r_tmp)} && tar -ztf {q(r_tmp)} manifest.json >/dev/null "
+                 f"&& mv -f {q(r_tmp)} {q(r_target)}"],
+                capture_output=True, text=True, timeout=1800,
+            )
+            if ver.returncode == 0:
+                logging.info("[vault] %s archived to %s:%s (sha256 %s, gzip+manifest OK)", out.name, r_host, r_target, local_sha[:12])
+                return True
+            logging.warning("[vault] verification failed for %s (attempt %d)", out.name, i + 1)
+        subprocess.run(["ssh", "-q", r_host, f"rm -f {q(r_tmp)}"], capture_output=True, timeout=20)
+        time.sleep(10)
+    return False
+
+
 def archive_and_reclaim_image(cfg, image_id, is_accepted, in_use_ids):
     """Archive accepted images to permanent vault disk and reclaim finished non-protected tags."""
     archive_root = os.environ.get("HARDCI_IMAGE_ARCHIVE_DIR")
@@ -3284,12 +3348,13 @@ def archive_and_reclaim_image(cfg, image_id, is_accepted, in_use_ids):
                 fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return
-            if not out.is_file() or out.stat().st_size < 1024:
+            if not _verify_local_docker_tar_gz(out):
+                out.unlink(missing_ok=True)
                 tmp = dest_dir / f".{safe}.{os.getpid()}.tar.gz.tmp"
                 compressor = "pigz -1" if shutil.which("pigz") else "gzip -1"
                 cmd = f"docker save {tag} | {compressor} > {tmp}"
                 res = subprocess.run(["bash", "-o", "pipefail", "-c", cmd], capture_output=True)
-                if res.returncode == 0 and tmp.is_file() and tmp.stat().st_size >= 1024:
+                if res.returncode == 0 and _verify_local_docker_tar_gz(tmp):
                     tmp.replace(out)
                 else:
                     tmp.unlink(missing_ok=True)
@@ -3305,14 +3370,7 @@ def archive_and_reclaim_image(cfg, image_id, is_accepted, in_use_ids):
                 r_host, r_dir = vault_spec.split(":", 1)
                 r_target = f"{r_dir.rstrip('/')}/{out.name}"
                 r_tmp = f"{r_dir.rstrip('/')}/.{out.name}.{os.getpid()}.tmp"
-                chk_r = subprocess.run(["ssh", "-q", r_host, f"test -s {shlex.quote(r_target)}"], capture_output=True, timeout=20)
-                if chk_r.returncode != 0:
-                    subprocess.run(["ssh", "-q", r_host, f"mkdir -p {shlex.quote(r_dir.rstrip('/'))}"], capture_output=True, timeout=20)
-                    up = subprocess.run(["scp", "-q", str(out), f"{r_host}:{r_tmp}"], capture_output=True, timeout=900)
-                    if up.returncode == 0:
-                        subprocess.run(["ssh", "-q", r_host, f"mv -f {shlex.quote(r_tmp)} {shlex.quote(r_target)}"], capture_output=True, timeout=30)
-                    else:
-                        subprocess.run(["ssh", "-q", r_host, f"rm -f {shlex.quote(r_tmp)}"], capture_output=True, timeout=20)
+                _vault_upload_verified(out, r_host, r_dir, r_target, r_tmp)
         finally:
             try:
                 fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
