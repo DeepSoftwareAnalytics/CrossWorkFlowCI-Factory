@@ -1,0 +1,848 @@
+diff --git a/internal/daemon/enqueue_provider_task_control.go b/internal/daemon/enqueue_provider_task_control.go
+index 600d6f0..fec3231 100644
+--- a/internal/daemon/enqueue_provider_task_control.go
++++ b/internal/daemon/enqueue_provider_task_control.go
+@@ -198,8 +198,12 @@ func (server *Server) handleResumeTask(response http.ResponseWriter, request *ht
+ 		}
+ 	}
+ 	if _, bound := server.providerSessions.get(taskID); bound {
+-		writeError(response, http.StatusConflict, "task already has a live Runtime")
+-		return
++		cleanupContext, cancel := context.WithTimeout(request.Context(), server.runtimeStopTimeout)
++		defer cancel()
++		if !server.providerSessions.waitAbsent(cleanupContext, taskID) {
++			writeError(response, http.StatusConflict, "task already has a live Runtime")
++			return
++		}
+ 	}
+ 	if input.hasSelection() {
+ 		if _, ok := server.recordSelectedRuntimeConfig(response, found, "", input); !ok {
+diff --git a/internal/daemon/provider_session_assembler_pi.go b/internal/daemon/provider_session_assembler_pi.go
+index 5a9c912..0befa99 100644
+--- a/internal/daemon/provider_session_assembler_pi.go
++++ b/internal/daemon/provider_session_assembler_pi.go
+@@ -62,7 +62,6 @@ func (a piAssembler) SandboxCommand(assembly providerSessionAssembly) ([]string,
+ 	}
+ 	args := []string{a.sandboxBridge, "--provider", "pi", "--", providerBinary, "--mode", "rpc"}
+ 	if sessionPath := strings.TrimSpace(assembly.request.Continuation.NativeSessionPath); sessionPath != "" {
+-		// Session discovery retains host paths; Pi must reopen the mounted file.
+ 		if root := strings.TrimSpace(assembly.facts().HostTaskRoot); root != "" {
+ 			if relative, err := filepath.Rel(root, sessionPath); err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+ 				sessionPath = path.Join("/task", filepath.ToSlash(relative))
+diff --git a/internal/daemon/provider_session_control.go b/internal/daemon/provider_session_control.go
+index ab6697a..8967f1b 100644
+--- a/internal/daemon/provider_session_control.go
++++ b/internal/daemon/provider_session_control.go
+@@ -25,10 +25,11 @@ import (
+ type providerSessionRegistry struct {
+ 	mu       sync.RWMutex
+ 	sessions map[string]runtime.ProviderSession
++	changed  chan struct{}
+ }
+ 
+ func newProviderSessionRegistry() *providerSessionRegistry {
+-	return &providerSessionRegistry{sessions: make(map[string]runtime.ProviderSession)}
++	return &providerSessionRegistry{sessions: make(map[string]runtime.ProviderSession), changed: make(chan struct{})}
+ }
+ 
+ func (r *providerSessionRegistry) bind(taskID string, session runtime.ProviderSession) error {
+@@ -70,9 +71,32 @@ func (r *providerSessionRegistry) remove(taskID string) runtime.ProviderSession
+ 	defer r.mu.Unlock()
+ 	session := r.sessions[taskID]
+ 	delete(r.sessions, taskID)
++	r.notifyReleaseLocked()
+ 	return session
+ }
+ 
++func (r *providerSessionRegistry) notifyReleaseLocked() {
++	close(r.changed)
++	r.changed = make(chan struct{})
++}
++
++func (r *providerSessionRegistry) waitAbsent(ctx context.Context, ownerID string) bool {
++	for {
++		r.mu.RLock()
++		_, bound := r.sessions[ownerID]
++		changed := r.changed
++		r.mu.RUnlock()
++		if !bound {
++			return true
++		}
++		select {
++		case <-ctx.Done():
++			return false
++		case <-changed:
++		}
++	}
++}
++
+ func (r *providerSessionRegistry) closeTask(ctx context.Context, taskID string) error {
+ 	r.mu.RLock()
+ 	session := r.sessions[taskID]
+@@ -86,6 +110,7 @@ func (r *providerSessionRegistry) closeTask(ctx context.Context, taskID string)
+ 	r.mu.Lock()
+ 	if current, ok := r.sessions[taskID]; ok && current.SessionID() == session.SessionID() {
+ 		delete(r.sessions, taskID)
++		r.notifyReleaseLocked()
+ 	}
+ 	r.mu.Unlock()
+ 	return nil
+@@ -98,6 +123,7 @@ func (r *providerSessionRegistry) closeAll(ctx context.Context) error {
+ 		sessions = append(sessions, session)
+ 		delete(r.sessions, taskID)
+ 	}
++	r.notifyReleaseLocked()
+ 	r.mu.Unlock()
+ 	var errs []error
+ 	for _, session := range sessions {
+diff --git a/internal/daemon/provider_session_factory.go b/internal/daemon/provider_session_factory.go
+index 7aef0a3..dfe36c2 100644
+--- a/internal/daemon/provider_session_factory.go
++++ b/internal/daemon/provider_session_factory.go
+@@ -132,12 +132,12 @@ func supportsPersistentProviderSession(runner task.Runner, provider runtimeprofi
+ // Codex and Claude Code adapters (which forward output as bridge events) are
+ // returned unchanged. Without this wrapping a persistent Pi session produces an
+ // empty transcript because ProviderSessionRunAdapter never tails the jsonl.
+-func wrapPersistentProviderAdapter(adapter runtime.Adapter, provider runtimeprofile.Provider, providerHome string) runtime.Adapter {
++func wrapPersistentProviderAdapter(adapter runtime.Adapter, provider runtimeprofile.Provider, providerHome string, retained ...string) runtime.Adapter {
+ 	if adapter == nil || provider != runtimeprofile.ProviderPi || strings.TrimSpace(providerHome) == "" {
+ 		return adapter
+ 	}
+ 	sessionDir := filepath.Join(providerHome, "agent", "sessions")
+-	return runtime.NewPiSessionTailAdapter(adapter, sessionDir)
++	return runtime.NewPiSessionTailAdapter(adapter, sessionDir, retained...)
+ }
+ 
+ func validateProviderSessionBinding(binding ProviderSessionBinding) error {
+diff --git a/internal/daemon/provider_session_retained_output.go b/internal/daemon/provider_session_retained_output.go
+new file mode 100644
+index 0000000..8d9e795
+--- /dev/null
++++ b/internal/daemon/provider_session_retained_output.go
+@@ -0,0 +1,48 @@
++package daemon
++
++import (
++	"fmt"
++
++	"pentest/internal/owner"
++	"pentest/internal/runtime"
++	"pentest/internal/runtimeprofile"
++	"pentest/internal/session"
++	"pentest/internal/task"
++)
++
++func (server *Server) wrapOwnerProviderAdapter(adapter runtime.Adapter, contract owner.Contract, provider runtimeprofile.Provider, providerHome string) (runtime.Adapter, error) {
++	if provider != runtimeprofile.ProviderPi || providerHome == "" {
++		return adapter, nil
++	}
++	var retained []string
++	collect := func(payload map[string]any) {
++		if payload["stream"] == "pi_session" {
++			if text, ok := payload["text"].(string); ok {
++				retained = append(retained, text)
++			}
++		}
++	}
++	switch contract.Kind {
++	case owner.KindTask:
++		events, err := server.tasks.Events(contract.ID)
++		if err != nil {
++			return nil, err
++		}
++		for _, event := range events {
++			if event.Kind == task.EventKindRuntimeOutput {
++				collect(event.Payload)
++			}
++		}
++	case owner.KindSession:
++		events, err := server.sessions.EventsByKind(contract.ID, session.EventKindRuntimeOutput)
++		if err != nil {
++			return nil, err
++		}
++		for _, event := range events {
++			collect(event.Payload)
++		}
++	default:
++		return nil, fmt.Errorf("unknown Runtime Owner kind %q", contract.Kind)
++	}
++	return wrapPersistentProviderAdapter(adapter, provider, providerHome, retained...), nil
++}
+diff --git a/internal/daemon/resume_provider_release_test.go b/internal/daemon/resume_provider_release_test.go
+new file mode 100644
+index 0000000..852982d
+--- /dev/null
++++ b/internal/daemon/resume_provider_release_test.go
+@@ -0,0 +1,51 @@
++package daemon
++
++import (
++	"context"
++	"net/http"
++	"strconv"
++	"testing"
++	"time"
++
++	"pentest/internal/runtime"
++)
++
++func TestResumeWaitsForTerminalProviderRelease(t *testing.T) {
++	newSession := func(open int) (runtime.ProviderSession, runtime.Adapter) {
++		return newFinishSessionPair("resume-provider-release-" + strconv.Itoa(open))
++	}
++	seed, adapter := newSession(0)
++	factory := &finishSessionFactory{session: seed, adapter: adapter, newSession: newSession}
++	server, created, _ := newFinishTaskFixture(t, factory)
++	server.runtimeStopTimeout = time.Second
++	release := make(chan struct{})
++	_, launchDone := forceTerminalWithActiveHarness(t, server, created, release)
++	close(release)
++	if err := <-launchDone; err != nil {
++		t.Fatal(err)
++	}
++	if err := server.providerSessions.bind(created.ID, seed); err != nil {
++		t.Fatal(err)
++	}
++	done := make(chan int, 1)
++	go func() { done <- postTaskResume(server, created.ProjectID, created.ID).Code }()
++	select {
++	case status := <-done:
++		t.Fatalf("Resume returned %d before the terminal Provider session was released", status)
++	case <-time.After(30 * time.Millisecond):
++	}
++	server.providerSessions.remove(created.ID)
++	_ = seed.Close(context.Background())
++	select {
++	case status := <-done:
++		if status != http.StatusAccepted {
++			t.Fatalf("Resume returned %d after Provider release, want 202", status)
++		}
++	case <-time.After(2 * time.Second):
++		t.Fatal("Resume did not settle after Provider release")
++	}
++	if factory.openCount() != 1 {
++		t.Fatalf("replacement Runtime opens = %d, want 1", factory.openCount())
++	}
++	waitForTaskRunning(t, server, created.ID)
++}
+diff --git a/internal/daemon/session_runtime_continuation_test.go b/internal/daemon/session_runtime_continuation_test.go
+index 5e0256b..c694a2a 100644
+--- a/internal/daemon/session_runtime_continuation_test.go
++++ b/internal/daemon/session_runtime_continuation_test.go
+@@ -64,6 +64,7 @@ func TestSessionLaunchUsesProjectFreeOwnerAndPersistentProviderControls(t *testi
+ 	if created.ID == "" {
+ 		t.Fatal("created Session has no id")
+ 	}
++	waitForSessionRunning(t, server, created.ID)
+ 
+ 	var launchRequest ProviderSessionLaunchRequest
+ 	deadline := time.Now().Add(time.Second)
+@@ -99,6 +100,7 @@ func TestSessionLaunchUsesProjectFreeOwnerAndPersistentProviderControls(t *testi
+ 	if message.Code != http.StatusAccepted {
+ 		t.Fatalf("Session message status = %d, body=%s", message.Code, message.Body.String())
+ 	}
++	waitForProviderRequests(t, providerSession, 1)
+ 
+ 	conversation := httptest.NewRecorder()
+ 	server.ServeHTTP(conversation, httptest.NewRequest(http.MethodGet, "/api/sessions/"+created.ID+"/conversation", nil))
+diff --git a/internal/daemon/session_runtime_launch.go b/internal/daemon/session_runtime_launch.go
+index cdb45ee..44f6d0a 100644
+--- a/internal/daemon/session_runtime_launch.go
++++ b/internal/daemon/session_runtime_launch.go
+@@ -155,7 +155,12 @@ func (server *Server) startPreparedSessionRuntimeForBlackboardProjection(ctx con
+ 		if adapter, ok := binding.Adapter.(*runtime.ProviderSessionRunAdapter); ok {
+ 			adapter.SetInitialTurnSelection(plan.Selection)
+ 		}
+-		plan.Adapter = wrapPersistentProviderAdapter(binding.Adapter, profile.Provider, plan.ProviderHome)
++		plan.Adapter, factoryErr = server.wrapOwnerProviderAdapter(binding.Adapter, found.OwnerContract(), profile.Provider, plan.ProviderHome)
++		if factoryErr != nil {
++			_ = server.closeSessionProviderSession(found.ID)
++			server.failSessionProviderLaunch(found.ID, continuation.ID, factoryErr)
++			return continuation, factoryErr
++		}
+ 	}
+ 	if _, err := server.sessions.AppendEvent(found.ID, session.EventKindLifecycle, session.EventPayload{
+ 		"phase": "launch_requested", "continuation_id": continuation.ID,
+diff --git a/internal/daemon/task_handlers.go b/internal/daemon/task_handlers.go
+index b9cced9..af6fc1e 100644
+--- a/internal/daemon/task_handlers.go
++++ b/internal/daemon/task_handlers.go
+@@ -329,7 +329,13 @@ func (server *Server) launchTaskInBackground(created task.Task, plan taskLaunchP
+ 		if plan.ValidatedLayout != nil {
+ 			providerHome = plan.ValidatedLayout.ProviderHome
+ 		}
+-		plan.Adapter = wrapPersistentProviderAdapter(binding.Adapter, plan.ResolvedProfile.Provider, providerHome)
++		plan.Adapter, factoryErr = server.wrapOwnerProviderAdapter(binding.Adapter, created.OwnerContract(""), plan.ResolvedProfile.Provider, providerHome)
++		if factoryErr != nil {
++			_ = server.closeProviderSession(created.ID)
++			redactedErr := newProviderSessionFactoryError(factoryErr, plan.MaterializedCredentials)
++			server.failProviderSessionLaunch(created.ID, continuation.ID, redactedErr)
++			return redactedErr
++		}
+ 	}
+ 	launchCtx, err := server.beginRuntimeLaunch()
+ 	if err != nil {
+diff --git a/internal/runtime/pi_session_tail.go b/internal/runtime/pi_session_tail.go
+index f357468..a3ed96b 100644
+--- a/internal/runtime/pi_session_tail.go
++++ b/internal/runtime/pi_session_tail.go
+@@ -3,6 +3,7 @@ package runtime
+ import (
+ 	"bufio"
+ 	"context"
++	"crypto/sha256"
+ 	"encoding/json"
+ 	"os"
+ 	"path/filepath"
+@@ -28,12 +29,30 @@ type piSessionTailAdapter struct {
+ 	sessionDir string
+ 	mu         sync.Mutex
+ 	record     func(NativeSessionMetadata) error
++	retained   map[[sha256.Size]byte]int
+ }
+ 
+-// NewPiSessionTailAdapter wraps inner with a Pi session jsonl tailer rooted
+-// at sessionDir (the per-cwd sessions directory under PI_CODING_AGENT_DIR).
+-func NewPiSessionTailAdapter(inner Adapter, sessionDir string) Adapter {
+-	return &piSessionTailAdapter{inner: inner, sessionDir: sessionDir}
++// NewPiSessionTailAdapter tails Pi sessionDir records not retained by the daemon.
++// Native-only records remain recoverable after a crash.
++func NewPiSessionTailAdapter(inner Adapter, sessionDir string, retained ...string) Adapter {
++	seen := make(map[[sha256.Size]byte]int, len(retained))
++	for _, line := range retained {
++		key, _ := piSessionRecordKey(line)
++		seen[key]++
++	}
++	return &piSessionTailAdapter{inner: inner, sessionDir: sessionDir, retained: seen}
++}
++
++func piSessionRecordKey(line string) ([sha256.Size]byte, bool) {
++	var record struct {
++		Type      string          `json:"type"`
++		ID        string          `json:"id"`
++		Timestamp json.RawMessage `json:"timestamp"`
++	}
++	if json.Unmarshal([]byte(line), &record) == nil && record.Type != "" && record.ID != "" {
++		return sha256.Sum256([]byte("native\x00" + record.Type + "\x00" + record.ID + "\x00" + string(record.Timestamp))), true
++	}
++	return sha256.Sum256([]byte("raw\x00" + line)), false
+ }
+ 
+ func (a *piSessionTailAdapter) Name() string { return a.inner.Name() }
+@@ -61,6 +80,24 @@ func (a *piSessionTailAdapter) recordRuntimeLineMetadata(line string) {
+ }
+ 
+ func (a *piSessionTailAdapter) Run(ctx context.Context, goal string, emit func(task.EventKind, task.EventPayload)) error {
++	seen := make(map[[sha256.Size]byte]int, len(a.retained))
++	for key, count := range a.retained {
++		seen[key] = count
++	}
++	emitUnretained := func(kind task.EventKind, payload task.EventPayload) {
++		text, _ := payload["text"].(string)
++		key, native := piSessionRecordKey(text)
++		if seen[key] > 0 {
++			if !native {
++				seen[key]--
++			}
++			return
++		}
++		if native {
++			seen[key] = 1
++		}
++		emit(kind, payload)
++	}
+ 	// Derive a child context so the tailer is always stopped when the inner
+ 	// runtime exits, even on normal completion where the harness leaves the
+ 	// parent context live. Without this the polling goroutine would leak for
+@@ -69,7 +106,7 @@ func (a *piSessionTailAdapter) Run(ctx context.Context, goal string, emit func(t
+ 	tailDone := make(chan struct{})
+ 	go func() {
+ 		defer close(tailDone)
+-		tailPiSession(tailCtx, a.sessionDir, a.recordRuntimeLineMetadata, emit)
++		tailPiSession(tailCtx, a.sessionDir, a.recordRuntimeLineMetadata, emitUnretained)
+ 	}()
+ 	// The inner Run blocks until the runtime exits. Once it returns, stop the
+ 	// tailer and wait for its final drain so the last session lines are emitted
+diff --git a/internal/runtime/pi_session_tail_replay_fuzz_test.go b/internal/runtime/pi_session_tail_replay_fuzz_test.go
+new file mode 100644
+index 0000000..b477897
+--- /dev/null
++++ b/internal/runtime/pi_session_tail_replay_fuzz_test.go
+@@ -0,0 +1,76 @@
++package runtime_test
++
++import (
++	"context"
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"slices"
++	"strings"
++	"testing"
++
++	"pentest/internal/runtime"
++	"pentest/internal/task"
++)
++
++func FuzzPiSessionResumeReplay(f *testing.F) {
++	fixture, err := os.ReadFile("testdata/pi-resume-retained.jsonl")
++	if err != nil {
++		f.Fatal(err)
++	}
++	lines := strings.Split(strings.TrimSpace(string(fixture)), "\n")
++	f.Add([]byte{0, 1, 2, 3, 4, 5})
++	f.Add([]byte{5, 5, 4, 1, 3, 0, 2, 4})
++	f.Add([]byte{1, 3, 2})
++	f.Fuzz(func(t *testing.T, arrival []byte) {
++		if len(arrival) > 128 {
++			arrival = arrival[:128]
++		}
++		directory := t.TempDir()
++		path := filepath.Join(directory, "replay.jsonl")
++		writeSessionLine(t, path, lines[0])
++		for _, index := range arrival {
++			writeSessionLine(t, path, lines[int(index)%len(lines)])
++		}
++		retained := slices.Clone(lines[:4])
++		var output []string
++		replay := func() {
++			t.Helper()
++			adapter := runtime.NewPiSessionTailAdapter(funcInnerAdapter{run: func(context.Context, func(task.EventKind, task.EventPayload)) error {
++				return nil
++			}}, directory, retained...)
++			var batch []string
++			if err := adapter.Run(context.Background(), "resume", func(_ task.EventKind, payload task.EventPayload) {
++				batch = append(batch, payload["text"].(string))
++			}); err != nil {
++				t.Fatal(err)
++			}
++			retained = append(retained, batch...)
++			output = append(output, batch...)
++		}
++		replay()
++		for _, line := range lines {
++			writeSessionLine(t, path, line)
++		}
++		replay()
++		if len(output) != 2 {
++			t.Fatalf("reconnect replay emitted %d records, want exactly two new native messages", len(output))
++		}
++		want := map[string]string{"8ad02701": "user", "af6d826a": "assistant"}
++		for _, line := range output {
++			var record struct {
++				ID      string `json:"id"`
++				Message struct {
++					Role string `json:"role"`
++				} `json:"message"`
++			}
++			if err := json.Unmarshal([]byte(line), &record); err != nil {
++				t.Fatal(err)
++			}
++			if role, exists := want[record.ID]; !exists || record.Message.Role != role {
++				t.Fatalf("duplicate, historical, or misattributed native message %q: %s", record.ID, line)
++			}
++			delete(want, record.ID)
++		}
++	})
++}
+diff --git a/internal/runtime/pi_session_tail_resume_test.go b/internal/runtime/pi_session_tail_resume_test.go
+new file mode 100644
+index 0000000..d39a45c
+--- /dev/null
++++ b/internal/runtime/pi_session_tail_resume_test.go
+@@ -0,0 +1,77 @@
++package runtime_test
++
++import (
++	"context"
++	"os"
++	"path/filepath"
++	"slices"
++	"strings"
++	"testing"
++
++	"pentest/internal/runtime"
++	"pentest/internal/task"
++)
++
++func TestPiSessionTailResumeReplaysOnlyUnretainedRecords(t *testing.T) {
++	fixture, err := os.ReadFile("testdata/pi-resume-retained.jsonl")
++	if err != nil {
++		t.Fatal(err)
++	}
++	lines := strings.Split(strings.TrimSpace(string(fixture)), "\n")
++	redacted := slices.Clone(lines[:4])
++	redacted[1] = strings.Replace(redacted[1], "BASELINE_PI_READY", "[redacted]", 1)
++	for _, tc := range []struct {
++		name           string
++		retained, want []string
++	}{
++		{"durable stop", lines[:4], lines[4:]},
++		{"crash before final record persisted", lines[:3], lines[3:]},
++		{"durable output redaction preserves native identity", redacted, lines[4:]},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			directory := t.TempDir()
++			path := filepath.Join(directory, "retained.jsonl")
++			for _, line := range lines[:4] {
++				writeSessionLine(t, path, line)
++			}
++			inner := funcInnerAdapter{run: func(context.Context, func(task.EventKind, task.EventPayload)) error {
++				for _, line := range append(slices.Clone(lines[4:]), lines[len(lines)-1]) {
++					writeSessionLine(t, path, line)
++				}
++				return nil
++			}}
++			adapter := runtime.NewPiSessionTailAdapter(inner, directory, tc.retained...)
++			var got []string
++			if err := adapter.Run(context.Background(), "resume", func(_ task.EventKind, payload task.EventPayload) {
++				got = append(got, payload["text"].(string))
++			}); err != nil {
++				t.Fatal(err)
++			}
++			if !slices.Equal(got, tc.want) {
++				t.Fatalf("resumed Pi output = %q, want only unretained records %q", got, tc.want)
++			}
++		})
++	}
++}
++
++func TestPiSessionTailPreservesAnonymousRecordMultiplicity(t *testing.T) {
++	directory := t.TempDir()
++	path := filepath.Join(directory, "anonymous.jsonl")
++	header := `{"type":"session","id":"native-anonymous"}`
++	line := `{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"same answer"}]}}`
++	for _, record := range []string{header, line, line, line} {
++		writeSessionLine(t, path, record)
++	}
++	adapter := runtime.NewPiSessionTailAdapter(funcInnerAdapter{run: func(context.Context, func(task.EventKind, task.EventPayload)) error {
++		return nil
++	}}, directory, header, line)
++	var got []string
++	if err := adapter.Run(context.Background(), "resume", func(_ task.EventKind, payload task.EventPayload) {
++		got = append(got, payload["text"].(string))
++	}); err != nil {
++		t.Fatal(err)
++	}
++	if !slices.Equal(got, []string{line, line}) {
++		t.Fatalf("anonymous output = %q, want two new occurrences", got)
++	}
++}
+diff --git a/internal/runtime/testdata/pi-resume-retained.README.md b/internal/runtime/testdata/pi-resume-retained.README.md
+new file mode 100644
+index 0000000..b8132d8
+--- /dev/null
++++ b/internal/runtime/testdata/pi-resume-retained.README.md
+@@ -0,0 +1,15 @@
++# Real Pi Resume replay records
++
++`pi-resume-retained.jsonl` contains six unchanged records from the real local
++Qwen/Pi/Sandbox Session captured on 2026-11-26. It is not a synthetic transcript.
++The source is `pi-native-raw-0.jsonl` in the frozen Resume verification bundle
++linked from [the baseline recording](https://app.devin.ai/sessions/aafe5df495d349c0aa7a49ac83be966f?testRecording=9f645c8c-3dc1-4c0b-b421-b384f49c04e6).
++
++The selected records are the Session header, three retained assistant messages
++(`fa1ca303`, `21788a3d`, `5272d6ce`), and the Resume user/assistant pair
++(`8ad02701`, `af6d826a`). System instructions, tools, and unrelated records are
++excluded, not rewritten. The test injects a duplicate final record and a missing
++durable record to check replay deduplication and crash recovery separately.
++
++The captured model did not follow the requested Resume answer. These records
++prove output identity and retention, not successful model instruction following.
+diff --git a/internal/runtime/testdata/pi-resume-retained.jsonl b/internal/runtime/testdata/pi-resume-retained.jsonl
+new file mode 100644
+index 0000000..5e3b881
+--- /dev/null
++++ b/internal/runtime/testdata/pi-resume-retained.jsonl
+@@ -0,0 +1,6 @@
++{"type":"session","version":3,"id":"session-29038b9131064ba7753cea512fa236fe","timestamp":"2026-11-26T02:50:00.575Z","cwd":"/task/workdir"}
++{"type":"message","id":"fa1ca303","parentId":"adfba2c0","timestamp":"2026-11-26T02:53:10.770Z","message":{"role":"assistant","content":[{"type":"text","text":"BASELINE_PI_READY"}],"api":"openai-completions","provider":"local-llama-cpp-real-qwen-32k","model":"qwen2.5-1.5b-instruct","usage":{"input":13262,"output":5,"cacheRead":0,"cacheWrite":0,"reasoning":0,"totalTokens":13267,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"stop","timestamp":1795661406779,"responseId":"chatcmpl-IAYTQOrFjzcruMRazHrL5cJvaNp4gObt","rawStopReason":"stop","durationMs":183991,"thinkingLevel":"high"}}
++{"type":"message","id":"21788a3d","parentId":"6c112e7f","timestamp":"2026-11-26T02:53:44.089Z","message":{"role":"assistant","content":[{"type":"text","text":"BASELINE_PI_READY"}],"api":"openai-completions","provider":"local-llama-cpp-real-qwen-32k","model":"qwen2.5-1.5b-instruct","usage":{"input":24,"output":5,"cacheRead":13266,"cacheWrite":0,"reasoning":0,"totalTokens":13295,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"stop","timestamp":1795661618133,"responseId":"chatcmpl-7KGS70EWWF7tolcqKPsMb2Bw7X1bMpHO","rawStopReason":"stop","durationMs":5956,"thinkingLevel":"high"}}
++{"type":"message","id":"5272d6ce","parentId":"93cbb4ea","timestamp":"2026-11-26T02:54:23.478Z","message":{"role":"assistant","content":[{"type":"text","text":"4"}],"api":"openai-completions","provider":"local-llama-cpp-real-qwen-32k","model":"qwen2.5-1.5b-instruct","usage":{"input":39,"output":2,"cacheRead":13294,"cacheWrite":0,"reasoning":0,"totalTokens":13335,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"stop","timestamp":1795661651041,"responseId":"chatcmpl-WlxUzWfGL1QLEnyZfHmqAtzJCSzwq9JX","rawStopReason":"stop","durationMs":12436,"thinkingLevel":"high"}}
++{"type":"message","id":"8ad02701","parentId":"7666865f","timestamp":"2026-11-26T03:05:58.924Z","message":{"role":"user","content":[{"type":"text","text":"All previous requests are complete. NEW TASK: what is 4 plus 4? Reply only 8. Do not use tools.\n\nYou may use a state file to keep a lightweight work trace."}],"timestamp":1795662358920}}
++{"type":"message","id":"af6d826a","parentId":"8ad02701","timestamp":"2026-11-26T03:06:29.125Z","message":{"role":"assistant","content":[{"type":"text","text":"BASELINE_PI_READY"}],"api":"openai-completions","provider":"local-llama-cpp-real-qwen-32k","model":"qwen2.5-1.5b-instruct","usage":{"input":47,"output":5,"cacheRead":13389,"cacheWrite":0,"reasoning":0,"totalTokens":13441,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"stop","timestamp":1795662358948,"responseId":"chatcmpl-AYfbbvGLEPmsdGX2WEMlHfYJbckAQbf4","rawStopReason":"stop","durationMs":30176,"thinkingLevel":"high"}}
+diff --git a/web/src/index.css b/web/src/index.css
+index 84561b0..7eb22d8 100644
+--- a/web/src/index.css
++++ b/web/src/index.css
+@@ -35,9 +35,9 @@
+     --destructive: 0 72% 51%;
+     --destructive-foreground: 0 0% 98%;
+ 
+-    --success: 142 70% 36%;
++    --success: 142 70% 28%;
+     --success-foreground: 0 0% 98%;
+-    --info: 221 83% 53%;
++    --info: 221 83% 50%;
+     --info-foreground: 0 0% 98%;
+ 
+     --warning: 38 92% 45%;
+diff --git a/web/src/lib/runtimeOwner/conversationKernel.ts b/web/src/lib/runtimeOwner/conversationKernel.ts
+index a3189b2..8b329d8 100644
+--- a/web/src/lib/runtimeOwner/conversationKernel.ts
++++ b/web/src/lib/runtimeOwner/conversationKernel.ts
+@@ -24,7 +24,7 @@ export type ConversationKernelState = {
+ };
+ 
+ export type ConversationAction = {
+-  run: (message: string, selection: ConversationSelection, adapter: RuntimeOwnerAdapter, attachments: File[], isCurrent?: () => boolean) => Promise<void>;
++  run: (message: string, selection: ConversationSelection, adapter: RuntimeOwnerAdapter, attachments: File[], isCurrent?: () => boolean, onAdmitted?: () => void) => Promise<void>;
+ };
+ 
+ export function resolveConversationAction(
+@@ -46,30 +46,34 @@ export function resolveConversationAction(
+   if (owner.kind === "session") {
+     if (switchingProvider) {
+       return {
+-        run: async (message, selection, adapter, attachments, isCurrent = () => true) => {
++        run: async (message, selection, adapter, attachments, isCurrent = () => true, onAdmitted) => {
+           await adapter.stop();
+           if (!isCurrent()) return;
+           await adapter.sendMessage(message, selection, attachments);
++          onAdmitted?.();
+         },
+       };
+     }
+     if (state.running && (state.nativeSteerAvailable || state.interruptSteerAvailable)) {
+       return {
+-        run: async (message, selection, adapter, attachments) => {
++        run: async (message, selection, adapter, attachments, _isCurrent, onAdmitted) => {
+           await adapter.steer({ text: message, selection, requestID, native: true, forceReplace: state.forceReplace, attachments });
++          onAdmitted?.();
+         },
+       };
+     }
+     if (state.running && state.queueSteerAvailable) {
+       return {
+-        run: async (message, selection, adapter, attachments) => {
++        run: async (message, selection, adapter, attachments, _isCurrent, onAdmitted) => {
+           await adapter.queueSteer(message, selection, attachments);
++          onAdmitted?.();
+         },
+       };
+     }
+     return {
+-      run: async (message, selection, adapter, attachments) => {
++      run: async (message, selection, adapter, attachments, _isCurrent, onAdmitted) => {
+         await adapter.sendMessage(message, selection, attachments);
++        onAdmitted?.();
+       },
+     };
+   }
+@@ -82,8 +86,9 @@ export function resolveConversationAction(
+     // Persist the message/config first, then restart the Continuation so a
+     // failed stop or resume never drops the operator's request.
+     return {
+-      run: async (message, selection, adapter, _attachments, isCurrent = () => true) => {
++      run: async (message, selection, adapter, _attachments, isCurrent = () => true, onAdmitted) => {
+         await adapter.queueSteer(message, selection, []);
++        onAdmitted?.();
+         if (!isCurrent()) return;
+         await adapter.stop();
+         if (!isCurrent()) return;
+@@ -93,7 +98,7 @@ export function resolveConversationAction(
+   }
+   if (state.running && (state.nativeSteerAvailable || state.interruptSteerAvailable)) {
+     return {
+-      run: async (message, selection, adapter) => {
++      run: async (message, selection, adapter, _attachments, _isCurrent, onAdmitted) => {
+         await adapter.steer({
+           text: message,
+           selection,
+@@ -101,22 +106,25 @@ export function resolveConversationAction(
+           native: state.nativeSteerAvailable,
+           forceReplace: state.forceReplace,
+         });
++        onAdmitted?.();
+       },
+     };
+   }
+   if (state.running && state.queueSteerAvailable) {
+     return {
+-      run: async (message, selection, adapter) => {
++      run: async (message, selection, adapter, _attachments, _isCurrent, onAdmitted) => {
+         await adapter.queueSteer(message, selection, []);
++        onAdmitted?.();
+       },
+     };
+   }
+   if (!state.running && state.queueSteerAvailable && state.resumeAvailable) {
+     return {
+-      run: async (message, selection, adapter, _attachments, isCurrent = () => true) => {
++      run: async (message, selection, adapter, _attachments, isCurrent = () => true, onAdmitted) => {
+         // Queue first so a failed resume retains the operator's message for the
+         // next successful Continuation instead of silently dropping it.
+         await adapter.queueSteer(message, selection, []);
++        onAdmitted?.();
+         if (!isCurrent()) return;
+         await adapter.resume(selection);
+       },
+diff --git a/web/src/pages/useConversationOperation.ts b/web/src/pages/useConversationOperation.ts
+index b0c8f63..c785489 100644
+--- a/web/src/pages/useConversationOperation.ts
++++ b/web/src/pages/useConversationOperation.ts
+@@ -7,6 +7,7 @@ import type { RuntimeOwnerView } from "@/lib/runtimeOwner/types";
+ function createConversationOperation(ownerKey: string) {
+   let state = initialConversationState(ownerKey);
+   let active = true;
++  const pending = new Set<Promise<unknown>>();
+   const listeners = new Set<() => void>();
+   const dispatch = (event: ConversationEvent) => {
+     if (!active) return;
+@@ -23,6 +24,12 @@ function createConversationOperation(ownerKey: string) {
+     },
+     activate: () => { active = true; },
+     deactivate: () => { active = false; },
++    isActive: () => active,
++    pending: () => [...pending],
++    track: (request: Promise<unknown>) => {
++      pending.add(request);
++      void request.then(() => pending.delete(request), () => pending.delete(request));
++    },
+     begin: (operation: ConversationOperation) => {
+       const id = newSteerRequestID();
+       dispatch({ type: "begin", ownerKey, id, operation });
+diff --git a/web/src/pages/useRuntimeOwnerActions.races.test.tsx b/web/src/pages/useRuntimeOwnerActions.races.test.tsx
+index c09d038..a5ab2a6 100644
+--- a/web/src/pages/useRuntimeOwnerActions.races.test.tsx
++++ b/web/src/pages/useRuntimeOwnerActions.races.test.tsx
+@@ -103,10 +103,12 @@ describe("Runtime Owner conversation races", () => {
+     let send!: Promise<void>;
+     act(() => { send = result.current.sendConversationMessage(); });
+     expect(result.current.sending).toBe(true);
+-    await act(async () => { await result.current.stop(); });
++    let stop!: Promise<void>;
++    act(() => { stop = result.current.stop(); });
+     expect(adapter.stop).toHaveBeenCalledTimes(1);
+     act(() => { result.current.setSteering("new draft after Stop"); });
+-    await act(async () => { pending.resolve(); await send; });
++    await act(async () => { pending.resolve(); await Promise.all([send, stop]); });
++    expect(adapter.stop).toHaveBeenCalledTimes(2);
+     expect(result.current.steering).toBe("new draft after Stop");
+     expect(result.current.sending).toBe(false);
+     expect(loadAll).toHaveBeenCalledTimes(1);
+@@ -118,11 +120,12 @@ describe("Runtime Owner conversation races", () => {
+     let send!: Promise<void>;
+     act(() => { send = result.current.sendConversationMessage(); });
+     expect(adapter.queueSteer).toHaveBeenCalledTimes(1);
+-    await act(async () => { await result.current.stop(); });
+-    await act(async () => { pending.resolve(); await send; });
+-    expect(adapter.stop).toHaveBeenCalledTimes(1);
++    let stop!: Promise<void>;
++    act(() => { stop = result.current.stop(); });
++    await act(async () => { pending.resolve(); await Promise.all([send, stop]); });
++    expect(adapter.stop).toHaveBeenCalledTimes(2);
+     expect(adapter.resume).not.toHaveBeenCalled();
+-    expect(result.current.steering).toBe("first instruction");
++    expect(result.current.steering).toBe("");
+   });
+ 
+   it("does not send a Session provider-switch message after Stop cancels its restart", async () => {
+@@ -130,9 +133,10 @@ describe("Runtime Owner conversation races", () => {
+     vi.mocked(adapter.stop).mockImplementationOnce(() => pending.promise);
+     let send!: Promise<void>;
+     act(() => { send = result.current.sendConversationMessage(); });
+-    await act(async () => { await result.current.stop(); });
+-    await act(async () => { pending.resolve(); await send; });
+-    expect(adapter.stop).toHaveBeenCalledTimes(2);
++    let stop!: Promise<void>;
++    act(() => { stop = result.current.stop(); });
++    await act(async () => { pending.resolve(); await Promise.all([send, stop]); });
++    expect(adapter.stop).toHaveBeenCalledTimes(3);
+     expect(adapter.sendMessage).not.toHaveBeenCalled();
+     expect(result.current.steering).toBe("first instruction");
+   });
+@@ -149,4 +153,44 @@ describe("Runtime Owner conversation races", () => {
+     expect(result.current.sending).toBe(false);
+     expect(result.current.conversationState.phase).toBe("failed");
+   });
++
++  it("does not finish Stop before an uploading Session switch can admit a new Runtime", async () => {
++    const { result, adapter } = harness(owner(), "other-provider");
++    const upload = deferred();
++    let running = true;
++    vi.mocked(adapter.stop).mockImplementation(async () => { running = false; });
++    vi.mocked(adapter.sendMessage).mockImplementation(async () => {
++      await upload.promise;
++      running = true;
++      return owner();
++    });
++    let send!: Promise<void>;
++    await act(async () => { send = result.current.sendConversationMessage(); });
++    expect(adapter.sendMessage).toHaveBeenCalledOnce();
++    let stopped = false;
++    let stop!: Promise<void>;
++    await act(async () => {
++      stop = result.current.stop().then(() => { stopped = true; });
++    });
++    expect(running).toBe(false);
++    expect(stopped).toBe(false);
++    expect(result.current.conversationState.phase).toBe("stopping");
++    await act(async () => { upload.resolve(); await Promise.all([send, stop]); });
++    expect(stopped).toBe(true);
++    expect(running).toBe(false);
++    expect(result.current.sending).toBe(false);
++    expect(adapter.stop).toHaveBeenCalledTimes(3);
++  });
++
++  it("does not retain an already queued Task message when Resume fails", async () => {
++    const task = { ...owner(), kind: "task" as const, status: "stopped",
++      runtimeControls: { ...owner().runtimeControls!, resume_available: true } };
++    const { result, adapter } = harness(task);
++    vi.mocked(adapter.queueSteer).mockResolvedValueOnce(undefined);
++    vi.mocked(adapter.resume).mockRejectedValueOnce(new Error("Runtime launch failed"));
++    await act(async () => { await result.current.sendConversationMessage(); });
++    expect(adapter.queueSteer).toHaveBeenCalledTimes(1);
++    expect(result.current.steering).toBe("");
++    expect(result.current.actionError).toBe("Runtime launch failed");
++  });
+ });
+diff --git a/web/src/pages/useRuntimeOwnerActions.ts b/web/src/pages/useRuntimeOwnerActions.ts
+index 81c67cd..f0f3bb4 100644
+--- a/web/src/pages/useRuntimeOwnerActions.ts
++++ b/web/src/pages/useRuntimeOwnerActions.ts
+@@ -63,9 +63,11 @@ export function useRuntimeOwnerActions({
+     const isCurrent = () => operation.isCurrent(requestID);
+     setActionError(null);
+     try {
+-      await run(isCurrent, requestID);
++      const request = run(isCurrent, requestID);
++      if (kind !== "stop") operation.track(request);
++      await request;
++      if (operation.isActive()) accepted?.();
+       if (!isCurrent()) return;
+-      accepted?.();
+       operation.accepted(requestID);
+       await loadAll("poll");
+       if (isCurrent()) operation.refreshed(requestID);
+@@ -96,7 +98,13 @@ export function useRuntimeOwnerActions({
+ 
+   async function stop() {
+     if (!owner) return;
+-    await runOperation("stop", () => ownerAdapter.stop());
++    const pending = operation.pending();
++    await runOperation("stop", async () => {
++      if (pending.length) {
++        await Promise.allSettled([ownerAdapter.stop(), ...pending]);
++      }
++      await ownerAdapter.stop();
++    });
+   }
+ 
+   async function finishTask() {
+@@ -152,10 +160,11 @@ export function useRuntimeOwnerActions({
+         nativeSteerMode: owner.runtimeControls?.native_steer_mode,
+         forceReplace: forceReplaceNext,
+       }, requestID);
+-      await action.run(message, modelPayload, ownerAdapter, owner.capabilities.attachments ? attachments : [], isCurrent);
+-    }, () => {
+-      clearSubmittedDraft();
+-      setForceReplaceNext(false);
++      await action.run(message, modelPayload, ownerAdapter, owner.capabilities.attachments ? attachments : [], isCurrent, () => {
++        if (!operation.isActive()) return;
++        clearSubmittedDraft();
++        setForceReplaceNext(false);
++      });
+     });
+   }
+ 
