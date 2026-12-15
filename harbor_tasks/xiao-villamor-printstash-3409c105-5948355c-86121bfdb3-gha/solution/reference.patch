@@ -1,0 +1,1423 @@
+diff --git a/frontend/src/components/__tests__/filter-sidebar.test.tsx b/frontend/src/components/__tests__/filter-sidebar.test.tsx
+index a1f491a..41fea4f 100644
+--- a/frontend/src/components/__tests__/filter-sidebar.test.tsx
++++ b/frontend/src/components/__tests__/filter-sidebar.test.tsx
+@@ -273,7 +273,7 @@ describe("FilterSidebar", () => {
+     }
+   });
+ 
+-  it("reveals the hovered destination for a model move and shows when the drop is pending", async () => {
++  it("keeps model drag feedback visible until the move settles", async () => {
+     const user = userEvent.setup();
+     const move = Promise.withResolvers<void>();
+     const onMoveModel = vi.fn<NonNullable<FilterSidebarProps["onMoveModel"]>>(() => move.promise);
+diff --git a/frontend/src/components/__tests__/model-grid.test.tsx b/frontend/src/components/__tests__/model-grid.test.tsx
+index 0220580..ac8673e 100644
+--- a/frontend/src/components/__tests__/model-grid.test.tsx
++++ b/frontend/src/components/__tests__/model-grid.test.tsx
+@@ -4813,43 +4813,35 @@ describe("ModelBrowser", () => {
+       };
+     }
+ 
+-    it.each(["grid", "list"])(
+-      "moves with the version captured by the native %s drag",
+-      async (layout) => {
+-        window.localStorage.setItem("ps-vault-view", layout);
+-        const versions: (string | null)[] = [];
+-        renderVault({
+-          collections: [aCollection()],
+-          models: [aModelListItem({ id: 1, name: "Benchy", edit_version: 7 })],
+-          routes: {
+-            "PATCH /api/v1/models/1": (_url, init) => {
+-              versions.push(new Headers(init?.headers).get("If-Match"));
+-              return json({ id: 1, edit_version: 8, collection: "parts" });
+-            },
++    it("moves with the version captured by the native list drag", async () => {
++      window.localStorage.setItem("ps-vault-view", "list");
++      const versions: (string | null)[] = [];
++      renderVault({
++        collections: [aCollection()],
++        models: [aModelListItem({ id: 1, name: "Benchy", edit_version: 7 })],
++        routes: {
++          "PATCH /api/v1/models/1": (_url, init) => {
++            versions.push(new Headers(init?.headers).get("If-Match"));
++            return json({ id: 1, edit_version: 8, collection: "parts" });
+           },
+-        });
+-        const folder = await folderCard();
+-        await within(screen.getByRole("main")).findByText("Benchy");
+-        const values = new Map<string, string>();
+-        const dataTransfer = {
+-          types: [MODEL_DND_MIME],
+-          setData: (kind: string, value: string) => values.set(kind, value),
+-          getData: (kind: string) => values.get(kind) ?? "",
+-          effectAllowed: "",
+-          dropEffect: "",
+-        };
+-        fireEvent.dragStart(
+-          layout === "grid"
+-            ? screen.getByRole("article")
+-            : screen.getByRole("link", { name: /Benchy/ }),
+-          { dataTransfer },
+-        );
+-        fireEvent.drop(folder, { dataTransfer });
+-        await waitFor(() =>
+-          expect(versions).toEqual(['"model-1-eaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-v7"']),
+-        );
+-      },
+-    );
++        },
++      });
++      const folder = await folderCard();
++      await within(screen.getByRole("main")).findByText("Benchy");
++      const values = new Map<string, string>();
++      const dataTransfer = {
++        types: [MODEL_DND_MIME],
++        setData: (kind: string, value: string) => values.set(kind, value),
++        getData: (kind: string) => values.get(kind) ?? "",
++        effectAllowed: "",
++        dropEffect: "",
++      };
++      fireEvent.dragStart(screen.getByRole("link", { name: /Benchy/ }), { dataTransfer });
++      fireEvent.drop(folder, { dataTransfer });
++      await waitFor(() =>
++        expect(versions).toEqual(['"model-1-eaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-v7"']),
++      );
++    });
+ 
+     it("moves the model into the folder it was dropped on", async () => {
+       const { requestsWithMethod } = renderVault({
+diff --git a/frontend/src/components/collection-overview.tsx b/frontend/src/components/collection-overview.tsx
+index d5ca128..726488a 100644
+--- a/frontend/src/components/collection-overview.tsx
++++ b/frontend/src/components/collection-overview.tsx
+@@ -1,4 +1,6 @@
+-import { useLayoutEffect, useRef, useState } from "react";
++import { useCallback, useLayoutEffect, useRef, useState } from "react";
++import { useDroppable } from "@dnd-kit/core";
++import type { GalleryDropTarget } from "@/components/model-gallery-drag";
+ import { ArrowRight, Folder, Image, Pencil, RotateCw } from "lucide-react";
+ import { LibraryCardSelection } from "@/components/library-card-selection";
+ import { CollectionCoverArtwork } from "@/components/collection-cover-artwork";
+@@ -74,10 +76,26 @@ export function CollectionOverviewCard({
+     previewSource,
+   );
+   const { dragOver, handlers } = useModelDropTarget(collection.path, onDropModel);
++  const { setNodeRef: dropRef, isOver } = useDroppable({
++    id: `gallery-collection:${collection.id}`,
++    disabled: !onDropModel || renaming,
++    data: { collectionPath: collection.path } satisfies GalleryDropTarget,
++  });
++  const attach = useCallback(
++    (element: HTMLDivElement | null) => {
++      dropRef(element);
++      const detach = ref(element);
++      return () => {
++        detach?.();
++        dropRef(null);
++      };
++    },
++    [dropRef, ref],
++  );
+   const modelCount = uiText("counts.models", { count: collection.model_count });
+   const card = (
+     <div
+-      ref={ref}
++      ref={attach}
+       data-collection-path={collection.path}
+       data-compact={compact || undefined}
+       data-library-anchor={`collection:${collection.id}`}
+@@ -94,7 +112,11 @@ export function CollectionOverviewCard({
+           : undefined
+       }
+       className={`${arriving ? "animate-card-arrive" : ""} library-collection-card group group/selection-card relative min-w-0 overflow-hidden rounded-lg border bg-card transition-[border-color,box-shadow,scale] duration-press ease-out ${renaming ? "" : "active:scale-[0.99] motion-reduce:active:scale-100"} ${
+-        selected || dragOver ? "border-primary" : "border-border"
++        dragOver || isOver
++          ? "border-primary ring-1 ring-inset ring-ring"
++          : selected
++            ? "border-primary"
++            : "border-border"
+       }`}
+     >
+       <button
+diff --git a/frontend/src/components/library-header.css b/frontend/src/components/library-header.css
+index 43aae14..72190b2 100644
+--- a/frontend/src/components/library-header.css
++++ b/frontend/src/components/library-header.css
+@@ -227,6 +227,20 @@
+   position: relative;
+   min-height: 30px;
+ }
++.library-collection-name {
++  border: 1px dashed var(--border-strong);
++  border-radius: var(--radius);
++  background: transparent;
++  color: var(--foreground);
++  outline: none;
++  box-shadow: none;
++}
++.library-collection-name:focus {
++  border-color: var(--ring);
++}
++.library-collection-name[aria-invalid="true"] {
++  border-color: var(--destructive);
++}
+ .library-collection-title .library-collection-name {
+   box-sizing: content-box;
+   line-height: 1.4;
+@@ -240,18 +254,9 @@
+   height: 38px;
+   margin: 0;
+   padding: 0 8px;
+-  border: 1px dashed var(--border-strong);
+-  border-radius: var(--radius);
+-  background: transparent;
+-  color: var(--foreground);
+   font-size: 20px;
+   font-weight: 600;
+   letter-spacing: -0.015em;
+-  outline: none;
+-  box-shadow: none;
+-}
+-.library-collection-title .library-collection-name:focus {
+-  border-color: var(--ring);
+ }
+ 
+ .collection-description-editor {
+diff --git a/frontend/src/components/library-items.tsx b/frontend/src/components/library-items.tsx
+index 616a289..0394f7c 100644
+--- a/frontend/src/components/library-items.tsx
++++ b/frontend/src/components/library-items.tsx
+@@ -98,8 +98,8 @@ interface LibraryItemsProps<T> {
+   minCardWidth?: number;
+   /** Keep a collapsed collection strip to one row during the layout commit. */
+   singleRow?: boolean;
+-  /** Reports how many cards fit one row, e.g. to show a single row of collections. */
+-  onColumnsChange?: (columns: number) => void;
++  /** Reports how many cards fit in a row and the width of its tracks. */
++  onColumnsChange?: (columns: number, rowWidth: number) => void;
+ }
+ 
+ /** Render loaded pages only. Pagination, order and selection remain owned by ModelBrowser. */
+@@ -176,8 +176,12 @@ export function LibraryItems<T>({
+   const virtual =
+     virtualize && displayedItems.length > NATIVE_RENDER_LIMIT && "ResizeObserver" in globalThis;
+   useLayoutEffect(() => {
+-    if (geometry.width > 0) onColumnsChange?.(layout === "list" ? 1 : geometry.columns);
+-  }, [layout, geometry.columns, geometry.width, onColumnsChange]);
++    if (geometry.width > 0)
++      onColumnsChange?.(
++        columns,
++        layout === "list" ? geometry.width : columns * track + (columns - 1) * gap,
++      );
++  }, [layout, columns, geometry.width, track, gap, onColumnsChange]);
+   const keys = useMemo(() => displayedItems.map(itemKey), [displayedItems, itemKey]);
+   const pinnedIndex = pinned === null ? -1 : keys.indexOf(pinned);
+   const pinnedRow = pinnedIndex < 0 ? null : Math.floor(pinnedIndex / columns);
+diff --git a/frontend/src/components/model-card.tsx b/frontend/src/components/model-card.tsx
+index 3bdecbe..73941b8 100644
+--- a/frontend/src/components/model-card.tsx
++++ b/frontend/src/components/model-card.tsx
+@@ -7,7 +7,7 @@ import { useUiLocale } from "@/lib/i18n";
+ 
+ import { LibraryItemLink } from "@/features/library/navigation";
+ import { displayModelName } from "@/lib/display-name";
+-import { memo, useEffect, useRef, useState } from "react";
++import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+ import { ModelListItem, FileRevisionStatus } from "@/types";
+ import { ScanSearch, ArrowUpRight, Maximize2, PanelRight, Star, Tags } from "lucide-react";
+ import { useCardDetail, cardDimensions, cardRevisions } from "@/features/library/card-detail";
+@@ -23,8 +23,8 @@ import { keepOffCard } from "@/lib/card-overlay";
+ import { useModelPreviewCard } from "@/lib/use-model-preview-card";
+ import { Localized } from "@/components/ui/localized";
+ import "./library-items.css";
+-import { MODEL_DND_MIME, captureModelDrag } from "@/lib/model-dnd";
+-import { setModelDragImage } from "@/lib/model-drag-image";
++import { useDraggable } from "@dnd-kit/core";
++import type { GalleryDragSource } from "@/components/model-gallery-drag";
+ 
+ import {
+   CARD_METRIC_STORAGE_KEY,
+@@ -130,6 +130,10 @@ function ModelCardInner({
+   selected = false,
+   onToggleSelect,
+   draggable = false,
++  dragging,
++  dragRef,
++  dragListeners,
++  setDragPreviewReset,
+   onEditTags,
+   onIntent,
+   favorites = false,
+@@ -146,6 +150,10 @@ function ModelCardInner({
+   selected?: boolean;
+   onToggleSelect?: (id: number, range?: boolean) => void;
+   draggable?: boolean;
++  dragging: boolean;
++  dragRef: (element: HTMLElement | null) => void;
++  dragListeners: ReturnType<typeof useDraggable>["listeners"];
++  setDragPreviewReset: (reset: (() => void) | null) => void;
+   onEditTags?: (model: ModelListItem) => void;
+   onIntent?: (id: number | null) => void;
+   favorites?: boolean;
+@@ -153,7 +161,6 @@ function ModelCardInner({
+   inspected?: boolean;
+ }) {
+   useUiLocale();
+-  const [dragging, setDragging] = useState(false);
+   const starMutation = useLibraryStar();
+   const starred =
+     starMutation.isPending && starMutation.variables
+@@ -161,6 +168,10 @@ function ModelCardInner({
+       : model.starred;
+   const starBusy = starMutation.isPending;
+   const [previewAdmission, preview] = useModelPreviewCard(model.thumbnail_url, model.previews);
++  useLayoutEffect(() => {
++    setDragPreviewReset(preview.clearHover);
++    return () => setDragPreviewReset(null);
++  }, [setDragPreviewReset, preview.clearHover]);
+   const regeneratePreviews = useRegenerateModelPreviews();
+   const menuOpener = useRef<HTMLAnchorElement>(null);
+   const [menuOpen, setMenuOpen] = useState(false);
+@@ -172,6 +183,17 @@ function ModelCardInner({
+     admitted,
+     data: detail,
+   } = useCardDetail(model.id, !favorites && model.gcode_file_count > 0);
++  const attachCard = useCallback(
++    (element: HTMLElement | null) => {
++      dragRef(element);
++      const detach = cardRef(element);
++      return () => {
++        detach?.();
++        dragRef(null);
++      };
++    },
++    [cardRef, dragRef],
++  );
+   const dimensions = cardDimensions(model.bounding_box);
+   const revisions = cardRevisions(detail);
+   const revision = revisions.find((file) => file.is_recommended) ?? revisions[0];
+@@ -219,7 +241,7 @@ function ModelCardInner({
+         contentClassName="w-60 rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-lg"
+         trigger={
+           <article
+-            ref={cardRef}
++            ref={attachCard}
+             onContextMenu={(event) => {
+               event.preventDefault();
+               menuOpener.current =
+@@ -243,26 +265,6 @@ function ModelCardInner({
+             data-selected={selected || undefined}
+             data-inspected={inspected || undefined}
+             data-dragging={dragging || undefined}
+-            draggable={draggable}
+-            onDragStart={
+-              draggable
+-                ? (e) => {
+-                    e.dataTransfer.setData(MODEL_DND_MIME, JSON.stringify(captureModelDrag(model)));
+-                    e.dataTransfer.effectAllowed = "move";
+-                    setModelDragImage(
+-                      e.dataTransfer,
+-                      e.currentTarget,
+-                      displayModelName(model.name),
+-                    );
+-                    preview.clearHover();
+-                    setDragging(true);
+-                  }
+-                : undefined
+-            }
+-            onDragEnd={() => {
+-              preview.clearHover();
+-              setDragging(false);
+-            }}
+             className={`${origin ? "" : "animate-card-in"} ${arriving ? "animate-card-arrive" : ""} library-model-card group group/selection-card relative flex h-full flex-col min-w-0 bg-card border rounded-lg transition-[color,background-color,border-color,opacity,scale] duration-press ease-out active:scale-[0.99] motion-reduce:active:scale-100 overflow-hidden ${
+               draggable ? "cursor-grab active:cursor-grabbing" : ""
+             } ${dragging ? "opacity-40" : ""} ${
+@@ -281,6 +283,7 @@ function ModelCardInner({
+               />
+             )}
+             <LibraryItemLink
++              {...dragListeners}
+               origin={origin}
+               href={`/models/${model.id}`}
+               aria-label={model.name}
+@@ -560,6 +563,17 @@ export function ModelCard({
+   // preference, so it is the correct initial value rather than something to
+   // re-read after mount.
+   const [metrics, setMetrics] = useState(readCardMetrics);
++  const dragPreviewReset = useRef<(() => void) | null>(null);
++  const setDragPreviewReset = useCallback((reset: (() => void) | null) => {
++    dragPreviewReset.current = reset;
++  }, []);
++  // Drag context updates may reach every registered Model. Keep the card
++  // contents memoized so only the source changes when a drag starts.
++  const { isDragging, setNodeRef, listeners } = useDraggable({
++    id: `gallery-model:${model.id}`,
++    disabled: !draggable,
++    data: { model, clearHover: () => dragPreviewReset.current?.() } satisfies GalleryDragSource,
++  });
+ 
+   useEffect(() => {
+     function onStorage(e: StorageEvent) {
+@@ -581,6 +595,10 @@ export function ModelCard({
+         selected={selected}
+         onToggleSelect={onToggleSelect}
+         draggable={draggable}
++        dragging={isDragging}
++        dragRef={setNodeRef}
++        dragListeners={listeners}
++        setDragPreviewReset={setDragPreviewReset}
+         onEditTags={onEditTags}
+         onIntent={onIntent}
+         favorites={favorites}
+diff --git a/frontend/src/components/model-gallery-drag.tsx b/frontend/src/components/model-gallery-drag.tsx
+new file mode 100644
+index 0000000..9b6c7f1
+--- /dev/null
++++ b/frontend/src/components/model-gallery-drag.tsx
+@@ -0,0 +1,138 @@
++import { useEffect, useRef, useState, type ReactNode } from "react";
++import { createPortal } from "react-dom";
++import {
++  DndContext,
++  DragOverlay,
++  MouseSensor,
++  pointerWithin,
++  useSensor,
++  useSensors,
++  type DragEndEvent,
++  type DragStartEvent,
++  type Modifier,
++} from "@dnd-kit/core";
++import { Box } from "lucide-react";
++import { captureModelDrag, type ModelDrag } from "@/lib/model-dnd";
++import { displayModelName } from "@/lib/display-name";
++import type { ModelListItem } from "@/types";
++
++export type GalleryDragSource = { model: ModelListItem; clearHover: () => void };
++export type GalleryDropTarget = { collectionPath: string };
++
++const besidePointer: Modifier = ({ activatorEvent, activeNodeRect, transform }) => {
++  if (!(activatorEvent instanceof MouseEvent) || !activeNodeRect) return transform;
++  return {
++    ...transform,
++    x: transform.x + activatorEvent.clientX - activeNodeRect.left + 12,
++    y: transform.y + activatorEvent.clientY - activeNodeRect.top + 16,
++  };
++};
++
++/** Keep gallery feedback inside the page while leaving file drops native. */
++export function ModelGalleryDrag({
++  children,
++  onMove,
++}: {
++  children: ReactNode;
++  onMove: (source: ModelDrag, path: string) => void | Promise<void>;
++}) {
++  const sensors = useSensors(useSensor(MouseSensor, { activationConstraint: { distance: 6 } }));
++  const draggedLink = useRef<HTMLAnchorElement | null>(null);
++  const [active, setActive] = useState<{
++    source: ModelDrag;
++    image: string | null;
++    clearHover: () => void;
++  } | null>(null);
++
++  useEffect(() => {
++    function clearDraggedLink() {
++      draggedLink.current = null;
++    }
++
++    function preventDragClick(event: MouseEvent) {
++      if (!event.detail) return;
++      const link = draggedLink.current;
++      clearDraggedLink();
++      // dnd-kit stops propagation, but a released anchor can still navigate.
++      if (event.target instanceof Node && link?.contains(event.target)) event.preventDefault();
++    }
++
++    document.addEventListener("mousedown", clearDraggedLink, true);
++    document.addEventListener("click", preventDragClick, true);
++    return () => {
++      document.removeEventListener("mousedown", clearDraggedLink, true);
++      document.removeEventListener("click", preventDragClick, true);
++    };
++  }, []);
++
++  function onDragStart(event: DragStartEvent) {
++    // SAFETY: Only ModelCard registers drags in this context with GalleryDragSource.
++    const data = event.active.data.current as GalleryDragSource | undefined;
++    if (!data) return;
++    const element = event.activatorEvent.target;
++    draggedLink.current = element instanceof Element ? element.closest("a") : null;
++    const image =
++      element instanceof Element
++        ? element.closest("article")?.querySelector<HTMLImageElement>("[data-model-preview] img")
++        : null;
++    data.clearHover();
++    setActive({
++      source: captureModelDrag(data.model),
++      image: image?.complete && image.naturalWidth > 0 ? image.currentSrc : null,
++      clearHover: data.clearHover,
++    });
++  }
++
++  function clearDrag() {
++    active?.clearHover();
++    setActive(null);
++  }
++
++  function onDragEnd(event: DragEndEvent) {
++    // SAFETY: CollectionOverviewCard is this context's only drop target.
++    const target = event.over?.data.current as GalleryDropTarget | undefined;
++    if (active && target && target.collectionPath !== active.source.collection)
++      void onMove(active.source, target.collectionPath);
++    clearDrag();
++  }
++
++  return (
++    <DndContext
++      sensors={sensors}
++      collisionDetection={pointerWithin}
++      onDragStart={onDragStart}
++      onDragEnd={onDragEnd}
++      onDragCancel={clearDrag}
++    >
++      {children}
++      {createPortal(
++        <DragOverlay
++          dropAnimation={null}
++          modifiers={[besidePointer]}
++          className="pointer-events-none"
++        >
++          {active && (
++            <div
++              aria-hidden
++              data-gallery-drag-preview=""
++              className="flex h-12 w-fit max-w-60 items-center gap-2 rounded-md border border-border-strong bg-popover px-2 text-sm font-medium text-popover-foreground shadow-lg"
++            >
++              {active.image ? (
++                <img
++                  src={active.image}
++                  alt=""
++                  draggable={false}
++                  className="size-8 shrink-0 rounded bg-muted object-contain"
++                />
++              ) : (
++                <Box className="size-4 shrink-0 text-muted-foreground" />
++              )}
++              <span className="min-w-0 truncate">{displayModelName(active.source.name)}</span>
++            </div>
++          )}
++        </DragOverlay>,
++        document.body,
++      )}
++    </DndContext>
++  );
++}
+diff --git a/frontend/src/components/model-grid.tsx b/frontend/src/components/model-grid.tsx
+index 850621d..0fee4bf 100644
+--- a/frontend/src/components/model-grid.tsx
++++ b/frontend/src/components/model-grid.tsx
+@@ -7,6 +7,8 @@ import "./library-header.css";
+ import { LibraryEmptyCollection } from "@/components/library-empty-collection";
+ import { LibraryFindBar } from "@/components/library-find-bar";
+ import { LibraryCollectionsRegion } from "@/components/library-collections-region";
++import { ModelGalleryDrag } from "@/components/model-gallery-drag";
++import { NewCollectionCard } from "@/components/new-collection-card";
+ 
+ import { arrivingKeys, entryKeys } from "@/lib/library-arrivals";
+ import { FOLDER_ENTRANCE_MS } from "@/lib/folder-transition";
+@@ -320,6 +322,7 @@ type MenuTriggerSize = "xs" | "sm";
+ type MenuTriggerVariant = "outline" | "ghost";
+ 
+ const COMPACT_COLLECTION_HEIGHT = 84;
++const COLLECTION_NAME_LIMIT = 100;
+ 
+ /**
+  * One row of collections above the models, expandable per folder. It owns its
+@@ -328,25 +331,40 @@ const COMPACT_COLLECTION_HEIGHT = 84;
+ function CollectionStrip({
+   total,
+   overview,
++  hasCreateCard = false,
+   resetKey,
+   children,
+ }: {
+   total: number;
+   overview: boolean;
++  hasCreateCard?: boolean;
+   resetKey: string;
+-  children: (singleRow: boolean, onColumns: (columns: number) => void) => ReactNode;
++  children: (
++    singleRow: boolean,
++    onColumns: (columns: number, rowWidth: number) => void,
++    visibleCount: number,
++  ) => ReactNode;
+ }) {
+   useUiLocale();
+   const [expandedFor, setExpandedFor] = useState<string | null>(null);
+-  const [rowSize, setRowSize] = useState(4);
++  const [{ columns: rowSize, width: rowWidth }, setRowFit] = useState({ columns: 4, width: 0 });
++  const updateRowFit = useCallback((columns: number, width: number) => {
++    setRowFit((previous) =>
++      previous.columns === columns && previous.width === width ? previous : { columns, width },
++    );
++  }, []);
+   const expanded = expandedFor === resetKey;
+   // How many collections the resting row leaves out, so "N more" fades in or
+   // out together with the pane motion rather than after it.
+-  const hidden = Math.max(0, total - rowSize);
++  const visibleInRow = hasCreateCard ? Math.max(1, rowSize - 1) : rowSize;
++  const hidden = Math.max(0, total - visibleInRow);
+   return (
+     <>
+       {!overview && (
+-        <div className="mb-1 flex min-h-5 items-center justify-between gap-3">
++        <div
++          className="mb-2.5 flex min-h-5 items-center justify-between gap-3"
++          style={rowWidth > 0 ? { maxWidth: rowWidth } : undefined}
++        >
+           <h2 className="text-xs font-medium text-foreground">
+             {uiText("Collections")} <span className="font-mono font-normal">{total}</span>
+           </h2>
+@@ -369,7 +387,11 @@ function CollectionStrip({
+           </Button>
+         </div>
+       )}
+-      {children(!overview && !expanded, setRowSize)}
++      {children(
++        !overview && !expanded && (!hasCreateCard || rowSize > 1),
++        updateRowFit,
++        overview || expanded ? total : visibleInRow,
++      )}
+     </>
+   );
+ }
+@@ -2705,26 +2727,32 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
+     router,
+   ]);
+ 
+-  async function handleCreateCollection() {
+-    const name = newCollectionName.trim();
+-    if (!name) return;
++  async function saveNewCollection(name: string) {
+     if (!auth.isAuthenticated) {
+       auth.showAuthRequiredToast();
+-      return;
++      return false;
+     }
+     if (!canAdminSelectedCollection) {
+       toast.warning(uiText("Admin access required"));
+-      return;
++      return false;
+     }
+     // Until the open folder has loaded, a new folder would land at the root.
+-    if (selectedCollection !== null && selectedCollectionRow === null) return;
++    if (selectedCollection !== null && selectedCollectionRow === null) return false;
+     try {
+       await createCollection({ name, parent_id: selectedCollectionRow?.id ?? null });
+-      setNewCollectionName("");
+-      setIsCreatingCollection(false);
+       toast.success(uiText('Collection "{value1}" created', { value1: String(name) }));
++      return true;
+     } catch (e: any) {
+       toast.error(e);
++      return false;
++    }
++  }
++
++  async function handleCreateCollection() {
++    const name = newCollectionName.trim();
++    if (name && (await saveNewCollection(name))) {
++      setNewCollectionName("");
++      setIsCreatingCollection(false);
+     }
+   }
+ 
+@@ -2995,6 +3023,8 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
+       {uiText("New collection")}
+     </Button>
+   );
++  const showNewCollectionCard =
++    viewMode === "grid" && canCreateCollection && !loading && visibleCollections.length > 0;
+ 
+   const libraryMoreActions = (
+     <>
+@@ -3325,7 +3355,7 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
+     </DropdownMenu>
+   );
+ 
+-  return (
++  const layout = (
+     <Localized>
+       <>
+         <ModelMoveReview moves={modelMoves} />
+@@ -3668,7 +3698,7 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
+               <div className="library-collection-identity min-w-0 flex-1">
+                 <InlineTitleEditor
+                   fieldLabel={uiText("inbox.collectionName")}
+-                  maxLength={100}
++                  maxLength={COLLECTION_NAME_LIMIT}
+                   title={
+                     unavailableCollection
+                       ? uiText("library.collectionUnavailable")
+@@ -3734,7 +3764,7 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
+                   )}
+                 </div>
+               </div>
+-              {newCollectionButton}
++              {!showNewCollectionCard && newCollectionButton}
+               {!hasCollectionsPane && (
+                 <Button
+                   onClick={() => {
+@@ -3977,8 +4007,6 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
+                           freezeInspectorTracks={inspectorOpen}
+                           compact={compact}
+                           estimateSize={COMPACT_COLLECTION_HEIGHT}
+-                          keepCollectionCardWidth
+-                          minCardWidth={300}
+                           virtualize={false}
+                           singleRow={singleRow}
+                           onColumnsChange={onColumns}
+@@ -3996,77 +4024,92 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
+                     <CollectionStrip
+                       total={visibleCollections.length}
+                       overview={collectionOverview}
++                      hasCreateCard={showNewCollectionCard}
+                       resetKey={displayedPath ?? ""}
+                     >
+-                      {(singleRow, onColumns) => (
++                      {(singleRow, onColumns, visibleCount) => (
+                         <LibraryItems
+                           key={`collections:${displayedPath ?? ""}`}
+-                          items={visibleCollections}
+-                          itemKey={(collection) => `collection:${collection.id}`}
+-                          renderItem={(collection) => (
+-                            <LibraryCardFill
+-                              identity={cardIdentity}
+-                              animateOnMount={cardEntrance !== null}
+-                              className="library-collection-reveal"
+-                            >
+-                              <CollectionOverviewCard
+-                                collection={collection}
+-                                compact={!collectionOverview}
+-                                arriving={arriving.has(`c:${collection.id}`)}
+-                                authorizationRevision={snapshot?.authorizationRevision}
+-                                onAuthorityRetired={onAuthorityRetired}
+-                                previewsReady={browseReady}
+-                                previewSource={snapshot?.previewSource}
+-                                onSelect={handleCollectionChange}
+-                                onIntent={prefetchFolder}
+-                                onDropModel={canUploadToVault ? handleMoveModel : undefined}
+-                                selectable={selectMode}
+-                                selected={selectedCollectionRows.has(collection.id)}
+-                                onToggleSelect={
+-                                  auth.isAuthenticated ? toggleCollectionSelect : undefined
+-                                }
+-                                onRename={
+-                                  canManageCard(collection, "rename")
+-                                    ? () =>
+-                                        setCollectionCardTarget({
+-                                          entry,
+-                                          id: collection.id,
+-                                          action: "rename",
+-                                        })
+-                                    : undefined
+-                                }
+-                                onEditCover={
+-                                  canManageCard(collection, "cover")
+-                                    ? () =>
+-                                        setCollectionCardTarget({
+-                                          entry,
+-                                          id: collection.id,
+-                                          action: "cover",
+-                                        })
+-                                    : undefined
+-                                }
+-                                onRegenerateThumbnails={
+-                                  canManageCard(collection, "cover")
+-                                    ? () => void regenerateCardThumbnails(collection)
+-                                    : undefined
+-                                }
+-                                renaming={
+-                                  managedCollection?.id === collection.id &&
+-                                  collectionCardTarget?.action === "rename"
+-                                }
+-                                onRenameEnd={(saved) => {
+-                                  setCollectionCardTarget((target) =>
+-                                    target?.entry === entry &&
+-                                    target.id === collection.id &&
+-                                    target.action === "rename"
+-                                      ? null
+-                                      : target,
+-                                  );
+-                                  if (saved) void refresh();
+-                                }}
++                          items={[
++                            ...visibleCollections.slice(0, visibleCount),
++                            ...(showNewCollectionCard ? ["create" as const] : []),
++                          ]}
++                          itemKey={(collection) =>
++                            collection === "create"
++                              ? "create-collection"
++                              : `collection:${collection.id}`
++                          }
++                          renderItem={(collection) =>
++                            collection === "create" ? (
++                              <NewCollectionCard
++                                maxLength={COLLECTION_NAME_LIMIT}
++                                onCreate={saveNewCollection}
+                               />
+-                            </LibraryCardFill>
+-                          )}
++                            ) : (
++                              <LibraryCardFill
++                                identity={cardIdentity}
++                                animateOnMount={cardEntrance !== null}
++                                className="library-collection-reveal"
++                              >
++                                <CollectionOverviewCard
++                                  collection={collection}
++                                  compact={!collectionOverview}
++                                  arriving={arriving.has(`c:${collection.id}`)}
++                                  authorizationRevision={snapshot?.authorizationRevision}
++                                  onAuthorityRetired={onAuthorityRetired}
++                                  previewsReady={browseReady}
++                                  previewSource={snapshot?.previewSource}
++                                  onSelect={handleCollectionChange}
++                                  onIntent={prefetchFolder}
++                                  onDropModel={canUploadToVault ? handleMoveModel : undefined}
++                                  selectable={selectMode}
++                                  selected={selectedCollectionRows.has(collection.id)}
++                                  onToggleSelect={
++                                    auth.isAuthenticated ? toggleCollectionSelect : undefined
++                                  }
++                                  onRename={
++                                    canManageCard(collection, "rename")
++                                      ? () =>
++                                          setCollectionCardTarget({
++                                            entry,
++                                            id: collection.id,
++                                            action: "rename",
++                                          })
++                                      : undefined
++                                  }
++                                  onEditCover={
++                                    canManageCard(collection, "cover")
++                                      ? () =>
++                                          setCollectionCardTarget({
++                                            entry,
++                                            id: collection.id,
++                                            action: "cover",
++                                          })
++                                      : undefined
++                                  }
++                                  onRegenerateThumbnails={
++                                    canManageCard(collection, "cover")
++                                      ? () => void regenerateCardThumbnails(collection)
++                                      : undefined
++                                  }
++                                  renaming={
++                                    managedCollection?.id === collection.id &&
++                                    collectionCardTarget?.action === "rename"
++                                  }
++                                  onRenameEnd={(saved) => {
++                                    setCollectionCardTarget((target) =>
++                                      target?.entry === entry &&
++                                      target.id === collection.id &&
++                                      target.action === "rename"
++                                        ? null
++                                        : target,
++                                    );
++                                    if (saved) void refresh();
++                                  }}
++                                />
++                              </LibraryCardFill>
++                            )
++                          }
+                           scrollRef={startupContent}
+                           readingRenderers={readingRenderers}
+                           readingId="collections"
+@@ -4074,8 +4117,6 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
+                           freezeInspectorTracks={inspectorOpen}
+                           compact={!collectionOverview && compact}
+                           estimateSize={collectionOverview ? 266 : COMPACT_COLLECTION_HEIGHT}
+-                          keepCollectionCardWidth={!collectionOverview}
+-                          minCardWidth={collectionOverview ? undefined : 300}
+                           singleRow={singleRow}
+                           onColumnsChange={onColumns}
+                         />
+@@ -4525,6 +4566,7 @@ export function ModelBrowser({ initial }: { initial?: BrowserInitialData }) {
+       </>
+     </Localized>
+   );
++  return <ModelGalleryDrag onMove={handleMoveModel}>{layout}</ModelGalleryDrag>;
+ }
+ 
+ function CollectionListRow({
+diff --git a/frontend/src/components/new-collection-card.tsx b/frontend/src/components/new-collection-card.tsx
+new file mode 100644
+index 0000000..5861655
+--- /dev/null
++++ b/frontend/src/components/new-collection-card.tsx
+@@ -0,0 +1,112 @@
++import { useId, useRef, useState } from "react";
++import { Check, Plus, X } from "lucide-react";
++import { Button } from "@/components/ui/button";
++import { Input } from "@/components/ui/input";
++import { useUiLocale } from "@/lib/i18n";
++import { uiText } from "@/lib/locale";
++
++export function NewCollectionCard({
++  maxLength,
++  onCreate,
++}: {
++  maxLength: number;
++  onCreate: (name: string) => Promise<boolean>;
++}) {
++  useUiLocale();
++  const [editing, setEditing] = useState(false);
++  const [draft, setDraft] = useState("");
++  const [saving, setSaving] = useState(false);
++  const restoreFocus = useRef(false);
++  const errorId = useId();
++  const name = draft.trim();
++  const tooLong = [...name].length > maxLength;
++
++  function close() {
++    restoreFocus.current = true;
++    setDraft("");
++    setEditing(false);
++  }
++
++  if (!editing) {
++    return (
++      <Button
++        ref={(node) => {
++          if (!node || !restoreFocus.current) return;
++          restoreFocus.current = false;
++          node.focus();
++        }}
++        variant="outline"
++        className="h-full min-h-20 w-full justify-start gap-3 rounded-lg border-dashed px-3 text-muted-foreground hover:border-ring hover:text-foreground"
++        onClick={() => setEditing(true)}
++      >
++        <span className="grid size-10 shrink-0 place-items-center rounded-md bg-muted">
++          <Plus className="size-5" aria-hidden />
++        </span>
++        {uiText("New collection")}
++      </Button>
++    );
++  }
++
++  return (
++    <form
++      aria-busy={saving}
++      className="flex h-full min-h-20 min-w-0 flex-col justify-center gap-1.5 px-3 py-2"
++      onKeyDown={(event) => {
++        if (event.key !== "Escape" || event.nativeEvent.isComposing || saving) return;
++        event.preventDefault();
++        event.stopPropagation();
++        close();
++      }}
++      onSubmit={async (event) => {
++        event.preventDefault();
++        if (!name || tooLong || saving) return;
++        setSaving(true);
++        try {
++          if (await onCreate(name)) close();
++        } finally {
++          setSaving(false);
++        }
++      }}
++    >
++      <div className="flex items-center gap-1.5">
++        <Input
++          autoFocus
++          aria-label={uiText("collection.newName")}
++          placeholder={uiText("collection.newName")}
++          aria-invalid={tooLong || undefined}
++          aria-describedby={tooLong ? errorId : undefined}
++          className="library-collection-name min-w-0 flex-1"
++          value={draft}
++          readOnly={saving}
++          onChange={(event) => setDraft(event.target.value)}
++        />
++        <Button
++          type="submit"
++          variant="ghost"
++          size="icon-sm"
++          aria-label={uiText("Create collection")}
++          title={uiText("Create collection")}
++          disabled={!name || tooLong || saving}
++        >
++          <Check className="size-4" aria-hidden />
++        </Button>
++        <Button
++          type="button"
++          variant="ghost"
++          size="icon-sm"
++          aria-label={uiText("Cancel")}
++          title={uiText("Cancel")}
++          disabled={saving}
++          onClick={close}
++        >
++          <X className="size-4" aria-hidden />
++        </Button>
++      </div>
++      {tooLong && (
++        <p id={errorId} role="alert" className="text-xs text-destructive">
++          {uiText("collection.nameTooLong", { limit: maxLength })}
++        </p>
++      )}
++    </form>
++  );
++}
+diff --git a/frontend/src/lib/model-drag-image.ts b/frontend/src/lib/model-drag-image.ts
+deleted file mode 100644
+index 6f468d8..0000000
+--- a/frontend/src/lib/model-drag-image.ts
++++ /dev/null
+@@ -1,63 +0,0 @@
+-/** Use the displayed artwork and title as native drag feedback. */
+-export function setModelDragImage(transfer: DataTransfer, card: HTMLElement, name: string) {
+-  if (!transfer.setDragImage) return;
+-  const canvas = card.ownerDocument.createElement("canvas");
+-  const context = canvas.getContext("2d");
+-  if (!context) return;
+-
+-  const style = getComputedStyle(card);
+-  const image = card.querySelector<HTMLImageElement>("[data-model-preview] img");
+-  // Reuse decoded local artwork. A foreign image may prevent native drag capture.
+-  const hasThumbnail =
+-    image?.complete &&
+-    image.naturalWidth > 0 &&
+-    new URL(image.currentSrc, card.ownerDocument.baseURI).origin ===
+-      card.ownerDocument.location.origin;
+-  const padding = 12;
+-  const textX = hasThumbnail ? 50 : padding;
+-  const font = `600 13px ${style.fontFamily}`;
+-  context.font = font;
+-  canvas.width = Math.min(240, textX + Math.ceil(context.measureText(name).width) + padding);
+-  canvas.height = 48;
+-
+-  context.beginPath();
+-  context.roundRect(0.5, 0.5, canvas.width - 1, canvas.height - 1, 6);
+-  context.fillStyle = style.getPropertyValue("--popover");
+-  context.fill();
+-  context.strokeStyle = style.getPropertyValue("--border-strong");
+-  context.stroke();
+-
+-  if (hasThumbnail) {
+-    const size = 32;
+-    const offset = 8;
+-    const scale = Math.min(size / image.naturalWidth, size / image.naturalHeight);
+-    const width = image.naturalWidth * scale;
+-    const height = image.naturalHeight * scale;
+-    context.fillStyle = style.getPropertyValue("--plate");
+-    context.fillRect(offset, offset, size, size);
+-    context.drawImage(
+-      image,
+-      offset + (size - width) / 2,
+-      offset + (size - height) / 2,
+-      width,
+-      height,
+-    );
+-  }
+-
+-  context.font = font;
+-  context.textBaseline = "middle";
+-  context.fillStyle = style.getPropertyValue("--popover-foreground");
+-  const textWidth = canvas.width - textX - padding;
+-  let title = name;
+-  if (context.measureText(title).width > textWidth) {
+-    const characters = Array.from(name);
+-    while (
+-      characters.length > 0 &&
+-      context.measureText(`${characters.join("")}…`).width > textWidth
+-    )
+-      characters.pop();
+-    title = `${characters.join("")}…`;
+-  }
+-  context.fillText(title, textX, canvas.height / 2);
+-  transfer.setDragImage(canvas, 12, 12);
+-}
+diff --git a/frontend/src/locales/en.json b/frontend/src/locales/en.json
+index 767edb1..ff05359 100644
+--- a/frontend/src/locales/en.json
++++ b/frontend/src/locales/en.json
+@@ -3475,6 +3475,8 @@
+     "other": "Renamed {count} folders"
+   },
+   "collection.cardActions": "Collection actions",
++  "collection.newName": "Collection name",
++  "collection.nameTooLong": "Use {limit} characters or fewer.",
+   "collection.regenerateThumbnails": "Recreate thumbnails",
+   "collection.thumbnailsQueued": {
+     "one": "{count} thumbnail queued",
+diff --git a/frontend/src/locales/es.json b/frontend/src/locales/es.json
+index b07126d..8328f93 100644
+--- a/frontend/src/locales/es.json
++++ b/frontend/src/locales/es.json
+@@ -3475,6 +3475,8 @@
+     "other": "Se cambió el nombre de {count} carpetas"
+   },
+   "collection.cardActions": "Acciones de la colección",
++  "collection.newName": "Nombre de la colección",
++  "collection.nameTooLong": "Usa {limit} caracteres como máximo.",
+   "collection.regenerateThumbnails": "Regenerar miniaturas",
+   "collection.thumbnailsQueued": {
+     "one": "{count} miniatura en cola",
+diff --git a/frontend/tests/e2e-real/collection-card.spec.ts b/frontend/tests/e2e-real/collection-card.spec.ts
+index 0dc9ff7..54f9471 100644
+--- a/frontend/tests/e2e-real/collection-card.spec.ts
++++ b/frontend/tests/e2e-real/collection-card.spec.ts
+@@ -10,7 +10,48 @@ const coverImage = Buffer.from(
+ );
+ 
+ test.describe("collection card", () => {
+-  test("moves a gallery card into a collection using a native drag", async ({ page }) => {
++  test("creates a subcollection from the trailing card", async ({ page }) => {
++    const parent = `e2e-create-card-${randomUUID().slice(0, 8)}`;
++    const response = await page.request.post("/api/v1/collections", { data: { name: parent } });
++    expect(response.status()).toBe(201);
++    const { id } = await response.json();
++    try {
++      const existing = await page.request.post("/api/v1/collections", {
++        data: { parent_id: id, name: "Existing" },
++      });
++      expect(existing.status()).toBe(201);
++      await page.goto(`/?c=${parent}&cid=${id}`);
++      await collapseNavigationSidebar(page);
++      const tiles = page
++        .getByRole("main")
++        .getByRole("region", { name: "Collections", exact: true });
++      await tiles.getByRole("button", { name: "New collection", exact: true }).click();
++      const name = tiles.getByRole("textbox", { name: "Collection name", exact: true });
++      await expect(name).toBeFocused();
++      await name.fill("Existing");
++      const rejected = page.waitForResponse(
++        (response) =>
++          response.request().method() === "POST" &&
++          new URL(response.url()).pathname === "/api/v1/collections",
++      );
++      await name.press("Enter");
++      expect((await rejected).ok()).toBe(false);
++      await expect(name).toHaveValue("Existing");
++      await expect(name).not.toHaveAttribute("readonly");
++
++      await name.fill("Created here");
++      await name.press("Enter");
++      await expect(name).toHaveCount(0);
++      await page.reload();
++      await expect(tiles.getByRole("button", { name: /^Created here\b/ })).toBeVisible();
++    } finally {
++      expect((await page.request.delete(`/api/v1/collections/${id}?recursive=true`)).status()).toBe(
++        204,
++      );
++    }
++  });
++
++  test("moves a gallery card into a collection using a pointer drag", async ({ page }) => {
+     const name = `e2e-gallery-move-${randomUUID().slice(0, 8)}`;
+     const folder = `${name}-folder`;
+     const created = await page.request.post("/api/v1/collections", { data: { name: folder } });
+@@ -26,7 +67,21 @@ test.describe("collection card", () => {
+       await collapseNavigationSidebar(page);
+ 
+       const target = page.getByRole("main").locator(`[data-collection-path="${folder}"]`);
+-      await source.locator("[data-model-preview]").dragTo(target);
++      const thumbnail = source.locator("[data-model-preview]");
++      await expect(thumbnail).toBeVisible();
++      await expect(target).toBeVisible();
++      const from = await thumbnail.boundingBox();
++      const to = await target.boundingBox();
++      if (!from || !to) throw new Error("Missing gallery drag bounds");
++      const x = from.x + from.width / 2;
++      const y = from.y + from.height / 2;
++      await page.mouse.move(x, y);
++      await page.mouse.down();
++      await page.mouse.move(x + 24, y, { steps: 4 });
++      await expect(page.locator("[data-gallery-drag-preview]")).toBeVisible();
++      await page.mouse.move(to.x + to.width / 2, to.y + to.height / 2, { steps: 12 });
++      await expect(target).toHaveClass(/ring-inset/);
++      await page.mouse.up();
+       await expect(page.getByText("Moved", { exact: true })).toBeVisible();
+       const moved = await page.request.get(`/api/v1/models/${modelId}`);
+       expect(moved.status()).toBe(200);
+diff --git a/frontend/tests/e2e/collection-header.spec.ts b/frontend/tests/e2e/collection-header.spec.ts
+index eab7453..07fb6e2 100644
+--- a/frontend/tests/e2e/collection-header.spec.ts
++++ b/frontend/tests/e2e/collection-header.spec.ts
+@@ -1,10 +1,125 @@
+ /** Collection edits must work against the shared preview API without response overrides. */
+ import { expect, test } from "@playwright/test";
+ import { useMockApi } from "./_setup";
++import { collapseNavigationSidebar } from "../e2e-real/util";
++import { aCollectionNode, aModelListItem } from "../../src/test-support/factories";
+ 
+ useMockApi();
+ 
+ test.describe("Collection header preview", () => {
++  test("edits New collection at the end of the collection cards", async ({ page }, testInfo) => {
++    await page.addInitScript(() => localStorage.setItem("printstash.theme", "dark"));
++    await page.goto("/");
++    await collapseNavigationSidebar(page);
++    const main = page.getByRole("main");
++    const cards = main.getByRole("region", { name: "Collections", exact: true });
++    const create = cards.getByRole("button", { name: "New collection", exact: true });
++    await expect(main.getByRole("button", { name: "New collection", exact: true })).toHaveCount(1);
++    await expect(create).toBeVisible();
++    await expect(cards.locator("[data-library-key]").last()).toContainText("New collection");
++    await cards.screenshot({ path: testInfo.outputPath("new-collection-card.png") });
++    await create.click();
++    const name = cards.getByRole("textbox", { name: "Collection name" });
++    await expect(name).toBeFocused();
++    await expect(name).toHaveCSS("border-top-style", "dashed");
++    await expect(name).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
++    await expect(name).toHaveCSS("box-shadow", "none");
++    await expect(page.getByRole("dialog", { name: "New collection" })).toHaveCount(0);
++    const submit = cards.getByRole("button", { name: "Create collection" });
++    await expect(submit).toBeDisabled();
++
++    let writes = 0;
++    page.on("request", (request) => {
++      if (
++        request.method() === "POST" &&
++        new URL(request.url()).pathname === "/api/v1/collections"
++      ) {
++        writes++;
++      }
++    });
++    await name.fill("A".repeat(101));
++    await expect(cards.getByRole("alert")).toHaveText("Use 100 characters or fewer.");
++    await expect(name).toHaveAttribute("aria-invalid", "true");
++    await expect(submit).toBeDisabled();
++    await name.press("Enter");
++    await expect(name).toBeVisible();
++    expect(writes).toBe(0);
++    await cards.screenshot({ path: testInfo.outputPath("new-collection-validation.png") });
++
++    await name.fill("A".repeat(100));
++    await expect(cards.getByRole("alert")).toHaveCount(0);
++    await expect(submit).toBeEnabled();
++    await name.press("Escape");
++    await expect(create).toBeFocused();
++    await create.click();
++    await expect(name).toHaveValue("");
++  });
++
++  test("aligns the collection row with the gallery columns", async ({ page }, testInfo) => {
++    await page.addInitScript(() => localStorage.setItem("printstash.theme", "dark"));
++    await page.route("**/api/v1/collections/children?**", (route) =>
++      route.fulfill({
++        json: {
++          items: Array.from({ length: 8 }, (_, index) => {
++            const slug = `folder-${index + 1}`;
++            return aCollectionNode({
++              id: index + 2,
++              parent_id: null,
++              name: `Folder ${index + 1}`,
++              slug,
++              path: slug,
++              model_count: 0,
++            });
++          }),
++          next_cursor: null,
++        },
++      }),
++    );
++    await page.route("**/api/v1/models/browse?**", (route) =>
++      route.fulfill({
++        json: {
++          items: Array.from({ length: 8 }, (_, index) => ({
++            kind: "model",
++            model: aModelListItem({ id: index + 1, name: `Model ${index + 1}` }),
++          })),
++          total: 8,
++          next_cursor: null,
++          browse_revision: "r1",
++          authorization_revision: "a1",
++        },
++      }),
++    );
++    await page.goto("/");
++    await collapseNavigationSidebar(page);
++    const main = page.getByRole("main");
++    const cards = main.getByRole("region", { name: "Collections", exact: true });
++    const disclosure = cards.getByRole("button", { name: /^\d+ more$/ });
++    const create = cards.getByRole("button", { name: "New collection", exact: true });
++    await expect(disclosure).toBeVisible();
++    await expect(create).toBeVisible();
++    await expect
++      .poll(async () => {
++        const button = await disclosure.boundingBox();
++        const card = await create.boundingBox();
++        if (!button || !card) return false;
++        const grid = await main.locator("article.library-model-card").evaluateAll((articles) => {
++          const [first, ...others] = articles.map((article) => article.getBoundingClientRect());
++          if (!first) return null;
++          const firstRow = [first, ...others.filter((rect) => Math.abs(rect.top - first.top) < 2)];
++          return { width: first.width, right: Math.max(...firstRow.map((rect) => rect.right)) };
++        });
++        return (
++          grid &&
++          Math.abs(button.x + button.width - card.x - card.width) < 2 &&
++          Math.abs(card.width - grid.width) < 2 &&
++          Math.abs(card.x + card.width - grid.right) < 2 &&
++          card.y - (button.y + button.height) >= 8
++        );
++      })
++      .toBe(true);
++    await main.screenshot({ path: testInfo.outputPath("collection-disclosure-spacing.png") });
++  });
++
+   test("persists consecutive inline tags through the preview API", async ({ page }) => {
+     await page.goto("/?c=maraio");
+     const opener = page.getByRole("button", { name: "Add tag", exact: true });
+diff --git a/frontend/tests/e2e/library-filter-scope.spec.ts b/frontend/tests/e2e/library-filter-scope.spec.ts
+index 6579c4f..c78c848 100644
+--- a/frontend/tests/e2e/library-filter-scope.spec.ts
++++ b/frontend/tests/e2e/library-filter-scope.spec.ts
+@@ -189,7 +189,7 @@ test.describe("filters in a folder of folders", () => {
+     expect(enabledHoverFill).toBe("rgb(54, 64, 78)");
+   });
+ 
+-  test("preserves the subfolder scope after keyboard activation and reload", async ({ page }) => {
++  test("restores the keyboard-selected subfolder scope on reload", async ({ page }) => {
+     await folderOfFolders(page, { withModels: true });
+     await page.goto("/?c=parent&scope=here");
+     const scope = page.getByRole("button", { name: "Include subfolders", exact: true });
+diff --git a/frontend/tests/e2e/model-previews.spec.ts b/frontend/tests/e2e/model-previews.spec.ts
+index 995ce7b..c17e52f 100644
+--- a/frontend/tests/e2e/model-previews.spec.ts
++++ b/frontend/tests/e2e/model-previews.spec.ts
+@@ -1,6 +1,5 @@
+ /** Issue #434: real browser input, request scheduling and decoded-image replacement. */
+ import { expect, test, type Page, type Route } from "@playwright/test";
+-import { writeFile } from "node:fs/promises";
+ import { aModelListItem } from "../../src/test-support/factories";
+ import type { ArtifactPreviews, ModelPreviews } from "../../src/types/previews";
+ import { NO_PREVIEWS } from "../../src/types/previews";
+@@ -98,36 +97,44 @@ function secondaries(paths: string[]) {
+ }
+ 
+ test.describe("Model preview browsing", () => {
+-  test("uses a compact preview for a gallery drag", async ({ page }, testInfo) => {
++  test("follows a gallery drag with a compact on-page preview", async ({ page }, testInfo) => {
+     await page.addInitScript(() => {
+       localStorage.setItem("printstash.theme", "dark");
+-      const setDragImage = DataTransfer.prototype.setDragImage;
+-      DataTransfer.prototype.setDragImage = function (element, x, y) {
+-        if (element instanceof HTMLCanvasElement) {
+-          document.body.dataset.dragImage = element.toDataURL();
+-          document.body.dataset.dragImageSize = `${element.width}x${element.height}`;
+-        }
+-        setDragImage.call(this, element, x, y);
+-      };
++      document.addEventListener("dragstart", () => {
++        document.body.dataset.nativeDrag = "true";
++      });
+     });
+     const { card } = await library(page);
+     await collapseNavigationSidebar(page);
+-    const heading = page.getByRole("main").getByRole("heading", { name: "All Models" });
+-    await card.locator("[data-model-preview]").dragTo(heading);
+-
+-    const body = page.locator("body");
+-    await expect(body).toHaveAttribute("data-drag-image-size", /^\d+x48$/);
+-    const size = await body.getAttribute("data-drag-image-size");
+-    expect(Number(size?.split("x")[0])).toBeLessThan(160);
+-    const data = await page.locator("body").getAttribute("data-drag-image");
+-    expect(data).toMatch(/^data:image\/png;base64,/);
+-    await writeFile(
+-      testInfo.outputPath("model-drag-preview.png"),
+-      Buffer.from(data?.split(",")[1] ?? "", "base64"),
+-    );
++    const image = card.locator("[data-model-preview]");
++    await expect(image.locator("img")).toHaveJSProperty("complete", true);
++    const bounds = await image.boundingBox();
++    if (!bounds) throw new Error("Missing gallery drag source");
++    const start = { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 };
++    const preview = page.locator("[data-gallery-drag-preview]");
++
++    await page.mouse.move(start.x, start.y);
++    await page.mouse.down();
++    await page.mouse.move(start.x + 30, start.y, { steps: 3 });
++    await expect(preview).toBeVisible();
++    const end = { x: start.x + 110, y: start.y - 40 };
++    await page.mouse.move(end.x, end.y);
++    await expect(preview).toHaveText("Bracket 1");
++    await expect(preview.locator("img")).toBeVisible();
++    await expect(preview).toHaveCSS("height", "48px");
++    const frame = await preview.boundingBox();
++    if (!frame) throw new Error("Missing rendered drag feedback");
++    expect(frame.width).toBeLessThan(160);
++    expect(Math.abs(frame.x - (end.x + 12))).toBeLessThan(3);
++    expect(Math.abs(frame.y - (end.y + 16))).toBeLessThan(3);
++    await expect(page.locator("body")).not.toHaveAttribute("data-native-drag");
++    await preview.screenshot({ path: testInfo.outputPath("model-drag-preview.png") });
++    await page.keyboard.press("Escape");
++    await page.mouse.up();
++    await expect(preview).toHaveCount(0);
+   });
+ 
+-  test("hides gallery controls after cancelling a focused card drag", async ({ page }) => {
++  test("hides gallery controls after dropping outside a collection", async ({ page }) => {
+     const { card, next } = await library(page);
+     await collapseNavigationSidebar(page);
+     const navigation = card.locator("[data-preview-navigation]");
+@@ -137,7 +144,19 @@ test.describe("Model preview browsing", () => {
+     await expect(navigation).toHaveCSS("opacity", "1");
+ 
+     const heading = page.getByRole("main").getByRole("heading", { name: "All Models" });
+-    await card.locator("[data-model-preview]").dragTo(heading);
++    const source = await card.locator("[data-model-preview]").boundingBox();
++    const target = await heading.boundingBox();
++    if (!source || !target) throw new Error("Missing gallery drag bounds");
++    const x = source.x + source.width / 2;
++    const y = source.y + source.height / 2;
++    await page.mouse.move(x, y);
++    await page.mouse.down();
++    await page.mouse.move(x + 30, y, { steps: 3 });
++    const preview = page.locator("[data-gallery-drag-preview]");
++    await expect(preview).toBeVisible();
++    await page.mouse.move(target.x, target.y, { steps: 6 });
++    await page.mouse.up();
++    await expect(preview).toHaveCount(0);
+ 
+     await expect(navigation).toHaveCSS("opacity", "0");
+     await expect(card.getByRole("checkbox", { name: "Select Bracket 1" }).locator("..")).toHaveCSS(
+@@ -146,6 +165,32 @@ test.describe("Model preview browsing", () => {
+     );
+   });
+ 
++  test("releasing a drag over its original card keeps the gallery open", async ({ page }) => {
++    const { card } = await library(page);
++    await collapseNavigationSidebar(page);
++    const image = card.locator("[data-model-preview]");
++    const bounds = await image.boundingBox();
++    if (!bounds) throw new Error("Missing gallery drag source");
++    const x = bounds.x + bounds.width / 2;
++    const y = bounds.y + bounds.height / 2;
++    const galleryUrl = page.url();
++    const preview = page.locator("[data-gallery-drag-preview]");
++    const main = page.getByRole("main");
++
++    await page.mouse.move(x, y);
++    await page.mouse.down();
++    await page.mouse.move(x + 40, y, { steps: 4 });
++    await expect(preview).toBeVisible();
++    await page.mouse.move(x, y, { steps: 4 });
++    await page.mouse.up();
++    await expect(preview).toHaveCount(0);
++    await expect(page).toHaveURL(galleryUrl);
++    await expect(main).not.toHaveAttribute("data-inspector-open");
++
++    await image.click();
++    await expect(main).toHaveAttribute("data-inspector-open", "true");
++  });
++
+   test("browses all five flat-model views from the card", async ({ page }) => {
+     const { card, next } = await library(page, planar);
+     await card.hover();
