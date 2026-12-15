@@ -52,8 +52,10 @@ FAST_TOPICS = [
 ]
 
 
-HEAVY_OR_NONLINUX_LANGS = {
-    "C++", "Rust", "Java", "Swift", "Objective-C", "Objective-C++", "C#", "Kotlin", "Cuda",
+ALLOWED_FAST_CI_LANGS = {
+    "Python", "Go", "TypeScript", "JavaScript", "PHP", "Ruby",
+    "Vue", "Svelte", "Astro", "HTML", "CSS", "SCSS", "MDX",
+    "Jupyter Notebook", "Elixir", "Shell", "Lua", "Dart", "Clojure", "Julia",
 }
 
 
@@ -244,7 +246,7 @@ def run_cycle(*, force: bool = False) -> None:
                     or it.get("archived")
                     or it.get("disabled")
                     or k in seen
-                    or str(it.get("language") or "") in HEAVY_OR_NONLINUX_LANGS
+                    or str(it.get("language") or "") not in ALLOWED_FAST_CI_LANGS
                     or packager._is_heavy_compile_repo(fn)
                     or auditor.HEAVY_GUI_ELECTRON_TRAP_RE.search(fn)
                     or int(it.get("size") or 0) > 200000
