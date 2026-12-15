@@ -1,0 +1,538 @@
+diff --git a/ci/ci/ci.py b/ci/ci/ci.py
+index f00ea09..55f4cbb 100644
+--- a/ci/ci/ci.py
++++ b/ci/ci/ci.py
+@@ -69,6 +69,7 @@ from .github import (
+     PR,
+     WIP,
+     FQBranch,
++    GitHubCallFailed,
+     GitHubGraphQLError,
+     MergeFailureBatch,
+     Repo,
+@@ -91,6 +92,11 @@ CI_ROOT = os.path.dirname(__file__)
+ 
+ deploy_config = get_deploy_config()
+ 
++# Must match auth's, which sets the cookie, for the dashboard's "Back to classic layout" to clear it
++REACT_UI_TRIAL_COOKIE_ATTRS = (
++    f'Domain={deploy_config._domain}; Path={deploy_config._base_path or "/"}; SameSite=Lax; Secure'
++)
++
+ watched_branches: List[WatchedBranch] = []
+ 
+ routes = web.RouteTableDef()
+@@ -206,8 +212,11 @@ class WatchedBranchConfig(TypedDict):
+ 
+ 
+ async def watched_branch_config(app: web.Application, wb: WatchedBranch, index: int) -> WatchedBranchConfig:
+-    pr_configs = [await pr_config(app, pr) for pr in wb.prs.values()]
+-    pr_configs += [stacked_pr_config(wb, pr) for pr in wb.stacked_prs.values()]
++    # Snapshot before awaiting: a PR can move between the two while pr_config awaits
++    prs = list(wb.prs.values())
++    stacked_prs = [pr for number, pr in wb.stacked_prs.items() if number not in wb.prs]
++    pr_configs = [await pr_config(app, pr) for pr in prs]
++    pr_configs += [stacked_pr_config(wb, pr) for pr in stacked_prs]
+     # FIXME recent deploy history
+     gh_status_names = {k for pr in pr_configs for k in pr['gh_statuses'].keys()}
+     return {
+@@ -229,8 +238,14 @@ async def watched_branch_config(app: web.Application, wb: WatchedBranch, index:
+ @web_security_headers
+ @auth.authenticated_users_with_permission(SystemPermission.READ_CI)
+ async def index(request: web.Request, userdata: UserData) -> web.Response:
+-    if request.cookies.get('hail_react_ui') == '1':
+-        return await render_template('ci', request, userdata, 'dashboard.html', {'use_tailwind': True})
++    if request.cookies.get('hail_react_ui_trial') == '1':
++        return await render_template(
++            'ci',
++            request,
++            userdata,
++            'dashboard.html',
++            {'use_tailwind': True, 'react_ui_cookie_attrs': REACT_UI_TRIAL_COOKIE_ATTRS},
++        )
+ 
+     wb_configs = [await watched_branch_config(request.app, wb, i) for i, wb in enumerate(watched_branches)]
+     page_context = {
+@@ -1501,7 +1516,7 @@ async def api_watched_branch_pr(request: web.Request, _) -> web.Response:
+         summary = await fetch_pr_summary(
+             request.app[AppKeys.GH_CLIENT], wb.branch.repo.owner, wb.branch.repo.name, pr_number
+         )
+-    except (GitHubGraphQLError, gidgethub.HTTPException) as exc:
++    except (GitHubGraphQLError, GitHubCallFailed, gidgethub.HTTPException) as exc:
+         log.exception('GitHub API error fetching PR %s', pr_number)
+         raise web.HTTPBadGateway(text='GitHub API error') from exc
+     except ClientError as exc:
+@@ -1516,7 +1531,12 @@ async def api_watched_branch_pr(request: web.Request, _) -> web.Response:
+         'merged': summary.merged,
+         'merge_commit_sha': summary.merge_commit_sha,
+         'stack_entry': stack_entry_json(summary.stack_position),
+-        'stack': stack_json(summary.stack),
++        # a stack based on another branch isn't this branch's
++        'stack': (
++            stack_json(summary.stack)
++            if summary.stack is not None and summary.stack.base_ref_name == wb.branch.name
++            else None
++        ),
+     })
+ 
+ 
+diff --git a/ci/ci/github.py b/ci/ci/github.py
+index 60993a7..0b03ed7 100644
+--- a/ci/ci/github.py
++++ b/ci/ci/github.py
+@@ -317,7 +317,7 @@ class GitHubStack(NamedTuple):
+                             e['pullRequest']['title'],
+                         )
+                         for e in node['entries']['nodes']
+-                        if e['pullRequest'] is not None
++                        if e is not None and e['pullRequest'] is not None
+                     ),
+                     key=lambda e: e.position,
+                 )
+@@ -1514,7 +1514,10 @@ async def _list_open_pr_numbers(
+         numbers.extend(node["number"] for node in page["nodes"])
+         if not page["pageInfo"]["hasNextPage"]:
+             return numbers
+-        cursor = page["pageInfo"]["endCursor"]
++        end_cursor = page["pageInfo"]["endCursor"]
++        if end_cursor is None or end_cursor == cursor:
++            raise GitHubGraphQLError(f'open PR listing has a next page but no new cursor: {end_cursor!r}')
++        cursor = end_cursor
+ 
+ 
+ async def _fetch_pr_github_data(
+@@ -1594,16 +1597,29 @@ async def _fetch_pr_github_data(
+         while remaining:
+             response = await _graphql(gh, build_query(remaining), cost, what=f'PR data for {list(remaining)}')
+             repo_data = response.data["repository"]
+-            pr_errors = {
+-                e["path"][1]: e
+-                for e in response.errors
+-                if (e.get("path") or [])[:1] == ["repository"] and len(e["path"]) == 2
+-            }
++            pr_errors: Dict[str, Dict[str, Any]] = {}
++            # Errors on a field below the PR, which GitHub nulls without failing the PR: reading the PR anyway would
++            # take e.g. a nulled `labels` or `reviewRequests` as empty
++            nested_pr_errors: Dict[str, Dict[str, Any]] = {}
++            for e in response.errors:
++                path = e.get("path") or []
++                if path[:1] == ["repository"] and len(path) == 2:
++                    pr_errors[path[1]] = e
++                elif path[:1] == ["repository"] and len(path) > 2:
++                    nested_pr_errors.setdefault(path[1], e)
+ 
+             next_remaining: Dict[int, Optional[str]] = {}
+             for pr_number, cursor in remaining.items():
+                 pr_data = repo_data.get(f"pr_{pr_number}")
+                 try:
++                    nested_error = nested_pr_errors.get(f"pr_{pr_number}")
++                    if pr_data is not None and nested_error is not None:
++                        reason = nested_error.get("message", str(nested_error))
++                        field = '.'.join(str(p) for p in nested_error["path"][2:])
++                        message = f"PR kept at its previous state: GitHub failed to return {field} ({reason})"
++                        log.warning(f'_fetch_pr_github_data: PR {pr_number} {message}')
++                        unexplained[pr_number] = UnreadablePrInfo(None, message)
++                        continue
+                     if pr_data is None:
+                         error = pr_errors.get(f"pr_{pr_number}")
+                         if error is not None and error.get("type") in _UNREADABLE_PR_ERROR_TYPES:
+@@ -1790,9 +1806,10 @@ class PrSummary(NamedTuple):
+ 
+ 
+ async def fetch_pr_summary(gh: _GitHubGraphQL, owner: str, repo_name: str, number: int) -> Optional[PrSummary]:
+-    """None if GitHub has no such PR. Raises GitHubGraphQLError if GitHub returned nothing at all."""
++    """None if GitHub has no such PR. Raises GitHubGraphQLError if GitHub returned nothing at all, or nulled the PR
++    for any reason other than not finding it."""
+     cost = _GraphQLCost()
+-    data, _ = await _graphql(
++    data, errors = await _graphql(
+         gh,
+         f"""
+         repository(owner: "{owner}", name: "{repo_name}") {{
+@@ -1810,6 +1827,10 @@ async def fetch_pr_summary(gh: _GitHubGraphQL, owner: str, repo_name: str, numbe
+     )
+     pr = (data.get("repository") or {}).get("pullRequest")
+     if pr is None:
++        # e.g. a timeout, which must not read as the PR not existing
++        other_errors = sorted({e.get("message", str(e)) for e in errors if e.get("type") != "NOT_FOUND"})
++        if other_errors:
++            raise GitHubGraphQLError(f'PR {number} not returned: {other_errors}')
+         return None
+     stack = None
+     if pr["stack"] is not None:
+@@ -2013,6 +2034,14 @@ class WatchedBranch(Code):
+         assert self.mergeable
+         current_attempts = {self._merge_attempt(pr) for pr in self.prs.values() if pr.source_sha and self.sha}
+         self.failed_merges = {a: f for a, f in self.failed_merges.items() if a in current_attempts}
++        if (
++            self.pending_merge is not None
++            and self.pending_merge.uuid is None
++            and self.pending_merge.pr_number not in self.prs
++        ):
++            # still open but unreadable: re-requesting the merge needs the PR, so wait until it can be read again
++            log.info(f'pending merge {self.branch.short_str()} {self.pending_merge.pr_number} unreadable; waiting')
++            return
+         if (
+             self.pending_merge is not None
+             and self.pending_merge.uuid is None
+@@ -2172,8 +2201,9 @@ class WatchedBranch(Code):
+                 pr.decrement_pr_metric()
+         self.prs = new_prs
+ 
+-        if self.pending_merge is not None and self.pending_merge.pr_number not in new_prs:
+-            # the target sha fetched above may predate this PR's merge, so refetch it
++        if self.pending_merge is not None and self.pending_merge.pr_number not in fetched.numbers:
++            # Not when the PR is merely unreadable this update. The target sha fetched above may predate this PR's
++            # merge, so refetch it
+             log.info(f'pending merge {self.branch.short_str()} {self.pending_merge.pr_number} no longer open')
+             self.pending_merge = None
+             self._target_merged()
+diff --git a/ci/ci/templates/dashboard.html b/ci/ci/templates/dashboard.html
+index 5a0f187..fa48a78 100644
+--- a/ci/ci/templates/dashboard.html
++++ b/ci/ci/templates/dashboard.html
+@@ -6,7 +6,8 @@
+ {% block content %}
+ <div id="ci-dashboard-root"
+      data-base-path="{{ base_path }}"
+-     data-batch-base-url="{{ batch_base_url }}">
++     data-batch-base-url="{{ batch_base_url }}"
++     data-react-ui-cookie-attrs="{{ react_ui_cookie_attrs }}">
+   <div class="flex items-center justify-center mt-24">
+     <span class="text-5xl font-light text-sky-600">Loading&hellip;</span>
+   </div>
+diff --git a/ci/unit-test/test_github_unit.py b/ci/unit-test/test_github_unit.py
+index b756041..d0d5de8 100644
+--- a/ci/unit-test/test_github_unit.py
++++ b/ci/unit-test/test_github_unit.py
+@@ -19,6 +19,7 @@ from ci.github import (
+     GitHubPr,
+     GitHubStack,
+     GraphQLRateLimit,
++    PendingMerge,
+     Repo,
+     Review,
+     ReviewRequest,
+@@ -705,6 +706,23 @@ async def test_pr_nulled_for_any_other_reason_is_unexplained(errors):
+     assert fetched.unexplained[1].message.startswith('PR kept at its previous state: ')
+ 
+ 
++@pytest.mark.parametrize('field', ['labels', 'reviewRequests'])
++async def test_pr_with_an_error_below_it_is_unexplained_not_read(field):
++    response = graphql_response({1: pr_response('APPROVED', []), 2: pr_response('APPROVED', [])})
++    response["data"]["repository"]["pr_1"][field] = None
++    response["errors"] = [{"type": "SERVICE_UNAVAILABLE", "message": "timeout", "path": ["repository", "pr_1", field]}]
++    gh = MockGH([response])
++
++    with patch('ci.github.log'):
++        fetched = await _fetch_pr_github_data(gh, 'hail-is', 'hail', [1, 2])
++
++    assert list(fetched.prs) == [2]
++    assert fetched.unreadable == {}
++    assert fetched.unexplained[1].message == (
++        f'PR kept at its previous state: GitHub failed to return {field} (timeout)'
++    )
++
++
+ async def test_pr_nulled_on_a_later_page_is_unexplained():
+     gh = MockGH([
+         graphql_response({1: pr_response('APPROVED', [check_run('a', 'SUCCESS')], has_next_page=True, end_cursor='c')}),
+@@ -817,6 +835,17 @@ async def test_list_open_pr_numbers_retries_5xx():
+     assert gh.call_count == 2
+ 
+ 
++@pytest.mark.parametrize('end_cursor', [None, 'c1'])
++async def test_list_open_pr_numbers_raises_when_the_cursor_does_not_advance(end_cursor):
++    stalled = list_response([2], end_cursor='c1')
++    stalled["data"]["repository"]["pullRequests"]["pageInfo"]["endCursor"] = end_cursor
++    first = list_response([3], end_cursor='c1') if end_cursor is not None else stalled
++    gh = MockGH([first, stalled] if end_cursor is not None else [stalled])
++
++    with pytest.raises(GitHubGraphQLError, match='no new cursor'):
++        await _list_open_pr_numbers(gh, 'hail-is', 'hail', 'main', _GraphQLCost())
++
++
+ async def test_fetch_branch_prs_drops_prs_merged_or_retargeted_since_the_listing():
+     gh = MockGH([
+         list_response([4, 3, 2, 1]),
+@@ -896,6 +925,38 @@ async def test_update_keeps_a_pr_github_nulled_and_updates_the_rest():
+     assert record.call_args.kwargs['pr_number'] == 1
+ 
+ 
++async def test_update_keeps_the_pending_merge_of_a_pr_that_is_open_but_unreadable():
++    wb = make_watched_branch()
++    with patch('ci.github.TRACKED_PRS'):
++        wb.prs[1] = PR.from_github(gh_pr(1, head_sha='sha-1'), wb)
++    pending = PendingMerge(1, None, 'sha-1', 'target-sha', requested_at_ms=0)
++    wb.pending_merge = pending
++
++    response = graphql_response({1: None})
++    response["errors"] = [null_pr_error(1, 'FORBIDDEN')]
++    replies = iter([list_response([1]), response])
++
++    gh = MagicMock(rate_limit=None)
++    gh.getitem = AsyncMock(return_value={'object': {'sha': 'target-sha'}})
++
++    async def post(_url, *, data):  # pylint: disable=unused-argument
++        return next(replies)
++
++    gh.post = post
++
++    with (
++        patch('ci.github.TRACKED_PRS'),
++        patch('ci.github.log'),
++        patch('ci.github.record_event', new_callable=AsyncMock),
++    ):
++        await wb._update_github(MagicMock(), gh)
++        assert not wb.prs
++        assert wb.pending_merge == pending
++
++        await wb.try_to_merge(MagicMock(), gh)  # can't re-request the merge without the PR, so waits
++        assert wb.pending_merge == pending
++
++
+ # ── Stacks ────────────────────────────────────────────────────────────────────
+ 
+ 
+@@ -978,6 +1039,12 @@ def test_stack_parsed_from_graphql_with_entries_by_position():
+     assert gh_pr(5).stack is None and gh_pr(5).stack_position is None
+ 
+ 
++def test_null_stack_entries_are_skipped():
++    node = stack_node([(1, 5, 'OPEN')])
++    node["entries"]["nodes"].append(None)
++    assert GitHubStack.from_graphql(node).entries == (StackEntry(1, 5, 'OPEN', 'PR 5'),)
++
++
+ def test_upper_stack_members_are_open_entries_of_stacks_on_the_branch_not_targeting_it():
+     on_main = stack([(1, 1, 'MERGED'), (2, 2, 'OPEN'), (3, 3, 'CLOSED'), (4, 4, 'OPEN'), (5, 5, 'OPEN')])
+     on_release = stack([(1, 20, 'OPEN'), (2, 21, 'OPEN')], number=901, base='release')
+@@ -1168,6 +1235,13 @@ async def test_pr_summary_of_a_missing_pr_is_none():
+     assert await fetch_pr_summary(MockGH([response]), 'hail-is', 'hail', 7) is None
+ 
+ 
++async def test_pr_summary_nulled_for_another_reason_raises():
++    response = summary_response(None)
++    response["errors"] = [{"type": "SERVICE_UNAVAILABLE", "path": ["repository", "pullRequest"], "message": "timeout"}]
++    with pytest.raises(GitHubGraphQLError, match='timeout'):
++        await fetch_pr_summary(MockGH([response]), 'hail-is', 'hail', 7)
++
++
+ # ── WatchedBranch._update ─────────────────────────────────────────────────────
+ 
+ 
+diff --git a/devbin/dev_proxy.py b/devbin/dev_proxy.py
+index b256234..45dd597 100644
+--- a/devbin/dev_proxy.py
++++ b/devbin/dev_proxy.py
+@@ -215,7 +215,7 @@ async def ci_prs_redirect(_request: web.Request) -> web.Response:
+ @routes.get('/ci/')
+ @web_security_headers
+ async def ci_index(request: web.Request) -> web.Response:
+-    if request.cookies.get('hail_react_ui') == '1':
++    if request.cookies.get('hail_react_ui_trial') == '1':
+         return await _render_html(request, 'ci', _FAKE_DEV_USERDATA, 'dashboard.html', {'use_tailwind': True})
+     return await _render_html(request, 'ci', **await _proxy(request, 'ci'))
+ 
+diff --git a/services/ui/src/auth/components/UserPage.tsx b/services/ui/src/auth/components/UserPage.tsx
+index 2fb27ef..71422de 100644
+--- a/services/ui/src/auth/components/UserPage.tsx
++++ b/services/ui/src/auth/components/UserPage.tsx
+@@ -1,18 +1,12 @@
+ import { ReactNode } from 'react';
+ import { CopyPasteToken } from './CopyPasteToken';
+ import { CopyableValue } from './CopyableValue';
+-
+-const REACT_UI_COOKIE = 'hail_react_ui_trial';
++import { disableReactUi } from '../../shared/reactUiCookie';
+ 
+ function csrfToken(): string {
+   return document.head.querySelector('meta[name="csrf"]')?.getAttribute('value') ?? '';
+ }
+ 
+-function disableReactUi(cookieAttrs: string) {
+-  document.cookie = `${REACT_UI_COOKIE}=; max-age=0; ${cookieAttrs}`;
+-  location.reload();
+-}
+-
+ function logout(authBaseUrl: string) {
+   const form = document.createElement('form');
+   form.method = 'POST';
+diff --git a/services/ui/src/ci/components/EventLog.tsx b/services/ui/src/ci/components/EventLog.tsx
+index cbb08f3..3c507aa 100644
+--- a/services/ui/src/ci/components/EventLog.tsx
++++ b/services/ui/src/ci/components/EventLog.tsx
+@@ -1,4 +1,4 @@
+-import { useEffect, useMemo, useState } from 'react';
++import { useEffect, useMemo, useRef, useState } from 'react';
+ import { createCiApi } from '../../shared/ciApi';
+ import type { CIEvent } from '../../shared/ciApi';
+ import { DataTr, EmptyCell, Td, Th } from '../../shared/Table';
+@@ -63,11 +63,16 @@ export function EventLog({
+   const [cursor, setCursor] = useState<number | null>(null);
+   const [error, setError] = useState<string | null>(null);
+   const [loadingMore, setLoadingMore] = useState(false);
++  // Shown under the rows already loaded; Load more stays as the retry
++  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
++  // Bumped by each first-page fetch, so a Load more begun before it can't append to the new rows
++  const generation = useRef(0);
+   // Fixed at the first page's fetch so "Load more" pages use the same window.
+   const [sinceMs, setSinceMs] = useState<number | undefined>(undefined);
+ 
+   useEffect(() => {
+     let cancelled = false;
++    generation.current += 1;
+     const since = sinceWindowMs === undefined ? undefined : Date.now() - sinceWindowMs;
+     api.getEvents({ targetBranch, pr, event, errorsOnly, includePrEvents, sinceMs: since, limit: pageSize })
+       .then((r) => {
+@@ -76,6 +81,7 @@ export function EventLog({
+         setRows(r.rows);
+         setCursor(r.cursor);
+         setError(null);
++        setLoadMoreError(null);
+       })
+       .catch((e: unknown) => {
+         if (!cancelled) setError(e instanceof Error ? e.message : String(e));
+@@ -85,14 +91,18 @@ export function EventLog({
+ 
+   const loadMore = async () => {
+     if (cursor === null) return;
++    const gen = generation.current;
+     setLoadingMore(true);
+     try {
+       const r = await api.getEvents({ targetBranch, pr, event, errorsOnly, includePrEvents, sinceMs, cursor, limit: pageSize });
++      if (gen !== generation.current) return;
+       setRows((prev) => [...(prev ?? []), ...r.rows]);
+       setCursor(r.cursor);
++      setLoadMoreError(null);
+     } catch (e: unknown) {
+-      setError(e instanceof Error ? e.message : String(e));
++      if (gen === generation.current) setLoadMoreError(e instanceof Error ? e.message : String(e));
+     } finally {
++      // Unconditional: the button is disabled while loading, so no newer Load more can be in flight
+       setLoadingMore(false);
+     }
+   };
+@@ -169,6 +179,7 @@ export function EventLog({
+           {loadingMore ? 'Loading…' : 'Load more'}
+         </button>
+       )}
++      {loadMoreError && <p className="mt-1 text-sm text-red-600">Error loading more events: {loadMoreError}</p>}
+     </div>
+   );
+ }
+diff --git a/services/ui/src/ci/components/eventLogModel.test.ts b/services/ui/src/ci/components/eventLogModel.test.ts
+index 75a4fb9..9b6982b 100644
+--- a/services/ui/src/ci/components/eventLogModel.test.ts
++++ b/services/ui/src/ci/components/eventLogModel.test.ts
+@@ -42,6 +42,9 @@ describe('collapseRepeats', () => {
+     ['message', { message: 'GitHub 503' }],
+     ['pr', { pr_number: 15900 }],
+     ['branch', { target_branch: 'hail-is/hail:other' }],
++    ['namespace', { namespace: 'pr-15900' }],
++    ['service', { service: 'batch' }],
++    ['user', { username: 'alice' }],
+   ])('splits on a different %s', (_name, overrides) => {
+     expect(collapseRepeats([ev(2), ev(1, overrides)])).toHaveLength(2);
+   });
+diff --git a/services/ui/src/ci/components/eventLogModel.ts b/services/ui/src/ci/components/eventLogModel.ts
+index 8218c7f..4b24784 100644
+--- a/services/ui/src/ci/components/eventLogModel.ts
++++ b/services/ui/src/ci/components/eventLogModel.ts
+@@ -12,6 +12,9 @@ function sameGroup(a: CIEvent, b: CIEvent): boolean {
+   return a.event === b.event
+     && a.target_branch === b.target_branch
+     && a.pr_number === b.pr_number
++    && a.namespace === b.namespace
++    && a.service === b.service
++    && a.username === b.username
+     && a.message === b.message;
+ }
+ 
+diff --git a/services/ui/src/ci/dashboard.tsx b/services/ui/src/ci/dashboard.tsx
+index c7e47f7..870640d 100644
+--- a/services/ui/src/ci/dashboard.tsx
++++ b/services/ui/src/ci/dashboard.tsx
+@@ -1,4 +1,4 @@
+-import { Fragment, useCallback, useEffect, useState } from 'react';
++import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
+ import { createRoot } from 'react-dom/client';
+ import {
+   createCiApi,
+@@ -507,7 +507,11 @@ function readAutoRefresh(): boolean {
+   }
+ }
+ 
+-function DashboardPage({ basePath, batchBaseUrl }: { basePath: string; batchBaseUrl: string }): JSX.Element {
++function DashboardPage({ basePath, batchBaseUrl, reactUiCookieAttrs }: {
++  basePath: string;
++  batchBaseUrl: string;
++  reactUiCookieAttrs: string;
++}): JSX.Element {
+   const [api] = useState(() => createCiApi(basePath));
+   const [isOperator] = useState(() => hasPermission('read_deployed_system_state'));
+   const [canManage] = useState(() => hasPermission('manage_ci'));
+@@ -538,21 +542,28 @@ function DashboardPage({ basePath, batchBaseUrl }: { basePath: string; batchBase
+     return () => { cancelled = true; };
+   }, [api]);
+ 
++  // Only the latest refresh writes state, so a slow older response can't land after a newer one
++  const refreshSeq = useRef(0);
+   const refresh = useCallback(async (isRefresh: boolean) => {
++    const seq = ++refreshSeq.current;
++    const isLatest = () => seq === refreshSeq.current;
+     if (isRefresh) setRefreshing(true);
+     try {
+       const [devStatus, opStatus] = await Promise.all([
+         api.getDeveloperStatus(),
+         isOperator ? api.getOperatorStatus() : Promise.resolve(null),
+       ]);
++      if (!isLatest()) return;
+       setDev(devStatus);
+       setOp(opStatus);
+       setError(null);
+     } catch (e: unknown) {
+-      setError(errorMessage(e));
++      if (isLatest()) setError(errorMessage(e));
+     } finally {
+-      setCountdownKey((k) => k + 1);
+-      if (isRefresh) setRefreshing(false);
++      if (isLatest()) {
++        setCountdownKey((k) => k + 1);
++        if (isRefresh) setRefreshing(false);
++      }
+     }
+   }, [api, isOperator]);
+ 
+@@ -655,7 +666,7 @@ function DashboardPage({ basePath, batchBaseUrl }: { basePath: string; batchBase
+       <div className="flex flex-wrap items-end justify-between gap-4">
+         <div>
+           <h1 className="text-xl font-light text-zinc-800">CI</h1>
+-          <button type="button" onClick={disableReactUi} className="text-sm text-sky-600 hover:underline cursor-pointer">
++          <button type="button" onClick={() => { disableReactUi(reactUiCookieAttrs); }} className="text-sm text-sky-600 hover:underline cursor-pointer">
+             Back to classic layout
+           </button>
+         </div>
+@@ -678,5 +689,8 @@ const container = document.getElementById('ci-dashboard-root');
+ if (container) {
+   const basePath = container.dataset.basePath ?? '';
+   const batchBaseUrl = container.dataset.batchBaseUrl ?? '';
+-  createRoot(container).render(<DashboardPage basePath={basePath} batchBaseUrl={batchBaseUrl} />);
++  const reactUiCookieAttrs = container.dataset.reactUiCookieAttrs ?? '';
++  createRoot(container).render(
++    <DashboardPage basePath={basePath} batchBaseUrl={batchBaseUrl} reactUiCookieAttrs={reactUiCookieAttrs} />,
++  );
+ }
+diff --git a/services/ui/src/shared/reactUiCookie.ts b/services/ui/src/shared/reactUiCookie.ts
+new file mode 100644
+index 0000000..efb0654
+--- /dev/null
++++ b/services/ui/src/shared/reactUiCookie.ts
+@@ -0,0 +1,7 @@
++export const REACT_UI_COOKIE = 'hail_react_ui_trial';
++
++// `cookieAttrs` must match the attributes the cookie was set with (domain, path), or the browser won't clear it.
++export function disableReactUi(cookieAttrs: string) {
++  document.cookie = `${REACT_UI_COOKIE}=; max-age=0; ${cookieAttrs}`;
++  location.reload();
++}
