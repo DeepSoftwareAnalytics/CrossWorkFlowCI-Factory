@@ -1,0 +1,225 @@
+diff --git a/src/commands/config/mod.rs b/src/commands/config/mod.rs
+index a788a36..3ca2363 100644
+--- a/src/commands/config/mod.rs
++++ b/src/commands/config/mod.rs
+@@ -1768,8 +1768,14 @@ fn render_volume_attachments(
+                 .get("mountPath")
+                 .and_then(|value| value.as_str())?;
+             let volume_var = resource_names.get(volume)?;
+-            let schedules = attachment.get("backupSchedules").filter(|value| !value.is_null());
+-            Some((mount_path.to_string(), volume_var.clone(), schedules.cloned()))
++            let schedules = attachment
++                .get("backupSchedules")
++                .filter(|value| !value.is_null());
++            Some((
++                mount_path.to_string(),
++                volume_var.clone(),
++                schedules.cloned(),
++            ))
+         })
+         .collect::<Vec<_>>();
+     rendered.sort_by(|left, right| left.0.cmp(&right.0));
+@@ -1785,10 +1791,8 @@ fn render_volume_attachments(
+                     AuthoringLang::TypeScript => {
+                         format!("{:?}: {{ ...{var}, backupSchedules: {schedules} }}", path)
+                     }
+-                    AuthoringLang::Python => {
+-                        format!("{:?}: {{**{var}, \"backupSchedules\": {schedules}}}", path)
+-                    }
+-                    AuthoringLang::Go => format!("{:?}: {var}", path),
++                    // volume() is an object, not a mapping. Spreading it crashes.
++                    AuthoringLang::Python | AuthoringLang::Go => format!("{:?}: {var}", path),
+                 }
+             } else {
+                 format!("{:?}: {var}", path)
+diff --git a/src/iac/change_set.rs b/src/iac/change_set.rs
+index 7c3a733..d958c44 100644
+--- a/src/iac/change_set.rs
++++ b/src/iac/change_set.rs
+@@ -313,7 +313,7 @@ pub fn diff_graphs_following(
+         } else {
+             diff_top_level_field(previous, resource, "config", &mut changes);
+         }
+-        diff_volume_attachments(previous, resource, &mut changes);
++        diff_volume_attachments(previous, resource, &mut changes, &mut diagnostics);
+     }
+ 
+     for resource in &options.current.resources {
+@@ -1042,30 +1042,31 @@ fn diagnose_unsupported_custom_domains(
+     }
+ }
+ 
+-fn diff_volume_attachments(previous: &Value, resource: &Value, changes: &mut Vec<Value>) {
++fn diff_volume_attachments(
++    previous: &Value,
++    resource: &Value,
++    changes: &mut Vec<Value>,
++    diagnostics: &mut Vec<Diagnostic>,
++) {
+     let before = previous.get("volumeAttachments");
+     let after = resource.get("volumeAttachments");
+-    let normalized_before = normalize_for_diff("volumeAttachments", before.unwrap_or(&Value::Null));
+-    let normalized_after = normalize_for_diff("volumeAttachments", after.unwrap_or(&Value::Null));
++    reject_backup_schedule_removal(resource, before, after, diagnostics);
++    let (before, after) = align_backup_schedules(before, after);
++    let normalized_before = normalize_for_diff("volumeAttachments", &before);
++    let normalized_after = normalize_for_diff("volumeAttachments", &after);
+     if stable_stringify(&normalized_before) == stable_stringify(&normalized_after) {
+         return;
+     }
+-    let destructive = before
+-        .and_then(Value::as_object)
+-        .map(|before| {
+-            let after = after
+-                .and_then(Value::as_object)
+-                .cloned()
+-                .unwrap_or_default();
+-            before.keys().any(|key| !after.contains_key(key))
+-        })
+-        .unwrap_or(false);
++    let destructive = before.as_object().is_some_and(|before| {
++        let after = after.as_object().cloned().unwrap_or_default();
++        before.keys().any(|key| !after.contains_key(key))
++    });
+     let details = changed_leaf_paths(&normalized_before, &normalized_after, "volumeAttachments");
+     changes.push(update(
+         &resource_addr(resource),
+         "volumeAttachments",
+-        before.cloned().unwrap_or(Value::Null),
+-        after.cloned().unwrap_or(Value::Null),
++        before,
++        after,
+         summary_for_field(
+             resource,
+             "volumeAttachments",
+@@ -1077,6 +1078,75 @@ fn diff_volume_attachments(previous: &Value, resource: &Value, changes: &mut Vec
+     ));
+ }
+ 
++fn align_backup_schedules(before: Option<&Value>, after: Option<&Value>) -> (Value, Value) {
++    let mut before = before.cloned().unwrap_or(Value::Null);
++    let after = after.cloned().unwrap_or(Value::Null);
++    let Some(after_map) = after.as_object() else {
++        return (before, after);
++    };
++    let Some(before_map) = before.as_object_mut() else {
++        return (before, after);
++    };
++    for (name, attachment) in before_map.iter_mut() {
++        let desired = after_map.get(name);
++        let desired_schedules = desired.and_then(|attachment| attachment.get("backupSchedules"));
++        if desired_schedules.is_none() {
++            if let Some(obj) = attachment.as_object_mut() {
++                obj.remove("backupSchedules");
++            }
++        }
++    }
++    (before, after)
++}
++
++fn reject_backup_schedule_removal(
++    resource: &Value,
++    before: Option<&Value>,
++    after: Option<&Value>,
++    diagnostics: &mut Vec<Diagnostic>,
++) {
++    let Some(before_map) = before.and_then(Value::as_object) else {
++        return;
++    };
++    let after_map = after.and_then(Value::as_object);
++    for (name, attachment) in before_map {
++        let live = schedule_kinds(attachment.get("backupSchedules"));
++        if live.is_empty() {
++            continue;
++        }
++        let desired = after_map
++            .and_then(|map| map.get(name))
++            .and_then(|attachment| attachment.get("backupSchedules"));
++        let Some(desired) = desired else {
++            continue;
++        };
++        let wanted = schedule_kinds(Some(desired));
++        if live.iter().any(|kind| !wanted.contains(kind)) || desired.is_null() {
++            diagnostics.push(Diagnostic {
++                severity: "error".into(),
++                path: format!(
++                    "resources.{}.volumeAttachments.{name}.backupSchedules",
++                    resource_addr(resource)
++                ),
++                message: "Removing a backup schedule is not supported yet. Keep the live schedules in the file, or remove them in the dashboard.".into(),
++            });
++        }
++    }
++}
++
++fn schedule_kinds(schedules: Option<&Value>) -> Vec<String> {
++    let Some(items) = schedules.and_then(Value::as_array) else {
++        return Vec::new();
++    };
++    let mut kinds: Vec<String> = items
++        .iter()
++        .filter_map(|item| item.as_str().map(str::to_string))
++        .collect();
++    kinds.sort();
++    kinds.dedup();
++    kinds
++}
++
+ enum CreateBranch {
+     Keep,
+     Set { branch: String, line: String },
+diff --git a/src/iac/compiler.rs b/src/iac/compiler.rs
+index 8b087c2..6681d2d 100644
+--- a/src/iac/compiler.rs
++++ b/src/iac/compiler.rs
+@@ -644,7 +644,7 @@ fn service_to_environment_config(
+                 .unwrap_or(&volume_name);
+             let mut mount = json!({ "mountPath": attachment.get("mountPath") });
+             if let Some(schedules) = attachment.get("backupSchedules") {
+-                mount["backupSchedules"] = schedules.clone();
++                mount["backupSchedules"] = sorted_backup_schedules(schedules);
+             }
+             mounts.insert(volume_id.to_string(), prune_empty(mount));
+         }
+@@ -907,12 +907,6 @@ pub fn environment_config_to_graph(
+                             .unwrap_or(group_id)
+                     );
+                 }
+-                if let Some(attachments) = volume_attachments_from_environment_config(
+-                    service.get("volumeMounts"),
+-                    &options.volume_names_by_id,
+-                ) {
+-                    node["volumeAttachments"] = attachments;
+-                }
+                 resources.push(node);
+                 continue;
+             }
+@@ -1182,6 +1176,19 @@ fn variables_from_environment_config(variables: &Value) -> Value {
+     Value::Object(out)
+ }
+ 
++fn sorted_backup_schedules(schedules: &Value) -> Value {
++    let Some(items) = schedules.as_array() else {
++        return schedules.clone();
++    };
++    let mut kinds: Vec<String> = items
++        .iter()
++        .filter_map(|item| item.as_str().map(str::to_string))
++        .collect();
++    kinds.sort();
++    kinds.dedup();
++    Value::Array(kinds.into_iter().map(Value::String).collect())
++}
++
+ fn volume_attachments_from_environment_config(
+     volume_mounts: Option<&Value>,
+     volume_names_by_id: &Map<String, Value>,
+@@ -1201,7 +1208,7 @@ fn volume_attachments_from_environment_config(
+             "mountPath": path,
+         });
+         if let Some(schedules) = mount.get("backupSchedules") {
+-            attachment["backupSchedules"] = schedules.clone();
++            attachment["backupSchedules"] = sorted_backup_schedules(schedules);
+         }
+         attachments.insert(name.to_string(), attachment);
+     }
