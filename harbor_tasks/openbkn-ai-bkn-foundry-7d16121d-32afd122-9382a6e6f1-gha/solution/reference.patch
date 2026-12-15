@@ -1,0 +1,851 @@
+diff --git a/adp/bkn/bkn-backend/server/common/bkntrace/evidence.go b/adp/bkn/bkn-backend/server/common/bkntrace/evidence.go
+index 3305f7a..82d9271 100644
+--- a/adp/bkn/bkn-backend/server/common/bkntrace/evidence.go
++++ b/adp/bkn/bkn-backend/server/common/bkntrace/evidence.go
+@@ -442,22 +442,27 @@ func ObjectTypeRefs(items []*interfaces.ObjectType) []EvidenceRef {
+ 			continue
+ 		}
+ 		objectTypeID := strings.TrimSpace(item.OTID)
++		summary := map[string]any{
++			"kind":        EntityKindObjectType,
++			"id":          strings.TrimSpace(item.OTID),
++			"kn_id":       strings.TrimSpace(item.KNID),
++			"branch":      strings.TrimSpace(item.Branch),
++			"module_type": strings.TrimSpace(item.ModuleType),
++			"has_status":  item.Status != nil,
++			"update_time": item.UpdateTime,
++		}
++		if item.DataProperties != nil || item.LogicProperties != nil {
++			summary["property_count"] = len(item.DataProperties) + len(item.LogicProperties)
++			summary["data_property_count"] = len(item.DataProperties)
++			summary["logic_property_count"] = len(item.LogicProperties)
++		}
++		if item.PrimaryKeys != nil {
++			summary["primary_key_count"] = len(item.PrimaryKeys)
++		}
+ 		refs = append(refs, EvidenceRef{
+ 			RefID:   "object:" + knID + ":" + objectTypeID,
+ 			RefType: RefTypeObject,
+-			Summary: map[string]any{
+-				"kind":                 EntityKindObjectType,
+-				"id":                   strings.TrimSpace(item.OTID),
+-				"kn_id":                strings.TrimSpace(item.KNID),
+-				"branch":               strings.TrimSpace(item.Branch),
+-				"module_type":          strings.TrimSpace(item.ModuleType),
+-				"property_count":       len(item.DataProperties) + len(item.LogicProperties),
+-				"data_property_count":  len(item.DataProperties),
+-				"logic_property_count": len(item.LogicProperties),
+-				"primary_key_count":    len(item.PrimaryKeys),
+-				"has_status":           item.Status != nil,
+-				"update_time":          item.UpdateTime,
+-			},
++			Summary: summary,
+ 		})
+ 		for _, property := range item.DataProperties {
+ 			if property != nil && strings.TrimSpace(property.Name) != "" {
+diff --git a/adp/bkn/bkn-backend/server/drivenadapters/object_type/object_type_access_test.go b/adp/bkn/bkn-backend/server/drivenadapters/object_type/object_type_access_test.go
+index 74ac015..cc5b279 100644
+--- a/adp/bkn/bkn-backend/server/drivenadapters/object_type/object_type_access_test.go
++++ b/adp/bkn/bkn-backend/server/drivenadapters/object_type/object_type_access_test.go
+@@ -716,7 +716,7 @@ func Test_objectTypeAccess_ListObjectTypes(t *testing.T) {
+ 			   FROM t_object_type AS ot JOIN t_object_type_status AS ots ON ot.f_id = ots.f_id 
+ 			   AND ot.f_kn_id = ots.f_kn_id AND ot.f_branch = ots.f_branch 
+ 			   WHERE (instr(ot.f_name, ?) > 0 OR instr(ot.f_id, ?) > 0) AND instr(ot.f_tags, ?) > 0 AND ot.f_branch = ? 
+-			   AND ot.f_id IN (?,?) ORDER BY ot.f_name ASC LIMIT 20 OFFSET 10`
++			   AND ot.f_id IN (?,?) ORDER BY ot.f_name ASC, ot.f_id ASC LIMIT 20 OFFSET 10`
+ 
+ 			rows := sqlmock.NewRows([]string{
+ 				"ot.f_id", "ot.f_name", "ot.f_tags", "ot.f_comment", "ot.f_icon", "ot.f_color", "ot.f_bkn_raw_content",
+diff --git a/adp/bkn/bkn-backend/server/drivenadapters/permission/safe_permission_access_test.go b/adp/bkn/bkn-backend/server/drivenadapters/permission/safe_permission_access_test.go
+index 68fae70..edac9f4 100644
+--- a/adp/bkn/bkn-backend/server/drivenadapters/permission/safe_permission_access_test.go
++++ b/adp/bkn/bkn-backend/server/drivenadapters/permission/safe_permission_access_test.go
+@@ -124,14 +124,15 @@ func TestSafeListAccessibleResourcesUsesQueryAndRequiresIDs(t *testing.T) {
+ 				r.URL.Query().Get("operation") != interfaces.OPERATION_TYPE_VIEW_DETAIL {
+ 				t.Fatalf("unexpected query: %v", r.URL.Query())
+ 			}
+-			_, _ = w.Write([]byte(`{"ids":["kn-1/orders"],"unrestricted":false}`))
++			_, _ = w.Write([]byte(`{"ids":["kn-1/orders"],"unrestricted":false,"requires_candidate_filter":true}`))
+ 		}))
+ 		defer srv.Close()
+ 
+ 		scope, err := NewPermissionAccess(srv.URL).ListAccessibleResources(context.Background(),
+ 			interfaces.PermissionAccessor{ID: "u-1", Type: interfaces.ACCESSOR_TYPE_USER},
+ 			interfaces.RESOURCE_TYPE_OBJECT_TYPE, interfaces.OPERATION_TYPE_VIEW_DETAIL)
+-		if err != nil || scope.Unrestricted || !reflect.DeepEqual(scope.ResourceIDs, []string{"kn-1/orders"}) {
++		if err != nil || scope.Unrestricted || !scope.RequiresCandidateFilter ||
++			!reflect.DeepEqual(scope.ResourceIDs, []string{"kn-1/orders"}) {
+ 			t.Fatalf("ListAccessibleResources() = %#v, %v", scope, err)
+ 		}
+ 	})
+diff --git a/adp/bkn/bkn-backend/server/interfaces/permission_access.go b/adp/bkn/bkn-backend/server/interfaces/permission_access.go
+index c0bb28c..f601c8f 100644
+--- a/adp/bkn/bkn-backend/server/interfaces/permission_access.go
++++ b/adp/bkn/bkn-backend/server/interfaces/permission_access.go
+@@ -264,12 +264,13 @@ type RowFiltersResponse struct {
+ 	Entries []RowFilterDecisionEntry `json:"entries"`
+ }
+ 
+-// PermissionResourceScope describes the concrete resources visible to one accessor.
+-// Unrestricted is reserved for accessors whose authorization is independent of
+-// concrete resource IDs, such as the super administrator role.
++// PermissionResourceScope describes the storage-planning scope for one accessor.
++// RequiresCandidateFilter preserves exact wildcard and deny semantics when the
++// visible set cannot be expressed as a finite list of concrete IDs.
+ type PermissionResourceScope struct {
+-	Unrestricted bool     `json:"unrestricted"`
+-	ResourceIDs  []string `json:"ids"`
++	Unrestricted            bool     `json:"unrestricted"`
++	RequiresCandidateFilter bool     `json:"requires_candidate_filter"`
++	ResourceIDs             []string `json:"ids"`
+ }
+ 
+ //go:generate mockgen -source ../interfaces/permission_access.go -destination ../interfaces/mock/mock_permission_access.go
+diff --git a/adp/bkn/bkn-backend/server/logics/knowledge_network/knowledge_network_service_test.go b/adp/bkn/bkn-backend/server/logics/knowledge_network/knowledge_network_service_test.go
+index 8d371c5..54aa6ba 100644
+--- a/adp/bkn/bkn-backend/server/logics/knowledge_network/knowledge_network_service_test.go
++++ b/adp/bkn/bkn-backend/server/logics/knowledge_network/knowledge_network_service_test.go
+@@ -99,6 +99,66 @@ func TestListOverviewGraphUsesAuthorizedBoundedSummaryQueries(t *testing.T) {
+ 	}
+ }
+ 
++func TestResolveOverviewObjectScopeFiltersWildcardCandidates(t *testing.T) {
++	ctrl := gomock.NewController(t)
++	ota := bmock.NewMockObjectTypeAccess(ctrl)
++	ps := bmock.NewMockPermissionService(ctrl)
++	service := &knowledgeNetworkService{ota: ota, ps: ps}
++	ota.EXPECT().ListObjectTypeSummaries(gomock.Any(), (*sql.Tx)(nil), gomock.Any()).DoAndReturn(
++		func(_ context.Context, _ *sql.Tx, query interfaces.ObjectTypesQueryParams) ([]*interfaces.ObjectType, error) {
++			if query.KNID != "kn-1" || query.Branch != interfaces.MAIN_BRANCH || query.Limit != -1 {
++				t.Fatalf("unexpected fallback query: %#v", query)
++			}
++			return []*interfaces.ObjectType{
++				{ObjectTypeWithKeyField: interfaces.ObjectTypeWithKeyField{OTID: "denied"}},
++				{ObjectTypeWithKeyField: interfaces.ObjectTypeWithKeyField{OTID: "visible"}},
++			}, nil
++		})
++	ps.EXPECT().FilterVisibleResourcesWithOperations(gomock.Any(), interfaces.RESOURCE_TYPE_OBJECT_TYPE,
++		[]string{"kn-1/denied", "kn-1/visible"}, []string{interfaces.OPERATION_TYPE_VIEW_DETAIL}).Return(
++		map[string]interfaces.PermissionResourceOps{
++			"kn-1/visible": {ResourceID: "kn-1/visible", Operations: []string{interfaces.OPERATION_TYPE_VIEW_DETAIL}},
++		}, nil)
++
++	scope, err := service.resolveOverviewObjectScope(context.Background(), "kn-1", interfaces.MAIN_BRANCH,
++		interfaces.PermissionResourceScope{RequiresCandidateFilter: true})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if scope.Unrestricted || scope.RequiresCandidateFilter || fmt.Sprint(scope.ResourceIDs) != "[kn-1/visible]" {
++		t.Fatalf("resolved scope = %#v", scope)
++	}
++}
++
++func TestListOverviewGraphDoesNotRepeatAnEmptyCursorPage(t *testing.T) {
++	ctrl := gomock.NewController(t)
++	kna := bmock.NewMockKNAccess(ctrl)
++	ota := bmock.NewMockObjectTypeAccess(ctrl)
++	rta := bmock.NewMockRelationTypeAccess(ctrl)
++	ps := bmock.NewMockPermissionService(ctrl)
++	service := &knowledgeNetworkService{kna: kna, ota: ota, rta: rta, ps: ps}
++	kna.EXPECT().GetKNByID(gomock.Any(), "kn-1", interfaces.MAIN_BRANCH).Return(
++		&interfaces.KN{KNID: "kn-1", Branch: interfaces.MAIN_BRANCH, UpdateTime: 1234}, nil)
++	ps.EXPECT().ListAccessibleResources(gomock.Any(), interfaces.RESOURCE_TYPE_OBJECT_TYPE,
++		interfaces.OPERATION_TYPE_VIEW_DETAIL).Return(interfaces.PermissionResourceScope{Unrestricted: true}, nil)
++	ps.EXPECT().ListAccessibleResources(gomock.Any(), interfaces.RESOURCE_TYPE_RELATION_TYPE,
++		interfaces.OPERATION_TYPE_VIEW_DETAIL).Return(interfaces.PermissionResourceScope{Unrestricted: true}, nil)
++	ota.EXPECT().GetObjectTypesTotal(gomock.Any(), gomock.Any()).Return(2, nil)
++	rta.EXPECT().GetRelationTypesTotal(gomock.Any(), gomock.Any()).Return(0, nil)
++	ota.EXPECT().ListObjectTypeSummaries(gomock.Any(), (*sql.Tx)(nil), gomock.Any()).Return(
++		[]*interfaces.ObjectType{}, nil)
++
++	result, err := service.ListOverviewGraph(context.Background(), "kn-1", interfaces.OverviewGraphQuery{
++		Branch: interfaces.MAIN_BRANCH, NodeLimit: 2, EdgeLimit: 3, ExpandDepth: 1,
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if result.NextCursor != "" {
++		t.Fatalf("empty page next cursor = %q, want none", result.NextCursor)
++	}
++}
++
+ func Test_knowledgeNetworkService_CheckKNExistByID(t *testing.T) {
+ 	Convey("Test CheckKNExistByID\n", t, func() {
+ 		ctx := context.Background()
+diff --git a/adp/bkn/bkn-backend/server/logics/knowledge_network/overview_graph.go b/adp/bkn/bkn-backend/server/logics/knowledge_network/overview_graph.go
+index 2e26c0b..ba7efe3 100644
+--- a/adp/bkn/bkn-backend/server/logics/knowledge_network/overview_graph.go
++++ b/adp/bkn/bkn-backend/server/logics/knowledge_network/overview_graph.go
+@@ -18,6 +18,7 @@ import (
+ 
+ 	berrors "bkn-backend/errors"
+ 	"bkn-backend/interfaces"
++	"bkn-backend/logics/permission"
+ )
+ 
+ type overviewGraphCursor struct {
+@@ -45,6 +46,70 @@ func overviewVisibleChildIDs(knID string, scope interfaces.PermissionResourceSco
+ 	return ids
+ }
+ 
++func (kns *knowledgeNetworkService) resolveOverviewObjectScope(ctx context.Context, knID, branch string,
++	scope interfaces.PermissionResourceScope) (interfaces.PermissionResourceScope, error) {
++	if !scope.RequiresCandidateFilter {
++		return scope, nil
++	}
++	items, err := kns.ota.ListObjectTypeSummaries(ctx, nil, interfaces.ObjectTypesQueryParams{
++		KNID: knID, Branch: branch,
++		PaginationQueryParameters: interfaces.PaginationQueryParameters{Limit: -1},
++	})
++	if err != nil {
++		return scope, err
++	}
++	childIDs := make([]string, 0, len(items))
++	for _, item := range items {
++		childIDs = append(childIDs, item.OTID)
++	}
++	operations, err := permission.FilterKNChildResourceIDsWithOperations(ctx, kns.ps,
++		interfaces.RESOURCE_TYPE_OBJECT_TYPE, interfaces.KNChildResourceIDs(knID, childIDs),
++		interfaces.OPERATION_TYPE_VIEW_DETAIL)
++	if err != nil {
++		return scope, err
++	}
++	visible := make([]string, 0, len(operations))
++	for _, childID := range childIDs {
++		resourceID := interfaces.KNChildResourceID(knID, childID)
++		if _, ok := operations[resourceID]; ok {
++			visible = append(visible, resourceID)
++		}
++	}
++	return interfaces.PermissionResourceScope{ResourceIDs: visible}, nil
++}
++
++func (kns *knowledgeNetworkService) resolveOverviewRelationScope(ctx context.Context, knID, branch string,
++	scope interfaces.PermissionResourceScope) (interfaces.PermissionResourceScope, error) {
++	if !scope.RequiresCandidateFilter {
++		return scope, nil
++	}
++	items, err := kns.rta.ListRelationTypeSummaries(ctx, interfaces.RelationTypesQueryParams{
++		KNID: knID, Branch: branch,
++		PaginationQueryParameters: interfaces.PaginationQueryParameters{Limit: -1},
++	})
++	if err != nil {
++		return scope, err
++	}
++	childIDs := make([]string, 0, len(items))
++	for _, item := range items {
++		childIDs = append(childIDs, item.RTID)
++	}
++	operations, err := permission.FilterKNChildResourceIDsWithOperations(ctx, kns.ps,
++		interfaces.RESOURCE_TYPE_RELATION_TYPE, interfaces.KNChildResourceIDs(knID, childIDs),
++		interfaces.OPERATION_TYPE_VIEW_DETAIL)
++	if err != nil {
++		return scope, err
++	}
++	visible := make([]string, 0, len(operations))
++	for _, childID := range childIDs {
++		resourceID := interfaces.KNChildResourceID(knID, childID)
++		if _, ok := operations[resourceID]; ok {
++			visible = append(visible, resourceID)
++		}
++	}
++	return interfaces.PermissionResourceScope{ResourceIDs: visible}, nil
++}
++
+ func overviewSnapshot(knID, branch string, updateTime int64, objectTotal, relationTotal int) string {
+ 	digest := sha256.Sum256([]byte(fmt.Sprintf("%s:%s:%d:%d:%d", knID, branch, updateTime,
+ 		objectTotal, relationTotal)))
+@@ -238,6 +303,14 @@ func (kns *knowledgeNetworkService) ListOverviewGraph(ctx context.Context, knID
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	objectScope, err = kns.resolveOverviewObjectScope(ctx, knID, query.Branch, objectScope)
++	if err != nil {
++		return nil, err
++	}
++	relationScope, err = kns.resolveOverviewRelationScope(ctx, knID, query.Branch, relationScope)
++	if err != nil {
++		return nil, err
++	}
+ 	visibleObjectIDs := overviewVisibleChildIDs(knID, objectScope)
+ 	visibleRelationIDs := overviewVisibleChildIDs(knID, relationScope)
+ 	objectQuery := interfaces.ObjectTypesQueryParams{
+@@ -320,7 +393,8 @@ func (kns *knowledgeNetworkService) ListOverviewGraph(ctx context.Context, knID
+ 	}
+ 	result.Nodes = overviewNodes(objectTypes, edges)
+ 	result.ReturnedNodes = len(result.Nodes)
+-	if query.FocusObjectTypeID == "" && query.ConceptGroupID == "" && offset+len(objectTypes) < objectTotal {
++	if query.FocusObjectTypeID == "" && query.ConceptGroupID == "" && len(objectTypes) > 0 &&
++		offset+len(objectTypes) < objectTotal {
+ 		result.NextCursor = encodeOverviewCursor(overviewGraphCursor{Offset: offset + len(objectTypes), Snapshot: snapshot})
+ 	}
+ 	result.Truncated = result.NextCursor != "" || len(relationTypes) >= query.EdgeLimit || len(edges) < relationTotal
+diff --git a/adp/bkn/bkn-backend/server/logics/knowledge_network/proxy_delta.go b/adp/bkn/bkn-backend/server/logics/knowledge_network/proxy_delta.go
+index f62b257..5128e8e 100644
+--- a/adp/bkn/bkn-backend/server/logics/knowledge_network/proxy_delta.go
++++ b/adp/bkn/bkn-backend/server/logics/knowledge_network/proxy_delta.go
+@@ -11,6 +11,7 @@ import (
+ 	"encoding/json"
+ 	"fmt"
+ 	"net/http"
++	"slices"
+ 	"sort"
+ 	"strings"
+ 	"time"
+@@ -174,8 +175,9 @@ func (kns *knowledgeNetworkService) loadAffectedProxyModel(ctx context.Context,
+ 
+ 	var err error
+ 	currentRelations := []*interfaces.RelationType{}
++	loadedRelationIDs := sortedProxyIDs(relationIDs)
+ 	if len(relationIDs) > 0 {
+-		currentRelations, err = kns.rta.GetRelationTypesByIDs(ctx, knID, branch, sortedProxyIDs(relationIDs))
++		currentRelations, err = kns.rta.GetRelationTypesByIDs(ctx, knID, branch, loadedRelationIDs)
+ 		if err != nil {
+ 			return nil, nil, proxyHTTPError(ctx, http.StatusServiceUnavailable, "load changed relation proxy bindings")
+ 		}
+@@ -192,8 +194,9 @@ func (kns *knowledgeNetworkService) loadAffectedProxyModel(ctx context.Context,
+ 		}
+ 	}
+ 	currentMetrics := []*interfaces.MetricDefinition{}
++	loadedMetricIDs := sortedProxyIDs(metricIDs)
+ 	if len(metricIDs) > 0 {
+-		currentMetrics, err = kns.ma.GetMetricsByIDs(ctx, knID, branch, sortedProxyIDs(metricIDs))
++		currentMetrics, err = kns.ma.GetMetricsByIDs(ctx, knID, branch, loadedMetricIDs)
+ 		if err != nil {
+ 			return nil, nil, proxyHTTPError(ctx, http.StatusServiceUnavailable, "load changed metric proxy bindings")
+ 		}
+@@ -245,9 +248,10 @@ func (kns *knowledgeNetworkService) loadAffectedProxyModel(ctx context.Context,
+ 			return nil, nil, proxyHTTPError(ctx, http.StatusServiceUnavailable, "load affected object proxy bindings")
+ 		}
+ 	}
+-	relations := []*interfaces.RelationType{}
+-	if len(relationIDs) > 0 {
+-		relations, err = kns.rta.GetRelationTypesByIDs(ctx, knID, branch, sortedProxyIDs(relationIDs))
++	relations := currentRelations
++	affectedRelationIDs := sortedProxyIDs(relationIDs)
++	if len(affectedRelationIDs) > 0 && !slices.Equal(loadedRelationIDs, affectedRelationIDs) {
++		relations, err = kns.rta.GetRelationTypesByIDs(ctx, knID, branch, affectedRelationIDs)
+ 		if err != nil {
+ 			return nil, nil, proxyHTTPError(ctx, http.StatusServiceUnavailable, "load affected relation proxy bindings")
+ 		}
+@@ -260,8 +264,9 @@ func (kns *knowledgeNetworkService) loadAffectedProxyModel(ctx context.Context,
+ 		}
+ 	}
+ 	metrics := currentMetrics
+-	if len(metricIDs) > 0 {
+-		metrics, err = kns.ma.GetMetricsByIDs(ctx, knID, branch, sortedProxyIDs(metricIDs))
++	affectedMetricIDs := sortedProxyIDs(metricIDs)
++	if len(affectedMetricIDs) > 0 && !slices.Equal(loadedMetricIDs, affectedMetricIDs) {
++		metrics, err = kns.ma.GetMetricsByIDs(ctx, knID, branch, affectedMetricIDs)
+ 		if err != nil {
+ 			return nil, nil, proxyHTTPError(ctx, http.StatusServiceUnavailable, "load affected metric proxy bindings")
+ 		}
+diff --git a/adp/bkn/bkn-backend/server/logics/knowledge_network/proxy_delta_test.go b/adp/bkn/bkn-backend/server/logics/knowledge_network/proxy_delta_test.go
+index 374ef09..f830714 100644
+--- a/adp/bkn/bkn-backend/server/logics/knowledge_network/proxy_delta_test.go
++++ b/adp/bkn/bkn-backend/server/logics/knowledge_network/proxy_delta_test.go
+@@ -87,7 +87,7 @@ func TestPrepareProxyChildDeltaForRelationReadsOnlyRelationAndEndpoints(t *testi
+ 		}},
+ 	}
+ 	rta.EXPECT().GetRelationTypesByIDs(gomock.Any(), "kn-1", interfaces.MAIN_BRANCH, []string{"rt-new"}).
+-		Return([]*interfaces.RelationType{}, nil).Times(2)
++		Return([]*interfaces.RelationType{}, nil)
+ 	ota.EXPECT().GetObjectTypesByIDs(gomock.Any(), nil, "kn-1", interfaces.MAIN_BRANCH,
+ 		[]string{"ot-1", "ot-2"}).Return(endpoints, nil)
+ 
+diff --git a/adp/bkn/bkn-backend/server/logics/object_type/object_type_service.go b/adp/bkn/bkn-backend/server/logics/object_type/object_type_service.go
+index fa0cc27..b225ebf 100644
+--- a/adp/bkn/bkn-backend/server/logics/object_type/object_type_service.go
++++ b/adp/bkn/bkn-backend/server/logics/object_type/object_type_service.go
+@@ -589,6 +589,32 @@ func (ots *objectTypeService) ListObjectTypeSummaries(ctx context.Context, tx *s
+ 		if err != nil {
+ 			return nil, 0, err
+ 		}
++		if scope.RequiresCandidateFilter {
++			candidateQuery := query
++			candidateQuery.Offset = 0
++			candidateQuery.Limit = -1
++			candidates, err := ots.ota.ListObjectTypeSummaries(ctx, tx, candidateQuery)
++			if err != nil {
++				return nil, 0, rest.NewHTTPError(ctx, http.StatusInternalServerError,
++					berrors.BknBackend_ObjectType_InternalError).WithErrorDetails(err.Error())
++			}
++			visible, err := ots.filterObjectTypeSummaryOperations(ctx, query.KNID, candidates)
++			if err != nil {
++				return nil, 0, err
++			}
++			total := len(visible)
++			start := min(max(query.Offset, 0), total)
++			end := total
++			if query.Limit > 0 {
++				end = min(start+query.Limit, total)
++			}
++			page := visible[start:end]
++			if err := ots.loadObjectTypeSummaryAccounts(ctx, page); err != nil {
++				return nil, 0, err
++			}
++			span.SetStatus(codes.Ok, "")
++			return page, total, nil
++		}
+ 		if !scope.Unrestricted {
+ 			visible := make(map[string]struct{}, len(scope.ResourceIDs))
+ 			visibleIDs := make([]string, 0, len(scope.ResourceIDs))
+@@ -628,37 +654,56 @@ func (ots *objectTypeService) ListObjectTypeSummaries(ctx context.Context, tx *s
+ 	if interfaces.IsAuthorizationResourceCatalog(ctx) || len(items) == 0 {
+ 		return items, total, nil
+ 	}
++	visibleItems, err := ots.filterObjectTypeSummaryOperations(ctx, query.KNID, items)
++	if err != nil {
++		return nil, 0, err
++	}
++	if err := ots.loadObjectTypeSummaryAccounts(ctx, visibleItems); err != nil {
++		return nil, 0, err
++	}
++	span.SetStatus(codes.Ok, "")
++	return visibleItems, total, nil
++}
+ 
++func (ots *objectTypeService) filterObjectTypeSummaryOperations(ctx context.Context, knID string,
++	items []*interfaces.ObjectType) ([]*interfaces.ObjectType, error) {
+ 	childIDs := make([]string, 0, len(items))
+ 	for _, item := range items {
+ 		childIDs = append(childIDs, item.OTID)
+ 	}
+ 	operations, err := permission.FilterKNChildResourceIDsWithOperations(ctx, ots.ps,
+-		interfaces.RESOURCE_TYPE_OBJECT_TYPE, interfaces.KNChildResourceIDs(query.KNID, childIDs),
++		interfaces.RESOURCE_TYPE_OBJECT_TYPE, interfaces.KNChildResourceIDs(knID, childIDs),
+ 		interfaces.OPERATION_TYPE_VIEW_DETAIL)
+ 	if err != nil {
+-		return nil, 0, err
++		return nil, err
+ 	}
+ 	visibleItems := make([]*interfaces.ObjectType, 0, len(items))
+-	accountInfos := make([]*interfaces.AccountInfo, 0, len(items)*2)
+ 	for _, item := range items {
+-		resourceID := interfaces.KNChildResourceID(query.KNID, item.OTID)
++		resourceID := interfaces.KNChildResourceID(knID, item.OTID)
+ 		resourceOps, ok := operations[resourceID]
+ 		if !ok {
+ 			continue
+ 		}
+ 		item.Operations = resourceOps.Operations
+ 		visibleItems = append(visibleItems, item)
++	}
++	return visibleItems, nil
++}
++
++func (ots *objectTypeService) loadObjectTypeSummaryAccounts(ctx context.Context,
++	items []*interfaces.ObjectType) error {
++	accountInfos := make([]*interfaces.AccountInfo, 0, len(items)*2)
++	for _, item := range items {
+ 		accountInfos = append(accountInfos, &item.Creator, &item.Updater)
+ 	}
+-	if len(accountInfos) > 0 {
+-		if err := ots.ums.GetAccountNames(ctx, accountInfos); err != nil {
+-			return nil, 0, rest.NewHTTPError(ctx, http.StatusInternalServerError,
+-				berrors.BknBackend_ObjectType_InternalError).WithErrorDetails(err.Error())
+-		}
++	if len(accountInfos) == 0 {
++		return nil
+ 	}
+-	span.SetStatus(codes.Ok, "")
+-	return visibleItems, total, nil
++	if err := ots.ums.GetAccountNames(ctx, accountInfos); err != nil {
++		return rest.NewHTTPError(ctx, http.StatusInternalServerError,
++			berrors.BknBackend_ObjectType_InternalError).WithErrorDetails(err.Error())
++	}
++	return nil
+ }
+ 
+ func (ots *objectTypeService) GetObjectTypesByIDs(ctx context.Context, tx *sql.Tx,
+diff --git a/adp/bkn/bkn-backend/server/logics/object_type/object_type_service_test.go b/adp/bkn/bkn-backend/server/logics/object_type/object_type_service_test.go
+index bb950e0..a788a98 100644
+--- a/adp/bkn/bkn-backend/server/logics/object_type/object_type_service_test.go
++++ b/adp/bkn/bkn-backend/server/logics/object_type/object_type_service_test.go
+@@ -1575,6 +1575,42 @@ func TestObjectTypeServiceListSummariesPushesAuthorizationIntoCountAndPage(t *te
+ 	assert.Equal(t, []string{interfaces.OPERATION_TYPE_VIEW_DETAIL}, items[0].Operations)
+ }
+ 
++func TestObjectTypeServiceListSummariesFallsBackForWildcardScope(t *testing.T) {
++	ctrl := gomock.NewController(t)
++	ota := bmock.NewMockObjectTypeAccess(ctrl)
++	ps := bmock.NewMockPermissionService(ctrl)
++	ums := bmock.NewMockUserMgmtService(ctrl)
++	service := &objectTypeService{ota: ota, ps: ps, ums: ums}
++	query := interfaces.ObjectTypesQueryParams{
++		KNID: "kn-1", Branch: interfaces.MAIN_BRANCH,
++		PaginationQueryParameters: interfaces.PaginationQueryParameters{Offset: 0, Limit: 1},
++	}
++	candidateQuery := query
++	candidateQuery.Offset = 0
++	candidateQuery.Limit = -1
++	candidates := []*interfaces.ObjectType{
++		{ObjectTypeWithKeyField: interfaces.ObjectTypeWithKeyField{OTID: "denied"}, KNID: "kn-1"},
++		{ObjectTypeWithKeyField: interfaces.ObjectTypeWithKeyField{OTID: "visible"}, KNID: "kn-1"},
++	}
++	ps.EXPECT().ListAccessibleResources(gomock.Any(), interfaces.RESOURCE_TYPE_OBJECT_TYPE,
++		interfaces.OPERATION_TYPE_VIEW_DETAIL).Return(interfaces.PermissionResourceScope{
++		RequiresCandidateFilter: true,
++	}, nil)
++	ota.EXPECT().ListObjectTypeSummaries(gomock.Any(), (*sql.Tx)(nil), candidateQuery).Return(candidates, nil)
++	ps.EXPECT().FilterVisibleResourcesWithOperations(gomock.Any(), interfaces.RESOURCE_TYPE_OBJECT_TYPE,
++		[]string{"kn-1/denied", "kn-1/visible"}, []string{interfaces.OPERATION_TYPE_VIEW_DETAIL}).Return(
++		map[string]interfaces.PermissionResourceOps{
++			"kn-1/visible": {ResourceID: "kn-1/visible", Operations: []string{interfaces.OPERATION_TYPE_VIEW_DETAIL}},
++		}, nil)
++	ums.EXPECT().GetAccountNames(gomock.Any(), gomock.Len(2)).Return(nil)
++
++	items, total, err := service.ListObjectTypeSummaries(context.Background(), nil, query)
++	require.NoError(t, err)
++	require.Equal(t, 1, total)
++	require.Len(t, items, 1)
++	assert.Equal(t, "visible", items[0].OTID)
++}
++
+ func Test_objectTypeService_UpdateObjectType(t *testing.T) {
+ 	Convey("Test UpdateObjectType\n", t, func() {
+ 		ctx := context.Background()
+diff --git a/bkn-safe/server/internal/authz/authz.go b/bkn-safe/server/internal/authz/authz.go
+index 2cdfdfc..6675f55 100644
+--- a/bkn-safe/server/internal/authz/authz.go
++++ b/bkn-safe/server/internal/authz/authz.go
+@@ -1027,18 +1027,19 @@ func (en *Enforcer) AccessibleResources(accessorID, resourceType, op string) ([]
+ 
+ // AccessibleResourceScope is the query-planning form of AccessibleResources.
+ // Super administrators are returned as unrestricted so callers can avoid a
+-// potentially enormous IN predicate. Every other accessor receives concrete,
+-// deny-aware IDs with the same semantics as Check.
+-func (en *Enforcer) AccessibleResourceScope(accessorID, resourceType, op string) ([]string, bool, error) {
++// potentially enormous IN predicate. A non-admin wildcard allow cannot be
++// represented by concrete IDs without losing its deny exceptions, so the
++// third result asks callers to filter their storage candidates through Safe.
++func (en *Enforcer) AccessibleResourceScope(accessorID, resourceType, op string) ([]string, bool, bool, error) {
+ 	idx, err := en.grantIndex(accessorID)
+ 	if err != nil {
+-		return nil, false, err
++		return nil, false, false, err
+ 	}
+ 	if idx.superAdmin {
+-		return []string{}, true, nil
++		return []string{}, true, false, nil
+ 	}
+ 	ids, err := en.AccessibleResources(accessorID, resourceType, op)
+-	return ids, false, err
++	return ids, false, idx.requiresCandidateFilter(resourceType, op), err
+ }
+ 
+ // accessibleResources is AccessibleResources plus the visited-type set that
+diff --git a/bkn-safe/server/internal/authz/authz_test.go b/bkn-safe/server/internal/authz/authz_test.go
+index c05128b..e4ecc9e 100644
+--- a/bkn-safe/server/internal/authz/authz_test.go
++++ b/bkn-safe/server/internal/authz/authz_test.go
+@@ -234,21 +234,31 @@ func TestAccessibleResourceScopeDistinguishesSuperAdminFromConcreteGrants(t *tes
+ 	e := newTestEnforcer(t)
+ 	mustNoErr(t, e.GrantObjectPermission("reader", "object_type", "kn-1/orders", "view_detail"))
+ 
+-	ids, unrestricted, err := e.AccessibleResourceScope("reader", "object_type", "view_detail")
++	ids, unrestricted, fallback, err := e.AccessibleResourceScope("reader", "object_type", "view_detail")
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+-	if unrestricted || !sameSet(ids, []string{"kn-1/orders"}) {
+-		t.Fatalf("reader scope = (%v, %v), want concrete orders grant", ids, unrestricted)
++	if unrestricted || fallback || !sameSet(ids, []string{"kn-1/orders"}) {
++		t.Fatalf("reader scope = (%v, %v, %v), want concrete orders grant", ids, unrestricted, fallback)
++	}
++
++	mustNoErr(t, e.GrantRolePermission("type-reader", "object_type", "*", "view_detail"))
++	mustNoErr(t, e.AssignRole("wildcard-reader", "type-reader"))
++	ids, unrestricted, fallback, err = e.AccessibleResourceScope("wildcard-reader", "object_type", "view_detail")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if unrestricted || !fallback || len(ids) != 0 {
++		t.Fatalf("wildcard reader scope = (%v, %v, %v), want candidate filtering", ids, unrestricted, fallback)
+ 	}
+ 
+ 	mustNoErr(t, e.AssignRole("admin", SuperAdminRoleID))
+-	ids, unrestricted, err = e.AccessibleResourceScope("admin", "object_type", "view_detail")
++	ids, unrestricted, fallback, err = e.AccessibleResourceScope("admin", "object_type", "view_detail")
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+-	if !unrestricted || len(ids) != 0 {
+-		t.Fatalf("super-admin scope = (%v, %v), want unrestricted", ids, unrestricted)
++	if !unrestricted || fallback || len(ids) != 0 {
++		t.Fatalf("super-admin scope = (%v, %v, %v), want unrestricted", ids, unrestricted, fallback)
+ 	}
+ }
+ 
+diff --git a/bkn-safe/server/internal/authz/filter.go b/bkn-safe/server/internal/authz/filter.go
+index d9c6ff8..b2598e3 100644
+--- a/bkn-safe/server/internal/authz/filter.go
++++ b/bkn-safe/server/internal/authz/filter.go
+@@ -8,6 +8,7 @@ import (
+ 	"context"
+ 	"fmt"
+ 	"slices"
++	"strings"
+ 
+ 	"github.com/casbin/casbin/v2/util"
+ 	"github.com/openbkn-ai/bkn-foundry/comm-go/entitlement"
+@@ -312,6 +313,24 @@ type grantIndex struct {
+ 	superAdmin bool
+ }
+ 
++// requiresCandidateFilter reports whether a wildcard allow can authorize
++// resources that AccessibleResources cannot enumerate as concrete IDs. In
++// that case callers must retain the legacy candidate-filter path so specific
++// deny rules and hierarchy precedence are still evaluated per candidate.
++func (idx *grantIndex) requiresCandidateFilter(resourceType, op string) bool {
++	prefix := resourceType + ":"
++	for _, rule := range idx.wildcard {
++		if rule.source == PolicySourceCommunityBundle || rule.effect != EffectAllow ||
++			(rule.act != op && rule.act != ActAll) {
++			continue
++		}
++		if rule.object == "*" || strings.HasPrefix(rule.object, prefix) {
++			return true
++		}
++	}
++	return false
++}
++
+ // grantIndex collects every policy row that can satisfy the matcher's subject
+ // clause for this accessor:
+ //
+diff --git a/bkn-safe/server/internal/httpapi/authz.go b/bkn-safe/server/internal/httpapi/authz.go
+index c4c87c9..1e30e6d 100644
+--- a/bkn-safe/server/internal/httpapi/authz.go
++++ b/bkn-safe/server/internal/httpapi/authz.go
+@@ -463,15 +463,18 @@ func registerAuthz(r *gin.Engine, e *authz.Enforcer, db *gorm.DB, auditStore *au
+ 			return
+ 		}
+ 		if !active {
+-			c.JSON(http.StatusOK, gin.H{"ids": []string{}})
++			c.JSON(http.StatusOK, gin.H{"ids": []string{}, "requires_candidate_filter": false})
+ 			return
+ 		}
+-		ids, unrestricted, err := e.AccessibleResourceScope(accessorID, rtype, op)
++		ids, unrestricted, requiresCandidateFilter, err := e.AccessibleResourceScope(accessorID, rtype, op)
+ 		if err != nil {
+ 			serverError(c, err)
+ 			return
+ 		}
+-		c.JSON(http.StatusOK, gin.H{"ids": ids, "unrestricted": unrestricted})
++		c.JSON(http.StatusOK, gin.H{
++			"ids": ids, "unrestricted": unrestricted,
++			"requires_candidate_filter": requiresCandidateFilter,
++		})
+ 	})
+ 
+ 	// GET /policies — list the per-accessor grants on a resource instance.
+diff --git a/bkn-safe/server/internal/proxygrant/service.go b/bkn-safe/server/internal/proxygrant/service.go
+index 6c9cf7b..e02b9c6 100644
+--- a/bkn-safe/server/internal/proxygrant/service.go
++++ b/bkn-safe/server/internal/proxygrant/service.go
+@@ -527,9 +527,9 @@ func (s *Service) CheckMany(ctx context.Context, req BatchCheckRequest) (BatchCh
+ 	return result, nil
+ }
+ 
+-// CheckDelta validates only bindings affected by one BKN mutation. It is
+-// deliberately read-only: unlike the legacy full-set preflight, it neither
+-// copies the Casbin model nor writes success audit rows.
++// CheckDelta validates only bindings affected by one BKN mutation. Unlike the
++// legacy full-set preflight, it neither copies the Casbin model nor writes
++// success audit rows. Denials remain durable security events.
+ func (s *Service) CheckDelta(ctx context.Context, req DeltaCheckRequest) (BatchCheckResult, error) {
+ 	req.ProxyAccountID = strings.TrimSpace(req.ProxyAccountID)
+ 	req.GrantorID = strings.TrimSpace(req.GrantorID)
+@@ -640,6 +640,20 @@ func (s *Service) CheckDelta(ctx context.Context, req DeltaCheckRequest) (BatchC
+ 			})
+ 		}
+ 	}
++	if len(result.DeniedSources) > 0 {
++		audits := make([]model.ProxyGrantAuditLog, 0, len(result.DeniedSources))
++		for _, spec := range result.DeniedSources {
++			audit, err := newAudit("check_delta", "deny", ErrForbidden.Error(),
++				req.GrantorID, req.ProxyAccountID, spec)
++			if err != nil {
++				return BatchCheckResult{}, err
++			}
++			audits = append(audits, audit)
++		}
++		if err := s.db.WithContext(ctx).Create(&audits).Error; err != nil {
++			return BatchCheckResult{}, err
++		}
++	}
+ 	return result, nil
+ }
+ 
+@@ -840,7 +854,14 @@ func (s *Service) SyncDelta(ctx context.Context, req DeltaSyncRequest) (SyncResu
+ 	})
+ 	if err != nil {
+ 		if !errors.Is(err, authz.ErrPolicyReloadAfterCommit) {
+-			for _, spec := range explicit {
++			auditSpecs := explicit
++			if len(auditSpecs) == 0 {
++				auditSpecs = removals
++			}
++			if len(auditSpecs) == 0 {
++				auditSpecs = []SourceSpec{{}}
++			}
++			for _, spec := range auditSpecs {
+ 				s.recordDenied(ctx, "sync_delta", req.GrantorID, req.ProxyAccountID, spec, err)
+ 			}
+ 		}
+diff --git a/bkn-safe/server/internal/proxygrant/service_test.go b/bkn-safe/server/internal/proxygrant/service_test.go
+index dd810e7..35bb592 100644
+--- a/bkn-safe/server/internal/proxygrant/service_test.go
++++ b/bkn-safe/server/internal/proxygrant/service_test.go
+@@ -1260,6 +1260,62 @@ func TestCheckDeltaIsReadOnlyAndSyncDeltaAppliesFencedTransition(t *testing.T) {
+ 	}
+ }
+ 
++func TestCheckDeltaAuditsDenialAndDoesNotReuseRemovedDelegator(t *testing.T) {
++	f := newFixture(t)
++	const historical = "grantor-historical"
++	if err := f.db.Create(&model.User{ID: historical, Account: historical, Enabled: true}).Error; err != nil {
++		t.Fatal(err)
++	}
++	f.grantOperations(t, historical, "r-1", "query_data")
++	oldSource := f.request("source-old", "ot-old", "r-1").Source
++	newSource := f.request("source-new", "ot-new", "r-1").Source
++	if _, err := f.service.Sync(t.Context(), proxygrant.SyncRequest{
++		ProxyAccountID: f.proxyID, GrantorID: historical, SyncGeneration: 1,
++		SnapshotVersion: "sha256:base", Sources: []proxygrant.SourceSpec{oldSource},
++	}); err != nil {
++		t.Fatal(err)
++	}
++
++	checked, err := f.service.CheckDelta(t.Context(), proxygrant.DeltaCheckRequest{
++		ProxyAccountID: f.proxyID, GrantorID: f.grantor,
++		Upserts: []proxygrant.SourceSpec{newSource}, Removals: []proxygrant.SourceSpec{oldSource},
++	})
++	if err != nil || len(checked.DeniedSources) != 1 || checked.DeniedSources[0].SourceID != newSource.SourceID {
++		t.Fatalf("CheckDelta() = (%+v, %v), want denied replacement", checked, err)
++	}
++	var audit model.ProxyGrantAuditLog
++	if err := f.db.Where("action = ? AND decision = ? AND source_id = ?",
++		"check_delta", "deny", newSource.SourceID).First(&audit).Error; err != nil {
++		t.Fatalf("load CheckDelta denial audit: %v", err)
++	}
++}
++
++func TestPureRemovalDeltaFailureAuditsRemovedSource(t *testing.T) {
++	f := newFixture(t)
++	f.authorize(t, "r-1", "query_data")
++	source := f.request("source-1", "ot-1", "r-1").Source
++	if _, err := f.service.Sync(t.Context(), proxygrant.SyncRequest{
++		ProxyAccountID: f.proxyID, GrantorID: f.grantor, SyncGeneration: 1,
++		SnapshotVersion: "sha256:base", Sources: []proxygrant.SourceSpec{source},
++	}); err != nil {
++		t.Fatal(err)
++	}
++
++	_, err := f.service.SyncDelta(t.Context(), proxygrant.DeltaSyncRequest{
++		ProxyAccountID: f.proxyID, GrantorID: f.grantor, SyncGeneration: 2,
++		BaseSnapshotVersion: "sha256:wrong", TargetSnapshotVersion: "sha256:target",
++		Removals: []proxygrant.SourceSpec{source},
++	})
++	if !errors.Is(err, proxygrant.ErrSnapshotConflict) {
++		t.Fatalf("SyncDelta() error = %v, want ErrSnapshotConflict", err)
++	}
++	var audit model.ProxyGrantAuditLog
++	if err := f.db.Where("action = ? AND decision = ? AND source_id = ?",
++		"sync_delta", "deny", source.SourceID).First(&audit).Error; err != nil {
++		t.Fatalf("load pure-removal denial audit: %v", err)
++	}
++}
++
+ func TestTouchedOnlyDeltaTransfersInvalidHistoricalDelegatorWithoutChangingSnapshot(t *testing.T) {
+ 	f := newFixture(t)
+ 	const historical = "grantor-historical"
+diff --git a/docs/api/bkn/object-type.yaml b/docs/api/bkn/object-type.yaml
+index 5741c1c..2101c24 100644
+--- a/docs/api/bkn/object-type.yaml
++++ b/docs/api/bkn/object-type.yaml
+@@ -1943,7 +1943,7 @@ components:
+           description: Entry list
+           type: array
+           items:
+-            $ref: "#/components/schemas/ObjectTypeDetail"
++            $ref: "#/components/schemas/ObjectTypeSummary"
+         total_count:
+           description: Total count
+           type: integer
+@@ -2176,6 +2176,74 @@ components:
+         name:
+           description: Name. Returned when retrieving details.
+           type: string
++    ObjectTypeSummary:
++      description: Lightweight object type projection returned by list endpoints. Property definitions and primary keys are available from the detail endpoint.
++      required:
++        - id
++        - name
++        - tags
++        - comment
++        - icon
++        - color
++        - kn_id
++        - branch
++        - data_source
++        - creator
++        - create_time
++        - updater
++        - update_time
++        - module_type
++      type: object
++      properties:
++        id:
++          description: Object type ID
++          type: string
++        name:
++          description: Object type name
++          type: string
++        tags:
++          description: Tags. May be empty.
++          type: array
++          items:
++            type: string
++        comment:
++          description: Comment. May be empty.
++          type: string
++        icon:
++          description: Icon
++          type: string
++        color:
++          description: Color
++          type: string
++        branch:
++          description: Branch ID
++          type: string
++        kn_id:
++          description: Business knowledge network ID
++          type: string
++        data_source:
++          $ref: "#/components/schemas/DataSource"
++        creator:
++          $ref: '../_shared/common.yaml#/components/schemas/AccountInfo'
++        create_time:
++          format: int64
++          type: integer
++        updater:
++          $ref: '../_shared/common.yaml#/components/schemas/AccountInfo'
++        update_time:
++          format: int64
++          type: integer
++        module_type:
++          enum:
++            - object_type
++          type: string
++        operations:
++          type: array
++          items:
++            type: string
++        status:
++          type: object
++          additionalProperties: true
+     ObjectTypeDetail:
+       description: Node (object type) information
+       required:
