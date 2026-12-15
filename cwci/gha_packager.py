@@ -5080,6 +5080,16 @@ def _resolve_gha_stage_work_root(ep) -> Path:
     is_host_dockerd = docker_host in ("", "unix:///var/run/docker.sock", "unix:///run/docker.sock")
     if not is_host_dockerd and str(work_root).startswith("/dev/shm"):
         work_root = Path(f"/tmp/{work_root.name or 'cwci-gha-work'}")
+    elif str(work_root).startswith("/dev/shm"):
+        try:
+            if shutil.disk_usage("/dev/shm").free < 18 * (1024 ** 3):
+                repo_parent = Path(__file__).resolve().parents[2]
+                if shutil.disk_usage(repo_parent).free >= 80 * (1024 ** 3):
+                    work_root = repo_parent / f"cwci-gha-work-{os.getuid()}"
+                else:
+                    work_root = Path(f"/var/tmp/{work_root.name or f'cwci-gha-work-{os.getuid()}'}")
+        except OSError:
+            pass
     elif is_host_dockerd and not os.environ.get("CWCI_GHA_WORK_ROOT") and Path("/dev/shm").is_dir():
         try:
             if shutil.disk_usage("/dev/shm").free >= 32 * (1024 ** 3):

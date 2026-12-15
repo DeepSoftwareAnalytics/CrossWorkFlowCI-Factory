@@ -904,7 +904,8 @@ def is_suspected_test_skip_patch(patch_text, paths=()):
 
 def is_unrunnable_dind_or_gui_log(log_text, job_name="", step_names=()):
     """Detect DinD / testcontainers / Android SDK / heavy browser E2E unless sidecar bypass is configured."""
-    combined = f"{job_name}\n{' '.join(step_names or ())}\n{log_text or ''}"
+    safe_log = "\n".join(line[:2000] for line in (log_text or "").splitlines())
+    combined = f"{job_name}\n{' '.join(step_names or ())}\n{safe_log}"
     if DIND_BYPASS_RE.search(combined):
         return False
     return bool(DIND_OR_HEAVY_GUI_RE.search(combined))
@@ -1629,7 +1630,7 @@ def inspect_pair(repo, w, bad, good, fetch=api, meta=None):
             raise
         if len(raw) > LOG_LIMIT:
             continue
-        log_text = clean(raw.decode(errors="replace"))
+        log_text = clean("\n".join(ln[:3500] for ln in raw.decode(errors="replace").splitlines()))
         if is_transient_infra_log(log_text, patch):
             saw_transient_infra = True
             continue

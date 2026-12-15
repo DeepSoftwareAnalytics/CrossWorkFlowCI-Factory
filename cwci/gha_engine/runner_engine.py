@@ -70,6 +70,17 @@ class EnginePaths:
 
         env_work = os.environ.get("CWCI_GHA_WORK_ROOT") or os.environ.get("CI_BENCH_GHA_WORK_ROOT")
         sw = Path(shared_work_root or env_work or "/tmp/cwci_gha_work")
+        if shared_work_root is None and str(sw).startswith("/dev/shm"):
+            try:
+                if shutil.disk_usage("/dev/shm").free < 18 * (1024 ** 3):
+                    repo_parent = Path(__file__).resolve().parents[3]
+                    alt_sdc = repo_parent / f"cwci-gha-work-{os.getuid()}"
+                    if shutil.disk_usage(repo_parent).free >= 80 * (1024 ** 3):
+                        sw = alt_sdc
+                    else:
+                        sw = Path(f"/var/tmp/{sw.name or f'cwci-gha-work-{os.getuid()}'}")
+            except OSError:
+                pass
         sw.mkdir(parents=True, exist_ok=True)
         shim_dir = r / "bin" / "airgap_docker_shim"
         shim_dir.mkdir(parents=True, exist_ok=True)

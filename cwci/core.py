@@ -460,7 +460,8 @@ from pathlib import Path
 
 
 def signature(log,changed=()):
-    lines=log.splitlines()
+    lines=[ln[:3500] for ln in log.splitlines()]
+    log="\n".join(lines)
     for line in reversed(lines):
         m=re.search(r"\bFAILED\s+(\S+::\S+)\s+-\s+((?:[\w.]+(?:Error|Warning|Exception): |assert |Failed: DID NOT RAISE ).+)",line)
         if m:
