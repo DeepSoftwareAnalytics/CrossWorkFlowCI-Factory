@@ -1,0 +1,1263 @@
+diff --git a/.claude/skills/verify-accepted-steering/SKILL.md b/.claude/skills/verify-accepted-steering/SKILL.md
+index eda24f1..9b184b1 100644
+--- a/.claude/skills/verify-accepted-steering/SKILL.md
++++ b/.claude/skills/verify-accepted-steering/SKILL.md
+@@ -11,10 +11,10 @@ description: Checks that Accepted Steering is not replayed after a daemon crash.
+ ## Run the check
+ 
+ 1. Read `GLOSSARY.md`, `docs/adr/0023-require-accepted-steering-to-settle-durably.md`, and `docs/agents/async-tests.md`.
+-2. Compare the covered code with the sync commit below. Include local changes. Review each changed function against the model actions before interpreting a pass:
++2. Compare the covered code with the sync commit below. Include changes. Review changed functions against model actions before interpreting a pass:
+ 
+    ```bash
+-   git diff b82d62365cbc6f41cf32dbb9285b2132b24c4e98 -- internal/daemon/steering.go internal/daemon/task_handlers.go internal/daemon/server.go internal/steering/steering.go internal/owner/steering.go internal/store/store.go internal/daemon/finish_task_resume_test.go
++   git diff b82d62365cbc6f41cf32dbb9285b2132b24c4e98 -- internal/daemon/steering*.go internal/daemon/task_handlers.go internal/daemon/server.go internal/steering/steering.go internal/owner/steering.go internal/store/store.go internal/daemon/finish_task_resume_test.go
+    ```
+ 
+ 3. From the repository root, run:
+@@ -52,7 +52,7 @@ Sync commit: `b82d62365cbc6f41cf32dbb9285b2132b24c4e98`
+ | Same file: `MarkDispatchStarted`, `transition` | `Fence`: commit `dispatch_started` before delivery |
+ | `internal/daemon/steering.go`: `dispatchAcceptedSteering` | `SelectPending`, `Fence`, `Send`, `Settle` ordering |
+ | `internal/steering/steering.go`: `MarkApplied`, `MarkActionRequired`, `NonTerminal`, `transition` | `Settle`, `RecoverFenced`: separate durable transactions |
+-| `internal/daemon/steering.go`: `recoverAcceptedSteering`, `recoverTaskPendingSteering`, `triggerAcceptedSteeringDispatch` | `RecoverFenced`, `ResumeDispatch`; pending requests wait for a live Runtime |
++| `internal/daemon/steering_recovery.go`: `recoverAcceptedSteering`, `recoverTaskPendingSteering`, `triggerAcceptedSteeringDispatch` | `RecoverFenced`, `ResumeDispatch`; pending requests wait for a live Runtime |
+ | `internal/daemon/server.go`: `NewServer` | `Restart`: run recovery before returning the server |
+ | `internal/daemon/task_handlers.go`: `enqueueProviderTaskControlWithSettlement` | Assumed single dispatcher per owner; not proved by this model |
+ | `internal/owner/steering.go`: `SteeringState`, `Terminal` | Durable state vocabulary |
+diff --git a/docs/adr/0044-opt-in-no-progress-runtime-recovery.md b/docs/adr/0044-opt-in-no-progress-runtime-recovery.md
+index 56ab24c..3f43782 100644
+--- a/docs/adr/0044-opt-in-no-progress-runtime-recovery.md
++++ b/docs/adr/0044-opt-in-no-progress-runtime-recovery.md
+@@ -23,6 +23,8 @@ Forward progress means the shared Transcript definition: tool calls, tool result
+ 
+ Each stall episode has at most two recovery attempts with a threshold-length cooldown. Forward progress resets the attempt budget. Leaving the live busy state resets only the busy window, not the episode budget. A non-terminal watchdog Steering request blocks another watchdog request for the same Task. Episode counters are daemon-local; a daemon restart starts a new episode after existing non-terminal Steering settles.
+ 
++A watchdog request carries the Transcript cursor observed before acceptance. Before provider delivery, the Harness scans events after that cursor again. If forward progress resumed while the request waited in the FIFO queue, the request settles as failed recovery-precondition change and no provider control is sent. Recovery uses the Turn Selection pinned by the active Continuation, plus later applied native-turn selections; a queued resume-only model change is not applied early.
++
+ The watchdog stores no hosted data and has no platform-specific directive. Hosted ledger, scoring, client, quota, hint, abandon, and Challenge Pass Clock semantics remain in the Hosted Controller and Hosted Skill.
+ 
+ ## Consequences
+diff --git a/internal/daemon/create_writable_continuation_for_live_session.go b/internal/daemon/create_writable_continuation_for_live_session.go
+index 04e7dc0..c18ee0f 100644
+--- a/internal/daemon/create_writable_continuation_for_live_session.go
++++ b/internal/daemon/create_writable_continuation_for_live_session.go
+@@ -209,10 +209,14 @@ func (server *Server) selectionFromCapturedRuntimeConfigTimed(found task.Task) (
+ 	if err != nil {
+ 		return runtime.ProviderSessionRequest{}, time.Time{}, err
+ 	}
+-	if latestVersion == nil {
++	return selectionFromRuntimeConfigVersion(latestVersion)
++}
++
++func selectionFromRuntimeConfigVersion(version *task.RuntimeConfigVersion) (runtime.ProviderSessionRequest, time.Time, error) {
++	if version == nil {
+ 		return runtime.ProviderSessionRequest{}, time.Time{}, errors.New("runtime configuration snapshot is missing")
+ 	}
+-	snapshot, err := decodeRuntimeSnapshot(latestVersion.Config)
++	snapshot, err := decodeRuntimeSnapshot(version.Config)
+ 	if err != nil {
+ 		return runtime.ProviderSessionRequest{}, time.Time{}, err
+ 	}
+@@ -224,7 +228,7 @@ func (server *Server) selectionFromCapturedRuntimeConfigTimed(found task.Task) (
+ 		ModelProviderID:          snapshot.TurnSelection.ModelProviderID,
+ 		Model:                    snapshot.TurnSelection.Model,
+ 		RequestedReasoningEffort: string(requested),
+-	}, latestVersion.CreatedAt, nil
++	}, version.CreatedAt, nil
+ }
+ 
+ func (server *Server) precedingConversationTurnSelectionTimed(taskID string) (runtime.ProviderSessionRequest, time.Time, bool) {
+@@ -263,6 +267,31 @@ func (server *Server) precedingConversationTurnSelectionTimed(taskID string) (ru
+ 	return runtime.ProviderSessionRequest{}, time.Time{}, false
+ }
+ 
++func (server *Server) latestAppliedConversationTurnSelectionTimed(taskID string) (runtime.ProviderSessionRequest, time.Time, bool) {
++	latest, err := server.tasks.LatestConversationTurnSelectionEvent(taskID)
++	if err != nil || latest == nil {
++		return runtime.ProviderSessionRequest{}, time.Time{}, false
++	}
++	providerID, _ := latest.Payload["model_provider_id"].(string)
++	model, _ := latest.Payload["model"].(string)
++	effort, _ := latest.Payload["requested_reasoning_effort"].(string)
++	if effort == "" {
++		effort, _ = latest.Payload["reasoning_effort"].(string)
++	}
++	if strings.TrimSpace(providerID) == "" && strings.TrimSpace(model) == "" && strings.TrimSpace(effort) == "" {
++		return runtime.ProviderSessionRequest{}, time.Time{}, false
++	}
++	requested, err := runtimeprofile.NormalizeReasoningEffort(effort)
++	if err != nil {
++		return runtime.ProviderSessionRequest{}, time.Time{}, false
++	}
++	return runtime.ProviderSessionRequest{
++		ModelProviderID:          strings.TrimSpace(providerID),
++		Model:                    strings.TrimSpace(model),
++		RequestedReasoningEffort: string(requested),
++	}, latest.CreatedAt, true
++}
++
+ func (server *Server) resolveTaskContinuationRuntimeProfile(response http.ResponseWriter, found task.Task, input taskContinuationSelectionInput) (runtimeprofile.Profile, bool) {
+ 	currentProfile, err := server.resolveTaskRuntimeProfile(found)
+ 	if err != nil {
+diff --git a/internal/daemon/no_progress_recovery.go b/internal/daemon/no_progress_recovery.go
+index b1cd3c4..0756f0f 100644
+--- a/internal/daemon/no_progress_recovery.go
++++ b/internal/daemon/no_progress_recovery.go
+@@ -4,10 +4,12 @@ import (
+ 	"context"
+ 	"database/sql"
+ 	"fmt"
++	"strconv"
+ 	"strings"
+ 	"time"
+ 
+ 	"pentest/internal/owner"
++	"pentest/internal/runtime"
+ 	"pentest/internal/steering"
+ 	"pentest/internal/task"
+ 	"pentest/internal/transcript"
+@@ -128,18 +130,25 @@ func (server *Server) scanNoProgressRecoveryTasks(ctx context.Context, now time.
+ }
+ 
+ func (server *Server) consumeNoProgressTranscriptEvents(taskID string, state *noProgressRecoveryState) (bool, error) {
++	progress, cursor, err := server.scanTranscriptProgressAfter(taskID, state.cursor, 8)
++	if err != nil {
++		return false, err
++	}
++	state.cursor = cursor
++	return progress, nil
++}
++
++func (server *Server) scanTranscriptProgressAfter(taskID string, after int, maxPages int) (bool, int, error) {
+ 	progress := false
+-	after := state.cursor
+-	for page := 0; page < 8; page++ {
++	for page := 0; maxPages == 0 || page < maxPages; page++ {
+ 		window, err := server.tasks.HistoryEventWindow(taskID, task.EventWindowQuery{
+ 			Projection: task.EventProjectionTranscript, AfterSet: true, After: after, Limit: 64,
+ 		})
+ 		if err != nil {
+-			return false, err
++			return false, after, err
+ 		}
+ 		if len(window.Events) == 0 {
+-			state.cursor = after
+-			return progress, nil
++			return progress, after, nil
+ 		}
+ 		events := make([]transcript.Event, 0, len(window.Events))
+ 		for _, event := range window.Events {
+@@ -154,12 +163,19 @@ func (server *Server) consumeNoProgressTranscriptEvents(taskID string, state *no
+ 		}
+ 		after = window.ScanCursor
+ 		if !window.HasNewer {
+-			state.cursor = after
+-			return progress, nil
++			return progress, after, nil
+ 		}
+ 	}
+-	state.cursor = after
+-	return progress, nil
++	return progress, after, nil
++}
++
++func noProgressRecoveryCursor(requestID string) (int, bool) {
++	parts := strings.Split(requestID, "-")
++	if len(parts) != 6 {
++		return 0, false
++	}
++	cursor, err := strconv.Atoi(parts[5])
++	return cursor, err == nil
+ }
+ 
+ func (server *Server) hasNonTerminalNoProgressSteering(taskID string) (bool, error) {
+@@ -175,12 +191,40 @@ func (server *Server) hasNonTerminalNoProgressSteering(taskID string) (bool, err
+ 	return false, nil
+ }
+ 
++func (server *Server) activeTurnSelectionForRecovery(found task.Task) (runtime.ProviderSessionRequest, error) {
++	convSelection, convAt, convOK := server.latestAppliedConversationTurnSelectionTimed(found.ID)
++	var version *task.RuntimeConfigVersion
++	active, err := server.tasks.ActiveContinuation(found.ID)
++	if err != nil {
++		return runtime.ProviderSessionRequest{}, err
++	}
++	if active != nil && active.RuntimeConfigVersionID != "" {
++		version, err = server.tasks.RuntimeConfigVersion(found.ID, active.RuntimeConfigVersionID)
++	} else {
++		version, err = server.tasks.LatestRuntimeConfig(found.ID)
++	}
++	if err != nil {
++		return runtime.ProviderSessionRequest{}, err
++	}
++	configSelection, configAt, err := selectionFromRuntimeConfigVersion(version)
++	if err != nil {
++		if convOK {
++			return convSelection, nil
++		}
++		return runtime.ProviderSessionRequest{}, err
++	}
++	if convOK && !convAt.IsZero() && (configAt.IsZero() || convAt.After(configAt)) {
++		return convSelection, nil
++	}
++	return configSelection, nil
++}
++
+ func (server *Server) acceptNoProgressRecoverySteering(ctx context.Context, found task.Task, state *noProgressRecoveryState) error {
+ 	boundSession, bound := server.providerSessions.get(found.ID)
+ 	if !bound || boundSession == nil {
+ 		return fmt.Errorf("provider session is unavailable")
+ 	}
+-	selection, err := server.currentTurnSelection(found)
++	selection, err := server.activeTurnSelectionForRecovery(found)
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -200,7 +244,7 @@ func (server *Server) acceptNoProgressRecoverySteering(ctx context.Context, foun
+ 	if nativeSteerOperation(boundSession, prepared.Mode) == nil {
+ 		return fmt.Errorf("provider session does not support native steer")
+ 	}
+-	requestID := fmt.Sprintf("%s%d-%d", noProgressRecoveryRequestPrefix, time.Now().UnixNano(), state.requestSeq)
++	requestID := fmt.Sprintf("%s%d-%d-%d", noProgressRecoveryRequestPrefix, time.Now().UnixNano(), state.requestSeq, state.cursor)
+ 	conversationPayload := task.EventPayload{
+ 		"role": "user", "text": noProgressRecoveryMessage, "request_id": requestID,
+ 		"delivery": "native_steer", "outcome": "pending", "mode": string(prepared.Mode),
+diff --git a/internal/daemon/no_progress_recovery_test.go b/internal/daemon/no_progress_recovery_test.go
+index 813d6d9..0e1a5c8 100644
+--- a/internal/daemon/no_progress_recovery_test.go
++++ b/internal/daemon/no_progress_recovery_test.go
+@@ -3,6 +3,8 @@ package daemon
+ import (
+ 	"context"
+ 	"encoding/json"
++	"net/http"
++	"net/http/httptest"
+ 	"strings"
+ 	"testing"
+ 	"time"
+@@ -27,7 +29,26 @@ func enableNoProgressRecovery(t *testing.T, server *Server, created task.Task, s
+ 	return created
+ }
+ 
++func steeringModeCount(events []task.Event, mode string) int {
++	count := 0
++	for _, event := range events {
++		if event.Kind == task.EventKindSteering && event.Payload["phase"] == "steering_applied" && event.Payload["mode"] == mode {
++			count++
++		}
++	}
++	return count
++}
++
+ func countSteeringModes(t *testing.T, server *Server, taskID, mode string) int {
++	t.Helper()
++	events, err := server.tasks.Events(taskID)
++	if err != nil {
++		t.Fatalf("list events: %v", err)
++	}
++	return steeringModeCount(events, mode)
++}
++
++func countNoProgressConversations(t *testing.T, server *Server, taskID string) int {
+ 	t.Helper()
+ 	events, err := server.tasks.Events(taskID)
+ 	if err != nil {
+@@ -35,7 +56,7 @@ func countSteeringModes(t *testing.T, server *Server, taskID, mode string) int {
+ 	}
+ 	count := 0
+ 	for _, event := range events {
+-		if event.Kind == task.EventKindSteering && event.Payload["phase"] == "steering_applied" && event.Payload["mode"] == mode {
++		if event.Kind == task.EventKindConversation && strings.HasPrefix(stringValue(event.Payload["request_id"]), "runtime-no-progress-") {
+ 			count++
+ 		}
+ 	}
+@@ -44,14 +65,9 @@ func countSteeringModes(t *testing.T, server *Server, taskID, mode string) int {
+ 
+ func waitForSteeringModeCount(t *testing.T, server *Server, taskID, mode string, want int) {
+ 	t.Helper()
+-	deadline := time.Now().Add(2 * time.Second)
+-	for time.Now().Before(deadline) {
+-		if countSteeringModes(t, server, taskID, mode) >= want {
+-			return
+-		}
+-		time.Sleep(10 * time.Millisecond)
+-	}
+-	t.Fatalf("steering mode %s count never reached %d", mode, want)
++	waitForTaskEvent(t, server, taskID, func(events []task.Event) bool {
++		return steeringModeCount(events, mode) >= want
++	})
+ }
+ 
+ func noProgressProviderRequests(session *fakeprovider.Session) []runtime.ProviderSessionRequest {
+@@ -65,6 +81,45 @@ func noProgressProviderRequests(session *fakeprovider.Session) []runtime.Provide
+ 	return filtered
+ }
+ 
++func stringValue(value any) string {
++	text, _ := value.(string)
++	return text
++}
++
++func waitForProviderRequestID(t *testing.T, session *fakeprovider.Session, requestID string) {
++	t.Helper()
++	deadline := time.Now().Add(2 * time.Second)
++	ticker := time.NewTicker(5 * time.Millisecond)
++	defer ticker.Stop()
++	for {
++		for _, request := range session.LastRequests() {
++			if request.RequestID == requestID {
++				return
++			}
++		}
++		if time.Now().After(deadline) {
++			t.Fatalf("provider request %s never started", requestID)
++		}
++		<-ticker.C
++	}
++}
++
++func waitForNoProgressProviderRequestCount(t *testing.T, session *fakeprovider.Session, want int) {
++	t.Helper()
++	deadline := time.Now().Add(2 * time.Second)
++	ticker := time.NewTicker(5 * time.Millisecond)
++	defer ticker.Stop()
++	for {
++		if len(noProgressProviderRequests(session)) >= want {
++			return
++		}
++		if time.Now().After(deadline) {
++			t.Fatalf("no-progress provider request count never reached %d", want)
++		}
++		<-ticker.C
++	}
++}
++
+ func TestNoProgressRecoveryInterruptsLiveBusyRuntimeWithBoundedAttempts(t *testing.T) {
+ 	session := fakeprovider.New(fakeprovider.Config{
+ 		SessionID: "watchdog-session",
+@@ -128,7 +183,9 @@ func TestNoProgressRecoveryInterruptsLiveBusyRuntimeWithBoundedAttempts(t *testi
+ 	server.scanNoProgressRecoveryTasks(context.Background(), start.Add(121*time.Minute))
+ 	waitForSteeringModeCount(t, server, created.ID, string(runtime.ProviderSessionModeInterruptThenReplace), 2)
+ 	server.scanNoProgressRecoveryTasks(context.Background(), start.Add(181*time.Minute))
+-	time.Sleep(50 * time.Millisecond)
++	if got := countNoProgressConversations(t, server, created.ID); got != 2 {
++		t.Fatalf("recovery acceptance count after budget exhaustion = %d, want bounded 2", got)
++	}
+ 	if got := countSteeringModes(t, server, created.ID, string(runtime.ProviderSessionModeInterruptThenReplace)); got != 2 {
+ 		t.Fatalf("interrupt count after budget exhaustion = %d, want bounded 2", got)
+ 	}
+@@ -217,9 +274,8 @@ func TestNoProgressRecoveryIsDisabledUnlessTaskOptsIn(t *testing.T) {
+ 	start := time.Now()
+ 	server.scanNoProgressRecoveryTasks(context.Background(), start)
+ 	server.scanNoProgressRecoveryTasks(context.Background(), start.Add(61*time.Minute))
+-	time.Sleep(50 * time.Millisecond)
+-	if got := countSteeringModes(t, server, created.ID, string(runtime.ProviderSessionModeInterruptThenReplace)); got != 0 {
+-		t.Fatalf("opt-out interrupt count = %d, want 0", got)
++	if got := countNoProgressConversations(t, server, created.ID); got != 0 {
++		t.Fatalf("opt-out recovery acceptance count = %d, want 0", got)
+ 	}
+ }
+ 
+@@ -241,16 +297,15 @@ func TestNoProgressRecoveryDoesNotQueueDuplicateWhileSteeringIsInFlight(t *testi
+ 	start := time.Now()
+ 	server.scanNoProgressRecoveryTasks(context.Background(), start)
+ 	server.scanNoProgressRecoveryTasks(context.Background(), start.Add(61*time.Minute))
+-	deadline := time.Now().Add(2 * time.Second)
+-	for time.Now().Before(deadline) && len(noProgressProviderRequests(session)) == 0 {
+-		time.Sleep(10 * time.Millisecond)
+-	}
++	waitForNoProgressProviderRequestCount(t, session, 1)
+ 	requests := noProgressProviderRequests(session)
+ 	if len(requests) != 1 {
+ 		t.Fatalf("in-flight recovery request count = %d, want 1", len(requests))
+ 	}
+ 	server.scanNoProgressRecoveryTasks(context.Background(), start.Add(121*time.Minute))
+-	time.Sleep(50 * time.Millisecond)
++	if got := countNoProgressConversations(t, server, created.ID); got != 1 {
++		t.Fatalf("duplicate in-flight recovery acceptance count = %d, want 1", got)
++	}
+ 	if got := len(noProgressProviderRequests(session)); got != 1 {
+ 		t.Fatalf("duplicate in-flight recovery request count = %d, want 1", got)
+ 	}
+@@ -259,3 +314,95 @@ func TestNoProgressRecoveryDoesNotQueueDuplicateWhileSteeringIsInFlight(t *testi
+ 	}
+ 	waitForSteeringModeCount(t, server, created.ID, string(runtime.ProviderSessionModeInterruptThenReplace), 1)
+ }
++
++func TestNoProgressRecoveryCancelsWhenProgressResumesBeforeDispatch(t *testing.T) {
++	session := fakeprovider.New(fakeprovider.Config{
++		SessionID: "watchdog-queued-progress-session", ManualAcknowledge: true,
++		Capabilities: runtimeplugin.Capabilities{
++			PersistentSession: true, SendTurn: true, InterruptThenReplace: true, InTurnSteer: true,
++		},
++	})
++	closed := make(chan struct{})
++	t.Cleanup(func() { close(closed) })
++	adapter := runtime.NewProviderSessionRunAdapter(session, closed)
++	factory := &activitySessionFactory{session: session, adapter: adapter, provider: runtimeprofile.ProviderCodex, runner: task.RunnerSandbox}
++	server, created, mp := newRuntimeActivityFixture(t, runtimeprofile.ProviderCodex, task.RunnerSandbox, factory)
++	created = enableNoProgressRecovery(t, server, created, 3600)
++	launchActivityTask(t, server, created)
++
++	start := time.Now()
++	server.scanNoProgressRecoveryTasks(context.Background(), start)
++	operatorBody := `{"request_id":"operator-before-watchdog","message":"continue","model_provider_id":` + quoteJSON(mp.ID) + `,"model":"gpt-test","reasoning_effort":"medium"}`
++	operatorReq := httptest.NewRequest(http.MethodPost, "/api/projects/"+created.ProjectID+"/tasks/"+created.ID+"/steer", strings.NewReader(operatorBody))
++	operatorReq.Header.Set("Content-Type", "application/json")
++	operatorResp := httptest.NewRecorder()
++	server.ServeHTTP(operatorResp, operatorReq)
++	if operatorResp.Code != http.StatusAccepted {
++		t.Fatalf("operator steer status = %d body %s", operatorResp.Code, operatorResp.Body.String())
++	}
++	waitForProviderRequestID(t, session, "operator-before-watchdog")
++
++	server.scanNoProgressRecoveryTasks(context.Background(), start.Add(61*time.Minute))
++	waitForTaskEvent(t, server, created.ID, func(events []task.Event) bool {
++		for _, event := range events {
++			if event.Kind == task.EventKindConversation && strings.HasPrefix(stringValue(event.Payload["request_id"]), "runtime-no-progress-") {
++				return true
++			}
++		}
++		return false
++	})
++	if _, err := server.tasks.AppendEvent(created.ID, task.EventKindRuntimeOutput, task.EventPayload{"stream": "stdout", "text": "progress resumed"}); err != nil {
++		t.Fatalf("append resumed progress: %v", err)
++	}
++	if err := session.Acknowledge("operator-before-watchdog"); err != nil {
++		t.Fatalf("acknowledge operator steer: %v", err)
++	}
++	waitForTaskEvent(t, server, created.ID, func(events []task.Event) bool {
++		for _, event := range events {
++			if event.Kind == task.EventKindSteering && strings.HasPrefix(stringValue(event.Payload["request_id"]), "runtime-no-progress-") && event.Payload["phase"] == "steering_failed" && event.Payload["error_code"] == "recovery_precondition_changed" {
++				return true
++			}
++		}
++		return false
++	})
++	if got := len(noProgressProviderRequests(session)); got != 0 {
++		t.Fatalf("watchdog provider request count after resumed progress = %d, want 0", got)
++	}
++}
++
++func TestNoProgressRecoveryKeepsActiveTurnSelectionWhenModelChangeIsQueued(t *testing.T) {
++	session := fakeprovider.New(fakeprovider.Config{
++		SessionID: "watchdog-selection-session",
++		Capabilities: runtimeplugin.Capabilities{
++			PersistentSession: true, SendTurn: true, InterruptThenReplace: true,
++		},
++	})
++	closed := make(chan struct{})
++	t.Cleanup(func() { close(closed) })
++	adapter := runtime.NewProviderSessionRunAdapter(session, closed)
++	factory := &activitySessionFactory{session: session, adapter: adapter, provider: runtimeprofile.ProviderCodex, runner: task.RunnerSandbox}
++	server, created, _ := newRuntimeActivityFixture(t, runtimeprofile.ProviderCodex, task.RunnerSandbox, factory)
++	created = enableNoProgressRecovery(t, server, created, 3600)
++	launchActivityTask(t, server, created)
++
++	queueBody := `{"directive":"use stronger model on resume","model":"gpt-queued"}`
++	queueReq := httptest.NewRequest(http.MethodPost, "/api/projects/"+created.ProjectID+"/tasks/"+created.ID+"/steer/queue", strings.NewReader(queueBody))
++	queueReq.Header.Set("Content-Type", "application/json")
++	queueResp := httptest.NewRecorder()
++	server.ServeHTTP(queueResp, queueReq)
++	if queueResp.Code != http.StatusOK {
++		t.Fatalf("queue model change status = %d body %s", queueResp.Code, queueResp.Body.String())
++	}
++
++	start := time.Now()
++	server.scanNoProgressRecoveryTasks(context.Background(), start)
++	server.scanNoProgressRecoveryTasks(context.Background(), start.Add(61*time.Minute))
++	waitForSteeringModeCount(t, server, created.ID, string(runtime.ProviderSessionModeInterruptThenReplace), 1)
++	requests := noProgressProviderRequests(session)
++	if len(requests) != 1 {
++		t.Fatalf("recovery provider request count = %d, want 1", len(requests))
++	}
++	if requests[0].Model != "gpt-test" {
++		t.Fatalf("recovery model = %q, want active gpt-test rather than queued gpt-queued", requests[0].Model)
++	}
++}
+diff --git a/internal/daemon/steering.go b/internal/daemon/steering.go
+index 07c74e9..910ef2b 100644
+--- a/internal/daemon/steering.go
++++ b/internal/daemon/steering.go
+@@ -3,14 +3,11 @@ package daemon
+ import (
+ 	"context"
+ 	"database/sql"
+-	"encoding/json"
+ 	"errors"
+-	"strings"
+ 	"time"
+ 
+ 	"pentest/internal/owner"
+ 	"pentest/internal/runtime"
+-	"pentest/internal/runtimeprofile"
+ 	"pentest/internal/session"
+ 	"pentest/internal/steering"
+ 	"pentest/internal/task"
+@@ -141,6 +138,15 @@ func taskSteeringAdapter(server *Server, taskID string, settlement providerContr
+ 		if !bound || boundSession == nil {
+ 			return steeringExecution{state: owner.SteeringFailed, reason: owner.SteeringReasonSessionClosed, message: "provider session is unavailable"}
+ 		}
++		if cursor, ok := noProgressRecoveryCursor(record.RequestID); ok {
++			progress, _, progressErr := server.scanTranscriptProgressAfter(taskID, cursor, 0)
++			if progressErr != nil {
++				return steeringExecution{state: owner.SteeringFailed, reason: owner.SteeringReasonProviderControlUnavailable, message: progressErr.Error()}
++			}
++			if progress {
++				return steeringExecution{state: owner.SteeringFailed, reason: owner.SteeringReasonRecoveryPreconditionChanged, message: "forward progress resumed before no-progress recovery dispatch"}
++			}
++		}
+ 		mode := runtime.ProviderSessionMode(record.Mode)
+ 		operation := nativeSteerOperation(boundSession, mode)
+ 		if operation == nil {
+@@ -373,307 +379,3 @@ func (server *Server) settleTaskAcceptedSteering(taskID string, reason owner.Ste
+ func (server *Server) settleSessionAcceptedSteering(sessionID string, reason owner.SteeringFailureReason, message string) {
+ 	server.settleOwnerAcceptedSteering(sessionSteeringAdapter(server, sessionID, nil), reason, message)
+ }
+-
+-// triggerAcceptedSteeringDispatch resumes pending Accepted Steering dispatch
+-// for an owner whose provider session was just bound (launch, resume, or
+-// startup recovery). Pre-fence requests are safe to send on the live session.
+-func (server *Server) triggerAcceptedSteeringDispatch(adapter *steeringAdapter) {
+-	pending, err := server.steering.OldestPending(adapter.kind, adapter.id)
+-	if err != nil || pending == nil {
+-		return
+-	}
+-	server.enqueueAcceptedSteeringDispatch(adapter)
+-}
+-
+-// recoverAcceptedSteering is the restart reconciliation for Accepted Steering.
+-// A post-fence record with no durable outcome becomes action_required and is
+-// never replayed. A pre-fence pending record resumes dispatch when the owner
+-// Runtime is live; for interrupted (resumable) owners it stays pending and
+-// dispatch is triggered when a provider session is bound again. Owners that
+-// reached a terminal durable state at recovery settle their queued requests
+-// with truthful reasons.
+-func (server *Server) recoverAcceptedSteering(ctx context.Context) {
+-	records, err := server.steering.NonTerminal()
+-	if err != nil {
+-		server.logger.Printf("Accepted Steering recovery: %v", err)
+-		return
+-	}
+-	for _, record := range records {
+-		if record.State == owner.SteeringDispatchStarted {
+-			server.settleOwnerSteeringRecord(ctx, record, owner.SteeringActionRequired, owner.SteeringReasonDeliveryAmbiguous, "provider delivery outcome is unknown after daemon restart")
+-			continue
+-		}
+-		if record.OwnerKind == owner.KindTask {
+-			server.recoverTaskPendingSteering(ctx, record)
+-			continue
+-		}
+-		server.recoverSessionPendingSteering(ctx, record)
+-	}
+-}
+-
+-func (server *Server) recoverTaskPendingSteering(ctx context.Context, record owner.SteeringRecord) {
+-	found, err := server.tasks.Get(record.OwnerID)
+-	if err != nil {
+-		server.settleOwnerSteeringRecord(ctx, record, owner.SteeringFailed, owner.SteeringReasonOwnerStateChanged, "Task is no longer available for accepted steering")
+-		return
+-	}
+-	switch {
+-	case found.Status == task.StatusRunning || found.Status == task.StatusPaused:
+-		if _, bound := server.providerSessions.get(record.OwnerID); bound {
+-			server.enqueueAcceptedSteeringDispatch(taskSteeringAdapter(server, record.OwnerID, server.taskConclusionSettlementForID(record.OwnerID)))
+-		}
+-	case found.Status == task.StatusStopped:
+-		server.settleOwnerSteeringRecord(ctx, record, owner.SteeringFailed, owner.SteeringReasonOwnerStopped, "Task was stopped before the accepted steering dispatched")
+-	case found.Status == task.StatusFailed:
+-		server.settleOwnerSteeringRecord(ctx, record, owner.SteeringFailed, owner.SteeringReasonOwnerRuntimeLost, "Task Runtime was lost before the accepted steering dispatched")
+-	case found.Status == task.StatusCompleted:
+-		server.settleOwnerSteeringRecord(ctx, record, owner.SteeringFailed, owner.SteeringReasonOwnerFinished, "Task finished before the accepted steering dispatched")
+-	default:
+-		// Interrupted or pending: resumable owner. The pending request stays
+-		// queued and dispatches when the Runtime is live again.
+-	}
+-}
+-
+-func (server *Server) recoverSessionPendingSteering(ctx context.Context, record owner.SteeringRecord) {
+-	found, err := server.sessions.Get(record.OwnerID)
+-	if err != nil {
+-		server.settleOwnerSteeringRecord(ctx, record, owner.SteeringFailed, owner.SteeringReasonOwnerStateChanged, "Session is no longer available for accepted steering")
+-		return
+-	}
+-	switch {
+-	case found.Lifecycle == session.LifecycleOpen:
+-		if _, bound := server.sessionProviderSessions.get(record.OwnerID); bound {
+-			server.enqueueAcceptedSteeringDispatch(sessionSteeringAdapter(server, record.OwnerID, server.sessionConclusionSettlementForID(record.OwnerID)))
+-		}
+-	default:
+-		server.settleOwnerSteeringRecord(ctx, record, owner.SteeringFailed, owner.SteeringReasonOwnerArchived, "Session was archived before the accepted steering dispatched")
+-	}
+-}
+-
+-// settleOwnerSteeringRecord settles ONE record with the given terminal state.
+-// Recovery uses failed for pre-fence pending records of terminal owners and
+-// action_required for post-fence records whose delivery is ambiguous.
+-func (server *Server) settleOwnerSteeringRecord(ctx context.Context, record owner.SteeringRecord, state owner.SteeringState, reason owner.SteeringFailureReason, message string) {
+-	adapter := server.steeringAdapterFor(record)
+-	server.settleSteeringRecord(ctx, adapter, record, state, reason, message)
+-}
+-
+-// taskConclusionSettlementForID waits for the durable Working Graph intents of
+-// one Task to settle before an accepted steer takes the provider control
+-// boundary. Interactive owners have no conclusion gate.
+-func (server *Server) taskConclusionSettlementForID(taskID string) providerControlSettlement {
+-	return func(ctx context.Context, wait bool) (bool, error) {
+-		found, err := server.tasks.Get(taskID)
+-		if err != nil {
+-			return false, err
+-		}
+-		if found.RunControls.BlackboardMode != task.BlackboardModeWorkingGraph {
+-			return true, nil
+-		}
+-		return server.taskConclusionSettlement(found)(ctx, wait)
+-	}
+-}
+-
+-func (server *Server) sessionConclusionSettlementForID(sessionID string) providerControlSettlement {
+-	return server.sessionWorkingGraphSettlement(sessionID, true)
+-}
+-
+-func (server *Server) steeringAdapterFor(record owner.SteeringRecord) *steeringAdapter {
+-	if record.OwnerKind == owner.KindTask {
+-		return taskSteeringAdapter(server, record.OwnerID, server.taskConclusionSettlementForID(record.OwnerID))
+-	}
+-	return sessionSteeringAdapter(server, record.OwnerID, server.sessionConclusionSettlementForID(record.OwnerID))
+-}
+-
+-// steeringReplayIdentity contains only client-controlled idempotency fields.
+-// Delivery mode and provider Turn fences are server-selected and may change
+-// while the same durable request is being dispatched or safely falling back.
+-type steeringReplayIdentity struct {
+-	requestID                string
+-	operatorMessage          string
+-	clientSelectionIdentity  string
+-	modelProviderID          string
+-	model                    string
+-	requestedReasoningEffort string
+-}
+-
+-type steeringClientSelectionIdentity struct {
+-	ModelProviderID          string `json:"model_provider_id"`
+-	Model                    string `json:"model"`
+-	RequestedReasoningEffort string `json:"requested_reasoning_effort"`
+-}
+-
+-func canonicalSteeringClientSelectionIdentity(modelProviderID, model, requestedReasoningEffort string) string {
+-	effort := strings.TrimSpace(requestedReasoningEffort)
+-	if effort != "" {
+-		if normalized, err := runtimeprofile.NormalizeReasoningEffort(effort); err == nil {
+-			effort = string(normalized)
+-		}
+-	}
+-	encoded, _ := json.Marshal(steeringClientSelectionIdentity{
+-		ModelProviderID:          strings.TrimSpace(modelProviderID),
+-		Model:                    strings.TrimSpace(model),
+-		RequestedReasoningEffort: effort,
+-	})
+-	return string(encoded)
+-}
+-
+-func steeringReplayIdentityFromAccept(input steering.AcceptRequest) steeringReplayIdentity {
+-	operatorMessage := input.OperatorMessage
+-	if strings.TrimSpace(operatorMessage) == "" {
+-		operatorMessage = input.Message
+-	}
+-	return steeringReplayIdentity{
+-		requestID:                input.RequestID,
+-		operatorMessage:          operatorMessage,
+-		clientSelectionIdentity:  input.ClientSelectionIdentity,
+-		modelProviderID:          input.ModelProviderID,
+-		model:                    input.Model,
+-		requestedReasoningEffort: input.RequestedReasoningEffort,
+-	}
+-}
+-
+-func steeringConflictMessage(record *owner.SteeringRecord, identity steeringReplayIdentity) string {
+-	recordedMessage := record.OperatorMessage
+-	if strings.TrimSpace(recordedMessage) == "" {
+-		recordedMessage = record.Message
+-	}
+-	if strings.TrimSpace(recordedMessage) != strings.TrimSpace(identity.operatorMessage) {
+-		return "steer request id already belongs to a different message"
+-	}
+-	if record.ClientSelectionIdentity != "" {
+-		if record.ClientSelectionIdentity != identity.clientSelectionIdentity {
+-			return "steer request id already belongs to a different turn selection"
+-		}
+-		return ""
+-	}
+-	if value := strings.TrimSpace(identity.modelProviderID); value != "" && value != strings.TrimSpace(record.ModelProviderID) {
+-		return "steer request id already belongs to a different turn selection"
+-	}
+-	if value := strings.TrimSpace(identity.model); value != "" && value != strings.TrimSpace(record.Model) {
+-		return "steer request id already belongs to a different turn selection"
+-	}
+-	if value := strings.TrimSpace(identity.requestedReasoningEffort); value != "" && value != strings.TrimSpace(record.RequestedReasoningEffort) {
+-		return "steer request id already belongs to a different turn selection"
+-	}
+-	return ""
+-}
+-
+-type steeringRequestConflictError struct{ message string }
+-
+-func (err *steeringRequestConflictError) Error() string { return err.message }
+-
+-func (server *Server) findAcceptedSteeringReplayByIdentity(adapter *steeringAdapter, identity steeringReplayIdentity) (*owner.SteeringRecord, bool, error) {
+-	record, err := server.steering.ByRequestID(adapter.kind, adapter.id, identity.requestID)
+-	if errors.Is(err, steering.ErrNotFound) {
+-		return nil, false, nil
+-	}
+-	if err != nil {
+-		return nil, false, err
+-	}
+-	if conflict := steeringConflictMessage(record, identity); conflict != "" {
+-		return nil, false, &steeringRequestConflictError{message: conflict}
+-	}
+-	return record, true, nil
+-}
+-
+-func (server *Server) findAcceptedSteeringReplay(adapter *steeringAdapter, input steering.AcceptRequest) (*owner.SteeringRecord, bool, error) {
+-	return server.findAcceptedSteeringReplayByIdentity(adapter, steeringReplayIdentityFromAccept(input))
+-}
+-
+-// acceptSteeringOrReplay is the shared Task/Session acceptance kernel. It owns
+-// both the normal idempotency check and the concurrent unique-key race replay;
+-// owner handlers only format their public response and projection callback.
+-func (server *Server) acceptSteeringOrReplay(ctx context.Context, adapter *steeringAdapter, input steering.AcceptRequest, project func(*sql.Tx) (string, error)) (*owner.SteeringRecord, bool, error) {
+-	if record, replayed, err := server.findAcceptedSteeringReplay(adapter, input); err != nil || replayed {
+-		return record, replayed, err
+-	}
+-	record, err := server.acceptSteeringDurably(ctx, adapter, input, project)
+-	if !errors.Is(err, steering.ErrDuplicateRequest) {
+-		return record, false, err
+-	}
+-	replayed, found, replayErr := server.findAcceptedSteeringReplay(adapter, input)
+-	if replayErr != nil {
+-		return nil, false, replayErr
+-	}
+-	if !found {
+-		return nil, false, steering.ErrDuplicateRequest
+-	}
+-	return replayed, true, nil
+-}
+-
+-// steeringOutcomeFromRecord projects the durable state as the API outcome
+-// string used by the steer response and Timeline events.
+-func steeringOutcomeFromRecord(record *owner.SteeringRecord) string {
+-	switch record.State {
+-	case owner.SteeringApplied:
+-		return "applied"
+-	case owner.SteeringFailed:
+-		return "failed"
+-	case owner.SteeringActionRequired:
+-		return "action_required"
+-	default:
+-		return "pending"
+-	}
+-}
+-
+-func projectTaskSteeringSettlement(server *Server, record owner.SteeringRecord, state owner.SteeringState, reason owner.SteeringFailureReason, message string) {
+-	payload := task.EventPayload{
+-		"request_id": record.RequestID, "session_id": record.SessionID, "mode": string(record.Mode),
+-		"outcome": steeringOutcomeFromRecord(&record), "error_code": string(reason), "error": message,
+-		"model_provider_id": record.ModelProviderID, "model": record.Model,
+-		"requested_reasoning_effort": record.RequestedReasoningEffort,
+-	}
+-	phase := "steering_failed"
+-	if state == owner.SteeringActionRequired {
+-		phase = "steering_action_required"
+-	}
+-	payload["phase"] = phase
+-	_, _ = server.tasks.AppendEvent(record.OwnerID, task.EventKindSteering, payload)
+-}
+-
+-func projectSessionSteeringSettlement(server *Server, record owner.SteeringRecord, state owner.SteeringState, reason owner.SteeringFailureReason, message string) {
+-	payload := session.EventPayload{
+-		"request_id": record.RequestID, "session_id": record.SessionID, "mode": string(record.Mode),
+-		"outcome": steeringOutcomeFromRecord(&record), "error_code": string(reason), "error": message,
+-		"model_provider_id": record.ModelProviderID, "model": record.Model,
+-		"requested_reasoning_effort": record.RequestedReasoningEffort,
+-	}
+-	phase := "steering_failed"
+-	if state == owner.SteeringActionRequired {
+-		phase = "steering_action_required"
+-	}
+-	payload["phase"] = phase
+-	_, _ = server.sessions.AppendEvent(record.OwnerID, session.EventKindSteering, payload)
+-}
+-
+-func appliedSteeringPayload(record owner.SteeringRecord, result map[string]any, phase string) task.EventPayload {
+-	payload := make(task.EventPayload, len(result)+8)
+-	for key, value := range result {
+-		payload[key] = value
+-	}
+-	payload["request_id"] = record.RequestID
+-	payload["session_id"] = record.SessionID
+-	payload["mode"] = string(record.Mode)
+-	payload["outcome"] = "applied"
+-	payload["phase"] = phase
+-	payload["model_provider_id"] = record.ModelProviderID
+-	payload["model"] = record.Model
+-	payload["requested_reasoning_effort"] = record.RequestedReasoningEffort
+-	return payload
+-}
+-
+-func projectTaskSteeringApplied(server *Server, record owner.SteeringRecord, continuationID string, result map[string]any) {
+-	payload := appliedSteeringPayload(record, result, taskSteerEventVocabulary.appliedPhase)
+-	payload["conversation_event_id"] = record.ConversationEventID
+-	if continuationID != "" {
+-		_, _ = server.tasks.AppendContinuationEvent(record.OwnerID, continuationID, taskSteerEventVocabulary.appliedKind, payload)
+-		return
+-	}
+-	_, _ = server.tasks.AppendEvent(record.OwnerID, taskSteerEventVocabulary.appliedKind, payload)
+-}
+-
+-func projectSessionSteeringApplied(server *Server, record owner.SteeringRecord, continuationID string, result map[string]any) {
+-	payload := appliedSteeringPayload(record, result, sessionSteerEventVocabulary.appliedPhase)
+-	server.persistSessionProviderEventForContinuation(record.OwnerID, continuationID, sessionSteerEventVocabulary.appliedKind, payload)
+-}
+diff --git a/internal/daemon/steering_acceptance.go b/internal/daemon/steering_acceptance.go
+new file mode 100644
+index 0000000..577f470
+--- /dev/null
++++ b/internal/daemon/steering_acceptance.go
+@@ -0,0 +1,123 @@
++package daemon
++
++import (
++	"context"
++	"database/sql"
++	"encoding/json"
++	"errors"
++	"strings"
++
++	"pentest/internal/owner"
++	"pentest/internal/runtimeprofile"
++	"pentest/internal/steering"
++)
++
++type steeringReplayIdentity struct {
++	requestID                string
++	operatorMessage          string
++	clientSelectionIdentity  string
++	modelProviderID          string
++	model                    string
++	requestedReasoningEffort string
++}
++
++type steeringClientSelectionIdentity struct {
++	ModelProviderID          string `json:"model_provider_id"`
++	Model                    string `json:"model"`
++	RequestedReasoningEffort string `json:"requested_reasoning_effort"`
++}
++
++func canonicalSteeringClientSelectionIdentity(modelProviderID, model, requestedReasoningEffort string) string {
++	effort := strings.TrimSpace(requestedReasoningEffort)
++	if effort != "" {
++		if normalized, err := runtimeprofile.NormalizeReasoningEffort(effort); err == nil {
++			effort = string(normalized)
++		}
++	}
++	encoded, _ := json.Marshal(steeringClientSelectionIdentity{
++		ModelProviderID:          strings.TrimSpace(modelProviderID),
++		Model:                    strings.TrimSpace(model),
++		RequestedReasoningEffort: effort,
++	})
++	return string(encoded)
++}
++
++func steeringReplayIdentityFromAccept(input steering.AcceptRequest) steeringReplayIdentity {
++	operatorMessage := input.OperatorMessage
++	if strings.TrimSpace(operatorMessage) == "" {
++		operatorMessage = input.Message
++	}
++	return steeringReplayIdentity{
++		requestID:                input.RequestID,
++		operatorMessage:          operatorMessage,
++		clientSelectionIdentity:  input.ClientSelectionIdentity,
++		modelProviderID:          input.ModelProviderID,
++		model:                    input.Model,
++		requestedReasoningEffort: input.RequestedReasoningEffort,
++	}
++}
++
++func steeringConflictMessage(record *owner.SteeringRecord, identity steeringReplayIdentity) string {
++	recordedMessage := record.OperatorMessage
++	if strings.TrimSpace(recordedMessage) == "" {
++		recordedMessage = record.Message
++	}
++	if strings.TrimSpace(recordedMessage) != strings.TrimSpace(identity.operatorMessage) {
++		return "steer request id already belongs to a different message"
++	}
++	if record.ClientSelectionIdentity != "" {
++		if record.ClientSelectionIdentity != identity.clientSelectionIdentity {
++			return "steer request id already belongs to a different turn selection"
++		}
++		return ""
++	}
++	if value := strings.TrimSpace(identity.modelProviderID); value != "" && value != strings.TrimSpace(record.ModelProviderID) {
++		return "steer request id already belongs to a different turn selection"
++	}
++	if value := strings.TrimSpace(identity.model); value != "" && value != strings.TrimSpace(record.Model) {
++		return "steer request id already belongs to a different turn selection"
++	}
++	if value := strings.TrimSpace(identity.requestedReasoningEffort); value != "" && value != strings.TrimSpace(record.RequestedReasoningEffort) {
++		return "steer request id already belongs to a different turn selection"
++	}
++	return ""
++}
++
++type steeringRequestConflictError struct{ message string }
++
++func (err *steeringRequestConflictError) Error() string { return err.message }
++
++func (server *Server) findAcceptedSteeringReplayByIdentity(adapter *steeringAdapter, identity steeringReplayIdentity) (*owner.SteeringRecord, bool, error) {
++	record, err := server.steering.ByRequestID(adapter.kind, adapter.id, identity.requestID)
++	if errors.Is(err, steering.ErrNotFound) {
++		return nil, false, nil
++	}
++	if err != nil {
++		return nil, false, err
++	}
++	if conflict := steeringConflictMessage(record, identity); conflict != "" {
++		return nil, false, &steeringRequestConflictError{message: conflict}
++	}
++	return record, true, nil
++}
++
++func (server *Server) findAcceptedSteeringReplay(adapter *steeringAdapter, input steering.AcceptRequest) (*owner.SteeringRecord, bool, error) {
++	return server.findAcceptedSteeringReplayByIdentity(adapter, steeringReplayIdentityFromAccept(input))
++}
++func (server *Server) acceptSteeringOrReplay(ctx context.Context, adapter *steeringAdapter, input steering.AcceptRequest, project func(*sql.Tx) (string, error)) (*owner.SteeringRecord, bool, error) {
++	if record, replayed, err := server.findAcceptedSteeringReplay(adapter, input); err != nil || replayed {
++		return record, replayed, err
++	}
++	record, err := server.acceptSteeringDurably(ctx, adapter, input, project)
++	if !errors.Is(err, steering.ErrDuplicateRequest) {
++		return record, false, err
++	}
++	replayed, found, replayErr := server.findAcceptedSteeringReplay(adapter, input)
++	if replayErr != nil {
++		return nil, false, replayErr
++	}
++	if !found {
++		return nil, false, steering.ErrDuplicateRequest
++	}
++	return replayed, true, nil
++}
+diff --git a/internal/daemon/steering_projection.go b/internal/daemon/steering_projection.go
+new file mode 100644
+index 0000000..bd87b1e
+--- /dev/null
++++ b/internal/daemon/steering_projection.go
+@@ -0,0 +1,81 @@
++package daemon
++
++import (
++	"pentest/internal/owner"
++	"pentest/internal/session"
++	"pentest/internal/task"
++)
++
++func steeringOutcomeFromRecord(record *owner.SteeringRecord) string {
++	switch record.State {
++	case owner.SteeringApplied:
++		return "applied"
++	case owner.SteeringFailed:
++		return "failed"
++	case owner.SteeringActionRequired:
++		return "action_required"
++	default:
++		return "pending"
++	}
++}
++
++func projectTaskSteeringSettlement(server *Server, record owner.SteeringRecord, state owner.SteeringState, reason owner.SteeringFailureReason, message string) {
++	payload := task.EventPayload{
++		"request_id": record.RequestID, "session_id": record.SessionID, "mode": string(record.Mode),
++		"outcome": steeringOutcomeFromRecord(&record), "error_code": string(reason), "error": message,
++		"model_provider_id": record.ModelProviderID, "model": record.Model,
++		"requested_reasoning_effort": record.RequestedReasoningEffort,
++	}
++	phase := "steering_failed"
++	if state == owner.SteeringActionRequired {
++		phase = "steering_action_required"
++	}
++	payload["phase"] = phase
++	_, _ = server.tasks.AppendEvent(record.OwnerID, task.EventKindSteering, payload)
++}
++
++func projectSessionSteeringSettlement(server *Server, record owner.SteeringRecord, state owner.SteeringState, reason owner.SteeringFailureReason, message string) {
++	payload := session.EventPayload{
++		"request_id": record.RequestID, "session_id": record.SessionID, "mode": string(record.Mode),
++		"outcome": steeringOutcomeFromRecord(&record), "error_code": string(reason), "error": message,
++		"model_provider_id": record.ModelProviderID, "model": record.Model,
++		"requested_reasoning_effort": record.RequestedReasoningEffort,
++	}
++	phase := "steering_failed"
++	if state == owner.SteeringActionRequired {
++		phase = "steering_action_required"
++	}
++	payload["phase"] = phase
++	_, _ = server.sessions.AppendEvent(record.OwnerID, session.EventKindSteering, payload)
++}
++
++func appliedSteeringPayload(record owner.SteeringRecord, result map[string]any, phase string) task.EventPayload {
++	payload := make(task.EventPayload, len(result)+8)
++	for key, value := range result {
++		payload[key] = value
++	}
++	payload["request_id"] = record.RequestID
++	payload["session_id"] = record.SessionID
++	payload["mode"] = string(record.Mode)
++	payload["outcome"] = "applied"
++	payload["phase"] = phase
++	payload["model_provider_id"] = record.ModelProviderID
++	payload["model"] = record.Model
++	payload["requested_reasoning_effort"] = record.RequestedReasoningEffort
++	return payload
++}
++
++func projectTaskSteeringApplied(server *Server, record owner.SteeringRecord, continuationID string, result map[string]any) {
++	payload := appliedSteeringPayload(record, result, taskSteerEventVocabulary.appliedPhase)
++	payload["conversation_event_id"] = record.ConversationEventID
++	if continuationID != "" {
++		_, _ = server.tasks.AppendContinuationEvent(record.OwnerID, continuationID, taskSteerEventVocabulary.appliedKind, payload)
++		return
++	}
++	_, _ = server.tasks.AppendEvent(record.OwnerID, taskSteerEventVocabulary.appliedKind, payload)
++}
++
++func projectSessionSteeringApplied(server *Server, record owner.SteeringRecord, continuationID string, result map[string]any) {
++	payload := appliedSteeringPayload(record, result, sessionSteerEventVocabulary.appliedPhase)
++	server.persistSessionProviderEventForContinuation(record.OwnerID, continuationID, sessionSteerEventVocabulary.appliedKind, payload)
++}
+diff --git a/internal/daemon/steering_recovery.go b/internal/daemon/steering_recovery.go
+new file mode 100644
+index 0000000..687fb49
+--- /dev/null
++++ b/internal/daemon/steering_recovery.go
+@@ -0,0 +1,99 @@
++package daemon
++
++import (
++	"context"
++
++	"pentest/internal/owner"
++	"pentest/internal/session"
++	"pentest/internal/task"
++)
++
++func (server *Server) triggerAcceptedSteeringDispatch(adapter *steeringAdapter) {
++	pending, err := server.steering.OldestPending(adapter.kind, adapter.id)
++	if err != nil || pending == nil {
++		return
++	}
++	server.enqueueAcceptedSteeringDispatch(adapter)
++}
++func (server *Server) recoverAcceptedSteering(ctx context.Context) {
++	records, err := server.steering.NonTerminal()
++	if err != nil {
++		server.logger.Printf("Accepted Steering recovery: %v", err)
++		return
++	}
++	for _, record := range records {
++		if record.State == owner.SteeringDispatchStarted {
++			server.settleOwnerSteeringRecord(ctx, record, owner.SteeringActionRequired, owner.SteeringReasonDeliveryAmbiguous, "provider delivery outcome is unknown after daemon restart")
++			continue
++		}
++		if record.OwnerKind == owner.KindTask {
++			server.recoverTaskPendingSteering(ctx, record)
++			continue
++		}
++		server.recoverSessionPendingSteering(ctx, record)
++	}
++}
++
++func (server *Server) recoverTaskPendingSteering(ctx context.Context, record owner.SteeringRecord) {
++	found, err := server.tasks.Get(record.OwnerID)
++	if err != nil {
++		server.settleOwnerSteeringRecord(ctx, record, owner.SteeringFailed, owner.SteeringReasonOwnerStateChanged, "Task is no longer available for accepted steering")
++		return
++	}
++	switch {
++	case found.Status == task.StatusRunning || found.Status == task.StatusPaused:
++		if _, bound := server.providerSessions.get(record.OwnerID); bound {
++			server.enqueueAcceptedSteeringDispatch(taskSteeringAdapter(server, record.OwnerID, server.taskConclusionSettlementForID(record.OwnerID)))
++		}
++	case found.Status == task.StatusStopped:
++		server.settleOwnerSteeringRecord(ctx, record, owner.SteeringFailed, owner.SteeringReasonOwnerStopped, "Task was stopped before the accepted steering dispatched")
++	case found.Status == task.StatusFailed:
++		server.settleOwnerSteeringRecord(ctx, record, owner.SteeringFailed, owner.SteeringReasonOwnerRuntimeLost, "Task Runtime was lost before the accepted steering dispatched")
++	case found.Status == task.StatusCompleted:
++		server.settleOwnerSteeringRecord(ctx, record, owner.SteeringFailed, owner.SteeringReasonOwnerFinished, "Task finished before the accepted steering dispatched")
++	default:
++	}
++}
++
++func (server *Server) recoverSessionPendingSteering(ctx context.Context, record owner.SteeringRecord) {
++	found, err := server.sessions.Get(record.OwnerID)
++	if err != nil {
++		server.settleOwnerSteeringRecord(ctx, record, owner.SteeringFailed, owner.SteeringReasonOwnerStateChanged, "Session is no longer available for accepted steering")
++		return
++	}
++	switch {
++	case found.Lifecycle == session.LifecycleOpen:
++		if _, bound := server.sessionProviderSessions.get(record.OwnerID); bound {
++			server.enqueueAcceptedSteeringDispatch(sessionSteeringAdapter(server, record.OwnerID, server.sessionConclusionSettlementForID(record.OwnerID)))
++		}
++	default:
++		server.settleOwnerSteeringRecord(ctx, record, owner.SteeringFailed, owner.SteeringReasonOwnerArchived, "Session was archived before the accepted steering dispatched")
++	}
++}
++func (server *Server) settleOwnerSteeringRecord(ctx context.Context, record owner.SteeringRecord, state owner.SteeringState, reason owner.SteeringFailureReason, message string) {
++	adapter := server.steeringAdapterFor(record)
++	server.settleSteeringRecord(ctx, adapter, record, state, reason, message)
++}
++func (server *Server) taskConclusionSettlementForID(taskID string) providerControlSettlement {
++	return func(ctx context.Context, wait bool) (bool, error) {
++		found, err := server.tasks.Get(taskID)
++		if err != nil {
++			return false, err
++		}
++		if found.RunControls.BlackboardMode != task.BlackboardModeWorkingGraph {
++			return true, nil
++		}
++		return server.taskConclusionSettlement(found)(ctx, wait)
++	}
++}
++
++func (server *Server) sessionConclusionSettlementForID(sessionID string) providerControlSettlement {
++	return server.sessionWorkingGraphSettlement(sessionID, true)
++}
++
++func (server *Server) steeringAdapterFor(record owner.SteeringRecord) *steeringAdapter {
++	if record.OwnerKind == owner.KindTask {
++		return taskSteeringAdapter(server, record.OwnerID, server.taskConclusionSettlementForID(record.OwnerID))
++	}
++	return sessionSteeringAdapter(server, record.OwnerID, server.sessionConclusionSettlementForID(record.OwnerID))
++}
+diff --git a/internal/owner/steering.go b/internal/owner/steering.go
+index b6b54e2..96a21bb 100644
+--- a/internal/owner/steering.go
++++ b/internal/owner/steering.go
+@@ -48,7 +48,8 @@ const (
+ 	SteeringReasonProviderControlUnavailable SteeringFailureReason = "provider_control_unavailable"
+ 	// SteeringReasonOwnerStateChanged means the owner left the active state
+ 	// (stopped, failed, completed, archived) before the request could dispatch.
+-	SteeringReasonOwnerStateChanged SteeringFailureReason = "owner_state_changed"
++	SteeringReasonOwnerStateChanged           SteeringFailureReason = "owner_state_changed"
++	SteeringReasonRecoveryPreconditionChanged SteeringFailureReason = "recovery_precondition_changed"
+ 	// SteeringReasonContinuationUnavailable means no writable Runtime
+ 	// Continuation could be resolved for delivery.
+ 	SteeringReasonContinuationUnavailable SteeringFailureReason = "continuation_unavailable"
+@@ -98,6 +99,7 @@ const (
+ func ValidSteeringFailureReason(reason SteeringFailureReason) bool {
+ 	switch reason {
+ 	case SteeringReasonProviderControlUnavailable, SteeringReasonOwnerStateChanged,
++		SteeringReasonRecoveryPreconditionChanged,
+ 		SteeringReasonContinuationUnavailable, SteeringReasonProviderRejected,
+ 		SteeringReasonUnsupportedReasoningEffort, SteeringReasonSessionClosed,
+ 		SteeringReasonControlConflict, SteeringReasonDeliveryTimedOut,
+diff --git a/internal/task/runtime_control_read.go b/internal/task/runtime_control_read.go
+index 243c05a..3c0b213 100644
+--- a/internal/task/runtime_control_read.go
++++ b/internal/task/runtime_control_read.go
+@@ -25,21 +25,29 @@ func (s *Service) RuntimeControlEvents(taskID string) ([]Event, error) {
+ 
+ // LatestRuntimeConfig reads only the last captured Runtime configuration.
+ func (s *Service) LatestRuntimeConfig(taskID string) (*RuntimeConfigVersion, error) {
++	return scanRuntimeConfigVersion(s.db.QueryRow(`SELECT id,task_id,version,runtime_profile_id,config_json,created_at FROM task_runtime_config_versions WHERE task_id=? ORDER BY version DESC LIMIT 1`, taskID), "latest")
++}
++
++func (s *Service) RuntimeConfigVersion(taskID, versionID string) (*RuntimeConfigVersion, error) {
++	return scanRuntimeConfigVersion(s.db.QueryRow(`SELECT id,task_id,version,runtime_profile_id,config_json,created_at FROM task_runtime_config_versions WHERE task_id=? AND id=?`, taskID, versionID), "pinned")
++}
++
++func scanRuntimeConfigVersion(row *sql.Row, label string) (*RuntimeConfigVersion, error) {
+ 	var version RuntimeConfigVersion
+ 	var configJSON, createdAt string
+-	err := s.db.QueryRow(`SELECT id,task_id,version,runtime_profile_id,config_json,created_at FROM task_runtime_config_versions WHERE task_id=? ORDER BY version DESC LIMIT 1`, taskID).Scan(&version.ID, &version.TaskID, &version.Version, &version.RuntimeProfileID, &configJSON, &createdAt)
++	err := row.Scan(&version.ID, &version.TaskID, &version.Version, &version.RuntimeProfileID, &configJSON, &createdAt)
+ 	if errors.Is(err, sql.ErrNoRows) {
+ 		return nil, nil
+ 	}
+ 	if err != nil {
+-		return nil, fmt.Errorf("read latest Runtime configuration: %w", err)
++		return nil, fmt.Errorf("read %s Runtime configuration: %w", label, err)
+ 	}
+ 	if err := json.Unmarshal([]byte(configJSON), &version.Config); err != nil {
+-		return nil, fmt.Errorf("decode latest Runtime configuration: %w", err)
++		return nil, fmt.Errorf("decode %s Runtime configuration: %w", label, err)
+ 	}
+ 	version.CreatedAt, err = time.Parse(time.RFC3339Nano, createdAt)
+ 	if err != nil {
+-		return nil, fmt.Errorf("parse latest Runtime configuration time: %w", err)
++		return nil, fmt.Errorf("parse %s Runtime configuration time: %w", label, err)
+ 	}
+ 	return &version, nil
+ }
+@@ -48,17 +56,25 @@ func (s *Service) LatestRuntimeConfig(taskID string) (*RuntimeConfigVersion, err
+ // a usable turn selection. The whitespace set is Go unicode.White_Space, as used
+ // by strings.TrimSpace in the turn projection.
+ func (s *Service) LatestTurnSelectionEvent(taskID string) (*Event, error) {
++	return s.latestTurnSelectionEvent(taskID, "'conversation','steering'", "Runtime")
++}
++
++func (s *Service) LatestConversationTurnSelectionEvent(taskID string) (*Event, error) {
++	return s.latestTurnSelectionEvent(taskID, "'conversation'", "conversation Runtime")
++}
++
++func (s *Service) latestTurnSelectionEvent(taskID, kinds, label string) (*Event, error) {
+ 	const whitespace = "\t\n\v\f\r \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+ 	rows, err := s.db.Query(`WITH candidates AS (
+  SELECT *,
+  CASE WHEN json_type(payload_json,'$.model_provider_id')='text' THEN json_extract(payload_json,'$.model_provider_id') ELSE '' END AS provider,
+  CASE WHEN json_type(payload_json,'$.model')='text' THEN json_extract(payload_json,'$.model') ELSE '' END AS model,
+  COALESCE(NULLIF(CASE WHEN json_type(payload_json,'$.requested_reasoning_effort')='text' THEN json_extract(payload_json,'$.requested_reasoning_effort') ELSE '' END,''), CASE WHEN json_type(payload_json,'$.reasoning_effort')='text' THEN json_extract(payload_json,'$.reasoning_effort') ELSE '' END) AS effort
+- FROM task_events WHERE task_id=? AND kind IN ('conversation','steering'))
++ FROM task_events WHERE task_id=? AND kind IN (`+kinds+`))
+  SELECT id,task_id,continuation_id,attempt_node_id,seq,kind,payload_json,created_at FROM candidates
+  WHERE trim(provider,?)!='' OR trim(model,?)!='' OR (kind='conversation' AND trim(effort,?)!='') ORDER BY seq DESC LIMIT 1`, taskID, whitespace, whitespace, whitespace)
+ 	if err != nil {
+-		return nil, fmt.Errorf("read latest Runtime Turn Selection: %w", err)
++		return nil, fmt.Errorf("read latest %s Turn Selection: %w", label, err)
+ 	}
+ 	defer rows.Close()
+ 	events, err := scanEvents(rows)
+diff --git a/scripts/agent-text-baseline.tsv b/scripts/agent-text-baseline.tsv
+index 821fc75..a3cb04c 100644
+--- a/scripts/agent-text-baseline.tsv
++++ b/scripts/agent-text-baseline.tsv
+@@ -13,7 +13,7 @@
+ .claude/skills/playwright-cli/references/test-generation.md	16114
+ .claude/skills/playwright-cli/references/tracing.md	3440
+ .claude/skills/playwright-cli/references/video-recording.md	5387
+-.claude/skills/verify-accepted-steering/SKILL.md	6190
++.claude/skills/verify-accepted-steering/SKILL.md	6186
+ .claude/skills/verify-cyberpenda/SKILL.md	7802
+ .claude/skills/verify-cyberpenda/VERIFICATION.md	2974
+ .claude/skills/verify-cyberpenda/features/README.md	3600
+@@ -74,6 +74,7 @@ docs/adr/0040-commit-owner-navigation-without-a-react-transition.md	1254
+ docs/adr/0041-pi-steering-replaces-the-in-flight-turn.md	1892
+ docs/adr/0042-record-pi-native-recovery-coordinates-in-continuations.md	2448
+ docs/adr/0043-interrupt-live-busy-hosted-runtimes-without-progress.md	2405
++docs/adr/0044-opt-in-no-progress-runtime-recovery.md	4254
+ docs/agents/async-tests.md	2836
+ docs/agents/issue-tracker.md	3863
+ docs/platform-engines.md	3827
+diff --git a/scripts/comment-baseline.tsv b/scripts/comment-baseline.tsv
+index bfeef36..c0743c9 100644
+--- a/scripts/comment-baseline.tsv
++++ b/scripts/comment-baseline.tsv
+@@ -192,7 +192,7 @@ internal/daemon/session_test.go	2
+ internal/daemon/spa.go	5
+ internal/daemon/steer_executor.go	41
+ internal/daemon/steer_executor_turn_kind_test.go	3
+-internal/daemon/steering.go	82
++internal/daemon/steering.go	56
+ internal/daemon/task_attachments.go	35
+ internal/daemon/task_handlers.go	14
+ internal/daemon/task_helpers_test.go	5
