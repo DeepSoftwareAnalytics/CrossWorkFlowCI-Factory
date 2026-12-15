@@ -344,7 +344,7 @@ def run_once():
     act236, pready236, punst236 = remote_load()
     ready_cands, unstaged_cands = local_candidates_split(local_act)
 
-    keep_ready = max(16, 24 - len(local_act))
+    keep_ready = 2 if len(local_act) >= 10 else max(4, 12 - len(local_act))
     idle_ready = max(0, (SLOTS_236 + 6) - act236 - pready236)
     room_ready = max(0, len(ready_cands) - keep_ready)
     n_ready = min(idle_ready, room_ready, MAX_READY_PER_CYCLE)
