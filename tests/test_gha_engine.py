@@ -4470,6 +4470,26 @@ jobs:
             (bdir / "wrong" / "pyproject.toml").write_text('[project]\ndependencies = ["torch==2.6.0", "numpy"]\n')
             self.assertTrue(packager._has_heavy_ml_deps(bdir))
 
+    def test_v1054_historical_test_suite_size_counter(self) -> None:
+        import gzip
+        from cwci import auditor, gha_packager
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            row = {"repository": "acme/big", "wrong": "a" * 40, "right": "b" * 40}
+            logs = root / "harvest" / "pairs" / "acme__big" / f"{'a' * 40}_{'b' * 40}_1" / "job-logs"
+            logs.mkdir(parents=True)
+            with patch.object(auditor, "ROOT", root):
+                self.assertEqual(gha_packager.historical_failing_job_test_count(row), 0)
+                with gzip.open(logs / "1.log.gz", "wt") as fh:
+                    fh.write("Z ===== 487 failed, 13,415 passed, 42 skipped in 1610.42s =====\n")
+                self.assertEqual(gha_packager.historical_failing_job_test_count(row), 13902)
+                with gzip.open(logs / "1.log.gz", "wt") as fh:
+                    fh.write("test result: FAILED. 739 passed; 1 failed; 1 ignored\n"
+                             "test result: ok. 60 passed; 0 failed; 0 ignored\n"
+                             "Tests:       2 failed, 118 passed, 120 total\n")
+                self.assertEqual(gha_packager.historical_failing_job_test_count(row), 800)
+                self.assertEqual(gha_packager.historical_failing_job_test_count({"repository": "x/y"}), 0)
+
     def test_v1052_offline_env_pipefail_and_early_stop_and_empty_yaml(self) -> None:
         import subprocess
         from cwci import compiler, gha_packager

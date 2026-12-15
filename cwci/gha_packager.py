@@ -11164,6 +11164,43 @@ def _filter_infeasible_optional_siblings(
     )
 
 
+_HIST_PASSFAIL_RE = re.compile(r"(?:(\d[\d,]*) failed[, ]+)?(\d[\d,]*) passed")
+_HIST_JEST_TOTAL_RE = re.compile(r"Tests:.*?(\d[\d,]*) total")
+_HIST_CARGO_RE = re.compile(r"test result: \w+\. (\d+) passed; (\d+) failed")
+_HIST_GO_RE = re.compile(r"--- (?:PASS|FAIL):")
+
+
+def historical_failing_job_test_count(row: dict[str, Any]) -> int:
+    """Largest test-suite size reported by the harvested historical failing job logs of this pair.
+
+    Reads `<state>/harvest/pairs/<slug>/<wrong>_<right>*/job-logs/*.log.gz` (full GitHub job logs
+    captured at mining time). Returns 0 when no logs or no recognizable test summary exist.
+    """
+    import gzip
+    repo = str(row.get("repository") or "")
+    wrong = str(row.get("wrong") or "")
+    right = str(row.get("right") or "")
+    if not (repo and wrong and right):
+        return 0
+    pairs_root = auditor.ROOT / "harvest" / "pairs" / repo.replace("/", "__", 1)
+    best = 0
+    for pdir in pairs_root.glob(f"{wrong}_{right}*"):
+        for lg in (pdir / "job-logs").glob("*.log.gz"):
+            try:
+                with gzip.open(lg, "rt", errors="ignore") as fh:
+                    text = fh.read()
+            except Exception:
+                continue
+            num = lambda s: int(s.replace(",", ""))
+            for m in _HIST_PASSFAIL_RE.finditer(text):
+                best = max(best, num(m.group(2)) + (num(m.group(1)) if m.group(1) else 0))
+            for m in _HIST_JEST_TOTAL_RE.finditer(text):
+                best = max(best, num(m.group(1)))
+            cargo = sum(int(a) + int(b) for a, b in _HIST_CARGO_RE.findall(text))
+            best = max(best, cargo, len(_HIST_GO_RE.findall(text)))
+    return best
+
+
 def build_gha_image(
     row: dict[str, Any],
     dest: Path,
@@ -11714,6 +11751,26 @@ def build_gha_image(
                 pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
                 recipe="gha-runner", state="filtered_out", gha_prefiltered_v6=True,
                 reason=f"final_commit_test_only_fix: right_sha {str(row.get('right') or '')[:8]} modifies zero core business source files",
+                updated=time.time(),
+            )
+            save(receipt, out)
+            return out
+
+    # Pre-build Historical Test-Suite Size Gate (v1054, plan 4): measured on 321 evaluated tasks, failing jobs whose
+    # historical log reports >3000 tests convert ~3x worse (92% of such evaluations end in oracle_unexpected_reward /
+    # nop_offline_env_error / nop_unexpected_reward) because a handful of environment-coupled tests in a huge suite
+    # can never all go green offline. Reject them BEFORE docker build (v2-consistent: select, never cherry-pick tests).
+    _ts_cap = int(_early_policy.get("max_historical_test_count", os.environ.get("CWCI_MAX_HISTORICAL_TEST_COUNT", "3000")) or 0)
+    if _ts_cap > 0 and not _has_local_image_repair:
+        try:
+            _hist_tc = historical_failing_job_test_count(row)
+        except Exception:
+            _hist_tc = 0
+        if _hist_tc > _ts_cap:
+            out = dict(
+                pair=key, fingerprint=fingerprint, compiler=compiler_version, trees=src["trees"],
+                recipe="gha-runner", state="filtered_out", gha_prefiltered_v6=True,
+                reason=f"prebuild_historical_test_suite_too_large ({_hist_tc} tests > {_ts_cap})",
                 updated=time.time(),
             )
             save(receipt, out)
