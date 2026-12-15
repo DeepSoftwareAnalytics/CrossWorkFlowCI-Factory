@@ -1,0 +1,647 @@
+diff --git a/docs/moq/announce_discover.mdx b/docs/moq/announce_discover.mdx
+index 02f0cc5..1550462 100644
+--- a/docs/moq/announce_discover.mdx
++++ b/docs/moq/announce_discover.mdx
+@@ -53,5 +53,5 @@ for {
+ <Note>
+ **Note: Loop Avoidance**
+ 
+-When `AcceptAnnounce` is called, the `TrackMux`'s hop ID is automatically sent as `ExcludeHop` in the ANNOUNCE_REQUEST message. This prevents announcement loops in relay topologies. See [Relay — Hop ID and Loop Avoidance](/moq/relay#hop-id-and-loop-avoidance) for details.
++A `TrackMux` with a hop ID declares it in the session's SETUP (the Hop parameter). The peer never advertises a path through that hop, and an announcement that loops back through it anyway is discarded on arrival. This prevents announcement loops in relay topologies. See [Relay — Hop ID and Loop Avoidance](/moq/relay#hop-id-and-loop-avoidance) for details.
+ </Note>
+diff --git a/docs/moq/relay.mdx b/docs/moq/relay.mdx
+index 42224a4..5261ea3 100644
+--- a/docs/moq/relay.mdx
++++ b/docs/moq/relay.mdx
+@@ -94,7 +94,7 @@ Relay nodes MUST use a unique non-zero hop ID to enable loop avoidance. When cre
+     fmt.Printf("Relay HopID: %d\n", mux.HopID())
+ ```
+ 
+-When the mux accepts an announce interest (`AcceptAnnounce`), it automatically sends an `ExcludeHop` with the mux's hop ID to prevent announcement loops. Each `Announcement` carries a list of hop IDs it has traversed, accessible via `Announcement.HopIDs`.
++The mux declares its hop ID in the session's SETUP (the Hop parameter), so the peer never advertises a path through it, and `AcceptAnnounce` discards any announcement that loops back through it anyway. Each `Announcement` carries a list of hop IDs it has traversed, accessible via `Announcement.HopIDs`.
+ 
+ ```go
+     ann, err := ar.ReceiveAnnouncement(ctx)
+diff --git a/docs/moq/server.mdx b/docs/moq/server.mdx
+index 36b7d52..32f9783 100644
+--- a/docs/moq/server.mdx
++++ b/docs/moq/server.mdx
+@@ -5,7 +5,7 @@ title: "Server"
+ `moqt.Server` manages server-side operations for the MoQ protocol. It listens for incoming QUIC connections, dispatches them based on ALPN negotiation, and manages their lifecycle.
+ 
+ The server uses ALPN (Application-Layer Protocol Negotiation) to determine the transport:
+-- `moq-lite-05` (`moqt.NextProtoMOQ`) — Native QUIC, dispatched to `Server.Handler`
++- `moq-lite-06` (`moqt.NextProtoMOQ`) — Native QUIC, dispatched to `Server.Handler`
+ - `h3` (`moqt.NextProtoH3`) — WebTransport via HTTP/3, dispatched to `Server.WebTransportServer`
+ 
+ <Accordion title="Overview">
+@@ -127,13 +127,13 @@ type WebTransportServer interface {
+ `ServeQUICConn` detects the negotiated ALPN protocol and dispatches the connection accordingly:
+ 
+ ```go
+-    // Native QUIC (moq-lite-05) → Server.Handler.ServeMOQ(sess)
++    // Native QUIC (moq-lite-06) → Server.Handler.ServeMOQ(sess)
+     // HTTP/3 (h3)               → Server.WebTransportServer.ServeQUICConn(conn)
+ ```
+ 
+ ### Native QUIC Handler
+ 
+-For native QUIC connections (ALPN `moq-lite-05`), the `Handler` field receives a `*moqt.Session` directly:
++For native QUIC connections (ALPN `moq-lite-06`), the `Handler` field receives a `*moqt.Session` directly:
+ 
+ ```go
+ type Handler interface {
+@@ -212,7 +212,7 @@ WebTransport does not work in every browser: on WebKit, which is every browser o
+ 
+ - **Set `CheckOrigin`.** Browsers do not apply CORS to WebSocket, so this is the only origin check. Without it only same-origin requests are accepted.
+ - **`Server` ties the sessions to a `moqt.Server`:** its `Shutdown` (GOAWAY) and `Close` reach them, its `ConnContext` derives their context from the upgrade request's, and its `QUICConfig` configures them: stream limits, receive windows, keep-alive, and idle and handshake timeouts are set once for every transport.
+-- **The subprotocol is the version negotiation.** A client offers `moqt.NextProtoQMux` (`qmux-02.moq-lite-05`); a request that does not is refused with 400.
++- **The subprotocol is the version negotiation.** A client offers `moqt.NextProtoQMux` (`qmux-02.moq-lite-06`); a request that does not is refused with 400.
+ - **Serve it on the TCP port of the same number as the QUIC listener.** `@qumo/moq` dials `wss:` at the host and port of the `https:` URL it was given, so one URL then reaches the server over either transport.
+ - A session behaves as a WebTransport one: the request URI is its path. Everything shares one TCP connection, so a lost segment delays every stream, and there are no unreliable datagrams.
+ 
+diff --git a/docs/moq/session.mdx b/docs/moq/session.mdx
+index 364e80e..606fa9a 100644
+--- a/docs/moq/session.mdx
++++ b/docs/moq/session.mdx
+@@ -85,7 +85,7 @@ After a session is established, you can retrieve connection metadata via `Connec
+ 
+ ```go
+     state := sess.ConnectionState()
+-    fmt.Println("Protocol version:", state.Version) // e.g., "moq-lite-05"
++    fmt.Println("Protocol version:", state.Version) // e.g., "moq-lite-06"
+     fmt.Println("TLS state:", state.TLS)
+ ```
+ 
+@@ -93,7 +93,7 @@ The `ConnectionState` struct contains:
+ 
+ | Field     | Type                      | Description                                 |
+ |-----------|---------------------------|---------------------------------------------|
+-| `Version` | `string`                  | The negotiated MOQ protocol version (e.g., `"moq-lite-05"`) |
++| `Version` | `string`                  | The negotiated MOQ protocol version (e.g., `"moq-lite-06"`) |
+ | `TLS`     | `*tls.ConnectionState`     | TLS connection state when available          |
+ 
+ ## Connection Statistics
+diff --git a/moq-web/src/announce_stream.ts b/moq-web/src/announce_stream.ts
+index 7b1cde4..ec829af 100644
+--- a/moq-web/src/announce_stream.ts
++++ b/moq-web/src/announce_stream.ts
+@@ -8,7 +8,6 @@ import {
+ 	AnnounceStartMessage,
+ 	AnnounceUpdateMessage,
+ 	DEFAULT_COST,
+-	duplicateHopID,
+ 	MessageDecodeError,
+ 	readVarint,
+ 	writeVarint,
+@@ -212,12 +211,20 @@ export class AnnouncementWriter {
+ 		);
+ 	}
+ 
+-	// Writes an announcement: its Type tag, then its length-prefixed body.
+-	async #send(msg: AnnounceMessage): Promise<Error | undefined> {
+-		const [, typeErr] = await writeVarint(this.#stream.writable, msg.type);
+-		if (typeErr) return typeErr;
+-		return msg.encode(this.#stream.writable);
++	// Writes an announcement: its Type tag, then its length-prefixed body. The
++	// two writes are separate awaits, and a route's end (#ended) sends
++	// concurrently with send(), so writes are chained: another message's bytes
++	// must never land between one message's tag and body.
++	#send(msg: AnnounceMessage): Promise<Error | undefined> {
++		const result = this.#sendChain.then(async () => {
++			const [, typeErr] = await writeVarint(this.#stream.writable, msg.type);
++			if (typeErr) return typeErr;
++			return msg.encode(this.#stream.writable);
++		});
++		this.#sendChain = result.catch(() => {});
++		return result;
+ 	}
++	#sendChain: Promise<unknown> = Promise.resolve();
+ 
+ 	// Watches the announcement active advertises, re-advertising or ending the
+ 	// route when it ends.
+@@ -278,6 +285,13 @@ export class AnnouncementWriter {
+ 					`[AnnouncementWriter] announcement to end for path ${this.prefix}${sfx} is not active`,
+ 				);
+ 			}
++			// A standby that ended only leaves the fallback list; the route
++			// keeps advertising the announcement behind it.
++			const i = active.standby.indexOf(announcement);
++			if (i !== -1) {
++				active.standby.splice(i, 1);
++				return undefined;
++			}
+ 			// End the announcement the route advertises; its watch sends the
+ 			// ANNOUNCE_UPDATE or ANNOUNCE_END.
+ 			active.announcement.end();
+@@ -295,7 +309,10 @@ export class AnnouncementWriter {
+ 			// A second ANNOUNCE_START for an advertised route would be a
+ 			// protocol violation: move it to the newer announcement in place,
+ 			// keeping the older one to fall back on while it lasts.
++			// Ended standbys are dropped here, so a long-lived route that is
++			// re-announced over and over does not collect them.
+ 			const prev = active.announcement;
++			active.standby = active.standby.filter((s) => s.isActive());
+ 			if (prev.isActive()) {
+ 				active.standby.push(prev);
+ 			}
+@@ -378,6 +395,25 @@ export interface AnnouncementReaderOptions {
+ 	onProtocolViolation?: (reason: string) => void;
+ }
+ 
++// The stream ending inside a message whose Type tag has been read is a
++// message cut short, which is malformed (as Go's reader treats it), not the
++// stream ending between messages.
++function truncated(err: Error): Error {
++	return err instanceof EOFError ? new MessageDecodeError("truncated announcement") : err;
++}
++
++/**
++ * Returns the first non-zero Hop ID that appears twice in `ids`, or undefined.
++ * A repeat is a protocol violation; repeated zeros are legal, since 0
++ * identifies nothing (moq-lite-06 §7.6).
++ */
++function duplicateHopID(ids: readonly number[]): number | undefined {
++	for (const [i, id] of ids.entries()) {
++		if (id !== 0 && ids.indexOf(id, i + 1) !== -1) return id;
++	}
++	return undefined;
++}
++
+ /** Raised for an Announce Stream message that breaks moq-lite-06 §5.1.1. */
+ export class AnnounceViolation extends Error {
+ 	constructor(message: string) {
+@@ -483,7 +519,7 @@ export class AnnouncementReader {
+ 			case AnnounceMessageTypes.Start: {
+ 				const msg = new AnnounceStartMessage();
+ 				const err = await msg.decode(this.#stream.readable);
+-				if (err) return err;
++				if (err) return truncated(err);
+ 				const route = await this.#received(msg.hopIDs, msg.warmCost, msg.coldCost);
+ 				if (route instanceof Error) return route;
+ 				return this.#start(msg.suffix, route);
+@@ -491,13 +527,13 @@ export class AnnouncementReader {
+ 			case AnnounceMessageTypes.End: {
+ 				const msg = new AnnounceEndMessage();
+ 				const err = await msg.decode(this.#stream.readable);
+-				if (err) return err;
++				if (err) return truncated(err);
+ 				return this.#retract(msg.announceId);
+ 			}
+ 			case AnnounceMessageTypes.Update: {
+ 				const msg = new AnnounceUpdateMessage();
+ 				const err = await msg.decode(this.#stream.readable);
+-				if (err) return err;
++				if (err) return truncated(err);
+ 				const route = await this.#received(msg.hopIDs, msg.warmCost, msg.coldCost);
+ 				if (route instanceof Error) return route;
+ 				return this.#update(msg.announceId, route);
+diff --git a/moq-web/src/draft06_test.ts b/moq-web/src/draft06_test.ts
+index d9b2959..4eb7650 100644
+--- a/moq-web/src/draft06_test.ts
++++ b/moq-web/src/draft06_test.ts
+@@ -14,7 +14,6 @@ import {
+ 	FetchMessage,
+ 	GoawayMessage,
+ 	GroupMessage,
+-	MAX_NEW_SESSION_URI_LEN,
+ 	NewSessionURITooLongError,
+ 	readVarint,
+ 	SetupMessage,
+@@ -130,9 +129,12 @@ Deno.test("draft-06 wire: new fields round-trip", async (t) => {
+ 	}
+ });
+ 
++// The GOAWAY New Session URI cap moq-lite-06 sets (§7.18), matching moq-transport.
++const uriLimit = 8192;
++
+ Deno.test("draft-06 GOAWAY URI limit", async (t) => {
+ 	await t.step("encode refuses an over-long URI", async () => {
+-		const gm = new GoawayMessage({ newSessionURI: "a".repeat(MAX_NEW_SESSION_URI_LEN + 1) });
++		const gm = new GoawayMessage({ newSessionURI: "a".repeat(uriLimit + 1) });
+ 
+ 		const err = await gm.encode(Buffer.make(16));
+ 
+@@ -140,20 +142,20 @@ Deno.test("draft-06 GOAWAY URI limit", async (t) => {
+ 	});
+ 
+ 	await t.step("a URI at the limit round-trips", async () => {
+-		const gm = new GoawayMessage({ newSessionURI: "a".repeat(MAX_NEW_SESSION_URI_LEN) });
+-		const buf = Buffer.make(MAX_NEW_SESSION_URI_LEN + 16);
++		const gm = new GoawayMessage({ newSessionURI: "a".repeat(uriLimit) });
++		const buf = Buffer.make(uriLimit + 16);
+ 		await gm.encode(buf);
+ 		const decoded = new GoawayMessage();
+ 
+ 		const err = await decoded.decode(buf);
+ 
+ 		assertEquals(err, undefined);
+-		assertEquals(decoded.newSessionURI.length, MAX_NEW_SESSION_URI_LEN);
++		assertEquals(decoded.newSessionURI.length, uriLimit);
+ 	});
+ 
+ 	await t.step("decode refuses an over-long URI from its length", async () => {
+ 		const buf = Buffer.make(16);
+-		await writeVarint(buf, MAX_NEW_SESSION_URI_LEN + 100);
++		await writeVarint(buf, uriLimit + 100);
+ 
+ 		const err = await new GoawayMessage().decode(buf);
+ 
+diff --git a/moq-web/src/internal/message/announce.ts b/moq-web/src/internal/message/announce.ts
+index 8c11034..ca00f44 100644
+--- a/moq-web/src/internal/message/announce.ts
++++ b/moq-web/src/internal/message/announce.ts
+@@ -19,17 +19,6 @@ export const AnnounceMessageTypes = {
+ 	Update: 0x2,
+ } as const;
+ 
+-/**
+- * Returns the first non-zero Hop ID that appears twice in `ids`, or undefined.
+- * Repeated zeros are legal: 0 identifies nothing (moq-lite-06 §7.6).
+- */
+-export function duplicateHopID(ids: readonly number[]): number | undefined {
+-	for (const [i, id] of ids.entries()) {
+-		if (id !== 0 && ids.indexOf(id, i + 1) !== -1) return id;
+-	}
+-	return undefined;
+-}
+-
+ /**
+  * Reads a length-prefixed body and parses it with `parse`, which reads fields
+  * through the strict {@link MessageDecoder} methods. A body that does not
+diff --git a/moq-web/src/internal/message/announce_test.ts b/moq-web/src/internal/message/announce_test.ts
+index b75b9ad..324833d 100644
+--- a/moq-web/src/internal/message/announce_test.ts
++++ b/moq-web/src/internal/message/announce_test.ts
+@@ -5,7 +5,6 @@ import {
+ 	AnnounceMessageTypes,
+ 	AnnounceStartMessage,
+ 	AnnounceUpdateMessage,
+-	duplicateHopID,
+ } from "./announce.ts";
+ import type { AnnounceMessage } from "./announce.ts";
+ import { MessageDecodeError } from "./message.ts";
+@@ -113,18 +112,3 @@ Deno.test("a malformed announcement body is a MessageDecodeError", async (t) =>
+ 		});
+ 	}
+ });
+-
+-Deno.test("duplicateHopID", async (t) => {
+-	const cases: { name: string; ids: number[]; want: number | undefined }[] = [
+-		{ name: "empty list", ids: [], want: undefined },
+-		{ name: "distinct IDs", ids: [1, 2, 3], want: undefined },
+-		{ name: "repeated zeros are legal", ids: [0, 5, 0], want: undefined },
+-		{ name: "repeated non-zero ID", ids: [5, 0, 5], want: 5 },
+-		{ name: "first repeated ID wins", ids: [2, 3, 3, 2], want: 2 },
+-	];
+-	for (const c of cases) {
+-		await t.step(c.name, () => {
+-			assertEquals(duplicateHopID(c.ids), c.want);
+-		});
+-	}
+-});
+diff --git a/moq-web/src/internal/message/goaway.ts b/moq-web/src/internal/message/goaway.ts
+index 107e341..6fec4b4 100644
+--- a/moq-web/src/internal/message/goaway.ts
++++ b/moq-web/src/internal/message/goaway.ts
+@@ -3,7 +3,7 @@ import { MessageDecoder, MessageEncoder, readFull, readVarint } from "./message.
+ import { varintLen } from "../webtransport/len.ts";
+ 
+ /** The longest GOAWAY New Session URI, in bytes (moq-lite-06 §7.18). */
+-export const MAX_NEW_SESSION_URI_LEN = 8192;
++const MAX_NEW_SESSION_URI_LEN = 8192;
+ 
+ /** Raised for a GOAWAY New Session URI longer than {@link MAX_NEW_SESSION_URI_LEN}. */
+ export class NewSessionURITooLongError extends Error {
+diff --git a/moq-web/src/internal/message/message_benchmark.ts b/moq-web/src/internal/message/message_benchmark.ts
+index a072123..f602748 100644
+--- a/moq-web/src/internal/message/message_benchmark.ts
++++ b/moq-web/src/internal/message/message_benchmark.ts
+@@ -224,10 +224,9 @@ const LONG_PATH = "/" + "segment/".repeat(16) + "track.mp4";
+ 		broadcastPath: SHORT_PATH,
+ 		trackName: "camera-hd",
+ 		subscriberPriority: 5,
+-		subscriberOrdered: 1,
+ 		subscriberMaxAge: 100,
+-		startGroup: 0,
+-		endGroup: 1000,
++		groupStart: 0,
++		groupEnd: 1000,
+ 	};
+ 	const w = new BufWriter(128);
+ 	const msg = new SubscribeMessage(init);
+diff --git a/moq-web/src/track_writer.ts b/moq-web/src/track_writer.ts
+index 381585e..07db16a 100644
+--- a/moq-web/src/track_writer.ts
++++ b/moq-web/src/track_writer.ts
+@@ -345,7 +345,14 @@ export class TrackWriter {
+ 		// used will be produced: SUBSCRIBE_END's Group is exclusive. When no
+ 		// group was used it is 0, and without a preceding SUBSCRIBE_OK it says
+ 		// the track ended with no matching groups.
+-		const end = this.#groupCount === 0 && !this.#usedZero ? 0 : this.#groupCount + 1;
++		let end = this.#groupCount === 0 && !this.#usedZero ? 0 : this.#groupCount + 1;
++		// A sequence past endGroup was refused (GroupOutOfRangeError) and never
++		// sent. Naming it would leave the subscriber waiting for groups that
++		// cannot arrive, so the range ends right after endGroup.
++		const endGroup = this.config.endGroup;
++		if (endGroup !== 0 && end > endGroup + 1) {
++			end = endGroup + 1;
++		}
+ 		await this.#subscribeStream.writeEnd(end);
+ 
+ 		await this.#subscribeStream.close();
+diff --git a/moqt/announce_reader_test.go b/moqt/announce_reader_test.go
+index f953382..0c9edaf 100644
+--- a/moqt/announce_reader_test.go
++++ b/moqt/announce_reader_test.go
+@@ -518,3 +518,27 @@ func TestAnnouncementReader_RouteOutsideScopeIsKeptLive(t *testing.T) {
+ 	assert.Equal(t, BroadcastPath("/room/1/alice"), receiveN(t, ar, 1)[0].BroadcastPath())
+ 	assert.Empty(t, violations.wait(20*time.Millisecond))
+ }
++
++func TestCheckHopIDs(t *testing.T) {
++	tests := map[string]struct {
++		ids     []uint64
++		wantErr error
++	}{
++		"empty":                  {ids: nil},
++		"distinct":               {ids: []uint64{1, 2, 3}},
++		"repeated zeros":         {ids: []uint64{0, 4, 0, 0}},
++		"repeated non-zero":      {ids: []uint64{5, 6, 5}, wantErr: errDuplicateHopID},
++		"adjacent repeated hops": {ids: []uint64{0, 8, 8}, wantErr: errDuplicateHopID},
++	}
++
++	for name, tc := range tests {
++		t.Run(name, func(t *testing.T) {
++			err := checkHopIDs(tc.ids)
++			if tc.wantErr != nil {
++				assert.ErrorIs(t, err, tc.wantErr)
++				return
++			}
++			assert.NoError(t, err)
++		})
++	}
++}
+diff --git a/moqt/announcement_reader.go b/moqt/announcement_reader.go
+index f1d84aa..a401c3c 100644
+--- a/moqt/announcement_reader.go
++++ b/moqt/announcement_reader.go
+@@ -208,11 +208,31 @@ func (ar *AnnouncementReader) run() {
+ 	}
+ }
+ 
++// errDuplicateHopID reports a Hop ID list that names one non-zero Hop ID
++// twice, a protocol violation (moq-lite-06 §7.6). Repeated zeros are legal:
++// 0 identifies nothing.
++var errDuplicateHopID = errors.New("duplicate non-zero hop id")
++
++// checkHopIDs returns errDuplicateHopID when a non-zero Hop ID appears twice
++// in ids. Lists are short, so a quadratic scan beats a set and allocates
++// nothing.
++func checkHopIDs(ids []uint64) error {
++	for i, id := range ids {
++		if id == 0 {
++			continue
++		}
++		if slices.Contains(ids[i+1:], id) {
++			return errDuplicateHopID
++		}
++	}
++	return nil
++}
++
+ // receivedRoute reconstructs an advertisement's routing metadata: its Hop ID
+ // list plus the peer's implicit ANNOUNCE_OK Hop ID, and both route costs plus
+ // the cost the peer declared for its link, saturating at the varint ceiling.
+ func receivedRoute(hopIDs []uint64, peerHopID, warm, cold, peerCost uint64) (announceRoute, error) {
+-	if err := message.CheckHopIDs(hopIDs); err != nil {
++	if err := checkHopIDs(hopIDs); err != nil {
+ 		return announceRoute{}, fmt.Errorf("%w: %w", errAnnounceViolation, err)
+ 	}
+ 	return announceRoute{
+diff --git a/moqt/announcement_writer.go b/moqt/announcement_writer.go
+index cbdff7b..a08a7b1 100644
+--- a/moqt/announcement_writer.go
++++ b/moqt/announcement_writer.go
+@@ -356,6 +356,9 @@ func (aw *AnnouncementWriter) SendAnnouncement(announcement *Announcement) error
+ 		if active.stop != nil {
+ 			active.stop()
+ 		}
++		// Ended standbys are dropped here, so a long-lived route that is
++		// re-announced over and over does not collect them.
++		active.standby = slices.DeleteFunc(active.standby, func(s *Announcement) bool { return !s.IsActive() })
+ 		if prev := active.announcement; prev.IsActive() {
+ 			active.standby = append(active.standby, prev)
+ 		}
+diff --git a/moqt/group_writer.go b/moqt/group_writer.go
+index ff15c14..dd2dde8 100644
+--- a/moqt/group_writer.go
++++ b/moqt/group_writer.go
+@@ -102,12 +102,14 @@ func (sgs *GroupWriter) CancelWrite(code GroupErrorCode) {
+ // Close closes the group stream gracefully.
+ func (sgs *GroupWriter) Close() error {
+ 	err := sgs.stream.Close()
++	// The stream has ended either way: release it even when Close failed, or
++	// the group's Max Age tracking would hold it as open, keeping every later
++	// closed group from being pruned.
++	sgs.release()
+ 	if err != nil {
+ 		return Cause(sgs.ctx)
+ 	}
+ 
+-	sgs.release()
+-
+ 	return nil
+ }
+ 
+diff --git a/moqt/internal/message/announce.go b/moqt/internal/message/announce.go
+index a2de9cd..a7016f8 100644
+--- a/moqt/internal/message/announce.go
++++ b/moqt/internal/message/announce.go
+@@ -1,31 +1,19 @@
+ package message
+ 
+ import (
+-	"errors"
+ 	"io"
+ )
+ 
+ // Type tags for the announcements a publisher sends on the Announce Stream
+ // after ANNOUNCE_OK (moq-lite-06 §7.6–7.8). Each message's Encode writes its
+-// own tag; its Decode expects the caller to have consumed it (see
+-// ReadMessageType).
++// own tag; its Decode expects the caller to have consumed it with
++// ReadMessageType.
+ const (
+ 	MessageTypeAnnounceStart  uint64 = 0x0
+ 	MessageTypeAnnounceEnd    uint64 = 0x1
+ 	MessageTypeAnnounceUpdate uint64 = 0x2
+ )
+ 
+-// ErrDuplicateHopID is returned for a Hop ID list that names one non-zero Hop
+-// ID twice. Repeated zeros are legal: 0 identifies nothing.
+-var ErrDuplicateHopID = errors.New("duplicate non-zero hop id")
+-
+-// ReadMessageType reads the varint Type tag that precedes a typed message on
+-// the Announce and Subscribe streams. A tag is a varint like a message
+-// length, so it shares that reader and its allocation-free fast path.
+-func ReadMessageType(r io.Reader) (uint64, error) {
+-	return ReadMessageLength(r)
+-}
+-
+ // AnnounceStartMessage advertises a route: a claim that paths under a prefix
+ // can be served. Each one implicitly assigns the next Announce ID on the
+ // stream. Only the suffix after the requested prefix is carried; an empty
+@@ -224,23 +212,6 @@ func (am *AnnounceUpdateMessage) Decode(src io.Reader) error {
+ 	return nil
+ }
+ 
+-// CheckHopIDs returns ErrDuplicateHopID when a non-zero Hop ID appears twice
+-// in ids (moq-lite-06 §7.6). Lists are short, so a quadratic scan beats a set
+-// and allocates nothing.
+-func CheckHopIDs(ids []uint64) error {
+-	for i, id := range ids {
+-		if id == 0 {
+-			continue
+-		}
+-		for _, other := range ids[i+1:] {
+-			if other == id {
+-				return ErrDuplicateHopID
+-			}
+-		}
+-	}
+-	return nil
+-}
+-
+ func hopListLen(ids []uint64) int {
+ 	l := VarintLen(uint64(len(ids)))
+ 	for _, id := range ids {
+diff --git a/moqt/internal/message/announce_test.go b/moqt/internal/message/announce_test.go
+index 797f6d7..33d2b9f 100644
+--- a/moqt/internal/message/announce_test.go
++++ b/moqt/internal/message/announce_test.go
+@@ -98,27 +98,3 @@ func TestAnnounceStartMessage_Decode_HopCountMismatch(t *testing.T) {
+ 		})
+ 	}
+ }
+-
+-func TestCheckHopIDs(t *testing.T) {
+-	tests := map[string]struct {
+-		ids     []uint64
+-		wantErr error
+-	}{
+-		"empty":                  {ids: nil},
+-		"distinct":               {ids: []uint64{1, 2, 3}},
+-		"repeated zeros":         {ids: []uint64{0, 4, 0, 0}},
+-		"repeated non-zero":      {ids: []uint64{5, 6, 5}, wantErr: message.ErrDuplicateHopID},
+-		"adjacent repeated hops": {ids: []uint64{0, 8, 8}, wantErr: message.ErrDuplicateHopID},
+-	}
+-
+-	for name, tc := range tests {
+-		t.Run(name, func(t *testing.T) {
+-			err := message.CheckHopIDs(tc.ids)
+-			if tc.wantErr != nil {
+-				assert.ErrorIs(t, err, tc.wantErr)
+-				return
+-			}
+-			assert.NoError(t, err)
+-		})
+-	}
+-}
+diff --git a/moqt/internal/message/message_reader.go b/moqt/internal/message/message_reader.go
+index 7dd5d68..2ad7ca7 100644
+--- a/moqt/internal/message/message_reader.go
++++ b/moqt/internal/message/message_reader.go
+@@ -74,6 +74,13 @@ func ReadMessageLength(r io.Reader) (uint64, error) {
+ 	return val, err
+ }
+ 
++// ReadMessageType reads the varint Type tag that precedes a typed message on
++// the Announce and Subscribe streams. A tag is a varint like a message
++// length, so it shares that reader and its allocation-free fast path.
++func ReadMessageType(r io.Reader) (uint64, error) {
++	return ReadMessageLength(r)
++}
++
+ // func ReadMessageLength(r io.Reader) (uint64, error) {
+ // 	return ReadVarintFromReader(r)
+ // }
+diff --git a/moqt/receive_subscribe_stream.go b/moqt/receive_subscribe_stream.go
+index 1a3c19d..02f1adf 100644
+--- a/moqt/receive_subscribe_stream.go
++++ b/moqt/receive_subscribe_stream.go
+@@ -108,7 +108,8 @@ func (substr *receiveSubscribeStream) writeOkLocked(group GroupSequence) error {
+ 	return nil
+ }
+ 
+-// writeEnd sends SUBSCRIBE_END with the last group that may be delivered.
++// writeEnd sends SUBSCRIBE_END with the exclusive end: the first group that
++// will never be delivered.
+ // Per moq-lite-06, SUBSCRIBE_END without a preceding SUBSCRIBE_OK signals a
+ // track that ended with no matching groups.
+ func (substr *receiveSubscribeStream) writeEnd(group GroupSequence) error {
+diff --git a/moqt/send_subscribe_stream.go b/moqt/send_subscribe_stream.go
+index 2a901f1..63dfdf0 100644
+--- a/moqt/send_subscribe_stream.go
++++ b/moqt/send_subscribe_stream.go
+@@ -106,12 +106,7 @@ type subscribeResponse struct {
+ }
+ 
+ func readSubscribeResponse(stream io.Reader) (subscribeResponse, error) {
+-	head := make([]byte, 1)
+-	if _, err := io.ReadFull(stream, head); err != nil {
+-		return subscribeResponse{}, err
+-	}
+-
+-	msgType, _, err := message.ReadVarint(head)
++	msgType, err := message.ReadMessageType(stream)
+ 	if err != nil {
+ 		return subscribeResponse{}, err
+ 	}
+diff --git a/moqt/session_test.go b/moqt/session_test.go
+index 70c7529..579d5ee 100644
+--- a/moqt/session_test.go
++++ b/moqt/session_test.go
+@@ -854,8 +854,9 @@ func TestSession_WithRealMux(t *testing.T) {
+ 
+ 	mux := NewTrackMux(0)
+ 
+-	session := newTestSession(conn)
+-	session.mux = mux
++	// The mux is passed at construction: the Setup Stream goroutine reads it
++	// (for the Hop ID) as soon as the session starts.
++	session := newSession(conn, mux, nil, nil, nil, nil, nil, nil, sessionSetup{}, nil)
+ 
+ 	assert.Equal(t, mux, session.mux, "Mux should be set correctly in the session")
+ 
+diff --git a/moqt/track_writer.go b/moqt/track_writer.go
+index 59beae6..9628ff4 100644
+--- a/moqt/track_writer.go
++++ b/moqt/track_writer.go
+@@ -150,7 +150,14 @@ func (w *TrackWriter) endGroup() GroupSequence {
+ 	if last == 0 && !w.usedZero.Load() {
+ 		return 0
+ 	}
+-	return GroupSequence(last + 1)
++	end := GroupSequence(last + 1)
++	// A sequence past EndGroup was refused with ErrGroupOutOfRange and never
++	// sent. Naming it would leave the subscriber waiting for groups that
++	// cannot arrive, so the range ends right after EndGroup.
++	if eg := w.TrackConfig().EndGroup; eg != MinGroupSequence && end > eg+1 {
++		end = eg + 1
++	}
++	return end
+ }
+ 
+ // stopLocked ends the writer's open groups with endGroup and unregisters the
+@@ -258,8 +265,8 @@ func (w *TrackWriter) OpenGroup(ctx context.Context) (*GroupWriter, error) {
+ 
+ // OpenGroupAt opens a new group with the specified sequence number.
+ // It advances the internal counter to at least seq, so the next OpenGroup
+-// opens seq+1 and Close's SUBSCRIBE_END names seq rather than a group that
+-// was never opened.
++// opens seq+1 and Close's SUBSCRIBE_END ends the range right after seq
++// rather than after a group that was never opened.
+ //
+ // ctx controls cancellation and backpressure the same way as OpenGroup.
+ func (w *TrackWriter) OpenGroupAt(ctx context.Context, seq GroupSequence) (*GroupWriter, error) {
