@@ -357,7 +357,7 @@ def run_cycle() -> None:
     removed_vols = 0
     if IS_205:
         try:
-            vout = subprocess.run(["docker", "volume", "ls", "-qf", "dangling=true"], capture_output=True, text=True, timeout=30)
+            vout = subprocess.run(["docker", "volume", "ls", "-qf", "dangling=true", "-f", "label=cwci.gha=1"], capture_output=True, text=True, timeout=30)
             if vout.returncode == 0:
                 hex_vols = [v.strip() for v in vout.stdout.splitlines() if re.fullmatch(r"[0-9a-f]{64}", v.strip())]
                 if hex_vols:
