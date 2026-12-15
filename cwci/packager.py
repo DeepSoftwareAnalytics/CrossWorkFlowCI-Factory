@@ -2166,10 +2166,18 @@ def _has_sibling_image_ready(repo: str) -> bool:
     return False
 
 
+def _is_valid_collection_identity_row(row: object) -> bool:
+    return (
+        isinstance(row, dict)
+        and bool(re.fullmatch(r"[\w.-]+/[\w.-]+", str(row.get("repository") or "")))
+        and all(bool(re.fullmatch(r"[0-9a-f]{40}", str(row.get(s) or ""))) for s in ("wrong", "right"))
+    )
+
+
 def _all_build_ready_rows(store: Path) -> list[dict]:
     """Load build_ready rows from queue.json plus optional curated salvage_build_ready.json."""
     q = store / "queue.json"
-    base_rows = list(read(q).get("build_ready", [])) if q.exists() else []
+    base_rows = [r for r in (read(q).get("build_ready", []) if q.exists() else []) if _is_valid_collection_identity_row(r)]
     salvage_path = store / "salvage_build_ready.json"
     if not salvage_path.is_file():
         return base_rows
@@ -2182,11 +2190,10 @@ def _all_build_ready_rows(store: Path) -> list[dict]:
     by_key: dict[str, int] = {}
     merged: list[dict] = []
     for r in base_rows:
-        if isinstance(r, dict) and r.get("repository") and r.get("wrong") and r.get("right"):
-            by_key[pair_key(r)] = len(merged)
+        by_key[pair_key(r)] = len(merged)
         merged.append(r)
     for row in extra:
-        if not isinstance(row, dict) or not (row.get("repository") and row.get("wrong") and row.get("right")):
+        if not _is_valid_collection_identity_row(row):
             continue
         k = pair_key(row)
         if k in by_key:

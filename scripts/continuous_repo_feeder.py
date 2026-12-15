@@ -32,7 +32,7 @@ STATE_205 = Path("/var/tmp/huangy956-cwci-state")
 FEEDER_STATE_P = STATE_205 / "repo_feeder_cursor.json"
 MIN_ZERO_COV = 6000
 MIN_GE80_ZERO_COV = 4000
-POLL_SEC = 18
+POLL_SEC = 8
 
 STAR_BUCKETS = [
     "475..499", "450..474", "425..449", "400..424", "380..399", "360..379", "340..359",
@@ -318,8 +318,8 @@ def count_cached_ge1000_zero_cov() -> tuple[int, int, int, int, set[str]]:
             "c={f[:-5].replace(\"__\",\"/\").casefold() for f in os.listdir(b+\"/coverage\") if f.endswith(\".json\")}; "
             "c|={f[:-14].replace(\"__\",\"/\").casefold() for f in os.listdir(b+\"/windows\") if f.endswith(\"-fast15-5.json\")}; "
             "rs=[r.strip() for r in json.load(open(b+\"/repositories.json\")).get(\"repos\",[]) if isinstance(r,str) and r.strip().casefold() not in c]; "
-            "rk=miner._rank_discovered_repos(rs); rem=len(rk); ge80=0;\n"
-            "for r in rk:\n"
+            "rem=len(rs); ge80=0;\n"
+            "for r in rs[:8000]:\n"
             "  mp=up+\"/\"+hashlib.sha256(r.encode()).hexdigest()+\".json\"\n"
             "  if os.path.isfile(mp):\n"
             "    try:\n"
@@ -495,9 +495,7 @@ def run_cycle(*, force: bool = False) -> None:
             "  return False\n"
             "old=d.get(\"repos\",[]); aset={fn.casefold() for fn in add_names}; "
             "cand_old=[r.strip() for r in old if isinstance(r,str) and r.strip().casefold() not in aset and not d90(r)]; "
-            "rank_ok={x.casefold() for x in miner._rank_discovered_repos(cand_old)}; "
-            "kept=[r for r in cand_old if r.casefold() in rank_ok]; "
-            "d[\"repos\"]=add_names+kept; t=p.with_suffix(\".json.tmp\"); t.write_text(json.dumps(d)); os.replace(t,p)'"
+            "d[\"repos\"]=add_names+cand_old; t=p.with_suffix(\".json.tmp\"); t.write_text(json.dumps(d)); os.replace(t,p)'"
         )
         subprocess.run(["ssh", "-o", "ConnectTimeout=8", "jiangty9@172.16.108.236", remote_apply], timeout=35, check=False)
 

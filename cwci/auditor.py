@@ -2081,7 +2081,14 @@ def collect(*, publish=True):
     excluded_low_score = 0
     excluded_slow_ci = 0
     for path in (ROOT / "harvest" / "pairs").glob("*/*/candidate.json"):
-        task = json.loads(path.read_bytes())
+        try:
+            task = json.loads(path.read_bytes())
+        except Exception:
+            continue
+        if not re.fullmatch(r"[\w.-]+/[\w.-]+", str(task.get("repository") or "")) or not all(
+            re.fullmatch(r"[0-9a-f]{40}", str(task.get(side) or "")) for side in ("wrong", "right")
+        ):
+            continue
         key = pair_key(task)
         if key in existing:
             continue
