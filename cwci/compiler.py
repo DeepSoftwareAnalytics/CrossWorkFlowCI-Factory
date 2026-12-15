@@ -1265,6 +1265,9 @@ def required_workflows(dest, src, changed, reviewed=None):
                 exclusions[side+"/"+name] = entry["reason"]
                 continue
             definition = load_workflow(content)
+            if not isinstance(definition, dict) or not definition:
+                exclusions[side+"/"+name] = "empty or non-mapping workflow"
+                continue
             if only_external_actions(definition):
                 exclusions[side+"/"+name] = "only external publication or repository metadata actions"
                 continue
@@ -2236,6 +2239,8 @@ def job_inventory(wf, historical, contexts, changed, read_blob, repository=None,
 def selected_source(content, inventory):
     """Feed only the prescribed job/matrix subset to the normal workflow translator."""
     wf = load_workflow(content)
+    if not isinstance(wf, dict) or not isinstance(wf.get("jobs"), dict):
+        return content
     changed = False
     for name, record in inventory.items():
         if record["disposition"] == "exclude" and name in wf["jobs"]:

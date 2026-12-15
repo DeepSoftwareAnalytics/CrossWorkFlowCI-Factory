@@ -61,12 +61,15 @@ import yaml
 
 def load_workflow(source):
     loader = getattr(yaml, "CBaseLoader", None)
+    doc = None
     if loader:
         try:
-            return yaml.load(source, Loader=loader)
+            doc = yaml.load(source, Loader=loader)
+            return doc if isinstance(doc, dict) else {}
         except yaml.YAMLError:
             pass
-    return yaml.load(source, Loader=yaml.BaseLoader)
+    doc = yaml.load(source, Loader=yaml.BaseLoader)
+    return doc if isinstance(doc, dict) else {}
 
 
 from cwci.config import FILTERS, MINING_CONFIG

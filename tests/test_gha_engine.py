@@ -4513,9 +4513,22 @@ jobs:
         self.assertIn("_cwci_w_pf=0", gp_src)
         self.assertNotIn("tail -n 1)\"", gp_src)
 
-        # 2: Empty YAML workflow (None) MUST NOT crash only_external_actions
+        # 2: Empty YAML workflow (None) MUST NOT crash load_workflow / only_external_actions / required_workflows
+        from cwci.core import load_workflow
+        self.assertEqual(load_workflow(b""), {})
+        self.assertEqual(load_workflow("# empty comment\n"), {})
         self.assertFalse(compiler.only_external_actions(None))
         self.assertFalse(compiler.only_external_actions({}))
+        with tempfile.TemporaryDirectory() as td2:
+            d2 = Path(td2)
+            for s2 in ("wrong", "right"):
+                wfd2 = d2 / s2 / ".github" / "workflows"
+                wfd2.mkdir(parents=True)
+                (wfd2 / "ci.yml").write_text("on: [push]\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n")
+                (wfd2 / "empty.yml").write_text("")
+            req2, excl2 = compiler.required_workflows(d2, {"workflows": [".github/workflows/ci.yml"]}, ["src/a.py"])
+            self.assertEqual(req2, [".github/workflows/ci.yml"])
+            self.assertIn("wrong/.github/workflows/empty.yml", excl2)
 
         # 3: _is_pure_business_test_failure ignores early setup noise and test names containing env words
         noisy_log = (
