@@ -1,0 +1,638 @@
+diff --git a/apps/backend-go/internal/api/connectorsources_test.go b/apps/backend-go/internal/api/connectorsources_test.go
+new file mode 100644
+index 0000000..19910d3
+--- /dev/null
++++ b/apps/backend-go/internal/api/connectorsources_test.go
+@@ -0,0 +1,42 @@
++package api
++
++import (
++	"testing"
++
++	"github.com/debpalash/OpenGTM/apps/backend-go/internal/connectors"
++	"github.com/debpalash/OpenGTM/apps/backend-go/internal/manifest"
++)
++
++func lookupOf(vars map[string]string) func(string) (string, bool) {
++	return func(k string) (string, bool) { v, ok := vars[k]; return v, ok }
++}
++
++// No env and no checkout: the defaults are the manifests and trust store embedded in the binary.
++func TestConnectorSourcesDefaultToBuiltin(t *testing.T) {
++	t.Chdir(t.TempDir()) // no repo-relative paths exist
++	dir, trust := connectorSources(lookupOf(nil))
++	idx, err := manifest.LoadIndex(dir, "optional", manifest.LoadTrustStore(trust))
++	if err != nil || len(idx) != 4 {
++		t.Fatalf("builtin index: %d manifests, err %v", len(idx), err)
++	}
++	if rep := connectors.ValidateDirectory(dir, "optional", manifest.LoadTrustStore(trust)); rep.Count != 4 {
++		t.Fatalf("builtin validation saw %d manifests", rep.Count)
++	}
++	// An empty override is "unset", as before.
++	dir2, _ := connectorSources(lookupOf(map[string]string{connectorManifestsEnv: ""}))
++	if dir2 != dir {
++		t.Fatalf("empty override changed dir: %q", dir2)
++	}
++}
++
++func TestConnectorSourcesEnvOverridesWin(t *testing.T) {
++	dir, trust := connectorSources(lookupOf(map[string]string{connectorManifestsEnv: "/x/m", connectorTrustStoreEnv: "/x/t.json"}))
++	if dir != "/x/m" || trust != "/x/t.json" {
++		t.Fatalf("overrides ignored: %q %q", dir, trust)
++	}
++	// One override does not displace the other default.
++	dir, trust = connectorSources(lookupOf(map[string]string{connectorManifestsEnv: "/x/m"}))
++	if dir != "/x/m" || trust == "" || trust == "/x/t.json" {
++		t.Fatalf("partial override: %q %q", dir, trust)
++	}
++}
+diff --git a/apps/backend-go/internal/api/connectorsroutes.go b/apps/backend-go/internal/api/connectorsroutes.go
+index a1f79f1..1d755b1 100644
+--- a/apps/backend-go/internal/api/connectorsroutes.go
++++ b/apps/backend-go/internal/api/connectorsroutes.go
+@@ -14,20 +14,43 @@ import (
+ 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/httpx"
+ 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/identity"
+ 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/manifest"
++	"github.com/debpalash/OpenGTM/apps/backend-go/internal/manifest/builtin"
+ 	"github.com/debpalash/OpenGTM/apps/backend-go/internal/secrets"
+ )
+ 
+-// Environment names for the manifest directory and trust store. The defaults are the
+-// Python locations relative to the repository root (MANIFESTS_DIR, TRUST_STORE).
++// Environment names for the manifest directory and trust store. When unset (or empty)
++// the manifests and trust store embedded in the binary (internal/manifest/builtin, byte
++// copies of the Python MANIFESTS_DIR and TRUST_STORE) are used; an override is read from disk.
+ const (
+ 	connectorManifestsEnv  = "OPENGTM_CONNECTOR_MANIFESTS_DIR"
+ 	connectorTrustStoreEnv = "OPENGTM_CONNECTOR_TRUST_STORE"
+ 	connectorPolicyEnv     = "CONNECTOR_SIGNATURE_POLICY"
+-
+-	defaultConnectorManifests = "legacy/python/apps/api/services/leadgen/enrichment/declarative/manifests"
+-	defaultConnectorTrust     = "docs/connectors/trusted-publishers.json"
+ )
+ 
++// connectorSources resolves the manifest directory and trust store file: the env overrides
++// win, otherwise the embedded built-ins (materialised once to a private temp directory so the
++// loaders see ordinary files). A materialisation failure is logged and yields a missing
++// path, i.e. an empty catalog, never a crash.
++func connectorSources(lookup func(string) (string, bool)) (dir, trust string) {
++	dir, _ = lookup(connectorManifestsEnv)
++	trust, _ = lookup(connectorTrustStoreEnv)
++	if dir != "" && trust != "" {
++		return dir, trust
++	}
++	bd, bt, err := builtin.Paths()
++	if err != nil {
++		slog.Default().Error("connector built-ins unavailable", "err", err)
++		bd, bt = "builtin-unavailable/manifests", "builtin-unavailable/trusted-publishers.json"
++	}
++	if dir == "" {
++		dir = bd
++	}
++	if trust == "" {
++		trust = bt
++	}
++	return dir, trust
++}
++
+ // connectorsNow is the clock for certification expiry (tests pin it; nil = time.Now).
+ var connectorsNow func() time.Time
+ 
+@@ -57,14 +80,7 @@ func registerConnectors(r *httpx.Router, d Deps) {
+ 		return
+ 	}
+ 	getenv := d.getenv()
+-	dir, _ := connectorsLookupEnv(connectorManifestsEnv)
+-	trust, _ := connectorsLookupEnv(connectorTrustStoreEnv)
+-	if dir == "" {
+-		dir = defaultConnectorManifests
+-	}
+-	if trust == "" {
+-		trust = defaultConnectorTrust
+-	}
++	dir, trust := connectorSources(connectorsLookupEnv)
+ 	raw, policySet := connectorsLookupEnv(connectorPolicyEnv)
+ 	log := d.Log
+ 	if log == nil {
+@@ -79,7 +95,7 @@ func registerConnectors(r *httpx.Router, d Deps) {
+ 			BuildSHA: d.Flags.BuildSHA, Now: connectorsNow,
+ 		},
+ 	}}
+-	// Paths only: a wrong cwd-relative default would otherwise yield a silently empty catalog.
++	// Paths only: an override pointing nowhere would otherwise yield a silently empty catalog.
+ 	log.Info("connector catalog sources", "manifests_dir", dir, "trust_store", trust, "signature_policy", h.deps.Policy)
+ 	authn := identity.Authenticate(d.Signer, d.Identity)
+ 	workspace := identity.Workspace(d.Identity)
+diff --git a/apps/backend-go/internal/api/connectorsroutes_test.go b/apps/backend-go/internal/api/connectorsroutes_test.go
+index f3172ce..d1caecb 100644
+--- a/apps/backend-go/internal/api/connectorsroutes_test.go
++++ b/apps/backend-go/internal/api/connectorsroutes_test.go
+@@ -104,7 +104,9 @@ func (e *connEnv) serve(t *testing.T, dir, policy string) {
+ // serveVars is serve with an explicit environment (a key present with an empty value is "set").
+ func (e *connEnv) serveVars(t *testing.T, dir string, vars map[string]string) {
+ 	t.Helper()
+-	vars["OPENGTM_CONNECTOR_MANIFESTS_DIR"], vars["OPENGTM_CONNECTOR_TRUST_STORE"] = dir, connTrust
++	if dir != "" { // "" = neither override set: the embedded built-ins
++		vars["OPENGTM_CONNECTOR_MANIFESTS_DIR"], vars["OPENGTM_CONNECTOR_TRUST_STORE"] = dir, connTrust
++	}
+ 	prev := connectorsLookupEnv
+ 	connectorsLookupEnv = func(k string) (string, bool) { v, ok := vars[k]; return v, ok }
+ 	t.Cleanup(func() { connectorsLookupEnv = prev })
+@@ -322,3 +324,25 @@ func TestEmptySignaturePolicyIsRequired(t *testing.T) {
+ 		t.Errorf("unset policy = %q, want optional", got)
+ 	}
+ }
++
++// With neither override set (a distroless image, CI without legacy/python) the catalog serves the
++// manifests embedded in the binary.
++func TestCatalogDefaultsToBuiltinManifests(t *testing.T) {
++	e := newConnEnv(t)
++	e.serveVars(t, "", map[string]string{"CONNECTOR_SIGNATURE_POLICY": "optional"})
++	rec, _ := e.do("GET", "/api/connectors/catalog", "", "", e.alice)
++	if rec.Code != 200 {
++		t.Fatalf("catalog: %d %s", rec.Code, rec.Body.String())
++	}
++	var out struct {
++		Connectors []struct {
++			ID string `json:"id"`
++		} `json:"connectors"`
++	}
++	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
++		t.Fatal(err)
++	}
++	if len(out.Connectors) != 4 {
++		t.Fatalf("builtin catalog has %d connectors, want 4: %s", len(out.Connectors), rec.Body.String())
++	}
++}
+diff --git a/apps/backend-go/internal/api/workbookcell_integration_test.go b/apps/backend-go/internal/api/workbookcell_integration_test.go
+index 6c152a3..f60bef8 100644
+--- a/apps/backend-go/internal/api/workbookcell_integration_test.go
++++ b/apps/backend-go/internal/api/workbookcell_integration_test.go
+@@ -180,6 +180,7 @@ func (e *cellEnv) row(t *testing.T, id int, wb string, pos int, data, enr string
+ 	t.Helper()
+ 	ownerExec(t, `INSERT INTO workbook_rows (id, workbook_id, "position", data, enrichments, workspace_id) VALUES ($1,$2,$3,$4::json,$5::json,'ws-alpha')`,
+ 		id, wb, pos, data, enr)
++	ownerExec(t, `SELECT setval(pg_get_serial_sequence('workbook_rows','id'), GREATEST((SELECT max(id) FROM workbook_rows), 1))`)
+ }
+ 
+ func cellActor(name string) (who, ws string) {
+diff --git a/apps/backend-go/internal/api/workbookrun.go b/apps/backend-go/internal/api/workbookrun.go
+index 638cb32..2b6dd71 100644
+--- a/apps/backend-go/internal/api/workbookrun.go
++++ b/apps/backend-go/internal/api/workbookrun.go
+@@ -293,14 +293,7 @@ func newManifestIndexer(getenv func(string) string) *manifestIndexer {
+ 
+ func (m *manifestIndexer) get() map[string]manifest.Entry {
+ 	m.once.Do(func() {
+-		dir, _ := connectorsLookupEnv(connectorManifestsEnv)
+-		trust, _ := connectorsLookupEnv(connectorTrustStoreEnv)
+-		if dir == "" {
+-			dir = defaultConnectorManifests
+-		}
+-		if trust == "" {
+-			trust = defaultConnectorTrust
+-		}
++		dir, trust := connectorSources(connectorsLookupEnv)
+ 		policy, set := connectorsLookupEnv(connectorPolicyEnv)
+ 		if !set {
+ 			policy = "optional"
+diff --git a/apps/backend-go/internal/api/workbookrun_integration_test.go b/apps/backend-go/internal/api/workbookrun_integration_test.go
+index f5f639e..8e8e07d 100644
+--- a/apps/backend-go/internal/api/workbookrun_integration_test.go
++++ b/apps/backend-go/internal/api/workbookrun_integration_test.go
+@@ -148,6 +148,7 @@ func (e runEnv) seedWorkbooks(t *testing.T) {
+ 	row := func(id int, wbID string, pos int, data, enr string) {
+ 		exec(`INSERT INTO workbook_rows (id, workbook_id, "position", data, enrichments, workspace_id, created_at, updated_at)
+ 			VALUES ($1,$2,$3,$4::json,$5::json,$6,'2026-08-29 10:00:00','2026-08-29 10:00:00')`, id, wbID, pos, data, enr, runWsAlpha)
++		exec(`SELECT setval(pg_get_serial_sequence('workbook_rows','id'), GREATEST((SELECT max(id) FROM workbook_rows), 1))`)
+ 	}
+ 	sites := []string{"https://globex.example.com", "https://initech.example.com", "", "https://umbrella.example.com", "https://hooli.example.com", "https://stark.example.com"}
+ 	companies := []string{"Globex", "Initech", "Soylent", "Umbrella", "Hooli", "Stark Industries"}
+diff --git a/apps/backend-go/internal/manifest/builtin/builtin.go b/apps/backend-go/internal/manifest/builtin/builtin.go
+new file mode 100644
+index 0000000..55a31da
+--- /dev/null
++++ b/apps/backend-go/internal/manifest/builtin/builtin.go
+@@ -0,0 +1,63 @@
++// Package builtin ships the connector manifests and the default trust store inside
++// the Go binaries (go:embed), so the catalog and the declarative workbook providers
++// work in images and CI where no repository checkout exists.
++//
++// Files are byte copies of legacy/python/.../declarative/manifests and
++// docs/connectors/trusted-publishers.json (builtin_test.go keeps them identical).
++// They are written to a private temp directory once and read back through the same
++// disk paths as operator-supplied files, so signature, symlink and certification
++// handling is identical for both sources.
++package builtin
++
++import (
++	"embed"
++	"io/fs"
++	"os"
++	"path/filepath"
++	"sync"
++)
++
++//go:embed manifests trusted-publishers.json
++var files embed.FS
++
++// FS is the embedded tree: manifests/** and trusted-publishers.json.
++func FS() fs.FS { return files }
++
++var (
++	once     sync.Once
++	dir      string
++	trust    string
++	matError error
++)
++
++// Paths materialises the embedded files on first use and returns the manifest
++// directory and the trust store file. The directory lives for the process lifetime.
++func Paths() (manifestsDir, trustStore string, err error) {
++	once.Do(func() {
++		root, e := os.MkdirTemp("", "opengtm-builtin-")
++		if e != nil {
++			matError = e
++			return
++		}
++		matError = fs.WalkDir(files, ".", func(p string, d fs.DirEntry, err error) error {
++			if err != nil {
++				return err
++			}
++			out := filepath.Join(root, filepath.FromSlash(p))
++			if d.IsDir() {
++				return os.MkdirAll(out, 0o700)
++			}
++			b, err := files.ReadFile(p)
++			if err != nil {
++				return err
++			}
++			return os.WriteFile(out, b, 0o400)
++		})
++		if matError != nil {
++			_ = os.RemoveAll(root)
++			return
++		}
++		dir, trust = filepath.Join(root, "manifests"), filepath.Join(root, "trusted-publishers.json")
++	})
++	return dir, trust, matError
++}
+diff --git a/apps/backend-go/internal/manifest/builtin/builtin_test.go b/apps/backend-go/internal/manifest/builtin/builtin_test.go
+new file mode 100644
+index 0000000..58820fb
+--- /dev/null
++++ b/apps/backend-go/internal/manifest/builtin/builtin_test.go
+@@ -0,0 +1,71 @@
++package builtin
++
++import (
++	"bytes"
++	"io/fs"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	"github.com/debpalash/OpenGTM/apps/backend-go/internal/manifest"
++	"github.com/debpalash/OpenGTM/apps/backend-go/internal/testutil"
++)
++
++const legacyManifests = "apps/api/services/leadgen/enrichment/declarative/manifests"
++
++func TestEmbeddedManifestsMatchLegacy(t *testing.T) {
++	root := testutil.LegacyPath(t, filepath.FromSlash(legacyManifests))
++	seen := map[string]bool{}
++	err := fs.WalkDir(os.DirFS(root), ".", func(p string, d fs.DirEntry, err error) error {
++		if err != nil || d.IsDir() || strings.HasSuffix(p, ".pyc") || strings.Contains(p, "__pycache__") {
++			return err
++		}
++		want, _ := os.ReadFile(filepath.Join(root, filepath.FromSlash(p)))
++		got, err := files.ReadFile("manifests/" + p)
++		if err != nil {
++			t.Errorf("legacy file %s is not embedded", p)
++			return nil
++		}
++		seen["manifests/"+p] = true
++		if !bytes.Equal(got, want) {
++			t.Errorf("embedded %s differs from legacy", p)
++		}
++		return nil
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	_ = fs.WalkDir(files, "manifests", func(p string, d fs.DirEntry, _ error) error {
++		if !d.IsDir() && !seen[p] {
++			t.Errorf("embedded %s has no legacy counterpart", p)
++		}
++		return nil
++	})
++}
++
++func TestEmbeddedTrustStoreMatchesDocs(t *testing.T) {
++	want, err := os.ReadFile(testutil.LegacyPath(t, "..", "docs", "connectors", "trusted-publishers.json"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	got, _ := files.ReadFile("trusted-publishers.json")
++	if !bytes.Equal(got, want) {
++		t.Error("embedded trusted-publishers.json differs from docs/connectors/trusted-publishers.json")
++	}
++}
++
++func TestPathsLoadBuiltins(t *testing.T) {
++	dir, trust, err := Paths()
++	if err != nil {
++		t.Fatal(err)
++	}
++	ts := manifest.LoadTrustStore(trust)
++	idx, err := manifest.LoadIndex(dir, "optional", ts)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(idx) != 4 {
++		t.Fatalf("builtin index has %d manifests, want 4", len(idx))
++	}
++}
+diff --git a/apps/backend-go/internal/manifest/builtin/manifests/company_size/leadmagic_company.yaml b/apps/backend-go/internal/manifest/builtin/manifests/company_size/leadmagic_company.yaml
+new file mode 100644
+index 0000000..a24d773
+--- /dev/null
++++ b/apps/backend-go/internal/manifest/builtin/manifests/company_size/leadmagic_company.yaml
+@@ -0,0 +1,32 @@
++# LeadMagic company-search — declarative provider manifest.
++# Spec: LeadMagic/leadmagic-openapi (POST /company-search). Cost: 1 credit.
++# Returns DetailedCompany; we map employee_count + industry. Inert until
++# LEADMAGIC_API_KEY is set.
++manifest_version: "1"
++name: leadmagic_company
++display_name: LeadMagic Company Search
++author: OpenGTM
++homepage: https://leadmagic.io
++tags: [company, firmographics, byok]
++capability: company_size
++capabilities: [company_size, description]
++description: LeadMagic /company-search — domain → firmographics (employee count, industry).
++default_confidence: 0.8
++cost_per_lookup: 0.05
++auth:
++  type: header
++  param: X-API-Key
++  env_var: LEADMAGIC_API_KEY
++request:
++  method: POST
++  url: https://api.leadmagic.io/company-search
++  headers:
++    Content-Type: application/json
++  body:
++    company_domain: "{{input.domain}}"
++    company_name: "{{input.company}}"
++  timeout: 20
++response:
++  mappings:
++    company_size: "$.employee_count"
++    description: "$.description"
+diff --git a/apps/backend-go/internal/manifest/builtin/manifests/email/leadmagic.yaml b/apps/backend-go/internal/manifest/builtin/manifests/email/leadmagic.yaml
+new file mode 100644
+index 0000000..9da7a9e
+--- /dev/null
++++ b/apps/backend-go/internal/manifest/builtin/manifests/email/leadmagic.yaml
+@@ -0,0 +1,33 @@
++# LeadMagic email-finder — declarative provider manifest.
++# Spec: LeadMagic/leadmagic-openapi (leadmagic-openapi-3.1.json). Cost: 1 credit.
++# Demonstrates the YAML-only provider pattern (no Python). Inactive until
++# LEADMAGIC_API_KEY is set in settings/env.
++manifest_version: "1"
++name: leadmagic_email
++display_name: LeadMagic Email Finder
++author: OpenGTM
++homepage: https://leadmagic.io
++tags: [email, enrichment, byok]
++capability: email
++capabilities: [email]
++description: LeadMagic /email-finder — first/last + domain → work email.
++default_confidence: 0.8
++cost_per_lookup: 0.05
++auth:
++  type: header
++  param: X-API-Key
++  env_var: LEADMAGIC_API_KEY
++request:
++  method: POST
++  url: https://api.leadmagic.io/email-finder
++  headers:
++    Content-Type: application/json
++  body:
++    first_name: "{{input.first_name}}"
++    last_name: "{{input.last_name}}"
++    domain: "{{input.domain}}"
++    company_name: "{{input.company}}"
++  timeout: 20
++response:
++  mappings:
++    email: "$.email"
+diff --git a/apps/backend-go/internal/manifest/builtin/manifests/phone/leadmagic_mobile.yaml b/apps/backend-go/internal/manifest/builtin/manifests/phone/leadmagic_mobile.yaml
+new file mode 100644
+index 0000000..f6fb38a
+--- /dev/null
++++ b/apps/backend-go/internal/manifest/builtin/manifests/phone/leadmagic_mobile.yaml
+@@ -0,0 +1,37 @@
++# LeadMagic mobile-finder — declarative provider manifest.
++# Spec: LeadMagic/leadmagic-openapi (POST /mobile-finder; body accepts
++# profile_url / work_email / personal_email — "provide at least one"; 200
++# response: {message, credits_consumed, mobile_number|null}). Cost: 1 credit
++# (0 if not found). Inert until LEADMAGIC_API_KEY is set.
++#
++# Primary capability is mobile_phone (person DIRECT DIAL, Clay-parity
++# "mobile phone" waterfall); also fills the generic phone field for
++# back-compat with the capability registry.
++manifest_version: "1"
++name: leadmagic_mobile
++display_name: LeadMagic Mobile Finder
++author: OpenGTM
++homepage: https://leadmagic.io
++tags: [phone, enrichment, byok]
++capability: mobile_phone
++capabilities: [mobile_phone, phone]
++description: LeadMagic /mobile-finder — LinkedIn profile or work email → mobile number.
++default_confidence: 0.8
++cost_per_lookup: 0.05
++auth:
++  type: header
++  param: X-API-Key
++  env_var: LEADMAGIC_API_KEY
++request:
++  method: POST
++  url: https://api.leadmagic.io/mobile-finder
++  headers:
++    Content-Type: application/json
++  body:
++    profile_url: "{{input.linkedin_url}}"
++    work_email: "{{input.email}}"
++  timeout: 20
++response:
++  mappings:
++    mobile_phone: "$.mobile_number"
++    phone: "$.mobile_number"
+diff --git a/apps/backend-go/internal/manifest/builtin/manifests/phone/prospeo_mobile.yaml b/apps/backend-go/internal/manifest/builtin/manifests/phone/prospeo_mobile.yaml
+new file mode 100644
+index 0000000..de293eb
+--- /dev/null
++++ b/apps/backend-go/internal/manifest/builtin/manifests/phone/prospeo_mobile.yaml
+@@ -0,0 +1,38 @@
++# Prospeo mobile-finder — declarative provider manifest.
++# Spec: prospeo.io/api/mobile-finder — POST https://api.prospeo.io/mobile-finder,
++# auth header X-KEY, JSON body {"url": "<linkedin profile url>"}. Success
++# response: {"error": false, "response": {"raw_format": "+9725236800..",
++# "international_format": ..., "national_format": ..., ...}}; errors come as
++# {"error": true, "message": "..."} (endpoint + X-KEY + raw_format verified
++# against vendor docs; body param `url` per vendor mobile-finder page).
++# BYOK: inert until PROSPEO_API_KEY is set (same key as the prospeo email
++# provider). Cost approximate — Prospeo bills mobile hits at a premium over
++# email credits; refine from your plan's pricing.
++manifest_version: "1"
++name: prospeo_mobile
++display_name: Prospeo Mobile Finder
++author: OpenGTM
++homepage: https://prospeo.io
++tags: [phone, enrichment, byok]
++capability: mobile_phone
++capabilities: [mobile_phone]
++description: Prospeo /mobile-finder — LinkedIn profile URL → verified mobile number.
++default_confidence: 0.8
++cost_per_lookup: 0.10
++auth:
++  type: header
++  param: X-KEY
++  env_var: PROSPEO_API_KEY
++request:
++  method: POST
++  url: https://api.prospeo.io/mobile-finder
++  headers:
++    Content-Type: application/json
++  body:
++    url: "{{input.linkedin_url}}"
++  timeout: 20
++response:
++  error_path: error
++  error_message_path: message
++  mappings:
++    mobile_phone: "$.response.raw_format"
+diff --git a/apps/backend-go/internal/manifest/builtin/trusted-publishers.json b/apps/backend-go/internal/manifest/builtin/trusted-publishers.json
+new file mode 100644
+index 0000000..96b4eb1
+--- /dev/null
++++ b/apps/backend-go/internal/manifest/builtin/trusted-publishers.json
+@@ -0,0 +1,4 @@
++{
++  "version": 1,
++  "keys": []
++}
+diff --git a/apps/backend-go/internal/smtpclient/classify.go b/apps/backend-go/internal/smtpclient/classify.go
+index 1e2d5ec..16aae96 100644
+--- a/apps/backend-go/internal/smtpclient/classify.go
++++ b/apps/backend-go/internal/smtpclient/classify.go
+@@ -7,9 +7,13 @@ import (
+ 
+ var hardBounceTokens = []string{
+ 	"mailbox unavailable", "user unknown", "no such user",
+-	"recipient rejected", "does not exist", "550", "551", "553", "554",
++	"recipient rejected", "does not exist",
+ }
+ 
++// hardBounceCodes count only as standalone words: Python matched them as substrings, so a port, address or
++// queue id containing "553" (dial tcp 127.0.0.1:35539) read as a permanent failure.
++var hardBounceCodes = []string{"550", "551", "553", "554"}
++
+ // IsHardBounce is an exact port of sending._is_hard_bounce: a 5xx code token
+ // (only considered when the text starts with "5" or has " 5" in it) or one of
+ // the known permanent-failure phrases. Python's \b and \d are Unicode-aware, so
+@@ -24,6 +28,21 @@ func IsHardBounce(err string) bool {
+ 			return true
+ 		}
+ 	}
++	rs := []rune(e)
++	for _, code := range hardBounceCodes {
++		for i := strings.Index(e, code); i >= 0; {
++			start := len([]rune(e[:i]))
++			end := start + len(code)
++			if (start == 0 || !isWord(rs[start-1])) && (end == len(rs) || !isWord(rs[end])) {
++				return true
++			}
++			next := strings.Index(e[i+1:], code)
++			if next < 0 {
++				break
++			}
++			i += 1 + next
++		}
++	}
+ 	return false
+ }
+ 
+diff --git a/apps/backend-go/internal/smtpclient/client_test.go b/apps/backend-go/internal/smtpclient/client_test.go
+index b09701a..5081bf8 100644
+--- a/apps/backend-go/internal/smtpclient/client_test.go
++++ b/apps/backend-go/internal/smtpclient/client_test.go
+@@ -189,8 +189,31 @@ func TestHardBounceClassificationMatchesVectors(t *testing.T) {
+ 		if c.Error != nil {
+ 			s = *c.Error
+ 		}
+-		if got := IsHardBounce(s); got != c.Expected {
+-			t.Errorf("IsHardBounce(%q) = %v, want %v", s, got, c.Expected)
++		want := c.Expected
++		if w, ok := hardBounceDeviations[s]; ok {
++			want = w
++		}
++		if got := IsHardBounce(s); got != want {
++			t.Errorf("IsHardBounce(%q) = %v, want %v", s, got, want)
++		}
++	}
++}
++
++// hardBounceDeviations are recorded Python vectors Go deliberately answers differently: Python matched the
++// bare codes 550/551/553/554 as substrings, so ports, IPs and longer numbers (35539, 5500) read as hard bounces.
++var hardBounceDeviations = map[string]bool{"5500": false, "a550b": false}
++
++func TestHardBounceCodesMustStandAlone(t *testing.T) {
++	for s, want := range map[string]bool{
++		"dial tcp 127.0.0.1:35539: operation was canceled": false,
++		"queued as 5541A2B3":     false,
++		"(550, b'')":             true,
++		"550 5.1.1 user unknown": true,
++		"code 550 x":             true,
++		"rejected:554":           true,
++	} {
++		if got := IsHardBounce(s); got != want {
++			t.Errorf("IsHardBounce(%q) = %v, want %v", s, got, want)
+ 		}
+ 	}
+ }
+diff --git a/apps/backend-go/internal/testpg/testpg.go b/apps/backend-go/internal/testpg/testpg.go
+index c4ba2c7..9851df1 100644
+--- a/apps/backend-go/internal/testpg/testpg.go
++++ b/apps/backend-go/internal/testpg/testpg.go
+@@ -60,6 +60,11 @@ func NewAppPool(t testing.TB, maxConns int32) *pgxpool.Pool {
+ 		`GRANT USAGE ON SCHEMA public TO ` + AppLoginRole,
+ 		`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ` + AppLoginRole,
+ 		`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO ` + AppLoginRole,
++		// schema.sql grants this only when yupcha_app already exists (PUBLIC is revoked), so a fresh cluster needs it here
++		`DO $$ BEGIN
++		   IF to_regprocedure('public.outreach_send_by_message_id(text)') IS NOT NULL THEN
++		     GRANT EXECUTE ON FUNCTION public.outreach_send_by_message_id(text) TO yupcha_app; END IF;
++		 END $$`,
+ 	}
+ 	for _, s := range stmts {
+ 		if err := execRetrying(ctx, owner, s); err != nil {
+diff --git a/apps/backend-go/testdata/contract/README.md b/apps/backend-go/testdata/contract/README.md
+index 7742e0a..51f2dc5 100644
+--- a/apps/backend-go/testdata/contract/README.md
++++ b/apps/backend-go/testdata/contract/README.md
+@@ -1272,6 +1272,7 @@ master key, SMTP password and webhook secret are TEST-ONLY literals (`contract_s
+ - **Transport errors never hard-bounce** (Go-only hardening): only an SMTP protocol reply (`*textproto.Error`) is classified, on Python's `(code, b'msg')` shape (550/551/553/554 hard). Refused, timeout, DNS, TLS and cancel are finalized `failed`, the enrollment
+   fails, the job retries, and the recipient is not suppressed. Stored text is address- and port-free ("[Errno 111] Connection refused", "timed out", "name resolution failed", "TLS handshake failed", "cancelled").
+ - **535 and 552 are not hard bounces: deliberate parity** with Python (`535` auth failure and `552` mailbox full do not match the hard-bounce rule on the `(code, b'msg')` shape). A bad SMTP credential must not suppress recipients. A message-build error finalizes `failed` (Python could raise mid-job).
++- **Bare 5xx codes count only as standalone words** (Go-only fix): Python matched `550`/`551`/`553`/`554` as substrings, so a port, address or queue id containing them (`dial tcp 127.0.0.1:35539`, `5500`, `a550b`) read as a hard bounce and suppressed the recipient. Go requires a non-word character (or the text edge) on both sides; `550 5.1.1 ...`, `(550, b'...')` and `code 550 x` still match. The recorded vectors `5500` and `a550b` are deviations (`hardBounceDeviations`).
+ - Legacy time-zone names `EST`, `MST`, `HST`, `EST5EDT`, `CST6CDT`, `MST7MDT`, `PST8PDT` fall back to UTC for the send window (the Python reference environment does not resolve them; vectors pin it); `time/tzdata` is embedded. Spring-forward gaps and fold=0 behave as Python.
+ - Rolling 24 h daily cap: `SentCountToday` is "the last 24 hours" like Python, not UTC midnight as the plan text said.
+ - Paid sends (`OUTREACH_SEND_COST_USD > 0`) need plan 08 caps; the worker always wires `AutoCaps` (`GlobalDailyUSD`). A `nil` Caps (test seam only) hands the job back to Python (D7). Free sends run fully in Go. A job reaching the worker with the per-type flag off, no secret
