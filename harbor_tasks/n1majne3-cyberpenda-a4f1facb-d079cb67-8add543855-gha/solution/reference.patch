@@ -1,0 +1,904 @@
+diff --git a/internal/daemon/traffic_handlers.go b/internal/daemon/traffic_handlers.go
+index df46842..88cffe2 100644
+--- a/internal/daemon/traffic_handlers.go
++++ b/internal/daemon/traffic_handlers.go
+@@ -113,6 +113,11 @@ func parseTrafficFilter(response http.ResponseWriter, request *http.Request) (tr
+ 	filter := traffic.ListFilter{
+ 		Query: request.URL.Query().Get("q"), Method: request.URL.Query().Get("method"),
+ 		OwnerKind: request.URL.Query().Get("owner_kind"), AssetID: request.URL.Query().Get("asset_id"),
++		BeforeCreatedAt: request.URL.Query().Get("before_created_at"), BeforeID: request.URL.Query().Get("before_id"),
++	}
++	if (filter.BeforeCreatedAt == "") != (filter.BeforeID == "") {
++		writeError(response, http.StatusBadRequest, "before_created_at and before_id are required together")
++		return filter, false
+ 	}
+ 	for _, item := range []struct {
+ 		name   string
+@@ -312,17 +317,6 @@ func (server *Server) handlePutTrafficPolicyV2(response http.ResponseWriter, req
+ 	server.putTrafficPolicy(response, request, traffic.PolicyProject, principal.projectID)
+ }
+ 
+-func findingEvidenceInputs(items []finding.Evidence) []finding.EvidenceInput {
+-	inputs := make([]finding.EvidenceInput, 0, len(items)+1)
+-	for _, item := range items {
+-		inputs = append(inputs, finding.EvidenceInput{
+-			ID: item.ID, ArtifactType: item.ArtifactType, Summary: item.Summary, MediaType: item.MediaType,
+-			ArtifactRef: item.ArtifactRef, SHA256: item.SHA256, Size: item.Size, CapturedAt: item.CapturedAt, Snapshot: item.Snapshot,
+-		})
+-	}
+-	return inputs
+-}
+-
+ func trafficFindingOrigin(origin traffic.Origin) finding.Origin {
+ 	if origin.Kind == traffic.OriginRuntime {
+ 		return finding.Origin{Kind: finding.OriginRuntime, ActorID: origin.ActorID, TaskID: origin.TaskID, ContinuationID: origin.ContinuationID}
+@@ -343,11 +337,6 @@ func (server *Server) linkTrafficEvidence(response http.ResponseWriter, request
+ 		writeTrafficError(response, err)
+ 		return
+ 	}
+-	item, err := server.findings.Get(request.Context(), projectID, strings.TrimSpace(input.FindingID))
+-	if err != nil {
+-		writeFindingError(response, err)
+-		return
+-	}
+ 	snapshot, digest, size, err := traffic.RenderEvidenceSnapshot(exchange)
+ 	if err != nil {
+ 		writeTrafficError(response, err)
+@@ -357,13 +346,12 @@ func (server *Server) linkTrafficEvidence(response http.ResponseWriter, request
+ 	if summary == "" {
+ 		summary = fmt.Sprintf("HTTP %s %s returned %d", exchange.Method, exchange.Host, exchange.ResponseStatus)
+ 	}
+-	evidence := findingEvidenceInputs(item.Evidence)
+-	evidence = append(evidence, finding.EvidenceInput{
++	evidence := finding.EvidenceInput{
+ 		ID: "traffic-" + exchange.ID, ArtifactType: traffic.EvidenceArtifactType, Summary: summary, MediaType: "application/json",
+ 		ArtifactRef: "traffic://projects/" + projectID + "/exchanges/" + exchange.ID,
+ 		SHA256:      digest, Size: size, CapturedAt: exchange.CreatedAt.UTC().Format("2006-01-02T15:04:05.000000000Z"), Snapshot: snapshot,
+-	})
+-	updated, err := server.findings.Update(request.Context(), projectID, item.ID, finding.Patch{Evidence: &evidence}, trafficFindingOrigin(origin))
++	}
++	updated, err := server.findings.AppendEvidence(request.Context(), projectID, strings.TrimSpace(input.FindingID), evidence, trafficFindingOrigin(origin))
+ 	if err != nil {
+ 		writeFindingError(response, err)
+ 		return
+diff --git a/internal/finding/evidence_append.go b/internal/finding/evidence_append.go
+new file mode 100644
+index 0000000..619049f
+--- /dev/null
++++ b/internal/finding/evidence_append.go
+@@ -0,0 +1,71 @@
++package finding
++
++import (
++	"context"
++	"database/sql"
++	"errors"
++	"fmt"
++	"time"
++)
++
++func (s *Service) AppendEvidence(ctx context.Context, projectID, findingID string, input EvidenceInput, origin Origin) (Finding, error) {
++	if err := s.prepareWrite(ctx, projectID, origin); err != nil {
++		return Finding{}, err
++	}
++	tx, err := s.db.BeginTx(ctx, nil)
++	if err != nil {
++		return Finding{}, err
++	}
++	defer tx.Rollback()
++	if _, err := tx.ExecContext(ctx, `UPDATE project_findings SET updated_at=updated_at WHERE project_id=? AND id=?`, projectID, findingID); err != nil {
++		return Finding{}, fmt.Errorf("lock Finding evidence append: %w", err)
++	}
++	existing, err := readFinding(ctx, tx, projectID, findingID)
++	if errors.Is(err, sql.ErrNoRows) {
++		return Finding{}, ErrNotFound
++	}
++	if err != nil {
++		return Finding{}, err
++	}
++	inputs := inputsFromEvidence(existing.Evidence)
++	duplicate := false
++	for index, item := range inputs {
++		if item.ID != input.ID {
++			continue
++		}
++		if !evidenceInputEqual(existing.Evidence[index], input) {
++			return Finding{}, ErrImmutableEvidence
++		}
++		duplicate = true
++	}
++	if !duplicate {
++		inputs = append(inputs, input)
++	}
++	if err := validateEvidenceInputs(inputs); err != nil {
++		return Finding{}, err
++	}
++	now := time.Now().UTC()
++	kind, actor, taskID, continuationID := originFields(origin)
++	existing.UpdatedByKind, existing.UpdatedByActorID, existing.UpdatedTaskID, existing.UpdatedContinuationID = kind, actor, taskID, continuationID
++	existing.UpdatedAt = stamp(now)
++	evidence := evidenceRows(projectID, findingID, inputs, now)
++	existingEvidence := map[string]Evidence{}
++	for _, item := range existing.Evidence {
++		existingEvidence[item.ID] = item
++	}
++	for index, item := range evidence {
++		if prior, ok := existingEvidence[item.ID]; ok {
++			evidence[index].CreatedAt = prior.CreatedAt
++		}
++	}
++	if err := updateFindingTx(ctx, tx, existing); err != nil {
++		return Finding{}, fmt.Errorf("store Finding evidence append: %w", err)
++	}
++	if err := replaceEvidenceTx(ctx, tx, projectID, findingID, evidence); err != nil {
++		return Finding{}, err
++	}
++	if err := tx.Commit(); err != nil {
++		return Finding{}, err
++	}
++	return s.Get(ctx, projectID, findingID)
++}
+diff --git a/internal/finding/evidence_append_test.go b/internal/finding/evidence_append_test.go
+new file mode 100644
+index 0000000..4542a87
+--- /dev/null
++++ b/internal/finding/evidence_append_test.go
+@@ -0,0 +1,46 @@
++package finding_test
++
++import (
++	"context"
++	"strings"
++	"sync"
++	"testing"
++
++	"pentest/internal/finding"
++)
++
++func TestAppendEvidenceKeepsConcurrentAppends(t *testing.T) {
++	service, _, _, found, _ := newFindingService(t)
++	created, err := service.Create(context.Background(), found.ID, finding.Input{
++		Title: "Concurrent evidence", Status: finding.StatusDraft, Severity: finding.SeverityInfo,
++	}, finding.Origin{Kind: finding.OriginOperator})
++	if err != nil {
++		t.Fatal(err)
++	}
++	var wait sync.WaitGroup
++	errs := make(chan error, 2)
++	for _, id := range []string{"evidence-one", "evidence-two"} {
++		wait.Add(1)
++		go func(id string) {
++			defer wait.Done()
++			_, err := service.AppendEvidence(context.Background(), found.ID, created.ID, finding.EvidenceInput{
++				ID: id, ArtifactType: "http_traffic_exchange", Summary: id, SHA256: strings.Repeat("a", 64), Snapshot: id,
++			}, finding.Origin{Kind: finding.OriginOperator})
++			errs <- err
++		}(id)
++	}
++	wait.Wait()
++	close(errs)
++	for err := range errs {
++		if err != nil {
++			t.Fatalf("append: %v", err)
++		}
++	}
++	updated, err := service.Get(context.Background(), found.ID, created.ID)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(updated.Evidence) != 2 {
++		t.Fatalf("evidence lost: %#v", updated.Evidence)
++	}
++}
+diff --git a/internal/pentestctl/traffic.go b/internal/pentestctl/traffic.go
+index dedaaba..d30acaa 100644
+--- a/internal/pentestctl/traffic.go
++++ b/internal/pentestctl/traffic.go
+@@ -28,6 +28,8 @@ func runTrafficCommand(stdout io.Writer, apiBase, token, command string, args []
+ 	status := flags.Int("status", 0, "HTTP response status filter")
+ 	statusClass := flags.Int("status-class", 0, "HTTP response status class filter")
+ 	limit := flags.Int("limit", 0, "Result limit")
++	beforeCreatedAt := flags.String("before-created-at", "", "Pagination cursor creation timestamp")
++	beforeID := flags.String("before-id", "", "Pagination cursor exchange ID")
+ 	enabled := flags.String("enabled", "", "Set recording policy: true or false")
+ 	if err := flags.Parse(args); err != nil {
+ 		return err
+@@ -88,6 +90,13 @@ func runTrafficCommand(stdout io.Writer, apiBase, token, command string, args []
+ 		if *limit != 0 {
+ 			values.Set("limit", fmt.Sprint(*limit))
+ 		}
++		if (*beforeCreatedAt == "") != (*beforeID == "") {
++			return fmt.Errorf("--before-created-at and --before-id are required together")
++		}
++		if *beforeCreatedAt != "" {
++			values.Set("before_created_at", *beforeCreatedAt)
++			values.Set("before_id", *beforeID)
++		}
+ 		if encoded := values.Encode(); encoded != "" {
+ 			target += "?" + encoded
+ 		}
+diff --git a/internal/session/lifecycle.go b/internal/session/lifecycle.go
+index eda0d25..0111445 100644
+--- a/internal/session/lifecycle.go
++++ b/internal/session/lifecycle.go
+@@ -227,6 +227,8 @@ func deleteSessionOwnedRowsTx(tx *sql.Tx, id string) error {
+ 		label string
+ 		query string
+ 	}{
++		{"Session HTTP traffic exchanges", `DELETE FROM traffic_exchanges WHERE session_id=?`},
++		{"Session HTTP traffic policy", `DELETE FROM traffic_recording_policies WHERE owner_kind='session' AND owner_id=?`},
+ 		{"Session Events", `DELETE FROM session_events WHERE session_id=?`},
+ 		{"Session continuations", `DELETE FROM session_continuations WHERE session_id=?`},
+ 		{"Session Runtime configs", `DELETE FROM session_runtime_config_versions WHERE session_id=?`},
+diff --git a/internal/store/schema_traffic.go b/internal/store/schema_traffic.go
+index 34c763f..6f974b2 100644
+--- a/internal/store/schema_traffic.go
++++ b/internal/store/schema_traffic.go
+@@ -40,6 +40,13 @@ func ensureTrafficSchema(db *sql.DB) error {
+ 		`CREATE INDEX IF NOT EXISTS idx_traffic_exchanges_session_created ON traffic_exchanges(session_id,created_at DESC)`,
+ 		`CREATE INDEX IF NOT EXISTS idx_traffic_exchanges_project_host ON traffic_exchanges(project_id,host)`,
+ 		`CREATE INDEX IF NOT EXISTS idx_traffic_exchanges_asset ON traffic_exchanges(project_id,asset_id)`,
++		`CREATE TABLE IF NOT EXISTS traffic_excluded_provider_endpoints (
++	host TEXT NOT NULL,
++	port TEXT NOT NULL,
++	path_prefix TEXT NOT NULL DEFAULT '',
++	created_at TEXT NOT NULL,
++	PRIMARY KEY (host,port,path_prefix)
++)`,
+ 		`CREATE TABLE IF NOT EXISTS traffic_recording_policies (
+ 	owner_kind TEXT NOT NULL CHECK (owner_kind IN ('project','session')),
+ 	owner_id TEXT NOT NULL,
+diff --git a/internal/traffic/exclusions.go b/internal/traffic/exclusions.go
+index c2058db..5b78b75 100644
+--- a/internal/traffic/exclusions.go
++++ b/internal/traffic/exclusions.go
+@@ -7,41 +7,31 @@ import (
+ )
+ 
+ var wellKnownModelProviderHosts = []string{
+-	"api.openai.com",
+-	"openai.azure.com",
+-	"api.anthropic.com",
+-	"generativelanguage.googleapis.com",
+-	"aiplatform.googleapis.com",
+-	"openrouter.ai",
+-	"api.deepseek.com",
+-	"api.moonshot.cn",
+-	"dashscope.aliyuncs.com",
+-	"api.groq.com",
+-	"api.mistral.ai",
+-	"api.cohere.ai",
++	"api.openai.com", "openai.azure.com", "api.anthropic.com", "generativelanguage.googleapis.com",
++	"aiplatform.googleapis.com", "openrouter.ai", "api.deepseek.com", "api.moonshot.cn",
++	"dashscope.aliyuncs.com", "api.groq.com", "api.mistral.ai", "api.cohere.ai",
+ }
+ 
+ var wellKnownWebSearchHosts = []string{
+-	"exa.ai",
+-	"mcp.exa.ai",
+-	"api.exa.ai",
+-	"api.tavily.com",
+-	"google.serper.dev",
+-	"api.search.brave.com",
+-	"serpapi.com",
++	"exa.ai", "mcp.exa.ai", "api.exa.ai", "api.tavily.com", "google.serper.dev", "api.search.brave.com", "serpapi.com",
+ }
+ 
+-func normalizedHostPort(raw string) (string, string) {
++type providerEndpoint struct {
++	host string
++	port string
++	path string
++}
++
++func normalizedProviderEndpoint(raw string) providerEndpoint {
+ 	parsed, err := url.Parse(strings.TrimSpace(raw))
+ 	if err != nil || parsed.Host == "" {
+ 		if !strings.Contains(raw, "://") {
+ 			parsed, err = url.Parse("https://" + strings.TrimSpace(raw))
+ 		}
+ 		if err != nil || parsed == nil {
+-			return "", ""
++			return providerEndpoint{}
+ 		}
+ 	}
+-	host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
+ 	port := parsed.Port()
+ 	if port == "" {
+ 		if parsed.Scheme == "http" {
+@@ -50,33 +40,34 @@ func normalizedHostPort(raw string) (string, string) {
+ 			port = "443"
+ 		}
+ 	}
+-	return host, port
++	path := strings.TrimSuffix(parsed.EscapedPath(), "/")
++	return providerEndpoint{host: strings.ToLower(strings.TrimSuffix(parsed.Hostname(), ".")), port: port, path: path}
+ }
+ 
+ func hostMatches(host, candidate string) bool {
+ 	return host == candidate || strings.HasSuffix(host, "."+candidate)
+ }
+ 
+-func matchesConfiguredProvider(targetHost, targetPort, providerRaw string) bool {
+-	providerHost, providerPort := normalizedHostPort(providerRaw)
+-	if providerHost == "" {
++func pathMatches(path, prefix string) bool {
++	if prefix == "" || prefix == "/" {
++		return true
++	}
++	return path == prefix || strings.HasPrefix(path, prefix+"/")
++}
++
++func matchesConfiguredProvider(parsed *url.URL, providerRaw string) bool {
++	provider := normalizedProviderEndpoint(providerRaw)
++	if provider.host == "" {
+ 		return false
+ 	}
+-	return targetHost == providerHost && targetPort == providerPort
++	target := normalizedProviderEndpoint(parsed.String())
++	return target.host == provider.host && target.port == provider.port && pathMatches(target.path, provider.path)
+ }
+ 
+ func isModelProviderURL(parsed *url.URL, configured []string) bool {
+ 	host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
+-	port := parsed.Port()
+-	if port == "" {
+-		if parsed.Scheme == "http" {
+-			port = "80"
+-		} else {
+-			port = "443"
+-		}
+-	}
+ 	for _, configuredURL := range configured {
+-		if matchesConfiguredProvider(host, port, configuredURL) {
++		if matchesConfiguredProvider(parsed, configuredURL) {
+ 			return true
+ 		}
+ 	}
+@@ -85,40 +76,20 @@ func isModelProviderURL(parsed *url.URL, configured []string) bool {
+ 			return true
+ 		}
+ 	}
+-	if strings.HasPrefix(host, "bedrock-runtime.") && strings.HasSuffix(host, ".amazonaws.com") {
+-		return true
+-	}
+-	return false
++	return strings.HasPrefix(host, "bedrock-runtime.") && strings.HasSuffix(host, ".amazonaws.com")
+ }
+ 
+-func isWebSearchURL(parsed *url.URL, requestBody string) bool {
++func isWebSearchURL(parsed *url.URL) bool {
+ 	host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
+ 	for _, candidate := range wellKnownWebSearchHosts {
+ 		if hostMatches(host, candidate) {
+ 			return true
+ 		}
+ 	}
+-	path := strings.ToLower(parsed.EscapedPath())
+-	if strings.Contains(path, "pi-web-access") {
+-		return true
+-	}
+-	query := parsed.Query()
+-	for _, key := range []string{"tool", "tool_name", "name"} {
+-		value := strings.ToLower(query.Get(key))
+-		if value == "web_search" || value == "web-search" {
+-			return true
+-		}
+-	}
+-	lowerBody := strings.ToLower(requestBody)
+-	for _, marker := range []string{`"web_search"`, `"web-search"`, `"name":"web_search"`, `"tool":"web_search"`} {
+-		if strings.Contains(lowerBody, marker) {
+-			return true
+-		}
+-	}
+-	return false
++	return strings.Contains(strings.ToLower(parsed.EscapedPath()), "pi-web-access")
+ }
+ 
+-func exclusionReason(rawURL, requestBody string, configuredProviders []string) string {
++func exclusionReason(rawURL string, configuredProviders []string) string {
+ 	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+ 	if err != nil || parsed.Hostname() == "" {
+ 		return ""
+@@ -126,7 +97,7 @@ func exclusionReason(rawURL, requestBody string, configuredProviders []string) s
+ 	if isModelProviderURL(parsed, configuredProviders) {
+ 		return ExclusionModelProvider
+ 	}
+-	if isWebSearchURL(parsed, requestBody) {
++	if isWebSearchURL(parsed) {
+ 		return ExclusionWebSearch
+ 	}
+ 	if host := parsed.Hostname(); net.ParseIP(host) == nil && strings.HasSuffix(strings.ToLower(host), ".amazonaws.com") && strings.Contains(strings.ToLower(host), "bedrock-runtime") {
+diff --git a/internal/traffic/masking.go b/internal/traffic/masking.go
+index e931dcd..f381054 100644
+--- a/internal/traffic/masking.go
++++ b/internal/traffic/masking.go
+@@ -9,9 +9,6 @@ import (
+ 
+ const redactedValue = "[redacted]"
+ 
+-// Masker is the pluggable local masking hook. Implementations must run on the
+-// local host and must not send exchange content to a remote service. The
+-// service always applies the safe default first; a hook can only add masking.
+ type Masker interface {
+ 	MaskExchange(input ExchangeInput) (ExchangeInput, []string)
+ }
+@@ -25,7 +22,7 @@ func (fn MaskFunc) MaskExchange(input ExchangeInput) (ExchangeInput, []string) {
+ type defaultLocalMasker struct{}
+ 
+ var sensitiveNamePattern = regexp.MustCompile(`(?i)(^|[^a-z0-9])(authorization|proxy-authorization|cookie|set-cookie|api[-_]?key|x-api-key|auth[-_]?token|access[-_]?token|refresh[-_]?token|id[-_]?token|session[-_]?token|csrf[-_]?token|xsrf[-_]?token|token|secret|password|passwd|pwd|credential|private[-_]?key|client[-_]?secret)([^a-z0-9]|$)`)
+-var jsonSecretPattern = regexp.MustCompile(`(?i)("(password|passwd|pwd|token|access_token|refresh_token|id_token|api_key|apikey|secret|client_secret|authorization|credential|session|csrf_token|xsrf_token)"\s*:\s*")([^"]*)(")`)
++var jsonSecretPattern = regexp.MustCompile(`(?i)("(password|passwd|pwd|token|access_token|refresh_token|id_token|api_key|apikey|secret|client_secret|authorization|credential|session|csrf_token|xsrf_token)"\s*:\s*")((\\.|[^"\\])*)(")`)
+ var formSecretPattern = regexp.MustCompile(`(?i)\b(password|passwd|pwd|token|access_token|refresh_token|id_token|api_key|apikey|secret|client_secret|authorization|credential|session|csrf_token|xsrf_token)(\s*[=:]\s*)([^\s&;,]+)`)
+ var bearerPattern = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}`)
+ var jwtPattern = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
+@@ -38,7 +35,7 @@ func sensitiveName(name string) bool {
+ 
+ func maskSecretText(value string) (string, bool) {
+ 	masked := privateKeyPattern.ReplaceAllString(value, "[redacted-private-key]")
+-	masked = jsonSecretPattern.ReplaceAllString(masked, `${1}`+redactedValue+`${4}`)
++	masked = jsonSecretPattern.ReplaceAllString(masked, `${1}`+redactedValue+`${5}`)
+ 	masked = formSecretPattern.ReplaceAllString(masked, `${1}${2}`+redactedValue)
+ 	masked = bearerPattern.ReplaceAllString(masked, "Bearer "+redactedValue)
+ 	masked = jwtPattern.ReplaceAllString(masked, redactedValue)
+@@ -91,8 +88,14 @@ func maskURLSecrets(raw string, fields map[string]bool) string {
+ 		fields["url.userinfo"] = true
+ 		changed = true
+ 	}
+-	query := parsed.Query()
++	query, queryErr := url.ParseQuery(parsed.RawQuery)
+ 	queryChanged := false
++	if queryErr != nil && parsed.RawQuery != "" {
++		parsed.RawQuery = "query=" + url.QueryEscape(redactedValue)
++		fields["url.query"] = true
++		changed = true
++		query = url.Values{}
++	}
+ 	for key, values := range query {
+ 		for index, value := range values {
+ 			if sensitiveName(key) {
+@@ -148,5 +151,12 @@ func (defaultLocalMasker) MaskExchange(input ExchangeInput) (ExchangeInput, []st
+ 		masked.ResponseBody = value
+ 		fields["response_body"] = true
+ 	}
++	if input.Error != "" {
++		errorText := strings.ReplaceAll(input.Error, input.URL, masked.URL)
++		if value, changed := maskSecretText(errorText); changed || errorText != input.Error {
++			masked.Error = value
++			fields["error"] = true
++		}
++	}
+ 	return masked, sortedMaskedFields(fields)
+ }
+diff --git a/internal/traffic/model.go b/internal/traffic/model.go
+index d1e5530..566f651 100644
+--- a/internal/traffic/model.go
++++ b/internal/traffic/model.go
+@@ -1,5 +1,3 @@
+-// Package traffic owns durable HTTP exchange evidence, its local masking
+-// boundary, hard recording exclusions, and Project or Session recording policy.
+ package traffic
+ 
+ import (
+@@ -117,13 +115,15 @@ type Policy struct {
+ }
+ 
+ type ListFilter struct {
+-	Query       string
+-	Method      string
+-	OwnerKind   string
+-	AssetID     string
+-	Status      int
+-	StatusClass int
+-	Limit       int
++	Query           string
++	Method          string
++	OwnerKind       string
++	AssetID         string
++	Status          int
++	StatusClass     int
++	Limit           int
++	BeforeCreatedAt string
++	BeforeID        string
+ }
+ 
+ type EvidenceSnapshot struct {
+diff --git a/internal/traffic/security_regression_test.go b/internal/traffic/security_regression_test.go
+new file mode 100644
+index 0000000..8f980a5
+--- /dev/null
++++ b/internal/traffic/security_regression_test.go
+@@ -0,0 +1,70 @@
++package traffic
++
++import (
++	"context"
++	"strings"
++	"testing"
++	"time"
++)
++
++func TestMaskingCoversEscapedJSONSecretsErrorsAndBrokenQueries(t *testing.T) {
++	service, projects, _ := newTestService(t)
++	projectID := createProject(t, projects)
++	input := validInput()
++	input.URL = "https://user:pass@example.com/login?token=secret%zz"
++	input.RequestBody = `{"password":"abc\\\"def-secret"}`
++	input.Error = `Post "https://user:pass@example.com/login?token=secret%zz": dial failed`
++	result, err := service.RecordProject(context.Background(), projectID, input, Origin{Kind: OriginOperator})
++	if err != nil {
++		t.Fatalf("record: %v", err)
++	}
++	exchange := result.Exchange
++	for _, leaked := range []string{"abc", "def-secret", "user:pass", "token=secret%zz"} {
++		if strings.Contains(exchange.RequestBody, leaked) || strings.Contains(exchange.Error, leaked) || strings.Contains(exchange.URL, leaked) {
++			t.Fatalf("secret %q leaked: body=%q error=%q url=%q", leaked, exchange.RequestBody, exchange.Error, exchange.URL)
++		}
++	}
++}
++
++func TestProviderExclusionsArePathAwareAndRemembered(t *testing.T) {
++	service, projects, db := newTestService(t)
++	projectID := createProject(t, projects)
++	now := time.Now().UTC().Format(time.RFC3339Nano)
++	if _, err := db.Exec(`INSERT INTO model_providers (id,name,base_url,protocols_json,endpoints_json,catalog_json,created_at,updated_at) VALUES ('provider-1','Proxy','https://proxy.example/v1','[]','[]','{}',?,?)`, now, now); err != nil {
++		t.Fatal(err)
++	}
++	input := validInput()
++	input.URL = "https://proxy.example/v1/chat/completions"
++	result, err := service.RecordProject(context.Background(), projectID, input, Origin{Kind: OriginOperator})
++	if err != nil || result.Disposition != DispositionExcluded {
++		t.Fatalf("provider path result=%#v err=%v", result, err)
++	}
++	input.URL = "https://proxy.example/public/status"
++	result, err = service.RecordProject(context.Background(), projectID, input, Origin{Kind: OriginOperator})
++	if err != nil || result.Disposition != DispositionRecorded {
++		t.Fatalf("shared host app result=%#v err=%v", result, err)
++	}
++	if _, err := db.Exec(`UPDATE model_providers SET base_url='https://replacement.example/v1' WHERE id='provider-1'`); err != nil {
++		t.Fatal(err)
++	}
++	input.URL = "https://proxy.example/v1/chat/completions"
++	result, err = service.RecordProject(context.Background(), projectID, input, Origin{Kind: OriginOperator})
++	if err != nil || result.Disposition != DispositionExcluded {
++		t.Fatalf("remembered provider result=%#v err=%v", result, err)
++	}
++}
++
++func TestOrdinaryWebSearchFieldIsNotExcluded(t *testing.T) {
++	service, projects, _ := newTestService(t)
++	projectID := createProject(t, projects)
++	input := validInput()
++	input.URL = "https://example.com/api/preferences"
++	input.RequestBody = `{"web_search":true}`
++	result, err := service.RecordProject(context.Background(), projectID, input, Origin{Kind: OriginOperator})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if result.Disposition != DispositionRecorded {
++		t.Fatalf("ordinary JSON discarded: %#v", result)
++	}
++}
+diff --git a/internal/traffic/service.go b/internal/traffic/service.go
+index 832581d..9cc23ef 100644
+--- a/internal/traffic/service.go
++++ b/internal/traffic/service.go
+@@ -9,6 +9,7 @@ import (
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
++	"net"
+ 	"net/url"
+ 	"sort"
+ 	"strings"
+@@ -237,11 +238,11 @@ func (s *Service) configuredProviderURLs(ctx context.Context) ([]string, error)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	defer rows.Close()
+ 	configured := []string{}
+ 	for rows.Next() {
+ 		var baseURL, endpointsJSON string
+ 		if err := rows.Scan(&baseURL, &endpointsJSON); err != nil {
++			_ = rows.Close()
+ 			return nil, err
+ 		}
+ 		if strings.TrimSpace(baseURL) != "" {
+@@ -258,7 +259,49 @@ func (s *Service) configuredProviderURLs(ctx context.Context) ([]string, error)
+ 			}
+ 		}
+ 	}
+-	return configured, rows.Err()
++	if err := rows.Err(); err != nil {
++		_ = rows.Close()
++		return nil, err
++	}
++	if err := rows.Close(); err != nil {
++		return nil, err
++	}
++	now := time.Now().UTC().Format(time.RFC3339Nano)
++	for _, raw := range configured {
++		endpoint := normalizedProviderEndpoint(raw)
++		if endpoint.host == "" {
++			continue
++		}
++		if _, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO traffic_excluded_provider_endpoints (host,port,path_prefix,created_at) VALUES (?,?,?,?)`, endpoint.host, endpoint.port, endpoint.path, now); err != nil {
++			return nil, err
++		}
++	}
++	remembered, err := s.db.QueryContext(ctx, `SELECT host,port,path_prefix FROM traffic_excluded_provider_endpoints`)
++	if err != nil {
++		return nil, err
++	}
++	defer remembered.Close()
++	result := append([]string{}, configured...)
++	seen := map[string]bool{}
++	for _, raw := range configured {
++		seen[raw] = true
++	}
++	for remembered.Next() {
++		var host, port, path string
++		if err := remembered.Scan(&host, &port, &path); err != nil {
++			return nil, err
++		}
++		scheme := "https"
++		if port == "80" {
++			scheme = "http"
++		}
++		raw := scheme + "://" + net.JoinHostPort(host, port) + path
++		if !seen[raw] {
++			seen[raw] = true
++			result = append(result, raw)
++		}
++	}
++	return result, remembered.Err()
+ }
+ 
+ func (s *Service) validateProjectRuntimeOrigin(ctx context.Context, projectID string, origin Origin) error {
+@@ -310,9 +353,13 @@ func (s *Service) validateAsset(ctx context.Context, projectID, assetID string)
+ 	return err
+ }
+ 
+-func (s *Service) policyEnabled(ctx context.Context, ownerKind, ownerID string) (bool, error) {
+-	policy, err := s.Policy(ctx, ownerKind, ownerID)
+-	return policy.Enabled, err
++func policyEnabledTx(ctx context.Context, tx *sql.Tx, ownerKind, ownerID string) (bool, error) {
++	var enabled int
++	err := tx.QueryRowContext(ctx, `SELECT enabled FROM traffic_recording_policies WHERE owner_kind=? AND owner_id=?`, ownerKind, ownerID).Scan(&enabled)
++	if errors.Is(err, sql.ErrNoRows) {
++		return true, nil
++	}
++	return enabled != 0, err
+ }
+ 
+ func (s *Service) RecordProject(ctx context.Context, projectID string, input ExchangeInput, origin Origin) (RecordResult, error) {
+@@ -340,10 +387,15 @@ func (s *Service) RecordProject(ctx context.Context, projectID string, input Exc
+ 	if err != nil {
+ 		return RecordResult{}, err
+ 	}
+-	if reason := exclusionReason(input.URL, input.RequestBody, providers); reason != "" {
++	if reason := exclusionReason(input.URL, providers); reason != "" {
+ 		return RecordResult{Disposition: DispositionExcluded, Reason: reason}, nil
+ 	}
+-	enabled, err := s.policyEnabled(ctx, PolicyProject, projectID)
++	tx, err := s.db.BeginTx(ctx, nil)
++	if err != nil {
++		return RecordResult{}, err
++	}
++	defer tx.Rollback()
++	enabled, err := policyEnabledTx(ctx, tx, PolicyProject, projectID)
+ 	if err != nil {
+ 		return RecordResult{}, err
+ 	}
+@@ -356,11 +408,6 @@ func (s *Service) RecordProject(ctx context.Context, projectID string, input Exc
+ 	if err != nil {
+ 		return RecordResult{}, err
+ 	}
+-	tx, err := s.db.BeginTx(ctx, nil)
+-	if err != nil {
+-		return RecordResult{}, err
+-	}
+-	defer tx.Rollback()
+ 	if err := insertExchange(ctx, tx, exchange); err != nil {
+ 		return RecordResult{}, fmt.Errorf("store HTTP traffic exchange: %w", err)
+ 	}
+@@ -395,10 +442,15 @@ func (s *Service) RecordSession(ctx context.Context, sessionID string, input Exc
+ 	if err != nil {
+ 		return RecordResult{}, err
+ 	}
+-	if reason := exclusionReason(input.URL, input.RequestBody, providers); reason != "" {
++	if reason := exclusionReason(input.URL, providers); reason != "" {
+ 		return RecordResult{Disposition: DispositionExcluded, Reason: reason}, nil
+ 	}
+-	enabled, err := s.policyEnabled(ctx, PolicySession, sessionID)
++	tx, err := s.db.BeginTx(ctx, nil)
++	if err != nil {
++		return RecordResult{}, err
++	}
++	defer tx.Rollback()
++	enabled, err := policyEnabledTx(ctx, tx, PolicySession, sessionID)
+ 	if err != nil {
+ 		return RecordResult{}, err
+ 	}
+@@ -410,11 +462,6 @@ func (s *Service) RecordSession(ctx context.Context, sessionID string, input Exc
+ 	if err != nil {
+ 		return RecordResult{}, err
+ 	}
+-	tx, err := s.db.BeginTx(ctx, nil)
+-	if err != nil {
+-		return RecordResult{}, err
+-	}
+-	defer tx.Rollback()
+ 	if err := insertExchange(ctx, tx, exchange); err != nil {
+ 		return RecordResult{}, fmt.Errorf("store HTTP traffic exchange: %w", err)
+ 	}
+diff --git a/internal/traffic/service_test.go b/internal/traffic/service_test.go
+index f233c8e..0bb87b4 100644
+--- a/internal/traffic/service_test.go
++++ b/internal/traffic/service_test.go
+@@ -93,11 +93,11 @@ func TestHardExclusionsNeverStoreProviderOrWebSearch(t *testing.T) {
+ 		"https://api.openai.com/v1/chat/completions",
+ 		"http://127.0.0.1:11434/v1/chat/completions",
+ 		"https://mcp.exa.ai/mcp",
+-		"https://target.example/mcp",
++		"https://target.example/pi-web-access/mcp",
+ 	} {
+ 		input := validInput()
+ 		input.URL = target
+-		if target == "https://target.example/mcp" {
++		if target == "https://target.example/pi-web-access/mcp" {
+ 			input.RequestBody = `{"jsonrpc":"2.0","method":"tools/call","params":{"name":"web_search","arguments":{"query":"secret"}}}`
+ 		}
+ 		result, err := service.RecordProject(context.Background(), projectID, input, Origin{Kind: OriginOperator})
+diff --git a/internal/traffic/storage.go b/internal/traffic/storage.go
+index 62e8883..4dbd2af 100644
+--- a/internal/traffic/storage.go
++++ b/internal/traffic/storage.go
+@@ -128,7 +128,7 @@ func listExchanges(ctx context.Context, q queryer, scopeColumn, scopeID string,
+ 		where = append(where, "response_status=?")
+ 		args = append(args, filter.Status)
+ 	}
+-	if filter.StatusClass >= 2 && filter.StatusClass <= 5 {
++	if filter.StatusClass >= 1 && filter.StatusClass <= 5 {
+ 		where = append(where, "response_status BETWEEN ? AND ?")
+ 		args = append(args, filter.StatusClass*100, filter.StatusClass*100+99)
+ 	}
+@@ -139,6 +139,10 @@ func listExchanges(ctx context.Context, q queryer, scopeColumn, scopeID string,
+ 			args = append(args, like)
+ 		}
+ 	}
++	if filter.BeforeCreatedAt != "" && filter.BeforeID != "" {
++		where = append(where, "(created_at<? OR (created_at=? AND id<?))")
++		args = append(args, filter.BeforeCreatedAt, filter.BeforeCreatedAt, filter.BeforeID)
++	}
+ 	limit := filter.Limit
+ 	if limit <= 0 {
+ 		limit = 200
+diff --git a/web/src/demo/demoApi.ts b/web/src/demo/demoApi.ts
+index 2563684..3467e48 100644
+--- a/web/src/demo/demoApi.ts
++++ b/web/src/demo/demoApi.ts
+@@ -381,6 +381,20 @@ const demoAssetCoverage = {
+   uncovered_in_scope_asset_ids: ["demo-asset-ip", "demo-asset-service"],
+ };
+ 
++const demoTrafficExchange = {
++  id: "demo-traffic-login", project_id: PROJECT_ID, owner_kind: "task", task_id: TASK_ID, session_id: "",
++  continuation_id: "demo-continuation", actor_id: "runtime:demo", method: "POST",
++  url: "http://172.17.0.1:8080/login", scheme: "http", host: "172.17.0.1", port: 8080, path: "/login", query: "",
++  request_headers: { Authorization: ["[redacted]"], "Content-Type": ["application/json"] },
++  request_body: "{\"username\":\"demo\",\"password\":\"[redacted]\"}", request_body_truncated: false, request_body_bytes: 55,
++  response_status: 200, response_headers: { "Content-Type": ["application/json"] }, response_body: "{\"ok\":true}",
++  response_body_truncated: false, response_body_bytes: 11, started_at: updatedAt, duration_ms: 38,
++  asset_id: "demo-asset-endpoint", error: "", masked_fields: ["request_headers.authorization", "request_body"],
++  masker: "default-local-redaction/v1", created_at: updatedAt,
++};
++
++const demoTrafficPolicy = { owner_kind: "project", owner_id: PROJECT_ID, enabled: true, defaulted: true, updated_by_kind: "", updated_by_actor_id: "", updated_at: "" };
++
+ const readRoutes: Array<[RegExp, unknown | ((path: string) => unknown)]> = [
+   [/^\/api\/projects$/, { projects: [project] }],
+   [/^\/api\/workspace\/navigation(?:\?.*)?$/, { revision: "demo-12", changed: true, projects: [{ ...project, tasks: [task] }] }],
+@@ -389,6 +403,8 @@ const readRoutes: Array<[RegExp, unknown | ((path: string) => unknown)]> = [
+   [new RegExp(`^/api/projects/${PROJECT_ID}/scope-expansions$`), { expansions: [] }],
+   [new RegExp(`^/api/projects/${PROJECT_ID}/assets$`), { assets: demoAssets }],
+   [new RegExp(`^/api/projects/${PROJECT_ID}/assets/coverage$`), demoAssetCoverage],
++  [new RegExp(`^/api/projects/${PROJECT_ID}/traffic/exchanges(?:\\?.*)?$`), { exchanges: [demoTrafficExchange] }],
++  [new RegExp(`^/api/projects/${PROJECT_ID}/traffic/policy$`), demoTrafficPolicy],
+   [new RegExp(`^/api/projects/${PROJECT_ID}/dashboard$`), {
+     project_id: PROJECT_ID,
+     name: project.name,
+diff --git a/web/src/pages/TrafficPage.tsx b/web/src/pages/TrafficPage.tsx
+index 93346cc..4aeb523 100644
+--- a/web/src/pages/TrafficPage.tsx
++++ b/web/src/pages/TrafficPage.tsx
+@@ -25,6 +25,15 @@ function targetLabel(exchange: TrafficExchange): string {
+   return `${exchange.host}${exchange.path || "/"}${exchange.query ? `?${exchange.query}` : ""}`;
+ }
+ 
++function trafficFilters(query: string, method: string, statusClass: string): URLSearchParams {
++  const filters = new URLSearchParams();
++  if (query.trim()) filters.set("q", query.trim());
++  if (method !== "all") filters.set("method", method);
++  if (statusClass !== "all") filters.set("status_class", statusClass);
++  filters.set("limit", "200");
++  return filters;
++}
++
+ async function fetchTraffic(projectId: string, filters: URLSearchParams): Promise<[Project, TrafficExchange[], TrafficPolicy]> {
+   const suffix = filters.size ? `?${filters.toString()}` : "";
+   const [project, list, policy] = await Promise.all([
+@@ -82,19 +91,17 @@ export function TrafficPage() {
+   const [method, setMethod] = useState("all");
+   const [statusClass, setStatusClass] = useState("all");
+   const [loading, setLoading] = useState(true);
++  const [hasMore, setHasMore] = useState(false);
+   const [busy, setBusy] = useState(false);
+   const [error, setError] = useState("");
+   const [notice, setNotice] = useState("");
+ 
+   const load = useCallback(async () => {
+     if (!projectId) return;
+-    const filters = new URLSearchParams();
+-    if (query.trim()) filters.set("q", query.trim());
+-    if (method !== "all") filters.set("method", method);
+-    if (statusClass !== "all") filters.set("status_class", statusClass);
+-    const [nextProject, nextExchanges, nextPolicy] = await fetchTraffic(projectId, filters);
++    const [nextProject, nextExchanges, nextPolicy] = await fetchTraffic(projectId, trafficFilters(query, method, statusClass));
+     setProject(nextProject);
+     setExchanges(nextExchanges);
++    setHasMore(nextExchanges.length === 200);
+     setPolicy(nextPolicy);
+     setSelectedID((current) => current && nextExchanges.some((item) => item.id === current) ? current : nextExchanges[0]?.id ?? "");
+   }, [method, projectId, query, statusClass]);
+@@ -117,6 +124,25 @@ export function TrafficPage() {
+ 
+   const selected = useMemo(() => exchanges.find((item) => item.id === selectedID), [exchanges, selectedID]);
+ 
++  const loadMore = async () => {
++    const oldest = exchanges[exchanges.length - 1];
++    if (!oldest) return;
++    setBusy(true);
++    try {
++      const filters = trafficFilters(query, method, statusClass);
++      filters.set("before_created_at", oldest.created_at);
++      filters.set("before_id", oldest.id);
++      const result = await apiGet<TrafficExchangeList>(`/api/projects/${projectId}/traffic/exchanges?${filters.toString()}`);
++      const next = result.exchanges ?? [];
++      setExchanges((current) => [...current, ...next.filter((item) => !current.some((existing) => existing.id === item.id))]);
++      setHasMore(next.length === 200);
++    } catch (err) {
++      setError(err instanceof Error ? err.message : "Cannot load older HTTP traffic");
++    } finally {
++      setBusy(false);
++    }
++  };
++
+   const toggleRecording = async () => {
+     if (!policy) return;
+     setBusy(true);
+@@ -214,7 +240,11 @@ export function TrafficPage() {
+                       onClick={() => setSelectedID(exchange.id)}
+                     >
+                       <td className="py-3 pr-3 font-mono text-xs font-semibold">{exchange.method}</td>
+-                      <td className="max-w-[360px] truncate py-3 pr-3" title={exchange.url}>{targetLabel(exchange)}</td>
++                      <td className="max-w-[360px] truncate py-3 pr-3" title={exchange.url}>
++                        <button type="button" className="max-w-full truncate text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" onClick={() => setSelectedID(exchange.id)}>
++                          {targetLabel(exchange)}
++                        </button>
++                      </td>
+                       <td className="py-3 pr-3"><Badge variant={statusVariant(exchange.response_status)}>{exchange.response_status || "error"}</Badge></td>
+                       <td className="py-3 pr-3 text-muted-foreground">{ownerLabel(exchange)}</td>
+                       <td className="py-3 pr-3 text-xs text-muted-foreground">{formatDateTime(exchange.started_at)}</td>
+@@ -224,6 +254,11 @@ export function TrafficPage() {
+               </table>
+             </div>
+           )}
++          {hasMore && (
++            <div className="mt-3 flex justify-center">
++              <Button type="button" variant="outline" size="sm" onClick={loadMore} disabled={busy}>Load older exchanges</Button>
++            </div>
++          )}
+         </Card>
+ 
+         <Card>
