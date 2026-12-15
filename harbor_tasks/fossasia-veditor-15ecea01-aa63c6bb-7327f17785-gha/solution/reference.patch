@@ -1,0 +1,467 @@
+diff --git a/app/routes/admin.py b/app/routes/admin.py
+index ff17ca9..68244a2 100644
+--- a/app/routes/admin.py
++++ b/app/routes/admin.py
+@@ -22,7 +22,6 @@ from app.config import (
+     PREVIEW_PRESETS,
+     SYSTEM_SETTING_DEFINITIONS,
+     SettingDefinition,
+-    get_setting,
+     settings,
+ )
+ from app.db import get_db
+@@ -776,13 +775,6 @@ def admin_event_detail(
+         "waiting": counts["waiting_for_files"],
+     }
+ 
+-    global_hours = get_setting(
+-        "speaker_magic_link_expire_hours",
+-        default=settings.speaker_magic_link_expire_hours,
+-        db=db,
+-    )
+-    status_msg = request.query_params.get("status")
+-
+     return templates.TemplateResponse(
+         request,
+         "admin_event_detail.html.jinja",
+@@ -791,69 +783,5 @@ def admin_event_detail(
+             "talks": talks,
+             "event_stats": event_stats,
+             "progress_pct": progress_pct,
+-            "global_speaker_magic_link_expire_hours": int(global_hours),
+-            "status_msg": status_msg,
+         },
+     )
+-
+-
+-@router.post("/events/{event_id}/settings")
+-async def update_admin_event_settings(
+-    event_id: int,
+-    request: Request,
+-    db: Annotated[Session, Depends(get_db)],
+-):
+-    event = db.get(models.Event, event_id)
+-    if not event:
+-        raise HTTPException(
+-            status_code=status.HTTP_404_NOT_FOUND,
+-            detail="Event not found",
+-        )
+-    raw_val = None
+-    if "application/json" in request.headers.get("content-type", ""):
+-        try:
+-            payload = await request.json()
+-            if not isinstance(payload, dict):
+-                raise TypeError
+-            raw_val = payload.get("speaker_magic_link_expire_hours")
+-        except TypeError, ValueError, json.JSONDecodeError:
+-            raise HTTPException(
+-                status_code=status.HTTP_400_BAD_REQUEST,
+-                detail="JSON payload must be an object",
+-            )
+-    else:
+-        form = await request.form()
+-        raw_val = form.get("speaker_magic_link_expire_hours")
+-
+-    if (
+-        raw_val is None
+-        or str(raw_val).strip() == ""
+-        or str(raw_val).strip().lower() in ("default", "none")
+-    ):
+-        event.speaker_magic_link_expire_hours = None
+-    else:
+-        try:
+-            val = int(raw_val)
+-            if val <= 0:
+-                raise ValueError
+-            event.speaker_magic_link_expire_hours = val
+-        except ValueError, TypeError:
+-            raise HTTPException(
+-                status_code=status.HTTP_400_BAD_REQUEST,
+-                detail="speaker_magic_link_expire_hours must be a positive integer or empty for default",
+-            )
+-
+-    db.commit()
+-    db.refresh(event)
+-
+-    if "application/json" in request.headers.get("content-type", ""):
+-        return {
+-            "status": "ok",
+-            "event_id": event.id,
+-            "speaker_magic_link_expire_hours": event.speaker_magic_link_expire_hours,
+-        }
+-
+-    return RedirectResponse(
+-        url=f"/admin/events/{event_id}?status=settings_saved",
+-        status_code=status.HTTP_303_SEE_OTHER,
+-    )
+diff --git a/app/routes/studio.py b/app/routes/studio.py
+index 88a6867..38515b0 100644
+--- a/app/routes/studio.py
++++ b/app/routes/studio.py
+@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session, selectinload
+ 
+ from app import models, schemas
+ from app.auth import CurrentUser, hash_api_key
+-from app.config import settings
++from app.config import get_setting, settings
+ from app.db import get_db
+ from app.queue import light_queue
+ from app.routes.auth import _get_authenticated_user_from_cookie
+@@ -964,12 +964,18 @@ def list_studio_events(
+         .all()
+     )
+ 
++    global_hours = get_setting(
++        "speaker_magic_link_expire_hours",
++        default=settings.speaker_magic_link_expire_hours,
++        db=db,
++    )
+     return templates.TemplateResponse(
+         request,
+         "events.html.jinja",
+         {
+             "events": events,
+             "error": None,
++            "global_speaker_magic_link_expire_hours": int(global_hours),
+         },
+         headers={"Cache-Control": "no-store"},
+     )
+@@ -980,6 +986,7 @@ def create_studio_event(
+     request: Request,
+     db: Annotated[Session, Depends(get_db)],
+     name: Annotated[str, Form()] = "",
++    speaker_magic_link_expire_hours: Annotated[str, Form()] = "",
+ ):
+     cookie_token = request.cookies.get("veditor_session")
+     if cookie_token and decode_sso_token(cookie_token) is not None:
+@@ -1018,8 +1025,18 @@ def create_studio_event(
+             headers={"Cache-Control": "no-store"},
+         )
+ 
++    parsed_hours = None
++    if speaker_magic_link_expire_hours and str(speaker_magic_link_expire_hours).strip():
++        try:
++            val = int(speaker_magic_link_expire_hours)
++            if val > 0:
++                parsed_hours = val
++        except ValueError, TypeError:
++            pass
++
+     event = models.Event(
+         name=clean_name,
++        speaker_magic_link_expire_hours=parsed_hours,
+         created_by_user_id=user.id,
+     )
+     db.add(event)
+@@ -1038,6 +1055,7 @@ def edit_studio_event(
+     event_id: int,
+     db: Annotated[Session, Depends(get_db)],
+     name: Annotated[str, Form()] = "",
++    speaker_magic_link_expire_hours: Annotated[str, Form()] = "",
+ ):
+     cookie_token = request.cookies.get("veditor_session")
+     if cookie_token and decode_sso_token(cookie_token) is not None:
+@@ -1076,6 +1094,17 @@ def edit_studio_event(
+         )
+ 
+     event.name = clean_name
++    if speaker_magic_link_expire_hours is not None:
++        raw_h = str(speaker_magic_link_expire_hours).strip()
++        if not raw_h or raw_h.lower() in ("default", "none"):
++            event.speaker_magic_link_expire_hours = None
++        else:
++            try:
++                val = int(raw_h)
++                if val > 0:
++                    event.speaker_magic_link_expire_hours = val
++            except ValueError, TypeError:
++                pass
+     db.commit()
+     return RedirectResponse(url="/studio/events", status_code=status.HTTP_303_SEE_OTHER)
+ 
+diff --git a/app/ui/static/js/events.js b/app/ui/static/js/events.js
+index 50029aa..849f3b7 100644
+--- a/app/ui/static/js/events.js
++++ b/app/ui/static/js/events.js
+@@ -14,10 +14,15 @@ document.addEventListener('DOMContentLoaded', () => {
+     btn.addEventListener('click', () => {
+       const id = btn.getAttribute('data-event-id');
+       const name = btn.getAttribute('data-event-name');
++      const expireHours = btn.getAttribute('data-event-expire-hours') || '';
++      const editExpire = document.getElementById('edit-event-review-window');
+       if (editForm && editInput) {
+         editForm.action = `/studio/events/${id}/edit`;
+         editInput.value = name || '';
+       }
++      if (editExpire) {
++        editExpire.value = expireHours;
++      }
+       if (editModal) {
+         editModal.classList.add('active');
+         if (editInput) editInput.focus();
+diff --git a/app/ui/templates/admin_event_detail.html.jinja b/app/ui/templates/admin_event_detail.html.jinja
+index d0a5a8f..2fe20ea 100644
+--- a/app/ui/templates/admin_event_detail.html.jinja
++++ b/app/ui/templates/admin_event_detail.html.jinja
+@@ -35,16 +35,6 @@
+ {% block content %}
+ <div class="page-body">
+ 
+-  {% if status_msg == 'settings_saved' %}
+-  <div class="admin-alert alert-success" role="alert" style="margin-bottom: 20px; display: flex; align-items: center; gap: 10px; padding: 12px 16px; background: rgba(34, 197, 94, 0.1); border: 1px solid rgba(34, 197, 94, 0.3); border-radius: 8px; color: #16a34a;">
+-    <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+-      <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path>
+-      <polyline points="22 4 12 14.01 9 11.01"></polyline>
+-    </svg>
+-    <span>Event review settings saved successfully.</span>
+-  </div>
+-  {% endif %}
+-
+   <!-- Event Header Card -->
+   <div class="event-detail-header">
+     <div class="event-detail-info">
+@@ -70,27 +60,6 @@
+     </div>
+   </div>
+ 
+-  <!-- Event Settings & Overrides Card -->
+-  <div class="event-settings-card" style="background: var(--v-bg-card); border: 1px solid var(--v-border-subtle); border-radius: var(--v-radius-md); padding: 16px 24px; margin-bottom: 24px;">
+-    <form method="POST" action="/admin/events/{{ event.id }}/settings" style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 16px;">
+-      <div>
+-        <h3 style="font-size: 0.95rem; font-weight: 600; margin: 0 0 4px 0; color: var(--v-text-primary);">Speaker Review Window (Per-Event Override)</h3>
+-        <p style="font-size: 0.825rem; color: var(--v-text-secondary); margin: 0;">Configure how long review magic links remain valid for talks under this event.</p>
+-      </div>
+-      <div style="display: flex; align-items: center; gap: 12px;">
+-        <select name="speaker_magic_link_expire_hours" class="form-select form-select-sm" style="background: var(--v-bg-surface); color: var(--v-text-primary); border: 1px solid var(--v-border-subtle); border-radius: var(--v-radius-sm); padding: 7px 12px; font-size: 0.85rem;">
+-          <option value="" {% if event.speaker_magic_link_expire_hours is none %}selected{% endif %}>Default (Platform Setting: {{ global_speaker_magic_link_expire_hours }}h)</option>
+-          <option value="24" {% if event.speaker_magic_link_expire_hours == 24 %}selected{% endif %}>1 day (24 hours)</option>
+-          <option value="72" {% if event.speaker_magic_link_expire_hours == 72 %}selected{% endif %}>3 days (72 hours)</option>
+-          <option value="168" {% if event.speaker_magic_link_expire_hours == 168 %}selected{% endif %}>7 days (168 hours)</option>
+-          <option value="336" {% if event.speaker_magic_link_expire_hours == 336 %}selected{% endif %}>14 days (336 hours)</option>
+-          <option value="720" {% if event.speaker_magic_link_expire_hours == 720 %}selected{% endif %}>30 days (720 hours)</option>
+-        </select>
+-        <button type="submit" class="btn btn-primary btn-sm">Save</button>
+-      </div>
+-    </form>
+-  </div>
+-
+   <!-- Event Summary Stats Row -->
+   <div class="stats-grid stats-grid-6">
+     <div class="stat-card">
+diff --git a/app/ui/templates/events.html.jinja b/app/ui/templates/events.html.jinja
+index f8117cf..fc63ad6 100644
+--- a/app/ui/templates/events.html.jinja
++++ b/app/ui/templates/events.html.jinja
+@@ -35,6 +35,21 @@
+           required
+         >
+       </div>
++      <div class="event-create-field">
++        <label for="event-review-window" class="event-create-label">Speaker Review Window</label>
++        <select
++          id="event-review-window"
++          name="speaker_magic_link_expire_hours"
++          class="input-field"
++        >
++          <option value="" selected>Default (Platform Setting: {{ global_speaker_magic_link_expire_hours }}h)</option>
++          <option value="24">1 day (24 hours)</option>
++          <option value="72">3 days (72 hours)</option>
++          <option value="168">7 days (168 hours)</option>
++          <option value="336">14 days (336 hours)</option>
++          <option value="720">30 days (720 hours)</option>
++        </select>
++      </div>
+       <button type="submit" class="btn btn-primary" id="btn-create-event">
+         Create Event
+       </button>
+@@ -57,6 +72,7 @@
+           <th class="col-id">ID</th>
+           <th>Event Name</th>
+           <th>Created By / Owner</th>
++          <th>Speaker Review Window</th>
+           <th class="col-actions-right">Actions</th>
+         </tr>
+       </thead>
+@@ -78,6 +94,13 @@
+               <span class="text-muted">—</span>
+             {% endif %}
+           </td>
++          <td>
++            {% if event.speaker_magic_link_expire_hours %}
++              {{ event.speaker_magic_link_expire_hours }}h
++            {% else %}
++              <span class="text-muted">Default ({{ global_speaker_magic_link_expire_hours }}h)</span>
++            {% endif %}
++          </td>
+           <td class="col-actions-right">
+             <div class="row-actions-group">
+               <a href="/studio?event_id={{ event.id }}" class="btn btn-ghost btn-sm" title="Open Event">
+@@ -86,7 +109,7 @@
+               <button type="button" class="btn btn-ghost btn-sm btn-api-keys" data-event-id="{{ event.id }}" data-event-name="{{ event.name }}" title="Manage API Keys">
+                 API Keys
+               </button>
+-              <button type="button" class="btn btn-ghost btn-sm btn-edit-event" data-event-id="{{ event.id }}" data-event-name="{{ event.name }}" title="Edit Event Name">
++              <button type="button" class="btn btn-ghost btn-sm btn-edit-event" data-event-id="{{ event.id }}" data-event-name="{{ event.name }}" data-event-expire-hours="{{ event.speaker_magic_link_expire_hours or '' }}" title="Edit Event">
+                 Edit
+               </button>
+               <button type="button" class="btn btn-ghost btn-sm btn-delete-event btn-danger-ghost" data-event-id="{{ event.id }}" data-event-name="{{ event.name }}" title="Delete Event">
+@@ -121,6 +144,21 @@
+         <label for="edit-event-name" class="event-create-label">Event Name</label>
+         <input type="text" id="edit-event-name" name="name" class="input-field" required>
+       </div>
++      <div class="events-modal-field">
++        <label for="edit-event-review-window" class="event-create-label">Speaker Review Window</label>
++        <select
++          id="edit-event-review-window"
++          name="speaker_magic_link_expire_hours"
++          class="input-field"
++        >
++          <option value="">Default (Platform Setting: {{ global_speaker_magic_link_expire_hours }}h)</option>
++          <option value="24">1 day (24 hours)</option>
++          <option value="72">3 days (72 hours)</option>
++          <option value="168">7 days (168 hours)</option>
++          <option value="336">14 days (336 hours)</option>
++          <option value="720">30 days (720 hours)</option>
++        </select>
++      </div>
+ 
+       <div class="events-modal-footer">
+         <button type="button" class="btn btn-ghost btn-sm btn-close-edit-modal">Cancel</button>
+diff --git a/tests/test_admin_routes.py b/tests/test_admin_routes.py
+index 7ad2a72..1e3acf7 100644
+--- a/tests/test_admin_routes.py
++++ b/tests/test_admin_routes.py
+@@ -1757,56 +1757,3 @@ def test_admin_users_pending_requests_filter(client: TestClient, db_session):
+ 
+     # 3. Filtered list preserves pending parameter in search form and links
+     assert 'name="pending" value="true"' in res_filtered.text
+-
+-
+-def test_update_admin_event_settings_success(client: TestClient, db_session):
+-    """Admin can update event review expiration override via POST /admin/events/{id}/settings."""
+-    admin_user = _create_test_user(db_session, "admin_evt_sett@test.com", role="admin")
+-    token = create_session_token(admin_user.id, admin_user.role)
+-    client.cookies.set("veditor_session", token)
+-
+-    event = models.Event(
+-        name="Admin Settings Event", speaker_magic_link_expire_hours=None
+-    )
+-    db_session.add(event)
+-    db_session.commit()
+-    db_session.refresh(event)
+-
+-    # JSON POST
+-    response = client.post(
+-        f"/admin/events/{event.id}/settings",
+-        json={"speaker_magic_link_expire_hours": 72},
+-    )
+-    assert response.status_code == 200
+-    assert response.json()["status"] == "ok"
+-    db_session.refresh(event)
+-    assert event.speaker_magic_link_expire_hours == 72
+-
+-    # Form POST to reset/clear
+-    response_clear = client.post(
+-        f"/admin/events/{event.id}/settings",
+-        data={"speaker_magic_link_expire_hours": ""},
+-        follow_redirects=False,
+-    )
+-    assert response_clear.status_code == 303
+-    db_session.refresh(event)
+-    assert event.speaker_magic_link_expire_hours is None
+-
+-
+-def test_update_admin_event_settings_invalid(client: TestClient, db_session):
+-    """Admin cannot update event review expiration with non-positive or invalid number."""
+-    admin_user = _create_test_user(db_session, "admin_evt_inv@test.com", role="admin")
+-    token = create_session_token(admin_user.id, admin_user.role)
+-    client.cookies.set("veditor_session", token)
+-
+-    event = models.Event(name="Admin Settings Invalid Event")
+-    db_session.add(event)
+-    db_session.commit()
+-    db_session.refresh(event)
+-
+-    response = client.post(
+-        f"/admin/events/{event.id}/settings",
+-        json={"speaker_magic_link_expire_hours": -5},
+-    )
+-    assert response.status_code == 400
+-    assert "positive integer" in response.json()["detail"]
+diff --git a/tests/test_events.py b/tests/test_events.py
+index 651f6ab..3332c16 100644
+--- a/tests/test_events.py
++++ b/tests/test_events.py
+@@ -1297,7 +1297,10 @@ def test_event_create_and_patch_speaker_magic_link_expire_hours(mock_db):
+     )
+ 
+     mock_event = models.Event(
+-        id=99, name="Test Expiry Event", created_by_user_id=5, speaker_magic_link_expire_hours=72
++        id=99,
++        name="Test Expiry Event",
++        created_by_user_id=5,
++        speaker_magic_link_expire_hours=72,
+     )
+     mock_db.query.return_value.filter.return_value.first.return_value = mock_event
+ 
+diff --git a/tests/test_ui_events.py b/tests/test_ui_events.py
+index c1e7fa1..9643ba5 100644
+--- a/tests/test_ui_events.py
++++ b/tests/test_ui_events.py
+@@ -1459,3 +1459,56 @@ def test_studio_breadcrumb_is_plain_text_for_talk_scoped_sso(
+     assert "Room Test Event" in studio.text
+     assert 'id="breadcrumb-event-link"' not in studio.text
+     assert 'id="breadcrumb-room-link"' not in studio.text
++
++
++def test_post_events_create_and_edit_speaker_review_window(
++    client: TestClient, db_session
++):
++    """Organizer can set and edit per-event speaker review expiration window in /studio/events."""
++    org = create_user(db_session, "window_org@test.com", "organizer")
++    authenticate_client(client, org)
++
++    # 1. Create with custom expiration window
++    response = client.post(
++        "/studio/events",
++        data={
++            "name": "Custom Review Window Event",
++            "speaker_magic_link_expire_hours": "72",
++        },
++        follow_redirects=False,
++    )
++    assert response.status_code == 303
++
++    event = (
++        db_session.query(models.Event)
++        .filter(models.Event.name == "Custom Review Window Event")
++        .first()
++    )
++    assert event is not None
++    assert event.speaker_magic_link_expire_hours == 72
++
++    # 2. Edit expiration window to 336 hours (14 days)
++    resp_edit = client.post(
++        f"/studio/events/{event.id}/edit",
++        data={
++            "name": "Custom Review Window Event Renamed",
++            "speaker_magic_link_expire_hours": "336",
++        },
++        follow_redirects=False,
++    )
++    assert resp_edit.status_code == 303
++    db_session.refresh(event)
++    assert event.speaker_magic_link_expire_hours == 336
++
++    # 3. Clear expiration window to inherit platform default
++    resp_clear = client.post(
++        f"/studio/events/{event.id}/edit",
++        data={
++            "name": "Custom Review Window Event Renamed",
++            "speaker_magic_link_expire_hours": "",
++        },
++        follow_redirects=False,
++    )
++    assert resp_clear.status_code == 303
++    db_session.refresh(event)
++    assert event.speaker_magic_link_expire_hours is None
