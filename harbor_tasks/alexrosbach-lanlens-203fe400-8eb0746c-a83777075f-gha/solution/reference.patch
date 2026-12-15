@@ -1,0 +1,724 @@
+diff --git a/backend/cli/migrate_db.py b/backend/cli/migrate_db.py
+index a4c6783..b92bb86 100644
+--- a/backend/cli/migrate_db.py
++++ b/backend/cli/migrate_db.py
+@@ -89,6 +89,9 @@ def migrate():
+             if not _column_exists(conn, "vsphere_connections", "read_sysid"):
+                 conn.execute(text("ALTER TABLE vsphere_connections ADD COLUMN read_sysid BOOLEAN NOT NULL DEFAULT FALSE"))
+                 conn.commit()
++            if not _column_exists(conn, "vsphere_connections", "custom_attribute_read_method"):
++                conn.execute(text("ALTER TABLE vsphere_connections ADD COLUMN custom_attribute_read_method VARCHAR(16) NOT NULL DEFAULT 'vi_json'"))
++                conn.commit()
+             if not _column_exists(conn, "vsphere_connections", "attribute_mappings_json"):
+                 conn.execute(text("ALTER TABLE vsphere_connections ADD COLUMN attribute_mappings_json TEXT"))
+                 conn.commit()
+diff --git a/backend/models.py b/backend/models.py
+index c87aac6..4f617e4 100644
+--- a/backend/models.py
++++ b/backend/models.py
+@@ -834,6 +834,7 @@ class VsphereConnection(Base):
+     writeback_sysid = Column(Boolean, nullable=False, default=False, server_default="0")
+     sysid_field_key = Column(Integer, nullable=True)
+     read_sysid = Column(Boolean, nullable=False, default=False, server_default="0")
++    custom_attribute_read_method = Column(String(16), nullable=False, default="vi_json", server_default="vi_json")
+     attribute_mappings_json = Column(Text, nullable=True)
+     device_field_mappings_json = Column(Text, nullable=True)
+     visible_fields_json = Column(Text, nullable=True)
+diff --git a/backend/routers/idoit.py b/backend/routers/idoit.py
+index 4b859d8..643172b 100644
+--- a/backend/routers/idoit.py
++++ b/backend/routers/idoit.py
+@@ -167,7 +167,7 @@ def _config_with_overrides(cfg: IdoitConfig, data: dict[str, Any]) -> IdoitConfi
+         timeout_seconds=timeout,
+         default_object_type=_normalized_default_object_type(data.get("idoit_default_object_type", cfg.default_object_type)),
+         auto_sync_enabled=bool(data.get("idoit_auto_sync_enabled", cfg.auto_sync_enabled)),
+-        sync_scope="manual" if data.get("idoit_sync_scope", cfg.sync_scope) == "manual" else "all",
++        sync_scope=data.get("idoit_sync_scope", cfg.sync_scope) if data.get("idoit_sync_scope", cfg.sync_scope) in {"all", "manual", "known_sysid"} else "all",
+         create_policy="create_missing" if data.get("idoit_create_policy", cfg.create_policy) == "create_missing" else "match_only",
+         sync_interval_minutes=sync_interval,
+         offline_retire_days=offline_retire_days,
+@@ -201,7 +201,7 @@ async def save_config(payload: IdoitConfigPayload, db: Session = Depends(get_db)
+     if "idoit_jsonrpc_path" in data:
+         data["idoit_jsonrpc_path"] = (data.get("idoit_jsonrpc_path") or "").strip() or "/src/jsonrpc.php"
+     if "idoit_sync_scope" in data:
+-        data["idoit_sync_scope"] = "manual" if data.get("idoit_sync_scope") == "manual" else "all"
++        data["idoit_sync_scope"] = data["idoit_sync_scope"] if data["idoit_sync_scope"] in {"all", "manual", "known_sysid"} else "all"
+     if "idoit_create_policy" in data:
+         data["idoit_create_policy"] = "create_missing" if data.get("idoit_create_policy") == "create_missing" else "match_only"
+     current = get_config(db)
+diff --git a/backend/routers/vsphere.py b/backend/routers/vsphere.py
+index f407bde..4844bae 100644
+--- a/backend/routers/vsphere.py
++++ b/backend/routers/vsphere.py
+@@ -35,6 +35,7 @@ class ConfigUpdate(BaseModel):
+     writeback_sysid: bool = False
+     sysid_field_key: int | None = Field(None, ge=-2147483648, le=2147483647)
+     read_sysid: bool = False
++    custom_attribute_read_method: str = Field("vi_json", pattern="^(vi_json|soap)$")
+     auto_scan_enabled: bool | None = None
+     scan_interval_minutes: int | None = Field(None, ge=5, le=10080)
+     attribute_mappings: dict[str, str] = Field(default_factory=dict, max_length=64)
+@@ -69,6 +70,7 @@ def _response(row):
+             "verify_tls": row.verify_tls if row else True, "writeback_sysid": bool(row and row.writeback_sysid), "visible_fields": visible_fields(row),
+             "sysid_field_key": row.sysid_field_key if row else None,
+             "read_sysid": bool(row and row.read_sysid), "attribute_mappings": attribute_mappings(row),
++            "custom_attribute_read_method": row.custom_attribute_read_method if row and row.custom_attribute_read_method in ("vi_json", "soap") else "vi_json",
+             "device_field_mappings": device_field_mappings(row),
+             "auto_scan_enabled": bool(row and row.auto_scan_enabled),
+             "scan_interval_minutes": (row.scan_interval_minutes or 60) if row else 60,
+@@ -121,6 +123,7 @@ async def save_config(data: ConfigUpdate, db: Session = Depends(get_db), _: User
+         row.sysid_field_key = None if changed_target else data.sysid_field_key
+         row.writeback_sysid = data.writeback_sysid
+         row.read_sysid = data.read_sysid
++        row.custom_attribute_read_method = data.custom_attribute_read_method
+         import re
+         if any(not re.fullmatch(r"-?\d{1,10}", k) or not v.strip() or len(v) > 100 for k, v in data.attribute_mappings.items()):
+             raise HTTPException(400, "Invalid custom attribute mapping")
+@@ -178,7 +181,8 @@ def _client(row):
+     try:
+         return VsphereClient(row.endpoint, row.username, decrypt_secret(row.encrypted_secret),
+                              verify_tls=row.verify_tls, fields=visible_fields(row),
+-                             attribute_keys=set(attribute_mappings(row)) | set(device_field_mappings(row)) | ({str(row.sysid_field_key)} if row.read_sysid and row.sysid_field_key is not None else set()))
++                             attribute_keys=set(attribute_mappings(row)) | set(device_field_mappings(row)) | ({str(row.sysid_field_key)} if row.read_sysid and row.sysid_field_key is not None else set()),
++                             custom_attribute_read_method=row.custom_attribute_read_method)
+     except (ValueError, VsphereError):
+         raise HTTPException(400, "Invalid vSphere settings or stored credential; re-enter the password") from None
+ 
+diff --git a/backend/services/idoit.py b/backend/services/idoit.py
+index c59a843..132a0e0 100644
+--- a/backend/services/idoit.py
++++ b/backend/services/idoit.py
+@@ -24,7 +24,7 @@ from dataclasses import dataclass
+ from datetime import datetime, timedelta
+ from typing import Any, Optional
+ 
+-from sqlalchemy import or_
++from sqlalchemy import func, or_
+ from sqlalchemy.exc import IntegrityError
+ from sqlalchemy.orm import Session
+ 
+@@ -198,6 +198,10 @@ class IdoitConfig:
+     skip_tls_verification: bool = False
+ 
+ 
++def _normalized_sync_scope(value: Any) -> str:
++    return value if value in {"all", "manual", "known_sysid"} else "all"
++
++
+ def build_jsonrpc_endpoint(base_url: str, jsonrpc_path: str = "/src/jsonrpc.php") -> str:
+     """Build the i-doit JSON-RPC endpoint for Cloud and on-prem installs.
+ 
+@@ -287,7 +291,7 @@ def get_config(db: Session) -> IdoitConfig:
+         timeout_seconds=timeout,
+         default_object_type=_normalized_default_object_type(_get_setting(db, "idoit_default_object_type")),
+         auto_sync_enabled=_get_setting(db, "idoit_auto_sync_enabled") == "true",
+-        sync_scope="manual" if _get_setting(db, "idoit_sync_scope") == "manual" else "all",
++        sync_scope=_normalized_sync_scope(_get_setting(db, "idoit_sync_scope")),
+         create_policy="create_missing" if _get_setting(db, "idoit_create_policy") == "create_missing" else "match_only",
+         sync_interval_minutes=sync_interval,
+         offline_retire_days=offline_retire_days,
+@@ -3838,6 +3842,10 @@ async def sync_all_registered_devices_to_idoit(db: Session, mode: str = "manual"
+     config = get_config(db)
+     if config.sync_scope == "manual":
+         query = query.filter(Device.idoit_sync_enabled == True)  # noqa: E712
++    elif config.sync_scope == "known_sysid":
++        query = query.join(IdoitDeviceSync, IdoitDeviceSync.device_id == Device.id).filter(
++            IdoitDeviceSync.idoit_sysid.is_not(None), func.length(func.trim(IdoitDeviceSync.idoit_sysid)) > 0,
++        )
+     devices = query.all()
+     summary: dict[str, Any] = {
+         "total": len(devices),
+diff --git a/backend/services/notification.py b/backend/services/notification.py
+index becdf40..eaf324c 100644
+--- a/backend/services/notification.py
++++ b/backend/services/notification.py
+@@ -37,6 +37,8 @@ class PinnedHttpResponse:
+     text: str
+     # Only the VI/JSON session header is needed; never include it in repr/logs.
+     vmware_session_id: Optional[str] = field(default=None, repr=False)
++    # SOAP uses an HTTP cookie rather than the VI/JSON session header.
++    set_cookie: Optional[str] = field(default=None, repr=False)
+ 
+ 
+ def _blocked_webhook_address(address: str, label: str) -> tuple[bool, str]:
+@@ -358,7 +360,7 @@ async def _request_to_pinned_address(
+     parsed,
+     address: str,
+     method: str = "GET",
+-    payload: Optional[dict] = None,
++    payload: Optional[dict | str | bytes] = None,
+     headers: Optional[dict[str, str]] = None,
+     timeout_seconds: float = 10.0,
+     *,
+@@ -384,7 +386,12 @@ async def _request_to_pinned_address(
+         timeout=timeout_seconds,
+     )
+     try:
+-        body = json.dumps(payload).encode("utf-8") if payload is not None else b""
++        if isinstance(payload, bytes):
++            body = payload
++        elif isinstance(payload, str):
++            body = payload.encode("utf-8")
++        else:
++            body = json.dumps(payload).encode("utf-8") if payload is not None else b""
+         target = _request_target(parsed.path or "/", parsed.query or "")
+         header_lines = {
+             "Host": _host_header(hostname, parsed.port, parsed.scheme),
+@@ -416,14 +423,18 @@ async def _request_to_pinned_address(
+     tokens = [line.split(b":", 1)[1].strip().decode("iso-8859-1")
+               for line in head.splitlines()[1:]
+               if line.lower().startswith(b"vmware-api-session-id:")]
++    cookies = [line.split(b":", 1)[1].strip().decode("iso-8859-1")
++               for line in head.splitlines()[1:]
++               if line.lower().startswith(b"set-cookie:")]
++    soap_cookie = next((cookie for cookie in cookies if cookie.startswith("vmware_soap_session=")), None)
+     return PinnedHttpResponse(status_code, response_body.decode("utf-8", errors="replace"),
+-                              tokens[0] if len(tokens) == 1 else None)
++                              tokens[0] if len(tokens) == 1 else None, soap_cookie)
+ 
+ 
+ async def request_json_via_validated_url(
+     url: str,
+     method: str = "GET",
+-    payload: Optional[dict] = None,
++    payload: Optional[dict | str | bytes] = None,
+     headers: Optional[dict[str, str]] = None,
+     timeout_seconds: float = 10.0,
+     label: str = "URL",
+@@ -448,6 +459,23 @@ async def request_json_via_validated_url(
+     raise RuntimeError(last_error or f"{label} request failed") from last_exception
+ 
+ 
++async def request_text_via_validated_url(
++    url: str,
++    method: str = "GET",
++    payload: Optional[str | bytes] = None,
++    headers: Optional[dict[str, str]] = None,
++    timeout_seconds: float = 10.0,
++    label: str = "URL",
++    *,
++    verify_tls: bool = True,
++) -> PinnedHttpResponse:
++    """Send a non-JSON request using the same DNS-pinned SSRF protection."""
++    return await request_json_via_validated_url(
++        url, method=method, payload=payload, headers=headers,
++        timeout_seconds=timeout_seconds, label=label, verify_tls=verify_tls,
++    )
++
++
+ async def _send_webhook(webhook_url: str, payload: dict) -> bool:
+     parsed, addresses, error = await _resolve_webhook_addresses(webhook_url)
+     if error or not parsed:
+diff --git a/backend/services/vsphere.py b/backend/services/vsphere.py
+index 70f9835..f30f821 100644
+--- a/backend/services/vsphere.py
++++ b/backend/services/vsphere.py
+@@ -10,13 +10,15 @@ import json
+ import re
+ from urllib.parse import quote, urlencode, urlsplit
+ from uuid import UUID
++from xml.etree import ElementTree
++from xml.sax.saxutils import escape as _xml_escape
+ 
+ from sqlalchemy import func
+ from sqlalchemy.orm import Session
+ 
+ from ..models import Device, DeviceHostRelationship, DeviceIgnoreRule, Segment, VsphereConnection, VsphereInventoryObject, IdoitDeviceSync, DeviceChangeEvent
+ from .mac_vendor import normalize_mac
+-from .notification import request_json_via_validated_url
++from .notification import request_json_via_validated_url, request_text_via_validated_url
+ from .scanner import _matching_ignore_rules
+ from .hardware_inventory import hardware_summary
+ 
+@@ -225,7 +227,8 @@ def disk_inventory(rest_disks, vi_config):
+ 
+ 
+ class VsphereClient:
+-    def __init__(self, endpoint, username, password, verify_tls=True, fields=None, attribute_keys=None):
++    def __init__(self, endpoint, username, password, verify_tls=True, fields=None, attribute_keys=None,
++                 custom_attribute_read_method="vi_json"):
+         self.endpoint = validate_endpoint(endpoint)
+         self.username = username
+         self.password = password
+@@ -233,12 +236,120 @@ class VsphereClient:
+         self.session = None
+         self.fields = set(VISIBLE_FIELDS if fields is None else fields)
+         self.attribute_keys = {int(key) for key in (attribute_keys or [])}
++        if custom_attribute_read_method not in ("vi_json", "soap"):
++            raise VsphereError("Unsupported custom attribute read method")
++        self.custom_attribute_read_method = custom_attribute_read_method
+         self.vi_session = None
+         self.vi_manager = None
+         self.custom_fields_manager = None
++        self.soap_cookie = None
++        self.soap_manager = None
++        self.soap_custom_fields_manager = None
++        self.soap_property_collector = None
+         self.vcenter_uuid = None
+         self.diagnostic = None
+ 
++    @staticmethod
++    def _xml_local_name(element):
++        return element.tag.rsplit("}", 1)[-1]
++
++    @classmethod
++    def _xml_child_text(cls, element, name):
++        for child in element:
++            if cls._xml_local_name(child) == name:
++                return (child.text or "").strip()
++        return ""
++
++    @staticmethod
++    def _soap_envelope(body):
++        return ('<?xml version="1.0" encoding="UTF-8"?>'
++                '<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" '
++                'xmlns:vim25="urn:vim25"><soapenv:Body>' + body + '</soapenv:Body></soapenv:Envelope>')
++
++    async def _soap_request(self, body, *, login=False):
++        headers = {"Content-Type": "text/xml; charset=utf-8", "SOAPAction": '"urn:vim25/7.0"'}
++        if self.soap_cookie:
++            headers["Cookie"] = self.soap_cookie
++        try:
++            response = await asyncio.wait_for(request_text_via_validated_url(
++                self.endpoint + "/sdk", method="POST", payload=self._soap_envelope(body), headers=headers,
++                timeout_seconds=12, label="vCenter SOAP API", verify_tls=self.verify_tls), timeout=18)
++        except Exception:
++            raise VsphereError("vCenter SOAP connection failed. Check DNS, HTTPS certificate trust and connectivity.") from None
++        if not 200 <= response.status_code < 300:
++            raise VsphereError("vCenter SOAP API rejected the request; check permissions and API version")
++        try:
++            root = ElementTree.fromstring(response.text)
++        except ElementTree.ParseError:
++            raise VsphereError("vCenter SOAP API returned invalid XML") from None
++        if any(self._xml_local_name(node) == "Fault" for node in root.iter()):
++            raise VsphereError("vCenter SOAP API returned a fault; check permissions and API version")
++        if login:
++            cookie = (response.set_cookie or "").split(";", 1)[0].strip()
++            if not cookie.startswith("vmware_soap_session="):
++                raise VsphereError("vCenter SOAP login did not return a session cookie")
++            self.soap_cookie = cookie
++        return root
++
++    async def soap_login(self):
++        content = await self._soap_request(
++            '<vim25:RetrieveServiceContent><vim25:_this type="ServiceInstance">ServiceInstance</vim25:_this>'
++            '</vim25:RetrieveServiceContent>')
++        refs = {}
++        for node in content.iter():
++            name = self._xml_local_name(node)
++            if name in ("sessionManager", "customFieldsManager", "propertyCollector") and (node.text or "").strip():
++                refs[name] = _resource_id((node.text or "").strip())
++        if not all(key in refs for key in ("sessionManager", "customFieldsManager", "propertyCollector")):
++            raise VsphereError("vCenter SOAP service content is incomplete")
++        self.soap_manager = refs["sessionManager"]
++        self.soap_custom_fields_manager = refs["customFieldsManager"]
++        self.soap_property_collector = refs["propertyCollector"]
++        await self._soap_request(
++            '<vim25:Login><vim25:_this type="SessionManager">' + self.soap_manager + '</vim25:_this>'
++            '<vim25:userName>' + _xml_escape(self.username) + '</vim25:userName>'
++            '<vim25:password>' + _xml_escape(self.password) + '</vim25:password></vim25:Login>', login=True)
++
++    async def soap_logout(self):
++        if self.soap_cookie and self.soap_manager:
++            try:
++                await self._soap_request('<vim25:Logout><vim25:_this type="SessionManager">' + self.soap_manager +
++                                         '</vim25:_this></vim25:Logout>')
++            except VsphereError:
++                pass
++        self.soap_cookie = None
++
++    async def _soap_property(self, object_type, object_id, path):
++        root = await self._soap_request(
++            '<vim25:RetrievePropertiesEx><vim25:_this type="PropertyCollector">' + self.soap_property_collector +
++            '</vim25:_this><vim25:specSet><vim25:propSet><vim25:type>' + object_type + '</vim25:type><vim25:pathSet>' +
++            path + '</vim25:pathSet></vim25:propSet><vim25:objectSet><vim25:obj type="' + object_type + '">' +
++            object_id + '</vim25:obj></vim25:objectSet></vim25:specSet><vim25:options/></vim25:RetrievePropertiesEx>')
++        values = []
++        for prop in root.iter():
++            if self._xml_local_name(prop) != "propSet" or self._xml_child_text(prop, "name") != path:
++                continue
++            values.extend(child for child in prop if self._xml_local_name(child) == "val")
++        return values
++
++    async def _soap_custom_fields(self):
++        fields = await self._soap_property("CustomFieldsManager", self.soap_custom_fields_manager, "field")
++        result = []
++        for field in fields:
++            key, name, managed_type = self._xml_child_text(field, "key"), self._xml_child_text(field, "name"), self._xml_child_text(field, "managedObjectType")
++            if re.fullmatch(r"-?\d{1,10}", key) and name and managed_type in ("", "VirtualMachine"):
++                result.append({"key": int(key), "name": name})
++        return result
++
++    async def _read_vm_attributes_soap(self, vm_id, selected):
++        values = await self._soap_property("VirtualMachine", _resource_id(vm_id), "customValue")
++        groups = defaultdict(list)
++        for value in values:
++            key, text = self._xml_child_text(value, "key"), self._xml_child_text(value, "value")
++            if re.fullmatch(r"-?\d{1,10}", key) and int(key) in selected:
++                groups[int(key)].append(text[:2048])
++        return {str(key): entries[0] for key, entries in groups.items() if len(entries) == 1}
++
+     def _diagnose(self, level, message, **details):
+         if self.diagnostic:
+             self.diagnostic(level, message, details)
+@@ -345,7 +456,7 @@ class VsphereClient:
+                 and isinstance(f.get("name"), str) and f["name"]
+                 and f.get("managedObjectType") in (None, "", "VirtualMachine")]
+ 
+-    async def _read_vm_attributes(self, vm_id, selected):
++    async def _read_vm_attributes_vi(self, vm_id, selected):
+         path = "/VirtualMachine/" + quote(_resource_id(vm_id), safe="")
+         raw, _ = await self._vi_request("GET", path + "/customValue")
+         if not isinstance(raw, list):
+@@ -361,7 +472,18 @@ class VsphereClient:
+                 groups[item["key"]].append(item["value"][:2048])
+         return {str(key): values[0] for key, values in groups.items() if len(values) == 1}
+ 
++    async def _read_vm_attributes(self, vm_id, selected):
++        if self.custom_attribute_read_method == "soap":
++            return await self._read_vm_attributes_soap(vm_id, selected)
++        return await self._read_vm_attributes_vi(vm_id, selected)
++
+     async def list_custom_fields(self):
++        if self.custom_attribute_read_method == "soap":
++            try:
++                await self.soap_login()
++                return await self._soap_custom_fields()
++            finally:
++                await self.soap_logout()
+         try:
+             if not await self.vi_login():
+                 raise VsphereError("Custom attributes require vCenter 8.0 Update 1 or newer")
+@@ -542,10 +664,20 @@ class VsphereClient:
+             for hid, host in hosts.items():
+                 host["cluster_id"] = unique(member_index[(hid, "cluster")])
+                 host["datacenter_id"] = unique(member_index[(hid, "datacenter")])
+-            vi_ready = await self.vi_login() if "disks" in self.fields or self.attribute_keys else False
++            needs_vi = "disks" in self.fields or (self.attribute_keys and self.custom_attribute_read_method == "vi_json")
++            vi_ready = await self.vi_login() if needs_vi else False
+             selected_attributes = set()
+             if self.attribute_keys:
+-                if vi_ready:
++                if self.custom_attribute_read_method == "soap":
++                    try:
++                        await self.soap_login()
++                        selected_attributes = self.attribute_keys & {field["key"] for field in await self._soap_custom_fields()}
++                    except VsphereError:
++                        warnings.append("VM custom attribute definitions unavailable")
++                    else:
++                        if selected_attributes != self.attribute_keys:
++                            warnings.append("One or more configured VM custom attributes are unavailable")
++                elif vi_ready:
+                     try:
+                         selected_attributes = self.attribute_keys & {field["key"] for field in await self._custom_fields()}
+                     except VsphereError:
+@@ -643,9 +775,12 @@ class VsphereClient:
+             return list(hosts.values()) + vms + list(topology.values()), warnings[:30]
+         finally:
+             try:
+-                await self.vi_logout()
++                await self.soap_logout()
+             finally:
+-                await self.logout()
++                try:
++                    await self.vi_logout()
++                finally:
++                    await self.logout()
+ 
+ 
+ def reconcile_inventory(db: Session, connection_id: int, objects: list[dict], now: datetime):
+diff --git a/backend/tests/test_idoit_export.py b/backend/tests/test_idoit_export.py
+index 0dba4fc..0afa7b7 100644
+--- a/backend/tests/test_idoit_export.py
++++ b/backend/tests/test_idoit_export.py
+@@ -3,14 +3,14 @@ import io
+ import json
+ import unittest
+ from datetime import datetime
+-from unittest.mock import patch
++from unittest.mock import AsyncMock, patch
+ 
+ from sqlalchemy import create_engine
+ from sqlalchemy.orm import sessionmaker
+ 
+ from backend.database import Base
+ from backend.models import DeepScanFinding, DeepScanRun, Device, IdoitDeviceSync, IdoitSyncLog, PassiveDiscoveryObservation, PortScan, Service, Setting, SnmpInterface, SnmpMacTableEntry, SnmpSwitch
+-from backend.services.idoit import DEFAULT_MAPPING, IdoitClient, IdoitConnectionError, _drive_entries, device_payload, get_config, build_export_rows, rows_to_export_csv, sync_device_to_idoit, update_config, _safe_log_details
++from backend.services.idoit import DEFAULT_MAPPING, IdoitClient, IdoitConnectionError, _drive_entries, device_payload, get_config, build_export_rows, rows_to_export_csv, sync_device_to_idoit, sync_all_registered_devices_to_idoit, update_config, _safe_log_details
+ 
+ 
+ class IdoitExportCsvTest(unittest.TestCase):
+@@ -518,6 +518,31 @@ class IdoitSyncMatchingTest(unittest.IsolatedAsyncioTestCase):
+     def tearDown(self):
+         Base.metadata.drop_all(self.engine)
+ 
++    async def test_known_sysid_scope_syncs_only_registered_devices_with_sysid(self):
++        db = self.Session()
++        try:
++            update_config(db, {"idoit_sync_scope": "known_sysid"})
++            known = Device(hostname="known", mac_address="00:11:22:33:44:51", is_registered=True)
++            missing = Device(hostname="missing", mac_address="00:11:22:33:44:52", is_registered=True)
++            unregistered = Device(hostname="unregistered", mac_address="00:11:22:33:44:53", is_registered=False)
++            db.add_all([known, missing, unregistered])
++            db.commit()
++            db.add_all([
++                IdoitDeviceSync(device_id=known.id, idoit_sysid="SYS-42"),
++                IdoitDeviceSync(device_id=missing.id, idoit_sysid="  "),
++                IdoitDeviceSync(device_id=unregistered.id, idoit_sysid="SYS-99"),
++            ])
++            db.commit()
++            sync = AsyncMock(return_value={"status": "synced", "upstream_write_performed": True})
++            with patch("backend.services.idoit.sync_device_to_idoit", sync):
++                result = await sync_all_registered_devices_to_idoit(db)
++            self.assertEqual(result["total"], 1)
++            self.assertEqual(result["success"], 1)
++            sync.assert_awaited_once()
++            self.assertEqual(sync.await_args.args[1].id, known.id)
++        finally:
++            db.close()
++
+     async def test_match_only_links_existing_object_from_identity_match(self):
+         db = self.Session()
+ 
+@@ -1923,20 +1948,20 @@ class IdoitSyncMatchingTest(unittest.IsolatedAsyncioTestCase):
+                 self.saved = []
+             async def read_category(self, object_id, category):
+                 if category == "C__CATS__APPLICATION_VARIANT":
+-                    return self.category_snapshot.get((object_id, category), [{"id": "7", "title": "Standard", "status": "2"}])
+-                return self.category_snapshot.get((object_id, category), [{"id": "11", "application": {"ref_id": "99", "ref_title": "Microsoft Windows Server 2025 Standard"}, "assigned_version": "10.0.26100"}])
++                    return self.category_snapshot.get((object_id, category), [{"id": "7", "title": "Datacenter", "status": "2"}])
++                return self.category_snapshot.get((object_id, category), [{"id": "11", "application": {"ref_id": "99", "ref_title": "Microsoft Windows Server 2025 Datacenter"}, "assigned_version": "10.0.26100"}])
+             async def save_category(self, object_id, category, data, entry_id=None):
+                 self.saved.append((object_id, category, data, entry_id))
+                 return {"success": True, "entry": entry_id or "8"}
+         client = Client(get_config(self.Session()))
+-        self.assertEqual((await client.resolve_os_variant("100", "Standard"))["entry_id"], "7")
++        self.assertEqual((await client.resolve_os_variant("100", "Datacenter"))["entry_id"], "7")
+         self.assertEqual(client.saved, [])
+         category = "C__CATG__OPERATING_SYSTEM"
+         desired = [{"application": 100, "assigned_variant": 7, "assigned_version": "10.0.26100"}]
+-        results = await client.reconcile_category("42", category, desired, legacy_os_title="Windows Server 2025 Standard 10.0.26100")
++        results = await client.reconcile_category("42", category, desired, legacy_os_title="Windows Server 2025 Datacenter 10.0.26100")
+         self.assertEqual(results[0]["status"], "updated")
+         self.assertEqual(client.saved[-1], ("42", category, {"application": 100, "assigned_variant": 7}, "11"))
+-        self.assertEqual((await client.reconcile_category("42", category, desired, legacy_os_title="Windows Server 2025 Standard 10.0.26100"))[0]["status"], "unchanged")
++        self.assertEqual((await client.reconcile_category("42", category, desired, legacy_os_title="Windows Server 2025 Datacenter 10.0.26100"))[0]["status"], "unchanged")
+         self.assertEqual(len(client.saved), 1)
+ 
+     async def test_operating_system_assignment_reuses_object_reference(self):
+diff --git a/backend/tests/test_vsphere.py b/backend/tests/test_vsphere.py
+index 97aac3e..24f1b94 100644
+--- a/backend/tests/test_vsphere.py
++++ b/backend/tests/test_vsphere.py
+@@ -1,5 +1,6 @@
+ import os
+ import unittest
++from xml.etree import ElementTree
+ from datetime import datetime
+ from unittest.mock import patch, AsyncMock
+ from fastapi import HTTPException
+@@ -75,6 +76,28 @@ class VsphereTests(unittest.IsolatedAsyncioTestCase):
+                          {"7": "Example SYSID", "8": "Example department"})
+         self.assertEqual(client._vi_request.call_args_list[1].args[:2], ("GET", "/VirtualMachine/vm-1/value"))
+ 
++    async def test_read_vm_attributes_via_soap_filters_values_by_selected_keys(self):
++        client = VsphereClient("https://vc.example.test", "test", "test", custom_attribute_read_method="soap")
++        client._soap_property = AsyncMock(return_value=[
++            ElementTree.fromstring("<val><key>7</key><value>Example SYSID</value></val>"),
++            ElementTree.fromstring("<val><key>8</key><value>Example department</value></val>"),
++            ElementTree.fromstring("<val><key>9</key><value>Not selected</value></val>"),
++            ElementTree.fromstring("<val><key>10</key><value>Conflicting A</value></val>"),
++            ElementTree.fromstring("<val><key>10</key><value>Conflicting B</value></val>"),
++        ])
++        self.assertEqual(await client._read_vm_attributes("vm-1", {7, 8, 10}),
++                         {"7": "Example SYSID", "8": "Example department"})
++        client._soap_property.assert_awaited_once_with("VirtualMachine", "vm-1", "customValue")
++
++    async def test_list_custom_fields_via_soap(self):
++        client = VsphereClient("https://vc.example.test", "test", "test", custom_attribute_read_method="soap")
++        client.soap_login = AsyncMock()
++        client.soap_logout = AsyncMock()
++        client._soap_custom_fields = AsyncMock(return_value=[{"key": 7, "name": "Inventory reference"}])
++        self.assertEqual(await client.list_custom_fields(), [{"key": 7, "name": "Inventory reference"}])
++        client.soap_login.assert_awaited_once()
++        client.soap_logout.assert_awaited_once()
++
+     def test_mapped_attributes_and_timeline_are_idempotent(self):
+         import json
+         from backend.models import DeviceChangeEvent
+diff --git a/backend/version.py b/backend/version.py
+index a67b4f3..923d56f 100644
+--- a/backend/version.py
++++ b/backend/version.py
+@@ -1,7 +1,7 @@
+ import os
+ 
+ APP_VERSION = os.getenv("LANLENS_APP_VERSION", "1.7.0")
+-BUILD_CODE = os.getenv("LANLENS_BUILD_CODE", "20261130.0006")
++BUILD_CODE = os.getenv("LANLENS_BUILD_CODE", "20261130.0009")
+ BUILD_COMMIT = os.getenv("LANLENS_BUILD_COMMIT", "unknown")
+ BUILD_BRANCH = os.getenv("LANLENS_BUILD_BRANCH", "unknown")
+ BUILD_CREATED = os.getenv("LANLENS_BUILD_CREATED", "unknown")
+diff --git a/frontend/src/api/idoit.ts b/frontend/src/api/idoit.ts
+index 49bb909..78ce377 100644
+--- a/frontend/src/api/idoit.ts
++++ b/frontend/src/api/idoit.ts
+@@ -13,7 +13,7 @@ export interface IdoitConfig {
+   idoit_timeout_seconds: number
+   idoit_default_object_type: string
+   idoit_auto_sync_enabled: boolean
+-  idoit_sync_scope: 'all' | 'manual'
++  idoit_sync_scope: 'all' | 'manual' | 'known_sysid'
+   idoit_create_policy: 'match_only' | 'create_missing'
+   idoit_sync_interval_minutes: number
+   idoit_offline_retire_days: number
+@@ -42,7 +42,7 @@ export interface IdoitConfigUpdate {
+   idoit_timeout_seconds: number
+   idoit_default_object_type: string
+   idoit_auto_sync_enabled: boolean
+-  idoit_sync_scope: 'all' | 'manual'
++  idoit_sync_scope: 'all' | 'manual' | 'known_sysid'
+   idoit_create_policy: 'match_only' | 'create_missing'
+   idoit_sync_interval_minutes: number
+   idoit_offline_retire_days: number
+diff --git a/frontend/src/components/settings/VsphereCard.tsx b/frontend/src/components/settings/VsphereCard.tsx
+index e5a487d..ff15511 100644
+--- a/frontend/src/components/settings/VsphereCard.tsx
++++ b/frontend/src/components/settings/VsphereCard.tsx
+@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom'
+ import apiClient from '../../api/client'
+ import { useI18n } from '../../i18n'
+ 
+-type Config = { auto_scan_enabled: boolean; scan_interval_minutes: number; last_scan_attempt_at: string | null; next_scan_at: string | null; device_field_mappings: Record<string,{target:string;overwrite:boolean}>; read_sysid: boolean; attribute_mappings: Record<string,string>; sysid_field_key: number | null; writeback_sysid: boolean; verify_tls: boolean; visible_fields: string[]; enabled: boolean; endpoint: string; username: string; has_password: boolean; last_discovery_at: string | null }
++type Config = { auto_scan_enabled: boolean; scan_interval_minutes: number; last_scan_attempt_at: string | null; next_scan_at: string | null; device_field_mappings: Record<string,{target:string;overwrite:boolean}>; read_sysid: boolean; attribute_mappings: Record<string,string>; sysid_field_key: number | null; writeback_sysid: boolean; verify_tls: boolean; custom_attribute_read_method: 'vi_json'|'soap'; visible_fields: string[]; enabled: boolean; endpoint: string; username: string; has_password: boolean; last_discovery_at: string | null }
+ type Item = { id: number; external_id: string; name: string; device_id: number | null; match_status: string; metadata: Record<string, unknown> }
+ type Inventory = { total: number; items: Item[] }
+ type Result = { networks?: number; clusters?: number; datacenters?: number; hosts?: number; vms?: number; host_count?: number; counts?: Record<string, number>; warnings?: string[] }
+@@ -88,7 +88,7 @@ export default function VsphereCard() {
+     setBusy(true);setError('');setMessage('')
+     try {
+       const r = await apiClient.put<Config>('/vsphere/config', {
+-        enabled:config.enabled, auto_scan_enabled:config.auto_scan_enabled, scan_interval_minutes:config.scan_interval_minutes, endpoint:config.endpoint, username:config.username, verify_tls:config.verify_tls, writeback_sysid:config.writeback_sysid, sysid_field_key:config.sysid_field_key, read_sysid:config.read_sysid, attribute_mappings:config.attribute_mappings, device_field_mappings:config.device_field_mappings, visible_fields:config.visible_fields, ...(password ? {password} : {}),
++        enabled:config.enabled, auto_scan_enabled:config.auto_scan_enabled, scan_interval_minutes:config.scan_interval_minutes, endpoint:config.endpoint, username:config.username, verify_tls:config.verify_tls, custom_attribute_read_method:config.custom_attribute_read_method, writeback_sysid:config.writeback_sysid, sysid_field_key:config.sysid_field_key, read_sysid:config.read_sysid, attribute_mappings:config.attribute_mappings, device_field_mappings:config.device_field_mappings, visible_fields:config.visible_fields, ...(password ? {password} : {}),
+       })
+       setConfig(r.data);setPassword('');setDirty(false);setMessage(t('vsphere_saved'));setPage(0);setRefresh(v=>v+1)
+     } catch (e) {failure(e)} finally {setBusy(false)}
+@@ -149,6 +149,13 @@ export default function VsphereCard() {
+       </div>
+       <label className="flex gap-2 items-center text-sm text-text-base"><input type="checkbox" checked={!config.verify_tls} disabled={busy} onChange={e=>edit({verify_tls:!e.target.checked})}/>{t('idoit_skip_tls')}</label>
+       {!config.verify_tls && <p role="alert" className="text-sm text-warning">{t('idoit_skip_tls_warning')}</p>}
++      <label className="text-sm text-text-muted flex flex-col gap-1 max-w-sm">{t('vsphere_attribute_read_method')}
++        <select className={control} value={config.custom_attribute_read_method} disabled={busy||discovering} onChange={e=>edit({custom_attribute_read_method:e.target.value as 'vi_json'|'soap',sysid_field_key:null,writeback_sysid:false,read_sysid:false,attribute_mappings:{},device_field_mappings:{}})}>
++          <option value="vi_json">{t('vsphere_attribute_read_vi_json')}</option>
++          <option value="soap">{t('vsphere_attribute_read_soap')}</option>
++        </select>
++      </label>
++      <p className="text-xs text-text-muted">{t('vsphere_attribute_read_method_hint')}</p>
+       <label className="flex gap-2 items-center text-sm text-text-base"><input type="checkbox" checked={config.writeback_sysid} disabled={busy||config.sysid_field_key===null} onChange={e=>edit({writeback_sysid:e.target.checked})}/>{t('vsphere_writeback_sysid')}</label>
+       <p className="text-xs text-text-muted">{t('vsphere_writeback_hint')}</p>
+       <label className="text-sm text-text-muted flex flex-col gap-1">{t('vsphere_sysid_field')}
+diff --git a/frontend/src/i18n/index.tsx b/frontend/src/i18n/index.tsx
+index 32c6a53..fa1cdee 100644
+--- a/frontend/src/i18n/index.tsx
++++ b/frontend/src/i18n/index.tsx
+@@ -46,6 +46,10 @@ const translations = {
+     vsphere_disk_uuids: "Virtual disk UUIDs",
+     vsphere_title: "VMware vSphere / vCenter",
+     vsphere_hint: "Read-only discovery via vCenter 7+ REST API. A read-only account is required; trusted HTTPS certificates are verified by default.",
++    vsphere_attribute_read_method: "Custom attribute read method",
++    vsphere_attribute_read_vi_json: "VI/JSON (vCenter 8.0 Update 1+)",
++    vsphere_attribute_read_soap: "SOAP (vCenter 7+)",
++    vsphere_attribute_read_method_hint: "Controls only VMware custom attributes. SOAP is read-only and requires vCenter access plus System.View permission.",
+     vsphere_enable: "Enable vSphere discovery",
+     vsphere_writeback_sysid: "Write i-doit SYS-ID to a VM custom attribute",
+     vsphere_writeback_hint: "Save and enable the connection first. Requires vCenter 8.0 Update 1+ and permission to set custom attributes. Existing different values are protected.",
+@@ -675,7 +679,8 @@ const translations = {
+     idoit_sync_scope: 'Device sync policy',
+     idoit_sync_scope_all: 'Sync every registered device',
+     idoit_sync_scope_manual: 'Only sync devices enabled individually',
+-    idoit_sync_scope_hint: 'Manual Sync now on a device still works. In per-device mode, only individually enabled devices are included in automatic sync and Sync all.',
++    idoit_sync_scope_known_sysid: 'Only sync devices with a known i-doit SYSID',
++    idoit_sync_scope_hint: 'Manual Sync now on a device still works. SYSID-only sync never creates or matches unknown devices; it only updates registered devices with a saved SYSID.',
+     idoit_create_policy: 'Object creation policy',
+     idoit_create_policy_match_only: 'Match existing objects only',
+     idoit_create_policy_create_missing: 'Create objects when no match exists',
+@@ -1414,6 +1419,10 @@ const translations = {
+     vsphere_disk_uuids: "UUIDs virtueller Festplatten",
+     vsphere_title: "VMware vSphere / vCenter",
+     vsphere_hint: "Schreibgeschützte Erkennung über die REST-API von vCenter 7+. Ein Lesekonto ist erforderlich; HTTPS-Zertifikate werden standardmäßig geprüft.",
++    vsphere_attribute_read_method: "Auslesemethode für benutzerdefinierte Attribute",
++    vsphere_attribute_read_vi_json: "VI/JSON (vCenter 8.0 Update 1+)",
++    vsphere_attribute_read_soap: "SOAP (vCenter 7+)",
++    vsphere_attribute_read_method_hint: "Gilt nur für VMware-Attribute. SOAP liest ausschließlich und benötigt vCenter-Zugriff sowie die Berechtigung System.View.",
+     vsphere_enable: "vSphere-Erkennung aktivieren",
+     vsphere_writeback_sysid: "i-doit SYS-ID in VM-Attribut schreiben",
+     vsphere_writeback_hint: "Verbindung zuerst speichern und aktivieren. Benötigt vCenter 8.0 Update 1+ und Schreibrechte für benutzerdefinierte Attribute. Abweichende vorhandene Werte werden geschützt.",
+@@ -2043,7 +2052,8 @@ const translations = {
+     idoit_sync_scope: 'Geräte-Sync-Regel',
+     idoit_sync_scope_all: 'Jedes registrierte Gerät synchronisieren',
+     idoit_sync_scope_manual: 'Nur einzeln freigegebene Geräte synchronisieren',
+-    idoit_sync_scope_hint: 'Manuelles Jetzt-syncen am Gerät funktioniert immer. Im Einzelgeräte-Modus werden nur explizit freigegebene Geräte in Automatik und Alle-syncen einbezogen.',
++    idoit_sync_scope_known_sysid: 'Nur Geräte mit bekannter i-doit-SYSID synchronisieren',
++    idoit_sync_scope_hint: 'Manuelles Jetzt-syncen am Gerät funktioniert immer. Der SYSID-Modus erstellt und ordnet keine unbekannten Geräte zu, sondern aktualisiert nur registrierte Geräte mit gespeicherter SYSID.',
+     idoit_create_policy: 'Objekt-Erstellungsregel',
+     idoit_create_policy_match_only: 'Nur vorhandene Objekte verknüpfen',
+     idoit_create_policy_create_missing: 'Objekte erstellen, wenn kein Match existiert',
+@@ -2782,6 +2792,10 @@ const translations = {
+     vsphere_disk_uuids: "UUID dischi virtuali",
+     vsphere_title: "VMware vSphere / vCenter",
+     vsphere_hint: "Rilevamento in sola lettura tramite API REST vCenter 7+. Account di sola lettura; verifica HTTPS attiva per impostazione predefinita.",
++    vsphere_attribute_read_method: "Metodo di lettura degli attributi personalizzati",
++    vsphere_attribute_read_vi_json: "VI/JSON (vCenter 8.0 Update 1+)",
++    vsphere_attribute_read_soap: "SOAP (vCenter 7+)",
++    vsphere_attribute_read_method_hint: "Si applica solo agli attributi VMware. SOAP è di sola lettura e richiede vCenter e il privilegio System.View.",
+     vsphere_enable: "Abilita rilevamento vSphere",
+     vsphere_writeback_sysid: "Scrivi il SYS-ID i-doit in un attributo VM",
+     vsphere_writeback_hint: "Salva e abilita prima la connessione. Richiede vCenter 8.0 Update 1+ e permessi sugli attributi personalizzati.",
+@@ -3420,7 +3434,8 @@ const translations = {
+     idoit_sync_scope: 'Criterio sync dispositivi',
+     idoit_sync_scope_all: 'Sincronizza ogni dispositivo registrato',
+     idoit_sync_scope_manual: 'Sincronizza solo dispositivi abilitati singolarmente',
+-    idoit_sync_scope_hint: 'La sincronizzazione manuale sul dispositivo resta sempre disponibile. In modalità per dispositivo, solo i dispositivi abilitati sono inclusi nel sync automatico e Sync tutto.',
++    idoit_sync_scope_known_sysid: 'Sincronizza solo dispositivi con SYSID i-doit noto',
++    idoit_sync_scope_hint: 'La sincronizzazione manuale sul dispositivo resta sempre disponibile. La modalità SYSID aggiorna solo dispositivi registrati con un SYSID salvato.',
+     idoit_create_policy: 'Criterio creazione oggetti',
+     idoit_create_policy_match_only: 'Collega solo oggetti esistenti',
+     idoit_create_policy_create_missing: 'Crea oggetti quando non esiste un match',
+@@ -4150,6 +4165,10 @@ const translations = {
+     vsphere_disk_uuids: "虚拟磁盘 UUID",
+     vsphere_title: "VMware vSphere / vCenter",
+     vsphere_hint: "通过 vCenter 7+ REST API 进行只读发现。需要只读账户；默认验证 HTTPS 证书。",
++    vsphere_attribute_read_method: "自定义属性读取方式",
++    vsphere_attribute_read_vi_json: "VI/JSON（vCenter 8.0 Update 1+）",
++    vsphere_attribute_read_soap: "SOAP（vCenter 7+）",
++    vsphere_attribute_read_method_hint: "仅影响 VMware 自定义属性。SOAP 为只读，需具备 vCenter 访问权限和 System.View 权限。",
+     vsphere_enable: "启用 vSphere 发现",
+     vsphere_writeback_sysid: "将 i-doit SYS-ID 写入虚拟机自定义属性",
+     vsphere_writeback_hint: "请先保存并启用连接。需要 vCenter 8.0 Update 1+ 和自定义属性写入权限。",
+@@ -4788,7 +4807,8 @@ const translations = {
+     idoit_sync_scope: '设备同步策略',
+     idoit_sync_scope_all: '同步所有已注册设备',
+     idoit_sync_scope_manual: '仅同步单独启用的设备',
+-    idoit_sync_scope_hint: '设备详情页的手动立即同步始终可用。在按设备模式下，只有单独启用的设备会包含在自动同步和全部同步中。',
++    idoit_sync_scope_known_sysid: '仅同步具有已知 i-doit SYSID 的设备',
++    idoit_sync_scope_hint: '设备详情页的手动立即同步始终可用。SYSID 模式仅更新具有已保存 SYSID 的已注册设备。',
+     idoit_create_policy: '对象创建策略',
+     idoit_create_policy_match_only: '仅匹配现有对象',
+     idoit_create_policy_create_missing: '无匹配时创建对象',
+diff --git a/frontend/src/pages/Settings.tsx b/frontend/src/pages/Settings.tsx
+index f729ce8..7084e0a 100644
+--- a/frontend/src/pages/Settings.tsx
++++ b/frontend/src/pages/Settings.tsx
+@@ -3510,10 +3510,11 @@ export default function Settings() {
+                     <select
+                       className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm text-text-base"
+                       value={idoitConfig.idoit_sync_scope || 'all'}
+-                      onChange={(e) => setIdoitConfig({ ...idoitConfig, idoit_sync_scope: e.target.value === 'manual' ? 'manual' : 'all' })}
++                      onChange={(e) => setIdoitConfig({ ...idoitConfig, idoit_sync_scope: e.target.value === 'manual' ? 'manual' : e.target.value === 'known_sysid' ? 'known_sysid' : 'all' })}
+                     >
+                       <option value="all">{t('idoit_sync_scope_all')}</option>
+                       <option value="manual">{t('idoit_sync_scope_manual')}</option>
++                      <option value="known_sysid">{t('idoit_sync_scope_known_sysid')}</option>
+                     </select>
+                     <p className="mt-1 text-xs text-text-subtle">{t('idoit_sync_scope_hint')}</p>
+                   </div>
