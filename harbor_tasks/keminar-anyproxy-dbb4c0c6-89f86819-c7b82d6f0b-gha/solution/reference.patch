@@ -1,0 +1,1652 @@
+diff --git a/.gitignore b/.gitignore
+index 1ced4f6..1c5dfb3 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -17,3 +17,6 @@ tunnel/logs/
+ dev/null
+ anyproxy.exe
+ dist.tar
++
++# Local identity credentials (current and legacy)
++*.uuid
+diff --git a/conf/router.yaml b/conf/router.yaml
+index 0fe6c40..7c5a229 100644
+--- a/conf/router.yaml
++++ b/conf/router.yaml
+@@ -268,7 +268,7 @@ websocket:
+     email:
+     # 这台机器的 UUID 供端到端身份验证使用，不发送给服务端。
+     # 这项不可在此配置——启动时自动生成并持久化到配置文件同目录、同名的隐藏文件
+-    # (这份配置若叫 router.yaml 就是 .router.uuid; 打在启动日志里), 重启不变; 同一份
++    # (这份配置若叫 router.yaml 就是 .router.uuid; 请从该文件安全读取，不写入日志), 重启不变; 同一份
+     # 配置下多个 client 块(clients[])共用这一个; 用 -c 指到不同配置文件则各自独立,
+     # 不共用
+     # 订阅头部信息
+@@ -290,7 +290,7 @@ websocket:
+       # listen 可加协议前缀 tcp://(默认, 可不写) / udp:// / both://; both 适合 RDP
+       # (主通道 TCP 3389 + Enhanced RDP 的 UDP 3389)
+       rules:
+-        # - listen: "both://:13389"
++        # - listen: "both://127.0.0.1:13389"
+         #   allowIP: ["127.0.0.1", "::1", "192.168.1.0/24"] # 可选: 限制访问此监听的 TCP/UDP 源 IP，支持 IPv4/IPv6/CIDR；不填或 [] 不限制
+         #   forward:
+         #     email: someone@example.com
+diff --git a/docs/config-examples.md b/docs/config-examples.md
+index 703368d..f530953 100644
+--- a/docs/config-examples.md
++++ b/docs/config-examples.md
+@@ -379,7 +379,7 @@ websocket:
+     email: office@example.com
+     direct:
+       rules:
+-        - listen: "both://:13389" # 本机入口，mstsc 连这里；协议前缀 tcp://(默认,可不写)/udp://both://，RDP 8+ 用 both://
++        - listen: "both://127.0.0.1:13389" # 本机入口，mstsc 连这里；协议前缀 tcp://(默认,可不写)/udp://both://，RDP 8+ 用 both://
+           forward:
+             email: home@example.com # 直连到这个 email 的订阅端
+             tag: rdp                # 选对方 forward[] 里的哪条规则(白名单选号)，不是内网目标端口；对方没配这个 tag 就拒绝
+@@ -393,7 +393,7 @@ websocket:
+     direct:
+       encrypt: true
+       rules:
+-        - listen: "both://:13389"
++        - listen: "both://127.0.0.1:13389"
+           forward:
+             email: home@example.com
+             tag: rdp
+@@ -415,10 +415,10 @@ websocket:
+       dir: D:/incoming          # 收到的文件落这里，也是允许被取走的根目录；不配 dir 则收发都拒绝
+       allow:                    # 一条一个 {email, uuid}; 留空=谁都不接受
+         - email: office@example.com
+-          uuid: 3fa85f64-5717-4562-b3fc-2c963f66afa6   # 从 A 的启动日志里抄, 见下
++          uuid: 3fa85f64-5717-4562-b3fc-2c963f66afa6   # 从 A 的 UUID 状态文件安全读取, 见下
+ ```
+ 
+-`email` 只是备注/查找用，真正的凭证是 `uuid`——这份配置的身份，不能在 A 的配置文件里手动配：A 第一次启动时会自动生成并打在日志里（同时持久化到配置文件同目录、同名的隐藏文件，比如 `office.yaml` 对应 `.office.uuid`，重启不变），把这个值抄过来填在这里（`receive.allow[].uuid` 是可以手动配的字段）即可。注意是"按配置文件"而不是"按机器"：同一台机器上用 `-c` 指向不同配置文件会各自生成独立的 uuid，不会共用。
++`email` 只是备注/查找用，真正的凭证是 `uuid`——这份配置的身份，不能在 A 的配置文件里手动配：A 第一次启动时会自动生成，不会输出到日志（同时持久化到配置文件同目录、同名的隐藏文件，比如 `office.yaml` 对应 `.office.uuid`，重启不变），把这个值抄过来填在这里（`receive.allow[].uuid` 是可以手动配的字段）即可。注意是"按配置文件"而不是"按机器"：同一台机器上用 `-c` 指向不同配置文件会各自生成独立的 uuid，不会共用。
+ 
+ **`allow` 是双向的**：填在这里的人既能往 `dir` 发文件，也能取走 `dir` 下的东西。所以 `dir` 要指一个专门用来交换文件的目录，别随手指向什么重要位置。
+ 
+diff --git a/docs/configuration.md b/docs/configuration.md
+index bf88bfd..30b89c0 100644
+--- a/docs/configuration.md
++++ b/docs/configuration.md
+@@ -2,9 +2,9 @@
+ 
+ 配置文件默认路径 `conf/router.yaml`（可用 `-c` 指定）。查找顺序：当前工作目录 `conf/` → 程序目录 `conf/` → 源码目录 `conf/`。
+ 
+-`default` 与 `hosts` 支持热加载（`watcher: true` 时改文件即生效），其余项需重启。
++启用 `watcher: true` 后，`default`、`hosts` 等支持热加载的设置会自动更新。修改监听地址需要重启。
+ 
+-配置必须是一个 YAML 文档。未知或重复字段、类型错误、非法 ACL 条目或无效的目标策略会导致整次加载被拒绝；热加载失败时保留上一份有效配置。显式保留空白名单仍表示不限制。
++配置必须是单个 YAML 文档。顶层和 hosts 的 allowIP 等访问策略校验失败、目标策略无效或包含多个文档时拒绝加载。普通未知字段可能被忽略；部分非策略字段类型错误只记录错误数量，其余设置仍会生效。热加载失败时保留上一份有效配置。空 IP 白名单不限制来源，但 receive.allow 为空表示不接受任何对端。详见[热加载](hot-reload.md)。
+ 
+ HTTP 请求在进入普通转发或 WebSocket 转发之前均执行来源白名单。订阅端本地代理按自身配置复核最终目的地；直连只拨已检查的数字地址。如果将 DNS 或出站连接交给外部代理，需在该代理的出口配置目标 ACL。
+ 
+diff --git a/docs/direct-relay-design.md b/docs/direct-relay-design.md
+index d378884..4c93dd7 100644
+--- a/docs/direct-relay-design.md
++++ b/docs/direct-relay-design.md
+@@ -68,7 +68,7 @@ websocket:
+                                        # 中继腿不看这个开关: 两腿都是居民、都先打, VPS 只在收到
+                                        # 该腿 nudge 后才发, 不存在"谁先打"的歧义(见 §6)
+       rules:
+-        - listen: "both://:13389"     # mstsc 连这里
++        - listen: "both://127.0.0.1:13389"     # mstsc 连这里
+           forward:
+             email: home@example.com  # 最终目标 C
+             tag: rdp                 # 用 C 的 forward[] 里哪条规则(按 tag 匹配)
+diff --git a/docs/en/config-examples.md b/docs/en/config-examples.md
+index ba61783..9ed731c 100644
+--- a/docs/en/config-examples.md
++++ b/docs/en/config-examples.md
+@@ -379,7 +379,7 @@ websocket:
+     email: office@example.com
+     direct:
+       rules:
+-        - listen: "both://:13389" # local entry, mstsc connects here; protocol prefix tcp://(default, optional)/udp://both://, RDP 8+ uses both://
++        - listen: "both://127.0.0.1:13389" # local entry, mstsc connects here; protocol prefix tcp://(default, optional)/udp://both://, RDP 8+ uses both://
+           forward:
+             email: home@example.com # directly connect to the subscriber with this email
+             tag: rdp                # which rule in the peer's forward[] to pick (whitelist index), not the intranet target port; rejected if peer didn't configure this tag
+@@ -393,7 +393,7 @@ Usage: `mstsc` connects to `127.0.0.1:13389`, but the actual bytes go over the A
+     direct:
+       encrypt: true
+       rules:
+-        - listen: "both://:13389"
++        - listen: "both://127.0.0.1:13389"
+           forward:
+             email: home@example.com
+             tag: rdp
+@@ -415,10 +415,10 @@ websocket:
+       dir: D:/incoming          # received files land here; also the root dir allowed to be fetched; without dir both send and receive are rejected
+       allow:                    # one entry per {email, uuid}; empty = accept from no one
+         - email: office@example.com
+-          uuid: 3fa85f64-5717-4562-b3fc-2c963f66afa6   # copy from A's startup log, see below
++          uuid: 3fa85f64-5717-4562-b3fc-2c963f66afa6   # read securely from A's UUID state file, see below
+ ```
+ 
+-`email` is just a note/lookup aid; the real credential is `uuid` — the identity of this config, which can't be manually set in A's config file: A auto-generates it on first start and prints it in the log (also persisted to a hidden file with the same name in the config file's directory, e.g. `office.yaml` corresponds to `.office.uuid`, unchanged across restarts). Copy that value here (`receive.allow[].uuid` is a manually configurable field). Note it's "per config file" not "per machine": on the same machine, using `-c` to point at different config files generates independent uuids each, not shared.
++`email` is just a note/lookup aid; the real credential is `uuid` — the identity of this config, which can't be manually set in A's config file: A auto-generates it on first start without logging its value (persisted to a hidden file with the same name in the config file's directory, e.g. `office.yaml` corresponds to `.office.uuid`, unchanged across restarts). Copy that value here (`receive.allow[].uuid` is a manually configurable field). Note it's "per config file" not "per machine": on the same machine, using `-c` to point at different config files generates independent uuids each, not shared.
+ 
+ **`allow` is bidirectional**: whoever is listed here can both send files to `dir` and fetch things under `dir`. So `dir` should point to a directory dedicated to file exchange; don't casually point it at an important location.
+ 
+diff --git a/docs/en/configuration.md b/docs/en/configuration.md
+index 3d56a43..de7d2cf 100644
+--- a/docs/en/configuration.md
++++ b/docs/en/configuration.md
+@@ -2,9 +2,9 @@
+ 
+ The default config path is `conf/router.yaml` (specifiable with `-c`). Search order: current working directory `conf/` → program directory `conf/` → source directory `conf/`.
+ 
+-`default` and `hosts` support hot reload (changing the file takes effect when `watcher: true`); other items require a restart.
++With `watcher: true`, supported settings such as `default` and `hosts` reload automatically. Listener changes require a restart.
+ 
+-Configuration must be a single YAML document. Unknown or duplicate fields, type errors, invalid ACL entries, and invalid target policies reject the entire load; a failed reload retains the last valid configuration. An explicitly empty allowlist still means unrestricted.
++Use one YAML document. Invalid access-policy fields (including top-level and host allowIP), invalid targets or multiple documents reject the load. Unknown ordinary fields may be ignored; some non-policy type errors are logged as a count and other settings still apply. Failed reloads retain the last valid configuration. Empty IP allowlists are unrestricted; an empty receive.allow authorizes no peers. See [hot reload](hot-reload.md).
+ 
+ HTTP requests pass the source allowlist before ordinary or WebSocket forwarding. The subscriber’s local proxy applies its own destination policy, and direct connections dial only a checked numeric address. If an external proxy handles DNS or egress, configure the destination ACL at that proxy’s egress.
+ 
+diff --git a/docs/en/direct-relay-design.md b/docs/en/direct-relay-design.md
+index 6f7375a..1bd57a4 100644
+--- a/docs/en/direct-relay-design.md
++++ b/docs/en/direct-relay-design.md
+@@ -66,7 +66,7 @@ websocket:
+                                        # relay legs ignore this — both legs are residents and punch first, and the VPS
+                                        # only sends after that leg's nudge, so there's no ordering problem (see §6)
+       rules:
+-        - listen: "both://:13389"     # mstsc connects here
++        - listen: "both://127.0.0.1:13389"     # mstsc connects here
+           forward:
+             email: home@example.com  # final target C
+             tag: rdp                 # which rule in C's forward[] to use (matched by tag)
+diff --git a/docs/en/websocket.md b/docs/en/websocket.md
+index 464d18c..a94e039 100644
+--- a/docs/en/websocket.md
++++ b/docs/en/websocket.md
+@@ -1,5 +1,7 @@
+ # websocket intranet penetration
+ 
++**Log privacy:** `-debug` can expose peer accounts and network addresses. Restrict access and redact logs before sharing. Protect UUID files and `receive.allow` as credentials. Rotate credentials previously exposed through logs and update authorized peers.
++
+ anyproxy ships a websocket long-connection based intranet penetration: the **intranet side actively dials back to the public side**, after which the public side sends traffic to the intranet over websocket. It fits scenarios where the intranet sits behind NAT with no public IP (remotely accessing a home/office machine, exposing intranet services).
+ 
+ The code lives in the [nat/](../nat/) package; configuration is under the `websocket` section of `router.yaml` ([utils/conf/router.go](../utils/conf/router.go)).
+@@ -174,7 +176,7 @@ websocket:
+     email: office
+     direct:
+       rules:
+-        - listen: "both://:13389"    # local entry, mstsc connects here; protocol prefix tcp://(default, optional)/udp:///both://
++        - listen: "both://127.0.0.1:13389"    # local entry, mstsc connects here; protocol prefix tcp://(default, optional)/udp:///both://
+           forward:
+             email: home              # connect directly to the subscriber with this email
+             tag: rdp                 # which rule in the other side's forward[] (whitelist index), not the intranet target port; rejected if the other side didn't configure this tag
+@@ -259,7 +261,7 @@ websocket:
+     direct:
+       encrypt: true   # pure toggle, no uuid/receive.allow needed; applies to rules[] and -send/-recv simultaneously; both ends must match
+       rules:
+-        - listen: "both://:13389"
++        - listen: "both://127.0.0.1:13389"
+           forward:
+             email: home
+             tag: rdp
+@@ -343,7 +345,7 @@ websocket:
+     direct:
+       punchFirst: true
+       rules:
+-        - listen: "both://:13389"     # mstsc connects here
++        - listen: "both://127.0.0.1:13389"     # mstsc connects here
+           forward:
+             email: home                # final target C
+             tag: rdp
+@@ -402,7 +404,7 @@ To give read but not write, use `readonly: true` — `dir` becomes out-only, oth
+ 
+ The `email` in `allow` is only a note/lookup aid — marking whose machine this `uuid` belongs to; the server (B) never verifies it, and anyone with a valid account password can fill someone else's address in their own `client.email` (`email` is "for locating users, not for authentication" by design, see "Configuration fields"). The real credential is `uuid`: the peer must carry a `websocket.client.uuid` identical to the one configured here to pass verification (challenge-response proof on the QUIC path, decryption capability on the relay path, see below).
+ 
+-The sender's `websocket.client.uuid` cannot be configured manually (there is no such field in the config file): a random value is auto-generated at startup, persisted to a **hidden file** with the same directory and name as the config file (`router.yaml` → `.router.uuid`, `office.yaml` → `.office.uuid`; on Windows it also gets the hidden attribute. After generation it is printed in the startup log for easy copying), and does not change on restart. It is state maintained by the program itself rather than configuration, so it is not placed prominently alongside `router.yaml` — when copying the config, don't take it along by hand, because two machines sharing one uuid means one identity. An old-version `router.uuid` (without the dot) is auto-renamed to `.router.uuid` on next startup, with the uuid value unchanged, so the peer's `receive.allow` needs no change. Copy this value once from the sender's startup log and fill it into the receiver's `allow[].uuid` here.
++The sender's `websocket.client.uuid` cannot be configured manually (there is no such field in the config file): a random value is auto-generated at startup, persisted to a **hidden file** with the same directory and name as the config file (`router.yaml` → `.router.uuid`, `office.yaml` → `.office.uuid`; on Windows it also gets the hidden attribute. The value is never logged; protect the state file as a credential), and does not change on restart. It is state maintained by the program itself rather than configuration, so it is not placed prominently alongside `router.yaml` — when copying the config, don't take it along by hand, because two machines sharing one uuid means one identity. An old-version `router.uuid` (without the dot) is auto-renamed to `.router.uuid` on next startup, with the uuid value unchanged, so the peer's `receive.allow` needs no change. Copy this value once securely from the sender's UUID state file and fill it into the receiver's `allow[].uuid` here.
+ 
+ Identity is divided by **config file**, not by physical machine: multiple `client` blocks under the same config file (`websocket.clients[]`) share one uuid; but pointing `-c` at different config files (even in the same directory) generates independent uuids that are not shared — this is consistent with the premise that "one config file is itself one independent setting that can be copied elsewhere on its own", without guessing whether two configs describe the same physical machine.
+ 
+@@ -677,7 +679,7 @@ Each account is **password or key, choose one** (if both are configured, key is
+ | `pass` | authentication password, **must match the server**; participates in token computation, missing it causes auth failure. Choose one with `key`. The server requires it to be at least 18 chars with both English letters and digits, but this strength check is only done on the server — the local machine doesn't judge, and a weak password is still used to initiate connection, so a new-version subscriber can still connect to an un-upgraded old server |
+ | `key` | authentication private key (generated by `anyproxy -genkey`), choose one with `pass`, uses key if both configured; the corresponding public key is configured in the server's `users[].key` |
+ | `email` | this subscriber's identity, used for server/peer location (HTTP path assistance, TCP path matches `server.forward.email` by it, file transfer `-to`/`receive.allow` look up by it). Non-empty, itself not part of authentication nor a security boundary |
+-| `uuid` | the identity credential of this config, used for end-to-end peer authentication and not sent to B. **Cannot be configured in the config file**: auto-generated at startup and persisted to a hidden file with the same directory and name as the config file (`router.yaml` → `.router.uuid`), unchanged on restart; `-c` pointing at different config files gives independent ones, not shared. Printed in the startup log after generation, copy to the peer and fill into its `receive.allow[].uuid`. See "File transfer" |
++| `uuid` | the identity credential of this config, used for end-to-end peer authentication and not sent to B. **Cannot be configured in the config file**: auto-generated at startup and persisted to a hidden file with the same directory and name as the config file (`router.yaml` → `.router.uuid`), unchanged on restart; `-c` pointing at different config files gives independent ones, not shared. Read the state file locally, transfer securely to the peer and fill into its `receive.allow[].uuid`. See "File transfer" |
+ | `subscribe` | array of HTTP header subscription rules, each `{key, val}`; used by Path A |
+ | `forward` | array of bare TCP forward target rules (Path B), each `{tag, target}`, see below |
+ | `direct.accept` | when `true`, starts a QUIC listener and advertises the endpoint to the server, allowing other subscribers to connect to itself directly (Path C, see below); listener starts on demand, releases on idle, occupies no port normally |
+@@ -783,8 +785,8 @@ Each element is a complete independent `WsClient` (same struct as a single `webs
+ 
+ | Field | Description |
+ |------|-------------|
+-| `listen` | local entry listening address, e.g. `:13389`; `:13389` binds `[::]` dual-stack, IPv4 clients also connect. May carry protocol prefix `tcp://`(default, optional)/`udp://`/`both://`, e.g. `both://:13389` — the two protocols take different carriers on QUIC (stream / datagram), see "TCP and UDP" below; `both://` is common for RDP |
+-| `allowIP` | Optional source IP allowlist for TCP/UDP traffic to this `listen`, e.g. `["127.0.0.1", "::1", "192.168.1.0/24"]`. Accepts IPv4, IPv6 and CIDR. Omit it or use `[]` for no restriction. An invalid entry skips the listener rule and logs an error. This does not replace receiver authorization |
++| `listen` | local entry listening address, e.g. `:13389`; `:13389` binds `[::]` dual-stack, IPv4 clients also connect. May carry protocol prefix `tcp://`(default, optional)/`udp://`/`both://`, e.g. `both://127.0.0.1:13389` — the two protocols take different carriers on QUIC (stream / datagram), see "TCP and UDP" below; `both://` is common for RDP |
++| `allowIP` | Optional source IP allowlist for TCP/UDP traffic to this `listen`, e.g. `["127.0.0.1", "::1", "192.168.1.0/24"]`. Accepts IPv4, IPv6 and CIDR. Omit it or use `[]` for no restriction. Non-loopback listeners without this list emit a warning. An invalid entry skips the listener rule and logs an error. This does not replace receiver authorization |
+ | `forward.email` | connect directly to the subscriber with this email (i.e. C, must match another subscriber under this `server` connection) |
+ | `forward.tag` | tells C which rule in its own `client.forward[]` to use, matched by `tag`; **not** the intranet target port to dial, nor the `listen` port above — it was never a port number at all, just a string selector (this field used to be called `forwardPort`, typed `uint16`, easily mistaken for a port; it has since been renamed to `tag`, typed `string`). Deliberately designed as a whitelist index: without it, A could make C forward to any intranet target C has configured just by `email`; with it, C only accepts tags listed in its own `forward`, and unlisted ones are rejected |
+ | `via` | optional. Fill a public VPS's email (that VPS needs `direct.relay` on), then blindly forward to `email` (final target C) through it, rather than direct; empty = direct. Fits A, C both behind restricted CGNAT unable to punch to each other but each able to reach the VPS, see "Blind forwarding relay via VPS" |
+@@ -851,7 +853,7 @@ Bottom line: **file transfer (`-send`/`-recv`) is end-to-end encrypted regardles
+ - **Direct punch failure has no relay fallback**: A's entry connection is closed directly, log prints `nat direct entry ... failed: no path to <email>: <where each candidate stuck>`. This is by design, not a bug — direct and relay are two independent paths with no fallback for each other; to go through relay configure `server.forward`, don't expect `direct` failure to auto-roll-back.
+ - **`-send` punch failure is the same: non-zero exit code, not a single byte transferred**: common cause is both behind strict NAT/CGNAT, all candidates (reflector v4/v6, port mapping, manually configured `direct.lanAddrs`) plus the QUIC dial-racing fallback after all punching died all failing — the terminal prints `send: direct connect to <email> failed, nothing was sent: ...`, with each candidate's failure reason.
+ - **The receiving end didn't configure `receive.dir`**: the sender receives `peer does not accept files (websocket.client.receive.dir is not set)` and exits non-zero; this is not punch failure but an explicit peer rejection, check C's config not the network.
+-- **`receive.allow` email is right but `uuid` was copied wrong**: QUIC rejects the UUID proof; relay, since uuid is directly the encryption key, a mismatch fails at the decryption stage (the error won't say "uuid wrong", because at this step the relay path fundamentally can't distinguish "wrong key" from "data tampered", both must be uniformly rejected). Go to the sender's startup log to confirm what `websocket.client.uuid` actually is, and compare character by character with the receiver's `receive.allow[].uuid`.
++- **`receive.allow` email is right but `uuid` was copied wrong**: QUIC rejects the UUID proof; relay, since uuid is directly the encryption key, a mismatch fails at the decryption stage (the error won't say "uuid wrong", because at this step the relay path fundamentally can't distinguish "wrong key" from "data tampered", both must be uniformly rejected). Check the sender's UUID state file to confirm what `websocket.client.uuid` actually is, and compare character by character with the receiver's `receive.allow[].uuid`.
+ - **`receive.allow` left empty**: the semantics now is "accept from no one", not the old "unrestricted" — with uuid missing there's no way to do identity comparison, nor derive a relay key, so there's no "unrestricted" option anymore; the peer must be explicitly configured.
+ 
+ ## Examples
+diff --git a/docs/websocket.md b/docs/websocket.md
+index 7bdfd40..d5bb2a4 100644
+--- a/docs/websocket.md
++++ b/docs/websocket.md
+@@ -1,5 +1,7 @@
+ # websocket 内网穿透
+ 
++**日志隐私：** `-debug` 可能输出对端账号和网络地址，请限制访问并在分享前脱敏。UUID 文件和 `receive.allow` 均应按凭据保护。若旧日志已泄露 UUID，请轮换凭据并同步更新授权对端。
++
+ anyproxy 内置一套基于 websocket 长连接的内网穿透：**内网侧主动回连公网侧**，之后公网侧把流量经 websocket 送进内网。适合内网在 NAT 后、没有公网 IP 的场景（远程访问家里/公司的机器、暴露内网服务）。
+ 
+ 代码在 [nat/](../nat/) 包；配置在 `router.yaml` 的 `websocket` 段（[utils/conf/router.go](../utils/conf/router.go)）。
+@@ -180,7 +182,7 @@ websocket:
+     email: office
+     direct:
+       rules:
+-        - listen: "both://:13389"    # 本机入口, mstsc 连这里; 协议前缀 tcp://(默认,可不写)/udp://both://
++        - listen: "both://127.0.0.1:13389"    # 本机入口, mstsc 连这里; 协议前缀 tcp://(默认,可不写)/udp://both://
+           forward:
+             email: home              # 直连到这个 email 的订阅端
+             tag: rdp                 # 选对方 forward[] 里的哪条规则(白名单选号), 不是内网目标端口, 对方没配这个 tag 就拒绝
+@@ -265,7 +267,7 @@ websocket:
+     direct:
+       encrypt: true   # 纯开关, 无需 uuid/receive.allow; 对 rules[] 与 -send/-recv 同时生效; 两端要一致
+       rules:
+-        - listen: "both://:13389"
++        - listen: "both://127.0.0.1:13389"
+           forward:
+             email: home
+             tag: rdp
+@@ -349,7 +351,7 @@ websocket:
+     direct:
+       punchFirst: true
+       rules:
+-        - listen: "both://:13389"     # mstsc 连这里
++        - listen: "both://127.0.0.1:13389"     # mstsc 连这里
+           forward:
+             email: home                # 最终目标 C
+             tag: rdp
+@@ -408,7 +410,7 @@ websocket:
+ 
+ `allow` 里的 `email` 只是备注/查找用——标明这个 `uuid` 是谁的机器，服务端（B）从不校验它，任何一个拿到合法账号密码的人都能在自己的 `client.email` 里填别人的地址（`email` 本来就"用于定位用户，不鉴权"，见「配置字段」）。真正的凭证是 `uuid`：对端必须自带与这里配置一致的 `websocket.client.uuid`，才能通过校验（直连路径是精确比对，中继路径是能否用它解密，见下）。
+ 
+-发送方的 `websocket.client.uuid` 不可手动配（配置文件里没有这个字段）：启动时自动生成一个随机值，持久化到配置文件同目录、同名的**隐藏文件**（`router.yaml` 对应 `.router.uuid`，`office.yaml` 对应 `.office.uuid`；Windows 上还会打上隐藏属性。生成后会打在启动日志里，方便复制），重启不会变。它是程序自己维护的状态而不是配置，所以不跟 `router.yaml` 摆在一起显眼处——拷贝配置时别顺手把它也带走，两台机器同一个 uuid 等于同一个身份。老版本留下的 `router.uuid`（不带点）在下次启动时会被自动改名成 `.router.uuid`，uuid 的值不变，对端 `receive.allow` 不用改。去发送方的启动日志抄一次这个值，填进接收方这里的 `allow[].uuid` 即可。
++发送方的 `websocket.client.uuid` 不可手动配（配置文件里没有这个字段）：启动时自动生成一个随机值，持久化到配置文件同目录、同名的**隐藏文件**（`router.yaml` 对应 `.router.uuid`，`office.yaml` 对应 `.office.uuid`；Windows 上还会打上隐藏属性。不会记录原值，请按密钥保护该文件），重启不会变。它是程序自己维护的状态而不是配置，所以不跟 `router.yaml` 摆在一起显眼处——拷贝配置时别顺手把它也带走，两台机器同一个 uuid 等于同一个身份。老版本留下的 `router.uuid`（不带点）在下次启动时会被自动改名成 `.router.uuid`，uuid 的值不变，对端 `receive.allow` 不用改。从发送方的 UUID 状态文件安全读取并传递该值，填进接收方这里的 `allow[].uuid` 即可。
+ 
+ 身份是按**配置文件**分的，不是按物理机器：同一份配置文件下的多个 `client` 块（`websocket.clients[]`）共用一个 uuid；但用 `-c` 指向不同的配置文件（哪怕在同一目录下）会各自生成独立的 uuid，不会共用——这与"一份配置文件本身就是一份独立、可单独拷贝到别处的设置"这个前提一致，不去猜测两份配置是不是描述同一台物理机器。
+ 
+@@ -690,7 +692,7 @@ websocket:
+ | `pass` | 鉴权密码，**与服务端一致**；参与 token 计算，漏配会鉴权失败。与 `key` 二选一。服务端要求它至少 18 位、英文字母和数字都要有，但这条强度校验只在服务端做——本机不判断，弱密码照样会拿去发起连接，让新版本订阅端也能连尚未升级的旧服务端 |
+ | `key` | 鉴权私钥（`anyproxy -genkey` 生成），与 `pass` 二选一、都配时用它；对应公钥配在服务端 `users[].key` |
+ | `email` | 本订阅端身份，用于服务端/对端定位（HTTP 路径辅助、TCP 路径按它匹配 `server.forward.email`、文件传输 `-to`/`receive.allow` 按它查表）。非空，本身不参与鉴权、也不是安全边界 |
+-| `uuid` | 这份配置的身份凭证，用于端到端对端鉴权，不发送给 B。**不可在配置文件里配**：启动时自动生成并持久化到配置文件同目录、同名的隐藏文件（`router.yaml` 对应 `.router.uuid`），重启不变；`-c` 指向不同配置文件各自独立、不共用。生成后打在启动日志里，复制给对端配进它的 `receive.allow[].uuid`。见「文件传输」 |
++| `uuid` | 这份配置的身份凭证，用于端到端对端鉴权，不发送给 B。**不可在配置文件里配**：启动时自动生成并持久化到配置文件同目录、同名的隐藏文件（`router.yaml` 对应 `.router.uuid`），重启不变；`-c` 指向不同配置文件各自独立、不共用。从状态文件安全读取并传递给对端配进它的 `receive.allow[].uuid`。见「文件传输」 |
+ | `subscribe` | HTTP 头订阅规则数组，每条 `{key, val}`；路径 A 用 |
+ | `forward` | 裸 TCP 转发目标规则数组（路径 B），每条 `{tag, target}`，见下 |
+ | `direct.accept` | `true` 时起 QUIC 监听并把端点通告给服务端，允许其它订阅方直连自己（路径 C，见下）；监听按需起、空闲释放，平时不占端口 |
+@@ -796,8 +798,8 @@ websocket:
+ 
+ | 字段 | 说明 |
+ |------|------|
+-| `listen` | 本机入口监听地址，如 `:13389`；`:13389` 绑 `[::]` 双栈，IPv4 客户端也能连。可带协议前缀 `tcp://`(默认,可不写)/`udp://`/`both://`，如 `both://:13389`——两种协议在 QUIC 上走不同承载（stream / datagram），见下文「TCP 与 UDP」；`both://` 常用于 RDP |
+-| `allowIP` | 可选。限制访问本条 `listen` 的 TCP/UDP 源 IP，例如 `["127.0.0.1", "::1", "192.168.1.0/24"]`。支持 IPv4、IPv6 和 CIDR；不填或 `[]` 不限制。地址写错时跳过整条监听规则并记录日志。此项不替代接收方鉴权 |
++| `listen` | 本机入口监听地址，如 `:13389`；`:13389` 绑 `[::]` 双栈，IPv4 客户端也能连。可带协议前缀 `tcp://`(默认,可不写)/`udp://`/`both://`，如 `both://127.0.0.1:13389`——两种协议在 QUIC 上走不同承载（stream / datagram），见下文「TCP 与 UDP」；`both://` 常用于 RDP |
++| `allowIP` | 可选。限制访问本条 `listen` 的 TCP/UDP 源 IP，例如 `["127.0.0.1", "::1", "192.168.1.0/24"]`。支持 IPv4、IPv6 和 CIDR；不填或 `[]` 不限制，绑定非回环地址时会提示未限制来源。地址写错时跳过整条监听规则并记录日志。此项不替代接收方鉴权 |
+ | `forward.email` | 直连到这个 email 的订阅方（即 C，须与本条 `server` 连接下的另一订阅方一致） |
+ | `forward.tag` | 告诉 C 用它自己 `client.forward[]` 里 `tag` 等于这个值的哪条规则；**不是**要 dial 的内网目标端口，也不是上面 `listen` 的端口——它从来就不是端口号，只是个字符串选择器（此字段以前叫 `forwardPort`，类型是 `uint16`，容易被当成端口看待，现已改名为 `tag`、类型是 `string`）。故意设计成白名单选号：没有它 A 只凭 `email` 就能让 C 转发到 C 配过的任意内网目标，有了它 C 只认自己 `forward` 里列出的 tag，未列出的一律拒绝 |
+ | `via` | 可选。填一台公网 VPS 的 email(那台需开 `direct.relay`)，则经它盲转发到 `email`(最终目标 C)，而非直连；留空=直连。适用 A、C 都在受限 CGNAT 后彼此打不通、但各自能连通 VPS 的场景，见「经 VPS 盲转发中继」 |
+@@ -864,7 +866,7 @@ websocket:
+ - **直连打洞失败没有中继回落**：A 的入口连接会直接被关掉，日志打 `nat direct entry ... failed: no path to <email>: <每条候选卡在哪>`。这是设计如此，不是 bug——直连和中继是两条独立路径，互不兜底；要经中继就配 `server.forward`，不要指望 `direct` 失败会自动退回去。
+ - **`-send` 打洞失败同理，退出码非零、一个字节都不传**：常见原因是双方都在严格 NAT/CGNAT 后面、所有候选（反射器 v4/v6、端口映射、手工配置的 `direct.lanAddrs`）连同打洞全灭后的 QUIC 拨号竞速兜底全部失败——终端上会打印 `send: direct connect to <email> failed, nothing was sent: ...`，带着每条候选的失败原因。
+ - **收文件的一端没配 `receive.dir`**：发送端会收到 `peer does not accept files (websocket.client.receive.dir is not set)` 并非零退出；这不是打洞失败，是对端明确拒绝，检查 C 的配置而不是查网络。
+-- **`receive.allow` 里 email 对了，但 `uuid` 没抄对**：直连报 `email %s is not in websocket.client.receive.allow, or its uuid does not match`；中继因为 uuid 直接是加密密钥，对不上会在解密阶段失败（错误信息不会明说"uuid 不对"，因为中继路径这一步本来就无法区分"密钥错"和"数据被篡改"，两者都必须一律拒绝）。去发送方的启动日志确认 `websocket.client.uuid` 到底是什么，跟接收方 `receive.allow[].uuid` 挑战应答。
++- **`receive.allow` 里 email 对了，但 `uuid` 没抄对**：直连报 `email %s is not in websocket.client.receive.allow, or its uuid does not match`；中继因为 uuid 直接是加密密钥，对不上会在解密阶段失败（错误信息不会明说"uuid 不对"，因为中继路径这一步本来就无法区分"密钥错"和"数据被篡改"，两者都必须一律拒绝）。从发送方的 UUID 状态文件确认 `websocket.client.uuid` 到底是什么，与接收方的 `receive.allow[].uuid` 核对。
+ - **`receive.allow` 留空**：现在语义是"谁都不接受"，不是旧版的"不限制"——uuid 缺失时没法做身份比对，也没法给中继派生密钥，没有"不限制"这个选项了，必须显式配对方。
+ 
+ ## 示例
+diff --git a/nat/bridge.go b/nat/bridge.go
+index da1f712..2f18cfa 100644
+--- a/nat/bridge.go
++++ b/nat/bridge.go
+@@ -145,7 +145,7 @@ func (b *Bridge) WritePump() (written int64, err error) {
+ 			nw, err = b.conn.Write(message)
+ 			if config.DebugLevel >= config.LevelDebugBody {
+ 				md5Val, _ := md5Byte(message)
+-				log.Println("nat_debug_write_proxy", md5Val, err, "\n", string(message))
++				log.Println("nat_debug_write_proxy", md5Val, err, "bytes", len(message))
+ 			}
+ 			if err != nil {
+ 				return
+diff --git a/nat/conn.go b/nat/conn.go
+index 8c433dd..16e7ee1 100644
+--- a/nat/conn.go
++++ b/nat/conn.go
+@@ -177,7 +177,7 @@ func serveWs(hub *Hub, bridge *BridgeHub, w http.ResponseWriter, r *http.Request
+ 	// 白名单非空时，可信代理必须提供真实客户端 IP，不能以代理地址代替。
+ 	clientIP, fromProxy := clientIPOf(r)
+ 	if !serverIPAllowedWithLoopback(clientIP, !fromProxy) {
+-		log.Printf("serveWs deny ip %s, not in websocket.server.allowIP\n", clientIP)
++		log.Print("serveWs denied by websocket.server.allowIP")
+ 		http.Error(w, "forbidden", http.StatusForbidden)
+ 		return
+ 	}
+@@ -227,22 +227,22 @@ func serveWs(hub *Hub, bridge *BridgeHub, w http.ResponseWriter, r *http.Request
+ 	}
+ 	if !found || su.Disable {
+ 		if found {
+-			log.Printf("serveWs client email %s ignore, user %s is disabled\n", user.Email, user.User)
++			log.Printf("[%s] serveWs account disabled", tag)
+ 		} else {
+-			log.Printf("serveWs client email %s ignore, user is error\n", user.Email)
++			log.Printf("[%s] serveWs unknown account", tag)
+ 		}
+ 		conn.WriteMessage(websocket.TextMessage, []byte("user err"))
+ 		return
+ 	}
+ 	// 只收紧动态账号，避免修改旧 YAML 的空密码行为。
+ 	if lookup != nil && len(su.Keys) == 0 && su.Key == "" && su.Pass == "" {
+-		log.Printf("[%s] serveWs client email %s ignore, dynamic user %s has no credentials\n", tag, user.Email, user.User)
++		log.Printf("[%s] serveWs missing dynamic credentials", tag)
+ 		conn.WriteMessage(websocket.TextMessage, []byte("auth err: no credentials configured"))
+ 		return
+ 	}
+ 	publicKey, err := authenticateClient(conn, user, su)
+ 	if err != nil {
+-		log.Printf("serveWs client email %s ignore, %v\n", user.Email, err)
++		log.Printf("[%s] serveWs authentication failed", tag)
+ 		return
+ 	}
+ 	if err := conn.WriteMessage(websocket.TextMessage, []byte("ok")); err != nil {
+@@ -257,7 +257,7 @@ func serveWs(hub *Hub, bridge *BridgeHub, w http.ResponseWriter, r *http.Request
+ 	var tmpSub []SubscribeMessage
+ 	err = conn.ReadJSON(&tmpSub)
+ 	if err != nil {
+-		log.Printf("serveWs client email %s ignore, %v\n", user.Email, err)
++		log.Printf("[%s] serveWs could not read subscriptions", tag)
+ 		return
+ 	}
+ 	var subscribe []SubscribeMessage
+@@ -271,11 +271,11 @@ func serveWs(hub *Hub, bridge *BridgeHub, w http.ResponseWriter, r *http.Request
+ 		// 而非静态 yaml 规则决定 —— 允许空订阅保持在线, 不必为了"有活干"而配
+ 		// forward/direct/receive。静态配置模式仍走原规则(emptySubscribeAllowed)。
+ 		if lookup != nil {
+-			log.Printf("[%s] serveWs client email %s empty subscribe, allowed (dynamic auth)\n", tag, user.Email)
++			log.Printf("[%s] serveWs empty subscriptions allowed (dynamic auth)", tag)
+ 		} else if reason, ok := emptySubscribeAllowed(user); ok {
+-			log.Printf("[%s] serveWs client email %s empty subscribe, allowed for %s\n", tag, user.Email, reason)
++			log.Printf("[%s] serveWs empty subscriptions allowed for %s", tag, reason)
+ 		} else {
+-			log.Printf("[%s] serveWs client email %s ignore, subscribe is empty\n", tag, user.Email)
++			log.Printf("[%s] serveWs empty subscriptions rejected", tag)
+ 			conn.WriteMessage(websocket.TextMessage, []byte("subscribe empty err"))
+ 			return
+ 		}
+@@ -304,7 +304,7 @@ func serveWs(hub *Hub, bridge *BridgeHub, w http.ResponseWriter, r *http.Request
+ 		registered = true
+ 	}
+ 
+-	log.Printf("[%s] serveWs client email %s user %s ip %q connected, subscribe %v, total client nums %d\n", tag, user.Email, user.User, clientIP, subscribe, hub.ClientCount())
++	log.Printf("[%s] serveWs connected subscriptions=%d clients=%d", tag, len(subscribe), hub.ClientCount())
+ 
+ 	go client.writePump()
+ 	go client.serverReadPump()
+diff --git a/nat/direct.go b/nat/direct.go
+index 6bab0de..0b974b7 100644
+--- a/nat/direct.go
++++ b/nat/direct.go
+@@ -400,6 +400,19 @@ func newDirectPeer(tag string, cfg conf.WsClient, forward map[string]string) *di
+ 	}
+ }
+ 
++// Peer identities and endpoint candidates are only for explicit debugging.
++func directDebugf(format string, args ...any) {
++	if config.DebugLevel >= config.LevelDebug {
++		log.Printf(format, args...)
++	}
++}
++
++func (d *directPeer) debugf(format string, args ...any) {
++	if config.DebugLevel >= config.LevelDebug {
++		d.logf(format, args...)
++	}
++}
++
+ func (d *directPeer) logf(format string, args ...interface{}) {
+ 	if d.quiet && config.DebugLevel < config.LevelDebug {
+ 		return
+diff --git a/nat/direct_accept.go b/nat/direct_accept.go
+index 58093a3..456e374 100644
+--- a/nat/direct_accept.go
++++ b/nat/direct_accept.go
+@@ -145,7 +145,7 @@ func (d *directPeer) onPunch(c *Client, msg *Message) {
+ 	}
+ 	// 打洞包加密准备: 密钥从 token 派生(见 deriveDirectSessionKeys), 不依赖 uuid/receive.allow。
+ 	if errMsg := d.prepareDirectCrypto(p.Token, p.Encrypt, false); errMsg != "" {
+-		d.logf("punch from email %s: %s", p.Email, errMsg)
++		d.debugf("punch from email %s: %s", p.Email, errMsg)
+ 		reply(DirectReady{Err: errMsg})
+ 		return
+ 	}
+@@ -195,7 +195,7 @@ func (d *directPeer) onPunch(c *Client, msg *Message) {
+ 		// 先朝 E 打出第一个包, 包确实发出去了才发 nudge(回调保证顺序, 不是靠调度赌)。
+ 		d.punchOnlyThen(p.Token, peerCands, func() {
+ 			if err := d.sendRelayNudge(p.Token); err != nil {
+-				d.logf("relay: send nudge for token %s failed: %v", shortToken(p.Token), err)
++				d.debugf("relay: send nudge for token %s failed: %v", shortToken(p.Token), err)
+ 			}
+ 		})
+ 	case p.PunchFirst:
+@@ -203,7 +203,7 @@ func (d *directPeer) onPunch(c *Client, msg *Message) {
+ 	default:
+ 		d.punchOnly(p.Token, peerCands)
+ 	}
+-	d.logf("my candidates %v, punching toward %v for tag %q, encrypt=%v, peerPunchFirst=%v, relay=%v", myCands, peerCands, p.Tag, p.Encrypt, p.PunchFirst, p.Relay)
++	d.debugf("my candidates %v, punching toward %v for tag %q, encrypt=%v, peerPunchFirst=%v, relay=%v", myCands, peerCands, p.Tag, p.Encrypt, p.PunchFirst, p.Relay)
+ 	reply(DirectReady{Candidates: myCands, Endpoint: firstAddr(myCands), Fingerprint: d.fingerprint})
+ }
+ 
+@@ -283,10 +283,10 @@ func (d *directPeer) sendRelayNudge(token string) error {
+ 		for _, gap := range directRelayNudgeGaps {
+ 			time.Sleep(gap)
+ 			if e := nudge(); e != nil {
+-				d.logf("relay: resend nudge for token %s failed: %v", shortToken(token), e)
++				d.debugf("relay: resend nudge for token %s failed: %v", shortToken(token), e)
+ 				return
+ 			}
+-			d.logf("relay: resent nudge for token %s", shortToken(token))
++			d.debugf("relay: resent nudge for token %s", shortToken(token))
+ 		}
+ 	}()
+ 	return err
+@@ -313,7 +313,7 @@ func (d *directPeer) serveConn(conn *quic.Conn) {
+ 		d.touchAccept()
+ 	}()
+ 	remote := conn.RemoteAddr()
+-	d.logf("quic connection from %s", remote)
++	d.debugf("quic connection from %s", remote)
+ 	// The auth stream binds the peer identity. All connections recheck
+ 	// the target's local roster at each new application stream / UDP association.
+ 	dc := &directConn{peer: d, conn: conn}
+@@ -323,7 +323,7 @@ func (d *directPeer) serveConn(conn *quic.Conn) {
+ 	for {
+ 		stream, err := conn.AcceptStream(context.Background())
+ 		if err != nil {
+-			d.logf("quic connection %s closed: %v", remote, err)
++			d.debugf("quic connection %s closed: %v", remote, err)
+ 			return
+ 		}
+ 		go dc.serveStream(stream)
+@@ -349,7 +349,7 @@ func (dc *directConn) serveStream(stream *quic.Stream) {
+ 	_ = stream.SetReadDeadline(time.Now().Add(relayAuthWait))
+ 	head, err := readStreamHead(stream)
+ 	if err != nil {
+-		d.logf("stream from %s: bad head: %v", remote, err)
++		d.debugf("stream from %s: bad head: %v", remote, err)
+ 		return
+ 	}
+ 	_ = stream.SetReadDeadline(time.Time{})
+@@ -358,14 +358,14 @@ func (dc *directConn) serveStream(stream *quic.Stream) {
+ 		_ = stream.SetWriteDeadline(time.Now().Add(2 * relayAuthWait))
+ 	}
+ 	if err := dc.authorize(stream, head); err != nil {
+-		d.logf("stream from %s: rejected (%v)", remote, err)
++		d.debugf("stream from %s: rejected (%v)", remote, err)
+ 		return
+ 	}
+ 	if head.Kind == directStreamAuth {
+ 		// 纯鉴权流: 只认证连接, 不落地。回认证及流就绪确认 —— 对端要等到
+ 		// 这个确认才敢发 datagram, 否则会被当作未认证丢掉。
+ 		if _, err := stream.Write([]byte{directAuthACK, directCapReadyACK}); err != nil {
+-			d.logf("auth ack to %s failed: %v", remote, err)
++			d.debugf("auth ack to %s failed: %v", remote, err)
+ 		}
+ 		return
+ 	}
+@@ -397,7 +397,7 @@ func (dc *directConn) serveStream(stream *quic.Stream) {
+ 	target, ok := d.forward[head.Tag]
+ 	if !ok {
+ 		reason := fmt.Sprintf("no forward target for tag %q", head.Tag)
+-		d.logf("stream from %s: %s, rejected", remote, reason)
++		d.debugf("stream from %s: %s, rejected", remote, reason)
+ 		rejectDirectFlow(stream, head, reason)
+ 		return
+ 	}
+@@ -407,21 +407,21 @@ func (dc *directConn) serveStream(stream *quic.Stream) {
+ 	targetConn, err := bypassDial("tcp", target, 5*time.Second)
+ 	if err != nil {
+ 		reason := fmt.Sprintf("dial %s failed: %v", target, err)
+-		d.logf("stream from %s: %s", remote, reason)
++		d.debugf("stream from %s: %s", remote, reason)
+ 		rejectDirectFlow(stream, head, reason)
+ 		return
+ 	}
+ 	defer targetConn.Close()
+ 	if _, err := stream.Write([]byte{directAuthACK}); err != nil {
+-		d.logf("data ready ack to %s failed: %v", remote, err)
++		d.debugf("data ready ack to %s failed: %v", remote, err)
+ 		return
+ 	}
+-	log.Println(trace.ID(id), fmt.Sprintf("nat direct accept %s -> %s (tag %q)", remote, target, head.Tag))
++	log.Println(trace.ID(id), "nat direct accept")
+ 
+ 	up, down := directCopy(stream, targetConn)
+ 	dur := time.Since(start)
+-	log.Println(trace.ID(id), fmt.Sprintf("nat direct accept closed %s up=%d(%s) down=%d(%s) dur=%s",
+-		remote, up, rate(up, dur), down, rate(down, dur), dur.Round(time.Second)))
++	log.Println(trace.ID(id), fmt.Sprintf("nat direct accept closed up=%d(%s) down=%d(%s) dur=%s",
++		up, rate(up, dur), down, rate(down, dur), dur.Round(time.Second)))
+ }
+ 
+ // rejectDirectFlow reports a flow-local denial without closing sibling streams.
+diff --git a/nat/direct_broker.go b/nat/direct_broker.go
+index 1bc12e0..4ca1362 100644
+--- a/nat/direct_broker.go
++++ b/nat/direct_broker.go
+@@ -99,7 +99,7 @@ func handleDirectServer(c *Client, msg *Message) bool {
+ 		serverBroker.onPunching(c, msg)
+ 	default:
+ 		// d_punch / d_offer 是 B 下发给订阅方的方向, 订阅方不该往上发。
+-		log.Printf("nat direct: unexpected %s from client email %s", msg.Method, c.Email)
++		directDebugf("nat direct: unexpected %s from client email %s", msg.Method, c.Email)
+ 	}
+ 	return true
+ }
+@@ -113,7 +113,7 @@ func handleDirectServer(c *Client, msg *Message) bool {
+ func (b *directBroker) onPunching(c *Client, msg *Message) {
+ 	var p DirectPunching
+ 	if err := decodeDirect(msg.Body, &p); err != nil {
+-		log.Printf("nat direct: bad punching from email %s: %v", c.Email, err)
++		directDebugf("nat direct: bad punching from email %s: %v", c.Email, err)
+ 		return
+ 	}
+ 	if p.Token == "" {
+@@ -186,7 +186,7 @@ func admitDirectRequest(source, target, relay *Client) error {
+ func (b *directBroker) onRequest(c *Client, msg *Message) {
+ 	var req DirectRequest
+ 	if err := decodeDirect(msg.Body, &req); err != nil {
+-		log.Printf("nat direct: bad request from email %s: %v", c.Email, err)
++		directDebugf("nat direct: bad request from email %s: %v", c.Email, err)
+ 		return
+ 	}
+ 	signal := newDirectSignalAttempt(c, req)
+@@ -254,19 +254,19 @@ func (b *directBroker) onRequest(c *Client, msg *Message) {
+ 		return
+ 	}
+ 	handedOff = true
+-	log.Printf("nat direct: email %s -> %s, asked peer to listen and punch toward %v", c.Email, req.Email, reqCands)
++	directDebugf("nat direct: email %s -> %s, asked peer to listen and punch toward %v", c.Email, req.Email, reqCands)
+ }
+ 
+ // onReady C 报回自己的端点: 找到当初的请求方, 把端点转给它。
+ func (b *directBroker) onReady(c *Client, msg *Message) {
+ 	var ready DirectReady
+ 	if err := decodeDirect(msg.Body, &ready); err != nil {
+-		log.Printf("nat direct: bad ready from email %s: %v", c.Email, err)
++		directDebugf("nat direct: bad ready from email %s: %v", c.Email, err)
+ 		return
+ 	}
+ 	p := b.takeReady(msg.ID, c)
+ 	if p == nil {
+-		log.Printf("nat direct: ready from email %s for unknown/expired request %d", c.Email, msg.ID)
++		directDebugf("nat direct: ready from email %s for unknown/expired request %d", c.Email, msg.ID)
+ 		return
+ 	}
+ 	if p.relay != nil {
+@@ -288,7 +288,7 @@ func (b *directBroker) onReady(c *Client, msg *Message) {
+ 		replyOffer(p.asker, p.askerID, DirectOffer{Err: fmt.Sprintf("peer %s reported no certificate fingerprint", p.email)})
+ 		return
+ 	}
+-	log.Printf("nat direct: email %s is ready with candidates %v", c.Email, readyCands)
++	directDebugf("nat direct: email %s is ready with candidates %v", c.Email, readyCands)
+ 	if replyOffer(p.asker, p.askerID, DirectOffer{
+ 		PeerAddrs: readyCands, PeerAddr: firstAddr(readyCands), Fingerprint: ready.Fingerprint}) {
+ 		result = "ready"
+@@ -362,7 +362,7 @@ func (b *directBroker) onRelayRequest(c *Client, msg *Message, req DirectRequest
+ 		return
+ 	}
+ 	handedOff = true
+-	log.Printf("nat direct relay: email %s -> %s via %s, asked relay to open an endpoint", c.Email, req.Email, req.Via)
++	directDebugf("nat direct relay: email %s -> %s via %s, asked relay to open an endpoint", c.Email, req.Email, req.Via)
+ }
+ 
+ // onRelayReady 分派中继会话里两类 d_ready: VPS 报回的中继端点 E(role=open), C 报回的候选
+@@ -382,7 +382,7 @@ func (b *directBroker) onRelayReady(c *Client, p *directPending, ready DirectRea
+ 			return
+ 		}
+ 		rs.endpoint = eCands
+-		log.Printf("nat direct relay: %s opened endpoint %v for %s<->%s", rs.vpsEmail, eCands, rs.aEmail, rs.cEmail)
++		directDebugf("nat direct relay: %s opened endpoint %v for %s<->%s", rs.vpsEmail, eCands, rs.aEmail, rs.cEmail)
+ 		// 在 VPS 上登记 A 腿(此刻已有 A 的候选): VPS 收到 A 的 nudge 后朝 A 打洞。
+ 		if err := b.sendRelayLeg(rs, rs.aEmail, rs.aCands); err != nil {
+ 			fail(fmt.Sprintf("relay %s disconnected while registering requester leg", rs.vpsEmail))
+@@ -398,7 +398,7 @@ func (b *directBroker) onRelayReady(c *Client, p *directPending, ready DirectRea
+ 		if rs.twoPhase {
+ 			replyOffer(rs.asker, rs.askerID, DirectOffer{
+ 				PeerAddrs: eCands, PeerAddr: firstAddr(eCands), EndpointOnly: true})
+-			log.Printf("nat direct relay: session %s sent endpoint %v to %s ahead of the peer certificate",
++			directDebugf("nat direct relay: session %s sent endpoint %v to %s ahead of the peer certificate",
+ 				shortToken(rs.token), eCands, rs.aEmail)
+ 		}
+ 		// 让 C 朝 E 打洞(Relay=true: C 立即打并发 nudge)并回自己的候选+指纹(role=punchC)。
+@@ -448,7 +448,7 @@ func (b *directBroker) onRelayReady(c *Client, p *directPending, ready DirectRea
+ 		} else {
+ 			rs.signal.finish("failed", true)
+ 		}
+-		log.Printf("nat direct relay: session %s ready, offered endpoint %v to %s", shortToken(rs.token), rs.endpoint, rs.aEmail)
++		directDebugf("nat direct relay: session %s ready, offered endpoint %v to %s", shortToken(rs.token), rs.endpoint, rs.aEmail)
+ 	}
+ }
+ 
+diff --git a/nat/direct_entry.go b/nat/direct_entry.go
+index efc6e11..ac3cac0 100644
+--- a/nat/direct_entry.go
++++ b/nat/direct_entry.go
+@@ -84,10 +84,11 @@ func (d *directPeer) listenEntry(r conf.ClientDirect, allowIP entryIPAllowlist)
+ 		d.logf("direct entry listen %s failed: %v", r.Listen, err)
+ 		return
+ 	}
++	allowIP.warnIfOpen("tcp", ln.Addr().(*net.TCPAddr).IP)
+ 	if r.UsesWebSocketRelay() {
+-		d.logf("websocket TCP entry listening on %s -> email %s (tag %q)", r.Listen, r.Forward.Email, r.Forward.Tag)
++		d.logf("websocket TCP entry listening on %s", r.Listen)
+ 	} else {
+-		d.logf("direct entry listening on %s -> email %s (tag %q)", r.Listen, r.Forward.Email, r.Forward.Tag)
++		d.logf("direct entry listening on %s", r.Listen)
+ 	}
+ 	var deniedLog entryIPDeniedLog
+ 	for {
+@@ -104,7 +105,7 @@ func (d *directPeer) listenEntry(r conf.ClientDirect, allowIP entryIPAllowlist)
+ 			}
+ 			if !allowIP.allows(src) {
+ 				_ = conn.Close()
+-				deniedLog.denied("tcp", r.Listen, r.Forward.Tag, src)
++				deniedLog.denied("tcp", src)
+ 				continue
+ 			}
+ 		}
+@@ -124,13 +125,12 @@ func (d *directPeer) handleEntry(conn net.Conn, r conf.ClientDirect) {
+ 	}
+ 	defer conn.Close()
+ 	id := uint(forwardInc.ID())
+-	src := conn.RemoteAddr()
+ 	start := time.Now()
+-	log.Println(trace.ID(id), fmt.Sprintf("nat direct entry accept %s -> email %s (tag %q)", src, r.Forward.Email, r.Forward.Tag))
++	log.Println(trace.ID(id), "nat direct entry accept")
+ 
+ 	sess, stream, err := d.openStream(r)
+ 	if err != nil {
+-		log.Println(trace.ID(id), fmt.Sprintf("nat direct entry %s failed: %v", src, err))
++		log.Println(trace.ID(id), fmt.Sprintf("nat direct entry failed: %T", err))
+ 		return
+ 	}
+ 	defer stream.Close()
+@@ -140,8 +140,8 @@ func (d *directPeer) handleEntry(conn net.Conn, r conf.ClientDirect) {
+ 
+ 	up, down := directCopy(conn, stream)
+ 	dur := time.Since(start)
+-	log.Println(trace.ID(id), fmt.Sprintf("nat direct entry closed %s up=%d(%s) down=%d(%s) dur=%s",
+-		src, up, rate(up, dur), down, rate(down, dur), dur.Round(time.Second)))
++	log.Println(trace.ID(id), fmt.Sprintf("nat direct entry closed up=%d(%s) down=%d(%s) dur=%s",
++		up, rate(up, dur), down, rate(down, dur), dur.Round(time.Second)))
+ }
+ 
+ // openStream 拿到一条承载数据的 QUIC stream, 并一并返回它所属的连接(调用方要
+@@ -168,7 +168,7 @@ func (d *directPeer) openStream(r conf.ClientDirect) (*directSession, *quic.Stre
+ 	// Evict the stale path from reuse without closing established siblings.
+ 	// Retry once with a newly authenticated QUIC connection, never a different protocol.
+ 	d.retireSession(r.Forward.Email, sess, route)
+-	d.logf("reusing quic session to %s failed (%v), rebuilding", r.Forward.Email, err)
++	d.debugf("reusing quic session to %s failed (%v), rebuilding", r.Forward.Email, err)
+ 	sess, err = d.ensureSession(r)
+ 	if err != nil {
+ 		return nil, nil, err
+@@ -250,7 +250,7 @@ func (d *directPeer) ensureParallelSessions(r conf.ClientDirect, n int) ([]*dire
+ 		return nil, fmt.Errorf("all %d parallel connect attempt(s) to %s failed: %s", n, r.Forward.Email, strings.Join(errs, "; "))
+ 	}
+ 	if len(errs) > 0 {
+-		d.logf("parallel connect to %s: %d/%d independent connection(s) established, %d failed (%s)",
++		d.debugf("parallel connect to %s: %d/%d independent connection(s) established, %d failed (%s)",
+ 			r.Forward.Email, len(sessions), n, len(errs), strings.Join(errs, "; "))
+ 	}
+ 	return sessions, nil
+@@ -303,12 +303,12 @@ func (d *directPeer) connectDirect(ctx context.Context, tr *quic.Transport, r co
+ 	case r.Via != "":
+ 		afterFirstPunch = func() {
+ 			if err := d.sendRelayNudge(token); err != nil {
+-				d.logf("relay: send nudge for token %s failed: %v", shortToken(token), err)
++				d.debugf("relay: send nudge for token %s failed: %v", shortToken(token), err)
+ 			}
+ 		}
+ 	case d.cfg.Direct.PunchFirst:
+ 		if err := d.send(METHOD_DIRECT_PUNCHING, 0, DirectPunching{Email: r.Forward.Email, Token: token}); err != nil {
+-			d.logf("send punch-first nudge to %s failed: %v (peer will fall back to its timed delay)", r.Forward.Email, err)
++			d.debugf("send punch-first nudge to %s failed: %v (peer will fall back to its timed delay)", r.Forward.Email, err)
+ 		}
+ 	}
+ 	// **端点一到就先打洞**, 不等指纹: 两段式 offer(中继)里第一段只带中继端点 E, 而 C 那边的
+@@ -339,7 +339,7 @@ func (d *directPeer) connectDirect(ctx context.Context, tr *quic.Transport, r co
+ 		// 协议, 但同一个 socket 上真实的 QUIC Initial 包(标准 TLS 1.3 握手)不容易被
+ 		// 针对性拦截。不再像以前那样从候选列表里盲选一条去赌, 而是对**所有**候选并行
+ 		// 发起真实拨号竞速, 谁先握手成功用谁(见 raceQUICDial)。
+-		d.logf("path selection for %s: punch all failed (%v), falling back to a quic dial race across all candidates",
++		d.debugf("path selection for %s: punch all failed (%v), falling back to a quic dial race across all candidates",
+ 			r.Forward.Email, punchErr)
+ 		sess, err = d.raceQUICDialContext(ctx, tr, r.Forward.Email, final.Fingerprint, hs.addrs)
+ 	}
+@@ -407,7 +407,7 @@ func (d *directPeer) receiveDatagrams(sess *directSession) {
+ 		}
+ 		sessionID, payload, err := parseDatagram(msg)
+ 		if err != nil {
+-			d.logf("bad datagram from %s: %v", sess.addr, err)
++			d.debugf("bad datagram from %s: %v", sess.addr, err)
+ 			continue
+ 		}
+ 		entry := sess.udpEntry()
+@@ -540,7 +540,7 @@ func (d *directPeer) requestPeerContext(ctx context.Context, r conf.ClientDirect
+ 	// 把本端的地址都打出来: 本地 socket 端口用于抓包定位, 各候选用于判断哪些路探到了、
+ 	// 哪些没探到 —— 排查直连问题时这些缺一不可。encrypt 一起打出来, 排查"punch 是不是
+ 	// 用了加密"不用再翻配置反推。
+-	d.logf("requesting %s: local socket port %d, my candidates %v, encrypt=%v",
++	d.debugf("requesting %s: local socket port %d, my candidates %v, encrypt=%v",
+ 		r.Forward.Email, d.localUDPPort(), myCands, d.cfg.Direct.Encrypt)
+ 
+ 	req := DirectRequest{Email: r.Forward.Email, Tag: r.Forward.Tag, Token: token,
+@@ -559,12 +559,12 @@ func (d *directPeer) requestPeerContext(ctx context.Context, r conf.ClientDirect
+ 		return "", nil, err
+ 	}
+ 	if hs.done != nil {
+-		d.logf("server says %s has candidates %v (fingerprint %s)",
++		d.debugf("server says %s has candidates %v (fingerprint %s)",
+ 			r.Forward.Email, hs.addrs, shortFP(hs.done.Fingerprint))
+ 	} else {
+ 		// 半截 offer: 端点已经够开打了, 指纹还在路上 —— 让调用方立刻开始打洞, 与对端
+ 		// 那边的信令重叠。
+-		d.logf("server sent the endpoint %v ahead of the peer certificate, punching while its fingerprint is still on the way",
++		d.debugf("server sent the endpoint %v ahead of the peer certificate, punching while its fingerprint is still on the way",
+ 			hs.addrs)
+ 		keep = true
+ 	}
+@@ -634,7 +634,7 @@ func (d *directPeer) pickPeerAddr(email string, run *punchRun) (directCandidate,
+ 	// 把每条候选的 RTT、偏置、得分都打出来。选了哪条、为什么选它, 不打就只能靠猜;
+ 	// 而"为什么没走 IPv6"这类问题恰恰只有这一行答得了。收敛窗结束时还在探的候选会标成
+ 	// still probing —— 与"探过且失败"区分开, 免得误判成对方不可达。
+-	d.logf("path selection for %s: %s", email, describeResults(results, winner))
++	d.debugf("path selection for %s: %s", email, describeResults(results, winner))
+ 	return winner, nil
+ }
+ 
+@@ -655,7 +655,7 @@ func (d *directPeer) dialQUICContext(ctx context.Context, tr *quic.Transport, em
+ 	if err != nil {
+ 		return nil, fmt.Errorf("quic dial %s: %w", peerAddr, err)
+ 	}
+-	d.logf("quic connected to email %s at %s", email, peerAddr)
++	d.debugf("quic connected to email %s at %s", email, peerAddr)
+ 	sess := &directSession{conn: conn, addr: peerAddr, stats: stats}
+ 	// 必须马上 touch: lastUse 是 atomic.Int64 零值(unix 纪元), 不touch的话这条刚
+ 	// 拨通、还没来得及 acquire 的连接在 reapSessions 眼里"已经空闲了 50 多年"——
+@@ -697,7 +697,7 @@ func (d *directPeer) raceQUICDialContext(ctx context.Context, tr *quic.Transport
+ 		}
+ 		attempted++
+ 		go func(c directCandidate) {
+-			d.logf("quic dial race for %s: trying %s", email, c.Addr)
++			d.debugf("quic dial race for %s: trying %s", email, c.Addr)
+ 			sess, err := d.dialQUICContext(ctx, tr, email, c.Addr, fingerprint)
+ 			resultCh <- directDialAttempt{sess: sess, addr: c.Addr, err: err}
+ 		}(c)
+@@ -713,7 +713,7 @@ func (d *directPeer) raceQUICDialContext(ctx context.Context, tr *quic.Transport
+ 			errs = append(errs, fmt.Sprintf("%s: %v", r.addr, r.err))
+ 			continue
+ 		}
+-		d.logf("quic dial race for %s: %s answered first, using it", email, r.addr)
++		d.debugf("quic dial race for %s: %s answered first, using it", email, r.addr)
+ 		if len(route) != 0 {
+ 			d.putSession(email, r.sess, route...)
+ 		}
+@@ -730,10 +730,10 @@ func (d *directPeer) drainDialRace(email, winnerAddr string, ch <-chan directDia
+ 	for i := 0; i < remaining; i++ {
+ 		r := <-ch
+ 		if r.err != nil {
+-			d.logf("quic dial race for %s: %s failed (winner %s already in use): %v", email, r.addr, winnerAddr, r.err)
++			d.debugf("quic dial race for %s: %s failed (winner %s already in use): %v", email, r.addr, winnerAddr, r.err)
+ 			continue
+ 		}
+-		d.logf("quic dial race for %s: %s also answered after %s already won, closing the extra connection",
++		d.debugf("quic dial race for %s: %s also answered after %s already won, closing the extra connection",
+ 			email, r.addr, winnerAddr)
+ 		_ = r.sess.conn.CloseWithError(0, "quic dial race: a faster candidate already won")
+ 	}
+@@ -907,7 +907,7 @@ func (d *directPeer) reapSessions() {
+ 			delete(d.sessions, email)
+ 			// 在锁内取出、锁外关闭, 避免关连接的耗时挡住其它请求。
+ 			go func(email string, s *directSession) {
+-				d.logf("closing idle quic session to %s (idle %s)", email, s.idleFor().Round(time.Second))
++				d.debugf("closing idle quic session to %s (idle %s)", email, s.idleFor().Round(time.Second))
+ 				_ = s.conn.CloseWithError(0, "idle")
+ 			}(email, s)
+ 		}
+@@ -945,8 +945,8 @@ func (d *directPeer) logUDPTraffic() {
+ 		if !ok {
+ 			continue // 这一轮没有新流量, 或还没有上一轮可比
+ 		}
+-		d.logf("direct udp %s -> email %s: sessions=%d up=%dB/%dpkt(%s) down=%dB/%dpkt(%s)",
+-			e.rule.Listen, e.rule.Forward.Email, e.sessionCount(),
++		d.logf("direct udp %s: sessions=%d up=%dB/%dpkt(%s) down=%dB/%dpkt(%s)",
++			e.rule.Listen, e.sessionCount(),
+ 			snap.UpBytes, snap.UpPkts, snap.UpRate, snap.DownBytes, snap.DownPkts, snap.DownRate)
+ 	}
+ }
+diff --git a/nat/direct_entry_ip.go b/nat/direct_entry_ip.go
+index 2913aa8..e64a0d7 100644
+--- a/nat/direct_entry_ip.go
++++ b/nat/direct_entry_ip.go
+@@ -3,6 +3,7 @@ package nat
+ import (
+ 	"fmt"
+ 	"log"
++	"net"
+ 	"net/netip"
+ 	"strings"
+ 	"time"
+@@ -73,15 +74,15 @@ func (l *entryIPDeniedLog) allow(src netip.Addr, now time.Time) bool {
+ 	return true
+ }
+ 
+-func (l *entryIPDeniedLog) denied(protocol, listen, tag string, src netip.Addr) {
+-	// Match allows() normalization so the IP can be copied into allowIP.
+-	src = src.WithZone("").Unmap()
+-	if !l.allow(src, time.Now()) {
+-		return
++func (l *entryIPDeniedLog) denied(protocol string, src netip.Addr) {
++	if l.allow(src.WithZone("").Unmap(), time.Now()) {
++		log.Printf("nat direct entry denied: protocol=%s reason=source IP not in outbound allowIP", protocol)
+ 	}
+-	ip := "unknown"
+-	if src.IsValid() {
+-		ip = src.String()
++}
++
++// Check the actual bound IP, including wildcard binds and resolved hostnames.
++func (list entryIPAllowlist) warnIfOpen(protocol string, ip net.IP) {
++	if len(list) == 0 && !ip.IsLoopback() {
++		log.Printf("warning: non-loopback %s direct listener has no source restriction; configure direct.rules[].allowIP or bind to loopback", protocol)
+ 	}
+-	log.Printf("nat direct entry denied: protocol=%s listen=%q tag=%q source_ip=%s reason=source IP not in outbound allowIP", protocol, listen, tag, ip)
+ }
+diff --git a/nat/direct_entry_ip_test.go b/nat/direct_entry_ip_test.go
+index d5d18e2..eaf9436 100644
+--- a/nat/direct_entry_ip_test.go
++++ b/nat/direct_entry_ip_test.go
+@@ -2,8 +2,10 @@ package nat
+ 
+ import (
+ 	"errors"
++	"log"
+ 	"net"
+ 	"net/netip"
++	"strings"
+ 	"testing"
+ 	"time"
+ )
+@@ -132,3 +134,26 @@ func TestDirectUDPEntryAllowIP(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestDirectEntryLogPrivacy(t *testing.T) {
++	var out syncBuffer
++	previous := log.Writer()
++	log.SetOutput(&out)
++	defer log.SetOutput(previous)
++
++	var open entryIPAllowlist
++	open.warnIfOpen("tcp", net.ParseIP("127.0.0.1"))
++	open.warnIfOpen("udp", net.IPv6loopback)
++	limited := entryIPAllowlist{netip.MustParsePrefix("192.0.2.0/24")}
++	limited.warnIfOpen("tcp", net.IPv4zero)
++	if strings.Contains(out.String(), "has no source restriction") {
++		t.Fatal("unexpected warning for restricted or loopback listener")
++	}
++	open.warnIfOpen("udp", net.IPv6unspecified)
++	var denied entryIPDeniedLog
++	denied.denied("udp", netip.MustParseAddr("192.0.2.31"))
++	text := out.String()
++	if !strings.Contains(text, "non-loopback udp") || !strings.Contains(text, "entry denied") || strings.Contains(text, "192.0.2.31") {
++		t.Fatal("expected a listener warning and a redacted denial")
++	}
++}
+diff --git a/nat/direct_relay.go b/nat/direct_relay.go
+index 1430e2f..820d387 100644
+--- a/nat/direct_relay.go
++++ b/nat/direct_relay.go
+@@ -136,7 +136,7 @@ func (d *directPeer) onRelayOpen(msg *Message) {
+ 	// 失效——而"名单看着生效、实际没拦住"正是这个字段改名重做前的老毛病, 不能换个形式
+ 	// 再来一遍。没配 relayEmail 的部署走不到这两个分支, 行为完全不变。
+ 	if len(d.cfg.Direct.RelayEmail) > 0 && open.Email == "" {
+-		d.logf("relay: refused relay-open for token %s: relayEmail is configured but the server sent no requester email (old server?)", shortToken(open.Token))
++		d.debugf("relay: refused relay-open for token %s: relayEmail is configured but the server sent no requester email (old server?)", shortToken(open.Token))
+ 		reply(DirectReady{Err: "relayEmail is configured on this relay but the signaling server did not provide the requester email; upgrade server B"})
+ 		return
+ 	}
+@@ -144,17 +144,17 @@ func (d *directPeer) onRelayOpen(msg *Message) {
+ 		// 日志里记完整 email: 运维要照着它决定加不加名单。回给对端的话不带 email, 与
+ 		// file_pull.go 回错时不外传本机细节是同一个口径——对面自己是谁它清楚, 本机的
+ 		// 名单配成什么样没有理由告诉它。
+-		d.logf("relay: refused relay-open for token %s from %s: not in relayEmail", shortToken(open.Token), open.Email)
++		d.debugf("relay: refused relay-open for token %s from %s: not in relayEmail", shortToken(open.Token), open.Email)
+ 		reply(DirectReady{Err: "this relay does not accept relay requests from your email"})
+ 		return
+ 	}
+ 	rb, err := d.openRelay(open.Token)
+ 	if err != nil {
+-		d.logf("relay: open for token %s failed: %v", shortToken(open.Token), err)
++		d.debugf("relay: open for token %s failed: %v", shortToken(open.Token), err)
+ 		reply(DirectReady{Err: fmt.Sprintf("cannot open relay endpoint: %v", err)})
+ 		return
+ 	}
+-	d.logf("relay: opened binding for token %s, endpoint(s) %v", shortToken(open.Token), rb.endpoints)
++	d.debugf("relay: opened binding for token %s, endpoint(s) %v", shortToken(open.Token), rb.endpoints)
+ 	// 复用 d_ready 把 E 报回: 中继不终结 TLS, 无证书指纹(留空)。B 按这条 pending 是中继
+ 	// 会话处理, 不校验指纹(见 direct_broker.go onReady)。
+ 	reply(DirectReady{Candidates: candsFromAddrs(rb.endpoints), Endpoint: firstOf(rb.endpoints)})
+@@ -263,7 +263,7 @@ func (d *directPeer) newDynamicPublicRelaySocket() (*net.UDPConn, []string, erro
+ 		eps = append(eps, net.JoinHostPort(ip.String(), strconv.Itoa(port)))
+ 	}
+ 	eps = dedupStrings(eps)
+-	d.logf("relay: using random local port %d with configured public IPs, endpoint(s) %v", port, eps)
++	d.debugf("relay: using random local port %d with configured public IPs, endpoint(s) %v", port, eps)
+ 	return conn, eps, nil
+ }
+ 
+@@ -328,14 +328,14 @@ func (d *directPeer) gatherRelayEndpoints(conn *net.UDPConn) ([]string, error) {
+ 	}
+ 	// "问哪个反射器、从哪个本地端口问"都记下来: 中继端点只能靠反射器问出来, 这一步失败
+ 	// 整条中继就开不出来, 排查时要能和服务端反射器日志、本机 `ss`、安全组逐项对上。
+-	d.logf("relay: probing reflector(s) %v for our public endpoint (local socket %s)", targets, conn.LocalAddr())
++	d.debugf("relay: probing reflector(s) %v for our public endpoint (local socket %s)", targets, conn.LocalAddr())
+ 	for _, r := range targets {
+ 		ep, err := probeReflectorConn(conn, r)
+ 		if err != nil {
+ 			fails = append(fails, err.Error())
+ 			continue
+ 		}
+-		d.logf("relay: reflector %s sees us as %s", r, ep)
++		d.debugf("relay: reflector %s sees us as %s", r, ep)
+ 		eps = append(eps, ep)
+ 	}
+ 	eps = dedupStrings(eps)
+@@ -421,7 +421,7 @@ func (d *directPeer) registerRelayLeg(token, email string, cands []directCandida
+ 	rb := d.relays[token]
+ 	d.relayMu.Unlock()
+ 	if rb == nil {
+-		d.logf("relay: leg %s for unknown token %s (open not done yet or expired)", email, shortToken(token))
++		d.debugf("relay: leg %s for unknown token %s (open not done yet or expired)", email, shortToken(token))
+ 		return
+ 	}
+ 	leg := &relayLeg{
+@@ -440,7 +440,7 @@ func (d *directPeer) registerRelayLeg(token, email string, cands []directCandida
+ 		}
+ 	}
+ 	if len(leg.candAddrs) == 0 {
+-		d.logf("relay: leg %s has no usable candidate, ignoring", email)
++		d.debugf("relay: leg %s has no usable candidate, ignoring", email)
+ 		return
+ 	}
+ 	rb.mu.Lock()
+@@ -456,7 +456,7 @@ func (d *directPeer) registerRelayLeg(token, email string, cands []directCandida
+ 	// 把这条腿登记的候选原样记下来(含来源标记 cands, 以及解析后的 ip:port)。这是后面判断
+ 	// "primeLeg 为什么被触发"的基准: 拿它和 VPS 实际看到的来源地址对比, 一眼能看出是端口
+ 	// 不同(真漂移)、IP 不同(多出口/换池), 还是两者一致(那才是真的不该触发)。
+-	d.logf("relay: registered leg %s (token %s) with candidates %v -> %v, holding punch until its nudge",
++	d.debugf("relay: registered leg %s (token %s) with candidates %v -> %v, holding punch until its nudge",
+ 		email, shortToken(token), cands, leg.candAddrs)
+ 
+ 	// 停着等这条腿的 nudge(居民朝 E 打过第一发后经 B 转来)才朝它发包。
+@@ -484,7 +484,7 @@ func (d *directPeer) registerRelayLeg(token, email string, cands []directCandida
+ 			return
+ 		}
+ 		if leg.addr.Load() == nil {
+-			rb.peer.logf("relay: leg %s never answered any of its candidates %v — this relay could not reach it "+
++			rb.peer.debugf("relay: leg %s never answered any of its candidates %v — this relay could not reach it "+
+ 				"(check: are any of them a public address this relay can actually route to? a private/LAN-only "+
+ 				"candidate is never reachable from a public relay; if this relay has no IPv6 route, a v6-only "+
+ 				"candidate list is equally unreachable — see this relay's own reflector-probe log for which "+
+@@ -531,7 +531,7 @@ func (d *directPeer) fireRelayLeg(token, email string) {
+ // 与它实际用的源端口不一致, 这一发会打空, 中继打不通。这是打洞的固有边界, 不做兜底, 见
+ // docs/direct-relay-design.md §7「已知不支持」。
+ func (rb *relayBinding) punchLeg(leg *relayLeg) {
+-	rb.peer.logf("relay: leg %s nudged, punching toward it at %v (until it answers)", leg.email, leg.candAddrs)
++	rb.peer.debugf("relay: leg %s nudged, punching toward it at %v (until it answers)", leg.email, leg.candAddrs)
+ 	rb.punchAddrs(leg, leg.candAddrs, true)
+ }
+ 
+@@ -563,7 +563,7 @@ func (rb *relayBinding) forwardLoop() {
+ 			select {
+ 			case <-rb.done:
+ 			default:
+-				d.logf("relay: read on token %s stopped: %v", shortToken(rb.token), err)
++				d.debugf("relay: read on token %s stopped: %v", shortToken(rb.token), err)
+ 			}
+ 			return
+ 		}
+@@ -579,10 +579,10 @@ func (rb *relayBinding) forwardLoop() {
+ 			// 同样的几个包重发一次、换来同样几个 pong 被盲转给对侧再丢掉。只有真实地址不在
+ 			// 候选里(端口漂移了)时, "朝真实地址补一次主动发送"才有意义。
+ 			if from.candHasAddr(src) {
+-				d.logf("relay: first packet from leg %s (token %s) at %s, matches its candidate, no priming needed",
++				d.debugf("relay: first packet from leg %s (token %s) at %s, matches its candidate, no priming needed",
+ 					from.email, shortToken(rb.token), src)
+ 			} else {
+-				d.logf("relay: first packet from leg %s (token %s) at %s, NOT among candidates %v, priming our own path back to it",
++				d.debugf("relay: first packet from leg %s (token %s) at %s, NOT among candidates %v, priming our own path back to it",
+ 					from.email, shortToken(rb.token), src, from.candAddrs)
+ 				go rb.primeLeg(from, src)
+ 			}
+@@ -592,7 +592,7 @@ func (rb *relayBinding) forwardLoop() {
+ 			continue // 对侧还没亲自发过包证明这个地址通, 不猜、不转发
+ 		}
+ 		if _, err := rb.conn.WriteToUDP(buf[:n], dst); err != nil {
+-			d.logf("relay: forward %s->%s on token %s failed: %v", from.email, to.email, shortToken(rb.token), err)
++			d.debugf("relay: forward %s->%s on token %s failed: %v", from.email, to.email, shortToken(rb.token), err)
+ 			continue
+ 		}
+ 		rb.touch()
+@@ -644,13 +644,13 @@ func (rb *relayBinding) punchAddrs(leg *relayLeg, addrs []*net.UDPAddr, stopWhen
+ 				// 从第二发起才谈"目的已达成就别再噪声了"。
+ 				if stopWhenLearned && i > 0 && leg.addr.Load() != nil {
+ 					logged.Do(func() {
+-						rb.peer.logf("relay: leg %s answered after %d punch(es), our path back to it is open, stopping",
++						rb.peer.debugf("relay: leg %s answered after %d punch(es), our path back to it is open, stopping",
+ 							leg.email, i)
+ 					})
+ 					return
+ 				}
+ 				if _, err := rb.conn.WriteToUDP(directPacket(verbPunch+" "+newNonce()), addr); err != nil {
+-					rb.peer.logf("relay: punch leg %s at %s failed: %v", leg.email, addr, err)
++					rb.peer.debugf("relay: punch leg %s at %s failed: %v", leg.email, addr, err)
+ 					return
+ 				}
+ 				time.Sleep(directPunchGap)
+@@ -695,7 +695,7 @@ func (rb *relayBinding) classify(src *net.UDPAddr) (from, to *relayLeg) {
+ 		switch len(hits) {
+ 		case 1:
+ 			from = hits[0]
+-			rb.peer.logf("relay: classify %s -> leg %s by unique-IP fallback (port differs from candidates %v), token %s",
++			rb.peer.debugf("relay: classify %s -> leg %s by unique-IP fallback (port differs from candidates %v), token %s",
+ 				srcStr, from.email, from.candAddrs, shortToken(rb.token))
+ 		case 0:
+ 			// 完全陌生的来源: 丢弃(注入防护)。不记日志, 免得被扫描噪声刷屏。
+@@ -704,7 +704,7 @@ func (rb *relayBinding) classify(src *net.UDPAddr) (from, to *relayLeg) {
+ 			for _, l := range hits {
+ 				names = append(names, l.email)
+ 			}
+-			rb.peer.logf("relay: classify %s matches %d legs' candidate IPs %v, ambiguous, dropping (token %s)",
++			rb.peer.debugf("relay: classify %s matches %d legs' candidate IPs %v, ambiguous, dropping (token %s)",
+ 				srcStr, len(hits), names, shortToken(rb.token))
+ 		}
+ 	}
+@@ -768,7 +768,7 @@ func (d *directPeer) reapRelay() {
+ 			rb := d.relays[token]
+ 			delete(d.relays, token)
+ 			go func(token string, rb *relayBinding) {
+-				d.logf("relay: closing idle binding token %s (idle %s)", shortToken(token), rb.idleFor().Round(time.Second))
++				d.debugf("relay: closing idle binding token %s (idle %s)", shortToken(token), rb.idleFor().Round(time.Second))
+ 				rb.close()
+ 			}(token, rb)
+ 		}
+diff --git a/nat/direct_signalling.go b/nat/direct_signalling.go
+index f4311fb..d954618 100644
+--- a/nat/direct_signalling.go
++++ b/nat/direct_signalling.go
+@@ -65,7 +65,7 @@ func (a *directSignalAttempt) publish(result string, targetResponded bool) {
+ 		if a.callback != nil {
+ 			a.callback(event)
+ 		}
+-		log.Printf("nat direct signalling: from=%q to=%q result=%s target_responded=%t",
+-			event.FromEmail, event.ToEmail, event.Result, event.TargetResponded)
++		log.Printf("nat direct signalling: result=%s target_responded=%t",
++			event.Result, event.TargetResponded)
+ 	})
+ }
+diff --git a/nat/direct_test.go b/nat/direct_test.go
+index 29b45e2..09ad10a 100644
+--- a/nat/direct_test.go
++++ b/nat/direct_test.go
+@@ -274,7 +274,7 @@ func TestDirectRejectReportsReason(t *testing.T) {
+ 		want string
+ 	}{
+ 		{"unmapped-tag", "authorized tag"}, // 连接已认证, 数据流不必再带 token/tag 白名单外的 tag
+-		{"echo", "dial"},                      // tag 映射了, 但目标拨不通
++		{"echo", "dial"},                   // tag 映射了, 但目标拨不通
+ 	}
+ 	for _, tc := range cases {
+ 		_, err := a.openDataStream(sess, tc.tag)
+@@ -378,6 +378,7 @@ func TestDirectParallelStreams(t *testing.T) {
+ 
+ 	// 之后的会话都不带凭证, 复用这条已认证的连接。
+ 	const n = 8
++	a.putSession("c@example.com", sess)
+ 	var wg sync.WaitGroup
+ 	errs := make(chan error, n)
+ 	for i := 0; i < n; i++ {
+diff --git a/nat/direct_udp.go b/nat/direct_udp.go
+index 9fcb1be..6a8128b 100644
+--- a/nat/direct_udp.go
++++ b/nat/direct_udp.go
+@@ -141,21 +141,21 @@ func (dc *directConn) receiveDatagrams() {
+ 		}
+ 		sessionID, payload, err := parseDatagram(msg)
+ 		if err != nil {
+-			d.logf("datagram from %s: %v", remote, err)
++			d.debugf("datagram from %s: %v", remote, err)
+ 			continue
+ 		}
+ 		// datagram 不做逐包鉴权, 但连接必须先经首条 stream 认证过。
+ 		if !dc.authed.Load() {
+-			d.logf("datagram from %s before the connection was authenticated, dropped", remote)
++			d.debugf("datagram from %s before the connection was authenticated, dropped", remote)
+ 			continue
+ 		}
+ 		target, err := dc.udpTarget(sessionID)
+ 		if err != nil {
+-			d.logf("datagram from %s: %v", remote, err)
++			d.debugf("datagram from %s: %v", remote, err)
+ 			continue
+ 		}
+ 		if _, err := target.conn.Write(payload); err != nil {
+-			d.logf("udp forward to target failed: %v", err)
++			d.debugf("udp forward to target failed: %v", err)
+ 			continue
+ 		}
+ 		dc.traffic.addUp(len(payload))
+@@ -201,7 +201,7 @@ func (dc *directConn) udpTarget(sessionID uint32) (*directUDPTarget, error) {
+ 	}
+ 	t := &directUDPTarget{conn: conn}
+ 	dc.udpSessions[sessionID] = t
+-	dc.peer.logf("udp session %d -> %s (tag %q)", sessionID, addr, dc.tag)
++	dc.peer.debugf("udp session %d -> %s (tag %q)", sessionID, addr, dc.tag)
+ 	go dc.pumpTargetReplies(sessionID, t)
+ 	return t, nil
+ }
+@@ -225,7 +225,7 @@ func (dc *directConn) pumpTargetReplies(sessionID uint32, t *directUDPTarget) {
+ 			return
+ 		}
+ 		if err := sendDatagram(dc.conn, sessionID, buf[:n]); err != nil {
+-			dc.peer.logf("udp reply for session %d dropped: %v", sessionID, err)
++			dc.peer.debugf("udp reply for session %d dropped: %v", sessionID, err)
+ 			continue
+ 		}
+ 		dc.traffic.addDown(n)
+@@ -259,7 +259,7 @@ func (dc *directConn) logUDPTraffic(ctx context.Context) {
+ 			if !ok {
+ 				continue
+ 			}
+-			dc.peer.logf("udp from %s: up=%dB/%dpkt(%s) down=%dB/%dpkt(%s)",
++			dc.peer.debugf("udp from %s: up=%dB/%dpkt(%s) down=%dB/%dpkt(%s)",
+ 				dc.conn.RemoteAddr(), snap.UpBytes, snap.UpPkts, snap.UpRate, snap.DownBytes, snap.DownPkts, snap.DownRate)
+ 		}
+ 	}
+@@ -303,6 +303,7 @@ func (d *directPeer) listenUDPEntry(r conf.ClientDirect, allowIP entryIPAllowlis
+ 		d.logf("direct udp entry listen %s failed: %v", r.Listen, err)
+ 		return
+ 	}
++	allowIP.warnIfOpen("udp", conn.LocalAddr().(*net.UDPAddr).IP)
+ 	e := &directUDPEntry{
+ 		peer:     d,
+ 		rule:     r,
+@@ -312,7 +313,7 @@ func (d *directPeer) listenUDPEntry(r conf.ClientDirect, allowIP entryIPAllowlis
+ 		byID:     make(map[uint32]*net.UDPAddr),
+ 		lastSeen: make(map[uint32]time.Time),
+ 	}
+-	d.logf("direct udp entry listening on %s -> email %s (tag %q)", r.Listen, r.Forward.Email, r.Forward.Tag)
++	d.logf("direct udp entry listening on %s", r.Listen)
+ 	go e.run()
+ }
+ 
+@@ -334,23 +335,22 @@ func (e *directUDPEntry) pump(getSession func() (*directSession, error)) {
+ 		}
+ 		source := from.AddrPort()
+ 		if !e.allowIP.allows(source.Addr()) {
+-			deniedLog.denied("udp", e.rule.Listen, e.rule.Forward.Tag, source.Addr())
++			deniedLog.denied("udp", source.Addr())
+ 			continue
+ 		}
+ 		sessionID, created := e.sessionFor(from)
+ 		if created {
+-			log.Printf("nat direct entry accept: protocol=udp listen=%q tag=%q source_ip=%s source_port=%d",
+-				e.rule.Listen, e.rule.Forward.Tag, source.Addr().WithZone("").Unmap(), source.Port())
++			log.Printf("nat direct entry accept: protocol=udp session=%d", sessionID)
+ 		}
+ 		sess, err := getSession()
+ 		if err != nil {
+-			e.peer.logf("direct udp entry %s: %v", e.rule.Listen, err)
++			e.peer.debugf("direct udp entry %s: %v", e.rule.Listen, err)
+ 			continue
+ 		}
+ 		// UDP 没有"连接"可计数, 靠每个包刷新使用时间, 否则正在跑 UDP 的连接会被空闲回收误杀。
+ 		sess.touch()
+ 		if err := sendDatagram(sess.conn, sessionID, buf[:n]); err != nil {
+-			e.peer.logf("direct udp entry %s: send failed: %v", e.rule.Listen, err)
++			e.peer.debugf("direct udp entry %s: send failed: %v", e.rule.Listen, err)
+ 			continue
+ 		}
+ 		e.traffic.addUp(n)
+@@ -430,7 +430,7 @@ func (e *directUDPEntry) deliver(sessionID uint32, payload []byte) {
+ 		return // 会话已回收, 丢弃
+ 	}
+ 	if _, err := e.conn.WriteToUDP(payload, addr); err != nil {
+-		e.peer.logf("direct udp entry %s: reply to %s failed: %v", e.rule.Listen, addr, err)
++		e.peer.debugf("direct udp entry %s: reply to %s failed: %v", e.rule.Listen, addr, err)
+ 		return
+ 	}
+ 	e.traffic.addDown(len(payload))
+diff --git a/nat/file_relay_test.go b/nat/file_relay_test.go
+index 51c2b26..1c0e7e5 100644
+--- a/nat/file_relay_test.go
++++ b/nat/file_relay_test.go
+@@ -56,6 +56,14 @@ func fileRelayTestServer(t *testing.T, users []conf.ServerUser) string {
+ // 发起中继传输的一方(A)必须非空, 否则 sendFileViaRelay 会直接拒绝。
+ func fileRelayTestClient(t *testing.T, connect, user, pass, email, uuid string, receive conf.ClientReceive) *oneShotSender {
+ 	t.Helper()
++	previous := conf.RouterConfig()
++	next := *previous
++	// Production clients resolve each new flow against the published roster.
++	profiles := append([]conf.WsClient(nil), previous.Websocket.ClientList()...)
++	profiles = append(profiles, conf.WsClient{Connect: connect, User: user, Pass: pass, Email: email, UUID: uuid, Receive: receive})
++	next.Websocket.Clients = profiles
++	conf.SetRouterConfig(&next)
++	t.Cleanup(func() { conf.SetRouterConfig(previous) })
+ 	s, err := dialSender(conf.WsClient{Connect: connect, User: user, Pass: pass, Email: email, UUID: uuid, Receive: receive}, "test")
+ 	if err != nil {
+ 		t.Fatalf("dial %s: %v", email, err)
+@@ -494,7 +502,9 @@ func TestFileRelayForwardMarksRouteReadyRegardlessOfDirection(t *testing.T) {
+ 	defer fileRelay.drop(route)
+ 
+ 	// C(route.c.client) 回 ready——真实场景里唯一会发生的方向。
+-	fileRelay.forward(c, &Message{ID: 2, Type: ConnFileRelay, Method: METHOD_FILE_RELAY_READY})
++	aHub.Register(a)
++	cHub.Register(c)
++	fileRelay.forward(c, &Message{ID: 2, Type: ConnFileRelay, Method: METHOD_FILE_RELAY_READY, Body: []byte("{}")})
+ 
+ 	fileRelay.mu.Lock()
+ 	ready := route.ready
+diff --git a/nat/file_test.go b/nat/file_test.go
+index 8cac767..745e15b 100644
+--- a/nat/file_test.go
++++ b/nat/file_test.go
+@@ -756,9 +756,15 @@ func TestFileReceiveAllowRequiresMatchingUUID(t *testing.T) {
+ 	if err != nil {
+ 		t.Fatalf("connect: %v", err)
+ 	}
+-	if err := a.authenticateSession(sess, token, directFileTag); err == nil || !strings.Contains(err.Error(), "peer UUID proof") || sess.authenticated.Load() {
++	// QUIC may deliver the stream reset before the rejection text. Check the
++	// security outcome rather than depending on that transport ordering.
++	if err := a.authenticateSession(sess, token, directFileTag); err == nil || sess.authenticated.Load() {
+ 		t.Fatalf("unexpected direct file authentication result: %v", err)
+ 	}
++	if stream, err := a.openFileStream(sess); err == nil {
++		stream.Close()
++		t.Fatal("file stream opened after failed UUID proof")
++	}
+ 	if entries, _ := os.ReadDir(recvDir); len(entries) != 0 {
+ 		t.Fatalf("nothing should have been written, found %d entries", len(entries))
+ 	}
+diff --git a/nat/forward.go b/nat/forward.go
+index fb45fec..e7c16f2 100644
+--- a/nat/forward.go
++++ b/nat/forward.go
+@@ -157,7 +157,7 @@ func listenForward(r conf.ServerForward) {
+ 		log.Printf("nat forward listen %s err: %v", r.Listen, err)
+ 		return
+ 	}
+-	log.Printf("nat forward listening on %s -> email %s", r.Listen, r.Email)
++	log.Printf("nat forward listening on %s", r.Listen)
+ 	for {
+ 		conn, err := ln.Accept()
+ 		if err != nil {
+@@ -176,7 +176,7 @@ func handleForward(conn *net.TCPConn, r conf.ServerForward) {
+ 	// 会被扫描器不断连入并触发到内网目标的无谓转发。
+ 	peerIP, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
+ 	if !serverIPAllowed(peerIP) {
+-		log.Printf("nat forward deny ip %s on %s, not in websocket.server.allowIP", peerIP, r.Listen)
++		log.Printf("nat forward denied by websocket.server.allowIP on %s", r.Listen)
+ 		conn.Close()
+ 		return
+ 	}
+@@ -192,7 +192,7 @@ func handleForward(conn *net.TCPConn, r conf.ServerForward) {
+ 	}
+ 	c := st.hub.GetClientByEmail(r.Email)
+ 	if c == nil {
+-		log.Printf("nat forward %s no subscriber for email %s, close", r.Listen, r.Email)
++		log.Printf("nat forward %s no subscriber, close", r.Listen)
+ 		conn.Close()
+ 		return
+ 	}
+@@ -201,9 +201,8 @@ func handleForward(conn *net.TCPConn, r conf.ServerForward) {
+ 	// 服务端入口物理端口: 只用于日志和 net.Listen, 不再充当订阅方查表的键——
+ 	// 那件事现在由 r.Tag 承担, 与监听端口彻底解耦。
+ 	port := listenPort(r.Addr())
+-	src := conn.RemoteAddr()
+ 	start := time.Now()
+-	log.Println(trace.ID(id), fmt.Sprintf("nat forward accept %s -> email %s (entry port %d, tag %q)", src, r.Email, port, r.Tag))
++	log.Println(trace.ID(id), fmt.Sprintf("nat forward accept (entry port %d)", port))
+ 
+ 	b := st.bridge.Register(c, id, ConnTCP, conn)
+ 	defer b.Unregister()
+@@ -231,10 +230,10 @@ func handleForward(conn *net.TCPConn, r conf.ServerForward) {
+ 				now := time.Now()
+ 				upRate, downRate := rate(up-prevUp, now.Sub(prevAt)), rate(down-prevDown, now.Sub(prevAt))
+ 				prevUp, prevDown, prevAt = up, down, now
+-				log.Println(trace.ID(id), fmt.Sprintf("nat forward alive %s up=%d(%s) down=%d(%s) dur=%s idle=%s",
+-					src, up, upRate, down, downRate, time.Since(start).Round(time.Second), idle.Round(time.Second)))
++				log.Println(trace.ID(id), fmt.Sprintf("nat forward alive up=%d(%s) down=%d(%s) dur=%s idle=%s",
++					up, upRate, down, downRate, time.Since(start).Round(time.Second), idle.Round(time.Second)))
+ 				if idle >= forwardIdleTimeout {
+-					log.Println(trace.ID(id), fmt.Sprintf("nat forward zombie %s up=%d down=%d dur=%s idle=%s, closing", src, up, down, time.Since(start).Round(time.Second), idle.Round(time.Second)))
++					log.Println(trace.ID(id), fmt.Sprintf("nat forward zombie up=%d down=%d dur=%s idle=%s, closing", up, down, time.Since(start).Round(time.Second), idle.Round(time.Second)))
+ 					conn.Close()
+ 					return
+ 				}
+@@ -277,8 +276,8 @@ func handleForward(conn *net.TCPConn, r conf.ServerForward) {
+ 	dur := time.Since(start)
+ 	// 这里的速率是整条连接从建到断的**平均值**, 跟存活心跳里的瞬时速率是两回事:
+ 	// 一次性汇总只有这一个值可算, 想看变化过程要看上面那几行 alive 心跳。
+-	log.Println(trace.ID(id), fmt.Sprintf("nat forward closed %s up=%d(%s) down=%d(%s) dur=%s reason=%s",
+-		src, up, rate(up, dur), down, rate(down, dur), dur.Round(time.Second), reason))
++	log.Println(trace.ID(id), fmt.Sprintf("nat forward closed up=%d(%s) down=%d(%s) dur=%s reason=%s",
++		up, rate(up, dur), down, rate(down, dur), dur.Round(time.Second), reason))
+ }
+ 
+ // forwardCloseReason 归纳裸TCP转发连接的关闭原因: CopyBuffer/WritePump 正常结束(含对端EOF)
+diff --git a/nat/handler.go b/nat/handler.go
+index 8023182..3d46c41 100644
+--- a/nat/handler.go
++++ b/nat/handler.go
+@@ -94,7 +94,7 @@ func ConnectServer(cfg conf.WsClient, liveIndex int) {
+ 	// ClientList 的注释)——这里必须再单独判一次, 否则数组里漏配 connect 的那一项
+ 	// 会真的拿一个空地址反复拨号重试, 而不是"这条不生效"。
+ 	if cfg.Connect == "" || cfg.User == "" || cfg.Email == "" {
+-		log.Printf("ws client entry incomplete (connect=%q user=%q email=%q), donot connect\n", cfg.Connect, cfg.User, cfg.Email)
++		log.Print("ws client entry incomplete; check connect, user and email")
+ 		return
+ 	}
+ 	// 这条配置没有任何理由让常驻进程为它发起连接(见 conf.WsClient.
+@@ -105,7 +105,7 @@ func ConnectServer(cfg conf.WsClient, liveIndex int) {
+ 	// subscribe is empty"日志, 不如不发起。这条配置本身仍然完好, 可以被
+ 	// pickClientConfig 挑去跑 -send/-recv, 那条路径不经过这里, 不受影响。
+ 	if !cfg.WantsPersistentConnect() {
+-		log.Printf("ws client entry email=%q has nothing for a persistent connection to do (no subscribe/forward/direct.rules/direct.accept/direct.relay/receive.dir set, or sendRecvOnly is set); skip connect\n", cfg.Email)
++		log.Print("ws client has no persistent connection work or sendRecvOnly is set; skip connect")
+ 		return
+ 	}
+ 	addrs := strings.Split(cfg.Connect, "://")
+diff --git a/nat/peer_tcp.go b/nat/peer_tcp.go
+index 9d537d9..b2cd931 100644
+--- a/nat/peer_tcp.go
++++ b/nat/peer_tcp.go
+@@ -375,5 +375,5 @@ func publishPeerTCP(source *Client, to, result string, responded bool) {
+ 	if hook := DirectSignalling; hook != nil {
+ 		hook(e)
+ 	}
+-	log.Printf("nat websocket tcp signalling: from=%q to=%q result=%s target_responded=%t", e.FromEmail, to, result, responded)
++	log.Printf("nat websocket tcp signalling: result=%s target_responded=%t", result, responded)
+ }
+diff --git a/utils/conf/config_reload_test.go b/utils/conf/config_reload_test.go
+index d300a8b..e87930b 100644
+--- a/utils/conf/config_reload_test.go
++++ b/utils/conf/config_reload_test.go
+@@ -1,12 +1,66 @@
+ package conf
+ 
+ import (
++	"fmt"
+ 	"os"
+ 	"path/filepath"
++	"strings"
+ 	"testing"
+ 	"time"
+ )
+ 
++func TestDirectEntryACLRejectsMalformedConfig(t *testing.T) {
++	previous := RouterConfig()
++	t.Cleanup(func() { SetRouterConfig(previous) })
++	for _, profile := range []string{"client", "clients"} {
++		t.Run(profile, func(t *testing.T) {
++			path := filepath.Join(t.TempDir(), "router.yaml")
++			config := func(field string) string {
++				body := "direct:\n  rules:\n    - listen: '0.0.0.0:2222'\n      forward: {email: target@example.com, tag: ssh}\n      " + field + "\n"
++				if profile == "clients" {
++					body = "- " + strings.ReplaceAll(strings.TrimSuffix(body, "\n"), "\n", "\n  ") + "\n"
++				}
++				return "websocket:\n  " + profile + ":\n    " + strings.ReplaceAll(strings.TrimSuffix(body, "\n"), "\n", "\n    ") + "\n"
++			}
++			write := func(field string) {
++				t.Helper()
++				if err := os.WriteFile(path, []byte(config(field)), 0600); err != nil {
++					t.Fatal(err)
++				}
++			}
++			write("allowIP: [192.168.0.0/16]")
++			if err := reloadRouterConfig(path); err != nil {
++				t.Fatal(err)
++			}
++			valid := RouterConfig()
++			for i, field := range []string{
++				"allowIP: {cidr: 192.168.0.0/16}",
++				"allowIP: 192.168.0.0/16",
++				"allowIP: [invalid-CIDR]",
++				"allowIp: [192.168.0.0/16]",
++				"allowIP: []\n      allowIP: [192.168.0.0/16]",
++			} {
++				t.Run(fmt.Sprint(i), func(t *testing.T) {
++					write(field)
++					if _, err := LoadRouterConfig(path); err == nil {
++						t.Fatal("malformed ACL accepted at startup")
++					}
++					if err := reloadRouterConfig(path); err == nil {
++						t.Fatal("malformed ACL accepted on reload")
++					}
++					if RouterConfig() != valid {
++						t.Fatal("rejected reload replaced valid policy")
++					}
++				})
++			}
++			write("allowIP: []")
++			if err := reloadRouterConfig(path); err != nil {
++				t.Fatalf("explicit unrestricted ACL: %v", err)
++			}
++		})
++	}
++}
++
+ // TestNotifyReloadOnAtomicSave 验证「写临时文件再 rename 覆盖」的原子保存(Linux 上
+ // vim/VSCode/sed -i 的默认行为)能触发配置重载。旧实现直接 watch 文件, rename 会替换
+ // inode 使 watch 失效且收不到 Write 事件, 因此不会重载; 改为 watch 目录后应能捕获。
+diff --git a/utils/conf/router.go b/utils/conf/router.go
+index bb9678b..09069f6 100644
+--- a/utils/conf/router.go
++++ b/utils/conf/router.go
+@@ -537,7 +537,7 @@ type ServerUser struct {
+ 	//
+ 	// 相比密码的两个好处: 鉴权走挑战-应答, 不依赖两端时钟同步(密码方案的 token 带
+ 	// 时间戳, 时差超限即连不上); 服务端只存公钥, 配置泄露也无法用于登录。
+-	Key     string `yaml:"key"`
++	Key string `yaml:"key"`
+ 	// Keys 是同一账号可用的**多把** Ed25519 公钥(base64)。它只由程序注入
+ 	// (cloudme-broker 从库里取"这个用户登记过的全部钥匙"), 不从 yaml 读: 配置
+ 	// 文件表达的是"这个文件里写死的一把", 而动态鉴权模式下钥匙是活的, 随时
+@@ -551,9 +551,9 @@ type ServerUser struct {
+ 
+ // WsServer 服务端(tunnel侧)websocket配置。配了 server.listen 才起服务。
+ type WsServer struct {
+-	Listen  string          `yaml:"listen"`  //websocket 监听地址
+-	Users   []ServerUser    `yaml:"users"`   //鉴权账号数组, 每条 {user, pass, disable}, 不同订阅方各用各的账号
+-	AllowIP []string        `yaml:"allowIP"` //可接入来源IP(CIDR/单IP), 为空不限制; 同时约束 WebSocket 订阅方与裸 TCP 转发入口(forward.listen)
++	Listen  string       `yaml:"listen"`  //websocket 监听地址
++	Users   []ServerUser `yaml:"users"`   //鉴权账号数组, 每条 {user, pass, disable}, 不同订阅方各用各的账号
++	AllowIP []string     `yaml:"allowIP"` //可接入来源IP(CIDR/单IP), 为空不限制; 同时约束 WebSocket 订阅方与裸 TCP 转发入口(forward.listen)
+ 	// 可信反向代理(CIDR/单IP): server 挂在 nginx 等代理后面时配置它, 此时客户端 IP
+ 	// 取代理覆盖写入的 X-Real-IP 头(nginx: proxy_set_header X-Real-IP $remote_addr;),
+ 	// allowIP 白名单与 Client.RemoteIP 都以该 IP 为准。启用白名单时，可信代理必须
+@@ -871,6 +871,18 @@ func validateRouterPolicyShape(data []byte) error {
+ 		AllowIP []string `yaml:"allowIP"`
+ 		Extra   fields   `yaml:",inline"`
+ 	}
++	type entryPolicy struct {
++		AllowIP []string `yaml:"allowIP"`
++		Extra   fields   `yaml:",inline"`
++	}
++	type directPolicy struct {
++		Rules []entryPolicy `yaml:"rules"`
++		Extra fields        `yaml:",inline"`
++	}
++	type clientPolicy struct {
++		Direct directPolicy `yaml:"direct"`
++		Extra  fields       `yaml:",inline"`
++	}
+ 	var policy struct {
+ 		AllowIP []string     `yaml:"allowIP"`
+ 		Hosts   []hostPolicy `yaml:"hosts"`
+@@ -881,7 +893,9 @@ func validateRouterPolicyShape(data []byte) error {
+ 			Extra     fields `yaml:",inline"`
+ 		} `yaml:"default"`
+ 		Websocket struct {
+-			Server struct {
++			Client  clientPolicy   `yaml:"client"`
++			Clients []clientPolicy `yaml:"clients"`
++			Server  struct {
+ 				AllowIP        []string `yaml:"allowIP"`
+ 				TrustedProxies []string `yaml:"trustedProxies"`
+ 				Extra          fields   `yaml:",inline"`
+@@ -909,9 +923,27 @@ func validateRouterPolicyShape(data []byte) error {
+ 	if err := checkCase(policy.Default.Extra, "default.", "match", "target", "tcpTarget"); err != nil {
+ 		return err
+ 	}
+-	if err := checkCase(policy.Websocket.Extra, "websocket.", "server"); err != nil {
++	if err := checkCase(policy.Websocket.Extra, "websocket.", "server", "client", "clients"); err != nil {
+ 		return err
+ 	}
++	clients := append([]clientPolicy{policy.Websocket.Client}, policy.Websocket.Clients...)
++	for i, client := range clients {
++		path := "websocket.client."
++		if i > 0 {
++			path = fmt.Sprintf("websocket.clients[%d].", i-1)
++		}
++		if err := checkCase(client.Extra, path, "direct"); err != nil {
++			return err
++		}
++		if err := checkCase(client.Direct.Extra, path+"direct.", "rules"); err != nil {
++			return err
++		}
++		for j, rule := range client.Direct.Rules {
++			if err := checkCase(rule.Extra, fmt.Sprintf("%sdirect.rules[%d].", path, j), "allowIP"); err != nil {
++				return err
++			}
++		}
++	}
+ 	if err := checkCase(policy.Websocket.Server.Extra, "websocket.server.", "allowIP", "trustedProxies"); err != nil {
+ 		return err
+ 	}
+@@ -944,6 +976,18 @@ func (r *Router) validateACLs() error {
+ 	if err := validateIPs("websocket.server.trustedProxies", r.Websocket.Server.TrustedProxies); err != nil {
+ 		return err
+ 	}
++	clients := append([]WsClient{r.Websocket.Client}, r.Websocket.Clients...)
++	for i, client := range clients {
++		path := "websocket.client"
++		if i > 0 {
++			path = fmt.Sprintf("websocket.clients[%d]", i-1)
++		}
++		for j, rule := range client.Direct.Rules {
++			if err := validateIPs(fmt.Sprintf("%s.direct.rules[%d].allowIP", path, j), rule.AllowIP); err != nil {
++				return err
++			}
++		}
++	}
+ 	validMatch := func(match string) bool {
+ 		return match == "" || match == "equal" || match == "contain"
+ 	}
+diff --git a/utils/conf/uuid.go b/utils/conf/uuid.go
+index c5d111b..2340e9a 100644
+--- a/utils/conf/uuid.go
++++ b/utils/conf/uuid.go
+@@ -85,7 +85,7 @@ func loadOrCreateUUID(configPath string) (string, error) {
+ 				return id, nil
+ 			}
+ 			hideFile(path)
+-			log.Printf("moved the uuid state file %s -> %s (hidden; websocket.client.uuid unchanged: %s)", legacy, path, id)
++			log.Printf("moved the uuid state file %s -> %s (identity unchanged)", legacy, path)
+ 			return id, nil
+ 		}
+ 	}
+@@ -100,7 +100,7 @@ func loadOrCreateUUID(configPath string) (string, error) {
+ 		return "", fmt.Errorf("persist websocket.client.uuid to %s: %w", path, err)
+ 	}
+ 	hideFile(path)
+-	log.Printf("generated a new websocket.client.uuid: %s (saved to %s; copy it into the peer's websocket.client.receive.allow)", id, path)
++	log.Printf("generated a new websocket.client.uuid; read it securely from %s", path)
+ 	return id, nil
+ }
+ 
+@@ -116,7 +116,7 @@ func readUUIDFile(path string) (string, bool) {
+ 		return "", false
+ 	}
+ 	if !IsValidUUID(id) {
+-		log.Printf("uuid state file %s content %q is not a valid uuid, regenerating", path, id)
++		log.Printf("uuid state file %s is invalid, regenerating", path)
+ 		return "", false
+ 	}
+ 	return id, true
+diff --git a/utils/conf/uuid_test.go b/utils/conf/uuid_test.go
+index ee9ad6f..6914df2 100644
+--- a/utils/conf/uuid_test.go
++++ b/utils/conf/uuid_test.go
+@@ -1,6 +1,8 @@
+ package conf
+ 
+ import (
++	"bytes"
++	"log"
+ 	"os"
+ 	"path/filepath"
+ 	"strings"
+@@ -280,3 +282,31 @@ func TestNewUUIDLooksLikeUUID(t *testing.T) {
+ 		t.Fatal("two generated uuids must not collide in practice")
+ 	}
+ }
++
++func TestUUIDLogsOmitStateContents(t *testing.T) {
++	var out bytes.Buffer
++	previous := log.Writer()
++	log.SetOutput(&out)
++	defer log.SetOutput(previous)
++
++	config := filepath.Join(t.TempDir(), "router.yaml")
++	const invalid = "private-invalid-state"
++	if err := os.WriteFile(clientUUIDStateFile(config), []byte(invalid), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	id, err := loadOrCreateUUID(config)
++	if err != nil {
++		t.Fatal(err)
++	}
++	other := filepath.Join(t.TempDir(), "legacy.yaml")
++	if err := os.WriteFile(legacyUUIDStateFile(other), []byte(id), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if migrated, err := loadOrCreateUUID(other); err != nil || migrated != id {
++		t.Fatal("migration did not preserve identity")
++	}
++	log.SetOutput(previous)
++	if strings.Contains(out.String(), invalid) || strings.Contains(out.String(), id) {
++		t.Fatal("UUID state contents leaked into logs")
++	}
++}
