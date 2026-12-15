@@ -3194,14 +3194,16 @@ def run_scanner():
                     except Exception as exc:
                         retry_at[(kind, repo, item)] = now + 60
                         print("Retry after one minute:", kind, repo, str(exc)[:150], flush=True)
-                # Dispatch continuous repo discovery FIRST (every 15s) so 20k cached repos never starve new discovery!
-                if (len(outstanding) < WORKERS and discovery_job not in outstanding.values()
+                # Dispatch continuous repo discovery FIRST (every 15s) unless external repofeeder handles Search API!
+                _skip_disc = os.environ.get("CWCI_DISABLE_SCAN_DISCOVER", "").strip().lower() in ("1", "true", "yes")
+                if (not _skip_disc and len(outstanding) < WORKERS and discovery_job not in outstanding.values()
                         and now >= max(search_at, retry_at.get(discovery_job, 0))):
                     outstanding[pool.submit(expand)] = discovery_job
                     search_at = now + 15
                 busy = {job[1] for job in outstanding.values()}
                 reserve_disc_slot = 1 if (
-                    WORKERS >= 4
+                    not _skip_disc
+                    and WORKERS >= 4
                     and discovery_job not in outstanding.values()
                     and now + 6 >= max(search_at, retry_at.get(discovery_job, 0))
                 ) else 0
