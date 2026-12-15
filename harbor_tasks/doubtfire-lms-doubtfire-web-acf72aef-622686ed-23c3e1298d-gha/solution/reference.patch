@@ -1,0 +1,1271 @@
+diff --git a/src/app/api/models/task.ts b/src/app/api/models/task.ts
+index c02b7a5..b95a410 100644
+--- a/src/app/api/models/task.ts
++++ b/src/app/api/models/task.ts
+@@ -2,15 +2,14 @@ import {Entity, EntityCache, RequestOptions} from 'ngx-entity-service';
+ import {formatDate} from '@angular/common';
+ import {HttpClient} from '@angular/common/http';
+ import {LOCALE_ID} from '@angular/core';
+-import {MatDialog} from '@angular/material/dialog';
+ import {Observable, finalize, firstValueFrom, map} from 'rxjs';
+ import {AppInjector} from 'src/app/app-injector';
+ import {AlertService} from 'src/app/common/services/alert.service';
+ import {DoubtfireConstants} from 'src/app/config/constants/doubtfire-constants';
+ import {GradeTaskModalService} from 'src/app/tasks/modals/grade-task-modal/grade-task-modal.service';
+ import {UploadSubmissionModalService} from 'src/app/tasks/modals/upload-submission-modal/upload-submission-modal.service';
+-import {SubmitSkillClaimsDialogComponent} from 'src/app/tasks/skill-claims/skill-claims-dialog.component';
+ import {MappingFunctions} from '../services/mapping-fn';
++import {ProjectSkillProgressService} from '../services/skills/project-skill-progress.service';
+ import {TutorNoteService} from '../services/tutor-note.service';
+ import {
+   Group,
+@@ -32,6 +31,7 @@ import {
+   UnitRoleService,
+   UserService,
+ } from './doubtfire-model';
++import type {SkillOpportunity} from './skills';
+ import {TaskPrerequisite} from './task-prerequisite';
+ 
+ export const FeedbackModerationAction = {
+@@ -61,15 +61,21 @@ export interface SubmittedSkillClaim extends StudentSkillClaim {
+   level_name: string;
+   description: string;
+   verified_at: string | null;
++  endorsed_at: string | null;
+ }
+ 
+ export class Task extends Entity {
+   id: number;
+   skillClaims: SubmittedSkillClaim[] = [];
++  skillProgress?: SkillOpportunity;
+   canReviewSkillClaims = false;
+ 
++  claimNeedsReview(claim: SubmittedSkillClaim): boolean {
++    return !claim.verified_at || (this.status === 'complete' && claim.endorsed_at === null);
++  }
++
+   get needsSkillReview(): boolean {
+-    return this.skillClaims.some((claim) => !claim.verified_at);
++    return this.skillClaims.some((claim) => this.claimNeedsReview(claim));
+   }
+ 
+   requiresSkillReviewFor(status: TaskStatusEnum): boolean {
+@@ -79,6 +85,7 @@ export class Task extends Entity {
+   get canSelectSkills(): boolean {
+     return (
+       this.definition.allowStudentSkillSelection &&
++      this.requiresFileUpload() &&
+       !this.isGroupTask() &&
+       !this.definition.staffManagedTask &&
+       this.project.student?.id === AppInjector.get(UserService).currentUser?.id
+@@ -801,6 +808,11 @@ export class Task extends Entity {
+           }
+           this.hasPdf = response['has_pdf'];
+           this.skillClaims = response['skill_claims'] ?? [];
++          this.skillProgress = response['skill_progress']
++            ? AppInjector.get(ProjectSkillProgressService).mapOpportunity(
++                response['skill_progress'],
++              )
++            : undefined;
+           this.canReviewSkillClaims = response['can_review_skill_claims'] ?? false;
+           this.processingPdf = response['processing_pdf'];
+           this.submissionDate = MappingFunctions.mapDate(response, 'submission_date', this);
+@@ -1104,25 +1116,6 @@ export class Task extends Entity {
+       return;
+     }
+ 
+-    const studentSubmission =
+-      ['ready_for_feedback', 'assess_in_portfolio'].includes(status) &&
+-      !this.requiresFileUpload() &&
+-      this.canSelectSkills;
+-    let skillClaims: StudentSkillClaim[] | undefined;
+-    if (studentSubmission && status === 'ready_for_feedback') {
+-      const dialog = AppInjector.get(MatDialog).open(SubmitSkillClaimsDialogComponent, {
+-        width: '740px',
+-        maxWidth: '95vw',
+-        autoFocus: false,
+-        data: this,
+-      });
+-      skillClaims = await firstValueFrom(dialog.afterClosed());
+-      if (!skillClaims) {
+-        onFailure?.();
+-        return;
+-      }
+-    }
+-
+     const updateFunc = (grade = this.grade, qualityPts = this.qualityPts) => {
+       const taskService: TaskService = AppInjector.get(TaskService);
+       const options: RequestOptions<Task> = {
+@@ -1130,16 +1123,14 @@ export class Task extends Entity {
+         cache: this.project.taskCache,
+         body: {
+           trigger: status,
+-          ...(studentSubmission ? {} : {grade, quality_pts: qualityPts}),
++          grade,
++          quality_pts: qualityPts,
+         },
+       };
+ 
+       if (markAsDiscussed === true) {
+         options.body['discussed'] = true;
+       }
+-      if (skillClaims?.length) {
+-        options.body['skill_claims'] = skillClaims;
+-      }
+ 
+       if (triggerRecursiveFix === true) {
+         options.body['trigger_recursive_fix'] = true;
+diff --git a/src/app/api/services/skills/project-skill-progress.service.ts b/src/app/api/services/skills/project-skill-progress.service.ts
+index ddfe40e..6b077f1 100644
+--- a/src/app/api/services/skills/project-skill-progress.service.ts
++++ b/src/app/api/services/skills/project-skill-progress.service.ts
+@@ -7,6 +7,20 @@ import API_URL from 'src/app/config/constants/apiUrl';
+ import {UnitDefinitionService} from '../unit-definition.service';
+ import {SkillLevelService} from './skill-level.service';
+ 
++interface SkillOpportunityData {
++  task_definition_id: number;
++  abbreviation: string;
++  name: string;
++  task_id?: number;
++  status?: TaskStatusEnum;
++  skills: {id: number}[];
++  evidence: ({id: number} & {
++    evidence_id: number;
++    submitted_at: string;
++    endorsed_at?: string;
++  })[];
++}
++
+ @Injectable({providedIn: 'root'})
+ export class ProjectSkillProgressService extends CachedEntityService<ProjectSkillProgress> {
+   protected readonly endpointFormat = 'projects/:id:/skill_progress';
+@@ -31,48 +45,38 @@ export class ProjectSkillProgressService extends CachedEntityService<ProjectSkil
+         keys: 'tasks',
+         toEntityOp: (
+           data: {
+-            tasks?: {
+-              task_definition_id: number;
+-              abbreviation: string;
+-              name: string;
+-              task_id?: number;
+-              status?: TaskStatusEnum;
+-              skills: {id: number}[];
+-              evidence: ({id: number} & {
+-                evidence_id: number;
+-                submitted_at: string;
+-                endorsed_at?: string;
+-              })[];
+-            }[];
++            tasks?: SkillOpportunityData[];
+           },
+           _key: string,
+           progress: ProjectSkillProgress,
+         ) => {
+-          progress.tasks = (data.tasks ?? []).map((row) => {
+-            const opportunity = new SkillOpportunity();
+-            opportunity.taskDefinitionId = row.task_definition_id;
+-            opportunity.abbreviation = row.abbreviation;
+-            opportunity.name = row.name;
+-            opportunity.taskId = row.task_id;
+-            opportunity.status = row.status;
+-            opportunity.skills = row.skills.map((json) =>
+-              this.levels.cache.getOrCreate(json.id, this.levels, json),
+-            );
+-            opportunity.evidence = row.evidence.map((json) => {
+-              const level = this.levels.cache.getOrCreate(json.id, this.levels, json);
+-              const evidence = Object.assign(new SkillEvidence(), level);
+-              evidence.evidenceId = json.evidence_id;
+-              evidence.submittedAt = json.submitted_at;
+-              evidence.endorsedAt = json.endorsed_at;
+-              return evidence;
+-            });
+-            return opportunity;
+-          });
++          progress.tasks = (data.tasks ?? []).map((row) => this.mapOpportunity(row));
+         },
+       },
+     );
+   }
+ 
++  mapOpportunity(row: SkillOpportunityData): SkillOpportunity {
++    const opportunity = new SkillOpportunity();
++    opportunity.taskDefinitionId = row.task_definition_id;
++    opportunity.abbreviation = row.abbreviation;
++    opportunity.name = row.name;
++    opportunity.taskId = row.task_id;
++    opportunity.status = row.status;
++    opportunity.skills = row.skills.map((json) =>
++      this.levels.cache.getOrCreate(json.id, this.levels, json),
++    );
++    opportunity.evidence = row.evidence.map((json) => {
++      const level = this.levels.cache.getOrCreate(json.id, this.levels, json);
++      const evidence = Object.assign(new SkillEvidence(), level);
++      evidence.evidenceId = json.evidence_id;
++      evidence.submittedAt = json.submitted_at;
++      evidence.endorsedAt = json.endorsed_at;
++      return evidence;
++    });
++    return opportunity;
++  }
++
+   public createInstanceFrom(): ProjectSkillProgress {
+     return new ProjectSkillProgress();
+   }
+diff --git a/src/app/common/skill-overview/_skill-colors.scss b/src/app/common/skill-overview/_skill-colors.scss
+new file mode 100644
+index 0000000..444a4a4
+--- /dev/null
++++ b/src/app/common/skill-overview/_skill-colors.scss
+@@ -0,0 +1,9 @@
++@use 'sass:color';
++@use 'styles/mixins/task-status-colors-generator' as *;
++
++$skill-endorsed-color: color.adjust(
++  task-status-color('complete'),
++  $saturation: 25%,
++  $lightness: 3%
++);
++$skill-submitted-color: color.adjust(task-status-color('ready-for-feedback'), $lightness: 3%);
+diff --git a/src/app/common/skill-overview/skill-details-dialog.component.html b/src/app/common/skill-overview/skill-details-dialog.component.html
+new file mode 100644
+index 0000000..5aa8746
+--- /dev/null
++++ b/src/app/common/skill-overview/skill-details-dialog.component.html
+@@ -0,0 +1,28 @@
++<h2 mat-dialog-title>{{ details.level.skillCode }} · {{ details.level.skillName }}</h2>
++<mat-dialog-content>
++  <p class="text-sm text-gray-600">{{ details.context }} · {{ details.level.name }}</p>
++  @if (!details.level.official) {
++    <p class="text-sm text-amber-900">Institution-defined level</p>
++  }
++  <p
++    class="font-medium"
++    [class.text-blue-700]="details.state === 'submitted'"
++    [class.text-green-800]="details.state === 'endorsed' || details.state === 'verified'"
++  >
++    {{ details.detail }}
++  </p>
++  @if (details.earlierMapping) {
++    <p>This skill was mapped when the task was submitted.</p>
++  }
++  @if (details.justification) {
++    <h3>Your justification</h3>
++    <p class="wrap-anywhere whitespace-pre-wrap">{{ details.justification }}</p>
++  }
++  <h3>About this skill</h3>
++  <p>{{ details.level.skillDescription }}</p>
++  <h3>{{ details.level.name }}</h3>
++  <p>{{ details.level.description || 'Description pending.' }}</p>
++</mat-dialog-content>
++<mat-dialog-actions align="end">
++  <button mat-button mat-dialog-close type="button">Close</button>
++</mat-dialog-actions>
+diff --git a/src/app/common/skill-overview/skill-overview.component.html b/src/app/common/skill-overview/skill-overview.component.html
+index 02c67ab..6fe6daf 100644
+--- a/src/app/common/skill-overview/skill-overview.component.html
++++ b/src/app/common/skill-overview/skill-overview.component.html
+@@ -170,49 +170,14 @@
+                 >
+                   <div class="flex flex-wrap justify-center gap-2">
+                     @for (stamp of row.stamps.get(column.skillId) ?? []; track stamp.level.id) {
+-                      <button
+-                        class="skill-evidence-stamp relative flex size-24 cursor-pointer items-center justify-center rounded-full transition-transform hover:scale-105 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700"
+-                        type="button"
+-                        [attr.aria-label]="
+-                          row.label +
+-                          (row.subtitle ? ' · ' + row.subtitle : '') +
+-                          ' · ' +
+-                          column.code +
+-                          ' ' +
+-                          stamp.level.name +
+-                          '. ' +
+-                          evidenceLabel(stamp)
+-                        "
+-                        [class.bg-blue-50]="stamp.state === 'submitted'"
+-                        [class.bg-green-50]="stamp.state === 'endorsed'"
+-                        [class.bg-white]="stamp.state === 'mapped'"
+-                        [class.border-dashed]="stamp.state === 'mapped'"
+-                        [class.border-gray-400]="stamp.state === 'mapped'"
+-                        [class.skill-evidence-stamp--endorsed]="stamp.state === 'endorsed'"
+-                        [class.skill-evidence-stamp--submitted]="stamp.state === 'submitted'"
+-                        [matTooltip]="
+-                          row.label +
+-                          ' · ' +
+-                          column.code +
+-                          ' ' +
+-                          stamp.level.name +
+-                          ' · ' +
+-                          evidenceLabel(stamp)
++                      <f-skill-stamp
++                        [context]="
++                          acrossUnits()
++                            ? [row.label, row.title, row.subtitle].join(' · ')
++                            : row.label + ' task skill'
+                         "
+-                        (click)="openStamp(row, stamp)"
+-                      >
+-                        <span
+-                          aria-hidden="true"
+-                          class="absolute text-5xl font-black"
+-                          [class.text-blue-300]="stamp.state === 'submitted'"
+-                          [class.text-gray-200]="stamp.state === 'mapped'"
+-                          [class.text-green-300]="stamp.state === 'endorsed'"
+-                          >{{ stamp.level.rank }}</span
+-                        >
+-                        <span class="relative text-sm font-extrabold text-gray-800">{{
+-                          column.code
+-                        }}</span>
+-                      </button>
++                        [stamp]="stamp"
++                      ></f-skill-stamp>
+                     } @empty {
+                       <span
+                         class="text-gray-300"
+@@ -245,32 +210,3 @@
+     <p class="mt-4 text-gray-600">No tasks or unit skill targets are available yet.</p>
+   }
+ </section>
+-
+-<ng-template #detailsDialog>
+-  @if (selected(); as details) {
+-    <h2 mat-dialog-title>{{ details.level.skillCode }} · {{ details.level.skillName }}</h2>
+-    <mat-dialog-content>
+-      <p class="text-sm text-gray-600">{{ details.context }} · {{ details.level.name }}</p>
+-      @if (!details.level.official) {
+-        <p class="text-sm text-amber-900">Institution-defined level</p>
+-      }
+-      <p
+-        class="font-medium"
+-        [class.text-blue-700]="details.state === 'submitted'"
+-        [class.text-green-800]="details.state === 'endorsed'"
+-      >
+-        {{ details.detail }}
+-      </p>
+-      @if (details.earlierMapping) {
+-        <p>This skill was mapped when the task was submitted.</p>
+-      }
+-      <h3>About this skill</h3>
+-      <p>{{ details.level.skillDescription }}</p>
+-      <h3>{{ details.level.name }}</h3>
+-      <p>{{ details.level.description || 'Description pending.' }}</p>
+-    </mat-dialog-content>
+-    <mat-dialog-actions align="end">
+-      <button mat-button mat-dialog-close type="button">Close</button>
+-    </mat-dialog-actions>
+-  }
+-</ng-template>
+diff --git a/src/app/common/skill-overview/skill-overview.component.scss b/src/app/common/skill-overview/skill-overview.component.scss
+index 8b7aef2..eb58085 100644
+--- a/src/app/common/skill-overview/skill-overview.component.scss
++++ b/src/app/common/skill-overview/skill-overview.component.scss
+@@ -1,13 +1,5 @@
+ @use 'sass:color';
+-@use 'styles/mixins/task-status-colors-generator' as *;
+-
+-$skill-endorsed-color: color.adjust(
+-  task-status-color('complete'),
+-  $saturation: 25%,
+-  $lightness: 3%
+-);
+-$skill-submitted-color: color.adjust(task-status-color('ready-for-feedback'), $lightness: 3%);
+-$skill-stamp-border-width: 5px;
++@use './skill-colors' as *;
+ 
+ .skill-stamp-legend {
+   &--submitted {
+@@ -19,20 +11,6 @@ $skill-stamp-border-width: 5px;
+   }
+ }
+ 
+-.skill-evidence-stamp {
+-  border: 2px solid transparent;
+-
+-  &--submitted {
+-    border-color: $skill-submitted-color;
+-    border-width: $skill-stamp-border-width;
+-  }
+-
+-  &--endorsed {
+-    border-color: $skill-endorsed-color;
+-    border-width: $skill-stamp-border-width;
+-  }
+-}
+-
+ .skill-progress-pie {
+   background: conic-gradient(
+     color.mix($skill-endorsed-color, white, 35%) 0 var(--overall-endorsed),
+diff --git a/src/app/common/skill-overview/skill-overview.component.ts b/src/app/common/skill-overview/skill-overview.component.ts
+index 9d0fc51..4e5a269 100644
+--- a/src/app/common/skill-overview/skill-overview.component.ts
++++ b/src/app/common/skill-overview/skill-overview.component.ts
+@@ -1,15 +1,7 @@
+-import {Component, TemplateRef, ViewChild, input, signal} from '@angular/core';
++import {Component, input} from '@angular/core';
+ import {MatDialog} from '@angular/material/dialog';
+-import {SkillLevel} from 'src/app/api/models/skills';
+-import {SkillColumn, SkillRow, SkillStamp} from './skill-overview';
+-
+-interface SkillDetails {
+-  level: SkillLevel;
+-  context: string;
+-  detail: string;
+-  state?: SkillStamp['state'];
+-  earlierMapping?: boolean;
+-}
++import {SkillColumn, SkillRow} from './skill-overview';
++import {SkillDetailsDialogComponent} from './skill-stamp.component';
+ 
+ @Component({
+   selector: 'f-skill-overview',
+@@ -19,52 +11,18 @@ interface SkillDetails {
+   styleUrls: ['./skill-overview.component.scss'],
+ })
+ export class SkillOverviewComponent {
+-  @ViewChild('detailsDialog') detailsDialog: TemplateRef<unknown>;
+-
+   readonly columns = input.required<SkillColumn[]>();
+   readonly rows = input.required<SkillRow[]>();
+   readonly acrossUnits = input(false);
+-  readonly selected = signal<SkillDetails | null>(null);
+ 
+   constructor(private dialog: MatDialog) {}
+ 
+-  evidenceLabel(stamp: SkillStamp): string {
+-    if (stamp.detail) {
+-      return stamp.detail;
+-    }
+-    switch (stamp.state) {
+-      case 'endorsed':
+-        return 'Evidence endorsed';
+-      case 'submitted':
+-        return 'Submitted, awaiting completion';
+-      case 'mapped':
+-        return 'No evidence submitted';
+-    }
+-  }
+-
+   openSummary(summary: NonNullable<SkillColumn['summary']>): void {
+-    this.openDetails({
++    SkillDetailsDialogComponent.open(this.dialog, {
+       level: summary.level,
+       context: summary.label,
+       detail: summary.detail,
+       state: summary.met ? 'endorsed' : this.acrossUnits() ? 'submitted' : undefined,
+     });
+   }
+-
+-  openStamp(row: SkillRow, stamp: SkillStamp): void {
+-    this.openDetails({
+-      level: stamp.level,
+-      context: this.acrossUnits()
+-        ? [row.label, row.title, row.subtitle].filter(Boolean).join(' · ')
+-        : row.label + ' task skill',
+-      detail: this.evidenceLabel(stamp),
+-      state: stamp.state,
+-      earlierMapping: stamp.earlierMapping,
+-    });
+-  }
+-
+-  private openDetails(details: SkillDetails): void {
+-    this.selected.set(details);
+-    this.dialog.open(this.detailsDialog, {width: '32rem', maxWidth: '92vw'});
+-  }
+ }
+diff --git a/src/app/common/skill-overview/skill-overview.ts b/src/app/common/skill-overview/skill-overview.ts
+index 4475fc1..319bf1b 100644
+--- a/src/app/common/skill-overview/skill-overview.ts
++++ b/src/app/common/skill-overview/skill-overview.ts
+@@ -1,5 +1,5 @@
+ import type {Task} from 'src/app/api/models/doubtfire-model';
+-import type {SkillLevel} from 'src/app/api/models/skills';
++import type {SkillLevel, SkillOpportunity} from 'src/app/api/models/skills';
+ 
+ export interface SkillCounts {
+   total: number;
+@@ -22,7 +22,7 @@ export interface SkillColumn {
+ 
+ export interface SkillStamp {
+   level: SkillLevel;
+-  state: 'mapped' | 'submitted' | 'endorsed';
++  state: 'mapped' | 'submitted' | 'verified' | 'endorsed';
+   earlierMapping?: boolean;
+   detail?: string;
+ }
+@@ -44,6 +44,27 @@ export function addSkillStamp(stamps: SkillRow['stamps'], stamp: SkillStamp): vo
+   stamps.set(skillId, levels);
+ }
+ 
++export function taskSkillStamps(task: SkillOpportunity): SkillRow['stamps'] {
++  const stamps: Map<number, SkillStamp[]> = new Map();
++  const evidence = new Map(task.evidence.map((row) => [row.id, row]));
++  for (const level of task.skills) {
++    const row = evidence.get(level.id);
++    addSkillStamp(stamps, {
++      level,
++      state: row?.endorsedAt ? 'endorsed' : row ? 'submitted' : 'mapped',
++    });
++    evidence.delete(level.id);
++  }
++  for (const level of evidence.values()) {
++    addSkillStamp(stamps, {
++      level,
++      state: level.endorsedAt ? 'endorsed' : 'submitted',
++      earlierMapping: true,
++    });
++  }
++  return stamps;
++}
++
+ // Both views count submitted work inclusively. Green overlays the endorsed part of blue.
+ export function skillMeter(groups: SkillCounts[]) {
+   const percentages = ({total, submitted, endorsed}: SkillCounts) => ({
+diff --git a/src/app/common/skill-overview/skill-stamp.component.html b/src/app/common/skill-overview/skill-stamp.component.html
+new file mode 100644
+index 0000000..a5f877e
+--- /dev/null
++++ b/src/app/common/skill-overview/skill-stamp.component.html
+@@ -0,0 +1,35 @@
++@let level = stamp().level;
++@let state = stamp().state;
++@let signedOff = state === 'endorsed' || state === 'verified';
++<button
++  class="skill-evidence-stamp relative flex cursor-pointer items-center justify-center rounded-full transition-transform hover:scale-105 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700"
++  type="button"
++  [attr.aria-label]="label()"
++  [class.bg-blue-50]="state === 'submitted'"
++  [class.bg-green-50]="signedOff"
++  [class.bg-white]="state === 'mapped'"
++  [class.size-16]="compact()"
++  [class.size-24]="!compact()"
++  [class.skill-evidence-stamp--endorsed]="signedOff"
++  [class.skill-evidence-stamp--mapped]="state === 'mapped'"
++  [class.skill-evidence-stamp--submitted]="state === 'submitted'"
++  [matTooltip]="label()"
++  (click)="open()"
++>
++  <span
++    aria-hidden="true"
++    class="absolute font-black"
++    [class.text-3xl]="compact()"
++    [class.text-5xl]="!compact()"
++    [class.text-blue-300]="state === 'submitted'"
++    [class.text-gray-200]="state === 'mapped'"
++    [class.text-green-300]="signedOff"
++    >{{ level.rank }}</span
++  >
++  <span
++    class="relative font-extrabold text-gray-800"
++    [class.text-sm]="!compact()"
++    [class.text-xs]="compact()"
++    >{{ level.skillCode }}</span
++  >
++</button>
+diff --git a/src/app/common/skill-overview/skill-stamp.component.scss b/src/app/common/skill-overview/skill-stamp.component.scss
+new file mode 100644
+index 0000000..5641b38
+--- /dev/null
++++ b/src/app/common/skill-overview/skill-stamp.component.scss
+@@ -0,0 +1,17 @@
++@use './skill-colors' as *;
++
++.skill-evidence-stamp {
++  border: 5px solid transparent;
++
++  &--mapped {
++    border: 2px dashed #9ca3af;
++  }
++
++  &--submitted {
++    border-color: $skill-submitted-color;
++  }
++
++  &--endorsed {
++    border-color: $skill-endorsed-color;
++  }
++}
+diff --git a/src/app/common/skill-overview/skill-stamp.component.ts b/src/app/common/skill-overview/skill-stamp.component.ts
+new file mode 100644
+index 0000000..9fc7642
+--- /dev/null
++++ b/src/app/common/skill-overview/skill-stamp.component.ts
+@@ -0,0 +1,66 @@
++import {Component, computed, inject, input} from '@angular/core';
++import {MatButtonModule} from '@angular/material/button';
++import {MAT_DIALOG_DATA, MatDialog, MatDialogModule} from '@angular/material/dialog';
++import {MatTooltipModule} from '@angular/material/tooltip';
++import type {SkillLevel} from 'src/app/api/models/skills';
++import type {SkillStamp} from './skill-overview';
++
++interface SkillDetails {
++  level: SkillLevel;
++  context: string;
++  detail: string;
++  state?: SkillStamp['state'];
++  earlierMapping?: boolean;
++  justification?: string;
++}
++
++@Component({
++  imports: [MatButtonModule, MatDialogModule],
++  templateUrl: './skill-details-dialog.component.html',
++})
++export class SkillDetailsDialogComponent {
++  readonly details = inject<SkillDetails>(MAT_DIALOG_DATA);
++
++  static open(dialog: MatDialog, data: SkillDetails): void {
++    dialog.open(SkillDetailsDialogComponent, {data, width: '32rem', maxWidth: '92vw'});
++  }
++}
++
++@Component({
++  selector: 'f-skill-stamp',
++  imports: [MatTooltipModule],
++  templateUrl: './skill-stamp.component.html',
++  styleUrls: ['./skill-stamp.component.scss'],
++})
++export class SkillStampComponent {
++  private readonly dialog = inject(MatDialog);
++  readonly stamp = input.required<SkillStamp>();
++  readonly context = input.required<string>();
++  readonly justification = input<string>();
++  readonly compact = input(false);
++  readonly detail = computed(() => {
++    const {state, detail} = this.stamp();
++    return (
++      detail ??
++      {
++        mapped: 'No evidence submitted',
++        submitted: 'Submitted, awaiting completion',
++        verified: 'Signed off',
++        endorsed: 'Evidence endorsed',
++      }[state]
++    );
++  });
++  readonly label = computed(() => {
++    const {level} = this.stamp();
++    return [this.context(), level.skillCode, level.name, this.detail()].join(' · ');
++  });
++
++  open(): void {
++    SkillDetailsDialogComponent.open(this.dialog, {
++      ...this.stamp(),
++      context: this.context(),
++      detail: this.detail(),
++      justification: this.justification(),
++    });
++  }
++}
+diff --git a/src/app/doubtfire-angular.module.ts b/src/app/doubtfire-angular.module.ts
+index b24904c..8aea33a 100644
+--- a/src/app/doubtfire-angular.module.ts
++++ b/src/app/doubtfire-angular.module.ts
+@@ -248,6 +248,7 @@ import {HttpErrorInterceptor} from './common/services/http-error.interceptor';
+ import {SettingCheckboxComponent} from './common/setting-checkbox/setting-checkbox.component';
+ import {SettingToggleComponent} from './common/setting-toggle/setting-toggle.component';
+ import {SkillOverviewComponent} from './common/skill-overview/skill-overview.component';
++import {SkillStampComponent} from './common/skill-overview/skill-stamp.component';
+ import {StatusIconComponent} from './common/status-icon/status-icon.component';
+ import {SubmissionFileStackComponent} from './common/submission-file-stack/submission-file-stack.component';
+ import {SubmissionFileUploadComponent} from './common/submission-file-upload/submission-file-upload.component';
+@@ -294,6 +295,7 @@ import {TaskOverseerReportComponent} from './projects/states/dashboard/directive
+ import {TaskPrerequisitesCardComponent} from './projects/states/dashboard/directives/task-dashboard/directives/task-prerequisites-card/task-prerequisites-card.component';
+ import {TaskScormCardComponent} from './projects/states/dashboard/directives/task-dashboard/directives/task-scorm-card/task-scorm-card.component';
+ import {TaskSimilarityViewComponent} from './projects/states/dashboard/directives/task-dashboard/directives/task-similarity-view/task-similarity-view.component';
++import {TaskSkillsCardComponent} from './projects/states/dashboard/directives/task-dashboard/directives/task-skills-card/task-skills-card.component';
+ import {TaskStatusCardComponent} from './projects/states/dashboard/directives/task-dashboard/directives/task-status-card/task-status-card.component';
+ import {TaskSubmissionCardComponent} from './projects/states/dashboard/directives/task-dashboard/directives/task-submission-card/task-submission-card.component';
+ import {TutorNotesViewComponent} from './projects/states/dashboard/directives/task-dashboard/directives/tutor-notes-view/tutor-notes-view.component';
+@@ -882,6 +884,8 @@ const DEFAULT_TOOLTIP_OPTIONS: MatTooltipDefaultOptions = {
+   imports: [
+     SettingToggleComponent,
+     SkillClaimReviewComponent,
++    SkillStampComponent,
++    TaskSkillsCardComponent,
+     StudentSkillClaimsComponent,
+     TaskDefinitionSkillsComponent,
+     FrameworkEditorComponent,
+diff --git a/src/app/projects/states/dashboard/directives/task-dashboard/directives/task-skills-card/task-skills-card.component.html b/src/app/projects/states/dashboard/directives/task-dashboard/directives/task-skills-card/task-skills-card.component.html
+new file mode 100644
+index 0000000..5e9fe3c
+--- /dev/null
++++ b/src/app/projects/states/dashboard/directives/task-dashboard/directives/task-skills-card/task-skills-card.component.html
+@@ -0,0 +1,57 @@
++@if (entries().length) {
++  <mat-card appearance="outlined" class="p-4">
++    <div class="flex flex-wrap items-center justify-between gap-x-3">
++      <mat-card-title class="f-card-title">Task Skills</mat-card-title>
++      <a mat-button [routerLink]="['/projects', projectId(), 'skills']">
++        Skills in this unit
++        <mat-icon iconPositionEnd>arrow_forward</mat-icon>
++      </a>
++    </div>
++    <mat-card-subtitle>
++      These are the skills you can earn by completing this task. Your tutor must sign off on any
++      additional skills or higher levels you claim.
++    </mat-card-subtitle>
++    @if (needsReview()) {
++      <div
++        class="mt-2 flex items-start gap-2 rounded-lg bg-blue-50 p-3 text-sm text-blue-900"
++        role="status"
++      >
++        <mat-icon aria-hidden="true" class="shrink-0">info</mat-icon>
++        <span
++          >This task is complete. Ask your tutor in the task comments to check the skills marked
++          <strong>Needs review</strong>.</span
++        >
++      </div>
++    }
++    <ul class="m-0 mt-2 list-none divide-y divide-gray-200 p-0">
++      @for (entry of entries(); track entry.stamp.level.id) {
++        @let level = entry.stamp.level;
++        <li class="flex items-center gap-3 py-2.5 last:pb-0">
++          <f-skill-stamp
++            class="shrink-0"
++            [compact]="true"
++            [context]="entry.source"
++            [justification]="entry.justification"
++            [stamp]="entry.stamp"
++          ></f-skill-stamp>
++          <div class="flex min-w-0 flex-1 flex-wrap items-center gap-x-4 gap-y-1 text-sm">
++            <div class="min-w-0 grow basis-48">
++              <div class="font-semibold wrap-anywhere text-gray-900">{{ level.skillName }}</div>
++              <div class="text-gray-600">Level {{ level.rank }} · {{ entry.source }}</div>
++            </div>
++            <div
++              class="font-medium"
++              [class.text-blue-700]="entry.stamp.state === 'submitted'"
++              [class.text-gray-600]="entry.stamp.state === 'mapped'"
++              [class.text-green-800]="
++                entry.stamp.state === 'endorsed' || entry.stamp.state === 'verified'
++              "
++            >
++              {{ entry.label }}
++            </div>
++          </div>
++        </li>
++      }
++    </ul>
++  </mat-card>
++}
+diff --git a/src/app/projects/states/dashboard/directives/task-dashboard/directives/task-skills-card/task-skills-card.component.spec.ts b/src/app/projects/states/dashboard/directives/task-dashboard/directives/task-skills-card/task-skills-card.component.spec.ts
+new file mode 100644
+index 0000000..60382dd
+--- /dev/null
++++ b/src/app/projects/states/dashboard/directives/task-dashboard/directives/task-skills-card/task-skills-card.component.spec.ts
+@@ -0,0 +1,94 @@
++import {beforeEach, describe, expect, it, vi} from 'vitest';
++import {ComponentFixture, TestBed} from '@angular/core/testing';
++import {MatDialog} from '@angular/material/dialog';
++import {provideRouter} from '@angular/router';
++import {SkillEvidence, SkillLevel} from 'src/app/api/models/skills';
++import {TaskSkillsCardComponent} from './task-skills-card.component';
++
++describe('TaskSkillsCardComponent', () => {
++  let fixture: ComponentFixture<TaskSkillsCardComponent>;
++  const open = vi.fn();
++  const base = Object.assign(new SkillLevel(), {
++    id: 10,
++    skillId: 1,
++    skillName: 'Kite tuning',
++    skillCode: 'GLIDE',
++    name: 'Launch',
++    rank: 1,
++  });
++  const higher = Object.assign(new SkillEvidence(), base, {id: 11, name: 'Soar', rank: 3});
++  const claim = {
++    skill_level_id: higher.id,
++    justification: 'I tuned the bridle.',
++    verified_at: null,
++  };
++  const reviewed = '2026-08-12T11:30:00Z';
++
++  beforeEach(() => {
++    open.mockReset();
++    TestBed.configureTestingModule({
++      imports: [TaskSkillsCardComponent],
++      providers: [provideRouter([]), {provide: MatDialog, useValue: {open}}],
++    });
++    fixture = TestBed.createComponent(TaskSkillsCardComponent);
++    fixture.componentRef.setInput('projectId', 51);
++    fixture.componentRef.setInput('claims', []);
++  });
++
++  function render(skills: SkillLevel[], evidence: SkillEvidence[], status = 'ready_for_feedback') {
++    fixture.componentRef.setInput('progress', {skills, evidence, status});
++    fixture.detectChanges();
++    return fixture.nativeElement as HTMLElement;
++  }
++
++  it('hides the card when the task has no skills and clears it on a task switch', () => {
++    expect(render([base], []).querySelector('mat-card')).toBeTruthy();
++    expect(render([], []).querySelector('mat-card')).toBeNull();
++  });
++
++  it('changes one mapped level from grey to blue to green without duplicating it', () => {
++    const card = render([base], [], 'not_started');
++    expect(card.querySelector('.skill-evidence-stamp--mapped')).toBeTruthy();
++    expect(card.textContent).toContain('Available');
++    expect(card.querySelector('a')?.getAttribute('href')).toBe('/projects/51/skills');
++    const submitted = Object.assign(new SkillEvidence(), base);
++    render([base], [submitted]);
++    expect(card.querySelectorAll('li')).toHaveLength(1);
++    expect(card.querySelector('.skill-evidence-stamp--submitted')).toBeTruthy();
++    render([base], [Object.assign(new SkillEvidence(), base, {endorsedAt: reviewed})], 'complete');
++    expect(card.querySelector('.skill-evidence-stamp--endorsed')).toBeTruthy();
++    expect(card.textContent).toContain('Awarded');
++    expect(card.querySelector('[role="status"]')).toBeNull();
++  });
++
++  it('lists the higher claim below the task level and opens the student justification', () => {
++    fixture.componentRef.setInput('claims', [claim]);
++    const card = render([base], [higher]);
++    const rows = card.querySelectorAll('li');
++    expect(rows).toHaveLength(2);
++    expect(rows[0].textContent).toContain('Level 1 · Task level');
++    expect(rows[1].textContent).toContain('Level 3 · Your claim');
++    card.querySelector<HTMLButtonElement>('.skill-evidence-stamp--submitted')?.click();
++    expect(open.mock.calls[0][1].data.justification).toBe(claim.justification);
++    fixture.componentRef.setInput('claims', [{...claim, verified_at: reviewed}]);
++    fixture.detectChanges();
++    expect(card.textContent).toContain('Signed off');
++    expect(card.querySelector('.skill-evidence-stamp--endorsed')).toBeTruthy();
++  });
++
++  it('flags a missing award after batch completion until the requested level is endorsed', () => {
++    const awarded = Object.assign(new SkillEvidence(), base, {endorsedAt: reviewed});
++    fixture.componentRef.setInput('claims', [{...claim, verified_at: reviewed}]);
++    const card = render([base], [awarded, higher], 'complete');
++    expect(card.querySelector('[role="status"]')?.textContent).toContain('Ask your tutor');
++    expect(card.querySelectorAll('.skill-evidence-stamp--endorsed')).toHaveLength(1);
++    expect(card.querySelectorAll('.skill-evidence-stamp--submitted')).toHaveLength(1);
++    render(
++      [base],
++      [Object.assign(new SkillEvidence(), higher, {endorsedAt: reviewed})],
++      'complete',
++    );
++    expect(card.querySelector('[role="status"]')).toBeNull();
++    expect(card.textContent).not.toContain('Needs review');
++  });
++});
+diff --git a/src/app/projects/states/dashboard/directives/task-dashboard/directives/task-skills-card/task-skills-card.component.ts b/src/app/projects/states/dashboard/directives/task-dashboard/directives/task-skills-card/task-skills-card.component.ts
+new file mode 100644
+index 0000000..0500a5a
+--- /dev/null
++++ b/src/app/projects/states/dashboard/directives/task-dashboard/directives/task-skills-card/task-skills-card.component.ts
+@@ -0,0 +1,69 @@
++import {Component, computed, input} from '@angular/core';
++import {MatButtonModule} from '@angular/material/button';
++import {MatCardModule} from '@angular/material/card';
++import {MatIconModule} from '@angular/material/icon';
++import {RouterLink} from '@angular/router';
++import type {SkillOpportunity} from 'src/app/api/models/skills';
++import type {SubmittedSkillClaim} from 'src/app/api/models/task';
++import {SkillStamp, taskSkillStamps} from 'src/app/common/skill-overview/skill-overview';
++import {SkillStampComponent} from 'src/app/common/skill-overview/skill-stamp.component';
++
++const labels = {
++  mapped: 'Available',
++  submitted: 'Submitted',
++  verified: 'Signed off',
++  endorsed: 'Awarded',
++};
++
++function taskSkillEntry(
++  stamp: SkillStamp,
++  claim: SubmittedSkillClaim | undefined,
++  complete: boolean,
++) {
++  // Batch completion can leave even a previously signed claim without an award.
++  const needsReview = complete && !!claim && stamp.state === 'submitted';
++  const signedOff = claim?.verified_at && !needsReview && stamp.state === 'submitted';
++  const state: SkillStamp['state'] = signedOff ? 'verified' : stamp.state;
++  const label = needsReview ? 'Needs review' : labels[state];
++  const earlierMapping = !claim && stamp.earlierMapping;
++  return {
++    stamp: {
++      level: stamp.level,
++      state,
++      earlierMapping,
++      detail: signedOff
++        ? 'Your tutor signed off this claim. The task is still in progress.'
++        : label,
++    },
++    source: claim ? 'Your claim' : earlierMapping ? 'Previous task level' : 'Task level',
++    label,
++    needsReview,
++    justification: claim?.justification,
++  };
++}
++
++@Component({
++  selector: 'f-task-skills-card',
++  imports: [MatButtonModule, MatCardModule, MatIconModule, RouterLink, SkillStampComponent],
++  templateUrl: './task-skills-card.component.html',
++  host: {class: 'contents'},
++})
++export class TaskSkillsCardComponent {
++  readonly progress = input.required<SkillOpportunity>();
++  readonly claims = input.required<SubmittedSkillClaim[]>();
++  readonly projectId = input.required<number>();
++
++  readonly entries = computed(() => {
++    const progress = this.progress();
++    const claims = new Map(this.claims().map((claim) => [claim.skill_level_id, claim]));
++    return Array.from(taskSkillStamps(progress).values()).flatMap((stamps) =>
++      stamps
++        .sort((a, b) => a.level.rank - b.level.rank)
++        .map((stamp) =>
++          taskSkillEntry(stamp, claims.get(stamp.level.id), progress.status === 'complete'),
++        ),
++    );
++  });
++
++  readonly needsReview = computed(() => this.entries().some((entry) => entry.needsReview));
++}
+diff --git a/src/app/projects/states/dashboard/directives/task-dashboard/task-dashboard.component.html b/src/app/projects/states/dashboard/directives/task-dashboard/task-dashboard.component.html
+index 32fe9df..ba28967 100644
+--- a/src/app/projects/states/dashboard/directives/task-dashboard/task-dashboard.component.html
++++ b/src/app/projects/states/dashboard/directives/task-dashboard/task-dashboard.component.html
+@@ -93,6 +93,13 @@
+               [taskDef]="task.definition"
+               [unit]="task.unit"
+             ></f-task-description-card>
++            @if (task.skillProgress; as progress) {
++              <f-task-skills-card
++                [claims]="task.skillClaims"
++                [progress]="progress"
++                [projectId]="task.project.id"
++              ></f-task-skills-card>
++            }
+             <f-task-prerequisites-card
+               [task]="task"
+               [taskDefinition]="task.definition"
+diff --git a/src/app/projects/states/skills/project-skills.component.ts b/src/app/projects/states/skills/project-skills.component.ts
+index 5dcb0a5..d1a0997 100644
+--- a/src/app/projects/states/skills/project-skills.component.ts
++++ b/src/app/projects/states/skills/project-skills.component.ts
+@@ -6,9 +6,8 @@ import {CompetencyService} from 'src/app/api/services/competency.service';
+ import {
+   SkillColumn,
+   SkillRow,
+-  SkillStamp,
+-  addSkillStamp,
+   skillMeter,
++  taskSkillStamps,
+ } from 'src/app/common/skill-overview/skill-overview';
+ 
+ type SkillTask = ProjectSkillProgress['tasks'][number];
+@@ -109,30 +108,13 @@ export class ProjectSkillsComponent implements OnInit {
+ 
+   readonly rows = computed<SkillRow[]>(() =>
+     this.sortedTasks().map((task) => {
+-      const stamps: Map<number, SkillStamp[]> = new Map();
+-      const evidence = new Map(task.evidence.map((row) => [row.id, row]));
+-      for (const level of task.skills) {
+-        const row = evidence.get(level.id);
+-        addSkillStamp(stamps, {
+-          level,
+-          state: row?.endorsedAt ? 'endorsed' : row ? 'submitted' : 'mapped',
+-        });
+-        evidence.delete(level.id);
+-      }
+-      for (const level of evidence.values()) {
+-        addSkillStamp(stamps, {
+-          level,
+-          state: level.endorsedAt ? 'endorsed' : 'submitted',
+-          earlierMapping: true,
+-        });
+-      }
+       return {
+         id: task.taskDefinitionId,
+         label: task.abbreviation,
+         title: task.name,
+         link: ['/projects', this.projectId, 'dashboard', task.abbreviation],
+         task: this.projectTaskFor(task),
+-        stamps,
++        stamps: taskSkillStamps(task),
+       };
+     }),
+   );
+diff --git a/src/app/tasks/skill-claims/skill-claim-review.component.spec.ts b/src/app/tasks/skill-claims/skill-claim-review.component.spec.ts
+index 31f870c..c8c9b30 100644
+--- a/src/app/tasks/skill-claims/skill-claim-review.component.spec.ts
++++ b/src/app/tasks/skill-claims/skill-claim-review.component.spec.ts
+@@ -1,18 +1,14 @@
+-import {beforeEach, describe, expect, it, vi} from 'vitest';
+-import {ProviderToken} from '@angular/core';
++import {beforeAll, beforeEach, describe, expect, it, vi} from 'vitest';
+ import {ComponentFixture, TestBed} from '@angular/core/testing';
+ import {MatDialog} from '@angular/material/dialog';
+ import {EMPTY, of, throwError} from 'rxjs';
+ import {Task} from 'src/app/api/models/task';
+ import {CompetencyService} from 'src/app/api/services/competency.service';
+ import {TaskService} from 'src/app/api/services/task.service';
++import {setAppInjector} from 'src/app/app-injector';
+ import {AlertService} from 'src/app/common/services/alert.service';
+ import {SkillClaimReviewComponent} from './skill-claim-review.component';
+ 
+-vi.mock('src/app/app-injector', () => ({
+-  AppInjector: {get: (token: ProviderToken<unknown>) => TestBed.inject(token)},
+-}));
+-
+ describe('SkillClaimReviewComponent', () => {
+   let fixture: ComponentFixture<SkillClaimReviewComponent>;
+   let task: Task;
+@@ -21,6 +17,10 @@ describe('SkillClaimReviewComponent', () => {
+   const open = vi.fn();
+   const verifySkillClaims = vi.fn<CompetencyService['verifySkillClaims']>();
+ 
++  beforeAll(() => {
++    setAppInjector({get: TestBed.inject.bind(TestBed)});
++  });
++
+   beforeEach(() => {
+     vi.clearAllMocks();
+     TestBed.configureTestingModule({
+@@ -98,9 +98,24 @@ describe('SkillClaimReviewComponent', () => {
+     expect(task.needsSkillReview).toBe(false);
+   });
+ 
++  it('allows a tutor to award a previously signed claim after batch completion', async () => {
++    task.status = 'complete';
++    const signed = '2026-01-10T11:00:00Z';
++    const reviewed = '2026-01-12T11:00:00Z';
++    task.skillClaims[0].verified_at = signed;
++    task.skillClaims[0].endorsed_at = null;
++    expect(task.needsSkillReview).toBe(true);
++    verifySkillClaims.mockReturnValue(of(reviewed));
++    await fixture.componentInstance.review();
++    expect(verifySkillClaims).toHaveBeenCalledWith(12, 14, [21]);
++    expect(task.skillClaims[0].verified_at).toBe(signed);
++    expect(task.skillClaims[0].endorsed_at).toBe(reviewed);
++    expect(task.needsSkillReview).toBe(false);
++    expect(update).not.toHaveBeenCalled();
++  });
++
+   it('does not prompt for skills on a portfolio submission without files', async () => {
+-    vi.spyOn(task, 'canSelectSkills', 'get').mockReturnValue(true);
+-    vi.spyOn(task, 'requiresFileUpload').mockReturnValue(false);
++    task.definition.uploadRequirements = [];
+     await task.triggerTransition('assess_in_portfolio');
+     expect(open).not.toHaveBeenCalled();
+     expect(update).toHaveBeenCalledOnce();
+@@ -115,18 +130,18 @@ describe('SkillClaimReviewComponent', () => {
+     expect(show).toHaveBeenCalledWith('ready_for_feedback');
+   });
+ 
+-  it('resubmits a graded task without files or a previous grade in the student request', async () => {
+-    vi.spyOn(task, 'canSelectSkills', 'get').mockReturnValue(true);
+-    vi.spyOn(task, 'requiresFileUpload').mockReturnValue(false);
+-    task.status = 'complete';
+-    task.grade = 2;
+-    task.skillClaims[0].verified_at = '2026-01-01T12:00:00Z';
+-    const claims = [{skill_level_id: 32, justification: 'I tested the bridle.'}];
+-    open.mockReturnValue({afterClosed: () => of(claims)});
++  it('ignores an outdated skill selection flag when a task has no upload requirements', async () => {
++    task.definition.uploadRequirements = [];
++    task.definition.allowStudentSkillSelection = true;
++    task.status = 'working_on_it';
++    expect(task.canSelectSkills).toBe(false);
+     await task.triggerTransition('ready_for_feedback');
++    expect(open).not.toHaveBeenCalled();
+     expect(update).toHaveBeenCalledWith(
+       {projectId: 12, taskDefId: 14},
+-      expect.objectContaining({body: {trigger: 'ready_for_feedback', skill_claims: claims}}),
++      expect.objectContaining({
++        body: {trigger: 'ready_for_feedback', grade: task.grade, quality_pts: task.qualityPts},
++      }),
+     );
+   });
+ 
+diff --git a/src/app/tasks/skill-claims/skill-claim-review.component.ts b/src/app/tasks/skill-claims/skill-claim-review.component.ts
+index 9658a93..3b791eb 100644
+--- a/src/app/tasks/skill-claims/skill-claim-review.component.ts
++++ b/src/app/tasks/skill-claims/skill-claim-review.component.ts
+@@ -39,7 +39,7 @@ export class SkillClaimReviewComponent {
+         maxWidth: '95vw',
+         autoFocus: false,
+         data: {
+-          claims: task.skillClaims.filter((claim) => !claim.verified_at),
++          claims: task.skillClaims.filter((claim) => task.claimNeedsReview(claim)),
+           mappings,
+           taskName: task.definition.abbreviation + ' · ' + task.definition.name,
+         },
+@@ -52,7 +52,13 @@ export class SkillClaimReviewComponent {
+         this.competencies.verifySkillClaims(task.project.id, task.definition.id, ids),
+       );
+       task.skillClaims = task.skillClaims.map((claim) =>
+-        ids.includes(claim.id) ? {...claim, verified_at: verifiedAt} : claim,
++        ids.includes(claim.id)
++          ? {
++              ...claim,
++              verified_at: claim.verified_at ?? verifiedAt,
++              endorsed_at: task.status === 'complete' ? verifiedAt : claim.endorsed_at,
++            }
++          : claim,
+       );
+       this.alerts.success('Skills signed off. The task status is unchanged.');
+     } catch (error) {
+diff --git a/src/app/tasks/skill-claims/skill-claims-dialog.component.spec.ts b/src/app/tasks/skill-claims/skill-claims-dialog.component.spec.ts
+index f2659b9..ae9918f 100644
+--- a/src/app/tasks/skill-claims/skill-claims-dialog.component.spec.ts
++++ b/src/app/tasks/skill-claims/skill-claims-dialog.component.spec.ts
+@@ -45,18 +45,23 @@ describe('ReviewSkillClaimsDialogComponent', () => {
+     expect(text.match(/Additional skill/g)).toHaveLength(3);
+   });
+ 
+-  it('requires every claim to be checked before signing off', () => {
++  it('requires every claim to be checked before signing off', async () => {
+     const fixture = review([]);
+-    const button: HTMLButtonElement =
+-      fixture.nativeElement.querySelector('button[mat-flat-button]');
++    await fixture.whenStable();
++    const dialog = fixture.nativeElement as HTMLElement;
++    const button = dialog.querySelector<HTMLButtonElement>('button[mat-flat-button]');
++    const checkboxes = dialog.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
+     expect(button.textContent).toContain('Sign off skills');
+-    fixture.componentInstance.checked[1] = true;
+-    fixture.componentInstance.checked[2] = true;
++    expect(checkboxes).toHaveLength(3);
++    checkboxes[0].click();
++    checkboxes[1].click();
+     fixture.detectChanges();
+     expect(button.disabled).toBe(true);
+-    fixture.componentInstance.checked[3] = true;
+-    fixture.changeDetectorRef.markForCheck();
++    checkboxes[2].click();
+     fixture.detectChanges();
+     expect(button.disabled).toBe(false);
++    checkboxes[0].click();
++    fixture.detectChanges();
++    expect(button.disabled).toBe(true);
+   });
+ });
+diff --git a/src/app/tasks/skill-claims/skill-claims-dialog.component.ts b/src/app/tasks/skill-claims/skill-claims-dialog.component.ts
+index fd01a02..f8abe4b 100644
+--- a/src/app/tasks/skill-claims/skill-claims-dialog.component.ts
++++ b/src/app/tasks/skill-claims/skill-claims-dialog.component.ts
+@@ -4,16 +4,7 @@ import {MatButtonModule} from '@angular/material/button';
+ import {MatCheckboxModule} from '@angular/material/checkbox';
+ import {MAT_DIALOG_DATA, MatDialogModule} from '@angular/material/dialog';
+ import type {SkillLevel} from 'src/app/api/models/skills';
+-import type {SubmittedSkillClaim, Task} from 'src/app/api/models/task';
+-import {StudentSkillClaimsComponent} from './student-skill-claims.component';
+-
+-@Component({
+-  imports: [MatDialogModule, MatButtonModule, StudentSkillClaimsComponent],
+-  templateUrl: './submit-skill-claims-dialog.component.html',
+-})
+-export class SubmitSkillClaimsDialogComponent {
+-  readonly task = inject<Task>(MAT_DIALOG_DATA);
+-}
++import type {SubmittedSkillClaim} from 'src/app/api/models/task';
+ 
+ @Component({
+   imports: [FormsModule, MatDialogModule, MatButtonModule, MatCheckboxModule],
+diff --git a/src/app/tasks/skill-claims/submit-skill-claims-dialog.component.html b/src/app/tasks/skill-claims/submit-skill-claims-dialog.component.html
+deleted file mode 100644
+index 9733f1e..0000000
+--- a/src/app/tasks/skill-claims/submit-skill-claims-dialog.component.html
++++ /dev/null
+@@ -1,10 +0,0 @@
+-<h2 mat-dialog-title>Submit {{ task.definition.abbreviation }} · {{ task.definition.name }}</h2>
+-<mat-dialog-content>
+-  <f-student-skill-claims #editor [task]="task"></f-student-skill-claims>
+-</mat-dialog-content>
+-<mat-dialog-actions align="end">
+-  <button mat-button mat-dialog-close>Cancel</button>
+-  <button mat-flat-button [disabled]="!editor.valid" [mat-dialog-close]="editor.claims">
+-    Submit task
+-  </button>
+-</mat-dialog-actions>
+diff --git a/src/app/units/states/edit/directives/unit-tasks-editor/task-definition-editor/task-definition-skills.component.html b/src/app/units/states/edit/directives/unit-tasks-editor/task-definition-editor/task-definition-skills.component.html
+index 4348617..b9256f0 100644
+--- a/src/app/units/states/edit/directives/unit-tasks-editor/task-definition-editor/task-definition-skills.component.html
++++ b/src/app/units/states/edit/directives/unit-tasks-editor/task-definition-editor/task-definition-skills.component.html
+@@ -35,14 +35,20 @@
+   <f-setting-toggle
+     class="mt-3"
+     label="Allow students to add their own skills"
+-    [disabled]="!!taskDefinition.groupSet || taskDefinition.staffManagedTask"
++    [disabled]="
++      !!taskDefinition.groupSet ||
++      taskDefinition.staffManagedTask ||
++      !taskDefinition.uploadRequirements?.length
++    "
+     [(checked)]="taskDefinition.allowStudentSkillSelection"
+   >
+     @if (taskDefinition.groupSet || taskDefinition.staffManagedTask) {
+       Students can claim skills only on individual tasks they submit themselves.
++    } @else if (!taskDefinition.uploadRequirements?.length) {
++      Add at least one file upload requirement to let students select skills.
+     } @else {
+-      Students must justify each claim. Tutors verify claims before moving the task to Discuss or
+-      Complete. Save the task to apply this setting.
++      Students must justify each claim. Tutors review claims before marking individually. Batch
++      completion awards only the task's assigned skills. Save the task to apply this setting.
+     }
+   </f-setting-toggle>
+ } @else if (loadFailed) {
+diff --git a/src/app/units/states/edit/directives/unit-tasks-editor/task-definition-editor/task-definition-skills.component.spec.ts b/src/app/units/states/edit/directives/unit-tasks-editor/task-definition-editor/task-definition-skills.component.spec.ts
+index d009736..8d3843b 100644
+--- a/src/app/units/states/edit/directives/unit-tasks-editor/task-definition-editor/task-definition-skills.component.spec.ts
++++ b/src/app/units/states/edit/directives/unit-tasks-editor/task-definition-editor/task-definition-skills.component.spec.ts
+@@ -53,6 +53,7 @@ describe('TaskDefinitionSkillsComponent', () => {
+     const task = {
+       id: 1,
+       unit: {id: 42},
++      uploadRequirements: [{key: 'file0', name: 'Kite sketch', type: 'document'}],
+       allowStudentSkillSelection: false,
+       save: vi.fn(() => of({})),
+     };
+@@ -71,6 +72,16 @@ describe('TaskDefinitionSkillsComponent', () => {
+     expect(saveTaskMappings).not.toHaveBeenCalled();
+   });
+ 
++  it('requires an upload before students can select skills but keeps staff mappings editable', () => {
++    select(1);
++    const toggle: HTMLButtonElement = fixture.nativeElement.querySelector(
++      'f-setting-toggle [role="switch"]',
++    );
++    expect(toggle.disabled).toBe(true);
++    expect(fixture.nativeElement.textContent).toContain('Add at least one file upload requirement');
++    expect(fixture.nativeElement.querySelector('f-skill-level-picker')).toBeTruthy();
++  });
++
+   it('clears the picker while switching tasks and cancels stale loads', () => {
+     select(1);
+     expect(fixture.nativeElement.querySelector('f-skill-level-picker')).toBeTruthy();
+diff --git a/src/app/units/states/edit/directives/unit-tasks-editor/task-definition-editor/task-definition-upload/task-definition-upload.component.ts b/src/app/units/states/edit/directives/unit-tasks-editor/task-definition-editor/task-definition-upload/task-definition-upload.component.ts
+index dd6bfb3..51061cc 100644
+--- a/src/app/units/states/edit/directives/unit-tasks-editor/task-definition-editor/task-definition-upload/task-definition-upload.component.ts
++++ b/src/app/units/states/edit/directives/unit-tasks-editor/task-definition-editor/task-definition-upload/task-definition-upload.component.ts
+@@ -58,6 +58,9 @@ export class TaskDefinitionUploadComponent {
+     this.taskDefinition.uploadRequirements = this.taskDefinition.uploadRequirements.filter(
+       (anUpReq) => anUpReq !== upreq,
+     );
++    if (!this.taskDefinition.uploadRequirements.length) {
++      this.taskDefinition.allowStudentSkillSelection = false;
++    }
+     this.normalizeUploadRequirementKeys();
+   }
+ 
+diff --git a/src/app/units/states/tasks/inbox/directives/inbox-dashboard/inbox-dashboard.component.html b/src/app/units/states/tasks/inbox/directives/inbox-dashboard/inbox-dashboard.component.html
+index c17d3a9..be9066e 100644
+--- a/src/app/units/states/tasks/inbox/directives/inbox-dashboard/inbox-dashboard.component.html
++++ b/src/app/units/states/tasks/inbox/directives/inbox-dashboard/inbox-dashboard.component.html
+@@ -81,10 +81,10 @@
+           @for (claim of task.skillClaims; track claim.id) {
+             <div class="mt-2 text-sm">
+               <strong>{{ claim.code }} {{ claim.rank }} · {{ claim.name }}</strong>
+-              @if (claim.verified_at) {
+-                <span class="ml-2 font-medium text-green-800">Signed off</span>
+-              } @else {
++              @if (task.claimNeedsReview(claim)) {
+                 <span class="ml-2 font-medium text-indigo-800">Review required</span>
++              } @else {
++                <span class="ml-2 font-medium text-green-800">Signed off</span>
+               }
+               <p class="m-0 mt-1 wrap-anywhere whitespace-pre-wrap">{{ claim.justification }}</p>
+             </div>
