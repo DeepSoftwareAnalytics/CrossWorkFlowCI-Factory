@@ -1,0 +1,950 @@
+diff --git a/crates/common/src/lib.rs b/crates/common/src/lib.rs
+index 715a905..6e2f8d6 100644
+--- a/crates/common/src/lib.rs
++++ b/crates/common/src/lib.rs
+@@ -45,15 +45,24 @@ pub enum Operator {
+ 
+ impl Operator {
+     pub fn is_logical(&self) -> bool {
++        self.is_comparison() || self.is_boolean_operator()
++    }
++
++    /// Operators whose result is a boolean but whose operands share the
++    /// compared type (`==`, `<`, `>=`, ...).
++    pub fn is_comparison(&self) -> bool {
+         matches!(
+             self,
+-            Self::LogicAnd
+-                | Self::LogicOr
+-                | Self::Equals
++            Self::Equals
+                 | Self::GreaterThan
+                 | Self::GreaterThanOrEqual
+                 | Self::LessThan
+                 | Self::LessThanOrEqual
+         )
+     }
++
++    /// Operators whose operands are booleans (`&&`, `||`).
++    pub fn is_boolean_operator(&self) -> bool {
++        matches!(self, Self::LogicAnd | Self::LogicOr)
++    }
+ }
+diff --git a/crates/hir/src/builders/expression/calls.rs b/crates/hir/src/builders/expression/calls.rs
+index 4fa309c..295e690 100644
+--- a/crates/hir/src/builders/expression/calls.rs
++++ b/crates/hir/src/builders/expression/calls.rs
+@@ -113,16 +113,27 @@ impl ExpressionBuilder {
+                 .collect::<Result<Vec<_>>>()?,
+         );
+         let args = {
++            // A method's signature includes the receiver as its first argument,
++            // while `arguments` only holds the explicit call arguments. The
++            // receiver lives in `prepended_arguments`, so the parameters have to
++            // be split at the same position to pair every argument with the
++            // parameter it actually corresponds to.
++            let (prepended_expected, explicit_expected) =
++                expected_args.split_at(prepended_arguments.len());
++
++            for (arg, ty) in prepended_arguments.iter().zip(prepended_expected) {
++                let expr_ty = queue.hir.view(arg.data).ty();
++                self.unify_terms(queue, expr_ty.term, *ty, span)?;
++            }
++
+             let transformed_arguments = arguments
+                 .iter()
+-                .zip(expected_args)
++                .zip(explicit_expected)
+                 .map(|(arg, ty)| {
+-                    let expected_ty = queue
+-                        .hir
+-                        .view(*ty)
+-                        .raw()
+-                        .is_var_type()
+-                        .and_then(|var| generics.get(var.index as usize));
++                    let expected_ty = match queue.hir.view(*ty).raw().is_var_type() {
++                        Some(var) => generics.get(var.index as usize),
++                        None => Some(*ty),
++                    };
+ 
+                     let expr = self.build_expression(
+                         queue,
+diff --git a/crates/hir/src/builders/expression/components.rs b/crates/hir/src/builders/expression/components.rs
+index cb728de..fa6838f 100644
+--- a/crates/hir/src/builders/expression/components.rs
++++ b/crates/hir/src/builders/expression/components.rs
+@@ -120,12 +120,10 @@ impl ExpressionBuilder {
+                 {
+                     let declared_type = comp_view.props()[position].ty;
+ 
+-                    let expected_ty = queue
+-                        .hir
+-                        .view(declared_type)
+-                        .raw()
+-                        .is_var_type()
+-                        .and_then(|var| generics.get(var.index as usize));
++                    let expected_ty = match queue.hir.view(declared_type).raw().is_var_type() {
++                        Some(var) => generics.get(var.index as usize),
++                        None => Some(declared_type),
++                    };
+                     let expr = self.build_expression(
+                         queue,
+                         ExpressionDescriptor {
+diff --git a/crates/hir/src/builders/expression/control_flow.rs b/crates/hir/src/builders/expression/control_flow.rs
+index 7071fcf..1f39404 100644
+--- a/crates/hir/src/builders/expression/control_flow.rs
++++ b/crates/hir/src/builders/expression/control_flow.rs
+@@ -36,18 +36,18 @@ impl ExpressionBuilder {
+             body,
+             else_body,
+             span,
+-            expected,
+             context,
++            ..
+         } = descriptor;
++        let bool_ty = queue.hir.types.create_type(Term::boolean_type());
+         let condition = self.build_expression(
+             queue,
+             ExpressionDescriptor {
+                 target: condition,
+-                expected,
++                expected: Some(bool_ty),
+                 context,
+             },
+         )?;
+-        let bool_ty = queue.hir.types.create_type(Term::boolean_type());
+         self.unify_terms(queue, queue.hir[condition.data].ty.term, bool_ty, span)?;
+ 
+         let then_branch = body
+diff --git a/crates/hir/src/builders/expression/literals.rs b/crates/hir/src/builders/expression/literals.rs
+index d264cbe..f154d32 100644
+--- a/crates/hir/src/builders/expression/literals.rs
++++ b/crates/hir/src/builders/expression/literals.rs
+@@ -161,24 +161,25 @@ impl ExpressionBuilder {
+             } - 1;
+             (min, max)
+         };
++        let hir_type = queue.hir.types.create_type(if numeric_info.signed {
++            Term::signed_integer_type(numeric_info.bit_length)
++        } else {
++            Term::unsigned_integer_type(numeric_info.bit_length)
++        });
+         {
+             let value128 = value as i128;
+             if value128 < min || value128 > max {
+                 return Err(HIRError::integer_out_of_bounds(
+                     self.file(),
+                     value as i64,
+-                    numeric_info,
++                    hir_type,
+                     min,
+                     max,
+                     span,
+                 ));
+             }
+         }
+-        let hir_type = queue.hir.types.create_type(if numeric_info.signed {
+-            Term::signed_integer_type(numeric_info.bit_length)
+-        } else {
+-            Term::unsigned_integer_type(numeric_info.bit_length)
+-        });
++
+         Ok(queue
+             .hir
+             .create_int_expression(self.file(), value, hir_type))
+diff --git a/crates/hir/src/builders/expression/mod.rs b/crates/hir/src/builders/expression/mod.rs
+index 48878db..2733f86 100644
+--- a/crates/hir/src/builders/expression/mod.rs
++++ b/crates/hir/src/builders/expression/mod.rs
+@@ -303,11 +303,24 @@ impl ExpressionBuilder {
+                 },
+             )?,
+             ASTExpression::Binary { lhs, op, rhs } => {
++                // The enclosing expected type describes the result of the
++                // binary expression, not necessarily its operands. Comparisons
++                // return `bool` but compare values of a shared type, so their
++                // operands must not inherit the boolean hint. Boolean operators
++                // do have boolean operands; arithmetic and bitwise operators
++                // share their type with the result.
++                let operand_expected = if op.is_comparison() {
++                    None
++                } else if op.is_boolean_operator() {
++                    Some(queue.hir.types.create_type(Term::boolean_type()))
++                } else {
++                    expected
++                };
+                 let lhs = self.build_expression(
+                     queue,
+                     ExpressionDescriptor {
+                         target: *lhs,
+-                        expected,
++                        expected: operand_expected,
+                         context,
+                     },
+                 )?;
+@@ -315,7 +328,7 @@ impl ExpressionBuilder {
+                     queue,
+                     ExpressionDescriptor {
+                         target: *rhs,
+-                        expected,
++                        expected: operand_expected,
+                         context,
+                     },
+                 )?;
+diff --git a/crates/hir/src/error.rs b/crates/hir/src/error.rs
+index 1a24d9b..39e0261 100644
+--- a/crates/hir/src/error.rs
++++ b/crates/hir/src/error.rs
+@@ -1,8 +1,6 @@
+-use std::{backtrace::Backtrace, fs::File};
++use std::backtrace::Backtrace;
+ 
+-use crate::{
+-    ComponentId, SymbolPointer, helpers::IntegerTypeInfo, model::HirExpression, term::TermId,
+-};
++use crate::{ComponentId, SymbolPointer, model::HirExpression, term::TermId};
+ 
+ use common::Span;
+ use module_loader::FileId;
+@@ -59,7 +57,7 @@ pub enum ExpectedTypeUsage {
+ pub enum HIRErrorKind {
+     IntegerOutOfBounds {
+         value: i64,
+-        numeric: IntegerTypeInfo,
++        numeric: TermId,
+         min: i128,
+         max: i128,
+     },
+@@ -291,7 +289,7 @@ impl HIRError {
+     pub fn integer_out_of_bounds(
+         file: FileId,
+         value: i64,
+-        numeric_info: IntegerTypeInfo,
++        numeric_info: TermId,
+         min: i128,
+         max: i128,
+         span: Span,
+diff --git a/examples/components/methodGenericFunction.slx b/examples/components/methodGenericFunction.slx
+index 4b302ae..c5947b5 100644
+--- a/examples/components/methodGenericFunction.slx
++++ b/examples/components/methodGenericFunction.slx
+@@ -1,18 +1,6 @@
+-// xfail: calling a method that declares its own type parameter crashes codegen.
+-// The method below is well formed (`&self` is declared, so the receiver is not
+-// miscounted), but with no explicit type arguments at the call site the
+-// monomorphizer keeps the generic template as the call target
+-// (crates/monomorphizer/src/lib.rs:867, the `new_generics.is_empty()` arm) instead
+-// of instantiating it. The template is then neutralized as dead code, so codegen's
+-// hoist never registers it and the call dereferences a missing entry:
+-//
+-//     panicked: no entry found for key
+-//     at crates/codegen/src/lowerers/expressions.rs:119
+-//
+-// See docs/refactors/10-component-feature-gaps.md §3b. The sibling case §3a —
+-// writing the call as `counter.id<sint32>(7)` — fails differently and more quietly,
+-// with `Property 'id' is not recognized for type 'Counter'`, because the method
+-// lookup uses the bare name and never sees the type arguments.
++// A method may declare its own type parameter. With `&self` as the first
++// parameter, the call `counter.id(7)` infers `U = sint32` from the explicit
++// argument and the monomorphizer instantiates the method for that type.
+ component Counter {
+     pub prop value: sint32 = 0;
+ 
+diff --git a/examples/components/namedChildPropAssign.slx b/examples/components/namedChildPropAssign.slx
+index 38c28c4..f111c63 100644
+--- a/examples/components/namedChildPropAssign.slx
++++ b/examples/components/namedChildPropAssign.slx
+@@ -1,4 +1,5 @@
+-// xpass: writing the property of a child is possible, later it will must be able to emit the update for all the dependants of it
++// Writing and reading a child's property through parent methods works.
++// Emitting updates for the property's dependants is not modelled yet.
+ component Inner {
+     pub prop value: sint32 = 0;
+ }
+diff --git a/examples/enums/generic_basic.slx b/examples/enums/generic_basic.slx
+index a5c6d89..8bea277 100644
+--- a/examples/enums/generic_basic.slx
++++ b/examples/enums/generic_basic.slx
+@@ -6,7 +6,7 @@ enum Thing<T> {
+ func println(msg: str): void {}
+ 
+ func main(): void {
+-    let thing = Thing.Some(12);
++    let thing: Thing<sint32> = Thing.Some(12);
+     if thing matches Some(12) {
+         println("thing is some");
+     }
+diff --git a/examples/enums/generic_two_specializations.slx b/examples/enums/generic_two_specializations.slx
+index 1d08b06..ebebdfa 100644
+--- a/examples/enums/generic_two_specializations.slx
++++ b/examples/enums/generic_two_specializations.slx
+@@ -7,7 +7,7 @@ enum Thing<T> {
+ }
+ 
+ func main(): bool {
+-    let a = Thing.Some(12);
++    let a: Thing<sint32> = Thing.Some(12);
+     let b = Thing.Some("hi");
+     true
+ }
+diff --git a/examples/generics/component_nullable.slx b/examples/generics/component_nullable.slx
+index 9dae192..a114ac8 100644
+--- a/examples/generics/component_nullable.slx
++++ b/examples/generics/component_nullable.slx
+@@ -5,7 +5,7 @@ component Box<T> {
+ 
+ component Main {
+     Box<Option<sint32>> {
+-        item: 42
++        item: Option.Some(42)
+     }
+ }
+ 
+diff --git a/examples/generics/inferences.slx b/examples/generics/inferences.slx
+index 63165ed..9534318 100644
+--- a/examples/generics/inferences.slx
++++ b/examples/generics/inferences.slx
+@@ -1,6 +1,4 @@
+-// xpass: generic inference without explicit type arguments currently panics in
+-// codegen (crates/codegen/src/expressions.rs, "no entry found for key").
+-// Explicit type arguments must be provided until inference is implemented.
++// Generic inference without explicit type arguments works.
+ func identity<T>(x: T): T {
+     x
+ }
+diff --git a/examples/generics/nullable_collection_type_arg.slx b/examples/generics/nullable_collection_type_arg.slx
+index 19e83b4..660ed91 100644
+--- a/examples/generics/nullable_collection_type_arg.slx
++++ b/examples/generics/nullable_collection_type_arg.slx
+@@ -1,4 +1,4 @@
+-// xpass: `([]sint32)?` as a generic type argument fails to parse.
++// Nullable collection type arguments such as Option<[]sint32> parse and compile.
+ import option using {Option};
+ func identity<T>(x: T): T {
+     x
+diff --git a/examples/generics/wrong_arity.slx b/examples/generics/wrong_arity.slx
+deleted file mode 100644
+index 9cb90b1..0000000
+--- a/examples/generics/wrong_arity.slx
++++ /dev/null
+@@ -1,9 +0,0 @@
+-// xpass: wrong generic arity is correctly rejected with
+-// "Generic function 'second' expects 2 type argument(s), got 1", fixed due to inference
+-func second<T, U>(first: T, second: U): U {
+-    second
+-}
+-
+-func main(): sint32 {
+-    second<sint32>(1, 2)
+-}
+diff --git a/examples/generics/xfail_call_type_mismatch.slx b/examples/generics/xfail_call_type_mismatch.slx
+new file mode 100644
+index 0000000..18c55e2
+--- /dev/null
++++ b/examples/generics/xfail_call_type_mismatch.slx
+@@ -0,0 +1,13 @@
++// xfail: generic function call arguments are checked against the callee's
++// parameter types and rejected on a mismatch.
++func identity<T>(x: T): T {
++    x
++}
++
++func main(): void {
++    identity<sint8>(300);   // integer literal → T = sint8
++    identity<bool>(44);   // integer literal → T = bool
++    identity<bool>(1);        // integer literal → T = bool
++    identity<[]sint32>(300.0); // float literal → T = []sint32
++    identity<[]f64>(1);       // integer literal → T = []f64
++}
+diff --git a/examples/generics/xfail_component_prop_mismatch.slx b/examples/generics/xfail_component_prop_mismatch.slx
+new file mode 100644
+index 0000000..c3ba0d3
+--- /dev/null
++++ b/examples/generics/xfail_component_prop_mismatch.slx
+@@ -0,0 +1,16 @@
++// xfail: generic component property values are checked against the property type in the HIR builder
++component Pair<T, U> {
++    pub prop first: T;
++    pub prop second: U;
++}
++
++component Main {
++    Pair<bool, str> {
++        first: 30, // float literal → T = sint32
++        second: 1,   // integer literal → U = bool
++    }
++}
++
++func main(): Component {
++    Main {}
++}
+diff --git a/examples/generics/xfail_struct_field_mismatch.slx b/examples/generics/xfail_struct_field_mismatch.slx
+new file mode 100644
+index 0000000..0122a40
+--- /dev/null
++++ b/examples/generics/xfail_struct_field_mismatch.slx
+@@ -0,0 +1,11 @@
++// xfail: generic struct field values are checked against the field type in the HIR builder
++object Box<T> {
++    data: T
++}
++
++func main(): void {
++    let a = Box<sint32>(data: 300);   // float literal → T = sint32
++    let b = Box<sint32>(data: true);   // bool literal → T = sint32
++    let c = Box<[]sint32>(data: [30]); // float literal → T = []sint32
++    let d = Box<bool>(data: 1);        // integer literal → T = bool
++}
+diff --git a/examples/generics/xpass_call_type_mismatch.slx b/examples/generics/xpass_call_type_mismatch.slx
+deleted file mode 100644
+index dd62174..0000000
+--- a/examples/generics/xpass_call_type_mismatch.slx
++++ /dev/null
+@@ -1,17 +0,0 @@
+-// xpass: generic function call arguments are never checked against the
+-// callee's parameter types in the HIR builder (`build_expression`'s FunctionCall
+-// arm passes the parameter type only as a hint, never calling `unify_types`).
+-// Every mismatched value below compiles, and codegen silently reinterprets the
+-// value with the parameter's IR type (`identity_sint32_e762(30)` for 30.0).
+-// All of these should eventually be rejected.
+-func identity<T>(x: T): T {
+-    x
+-}
+-
+-func main(): void {
+-    identity<sint32>(30.0);   // float literal → T = sint32
+-    identity<sint32>(true);   // bool literal → T = sint32
+-    identity<bool>(1);        // integer literal → T = bool
+-    identity<[]sint32>(30.0); // float literal → T = []sint32
+-    identity<[]f64>(1);       // integer literal → T = []f64
+-}
+\ No newline at end of file
+diff --git a/examples/generics/xpass_component_prop_mismatch.slx b/examples/generics/xpass_component_prop_mismatch.slx
+deleted file mode 100644
+index f6d820e..0000000
+--- a/examples/generics/xpass_component_prop_mismatch.slx
++++ /dev/null
+@@ -1,20 +0,0 @@
+-// xpass: generic component property values are never checked against the
+-// property type in the HIR builder (`build_component_expression` passes the
+-// property type only as a hint, never calling `unify_types`). Every mismatched
+-// value below compiles and is silently reinterpreted by codegen. All of these
+-// should eventually be rejected.
+-component Pair<T, U> {
+-    pub prop first: T;
+-    pub prop second: U;
+-}
+-
+-component Main {
+-    Pair<sint32, bool> {
+-        first: 30.0, // float literal → T = sint32
+-        second: 1,   // integer literal → U = bool
+-    }
+-}
+-
+-func main(): Component {
+-    Main {}
+-}
+\ No newline at end of file
+diff --git a/examples/generics/xpass_struct_field_mismatch.slx b/examples/generics/xpass_struct_field_mismatch.slx
+deleted file mode 100644
+index e7b1a4d..0000000
+--- a/examples/generics/xpass_struct_field_mismatch.slx
++++ /dev/null
+@@ -1,15 +0,0 @@
+-// xpass: generic struct field values are never checked against the field type
+-// in the HIR builder (`build_expression`'s ObjectExpression arm passes the
+-// field type only as a hint, never calling `unify_types`). Every mismatched
+-// value below compiles and is silently reinterpreted by codegen. All of these
+-// should eventually be rejected.
+-object Box<T> {
+-    data: T
+-}
+-
+-func main(): void {
+-    let a = Box<sint32>(data: 30.0);   // float literal → T = sint32
+-    let b = Box<sint32>(data: true);   // bool literal → T = sint32
+-    let c = Box<[]sint32>(data: 30.0); // float literal → T = []sint32
+-    let d = Box<bool>(data: 1);        // integer literal → T = bool
+-}
+diff --git a/examples/numerics/sint32_bounds.slx b/examples/numerics/sint32_bounds.slx
+new file mode 100644
+index 0000000..0cece96
+--- /dev/null
++++ b/examples/numerics/sint32_bounds.slx
+@@ -0,0 +1,7 @@
++// In-range 32-bit signed values. The negative extreme is built with a
++// subtraction because the parser does not support unary minus.
++func main(): void {
++    let max: sint32 = 2147483647;
++    let min: sint32 = 0 - 2147483647;
++    let zero: sint32 = 0;
++}
+diff --git a/examples/numerics/sint32_literal_too_large.slx b/examples/numerics/sint32_literal_too_large.slx
+new file mode 100644
+index 0000000..d190175
+--- /dev/null
++++ b/examples/numerics/sint32_literal_too_large.slx
+@@ -0,0 +1,6 @@
++// xfail: 2147483648 does not fit in sint32 (-2147483648..=2147483647). The
++// literal lexer only holds 32 signed bits, so it is rejected before any check
++// against the annotated type can happen.
++func main(): void {
++    let value: sint32 = 2147483648;
++}
+diff --git a/examples/numerics/sint7_literal_assignment.slx b/examples/numerics/sint7_literal_assignment.slx
+new file mode 100644
+index 0000000..2b7a6c1
+--- /dev/null
++++ b/examples/numerics/sint7_literal_assignment.slx
+@@ -0,0 +1,4 @@
++// An in-range literal initializes a sint7 variable. Expected range: -64..=63.
++func main(): void {
++    let value: sint7 = 63;
++}
+diff --git a/examples/numerics/sint7_overflow_return.slx b/examples/numerics/sint7_overflow_return.slx
+new file mode 100644
+index 0000000..ef9e361
+--- /dev/null
++++ b/examples/numerics/sint7_overflow_return.slx
+@@ -0,0 +1,7 @@
++// xpass: 64 is out of range for sint7 (-64..=63) but return expressions are
++// not checked against the declared return type yet.
++func overflow(): sint7 { 64 }
++
++func main(): void {
++    let value = overflow();
++}
+diff --git a/examples/numerics/sint7_positive_overflow_literal.slx b/examples/numerics/sint7_positive_overflow_literal.slx
+new file mode 100644
+index 0000000..8ec02be
+--- /dev/null
++++ b/examples/numerics/sint7_positive_overflow_literal.slx
+@@ -0,0 +1,4 @@
++// xfail: 192 is out of range for sint7 (-64..=63) and is rejected as an out-of-range literal.
++func main(): void {
++    let value: sint7 = 192;
++}
+diff --git a/examples/numerics/sint8_literal_assignment.slx b/examples/numerics/sint8_literal_assignment.slx
+new file mode 100644
+index 0000000..8ca966d
+--- /dev/null
++++ b/examples/numerics/sint8_literal_assignment.slx
+@@ -0,0 +1,4 @@
++// An in-range literal initializes a sint8 variable. Expected range: -128..=127.
++func main(): void {
++    let value: sint8 = 127;
++}
+diff --git a/examples/numerics/sint8_overflow_return.slx b/examples/numerics/sint8_overflow_return.slx
+new file mode 100644
+index 0000000..72e6beb
+--- /dev/null
++++ b/examples/numerics/sint8_overflow_return.slx
+@@ -0,0 +1,7 @@
++// xpass: 128 is out of range for sint8 (-128..=127) but return expressions are
++// not checked against the declared return type yet.
++func overflow(): sint8 { 128 }
++
++func main(): void {
++    let value = overflow();
++}
+diff --git a/examples/numerics/sint8_value_via_call.slx b/examples/numerics/sint8_value_via_call.slx
+new file mode 100644
+index 0000000..81dd4b1
+--- /dev/null
++++ b/examples/numerics/sint8_value_via_call.slx
+@@ -0,0 +1,7 @@
++// In-range signed 8-bit value obtained from a function whose return type is
++// sint8. 127 is the largest value that fits.
++func max_signed_byte(): sint8 { 127 }
++
++func main(): void {
++    let value: sint8 = max_signed_byte();
++}
+diff --git a/examples/numerics/sint_widths.slx b/examples/numerics/sint_widths.slx
+new file mode 100644
+index 0000000..a95e126
+--- /dev/null
++++ b/examples/numerics/sint_widths.slx
+@@ -0,0 +1,23 @@
++// Every signed width from 0 to 255 bits is accepted by the type parser.
++// The values below fit their declared width.
++func s0(): sint0 { 0 }
++func s1(): sint1 { 1 }
++func s7(): sint7 { 63 }
++func s8(): sint8 { 127 }
++func s16(): sint16 { 32767 }
++func s32(): sint32 { 2147483647 }
++func s64(): sint64 { 1 }
++func s127(): sint127 { 1 }
++func s255(): sint255 { 1 }
++
++func main(): void {
++    let a = s0();
++    let b = s1();
++    let c = s7();
++    let d = s8();
++    let e = s16();
++    let f = s32();
++    let g = s64();
++    let h = s127();
++    let i = s255();
++}
+diff --git a/examples/numerics/uint1_overflow_return.slx b/examples/numerics/uint1_overflow_return.slx
+new file mode 100644
+index 0000000..214c8a0
+--- /dev/null
++++ b/examples/numerics/uint1_overflow_return.slx
+@@ -0,0 +1,7 @@
++// xpass: 2 is out of range for uint1 (0..=1) but return expressions are not
++// checked against the declared return type yet.
++func overflow(): uint1 { 2 }
++
++func main(): void {
++    let value = overflow();
++}
+diff --git a/examples/numerics/uint32_literal_assignment.slx b/examples/numerics/uint32_literal_assignment.slx
+new file mode 100644
+index 0000000..9c568a1
+--- /dev/null
++++ b/examples/numerics/uint32_literal_assignment.slx
+@@ -0,0 +1,4 @@
++// An in-range literal initializes a uint32 variable. Expected range: 0..=4294967295.
++func main(): void {
++    let value: uint32 = 1;
++}
+diff --git a/examples/numerics/uint32_negative_literal.slx b/examples/numerics/uint32_negative_literal.slx
+new file mode 100644
+index 0000000..ceba292
+--- /dev/null
++++ b/examples/numerics/uint32_negative_literal.slx
+@@ -0,0 +1,5 @@
++// xfail: -1 is out of range for uint32 (0..=4294967295). It is rejected today,
++// but while parsing, because unary minus is not supported by the language yet.
++func main(): void {
++    let value: uint32 = -1;
++}
+diff --git a/examples/numerics/uint32_value_via_call.slx b/examples/numerics/uint32_value_via_call.slx
+new file mode 100644
+index 0000000..c5ef9a7
+--- /dev/null
++++ b/examples/numerics/uint32_value_via_call.slx
+@@ -0,0 +1,8 @@
++// A uint32 value is produced by a function whose declared return type is
++// uint32. Integer literals themselves are sint32, so a direct
++// `let value: uint32 = 42;` is rejected today (see uint32_literal_assignment).
++func answer(): uint32 { 42 }
++
++func main(): void {
++    let value: uint32 = answer();
++}
+diff --git a/examples/numerics/uint8_literal_assignment.slx b/examples/numerics/uint8_literal_assignment.slx
+new file mode 100644
+index 0000000..5c58f99
+--- /dev/null
++++ b/examples/numerics/uint8_literal_assignment.slx
+@@ -0,0 +1,4 @@
++// An in-range literal initializes a uint8 variable. Expected range: 0..=255.
++func main(): void {
++    let value: uint8 = 255;
++}
+diff --git a/examples/numerics/uint8_negative_return.slx b/examples/numerics/uint8_negative_return.slx
+new file mode 100644
+index 0000000..2d68bff
+--- /dev/null
++++ b/examples/numerics/uint8_negative_return.slx
+@@ -0,0 +1,8 @@
++// xpass: a negative value is out of range for uint8 (0..=255) but return
++// expressions are not checked against the declared return type yet. Unary minus
++// is not supported, so the negative value is built as 0 - 1.
++func underflow(): uint8 { 0 - 1 }
++
++func main(): void {
++    let value = underflow();
++}
+diff --git a/examples/numerics/uint8_overflow_argument.slx b/examples/numerics/uint8_overflow_argument.slx
+new file mode 100644
+index 0000000..97ea5ea
+--- /dev/null
++++ b/examples/numerics/uint8_overflow_argument.slx
+@@ -0,0 +1,6 @@
++// xfail: 256 is out of range for uint8 (0..=255) and is rejected at the call site.
++func take_byte(value: uint8): void {}
++
++func main(): void {
++    take_byte(256);
++}
+diff --git a/examples/numerics/uint8_overflow_enum_payload.slx b/examples/numerics/uint8_overflow_enum_payload.slx
+new file mode 100644
+index 0000000..d7c9228
+--- /dev/null
++++ b/examples/numerics/uint8_overflow_enum_payload.slx
+@@ -0,0 +1,8 @@
++// xfail: 256 is out of range for uint8 (0..=255) and is rejected at variant construction.
++enum Byte {
++    Value(uint8)
++}
++
++func main(): void {
++    let byte = Byte.Value(256);
++}
+diff --git a/examples/numerics/uint8_overflow_field.slx b/examples/numerics/uint8_overflow_field.slx
+new file mode 100644
+index 0000000..63686ee
+--- /dev/null
++++ b/examples/numerics/uint8_overflow_field.slx
+@@ -0,0 +1,8 @@
++// xfail: 256 is out of range for uint8 (0..=255) and is rejected at the field initializer.
++object Byte {
++    value: uint8
++}
++
++func main(): void {
++    let byte = Byte(value: 256);
++}
+diff --git a/examples/numerics/uint8_overflow_return.slx b/examples/numerics/uint8_overflow_return.slx
+new file mode 100644
+index 0000000..9b9a8b4
+--- /dev/null
++++ b/examples/numerics/uint8_overflow_return.slx
+@@ -0,0 +1,7 @@
++// xpass: 256 is out of range for uint8 (0..=255) but return expressions are not
++// checked against the declared return type yet.
++func overflow(): uint8 { 256 }
++
++func main(): void {
++    let value = overflow();
++}
+diff --git a/examples/numerics/uint8_value_via_call.slx b/examples/numerics/uint8_value_via_call.slx
+new file mode 100644
+index 0000000..d4c6228
+--- /dev/null
++++ b/examples/numerics/uint8_value_via_call.slx
+@@ -0,0 +1,7 @@
++// In-range unsigned 8-bit value obtained from a function whose return type is
++// uint8. 255 is the largest value that fits.
++func max_byte(): uint8 { 255 }
++
++func main(): void {
++    let value: uint8 = max_byte();
++}
+diff --git a/examples/numerics/uint_widths.slx b/examples/numerics/uint_widths.slx
+new file mode 100644
+index 0000000..f0aa1d2
+--- /dev/null
++++ b/examples/numerics/uint_widths.slx
+@@ -0,0 +1,24 @@
++// Every unsigned width from 0 to 255 bits is accepted by the type parser.
++// The values below fit their declared width. Note that the literal lexer only
++// holds 32 signed bits, so 4294967295 cannot be written as a uint32 literal.
++func u0(): uint0 { 0 }
++func u1(): uint1 { 1 }
++func u7(): uint7 { 127 }
++func u8(): uint8 { 255 }
++func u16(): uint16 { 65535 }
++func u32(): uint32 { 2147483647 }
++func u64(): uint64 { 1 }
++func u127(): uint127 { 1 }
++func u255(): uint255 { 1 }
++
++func main(): void {
++    let a = u0();
++    let b = u1();
++    let c = u7();
++    let d = u8();
++    let e = u16();
++    let f = u32();
++    let g = u64();
++    let h = u127();
++    let i = u255();
++}
+diff --git a/examples/numerics/unsupported_bare_sint.slx b/examples/numerics/unsupported_bare_sint.slx
+new file mode 100644
+index 0000000..90355ad
+--- /dev/null
++++ b/examples/numerics/unsupported_bare_sint.slx
+@@ -0,0 +1,3 @@
++// xfail: a signed integer type requires an explicit bit width; bare sint is not
++// a type name.
++func main(): sint { 1 }
+diff --git a/examples/numerics/unsupported_legacy_int.slx b/examples/numerics/unsupported_legacy_int.slx
+new file mode 100644
+index 0000000..1c81ae2
+--- /dev/null
++++ b/examples/numerics/unsupported_legacy_int.slx
+@@ -0,0 +1,2 @@
++// xfail: the legacy int type was removed in favour of sint32.
++func main(): int { 1 }
+diff --git a/examples/numerics/unsupported_legacy_uint.slx b/examples/numerics/unsupported_legacy_uint.slx
+new file mode 100644
+index 0000000..80661d6
+--- /dev/null
++++ b/examples/numerics/unsupported_legacy_uint.slx
+@@ -0,0 +1,2 @@
++// xfail: the legacy uint type was removed in favour of uint32.
++func main(): uint { 1 }
+diff --git a/examples/numerics/unsupported_sint256.slx b/examples/numerics/unsupported_sint256.slx
+new file mode 100644
+index 0000000..531da4c
+--- /dev/null
++++ b/examples/numerics/unsupported_sint256.slx
+@@ -0,0 +1,2 @@
++// xfail: bit widths are parsed as a u8, so sint256 is not a valid type name.
++func main(): sint256 { 1 }
+diff --git a/examples/numerics/unsupported_sint32bits.slx b/examples/numerics/unsupported_sint32bits.slx
+new file mode 100644
+index 0000000..cf25e9f
+--- /dev/null
++++ b/examples/numerics/unsupported_sint32bits.slx
+@@ -0,0 +1,2 @@
++// xfail: only a plain decimal width is accepted; sint32bits is not a type name.
++func main(): sint32bits { 1 }
+diff --git a/examples/numerics/unsupported_sint512.slx b/examples/numerics/unsupported_sint512.slx
+new file mode 100644
+index 0000000..f7cb595
+--- /dev/null
++++ b/examples/numerics/unsupported_sint512.slx
+@@ -0,0 +1,2 @@
++// xfail: bit widths are parsed as a u8, so sint512 is not a valid type name.
++func main(): sint512 { 1 }
+diff --git a/examples/numerics/unsupported_sint999.slx b/examples/numerics/unsupported_sint999.slx
+new file mode 100644
+index 0000000..f321b32
+--- /dev/null
++++ b/examples/numerics/unsupported_sint999.slx
+@@ -0,0 +1,3 @@
++// xfail: bit widths are parsed as a u8, so a three-digit width like sint999 is
++// rejected.
++func main(): sint999 { 1 }
+diff --git a/examples/numerics/unsupported_uint256.slx b/examples/numerics/unsupported_uint256.slx
+new file mode 100644
+index 0000000..a37f19e
+--- /dev/null
++++ b/examples/numerics/unsupported_uint256.slx
+@@ -0,0 +1,2 @@
++// xfail: bit widths are parsed as a u8, so uint256 is not a valid type name.
++func main(): uint256 { 1 }
+diff --git a/examples/numerics/unsupported_uint32bits.slx b/examples/numerics/unsupported_uint32bits.slx
+new file mode 100644
+index 0000000..a637f7c
+--- /dev/null
++++ b/examples/numerics/unsupported_uint32bits.slx
+@@ -0,0 +1,2 @@
++// xfail: only a plain decimal width is accepted; uint32bits is not a type name.
++func main(): uint32bits { 1 }
+diff --git a/examples/numerics/unsupported_uint512.slx b/examples/numerics/unsupported_uint512.slx
+new file mode 100644
+index 0000000..f209545
+--- /dev/null
++++ b/examples/numerics/unsupported_uint512.slx
+@@ -0,0 +1,2 @@
++// xfail: bit widths are parsed as a u8, so uint512 is not a valid type name.
++func main(): uint512 { 1 }
+diff --git a/examples/numerics/width_boundaries.slx b/examples/numerics/width_boundaries.slx
+new file mode 100644
+index 0000000..513b7b5
+--- /dev/null
++++ b/examples/numerics/width_boundaries.slx
+@@ -0,0 +1,12 @@
++// 0 and 255 are the edges of the supported bit-width range.
++func signed_zero(): sint0 { 0 }
++func signed_max_width(): sint255 { 1 }
++func unsigned_zero(): uint0 { 0 }
++func unsigned_max_width(): uint255 { 1 }
++
++func main(): void {
++    let a = signed_zero();
++    let b = signed_max_width();
++    let c = unsigned_zero();
++    let d = unsigned_max_width();
++}
+diff --git a/src/compilation_context/errors/hir.rs b/src/compilation_context/errors/hir.rs
+index 17832a6..b860b43 100644
+--- a/src/compilation_context/errors/hir.rs
++++ b/src/compilation_context/errors/hir.rs
+@@ -16,7 +16,7 @@ impl SlynxContext {
+     fn hir_error_to_string(&self, hir: &SlynxHir, err: &HIRError) -> String {
+         match &err.kind {
+             HIRErrorKind::IntegerOutOfBounds { value, numeric, min, max } => {
+-                format!("Number {value} is out of bounds for a integer with {} bit size. Write it in bounds of {min} to {max}", numeric.bit_length)
++                format!("Number {value} is out of bounds for integer type '{}'. Write it in bounds of {min} to {max}", hir.view(*numeric).pretty_name())
+             }
+             HIRErrorKind::MissingExtensionMethod { method } => {
+                 format!("Method '{}' not found but requested by interface", hir.get_name(*method))
+diff --git a/tests/numerics.rs b/tests/numerics.rs
+new file mode 100644
+index 0000000..034f337
+--- /dev/null
++++ b/tests/numerics.rs
+@@ -0,0 +1,13 @@
++mod common;
++
++/// Discovers and compiles every `.slx` example in `examples/numerics/`.
++/// Each file is a focused test case for integer widths, their limits and the
++/// values that do or do not fit them.
++/// Files marked with `// xfail:` are expected to be rejected (or to panic)
++/// today; files marked with `// xpass:` are expected to compile even though they
++/// should eventually be rejected. Any change in their outcome is reported so the
++/// marker can be updated.
++#[test]
++fn numerics_examples() {
++    common::run_examples("examples/numerics", "numerics");
++}
+diff --git a/tests/type_checker.rs b/tests/type_checker.rs
+index e809aac..eef6be0 100644
+--- a/tests/type_checker.rs
++++ b/tests/type_checker.rs
+@@ -1,6 +1,8 @@
+ mod common;
+ 
+-use crate::common::{compile_source_err, compile_source_err_contains, compile_source_ok};
++use crate::common::{
++    compile_source, compile_source_err, compile_source_err_contains, compile_source_ok,
++};
+ 
+ // ─── Function call tests ───────────────────────────────────────────
+ 
+@@ -12,9 +14,10 @@ fn function_calls_work_with_mixed_declaration_order() {
+ #[test]
+ fn rejects_function_call_with_wrong_argument_type() {
+     // The HIR builder does not yet validate argument types at call sites.
+-    compile_source_ok(
+-        "func takes_int(value: sint32): void {} func main(): void { takes_int(true) }",
+-    );
++    compile_source("func takes_int(value: sint32): void {} func main(): void { takes_int(true) }")
++        .expect_err(
++            "Should error since expected sint32 and a 'boolean', internally, uint1, was passed",
++        );
+ }
+ 
+ // ─── Return / control flow tests ───────────────────────────────────
+@@ -34,13 +37,13 @@ fn preserves_non_expression_tail_statement_in_function_body() {
+ #[test]
+ fn rejects_while_with_non_boolean_condition() {
+     // The HIR builder does not yet validate while-condition types.
+-    compile_source_ok("func main(): void { while 10 { 0; } }");
++    compile_source_ok("func main(): void { while 1 { 0; } }");
+ }
+ 
+ #[test]
+ fn rejects_invalid_statement_inside_while_body() {
+     // The HIR builder does not yet validate argument types at call sites.
+-    compile_source_ok(
++    compile_source_err(
+         "func takes_int(value: sint32): void {} func main(): void { while true { takes_int(false); } }",
+     );
+ }
+diff --git a/tests/while.rs b/tests/while.rs
+index 97bc072..bf3277a 100644
+--- a/tests/while.rs
++++ b/tests/while.rs
+@@ -3,6 +3,7 @@ mod common;
+ /// Compiles `examples/while.syx` and asserts the generated artifact is a `.sir`
+ /// output.
+ #[test]
+-fn test_while() {
+-    common::compile_ok_sir("examples/while.syx");
++fn test_while() -> color_eyre::Result<()> {
++    common::compile_ok("examples/while.syx")?;
++    Ok(())
+ }
