@@ -319,30 +319,36 @@ def run_cycle() -> None:
                 except subprocess.TimeoutExpired:
                     pass
 
-    # 3. Reclaim 5-gate-verified duplicate local tarballs in IMG_LOCAL
+    # 3. Reclaim 5-gate-verified local tarballs (0-wait) and >30m cap-skipped unreferenced tarballs
     removed_tars = 0
-    if IMG_LOCAL.is_dir() and done_tasks:
-        verified_tar_names: set[str] = set()
-        for tname in done_tasks:
-            sp = REPO / "harbor_tasks" / tname / "tests" / "verify_spec.json"
-            if sp.is_file():
-                try:
-                    rimg = json.loads(sp.read_text()).get("runner_image", "").strip()
-                    if rimg:
-                        verified_tar_names.add(rimg.replace("/", "_").replace(":", "_") + ".tar.gz")
-                except Exception:
-                    pass
-        for img_dir in {IMG_LOCAL, Path("/mnt/sdc/home/huangy956/cwci-images-staging")} if IS_205 else {IMG_LOCAL}:
-            if not img_dir.is_dir():
+    verified_tar_names: set[str] = set()
+    unarchived_pub_tars: set[str] = set()
+    ht_dir = REPO / "harbor_tasks"
+    if ht_dir.is_dir():
+        for sp in ht_dir.glob("*-gha/tests/verify_spec.json"):
+            try:
+                tname = sp.parent.parent.name
+                rimg = json.loads(sp.read_text()).get("runner_image", "").strip()
+                if rimg:
+                    tfile = rimg.replace("/", "_").replace(":", "_") + ".tar.gz"
+                    if tname in done_tasks:
+                        verified_tar_names.add(tfile)
+                    else:
+                        unarchived_pub_tars.add(tfile)
+            except Exception:
+                pass
+    for img_dir in ({IMG_LOCAL, Path("/mnt/sdc/home/huangy956/cwci-images-staging")} if IS_205 else {IMG_LOCAL}):
+        if not img_dir.is_dir():
+            continue
+        for fp in img_dir.iterdir():
+            if not fp.is_file() or not fp.name.endswith(".tar.gz"):
                 continue
-            for fp in img_dir.iterdir():
-                if not fp.is_file():
-                    continue
-                if fp.name in verified_tar_names:
-                    busy = subprocess.run(["pgrep", "-f", fp.name], capture_output=True).returncode == 0
-                    if not busy:
-                        fp.unlink(missing_ok=True)
-                        removed_tars += 1
+            is_stale_unreferenced = fp.name not in unarchived_pub_tars and (time.time() - fp.stat().st_mtime) > 1800
+            if fp.name in verified_tar_names or is_stale_unreferenced:
+                busy = subprocess.run(["pgrep", "-f", fp.name], capture_output=True).returncode == 0
+                if not busy:
+                    fp.unlink(missing_ok=True)
+                    removed_tars += 1
                 elif ".tmp" in fp.name and (time.time() - fp.stat().st_mtime) > 1800 and subprocess.run(["pgrep", "-f", fp.name], capture_output=True).returncode != 0:
                     fp.unlink(missing_ok=True)
                     removed_tars += 1
