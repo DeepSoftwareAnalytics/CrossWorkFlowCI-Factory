@@ -857,6 +857,9 @@ def api(endpoint, data=None, method=None, raw=False, missing=False, accept=None)
                 break
             error = f"HTTP {resp.status_code}: {resp.text[:300]}"
             if resp.status_code == 429 or (resp.status_code == 403 and re.search(r"rate limit|abuse detection", resp.text, re.I)):
+                if os.environ.get("HARDCI_GH_TOKENS_FILE") and n < 2:
+                    time.sleep(2.0 * (n + 1))
+                    continue
                 ra = resp.headers.get("retry-after", "")
                 delay = int(ra) if ra.isdigit() else 300
                 record_backoff(delay)
