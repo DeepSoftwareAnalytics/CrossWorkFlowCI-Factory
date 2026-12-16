@@ -1,0 +1,872 @@
+diff --git a/.github/workflows/gateway-coverage.yml b/.github/workflows/gateway-coverage.yml
+new file mode 100644
+index 0000000..9c013ae
+--- /dev/null
++++ b/.github/workflows/gateway-coverage.yml
+@@ -0,0 +1,36 @@
++name: Gateway coverage
++
++# Weekly: can the gateway still hold every product model from its live card (#2432)?
++# Fails on a gap model-gateway.md does not list, or a card that moved from the recorded fixture.
++# Needs the MODELSCHEMAS_API_KEY repository secret (anonymous is 60 requests an hour).
++on:
++  schedule:
++    - cron: '17 3 * * 1'
++  workflow_dispatch:
++
++permissions:
++  contents: read
++
++jobs:
++  coverage:
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
++        with:
++          persist-credentials: false
++
++      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
++        with:
++          bun-version: 1.3.14
++
++      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
++        with:
++          node-version: 26
++
++      - name: Install dependencies
++        run: bun install --frozen-lockfile
++
++      - name: Check coverage against live modelschemas
++        env:
++          MODELSCHEMAS_API_KEY: ${{ secrets.MODELSCHEMAS_API_KEY }}
++        run: bun scripts/check-gateway-coverage.ts --drift
+diff --git a/docs/architecture/model-gateway.md b/docs/architecture/model-gateway.md
+index 0e18cfb..335753d 100644
+--- a/docs/architecture/model-gateway.md
++++ b/docs/architecture/model-gateway.md
+@@ -204,12 +204,17 @@ Not served, and why:
+ 
+ ### Product models that cannot be held (#2432)
+ 
+-`bun scripts/check-gateway-coverage.ts` prices a typical request for every
+-model the product uses (`productGatewayModels()`) against its card; `--json`
+-prints `{ provider, id, holdable, reason }` for each, and `--recorded` reads
++`bun scripts/check-gateway-coverage.ts` prices two bodies for every model the
++product uses (`productGatewayModels()`) against its card: a typical request
++(the card's own example) and, where a builder is wired
++(`coverage-bodies.ts`: fal stills and motion, native Grok video), the body
++the product sends. On the recording: 43 of 75 hold a typical request; 23 of
++57 hold the product's body. `--json` prints
++`{ provider, id, holdable, reason, product, productReason }` for each, and
++`--recorded` reads
+ `src/gateway/server/coverage.fixture.json` (recorded 2026-11-26) with no
+ network. `coverage.test.ts` fails when a gap is not listed here with its
+-upstream issue or `not yet filed`. Each stays refused until its card is
++upstream issue. Each stays refused until its card is
+ fixed upstream; no local estimate, sibling price or guess stands in.
+ 
+ - `fal/fal-ai/flux-2`, `fal/fal-ai/flux-2/flash`, `fal/fal-ai/flux-2/turbo`,
+@@ -238,21 +243,33 @@ fixed upstream; no local estimate, sibling price or guess stands in.
+ - `byteplus/dreamina-seedance-2-0-260128`,
+   `byteplus/dreamina-seedance-2-5-260628`,
+   `byteplus/dreamina-seedance-2-0-mini-260615`: `input_video` has no
+-  estimate. not yet filed (#2435)
++  estimate. TanStack/schemas#764
+ - `fal/fal-ai/sync-lipsync/v3` (`minutes`), `gemini/gemini-omni-1.2-flash`
+-  (`input_tokens`): usage-only cards with no estimate. not yet filed (#2435)
++  (`input_tokens`): usage-only cards with no estimate. TanStack/schemas#765
+ 
+ Holdable on a typical request but refused when the product sends a field the
+-card types differently from the schema (not yet filed, #2435):
++card types differently from the schema (TanStack/schemas#766):
+ `fal/xai/grok-imagine-video/v1.5/image-to-video` (`image_url`),
+ `fal/fal-ai/kling-video/v3/pro/image-to-video` (`generate_audio`),
+ `fal/minimax/h3-max/image-to-video`, `fal/minimax/h3-max/text-to-video` and
+ `fal/minimax/h3-max/reference-to-video`
+ (`resolution` case). `grok/grok-imagine-video-1.5` holds on `duration` alone,
+-at the 480p rate (not yet filed, #2435). Outside the gateway's providers:
++at the 480p rate (TanStack/schemas#767). Text cards have no service-tier
++lever (TanStack/schemas#768). Outside the gateway's providers:
+ ElevenLabs (TanStack/schemas#756, TanStack/schemas#757) and the Grok image
+ edits endpoint (TanStack/schemas#758).
+ 
++Holdable on a typical request but refused on the product's body because the
++card lists fewer values than the schema accepts (TanStack/schemas#769):
++`fal/fal-ai/nano-banana-pro`, `fal/fal-ai/nano-banana-pro/edit` (`2K`),
++`fal/xai/grok-imagine-image/v2.0/text-to-image`,
++`fal/xai/grok-imagine-image/v2.0/edit`,
++`fal/xai/grok-imagine-image/quality/text-to-image`,
++`fal/xai/grok-imagine-image/quality/edit` (`2k`),
++`fal/bytedance/seedream/v5/pro/text-to-image`,
++`fal/bytedance/seedream/v5/pro/edit`, `fal/fal-ai/flux-2/flash/edit`
++(`image_size` presets).
++
+ - **A BytePlus endpoint with no driver.** `catalog.ts` serves only
+   `BYTEPLUS_ENDPOINTS`: Ark video tasks, Ark images and Seed Audio
+   (`tts/create`). Seed ASR returns text, so it is dropped.
+diff --git a/scripts/check-gateway-coverage.ts b/scripts/check-gateway-coverage.ts
+index cc18dc9..7fc4777 100644
+--- a/scripts/check-gateway-coverage.ts
++++ b/scripts/check-gateway-coverage.ts
+@@ -4,7 +4,12 @@
+  *   bun scripts/check-gateway-coverage.ts            # live modelschemas
+  *   bun scripts/check-gateway-coverage.ts --record   # live, and rewrite the recorded fixture
+  *   bun scripts/check-gateway-coverage.ts --recorded # the recorded fixture, no network
+- *   add --json for [{ provider, id, holdable, reason }] on stdout instead of the table
++ *   bun scripts/check-gateway-coverage.ts --drift    # live, and exit 1 where it differs from the fixture
++ *   add --json for [{ provider, id, holdable, reason, product }] on stdout instead of the table
++ *
++ * Two numbers: holdable on a typical request (the card's own example), and
++ * holdable on the body the product's own builder sends, where one is known
++ * (`product`: true, false, or null for no builder body).
+  *
+  * Two requests a model: set MODELSCHEMAS_API_KEY (anonymous is 60 an hour).
+  * Exits 1 when a gap is not listed in docs/architecture/model-gateway.md.
+@@ -12,9 +17,11 @@
+ import { readFileSync, writeFileSync } from 'node:fs';
+ import { resolve } from 'node:path';
+ import { productGatewayModels } from '@/gateway/product-models';
++import { productBodies } from '@/gateway/server/coverage-bodies';
+ import {
+   coverageGap,
+   modelCoverage,
++  productGap,
+   type RecordedModel,
+   recordedModelSchema,
+   unlistedGaps,
+@@ -68,15 +75,48 @@ const models = recorded
+ if (process.argv.includes('--record')) {
+   writeFileSync(FIXTURE, `${JSON.stringify(models, null, 2)}\n`);
+ }
++const drifted = process.argv.includes('--drift')
++  ? (() => {
++      const fixture = new Map(
++        z
++          .array(recordedModelSchema)
++          .parse(JSON.parse(readFileSync(FIXTURE, 'utf8')))
++          .map((m) => [`${m.provider}/${m.id}`, JSON.stringify(m)])
++      );
++      return models
++        .map((m) => `${m.provider}/${m.id}`)
++        .filter((key, i) => fixture.get(key) !== JSON.stringify(models[i]));
++    })()
++  : [];
++for (const key of drifted) {
++  console.error(`Differs from coverage.fixture.json (re-record): ${key}`);
++}
+ 
+-const coverages = models.map(modelCoverage);
++const bodies = productBodies();
++const coverages = models.map((m) =>
++  modelCoverage(m, bodies.get(`${m.provider}/${m.id}`))
++);
+ const gaps = coverages.filter((c) => coverageGap(c) !== null);
++const built = coverages.filter((c) => productGap(c) !== undefined);
++const builtHeld = built.filter((c) => productGap(c) === null);
++const summary = [
++  `${coverages.length - gaps.length}/${coverages.length} hold and charge a typical request.`,
++  `${builtHeld.length}/${built.length} hold and charge the product's own body (${coverages.length - built.length} have no builder body here).`,
++];
+ if (process.argv.includes('--json')) {
+   console.log(
+     JSON.stringify(
+       coverages.map((c) => {
+         const reason = coverageGap(c);
+-        return { provider: c.provider, id: c.id, holdable: !reason, reason };
++        const product = productGap(c);
++        return {
++          provider: c.provider,
++          id: c.id,
++          holdable: !reason,
++          reason,
++          product: product === undefined ? null : product === null,
++          productReason: product ?? null,
++        };
+       }),
+       null,
+       2
+@@ -84,22 +124,24 @@ if (process.argv.includes('--json')) {
+   );
+ } else {
+   const mark = (ok: boolean) => (ok ? 'yes' : 'no');
+-  console.log('| Model | Found | Schema | Card | Hold | Charge |');
+-  console.log('| --- | --- | --- | --- | --- | --- |');
++  console.log(
++    '| Model | Found | Schema | Card | Hold | Charge | Product body |'
++  );
++  console.log('| --- | --- | --- | --- | --- | --- | --- |');
+   for (const c of coverages) {
++    const product = productGap(c);
+     console.log(
+-      `| \`${c.provider}/${c.id}\` | ${mark(c.found)} | ${mark(c.schema)} | ${mark(c.card)} | ${c.hold ?? 'yes'} | ${c.charge ?? 'yes'} |`
++      `| \`${c.provider}/${c.id}\` | ${mark(c.found)} | ${mark(c.schema)} | ${mark(c.card)} | ${c.hold ?? 'yes'} | ${c.charge ?? 'yes'} | ${product === undefined ? 'no builder' : (product ?? 'yes')} |`
+     );
+   }
+-  console.log(
+-    `\n${coverages.length - gaps.length}/${coverages.length} can be held and charged.`
+-  );
++  console.log(`\n${summary.join('\n')}`);
+ }
+ 
++if (process.argv.includes('--json')) console.error(summary.join('\n'));
+ const unlisted = unlistedGaps(coverages, readFileSync(DOC, 'utf8'));
+ for (const c of unlisted) {
+   console.error(
+-    `Not listed in model-gateway.md: ${c.provider}/${c.id}: ${coverageGap(c)}`
++    `Not listed in model-gateway.md: ${c.provider}/${c.id}: ${coverageGap(c) ?? productGap(c)}`
+   );
+ }
+-process.exit(unlisted.length > 0 ? 1 : 0);
++process.exit(unlisted.length > 0 || drifted.length > 0 ? 1 : 0);
+diff --git a/scripts/gateway-price-parity.ts b/scripts/gateway-price-parity.ts
+index eeb54b8..2ba6db6 100644
+--- a/scripts/gateway-price-parity.ts
++++ b/scripts/gateway-price-parity.ts
+@@ -1,29 +1,39 @@
+ /**
+- * What each product model costs today against what its modelschemas card charges (#2432).
++ * What each product model costs today against what its modelschemas card holds (#2432).
+  *
+  *   bun scripts/gateway-price-parity.ts
+  *
+- * Cards come from the recorded coverage fixture (no modelschemas calls); fal
+- * prices from fal's pricing API (FAL_KEY). The call priced is the coverage
+- * check's typical call. Rows that move more than 10% are flagged.
++ * No network. Cards come from the recorded coverage fixture. The call priced is
++ * the body the product's own builder sends (`coverage-bodies.ts`: 5 s, 16:9,
++ * the builder's default resolution and audio), else the card's typical call.
++ * "Today" is what the product charges for that call:
++ *   fal: `estimateFalCost` on production-shaped `model_pricing` rows
++ *     (`LOCAL_FAL_PRICING_SEED` with its typical and billed-unit counts, no
++ *     stored card), which is fal's unit price times the units fal bills;
++ *   BytePlus, Seed Audio, Grok, Gemini: the static tables the product bills from.
++ * "Card charge" is the card at that call's usage (5 s, the output megapixels);
++ * "Hold" is what the gateway reserves before it knows the usage. Rows whose
++ * charge moves more than 10% from today are flagged.
+  */
+ import { readFileSync } from 'node:fs';
+ import { resolve } from 'node:path';
+-import { fetchFalUnitPrices } from '@/billing/server/fal-pricing-fetch';
+ import { BYTEPLUS_RATE_CARD } from '@/billing/byteplus-pricing';
+-import { microsToUsd } from '@/billing/money';
++import { estimateFalCost } from '@/billing/fal-cost';
++import { microsToUsd, usdToMicros } from '@/billing/money';
+ import {
+   SEED_AUDIO_ENDPOINT,
+   SEED_SPEECH_RATE_CARD,
+ } from '@/billing/seed-speech-pricing';
++import type { EffectiveFalPricing } from '@/billing/server/fal-pricing-live';
++import { LOCAL_FAL_PRICING_SEED } from '@/billing/server/seed-model-pricing';
+ import { SEED_AUDIO_MODEL } from '@/cast/seed-voice';
++import { productBodies } from '@/gateway/server/coverage-bodies';
+ import {
+   coverageGap,
+   modelCoverage,
+   recordedModelSchema,
+ } from '@/gateway/server/coverage';
+ import { priceGatewayJob } from '@/gateway/server/price';
+-import { cardParams } from '@modelschemas/rate-card/evaluator';
+ import {
+   geminiImageCost,
+   geminiVideoDurationCost,
+@@ -46,121 +56,180 @@ const FIXTURE = resolve(
+ const models = z
+   .array(recordedModelSchema)
+   .parse(JSON.parse(readFileSync(FIXTURE, 'utf8')));
++const bodies = productBodies();
+ 
+-const falKey = process.env.FAL_KEY;
+-if (!falKey) throw new Error('FAL_KEY is not set');
+-const { prices } = await fetchFalUnitPrices(
+-  falKey,
+-  models.filter((m) => m.provider === 'fal').map((m) => m.id)
++const falPricing: Record<string, EffectiveFalPricing> = Object.fromEntries(
++  Object.entries(LOCAL_FAL_PRICING_SEED).map(([id, seed]) => [
++    id,
++    {
++      unit: seed.unit,
++      unitPrice: usdToMicros(seed.unitPriceUsd),
++      typicalUnitsPerCall: seed.typicalUnitsPerCall,
++    },
++  ])
+ );
+-const falPrice = new Map(prices.map((p) => [p.endpointId, p]));
++
++// fal's own pixel sizes for the presets the builders send.
++const PRESET_PIXELS: Record<string, [number, number]> = {
++  landscape_16_9: [1024, 576],
++  portrait_16_9: [576, 1024],
++  square_hd: [1024, 1024],
++};
+ 
+ function num(value: unknown, fallback: number): number {
+-  const parsed =
+-    typeof value === 'number' ? value : Number.parseFloat(String(value));
+-  return typeof value === 'number' || typeof value === 'string'
+-    ? Number.isFinite(parsed)
+-      ? parsed
+-      : fallback
+-    : fallback;
++  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+ }
+ 
+-/** Usage the product assumes for a call, for levers the call's example leaves out (the hold would use the cap). */
+-const SAMPLE_USAGE: Record<string, number> = { original_duration: 30 };
++/** Seconds a call runs, as the product sends it (fal spells it as a string). */
++function seconds(params: Record<string, unknown>): number {
++  const raw = params.original_duration ?? params.duration;
++  return num(typeof raw === 'string' ? Number(raw) : raw, 5);
++}
+ 
+-/** How many of `unit` the call is, read off its params, or null when the unit is not one of these. */
+-function unitsOf(unit: string, params: Record<string, unknown>): number | null {
+-  const u = unit.toLowerCase();
+-  if (u.startsWith('image') || u === 'units') {
+-    return num(params.num_images ?? params.n, 1);
+-  }
+-  if (u.startsWith('second')) {
+-    return num(params.original_duration ?? params.duration, 5);
+-  }
+-  if (u.startsWith('megapixel')) return num(params.megapixels, 1);
+-  if (u === '1000 tokens') {
+-    const tokens = params.completion_tokens;
+-    return typeof tokens === 'number' ? tokens / 1000 : null;
+-  }
+-  return null;
++/** The output size a still asks for, when it says. */
++function pixels(body: Record<string, unknown>): [number, number] | undefined {
++  const size = body.image_size;
++  if (typeof size === 'string') return PRESET_PIXELS[size];
++  const dims = z
++    .object({ width: z.number(), height: z.number() })
++    .safeParse(size).data;
++  return dims && [dims.width, dims.height];
++}
++
++/** The usage the call reports, under every name a card spells it: the clip length and the output megapixels. */
++function productUsage(params: Record<string, unknown>): Record<string, number> {
++  const length = seconds(params);
++  const size = pixels(params);
++  const megapixels = size && (size[0] * size[1]) / 1_000_000;
++  return {
++    duration: length,
++    original_duration: length,
++    seconds: length,
++    ...(megapixels && {
++      megapixels,
++      mp_output: megapixels,
++      output_megapixels: megapixels,
++    }),
++  };
++}
++
++function falToday(id: string, body: Record<string, unknown>): number | string {
++  const [widthPx, heightPx] = pixels(body) ?? [undefined, undefined];
++  const duration = seconds(body);
++  const cost = estimateFalCost(
++    id,
++    {
++      request: body,
++      usage: { duration },
++      numImages: num(body.num_images, 1),
++      durationSeconds: duration,
++      resolution:
++        typeof body.resolution === 'string' ? body.resolution : undefined,
++      widthPx,
++      heightPx,
++    },
++    falPricing
++  );
++  return cost === null ? 'no estimate' : microsToUsd(cost);
+ }
+ 
+ const imageKeys = typedEntries(IMAGE_MODELS).map(([key]) => key);
+ 
+-/** What the product charges for this call today, in USD, or why it cannot say. */
+-function productUsd(
++/** What the product charges for this call today, in USD, and where that number comes from. */
++function today(
+   provider: string,
+   id: string,
+   params: Record<string, unknown>
+-): number | string {
+-  const priced = (unit: string, unitPrice: number): number | string => {
+-    const units = unitsOf(unit, params);
+-    return units === null ? `unit "${unit}"` : units * unitPrice;
+-  };
++): { usd: number | string; source: string } {
+   if (provider === 'fal') {
+-    const price = falPrice.get(id);
+-    return price ? priced(price.unit, price.unitPriceUsd) : 'no fal price';
++    return {
++      usd: falToday(id, params),
++      source: 'seed-model-pricing.ts',
++    };
+   }
+   if (provider === 'byteplus') {
+-    const row =
+-      id === SEED_AUDIO_MODEL
+-        ? SEED_SPEECH_RATE_CARD[SEED_AUDIO_ENDPOINT]
+-        : BYTEPLUS_RATE_CARD[id];
+-    if (!row) return 'no product price';
+-    const units = unitsOf(
+-      row.unit,
+-      id === SEED_AUDIO_MODEL
+-        ? { duration: params.original_duration ?? params.duration }
+-        : params
+-    );
+-    return units === null
+-      ? `unit "${row.unit}"`
+-      : units * microsToUsd(row.unitPrice);
++    const audio = id === SEED_AUDIO_MODEL;
++    const row = audio
++      ? SEED_SPEECH_RATE_CARD[SEED_AUDIO_ENDPOINT]
++      : BYTEPLUS_RATE_CARD[id];
++    const source = audio ? 'seed-speech-pricing.ts' : 'byteplus-pricing.ts';
++    if (!row) return { usd: 'no product price', source };
++    const unit = row.unit.toLowerCase();
++    const units = unit.startsWith('second')
++      ? seconds(params)
++      : unit.startsWith('image')
++        ? num(params.n, 1)
++        : null;
++    return {
++      usd:
++        units === null
++          ? `unit "${row.unit}"`
++          : units * microsToUsd(row.unitPrice),
++      source,
++    };
+   }
+   const images = num(params.n ?? params.num_images, 1);
+   if (provider === 'grok') {
+     const image = imageKeys.map(nativeGrokImageModel).find((m) => m === id);
+-    return microsToUsd(
+-      image
+-        ? grokImageCost(images, image)
+-        : grokVideoDurationCost(num(params.duration, 5))
+-    );
++    return {
++      usd: microsToUsd(
++        image
++          ? grokImageCost(images, image)
++          : grokVideoDurationCost(seconds(params))
++      ),
++      source: 'grok-native.ts',
++    };
+   }
+   const image = imageKeys.map(nativeGeminiImageModel).find((m) => m === id);
+-  return microsToUsd(
+-    image
+-      ? geminiImageCost(images, image)
+-      : geminiVideoDurationCost(num(params.duration, 5))
+-  );
++  return {
++    usd: microsToUsd(
++      image
++        ? geminiImageCost(images, image)
++        : geminiVideoDurationCost(seconds(params))
++    ),
++    source: 'gemini-native.ts',
++  };
+ }
+ 
+ const usd = (value: number) => `$${Number(value.toPrecision(4))}`;
+-console.log('| Model | Call | Card | Today | Move |');
+-console.log('| --- | --- | --- | --- | --- |');
++const moved: string[] = [];
++console.log('| Model | Call | Hold | Card charge | Today | Source | Move |');
++console.log('| --- | --- | --- | --- | --- | --- | --- |');
+ for (const model of models) {
+   const { provider, id } = model;
+-  const coverage = modelCoverage(model);
+   const name = `\`${provider}/${id}\``;
+-  const gap = coverageGap(coverage);
++  const body = bodies.get(`${provider}/${id}`);
++  const coverage = modelCoverage(model, body);
+   const card = rateCardSchema.safeParse(model.record?.pricing);
+-  if (gap || !coverage.call || !card.success) {
+-    console.log(`| ${name} | | not held: ${gap} | | |`);
++  const gap = coverageGap(coverage);
++  if (!card.success || !coverage.call || (gap && !body)) {
++    console.log(`| ${name} | | not held: ${gap} | | | | |`);
+     continue;
+   }
+-  const { request } = coverage.call;
+-  const usage = { ...coverage.call.usage };
+-  for (const lever of cardParams(card.data).usage) {
+-    if (!(lever in usage) && lever in SAMPLE_USAGE) {
+-      usage[lever] = SAMPLE_USAGE[lever];
+-    }
++  const request = body ?? coverage.call.request;
++  const call = body ? 'product body' : 'typical';
++  const params = { ...request, ...coverage.call.usage };
++  const usage = {
++    ...productUsage(params),
++    ...(body ? {} : coverage.call.usage),
++  };
++  let holdUsd: number;
++  let cardUsd: number;
++  try {
++    holdUsd = microsToUsd(priceGatewayJob(card.data, request));
++    cardUsd = microsToUsd(priceGatewayJob(card.data, request, usage));
++  } catch (error) {
++    const reason = error instanceof Error ? error.message : String(error);
++    console.log(`| ${name} | ${call} | refused: ${reason} | | | | |`);
++    continue;
+   }
+-  const params = { ...request, ...usage };
+-  const cardUsd = microsToUsd(priceGatewayJob(card.data, request, usage));
+-  const today = productUsd(provider, id, params);
++  const { usd: now, source } = today(provider, id, body ?? params);
+   const move =
+-    typeof today === 'number' && today > 0 ? (cardUsd - today) / today : null;
+-  const flag = move !== null && Math.abs(move) > 0.1 ? ' **>10%**' : '';
++    typeof now === 'number' && now > 0 ? (cardUsd - now) / now : null;
++  const flagged = move !== null && Math.abs(move) > 0.1;
++  if (flagged) moved.push(`${name} ${(move * 100).toFixed(0)}%`);
+   console.log(
+-    `| ${name} | \`${JSON.stringify(params)}\` | ${usd(cardUsd)} | ${typeof today === 'number' ? usd(today) : today} | ${move === null ? '' : `${(move * 100).toFixed(0)}%`}${flag} |`
++    `| ${name} | ${call} | ${usd(holdUsd)} | ${usd(cardUsd)} | ${typeof now === 'number' ? usd(now) : now} | ${source} | ${move === null ? '' : `${(move * 100).toFixed(0)}%`}${flagged ? ' **>10%**' : ''} |`
+   );
+ }
++console.log(`\n${moved.length} rows move more than 10%: ${moved.join(', ')}`);
+diff --git a/src/gateway/server/coverage-bodies.ts b/src/gateway/server/coverage-bodies.ts
+new file mode 100644
+index 0000000..c20d6a8
+--- /dev/null
++++ b/src/gateway/server/coverage-bodies.ts
+@@ -0,0 +1,110 @@
++/** The body the product's own builders send each gateway model, for the coverage check (#2432). */
++
++import { NATIVE_GROK_VIDEO_MODEL } from '@/models/grok-native';
++import {
++  getTextToImageModelId,
++  IMAGE_MODELS,
++  IMAGE_TO_VIDEO_MODELS,
++} from '@/models/models';
++import { buildGrokVideoRequest } from '@/motion/server/build-grok-video-request';
++import { buildMotionRequest } from '@/motion/server/build-model-input';
++import type { JsonValue } from '@/platform/server/db/schema';
++import { typedEntries } from '@/platform/typed-object';
++import { buildImageRequest } from '@/stills/build-image-request';
++import { z } from 'zod';
++
++const PROMPT =
++  'Mara, a ferry mechanic, wipes her hands on a rag in the engine room';
++const STILL = 'https://media.example.com/still.png';
++const REFERENCE = {
++  referenceImageUrl: 'https://media.example.com/mara-sheet.png',
++  description: 'Mara, a ferry mechanic',
++  role: 'character',
++  token: 'MARA',
++} as const;
++
++type Body = Record<string, JsonValue>;
++
++/** The builder's output as JSON: what reaches the provider. */
++function json(input: unknown): Body {
++  return z
++    .record(z.string(), z.json())
++    .parse(JSON.parse(JSON.stringify(input)));
++}
++
++/** A builder that refuses this model (no route on that via) contributes no body. */
++function attempt(build: () => { endpointId: string; input: unknown }) {
++  try {
++    const { endpointId, input } = build();
++    return [[endpointId, json(input)] as const];
++  } catch {
++    return [];
++  }
++}
++
++/**
++ * `provider/id` to the body the product sends: fal stills (text-to-image and,
++ * with one reference, edit) and fal motion (5 s, 16:9, the builder's default
++ * resolution and audio) from a start frame, with one reference, and reference-only;
++ * native Grok video. Ark, Gemini, Grok stills and Seed Audio have no entry yet.
++ */
++export function productBodies(): Map<string, Body> {
++  const fal = [
++    ...typedEntries(IMAGE_MODELS).flatMap(([model]) =>
++      getTextToImageModelId(model)
++        ? [
++            ...attempt(() =>
++              buildImageRequest({ model, prompt: PROMPT, numImages: 1 })
++            ),
++            ...attempt(() =>
++              buildImageRequest({
++                model,
++                prompt: PROMPT,
++                numImages: 1,
++                referenceImageUrls: [REFERENCE.referenceImageUrl],
++              })
++            ),
++          ]
++        : []
++    ),
++    ...typedEntries(IMAGE_TO_VIDEO_MODELS).flatMap(([model]) => {
++      const base = {
++        prompt: PROMPT,
++        duration: 5,
++        aspectRatio: '16:9',
++        model,
++      } as const;
++      return [
++        ...attempt(() =>
++          buildMotionRequest({ ...base, imageUrl: STILL }, model)
++        ),
++        ...attempt(() =>
++          buildMotionRequest(
++            { ...base, imageUrl: STILL, referenceImages: [REFERENCE] },
++            model
++          )
++        ),
++        ...attempt(() =>
++          buildMotionRequest(
++            { ...base, referenceOnly: true, referenceImages: [REFERENCE] },
++            model
++          )
++        ),
++        ...attempt(() =>
++          buildMotionRequest({ ...base, referenceOnly: true }, model)
++        ),
++      ];
++    }),
++  ];
++  const bodies = new Map(fal.map(([id, body]) => [`fal/${id}`, body]));
++  const [grok] = attempt(() =>
++    buildGrokVideoRequest({
++      prompt: PROMPT,
++      imageUrl: STILL,
++      duration: 5,
++      aspectRatio: '16:9',
++    })
++  );
++  if (grok) bodies.set(`grok/${NATIVE_GROK_VIDEO_MODEL}`, grok[1]);
++  return bodies;
++}
+diff --git a/src/gateway/server/coverage.test.ts b/src/gateway/server/coverage.test.ts
+index 163994d..5d024ef 100644
+--- a/src/gateway/server/coverage.test.ts
++++ b/src/gateway/server/coverage.test.ts
+@@ -5,12 +5,17 @@ import { resolve } from 'node:path';
+ import { describe, expect, it } from 'vitest';
+ import { productGatewayModels } from '@/gateway/product-models';
+ import { z } from 'zod';
++import { usdToMicros } from '@/billing/money';
++import { rateCardSchema } from '@modelschemas/rate-card/schema';
+ import {
+   coverageGap,
+   modelCoverage,
++  productGap,
+   recordedModelSchema,
+   unlistedGaps,
+ } from './coverage';
++import { productBodies } from './coverage-bodies';
++import { priceGatewayJob } from './price';
+ 
+ const ROOT = resolve(import.meta.dirname, '../../..');
+ const recorded = z
+@@ -23,12 +28,16 @@ const recorded = z
+       )
+     )
+   );
+-const coverages = recorded.map(modelCoverage);
+-const gapOf = (key: string) => {
++const bodies = productBodies();
++const coverages = recorded.map((m) =>
++  modelCoverage(m, bodies.get(`${m.provider}/${m.id}`))
++);
++const coverageOf = (key: string) => {
+   const coverage = coverages.find((c) => `${c.provider}/${c.id}` === key);
+   if (!coverage) throw new Error(`${key} is not recorded`);
+-  return coverageGap(coverage);
++  return coverage;
+ };
++const gapOf = (key: string) => coverageGap(coverageOf(key));
+ 
+ describe('gateway coverage', () => {
+   it('has a recording for every product model; re-record when the list changes', () => {
+@@ -69,4 +78,30 @@ describe('gateway coverage', () => {
+     );
+     expect(gapOf('fal/google/nano-banana-2.1')).toContain('evaluated to 0');
+   });
++
++  it('refuses the body the product sends where the card types a field differently (TanStack/schemas#766)', () => {
++    const refused = {
++      'fal/xai/grok-imagine-video/v1.5/image-to-video': /image_url.*boolean/,
++      'fal/fal-ai/kling-video/v3/pro/image-to-video': /generate_audio.*true/,
++      'fal/minimax/h3-max/image-to-video': /resolution.*"768P"/,
++      'fal/minimax/h3-max/text-to-video': /resolution.*"768P"/,
++      'fal/minimax/h3-max/reference-to-video': /resolution.*"768P"/,
++    };
++    for (const [key, reason] of Object.entries(refused)) {
++      expect([key, gapOf(key)]).toEqual([key, null]);
++      expect(productGap(coverageOf(key))).toMatch(reason);
++    }
++  });
++
++  it('holds native Grok video 1.5 at the 480p rate whatever size the product asks (TanStack/schemas#767)', () => {
++    const record = recorded.find((m) => m.id === 'grok-imagine-video-1.5');
++    const card = rateCardSchema.parse(record?.record?.pricing);
++    const body = bodies.get('grok/grok-imagine-video-1.5');
++    if (!body) throw new Error('no Grok video body');
++    expect(body.size).toBe('16:9_720p');
++    expect(priceGatewayJob(card, body)).toBe(usdToMicros(0.4));
++    expect(priceGatewayJob(card, { ...body, size: '16:9_480p' })).toBe(
++      priceGatewayJob(card, body)
++    );
++  });
+ });
+diff --git a/src/gateway/server/coverage.ts b/src/gateway/server/coverage.ts
+index 8606bc7..01e12c9 100644
+--- a/src/gateway/server/coverage.ts
++++ b/src/gateway/server/coverage.ts
+@@ -41,6 +41,8 @@ export type Coverage = {
+   hold: string | null;
+   /** Why the card cannot charge a typical usage, or null. */
+   charge: string | null;
++  /** Why the card cannot hold and charge the body the product's own builder sends; null when it can, undefined when no builder body is known. */
++  product?: string | null;
+   /** The typical call priced, when there is a card. */
+   call: {
+     request: Record<string, JsonValue>;
+@@ -103,7 +105,7 @@ function sampleValue(def: z.infer<typeof inputDefSchema>): JsonValue {
+     case 'boolean':
+       return false;
+     case 'count':
+-      return [];
++      return ['https://media.example.com/reference.png'];
+     default:
+       return 5;
+   }
+@@ -136,7 +138,11 @@ function holdFailure(
+   return { failure: 'too many required fields', request: filled };
+ }
+ 
+-export function modelCoverage(model: RecordedModel): Coverage {
++/** `body` is what the product's builder sends this model, when known. */
++export function modelCoverage(
++  model: RecordedModel,
++  body?: Record<string, JsonValue>
++): Coverage {
+   const { provider, id, record, schema } = model;
+   const parsed = rateCardSchema.safeParse(record?.pricing);
+   const base = {
+@@ -148,7 +154,14 @@ export function modelCoverage(model: RecordedModel): Coverage {
+   };
+   if (!parsed.success) {
+     const reason = record ? 'no rate card' : 'not on modelschemas';
+-    return { ...base, card: false, hold: reason, charge: reason, call: null };
++    return {
++      ...base,
++      card: false,
++      hold: reason,
++      charge: reason,
++      call: null,
++      ...(body && { product: reason }),
++    };
+   }
+   const card = parsed.data;
+   const typical = typicalCall(card);
+@@ -159,13 +172,18 @@ export function modelCoverage(model: RecordedModel): Coverage {
+     hold: failure,
+     charge: failure ?? chargeFailure(card, request, typical.usage),
+     call: { request, usage: typical.usage },
++    ...(body && {
++      product:
++        chargeFailure(card, body) ?? chargeFailure(card, body, typical.usage),
++    }),
+   };
+ }
+ 
++/** Why pricing this request (held when `usage` is absent, charged when present) is refused, or null. */
+ function chargeFailure(
+   card: RateCard,
+   request: Record<string, JsonValue>,
+-  usage: Record<string, unknown>
++  usage?: Record<string, unknown>
+ ): string | null {
+   try {
+     priceGatewayJob(card, request, usage);
+@@ -175,17 +193,27 @@ function chargeFailure(
+   }
+ }
+ 
+-/** The first thing that stops the gateway serving this model, or null. */
+-export function coverageGap(coverage: Coverage): string | null {
++function catalogGap(coverage: Coverage): string | null {
+   if (!coverage.found) return 'not on modelschemas';
+   if (coverage.answersAs !== coverage.id) {
+     return `modelschemas answers as ${coverage.answersAs}`;
+   }
+   if (!coverage.schema) return 'request schema does not load';
+-  return coverage.hold ?? coverage.charge;
++  return null;
++}
++
++/** The first thing that stops the gateway serving a typical request, or null. */
++export function coverageGap(coverage: Coverage): string | null {
++  return catalogGap(coverage) ?? coverage.hold ?? coverage.charge;
++}
++
++/** The same for the product's own body; undefined when no builder body is known. */
++export function productGap(coverage: Coverage): string | null | undefined {
++  if (coverage.product === undefined) return undefined;
++  return catalogGap(coverage) ?? coverage.product;
+ }
+ 
+-/** Gaps the doc does not list: a gap's paragraph names the model and its upstream issue, or `not yet filed`. */
++/** Gaps the doc does not list: a gap's paragraph names the model and its upstream issue. */
+ export function unlistedGaps(
+   coverages: readonly Coverage[],
+   doc: string
+@@ -193,11 +221,11 @@ export function unlistedGaps(
+   const paragraphs = doc.split(/\n(?=- )|\n\n/);
+   return coverages.filter(
+     (coverage) =>
+-      coverageGap(coverage) !== null &&
++      (coverageGap(coverage) !== null || productGap(coverage)) &&
+       !paragraphs.some(
+         (paragraph) =>
+           paragraph.includes(`\`${coverage.provider}/${coverage.id}\``) &&
+-          /TanStack\/schemas#\d+|not yet filed/.test(paragraph)
++          /TanStack\/schemas#\d+/.test(paragraph)
+       )
+   );
+ }
+diff --git a/src/gateway/server/submit-job.ts b/src/gateway/server/submit-job.ts
+index 5954cf6..8bcbd06 100644
+--- a/src/gateway/server/submit-job.ts
++++ b/src/gateway/server/submit-job.ts
+@@ -242,7 +242,7 @@ function plainHttpHref(body: string): string | null {
+   if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+   const written = /^([a-z][a-z0-9+.-]*):\/\/([^/?#]*)(.*)$/is.exec(body);
+   if (!written) return null;
+-  const [, scheme, authority, rest] = written;
++  const [, scheme = '', authority = '', rest = ''] = written;
+   const at = authority.lastIndexOf('@') + 1;
+   const normalised = `${scheme.toLowerCase()}://${authority.slice(0, at)}${authority.slice(at).toLowerCase()}${rest.startsWith('/') ? '' : '/'}${rest}`;
+   return encodeLikeParser(normalised) === encodeLikeParser(url.href)
+@@ -266,14 +266,14 @@ export function gatedUrls(body: JsonValue, found: string[] = []): string[] {
+     }
+     // The parser also drops every tab, LF and CR inside the string.
+     const parsed = trimmed.replace(/[\t\n\r]/g, '');
+-    const fetched = /^([a-z][a-z0-9+.-]*):(.?)/i.exec(parsed);
++    const [, fetched = '', next = ''] =
++      /^([a-z][a-z0-9+.-]*):(.?)/i.exec(parsed) ?? [];
+     const urlLike =
+       /^[\\/]{2}/.test(parsed) ||
+       // `http: the old protocol` is prose: no host follows the scheme.
+-      (fetched !== null &&
+-        FETCHED_SCHEMES.has(fetched[1].toLowerCase()) &&
+-        fetched[2] !== '' &&
+-        !/\s/.test(fetched[2])) ||
++      (FETCHED_SCHEMES.has(fetched.toLowerCase()) &&
++        next !== '' &&
++        !/\s/.test(next)) ||
+       // Any other scheme with an authority, as written: `Label:\n//note` is prose.
+       /^[a-z][a-z0-9+.-]*:[\\/]{2}/i.test(trimmed);
+     if (urlLike) {
