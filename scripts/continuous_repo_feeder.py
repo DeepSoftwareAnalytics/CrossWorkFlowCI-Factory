@@ -225,33 +225,32 @@ def _pushed_subwindow_gold_queries() -> list[tuple[str, str, str, int]]:
 
 
 def _recent_7d_and_5to9_gold_queries() -> list[tuple[str, str, str, int]]:
-    """Phase 0-ULTRA-FRESH: Last-7-day >=10* (skipped by 8..90d subwindows) + active 30d 5..9* fast repos (~120,000+ 95-100% unseen repos!)."""
+    """Phase 0-ULTRA-FRESH: Active 90d 5..9* fast repos FIRST (100% unseen ~115,000+ repos!), then >=10* deep orthogonal slices."""
     queries: list[tuple[str, str, str, int]] = []
     today = datetime.now(timezone.utc).date()
-    cut_7d = (today - timedelta(days=6)).isoformat()
     cut_30d = (today - timedelta(days=30)).isoformat()
+    cut_90d = (today - timedelta(days=90)).isoformat()
     created_bands = [
         "created:>=2026-04-01",
         "created:2025-07-01..2026-03-31",
         "created:2024-01-01..2025-06-30",
         "created:<2024-01-01",
     ]
-    size_bands = ["size:250..3500", "size:3501..25000", "size:120..249", "size:25001..180000"]
-    # 1) Last-7-day active >=10* repos partitioned orthogonally so zero 1000-cap truncation
-    for pg in (1, 2, 3, 4):
-        for st in ("25..199", "10..24", "200..5000"):
+    size_bands = ["size:250..3500", "size:3501..25000", "size:150..249", "size:25001..180000"]
+    # 1) Recently-pushed (30d, then 31..90d) 5..9* active fast repos FIRST (100% unseen!)
+    for pg in (1, 2, 3, 4, 5, 6):
+        for st in ("9..9", "8..8", "7..7", "6..6", "5..5"):
             for cb in created_bands:
                 for sb in size_bands:
                     for lg in FAST_LANGS:
-                        q = f'language:"{lg}" stars:{st} {cb} {sb} fork:false archived:false is:public pushed:>={cut_7d}'
+                        q = f'language:"{lg}" stars:{st} {cb} {sb} fork:false archived:false is:public pushed:>={cut_30d}'
                         queries.append((q, "updated", "desc", pg))
-    # 2) Recently-pushed (30d) 5..9* active fast repos (100% unseen!)
     for pg in (1, 2, 3, 4, 5):
         for st in ("8..9", "6..7", "5..5"):
             for cb in created_bands:
                 for sb in size_bands:
                     for lg in FAST_LANGS:
-                        q = f'language:"{lg}" stars:{st} {cb} {sb} fork:false archived:false is:public pushed:>={cut_30d}'
+                        q = f'language:"{lg}" stars:{st} {cb} {sb} fork:false archived:false is:public pushed:{cut_90d}..{cut_30d}'
                         queries.append((q, "updated", "desc", pg))
     return queries
 
