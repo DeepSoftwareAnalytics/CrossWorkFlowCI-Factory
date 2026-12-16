@@ -62,7 +62,7 @@ def sha256_file(p: Path) -> str:
 
 def verify_live_docker_image(runner_img: str) -> tuple[bool, str]:
     """Gate 2: Confirm the live Docker image has valid layers and an intact `/app` git baseline BEFORE packing."""
-    insp = subprocess.run(["docker", "image", "inspect", runner_img], capture_output=True, text=True, timeout=30)
+    insp = subprocess.run(["docker", "image", "inspect", runner_img], capture_output=True, text=True, timeout=90)
     if insp.returncode != 0:
         return False, "docker_inspect_failed"
     try:
@@ -74,7 +74,7 @@ def verify_live_docker_image(runner_img: str) -> tuple[bool, str]:
         return False, f"inspect_parse_error:{exc}"
     chk_app = subprocess.run(
         ["docker", "run", "--rm", "--network", "none", "--entrypoint", "git", runner_img, "-C", "/app", "rev-parse", "--verify", "HEAD"],
-        capture_output=True, text=True, timeout=60,
+        capture_output=True, text=True, timeout=180,
     )
     if chk_app.returncode != 0 or not chk_app.stdout.strip():
         return False, f"app_git_baseline_invalid:{chk_app.stderr.strip()[:120]}"
@@ -83,7 +83,7 @@ def verify_live_docker_image(runner_img: str) -> tuple[bool, str]:
 
 def get_live_image_identity(runner_img: str) -> tuple[str, list[str]]:
     """Return (image_id_64hex, rootfs_diff_ids) if live image exists locally, else ('', [])."""
-    insp = subprocess.run(["docker", "image", "inspect", runner_img], capture_output=True, text=True, timeout=30)
+    insp = subprocess.run(["docker", "image", "inspect", runner_img], capture_output=True, text=True, timeout=90)
     if insp.returncode != 0:
         return "", []
     try:
@@ -109,7 +109,7 @@ def verify_local_tar_deep(p: Path, runner_img: str = "", expected_id_hex: str = 
     members = set(line.strip().lstrip("./") for line in tf_res.stdout.splitlines() if line.strip())
     if "manifest.json" not in members:
         return False, "missing_manifest_json"
-    mf_res = subprocess.run(["tar", "-zxOf", str(p), "manifest.json"], capture_output=True, text=True, timeout=600)
+    mf_res = subprocess.run(["tar", "-zxOf", str(p), "manifest.json"], capture_output=True, text=True, timeout=1800)
     if mf_res.returncode != 0 or not mf_res.stdout.strip():
         return False, "manifest_extract_failed"
     try:
@@ -126,7 +126,7 @@ def verify_local_tar_deep(p: Path, runner_img: str = "", expected_id_hex: str = 
         if expected_diff_ids:
             if len(layers) != len(expected_diff_ids):
                 return False, f"layer_count_mismatch(expected={len(expected_diff_ids)},got={len(layers)})"
-            cfg_res = subprocess.run(["tar", "-zxOf", str(p), cfg], capture_output=True, text=True, timeout=600)
+            cfg_res = subprocess.run(["tar", "-zxOf", str(p), cfg], capture_output=True, text=True, timeout=1800)
             if cfg_res.returncode != 0 or not cfg_res.stdout.strip():
                 return False, "config_blob_extract_failed"
             cfg_doc = json.loads(cfg_res.stdout)
@@ -136,7 +136,7 @@ def verify_local_tar_deep(p: Path, runner_img: str = "", expected_id_hex: str = 
         elif expected_id_hex and expected_id_hex not in cfg:
             idx_ok = False
             if "index.json" in members:
-                idx_res = subprocess.run(["tar", "-zxOf", str(p), "index.json"], capture_output=True, text=True, timeout=300)
+                idx_res = subprocess.run(["tar", "-zxOf", str(p), "index.json"], capture_output=True, text=True, timeout=900)
                 idx_ok = idx_res.returncode == 0 and expected_id_hex in idx_res.stdout
             if not idx_ok:
                 return False, f"image_id_mismatch(expected={expected_id_hex[:12]},cfg={cfg})"
@@ -248,7 +248,7 @@ def sync_once() -> None:
             print(f"[archive156-{HOST_TAG}] local archive VERIFIED ({loc_detail}, id={live_id_hex[:12]}, sha256={expected_sha[:12]}) -> uploading {tname} to 156-15...", flush=True)
             rc = subprocess.run(["scp", "-q", *SSH_OPTS, str(local_tar), f"{REMOTE_HOST}:{remote_tmp}"], timeout=1800).returncode
             if rc != 0:
-                subprocess.run(["ssh", *SSH_OPTS, REMOTE_HOST, f"rm -f {shlex.quote(remote_tmp)}"], timeout=30)
+                subprocess.run(["ssh", *SSH_OPTS, REMOTE_HOST, f"rm -f {shlex.quote(remote_tmp)}"], timeout=90)
                 print(f"[archive156-{HOST_TAG}] transfer failed rc={rc} for {tname}", flush=True)
                 continue
             v = subprocess.run(
@@ -257,13 +257,13 @@ def sync_once() -> None:
                 timeout=1800,
             )
             if v.returncode != 0:
-                subprocess.run(["ssh", *SSH_OPTS, REMOTE_HOST, f"rm -f {shlex.quote(remote_tmp)}"], timeout=30)
+                subprocess.run(["ssh", *SSH_OPTS, REMOTE_HOST, f"rm -f {shlex.quote(remote_tmp)}"], timeout=90)
                 print(f"[archive156-{HOST_TAG}] remote verification FAILED for {tname}; deleted .tmp", flush=True)
                 continue
 
         subprocess.run(
             ["bash", "-o", "pipefail", "-c", f'tar -C {TASKS_DIR} -cf - {shlex.quote(tname)} | ssh {SSH_STR} {REMOTE_HOST} "tar -C {REMOTE_TASKS_DIR} -xf -"'],
-            timeout=120,
+            timeout=240,
         )
         done.add(tname)
         save_done(done)
@@ -273,7 +273,7 @@ def sync_once() -> None:
                 tp.unlink(missing_ok=True)
         ps_chk = subprocess.run(["docker", "ps", "-a", "--filter", f"ancestor={runner_img}", "-q"], capture_output=True, text=True)
         if ps_chk.returncode == 0 and not ps_chk.stdout.strip():
-            subprocess.run(["docker", "rmi", runner_img], capture_output=True, timeout=120)
+            subprocess.run(["docker", "rmi", runner_img], capture_output=True, timeout=240)
         print(f"[archive156-{HOST_TAG}] 5-GATE VERIFIED archived+synced+cleaned_local {tname} ({loc_detail}, sha256={expected_sha[:12] or 'peer'}) -> 156-15!", flush=True)
 
 
