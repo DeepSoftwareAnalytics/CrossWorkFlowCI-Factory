@@ -1,0 +1,283 @@
+diff --git a/README.md b/README.md
+index 1cbf253..4b3dc18 100644
+--- a/README.md
++++ b/README.md
+@@ -26,7 +26,7 @@ https://github.com/user-attachments/assets/f08d20f9-6051-45e2-a1d2-b0a512242e9c
+ - Paste text, images, and files from the clipboard
+ - Send attachments with captions
+ - Download and preview media, or open it in an external player
+-- Play animated WebP stickers while visible in terminals with image support (up to four cached animations); long animations are sampled to preserve motion and their normalized frame timing within bounded memory, while excess or unsupported stickers retain a still preview
++- Play animated WebP stickers while visible in terminals with image support (up to four animations at a time, prioritizing visible stickers as you scroll); long animations are sampled to preserve motion and their normalized frame timing within bounded memory, while excess simultaneous or unsupported stickers retain a still preview
+ - Display contact avatars and desktop notifications
+ - Contextual, Vim-inspired keybindings
+ - Andiveli welcome mark in the chat panel before any conversation is opened
+diff --git a/odd/tasks/animated-stickers.md b/odd/tasks/animated-stickers.md
+index 23a689d..2054c64 100644
+--- a/odd/tasks/animated-stickers.md
++++ b/odd/tasks/animated-stickers.md
+@@ -49,3 +49,5 @@ L29. User separately authorized temporary, local, read-only decoding of those se
+ L30. User identified moving stickers verbatim: "En orden de llegada, los 3 primeros se mueven". This pattern is consistent with `ANIMATED_CACHE_CAPACITY=4`: src/app/media_cache.rs permanently caches an animated candidate as still when four earlier animations occupy the playback cache; a prior sticker may occupy the fourth slot. Existing test `fifth_visible_animation_keeps_first_frame_without_evicting_playback` exercises that policy. Exact live cache occupancy is not measured. Resolve whether to rotate a four-slot cache as stickers become visible or increase simultaneous animation capacity before changing resource policy.
+ L31. User selected "Priorizar los visibles, máximo cuatro a la vez" (recommended option: reuse slots so newly visible stickers animate when scrolled into view; excess simultaneous ones wait). Keep the four-playback budget and make overflow still previews retryable when capacity is available; no increase to seven simultaneous animations. Run RED/GREEN through GitHub Actions, not local Cargo. No additional access to private media needed for implementation.
+ L32. Added a focused RED assertion to the existing five-sticker cache regression: after the fifth still fallback becomes the only visible sticker, it must become reloadable while at most four playbacks remain. Worker could not start because its temporary-directory setup failed with ENOENT; continued inline without retry. User expressly authorized both RED and subsequent GREEN pushes to preview/animated-stickers, not private-media upload.
++L33. Preview Actions run 40611759924 at exact RED commit 6ef4452 failed Rust tests (exit 101): `fifth_visible_animation_keeps_first_frame_without_evicting_playback` at `src/app/media_cache/tests.rs:155`, fifth sticker remained Loaded/still after becoming sole visible; 538 other tests passed. Proposed GREEN: track overflow still previews, collect them in viewport visibility, evict only off-screen playbacks within four slots, mark newly visible overflow reloadable and dispatch a redraw for App-event preview loading. Extend the same regression through a synthetic WebP public App event and preserve the existing ordinary-image test. No private media in repository.
++L34. Initial GREEN run 40613277825 at 8fadc3f passed Go bridge and Rust formatting, but Rust tests failed at `src/app/media_cache/tests.rs:167`: fixture write returned ENOENT because `TestApp` does not create its media directory. The earlier RED assertion passed before this new fixture setup; fixed the test by creating `app.media_path`. Independent verifier provisionally accepted four-slot off-screen eviction and flagged lack of viewport-to-redraw coverage; added a separate rendered deferred-sticker visibility test. Verifier also identified an inherited clipped-forwarded-message visibility calculation; not attributed to these seven stickers or changed in T4. CI GREEN and live proof still pending.
+diff --git a/src/app.rs b/src/app.rs
+index 898af0d..1f425d3 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -278,6 +278,7 @@ pub struct App<'a> {
+     pub image_cache: HashMap<Arc<str>, StatefulProtocol>,
+     pub image_cache_order: VecDeque<Arc<str>>,
+     pub(crate) sticker_playback: HashMap<Arc<str>, sticker_animation::StickerPlayback>,
++    pub(crate) deferred_sticker_previews: HashSet<Arc<str>>,
+     pub(crate) animation_slots: Arc<sticker_animation::AnimationSlots>,
+     pub(crate) pending_sticker_previews: VecDeque<(wr::MessageId, Arc<str>)>,
+     pub(crate) visible_stickers: HashSet<Arc<str>>,
+diff --git a/src/app/bootstrap.rs b/src/app/bootstrap.rs
+index 82ee3b0..9c5d010 100644
+--- a/src/app/bootstrap.rs
++++ b/src/app/bootstrap.rs
+@@ -149,6 +149,7 @@ pub(crate) fn with_data_dir_and_picker_and_ports(
+         image_cache: HashMap::new(),
+         image_cache_order: VecDeque::new(),
+         sticker_playback: HashMap::new(),
++        deferred_sticker_previews: HashSet::new(),
+         animation_slots: sticker_animation::AnimationSlots::new(),
+         pending_sticker_previews: VecDeque::new(),
+         visible_stickers: HashSet::new(),
+diff --git a/src/app/media_cache.rs b/src/app/media_cache.rs
+index b4bc747..057a893 100644
+--- a/src/app/media_cache.rs
++++ b/src/app/media_cache.rs
+@@ -44,6 +44,43 @@ impl App<'_> {
+ 
+     pub(crate) fn advance_visible_stickers(&mut self, now: Instant) -> bool {
+         let covered = self.attachment_viewer.is_some();
++        let mut changed = false;
++        if !covered {
++            // A still overflow preview is only retried when it enters the viewport.
++            // Reclaim an off-screen playback first; never evict a visible sticker.
++            let waiting: Vec<_> = self
++                .image_cache_order
++                .iter()
++                .filter(|path| {
++                    self.visible_stickers.contains(*path)
++                        && self.deferred_sticker_previews.contains(*path)
++                })
++                .cloned()
++                .collect();
++            for path in waiting {
++                if self.sticker_playback.len() >= ANIMATED_CACHE_CAPACITY {
++                    let oldest = self
++                        .image_cache_order
++                        .iter()
++                        .find(|cached| {
++                            self.sticker_playback.contains_key(*cached)
++                                && !self.visible_stickers.contains(*cached)
++                        })
++                        .cloned();
++                    let Some(oldest) = oldest else {
++                        break;
++                    };
++                    self.sticker_playback.remove(&oldest);
++                    self.image_cache_order.retain(|cached| cached != &oldest);
++                    self.mark_evicted_preview_reloadable(&oldest);
++                }
++                self.deferred_sticker_previews.remove(&path);
++                self.image_cache.remove(&path);
++                self.image_cache_order.retain(|cached| cached != &path);
++                self.mark_evicted_preview_reloadable(&path);
++                changed = true;
++            }
++        }
+         for (path, playback) in &mut self.sticker_playback {
+             if covered || !self.visible_stickers.contains(path) {
+                 playback.deadline = None;
+@@ -52,7 +89,6 @@ impl App<'_> {
+         if covered {
+             return false;
+         }
+-        let mut changed = false;
+         for path in &self.visible_stickers {
+             if let Some(playback) = self.sticker_playback.get_mut(path) {
+                 changed |= playback.advance(now);
+@@ -73,10 +109,12 @@ impl App<'_> {
+             && self.sticker_playback.len() >= ANIMATED_CACHE_CAPACITY
+         {
+             if let Some(first) = playback.frames.into_iter().next() {
+-                self.cache_file_preview(message_id, path, first);
++                self.cache_file_preview(message_id, path.clone(), first);
++                self.deferred_sticker_previews.insert(path);
+             }
+             return;
+         }
++        self.deferred_sticker_previews.remove(&path);
+         if !self.image_cache.contains_key(&path)
+             && !self.sticker_playback.contains_key(&path)
+             && self.image_cache.len() + self.sticker_playback.len() >= IMAGE_CACHE_CAPACITY
+@@ -84,6 +122,7 @@ impl App<'_> {
+         {
+             self.image_cache.remove(&oldest);
+             self.sticker_playback.remove(&oldest);
++            self.deferred_sticker_previews.remove(&oldest);
+             self.mark_evicted_preview_reloadable(&oldest);
+         }
+         self.sticker_playback.insert(path.clone(), playback);
+@@ -105,6 +144,7 @@ impl App<'_> {
+         file_path: Arc<str>,
+         preview: StatefulProtocol,
+     ) {
++        self.deferred_sticker_previews.remove(&file_path);
+         if !self.image_cache.contains_key(&file_path)
+             && !self.sticker_playback.contains_key(&file_path)
+             && self.image_cache.len() + self.sticker_playback.len() >= IMAGE_CACHE_CAPACITY
+@@ -112,6 +152,7 @@ impl App<'_> {
+         {
+             self.image_cache.remove(&oldest);
+             self.sticker_playback.remove(&oldest);
++            self.deferred_sticker_previews.remove(&oldest);
+             self.mark_evicted_preview_reloadable(&oldest);
+         }
+         self.sticker_playback.remove(&file_path);
+diff --git a/src/app/media_cache/tests.rs b/src/app/media_cache/tests.rs
+index ec185cb..df096e0 100644
+--- a/src/app/media_cache/tests.rs
++++ b/src/app/media_cache/tests.rs
+@@ -157,6 +157,42 @@ fn fifth_visible_animation_keeps_first_frame_without_evicting_playback() {
+         Some(Metadata::File(FileMeta::Downloaded))
+     ));
+     assert!(app.sticker_playback.len() <= 4);
++
++    // Reload through the same App event used by the rendered preview, not by
++    // inserting a playback directly into the cache.
++    std::fs::create_dir_all(&app.media_path).unwrap();
++    std::fs::write(
++        app.media_path.join(paths[4].as_ref()),
++        include_bytes!("../../../tests/fixtures/sticker-animated.webp"),
++    )
++    .unwrap();
++    if let wr::MessageContent::File(file) = &mut app
++        .messages
++        .get_mut(&wr::MessageId::from("sticker-4"))
++        .unwrap()
++        .message
++    {
++        file.kind = wr::FileKind::Sticker;
++    }
++    let mut jobs = MediaJobOwner::new();
++    let (download_tx, _download_rx) = mpsc::channel();
++    app.handle_media_viewer_event(
++        AppEvent::LoadFilePreview("sticker-4".into()),
++        &download_tx,
++        &mut jobs,
++    );
++    let AppInput::App(event) = app.rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
++        panic!("expected animated preview event");
++    };
++    assert!(matches!(&event, AppEvent::SetStickerPreview(..)));
++    app.handle_media_viewer_event(event, &download_tx, &mut jobs);
++    jobs.shutdown();
++    assert!(app.sticker_playback.contains_key(&paths[4]));
++    assert!(app.sticker_playback.len() <= 4);
++    let start = Instant::now();
++    assert!(!app.advance_visible_stickers(start));
++    assert!(app.advance_visible_stickers(start + Duration::from_millis(80)));
++    assert_eq!(app.sticker_playback[&paths[4]].current, 1);
+ }
+ 
+ #[test]
+diff --git a/src/app/runtime_loop.rs b/src/app/runtime_loop.rs
+index f833a16..68cdb82 100644
+--- a/src/app/runtime_loop.rs
++++ b/src/app/runtime_loop.rs
+@@ -217,7 +217,11 @@ pub(crate) fn run(app: &mut App<'_>, mut download_worker: DownloadWorker) {
+     if let Ok(area) = terminal_session.terminal_mut().size() {
+         app.schedule_avatar_viewport(area.into());
+     }
+-    app.advance_visible_stickers(std::time::Instant::now());
++    if app.advance_visible_stickers(std::time::Instant::now())
++        && app.tx.send(AppInput::Draw(DrawSource::Ordinary)).is_err()
++    {
++        error!("Failed to schedule sticker preview redraw");
++    }
+     app.dispatch_read_receipts();
+ 
+     loop {
+@@ -310,7 +314,11 @@ pub(crate) fn run(app: &mut App<'_>, mut download_worker: DownloadWorker) {
+                 &mut media_jobs,
+             );
+             app.apply_visibility_plan(visibility_plan);
+-            app.advance_visible_stickers(std::time::Instant::now());
++            if app.advance_visible_stickers(std::time::Instant::now())
++                && app.tx.send(AppInput::Draw(DrawSource::Ordinary)).is_err()
++            {
++                error!("Failed to schedule sticker preview redraw");
++            }
+             if let Ok(area) = terminal_session.terminal_mut().size() {
+                 app.schedule_avatar_viewport(area.into());
+             }
+diff --git a/src/ui/message_media.rs b/src/ui/message_media.rs
+index c57b36c..b96b424 100644
+--- a/src/ui/message_media.rs
++++ b/src/ui/message_media.rs
+@@ -150,6 +150,12 @@ pub fn render_file(
+             }
+             FileMeta::Loaded => match data.kind {
+                 FileKind::Image | FileKind::Sticker | FileKind::Video => {
++                    if render_image
++                        && matches!(data.kind, FileKind::Sticker)
++                        && app.deferred_sticker_previews.contains(&data.path)
++                    {
++                        app.visible_stickers.insert(data.path.clone());
++                    }
+                     let placeholder = if matches!(data.kind, FileKind::Video) {
+                         "🎬"
+                     } else {
+@@ -330,6 +336,47 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn deferred_sticker_still_preview_is_tracked_as_visible() {
++        let mut app = TestApp::new();
++        let path = Arc::<str>::from("stickers/deferred.webp");
++        let animation =
++            decode_animated_webp(include_bytes!("../../tests/fixtures/sticker-animated.webp"))
++                .unwrap()
++                .unwrap();
++        let still =
++            StickerPlayback::prepare(animation, &mut Picker::halfblocks(), Size::new(20, 14))
++                .frames
++                .into_iter()
++                .next()
++                .unwrap();
++        app.image_cache.insert(path.clone(), still);
++        app.deferred_sticker_previews.insert(path.clone());
++        app.metadata
++            .insert("deferred".into(), Metadata::File(FileMeta::Loaded));
++        let file = FileContent {
++            kind: FileKind::Sticker,
++            path: path.clone(),
++            ..Default::default()
++        };
++        let mut buffer = Buffer::empty(Rect::new(0, 0, 20, 14));
++        let mut plan = crate::app::events::MediaRenderPlan::default();
++        super::render_file(
++            &mut buffer,
++            &"deferred".into(),
++            &file,
++            None,
++            &mut app,
++            &mut plan,
++            Rect::new(0, 0, 20, 14),
++            true,
++            Alignment::Left,
++            MessageTextMode::Chat,
++        );
++        assert!(plan.into_effects().is_empty());
++        assert!(app.visible_stickers.contains(&path));
++    }
++
+     #[test]
+     fn two_visible_sticker_previews_advance_together() {
+         let mut app = TestApp::new();
