@@ -1,0 +1,554 @@
+diff --git a/crates/sg-core/src/decor.rs b/crates/sg-core/src/decor.rs
+index cb59dd3..cc4b8b2 100644
+--- a/crates/sg-core/src/decor.rs
++++ b/crates/sg-core/src/decor.rs
+@@ -213,6 +213,25 @@ pub fn tee_markers(par: i32, facing: i32, frame: Option<i32>) -> [Draw; 2] {
+     [Draw { sprite, frame, view: 0, pal: 0x5e, da: a1, db: b1 }, Draw { sprite, frame, view: 0, pal: 0x5e, da: a2, db: b2 }]
+ }
+ 
++/// The picture a tee tile of a hole is drawn with, its variant byte as Terrain.dll's tee texture set (TeeA0001 + set): the
++/// exe's tile pass rewrites it every frame for each drawn tee tile carrying a hole number (0x4120ae..0x41232b). An unopened
++/// hole's tee gets 0, the round mark; an open hole's gets one of 24 arrows, three per heading ((camera - facing - 2) & 7, the
++/// sprites' view rule, `camera` being 0x5685f4: 0, 2, 4 or 6), the straight one plus 1 for a dogleg left (hole flag 0x20) and
++/// plus 2 for a dogleg right (0x40), `facing` the tee facing toward the first landing.
++pub fn tee_arrow(par: i32, facing: i32, flags: u32, camera: i32) -> u8 {
++    if par == 0 {
++        return 0;
++    }
++    let mut v = (((camera - facing - 2) & 7) * 3 + 1) as u8;
++    if flags & 0x20 != 0 {
++        v += 1;
++    }
++    if flags & 0x40 != 0 {
++        v += 2;
++    }
++    v
++}
++
+ /// The bench seats of a bench tile (0x411e17): one per heading d (0, 2, 4, 6) a golfer can sit facing (`ok(d)`), pulled
+ /// toward that side of the tile. Empty means the tile has lost its bench.
+ pub fn benches(var: u8, ok: &dyn Fn(usize) -> bool) -> Vec<Draw> {
+@@ -691,6 +710,30 @@ mod tests {
+         assert_eq!(sprout_frame(0, 1, true), (0, true));
+     }
+ 
++    #[test]
++    fn tee_arrows_follow_the_hole_and_the_view() {
++        // an unopened hole keeps the round mark whatever its facing or bend
++        assert_eq!(tee_arrow(0, 2, 0x20, 0), 0);
++        // facing 6 (straight, default view): heading (0 - 6 - 2) & 7 = 0, the first arrow (TeeA0002)
++        assert_eq!(tee_arrow(4, 6, 0, 0), 1);
++        // facing 2: heading 4, set 13 (TeeA0014); a dogleg left one on, a dogleg right two on
++        assert_eq!(tee_arrow(4, 2, 0, 0), 13);
++        assert_eq!(tee_arrow(4, 2, 0x20, 0), 14);
++        assert_eq!(tee_arrow(5, 2, 0x40, 0), 15);
++        // a quarter turn of the view (camera 2) moves the heading two places: three sets each
++        assert_eq!(tee_arrow(4, 2, 0, 2), 19);
++        assert_eq!(tee_arrow(4, 2, 0, 4), 1);
++        assert_eq!(tee_arrow(4, 2, 0, 6), 7);
++        // every result is one of the 25 tee pictures
++        for f in -8..8 {
++            for c in [0, 2, 4, 6] {
++                for fl in [0, 0x20, 0x40] {
++                    assert!((1..25).contains(&tee_arrow(3, f, fl, c)));
++                }
++            }
++        }
++    }
++
+     #[test]
+     fn rock_cuts_follow_the_sheet() {
+         // Parkland set 1 (top right), the first column; Desert set 2 (lower half), column 6; empty slots and blocks past Links
+diff --git a/crates/sg-core/src/terrain.rs b/crates/sg-core/src/terrain.rs
+index 12b7cb5..65f4adb 100644
+--- a/crates/sg-core/src/terrain.rs
++++ b/crates/sg-core/src/terrain.rs
+@@ -129,6 +129,16 @@ impl TextureCatalog {
+         let mut found = 0;
+         for t in 0..TYPE_COUNT {
+             let Some(name) = NAMES[t] else { continue };
++            if t == TT_TEE as usize {
++                // Terrain.dll's loader (0x1000782d) treats the tees apart: TeeA0001..TeeA0025 are 25 sets of one
++                // picture each (the round mark, then the arrows), set k being file k + 1; a tile's variant byte is its set
++                for v in 1..=25 {
++                    let Some(p) = index.get(&format!("{name}A{v:04}.bmp").to_lowercase()) else { break };
++                    cat.files[t].push(vec![Some(p.clone())]);
++                    found += 1;
++                }
++                continue;
++            }
+             for letter in 'A'..='E' {
+                 let mut vars = vec![None; 9];
+                 let mut have = 0;
+@@ -956,6 +966,17 @@ fn texture_type_for(tile_type: i32, vbyte: i32, param: i32, desert: bool, phase:
+     }
+ }
+ 
++/// A vertex's texture coordinates (top-down) under view quarter turn `phase`, as Terrain.dll's table at 0x10063ca0 has them
++/// (its bottom-up coordinates turned a quarter per phase).
++pub fn view_uv(u: f32, v: f32, phase: i32) -> (f32, f32) {
++    match phase.rem_euclid(4) {
++        1 => (v, 1.0 - u),
++        2 => (1.0 - u, 1.0 - v),
++        3 => (1.0 - v, u),
++        _ => (u, v),
++    }
++}
++
+ /// Appends the 8 triangles of tile (tx,ty). Tile = 3x3 vertex patch (corners, edge midpoints, centre), 50 units apart; quadrants
+ /// split along their NW-SE diagonal; UVs 0, 0.5, 1. Sand (type 7) tiles are dished 13 units like the original. World X/Z are
+ /// centred on the map: x = tx*100 - w*50.
+@@ -967,15 +988,13 @@ pub fn build_tile_triangles(t: &Terrain, tx: i32, ty: i32, out: &mut Vec<TileTri
+     let hgt = t.patch_heights(tx, ty);
+     let ox = tx as f32 * TILE_SIZE - t.w as f32 * TILE_SIZE * 0.5;
+     let oz = ty as f32 * TILE_SIZE - t.h as f32 * TILE_SIZE * 0.5;
+-    let vtx = |j: usize, k: usize| Vertex {
+-        x: ox + k as f32 * TILE_SIZE * 0.5,
+-        y: hgt[j][k],
+-        z: oz + j as f32 * TILE_SIZE * 0.5,
+-        u: k as f32 * 0.5,
+-        v: j as f32 * 0.5,
+-        nx: 0.0,
+-        ny: 1.0,
+-        nz: 0.0,
++    // Terrain.dll takes each vertex's texture coordinates from a table by the view's quarter turn (0x10063ca0, phase
++    // 0x10070a14 at 0x1000e833), so its pictures turn with the view; the port does so for the tees only, whose arrows the exe
++    // picks by the view (decor::tee_arrow) and would otherwise point the wrong way once the view is turned
++    let phase = if ttype == TT_TEE as i32 { t.sand_phase } else { 0 };
++    let vtx = |j: usize, k: usize| {
++        let (u, v) = view_uv(k as f32 * 0.5, j as f32 * 0.5, phase);
++        Vertex { x: ox + k as f32 * TILE_SIZE * 0.5, y: hgt[j][k], z: oz + j as f32 * TILE_SIZE * 0.5, u, v, nx: 0.0, ny: 1.0, nz: 0.0 }
+     };
+ 
+     // Variation per triangle record (rec = 2*quadrant + {0,1}; quadrants NW, NE, SW, SE).
+@@ -1063,10 +1082,92 @@ pub fn build_tile_triangles(t: &Terrain, tx: i32, ty: i32, out: &mut Vec<TileTri
+     }
+ }
+ 
++/// A path tile's neighbours with a path, as Terrain.dll's tile path draw (0x100108f0) adds them up from the neighbours' path
++/// flag (Tile+0x208): north (y - 1) 1, south 2, east (x + 1) 4, west 8.
++pub fn path_mask(n: bool, s: bool, e: bool, w: bool) -> u8 {
++    n as u8 | (s as u8) << 1 | (e as u8) << 2 | (w as u8) << 3
++}
++
++/// The centre of a path tile, by its `path_mask`: what Terrain.dll draws on each of the four triangles between the tile's
++/// centre and two edge midpoints, north-west, north-east, south-west and south-east in that order (the jump table of
++/// 0x100116d0, after the tile's arms: an arm per neighbour, a third of the tile wide, from the centre to the edge, in
++/// `Path.tga`). 0 draws nothing there, 2 the triangle of `PathInside.tga` (the filled corner between two arms), 3 that of
++/// `PathCurve.tga` (the round edge: four of them give a lone tile its round dot, two the round end of a path, one the outside
++/// of a bend). A straight run's centre (masks 3 and 12) is all arm. `PathCap.tga` is loaded but never drawn.
++pub fn path_centre(mask: u8) -> [u8; 4] {
++    const T: [[u8; 4]; 16] = [
++        [3, 3, 3, 3], // alone
++        [0, 0, 3, 3], // N: an end
++        [3, 3, 0, 0], // S
++        [0, 0, 0, 0], // N S: straight
++        [3, 0, 3, 0], // E
++        [0, 2, 3, 0], // N E: a bend
++        [3, 0, 0, 2], // S E
++        [0, 2, 0, 2], // N S E: a T
++        [0, 3, 0, 3], // W
++        [2, 0, 0, 3], // N W
++        [0, 3, 2, 0], // S W
++        [2, 0, 2, 0], // N S W
++        [0, 0, 0, 0], // E W: straight
++        [2, 2, 0, 0], // N E W
++        [0, 0, 2, 2], // S E W
++        [2, 2, 2, 2], // a crossing
++    ];
++    T[mask as usize & 15]
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn path_pieces_follow_the_neighbours() {
++        // a lone tile is the round dot, all curve
++        assert_eq!(path_centre(path_mask(false, false, false, false)), [3; 4]);
++        // straight runs: arms only, no round piece
++        assert_eq!(path_centre(path_mask(true, true, false, false)), [0; 4]);
++        assert_eq!(path_centre(path_mask(false, false, true, true)), [0; 4]);
++        // the end of a run going north: rounded on the south side only
++        assert_eq!(path_centre(path_mask(true, false, false, false)), [0, 0, 3, 3]);
++        // a bend north to east: the inside corner filled, the outside (south-west) rounded
++        assert_eq!(path_centre(path_mask(true, false, true, false)), [0, 2, 3, 0]);
++        // a bend south to west
++        assert_eq!(path_centre(path_mask(false, true, false, true)), [0, 3, 2, 0]);
++        // a T (north, south and east): the two inside corners on the east filled, nothing round
++        assert_eq!(path_centre(path_mask(true, true, true, false)), [0, 2, 0, 2]);
++        assert_eq!(path_centre(15), [2; 4]);
++        // the round piece shows only on a side with no neighbour, the filled corner only between two
++        for m in 0..16u8 {
++            let c = path_centre(m);
++            let (n, s, e, w) = (m & 1 != 0, m & 2 != 0, m & 4 != 0, m & 8 != 0);
++            for (q, (v, h)) in [(n, w), (n, e), (s, w), (s, e)].into_iter().enumerate() {
++                let want = match (v, h) {
++                    (true, true) => 2,
++                    (false, false) => 3,
++                    _ => 0,
++                };
++                assert_eq!(c[q], want, "mask {m} quadrant {q}");
++            }
++        }
++    }
++
++    #[test]
++    fn view_turns_the_picture_a_quarter_per_phase() {
++        // Terrain.dll's table (bottom-up there): under phase 1 the vertex that showed the picture's top-left shows its
++        // bottom-left
++        assert_eq!(view_uv(0.0, 0.0, 0), (0.0, 0.0));
++        assert_eq!(view_uv(0.0, 0.0, 1), (0.0, 1.0));
++        assert_eq!(view_uv(0.0, 0.0, 2), (1.0, 1.0));
++        assert_eq!(view_uv(0.0, 0.0, 3), (1.0, 0.0));
++        assert_eq!(view_uv(0.5, 0.5, 3), (0.5, 0.5));
++        // four quarters come round again
++        let mut p = (0.5, 0.0);
++        for _ in 0..4 {
++            p = view_uv(p.0, p.1, 1);
++        }
++        assert_eq!(p, (0.5, 0.0));
++    }
++
+     #[test]
+     fn tiles_keep_their_own_corners() {
+         let mut t = Terrain::demo_course(4, 4, 1);
+diff --git a/crates/sgtool/src/fixture.rs b/crates/sgtool/src/fixture.rs
+index b3fd04d..ab00d9e 100644
+--- a/crates/sgtool/src/fixture.rs
++++ b/crates/sgtool/src/fixture.rs
+@@ -266,6 +266,8 @@ pub fn write_fixture(dir: &Path, font: Option<&Path>) {
+         };
+         put(dir, &format!("Data/Textures/{theme}/Path.tga"), &path(true));
+         put(dir, &format!("Data/Textures/{theme}/PathX.tga"), &path(true));
++        put(dir, &format!("Data/Textures/{theme}/PathInside.tga"), &path(true));
++        put(dir, &format!("Data/Textures/{theme}/PathInsideX.tga"), &path(true));
+         put(dir, &format!("Data/Textures/{theme}/PathCurve.tga"), &path(false));
+         put(dir, &format!("Data/Textures/{theme}/PathCurveX.tga"), &path(false));
+         put(
+diff --git a/crates/simgolf/src/app.rs b/crates/simgolf/src/app.rs
+index 5e7163c..a14f1bb 100644
+--- a/crates/simgolf/src/app.rs
++++ b/crates/simgolf/src/app.rs
+@@ -1517,9 +1517,15 @@ impl App {
+         }
+     }
+ 
+-    /// Path overlay (our own model): every path tile gets a centre piece, plus an arm toward each path neighbour, cut out of the
+-    /// game's cross shaped Path.tga (arms 0..0.33 / 0.66..1 of the tile, centre between).
++    /// Path overlay, as Terrain.dll draws a path tile (0x100108f0): an arm toward each neighbour with a path, a third of the
++    /// tile wide from its centre to the edge, cut from the cross shaped `Path.tga` (texture 0.33..0.67 across, the third at
++    /// the arm's end along), then the centre's four triangles as `sg_core::terrain::path_centre` picks them (`PathInside.tga`
++    /// between two arms, `PathCurve.tga` rounding the sides without one). A path joined to the clubhouse uses the `X` art,
++    /// one that isn't the plain art (the tile's +0x209 byte, which layPath and updatePath set from the exe's flag 0x40,
++    /// wrapper 0x44a410; the texture slot is 0x21 with it, 0x20 without).
+     fn build_paths(&mut self, g: &mut Gfx) {
++        // the Path styles extra (paths_lamps.rs) draws both arts in its material: there an unjoined path keeps its muddy tint
++        let styled = self.club.extras.path_material() != 0;
+         let t = &self.terrain;
+         if t.path_kind.is_empty() {
+             return;
+@@ -1534,11 +1540,8 @@ impl App {
+         let joined_at =
+             |tx: i32, ty: i32| connected.as_ref().is_none_or(|j| !sg_core::course::inside(tx, ty) || j[sg_core::course::idx(tx, ty)]);
+         let (ox, oz) = (-t.w as f32 * TILE_SIZE * 0.5, -t.h as f32 * TILE_SIZE * 0.5);
+-        struct Piece {
+-            r: [f32; 4],
+-            disc: bool,
+-        }
+-        let mut jobs: Vec<(bool, &'static str, Vec<Vert>)> = Vec::new();
++        // (rank, joined, file, triangles): the arms go down before the centres, as in the DLL's tile draw
++        let mut jobs: Vec<(u8, bool, &'static str, Vec<Vert>)> = Vec::new();
+         for ty in 0..t.h {
+             for tx in 0..t.w {
+                 let kind = t.path_at(tx, ty);
+@@ -1560,30 +1563,12 @@ impl App {
+                 let s = t.path_at(tx, ty + 1) != 0;
+                 let w = t.path_at(tx - 1, ty) != 0;
+                 let e = t.path_at(tx + 1, ty) != 0;
+-                let links = n as i32 + s as i32 + w as i32 + e as i32;
+-                let file = if kind == 2 { "PathX.tga" } else { "Path.tga" };
+-                let disc_file = if kind == 2 { "PathCurveX.tga" } else { "PathCurve.tga" };
+-                let (a, b) = (0.33f32, 0.67f32);
+-                let straight = (n && s && !w && !e) || (w && e && !n && !s);
+-                let mut pieces = Vec::new();
+-                if links >= 3 || straight {
+-                    pieces.push(Piece { r: [a, a, b, b], disc: false });
+-                } else {
+-                    pieces.push(Piece { r: [0.22, 0.22, 0.78, 0.78], disc: true });
+-                }
+-                if n {
+-                    pieces.push(Piece { r: [a, 0.0, b, a], disc: false });
+-                }
+-                if s {
+-                    pieces.push(Piece { r: [a, b, b, 1.0], disc: false });
+-                }
+-                if w {
+-                    pieces.push(Piece { r: [0.0, a, a, b], disc: false });
+-                }
+-                if e {
+-                    pieces.push(Piece { r: [b, a, 1.0, b], disc: false });
+-                }
+                 let joined = joined_at(tx, ty);
++                let [arm_file, inside_file, curve_file] = if joined {
++                    ["PathX.tga", "PathInsideX.tga", "PathCurveX.tga"]
++                } else {
++                    ["Path.tga", "PathInside.tga", "PathCurve.tga"]
++                };
+                 let vert = |wx: f32, wz: f32, u: f32, v: f32| {
+                     let y = t.height_at(wx, wz) + 1.5;
+                     let e = 12.0;
+@@ -1593,37 +1578,73 @@ impl App {
+                     let l = (nx * nx + ny * ny + nz * nz).sqrt();
+                     let mut vv = Vert::new(wx, y, wz, u, v);
+                     vv.normal = [nx / l, ny / l, nz / l];
+-                    if !joined {
+-                        vv.color = [0.45, 0.32, 0.22, 1.0]; // unconnected paths: the same artwork in a muddy brown
++                    if styled && !joined {
++                        vv.color = [0.45, 0.32, 0.22, 1.0];
+                     }
+                     vv
+                 };
+-                for p in &pieces {
++                // a point of the tile (u, v in 0..1, v = 0 the north edge) with its texture coordinates
++                let q = |u: f32, v: f32, tu: f32, tv: f32| vert(ox + (tx as f32 + u) * TILE_SIZE, oz + (ty as f32 + v) * TILE_SIZE, tu, tv);
++                let (a, b) = (1.0f32 / 3.0, 2.0f32 / 3.0);
++                // arms: (u0, v0, u1, v1) on the tile; the texture's third at that end along the arm, the same across
++                // (and whether it runs along v, and whether it is on the far side, south or east)
++                let arms = [
++                    (n, [a, 0.0, b, 0.5], true, false),
++                    (s, [a, 0.5, b, 1.0], true, true),
++                    (w, [0.0, a, 0.5, b], false, false),
++                    (e, [0.5, a, 1.0, b], false, true),
++                ];
++                for (on, r, along_v, far) in arms {
++                    if !on {
++                        continue;
++                    }
++                    // the half tile from the centre to the edge takes the texture's outer third: 0.5 -> 1/3 or 2/3, edge -> 0 or 1
++                    let tex = |c: f32| if far { a + c * b } else { c * b };
+                     let mut v = Vec::new();
+                     const D: i32 = 2;
+                     for j in 0..D {
+                         for i in 0..D {
+-                            let u0 = p.r[0] + (p.r[2] - p.r[0]) * i as f32 / D as f32;
+-                            let u1 = p.r[0] + (p.r[2] - p.r[0]) * (i + 1) as f32 / D as f32;
+-                            let v0 = p.r[1] + (p.r[3] - p.r[1]) * j as f32 / D as f32;
+-                            let v1 = p.r[1] + (p.r[3] - p.r[1]) * (j + 1) as f32 / D as f32;
+-                            // Disc pieces map the whole texture onto the rectangle.
+-                            let tu = |u: f32| if p.disc { (u - p.r[0]) / (p.r[2] - p.r[0]) } else { u };
+-                            let tv = |v: f32| if p.disc { (v - p.r[1]) / (p.r[3] - p.r[1]) } else { v };
+-                            let q =
+-                                |u: f32, vv: f32| vert(ox + (tx as f32 + u) * TILE_SIZE, oz + (ty as f32 + vv) * TILE_SIZE, tu(u), tv(vv));
+-                            let (q00, q10, q11, q01) = (q(u0, v0), q(u1, v0), q(u1, v1), q(u0, v1));
++                            let u0 = r[0] + (r[2] - r[0]) * i as f32 / D as f32;
++                            let u1 = r[0] + (r[2] - r[0]) * (i + 1) as f32 / D as f32;
++                            let v0 = r[1] + (r[3] - r[1]) * j as f32 / D as f32;
++                            let v1 = r[1] + (r[3] - r[1]) * (j + 1) as f32 / D as f32;
++                            let p = |u: f32, vv: f32| {
++                                let (tu, tv) = if along_v { (u, tex(vv)) } else { (tex(u), vv) };
++                                q(u, vv, tu, tv)
++                            };
++                            let (q00, q10, q11, q01) = (p(u0, v0), p(u1, v0), p(u1, v1), p(u0, v1));
+                             v.extend_from_slice(&[q00, q10, q11, q00, q11, q01]);
+                         }
+                     }
+-                    jobs.push((joined, if p.disc { disc_file } else { file }, v));
++                    jobs.push((0, joined, arm_file, v));
++                }
++                // the centre's triangles (NW, NE, SW, SE): two edge midpoints and the centre, the same part of the texture,
++                // split once more so they follow the ground
++                let centre = sg_core::terrain::path_centre(sg_core::terrain::path_mask(n, s, e, w));
++                let tris = [[(0.0, 0.5), (0.5, 0.0)], [(0.5, 0.0), (1.0, 0.5)], [(0.0, 0.5), (0.5, 1.0)], [(0.5, 1.0), (1.0, 0.5)]];
++                for (piece, [p1, p2]) in centre.into_iter().zip(tris) {
++                    let file = match piece {
++                        2 => inside_file,
++                        3 => curve_file,
++                        _ => continue,
++                    };
++                    let c = (0.5f32, 0.5f32);
++                    let mid = |p: (f32, f32), r: (f32, f32)| ((p.0 + r.0) * 0.5, (p.1 + r.1) * 0.5);
++                    let (m1, m2, m3) = (mid(c, p1), mid(p1, p2), mid(p2, c));
++                    let p = |pt: (f32, f32)| q(pt.0, pt.1, pt.0, pt.1);
++                    let mut v = Vec::new();
++                    for tri in [[c, m1, m3], [m1, p1, m2], [m3, m2, p2], [m1, m2, m3]] {
++                        v.extend(tri.map(p));
++                    }
++                    jobs.push((1, joined, file, v));
+                 }
+             }
+         }
++        jobs.sort_by_key(|j| j.0);
+         let mut paths: BTreeMap<usize, (TextureId, Vec<Vert>)> = BTreeMap::new();
+         let mut mud: BTreeMap<usize, (TextureId, Vec<Vert>)> = BTreeMap::new();
+         let mut order: HashMap<&'static str, usize> = HashMap::new();
+-        for (joined, file, v) in jobs {
++        for (_, joined, file, v) in jobs {
+             // (the Path styles and lamps extra's materials: paths_lamps.rs)
+             let Some(tex) = self.path_texture(g, file) else { continue };
+             let next = order.len();
+@@ -1931,6 +1952,39 @@ impl App {
+         });
+     }
+ 
++    /// The pictures of the holes' tee tiles (sg_core::decor::tee_arrow): the exe rewrites a tee's variant byte as it draws the
++    /// tile each frame (0x4120ae) and the terrain is redrawn when one changes (opening a hole, turning the view). The port keeps
++    /// the picture in the renderer's terrain only, so the land and its saves are as before.
++    fn update_tee_arrows(&mut self) {
++        use sg_core::course::{f, idx, inside, t};
++        let camera = 2 * ((self.rot / 90.0).round() as i32).rem_euclid(4);
++        let c = &self.course;
++        let mut changed = false;
++        for a in 0..self.terrain.w {
++            for b in 0..self.terrain.h {
++                if !inside(a, b) {
++                    continue;
++                }
++                let i = idx(a, b);
++                let h = (c.flags[i] & f::LOW) as usize;
++                if c.ty[i] != t::TEE || h == 0 || h >= self.club.holes.len() {
++                    continue;
++                }
++                let o = self.terrain.tile_index(a, b);
++                if self.terrain.ty[o] != sg_core::terrain::TT_TEE {
++                    continue;
++                }
++                let r = &self.club.holes[h];
++                let v = sg_core::decor::tee_arrow(r.par, r.tee_facing, r.flags, camera);
++                if self.terrain.variation[o] != v {
++                    self.terrain.variation[o] = v;
++                    changed = true;
++                }
++            }
++        }
++        self.dirty |= changed;
++    }
++
+     /// Flags on the cup tiles and tee markers on the open holes' tees, as the exe draws them every frame.
+     fn update_decor_props(&mut self) {
+         self.props.retain(|p| !p.decor);
+@@ -2870,6 +2924,7 @@ impl App {
+         self.update_weed_props();
+         self.update_tree_growth();
+         self.update_decor_props();
++        self.update_tee_arrows();
+         for p in self.props.iter_mut() {
+             if p.animated {
+                 if let Some(b) = p.body {
+@@ -3404,9 +3459,9 @@ impl App {
+                 }
+                 continue;
+             }
+-            // tees use this byte as their look
++            // a new tee is drawn with the round mark (0x420760 clears its variant byte) until its hole opens (tee_arrows)
+             let vb = match self.land.as_ref() {
+-                _ if pe.ty == 0 => ((x * 7 + y * 13) as u32 % 5) as i32,
++                _ if pe.ty == 0 => 0,
+                 Some(l) if keep => l.var[li] as i32,
+                 _ => want,
+             };
+diff --git a/crates/simgolf/src/main.rs b/crates/simgolf/src/main.rs
+index 961c9c1..8e03dff 100644
+--- a/crates/simgolf/src/main.rs
++++ b/crates/simgolf/src/main.rs
+@@ -1362,6 +1362,12 @@ impl Stage {
+             }
+         }
+         app.terrain = Terrain::demo_course(40, 40, app.seed);
++        // the demo's tees have no holes: the round mark (their variant byte is Terrain.dll's tee set, 1.. the arrows)
++        for i in 0..app.terrain.ty.len() {
++            if app.terrain.ty[i] == sg_core::terrain::TT_TEE {
++                app.terrain.variation[i] = 0;
++            }
++        }
+         app.land = None;
+         // the graphics mode, before any art is loaded: Classic unless HD was chosen (--hd or the saved choice) and a pack exists
+         if let Some(d) = &o.hd_pack {
+diff --git a/crates/simgolf/src/prefs_search.rs b/crates/simgolf/src/prefs_search.rs
+index c78f5ab..33e8952 100644
+--- a/crates/simgolf/src/prefs_search.rs
++++ b/crates/simgolf/src/prefs_search.rs
+@@ -273,7 +273,8 @@ mod tests {
+         let rain = search("rain", false, &p);
+         assert!(rain.iter().any(|&h| matches!(h, Hit::Enhanced(i) if enhanced::OPTIONS[i].key == "fx_rain")));
+         let sandbox = search("sandbox:", false, &p);
+-        assert_eq!(sandbox, (8..=9).map(|i| Hit::Extra(ExtrasLine::Game(i))).collect::<Vec<_>>(), "the two sandbox switches");
++        let want: Vec<_> = [8, 9, sg_core::extras::NO_WEEDS].into_iter().map(|i| Hit::Extra(ExtrasLine::Game(i))).collect();
++        assert_eq!(sandbox, want, "the three sandbox switches");
+         // words in any order and case, each must be there
+         assert_eq!(search("NORMAL calendar", false, &p), vec![Hit::Extra(ExtrasLine::Calendar)]);
+         // the ticks on Preferences itself, and the Info page's grouped lines by their words
+diff --git a/docs/EDITING.md b/docs/EDITING.md
+index 06fe8d9..34b7603 100644
+--- a/docs/EDITING.md
++++ b/docs/EDITING.md
+@@ -28,10 +28,16 @@ drawn as a wall. The keyboard's round brush (no panel art) moves each corner of
+ 
+ ## Paths and extra tile types
+ 
+-Paths are an overlay on top of the terrain, one flag per tile (0 none, 1 gravel, 2 paved). This is OUR model: how the original
+-stores and connects paths lives in golf.exe, which is not read. Terrain.dll only gives the artwork: `Path.tga`, `PathCurve.tga`,
+-`PathCap.tga`, `PathInside.tga` and the paved `*X.tga` versions (64x64 with alpha). The game cuts a centre piece and an arm
+-toward each neighbouring path tile out of the cross shaped `Path.tga`, and uses the round `PathCurve.tga` for path ends and bends.
++Paths are an overlay on top of the terrain, one flag per tile (0 none, 1 gravel, 2 paved: the port's own; the exe has one
++Pathway and both values draw alike). Each path tile is drawn as Terrain.dll draws it (0x100108f0, `App::build_paths`): an
++arm toward each neighbouring path tile, a third of the tile wide from the centre to the edge, cut from the cross shaped
++`Path.tga`; then the centre's four triangles (centre and two edge midpoints) by the tile's neighbours
++(`sg_core::terrain::path_centre`, the jump table of 0x100116d0): `PathInside.tga` between two arms, `PathCurve.tga` on the
++sides with no neighbour, nothing elsewhere. So a lone tile is a round dot, a path end is rounded, a bend has a filled inside
++and a rounded outside, and a straight run is all arm. A path joined to the clubhouse uses the grey `*X.tga` art, one that is
++not the plain (tan) art: the tile's byte +0x209, which layPath and updatePath set from the exe's flag 0x40 (texture slot 0x21
++with it, 0x20 without; loader 0x10007c00: per slot Path, PathCap, PathInside, PathCurve). `PathCap.tga` is loaded but
++never drawn.
+ Like Terrain.dll (its draw flag, Tile+0x20a, docs/PARITY.md), no path is drawn on a tee, green, fairway, firm fairway, pot
+ bunker or building tile: the ground shows, and the neighbouring paths' arms stop at its edge.
+ `PathCap` and `PathInside` are not used yet.
+@@ -124,7 +130,8 @@ The golfer route and clubhouse position belong to the demo and are not saved; th
+ ## Clubhouse connection, hole report and staff
+ 
+ - A path is joined when the exe's clubhouse flood reaches it (tile flag 0x40, `Land::joined_tiles`); the terrain renderer gets
+-  that flag with each path (layPath, wrapper 0x44a410). Unjoined paths are drawn in a muddy brown (the look is the port's own).
++  that flag with each path (layPath, wrapper 0x44a410), which picks the art: grey `PathX` joined, tan `Path` not (see Paths
++  above). With the Path styles extra's materials an unjoined path is tinted a muddy brown instead (the port's own).
+ - The console's course summary (after every edit) lists each open hole's par and yards and how many path tiles are joined.
+ - Shift+C, Shift+R, Shift+G, Shift+V hire a Club Pro, Ranger, Groundskeeper or Soda Vendor. Ctrl with the same key fires one. The title bar shows fun, attitude (red/yellow/green) and staff count.
+ - Effects, wages and fun deltas are placeholders. A Ranger speeds play by 20%, a Club Pro and Soda Vendor raise fun. Wages are 30, 25, 20 and 15 a day.
+diff --git a/docs/PARITY.md b/docs/PARITY.md
+index 4a963ee..411b993 100644
+--- a/docs/PARITY.md
++++ b/docs/PARITY.md
+@@ -166,6 +166,7 @@ Tested headless only (a hooked match run to a win, the tutorial page render); no
+ | Terrain button tooltip | EXACT, DERIVED text file match | 0x433190: the translucent frame (x - 80, 402, 160 x 112) with its TransPopups tab strip, the name, " $" and the cost in Manual SSi 15, the lie's mood face, the description from Interface/<theme>.txt (the line after "*Name", matched without case: DERIVED) wrapped at 128 in Arial Bold 10, the bounce and roll meters with the GBUBBLES ball; the exe's "Lie:" words are built and never drawn. The amenity strip's box is still a PLACEHOLDER |
+ | Speech bubbles (thoughts, advisor) | EXACT, DERIVED tail | Text top at zoom * 10 above the person, Arial Bold 10 at zoom 4 (Manual SSi 15 above), a 10 pixel half black line the text's width plus 8, the tail cut (512, 140) of course1.pcx at (x + 4, y + 10) through the halving table; the tail's shape (its darker pixels) is DERIVED |
+ | Flower beds under rotation | EXACT | 0x41266b rotates the neighbour mask right one place per quarter turn (0x5685f4 / 2) before the piece table, so pieces follow the screen; the single and four-sided pieces keep view (a - 2b) & 3 whatever the camera |
++| Tee arrows (issue #100) | EXACT | The tile pass (0x4120ae..0x41232b) rewrites each drawn tee tile's variant byte from its hole: 0 (TeeA0001, the round mark) while the hole is not open, else ((0x5685f4 - tee facing - 2) & 7) * 3 + 1, plus 1 for a dogleg left (hole flag 0x20), plus 2 for a dogleg right (0x40), the byte being Terrain.dll's tee set (its loader 0x1000782d reads TeeA0001..TeeA0025 as 25 sets). Terrain.dll turns every vertex's texture coordinates a quarter per view phase (table 0x10063ca0), which the camera term undoes, so the arrow stays on the hole in every view; the port turns the tee tiles' coordinates only (`terrain::view_uv`) and keeps the byte in the renderer's terrain, not the saved land. `decor::tee_arrow`, `App::update_tee_arrows` |
+ | Landmarks on the course | EXACT | 0x463180 case 4: sprite 0x168 + type in palette 100 + type, view (facing + rot / 2) & 3, type 3 turning by the full eighth count |
+ | Weedy flower bed palette | EXACT | The exe loads palette 0xbb only from flics\bldgs\flowers\...IckyPal, which the disc does not have, so the load fails and the palette object stays empty. The tile loop's paletted blit (0x4741b0, jgl.dll sprite vtable +0x78 at 0x100098c0) keeps the palette it is given in the sprite object and, given none, draws in the one kept (the +0x6c blit restores it, +0x78 and +0x4c do not). So a weedy bed shows the colour its piece sprite was last drawn in: the previous bed of that piece in the tile loop (b outer, a inner, tiles on the screen), or the Flowers design strip's last icon of that shape (0x432200 draws through the same sprites after the map), or the FLC's own palette before any. `App::bed_palette`, render.rs |
+ | Edge of the property (cliff) | EXACT | Terrain.dll 0x1000ea30: every tile not out of bounds gets, on each side whose neighbour exists and is type 20, a face from the side's end vertices down to height -75 textured once with the theme's strata.bmp; sides drawn by view (-y: views 1, 2; +y: 0, 3; -x: 0, 1; +x: 2, 3) with the normal table at 0x10063c40 (two per side by view parity, not unit length, so the shader no longer normalises normals). The map's own border has no wall. Matches footage p1 1700 (the stone edge along Dolphin Coast). `App::build_edge_walls` |
+@@ -173,6 +174,7 @@ Tested headless only (a hooked match run to a win, the tutorial page render); no
+ | Original bugs | fixed, setting | docs/FIXES.md: water above sea level drawn at its level (no black triangles at waterfalls), no second lot on a standing one, upgrades offered when unlocked, Esc closes the golfer card, new arrivals do not overwrite slow golfers; behind "Fix the original game's bugs" (Preferences; on by default, Classic too). HD bank rocks, Enhanced reflections on stepped water, wide-window culling and sprite frame bounds fixed always |
+ | World overlay lines | EXACT | Terrain::drawLine's last argument is the alpha in tenths and its colour each 5-bit channel times 8 over 255 (Terrain.dll 0x100048a0). Every world line passes 7: aim line and its shadow (0x41bbdc), hole length line (0x41af71), elevation block outline (0x41617f), footprint (0x419e6a), landmark ring and shot analysis circles (0x407c60), analysis tracks (0x41d5f0), sweet shot streak (0x415809); the hole layout path's white line 9 over a black one at 7 (0x41382f, 0x4137fe). `ui::line_rgba` |
+ | Paths on course tiles | EXACT | Terrain.dll keeps a draw flag beside the path flag (Tile+0x20a, +0x208): setPath (0x10013400) and setType (0x10014020, through 0x1000d480, 0x1000d540 and 0x10015230) clear it on tees, greens, fairways, firm fairways, types 7 and 9 and buildings, and the tile's path draw (0x100108f0) returns without it, so those tiles show their ground; neighbours read the path flag and still run their arms up to the tile. `App::build_paths` |
++| Path pieces and colours | EXACT | Terrain.dll 0x100108f0: an arm per neighbour with a path (N 1, S 2, E 4, W 8), a third of the tile wide from the centre to the edge, from Path.tga's outer third; then 0x100116d0 picks per mask what goes on the centre's four triangles (centre and two edge midpoints): PathInside between two arms, PathCurve on the sides with no neighbour (a lone tile all four, an end two, a bend's outside one), nothing on a straight. The art set is the tile's +0x209 byte, set by layPath/updatePath from the exe's clubhouse flag 0x40 (wrapper 0x44a410): the grey `*X` art joined, the tan plain art not (issue #101). `sg_core::terrain::path_centre`, `App::build_paths` |
+ | Bridges under rotation | EXACT | 0x41192c reads the four path neighbours by screen heading ((0x5685f4 + 2k) & 7), so the masks turn right one place per quarter turn before the piece table, like the flower beds; the caps' screen offsets follow the screen |
+ | Wildlife kind table | EXACT | 0x4c1998, nine records of 18 bytes: name (Elk, Crane, Flamingo, Sheep, Crocodile, Snake, Gila, Road runner, Duck), habitat type (14, 4, 15, 4, 4, 12, 4, 4, 4) and theme mask (9, 1, 4, 8, 4, 6, 2, 2, 12), read from the publisher exe |
+ | Player Comments report | EXACT | 0x4546b0: rows from the header piece's height + 22 (124), words 2 lower; nothing in place of the rows when none was recorded; OkStates tick at (591, bottom piece + 14) |
+diff --git a/docs/TERRAIN.md b/docs/TERRAIN.md
+index 7878c4d..e50688d 100644
+--- a/docs/TERRAIN.md
++++ b/docs/TERRAIN.md
+@@ -78,7 +78,12 @@ second "Overgrowth" (probably a copy-paste slip in the original).
+   default), 1 Tropical, 2 Desert, 3 Links (inferred from jump table order).
+ * For each type the loader tries sets `A`..`E`: file `<TypeName><Set>0001.bmp`; if it exists it
+   also loads `0002`..`0009`. Stops at the first missing set. Stored in a global table
+-  `tex[37 types][25 sets][9 variations]`. Type 0 (Tee) uses a slightly different loop.
++  `tex[37 types][25 sets][9 variations]`. Type 0 (Tee) uses a slightly different loop: TeeA0001..TeeA0025 become sets
++  0..24 of one picture each (the round mark, then 24 arrows, three per heading); golf.exe picks the set per frame (PARITY.md,
++  "Tee arrows").
++* Texture coordinates come from a table by the view phase (0x10063ca0, indexed at 0x1000e833 with the phase 0x10070a14 also
++  used for sand): each phase turns the picture a quarter, so the ground's pictures turn with the view. The port does this for
++  tee tiles only (`view_uv`).
+ * Textures are 64x64 24-bit BMPs, built with `gluBuild2DMipmaps`, linear filtering, repeat wrap.
+ * Overlays loaded per theme: `Path.tga`, `PathCap.tga`, `PathInside.tga`, `PathCurve.tga`, the same
+   four with an `X` suffix, `CliffTest.bmp`, `RetainWallA.bmp`, `strata.bmp` (texture ids 35, 34 and 36 in that order of the
