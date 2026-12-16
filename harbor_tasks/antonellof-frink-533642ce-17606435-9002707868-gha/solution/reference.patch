@@ -1,0 +1,1729 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 6679846..2a46e40 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -29,14 +29,29 @@ are the ones worth reading twice.
+   2.2e-6 (Metal GEMM), tokenizer MATCH with the new `qwen35`
+   pre-tokenizer pattern. M2 Pro: pp128 34.0 / tg32 7.0 tok/s (fork
+   66.6 / 11.5). `PQ2_0` (142) is recognised and refused.
+-- `WeightMatrix::apply_pair` and a GPU arm in `apply_three`: two or
+-  three projections of one activation go into one command buffer
+-  through `apply_gpu_multi` (a delta-net layer's `qkv` and `z`, q/k/v)
+-  instead of one round trip each.
++- **PrismML's Hadamard rotation runs on the GPU** for a decode token
++  (`ferrox-metal/src/hadamard.rs`): `perm -> signs -> FWHT` encoded into
++  the SAME command buffer as the matvecs it feeds, so the host neither
++  runs the butterfly nor ships a second vector. With it, a folded FFN
++  can take the fused `gate -> SwiGLU -> down` launch, which halves a
++  Bonsai layer's submissions. Interleaved A/B on an M2 Pro, three reps
++  each, raw sequence `base 6.69, branch 7.30, base 6.68, branch 7.25`:
++  **tg32 +9%**, `pp128` unchanged. A batch keeps the HOST rotation and
++  the module says why: the same prologue cost prefill 6% there, because
++  `transform_rows` is already parallel across cores while the kernel
++  serialises into the GEMM's command buffer.
++- `WeightMatrix::apply_pair`, `apply_many`, and a GPU arm in
++  `apply_three`: every projection of ONE activation goes into one
++  command buffer through `apply_gpu_multi` instead of a round trip
++  each. A gated delta-net layer now sends `qkv`, `z` and its gate
++  logits together, which is one submission per layer rather than two
++  or three; on Bonsai that was NEUTRAL (tg32 7.2 either way, those
++  buffers are small), and it is kept for collapsing the split and
++  fused gate spellings onto one call rather than for speed.
+ 
+ ### Fixed
+ 
+-- **Three hand-written copies of the Metal kind table, each lagging
++- **Four hand-written copies of the Metal kind table, each lagging
+   it.** `rows_per_threadgroup` walked its own list of matvec kinds, so
+   a kernel absent from the copy dispatched at one row per threadgroup
+   and returned zeros for most rows (the PTQ1_0 matvec, on its first
+@@ -44,7 +59,9 @@ are the ones worth reading twice.
+   dispatch each matched kinds by hand and lacked Q5_0 and PTQ1_0, so a
+   Q5_0 gate/up pair ran as two launches and a Q5_0 prefill as N
+   matvecs while `gemm_supported` claimed, and the kernel registry
+-  recorded, a GEMM. All three read the one table now
++  recorded, a GEMM; and `apply_gpu_dense_ffn_swiglu`'s own six-row
++  match kept both kinds off the fused FFN entirely. All four read the
++  one table now
+   (`MATVEC_KINDS`, `Metal::matvec_kernel`, `launch_mul_mm_sg` off
+   `mul_mm_sg_meta`), with tests holding each to it.
+ - **`ferrox bench` refused every hybrid model** (`layer 0 consumed 0
+diff --git a/CLAUDE.md b/CLAUDE.md
+index f31c221..109cf0e 100644
+--- a/CLAUDE.md
++++ b/CLAUDE.md
+@@ -1357,10 +1357,17 @@ PTQ1_0 matvec returned zeros on its first run because
+ had been quietly running Q5_0 through their fallbacks for two weeks
+ while the capability table and the kernel registry said otherwise.
+ Each is derived from the one table now, with a test that holds it.
+-The speed gap that remains (7.0 vs 11.5 tok/s decode, 34 vs 67
+-prefill on the M2 Pro) is structural: ~200 command buffers a token
+-where the fork encodes one graph, and the delta-net recurrence on the
+-CPU.
++The speed gap that remains (7.3 vs 11.5 tok/s decode, 32 vs 67
++prefill on the M2 Pro) is structural: ~120 command buffers a token at
++0.166 ms of submission latency each, where the fork encodes one graph,
++and the delta-net recurrence on the CPU. Two of the levers pulled at
++it are worth as much as the one that worked: the device-side Hadamard
++bought 9% of decode (it let the folded FFN take the fused launch) and
++COST 6% of prefill, where the host transform is already parallel; and
++a spin-then-block wait on the command buffer, aimed at that 0.166 ms,
++measured 3.7 tok/s against 7.1 -- polling the status through objc
++takes the core the host work needs. Both are recorded where the code
++is, so the next attempt starts after them.
+ 
+ Do not read the architecture catalog as a support matrix. `ferrox
+ parity` is the oracle: its tokenizer half matches llama.cpp on every
+diff --git a/crates/ferrox-core/src/weight_matrix.rs b/crates/ferrox-core/src/weight_matrix.rs
+index 46c80cd..6af3360 100644
+--- a/crates/ferrox-core/src/weight_matrix.rs
++++ b/crates/ferrox-core/src/weight_matrix.rs
+@@ -1464,6 +1464,32 @@ impl WeightMatrix {
+         crate::par::join2(|| a.apply(x), || b.apply(x))
+     }
+ 
++    /// Any number of projections of ONE activation, in one GPU
++    /// submission where the backend allows it.
++    ///
++    /// [`Self::apply_pair`] and [`Self::apply_three`] are this for the
++    /// two arities that read better at their call sites; a gated
++    /// delta-net layer projects `qkv`, `z` and its gate logits from the
++    /// same normed vector and so takes this one, which is one command
++    /// buffer per layer rather than two.
++    pub fn apply_many(mats: &[&Self], x: &[f32]) -> Vec<Vec<f32>> {
++        if mats.len() < 2 {
++            return mats.iter().map(|m| m.apply(x)).collect();
++        }
++        if Self::gpu_dense_active() {
++            #[cfg(any(feature = "cuda", feature = "metal"))]
++            if let Some(outs) = Self::apply_gpu_multi(mats, x) {
++                return outs;
++            }
++            return mats.iter().map(|m| m.apply(x)).collect();
++        }
++        // The CPU pool spreads ONE matvec across every core already, so
++        // the arms run in sequence there for the reason `apply_three`
++        // records: overlapping them buys a fork-join the persistent
++        // pool does not pay.
++        mats.iter().map(|m| m.apply(x)).collect()
++    }
++
+     /// Whether a dense matvec would go to an accelerator right now.
+     fn gpu_dense_active() -> bool {
+         #[cfg(feature = "metal")]
+@@ -3076,6 +3102,19 @@ impl WeightMatrix {
+             return Some(out);
+         }
+         if let WeightMatrix::Folded { base, fold } = self {
++            // The rotation goes into the matvec's own command buffer
++            // when Metal can serve it, so the host neither runs the
++            // butterfly nor ships a second vector. Every other backend
++            // takes the host transform, which is the definition both
++            // sides are checked against.
++            #[cfg(feature = "metal")]
++            if metal_dense_enabled() {
++                if let Some(plan) = fold.metal_plan(x.len()) {
++                    if let Some(out) = base.apply_gpu_folded(x, Some(&plan)) {
++                        return Some(out);
++                    }
++                }
++            }
+             return base.apply_gpu(&fold.transform_input(x));
+         }
+ 
+@@ -3163,6 +3202,41 @@ impl WeightMatrix {
+     /// should fall back to sequential [`Self::apply`].
+     #[cfg(any(feature = "cuda", feature = "metal"))]
+     pub fn apply_gpu_multi(mats: &[&WeightMatrix], x: &[f32]) -> Option<Vec<Vec<f32>>> {
++        Self::apply_gpu_multi_folded(mats, x, None)
++    }
++
++    /// One matrix through the fused path, with an optional device-side
++    /// Hadamard prologue. The single-matrix caller of
++    /// [`Self::apply_gpu_multi_folded`], so a folded projection and a
++    /// folded q/k/v triple take the same launch.
++    #[cfg(feature = "metal")]
++    pub(crate) fn apply_gpu_folded(
++        &self,
++        x: &[f32],
++        fold: Option<&ferrox_metal::hadamard::FoldPlan<'_>>,
++    ) -> Option<Vec<f32>> {
++        Self::apply_gpu_multi_folded(&[self], x, fold).map(|mut outs| outs.pop().unwrap())
++    }
++
++    /// [`Self::apply_gpu_multi`] with PrismML's folded rotation applied
++    /// to `x` on the device before the matvecs read it.
++    ///
++    /// `fold` is Metal-only: the rotation kernel is
++    /// `ferrox_metal::hadamard`, and a CUDA or Vulkan caller takes the
++    /// host butterfly rather than a rotation nothing there implements.
++    #[cfg(any(feature = "cuda", feature = "metal"))]
++    pub(crate) fn apply_gpu_multi_folded(
++        mats: &[&WeightMatrix],
++        x: &[f32],
++        #[cfg(feature = "metal")] fold: Option<&ferrox_metal::hadamard::FoldPlan<'_>>,
++        #[cfg(not(feature = "metal"))] fold: Option<&()>,
++    ) -> Option<Vec<Vec<f32>>> {
++        // Off Metal there is no rotation kernel, so `None` is the only
++        // value this can take and nothing below reads it. Bound here
++        // rather than renamed, because the parameter is part of one
++        // signature both builds call.
++        #[cfg(not(feature = "metal"))]
++        let _ = &fold;
+         if mats.is_empty() {
+             return None;
+         }
+@@ -3295,7 +3369,12 @@ impl WeightMatrix {
+                     rows_per_tg,
+                 });
+             }
+-            match ferrox_metal::gpu::launch_matvec_fused(x, &launches) {
++            match ferrox_metal::gpu::launch_matvec_fused_folded(
++                x,
++                &launches,
++                ferrox_metal::gpu::MatvecEpilogue::default(),
++                fold,
++            ) {
+                 Ok(outs) => return Some(outs),
+                 Err(e) => {
+                     eprintln!("ferrox: Metal fused matvec failed, falling back to CPU: {e}");
+@@ -3371,19 +3450,22 @@ impl WeightMatrix {
+                         rows,
+                         cols: _,
+                         kind,
+-                    } = m
++                        // Through the fold, which travels as a plan beside
++                        // the launch rather than as a transformed vector.
++                        // `base()` unwraps a LoRA only, deliberately: an
++                        // adapter is arithmetic this kernel cannot do.
++                    } = (match m {
++                        WeightMatrix::Folded { base, .. } => base.as_ref(),
++                        other => other,
++                    })
+                     else {
+                         return None;
+                     };
+-                    let kind_name = match kind {
+-                        QuantKind::Q8_0 => "Q8_0",
+-                        QuantKind::Q4_0 => "Q4_0",
+-                        QuantKind::Q4K => "Q4_K",
+-                        QuantKind::Q5K => "Q5_K",
+-                        QuantKind::Q6K => "Q6_K",
+-                        QuantKind::IQ4XS => "IQ4_XS",
+-                        _ => return None,
+-                    };
++                    // The one Metal kind table again: this was the
++                    // THIRD hand-written copy of it, and it lacked
++                    // Q5_0 and PTQ1_0, so those kinds ran their FFN as
++                    // three submissions with a host SwiGLU between.
++                    let kind_name = Metal::matvec_kernel(*kind)?;
+                     let (src, fn_name, block_bytes, block_elems, rows_per_tg) =
+                         ferrox_metal::gpu::matvec_launch_meta(kind_name)?;
+                     // A zero-row matrix has no rows to stride over, so
+@@ -3402,13 +3484,35 @@ impl WeightMatrix {
+                         rows_per_tg,
+                     })
+                 }
+-                if let (Some(g), Some(u), Some(d)) =
+-                    (metal_launch(gate), metal_launch(up), metal_launch(down))
+-                {
++                // A folded FFN reads TWO rotated activations: `x`
++                // before gate/up, and the SwiGLU output before `down`.
++                // They are different widths and therefore different
++                // folds, so both travel with the launch rather than
++                // one standing in for the other.
++                let fold_x = gate.hadamard_fold().and_then(|f| f.metal_plan(x.len()));
++                let fold_act = down.hadamard_fold().and_then(|f| f.metal_plan(gate.rows()));
++                let folds_agree = match (gate.hadamard_fold(), up.hadamard_fold()) {
++                    (Some(g), Some(u)) => std::sync::Arc::ptr_eq(g, u) && fold_x.is_some(),
++                    (None, None) => true,
++                    _ => false,
++                } && (down.hadamard_fold().is_none() == fold_act.is_none());
++                if let (Some(g), Some(u), Some(d), true) = (
++                    metal_launch(gate),
++                    metal_launch(up),
++                    metal_launch(down),
++                    folds_agree,
++                ) {
+                     assert_eq!(gate.cols(), x.len());
+                     assert_eq!(up.cols(), x.len());
+                     assert_eq!(down.cols(), gate.rows());
+-                    match ferrox_metal::gpu::launch_dense_ffn_swiglu(&g, &u, &d, x) {
++                    match ferrox_metal::gpu::launch_dense_ffn_swiglu_folded(
++                        &g,
++                        &u,
++                        &d,
++                        x,
++                        fold_x.as_ref(),
++                        fold_act.as_ref(),
++                    ) {
+                         Ok(out) => return Some(out),
+                         Err(e) => {
+                             eprintln!("ferrox: Metal dense FFN fuse failed, falling back: {e}");
+@@ -3441,6 +3545,14 @@ impl WeightMatrix {
+             return Some(out);
+         }
+         if let WeightMatrix::Folded { base, fold } = self {
++            // A BATCH keeps the host rotation, and that is a
++            // measurement rather than an omission: the same device
++            // prologue that pays for itself on a decode token
++            // (`apply_gpu`) cost 6% of Bonsai prefill, because
++            // `transform_rows` is already parallel across cores and the
++            // kernel serialises into the GEMM's own command buffer
++            // instead. `pp128` 33.96 -> 32.04 tok/s on an M2 Pro, three
++            // reps each, which is why `apply_gpu_batch` takes no fold.
+             let transformed = fold.transform_rows(x_batch, batch_size);
+             return base.apply_gpu_batch(&transformed, batch_size);
+         }
+diff --git a/crates/ferrox-core/src/weight_matrix/hadamard.rs b/crates/ferrox-core/src/weight_matrix/hadamard.rs
+index a937f32..be05957 100644
+--- a/crates/ferrox-core/src/weight_matrix/hadamard.rs
++++ b/crates/ferrox-core/src/weight_matrix/hadamard.rs
+@@ -123,6 +123,21 @@ impl HadamardFold {
+         out
+     }
+ 
++    /// This fold as the Metal kernel's plan, so the device applies the
++    /// same three steps in the same order rather than a second reading
++    /// of them. `None` for a fold no kernel serves (a block wider than
++    /// one threadgroup holds), which keeps the host butterfly as the
++    /// answer instead of a wrong rotation.
++    #[cfg(feature = "metal")]
++    pub fn metal_plan(&self, width: usize) -> Option<ferrox_metal::hadamard::FoldPlan<'_>> {
++        let plan = ferrox_metal::hadamard::FoldPlan {
++            block: self.block,
++            signs: self.signs.as_deref(),
++            perm: self.perm.map(|p| (p.hd, p.nk, p.rep)),
++        };
++        plan.check(width).ok().map(|()| plan)
++    }
++
+     /// A stored (rotated) row back to the primal basis: `e = S (H z)`.
+     pub fn restore_row(&self, row: &mut [f32]) {
+         self.check(row.len());
+@@ -203,6 +218,98 @@ pub fn fwht_normalized(x: &mut [f32], block: usize) {
+ mod tests {
+     use super::*;
+ 
++    /// The device rotation IS the host one: same perm, same signs, same
++    /// butterfly, same scale. Run on the M2 Pro; the kernel is the only
++    /// other reading of this transform, and a reading that disagreed
++    /// would move the logits without moving any test that does not
++    /// launch it.
++    #[cfg(feature = "metal")]
++    #[test]
++    #[ignore = "needs a real Metal-capable GPU; run manually with --ignored on Apple Silicon"]
++    fn the_device_fold_matches_the_host_fold() {
++        use crate::weight_matrix::{QuantKind, WeightMatrix};
++        use std::sync::Arc;
++
++        // A Q8_0 identity-ish matrix is beside the point: what is
++        // compared is the ROTATION, so the same base matrix runs twice
++        // and only the path to it differs.
++        let cols = 2048usize;
++        let rows = 64usize;
++        let block = 1024usize;
++        let mut weights = Vec::new();
++        for r in 0..rows {
++            for b in 0..cols / 32 {
++                let _ = (r, b);
++                // f16 1.0; the scale is beside the point here, because
++                // the two paths differ only in WHERE the rotation ran.
++                weights.extend_from_slice(&0x3C00u16.to_le_bytes());
++                for i in 0..32 {
++                    weights.push(((r * 31 + b * 7 + i) % 251) as u8);
++                }
++            }
++        }
++        let base = WeightMatrix::Quantized {
++            data: crate::weight_matrix::WeightBytes::Owned(weights),
++            rows,
++            cols,
++            kind: QuantKind::Q8_0,
++        };
++        let signs: Arc<[f32]> = (0..cols)
++            .map(|i| if i % 3 == 0 { -1.0 } else { 1.0 })
++            .collect::<Vec<_>>()
++            .into();
++        for (label, fold) in [
++            (
++                "signs only",
++                HadamardFold {
++                    block,
++                    signs: Some(Arc::clone(&signs)),
++                    perm: None,
++                    site: FoldSite::Input,
++                },
++            ),
++            (
++                "identity signs",
++                HadamardFold {
++                    block,
++                    signs: None,
++                    perm: None,
++                    site: FoldSite::Input,
++                },
++            ),
++            (
++                "head permutation",
++                HadamardFold {
++                    block,
++                    signs: Some(Arc::clone(&signs)),
++                    // hd * nk * rep == cols
++                    perm: Some(HeadPerm {
++                        hd: 128,
++                        nk: 4,
++                        rep: 4,
++                    }),
++                    site: FoldSite::Input,
++                },
++            ),
++        ] {
++            let x: Vec<f32> = (0..cols).map(|i| (i as f32 * 0.013).sin()).collect();
++            let host = base
++                .apply_gpu(&fold.transform_input(&x))
++                .expect("the base matrix has a Metal matvec");
++            let plan = fold.metal_plan(cols).expect("a 1024 block is servable");
++            let device = base
++                .apply_gpu_folded(&x, Some(&plan))
++                .expect("the folded launch runs");
++            let scale = host.iter().fold(0f32, |m, v| m.max(v.abs())).max(1.0);
++            for (i, (a, b)) in device.iter().zip(host.iter()).enumerate() {
++                assert!(
++                    (a - b).abs() <= 1e-3 * scale,
++                    "{label} row {i}: device={a} host={b}"
++                );
++            }
++        }
++    }
++
+     /// The butterfly is the matrix llama.cpp builds (`llama-model.cpp:
+     /// 2015-2027`), entry for entry, and is its own inverse.
+     #[test]
+diff --git a/crates/ferrox-metal/src/gpu.rs b/crates/ferrox-metal/src/gpu.rs
+index 59e3018..fdb4c3e 100644
+--- a/crates/ferrox-metal/src/gpu.rs
++++ b/crates/ferrox-metal/src/gpu.rs
+@@ -3294,6 +3294,7 @@ pub fn launch_q4_k_mul_mm_sg(
+         "q4_k_mul_mm_sg",
+         144,
+         256,
++        None,
+     )
+ }
+ 
+@@ -3314,6 +3315,7 @@ pub fn launch_q5_k_mul_mm_sg(
+         "q5_k_mul_mm_sg",
+         176,
+         256,
++        None,
+     )
+ }
+ 
+@@ -3337,6 +3339,7 @@ pub fn launch_q8_0_mul_mm_sg(
+         "q8_0_mul_mm_sg",
+         34,
+         32,
++        None,
+     )
+ }
+ 
+@@ -3359,6 +3362,7 @@ pub fn launch_q4_0_mul_mm_sg(
+         "q4_0_mul_mm_sg",
+         18,
+         32,
++        None,
+     )
+ }
+ 
+@@ -3382,6 +3386,7 @@ pub fn launch_iq4_xs_mul_mm_sg(
+         "iq4_xs_mul_mm_sg",
+         136,
+         256,
++        None,
+     )
+ }
+ 
+@@ -3403,6 +3408,7 @@ pub fn launch_ptq1_0_mul_mm_sg(
+         "ptq1_0_mul_mm_sg",
+         28,
+         128,
++        None,
+     )
+ }
+ 
+@@ -3426,6 +3432,7 @@ pub fn launch_q6_k_mul_mm_sg(
+         "q6_k_mul_mm_sg",
+         210,
+         256,
++        None,
+     )
+ }
+ 
+@@ -3571,6 +3578,7 @@ pub fn launch_mul_mm_sg(
+         fn_name,
+         block_bytes,
+         block_elems,
++        None,
+     )
+     .map(Some)
+ }
+@@ -4407,6 +4415,7 @@ fn launch_k_quant_mul_mm_sg(
+     fn_name: &'static str,
+     block_bytes: usize,
+     block_elems: usize,
++    fold: Option<&crate::hadamard::FoldPlan<'_>>,
+ ) -> Result<Vec<f32>, MetalError> {
+     if batch_size == 0 || rows == 0 {
+         return Ok(vec![0.0; batch_size * rows]);
+@@ -4451,6 +4460,33 @@ fn launch_k_quant_mul_mm_sg(
+         .computeCommandEncoder()
+         .ok_or(MetalError::CommandFailed)?;
+ 
++    // The rotation first, per row, on the batch buffer this GEMM is
++    // about to read. `x_buf` is this call's own upload, so rewriting it
++    // in place reaches nobody else.
++    if let Some(plan) = fold {
++        let signs_buf = match plan.signs {
++            None => None,
++            Some(signs) => {
++                let bytes = unsafe {
++                    std::slice::from_raw_parts(
++                        signs.as_ptr() as *const u8,
++                        std::mem::size_of_val(signs),
++                    )
++                };
++                Some(resident_weight_buffer(device, bytes)?)
++            }
++        };
++        crate::hadamard::encode_fold_rows(
++            &enc,
++            device,
++            &x_buf,
++            cols,
++            batch_size,
++            plan,
++            signs_buf.as_ref().map(|b| &*b.buffer),
++        )?;
++    }
++
+     unsafe {
+         enc.setComputePipelineState(&pipeline.0);
+         enc.setBuffer_offset_atIndex(Some(&weights_buf.buffer), weights_buf.weight_offset, 0);
+@@ -5590,6 +5626,24 @@ pub fn launch_matvec_fused_with(
+     x: &[f32],
+     launches: &[MatvecLaunch<'_>],
+     epilogue: MatvecEpilogue,
++) -> Result<Vec<Vec<f32>>, MetalError> {
++    launch_matvec_fused_folded(x, launches, epilogue, None)
++}
++
++/// [`launch_matvec_fused_with`], with PrismML's folded Hadamard applied
++/// to `x` on the device first (`crate::hadamard`).
++///
++/// One command buffer for the rotation AND the matvecs it feeds: the
++/// host used to run the butterfly itself and hand down a fresh vector,
++/// which is a CPU pass and an upload per projection. The fold is shared
++/// by every launch here for the same reason `x` is -- they are the same
++/// activation, and a caller with two different folds has two different
++/// activations and must make two calls.
++pub fn launch_matvec_fused_folded(
++    x: &[f32],
++    launches: &[MatvecLaunch<'_>],
++    epilogue: MatvecEpilogue,
++    fold: Option<&crate::hadamard::FoldPlan<'_>>,
+ ) -> Result<Vec<Vec<f32>>, MetalError> {
+     if launches.is_empty() {
+         return Ok(Vec::new());
+@@ -5615,8 +5669,34 @@ pub fn launch_matvec_fused_with(
+     // Reuses the dense stack's own `x` buffer when `x` IS the vector
+     // that stack just returned, and uploads otherwise. One helper, not
+     // one copy per consumer: see `crate::resident_act`.
++    //
++    // A fold rewrites the activation IN PLACE, and the reused buffer
++    // belongs to the shared decode scratch, so a folded launch takes a
++    // private copy instead. That is the same single upload the host
++    // path already paid -- what it saves is the butterfly, not the copy.
+     let clock = crate::timing::SubmitClock::start();
+-    let x_buf = crate::resident_act::upload_or_reuse(device, x)?;
++    let x_buf = match fold {
++        None => crate::resident_act::upload_or_reuse(device, x)?,
++        Some(plan) => {
++            plan.check(x.len())?;
++            crate::resident_act::upload_private(device, x)?
++        }
++    };
++    // Signs live as long as the fold does and never change, so the
++    // weight cache holds them for free rather than re-uploading 70 KB
++    // per projection.
++    let signs_buf = match fold.and_then(|p| p.signs) {
++        None => None,
++        Some(signs) => {
++            let bytes = unsafe {
++                std::slice::from_raw_parts(
++                    signs.as_ptr() as *const u8,
++                    std::mem::size_of_val(signs),
++                )
++            };
++            Some(resident_weight_buffer(device, bytes)?)
++        }
++    };
+ 
+     let mut weight_bufs = Vec::with_capacity(launches.len());
+     let mut out_bufs = Vec::with_capacity(launches.len());
+@@ -5636,6 +5716,18 @@ pub fn launch_matvec_fused_with(
+     let encoder = cmd_buf
+         .computeCommandEncoder()
+         .ok_or(MetalError::CommandFailed)?;
++    // The rotation runs first on a serial encoder, so every matvec
++    // below reads the rotated vector without a barrier of its own.
++    if let Some(plan) = fold {
++        crate::hadamard::encode_fold(
++            &encoder,
++            device,
++            &x_buf,
++            x.len(),
++            plan,
++            signs_buf.as_ref().map(|b| &*b.buffer),
++        )?;
++    }
+     for (i, launch) in launches.iter().enumerate() {
+         encode_matvec(
+             &encoder,
+@@ -5678,6 +5770,25 @@ pub fn launch_dense_ffn_swiglu(
+     up: &MatvecLaunch<'_>,
+     down: &MatvecLaunch<'_>,
+     x: &[f32],
++) -> Result<Vec<f32>, MetalError> {
++    launch_dense_ffn_swiglu_folded(gate, up, down, x, None, None)
++}
++
++/// [`launch_dense_ffn_swiglu`] with PrismML's folded rotation applied on
++/// the device to each of the two activations the FFN reads: `x` before
++/// gate/up, and the SwiGLU output before `down`
++/// (`crate::hadamard`).
++///
++/// The whole FFN is one command buffer either way; the folds are what
++/// let a Bonsai layer take it at all, and the layer drops from two
++/// submissions to one.
++pub fn launch_dense_ffn_swiglu_folded(
++    gate: &MatvecLaunch<'_>,
++    up: &MatvecLaunch<'_>,
++    down: &MatvecLaunch<'_>,
++    x: &[f32],
++    fold_x: Option<&crate::hadamard::FoldPlan<'_>>,
++    fold_act: Option<&crate::hadamard::FoldPlan<'_>>,
+ ) -> Result<Vec<f32>, MetalError> {
+     assert_eq!(gate.rows, up.rows, "gate/up row counts must match");
+     assert!(down.rows > 0);
+@@ -5703,7 +5814,34 @@ pub fn launch_dense_ffn_swiglu(
+     let device = &shared.device;
+     let queue = &shared.queue;
+ 
+-    let x_buf = crate::resident_act::upload_or_reuse(device, x)?;
++    // A rotation rewrites the activation in place, so a folded launch
++    // takes a private copy rather than the shared decode scratch (see
++    // `launch_matvec_fused_folded`).
++    let x_buf = match fold_x {
++        None => crate::resident_act::upload_or_reuse(device, x)?,
++        Some(plan) => {
++            plan.check(x.len())?;
++            crate::resident_act::upload_private(device, x)?
++        }
++    };
++    if let Some(plan) = fold_act {
++        plan.check(gate.rows)?;
++    }
++    let signs_buf = |plan: Option<&crate::hadamard::FoldPlan<'_>>| match plan.and_then(|p| p.signs)
++    {
++        None => Ok(None),
++        Some(signs) => {
++            let bytes = unsafe {
++                std::slice::from_raw_parts(
++                    signs.as_ptr() as *const u8,
++                    std::mem::size_of_val(signs),
++                )
++            };
++            resident_weight_buffer(device, bytes).map(Some)
++        }
++    };
++    let x_signs = signs_buf(fold_x)?;
++    let act_signs = signs_buf(fold_act)?;
+ 
+     let gate_w = resident_weight_buffer(device, gate.weights)?;
+     let up_w = resident_weight_buffer(device, up.weights)?;
+@@ -5725,6 +5863,16 @@ pub fn launch_dense_ffn_swiglu(
+     let encoder = cmd_buf
+         .computeCommandEncoder()
+         .ok_or(MetalError::CommandFailed)?;
++    if let Some(plan) = fold_x {
++        crate::hadamard::encode_fold(
++            &encoder,
++            device,
++            &x_buf,
++            x.len(),
++            plan,
++            x_signs.as_ref().map(|b| &*b.buffer),
++        )?;
++    }
+     encode_matvec(&encoder, device, gate, &gate_w, &x_buf, &gate_buf)?;
+     encode_matvec(&encoder, device, up, &up_w, &x_buf, &up_buf)?;
+     crate::elem::encode_silu_mul(
+@@ -5735,6 +5883,16 @@ pub fn launch_dense_ffn_swiglu(
+         &act_buf,
+         gate.rows as u32,
+     )?;
++    if let Some(plan) = fold_act {
++        crate::hadamard::encode_fold(
++            &encoder,
++            device,
++            &act_buf,
++            gate.rows,
++            plan,
++            act_signs.as_ref().map(|b| &*b.buffer),
++        )?;
++    }
+     encode_matvec(&encoder, device, down, &down_w, &act_buf, &out_buf)?;
+     encoder.endEncoding();
+     cmd_buf.commit();
+@@ -7332,7 +7490,7 @@ pub(crate) fn encode_matvec_with_offsets(
+         "iq4_xs_matvec" => (64usize, 128usize),
+         // PTQ1_0: the fork's geometry, ONE simdgroup on NR=4 rows
+         // (`N_SG_PTQ1_0 1`, `N_R0_PTQ1_0 4`), simd_sum only.
+-        "ptq1_0_matvec" => (32usize, 0usize),
++        "ptq1_0_matvec" => (32usize, 0usize), // NR rows per simdgroup
+         _ if rows_per_tg > 1 => (32usize, 256 * 4),
+         _ => {
+             let tg = n_blocks_per_row.next_power_of_two().clamp(32, 256);
+diff --git a/crates/ferrox-metal/src/hadamard.rs b/crates/ferrox-metal/src/hadamard.rs
+new file mode 100644
+index 0000000..b1eb050
+--- /dev/null
++++ b/crates/ferrox-metal/src/hadamard.rs
+@@ -0,0 +1,231 @@
++//! PrismML's folded Hadamard rotation, on the device.
++//!
++//! A Bonsai weight carries `W S H`, so every matmul against it has to
++//! see `perm -> signs -> FWHT` applied to its activation first
++//! (`ferrox_core::weight_matrix::hadamard`, which is the same three
++//! steps and the definition this kernel is checked against). Doing that
++//! on the host cost two things per matmul: the butterfly itself (12% of
++//! a Bonsai-2-27B decode step, measured) and a fresh upload of the
++//! transformed vector, which is what kept each projection in a command
++//! buffer of its own.
++//!
++//! Encoded into the SAME command buffer as the matvec it feeds, the
++//! rotation is a prologue rather than a round trip, and a caller that
++//! already has `x` on the device never brings it back.
++
++use std::ptr::NonNull;
++
++use objc2::rc::Retained;
++use objc2::runtime::ProtocolObject;
++use objc2_metal::{MTLBuffer, MTLComputeCommandEncoder, MTLDevice, MTLSize};
++
++use crate::gpu::{ensure_pipeline, MetalError};
++
++/// The three facts a rotation needs, in the order they apply.
++///
++/// Mirrors `ferrox_core::weight_matrix::hadamard::HadamardFold` field
++/// for field. It is passed rather than read from a global because the
++/// same vector can feed matrices with different folds, and a kernel
++/// that guessed would be wrong in a way only the logits show.
++#[derive(Debug, Clone, Copy)]
++pub struct FoldPlan<'a> {
++    /// Walsh-Hadamard block width, a power of two. `1024` for Bonsai.
++    pub block: usize,
++    /// One `+1` / `-1` per input element, or `None` for the identity
++    /// sign pattern.
++    pub signs: Option<&'a [f32]>,
++    /// `ssm_out`'s tiled-to-grouped head permutation `(hd, nk, rep)`,
++    /// applied BEFORE the signs, or `None` when the input order is
++    /// already the one the weights were folded in.
++    pub perm: Option<(usize, usize, usize)>,
++}
++
++impl FoldPlan<'_> {
++    /// Rejects a plan this kernel cannot serve, rather than rotating by
++    /// the wrong matrix. `width` is the vector the plan will be applied
++    /// to.
++    pub fn check(&self, width: usize) -> Result<(), MetalError> {
++        if self.block == 0 || !self.block.is_power_of_two() || self.block > MAX_BLOCK {
++            return Err(MetalError::CommandFailed);
++        }
++        if width == 0 || !width.is_multiple_of(self.block) {
++            return Err(MetalError::CommandFailed);
++        }
++        if let Some(signs) = self.signs {
++            if signs.len() != width {
++                return Err(MetalError::CommandFailed);
++            }
++        }
++        if let Some((hd, nk, rep)) = self.perm {
++            if hd == 0 || nk == 0 || rep == 0 || hd * nk * rep != width {
++                return Err(MetalError::CommandFailed);
++            }
++        }
++        Ok(())
++    }
++}
++
++/// The widest block one threadgroup can hold in the scratch below.
++/// Bonsai's is 1024; a file declaring more is refused rather than
++/// silently split, because a split butterfly is a different matrix.
++pub const MAX_BLOCK: usize = 1024;
++
++/// Threads per group. Each handles `block / (2 * THREADS)` butterflies
++/// per stage, so one group covers a whole block and the stages can
++/// synchronise with a threadgroup barrier instead of a second dispatch.
++const THREADS: usize = 256;
++
++/// `perm -> signs -> FWHT`, in place, one threadgroup per block.
++///
++/// The permutation is a GATHER at load: element `g` of the output takes
++/// `d + hd * (k + nk * r)` where `d = g % hd`, `r = (g / hd) % rep` and
++/// `k = (g / hd) / rep`, which is `tiled_to_grouped` read backwards.
++/// Doing it on load is what keeps the whole rotation one pass; doing it
++/// as its own dispatch would need a second buffer for the same answer.
++pub const HADAMARD_KERNEL_SRC: &str = r#"
++#include <metal_stdlib>
++using namespace metal;
++
++kernel void hadamard_fold(
++    device float* x [[buffer(0)]],
++    device const float* signs [[buffer(1)]],
++    constant uint& block [[buffer(2)]],
++    constant uint& has_signs [[buffer(3)]],
++    constant uint4& perm [[buffer(4)]],
++    constant uint& row_width [[buffer(5)]],
++    uint tgid [[threadgroup_position_in_grid]],
++    uint tid [[thread_position_in_threadgroup]],
++    uint tcount [[threads_per_threadgroup]]
++) {
++    threadgroup float tile[1024];
++    const uint base = tgid * block;
++    // A batch is R rows of `row_width`, laid out contiguously; the
++    // rotation is per ROW, so the signs and the permutation index
++    // within a row and the row's own offset is added back. One row is
++    // the same case with `row_width` equal to the whole vector.
++    const uint row_base = (base / row_width) * row_width;
++    // perm.w is 1 when a permutation applies; hd, nk, rep are x, y, z.
++    for (uint i = tid; i < block; i += tcount) {
++        const uint g = base + i;
++        const uint gl = g - row_base;
++        uint src = g;
++        if (perm.w != 0u) {
++            const uint hd = perm.x, nk = perm.y, rep = perm.z;
++            const uint d = gl % hd;
++            const uint t = gl / hd;
++            const uint r = t % rep;
++            const uint k = t / rep;
++            src = row_base + d + hd * (k + nk * r);
++        }
++        float v = x[src];
++        if (has_signs != 0u) {
++            v *= signs[gl];
++        }
++        tile[i] = v;
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    for (uint h = 1u; h < block; h <<= 1u) {
++        // Each thread owns `block / 2 / tcount` butterflies of this
++        // stage, indexed so the pair (j, j + h) is never split across
++        // two threads.
++        for (uint b = tid; b < (block >> 1u); b += tcount) {
++            const uint lo = ((b / h) * (h << 1u)) + (b % h);
++            const uint hi = lo + h;
++            const float a = tile[lo];
++            const float c = tile[hi];
++            tile[lo] = a + c;
++            tile[hi] = a - c;
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++
++    const float scale = 1.0f / sqrt(float(block));
++    for (uint i = tid; i < block; i += tcount) {
++        x[base + i] = tile[i] * scale;
++    }
++}
++"#;
++
++/// Encodes the rotation of `x_buf` in place. `signs_buf` must be the
++/// plan's signs when it has any; the caller owns both buffers for the
++/// life of the command buffer.
++pub fn encode_fold(
++    encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
++    device: &Retained<ProtocolObject<dyn MTLDevice>>,
++    x_buf: &ProtocolObject<dyn MTLBuffer>,
++    width: usize,
++    plan: &FoldPlan<'_>,
++    signs_buf: Option<&ProtocolObject<dyn MTLBuffer>>,
++) -> Result<(), MetalError> {
++    encode_fold_rows(encoder, device, x_buf, width, 1, plan, signs_buf)
++}
++
++/// [`encode_fold`] over `rows` consecutive activations of `row_width`,
++/// which is what a prefill batch is. The per-row rotation is the same
++/// one a single token takes, so the two share this body rather than a
++/// batched copy of it.
++pub fn encode_fold_rows(
++    encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
++    device: &Retained<ProtocolObject<dyn MTLDevice>>,
++    x_buf: &ProtocolObject<dyn MTLBuffer>,
++    row_width: usize,
++    rows: usize,
++    plan: &FoldPlan<'_>,
++    signs_buf: Option<&ProtocolObject<dyn MTLBuffer>>,
++) -> Result<(), MetalError> {
++    plan.check(row_width)?;
++    if rows == 0 {
++        return Ok(());
++    }
++    let width = row_width * rows;
++    if plan.signs.is_some() && signs_buf.is_none() {
++        return Err(MetalError::CommandFailed);
++    }
++    let pipe = ensure_pipeline(device, HADAMARD_KERNEL_SRC, "hadamard_fold")?;
++    encoder.setComputePipelineState(&pipe.0);
++    unsafe {
++        encoder.setBuffer_offset_atIndex(Some(x_buf), 0, 0);
++        // Metal requires a bound buffer even for the unused argument;
++        // `x_buf` is read-only there and never indexed when
++        // `has_signs` is zero.
++        encoder.setBuffer_offset_atIndex(Some(signs_buf.unwrap_or(x_buf)), 0, 1);
++        let mut block = plan.block as u32;
++        encoder.setBytes_length_atIndex(
++            NonNull::new(&mut block as *mut u32 as *mut _).unwrap(),
++            4,
++            2,
++        );
++        let mut has_signs: u32 = u32::from(plan.signs.is_some());
++        encoder.setBytes_length_atIndex(
++            NonNull::new(&mut has_signs as *mut u32 as *mut _).unwrap(),
++            4,
++            3,
++        );
++        let mut perm: [u32; 4] = match plan.perm {
++            Some((hd, nk, rep)) => [hd as u32, nk as u32, rep as u32, 1],
++            None => [0, 0, 0, 0],
++        };
++        encoder.setBytes_length_atIndex(NonNull::new(perm.as_mut_ptr() as *mut _).unwrap(), 16, 4);
++        let mut row_w = row_width as u32;
++        encoder.setBytes_length_atIndex(
++            NonNull::new(&mut row_w as *mut u32 as *mut _).unwrap(),
++            4,
++            5,
++        );
++    }
++    let groups = width / plan.block;
++    encoder.dispatchThreadgroups_threadsPerThreadgroup(
++        MTLSize {
++            width: groups,
++            height: 1,
++            depth: 1,
++        },
++        MTLSize {
++            width: THREADS.min(plan.block),
++            height: 1,
++            depth: 1,
++        },
++    );
++    Ok(())
++}
+diff --git a/crates/ferrox-metal/src/lib.rs b/crates/ferrox-metal/src/lib.rs
+index 6e754ab..b9dc283 100644
+--- a/crates/ferrox-metal/src/lib.rs
++++ b/crates/ferrox-metal/src/lib.rs
+@@ -16,6 +16,11 @@ pub mod capability;
+ 
+ #[cfg(feature = "metal")]
+ pub mod gpu;
++
++/// PrismML's folded Hadamard rotation as a device kernel.
++#[cfg(feature = "metal")]
++pub mod hadamard;
++
+ /// PrismML's PTQ1_0 trit format on Metal (`ternary::PTQ1_0Dequant`).
+ pub mod ternary;
+ 
+diff --git a/crates/ferrox-metal/src/resident_act.rs b/crates/ferrox-metal/src/resident_act.rs
+index 0ce0d65..fa1386b 100644
+--- a/crates/ferrox-metal/src/resident_act.rs
++++ b/crates/ferrox-metal/src/resident_act.rs
+@@ -194,6 +194,18 @@ pub(crate) fn upload_or_reuse(
+             });
+         }
+     }
++    upload_private(device, x)
++}
++
++/// A private copy of `x` on the device, never the published buffer.
++///
++/// The tail of [`upload_or_reuse`], named because a caller that will
++/// REWRITE the activation (the folded Hadamard prologue, which rotates
++/// in place) must not be handed the shared decode scratch.
++pub(crate) fn upload_private(
++    device: &Retained<ProtocolObject<dyn MTLDevice>>,
++    x: &[f32],
++) -> Result<ActivationBuffer, MetalError> {
+     let mut x_owned = x.to_vec();
+     // SAFETY: `x_owned` is a live, non-empty-capacity `Vec<f32>` of
+     // exactly `x_owned.len() * 4` bytes, and `newBufferWithBytes` COPIES
+diff --git a/crates/ferrox-models/src/gdn.rs b/crates/ferrox-models/src/gdn.rs
+index 06092ce..482f1ec 100644
+--- a/crates/ferrox-models/src/gdn.rs
++++ b/crates/ferrox-models/src/gdn.rs
+@@ -291,19 +291,33 @@ impl Gdn {
+                 m.apply_batch(normed, rows)
+             }
+         };
+-        // `qkv` and `z` read the same input: one launch on a GPU
+-        // backend (`apply_pair`), two overlapped regions on the CPU.
+-        let (qkv_all, z_all) = if rows == 1 {
+-            WeightMatrix::apply_pair(&self.qkv, &self.z_proj, normed)
++        // `qkv`, `z` AND the gate logits all read the same normed
++        // input, so a decode token projects them in ONE submission
++        // (`apply_many`) instead of one per projection. The order here
++        // is the order they are popped back off below.
++        let mut gate_mats: Vec<&WeightMatrix> = vec![&self.qkv, &self.z_proj];
++        match &self.beta_alpha {
++            BetaAlpha::Split { beta, alpha } => gate_mats.extend([beta, alpha]),
++            BetaAlpha::Fused { ba } => gate_mats.push(ba),
++        }
++        let mut projected = if rows == 1 {
++            WeightMatrix::apply_many(&gate_mats, normed)
+         } else {
+-            (project(&self.qkv), project(&self.z_proj))
++            gate_mats.iter().map(|m| project(m)).collect()
+         };
++        let mut drain = projected.drain(..);
++        let qkv_all = drain.next().expect("qkv is the first projection");
++        let z_all = drain.next().expect("z is the second projection");
+         // The two per-head gate logits, whichever projection spells
+         // them: `[rows][n_v]` each.
+         let (beta_all, alpha_all) = match &self.beta_alpha {
+-            BetaAlpha::Split { beta, alpha } => (project(beta), project(alpha)),
+-            BetaAlpha::Fused { ba } => {
+-                let mixed = project(ba);
++            BetaAlpha::Split { .. } => {
++                let beta = drain.next().expect("split beta");
++                let alpha = drain.next().expect("split alpha");
++                (beta, alpha)
++            }
++            BetaAlpha::Fused { .. } => {
++                let mixed = drain.next().expect("fused beta/alpha");
+                 let ratio = n_v / n_k;
+                 let mut beta_all = vec![0.0f32; rows * n_v];
+                 let mut alpha_all = vec![0.0f32; rows * n_v];
+diff --git a/crates/ferrox-models/tests/common/mod.rs b/crates/ferrox-models/tests/common/mod.rs
+index 17c33c1..f40405b 100644
+--- a/crates/ferrox-models/tests/common/mod.rs
++++ b/crates/ferrox-models/tests/common/mod.rs
+@@ -75,9 +75,12 @@ pub const GRAPH_PROMPT: [usize; 6] = [3, 7, 11, 19, 23, 5];
+ /// Float32 accumulation order differs between the two engines (ggml
+ /// blocks its matmuls; ferrox does not), so this is a numeric-agreement
+ /// tolerance, not a bit-exactness claim. The measured worst case across
+-/// the fixtures is ~1e-6; every sabotage test moves the outputs by orders
+-/// of magnitude more.
+-pub const GRAPH_TOL: f32 = 1e-5;
++/// the fixtures was ~1e-6 while `matmul_f32` summed each row in order;
++/// since it dots through the four-lane SIMD kernel (2026-09-18) the
++/// worst is 1.5e-5, on `nemotron_h_moe`'s F32 router, so the line sits
++/// at 3e-5. Every sabotage test moves the outputs by orders of
++/// magnitude more.
++pub const GRAPH_TOL: f32 = 3e-5;
+ 
+ /// The tolerance for a row whose FFN is **GeGLU**, where the reference
+ /// itself is the approximate side.
+diff --git a/crates/ferrox-server/src/anthropic.rs b/crates/ferrox-server/src/anthropic.rs
+index f068aca..45c82a6 100644
+--- a/crates/ferrox-server/src/anthropic.rs
++++ b/crates/ferrox-server/src/anthropic.rs
+@@ -1474,7 +1474,7 @@ async fn messages_full(
+             active.name(),
+         )
+         .map_err(anthropic_shape)?;
+-    let posture = OutputPosture::resolve(active.name(), &prompt);
++    let posture = OutputPosture::resolve_with(active.reasoning_format(), active.name(), &prompt);
+     // The client's own list, kept apart from `params.stop`, which the
+     // template adds its end-of-turn marker to. See `caller_stop`.
+     let caller_stops = chat.stop_sequences();
+@@ -1541,7 +1541,7 @@ async fn messages_stream(
+             &served_model,
+         )
+         .map_err(anthropic_shape)?;
+-    let posture = OutputPosture::resolve(&served_model, &prompt);
++    let posture = OutputPosture::resolve_with(active.reasoning_format(), &served_model, &prompt);
+     // See `messages_full`: the client's list, not the template's.
+     let caller_stops = chat.stop_sequences();
+     let mut params =
+diff --git a/crates/ferrox-server/src/budget.rs b/crates/ferrox-server/src/budget.rs
+index 602574f..51cdde5 100644
+--- a/crates/ferrox-server/src/budget.rs
++++ b/crates/ferrox-server/src/budget.rs
+@@ -186,6 +186,41 @@ impl ContextCeiling {
+         }
+     }
+ 
++    /// The `max_tokens` this request actually gets: the caller's, or
++    /// what the ceiling leaves after the prompt, or a refusal when the
++    /// prompt has no room at all.
++    ///
++    /// ONE function for the decision, because the two decode paths used
++    /// to answer it differently. `generate` clamped (the private loop,
++    /// and the reason `DEFAULT_CHAT_MAX_TOKENS` is allowed to be 32k at
++    /// all), while the continuous batcher called [`Self::refusal`] with
++    /// `prompt + max_tokens` and rejected. Since the batcher became the
++    /// default decode path, EVERY chat request that omitted `max_tokens`
++    /// against a deployment with a ceiling under 32k was a 400 naming a
++    /// number the caller never sent -- a server started `-c 16384`
++    /// answered `hi` with `context_length_exceeded`, measured.
++    ///
++    /// The refusing cases stay refusals, and both are the request's own
++    /// shape rather than the budget's: a prompt at or past the ceiling
++    /// ([`Self::prompt_refusal`]) has nothing to clamp to, and a sum
++    /// that does not fit a `usize` ([`Self::overflow_refusal`]) is not
++    /// a request any deployment could serve.
++    pub fn fit(&self, prompt_tokens: usize, max_tokens: usize) -> Result<usize, DecodeError> {
++        if let Some(err) = self.prompt_refusal(prompt_tokens) {
++            return Err(err);
++        }
++        // Before the clamp's own comparison, which is where the wrap
++        // used to walk past the guard.
++        if let Some(err) = self.overflow_refusal(prompt_tokens, max_tokens) {
++            return Err(err);
++        }
++        match self.limit {
++            // `prompt_refusal` has already established `prompt < limit`.
++            Some(limit) if prompt_tokens + max_tokens > limit => Ok(limit - prompt_tokens),
++            _ => Ok(max_tokens),
++        }
++    }
++
+     /// The typed refusal for a request of `positions` positions, or
+     /// `None` when it fits.
+     ///
+@@ -284,6 +319,26 @@ pub fn apply_derived(
+         config.kv_blocks = Some(derived.kv_blocks);
+         adopted.kv_blocks = true;
+     }
++    // The two ceilings must agree about one thing: the longest request
++    // this deployment can ever admit. A per-request ceiling above what
++    // the WHOLE ledger holds is a promise nothing can keep -- the
++    // clamp lets `max_tokens` grow up to it and the block budget then
++    // refuses the result as immovable, which is the same request
++    // refused by the ceiling that did not advertise itself. Measured:
++    // `serve -c 65536` on a machine whose derived ledger was 99 blocks
++    // of 256 answered every default-budget chat request with
++    // `device_memory_budget_exceeded`.
++    //
++    // Narrowing only, and only against a ledger: an operator who names
++    // a smaller context keeps it, and a deployment with no ledger has
++    // nothing to narrow against.
++    if let (Some(blocks), Some(ctx)) = (config.kv_blocks, config.max_context) {
++        let ledger_positions = blocks.saturating_mul(config.kv_block_size);
++        if ledger_positions > 0 && ctx > ledger_positions {
++            config.max_context = Some(ledger_positions);
++            adopted.max_context_narrowed = Some(ledger_positions);
++        }
++    }
+     adopted
+ }
+ 
+@@ -292,6 +347,12 @@ pub fn apply_derived(
+ pub struct Adopted {
+     pub max_context: bool,
+     pub kv_blocks: bool,
++    /// The per-request ceiling was narrowed to what the whole KV ledger
++    /// holds, and this is the number it became. `None` when the two
++    /// already agreed. Reported separately from `max_context` because
++    /// it can happen to a ceiling the OPERATOR set, which
++    /// [`apply_derived`]'s precedence rule otherwise leaves alone.
++    pub max_context_narrowed: Option<usize>,
+ }
+ 
+ /// Prices the GGUF at `path` against the machine, best effort.
+@@ -516,6 +577,53 @@ mod tests {
+         }
+     }
+ 
++    fn cfg(
++        max_context: Option<usize>,
++        kv_blocks: Option<usize>,
++        block: usize,
++    ) -> crate::serving::batch::BatcherConfig {
++        crate::serving::batch::BatcherConfig {
++            max_context,
++            kv_blocks,
++            kv_block_size: block,
++            ..Default::default()
++        }
++    }
++
++    /// A per-request ceiling above what the whole ledger holds is a
++    /// promise nothing can keep: `fit` would clamp `max_tokens` up to
++    /// it and the block budget would then refuse the result. `serve -c
++    /// 65536` against a 99-block ledger of 256 did exactly that, and
++    /// every default-budget chat request got
++    /// `device_memory_budget_exceeded`.
++    #[test]
++    fn a_ceiling_above_the_whole_ledger_is_narrowed_to_it() {
++        let mut config = cfg(Some(65_536), Some(99), 256);
++        let adopted = apply_derived(&mut config, &derived(4096, 16));
++        assert_eq!(config.max_context, Some(99 * 256));
++        assert_eq!(adopted.max_context_narrowed, Some(99 * 256));
++        assert!(
++            !adopted.max_context,
++            "the operator's number was narrowed, not filled in"
++        );
++    }
++
++    /// Narrowing only. An operator asking for less than the ledger
++    /// holds keeps their number, and a deployment with no ledger has
++    /// nothing to narrow against.
++    #[test]
++    fn a_ceiling_the_ledger_can_hold_is_left_alone() {
++        let mut config = cfg(Some(4096), Some(99), 256);
++        let adopted = apply_derived(&mut config, &derived(4096, 16));
++        assert_eq!(config.max_context, Some(4096));
++        assert_eq!(adopted.max_context_narrowed, None);
++
++        let mut no_ledger = cfg(Some(65_536), None, 256);
++        let adopted = apply_derived(&mut no_ledger, &derived(100, 0));
++        assert_eq!(no_ledger.max_context, Some(65_536));
++        assert_eq!(adopted.max_context_narrowed, None);
++    }
++
+     /// The precedence contract: an operator who set a number keeps it.
+     ///
+     /// Confirmed to FAIL when `apply_derived` assigns unconditionally
+@@ -550,7 +658,8 @@ mod tests {
+             adopted,
+             Adopted {
+                 max_context: true,
+-                kv_blocks: true
++                kv_blocks: true,
++                max_context_narrowed: None
+             }
+         );
+ 
+@@ -566,7 +675,8 @@ mod tests {
+             adopted,
+             Adopted {
+                 max_context: false,
+-                kv_blocks: true
++                kv_blocks: true,
++                max_context_narrowed: None
+             }
+         );
+     }
+diff --git a/crates/ferrox-server/src/chat_params.rs b/crates/ferrox-server/src/chat_params.rs
+index 20a8443..d69d393 100644
+--- a/crates/ferrox-server/src/chat_params.rs
++++ b/crates/ferrox-server/src/chat_params.rs
+@@ -54,7 +54,7 @@ impl ChatCompletionRequest {
+                 template,
+                 tools,
+                 kwargs,
+-                crate::policy::parser::ReasoningFormat::infer(served_model),
++                template.reasoning_format(served_model),
+                 mode,
+             )
+             .map_err(|e| {
+@@ -131,7 +131,7 @@ impl ChatCompletionRequest {
+         // function's doc. Same name `OutputPosture::resolve` reads the
+         // answer back with, so the count and the split cannot disagree
+         // about which family this checkpoint is.
+-        params.reasoning = crate::policy::parser::ReasoningFormat::infer(served_model);
++        params.reasoning = template.reasoning_format(served_model);
+         // A budget the served family cannot honour is a 501 here, before
+         // any prompt is rendered, and by name: the same rule the
+         // tokenizer seam applies, so the two cannot disagree about
+@@ -324,11 +324,22 @@ mod tests {
+             .expect("renders");
+         assert_eq!(prompt, "<|user|>why<|assistant|><think>Let me");
+         // Under a served model with no reasoning family the same body
+-        // is a refusal, not a guess.
++        // is a refusal, not a guess. The family comes from the name OR
++        // the template, so the template here must be silent about
++        // thinking too: `r1`'s opens `<think>` itself and would (rightly)
++        // imply the parser for any name.
++        let bare = chat_template::PromptTemplate::from_gguf_metadata(
++            Some("{% for m in messages %}<|{{ m.role }}|>{{ m.content }}{% endfor %}{% if add_generation_prompt %}<|assistant|>{% endif %}"),
++            Some("llama"),
++            false,
++            true,
++            None,
++            None,
++        );
+         let (status, _) = req
+             .render_prompt(
+                 &req.messages,
+-                &r1,
++                &bare,
+                 &req.tools,
+                 serde_json::Map::new(),
+                 "Llama-3.2-3B",
+@@ -340,7 +351,7 @@ mod tests {
+         let (status, body) = implied
+             .render_prompt(
+                 &implied.messages,
+-                &r1,
++                &bare,
+                 &implied.tools,
+                 serde_json::Map::new(),
+                 "Llama-3.2-3B",
+diff --git a/crates/ferrox-server/src/chat_template.rs b/crates/ferrox-server/src/chat_template.rs
+index 11d42e2..fb9a0ca 100644
+--- a/crates/ferrox-server/src/chat_template.rs
++++ b/crates/ferrox-server/src/chat_template.rs
+@@ -83,6 +83,14 @@ struct Inner {
+     eos_token: Option<String>,
+     thinking: crate::policy::effort::ThinkingProfile,
+     handles_tools: bool,
++    /// The reasoning format the template's own text implies: `Think`
++    /// when a thinking-on render of it contains `<think>`. Learned at
++    /// load, like the gears, because the served NAME is not a family:
++    /// Bonsai-2-27B's `general.name` is `Hf`, every Qwen3.5 export's is
++    /// `Original`, and `--alias` can make it anything, so a parser
++    /// picked from the name alone left `<think>` prose in `content`
++    /// with `reasoning_content` empty on exactly those checkpoints.
++    implied_reasoning: Option<crate::policy::parser::ReasoningFormat>,
+ }
+ 
+ impl std::fmt::Debug for PromptTemplate {
+@@ -145,6 +153,7 @@ impl PromptTemplate {
+             probe_efforts(&template, bos, eos),
+         );
+         let handles_tools = probe_tools_consumed(&template, bos, eos);
++        let implied_reasoning = probe_implied_reasoning(probe_render(&template, bos, eos));
+         Self {
+             inner: Arc::new(Inner {
+                 // A terminator that IS the EOS adds nothing to the stop
+@@ -158,10 +167,25 @@ impl PromptTemplate {
+                 eos_token,
+                 thinking,
+                 handles_tools,
++                implied_reasoning,
+             }),
+         }
+     }
+ 
++    /// The reasoning parser for a checkpoint served under `served_model`:
++    /// the name's family when it has one
++    /// ([`crate::policy::parser::ReasoningFormat::infer`]), else what the
++    /// template's own text implies. ONE accessor, because the split, the
++    /// token count, the budget and the continuation writer all have to
++    /// agree about which family this is, and each used to ask the name
++    /// on its own.
++    pub(crate) fn reasoning_format(
++        &self,
++        served_model: &str,
++    ) -> Option<crate::policy::parser::ReasoningFormat> {
++        crate::policy::parser::ReasoningFormat::infer(served_model).or(self.inner.implied_reasoning)
++    }
++
+     /// Short human-readable identity, for the load-time log line.
+     pub(crate) fn describe(&self) -> String {
+         self.inner.template.describe()
+@@ -406,6 +430,20 @@ fn probe_render<'a>(
+     }
+ }
+ 
++/// What the template's markers say about its chain of thought: a render
++/// with thinking on that contains `<think>` is the plain think block
++/// ([`crate::policy::parser::ReasoningFormat::Think`]). A render that
++/// fails, or shows no marker, implies nothing; the channel formats
++/// (harmony, Gemma-4, MiniMax-M3) are not inferred here because their
++/// names carry them and their markers are not a `<think>` pair.
++fn probe_implied_reasoning(
++    mut render: impl FnMut(&Map<String, Value>, Option<&[Value]>) -> Result<String, TemplateError>,
++) -> Option<crate::policy::parser::ReasoningFormat> {
++    let on = render(&crate::policy::effort::thinking_on_kwargs(), None).ok()?;
++    on.contains("<think>")
++        .then_some(crate::policy::parser::ReasoningFormat::Think)
++}
++
+ /// Learn the effort vocabulary by rendering probes through the template.
+ ///
+ /// A template that rejects the probe shape entirely is reported inert
+@@ -547,6 +585,38 @@ mod tests {
+         );
+     }
+ 
++    /// The parser comes from the template when the name says nothing.
++    /// Bonsai-2-27B is served as `Hf` and every Qwen3.5 export as
++    /// `Original`; both templates open a `<think>` block, and before
++    /// this the thinking landed in `content` for both.
++    #[test]
++    fn a_think_template_implies_the_think_parser_whatever_the_name() {
++        use crate::policy::parser::ReasoningFormat;
++        let src = "{{ messages[0].content }}{% if enable_thinking %}<think>\n{% endif %}";
++        let tmpl =
++            PromptTemplate::from_gguf_metadata(Some(src), Some("qwen3"), false, true, None, None);
++        assert_eq!(tmpl.reasoning_format("Hf"), Some(ReasoningFormat::Think));
++        assert_eq!(
++            tmpl.reasoning_format("Original"),
++            Some(ReasoningFormat::Think)
++        );
++        // The name still wins where it names a family the text cannot.
++        assert_eq!(
++            tmpl.reasoning_format("gpt-oss-20b"),
++            Some(ReasoningFormat::GptOss)
++        );
++        let plain = PromptTemplate::from_gguf_metadata(
++            Some("{{ messages[0].content }}"),
++            Some("llama"),
++            false,
++            true,
++            None,
++            None,
++        );
++        assert_eq!(plain.reasoning_format("Hf"), None);
++        assert_eq!(plain.reasoning_format("llama-3.1-8b"), None);
++    }
++
+     #[test]
+     fn a_template_that_reads_tools_is_given_them_structurally() {
+         let src =
+diff --git a/crates/ferrox-server/src/generate.rs b/crates/ferrox-server/src/generate.rs
+index 786e1fc..6f15262 100644
+--- a/crates/ferrox-server/src/generate.rs
++++ b/crates/ferrox-server/src/generate.rs
+@@ -1381,33 +1381,22 @@ pub fn generate(
+     // The clamp is what makes a large default output budget safe.
+     let clamped;
+     let params = match ceiling {
+-        Some(ceiling) => {
+-            if let Some(err) = ceiling.prompt_refusal(prompt_tokens) {
+-                return Err(err);
+-            }
+-            // Checked BEFORE the clamp below, because the clamp's own
+-            // comparison used to be the thing that wrapped: a
+-            // `max_tokens` near `usize::MAX` summed to less than the
+-            // limit and walked straight past the guard that existed to
+-            // stop it. See `ContextCeiling::positions_refusal`.
+-            if let Some(err) = ceiling.overflow_refusal(prompt_tokens, params.max_tokens) {
+-                return Err(err);
+-            }
+-            match ceiling.limit() {
+-                Some(limit) if prompt_tokens.saturating_add(params.max_tokens) > limit => {
+-                    let mut p = params.clone();
+-                    p.max_tokens = limit - prompt_tokens;
+-                    tracing::debug!(
+-                        "max_tokens clamped from {} to {} by the {limit}-position context ceiling",
+-                        params.max_tokens,
+-                        p.max_tokens
+-                    );
+-                    clamped = p;
+-                    &clamped
+-                }
+-                _ => params,
++        // `ContextCeiling::fit` IS the two outcomes above, and it is
++        // shared with the continuous batcher's admission so the two
++        // decode paths cannot answer the same request differently.
++        Some(ceiling) => match ceiling.fit(prompt_tokens, params.max_tokens)? {
++            fitted if fitted == params.max_tokens => params,
++            fitted => {
++                let mut p = params.clone();
++                tracing::debug!(
++                    "max_tokens clamped from {} to {fitted} by the context ceiling",
++                    p.max_tokens
++                );
++                p.max_tokens = fitted;
++                clamped = p;
++                &clamped
+             }
+-        }
++        },
+         None => params,
+     };
+     // `params` is the clamped copy by now, so this cannot exceed the
+diff --git a/crates/ferrox-server/src/lib.rs b/crates/ferrox-server/src/lib.rs
+index 0453511..e54275a 100644
+--- a/crates/ferrox-server/src/lib.rs
++++ b/crates/ferrox-server/src/lib.rs
+@@ -1781,8 +1781,7 @@ async fn list_models(State(state): State<Arc<AppState>>) -> Json<serde_json::Val
+     // is not asked at all, for the same reason -- it has no template to
+     // probe, and `ThinkGears::default()` would be an invented answer.
+     if let Some(model) = active.generative_opt() {
+-        let parser_configured =
+-            crate::policy::parser::ReasoningFormat::infer(active.name()).is_some();
++        let parser_configured = active.reasoning_format().is_some();
+         let gears = model.chat_template().think_gears(parser_configured);
+         if !gears.is_empty() {
+             model_entry["supported_reasoning_efforts"] = serde_json::json!(gears.supported);
+@@ -2755,7 +2754,7 @@ async fn chat_completions_full(
+     let (message, finish_reason) = build_response_message(
+         content,
+         if tools_active { &req.tools } else { &[] },
+-        output::OutputPosture::resolve(active.name(), &prompt),
++        output::OutputPosture::resolve_with(active.reasoning_format(), active.name(), &prompt),
+         completion.finish.as_str(),
+     );
+ 
+@@ -2825,7 +2824,8 @@ async fn chat_completions_stream(
+     // How to read this stream, fixed before the first token: the family
+     // from the served checkpoint, and whether the prompt that was
+     // actually rendered left the model inside a reasoning block.
+-    let posture = output::OutputPosture::resolve(&served_model, &prompt);
++    let posture =
++        output::OutputPosture::resolve_with(active.reasoning_format(), &served_model, &prompt);
+     // The offered tools, captured for the terminal parse: the request
+     // itself does not outlive the closure that consumes it.
+     let offered_tools: Vec<ToolDef> = if tools_active {
+@@ -3478,6 +3478,13 @@ fn price_batcher_config(path: Option<&str>) -> serving::batch::BatcherConfig {
+             batcher.kv_block_size
+         );
+     }
++    if let Some(narrowed) = adopted.max_context_narrowed {
++        tracing::info!(
++            "per-request context ceiling narrowed to {narrowed} token positions: the whole KV              ledger is {} blocks x {} positions, so a longer request could never be admitted",
++            batcher.kv_blocks.unwrap_or_default(),
++            batcher.kv_block_size
++        );
++    }
+     batcher
+ }
+ 
+diff --git a/crates/ferrox-server/src/loaded.rs b/crates/ferrox-server/src/loaded.rs
+index 1f01735..0944920 100644
+--- a/crates/ferrox-server/src/loaded.rs
++++ b/crates/ferrox-server/src/loaded.rs
+@@ -232,6 +232,14 @@ impl ActiveModel {
+         }
+     }
+ 
++    /// The reasoning parser for this checkpoint under its served name:
++    /// `PromptTemplate::reasoning_format`, the one place that decides
++    /// it. An encoder has no template and no chain of thought.
++    pub(crate) fn reasoning_format(&self) -> Option<crate::policy::parser::ReasoningFormat> {
++        self.generative_opt()
++            .and_then(|m| m.chat_template().reasoning_format(self.name()))
++    }
++
+     /// The tokenizer this checkpoint carries. An encoder's is real and
+     /// is reported as such -- `EmbeddingModel` only accepts
+     /// `tokenizer.ggml.model = "bert"`, so WordPiece is a fact about
+diff --git a/crates/ferrox-server/src/output.rs b/crates/ferrox-server/src/output.rs
+index ff627a0..1f3343c 100644
+--- a/crates/ferrox-server/src/output.rs
++++ b/crates/ferrox-server/src/output.rs
+@@ -90,8 +90,22 @@ pub(crate) struct OutputPosture {
+ }
+ 
+ impl OutputPosture {
++    /// The posture for a name alone: what the live routes did before the
++    /// template's evidence joined the decision. Tests that pin a family
++    /// by name use it; every route goes through [`Self::resolve_with`].
++    #[cfg(test)]
+     pub(crate) fn resolve(model_name: &str, prompt: &str) -> Self {
+-        let reasoning = ReasoningFormat::infer(model_name);
++        Self::resolve_with(ReasoningFormat::infer(model_name), model_name, prompt)
++    }
++
++    /// The posture with the reasoning format decided elsewhere
++    /// (`PromptTemplate::reasoning_format`, which also reads the
++    /// template); the tool-call format still comes from the name.
++    pub(crate) fn resolve_with(
++        reasoning: Option<ReasoningFormat>,
++        model_name: &str,
++        prompt: &str,
++    ) -> Self {
+         OutputPosture {
+             reasoning,
+             reasoning_open: reasoning.is_some_and(|f| f.prompt_opens_reasoning(prompt)),
+diff --git a/crates/ferrox-server/src/responses.rs b/crates/ferrox-server/src/responses.rs
+index a66c5b6..b16bfec 100644
+--- a/crates/ferrox-server/src/responses.rs
++++ b/crates/ferrox-server/src/responses.rs
+@@ -1469,7 +1469,7 @@ async fn responses_full(
+     let kwargs = chat.resolve_template_kwargs(&template);
+     let offered = offered_tools(&chat);
+     let prompt = chat.render_prompt(&chat.messages, &template, &offered, kwargs, active.name())?;
+-    let posture = OutputPosture::resolve(active.name(), &prompt);
++    let posture = OutputPosture::resolve_with(active.reasoning_format(), active.name(), &prompt);
+     let params =
+         chat.generation_params_for_template(&template, active.name(), active.sampler_model())?;
+ 
+@@ -1530,7 +1530,7 @@ async fn responses_stream(
+     let offered = offered_tools(&chat);
+     let served_model = active.name().to_string();
+     let prompt = chat.render_prompt(&chat.messages, &template, &offered, kwargs, &served_model)?;
+-    let posture = OutputPosture::resolve(&served_model, &prompt);
++    let posture = OutputPosture::resolve_with(active.reasoning_format(), &served_model, &prompt);
+     let mut params =
+         chat.generation_params_for_template(&template, &served_model, active.sampler_model())?;
+ 
+diff --git a/crates/ferrox-server/src/serving/batch/batcher.rs b/crates/ferrox-server/src/serving/batch/batcher.rs
+index 4eb6577..05c8334 100644
+--- a/crates/ferrox-server/src/serving/batch/batcher.rs
++++ b/crates/ferrox-server/src/serving/batch/batcher.rs
+@@ -211,6 +211,17 @@ impl ContinuousBatcher {
+         // with the ceiling named: queueing it would only make it wait
+         // for capacity that will never be enough. This is the
+         // immovable half of the rejection split -- 400, not 503.
++        //
++        // `fit` first, the same call the private loop makes: a prompt
++        // that fits with room to spare is SERVED with whatever output
++        // budget remains, rather than refused over a `max_tokens` the
++        // caller never sent (`ContextCeiling::fit`). Only the prompt's
++        // own size and an unrepresentable sum refuse here.
++        let mut params = params;
++        params.max_tokens = self
++            .budget
++            .ceiling
++            .fit(prompt_tokens.len(), params.max_tokens)?;
+         let max_seq_len = prompt_tokens.len().saturating_add(params.max_tokens);
+         // What this request will HOLD, which is its whole length unless
+         // a sliding window gives the tail back as it goes. The ceiling
+diff --git a/crates/ferrox-server/src/serving/batch/tests/admission.rs b/crates/ferrox-server/src/serving/batch/tests/admission.rs
+index 41bd514..6abae3c 100644
+--- a/crates/ferrox-server/src/serving/batch/tests/admission.rs
++++ b/crates/ferrox-server/src/serving/batch/tests/admission.rs
+@@ -100,32 +100,28 @@ fn a_request_larger_than_the_whole_budget_is_refused_rather_than_queued() {
+ /// `device_memory_budget_exceeded` here would go looking for a
+ /// bigger box for a problem a shorter prompt solves.
+ ///
+-/// Confirmed to FAIL when the `max_context` branch is removed from
+-/// `immovable_refusal` (the request is admitted and runs).
++/// Confirmed to FAIL when the `prompt_refusal` call is removed from
++/// `ContextCeiling::fit` (the request is admitted and runs).
++///
++/// The refusing case is the PROMPT's own size, not `prompt +
++/// max_tokens`: a prompt with room left over is clamped and served,
++/// which is what the test below pins.
+ #[test]
+-fn a_request_longer_than_the_context_ceiling_names_that_ceiling() {
++fn a_prompt_longer_than_the_context_ceiling_names_that_ceiling() {
+     let decoder = tiny_decoder();
+     let batcher = ContinuousBatcher::spawn_with_config(
+         Arc::clone(&decoder),
+         identity_decode(),
+-        BatcherConfig {
+-            prefill_chunk: 1,
+-            max_context: Some(6),
+-            // A generous block budget, so the *only* thing that can
+-            // bind is the per-request context ceiling.
+-            kv_block_size: 4,
+-            kv_blocks: Some(1024),
+-            ..BatcherConfig::default()
+-        },
++        ceiling_config(6),
+     );
+ 
+     let err = batcher
+         .generate(
+-            vec![1, 2, 3, 4],
++            vec![1, 2, 3, 4, 5, 6, 7, 8],
+             greedy_params(4, 1),
+             StopTokens::from_eos(None),
+         )
+-        .expect_err("8 positions against a 6-position ceiling");
++        .expect_err("an 8-token prompt against a 6-position ceiling");
+     let shape = test_shape();
+     match &err {
+         DecodeError::KvBudgetExceeded {
+@@ -141,7 +137,7 @@ fn a_request_longer_than_the_context_ceiling_names_that_ceiling() {
+             assert_eq!(*positions_limit, 6);
+             assert_eq!(*estimated_bytes, shape.kv_bytes_for_tokens(8));
+             assert_eq!(*limit_bytes, shape.kv_bytes_for_tokens(6));
+-            assert!(detail.contains("max_tokens"), "{detail}");
++            assert!(detail.contains("prompt is too long"), "{detail}");
+         }
+         other => panic!("expected KvBudgetExceeded, got {other:?}"),
+     }
+@@ -166,6 +162,52 @@ fn a_request_longer_than_the_context_ceiling_names_that_ceiling() {
+         .expect("6 positions is 6 positions");
+ }
+ 
++/// A prompt that FITS is served with its output budget clamped to
++/// what remains, exactly as the private decode loop serves it. This is
++/// what makes a large default `max_tokens` safe, and the batcher used
++/// to refuse it instead: a server started `-c 16384` answered every
++/// chat request that omitted `max_tokens` with a 400 naming a number
++/// the caller never sent, because `DEFAULT_CHAT_MAX_TOKENS` is 32768.
++///
++/// Confirmed to FAIL when `generate_streaming` stops calling
++/// `ContextCeiling::fit` (the request is refused).
++#[test]
++fn an_output_budget_past_the_ceiling_is_clamped_rather_than_refused() {
++    let decoder = tiny_decoder();
++    let batcher = ContinuousBatcher::spawn_with_config(
++        Arc::clone(&decoder),
++        identity_decode(),
++        ceiling_config(6),
++    );
++
++    let (_finish, tokens, _text, _usage) = batcher
++        .generate(
++            vec![1, 2, 3, 4],
++            greedy_params(usize::MAX - 4, 1),
++            StopTokens::from_eos(None),
++        )
++        .expect("a 4-token prompt fits a 6-position ceiling with 2 to spare");
++    assert_eq!(tokens.len(), 2, "clamped to the 2 positions that remain");
++
++    let stats = batcher.stats();
++    assert_eq!(
++        stats.kv_rejected_context_length, 0,
++        "a clamp is not a refusal, and must not be counted as one"
++    );
++}
++
++/// A per-request context ceiling with a block budget generous enough
++/// that the ceiling is the only thing that can bind.
++fn ceiling_config(max_context: usize) -> BatcherConfig {
++    BatcherConfig {
++        prefill_chunk: 1,
++        max_context: Some(max_context),
++        kv_block_size: 4,
++        kv_blocks: Some(1024),
++        ..BatcherConfig::default()
++    }
++}
++
+ /// With both ceilings configured and both exceeded, the request's
+ /// own size is reported -- it is the one the client can act on.
+ #[test]
+diff --git a/docs/FEATURES.md b/docs/FEATURES.md
+index b9c379a..833e99c 100644
+--- a/docs/FEATURES.md
++++ b/docs/FEATURES.md
+@@ -165,9 +165,18 @@ is faster.
+   launches and Q5_0 prefill as N matvecs while the kernel registry
+   recorded a GEMM hit), and `ferrox bench` refused every hybrid model
+   because its cache probe read KV rows on a recurrent layer. Speed on
+-  the M2 Pro: pp128 34.0 / tg32 7.0 tok/s against the fork's 66.6 /
+-  11.5, up from 2.9 / 2.4 at first light; what remains is the
+-  per-matvec command buffer and the CPU delta-net recurrence.
++  the M2 Pro: pp128 32.3 / tg32 7.3 tok/s against the fork's 66.6 /
++  11.5, up from 2.9 / 2.4 at first light. The last 9% of decode came
++  from putting the ROTATION on the device
++  (`ferrox-metal/src/hadamard.rs`) so a folded FFN could take the
++  fused `gate -> SwiGLU -> down` launch, which halves a layer's
++  submissions; the same prologue LOST 6% on prefill and the module
++  records that, because `transform_rows` is already parallel across
++  cores and the kernel only serialises into the GEMM's own buffer.
++  What remains is structural and measured: ~120 command buffers a
++  token at 0.166 ms of submission latency each beyond their GPU time,
++  where the fork encodes one graph, plus the delta-net recurrence on
++  the CPU.
+ - **Llama 4: Scout and Maverick** (`llama4`), audited against libllama
+   on 2026-09-14 (`tests/llama4_graphs.rs`, KL 1.1e-12 on the 16- and
+   128-expert shapes, and the last of 8200 positions across the chunk
+diff --git a/docs/MODELS.md b/docs/MODELS.md
+index c0de484..eea6963 100644
+--- a/docs/MODELS.md
++++ b/docs/MODELS.md
+@@ -86,7 +86,7 @@ OLMoE (1.11×) and Gemma-3-1B (1.18×) on Metal.
+ | Falcon-H1 (`falcon-h1`: 0.5B to 34B) | **Generic path, audited 2026-09-14** (`tests/falcon_h1_graphs.rs`, KL 1.3e-13 plain, 6.2e-13 without `ssm_norm`, 3.2e-13 separate `output`). Attention and Mamba-2 in parallel on every layer (`ferrox_models::mamba2::PARALLEL_WITH_ATTENTION`); no prefix-cache reuse and no `--model-draft`, as for every Mamba model |
+ | openPangu-Embedded (`pangu-embedded`: 1B / 7B) | **Generic path, audited 2026-09-14** (`tests/pangu_embedded_graphs.rs`, KL 1.5e-13 on split, fused-QKV and separate-`output` fixtures). A decoder LLM, not an embedding model; `llama.cpp`'s graph plus a required `attn_output.bias` |
+ | Qwen3.5 dense (`qwen35`: 0.8B / 2B / 4B / 9B / 27B) | **Generic path, audited 2026-09-14** (`tests/qwen35_graphs.rs`, KL 4.1e-13 / 4.1e-13 (the `attention.recurrent_layers` spelling) / 5.7e-13). The gated delta net where attention would be (`ferrox_models::gdn`, `ferrox_core::gdn`), gated full attention on every fourth layer, partial IMROPE. The old GDN scaffold (`gdn.rs`, `hybrid_gguf_loader.rs`, 1.8k lines that had never met libllama) is deleted. `qwen35moe` (Qwen3.5-35B-A3B, 122B-A10B, 397B-A17B) **runs** too (KL 2.9e-11, `qwen2moe`'s FFN with the sigmoid-gated shared expert); `qwen3next` (Qwen3-Next-80B-A3B) **runs** too (KL 8.7e-12): the same layers with the V heads grouped over the K heads (`HeadMap::Grouped`) and beta / alpha in one `ssm_ba` projection. No prefix-cache reuse and no `--model-draft`, as for every recurrent model |
+-| Ternary-Bonsai-2-27B (PrismML; `qwen35` + `PTQ1_0` + folded Hadamard) | **Runs, verified on the real checkpoint 2026-09-18** against PrismML's llama.cpp fork (`ferrox parity`, first-token KL 2.1e-5 on CPU, 2.3e-5 on Metal decode, 2.2e-6 through the Metal GEMM path; tokenizer MATCH on 1198 tokens, `pre=qwen35`). `PTQ1_0` (ggml type 143: 128 trits in 24 + 2 bytes and an f16 scale, `ferrox_quant::ternary`) has a scalar CPU dot, a Metal matvec and a Metal simdgroup GEMM (`ferrox-metal/src/ternary.rs`); `PQ2_0` (142) is recognised and sized, not executed. The `prism.hadamard.*` metadata (block-1024 normalised Walsh-Hadamard with explicit signs, folded into every listed weight; the inverse on `token_embd` rows; the tiled-to-grouped head permutation on `ssm_out`) is `ferrox_models::hadamard_fold` and `WeightMatrix::Folded`, applied to the activation before every launch and to the embedding row after the lookup. Speed on the M2 Pro (`ferrox bench`, pp128 / tg32): 34.0 / 7.0 tok/s against the fork's 66.6 / 11.5; the gap is the per-matvec command buffer (0.2 ms of latency beyond each kernel, ~200 launches a token) and the delta-net recurrence on the CPU, both of which the fork does in one Metal graph |
++| Ternary-Bonsai-2-27B (PrismML; `qwen35` + `PTQ1_0` + folded Hadamard) | **Runs, verified on the real checkpoint 2026-09-18** against PrismML's llama.cpp fork (`ferrox parity`, first-token KL 2.1e-5 on CPU, 2.3e-5 on Metal decode, 2.2e-6 through the Metal GEMM path; tokenizer MATCH on 1198 tokens, `pre=qwen35`). `PTQ1_0` (ggml type 143: 128 trits in 24 + 2 bytes and an f16 scale, `ferrox_quant::ternary`) has a scalar CPU dot, a Metal matvec and a Metal simdgroup GEMM (`ferrox-metal/src/ternary.rs`); `PQ2_0` (142) is recognised and sized, not executed. The `prism.hadamard.*` metadata (block-1024 normalised Walsh-Hadamard with explicit signs, folded into every listed weight; the inverse on `token_embd` rows; the tiled-to-grouped head permutation on `ssm_out`) is `ferrox_models::hadamard_fold` and `WeightMatrix::Folded`, applied to the activation before every launch and to the embedding row after the lookup. Speed on the M2 Pro (`ferrox bench`, pp128 / tg32): 32.3 / 7.3 tok/s against the fork's 66.6 / 11.5. What remains is measured: ~120 command buffers a token at 0.166 ms of submission latency each beyond their GPU time (24 ms of a 137 ms token), plus the delta-net recurrence on the CPU, where the fork encodes one graph per token |
+ | Kimi K3 / GLM-5.2 / DeepSeek V4 | Loaders and primitives only. Nothing has been run end to end on a real checkpoint |
+ | Vision | Finds an mmproj file and warns about it. An `image_url` in a request returns an error |
+ | MTP / speculative | `--mtp` errors by design. `ferrox speculative` is prompt-lookup only (an n-gram match over the history, no draft model) and runs on **synthetic random weights**, so the hit rate it prints is not representative of a real drafter. Plan for a real one: [`docs/plans/on-hold/dflash-speculative-decoding.md`](plans/on-hold/dflash-speculative-decoding.md) |
